@@ -332,8 +332,9 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
     const int64_t hc        = p_int(a, "hc", 1);
     const int64_t n_routes  = p_int(a, "n_routes", 1);
     const int64_t max_slots = p_int(a, "max_slots", 256);
-    const float min_margin  = p_f32(a, "min_margin", 0.0f);
-    const float soft_margin = p_f32(a, "soft_margin", 0.0f);
+    const float min_margin     = p_f32(a, "min_margin", 0.0f);
+    const float soft_margin    = p_f32(a, "soft_margin", 0.0f);
+    const float top2_min_score = p_f32(a, "top2_min_score", 0.0f);
     if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16) return RAD_E_SHAPE;
     const int64_t hn = hc * n;
     const int64_t rows = rows_of(h, hn);
@@ -362,27 +363,63 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
         }
         const double inv_norm = 1.0 / std::sqrt(ss + 1e-12);
         const float* bias = rt + (1 + n_routes) * n;
-        int best = -1;
-        double best_s = -1e30, second_s = -1e30;
+        int best1_r = -1, best2_r = -1;
+        double best1_s = -1e30, best2_s = -1e30, best3_s = -1e30;
         for (int c = 0; c < n_routes; ++c) {
             const float* wc = rt + (1 + c) * n;
             double acc = 0.0;
             for (int64_t j = 0; j < n; ++j) acc += mean_h[(size_t)j] * (double)wc[j];
             const double sc = (double)bias[c] + acc * inv_norm;
-            if (sc > best_s) { second_s = best_s; best_s = sc; best = c; }
-            else if (sc > second_s) { second_s = sc; }
+            if (sc > best1_s) {
+                best3_s = best2_s;
+                best2_s = best1_s; best2_r = best1_r;
+                best1_s = sc;      best1_r = c;
+            } else if (sc > best2_s) {
+                best3_s = best2_s;
+                best2_s = sc;      best2_r = c;
+            } else if (sc > best3_s) {
+                best3_s = sc;
+            }
         }
-        const double margin = best_s - second_s;
+        bool top2_active = false;
+        if (top2_min_score > 0.0f && n_routes >= 2 && best1_r >= 0 && best2_r >= 0 &&
+            best2_s >= (double)top2_min_score) {
+            const uint32_t cmask = (uint32_t)(int)bias[n_routes + best1_r];
+            top2_active = ((cmask >> best2_r) & 1u) != 0;
+        }
+        const double margin = top2_active
+            ? ((n_routes >= 3) ? (best1_s - best3_s) : (best1_s - 0.0))
+            : (best1_s - best2_s);
+        int best = best1_r;
         if (n_routes > 1 && margin < (double)min_margin) best = -1;
         int32_t out_val = best;
-        if (best >= 0 && soft_margin > 0.0f && n_routes > 1) {
-            double conf = margin / (double)soft_margin;
-            if (conf < 0.25) conf = 0.25;
-            if (conf > 1.0)  conf = 1.0;
-            int cq = (int)std::llround(conf * 128.0);
-            if (cq < 32) cq = 32;
-            if (cq > 128) cq = 128;
-            out_val = (cq << 8) | best;
+        if (best >= 0) {
+            double w1 = 1.0;
+            int cq = 0;
+            if (soft_margin > 0.0f && n_routes > 1) {
+                double conf = margin / (double)soft_margin;
+                if (conf < 0.25) conf = 0.25;
+                if (conf > 1.0)  conf = 1.0;
+                cq = (int)std::llround(conf * 128.0);
+                if (cq < 32)  cq = 32;
+                if (cq > 128) cq = 128;
+                w1 = (double)cq * (1.0 / 128.0);
+            }
+            int w2_q6 = 0;
+            int r2_pack = 0;
+            if (top2_active) {
+                double denom = best1_s - (double)top2_min_score;
+                if (denom < 0.25) denom = 0.25;
+                double ratio = (best2_s - (double)top2_min_score) / denom;
+                if (ratio < 0.0) ratio = 0.0;
+                if (ratio > 1.0) ratio = 1.0;
+                const double w2 = w1 * ratio;
+                w2_q6 = (int)std::llround(w2 * 64.0);
+                if (w2_q6 < 0)  w2_q6 = 0;
+                if (w2_q6 > 64) w2_q6 = 64;
+                if (w2_q6 > 0) r2_pack = best2_r & 0xF;
+            }
+            out_val = (w2_q6 << 17) | (cq << 8) | (r2_pack << 4) | (best & 0xF);
         }
         sr[dst_idx] = out_val;
         if (per_tok && (ph == 1 || ph == 5) && slot >= 0 && slot < 256 && slot < max_slots)
@@ -427,21 +464,36 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
         if (src_idx < 0 || src_idx >= max_slots) continue;
         const int32_t sr_val = sr[src_idx];
         if (sr_val < 0) continue;
-        const int route = sr_val & 0xFF;
-        if (route >= n_routes) continue;
-        const int expert = rm[route * 3 + (phase - 2)];
-        if (expert < 0 || expert >= n_experts) continue;
+        const int r1 = sr_val & 0xF;
+        const int r2 = (sr_val >> 4) & 0xF;
+        if (r1 >= n_routes) continue;
         const int sq = (flag >> 20) & 0x3FF;
         const float step_alpha = sq ? (float)sq * (1.0f / 128.0f) : 1.0f;
-        const int cq = (sr_val >> 8) & 0x3FF;
-        const float conf_alpha = cq ? (float)cq * (1.0f / 128.0f) : 1.0f;
-        const float alpha = step_alpha * conf_alpha;
+        const int cq = (sr_val >> 8) & 0x1FF;
+        const float w1 = cq ? (float)cq * (1.0f / 128.0f) : 1.0f;
+        const int w2_q6 = (sr_val >> 17) & 0x7F;
+        const float w2 = (float)w2_q6 * (1.0f / 64.0f);
+        const int p_idx = phase - 2;
+        const int e1_raw = rm[r1 * 3 + p_idx];
+        const int e1 = (e1_raw >= 0 && e1_raw < n_experts) ? e1_raw : -1;
+        int e2 = -1;
+        if (w2 > 0.0f && r2 < n_routes) {
+            const int e2_raw = rm[r2 * 3 + p_idx];
+            if (e2_raw >= 0 && e2_raw < n_experts && e2_raw != e1) e2 = e2_raw;
+        }
+        if (e1 < 0 && e2 < 0) continue;
+        const float eff_s1 = w1 * step_alpha;
+        const float eff_s2 = w2 * step_alpha;
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
-        const float* d = dp + (int64_t)expert * n;
+        const float* d1 = (e1 >= 0) ? (dp + (int64_t)e1 * n) : nullptr;
+        const float* d2 = (e2 >= 0) ? (dp + (int64_t)e2 * n) : nullptr;
         for (int64_t c = 0; c < hc; ++c)
             for (int64_t j = 0; j < n; ++j) {
                 const int64_t idx = hb + (c * n + j) * hs;
-                stt(h, idx, ldt(h, idx) + alpha * d[j]);
+                float v = ldt(h, idx);
+                if (d1) v += eff_s1 * d1[j];
+                if (d2) v += eff_s2 * d2[j];
+                stt(h, idx, v);
             }
     }
     return RAD_OK;

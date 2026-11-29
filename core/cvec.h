@@ -109,9 +109,10 @@ struct ControlVector {
     bool                     cast_per_token_route = false;
     float                    cast_min_margin = 0.0f;
     float                    cast_soft_margin = 0.0f;
+    float                    cast_top2_min_score = 0.0f;
     std::vector<std::string> cast_route_names;
     std::vector<std::string> cast_expert_names;
-    std::vector<float>       cast_router_data;  /* [(1 + n_routes) * n_embd + n_routes] f32 */
+    std::vector<float>       cast_router_data;  /* [(1 + n_routes) * n_embd + 2 * n_routes] f32 (mu, W, bias, compat) */
     std::vector<float>       cast_dir_data;     /* [n_layers * n_experts * n_embd] f32 (pre-scaled) */
     std::vector<int32_t>     cast_rmap;         /* [n_routes * 3] i32 ([think_early, think_late, output]) */
     uint64_t                 cast_salt = 0;

@@ -1212,6 +1212,7 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.cast_per_token_route = cv.cast_per_token_route;
             table.cast_min_margin   = cv.cast_min_margin;
             table.cast_soft_margin  = cv.cast_soft_margin;
+            table.cast_top2_min_score = cv.cast_top2_min_score;
             table.cast_route_names  = std::move(cv.cast_route_names);
             table.cast_expert_names = std::move(cv.cast_expert_names);
             table.cast_router_data  = std::move(cv.cast_router_data);
@@ -1688,12 +1689,13 @@ int Engine::declare() {
             if (cvec_.has_cast()) {
                 RAD_INFO("control vectors: CAST auto-router (%d routes, %d experts, router L%d, "
                          "steered L%d..%d, think_ramp=%lld..%lld, prefill_boost=%.2f, reroute=%d, "
-                         "min_margin=%.3f, soft_margin=%.3f) + %d manual slots -- default %s",
+                         "min_margin=%.3f, soft_margin=%.3f, top2_min_score=%.3f) + %d manual slots -- default %s",
                          cvec_.cast_n_routes, cvec_.cast_n_experts, cvec_.cast_router_layer,
                          cvec_.cast_first, cvec_.cast_last,
                          (long long) cvec_.cast_think_ramp_start, (long long) cvec_.cast_think_ramp_end,
                          (double) cvec_.cast_prefill_out_boost, cvec_.cast_reroute_on_think_close ? 1 : 0,
                          (double) cvec_.cast_min_margin, (double) cvec_.cast_soft_margin,
+                         (double) cvec_.cast_top2_min_score,
                          cvec_slots_->size(), default_on ? "ON (auto)" : "off");
             } else {
                 RAD_INFO("control vectors: %d slots of %lld x %lld; slot '%s' %s%s -- default %s",

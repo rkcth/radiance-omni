@@ -125,6 +125,13 @@ struct PackageJson {
     bool                     cast_per_token_route = false;
     float                    cast_min_margin = 0.0f;
     float                    cast_soft_margin = 0.0f;
+    float                    cast_top2_min_score = 0.0f;
+    bool                     cast_top2_compat_set = false;
+    struct CompatEnd {
+        int         idx = -1;
+        std::string name;
+    };
+    std::vector<std::pair<CompatEnd, CompatEnd>> cast_top2_compat;
     std::vector<std::string> cast_route_names;
     std::vector<std::string> cast_expert_names;
     std::vector<float>       cast_router_bias;
@@ -187,6 +194,28 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
                 out->cast_min_margin = (float) v->get<double>();
             if (const auto v = cj->find("soft_margin"); v != cj->end() && v->is_number())
                 out->cast_soft_margin = std::max(0.0f, (float) v->get<double>());
+            if (const auto v = cj->find("top2_min_score"); v != cj->end() && v->is_number())
+                out->cast_top2_min_score = std::max(0.0f, (float) v->get<double>());
+            if (const auto v = cj->find("top2_compat"); v != cj->end() && v->is_array()) {
+                out->cast_top2_compat_set = true;
+                for (const auto& pair : *v) {
+                    if (!pair.is_array() || pair.size() != 2) {
+                        *why = "control vector " + path + ": cast.top2_compat entries must be 2-element arrays";
+                        return RAD_E_INVAL;
+                    }
+                    PackageJson::CompatEnd a, b;
+                    auto parse_end = [](const Json& x, PackageJson::CompatEnd* e) -> bool {
+                        if (x.is_number_integer()) { e->idx = x.get<int>(); return true; }
+                        if (x.is_string()) { e->name = x.get<std::string>(); return true; }
+                        return false;
+                    };
+                    if (!parse_end(pair[0], &a) || !parse_end(pair[1], &b)) {
+                        *why = "control vector " + path + ": cast.top2_compat elements must be route indices or names";
+                        return RAD_E_INVAL;
+                    }
+                    out->cast_top2_compat.push_back({ std::move(a), std::move(b) });
+                }
+            }
             if (const auto v = cj->find("route_names"); v != cj->end() && v->is_array())
                 for (const auto& x : *v)
                     if (x.is_string()) out->cast_route_names.push_back(x.get<std::string>());
@@ -343,12 +372,13 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         out->cast_per_token_route = pj.cast_per_token_route;
         out->cast_min_margin = pj.cast_min_margin;
         out->cast_soft_margin = std::isfinite(pj.cast_soft_margin) ? std::max(0.0f, pj.cast_soft_margin) : 0.0f;
+        out->cast_top2_min_score = std::isfinite(pj.cast_top2_min_score) ? std::max(0.0f, pj.cast_top2_min_score) : 0.0f;
         out->cast_route_names = pj.cast_route_names;
         out->cast_expert_names = pj.cast_expert_names;
         out->cast_rmap = pj.cast_rmap;
 
-        /* Router table: [mu (n_embd), W[0..R-1] (R * n_embd), bias[0..R-1] (R)] */
-        out->cast_router_data.resize((size_t)((1 + R) * n_embd + R));
+        /* Router table: [mu (n_embd), W[0..R-1] (R * n_embd), bias[0..R-1] (R), compat_bits[0..R-1] (R)] */
+        out->cast_router_data.assign((size_t)((1 + R) * n_embd + 2 * R), 0.0f);
         std::memcpy(out->cast_router_data.data(), d_mu, (size_t)n_embd * sizeof(float));
         std::memcpy(out->cast_router_data.data() + n_embd, d_w, (size_t)(R * n_embd) * sizeof(float));
         std::memcpy(out->cast_router_data.data() + (1 + R) * n_embd,
@@ -367,6 +397,68 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             out->scales[(size_t)l] = 1.0f;
             out->norms[(size_t)l] = 1.0f;
         }
+
+        /* Precompute pairwise top-2 compatibility bitmask (0..65535 exact in fp32) once at load. */
+        std::vector<uint32_t> compat_mask((size_t)R, 0u);
+        if (pj.cast_top2_compat_set) {
+            auto resolve_end = [&](const PackageJson::CompatEnd& e) -> int {
+                if (e.idx >= 0) return e.idx < R ? e.idx : -1;
+                for (int r = 0; r < R && r < (int)out->cast_route_names.size(); ++r)
+                    if (out->cast_route_names[(size_t)r] == e.name) return r;
+                return -1;
+            };
+            for (const auto& pr : pj.cast_top2_compat) {
+                const int ra = resolve_end(pr.first);
+                const int rb = resolve_end(pr.second);
+                if (ra < 0 || rb < 0)
+                    return fail("control vector " + path + ": cast.top2_compat references unknown route");
+                if (ra != rb) {
+                    compat_mask[(size_t)ra] |= (1u << rb);
+                    compat_mask[(size_t)rb] |= (1u << ra);
+                }
+            }
+        } else if (out->cast_top2_min_score > 0.0f) {
+            std::vector<double> norm2((size_t)E, 0.0);
+            for (int64_t l = first; l <= last; ++l) {
+                for (int e = 0; e < E; ++e) {
+                    const float* p = out->cast_dir_data.data() + (size_t)((l * E + e) * n_embd);
+                    double s = 0.0;
+                    for (int64_t j = 0; j < n_embd; ++j) s += (double)p[j] * (double)p[j];
+                    norm2[(size_t)e] += s;
+                }
+            }
+            auto out_expert = [&](int r) -> int {
+                const int e0 = out->cast_rmap[(size_t)(r * 3 + 0)];
+                const int e1 = out->cast_rmap[(size_t)(r * 3 + 1)];
+                const int e2 = out->cast_rmap[(size_t)(r * 3 + 2)];
+                if (e0 < 0 && e1 < 0 && e2 < 0) return -1;  /* neutral_strict / Stock route */
+                if (e2 >= 0 && e2 < E) return e2;
+                if (e1 >= 0 && e1 < E) return e1;
+                if (e0 >= 0 && e0 < E) return e0;
+                return -1;
+            };
+            for (int a = 0; a < R; ++a) {
+                const int ea = out_expert(a);
+                if (ea < 0 || norm2[(size_t)ea] <= 0.0) continue;
+                for (int b = a + 1; b < R; ++b) {
+                    const int eb = out_expert(b);
+                    if (eb < 0 || eb == ea || norm2[(size_t)eb] <= 0.0) continue;
+                    double dot = 0.0;
+                    for (int64_t l = first; l <= last; ++l) {
+                        const float* pa = out->cast_dir_data.data() + (size_t)((l * E + ea) * n_embd);
+                        const float* pb = out->cast_dir_data.data() + (size_t)((l * E + eb) * n_embd);
+                        for (int64_t j = 0; j < n_embd; ++j) dot += (double)pa[j] * (double)pb[j];
+                    }
+                    const double cos_ab = dot / std::sqrt(norm2[(size_t)ea] * norm2[(size_t)eb]);
+                    if (std::fabs(cos_ab) < 0.22) {
+                        compat_mask[(size_t)a] |= (1u << b);
+                        compat_mask[(size_t)b] |= (1u << a);
+                    }
+                }
+            }
+        }
+        float* compat_dst = out->cast_router_data.data() + (size_t)((1 + R) * n_embd + R);
+        for (int r = 0; r < R; ++r) compat_dst[r] = (float)compat_mask[(size_t)r];
         uint64_t ch = fnv("cast", 4);
         ch = fnv(out->cast_router_data.data(), out->cast_router_data.size() * sizeof(float), ch);
         ch = fnv(out->cast_dir_data.data(), out->cast_dir_data.size() * sizeof(float), ch);
@@ -374,7 +466,8 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         if (out->cast_think_ramp_start != out->cast_think_after ||
             out->cast_think_ramp_end != out->cast_think_after ||
             out->cast_prefill_out_boost != 1.0f || out->cast_reroute_on_think_close ||
-            out->cast_per_token_route || out->cast_soft_margin > 0.0f) {
+            out->cast_per_token_route || out->cast_soft_margin > 0.0f ||
+            out->cast_top2_min_score > 0.0f) {
             ch = fnv(&out->cast_think_ramp_start, sizeof(out->cast_think_ramp_start), ch);
             ch = fnv(&out->cast_think_ramp_end, sizeof(out->cast_think_ramp_end), ch);
             ch = fnv(&out->cast_prefill_out_boost, sizeof(out->cast_prefill_out_boost), ch);
@@ -382,6 +475,8 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                                (out->cast_per_token_route ? 2 : 0);
             ch = fnv(&rr, sizeof(rr), ch);
             ch = fnv(&out->cast_soft_margin, sizeof(out->cast_soft_margin), ch);
+            if (out->cast_top2_min_score > 0.0f)
+                ch = fnv(&out->cast_top2_min_score, sizeof(out->cast_top2_min_score), ch);
         }
         out->cast_salt = ch | 1ull;
         return RAD_OK;
@@ -648,7 +743,10 @@ RadControlVector control_vector_view(const ControlVector& cv, const float* dir_d
         v.cast_last         = cv.cast_last;
         v.cast_min_margin   = cv.cast_min_margin;
         const int64_t sm_q  = std::clamp<int64_t>((int64_t) std::llround((double) cv.cast_soft_margin * 1000.0), 0, 65535);
-        v.cast_flags        = 1u | ((uint32_t) sm_q << 16);
+        const int64_t t2_q  = (cv.cast_top2_min_score > 0.0f)
+            ? std::clamp<int64_t>((int64_t) std::llround((double) cv.cast_top2_min_score * 1000.0), 1, 32767)
+            : 0;
+        v.cast_flags        = 1u | ((uint32_t) t2_q << 1) | ((uint32_t) sm_q << 16);
     }
     return v;
 }

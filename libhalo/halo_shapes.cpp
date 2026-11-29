@@ -561,7 +561,7 @@ extern "C" int halo_shape_hc_cast_route(const RadParam* p, int n_p, int operand,
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = {
         opd(D, M, hc * n),                                  /* h */
-        opd((uint32_t) RAD_F32, (1 + R) * n + R),           /* rtbl */
+        opd((uint32_t) RAD_F32, (1 + R) * n + 2 * R),       /* rtbl */
         opd_idx(M, 1, 1, 0),                                /* on */
         opd((uint32_t) RAD_I32, S),                         /* seq_route */
     };

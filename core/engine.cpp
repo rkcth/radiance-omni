@@ -1815,15 +1815,25 @@ int Engine::step_loop() {
                     for (int32_t card : trace_slots) {
                         if (card < 0 || card >= kCastMaxSeqSlots) continue;
                         const int32_t raw = routes_h[card];
-                        const int32_t rt = raw < 0 ? -1 : (raw & 0xFF);
-                        const int32_t cq = raw < 0 ? 0 : ((raw >> 8) & 0x3FF);
-                        const char* rn = (rt >= 0 && (size_t)rt < cvec_.cast_route_names.size())
-                                             ? cvec_.cast_route_names[(size_t)rt].c_str()
-                                             : "none";
-                        if (cq > 0)
-                            RAD_INFO("cast: card=%d -> route=%d (%s, conf=%.3f)", card, rt, rn, (double)cq / 128.0);
-                        else
-                            RAD_INFO("cast: card=%d -> route=%d (%s)", card, rt, rn);
+                        const int32_t rt1 = raw < 0 ? -1 : (raw & 0xF);
+                        const int32_t rt2 = raw < 0 ? -1 : ((raw >> 4) & 0xF);
+                        const int32_t cq  = raw < 0 ? 0  : ((raw >> 8) & 0x1FF);
+                        const int32_t w2q = raw < 0 ? 0  : ((raw >> 17) & 0x7F);
+                        const char* rn1 = (rt1 >= 0 && (size_t)rt1 < cvec_.cast_route_names.size())
+                                              ? cvec_.cast_route_names[(size_t)rt1].c_str()
+                                              : "none";
+                        if (w2q > 0) {
+                            const char* rn2 = (rt2 >= 0 && (size_t)rt2 < cvec_.cast_route_names.size())
+                                                  ? cvec_.cast_route_names[(size_t)rt2].c_str()
+                                                  : "none";
+                            const double w1 = cq > 0 ? (double)cq / 128.0 : 1.0;
+                            RAD_INFO("cast: card=%d -> route1=%d (%s, w1=%.3f) + route2=%d (%s, w2=%.3f)",
+                                     card, rt1, rn1, w1, rt2, rn2, (double)w2q / 64.0);
+                        } else if (cq > 0) {
+                            RAD_INFO("cast: card=%d -> route=%d (%s, conf=%.3f)", card, rt1, rn1, (double)cq / 128.0);
+                        } else {
+                            RAD_INFO("cast: card=%d -> route=%d (%s)", card, rt1, rn1);
+                        }
                     }
                 }
             }

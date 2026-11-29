@@ -550,18 +550,20 @@ struct HcCastRoute {
         hc         = hc_streams;
         n_routes   = cv->cast_n_routes;
         max_slots  = cv->cast_max_slots;
-        rtbl_elems = (1 + n_routes) * n + n_routes;
+        rtbl_elems = (1 + n_routes) * n + 2 * n_routes;
         rtbl       = cv->cast_router;
         seq_route  = cv->cast_seq_route;
         on         = mask;
         h          = stream;
 
-        const double soft_margin = (double) (cv->cast_flags >> 16) * 0.001;
+        const double soft_margin    = (double) (cv->cast_flags >> 16) * 0.001;
+        const double top2_min_score = (double) ((cv->cast_flags >> 1) & 0x7FFFu) * 0.001;
         op = rw(b, RAD_OP(b, "hc_cast_route",
                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n), RAD_INT("hc", hc),
                               RAD_INT("n_routes", n_routes), RAD_INT("max_slots", max_slots),
                               RAD_F64("min_margin", (double) cv->cast_min_margin),
                               RAD_F64("soft_margin", soft_margin),
+                              RAD_F64("top2_min_score", top2_min_score),
                               RAD_STR("dtype", g.dtype)),
                    RAD_NOWEIGHTS),
                {h, mask}, {});

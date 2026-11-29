@@ -741,12 +741,13 @@ TEST(cast_v2_routes16_ramp_boost_reroute_and_soft_margin) {
     for (int64_t s = 0; s < hc; ++s) {
         h[(size_t)((0 * hc + s) * n + 8)] = 3.0f;
         h[(size_t)((1 * hc + s) * n + 9)] = 4.0f;
+        h[(size_t)((3 * hc + s) * n + 9)] = 4.0f;
     }
     std::vector<int32_t> on = {
         (1 << 8) | 1,
         (2 << 8) | 6,
         (64 << 20) | (1 << 8) | 3,
-        (192 << 20) | (2 << 8) | 5,
+        (192 << 20) | (3 << 8) | 5,
     };
     {
         const RadParam ps[] = {
@@ -766,6 +767,8 @@ TEST(cast_v2_routes16_ramp_boost_reroute_and_soft_margin) {
         CHECK_EQ((seq_route[1] >> 8) & 0x3FF, 64);
         CHECK_EQ(seq_route[2] & 0xFF, 9);
         CHECK_EQ((seq_route[2] >> 8) & 0x3FF, 64);
+        CHECK_EQ(seq_route[3] & 0xFF, 9);
+        CHECK_EQ((seq_route[3] >> 8) & 0x3FF, 64);
     }
     {
         const RadParam ps[] = {
@@ -902,6 +905,225 @@ TEST(cast_v2_routes16_ramp_boost_reroute_and_soft_margin) {
 
     /* Reset default config cleanly. */
     cvec_set_cast_think_after(24);
+}
+
+TEST(cast_v2_dynamic_top2_blending) {
+    const RadKernelInfo* kr = libref_kernel("hc_cast_route");
+    const RadKernelInfo* ka = libref_kernel("hc_cast_add");
+    if (!kr || !kr->launch || !ka || !ka->launch)
+        ARTIFACT_MISSING("libref.so with hc_cast_route and hc_cast_add kernels");
+
+    /* 4 routes, 3 experts, n=8, hc=2.
+     * W[c] = e_c (unit vector on channel c), mu = 0, bias = 0.
+     * rtbl layout: [mu(n), W(R*n), bias(R), compat_bits(R)].
+     * For normalized h, score[c] = h[c] / ||h||. */
+    const int64_t n = 8, hc = 2, R = 4, E = 3, S = 16;
+    std::vector<float> rtbl((size_t)((1 + R) * n + 2 * R), 0.0f);
+    for (int64_t c = 0; c < R; ++c) rtbl[(size_t)((1 + c) * n + c)] = 1.0f;
+    /* Compatible pairs: (0, 1) and (0, 2). Incompatible pairs: (1, 3), etc. */
+    const size_t compat_off = (size_t)((1 + R) * n + R);
+    rtbl[compat_off + 0] = (float)((1u << 1) | (1u << 2));
+    rtbl[compat_off + 1] = (float)(1u << 0);
+    rtbl[compat_off + 2] = (float)(1u << 0);
+    rtbl[compat_off + 3] = 0.0f;
+
+    /* rmap[route * 3 + p_idx]: (think_early, think_late, output)
+     * Route 0: (0, 0, 0)
+     * Route 1: (1, 0, -1)  -> think_early=1 (distinct from 0), think_late=0 (same as route 0!), output=-1 (none!)
+     * Route 2: (-1, 2, 2)  -> think_early=-1 (none!), think_late=2, output=2
+     * Route 3: (2, 2, 2) */
+    std::vector<int32_t> rmap = {
+         0, 0,  0,
+         1, 0, -1,
+        -1, 2,  2,
+         2, 2,  2,
+    };
+
+    std::vector<float> dir((size_t)(E * n), 0.0f);
+    for (int64_t i = 0; i < n; ++i) {
+        dir[(size_t)(0 * n + i)] = 1.0f;
+        dir[(size_t)(1 * n + i)] = 2.0f;
+        dir[(size_t)(2 * n + i)] = -4.0f;
+    }
+
+    auto mk = [](void* p, uint32_t dt, int64_t a, int64_t b = 0) {
+        RadTensor t{};
+        t.data = p; t.dtype = dt;
+        if (b > 0) { t.rank = 2; t.shape[0] = a; t.shape[1] = b; t.stride[0] = b; t.stride[1] = 1; }
+        else       { t.rank = 1; t.shape[0] = a; t.stride[0] = 1; }
+        return t;
+    };
+
+    /* Test routing 6 slots with min_margin=0.25, soft_margin=0.0, top2_min_score=0.30:
+     * Row 0 (slot 1): pure top-1! h=[0.95, 0.20, 0, ...] -> s0=0.9785, s1=0.2060 (<0.30).
+     *   Expect pure top-1: r1=0, r2=0, w1_q=0, w2_q6=0 -> raw == 0!
+     * Row 1 (slot 2): compatible co-active top-2 (0 & 1)! h=[0.80, 0.60, 0, ...] -> s0=0.80, s1=0.60 (>=0.30), s2=0.0.
+     *   s0 - s1 = 0.20 < min_margin (0.25), yet s0 - s2 = 0.80 >= 0.25 -> active!
+     *   ratio = (0.60 - 0.30) / max(0.80 - 0.30, 0.25) = 0.60 -> w2_q6 = round(0.60 * 64) = 38.
+     * Row 2 (slot 3): compatible co-active top-2 (2 & 0) where e1=-1, e2=0 on phase 2!
+     *   Expect r1=2, r2=0, w2_q6=38!
+     * Row 3 (slot 4): 3-way tie below min_margin -> latches -1 (Stock)!
+     * Row 4 (slot 5): INCOMPATIBLE pair (1 & 3), both >= 0.30 (s1=0.85, s3=0.527, s1-s3=0.323 >= 0.25).
+     *   compat bit == 0 -> stays PURE top-1 (r1=1, r2=0, w2_q6=0 -> raw == 1)!
+     * Row 5 (slot 6): INCOMPATIBLE pair (1 & 3), both >= 0.30, close margin (s1=0.78, s3=0.626, s1-s3=0.154 < 0.25).
+     *   compat bit == 0 -> normal top-1 margin < min_margin -> Stock (-1)! */
+    const int64_t M = 6;
+    std::vector<float> hr((size_t)(M * hc * n), 0.0f);
+    for (int64_t s = 0; s < hc; ++s) {
+        hr[(size_t)((0 * hc + s) * n + 0)] = 0.95f;
+        hr[(size_t)((0 * hc + s) * n + 1)] = 0.20f;
+
+        hr[(size_t)((1 * hc + s) * n + 0)] = 0.80f;
+        hr[(size_t)((1 * hc + s) * n + 1)] = 0.60f;
+
+        hr[(size_t)((2 * hc + s) * n + 0)] = 0.60f;
+        hr[(size_t)((2 * hc + s) * n + 2)] = 0.80f;
+
+        hr[(size_t)((3 * hc + s) * n + 0)] = 0.60f;
+        hr[(size_t)((3 * hc + s) * n + 1)] = 0.55f;
+        hr[(size_t)((3 * hc + s) * n + 2)] = 0.50f;
+
+        hr[(size_t)((4 * hc + s) * n + 1)] = 0.85f;
+        hr[(size_t)((4 * hc + s) * n + 3)] = 0.5268f;
+
+        hr[(size_t)((5 * hc + s) * n + 1)] = 0.78f;
+        hr[(size_t)((5 * hc + s) * n + 3)] = 0.6258f;
+    }
+    std::vector<int32_t> on_r = {
+        (1 << 8) | 1, (2 << 8) | 1, (3 << 8) | 1, (4 << 8) | 1, (5 << 8) | 1, (6 << 8) | 1,
+    };
+    std::vector<int32_t> seq_route((size_t)S, -1);
+    {
+        const RadParam ps[] = {
+            RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_routes", R), RAD_INT("max_slots", S),
+            RAD_F64("min_margin", 0.25), RAD_F64("soft_margin", 0.0),
+            RAD_F64("top2_min_score", 0.30), RAD_STR("dtype", "f32"),
+        };
+        RadTensor ts[4] = {
+            mk(hr.data(), RAD_F32, M, hc * n),
+            mk(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            mk(on_r.data(), RAD_I32, M),
+            mk(seq_route.data(), RAD_I32, S),
+        };
+        RadArgs a{ ts, 4, ps, 9, nullptr, 0 };
+        CHECK_OK(kr->launch(&a, nullptr));
+
+        /* Slot 1: pure top-1 -> exact bit-identical 0. */
+        CHECK_EQ(seq_route[1], 0);
+        /* Slot 2: compatible (0, 1) -> r1=0, r2=1, cq=0, w2_q6=38. */
+        CHECK(seq_route[2] >= 0);
+        CHECK_EQ(seq_route[2] & 0xF, 0);
+        CHECK_EQ((seq_route[2] >> 4) & 0xF, 1);
+        CHECK_EQ((seq_route[2] >> 8) & 0x1FF, 0);
+        CHECK_EQ((seq_route[2] >> 17) & 0x7F, 38);
+        /* Slot 3: compatible (2, 0) -> r1=2, r2=0, cq=0, w2_q6=38. */
+        CHECK(seq_route[3] >= 0);
+        CHECK_EQ(seq_route[3] & 0xF, 2);
+        CHECK_EQ((seq_route[3] >> 4) & 0xF, 0);
+        CHECK_EQ((seq_route[3] >> 17) & 0x7F, 38);
+        /* Slot 4: 3-way tie -> Stock (-1). */
+        CHECK_EQ(seq_route[4], -1);
+        /* Slot 5: incompatible (1, 3) above min_margin -> pure top-1 (raw == 1, w2_q6 == 0). */
+        CHECK_EQ(seq_route[5], 1);
+        /* Slot 6: incompatible (1, 3) below min_margin -> Stock (-1). */
+        CHECK_EQ(seq_route[6], -1);
+    }
+
+    /* Now test hc_cast_add across 7 rows on zero-initialized h:
+     * Row 0: slot 1, phase 2 (pure top-1: e1=0, w2=0) -> +1.0
+     * Row 1: slot 2, phase 2 (compatible blend: e1=0 (+1.0)*1.0 + e2=1 (+2.0)*(38/64)) -> 2.1875
+     * Row 2: slot 2, phase 3 (e1=0, e2=0 SAME expert -> NO double add!) -> +1.0
+     * Row 3: slot 2, phase 4 (e1=0, e2=-1 -> only e1!) -> +1.0
+     * Row 4: slot 3, phase 2 (e1=-1, e2=0 -> only e2 * (38/64)!) -> +0.59375
+     * Row 5: slot 4, phase 2 (Stock -1 -> 0.0)
+     * Row 6: slot 5, phase 2 (incompatible pair -> pure top-1 route 1, expert 1 only (+2.0), NOT route 3 (-4.0)!) */
+    const int64_t MA = 7;
+    std::vector<float> ha((size_t)(MA * hc * n), 0.0f);
+    std::vector<int32_t> on_a = {
+        (1 << 8) | 2,
+        (2 << 8) | 2,
+        (2 << 8) | 3,
+        (2 << 8) | 4,
+        (3 << 8) | 2,
+        (4 << 8) | 2,
+        (5 << 8) | 2,
+    };
+    {
+        const RadParam ps[] = {
+            RAD_INT("M", MA), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+            RAD_INT("max_slots", S), RAD_INT("post_router", 1), RAD_STR("dtype", "f32"),
+        };
+        RadTensor ts[5] = {
+            mk(ha.data(), RAD_F32, MA, hc * n),
+            mk(dir.data(), RAD_F32, E * n),
+            mk(rmap.data(), RAD_I32, R * 3),
+            mk(seq_route.data(), RAD_I32, S),
+            mk(on_a.data(), RAD_I32, MA),
+        };
+        RadArgs a{ ts, 5, ps, 8, nullptr, 0 };
+        CHECK_OK(ka->launch(&a, nullptr));
+
+        const float w2 = 38.0f / 64.0f;
+        for (int64_t s = 0; s < hc; ++s) {
+            CHECK_NEAR(ha[(size_t)((0 * hc + s) * n + 0)], 1.0f, 1e-5);
+            CHECK_NEAR(ha[(size_t)((1 * hc + s) * n + 0)], 1.0f + 2.0f * w2, 1e-5);
+            CHECK_NEAR(ha[(size_t)((2 * hc + s) * n + 0)], 1.0f, 1e-5);
+            CHECK_NEAR(ha[(size_t)((3 * hc + s) * n + 0)], 1.0f, 1e-5);
+            CHECK_NEAR(ha[(size_t)((4 * hc + s) * n + 0)], 1.0f * w2, 1e-5);
+            CHECK_NEAR(ha[(size_t)((5 * hc + s) * n + 0)], 0.0f, 1e-5);
+            CHECK_NEAR(ha[(size_t)((6 * hc + s) * n + 0)], 2.0f, 1e-5);
+        }
+    }
+
+    /* Verify soft_margin interacts cleanly with top2_min_score:
+     * With soft_margin=1.60 on slot 2 (s0=0.80, s1=0.60, s2=0.0 -> margin=0.80):
+     *   conf = 0.80 / 1.60 = 0.50 -> cq = 64 -> w1 = 0.50.
+     *   ratio = 0.60 -> w2 = 0.50 * 0.60 = 0.30 -> w2_q6 = round(0.30 * 64) = 19. */
+    {
+        std::vector<int32_t> sr_soft((size_t)S, -1);
+        const RadParam ps[] = {
+            RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_routes", R), RAD_INT("max_slots", S),
+            RAD_F64("min_margin", 0.25), RAD_F64("soft_margin", 1.60),
+            RAD_F64("top2_min_score", 0.30), RAD_STR("dtype", "f32"),
+        };
+        RadTensor ts[4] = {
+            mk(hr.data(), RAD_F32, M, hc * n),
+            mk(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            mk(on_r.data(), RAD_I32, M),
+            mk(sr_soft.data(), RAD_I32, S),
+        };
+        RadArgs a{ ts, 4, ps, 9, nullptr, 0 };
+        CHECK_OK(kr->launch(&a, nullptr));
+        CHECK_EQ(sr_soft[2] & 0xF, 0);
+        CHECK_EQ((sr_soft[2] >> 4) & 0xF, 1);
+        CHECK_EQ((sr_soft[2] >> 8) & 0x1FF, 64);
+        CHECK_EQ((sr_soft[2] >> 17) & 0x7F, 19);
+    }
+
+    /* Verify RadControlVector::cast_flags packs top2_min_score in bits 1..15 and soft_margin in bits 16..31. */
+    {
+        rad::ControlVector cv{};
+        cv.n_embd = n; cv.n_layers = 4;
+        cv.scales.assign(4, 1.0f);
+        cv.cast_loaded = true; cv.cast_n_routes = 4; cv.cast_n_experts = 3;
+        cv.cast_soft_margin = 0.45f;
+        cv.cast_top2_min_score = 0.35f;
+        rad::CastDevice dev{};
+        float dummy = 0.0f;
+        dev.base = &dummy;
+        const RadControlVector view = rad::control_vector_view(cv, &dummy, &dev);
+        CHECK_EQ(view.cast_flags & 1u, 1u);
+        CHECK_EQ((view.cast_flags >> 1) & 0x7FFFu, 350u);
+        CHECK_EQ(view.cast_flags >> 16, 450u);
+
+        cv.cast_top2_min_score = 0.0f;
+        const RadControlVector view_off = rad::control_vector_view(cv, &dummy, &dev);
+        CHECK_EQ((view_off.cast_flags >> 1) & 0x7FFFu, 0u);
+        CHECK_EQ(view_off.cast_flags >> 16, 450u);
+    }
 }
 
 RAD_TEST_MAIN()

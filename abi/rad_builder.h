@@ -382,7 +382,7 @@ typedef struct RadControlVector {
     int64_t        n_layers;
     /* ---- appended for sequence-latched CAST auto-routing (mode="cast"); all zero when absent */
     const float*   cast_dir;          /* device, [n_layers, cast_n_experts, n_embd] f32 (pre-scaled) */
-    const float*   cast_router;       /* device, [(1 + cast_n_routes) * n_embd + cast_n_routes] f32 */
+    const float*   cast_router;       /* device, [(1 + cast_n_routes) * n_embd + 2 * cast_n_routes] f32 (mu, W, bias, compat) */
     const int32_t* cast_rmap;         /* device, [cast_n_routes * 3] i32 ([think_early, think_late, output]) */
     int32_t*       cast_seq_route;    /* device, [cast_max_slots] i32 (latched route per card slot) */
     int64_t        cast_router_layer; /* layer after which hc_cast_route runs (e.g. 24) */
@@ -392,7 +392,7 @@ typedef struct RadControlVector {
     int32_t        cast_first;        /* inclusive first CAST steered layer */
     int32_t        cast_last;         /* inclusive last CAST steered layer */
     float          cast_min_margin;   /* margin threshold below which route latches -1 */
-    uint32_t       cast_flags;        /* bit 0 = CAST active; bits 16..31 = soft_margin * 1000 */
+    uint32_t       cast_flags;        /* bit 0 = CAST active; bits 1..15 = top2_min_score * 1000; bits 16..31 = soft_margin * 1000 */
 } RadControlVector;
 
 /* ================================================================== weights */

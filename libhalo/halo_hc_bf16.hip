@@ -360,14 +360,15 @@ void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__
  * Sequence-latched CAST router (mode="cast"): on rows with (on[r] & 0xF) in {1, 5, 6} (last prefill
  * token or optional </think> re-route token), averages h across the hc streams per channel, computes
  * centered-normalized linear scores against rtbl=[mu, W[0..R-1], bias[0..R-1]], and latches argmax
- * (plus optional soft_margin confidence byte in bits 8..17) into seq_route[slot] on GPU. */
+ * (plus optional soft_margin confidence and dynamic top-2 blend) into seq_route[slot] on GPU. */
 __global__ __launch_bounds__(kThreads)
 void hc_cast_route_kernel(const unsigned short* __restrict__ h,
                           const float* __restrict__ rtbl,
                           const int32_t* __restrict__ on,
                           int32_t* __restrict__ seq_route,
                           long rows, long n, int hc, long hrow,
-                          int n_routes, int max_slots, float min_margin, float soft_margin) {
+                          int n_routes, int max_slots, float min_margin,
+                          float soft_margin, float top2_min_score) {
     const long r = blockIdx.x;
     if (r >= rows) return;
     const int32_t flag = on[r];
@@ -424,24 +425,60 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
     }
 
     if (threadIdx.x == 0) {
-        int best = -1;
-        float best_s = -1e30f, second_s = -1e30f;
+        int best1_r = -1, best2_r = -1;
+        float best1_s = -1e30f, best2_s = -1e30f, best3_s = -1e30f;
         for (int c = 0; c < n_routes && c < 16; ++c) {
             const float sc = s_scores[c];
-            if (sc > best_s) { second_s = best_s; best_s = sc; best = c; }
-            else if (sc > second_s) { second_s = sc; }
+            if (sc > best1_s) {
+                best3_s = best2_s;
+                best2_s = best1_s; best2_r = best1_r;
+                best1_s = sc;      best1_r = c;
+            } else if (sc > best2_s) {
+                best3_s = best2_s;
+                best2_s = sc;      best2_r = c;
+            } else if (sc > best3_s) {
+                best3_s = sc;
+            }
         }
-        const float margin = best_s - second_s;
+        bool top2_active = false;
+        if (top2_min_score > 0.0f && n_routes >= 2 && best1_r >= 0 && best2_r >= 0 &&
+            best2_s >= top2_min_score) {
+            const uint32_t cmask = (uint32_t)(int)bias[n_routes + best1_r];
+            top2_active = ((cmask >> best2_r) & 1u) != 0;
+        }
+        const float margin = top2_active
+            ? ((n_routes >= 3) ? (best1_s - best3_s) : (best1_s - 0.0f))
+            : (best1_s - best2_s);
+        int best = best1_r;
         if (n_routes > 1 && margin < min_margin) best = -1;
         int32_t out_val = best;
-        if (best >= 0 && soft_margin > 0.0f && n_routes > 1) {
-            float conf = margin / soft_margin;
-            if (conf < 0.25f) conf = 0.25f;
-            if (conf > 1.0f)  conf = 1.0f;
-            int cq = (int)(conf * 128.0f + 0.5f);
-            if (cq < 32) cq = 32;
-            if (cq > 128) cq = 128;
-            out_val = (cq << 8) | best;
+        if (best >= 0) {
+            float w1 = 1.0f;
+            int cq = 0;
+            if (soft_margin > 0.0f && n_routes > 1) {
+                float conf = margin / soft_margin;
+                if (conf < 0.25f) conf = 0.25f;
+                if (conf > 1.0f)  conf = 1.0f;
+                cq = (int)(conf * 128.0f + 0.5f);
+                if (cq < 32)  cq = 32;
+                if (cq > 128) cq = 128;
+                w1 = (float)cq * (1.0f / 128.0f);
+            }
+            int w2_q6 = 0;
+            int r2_pack = 0;
+            if (top2_active) {
+                float denom = best1_s - top2_min_score;
+                if (denom < 0.25f) denom = 0.25f;
+                float ratio = (best2_s - top2_min_score) / denom;
+                if (ratio < 0.0f) ratio = 0.0f;
+                if (ratio > 1.0f) ratio = 1.0f;
+                const float w2 = w1 * ratio;
+                w2_q6 = (int)(w2 * 64.0f + 0.5f);
+                if (w2_q6 < 0)  w2_q6 = 0;
+                if (w2_q6 > 64) w2_q6 = 64;
+                if (w2_q6 > 0) r2_pack = best2_r & 0xF;
+            }
+            out_val = (w2_q6 << 17) | (cq << 8) | (r2_pack << 4) | (best & 0xF);
         }
         seq_route[dst_idx] = out_val;
         if (per_tok && (ph == 1 || ph == 5) && slot >= 0 && slot < 256 && slot < max_slots)
@@ -451,9 +488,9 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
 
 /* ============================================================== hc_cast_add
  *
- * Sequence-latched CAST additive steering: broadcasts pre-scaled expert direction dir[expert, :]
+ * Sequence-latched CAST additive steering: broadcasts pre-scaled expert direction(s)
  * across all hc sub-streams on rows with phase in {2, 3, 4} (or {5, 6} when post_router != 0),
- * scaled by optional per-token ramp/boost factor and optional route confidence. */
+ * scaled by optional per-token ramp/boost factor and primary + optional top-2 route weights. */
 __global__ __launch_bounds__(kThreads)
 void hc_cast_add_kernel(unsigned short* __restrict__ h,
                         const float* __restrict__ dir,
@@ -479,22 +516,46 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
     if (src_idx < 0 || src_idx >= max_slots) return;
     const int32_t sr_val = seq_route[src_idx];
     if (sr_val < 0) return;
-    const int route = sr_val & 0xFF;
-    if (route >= n_routes) return;
-    const int expert = rmap[route * 3 + (phase - 2)];
-    if (expert < 0 || expert >= n_experts) return;
+    const int r1 = sr_val & 0xF;
+    const int r2 = (sr_val >> 4) & 0xF;
+    if (r1 >= n_routes) return;
 
     const int sq = (flag >> 20) & 0x3FF;
     const float step_alpha = sq ? (float)sq * (1.0f / 128.0f) : 1.0f;
-    const int cq = (sr_val >> 8) & 0x3FF;
-    const float conf_alpha = cq ? (float)cq * (1.0f / 128.0f) : 1.0f;
-    const float alpha = step_alpha * conf_alpha;
+    const int cq = (sr_val >> 8) & 0x1FF;
+    const float w1 = cq ? (float)cq * (1.0f / 128.0f) : 1.0f;
+    const int w2_q6 = (sr_val >> 17) & 0x7F;
+    const float w2 = (float)w2_q6 * (1.0f / 64.0f);
+
+    const int p_idx = phase - 2;
+    const int e1_raw = rmap[r1 * 3 + p_idx];
+    const int e1 = (e1_raw >= 0 && e1_raw < n_experts) ? e1_raw : -1;
+    int e2 = -1;
+    if (w2 > 0.0f && r2 < n_routes) {
+        const int e2_raw = rmap[r2 * 3 + p_idx];
+        if (e2_raw >= 0 && e2_raw < n_experts && e2_raw != e1) e2 = e2_raw;
+    }
+    if (e1 < 0 && e2 < 0) return;
+
+    const float eff_s1 = w1 * step_alpha;
+    const float eff_s2 = w2 * step_alpha;
 
     const long s = (long)blockIdx.x;
-    const float* __restrict__ d = dir + (long)expert * n;
     unsigned short* __restrict__ hp = h + r * hrow + s * n;
-    for (long i = threadIdx.x; i < n; i += kThreads)
-        hp[i] = f2bf(bf2f(hp[i]) + alpha * d[i]);
+    if (e1 >= 0 && e2 >= 0) {
+        const float* __restrict__ d1 = dir + (long)e1 * n;
+        const float* __restrict__ d2 = dir + (long)e2 * n;
+        for (long i = threadIdx.x; i < n; i += kThreads)
+            hp[i] = f2bf(bf2f(hp[i]) + eff_s1 * d1[i] + eff_s2 * d2[i]);
+    } else if (e1 >= 0) {
+        const float* __restrict__ d1 = dir + (long)e1 * n;
+        for (long i = threadIdx.x; i < n; i += kThreads)
+            hp[i] = f2bf(bf2f(hp[i]) + eff_s1 * d1[i]);
+    } else {
+        const float* __restrict__ d2 = dir + (long)e2 * n;
+        for (long i = threadIdx.x; i < n; i += kThreads)
+            hp[i] = f2bf(bf2f(hp[i]) + eff_s2 * d2[i]);
+    }
 }
 
 /* A wave's dot product of the LDS vector with a contiguous bf16 row, using 512-byte loads but
@@ -606,13 +667,14 @@ extern "C" int halo_rad_hc_cast_route(const RadArgs* a, RadStream stream) {
     if (rc != RAD_OK) return rc;
     const long long n_routes  = halo_geti_or(a, "n_routes", 1);
     const long long max_slots = halo_geti_or(a, "max_slots", 256);
-    const float min_margin    = (float)halo_getf(a, "min_margin", 0.0);
-    const float soft_margin   = (float)halo_getf(a, "soft_margin", 0.0);
+    const float min_margin     = (float)halo_getf(a, "min_margin", 0.0);
+    const float soft_margin    = (float)halo_getf(a, "soft_margin", 0.0);
+    const float top2_min_score = (float)halo_getf(a, "top2_min_score", 0.0);
     return HALO_EMIT(stream, hc_cast_route_kernel, dim3((unsigned)rows), dim3(kThreads), 0,
                      (const unsigned short*)h->data, (const float*)rtbl->data,
                      (const int32_t*)on->data, (int32_t*)seq->data,
                      (long)rows, (long)n, (int)hc, (long)hrow,
-                     (int)n_routes, (int)max_slots, min_margin, soft_margin);
+                     (int)n_routes, (int)max_slots, min_margin, soft_margin, top2_min_score);
 }
 
 enum { HCA_H = 0, HCA_DIR, HCA_RMAP, HCA_SEQ, HCA_ON };
