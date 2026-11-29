@@ -137,6 +137,16 @@ static const RadParamSpec pHcWrite[] = { P_INT("M"), P_INT("n"), P_INT("hc"), P_
 static const RadParamSpec pHcProject[] = { P_INT("M"), P_INT("n"), P_INT("hc"), P_F64("scale"),
                                            P_STR("dtype") };
 static const RadOperandSpec oHcProject[] = { INOUT("h"), OPD("v"), OPD("on") };
+static const RadParamSpec pHcCastRoute[] = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("max_slots"),
+    P_F64("min_margin"), P_STR("dtype")
+};
+static const RadOperandSpec oHcCastRoute[] = { OPD("h"), OPD("rtbl"), OPD("on"), INOUT("seq_route") };
+static const RadParamSpec pHcCastAdd[] = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("n_experts"),
+    P_INT("max_slots"), P_INT("post_router"), P_STR("dtype")
+};
+static const RadOperandSpec oHcCastAdd[] = { INOUT("h"), OPD("dir"), OPD("rmap"), OPD("seq_route"), OPD("on") };
 static const RadOperandSpec oHcEnter[] = { OPD("x"), OUT("h") };
 static const RadOperandSpec oHcWrite[] = { OPD("y"), OPD("inj"), INOUT("h") };
 static const RadParamSpec pMhcPre[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
@@ -1552,6 +1562,10 @@ static const RadOpSchema kSchemas[] = {
   "not read and not written, so an unprojected request is byte-identical to a deployment with no "
   "vector loaded. Positive flag `sw` reads `v + (sw - 1)` (1 is `v` itself); negative `sw` reads "
   "`v + (-sw - 1)` (-1 is `v` itself), contiguous f32." },
+{ "hc_cast_route", ARR(pHcCastRoute), ARR(oHcCastRoute),
+  "CAST sequence-latched ridge router on last prefill token; writes seq_route[slot]." },
+{ "hc_cast_add", ARR(pHcCastAdd), ARR(oHcCastAdd),
+  "CAST sequence-latched phase-gated additive expert steering over hc streams." },
 { "mtp_enter", ARR(pMtpEnter), ARR(oMtpEnter),
   "The MTP head's entry for a wide residual stream: x[k*n+i] = fc_h[i] . grouped_norm(h)[k] "
   "+ fc_e[i] . norm(e), for each of the hc sub-streams k. `ngroup` == hc is one rsqrt per "
@@ -2997,6 +3011,12 @@ SIMPLE_CAPS("ref_hc_project", "hc_project", "norm",
             "control vector: project (on > 0) or add (on < 0) over hc streams",
             DT_FLOAT, ref_hc_project,
             RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD),
+SIMPLE("ref_hc_cast_route", "hc_cast_route", "norm",
+       "CAST sequence-latched ridge router on last prefill token",
+       DT_FLOAT, ref_hc_cast_route),
+SIMPLE("ref_hc_cast_add", "hc_cast_add", "norm",
+       "CAST sequence-latched phase-gated additive expert steering",
+       DT_FLOAT, ref_hc_cast_add),
 SIMPLE("ref_layernorm", "layernorm", "norm", "layer norm with gain and bias", DT_FLOAT,
        ref_layernorm),
 SIMPLE("ref_grid_embed", "grid_embed", "elem",

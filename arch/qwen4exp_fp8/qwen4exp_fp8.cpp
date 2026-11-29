@@ -147,6 +147,8 @@ struct Layer {
      * graph. Inert (no op) when the deployment has no vector or this layer is outside its range
      * (arch/common/rad_block_hc.h). */
     HcProject    proj;
+    HcCastRoute  cast_route;
+    HcCastAdd    cast_add;
     /* The layer's calibration inputs (rad_calib_full.h, site_i8), -1 where this run records none:
      * the mixer's input (the delta net's in projection, or q, k and v) and its output projection's. */
     int          cs_in = -1, cs_o = -1;
@@ -1093,6 +1095,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The control vector's per-token switch, when this deployment found one (HcProject). All zeros
      * is the stock model, so a request that does not ask for the vector is unaffected. */
     const rad_buf proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf cast_on = HcCastRoute::declare_mask(b, nm.f("cast_on"), g, ctx->cvec);
 
     /* ---- the layers.
      *
@@ -1353,6 +1356,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* The control vector's projection for this layer, if the vector steers it. */
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long) l), g, l, ctx->cvec,
                                       proj_on, m.b_h, m.hccfg.hc));
+        RAD_ARCH_TRY(lay.cast_route.declare(b, nm.f("blk.%lld.cast_route", (long long) l), g, l,
+                                            ctx->cvec, cast_on, m.b_h, m.hccfg.hc));
+        RAD_ARCH_TRY(lay.cast_add.declare(b, nm.f("blk.%lld.cast_add", (long long) l), g, l,
+                                          ctx->cvec, cast_on, m.b_h, m.hccfg.hc));
 
         if (m.calib.records(l)) {
             /* Named by the container's weights, which is how a quantiser asks for a Hessian. */
@@ -1833,6 +1840,8 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             l.hc_ffn.write(c, T, r0(p), rn(p));
             /* The projection of this piece, before the next layer reads it. */
             l.proj.step(c, batch, r0(p), rn(p));
+            l.cast_route.step(c, batch, r0(p), rn(p));
+            l.cast_add.step(c, batch, r0(p), rn(p));
             if (nx && !ple_next) nx->hc_mix.read(c, T, r0(p), rn(p));
         }
         if (ple_next) {
@@ -1922,6 +1931,8 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         l.hc_ffn.write(c, T, 0, T);
         /* The request's control vector, on the stream the write just finished. */
         l.proj.step(c, batch, 0, T);
+        l.cast_route.step(c, batch, 0, T);
+        l.cast_add.step(c, batch, 0, T);
         dbg_resid(c, (int)li, "ffn", g.n_embd, m.b_h, m.a_x.x);
     }
     m.calib.after_step(c, T);

@@ -555,6 +555,33 @@ extern "C" int halo_shape_hc_project(const RadParam* p, int n_p, int operand, Ra
     HALO_PICK(l);
 }
 
+extern "C" int halo_shape_hc_cast_route(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t R = pi(p, n_p, "n_routes"), S = pi(p, n_p, "max_slots");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n),                                  /* h */
+        opd((uint32_t) RAD_F32, (1 + R) * n + R),           /* rtbl */
+        opd_idx(M, 1, 1, 0),                                /* on */
+        opd((uint32_t) RAD_I32, S),                         /* seq_route */
+    };
+    HALO_PICK(l);
+}
+
+extern "C" int halo_shape_hc_cast_add(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t R = pi(p, n_p, "n_routes"), E = pi(p, n_p, "n_experts"), S = pi(p, n_p, "max_slots");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n),                                  /* h, in place */
+        opd((uint32_t) RAD_F32, E * n),                     /* dir */
+        opd((uint32_t) RAD_I32, R * 3),                     /* rmap */
+        opd((uint32_t) RAD_I32, S),                         /* seq_route */
+        opd_idx(M, 1, 1, 0),                                /* on */
+    };
+    HALO_PICK(l);
+}
+
 /* hc_write's operands with the all-reduce in front; `y` is also the message. */
 extern "C" int halo_shape_ar_hc_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     return halo_shape_hc_write(p, n_p, operand, out);

@@ -486,6 +486,120 @@ void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__
     for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * d[i]);
 }
 
+/* ============================================================== hc_cast_route
+ *
+ * Sequence-latched CAST router (mode="cast"): on rows with (on[r] & 0xF) == 1 (last prefill
+ * token), computes centered-normalized linear scores against rtbl=[mu, W[0..R-1], bias[0..R-1]]
+ * across all hc*n channels and latches argmax into seq_route[slot] on GPU. Zero D2H sync. */
+__global__ __launch_bounds__(kThreads)
+void hc_cast_route_kernel(const unsigned short* __restrict__ h,
+                          const float* __restrict__ rtbl,
+                          const int32_t* __restrict__ on,
+                          int32_t* __restrict__ seq_route,
+                          long rows, long n, int hc, long hrow,
+                          int n_routes, int max_slots, float min_margin) {
+    const long r = blockIdx.x;
+    if (r >= rows) return;
+    const int32_t flag = on[r];
+    const int ph = flag & 0xF;
+    if (ph != 1 && ph != 5) return;
+    const int slot = (flag >> 8) & 0xFFF;
+    if (slot < 0 || slot >= max_slots) return;
+
+    const unsigned short* hp = h + r * hrow;
+    const float* mu = rtbl;
+    const float inv_hc = 1.0f / (float)hc;
+
+    float ss = 0.0f;
+    for (long j = threadIdx.x; j < n; j += kThreads) {
+        float hv = 0.0f;
+        for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+        const float d = hv * inv_hc - mu[j];
+        ss += d * d;
+    }
+    __shared__ float s_red[kWaves];
+    float w = r4d_wave_sum(ss);
+    if ((threadIdx.x % kWave) == 0) s_red[threadIdx.x / kWave] = w;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int k = 0; k < kWaves; ++k) tot += s_red[k];
+        s_red[0] = rsqrtf(tot + 1e-12f);
+    }
+    __syncthreads();
+    const float inv_norm = s_red[0];
+
+    const float* bias = rtbl + (long)(1 + n_routes) * n;
+    __shared__ float s_scores[8];
+    for (int c = 0; c < n_routes && c < 8; ++c) {
+        const float* wc = rtbl + (long)(1 + c) * n;
+        float acc = 0.0f;
+        for (long j = threadIdx.x; j < n; j += kThreads) {
+            float hv = 0.0f;
+            for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+            acc += (hv * inv_hc - mu[j]) * wc[j];
+        }
+        float wsum = r4d_wave_sum(acc);
+        if ((threadIdx.x % kWave) == 0) s_red[threadIdx.x / kWave] = wsum;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float tot = 0.0f;
+            for (int k = 0; k < kWaves; ++k) tot += s_red[k];
+            s_scores[c] = bias[c] + tot * inv_norm;
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        int best = -1;
+        float best_s = -1e30f, second_s = -1e30f;
+        for (int c = 0; c < n_routes && c < 8; ++c) {
+            const float sc = s_scores[c];
+            if (sc > best_s) { second_s = best_s; best_s = sc; best = c; }
+            else if (sc > second_s) { second_s = sc; }
+        }
+        if (n_routes > 1 && (best_s - second_s) < min_margin) best = -1;
+        seq_route[slot] = best;
+    }
+}
+
+/* ============================================================== hc_cast_add
+ *
+ * Sequence-latched CAST additive steering: for rows with phase in {2, 3, 4} (think_early,
+ * think_late, output), reads route = seq_route[slot], expert = rmap[route * 3 + (phase - 2)],
+ * and adds pre-scaled expert direction dir[expert * hc * n + s * n + i] into h[r, s * n + i]. */
+__global__ __launch_bounds__(kThreads)
+void hc_cast_add_kernel(unsigned short* __restrict__ h,
+                        const float* __restrict__ dir,
+                        const int32_t* __restrict__ rmap,
+                        const int32_t* __restrict__ seq_route,
+                        const int32_t* __restrict__ on,
+                        long rows, long n, int hc, long hrow,
+                        int n_routes, int n_experts, int max_slots, int post_router) {
+    const long r = blockIdx.y;
+    if (r >= rows) return;
+    const int32_t flag = on[r];
+    int phase = flag & 0xF;
+    if (phase == 5) {
+        if (!post_router) return;
+        phase = 4;  /* OUTPUT steering on prefill-last token after router_layer */
+    } else if (phase < 2 || phase > 4) {
+        return;
+    }
+    const int slot = (flag >> 8) & 0xFFF;
+    if (slot < 0 || slot >= max_slots) return;
+    const int route = seq_route[slot];
+    if (route < 0 || route >= n_routes) return;
+    const int expert = rmap[route * 3 + (phase - 2)];
+    if (expert < 0 || expert >= n_experts) return;
+
+    const long s = (long)blockIdx.x;
+    const float* __restrict__ d = dir + (long)expert * n;
+    unsigned short* __restrict__ hp = h + r * hrow + s * n;
+    for (long i = threadIdx.x; i < n; i += kThreads)
+        hp[i] = f2bf(bf2f(hp[i]) + d[i]);
+}
+
 /* A wave's dot product of the LDS vector with a contiguous bf16 row, using 512-byte loads but
  * summing in the scalar form's order.
  *
@@ -5571,6 +5685,56 @@ extern "C" int r4d_rad_hc_project(const RadArgs* a, RadStream stream) {
                     0, (unsigned short*)h->data, (const float*)v->data,
                     (const int32_t*)on->data, (long)rows, (long)n, (long)hrow,
                     (float)r4d_getf(a, "scale", 1.0));
+}
+
+enum { HCRT_H = 0, HCRT_RTBL, HCRT_ON, HCRT_SEQ };
+
+extern "C" int r4d_rad_hc_cast_route(const RadArgs* a, RadStream stream) {
+    const RadTensor* h    = r4d_opt(a, HCRT_H);
+    const RadTensor* rtbl = r4d_opt(a, HCRT_RTBL);
+    const RadTensor* on   = r4d_opt(a, HCRT_ON);
+    const RadTensor* seq  = r4d_opt(a, HCRT_SEQ);
+    if (!h || !rtbl || !on || !seq) return R4D_NO(RAD_E_INVAL);
+    R4D_DT(h, RAD_BF16); R4D_DT(rtbl, RAD_F32); R4D_DT(on, RAD_I32); R4D_DT(seq, RAD_I32);
+    long long rows = 0, n = 0, hc = 0, hrow = 0;
+    const int rc = hc_common(a, h, &rows, &n, &hc, &hrow, 1);
+    if (rc != RAD_OK) return rc;
+    long long n_routes = 1, max_slots = 256;
+    (void)r4d_geti(a, "n_routes", &n_routes);
+    (void)r4d_geti(a, "max_slots", &max_slots);
+    const float min_margin = (float)r4d_getf(a, "min_margin", 0.0);
+    return R4D_EMIT(stream, hc_cast_route_kernel, dim3((unsigned)rows), dim3(kThreads), 0,
+                    (const unsigned short*)h->data, (const float*)rtbl->data,
+                    (const int32_t*)on->data, (int32_t*)seq->data,
+                    (long)rows, (long)n, (int)hc, (long)hrow,
+                    (int)n_routes, (int)max_slots, min_margin);
+}
+
+enum { HCA_H = 0, HCA_DIR, HCA_RMAP, HCA_SEQ, HCA_ON };
+
+extern "C" int r4d_rad_hc_cast_add(const RadArgs* a, RadStream stream) {
+    const RadTensor* h    = r4d_opt(a, HCA_H);
+    const RadTensor* dir  = r4d_opt(a, HCA_DIR);
+    const RadTensor* rmap = r4d_opt(a, HCA_RMAP);
+    const RadTensor* seq  = r4d_opt(a, HCA_SEQ);
+    const RadTensor* on   = r4d_opt(a, HCA_ON);
+    if (!h || !dir || !rmap || !seq || !on) return R4D_NO(RAD_E_INVAL);
+    R4D_DT(h, RAD_BF16); R4D_DT(dir, RAD_F32); R4D_DT(rmap, RAD_I32);
+    R4D_DT(seq, RAD_I32); R4D_DT(on, RAD_I32);
+    long long rows = 0, n = 0, hc = 0, hrow = 0;
+    const int rc = hc_common(a, h, &rows, &n, &hc, &hrow, 1);
+    if (rc != RAD_OK) return rc;
+    long long n_routes = 1, n_experts = 1, max_slots = 256, post_router = 0;
+    (void)r4d_geti(a, "n_routes", &n_routes);
+    (void)r4d_geti(a, "n_experts", &n_experts);
+    (void)r4d_geti(a, "max_slots", &max_slots);
+    (void)r4d_geti(a, "post_router", &post_router);
+    return R4D_EMIT(stream, hc_cast_add_kernel, dim3((unsigned)hc, (unsigned)rows), dim3(kThreads),
+                    0, (unsigned short*)h->data, (const float*)dir->data,
+                    (const int32_t*)rmap->data, (const int32_t*)seq->data,
+                    (const int32_t*)on->data,
+                    (long)rows, (long)n, (int)hc, (long)hrow,
+                    (int)n_routes, (int)n_experts, (int)max_slots, (int)post_router);
 }
 
 enum { MTE_H = 0, MTE_E, MTE_WH, MTE_WE, MTE_FCH, MTE_FCE, MTE_X };

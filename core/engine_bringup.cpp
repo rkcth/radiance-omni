@@ -16,6 +16,7 @@
 
 #include "build/startup.h"
 #include "build/rad_build.h"
+#include "sched/derive.h"
 #include "device/device.h"
 #include "device/directio.h"
 #include "format/radfile.h"
@@ -1193,16 +1194,38 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
     table.scales = base;
     table.dir.assign((size_t)n * (size_t)slots->block_elems(), 0.0f);
     if (!file.empty()) {
-        std::vector<float> rows;
-        int rc = control_vector_fold(cv, &rows, &why, &base);
-        if (rc == RAD_OK) rc = slots->seed(kCvecDefaultSlot, cv, &why);
-        if (rc != RAD_OK) {
-            RAD_ERR("--control-vector-slots: %s: %s", file.c_str(), why.c_str());
-            return RAD_E_INVAL;
+        if (cv.mode == CvecMode::Cast) {
+            /* CAST lives in its own device allocation alongside the N manual slots, so manual
+             * uploads like "refusal", "prose-spare", or custom vectors remain 100% independent. */
+            table.mode              = CvecMode::Cast;
+            table.cast_loaded       = cv.cast_loaded;
+            table.cast_router_layer = cv.cast_router_layer;
+            table.cast_n_routes     = cv.cast_n_routes;
+            table.cast_n_experts    = cv.cast_n_experts;
+            table.cast_first        = cv.cast_first;
+            table.cast_last         = cv.cast_last;
+            table.cast_think_after  = cv.cast_think_after;
+            table.cast_min_margin   = cv.cast_min_margin;
+            table.cast_route_names  = std::move(cv.cast_route_names);
+            table.cast_expert_names = std::move(cv.cast_expert_names);
+            table.cast_router_data  = std::move(cv.cast_router_data);
+            table.cast_dir_data     = std::move(cv.cast_dir_data);
+            table.cast_rmap         = std::move(cv.cast_rmap);
+            table.cast_salt         = cv.cast_salt;
+            table.n_dirs            = cv.n_dirs;
+            table.path              = file;
+        } else {
+            std::vector<float> rows;
+            int rc = control_vector_fold(cv, &rows, &why, &base);
+            if (rc == RAD_OK) rc = slots->seed(kCvecDefaultSlot, cv, &why);
+            if (rc != RAD_OK) {
+                RAD_ERR("--control-vector-slots: %s: %s", file.c_str(), why.c_str());
+                return RAD_E_INVAL;
+            }
+            std::copy(rows.begin(), rows.end(), table.dir.begin());
+            table.n_dirs = cv.n_dirs;
+            table.path = file;
         }
-        std::copy(rows.begin(), rows.end(), table.dir.begin());
-        table.n_dirs = cv.n_dirs;
-        table.path = file;
     }
     cvec_ = std::move(table);
     cvec_slots_ = std::move(slots);
@@ -1637,6 +1660,8 @@ int Engine::declare() {
     }
     if (cvec_.loaded()) {
         cvec_views_.assign(ranks_.size(), RadControlVector{});
+        cast_devs_.assign(ranks_.size(), CastDevice{});
+        if (cvec_.has_cast()) cvec_set_cast_think_after(cvec_.cast_think_after);
         /* With slots each request carries its slot's salt (Request::cvec_salt). */
         cvec_salt_ = cvec_slots_ ? 0 : control_vector_salt(cvec_);
         /* The request default; --kld-record / --kld-ref score documents with it, as they serve no
@@ -1645,11 +1670,19 @@ int Engine::declare() {
         cvec_default_.store(default_on);
         if (cvec_slots_) {
             const bool filled = cvec_slots_->has(kCvecDefaultSlot);
-            RAD_INFO("control vectors: %d slots of %lld x %lld; slot '%s' %s%s -- default %s",
-                     cvec_slots_->size(), (long long) cvec_.n_layers, (long long) cvec_.n_embd,
-                     kCvecDefaultSlot, filled ? "holds " : "is empty",
-                     filled ? cvec_.path.c_str() : " (upload one: POST /admin/control-vectors)",
-                     default_on ? "ON" : "off");
+            if (cvec_.has_cast()) {
+                RAD_INFO("control vectors: CAST auto-router (%d routes, %d experts, router L%d, "
+                         "steered L%d..%d, think_after=%lld) + %d manual slots -- default %s",
+                         cvec_.cast_n_routes, cvec_.cast_n_experts, cvec_.cast_router_layer,
+                         cvec_.cast_first, cvec_.cast_last, (long long) cvec_.cast_think_after,
+                         cvec_slots_->size(), default_on ? "ON (auto)" : "off");
+            } else {
+                RAD_INFO("control vectors: %d slots of %lld x %lld; slot '%s' %s%s -- default %s",
+                         cvec_slots_->size(), (long long) cvec_.n_layers, (long long) cvec_.n_embd,
+                         kCvecDefaultSlot, filled ? "holds " : "is empty",
+                         filled ? cvec_.path.c_str() : " (upload one: POST /admin/control-vectors)",
+                         default_on ? "ON" : "off");
+            }
             decide("control vectors", std::to_string(cvec_slots_->size()) + " slots",
                    "--control-vector-slots; uploads last until the model is unloaded");
         } else {
@@ -1704,7 +1737,14 @@ int Engine::declare() {
                     st[(size_t)ri] = RAD_E_DEVICE;
                     return;
                 }
-                cvec_views_[(size_t)ri] = control_vector_view(cvec_, d);
+                if (cvec_.has_cast()) {
+                    if (!control_vector_upload_cast(cvec_, ri, &cast_devs_[(size_t)ri])) {
+                        st[(size_t)ri] = RAD_E_DEVICE;
+                        return;
+                    }
+                }
+                cvec_views_[(size_t)ri] = control_vector_view(
+                    cvec_, d, cvec_.has_cast() ? &cast_devs_[(size_t)ri] : nullptr);
             }
             const RadBuildCtx bc = build_ctx(ri, cfg_.max_tok);
             LoraDeclare ld;

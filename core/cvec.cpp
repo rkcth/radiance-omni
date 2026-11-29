@@ -94,25 +94,35 @@ int control_vector_discover(const std::string& model_path, const std::string& ar
 
 
 const char* control_vector_mode_name(CvecMode m) {
+    if (m == CvecMode::Cast) return "cast";
     return m == CvecMode::Add ? "add" : "project";
 }
 
 bool control_vector_mode_parse(const std::string& s, CvecMode* out) {
     if (s == "project") { if (out) *out = CvecMode::Project; return true; }
     if (s == "add")     { if (out) *out = CvecMode::Add;     return true; }
+    if (s == "cast")    { if (out) *out = CvecMode::Cast;    return true; }
     return false;
 }
 
 /* The package's own JSON beside the vector (`<stem>.json`), the only place the operation's
  * parameters are stated: `{"mode": "project", "scale": 1.0, "layer_range": [4, 44]}` for the
- * published Flash-Next vector. Absent, the defaults apply. A file that is not JSON or names a mode
- * other than `project` or `add` is refused. */
+ * published Flash-Next vector, or `{"mode": "cast", "cast": {...}}` for CAST auto-routing. */
 namespace {
 
 struct PackageJson {
-    int      first = 0, last = -1;   /* -1: not stated */
-    float    scale = 1.0f;
-    CvecMode mode  = CvecMode::Project;
+    int                      first = 0, last = -1;   /* -1: not stated */
+    float                    scale = 1.0f;
+    CvecMode                 mode  = CvecMode::Project;
+    int                      cast_router_layer = -1;
+    int                      cast_n_routes = 0;
+    int                      cast_n_experts = 0;
+    int64_t                  cast_think_after = 24;
+    float                    cast_min_margin = 0.0f;
+    std::vector<std::string> cast_route_names;
+    std::vector<std::string> cast_expert_names;
+    std::vector<float>       cast_router_bias;
+    std::vector<int32_t>     cast_rmap;
 };
 
 int read_package_json(const std::string& gguf_path, PackageJson* out, std::string* why) {
@@ -131,7 +141,7 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
             if (!m->is_string() || !control_vector_mode_parse(m->get<std::string>(), &out->mode)) {
                 *why = "control vector " + path + ": mode '" +
                        (m->is_string() ? m->get<std::string>() : m->dump()) +
-                       "'; only 'project' and 'add' are implemented";
+                       "'; only 'project', 'add', and 'cast' are implemented";
                 return RAD_E_UNSUPPORTED;
             }
         }
@@ -143,6 +153,42 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
         }
         if (const auto s = j.find("scale"); s != j.end() && s->is_number())
             out->scale = (float) s->get<double>();
+        if (out->mode == CvecMode::Cast) {
+            const auto cj = j.find("cast");
+            if (cj == j.end() || !cj->is_object()) {
+                *why = "control vector " + path + ": mode 'cast' requires a 'cast' object";
+                return RAD_E_INVAL;
+            }
+            if (const auto v = cj->find("router_layer"); v != cj->end() && v->is_number_integer())
+                out->cast_router_layer = v->get<int>();
+            if (const auto v = cj->find("n_routes"); v != cj->end() && v->is_number_integer())
+                out->cast_n_routes = v->get<int>();
+            if (const auto v = cj->find("n_experts"); v != cj->end() && v->is_number_integer())
+                out->cast_n_experts = v->get<int>();
+            if (const auto v = cj->find("think_after"); v != cj->end() && v->is_number_integer())
+                out->cast_think_after = std::max<int64_t>(0, v->get<int64_t>());
+            if (const auto v = cj->find("min_margin"); v != cj->end() && v->is_number())
+                out->cast_min_margin = (float) v->get<double>();
+            if (const auto v = cj->find("route_names"); v != cj->end() && v->is_array())
+                for (const auto& x : *v)
+                    if (x.is_string()) out->cast_route_names.push_back(x.get<std::string>());
+            if (const auto v = cj->find("expert_names"); v != cj->end() && v->is_array())
+                for (const auto& x : *v)
+                    if (x.is_string()) out->cast_expert_names.push_back(x.get<std::string>());
+            if (const auto v = cj->find("router_bias"); v != cj->end() && v->is_array())
+                for (const auto& x : *v)
+                    if (x.is_number()) out->cast_router_bias.push_back((float) x.get<double>());
+            if (const auto v = cj->find("route_map"); v != cj->end() && v->is_array()) {
+                for (const auto& row : *v) {
+                    if (!row.is_array() || row.size() != 3) {
+                        *why = "control vector " + path + ": cast.route_map rows must have 3 ints";
+                        return RAD_E_INVAL;
+                    }
+                    for (int k = 0; k < 3; ++k)
+                        out->cast_rmap.push_back(row[(size_t) k].get<int32_t>());
+                }
+            }
+        }
     } catch (const std::exception& e) {
         *why = "control vector " + path + ": not readable JSON (" + e.what() + ")";
         return RAD_E_INVAL;
@@ -180,6 +226,125 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         return fail("control vector " + path + ": the vector is for architecture '" + hint +
                     "', this container is '" + arch + "' -- a direction from another model's "
                     "residual basis would move hidden states along a meaningless axis");
+
+    if (!pj_why.empty()) return fail(pj_why);
+
+    /* ---- CAST auto-routing package (mode == "cast") ---- */
+    if (pj.mode == CvecMode::Cast) {
+        const int R = pj.cast_n_routes;
+        const int E = pj.cast_n_experts;
+        const int rl = pj.cast_router_layer;
+        if (R < 1 || R > kCastMaxRoutes)
+            return fail("control vector " + path + ": cast.n_routes must be 1.." +
+                        std::to_string(kCastMaxRoutes));
+        if (E < 1 || E > kCastMaxExperts)
+            return fail("control vector " + path + ": cast.n_experts must be 1.." +
+                        std::to_string(kCastMaxExperts));
+        if (rl < 1 || rl >= n_model_layers)
+            return fail("control vector " + path + ": cast.router_layer outside model layers");
+        if ((int) pj.cast_router_bias.size() != R)
+            return fail("control vector " + path + ": cast.router_bias length != n_routes");
+        if ((int) pj.cast_rmap.size() != R * 3)
+            return fail("control vector " + path + ": cast.route_map length != n_routes * 3");
+        for (int32_t e : pj.cast_rmap)
+            if (e < -1 || e >= E)
+                return fail("control vector " + path + ": cast.route_map expert index out of range");
+
+        const GgufTensor* t_mu = f.tensor("router.mu");
+        const GgufTensor* t_w  = f.tensor("router.w");
+        if (!t_mu || !t_w)
+            return fail("control vector " + path + ": CAST package missing router.mu or router.w");
+        if (gguf_to_rad_dtype(t_mu->ggml_type) != RAD_F32 || t_mu->n_dims != 1 ||
+            t_mu->ne[0] != n_embd)
+            return fail("control vector " + path + ": router.mu must be F32 [n_embd]");
+        if (gguf_to_rad_dtype(t_w->ggml_type) != RAD_F32 || t_w->n_dims != 2 ||
+            t_w->ne[0] != n_embd || t_w->ne[1] != R)
+            return fail("control vector " + path + ": router.w must be F32 [n_embd, n_routes]");
+        const float* d_mu = (const float*) f.tensor_data(*t_mu);
+        const float* d_w  = (const float*) f.tensor_data(*t_w);
+        if (!d_mu || !d_w)
+            return fail("control vector " + path + ": router.mu/router.w outside file");
+
+        int64_t n_dir = 0, dir_first = -1, dir_last = -1;
+        for (const GgufTensor& t : f.tensors()) {
+            if (t.name == "router.mu" || t.name == "router.w") continue;
+            if (t.name.rfind("direction.", 0) != 0)
+                return fail("control vector " + path + ": unexpected tensor '" + t.name + "'");
+            const std::string num = t.name.substr(10);
+            int64_t layer = -1;
+            try { layer = std::stoll(num); } catch (...) { layer = -1; }
+            if (layer < 1 || layer >= n_model_layers)
+                return fail("control vector " + path + ": " + t.name + " outside model layers");
+            if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32 || t.n_dims != 2 ||
+                t.ne[0] != n_embd || t.ne[1] != E)
+                return fail("control vector " + path + ": " + t.name +
+                            " must be F32 [n_embd, n_experts]");
+            if (dir_first < 0 || layer < dir_first) dir_first = layer;
+            if (layer > dir_last) dir_last = layer;
+            ++n_dir;
+        }
+        if (n_dir == 0) return fail("control vector " + path + ": no direction.<l> tensors");
+        int first = pj.last < 0 ? (int) dir_first : pj.first;
+        int last  = pj.last < 0 ? (int) dir_last  : pj.last;
+        if (tune.first) first = *tune.first;
+        if (tune.last)  last  = *tune.last;
+        const float scale = tune.strength ? *tune.strength : pj.scale;
+        if (first < 1 || last < first || last >= n_model_layers)
+            return fail("control vector " + path + ": invalid CAST layer_range");
+        if (scale == 0.0f || !std::isfinite(scale))
+            return fail("control vector " + path + ": invalid CAST scale");
+
+        out->n_embd = n_embd;
+        out->n_layers = n_model_layers;
+        out->n_dirs = n_dir;
+        out->first = first;
+        out->last = last;
+        out->user_scale = scale;
+        out->mode = CvecMode::Cast;
+        out->path = path;
+        out->dir.assign((size_t)(n_model_layers * n_embd), 0.0f);
+        out->scales.assign((size_t)n_model_layers, 0.0f);
+        out->norms.assign((size_t)n_model_layers, 0.0f);
+
+        out->cast_loaded = true;
+        out->cast_router_layer = rl;
+        out->cast_n_routes = R;
+        out->cast_n_experts = E;
+        out->cast_first = first;
+        out->cast_last = last;
+        out->cast_think_after = pj.cast_think_after;
+        out->cast_min_margin = pj.cast_min_margin;
+        out->cast_route_names = pj.cast_route_names;
+        out->cast_expert_names = pj.cast_expert_names;
+        out->cast_rmap = pj.cast_rmap;
+
+        /* Router table: [mu (n_embd), W[0..R-1] (R * n_embd), bias[0..R-1] (R)] */
+        out->cast_router_data.resize((size_t)((1 + R) * n_embd + R));
+        std::memcpy(out->cast_router_data.data(), d_mu, (size_t)n_embd * sizeof(float));
+        std::memcpy(out->cast_router_data.data() + n_embd, d_w, (size_t)(R * n_embd) * sizeof(float));
+        std::memcpy(out->cast_router_data.data() + (1 + R) * n_embd,
+                    pj.cast_router_bias.data(), (size_t)R * sizeof(float));
+
+        /* Expert table: [n_layers, E, n_embd] pre-scaled by `scale`, zero outside [first, last]. */
+        out->cast_dir_data.assign((size_t)(n_model_layers * E * n_embd), 0.0f);
+        for (int64_t l = first; l <= last; ++l) {
+            const GgufTensor* t = f.tensor("direction." + std::to_string(l));
+            if (!t)
+                return fail("control vector " + path + ": missing direction." + std::to_string(l));
+            const float* src = (const float*) f.tensor_data(*t);
+            if (!src) return fail("control vector " + path + ": direction." + std::to_string(l) + " outside file");
+            float* dst = out->cast_dir_data.data() + (size_t)(l * E * n_embd);
+            for (int64_t i = 0; i < E * n_embd; ++i) dst[i] = src[i] * scale;
+            out->scales[(size_t)l] = 1.0f;
+            out->norms[(size_t)l] = 1.0f;
+        }
+        uint64_t ch = fnv("cast", 4);
+        ch = fnv(out->cast_router_data.data(), out->cast_router_data.size() * sizeof(float), ch);
+        ch = fnv(out->cast_dir_data.data(), out->cast_dir_data.size() * sizeof(float), ch);
+        ch = fnv(out->cast_rmap.data(), out->cast_rmap.size() * sizeof(int32_t), ch);
+        out->cast_salt = ch | 1ull;
+        return RAD_OK;
+    }
 
     /* The file's directions: direction.<l>, one dimensional, F32, n_embd wide. Anything else is
      * refused rather than skipped, because a quietly missing layer is a differently steered model. */
@@ -422,13 +587,85 @@ int control_vector_load_upload(const std::string& path, const std::string& arch,
     return load_buffer(std::move(bytes), path, pj, arch, n_embd, n_model_layers, tune, out, err);
 }
 
-RadControlVector control_vector_view(const ControlVector& cv, const float* dir_device) {
+RadControlVector control_vector_view(const ControlVector& cv, const float* dir_device,
+                                     const CastDevice* cast_dev) {
     RadControlVector v{};
     v.dir = dir_device;
     v.scales = cv.scales.data();
     v.n_embd = cv.n_embd;
     v.n_layers = cv.n_layers;
+    if (cast_dev && cast_dev->base && cv.has_cast()) {
+        v.cast_dir          = cast_dev->dir;
+        v.cast_router       = cast_dev->router;
+        v.cast_rmap         = cast_dev->rmap;
+        v.cast_seq_route    = cast_dev->seq_route;
+        v.cast_router_layer = cv.cast_router_layer;
+        v.cast_n_routes     = cv.cast_n_routes;
+        v.cast_n_experts    = cv.cast_n_experts;
+        v.cast_max_slots    = kCastMaxSeqSlots;
+        v.cast_first        = cv.cast_first;
+        v.cast_last         = cv.cast_last;
+        v.cast_min_margin   = cv.cast_min_margin;
+        v.cast_flags        = 1u;
+    }
     return v;
+}
+
+bool control_vector_upload_cast(const ControlVector& cv, int rank, CastDevice* out) {
+    if (!out || !cv.has_cast()) return false;
+    *out = CastDevice{};
+    auto align64 = [](int64_t x) { return (x + 63) & ~63ll; };
+    const int64_t b_dir    = (int64_t) cv.cast_dir_data.size() * 4;
+    const int64_t b_router = (int64_t) cv.cast_router_data.size() * 4;
+    const int64_t b_rmap   = (int64_t) cv.cast_rmap.size() * 4;
+    const int64_t b_seq    = (int64_t) kCastMaxSeqSlots * 4;
+    const int64_t off_dir    = 0;
+    const int64_t off_router = align64(off_dir + b_dir);
+    const int64_t off_rmap   = align64(off_router + b_router);
+    const int64_t off_seq    = align64(off_rmap + b_rmap);
+    const int64_t total      = align64(off_seq + b_seq);
+
+    std::vector<uint8_t> staging((size_t) total, 0);
+    std::memcpy(staging.data() + off_dir,    cv.cast_dir_data.data(),    (size_t) b_dir);
+    std::memcpy(staging.data() + off_router, cv.cast_router_data.data(), (size_t) b_router);
+    std::memcpy(staging.data() + off_rmap,   cv.cast_rmap.data(),        (size_t) b_rmap);
+    int32_t* seq_init = (int32_t*)(staging.data() + off_seq);
+    for (int i = 0; i < kCastMaxSeqSlots; ++i) seq_init[i] = -1;
+
+    void* d = rad_dev_alloc(total, RAD_MEM_DEVICE);
+    if (!d) {
+        RAD_ERR("control vector CAST: rank %d: could not allocate %.2f MiB", rank,
+                (double) total / (1024.0 * 1024.0));
+        return false;
+    }
+    RadStream s = nullptr;
+    if (rad_stream_create(&s, 0) < 0) {
+        rad_dev_free(d, RAD_MEM_DEVICE);
+        return false;
+    }
+    const int rc = rad_memcpy_async(d, staging.data(), total, s);
+    rad_stream_sync(s);
+    rad_stream_destroy(s);
+    if (rc < 0) {
+        RAD_ERR("control vector CAST: rank %d: upload failed: %s", rank, rad_dev_last_error());
+        rad_dev_free(d, RAD_MEM_DEVICE);
+        return false;
+    }
+    uint8_t* p = (uint8_t*) d;
+    out->base      = d;
+    out->dir       = (const float*)(p + off_dir);
+    out->router    = (const float*)(p + off_router);
+    out->rmap      = (const int32_t*)(p + off_rmap);
+    out->seq_route = (int32_t*)(p + off_seq);
+    out->bytes     = total;
+    return true;
+}
+
+void control_vector_free_cast(CastDevice* cd) {
+    if (cd && cd->base) {
+        rad_dev_free(cd->base, RAD_MEM_DEVICE);
+        *cd = CastDevice{};
+    }
 }
 
 const float* control_vector_upload(const ControlVector& cv, int rank) {
@@ -459,6 +696,7 @@ const float* control_vector_upload(const ControlVector& cv, int rank) {
 
 uint64_t control_vector_salt(const ControlVector& cv) {
     if (!cv.loaded()) return 0;
+    if (cv.mode == CvecMode::Cast && cv.cast_salt) return cv.cast_salt;
     uint64_t h = hash_table(cv);
     if (cv.mode == CvecMode::Add) h = fnv("add", 3, h);
     return h | 1ull;

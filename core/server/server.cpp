@@ -558,33 +558,60 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
         }
     }
 
-    /* With slots a projected request claims the slot(s) it names, `default` for true, the runtime
-     * default and the variant's name. One claim per slot for the HTTP request, shared by its
-     * choices; dropped here if nothing is submitted, else by the scheduler as it closes them. */
-    CvecSlots::Lease cvec, cvec2;
-    if (projection_on && deps_.control_vector.acquire) {
-        auto acquire_slot = [&](const std::string& name, CvecSlots::Lease* out) -> int {
-            std::string why;
-            const int rc = deps_.control_vector.acquire(name, out, &why);
-            if (rc == RAD_OK) return RAD_OK;
-            if (rc == RAD_E_NOTFOUND) {
-                *err = err_bad("control_vector", why + "; GET /admin/control-vectors lists the "
-                                                       "loaded ones");
-                return RAD_E_INVAL;
+    /* With slots a projected request claims the slot(s) it names, `default`/`auto` for true, the
+     * runtime default and the variant's name. Up to 3 manual slots may be stacked, and `auto`
+     * activates sequence-latched CAST routing independently (or composed alongside manual slots). */
+    CvecSlots::Lease cvec, cvec2, cvec3;
+    bool use_cast = false;
+    bool manual_on = false;
+    const bool has_cast = deps_.control_vector.has_cast && deps_.control_vector.has_cast();
+    if (projection_on) {
+        if (deps_.control_vector.acquire) {
+            auto acquire_slot = [&](const std::string& name, CvecSlots::Lease* out) -> int {
+                std::string why;
+                const int rc = deps_.control_vector.acquire(name, out, &why);
+                if (rc == RAD_OK) return RAD_OK;
+                if (rc == RAD_E_NOTFOUND) {
+                    *err = err_bad("control_vector", why + "; GET /admin/control-vectors lists the "
+                                                           "loaded ones");
+                    return RAD_E_INVAL;
+                }
+                ApiError e;
+                e.status = rc == RAD_E_STATE ? 409 : 500;
+                e.type = rc == RAD_E_STATE ? "conflict_error" : "internal_server_error";
+                e.param = "control_vector";
+                e.message = why;
+                *err = e;
+                return rc;
+            };
+            std::vector<std::string> req_names;
+            if (!r.control_vector_name.empty())  req_names.push_back(r.control_vector_name);
+            if (!r.control_vector_name2.empty()) req_names.push_back(r.control_vector_name2);
+            if (!r.control_vector_name3.empty()) req_names.push_back(r.control_vector_name3);
+            if (req_names.empty()) {
+                if (has_cast) {
+                    use_cast = true;
+                } else {
+                    RAD_TRY(acquire_slot(std::string(kCvecDefaultSlot), &cvec));
+                    manual_on = true;
+                }
+            } else {
+                std::vector<std::string> manual_names;
+                for (const std::string& nm : req_names) {
+                    if (has_cast && (nm == kCvecAutoSlot || nm == kCvecDefaultSlot)) {
+                        use_cast = true;
+                    } else {
+                        manual_names.push_back(nm);
+                    }
+                }
+                if (manual_names.size() >= 1) { RAD_TRY(acquire_slot(manual_names[0], &cvec));  manual_on = true; }
+                if (manual_names.size() >= 2) { RAD_TRY(acquire_slot(manual_names[1], &cvec2)); }
+                if (manual_names.size() >= 3) { RAD_TRY(acquire_slot(manual_names[2], &cvec3)); }
             }
-            ApiError e;
-            e.status = rc == RAD_E_STATE ? 409 : 500;
-            e.type = rc == RAD_E_STATE ? "conflict_error" : "internal_server_error";
-            e.param = "control_vector";
-            e.message = why;
-            *err = e;
-            return rc;
-        };
-        const std::string name =
-            r.control_vector_name.empty() ? std::string(kCvecDefaultSlot) : r.control_vector_name;
-        RAD_TRY(acquire_slot(name, &cvec));
-        if (!r.control_vector_name2.empty())
-            RAD_TRY(acquire_slot(r.control_vector_name2, &cvec2));
+        } else {
+            if (has_cast) use_cast = true;
+            else manual_on = true;
+        }
     }
 
     int idx = 0;
@@ -609,11 +636,18 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             Request rq;
             rq.prompt = r.prompts[p].tokens;
             rq.sp = r.sp;
-            rq.sp.use_control_vector = projection_on;
+            rq.sp.use_control_vector = manual_on;
+            rq.use_cast = use_cast;
             rq.cvec_offset = cvec.offset;
-            rq.cvec_salt = cvec2.hold ? control_vector_combine_salt(cvec.salt, cvec2.salt)
-                                      : cvec.salt;
-            rq.cvec_add = projection_on &&
+            uint64_t combined_salt = cvec.salt;
+            if (cvec2.hold) combined_salt = control_vector_combine_salt(combined_salt, cvec2.salt);
+            if (cvec3.hold) combined_salt = control_vector_combine_salt(combined_salt, cvec3.salt);
+            if (use_cast && deps_.control_vector.cast_salt) {
+                const uint64_t cs = deps_.control_vector.cast_salt();
+                combined_salt = combined_salt ? control_vector_combine_salt(combined_salt, cs) : cs;
+            }
+            rq.cvec_salt = combined_salt;
+            rq.cvec_add = manual_on &&
                           (deps_.control_vector.acquire
                                ? cvec.mode == CvecMode::Add
                                : (deps_.control_vector.is_add && deps_.control_vector.is_add()));
@@ -622,6 +656,10 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.cvec_offset2 = cvec2.offset;
             rq.cvec_add2 = cvec2.hold && cvec2.mode == CvecMode::Add;
             rq.cvec_hold2 = cvec2.hold;
+            rq.cvec_on3 = (bool)cvec3.hold;
+            rq.cvec_offset3 = cvec3.offset;
+            rq.cvec_add3 = cvec3.hold && cvec3.mode == CvecMode::Add;
+            rq.cvec_hold3 = cvec3.hold;
             /* Distinct seeds per choice, or `n` identical completions. An offset suffices: the
              * sampler's stream is seeded, not chained. */
             rq.sp.seed = r.sp.seed + (uint64_t)k;

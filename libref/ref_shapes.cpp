@@ -511,6 +511,32 @@ int ref_hc_project_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     return o.finish("hc_project", operand, out);
 }
 
+int ref_hc_cast_route_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M  = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t hc = gi(p, n_p, "hc", 1), R = gi(p, n_p, "n_routes", 1), S = gi(p, n_p, "max_slots", 256);
+    Opd o;
+    o.t(D, { M, hc * n });
+    o.t((uint32_t) RAD_F32, { (1 + R) * n + R });
+    o.t((uint32_t) RAD_I32, { M });
+    o.t((uint32_t) RAD_I32, { S });
+    return o.finish("hc_cast_route", operand, out);
+}
+
+int ref_hc_cast_add_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M  = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t hc = gi(p, n_p, "hc", 1), R = gi(p, n_p, "n_routes", 1);
+    const int64_t E  = gi(p, n_p, "n_experts", 1), S = gi(p, n_p, "max_slots", 256);
+    Opd o;
+    o.t(D, { M, hc * n });
+    o.t((uint32_t) RAD_F32, { E * n });
+    o.t((uint32_t) RAD_I32, { R * 3 });
+    o.t((uint32_t) RAD_I32, { S });
+    o.t((uint32_t) RAD_I32, { M });
+    return o.finish("hc_cast_add", operand, out);
+}
+
 int ref_mtp_enter_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M  = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);

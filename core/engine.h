@@ -1027,6 +1027,7 @@ private:
      * reused by a step that would compute different hidden states from the same tokens. */
     ControlVector                  cvec_;
     std::vector<RadControlVector>  cvec_views_;
+    std::vector<CastDevice>        cast_devs_;
     /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
      * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
     std::unique_ptr<CvecSlots>     cvec_slots_;

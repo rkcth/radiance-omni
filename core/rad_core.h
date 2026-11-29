@@ -773,12 +773,20 @@ struct Request {
     uint64_t             cvec_salt = 0;
     bool                 cvec_add = false;
     std::shared_ptr<void> cvec_hold;
-    /* Optional second stacked control-vector slot (applied right after pass 1 on every steered
-     * layer, e.g. project refusal then add style). Only valid with --control-vector-slots. */
+    /* Optional second and third stacked control-vector slots (applied in order after pass 1 on
+     * every steered layer, e.g. ["refusal", "prose-spare", "<custom>"]). */
     bool                 cvec_on2 = false;
     int32_t              cvec_offset2 = 0;
     bool                 cvec_add2 = false;
     std::shared_ptr<void> cvec_hold2;
+    bool                 cvec_on3 = false;
+    int32_t              cvec_offset3 = 0;
+    bool                 cvec_add3 = false;
+    std::shared_ptr<void> cvec_hold3;
+    /* Sequence-latched CAST auto-routing (mode="cast"); independent of manual slots above so
+     * manual overrides like ["refusal", "prose-spare", "custom"] never trigger CAST, while
+     * ["refusal", "auto"] composes both. */
+    bool                 use_cast = false;
     std::vector<int32_t> prompt;
     std::vector<int32_t> output;
     SamplingParams       sp;

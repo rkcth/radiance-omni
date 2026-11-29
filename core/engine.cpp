@@ -14,6 +14,7 @@
 
 #include "build/startup.h"
 #include "build/rad_build.h"
+#include "sched/derive.h"
 #include "device/device.h"
 #include "format/radfile.h"
 #include "gen_config.h"
@@ -999,13 +1000,17 @@ Engine::~Engine() {
      * allocator is per device. */
     for (const auto& r : ranks_) {
         if (!r || (size_t) r->index >= cvec_views_.size()) continue;
-        const float* d = cvec_views_[(size_t) r->index].dir;
-        if (!d) continue;
         if (rad_dev_set(r->device) < 0) continue;
-        rad_dev_free((void*) d, RAD_MEM_DEVICE);
-        cvec_views_[(size_t) r->index].dir = nullptr;
+        const float* d = cvec_views_[(size_t) r->index].dir;
+        if (d) {
+            rad_dev_free((void*) d, RAD_MEM_DEVICE);
+            cvec_views_[(size_t) r->index].dir = nullptr;
+        }
+        if ((size_t) r->index < cast_devs_.size() && cast_devs_[(size_t) r->index].base)
+            control_vector_free_cast(&cast_devs_[(size_t) r->index]);
     }
     cvec_views_.clear();
+    cast_devs_.clear();
     /* --profile-ops prints its final table here, the last point where the program still holds
      * the op table the rows name. */
     if (cfg_.profile_ops) for (auto& r : ranks_) r->ctx.dump_profile();
@@ -1799,6 +1804,25 @@ int Engine::step_loop() {
         }
 
         if (t_on) phase_mark(PH_SAVE);
+        /* Optional CAST routing trace (only active when RADIANCE_CAST_TRACE=1; zero sync otherwise). */
+        if (cvec_.has_cast() && !cast_devs_.empty() && cast_devs_[0].seq_route) {
+            const std::vector<int32_t> trace_slots = cvec_take_cast_route_slots();
+            if (!trace_slots.empty()) {
+                int32_t routes_h[kCastMaxSeqSlots];
+                if (rad_memcpy_async(routes_h, cast_devs_[0].seq_route,
+                                     sizeof(routes_h), ranks_[0]->ctx.stream()) >= 0) {
+                    rad_stream_sync(ranks_[0]->ctx.stream());
+                    for (int32_t card : trace_slots) {
+                        if (card < 0 || card >= kCastMaxSeqSlots) continue;
+                        const int32_t rt = routes_h[card];
+                        const char* rn = (rt >= 0 && (size_t)rt < cvec_.cast_route_names.size())
+                                             ? cvec_.cast_route_names[(size_t)rt].c_str()
+                                             : "none";
+                        RAD_INFO("cast: card=%d -> route=%d (%s)", card, rt, rn);
+                    }
+                }
+            }
+        }
         /* Queue the drafter's passes behind the step before waiting: the card computes acceptance
          * itself and every pass reads it there (sched/advance.h), so one wait covers the whole
          * step. */
@@ -3379,15 +3403,13 @@ std::string Engine::cvec_json() const {
         o["file"]    = cvec_.path;
         CvecMode mode = cvec_.mode;
         if (cvec_slots_) {
-            /* The range, strength and file are the default slot's; zero and "" while it holds
-             * nothing, so the keys a client reads are always there. */
-            o["first"] = 0;
-            o["last"] = 0;
-            o["scale"] = 0.0;
-            o["file"] = "";
+            o["first"] = cvec_.has_cast() ? cvec_.cast_first : 0;
+            o["last"] = cvec_.has_cast() ? cvec_.cast_last : 0;
+            o["scale"] = cvec_.has_cast() ? cvec_.user_scale : 0.0;
+            o["file"] = cvec_.has_cast() ? cvec_.path : "";
             o["slots"] = cvec_slots_->size();
-            o["default_name"] = kCvecDefaultSlot;
-            mode = CvecMode::Project;
+            o["default_name"] = cvec_.has_cast() ? kCvecAutoSlot : kCvecDefaultSlot;
+            mode = cvec_.has_cast() ? CvecMode::Cast : CvecMode::Project;
             int first = 0, last = 0;
             float strength = 0.0f;
             std::string source;
@@ -3397,6 +3419,12 @@ std::string Engine::cvec_json() const {
                 o["scale"] = strength;
                 o["file"] = source;
             }
+        }
+        if (cvec_.has_cast()) {
+            o["cast"] = true;
+            o["cast_router_layer"] = cvec_.cast_router_layer;
+            o["cast_routes"] = cvec_.cast_route_names;
+            o["cast_experts"] = cvec_.cast_expert_names;
         }
         o["mode"]    = control_vector_mode_name(mode);
     }
@@ -3890,11 +3918,14 @@ int Engine::run_server() {
         d.control_vector.get_default = [this] { return cvec_default_on(); };
         d.control_vector.set_default = [this](bool on) { set_cvec_default(on); };
         d.control_vector.is_add      = [this] { return !cvec_slotted() && cvec_.mode == CvecMode::Add; };
+        d.control_vector.has_cast    = [this] { return cvec_.has_cast(); };
+        d.control_vector.cast_salt   = [this] { return cvec_.cast_salt; };
         d.control_vector.json        = [this] { return cvec_json(); };
         if (cvec_slotted()) {
             d.control_vector.acquire = [this](const std::string& n, CvecSlots::Lease* l,
                                               std::string* e) { return cvec_acquire(n, l, e); };
-            d.control_vector.enable_default = [this](std::string* e) {
+            d.control_vector.enable_default = [this](std::string* e) -> int {
+                if (cvec_.has_cast()) { cvec_default_.store(true); return RAD_OK; }
                 return cvec_slots_->enable_default(&cvec_default_, e);
             };
             d.control_vector.list    = [this] { return cvec_list_json(); };

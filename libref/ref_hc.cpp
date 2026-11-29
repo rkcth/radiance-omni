@@ -322,6 +322,104 @@ int ref_hc_project(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+int ref_hc_cast_route(const RadArgs* a, RadStream) {
+    if (!have(a, 4)) return RAD_E_INVAL;
+    const RadTensor* h    = &a->t[0];
+    const RadTensor* rtbl = &a->t[1];
+    const RadTensor* on   = &a->t[2];
+    const RadTensor* seq  = &a->t[3];
+    const int64_t n         = p_int(a, "n", 0);
+    const int64_t hc        = p_int(a, "hc", 1);
+    const int64_t n_routes  = p_int(a, "n_routes", 1);
+    const int64_t max_slots = p_int(a, "max_slots", 256);
+    const float min_margin  = p_f32(a, "min_margin", 0.0f);
+    if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 8) return RAD_E_SHAPE;
+    const int64_t hn = hc * n;
+    const int64_t rows = rows_of(h, hn);
+    if (rows <= 0 || numel(on) < rows) return RAD_E_SHAPE;
+    const float* rt = (const float*)rtbl->data;
+    int32_t* sr = (int32_t*)seq->data;
+    for (int64_t r = 0; r < rows; ++r) {
+        const int32_t flag = (int32_t)ld_int(on->dtype, on->data, offlin(on, r));
+        const int ph = flag & 0xF;
+        if (ph != 1 && ph != 5) continue;
+        const int slot = (flag >> 8) & 0xFFF;
+        if (slot < 0 || slot >= max_slots) continue;
+        const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
+        const double inv_hc = 1.0 / (double)hc;
+        std::vector<double> mean_h((size_t)n, 0.0);
+        double ss = 0.0;
+        for (int64_t j = 0; j < n; ++j) {
+            double hv = 0.0;
+            for (int64_t c = 0; c < hc; ++c) hv += (double)ldt(h, hb + (c * n + j) * hs);
+            const double d = hv * inv_hc - (double)rt[j];
+            mean_h[(size_t)j] = d;
+            ss += d * d;
+        }
+        const double inv_norm = 1.0 / std::sqrt(ss + 1e-12);
+        const float* bias = rt + (1 + n_routes) * n;
+        int best = -1;
+        double best_s = -1e30, second_s = -1e30;
+        for (int c = 0; c < n_routes; ++c) {
+            const float* wc = rt + (1 + c) * n;
+            double acc = 0.0;
+            for (int64_t j = 0; j < n; ++j) acc += mean_h[(size_t)j] * (double)wc[j];
+            const double sc = (double)bias[c] + acc * inv_norm;
+            if (sc > best_s) { second_s = best_s; best_s = sc; best = c; }
+            else if (sc > second_s) { second_s = sc; }
+        }
+        if (n_routes > 1 && (best_s - second_s) < (double)min_margin) best = -1;
+        sr[slot] = best;
+    }
+    return RAD_OK;
+}
+
+int ref_hc_cast_add(const RadArgs* a, RadStream) {
+    if (!have(a, 5)) return RAD_E_INVAL;
+    const RadTensor* h    = &a->t[0];
+    const RadTensor* dir  = &a->t[1];
+    const RadTensor* rmap = &a->t[2];
+    const RadTensor* seq  = &a->t[3];
+    const RadTensor* on   = &a->t[4];
+    const int64_t n         = p_int(a, "n", 0);
+    const int64_t hc        = p_int(a, "hc", 1);
+    const int64_t n_routes    = p_int(a, "n_routes", 1);
+    const int64_t n_experts   = p_int(a, "n_experts", 1);
+    const int64_t max_slots   = p_int(a, "max_slots", 256);
+    const int64_t post_router = p_int(a, "post_router", 0);
+    if (n <= 0 || hc < 1) return RAD_E_SHAPE;
+    const int64_t hn = hc * n;
+    const int64_t rows = rows_of(h, hn);
+    if (rows <= 0 || numel(on) < rows) return RAD_E_SHAPE;
+    const float* dp = (const float*)dir->data;
+    const int32_t* rm = (const int32_t*)rmap->data;
+    const int32_t* sr = (const int32_t*)seq->data;
+    for (int64_t r = 0; r < rows; ++r) {
+        const int32_t flag = (int32_t)ld_int(on->dtype, on->data, offlin(on, r));
+        int phase = flag & 0xF;
+        if (phase == 5) {
+            if (!post_router) continue;
+            phase = 4;
+        } else if (phase < 2 || phase > 4) {
+            continue;
+        }
+        const int slot = (flag >> 8) & 0xFFF;
+        if (slot < 0 || slot >= max_slots) continue;
+        const int route = sr[slot];
+        if (route < 0 || route >= n_routes) continue;
+        const int expert = rm[route * 3 + (phase - 2)];
+        if (expert < 0 || expert >= n_experts) continue;
+        const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
+        const float* d = dp + (int64_t)expert * n;
+        for (int64_t c = 0; c < hc; ++c)
+            for (int64_t j = 0; j < n; ++j) {
+                const int64_t idx = hb + (c * n + j) * hs;
+                stt(h, idx, ldt(h, idx) + d[j]);
+            }
+    }
+    return RAD_OK;
+}
+
 /* ================================================================== mtp_enter
  *
  * The multi-token-prediction head's entry for a model whose residual stream is `hc` wide.

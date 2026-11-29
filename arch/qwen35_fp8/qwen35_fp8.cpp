@@ -129,6 +129,8 @@ struct Layer {
     GdnQ       gdn;
     Ffn          mlp;
     HcProject    proj;
+    HcCastRoute  cast_route;
+    HcCastAdd    cast_add;
     /* gate_up's leading bytes beside the mixer's reduction, the next layer's first projection's
      * beside the feed-forward's; 0 where none is declared. */
     rad_op       op_pf_gu = 0, op_pf_next = 0;
@@ -154,7 +156,7 @@ struct Model {
     int64_t trunk_g8 = RAD_SCALE_GROUP;
 
     /* the residual stream and the two vocabulary edges */
-    rad_buf b_x = 0, b_hout = 0, b_logits = 0, b_proj_on = 0;
+    rad_buf b_x = 0, b_hout = 0, b_logits = 0, b_proj_on = 0, b_cast_on = 0;
     ActQ  a_h{};
     /* full attention */
     rad_buf b_qg = 0, b_k = 0, b_v = 0, b_q = 0;
@@ -1100,6 +1102,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (g.world > 1)
         m.op_embed_ar = decl_all_reduce_exact(b, g, m.b_x);
     m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    m.b_cast_on = HcCastRoute::declare_mask(b, nm.f("cast_on"), g, ctx->cvec);
 #if !QWEN35_MOE
     /* The pipelined prefill (step_pipelined), at two ranks wherever a step can be wide enough.
      * Its second lane needs a narrow `overlap` all-reduce beside the GEMMs; two ranks is the only
@@ -1117,7 +1120,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             fprintf(stderr, "radiance: qwen35: the pipelined prefill stays off on this trunk: its norms "
                             "write rotated int8 codes, which the pipeline's boundary norms do not\n");
     } else {
-        m.pipe_on = g.world == 2 && g.max_tok >= kPipeMinRows && !m.b_proj_on;
+        m.pipe_on = g.world == 2 && g.max_tok >= kPipeMinRows && !m.b_proj_on && !m.b_cast_on;
     }
     if (m.pipe_on) {
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_x));
@@ -1200,13 +1203,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #endif
 
         LayerFold f = layer_fold(g, l, m.n_main, m.tap_layer, m.n_taps, m.op_embed_ar != 0);
-        if (m.b_proj_on && ctx->cvec && ctx->cvec->scales) {
-            const bool steered = l > 0 && l < ctx->cvec->n_layers &&
-                                 ctx->cvec->scales[(size_t)l] != 0.0f;
-            const bool prev_steered = l > 1 && (l - 1) < ctx->cvec->n_layers &&
-                                      ctx->cvec->scales[(size_t)(l - 1)] != 0.0f;
-            if (prev_steered) { f.mix_fold = false; f.mix_ar_in = kArNone; }
-            if (steered)      { f.mlp_add  = true;  f.mlp_ar_out = false; }
+        if ((m.b_proj_on || m.b_cast_on) && ctx->cvec) {
+            auto layer_steered = [&](int64_t ly) {
+                if (ly <= 0 || ly >= ctx->cvec->n_layers) return false;
+                if (m.b_proj_on && ctx->cvec->scales && ctx->cvec->scales[(size_t)ly] != 0.0f)
+                    return true;
+                if (m.b_cast_on && (ctx->cvec->cast_flags & 1u)) {
+                    if (ly == ctx->cvec->cast_router_layer) return true;
+                    if (ly >= ctx->cvec->cast_first && ly <= ctx->cvec->cast_last) return true;
+                }
+                return false;
+            };
+            if (layer_steered(l - 1)) { f.mix_fold = false; f.mix_ar_in = kArNone; }
+            if (layer_steered(l))     { f.mlp_add  = true;  f.mlp_ar_out = false; }
         }
         lay.attn.tree = lay.gdn.tree = tree_want;
 
@@ -1266,6 +1275,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                      f.mlp_ar_in, f.mlp_ar_out));
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
                                       m.b_proj_on, m.b_x, 1));
+        RAD_ARCH_TRY(lay.cast_route.declare(b, nm.f("blk.%lld.cast_route", (long long)l), g, l,
+                                            ctx->cvec, m.b_cast_on, m.b_x, 1));
+        RAD_ARCH_TRY(lay.cast_add.declare(b, nm.f("blk.%lld.cast_add", (long long)l), g, l,
+                                          ctx->cvec, m.b_cast_on, m.b_x, 1));
 #if !QWEN35_MOE
         if (m.calib.records(l)) {
             /* The codes each int8 GEMM reads, in the domain its weight is stored in (i8_rot). */
@@ -1864,6 +1877,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         prefetch_beside(c, l.op_pf_next, l.pf_next_w, pf_h);
         dbg_resid(c, (int)li, "ffn", m.g.n_embd, m.b_x, m.a_h.x);
         l.proj.step(c, batch, 0, batch->n_tok);
+        l.cast_route.step(c, batch, 0, batch->n_tok);
+        l.cast_add.step(c, batch, 0, batch->n_tok);
 
         /* The tap, after the layer: the drafter conditions on this layer's output, which the next
          * layer overwrites, so the rows are copied into this tap's column slice now. */

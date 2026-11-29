@@ -45,20 +45,26 @@ namespace rad {
 /* The largest vector file an admin upload may be, and the largest strength an upload or a re-tune
  * may state (a file the deployment found at startup keeps its own). The published vector is under
  * half a MiB; a strength past a handful destroys the model. */
-inline constexpr int64_t kCvecUploadMaxBytes = 8ll << 20;
+inline constexpr int64_t kCvecUploadMaxBytes = 32ll << 20;
 inline constexpr float   kCvecMaxStrength    = 16.0f;
 inline constexpr int     kCvecMaxSlots       = 64;
 /* Maximum number of control-vector slots stacked on a single request. */
-inline constexpr int     kCvecMaxStack       = 2;
+inline constexpr int     kCvecMaxStack       = 3;
+inline constexpr int     kCastMaxSeqSlots    = 256;
+inline constexpr int     kCastMaxRoutes      = 8;
+inline constexpr int     kCastMaxExperts     = 16;
 /* The slot a request that says `true`, the runtime default and --control-vector-variant use. */
 inline constexpr const char* kCvecDefaultSlot = "default";
+/* Reserved slot alias for sequence-latched CAST auto-routing. */
+inline constexpr const char* kCvecAutoSlot    = "auto";
 /* How long a request waits for the slot it names to finish being written. */
 inline constexpr std::chrono::milliseconds kCvecBusyWait{2000};
 
 /* How a control vector modifies each residual stream:
  *   Project: h <- h - s_l (h . v_l) v_l   (directional ablation; strength > 0)
- *   Add:     h <- h + s_l v_l             (additive steering; strength != 0, sign steers toward/away) */
-enum class CvecMode : uint8_t { Project = 0, Add = 1 };
+ *   Add:     h <- h + s_l v_l             (additive steering; strength != 0, sign steers toward/away)
+ *   Cast:    L_r ridge probe -> seq-latched route -> phase-gated additive expert */
+enum class CvecMode : uint8_t { Project = 0, Add = 1, Cast = 2 };
 
 const char* control_vector_mode_name(CvecMode m);
 bool        control_vector_mode_parse(const std::string& s, CvecMode* out);
@@ -88,13 +94,39 @@ struct ControlVector {
     CvecMode mode = CvecMode::Project;
     std::string path;
 
+    /* CAST auto-routing package (populated when mode == CvecMode::Cast, or attached alongside slots). */
+    bool                     cast_loaded = false;
+    int                      cast_router_layer = -1;
+    int                      cast_n_routes = 0;
+    int                      cast_n_experts = 0;
+    int                      cast_first = -1, cast_last = -1;
+    int64_t                  cast_think_after = 24;
+    float                    cast_min_margin = 0.0f;
+    std::vector<std::string> cast_route_names;
+    std::vector<std::string> cast_expert_names;
+    std::vector<float>       cast_router_data;  /* [(1 + n_routes) * n_embd + n_routes] f32 */
+    std::vector<float>       cast_dir_data;     /* [n_layers * n_experts * n_embd] f32 (pre-scaled) */
+    std::vector<int32_t>     cast_rmap;         /* [n_routes * 3] i32 ([think_early, think_late, output]) */
+    uint64_t                 cast_salt = 0;
+
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
+    bool has_cast() const { return cast_loaded && cast_n_routes > 0 && cast_n_experts > 0; }
     /* Whether layer `l` is steered, i.e. a kernel has something to project. Mirror of the loader's
      * range check, used by the architecture plugin at declare. */
     bool covers(int64_t l) const {
         return loaded() && l >= first && l <= last && l < (int64_t) scales.size() &&
                scales[(size_t) l] != 0.0f;
     }
+};
+
+/* One rank's contiguous GPU allocation for CAST tables: [dir | router | rmap | seq_route]. */
+struct CastDevice {
+    void*          base = nullptr;
+    const float*   dir = nullptr;
+    const float*   router = nullptr;
+    const int32_t* rmap = nullptr;
+    int32_t*       seq_route = nullptr;
+    int64_t        bytes = 0;
 };
 
 /* Read and validate `path` against a model of `n_embd` and `n_model_layers`. `path`'s own
@@ -132,12 +164,18 @@ int control_vector_discover(const std::string& model_path, const std::string& ar
                             const std::string& radiance_home, std::string* found,
                             std::string* tried);
 
-/* Build the ABI view for one rank. `dir_device` is that rank's [n_layers, n_embd] f32 copy. */
-RadControlVector control_vector_view(const ControlVector& cv, const float* dir_device);
+/* Build the ABI view for one rank. `dir_device` is that rank's [n_layers, n_embd] f32 copy;
+ * `cast_dev`, when non-null and `cv.has_cast()`, attaches the CAST router & expert device pointers. */
+RadControlVector control_vector_view(const ControlVector& cv, const float* dir_device,
+                                     const CastDevice* cast_dev = nullptr);
 
 /* Upload the host table to a fresh device buffer on rank `rank`, or null on failure. The caller
  * owns the buffer and frees it with rad_dev_free. */
 const float* control_vector_upload(const ControlVector& cv, int rank);
+
+/* Upload CAST tables to a single contiguous 64-byte-aligned device allocation on `rank`. */
+bool control_vector_upload_cast(const ControlVector& cv, int rank, CastDevice* out);
+void control_vector_free_cast(CastDevice* cd);
 
 /* The layer salt a cache uses so that blocks and linear-state snapshots computed with the mode on
  * are never handed to a request with it off (or to another vector's). 0 for "off", which is also

@@ -116,6 +116,8 @@ struct Layer {
      * because the stream here is a plain bf16 residual and not a gated one). Unsteered layers
      * hold the default and issue nothing. */
     HcProject proj;
+    HcCastRoute cast_route;
+    HcCastAdd cast_add;
     /* the experts' stored form (ExpertForm), its codes and scale planes, and for an IQR expert the
      * quantiser of the routed input and of the SiTU product */
     int ex_form = 0;
@@ -707,6 +709,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * vector at all -- leaves every layer unsteered and the model byte-identical to a deployment
      * without one. */
     const rad_buf proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf cast_on = HcCastRoute::declare_mask(b, nm.f("cast_on"), g, ctx->cvec);
     m.b_pre   = decl_b(b, nm.f("pre"),   RAD_BF16, {T, m.H});
     m.b_bank1 = decl_b(b, nm.f("bank1"), RAD_BF16, {T, m.H});
     m.b_bank0 = decl_b(b, nm.f("bank0"), RAD_BF16, {1, T, m.H});
@@ -1580,6 +1583,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * included, sees the projected residuals. */
             RAD_ARCH_TRY(L.proj.declare(b, nm.f("blk.%lld.proj", (long long) ip), g, ip,
                                         ctx->cvec, proj_on, m.b_s, 1));
+            RAD_ARCH_TRY(L.cast_route.declare(b, nm.f("blk.%lld.cast_route", (long long) ip), g, ip,
+                                              ctx->cvec, cast_on, m.b_s, 1));
+            RAD_ARCH_TRY(L.cast_add.declare(b, nm.f("blk.%lld.cast_add", (long long) ip), g, ip,
+                                            ctx->cvec, cast_on, m.b_s, 1));
             /* the controllers: (1 - tanh(F g)) x + tanh(G g) msg, g = D [rms x | rms msg] */
             if (L.core) {
                 {
@@ -2150,6 +2157,8 @@ static void run_layer(RadCtx* c, const Model& m, const RadBatch* batch, int a, b
      * when the pass has no row taking the vector (HcProject::step, RadBatch::control_vector),
      * so an ordinary request's step is the stock one. */
     L.proj.step(c, batch, 0, T);
+    L.cast_route.step(c, batch, 0, T);
+    L.cast_add.step(c, batch, 0, T);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {

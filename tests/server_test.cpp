@@ -7535,9 +7535,18 @@ TEST(a_request_may_stack_two_slots_in_order_and_holds_both) {
     CHECK_EQ(cv.slots.in_use("default"), 0);
     CHECK_EQ(cv.slots.in_use("b"), 0);
 
-    /* Bad arrays (empty, >2, non-string, empty string, unknown 2nd slot) refuse without leaking. */
+    /* 3-slot stacking works cleanly and releases all holds when done. */
+    CHECK_EQ(cvec_chat(f, R"("control_vector":["default","b","default"])").status, 200);
+    CHECK(last().cvec_on2);
+    CHECK(last().cvec_on3);
+    CHECK_EQ(last().cvec_offset3, 0);
+    f.sched.seen.clear();
+    CHECK_EQ(cv.slots.in_use("default"), 0);
+    CHECK_EQ(cv.slots.in_use("b"), 0);
+
+    /* Bad arrays (empty, >3, non-string, empty string, unknown 2nd slot) refuse without leaking. */
     for (const char* field : { R"("control_vector":[])",
-                               R"("control_vector":["default","b","default"])",
+                               R"("control_vector":["default","b","default","b"])",
                                R"("control_vector":[""])",
                                R"("control_vector":["default",""])",
                                R"("control_vector":["default",7])",

@@ -519,7 +519,7 @@ inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
     /* With slots each request carries its own vector's salt (Request::cvec_salt), which stands in
      * place of the deployment's. */
     if (r.cvec_salt != 0) control_vector_salt = r.cvec_salt;
-    if (control_vector_salt != 0 && r.sp.use_control_vector) {
+    if (control_vector_salt != 0 && (r.sp.use_control_vector || r.use_cast)) {
         MMContentKey k;
         k.tok_begin = 0;
         k.tok_end = INT32_MAX;

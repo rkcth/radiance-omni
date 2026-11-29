@@ -610,6 +610,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
         const bool slotted = n_slots > 0 && r->sp.use_control_vector;
         const int64_t off = r->cvec_offset;
         const int64_t off2 = r->cvec_offset2;
+        const int64_t off3 = r->cvec_offset3;
         const bool bad1 =
             slotted ? (!r->cvec_hold || r->cvec_salt == 0 || block <= 0 || off < 0 ||
                        off % block != 0 || off / block >= n_slots)
@@ -619,10 +620,15 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
                 ? (!slotted || !r->cvec_hold2 || r->cvec_salt == 0 || block <= 0 || off2 < 0 ||
                    off2 % block != 0 || off2 / block >= n_slots)
                 : (off2 != 0 || r->cvec_add2 || r->cvec_hold2 != nullptr);
-        if (bad1 || bad2) {
-            RAD_ERR("request %llu refused: control-vector offset %lld/%lld does not name a held "
-                    "slot",
-                    (unsigned long long)r->id, (long long)off, (long long)off2);
+        const bool bad3 =
+            r->cvec_on3
+                ? (!slotted || !r->cvec_on2 || !r->cvec_hold3 || r->cvec_salt == 0 || block <= 0 ||
+                   off3 < 0 || off3 % block != 0 || off3 / block >= n_slots)
+                : (off3 != 0 || r->cvec_add3 || r->cvec_hold3 != nullptr);
+        if (bad1 || bad2 || bad3) {
+            RAD_ERR("request %llu refused: control-vector offset %lld/%lld/%lld does not name a "
+                    "held slot",
+                    (unsigned long long)r->id, (long long)off, (long long)off2, (long long)off3);
             return RAD_E_INVAL;
         }
     }

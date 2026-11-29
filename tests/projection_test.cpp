@@ -528,12 +528,12 @@ TEST(the_mask_encodes_two_slot_stack_in_two_rows_and_preserves_single_row_fallba
     s.reqs[2].cvec_offset2 = 128;
     s.reqs[2].cvec_add2 = true;
 
-    int32_t mask[16];
-    std::fill_n(mask, 16, 777);
+    int32_t mask[24];
+    std::fill_n(mask, 24, 777);
     int64_t n = 0;
     CHECK_EQ(run_derive(s, mask, 6, &n), (int) RAD_E_FULL);
-    CHECK_EQ(run_derive(s, mask, 15, &n), (int) RAD_E_FULL);
-    CHECK_OK(run_derive(s, mask, 16, &n));
+    CHECK_EQ(run_derive(s, mask, 23, &n), (int) RAD_E_FULL);
+    CHECK_OK(run_derive(s, mask, 24, &n));
     CHECK_EQ(n, (int64_t) (8 + 6));
     /* Pass 1 (row 0, stride 8): stock, proj@64, proj@0. */
     CHECK_EQ(mask[0], 0);
@@ -591,6 +591,116 @@ TEST(the_mask_encodes_two_slot_stack_in_two_rows_and_preserves_single_row_fallba
     for (size_t i = 0; i < h.size(); ++i) CHECK_NEAR(h[i], want[i], 1e-5);
     /* Stock rows 0..1 are untouched bit for bit. */
     CHECK_EQ(std::memcmp(h.data(), want.data(), (size_t) (2 * n_embd) * sizeof(float)), 0);
+}
+
+TEST(cast_route_and_add_work_on_single_and_multi_stream_hc) {
+    const RadKernelInfo* kr = libref_kernel("hc_cast_route");
+    const RadKernelInfo* ka = libref_kernel("hc_cast_add");
+    if (!kr || !kr->launch || !ka || !ka->launch)
+        ARTIFACT_MISSING("libref.so with hc_cast_route and hc_cast_add kernels");
+
+    for (const int64_t hc : { (int64_t)1, (int64_t)4 }) {
+        const int64_t n = 8, R = 2, E = 2, S = 16, M = 5;
+        /* Router: mu = 0, W[0] = +e_0, W[1] = +e_1, bias = 0. */
+        std::vector<float> rtbl((size_t)((1 + R) * n + R), 0.0f);
+        rtbl[(size_t)(1 * n + 0)] = 1.0f;
+        rtbl[(size_t)(2 * n + 1)] = 1.0f;
+        /* Route 0: [-1, 0, 0]; Route 1: [-1, 0, 1]. */
+        std::vector<int32_t> rmap = { -1, 0, 0,  -1, 0, 1 };
+        std::vector<float> dir((size_t)(E * n), 0.0f);
+        for (int64_t i = 0; i < n; ++i) {
+            dir[(size_t)(0 * n + i)] = 0.25f;
+            dir[(size_t)(1 * n + i)] = -0.50f;
+        }
+        std::vector<int32_t> seq_route((size_t)S, -1);
+
+        /* 5 rows:
+         * row 0: stock (0)
+         * row 1: slot 2, phase 1 (route -> 0, Thinking ON prefill-last)
+         * row 2: slot 3, phase 5 (route -> 1, Thinking OFF prefill-last)
+         * row 3: slot 2, phase 2 (THINK_EARLY -> expert -1 -> untouched)
+         * row 4: slot 3, phase 4 (OUTPUT -> expert 1 -> -0.50 on all hc streams) */
+        std::vector<float> h((size_t)(M * hc * n), 0.0f);
+        for (int64_t s = 0; s < hc; ++s) {
+            h[(size_t)((1 * hc + s) * n + 0)] = 2.0f;  /* strong route 0 */
+            h[(size_t)((2 * hc + s) * n + 1)] = 3.0f;  /* strong route 1 */
+        }
+        std::vector<int32_t> on = { 0, (2 << 8) | 1, (3 << 8) | 5, (2 << 8) | 2, (3 << 8) | 4 };
+
+        auto mk = [](void* p, uint32_t dt, int64_t a, int64_t b = 0) {
+            RadTensor t{};
+            t.data = p; t.dtype = dt;
+            if (b > 0) { t.rank = 2; t.shape[0] = a; t.shape[1] = b; t.stride[0] = b; t.stride[1] = 1; }
+            else       { t.rank = 1; t.shape[0] = a; t.stride[0] = 1; }
+            return t;
+        };
+
+        /* 1. Route */
+        {
+            const RadParam ps[] = {
+                RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_INT("n_routes", R), RAD_INT("max_slots", S),
+                RAD_F64("min_margin", 0.0), RAD_STR("dtype", "f32"),
+            };
+            RadTensor ts[4] = {
+                mk(h.data(), RAD_F32, M, hc * n),
+                mk(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+                mk(on.data(), RAD_I32, M),
+                mk(seq_route.data(), RAD_I32, S),
+            };
+            RadArgs a{ ts, 4, ps, 7, nullptr, 0 };
+            CHECK_OK(kr->launch(&a, nullptr));
+            CHECK_EQ(seq_route[2], 0);
+            CHECK_EQ(seq_route[3], 1);
+        }
+
+        /* 2. Add with post_router = 0: row 2 (phase 5) untouched; row 4 steered by expert 1. */
+        std::vector<float> h0 = h;
+        {
+            const RadParam ps[] = {
+                RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+                RAD_INT("max_slots", S), RAD_INT("post_router", 0), RAD_STR("dtype", "f32"),
+            };
+            RadTensor ts[5] = {
+                mk(h0.data(), RAD_F32, M, hc * n),
+                mk(dir.data(), RAD_F32, E * n),
+                mk(rmap.data(), RAD_I32, R * 3),
+                mk(seq_route.data(), RAD_I32, S),
+                mk(on.data(), RAD_I32, M),
+            };
+            RadArgs a{ ts, 5, ps, 8, nullptr, 0 };
+            CHECK_OK(ka->launch(&a, nullptr));
+            CHECK_NEAR(h0[(size_t)(2 * hc * n + 1)], 3.0f, 1e-6);  /* phase 5 skipped pre-router */
+            for (int64_t s = 0; s < hc; ++s)
+                CHECK_NEAR(h0[(size_t)((4 * hc + s) * n + 0)], -0.50f, 1e-6);
+            CHECK_NEAR(h0[(size_t)(3 * hc * n + 0)], 0.0f, 1e-6);  /* phase 2 expert -1 */
+            CHECK_NEAR(h0[0], 0.0f, 1e-6);                         /* stock row 0 */
+        }
+
+        /* 3. Add with post_router = 1: row 2 (phase 5) ALSO steered across all hc streams! */
+        std::vector<float> h1 = h;
+        {
+            const RadParam ps[] = {
+                RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+                RAD_INT("max_slots", S), RAD_INT("post_router", 1), RAD_STR("dtype", "f32"),
+            };
+            RadTensor ts[5] = {
+                mk(h1.data(), RAD_F32, M, hc * n),
+                mk(dir.data(), RAD_F32, E * n),
+                mk(rmap.data(), RAD_I32, R * 3),
+                mk(seq_route.data(), RAD_I32, S),
+                mk(on.data(), RAD_I32, M),
+            };
+            RadArgs a{ ts, 5, ps, 8, nullptr, 0 };
+            CHECK_OK(ka->launch(&a, nullptr));
+            for (int64_t s = 0; s < hc; ++s) {
+                CHECK_NEAR(h1[(size_t)((2 * hc + s) * n + 1)], 2.50f, 1e-6);
+                CHECK_NEAR(h1[(size_t)((2 * hc + s) * n + 0)], -0.50f, 1e-6);
+            }
+        }
+    }
 }
 
 RAD_TEST_MAIN()

@@ -4,6 +4,8 @@
 
 #include "rad_core.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace rad {
@@ -94,20 +96,16 @@ static int d_state_chunk_seq(const DeriveInput& in, int32_t* out, int64_t cap, i
  * All zeros is the ordinary model, byte for byte: the op skips a zero row without writing, so a
  * request that did not ask for the vector computes what it computes with no vector loaded. */
 static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
-    bool has_second = false;
+    int max_pass = 1;
     for (int64_t i = 0; i < in.n_seq; ++i) {
         const StepEntry& e = in.plan->e[(size_t) i];
-        if (e.req && e.req->sp.use_control_vector && e.req->cvec_on2) {
-            has_second = true;
-            break;
+        if (e.req && e.req->sp.use_control_vector) {
+            if (e.req->cvec_on3) max_pass = 3;
+            else if (e.req->cvec_on2 && max_pass < 2) max_pass = 2;
         }
     }
-    if (!has_second) {
+    if (max_pass == 1) {
         if (in.n_tok > cap) return RAD_E_FULL;
-        /* Zero first. The ranges below cover every row a step carries today, but the region is
-         * reused across steps and a row outside them would otherwise keep the previous step's flag
-         * -- which would project a request that did not ask for it. The fill is a memset of a few
-         * KiB. */
         std::memset(out, 0, (size_t) in.n_tok * sizeof(int32_t));
         for (int64_t i = 0; i < in.n_seq; ++i) {
             const StepEntry& e = in.plan->e[(size_t) i];
@@ -124,13 +122,13 @@ static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap
         return RAD_OK;
     }
 
-    /* Two-pass layout [2, max_tok]: row 0 is pass 1, row 1 (at `stride = cap / 2`) is pass 2. */
-    const int64_t stride = cap / 2;
-    if (stride < in.n_tok || (cap & 1) != 0) return RAD_E_FULL;
-    std::memset(out, 0, (size_t) (stride + in.n_tok) * sizeof(int32_t));
+    /* Multi-pass layout [3, max_tok]: row 0 = pass 1, row 1 = pass 2, row 2 = pass 3. */
+    const int64_t stride = cap / 3;
+    if (stride < in.n_tok || (cap % 3) != 0) return RAD_E_FULL;
+    std::memset(out, 0, (size_t) ((int64_t)(max_pass - 1) * stride + in.n_tok) * sizeof(int32_t));
     for (int64_t i = 0; i < in.n_seq; ++i) {
         const StepEntry& e = in.plan->e[(size_t) i];
-        int32_t on1 = 0, on2 = 0;
+        int32_t on1 = 0, on2 = 0, on3 = 0;
         if (e.req && e.req->sp.use_control_vector) {
             const int32_t mag1 = 1 + e.req->cvec_offset;
             on1 = e.req->cvec_add ? -mag1 : mag1;
@@ -138,14 +136,106 @@ static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap
                 const int32_t mag2 = 1 + e.req->cvec_offset2;
                 on2 = e.req->cvec_add2 ? -mag2 : mag2;
             }
+            if (e.req->cvec_on3) {
+                const int32_t mag3 = 1 + e.req->cvec_offset3;
+                on3 = e.req->cvec_add3 ? -mag3 : mag3;
+            }
         }
         const int64_t b = in.cu_seqlens[i], end = in.cu_seqlens[i + 1];
         for (int64_t k = b; k < end && k < in.n_tok; ++k) {
             out[k] = on1;
-            out[stride + k] = on2;
+            if (max_pass >= 2) out[stride + k] = on2;
+            if (max_pass >= 3) out[2 * stride + k] = on3;
         }
     }
-    *n_out = stride + in.n_tok;
+    *n_out = (int64_t)(max_pass - 1) * stride + in.n_tok;
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------- cast_on_rows */
+static int64_t              g_cast_think_after = 24;
+static std::vector<int32_t> g_cast_route_slots;
+
+void cvec_set_cast_think_after(int64_t think_after) {
+    g_cast_think_after = std::max<int64_t>(0, think_after);
+    g_cast_route_slots.clear();
+}
+
+std::vector<int32_t> cvec_take_cast_route_slots() {
+    std::vector<int32_t> out;
+    out.swap(g_cast_route_slots);
+    return out;
+}
+
+static bool prompt_closed_think(const Request* r) {
+    if (!r || !r->sp.reasoning.known() || r->sp.reasoning.starts_open) return false;
+    const int32_t close_tok = r->sp.reasoning.close;
+    const size_t n = r->prompt.size();
+    const size_t start = n > 6 ? n - 6 : 0;
+    for (size_t i = start; i < n; ++i)
+        if (r->prompt[i] == close_tok) return true;
+    return false;
+}
+
+/* [n_tok] -- per-token CAST routing/phase code: 0 for non-CAST or early prefill tokens;
+ * `(card << 8) | phase` where phase is:
+ *   1 = ROUTE_PREFILL_LAST (pos == prompt_len - 1 -> latch route on GPU at router_layer)
+ *   2 = THINK_EARLY        (inside <think>, body < think_after)
+ *   3 = THINK_LATE         (inside <think>, body >= think_after)
+ *   4 = OUTPUT             (after </think>, or thinking disabled) */
+static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
+    if (in.n_tok > cap) return RAD_E_FULL;
+    std::memset(out, 0, (size_t) in.n_tok * sizeof(int32_t));
+    static const bool trace = []() {
+        const char* e = std::getenv("RADIANCE_CAST_TRACE");
+        return e && *e && std::strcmp(e, "0") != 0;
+    }();
+    for (int64_t i = 0; i < in.n_seq; ++i) {
+        const StepEntry& e = in.plan->e[(size_t) i];
+        const Request* r = e.req;
+        if (!r || !r->use_cast || e.card < 0 || e.card >= 256) continue;
+        const int64_t prompt_len = (int64_t) r->prompt.size();
+        if (prompt_len <= 0) continue;
+
+        int32_t dec_base_phase = 4;  /* OUTPUT default */
+        int64_t think_body = 0;
+        bool in_think = false;
+        if (r->sp.reasoning.known() && !prompt_closed_think(r)) {
+            ReasoningCount rc;
+            rc.start(r->sp.reasoning);
+            for (int32_t tok : r->output) {
+                rc.push(r->sp.reasoning, tok);
+                if (rc.st == ReasoningCount::Done) break;
+            }
+            if (rc.st == ReasoningCount::Think) {
+                in_think = true;
+                think_body = rc.body;
+            } else if (rc.st == ReasoningCount::Lead && r->output.empty() && r->sp.reasoning.starts_open) {
+                in_think = true;
+                think_body = 0;
+            }
+        }
+        const int64_t committed_last = prompt_len + (int64_t) r->output.size() - 1;
+        const int64_t b = in.cu_seqlens[i], end = in.cu_seqlens[i + 1];
+        for (int64_t k = b; k < end && k < in.n_tok; ++k) {
+            const int64_t pos = in.positions[k];
+            if (pos < prompt_len - 1) continue;
+            int32_t phase = 0;
+            if (pos == prompt_len - 1) {
+                /* When thinking is OFF (!in_think), this prefill-last token predicts decode token 0
+                 * (OUTPUT), so use phase 5 to route at router_layer AND steer OUTPUT on layers >= router_layer. */
+                phase = in_think ? 1 : 5;
+                if (trace) g_cast_route_slots.push_back(e.card);
+            } else if (!in_think) {
+                phase = dec_base_phase;  /* 4 = OUTPUT */
+            } else {
+                const int64_t extra = std::max<int64_t>(0, pos - committed_last);
+                phase = ((think_body + extra) < g_cast_think_after) ? 2 : 3;
+            }
+            out[k] = (e.card << 8) | phase;
+        }
+    }
+    *n_out = in.n_tok;
     return RAD_OK;
 }
 
@@ -160,8 +250,10 @@ static const DeriveRow g_rows[] = {
     { "state_chunk_seq",    d_state_chunk_seq,
       "[n_chunks] the sequence each chunk belongs to" },
     { "projection_on_rows", d_projection_on_rows,
-      "[n_tok] or [2, max_tok] 0 for stock; +(1 + offset) for project, -(1 + offset) for add "
-      "(row 1 is optional stacked second slot)" },
+      "[n_tok] or [3, max_tok] 0 for stock; +(1 + offset) for project, -(1 + offset) for add "
+      "(rows 1..2 are optional stacked slots)" },
+    { "cast_on_rows", d_cast_on_rows,
+      "[n_tok] 0 for non-CAST or early prefill; (card<<8)|phase for sequence-latched CAST" },
 };
 
 int derive_index(const char* name) {

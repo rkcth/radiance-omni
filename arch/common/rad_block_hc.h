@@ -450,7 +450,7 @@ struct HcProject {
         RadBufDecl d{};
         d.dtype    = RAD_I32;
         d.rank     = 2;
-        d.shape[0] = 2;
+        d.shape[0] = 3;
         d.shape[1] = g.max_tok;
         d.kind     = RAD_BUF_DERIVED;
         d.domain   = RAD_DOMAIN_DEVICE;
@@ -494,7 +494,7 @@ struct HcProject {
      * call per piece, in the same place in the graph. `RadBatch::control_vector` is a 2-bit mask:
      * bit 0 issues pass 1 (row 0 of `on`), bit 1 issues pass 2 (row 1 of `on`, at `max_tok`). */
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
-        if (!op || !batch || !batch->control_vector) return;
+        if (!op || !batch || !(batch->control_vector & 7)) return;
         const int32_t* mask = (const int32_t*) rad_buf_ptr(c_, on);
         if (batch->control_vector & 1) {
             RAD_ISSUE_N(c_, op, rows,
@@ -508,6 +508,129 @@ struct HcProject {
                         praw(dir, RAD_F32, n),
                         praw(mask + max_tok + r0, RAD_I32, rows));
         }
+        if (batch->control_vector & 4) {
+            RAD_ISSUE_N(c_, op, rows,
+                        brow_slice(h, r0, rows, hc * n),
+                        praw(dir, RAD_F32, n),
+                        praw(mask + 2 * max_tok + r0, RAD_I32, rows));
+        }
+    }
+};
+
+/* Sequence-latched CAST router: runs ONCE per step at `cv->cast_router_layer` (e.g. L24) on rows
+ * with `(on[r] & 0xF) == 1` (last prefill token) and latches `seq_route[card]` on GPU. */
+struct HcCastRoute {
+    rad_op       op = 0;
+    const float* rtbl = nullptr;
+    int32_t*     seq_route = nullptr;
+    rad_buf      on = 0;
+    rad_buf      h = 0;
+    int64_t      n = 0, hc = 0, n_routes = 0, max_slots = 0, rtbl_elems = 0;
+
+    static rad_buf declare_mask(RadBuilder* b, const char* name, const Geom& g,
+                                const RadControlVector* cv) {
+        if (!b || g.n_embd <= 0 || g.max_tok <= 0) return 0;
+        if (!cv || !(cv->cast_flags & 1u) || !cv->cast_router || !cv->cast_seq_route) return 0;
+        if (cv->n_embd != g.n_embd) return 0;
+        RadBufDecl d{};
+        d.dtype    = RAD_I32;
+        d.rank     = 1;
+        d.shape[0] = g.max_tok;
+        d.kind     = RAD_BUF_DERIVED;
+        d.domain   = RAD_DOMAIN_DEVICE;
+        d.derive   = "cast_on_rows";
+        return rad_decl_buffer(b, name, &d);
+    }
+
+    int declare(RadBuilder* b, const char* name, const Geom& g, int64_t layer,
+                const RadControlVector* cv, rad_buf mask, rad_buf stream, int64_t hc_streams) {
+        if (!b || !mask || !stream || !cv || !(cv->cast_flags & 1u) || hc_streams < 1) return RAD_OK;
+        if (!cv->cast_router || !cv->cast_seq_route || layer != cv->cast_router_layer) return RAD_OK;
+        n          = g.n_embd;
+        hc         = hc_streams;
+        n_routes   = cv->cast_n_routes;
+        max_slots  = cv->cast_max_slots;
+        rtbl_elems = (1 + n_routes) * n + n_routes;
+        rtbl       = cv->cast_router;
+        seq_route  = cv->cast_seq_route;
+        on         = mask;
+        h          = stream;
+
+        op = rw(b, RAD_OP(b, "hc_cast_route",
+                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n), RAD_INT("hc", hc),
+                              RAD_INT("n_routes", n_routes), RAD_INT("max_slots", max_slots),
+                              RAD_F64("min_margin", (double) cv->cast_min_margin),
+                              RAD_STR("dtype", g.dtype)),
+                   RAD_NOWEIGHTS),
+               {h, mask}, {});
+        if (!op) {
+            fprintf(stderr, "radiance: %s: hc_cast_route resolves to no kernel\n", name);
+            return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    }
+
+    void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
+        if (!op || !batch || !(batch->control_vector & 8)) return;
+        const int32_t* mask = (const int32_t*) rad_buf_ptr(c_, on);
+        RAD_ISSUE_N(c_, op, rows,
+                    brow_slice(h, r0, rows, hc * n),
+                    praw(rtbl, RAD_F32, rtbl_elems),
+                    praw(mask + r0, RAD_I32, rows),
+                    praw(seq_route, RAD_I32, max_slots));
+    }
+};
+
+/* Sequence-latched CAST phase-gated additive steering on layers [cast_first, cast_last]. */
+struct HcCastAdd {
+    rad_op         op = 0;
+    const float*   dir = nullptr;
+    const int32_t* rmap = nullptr;
+    const int32_t* seq_route = nullptr;
+    rad_buf        on = 0;
+    rad_buf        h = 0;
+    int64_t        n = 0, hc = 0, n_routes = 0, n_experts = 0, max_slots = 0;
+
+    int declare(RadBuilder* b, const char* name, const Geom& g, int64_t layer,
+                const RadControlVector* cv, rad_buf mask, rad_buf stream, int64_t hc_streams) {
+        if (!b || !mask || !stream || !cv || !(cv->cast_flags & 1u) || hc_streams < 1) return RAD_OK;
+        if (!cv->cast_dir || !cv->cast_rmap || !cv->cast_seq_route) return RAD_OK;
+        if (layer < cv->cast_first || layer > cv->cast_last || layer >= g.n_layer) return RAD_OK;
+        n         = g.n_embd;
+        hc        = hc_streams;
+        n_routes  = cv->cast_n_routes;
+        n_experts = cv->cast_n_experts;
+        max_slots = cv->cast_max_slots;
+        dir       = cv->cast_dir + (size_t) layer * (size_t) (n_experts * n);
+        rmap      = cv->cast_rmap;
+        seq_route = cv->cast_seq_route;
+        on        = mask;
+        h         = stream;
+
+        const int64_t post_router = (layer >= cv->cast_router_layer) ? 1 : 0;
+        op = rw(b, RAD_OP(b, "hc_cast_add",
+                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n), RAD_INT("hc", hc),
+                              RAD_INT("n_routes", n_routes), RAD_INT("n_experts", n_experts),
+                              RAD_INT("max_slots", max_slots), RAD_INT("post_router", post_router),
+                              RAD_STR("dtype", g.dtype)),
+                   RAD_NOWEIGHTS),
+               {h, mask}, {h});
+        if (!op) {
+            fprintf(stderr, "radiance: %s: hc_cast_add resolves to no kernel\n", name);
+            return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    }
+
+    void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
+        if (!op || !batch || !(batch->control_vector & 8)) return;
+        const int32_t* mask = (const int32_t*) rad_buf_ptr(c_, on);
+        RAD_ISSUE_N(c_, op, rows,
+                    brow_slice(h, r0, rows, hc * n),
+                    praw(dir, RAD_F32, n_experts * n),
+                    praw(rmap, RAD_I32, n_routes * 3),
+                    praw(seq_route, RAD_I32, max_slots),
+                    praw(mask + r0, RAD_I32, rows));
     }
 };
 

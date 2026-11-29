@@ -947,9 +947,9 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
             }
             r->control_vector = 1;
         } else if (lim.control_vector_names && it->is_array()) {
-            if (it->empty() || it->size() > 2) {
+            if (it->empty() || it->size() > 3) {
                 *err = err_bad("control_vector",
-                               "expected 1 or 2 slot names, got " + std::to_string(it->size()));
+                               "expected 1 to 3 slot names, got " + std::to_string(it->size()));
                 return RAD_E_INVAL;
             }
             for (size_t i = 0; i < it->size(); ++i) {
@@ -960,7 +960,8 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
                 }
             }
             r->control_vector_name = (*it)[0].get<std::string>();
-            if (it->size() == 2) r->control_vector_name2 = (*it)[1].get<std::string>();
+            if (it->size() >= 2) r->control_vector_name2 = (*it)[1].get<std::string>();
+            if (it->size() >= 3) r->control_vector_name3 = (*it)[2].get<std::string>();
             r->control_vector = 1;
         } else {
             bool on = false;

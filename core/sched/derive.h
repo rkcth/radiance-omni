@@ -41,4 +41,8 @@ int              derive_index(const char* name);
 const DeriveRow* derive_row(int index);
 int              derive_count();
 
+/* CAST auto-routing runtime config & optional trace slot queue (used when RADIANCE_CAST_TRACE=1). */
+void                 cvec_set_cast_think_after(int64_t think_after);
+std::vector<int32_t> cvec_take_cast_route_slots();
+
 }  /* namespace rad */

@@ -600,6 +600,31 @@ static const RadOperandSpec oHcProject[] = {
 static const RadConstraint cHcProject[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
+static const RadParamSpec pHcCastRoute[] = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("max_slots"),
+    P_F64("min_margin"), P_STR("dtype"),
+};
+static const RadOperandSpec oHcCastRoute[] = {
+    { "h", RAD_OPD_IN, 0 }, { "rtbl", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
+    { "seq_route", RAD_OPD_OUT, 0 },
+};
+static const RadConstraint cHcCastRoute[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
+    C_GE("n_routes", 1), C_LE("n_routes", 8), C_GE("max_slots", 1), C_IN("dtype", "bf16"),
+};
+static const RadParamSpec pHcCastAdd[] = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("n_experts"),
+    P_INT("max_slots"), P_INT("post_router"), P_STR("dtype"),
+};
+static const RadOperandSpec oHcCastAdd[] = {
+    { "h", RAD_OPD_INOUT, 0 }, { "dir", RAD_OPD_IN, 0 }, { "rmap", RAD_OPD_IN, 0 },
+    { "seq_route", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
+};
+static const RadConstraint cHcCastAdd[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
+    C_GE("n_routes", 1), C_LE("n_routes", 8), C_GE("n_experts", 1), C_LE("n_experts", 16),
+    C_GE("max_slots", 1), C_IN("dtype", "bf16"),
+};
 /* The gated residual. `hc_enter` and `hc_write` share a parameter list; `hc_read` adds the two
  * switches its operand list depends on: `inject` 0 is the final mixer and `group` 0 a read whose
  * consumer wants bf16. Both default on, as every trunk connection uses both. */
@@ -3780,6 +3805,10 @@ static const RadOpSchema kSchemas[] = {
            "0 is neither read nor written, so an unprojected request's stream is the stock "
            "model's. Positive flag `sw` reads `v + (sw - 1)` (1 is `v` itself); negative `sw` "
            "reads `v + (-sw - 1)` (-1 is `v` itself), contiguous f32."),
+    SCHEMA("hc_cast_route", pHcCastRoute, oHcCastRoute,
+           "CAST sequence-latched GPU ridge probe on last prefill token; writes seq_route[slot]."),
+    SCHEMA("hc_cast_add", pHcCastAdd, oHcCastAdd,
+           "CAST sequence-latched phase-gated additive expert steering over hc streams."),
     SCHEMA("hc_write", pHcPlain, oHcWrite,
            "the write half: h[s] += inj[s] * y, into the UNNORMED stream."),
     SCHEMA("mtp_enter", pMtpEnter, oMtpEnter,
@@ -9216,6 +9245,24 @@ HALO_WIN_TREE_PAIR(512, 4) HALO_WIN_TREE_PAIR(512, 8)
   nullptr, nullptr, halo_rad_hc_project, nullptr, nullptr, nullptr,
   halo_shape_hc_project, nullptr, nullptr,
   RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD },
+
+{ "hc_cast_route_bf16", "hc_cast_route", "norm",
+  "CAST sequence-latched ridge router on last prefill token",
+  "any M, any n, hc 1..8, 1..8 routes",
+  "bf16 stream, f32 router table, i32 phase/slot mask, i32 seq_route out",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
+  ROW(cHcCastRoute), NOTUNE,
+  nullptr, nullptr, halo_rad_hc_cast_route, nullptr, nullptr, nullptr,
+  halo_shape_hc_cast_route },
+
+{ "hc_cast_add_bf16", "hc_cast_add", "norm",
+  "CAST sequence-latched phase-gated additive expert steering over hc streams",
+  "any M, any n, hc 1..8, 1..8 routes, 1..16 experts",
+  "bf16 stream, f32 pre-scaled expert directions, i32 route_map, i32 seq_route, i32 mask",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
+  ROW(cHcCastAdd), NOTUNE,
+  nullptr, nullptr, halo_rad_hc_cast_add, nullptr, nullptr, nullptr,
+  halo_shape_hc_cast_add },
 
 { "mtp_enter_bf16", "mtp_enter", "norm",
   "MTP head entry: two norms, a per-sub-stream fc and one broadcast fc",
