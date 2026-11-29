@@ -51,7 +51,8 @@ inline constexpr int     kCvecMaxSlots       = 64;
 /* Maximum number of control-vector slots stacked on a single request. */
 inline constexpr int     kCvecMaxStack       = 3;
 inline constexpr int     kCastMaxSeqSlots    = 256;
-inline constexpr int     kCastMaxRoutes      = 8;
+inline constexpr int     kCastPerTokCap      = 4096;
+inline constexpr int     kCastMaxRoutes      = 16;
 inline constexpr int     kCastMaxExperts     = 16;
 /* The slot a request that says `true`, the runtime default and --control-vector-variant use. */
 inline constexpr const char* kCvecDefaultSlot = "default";
@@ -101,7 +102,13 @@ struct ControlVector {
     int                      cast_n_experts = 0;
     int                      cast_first = -1, cast_last = -1;
     int64_t                  cast_think_after = 24;
+    int64_t                  cast_think_ramp_start = 24;
+    int64_t                  cast_think_ramp_end = 24;
+    float                    cast_prefill_out_boost = 1.0f;
+    bool                     cast_reroute_on_think_close = false;
+    bool                     cast_per_token_route = false;
     float                    cast_min_margin = 0.0f;
+    float                    cast_soft_margin = 0.0f;
     std::vector<std::string> cast_route_names;
     std::vector<std::string> cast_expert_names;
     std::vector<float>       cast_router_data;  /* [(1 + n_routes) * n_embd + n_routes] f32 */

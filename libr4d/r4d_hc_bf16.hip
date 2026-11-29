@@ -488,23 +488,27 @@ void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__
 
 /* ============================================================== hc_cast_route
  *
- * Sequence-latched CAST router (mode="cast"): on rows with (on[r] & 0xF) == 1 (last prefill
- * token), computes centered-normalized linear scores against rtbl=[mu, W[0..R-1], bias[0..R-1]]
- * across all hc*n channels and latches argmax into seq_route[slot] on GPU. Zero D2H sync. */
+ * Sequence-latched CAST router (mode="cast"): on rows with (on[r] & 0xF) in {1, 5, 6} (last prefill
+ * token or optional </think> re-route token), averages h across hc streams per channel, computes
+ * centered-normalized linear scores against rtbl=[mu, W[0..R-1], bias[0..R-1]], and latches argmax
+ * (plus optional soft_margin confidence byte in bits 8..17) into seq_route[slot] on GPU. */
 __global__ __launch_bounds__(kThreads)
 void hc_cast_route_kernel(const unsigned short* __restrict__ h,
                           const float* __restrict__ rtbl,
                           const int32_t* __restrict__ on,
                           int32_t* __restrict__ seq_route,
                           long rows, long n, int hc, long hrow,
-                          int n_routes, int max_slots, float min_margin) {
+                          int n_routes, int max_slots, float min_margin, float soft_margin) {
     const long r = blockIdx.x;
     if (r >= rows) return;
     const int32_t flag = on[r];
+    const bool per_tok = (flag & 0x10) != 0;
     const int ph = flag & 0xF;
-    if (ph != 1 && ph != 5) return;
+    if (!per_tok && ph != 1 && ph != 5 && ph != 6) return;
+    if (per_tok && ph == 0) return;
     const int slot = (flag >> 8) & 0xFFF;
-    if (slot < 0 || slot >= max_slots) return;
+    const int dst_idx = per_tok ? (256 + (int)r) : slot;
+    if (dst_idx < 0 || dst_idx >= max_slots) return;
 
     const unsigned short* hp = h + r * hrow;
     const float* mu = rtbl;
@@ -530,8 +534,8 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
     const float inv_norm = s_red[0];
 
     const float* bias = rtbl + (long)(1 + n_routes) * n;
-    __shared__ float s_scores[8];
-    for (int c = 0; c < n_routes && c < 8; ++c) {
+    __shared__ float s_scores[16];
+    for (int c = 0; c < n_routes && c < 16; ++c) {
         const float* wc = rtbl + (long)(1 + c) * n;
         float acc = 0.0f;
         for (long j = threadIdx.x; j < n; j += kThreads) {
@@ -553,21 +557,35 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
     if (threadIdx.x == 0) {
         int best = -1;
         float best_s = -1e30f, second_s = -1e30f;
-        for (int c = 0; c < n_routes && c < 8; ++c) {
+        for (int c = 0; c < n_routes && c < 16; ++c) {
             const float sc = s_scores[c];
             if (sc > best_s) { second_s = best_s; best_s = sc; best = c; }
             else if (sc > second_s) { second_s = sc; }
         }
-        if (n_routes > 1 && (best_s - second_s) < min_margin) best = -1;
-        seq_route[slot] = best;
+        const float margin = best_s - second_s;
+        if (n_routes > 1 && margin < min_margin) best = -1;
+        int32_t out_val = best;
+        if (best >= 0 && soft_margin > 0.0f && n_routes > 1) {
+            float conf = margin / soft_margin;
+            if (conf < 0.25f) conf = 0.25f;
+            if (conf > 1.0f)  conf = 1.0f;
+            int cq = (int)(conf * 128.0f + 0.5f);
+            if (cq < 32) cq = 32;
+            if (cq > 128) cq = 128;
+            out_val = (cq << 8) | best;
+        }
+        seq_route[dst_idx] = out_val;
+        if (per_tok && (ph == 1 || ph == 5) && slot >= 0 && slot < 256 && slot < max_slots)
+            seq_route[slot] = out_val;
     }
 }
 
 /* ============================================================== hc_cast_add
  *
- * Sequence-latched CAST additive steering: for rows with phase in {2, 3, 4} (think_early,
- * think_late, output), reads route = seq_route[slot], expert = rmap[route * 3 + (phase - 2)],
- * and adds pre-scaled expert direction dir[expert * hc * n + s * n + i] into h[r, s * n + i]. */
+ * Sequence-latched CAST additive steering: for rows with phase in {2, 3, 4} (or {5, 6} when
+ * post_router != 0), reads route = seq_route[slot] & 0xFF, expert = rmap[route * 3 + (phase - 2)],
+ * multiplies by optional per-token ramp/boost scale and optional route confidence, and adds into
+ * h[r, s * n + i] across all hc sub-streams. */
 __global__ __launch_bounds__(kThreads)
 void hc_cast_add_kernel(unsigned short* __restrict__ h,
                         const float* __restrict__ dir,
@@ -579,25 +597,36 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
     const long r = blockIdx.y;
     if (r >= rows) return;
     const int32_t flag = on[r];
+    const bool per_tok = (flag & 0x10) != 0;
+    if (per_tok && !post_router) return;
     int phase = flag & 0xF;
-    if (phase == 5) {
+    if (phase == 5 || phase == 6) {
         if (!post_router) return;
-        phase = 4;  /* OUTPUT steering on prefill-last token after router_layer */
+        phase = 4;  /* OUTPUT steering on prefill-last (T0) or </think> re-route token post-router */
     } else if (phase < 2 || phase > 4) {
         return;
     }
     const int slot = (flag >> 8) & 0xFFF;
-    if (slot < 0 || slot >= max_slots) return;
-    const int route = seq_route[slot];
-    if (route < 0 || route >= n_routes) return;
+    const int src_idx = per_tok ? (256 + (int)r) : slot;
+    if (src_idx < 0 || src_idx >= max_slots) return;
+    const int32_t sr_val = seq_route[src_idx];
+    if (sr_val < 0) return;
+    const int route = sr_val & 0xFF;
+    if (route >= n_routes) return;
     const int expert = rmap[route * 3 + (phase - 2)];
     if (expert < 0 || expert >= n_experts) return;
+
+    const int sq = (flag >> 20) & 0x3FF;
+    const float step_alpha = sq ? (float)sq * (1.0f / 128.0f) : 1.0f;
+    const int cq = (sr_val >> 8) & 0x3FF;
+    const float conf_alpha = cq ? (float)cq * (1.0f / 128.0f) : 1.0f;
+    const float alpha = step_alpha * conf_alpha;
 
     const long s = (long)blockIdx.x;
     const float* __restrict__ d = dir + (long)expert * n;
     unsigned short* __restrict__ hp = h + r * hrow + s * n;
     for (long i = threadIdx.x; i < n; i += kThreads)
-        hp[i] = f2bf(bf2f(hp[i]) + d[i]);
+        hp[i] = f2bf(bf2f(hp[i]) + alpha * d[i]);
 }
 
 /* A wave's dot product of the LDS vector with a contiguous bf16 row, using 512-byte loads but
@@ -5702,12 +5731,13 @@ extern "C" int r4d_rad_hc_cast_route(const RadArgs* a, RadStream stream) {
     long long n_routes = 1, max_slots = 256;
     (void)r4d_geti(a, "n_routes", &n_routes);
     (void)r4d_geti(a, "max_slots", &max_slots);
-    const float min_margin = (float)r4d_getf(a, "min_margin", 0.0);
+    const float min_margin  = (float)r4d_getf(a, "min_margin", 0.0);
+    const float soft_margin = (float)r4d_getf(a, "soft_margin", 0.0);
     return R4D_EMIT(stream, hc_cast_route_kernel, dim3((unsigned)rows), dim3(kThreads), 0,
                     (const unsigned short*)h->data, (const float*)rtbl->data,
                     (const int32_t*)on->data, (int32_t*)seq->data,
                     (long)rows, (long)n, (int)hc, (long)hrow,
-                    (int)n_routes, (int)max_slots, min_margin);
+                    (int)n_routes, (int)max_slots, min_margin, soft_margin);
 }
 
 enum { HCA_H = 0, HCA_DIR, HCA_RMAP, HCA_SEQ, HCA_ON };

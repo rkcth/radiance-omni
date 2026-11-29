@@ -386,13 +386,13 @@ typedef struct RadControlVector {
     const int32_t* cast_rmap;         /* device, [cast_n_routes * 3] i32 ([think_early, think_late, output]) */
     int32_t*       cast_seq_route;    /* device, [cast_max_slots] i32 (latched route per card slot) */
     int64_t        cast_router_layer; /* layer after which hc_cast_route runs (e.g. 24) */
-    int64_t        cast_n_routes;     /* 1..8 */
+    int64_t        cast_n_routes;     /* 1..16 */
     int64_t        cast_n_experts;    /* 1..16 */
     int64_t        cast_max_slots;    /* 256 */
     int32_t        cast_first;        /* inclusive first CAST steered layer */
     int32_t        cast_last;         /* inclusive last CAST steered layer */
     float          cast_min_margin;   /* margin threshold below which route latches -1 */
-    uint32_t       cast_flags;        /* bit 0 = CAST active */
+    uint32_t       cast_flags;        /* bit 0 = CAST active; bits 16..31 = soft_margin * 1000 */
 } RadControlVector;
 
 /* ================================================================== weights */

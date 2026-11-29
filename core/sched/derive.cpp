@@ -5,6 +5,7 @@
 #include "rad_core.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -153,12 +154,25 @@ static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap
 }
 
 /* ------------------------------------------------------- cast_on_rows */
-static int64_t              g_cast_think_after = 24;
+static CastRuntimeConfig    g_cast_cfg;
 static std::vector<int32_t> g_cast_route_slots;
 
-void cvec_set_cast_think_after(int64_t think_after) {
-    g_cast_think_after = std::max<int64_t>(0, think_after);
+void cvec_set_cast_config(const CastRuntimeConfig& cfg) {
+    g_cast_cfg = cfg;
+    g_cast_cfg.think_after = std::max<int64_t>(0, g_cast_cfg.think_after);
+    g_cast_cfg.think_ramp_start = std::max<int64_t>(0, g_cast_cfg.think_ramp_start);
+    g_cast_cfg.think_ramp_end = std::max<int64_t>(g_cast_cfg.think_ramp_start, g_cast_cfg.think_ramp_end);
+    if (!std::isfinite(g_cast_cfg.prefill_out_boost) || g_cast_cfg.prefill_out_boost <= 0.0f)
+        g_cast_cfg.prefill_out_boost = 1.0f;
     g_cast_route_slots.clear();
+}
+
+void cvec_set_cast_think_after(int64_t think_after) {
+    CastRuntimeConfig cfg;
+    cfg.think_after = std::max<int64_t>(0, think_after);
+    cfg.think_ramp_start = cfg.think_after;
+    cfg.think_ramp_end = cfg.think_after;
+    cvec_set_cast_config(cfg);
 }
 
 std::vector<int32_t> cvec_take_cast_route_slots() {
@@ -178,11 +192,13 @@ static bool prompt_closed_think(const Request* r) {
 }
 
 /* [n_tok] -- per-token CAST routing/phase code: 0 for non-CAST or early prefill tokens;
- * `(card << 8) | phase` where phase is:
- *   1 = ROUTE_PREFILL_LAST (pos == prompt_len - 1 -> latch route on GPU at router_layer)
- *   2 = THINK_EARLY        (inside <think>, body < think_after)
- *   3 = THINK_LATE         (inside <think>, body >= think_after)
- *   4 = OUTPUT             (after </think>, or thinking disabled) */
+ * `(scale_q8 << 20) | (card << 8) | phase` where scale_q8 (0 = 1.0f, else scale_q8/128.0f) and phase is:
+ *   1 = ROUTE_PREFILL_LAST     (Thinking ON prefill-last -> latch route on GPU at router_layer)
+ *   2 = THINK_EARLY            (inside <think>, body <= think_ramp_start or < think_after)
+ *   3 = THINK_LATE             (inside <think>, ramping or >= think_ramp_end / think_after)
+ *   4 = OUTPUT                 (after </think>, or thinking disabled)
+ *   5 = ROUTE_PREFILL_LAST_OUT (Thinking OFF prefill-last -> latch route AND steer OUTPUT post-router)
+ *   6 = REROUTE_THINK_CLOSE    (</think> token when reroute_on_think_close -> re-latch route AND steer OUTPUT post-router) */
 static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
     if (in.n_tok > cap) return RAD_E_FULL;
     std::memset(out, 0, (size_t) in.n_tok * sizeof(int32_t));
@@ -200,12 +216,18 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
         int32_t dec_base_phase = 4;  /* OUTPUT default */
         int64_t think_body = 0;
         bool in_think = false;
+        bool just_closed_think = false;
         if (r->sp.reasoning.known() && !prompt_closed_think(r)) {
             ReasoningCount rc;
             rc.start(r->sp.reasoning);
-            for (int32_t tok : r->output) {
-                rc.push(r->sp.reasoning, tok);
-                if (rc.st == ReasoningCount::Done) break;
+            for (size_t oi = 0; oi < r->output.size(); ++oi) {
+                const auto prev_st = rc.st;
+                rc.push(r->sp.reasoning, r->output[oi]);
+                if (rc.st == ReasoningCount::Done) {
+                    if (prev_st != ReasoningCount::Done && oi + 1 == r->output.size())
+                        just_closed_think = true;
+                    break;
+                }
             }
             if (rc.st == ReasoningCount::Think) {
                 in_think = true;
@@ -221,18 +243,43 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
             const int64_t pos = in.positions[k];
             if (pos < prompt_len - 1) continue;
             int32_t phase = 0;
+            int32_t scale_q8 = 0;  /* 0 => 1.0f (v1 compatible) */
             if (pos == prompt_len - 1) {
                 /* When thinking is OFF (!in_think), this prefill-last token predicts decode token 0
                  * (OUTPUT), so use phase 5 to route at router_layer AND steer OUTPUT on layers >= router_layer. */
                 phase = in_think ? 1 : 5;
+                if (!in_think && std::fabs(g_cast_cfg.prefill_out_boost - 1.0f) > 1e-4f) {
+                    scale_q8 = (int32_t) std::clamp<long long>(
+                        std::llround((double) g_cast_cfg.prefill_out_boost * 128.0), 1, 1023);
+                }
                 if (trace) g_cast_route_slots.push_back(e.card);
             } else if (!in_think) {
-                phase = dec_base_phase;  /* 4 = OUTPUT */
+                if (g_cast_cfg.reroute_on_think_close && just_closed_think && pos == committed_last) {
+                    phase = 6;
+                    if (trace) g_cast_route_slots.push_back(e.card);
+                } else {
+                    phase = dec_base_phase;  /* 4 = OUTPUT */
+                }
             } else {
                 const int64_t extra = std::max<int64_t>(0, pos - committed_last);
-                phase = ((think_body + extra) < g_cast_think_after) ? 2 : 3;
+                const int64_t tb = think_body + extra;
+                if (g_cast_cfg.think_ramp_end > g_cast_cfg.think_ramp_start) {
+                    if (tb <= g_cast_cfg.think_ramp_start) {
+                        phase = 2;
+                    } else if (tb >= g_cast_cfg.think_ramp_end) {
+                        phase = 3;
+                    } else {
+                        phase = 3;
+                        const double frac = (double)(tb - g_cast_cfg.think_ramp_start) /
+                                            (double)(g_cast_cfg.think_ramp_end - g_cast_cfg.think_ramp_start);
+                        scale_q8 = (int32_t) std::clamp<long long>(std::llround(frac * 128.0), 1, 128);
+                    }
+                } else {
+                    phase = (tb < g_cast_cfg.think_after) ? 2 : 3;
+                }
             }
-            out[k] = (e.card << 8) | phase;
+            const int32_t pt_bit = (g_cast_cfg.per_token_route && phase != 0) ? 0x10 : 0;
+            out[k] = ((scale_q8 & 0x3FF) << 20) | ((e.card & 0xFFF) << 8) | pt_bit | (phase & 0xF);
         }
     }
     *n_out = in.n_tok;

@@ -1205,7 +1205,13 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.cast_first        = cv.cast_first;
             table.cast_last         = cv.cast_last;
             table.cast_think_after  = cv.cast_think_after;
+            table.cast_think_ramp_start = cv.cast_think_ramp_start;
+            table.cast_think_ramp_end   = cv.cast_think_ramp_end;
+            table.cast_prefill_out_boost = cv.cast_prefill_out_boost;
+            table.cast_reroute_on_think_close = cv.cast_reroute_on_think_close;
+            table.cast_per_token_route = cv.cast_per_token_route;
             table.cast_min_margin   = cv.cast_min_margin;
+            table.cast_soft_margin  = cv.cast_soft_margin;
             table.cast_route_names  = std::move(cv.cast_route_names);
             table.cast_expert_names = std::move(cv.cast_expert_names);
             table.cast_router_data  = std::move(cv.cast_router_data);
@@ -1661,7 +1667,16 @@ int Engine::declare() {
     if (cvec_.loaded()) {
         cvec_views_.assign(ranks_.size(), RadControlVector{});
         cast_devs_.assign(ranks_.size(), CastDevice{});
-        if (cvec_.has_cast()) cvec_set_cast_think_after(cvec_.cast_think_after);
+        if (cvec_.has_cast()) {
+            CastRuntimeConfig cfg;
+            cfg.think_after = cvec_.cast_think_after;
+            cfg.think_ramp_start = cvec_.cast_think_ramp_start;
+            cfg.think_ramp_end = cvec_.cast_think_ramp_end;
+            cfg.prefill_out_boost = cvec_.cast_prefill_out_boost;
+            cfg.reroute_on_think_close = cvec_.cast_reroute_on_think_close;
+            cfg.per_token_route = cvec_.cast_per_token_route;
+            cvec_set_cast_config(cfg);
+        }
         /* With slots each request carries its slot's salt (Request::cvec_salt). */
         cvec_salt_ = cvec_slots_ ? 0 : control_vector_salt(cvec_);
         /* The request default; --kld-record / --kld-ref score documents with it, as they serve no
@@ -1672,9 +1687,13 @@ int Engine::declare() {
             const bool filled = cvec_slots_->has(kCvecDefaultSlot);
             if (cvec_.has_cast()) {
                 RAD_INFO("control vectors: CAST auto-router (%d routes, %d experts, router L%d, "
-                         "steered L%d..%d, think_after=%lld) + %d manual slots -- default %s",
+                         "steered L%d..%d, think_ramp=%lld..%lld, prefill_boost=%.2f, reroute=%d, "
+                         "min_margin=%.3f, soft_margin=%.3f) + %d manual slots -- default %s",
                          cvec_.cast_n_routes, cvec_.cast_n_experts, cvec_.cast_router_layer,
-                         cvec_.cast_first, cvec_.cast_last, (long long) cvec_.cast_think_after,
+                         cvec_.cast_first, cvec_.cast_last,
+                         (long long) cvec_.cast_think_ramp_start, (long long) cvec_.cast_think_ramp_end,
+                         (double) cvec_.cast_prefill_out_boost, cvec_.cast_reroute_on_think_close ? 1 : 0,
+                         (double) cvec_.cast_min_margin, (double) cvec_.cast_soft_margin,
                          cvec_slots_->size(), default_on ? "ON (auto)" : "off");
             } else {
                 RAD_INFO("control vectors: %d slots of %lld x %lld; slot '%s' %s%s -- default %s",

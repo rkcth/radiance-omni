@@ -118,7 +118,13 @@ struct PackageJson {
     int                      cast_n_routes = 0;
     int                      cast_n_experts = 0;
     int64_t                  cast_think_after = 24;
+    int64_t                  cast_think_ramp_start = -1;
+    int64_t                  cast_think_ramp_end = -1;
+    float                    cast_prefill_out_boost = 1.0f;
+    bool                     cast_reroute_on_think_close = false;
+    bool                     cast_per_token_route = false;
     float                    cast_min_margin = 0.0f;
+    float                    cast_soft_margin = 0.0f;
     std::vector<std::string> cast_route_names;
     std::vector<std::string> cast_expert_names;
     std::vector<float>       cast_router_bias;
@@ -167,8 +173,20 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
                 out->cast_n_experts = v->get<int>();
             if (const auto v = cj->find("think_after"); v != cj->end() && v->is_number_integer())
                 out->cast_think_after = std::max<int64_t>(0, v->get<int64_t>());
+            if (const auto v = cj->find("think_ramp_start"); v != cj->end() && v->is_number_integer())
+                out->cast_think_ramp_start = std::max<int64_t>(0, v->get<int64_t>());
+            if (const auto v = cj->find("think_ramp_end"); v != cj->end() && v->is_number_integer())
+                out->cast_think_ramp_end = std::max<int64_t>(0, v->get<int64_t>());
+            if (const auto v = cj->find("prefill_out_boost"); v != cj->end() && v->is_number())
+                out->cast_prefill_out_boost = (float) v->get<double>();
+            if (const auto v = cj->find("reroute_on_think_close"); v != cj->end() && v->is_boolean())
+                out->cast_reroute_on_think_close = v->get<bool>();
+            if (const auto v = cj->find("per_token_route"); v != cj->end() && v->is_boolean())
+                out->cast_per_token_route = v->get<bool>();
             if (const auto v = cj->find("min_margin"); v != cj->end() && v->is_number())
                 out->cast_min_margin = (float) v->get<double>();
+            if (const auto v = cj->find("soft_margin"); v != cj->end() && v->is_number())
+                out->cast_soft_margin = std::max(0.0f, (float) v->get<double>());
             if (const auto v = cj->find("route_names"); v != cj->end() && v->is_array())
                 for (const auto& x : *v)
                     if (x.is_string()) out->cast_route_names.push_back(x.get<std::string>());
@@ -313,7 +331,18 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         out->cast_first = first;
         out->cast_last = last;
         out->cast_think_after = pj.cast_think_after;
+        out->cast_think_ramp_start = pj.cast_think_ramp_start >= 0 ? pj.cast_think_ramp_start : pj.cast_think_after;
+        out->cast_think_ramp_end   = pj.cast_think_ramp_end >= 0 ? pj.cast_think_ramp_end : out->cast_think_ramp_start;
+        if (out->cast_think_ramp_end < out->cast_think_ramp_start)
+            out->cast_think_ramp_end = out->cast_think_ramp_start;
+        if (!std::isfinite(pj.cast_prefill_out_boost) || pj.cast_prefill_out_boost <= 0.0f ||
+            pj.cast_prefill_out_boost > 4.0f)
+            return fail("control vector " + path + ": cast.prefill_out_boost must be in (0, 4]");
+        out->cast_prefill_out_boost = pj.cast_prefill_out_boost;
+        out->cast_reroute_on_think_close = pj.cast_reroute_on_think_close;
+        out->cast_per_token_route = pj.cast_per_token_route;
         out->cast_min_margin = pj.cast_min_margin;
+        out->cast_soft_margin = std::isfinite(pj.cast_soft_margin) ? std::max(0.0f, pj.cast_soft_margin) : 0.0f;
         out->cast_route_names = pj.cast_route_names;
         out->cast_expert_names = pj.cast_expert_names;
         out->cast_rmap = pj.cast_rmap;
@@ -342,6 +371,18 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         ch = fnv(out->cast_router_data.data(), out->cast_router_data.size() * sizeof(float), ch);
         ch = fnv(out->cast_dir_data.data(), out->cast_dir_data.size() * sizeof(float), ch);
         ch = fnv(out->cast_rmap.data(), out->cast_rmap.size() * sizeof(int32_t), ch);
+        if (out->cast_think_ramp_start != out->cast_think_after ||
+            out->cast_think_ramp_end != out->cast_think_after ||
+            out->cast_prefill_out_boost != 1.0f || out->cast_reroute_on_think_close ||
+            out->cast_per_token_route || out->cast_soft_margin > 0.0f) {
+            ch = fnv(&out->cast_think_ramp_start, sizeof(out->cast_think_ramp_start), ch);
+            ch = fnv(&out->cast_think_ramp_end, sizeof(out->cast_think_ramp_end), ch);
+            ch = fnv(&out->cast_prefill_out_boost, sizeof(out->cast_prefill_out_boost), ch);
+            const uint8_t rr = (out->cast_reroute_on_think_close ? 1 : 0) |
+                               (out->cast_per_token_route ? 2 : 0);
+            ch = fnv(&rr, sizeof(rr), ch);
+            ch = fnv(&out->cast_soft_margin, sizeof(out->cast_soft_margin), ch);
+        }
         out->cast_salt = ch | 1ull;
         return RAD_OK;
     }
@@ -602,11 +643,12 @@ RadControlVector control_vector_view(const ControlVector& cv, const float* dir_d
         v.cast_router_layer = cv.cast_router_layer;
         v.cast_n_routes     = cv.cast_n_routes;
         v.cast_n_experts    = cv.cast_n_experts;
-        v.cast_max_slots    = kCastMaxSeqSlots;
+        v.cast_max_slots    = kCastMaxSeqSlots + kCastPerTokCap;
         v.cast_first        = cv.cast_first;
         v.cast_last         = cv.cast_last;
         v.cast_min_margin   = cv.cast_min_margin;
-        v.cast_flags        = 1u;
+        const int64_t sm_q  = std::clamp<int64_t>((int64_t) std::llround((double) cv.cast_soft_margin * 1000.0), 0, 65535);
+        v.cast_flags        = 1u | ((uint32_t) sm_q << 16);
     }
     return v;
 }
@@ -618,7 +660,7 @@ bool control_vector_upload_cast(const ControlVector& cv, int rank, CastDevice* o
     const int64_t b_dir    = (int64_t) cv.cast_dir_data.size() * 4;
     const int64_t b_router = (int64_t) cv.cast_router_data.size() * 4;
     const int64_t b_rmap   = (int64_t) cv.cast_rmap.size() * 4;
-    const int64_t b_seq    = (int64_t) kCastMaxSeqSlots * 4;
+    const int64_t b_seq    = (int64_t) (kCastMaxSeqSlots + kCastPerTokCap) * 4;
     const int64_t off_dir    = 0;
     const int64_t off_router = align64(off_dir + b_dir);
     const int64_t off_rmap   = align64(off_router + b_router);
@@ -630,7 +672,7 @@ bool control_vector_upload_cast(const ControlVector& cv, int rank, CastDevice* o
     std::memcpy(staging.data() + off_router, cv.cast_router_data.data(), (size_t) b_router);
     std::memcpy(staging.data() + off_rmap,   cv.cast_rmap.data(),        (size_t) b_rmap);
     int32_t* seq_init = (int32_t*)(staging.data() + off_seq);
-    for (int i = 0; i < kCastMaxSeqSlots; ++i) seq_init[i] = -1;
+    for (int i = 0; i < kCastMaxSeqSlots + kCastPerTokCap; ++i) seq_init[i] = -1;
 
     void* d = rad_dev_alloc(total, RAD_MEM_DEVICE);
     if (!d) {

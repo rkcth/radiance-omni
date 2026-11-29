@@ -333,7 +333,8 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
     const int64_t n_routes  = p_int(a, "n_routes", 1);
     const int64_t max_slots = p_int(a, "max_slots", 256);
     const float min_margin  = p_f32(a, "min_margin", 0.0f);
-    if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 8) return RAD_E_SHAPE;
+    const float soft_margin = p_f32(a, "soft_margin", 0.0f);
+    if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16) return RAD_E_SHAPE;
     const int64_t hn = hc * n;
     const int64_t rows = rows_of(h, hn);
     if (rows <= 0 || numel(on) < rows) return RAD_E_SHAPE;
@@ -341,10 +342,13 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
     int32_t* sr = (int32_t*)seq->data;
     for (int64_t r = 0; r < rows; ++r) {
         const int32_t flag = (int32_t)ld_int(on->dtype, on->data, offlin(on, r));
+        const bool per_tok = (flag & 0x10) != 0;
         const int ph = flag & 0xF;
-        if (ph != 1 && ph != 5) continue;
+        if (!per_tok && ph != 1 && ph != 5 && ph != 6) continue;
+        if (per_tok && ph == 0) continue;
         const int slot = (flag >> 8) & 0xFFF;
-        if (slot < 0 || slot >= max_slots) continue;
+        const int dst_idx = per_tok ? (256 + (int)r) : slot;
+        if (dst_idx < 0 || dst_idx >= max_slots) continue;
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
         const double inv_hc = 1.0 / (double)hc;
         std::vector<double> mean_h((size_t)n, 0.0);
@@ -368,8 +372,21 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
             if (sc > best_s) { second_s = best_s; best_s = sc; best = c; }
             else if (sc > second_s) { second_s = sc; }
         }
-        if (n_routes > 1 && (best_s - second_s) < (double)min_margin) best = -1;
-        sr[slot] = best;
+        const double margin = best_s - second_s;
+        if (n_routes > 1 && margin < (double)min_margin) best = -1;
+        int32_t out_val = best;
+        if (best >= 0 && soft_margin > 0.0f && n_routes > 1) {
+            double conf = margin / (double)soft_margin;
+            if (conf < 0.25) conf = 0.25;
+            if (conf > 1.0)  conf = 1.0;
+            int cq = (int)std::llround(conf * 128.0);
+            if (cq < 32) cq = 32;
+            if (cq > 128) cq = 128;
+            out_val = (cq << 8) | best;
+        }
+        sr[dst_idx] = out_val;
+        if (per_tok && (ph == 1 || ph == 5) && slot >= 0 && slot < 256 && slot < max_slots)
+            sr[slot] = out_val;
     }
     return RAD_OK;
 }
@@ -396,25 +413,35 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
     const int32_t* sr = (const int32_t*)seq->data;
     for (int64_t r = 0; r < rows; ++r) {
         const int32_t flag = (int32_t)ld_int(on->dtype, on->data, offlin(on, r));
+        const bool per_tok = (flag & 0x10) != 0;
+        if (per_tok && !post_router) continue;
         int phase = flag & 0xF;
-        if (phase == 5) {
+        if (phase == 5 || phase == 6) {
             if (!post_router) continue;
             phase = 4;
         } else if (phase < 2 || phase > 4) {
             continue;
         }
         const int slot = (flag >> 8) & 0xFFF;
-        if (slot < 0 || slot >= max_slots) continue;
-        const int route = sr[slot];
-        if (route < 0 || route >= n_routes) continue;
+        const int src_idx = per_tok ? (256 + (int)r) : slot;
+        if (src_idx < 0 || src_idx >= max_slots) continue;
+        const int32_t sr_val = sr[src_idx];
+        if (sr_val < 0) continue;
+        const int route = sr_val & 0xFF;
+        if (route >= n_routes) continue;
         const int expert = rm[route * 3 + (phase - 2)];
         if (expert < 0 || expert >= n_experts) continue;
+        const int sq = (flag >> 20) & 0x3FF;
+        const float step_alpha = sq ? (float)sq * (1.0f / 128.0f) : 1.0f;
+        const int cq = (sr_val >> 8) & 0x3FF;
+        const float conf_alpha = cq ? (float)cq * (1.0f / 128.0f) : 1.0f;
+        const float alpha = step_alpha * conf_alpha;
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
         const float* d = dp + (int64_t)expert * n;
         for (int64_t c = 0; c < hc; ++c)
             for (int64_t j = 0; j < n; ++j) {
                 const int64_t idx = hb + (c * n + j) * hs;
-                stt(h, idx, ldt(h, idx) + d[j]);
+                stt(h, idx, ldt(h, idx) + alpha * d[j]);
             }
     }
     return RAD_OK;

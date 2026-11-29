@@ -556,10 +556,12 @@ struct HcCastRoute {
         on         = mask;
         h          = stream;
 
+        const double soft_margin = (double) (cv->cast_flags >> 16) * 0.001;
         op = rw(b, RAD_OP(b, "hc_cast_route",
                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n), RAD_INT("hc", hc),
                               RAD_INT("n_routes", n_routes), RAD_INT("max_slots", max_slots),
                               RAD_F64("min_margin", (double) cv->cast_min_margin),
+                              RAD_F64("soft_margin", soft_margin),
                               RAD_STR("dtype", g.dtype)),
                    RAD_NOWEIGHTS),
                {h, mask}, {});

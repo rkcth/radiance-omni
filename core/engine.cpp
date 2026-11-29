@@ -1814,11 +1814,16 @@ int Engine::step_loop() {
                     rad_stream_sync(ranks_[0]->ctx.stream());
                     for (int32_t card : trace_slots) {
                         if (card < 0 || card >= kCastMaxSeqSlots) continue;
-                        const int32_t rt = routes_h[card];
+                        const int32_t raw = routes_h[card];
+                        const int32_t rt = raw < 0 ? -1 : (raw & 0xFF);
+                        const int32_t cq = raw < 0 ? 0 : ((raw >> 8) & 0x3FF);
                         const char* rn = (rt >= 0 && (size_t)rt < cvec_.cast_route_names.size())
                                              ? cvec_.cast_route_names[(size_t)rt].c_str()
                                              : "none";
-                        RAD_INFO("cast: card=%d -> route=%d (%s)", card, rt, rn);
+                        if (cq > 0)
+                            RAD_INFO("cast: card=%d -> route=%d (%s, conf=%.3f)", card, rt, rn, (double)cq / 128.0);
+                        else
+                            RAD_INFO("cast: card=%d -> route=%d (%s)", card, rt, rn);
                     }
                 }
             }

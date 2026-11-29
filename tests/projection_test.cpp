@@ -703,4 +703,205 @@ TEST(cast_route_and_add_work_on_single_and_multi_stream_hc) {
     }
 }
 
+TEST(cast_v2_routes16_ramp_boost_reroute_and_soft_margin) {
+    const RadKernelInfo* kr = libref_kernel("hc_cast_route");
+    const RadKernelInfo* ka = libref_kernel("hc_cast_add");
+    if (!kr || !kr->launch || !ka || !ka->launch)
+        ARTIFACT_MISSING("libref.so with hc_cast_route and hc_cast_add kernels");
+
+    /* 1. 10 routes (> 8), soft_margin = 2.0, phase 6 re-route, and scale_q8 (0.5x ramp & 1.5x boost). */
+    const int64_t n = 16, hc = 4, R = 10, E = 2, S = 16, M = 4;
+    std::vector<float> rtbl((size_t)((1 + R) * n + R), 0.0f);
+    for (int64_t c = 0; c < R; ++c) rtbl[(size_t)((1 + c) * n + c)] = 1.0f;
+    std::vector<int32_t> rmap((size_t)(R * 3), -1);
+    /* Route 8: think_late=0, output=0; Route 9: think_late=0, output=1. */
+    rmap[8 * 3 + 1] = 0; rmap[8 * 3 + 2] = 0;
+    rmap[9 * 3 + 1] = 0; rmap[9 * 3 + 2] = 1;
+
+    std::vector<float> dir((size_t)(E * n), 0.0f);
+    for (int64_t i = 0; i < n; ++i) {
+        dir[(size_t)(0 * n + i)] = 1.0f;
+        dir[(size_t)(1 * n + i)] = -2.0f;
+    }
+    std::vector<int32_t> seq_route((size_t)S, -1);
+
+    auto mk = [](void* p, uint32_t dt, int64_t a, int64_t b = 0) {
+        RadTensor t{};
+        t.data = p; t.dtype = dt;
+        if (b > 0) { t.rank = 2; t.shape[0] = a; t.shape[1] = b; t.stride[0] = b; t.stride[1] = 1; }
+        else       { t.rank = 1; t.shape[0] = a; t.stride[0] = 1; }
+        return t;
+    };
+
+    /* Row 0: slot 1, phase 1 -> pure route 8 (margin = 1.0; with soft_margin = 2.0 => conf = 0.50 -> cq = 64)
+     * Row 1: slot 2, phase 6 (</think> re-route!) -> pure route 9 (margin = 1.0; conf = 0.50)
+     * Row 2: slot 1, phase 3 with scale_q8 = 64 (0.5x ramp) -> total alpha = 0.5 * 0.5 = 0.25 -> +0.25
+     * Row 3: slot 2, phase 5 with scale_q8 = 192 (1.5x boost) -> post_router=1 total alpha = 1.5 * 0.5 = 0.75 -> -1.50 */
+    std::vector<float> h((size_t)(M * hc * n), 0.0f);
+    for (int64_t s = 0; s < hc; ++s) {
+        h[(size_t)((0 * hc + s) * n + 8)] = 3.0f;
+        h[(size_t)((1 * hc + s) * n + 9)] = 4.0f;
+    }
+    std::vector<int32_t> on = {
+        (1 << 8) | 1,
+        (2 << 8) | 6,
+        (64 << 20) | (1 << 8) | 3,
+        (192 << 20) | (2 << 8) | 5,
+    };
+    {
+        const RadParam ps[] = {
+            RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_routes", R), RAD_INT("max_slots", S),
+            RAD_F64("min_margin", 0.0), RAD_F64("soft_margin", 2.0), RAD_STR("dtype", "f32"),
+        };
+        RadTensor ts[4] = {
+            mk(h.data(), RAD_F32, M, hc * n),
+            mk(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            mk(on.data(), RAD_I32, M),
+            mk(seq_route.data(), RAD_I32, S),
+        };
+        RadArgs a{ ts, 4, ps, 8, nullptr, 0 };
+        CHECK_OK(kr->launch(&a, nullptr));
+        CHECK_EQ(seq_route[1] & 0xFF, 8);
+        CHECK_EQ((seq_route[1] >> 8) & 0x3FF, 64);
+        CHECK_EQ(seq_route[2] & 0xFF, 9);
+        CHECK_EQ((seq_route[2] >> 8) & 0x3FF, 64);
+    }
+    {
+        const RadParam ps[] = {
+            RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+            RAD_INT("max_slots", S), RAD_INT("post_router", 1), RAD_STR("dtype", "f32"),
+        };
+        RadTensor ts[5] = {
+            mk(h.data(), RAD_F32, M, hc * n),
+            mk(dir.data(), RAD_F32, E * n),
+            mk(rmap.data(), RAD_I32, R * 3),
+            mk(seq_route.data(), RAD_I32, S),
+            mk(on.data(), RAD_I32, M),
+        };
+        RadArgs a{ ts, 5, ps, 8, nullptr, 0 };
+        CHECK_OK(ka->launch(&a, nullptr));
+        for (int64_t s = 0; s < hc; ++s) {
+            /* Row 1 (phase 6 post_router=1): route 9 output expert 1 (-2.0) * conf(0.5) = -1.0 */
+            CHECK_NEAR(h[(size_t)((1 * hc + s) * n + 0)], -1.0f, 1e-5);
+            CHECK_NEAR(h[(size_t)((1 * hc + s) * n + 9)],  3.0f, 1e-5);
+            /* Row 2 (phase 3 ramp 0.5x * conf 0.5x): expert 0 (+1.0) * 0.25 = +0.25 */
+            CHECK_NEAR(h[(size_t)((2 * hc + s) * n + 0)],  0.25f, 1e-5);
+            /* Row 3 (phase 5 boost 1.5x * conf 0.5x): expert 1 (-2.0) * 0.75 = -1.50 */
+            CHECK_NEAR(h[(size_t)((3 * hc + s) * n + 0)], -1.50f, 1e-5);
+        }
+    }
+
+    /* 2. Verify d_cast_on_rows derivation for linear ramp, prefill_out_boost, and </think> re-route. */
+    using namespace rad;
+    const int idx = derive_index("cast_on_rows");
+    CHECK(idx >= 0);
+    const DeriveRow* row = derive_row(idx);
+    CHECK(row != nullptr);
+
+    CastRuntimeConfig cfg;
+    cfg.think_after = 24;
+    cfg.think_ramp_start = 10;
+    cfg.think_ramp_end = 30;
+    cfg.prefill_out_boost = 1.5f;
+    cfg.reroute_on_think_close = true;
+    cvec_set_cast_config(cfg);
+
+    Request req{};
+    req.use_cast = true;
+    req.prompt = { 1, 2, 3, 4 };
+    req.sp.reasoning.open = 100;
+    req.sp.reasoning.close = 101;
+    req.sp.reasoning.starts_open = true;
+
+    /* Case A: inside <think>, body = 20 (halfway between 10 and 30 => phase 3, scale_q8 = 64). */
+    req.output.assign(20, 7);
+    StepPlan plan{};
+    StepEntry se{}; se.req = &req; se.card = 3;
+    plan.e.push_back(se);
+    int32_t cu[2] = { 0, 1 };
+    int32_t pos[1] = { (int32_t)(req.prompt.size() + req.output.size() - 1) };
+    DeriveInput di{};
+    di.plan = &plan; di.cu_seqlens = cu; di.positions = pos; di.n_tok = 1; di.n_seq = 1;
+    int32_t out[4] = {}; int64_t n_out = 0;
+    CHECK_OK(row->fn(di, out, 4, &n_out));
+    CHECK_EQ(n_out, 1);
+    CHECK_EQ(out[0] & 0xF, 3);
+    CHECK_EQ((out[0] >> 8) & 0xFFF, 3);
+    CHECK_EQ((out[0] >> 20) & 0x3FF, 64);
+
+    /* Case B: </think> just closed on last token => phase 6! */
+    req.output.push_back(101);
+    pos[0] = (int32_t)(req.prompt.size() + req.output.size() - 1);
+    CHECK_OK(row->fn(di, out, 4, &n_out));
+    CHECK_EQ(out[0] & 0xF, 6);
+    CHECK_EQ((out[0] >> 8) & 0xFFF, 3);
+
+    /* Case C: next token after </think> => phase 4 (OUTPUT)! */
+    req.output.push_back(55);
+    pos[0] = (int32_t)(req.prompt.size() + req.output.size() - 1);
+    CHECK_OK(row->fn(di, out, 4, &n_out));
+    CHECK_EQ(out[0] & 0xF, 4);
+
+    /* Case D: Thinking OFF prefill-last => phase 5 with scale_q8 = 192 (1.5x)! */
+    req.sp.reasoning.starts_open = false;
+    req.prompt = { 1, 2, 101, 4 };
+    req.output.clear();
+    pos[0] = 3;
+    CHECK_OK(row->fn(di, out, 4, &n_out));
+    CHECK_EQ(out[0] & 0xF, 5);
+    CHECK_EQ((out[0] >> 20) & 0x3FF, 192);
+
+    /* Case E: per_token_route = true sets bit 0x10 and routes 2 tokens of the SAME slot
+     * to 2 DIFFERENT routes cleanly in one speculative verify step (zero race!). */
+    cfg.per_token_route = true;
+    cvec_set_cast_config(cfg);
+    CHECK_OK(row->fn(di, out, 4, &n_out));
+    CHECK_EQ(out[0] & 0x10, 0x10);
+    {
+        const int64_t S2 = 256 + 16;
+        std::vector<int32_t> sr2((size_t)S2, -1);
+        std::vector<float> hp((size_t)(2 * hc * n), 0.0f);
+        for (int64_t s = 0; s < hc; ++s) {
+            hp[(size_t)((0 * hc + s) * n + 8)] = 3.0f;  /* row 0 -> route 8 -> expert 0 (+1.0) */
+            hp[(size_t)((1 * hc + s) * n + 9)] = 4.0f;  /* row 1 -> route 9 -> expert 1 (-2.0) */
+        }
+        /* Both rows belong to slot 3 (same sequence in a speculative verify step!) */
+        std::vector<int32_t> onp = { (3 << 8) | 0x10 | 4, (3 << 8) | 0x10 | 4 };
+        const RadParam psr[] = {
+            RAD_INT("M", 2), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_routes", R), RAD_INT("max_slots", S2),
+            RAD_F64("min_margin", 0.0), RAD_F64("soft_margin", 0.0), RAD_STR("dtype", "f32"),
+        };
+        RadTensor tsr[4] = {
+            mk(hp.data(), RAD_F32, 2, hc * n), mk(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            mk(onp.data(), RAD_I32, 2), mk(sr2.data(), RAD_I32, S2),
+        };
+        RadArgs ar{ tsr, 4, psr, 8, nullptr, 0 };
+        CHECK_OK(kr->launch(&ar, nullptr));
+        CHECK_EQ(sr2[256 + 0], 8);
+        CHECK_EQ(sr2[256 + 1], 9);
+
+        const RadParam psa[] = {
+            RAD_INT("M", 2), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+            RAD_INT("max_slots", S2), RAD_INT("post_router", 1), RAD_STR("dtype", "f32"),
+        };
+        RadTensor tsa[5] = {
+            mk(hp.data(), RAD_F32, 2, hc * n), mk(dir.data(), RAD_F32, E * n),
+            mk(rmap.data(), RAD_I32, R * 3), mk(sr2.data(), RAD_I32, S2), mk(onp.data(), RAD_I32, 2),
+        };
+        RadArgs aa{ tsa, 5, psa, 8, nullptr, 0 };
+        CHECK_OK(ka->launch(&aa, nullptr));
+        for (int64_t s = 0; s < hc; ++s) {
+            CHECK_NEAR(hp[(size_t)((0 * hc + s) * n + 0)],  1.0f, 1e-5);
+            CHECK_NEAR(hp[(size_t)((1 * hc + s) * n + 0)], -2.0f, 1e-5);
+        }
+    }
+
+    /* Reset default config cleanly. */
+    cvec_set_cast_think_after(24);
+}
+
 RAD_TEST_MAIN()

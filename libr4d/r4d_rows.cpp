@@ -677,7 +677,7 @@ static const RadConstraint cHcProject[] = {
 };
 static const RadParamSpec pHcCastRoute[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("max_slots"),
-    P_F64("min_margin"), P_STR("dtype"),
+    P_F64("min_margin"), P_F64O("soft_margin"), P_STR("dtype"),
 };
 static const RadOperandSpec oHcCastRoute[] = {
     { "h", RAD_OPD_IN, 0 }, { "rtbl", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
@@ -685,7 +685,7 @@ static const RadOperandSpec oHcCastRoute[] = {
 };
 static const RadConstraint cHcCastRoute[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
-    C_GE("n_routes", 1), C_LE("n_routes", 8), C_GE("max_slots", 1), C_IN("dtype", "bf16"),
+    C_GE("n_routes", 1), C_LE("n_routes", 16), C_GE("max_slots", 1), C_IN("dtype", "bf16"),
 };
 static const RadParamSpec pHcCastAdd[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("n_experts"),
@@ -697,7 +697,7 @@ static const RadOperandSpec oHcCastAdd[] = {
 };
 static const RadConstraint cHcCastAdd[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
-    C_GE("n_routes", 1), C_LE("n_routes", 8), C_GE("n_experts", 1), C_LE("n_experts", 16),
+    C_GE("n_routes", 1), C_LE("n_routes", 16), C_GE("n_experts", 1), C_LE("n_experts", 16),
     C_GE("max_slots", 1), C_IN("dtype", "bf16"),
 };
 /* The gated residual. `hc_enter` and `hc_write` share a parameter list; `hc_read` adds the two
