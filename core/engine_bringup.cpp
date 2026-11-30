@@ -1676,7 +1676,8 @@ int Engine::declare() {
             cfg.prefill_out_boost = cvec_.cast_prefill_out_boost;
             cfg.reroute_on_think_close = cvec_.cast_reroute_on_think_close;
             cfg.per_token_route = cvec_.cast_per_token_route;
-            cvec_set_cast_config(cfg);
+            cfg.sanitize();
+            cast_cfg_ = cfg;
         }
         /* With slots each request carries its slot's salt (Request::cvec_salt). */
         cvec_salt_ = cvec_slots_ ? 0 : control_vector_salt(cvec_);
@@ -1760,6 +1761,7 @@ int Engine::declare() {
                 }
                 if (cvec_.has_cast()) {
                     if (!control_vector_upload_cast(cvec_, ri, &cast_devs_[(size_t)ri])) {
+                        rad_dev_free((void*) d, RAD_MEM_DEVICE);
                         st[(size_t)ri] = RAD_E_DEVICE;
                         return;
                     }

@@ -809,7 +809,6 @@ TEST(cast_v2_routes16_ramp_boost_reroute_and_soft_margin) {
     cfg.think_ramp_end = 30;
     cfg.prefill_out_boost = 1.5f;
     cfg.reroute_on_think_close = true;
-    cvec_set_cast_config(cfg);
 
     Request req{};
     req.use_cast = true;
@@ -827,6 +826,7 @@ TEST(cast_v2_routes16_ramp_boost_reroute_and_soft_margin) {
     int32_t pos[1] = { (int32_t)(req.prompt.size() + req.output.size() - 1) };
     DeriveInput di{};
     di.plan = &plan; di.cu_seqlens = cu; di.positions = pos; di.n_tok = 1; di.n_seq = 1;
+    di.cast_cfg = &cfg;
     int32_t out[4] = {}; int64_t n_out = 0;
     CHECK_OK(row->fn(di, out, 4, &n_out));
     CHECK_EQ(n_out, 1);
@@ -859,7 +859,6 @@ TEST(cast_v2_routes16_ramp_boost_reroute_and_soft_margin) {
     /* Case E: per_token_route = true sets bit 0x10 and routes 2 tokens of the SAME slot
      * to 2 DIFFERENT routes cleanly in one speculative verify step (zero race!). */
     cfg.per_token_route = true;
-    cvec_set_cast_config(cfg);
     CHECK_OK(row->fn(di, out, 4, &n_out));
     CHECK_EQ(out[0] & 0x10, 0x10);
     {
@@ -902,9 +901,6 @@ TEST(cast_v2_routes16_ramp_boost_reroute_and_soft_margin) {
             CHECK_NEAR(hp[(size_t)((1 * hc + s) * n + 0)], -2.0f, 1e-5);
         }
     }
-
-    /* Reset default config cleanly. */
-    cvec_set_cast_think_after(24);
 }
 
 TEST(cast_v2_dynamic_top2_blending) {
@@ -1123,6 +1119,231 @@ TEST(cast_v2_dynamic_top2_blending) {
         const RadControlVector view_off = rad::control_vector_view(cv, &dummy, &dev);
         CHECK_EQ((view_off.cast_flags >> 1) & 0x7FFFu, 0u);
         CHECK_EQ(view_off.cast_flags >> 16, 450u);
+    }
+}
+
+TEST(cast_v2_per_engine_isolation) {
+    /* Two independent engines (e.g. Engine A Latched + ramp + boost + reroute, vs Engine B
+     * Per-Token + delayed think_after + no boost/reroute) must never clobber each other's
+     * CastRuntimeConfig or trace slot queues across interleaved derivations. */
+    using namespace rad;
+    const int idx = derive_index("cast_on_rows");
+    CHECK(idx >= 0);
+    const DeriveRow* row = derive_row(idx);
+    CHECK(row != nullptr);
+
+    CastRuntimeConfig cfg_a;
+    cfg_a.think_after            = 24;
+    cfg_a.think_ramp_start       = 10;
+    cfg_a.think_ramp_end         = 30;
+    cfg_a.prefill_out_boost      = 1.5f;
+    cfg_a.reroute_on_think_close = true;
+    cfg_a.per_token_route        = false;
+
+    CastRuntimeConfig cfg_b;
+    cfg_b.think_after            = 64;
+    cfg_b.think_ramp_start       = 64;
+    cfg_b.think_ramp_end         = 64;
+    cfg_b.prefill_out_boost      = 1.0f;
+    cfg_b.reroute_on_think_close = false;
+    cfg_b.per_token_route        = true;
+
+    std::vector<int32_t> trace_a, trace_b;
+
+    /* Thinking-open request at body = 20:
+     *   Engine A: ramp [10..30] => phase 3, scale_q8 = 64, per_token bit = 0.
+     *   Engine B: think_after = 64 => phase 2, scale_q8 = 0, per_token bit = 0x10. */
+    Request req_think{};
+    req_think.use_cast = true;
+    req_think.prompt = { 1, 2, 3, 4 };
+    req_think.sp.reasoning.open = 100;
+    req_think.sp.reasoning.close = 101;
+    req_think.sp.reasoning.starts_open = true;
+    req_think.output.assign(20, 7);
+
+    StepPlan plan{};
+    StepEntry se{}; se.req = &req_think; se.card = 5;
+    plan.e.push_back(se);
+    int32_t cu[2] = { 0, 1 };
+    int32_t pos[1] = { (int32_t)(req_think.prompt.size() + req_think.output.size() - 1) };
+
+    DeriveInput da{};
+    da.plan = &plan; da.cu_seqlens = cu; da.positions = pos; da.n_tok = 1; da.n_seq = 1;
+    da.cast_cfg = &cfg_a; da.cast_trace_slots = &trace_a;
+
+    DeriveInput db = da;
+    db.cast_cfg = &cfg_b; db.cast_trace_slots = &trace_b;
+
+    int32_t out_a[2] = {}, out_b[2] = {}, out_a2[2] = {};
+    int64_t n_out = 0;
+
+    CHECK_OK(row->fn(da, out_a, 2, &n_out));
+    CHECK_OK(row->fn(db, out_b, 2, &n_out));
+    CHECK_OK(row->fn(da, out_a2, 2, &n_out));
+
+    /* Engine A first and second calls must match and be unaffected by Engine B. */
+    CHECK_EQ(out_a[0], out_a2[0]);
+    CHECK_EQ(out_a[0] & 0xF, 3);
+    CHECK_EQ(out_a[0] & 0x10, 0);
+    CHECK_EQ((out_a[0] >> 20) & 0x3FF, 64);
+
+    /* Engine B keeps its own per_token_route bit and phase 2. */
+    CHECK_EQ(out_b[0] & 0xF, 2);
+    CHECK_EQ(out_b[0] & 0x10, 0x10);
+    CHECK_EQ((out_b[0] >> 20) & 0x3FF, 0);
+
+    /* Thinking-OFF prefill-last: Engine A gets boost=1.5x (192) & latched; Engine B gets 1.0x (0) & per-token. */
+    Request req_off{};
+    req_off.use_cast = true;
+    req_off.prompt = { 1, 2, 101, 4 };
+    req_off.sp.reasoning.open = 100;
+    req_off.sp.reasoning.close = 101;
+    req_off.sp.reasoning.starts_open = false;
+    plan.e[0].req = &req_off;
+    pos[0] = 3;
+
+    CHECK_OK(row->fn(db, out_b, 2, &n_out));
+    CHECK_OK(row->fn(da, out_a, 2, &n_out));
+    CHECK_EQ(out_a[0] & 0xF, 5);
+    CHECK_EQ(out_a[0] & 0x10, 0);
+    CHECK_EQ((out_a[0] >> 20) & 0x3FF, 192);
+    CHECK_EQ(out_b[0] & 0xF, 5);
+    CHECK_EQ(out_b[0] & 0x10, 0x10);
+    CHECK_EQ((out_b[0] >> 20) & 0x3FF, 0);
+
+    /* </think> just closed: Engine A emits phase 6 (reroute), Engine B emits phase 4 (no reroute). */
+    req_think.output.push_back(101);
+    plan.e[0].req = &req_think;
+    pos[0] = (int32_t)(req_think.prompt.size() + req_think.output.size() - 1);
+    CHECK_OK(row->fn(da, out_a, 2, &n_out));
+    CHECK_OK(row->fn(db, out_b, 2, &n_out));
+    CHECK_EQ(out_a[0] & 0xF, 6);
+    CHECK_EQ(out_b[0] & 0xF, 4);
+    CHECK_EQ(out_b[0] & 0x10, 0x10);
+
+    /* Null cast_cfg safely uses defaults without crashing. */
+    DeriveInput ddef = da;
+    ddef.cast_cfg = nullptr;
+    ddef.cast_trace_slots = nullptr;
+    CHECK_OK(row->fn(ddef, out_a, 2, &n_out));
+    CHECK_EQ(out_a[0] & 0xF, 4);
+    CHECK_EQ(out_a[0] & 0x10, 0);
+}
+
+TEST(cast_v2_per_token_multipiece_tok_route) {
+    /* Simulate step_pipelined with K=2 pieces (r0=0, rows=2 and r0=2, rows=2) under per_token_route:
+     * all 4 rows share slot 3 yet map to 4 distinct routes (0, 1, 2, 3). Passing piece-offset
+     * tok_route = seq_route + 256 + r0 must keep piece 1 from clobbering piece 0's per-token
+     * routes so a subsequent layer's hc_cast_add reads each row's exact route. */
+    const RadKernelInfo* kr = libref_kernel("hc_cast_route");
+    const RadKernelInfo* ka = libref_kernel("hc_cast_add");
+    if (!kr || !kr->launch || !ka || !ka->launch)
+        ARTIFACT_MISSING("libref.so with hc_cast_route and hc_cast_add kernels");
+
+    const int64_t n = 8, hc = 2, R = 4, E = 4, S = 256 + 16;
+    std::vector<float> rtbl((size_t)((1 + R) * n + 2 * R), 0.0f);
+    for (int64_t c = 0; c < R; ++c) rtbl[(size_t)((1 + c) * n + c)] = 1.0f;
+
+    std::vector<float> dir((size_t)(E * n), 0.0f);
+    dir[(size_t)(0 * n + 7)] =  1.0f;
+    dir[(size_t)(1 * n + 7)] =  2.0f;
+    dir[(size_t)(2 * n + 7)] = -3.0f;
+    dir[(size_t)(3 * n + 7)] =  4.0f;
+
+    std::vector<int32_t> rmap((size_t)(R * 3), -1);
+    for (int64_t c = 0; c < R; ++c) rmap[(size_t)(c * 3 + 2)] = (int32_t)c;  /* OUTPUT -> expert c */
+
+    std::vector<float> h((size_t)(4 * hc * n), 0.0f);
+    for (int64_t row_i = 0; row_i < 4; ++row_i)
+        for (int64_t s = 0; s < hc; ++s)
+            h[(size_t)((row_i * hc + s) * n + row_i)] = 3.0f;  /* row i -> route i */
+
+    std::vector<int32_t> on(4, (3 << 8) | 0x10 | 4);
+    std::vector<int32_t> sr((size_t)S, -1);
+
+    auto mk = [](void* p, uint32_t dt, int64_t a, int64_t b = 0) {
+        RadTensor t{};
+        t.data = p; t.dtype = dt;
+        if (b > 0) { t.rank = 2; t.shape[0] = a; t.shape[1] = b; t.stride[0] = b; t.stride[1] = 1; }
+        else       { t.rank = 1; t.shape[0] = a; t.stride[0] = 1; }
+        return t;
+    };
+
+    /* Router layer: piece 0 (r0=0, rows=2) then piece 1 (r0=2, rows=2). */
+    for (int64_t p = 0; p < 2; ++p) {
+        const int64_t r0 = p * 2, rows = 2;
+        const RadParam psr[] = {
+            RAD_INT("M", rows), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_routes", R), RAD_INT("max_slots", S),
+            RAD_F64("min_margin", 0.0), RAD_F64("soft_margin", 0.0), RAD_STR("dtype", "f32"),
+        };
+        RadTensor tsr[5] = {
+            mk(h.data() + r0 * hc * n, RAD_F32, rows, hc * n),
+            mk(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            mk(on.data() + r0, RAD_I32, rows),
+            mk(sr.data(), RAD_I32, S),
+            mk(sr.data() + 256 + r0, RAD_I32, S - 256 - r0),
+        };
+        RadArgs ar{ tsr, 5, psr, 8, nullptr, 0 };
+        CHECK_OK(kr->launch(&ar, nullptr));
+    }
+
+    /* All 4 per-token route entries must be preserved without overwrite! */
+    CHECK_EQ(sr[256 + 0], 0);
+    CHECK_EQ(sr[256 + 1], 1);
+    CHECK_EQ(sr[256 + 2], 2);
+    CHECK_EQ(sr[256 + 3], 3);
+
+    /* Subsequent steered layer (e.g. L25): piece 0 then piece 1 reads each row's exact route. */
+    std::vector<float> h2((size_t)(4 * hc * n), 0.0f);
+    for (int64_t p = 0; p < 2; ++p) {
+        const int64_t r0 = p * 2, rows = 2;
+        const RadParam psa[] = {
+            RAD_INT("M", rows), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+            RAD_INT("max_slots", S), RAD_INT("post_router", 1), RAD_STR("dtype", "f32"),
+        };
+        RadTensor tsa[6] = {
+            mk(h2.data() + r0 * hc * n, RAD_F32, rows, hc * n),
+            mk(dir.data(), RAD_F32, E * n),
+            mk(rmap.data(), RAD_I32, R * 3),
+            mk(sr.data(), RAD_I32, S),
+            mk(on.data() + r0, RAD_I32, rows),
+            mk(sr.data() + 256 + r0, RAD_I32, S - 256 - r0),
+        };
+        RadArgs aa{ tsa, 6, psa, 8, nullptr, 0 };
+        CHECK_OK(ka->launch(&aa, nullptr));
+    }
+    const float expect[4] = { 1.0f, 2.0f, -3.0f, 4.0f };
+    for (int64_t row_i = 0; row_i < 4; ++row_i)
+        for (int64_t s = 0; s < hc; ++s)
+            CHECK_NEAR(h2[(size_t)((row_i * hc + s) * n + 7)], expect[row_i], 1e-5);
+
+    /* Overflow piece guard: 0-length non-null tok_route (simulating 256 + r0 >= max_slots) must
+     * NOT fall back to seq_route[256 + r] and clobber piece 0! */
+    {
+        RadTensor empty_tok{};
+        empty_tok.data = sr.data();
+        empty_tok.dtype = RAD_I32;
+        empty_tok.rank = 0;
+        empty_tok.shape[0] = 0;
+        const RadParam psr[] = {
+            RAD_INT("M", 2), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_routes", R), RAD_INT("max_slots", S),
+            RAD_F64("min_margin", 0.0), RAD_F64("soft_margin", 0.0), RAD_STR("dtype", "f32"),
+        };
+        RadTensor tsr[5] = {
+            mk(h.data() + 2 * hc * n, RAD_F32, 2, hc * n),
+            mk(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            mk(on.data() + 2, RAD_I32, 2),
+            mk(sr.data(), RAD_I32, S),
+            empty_tok,
+        };
+        RadArgs ar{ tsr, 5, psr, 8, nullptr, 0 };
+        CHECK_OK(kr->launch(&ar, nullptr));
+        /* Piece 0 entries remain untouched! */
+        CHECK_EQ(sr[256 + 0], 0);
+        CHECK_EQ(sr[256 + 1], 1);
     }
 }
 

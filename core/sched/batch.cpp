@@ -669,6 +669,7 @@ void BatchBuilder::fini() {
     free_media();
     free_set(set_);
     derived_.clear();
+    cast_route_slots_.clear();
 }
 
 /* ------------------------------------------------------------------ derivations */
@@ -682,6 +683,8 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s) {
     in.n_tok = plan.n_tok;
     in.n_seq = (int64_t)plan.e.size();
     in.state_chunk = geo_.state_chunk;
+    in.cast_cfg = &cast_cfg_;
+    in.cast_trace_slots = &cast_route_slots_;
 
     /* derived_ is sorted by (derivation, group), so an entry matching the previous one on both
      * reuses its result. Different groups never share. */

@@ -606,7 +606,7 @@ static const RadParamSpec pHcCastRoute[] = {
 };
 static const RadOperandSpec oHcCastRoute[] = {
     { "h", RAD_OPD_IN, 0 }, { "rtbl", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
-    { "seq_route", RAD_OPD_INOUT, 0 },
+    { "seq_route", RAD_OPD_INOUT, 0 }, { "tok_route", RAD_OPD_INOUT, 1 },
 };
 static const RadConstraint cHcCastRoute[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
@@ -618,7 +618,7 @@ static const RadParamSpec pHcCastAdd[] = {
 };
 static const RadOperandSpec oHcCastAdd[] = {
     { "h", RAD_OPD_INOUT, 0 }, { "dir", RAD_OPD_IN, 0 }, { "rmap", RAD_OPD_IN, 0 },
-    { "seq_route", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
+    { "seq_route", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 }, { "tok_route", RAD_OPD_IN, 1 },
 };
 static const RadConstraint cHcCastAdd[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),

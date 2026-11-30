@@ -15,14 +15,16 @@ namespace rad {
 /* Everything a derivation may read. All host memory, already staged for this step, so no
  * derivation adds a device sync to the step path. */
 struct DeriveInput {
-    const StepPlan* plan = nullptr;
-    const int32_t*  cu_seqlens = nullptr;   /* [n_seq+1] */
-    const int32_t*  positions = nullptr;    /* [n_tok] absolute position per token */
-    const int32_t*  conv_slot = nullptr;    /* [n_seq] the conv group's state slot, -1 if none */
-    int64_t         n_tok = 0;
-    int64_t         n_seq = 0;
-    int64_t         state_chunk = 1;        /* the resolved linear-state chunk length */
-    int32_t         conv_window = 1;        /* conv_width - 1 + max_spec */
+    const StepPlan*          plan = nullptr;
+    const int32_t*           cu_seqlens = nullptr;       /* [n_seq+1] */
+    const int32_t*           positions = nullptr;        /* [n_tok] absolute position per token */
+    const int32_t*           conv_slot = nullptr;        /* [n_seq] the conv group's state slot, -1 if none */
+    int64_t                  n_tok = 0;
+    int64_t                  n_seq = 0;
+    int64_t                  state_chunk = 1;            /* the resolved linear-state chunk length */
+    int32_t                  conv_window = 1;            /* conv_width - 1 + max_spec */
+    const CastRuntimeConfig* cast_cfg = nullptr;         /* per-engine CAST config (nullptr => defaults) */
+    std::vector<int32_t>*    cast_trace_slots = nullptr; /* per-engine optional trace slots (RADIANCE_CAST_TRACE=1) */
 };
 
 /* Writes at most `cap` int32 elements to `out` and reports how many. Returns RAD_OK or negative;
@@ -40,18 +42,5 @@ struct DeriveRow {
 int              derive_index(const char* name);
 const DeriveRow* derive_row(int index);
 int              derive_count();
-
-/* CAST auto-routing runtime config & optional trace slot queue (used when RADIANCE_CAST_TRACE=1). */
-struct CastRuntimeConfig {
-    int64_t think_after            = 24;
-    int64_t think_ramp_start       = 24;
-    int64_t think_ramp_end         = 24;
-    float   prefill_out_boost      = 1.0f;
-    bool    reroute_on_think_close = false;
-    bool    per_token_route        = false;
-};
-void                 cvec_set_cast_config(const CastRuntimeConfig& cfg);
-void                 cvec_set_cast_think_after(int64_t think_after);
-std::vector<int32_t> cvec_take_cast_route_slots();
 
 }  /* namespace rad */

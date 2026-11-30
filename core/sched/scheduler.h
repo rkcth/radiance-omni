@@ -591,6 +591,9 @@ public:
      * inside the step (RadArchProbe::ckpt_snap_ok) and the engine holds a stage for it. Set once
      * by the engine after init; false keeps every checkpoint at a chunk's end. */
     void    set_ckpt_inside(bool on) { ckpt_inside_ = on; builder_.set_ckpt_cut(on); }
+    /* Per-engine CAST auto-routing runtime config and optional trace slot queue. */
+    void    set_cast_config(const CastRuntimeConfig& cfg) { builder_.set_cast_config(cfg); }
+    std::vector<int32_t> take_cast_route_slots() { return builder_.take_cast_route_slots(); }
     /* Whether the step just planned leaves a prompt with at least the stager's smallest pass still
      * to prefill, so the next step most likely carries a chunk the stager arms for. */
     bool    prefill_continues() const;

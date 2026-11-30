@@ -13,8 +13,30 @@
 #include "geometry.h"
 #include "mem_iface.h"
 #include "metrics.h"
+#include <algorithm>
+#include <cmath>
+#include <vector>
 
 namespace rad {
+
+/* Per-engine CAST auto-routing runtime config (owned by Engine/BatchBuilder so multiple loaded
+ * models never clobber each other's routing parameters or trace slots). */
+struct CastRuntimeConfig {
+    int64_t think_after            = 24;
+    int64_t think_ramp_start       = 24;
+    int64_t think_ramp_end         = 24;
+    float   prefill_out_boost      = 1.0f;
+    bool    reroute_on_think_close = false;
+    bool    per_token_route        = false;
+
+    void sanitize() {
+        think_after = std::max<int64_t>(0, think_after);
+        think_ramp_start = std::max<int64_t>(0, think_ramp_start);
+        think_ramp_end = std::max<int64_t>(think_ramp_start, think_ramp_end);
+        if (!std::isfinite(prefill_out_boost) || prefill_out_boost <= 0.0f)
+            prefill_out_boost = 1.0f;
+    }
+};
 
 /* One sequence's participation in one step. The scheduler fills these; the builder turns them
  * into device arrays. */
@@ -146,6 +168,17 @@ public:
     /* Whether a checkpoint inside a lone prefill's chunk is handed to the plugin as
      * RadBatch::ckpt_cut (Scheduler::set_ckpt_inside). Off: ckpt_cut is always 0. */
     void set_ckpt_cut(bool on) { ckpt_cut_on_ = on; }
+    /* Per-engine CAST auto-routing runtime parameters and optional trace slot queue. */
+    void set_cast_config(const CastRuntimeConfig& cfg) {
+        cast_cfg_ = cfg;
+        cast_cfg_.sanitize();
+        cast_route_slots_.clear();
+    }
+    std::vector<int32_t> take_cast_route_slots() {
+        std::vector<int32_t> out;
+        out.swap(cast_route_slots_);
+        return out;
+    }
 
     /* The last build's slab and offsets on one rank, for the advance. The caller supplies mode,
      * round, slot state and inputs (advance.h). */
@@ -359,6 +392,8 @@ private:
 
     int64_t               derived_bytes_ = 0;
     std::vector<Derived>  derived_;
+    CastRuntimeConfig     cast_cfg_{};
+    std::vector<int32_t>  cast_route_slots_;
 
     /* Media staging, allocated only when the program declares an encoder (mm_on_).
      *

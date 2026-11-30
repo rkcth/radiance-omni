@@ -577,11 +577,19 @@ struct HcCastRoute {
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
         if (!op || !batch || !(batch->control_vector & 8)) return;
         const int32_t* mask = (const int32_t*) rad_buf_ptr(c_, on);
+        const int64_t tok_avail = max_slots - 256 - r0;
+        /* Pass piece-offset per-token route slice so multi-piece pipelined steps (r0 > 0) write
+         * seq_route[256 + r0 + r] instead of clobbering piece 0. When 256 + r0 >= max_slots, pass
+         * a 0-length non-null view so per_tok rows skip instead of falling back to seq_route+256. */
+        const RadOperand tok_op = (tok_avail > 0)
+            ? praw(seq_route + 256 + r0, RAD_I32, tok_avail)
+            : praw(seq_route, RAD_I32, 0);
         RAD_ISSUE_N(c_, op, rows,
                     brow_slice(h, r0, rows, hc * n),
                     praw(rtbl, RAD_F32, rtbl_elems),
                     praw(mask + r0, RAD_I32, rows),
-                    praw(seq_route, RAD_I32, max_slots));
+                    praw(seq_route, RAD_I32, max_slots),
+                    tok_op);
     }
 };
 
@@ -629,12 +637,17 @@ struct HcCastAdd {
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
         if (!op || !batch || !(batch->control_vector & 8)) return;
         const int32_t* mask = (const int32_t*) rad_buf_ptr(c_, on);
+        const int64_t tok_avail = max_slots - 256 - r0;
+        const RadOperand tok_op = (tok_avail > 0)
+            ? praw(seq_route + 256 + r0, RAD_I32, tok_avail)
+            : praw(seq_route, RAD_I32, 0);
         RAD_ISSUE_N(c_, op, rows,
                     brow_slice(h, r0, rows, hc * n),
                     praw(dir, RAD_F32, n_experts * n),
                     praw(rmap, RAD_I32, n_routes * 3),
                     praw(seq_route, RAD_I32, max_slots),
-                    praw(mask + r0, RAD_I32, rows));
+                    praw(mask + r0, RAD_I32, rows),
+                    tok_op);
     }
 };
 

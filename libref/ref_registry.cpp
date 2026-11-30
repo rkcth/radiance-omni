@@ -141,12 +141,12 @@ static const RadParamSpec pHcCastRoute[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("max_slots"),
     P_F64("min_margin"), P_F64O("soft_margin"), P_F64O("top2_min_score"), P_STR("dtype")
 };
-static const RadOperandSpec oHcCastRoute[] = { OPD("h"), OPD("rtbl"), OPD("on"), INOUT("seq_route") };
+static const RadOperandSpec oHcCastRoute[] = { OPD("h"), OPD("rtbl"), OPD("on"), INOUT("seq_route"), INOUT_O("tok_route") };
 static const RadParamSpec pHcCastAdd[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("n_experts"),
     P_INT("max_slots"), P_INT("post_router"), P_STR("dtype")
 };
-static const RadOperandSpec oHcCastAdd[] = { INOUT("h"), OPD("dir"), OPD("rmap"), OPD("seq_route"), OPD("on") };
+static const RadOperandSpec oHcCastAdd[] = { INOUT("h"), OPD("dir"), OPD("rmap"), OPD("seq_route"), OPD("on"), OPD_O("tok_route") };
 static const RadOperandSpec oHcEnter[] = { OPD("x"), OUT("h") };
 static const RadOperandSpec oHcWrite[] = { OPD("y"), OPD("inj"), INOUT("h") };
 static const RadParamSpec pMhcPre[] = { P_INT("M"), P_INT("n"), P_INT("hc"),

@@ -341,6 +341,16 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
     if (rows <= 0 || numel(on) < rows) return RAD_E_SHAPE;
     const float* rt = (const float*)rtbl->data;
     int32_t* sr = (int32_t*)seq->data;
+    const RadTensor* tok = (a->n_t > 4 && a->t[4].data) ? &a->t[4] : nullptr;
+    int32_t* tr = nullptr;
+    int64_t tok_cap = 0;
+    if (tok) {
+        tr = (int32_t*)tok->data;
+        tok_cap = (tok->rank >= 1 && tok->shape[0] > 0) ? tok->shape[0] : 0;
+    } else if (max_slots > 256) {
+        tr = sr + 256;
+        tok_cap = max_slots - 256;
+    }
     for (int64_t r = 0; r < rows; ++r) {
         const int32_t flag = (int32_t)ld_int(on->dtype, on->data, offlin(on, r));
         const bool per_tok = (flag & 0x10) != 0;
@@ -348,8 +358,10 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
         if (!per_tok && ph != 1 && ph != 5 && ph != 6) continue;
         if (per_tok && ph == 0) continue;
         const int slot = (flag >> 8) & 0xFFF;
-        const int dst_idx = per_tok ? (256 + (int)r) : slot;
-        if (dst_idx < 0 || dst_idx >= max_slots) continue;
+        const bool write_tok  = per_tok && tr != nullptr && r < tok_cap;
+        const bool write_slot = (!per_tok || ph == 1 || ph == 5) &&
+                                slot >= 0 && slot < max_slots && (!per_tok || slot < 256);
+        if (!write_tok && !write_slot) continue;
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
         const double inv_hc = 1.0 / (double)hc;
         std::vector<double> mean_h((size_t)n, 0.0);
@@ -421,9 +433,8 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
             }
             out_val = (w2_q6 << 17) | (cq << 8) | (r2_pack << 4) | (best & 0xF);
         }
-        sr[dst_idx] = out_val;
-        if (per_tok && (ph == 1 || ph == 5) && slot >= 0 && slot < 256 && slot < max_slots)
-            sr[slot] = out_val;
+        if (write_tok)  tr[r]    = out_val;
+        if (write_slot) sr[slot] = out_val;
     }
     return RAD_OK;
 }
@@ -448,6 +459,16 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
     const float* dp = (const float*)dir->data;
     const int32_t* rm = (const int32_t*)rmap->data;
     const int32_t* sr = (const int32_t*)seq->data;
+    const RadTensor* tok = (a->n_t > 5 && a->t[5].data) ? &a->t[5] : nullptr;
+    const int32_t* tr = nullptr;
+    int64_t tok_cap = 0;
+    if (tok) {
+        tr = (const int32_t*)tok->data;
+        tok_cap = (tok->rank >= 1 && tok->shape[0] > 0) ? tok->shape[0] : 0;
+    } else if (max_slots > 256) {
+        tr = sr + 256;
+        tok_cap = max_slots - 256;
+    }
     for (int64_t r = 0; r < rows; ++r) {
         const int32_t flag = (int32_t)ld_int(on->dtype, on->data, offlin(on, r));
         const bool per_tok = (flag & 0x10) != 0;
@@ -459,10 +480,15 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
         } else if (phase < 2 || phase > 4) {
             continue;
         }
-        const int slot = (flag >> 8) & 0xFFF;
-        const int src_idx = per_tok ? (256 + (int)r) : slot;
-        if (src_idx < 0 || src_idx >= max_slots) continue;
-        const int32_t sr_val = sr[src_idx];
+        int32_t sr_val = -1;
+        if (per_tok) {
+            if (!tr || r >= tok_cap) continue;
+            sr_val = tr[r];
+        } else {
+            const int slot = (flag >> 8) & 0xFFF;
+            if (slot < 0 || slot >= max_slots) continue;
+            sr_val = sr[slot];
+        }
         if (sr_val < 0) continue;
         const int r1 = sr_val & 0xF;
         const int r2 = (sr_val >> 4) & 0xF;

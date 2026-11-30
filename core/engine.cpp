@@ -1806,12 +1806,13 @@ int Engine::step_loop() {
         if (t_on) phase_mark(PH_SAVE);
         /* Optional CAST routing trace (only active when RADIANCE_CAST_TRACE=1; zero sync otherwise). */
         if (cvec_.has_cast() && !cast_devs_.empty() && cast_devs_[0].seq_route) {
-            const std::vector<int32_t> trace_slots = cvec_take_cast_route_slots();
-            if (!trace_slots.empty()) {
+            const std::vector<int32_t> trace_slots = sched_.take_cast_route_slots();
+            if (!trace_slots.empty() && !ranks_.empty() && ranks_[0] &&
+                rad_dev_set(ranks_[0]->device) >= 0) {
                 int32_t routes_h[kCastMaxSeqSlots];
                 if (rad_memcpy_async(routes_h, cast_devs_[0].seq_route,
-                                     sizeof(routes_h), ranks_[0]->ctx.stream()) >= 0) {
-                    rad_stream_sync(ranks_[0]->ctx.stream());
+                                     sizeof(routes_h), ranks_[0]->ctx.stream()) >= 0 &&
+                    rad_stream_sync(ranks_[0]->ctx.stream()) >= 0) {
                     for (int32_t card : trace_slots) {
                         if (card < 0 || card >= kCastMaxSeqSlots) continue;
                         const int32_t raw = routes_h[card];
@@ -3183,8 +3184,10 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         img_gen_ = d.get();
         gen_ = std::move(d);
         RAD_TRY(rad_dev_set(ranks_[0]->device));
-    } else
-    RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+    } else {
+        RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+        if (cvec_.has_cast()) sched_.set_cast_config(cast_cfg_);
+    }
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
      * (--busy-prefill-chunk) stays at or above it; below it every routed layer reads its pooled
      * experts synchronously, which costs far more than sharing the step saves. The maximum over

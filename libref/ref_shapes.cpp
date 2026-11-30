@@ -520,6 +520,7 @@ int ref_hc_cast_route_shape(const RadParam* p, int n_p, int operand, RadOpdDesc*
     o.t((uint32_t) RAD_F32, { (1 + R) * n + 2 * R });
     o.t((uint32_t) RAD_I32, { M });
     o.t((uint32_t) RAD_I32, { S });
+    o.skip();
     return o.finish("hc_cast_route", operand, out);
 }
 
@@ -534,6 +535,7 @@ int ref_hc_cast_add_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     o.t((uint32_t) RAD_I32, { R * 3 });
     o.t((uint32_t) RAD_I32, { S });
     o.t((uint32_t) RAD_I32, { M });
+    o.skip();
     return o.finish("hc_cast_add", operand, out);
 }
 
