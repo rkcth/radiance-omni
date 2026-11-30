@@ -1029,6 +1029,13 @@ private:
     std::vector<RadControlVector>  cvec_views_;
     std::vector<CastDevice>        cast_devs_;
     CastRuntimeConfig              cast_cfg_{};
+    /* Commit-only Leaky-PID token gate host buffers (allocated lazily only when cvec_.has_cast_gates()). */
+    float*                         cast_pid_scores_h_ = nullptr; /* pinned [kCastPerTokCap * kCastMaxTokenGates] */
+    float*                         cast_pid_state_h_  = nullptr; /* pinned [kCastMaxSeqSlots * kCastMaxTokenGates * 2] */
+    int64_t                        cast_pid_copied_rows_ = 0;
+    int  cast_pid_probe_issue(const RadBatch* b);
+    int  cast_pid_commit_step(const StepPlan& plan, const StepOut& so,
+                              const Scheduler::StepResult& res);
     /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
      * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
     std::unique_ptr<CvecSlots>     cvec_slots_;

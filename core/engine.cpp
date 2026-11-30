@@ -1015,6 +1015,8 @@ Engine::~Engine() {
      * the op table the rows name. */
     if (cfg_.profile_ops) for (auto& r : ranks_) r->ctx.dump_profile();
     if (stream_ctl_p_) rad_dev_free(stream_ctl_p_, RAD_MEM_HOST_PINNED);
+    if (cast_pid_scores_h_) { rad_dev_free(cast_pid_scores_h_, RAD_MEM_HOST_PINNED); cast_pid_scores_h_ = nullptr; }
+    if (cast_pid_state_h_)  { rad_dev_free(cast_pid_state_h_,  RAD_MEM_HOST_PINNED); cast_pid_state_h_  = nullptr; }
     for (float* p : kld_host_) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
     if (pooled_host_) rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED);
     for (auto& r : ranks_) if (r->score_host) rad_dev_free(r->score_host, RAD_MEM_HOST_PINNED);
@@ -1452,6 +1454,9 @@ int Engine::prepare_release(const RadBatch* b) {
 int Engine::issue_ahead(const RadBatch** out) {
     *out = nullptr;
     if (!pipelining_) return RAD_OK;
+    /* Commit-only CAST PID token gates update device gate_state after sched_.commit(res), so the
+     * next step must wait for committed (I_slot, e_prev) upload rather than issuing ahead. */
+    if (cvec_.has_cast_gates()) return RAD_OK;
     /* A flex release or a quiet window waits for a step boundary with nothing in flight. */
     if (flex_pending_.load(std::memory_order_acquire) || quiet_pending_.load(std::memory_order_acquire))
         return RAD_OK;
@@ -1810,9 +1815,14 @@ int Engine::step_loop() {
             if (!trace_slots.empty() && !ranks_.empty() && ranks_[0] &&
                 rad_dev_set(ranks_[0]->device) >= 0) {
                 int32_t routes_h[kCastMaxSeqSlots];
-                if (rad_memcpy_async(routes_h, cast_devs_[0].seq_route,
-                                     sizeof(routes_h), ranks_[0]->ctx.stream()) >= 0 &&
-                    rad_stream_sync(ranks_[0]->ctx.stream()) >= 0) {
+                float   ood_h[kCastMaxSeqSlots] = {};
+                const bool has_ood = cvec_.has_cast_ood() && cast_devs_[0].ood_dist != nullptr;
+                const bool ok_r = rad_memcpy_async(routes_h, cast_devs_[0].seq_route,
+                                                   sizeof(routes_h), ranks_[0]->ctx.stream()) >= 0;
+                const bool ok_o = !has_ood ||
+                                  rad_memcpy_async(ood_h, cast_devs_[0].ood_dist,
+                                                   sizeof(ood_h), ranks_[0]->ctx.stream()) >= 0;
+                if (ok_r && ok_o && rad_stream_sync(ranks_[0]->ctx.stream()) >= 0) {
                     for (int32_t card : trace_slots) {
                         if (card < 0 || card >= kCastMaxSeqSlots) continue;
                         const int32_t raw = routes_h[card];
@@ -1823,7 +1833,25 @@ int Engine::step_loop() {
                         const char* rn1 = (rt1 >= 0 && (size_t)rt1 < cvec_.cast_route_names.size())
                                               ? cvec_.cast_route_names[(size_t)rt1].c_str()
                                               : "none";
-                        if (w2q > 0) {
+                        if (has_ood) {
+                            const float d_ood = ood_h[card];
+                            const int abstained = (rt1 < 0 && d_ood > cvec_.cast_ood_max_dist) ? 1 : 0;
+                            if (w2q > 0) {
+                                const char* rn2 = (rt2 >= 0 && (size_t)rt2 < cvec_.cast_route_names.size())
+                                                      ? cvec_.cast_route_names[(size_t)rt2].c_str()
+                                                      : "none";
+                                const double w1 = cq > 0 ? (double)cq / 128.0 : 1.0;
+                                RAD_INFO("cast: card=%d -> route1=%d (%s, w1=%.3f) + route2=%d (%s, w2=%.3f, ood_dist=%.4f, abstained=%d)",
+                                         card, rt1, rn1, w1, rt2, rn2, (double)w2q / 64.0,
+                                         (double)d_ood, abstained);
+                            } else if (cq > 0) {
+                                RAD_INFO("cast: card=%d -> route=%d (%s, conf=%.3f, ood_dist=%.4f, abstained=%d)",
+                                         card, rt1, rn1, (double)cq / 128.0, (double)d_ood, abstained);
+                            } else {
+                                RAD_INFO("cast: card=%d -> route=%d (%s, ood_dist=%.4f, abstained=%d)",
+                                         card, rt1, rn1, (double)d_ood, abstained);
+                            }
+                        } else if (w2q > 0) {
                             const char* rn2 = (rt2 >= 0 && (size_t)rt2 < cvec_.cast_route_names.size())
                                                   ? cvec_.cast_route_names[(size_t)rt2].c_str()
                                                   : "none";
@@ -1847,6 +1875,8 @@ int Engine::step_loop() {
         if (st < 0) return fail_loop(st);
         /* Behind the step's last resolve and before its end event, so collect_step's wait covers it. */
         st = stream_probe_issue(b);
+        if (st < 0) return fail_loop(st);
+        st = cast_pid_probe_issue(b);
         if (st < 0) return fail_loop(st);
         st = mark_step_end(b, so);
         if (st < 0) return fail_loop(st);
@@ -1916,6 +1946,8 @@ int Engine::step_loop() {
         st = sched_.commit(res);
         if (t_on) phase_mark(PH_COMMIT);
         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return fail_loop(st); }
+        st = cast_pid_commit_step(plan, so, res);
+        if (st < 0) return fail_loop(st);
         /* The step has drained, so its counters are readable. A chunk that produced no row did not
          * wait, so its copy is read on a later step; a finished prompt or request always produced
          * a row. */
@@ -2033,6 +2065,8 @@ int Engine::stream_probe_issue(const RadBatch* b) {
     const size_t n = (size_t)b->n_kv_groups;
     if (stream_ctl_n_ < n) {
         if (stream_ctl_p_) rad_dev_free(stream_ctl_p_, RAD_MEM_HOST_PINNED);
+    if (cast_pid_scores_h_) { rad_dev_free(cast_pid_scores_h_, RAD_MEM_HOST_PINNED); cast_pid_scores_h_ = nullptr; }
+    if (cast_pid_state_h_)  { rad_dev_free(cast_pid_state_h_,  RAD_MEM_HOST_PINNED); cast_pid_state_h_  = nullptr; }
         stream_ctl_p_ = static_cast<int32_t*>(
             rad_dev_alloc((int64_t)n * 16 * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
         stream_ctl_n_ = stream_ctl_p_ ? n : 0;
@@ -2053,6 +2087,101 @@ int Engine::stream_probe_issue(const RadBatch* b) {
             return RAD_E_STATE;
         }
     }
+    return RAD_OK;
+}
+
+/* Commit-only CAST v3+ Leaky-PID token gate probe: copies raw per-row scores [n_tok, 4] D2H
+ * behind the step's forward pass and before mark_step_end, so collect_step's wait covers it.
+ * Zero overhead when no token gates are configured (cvec_.has_cast_gates() == false). */
+int Engine::cast_pid_probe_issue(const RadBatch* b) {
+    cast_pid_copied_rows_ = 0;
+    if (!cvec_.has_cast_gates() || !b || !(b->control_vector & 8) || b->n_tok <= 0 ||
+        ranks_.empty() || cast_devs_.empty() || !cast_devs_[0].gate_scores)
+        return RAD_OK;
+    if (!cast_pid_scores_h_) {
+        cast_pid_scores_h_ = static_cast<float*>(
+            rad_dev_alloc(kCastGateScoresBytes, RAD_MEM_HOST_PINNED));
+        if (!cast_pid_scores_h_) {
+            RAD_ERR("cast pid: no pinned host memory for gate scores");
+            return RAD_E_NOMEM;
+        }
+    }
+    if (!cast_pid_state_h_) {
+        cast_pid_state_h_ = static_cast<float*>(
+            rad_dev_alloc(kCastGateStateBytes, RAD_MEM_HOST_PINNED));
+        if (!cast_pid_state_h_) {
+            RAD_ERR("cast pid: no pinned host memory for gate state");
+            return RAD_E_NOMEM;
+        }
+        std::memset(cast_pid_state_h_, 0, (size_t) kCastGateStateBytes);
+    }
+    const int64_t rows = std::min<int64_t>(b->n_tok, kCastPerTokCap);
+    const int64_t bytes = rows * kCastMaxTokenGates * (int64_t) sizeof(float);
+    if (rad_dev_set(ranks_[0]->device) < 0 ||
+        rad_memcpy_async(cast_pid_scores_h_, cast_devs_[0].gate_scores, bytes,
+                         ranks_[0]->ctx.stream()) < 0) {
+        RAD_ERR("cast pid: failed to copy gate scores to host: %s", rad_dev_last_error());
+        return RAD_E_STATE;
+    }
+    cast_pid_copied_rows_ = rows;
+    return RAD_OK;
+}
+
+/* Commit-only Leaky-PID host recurrence: advances (I_slot, e_prev) ONLY for rows that were
+ * committed by sched_.commit(res) (0..so.accepted[i] on speculative verify). Rejected draft
+ * tokens NEVER mutate slot_pid_state! Uploads the 8 KB state table to every rank before the
+ * next step starts. */
+int Engine::cast_pid_commit_step(const StepPlan& plan, const StepOut& so,
+                                 const Scheduler::StepResult& /*res*/) {
+    if (!cvec_.has_cast_gates() || cast_pid_copied_rows_ <= 0 ||
+        !cast_pid_scores_h_ || !cast_pid_state_h_)
+        return RAD_OK;
+    bool dirty = false;
+    int64_t row_base = 0;
+    for (size_t i = 0; i < plan.e.size(); ++i) {
+        const StepEntry& e = plan.e[i];
+        const int64_t n_tok = std::max<int64_t>(0, e.n_tokens);
+        if (e.req && e.req->use_cast && e.card >= 0 && e.card < kCastMaxSeqSlots &&
+            row_base < cast_pid_copied_rows_) {
+            const int card = e.card;
+            float* card_st = cast_pid_state_h_ + (size_t)(card * kCastMaxTokenGates * 2);
+            if (e.is_prefill && e.ctx_len == 0) {
+                std::memset(card_st, 0, (size_t)(kCastMaxTokenGates * 2) * sizeof(float));
+                dirty = true;
+            }
+            const int avail = (int) std::min<int64_t>(n_tok, cast_pid_copied_rows_ - row_base);
+            int n_commit = avail;
+            if (!e.is_prefill) {
+                int32_t acc = (i < so.accepted.size()) ? so.accepted[i] : 0;
+                if (acc < 0) acc = 0;
+                if (acc > e.n_spec) acc = e.n_spec;
+                n_commit = std::min(1 + acc, avail);
+            }
+            const float* scores_row = cast_pid_scores_h_ + (size_t)(row_base * kCastMaxTokenGates);
+            if (cast_pid_commit_rows(cvec_.cast_gates, kCastMaxTokenGates, card, kCastMaxSeqSlots,
+                                     scores_row, n_commit, cast_pid_state_h_) > 0) {
+                dirty = true;
+            }
+            if (i < so.eos.size() && so.eos[i]) {
+                std::memset(card_st, 0, (size_t)(kCastMaxTokenGates * 2) * sizeof(float));
+                dirty = true;
+            }
+        }
+        row_base += n_tok;
+    }
+    cast_pid_copied_rows_ = 0;
+    if (!dirty) return RAD_OK;
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        if (!ranks_[ri] || ri >= cast_devs_.size() || !cast_devs_[ri].gate_state) continue;
+        if (rad_dev_set(ranks_[ri]->device) < 0 ||
+            rad_memcpy_async(cast_devs_[ri].gate_state, cast_pid_state_h_, kCastGateStateBytes,
+                             ranks_[ri]->ctx.stream()) < 0) {
+            RAD_ERR("cast pid: rank %zu: failed to upload committed gate state: %s",
+                    ri, rad_dev_last_error());
+            return RAD_E_STATE;
+        }
+    }
+    if (ranks_.size() > 1 && ranks_[0]) (void) rad_dev_set(ranks_[0]->device);
     return RAD_OK;
 }
 

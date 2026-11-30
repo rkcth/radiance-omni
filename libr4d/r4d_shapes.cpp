@@ -578,13 +578,15 @@ extern "C" int r4d_shape_hc_project(const RadParam* p, int n_p, int operand, Rad
 extern "C" int r4d_shape_hc_cast_route(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
     const int64_t R = pi(p, n_p, "n_routes"), S = pi(p, n_p, "max_slots");
+    const int64_t ood_r = pi(p, n_p, "ood_rank", 0);
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = {
-        opd(D, M, hc * n),                                  /* h */
-        opd((uint32_t) RAD_F32, (1 + R) * n + 2 * R),       /* rtbl */
-        opd_idx(M, 1, 1, 0),                                /* on */
-        opd((uint32_t) RAD_I32, S),                         /* seq_route */
-        opd_none(),                                         /* tok_route (optional piece slice) */
+        opd(D, M, hc * n),                                                            /* h */
+        opd((uint32_t) RAD_F32, (1 + R) * n + 2 * R + (ood_r > 0 ? (1 + ood_r * n) : 0)), /* rtbl */
+        opd_idx(M, 1, 1, 0),                                                          /* on */
+        opd((uint32_t) RAD_I32, S),                                                   /* seq_route */
+        opd_none(),                                                                   /* tok_route */
+        opd_none(),                                                                   /* ood_dist */
     };
     R4D_PICK(l);
 }
@@ -599,7 +601,24 @@ extern "C" int r4d_shape_hc_cast_add(const RadParam* p, int n_p, int operand, Ra
         opd((uint32_t) RAD_I32, R * 3),                     /* rmap */
         opd((uint32_t) RAD_I32, S),                         /* seq_route */
         opd_idx(M, 1, 1, 0),                                /* on */
-        opd_none(),                                         /* tok_route (optional piece slice) */
+        opd_none(),                                         /* tok_route */
+        opd_none(),                                         /* gate_u */
+        opd_none(),                                         /* gate_tbl */
+    };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_hc_token_gate_eval(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t K = pi(p, n_p, "n_gates"), S = pi(p, n_p, "max_slots");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n),                                  /* h */
+        opd((uint32_t) RAD_F32, 80 + (1 + K) * n),          /* gate_tbl */
+        opd_idx(M, 1, 1, 0),                                /* on */
+        opd((uint32_t) RAD_F32, S * K * 2),                 /* gate_state */
+        opd((uint32_t) RAD_F32, M, K),                      /* row_scores */
+        opd((uint32_t) RAD_F32, M, K),                      /* row_u */
     };
     R4D_PICK(l);
 }

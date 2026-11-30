@@ -519,15 +519,46 @@ struct HcProject {
     }
 };
 
+/* CAST v3+ shared zero-ABI-break constants matching core/cvec.h. */
+static inline int hc_cast_ood_code_to_rank(uint32_t code) {
+    static const int kTbl[8] = { 0, 4, 8, 16, 32, 48, 64, 128 };
+    return kTbl[code & 7u];
+}
+enum {
+    HC_CAST_MAX_SLOTS        = 256,
+    HC_CAST_PER_TOK_CAP      = 4096,
+    HC_CAST_MAX_GATES        = 4,
+    HC_CAST_GATE_HDR_ELEMS   = 80,
+    HC_CAST_SEQ_BYTES        = (HC_CAST_MAX_SLOTS + HC_CAST_PER_TOK_CAP) * 4, /* 17408 */
+    HC_CAST_OOD_OFF_BYTES    = HC_CAST_SEQ_BYTES,
+    HC_CAST_OOD_BYTES        = HC_CAST_MAX_SLOTS * 4,                         /* 1024 */
+    HC_CAST_GSTATE_OFF_BYTES = HC_CAST_OOD_OFF_BYTES + HC_CAST_OOD_BYTES,
+    HC_CAST_GSTATE_BYTES     = HC_CAST_MAX_SLOTS * HC_CAST_MAX_GATES * 2 * 4, /* 8192 */
+    HC_CAST_GSCORE_OFF_BYTES = HC_CAST_GSTATE_OFF_BYTES + HC_CAST_GSTATE_BYTES,
+    HC_CAST_GSCORE_BYTES     = HC_CAST_PER_TOK_CAP * HC_CAST_MAX_GATES * 4,   /* 65536 */
+    HC_CAST_GU_OFF_BYTES     = HC_CAST_GSCORE_OFF_BYTES + HC_CAST_GSCORE_BYTES,
+    HC_CAST_GU_BYTES         = HC_CAST_PER_TOK_CAP * HC_CAST_MAX_GATES * 4,   /* 65536 */
+    HC_CAST_GTBL_OFF_BYTES   = HC_CAST_GU_OFF_BYTES + HC_CAST_GU_BYTES,
+};
+
 /* Sequence-latched CAST router: runs ONCE per step at `cv->cast_router_layer` (e.g. L24) on rows
- * with `(on[r] & 0xF) == 1` (last prefill token) and latches `seq_route[card]` on GPU. */
+ * with `(on[r] & 0xF) == 1` (last prefill token) and latches `seq_route[slot]` on GPU. When
+ * CAST v3+ PID gates are enabled (bit 28), also issues `hc_token_gate_eval` (strictly read-only
+ * on committed `gate_state`). */
 struct HcCastRoute {
     rad_op       op = 0;
+    rad_op       op_gate = 0;
     const float* rtbl = nullptr;
     int32_t*     seq_route = nullptr;
+    float*       ood_dist = nullptr;
+    const float* gate_tbl = nullptr;
+    const float* gate_state = nullptr;
+    float*       gate_scores = nullptr;
+    float*       gate_u = nullptr;
     rad_buf      on = 0;
     rad_buf      h = 0;
     int64_t      n = 0, hc = 0, n_routes = 0, max_slots = 0, rtbl_elems = 0;
+    int64_t      ood_rank = 0, gate_tbl_elems = 0;
 
     static rad_buf declare_mask(RadBuilder* b, const char* name, const Geom& g,
                                 const RadControlVector* cv) {
@@ -552,26 +583,48 @@ struct HcCastRoute {
         hc         = hc_streams;
         n_routes   = cv->cast_n_routes;
         max_slots  = cv->cast_max_slots;
-        rtbl_elems = (1 + n_routes) * n + 2 * n_routes;
+        ood_rank   = hc_cast_ood_code_to_rank(cv->cast_flags >> 29);
+        rtbl_elems = (1 + n_routes) * n + 2 * n_routes + (ood_rank > 0 ? (1 + ood_rank * n) : 0);
         rtbl       = cv->cast_router;
         seq_route  = cv->cast_seq_route;
         on         = mask;
         h          = stream;
+        uint8_t* seq_bytes = (uint8_t*) seq_route;
+        ood_dist   = (ood_rank > 0) ? (float*)(seq_bytes + HC_CAST_OOD_OFF_BYTES) : nullptr;
 
-        const double soft_margin    = (double) (cv->cast_flags >> 16) * 0.001;
-        const double top2_min_score = (double) ((cv->cast_flags >> 1) & 0x1FFFu) * 0.001;
+        const double soft_margin    = (double) ((cv->cast_flags >> 16) & 0xFFFu) * 0.001;
+        const double top2_min_score = (double) ((cv->cast_flags >> 1) & 0xFFFu) * 0.001;
         op = rw(b, RAD_OP(b, "hc_cast_route",
                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n), RAD_INT("hc", hc),
                               RAD_INT("n_routes", n_routes), RAD_INT("max_slots", max_slots),
                               RAD_F64("min_margin", (double) cv->cast_min_margin),
                               RAD_F64("soft_margin", soft_margin),
                               RAD_F64("top2_min_score", top2_min_score),
+                              RAD_INT("ood_rank", ood_rank),
                               RAD_STR("dtype", g.dtype)),
                    RAD_NOWEIGHTS),
                {h, mask}, {});
         if (!op) {
             fprintf(stderr, "radiance: %s: hc_cast_route resolves to no kernel\n", name);
             return RAD_E_INVAL;
+        }
+        if (cv->cast_flags & (1u << 28)) {
+            gate_state     = (const float*)(seq_bytes + HC_CAST_GSTATE_OFF_BYTES);
+            gate_scores    = (float*)(seq_bytes + HC_CAST_GSCORE_OFF_BYTES);
+            gate_u         = (float*)(seq_bytes + HC_CAST_GU_OFF_BYTES);
+            gate_tbl       = (const float*)(seq_bytes + HC_CAST_GTBL_OFF_BYTES);
+            gate_tbl_elems = HC_CAST_GATE_HDR_ELEMS + (1 + HC_CAST_MAX_GATES) * n;
+            op_gate = rw(b, RAD_OP(b, "hc_token_gate_eval",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n),
+                                       RAD_INT("hc", hc), RAD_INT("n_gates", HC_CAST_MAX_GATES),
+                                       RAD_INT("max_slots", HC_CAST_MAX_SLOTS),
+                                       RAD_STR("dtype", g.dtype)),
+                            RAD_NOWEIGHTS),
+                        {h, mask}, {});
+            if (!op_gate) {
+                fprintf(stderr, "radiance: %s: hc_token_gate_eval resolves to no kernel\n", name);
+                return RAD_E_INVAL;
+            }
         }
         return RAD_OK;
     }
@@ -586,24 +639,47 @@ struct HcCastRoute {
         const RadOperand tok_op = (tok_avail > 0)
             ? praw(seq_route + 256 + r0, RAD_I32, tok_avail)
             : praw(seq_route, RAD_I32, 0);
+        const RadOperand ood_op = ood_dist
+            ? praw(ood_dist, RAD_F32, HC_CAST_MAX_SLOTS)
+            : RAD_NONE;
         RAD_ISSUE_N(c_, op, rows,
                     brow_slice(h, r0, rows, hc * n),
                     praw(rtbl, RAD_F32, rtbl_elems),
                     praw(mask + r0, RAD_I32, rows),
                     praw(seq_route, RAD_I32, max_slots),
-                    tok_op);
+                    tok_op,
+                    ood_op);
+        if (op_gate && gate_tbl && gate_state && gate_scores && gate_u &&
+            r0 < HC_CAST_PER_TOK_CAP) {
+            const int64_t g_rows = (r0 + rows <= HC_CAST_PER_TOK_CAP)
+                ? rows : (HC_CAST_PER_TOK_CAP - r0);
+            if (g_rows > 0) {
+                RAD_ISSUE_N(c_, op_gate, g_rows,
+                            brow_slice(h, r0, g_rows, hc * n),
+                            praw(gate_tbl, RAD_F32, gate_tbl_elems),
+                            praw(mask + r0, RAD_I32, g_rows),
+                            praw(gate_state, RAD_F32, HC_CAST_MAX_SLOTS * HC_CAST_MAX_GATES * 2),
+                            praw(gate_scores + r0 * HC_CAST_MAX_GATES, RAD_F32, g_rows * HC_CAST_MAX_GATES),
+                            praw(gate_u + r0 * HC_CAST_MAX_GATES, RAD_F32, g_rows * HC_CAST_MAX_GATES));
+            }
+        }
     }
 };
 
-/* Sequence-latched CAST phase-gated additive steering on layers [cast_first, cast_last]. */
+/* Sequence-latched CAST phase-gated steering on layers [cast_first, cast_last] (additive,
+ * per-stream norm_preserving, per-stream clamped_norm_preserving, plus optional PID token gates). */
 struct HcCastAdd {
     rad_op         op = 0;
     const float*   dir = nullptr;
     const int32_t* rmap = nullptr;
     const int32_t* seq_route = nullptr;
+    const float*   gate_u = nullptr;
+    const float*   gate_tbl = nullptr;
     rad_buf        on = 0;
     rad_buf        h = 0;
     int64_t        n = 0, hc = 0, n_routes = 0, n_experts = 0, max_slots = 0, dir_w = 0;
+    int64_t        rmap_elems = 0;
+    int64_t        n_gates = 0;
 
     int declare(RadBuilder* b, const char* name, const Geom& g, int64_t layer,
                 const RadControlVector* cv, rad_buf mask, rad_buf stream, int64_t hc_streams) {
@@ -616,18 +692,31 @@ struct HcCastAdd {
         n_experts = cv->cast_n_experts;
         max_slots = cv->cast_max_slots;
         const bool per_stream = (hc_streams > 1) && ((cv->cast_flags & (1u << 15)) != 0);
-        dir_w     = per_stream ? (hc * n) : n;
-        dir       = cv->cast_dir + (size_t) layer * (size_t) (n_experts * dir_w);
-        rmap      = cv->cast_rmap;
-        seq_route = cv->cast_seq_route;
-        on        = mask;
-        h         = stream;
+        const bool steer_geom = (cv->cast_flags & (1u << 13)) != 0;
+        const bool has_gates  = (cv->cast_flags & (1u << 28)) != 0;
+        const int64_t s_cnt   = per_stream ? hc : 1;
+        dir_w      = per_stream ? (hc * n) : n;
+        dir        = cv->cast_dir + (size_t) layer * (size_t) (n_experts * dir_w);
+        rmap       = cv->cast_rmap;
+        rmap_elems = n_routes * 3 + (steer_geom ? (n_experts + cv->n_layers * n_experts * s_cnt) : 0);
+        seq_route  = cv->cast_seq_route;
+        on         = mask;
+        h          = stream;
 
         const int64_t post_router = (layer >= cv->cast_router_layer) ? 1 : 0;
+        const int64_t inject_mode = steer_geom ? 3 : 0;
+        n_gates = (has_gates && post_router) ? HC_CAST_MAX_GATES : 0;
+        if (n_gates > 0) {
+            const uint8_t* seq_bytes = (const uint8_t*) seq_route;
+            gate_u   = (const float*)(seq_bytes + HC_CAST_GU_OFF_BYTES);
+            gate_tbl = (const float*)(seq_bytes + HC_CAST_GTBL_OFF_BYTES);
+        }
         op = rw(b, RAD_OP(b, "hc_cast_add",
                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n), RAD_INT("hc", hc),
                               RAD_INT("n_routes", n_routes), RAD_INT("n_experts", n_experts),
                               RAD_INT("max_slots", max_slots), RAD_INT("post_router", post_router),
+                              RAD_INT("inject_mode", inject_mode), RAD_F64("target_proj", 0.0),
+                              RAD_INT("layer_idx", layer), RAD_INT("n_gates", n_gates),
                               RAD_STR("dtype", g.dtype)),
                    RAD_NOWEIGHTS),
                {h, mask}, {h});
@@ -645,13 +734,22 @@ struct HcCastAdd {
         const RadOperand tok_op = (tok_avail > 0)
             ? praw(seq_route + 256 + r0, RAD_I32, tok_avail)
             : praw(seq_route, RAD_I32, 0);
+        const bool pass_gates = (n_gates > 0 && gate_u && gate_tbl && r0 + rows <= HC_CAST_PER_TOK_CAP);
+        const RadOperand gu_op = pass_gates
+            ? praw(gate_u + r0 * HC_CAST_MAX_GATES, RAD_F32, rows * HC_CAST_MAX_GATES)
+            : RAD_NONE;
+        const RadOperand gt_op = pass_gates
+            ? praw(gate_tbl, RAD_F32, HC_CAST_GATE_HDR_ELEMS)
+            : RAD_NONE;
         RAD_ISSUE_N(c_, op, rows,
                     brow_slice(h, r0, rows, hc * n),
                     praw(dir, RAD_F32, n_experts * dir_w),
-                    praw(rmap, RAD_I32, n_routes * 3),
+                    praw(rmap, RAD_I32, rmap_elems),
                     praw(seq_route, RAD_I32, max_slots),
                     praw(mask + r0, RAD_I32, rows),
-                    tok_op);
+                    tok_op,
+                    gu_op,
+                    gt_op);
     }
 };
 

@@ -562,3 +562,514 @@ AVX_KERNEL(mtp_enter) {
     }
     return RAD_OK;
 }
+
+/* ================================================================== hc_cast_route */
+AVX_KERNEL(hc_cast_route) {
+    if (!rad_args_have(a, 4)) return RAD_E_INVAL;
+    const RadTensor* h    = &a->t[0];
+    const RadTensor* rtbl = &a->t[1];
+    const RadTensor* on   = &a->t[2];
+    const RadTensor* seq  = &a->t[3];
+    const int64_t n              = p_int(a, "n", 0);
+    const int64_t hc             = p_int(a, "hc", 1);
+    const int64_t n_routes       = p_int(a, "n_routes", 1);
+    const int64_t max_slots      = p_int(a, "max_slots", 256);
+    const float   min_margin     = p_f32(a, "min_margin", 0.0f);
+    const float   soft_margin    = p_f32(a, "soft_margin", 0.0f);
+    const float   top2_min_score = p_f32(a, "top2_min_score", 0.0f);
+    const int64_t ood_rank       = p_int(a, "ood_rank", 0);
+    if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16 || ood_rank < 0 || ood_rank > 128)
+        return RAD_E_SHAPE;
+    const int64_t hn = hc * n;
+    const int64_t rows = numel(h) / hn;
+    if (rows <= 0 || numel(on) < rows) return RAD_E_SHAPE;
+    const float* rt = (const float*)rtbl->data;
+    int32_t* sr = (int32_t*)seq->data;
+    const RadTensor* tok = (a->n_t > 4 && a->t[4].data) ? &a->t[4] : nullptr;
+    int32_t* tr = nullptr;
+    int64_t tok_cap = 0;
+    if (tok) {
+        tr = (int32_t*)tok->data;
+        tok_cap = (tok->rank >= 1 && tok->shape[0] > 0) ? tok->shape[0] : 0;
+    } else if (max_slots > 256) {
+        tr = sr + 256;
+        tok_cap = max_slots - 256;
+    }
+    const RadTensor* ood_t = (a->n_t > 5 && a->t[5].data) ? &a->t[5] : nullptr;
+    float* ood_out = ood_t ? (float*)ood_t->data : nullptr;
+    const int64_t ood_cap = ood_t ? numel(ood_t) : 0;
+
+    for (int64_t r = 0; r < rows; ++r) {
+        const int32_t flag = (int32_t)ldi(on, offlin(on, r));
+        const bool per_tok = (flag & 0x10) != 0;
+        const int ph = flag & 0xF;
+        if (!per_tok && ph != 1 && ph != 5 && ph != 6) continue;
+        if (per_tok && ph == 0) continue;
+        const int slot = (flag >> 8) & 0xFFF;
+        const bool write_tok  = per_tok && tr != nullptr && r < tok_cap;
+        const bool write_slot = (!per_tok || ph == 1 || ph == 5) &&
+                                slot >= 0 && slot < max_slots && (!per_tok || slot < 256);
+        if (!write_tok && !write_slot) continue;
+
+        const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
+        float* mean_h = scratch_f32((size_t)n);
+        float* tmp    = scratch_f32_b((size_t)n);
+        std::memset(mean_h, 0, (size_t)n * sizeof(float));
+        for (int64_t c = 0; c < hc; ++c) {
+            if (hs == 1) {
+                const float* row = in_row(h, hb + c * n, n, tmp);
+                int64_t j = 0;
+                for (; j + VF_N <= n; j += VF_N)
+                    vf_storeu(mean_h + j, vf_add(vf_loadu(mean_h + j), vf_loadu(row + j)));
+                for (; j < n; ++j) mean_h[j] += row[j];
+            } else {
+                for (int64_t j = 0; j < n; ++j) mean_h[j] += ldt(h, hb + (c * n + j) * hs);
+            }
+        }
+        const float inv_hc = 1.0f / (float)hc;
+        double ss = 0.0;
+        for (int64_t j = 0; j < n; ++j) {
+            const float d = mean_h[j] * inv_hc - rt[j];
+            mean_h[j] = d;
+            ss += (double)d * (double)d;
+        }
+        const double inv_norm = 1.0 / std::sqrt(ss + 1e-12);
+        if (ood_rank > 0) {
+            const float* ood_hdr = rt + (1 + n_routes) * n + 2 * n_routes;
+            const double tau_ood = (double)ood_hdr[0];
+            const float* u_ood   = ood_hdr + 1;
+            double proj_sq = 0.0;
+            for (int64_t k = 0; k < ood_rank; ++k) {
+                const double acc = (double)dotf(mean_h, u_ood + k * n, n);
+                const double pk = acc * inv_norm;
+                proj_sq += pk * pk;
+            }
+            const double rem = 1.0 - proj_sq;
+            const double d_ood = std::sqrt(rem > 0.0 ? rem : 0.0);
+            if (write_slot && ood_out && slot < ood_cap) ood_out[slot] = (float)d_ood;
+            if (tau_ood > 0.0 && d_ood > tau_ood) {
+                if (write_tok)  tr[r]    = -1;
+                if (write_slot) sr[slot] = -1;
+                continue;
+            }
+        }
+        const float* bias = rt + (1 + n_routes) * n;
+        int best1_r = -1, best2_r = -1;
+        double best1_s = -1e30, best2_s = -1e30, best3_s = -1e30;
+        for (int c = 0; c < n_routes; ++c) {
+            const double acc = (double)dotf(mean_h, rt + (1 + c) * n, n);
+            const double sc = (double)bias[c] + acc * inv_norm;
+            if (sc > best1_s) {
+                best3_s = best2_s;
+                best2_s = best1_s; best2_r = best1_r;
+                best1_s = sc;      best1_r = c;
+            } else if (sc > best2_s) {
+                best3_s = best2_s;
+                best2_s = sc;      best2_r = c;
+            } else if (sc > best3_s) {
+                best3_s = sc;
+            }
+        }
+        bool top2_active = false;
+        if (top2_min_score > 0.0f && n_routes >= 2 && best1_r >= 0 && best2_r >= 0 &&
+            best2_s >= (double)top2_min_score) {
+            const uint32_t cmask = (uint32_t)(int)bias[n_routes + best1_r];
+            top2_active = ((cmask >> best2_r) & 1u) != 0;
+        }
+        const double margin = top2_active
+            ? ((n_routes >= 3) ? (best1_s - best3_s) : (best1_s - 0.0))
+            : (best1_s - best2_s);
+        int best = best1_r;
+        if (n_routes > 1 && margin < (double)min_margin) best = -1;
+        int32_t out_val = best;
+        if (best >= 0) {
+            double w1 = 1.0;
+            int cq = 0;
+            if (soft_margin > 0.0f && n_routes > 1) {
+                double conf = margin / (double)soft_margin;
+                if (conf < 0.25) conf = 0.25;
+                if (conf > 1.0)  conf = 1.0;
+                cq = (int)std::llround(conf * 128.0);
+                if (cq < 32)  cq = 32;
+                if (cq > 128) cq = 128;
+                w1 = (double)cq * (1.0 / 128.0);
+            }
+            int w2_q6 = 0;
+            int r2_pack = 0;
+            if (top2_active) {
+                double denom = best1_s - (double)top2_min_score;
+                if (denom < 0.25) denom = 0.25;
+                double ratio = (best2_s - (double)top2_min_score) / denom;
+                if (ratio < 0.0) ratio = 0.0;
+                if (ratio > 1.0) ratio = 1.0;
+                const double w2 = w1 * ratio;
+                w2_q6 = (int)std::llround(w2 * 64.0);
+                if (w2_q6 < 0)  w2_q6 = 0;
+                if (w2_q6 > 64) w2_q6 = 64;
+                if (w2_q6 > 0) r2_pack = best2_r & 0xF;
+            }
+            out_val = (w2_q6 << 17) | (cq << 8) | (r2_pack << 4) | (best & 0xF);
+        }
+        if (write_tok)  tr[r]    = out_val;
+        if (write_slot) sr[slot] = out_val;
+    }
+    return RAD_OK;
+}
+
+static inline float avx_i32_bits_to_f32(int32_t bits) {
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static void avx_apply_stream_steer(const RadTensor* h, int64_t hb, int64_t hs,
+                                   int64_t c, int64_t n,
+                                   const float* d1, float s1, const float* d2, float s2,
+                                   int mode, float target_proj) {
+    const int64_t base = hb + c * n;
+    if (mode == 0) {
+        if (hs != 1) {
+            for (int64_t j = 0; j < n; ++j) {
+                const int64_t idx = hb + (c * n + j) * hs;
+                float v = ldt(h, idx);
+                if (d1) v += s1 * d1[j];
+                if (d2) v += s2 * d2[j];
+                stt(h, idx, v);
+            }
+            return;
+        }
+        float* hv = scratch_f32((size_t)n);
+        const float* cur = in_row(h, base, n, hv);
+        if (cur != hv) std::memcpy(hv, cur, (size_t)n * sizeof(float));
+        if (d1 && d2) {
+            const vf vs1 = vf_set1(s1), vs2 = vf_set1(s2);
+            int64_t j = 0;
+            for (; j + VF_N <= n; j += VF_N)
+                vf_storeu(hv + j, vf_fma(vs2, vf_loadu(d2 + j),
+                                         vf_fma(vs1, vf_loadu(d1 + j), vf_loadu(hv + j))));
+            for (; j < n; ++j) hv[j] += s1 * d1[j] + s2 * d2[j];
+        } else if (d1) {
+            const vf vs1 = vf_set1(s1);
+            int64_t j = 0;
+            for (; j + VF_N <= n; j += VF_N)
+                vf_storeu(hv + j, vf_fma(vs1, vf_loadu(d1 + j), vf_loadu(hv + j)));
+            for (; j < n; ++j) hv[j] += s1 * d1[j];
+        } else if (d2) {
+            const vf vs2 = vf_set1(s2);
+            int64_t j = 0;
+            for (; j + VF_N <= n; j += VF_N)
+                vf_storeu(hv + j, vf_fma(vs2, vf_loadu(d2 + j), vf_loadu(hv + j)));
+            for (; j < n; ++j) hv[j] += s2 * d2[j];
+        }
+        out_row(h, base, n, hv);
+        return;
+    }
+
+    float* hv = scratch_f32((size_t)n);
+    float* vv = scratch_f32_b((size_t)n);
+    if (hs == 1) {
+        const float* cur = in_row(h, base, n, hv);
+        if (cur != hv) std::memcpy(hv, cur, (size_t)n * sizeof(float));
+    } else {
+        for (int64_t j = 0; j < n; ++j) hv[j] = ldt(h, hb + (c * n + j) * hs);
+    }
+    if (d1 && d2) {
+        const vf vs1 = vf_set1(s1), vs2 = vf_set1(s2);
+        int64_t j = 0;
+        for (; j + VF_N <= n; j += VF_N)
+            vf_storeu(vv + j, vf_fma(vs2, vf_loadu(d2 + j), vf_mul(vs1, vf_loadu(d1 + j))));
+        for (; j < n; ++j) vv[j] = s1 * d1[j] + s2 * d2[j];
+    } else if (d1) {
+        const vf vs1 = vf_set1(s1);
+        int64_t j = 0;
+        for (; j + VF_N <= n; j += VF_N) vf_storeu(vv + j, vf_mul(vs1, vf_loadu(d1 + j)));
+        for (; j < n; ++j) vv[j] = s1 * d1[j];
+    } else if (d2) {
+        const vf vs2 = vf_set1(s2);
+        int64_t j = 0;
+        for (; j + VF_N <= n; j += VF_N) vf_storeu(vv + j, vf_mul(vs2, vf_loadu(d2 + j)));
+        for (; j < n; ++j) vv[j] = s2 * d2[j];
+    } else {
+        return;
+    }
+
+    double h_sq = 0.0, v_sq = 0.0, hv_dot = 0.0;
+    for (int64_t j = 0; j < n; ++j) {
+        const double hj = (double)hv[j], vj = (double)vv[j];
+        h_sq += hj * hj;
+        v_sq += vj * vj;
+        hv_dot += hj * vj;
+    }
+    if (h_sq <= 1e-24 || v_sq <= 1e-24) return;
+    const double h_norm = std::sqrt(h_sq);
+    const double v_norm = std::sqrt(v_sq);
+    double step = 1.0;
+    double post_sq = h_sq + 2.0 * hv_dot + v_sq;
+    if (mode == 2) {
+        const double proj = hv_dot / v_norm;
+        double delta = (double)target_proj - proj;
+        if (delta <= 0.0) return;  /* exact identity when <h_s, v_hat> >= t* */
+        if (delta > v_norm) delta = v_norm;
+        step = delta / v_norm;
+        post_sq = h_sq + 2.0 * delta * proj + delta * delta;
+    }
+    const float renorm = (float)(h_norm / std::sqrt(post_sq > 1e-24 ? post_sq : 1e-24));
+    const float fstep  = (float)step;
+    if (hs == 1) {
+        const vf vr = vf_set1(renorm), vst = vf_set1(fstep);
+        int64_t j = 0;
+        for (; j + VF_N <= n; j += VF_N)
+            vf_storeu(hv + j, vf_mul(vr, vf_fma(vst, vf_loadu(vv + j), vf_loadu(hv + j))));
+        for (; j < n; ++j) hv[j] = (hv[j] + fstep * vv[j]) * renorm;
+        out_row(h, base, n, hv);
+    } else {
+        for (int64_t j = 0; j < n; ++j)
+            stt(h, hb + (c * n + j) * hs, (hv[j] + fstep * vv[j]) * renorm);
+    }
+}
+
+/* ================================================================== hc_cast_add */
+AVX_KERNEL(hc_cast_add) {
+    if (!rad_args_have(a, 5)) return RAD_E_INVAL;
+    const RadTensor* h    = &a->t[0];
+    const RadTensor* dir  = &a->t[1];
+    const RadTensor* rmap = &a->t[2];
+    const RadTensor* seq  = &a->t[3];
+    const RadTensor* on   = &a->t[4];
+    const int64_t n           = p_int(a, "n", 0);
+    const int64_t hc          = p_int(a, "hc", 1);
+    const int64_t n_routes    = p_int(a, "n_routes", 1);
+    const int64_t n_experts   = p_int(a, "n_experts", 1);
+    const int64_t max_slots   = p_int(a, "max_slots", 256);
+    const int64_t post_router = p_int(a, "post_router", 0);
+    const int64_t inject_mode = p_int(a, "inject_mode", 0);
+    const float   target_proj = p_f32(a, "target_proj", 0.0f);
+    const int64_t layer_idx   = p_int(a, "layer_idx", 0);
+    const int64_t n_gates     = p_int(a, "n_gates", 0);
+    if (n <= 0 || hc < 1) return RAD_E_SHAPE;
+    const int64_t hn = hc * n;
+    const int64_t rows = numel(h) / hn;
+    if (rows <= 0 || numel(on) < rows) return RAD_E_SHAPE;
+    const int64_t dir_nel = numel(dir);
+    const bool per_stream = (hc > 1 && dir_nel == n_experts * hc * n);
+    if (!per_stream && dir_nel < n_experts * n) return RAD_E_SHAPE;
+    const int64_t dir_e_stride = per_stream ? (hc * n) : n;
+    const int64_t dir_s_stride = per_stream ? n : 0;
+    const int64_t s_cnt = per_stream ? hc : 1;
+    const float* dp = (const float*)dir->data;
+    const int32_t* rm = (const int32_t*)rmap->data;
+    const int64_t rm_nel = numel(rmap);
+    const int32_t* sr = (const int32_t*)seq->data;
+    const RadTensor* tok = (a->n_t > 5 && a->t[5].data) ? &a->t[5] : nullptr;
+    const int32_t* tr = nullptr;
+    int64_t tok_cap = 0;
+    if (tok) {
+        tr = (const int32_t*)tok->data;
+        tok_cap = (tok->rank >= 1 && tok->shape[0] > 0) ? tok->shape[0] : 0;
+    } else if (max_slots > 256) {
+        tr = sr + 256;
+        tok_cap = max_slots - 256;
+    }
+    const RadTensor* gu_t = (a->n_t > 6 && a->t[6].data) ? &a->t[6] : nullptr;
+    const RadTensor* gt_t = (a->n_t > 7 && a->t[7].data) ? &a->t[7] : nullptr;
+    const float* gate_u   = (n_gates > 0 && post_router && gu_t && gt_t) ? (const float*)gu_t->data : nullptr;
+    const float* gate_tbl = (n_gates > 0 && post_router && gu_t && gt_t) ? (const float*)gt_t->data : nullptr;
+    const int active_gates = gate_tbl ? std::min<int>((int)n_gates, std::min<int>((int)gate_tbl[0], 4)) : 0;
+
+    AVX_PARALLEL_FOR_IF(rows * hn >= AVX_PAR_MIN)
+    for (int64_t k = 0; k < rows * hc; ++k) {
+        const int64_t r = k / hc, c = k % hc;
+        const int32_t flag = (int32_t)ldi(on, offlin(on, r));
+        const bool per_tok = (flag & 0x10) != 0;
+        const int phase = flag & 0xF;
+        const bool base_phase_ok =
+            (!per_tok || post_router) &&
+            ((phase >= 2 && phase <= 4) || ((phase == 5 || phase == 6) && post_router));
+        const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
+
+        if (base_phase_ok) {
+            const int eff_phase = (phase == 5 || phase == 6) ? 4 : phase;
+            int32_t sr_val = -1;
+            if (per_tok) {
+                if (tr && r < tok_cap) sr_val = tr[r];
+            } else {
+                const int slot = (flag >> 8) & 0xFFF;
+                if (slot >= 0 && slot < max_slots) sr_val = sr[slot];
+            }
+            if (sr_val >= 0) {
+                const int r1 = sr_val & 0xF;
+                const int r2 = (sr_val >> 4) & 0xF;
+                if (r1 < n_routes) {
+                    const int sq = (flag >> 20) & 0x3FF;
+                    const float step_alpha = sq ? (float)sq * (1.0f / 128.0f) : 1.0f;
+                    const int cq = (sr_val >> 8) & 0x1FF;
+                    const float w1 = cq ? (float)cq * (1.0f / 128.0f) : 1.0f;
+                    const int w2_q6 = (sr_val >> 17) & 0x7F;
+                    const float w2 = (float)w2_q6 * (1.0f / 64.0f);
+                    const int p_idx = eff_phase - 2;
+                    const int e1_raw = rm[r1 * 3 + p_idx];
+                    const int e1 = (e1_raw >= 0 && e1_raw < n_experts) ? e1_raw : -1;
+                    int e2 = -1;
+                    if (w2 > 0.0f && r2 < n_routes) {
+                        const int e2_raw = rm[r2 * 3 + p_idx];
+                        if (e2_raw >= 0 && e2_raw < n_experts && e2_raw != e1) e2 = e2_raw;
+                    }
+                    if (e1 >= 0 || e2 >= 0) {
+                        const float eff_s1 = w1 * step_alpha;
+                        const float eff_s2 = w2 * step_alpha;
+                        int row_mode = (int)inject_mode;
+                        int mode_e = (e1 >= 0) ? e1 : e2;
+                        if (inject_mode == 3) {
+                            const int64_t mode_off = n_routes * 3;
+                            const int m1 = (e1 >= 0 && mode_off + e1 < rm_nel) ? rm[mode_off + e1] : 0;
+                            const int m2 = (e2 >= 0 && mode_off + e2 < rm_nel) ? rm[mode_off + e2] : 0;
+                            row_mode = (m1 >= m2) ? m1 : m2;
+                            if (row_mode == 2 && m1 != 2 && m2 == 2) mode_e = e2;
+                        }
+                        float tp = target_proj;
+                        if (inject_mode == 3 && row_mode == 2 && mode_e >= 0) {
+                            const int64_t tp_idx = n_routes * 3 + n_experts +
+                                                   (layer_idx * n_experts + mode_e) * s_cnt +
+                                                   (per_stream ? c : 0);
+                            if (tp_idx < rm_nel) tp = avx_i32_bits_to_f32(rm[tp_idx]);
+                        }
+                        const float* d1 = (e1 >= 0) ? (dp + (int64_t)e1 * dir_e_stride + c * dir_s_stride) : nullptr;
+                        const float* d2 = (e2 >= 0) ? (dp + (int64_t)e2 * dir_e_stride + c * dir_s_stride) : nullptr;
+                        avx_apply_stream_steer(h, hb, hs, c, n, d1, eff_s1, d2, eff_s2, row_mode, tp);
+                    }
+                }
+            }
+        }
+
+        if (active_gates > 0 && phase != 0) {
+            for (int g = 0; g < active_gates; ++g) {
+                const float u = gate_u[r * n_gates + g];
+                if (!(u > 0.0f)) continue;
+                const float* cfg = gate_tbl + 16 + g * 16;
+                const int ge = (int)cfg[9];
+                if (ge < 0 || ge >= n_experts) continue;
+                const int gm = (int)cfg[10];
+                const float gt = cfg[11];
+                const float* dg = dp + (int64_t)ge * dir_e_stride + c * dir_s_stride;
+                avx_apply_stream_steer(h, hb, hs, c, n, dg, u, nullptr, 0.0f, gm, gt);
+            }
+        }
+    }
+    return RAD_OK;
+}
+
+/* ================================================================== hc_token_gate_eval */
+AVX_KERNEL(hc_token_gate_eval) {
+    if (!rad_args_have(a, 6)) return RAD_E_INVAL;
+    const RadTensor* h       = &a->t[0];
+    const RadTensor* gtbl    = &a->t[1];
+    const RadTensor* on      = &a->t[2];
+    const RadTensor* gstate  = &a->t[3];
+    const RadTensor* rscores = &a->t[4];
+    const RadTensor* ru      = &a->t[5];
+    const int64_t n         = p_int(a, "n", 0);
+    const int64_t hc        = p_int(a, "hc", 1);
+    const int64_t n_gates   = p_int(a, "n_gates", 1);
+    const int64_t max_slots = p_int(a, "max_slots", 256);
+    if (n <= 0 || hc < 1 || n_gates < 1 || n_gates > 4 || max_slots < 1) return RAD_E_SHAPE;
+    const int64_t hn = hc * n;
+    const int64_t rows = numel(h) / hn;
+    if (rows <= 0 || numel(on) < rows || numel(rscores) < rows * n_gates ||
+        numel(ru) < rows * n_gates)
+        return RAD_E_SHAPE;
+    const float* tbl   = (const float*)gtbl->data;
+    const float* st_in = (const float*)gstate->data;  /* STRICTLY READ-ONLY */
+    float* sc_out = (float*)rscores->data;
+    float* u_out  = (float*)ru->data;
+    const int active_k = std::min<int>((int)n_gates, std::min<int>((int)tbl[0], 4));
+    const float* mu = tbl + 80;
+    const float* W  = tbl + 80 + n;
+
+    for (int64_t r = 0; r < rows; ++r) {
+        const int32_t flag = (int32_t)ldi(on, offlin(on, r));
+        const int ph = flag & 0xF;
+        const bool post_tool = (flag & 0x20) != 0;
+        bool any_elig = false;
+        bool elig[4] = { false, false, false, false };
+        for (int k = 0; k < active_k; ++k) {
+            const uint32_t pmask = (uint32_t)(int)tbl[16 + k * 16 + 8];
+            const bool ok = (ph != 0) && (((pmask >> ph) & 1u) != 0) &&
+                            (((pmask & 0x80u) == 0u) || post_tool);
+            elig[k] = ok;
+            any_elig = any_elig || ok;
+        }
+        if (!any_elig) {
+            for (int k = 0; k < n_gates; ++k) {
+                sc_out[r * n_gates + k] = std::nanf("");
+                u_out[r * n_gates + k]  = 0.0f;
+            }
+            continue;
+        }
+        const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
+        float* mean_h = scratch_f32((size_t)n);
+        float* tmp    = scratch_f32_b((size_t)n);
+        std::memset(mean_h, 0, (size_t)n * sizeof(float));
+        for (int64_t c = 0; c < hc; ++c) {
+            if (hs == 1) {
+                const float* row = in_row(h, hb + c * n, n, tmp);
+                int64_t j = 0;
+                for (; j + VF_N <= n; j += VF_N)
+                    vf_storeu(mean_h + j, vf_add(vf_loadu(mean_h + j), vf_loadu(row + j)));
+                for (; j < n; ++j) mean_h[j] += row[j];
+            } else {
+                for (int64_t j = 0; j < n; ++j) mean_h[j] += ldt(h, hb + (c * n + j) * hs);
+            }
+        }
+        const float inv_hc = 1.0f / (float)hc;
+        double ss = 0.0;
+        for (int64_t j = 0; j < n; ++j) {
+            const float d = mean_h[j] * inv_hc - mu[j];
+            mean_h[j] = d;
+            ss += (double)d * (double)d;
+        }
+        const double inv_norm = 1.0 / std::sqrt(ss + 1e-12);
+        for (int k = 0; k < n_gates; ++k) {
+            if (!elig[k]) {
+                sc_out[r * n_gates + k] = std::nanf("");
+                u_out[r * n_gates + k]  = 0.0f;
+                continue;
+            }
+            const double acc = (double)dotf(mean_h, W + (int64_t)k * n, n);
+            sc_out[r * n_gates + k] = (float)((double)tbl[16 + k * 16 + 7] + acc * inv_norm);
+        }
+    }
+
+    const size_t st_elems = (size_t)(max_slots * n_gates * 2);
+    float* local_st = scratch_f32(st_elems);
+    std::memcpy(local_st, st_in, st_elems * sizeof(float));
+    for (int64_t r = 0; r < rows; ++r) {
+        const int32_t flag = (int32_t)ldi(on, offlin(on, r));
+        const int slot = (flag >> 8) & 0xFFF;
+        for (int k = 0; k < n_gates; ++k) {
+            const float sc = sc_out[r * n_gates + k];
+            if (!std::isfinite(sc) || slot < 0 || slot >= max_slots || k >= active_k) {
+                u_out[r * n_gates + k] = 0.0f;
+                continue;
+            }
+            const float* cfg = tbl + 16 + k * 16;
+            const float kp = cfg[0], ki = cfg[1], kd = cfg[2];
+            const float gamma = cfg[3], i_max = cfg[4], u_max = cfg[5], thresh = cfg[6];
+            float* st = local_st + (size_t)((slot * n_gates + k) * 2);
+            const float e = sc - thresh;
+            float I_next = gamma * st[0] + e;
+            if (I_next < 0.0f) I_next = 0.0f;
+            if (I_next > i_max) I_next = i_max;
+            const float p_term = kp * (e > 0.0f ? e : 0.0f);
+            const float i_term = ki * I_next;
+            const float d_err  = e - st[1];
+            const float d_term = kd * (d_err > 0.0f ? d_err : 0.0f);
+            float u = p_term + i_term + d_term;
+            if (u < 0.0f) u = 0.0f;
+            if (u > u_max) u = u_max;
+            u_out[r * n_gates + k] = u;
+            st[0] = I_next;
+            st[1] = e;
+        }
+    }
+    return RAD_OK;
+}

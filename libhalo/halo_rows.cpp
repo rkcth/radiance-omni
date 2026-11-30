@@ -602,11 +602,13 @@ static const RadConstraint cHcProject[] = {
 };
 static const RadParamSpec pHcCastRoute[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("max_slots"),
-    P_F64("min_margin"), P_F64O("soft_margin"), P_F64O("top2_min_score"), P_STR("dtype"),
+    P_F64("min_margin"), P_F64O("soft_margin"), P_F64O("top2_min_score"),
+    P_INTO("ood_rank"), P_STR("dtype"),
 };
 static const RadOperandSpec oHcCastRoute[] = {
     { "h", RAD_OPD_IN, 0 }, { "rtbl", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
     { "seq_route", RAD_OPD_INOUT, 0 }, { "tok_route", RAD_OPD_INOUT, 1 },
+    { "ood_dist", RAD_OPD_INOUT, 1 },
 };
 static const RadConstraint cHcCastRoute[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
@@ -614,16 +616,30 @@ static const RadConstraint cHcCastRoute[] = {
 };
 static const RadParamSpec pHcCastAdd[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("n_experts"),
-    P_INT("max_slots"), P_INT("post_router"), P_STR("dtype"),
+    P_INT("max_slots"), P_INT("post_router"), P_INTO("inject_mode"),
+    P_F64O("target_proj"), P_INTO("layer_idx"), P_INTO("n_gates"), P_STR("dtype"),
 };
 static const RadOperandSpec oHcCastAdd[] = {
     { "h", RAD_OPD_INOUT, 0 }, { "dir", RAD_OPD_IN, 0 }, { "rmap", RAD_OPD_IN, 0 },
     { "seq_route", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 }, { "tok_route", RAD_OPD_IN, 1 },
+    { "gate_u", RAD_OPD_IN, 1 }, { "gate_tbl", RAD_OPD_IN, 1 },
 };
 static const RadConstraint cHcCastAdd[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
     C_GE("n_routes", 1), C_LE("n_routes", 16), C_GE("n_experts", 1), C_LE("n_experts", 16),
     C_GE("max_slots", 1), C_IN("dtype", "bf16"),
+};
+static const RadParamSpec pHcTokenGateEval[] = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_gates"), P_INT("max_slots"), P_STR("dtype"),
+};
+static const RadOperandSpec oHcTokenGateEval[] = {
+    { "h", RAD_OPD_IN, 0 }, { "gate_tbl", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
+    { "gate_state", RAD_OPD_IN, 0 }, { "row_scores", RAD_OPD_OUT, 0 }, { "row_u", RAD_OPD_OUT, 0 },
+};
+static const RadConstraint cHcTokenGateEval[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
+    C_GE("n_gates", 1), C_LE("n_gates", 4), C_GE("max_slots", 1), C_LE("max_slots", 256),
+    C_IN("dtype", "bf16"),
 };
 /* The gated residual. `hc_enter` and `hc_write` share a parameter list; `hc_read` adds the two
  * switches its operand list depends on: `inject` 0 is the final mixer and `group` 0 a read whose
@@ -3806,9 +3822,11 @@ static const RadOpSchema kSchemas[] = {
            "model's. Positive flag `sw` reads `v + (sw - 1)` (1 is `v` itself); negative `sw` "
            "reads `v + (-sw - 1)` (-1 is `v` itself), contiguous f32."),
     SCHEMA("hc_cast_route", pHcCastRoute, oHcCastRoute,
-           "CAST sequence-latched GPU ridge probe on last prefill token; writes seq_route[slot]."),
+           "CAST sequence-latched GPU ridge probe on last prefill token (with optional OOD subspace abstention); writes seq_route[slot]."),
     SCHEMA("hc_cast_add", pHcCastAdd, oHcCastAdd,
-           "CAST sequence-latched phase-gated additive expert steering over hc streams."),
+           "CAST sequence-latched phase-gated expert steering over hc streams (additive, norm_preserving, clamped_norm_preserving, plus optional PID gates)."),
+    SCHEMA("hc_token_gate_eval", pHcTokenGateEval, oHcTokenGateEval,
+           "CAST v3+ commit-only Leaky-PID token gate evaluator (strictly read-only on committed gate_state)."),
     SCHEMA("hc_write", pHcPlain, oHcWrite,
            "the write half: h[s] += inj[s] * y, into the UNNORMED stream."),
     SCHEMA("mtp_enter", pMtpEnter, oMtpEnter,
@@ -9256,13 +9274,22 @@ HALO_WIN_TREE_PAIR(512, 4) HALO_WIN_TREE_PAIR(512, 8)
   halo_shape_hc_cast_route },
 
 { "hc_cast_add_bf16", "hc_cast_add", "norm",
-  "CAST sequence-latched phase-gated additive expert steering over hc streams",
+  "CAST sequence-latched phase-gated expert steering (additive / norm_preserving / clamped / PID)",
   "any M, any n, hc 1..8, 1..16 routes, 1..16 experts",
   "bf16 stream, f32 pre-scaled expert directions, i32 route_map, i32 seq_route, i32 mask",
   RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
   ROW(cHcCastAdd), NOTUNE,
   nullptr, nullptr, halo_rad_hc_cast_add, nullptr, nullptr, nullptr,
   halo_shape_hc_cast_add },
+
+{ "hc_token_gate_eval_bf16", "hc_token_gate_eval", "norm",
+  "CAST v3+ commit-only Leaky-PID token gate evaluator (read-only on committed state)",
+  "any M, any n, hc 1..8, n_gates 1..4, max_slots 1..256",
+  "bf16 stream, f32 gate_tbl, i32 on, f32 gate_state, f32 row_scores, f32 row_u",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
+  ROW(cHcTokenGateEval), NOTUNE,
+  nullptr, nullptr, halo_rad_hc_token_gate_eval, nullptr, nullptr, nullptr,
+  halo_shape_hc_token_gate_eval },
 
 { "mtp_enter_bf16", "mtp_enter", "norm",
   "MTP head entry: two norms, a per-sub-stream fc and one broadcast fc",

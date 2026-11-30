@@ -28,6 +28,7 @@ struct CastRuntimeConfig {
     float   prefill_out_boost      = 1.0f;
     bool    reroute_on_think_close = false;
     bool    per_token_route        = false;
+    int32_t post_tool_token        = -1;
 
     void sanitize() {
         think_after = std::max<int64_t>(0, think_after);

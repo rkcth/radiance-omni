@@ -139,14 +139,27 @@ static const RadParamSpec pHcProject[] = { P_INT("M"), P_INT("n"), P_INT("hc"), 
 static const RadOperandSpec oHcProject[] = { INOUT("h"), OPD("v"), OPD("on") };
 static const RadParamSpec pHcCastRoute[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("max_slots"),
-    P_F64("min_margin"), P_F64O("soft_margin"), P_F64O("top2_min_score"), P_STR("dtype")
+    P_F64("min_margin"), P_F64O("soft_margin"), P_F64O("top2_min_score"),
+    P_INTO("ood_rank"), P_STR("dtype")
 };
-static const RadOperandSpec oHcCastRoute[] = { OPD("h"), OPD("rtbl"), OPD("on"), INOUT("seq_route"), INOUT_O("tok_route") };
+static const RadOperandSpec oHcCastRoute[] = {
+    OPD("h"), OPD("rtbl"), OPD("on"), INOUT("seq_route"), INOUT_O("tok_route"), INOUT_O("ood_dist")
+};
 static const RadParamSpec pHcCastAdd[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("n_experts"),
-    P_INT("max_slots"), P_INT("post_router"), P_STR("dtype")
+    P_INT("max_slots"), P_INT("post_router"), P_INTO("inject_mode"),
+    P_F64O("target_proj"), P_INTO("layer_idx"), P_INTO("n_gates"), P_STR("dtype")
 };
-static const RadOperandSpec oHcCastAdd[] = { INOUT("h"), OPD("dir"), OPD("rmap"), OPD("seq_route"), OPD("on"), OPD_O("tok_route") };
+static const RadOperandSpec oHcCastAdd[] = {
+    INOUT("h"), OPD("dir"), OPD("rmap"), OPD("seq_route"), OPD("on"),
+    OPD_O("tok_route"), OPD_O("gate_u"), OPD_O("gate_tbl")
+};
+static const RadParamSpec pHcTokenGateEval[] = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_gates"), P_INT("max_slots"), P_STR("dtype")
+};
+static const RadOperandSpec oHcTokenGateEval[] = {
+    OPD("h"), OPD("gate_tbl"), OPD("on"), OPD("gate_state"), OUT("row_scores"), OUT("row_u")
+};
 static const RadOperandSpec oHcEnter[] = { OPD("x"), OUT("h") };
 static const RadOperandSpec oHcWrite[] = { OPD("y"), OPD("inj"), INOUT("h") };
 static const RadParamSpec pMhcPre[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
@@ -1563,9 +1576,11 @@ static const RadOpSchema kSchemas[] = {
   "vector loaded. Positive flag `sw` reads `v + (sw - 1)` (1 is `v` itself); negative `sw` reads "
   "`v + (-sw - 1)` (-1 is `v` itself), contiguous f32." },
 { "hc_cast_route", ARR(pHcCastRoute), ARR(oHcCastRoute),
-  "CAST sequence-latched ridge router on last prefill token; writes seq_route[slot]." },
+  "CAST sequence-latched ridge router on last prefill token (with optional OOD subspace abstention); writes seq_route[slot]." },
 { "hc_cast_add", ARR(pHcCastAdd), ARR(oHcCastAdd),
-  "CAST sequence-latched phase-gated additive expert steering over hc streams." },
+  "CAST sequence-latched phase-gated expert steering over hc streams (additive, norm_preserving, clamped_norm_preserving, plus optional PID token gates)." },
+{ "hc_token_gate_eval", ARR(pHcTokenGateEval), ARR(oHcTokenGateEval),
+  "CAST v3+ commit-only Leaky-PID token gate evaluator (strictly read-only on committed gate_state)." },
 { "mtp_enter", ARR(pMtpEnter), ARR(oMtpEnter),
   "The MTP head's entry for a wide residual stream: x[k*n+i] = fc_h[i] . grouped_norm(h)[k] "
   "+ fc_e[i] . norm(e), for each of the hc sub-streams k. `ngroup` == hc is one rsqrt per "
@@ -3012,11 +3027,14 @@ SIMPLE_CAPS("ref_hc_project", "hc_project", "norm",
             DT_FLOAT, ref_hc_project,
             RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD),
 SIMPLE("ref_hc_cast_route", "hc_cast_route", "norm",
-       "CAST sequence-latched ridge router on last prefill token",
+       "CAST sequence-latched ridge router on last prefill token (with optional OOD abstention)",
        DT_FLOAT, ref_hc_cast_route),
 SIMPLE("ref_hc_cast_add", "hc_cast_add", "norm",
-       "CAST sequence-latched phase-gated additive expert steering",
+       "CAST sequence-latched phase-gated expert steering (additive / norm_preserving / clamped)",
        DT_FLOAT, ref_hc_cast_add),
+SIMPLE("ref_hc_token_gate_eval", "hc_token_gate_eval", "norm",
+       "CAST v3+ read-only Leaky-PID token gate evaluator",
+       DT_FLOAT, ref_hc_token_gate_eval),
 SIMPLE("ref_layernorm", "layernorm", "norm", "layer norm with gain and bias", DT_FLOAT,
        ref_layernorm),
 SIMPLE("ref_grid_embed", "grid_embed", "elem",

@@ -165,7 +165,8 @@ static bool prompt_closed_think(const Request* r) {
 }
 
 /* [n_tok] -- per-token CAST routing/phase code: 0 for non-CAST or early prefill tokens;
- * `(scale_q8 << 20) | (card << 8) | pt_bit | phase` where scale_q8 (0 = 1.0f, else scale_q8/128.0f) and phase is:
+ * `(scale_q8 << 20) | (card << 8) | post_tool_bit | pt_bit | phase` where scale_q8 (0 = 1.0f, else scale_q8/128.0f),
+ * bit 4 (`0x10`) = per_token_route, bit 5 (`0x20`) = post_tool turn, and phase is:
  *   1 = ROUTE_PREFILL_LAST     (Thinking ON prefill-last -> latch route on GPU at router_layer)
  *   2 = THINK_EARLY            (inside <think>, body <= think_ramp_start or < think_after)
  *   3 = THINK_LATE             (inside <think>, ramping or >= think_ramp_end / think_after)
@@ -187,6 +188,15 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
         if (!r || !r->use_cast || e.card < 0 || e.card >= 256) continue;
         const int64_t prompt_len = (int64_t) r->prompt.size();
         if (prompt_len <= 0) continue;
+
+        bool is_post_tool = false;
+        if (cfg.post_tool_token >= 0) {
+            const size_t scan_start = r->prompt.size() > 256 ? r->prompt.size() - 256 : 0;
+            for (size_t pi = scan_start; pi < r->prompt.size(); ++pi) {
+                if (r->prompt[pi] == cfg.post_tool_token) { is_post_tool = true; break; }
+            }
+        }
+        const int32_t post_tool_bit = is_post_tool ? 0x20 : 0;
 
         int32_t dec_base_phase = 4;  /* OUTPUT default */
         int64_t think_body = 0;
@@ -254,7 +264,8 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                 }
             }
             const int32_t pt_bit = (cfg.per_token_route && phase != 0) ? 0x10 : 0;
-            out[k] = ((scale_q8 & 0x3FF) << 20) | ((e.card & 0xFFF) << 8) | pt_bit | (phase & 0xF);
+            const int32_t tl_bit = (phase != 0) ? post_tool_bit : 0;
+            out[k] = ((scale_q8 & 0x3FF) << 20) | ((e.card & 0xFFF) << 8) | tl_bit | pt_bit | (phase & 0xF);
         }
     }
     *n_out = in.n_tok;

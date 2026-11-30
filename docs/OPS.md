@@ -38,8 +38,9 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `hc_read` | `M`(range) `n` `hc` `lowrank` `eps`:f64 `dtype` `wadd`:f64/opt `inject`/opt `group`/opt `rotate`/opt `mix`/opt | `h`, `w`w, `mix_down`w, `mix_up`w, `inject_w`w? → `x`, `inj`?, `q`?, `scale`?, `rq`?, `rscale`? |
 | `hc_write` | `M`(range) `n` `hc` `dtype` | `y`, `inj`, `h`:inout |
 | `hc_project` | `M`(range) `n` `hc` `scale`:f64 `dtype` | `h`:inout, `v`, `on` |
-| `hc_cast_route` | `M`(range) `n` `hc` `n_routes` `max_slots` `min_margin`:f64 `soft_margin`:f64/opt `top2_min_score`:f64/opt `dtype` | `h`, `rtbl`, `on`, `seq_route`:inout, `tok_route`:inout? |
-| `hc_cast_add` | `M`(range) `n` `hc` `n_routes` `n_experts` `max_slots` `post_router` `dtype` | `h`:inout, `dir`, `rmap`, `seq_route`, `on`, `tok_route`? |
+| `hc_cast_route` | `M`(range) `n` `hc` `n_routes` `max_slots` `min_margin`:f64 `soft_margin`:f64/opt `top2_min_score`:f64/opt `ood_rank`/opt `dtype` | `h`, `rtbl`, `on`, `seq_route`:inout, `tok_route`:inout?, `ood_dist`:inout? |
+| `hc_cast_add` | `M`(range) `n` `hc` `n_routes` `n_experts` `max_slots` `post_router` `inject_mode`/opt `target_proj`:f64/opt `layer_idx`/opt `n_gates`/opt `dtype` | `h`:inout, `dir`, `rmap`, `seq_route`, `on`, `tok_route`?, `gate_u`?, `gate_tbl`? |
+| `hc_token_gate_eval` | `M`(range) `n` `hc` `n_gates` `max_slots` `dtype` | `h`, `gate_tbl`, `on`, `gate_state` → `row_scores`, `row_u` |
 | `layernorm` | `M`(range) `n` `eps`:f64 `dtype` | `x`, `w`w, `b`w? → `y` |
 | `grid_embed` | `M`(range) `n` `side` `dtype` | `x`:inout, `table`w, `coord` |
 | `grid_embed_pad` | `M`(range) `n` `side` `dtype` | `x`:inout, `table`w, `coord` |

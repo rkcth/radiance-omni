@@ -54,6 +54,62 @@ inline constexpr int     kCastMaxSeqSlots    = 256;
 inline constexpr int     kCastPerTokCap      = 4096;
 inline constexpr int     kCastMaxRoutes      = 16;
 inline constexpr int     kCastMaxExperts     = 16;
+inline constexpr int     kCastMaxTokenGates  = 4;
+inline constexpr int     kCastMaxOodRank     = 128;
+
+/* CAST v3+ inject_mode values (0 = default legacy additive, 0% overhead). */
+enum : int32_t {
+    kCastInjectAdditive              = 0,
+    kCastInjectNormPreserving        = 1,
+    kCastInjectClampedNormPreserving = 2,
+};
+
+/* CAST v3+ OOD basis rank encoding into cast_flags bits 29..31 (0 = off; zero-padded up to bucket). */
+inline uint32_t cast_ood_rank_to_code(int rank) {
+    if (rank <= 0)   return 0u;
+    if (rank <= 4)   return 1u;
+    if (rank <= 8)   return 2u;
+    if (rank <= 16)  return 3u;
+    if (rank <= 32)  return 4u;
+    if (rank <= 48)  return 5u;
+    if (rank <= 64)  return 6u;
+    return 7u;
+}
+
+inline int cast_ood_code_to_rank(uint32_t code) {
+    static constexpr int kTbl[8] = { 0, 4, 8, 16, 32, 48, 64, 128 };
+    return kTbl[code & 7u];
+}
+
+/* Fixed 64-byte-aligned byte offsets past `cast_seq_route` inside `CastDevice::base`
+ * (zero ABI change to RadControlVector). */
+inline constexpr int64_t kCastSeqRouteBytes    = (int64_t)(kCastMaxSeqSlots + kCastPerTokCap) * 4; /* 17408 (64B aligned) */
+inline constexpr int64_t kCastOodDistOffBytes  = kCastSeqRouteBytes;                               /* +1024 B ([256] f32) */
+inline constexpr int64_t kCastOodDistBytes     = (int64_t)kCastMaxSeqSlots * 4;                    /* 1024 */
+inline constexpr int64_t kCastGateStateOffBytes  = kCastOodDistOffBytes + kCastOodDistBytes;       /* +8192 B ([256, 4, 2] f32) */
+inline constexpr int64_t kCastGateStateBytes     = (int64_t)kCastMaxSeqSlots * kCastMaxTokenGates * 2 * 4;
+inline constexpr int64_t kCastGateScoresOffBytes = kCastGateStateOffBytes + kCastGateStateBytes;   /* +65536 B ([4096, 4] f32) */
+inline constexpr int64_t kCastGateScoresBytes    = (int64_t)kCastPerTokCap * kCastMaxTokenGates * 4;
+inline constexpr int64_t kCastGateUOffBytes      = kCastGateScoresOffBytes + kCastGateScoresBytes; /* +65536 B ([4096, 4] f32) */
+inline constexpr int64_t kCastGateUBytes         = (int64_t)kCastPerTokCap * kCastMaxTokenGates * 4;
+inline constexpr int64_t kCastGateTblOffBytes    = kCastGateUOffBytes + kCastGateUBytes;           /* header(16) + cfg(64) + mu(n) + W(4*n) */
+inline constexpr int64_t kCastGateTblHeaderElems = 16 + kCastMaxTokenGates * 16;                   /* 80 floats */
+
+/* Commit-only Leaky-PID token gate configuration (K <= 4). */
+struct CastTokenGateConfig {
+    float    kp          = 0.0f;
+    float    ki          = 0.0f;
+    float    kd          = 0.0f;
+    float    gamma       = 0.9f;
+    float    i_max       = 4.0f;
+    float    u_max       = 2.0f;
+    float    threshold   = 0.0f;
+    float    bias        = 0.0f;
+    uint32_t phase_mask  = 0x7Cu; /* bits 2..6 (think_early, think_late, output, prefill_out, reroute); bit 7 (0x80) = require post_tool */
+    int32_t  expert_idx  = -1;    /* expert index in cast_dir [0..cast_n_experts-1] */
+    int32_t  inject_mode = kCastInjectAdditive;
+    float    target_proj = 0.0f;
+};
 /* The slot a request that says `true`, the runtime default and --control-vector-variant use. */
 inline constexpr const char* kCvecDefaultSlot = "default";
 /* Reserved slot alias for sequence-latched CAST auto-routing. */
@@ -114,13 +170,26 @@ struct ControlVector {
     float                    cast_top2_min_score = 0.0f;
     std::vector<std::string> cast_route_names;
     std::vector<std::string> cast_expert_names;
-    std::vector<float>       cast_router_data;  /* [(1 + n_routes) * n_embd + 2 * n_routes] f32 (mu, W, bias, compat) */
-    std::vector<float>       cast_dir_data;     /* [n_layers * n_experts * n_embd] f32 (pre-scaled) */
-    std::vector<int32_t>     cast_rmap;         /* [n_routes * 3] i32 ([think_early, think_late, output]) */
+    std::vector<float>       cast_router_data;  /* [(1 + n_routes) * n_embd + 2 * n_routes (+ 1 + ood_rank * n_embd)] f32 */
+    std::vector<float>       cast_dir_data;     /* [n_layers * n_experts * cast_dir_width()] f32 (pre-scaled) */
+    std::vector<int32_t>     cast_rmap;         /* [n_routes * 3 (+ n_experts + n_layers * n_experts * cast_dir_streams when steer_geom)] i32 */
     uint64_t                 cast_salt = 0;
+
+    /* CAST v3+ extensions (all zero/empty on v1/v2 packages -> bit-exact backward compatibility). */
+    bool                             cast_has_steer_geom = false; /* true if any expert uses inject_mode != 0 */
+    std::vector<int32_t>             cast_expert_inject_mode;     /* [n_experts], 0=additive, 1=norm_preserving, 2=clamped_norm_preserving */
+    std::vector<float>               cast_target_proj;            /* [n_layers * n_experts * cast_dir_streams] f32 */
+    int                              cast_ood_rank = 0;           /* padded bucket rank in {0,4,8,16,32,48,64,128} */
+    int                              cast_ood_raw_rank = 0;       /* original tensor rank R */
+    float                            cast_ood_max_dist = 0.0f;    /* tau_ood > 0 enables OOD abstention */
+    int32_t                          cast_post_tool_token = -1;   /* optional token id marking post-<tool_response> turns */
+    std::vector<CastTokenGateConfig> cast_gates;                  /* K <= 4 commit-only Leaky-PID token gates */
+    std::vector<float>               cast_gate_tbl;               /* [80 + (1 + 4) * n_embd] f32 (header + cfg + mu + W) */
 
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
     bool has_cast() const { return cast_loaded && cast_n_routes > 0 && cast_n_experts > 0; }
+    bool has_cast_ood() const { return has_cast() && cast_ood_rank > 0 && cast_ood_max_dist > 0.0f; }
+    bool has_cast_gates() const { return has_cast() && !cast_gates.empty() && !cast_gate_tbl.empty(); }
     int64_t dir_width() const { return n_embd * (dir_streams > 1 ? dir_streams : 1); }
     int64_t cast_dir_width() const { return n_embd * (cast_dir_streams > 1 ? cast_dir_streams : 1); }
     /* Whether layer `l` is steered, i.e. a kernel has something to project. Mirror of the loader's
@@ -131,15 +200,37 @@ struct ControlVector {
     }
 };
 
-/* One rank's contiguous GPU allocation for CAST tables: [dir | router | rmap | seq_route]. */
+/* One rank's contiguous GPU allocation for CAST tables:
+ * [dir | router | rmap | seq_route | (optional ood_dist) | (optional gate_state, gate_scores, gate_u, gate_tbl)]. */
 struct CastDevice {
     void*          base = nullptr;
     const float*   dir = nullptr;
     const float*   router = nullptr;
     const int32_t* rmap = nullptr;
     int32_t*       seq_route = nullptr;
+    float*         ood_dist = nullptr;
+    float*         gate_state = nullptr;
+    float*         gate_scores = nullptr;
+    float*         gate_u = nullptr;
+    const float*   gate_tbl = nullptr;
     int64_t        bytes = 0;
 };
+
+/* Commit-only Leaky-PID host update: advances committed (I, e_prev) state for sequence slot `card`
+ * ONLY across the `n_committed_rows` rows that were actually accepted (`0..so.accepted[i]` on verify).
+ * Rows whose raw score is NaN (phase-ineligible) are skipped without mutating state.
+ * `row_scores` is [n_committed_rows, stride] f32; `pid_state` is [max_slots, stride, 2] f32. */
+int cast_pid_commit_rows(const std::vector<CastTokenGateConfig>& gates,
+                         int stride, int card, int max_slots,
+                         const float* row_scores, int n_committed_rows,
+                         float* pid_state);
+
+/* Build the device `gate_tbl` buffer ([80 + (1 + stride) * n_embd] f32) from host gate configs,
+ * router mean `mu` ([n_embd], optional; null => zeros), and gate weights `w` ([K, n_embd]). */
+void cast_pack_gate_table(const std::vector<CastTokenGateConfig>& gates,
+                          int gate_layer, int64_t n_embd,
+                          const float* mu, const float* w,
+                          int stride, std::vector<float>* out);
 
 /* Read and validate `path` against a model of `n_embd` and `n_model_layers`. `path`'s own
  * `<stem>.json` supplies `layer_range` and `scale`; one that is not JSON or names a mode other than

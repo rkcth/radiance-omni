@@ -515,11 +515,13 @@ int ref_hc_cast_route_shape(const RadParam* p, int n_p, int operand, RadOpdDesc*
     const uint32_t D = act_dt(p, n_p);
     const int64_t M  = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
     const int64_t hc = gi(p, n_p, "hc", 1), R = gi(p, n_p, "n_routes", 1), S = gi(p, n_p, "max_slots", 256);
+    const int64_t ood_r = gi(p, n_p, "ood_rank", 0);
     Opd o;
     o.t(D, { M, hc * n });
-    o.t((uint32_t) RAD_F32, { (1 + R) * n + 2 * R });
+    o.t((uint32_t) RAD_F32, { (1 + R) * n + 2 * R + (ood_r > 0 ? (1 + ood_r * n) : 0) });
     o.t((uint32_t) RAD_I32, { M });
     o.t((uint32_t) RAD_I32, { S });
+    o.skip();
     o.skip();
     return o.finish("hc_cast_route", operand, out);
 }
@@ -536,7 +538,23 @@ int ref_hc_cast_add_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     o.t((uint32_t) RAD_I32, { S });
     o.t((uint32_t) RAD_I32, { M });
     o.skip();
+    o.skip();
+    o.skip();
     return o.finish("hc_cast_add", operand, out);
+}
+
+int ref_hc_token_gate_eval_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M  = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t hc = gi(p, n_p, "hc", 1), K = gi(p, n_p, "n_gates", 1), S = gi(p, n_p, "max_slots", 256);
+    Opd o;
+    o.t(D, { M, hc * n });
+    o.t((uint32_t) RAD_F32, { 80 + (1 + K) * n });
+    o.t((uint32_t) RAD_I32, { M });
+    o.t((uint32_t) RAD_F32, { S * K * 2 });
+    o.t((uint32_t) RAD_F32, { M, K });
+    o.t((uint32_t) RAD_F32, { M, K });
+    return o.finish("hc_token_gate_eval", operand, out);
 }
 
 int ref_mtp_enter_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

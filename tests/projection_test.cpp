@@ -1507,4 +1507,548 @@ TEST(per_stream_hc4_and_hc8_project_and_cast_add) {
     }
 }
 
+TEST(cast_v3_per_stream_norm_preserving_and_clamped_parity) {
+    /* Verify CAST v3+ per-stream steering geometry across BOTH libref and libavx (hc=1 and hc=4):
+     *   - norm_preserving (mode 1): ||h'_s||_2 == ||h_s||_2 to < 1e-5 on every stream s
+     *   - clamped_norm_preserving (mode 2): delta == 0 identically (bit-exact h' == h) when
+     *     <h_s, v_hat_s> >= t*, and exact spherical step with norm preserved otherwise
+     *   - per-expert heterogeneous table (mode 3) packed in rmap tail! */
+    const RadKernelInfo* ka_ref = libref_kernel("hc_cast_add");
+    const RadKernelInfo* ka_avx = host_kernel("libavx.so", "hc_cast_add");
+    if (!ka_ref || !ka_ref->launch)
+        ARTIFACT_MISSING("libref.so with hc_cast_add kernel");
+
+    auto mk = [](void* p, uint32_t dt, int64_t a, int64_t b = 0) {
+        RadTensor t{};
+        t.data = p; t.dtype = dt;
+        if (b > 0) { t.rank = 2; t.shape[0] = a; t.shape[1] = b; t.stride[0] = b; t.stride[1] = 1; }
+        else       { t.rank = 1; t.shape[0] = a; t.stride[0] = 1; }
+        return t;
+    };
+    auto vec_norm = [](const float* p, int64_t n) {
+        double ss = 0.0;
+        for (int64_t j = 0; j < n; ++j) ss += (double)p[j] * (double)p[j];
+        return std::sqrt(ss);
+    };
+    auto f32_bits = [](float f) {
+        int32_t b = 0; std::memcpy(&b, &f, sizeof(b)); return b;
+    };
+
+    for (const int64_t hc : { (int64_t)1, (int64_t)4 }) {
+        const int64_t n = 16, R = 3, E = 3, S = 8;
+        std::vector<int32_t> rmap = { 0, 0, 0,  1, 1, 1,  2, 2, 2 };
+        std::vector<int32_t> sr((size_t)S, -1);
+        sr[0] = 0; sr[1] = 1; sr[2] = 2;
+        std::vector<int32_t> on = { (1 << 8) | 4 };
+
+        /* Per-stream directions [E, hc, n] (at hc=1 this is [E, n]). */
+        std::vector<float> dir((size_t)(E * hc * n), 0.0f);
+        for (int64_t e = 0; e < E; ++e) {
+            for (int64_t s = 0; s < hc; ++s) {
+                /* Distinct axis & magnitude per stream to test genuine per-stream math. */
+                dir[(size_t)((e * hc + s) * n + (s % n))]       = 0.6f * (float)(s + 1);
+                dir[(size_t)((e * hc + s) * n + ((s + 1) % n))] = 0.8f * (float)(s + 1);
+            }
+        }
+
+        /* Distinct stream norms (mirroring QFN's 6.75x per-stream norm spread). */
+        std::vector<float> h0((size_t)(hc * n), 0.0f);
+        for (int64_t s = 0; s < hc; ++s) {
+            const float scale = 0.25f + 0.5f * (float)s;
+            for (int64_t j = 0; j < n; ++j)
+                h0[(size_t)(s * n + j)] = scale * std::sin((float)(s * 7 + j + 1) * 0.43f);
+        }
+
+        /* 1. norm_preserving (inject_mode=1): check exact spherical step + norm preservation + ref/avx parity. */
+        {
+            std::vector<float> h_ref = h0, h_avx = h0;
+            const RadParam ps[] = {
+                RAD_INT("M", 1), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+                RAD_INT("max_slots", S), RAD_INT("post_router", 1),
+                RAD_INT("inject_mode", 1), RAD_STR("dtype", "f32"),
+            };
+            RadTensor tr[5] = {
+                mk(h_ref.data(), RAD_F32, 1, hc * n), mk(dir.data(), RAD_F32, E * hc * n),
+                mk(rmap.data(), RAD_I32, R * 3), mk(sr.data(), RAD_I32, S), mk(on.data(), RAD_I32, 1),
+            };
+            RadArgs ar{ tr, 5, ps, 9, nullptr, 0 };
+            CHECK_OK(ka_ref->launch(&ar, nullptr));
+            for (int64_t s = 0; s < hc; ++s) {
+                const double n_before = vec_norm(h0.data() + s * n, n);
+                const double n_after  = vec_norm(h_ref.data() + s * n, n);
+                CHECK_NEAR(n_after, n_before, 1e-5);
+                /* Exact reference formula: ||h|| * (h + v) / ||h + v|| */
+                std::vector<double> sum((size_t)n, 0.0);
+                double s_sq = 0.0;
+                for (int64_t j = 0; j < n; ++j) {
+                    sum[(size_t)j] = (double)h0[(size_t)(s * n + j)] +
+                                     (double)dir[(size_t)((1 * hc + s) * n + j)];
+                    s_sq += sum[(size_t)j] * sum[(size_t)j];
+                }
+                const double ren = n_before / std::sqrt(s_sq);
+                for (int64_t j = 0; j < n; ++j)
+                    CHECK_NEAR(h_ref[(size_t)(s * n + j)], (float)(sum[(size_t)j] * ren), 1e-5);
+            }
+            if (ka_avx && ka_avx->launch) {
+                RadTensor ta[5] = {
+                    mk(h_avx.data(), RAD_F32, 1, hc * n), mk(dir.data(), RAD_F32, E * hc * n),
+                    mk(rmap.data(), RAD_I32, R * 3), mk(sr.data(), RAD_I32, S), mk(on.data(), RAD_I32, 1),
+                };
+                RadArgs aa{ ta, 5, ps, 9, nullptr, 0 };
+                CHECK_OK(ka_avx->launch(&aa, nullptr));
+                for (size_t i = 0; i < h_ref.size(); ++i)
+                    CHECK_NEAR(h_avx[i], h_ref[i], 1e-5);
+            }
+        }
+
+        /* 2. clamped_norm_preserving (inject_mode=2):
+         *    - Set t* BELOW <h_s, v_hat_s> on stream 0 => delta == 0 identically (bit-exact h' == h)!
+         *    - Set t* ABOVE <h_s, v_hat_s> => exact spherical step with ||h'_s|| == ||h_s||! */
+        {
+            /* Compute stream 0's current projection onto v_hat. */
+            const float* vs0 = dir.data() + (1 * hc + 0) * n;
+            const double vn0 = vec_norm(vs0, n);
+            double proj0 = 0.0;
+            for (int64_t j = 0; j < n; ++j) proj0 += (double)h0[(size_t)j] * (double)vs0[j] / vn0;
+
+            /* Case 2a: t* = proj0 - 0.1 (< proj0) => stream 0 MUST be bit-for-bit untouched! */
+            std::vector<float> h_clamped_id = h0;
+            const RadParam ps_id[] = {
+                RAD_INT("M", 1), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+                RAD_INT("max_slots", S), RAD_INT("post_router", 1),
+                RAD_INT("inject_mode", 2), RAD_F64("target_proj", proj0 - 0.1),
+                RAD_STR("dtype", "f32"),
+            };
+            RadTensor tid[5] = {
+                mk(h_clamped_id.data(), RAD_F32, 1, hc * n), mk(dir.data(), RAD_F32, E * hc * n),
+                mk(rmap.data(), RAD_I32, R * 3), mk(sr.data(), RAD_I32, S), mk(on.data(), RAD_I32, 1),
+            };
+            RadArgs aid{ tid, 5, ps_id, 10, nullptr, 0 };
+            CHECK_OK(ka_ref->launch(&aid, nullptr));
+            CHECK_EQ(std::memcmp(h_clamped_id.data(), h0.data(), (size_t)n * sizeof(float)), 0);
+
+            /* Case 2b: t* = proj0 + 0.35 (partial clamp: 0 < delta < ||v||) => exact spherical step & ref/avx parity. */
+            const double t_star = proj0 + 0.35;
+            std::vector<float> h_ref = h0, h_avx = h0;
+            const RadParam ps_cl[] = {
+                RAD_INT("M", 1), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+                RAD_INT("max_slots", S), RAD_INT("post_router", 1),
+                RAD_INT("inject_mode", 2), RAD_F64("target_proj", t_star),
+                RAD_STR("dtype", "f32"),
+            };
+            RadTensor tr[5] = {
+                mk(h_ref.data(), RAD_F32, 1, hc * n), mk(dir.data(), RAD_F32, E * hc * n),
+                mk(rmap.data(), RAD_I32, R * 3), mk(sr.data(), RAD_I32, S), mk(on.data(), RAD_I32, 1),
+            };
+            RadArgs ar{ tr, 5, ps_cl, 10, nullptr, 0 };
+            CHECK_OK(ka_ref->launch(&ar, nullptr));
+            for (int64_t s = 0; s < hc; ++s) {
+                const double nb = vec_norm(h0.data() + s * n, n);
+                const double na = vec_norm(h_ref.data() + s * n, n);
+                CHECK_NEAR(na, nb, 1e-5);
+                const float* vs = dir.data() + (1 * hc + s) * n;
+                const double vn = vec_norm(vs, n);
+                double pr = 0.0;
+                for (int64_t j = 0; j < n; ++j) pr += (double)h0[(size_t)(s * n + j)] * (double)vs[j] / vn;
+                double delta = std::clamp(t_star - pr, 0.0, vn);
+                if (delta == 0.0) {
+                    CHECK_EQ(std::memcmp(h_ref.data() + s * n, h0.data() + s * n, (size_t)n * sizeof(float)), 0);
+                } else {
+                    std::vector<double> tmp((size_t)n, 0.0);
+                    double sq = 0.0;
+                    for (int64_t j = 0; j < n; ++j) {
+                        tmp[(size_t)j] = (double)h0[(size_t)(s * n + j)] + (delta / vn) * (double)vs[j];
+                        sq += tmp[(size_t)j] * tmp[(size_t)j];
+                    }
+                    const double ren = nb / std::sqrt(sq);
+                    for (int64_t j = 0; j < n; ++j)
+                        CHECK_NEAR(h_ref[(size_t)(s * n + j)], (float)(tmp[(size_t)j] * ren), 1e-5);
+                }
+            }
+            if (ka_avx && ka_avx->launch) {
+                RadTensor ta[5] = {
+                    mk(h_avx.data(), RAD_F32, 1, hc * n), mk(dir.data(), RAD_F32, E * hc * n),
+                    mk(rmap.data(), RAD_I32, R * 3), mk(sr.data(), RAD_I32, S), mk(on.data(), RAD_I32, 1),
+                };
+                RadArgs aa{ ta, 5, ps_cl, 10, nullptr, 0 };
+                CHECK_OK(ka_avx->launch(&aa, nullptr));
+                for (size_t i = 0; i < h_ref.size(); ++i)
+                    CHECK_NEAR(h_avx[i], h_ref[i], 1e-5);
+            }
+        }
+
+        /* 3. Per-expert heterogeneous inject_mode=3 table in rmap tail:
+         *    row 0 -> expert 0 (additive), row 1 -> expert 1 (norm_preserving), row 2 -> expert 2 (clamped with t* = -10 => identity!). */
+        {
+            std::vector<int32_t> rmap_ext = rmap;
+            rmap_ext.push_back(0); /* expert 0: additive */
+            rmap_ext.push_back(1); /* expert 1: norm_preserving */
+            rmap_ext.push_back(2); /* expert 2: clamped_norm_preserving */
+            /* Layer 0 target_proj [E, hc]: set expert 2 to -10.0 on all streams => guaranteed identity! */
+            for (int64_t e = 0; e < E; ++e)
+                for (int64_t s = 0; s < hc; ++s)
+                    rmap_ext.push_back(f32_bits(e == 2 ? -10.0f : 0.0f));
+
+            std::vector<float> h_batch((size_t)(3 * hc * n), 0.0f);
+            for (int r = 0; r < 3; ++r)
+                std::memcpy(h_batch.data() + (size_t)(r * hc * n), h0.data(), (size_t)(hc * n) * sizeof(float));
+            std::vector<int32_t> on3 = { (0 << 8) | 4, (1 << 8) | 4, (2 << 8) | 4 };
+            const RadParam ps3[] = {
+                RAD_INT("M", 3), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+                RAD_INT("max_slots", S), RAD_INT("post_router", 1),
+                RAD_INT("inject_mode", 3), RAD_INT("layer_idx", 0), RAD_STR("dtype", "f32"),
+            };
+            std::vector<float> h_ref = h_batch, h_avx = h_batch;
+            RadTensor tr[5] = {
+                mk(h_ref.data(), RAD_F32, 3, hc * n), mk(dir.data(), RAD_F32, E * hc * n),
+                mk(rmap_ext.data(), RAD_I32, (int64_t)rmap_ext.size()), mk(sr.data(), RAD_I32, S),
+                mk(on3.data(), RAD_I32, 3),
+            };
+            RadArgs ar{ tr, 5, ps3, 10, nullptr, 0 };
+            CHECK_OK(ka_ref->launch(&ar, nullptr));
+            /* Row 0 (additive): norm increases strictly. */
+            CHECK(std::fabs(vec_norm(h_ref.data(), n) - vec_norm(h0.data(), n)) > 0.05);
+            /* Row 1 (norm_preserving): norm preserved to < 1e-5 on every stream. */
+            for (int64_t s = 0; s < hc; ++s)
+                CHECK_NEAR(vec_norm(h_ref.data() + (1 * hc + s) * n, n), vec_norm(h0.data() + s * n, n), 1e-5);
+            /* Row 2 (clamped with t* = -10.0): bit-exact identity! */
+            CHECK_EQ(std::memcmp(h_ref.data() + (size_t)(2 * hc * n), h0.data(), (size_t)(hc * n) * sizeof(float)), 0);
+            if (ka_avx && ka_avx->launch) {
+                RadTensor ta[5] = {
+                    mk(h_avx.data(), RAD_F32, 3, hc * n), mk(dir.data(), RAD_F32, E * hc * n),
+                    mk(rmap_ext.data(), RAD_I32, (int64_t)rmap_ext.size()), mk(sr.data(), RAD_I32, S),
+                    mk(on3.data(), RAD_I32, 3),
+                };
+                RadArgs aa{ ta, 5, ps3, 10, nullptr, 0 };
+                CHECK_OK(ka_avx->launch(&aa, nullptr));
+                for (size_t i = 0; i < h_ref.size(); ++i)
+                    CHECK_NEAR(h_avx[i], h_ref[i], 1e-5);
+            }
+        }
+    }
+}
+
+TEST(cast_v3_ood_subspace_router_abstention) {
+    /* Verify Rank-R subspace OOD router abstention across libref and libavx:
+     *   - Row 0 lies in the 2D subspace spanned by {e_0, e_1} -> d_ood ~= 0 <= tau_ood -> routes to 0.
+     *   - Row 1 has small orthogonal noise -> d_ood ~= 0.20 <= 0.35 -> routes to 1.
+     *   - Row 2 lies mostly along orthogonal axis e_5 -> d_ood ~= 0.90 > 0.35 -> ABSTAINS (-1)! */
+    const RadKernelInfo* kr_ref = libref_kernel("hc_cast_route");
+    const RadKernelInfo* kr_avx = host_kernel("libavx.so", "hc_cast_route");
+    if (!kr_ref || !kr_ref->launch)
+        ARTIFACT_MISSING("libref.so with hc_cast_route kernel");
+
+    auto mk = [](void* p, uint32_t dt, int64_t a, int64_t b = 0) {
+        RadTensor t{};
+        t.data = p; t.dtype = dt;
+        if (b > 0) { t.rank = 2; t.shape[0] = a; t.shape[1] = b; t.stride[0] = b; t.stride[1] = 1; }
+        else       { t.rank = 1; t.shape[0] = a; t.stride[0] = 1; }
+        return t;
+    };
+
+    const int64_t M = 3, n = 8, hc = 4, R = 2, S = 16, ood_rank = 4;
+    const float tau_ood = 0.35f;
+    /* rtbl: [mu(n), W(R*n), bias(R), compat(R), tau_ood(1), U_ood(ood_rank*n)] */
+    std::vector<float> rtbl((size_t)((1 + R) * n + 2 * R + 1 + ood_rank * n), 0.0f);
+    rtbl[(size_t)(1 * n + 0)] = 1.0f;  /* route 0 along axis 0 */
+    rtbl[(size_t)(2 * n + 1)] = 1.0f;  /* route 1 along axis 1 */
+    const size_t ood_off = (size_t)((1 + R) * n + 2 * R);
+    rtbl[ood_off] = tau_ood;
+    /* Orthonormal basis rows 0..1 = {e_0, e_1}; rows 2..3 zero-padded. */
+    rtbl[ood_off + 1 + 0 * n + 0] = 1.0f;
+    rtbl[ood_off + 1 + 1 * n + 1] = 1.0f;
+
+    std::vector<float> h((size_t)(M * hc * n), 0.0f);
+    for (int64_t s = 0; s < hc; ++s) {
+        /* Row 0: pure e_0 -> d_ood = 0.0 */
+        h[(size_t)((0 * hc + s) * n + 0)] = 2.0f;
+        /* Row 1: cos(theta)*e_1 + sin(theta)*e_4 with sin(theta) = 0.2 -> d_ood = 0.2 <= 0.35 */
+        h[(size_t)((1 * hc + s) * n + 1)] = std::sqrt(1.0f - 0.04f);
+        h[(size_t)((1 * hc + s) * n + 4)] = 0.2f;
+        /* Row 2: 0.436*e_0 + 0.9*e_5 -> strong route-0 projection, BUT d_ood = 0.9 > 0.35 -> ABSTAIN! */
+        h[(size_t)((2 * hc + s) * n + 0)] = std::sqrt(1.0f - 0.81f);
+        h[(size_t)((2 * hc + s) * n + 5)] = 0.9f;
+    }
+    std::vector<int32_t> on = { (1 << 8) | 1, (2 << 8) | 1, (3 << 8) | 1 };
+
+    const RadParam ps[] = {
+        RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+        RAD_INT("n_routes", R), RAD_INT("max_slots", S),
+        RAD_F64("min_margin", 0.05), RAD_F64("soft_margin", 0.0),
+        RAD_F64("top2_min_score", 0.0), RAD_INT("ood_rank", ood_rank),
+        RAD_STR("dtype", "f32"),
+    };
+
+    auto run_and_check = [&](const RadKernelInfo* kr) {
+        std::vector<int32_t> sr((size_t)S, -1);
+        std::vector<float> ood_d((size_t)S, -1.0f);
+        RadTensor ts[6] = {
+            mk(h.data(), RAD_F32, M, hc * n),
+            mk(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            mk(on.data(), RAD_I32, M),
+            mk(sr.data(), RAD_I32, S),
+            RadTensor{},  /* optional tok_route omitted */
+            mk(ood_d.data(), RAD_F32, S),
+        };
+        RadArgs a{ ts, 6, ps, 10, nullptr, 0 };
+        CHECK_OK(kr->launch(&a, nullptr));
+        CHECK_EQ(sr[1], 0);
+        CHECK_EQ(sr[2], 1);
+        CHECK_EQ(sr[3], -1);  /* OOD abstained cleanly! */
+        CHECK_NEAR(ood_d[1], 0.0f, 1e-4);
+        CHECK_NEAR(ood_d[2], 0.2f, 1e-4);
+        CHECK_NEAR(ood_d[3], 0.9f, 1e-4);
+    };
+    run_and_check(kr_ref);
+    if (kr_avx && kr_avx->launch) run_and_check(kr_avx);
+
+    /* Without OOD (ood_rank=0), row 2 routes normally to route 0 (100% backward-compatible v2). */
+    {
+        std::vector<int32_t> sr((size_t)S, -1);
+        const RadParam ps_v2[] = {
+            RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_routes", R), RAD_INT("max_slots", S),
+            RAD_F64("min_margin", 0.05), RAD_STR("dtype", "f32"),
+        };
+        RadTensor ts[4] = {
+            mk(h.data(), RAD_F32, M, hc * n),
+            mk(rtbl.data(), RAD_F32, (int64_t)((1 + R) * n + 2 * R)),
+            mk(on.data(), RAD_I32, M),
+            mk(sr.data(), RAD_I32, S),
+        };
+        RadArgs a{ ts, 4, ps_v2, 7, nullptr, 0 };
+        CHECK_OK(kr_ref->launch(&a, nullptr));
+        CHECK_EQ(sr[3], 0);
+    }
+}
+
+TEST(cast_v3_commit_only_leaky_pid_speculative_rollback_exact) {
+    /* Verify Commit-Only Speculative-Rollback-Exact Leaky-PID Multi-Gate (K = 4):
+     *   1. `hc_token_gate_eval` NEVER mutates committed `gate_state` (read-only invariant!).
+     *   2. Exact (I_t, e_t, u_t) recurrence across libref and libavx.
+     *   3. Bit-exact speculative rollback equivalence:
+     *      - Explicit M=4 verify batch with 2 rejections (rows 0..1 accepted, rows 2..3 rejected)
+     *        produces IDENTICAL u_t, committed (I, e_prev), and steered hidden states h' as M=1
+     *        step-by-step on the accepted rows only!
+     *      - 200-step randomized speculative stress trajectory (n_spec in 1..6, random rejections)
+     *        asserts memcmp == 0 on committed state AND 0.0f max diff on every accepted row! */
+    const RadKernelInfo* kg_ref = libref_kernel("hc_token_gate_eval");
+    const RadKernelInfo* kg_avx = host_kernel("libavx.so", "hc_token_gate_eval");
+    const RadKernelInfo* ka_ref = libref_kernel("hc_cast_add");
+    if (!kg_ref || !kg_ref->launch || !ka_ref || !ka_ref->launch)
+        ARTIFACT_MISSING("libref.so with hc_token_gate_eval and hc_cast_add kernels");
+
+    auto mk = [](void* p, uint32_t dt, int64_t a, int64_t b = 0) {
+        RadTensor t{};
+        t.data = p; t.dtype = dt;
+        if (b > 0) { t.rank = 2; t.shape[0] = a; t.shape[1] = b; t.stride[0] = b; t.stride[1] = 1; }
+        else       { t.rank = 1; t.shape[0] = a; t.stride[0] = 1; }
+        return t;
+    };
+
+    const int64_t n = 8, hc = 4, K = 4, S = 16, R = 1, E = 4;
+    std::vector<rad::CastTokenGateConfig> gates((size_t)K);
+    /* Gate 0: think phases (2,3) -> additive expert 0 */
+    gates[0] = { 0.6f, 0.35f, 0.2f, 0.85f, 2.5f, 1.5f, 0.15f, 0.05f, (1u << 2) | (1u << 3), 0, 0, 0.0f };
+    /* Gate 1: output + post_tool (phase 4 + bit 7 require post_tool 0x20) -> norm_preserving expert 1 */
+    gates[1] = { 0.4f, 0.5f,  0.1f, 0.70f, 3.0f, 2.0f, 0.10f, 0.0f,  (1u << 4) | 0x80u,     1, 1, 0.0f };
+    /* Gate 2: all active phases (2..6) -> clamped_norm_preserving expert 2 */
+    gates[2] = { 0.5f, 0.2f,  0.3f, 0.90f, 2.0f, 1.8f, 0.05f, -0.1f, 0x7Cu,                 2, 2, 0.5f };
+    /* Gate 3: think_late only (phase 3) -> additive expert 3 */
+    gates[3] = { 0.8f, 0.1f,  0.0f, 0.50f, 1.0f, 1.0f, 0.25f, 0.1f,  (1u << 3),             3, 0, 0.0f };
+
+    std::vector<float> mu((size_t)n, 0.0f);
+    std::vector<float> gw((size_t)(K * n), 0.0f);
+    for (int k = 0; k < K; ++k) {
+        gw[(size_t)(k * n + k)]       = 0.8f;
+        gw[(size_t)(k * n + (k + 4))] = 0.6f;
+    }
+    std::vector<float> gtbl;
+    rad::cast_pack_gate_table(gates, 1, n, mu.data(), gw.data(), (int)K, &gtbl);
+
+    /* Expert directions for end-to-end hc_cast_add verification. */
+    std::vector<float> dir((size_t)(E * hc * n), 0.0f);
+    for (int e = 0; e < E; ++e)
+        for (int s = 0; s < hc; ++s)
+            dir[(size_t)((e * hc + s) * n + e)] = 0.25f * (float)(s + 1);
+    std::vector<int32_t> rmap = { -1, -1, -1 }; /* base route = stock, so steering comes purely from PID gates */
+    std::vector<int32_t> sr((size_t)S, -1);
+
+    /* Helper: generate deterministic hidden row for token step `t`. */
+    auto make_row = [&](int seed) {
+        std::vector<float> row((size_t)(hc * n), 0.0f);
+        for (int64_t s = 0; s < hc; ++s)
+            for (int64_t j = 0; j < n; ++j)
+                row[(size_t)(s * n + j)] = std::sin((float)(seed * 13 + s * 5 + j + 1) * 0.37f);
+        return row;
+    };
+
+    /* 1. Explicit M=4 verify batch with 2 rejections (rows 0..1 accepted, rows 2..3 rejected)
+     *    on card=5 across BOTH libref and libavx, compared against M=1 accepted-only greedy! */
+    const int card = 5;
+    std::vector<float> st_spec((size_t)(S * K * 2), 0.0f);
+    std::vector<float> st_step((size_t)(S * K * 2), 0.0f);
+    std::vector<float> h4((size_t)(4 * hc * n), 0.0f);
+    for (int j = 0; j < 4; ++j) {
+        auto r = make_row(100 + j);
+        std::memcpy(h4.data() + (size_t)(j * hc * n), r.data(), r.size() * sizeof(float));
+    }
+    std::vector<int32_t> on4 = {
+        (card << 8) | 3,           /* row 0: think_late (accepted) */
+        (card << 8) | 0x20 | 4,    /* row 1: output + post_tool (accepted) */
+        (card << 8) | 3,           /* row 2: REJECTED draft */
+        (card << 8) | 0x20 | 4,    /* row 3: REJECTED draft */
+    };
+    const std::vector<float> st_before = st_spec;
+    std::vector<float> sc_ref((size_t)(4 * K), 0.0f), u_ref((size_t)(4 * K), 0.0f);
+    const RadParam pg4[] = {
+        RAD_INT("M", 4), RAD_INT("n", n), RAD_INT("hc", hc),
+        RAD_INT("n_gates", K), RAD_INT("max_slots", S), RAD_STR("dtype", "f32"),
+    };
+    RadTensor tg4[6] = {
+        mk(h4.data(), RAD_F32, 4, hc * n), mk(gtbl.data(), RAD_F32, (int64_t)gtbl.size()),
+        mk(on4.data(), RAD_I32, 4), mk(st_spec.data(), RAD_F32, S * K * 2),
+        mk(sc_ref.data(), RAD_F32, 4, K), mk(u_ref.data(), RAD_F32, 4, K),
+    };
+    RadArgs ag4{ tg4, 6, pg4, 6, nullptr, 0 };
+    CHECK_OK(kg_ref->launch(&ag4, nullptr));
+    /* Hard read-only invariant: gate_state MUST NOT have been mutated by hc_token_gate_eval! */
+    CHECK_EQ(std::memcmp(st_spec.data(), st_before.data(), st_spec.size() * sizeof(float)), 0);
+
+    /* Parity check with libavx! */
+    if (kg_avx && kg_avx->launch) {
+        std::vector<float> sc_avx((size_t)(4 * K), 0.0f), u_avx((size_t)(4 * K), 0.0f);
+        RadTensor tg4_a[6] = {
+            mk(h4.data(), RAD_F32, 4, hc * n), mk(gtbl.data(), RAD_F32, (int64_t)gtbl.size()),
+            mk(on4.data(), RAD_I32, 4), mk(st_spec.data(), RAD_F32, S * K * 2),
+            mk(sc_avx.data(), RAD_F32, 4, K), mk(u_avx.data(), RAD_F32, 4, K),
+        };
+        RadArgs ag4_a{ tg4_a, 6, pg4, 6, nullptr, 0 };
+        CHECK_OK(kg_avx->launch(&ag4_a, nullptr));
+        CHECK_EQ(std::memcmp(st_spec.data(), st_before.data(), st_spec.size() * sizeof(float)), 0);
+        for (size_t i = 0; i < sc_ref.size(); ++i) {
+            if (std::isnan(sc_ref[i])) CHECK(std::isnan(sc_avx[i]));
+            else                       CHECK_NEAR(sc_avx[i], sc_ref[i], 1e-6);
+            CHECK_NEAR(u_avx[i], u_ref[i], 1e-6);
+        }
+    }
+
+    /* Commit ONLY the 2 accepted rows (rows 0..1; rows 2..3 rejected). */
+    rad::cast_pid_commit_rows(gates, (int)K, card, (int)S, sc_ref.data(), 2, st_spec.data());
+
+    /* Compare against M=1 accepted-only step-by-step execution on rows 0 and 1! */
+    std::vector<float> h_spec_steered = h4;
+    {
+        const RadParam pa4[] = {
+            RAD_INT("M", 4), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+            RAD_INT("max_slots", S), RAD_INT("post_router", 1),
+            RAD_INT("n_gates", K), RAD_STR("dtype", "f32"),
+        };
+        RadTensor ta4[8] = {
+            mk(h_spec_steered.data(), RAD_F32, 4, hc * n), mk(dir.data(), RAD_F32, E * hc * n),
+            mk(rmap.data(), RAD_I32, R * 3), mk(sr.data(), RAD_I32, S), mk(on4.data(), RAD_I32, 4),
+            RadTensor{}, mk(u_ref.data(), RAD_F32, 4, K), mk(gtbl.data(), RAD_F32, 80),
+        };
+        RadArgs aa4{ ta4, 8, pa4, 9, nullptr, 0 };
+        CHECK_OK(ka_ref->launch(&aa4, nullptr));
+    }
+    const RadParam pg1[] = {
+        RAD_INT("M", 1), RAD_INT("n", n), RAD_INT("hc", hc),
+        RAD_INT("n_gates", K), RAD_INT("max_slots", S), RAD_STR("dtype", "f32"),
+    };
+    const RadParam pa1[] = {
+        RAD_INT("M", 1), RAD_INT("n", n), RAD_INT("hc", hc),
+        RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+        RAD_INT("max_slots", S), RAD_INT("post_router", 1),
+        RAD_INT("n_gates", K), RAD_STR("dtype", "f32"),
+    };
+    for (int j = 0; j < 2; ++j) {
+        std::vector<float> h1(h4.begin() + (std::ptrdiff_t)(j * hc * n),
+                              h4.begin() + (std::ptrdiff_t)((j + 1) * hc * n));
+        int32_t on1 = on4[(size_t)j];
+        std::vector<float> sc1((size_t)K, 0.0f), u1((size_t)K, 0.0f);
+        RadTensor tg1[6] = {
+            mk(h1.data(), RAD_F32, 1, hc * n), mk(gtbl.data(), RAD_F32, (int64_t)gtbl.size()),
+            mk(&on1, RAD_I32, 1), mk(st_step.data(), RAD_F32, S * K * 2),
+            mk(sc1.data(), RAD_F32, 1, K), mk(u1.data(), RAD_F32, 1, K),
+        };
+        RadArgs ag1{ tg1, 6, pg1, 6, nullptr, 0 };
+        CHECK_OK(kg_ref->launch(&ag1, nullptr));
+        /* Bit-exact u_t match on accepted row j! */
+        for (int k = 0; k < K; ++k) CHECK_EQ(u1[(size_t)k], u_ref[(size_t)(j * K + k)]);
+        /* Bit-exact steered hidden state h' match on accepted row j! */
+        RadTensor ta1[8] = {
+            mk(h1.data(), RAD_F32, 1, hc * n), mk(dir.data(), RAD_F32, E * hc * n),
+            mk(rmap.data(), RAD_I32, R * 3), mk(sr.data(), RAD_I32, S), mk(&on1, RAD_I32, 1),
+            RadTensor{}, mk(u1.data(), RAD_F32, 1, K), mk(gtbl.data(), RAD_F32, 80),
+        };
+        RadArgs aa1{ ta1, 8, pa1, 9, nullptr, 0 };
+        CHECK_OK(ka_ref->launch(&aa1, nullptr));
+        CHECK_EQ(std::memcmp(h1.data(), h_spec_steered.data() + (size_t)(j * hc * n),
+                             h1.size() * sizeof(float)), 0);
+        rad::cast_pid_commit_rows(gates, (int)K, card, (int)S, sc1.data(), 1, st_step.data());
+    }
+    /* Bit-exact committed PID state equivalence! */
+    CHECK_EQ(std::memcmp(st_spec.data(), st_step.data(), st_spec.size() * sizeof(float)), 0);
+
+    /* 2. 200-step randomized speculative rollback stress test (n_spec in 1..6, random rejections):
+     *    speculative verify trajectory vs M=1 non-speculative on identical accepted stream! */
+    uint32_t rng = 0xC0FFEE42u;
+    auto next_u32 = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
+    std::fill(st_spec.begin(), st_spec.end(), 0.0f);
+    std::fill(st_step.begin(), st_step.end(), 0.0f);
+    int tok_id = 0;
+    for (int step = 0; step < 200; ++step) {
+        const int n_spec = 1 + (int)(next_u32() % 6);
+        const int M_step = 1 + n_spec;
+        const int acc    = (int)(next_u32() % (uint32_t)M_step); /* 0..n_spec accepted drafts -> 1+acc committed */
+        const int n_comm = 1 + acc;
+        std::vector<float> hb((size_t)(M_step * hc * n), 0.0f);
+        std::vector<int32_t> onb((size_t)M_step, 0);
+        for (int j = 0; j < M_step; ++j) {
+            auto r = make_row(j < n_comm ? (tok_id + j) : (900000 + step * 16 + j));
+            std::memcpy(hb.data() + (size_t)(j * hc * n), r.data(), r.size() * sizeof(float));
+            const int ph = 2 + (int)((tok_id + j) % 3); /* phases 2, 3, 4 */
+            const int pt = (((tok_id + j) % 5) == 0) ? 0x20 : 0;
+            onb[(size_t)j] = (card << 8) | pt | ph;
+        }
+        std::vector<float> scb((size_t)(M_step * K), 0.0f), ub((size_t)(M_step * K), 0.0f);
+        const RadParam pgb[] = {
+            RAD_INT("M", M_step), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_gates", K), RAD_INT("max_slots", S), RAD_STR("dtype", "f32"),
+        };
+        const std::vector<float> snap = st_spec;
+        RadTensor tgb[6] = {
+            mk(hb.data(), RAD_F32, M_step, hc * n), mk(gtbl.data(), RAD_F32, (int64_t)gtbl.size()),
+            mk(onb.data(), RAD_I32, M_step), mk(st_spec.data(), RAD_F32, S * K * 2),
+            mk(scb.data(), RAD_F32, M_step, K), mk(ub.data(), RAD_F32, M_step, K),
+        };
+        RadArgs agb{ tgb, 6, pgb, 6, nullptr, 0 };
+        CHECK_OK(kg_ref->launch(&agb, nullptr));
+        CHECK_EQ(std::memcmp(st_spec.data(), snap.data(), snap.size() * sizeof(float)), 0);
+        rad::cast_pid_commit_rows(gates, (int)K, card, (int)S, scb.data(), n_comm, st_spec.data());
+
+        for (int j = 0; j < n_comm; ++j) {
+            std::vector<float> sc1((size_t)K, 0.0f), u1((size_t)K, 0.0f);
+            RadTensor tg1[6] = {
+                mk(hb.data() + (size_t)(j * hc * n), RAD_F32, 1, hc * n),
+                mk(gtbl.data(), RAD_F32, (int64_t)gtbl.size()),
+                mk(&onb[(size_t)j], RAD_I32, 1), mk(st_step.data(), RAD_F32, S * K * 2),
+                mk(sc1.data(), RAD_F32, 1, K), mk(u1.data(), RAD_F32, 1, K),
+            };
+            RadArgs ag1{ tg1, 6, pg1, 6, nullptr, 0 };
+            CHECK_OK(kg_ref->launch(&ag1, nullptr));
+            for (int k = 0; k < K; ++k) CHECK_EQ(u1[(size_t)k], ub[(size_t)(j * K + k)]);
+            rad::cast_pid_commit_rows(gates, (int)K, card, (int)S, sc1.data(), 1, st_step.data());
+        }
+        CHECK_EQ(std::memcmp(st_spec.data(), st_step.data(), st_spec.size() * sizeof(float)), 0);
+        tok_id += n_comm;
+    }
+}
+
 RAD_TEST_MAIN()

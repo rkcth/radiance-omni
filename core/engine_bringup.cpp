@@ -1243,6 +1243,15 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.cast_dir_data     = std::move(cv.cast_dir_data);
             table.cast_rmap         = std::move(cv.cast_rmap);
             table.cast_salt         = cv.cast_salt;
+            table.cast_has_steer_geom     = cv.cast_has_steer_geom;
+            table.cast_expert_inject_mode = std::move(cv.cast_expert_inject_mode);
+            table.cast_target_proj        = std::move(cv.cast_target_proj);
+            table.cast_ood_rank           = cv.cast_ood_rank;
+            table.cast_ood_raw_rank       = cv.cast_ood_raw_rank;
+            table.cast_ood_max_dist       = cv.cast_ood_max_dist;
+            table.cast_post_tool_token    = cv.cast_post_tool_token;
+            table.cast_gates              = std::move(cv.cast_gates);
+            table.cast_gate_tbl           = std::move(cv.cast_gate_tbl);
             table.n_dirs            = cv.n_dirs;
             table.path              = file;
         } else {
@@ -1700,6 +1709,7 @@ int Engine::declare() {
             cfg.prefill_out_boost = cvec_.cast_prefill_out_boost;
             cfg.reroute_on_think_close = cvec_.cast_reroute_on_think_close;
             cfg.per_token_route = cvec_.cast_per_token_route;
+            cfg.post_tool_token = cvec_.cast_post_tool_token;
             cfg.sanitize();
             cast_cfg_ = cfg;
         }
@@ -1714,13 +1724,16 @@ int Engine::declare() {
             if (cvec_.has_cast()) {
                 RAD_INFO("control vectors: CAST auto-router (%d routes, %d experts, router L%d, "
                          "steered L%d..%d, think_ramp=%lld..%lld, prefill_boost=%.2f, reroute=%d, "
-                         "min_margin=%.3f, soft_margin=%.3f, top2_min_score=%.3f) + %d manual slots -- default %s",
+                         "min_margin=%.3f, soft_margin=%.3f, top2_min_score=%.3f, geom=%d, "
+                         "ood_r=%d/tau=%.3f, pid_gates=%zu) + %d manual slots -- default %s",
                          cvec_.cast_n_routes, cvec_.cast_n_experts, cvec_.cast_router_layer,
                          cvec_.cast_first, cvec_.cast_last,
                          (long long) cvec_.cast_think_ramp_start, (long long) cvec_.cast_think_ramp_end,
                          (double) cvec_.cast_prefill_out_boost, cvec_.cast_reroute_on_think_close ? 1 : 0,
                          (double) cvec_.cast_min_margin, (double) cvec_.cast_soft_margin,
-                         (double) cvec_.cast_top2_min_score,
+                         (double) cvec_.cast_top2_min_score, cvec_.cast_has_steer_geom ? 1 : 0,
+                         cvec_.cast_ood_raw_rank, (double) cvec_.cast_ood_max_dist,
+                         cvec_.cast_gates.size(),
                          cvec_slots_->size(), default_on ? "ON (auto)" : "off");
             } else {
                 RAD_INFO("control vectors: %d slots of %lld x %lld; slot '%s' %s%s -- default %s",

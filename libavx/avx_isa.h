@@ -71,6 +71,7 @@ int         avx_par_force(int threads);
     /* ---- elementwise and norms */                                                              \
     X(rmsnorm)              X(rmsnorm_p)            X(rmsnorm_add)          X(hc_enter)           \
     X(hc_read)              X(hc_write)             X(hc_project)           X(mtp_enter)          \
+    X(hc_cast_route)        X(hc_cast_add)          X(hc_token_gate_eval)                         \
     X(layernorm)            X(mhc_pre)              X(mhc_post)             X(mhc_contract)       \
     X(kda_update)           X(mhc_pre_partial)      X(mhc_pre_finish)       X(mhc_head)           \
     X(multimax)             X(router_ernie_topk)                                                  \

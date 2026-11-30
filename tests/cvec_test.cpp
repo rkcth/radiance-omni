@@ -1159,4 +1159,158 @@ TEST(per_stream_hc_vectors_load_fold_and_coexist_with_broadcast_slots) {
     }
 }
 
+TEST(cast_v3_plus_geom_ood_and_pid_loader_and_commit) {
+    /* Verify CAST v3+ GGUF+JSON loading for all 3 upgrades with ZERO ABI break:
+     *   1. Per-expert steering geometry (`additive` | `norm_preserving` | `clamped_norm_preserving`)
+     *      + scalar/per-expert/per-layer-per-stream `target_proj.<l>` packed in `cast_rmap` tail.
+     *   2. Rank-R `router.ood_basis` + `ood_max_dist` packed into `cast_router_data` + `cast_flags[29..31]`.
+     *   3. Commit-only Leaky-PID multi-gate (`gate.w`, `gate.b`, `gate.dir.<l>`, `token_gates` K<=4)
+     *      + exact `cast_pid_commit_rows` dynamics and speculative rollback equivalence. */
+    const int64_t D = 8, L = 4, hc = 4, R = 2, E = 3, K = 2, ood_r = 3;
+
+    GgufWriter w;
+    w.strs.push_back({ "general.architecture", "controlvector" });
+    w.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    w.tensors.push_back({ "router.mu", std::vector<float>((size_t) D, 0.0f), 0 });
+    w.tensors.push_back({ "router.w",  std::vector<float>((size_t) (R * D), 0.25f), R });
+
+    /* Orthonormal OOD basis [D, 3] (axes 0, 1, 2); loader pads to bucket rank 4 (code 1). */
+    std::vector<float> ood_basis((size_t) (ood_r * D), 0.0f);
+    for (int k = 0; k < ood_r; ++k) ood_basis[(size_t) (k * D + k)] = 1.0f;
+    w.tensors.push_back({ "router.ood_basis", ood_basis, ood_r });
+
+    /* Gate weights [D, K] and biases [K]. */
+    std::vector<float> gw((size_t) (K * D), 0.0f);
+    gw[(size_t) (0 * D + 0)] = 1.0f;
+    gw[(size_t) (1 * D + 1)] = 1.0f;
+    w.tensors.push_back({ "gate.w", gw, K });
+    w.tensors.push_back({ "gate.b", std::vector<float>{ 0.1f, -0.2f }, 0 });
+
+    for (int l = 1; l < L; ++l) {
+        std::vector<float> d((size_t) (E * hc * D), 0.0f);
+        for (int e = 0; e < E; ++e)
+            for (int s = 0; s < hc; ++s)
+                d[(size_t) ((e * hc + s) * D + (e % D))] = 0.5f * (float) (s + 1);
+        w.tensors.push_back({ "direction." + std::to_string(l), std::move(d), E });
+
+        /* Per-layer x per-stream target_proj [hc, E] for layer 2. */
+        if (l == 2) {
+            std::vector<float> tp((size_t) (E * hc), 0.0f);
+            for (int e = 0; e < E; ++e)
+                for (int s = 0; s < hc; ++s)
+                    tp[(size_t) (e * hc + s)] = 1.0f + 0.25f * (float) s + 0.1f * (float) e;
+            w.tensors.push_back({ "target_proj.2", std::move(tp), E });
+        }
+
+        /* Dedicated gate directions [hc * D, K] (auto-appended as virtual experts E..E+K-1). */
+        std::vector<float> gd((size_t) (K * hc * D), 0.0f);
+        for (int k = 0; k < K; ++k)
+            for (int s = 0; s < hc; ++s)
+                gd[(size_t) ((k * hc + s) * D + (4 + k))] = 0.25f;
+        w.tensors.push_back({ "gate.dir." + std::to_string(l), std::move(gd), K });
+    }
+
+    const char* kV3Json = R"({
+        "mode": "cast", "scale": 2.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 1, "n_routes": 2, "n_experts": 3,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 1, 2], [2, 1, 0]],
+            "route_names": ["r0", "r1"],
+            "expert_names": ["e_add", "e_np", "e_clamp"],
+            "soft_margin": 0.45, "top2_min_score": 0.35,
+            "expert_inject_mode": ["additive", "norm_preserving", "clamped_norm_preserving"],
+            "target_proj": [0.0, 0.0, 0.75],
+            "ood_max_dist": 0.42,
+            "post_tool_token": 151658,
+            "token_gates": [
+                { "kp": 0.5, "ki": 0.25, "kd": 0.1, "gamma": 0.8, "i_max": 2.0, "u_max": 1.5,
+                  "threshold": 0.2, "phase_mask": 12, "expert_idx": "e_np", "inject_mode": "norm_preserving" },
+                { "kp": 0.3, "ki": 0.4, "kd": 0.2, "gamma": 0.5, "i_max": 3.0, "u_max": 2.0,
+                  "threshold": 0.1, "phase_mask": 144, "inject_mode": "clamped_norm_preserving", "target_proj": 0.9 }
+            ]
+        }
+    })";
+
+    const Loaded res = load(w, D, L, "cast-v3-plus.gguf", kV3Json, hc);
+    REQUIRE_OK(res.rc);
+    CHECK(res.cv.has_cast());
+    CHECK(res.cv.cast_has_steer_geom);
+    CHECK(res.cv.has_cast_ood());
+    CHECK(res.cv.has_cast_gates());
+    CHECK_EQ(res.cv.cast_n_experts, E + K); /* E base + K appended gate.dir experts */
+    CHECK_EQ(res.cv.cast_ood_raw_rank, ood_r);
+    CHECK_EQ(res.cv.cast_ood_rank, 4);      /* padded bucket for R=3 */
+    CHECK_NEAR(res.cv.cast_ood_max_dist, 0.42f, 1e-6);
+    CHECK_EQ(res.cv.cast_post_tool_token, 151658);
+
+    /* Check per-expert inject_mode + per-layer-per-stream target_proj overrides. */
+    CHECK_EQ(res.cv.cast_expert_inject_mode[0], rad::kCastInjectAdditive);
+    CHECK_EQ(res.cv.cast_expert_inject_mode[1], rad::kCastInjectNormPreserving);
+    CHECK_EQ(res.cv.cast_expert_inject_mode[2], rad::kCastInjectClampedNormPreserving);
+    /* Layer 1 keeps JSON target_proj=0.75 for expert 2 across all 4 streams; layer 2 uses tensor override. */
+    const int64_t Et = E + K;
+    CHECK_NEAR(res.cv.cast_target_proj[(size_t) ((1 * Et + 2) * hc + 3)], 0.75f, 1e-6);
+    CHECK_NEAR(res.cv.cast_target_proj[(size_t) ((2 * Et + 2) * hc + 0)], 1.20f, 1e-6);
+    CHECK_NEAR(res.cv.cast_target_proj[(size_t) ((2 * Et + 2) * hc + 3)], 1.95f, 1e-6);
+
+    /* Check OOD tail layout inside cast_router_data: [mu, W, bias, compat, tau_ood, U_ood_pad(4*D)]. */
+    const size_t base_rtbl = (size_t) ((1 + R) * D + 2 * R);
+    CHECK_EQ(res.cv.cast_router_data.size(), base_rtbl + 1 + (size_t) (4 * D));
+    CHECK_NEAR(res.cv.cast_router_data[base_rtbl], 0.42f, 1e-6);
+    CHECK_NEAR(res.cv.cast_router_data[base_rtbl + 1 + 2 * D + 2], 1.0f, 1e-6);
+    /* Zero-padded row 3 must be all zeros. */
+    for (int64_t j = 0; j < D; ++j)
+        CHECK_NEAR(res.cv.cast_router_data[base_rtbl + 1 + 3 * D + (size_t) j], 0.0f, 1e-6);
+
+    /* Check gate configs (gate 0 mapped by name "e_np" -> 1; gate 1 auto-mapped to virtual expert E+1 = 4). */
+    CHECK_EQ((int) res.cv.cast_gates.size(), K);
+    CHECK_EQ(res.cv.cast_gates[0].expert_idx, 1);
+    CHECK_NEAR(res.cv.cast_gates[0].bias, 0.1f, 1e-6);
+    CHECK_EQ(res.cv.cast_gates[1].expert_idx, E + 1);
+    CHECK_NEAR(res.cv.cast_gates[1].bias, -0.2f, 1e-6);
+    CHECK_EQ(res.cv.cast_gates[1].inject_mode, rad::kCastInjectClampedNormPreserving);
+    CHECK_NEAR(res.cv.cast_gates[1].target_proj, 0.9f, 1e-6);
+
+    /* Zero ABI break: cast_flags packs all v3+ bits without colliding with existing fields. */
+    rad::CastDevice dev{};
+    float dummy = 0.0f;
+    dev.base = &dummy;
+    const RadControlVector view = rad::control_vector_view(res.cv, &dummy, &dev);
+    CHECK_EQ(view.cast_flags & 1u, 1u);
+    CHECK_EQ((view.cast_flags >> 1) & 0xFFFu, 350u);
+    CHECK_EQ((view.cast_flags >> 13) & 1u, 1u);
+    CHECK_EQ((view.cast_flags >> 15) & 1u, 1u);
+    CHECK_EQ((view.cast_flags >> 16) & 0xFFFu, 450u);
+    CHECK_EQ((view.cast_flags >> 28) & 1u, 1u);
+    CHECK_EQ((view.cast_flags >> 29) & 7u, 1u);  /* bucket code 1 -> rank 4 */
+
+    /* Commit-only Leaky-PID host recurrence exactness & speculative rejection invariance:
+     * committing first 2 rows of a 4-row verify batch (2 rejections) MUST equal committing
+     * those 2 rows one at a time, and must never touch rejected rows 2..3! */
+    const int stride = rad::kCastMaxTokenGates;
+    std::vector<float> st_spec((size_t) (8 * stride * 2), 0.0f);
+    std::vector<float> st_step((size_t) (8 * stride * 2), 0.0f);
+    /* 4 candidate rows (2 accepted, 2 rejected with extreme scores that would corrupt state if leaked). */
+    const float qnan = std::nanf("");
+    const float batch_scores[4 * 4] = {
+        0.7f,  0.5f, qnan, qnan,   /* row 0 (accepted) */
+        0.4f,  qnan, qnan, qnan,   /* row 1 (accepted; gate 1 ineligible -> NaN) */
+        9.9f,  9.9f, qnan, qnan,   /* row 2 (REJECTED) */
+        9.9f,  9.9f, qnan, qnan,   /* row 3 (REJECTED) */
+    };
+    rad::cast_pid_commit_rows(res.cv.cast_gates, stride, 3, 8, batch_scores, 2, st_spec.data());
+    rad::cast_pid_commit_rows(res.cv.cast_gates, stride, 3, 8, batch_scores + 0 * stride, 1, st_step.data());
+    rad::cast_pid_commit_rows(res.cv.cast_gates, stride, 3, 8, batch_scores + 1 * stride, 1, st_step.data());
+    CHECK_EQ(std::memcmp(st_spec.data(), st_step.data(), st_spec.size() * sizeof(float)), 0);
+    /* Verify exact numerical values for gate 0 (gamma=0.8, threshold=0.2, i_max=2.0):
+     *   row 0: e0 = 0.7 - 0.2 = 0.5; I1 = 0.5
+     *   row 1: e1 = 0.4 - 0.2 = 0.2; I2 = 0.8 * 0.5 + 0.2 = 0.6; e_prev = 0.2 */
+    CHECK_NEAR(st_spec[(size_t) ((3 * stride + 0) * 2 + 0)], 0.6f, 1e-6);
+    CHECK_NEAR(st_spec[(size_t) ((3 * stride + 0) * 2 + 1)], 0.2f, 1e-6);
+    /* Gate 1 (gamma=0.5, threshold=0.1): row 0 e0 = 0.4 -> I1 = 0.4; row 1 NaN -> unchanged! */
+    CHECK_NEAR(st_spec[(size_t) ((3 * stride + 1) * 2 + 0)], 0.4f, 1e-6);
+    CHECK_NEAR(st_spec[(size_t) ((3 * stride + 1) * 2 + 1)], 0.4f, 1e-6);
+}
+
 RAD_TEST_MAIN()
