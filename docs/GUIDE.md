@@ -141,7 +141,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `override-chat-template` | container | Path to a custom `.jinja` chat template |
 | `chat-template-kwargs` | `{}` | Default template kwargs (e.g. `{"enable_thinking": false}`) |
 | `lora` / `max-loras` / `max-lora-rank` | off | Runtime PEFT LoRA adapter slots ([`docs/LORA-ROTATED.md`](LORA-ROTATED.md)) |
-| `control-vector` | off | Additive steering vector file(s); up to 2 stacked slots |
+| `control-vector` | off | Steering vector file(s) (`project`, `add`, or `cast` auto-router); up to 3 stacked manual slots |
 | `weight-sidecar` | none | Sidecar `.rad` overriding selected weights (`rad-sidecar`) |
 | `expert-profile` / `expert-pin-top` | none | Pin hottest decode experts resident in VRAM |
 | `expert-split` | even | Uneven per-rank expert counts for asymmetric PCIe links |
@@ -158,7 +158,13 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 - **Prefill Chunking:** `max-num-batched-tokens` caps tokens per step. Larger chunks (`2048`–`4096`) amortize host-tiered expert transfers during prefill; smaller chunks reduce inter-token latency for concurrent decode streams.
 - **Speculative Decoding:** Containers with bundled DFlash2, MTP, DSpark or LiliCorr drafters activate automatically (`num-speculative-tokens: auto`). Set `num-speculative-tokens: 0` to disable, or `draft-window: adaptive` for workloads with variable acceptance rates.
 - **Multi-Card TP:** `tp: 2`, `3`, `4` and `8` are supported (see [`docs/TP3.md`](TP3.md) for arbitrary world sizes). `tp-wire: wht6` reduces all-reduce traffic on PCIe links.
-- **Runtime LoRAs & Control Vectors:** Load LoRAs via `lora:` in YAML or `POST /v1/load_lora_adapter`, then address them as `"model": "<base>:<adapter>"`. On rotated W8A8 trunks, see [`docs/LORA-ROTATED.md`](LORA-ROTATED.md). Control vectors support live updates via `/admin/control-vectors`.
+- **Runtime LoRAs & Control Vectors:** Load LoRAs via `lora:` in YAML or `POST /v1/load_lora_adapter`, then address them as `"model": "<base>:<adapter>"`. On rotated W8A8 trunks, see [`docs/LORA-ROTATED.md`](LORA-ROTATED.md). Control vectors support live updates via `/admin/control-vectors`, up to 3 ordered manual slots per request (`"control_vector": ["slot1", "slot2", "slot3"]`), and native GPU **CAST v2 auto-routing** (`mode: "cast"`).
+  - *Per-request selection with CAST:* When a CAST package is loaded, omitting `control_vector` (with `control-vector: on`), `true`, `"auto"`, or `"default"` activates CAST; `false` runs pure stock; naming manual slots runs only those slots; and `["refusal", "auto"]` composes manual slot(s) with CAST in the same pass.
+  - *CAST v2 package format (`<stem>.gguf` + `<stem>.json`, up to 32 MiB):* GGUF tensors `router.mu [n_embd]`, `router.w [n_embd, n_routes]`, and per-layer pre-scaled `direction.<l> [n_embd, n_experts]`. JSON `"mode": "cast"` with a `"cast"` object:
+    - Core routing: `router_layer`, `n_routes` (`1..16`), `n_experts` (`1..16`), `router_bias`, `route_map` (`[think_early, think_late, output]` expert indices per route, `-1` = stock), `route_names`, `expert_names`, `min_margin`.
+    - Phase & timing: `think_after` (early→late split), `think_ramp_start` / `think_ramp_end` (delayed linear steering ramp over reasoning tokens), `prefill_out_boost` (scale multiplier for Thinking-OFF decode token 0 on post-router layers), `reroute_on_think_close` (re-latch route when `</think>` closes before answer generation).
+    - Continuous / dynamic routing: `soft_margin` (linear confidence scaling `clamp((score - min_margin) / soft_margin, 0, 1)`), `per_token_route` (unthrottled race-free per-token routing on every decode step), `top2_min_score` + `top2_compat` (optional dynamic top-2 route blending gated by a precomputed pairwise compatibility bitmask of route indices or names).
+  - *Published packages:* Verified CAST packages and specialist vectors (Apache-2.0) are published at [rkcth/Radiance-Control-Vectors](https://huggingface.co/rkcth/Radiance-Control-Vectors).
 
 ---
 

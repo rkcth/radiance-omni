@@ -9504,7 +9504,7 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
 
 { "hc_cast_route_bf16", "hc_cast_route", "norm",
   "CAST sequence-latched ridge router on last prefill token",
-  "any M, any n, hc 1..8, n_routes 1..8",
+  "any M, any n, hc 1..8, n_routes 1..16",
   "bf16 stream, f32 rtbl, i32 on, i32 seq_route",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cHcCastRoute), NOTUNE,
@@ -9513,7 +9513,7 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
 
 { "hc_cast_add_bf16", "hc_cast_add", "norm",
   "CAST sequence-latched phase-gated additive expert steering",
-  "any M, any n, hc 1..8, n_routes 1..8, n_experts 1..16",
+  "any M, any n, hc 1..8, n_routes 1..16, n_experts 1..16",
   "bf16 stream, f32 dir, i32 rmap, i32 seq_route, i32 on",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cHcCastAdd), NOTUNE,

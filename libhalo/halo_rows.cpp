@@ -9248,7 +9248,7 @@ HALO_WIN_TREE_PAIR(512, 4) HALO_WIN_TREE_PAIR(512, 8)
 
 { "hc_cast_route_bf16", "hc_cast_route", "norm",
   "CAST sequence-latched ridge router on last prefill token",
-  "any M, any n, hc 1..8, 1..8 routes",
+  "any M, any n, hc 1..8, 1..16 routes",
   "bf16 stream, f32 router table, i32 phase/slot mask, i32 seq_route out",
   RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
   ROW(cHcCastRoute), NOTUNE,
@@ -9257,7 +9257,7 @@ HALO_WIN_TREE_PAIR(512, 4) HALO_WIN_TREE_PAIR(512, 8)
 
 { "hc_cast_add_bf16", "hc_cast_add", "norm",
   "CAST sequence-latched phase-gated additive expert steering over hc streams",
-  "any M, any n, hc 1..8, 1..8 routes, 1..16 experts",
+  "any M, any n, hc 1..8, 1..16 routes, 1..16 experts",
   "bf16 stream, f32 pre-scaled expert directions, i32 route_map, i32 seq_route, i32 mask",
   RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
   ROW(cHcCastAdd), NOTUNE,
