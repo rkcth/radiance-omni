@@ -426,9 +426,9 @@ inline void HyperConn::read(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) con
 struct HcProject {
     rad_op       op = 0;          /* 0: this layer is not steered (or there is no vector) */
     const float* dir = nullptr;    /* this layer's row of the device direction table */
-    rad_buf      on = 0;           /* [2, max_tok] int32: pass 1 + optional pass 2 per-row switches */
+    rad_buf      on = 0;           /* [3, max_tok] int32: up to 3 stacked passes' per-row switches */
     rad_buf      h = 0;            /* the model's wide stream */
-    int64_t      n = 0, hc = 0, max_tok = 0;
+    int64_t      n = 0, hc = 0, max_tok = 0, dir_w = 0;
 
     bool steered() const { return op != 0; }
 
@@ -474,7 +474,9 @@ struct HcProject {
         max_tok = g.max_tok;
         on      = mask;
         h       = stream;
-        dir     = cv->dir + (size_t) layer * (size_t) n;
+        const bool per_stream = (hc_streams > 1) && ((cv->cast_flags & (1u << 14)) != 0);
+        dir_w   = per_stream ? (hc * n) : n;
+        dir     = cv->dir + (size_t) layer * (size_t) dir_w;
 
         op = rw(b, RAD_OP(b, "hc_project",
                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n), RAD_INT("hc", hc),
@@ -499,19 +501,19 @@ struct HcProject {
         if (batch->control_vector & 1) {
             RAD_ISSUE_N(c_, op, rows,
                         brow_slice(h, r0, rows, hc * n),
-                        praw(dir, RAD_F32, n),
+                        praw(dir, RAD_F32, dir_w),
                         praw(mask + r0, RAD_I32, rows));
         }
         if (batch->control_vector & 2) {
             RAD_ISSUE_N(c_, op, rows,
                         brow_slice(h, r0, rows, hc * n),
-                        praw(dir, RAD_F32, n),
+                        praw(dir, RAD_F32, dir_w),
                         praw(mask + max_tok + r0, RAD_I32, rows));
         }
         if (batch->control_vector & 4) {
             RAD_ISSUE_N(c_, op, rows,
                         brow_slice(h, r0, rows, hc * n),
-                        praw(dir, RAD_F32, n),
+                        praw(dir, RAD_F32, dir_w),
                         praw(mask + 2 * max_tok + r0, RAD_I32, rows));
         }
     }
@@ -557,7 +559,7 @@ struct HcCastRoute {
         h          = stream;
 
         const double soft_margin    = (double) (cv->cast_flags >> 16) * 0.001;
-        const double top2_min_score = (double) ((cv->cast_flags >> 1) & 0x7FFFu) * 0.001;
+        const double top2_min_score = (double) ((cv->cast_flags >> 1) & 0x1FFFu) * 0.001;
         op = rw(b, RAD_OP(b, "hc_cast_route",
                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n), RAD_INT("hc", hc),
                               RAD_INT("n_routes", n_routes), RAD_INT("max_slots", max_slots),
@@ -601,7 +603,7 @@ struct HcCastAdd {
     const int32_t* seq_route = nullptr;
     rad_buf        on = 0;
     rad_buf        h = 0;
-    int64_t        n = 0, hc = 0, n_routes = 0, n_experts = 0, max_slots = 0;
+    int64_t        n = 0, hc = 0, n_routes = 0, n_experts = 0, max_slots = 0, dir_w = 0;
 
     int declare(RadBuilder* b, const char* name, const Geom& g, int64_t layer,
                 const RadControlVector* cv, rad_buf mask, rad_buf stream, int64_t hc_streams) {
@@ -613,7 +615,9 @@ struct HcCastAdd {
         n_routes  = cv->cast_n_routes;
         n_experts = cv->cast_n_experts;
         max_slots = cv->cast_max_slots;
-        dir       = cv->cast_dir + (size_t) layer * (size_t) (n_experts * n);
+        const bool per_stream = (hc_streams > 1) && ((cv->cast_flags & (1u << 15)) != 0);
+        dir_w     = per_stream ? (hc * n) : n;
+        dir       = cv->cast_dir + (size_t) layer * (size_t) (n_experts * dir_w);
         rmap      = cv->cast_rmap;
         seq_route = cv->cast_seq_route;
         on        = mask;
@@ -643,7 +647,7 @@ struct HcCastAdd {
             : praw(seq_route, RAD_I32, 0);
         RAD_ISSUE_N(c_, op, rows,
                     brow_slice(h, r0, rows, hc * n),
-                    praw(dir, RAD_F32, n_experts * n),
+                    praw(dir, RAD_F32, n_experts * dir_w),
                     praw(rmap, RAD_I32, n_routes * 3),
                     praw(seq_route, RAD_I32, max_slots),
                     praw(mask + r0, RAD_I32, rows),

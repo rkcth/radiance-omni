@@ -453,19 +453,21 @@ void hc_write_kernel(const unsigned short* __restrict__ y, const unsigned short*
  * own slot's block of the table, and projection and additive rows may share one launch. */
 __global__ __launch_bounds__(kThreads)
 void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
-                       const int32_t* __restrict__ on, long rows, long n, long hrow, float scale) {
+                       const int32_t* __restrict__ on, long rows, long n, long hrow,
+                       long vstride, float scale) {
     const long r = blockIdx.y;
     if (r >= rows) return;
     const int32_t sw = on[r];
     if (sw == 0) return;                   /* a row's switch: the whole workgroup takes it */
-    unsigned short* hp = h + r * hrow + (long)blockIdx.x * n;
+    const long s = (long)blockIdx.x;
+    unsigned short* hp = h + r * hrow + s * n;
     if (sw < 0) {
-        const float* __restrict__ d = v + (-(long)sw - 1);
+        const float* __restrict__ d = v + (-(long)sw - 1) + s * vstride;
         for (long i = threadIdx.x; i < n; i += kThreads)
             hp[i] = f2bf(bf2f(hp[i]) + scale * d[i]);
         return;
     }
-    const float* __restrict__ d = v + ((long)sw - 1); /* this row's direction */
+    const float* __restrict__ d = v + ((long)sw - 1) + s * vstride; /* this row's direction */
 
     float acc = 0.0f;
     for (long i = threadIdx.x; i < n; i += kThreads) acc += bf2f(hp[i]) * d[i];
@@ -633,6 +635,7 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
                         const int32_t* __restrict__ tok_route,
                         const int32_t* __restrict__ on,
                         long rows, long n, int hc, long hrow,
+                        long dir_e_stride, long dir_s_stride,
                         int n_routes, int n_experts, int max_slots, int tok_cap, int post_router) {
     const long r = blockIdx.y;
     if (r >= rows) return;
@@ -683,16 +686,16 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
     const long s = (long)blockIdx.x;
     unsigned short* __restrict__ hp = h + r * hrow + s * n;
     if (e1 >= 0 && e2 >= 0) {
-        const float* __restrict__ d1 = dir + (long)e1 * n;
-        const float* __restrict__ d2 = dir + (long)e2 * n;
+        const float* __restrict__ d1 = dir + (long)e1 * dir_e_stride + s * dir_s_stride;
+        const float* __restrict__ d2 = dir + (long)e2 * dir_e_stride + s * dir_s_stride;
         for (long i = threadIdx.x; i < n; i += kThreads)
             hp[i] = f2bf(bf2f(hp[i]) + eff_s1 * d1[i] + eff_s2 * d2[i]);
     } else if (e1 >= 0) {
-        const float* __restrict__ d1 = dir + (long)e1 * n;
+        const float* __restrict__ d1 = dir + (long)e1 * dir_e_stride + s * dir_s_stride;
         for (long i = threadIdx.x; i < n; i += kThreads)
             hp[i] = f2bf(bf2f(hp[i]) + eff_s1 * d1[i]);
     } else {
-        const float* __restrict__ d2 = dir + (long)e2 * n;
+        const float* __restrict__ d2 = dir + (long)e2 * dir_e_stride + s * dir_s_stride;
         for (long i = threadIdx.x; i < n; i += kThreads)
             hp[i] = f2bf(bf2f(hp[i]) + eff_s2 * d2[i]);
     }
@@ -5776,12 +5779,14 @@ extern "C" int r4d_rad_hc_project(const RadArgs* a, RadStream stream) {
     const int rc = hc_common(a, h, &rows, &n, &hc, &hrow, 1);
     if (rc != RAD_OK) return rc;
     long long vrows = 0, onrows = 0;
-    if (r4d_rows_pitch(v, n, &vrows) < 0 || vrows != 1) return R4D_NO(RAD_E_STRIDE);
+    if (r4d_rows_pitch(v, n, &vrows) < 0 || (vrows != 1 && !(hc > 1 && vrows == hc)))
+        return R4D_NO(RAD_E_STRIDE);
     if (r4d_rows_pitch(on, 1, &onrows) < 0 || onrows < rows) return R4D_NO(RAD_E_STRIDE);
+    const long vstride = (hc > 1 && vrows == hc) ? (long)n : 0L;
 
     return R4D_EMIT(stream, hc_project_kernel, dim3((unsigned)hc, (unsigned)rows), dim3(kThreads),
                     0, (unsigned short*)h->data, (const float*)v->data,
-                    (const int32_t*)on->data, (long)rows, (long)n, (long)hrow,
+                    (const int32_t*)on->data, (long)rows, (long)n, (long)hrow, vstride,
                     (float)r4d_getf(a, "scale", 1.0));
 }
 
@@ -5851,11 +5856,16 @@ extern "C" int r4d_rad_hc_cast_add(const RadArgs* a, RadStream stream) {
         tok_ptr = (const int32_t*)seq->data + 256;
         tok_cap = (int)(max_slots - 256);
     }
+    const long long dir_nel = rad_tensor_numel(dir);
+    const bool per_stream = (hc > 1 && dir_nel == n_experts * hc * n);
+    if (!per_stream && dir_nel < n_experts * n) return R4D_NO(RAD_E_SHAPE);
+    const long dir_e_stride = per_stream ? (long)(hc * n) : (long)n;
+    const long dir_s_stride = per_stream ? (long)n : 0L;
     return R4D_EMIT(stream, hc_cast_add_kernel, dim3((unsigned)hc, (unsigned)rows), dim3(kThreads),
                     0, (unsigned short*)h->data, (const float*)dir->data,
                     (const int32_t*)rmap->data, (const int32_t*)seq->data, tok_ptr,
                     (const int32_t*)on->data,
-                    (long)rows, (long)n, (int)hc, (long)hrow,
+                    (long)rows, (long)n, (int)hc, (long)hrow, dir_e_stride, dir_s_stride,
                     (int)n_routes, (int)n_experts, (int)max_slots, tok_cap, (int)post_router);
 }
 

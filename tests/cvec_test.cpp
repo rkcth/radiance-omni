@@ -32,7 +32,7 @@ namespace {
 /* A minimal GGUF writer, just enough for a control vector: the header, a string/int KV table, one
  * F32 one-dimensional tensor per direction, and the data blob at the file's alignment. */
 struct GgufWriter {
-    struct T { std::string name; std::vector<float> data; };
+    struct T { std::string name; std::vector<float> data; int64_t ne1 = 0; };
     std::vector<std::pair<std::string, std::string>> strs;
     std::vector<std::pair<std::string, int32_t>> ints;
     std::vector<T> tensors;
@@ -72,8 +72,14 @@ struct GgufWriter {
         std::string dir;
         for (const T& t : tensors) {
             str(dir, t.name);
-            u32(dir, 1);                        /* n_dims */
-            u64(dir, (uint64_t) t.data.size()); /* ne[0] */
+            if (t.ne1 > 0) {
+                u32(dir, 2);                                       /* n_dims */
+                u64(dir, (uint64_t) (t.data.size() / (size_t) t.ne1)); /* ne[0] */
+                u64(dir, (uint64_t) t.ne1);                        /* ne[1] */
+            } else {
+                u32(dir, 1);                        /* n_dims */
+                u64(dir, (uint64_t) t.data.size()); /* ne[0] */
+            }
             u32(dir, 0);                        /* ggml type 0 = F32 */
             const uint64_t padded = t.data.size() * 4;
             u64(dir, off);
@@ -120,7 +126,7 @@ struct Loaded {
 /* A vector file, optionally with the package's JSON beside it (which is where the operation's
  * parameters live: there is no flag for them). */
 Loaded load(const GgufWriter& w, int64_t n_embd, int64_t model_layers, const std::string& leaf,
-            const std::string& json = std::string()) {
+            const std::string& json = std::string(), int64_t n_hc = 1) {
     const std::string path = radtest::tmp_path(leaf);
     w.write(path);
     if (!json.empty()) {
@@ -129,7 +135,8 @@ Loaded load(const GgufWriter& w, int64_t n_embd, int64_t model_layers, const std
         f << json;
     }
     Loaded out;
-    out.rc = rad::control_vector_load(path, "qwen4exp", n_embd, model_layers, &out.cv, &out.err);
+    out.rc = rad::control_vector_load(path, "qwen4exp", n_embd, model_layers, &out.cv, &out.err,
+                                      {}, n_hc);
     return out;
 }
 
@@ -968,6 +975,188 @@ TEST(combine_salt_is_nonzero_distinct_and_order_sensitive) {
     CHECK(ab != ba);
     CHECK(aa != a && aa != ab);
     CHECK_EQ(ab, rad::control_vector_combine_salt(a, b));
+}
+
+TEST(per_stream_hc_vectors_load_fold_and_coexist_with_broadcast_slots) {
+    /* Verify native per-stream [hc * D] GGUFs for hc=4 and hc=8 (with stream 2 zeroed to simulate
+     * an orthogonal stream), backward-compatible [D] broadcast GGUFs, mixed-slot CvecSlots, and
+     * per-stream CAST [hc * D, E] packages (zero ABI break via cast_flags bits 14..15). */
+    const int64_t D = 8, L = 4;
+
+    for (const int64_t hc : { (int64_t) 4, (int64_t) 8 }) {
+        GgufWriter w_ps;
+        w_ps.strs.push_back({ "general.architecture", "controlvector" });
+        w_ps.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+        w_ps.ints.push_back({ "controlvector.layer_count", (int32_t) (L - 1) });
+        for (int l = 1; l < L; ++l) {
+            std::vector<float> d((size_t) (hc * D), 0.0f);
+            for (int64_t s = 0; s < hc; ++s) {
+                if (s == 2) continue;  /* stream 2 intentionally zero (orthogonal stream untouched) */
+                /* Distinct axis per stream: stream s has magnitude (1.0 if s!=1 else 0.5). */
+                d[(size_t) (s * D + (s % D))] = (s == 1) ? 0.5f : 1.0f;
+            }
+            w_ps.tensors.push_back({ "direction." + std::to_string(l), std::move(d), 0 });
+        }
+
+        /* Refused when model has hc=1. */
+        const Loaded bad_hc1 = load(w_ps, D, L, "ps-bad-hc1-" + std::to_string(hc) + ".gguf",
+                                    R"({"mode":"add","layer_range":[1,3],"scale":2.0})", 1);
+        CHECK_EQ(bad_hc1.rc, (int) RAD_E_INVAL);
+
+        /* Add mode loads cleanly at hc, preserves exact per-stream amplitudes & zero stream 2. */
+        const Loaded ps_add = load(w_ps, D, L, "ps-add-" + std::to_string(hc) + ".gguf",
+                                   R"({"mode":"add","layer_range":[1,3],"scale":2.0})", hc);
+        CHECK_OK(ps_add.rc);
+        CHECK_EQ(ps_add.cv.dir_streams, hc);
+        CHECK_EQ(ps_add.cv.dir_width(), hc * D);
+        CHECK_NEAR(ps_add.cv.scales[1], 2.0f, 1e-6);
+        /* Effective additive delta = scales[l] * dir[l, s, i] == scale * raw[s, i]. */
+        CHECK_NEAR(ps_add.cv.scales[1] * ps_add.cv.dir[(size_t) (1 * hc * D + 0 * D + 0)], 2.0f, 1e-6);
+        CHECK_NEAR(ps_add.cv.scales[1] * ps_add.cv.dir[(size_t) (1 * hc * D + 1 * D + 1)], 1.0f, 1e-6);
+        for (int64_t i = 0; i < D; ++i)
+            CHECK_NEAR(ps_add.cv.dir[(size_t) (1 * hc * D + 2 * D + i)], 0.0f, 1e-6);
+        CHECK_NEAR(ps_add.cv.scales[1] * ps_add.cv.dir[(size_t) (1 * hc * D + 3 * D + 3)], 2.0f, 1e-6);
+
+        /* Project mode normalizes per-stream so scale * (h_s . d_s) * d_s = scale * norm_s * (h_s . u_s) * u_s. */
+        const Loaded ps_proj = load(w_ps, D, L, "ps-proj-" + std::to_string(hc) + ".gguf",
+                                    R"({"mode":"project","layer_range":[1,3],"scale":1.5})", hc);
+        CHECK_OK(ps_proj.rc);
+        CHECK_EQ(ps_proj.cv.dir_streams, hc);
+        /* Stream 0 (norm 1.0) => d_0^2 * scale_l == 1.5; stream 1 (norm 0.5) => d_1^2 * scale_l == 0.75; stream 2 == 0. */
+        const float d0 = ps_proj.cv.dir[(size_t) (1 * hc * D + 0 * D + 0)];
+        const float d1 = ps_proj.cv.dir[(size_t) (1 * hc * D + 1 * D + 1)];
+        const float d2 = ps_proj.cv.dir[(size_t) (1 * hc * D + 2 * D + 2)];
+        CHECK_NEAR(ps_proj.cv.scales[1] * d0 * d0, 1.5f, 1e-5);
+        CHECK_NEAR(ps_proj.cv.scales[1] * d1 * d1, 0.75f, 1e-5);
+        CHECK_NEAR(d2, 0.0f, 1e-6);
+
+        /* RadControlVector view sets bit 14 (dir_per_stream) while keeping bit 0 (CAST) clear. */
+        float dummy = 0.0f;
+        const RadControlVector view = rad::control_vector_view(ps_add.cv, &dummy, nullptr);
+        CHECK_EQ(view.cast_flags & 1u, 0u);
+        CHECK_EQ((view.cast_flags >> 14) & 1u, 1u);
+        CHECK_EQ((view.cast_flags >> 15) & 1u, 0u);
+    }
+
+    /* Mixed widths in the same GGUF are refused cleanly. */
+    {
+        GgufWriter w_mix;
+        w_mix.strs.push_back({ "general.architecture", "controlvector" });
+        w_mix.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+        w_mix.tensors.push_back({ "direction.1", std::vector<float>((size_t) D, 1.0f), 0 });
+        w_mix.tensors.push_back({ "direction.2", std::vector<float>((size_t) (4 * D), 1.0f), 0 });
+        const Loaded res = load(w_mix, D, L, "ps-mixed-bad.gguf",
+                                R"({"mode":"add","layer_range":[1,2],"scale":1.0})", 4);
+        CHECK_EQ(res.rc, (int) RAD_E_INVAL);
+    }
+
+    /* CvecSlots with n_hc=4 hosts BOTH a legacy [D] broadcast vector (replicated to all 4 streams)
+     * AND a native [4*D] per-stream vector side-by-side in separate slots! */
+    {
+        const int64_t hc = 4;
+        std::vector<float> base((size_t) L, 1.0f);
+        base[0] = 0.0f;
+        rad::CvecSlots slots(4, "qwen4exp", D, L, base, true, hc);
+        CHECK_EQ(slots.n_hc(), hc);
+        CHECK_EQ(slots.block_elems(), L * hc * D);
+
+        std::vector<float> card((size_t) (4 * slots.block_elems()), 0.0f);
+        auto writer = [&](int slot, const std::vector<float>& rows, std::string*) -> int {
+            CHECK_EQ((int64_t) rows.size(), slots.block_elems());
+            std::copy(rows.begin(), rows.end(), card.begin() + (std::ptrdiff_t) (slot * slots.block_elems()));
+            return RAD_OK;
+        };
+
+        /* Slot 0: legacy [D] broadcast vector. */
+        const Loaded bcast = load(make_vector(D, L - 1), D, L, "slot-bcast.gguf",
+                                  R"({"mode":"add","layer_range":[1,3],"scale":1.0})", hc);
+        CHECK_OK(bcast.rc);
+        CHECK_EQ(bcast.cv.dir_streams, 1);
+        std::string why;
+        CHECK_OK(slots.install("legacy", bcast.cv, writer, &why));
+        /* Every stream s=0..3 in slot 0 must carry the exact same [D] vector. */
+        for (int64_t s = 1; s < hc; ++s)
+            for (int64_t i = 0; i < D; ++i)
+                CHECK_NEAR(card[(size_t) (1 * hc * D + s * D + i)],
+                           card[(size_t) (1 * hc * D + 0 * D + i)], 1e-6);
+
+        /* Slot 1: native [4*D] per-stream vector (stream 2 zeroed). */
+        GgufWriter w_ps;
+        w_ps.strs.push_back({ "general.architecture", "controlvector" });
+        w_ps.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+        for (int l = 1; l < L; ++l) {
+            std::vector<float> d((size_t) (hc * D), 0.0f);
+            d[(size_t) (0 * D + 0)] =  1.0f;
+            d[(size_t) (1 * D + 0)] = -2.0f;
+            /* stream 2 = 0 */
+            d[(size_t) (3 * D + 0)] =  3.0f;
+            w_ps.tensors.push_back({ "direction." + std::to_string(l), std::move(d), 0 });
+        }
+        const Loaded ps = load(w_ps, D, L, "slot-ps.gguf",
+                               R"({"mode":"add","layer_range":[1,3],"scale":1.0})", hc);
+        CHECK_OK(ps.rc);
+        CHECK_EQ(ps.cv.dir_streams, hc);
+        CHECK_OK(slots.install("perstream", ps.cv, writer, &why));
+        const int64_t off1 = slots.block_elems() + 1 * hc * D;
+        CHECK_NEAR(card[(size_t) (off1 + 0 * D + 0)],  1.0f, 1e-6);
+        CHECK_NEAR(card[(size_t) (off1 + 1 * D + 0)], -2.0f, 1e-6);
+        CHECK_NEAR(card[(size_t) (off1 + 2 * D + 0)],  0.0f, 1e-6);
+        CHECK_NEAR(card[(size_t) (off1 + 3 * D + 0)],  3.0f, 1e-6);
+    }
+
+    /* Native per-stream CAST package: direction.<l> [hc * D, E] loads for hc=4, sets cast_flags bit 15,
+     * preserves top2_min_score & soft_margin bits, and is refused at hc=1. */
+    {
+        const int64_t hc = 4, R = 2, E = 2;
+        GgufWriter w_cast;
+        w_cast.strs.push_back({ "general.architecture", "controlvector" });
+        w_cast.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+        w_cast.tensors.push_back({ "router.mu", std::vector<float>((size_t) D, 0.0f), 0 });
+        w_cast.tensors.push_back({ "router.w",  std::vector<float>((size_t) (R * D), 0.25f), R });
+        for (int l = 1; l < L; ++l) {
+            std::vector<float> d((size_t) (E * hc * D), 0.0f);
+            /* Expert 0: distinct values per stream (stream 2 == 0). */
+            d[(size_t) ((0 * hc + 0) * D + 0)] =  1.0f;
+            d[(size_t) ((0 * hc + 1) * D + 0)] =  2.0f;
+            d[(size_t) ((0 * hc + 3) * D + 0)] = -4.0f;
+            /* Expert 1: distinct values on channel 1. */
+            d[(size_t) ((1 * hc + 0) * D + 1)] =  0.5f;
+            d[(size_t) ((1 * hc + 3) * D + 1)] =  1.5f;
+            w_cast.tensors.push_back({ "direction." + std::to_string(l), std::move(d), E });
+        }
+        const char* kCastJson = R"({
+            "mode": "cast", "scale": 2.0, "layer_range": [1, 3],
+            "cast": {
+                "router_layer": 1, "n_routes": 2, "n_experts": 2,
+                "router_bias": [0.0, 0.0],
+                "route_map": [[0, 0, 0], [1, 1, 1]],
+                "route_names": ["r0", "r1"], "expert_names": ["e0", "e1"],
+                "soft_margin": 0.45, "top2_min_score": 0.35
+            }
+        })";
+        const Loaded bad1 = load(w_cast, D, L, "cast-ps-hc1.gguf", kCastJson, 1);
+        CHECK_EQ(bad1.rc, (int) RAD_E_INVAL);
+
+        const Loaded ok4 = load(w_cast, D, L, "cast-ps-hc4.gguf", kCastJson, hc);
+        REQUIRE_OK(ok4.rc);
+        CHECK(ok4.cv.has_cast());
+        CHECK_EQ(ok4.cv.cast_dir_streams, hc);
+        CHECK_EQ(ok4.cv.cast_dir_width(), hc * D);
+        CHECK_NEAR(ok4.cv.cast_dir_data[(size_t) ((1 * E + 0) * hc * D + 0 * D + 0)],  2.0f, 1e-6);
+        CHECK_NEAR(ok4.cv.cast_dir_data[(size_t) ((1 * E + 0) * hc * D + 1 * D + 0)],  4.0f, 1e-6);
+        CHECK_NEAR(ok4.cv.cast_dir_data[(size_t) ((1 * E + 0) * hc * D + 2 * D + 0)],  0.0f, 1e-6);
+        CHECK_NEAR(ok4.cv.cast_dir_data[(size_t) ((1 * E + 0) * hc * D + 3 * D + 0)], -8.0f, 1e-6);
+
+        rad::CastDevice dev{};
+        float dummy = 0.0f;
+        dev.base = &dummy;
+        const RadControlVector view = rad::control_vector_view(ok4.cv, &dummy, &dev);
+        CHECK_EQ(view.cast_flags & 1u, 1u);
+        CHECK_EQ((view.cast_flags >> 1) & 0x1FFFu, 350u);
+        CHECK_EQ((view.cast_flags >> 14) & 1u, 0u);
+        CHECK_EQ((view.cast_flags >> 15) & 1u, 1u);
+        CHECK_EQ(view.cast_flags >> 16, 450u);
+    }
 }
 
 RAD_TEST_MAIN()

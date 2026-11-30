@@ -284,7 +284,11 @@ int ref_hc_project(const RadArgs* a, RadStream) {
     const int64_t hc = p_int(a, "hc", 0);
     const float   sc = p_f32(a, "scale", 1.0f);
     if (n <= 0 || hc < 1) return RAD_E_SHAPE;   /* hc 1: a plain residual stream */
-    if (numel(v) < n) return RAD_E_SHAPE;
+    const int64_t v_nel = numel(v);
+    if (v_nel < n) return RAD_E_SHAPE;
+    const bool per_stream = (hc > 1 && v_nel == hc * n);
+    if (v_nel != n && !per_stream) return RAD_E_SHAPE;
+    const int64_t vstride = per_stream ? n : 0;
     const int64_t hn = hc * n;
 
     const int64_t rows = rows_of(h, hn);
@@ -292,8 +296,8 @@ int ref_hc_project(const RadArgs* a, RadStream) {
 
     /* Rows are independent: each dot is over one row's own streams. The parallel index is the
      * (row, stream) pair, so one row's hc streams may run on different threads without sharing an
-     * accumulator. Positive `sw` projects along `v + (sw - 1)`; negative `sw` adds
-     * `scale * d` with `d` at `v + (-sw - 1)`. */
+     * accumulator. Positive `sw` projects along `v + (sw - 1) + c * vstride`; negative `sw` adds
+     * `scale * d` with `d` at `v + (-sw - 1) + c * vstride`. */
     REF_PAR_FOR(rows * hc)
     for (int64_t k = 0; k < rows * hc; ++k) {
         const int64_t r = k / hc, c = k % hc;
@@ -302,14 +306,14 @@ int ref_hc_project(const RadArgs* a, RadStream) {
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
         const int64_t vl = laststride(v);
         if (sw < 0) {
-            const int64_t vb = rowoff(v, 0, n) + (-sw - 1);
+            const int64_t vb = rowoff(v, 0, per_stream ? hn : n) + (-sw - 1) + c * vstride;
             for (int64_t i = 0; i < n; ++i) {
                 const int64_t j = hb + (c * n + i) * hs;
                 stt(h, j, ldt(h, j) + sc * ldt(v, vb + i * vl));
             }
             continue;
         }
-        const int64_t vb = rowoff(v, 0, n) + (sw - 1);   /* this row's direction */
+        const int64_t vb = rowoff(v, 0, per_stream ? hn : n) + (sw - 1) + c * vstride;
         double acc = 0.0;
         for (int64_t i = 0; i < n; ++i)
             acc += (double) ldt(h, hb + (c * n + i) * hs) * (double) ldt(v, vb + i * vl);
@@ -456,6 +460,11 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
     const int64_t hn = hc * n;
     const int64_t rows = rows_of(h, hn);
     if (rows <= 0 || numel(on) < rows) return RAD_E_SHAPE;
+    const int64_t dir_nel = numel(dir);
+    const bool per_stream = (hc > 1 && dir_nel == n_experts * hc * n);
+    if (!per_stream && dir_nel < n_experts * n) return RAD_E_SHAPE;
+    const int64_t dir_e_stride = per_stream ? (hc * n) : n;
+    const int64_t dir_s_stride = per_stream ? n : 0;
     const float* dp = (const float*)dir->data;
     const int32_t* rm = (const int32_t*)rmap->data;
     const int32_t* sr = (const int32_t*)seq->data;
@@ -511,9 +520,9 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
         const float eff_s1 = w1 * step_alpha;
         const float eff_s2 = w2 * step_alpha;
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
-        const float* d1 = (e1 >= 0) ? (dp + (int64_t)e1 * n) : nullptr;
-        const float* d2 = (e2 >= 0) ? (dp + (int64_t)e2 * n) : nullptr;
-        for (int64_t c = 0; c < hc; ++c)
+        for (int64_t c = 0; c < hc; ++c) {
+            const float* d1 = (e1 >= 0) ? (dp + (int64_t)e1 * dir_e_stride + c * dir_s_stride) : nullptr;
+            const float* d2 = (e2 >= 0) ? (dp + (int64_t)e2 * dir_e_stride + c * dir_s_stride) : nullptr;
             for (int64_t j = 0; j < n; ++j) {
                 const int64_t idx = hb + (c * n + j) * hs;
                 float v = ldt(h, idx);
@@ -521,6 +530,7 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
                 if (d2) v += eff_s2 * d2[j];
                 stt(h, idx, v);
             }
+        }
     }
     return RAD_OK;
 }

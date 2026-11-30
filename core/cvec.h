@@ -90,6 +90,7 @@ struct ControlVector {
     int64_t n_embd = 0;
     int64_t n_layers = 0;
     int64_t n_dirs = 0;               /* directions the file carried (47 for the published one) */
+    int64_t dir_streams = 1;          /* 1 = broadcast [n_embd], >1 = per-stream [hc * n_embd] */
     int     first = -1, last = -1;    /* inclusive layer range */
     float   user_scale = 1.0f;
     CvecMode mode = CvecMode::Project;
@@ -100,6 +101,7 @@ struct ControlVector {
     int                      cast_router_layer = -1;
     int                      cast_n_routes = 0;
     int                      cast_n_experts = 0;
+    int64_t                  cast_dir_streams = 1;  /* 1 = broadcast [n_embd], >1 = per-stream [hc * n_embd] */
     int                      cast_first = -1, cast_last = -1;
     int64_t                  cast_think_after = 24;
     int64_t                  cast_think_ramp_start = 24;
@@ -119,6 +121,8 @@ struct ControlVector {
 
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
     bool has_cast() const { return cast_loaded && cast_n_routes > 0 && cast_n_experts > 0; }
+    int64_t dir_width() const { return n_embd * (dir_streams > 1 ? dir_streams : 1); }
+    int64_t cast_dir_width() const { return n_embd * (cast_dir_streams > 1 ? cast_dir_streams : 1); }
     /* Whether layer `l` is steered, i.e. a kernel has something to project. Mirror of the loader's
      * range check, used by the architecture plugin at declare. */
     bool covers(int64_t l) const {
@@ -142,7 +146,7 @@ struct CastDevice {
  * `project` is refused. Without it, every layer the file carries steers at scale 1. */
 int control_vector_load(const std::string& path, const std::string& arch, int64_t n_embd,
                         int64_t n_model_layers, ControlVector* out, std::string* err,
-                        const CvecTune& tune = {});
+                        const CvecTune& tune = {}, int64_t n_hc = 1);
 
 /* The same checks over a file's bytes, which have no JSON beside them: `tune` states the range and
  * strength, else every direction carried at strength 1. This and the path upload below also refuse
@@ -150,14 +154,15 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
  * kCvecMaxStrength. */
 int control_vector_load_bytes(std::vector<uint8_t> bytes, const std::string& label,
                               const std::string& arch, int64_t n_embd, int64_t n_model_layers,
-                              ControlVector* out, std::string* err, const CvecTune& tune = {});
+                              ControlVector* out, std::string* err, const CvecTune& tune = {},
+                              int64_t n_hc = 1);
 
 /* The admin path upload: `path` must be a regular file no larger than kCvecUploadMaxBytes. It is
  * read into memory once, so what is validated is what is installed; its `<stem>.json` applies,
  * under `tune`. */
 int control_vector_load_upload(const std::string& path, const std::string& arch, int64_t n_embd,
                                int64_t n_model_layers, ControlVector* out, std::string* err,
-                               const CvecTune& tune = {});
+                               const CvecTune& tune = {}, int64_t n_hc = 1);
 
 /* Where a vector for `model_path` is looked for:
  * the container's sidecar, then one generic name in the container's directory, then each
@@ -213,7 +218,7 @@ std::vector<float> control_vector_base_scales(const ControlVector& cv);
  * slot computes what the single vector computes. RAD_E_INVAL (*err) for a strength that is not a
  * positive number, an empty range or a layer in it with no direction. */
 int control_vector_fold(const ControlVector& cv, std::vector<float>* rows, std::string* err,
-                        const std::vector<float>* base = nullptr);
+                        const std::vector<float>* base = nullptr, int64_t target_streams = 0);
 
 /* A slot name: 1..64 of [A-Za-z0-9._-], and none of true, false, on, off (what a client that
  * meant the boolean would send as a string). */
@@ -249,18 +254,21 @@ public:
         std::shared_ptr<void> hold;
     };
 
-    /* Whether an [n, n_layers, n_embd] table can be addressed by a row's int32 switch. */
-    static bool fits(int n, int64_t n_layers, int64_t n_embd);
+    /* Whether an [n, n_layers, n_hc * n_embd] table can be addressed by a row's int32 switch. */
+    static bool fits(int n, int64_t n_layers, int64_t n_embd, int64_t n_hc = 1);
 
     /* `base_scales`: the scale per layer the table is declared with; empty means 1.
-     * `allow_add`: whether the resolved `hc_project` kernels advertise RAD_KERNEL_CAP_CVEC_ADD. */
+     * `allow_add`: whether the resolved `hc_project` kernels advertise RAD_KERNEL_CAP_CVEC_ADD.
+     * `n_hc`: residual stream count (>1 allocates [n_layers, n_hc * n_embd] per slot so both
+     * legacy [n_embd] broadcast and native [n_hc * n_embd] per-stream GGUFs coexist). */
     CvecSlots(int n, const std::string& arch, int64_t n_embd, int64_t n_layers,
-              std::vector<float> base_scales = {}, bool allow_add = true);
+              std::vector<float> base_scales = {}, bool allow_add = true, int64_t n_hc = 1);
 
     int     size() const;
     int64_t block_elems() const;
     int64_t n_embd() const;
     int64_t n_layers() const;
+    int64_t n_hc() const;
     const std::string& arch() const;
     void    set_allow_add(bool ok);
     bool    allow_add() const;

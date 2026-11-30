@@ -30,6 +30,7 @@ uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
 uint64_t hash_table(const ControlVector& cv) {
     uint64_t h = fnv(cv.dir.data(), cv.dir.size() * sizeof(float));
     h = fnv(cv.scales.data(), cv.scales.size() * sizeof(float), h);
+    if (cv.dir_streams > 1) h = fnv(&cv.dir_streams, sizeof(cv.dir_streams), h);
     return h ? h : 1ull;
 }
 
@@ -254,11 +255,12 @@ namespace {
 int read_vector(const GgufFile& f, const std::string& path, const PackageJson& pj,
                 const std::string& pj_why, bool upload, const std::string& arch, int64_t n_embd,
                 int64_t n_model_layers, const CvecTune& tune, ControlVector* out,
-                std::string* err) {
+                std::string* err, int64_t n_hc = 1) {
     const auto fail = [err](const std::string& why) {
         if (err) *err = why;
         return RAD_E_INVAL;
     };
+    const int64_t hc_max = n_hc > 1 ? n_hc : 1;
     std::string a;
     if (!f.get_str("general.architecture", &a) || a != "controlvector")
         return fail("control vector " + path + ": general.architecture is '" + a +
@@ -312,7 +314,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         if (!d_mu || !d_w)
             return fail("control vector " + path + ": router.mu/router.w outside file");
 
-        int64_t n_dir = 0, dir_first = -1, dir_last = -1;
+        int64_t n_dir = 0, dir_first = -1, dir_last = -1, cast_w = 0;
         for (const GgufTensor& t : f.tensors()) {
             if (t.name == "router.mu" || t.name == "router.w") continue;
             if (t.name.rfind("direction.", 0) != 0)
@@ -322,15 +324,22 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             try { layer = std::stoll(num); } catch (...) { layer = -1; }
             if (layer < 1 || layer >= n_model_layers)
                 return fail("control vector " + path + ": " + t.name + " outside model layers");
+            const bool w_ok = (t.ne[0] == n_embd) || (hc_max > 1 && t.ne[0] == hc_max * n_embd);
             if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32 || t.n_dims != 2 ||
-                t.ne[0] != n_embd || t.ne[1] != E)
+                !w_ok || t.ne[1] != E)
                 return fail("control vector " + path + ": " + t.name +
-                            " must be F32 [n_embd, n_experts]");
+                            " must be F32 [n_embd, n_experts]" +
+                            (hc_max > 1 ? " or F32 [hc * n_embd, n_experts]" : ""));
+            if (cast_w == 0) cast_w = t.ne[0];
+            else if (t.ne[0] != cast_w)
+                return fail("control vector " + path + ": " + t.name +
+                            " width mixes broadcast [n_embd] and per-stream [hc * n_embd]");
             if (dir_first < 0 || layer < dir_first) dir_first = layer;
             if (layer > dir_last) dir_last = layer;
             ++n_dir;
         }
         if (n_dir == 0) return fail("control vector " + path + ": no direction.<l> tensors");
+        const int64_t cast_streams = (cast_w == n_embd) ? 1 : hc_max;
         int first = pj.last < 0 ? (int) dir_first : pj.first;
         int last  = pj.last < 0 ? (int) dir_last  : pj.last;
         if (tune.first) first = *tune.first;
@@ -344,6 +353,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         out->n_embd = n_embd;
         out->n_layers = n_model_layers;
         out->n_dirs = n_dir;
+        out->dir_streams = 1;
         out->first = first;
         out->last = last;
         out->user_scale = scale;
@@ -357,6 +367,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         out->cast_router_layer = rl;
         out->cast_n_routes = R;
         out->cast_n_experts = E;
+        out->cast_dir_streams = cast_streams;
         out->cast_first = first;
         out->cast_last = last;
         out->cast_think_after = pj.cast_think_after;
@@ -384,16 +395,16 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         std::memcpy(out->cast_router_data.data() + (1 + R) * n_embd,
                     pj.cast_router_bias.data(), (size_t)R * sizeof(float));
 
-        /* Expert table: [n_layers, E, n_embd] pre-scaled by `scale`, zero outside [first, last]. */
-        out->cast_dir_data.assign((size_t)(n_model_layers * E * n_embd), 0.0f);
+        /* Expert table: [n_layers, E, cast_w] pre-scaled by `scale`, zero outside [first, last]. */
+        out->cast_dir_data.assign((size_t)(n_model_layers * E * cast_w), 0.0f);
         for (int64_t l = first; l <= last; ++l) {
             const GgufTensor* t = f.tensor("direction." + std::to_string(l));
             if (!t)
                 return fail("control vector " + path + ": missing direction." + std::to_string(l));
             const float* src = (const float*) f.tensor_data(*t);
             if (!src) return fail("control vector " + path + ": direction." + std::to_string(l) + " outside file");
-            float* dst = out->cast_dir_data.data() + (size_t)(l * E * n_embd);
-            for (int64_t i = 0; i < E * n_embd; ++i) dst[i] = src[i] * scale;
+            float* dst = out->cast_dir_data.data() + (size_t)(l * E * cast_w);
+            for (int64_t i = 0; i < E * cast_w; ++i) dst[i] = src[i] * scale;
             out->scales[(size_t)l] = 1.0f;
             out->norms[(size_t)l] = 1.0f;
         }
@@ -421,9 +432,9 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             std::vector<double> norm2((size_t)E, 0.0);
             for (int64_t l = first; l <= last; ++l) {
                 for (int e = 0; e < E; ++e) {
-                    const float* p = out->cast_dir_data.data() + (size_t)((l * E + e) * n_embd);
+                    const float* p = out->cast_dir_data.data() + (size_t)((l * E + e) * cast_w);
                     double s = 0.0;
-                    for (int64_t j = 0; j < n_embd; ++j) s += (double)p[j] * (double)p[j];
+                    for (int64_t j = 0; j < cast_w; ++j) s += (double)p[j] * (double)p[j];
                     norm2[(size_t)e] += s;
                 }
             }
@@ -445,9 +456,9 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                     if (eb < 0 || eb == ea || norm2[(size_t)eb] <= 0.0) continue;
                     double dot = 0.0;
                     for (int64_t l = first; l <= last; ++l) {
-                        const float* pa = out->cast_dir_data.data() + (size_t)((l * E + ea) * n_embd);
-                        const float* pb = out->cast_dir_data.data() + (size_t)((l * E + eb) * n_embd);
-                        for (int64_t j = 0; j < n_embd; ++j) dot += (double)pa[j] * (double)pb[j];
+                        const float* pa = out->cast_dir_data.data() + (size_t)((l * E + ea) * cast_w);
+                        const float* pb = out->cast_dir_data.data() + (size_t)((l * E + eb) * cast_w);
+                        for (int64_t j = 0; j < cast_w; ++j) dot += (double)pa[j] * (double)pb[j];
                     }
                     const double cos_ab = dot / std::sqrt(norm2[(size_t)ea] * norm2[(size_t)eb]);
                     if (std::fabs(cos_ab) < 0.22) {
@@ -463,6 +474,8 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         ch = fnv(out->cast_router_data.data(), out->cast_router_data.size() * sizeof(float), ch);
         ch = fnv(out->cast_dir_data.data(), out->cast_dir_data.size() * sizeof(float), ch);
         ch = fnv(out->cast_rmap.data(), out->cast_rmap.size() * sizeof(int32_t), ch);
+        if (out->cast_dir_streams > 1)
+            ch = fnv(&out->cast_dir_streams, sizeof(out->cast_dir_streams), ch);
         if (out->cast_think_ramp_start != out->cast_think_after ||
             out->cast_think_ramp_end != out->cast_think_after ||
             out->cast_prefill_out_boost != 1.0f || out->cast_reroute_on_think_close ||
@@ -482,9 +495,10 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         return RAD_OK;
     }
 
-    /* The file's directions: direction.<l>, one dimensional, F32, n_embd wide. Anything else is
-     * refused rather than skipped, because a quietly missing layer is a differently steered model. */
-    int64_t n_dir = 0, dir_first = -1, dir_last = -1;
+    /* The file's directions: direction.<l>, one dimensional, F32, either n_embd (broadcast) or
+     * hc * n_embd (per-stream when hc > 1). Anything else is refused rather than skipped, because
+     * a quietly missing layer is a differently steered model. */
+    int64_t n_dir = 0, dir_first = -1, dir_last = -1, dir_w = 0;
     for (const GgufTensor& t : f.tensors()) {
         if (t.name.rfind("direction.", 0) != 0)
             return fail("control vector " + path + ": tensor '" + t.name +
@@ -511,11 +525,18 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         if (layer < 1 || layer >= n_model_layers)
             return fail("control vector " + path + ": direction." + std::to_string(layer) +
                         " is outside this model's " + std::to_string(n_model_layers) + " layers");
-        if (t.n_dims != 1 || t.ne[0] != n_embd)
+        const bool w_ok = (t.ne[0] == n_embd) || (hc_max > 1 && t.ne[0] == hc_max * n_embd);
+        if (t.n_dims != 1 || !w_ok)
             return fail("control vector " + path + ": " + t.name + " is shape [" +
                         std::to_string(t.ne[0]) + "] with rank " + std::to_string(t.n_dims) +
                         "; this model's residual streams are " + std::to_string(n_embd) +
+                        (hc_max > 1 ? (" (or " + std::to_string(hc_max * n_embd) + " per-stream)")
+                                    : "") +
                         " wide and a direction is one row of that");
+        if (dir_w == 0) dir_w = t.ne[0];
+        else if (t.ne[0] != dir_w)
+            return fail("control vector " + path + ": " + t.name +
+                        " width mixes broadcast [n_embd] and per-stream [hc * n_embd]");
         if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32)
             return fail("control vector " + path + ": " + t.name +
                         " is not F32 -- only an f32 direction is read");
@@ -524,6 +545,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         ++n_dir;
     }
     if (n_dir == 0) return fail("control vector " + path + ": the file holds no directions");
+    const int64_t streams = (dir_w == n_embd) ? 1 : hc_max;
 
     /* The package's parameters: its JSON, else every direction the file carries at scale 1, as
      * llama.cpp applies a control vector given no layer range. The caller's own come first. */
@@ -556,12 +578,13 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
      * for layer 0, and every row a model can name exists. */
     out->n_layers = n_model_layers;
     out->n_dirs = n_dir;
+    out->dir_streams = streams;
     out->first = first;
     out->last = last;
     out->user_scale = scale;
     out->mode = mode;
     out->path = path;
-    out->dir.assign((size_t) (out->n_layers * n_embd), 0.0f);
+    out->dir.assign((size_t) (out->n_layers * dir_w), 0.0f);
     out->scales.assign((size_t) out->n_layers, 0.0f);
     out->norms.assign((size_t) out->n_layers, 0.0f);
 
@@ -572,33 +595,54 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         const float* d = (const float*) f.tensor_data(*t);
         if (!d) return fail("control vector " + path + ": " + t->name + " lies outside the file");
 
-        std::vector<float> row((size_t) n_embd);
-        std::memcpy(row.data(), d, (size_t) n_embd * sizeof(float));
-        double nn = 0.0;
-        for (int64_t i = 0; i < n_embd; ++i)
-            nn += (double) row[(size_t) i] * (double) row[(size_t) i];
-        const double norm = std::sqrt(nn);
-        if (!(norm > 0.0) || !std::isfinite(norm))
+        std::vector<float> row((size_t) dir_w);
+        std::memcpy(row.data(), d, (size_t) dir_w * sizeof(float));
+        std::vector<double> snorm((size_t) streams, 0.0);
+        double max_norm = 0.0;
+        for (int64_t s = 0; s < streams; ++s) {
+            double nn = 0.0;
+            for (int64_t i = 0; i < n_embd; ++i) {
+                const double v = (double) row[(size_t) (s * n_embd + i)];
+                nn += v * v;
+            }
+            snorm[(size_t) s] = std::sqrt(nn);
+            if (!std::isfinite(snorm[(size_t) s]))
+                return fail("control vector " + path + ": " + t->name + " has no direction");
+            if (snorm[(size_t) s] > max_norm) max_norm = snorm[(size_t) s];
+        }
+        if (!(max_norm > 0.0) || !std::isfinite(max_norm))
             return fail("control vector " + path + ": " + t->name + " has no direction");
 
-        float* dst = &out->dir[(size_t) (l * n_embd)];
-        const float inv = (float) (1.0 / norm);
-        bool finite = std::isfinite((float) norm) && std::isfinite((float) norm * scale);
-        for (int64_t i = 0; i < n_embd; ++i) {
-            dst[i] = row[(size_t) i] * inv;
-            finite = finite && std::isfinite(dst[i]);
+        float* dst = &out->dir[(size_t) (l * dir_w)];
+        bool finite = std::isfinite((float) max_norm) && std::isfinite((float) max_norm * scale);
+        for (int64_t s = 0; s < streams; ++s) {
+            const double ns = snorm[(size_t) s];
+            if (ns == 0.0) {
+                std::memset(dst + s * n_embd, 0, (size_t) n_embd * sizeof(float));
+                continue;
+            }
+            /* Add: scale_l * dst[s] = (max_norm * scale) * (v_s / max_norm) = scale * v_s.
+             * Project: scale_l * (h_s . dst[s]) * dst[s] = scale * ns * (h_s . u_s) * u_s,
+             * where u_s = v_s / ns; for streams == 1 both reduce to v / norm. */
+            const float inv = (mode == CvecMode::Add || streams == 1)
+                ? (float) (1.0 / max_norm)
+                : (float) (std::sqrt(ns / max_norm) / ns);
+            for (int64_t i = 0; i < n_embd; ++i) {
+                dst[s * n_embd + i] = row[(size_t) (s * n_embd + i)] * inv;
+                finite = finite && std::isfinite(dst[s * n_embd + i]);
+            }
         }
         if (upload && !finite)
             return fail("control vector " + path + ": " + t->name +
                         " has a length this format's f32 cannot normalise");
-        out->norms[(size_t) l] = (float) norm;
+        out->norms[(size_t) l] = (float) max_norm;
         /* Zero outside the range: a layer is steered exactly when its scale is nonzero
          * (abi/rad_builder.h, RadControlVector), and a file carries directions for layers the
          * package's JSON leaves out. The row is kept so a range change needs no new upload. */
-        out->scales[(size_t) l] = (l >= first && l <= last) ? (float) norm * scale : 0.0f;
+        out->scales[(size_t) l] = (l >= first && l <= last) ? (float) max_norm * scale : 0.0f;
 
         /* A layer inside the range with no direction would silently be unsteered. */
-        if (l >= first && l <= last) worst = std::max(worst, std::fabs(norm - 1.0));
+        if (l >= first && l <= last) worst = std::max(worst, std::fabs(max_norm - 1.0));
     }
     for (int64_t l = first; l <= last; ++l)
         if (out->scales[(size_t) l] == 0.0f)
@@ -617,7 +661,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
 
 int control_vector_load(const std::string& path, const std::string& arch, int64_t n_embd,
                         int64_t n_model_layers, ControlVector* out, std::string* err,
-                        const CvecTune& tune) {
+                        const CvecTune& tune, int64_t n_hc) {
     if (!out) return RAD_E_INVAL;
     *out = ControlVector{};
     GgufFile f;
@@ -628,7 +672,7 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
     PackageJson pj;
     std::string why;
     if (read_package_json(path, &pj, &why) == RAD_OK) why.clear();
-    return read_vector(f, path, pj, why, false, arch, n_embd, n_model_layers, tune, out, err);
+    return read_vector(f, path, pj, why, false, arch, n_embd, n_model_layers, tune, out, err, n_hc);
 }
 
 namespace {
@@ -642,7 +686,7 @@ std::string strength_rule(CvecMode mode = CvecMode::Project) {
 
 int load_buffer(std::vector<uint8_t> bytes, const std::string& label, const PackageJson& pj,
                 const std::string& arch, int64_t n_embd, int64_t n_model_layers,
-                const CvecTune& tune, ControlVector* out, std::string* err) {
+                const CvecTune& tune, ControlVector* out, std::string* err, int64_t n_hc = 1) {
     if ((int64_t) bytes.size() > kCvecUploadMaxBytes) {
         if (err) *err = "control vector " + label + ": larger than " +
                         std::to_string(kCvecUploadMaxBytes >> 20) + " MiB";
@@ -654,7 +698,7 @@ int load_buffer(std::vector<uint8_t> bytes, const std::string& label, const Pack
         return RAD_E_INVAL;
     }
     RAD_TRY(read_vector(f, label, pj, std::string(), true, arch, n_embd, n_model_layers, tune, out,
-                        err));
+                        err, n_hc));
     if (!(std::fabs(out->user_scale) <= kCvecMaxStrength)) {
         if (err) *err = "control vector " + label + ": " + strength_rule(out->mode);
         return RAD_E_INVAL;
@@ -666,16 +710,17 @@ int load_buffer(std::vector<uint8_t> bytes, const std::string& label, const Pack
 
 int control_vector_load_bytes(std::vector<uint8_t> bytes, const std::string& label,
                               const std::string& arch, int64_t n_embd, int64_t n_model_layers,
-                              ControlVector* out, std::string* err, const CvecTune& tune) {
+                              ControlVector* out, std::string* err, const CvecTune& tune,
+                              int64_t n_hc) {
     if (!out) return RAD_E_INVAL;
     *out = ControlVector{};
     return load_buffer(std::move(bytes), label, PackageJson{}, arch, n_embd, n_model_layers, tune,
-                       out, err);
+                       out, err, n_hc);
 }
 
 int control_vector_load_upload(const std::string& path, const std::string& arch, int64_t n_embd,
                                int64_t n_model_layers, ControlVector* out, std::string* err,
-                               const CvecTune& tune) {
+                               const CvecTune& tune, int64_t n_hc) {
     if (!out) return RAD_E_INVAL;
     *out = ControlVector{};
     const auto fail = [err, &path](const std::string& why) {
@@ -720,7 +765,8 @@ int control_vector_load_upload(const std::string& path, const std::string& arch,
         if (err) *err = why;
         return RAD_E_INVAL;
     }
-    return load_buffer(std::move(bytes), path, pj, arch, n_embd, n_model_layers, tune, out, err);
+    return load_buffer(std::move(bytes), path, pj, arch, n_embd, n_model_layers, tune, out, err,
+                       n_hc);
 }
 
 RadControlVector control_vector_view(const ControlVector& cv, const float* dir_device,
@@ -730,6 +776,7 @@ RadControlVector control_vector_view(const ControlVector& cv, const float* dir_d
     v.scales = cv.scales.data();
     v.n_embd = cv.n_embd;
     v.n_layers = cv.n_layers;
+    if (cv.dir_streams > 1) v.cast_flags |= (1u << 14);
     if (cast_dev && cast_dev->base && cv.has_cast()) {
         v.cast_dir          = cast_dev->dir;
         v.cast_router       = cast_dev->router;
@@ -744,9 +791,10 @@ RadControlVector control_vector_view(const ControlVector& cv, const float* dir_d
         v.cast_min_margin   = cv.cast_min_margin;
         const int64_t sm_q  = std::clamp<int64_t>((int64_t) std::llround((double) cv.cast_soft_margin * 1000.0), 0, 65535);
         const int64_t t2_q  = (cv.cast_top2_min_score > 0.0f)
-            ? std::clamp<int64_t>((int64_t) std::llround((double) cv.cast_top2_min_score * 1000.0), 1, 32767)
+            ? std::clamp<int64_t>((int64_t) std::llround((double) cv.cast_top2_min_score * 1000.0), 1, 8191)
             : 0;
-        v.cast_flags        = 1u | ((uint32_t) t2_q << 1) | ((uint32_t) sm_q << 16);
+        v.cast_flags       |= 1u | ((uint32_t) t2_q << 1) | ((uint32_t) sm_q << 16);
+        if (cv.cast_dir_streams > 1) v.cast_flags |= (1u << 15);
     }
     return v;
 }
@@ -885,15 +933,22 @@ std::vector<float> control_vector_base_scales(const ControlVector& cv) {
 }
 
 int control_vector_fold(const ControlVector& cv, std::vector<float>* rows, std::string* err,
-                        const std::vector<float>* base) {
+                        const std::vector<float>* base, int64_t target_streams) {
     const auto fail = [err](const std::string& why) {
         if (err) *err = why;
         return RAD_E_INVAL;
     };
+    const int64_t src_streams = cv.dir_streams > 1 ? cv.dir_streams : 1;
+    const int64_t dst_streams = target_streams > 0 ? target_streams : src_streams;
+    const int64_t src_w = cv.n_embd * src_streams;
+    const int64_t dst_w = cv.n_embd * dst_streams;
     if (!cv.loaded() || (int64_t) cv.norms.size() != cv.n_layers ||
-        (int64_t) cv.dir.size() != cv.n_layers * cv.n_embd ||
+        (int64_t) cv.dir.size() != cv.n_layers * src_w ||
         (base && (int64_t) base->size() != cv.n_layers))
         return fail("control vector: no directions to fold");
+    if (src_streams != dst_streams && src_streams != 1)
+        return fail("control vector: stream count mismatch (" + std::to_string(src_streams) +
+                    " vs " + std::to_string(dst_streams) + ")");
     const float strength = cv.user_scale;
     if (cv.mode == CvecMode::Project) {
         if (!(strength > 0.0f) || !std::isfinite(strength))
@@ -906,7 +961,7 @@ int control_vector_fold(const ControlVector& cv, std::vector<float>* rows, std::
         return fail("control vector: the layer range " + std::to_string(cv.first) + ":" +
                     std::to_string(cv.last) + " is empty or outside layers 1.." +
                     std::to_string(cv.n_layers - 1));
-    rows->assign(cv.dir.size(), 0.0f);
+    rows->assign((size_t) (cv.n_layers * dst_w), 0.0f);
     for (int64_t l = cv.first; l <= cv.last; ++l) {
         const float norm = cv.norms[(size_t) l];
         if (norm == 0.0f)
@@ -918,8 +973,16 @@ int control_vector_fold(const ControlVector& cv, std::vector<float>* rows, std::
                                                  : std::sqrt((norm * strength) / b);
         if (!std::isfinite(g) || (cv.mode == CvecMode::Project ? !(g > 0.0f) : g == 0.0f))
             return fail("control vector: layer " + std::to_string(l) + "'s scale is out of range");
-        for (int64_t i = 0; i < cv.n_embd; ++i)
-            (*rows)[(size_t) (l * cv.n_embd + i)] = cv.dir[(size_t) (l * cv.n_embd + i)] * g;
+        if (src_streams == dst_streams) {
+            for (int64_t i = 0; i < dst_w; ++i)
+                (*rows)[(size_t) (l * dst_w + i)] = cv.dir[(size_t) (l * src_w + i)] * g;
+        } else {
+            /* Broadcast [n_embd] identically across all dst_streams streams. */
+            for (int64_t s = 0; s < dst_streams; ++s)
+                for (int64_t i = 0; i < cv.n_embd; ++i)
+                    (*rows)[(size_t) (l * dst_w + s * cv.n_embd + i)] =
+                        cv.dir[(size_t) (l * cv.n_embd + i)] * g;
+        }
     }
     return RAD_OK;
 }
@@ -947,7 +1010,7 @@ struct CvecSlots::State {
     std::condition_variable cv;       /* a slot stopped being busy, or the table closed */
     std::vector<Slot>       slots;
     std::string             arch;
-    int64_t                 n_embd = 0, n_layers = 0;
+    int64_t                 n_embd = 0, n_layers = 0, n_hc = 1;
     std::vector<float>      base;             /* the table's scale per layer */
     bool                    allow_add = true; /* kernels advertise RAD_KERNEL_CAP_CVEC_ADD */
     bool                    closed = false;
@@ -1018,22 +1081,25 @@ struct CvecSlots::State {
     }
 };
 
-bool CvecSlots::fits(int n, int64_t n_layers, int64_t n_embd) {
-    if (n < 1 || n > kCvecMaxSlots || n_layers < 1 || n_embd < 1) return false;
-    int64_t block = 0, all = 0;
-    if (__builtin_mul_overflow(n_layers, n_embd, &block) ||
+bool CvecSlots::fits(int n, int64_t n_layers, int64_t n_embd, int64_t n_hc) {
+    if (n < 1 || n > kCvecMaxSlots || n_layers < 1 || n_embd < 1 || n_hc < 1 || n_hc > 8) return false;
+    int64_t width = 0, block = 0, all = 0;
+    if (__builtin_mul_overflow(n_embd, n_hc, &width) ||
+        __builtin_mul_overflow(n_layers, width, &block) ||
         __builtin_mul_overflow(block, (int64_t) n, &all))
         return false;
     return all <= (int64_t) INT32_MAX - 1;
 }
 
 CvecSlots::CvecSlots(int n, const std::string& arch, int64_t n_embd, int64_t n_layers,
-                     std::vector<float> base_scales, bool allow_add)
+                     std::vector<float> base_scales, bool allow_add, int64_t n_hc)
     : s_(std::make_shared<State>()) {
-    s_->slots.resize(fits(n, n_layers, n_embd) ? (size_t) n : 0);
+    const int64_t hc = n_hc > 1 ? n_hc : 1;
+    s_->slots.resize(fits(n, n_layers, n_embd, hc) ? (size_t) n : 0);
     s_->arch = arch;
     s_->n_embd = n_embd;
     s_->n_layers = n_layers;
+    s_->n_hc = hc;
     s_->allow_add = allow_add;
     if (base_scales.empty() && !s_->slots.empty()) {
         base_scales.assign((size_t) n_layers, 1.0f);
@@ -1043,9 +1109,10 @@ CvecSlots::CvecSlots(int n, const std::string& arch, int64_t n_embd, int64_t n_l
 }
 
 int     CvecSlots::size() const { return (int) s_->slots.size(); }
-int64_t CvecSlots::block_elems() const { return s_->n_layers * s_->n_embd; }
+int64_t CvecSlots::block_elems() const { return s_->n_layers * s_->n_embd * s_->n_hc; }
 int64_t CvecSlots::n_embd() const { return s_->n_embd; }
 int64_t CvecSlots::n_layers() const { return s_->n_layers; }
+int64_t CvecSlots::n_hc() const { return s_->n_hc; }
 const std::string& CvecSlots::arch() const { return s_->arch; }
 void CvecSlots::set_allow_add(bool ok) {
     std::lock_guard<std::mutex> lk(s_->mu);
@@ -1130,7 +1197,7 @@ int CvecSlots::install(const std::string& name, const ControlVector& cv, const W
         return RAD_E_UNSUPPORTED;
     }
     std::vector<float> rows;
-    if (const int rc = control_vector_fold(cv, &rows, err, &s_->base); rc != RAD_OK) return rc;
+    if (const int rc = control_vector_fold(cv, &rows, err, &s_->base, s_->n_hc); rc != RAD_OK) return rc;
     std::lock_guard<std::mutex> one(s_->change);
     std::unique_lock<std::mutex> lk(s_->mu);
     int slot = s_->find(name);
@@ -1183,7 +1250,7 @@ int CvecSlots::retune(const std::string& name, const CvecTune& tune, const Write
         }
     }
     std::vector<float> rows;
-    if (const int rc = control_vector_fold(next, &rows, err, &s_->base); rc != RAD_OK) return rc;
+    if (const int rc = control_vector_fold(next, &rows, err, &s_->base, s_->n_hc); rc != RAD_OK) return rc;
     for (int64_t l = 0; l < next.n_layers; ++l)
         next.scales[(size_t) l] = (l >= next.first && l <= next.last)
                                       ? next.norms[(size_t) l] * next.user_scale : 0.0f;

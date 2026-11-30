@@ -392,7 +392,7 @@ typedef struct RadControlVector {
     int32_t        cast_first;        /* inclusive first CAST steered layer */
     int32_t        cast_last;         /* inclusive last CAST steered layer */
     float          cast_min_margin;   /* margin threshold below which route latches -1 */
-    uint32_t       cast_flags;        /* bit 0 = CAST active; bits 1..15 = top2_min_score * 1000; bits 16..31 = soft_margin * 1000 */
+    uint32_t       cast_flags;        /* bit 0 = CAST active; bits 1..13 = top2_min_score * 1000; bit 14 = dir per-stream [hc*n_embd]; bit 15 = cast_dir per-stream [hc*n_embd]; bits 16..31 = soft_margin * 1000 */
 } RadControlVector;
 
 /* ================================================================== weights */

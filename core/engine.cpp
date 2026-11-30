@@ -3366,7 +3366,7 @@ int Engine::cvec_upload_bytes(const std::string& name, std::vector<uint8_t> byte
     ControlVector cv;
     RAD_TRY(control_vector_load_bytes(std::move(bytes), "upload '" + name + "'",
                                       cvec_slots_->arch(), cvec_slots_->n_embd(),
-                                      cvec_slots_->n_layers(), &cv, err, tune));
+                                      cvec_slots_->n_layers(), &cv, err, tune, cvec_slots_->n_hc()));
     const int rc = cvec_slots_->install(name, cv, cvec_writer(), err);
     if (rc == RAD_OK)
         RAD_INFO("control vectors: '%s' uploaded (%s): layers %d..%d, strength %.3f", name.c_str(),
@@ -3379,7 +3379,7 @@ int Engine::cvec_upload_path(const std::string& name, const std::string& path,
     if (!cvec_slots_) { *err = "this deployment has no control-vector slots"; return RAD_E_UNSUPPORTED; }
     ControlVector cv;
     RAD_TRY(control_vector_load_upload(path, cvec_slots_->arch(), cvec_slots_->n_embd(),
-                                       cvec_slots_->n_layers(), &cv, err, tune));
+                                       cvec_slots_->n_layers(), &cv, err, tune, cvec_slots_->n_hc()));
     const int rc = cvec_slots_->install(name, cv, cvec_writer(), err);
     if (rc == RAD_OK)
         RAD_INFO("control vectors: '%s' loaded from %s (%s): layers %d..%d, strength %.3f",

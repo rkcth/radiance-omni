@@ -1347,4 +1347,164 @@ TEST(cast_v2_per_token_multipiece_tok_route) {
     }
 }
 
+TEST(per_stream_hc4_and_hc8_project_and_cast_add) {
+    /* Verify native per-stream [hc * n] steering AND backward-compatible [n] broadcast steering
+     * for BOTH standalone hc_project (add + project + multi-slot offsets) AND CAST hc_cast_add
+     * (including top-2 blending) at hc=4 and hc=8! */
+    const RadKernelInfo* kp = libref_kernel("hc_project");
+    const RadKernelInfo* ka = libref_kernel("hc_cast_add");
+    if (!kp || !kp->launch || !ka || !ka->launch)
+        ARTIFACT_MISSING("libref.so with hc_project and hc_cast_add kernels");
+
+    auto mk = [](void* p, uint32_t dt, int64_t a, int64_t b = 0) {
+        RadTensor t{};
+        t.data = p; t.dtype = dt;
+        if (b > 0) { t.rank = 2; t.shape[0] = a; t.shape[1] = b; t.stride[0] = b; t.stride[1] = 1; }
+        else       { t.rank = 1; t.shape[0] = a; t.stride[0] = 1; }
+        return t;
+    };
+
+    for (const int64_t hc : { (int64_t) 4, (int64_t) 8 }) {
+        const int64_t n = 8, rows = 2;
+
+        /* 1. hc_project per-stream additive (sw < 0) across 2 slots (block = 2 * hc * n):
+         *    row 0 uses slot 0; row 1 uses slot 1; stream 2 has zero direction (untouched!). */
+        {
+            const int64_t L = 2, block = L * hc * n;
+            std::vector<float> tbl((size_t) (2 * block), 0.0f);
+            for (int64_t s = 0; s < hc; ++s) {
+                if (s == 2) continue;  /* stream 2 untouched */
+                tbl[(size_t) (0 * block + 1 * hc * n + s * n + 0)] =  (float)(s + 1);
+                tbl[(size_t) (1 * block + 1 * hc * n + s * n + 0)] = -(float)(10 + s);
+            }
+            std::vector<float> h((size_t) (rows * hc * n), 1.0f);
+            std::vector<int32_t> on = { -1, -(int32_t)(1 + block) };
+            const RadParam ps[] = {
+                RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_F64("scale", 2.0), RAD_STR("dtype", "f32"),
+            };
+            RadTensor ts[3] = {
+                mk(h.data(), RAD_F32, rows, hc * n),
+                mk(tbl.data() + 1 * hc * n, RAD_F32, hc * n),
+                mk(on.data(), RAD_I32, rows),
+            };
+            RadArgs a{ ts, 3, ps, 5, nullptr, 0 };
+            CHECK_OK(kp->launch(&a, nullptr));
+            for (int64_t s = 0; s < hc; ++s) {
+                const float exp0 = (s == 2) ? 1.0f : (1.0f + 2.0f * (float)(s + 1));
+                const float exp1 = (s == 2) ? 1.0f : (1.0f - 2.0f * (float)(10 + s));
+                CHECK_NEAR(h[(size_t) ((0 * hc + s) * n + 0)], exp0, 1e-5);
+                CHECK_NEAR(h[(size_t) ((1 * hc + s) * n + 0)], exp1, 1e-5);
+                CHECK_NEAR(h[(size_t) ((0 * hc + s) * n + 1)], 1.0f, 1e-5);
+            }
+        }
+
+        /* 2. hc_project per-stream projection (sw > 0): stream s projects out axis (s % n),
+         *    stream 2 is zero so stream 2 keeps all channels intact! */
+        {
+            std::vector<float> v((size_t) (hc * n), 0.0f);
+            for (int64_t s = 0; s < hc; ++s) {
+                if (s == 2) continue;
+                v[(size_t) (s * n + (s % n))] = 1.0f;
+            }
+            std::vector<float> h((size_t) (1 * hc * n), 3.0f);
+            std::vector<int32_t> on = { 1 };
+            const RadParam ps[] = {
+                RAD_RANGE("M", 1, 1), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_F64("scale", 1.0), RAD_STR("dtype", "f32"),
+            };
+            RadTensor ts[3] = {
+                mk(h.data(), RAD_F32, 1, hc * n),
+                mk(v.data(), RAD_F32, hc * n),
+                mk(on.data(), RAD_I32, 1),
+            };
+            RadArgs a{ ts, 3, ps, 5, nullptr, 0 };
+            CHECK_OK(kp->launch(&a, nullptr));
+            for (int64_t s = 0; s < hc; ++s) {
+                for (int64_t j = 0; j < n; ++j) {
+                    const float want = (s != 2 && j == (s % n)) ? 0.0f : 3.0f;
+                    CHECK_NEAR(h[(size_t) (s * n + j)], want, 1e-5);
+                }
+            }
+        }
+
+        /* 3. hc_project broadcast backward-compat ([n]): every stream gets the identical delta. */
+        {
+            std::vector<float> v((size_t) n, 0.0f);
+            v[0] = 5.0f;
+            std::vector<float> h((size_t) (1 * hc * n), 1.0f);
+            std::vector<int32_t> on = { -1 };
+            const RadParam ps[] = {
+                RAD_RANGE("M", 1, 1), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_F64("scale", 1.0), RAD_STR("dtype", "f32"),
+            };
+            RadTensor ts[3] = {
+                mk(h.data(), RAD_F32, 1, hc * n),
+                mk(v.data(), RAD_F32, n),
+                mk(on.data(), RAD_I32, 1),
+            };
+            RadArgs a{ ts, 3, ps, 5, nullptr, 0 };
+            CHECK_OK(kp->launch(&a, nullptr));
+            for (int64_t s = 0; s < hc; ++s)
+                CHECK_NEAR(h[(size_t) (s * n + 0)], 6.0f, 1e-5);
+        }
+
+        /* 4. hc_cast_add per-stream [E * hc * n] (with top-2 blend) vs broadcast [E * n]. */
+        {
+            const int64_t R = 2, E = 2, S = 16;
+            std::vector<int32_t> rmap = { 0, 0, 0,  1, 1, 1 };
+            /* Route 0 (w1 = 1.0, cq = 0) + Route 1 (w2 = 0.5, w2_q6 = 32) on slot 1. */
+            std::vector<int32_t> sr((size_t) S, -1);
+            sr[1] = (32 << 17) | (0 << 8) | (1 << 4) | 0;
+            std::vector<int32_t> on = { (1 << 8) | 4 };
+
+            /* Per-stream: expert 0 adds +(s+1) on ch 0 (stream 2 zero); expert 1 adds +10 on ch 1 (stream 2 zero). */
+            std::vector<float> dir_ps((size_t) (E * hc * n), 0.0f);
+            for (int64_t s = 0; s < hc; ++s) {
+                if (s == 2) continue;
+                dir_ps[(size_t) ((0 * hc + s) * n + 0)] = (float)(s + 1);
+                dir_ps[(size_t) ((1 * hc + s) * n + 1)] = 10.0f;
+            }
+            std::vector<float> h_ps((size_t) (1 * hc * n), 0.0f);
+            const RadParam psa[] = {
+                RAD_INT("M", 1), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+                RAD_INT("max_slots", S), RAD_INT("post_router", 1), RAD_STR("dtype", "f32"),
+            };
+            RadTensor tsa[5] = {
+                mk(h_ps.data(), RAD_F32, 1, hc * n),
+                mk(dir_ps.data(), RAD_F32, E * hc * n),
+                mk(rmap.data(), RAD_I32, R * 3),
+                mk(sr.data(), RAD_I32, S),
+                mk(on.data(), RAD_I32, 1),
+            };
+            RadArgs aa{ tsa, 5, psa, 8, nullptr, 0 };
+            CHECK_OK(ka->launch(&aa, nullptr));
+            for (int64_t s = 0; s < hc; ++s) {
+                CHECK_NEAR(h_ps[(size_t) (s * n + 0)], (s == 2) ? 0.0f : (float)(s + 1), 1e-5);
+                CHECK_NEAR(h_ps[(size_t) (s * n + 1)], (s == 2) ? 0.0f : 5.0f, 1e-5);
+            }
+
+            /* Broadcast [E * n]: every stream (including stream 2) receives identical delta. */
+            std::vector<float> dir_bc((size_t) (E * n), 0.0f);
+            dir_bc[(size_t) (0 * n + 0)] = 3.0f;
+            dir_bc[(size_t) (1 * n + 1)] = 8.0f;
+            std::vector<float> h_bc((size_t) (1 * hc * n), 0.0f);
+            RadTensor tsb[5] = {
+                mk(h_bc.data(), RAD_F32, 1, hc * n),
+                mk(dir_bc.data(), RAD_F32, E * n),
+                mk(rmap.data(), RAD_I32, R * 3),
+                mk(sr.data(), RAD_I32, S),
+                mk(on.data(), RAD_I32, 1),
+            };
+            RadArgs ab{ tsb, 5, psa, 8, nullptr, 0 };
+            CHECK_OK(ka->launch(&ab, nullptr));
+            for (int64_t s = 0; s < hc; ++s) {
+                CHECK_NEAR(h_bc[(size_t) (s * n + 0)], 3.0f, 1e-5);
+                CHECK_NEAR(h_bc[(size_t) (s * n + 1)], 4.0f, 1e-5);
+            }
+        }
+    }
+}
+
 RAD_TEST_MAIN()

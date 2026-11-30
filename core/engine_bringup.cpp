@@ -1152,13 +1152,35 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     return bc;
 }
 
+static int64_t model_hc_streams(const RadModelMeta& m) {
+    const std::string arch = m.arch_id ? m.arch_id : "";
+    auto lookup = [&](const std::string& key) -> int64_t {
+        for (int i = 0; i < m.n_kv; ++i) {
+            if (m.kv_key[i] && key == m.kv_key[i] && m.kv_val[i]) {
+                char* end = nullptr;
+                const long long v = std::strtoll(m.kv_val[i], &end, 10);
+                if (end && *end == '\0' && v >= 1 && v <= 8) return (int64_t) v;
+            }
+        }
+        return 0;
+    };
+    if (!arch.empty()) {
+        if (int64_t v = lookup(arch + ".hc_count"); v > 0) return v;
+        if (int64_t v = lookup(arch + ".hyper_connection.count"); v > 0) return v;
+    }
+    if (int64_t v = lookup("hc_count"); v > 0) return v;
+    if (int64_t v = lookup("hyper_connection.count"); v > 0) return v;
+    return 1;
+}
+
 int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried) {
     const std::string arch = meta_.arch_id ? meta_.arch_id : "";
     const int n = cfg_.control_vector_slots;
-    if (!CvecSlots::fits(n, meta_.n_layers, meta_.n_embd)) {
+    const int64_t n_hc = model_hc_streams(meta_);
+    if (!CvecSlots::fits(n, meta_.n_layers, meta_.n_embd, n_hc)) {
         RAD_ERR("--control-vector-slots %d: a table of %d x %lld x %lld elements is past what a "
                 "row's int32 switch can address", n, n, (long long)meta_.n_layers,
-                (long long)meta_.n_embd);
+                (long long)(meta_.n_embd * n_hc));
         return RAD_E_INVAL;
     }
     /* No file is required unless the default is to start on; one that is found must load, and
@@ -1173,7 +1195,7 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
     ControlVector cv;
     std::string why;
     if (!file.empty() &&
-        control_vector_load(file, arch, meta_.n_embd, meta_.n_layers, &cv, &why) != RAD_OK) {
+        control_vector_load(file, arch, meta_.n_embd, meta_.n_layers, &cv, &why, {}, n_hc) != RAD_OK) {
         RAD_ERR("--control-vector-slots: %s", why.c_str());
         return RAD_E_INVAL;
     }
@@ -1185,10 +1207,11 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
         base.assign((size_t)meta_.n_layers, 1.0f);
         base[0] = 0.0f;
     }
-    auto slots = std::make_unique<CvecSlots>(n, arch, meta_.n_embd, meta_.n_layers, base);
+    auto slots = std::make_unique<CvecSlots>(n, arch, meta_.n_embd, meta_.n_layers, base, true, n_hc);
     ControlVector table;
     table.n_embd = meta_.n_embd;
     table.n_layers = meta_.n_layers;
+    table.dir_streams = n_hc;
     table.first = 1;
     table.last = (int)meta_.n_layers - 1;
     table.scales = base;
@@ -1202,6 +1225,7 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.cast_router_layer = cv.cast_router_layer;
             table.cast_n_routes     = cv.cast_n_routes;
             table.cast_n_experts    = cv.cast_n_experts;
+            table.cast_dir_streams  = cv.cast_dir_streams;
             table.cast_first        = cv.cast_first;
             table.cast_last         = cv.cast_last;
             table.cast_think_after  = cv.cast_think_after;
@@ -1223,7 +1247,7 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.path              = file;
         } else {
             std::vector<float> rows;
-            int rc = control_vector_fold(cv, &rows, &why, &base);
+            int rc = control_vector_fold(cv, &rows, &why, &base, n_hc);
             if (rc == RAD_OK) rc = slots->seed(kCvecDefaultSlot, cv, &why);
             if (rc != RAD_OK) {
                 RAD_ERR("--control-vector-slots: %s: %s", file.c_str(), why.c_str());
@@ -1659,7 +1683,7 @@ int Engine::declare() {
                     cfg_.control_vector.c_str(), tried.c_str());
             return RAD_E_NOTFOUND;
         } else if (control_vector_load(proj_path, arch, meta_.n_embd, meta_.n_layers, &cvec_,
-                                       &why) != RAD_OK) {
+                                       &why, {}, model_hc_streams(meta_)) != RAD_OK) {
             RAD_ERR("--control-vector %s: %s", cfg_.control_vector.c_str(), why.c_str());
             cvec_ = ControlVector{};
             return RAD_E_INVAL;
