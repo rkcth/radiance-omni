@@ -30,8 +30,10 @@
 #pragma once
 #include "rad_internal.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <functional>
@@ -178,6 +180,36 @@ struct CvecTune {
     }
 };
 
+/* Stage-2 Zero-KV `</think>` sampler logit-bias exit (100% opt-in; default disabled = 0 overhead).
+ * Operates purely on sampler logits while `in_think && t_think >= min_think_tokens` using committed
+ * Leaky-PID `u` and/or a token safety ceiling (`max_think_tokens`), never mutating residual hidden
+ * states or KV cache and never overriding `-inf` grammar masks. */
+struct CastThinkExitConfig {
+    bool    enabled           = false;
+    int32_t think_close_token = -1;     /* < 0 => auto-infer from reasoning.close / tokenizer */
+    int32_t min_think_tokens  = 2048;   /* hard floor: NEVER fires while t_think < min_think_tokens */
+    int32_t pid_gate_index    = 0;      /* 0..kCastMaxTokenGates-1, or -1 to disable PID trigger */
+    float   pid_threshold     = 0.15f;  /* minimum committed PID `u` to trigger soft ramp */
+    float   pid_full          = 1.0f;   /* PID `u` where ramp reaches bias_max (> pid_threshold) */
+    int32_t max_think_tokens      = 0;      /* optional absolute ceiling (0 = disabled); ramps at t_think >= max */
+    int32_t reserve_output_tokens = 0;      /* optional adaptive ceiling relative to request max_tokens (0 = disabled) */
+    int32_t ramp_tokens           = 256;    /* linear ramp width for smooth paragraph-boundary exit (>= 1) */
+    float   bias_start            = 2.0f;   /* starting additive logit boost when triggered */
+    float   bias_max              = 15.0f;  /* maximum additive logit boost at full progress */
+
+    void sanitize() {
+        if (min_think_tokens < 0) min_think_tokens = 0;
+        if (pid_gate_index < -1 || pid_gate_index >= kCastMaxTokenGates) pid_gate_index = -1;
+        if (!std::isfinite(pid_threshold) || pid_threshold < 0.0f) pid_threshold = 0.0f;
+        if (!std::isfinite(pid_full) || pid_full <= pid_threshold) pid_full = pid_threshold + 1.0f;
+        if (max_think_tokens < 0) max_think_tokens = 0;
+        if (reserve_output_tokens < 0) reserve_output_tokens = 0;
+        if (ramp_tokens < 1) ramp_tokens = 1;
+        if (!std::isfinite(bias_start) || bias_start < 0.0f) bias_start = 0.0f;
+        if (!std::isfinite(bias_max) || bias_max < bias_start) bias_max = bias_start;
+    }
+};
+
 /* What a loaded vector keeps on the host, before it is uploaded per rank. `dir` is
  * [n_layers * n_embd] f32, unit rows, row 0 unused (the format has no direction for layer 0);
  * `scales[l]` is |d_l| * user scale, or 0 where the layer is outside the loaded range. */
@@ -240,6 +272,7 @@ struct ControlVector {
     int32_t                          cast_post_tool_token = -1;   /* optional token id marking post-<tool_response> turns */
     std::vector<CastTokenGateConfig> cast_gates;                  /* K <= 4 commit-only Leaky-PID token gates */
     std::vector<float>               cast_gate_tbl;               /* [80 + (1 + 4) * n_embd] f32 (header + cfg + mu + W) */
+    CastThinkExitConfig              cast_think_exit;             /* Stage-2 zero-KV </think> sampler exit (default off) */
 
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
     bool has_condition() const {
@@ -249,6 +282,7 @@ struct ControlVector {
     bool has_cast() const { return cast_loaded && cast_n_routes > 0 && cast_n_experts > 0; }
     bool has_cast_ood() const { return has_cast() && cast_ood_rank > 0 && cast_ood_max_dist > 0.0f; }
     bool has_cast_gates() const { return has_cast() && !cast_gates.empty() && !cast_gate_tbl.empty(); }
+    bool has_think_exit() const { return has_cast() && cast_think_exit.enabled; }
     int64_t dir_width() const { return n_embd * (dir_streams > 1 ? dir_streams : 1); }
     int64_t cast_dir_width() const { return n_embd * (cast_dir_streams > 1 ? cast_dir_streams : 1); }
     /* Whether layer `l` is steered, i.e. a kernel has something to project. Mirror of the loader's
@@ -258,6 +292,66 @@ struct ControlVector {
                scales[(size_t) l] != 0.0f;
     }
 };
+
+/* Compute scalar `</think>` logit boost for one sampled row from committed state.
+ * Returns 0.0f whenever disabled, outside `<think>`, below `min_think_tokens`, or untriggered.
+ * Combines max progress of:
+ *   1. Leaky-PID gate output (`pid_gate_index >= 0 && pid_u >= pid_threshold`),
+ *   2. Absolute ceiling (`max_think_tokens > 0 && t_think >= max_think_tokens`),
+ *   3. Adaptive per-request reserve (`reserve_output_tokens > 0 && req_max_tokens > reserve_output_tokens`,
+ *      starting smoothly at `req_max_tokens - reserve_output_tokens - ramp_tokens`). */
+inline float cast_think_exit_boost(const CastThinkExitConfig& cfg, bool in_think, int64_t t_think,
+                                   float pid_u, float pid_u_max = 1.0f,
+                                   int64_t t_generated = -1, int64_t req_max_tokens = 0) {
+    if (!cfg.enabled || !in_think || t_think < (int64_t) cfg.min_think_tokens ||
+        cfg.bias_max <= 0.0f)
+        return 0.0f;
+    bool triggered = false;
+    float progress = 0.0f;
+    const float ramp_denom = (float) std::max<int32_t>(1, cfg.ramp_tokens);
+    if (cfg.pid_gate_index >= 0 && std::isfinite(pid_u) && pid_u >= cfg.pid_threshold) {
+        triggered = true;
+        const float hi = (cfg.pid_full > cfg.pid_threshold)
+                             ? cfg.pid_full
+                             : std::max(pid_u_max, cfg.pid_threshold + 1.0f);
+        const float denom = std::max(1e-6f, hi - cfg.pid_threshold);
+        const float p_pid = std::clamp((pid_u - cfg.pid_threshold) / denom, 0.0f, 1.0f);
+        if (p_pid > progress) progress = p_pid;
+    }
+    if (cfg.max_think_tokens > 0 && t_think >= (int64_t) cfg.max_think_tokens) {
+        triggered = true;
+        const float p_tok =
+            std::clamp((float) (t_think - (int64_t) cfg.max_think_tokens) / ramp_denom, 0.0f, 1.0f);
+        if (p_tok > progress) progress = p_tok;
+    }
+    if (cfg.reserve_output_tokens > 0 && req_max_tokens > (int64_t) cfg.reserve_output_tokens) {
+        const int64_t gen = (t_generated >= 0) ? t_generated : t_think;
+        const int64_t rstart = std::max<int64_t>(
+            0, req_max_tokens - (int64_t) cfg.reserve_output_tokens -
+                   (int64_t) std::max<int32_t>(1, cfg.ramp_tokens));
+        if (gen >= rstart) {
+            triggered = true;
+            const float p_res = std::clamp((float) (gen - rstart) / ramp_denom, 0.0f, 1.0f);
+            if (p_res > progress) progress = p_res;
+        }
+    }
+    if (!triggered) return 0.0f;
+    return cfg.bias_start + progress * (cfg.bias_max - cfg.bias_start);
+}
+
+/* Grammar-safe logit nudge: adds `boost` to `think_close_tok` ONLY when finite (`-inf` / `NaN`
+ * masks are NEVER overridden) and within this rank's vocabulary shard `[vocab_off, vocab_off+n)`. */
+inline bool cast_think_exit_apply_logit(float* row_logits, int64_t n_vocab_local,
+                                        int64_t vocab_off, int32_t think_close_tok, float boost) {
+    if (!row_logits || boost <= 0.0f || !std::isfinite(boost) || n_vocab_local <= 0) return false;
+    if ((int64_t) think_close_tok < vocab_off ||
+        (int64_t) think_close_tok >= vocab_off + n_vocab_local)
+        return false;
+    const int64_t loc = (int64_t) think_close_tok - vocab_off;
+    if (!std::isfinite(row_logits[loc])) return false;
+    row_logits[loc] += boost;
+    return true;
+}
 
 /* One rank's contiguous GPU allocation for CAST tables:
  * [dir | router | rmap | seq_route | (optional ood_dist) | (optional gate_state, gate_scores, gate_u, gate_tbl)]. */
@@ -278,11 +372,12 @@ struct CastDevice {
 /* Commit-only Leaky-PID host update: advances committed (I, e_prev) state for sequence slot `card`
  * ONLY across the `n_committed_rows` rows that were actually accepted (`0..so.accepted[i]` on verify).
  * Rows whose raw score is NaN (phase-ineligible) are skipped without mutating state.
- * `row_scores` is [n_committed_rows, stride] f32; `pid_state` is [max_slots, stride, 2] f32. */
+ * `row_scores` is [n_committed_rows, stride] f32; `pid_state` is [max_slots, stride, 2] f32;
+ * optional `pid_last_u` ([max_slots, stride] f32) records the committed control output `u`. */
 int cast_pid_commit_rows(const std::vector<CastTokenGateConfig>& gates,
                          int stride, int card, int max_slots,
                          const float* row_scores, int n_committed_rows,
-                         float* pid_state);
+                         float* pid_state, float* pid_last_u = nullptr);
 
 /* Build the device `gate_tbl` buffer ([80 + (1 + stride) * n_embd] f32) from host gate configs,
  * router mean `mu` ([n_embd], optional; null => zeros), and gate weights `w` ([K, n_embd]). */

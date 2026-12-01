@@ -1032,10 +1032,21 @@ private:
     /* Commit-only Leaky-PID token gate host buffers (allocated lazily only when cvec_.has_cast_gates()). */
     float*                         cast_pid_scores_h_ = nullptr; /* pinned [kCastPerTokCap * kCastMaxTokenGates] */
     float*                         cast_pid_state_h_  = nullptr; /* pinned [kCastMaxSeqSlots * kCastMaxTokenGates * 2] */
+    std::vector<float>             cast_pid_last_u_;             /* host [kCastMaxSeqSlots * kCastMaxTokenGates] committed u */
     int64_t                        cast_pid_copied_rows_ = 0;
     int  cast_pid_probe_issue(const RadBatch* b);
     int  cast_pid_commit_step(const StepPlan& plan, const StepOut& so,
                               const Scheduler::StepResult& res);
+    /* Stage-2 zero-KV </think> sampler logit-bias exit (empty when disabled -> 0 overhead). */
+    struct ThinkExitRow {
+        int32_t row   = 0;
+        int32_t tok   = -1;
+        float   boost = 0.0f;
+    };
+    int32_t                        think_exit_default_tok_ = -1;
+    std::vector<ThinkExitRow>      think_exit_rows_;
+    void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
+    int  issue_think_exit_rows(Rank& r);
     /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
      * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
     std::unique_ptr<CvecSlots>     cvec_slots_;

@@ -161,6 +161,8 @@ struct PackageJson {
     std::vector<float>       cast_target_proj_per_expert;
     float                    cast_ood_max_dist = 0.0f;
     int32_t                  cast_post_tool_token = -1;
+    CastThinkExitConfig      cast_think_exit;
+    bool                     cast_think_exit_pid_full_set = false;
     struct GateSpec {
         CastTokenGateConfig cfg;
         std::string         expert_name;
@@ -447,6 +449,78 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
                     if (const auto f = gj.find("target_proj"); f != gj.end() && f->is_number())
                         gs.cfg.target_proj = (float) f->get<double>();
                     out->cast_token_gates.push_back(std::move(gs));
+                }
+            }
+            if (const auto te = cj->find("think_exit"); te != cj->end()) {
+                if (!te->is_object()) {
+                    *why = "control vector " + path + ": cast.think_exit must be a JSON object";
+                    return RAD_E_INVAL;
+                }
+                CastThinkExitConfig& cfg = out->cast_think_exit;
+                if (const auto f = te->find("enabled"); f != te->end()) {
+                    if (!f->is_boolean()) {
+                        *why = "control vector " + path + ": cast.think_exit.enabled must be boolean";
+                        return RAD_E_INVAL;
+                    }
+                    cfg.enabled = f->get<bool>();
+                }
+                auto read_int = [&](const char* k1, const char* k2, int32_t* dst,
+                                    int64_t lo, int64_t hi) -> int {
+                    auto f = te->find(k1);
+                    if (f == te->end() && k2) f = te->find(k2);
+                    if (f == te->end() || f->is_null()) return RAD_OK;
+                    if (!f->is_number_integer()) {
+                        *why = "control vector " + path + ": cast.think_exit." + std::string(k1) +
+                               " must be an integer";
+                        return RAD_E_INVAL;
+                    }
+                    const int64_t val = f->get<int64_t>();
+                    if (val < lo || val > hi) {
+                        *why = "control vector " + path + ": cast.think_exit." + std::string(k1) +
+                               " out of range";
+                        return RAD_E_INVAL;
+                    }
+                    *dst = (int32_t) val;
+                    return RAD_OK;
+                };
+                auto read_flt = [&](const char* k1, const char* k2, float* dst,
+                                    float lo, float hi, bool* was_set = nullptr) -> int {
+                    auto f = te->find(k1);
+                    if (f == te->end() && k2) f = te->find(k2);
+                    if (f == te->end() || f->is_null()) return RAD_OK;
+                    if (!f->is_number()) {
+                        *why = "control vector " + path + ": cast.think_exit." + std::string(k1) +
+                               " must be a number";
+                        return RAD_E_INVAL;
+                    }
+                    const float val = (float) f->get<double>();
+                    if (!std::isfinite(val) || val < lo || val > hi) {
+                        *why = "control vector " + path + ": cast.think_exit." + std::string(k1) +
+                               " out of range";
+                        return RAD_E_INVAL;
+                    }
+                    *dst = val;
+                    if (was_set) *was_set = true;
+                    return RAD_OK;
+                };
+                RAD_TRY(read_int("think_close_token", "think_close_token_id",
+                                 &cfg.think_close_token, -1, 10000000));
+                RAD_TRY(read_int("min_think_tokens", nullptr, &cfg.min_think_tokens, 0, 1048576));
+                RAD_TRY(read_int("pid_gate_index", nullptr, &cfg.pid_gate_index, -1,
+                                 kCastMaxTokenGates - 1));
+                RAD_TRY(read_flt("pid_threshold", "pid_u_threshold", &cfg.pid_threshold, 0.0f, 100.0f));
+                RAD_TRY(read_flt("pid_full", nullptr, &cfg.pid_full, 0.0f, 100.0f,
+                                 &out->cast_think_exit_pid_full_set));
+                RAD_TRY(read_int("max_think_tokens", "soft_think_budget", &cfg.max_think_tokens, 0,
+                                 1048576));
+                RAD_TRY(read_int("reserve_output_tokens", nullptr, &cfg.reserve_output_tokens, 0,
+                                 1048576));
+                RAD_TRY(read_int("ramp_tokens", nullptr, &cfg.ramp_tokens, 1, 1048576));
+                RAD_TRY(read_flt("bias_start", "base_boost", &cfg.bias_start, 0.0f, 100.0f));
+                RAD_TRY(read_flt("bias_max", "max_boost", &cfg.bias_max, 0.0f, 100.0f));
+                if (cfg.bias_max < cfg.bias_start) {
+                    *why = "control vector " + path + ": cast.think_exit.bias_max must be >= bias_start";
+                    return RAD_E_INVAL;
                 }
             }
         }
@@ -914,6 +988,17 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             ch = fnv(&out->cast_post_tool_token, sizeof(out->cast_post_tool_token), ch);
         if (out->cast_prefill_suffix_k > 0)
             ch = fnv(&out->cast_prefill_suffix_k, sizeof(out->cast_prefill_suffix_k), ch);
+        /* Stage-2 zero-KV </think> sampler exit: pure sampler logit bias, touches zero KV state,
+         * so it deliberately leaves cast_salt (prefix-cache identity) unchanged. */
+        out->cast_think_exit = pj.cast_think_exit;
+        if (!pj.cast_think_exit_pid_full_set &&
+            out->cast_think_exit.pid_gate_index >= 0 &&
+            (size_t) out->cast_think_exit.pid_gate_index < out->cast_gates.size()) {
+            const float umax = out->cast_gates[(size_t) out->cast_think_exit.pid_gate_index].u_max;
+            if (std::isfinite(umax) && umax > out->cast_think_exit.pid_threshold)
+                out->cast_think_exit.pid_full = umax;
+        }
+        out->cast_think_exit.sanitize();
         out->cast_salt = ch | 1ull;
         return RAD_OK;
     }
@@ -1466,7 +1551,7 @@ void cast_pack_gate_table(const std::vector<CastTokenGateConfig>& gates,
 int cast_pid_commit_rows(const std::vector<CastTokenGateConfig>& gates,
                          int stride, int card, int max_slots,
                          const float* row_scores, int n_committed_rows,
-                         float* pid_state) {
+                         float* pid_state, float* pid_last_u) {
     if (!row_scores || !pid_state || card < 0 || card >= max_slots ||
         n_committed_rows <= 0 || stride <= 0)
         return 0;
@@ -1482,6 +1567,16 @@ int cast_pid_commit_rows(const std::vector<CastTokenGateConfig>& gates,
             float I_next = g.gamma * st[0] + e;
             if (I_next < 0.0f) I_next = 0.0f;
             if (I_next > g.i_max) I_next = g.i_max;
+            if (pid_last_u) {
+                const float p_term = g.kp * (e > 0.0f ? e : 0.0f);
+                const float i_term = g.ki * I_next;
+                const float d_err  = e - st[1];
+                const float d_term = g.kd * (d_err > 0.0f ? d_err : 0.0f);
+                float u = p_term + i_term + d_term;
+                if (u < 0.0f) u = 0.0f;
+                if (u > g.u_max) u = g.u_max;
+                pid_last_u[(size_t)(card * stride + k)] = u;
+            }
             st[0] = I_next;
             st[1] = e;
             ++updated;

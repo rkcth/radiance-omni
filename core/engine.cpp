@@ -1412,6 +1412,9 @@ void Engine::rank_loop(int index) {
                 if (bst >= 0) {
                     /* The scored rows first: the sampler may rewrite a row in place. */
                     if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
+                    /* Stage-2 zero-KV </think> sampler logit bias (empty when disabled -> 0 overhead). */
+                    if (s >= 0 && b->draft_pass == 0 && !think_exit_rows_.empty())
+                        s = issue_think_exit_rows(r);
                     if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
                     if (s < 0) {
                         RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
@@ -1454,9 +1457,9 @@ int Engine::prepare_release(const RadBatch* b) {
 int Engine::issue_ahead(const RadBatch** out) {
     *out = nullptr;
     if (!pipelining_) return RAD_OK;
-    /* Commit-only CAST PID token gates update device gate_state after sched_.commit(res), so the
-     * next step must wait for committed (I_slot, e_prev) upload rather than issuing ahead. */
-    if (cvec_.has_cast_gates()) return RAD_OK;
+    /* Commit-only CAST PID token gates and Stage-2 </think> exit read committed state after
+     * sched_.commit(res), so the next step waits for commit rather than issuing ahead. */
+    if (cvec_.has_cast_gates() || cvec_.has_think_exit()) return RAD_OK;
     /* A flex release or a quiet window waits for a step boundary with nothing in flight. */
     if (flex_pending_.load(std::memory_order_acquire) || quiet_pending_.load(std::memory_order_acquire))
         return RAD_OK;
@@ -1632,6 +1635,7 @@ int Engine::step_loop() {
         }
         so.n_rows = logit_row;
         if (const int ss = stage_scored_rows(plan, so, cancel); ss < 0) return fail_loop(ss);
+        stage_think_exit_rows(plan, so);
 
         /* The sampler's host work, run while the ranks enqueue (see build_mu_ in engine.h). It
          * touches only request state and host grammar automata; Sampler::run issues the uploads
@@ -2171,6 +2175,8 @@ int Engine::cast_pid_commit_step(const StepPlan& plan, const StepOut& so,
     if (!cvec_.has_cast_gates() || cast_pid_copied_rows_ <= 0 ||
         !cast_pid_scores_h_ || !cast_pid_state_h_)
         return RAD_OK;
+    if (cast_pid_last_u_.size() < (size_t)(kCastMaxSeqSlots * kCastMaxTokenGates))
+        cast_pid_last_u_.assign((size_t)(kCastMaxSeqSlots * kCastMaxTokenGates), 0.0f);
     bool dirty = false;
     int64_t row_base = 0;
     for (size_t i = 0; i < plan.e.size(); ++i) {
@@ -2180,8 +2186,10 @@ int Engine::cast_pid_commit_step(const StepPlan& plan, const StepOut& so,
             row_base < cast_pid_copied_rows_) {
             const int card = e.card;
             float* card_st = cast_pid_state_h_ + (size_t)(card * kCastMaxTokenGates * 2);
+            float* card_u  = cast_pid_last_u_.data() + (size_t)(card * kCastMaxTokenGates);
             if (e.is_prefill && e.ctx_len == 0) {
                 std::memset(card_st, 0, (size_t)(kCastMaxTokenGates * 2) * sizeof(float));
+                std::memset(card_u,  0, (size_t)(kCastMaxTokenGates) * sizeof(float));
                 dirty = true;
             }
             const int avail = (int) std::min<int64_t>(n_tok, cast_pid_copied_rows_ - row_base);
@@ -2194,11 +2202,13 @@ int Engine::cast_pid_commit_step(const StepPlan& plan, const StepOut& so,
             }
             const float* scores_row = cast_pid_scores_h_ + (size_t)(row_base * kCastMaxTokenGates);
             if (cast_pid_commit_rows(cvec_.cast_gates, kCastMaxTokenGates, card, kCastMaxSeqSlots,
-                                     scores_row, n_commit, cast_pid_state_h_) > 0) {
+                                     scores_row, n_commit, cast_pid_state_h_,
+                                     cast_pid_last_u_.data()) > 0) {
                 dirty = true;
             }
             if (i < so.eos.size() && so.eos[i]) {
                 std::memset(card_st, 0, (size_t)(kCastMaxTokenGates * 2) * sizeof(float));
+                std::memset(card_u,  0, (size_t)(kCastMaxTokenGates) * sizeof(float));
                 dirty = true;
             }
         }
@@ -2217,6 +2227,143 @@ int Engine::cast_pid_commit_step(const StepPlan& plan, const StepOut& so,
         }
     }
     if (ranks_.size() > 1 && ranks_[0]) (void) rad_dev_set(ranks_[0]->device);
+    return RAD_OK;
+}
+
+/* Stage-2 Zero-KV `</think>` sampler logit-bias exit: computes per-row boosts from strictly
+ * committed (in_think, t_think, pid_u) while ranks are parked. Disabled by default -> immediate
+ * return with zero overhead. */
+void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
+    think_exit_rows_.clear();
+    if (!cvec_.has_think_exit() || so.n_rows <= 0) return;
+    const CastThinkExitConfig& cfg = cvec_.cast_think_exit;
+    const float gate_u_max =
+        (cfg.pid_gate_index >= 0 && (size_t) cfg.pid_gate_index < cvec_.cast_gates.size())
+            ? cvec_.cast_gates[(size_t) cfg.pid_gate_index].u_max
+            : 1.0f;
+
+    auto prompt_closed = [](const Request* r) -> bool {
+        if (!r || !r->sp.reasoning.known() || r->sp.reasoning.starts_open) return false;
+        const int32_t close_tok = r->sp.reasoning.close;
+        const size_t n = r->prompt.size();
+        const size_t start = n > 6 ? n - 6 : 0;
+        for (size_t pi = start; pi < n; ++pi)
+            if (r->prompt[pi] == close_tok) return true;
+        return false;
+    };
+
+    for (size_t i = 0; i < plan.e.size(); ++i) {
+        const StepEntry& e = plan.e[i];
+        if (!e.produces_token || i >= so.first_row.size() || so.first_row[i] < 0) continue;
+        const Request* r = e.req;
+        if (!r || !r->use_cast || !r->sp.reasoning.known() || prompt_closed(r)) continue;
+
+        const int32_t close_tok = (cfg.think_close_token >= 0)
+                                      ? cfg.think_close_token
+                                      : (r->sp.reasoning.close >= 0 ? r->sp.reasoning.close
+                                                                    : think_exit_default_tok_);
+        if (close_tok < 0 || close_tok >= meta_.n_vocab) continue;
+
+        /* Replay strictly committed tokens (r->output); rejected drafts never mutate state. */
+        ReasoningCount base_rc;
+        base_rc.start(r->sp.reasoning);
+        for (size_t oi = 0; oi < r->output.size(); ++oi) {
+            base_rc.push(r->sp.reasoning, r->output[oi]);
+            if (base_rc.st == ReasoningCount::Done) break;
+        }
+        if (base_rc.st == ReasoningCount::Done) continue;
+
+        float pid_u = 0.0f;
+        if (cfg.pid_gate_index >= 0 && e.card >= 0 && e.card < kCastMaxSeqSlots &&
+            !cast_pid_last_u_.empty()) {
+            const size_t u_idx = (size_t)(e.card * kCastMaxTokenGates + cfg.pid_gate_index);
+            if (u_idx < cast_pid_last_u_.size()) pid_u = cast_pid_last_u_[u_idx];
+        }
+
+        const int n_pos = 1 + std::max<int>(0, e.n_spec);
+        for (int k = 0; k < n_pos; ++k) {
+            ReasoningCount cur = base_rc;
+            int64_t draft_depth = 0;
+            if (k > 0 && e.draft && e.n_draft > 0) {
+                if (plan.spec_is_tree && e.draft_parent) {
+                    /* Walk tree ancestors from node k back to anchor 0, then replay in order. */
+                    int32_t chain[64];
+                    int clen = 0;
+                    int node = k;
+                    while (node > 0 && node <= e.n_draft && clen < 64) {
+                        chain[clen++] = e.draft[node - 1];
+                        node = e.draft_parent[node - 1];
+                    }
+                    draft_depth = clen;
+                    for (int ci = clen - 1; ci >= 0 && cur.st != ReasoningCount::Done; --ci)
+                        cur.push(r->sp.reasoning, chain[ci]);
+                } else {
+                    const int lim = std::min(k, (int) e.n_draft);
+                    draft_depth = lim;
+                    for (int di = 0; di < lim && cur.st != ReasoningCount::Done; ++di)
+                        cur.push(r->sp.reasoning, e.draft[di]);
+                }
+            }
+            const bool in_think = (cur.st == ReasoningCount::Think) ||
+                                  (cur.st == ReasoningCount::Lead && r->output.empty() && k == 0 &&
+                                   r->sp.reasoning.starts_open);
+            if (!in_think) continue;
+            const int64_t t_think = (cur.st == ReasoningCount::Think) ? cur.body : 0;
+            const int64_t t_gen   = (int64_t) r->output.size() + draft_depth;
+            const float boost = cast_think_exit_boost(cfg, true, t_think, pid_u, gate_u_max,
+                                                      t_gen, (int64_t) r->max_tokens);
+            if (boost > 0.0f)
+                think_exit_rows_.push_back(ThinkExitRow{ so.first_row[i] + k, close_tok, boost });
+        }
+    }
+}
+
+/* Apply staged `</think>` logit nudges on the owning vocabulary shard right before Sampler::run.
+ * Finite-only (`std::isfinite`) guard ensures `-inf` / `NaN` logits are never altered, and
+ * `sample_mask` inside Sampler::run still overrides forbidden grammar tokens to `-inf`. */
+int Engine::issue_think_exit_rows(Rank& r) {
+    if (think_exit_rows_.empty()) return RAD_OK;
+    const SamplerConfig& scfg = r.sampler.config();
+    const int64_t width = scfg.n_vocab_local;
+    const int64_t voff  = scfg.vocab_off;
+    char* const logits  = static_cast<char*>(r.ctx.buf_ptr(r.program.logits_buf));
+    if (!logits || width <= 0) return RAD_E_STATE;
+
+    std::vector<size_t> active;
+    active.reserve(think_exit_rows_.size());
+    for (size_t i = 0; i < think_exit_rows_.size(); ++i) {
+        const int64_t tok = think_exit_rows_[i].tok;
+        if (tok >= voff && tok < voff + width && think_exit_rows_[i].boost > 0.0f)
+            active.push_back(i);
+    }
+    if (active.empty()) return RAD_OK;
+
+    const RadStream st = r.ctx.stream();
+    std::vector<float> vals(active.size(), 0.0f);
+    for (size_t j = 0; j < active.size(); ++j) {
+        const ThinkExitRow& tr = think_exit_rows_[active[j]];
+        const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
+        RAD_TRY(rad_memcpy_async(&vals[j], logits + elem * (int64_t) sizeof(float),
+                                 sizeof(float), st));
+    }
+    RAD_TRY(rad_stream_sync(st));
+
+    static const bool trace = []() {
+        const char* e = std::getenv("RADIANCE_CAST_TRACE");
+        return e && *e && std::strcmp(e, "0") != 0;
+    }();
+    for (size_t j = 0; j < active.size(); ++j) {
+        const ThinkExitRow& tr = think_exit_rows_[active[j]];
+        float v = vals[j];
+        if (!cast_think_exit_apply_logit(&v, 1, 0, 0, tr.boost)) continue;
+        vals[j] = v;
+        const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
+        RAD_TRY(rad_memcpy_async(logits + elem * (int64_t) sizeof(float), &vals[j],
+                                 sizeof(float), st));
+        if (trace)
+            RAD_INFO("cast trace: think_exit row=%d tok=%d boost=%.3f logit=%.3f",
+                     tr.row, tr.tok, (double) tr.boost, (double) v);
+    }
     return RAD_OK;
 }
 

@@ -1525,4 +1525,180 @@ TEST(cast_prefill_suffix_k_loader_validation_and_salt) {
     CHECK_EQ(load(w, D, L, "cast-psk-hi.gguf", kJsonBadHi, 1).rc, (int) RAD_E_INVAL);
 }
 
+TEST(cast_think_exit_zero_kv_loader_boost_grammar_and_pid_rollback) {
+    /* Stage-2 zero-KV </think> sampler logit-bias exit:
+     *   - Default disabled = 0.0f no-op & identical cast_salt (zero KV prefix-cache invalidation)
+     *   - JSON sidecar parsing + validation (including reserve_output_tokens & pid_gate_index=-1)
+     *   - min_think_tokens hard floor guard
+     *   - PID-triggered smooth ramp, max_think_tokens ceiling, adaptive reserve_output_tokens
+     *   - Auto-disable after </think> (in_think=false)
+     *   - -inf / NaN grammar-mask protection + vocab shard bounds
+     *   - Speculative-decoding rollback exactness via commit-only cast_pid_commit_rows */
+    constexpr int64_t D = 8, L = 4, R = 2, E = 2;
+    GgufWriter w;
+    w.strs.push_back({ "general.architecture", "controlvector" });
+    w.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    w.tensors.push_back({ "router.mu", std::vector<float>((size_t) D, 0.0f), 0 });
+    w.tensors.push_back({ "router.w",  std::vector<float>((size_t) (R * D), 0.25f), R });
+    for (int l = 1; l < L; ++l)
+        w.tensors.push_back({ "direction." + std::to_string(l), std::vector<float>((size_t) (E * D), 0.5f), E });
+
+    const char* kJsonOff = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "route_names": ["r0", "r1"], "expert_names": ["e0", "e1"]
+        }
+    })";
+    const char* kJsonOn = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "route_names": ["r0", "r1"], "expert_names": ["e0", "e1"],
+            "think_exit": {
+                "enabled": true,
+                "think_close_token": 248069,
+                "min_think_tokens": 2048,
+                "pid_gate_index": 0,
+                "pid_threshold": 0.15,
+                "pid_full": 1.15,
+                "max_think_tokens": 10240,
+                "reserve_output_tokens": 2560,
+                "ramp_tokens": 256,
+                "bias_start": 2.0,
+                "bias_max": 15.0
+            }
+        }
+    })";
+    const char* kJsonPureCeiling = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "think_exit": {
+                "enabled": true,
+                "pid_gate_index": -1,
+                "min_think_tokens": 1024,
+                "reserve_output_tokens": 2560,
+                "ramp_tokens": 256,
+                "bias_start": 2.0,
+                "bias_max": 14.0
+            }
+        }
+    })";
+    const char* kJsonBadBias = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+            "think_exit": { "enabled": true, "bias_start": 10.0, "bias_max": 5.0 }
+        }
+    })";
+    const char* kJsonBadRamp = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+            "think_exit": { "enabled": true, "ramp_tokens": 0 }
+        }
+    })";
+
+    const Loaded off_l = load(w, D, L, "cast-te-off.gguf", kJsonOff, 1);
+    const Loaded on_l  = load(w, D, L, "cast-te-on.gguf",  kJsonOn,  1);
+    const Loaded pc_l  = load(w, D, L, "cast-te-pc.gguf",  kJsonPureCeiling, 1);
+    REQUIRE_OK(off_l.rc);
+    REQUIRE_OK(on_l.rc);
+    REQUIRE_OK(pc_l.rc);
+    CHECK(!off_l.cv.has_think_exit());
+    CHECK(on_l.cv.has_think_exit());
+    CHECK(pc_l.cv.has_think_exit());
+    /* Sampler-only: MUST NOT invalidate prefix-cache cast_salt. */
+    CHECK_EQ(off_l.cv.cast_salt, on_l.cv.cast_salt);
+    CHECK_EQ(off_l.cv.cast_salt, pc_l.cv.cast_salt);
+    /* Invalid configs are refused cleanly. */
+    CHECK_EQ(load(w, D, L, "cast-te-bad-bias.gguf", kJsonBadBias, 1).rc, (int) RAD_E_INVAL);
+    CHECK_EQ(load(w, D, L, "cast-te-bad-ramp.gguf", kJsonBadRamp, 1).rc, (int) RAD_E_INVAL);
+
+    const rad::CastThinkExitConfig& c_off = off_l.cv.cast_think_exit;
+    const rad::CastThinkExitConfig& c_on  = on_l.cv.cast_think_exit;
+    const rad::CastThinkExitConfig& c_pc  = pc_l.cv.cast_think_exit;
+    CHECK_EQ(c_on.think_close_token, 248069);
+    CHECK_EQ(c_on.min_think_tokens, 2048);
+    CHECK_EQ(c_on.pid_gate_index, 0);
+    CHECK_EQ(c_on.max_think_tokens, 10240);
+    CHECK_EQ(c_on.reserve_output_tokens, 2560);
+    CHECK_EQ(c_on.ramp_tokens, 256);
+    CHECK_EQ(c_pc.think_close_token, -1);
+    CHECK_EQ(c_pc.pid_gate_index, -1);
+
+    /* 1. Disabled => strictly 0.0f no-op regardless of state. */
+    CHECK_EQ(rad::cast_think_exit_boost(c_off, true, 12000, 1.0f, 1.0f, 15000, 16384), 0.0f);
+
+    /* 2. Auto-disable the exact instant </think> closes (in_think == false). */
+    CHECK_EQ(rad::cast_think_exit_boost(c_on, false, 12000, 1.0f, 1.0f, 15000, 16384), 0.0f);
+
+    /* 3. Hard floor: NEVER fires while t_think < min_think_tokens even at max PID or reserve. */
+    CHECK_EQ(rad::cast_think_exit_boost(c_on, true, 2047, 5.0f, 1.0f, 15000, 16384), 0.0f);
+
+    /* 4. PID trigger smooth ramp: threshold=0.15 -> 2.0, mid=0.65 -> 8.5, full=1.15 -> 15.0. */
+    CHECK_EQ(rad::cast_think_exit_boost(c_on, true, 3000, 0.14f, 1.0f, 3000, 16384), 0.0f);
+    CHECK(std::fabs(rad::cast_think_exit_boost(c_on, true, 3000, 0.15f, 1.0f, 3000, 16384) - 2.0f) < 1e-4f);
+    CHECK(std::fabs(rad::cast_think_exit_boost(c_on, true, 3000, 0.65f, 1.0f, 3000, 16384) - 8.5f) < 1e-4f);
+    CHECK(std::fabs(rad::cast_think_exit_boost(c_on, true, 3000, 1.15f, 1.0f, 3000, 16384) - 15.0f) < 1e-4f);
+    CHECK(std::fabs(rad::cast_think_exit_boost(c_on, true, 3000, 4.00f, 1.0f, 3000, 16384) - 15.0f) < 1e-4f);
+
+    /* 5. Absolute max_think_tokens=10240 safety ceiling ramp across ramp_tokens=256 (PID=0). */
+    CHECK_EQ(rad::cast_think_exit_boost(c_on, true, 10239, 0.0f, 1.0f, 10239, 32768), 0.0f);
+    CHECK(std::fabs(rad::cast_think_exit_boost(c_on, true, 10240, 0.0f, 1.0f, 10240, 32768) - 2.0f) < 1e-4f);
+    CHECK(std::fabs(rad::cast_think_exit_boost(c_on, true, 10368, 0.0f, 1.0f, 10368, 32768) - 8.5f) < 1e-4f);
+    CHECK(std::fabs(rad::cast_think_exit_boost(c_on, true, 10496, 0.0f, 1.0f, 10496, 32768) - 15.0f) < 1e-4f);
+
+    /* 6. Adaptive reserve_output_tokens=2560 (pid_gate_index=-1):
+     *    For max_tokens=16384, ramp starts at 16384 - 2560 - 256 = 13568 and saturates at 13824. */
+    CHECK_EQ(rad::cast_think_exit_boost(c_pc, true, 5000, 9.9f, 1.0f, 5000, 16384), 0.0f); /* PID off */
+    CHECK_EQ(rad::cast_think_exit_boost(c_pc, true, 13567, 0.0f, 1.0f, 13567, 16384), 0.0f);
+    CHECK(std::fabs(rad::cast_think_exit_boost(c_pc, true, 13568, 0.0f, 1.0f, 13568, 16384) - 2.0f) < 1e-4f);
+    CHECK(std::fabs(rad::cast_think_exit_boost(c_pc, true, 13696, 0.0f, 1.0f, 13696, 16384) - 8.0f) < 1e-4f);
+    CHECK(std::fabs(rad::cast_think_exit_boost(c_pc, true, 13824, 0.0f, 1.0f, 13824, 16384) - 14.0f) < 1e-4f);
+    /* Tiny max_tokens <= reserve_output_tokens or unlimited (0) does NOT fire reserve ramp. */
+    CHECK_EQ(rad::cast_think_exit_boost(c_pc, true, 2000, 0.0f, 1.0f, 2000, 2048), 0.0f);
+    CHECK_EQ(rad::cast_think_exit_boost(c_pc, true, 15000, 0.0f, 1.0f, 15000, 0), 0.0f);
+
+    /* 7. Grammar / -inf / NaN mask protection + TP vocab-shard bounds. */
+    std::vector<float> logits = { 1.0f, -std::numeric_limits<float>::infinity(),
+                                  std::numeric_limits<float>::quiet_NaN(), 3.5f };
+    CHECK(!rad::cast_think_exit_apply_logit(logits.data(), 4, 100, 101, 5.0f)); /* -inf untouched */
+    CHECK(std::isinf(logits[1]) && logits[1] < 0.0f);
+    CHECK(!rad::cast_think_exit_apply_logit(logits.data(), 4, 100, 102, 5.0f)); /* NaN untouched */
+    CHECK(std::isnan(logits[2]));
+    CHECK(!rad::cast_think_exit_apply_logit(logits.data(), 4, 100, 99, 5.0f));  /* out-of-shard */
+    CHECK(!rad::cast_think_exit_apply_logit(logits.data(), 4, 100, 104, 5.0f)); /* out-of-shard */
+    CHECK(rad::cast_think_exit_apply_logit(logits.data(), 4, 100, 103, 5.0f));  /* finite in-shard */
+    CHECK(std::fabs(logits[3] - 8.5f) < 1e-5f);
+    CHECK(std::fabs(logits[0] - 1.0f) < 1e-5f); /* untouched sibling logits */
+
+    /* 8. Speculative rollback exactness: committing only 1 accepted row out of 4 speculative rows
+     *    updates pid_last_u from row 0 alone and ignores rejected rows 1..3 completely. */
+    rad::CastTokenGateConfig g;
+    g.kp = 1.0f; g.ki = 0.5f; g.kd = 0.0f; g.gamma = 0.9f;
+    g.i_max = 10.0f; g.u_max = 2.0f; g.threshold = 0.2f;
+    std::vector<rad::CastTokenGateConfig> gates = { g };
+    std::vector<float> pid_state((size_t)(2 * 1 * 2), 0.0f);
+    std::vector<float> pid_last_u((size_t)(2 * 1), 0.0f);
+    const float spec_scores[4] = { 0.30f, 9.99f, 9.99f, 9.99f };
+    CHECK_EQ(rad::cast_pid_commit_rows(gates, 1, /*card=*/1, /*max_slots=*/2,
+                                       spec_scores, /*n_committed_rows=*/1,
+                                       pid_state.data(), pid_last_u.data()), 1);
+    /* Row 0: e = 0.30 - 0.20 = 0.10, I = 0.10, u = 1.0*0.10 + 0.5*0.10 = 0.15.
+     * Rejected rows 1..3 (score=9.99) MUST NOT leak into pid_last_u[1]! */
+    CHECK(std::fabs(pid_last_u[1] - 0.15f) < 1e-5f);
+    CHECK(std::fabs(rad::cast_think_exit_boost(c_on, true, 3000, pid_last_u[1], g.u_max, 3000, 16384) - 2.0f) < 1e-4f);
+    CHECK_EQ(pid_last_u[0], 0.0f); /* untouched sibling card */
+}
+
 RAD_TEST_MAIN()
