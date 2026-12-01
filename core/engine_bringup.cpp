@@ -1152,27 +1152,6 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     return bc;
 }
 
-static int64_t model_hc_streams(const RadModelMeta& m) {
-    const std::string arch = m.arch_id ? m.arch_id : "";
-    auto lookup = [&](const std::string& key) -> int64_t {
-        for (int i = 0; i < m.n_kv; ++i) {
-            if (m.kv_key[i] && key == m.kv_key[i] && m.kv_val[i]) {
-                char* end = nullptr;
-                const long long v = std::strtoll(m.kv_val[i], &end, 10);
-                if (end && *end == '\0' && v >= 1 && v <= 8) return (int64_t) v;
-            }
-        }
-        return 0;
-    };
-    if (!arch.empty()) {
-        if (int64_t v = lookup(arch + ".hc_count"); v > 0) return v;
-        if (int64_t v = lookup(arch + ".hyper_connection.count"); v > 0) return v;
-    }
-    if (int64_t v = lookup("hc_count"); v > 0) return v;
-    if (int64_t v = lookup("hyper_connection.count"); v > 0) return v;
-    return 1;
-}
-
 int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried) {
     const std::string arch = meta_.arch_id ? meta_.arch_id : "";
     const int n = cfg_.control_vector_slots;

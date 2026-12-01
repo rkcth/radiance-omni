@@ -1,6 +1,7 @@
 /* scheduler.cpp -- one decision per step. See scheduler.h for the shape and spec §7.1 for why.
  */
 #include "scheduler.h"
+#include "cvec.h"
 #include "mm/processor.h"
 
 #include "server/sink.h"
@@ -606,7 +607,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
      * its offset names, so it is refused here whichever route built it. */
     {
         const int64_t n_slots = cfg_.control_vector_slots;
-        const int64_t block = prog_->meta.n_layers * prog_->meta.n_embd;
+        const int64_t n_hc = model_hc_streams(prog_->meta);
+        const int64_t block = prog_->meta.n_layers * prog_->meta.n_embd * n_hc;
         const bool slotted = n_slots > 0 && r->sp.use_control_vector;
         const int64_t off = r->cvec_offset;
         const int64_t off2 = r->cvec_offset2;
@@ -958,6 +960,7 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
      * streams to drain (Engine::run_quiet). */
     s.req->cvec_hold.reset();
     s.req->cvec_hold2.reset();
+    s.req->cvec_hold3.reset();
     /* Prompt lookup's index is this text's alone. */
     s.ngram_ix.reset();
     s.suffix_ix.reset();

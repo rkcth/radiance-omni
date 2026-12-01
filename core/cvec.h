@@ -33,6 +33,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -293,6 +294,31 @@ void cast_pack_gate_table(const std::vector<CastTokenGateConfig>& gates,
 /* Pack one slot's conditional projection descriptor ([cond_proj_slot_stride(n_embd)] f32).
  * When !cv.has_condition(), writes condition_layer = -1 and zeros the rest. */
 void cond_proj_pack_slot(const ControlVector& cv, int64_t n_embd, std::vector<float>* out);
+
+/* Number of hyper-connection residual streams declared in `m`'s KV metadata (1 for standard
+ * single-stream models, e.g. 4 for Qwen4-Exp). Single source of truth shared by
+ * `Engine::cvec_slots_bringup` and `Scheduler::add` so slot-block offsets always agree. */
+inline int64_t model_hc_streams(const RadModelMeta& m) {
+    const std::string arch = m.arch_id ? m.arch_id : "";
+    auto lookup = [&](const std::string& key) -> int64_t {
+        if (!m.kv_key || !m.kv_val) return 0;
+        for (int i = 0; i < m.n_kv; ++i) {
+            if (m.kv_key[i] && key == m.kv_key[i] && m.kv_val[i]) {
+                char* end = nullptr;
+                const long long v = std::strtoll(m.kv_val[i], &end, 10);
+                if (end && *end == '\0' && v >= 1 && v <= 8) return (int64_t) v;
+            }
+        }
+        return 0;
+    };
+    if (!arch.empty()) {
+        if (int64_t v = lookup(arch + ".hc_count"); v > 0) return v;
+        if (int64_t v = lookup(arch + ".hyper_connection.count"); v > 0) return v;
+    }
+    if (int64_t v = lookup("hc_count"); v > 0) return v;
+    if (int64_t v = lookup("hyper_connection.count"); v > 0) return v;
+    return 1;
+}
 
 /* Read and validate `path` against a model of `n_embd` and `n_model_layers`. `path`'s own
  * `<stem>.json` supplies `layer_range` and `scale`; one that is not JSON or names a mode other than

@@ -10697,6 +10697,101 @@ TEST(a_two_slot_request_validates_and_releases_both_claims) {
     CHECK_EQ(c2.use_count(), 1L);
 }
 
+TEST(hc_multi_stream_cvec_slots_accept_every_slot_offset_and_refuse_misaligned) {
+    /* Multi-stream model (hc=4, n_layers=4, n_embd=8 => block = 128 elements per slot, 8 slots).
+     * Regression for Scheduler::add previously dividing offsets by n_layers * n_embd (= 32), which
+     * falsely rejected slot index >= 2 (off = 256 -> 256 / 32 = 8 >= 8). */
+    Fixture f;
+    f.build();
+    const char* kv_k[1] = { "qwen4exp.hc_count" };
+    const char* kv_v[1] = { "4" };
+    f.prog.meta.arch_id = "qwen4exp";
+    f.prog.meta.n_layers = 4;
+    f.prog.meta.n_embd = 8;
+    f.prog.meta.n_kv = 1;
+    f.prog.meta.kv_key = kv_k;
+    f.prog.meta.kv_val = kv_v;
+    f.cfg.control_vector_slots = 8;
+    CHECK_OK(f.start());
+
+    constexpr int32_t kBlock = 4 * 8 * 4;  /* 128 elements per slot */
+    auto make_hc_req = [&](int s1, int s2 = -1, int s3 = -1,
+                           std::shared_ptr<void>* h1 = nullptr,
+                           std::shared_ptr<void>* h2 = nullptr,
+                           std::shared_ptr<void>* h3 = nullptr) {
+        auto r = f.request(16, 1);
+        auto c1 = std::make_shared<int>(s1);
+        r->sp.use_control_vector = true;
+        r->cvec_offset = s1 * kBlock;
+        r->cvec_salt = 0x50000001ull + (uint64_t)s1;
+        r->cvec_hold = c1;
+        if (h1) *h1 = c1;
+        if (s2 >= 0) {
+            auto c2 = std::make_shared<int>(s2);
+            r->cvec_on2 = true;
+            r->cvec_offset2 = s2 * kBlock;
+            r->cvec_hold2 = c2;
+            r->cvec_salt ^= (uint64_t)(s2 + 1) * 0x9e3779b97f4a7c15ull;
+            if (h2) *h2 = c2;
+        }
+        if (s3 >= 0) {
+            auto c3 = std::make_shared<int>(s3);
+            r->cvec_on3 = true;
+            r->cvec_offset3 = s3 * kBlock;
+            r->cvec_hold3 = c3;
+            r->cvec_salt ^= (uint64_t)(s3 + 1) * 0xbf58476d1ce4e5b9ull;
+            if (h3) *h3 = c3;
+        }
+        return r;
+    };
+
+    /* Every valid slot 0..7 is accepted (slot 2..7 previously failed!). */
+    for (int s = 0; s < 8; ++s) {
+        std::shared_ptr<void> hold;
+        const uint64_t id = f.add(make_hc_req(s, -1, -1, &hold));
+        REQUIRE(id != 0);
+        CHECK(hold.use_count() > 1);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Finished);
+        CHECK_EQ(hold.use_count(), 1L);
+    }
+
+    /* 3-slot stack spanning slots 0, 2, and 7 is accepted and releases all 3 claims cleanly. */
+    {
+        std::shared_ptr<void> h1, h2, h3;
+        const uint64_t id = f.add(make_hc_req(0, 2, 7, &h1, &h2, &h3));
+        REQUIRE(id != 0);
+        CHECK(h1.use_count() > 1);
+        CHECK(h2.use_count() > 1);
+        CHECK(h3.use_count() > 1);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Finished);
+        CHECK_EQ(h1.use_count(), 1L);
+        CHECK_EQ(h2.use_count(), 1L);
+        CHECK_EQ(h3.use_count(), 1L);
+    }
+
+    /* Old single-stream stride (32, 64, 96) and out-of-range slot 8 (8 * 128 = 1024) are refused. */
+    for (int32_t bad_off : { 32, 64, 96, 8 * kBlock, -kBlock }) {
+        std::shared_ptr<void> hold;
+        auto r = make_hc_req(0, -1, -1, &hold);
+        r->cvec_offset = bad_off;
+        CHECK_EQ(f.add(std::move(r)), (uint64_t)0);
+        CHECK_EQ(hold.use_count(), 1L);
+    }
+    {
+        std::shared_ptr<void> h1, h2, h3;
+        auto r = make_hc_req(0, 2, 7, &h1, &h2, &h3);
+        r->cvec_offset3 = 8 * kBlock;
+        CHECK_EQ(f.add(std::move(r)), (uint64_t)0);
+        CHECK_EQ(h1.use_count(), 1L);
+        CHECK_EQ(h2.use_count(), 1L);
+        CHECK_EQ(h3.use_count(), 1L);
+    }
+}
+
 TEST(a_failed_prefill_and_a_shutdown_drop_slot_claims) {
     Fixture f;
     f.build();
