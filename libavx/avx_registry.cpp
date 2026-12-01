@@ -147,8 +147,9 @@ static const RadOperandSpec oHcWrite[] = { OPD("y"), OPD("inj"), INOUT("h") };
 /* The control vector's projection: one unit direction per layer (f32) and an int32 per-row
  * switch. */
 static const RadParamSpec pHcProject[] = { P_INT("M"), P_INT("n"), P_INT("hc"), P_F64("scale"),
-                                           P_STR("dtype") };
-static const RadOperandSpec oHcProject[] = { INOUT("h"), OPD("v"), OPD("on") };
+                                           P_INTO("layer_idx"), P_INTO("cond_slots"), P_STR("dtype") };
+static const RadOperandSpec oHcProject[] = { INOUT("h"), OPD("v"), OPD("on"),
+                                             OPD_O("cond_on"), OPD_O("cond_tbl"), INOUT_O("cond_state") };
 static const RadParamSpec pHcCastRoute[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("max_slots"),
     P_F64("min_margin"), P_F64O("soft_margin"), P_F64O("top2_min_score"),

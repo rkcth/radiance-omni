@@ -180,6 +180,11 @@ public:
         out.swap(cast_route_slots_);
         return out;
     }
+    std::vector<int32_t> take_cond_proj_trace() {
+        std::vector<int32_t> out;
+        out.swap(cond_proj_trace_);
+        return out;
+    }
 
     /* The last build's slab and offsets on one rank, for the advance. The caller supplies mode,
      * round, slot state and inputs (advance.h). */
@@ -395,6 +400,7 @@ private:
     std::vector<Derived>  derived_;
     CastRuntimeConfig     cast_cfg_{};
     std::vector<int32_t>  cast_route_slots_;
+    std::vector<int32_t>  cond_proj_trace_;
 
     /* Media staging, allocated only when the program declares an encoder (mm_on_).
      *

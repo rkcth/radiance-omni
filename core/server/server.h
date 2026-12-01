@@ -76,6 +76,7 @@ struct Deps {
         std::function<bool()>        get_default;
         std::function<void(bool)>    set_default;
         std::function<bool()>        is_add;
+        std::function<bool()>        has_cond_proj;
         std::function<bool()>        has_cast;
         std::function<uint64_t()>    cast_salt;
         std::function<std::string()> json;

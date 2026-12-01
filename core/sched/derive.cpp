@@ -153,6 +153,72 @@ static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap
     return RAD_OK;
 }
 
+/* [6, max_tok] -- extended layout when conditional projection is available on the model:
+ *   rows 0..2: identical to projection_on_rows (pass 1..3 offset/mode switch)
+ *   rows 3..5: optional per-pass conditional flag `((slot & 0xFF) << 16) | ((card & 0xFF) << 8) | phase`
+ *     0 = unconditional (fast path)
+ *     phase 1 = early prefill token (pos < prompt_len - 1 -> skip, 0.0 perturbation)
+ *     phase 2 = last prompt token   (pos == prompt_len - 1 -> probe at condition_layer, then project if active)
+ *     phase 3 = decode / verify     (pos >= prompt_len -> project if latched active) */
+static int d_projection_on_rows_cond(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
+    const int64_t stride = cap / 6;
+    if (stride < in.n_tok || (cap % 6) != 0) return RAD_E_FULL;
+    static const bool trace = []() {
+        const char* e = std::getenv("RADIANCE_CAST_TRACE");
+        return e && *e && std::strcmp(e, "0") != 0;
+    }();
+    int max_pass = 1;
+    bool any_cond = false;
+    for (int64_t i = 0; i < in.n_seq; ++i) {
+        const StepEntry& e = in.plan->e[(size_t) i];
+        if (e.req && e.req->sp.use_control_vector) {
+            if (e.req->cvec_on3) max_pass = 3;
+            else if (e.req->cvec_on2 && max_pass < 2) max_pass = 2;
+            if (e.req->cvec_cond_slot >= 0 ||
+                (e.req->cvec_on2 && e.req->cvec_cond_slot2 >= 0) ||
+                (e.req->cvec_on3 && e.req->cvec_cond_slot3 >= 0))
+                any_cond = true;
+        }
+    }
+    const int total_rows = any_cond ? (3 + max_pass) : max_pass;
+    std::memset(out, 0, (size_t) ((int64_t)(total_rows - 1) * stride + in.n_tok) * sizeof(int32_t));
+    for (int64_t i = 0; i < in.n_seq; ++i) {
+        const StepEntry& e = in.plan->e[(size_t) i];
+        const Request* r = e.req;
+        if (!r || !r->sp.use_control_vector) continue;
+        const int32_t mag1 = 1 + r->cvec_offset;
+        const int32_t on1 = r->cvec_add ? -mag1 : mag1;
+        const int32_t on2 = r->cvec_on2 ? (r->cvec_add2 ? -(1 + r->cvec_offset2) : (1 + r->cvec_offset2)) : 0;
+        const int32_t on3 = r->cvec_on3 ? (r->cvec_add3 ? -(1 + r->cvec_offset3) : (1 + r->cvec_offset3)) : 0;
+        const int32_t cs[3] = {
+            r->cvec_cond_slot,
+            r->cvec_on2 ? r->cvec_cond_slot2 : -1,
+            r->cvec_on3 ? r->cvec_cond_slot3 : -1
+        };
+        const int64_t prompt_len = (int64_t) r->prompt.size();
+        const int64_t b = in.cu_seqlens[i], end = in.cu_seqlens[i + 1];
+        for (int64_t k = b; k < end && k < in.n_tok; ++k) {
+            out[k] = on1;
+            if (max_pass >= 2) out[stride + k] = on2;
+            if (max_pass >= 3) out[2 * stride + k] = on3;
+            if (!any_cond || e.card < 0 || e.card >= 256 || !in.positions) continue;
+            const int64_t pos = in.positions[k];
+            const int32_t ph = (prompt_len <= 0)
+                ? 3
+                : (pos < prompt_len - 1 ? 1 : (pos == prompt_len - 1 ? 2 : 3));
+            for (int p = 0; p < max_pass; ++p) {
+                if (cs[p] < 0) continue;
+                out[(int64_t)(3 + p) * stride + k] =
+                    ((cs[p] & 0xFF) << 16) | ((e.card & 0xFF) << 8) | ph;
+                if (trace && ph == 2 && in.cond_proj_trace)
+                    in.cond_proj_trace->push_back(((cs[p] & 0xFF) << 16) | (e.card & 0xFF));
+            }
+        }
+    }
+    *n_out = (int64_t)(total_rows - 1) * stride + in.n_tok;
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------- cast_on_rows */
 static bool prompt_closed_think(const Request* r) {
     if (!r || !r->sp.reasoning.known() || r->sp.reasoning.starts_open) return false;
@@ -285,6 +351,8 @@ static const DeriveRow g_rows[] = {
     { "projection_on_rows", d_projection_on_rows,
       "[n_tok] or [3, max_tok] 0 for stock; +(1 + offset) for project, -(1 + offset) for add "
       "(rows 1..2 are optional stacked slots)" },
+    { "projection_on_rows_cond", d_projection_on_rows_cond,
+      "[6, max_tok] rows 0..2 = projection_on_rows; rows 3..5 = conditional projection (slot<<16)|(card<<8)|phase" },
     { "cast_on_rows", d_cast_on_rows,
       "[n_tok] 0 for non-CAST or early prefill; (card<<8)|phase for sequence-latched CAST" },
 };

@@ -1215,7 +1215,22 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
     table.first = 1;
     table.last = (int)meta_.n_layers - 1;
     table.scales = base;
-    table.dir.assign((size_t)n * (size_t)slots->block_elems(), 0.0f);
+    table.cond_n_slots = n;
+    const int64_t cond_dir_off   = cond_proj_dir_elems(n, meta_.n_layers, table.dir_width());
+    const int64_t cond_slot_str  = cond_proj_slot_stride(meta_.n_embd);
+    const int64_t cond_state_off = cond_dir_off + cond_proj_tbl_elems(n, meta_.n_embd);
+    table.dir.assign((size_t) cond_proj_total_elems(n, meta_.n_layers, table.dir_width(), meta_.n_embd), 0.0f);
+    {
+        std::vector<float> empty_rec;
+        cond_proj_pack_slot(ControlVector{}, meta_.n_embd, &empty_rec);
+        for (int s = 0; s < n; ++s) {
+            std::copy(empty_rec.begin(), empty_rec.end(),
+                      table.dir.begin() + (size_t)(cond_dir_off + (int64_t) s * cond_slot_str));
+        }
+        const int64_t score_off = cond_state_off + (int64_t) kCondProjMaxSeqSlots * n;
+        for (int64_t k = 0; k < (int64_t) kCondProjMaxSeqSlots * n; ++k)
+            table.dir[(size_t)(score_off + k)] = std::nanf("");
+    }
     if (!file.empty()) {
         if (cv.mode == CvecMode::Cast) {
             /* CAST lives in its own device allocation alongside the N manual slots, so manual
@@ -1263,6 +1278,9 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
                 return RAD_E_INVAL;
             }
             std::copy(rows.begin(), rows.end(), table.dir.begin());
+            std::vector<float> cond_rec;
+            cond_proj_pack_slot(cv, meta_.n_embd, &cond_rec);
+            std::copy(cond_rec.begin(), cond_rec.end(), table.dir.begin() + (size_t) cond_dir_off);
             table.n_dirs = cv.n_dirs;
             table.path = file;
         }
@@ -1713,8 +1731,28 @@ int Engine::declare() {
             cfg.sanitize();
             cast_cfg_ = cfg;
         }
-        /* With slots each request carries its slot's salt (Request::cvec_salt). */
+        /* With slots each request carries its slot's salt (Request::cvec_salt). Compute the
+         * single-vector salt before appending any conditional projection tail arena. */
         cvec_salt_ = cvec_slots_ ? 0 : control_vector_salt(cvec_);
+        if (!cvec_slots_ && cvec_.has_condition()) {
+            /* Single-vector conditional projection: ensure condition_layer is declared even when
+             * outside [first, last], and append the 1-slot conditional tail arena to cvec_.dir. */
+            if (cvec_.scales[(size_t) cvec_.condition_layer] == 0.0f) {
+                const int64_t dw = cvec_.dir_width();
+                std::fill_n(cvec_.dir.data() + (size_t)(cvec_.condition_layer * dw), (size_t) dw, 0.0f);
+                cvec_.scales[(size_t) cvec_.condition_layer] = 1.0f;
+            }
+            cvec_.cond_n_slots = 1;
+            const int64_t cond_dir_off   = cond_proj_dir_elems(1, cvec_.n_layers, cvec_.dir_width());
+            const int64_t cond_state_off = cond_dir_off + cond_proj_tbl_elems(1, cvec_.n_embd);
+            cvec_.dir.resize((size_t) cond_proj_total_elems(1, cvec_.n_layers, cvec_.dir_width(), cvec_.n_embd), 0.0f);
+            std::vector<float> cond_rec;
+            cond_proj_pack_slot(cvec_, cvec_.n_embd, &cond_rec);
+            std::copy(cond_rec.begin(), cond_rec.end(), cvec_.dir.begin() + (size_t) cond_dir_off);
+            const int64_t score_off = cond_state_off + kCondProjMaxSeqSlots;
+            for (int64_t k = 0; k < kCondProjMaxSeqSlots; ++k)
+                cvec_.dir[(size_t)(score_off + k)] = std::nanf("");
+        }
         /* The request default; --kld-record / --kld-ref score documents with it, as they serve no
          * request that could carry the field. */
         const bool default_on = cfg_.control_vector == "on";

@@ -423,20 +423,39 @@ inline void HyperConn::read(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) con
  *
  * One instance per layer; `declare` emits an op only where the vector steers, so a deployment
  * without a vector declares no op and no buffer. */
+/* Conditional projection tail arena helpers matching core/cvec.h (zero ABI change). */
+enum {
+    HC_COND_MAX_SEQ_SLOTS = 256,
+    HC_COND_HDR_ELEMS     = 16,
+};
+static inline int64_t hc_cond_align16(int64_t x) { return (x + 15ll) & ~15ll; }
+static inline int64_t hc_cond_slot_stride(int64_t n) { return hc_cond_align16(HC_COND_HDR_ELEMS + 2 * n); }
+static inline int64_t hc_cond_dir_elems(int64_t n_slots, int64_t n_layers, int64_t dir_w) {
+    return hc_cond_align16(n_slots * n_layers * dir_w);
+}
+static inline int64_t hc_cond_tbl_elems(int64_t n_slots, int64_t n) {
+    return n_slots * hc_cond_slot_stride(n);
+}
+static inline int64_t hc_cond_state_elems(int64_t n_slots) {
+    return 2ll * HC_COND_MAX_SEQ_SLOTS * n_slots;
+}
+
 struct HcProject {
     rad_op       op = 0;          /* 0: this layer is not steered (or there is no vector) */
     const float* dir = nullptr;    /* this layer's row of the device direction table */
-    rad_buf      on = 0;           /* [3, max_tok] int32: up to 3 stacked passes' per-row switches */
+    const float* cond_tbl = nullptr;
+    float*       cond_state = nullptr;
+    rad_buf      on = 0;           /* [3, max_tok] or [6, max_tok] int32 */
     rad_buf      h = 0;            /* the model's wide stream */
     int64_t      n = 0, hc = 0, max_tok = 0, dir_w = 0;
+    int64_t      layer_idx = 0, cond_slots = 0, cond_tbl_elems = 0, cond_state_elems = 0;
 
     bool steered() const { return op != 0; }
 
     /* The per-token switch, declared once per model as a derived buffer. 0 when the deployment has
      * no vector (or one of another width), which leaves every layer unsteered.
-     * Two rows [2, max_tok] allow stacking a second control-vector slot per request (e.g. project
-     * refusal followed by additive style) without changing kernels or ABI; when no request in the
-     * step stacks a second vector, only row 0 is filled and only pass 1 is issued. */
+     * Rows 0..2 carry up to 3 stacked passes' switches; when conditional projection is enabled
+     * (`(uint64_t)cv->cast_max_slots >> 32 > 0`), rows 3..5 carry per-pass conditional flags. */
     static rad_buf declare_mask(RadBuilder* b, const char* name, const Geom& g,
                                 const RadControlVector* cv) {
         if (!b || g.n_embd <= 0 || g.max_tok <= 0) return 0;
@@ -447,14 +466,15 @@ struct HcProject {
                     name, (long long) cv->n_embd, (long long) g.n_embd);
             return 0;
         }
+        const int64_t cond_n = (int64_t)((uint64_t) cv->cast_max_slots >> 32);
         RadBufDecl d{};
         d.dtype    = RAD_I32;
         d.rank     = 2;
-        d.shape[0] = 3;
+        d.shape[0] = cond_n > 0 ? 6 : 3;
         d.shape[1] = g.max_tok;
         d.kind     = RAD_BUF_DERIVED;
         d.domain   = RAD_DOMAIN_DEVICE;
-        d.derive   = "projection_on_rows";
+        d.derive   = cond_n > 0 ? "projection_on_rows_cond" : "projection_on_rows";
         return rad_decl_buffer(b, name, &d);
     }
 
@@ -469,18 +489,29 @@ struct HcProject {
         const float scale = cv->scales ? cv->scales[(size_t) layer] : 0.0f;
         if (scale == 0.0f) return RAD_OK;
 
-        n       = g.n_embd;
-        hc      = hc_streams;
-        max_tok = g.max_tok;
-        on      = mask;
-        h       = stream;
+        n          = g.n_embd;
+        hc         = hc_streams;
+        max_tok    = g.max_tok;
+        on         = mask;
+        h          = stream;
+        layer_idx  = layer;
         const bool per_stream = (hc_streams > 1) && ((cv->cast_flags & (1u << 14)) != 0);
-        dir_w   = per_stream ? (hc * n) : n;
-        dir     = cv->dir + (size_t) layer * (size_t) dir_w;
+        dir_w      = per_stream ? (hc * n) : n;
+        dir        = cv->dir + (size_t) layer * (size_t) dir_w;
+        cond_slots = (int64_t)((uint64_t) cv->cast_max_slots >> 32);
+        if (cond_slots > 0) {
+            const int64_t dir_off = hc_cond_dir_elems(cond_slots, cv->n_layers, dir_w);
+            cond_tbl_elems   = hc_cond_tbl_elems(cond_slots, n);
+            cond_state_elems = hc_cond_state_elems(cond_slots);
+            cond_tbl         = cv->dir + dir_off;
+            cond_state       = const_cast<float*>(cv->dir) + dir_off + cond_tbl_elems;
+        }
 
         op = rw(b, RAD_OP(b, "hc_project",
                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n), RAD_INT("hc", hc),
-                              RAD_F64("scale", (double) scale), RAD_STR("dtype", g.dtype)),
+                              RAD_F64("scale", (double) scale),
+                              RAD_INT("layer_idx", layer_idx), RAD_INT("cond_slots", cond_slots),
+                              RAD_STR("dtype", g.dtype)),
                    RAD_NOWEIGHTS),
                {h, mask}, {h});
         if (!op) {
@@ -492,29 +523,29 @@ struct HcProject {
         return RAD_OK;
     }
 
-    /* Rows [r0, r0 + rows) of the stream. The whole step is r0 = 0; the pipelined step issues one
-     * call per piece, in the same place in the graph. `RadBatch::control_vector` is a 2-bit mask:
-     * bit 0 issues pass 1 (row 0 of `on`), bit 1 issues pass 2 (row 1 of `on`, at `max_tok`). */
+    /* Rows [r0, r0 + rows) of the stream. `RadBatch::control_vector` bits 0..2 select passes 1..3;
+     * bit 4 (16) indicates at least one pass uses conditional projection gating. */
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
         if (!op || !batch || !(batch->control_vector & 7)) return;
         const int32_t* mask = (const int32_t*) rad_buf_ptr(c_, on);
-        if (batch->control_vector & 1) {
-            RAD_ISSUE_N(c_, op, rows,
-                        brow_slice(h, r0, rows, hc * n),
-                        praw(dir, RAD_F32, dir_w),
-                        praw(mask + r0, RAD_I32, rows));
-        }
-        if (batch->control_vector & 2) {
-            RAD_ISSUE_N(c_, op, rows,
-                        brow_slice(h, r0, rows, hc * n),
-                        praw(dir, RAD_F32, dir_w),
-                        praw(mask + max_tok + r0, RAD_I32, rows));
-        }
-        if (batch->control_vector & 4) {
-            RAD_ISSUE_N(c_, op, rows,
-                        brow_slice(h, r0, rows, hc * n),
-                        praw(dir, RAD_F32, dir_w),
-                        praw(mask + 2 * max_tok + r0, RAD_I32, rows));
+        const bool use_cond = (cond_slots > 0 && cond_tbl && cond_state &&
+                               (batch->control_vector & 16));
+        for (int p = 0; p < 3; ++p) {
+            if (!(batch->control_vector & (1 << p))) continue;
+            if (use_cond) {
+                RAD_ISSUE_N(c_, op, rows,
+                            brow_slice(h, r0, rows, hc * n),
+                            praw(dir, RAD_F32, dir_w),
+                            praw(mask + (int64_t)p * max_tok + r0, RAD_I32, rows),
+                            praw(mask + (int64_t)(3 + p) * max_tok + r0, RAD_I32, rows),
+                            praw(cond_tbl, RAD_F32, cond_tbl_elems),
+                            praw(cond_state, RAD_F32, cond_state_elems));
+            } else {
+                RAD_ISSUE_N(c_, op, rows,
+                            brow_slice(h, r0, rows, hc * n),
+                            praw(dir, RAD_F32, dir_w),
+                            praw(mask + (int64_t)p * max_tok + r0, RAD_I32, rows));
+            }
         }
     }
 };
@@ -582,7 +613,7 @@ struct HcCastRoute {
         n          = g.n_embd;
         hc         = hc_streams;
         n_routes   = cv->cast_n_routes;
-        max_slots  = cv->cast_max_slots;
+        max_slots  = cv->cast_max_slots & 0xFFFFFFFFll;
         ood_rank   = hc_cast_ood_code_to_rank(cv->cast_flags >> 29);
         rtbl_elems = (1 + n_routes) * n + 2 * n_routes + (ood_rank > 0 ? (1 + ood_rank * n) : 0);
         rtbl       = cv->cast_router;
@@ -690,7 +721,7 @@ struct HcCastAdd {
         hc        = hc_streams;
         n_routes  = cv->cast_n_routes;
         n_experts = cv->cast_n_experts;
-        max_slots = cv->cast_max_slots;
+        max_slots = cv->cast_max_slots & 0xFFFFFFFFll;
         const bool per_stream = (hc_streams > 1) && ((cv->cast_flags & (1u << 15)) != 0);
         const bool steer_geom = (cv->cast_flags & (1u << 13)) != 0;
         const bool has_gates  = (cv->cast_flags & (1u << 28)) != 0;

@@ -1867,6 +1867,41 @@ int Engine::step_loop() {
                 }
             }
         }
+        /* Optional conditional projection trace (RADIANCE_CAST_TRACE=1; zero sync when off). */
+        if (cvec_.cond_n_slots > 0 && !cvec_views_.empty() && cvec_views_[0].dir) {
+            const std::vector<int32_t> cp_trace = sched_.take_cond_proj_trace();
+            if (!cp_trace.empty() && !ranks_.empty() && ranks_[0] &&
+                rad_dev_set(ranks_[0]->device) >= 0) {
+                const int n_slots = cvec_.cond_n_slots;
+                const int64_t state_off =
+                    cond_proj_dir_elems(n_slots, cvec_.n_layers, cvec_.dir_width()) +
+                    cond_proj_tbl_elems(n_slots, cvec_.n_embd);
+                const int64_t state_elems = cond_proj_state_elems(n_slots);
+                std::vector<float> state_h((size_t) state_elems, 0.0f);
+                const float* dev_state = cvec_views_[0].dir + state_off;
+                if (rad_memcpy_async(state_h.data(), dev_state, state_elems * 4,
+                                     ranks_[0]->ctx.stream()) >= 0 &&
+                    rad_stream_sync(ranks_[0]->ctx.stream()) >= 0) {
+                    const int32_t* act_h = reinterpret_cast<const int32_t*>(state_h.data());
+                    const float*   sc_h  = state_h.data() + (size_t) kCondProjMaxSeqSlots * (size_t) n_slots;
+                    for (int32_t packed : cp_trace) {
+                        const int slot = (packed >> 16) & 0xFF;
+                        const int card = packed & 0xFF;
+                        if (slot < 0 || slot >= n_slots || card < 0 || card >= kCondProjMaxSeqSlots) continue;
+                        std::string sname = std::to_string(slot);
+                        int clayer = cvec_.condition_layer;
+                        float tau = cvec_.condition_threshold;
+                        bool inv = cvec_.condition_invert;
+                        if (cvec_slots_)
+                            (void) cvec_slots_->slot_cond_meta(slot, &sname, &clayer, &tau, &inv);
+                        const size_t idx = (size_t) card * (size_t) n_slots + (size_t) slot;
+                        RAD_INFO("cond_proj slot=%s card=%d layer=%d score=%.4f tau=%.4f invert=%d active=%d",
+                                 sname.c_str(), card, clayer, (double) sc_h[idx], (double) tau,
+                                 inv ? 1 : 0, (int) act_h[idx]);
+                    }
+                }
+            }
+        }
         /* Queue the drafter's passes behind the step before waiting: the card computes acceptance
          * itself and every pass reads it there (sched/advance.h), so one wait covers the whole
          * step. */
@@ -3429,8 +3464,15 @@ int Engine::cvec_acquire(const std::string& name, CvecSlots::Lease* out, std::st
 /* One rank at a time, each on a stream of its own, as lora_copy. The host copies a park keeps of
  * the table no longer describe it once it is written, so they are dropped on both sides of the
  * write. Only RAD_OK or RAD_E_DEVICE: a failure may leave the block part written. */
-int Engine::cvec_copy(int slot, const std::vector<float>& rows, std::string* err) {
+int Engine::cvec_copy(int slot, const std::vector<float>& rows,
+                      const std::vector<float>& cond_rec, std::string* err) {
     const int64_t bytes = (int64_t)rows.size() * (int64_t)sizeof(float);
+    const bool has_cond_arena = cvec_.cond_n_slots > 0 && !cond_rec.empty();
+    const int64_t cond_off = has_cond_arena
+        ? (cond_proj_dir_elems(cvec_.cond_n_slots, cvec_.n_layers, cvec_.dir_width()) +
+           (int64_t) slot * (int64_t) cond_rec.size())
+        : 0;
+    const int64_t cond_bytes = (int64_t) cond_rec.size() * (int64_t) sizeof(float);
     for (const auto& r : ranks_) {
         const size_t ri = (size_t)r->index;
         const float* dir = ri < cvec_views_.size() ? cvec_views_[ri].dir : nullptr;
@@ -3439,16 +3481,20 @@ int Engine::cvec_copy(int slot, const std::vector<float>& rows, std::string* err
             return RAD_E_DEVICE;
         }
         float* dst = const_cast<float*>(dir) + (size_t)slot * rows.size();
+        float* cdst = has_cond_arena ? (const_cast<float*>(dir) + cond_off) : nullptr;
         RadStream st{};
         if (rad_stream_create(&st, 0) < 0) {
             *err = fmt("rank %zu: no copy stream", ri);
             return RAD_E_DEVICE;
         }
         dev_page_invalidate(dst, bytes);
+        if (cdst) dev_page_invalidate(cdst, cond_bytes);
         int rc = rad_memcpy_async(dst, rows.data(), bytes, st);
+        if (rc >= 0 && cdst) rc = rad_memcpy_async(cdst, cond_rec.data(), cond_bytes, st);
         const int sy = rad_stream_sync(st);
         rad_stream_destroy(st);
         dev_page_invalidate(dst, bytes);
+        if (cdst) dev_page_invalidate(cdst, cond_bytes);
         if (rc < 0 || sy < 0) {
             *err = fmt("rank %zu: the copy into control-vector slot %d failed: %s", ri, slot,
                        rad_dev_last_error());
@@ -3456,10 +3502,13 @@ int Engine::cvec_copy(int slot, const std::vector<float>& rows, std::string* err
         }
     }
     std::copy(rows.begin(), rows.end(), cvec_.dir.begin() + (size_t)slot * rows.size());
+    if (has_cond_arena && (size_t)(cond_off + (int64_t) cond_rec.size()) <= cvec_.dir.size())
+        std::copy(cond_rec.begin(), cond_rec.end(), cvec_.dir.begin() + (size_t) cond_off);
     return RAD_OK;
 }
 
-int Engine::cvec_write(int slot, const std::vector<float>& rows, std::string* err) {
+int Engine::cvec_write(int slot, const std::vector<float>& rows,
+                       const std::vector<float>& cond_rec, std::string* err) {
     /* A step loop that is parked, or resting for a park, sleeps and would never run the copy; a
      * parked model's memory is off the card too. One that is stopping may not pass another step. */
     if (parked() || hold_req_.load(std::memory_order_acquire)) {
@@ -3473,7 +3522,7 @@ int Engine::cvec_write(int slot, const std::vector<float>& rows, std::string* er
     bool touched = false;
     const int rc = run_quiet([&]() -> int {
         touched = true;
-        return cvec_copy(slot, rows, err);
+        return cvec_copy(slot, rows, cond_rec, err);
     });
     if (rc < 0 && !touched) {
         *err = "the engine is stopping or its device fence failed; nothing was written";
@@ -3496,10 +3545,14 @@ int Engine::cvec_upload_bytes(const std::string& name, std::vector<uint8_t> byte
     RAD_TRY(control_vector_load_bytes(std::move(bytes), "upload '" + name + "'",
                                       cvec_slots_->arch(), cvec_slots_->n_embd(),
                                       cvec_slots_->n_layers(), &cv, err, tune, cvec_slots_->n_hc()));
-    const int rc = cvec_slots_->install(name, cv, cvec_writer(), err);
+    const int rc = cvec_slots_->install_cond(name, cv, cvec_cond_writer(), err);
     if (rc == RAD_OK)
-        RAD_INFO("control vectors: '%s' uploaded (%s): layers %d..%d, strength %.3f", name.c_str(),
-                 control_vector_mode_name(cv.mode), cv.first, cv.last, (double)cv.user_scale);
+        RAD_INFO("control vectors: '%s' uploaded (%s): layers %d..%d, strength %.3f%s", name.c_str(),
+                 control_vector_mode_name(cv.mode), cv.first, cv.last, (double)cv.user_scale,
+                 cv.has_condition()
+                     ? fmt(", cond L%d tau=%.3f%s", cv.condition_layer,
+                           (double)cv.condition_threshold, cv.condition_invert ? " inv" : "").c_str()
+                     : "");
     return rc;
 }
 
@@ -3509,17 +3562,21 @@ int Engine::cvec_upload_path(const std::string& name, const std::string& path,
     ControlVector cv;
     RAD_TRY(control_vector_load_upload(path, cvec_slots_->arch(), cvec_slots_->n_embd(),
                                        cvec_slots_->n_layers(), &cv, err, tune, cvec_slots_->n_hc()));
-    const int rc = cvec_slots_->install(name, cv, cvec_writer(), err);
+    const int rc = cvec_slots_->install_cond(name, cv, cvec_cond_writer(), err);
     if (rc == RAD_OK)
-        RAD_INFO("control vectors: '%s' loaded from %s (%s): layers %d..%d, strength %.3f",
+        RAD_INFO("control vectors: '%s' loaded from %s (%s): layers %d..%d, strength %.3f%s",
                  name.c_str(), path.c_str(), control_vector_mode_name(cv.mode),
-                 cv.first, cv.last, (double)cv.user_scale);
+                 cv.first, cv.last, (double)cv.user_scale,
+                 cv.has_condition()
+                     ? fmt(", cond L%d tau=%.3f%s", cv.condition_layer,
+                           (double)cv.condition_threshold, cv.condition_invert ? " inv" : "").c_str()
+                     : "");
     return rc;
 }
 
 int Engine::cvec_retune(const std::string& name, const CvecTune& tune, std::string* err) {
     if (!cvec_slots_) { *err = "this deployment has no control-vector slots"; return RAD_E_UNSUPPORTED; }
-    const int rc = cvec_slots_->retune(name, tune, cvec_writer(), err);
+    const int rc = cvec_slots_->retune_cond(name, tune, cvec_cond_writer(), err);
     if (rc == RAD_OK) RAD_INFO("control vectors: '%s' re-tuned", name.c_str());
     return rc;
 }
@@ -4065,6 +4122,7 @@ int Engine::run_server() {
         d.control_vector.get_default = [this] { return cvec_default_on(); };
         d.control_vector.set_default = [this](bool on) { set_cvec_default(on); };
         d.control_vector.is_add      = [this] { return !cvec_slotted() && cvec_.mode == CvecMode::Add; };
+        d.control_vector.has_cond_proj = [this] { return !cvec_slotted() && cvec_.has_condition(); };
         d.control_vector.has_cast    = [this] { return cvec_.has_cast(); };
         d.control_vector.cast_salt   = [this] { return cvec_.cast_salt; };
         d.control_vector.json        = [this] { return cvec_json(); };

@@ -685,6 +685,7 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s) {
     in.state_chunk = geo_.state_chunk;
     in.cast_cfg = &cast_cfg_;
     in.cast_trace_slots = &cast_route_slots_;
+    in.cond_proj_trace = &cond_proj_trace_;
 
     /* derived_ is sorted by (derivation, group), so an entry matching the previous one on both
      * reuses its result. Different groups never share. */
@@ -1106,12 +1107,20 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             if (ls >= 0 && e.n_tokens > 0) lora_rows = true;
         }
         /* The same rows derive.cpp sets (RadBatch::control_vector):
-         * bit 0 = pass 1, bit 1 = pass 2, bit 2 = pass 3 (manual slots); bit 3 = CAST auto-route. */
+         * bit 0 = pass 1, bit 1 = pass 2, bit 2 = pass 3 (manual slots); bit 3 = CAST auto-route;
+         * bit 4 = conditional projection active on at least one pass. */
         if (e.req && e.n_tokens > 0) {
             if (e.req->sp.use_control_vector) {
                 cvec_rows |= 1;
-                if (e.req->cvec_on2) cvec_rows |= 2;
-                if (e.req->cvec_on3) cvec_rows |= 4;
+                if (e.req->cvec_cond_slot >= 0) cvec_rows |= 16;
+                if (e.req->cvec_on2) {
+                    cvec_rows |= 2;
+                    if (e.req->cvec_cond_slot2 >= 0) cvec_rows |= 16;
+                }
+                if (e.req->cvec_on3) {
+                    cvec_rows |= 4;
+                    if (e.req->cvec_cond_slot3 >= 0) cvec_rows |= 16;
+                }
             }
             if (e.req->use_cast) cvec_rows |= 8;
         }

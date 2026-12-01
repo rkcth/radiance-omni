@@ -665,9 +665,10 @@ static const RadOperandSpec oGdnConvRecurrentUpdateHadTree[] = {
 /* The control vector's projection (r4d_hc_bf16.hip, with the other gated-residual kernels): a bf16
  * stream, one unit f32 direction for every stream, an int32 switch per row. */
 static const RadParamSpec pHcProject[] = { P_INT("M"), P_INT("n"), P_INT("hc"), P_F64("scale"),
-                                           P_STR("dtype") };
+                                           P_INTO("layer_idx"), P_INTO("cond_slots"), P_STR("dtype") };
 static const RadOperandSpec oHcProject[] = {
     { "h", RAD_OPD_INOUT, 0 }, { "v", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
+    { "cond_on", RAD_OPD_IN, 1 }, { "cond_tbl", RAD_OPD_IN, 1 }, { "cond_state", RAD_OPD_INOUT, 1 },
 };
 /* hc 1 is admitted here and nowhere else among the gated-residual rows: the projection steers a
  * plain residual stream too (inkling2's), and the kernel's loop over the streams is the identity

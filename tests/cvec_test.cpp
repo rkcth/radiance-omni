@@ -1313,4 +1313,140 @@ TEST(cast_v3_plus_geom_ood_and_pid_loader_and_commit) {
     CHECK_NEAR(st_spec[(size_t) ((3 * stride + 1) * 2 + 1)], 0.4f, 1e-6);
 }
 
+TEST(conditional_projection_loader_slots_and_retune) {
+    /* Verify conditional projection (mode="project" with condition_layer >= 1):
+     *   - Default condition_w from direction.<condition_layer> (hc=1 and hc=4 stream-averaged),
+     *   - Explicit condition.w and condition.mu GGUF tensors,
+     *   - Refusals (mode=add, threshold out of [-1, 1], layer out of range),
+     *   - CvecSlots install_cond / acquire / json / slot_cond_meta / retune_cond / distinct salts,
+     *   - control_vector_view upper-32-bit cond_n_slots packing alongside CAST max_slots. */
+    const int64_t D = 8, L = 6, hc = 4;
+
+    /* 1) Default condition.w from per-stream direction.2 (averaged across 4 streams). */
+    GgufWriter w;
+    w.strs.push_back({ "general.architecture", "controlvector" });
+    w.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    for (int l = 1; l < L; ++l) {
+        std::vector<float> d((size_t)(hc * D), 0.0f);
+        for (int s = 0; s < hc; ++s) {
+            d[(size_t)(s * D + 0)] = 1.0f;
+            d[(size_t)(s * D + 1)] = (s < 2) ? 1.0f : -1.0f; /* cancels in stream mean! */
+        }
+        w.tensors.push_back({ "direction." + std::to_string(l), std::move(d), 0 });
+    }
+    const char* kCondJson = R"({
+        "mode": "project", "scale": 1.0, "layer_range": [2, 4],
+        "condition_layer": 2, "condition_threshold": 0.15, "condition_invert": false
+    })";
+    const Loaded r1 = load(w, D, L, "cond-default-w.gguf", kCondJson, hc);
+    REQUIRE_OK(r1.rc);
+    CHECK(r1.cv.has_condition());
+    CHECK_EQ(r1.cv.condition_layer, 2);
+    CHECK_NEAR(r1.cv.condition_threshold, 0.15f, 1e-6);
+    CHECK(!r1.cv.condition_invert);
+    CHECK(!r1.cv.condition_has_mu);
+    /* Mean of [1, +1] and [1, -1] is [1, 0, ...], unit-normalized => e0. */
+    CHECK_NEAR(r1.cv.condition_w[0], 1.0f, 1e-6);
+    CHECK_NEAR(r1.cv.condition_w[1], 0.0f, 1e-6);
+
+    /* Unconditional version of the same GGUF must produce a DIFFERENT cache salt. */
+    const Loaded r_uncond = load(w, D, L, "uncond.gguf",
+                                 R"({"mode": "project", "scale": 1.0, "layer_range": [2, 4]})", hc);
+    REQUIRE_OK(r_uncond.rc);
+    CHECK(!r_uncond.cv.has_condition());
+    CHECK(rad::control_vector_salt(r1.cv) != rad::control_vector_salt(r_uncond.cv));
+
+    /* 2) Explicit condition.w and condition.mu tensors. */
+    GgufWriter w2 = w;
+    std::vector<float> cw((size_t) D, 0.0f);
+    cw[3] = 3.0f; cw[4] = 4.0f;
+    std::vector<float> cmu((size_t) D, 0.25f);
+    w2.tensors.push_back({ "condition.w", cw, 0 });
+    w2.tensors.push_back({ "condition.mu", cmu, 0 });
+    const Loaded r2 = load(w2, D, L, "cond-explicit-w.gguf",
+                           R"({"mode": "project", "scale": 1.0, "layer_range": [2, 4],
+                               "condition_layer": 3, "condition_threshold": -0.25, "condition_invert": true})",
+                           hc);
+    REQUIRE_OK(r2.rc);
+    CHECK(r2.cv.has_condition());
+    CHECK(r2.cv.condition_custom_w);
+    CHECK(r2.cv.condition_has_mu);
+    CHECK_EQ(r2.cv.condition_layer, 3);
+    CHECK_NEAR(r2.cv.condition_threshold, -0.25f, 1e-6);
+    CHECK(r2.cv.condition_invert);
+    CHECK_NEAR(r2.cv.condition_w[3], 0.6f, 1e-6);
+    CHECK_NEAR(r2.cv.condition_w[4], 0.8f, 1e-6);
+    CHECK_NEAR(r2.cv.condition_mu[0], 0.25f, 1e-6);
+
+    /* 3) Validation refusals. */
+    CHECK(load(w, D, L, "bad-mode.gguf",
+               R"({"mode": "add", "scale": 1.0, "layer_range": [2, 4], "condition_layer": 2})", hc).rc < 0);
+    CHECK(load(w, D, L, "bad-tau.gguf",
+               R"({"mode": "project", "scale": 1.0, "layer_range": [2, 4], "condition_layer": 2, "condition_threshold": 1.5})", hc).rc < 0);
+    CHECK(load(w, D, L, "bad-layer.gguf",
+               R"({"mode": "project", "scale": 1.0, "layer_range": [2, 4], "condition_layer": 0})", hc).rc < 0);
+    CHECK(load(w, D, L, "bad-layer-hi.gguf",
+               R"({"mode": "project", "scale": 1.0, "layer_range": [2, 4], "condition_layer": 6})", hc).rc < 0);
+
+    /* 4) CvecSlots install_cond / acquire / json / slot_cond_meta / retune_cond. */
+    rad::CvecSlots slots(4, "qwen4exp", D, L, {}, true, hc);
+    std::string err;
+    std::vector<float> last_cond_rec;
+    auto writer = [&](int, const std::vector<float>&, const std::vector<float>& crec, std::string*) {
+        last_cond_rec = crec;
+        return RAD_OK;
+    };
+    CHECK_OK(slots.install_cond("auto-refusal", r1.cv, writer, &err));
+    CHECK_EQ((int64_t) last_cond_rec.size(), rad::cond_proj_slot_stride(D));
+    int32_t packed_layer = 0;
+    std::memcpy(&packed_layer, &last_cond_rec[0], 4);
+    CHECK_EQ(packed_layer, 2);
+    CHECK_NEAR(last_cond_rec[1], 0.15f, 1e-6);
+
+    rad::CvecSlots::Lease lease;
+    CHECK_OK(slots.acquire("auto-refusal", &lease, &err));
+    CHECK_EQ(lease.slot, 0);
+    CHECK_EQ(lease.condition_layer, 2);
+    const uint64_t salt_cond = lease.salt;
+    lease.hold.reset();
+
+    std::string mname; int mlayer = -1; float mtau = 0.0f; bool minv = false;
+    CHECK(slots.slot_cond_meta(0, &mname, &mlayer, &mtau, &minv));
+    CHECK_EQ(mname, std::string("auto-refusal"));
+    CHECK_EQ(mlayer, 2);
+    CHECK_NEAR(mtau, 0.15f, 1e-6);
+    CHECK(!minv);
+    const std::string listing = slots.json();
+    CHECK(listing.find("\"condition_layer\":2") != std::string::npos);
+
+    /* Re-tune to unconditional (-1), then back to layer 3 inverted. */
+    rad::CvecTune to_uncond;
+    to_uncond.condition_layer = -1;
+    CHECK_OK(slots.retune_cond("auto-refusal", to_uncond, writer, &err));
+    std::memcpy(&packed_layer, &last_cond_rec[0], 4);
+    CHECK_EQ(packed_layer, -1);
+    CHECK_OK(slots.acquire("auto-refusal", &lease, &err));
+    CHECK_EQ(lease.condition_layer, -1);
+    CHECK(lease.salt != salt_cond);
+    lease.hold.reset();
+
+    rad::CvecTune to_inv;
+    to_inv.condition_layer = 3;
+    to_inv.condition_threshold = 0.25f;
+    to_inv.condition_invert = true;
+    CHECK_OK(slots.retune_cond("auto-refusal", to_inv, writer, &err));
+    CHECK(slots.slot_cond_meta(0, &mname, &mlayer, &mtau, &minv));
+    CHECK_EQ(mlayer, 3);
+    CHECK_NEAR(mtau, 0.25f, 1e-6);
+    CHECK(minv);
+
+    /* 5) control_vector_view packs cond_n_slots into upper 32 bits of cast_max_slots cleanly. */
+    rad::ControlVector cv_view_test = r1.cv;
+    cv_view_test.cond_n_slots = 8;
+    float dummy = 0.0f;
+    const RadControlVector view = rad::control_vector_view(cv_view_test, &dummy, nullptr);
+    CHECK_EQ((int64_t)((uint64_t) view.cast_max_slots >> 32), (int64_t) 8);
+    CHECK_EQ(view.cast_max_slots & 0xFFFFFFFFll, (int64_t) 0);
+}
+
 RAD_TEST_MAIN()

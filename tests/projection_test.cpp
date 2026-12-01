@@ -2051,4 +2051,323 @@ TEST(cast_v3_commit_only_leaky_pid_speculative_rollback_exact) {
     }
 }
 
+TEST(conditional_projection_parity_and_exact_gating) {
+    /* Verify conditional hc_project across BOTH hc=1 and hc=4, BOTH libref.so and libavx.so:
+     *   - Early prefill (phase=1) and pre-condition layers stay bit-exact 0.0f diff vs unsteered.
+     *   - Below-threshold sequence stays bit-exact 0.0f diff vs unsteered at condition_layer & decode.
+     *   - Above-threshold sequence matches unconditional hc_project bit-for-bit at condition_layer & decode.
+     *   - condition_invert=true activates when cos <= tau and skips when cos > tau. */
+    const RadKernelInfo* k_ref = libref_kernel("hc_project");
+    const RadKernelInfo* k_avx = host_kernel("libavx.so", "hc_project");
+    if (!k_ref || !k_ref->launch || !k_avx || !k_avx->launch)
+        ARTIFACT_MISSING("libref.so and libavx.so with hc_project kernel");
+
+    auto mk = [](void* p, uint32_t dt, int64_t a, int64_t b = 0) {
+        RadTensor t{};
+        t.data = p; t.dtype = dt;
+        if (b > 0) { t.rank = 2; t.shape[0] = a; t.shape[1] = b; t.stride[0] = b; t.stride[1] = 1; }
+        else       { t.rank = 1; t.shape[0] = a; t.stride[0] = 1; }
+        return t;
+    };
+
+    const int64_t n = 16;
+    const int n_slots = 2; /* slot 0: normal (cos >= 0.5); slot 1: inverted (cos <= -0.5) */
+    const int cond_layer = 20;
+    const int64_t cstride = rad::cond_proj_slot_stride(n);
+    std::vector<float> cond_tbl((size_t)(n_slots * cstride), 0.0f);
+
+    /* Pack slot 0: layer=20, tau=0.5, invert=0, has_mu=1, c_hat=e0, mu=[0.5, 0, ...] */
+    rad::ControlVector cv0, cv1;
+    cv0.n_embd = n; cv0.n_layers = 48; cv0.mode = rad::CvecMode::Project;
+    cv0.condition_layer = cond_layer; cv0.condition_threshold = 0.5f;
+    cv0.condition_invert = false; cv0.condition_has_mu = true;
+    cv0.condition_w.assign((size_t)n, 0.0f); cv0.condition_w[0] = 1.0f;
+    cv0.condition_mu.assign((size_t)n, 0.0f); cv0.condition_mu[0] = 0.5f;
+    std::vector<float> rec0;
+    rad::cond_proj_pack_slot(cv0, n, &rec0);
+    std::copy(rec0.begin(), rec0.end(), cond_tbl.begin());
+
+    /* Pack slot 1: layer=20, tau=-0.5, invert=1, has_mu=0, c_hat=e0 */
+    cv1.n_embd = n; cv1.n_layers = 48; cv1.mode = rad::CvecMode::Project;
+    cv1.condition_layer = cond_layer; cv1.condition_threshold = -0.5f;
+    cv1.condition_invert = true; cv1.condition_has_mu = false;
+    cv1.condition_w.assign((size_t)n, 0.0f); cv1.condition_w[0] = 1.0f;
+    std::vector<float> rec1;
+    rad::cond_proj_pack_slot(cv1, n, &rec1);
+    std::copy(rec1.begin(), rec1.end(), cond_tbl.begin() + (size_t)cstride);
+
+    for (const int64_t hc : { (int64_t)1, (int64_t)4 }) {
+        const int64_t hn = hc * n;
+        /* Unit projection direction v (broadcast [n]): e0. */
+        std::vector<float> v((size_t)n, 0.0f);
+        v[0] = 1.0f;
+        const float scale = 1.0f;
+
+        /* 4-row batch:
+         *   row 0 (card=1, slot=0): h_avg - mu = [2.0, 0.5, 0...] -> cos ~ 0.97 >= 0.5 -> ACTIVE
+         *   row 1 (card=2, slot=0): h_avg - mu = [0.0, 2.0, 0...] -> cos = 0.0 < 0.5   -> INACTIVE
+         *   row 2 (card=3, slot=1): h_avg      = [-2.0, 0.2, ...] -> cos ~ -0.99 <= -0.5 -> ACTIVE (invert)
+         *   row 3 (card=4, slot=1): h_avg      = [2.0, 0.2, ...]  -> cos ~ +0.99 > -0.5  -> INACTIVE (invert) */
+        const int64_t M = 4;
+        std::vector<float> h_init((size_t)(M * hn), 0.0f);
+        for (int64_t s = 0; s < hc; ++s) {
+            h_init[(size_t)(0 * hn + s * n + 0)] = 2.5f + 0.1f * (float)s - 0.15f; /* mean 2.5 => -mu=2.0 */
+            h_init[(size_t)(0 * hn + s * n + 1)] = 0.5f;
+            h_init[(size_t)(1 * hn + s * n + 0)] = 0.5f; /* -mu = 0.0 */
+            h_init[(size_t)(1 * hn + s * n + 1)] = 2.0f;
+            h_init[(size_t)(2 * hn + s * n + 0)] = -2.0f;
+            h_init[(size_t)(2 * hn + s * n + 1)] = 0.2f;
+            h_init[(size_t)(3 * hn + s * n + 0)] = 2.0f;
+            h_init[(size_t)(3 * hn + s * n + 1)] = 0.2f;
+        }
+        std::vector<int32_t> on_all(M, 1);
+
+        /* Compute unconditional reference on row 0 and row 2 using the exact same backend! */
+        for (const RadKernelInfo* kp : { k_ref, k_avx }) {
+            std::vector<float> h_uncond = h_init;
+            {
+                const RadParam ps[] = {
+                    RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+                    RAD_F64("scale", scale), RAD_STR("dtype", "f32"),
+                };
+                RadTensor ts[3] = {
+                    mk(h_uncond.data(), RAD_F32, M, hn),
+                    mk(v.data(), RAD_F32, n),
+                    mk(on_all.data(), RAD_I32, M),
+                };
+                RadArgs ar{ ts, 3, ps, 5, nullptr, 0 };
+                CHECK_OK(kp->launch(&ar, nullptr));
+            }
+
+            std::vector<float> cstate((size_t)rad::cond_proj_state_elems(n_slots), 0.0f);
+            auto run_cond = [&](std::vector<float>& h, const std::vector<int32_t>& cond_on, int layer) {
+                const RadParam ps[] = {
+                    RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+                    RAD_F64("scale", scale), RAD_INT("layer_idx", layer),
+                    RAD_INT("cond_slots", n_slots), RAD_STR("dtype", "f32"),
+                };
+                RadTensor ts[6] = {
+                    mk(h.data(), RAD_F32, M, hn),
+                    mk(v.data(), RAD_F32, n),
+                    mk(on_all.data(), RAD_I32, M),
+                    mk(const_cast<int32_t*>(cond_on.data()), RAD_I32, M),
+                    mk(cond_tbl.data(), RAD_F32, (int64_t)cond_tbl.size()),
+                    mk(cstate.data(), RAD_F32, (int64_t)cstate.size()),
+                };
+                RadArgs ar{ ts, 6, ps, 7, nullptr, 0 };
+                CHECK_OK(kp->launch(&ar, nullptr));
+            };
+
+            auto mk_flag = [](int slot, int card, int ph) -> int32_t {
+                return ((slot & 0xFF) << 16) | ((card & 0xFF) << 8) | (ph & 0xF);
+            };
+
+            /* 1) Early prefill (phase=1) at layer 20: zero perturbation & no latch. */
+            std::vector<float> h_early = h_init;
+            run_cond(h_early, { mk_flag(0, 1, 1), mk_flag(0, 2, 1), mk_flag(1, 3, 1), mk_flag(1, 4, 1) },
+                     cond_layer);
+            CHECK_EQ(std::memcmp(h_early.data(), h_init.data(), h_init.size() * sizeof(float)), 0);
+
+            /* 2) Prefill-last (phase=2) at layer 19 (< cond_layer): zero perturbation. */
+            std::vector<float> h_pre = h_init;
+            run_cond(h_pre, { mk_flag(0, 1, 2), mk_flag(0, 2, 2), mk_flag(1, 3, 2), mk_flag(1, 4, 2) },
+                     cond_layer - 1);
+            CHECK_EQ(std::memcmp(h_pre.data(), h_init.data(), h_init.size() * sizeof(float)), 0);
+
+            /* 3) Prefill-last (phase=2) at layer 20 (== cond_layer): probes, latches, and gates! */
+            std::vector<float> h_l20 = h_init;
+            run_cond(h_l20, { mk_flag(0, 1, 2), mk_flag(0, 2, 2), mk_flag(1, 3, 2), mk_flag(1, 4, 2) },
+                     cond_layer);
+            const int32_t* act = reinterpret_cast<const int32_t*>(cstate.data());
+            const float*   sc  = cstate.data() + (size_t)(256 * n_slots);
+            CHECK_EQ(act[1 * n_slots + 0], 1);
+            CHECK_EQ(act[2 * n_slots + 0], 0);
+            CHECK_EQ(act[3 * n_slots + 1], 1);
+            CHECK_EQ(act[4 * n_slots + 1], 0);
+            CHECK(sc[1 * n_slots + 0] > 0.9f);
+            CHECK_NEAR(sc[2 * n_slots + 0], 0.0f, 1e-5);
+            CHECK(sc[3 * n_slots + 1] < -0.9f);
+            CHECK(sc[4 * n_slots + 1] > 0.9f);
+
+            /* Active rows (0 & 2) match unconditional hc_project BIT-FOR-BIT; inactive rows (1 & 3)
+             * stay BIT-EXACT (0.0f diff) vs unsteered h_init! */
+            CHECK_EQ(std::memcmp(h_l20.data() + 0 * hn, h_uncond.data() + 0 * hn, (size_t)hn * 4), 0);
+            CHECK_EQ(std::memcmp(h_l20.data() + 1 * hn, h_init.data()   + 1 * hn, (size_t)hn * 4), 0);
+            CHECK_EQ(std::memcmp(h_l20.data() + 2 * hn, h_uncond.data() + 2 * hn, (size_t)hn * 4), 0);
+            CHECK_EQ(std::memcmp(h_l20.data() + 3 * hn, h_init.data()   + 3 * hn, (size_t)hn * 4), 0);
+
+            /* 4) Decode step (phase=3) at layer 10 (< cond_layer): reads latched state cleanly! */
+            std::vector<float> h_dec = h_init;
+            run_cond(h_dec, { mk_flag(0, 1, 3), mk_flag(0, 2, 3), mk_flag(1, 3, 3), mk_flag(1, 4, 3) }, 10);
+            CHECK_EQ(std::memcmp(h_dec.data() + 0 * hn, h_uncond.data() + 0 * hn, (size_t)hn * 4), 0);
+            CHECK_EQ(std::memcmp(h_dec.data() + 1 * hn, h_init.data()   + 1 * hn, (size_t)hn * 4), 0);
+            CHECK_EQ(std::memcmp(h_dec.data() + 2 * hn, h_uncond.data() + 2 * hn, (size_t)hn * 4), 0);
+            CHECK_EQ(std::memcmp(h_dec.data() + 3 * hn, h_init.data()   + 3 * hn, (size_t)hn * 4), 0);
+        }
+    }
+}
+
+TEST(conditional_projection_stacked_with_cast_auto) {
+    /* Simultaneous stacking of ["auto", "auto-refusal"] on a mixed 2-sequence batch:
+     *   - Seq 0 (card=4): triggers conditional projection (cos ~ 1.0 >= 0.5) AND CAST route 0.
+     *   - Seq 1 (card=5): below conditional projection threshold (cos = 0.0 < 0.5) AND CAST route 1.
+     * Verifies:
+     *   1) projection_on_rows_cond + cast_on_rows derivations produce independent masks,
+     *   2) CAST seq_route and conditional proj_active never clobber each other,
+     *   3) Seq 1 receives pure CAST route 1 steering with 0.0f projection perturbation, while
+     *      Seq 0 receives BOTH conditional projection AND CAST route 0 steering! */
+    const RadKernelInfo* kp = libref_kernel("hc_project");
+    const RadKernelInfo* kr = libref_kernel("hc_cast_route");
+    const RadKernelInfo* ka = libref_kernel("hc_cast_add");
+    if (!kp || !kp->launch || !kr || !kr->launch || !ka || !ka->launch)
+        ARTIFACT_MISSING("libref.so with hc_project, hc_cast_route, and hc_cast_add");
+
+    /* 1) Check projection_on_rows_cond & cast_on_rows derivations on the 2-sequence batch. */
+    const int d_proj_i = rad::derive_index("projection_on_rows_cond");
+    const int d_cast_i = rad::derive_index("cast_on_rows");
+    REQUIRE(d_proj_i >= 0 && d_cast_i >= 0);
+
+    rad::Request r0, r1;
+    r0.prompt = { 10, 11, 12 };
+    r0.sp.use_control_vector = true;
+    r0.cvec_offset = 0;
+    r0.cvec_cond_slot = 0;
+    r0.use_cast = true;
+
+    r1.prompt = { 20, 21, 22 };
+    r1.sp.use_control_vector = true;
+    r1.cvec_offset = 0;
+    r1.cvec_cond_slot = 0;
+    r1.use_cast = true;
+
+    rad::StepPlan plan;
+    plan.n_tok = 2; /* prefill-last token (pos=2) of seq 0 (card=4) and seq 1 (card=5) */
+    rad::StepEntry e0{}, e1{};
+    e0.req = &r0; e0.card = 4; e0.n_tokens = 1; e0.is_prefill = true; e0.ctx_len = 2;
+    e1.req = &r1; e1.card = 5; e1.n_tokens = 1; e1.is_prefill = true; e1.ctx_len = 2;
+    plan.e = { e0, e1 };
+    const int32_t cu[3] = { 0, 1, 2 };
+    const int32_t pos[2] = { 2, 2 };
+
+    rad::DeriveInput in;
+    in.plan = &plan; in.cu_seqlens = cu; in.positions = pos; in.n_tok = 2; in.n_seq = 2;
+    std::vector<int32_t> pmask(6 * 4, 0);
+    std::vector<int32_t> cmask(4, 0);
+    int64_t n_out = 0;
+    CHECK_OK(rad::derive_row(d_proj_i)->fn(in, pmask.data(), (int64_t)pmask.size(), &n_out));
+    CHECK_OK(rad::derive_row(d_cast_i)->fn(in, cmask.data(), (int64_t)cmask.size(), &n_out));
+    CHECK_EQ(pmask[0], 1);
+    CHECK_EQ(pmask[1], 1);
+    CHECK_EQ(pmask[3 * 4 + 0], (0 << 16) | (4 << 8) | 2);
+    CHECK_EQ(pmask[3 * 4 + 1], (0 << 16) | (5 << 8) | 2);
+    CHECK_EQ(cmask[0] & 0xF, 5);
+    CHECK_EQ((cmask[0] >> 8) & 0xFFF, 4);
+    CHECK_EQ(cmask[1] & 0xF, 5);
+    CHECK_EQ((cmask[1] >> 8) & 0xFFF, 5);
+
+    /* 2) Run hc_project -> hc_cast_route -> hc_cast_add at layer 20 (same layer for both!). */
+    const int64_t n = 16, hc = 4, hn = hc * n, R = 2, E = 2, S = 256 + 16;
+    const int n_slots = 1;
+    auto mk = [](void* p, uint32_t dt, int64_t a, int64_t b = 0) {
+        RadTensor t{};
+        t.data = p; t.dtype = dt;
+        if (b > 0) { t.rank = 2; t.shape[0] = a; t.shape[1] = b; t.stride[0] = b; t.stride[1] = 1; }
+        else       { t.rank = 1; t.shape[0] = a; t.stride[0] = 1; }
+        return t;
+    };
+
+    /* Refusal direction = e0; CAST route 0 probes e1, route 1 probes e2; experts add along e5 / e6. */
+    std::vector<float> proj_v((size_t)n, 0.0f); proj_v[0] = 1.0f;
+    rad::ControlVector cv_ref;
+    cv_ref.n_embd = n; cv_ref.n_layers = 48; cv_ref.mode = rad::CvecMode::Project;
+    cv_ref.condition_layer = 20; cv_ref.condition_threshold = 0.5f;
+    cv_ref.condition_w = proj_v;
+    std::vector<float> cond_tbl;
+    rad::cond_proj_pack_slot(cv_ref, n, &cond_tbl);
+    std::vector<float> cond_state((size_t)rad::cond_proj_state_elems(n_slots), 0.0f);
+
+    std::vector<float> rtbl((size_t)((1 + R) * n + 2 * R), 0.0f);
+    rtbl[(size_t)((1 + 0) * n + 1)] = 1.0f; /* route 0 -> e1 */
+    rtbl[(size_t)((1 + 1) * n + 2)] = 1.0f; /* route 1 -> e2 */
+    std::vector<float> cdir((size_t)(E * n), 0.0f);
+    cdir[(size_t)(0 * n + 5)] = 0.75f; /* expert 0 adds +0.75 to dim 5 */
+    cdir[(size_t)(1 * n + 6)] = -0.5f; /* expert 1 adds -0.50 to dim 6 */
+    std::vector<int32_t> rmap = { 0, 0, 0,  1, 1, 1 };
+    std::vector<int32_t> seq_route((size_t)S, -1);
+
+    /* Row 0 (card=4): strong e0 (+3.0 -> refusal active!) + e1 (+1.0 -> CAST route 0).
+     * Row 1 (card=5): zero e0 (0.0 -> refusal inactive!) + e2 (+2.0 -> CAST route 1). */
+    std::vector<float> h((size_t)(2 * hn), 0.0f);
+    for (int64_t s = 0; s < hc; ++s) {
+        h[(size_t)(0 * hn + s * n + 0)] = 3.0f;
+        h[(size_t)(0 * hn + s * n + 1)] = 1.0f;
+        h[(size_t)(1 * hn + s * n + 2)] = 2.0f;
+    }
+    const std::vector<float> h_before = h;
+
+    /* Issue hc_project (conditional), then hc_cast_route, then hc_cast_add! */
+    {
+        const RadParam ps[] = {
+            RAD_INT("M", 2), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_F64("scale", 1.0), RAD_INT("layer_idx", 20), RAD_INT("cond_slots", n_slots),
+            RAD_STR("dtype", "f32"),
+        };
+        RadTensor ts[6] = {
+            mk(h.data(), RAD_F32, 2, hn), mk(proj_v.data(), RAD_F32, n),
+            mk(pmask.data(), RAD_I32, 2), mk(pmask.data() + 3 * 4, RAD_I32, 2),
+            mk(cond_tbl.data(), RAD_F32, (int64_t)cond_tbl.size()),
+            mk(cond_state.data(), RAD_F32, (int64_t)cond_state.size()),
+        };
+        RadArgs ar{ ts, 6, ps, 7, nullptr, 0 };
+        CHECK_OK(kp->launch(&ar, nullptr));
+    }
+    {
+        const RadParam ps[] = {
+            RAD_INT("M", 2), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_routes", R), RAD_INT("max_slots", S),
+            RAD_F64("min_margin", 0.0), RAD_F64("soft_margin", 0.0), RAD_STR("dtype", "f32"),
+        };
+        RadTensor ts[4] = {
+            mk(h.data(), RAD_F32, 2, hn), mk(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            mk(cmask.data(), RAD_I32, 2), mk(seq_route.data(), RAD_I32, S),
+        };
+        RadArgs ar{ ts, 4, ps, 8, nullptr, 0 };
+        CHECK_OK(kr->launch(&ar, nullptr));
+    }
+    {
+        const RadParam ps[] = {
+            RAD_INT("M", 2), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_routes", R), RAD_INT("n_experts", E), RAD_INT("max_slots", S),
+            RAD_INT("post_router", 1), RAD_STR("dtype", "f32"),
+        };
+        RadTensor ts[5] = {
+            mk(h.data(), RAD_F32, 2, hn), mk(cdir.data(), RAD_F32, E * n),
+            mk(rmap.data(), RAD_I32, R * 3), mk(seq_route.data(), RAD_I32, S),
+            mk(cmask.data(), RAD_I32, 2),
+        };
+        RadArgs ar{ ts, 5, ps, 8, nullptr, 0 };
+        CHECK_OK(ka->launch(&ar, nullptr));
+    }
+
+    /* Check latched state independence: both CAST routes AND conditional projection flags match! */
+    const int32_t* cact = reinterpret_cast<const int32_t*>(cond_state.data());
+    CHECK_EQ(cact[4 * n_slots + 0], 1);
+    CHECK_EQ(cact[5 * n_slots + 0], 0);
+    CHECK_EQ(seq_route[4], 0);
+    CHECK_EQ(seq_route[5], 1);
+
+    /* Row 0: refusal projected out (dim 0 == 0.0) AND CAST expert 0 added (+0.75 on dim 5). */
+    for (int64_t s = 0; s < hc; ++s) {
+        CHECK_NEAR(h[(size_t)(0 * hn + s * n + 0)], 0.0f, 1e-5);
+        CHECK_NEAR(h[(size_t)(0 * hn + s * n + 1)], 1.0f, 1e-5);
+        CHECK_NEAR(h[(size_t)(0 * hn + s * n + 5)], 0.75f, 1e-5);
+        CHECK_NEAR(h[(size_t)(0 * hn + s * n + 6)], 0.0f, 1e-5);
+        /* Row 1: zero refusal perturbation (dim 0 == 0.0, dim 2 == 2.0) AND CAST expert 1 (-0.50 on dim 6). */
+        CHECK_EQ(h[(size_t)(1 * hn + s * n + 0)], h_before[(size_t)(1 * hn + s * n + 0)]);
+        CHECK_EQ(h[(size_t)(1 * hn + s * n + 2)], h_before[(size_t)(1 * hn + s * n + 2)]);
+        CHECK_NEAR(h[(size_t)(1 * hn + s * n + 5)], 0.0f, 1e-5);
+        CHECK_NEAR(h[(size_t)(1 * hn + s * n + 6)], -0.50f, 1e-5);
+    }
+}
+
 RAD_TEST_MAIN()

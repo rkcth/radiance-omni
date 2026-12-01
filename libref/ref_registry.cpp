@@ -135,8 +135,9 @@ static const RadParamSpec pHcWrite[] = { P_INT("M"), P_INT("n"), P_INT("hc"), P_
  * and a per-row switch. `v` is f32 whatever the stream's dtype is, because the engine uploads
  * the table in f32; `on` is an int32 row mask (core derive.cpp's `projection_on_rows`). */
 static const RadParamSpec pHcProject[] = { P_INT("M"), P_INT("n"), P_INT("hc"), P_F64("scale"),
-                                           P_STR("dtype") };
-static const RadOperandSpec oHcProject[] = { INOUT("h"), OPD("v"), OPD("on") };
+                                           P_INTO("layer_idx"), P_INTO("cond_slots"), P_STR("dtype") };
+static const RadOperandSpec oHcProject[] = { INOUT("h"), OPD("v"), OPD("on"),
+                                             OPD_O("cond_on"), OPD_O("cond_tbl"), INOUT_O("cond_state") };
 static const RadParamSpec pHcCastRoute[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("max_slots"),
     P_F64("min_margin"), P_F64O("soft_margin"), P_F64O("top2_min_score"),

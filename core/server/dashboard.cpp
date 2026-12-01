@@ -168,6 +168,36 @@ bool tune_from_query(const HttpRequest& req, CvecTune* out, std::string* why) {
         }
         out->strength = s;
     }
+    if (const auto it = req.query.find("condition_layer"); it != req.query.end()) {
+        const std::string& v = it->second;
+        if (v == "-1") {
+            out->condition_layer = -1;
+        } else if (v.empty() || v.size() > 6 || v.find_first_not_of("0123456789") != std::string::npos) {
+            *why = "condition_layer must be -1 or a layer number";
+            return false;
+        } else {
+            out->condition_layer = std::stoi(v);
+        }
+    }
+    if (const auto it = req.query.find("condition_threshold"); it != req.query.end()) {
+        const std::string& v = it->second;
+        char* end = nullptr;
+        const float t = std::strtof(v.c_str(), &end);
+        if (v.empty() || end != v.c_str() + v.size() || !std::isfinite(t) || t < -1.0f || t > 1.0f) {
+            *why = "condition_threshold must be a finite number in [-1.0, 1.0]";
+            return false;
+        }
+        out->condition_threshold = t;
+    }
+    if (const auto it = req.query.find("condition_invert"); it != req.query.end()) {
+        const std::string& v = it->second;
+        if (v == "1" || v == "true") out->condition_invert = true;
+        else if (v == "0" || v == "false") out->condition_invert = false;
+        else {
+            *why = "condition_invert must be true or false";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -206,6 +236,28 @@ bool tune_from_json(const json& body, CvecTune* out, std::string* why) {
             return false;
         }
         out->strength = (float)s;
+    }
+    if (const auto it = body.find("condition_layer"); it != body.end() && !it->is_null()) {
+        if (!it->is_number_integer() || it->get<double>() < -1 || it->get<double>() > 999999) {
+            *why = "condition_layer must be -1 or a layer number";
+            return false;
+        }
+        out->condition_layer = it->get<int>();
+    }
+    if (const auto it = body.find("condition_threshold"); it != body.end() && !it->is_null()) {
+        const double t = it->is_number() ? it->get<double>() : 0.0;
+        if (!it->is_number() || !std::isfinite(t) || t < -1.0 || t > 1.0) {
+            *why = "condition_threshold must be a finite number in [-1.0, 1.0]";
+            return false;
+        }
+        out->condition_threshold = (float)t;
+    }
+    if (const auto it = body.find("condition_invert"); it != body.end() && !it->is_null()) {
+        if (!it->is_boolean()) {
+            *why = "condition_invert must be a boolean";
+            return false;
+        }
+        out->condition_invert = it->get<bool>();
     }
     return true;
 }
@@ -278,7 +330,8 @@ HttpResponse Server::handle_control_vectors(const HttpRequest& req) {
             for (const auto& [key, value] : body.items()) {
                 (void)value;
                 if (key != "model" && key != "strength" && key != "first" && key != "last" &&
-                    key != "mode" && !(upload && (key == "name" || key == "path")))
+                    key != "mode" && key != "condition_layer" && key != "condition_threshold" &&
+                    key != "condition_invert" && !(upload && (key == "name" || key == "path")))
                     return bad("unknown field '" + key + "'");
             }
             if (!tune_from_json(body, &tune, &why)) return bad(why);
@@ -290,7 +343,8 @@ HttpResponse Server::handle_control_vectors(const HttpRequest& req) {
                 if (!control_vector_name_ok(n->get<std::string>())) return bad(kCvecNameRule);
                 rc = cv.upload_path(n->get<std::string>(), p->get<std::string>(), tune, &why);
             } else {
-                if (tune.empty()) return bad("give strength, first, last or mode");
+                if (tune.empty())
+                    return bad("give strength, first, last, mode, condition_layer, condition_threshold or condition_invert");
                 rc = cv.retune(param->second, tune, &why);
             }
         }

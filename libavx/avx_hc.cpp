@@ -361,6 +361,57 @@ AVX_KERNEL(hc_project) {
     const int64_t rows = numel(h) / hn;
     if (rows <= 0 || numel(on) < rows) return RAD_E_SHAPE;
 
+    /* Optional conditional projection (Lee et al. 2024 CAST-style gating). */
+    const RadTensor* cond_on    = (a->n_t >= 4 && a->t[3].data) ? &a->t[3] : nullptr;
+    const RadTensor* cond_tbl   = (a->n_t >= 5 && a->t[4].data) ? &a->t[4] : nullptr;
+    const RadTensor* cond_state = (a->n_t >= 6 && a->t[5].data) ? &a->t[5] : nullptr;
+    const int64_t layer_idx  = p_int(a, "layer_idx", 0);
+    const int64_t cond_slots = p_int(a, "cond_slots", 0);
+    const bool has_cond = (cond_on && cond_tbl && cond_state && cond_slots > 0);
+    const int64_t cond_stride = ((16 + 2 * n + 15) & ~15ll);
+    const float*  ctbl_p = nullptr;
+    int32_t*      cact_p = nullptr;
+    float*        csc_p  = nullptr;
+    if (has_cond) {
+        if (numel(cond_on) < rows || numel(cond_tbl) < cond_slots * cond_stride ||
+            numel(cond_state) < 2ll * 256 * cond_slots)
+            return RAD_E_SHAPE;
+        ctbl_p = (const float*) cond_tbl->data;
+        cact_p = (int32_t*) cond_state->data;
+        csc_p  = (float*) cond_state->data + (size_t)(256 * cond_slots);
+        auto f32_i32 = [](float f) { int32_t x = 0; std::memcpy(&x, &f, 4); return x; };
+        const float inv_hc = 1.0f / (float) hc;
+        for (int64_t r = 0; r < rows; ++r) {
+            const int32_t cflag = (int32_t) ldi(cond_on, offlin(cond_on, r));
+            if ((cflag & 0xF) != 2) continue;
+            const int64_t slot = (cflag >> 16) & 0xFF;
+            const int64_t card = (cflag >> 8) & 0xFF;
+            if (slot < 0 || slot >= cond_slots || card < 0 || card >= 256) continue;
+            const float* rec = ctbl_p + (size_t)(slot * cond_stride);
+            const int32_t clayer = f32_i32(rec[0]);
+            if (clayer < 1 || clayer != (int32_t) layer_idx) continue;
+            const float tau    = rec[1];
+            const bool  invert = f32_i32(rec[2]) != 0;
+            const bool  has_mu = f32_i32(rec[3]) != 0;
+            const float* chat  = rec + 16;
+            const float* mu    = rec + 16 + n;
+            const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
+            double dot = 0.0, ss = 0.0;
+            for (int64_t j = 0; j < n; ++j) {
+                float hv = 0.0f;
+                for (int64_t s = 0; s < hc; ++s) hv += ldt(h, hb + (s * n + j) * hs);
+                const float d = hv * inv_hc - (has_mu ? mu[j] : 0.0f);
+                dot += (double) d * (double) chat[j];
+                ss  += (double) d * (double) d;
+            }
+            const float score = (float) (dot / std::sqrt(ss + 1e-12));
+            const int32_t act = (invert ? (score <= tau) : (score >= tau)) ? 1 : 0;
+            const size_t idx = (size_t)(card * cond_slots + slot);
+            cact_p[idx] = act;
+            csc_p[idx]  = score;
+        }
+    }
+
     const int64_t vb = rowoff(v, 0, v_row_n);
     const float* table = nullptr;
     if (v->dtype == RAD_F32 && laststride(v) == 1) {
@@ -378,6 +429,21 @@ AVX_KERNEL(hc_project) {
         const int64_t r = k / hc, c = k % hc;
         const int64_t sw = ldi(on, offlin(on, r));
         if (sw == 0) continue;
+        if (has_cond) {
+            const int32_t cflag = (int32_t) ldi(cond_on, offlin(cond_on, r));
+            if (cflag != 0) {
+                const int ph = cflag & 0xF;
+                const int64_t slot = (cflag >> 16) & 0xFF;
+                const int64_t card = (cflag >> 8) & 0xFF;
+                if (slot < 0 || slot >= cond_slots || card < 0 || card >= 256 || ph == 1) continue;
+                if (ph == 2) {
+                    int32_t clayer = -1;
+                    std::memcpy(&clayer, ctbl_p + (size_t)(slot * cond_stride), 4);
+                    if (clayer < 1 || layer_idx < (int64_t) clayer) continue;
+                }
+                if (cact_p[(size_t)(card * cond_slots + slot)] == 0) continue;
+            }
+        }
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
         const int64_t base = hb + c * n;
         float* hv = scratch_f32((size_t) n);

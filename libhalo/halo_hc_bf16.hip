@@ -357,6 +357,114 @@ void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__
     for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * d[i]);
 }
 
+/* Conditional projection (Lee et al. 2024 CAST-style gating) — Pass 1: probe unmodified h at
+ * condition_layer on prefill-last rows (phase == 2) and latch active[card * cond_slots + slot]
+ * and score[card * cond_slots + slot]. */
+__global__ __launch_bounds__(kThreads)
+void hc_cond_probe_kernel(const unsigned short* __restrict__ h,
+                          const int32_t* __restrict__ cond_on,
+                          const float* __restrict__ cond_tbl,
+                          float* __restrict__ cond_state,
+                          long rows, long n, int hc, long hrow,
+                          int layer_idx, int cond_slots, long cond_stride) {
+    const long r = blockIdx.x;
+    if (r >= rows) return;
+    const int32_t cflag = cond_on[r];
+    if ((cflag & 0xF) != 2) return;
+    const int slot = (cflag >> 16) & 0xFF;
+    const int card = (cflag >> 8) & 0xFF;
+    if (slot < 0 || slot >= cond_slots || card < 0 || card >= 256) return;
+
+    const float* rec = cond_tbl + (long)slot * cond_stride;
+    const int clayer = __float_as_int(rec[0]);
+    if (clayer < 1 || clayer != layer_idx) return;
+    const float tau    = rec[1];
+    const bool  invert = __float_as_int(rec[2]) != 0;
+    const bool  has_mu = __float_as_int(rec[3]) != 0;
+    const float* chat  = rec + 16;
+    const float* mu    = rec + 16 + n;
+
+    const unsigned short* hp = h + r * hrow;
+    const float inv_hc = 1.0f / (float)hc;
+    float dot = 0.0f, ss = 0.0f;
+    for (long j = threadIdx.x; j < n; j += kThreads) {
+        float hv = 0.0f;
+        for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+        const float d = hv * inv_hc - (has_mu ? mu[j] : 0.0f);
+        dot += d * chat[j];
+        ss  += d * d;
+    }
+    __shared__ float s_dot[kWaves], s_ss[kWaves];
+    const float wd = halo_wave_sum(dot);
+    const float ws = halo_wave_sum(ss);
+    if ((threadIdx.x % kWave) == 0) {
+        s_dot[threadIdx.x / kWave] = wd;
+        s_ss[threadIdx.x / kWave]  = ws;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float td = 0.0f, ts = 0.0f;
+        for (int k = 0; k < kWaves; ++k) { td += s_dot[k]; ts += s_ss[k]; }
+        const float score = td * rsqrtf(ts + 1e-12f);
+        const int32_t act = (invert ? (score <= tau) : (score >= tau)) ? 1 : 0;
+        const long idx = (long)card * cond_slots + slot;
+        reinterpret_cast<int32_t*>(cond_state)[idx] = act;
+        cond_state[(long)256 * cond_slots + idx] = score;
+    }
+}
+
+/* Conditional projection — Pass 2: identical arithmetic to hc_project_kernel, gated by
+ * active[card * cond_slots + slot] whenever cond_on[r] != 0. */
+__global__ __launch_bounds__(kThreads)
+void hc_project_cond_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
+                            const int32_t* __restrict__ on,
+                            const int32_t* __restrict__ cond_on,
+                            const float* __restrict__ cond_tbl,
+                            const float* __restrict__ cond_state,
+                            long rows, long n, long hrow, long vstride, float scale,
+                            int layer_idx, int cond_slots, long cond_stride) {
+    const long r = blockIdx.y;
+    if (r >= rows) return;
+    const int32_t sw = on[r];
+    if (sw == 0) return;
+    const int32_t cflag = cond_on[r];
+    if (cflag != 0) {
+        const int ph   = cflag & 0xF;
+        const int slot = (cflag >> 16) & 0xFF;
+        const int card = (cflag >> 8) & 0xFF;
+        if (slot < 0 || slot >= cond_slots || card < 0 || card >= 256 || ph == 1) return;
+        if (ph == 2) {
+            const int clayer = __float_as_int(cond_tbl[(long)slot * cond_stride]);
+            if (clayer < 1 || layer_idx < clayer) return;
+        }
+        const int32_t act = reinterpret_cast<const int32_t*>(cond_state)[(long)card * cond_slots + slot];
+        if (act == 0) return;
+    }
+    const long s = (long)blockIdx.x;
+    unsigned short* hp = h + r * hrow + s * n;
+    if (sw < 0) {
+        const float* __restrict__ d = v + (-(long)sw - 1) + s * vstride;
+        for (long i = threadIdx.x; i < n; i += kThreads)
+            hp[i] = f2bf(bf2f(hp[i]) + scale * d[i]);
+        return;
+    }
+    const float* __restrict__ d = v + ((long)sw - 1) + s * vstride;
+    float acc = 0.0f;
+    for (long i = threadIdx.x; i < n; i += kThreads) acc += bf2f(hp[i]) * d[i];
+    __shared__ float s_g[kWaves];
+    const float w = halo_wave_sum(acc);
+    if ((threadIdx.x % kWave) == 0) s_g[threadIdx.x / kWave] = w;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float g = 0.0f;
+        for (int k = 0; k < kWaves; ++k) g += s_g[k];
+        s_g[0] = g * scale;
+    }
+    __syncthreads();
+    const float g = s_g[0];
+    for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * d[i]);
+}
+
 /* ============================================================== hc_cast_route
  *
  * Sequence-latched CAST router (mode="cast"): on rows with (on[r] & 0xF) in {1, 5, 6} (last prefill
@@ -913,7 +1021,7 @@ extern "C" int halo_rad_hc_write(const RadArgs* a, RadStream stream) {
     return erc;
 }
 
-enum { HCP_H = 0, HCP_V, HCP_ON };
+enum { HCP_H = 0, HCP_V, HCP_ON, HCP_COND_ON, HCP_COND_TBL, HCP_COND_STATE };
 
 /* The control vector's projection. `v` is one layer's unit direction, [n], used for EVERY stream
  * (the dot is per stream against the same direction): a [hc, n] table is refused here rather than
@@ -932,11 +1040,34 @@ extern "C" int halo_rad_hc_project(const RadArgs* a, RadStream stream) {
         return HALO_NO(RAD_E_STRIDE);
     if (halo_rows_pitch(on, 1, &onrows) < 0 || onrows < rows) return HALO_NO(RAD_E_STRIDE);
     const long vstride = (hc > 1 && vrows == hc) ? (long)n : 0L;
+    const float sc = (float)halo_getf(a, "scale", 1.0);
+
+    const RadTensor* cond_on    = halo_opt(a, HCP_COND_ON);
+    const RadTensor* cond_tbl   = halo_opt(a, HCP_COND_TBL);
+    const RadTensor* cond_state = halo_opt(a, HCP_COND_STATE);
+    const int layer_idx  = (int)halo_geti_or(a, "layer_idx", 0);
+    const int cond_slots = (int)halo_geti_or(a, "cond_slots", 0);
+    if (cond_on && cond_on->data && cond_tbl && cond_tbl->data &&
+        cond_state && cond_state->data && cond_slots > 0) {
+        HALO_DT(cond_on, RAD_I32); HALO_DT(cond_tbl, RAD_F32); HALO_DT(cond_state, RAD_F32);
+        const long cond_stride = (long)((16 + 2 * n + 15) & ~15ll);
+        const int prc = HALO_EMIT(stream, hc_cond_probe_kernel, dim3((unsigned)rows), dim3(kThreads), 0,
+                                  (const unsigned short*)h->data, (const int32_t*)cond_on->data,
+                                  (const float*)cond_tbl->data, (float*)cond_state->data,
+                                  (long)rows, (long)n, (int)hc, (long)hrow,
+                                  layer_idx, cond_slots, cond_stride);
+        if (prc != RAD_OK) return prc;
+        return HALO_EMIT(stream, hc_project_cond_kernel, dim3((unsigned)hc, (unsigned)rows),
+                         dim3(kThreads), 0, (unsigned short*)h->data, (const float*)v->data,
+                         (const int32_t*)on->data, (const int32_t*)cond_on->data,
+                         (const float*)cond_tbl->data, (const float*)cond_state->data,
+                         (long)rows, (long)n, (long)hrow, vstride, sc,
+                         layer_idx, cond_slots, cond_stride);
+    }
 
     return HALO_EMIT(stream, hc_project_kernel, dim3((unsigned)hc, (unsigned)rows), dim3(kThreads),
-                    0, (unsigned short*)h->data, (const float*)v->data,
-                    (const int32_t*)on->data, (long)rows, (long)n, (long)hrow, vstride,
-                    (float)halo_getf(a, "scale", 1.0));
+                     0, (unsigned short*)h->data, (const float*)v->data,
+                     (const int32_t*)on->data, (long)rows, (long)n, (long)hrow, vstride, sc);
 }
 
 enum { HCRT_H = 0, HCRT_RTBL, HCRT_ON, HCRT_SEQ, HCRT_TOK, HCRT_OOD };

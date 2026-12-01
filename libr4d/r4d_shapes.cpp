@@ -566,7 +566,20 @@ extern "C" int r4d_shape_hc_write(const RadParam* p, int n_p, int operand, RadOp
  * per-row switch. The switch is an index domain: 0 or 1. */
 extern "C" int r4d_shape_hc_project(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t cs = pi(p, n_p, "cond_slots");
     const uint32_t D = dt_act(p, n_p, "dtype");
+    if (cs > 0) {
+        const int64_t cstride = ((16 + 2 * n + 15) & ~15ll);
+        const RadOpdDesc l[] = {
+            opd(D, M, hc * n),                                  /* h, in place */
+            opd((uint32_t) RAD_F32, n),                         /* v */
+            opd_idx(M, 1, 1, 0),                                /* on: 0 or 1 */
+            opd_idx(M, 1, 1, 0),                                /* cond_on */
+            opd((uint32_t) RAD_F32, cs * cstride),              /* cond_tbl */
+            opd((uint32_t) RAD_F32, 2 * 256 * cs),              /* cond_state */
+        };
+        R4D_PICK(l);
+    }
     const RadOpdDesc l[] = {
         opd(D, M, hc * n),                                  /* h, in place */
         opd((uint32_t) RAD_F32, n),                         /* v */

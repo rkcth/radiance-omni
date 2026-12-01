@@ -1040,11 +1040,14 @@ private:
      * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
     std::unique_ptr<CvecSlots>     cvec_slots_;
     int  cvec_slots_bringup(const std::string& file, const std::string& tried);
-    int  cvec_write(int slot, const std::vector<float>& rows, std::string* err);
-    int  cvec_copy(int slot, const std::vector<float>& rows, std::string* err);
-    CvecSlots::Writer cvec_writer() {
-        return [this](int slot, const std::vector<float>& rows, std::string* err) {
-            return cvec_write(slot, rows, err);
+    int  cvec_write(int slot, const std::vector<float>& rows, const std::vector<float>& cond_rec,
+                    std::string* err);
+    int  cvec_copy(int slot, const std::vector<float>& rows, const std::vector<float>& cond_rec,
+                   std::string* err);
+    CvecSlots::CondWriter cvec_cond_writer() {
+        return [this](int slot, const std::vector<float>& rows, const std::vector<float>& cond_rec,
+                      std::string* err) {
+            return cvec_write(slot, rows, cond_rec, err);
         };
     }
     uint64_t                       cvec_salt_ = 0;

@@ -57,6 +57,42 @@ inline constexpr int     kCastMaxExperts     = 16;
 inline constexpr int     kCastMaxTokenGates  = 4;
 inline constexpr int     kCastMaxOodRank     = 128;
 
+/* Conditional projection (Lee et al. 2024 CAST-style gating on any mode="project" slot).
+ * Tail arena appended inside `cv->dir` past `cond_n_slots * n_layers * dir_w` floats (zero ABI
+ * change to RadControlVector; `cond_n_slots` is encoded in the upper 32 bits of `cast_max_slots`).
+ * Per-slot descriptor layout (`cond_proj_slot_stride(n_embd)` floats, 64B aligned):
+ *   [0] = condition_layer (i32 bits; -1 = unconditional)
+ *   [1] = condition_threshold (f32 tau in [-1, 1])
+ *   [2] = condition_invert (i32 bits; 0 = cos >= tau, 1 = cos <= tau)
+ *   [3] = condition_has_mu (i32 bits; 0 or 1)
+ *   [4..15] = reserved (0)
+ *   [16 .. 16 + n_embd - 1] = c_hat[n_embd] (unit-normalized f32)
+ *   [16 + n_embd .. 16 + 2*n_embd - 1] = mu[n_embd] (f32; zeros when has_mu == 0)
+ * Followed immediately by `cond_state` (`2 * 256 * cond_n_slots` floats):
+ *   [0 .. 256 * cond_n_slots - 1]                  = int32_t active[card * cond_n_slots + slot]
+ *   [256 * cond_n_slots .. 2 * 256 * cond_n_slots] = float   score [card * cond_n_slots + slot] */
+inline constexpr int     kCondProjMaxSeqSlots = 256;
+inline constexpr int64_t kCondProjHeaderElems = 16;
+
+inline int64_t cond_proj_align16(int64_t x) { return (x + 15ll) & ~15ll; }
+inline int64_t cond_proj_slot_stride(int64_t n_embd) {
+    return cond_proj_align16(kCondProjHeaderElems + 2 * n_embd);
+}
+inline int64_t cond_proj_dir_elems(int n_slots, int64_t n_layers, int64_t dir_w) {
+    return cond_proj_align16((int64_t) n_slots * n_layers * dir_w);
+}
+inline int64_t cond_proj_tbl_elems(int n_slots, int64_t n_embd) {
+    return (int64_t) n_slots * cond_proj_slot_stride(n_embd);
+}
+inline int64_t cond_proj_state_elems(int n_slots) {
+    return 2ll * kCondProjMaxSeqSlots * (int64_t) n_slots;
+}
+inline int64_t cond_proj_total_elems(int n_slots, int64_t n_layers, int64_t dir_w, int64_t n_embd) {
+    return cond_proj_dir_elems(n_slots, n_layers, dir_w) +
+           cond_proj_tbl_elems(n_slots, n_embd) +
+           cond_proj_align16(cond_proj_state_elems(n_slots));
+}
+
 /* CAST v3+ inject_mode values (0 = default legacy additive, 0% overhead). */
 enum : int32_t {
     kCastInjectAdditive              = 0,
@@ -126,12 +162,19 @@ enum class CvecMode : uint8_t { Project = 0, Add = 1, Cast = 2 };
 const char* control_vector_mode_name(CvecMode m);
 bool        control_vector_mode_parse(const std::string& s, CvecMode* out);
 
-/* A caller's own layer range, strength and mode, each in place of the package JSON's where given. */
+/* A caller's own layer range, strength, mode, and optional conditional projection settings, each
+ * in place of the package JSON's where given. */
 struct CvecTune {
     std::optional<int>      first, last;
     std::optional<float>    strength;
     std::optional<CvecMode> mode;
-    bool empty() const { return !first && !last && !strength && !mode; }
+    std::optional<int>      condition_layer;      /* -1 = unconditional; 1..n_layers-1 = conditional */
+    std::optional<float>    condition_threshold;  /* cosine threshold tau in [-1.0, 1.0] */
+    std::optional<bool>     condition_invert;     /* false => cos >= tau; true => cos <= tau */
+    bool empty() const {
+        return !first && !last && !strength && !mode &&
+               !condition_layer && !condition_threshold && !condition_invert;
+    }
 };
 
 /* What a loaded vector keeps on the host, before it is uploaded per rank. `dir` is
@@ -151,6 +194,16 @@ struct ControlVector {
     float   user_scale = 1.0f;
     CvecMode mode = CvecMode::Project;
     std::string path;
+
+    /* Conditional projection (mode == CvecMode::Project; condition_layer < 0 => unconditional). */
+    int                condition_layer     = -1;
+    float              condition_threshold = 0.0f;
+    bool               condition_invert    = false;
+    bool               condition_has_mu    = false;
+    bool               condition_custom_w  = false; /* true if explicit condition.w tensor was in GGUF */
+    std::vector<float> condition_w;                 /* [n_embd] f32 unit-normalized probe direction */
+    std::vector<float> condition_mu;                /* [n_embd] f32 optional mean (zeros if !has_mu) */
+    int                cond_n_slots        = 0;     /* >0 when dir carries the conditional tail arena */
 
     /* CAST auto-routing package (populated when mode == CvecMode::Cast, or attached alongside slots). */
     bool                     cast_loaded = false;
@@ -187,6 +240,10 @@ struct ControlVector {
     std::vector<float>               cast_gate_tbl;               /* [80 + (1 + 4) * n_embd] f32 (header + cfg + mu + W) */
 
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
+    bool has_condition() const {
+        return mode == CvecMode::Project && condition_layer >= 1 &&
+               (int64_t) condition_w.size() == n_embd;
+    }
     bool has_cast() const { return cast_loaded && cast_n_routes > 0 && cast_n_experts > 0; }
     bool has_cast_ood() const { return has_cast() && cast_ood_rank > 0 && cast_ood_max_dist > 0.0f; }
     bool has_cast_gates() const { return has_cast() && !cast_gates.empty() && !cast_gate_tbl.empty(); }
@@ -231,6 +288,10 @@ void cast_pack_gate_table(const std::vector<CastTokenGateConfig>& gates,
                           int gate_layer, int64_t n_embd,
                           const float* mu, const float* w,
                           int stride, std::vector<float>* out);
+
+/* Pack one slot's conditional projection descriptor ([cond_proj_slot_stride(n_embd)] f32).
+ * When !cv.has_condition(), writes condition_layer = -1 and zeros the rest. */
+void cond_proj_pack_slot(const ControlVector& cv, int64_t n_embd, std::vector<float>* out);
 
 /* Read and validate `path` against a model of `n_embd` and `n_model_layers`. `path`'s own
  * `<stem>.json` supplies `layer_range` and `scale`; one that is not JSON or names a mode other than
@@ -331,10 +392,12 @@ inline constexpr const char* kCvecNameRule =
  * again or removed. Thread-safe; changes are serialised among themselves. */
 class CvecSlots {
 public:
-    /* Copies `rows` (n_layers * n_embd f32) into slot `slot` on every rank, at a point where no
-     * step is on the card. RAD_OK; RAD_E_STATE when it declined and wrote nothing; any other
+    /* Copies `rows` (n_layers * n_embd * n_hc f32) into slot `slot` on every rank, at a point where
+     * no step is on the card. RAD_OK; RAD_E_STATE when it declined and wrote nothing; any other
      * error means the slot's bytes are unknown. */
-    using Writer = std::function<int(int slot, const std::vector<float>& rows, std::string* err)>;
+    using Writer     = std::function<int(int slot, const std::vector<float>& rows, std::string* err)>;
+    using CondWriter = std::function<int(int slot, const std::vector<float>& rows,
+                                         const std::vector<float>& cond_rec, std::string* err)>;
 
     /* A request's claim on a slot. `offset` is the block's first element in the table. */
     struct Lease {
@@ -342,6 +405,7 @@ public:
         int32_t               offset = 0;
         uint64_t              salt = 0;
         CvecMode              mode = CvecMode::Project;
+        int                   condition_layer = -1; /* -1 = unconditional; >=1 = conditional project */
         std::shared_ptr<void> hold;
     };
 
@@ -376,10 +440,16 @@ public:
      * (nothing touched), RAD_E_STATE (in use), RAD_E_FULL (no free slot), else the writer's. */
     int install(const std::string& name, const ControlVector& cv, const Writer& write,
                 std::string* err);
-    /* Change a loaded vector's range or strength from its kept directions. RAD_E_NOTFOUND, and
-     * otherwise as install. */
+    int install_cond(const std::string& name, const ControlVector& cv, const CondWriter& write,
+                     std::string* err);
+    /* Change a loaded vector's range, strength, or condition settings from its kept directions.
+     * RAD_E_NOTFOUND, and otherwise as install. */
     int retune(const std::string& name, const CvecTune& tune, const Writer& write,
                std::string* err);
+    int retune_cond(const std::string& name, const CvecTune& tune, const CondWriter& write,
+                    std::string* err);
+    /* Lookup conditional metadata by numeric slot index (for RADIANCE_CAST_TRACE=1). */
+    bool slot_cond_meta(int slot, std::string* name, int* layer, float* tau, bool* invert) const;
     /* Free the slot. The card is not written: no request can name the block, and the next upload
      * overwrites it. RAD_E_NOTFOUND or RAD_E_STATE, the latter also for the default slot while
      * *default_on, the runtime default, is set. */

@@ -772,16 +772,19 @@ struct Request {
     int32_t              cvec_offset = 0;
     uint64_t             cvec_salt = 0;
     bool                 cvec_add = false;
+    int32_t              cvec_cond_slot = -1;   /* >=0: conditional projection slot index [0..63] */
     std::shared_ptr<void> cvec_hold;
     /* Optional second and third stacked control-vector slots (applied in order after pass 1 on
      * every steered layer, e.g. ["refusal", "prose-spare", "<custom>"]). */
     bool                 cvec_on2 = false;
     int32_t              cvec_offset2 = 0;
     bool                 cvec_add2 = false;
+    int32_t              cvec_cond_slot2 = -1;
     std::shared_ptr<void> cvec_hold2;
     bool                 cvec_on3 = false;
     int32_t              cvec_offset3 = 0;
     bool                 cvec_add3 = false;
+    int32_t              cvec_cond_slot3 = -1;
     std::shared_ptr<void> cvec_hold3;
     /* Sequence-latched CAST auto-routing (mode="cast"); independent of manual slots above so
      * manual overrides like ["refusal", "prose-spare", "custom"] never trigger CAST, while
