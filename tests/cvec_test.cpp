@@ -1449,4 +1449,80 @@ TEST(conditional_projection_loader_slots_and_retune) {
     CHECK_EQ(view.cast_max_slots & 0xFFFFFFFFll, (int64_t) 0);
 }
 
+TEST(cast_prefill_suffix_k_loader_validation_and_salt) {
+    /* Verify zero-ABI-break CAST `prefill_suffix_k` JSON parsing, bounds validation [0, 4096],
+     * default 0 salt invariance, and distinct KV-cache salt when > 0. */
+    const int64_t D = 8, L = 4, R = 2, E = 2;
+    GgufWriter w;
+    w.strs.push_back({ "general.architecture", "controlvector" });
+    w.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    w.tensors.push_back({ "router.mu", std::vector<float>((size_t) D, 0.0f), 0 });
+    w.tensors.push_back({ "router.w",  std::vector<float>((size_t) (R * D), 0.25f), R });
+    for (int l = 1; l < L; ++l)
+        w.tensors.push_back({ "direction." + std::to_string(l), std::vector<float>((size_t) (E * D), 0.5f), E });
+
+    const char* kJsonDefault = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "route_names": ["r0", "r1"], "expert_names": ["e0", "e1"]
+        }
+    })";
+    const char* kJsonZero = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "route_names": ["r0", "r1"], "expert_names": ["e0", "e1"],
+            "prefill_suffix_k": 0
+        }
+    })";
+    const char* kJson32 = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "route_names": ["r0", "r1"], "expert_names": ["e0", "e1"],
+            "prefill_suffix_k": 32
+        }
+    })";
+    const char* kJsonBadNeg = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "prefill_suffix_k": -1
+        }
+    })";
+    const char* kJsonBadHi = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "prefill_suffix_k": 8192
+        }
+    })";
+
+    const Loaded def_l = load(w, D, L, "cast-psk-def.gguf", kJsonDefault, 1);
+    const Loaded z_l   = load(w, D, L, "cast-psk-zero.gguf", kJsonZero, 1);
+    const Loaded k32_l = load(w, D, L, "cast-psk-32.gguf", kJson32, 1);
+    REQUIRE_OK(def_l.rc);
+    REQUIRE_OK(z_l.rc);
+    REQUIRE_OK(k32_l.rc);
+    CHECK_EQ(def_l.cv.cast_prefill_suffix_k, 0);
+    CHECK_EQ(z_l.cv.cast_prefill_suffix_k, 0);
+    CHECK_EQ(k32_l.cv.cast_prefill_suffix_k, 32);
+    CHECK_EQ(def_l.cv.cast_salt, z_l.cv.cast_salt);
+    CHECK(k32_l.cv.cast_salt != def_l.cv.cast_salt);
+
+    CHECK_EQ(load(w, D, L, "cast-psk-neg.gguf", kJsonBadNeg, 1).rc, (int) RAD_E_INVAL);
+    CHECK_EQ(load(w, D, L, "cast-psk-hi.gguf", kJsonBadHi, 1).rc, (int) RAD_E_INVAL);
+}
+
 RAD_TEST_MAIN()

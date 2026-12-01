@@ -137,6 +137,7 @@ struct PackageJson {
     int64_t                  cast_think_ramp_start = -1;
     int64_t                  cast_think_ramp_end = -1;
     float                    cast_prefill_out_boost = 1.0f;
+    int32_t                  cast_prefill_suffix_k = 0;
     bool                     cast_reroute_on_think_close = false;
     bool                     cast_per_token_route = false;
     float                    cast_min_margin = 0.0f;
@@ -288,6 +289,18 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
                 out->cast_think_ramp_end = std::max<int64_t>(0, v->get<int64_t>());
             if (const auto v = cj->find("prefill_out_boost"); v != cj->end() && v->is_number())
                 out->cast_prefill_out_boost = (float) v->get<double>();
+            if (const auto v = cj->find("prefill_suffix_k"); v != cj->end()) {
+                if (!v->is_number_integer()) {
+                    *why = "control vector " + path + ": cast.prefill_suffix_k must be an integer";
+                    return RAD_E_INVAL;
+                }
+                const int64_t k = v->get<int64_t>();
+                if (k < 0 || k > 4096) {
+                    *why = "control vector " + path + ": cast.prefill_suffix_k must be in [0, 4096]";
+                    return RAD_E_INVAL;
+                }
+                out->cast_prefill_suffix_k = (int32_t) k;
+            }
             if (const auto v = cj->find("reroute_on_think_close"); v != cj->end() && v->is_boolean())
                 out->cast_reroute_on_think_close = v->get<bool>();
             if (const auto v = cj->find("per_token_route"); v != cj->end() && v->is_boolean())
@@ -670,6 +683,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             pj.cast_prefill_out_boost > 4.0f)
             return fail("control vector " + path + ": cast.prefill_out_boost must be in (0, 4]");
         out->cast_prefill_out_boost = pj.cast_prefill_out_boost;
+        out->cast_prefill_suffix_k = pj.cast_prefill_suffix_k;
         out->cast_reroute_on_think_close = pj.cast_reroute_on_think_close;
         out->cast_per_token_route = pj.cast_per_token_route;
         out->cast_min_margin = pj.cast_min_margin;
@@ -898,6 +912,8 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             ch = fnv(out->cast_gate_tbl.data(), out->cast_gate_tbl.size() * sizeof(float), ch);
         if (out->cast_post_tool_token >= 0)
             ch = fnv(&out->cast_post_tool_token, sizeof(out->cast_post_tool_token), ch);
+        if (out->cast_prefill_suffix_k > 0)
+            ch = fnv(&out->cast_prefill_suffix_k, sizeof(out->cast_prefill_suffix_k), ch);
         out->cast_salt = ch | 1ull;
         return RAD_OK;
     }

@@ -2370,4 +2370,242 @@ TEST(conditional_projection_stacked_with_cast_auto) {
     }
 }
 
+TEST(cast_prefill_suffix_k_derive_and_kernel_parity) {
+    /* 1) Verify d_cast_on_rows emits:
+     *    - 0 on shared prefix tokens `pos < prompt_len - K`
+     *    - phase 8 (T0 OUTPUT) or phase 9 (T1 THINK_EARLY) on suffix tokens `[prompt_len - K, prompt_len - 2]`
+     *    - phase 5 (T0) or phase 1 (T1) on `prompt_len - 1`
+     *    - 0 on earlier prefill chunks that do not yet contain `prompt_len - 1` (race/stale-route safety)
+     *    - bit-exact legacy behavior when prefill_suffix_k == 0. */
+    using namespace rad;
+    const int idx = derive_index("cast_on_rows");
+    REQUIRE(idx >= 0);
+    const DeriveRow* row = derive_row(idx);
+    REQUIRE(row != nullptr);
+
+    Request req_t0;
+    req_t0.use_cast = true;
+    req_t0.prompt = { 1, 2, 3, 4, 5, 6, 7, 8 };  /* prompt_len = 8 */
+    req_t0.sp.reasoning.open = 100;
+    req_t0.sp.reasoning.close = 101;
+    req_t0.sp.reasoning.starts_open = false;
+
+    StepPlan plan;
+    StepEntry e{};
+    e.req = &req_t0;
+    e.card = 3;
+    e.n_tokens = 8;
+    plan.e.push_back(e);
+    int32_t cu[2] = { 0, 8 };
+    int32_t pos[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    int32_t out[8] = {};
+    int64_t n_out = 0;
+
+    CastRuntimeConfig cfg0;
+    cfg0.prefill_suffix_k = 0;
+    DeriveInput d{};
+    d.plan = &plan;
+    d.n_seq = 1;
+    d.n_tok = 8;
+    d.cu_seqlens = cu;
+    d.positions = pos;
+    d.cast_cfg = &cfg0;
+
+    CHECK_OK(row->fn(d, out, 8, &n_out));
+    for (int i = 0; i < 7; ++i) CHECK_EQ(out[i], 0);
+    CHECK_EQ(out[7] & 0xF, 5);
+
+    /* T0 with prefill_suffix_k = 4: pos 0..3 stay 0 (shared prefix), pos 4..6 -> phase 8, pos 7 -> phase 5. */
+    CastRuntimeConfig cfg4;
+    cfg4.prefill_suffix_k = 4;
+    cfg4.prefill_out_boost = 1.5f;
+    d.cast_cfg = &cfg4;
+    CHECK_OK(row->fn(d, out, 8, &n_out));
+    for (int i = 0; i < 4; ++i) CHECK_EQ(out[i], 0);
+    for (int i = 4; i < 7; ++i) {
+        CHECK_EQ(out[i] & 0xF, 8);
+        CHECK_EQ((out[i] >> 8) & 0xFFF, 3);
+        CHECK_EQ((out[i] >> 20) & 0x3FF, 192);
+    }
+    CHECK_EQ(out[7] & 0xF, 5);
+    CHECK_EQ((out[7] >> 20) & 0x3FF, 192);
+
+    /* T1 (thinking ON) with prefill_suffix_k = 4: pos 0..3 stay 0, pos 4..6 -> phase 9, pos 7 -> phase 1. */
+    Request req_t1 = req_t0;
+    req_t1.sp.reasoning.starts_open = true;
+    plan.e[0].req = &req_t1;
+    CHECK_OK(row->fn(d, out, 8, &n_out));
+    for (int i = 0; i < 4; ++i) CHECK_EQ(out[i], 0);
+    for (int i = 4; i < 7; ++i) CHECK_EQ(out[i] & 0xF, 9);
+    CHECK_EQ(out[7] & 0xF, 1);
+
+    /* Chunked prefill safety: chunk [0..5] does NOT contain prompt_len-1 (7), so ALL rows stay 0. */
+    plan.e[0].req = &req_t0;
+    plan.e[0].n_tokens = 6;
+    cu[1] = 6;
+    d.n_tok = 6;
+    CHECK_OK(row->fn(d, out, 8, &n_out));
+    for (int i = 0; i < 6; ++i) CHECK_EQ(out[i], 0);
+
+    /* 2) Verify hc_cast_route + hc_cast_add + hc_token_gate_eval across BOTH libref & libavx (hc=1, hc=4):
+     *    - hc_cast_route ignores phase 8/9 in latched mode (no race with phase 5 writing seq_route[card])
+     *    - post_router=0 leaves phase 8/9 rows bit-exact unmodified (never reads stale seq_route[card])
+     *    - post_router=1 steers phase 8 using OUTPUT expert (identical to phase 4/5) and phase 9 using
+     *      THINK_EARLY expert (identical to phase 2), while phase 0 prefix rows stay bit-exact unmodified!
+     *    - hc_token_gate_eval marks phase 8/9 ineligible (NaN score, u == 0.0f). */
+    const RadKernelInfo* kr_ref = libref_kernel("hc_cast_route");
+    const RadKernelInfo* ka_ref = libref_kernel("hc_cast_add");
+    const RadKernelInfo* kg_ref = libref_kernel("hc_token_gate_eval");
+    const RadKernelInfo* kr_avx = host_kernel("libavx.so", "hc_cast_route");
+    const RadKernelInfo* ka_avx = host_kernel("libavx.so", "hc_cast_add");
+    const RadKernelInfo* kg_avx = host_kernel("libavx.so", "hc_token_gate_eval");
+    if (!kr_ref || !ka_ref || !kg_ref)
+        ARTIFACT_MISSING("libref.so with CAST kernels");
+
+    auto mk = [](void* p, uint32_t dt, int64_t a, int64_t b = 0) {
+        RadTensor t{};
+        t.data = p; t.dtype = dt;
+        if (b > 0) { t.rank = 2; t.shape[0] = a; t.shape[1] = b; t.stride[0] = b; t.stride[1] = 1; }
+        else       { t.rank = 1; t.shape[0] = a; t.stride[0] = 1; }
+        return t;
+    };
+
+    for (const int64_t hc : { (int64_t)1, (int64_t)4 }) {
+        const int64_t n = 8, hn = hc * n, R = 2, E = 2, S = 8, M = 4;
+        /* Route 0 -> dir axis 0; Route 1 -> dir axis 1.
+         * Route 0 rmap = [expert 1 (THINK_EARLY), expert 1 (THINK_LATE), expert 0 (OUTPUT)]. */
+        std::vector<float> rtbl((size_t)((1 + R) * n + 2 * R), 0.0f);
+        rtbl[(size_t)(1 * n + 0)] = 1.0f;
+        rtbl[(size_t)(2 * n + 1)] = 1.0f;
+        std::vector<int32_t> rmap = { 1, 1, 0,  0, 0, 1 };
+        std::vector<float> dir((size_t)(E * hc * n), 0.0f);
+        for (int64_t s = 0; s < hc; ++s) {
+            dir[(size_t)((0 * hc + s) * n + 6)] =  2.0f;  /* expert 0 (OUTPUT for route 0) */
+            dir[(size_t)((1 * hc + s) * n + 7)] = -3.0f;  /* expert 1 (THINK_EARLY for route 0) */
+        }
+
+        /* 4 rows sharing card=2:
+         *   row 0: phase 0 (prefix, should stay untouched)
+         *   row 1: phase 8 (suffix OUTPUT) — intentionally points at route 1 to prove hc_cast_route skips it!
+         *   row 2: phase 9 (suffix THINK_EARLY) — intentionally points at route 1 to prove hc_cast_route skips it!
+         *   row 3: phase 5 (prefill-last) — points at route 0 -> latches seq_route[2] = 0! */
+        std::vector<int32_t> cmask = { 0, (2 << 8) | 8, (2 << 8) | 9, (2 << 8) | 5 };
+        std::vector<float> h0((size_t)(M * hn), 0.0f);
+        for (int64_t s = 0; s < hc; ++s) {
+            h0[(size_t)((0 * hc + s) * n + 2)] = 1.0f;
+            h0[(size_t)((1 * hc + s) * n + 1)] = 5.0f;
+            h0[(size_t)((2 * hc + s) * n + 1)] = 5.0f;
+            h0[(size_t)((3 * hc + s) * n + 0)] = 5.0f;
+        }
+
+        auto run_backend = [&](const RadKernelInfo* kr, const RadKernelInfo* ka, const RadKernelInfo* kg,
+                               std::vector<float>* h_out) {
+            std::vector<float> h = h0;
+            /* Seed stale route=1 in seq_route[2] before router layer. */
+            std::vector<int32_t> sr((size_t)S, -1);
+            sr[2] = 1;
+
+            /* Pre-router layer (post_router=0): NONE of rows 0..3 may steer! */
+            {
+                const RadParam psa[] = {
+                    RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+                    RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+                    RAD_INT("max_slots", S), RAD_INT("post_router", 0), RAD_STR("dtype", "f32"),
+                };
+                RadTensor tsa[5] = {
+                    mk(h.data(), RAD_F32, M, hn), mk(dir.data(), RAD_F32, E * hc * n),
+                    mk(rmap.data(), RAD_I32, R * 3), mk(sr.data(), RAD_I32, S), mk(cmask.data(), RAD_I32, M),
+                };
+                RadArgs aa{ tsa, 5, psa, 8, nullptr, 0 };
+                CHECK_OK(ka->launch(&aa, nullptr));
+                for (size_t i = 0; i < h.size(); ++i) CHECK_EQ(h[i], h0[i]);
+            }
+
+            /* Router layer: hc_cast_route runs ONLY on row 3 (phase 5) -> latches sr[2] = 0! */
+            {
+                const RadParam psr[] = {
+                    RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+                    RAD_INT("n_routes", R), RAD_INT("max_slots", S),
+                    RAD_F64("min_margin", 0.0), RAD_F64("soft_margin", 0.0), RAD_STR("dtype", "f32"),
+                };
+                RadTensor tsr[4] = {
+                    mk(h.data(), RAD_F32, M, hn), mk(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+                    mk(cmask.data(), RAD_I32, M), mk(sr.data(), RAD_I32, S),
+                };
+                RadArgs ar{ tsr, 4, psr, 8, nullptr, 0 };
+                CHECK_OK(kr->launch(&ar, nullptr));
+                CHECK_EQ(sr[2], 0);
+            }
+
+            /* Post-router layer (post_router=1): row 0 untouched, row 1 & 3 get expert 0 (+2 on ch 6),
+             * row 2 gets expert 1 (-3 on ch 7). */
+            {
+                const RadParam psa[] = {
+                    RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+                    RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+                    RAD_INT("max_slots", S), RAD_INT("post_router", 1), RAD_STR("dtype", "f32"),
+                };
+                RadTensor tsa[5] = {
+                    mk(h.data(), RAD_F32, M, hn), mk(dir.data(), RAD_F32, E * hc * n),
+                    mk(rmap.data(), RAD_I32, R * 3), mk(sr.data(), RAD_I32, S), mk(cmask.data(), RAD_I32, M),
+                };
+                RadArgs aa{ tsa, 5, psa, 8, nullptr, 0 };
+                CHECK_OK(ka->launch(&aa, nullptr));
+            }
+
+            /* Token gate eval: phase 8 & 9 must be ineligible (NaN score, u == 0.0f) even with bit 7 set! */
+            {
+                std::vector<CastTokenGateConfig> gates(1);
+                gates[0].kp = 1.0f; gates[0].ki = 0.0f; gates[0].kd = 0.0f;
+                gates[0].threshold = -1.0f; gates[0].u_max = 1.0f;
+                gates[0].phase_mask = 0xFCu; /* bits 2..7 including require_post_tool */
+                std::vector<float> mu((size_t)n, 0.0f), gw((size_t)n, 1.0f), gtbl;
+                cast_pack_gate_table(gates, 2, n, mu.data(), gw.data(), 4, &gtbl);
+                std::vector<float> gstate((size_t)(S * 4 * 2), 0.0f);
+                std::vector<float> rscores((size_t)(M * 4), 0.0f);
+                std::vector<float> ru((size_t)(M * 4), 9.0f);
+                const RadParam psg[] = {
+                    RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+                    RAD_INT("n_gates", 4), RAD_INT("max_slots", S), RAD_STR("dtype", "f32"),
+                };
+                RadTensor tsg[6] = {
+                    mk(h.data(), RAD_F32, M, hn), mk(gtbl.data(), RAD_F32, (int64_t)gtbl.size()),
+                    mk(cmask.data(), RAD_I32, M), mk(gstate.data(), RAD_F32, (int64_t)gstate.size()),
+                    mk(rscores.data(), RAD_F32, M, 4), mk(ru.data(), RAD_F32, M, 4),
+                };
+                RadArgs ag{ tsg, 6, psg, 6, nullptr, 0 };
+                CHECK_OK(kg->launch(&ag, nullptr));
+                /* Rows 1 (phase 8) and 2 (phase 9) must be ineligible -> NaN score, u = 0.0f! */
+                CHECK(std::isnan(rscores[1 * 4 + 0]));
+                CHECK(std::isnan(rscores[2 * 4 + 0]));
+                CHECK_EQ(ru[1 * 4 + 0], 0.0f);
+                CHECK_EQ(ru[2 * 4 + 0], 0.0f);
+            }
+
+            for (int64_t s = 0; s < hc; ++s) {
+                /* Row 0 (prefix): bit-exact unchanged. */
+                CHECK_EQ(h[(size_t)((0 * hc + s) * n + 6)], 0.0f);
+                CHECK_EQ(h[(size_t)((0 * hc + s) * n + 7)], 0.0f);
+                /* Row 1 (phase 8, OUTPUT) and Row 3 (phase 5, prefill-last OUTPUT): +2 on ch 6, 0 on ch 7. */
+                CHECK_NEAR(h[(size_t)((1 * hc + s) * n + 6)], 2.0f, 1e-5);
+                CHECK_NEAR(h[(size_t)((1 * hc + s) * n + 7)], 0.0f, 1e-5);
+                CHECK_NEAR(h[(size_t)((3 * hc + s) * n + 6)], 2.0f, 1e-5);
+                CHECK_NEAR(h[(size_t)((3 * hc + s) * n + 7)], 0.0f, 1e-5);
+                /* Row 2 (phase 9, THINK_EARLY): 0 on ch 6, -3 on ch 7. */
+                CHECK_NEAR(h[(size_t)((2 * hc + s) * n + 6)], 0.0f, 1e-5);
+                CHECK_NEAR(h[(size_t)((2 * hc + s) * n + 7)], -3.0f, 1e-5);
+            }
+            *h_out = std::move(h);
+        };
+
+        std::vector<float> h_ref, h_avx;
+        run_backend(kr_ref, ka_ref, kg_ref, &h_ref);
+        if (kr_avx && ka_avx && kg_avx) {
+            run_backend(kr_avx, ka_avx, kg_avx, &h_avx);
+            for (size_t i = 0; i < h_ref.size(); ++i)
+                CHECK_NEAR(h_ref[i], h_avx[i], 1e-5);
+        }
+    }
+}
+
 RAD_TEST_MAIN()

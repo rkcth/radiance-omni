@@ -750,13 +750,14 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
     const int phase = flag & 0xF;
     const bool base_phase_ok =
         (!per_tok || post_router) &&
-        ((phase >= 2 && phase <= 4) || ((phase == 5 || phase == 6) && post_router));
+        ((phase >= 2 && phase <= 4) ||
+         ((phase == 5 || phase == 6 || phase == 8 || phase == 9) && post_router));
     const long s = (long)blockIdx.x;
     unsigned short* __restrict__ hp = h + r * hrow + s * n;
     __shared__ float s_red[3 * kWaves];
 
     if (base_phase_ok) {
-        const int eff_phase = (phase == 5 || phase == 6) ? 4 : phase;
+        const int eff_phase = (phase == 5 || phase == 6 || phase == 8) ? 4 : (phase == 9 ? 2 : phase);
         int32_t sr_val = -1;
         if (per_tok) {
             if (tok_route && (int)r < tok_cap) sr_val = tok_route[r];
@@ -845,7 +846,7 @@ void hc_token_gate_score_kernel(const unsigned short* __restrict__ h,
     bool elig[4] = { false, false, false, false };
     for (int k = 0; k < active_k; ++k) {
         const uint32_t pmask = (uint32_t)(int)gate_tbl[16 + k * 16 + 8];
-        const bool ok = (ph != 0) && (((pmask >> ph) & 1u) != 0) &&
+        const bool ok = (ph >= 1 && ph <= 6) && (((pmask >> ph) & 1u) != 0) &&
                         (((pmask & 0x80u) == 0u) || post_tool);
         elig[k] = ok;
         any_elig = any_elig || ok;

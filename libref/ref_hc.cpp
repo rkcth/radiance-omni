@@ -643,11 +643,12 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
         int phase = flag & 0xF;
         const bool base_phase_ok =
             (!per_tok || post_router) &&
-            ((phase >= 2 && phase <= 4) || ((phase == 5 || phase == 6) && post_router));
+            ((phase >= 2 && phase <= 4) ||
+             ((phase == 5 || phase == 6 || phase == 8 || phase == 9) && post_router));
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
 
         if (base_phase_ok) {
-            const int eff_phase = (phase == 5 || phase == 6) ? 4 : phase;
+            const int eff_phase = (phase == 5 || phase == 6 || phase == 8) ? 4 : (phase == 9 ? 2 : phase);
             int32_t sr_val = -1;
             if (per_tok) {
                 if (tr && r < tok_cap) sr_val = tr[r];
@@ -755,7 +756,7 @@ int ref_hc_token_gate_eval(const RadArgs* a, RadStream) {
         bool elig[4] = { false, false, false, false };
         for (int k = 0; k < active_k; ++k) {
             const uint32_t pmask = (uint32_t)(int)tbl[16 + k * 16 + 8];
-            const bool ok = (ph != 0) && (((pmask >> ph) & 1u) != 0) &&
+            const bool ok = (ph >= 1 && ph <= 6) && (((pmask >> ph) & 1u) != 0) &&
                             (((pmask & 0x80u) == 0u) || post_tool);
             elig[k] = ok;
             any_elig = any_elig || ok;

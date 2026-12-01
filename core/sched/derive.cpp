@@ -230,7 +230,7 @@ static bool prompt_closed_think(const Request* r) {
     return false;
 }
 
-/* [n_tok] -- per-token CAST routing/phase code: 0 for non-CAST or early prefill tokens;
+/* [n_tok] -- per-token CAST routing/phase code: 0 for non-CAST or unsteered early prefill tokens;
  * `(scale_q8 << 20) | (card << 8) | post_tool_bit | pt_bit | phase` where scale_q8 (0 = 1.0f, else scale_q8/128.0f),
  * bit 4 (`0x10`) = per_token_route, bit 5 (`0x20`) = post_tool turn, and phase is:
  *   1 = ROUTE_PREFILL_LAST     (Thinking ON prefill-last -> latch route on GPU at router_layer)
@@ -238,7 +238,9 @@ static bool prompt_closed_think(const Request* r) {
  *   3 = THINK_LATE             (inside <think>, ramping or >= think_ramp_end / think_after)
  *   4 = OUTPUT                 (after </think>, or thinking disabled)
  *   5 = ROUTE_PREFILL_LAST_OUT (Thinking OFF prefill-last -> latch route AND steer OUTPUT post-router)
- *   6 = REROUTE_THINK_CLOSE    (</think> token when reroute_on_think_close -> re-latch route AND steer OUTPUT post-router) */
+ *   6 = REROUTE_THINK_CLOSE    (</think> token when reroute_on_think_close -> re-latch route AND steer OUTPUT post-router)
+ *   8 = PREFILL_SUFFIX_OUT     (Thinking OFF prefill suffix `pos >= prompt_len - prefill_suffix_k` -> steer OUTPUT post-router without routing race)
+ *   9 = PREFILL_SUFFIX_THINK   (Thinking ON  prefill suffix `pos >= prompt_len - prefill_suffix_k` -> steer THINK_EARLY post-router without routing race) */
 static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
     if (in.n_tok > cap) return RAD_E_FULL;
     std::memset(out, 0, (size_t) in.n_tok * sizeof(int32_t));
@@ -290,12 +292,31 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
         }
         const int64_t committed_last = prompt_len + (int64_t) r->output.size() - 1;
         const int64_t b = in.cu_seqlens[i], end = in.cu_seqlens[i + 1];
+        const int64_t suffix_start = (cfg.prefill_suffix_k > 0)
+            ? std::max<int64_t>(0, prompt_len - (int64_t) cfg.prefill_suffix_k)
+            : prompt_len;
+        bool step_has_prefill_last = false;
+        if (cfg.prefill_suffix_k > 0) {
+            for (int64_t k = b; k < end && k < in.n_tok; ++k) {
+                if (in.positions[k] == prompt_len - 1) { step_has_prefill_last = true; break; }
+            }
+        }
         for (int64_t k = b; k < end && k < in.n_tok; ++k) {
             const int64_t pos = in.positions[k];
-            if (pos < prompt_len - 1) continue;
             int32_t phase = 0;
             int32_t scale_q8 = 0;  /* 0 => 1.0f (v1 compatible) */
-            if (pos == prompt_len - 1) {
+            if (pos < prompt_len - 1) {
+                if (cfg.prefill_suffix_k <= 0 || !step_has_prefill_last || pos < suffix_start)
+                    continue;
+                /* Uncached prefill suffix token in the chunk that routes at `prompt_len - 1`:
+                 * steered ONLY post-router (layers >= router_layer) via phase 8 (OUTPUT) or
+                 * phase 9 (THINK_EARLY), skipping shared prefix tokens `< prompt_len - K`. */
+                phase = in_think ? 9 : 8;
+                if (!in_think && std::fabs(cfg.prefill_out_boost - 1.0f) > 1e-4f) {
+                    scale_q8 = (int32_t) std::clamp<long long>(
+                        std::llround((double) cfg.prefill_out_boost * 128.0), 1, 1023);
+                }
+            } else if (pos == prompt_len - 1) {
                 /* When thinking is OFF (!in_think), this prefill-last token predicts decode token 0
                  * (OUTPUT), so use phase 5 to route at router_layer AND steer OUTPUT on layers >= router_layer. */
                 phase = in_think ? 1 : 5;

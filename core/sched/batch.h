@@ -26,6 +26,7 @@ struct CastRuntimeConfig {
     int64_t think_ramp_start       = 24;
     int64_t think_ramp_end         = 24;
     float   prefill_out_boost      = 1.0f;
+    int32_t prefill_suffix_k       = 0;
     bool    reroute_on_think_close = false;
     bool    per_token_route        = false;
     int32_t post_tool_token        = -1;
@@ -36,6 +37,7 @@ struct CastRuntimeConfig {
         think_ramp_end = std::max<int64_t>(think_ramp_start, think_ramp_end);
         if (!std::isfinite(prefill_out_boost) || prefill_out_boost <= 0.0f)
             prefill_out_boost = 1.0f;
+        prefill_suffix_k = std::clamp<int32_t>(prefill_suffix_k, 0, 4096);
     }
 };
 

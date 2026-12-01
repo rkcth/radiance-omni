@@ -1247,6 +1247,7 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.cast_think_ramp_start = cv.cast_think_ramp_start;
             table.cast_think_ramp_end   = cv.cast_think_ramp_end;
             table.cast_prefill_out_boost = cv.cast_prefill_out_boost;
+            table.cast_prefill_suffix_k  = cv.cast_prefill_suffix_k;
             table.cast_reroute_on_think_close = cv.cast_reroute_on_think_close;
             table.cast_per_token_route = cv.cast_per_token_route;
             table.cast_min_margin   = cv.cast_min_margin;
@@ -1725,6 +1726,7 @@ int Engine::declare() {
             cfg.think_ramp_start = cvec_.cast_think_ramp_start;
             cfg.think_ramp_end = cvec_.cast_think_ramp_end;
             cfg.prefill_out_boost = cvec_.cast_prefill_out_boost;
+            cfg.prefill_suffix_k = cvec_.cast_prefill_suffix_k;
             cfg.reroute_on_think_close = cvec_.cast_reroute_on_think_close;
             cfg.per_token_route = cvec_.cast_per_token_route;
             cfg.post_tool_token = cvec_.cast_post_tool_token;

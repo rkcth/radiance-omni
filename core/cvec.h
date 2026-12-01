@@ -216,6 +216,7 @@ struct ControlVector {
     int64_t                  cast_think_ramp_start = 24;
     int64_t                  cast_think_ramp_end = 24;
     float                    cast_prefill_out_boost = 1.0f;
+    int32_t                  cast_prefill_suffix_k = 0;
     bool                     cast_reroute_on_think_close = false;
     bool                     cast_per_token_route = false;
     float                    cast_min_margin = 0.0f;
