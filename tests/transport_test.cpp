@@ -306,6 +306,7 @@ TEST(the_api_key_gate_holds_every_route_but_the_probes) {
                           "Access-Control-Request-Method: DELETE\r\n\r\n");
     CHECK_EQ(pre.status, 204);
     CHECK(has(pre.header("Access-Control-Allow-Methods"), "DELETE"));
+    CHECK(has(pre.header("Access-Control-Allow-Headers"), "X-Control-Vector"));
     /* Headers that announce 100 MB and no body: the 401 comes without waiting for it. */
     const Reply big = ask("POST /v1/completions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\n"
                           "Content-Length: 100000000\r\n\r\n");

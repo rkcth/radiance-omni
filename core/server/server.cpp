@@ -1694,7 +1694,89 @@ HttpResponse Server::handle_messages(const HttpRequest& req) {
     return serve(req, r);
 }
 
+/* Optional `X-Control-Vector` HTTP header fallback for clients (Pi, Copilot, IDEs) that cannot
+ * inject custom keys into the OpenAI JSON body. Only consulted when the JSON body omitted
+ * `control_vector` (or sent null), so an explicit JSON value always takes precedence. */
+static int apply_control_vector_header(const HttpRequest& req, const OaiLimits& lim,
+                                       OaiRequest* r, ApiError* err) {
+    if (r->control_vector >= 0) return RAD_OK;
+    const auto it = req.headers.find("X-Control-Vector");
+    if (it == req.headers.end()) return RAD_OK;
+
+    auto trim = [](std::string_view sv) -> std::string_view {
+        const size_t a = sv.find_first_not_of(" \t\r\n");
+        if (a == std::string_view::npos) return {};
+        const size_t b = sv.find_last_not_of(" \t\r\n");
+        return sv.substr(a, b - a + 1);
+    };
+    const std::string_view raw = trim(it->second);
+    if (raw.empty()) {
+        *err = err_bad("control_vector",
+                       "X-Control-Vector header is empty; send true, false or a name");
+        return RAD_E_INVAL;
+    }
+
+    std::vector<std::string> items;
+    size_t pos = 0;
+    while (true) {
+        const size_t comma = raw.find(',', pos);
+        const std::string_view tok =
+            trim(comma == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, comma - pos));
+        items.emplace_back(tok);
+        if (comma == std::string_view::npos) break;
+        pos = comma + 1;
+    }
+
+    if (items.size() == 1) {
+        std::string lo = items[0];
+        for (char& c : lo) c = (char)std::tolower((unsigned char)c);
+        if (lo == "true" || lo == "1" || lo == "on") {
+            r->control_vector = 1;
+            return RAD_OK;
+        }
+        if (lo == "false" || lo == "0" || lo == "off") {
+            r->control_vector = 0;
+            return RAD_OK;
+        }
+        if (!lim.control_vector_names) {
+            *err = err_bad("control_vector", "X-Control-Vector expected true or false");
+            return RAD_E_INVAL;
+        }
+        r->control_vector_name = items[0];
+        r->control_vector = 1;
+        return RAD_OK;
+    }
+
+    if (!lim.control_vector_names) {
+        *err = err_bad("control_vector", "X-Control-Vector expected true or false");
+        return RAD_E_INVAL;
+    }
+    if (items.size() > 3) {
+        *err = err_bad("control_vector",
+                       "X-Control-Vector expected 1 to 3 slot names, got " +
+                           std::to_string(items.size()));
+        return RAD_E_INVAL;
+    }
+    for (const std::string& nm : items) {
+        if (nm.empty()) {
+            *err = err_bad("control_vector",
+                           "X-Control-Vector: each entry must be a non-empty slot name");
+            return RAD_E_INVAL;
+        }
+    }
+    r->control_vector_name = items[0];
+    r->control_vector_name2 = items[1];
+    if (items.size() >= 3) r->control_vector_name3 = items[2];
+    r->control_vector = 1;
+    return RAD_OK;
+}
+
 HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
+    if (r.control_vector < 0) {
+        ApiError err;
+        if (apply_control_vector_header(req, lim_, &r, &err) < 0)
+            return error_response(err, req.peer, r.shape);
+    }
     r.peer = req.peer;
     if (auto no = admit(r.n_choices(), req.peer, r.shape, r.prompts.size() > 1 ? "prompt" : "n"))
         return *no;

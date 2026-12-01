@@ -7579,6 +7579,120 @@ TEST(a_request_may_stack_two_slots_in_order_and_holds_both) {
     admin.join();
 }
 
+TEST(x_control_vector_header_supports_bool_slots_stacking_precedence_and_endpoints) {
+    auto post_hdr = [](Fixture& f, const char* path, std::string body,
+                       std::string hname, std::string hval) {
+        HttpRequest q;
+        q.method = "POST";
+        q.path   = path;
+        q.body   = std::move(body);
+        if (!hname.empty()) q.headers[std::move(hname)] = std::move(hval);
+        HttpResponse r = f.srv->router().dispatch(q);
+        if (r.streaming()) drain(r);
+        f.sched.join_all();
+        return r;
+    };
+
+    /* 1. Single-vector deployment (no slots): true/1/on & false/0/off work; slot names refuse 400. */
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions&, Deps& d) {
+            d.control_vector.available   = [] { return true; };
+            d.control_vector.get_default = [] { return false; };
+        } });
+        const std::string body = R"({"model":"m","messages":[{"role":"user","content":"hi"}]})";
+        CHECK_EQ(post_hdr(f, "/v1/chat/completions", body, "X-Control-Vector", "true").status, 200);
+        CHECK(f.sched.seen.back().sp.use_control_vector);
+        CHECK_EQ(post_hdr(f, "/v1/chat/completions", body, "x-control-vector", " 1 ").status, 200);
+        CHECK(f.sched.seen.back().sp.use_control_vector);
+        CHECK_EQ(post_hdr(f, "/v1/chat/completions", body, "X-CONTROL-VECTOR", "false").status, 200);
+        CHECK(!f.sched.seen.back().sp.use_control_vector);
+        CHECK_EQ(post_hdr(f, "/v1/chat/completions", body, "X-Control-Vector", "off").status, 200);
+        CHECK(!f.sched.seen.back().sp.use_control_vector);
+        CHECK_EQ(post_hdr(f, "/v1/chat/completions", body, "X-Control-Vector", "b").status, 400);
+        CHECK_EQ(post_hdr(f, "/v1/chat/completions", body, "X-Control-Vector", "default,b").status, 400);
+    }
+
+    /* 2. Slotted deployment: bool, single name, comma-stacked 2-3 names, precedence, and endpoints. */
+    FakeCvecSlots cv;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { cv.wire(d); } });
+    const auto last = [&f] { return f.sched.seen.back(); };
+    const std::string chat_plain = R"({"model":"m","messages":[{"role":"user","content":"hi"}]})";
+
+    /* Single slot via header (case-insensitive & trimmed). */
+    CHECK_EQ(post_hdr(f, "/v1/chat/completions", chat_plain, "x-control-vector", "  b  ").status, 200);
+    CHECK(last().sp.use_control_vector);
+    CHECK_EQ(last().cvec_offset, 32);
+    CHECK(!last().cvec_on2);
+
+    /* Comma-stacked 2 slots and 3 slots via header. */
+    CHECK_EQ(post_hdr(f, "/v1/chat/completions", chat_plain, "X-Control-Vector", "default, b").status, 200);
+    const uint64_t ab_salt = last().cvec_salt;
+    CHECK(last().sp.use_control_vector);
+    CHECK_EQ(last().cvec_offset, 0);
+    CHECK(last().cvec_on2);
+    CHECK_EQ(last().cvec_offset2, 32);
+    CHECK(!last().cvec_on3);
+
+    CHECK_EQ(post_hdr(f, "/v1/chat/completions", chat_plain, "X-Control-Vector", "b, default, b").status, 200);
+    CHECK_EQ(last().cvec_offset, 32);
+    CHECK(last().cvec_on2);
+    CHECK_EQ(last().cvec_offset2, 0);
+    CHECK(last().cvec_on3);
+    CHECK_EQ(last().cvec_offset3, 32);
+    CHECK(last().cvec_salt != ab_salt);
+
+    /* Explicit false / off / 0 via header turns control_vector off even when default is on. */
+    CHECK_EQ(post_hdr(f, "/v1/chat/completions", chat_plain, "X-Control-Vector", "0").status, 200);
+    CHECK(!last().sp.use_control_vector);
+    CHECK_EQ(post_hdr(f, "/v1/chat/completions", chat_plain, "X-Control-Vector", "OFF").status, 200);
+    CHECK(!last().sp.use_control_vector);
+
+    /* JSON body ALWAYS takes precedence over X-Control-Vector; JSON null falls back to header. */
+    const std::string chat_json_false =
+        R"({"model":"m","control_vector":false,"messages":[{"role":"user","content":"hi"}]})";
+    CHECK_EQ(post_hdr(f, "/v1/chat/completions", chat_json_false, "X-Control-Vector", "default, b").status, 200);
+    CHECK(!last().sp.use_control_vector);
+
+    const std::string chat_json_b =
+        R"({"model":"m","control_vector":"b","messages":[{"role":"user","content":"hi"}]})";
+    CHECK_EQ(post_hdr(f, "/v1/chat/completions", chat_json_b, "X-Control-Vector", "false").status, 200);
+    CHECK(last().sp.use_control_vector);
+    CHECK_EQ(last().cvec_offset, 32);
+    CHECK(!last().cvec_on2);
+
+    const std::string chat_json_null =
+        R"({"model":"m","control_vector":null,"messages":[{"role":"user","content":"hi"}]})";
+    CHECK_EQ(post_hdr(f, "/v1/chat/completions", chat_json_null, "X-Control-Vector", "default, b").status, 200);
+    CHECK(last().sp.use_control_vector);
+    CHECK(last().cvec_on2);
+    CHECK_EQ(last().cvec_offset, 0);
+    CHECK_EQ(last().cvec_offset2, 32);
+
+    /* Also works on /v1/completions and /v1/responses. */
+    const std::string comp_plain = R"({"model":"m","prompt":"hi"})";
+    CHECK_EQ(post_hdr(f, "/v1/completions", comp_plain, "X-Control-Vector", "b, default").status, 200);
+    CHECK(last().sp.use_control_vector);
+    CHECK_EQ(last().cvec_offset, 32);
+    CHECK(last().cvec_on2);
+    CHECK_EQ(last().cvec_offset2, 0);
+
+    const std::string resp_plain = R"({"model":"m","input":"hi"})";
+    CHECK_EQ(post_hdr(f, "/v1/responses", resp_plain, "X-Control-Vector", "b").status, 200);
+    CHECK(last().sp.use_control_vector);
+    CHECK_EQ(last().cvec_offset, 32);
+
+    /* Bad header values (>3, empty, empty entry) return HTTP 400 without leaking slots. */
+    f.sched.seen.clear();
+    for (const char* bad : { "", "   ", "default,", ",b", "default, , b", "default,b,default,b" }) {
+        const HttpResponse r = post_hdr(f, "/v1/chat/completions", chat_plain, "X-Control-Vector", bad);
+        CHECK_EQ(r.status, 400);
+        CHECK(r.body.find("control_vector") != std::string::npos);
+    }
+    CHECK(f.sched.seen.empty());
+    CHECK_EQ(cv.slots.in_use("default"), 0);
+    CHECK_EQ(cv.slots.in_use("b"), 0);
+}
+
 TEST(partial_submit_all_refusal_cancels_and_reaps_accepted_ids) {
     struct PartialRefuseScheduler : FakeScheduler {
         void submit_all(std::vector<Request>& rqs, std::vector<uint64_t>* ids) override {
