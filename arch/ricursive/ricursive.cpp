@@ -1173,19 +1173,33 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     return RAD_OK;
 }
 
+static const char* const kRicursiveBreaks[] = { "<tool_call>" };
+static const char* const kRicursiveTriggers[] = { "<tool_call>" };
+static const RadChatFormat kRicursiveChatFormat = {
+    .struct_size        = sizeof(RadChatFormat),
+    .name               = "ricursive",
+    .reasoning_open     = "<think>\n",
+    .reasoning_close    = "</think>\n",
+    .reasoning_breaks   = kRicursiveBreaks,
+    .n_reasoning_breaks = 1,
+    .reasoning_in_prompt = RAD_CHAT_THINK_FROM_PROMPT,
+    .name_prefix        = "<tool_call>",
+    .name_suffix        = "",
+    .call_end           = "</tool_call>",
+    .args_form          = RAD_CHAT_ARGS_OBJECT,
+    .object_args_key    = "arguments",
+    .triggers           = kRicursiveTriggers,
+    .n_triggers         = 1,
+};
+
+inline const RadChatFormat* ricursive_chat_format() { return &kRicursiveChatFormat; }
+
 }  // namespace ricursive
 
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_PROBE(ricursive)
-static const RadChatFormat kRicursiveChatFormat = {
-    .struct_size = sizeof(RadChatFormat),
-    .name = "ricursive",
-    .reasoning_open = "<think>\n",
-    .reasoning_close = "</think>\n",
-    .reasoning_in_prompt = RAD_CHAT_THINK_FROM_PROMPT,
-};
 extern "C" const RadChatFormat* rad_arch_chat_format(const RadModelMeta*) {
-    return &kRicursiveChatFormat;
+    return ricursive::ricursive_chat_format();
 }
 extern "C" const char* rad_arch_id(void) { return "ricursive"; }
 RAD_ARCH_MULTI_INSTANCE()

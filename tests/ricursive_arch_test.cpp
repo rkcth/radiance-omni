@@ -429,4 +429,23 @@ TEST(negative_validation_rejects_bad_configs) {
     }
 }
 
+TEST(ricursive_chat_format_declares_hermes_tool_calls_and_think) {
+    const RadChatFormat* cf = ricursive::ricursive_chat_format();
+    REQUIRE(cf != nullptr);
+    CHECK_EQ(cf->struct_size, (uint32_t)sizeof(RadChatFormat));
+    CHECK_EQ(std::string(cf->name), std::string("ricursive"));
+    CHECK_EQ(std::string(cf->reasoning_open), std::string("<think>\n"));
+    CHECK_EQ(std::string(cf->reasoning_close), std::string("</think>\n"));
+    CHECK_EQ(cf->reasoning_in_prompt, (uint32_t)RAD_CHAT_THINK_FROM_PROMPT);
+    CHECK_EQ(cf->n_reasoning_breaks, (uint32_t)1);
+    CHECK_EQ(std::string(cf->reasoning_breaks[0]), std::string("<tool_call>"));
+    CHECK_EQ(std::string(cf->name_prefix), std::string("<tool_call>"));
+    CHECK_EQ(std::string(cf->name_suffix), std::string(""));
+    CHECK_EQ(std::string(cf->call_end), std::string("</tool_call>"));
+    CHECK_EQ(cf->args_form, (uint32_t)RAD_CHAT_ARGS_OBJECT);
+    CHECK_EQ(std::string(cf->object_args_key), std::string("arguments"));
+    CHECK_EQ(cf->n_triggers, (uint32_t)1);
+    CHECK_EQ(std::string(cf->triggers[0]), std::string("<tool_call>"));
+}
+
 RAD_TEST_MAIN()

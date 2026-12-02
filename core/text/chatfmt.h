@@ -38,9 +38,12 @@
  *   Gemma 4              <|tool_call>call:NAME{key:<|"|>text<|"|>,n:3}<tool_call|>
  *   Inkling 2            <|message_model|>NAME<|content_invoke_tool_json|>
  *                        {"name":"NAME","args":{"key":"text"}}<|end_message|>
+ *   Hermes / Ripple      <tool_call>\n{"name": "NAME", "arguments": {"key": "text"}}\n</tool_call>
  *
  * Inkling 2's object is an envelope around the arguments (object_args_key), and its call is a
- * message opening with the header every message of the reply opens with (message_open).
+ * message opening with the header every message of the reply opens with (message_open). When
+ * object_args_key is set with an empty name_suffix (Hermes / Ripple), the call's name lives
+ * solely inside the JSON envelope opened by name_prefix.
  *
  * The object is JSON or a dialect of it (strings verbatim between two declared delimiters, bare
  * keys), and the client receives it as JSON. Values carry their own types, so no schema is
@@ -145,7 +148,8 @@ struct ChatFormat {
     std::string object_string_open, object_string_close;
     bool        object_bare_keys = false;
     /* Object family: the object is an envelope `{"name":NAME,"KEY":ARGS}` and the arguments are
-     * KEY's value (Inkling 2: "args"). Empty: the object is the arguments. */
+     * KEY's value (Inkling 2: "args"; Hermes / Ripple: "arguments" with empty name_suffix, so the
+     * name is read from the envelope itself). Empty: the object is the arguments. */
     std::string object_args_key;
 
     std::string arg_prefix;                   /* "<parameter=" */
@@ -176,6 +180,7 @@ struct ChatFormat {
     bool has_tools() const { return !name_prefix.empty(); }
     bool object_args() const { return args_form == ChatArgs::Object; }
     bool args_envelope() const { return object_args() && !object_args_key.empty(); }
+    bool name_in_envelope() const { return args_envelope() && name_suffix.empty(); }
 };
 
 /* Can the streaming parser run this format? RAD_OK, or RAD_E_UNSUPPORTED with *why naming the

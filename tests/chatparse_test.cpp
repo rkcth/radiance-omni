@@ -3130,4 +3130,327 @@ TEST(reply_stream_finish_is_idempotent_and_ignores_post_finish_feed) {
     CHECK_EQ(s->message().calls[0].arguments, snap.calls[0].arguments);
 }
 
+/* ================================================================== Hermes JSON-in-tag */
+
+static ChatFormat hermes_format() {
+    ChatFormat f;
+    f.name = "plugin:ricursive";
+    f.reasoning_open = "<think>\n";
+    f.reasoning_close = "</think>\n";
+    f.reasoning_breaks = { "<tool_call>" };
+    f.reasoning_in_prompt = ChatThink::FromPrompt;
+    f.name_prefix = "<tool_call>";
+    f.name_suffix = "";
+    f.call_end = "</tool_call>";
+    f.args_form = ChatArgs::Object;
+    f.object_args_key = "arguments";
+    f.triggers = { "<tool_call>" };
+    return f;
+}
+
+static json hermes_tools() {
+    return json::array({
+        {
+            { "type", "function" },
+            { "function", {
+                { "name", "get_weather" },
+                { "parameters", {
+                    { "type", "object" },
+                    { "properties", {
+                        { "city", { { "type", "string" } } },
+                        { "units", { { "type", "string" } } },
+                    } },
+                    { "required", json::array({ "city" }) },
+                } },
+            } },
+        },
+        {
+            { "type", "function" },
+            { "function", {
+                { "name", "get_time" },
+                { "parameters", { { "type", "object" }, { "properties", json::object() } } },
+            } },
+        },
+    });
+}
+
+static std::shared_ptr<const ReplyParser> make_hermes_parser(const std::string& gen_prompt = "",
+                                                             bool with_tools = true) {
+    const ChatFormat f = hermes_format();
+    std::string why;
+    std::shared_ptr<const ReplyFormat> rf;
+    if (chat_format_check(f, &why) < 0 || ReplyFormat::compile(f, &rf, &why) < 0) {
+        ::radtest::fail(__FILE__, __LINE__, why);
+        return nullptr;
+    }
+    const json tools = hermes_tools();
+    ReplyOptions opt;
+    opt.tools = with_tools ? &tools : nullptr;
+    opt.generation_prompt = gen_prompt;
+    opt.extract_reasoning = true;
+    opt.parallel_tool_calls = true;
+    std::shared_ptr<const ReplyParser> p;
+    if (ReplyParser::create(rf, opt, &p, &why) < 0) ::radtest::fail(__FILE__, __LINE__, why);
+    return p;
+}
+
+TEST(hermes_json_in_tag_single_parallel_think_and_streaming) {
+    const std::string prompt_open = "<|im_start|>assistant\n<think>\n";
+    auto p = make_hermes_parser(prompt_open);
+
+    /* 1. Prompt-opened <think>\n -> </think>\n -> single spaced JSON tool call (Ripple canonical) */
+    const std::string r1 =
+        "Let me check NYC weather.\n</think>\n"
+        "<tool_call>\n"
+        "{\"name\": \"get_weather\", \"arguments\": {\"city\": \"NYC\", \"units\": \"celsius\"}}\n"
+        "</tool_call>";
+    {
+        auto s = p->open();
+        std::vector<ReplyEvent> ev;
+        s->feed(r1, &ev);
+        s->finish(&ev);
+        const ReplyMessage m = s->message();
+        CHECK(s->strict());
+        CHECK_EQ(m.reasoning, std::string("Let me check NYC weather.\n"));
+        CHECK_EQ(m.content, std::string(""));
+        REQUIRE_EQ(m.calls.size(), 1u);
+        CHECK(m.calls[0].closed);
+        CHECK_EQ(m.calls[0].name, std::string("get_weather"));
+        CHECK_EQ(m.calls[0].arguments, std::string("{\"city\":\"NYC\",\"units\":\"celsius\"}"));
+    }
+
+    /* 2. Byte-by-byte streaming of parallel tool calls + text before calls */
+    const std::string r2 =
+        "Checking both.\n</think>\n"
+        "Sure, checking now.\n"
+        "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Boston\"}}\n</tool_call>\n"
+        "<tool_call>\n{\"name\":\"get_time\",\"arguments\":{}}\n</tool_call>";
+    {
+        auto s = p->open();
+        std::vector<ReplyEvent> ev;
+        for (size_t i = 0; i < r2.size(); ++i) s->feed(std::string_view(r2.data() + i, 1), &ev);
+        s->finish(&ev);
+        const ReplyMessage m = s->message();
+        CHECK(s->strict());
+        CHECK_EQ(m.reasoning, std::string("Checking both.\n"));
+        CHECK_EQ(m.content, std::string("Sure, checking now."));
+        REQUIRE_EQ(m.calls.size(), 2u);
+        CHECK(m.calls[0].closed && m.calls[1].closed);
+        CHECK_EQ(m.calls[0].name, std::string("get_weather"));
+        CHECK_EQ(m.calls[0].arguments, std::string("{\"city\":\"Boston\"}"));
+        CHECK_EQ(m.calls[1].name, std::string("get_time"));
+        CHECK_EQ(m.calls[1].arguments, std::string("{}"));
+
+        /* Reconstruct streaming deltas from events and verify exact match */
+        std::string ev_reason, ev_text;
+        std::vector<std::string> ev_names, ev_args;
+        for (const auto& e : ev) {
+            if (e.kind == ReplyEvent::Reasoning) ev_reason += e.text;
+            else if (e.kind == ReplyEvent::Content) ev_text += e.text;
+            else if (e.kind == ReplyEvent::CallBegin) {
+                ev_names.push_back(e.text);
+                ev_args.emplace_back();
+            } else if (e.kind == ReplyEvent::CallArgs) {
+                REQUIRE(e.call < ev_args.size());
+                ev_args[e.call] += e.text;
+            }
+        }
+        CHECK_EQ(ev_reason, m.reasoning);
+        CHECK_EQ(ev_text, m.content);
+        REQUIRE_EQ(ev_names.size(), 2u);
+        CHECK_EQ(ev_names[0], std::string("get_weather"));
+        CHECK_EQ(ev_args[0], std::string("{\"city\":\"Boston\"}"));
+        CHECK_EQ(ev_names[1], std::string("get_time"));
+        CHECK_EQ(ev_args[1], std::string("{}"));
+    }
+
+    /* 3. Unclosed <think> broken directly by <tool_call> (reasoning_breaks) */
+    {
+        auto s = p->open();
+        std::vector<ReplyEvent> ev;
+        s->feed("Need weather directly.<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"LA\"}}\n</tool_call>", &ev);
+        s->finish(&ev);
+        const ReplyMessage m = s->message();
+        CHECK_EQ(m.reasoning, std::string("Need weather directly."));
+        REQUIRE_EQ(m.calls.size(), 1u);
+        CHECK(m.calls[0].closed);
+        CHECK_EQ(m.calls[0].name, std::string("get_weather"));
+        CHECK_EQ(m.calls[0].arguments, std::string("{\"city\":\"LA\"}"));
+    }
+
+    /* 4. Direct <tool_call> with no <think> block (model starts with tool call) */
+    {
+        auto p_noprompt = make_hermes_parser("<|im_start|>assistant\n");
+        auto s = p_noprompt->open();
+        std::vector<ReplyEvent> ev;
+        const std::string direct =
+            "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\"}}\n</tool_call>";
+        for (size_t i = 0; i < direct.size(); ++i)
+            s->feed(std::string_view(direct.data() + i, 1), &ev);
+        s->finish(&ev);
+        const ReplyMessage m = s->message();
+        CHECK(s->strict());
+        CHECK(m.reasoning.empty());
+        CHECK(m.content.empty());
+        REQUIRE_EQ(m.calls.size(), 1u);
+        CHECK_EQ(m.calls[0].name, std::string("get_weather"));
+        CHECK_EQ(m.calls[0].arguments, std::string("{\"city\":\"Tokyo\"}"));
+    }
+}
+
+TEST(hermes_json_in_tag_recovery_and_fallback) {
+    auto p = make_hermes_parser("<|im_start|>assistant\n");
+
+    /* 1. Reversed key order: {"arguments": {...}, "name": "..."} */
+    {
+        auto s = p->open();
+        std::vector<ReplyEvent> ev;
+        const std::string r =
+            "<tool_call>\n{\"arguments\": {\"city\": \"Paris\"}, \"name\": \"get_weather\"}\n</tool_call>";
+        for (size_t i = 0; i < r.size(); ++i) s->feed(std::string_view(r.data() + i, 1), &ev);
+        s->finish(&ev);
+        CHECK(!s->strict());
+        REQUIRE_EQ(s->message().calls.size(), 1u);
+        CHECK(s->message().calls[0].closed);
+        CHECK_EQ(s->message().calls[0].name, std::string("get_weather"));
+        CHECK_EQ(s->message().calls[0].arguments, std::string("{\"city\":\"Paris\"}"));
+    }
+
+    /* 2. NameOnly: {"name": "get_time"} */
+    {
+        auto s = p->open();
+        std::vector<ReplyEvent> ev;
+        s->feed("<tool_call>\n{\"name\": \"get_time\"}\n</tool_call>", &ev);
+        s->finish(&ev);
+        CHECK(!s->strict());
+        REQUIRE_EQ(s->message().calls.size(), 1u);
+        CHECK_EQ(s->message().calls[0].name, std::string("get_time"));
+        CHECK_EQ(s->message().calls[0].arguments, std::string("{}"));
+    }
+
+    /* 3. NameThenOther (flat args): {"name": "get_weather", "city": "Rome"} */
+    {
+        auto s = p->open();
+        std::vector<ReplyEvent> ev;
+        s->feed("<tool_call>\n{\"name\": \"get_weather\", \"city\": \"Rome\"}\n</tool_call>", &ev);
+        s->finish(&ev);
+        CHECK(!s->strict());
+        REQUIRE_EQ(s->message().calls.size(), 1u);
+        CHECK_EQ(s->message().calls[0].name, std::string("get_weather"));
+        CHECK_EQ(s->message().calls[0].arguments, std::string("{\"city\":\"Rome\"}"));
+    }
+
+    /* 4. Non-object arguments: {"name": "get_time", "arguments": null} */
+    {
+        auto s = p->open();
+        std::vector<ReplyEvent> ev;
+        s->feed("<tool_call>\n{\"name\": \"get_time\", \"arguments\": null}\n</tool_call>", &ev);
+        s->finish(&ev);
+        CHECK(!s->strict());
+        REQUIRE_EQ(s->message().calls.size(), 1u);
+        CHECK_EQ(s->message().calls[0].name, std::string("get_time"));
+        CHECK_EQ(s->message().calls[0].arguments, std::string("{}"));
+    }
+
+    /* 5. Non-JSON prose inside <tool_call> falls back cleanly to plain content */
+    {
+        auto s = p->open();
+        std::vector<ReplyEvent> ev;
+        const std::string prose = "Example: <tool_call>\nnot json at all\n</tool_call> done.";
+        s->feed(prose, &ev);
+        s->finish(&ev);
+        CHECK(s->message().calls.empty());
+        CHECK_EQ(s->message().content, prose);
+    }
+
+    /* 6. Without tools in request, <tool_call> stays ordinary text */
+    {
+        auto p_notools = make_hermes_parser("<|im_start|>assistant\n", false);
+        auto s = p_notools->open();
+        std::vector<ReplyEvent> ev;
+        const std::string raw = "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {}}\n</tool_call>";
+        s->feed(raw, &ev);
+        s->finish(&ev);
+        CHECK(s->message().calls.empty());
+        CHECK_EQ(s->message().content, raw);
+    }
+}
+
+TEST(hermes_json_in_tag_validation_and_grammar) {
+    /* Validation checks */
+    {
+        ChatFormat bad = hermes_format();
+        bad.call_end.clear();
+        std::string why;
+        CHECK_EQ(chat_format_check(bad, &why), RAD_E_UNSUPPORTED);
+        CHECK(why.find("call_end") != std::string::npos);
+    }
+    {
+        ChatFormat bad = hermes_format();
+        bad.call_open = "<wrap>";
+        bad.call_close = "</wrap>";
+        std::string why;
+        CHECK_EQ(chat_format_check(bad, &why), RAD_E_UNSUPPORTED);
+        CHECK(why.find("call_open") != std::string::npos);
+    }
+
+    /* GBNF grammar admits spaced (Ripple), compact, multi-line, and parallel calls */
+    static const SimpleVocab vocab = [] {
+        SimpleVocab v;
+        for (int c = 32; c < 127; ++c) v.add(std::string(1, (char)c));
+        v.add("\n");
+        return v;
+    }();
+    auto admits = [&](const std::string& gbnf, const std::string& text) -> int {
+        std::unique_ptr<GbnfGrammar> gr;
+        std::string err;
+        if (GbnfGrammar::create(gbnf, "root", &vocab, false, {}, {}, &gr, &err) < 0) return -1;
+        if (gr->accept_str(text) < 0) return 0;
+        return gr->complete() ? 1 : 0;
+    };
+
+    const ChatFormat f = hermes_format();
+    const json tools = hermes_tools();
+    ChatGrammar g;
+    std::string why;
+
+    /* Lazy grammar triggered by <tool_call> */
+    ChatGrammarRequest rq;
+    rq.tools = &tools;
+    rq.parallel_tool_calls = true;
+    CHECK_OK(chat_format_grammar(f, rq, &g, &why));
+    CHECK(g.lazy);
+    REQUIRE_EQ(g.trigger_words.size(), 1u);
+    CHECK_EQ(g.trigger_words[0], std::string("<tool_call>"));
+    CHECK_EQ(admits(g.text,
+                    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"NYC\"}}\n</tool_call>"),
+             1);
+    CHECK_EQ(admits(g.text,
+                    "<tool_call>{\"name\":\"get_time\",\"arguments\":{}}</tool_call>"),
+             1);
+    CHECK_EQ(admits(g.text,
+                    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"NYC\"}}\n</tool_call>\n"
+                    "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {}}\n</tool_call>"),
+             1);
+    /* Undeclared tool rejected by grammar */
+    CHECK_EQ(admits(g.text,
+                    "<tool_call>\n{\"name\": \"unknown_fn\", \"arguments\": {}}\n</tool_call>"),
+             0);
+
+    /* tool_choice="required" + only_tool */
+    rq.require_call = true;
+    rq.only_tool = "get_weather";
+    rq.generation_prompt = "<|im_start|>assistant\n<think>\n";
+    CHECK_OK(chat_format_grammar(f, rq, &g, &why));
+    CHECK(!g.lazy);
+    CHECK_EQ(admits(g.text,
+                    "<|im_start|>assistant\n<think>\nThinking.\n</think>\n"
+                    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"SF\"}}\n</tool_call>"),
+             1);
+    CHECK_EQ(admits(g.text,
+                    "<|im_start|>assistant\n<think>\nThinking.\n</think>\n"
+                    "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {}}\n</tool_call>"),
+             0);
+}
+
 RAD_TEST_MAIN()
