@@ -1,6 +1,6 @@
 # Radiance Omni
 
-**Radiance Omni** is a multi-vendor community fork of [`StillDeadcode/radiance`](https://codeberg.org/StillDeadcode/radiance) written in C++20, HIP, and CUDA. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video, and 3D generation behind one process and one port — across **AMD RDNA4 / RDNA3 / Strix Halo**, **NVIDIA Blackwell (`sm_120`)**, and **x86-64 CPU**.
+**Radiance Omni** ([`rkcth/radiance-omni`](https://codeberg.org/rkcth/radiance-omni)) is a multi-vendor community fork of [`StillDeadcode/radiance`](https://codeberg.org/StillDeadcode/radiance) written in C++20, HIP, and CUDA. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video, and 3D generation behind one process and one port — across **AMD RDNA4 / RDNA3 / Strix Halo**, **NVIDIA Blackwell (`sm_120`)**, and **x86-64 CPU**.
 
 Its HTTP and WebSocket API serves OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic-compatible (`/v1/messages`), reranking/metrics (`/v1/rerank`, `/metrics`, `/tokenize`), and legacy completion (`/completion`, `/infill`, `/props`) endpoints. Architectures, kernel libraries, and quantisers are `.so` plugins using a stable C ABI (ABI 46, [`docs/PLUGIN.md`](docs/PLUGIN.md)).
 
@@ -14,24 +14,29 @@ Its HTTP and WebSocket API serves OpenAI-compatible (`/v1/chat/completions`, `/v
    - **NVIDIA Blackwell (`sm_120` / `sm_120-virtual`)**: Native CUDA device backend (`core/device/cuda_device.cpp`) and Phase-1 `libbw` kernel plugin (`cuBLASLt`, paged FlashAttention-style kernels, full HATS/CAST v3+ steering ops, Ripple `lerp_sigmoid`) compiled with `CMAKE_CUDA_ARCHITECTURES="120;120-virtual"` and dynamic `cudaMemGetInfo` budgeting — verified **40/40 PASS** on live **NVIDIA RTX PRO 6000 (96 GB, GB202)** and engineered with zero >16 GB assumptions for consumer **NVIDIA RTX 5070 Ti (16 GB GDDR7, GB203)**.
    - **CPU (x86-64)**: `libavx` (AVX-512 / AVX2+FMA / AVX / scalar) and `libref` serve models without a GPU.
 
-2. **HATS / CAST v3+ GPU-Native Control Vectors (Bundled in [`control-vectors/`](control-vectors/))**
+2. **Single-File `.omni` v1.0 & `.hats` v1.0 Versioned Containers (Zero-Copy `mmap` + Built-In `auto_refusal`)**
+   - **`.hats` v1.0** (`<model>-v<N>.hats`): Self-verifying single-file control-vector bundle combining the UTF-8 JSON manifest and 64-byte aligned row-major tensors with whole-file SHA-256 verification and monotonic `artifact_version >= 1`. Supports **built-in `auto_refusal`** so loading **one** `.hats` file in `auto` mode runs both routed CAST v3+ steering AND conditional refusal projection automatically (zero external sidecar, zero ABI 46 break).
+   - **`.omni` v1.0** (`<model>-v<N>.omni`): Single-file, 4 KiB-aligned, Merkle-rooted container wrapping a verbatim RAD2 `WEIGHTS` section at offset `4096` (zero-copy `RadFile::open_slice` `mmap` — zero weight copying, full `O_DIRECT` alignment preserved!), embedded `.hats` profiles (auto-loaded by default + named slot registration), and `hardware.profiles[]` memory metadata.
+   - Ships with native `rad-info` (`.rad` / `.omni` / `.hats`), `omni-pack`, and `omni-cvec` (`list`, `verify`, `extract`, and O(MB) append-only `v1 -> v2` `.hats` swap without touching weight bytes).
+
+3. **HATS / CAST v3+ GPU-Native Control Vectors (Bundled in [`control-vectors/`](control-vectors/))**
    - Full GPU-native steering (`RAD_STEER_CLAMPED_NORM_COS`, `hc=1` and `hc=4` full-stream routers, Rank-32 OOD abstention with whitening modes 0/1/2, commit-only Leaky-PID and soft-ramp `token_gates`, conditional `auto-refusal`, per-request `X-Control-Vector` header).
-   - 100% binary-compatible with Code-000 CAST v3 GGUF dual-layout control vectors.
+   - 100% backward-compatible with legacy `.control-vector.gguf` + `.json` sidecars alongside native `.hats` v1.0 bundles.
    - Clean production control-vector bundles included directly in [`control-vectors/`](control-vectors/) and published at [`rkcth/Radiance-Control-Vectors`](https://huggingface.co/rkcth/Radiance-Control-Vectors).
 
-3. **Stage-2 Zero-KV `</think>` / `<channel|>` Exit (`think_exit_by_effort`)**
+4. **Stage-2 Zero-KV `</think>` / `<channel|>` Exit (`think_exit_by_effort`)**
    - Opt-in sampler logit-bias reasoning budget enforcement with zero extra KV memory and per-effort profiles (`low` / `medium` / `high`).
    - **Sealed Vault Verified Benchmarks:**
      - **Qwen3.8-Flash-Next:** AIME **`65% -> 90%`**, BigCodeBench-Hard **`10.1% -> 29.7%`**.
      - **Qwen3.8-27B:** AIME **`61.7% -> 78.3%`** (`80.0%` with TTC), BigCodeBench-Hard **`16.9% -> 30.4%`** at **`-54.3%` output tokens**.
 
-4. **Router-Coupled Native C++ KV-Shared Parallel TTC (`ttc_route_n`)**
+5. **Router-Coupled Native C++ KV-Shared Parallel TTC (`ttc_route_n`)**
    - Native in-process test-time compute (`core/server/ttc.{h,cpp}`) with shared prompt KV cache, CAST router-coupled branching (`ttc_route_n`), Elastic `N`, Early Sibling Cancellation, and `--max-ttc-seqs` slot sizing.
 
-5. **Ricursive AI Ripple-65B (`arch/ricursive`) + Hybrid DFlash2 Speculative Decoding**
+6. **Ricursive AI Ripple-65B (`arch/ricursive`) + Hybrid DFlash2 Speculative Decoding**
    - Full PeriNorm dense decoder with 4:1 SWA+RoPE / Full+NoPE attention, value residual (`lerp_sigmoid`), gated attention, clamped SwiGLU, split `kv_draft` (`4096` / `16384`), and `taps=4` DFlash2 (`140–174 tok/s`, `761K` `i8` KV context on `2× R9700`).
 
-6. **RDNA4 `r4dchain` Hang Guard**
+7. **RDNA4 `r4dchain` Hang Guard**
    - Fixes the HDP-vs-`write_index` race, enforces slot reuse margin, and uses relaxed polling on all-reduce barriers for rock-solid long-running RDNA4 chained execution.
 
 ---
@@ -164,9 +169,17 @@ build/bin/rad-convert /path/to/Ripple-65B-Preview \
   --draft-model /path/to/Ripple-65B-Preview-DFlash2 \
   --recipe data/recipes/ripple-65b-iq4r-df2.recipe \
   -o ripple-65b-iq4r-df2.rad
+# Pack a .rad + .hats profile into one versioned .omni v1.0 container (zero-copy WEIGHTS at @4096)
+build/bin/omni-pack --weights model-bf16.rad --hats default=model-v1.hats --version 1 -o model-v1.omni
+
+# Inspect any .rad, .omni, or .hats container (shows artifact_version & hardware.profiles[])
+build/bin/rad-info model-v1.omni
+
+# O(MB) append-only .hats v1 -> v2 swap without rewriting weight bytes
+build/bin/omni-cvec add model-v1.omni model-v2.hats --name default --default -o model-v2.omni
 ```
 
-See [`docs/TOOLS.md`](docs/TOOLS.md) for all `rad-convert`, `rad-sidecar`, `rad-info`, `rad-kbench`, and `rad-tune` options.
+See [`docs/TOOLS.md`](docs/TOOLS.md) for all `rad-convert`, `rad-sidecar`, `rad-info`, `omni-pack`, `omni-cvec`, `rad-kbench`, and `rad-tune` options.
 
 ---
 

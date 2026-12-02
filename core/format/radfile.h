@@ -59,13 +59,18 @@ public:
 
     /* mmap, validate, index. RAD_OK, or RAD_E_IO / RAD_E_FORMAT with the failing field logged. */
     int  open(const char* path);
+    /* Zero-copy slice open: maps `[file_offset, file_offset + slice_size)` of `path` (e.g. an
+     * .omni container's 4 KiB-aligned WEIGHTS section at offset 4096). `file_offset` must be a
+     * multiple of 4096; `slice_size < 0` maps through EOF. */
+    int  open_slice(const char* path, int64_t file_offset, int64_t slice_size);
     void close();
     bool is_open() const { return base_ != nullptr; }
 
-    const char*          path()   const { return path_.c_str(); }
-    const RadFileHeader& header() const { return *hdr_; }
-    const uint8_t*       base()   const { return base_; }
-    int64_t              size()   const { return size_; }
+    const char*          path()        const { return path_.c_str(); }
+    const RadFileHeader& header()      const { return *hdr_; }
+    const uint8_t*       base()        const { return base_; }
+    int64_t              size()        const { return size_; }
+    int64_t              file_offset() const { return file_offset_; }
 
     /* Drop the blob from the page cache and this process's page tables, so a container larger
      * than RAM does not leave the cache full of pages nothing will read. Only the blob: the tables
@@ -158,10 +163,11 @@ private:
     int  index_experts();
 
     std::string path_;
-    uint8_t*    base_ = nullptr;
-    int64_t     size_ = 0;
+    uint8_t*    base_        = nullptr;
+    int64_t     size_        = 0;
+    int64_t     file_offset_ = 0;
     std::vector<std::pair<int64_t, int64_t>> keep_;   /* keep_cached: (blob offset, bytes) */
-    int         fd_   = -1;
+    int         fd_          = -1;
 
     const RadFileHeader*  hdr_  = nullptr;
     const RadFileKV*      meta_ = nullptr;

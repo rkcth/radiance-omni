@@ -3,6 +3,7 @@
 #include "cvec.h"
 #include "rad_core.h"
 
+#include "format/hats.h"
 #include "text/gguf.h"
 
 #include <algorithm>
@@ -75,9 +76,15 @@ int control_vector_discover(const std::string& model_path, const std::string& ar
     const size_t slash = model_path.find_last_of("/\\");
     const std::string dir = slash == std::string::npos ? std::string(".") : model_path.substr(0, slash);
     if (!model_path.empty()) {
+        /* Prefer single-file .hats sidecars if present beside the model, then legacy .control-vector.gguf. */
+        const size_t dot = model_path.find_last_of('.');
+        const bool has_ext = dot != std::string::npos && (slash == std::string::npos || dot > slash);
+        const std::string stem = has_ext ? model_path.substr(0, dot) : model_path;
+        cand.push_back(stem + ".hats");
         cand.push_back(control_vector_sidecar_path(model_path));
         /* One file for a directory of containers: each quant of the family shares the directions,
          * since the file names the architecture and its width, not the quantisation. */
+        cand.push_back(dir + "/control-vector.hats");
         cand.push_back(dir + "/control-vector.gguf");
     }
     if (!arch.empty() && !radiance_home.empty()) {
@@ -86,8 +93,10 @@ int control_vector_discover(const std::string& model_path, const std::string& ar
             const size_t colon = radiance_home.find(':', at);
             const std::string home = radiance_home.substr(
                 at, colon == std::string::npos ? std::string::npos : colon - at);
-            if (!home.empty())
+            if (!home.empty()) {
+                cand.push_back(home + "/vectors/" + arch + "-control-vector.hats");
                 cand.push_back(home + "/vectors/" + arch + "-control-vector.gguf");
+            }
             if (colon == std::string::npos) break;
             at = colon + 1;
         }
@@ -209,6 +218,16 @@ struct PackageJson {
     float                    tgate_scale = 1.0f;
     int64_t                  tgate_think_after = -1;
     std::vector<TopGateSpec> top_token_gates;
+
+    /* Embedded auto_refusal inside a single .hats CAST bundle (OMNI_HATS_FORMAT_SPEC §3.4). */
+    bool                     auto_refusal_enabled    = false;
+    int                      auto_refusal_cond_layer = -1;
+    float                    auto_refusal_threshold  = 0.0f;
+    bool                     auto_refusal_invert     = false;
+    float                    auto_refusal_scale      = 1.0f;
+    int                      auto_refusal_first      = -1;
+    int                      auto_refusal_last       = -1;
+    bool                     auto_refusal_has_mu     = false;
 };
 
 static bool parse_cast_inject_mode(const Json& v, int32_t* out) {
@@ -308,18 +327,13 @@ static int32_t f32_to_i32_bits(float f) {
     return bits;
 }
 
-int read_package_json(const std::string& gguf_path, PackageJson* out, std::string* why) {
+int parse_package_json(const Json& j, const std::string& path, PackageJson* out, std::string* why) {
     *out = PackageJson{};
-    std::string stem = gguf_path;
-    const size_t dot = stem.find_last_of('.');
-    const size_t slash = stem.find_last_of("/\\");
-    if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
-        stem = stem.substr(0, dot);
-    const std::string path = stem + ".json";
-    std::ifstream f(path);
-    if (!f) return RAD_OK;
     try {
-        const Json j = Json::parse(f);
+        if (!j.is_object()) {
+            *why = "control vector " + path + ": manifest root must be a JSON object";
+            return RAD_E_INVAL;
+        }
         if (const auto m = j.find("mode"); m != j.end()) {
             if (!m->is_string() || !control_vector_mode_parse(m->get<std::string>(), &out->mode)) {
                 *why = "control vector " + path + ": mode '" +
@@ -939,6 +953,96 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
                     out->top_token_gates.push_back(std::move(spec));
                 }
             }
+            /* Optional built-in auto_refusal inside a single CAST .hats bundle (OMNI_HATS_FORMAT_SPEC §3.4). */
+            if (const auto arj = j.find("auto_refusal"); arj != j.end() && !arj->is_null()) {
+                if (!arj->is_object()) {
+                    *why = "control vector " + path + ": auto_refusal must be a JSON object";
+                    return RAD_E_INVAL;
+                }
+                bool enabled = false;
+                if (const auto ev = arj->find("enabled"); ev != arj->end() && !ev->is_null()) {
+                    if (!ev->is_boolean()) {
+                        *why = "control vector " + path + ": auto_refusal.enabled must be boolean";
+                        return RAD_E_INVAL;
+                    }
+                    enabled = ev->get<bool>();
+                }
+                if (enabled) {
+                    out->auto_refusal_enabled = true;
+                    if (const auto cl = arj->find("condition_layer"); cl != arj->end() && !cl->is_null()) {
+                        if (!cl->is_number_integer()) {
+                            *why = "control vector " + path + ": auto_refusal.condition_layer must be an integer";
+                            return RAD_E_INVAL;
+                        }
+                        out->auto_refusal_cond_layer = cl->get<int>();
+                    }
+                    auto thr = arj->find("threshold");
+                    if (thr == arj->end()) thr = arj->find("condition_threshold");
+                    if (thr != arj->end() && !thr->is_null()) {
+                        if (!thr->is_number()) {
+                            *why = "control vector " + path + ": auto_refusal.threshold must be a number in [-1, 1]";
+                            return RAD_E_INVAL;
+                        }
+                        const double tv = thr->get<double>();
+                        if (!std::isfinite(tv) || tv < -1.0 || tv > 1.0) {
+                            *why = "control vector " + path + ": auto_refusal.threshold must be finite and in [-1.0, 1.0]";
+                            return RAD_E_INVAL;
+                        }
+                        out->auto_refusal_threshold = (float) tv;
+                    }
+                    auto inv = arj->find("invert");
+                    if (inv == arj->end()) inv = arj->find("condition_invert");
+                    if (inv != arj->end() && !inv->is_null()) {
+                        if (!inv->is_boolean()) {
+                            *why = "control vector " + path + ": auto_refusal.invert must be boolean";
+                            return RAD_E_INVAL;
+                        }
+                        out->auto_refusal_invert = inv->get<bool>();
+                    }
+                    if (const auto sc = arj->find("scale"); sc != arj->end() && !sc->is_null()) {
+                        if (!sc->is_number()) {
+                            *why = "control vector " + path + ": auto_refusal.scale must be a number";
+                            return RAD_E_INVAL;
+                        }
+                        const double sv = sc->get<double>();
+                        if (!std::isfinite(sv) || !(sv > 0.0)) {
+                            *why = "control vector " + path + ": auto_refusal.scale must be finite and > 0";
+                            return RAD_E_INVAL;
+                        }
+                        out->auto_refusal_scale = (float) sv;
+                    }
+                    if (const auto fl = arj->find("first_layer"); fl != arj->end() && !fl->is_null()) {
+                        if (!fl->is_number_integer()) {
+                            *why = "control vector " + path + ": auto_refusal.first_layer must be an integer";
+                            return RAD_E_INVAL;
+                        }
+                        out->auto_refusal_first = fl->get<int>();
+                    }
+                    if (const auto ll = arj->find("last_layer"); ll != arj->end() && !ll->is_null()) {
+                        if (!ll->is_number_integer()) {
+                            *why = "control vector " + path + ": auto_refusal.last_layer must be an integer";
+                            return RAD_E_INVAL;
+                        }
+                        out->auto_refusal_last = ll->get<int>();
+                    }
+                    if (out->auto_refusal_first < 0 && out->auto_refusal_last < 0) {
+                        if (const auto lr = arj->find("layer_range"); lr != arj->end() && lr->is_array() &&
+                                                                      lr->size() == 2 &&
+                                                                      (*lr)[0].is_number_integer() &&
+                                                                      (*lr)[1].is_number_integer()) {
+                            out->auto_refusal_first = (*lr)[0].get<int>();
+                            out->auto_refusal_last  = (*lr)[1].get<int>();
+                        }
+                    }
+                    if (const auto hm = arj->find("has_mu"); hm != arj->end() && !hm->is_null()) {
+                        if (!hm->is_boolean()) {
+                            *why = "control vector " + path + ": auto_refusal.has_mu must be boolean";
+                            return RAD_E_INVAL;
+                        }
+                        out->auto_refusal_has_mu = hm->get<bool>();
+                    }
+                }
+            }
         }
     } catch (const std::exception& e) {
         *why = "control vector " + path + ": not readable JSON (" + e.what() + ")";
@@ -947,15 +1051,147 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
     return RAD_OK;
 }
 
+int read_package_json(const std::string& gguf_path, PackageJson* out, std::string* why) {
+    *out = PackageJson{};
+    std::string stem = gguf_path;
+    const size_t dot = stem.find_last_of('.');
+    const size_t slash = stem.find_last_of("/\\");
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
+        stem = stem.substr(0, dot);
+    const std::string path = stem + ".json";
+    std::ifstream f(path);
+    if (!f) return RAD_OK;
+    try {
+        const Json j = Json::parse(f);
+        return parse_package_json(j, path, out, why);
+    } catch (const std::exception& e) {
+        *why = "control vector " + path + ": not readable JSON (" + e.what() + ")";
+        return RAD_E_INVAL;
+    }
+}
+
 }  /* namespace */
 
 namespace {
 
-/* Validate an open container and keep its directions. `path` names it in messages; `pj` is the
- * package's JSON, or its defaults, and `pj_why` why it was refused ("" when it was not). `upload`
- * adds the checks for bytes an admin request brought: plain-decimal tensor names, and lengths
- * that stay finite in f32. A file the deployment found for itself is read as it always was. */
-int read_vector(const GgufFile& f, const std::string& path, const PackageJson& pj,
+/* Unified read-only tensor view shared by legacy GGUF+JSON and native .hats v1.0 bundles.
+ * `ne[0..n_dims-1]` is normalized to fastest-first (innermost dimension at ne[0]) so both GGUF
+ * (native fastest-first) and .hats (row-major C-contiguous, reversed once here) flow through the
+ * exact same validation and packing code with zero duplication. */
+struct CvecTensor {
+    std::string name;
+    uint32_t    rad_dtype = RAD_DT_INVALID;
+    uint32_t    n_dims    = 0;
+    int64_t     ne[4]     = {0, 0, 0, 0};
+    const void* data      = nullptr;
+};
+
+struct CvecSource {
+    std::vector<CvecTensor>                 tensors_vec;
+    std::unordered_map<std::string, size_t> by_name;
+    std::string                             model_hint;
+    bool                                    per_stream_kv    = false;
+    bool                                    is_hats          = false;
+    uint32_t                                artifact_version = 0;
+    std::string                             artifact_semver;
+
+    const std::vector<CvecTensor>& tensors() const { return tensors_vec; }
+    const CvecTensor* tensor(const std::string& name) const {
+        const auto it = by_name.find(name);
+        return it == by_name.end() ? nullptr : &tensors_vec[it->second];
+    }
+    const void* tensor_data(const CvecTensor& t) const { return t.data; }
+
+    static bool from_gguf(const GgufFile& f, const std::string& path, CvecSource* out,
+                          std::string* err) {
+        *out = CvecSource{};
+        std::string a;
+        if (!f.get_str("general.architecture", &a) || a != "controlvector") {
+            if (err) *err = "control vector " + path + ": general.architecture is '" + a +
+                            "', not 'controlvector' -- this is not a control vector";
+            return false;
+        }
+        (void) f.get_str("controlvector.model_hint", &out->model_hint);
+        int64_t ps = 0;
+        out->per_stream_kv = f.get_i64("controlvector.per_stream", &ps) && ps != 0;
+        out->tensors_vec.reserve(f.tensors().size());
+        out->by_name.reserve(f.tensors().size() * 2 + 1);
+        for (const GgufTensor& t : f.tensors()) {
+            CvecTensor ct{};
+            ct.name      = t.name;
+            ct.rad_dtype = gguf_to_rad_dtype(t.ggml_type);
+            ct.n_dims    = t.n_dims;
+            for (uint32_t d = 0; d < t.n_dims && d < 4; ++d) ct.ne[d] = (int64_t) t.ne[d];
+            ct.data = f.tensor_data(t);
+            out->by_name.emplace(ct.name, out->tensors_vec.size());
+            out->tensors_vec.push_back(std::move(ct));
+        }
+        return true;
+    }
+
+    static uint32_t hats_to_rad_dtype(uint16_t dt) {
+        switch (dt) {
+            case HATS_DTYPE_F32:  return RAD_F32;
+            case HATS_DTYPE_F16:  return RAD_F16;
+            case HATS_DTYPE_BF16: return RAD_BF16;
+            default:              return RAD_DT_INVALID;
+        }
+    }
+
+    static bool from_hats(const HatsFile& hf, CvecSource* out) {
+        *out = CvecSource{};
+        out->is_hats          = true;
+        out->artifact_version = hf.artifact_version();
+        out->artifact_semver  = hf.artifact_semver();
+        const Json& m = hf.manifest();
+        if (const auto mh = m.find("model_hint"); mh != m.end() && mh->is_string()) {
+            out->model_hint = mh->get<std::string>();
+        } else if (const auto hfm = m.find("hats_forge"); hfm != m.end() && hfm->is_object()) {
+            if (const auto ah = hfm->find("arch_hint"); ah != hfm->end() && ah->is_string())
+                out->model_hint = ah->get<std::string>();
+        }
+        if (const auto ps = m.find("per_stream"); ps != m.end() && ps->is_boolean())
+            out->per_stream_kv = ps->get<bool>();
+        out->tensors_vec.reserve(hf.tensors().size());
+        out->by_name.reserve(hf.tensors().size() * 2 + 1);
+        for (const HatsTensorView& t : hf.tensors()) {
+            CvecTensor ct{};
+            ct.name      = t.name;
+            ct.rad_dtype = hats_to_rad_dtype(t.dtype);
+            ct.data      = t.data;
+            /* .hats stores C-contiguous row-major shape[0..ndim-1]. Convert to fastest-first ne[]:
+             *   1D [D]        -> n_dims=1, ne=[D]
+             *   2D [R, D]     -> n_dims=2, ne=[D, R]
+             *   3D [E, hc, D] -> n_dims=2, ne=[hc*D, E] (exact same memory layout!)
+             *   4D            -> reverse dims */
+            if (t.ndim == 1) {
+                ct.n_dims = 1;
+                ct.ne[0]  = (int64_t) t.shape[0];
+            } else if (t.ndim == 2) {
+                ct.n_dims = 2;
+                ct.ne[0]  = (int64_t) t.shape[1];
+                ct.ne[1]  = (int64_t) t.shape[0];
+            } else if (t.ndim == 3) {
+                ct.n_dims = 2;
+                ct.ne[0]  = (int64_t) (t.shape[1] * t.shape[2]);
+                ct.ne[1]  = (int64_t) t.shape[0];
+            } else {
+                ct.n_dims = t.ndim;
+                for (uint16_t d = 0; d < t.ndim && d < 4; ++d)
+                    ct.ne[d] = (int64_t) t.shape[t.ndim - 1 - d];
+            }
+            out->by_name.emplace(ct.name, out->tensors_vec.size());
+            out->tensors_vec.push_back(std::move(ct));
+        }
+        return true;
+    }
+};
+
+/* Validate an open container (GGUF or .hats v1.0) and keep its directions. `path` names it in
+ * messages; `pj` is the package's JSON/manifest, or its defaults, and `pj_why` why it was refused
+ * ("" when it was not). `upload` adds the checks for bytes an admin request brought: plain-decimal
+ * tensor names, and lengths that stay finite in f32. */
+int read_vector(const CvecSource& f, const std::string& path, const PackageJson& pj,
                 const std::string& pj_why, bool upload, const std::string& arch, int64_t n_embd,
                 int64_t n_model_layers, const CvecTune& tune, ControlVector* out,
                 std::string* err, int64_t n_hc = 1) {
@@ -964,18 +1200,11 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         return RAD_E_INVAL;
     };
     const int64_t hc_max = n_hc > 1 ? n_hc : 1;
-    std::string a;
-    if (!f.get_str("general.architecture", &a) || a != "controlvector")
-        return fail("control vector " + path + ": general.architecture is '" + a +
-                    "', not 'controlvector' -- this is not a control vector");
 
-    /* The hint is optional in llama.cpp's generator, but when a file states one it must be this
-     * model's architecture: a direction is a basis vector inferred from that architecture's
-     * residual stream, and nothing else. */
-    std::string hint;
-    if (f.get_str("controlvector.model_hint", &hint) && !hint.empty() && !arch.empty() &&
-        hint != arch)
-        return fail("control vector " + path + ": the vector is for architecture '" + hint +
+    /* The hint is optional, but when a file states one it must be this model's architecture: a
+     * direction is a basis vector inferred from that architecture's residual stream. */
+    if (!f.model_hint.empty() && !arch.empty() && f.model_hint != arch)
+        return fail("control vector " + path + ": the vector is for architecture '" + f.model_hint +
                     "', this container is '" + arch + "' -- a direction from another model's "
                     "residual basis would move hidden states along a meaningless axis");
 
@@ -1004,26 +1233,24 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             if (e < -1 || e >= E)
                 return fail("control vector " + path + ": cast.route_map expert index out of range");
 
-        int64_t per_stream_kv = 0;
-        const bool kv_per_stream =
-            f.get_i64("controlvector.per_stream", &per_stream_kv) && per_stream_kv != 0;
+        const bool kv_per_stream = f.per_stream_kv;
 
-        const GgufTensor* t_mu = f.tensor("router.mu");
-        const GgufTensor* t_w  = f.tensor("router.w");
+        const CvecTensor* t_mu = f.tensor("router.mu");
+        const CvecTensor* t_w  = f.tensor("router.w");
         if (!t_mu || !t_w)
             return fail("control vector " + path + ": CAST package missing router.mu or router.w");
         const bool mu_avg = (t_mu->n_dims == 1 && t_mu->ne[0] == n_embd);
         const bool mu_full = hc_max > 1 && (
             (t_mu->n_dims == 2 && t_mu->ne[0] == n_embd && t_mu->ne[1] == hc_max) ||
             (t_mu->n_dims == 1 && t_mu->ne[0] == hc_max * n_embd));
-        if (gguf_to_rad_dtype(t_mu->ggml_type) != RAD_F32 || (!mu_avg && !mu_full))
+        if (t_mu->rad_dtype != RAD_F32 || (!mu_avg && !mu_full))
             return fail("control vector " + path + ": router.mu must be F32 [n_embd]" +
                         (hc_max > 1 ? " or F32 [n_embd, hc] / [hc * n_embd]" : ""));
         const bool w_avg = (t_w->n_dims == 2 && t_w->ne[0] == n_embd && t_w->ne[1] == R);
         const bool w_full = hc_max > 1 && (
             (t_w->n_dims == 2 && t_w->ne[0] == n_embd && t_w->ne[1] == hc_max * R) ||
             (t_w->n_dims == 2 && t_w->ne[0] == hc_max * n_embd && t_w->ne[1] == R));
-        if (gguf_to_rad_dtype(t_w->ggml_type) != RAD_F32 || (!w_avg && !w_full))
+        if (t_w->rad_dtype != RAD_F32 || (!w_avg && !w_full))
             return fail("control vector " + path + ": router.w must be F32 [n_embd, n_routes]" +
                         (hc_max > 1 ? " or F32 [n_embd, hc * n_routes] / [hc * n_embd, n_routes]" : ""));
         if (mu_full != w_full)
@@ -1043,25 +1270,66 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             if (!std::isfinite(d_w[i]))
                 return fail("control vector " + path + ": non-finite value in router.w");
 
-        const GgufTensor* t_ood        = f.tensor("router.ood_basis");
-        const GgufTensor* t_ood_wh     = f.tensor("router.ood_whiten");
-        const GgufTensor* t_ood_is     = f.tensor("router.ood_inv_std");
+        const CvecTensor* t_ood        = f.tensor("router.ood_basis");
+        const CvecTensor* t_ood_wh     = f.tensor("router.ood_whiten");
+        const CvecTensor* t_ood_is     = f.tensor("router.ood_inv_std");
         if (t_ood_wh && t_ood_is)
             return fail("control vector " + path + ": specify only one of router.ood_whiten or router.ood_inv_std");
-        const GgufTensor* t_ood_whiten = t_ood_wh ? t_ood_wh : t_ood_is;
-        const GgufTensor* t_gate_w     = f.tensor("gate.w");
-        const GgufTensor* t_gate_b     = f.tensor("gate.b");
+        const CvecTensor* t_ood_whiten = t_ood_wh ? t_ood_wh : t_ood_is;
+        const CvecTensor* t_gate_w     = f.tensor("gate.w");
+        const CvecTensor* t_gate_b     = f.tensor("gate.b");
+        const CvecTensor* t_ref_w      = f.tensor("refusal.condition.w");
+        const CvecTensor* t_ref_mu     = f.tensor("refusal.condition.mu");
         const int K_gates = (int) pj.cast_token_gates.size();
         const int K_top   = pj.has_top_token_gates ? (int) pj.top_token_gates.size() : 0;
         bool has_gate_dirs = false;
         int64_t tgate_dir_first = -1, tgate_dir_last = -1;
+        int64_t ref_dir_first = -1, ref_dir_last = -1, ref_dir_w = 0, ref_n_dir = 0;
 
         int64_t n_dir = 0, dir_first = -1, dir_last = -1, cast_w = 0;
-        for (const GgufTensor& t : f.tensors()) {
+        for (const CvecTensor& t : f.tensors()) {
             if (t.name == "router.mu" || t.name == "router.w" || t.name == "router.ood_basis" ||
                 t.name == "router.ood_whiten" || t.name == "router.ood_inv_std" ||
                 t.name == "gate.w" || t.name == "gate.b")
                 continue;
+            if (t.name == "refusal.condition.w") {
+                const bool w_ok = (t.ne[0] == n_embd) || (hc_max > 1 && t.ne[0] == hc_max * n_embd);
+                if (t.n_dims != 1 || !w_ok || t.rad_dtype != RAD_F32)
+                    return fail("control vector " + path +
+                                ": refusal.condition.w must be F32 [n_embd]" +
+                                (hc_max > 1 ? " or [hc * n_embd]" : ""));
+                continue;
+            }
+            if (t.name == "refusal.condition.mu") {
+                if (t.n_dims != 1 || t.ne[0] != n_embd || t.rad_dtype != RAD_F32)
+                    return fail("control vector " + path +
+                                ": refusal.condition.mu must be F32 [n_embd]");
+                continue;
+            }
+            if (t.name.rfind("refusal.dir.", 0) == 0) {
+                const std::string num = t.name.substr(12);
+                int64_t layer = -1;
+                try { layer = std::stoll(num); } catch (...) { layer = -1; }
+                if (layer < 1 || layer >= n_model_layers)
+                    return fail("control vector " + path + ": " + t.name + " outside model layers");
+                const bool r_1d_bcast = (t.n_dims == 1 && t.ne[0] == n_embd) ||
+                                        (t.n_dims == 2 && t.ne[0] == n_embd && t.ne[1] == 1);
+                const bool r_1d_ps    = (hc_max > 1 && t.n_dims == 1 && t.ne[0] == hc_max * n_embd);
+                const bool r_2d_ps    = (hc_max > 1 && t.n_dims == 2 && t.ne[0] == n_embd && t.ne[1] == hc_max);
+                if (t.rad_dtype != RAD_F32 || (!r_1d_bcast && !r_1d_ps && !r_2d_ps))
+                    return fail("control vector " + path + ": " + t.name +
+                                " must be F32 [n_embd]" +
+                                (hc_max > 1 ? " or F32 [hc, n_embd] / [hc * n_embd]" : ""));
+                const int64_t eff_w = r_1d_bcast ? n_embd : (hc_max * n_embd);
+                if (ref_dir_w == 0) ref_dir_w = eff_w;
+                else if (eff_w != ref_dir_w)
+                    return fail("control vector " + path + ": " + t.name +
+                                " mixes broadcast and per-stream widths");
+                if (ref_dir_first < 0 || layer < ref_dir_first) ref_dir_first = layer;
+                if (layer > ref_dir_last) ref_dir_last = layer;
+                ++ref_n_dir;
+                continue;
+            }
             if (t.name == "tgate.mu" || t.name == "tgate.c") {
                 if (!pj.has_top_token_gates)
                     return fail("control vector " + path + ": " + t.name + " requires top-level 'token_gates' in JSON");
@@ -1098,7 +1366,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                 try { layer = std::stoll(num); } catch (...) { layer = -1; }
                 if (layer < 1 || layer >= n_model_layers)
                     return fail("control vector " + path + ": " + t.name + " outside model layers");
-                if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32)
+                if (t.rad_dtype != RAD_F32)
                     return fail("control vector " + path + ": " + t.name + " must be F32");
                 const bool ok_1d = (t.n_dims == 1 && t.ne[0] == E);
                 const bool ok_2d = (t.n_dims == 2 && (t.ne[0] == 1 || (hc_max > 1 && t.ne[0] == hc_max)) && t.ne[1] == E);
@@ -1120,7 +1388,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                                       ((t.n_dims == 2 && t.ne[1] == K_gates) || (t.n_dims == 1 && K_gates == 1));
                 const bool g_ps_c0  = (hc_max > 1 && t.n_dims == 2 && t.ne[0] == n_embd &&
                                        t.ne[1] == hc_max * K_gates);
-                if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32 || (!g_bcast && !g_ps_our && !g_ps_c0))
+                if (t.rad_dtype != RAD_F32 || (!g_bcast && !g_ps_our && !g_ps_c0))
                     return fail("control vector " + path + ": " + t.name + " must be F32 [width, K]");
                 has_gate_dirs = true;
                 continue;
@@ -1135,7 +1403,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             const bool is_bcast  = (t.n_dims == 2 && t.ne[0] == n_embd && t.ne[1] == E);
             const bool is_ps_our = (hc_max > 1 && t.n_dims == 2 && t.ne[0] == hc_max * n_embd && t.ne[1] == E);
             const bool is_ps_c0  = (hc_max > 1 && t.n_dims == 2 && t.ne[0] == n_embd && t.ne[1] == hc_max * E);
-            if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32 || (!is_bcast && !is_ps_our && !is_ps_c0))
+            if (t.rad_dtype != RAD_F32 || (!is_bcast && !is_ps_our && !is_ps_c0))
                 return fail("control vector " + path + ": " + t.name +
                             " must be F32 [n_embd, n_experts]" +
                             (hc_max > 1 ? ", F32 [hc * n_embd, n_experts], or F32 [n_embd, hc * n_experts]" : ""));
@@ -1173,7 +1441,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             const bool wh_2d = router_full_stream &&
                                (t_ood_whiten->n_dims == 2 && t_ood_whiten->ne[0] == n_embd &&
                                 t_ood_whiten->ne[1] == hc_max);
-            if (gguf_to_rad_dtype(t_ood_whiten->ggml_type) != RAD_F32 || (!wh_1d && !wh_2d))
+            if (t_ood_whiten->rad_dtype != RAD_F32 || (!wh_1d && !wh_2d))
                 return fail("control vector " + path + ": " + t_ood_whiten->name +
                             " must be F32 [" + std::to_string(router_w) + "]" +
                             (router_full_stream ? " or F32 [n_embd, hc]" : ""));
@@ -1195,7 +1463,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             return fail("control vector " + path +
                         ": cast.ood_whiten_mode requires router.ood_whiten / router.ood_inv_std");
         if (t_ood) {
-            const auto ood_dt = gguf_to_rad_dtype(t_ood->ggml_type);
+            const auto ood_dt = t_ood->rad_dtype;
             int64_t parsed_ood_rank = 0;
             if (t_ood->n_dims == 2 && t_ood->ne[0] == router_w &&
                 t_ood->ne[1] >= 1 && t_ood->ne[1] <= kCastMaxOodRank) {
@@ -1223,13 +1491,13 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         if (K_gates > 0) {
             if (!t_gate_w)
                 return fail("control vector " + path + ": cast.token_gates requires tensor gate.w");
-            const auto gw_dt = gguf_to_rad_dtype(t_gate_w->ggml_type);
+            const auto gw_dt = t_gate_w->rad_dtype;
             const bool gw_ok = (t_gate_w->n_dims == 2 && t_gate_w->ne[0] == n_embd && t_gate_w->ne[1] == K_gates) ||
                                (t_gate_w->n_dims == 1 && K_gates == 1 && t_gate_w->ne[0] == n_embd);
             if ((gw_dt != RAD_F32 && gw_dt != RAD_F16) || !gw_ok || !f.tensor_data(*t_gate_w))
                 return fail("control vector " + path + ": gate.w must be F32/F16 [n_embd, K]");
             if (t_gate_b) {
-                if (gguf_to_rad_dtype(t_gate_b->ggml_type) != RAD_F32 || t_gate_b->n_dims != 1 ||
+                if (t_gate_b->rad_dtype != RAD_F32 || t_gate_b->n_dims != 1 ||
                     t_gate_b->ne[0] != K_gates || !f.tensor_data(*t_gate_b))
                     return fail("control vector " + path + ": gate.b must be F32 [K]");
             }
@@ -1287,12 +1555,12 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                 if (sp.has_pid && (sp.gamma < 0.0f || sp.gamma > 1.0f || sp.i_max < 0.0f || sp.u_max < 0.0f))
                     return fail("control vector " + path + ": gate '" + sp.name + "' invalid PID parameters");
             }
-            const GgufTensor* t_tmu = f.tensor("tgate.mu");
-            const GgufTensor* t_tc  = f.tensor("tgate.c");
+            const CvecTensor* t_tmu = f.tensor("tgate.mu");
+            const CvecTensor* t_tc  = f.tensor("tgate.c");
             if (!t_tmu || !t_tc)
                 return fail("control vector " + path + ": token_gates requires 'tgate.mu' and 'tgate.c' tensors");
-            auto match_tg_probe = [&](const GgufTensor* t, bool* is_full) -> bool {
-                if (gguf_to_rad_dtype(t->ggml_type) != RAD_F32) return false;
+            auto match_tg_probe = [&](const CvecTensor* t, bool* is_full) -> bool {
+                if (t->rad_dtype != RAD_F32) return false;
                 const bool full_c0  = hc_max > 1 && t->n_dims == 2 && t->ne[0] == n_embd && t->ne[1] == hc_max * K_top;
                 const bool full_our = hc_max > 1 && ((t->n_dims == 2 && t->ne[0] == hc_max * n_embd && t->ne[1] == K_top) ||
                                                      (t->n_dims == 1 && K_top == 1 && t->ne[0] == hc_max * n_embd));
@@ -1438,7 +1706,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             if (ood_pad_rank > 0 && t_ood) {
                 float* u_dst = out->cast_router_data.data() + base_rtbl + 1;
                 const int64_t n_copy = (int64_t) ood_raw_rank * router_w;
-                if (gguf_to_rad_dtype(t_ood->ggml_type) == RAD_F32) {
+                if (t_ood->rad_dtype == RAD_F32) {
                     std::memcpy(u_dst, f.tensor_data(*t_ood), (size_t) n_copy * sizeof(float));
                 } else {
                     const uint16_t* src16 = (const uint16_t*) f.tensor_data(*t_ood);
@@ -1454,7 +1722,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         /* Expert table: [n_layers, E_total, cast_w] pre-scaled by `scale`, zero outside [first, last]. */
         out->cast_dir_data.assign((size_t)(n_model_layers * E_total * cast_w), 0.0f);
         for (int64_t l = first; l <= last; ++l) {
-            const GgufTensor* t = f.tensor("direction." + std::to_string(l));
+            const CvecTensor* t = f.tensor("direction." + std::to_string(l));
             if (!t)
                 return fail("control vector " + path + ": missing direction." + std::to_string(l));
             const float* src = (const float*) f.tensor_data(*t);
@@ -1462,7 +1730,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             float* dst = out->cast_dir_data.data() + (size_t)(l * E_total * cast_w);
             for (int64_t i = 0; i < E * cast_w; ++i) dst[i] = src[i] * scale;
             if (has_gate_dirs) {
-                if (const GgufTensor* tg = f.tensor("gate.dir." + std::to_string(l))) {
+                if (const CvecTensor* tg = f.tensor("gate.dir." + std::to_string(l))) {
                     const int64_t tg_eff_w =
                         (hc_max > 1 && tg->n_dims == 2 && tg->ne[0] == n_embd && tg->ne[1] == hc_max * K_gates)
                             ? (hc_max * n_embd)
@@ -1481,7 +1749,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         /* Load top-level token_gates directions (tgate.dir.<l> / tgate.dir.g<g>.<l>) into virtual experts E..E+K_top-1. */
         if (K_top > 0) {
             for (int64_t l = cast_first_eff; l <= cast_last_eff; ++l) {
-                const GgufTensor* td = f.tensor("tgate.dir." + std::to_string(l));
+                const CvecTensor* td = f.tensor("tgate.dir." + std::to_string(l));
                 const float* combined_src = nullptr;
                 int64_t combined_w = 0;
                 if (td) {
@@ -1491,7 +1759,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                                            ((td->n_dims == 2 && td->ne[1] == K_top) || (td->n_dims == 1 && K_top == 1));
                     const bool td_ps_c0  = (hc_max > 1 && td->n_dims == 2 && td->ne[0] == n_embd &&
                                             td->ne[1] == hc_max * K_top);
-                    if (gguf_to_rad_dtype(td->ggml_type) != RAD_F32 || (!td_bcast && !td_ps_our && !td_ps_c0))
+                    if (td->rad_dtype != RAD_F32 || (!td_bcast && !td_ps_our && !td_ps_c0))
                         return fail("control vector " + path + ": " + td->name + " invalid shape/dtype");
                     combined_w = td_bcast ? n_embd : (hc_max * n_embd);
                     combined_src = (const float*) f.tensor_data(*td);
@@ -1500,7 +1768,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                 }
                 for (int g = 0; g < K_top; ++g) {
                     if (l < tg_g_first[(size_t) g] || l > tg_g_last[(size_t) g]) continue;
-                    const GgufTensor* pg = f.tensor("tgate.dir.g" + std::to_string(g) + "." + std::to_string(l));
+                    const CvecTensor* pg = f.tensor("tgate.dir.g" + std::to_string(g) + "." + std::to_string(l));
                     const float* src = nullptr;
                     int64_t src_w = 0;
                     std::string tname;
@@ -1508,7 +1776,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                         const bool pg_bcast  = (pg->n_dims == 1 && pg->ne[0] == n_embd);
                         const bool pg_ps_our = (hc_max > 1 && pg->n_dims == 1 && pg->ne[0] == hc_max * n_embd);
                         const bool pg_ps_c0  = (hc_max > 1 && pg->n_dims == 2 && pg->ne[0] == n_embd && pg->ne[1] == hc_max);
-                        if (gguf_to_rad_dtype(pg->ggml_type) != RAD_F32 || (!pg_bcast && !pg_ps_our && !pg_ps_c0))
+                        if (pg->rad_dtype != RAD_F32 || (!pg_bcast && !pg_ps_our && !pg_ps_c0))
                             return fail("control vector " + path + ": " + pg->name + " invalid shape/dtype");
                         src_w = pg_bcast ? n_embd : (hc_max * n_embd);
                         src = (const float*) f.tensor_data(*pg);
@@ -1587,7 +1855,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                             out->cast_target_proj[(size_t)((l * E_total + (E + g)) * cast_streams + s)] = tv;
                     }
                 }
-                if (const GgufTensor* tp = f.tensor("target_proj." + std::to_string(l))) {
+                if (const CvecTensor* tp = f.tensor("target_proj." + std::to_string(l))) {
                     const float* tsrc = (const float*) f.tensor_data(*tp);
                     if (!tsrc)
                         return fail("control vector " + path + ": target_proj." + std::to_string(l) + " outside file");
@@ -1642,7 +1910,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                 out->cast_gates.push_back(g);
             }
             std::vector<float> gw_f32((size_t)(K_gates * n_embd), 0.0f);
-            if (gguf_to_rad_dtype(t_gate_w->ggml_type) == RAD_F32) {
+            if (t_gate_w->rad_dtype == RAD_F32) {
                 std::memcpy(gw_f32.data(), f.tensor_data(*t_gate_w), gw_f32.size() * sizeof(float));
             } else {
                 const uint16_t* src16 = (const uint16_t*) f.tensor_data(*t_gate_w);
@@ -1826,7 +2094,151 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             finalize_think_exit(&ec, pset);
             out->cast_think_exit_by_effort[kv.first] = ec;
         }
+        /* Built-in auto_refusal inside a single .hats CAST bundle (OMNI_HATS_FORMAT_SPEC §3.4):
+         * wires conditional directional projection into out->dir / out->scales / out->condition_*
+         * so loading ONE .hats file in `auto` mode runs BOTH conditional refusal mitigation AND
+         * routed CAST expert steering with zero external sidecar and zero ABI 46 break. */
+        if (pj.auto_refusal_enabled) {
+            if (ref_n_dir == 0)
+                return fail("control vector " + path +
+                            ": auto_refusal.enabled=true requires refusal.dir.<l> tensors");
+            const int ar_cond = pj.auto_refusal_cond_layer >= 1 ? pj.auto_refusal_cond_layer : rl;
+            if (ar_cond < 1 || ar_cond >= n_model_layers)
+                return fail("control vector " + path + ": auto_refusal.condition_layer out of range");
+            const int ar_first = pj.auto_refusal_first >= 1 ? pj.auto_refusal_first : (int) ref_dir_first;
+            const int ar_last  = pj.auto_refusal_last  >= 1 ? pj.auto_refusal_last  : (int) ref_dir_last;
+            if (ar_first < 1 || ar_last < ar_first || ar_last >= n_model_layers)
+                return fail("control vector " + path + ": invalid auto_refusal layer range");
+            const float ar_scale = pj.auto_refusal_scale;
+            if (!(ar_scale > 0.0f) || !std::isfinite(ar_scale))
+                return fail("control vector " + path + ": auto_refusal.scale must be finite and > 0");
+            const int64_t ref_streams = (ref_dir_w == n_embd) ? 1 : hc_max;
+            out->dir_streams = ref_streams;
+            out->dir.assign((size_t)(n_model_layers * ref_dir_w), 0.0f);
+            out->scales.assign((size_t)n_model_layers, 0.0f);
+            out->norms.assign((size_t)n_model_layers, 0.0f);
+            for (int64_t l = ar_first; l <= ar_last; ++l) {
+                const CvecTensor* rt = f.tensor("refusal.dir." + std::to_string(l));
+                if (!rt)
+                    return fail("control vector " + path + ": auto_refusal missing refusal.dir." +
+                                std::to_string(l));
+                const float* d = (const float*) f.tensor_data(*rt);
+                if (!d)
+                    return fail("control vector " + path + ": " + rt->name + " lies outside the file");
+                std::vector<double> snorm((size_t) ref_streams, 0.0);
+                double max_norm = 0.0;
+                for (int64_t s = 0; s < ref_streams; ++s) {
+                    double nn = 0.0;
+                    for (int64_t i = 0; i < n_embd; ++i) {
+                        const double v = (double) d[(size_t)(s * n_embd + i)];
+                        nn += v * v;
+                    }
+                    snorm[(size_t) s] = std::sqrt(nn);
+                    if (!std::isfinite(snorm[(size_t) s]))
+                        return fail("control vector " + path + ": " + rt->name + " has non-finite norm");
+                    if (snorm[(size_t) s] > max_norm) max_norm = snorm[(size_t) s];
+                }
+                if (!(max_norm > 0.0) || !std::isfinite(max_norm))
+                    return fail("control vector " + path + ": " + rt->name + " has zero norm");
+                float* dst = &out->dir[(size_t)(l * ref_dir_w)];
+                for (int64_t s = 0; s < ref_streams; ++s) {
+                    const double ns = snorm[(size_t) s];
+                    if (ns == 0.0) {
+                        std::memset(dst + s * n_embd, 0, (size_t) n_embd * sizeof(float));
+                        continue;
+                    }
+                    const float inv = (ref_streams == 1)
+                        ? (float)(1.0 / max_norm)
+                        : (float)(std::sqrt(ns / max_norm) / ns);
+                    for (int64_t i = 0; i < n_embd; ++i)
+                        dst[s * n_embd + i] = d[(size_t)(s * n_embd + i)] * inv;
+                }
+                out->norms[(size_t) l]  = (float) max_norm;
+                out->scales[(size_t) l] = (float) max_norm * ar_scale;
+            }
+            /* Extract stream-averaged unit probe direction refusal.condition.w (or refusal.dir.<ar_cond>). */
+            const CvecTensor* probe_src = t_ref_w ? t_ref_w : f.tensor("refusal.dir." + std::to_string(ar_cond));
+            if (!probe_src)
+                return fail("control vector " + path +
+                            ": auto_refusal requires refusal.condition.w or refusal.dir." +
+                            std::to_string(ar_cond));
+            const float* psrc = (const float*) f.tensor_data(*probe_src);
+            if (!psrc)
+                return fail("control vector " + path + ": " + probe_src->name + " outside file");
+            const int64_t ps_cnt =
+                (hc_max > 1 && (probe_src->ne[0] == hc_max * n_embd ||
+                                (probe_src->n_dims == 2 && probe_src->ne[0] == n_embd &&
+                                 probe_src->ne[1] == hc_max)))
+                    ? hc_max
+                    : 1;
+            std::vector<float> cw((size_t) n_embd, 0.0f);
+            double nn = 0.0;
+            const double inv_s = 1.0 / (double) ps_cnt;
+            for (int64_t j = 0; j < n_embd; ++j) {
+                double acc = 0.0;
+                for (int64_t s = 0; s < ps_cnt; ++s) acc += (double) psrc[s * n_embd + j];
+                const double v = acc * inv_s;
+                cw[(size_t) j] = (float) v;
+                nn += v * v;
+            }
+            const double pnorm = std::sqrt(nn);
+            if (!(pnorm > 0.0) || !std::isfinite(pnorm))
+                return fail("control vector " + path + ": refusal.condition.w has zero/non-finite norm");
+            const float inv_pn = (float)(1.0 / pnorm);
+            for (int64_t j = 0; j < n_embd; ++j) cw[(size_t) j] *= inv_pn;
+
+            out->condition_mu.assign((size_t) n_embd, 0.0f);
+            out->condition_has_mu = false;
+            if (t_ref_mu) {
+                const float* mu_src = (const float*) f.tensor_data(*t_ref_mu);
+                if (!mu_src)
+                    return fail("control vector " + path + ": refusal.condition.mu outside file");
+                for (int64_t j = 0; j < n_embd; ++j) {
+                    if (!std::isfinite(mu_src[j]))
+                        return fail("control vector " + path + ": non-finite refusal.condition.mu");
+                    out->condition_mu[(size_t) j] = mu_src[j];
+                }
+                out->condition_has_mu = true;
+            } else if (pj.auto_refusal_has_mu) {
+                return fail("control vector " + path +
+                            ": auto_refusal.has_mu=true requires tensor refusal.condition.mu");
+            }
+            out->condition_layer      = ar_cond;
+            out->condition_threshold  = pj.auto_refusal_threshold;
+            out->condition_invert     = pj.auto_refusal_invert;
+            out->condition_custom_w   = (t_ref_w != nullptr);
+            out->condition_w          = std::move(cw);
+            out->auto_refusal_enabled = true;
+            out->auto_refusal_first   = ar_first;
+            out->auto_refusal_last    = ar_last;
+            out->auto_refusal_scale   = ar_scale;
+
+            /* Hash embedded auto_refusal into cast_salt so prefix-cache identity stays isolated. */
+            ch = fnv("auto_refusal", 12, ch);
+            ch = fnv(&out->condition_layer, sizeof(out->condition_layer), ch);
+            ch = fnv(&out->condition_threshold, sizeof(out->condition_threshold), ch);
+            const uint8_t arf = (out->condition_invert ? 1u : 0u) | (out->condition_has_mu ? 2u : 0u);
+            ch = fnv(&arf, sizeof(arf), ch);
+            ch = fnv(&out->dir_streams, sizeof(out->dir_streams), ch);
+            ch = fnv(out->dir.data(), out->dir.size() * sizeof(float), ch);
+            ch = fnv(out->scales.data(), out->scales.size() * sizeof(float), ch);
+            ch = fnv(out->condition_w.data(), out->condition_w.size() * sizeof(float), ch);
+            if (out->condition_has_mu)
+                ch = fnv(out->condition_mu.data(), out->condition_mu.size() * sizeof(float), ch);
+        }
+
+        out->artifact_version = f.artifact_version;
+        out->artifact_semver  = f.artifact_semver;
         out->cast_salt = ch | 1ull;
+        if (f.is_hats) {
+            RAD_INFO("hats: loaded %s (v%u%s, mode=cast, routes=%d, experts=%d, router=L%d, "
+                     "layers=%d..%d, auto_refusal=%s)",
+                     path.c_str(), f.artifact_version,
+                     f.artifact_semver.empty() ? "" : ("/" + f.artifact_semver).c_str(),
+                     out->cast_n_routes, out->cast_n_experts, out->cast_router_layer,
+                     out->cast_first, out->cast_last,
+                     out->auto_refusal_enabled ? "ON" : "off");
+        }
         return RAD_OK;
     }
 
@@ -1835,12 +2247,12 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
      * `condition.w` ([n_embd] or [hc*n_embd] F32) and `condition.mu` ([n_embd] F32). Anything else
      * is refused rather than skipped, because a quietly missing layer is a differently steered model. */
     int64_t n_dir = 0, dir_first = -1, dir_last = -1, dir_w = 0;
-    const GgufTensor* t_cond_w  = nullptr;
-    const GgufTensor* t_cond_mu = nullptr;
-    for (const GgufTensor& t : f.tensors()) {
+    const CvecTensor* t_cond_w  = nullptr;
+    const CvecTensor* t_cond_mu = nullptr;
+    for (const CvecTensor& t : f.tensors()) {
         if (t.name == "condition.w") {
             const bool w_ok = (t.ne[0] == n_embd) || (hc_max > 1 && t.ne[0] == hc_max * n_embd);
-            if (t.n_dims != 1 || !w_ok || gguf_to_rad_dtype(t.ggml_type) != RAD_F32)
+            if (t.n_dims != 1 || !w_ok || t.rad_dtype != RAD_F32)
                 return fail("control vector " + path +
                             ": condition.w must be a 1D F32 tensor of width n_embd" +
                             (hc_max > 1 ? " or hc * n_embd" : ""));
@@ -1848,7 +2260,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             continue;
         }
         if (t.name == "condition.mu") {
-            if (t.n_dims != 1 || t.ne[0] != n_embd || gguf_to_rad_dtype(t.ggml_type) != RAD_F32)
+            if (t.n_dims != 1 || t.ne[0] != n_embd || t.rad_dtype != RAD_F32)
                 return fail("control vector " + path +
                             ": condition.mu must be a 1D F32 tensor of width n_embd");
             t_cond_mu = &t;
@@ -1903,7 +2315,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         else if (eff_w != dir_w)
             return fail("control vector " + path + ": " + t.name +
                         " width mixes broadcast [n_embd] and per-stream [hc * n_embd]");
-        if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32)
+        if (t.rad_dtype != RAD_F32)
             return fail("control vector " + path + ": " + t.name +
                         " is not F32 -- only an f32 direction is read");
         if (dir_first < 0 || layer < dir_first) dir_first = layer;
@@ -1911,9 +2323,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         ++n_dir;
     }
     if (n_dir == 0) return fail("control vector " + path + ": the file holds no directions");
-    int64_t noncast_ps_kv = 0;
-    if (f.get_i64("controlvector.per_stream", &noncast_ps_kv) && noncast_ps_kv != 0 &&
-        hc_max > 1 && dir_w == n_embd)
+    if (f.per_stream_kv && hc_max > 1 && dir_w == n_embd)
         return fail("control vector " + path +
                     ": controlvector.per_stream=1 requires per-stream direction.<l> tensors");
     const int64_t streams = (dir_w == n_embd) ? 1 : hc_max;
@@ -1980,7 +2390,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
 
     double worst = 0.0;
     for (int64_t l = 1; l <= n_model_layers; ++l) {
-        const GgufTensor* t = f.tensor("direction." + std::to_string(l));
+        const CvecTensor* t = f.tensor("direction." + std::to_string(l));
         if (!t) continue;
         const float* d = (const float*) f.tensor_data(*t);
         if (!d) return fail("control vector " + path + ": " + t->name + " lies outside the file");
@@ -2045,7 +2455,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
      * unit length) when condition.w is omitted from the GGUF. */
     if (cond_layer >= 1) {
         std::vector<float> cw((size_t) n_embd, 0.0f);
-        auto extract_unit = [&](const GgufTensor& src_t, const char* what) -> int {
+        auto extract_unit = [&](const CvecTensor& src_t, const char* what) -> int {
             const float* src = (const float*) f.tensor_data(src_t);
             if (!src) return fail("control vector " + path + ": " + what + " lies outside the file");
             const int64_t s_cnt =
@@ -2077,7 +2487,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             RAD_TRY(extract_unit(*t_cond_w, "condition.w"));
             out->condition_custom_w = true;
         } else {
-            const GgufTensor* td = f.tensor("direction." + std::to_string(cond_layer));
+            const CvecTensor* td = f.tensor("direction." + std::to_string(cond_layer));
             if (!td)
                 return fail("control vector " + path + ": condition_layer " +
                             std::to_string(cond_layer) + " requires either condition.w or direction." +
@@ -2103,6 +2513,14 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         out->condition_w         = std::move(cw);
     }
 
+    out->artifact_version = f.artifact_version;
+    out->artifact_semver  = f.artifact_semver;
+    if (f.is_hats) {
+        RAD_INFO("hats: loaded %s (v%u%s, mode=%s, layers=%d..%d, cond_layer=%d)",
+                 path.c_str(), f.artifact_version,
+                 f.artifact_semver.empty() ? "" : ("/" + f.artifact_semver).c_str(),
+                 control_vector_mode_name(out->mode), out->first, out->last, out->condition_layer);
+    }
     if (mode == CvecMode::Project && worst > 1e-2)
         RAD_WARN("control vector: %s: the directions are not unit-normalised (worst |norm - 1| "
                  "= %.4f); each is divided by its own norm, so the operation is unchanged",
@@ -2117,15 +2535,35 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
                         const CvecTune& tune, int64_t n_hc) {
     if (!out) return RAD_E_INVAL;
     *out = ControlVector{};
+    if (hats_file_is_magic(path)) {
+        HatsFile hf;
+        std::string herr;
+        if (hf.open(path, /*verify_sha256=*/true, /*check_finite=*/true, &herr) != RAD_OK) {
+            if (err) *err = "control vector " + herr;
+            return RAD_E_INVAL;
+        }
+        PackageJson pj;
+        std::string why;
+        if (parse_package_json(hf.manifest(), path, &pj, &why) != RAD_OK) {
+            if (err) *err = why;
+            return RAD_E_INVAL;
+        }
+        CvecSource src;
+        CvecSource::from_hats(hf, &src);
+        return read_vector(src, path, pj, std::string(), false, arch, n_embd, n_model_layers,
+                           tune, out, err, n_hc);
+    }
     GgufFile f;
     if (f.open(path.c_str()) != RAD_OK) {
-        if (err) *err = "control vector " + path + ": cannot read it as a GGUF container";
+        if (err) *err = "control vector " + path + ": cannot read it as a GGUF or .hats container";
         return RAD_E_INVAL;
     }
+    CvecSource src;
+    if (!CvecSource::from_gguf(f, path, &src, err)) return RAD_E_INVAL;
     PackageJson pj;
     std::string why;
     if (read_package_json(path, &pj, &why) == RAD_OK) why.clear();
-    return read_vector(f, path, pj, why, false, arch, n_embd, n_model_layers, tune, out, err, n_hc);
+    return read_vector(src, path, pj, why, false, arch, n_embd, n_model_layers, tune, out, err, n_hc);
 }
 
 namespace {
@@ -2145,13 +2583,39 @@ int load_buffer(std::vector<uint8_t> bytes, const std::string& label, const Pack
                         std::to_string(kCvecUploadMaxBytes >> 20) + " MiB";
         return RAD_E_INVAL;
     }
+    if (hats_is_magic(bytes.data(), bytes.size())) {
+        HatsFile hf;
+        std::string herr;
+        if (hf.open_owned(std::move(bytes), label, /*verify_sha256=*/true, /*check_finite=*/true,
+                          &herr) != RAD_OK) {
+            if (err) *err = "control vector " + herr;
+            return RAD_E_INVAL;
+        }
+        PackageJson embedded_pj;
+        std::string why;
+        if (parse_package_json(hf.manifest(), label, &embedded_pj, &why) != RAD_OK) {
+            if (err) *err = why;
+            return RAD_E_INVAL;
+        }
+        CvecSource src;
+        CvecSource::from_hats(hf, &src);
+        RAD_TRY(read_vector(src, label, embedded_pj, std::string(), true, arch, n_embd,
+                            n_model_layers, tune, out, err, n_hc));
+        if (!(std::fabs(out->user_scale) <= kCvecMaxStrength)) {
+            if (err) *err = "control vector " + label + ": " + strength_rule(out->mode);
+            return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    }
     GgufFile f;
     if (f.open_memory(std::move(bytes), label) != RAD_OK) {
-        if (err) *err = "control vector " + label + ": cannot read it as a GGUF container";
+        if (err) *err = "control vector " + label + ": cannot read it as a GGUF or .hats container";
         return RAD_E_INVAL;
     }
-    RAD_TRY(read_vector(f, label, pj, std::string(), true, arch, n_embd, n_model_layers, tune, out,
-                        err, n_hc));
+    CvecSource src;
+    if (!CvecSource::from_gguf(f, label, &src, err)) return RAD_E_INVAL;
+    RAD_TRY(read_vector(src, label, pj, std::string(), true, arch, n_embd, n_model_layers, tune,
+                        out, err, n_hc));
     if (!(std::fabs(out->user_scale) <= kCvecMaxStrength)) {
         if (err) *err = "control vector " + label + ": " + strength_rule(out->mode);
         return RAD_E_INVAL;
@@ -2169,6 +2633,66 @@ int control_vector_load_bytes(std::vector<uint8_t> bytes, const std::string& lab
     *out = ControlVector{};
     return load_buffer(std::move(bytes), label, PackageJson{}, arch, n_embd, n_model_layers, tune,
                        out, err, n_hc);
+}
+
+int control_vector_load_memory(const uint8_t* data, size_t size, const std::string& label,
+                               const std::string& arch, int64_t n_embd, int64_t n_model_layers,
+                               ControlVector* out, std::string* err, const CvecTune& tune,
+                               int64_t n_hc) {
+    if (!out || !data || size == 0) {
+        if (err) *err = "control vector " + label + ": empty memory buffer";
+        return RAD_E_INVAL;
+    }
+    *out = ControlVector{};
+    if (hats_is_magic(data, size)) {
+        HatsFile hf;
+        std::string herr;
+        if (hf.open_memory(data, size, label, /*verify_sha256=*/true, /*check_finite=*/true,
+                           &herr) != RAD_OK) {
+            if (err) *err = "control vector " + herr;
+            return RAD_E_INVAL;
+        }
+        PackageJson embedded_pj;
+        std::string why;
+        if (parse_package_json(hf.manifest(), label, &embedded_pj, &why) != RAD_OK) {
+            if (err) *err = why;
+            return RAD_E_INVAL;
+        }
+        CvecSource src;
+        CvecSource::from_hats(hf, &src);
+        return read_vector(src, label, embedded_pj, std::string(), false, arch, n_embd,
+                           n_model_layers, tune, out, err, n_hc);
+    }
+    std::vector<uint8_t> copy(data, data + size);
+    return load_buffer(std::move(copy), label, PackageJson{}, arch, n_embd, n_model_layers, tune,
+                       out, err, n_hc);
+}
+
+bool control_vector_extract_auto_refusal(const ControlVector& cast_cv, ControlVector* out) {
+    if (!out || !cast_cv.has_auto_refusal()) return false;
+    *out = ControlVector{};
+    out->dir                 = cast_cv.dir;
+    out->scales              = cast_cv.scales;
+    out->norms               = cast_cv.norms;
+    out->n_embd              = cast_cv.n_embd;
+    out->n_layers            = cast_cv.n_layers;
+    out->n_dirs              = (int64_t)(cast_cv.auto_refusal_last - cast_cv.auto_refusal_first + 1);
+    out->dir_streams         = cast_cv.dir_streams;
+    out->first               = cast_cv.auto_refusal_first;
+    out->last                = cast_cv.auto_refusal_last;
+    out->user_scale          = cast_cv.auto_refusal_scale;
+    out->mode                = CvecMode::Project;
+    out->path                = cast_cv.path + "#auto_refusal";
+    out->artifact_version    = cast_cv.artifact_version;
+    out->artifact_semver     = cast_cv.artifact_semver;
+    out->condition_layer     = cast_cv.condition_layer;
+    out->condition_threshold = cast_cv.condition_threshold;
+    out->condition_invert    = cast_cv.condition_invert;
+    out->condition_has_mu    = cast_cv.condition_has_mu;
+    out->condition_custom_w  = cast_cv.condition_custom_w;
+    out->condition_w         = cast_cv.condition_w;
+    out->condition_mu        = cast_cv.condition_mu;
+    return true;
 }
 
 int control_vector_load_upload(const std::string& path, const std::string& arch, int64_t n_embd,
@@ -2203,7 +2727,12 @@ int control_vector_load_upload(const std::string& path, const std::string& arch,
     }
     ::close(fd);
     if (at != bytes.size()) return fail("it could not be read whole");
-    /* A JSON beside it that is no regular file would block the read as well. */
+    /* Single-file .hats v1.0 carries its own embedded manifest, so no sidecar .json is read. */
+    if (hats_is_magic(bytes.data(), bytes.size())) {
+        return load_buffer(std::move(bytes), path, PackageJson{}, arch, n_embd, n_model_layers,
+                           tune, out, err, n_hc);
+    }
+    /* A JSON beside a legacy GGUF that is no regular file would block the read as well. */
     std::string stem = path;
     const size_t dot = stem.find_last_of('.'), slash = stem.find_last_of("/\\");
     if (dot != std::string::npos && (slash == std::string::npos || dot > slash))

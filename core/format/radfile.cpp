@@ -36,13 +36,14 @@ RadFile::~RadFile() { close(); }
 void RadFile::close() {
     if (base_) ::munmap(base_, (size_t)size_);
     if (fd_ >= 0) ::close(fd_);
-    base_ = nullptr; size_ = 0; fd_ = -1;
+    base_ = nullptr; size_ = 0; file_offset_ = 0; fd_ = -1;
     hdr_ = nullptr; meta_ = nullptr; dir_ = nullptr; planes_ = nullptr; encs_ = nullptr;
     prof_ = nullptr;
     vocab_ = VocabSection{};
     aux_vocab_ = VocabSection{};
     groups_.clear();
     by_name_.clear();
+    keep_.clear();
     path_.clear();
 }
 
@@ -54,19 +55,20 @@ int RadFile::read_at(void* dst, int64_t bytes, int64_t off) const {
         return RAD_E_FORMAT;
     }
     uint8_t* p = (uint8_t*)dst;
+    int64_t file_off = file_offset_ + off;
     while (bytes > 0) {
-        const ssize_t got = ::pread(fd_, p, (size_t)bytes, (off_t)off);
+        const ssize_t got = ::pread(fd_, p, (size_t)bytes, (off_t)file_off);
         if (got < 0) {
             if (errno == EINTR) continue;
-            RAD_ERR("%s: pread at %lld: %s", path_.c_str(), (long long)off, std::strerror(errno));
+            RAD_ERR("%s: pread at %lld: %s", path_.c_str(), (long long)file_off, std::strerror(errno));
             return RAD_E_IO;
         }
         if (got == 0) {
             RAD_ERR("%s: pread at %lld returned 0 with %lld bytes still wanted",
-                    path_.c_str(), (long long)off, (long long)bytes);
+                    path_.c_str(), (long long)file_off, (long long)bytes);
             return RAD_E_IO;
         }
-        p += got; off += got; bytes -= got;
+        p += got; file_off += got; bytes -= got;
     }
     return RAD_OK;
 }
@@ -135,7 +137,7 @@ void RadFile::drop_blob_cache() const {
      * ranges that are not kept (keep_cached); with none kept this is the whole blob. */
     for (const auto& r : rad_keep_complement(tables, size_, keep_)) {
         ::madvise(base_ + r.first, (size_t)r.second, MADV_DONTNEED);
-        ::posix_fadvise(fd_, (off_t)r.first, (off_t)r.second, POSIX_FADV_DONTNEED);
+        ::posix_fadvise(fd_, (off_t)(file_offset_ + r.first), (off_t)r.second, POSIX_FADV_DONTNEED);
     }
 }
 
@@ -143,12 +145,20 @@ void RadFile::drop_blob_cache() const {
  * read through the mapping (a Tier::Mapped table) is never passed here. */
 void RadFile::drop_range(int64_t off, int64_t bytes) const {
     if (fd_ < 0 || bytes <= 0) return;
-    ::posix_fadvise(fd_, (off_t)off, (off_t)bytes, POSIX_FADV_DONTNEED);
+    ::posix_fadvise(fd_, (off_t)(file_offset_ + off), (off_t)bytes, POSIX_FADV_DONTNEED);
 }
 
 int RadFile::open(const char* path) {
+    return open_slice(path, 0, -1);
+}
+
+int RadFile::open_slice(const char* path, int64_t file_offset, int64_t slice_size) {
     close();
     if (!path || !*path) return RAD_E_INVAL;
+    if (file_offset < 0 || (file_offset % 4096) != 0) {
+        RAD_ERR("%s: slice offset %lld is not 4096-byte aligned", path, (long long)file_offset);
+        return RAD_E_INVAL;
+    }
     path_ = path;
 
     fd_ = ::open(path, O_RDONLY | O_CLOEXEC);
@@ -156,7 +166,22 @@ int RadFile::open(const char* path) {
 
     struct stat st{};
     if (::fstat(fd_, &st) != 0) { RAD_ERR("%s: %s", path, std::strerror(errno)); close(); return RAD_E_IO; }
-    size_ = (int64_t)st.st_size;
+    const int64_t fsize = (int64_t)st.st_size;
+    if (file_offset > fsize) {
+        RAD_ERR("%s: slice offset %lld exceeds file size %lld", path,
+                (long long)file_offset, (long long)fsize);
+        close();
+        return RAD_E_FORMAT;
+    }
+    const int64_t avail = fsize - file_offset;
+    size_ = (slice_size < 0) ? avail : slice_size;
+    if (size_ > avail) {
+        RAD_ERR("%s: slice [%lld, %lld) exceeds file size %lld", path,
+                (long long)file_offset, (long long)(file_offset + size_), (long long)fsize);
+        close();
+        return RAD_E_FORMAT;
+    }
+    file_offset_ = file_offset;
     if (size_ < (int64_t)sizeof(RadFileHeader)) {
         RAD_ERR("%s: %lld bytes is shorter than a .rad header (%zu)", path,
                 (long long)size_, sizeof(RadFileHeader));
@@ -164,7 +189,7 @@ int RadFile::open(const char* path) {
         return RAD_E_FORMAT;
     }
 
-    void* m = ::mmap(nullptr, (size_t)size_, PROT_READ, MAP_PRIVATE, fd_, 0);
+    void* m = ::mmap(nullptr, (size_t)size_, PROT_READ, MAP_PRIVATE, fd_, (off_t)file_offset_);
     if (m == MAP_FAILED) { RAD_ERR("%s: mmap: %s", path, std::strerror(errno)); close(); return RAD_E_IO; }
     base_ = (uint8_t*)m;
 

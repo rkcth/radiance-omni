@@ -55,6 +55,15 @@ add_executable(rad-yaml rad_yaml.cpp)
 target_link_libraries(rad-yaml PRIVATE rad_core)
 set_target_properties(rad-yaml PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
+# omni-pack and omni-cvec: lightweight .omni v1.0 container packer and append-only .hats manager.
+add_executable(omni-pack omni_pack.cpp)
+target_link_libraries(omni-pack PRIVATE rad_core)
+set_target_properties(omni-pack PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+add_executable(omni-cvec omni_cvec.cpp)
+target_link_libraries(omni-cvec PRIVATE rad_core)
+set_target_properties(omni-cvec PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
 # rad-schemas links no core: it dlopens plugins and reads their static schema tables, so it works on
 # a plugin the engine cannot load.
 add_executable(rad-schemas rad_schemas.cpp)
@@ -90,7 +99,7 @@ set_target_properties(rad-gbnf-check PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE
 
 # rad-schemas matters most in an installed prefix: it needs only the four exports every kernel
 # plugin has, so it can debug an out-of-tree plugin the engine cannot load.
-install(TARGETS rad-info rad-convert rad-sidecar rad-kbench rad-tune rad-schemas rad-tokcheck rad-yaml
+install(TARGETS rad-info rad-convert rad-sidecar rad-kbench rad-tune rad-schemas rad-tokcheck rad-yaml omni-pack omni-cvec
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # rad-chatparse: the reply parser's acceptance run against a checkpoint's real tokenizer and chat

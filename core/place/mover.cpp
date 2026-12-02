@@ -18,35 +18,38 @@
 namespace rad {
 
 /* ------------------------------------------------------------------ the file tier */
-int FileTier::open(const std::string& path) {
+int FileTier::open(const std::string& path, int64_t base_offset) {
     /* No RAD_DIO_ALLOW_BUFFERED: a silent buffered fallback would make the tier a page-cache pump
      * that is several times slower, evicts the container's own mapped pages and does not show in
      * a profile. A tier pointed at tmpfs gets an error instead. */
     const int rc = f_.open(path.c_str(), RAD_DIO_READ);
-    if (rc < 0)
+    if (rc < 0) {
         RAD_ERR("file tier: cannot open %s with O_DIRECT. The tier needs a filesystem that "
                 "supports it -- tmpfs and some overlay mounts do not.", path.c_str());
-    else
+    } else {
         size_ = f_.size();
+        base_offset_ = base_offset;
+    }
     return rc;
 }
 
 int FileTier::read(uint64_t offset, int64_t bytes, void* dst, int64_t dst_cap) {
     if (!f_.is_open()) return RAD_E_STATE;
     if (!dst || bytes <= 0) return RAD_E_INVAL;
+    const int64_t phys_off = base_offset_ + (int64_t)offset;
     /* The extent rounded up to the alignment: the unit stride already covers it, and reading
      * one extra block is cheaper than a branch on the step path -- unless the rounding crosses
      * the container's end: the final unit's bytes can end at an unaligned EOF, and pread_exact
      * calls that short read an error. Clamp to the file, which sends the tail through read_at's
      * bounce path (it tolerates an EOF short read) instead of the exact fast path. */
     int64_t want = direct_align(bytes);
-    if (size_ >= 0 && (int64_t)offset + want > size_) want = size_ - (int64_t)offset;
+    if (size_ >= 0 && phys_off + want > size_) want = size_ - phys_off;
     if (want > dst_cap) {
         RAD_ERR("file tier: a %s read needs a %s aligned buffer, the staging slot is %s",
                 humanb(bytes).c_str(), humanb(want).c_str(), humanb(dst_cap).c_str());
         return RAD_E_SCRATCH;
     }
-    RAD_TRY(f_.read_at(dst, (int64_t)offset, want));
+    RAD_TRY(f_.read_at(dst, phys_off, want));
     return RAD_OK;
 }
 
@@ -269,7 +272,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
                     "given");
             return RAD_E_INVAL;
         }
-        RAD_TRY(file_.open(cfg_.container_path));
+        RAD_TRY(file_.open(cfg_.container_path, cfg_.container_offset));
         /* Staging slots are sized by the widest unit actually on the file tier, not the widest
          * class. The widest class is usually the embedding table (gigabytes, and never on the
          * file tier), and sizing on it would reserve pinned memory for a weight that never

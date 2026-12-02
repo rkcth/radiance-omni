@@ -4289,6 +4289,7 @@ int Engine::run_server() {
         d.control_vector.is_add      = [this] { return !cvec_slotted() && cvec_.mode == CvecMode::Add; };
         d.control_vector.has_cond_proj = [this] { return !cvec_slotted() && cvec_.has_condition(); };
         d.control_vector.has_cast    = [this] { return cvec_.has_cast(); };
+        d.control_vector.has_auto_refusal = [this] { return cvec_.has_auto_refusal(); };
         d.control_vector.cast_salt   = [this] { return cvec_.cast_salt; };
         d.control_vector.json        = [this] { return cvec_json(); };
         if (cvec_slotted()) {

@@ -32,6 +32,7 @@
 #include "sched/draft_depth.h"       /* --draft-depth adaptive: the stop rule */
 #include "sample/vocab_view.h"
 #include "runtime/rank_barrier.h"
+#include "format/omni.h"
 #include "text/tokenizer.h"
 #include "format/radfile.h"
 #include "format/table_copy.h"
@@ -292,6 +293,8 @@ private:
      * the mapped and file tiers read it in place (spec §4.3). A checkpoint served directly also
      * stays mapped and is read once, at load (spec §4.3). */
     std::unique_ptr<RadFile> file_;
+    /* Non-null when cfg_.model is an .omni v1.0 container (file_ holds the zero-copy WEIGHTS slice). */
+    std::unique_ptr<OmniFile> omni_;
     std::unique_ptr<Checkpoint> ckpt_;
     std::unique_ptr<CheckpointSources> ckpt_src_;
     /* --weight-sidecar FILE: a second, small container
@@ -1050,7 +1053,8 @@ private:
     /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
      * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
     std::unique_ptr<CvecSlots>     cvec_slots_;
-    int  cvec_slots_bringup(const std::string& file, const std::string& tried);
+    int  cvec_slots_bringup(const std::string& file, const std::string& tried,
+                            const ControlVector* preloaded = nullptr);
     int  cvec_write(int slot, const std::vector<float>& rows, const std::vector<float>& cond_rec,
                     std::string* err);
     int  cvec_copy(int slot, const std::vector<float>& rows, const std::vector<float>& cond_rec,

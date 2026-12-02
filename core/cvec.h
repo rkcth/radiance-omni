@@ -161,7 +161,9 @@ struct CastTokenGateConfig {
 /* The slot a request that says `true`, the runtime default and --control-vector-variant use. */
 inline constexpr const char* kCvecDefaultSlot = "default";
 /* Reserved slot alias for sequence-latched CAST auto-routing. */
-inline constexpr const char* kCvecAutoSlot    = "auto";
+inline constexpr const char* kCvecAutoSlot        = "auto";
+/* Slot name used when a CAST .hats bundle embeds built-in auto_refusal alongside manual slots. */
+inline constexpr const char* kCvecAutoRefusalSlot = "auto-refusal";
 /* How long a request waits for the slot it names to finish being written. */
 inline constexpr std::chrono::milliseconds kCvecBusyWait{2000};
 
@@ -236,16 +238,22 @@ struct ControlVector {
     float   user_scale = 1.0f;
     CvecMode mode = CvecMode::Project;
     std::string path;
+    uint32_t    artifact_version = 0;  /* >= 1 when loaded from a .hats v1.0 bundle; 0 for legacy GGUF */
+    std::string artifact_semver;
 
-    /* Conditional projection (mode == CvecMode::Project; condition_layer < 0 => unconditional). */
+    /* Conditional projection (mode == CvecMode::Project, OR embedded auto_refusal inside a CAST .hats). */
     int                condition_layer     = -1;
     float              condition_threshold = 0.0f;
     bool               condition_invert    = false;
     bool               condition_has_mu    = false;
-    bool               condition_custom_w  = false; /* true if explicit condition.w tensor was in GGUF */
+    bool               condition_custom_w  = false; /* true if explicit condition.w tensor was in file */
     std::vector<float> condition_w;                 /* [n_embd] f32 unit-normalized probe direction */
     std::vector<float> condition_mu;                /* [n_embd] f32 optional mean (zeros if !has_mu) */
     int                cond_n_slots        = 0;     /* >0 when dir carries the conditional tail arena */
+    bool               auto_refusal_enabled = false;
+    int                auto_refusal_first   = -1;
+    int                auto_refusal_last    = -1;
+    float              auto_refusal_scale   = 1.0f;
 
     /* CAST auto-routing package (populated when mode == CvecMode::Cast, or attached alongside slots). */
     bool                     cast_loaded = false;
@@ -293,10 +301,14 @@ struct ControlVector {
 
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
     bool has_condition() const {
-        return mode == CvecMode::Project && condition_layer >= 1 &&
+        return (mode == CvecMode::Project || auto_refusal_enabled) && condition_layer >= 1 &&
                (int64_t) condition_w.size() == n_embd;
     }
     bool has_cast() const { return cast_loaded && cast_n_routes > 0 && cast_n_experts > 0; }
+    bool has_auto_refusal() const {
+        return has_cast() && auto_refusal_enabled && condition_layer >= 1 &&
+               (int64_t) condition_w.size() == n_embd;
+    }
     bool has_cast_ood() const {
         return has_cast() && (cast_ood_rank > 0 || cast_ood_whiten_mode > 0);
     }
@@ -473,6 +485,17 @@ int control_vector_load_bytes(std::vector<uint8_t> bytes, const std::string& lab
                               const std::string& arch, int64_t n_embd, int64_t n_model_layers,
                               ControlVector* out, std::string* err, const CvecTune& tune = {},
                               int64_t n_hc = 1);
+
+/* Zero-copy-friendly loader over an external read-only memory slice (used to mount embedded
+ * OMNI_SEC_HATS sections directly from an mmap'd .omni container, or raw .hats/.gguf bytes). */
+int control_vector_load_memory(const uint8_t* data, size_t size, const std::string& label,
+                               const std::string& arch, int64_t n_embd, int64_t n_model_layers,
+                               ControlVector* out, std::string* err, const CvecTune& tune = {},
+                               int64_t n_hc = 1);
+
+/* Extract a standalone mode=Project ControlVector from a CAST bundle's embedded auto_refusal
+ * so CvecSlots can seed it into slot kCvecAutoRefusalSlot alongside manual slots. */
+bool control_vector_extract_auto_refusal(const ControlVector& cast_cv, ControlVector* out);
 
 /* The admin path upload: `path` must be a regular file no larger than kCvecUploadMaxBytes. It is
  * read into memory once, so what is validated is what is installed; its `<stem>.json` applies,

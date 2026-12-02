@@ -38,6 +38,9 @@ RUN cmake -B /build -G Ninja \
       -DCMAKE_CUDA_ARCHITECTURES="120;120-virtual" \
  && cmake --build /build --target \
       radiance \
+      rad-info \
+      omni-pack \
+      omni-cvec \
       libbw \
       libref \
       libquant \
@@ -45,7 +48,7 @@ RUN cmake -B /build -G Ninja \
       rad-schemas \
       bw_selftest \
       qwen35_bf16 qwen35_fp8 gemma4 gemma4_bf16 qwen4exp_fp8 ricursive \
-      abi_layout_test cvec_test projection_test ricursive_arch_test \
+      abi_layout_test cvec_test hats_omni_test projection_test ricursive_arch_test \
       -j"$(nproc)"
 
 # Offline build-time verification: schema sync, OPS.md check, ABI layout check, and plugin catalogue.
@@ -61,6 +64,7 @@ RUN /src/tests/kernel_schema_sync.sh /build/bin/rad-schemas \
  && /build/bin/bw_selftest --cpu-dry-run /build/radiance_home/kernels/libbw.so /build/radiance_home/kernels/libref.so \
  && RADIANCE_HOME=/build/radiance_home CUDA_VISIBLE_DEVICES="" /build/tests/abi_layout_test \
  && RADIANCE_HOME=/build/radiance_home CUDA_VISIBLE_DEVICES="" /build/tests/cvec_test \
+ && RADIANCE_HOME=/build/radiance_home CUDA_VISIBLE_DEVICES="" /build/tests/hats_omni_test \
  && RADIANCE_HOME=/build/radiance_home CUDA_VISIBLE_DEVICES="" /build/tests/projection_test \
  && RADIANCE_HOME=/build/radiance_home CUDA_VISIBLE_DEVICES="" /build/tests/ricursive_arch_test
 
@@ -79,6 +83,9 @@ ENV PATH="/opt/radiance/bin:${PATH}"
 
 WORKDIR /opt/radiance
 COPY --from=builder /build/bin/radiance /opt/radiance/bin/radiance
+COPY --from=builder /build/bin/rad-info /opt/radiance/bin/rad-info
+COPY --from=builder /build/bin/omni-pack /opt/radiance/bin/omni-pack
+COPY --from=builder /build/bin/omni-cvec /opt/radiance/bin/omni-cvec
 COPY --from=builder /build/bin/bw_selftest /opt/radiance/bin/bw_selftest
 COPY --from=builder /build/bin/rad-schemas /opt/radiance/bin/rad-schemas
 COPY --from=builder /build/radiance_home /opt/radiance/share/radiance

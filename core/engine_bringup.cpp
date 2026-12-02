@@ -397,7 +397,7 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
     };
     void* base = nullptr;
     if (card && !cfg_.ngram_share_dir.empty() && n >= kTableShareMin) {
-        const std::string id = table_share_id(file_->path(), foff, n);
+        const std::string id = table_share_id(file_->path(), file_->file_offset() + foff, n);
         if (id.empty()) {
             *why = fmt("the container %s cannot be stat'ed, which names the shared table",
                        file_->path());
@@ -470,7 +470,7 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
 int Engine::table_file_map(const uint8_t* src, int64_t n, int64_t foff, void** out,
                            std::string* why) {
     const auto t0 = std::chrono::steady_clock::now();
-    const std::string id = table_share_id(file_->path(), foff, n);
+    const std::string id = table_share_id(file_->path(), file_->file_offset() + foff, n);
     if (id.empty()) {
         *why = fmt("the container %s cannot be stat'ed, which names the table's file", file_->path());
         return RAD_E_IO;
@@ -647,7 +647,8 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
                 const RadFilePlane& p0 = file_->plane(*e, w.sel[0]);
                 if ((int64_t)p0.bytes < kTableShareMin) continue;
                 const std::string id =
-                    table_share_id(file_->path(), (int64_t)p0.offset, (int64_t)p0.bytes);
+                    table_share_id(file_->path(), file_->file_offset() + (int64_t)p0.offset,
+                                   (int64_t)p0.bytes);
                 if (table_share_is_ready(cfg_.ngram_share_dir, id, (int64_t)p0.bytes)) {
                     need = align_up(std::max<int64_t>(ngram_bytes - (int64_t)p0.bytes, 0),
                                     (int64_t)2 << 20);
@@ -788,11 +789,12 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
  * is the architecture plugin's answer at declare, not the container's. */
 namespace {
 
-/* A container is a file starting with the magic; anything else (a checkpoint directory, a
- * .safetensors, an index, a .gguf) is a checkpoint. A .rad path is always opened as a container,
- * so its reader reports what is wrong with it. */
+/* A container is a .rad or .omni file (by extension or magic); anything else (a checkpoint
+ * directory, a .safetensors, an index, a .gguf) is a checkpoint. */
 bool is_container(const std::string& path) {
     if (path.size() > 4 && path.compare(path.size() - 4, 4, ".rad") == 0) return true;
+    if (path.size() > 5 && path.compare(path.size() - 5, 5, ".omni") == 0) return true;
+    if (omni_file_is_magic(path)) return true;
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
     uint32_t magic = 0;
@@ -902,7 +904,32 @@ int Engine::read_metadata() {
         return open_weight_sidecar();   /* --weight-sidecar: refused for a checkpoint; nothing when empty */
     }
     file_ = std::make_unique<RadFile>();
-    RAD_TRY(file_->open(cfg_.model.c_str()));
+    omni_.reset();
+    const bool want_omni = omni_file_is_magic(cfg_.model) ||
+        (cfg_.model.size() > 5 && cfg_.model.compare(cfg_.model.size() - 5, 5, ".omni") == 0);
+    if (want_omni) {
+        omni_ = std::make_unique<OmniFile>();
+        std::string oerr;
+        const int orc = omni_->open(cfg_.model, /*verify_all_sections=*/false, &oerr);
+        if (orc != RAD_OK) {
+            RAD_ERR("%s", oerr.c_str());
+            omni_.reset();
+            return orc;
+        }
+        RAD_INFO("omni: opened %s (v%u%s, %zu sections, %zu embedded HATS profile(s), %zu hardware profile(s))",
+                 cfg_.model.c_str(), omni_->artifact_version(),
+                 omni_->artifact_semver().empty() ? "" : ("/" + omni_->artifact_semver()).c_str(),
+                 omni_->sections().size(), omni_->hats_sections().size(),
+                 omni_->hardware_profiles().size());
+        const OmniSectionInfo* ws = omni_->weights_section();
+        if (!ws || !ws->is_rad_container()) {
+            RAD_ERR("%s: .omni container has no embedded RAD WEIGHTS section", cfg_.model.c_str());
+            return RAD_E_FORMAT;
+        }
+        RAD_TRY(file_->open_slice(cfg_.model.c_str(), (int64_t)ws->offset, (int64_t)ws->size));
+    } else {
+        RAD_TRY(file_->open(cfg_.model.c_str()));
+    }
 
     const RadFileHeader& h = file_->header();
     meta_ = RadModelMeta{};
@@ -1153,7 +1180,8 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     return bc;
 }
 
-int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried) {
+int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried,
+                               const ControlVector* preloaded) {
     const std::string arch = meta_.arch_id ? meta_.arch_id : "";
     const int n = cfg_.control_vector_slots;
     const int64_t n_hc = model_hc_streams(meta_);
@@ -1165,7 +1193,8 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
     }
     /* No file is required unless the default is to start on; one that is found must load, and
      * fills slot 0. */
-    if (file.empty() && cfg_.control_vector == "on") {
+    const bool have_primary = (preloaded != nullptr && preloaded->loaded()) || !file.empty();
+    if (!have_primary && cfg_.control_vector == "on") {
         RAD_ERR("--control-vector on with --control-vector-slots: no control vector found for the "
                 "slot '%s' (looked at %s); provide the file, or start with --control-vector off and "
                 "turn the default on after uploading '%s'", kCvecDefaultSlot, tried.c_str(),
@@ -1174,11 +1203,14 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
     }
     ControlVector cv;
     std::string why;
-    if (!file.empty() &&
-        control_vector_load(file, arch, meta_.n_embd, meta_.n_layers, &cv, &why, {}, n_hc) != RAD_OK) {
+    if (preloaded && preloaded->loaded()) {
+        cv = *preloaded;
+    } else if (!file.empty() &&
+               control_vector_load(file, arch, meta_.n_embd, meta_.n_layers, &cv, &why, {}, n_hc) != RAD_OK) {
         RAD_ERR("--control-vector-slots: %s", why.c_str());
         return RAD_E_INVAL;
     }
+    const std::string primary_label = !cv.path.empty() ? cv.path : file;
     /* The whole table, each layer above 0 declared with the found file's scale where it steers and
      * 1 elsewhere: what a slot holds is folded into its rows against these
      * (control_vector_fold), and an empty slot's rows are zero. */
@@ -1199,6 +1231,7 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
     const int64_t cond_dir_off   = cond_proj_dir_elems(n, meta_.n_layers, table.dir_width());
     const int64_t cond_slot_str  = cond_proj_slot_stride(meta_.n_embd);
     const int64_t cond_state_off = cond_dir_off + cond_proj_tbl_elems(n, meta_.n_embd);
+    const int64_t block_elems    = meta_.n_layers * table.dir_width();
     table.dir.assign((size_t) cond_proj_total_elems(n, meta_.n_layers, table.dir_width(), meta_.n_embd), 0.0f);
     {
         std::vector<float> empty_rec;
@@ -1211,11 +1244,26 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
         for (int64_t k = 0; k < (int64_t) kCondProjMaxSeqSlots * n; ++k)
             table.dir[(size_t)(score_off + k)] = std::nanf("");
     }
-    if (!file.empty()) {
+    auto stage_slot = [&](int slot, const std::vector<float>& rows,
+                          const std::vector<float>& cond_rec, std::string* /*serr*/) -> int {
+        if (slot < 0 || slot >= n) return RAD_E_INVAL;
+        if ((int64_t)rows.size() == block_elems) {
+            std::copy(rows.begin(), rows.end(),
+                      table.dir.begin() + (size_t)((int64_t)slot * block_elems));
+        }
+        if ((int64_t)cond_rec.size() == cond_slot_str) {
+            std::copy(cond_rec.begin(), cond_rec.end(),
+                      table.dir.begin() + (size_t)(cond_dir_off + (int64_t)slot * cond_slot_str));
+        }
+        return RAD_OK;
+    };
+    if (have_primary) {
         if (cv.mode == CvecMode::Cast) {
             /* CAST lives in its own device allocation alongside the N manual slots, so manual
              * uploads like "refusal", "prose-spare", or custom vectors remain 100% independent. */
             table.mode              = CvecMode::Cast;
+            table.artifact_version  = cv.artifact_version;
+            table.artifact_semver   = cv.artifact_semver;
             table.cast_loaded       = cv.cast_loaded;
             table.cast_router_layer = cv.cast_router_layer;
             table.cast_n_routes     = cv.cast_n_routes;
@@ -1258,21 +1306,73 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.cast_think_exit_by_effort = cv.cast_think_exit_by_effort;
             table.cast_ttc_route_n        = std::move(cv.cast_ttc_route_n);
             table.n_dirs            = cv.n_dirs;
-            table.path              = file;
+            table.path              = primary_label;
+            /* Built-in auto_refusal inside a single .hats CAST bundle: seed into slot "auto-refusal"
+             * so auto mode runs BOTH conditional refusal projection and CAST routing automatically. */
+            if (cv.has_auto_refusal()) {
+                ControlVector ar_cv;
+                if (control_vector_extract_auto_refusal(cv, &ar_cv)) {
+                    if (slots->install_cond(kCvecAutoRefusalSlot, ar_cv, stage_slot, &why) != RAD_OK) {
+                        RAD_ERR("--control-vector-slots: %s (embedded auto_refusal): %s",
+                                primary_label.c_str(), why.c_str());
+                        return RAD_E_INVAL;
+                    }
+                    table.auto_refusal_enabled = true;
+                    table.auto_refusal_first   = cv.auto_refusal_first;
+                    table.auto_refusal_last    = cv.auto_refusal_last;
+                    table.auto_refusal_scale   = cv.auto_refusal_scale;
+                    table.condition_layer      = cv.condition_layer;
+                    table.condition_threshold  = cv.condition_threshold;
+                    table.condition_invert     = cv.condition_invert;
+                    table.condition_has_mu     = cv.condition_has_mu;
+                    table.condition_custom_w   = cv.condition_custom_w;
+                    table.condition_w          = cv.condition_w;
+                    table.condition_mu         = cv.condition_mu;
+                }
+            }
         } else {
-            std::vector<float> rows;
-            int rc = control_vector_fold(cv, &rows, &why, &base, n_hc);
-            if (rc == RAD_OK) rc = slots->seed(kCvecDefaultSlot, cv, &why);
-            if (rc != RAD_OK) {
-                RAD_ERR("--control-vector-slots: %s: %s", file.c_str(), why.c_str());
+            if (slots->install_cond(kCvecDefaultSlot, cv, stage_slot, &why) != RAD_OK) {
+                RAD_ERR("--control-vector-slots: %s: %s", primary_label.c_str(), why.c_str());
                 return RAD_E_INVAL;
             }
-            std::copy(rows.begin(), rows.end(), table.dir.begin());
-            std::vector<float> cond_rec;
-            cond_proj_pack_slot(cv, meta_.n_embd, &cond_rec);
-            std::copy(cond_rec.begin(), cond_rec.end(), table.dir.begin() + (size_t) cond_dir_off);
+            table.artifact_version = cv.artifact_version;
+            table.artifact_semver  = cv.artifact_semver;
             table.n_dirs = cv.n_dirs;
-            table.path = file;
+            table.path = primary_label;
+        }
+    }
+    /* Register any additional named embedded HATS sections from an .omni container as slots. */
+    if (omni_) {
+        const OmniSectionInfo* def_sec = omni_->default_hats_section();
+        for (const OmniSectionInfo* sec : omni_->hats_sections()) {
+            if (sec == def_sec) continue;
+            if (!control_vector_name_ok(sec->name) || slots->has(sec->name)) continue;
+            std::vector<uint8_t> hbytes;
+            std::string serr;
+            if (omni_->read_section_bytes(*sec, &hbytes, /*verify_sha256=*/true, &serr) != RAD_OK) {
+                RAD_WARN("omni: skipping embedded HATS '%s': %s", sec->name.c_str(), serr.c_str());
+                continue;
+            }
+            ControlVector extra_cv;
+            const std::string lbl = cfg_.model + "#hats:" + sec->name;
+            if (control_vector_load_memory(hbytes.data(), hbytes.size(), lbl, arch,
+                                           meta_.n_embd, meta_.n_layers, &extra_cv, &serr,
+                                           {}, n_hc) != RAD_OK) {
+                RAD_WARN("omni: skipping embedded HATS '%s': %s", sec->name.c_str(), serr.c_str());
+                continue;
+            }
+            if (extra_cv.mode == CvecMode::Cast) {
+                RAD_WARN("omni: embedded HATS '%s' is mode=cast (only the default CAST router is active)",
+                         sec->name.c_str());
+                continue;
+            }
+            if (slots->install_cond(sec->name, extra_cv, stage_slot, &serr) != RAD_OK) {
+                RAD_WARN("omni: could not register embedded HATS slot '%s': %s",
+                         sec->name.c_str(), serr.c_str());
+            } else {
+                RAD_INFO("omni: registered embedded HATS profile '%s' (v%u) as control-vector slot",
+                         sec->name.c_str(), extra_cv.artifact_version);
+            }
         }
     }
     cvec_ = std::move(table);
@@ -1680,6 +1780,22 @@ int Engine::declare() {
      * not apply control vectors (RadArchProbe::control_vector_ok), no file found, or a file that
      * does not fit this model is refused: the operator asked for the feature. The operation's
      * parameters come from the package's own JSON. The flag's value is the request default. */
+    /* When serving an .omni container with an embedded default HATS section and no explicit
+     * --control-vector CLI override, auto-enable the embedded HATS bundle cleanly. */
+    const OmniSectionInfo* omni_def_hats = omni_ ? omni_->default_hats_section() : nullptr;
+    if (omni_def_hats && cfg_.control_vector == "disabled" && !cfg_.control_vector_given) {
+        RadArchProbe pb{};
+        (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
+        if (pb.control_vector_ok) {
+            cfg_.control_vector = "on";
+            if (omni_->hats_sections().size() > 1 && cfg_.control_vector_slots == 0) {
+                cfg_.control_vector_slots =
+                    std::min(kCvecMaxSlots, (int)omni_->hats_sections().size() + 2);
+            }
+            RAD_INFO("omni: auto-enabling embedded default HATS '%s' (v%u)",
+                     omni_def_hats->name.c_str(), omni_def_hats->section_artifact_version);
+        }
+    }
     if (cfg_.control_vector == "disabled") {
         RAD_INFO("control vectors: not loaded (no --control-vector); a request that asks for one is "
                  "refused");
@@ -1694,10 +1810,29 @@ int Engine::declare() {
         const std::string arch = meta_.arch_id ? meta_.arch_id : "";
         std::string proj_path, tried;
         (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home, &proj_path, &tried);
+        ControlVector omni_cv;
+        bool use_omni_cv = false;
         std::string why;
+        if (proj_path.empty() && omni_def_hats) {
+            std::vector<uint8_t> hbytes;
+            if (omni_->read_section_bytes(*omni_def_hats, &hbytes, /*verify_sha256=*/true, &why) != RAD_OK) {
+                RAD_ERR("omni: embedded HATS '%s': %s", omni_def_hats->name.c_str(), why.c_str());
+                return RAD_E_FORMAT;
+            }
+            const std::string lbl = cfg_.model + "#hats:" + omni_def_hats->name;
+            if (control_vector_load_memory(hbytes.data(), hbytes.size(), lbl, arch,
+                                           meta_.n_embd, meta_.n_layers, &omni_cv, &why,
+                                           {}, model_hc_streams(meta_)) != RAD_OK) {
+                RAD_ERR("omni: embedded HATS '%s': %s", omni_def_hats->name.c_str(), why.c_str());
+                return RAD_E_INVAL;
+            }
+            use_omni_cv = true;
+        }
         if (cfg_.control_vector_slots > 0) {
             /* A table of slots, uploaded to while serving. */
-            RAD_TRY(cvec_slots_bringup(proj_path, tried));
+            RAD_TRY(cvec_slots_bringup(proj_path, tried, use_omni_cv ? &omni_cv : nullptr));
+        } else if (use_omni_cv) {
+            cvec_ = std::move(omni_cv);
         } else if (proj_path.empty()) {
             RAD_ERR("--control-vector %s: no control vector found for this model (looked at %s)",
                     cfg_.control_vector.c_str(), tried.c_str());
@@ -3957,13 +4092,14 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
          * woff + c0 % kBlk. Whole blocks up to the file's last full block; only the tail past it
          * uses DirectFile's bounce. When read buffered, drop the segment's pages afterwards, or
          * tens of gigabytes of dead cache force reclaim that the reads then wait on. */
+        const int64_t base_off = file->file_offset();
         const int64_t whole = file->size() / kBlk * kBlk;
         auto fill = [&](DirectFile& f, int b, int64_t woff, int64_t c0, int64_t c1) -> int {
             const int64_t a0 = c0 / kBlk * kBlk;
             const int64_t a1 = std::min(align_up(c1, kBlk), whole);
             uint8_t* w = (uint8_t*)buf[b] + woff;
-            if (a1 > a0) RAD_TRY(f.read_at(w, a0, a1 - a0));
-            if (c1 > a1) RAD_TRY(f.read_at(w + (a1 - a0), a1, c1 - a1));
+            if (a1 > a0) RAD_TRY(f.read_at(w, base_off + a0, a1 - a0));
+            if (c1 > a1) RAD_TRY(f.read_at(w + (a1 - a0), base_off + a1, c1 - a1));
             read_bytes += c1 - c0;
             if (!f.direct()) file->drop_range(c0, c1 - c0);
             return RAD_OK;
@@ -3978,7 +4114,7 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
         const int fid = dev_page_file(file->path());
         const uint8_t* win_now = nullptr;   /* the window being issued and its file offset */
         int64_t        c0_now = 0;
-        auto foff_of = [&](const uint8_t* src) { return c0_now + (int64_t)(src - win_now); };
+        auto foff_of = [&](const uint8_t* src) { return base_off + c0_now + (int64_t)(src - win_now); };
         auto one = [&](const LoadRun& q, uint8_t* dst, const uint8_t* src, int64_t len) -> int {
             touched[(size_t)q.rank] = 1;
             dev_page_source(dst, fid, foff_of(src), len, 1, 0);
@@ -4521,7 +4657,8 @@ int Engine::load_weights() {
          * mover needs its path. It reads the container with O_DIRECT: weights are RAD_ALIGN_UNIT-
          * aligned (rad_format.h), DirectFile's alignment, so stages take the no-bounce path. */
         MoverConfig mc{};
-        mc.container_path = file_ ? cfg_.model : std::string();
+        mc.container_path   = file_ ? cfg_.model : std::string();
+        mc.container_offset = file_ ? file_->file_offset() : 0;
         /* The lent slots kept free for swaps follow the swaps asked for (mover.h): a rank that
          * holds nearly all its experts gets the idle ones back as residents. */
         mc.turnover_adaptive = true;

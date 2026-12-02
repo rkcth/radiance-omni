@@ -79,6 +79,7 @@ struct Deps {
         std::function<bool()>        is_add;
         std::function<bool()>        has_cond_proj;
         std::function<bool()>        has_cast;
+        std::function<bool()>        has_auto_refusal;
         std::function<uint64_t()>    cast_salt;
         std::function<std::string()> json;
         /* --control-vector-slots (core/cvec.h, CvecSlots); all null without it, and the single

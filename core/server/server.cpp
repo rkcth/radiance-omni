@@ -566,6 +566,8 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
     bool use_cast = false;
     bool manual_on = false;
     const bool has_cast = deps_.control_vector.has_cast && deps_.control_vector.has_cast();
+    const bool has_auto_refusal =
+        deps_.control_vector.has_auto_refusal && deps_.control_vector.has_auto_refusal();
     if (projection_on) {
         if (deps_.control_vector.acquire) {
             auto acquire_slot = [&](const std::string& name, CvecSlots::Lease* out) -> int {
@@ -592,6 +594,11 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             if (req_names.empty()) {
                 if (has_cast) {
                     use_cast = true;
+                    /* Built-in auto_refusal inside a single .hats bundle activates automatically in auto mode. */
+                    if (has_auto_refusal) {
+                        RAD_TRY(acquire_slot(std::string(kCvecAutoRefusalSlot), &cvec));
+                        manual_on = true;
+                    }
                 } else {
                     RAD_TRY(acquire_slot(std::string(kCvecDefaultSlot), &cvec));
                     manual_on = true;
@@ -605,13 +612,24 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
                         manual_names.push_back(nm);
                     }
                 }
+                if (use_cast && has_auto_refusal && (int)manual_names.size() < kCvecMaxStack) {
+                    bool already = false;
+                    for (const std::string& nm : manual_names)
+                        if (nm == kCvecAutoRefusalSlot) already = true;
+                    if (!already) manual_names.push_back(std::string(kCvecAutoRefusalSlot));
+                }
                 if (manual_names.size() >= 1) { RAD_TRY(acquire_slot(manual_names[0], &cvec));  manual_on = true; }
                 if (manual_names.size() >= 2) { RAD_TRY(acquire_slot(manual_names[1], &cvec2)); }
                 if (manual_names.size() >= 3) { RAD_TRY(acquire_slot(manual_names[2], &cvec3)); }
             }
         } else {
-            if (has_cast) use_cast = true;
-            else manual_on = true;
+            if (has_cast) {
+                use_cast = true;
+                /* Single-vector mode: auto_refusal embedded inside .hats runs automatically with CAST. */
+                if (has_auto_refusal) manual_on = true;
+            } else {
+                manual_on = true;
+            }
         }
     }
 

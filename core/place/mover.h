@@ -228,10 +228,11 @@ private:
 class FileTier {
 public:
     /* Opens the container `path` with O_DIRECT; refuses rather than fall back to buffered reads,
-     * whose latency cannot be budgeted. */
-    int  open(const std::string& path);
+     * whose latency cannot be budgeted. `base_offset` is 0 for .rad and 4096 (or weights offset)
+     * when reading an .omni container's embedded RAD2 WEIGHTS section. */
+    int  open(const std::string& path, int64_t base_offset = 0);
     bool ok() const { return f_.is_open(); }
-    void close() { f_.close(); }
+    void close() { f_.close(); base_offset_ = 0; }
 
     /* One expert-sized read into a pinned buffer. Blocking and counted: a dispatch that meets a
      * file-tier unit stalls until the read returns. This is the cost the plan accepted by putting
@@ -246,7 +247,8 @@ public:
 
 private:
     DirectFile f_;
-    int64_t    size_ = -1;      /* container size, cached at open */
+    int64_t    size_        = -1;      /* container size, cached at open */
+    int64_t    base_offset_ = 0;       /* slice offset inside .omni container (0 for .rad) */
 };
 
 /* ------------------------------------------------------------------ residency */
@@ -325,8 +327,9 @@ struct MoverConfig {
     int  turnover_floor = RAD_PLACE_SHADOW_SLOTS;
 
     /* The container, for the file tier. Empty means no file tier; a unit planned there is then
-     * an error. */
+     * an error. `container_offset` is 0 for .rad or the WEIGHTS slice offset (4096) for .omni. */
     std::string container_path;
+    int64_t     container_offset = 0;
     /* Pinned staging buffers for file-tier reads, one class stride each; the count the planner
      * charged to --host-pool-mib. */
     int stage_slots = RAD_PLACE_FILE_STAGE_SLOTS;
