@@ -1,0 +1,27 @@
+# ripple-65b-iq4r.recipe -- Ricursive AI Ripple-65B-Preview (65B dense) as computed-trellis
+# IQR-V4 (4-bit rotated trellis over 128-wide FWHT), served by arch/ricursive.
+#
+#   rad-convert <Ripple-65B-Preview> \
+#       --recipe data/recipes/ripple-65b-iq4r.recipe \
+#       -o ripple-65b-iq4r.rad
+#
+# Footprint: ~31.3 GiB total (~15.6 GiB/card at --tp 2 on 2x 32 GiB R9700, leaving ~30 GiB
+# across both cards for KV cache -- over 256K context in BF16 KV or 512K+ in INT8 KV because
+# 64 of 80 layers use a 1024-token sliding window and only 16 layers keep full KV history).
+#
+# Notes:
+#   - GPTQ without a `calib=` directory falls back to round-to-nearest trellis quantization; pass
+#     `calib=/path/to/RADGRAM2` if you have calibration Hessians.
+#   - K/V use tcq_rows=256 so TP=1, 2, 4 all shard cleanly on whole trellis blocks
+#     (n_head_kv=8, head_dim=128 -> kv_dim=1024, 512/rank at TP2, 256/rank at TP4).
+#   - Embedding, norms, value_res_lambda stay BF16/F32; lm_head is unrotated int8 (logits_gemm_i8).
+
+blk.*.attn_q.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.attn_gate.weight    gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.attn_k.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.attn_v.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.attn_output.weight  gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.ffn_gate_up.weight  gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.ffn_down.weight     gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+
+output.weight             rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search

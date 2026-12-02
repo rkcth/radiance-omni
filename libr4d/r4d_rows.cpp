@@ -2345,6 +2345,12 @@ static const RadOperandSpec oMulWeight[] = {
     { "w", RAD_OPD_WEIGHT, 0 },
     { "y", RAD_OPD_OUT,    0 },
 };
+static const RadOperandSpec oLerpSigmoid[] = {
+    { "a", RAD_OPD_IN,     0 },
+    { "b", RAD_OPD_IN,     0 },
+    { "w", RAD_OPD_WEIGHT, 0 },
+    { "y", RAD_OPD_OUT,    0 },
+};
 static const RadOperandSpec oGateUp[] = {
     { "gate_up", RAD_OPD_IN,  0 },
     { "y",       RAD_OPD_OUT, 0 },
@@ -3710,6 +3716,8 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("mul_weight", pMulWeight, oMulWeight,
            "y = x * w, `w` a WEIGHT of one element (a scalar for the whole output) or of one row "
            "(broadcast down the rows): a learned gain on an activation. f32 product, rounded once."),
+    SCHEMA("lerp_sigmoid", pMnDtype, oLerpSigmoid,
+           "y = lerp(a, b, rd(sigmoid(w[0]))), `w` a one-element WEIGHT: Ripple value-residual blend."),
     SCHEMA("mla_attn", pMlaAttn, oMlaAttn,
            "Softmax over selected latent vectors used as both key and value; per-query page tables and visible lengths."),
     SCHEMA("mla_attn_paged", pMlaAttnPaged, oMlaAttnPaged,
@@ -4972,6 +4980,15 @@ static const RadConstraint cAttnPrefillH128Gqa2wBf16[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 2), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
+/* Ripple-65B WMMA causal prefill: head_dim 128, 10 queries per KV head, window >= 0, q_len >= 17. */
+static const RadConstraint cAttnPrefillH128Gqa10wI8[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 10), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_GE("q_len", 17), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH128Gqa10wBf16[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 10), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_GE("q_len", 17), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
 /* Eight queries per KV head, at both head widths (r4d_attn_paged_gqa8.hip). q_len <= 8 is
  * `q_len * gqa <= 64` at gqa 8: a decode workgroup holds 64 rows, each query position claims gqa
  * of them. As on the gqa6 leg, it is also the decode/prefill bucket boundary (spec §2.2). */
@@ -5035,6 +5052,7 @@ static const RadConstraint cAttnPrefillH64G4Bf16[] = {
 R4D_WIN_C(cWinH128G1Bf16, 128, 1, "bf16", 0) R4D_WIN_C(cWinH128G1I8, 128, 1, "i8", 0)
 R4D_WIN_C(cWinH128G4Bf16, 128, 4, "bf16", 0) R4D_WIN_C(cWinH128G4I8, 128, 4, "i8", 0)
 R4D_WIN_C(cWinH128G8Bf16, 128, 8, "bf16", 0) R4D_WIN_C(cWinH128G8I8, 128, 8, "i8", 0)
+R4D_WIN_C(cWinH128G10Bf16, 128, 10, "bf16", 0) R4D_WIN_C(cWinH128G10I8, 128, 10, "i8", 0)
 R4D_WIN_C(cWinH128G16Bf16, 128, 16, "bf16", 0) R4D_WIN_C(cWinH128G16I8, 128, 16, "i8", 0)
 R4D_WIN_C(cWinH256G1Bf16, 256, 1, "bf16", 0) R4D_WIN_C(cWinH256G1I8, 256, 1, "i8", 0)
 R4D_WIN_C(cWinH256G2Bf16, 256, 2, "bf16", 0) R4D_WIN_C(cWinH256G2I8, 256, 2, "i8", 0)
@@ -7639,6 +7657,15 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_mul_weight, nullptr, nullptr, nullptr,
   r4d_shape_mul_weight },
 
+{ "lerp_sigmoid_bf16", "lerp_sigmoid", "elem",
+  "lerp(a, b, bf16(sigmoid(w[0]))) over two bf16 matrices and a one-element weight",
+  "any M, n; weight is one element (bf16 or f32)",
+  "bf16 in and out, bf16 or f32 weight, f32 arithmetic rounded once",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cBf16Row), NOTUNE,
+  nullptr, nullptr, r4d_rad_lerp_sigmoid, nullptr, nullptr, nullptr,
+  r4d_shape_lerp_sigmoid },
+
 { "fill_bf16", "fill", "elem",
   "constant fill, a row a workgroup",
   "any M, n; a row pitch is honoured",
@@ -8388,6 +8415,24 @@ R4D_TREE_H256G6_ROW("bf16kv", cAttnTreeDecodeBf16, r4d_rad_attn_tree_decode_h256
   nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa2w_bf16, nullptr, nullptr, nullptr,
   r4d_shape_attn_paged },
 
+{ "attn_prefill_h128_gqa10w_i8", "attn_paged", "attn",
+  "causal paged attention, query-tiled WMMA prefill, any window (0 = full)",
+  "head_dim 128, 10 queries per kv head, paged block 16, window >= 0, q_len >= 17, varlen",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH128Gqa10wI8), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa10w_i8, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "attn_prefill_h128_gqa10w_bf16kv", "attn_paged", "attn",
+  "causal paged attention, query-tiled WMMA prefill, any window (0 = full)",
+  "head_dim 128, 10 queries per kv head, paged block 16, window >= 0, q_len >= 17, varlen",
+  "bf16 query, bf16 kv cache, bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH128Gqa10wBf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa10w_bf16, nullptr, nullptr, nullptr,
+  r4d_shape_attn_paged },
+
 { "attn_decode_h128_gqa2w_i8", "attn_paged", "attn",
   "paged causal attention with a sliding window, split-KV (decode / verify)",
   "head_dim 128, 2 queries per kv head, paged block 16, q_len*gqa <= 64, window >= 1 from the "
@@ -8624,6 +8669,46 @@ R4D_TREE_H256G6_ROW("bf16kv", cAttnTreeDecodeBf16, r4d_rad_attn_tree_decode_h256
     R4D_WIN_ROW(HD, GQ, i8kv, i8, cWinH##HD##G##GQ##I8, "int8 (an f16 scale of K and of V per token and head)")
 R4D_WIN_PAIR(128, 1) R4D_WIN_PAIR(128, 4)
 R4D_WIN_PAIR(128, 16)   /* Muse Glimmer's 32/2-head sliding layers */
+/* Ripple-65B (80/8 heads, head_dim 128, sliding 1024 + global 0, and DFlash2): R = 40 rows needs
+ * its own scratch_need<128, 40>(). */
+{ "attn_window_h128_gqa10_bf16kv", "attn_paged", "attn",
+  "paged attention, any window, causal or not; split-KV with a merge where tiles are few",
+  "head_dim 128, 10 queries per kv head, paged block 16, any q_len, varlen",
+  "bf16 query, bf16 kv cache, bf16 out, f32 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_WINDOW,
+  ROW(cWinH128G10Bf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_window_h128_gqa10_bf16,
+  r4d_rad_attn_window_h128_gqa10_scratch,
+  nullptr, nullptr,
+  r4d_shape_attn_paged },
+{ "attn_qrow_h128_gqa10_bf16kv", "attn_paged_qrow", "attn",
+  "paged attention reading q at its own row pitch, any window, causal or not",
+  "head_dim 128, 10 queries per kv head, paged block 16, any q_len, varlen",
+  "bf16 query (any row pitch), bf16 kv cache, bf16 out, f32 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cWinH128G10Bf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_window_h128_gqa10_bf16,
+  r4d_rad_attn_window_h128_gqa10_scratch,
+  nullptr, nullptr, nullptr },
+{ "attn_window_h128_gqa10_i8kv", "attn_paged", "attn",
+  "paged attention, any window, causal or not; split-KV with a merge where tiles are few",
+  "head_dim 128, 10 queries per kv head, paged block 16, any q_len, varlen",
+  "bf16 query, int8 (an f16 scale of K and of V per token and head) kv cache, bf16 out, f32 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_WINDOW,
+  ROW(cWinH128G10I8), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_window_h128_gqa10_i8,
+  r4d_rad_attn_window_h128_gqa10_scratch,
+  nullptr, nullptr,
+  r4d_shape_attn_paged },
+{ "attn_qrow_h128_gqa10_i8kv", "attn_paged_qrow", "attn",
+  "paged attention reading q at its own row pitch, any window, causal or not",
+  "head_dim 128, 10 queries per kv head, paged block 16, any q_len, varlen",
+  "bf16 query (any row pitch), int8 (an f16 scale of K and of V per token and head) kv cache, bf16 out, f32 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cWinH128G10I8), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_window_h128_gqa10_i8,
+  r4d_rad_attn_window_h128_gqa10_scratch,
+  nullptr, nullptr, nullptr },
 R4D_WIN_PAIR(256, 1) R4D_WIN_PAIR(256, 2) R4D_WIN_PAIR(256, 4) R4D_WIN_PAIR(256, 8)
 R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512, 8)
 R4D_WIN_PAIR(512, 16)
@@ -12820,6 +12905,9 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_decode_h128_gqa8_bf16kv", "attn_decode_h128_gqa8_i8",
         "attn_window_h128_gqa1_bf16kv", "attn_window_h128_gqa1_i8kv",
         "attn_qrow_h128_gqa1_bf16kv", "attn_qrow_h128_gqa1_i8kv",
+        "attn_window_h128_gqa10_bf16kv", "attn_window_h128_gqa10_i8kv",
+        "attn_qrow_h128_gqa10_bf16kv", "attn_qrow_h128_gqa10_i8kv",
+        "lerp_sigmoid_bf16",
         /* the routed experts' rows summed back to token order, where that is one launch. The gated
          * delta net's convolution and recurrent update as two ops (the plain-bf16 plugins) have
          * no chained form: tried, Qwen3.5-0.8B's step gained 1.5% and Qwen3.8-27B's as bf16

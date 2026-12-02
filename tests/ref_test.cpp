@@ -2556,6 +2556,8 @@ TEST(op_vocabulary) {
         "vha_postmix", "hca_compress", "hca_attn",
         /* ERNIE-5.5 DSA & Sparse MLA ops. */
         "dsa_index_store", "dsa_token_score", "dsa_token_select", "mla_attn_sparse",
+        /* Ricursive / Ripple value-residual blend. */
+        "lerp_sigmoid",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -13499,6 +13501,7 @@ struct Geo {
 std::vector<Geo> geometries() {
     return {
         G("flow_unipc_step", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
+        G("lerp_sigmoid", "M", 4, a.i("M", R).i("n", 16).s("dtype", "bf16")),
 
         G("timestep_embed_f64", "M", 3, a.i("M", R).i("n", 8).d("max_period", 10000.0)
                                         .s("dtype", "f32")),

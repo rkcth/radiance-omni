@@ -64,6 +64,7 @@ std::vector<Case> build_cases() {
         add("mul_weight",  { HI("M", 9), HI("n", 645), HS("dtype", dt) }, EB(9, 645, w, 2));
         add("mul_weight",  { HI("M", 9), HI("n", 645), HS("dtype", dt), HI("scalar", 1) },
             EB(9, 645, w, 2));
+        add("lerp_sigmoid", { HI("M", 9), HI("n", 645), HS("dtype", dt) }, EB(9, 645, w, 3));
         add("seg_mean",    { HI("M", 23), HI("n", 645), HS("dtype", dt) }, EB(23, 645, w, 1));
         add("seg_softmax_pool", { HI("M", 23), HI("n", 645), HS("dtype", dt) }, EB(23, 645, w, 2));
         if (!std::strcmp(dt, "bf16"))

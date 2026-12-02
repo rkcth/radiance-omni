@@ -293,6 +293,7 @@ static const RadParamSpec pMulWeight[] = { P_INT("M"), P_INT("n"), P_STR("dtype"
 static const RadParamSpec pMnCap[]    = { P_INT("M"), P_INT("n"), P_F64("cap"), P_STR("dtype") };
 static const RadOperandSpec oBinary[] = { OPD("a"), OPD("b"), OUT("y") };
 static const RadOperandSpec oMulWeight[] = { OPD("x"), WGT("w"), OUT("y") };
+static const RadOperandSpec oLerpSigmoid[] = { OPD("a"), OPD("b"), WGT("w"), OUT("y") };
 static const RadParamSpec pActMul[]   = { P_INT("M"), P_INT("n"), P_STR("act"), P_STR("dtype") };
 static const RadParamSpec pSegMean[]  = { P_INT("M"), P_INT("n"), P_STR("dtype") };
 static const RadOperandSpec oSegMean[] = { OPD("x"), OPD("cu_seqlens"), OUT("y") };
@@ -1389,6 +1390,8 @@ static const RadOpSchema kSchemas[] = {
 { "mul", ARR(pMnD), ARR(oBinary), "y = a * b, with the same broadcast rule as `add`." },
 { "mul_weight", ARR(pMulWeight), ARR(oMulWeight),
   "y = x * w, `w` a weight of one element or one row, broadcast; f32 product rounded once." },
+{ "lerp_sigmoid", ARR(pMnD), ARR(oLerpSigmoid),
+  "y = lerp(a, b, rd(sigmoid(w[0]))), `w` a one-element weight: Ripple value-residual blend." },
 { "act_mul", ARR(pActMul), ARR(oBinary),
   "y = act(a) * b, act silu / gelu / gelu_tanh / sigmoid / quick_gelu / relu, the activation "
   "rounded to y's dtype first." },
@@ -2322,6 +2325,8 @@ SIMPLE("avx_mul", "mul", "elem", "elementwise product, broadcasting b", DT_FLOAT
 SIMPLE("avx_act_mul", "act_mul", "elem", "act(a) * b over two operands", DT_FLOAT, L(act_mul)),
 SIMPLE("avx_mul_weight", "mul_weight", "elem", "x * a scalar or one-row weight", DT_FLOAT,
        L(mul_weight)),
+SIMPLE("avx_lerp_sigmoid", "lerp_sigmoid", "elem", "lerp(a, b, sigmoid(w[0]))", DT_FLOAT,
+       L(lerp_sigmoid)),
 SIMPLE("avx_seg_mean_bf16_sum", "seg_mean_bf16_sum", "elem", "BF16 sum/division mean pooling",
        "bf16 in and out; f32 sum, BF16 sum and quotient", L(seg_mean_bf16_sum)),
 SIMPLE("avx_seg_mean", "seg_mean", "elem", "mean of each cu_seqlens segment's rows", DT_FLOAT,

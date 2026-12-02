@@ -107,6 +107,47 @@ AVX_KERNEL(mul_weight) {
     return RAD_OK;
 }
 
+/* y = lerp(a, b, rd(sigmoid(w[0]))), `w` a one-element weight (libref's lerp_sigmoid). */
+AVX_KERNEL(lerp_sigmoid) {
+    if (!rad_args_have(a, 4)) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *B = &a->t[1], *W = &a->t[2], *Y = &a->t[3];
+    const int64_t n = p_int(a, "n", numel(Y));
+    if (n <= 0 || numel(W) != 1) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(Y, n);
+    if (rows <= 0 || numel(A) < rows * n || numel(B) < rows * n) return RAD_E_SHAPE;
+    float blend = 1.0f / (1.0f + sc_exp(-ldt(W, 0)));
+    uint64_t tmp_rt = 0;
+    roundtrip(Y->dtype, &blend, 1, &tmp_rt);
+    const float inv = 1.0f - blend;
+    const bool lo = blend < 0.5f;
+    const vf vb = vf_set1(blend), vi = vf_set1(inv);
+
+    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < rows; ++r) {
+        float* sa = scratch_f32((size_t)n);
+        float* sb = scratch_f32_b((size_t)n);
+        float* sy = scratch_f32_c((size_t)n);
+        const float* ar = in_row(A, rowoff(A, r, n), n, sa);
+        const float* br = in_row(B, rowoff(B, r, n), n, sb);
+        int64_t i = 0;
+        if (lo) {
+            for (; i + VF_N <= n; i += VF_N) {
+                const vf va = vf_loadu(ar + i), vbr = vf_loadu(br + i);
+                vf_storeu(sy + i, vf_add(va, vf_mul(vb, vf_sub(vbr, va))));
+            }
+            for (; i < n; ++i) sy[i] = ar[i] + blend * (br[i] - ar[i]);
+        } else {
+            for (; i + VF_N <= n; i += VF_N) {
+                const vf va = vf_loadu(ar + i), vbr = vf_loadu(br + i);
+                vf_storeu(sy + i, vf_sub(vbr, vf_mul(vi, vf_sub(vbr, va))));
+            }
+            for (; i < n; ++i) sy[i] = br[i] - inv * (br[i] - ar[i]);
+        }
+        out_row(Y, rowoff(Y, r, n), n, sy);
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ situ_mul */
 /* SiTU over a fused gate_up, the contract of libref's ref_situ_mul. The tanh is libm's, not a
  * vector approximation: near zero a polynomial or sigmoid-based tanh loses the relative precision

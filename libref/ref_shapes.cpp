@@ -827,6 +827,17 @@ int ref_mul_weight_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     return o.finish("mul_weight", operand, out);
 }
 
+int ref_lerp_sigmoid_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    Opd o;
+    o.t(D, { M, n });          /* a */
+    o.t(D, { M, n });          /* b */
+    o.t(D, { 1 });             /* w */
+    o.t(D, { M, n });          /* y */
+    return o.finish("lerp_sigmoid", operand, out);
+}
+
 int ref_act_mul_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     return binary_shape(p, n_p, operand, "act_mul", out);
 }

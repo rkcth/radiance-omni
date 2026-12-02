@@ -330,6 +330,7 @@ static const RadOperandSpec oBinary[]  = { OPD("a"), OPD("b"), OUT("y") };
 static const RadOperandSpec oGateUp[]  = { OPD("gate_up"), OUT("y") };
 static const RadOperandSpec oMultimax[] = { OPD("x"), WGT("r"), WGT("t"), OUT("y") };
 static const RadOperandSpec oMulWeight[] = { OPD("x"), WGT("w"), OUT("y") };
+static const RadOperandSpec oLerpSigmoid[] = { OPD("a"), OPD("b"), WGT("w"), OUT("y") };
 static const RadParamSpec pActMul[] = { P_INT("M"), P_INT("n"), P_STR("act"), P_STR("dtype") };
 /* `M` is the step's token count and bands the op; the segment count is cu_seqlens' length. */
 static const RadParamSpec pSegMean[] = { P_INT("M"), P_INT("n"), P_STR("dtype") };
@@ -1691,6 +1692,8 @@ static const RadOpSchema kSchemas[] = {
 { "mul_weight", ARR(pMulWeight), ARR(oMulWeight),
   "y = x * w, `w` a WEIGHT of one element (a scalar for the whole output) or of one row "
   "(broadcast down the rows): a learned gain on an activation. f32 product, rounded once." },
+{ "lerp_sigmoid", ARR(pMnD), ARR(oLerpSigmoid),
+  "y = lerp(a, b, rd(sigmoid(w[0]))), `w` a one-element WEIGHT: Ripple value-residual blend." },
 { "act_mul", ARR(pActMul), ARR(oBinary),
   "y = act(a) * b, `act` \"silu\", \"gelu\" (exact erf), \"gelu_tanh\", \"sigmoid\", "
   "\"quick_gelu\" or "
@@ -3115,6 +3118,8 @@ SIMPLE("ref_silu_mul", "silu_mul", "elem", "silu-gated product over a fused gate
 SIMPLE("ref_act_mul", "act_mul", "elem", "act(a) * b over two operands", DT_FLOAT, ref_act_mul),
 SIMPLE("ref_mul_weight", "mul_weight", "elem", "x * a scalar or one-row weight", DT_FLOAT,
        ref_mul_weight),
+SIMPLE("ref_lerp_sigmoid", "lerp_sigmoid", "elem", "lerp(a, b, sigmoid(w[0]))", DT_FLOAT,
+       ref_lerp_sigmoid),
 SIMPLE("ref_table_add", "table_add", "elem", "a row plus each of L table rows", DT_FLOAT,
        ref_table_add),
 SIMPLE("ref_mix_rows", "mix_rows", "elem", "a weighted sum of k consecutive rows", DT_FLOAT,

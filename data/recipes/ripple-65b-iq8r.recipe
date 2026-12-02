@@ -1,0 +1,20 @@
+# ripple-65b-iq8r.recipe -- Ricursive AI Ripple-65B-Preview (65B dense) as IQ8R (rotated int8
+# codes with u8 scales per 256 of K under one bf16 row scale, 128-wide FWHT).
+#
+#   rad-convert <Ripple-65B-Preview> \
+#       --recipe data/recipes/ripple-65b-iq8r.recipe \
+#       -o ripple-65b-iq8r.rad
+#
+# Footprint: ~61.5 GiB weights (very tight on 2x 32 GiB R9700 with KV + activations; recommended
+# for >=96 GiB total VRAM or TP=4. For 2x 32 GiB R9700, use ripple-65b-iq4r.recipe or
+# ripple-65b-iq4r-df2.recipe).
+
+blk.*.attn_q.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_gate.weight    rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_k.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_v.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight  rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up.weight  rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down.weight     rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+
+output.weight             rtn codes=i8 group=128 scale=bf16 clamp=sym rule=search

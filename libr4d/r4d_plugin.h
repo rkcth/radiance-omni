@@ -158,6 +158,9 @@ int     r4d_rad_attn_decode_h128_gqa2w_i8   (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa2w_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa2w_bf16  (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa2w_scratch(const RadArgs*);
+/* Ripple-65B (r4d_attn_paged_h128_gqa10w.hip): head_dim 128, 10 queries per KV head, WMMA prefill. */
+int     r4d_rad_attn_prefill_h128_gqa10w_i8  (const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_h128_gqa10w_bf16(const RadArgs*, RadStream);
 /* attn_paged_qrow on the split-KV decode kernel: the h256/gqa2 decode with q at its own pitch, and
  * head_dim 128 at gqa 8 as the gqa-4 kernel with two query groups a kv head (R4DArgs::kv_rep). */
 int     r4d_rad_attn_qrow_decode_h256_gqa2_i8   (const RadArgs*, RadStream);
@@ -175,6 +178,9 @@ int     r4d_rad_attn_window_h128_gqa1_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_window_h128_gqa1_i8 (const RadArgs*, RadStream);
 int     r4d_rad_attn_window_h128_gqa4_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_window_h128_gqa4_i8 (const RadArgs*, RadStream);
+/* h128 gqa10: Ripple-65B (80 query heads over 8 KV heads) and its DFlash2 drafter. */
+int     r4d_rad_attn_window_h128_gqa10_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_window_h128_gqa10_i8 (const RadArgs*, RadStream);
 /* h128 gqa16: Muse Glimmer's 32 query heads over 2 KV heads. */
 int     r4d_rad_attn_window_h128_gqa16_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_window_h128_gqa16_i8 (const RadArgs*, RadStream);
@@ -205,6 +211,7 @@ int     r4d_rad_attn_window_tree_h512_gqa8_i8(const RadArgs*, RadStream);
 int     r4d_rad_attn_window_h512_gqa16_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_window_h512_gqa16_i8 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_window_h128_scratch(const RadArgs*);
+int64_t r4d_rad_attn_window_h128_gqa10_scratch(const RadArgs*);
 int64_t r4d_rad_attn_window_h256_scratch(const RadArgs*);
 int64_t r4d_rad_attn_window_h512_scratch(const RadArgs*);
 #define R4D_ATTN_ANCHOR_DECL(HD, G)                                                              \
@@ -912,6 +919,7 @@ int r4d_rad_rmsnorm_p       (const RadArgs*, RadStream);
 int r4d_rad_add             (const RadArgs*, RadStream);
 int r4d_rad_mul             (const RadArgs*, RadStream);
 int r4d_rad_mul_weight      (const RadArgs*, RadStream);
+int r4d_rad_lerp_sigmoid    (const RadArgs*, RadStream);
 int r4d_rad_act_mul         (const RadArgs*, RadStream);
 int r4d_rad_seg_mean        (const RadArgs*, RadStream);
 int r4d_rad_seg_softmax_pool(const RadArgs*, RadStream);
@@ -1075,6 +1083,7 @@ int r4d_shape_hc_cast_add         (const RadParam*, int, int operand, RadOpdDesc
 int r4d_shape_hc_token_gate_eval  (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_binary         (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_mul_weight     (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_lerp_sigmoid   (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_scatter_rows_bf16(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_layernorm      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_grid_embed     (const RadParam*, int, int operand, RadOpdDesc*);

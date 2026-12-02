@@ -101,6 +101,9 @@ template <int HD, int GQA> struct RowsG {
     static constexpr int R = Geo<HD>::R % GQA == 0 ? Geo<HD>::R
                                                    : (Geo<HD>::R / (GQA * kWaves)) * GQA * kWaves;
 };
+/* Ripple-65B (80 Q heads / 8 KV heads, head_dim 128): lcm(10, 8) = 40 rows (4 positions x 10
+ * heads, 5 rows per wave). */
+template <> struct RowsG<128, 10> { static constexpr int R = 40; };
 
 /* ------------------------------------------------------------------ device helpers */
 __device__ __forceinline__ int lane_id() { return (int)(threadIdx.x & 31u); }
@@ -1134,13 +1137,13 @@ static bool head_view(const RadTensor* t, int64_t heads, int64_t hd, int64_t* ro
     return false;
 }
 
-template <int HD>
+template <int HD, int R = Geo<HD>::R>
 static constexpr int64_t part_bytes() {
-    return (int64_t)kPartBudget * Geo<HD>::R * (HD + 4) * (int64_t)sizeof(float);
+    return (int64_t)kPartBudget * R * (HD + 4) * (int64_t)sizeof(float);
 }
-template <int HD>
+template <int HD, int R = Geo<HD>::R>
 static constexpr int64_t scratch_need() {
-    return part_bytes<HD>() + (int64_t)kTinfoMax * 2 * (int64_t)sizeof(int);
+    return part_bytes<HD, R>() + (int64_t)kTinfoMax * 2 * (int64_t)sizeof(int);
 }
 
 /* The plain kernels and their chained forms (r4dchain*, RadKernelChainFn): the chained ones wait
@@ -1329,7 +1332,7 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
         const int64_t nkt = (span + BK - 1) / BK + 1;
         if (ns > nkt / 2) ns = nkt / 2;
         if (ns < 1) ns = 1;
-        if (ns > 1 && (!a->scratch || a->scratch_bytes < scratch_need<HD>() ||
+        if (ns > 1 && (!a->scratch || a->scratch_bytes < scratch_need<HD, R>() ||
                        !rad_ptr_aligned(a->scratch, 16)))
             ns = 1;   /* never wrong, only slower: the unsplit kernel writes the rows itself */
     }
@@ -1344,7 +1347,7 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
     A.out = (uint16_t*)o->data;               A.o_rs = o_rs;  A.o_hs = o_hs;
     A.part = ns > 1 ? (float*)a->scratch : nullptr;
     A.sinks = sk ? (const float*)sk->data : nullptr;
-    A.tinfo = ns > 1 ? (int*)((char*)a->scratch + part_bytes<HD>()) : nullptr;
+    A.tinfo = ns > 1 ? (int*)((char*)a->scratch + part_bytes<HD, R>()) : nullptr;
     const double scale = rad_args_getf_or(a, "scale", 1.0 / __builtin_sqrt((double)HD));
     A.qscale = (float)(scale * 1.4426950408889634);
     A.max_blocks = (int)max_blocks;
@@ -1395,7 +1398,7 @@ extern "C" {
     }
 /* h128 gqa16: Muse Glimmer's sliding layers, 32 query heads over 2 KV heads; the same
  * launch_attn the sink variant below already runs at this geometry. */
-R4D_WIN_DEF(128, 1) R4D_WIN_DEF(128, 4) R4D_WIN_DEF(128, 16)
+R4D_WIN_DEF(128, 1) R4D_WIN_DEF(128, 4) R4D_WIN_DEF(128, 10) R4D_WIN_DEF(128, 16)
 R4D_WIN_DEF(256, 1) R4D_WIN_DEF(256, 2) R4D_WIN_DEF(256, 4) R4D_WIN_DEF(256, 8)
 R4D_WIN_DEF(512, 1) R4D_WIN_DEF(512, 2) R4D_WIN_DEF(512, 4) R4D_WIN_DEF(512, 8) R4D_WIN_DEF(512, 16)
 #undef R4D_WIN_DEF
@@ -1454,6 +1457,7 @@ R4D_WINSINK_DEF(128, 8) R4D_WINSINK_DEF(128, 16)
 /* Called at declare with no tensors. Partials are capped at kPartBudget (tile, head, split)
  * triples for any batch, so the size is a constant. */
 int64_t r4d_rad_attn_window_h128_scratch(const RadArgs*) { return r4d_win::scratch_need<128>(); }
+int64_t r4d_rad_attn_window_h128_gqa10_scratch(const RadArgs*) { return r4d_win::scratch_need<128, 40>(); }
 int64_t r4d_rad_attn_window_h256_scratch(const RadArgs*) { return r4d_win::scratch_need<256>(); }
 int64_t r4d_rad_attn_window_h512_scratch(const RadArgs*) { return r4d_win::scratch_need<512>(); }
 

@@ -439,6 +439,41 @@ __global__ __launch_bounds__(kThreads) void mul_wf32_kernel(
         yr[i] = f32_to_bf16(bf16_to_f32(xr[i]) * w[i * w_step]);
 }
 
+// ref_lerp_sigmoid: y = lerp(a, b, bf16(sigmoid(w[0]))), `w` a one-element bf16 or f32 weight.
+// Uses r4d_chain_wait() (with s_dcache_inv) in the chained form because w[0] is a scalar load.
+template <typename TW>
+__device__ __forceinline__ void lerp_sigmoid_body(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, const TW* __restrict__ w,
+    uint16_t* __restrict__ y, uint32_t n, uint32_t a_ld, uint32_t b_ld, uint32_t y_ld) {
+    const uint32_t m = blockIdx.x;
+    const float wv = act_f32(w[0]);
+    const float blend = bf16_to_f32(f32_to_bf16(1.0f / (1.0f + expf(-wv))));
+    const float inv = 1.0f - blend;
+    const bool lo = blend < 0.5f;
+    const uint16_t* __restrict__ ar = a + (size_t)m * a_ld;
+    const uint16_t* __restrict__ br = b + (size_t)m * b_ld;
+    uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
+    for (uint32_t i = threadIdx.x; i < n; i += kThreads) {
+        const float av = bf16_to_f32(ar[i]), bv = bf16_to_f32(br[i]);
+        const float v = lo ? (av + blend * (bv - av)) : (bv - inv * (bv - av));
+        yr[i] = f32_to_bf16(v);
+    }
+}
+template <typename TW>
+__global__ __launch_bounds__(kThreads) void lerp_sigmoid_kernel(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, const TW* __restrict__ w,
+    uint16_t* __restrict__ y, uint32_t n, uint32_t a_ld, uint32_t b_ld, uint32_t y_ld) {
+    lerp_sigmoid_body<TW>(a, b, w, y, n, a_ld, b_ld, y_ld);
+}
+template <typename TW>
+__global__ __launch_bounds__(kThreads) void r4dchain_lerp_sigmoid(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, const TW* __restrict__ w,
+    uint16_t* __restrict__ y, uint32_t n, uint32_t a_ld, uint32_t b_ld, uint32_t y_ld) {
+    r4d_chain_wait();
+    lerp_sigmoid_body<TW>(a, b, w, y, n, a_ld, b_ld, y_ld);
+    r4d_chain_done();
+}
+
 // ref_mul_weight into an f32 output (a layer scale on a branch about to join an f32 residual):
 // x bf16 or f32, the weight bf16 or f32, the product rounded once to f32. Flat, as the f32 binary.
 template <typename TX, typename TW>
@@ -2532,6 +2567,50 @@ extern "C" int r4d_rad_mul_weight(const RadArgs* a, RadStream s) {
     return r4d_binary_bf16(r4d_addr(X), r4d_addr(W), r4d_addr(Y), (int)M, (int)n, 1,
                            (int)x_ld, (int)w_ld, (int)y_ld,
                            (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int r4d_rad_lerp_sigmoid(const RadArgs* a, RadStream s) {
+    const RadTensor* A = r4d_opt(a, 0);
+    const RadTensor* B = r4d_opt(a, 1);
+    const RadTensor* W = r4d_opt(a, 2);
+    const RadTensor* Y = r4d_opt(a, 3);
+    if (!A || !B || !W || !Y) return R4D_NO(RAD_E_INVAL);
+    if (A->dtype != RAD_BF16 || B->dtype != RAD_BF16 || Y->dtype != RAD_BF16)
+        return R4D_NO(RAD_E_DTYPE);
+    if (W->dtype != RAD_BF16 && W->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+    const long long n = r4d_geti_or(a, "n", r4d_dim(Y, (int)Y->rank - 1));
+    if (n <= 0 || r4d_numel(W) != 1) return R4D_NO(RAD_E_SHAPE);
+    long long M = 0, Ma = 0, Mb = 0;
+    const long long y_ld = r4d_rows_pitch(Y, n, &M);
+    const long long a_ld = r4d_rows_pitch(A, n, &Ma);
+    const long long b_ld = r4d_rows_pitch(B, n, &Mb);
+    if (y_ld < 0 || a_ld < 0 || b_ld < 0) return R4D_NO(RAD_E_STRIDE);
+    if (M <= 0 || Ma < M || Mb < M) return R4D_NO(RAD_E_SHAPE);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    if (W->dtype == RAD_F32) {
+        if (chain)
+            hipLaunchKernelGGL((r4dchain_lerp_sigmoid<float>), dim3((uint32_t)M), dim3(kThreads), 0,
+                               (hipStream_t)s, (const uint16_t*)A->data, (const uint16_t*)B->data,
+                               (const float*)W->data, (uint16_t*)Y->data, (uint32_t)n,
+                               (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld);
+        else
+            hipLaunchKernelGGL((lerp_sigmoid_kernel<float>), dim3((uint32_t)M), dim3(kThreads), 0,
+                               (hipStream_t)s, (const uint16_t*)A->data, (const uint16_t*)B->data,
+                               (const float*)W->data, (uint16_t*)Y->data, (uint32_t)n,
+                               (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld);
+    } else {
+        if (chain)
+            hipLaunchKernelGGL((r4dchain_lerp_sigmoid<uint16_t>), dim3((uint32_t)M), dim3(kThreads), 0,
+                               (hipStream_t)s, (const uint16_t*)A->data, (const uint16_t*)B->data,
+                               (const uint16_t*)W->data, (uint16_t*)Y->data, (uint32_t)n,
+                               (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld);
+        else
+            hipLaunchKernelGGL((lerp_sigmoid_kernel<uint16_t>), dim3((uint32_t)M), dim3(kThreads), 0,
+                               (hipStream_t)s, (const uint16_t*)A->data, (const uint16_t*)B->data,
+                               (const uint16_t*)W->data, (uint16_t*)Y->data, (uint32_t)n,
+                               (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld);
+    }
+    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 /* ------------------------------------------------------------------ sigmoid */

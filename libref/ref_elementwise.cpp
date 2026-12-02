@@ -608,6 +608,35 @@ int ref_mul_weight(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ lerp_sigmoid */
+/* y = lerp(a, b, blend) with blend = rd(sigmoid(w[0])), `w` a one-element learned weight
+ * (Ripple/Ricursive value residual: blends scaled token embeddings `a` with post-norm `b` before
+ * v_proj). Matches PyTorch torch.lerp(a, b, sigmoid(w[0]).to(dtype)): two-branch form in f32
+ * rounded once to y's dtype. */
+int ref_lerp_sigmoid(const RadArgs* a, RadStream) {
+    if (!have(a, 4)) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *B = &a->t[1], *W = &a->t[2], *Y = &a->t[3];
+    const int64_t n = p_int(a, "n", numel(Y));
+    if (n <= 0 || numel(W) != 1) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(Y, n);
+    if (rows <= 0 || numel(A) < rows * n || numel(B) < rows * n) return RAD_E_SHAPE;
+    const float blend = round_dt(Y->dtype, act_sigmoid(ldt(W, 0)));
+    const float inv = 1.0f - blend;
+    const bool lo = blend < 0.5f;
+
+    REF_PAR_FOR(rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t ab = rowoff(A, r, n), bb = rowoff(B, r, n), yb = rowoff(Y, r, n);
+        const int64_t as = laststride(A), bs = laststride(B), ys = laststride(Y);
+        for (int64_t i = 0; i < n; ++i) {
+            const float av = ldt(A, ab + i * as), bv = ldt(B, bb + i * bs);
+            const float v = lo ? (av + blend * (bv - av)) : (bv - inv * (bv - av));
+            stt(Y, yb + i * ys, v);
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ scale_rows */
 /* y[m, i] = x[m, i] * act(s[m]): one scalar per row, broadcast across it (a per-token gate).
  * Separate from `mul`, which broadcasts one row down the rows; one op with both rules would be
