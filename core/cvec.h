@@ -102,6 +102,7 @@ enum : int32_t {
     kCastInjectAdditive              = 0,
     kCastInjectNormPreserving        = 1,
     kCastInjectClampedNormPreserving = 2,
+    kCastInjectClampedNormCos        = 3,
 };
 
 /* CAST v3+ OOD basis rank encoding into cast_flags bits 29..31 (0 = off; zero-padded up to bucket). */
@@ -135,7 +136,7 @@ inline constexpr int64_t kCastGateUBytes         = (int64_t)kCastPerTokCap * kCa
 inline constexpr int64_t kCastGateTblOffBytes    = kCastGateUOffBytes + kCastGateUBytes;           /* header(16) + cfg(64) + mu(n) + W(4*n) */
 inline constexpr int64_t kCastGateTblHeaderElems = 16 + kCastMaxTokenGates * 16;                   /* 80 floats */
 
-/* Commit-only Leaky-PID token gate configuration (K <= 4). */
+/* Commit-only Leaky-PID or soft-ramp token gate configuration (K <= 4). */
 struct CastTokenGateConfig {
     float    kp          = 0.0f;
     float    ki          = 0.0f;
@@ -149,6 +150,11 @@ struct CastTokenGateConfig {
     int32_t  expert_idx  = -1;    /* expert index in cast_dir [0..cast_n_experts-1] */
     int32_t  inject_mode = kCastInjectAdditive;
     float    target_proj = 0.0f;
+    /* Soft-ramp token gate mode (tau_lo..tau_hi, sign, scale; soft_ramp == false preserves legacy PID). */
+    bool     soft_ramp   = false;
+    float    tau_hi      = 0.0f;
+    float    sign        = 1.0f;
+    float    scale       = 1.0f;
 };
 /* The slot a request that says `true`, the runtime default and --control-vector-variant use. */
 inline constexpr const char* kCvecDefaultSlot = "default";
@@ -272,9 +278,13 @@ struct ControlVector {
     int                              cast_ood_rank = 0;           /* padded bucket rank in {0,4,8,16,32,48,64,128} */
     int                              cast_ood_raw_rank = 0;       /* original tensor rank R */
     float                            cast_ood_max_dist = 0.0f;    /* tau_ood > 0 enables OOD abstention */
+    int                              cast_ood_whiten_mode = 0;    /* 0=none, 1=diag_inv_std, 2=diag_mahalanobis */
     int32_t                          cast_post_tool_token = -1;   /* optional token id marking post-<tool_response> turns */
-    std::vector<CastTokenGateConfig> cast_gates;                  /* K <= 4 commit-only Leaky-PID token gates */
-    std::vector<float>               cast_gate_tbl;               /* [80 + (1 + 4) * n_embd] f32 (header + cfg + mu + W) */
+    int                              cast_gate_layer = -1;        /* < 0 => same as cast_router_layer */
+    bool                             cast_gate_full_stream = false; /* true when gate probes operate on hc * n_embd */
+    bool                             cast_gate_per_gate_mu = false; /* true when gate_tbl stores K distinct mu vectors */
+    std::vector<CastTokenGateConfig> cast_gates;                  /* K <= 4 commit-only Leaky-PID or soft-ramp token gates */
+    std::vector<float>               cast_gate_tbl;               /* [80 + (per_gate_mu ? 2*stride : 1+stride) * gw] f32 */
     CastThinkExitConfig              cast_think_exit;             /* Stage-2 zero-KV </think> sampler exit (default off) */
 
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
@@ -283,7 +293,9 @@ struct ControlVector {
                (int64_t) condition_w.size() == n_embd;
     }
     bool has_cast() const { return cast_loaded && cast_n_routes > 0 && cast_n_experts > 0; }
-    bool has_cast_ood() const { return has_cast() && cast_ood_rank > 0 && cast_ood_max_dist > 0.0f; }
+    bool has_cast_ood() const {
+        return has_cast() && (cast_ood_rank > 0 || cast_ood_whiten_mode > 0);
+    }
     bool has_cast_gates() const { return has_cast() && !cast_gates.empty() && !cast_gate_tbl.empty(); }
     bool has_think_exit() const { return has_cast() && cast_think_exit.enabled; }
     int64_t dir_width() const { return n_embd * (dir_streams > 1 ? dir_streams : 1); }
@@ -385,12 +397,15 @@ int cast_pid_commit_rows(const std::vector<CastTokenGateConfig>& gates,
                          const float* row_scores, int n_committed_rows,
                          float* pid_state, float* pid_last_u = nullptr);
 
-/* Build the device `gate_tbl` buffer ([80 + (1 + stride) * n_embd] f32) from host gate configs,
- * router mean `mu` ([n_embd], optional; null => zeros), and gate weights `w` ([K, n_embd]). */
+/* Build the device `gate_tbl` buffer ([80 + (per_gate_mu ? 2*stride : 1+stride) * gw] f32) from
+ * host gate configs, mean `mu` ([gw] or [K, gw], optional; null => zeros), and gate weights `w`
+ * ([K, gw]). When `full_stream` is true, `gw = hc * n_embd` (otherwise `gw = n_embd`). */
 void cast_pack_gate_table(const std::vector<CastTokenGateConfig>& gates,
                           int gate_layer, int64_t n_embd,
                           const float* mu, const float* w,
-                          int stride, std::vector<float>* out);
+                          int stride, std::vector<float>* out,
+                          bool full_stream = false, bool per_gate_mu = false,
+                          int64_t hc = 1);
 
 /* Pack one slot's conditional projection descriptor ([cond_proj_slot_stride(n_embd)] f32).
  * When !cv.has_condition(), writes condition_layer = -1 and zeros the rest. */

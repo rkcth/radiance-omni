@@ -159,7 +159,12 @@ struct PackageJson {
     bool                     cast_target_proj_scalar_set = false;
     float                    cast_target_proj_scalar = 0.0f;
     std::vector<float>       cast_target_proj_per_expert;
+    std::vector<std::vector<float>> cast_expert_targets;
+    std::vector<bool>        cast_expert_has_proj;
+    std::vector<bool>        cast_expert_has_cos;
     float                    cast_ood_max_dist = 0.0f;
+    bool                     cast_has_ood_whiten_mode = false;
+    int                      cast_ood_whiten_mode = 0;
     int32_t                  cast_post_tool_token = -1;
     CastThinkExitConfig      cast_think_exit;
     bool                     cast_think_exit_pid_full_set = false;
@@ -168,12 +173,45 @@ struct PackageJson {
         std::string         expert_name;
     };
     std::vector<GateSpec>    cast_token_gates;
+    /* Top-level soft-ramp "token_gates" object (Code-000 compatible schema). */
+    struct TopGateSpec {
+        std::string        name;
+        float              tau_lo = 0.0f;
+        float              tau_hi = 0.0f;
+        float              scale  = 1.0f;
+        float              sign   = 1.0f;
+        int32_t            phase_mask = 7; /* 0..7: bit0=think_early(2), bit1=think_late(3), bit2=output(4) */
+        int32_t            inject_mode = kCastInjectAdditive;
+        bool               has_target_proj = false;
+        bool               has_target_cos  = false;
+        std::vector<float> target_vals;
+        bool               has_gate_layer = false;
+        int                gate_layer = -1;
+        bool               has_layer_range = false;
+        int                first = -1;
+        int                last  = -1;
+        bool               has_pid = false;
+        float              kp    = 1.0f;
+        float              ki    = 0.0f;
+        float              kd    = 0.0f;
+        float              gamma = 0.0f;
+        float              i_max = 0.0f;
+        float              u_max = 1.0f;
+    };
+    bool                     has_top_token_gates = false;
+    bool                     has_tgate_gate_layer = false;
+    int                      tgate_gate_layer = -1;
+    int                      tgate_first = -1;
+    int                      tgate_last  = -1;
+    float                    tgate_scale = 1.0f;
+    int64_t                  tgate_think_after = -1;
+    std::vector<TopGateSpec> top_token_gates;
 };
 
 static bool parse_cast_inject_mode(const Json& v, int32_t* out) {
     if (v.is_number_integer()) {
         const int m = v.get<int>();
-        if (m < 0 || m > 2) return false;
+        if (m < 0 || m > 3) return false;
         *out = (int32_t) m;
         return true;
     }
@@ -182,8 +220,59 @@ static bool parse_cast_inject_mode(const Json& v, int32_t* out) {
         if (s == "additive")                { *out = kCastInjectAdditive;              return true; }
         if (s == "norm_preserving")         { *out = kCastInjectNormPreserving;        return true; }
         if (s == "clamped_norm_preserving") { *out = kCastInjectClampedNormPreserving; return true; }
+        if (s == "clamped_norm_cos")        { *out = kCastInjectClampedNormCos;        return true; }
     }
     return false;
+}
+
+static bool parse_target_entry(const Json& v, std::vector<float>* out,
+                               const std::string& label, std::string* why) {
+    out->clear();
+    if (v.is_number()) {
+        const double dv = v.get<double>();
+        if (!std::isfinite(dv)) {
+            if (why) *why = label + " must be finite";
+            return false;
+        }
+        out->push_back((float) dv);
+        return true;
+    }
+    if (v.is_array() && !v.empty()) {
+        out->reserve(v.size());
+        for (const auto& item : v) {
+            if (!item.is_number()) {
+                if (why) *why = label + " array entries must be numbers";
+                return false;
+            }
+            const double dv = item.get<double>();
+            if (!std::isfinite(dv)) {
+                if (why) *why = label + " array entries must be finite";
+                return false;
+            }
+            out->push_back((float) dv);
+        }
+        return true;
+    }
+    if (why) *why = label + " must be a number or non-empty array of numbers";
+    return false;
+}
+
+static float resolve_layer_target(const std::vector<float>& vals, int64_t layer,
+                                  int64_t first, int64_t last, int64_t n_model_layers,
+                                  const std::string& label, std::string* why, bool* ok) {
+    if (vals.size() == 1) return vals[0];
+    const int64_t span = last - first + 1;
+    if ((int64_t) vals.size() == span && layer >= first && layer <= last)
+        return vals[(size_t)(layer - first)];
+    if ((int64_t) vals.size() == n_model_layers && layer >= 0 && layer < n_model_layers)
+        return vals[(size_t) layer];
+    if (ok) *ok = false;
+    if (why) {
+        *why = label + " has length " + std::to_string(vals.size()) +
+               "; expected 1, layer_range span (" + std::to_string(span) +
+               "), or n_layers (" + std::to_string(n_model_layers) + ")";
+    }
+    return 0.0f;
 }
 
 static float f16_bits_to_f32(uint16_t h) {
@@ -352,10 +441,10 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
                         out->cast_rmap.push_back(row[(size_t) k].get<int32_t>());
                 }
             }
-            /* CAST v3+: per-stream steering geometry (inject_mode + target_proj). */
+            /* CAST v3+: per-stream steering geometry (inject_mode + target_proj / expert_target_proj / expert_target_cos). */
             if (const auto v = cj->find("inject_mode"); v != cj->end()) {
                 if (!parse_cast_inject_mode(*v, &out->cast_default_inject_mode)) {
-                    *why = "control vector " + path + ": cast.inject_mode must be 'additive', 'norm_preserving', 'clamped_norm_preserving', or 0..2";
+                    *why = "control vector " + path + ": cast.inject_mode must be 'additive', 'norm_preserving', 'clamped_norm_preserving', 'clamped_norm_cos', or 0..3";
                     return RAD_E_INVAL;
                 }
             }
@@ -390,11 +479,75 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
                     return RAD_E_INVAL;
                 }
             }
-            /* CAST v3+: OOD subspace abstention threshold (ood_max_dist or alias ood_tau). */
+            if (const auto etp = cj->find("expert_target_proj"); etp != cj->end() && !etp->is_null()) {
+                if (!etp->is_array()) {
+                    *why = "control vector " + path + ": cast.expert_target_proj must be an array";
+                    return RAD_E_INVAL;
+                }
+                out->cast_expert_has_proj.assign(etp->size(), false);
+                out->cast_expert_targets.resize(etp->size());
+                for (size_t ei = 0; ei < etp->size(); ++ei) {
+                    if ((*etp)[ei].is_null()) continue;
+                    std::string twhy;
+                    if (!parse_target_entry((*etp)[ei], &out->cast_expert_targets[ei],
+                                            "control vector " + path + ": cast.expert_target_proj[" +
+                                                std::to_string(ei) + "]",
+                                            &twhy)) {
+                        *why = twhy;
+                        return RAD_E_INVAL;
+                    }
+                    out->cast_expert_has_proj[ei] = true;
+                }
+            }
+            if (const auto etc = cj->find("expert_target_cos"); etc != cj->end() && !etc->is_null()) {
+                if (!etc->is_array()) {
+                    *why = "control vector " + path + ": cast.expert_target_cos must be an array";
+                    return RAD_E_INVAL;
+                }
+                if (out->cast_expert_has_proj.size() < etc->size())
+                    out->cast_expert_has_proj.resize(etc->size(), false);
+                out->cast_expert_has_cos.assign(etc->size(), false);
+                if (out->cast_expert_targets.size() < etc->size())
+                    out->cast_expert_targets.resize(etc->size());
+                for (size_t ei = 0; ei < etc->size(); ++ei) {
+                    if ((*etc)[ei].is_null()) continue;
+                    if (out->cast_expert_has_proj[ei]) {
+                        *why = "control vector " + path + ": expert " + std::to_string(ei) +
+                               " cannot set both expert_target_proj and expert_target_cos";
+                        return RAD_E_INVAL;
+                    }
+                    std::string twhy;
+                    if (!parse_target_entry((*etc)[ei], &out->cast_expert_targets[ei],
+                                            "control vector " + path + ": cast.expert_target_cos[" +
+                                                std::to_string(ei) + "]",
+                                            &twhy)) {
+                        *why = twhy;
+                        return RAD_E_INVAL;
+                    }
+                    out->cast_expert_has_cos[ei] = true;
+                }
+            }
+            /* CAST v3+: OOD subspace abstention threshold & whitening mode. */
             if (const auto v = cj->find("ood_max_dist"); v != cj->end() && v->is_number())
                 out->cast_ood_max_dist = (float) v->get<double>();
             else if (const auto v2 = cj->find("ood_tau"); v2 != cj->end() && v2->is_number())
                 out->cast_ood_max_dist = (float) v2->get<double>();
+            if (const auto owm = cj->find("ood_whiten_mode"); owm != cj->end() && !owm->is_null()) {
+                if (!owm->is_string()) {
+                    *why = "control vector " + path + ": cast.ood_whiten_mode must be a string";
+                    return RAD_E_INVAL;
+                }
+                const std::string ws = owm->get<std::string>();
+                out->cast_has_ood_whiten_mode = true;
+                if (ws == "none") out->cast_ood_whiten_mode = 0;
+                else if (ws == "diag_inv_std") out->cast_ood_whiten_mode = 1;
+                else if (ws == "diag_mahalanobis") out->cast_ood_whiten_mode = 2;
+                else {
+                    *why = "control vector " + path + ": cast.ood_whiten_mode '" + ws +
+                           "' must be 'none', 'diag_inv_std', or 'diag_mahalanobis'";
+                    return RAD_E_INVAL;
+                }
+            }
             if (const auto v = cj->find("post_tool_token"); v != cj->end() && v->is_number_integer())
                 out->cast_post_tool_token = v->get<int32_t>();
             /* CAST v3+: Commit-only Leaky-PID multi-gate (K <= 4). */
@@ -448,6 +601,19 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
                     }
                     if (const auto f = gj.find("target_proj"); f != gj.end() && f->is_number())
                         gs.cfg.target_proj = (float) f->get<double>();
+                    if (const auto f = gj.find("target_cos"); f != gj.end() && !f->is_null()) {
+                        if (gj.find("target_proj") != gj.end() && !(*gj.find("target_proj")).is_null()) {
+                            *why = "control vector " + path + ": cast.token_gates[] cannot set both target_proj and target_cos";
+                            return RAD_E_INVAL;
+                        }
+                        if (!f->is_number()) {
+                            *why = "control vector " + path + ": cast.token_gates[].target_cos must be a number";
+                            return RAD_E_INVAL;
+                        }
+                        gs.cfg.target_proj = (float) f->get<double>();
+                        if (gs.cfg.inject_mode == kCastInjectClampedNormPreserving)
+                            gs.cfg.inject_mode = kCastInjectClampedNormCos;
+                    }
                     out->cast_token_gates.push_back(std::move(gs));
                 }
             }
@@ -521,6 +687,208 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
                 if (cfg.bias_max < cfg.bias_start) {
                     *why = "control vector " + path + ": cast.think_exit.bias_max must be >= bias_start";
                     return RAD_E_INVAL;
+                }
+            }
+            /* Top-level soft-ramp "token_gates" object (Code-000 compatible schema). */
+            if (const auto tgj = j.find("token_gates"); tgj != j.end() && !tgj->is_null()) {
+                if (!tgj->is_object()) {
+                    *why = "control vector " + path + ": top-level 'token_gates' must be a JSON object";
+                    return RAD_E_INVAL;
+                }
+                if (!out->cast_token_gates.empty()) {
+                    *why = "control vector " + path + ": specify either cast.token_gates or top-level token_gates, not both";
+                    return RAD_E_INVAL;
+                }
+                out->has_top_token_gates = true;
+                if (const auto glj = tgj->find("gate_layer"); glj != tgj->end() && !glj->is_null()) {
+                    if (!glj->is_number_integer()) {
+                        *why = "control vector " + path + ": token_gates.gate_layer must be an integer";
+                        return RAD_E_INVAL;
+                    }
+                    const int64_t gl = glj->get<int64_t>();
+                    if (gl < 1) {
+                        *why = "control vector " + path + ": token_gates.gate_layer must be >= 1";
+                        return RAD_E_INVAL;
+                    }
+                    out->has_tgate_gate_layer = true;
+                    out->tgate_gate_layer = (int) gl;
+                }
+                if (const auto lr = tgj->find("layer_range"); lr != tgj->end() && !lr->is_null()) {
+                    if (!lr->is_array() || lr->size() != 2 || !(*lr)[0].is_number_integer() ||
+                        !(*lr)[1].is_number_integer()) {
+                        *why = "control vector " + path + ": token_gates.layer_range must be [first, last]";
+                        return RAD_E_INVAL;
+                    }
+                    out->tgate_first = (*lr)[0].get<int>();
+                    out->tgate_last  = (*lr)[1].get<int>();
+                }
+                if (const auto sc = tgj->find("scale"); sc != tgj->end() && !sc->is_null()) {
+                    if (!sc->is_number()) {
+                        *why = "control vector " + path + ": token_gates.scale must be a number";
+                        return RAD_E_INVAL;
+                    }
+                    out->tgate_scale = (float) sc->get<double>();
+                }
+                if (const auto ta = tgj->find("think_after"); ta != tgj->end() && !ta->is_null()) {
+                    if (!ta->is_number_integer()) {
+                        *why = "control vector " + path + ": token_gates.think_after must be an integer";
+                        return RAD_E_INVAL;
+                    }
+                    out->tgate_think_after = std::max<int64_t>(0, ta->get<int64_t>());
+                }
+                const auto gs = tgj->find("gates");
+                if (gs == tgj->end() || !gs->is_array() || gs->empty()) {
+                    *why = "control vector " + path + ": token_gates.gates must be a non-empty array";
+                    return RAD_E_INVAL;
+                }
+                if ((int) gs->size() > kCastMaxTokenGates) {
+                    *why = "control vector " + path + ": token_gates carries " +
+                           std::to_string(gs->size()) + " gates; at most " +
+                           std::to_string(kCastMaxTokenGates) + " are supported";
+                    return RAD_E_INVAL;
+                }
+                for (size_t gi = 0; gi < gs->size(); ++gi) {
+                    const auto& g = (*gs)[gi];
+                    if (!g.is_object()) {
+                        *why = "control vector " + path + ": each token_gates.gates entry must be an object";
+                        return RAD_E_INVAL;
+                    }
+                    PackageJson::TopGateSpec spec{};
+                    spec.name = g.value("name", "gate_" + std::to_string(gi));
+                    if (const auto v = g.find("tau_lo"); v != g.end()) {
+                        if (!v->is_number()) {
+                            *why = "control vector " + path + ": gate '" + spec.name + "' tau_lo must be a number";
+                            return RAD_E_INVAL;
+                        }
+                        spec.tau_lo = (float) v->get<double>();
+                    }
+                    if (const auto v = g.find("tau_hi"); v != g.end()) {
+                        if (!v->is_number()) {
+                            *why = "control vector " + path + ": gate '" + spec.name + "' tau_hi must be a number";
+                            return RAD_E_INVAL;
+                        }
+                        spec.tau_hi = (float) v->get<double>();
+                    } else {
+                        spec.tau_hi = spec.tau_lo;
+                    }
+                    if (const auto v = g.find("scale"); v != g.end()) {
+                        if (!v->is_number()) {
+                            *why = "control vector " + path + ": gate '" + spec.name + "' scale must be a number";
+                            return RAD_E_INVAL;
+                        }
+                        spec.scale = (float) v->get<double>();
+                    }
+                    if (const auto v = g.find("sign"); v != g.end()) {
+                        if (!v->is_number()) {
+                            *why = "control vector " + path + ": gate '" + spec.name + "' sign must be a number";
+                            return RAD_E_INVAL;
+                        }
+                        spec.sign = (float) v->get<double>();
+                    }
+                    if (const auto v = g.find("phase_mask"); v != g.end()) {
+                        if (!v->is_number_integer()) {
+                            *why = "control vector " + path + ": gate '" + spec.name + "' phase_mask must be an integer";
+                            return RAD_E_INVAL;
+                        }
+                        spec.phase_mask = v->get<int32_t>();
+                    }
+                    if (const auto v = g.find("inject_mode"); v != g.end() && !v->is_null()) {
+                        if (!parse_cast_inject_mode(*v, &spec.inject_mode)) {
+                            *why = "control vector " + path + ": gate '" + spec.name +
+                                   "' inject_mode must be 'additive', 'norm_preserving', 'clamped_norm_preserving', or 'clamped_norm_cos'";
+                            return RAD_E_INVAL;
+                        }
+                    }
+                    if (const auto v = g.find("target_proj"); v != g.end() && !v->is_null()) {
+                        std::string twhy;
+                        if (!parse_target_entry(*v, &spec.target_vals,
+                                                "control vector " + path + ": gate '" + spec.name + "' target_proj",
+                                                &twhy)) {
+                            *why = twhy;
+                            return RAD_E_INVAL;
+                        }
+                        spec.has_target_proj = true;
+                    }
+                    if (const auto v = g.find("target_cos"); v != g.end() && !v->is_null()) {
+                        if (spec.has_target_proj) {
+                            *why = "control vector " + path + ": gate '" + spec.name +
+                                   "' cannot set both target_proj and target_cos";
+                            return RAD_E_INVAL;
+                        }
+                        std::string twhy;
+                        if (!parse_target_entry(*v, &spec.target_vals,
+                                                "control vector " + path + ": gate '" + spec.name + "' target_cos",
+                                                &twhy)) {
+                            *why = twhy;
+                            return RAD_E_INVAL;
+                        }
+                        spec.has_target_cos = true;
+                    }
+                    if (spec.inject_mode == kCastInjectClampedNormPreserving) {
+                        if (spec.has_target_cos) spec.inject_mode = kCastInjectClampedNormCos;
+                        else if (!spec.has_target_proj) {
+                            *why = "control vector " + path + ": gate '" + spec.name +
+                                   "' inject_mode 'clamped_norm_preserving' requires target_proj or target_cos";
+                            return RAD_E_INVAL;
+                        }
+                    } else if (spec.inject_mode == kCastInjectClampedNormCos && !spec.has_target_cos) {
+                        *why = "control vector " + path + ": gate '" + spec.name +
+                               "' inject_mode 'clamped_norm_cos' requires target_cos";
+                        return RAD_E_INVAL;
+                    }
+                    if (const auto v = g.find("gate_layer"); v != g.end() && !v->is_null()) {
+                        if (!v->is_number_integer()) {
+                            *why = "control vector " + path + ": gate '" + spec.name + "' gate_layer must be an integer";
+                            return RAD_E_INVAL;
+                        }
+                        const int64_t gl = v->get<int64_t>();
+                        if (gl < 1) {
+                            *why = "control vector " + path + ": gate '" + spec.name + "' gate_layer must be >= 1";
+                            return RAD_E_INVAL;
+                        }
+                        spec.has_gate_layer = true;
+                        spec.gate_layer = (int) gl;
+                    }
+                    if (const auto lr = g.find("layer_range"); lr != g.end() && !lr->is_null()) {
+                        if (!lr->is_array() || lr->size() != 2 || !(*lr)[0].is_number_integer() ||
+                            !(*lr)[1].is_number_integer()) {
+                            *why = "control vector " + path + ": gate '" + spec.name + "' layer_range must be [first, last]";
+                            return RAD_E_INVAL;
+                        }
+                        spec.has_layer_range = true;
+                        spec.first = (*lr)[0].get<int>();
+                        spec.last  = (*lr)[1].get<int>();
+                    }
+                    if (const auto pj = g.find("pid"); pj != g.end() && !pj->is_null()) {
+                        if (!pj->is_object()) {
+                            *why = "control vector " + path + ": gate '" + spec.name + "' pid must be an object";
+                            return RAD_E_INVAL;
+                        }
+                        auto read_pidf = [&](const char* k, float dflt, float* dst) -> bool {
+                            const auto it = pj->find(k);
+                            if (it == pj->end() || it->is_null()) { *dst = dflt; return true; }
+                            if (!it->is_number()) {
+                                *why = "control vector " + path + ": gate '" + spec.name + "' pid." + k + " must be a number";
+                                return false;
+                            }
+                            const float fv = (float) it->get<double>();
+                            if (!std::isfinite(fv)) {
+                                *why = "control vector " + path + ": gate '" + spec.name + "' pid." + k + " must be finite";
+                                return false;
+                            }
+                            *dst = fv;
+                            return true;
+                        };
+                        spec.has_pid = true;
+                        if (!read_pidf("kp", 1.0f, &spec.kp) ||
+                            !read_pidf("ki", 0.0f, &spec.ki) ||
+                            !read_pidf("kd", 0.0f, &spec.kd) ||
+                            !read_pidf("gamma", 0.0f, &spec.gamma) ||
+                            !read_pidf("i_max", 0.0f, &spec.i_max) ||
+                            !read_pidf("u_max", 1.0f, &spec.u_max))
+                            return RAD_E_INVAL;
+                    }
+                    out->top_token_gates.push_back(std::move(spec));
                 }
             }
         }
@@ -625,17 +993,55 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             if (!std::isfinite(d_w[i]))
                 return fail("control vector " + path + ": non-finite value in router.w");
 
-        const GgufTensor* t_ood    = f.tensor("router.ood_basis");
-        const GgufTensor* t_gate_w = f.tensor("gate.w");
-        const GgufTensor* t_gate_b = f.tensor("gate.b");
+        const GgufTensor* t_ood        = f.tensor("router.ood_basis");
+        const GgufTensor* t_ood_wh     = f.tensor("router.ood_whiten");
+        const GgufTensor* t_ood_is     = f.tensor("router.ood_inv_std");
+        if (t_ood_wh && t_ood_is)
+            return fail("control vector " + path + ": specify only one of router.ood_whiten or router.ood_inv_std");
+        const GgufTensor* t_ood_whiten = t_ood_wh ? t_ood_wh : t_ood_is;
+        const GgufTensor* t_gate_w     = f.tensor("gate.w");
+        const GgufTensor* t_gate_b     = f.tensor("gate.b");
         const int K_gates = (int) pj.cast_token_gates.size();
+        const int K_top   = pj.has_top_token_gates ? (int) pj.top_token_gates.size() : 0;
         bool has_gate_dirs = false;
+        int64_t tgate_dir_first = -1, tgate_dir_last = -1;
 
         int64_t n_dir = 0, dir_first = -1, dir_last = -1, cast_w = 0;
         for (const GgufTensor& t : f.tensors()) {
             if (t.name == "router.mu" || t.name == "router.w" || t.name == "router.ood_basis" ||
+                t.name == "router.ood_whiten" || t.name == "router.ood_inv_std" ||
                 t.name == "gate.w" || t.name == "gate.b")
                 continue;
+            if (t.name == "tgate.mu" || t.name == "tgate.c") {
+                if (!pj.has_top_token_gates)
+                    return fail("control vector " + path + ": " + t.name + " requires top-level 'token_gates' in JSON");
+                continue;
+            }
+            if (t.name.rfind("tgate.dir.", 0) == 0) {
+                if (!pj.has_top_token_gates)
+                    return fail("control vector " + path + ": " + t.name + " requires top-level 'token_gates' in JSON");
+                const std::string rest = t.name.substr(10);
+                int64_t layer = -1;
+                if (!rest.empty() && rest[0] == 'g') {
+                    const size_t dot = rest.find('.');
+                    if (dot != std::string::npos && dot > 1) {
+                        int64_t gi = -1;
+                        try {
+                            gi = std::stoll(rest.substr(1, dot - 1));
+                            layer = std::stoll(rest.substr(dot + 1));
+                        } catch (...) { gi = -1; layer = -1; }
+                        if (gi < 0 || gi >= K_top)
+                            return fail("control vector " + path + ": " + t.name + " gate index out of range");
+                    }
+                } else {
+                    try { layer = std::stoll(rest); } catch (...) { layer = -1; }
+                }
+                if (layer < 1 || layer >= n_model_layers)
+                    return fail("control vector " + path + ": " + t.name + " outside model layers");
+                if (tgate_dir_first < 0 || layer < tgate_dir_first) tgate_dir_first = layer;
+                if (layer > tgate_dir_last) tgate_dir_last = layer;
+                continue;
+            }
             if (t.name.rfind("target_proj.", 0) == 0) {
                 const std::string num = t.name.substr(12);
                 int64_t layer = -1;
@@ -707,10 +1113,37 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         if (scale == 0.0f || !std::isfinite(scale))
             return fail("control vector " + path + ": invalid CAST scale");
 
-        /* Optional OOD basis validation. */
+        /* Optional OOD basis and whitening validation. */
         int ood_raw_rank = 0;
         int ood_pad_rank = 0;
         float ood_tau = std::isfinite(pj.cast_ood_max_dist) ? std::max(0.0f, pj.cast_ood_max_dist) : 0.0f;
+        std::vector<float> ood_whiten_vec;
+        if (t_ood_whiten) {
+            const bool wh_1d = (t_ood_whiten->n_dims == 1 && t_ood_whiten->ne[0] == router_w);
+            const bool wh_2d = router_full_stream &&
+                               (t_ood_whiten->n_dims == 2 && t_ood_whiten->ne[0] == n_embd &&
+                                t_ood_whiten->ne[1] == hc_max);
+            if (gguf_to_rad_dtype(t_ood_whiten->ggml_type) != RAD_F32 || (!wh_1d && !wh_2d))
+                return fail("control vector " + path + ": " + t_ood_whiten->name +
+                            " must be F32 [" + std::to_string(router_w) + "]" +
+                            (router_full_stream ? " or F32 [n_embd, hc]" : ""));
+            const float* wp = (const float*) f.tensor_data(*t_ood_whiten);
+            if (!wp)
+                return fail("control vector " + path + ": " + t_ood_whiten->name + " outside file");
+            ood_whiten_vec.resize((size_t) router_w);
+            for (int64_t i = 0; i < router_w; ++i) {
+                if (!std::isfinite(wp[i]) || wp[i] <= 0.0f)
+                    return fail("control vector " + path + ": " + t_ood_whiten->name +
+                                " entries must be finite and > 0");
+                ood_whiten_vec[(size_t) i] = wp[i];
+            }
+        }
+        const int ood_whiten_mode = pj.cast_has_ood_whiten_mode
+                                        ? pj.cast_ood_whiten_mode
+                                        : (!ood_whiten_vec.empty() ? 1 : 0);
+        if (ood_whiten_mode > 0 && ood_whiten_vec.empty())
+            return fail("control vector " + path +
+                        ": cast.ood_whiten_mode requires router.ood_whiten / router.ood_inv_std");
         if (t_ood) {
             const auto ood_dt = gguf_to_rad_dtype(t_ood->ggml_type);
             int64_t parsed_ood_rank = 0;
@@ -728,13 +1161,14 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                             std::to_string(kCastMaxOodRank) + "]");
             if (!f.tensor_data(*t_ood))
                 return fail("control vector " + path + ": router.ood_basis outside file");
-            if (ood_tau > 0.0f) {
+            if (ood_tau > 0.0f || ood_whiten_mode > 0) {
                 ood_raw_rank = (int) parsed_ood_rank;
                 ood_pad_rank = cast_ood_code_to_rank(cast_ood_rank_to_code(ood_raw_rank));
             }
         }
+        const bool ood_active = (ood_pad_rank > 0) || (ood_whiten_mode > 0);
 
-        /* Optional token gates validation. */
+        /* Optional token gates validation (either cast.token_gates or top-level token_gates). */
         int E_total = E;
         if (K_gates > 0) {
             if (!t_gate_w)
@@ -757,6 +1191,103 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             }
         }
 
+        int tg_gate_layer = rl;
+        int tg_first_min = first, tg_last_max = last;
+        std::vector<int> tg_g_first, tg_g_last;
+        bool tg_full_stream = false;
+        int64_t tg_probe_w = n_embd;
+        std::vector<float> tg_mu_f32, tg_c_f32;
+        if (K_top > 0) {
+            if (E + K_top > kCastMaxExperts)
+                return fail("control vector " + path + ": n_experts + token_gates exceeds " +
+                            std::to_string(kCastMaxExperts));
+            if (!std::isfinite(pj.tgate_scale) || pj.tgate_scale == 0.0f)
+                return fail("control vector " + path + ": token_gates.scale must be finite and non-zero");
+            const int default_gl = pj.has_tgate_gate_layer ? pj.tgate_gate_layer : rl;
+            if (default_gl < 1 || default_gl >= n_model_layers)
+                return fail("control vector " + path + ": token_gates.gate_layer out of range");
+            tg_gate_layer = -1;
+            const int def_first = pj.tgate_last >= 0 ? pj.tgate_first : (tgate_dir_first >= 0 ? (int) tgate_dir_first : first);
+            const int def_last  = pj.tgate_last >= 0 ? pj.tgate_last  : (tgate_dir_last >= 0  ? (int) tgate_dir_last  : last);
+            tg_g_first.resize((size_t) K_top);
+            tg_g_last.resize((size_t) K_top);
+            for (int g = 0; g < K_top; ++g) {
+                const auto& sp = pj.top_token_gates[(size_t) g];
+                const int gl = sp.has_gate_layer ? sp.gate_layer : default_gl;
+                if (gl < 1 || gl >= n_model_layers)
+                    return fail("control vector " + path + ": gate '" + sp.name + "' gate_layer out of range");
+                if (tg_gate_layer < 0) tg_gate_layer = gl;
+                else if (gl != tg_gate_layer)
+                    return fail("control vector " + path + ": all token_gates must share one gate_layer");
+                const int gf = sp.has_layer_range ? sp.first : def_first;
+                const int glast = sp.has_layer_range ? sp.last : def_last;
+                if (gf < 1 || glast < gf || glast >= n_model_layers)
+                    return fail("control vector " + path + ": gate '" + sp.name + "' invalid layer_range");
+                tg_g_first[(size_t) g] = gf;
+                tg_g_last[(size_t) g]  = glast;
+                if (gf < tg_first_min) tg_first_min = gf;
+                if (glast > tg_last_max) tg_last_max = glast;
+                if (!std::isfinite(sp.tau_lo) || !std::isfinite(sp.tau_hi) ||
+                    !std::isfinite(sp.scale) || !std::isfinite(sp.sign))
+                    return fail("control vector " + path + ": gate '" + sp.name + "' has non-finite parameter");
+                if (sp.tau_hi < sp.tau_lo)
+                    return fail("control vector " + path + ": gate '" + sp.name + "' has tau_hi < tau_lo");
+                if (sp.phase_mask < 0 || sp.phase_mask > 7)
+                    return fail("control vector " + path + ": gate '" + sp.name + "' phase_mask must be in 0..7");
+                if (sp.has_pid && (sp.gamma < 0.0f || sp.gamma > 1.0f || sp.i_max < 0.0f || sp.u_max < 0.0f))
+                    return fail("control vector " + path + ": gate '" + sp.name + "' invalid PID parameters");
+            }
+            const GgufTensor* t_tmu = f.tensor("tgate.mu");
+            const GgufTensor* t_tc  = f.tensor("tgate.c");
+            if (!t_tmu || !t_tc)
+                return fail("control vector " + path + ": token_gates requires 'tgate.mu' and 'tgate.c' tensors");
+            auto match_tg_probe = [&](const GgufTensor* t, bool* is_full) -> bool {
+                if (gguf_to_rad_dtype(t->ggml_type) != RAD_F32) return false;
+                const bool full_c0  = hc_max > 1 && t->n_dims == 2 && t->ne[0] == n_embd && t->ne[1] == hc_max * K_top;
+                const bool full_our = hc_max > 1 && ((t->n_dims == 2 && t->ne[0] == hc_max * n_embd && t->ne[1] == K_top) ||
+                                                     (t->n_dims == 1 && K_top == 1 && t->ne[0] == hc_max * n_embd));
+                const bool avg_2d   = (t->n_dims == 2 && t->ne[0] == n_embd && t->ne[1] == K_top) ||
+                                      (t->n_dims == 1 && K_top == 1 && t->ne[0] == n_embd);
+                if (full_c0 || full_our) { *is_full = true; return true; }
+                if (avg_2d)              { *is_full = false; return true; }
+                return false;
+            };
+            bool mu_full = false, c_full = false;
+            if (!match_tg_probe(t_tmu, &mu_full) || !match_tg_probe(t_tc, &c_full) || mu_full != c_full)
+                return fail("control vector " + path + ": tgate.mu and tgate.c must be F32 [n_embd, hc*K], [hc*n_embd, K], or [n_embd, K]");
+            tg_full_stream = mu_full;
+            tg_probe_w = tg_full_stream ? (hc_max * n_embd) : n_embd;
+            const float* mup = (const float*) f.tensor_data(*t_tmu);
+            const float* cp  = (const float*) f.tensor_data(*t_tc);
+            if (!mup || !cp)
+                return fail("control vector " + path + ": tgate.mu / tgate.c lie outside the file");
+            tg_mu_f32.resize((size_t)(K_top * tg_probe_w));
+            tg_c_f32.resize((size_t)(K_top * tg_probe_w));
+            for (int g = 0; g < K_top; ++g) {
+                double norm2 = 0.0;
+                for (int64_t j = 0; j < tg_probe_w; ++j) {
+                    const float mv = mup[(size_t)(g * tg_probe_w + j)];
+                    const float cv_ = cp[(size_t)(g * tg_probe_w + j)];
+                    if (!std::isfinite(mv))
+                        return fail("control vector " + path + ": non-finite tgate.mu");
+                    if (!std::isfinite(cv_))
+                        return fail("control vector " + path + ": non-finite tgate.c");
+                    tg_mu_f32[(size_t)(g * tg_probe_w + j)] = mv;
+                    tg_c_f32[(size_t)(g * tg_probe_w + j)]  = cv_;
+                    norm2 += (double) cv_ * (double) cv_;
+                }
+                const double norm = std::sqrt(norm2);
+                if (norm <= 1e-12)
+                    return fail("control vector " + path + ": tgate.c gate " + std::to_string(g) + " has zero norm");
+                if (std::fabs(norm - 1.0) > 1e-3) {
+                    const double inv_n = 1.0 / norm;
+                    for (int64_t j = 0; j < tg_probe_w; ++j)
+                        tg_c_f32[(size_t)(g * tg_probe_w + j)] = (float)((double) tg_c_f32[(size_t)(g * tg_probe_w + j)] * inv_n);
+                }
+            }
+            E_total = E + K_top;
+        }
+
         /* Validate per-expert steering geometry metadata. */
         std::vector<int32_t> expert_modes((size_t) E_total, pj.cast_default_inject_mode);
         if (!pj.cast_expert_inject_mode.empty()) {
@@ -766,16 +1297,33 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         }
         if (!pj.cast_target_proj_per_expert.empty() && (int) pj.cast_target_proj_per_expert.size() != E)
             return fail("control vector " + path + ": cast.target_proj array length != n_experts");
+        if (!pj.cast_expert_has_proj.empty() && (int) pj.cast_expert_has_proj.size() != E)
+            return fail("control vector " + path + ": cast.expert_target_proj length != n_experts");
+        if (!pj.cast_expert_has_cos.empty() && (int) pj.cast_expert_has_cos.size() != E)
+            return fail("control vector " + path + ": cast.expert_target_cos length != n_experts");
+        for (int e = 0; e < E; ++e) {
+            const bool has_cos = (size_t) e < pj.cast_expert_has_cos.size() && pj.cast_expert_has_cos[(size_t) e];
+            if (expert_modes[(size_t) e] == kCastInjectClampedNormPreserving && has_cos)
+                expert_modes[(size_t) e] = kCastInjectClampedNormCos;
+            if (expert_modes[(size_t) e] == kCastInjectClampedNormCos && !has_cos)
+                return fail("control vector " + path + ": expert " + std::to_string(e) +
+                            " clamped_norm_cos requires expert_target_cos");
+        }
+        for (int g = 0; g < K_top; ++g)
+            expert_modes[(size_t)(E + g)] = pj.top_token_gates[(size_t) g].inject_mode;
         bool has_steer_geom = false;
-        for (int e = 0; e < E; ++e)
+        for (int e = 0; e < E_total; ++e)
             if (expert_modes[(size_t) e] != kCastInjectAdditive) has_steer_geom = true;
+
+        const int cast_first_eff = (K_top > 0) ? tg_first_min : first;
+        const int cast_last_eff  = (K_top > 0) ? tg_last_max  : last;
 
         out->n_embd = n_embd;
         out->n_layers = n_model_layers;
         out->n_dirs = n_dir;
         out->dir_streams = 1;
-        out->first = first;
-        out->last = last;
+        out->first = cast_first_eff;
+        out->last = cast_last_eff;
         out->user_scale = scale;
         out->mode = CvecMode::Cast;
         out->path = path;
@@ -790,10 +1338,12 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         out->cast_dir_streams = cast_streams;
         out->cast_router_streams = router_streams;
         out->cast_router_full_stream = router_full_stream;
-        out->cast_first = first;
-        out->cast_last = last;
-        out->cast_think_after = pj.cast_think_after;
-        out->cast_think_ramp_start = pj.cast_think_ramp_start >= 0 ? pj.cast_think_ramp_start : pj.cast_think_after;
+        out->cast_first = cast_first_eff;
+        out->cast_last = cast_last_eff;
+        out->cast_think_after = (pj.tgate_think_after >= 0 && pj.cast_think_after == 24)
+                                    ? pj.tgate_think_after
+                                    : pj.cast_think_after;
+        out->cast_think_ramp_start = pj.cast_think_ramp_start >= 0 ? pj.cast_think_ramp_start : out->cast_think_after;
         out->cast_think_ramp_end   = pj.cast_think_ramp_end >= 0 ? pj.cast_think_ramp_end : out->cast_think_ramp_start;
         if (out->cast_think_ramp_end < out->cast_think_ramp_start)
             out->cast_think_ramp_end = out->cast_think_ramp_start;
@@ -814,27 +1364,40 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         out->cast_expert_inject_mode = expert_modes;
         out->cast_ood_rank = ood_pad_rank;
         out->cast_ood_raw_rank = ood_raw_rank;
-        out->cast_ood_max_dist = ood_pad_rank > 0 ? ood_tau : 0.0f;
+        out->cast_ood_max_dist = ood_active ? ood_tau : 0.0f;
+        out->cast_ood_whiten_mode = ood_whiten_mode;
         out->cast_post_tool_token = pj.cast_post_tool_token;
+        out->cast_gate_layer = (K_top > 0) ? tg_gate_layer : rl;
+        out->cast_gate_full_stream = (K_top > 0) ? tg_full_stream : false;
+        out->cast_gate_per_gate_mu = (K_top > 0);
 
         /* Router table: [mu (router_w), W[0..R-1] (R * router_w), bias[0..R-1] (R), compat_bits[0..R-1] (R)]
-         * plus optional [tau_ood (1), U_ood (ood_pad_rank * router_w)] when OOD abstention is active. */
+         * plus optional [tau_ood (1), U_ood (ood_pad_rank * router_w), inv_std (ood_whiten_mode > 0 ? router_w : 0)]. */
         const size_t base_rtbl = (size_t)((1 + R) * router_w + 2 * R);
-        const size_t full_rtbl = base_rtbl + (ood_pad_rank > 0 ? (size_t)(1 + ood_pad_rank * router_w) : 0u);
+        const size_t ood_extra = ood_active
+            ? (size_t)(1 + ood_pad_rank * router_w + (ood_whiten_mode > 0 ? router_w : 0))
+            : 0u;
+        const size_t full_rtbl = base_rtbl + ood_extra;
         out->cast_router_data.assign(full_rtbl, 0.0f);
         std::memcpy(out->cast_router_data.data(), d_mu, (size_t)router_w * sizeof(float));
         std::memcpy(out->cast_router_data.data() + router_w, d_w, (size_t)(R * router_w) * sizeof(float));
         std::memcpy(out->cast_router_data.data() + (1 + R) * router_w,
                     pj.cast_router_bias.data(), (size_t)R * sizeof(float));
-        if (ood_pad_rank > 0 && t_ood) {
+        if (ood_active) {
             out->cast_router_data[base_rtbl] = ood_tau;
-            float* u_dst = out->cast_router_data.data() + base_rtbl + 1;
-            const int64_t n_copy = (int64_t) ood_raw_rank * router_w;
-            if (gguf_to_rad_dtype(t_ood->ggml_type) == RAD_F32) {
-                std::memcpy(u_dst, f.tensor_data(*t_ood), (size_t) n_copy * sizeof(float));
-            } else {
-                const uint16_t* src16 = (const uint16_t*) f.tensor_data(*t_ood);
-                for (int64_t i = 0; i < n_copy; ++i) u_dst[i] = f16_bits_to_f32(src16[i]);
+            if (ood_pad_rank > 0 && t_ood) {
+                float* u_dst = out->cast_router_data.data() + base_rtbl + 1;
+                const int64_t n_copy = (int64_t) ood_raw_rank * router_w;
+                if (gguf_to_rad_dtype(t_ood->ggml_type) == RAD_F32) {
+                    std::memcpy(u_dst, f.tensor_data(*t_ood), (size_t) n_copy * sizeof(float));
+                } else {
+                    const uint16_t* src16 = (const uint16_t*) f.tensor_data(*t_ood);
+                    for (int64_t i = 0; i < n_copy; ++i) u_dst[i] = f16_bits_to_f32(src16[i]);
+                }
+            }
+            if (ood_whiten_mode > 0 && !ood_whiten_vec.empty()) {
+                float* w_dst = out->cast_router_data.data() + base_rtbl + 1 + (size_t) ood_pad_rank * (size_t) router_w;
+                std::memcpy(w_dst, ood_whiten_vec.data(), (size_t) router_w * sizeof(float));
             }
         }
 
@@ -865,8 +1428,77 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             out->scales[(size_t)l] = 1.0f;
             out->norms[(size_t)l] = 1.0f;
         }
+        /* Load top-level token_gates directions (tgate.dir.<l> / tgate.dir.g<g>.<l>) into virtual experts E..E+K_top-1. */
+        if (K_top > 0) {
+            for (int64_t l = cast_first_eff; l <= cast_last_eff; ++l) {
+                const GgufTensor* td = f.tensor("tgate.dir." + std::to_string(l));
+                const float* combined_src = nullptr;
+                int64_t combined_w = 0;
+                if (td) {
+                    const bool td_bcast  = (td->ne[0] == n_embd) &&
+                                           ((td->n_dims == 2 && td->ne[1] == K_top) || (td->n_dims == 1 && K_top == 1));
+                    const bool td_ps_our = (hc_max > 1 && td->ne[0] == hc_max * n_embd) &&
+                                           ((td->n_dims == 2 && td->ne[1] == K_top) || (td->n_dims == 1 && K_top == 1));
+                    const bool td_ps_c0  = (hc_max > 1 && td->n_dims == 2 && td->ne[0] == n_embd &&
+                                            td->ne[1] == hc_max * K_top);
+                    if (gguf_to_rad_dtype(td->ggml_type) != RAD_F32 || (!td_bcast && !td_ps_our && !td_ps_c0))
+                        return fail("control vector " + path + ": " + td->name + " invalid shape/dtype");
+                    combined_w = td_bcast ? n_embd : (hc_max * n_embd);
+                    combined_src = (const float*) f.tensor_data(*td);
+                    if (!combined_src)
+                        return fail("control vector " + path + ": " + td->name + " outside file");
+                }
+                for (int g = 0; g < K_top; ++g) {
+                    if (l < tg_g_first[(size_t) g] || l > tg_g_last[(size_t) g]) continue;
+                    const GgufTensor* pg = f.tensor("tgate.dir.g" + std::to_string(g) + "." + std::to_string(l));
+                    const float* src = nullptr;
+                    int64_t src_w = 0;
+                    std::string tname;
+                    if (pg) {
+                        const bool pg_bcast  = (pg->n_dims == 1 && pg->ne[0] == n_embd);
+                        const bool pg_ps_our = (hc_max > 1 && pg->n_dims == 1 && pg->ne[0] == hc_max * n_embd);
+                        const bool pg_ps_c0  = (hc_max > 1 && pg->n_dims == 2 && pg->ne[0] == n_embd && pg->ne[1] == hc_max);
+                        if (gguf_to_rad_dtype(pg->ggml_type) != RAD_F32 || (!pg_bcast && !pg_ps_our && !pg_ps_c0))
+                            return fail("control vector " + path + ": " + pg->name + " invalid shape/dtype");
+                        src_w = pg_bcast ? n_embd : (hc_max * n_embd);
+                        src = (const float*) f.tensor_data(*pg);
+                        tname = pg->name;
+                        if (!src)
+                            return fail("control vector " + path + ": " + tname + " outside file");
+                    } else if (combined_src) {
+                        src = combined_src + (size_t)(g * combined_w);
+                        src_w = combined_w;
+                        tname = td->name;
+                    } else {
+                        return fail("control vector " + path + ": token_gates layer_range includes layer " +
+                                    std::to_string(l) + ", which has no tgate.dir." + std::to_string(l));
+                    }
+                    if (src_w != cast_w && !(src_w == n_embd && cast_streams > 1))
+                        return fail("control vector " + path + ": " + tname + " width mismatch");
+                    const float dir_scale = pj.tgate_scale * (pj.top_token_gates[(size_t) g].scale < 0.0f ? -1.0f : 1.0f);
+                    float* dst = out->cast_dir_data.data() + (size_t)((l * E_total + (E + g)) * cast_w);
+                    if (src_w == cast_w) {
+                        for (int64_t i = 0; i < cast_w; ++i) {
+                            if (!std::isfinite(src[i]))
+                                return fail("control vector " + path + ": " + tname + " has a non-finite element");
+                            dst[i] = src[i] * dir_scale;
+                        }
+                    } else {
+                        for (int64_t s = 0; s < cast_streams; ++s) {
+                            for (int64_t i = 0; i < n_embd; ++i) {
+                                if (!std::isfinite(src[i]))
+                                    return fail("control vector " + path + ": " + tname + " has a non-finite element");
+                                dst[s * n_embd + i] = src[i] * dir_scale;
+                            }
+                        }
+                    }
+                    out->scales[(size_t) l] = 1.0f;
+                    out->norms[(size_t) l]  = 1.0f;
+                }
+            }
+        }
 
-        /* Per-layer x per-stream target_proj + extended rmap packing when steering geometry is active. */
+        /* Per-layer x per-stream target_proj/target_cos + extended rmap packing when steering geometry is active. */
         if (has_steer_geom) {
             out->cast_target_proj.assign((size_t)(n_model_layers * E_total * cast_streams), 0.0f);
             for (int64_t l = 0; l < n_model_layers; ++l) {
@@ -874,8 +1506,36 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                     float tv = pj.cast_target_proj_scalar_set ? pj.cast_target_proj_scalar : 0.0f;
                     if (!pj.cast_target_proj_per_expert.empty())
                         tv = pj.cast_target_proj_per_expert[(size_t) e];
+                    const bool has_et = ((size_t) e < pj.cast_expert_has_proj.size() && pj.cast_expert_has_proj[(size_t) e]) ||
+                                        ((size_t) e < pj.cast_expert_has_cos.size() && pj.cast_expert_has_cos[(size_t) e]);
+                    if (has_et && l >= first && l <= last) {
+                        bool ok = true;
+                        std::string twhy;
+                        tv = resolve_layer_target(pj.cast_expert_targets[(size_t) e], l,
+                                                  first, last, n_model_layers,
+                                                  "control vector " + path + ": expert " + std::to_string(e) + " target",
+                                                  &twhy, &ok);
+                        if (!ok) return fail(twhy);
+                    }
                     for (int64_t s = 0; s < cast_streams; ++s)
                         out->cast_target_proj[(size_t)((l * E_total + e) * cast_streams + s)] = tv;
+                }
+                for (int g = 0; g < K_top; ++g) {
+                    const auto& sp = pj.top_token_gates[(size_t) g];
+                    const int sm = sp.inject_mode;
+                    if ((sm == kCastInjectClampedNormPreserving || sm == kCastInjectClampedNormCos) &&
+                        l >= tg_g_first[(size_t) g] && l <= tg_g_last[(size_t) g]) {
+                        bool ok = true;
+                        std::string twhy;
+                        const float tv = resolve_layer_target(sp.target_vals, l,
+                                                              tg_g_first[(size_t) g], tg_g_last[(size_t) g],
+                                                              n_model_layers,
+                                                              "control vector " + path + ": gate '" + sp.name + "' target",
+                                                              &twhy, &ok);
+                        if (!ok) return fail(twhy);
+                        for (int64_t s = 0; s < cast_streams; ++s)
+                            out->cast_target_proj[(size_t)((l * E_total + (E + g)) * cast_streams + s)] = tv;
+                    }
                 }
                 if (const GgufTensor* tp = f.tensor("target_proj." + std::to_string(l))) {
                     const float* tsrc = (const float*) f.tensor_data(*tp);
@@ -902,7 +1562,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             for (float tv : out->cast_target_proj) out->cast_rmap.push_back(f32_to_i32_bits(tv));
         }
 
-        /* Pack commit-only Leaky-PID token gates if configured. */
+        /* Pack commit-only Leaky-PID or top-level soft-ramp token gates if configured. */
         if (K_gates > 0) {
             out->cast_gates.reserve((size_t) K_gates);
             const float* gb = t_gate_b ? (const float*) f.tensor_data(*t_gate_b) : nullptr;
@@ -950,6 +1610,43 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             cast_pack_gate_table(out->cast_gates, rl, n_embd,
                                  router_full_stream ? gate_mu.data() : d_mu, gw_f32.data(),
                                  kCastMaxTokenGates, &out->cast_gate_tbl);
+        } else if (K_top > 0) {
+            out->cast_gates.reserve((size_t) K_top);
+            for (int g = 0; g < K_top; ++g) {
+                const auto& sp = pj.top_token_gates[(size_t) g];
+                CastTokenGateConfig cfg{};
+                cfg.soft_ramp   = true;
+                cfg.threshold   = sp.tau_lo;
+                cfg.tau_hi      = sp.tau_hi;
+                cfg.sign        = sp.sign;
+                cfg.scale       = std::fabs(sp.scale);
+                cfg.bias        = 0.0f;
+                /* Map Code-000 phase_mask (bits 0..2 = think_early/think_late/output) -> internal bits 2..4. */
+                cfg.phase_mask  = ((uint32_t)(sp.phase_mask & 0x7)) << 2;
+                cfg.expert_idx  = E + g;
+                cfg.inject_mode = sp.inject_mode;
+                cfg.target_proj = (!sp.target_vals.empty()) ? sp.target_vals[0] : 0.0f;
+                if (sp.has_pid) {
+                    cfg.kp    = sp.kp;
+                    cfg.ki    = sp.ki;
+                    cfg.kd    = sp.kd;
+                    cfg.gamma = sp.gamma;
+                    cfg.i_max = sp.i_max;
+                    cfg.u_max = sp.u_max;
+                } else {
+                    cfg.kp    = 1.0f;
+                    cfg.ki    = 0.0f;
+                    cfg.kd    = 0.0f;
+                    cfg.gamma = 0.0f;
+                    cfg.i_max = 0.0f;
+                    cfg.u_max = 1.0f;
+                }
+                out->cast_gates.push_back(cfg);
+            }
+            cast_pack_gate_table(out->cast_gates, tg_gate_layer, n_embd,
+                                 tg_mu_f32.data(), tg_c_f32.data(),
+                                 kCastMaxTokenGates, &out->cast_gate_tbl,
+                                 tg_full_stream, /*per_gate_mu=*/true, hc_max);
         }
 
         /* Precompute pairwise top-2 compatibility bitmask (0..65535 exact in fp32) once at load. */
@@ -1040,10 +1737,16 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             const uint8_t sg = 1;
             ch = fnv(&sg, sizeof(sg), ch);
         }
-        if (out->has_cast_ood())
+        if (out->has_cast_ood()) {
             ch = fnv(&out->cast_ood_rank, sizeof(out->cast_ood_rank), ch);
-        if (out->has_cast_gates())
+            if (out->cast_ood_whiten_mode > 0)
+                ch = fnv(&out->cast_ood_whiten_mode, sizeof(out->cast_ood_whiten_mode), ch);
+        }
+        if (out->has_cast_gates()) {
             ch = fnv(out->cast_gate_tbl.data(), out->cast_gate_tbl.size() * sizeof(float), ch);
+            if (out->cast_gate_layer >= 1 && out->cast_gate_layer != out->cast_router_layer)
+                ch = fnv(&out->cast_gate_layer, sizeof(out->cast_gate_layer), ch);
+        }
         if (out->cast_post_tool_token >= 0)
             ch = fnv(&out->cast_post_tool_token, sizeof(out->cast_post_tool_token), ch);
         if (out->cast_prefill_suffix_k > 0)
@@ -1510,10 +2213,17 @@ RadControlVector control_vector_view(const ControlVector& cv, const float* dir_d
         if (cv.has_cast_gates())     v.cast_flags |= (1u << 28);
         if (cv.has_cast_ood())       v.cast_flags |= (cast_ood_rank_to_code(cv.cast_ood_rank) << 29);
     }
-    if (cv.cond_n_slots > 0 || cv.cast_router_full_stream) {
+    const bool pack_gate_layer =
+        cv.has_cast_gates() && cv.cast_gate_layer >= 1 && cv.cast_gate_layer != cv.cast_router_layer;
+    if (cv.cond_n_slots > 0 || cv.cast_router_full_stream || cv.cast_ood_whiten_mode > 0 ||
+        cv.cast_gate_full_stream || cv.cast_gate_per_gate_mu || pack_gate_layer) {
         const uint64_t lo = (uint64_t) v.cast_max_slots & 0xFFFFFFFFull;
         uint64_t hi = (uint64_t) (uint32_t) (cv.cond_n_slots & 0xFFFF);
-        if (cv.cast_router_full_stream) hi |= (1ull << 16); /* bit 48 of cast_max_slots */
+        if (cv.cast_router_full_stream) hi |= (1ull << 16);                                     /* bit 48 */
+        hi |= ((uint64_t)(cv.cast_ood_whiten_mode & 3) << 17);                                  /* bits 49..50 */
+        if (cv.cast_gate_full_stream)   hi |= (1ull << 19);                                     /* bit 51 */
+        if (cv.cast_gate_per_gate_mu)   hi |= (1ull << 20);                                     /* bit 52 */
+        if (pack_gate_layer)            hi |= ((uint64_t)(cv.cast_gate_layer & 0x3FF) << 21);   /* bits 53..62 */
         v.cast_max_slots = (int64_t) ((hi << 32) | lo);
     }
     return v;
@@ -1597,12 +2307,17 @@ bool control_vector_upload_cast(const ControlVector& cv, int rank, CastDevice* o
 void cast_pack_gate_table(const std::vector<CastTokenGateConfig>& gates,
                           int gate_layer, int64_t n_embd,
                           const float* mu, const float* w,
-                          int stride, std::vector<float>* out) {
+                          int stride, std::vector<float>* out,
+                          bool full_stream, bool per_gate_mu, int64_t hc) {
     if (!out || n_embd <= 0 || stride <= 0) return;
     const int K = std::min<int>((int) gates.size(), std::min(stride, kCastMaxTokenGates));
-    out->assign((size_t)(kCastGateTblHeaderElems + (1 + stride) * n_embd), 0.0f);
+    const bool fs = full_stream && hc > 1;
+    const int64_t gw = fs ? (hc * n_embd) : n_embd;
+    const int64_t mu_vecs = per_gate_mu ? stride : 1;
+    out->assign((size_t)(kCastGateTblHeaderElems + (mu_vecs + stride) * gw), 0.0f);
     (*out)[0] = (float) K;
     (*out)[1] = (float) gate_layer;
+    (*out)[2] = (float)((per_gate_mu ? 1 : 0) | (fs ? 2 : 0));
     for (int k = 0; k < kCastMaxTokenGates; ++k) {
         float* cfg = out->data() + 16 + k * 16;
         if (k < K) {
@@ -1619,15 +2334,22 @@ void cast_pack_gate_table(const std::vector<CastTokenGateConfig>& gates,
             cfg[9]  = (float) g.expert_idx;
             cfg[10] = (float) g.inject_mode;
             cfg[11] = g.target_proj;
+            cfg[12] = g.soft_ramp ? 1.0f : 0.0f;
+            cfg[13] = g.tau_hi;
+            cfg[14] = g.sign;
+            cfg[15] = g.scale;
         } else {
             cfg[8]  = 0.0f;   /* phase_mask = 0 => never eligible */
             cfg[9]  = -1.0f;  /* expert_idx = -1 */
         }
     }
-    if (mu) std::memcpy(out->data() + kCastGateTblHeaderElems, mu, (size_t) n_embd * sizeof(float));
+    if (mu) {
+        const size_t mu_elems = (size_t)((per_gate_mu ? K : 1) * gw);
+        std::memcpy(out->data() + kCastGateTblHeaderElems, mu, mu_elems * sizeof(float));
+    }
     if (w && K > 0)
-        std::memcpy(out->data() + kCastGateTblHeaderElems + n_embd, w,
-                    (size_t)(K * n_embd) * sizeof(float));
+        std::memcpy(out->data() + kCastGateTblHeaderElems + mu_vecs * gw, w,
+                    (size_t)(K * gw) * sizeof(float));
 }
 
 int cast_pid_commit_rows(const std::vector<CastTokenGateConfig>& gates,
@@ -1645,6 +2367,34 @@ int cast_pid_commit_rows(const std::vector<CastTokenGateConfig>& gates,
             if (!std::isfinite(sc)) continue; /* phase-ineligible row => no state advance */
             const CastTokenGateConfig& g = gates[(size_t) k];
             float* st = pid_state + (size_t)((card * stride + k) * 2);
+            if (g.soft_ramp) {
+                float e_t = 0.0f;
+                if (g.tau_hi > g.threshold) {
+                    const float t = (sc - g.threshold) / (g.tau_hi - g.threshold);
+                    e_t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+                } else {
+                    e_t = (sc >= g.threshold) ? 1.0f : 0.0f;
+                }
+                const bool pid_on = (g.ki != 0.0f || g.kd != 0.0f || g.gamma != 0.0f);
+                if (!pid_on) {
+                    if (pid_last_u) pid_last_u[(size_t)(card * stride + k)] = e_t * g.scale;
+                    st[0] = 0.0f;
+                    st[1] = e_t;
+                } else {
+                    const float u_raw = g.kp * e_t + g.ki * st[0] + g.kd * (e_t - st[1]);
+                    float I_next = g.gamma * st[0] + e_t;
+                    if (I_next < 0.0f) I_next = 0.0f;
+                    if (I_next > g.i_max) I_next = g.i_max;
+                    if (pid_last_u) {
+                        float u_c = u_raw < 0.0f ? 0.0f : (u_raw > g.u_max ? g.u_max : u_raw);
+                        pid_last_u[(size_t)(card * stride + k)] = u_c * g.scale;
+                    }
+                    st[0] = I_next;
+                    st[1] = e_t;
+                }
+                ++updated;
+                continue;
+            }
             const float e = sc - g.threshold;
             float I_next = g.gamma * st[0] + e;
             if (I_next < 0.0f) I_next = 0.0f;

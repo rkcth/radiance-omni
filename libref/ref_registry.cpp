@@ -141,7 +141,7 @@ static const RadOperandSpec oHcProject[] = { INOUT("h"), OPD("v"), OPD("on"),
 static const RadParamSpec pHcCastRoute[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("max_slots"),
     P_F64("min_margin"), P_F64O("soft_margin"), P_F64O("top2_min_score"),
-    P_INTO("ood_rank"), P_INTO("router_full_stream"), P_STR("dtype")
+    P_INTO("ood_rank"), P_INTO("ood_whiten_mode"), P_INTO("router_full_stream"), P_STR("dtype")
 };
 static const RadOperandSpec oHcCastRoute[] = {
     OPD("h"), OPD("rtbl"), OPD("on"), INOUT("seq_route"), INOUT_O("tok_route"), INOUT_O("ood_dist")

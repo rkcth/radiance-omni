@@ -1891,4 +1891,204 @@ TEST(code000_cast_dual_layout_full_stream_router_and_noncast_per_stream) {
     CHECK(lmr.err.find("multi-rank") != std::string::npos);
 }
 
+TEST(cast_v3_clamped_cos_soft_ramp_tgate_and_ood_whiten) {
+    const int64_t D = 8, HC = 4, HD = HC * D, L = 6;
+    const int R = 3, E = 2;
+
+    /* Synthetic Code-000 style full-stream CAST v3 bundle with:
+     * - expert_target_cos (expert 0: per-layer [2..4] array, expert 1: null/additive),
+     * - ood_whiten_mode = "diag_inv_std" + router.ood_whiten [D, HC] + router.ood_basis [D, HC*2],
+     * - top-level "token_gates" with gate_layer=1 (!= router_layer=2), 2 gates:
+     *     gate 0: stateless soft-ramp tau_lo=0.2..tau_hi=0.8, clamped_norm_cos target_cos=[0.15, 0.25, 0.35],
+     *     gate 1: soft-ramp + PID, phase_mask=5 (bits 0 & 2 -> internal bits 2 & 4), per-gate tgate.dir.g1.<l>. */
+    const char* kFullJson = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [2, 4],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_map": [[0, 0, 1], [1, 1, 0], [-1, -1, -1]],
+            "expert_inject_mode": ["clamped_norm_preserving", "additive"],
+            "expert_target_cos": [[0.10, 0.20, 0.30], null],
+            "ood_max_dist": 0.55,
+            "ood_whiten_mode": "diag_inv_std"
+        },
+        "token_gates": {
+            "gate_layer": 1,
+            "layer_range": [2, 4],
+            "scale": 0.5,
+            "gates": [
+                {
+                    "name": "loop_brake",
+                    "tau_lo": 0.2,
+                    "tau_hi": 0.8,
+                    "scale": 1.5,
+                    "sign": 1.0,
+                    "phase_mask": 3,
+                    "inject_mode": "clamped_norm_preserving",
+                    "target_cos": [0.15, 0.25, 0.35]
+                },
+                {
+                    "name": "concise_pid",
+                    "tau_lo": 0.1,
+                    "tau_hi": 0.5,
+                    "scale": 0.8,
+                    "sign": -1.0,
+                    "phase_mask": 5,
+                    "layer_range": [3, 5],
+                    "pid": {"kp": 0.6, "ki": 0.2, "kd": 0.1, "gamma": 0.9, "i_max": 3.0}
+                }
+            ]
+        }
+    })";
+
+    std::vector<float> mu_full((size_t) HD, 0.1f);
+    std::vector<float> w_full((size_t) (R * HD), 0.05f);
+    std::vector<float> ood_u((size_t) (2 * HD), 0.1f);
+    std::vector<float> ood_wh((size_t) HD, 2.0f);
+    std::vector<float> dir_vals((size_t) (E * HD), 0.25f);
+    std::vector<float> tg_mu((size_t) (2 * HD), 0.02f);
+    std::vector<float> tg_c((size_t) (2 * HD), 0.0f);
+    /* Deliberately non-unit tgate.c so loader exercises auto-normalization! */
+    tg_c[0] = 3.0f;
+    tg_c[1] = 4.0f;
+    tg_c[(size_t) HD + 2] = 5.0f;
+    std::vector<float> tg_dir_comb((size_t) (2 * HD), 0.4f);
+    std::vector<float> tg_dir_g1_l5((size_t) HD, 0.75f);
+
+    GgufWriter w;
+    w.strs.push_back({ "general.architecture", "controlvector" });
+    w.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    w.ints.push_back({ "controlvector.per_stream", 1 });
+    w.tensors.push_back({ "router.mu", mu_full, HC });
+    w.tensors.push_back({ "router.w", w_full, HC * R });
+    w.tensors.push_back({ "router.ood_basis", ood_u, HC * 2 });
+    w.tensors.push_back({ "router.ood_whiten", ood_wh, HC });
+    w.tensors.push_back({ "tgate.mu", tg_mu, HC * 2 });
+    w.tensors.push_back({ "tgate.c", tg_c, HC * 2 });
+    for (int l = 2; l <= 4; ++l) {
+        w.tensors.push_back({ "direction." + std::to_string(l), dir_vals, HC * E });
+        w.tensors.push_back({ "tgate.dir." + std::to_string(l), tg_dir_comb, HC * 2 });
+    }
+    /* Layer 5 has only per-gate override tgate.dir.g1.5 (extends cast_last to 5!). */
+    w.tensors.push_back({ "tgate.dir.g1.5", tg_dir_g1_l5, HC });
+
+    const Loaded r = load(w, D, L, "cast-v3-c000-full.gguf", kFullJson, HC);
+    REQUIRE_OK(r.rc);
+    CHECK(r.cv.has_cast());
+    CHECK(r.cv.has_cast_ood());
+    CHECK(r.cv.has_cast_gates());
+    CHECK(r.cv.cast_has_steer_geom);
+    CHECK_EQ(r.cv.cast_n_experts, E + 2);
+    CHECK_EQ(r.cv.cast_first, 2);
+    CHECK_EQ(r.cv.cast_last, 5);
+    CHECK_EQ(r.cv.cast_router_layer, 2);
+    CHECK_EQ(r.cv.cast_gate_layer, 1);
+    CHECK(r.cv.cast_gate_full_stream);
+    CHECK(r.cv.cast_gate_per_gate_mu);
+    CHECK_EQ(r.cv.cast_ood_whiten_mode, 1);
+    CHECK_EQ(r.cv.cast_ood_rank, 4);
+    /* Router table: base + tau_ood(1) + U_ood(4*HD) + inv_std(HD). */
+    CHECK_EQ(r.cv.cast_router_data.size(), (size_t) ((1 + R) * HD + 2 * R + 1 + 4 * HD + HD));
+    /* Expert 0 promoted to kCastInjectClampedNormCos (3), gate 0 virtual expert (2) is also 3. */
+    CHECK_EQ(r.cv.cast_expert_inject_mode[0], rad::kCastInjectClampedNormCos);
+    CHECK_EQ(r.cv.cast_expert_inject_mode[1], rad::kCastInjectAdditive);
+    CHECK_EQ(r.cv.cast_expert_inject_mode[2], rad::kCastInjectClampedNormCos);
+    CHECK_EQ(r.cv.cast_expert_inject_mode[3], rad::kCastInjectAdditive);
+    /* Verify per-layer target_cos values for expert 0 and gate 0 virtual expert 2. */
+    const int E_tot = E + 2;
+    CHECK_NEAR(r.cv.cast_target_proj[(size_t) ((2 * E_tot + 0) * HC + 0)], 0.10f, 1e-6);
+    CHECK_NEAR(r.cv.cast_target_proj[(size_t) ((3 * E_tot + 0) * HC + 3)], 0.20f, 1e-6);
+    CHECK_NEAR(r.cv.cast_target_proj[(size_t) ((4 * E_tot + 0) * HC + 1)], 0.30f, 1e-6);
+    CHECK_NEAR(r.cv.cast_target_proj[(size_t) ((2 * E_tot + 2) * HC + 0)], 0.15f, 1e-6);
+    CHECK_NEAR(r.cv.cast_target_proj[(size_t) ((4 * E_tot + 2) * HC + 2)], 0.35f, 1e-6);
+    /* Verify tgate.dir pre-scaled by 0.5 and layer 5 only populated for virtual expert 3 (gate 1). */
+    CHECK_NEAR(r.cv.cast_dir_data[(size_t) ((2 * E_tot + 2) * HD + 0)], 0.20f, 1e-6);
+    CHECK_NEAR(r.cv.cast_dir_data[(size_t) ((5 * E_tot + 2) * HD + 0)], 0.0f,  1e-6);
+    CHECK_NEAR(r.cv.cast_dir_data[(size_t) ((5 * E_tot + 3) * HD + 0)], 0.375f, 1e-6);
+    /* Verify phase_mask mapping (3 -> 0x0C, 5 -> 0x14) and auto-normalized tgate.c in gate_tbl. */
+    CHECK_EQ(r.cv.cast_gates.size(), (size_t) 2);
+    CHECK(r.cv.cast_gates[0].soft_ramp);
+    CHECK_EQ(r.cv.cast_gates[0].phase_mask, (uint32_t) (3u << 2));
+    CHECK_EQ(r.cv.cast_gates[1].phase_mask, (uint32_t) (5u << 2));
+    CHECK_EQ(r.cv.cast_gate_tbl.size(),
+             (size_t) (rad::kCastGateTblHeaderElems + 2 * rad::kCastMaxTokenGates * HD));
+    CHECK_EQ((int) r.cv.cast_gate_tbl[2], 3); /* per_gate_mu(1) | gate_full_stream(2) */
+    const size_t w_off = (size_t) (rad::kCastGateTblHeaderElems + rad::kCastMaxTokenGates * HD);
+    CHECK_NEAR(r.cv.cast_gate_tbl[w_off + 0], 0.6f, 1e-5); /* 3/5 */
+    CHECK_NEAR(r.cv.cast_gate_tbl[w_off + 1], 0.8f, 1e-5); /* 4/5 */
+    CHECK_NEAR(r.cv.cast_gate_tbl[w_off + (size_t) HD + 2], 1.0f, 1e-5); /* 5/5 */
+
+    /* Verify zero-ABI control_vector_view bit packing (bits 48..62 all distinct & non-colliding). */
+    rad::ControlVector cv_v = r.cv;
+    cv_v.cond_n_slots = 12;
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
+    int32_t rm0 = 0, sr0 = 0;
+    rad::CastDevice fd{};
+    fd.base = &d1; fd.dir = &d1; fd.router = &d2; fd.rmap = &rm0; fd.seq_route = &sr0;
+    const RadControlVector view = rad::control_vector_view(cv_v, &d0, &fd);
+    const uint64_t ms = (uint64_t) view.cast_max_slots;
+    CHECK_EQ((int64_t) (ms & 0xFFFFFFFFull), (int64_t) (rad::kCastMaxSeqSlots + rad::kCastPerTokCap));
+    CHECK_EQ((int64_t) ((ms >> 32) & 0xFFFFull), (int64_t) 12);
+    CHECK(((ms >> 48) & 1ull) == 1ull);  /* router_full_stream */
+    CHECK_EQ((int) ((ms >> 49) & 3ull), 1); /* ood_whiten_mode = diag_inv_std */
+    CHECK(((ms >> 51) & 1ull) == 1ull);  /* gate_full_stream */
+    CHECK(((ms >> 52) & 1ull) == 1ull);  /* gate_per_gate_mu */
+    CHECK_EQ((int) ((ms >> 53) & 0x3FFull), 1); /* gate_layer = 1 */
+
+    /* Verify cast_pid_commit_rows for soft-ramp (gate 0 stateless, gate 1 PID). */
+    std::vector<float> state((size_t) (4 * rad::kCastMaxTokenGates * 2), 0.0f);
+    std::vector<float> last_u((size_t) (4 * rad::kCastMaxTokenGates), 0.0f);
+    std::vector<float> scores = {
+        0.5f, 0.3f, 0.0f, 0.0f, /* row 0: g0 e=0.5 -> u=0.75; g1 e=0.5, I_prev=0, e_prev=0 -> u_raw=0.6*0.5+0.1*0.5=0.35 -> u=0.28, I=0.5 */
+        0.8f, 0.5f, 0.0f, 0.0f, /* row 1: g0 e=1.0 -> u=1.50; g1 e=1.0, I_prev=0.5, e_prev=0.5 -> u_raw=0.6+0.1+0.05=0.75 -> u=0.60, I=1.45 */
+    };
+    const int n_upd = rad::cast_pid_commit_rows(r.cv.cast_gates, rad::kCastMaxTokenGates,
+                                                1, 4, scores.data(), 2, state.data(), last_u.data());
+    CHECK_EQ(n_upd, 4);
+    CHECK_NEAR(last_u[(size_t) (1 * rad::kCastMaxTokenGates + 0)], 1.50f, 1e-5);
+    CHECK_NEAR(last_u[(size_t) (1 * rad::kCastMaxTokenGates + 1)], 0.60f, 1e-5);
+    CHECK_NEAR(state[(size_t) ((1 * rad::kCastMaxTokenGates + 1) * 2 + 0)], 1.45f, 1e-5);
+
+    /* Validation checks:
+     * 1) Both expert_target_proj and expert_target_cos on same expert rejected. */
+    const char* kBothTgtJson = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [2, 4],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_map": [[0, 0, 1], [1, 1, 0], [-1, -1, -1]],
+            "expert_inject_mode": ["clamped_norm_preserving", "additive"],
+            "expert_target_proj": [1.0, null],
+            "expert_target_cos": [0.2, null]
+        }
+    })";
+    CHECK_EQ(load(w, D, L, "cast-both-tgt.gguf", kBothTgtJson, HC).rc, (int) RAD_E_INVAL);
+
+    /* 2) ood_whiten_mode = "diag_mahalanobis" without ood_basis works with router.ood_inv_std alias. */
+    const char* kMahalJson = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [2, 4],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_map": [[0, 0, 1], [1, 1, 0], [-1, -1, -1]],
+            "ood_max_dist": 4.5,
+            "ood_whiten_mode": "diag_mahalanobis"
+        }
+    })";
+    GgufWriter wm;
+    wm.strs.push_back({ "general.architecture", "controlvector" });
+    wm.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    wm.tensors.push_back({ "router.mu", mu_full, HC });
+    wm.tensors.push_back({ "router.w", w_full, HC * R });
+    wm.tensors.push_back({ "router.ood_inv_std", ood_wh, HC });
+    for (int l = 2; l <= 4; ++l)
+        wm.tensors.push_back({ "direction." + std::to_string(l), dir_vals, HC * E });
+    const Loaded rm = load(wm, D, L, "cast-mahal.gguf", kMahalJson, HC);
+    REQUIRE_OK(rm.rc);
+    CHECK(rm.cv.has_cast_ood());
+    CHECK_EQ(rm.cv.cast_ood_rank, 0);
+    CHECK_EQ(rm.cv.cast_ood_whiten_mode, 2);
+    CHECK_EQ(rm.cv.cast_router_data.size(), (size_t) ((1 + R) * HD + 2 * R + 1 + HD));
+}
+
 RAD_TEST_MAIN()

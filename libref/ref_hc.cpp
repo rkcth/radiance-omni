@@ -407,8 +407,10 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
     const float soft_margin    = p_f32(a, "soft_margin", 0.0f);
     const float top2_min_score = p_f32(a, "top2_min_score", 0.0f);
     const int64_t ood_rank     = p_int(a, "ood_rank", 0);
+    const int64_t ood_whiten   = p_int(a, "ood_whiten_mode", 0);
     const int64_t router_full  = p_int(a, "router_full_stream", 0);
-    if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16 || ood_rank < 0 || ood_rank > 128)
+    if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16 || ood_rank < 0 || ood_rank > 128 ||
+        ood_whiten < 0 || ood_whiten > 2)
         return RAD_E_SHAPE;
     const int64_t hn = hc * n;
     const bool full_stream = (router_full != 0) && (hc > 1);
@@ -461,19 +463,38 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
             }
         }
         const double inv_norm = 1.0 / std::sqrt(ss + 1e-12);
-        if (ood_rank > 0) {
+        if (ood_rank > 0 || ood_whiten > 0) {
             const float* ood_hdr = rt + (1 + n_routes) * rw + 2 * n_routes;
             const double tau_ood = (double)ood_hdr[0];
             const float* u_ood   = ood_hdr + 1;
+            const float* ws      = (ood_whiten > 0) ? (u_ood + ood_rank * rw) : nullptr;
+            double norm_sq = ss;
+            if (ws) {
+                double ss_w = 0.0;
+                for (int64_t j = 0; j < rw; ++j) {
+                    const double wd = mean_h[(size_t)j] * (double)ws[j];
+                    ss_w += wd * wd;
+                }
+                norm_sq = ss_w;
+            }
+            const bool ood_norm = (ood_whiten != 2);
+            const double s_ood  = ood_norm ? (1.0 / std::sqrt(norm_sq + 1e-12)) : 1.0;
+            const double z_sq   = ood_norm ? (norm_sq * s_ood * s_ood) : norm_sq;
             double proj_sq = 0.0;
             for (int64_t k = 0; k < ood_rank; ++k) {
                 const float* uk = u_ood + k * rw;
                 double acc = 0.0;
-                for (int64_t j = 0; j < rw; ++j) acc += mean_h[(size_t)j] * (double)uk[j];
-                const double pk = acc * inv_norm;
+                if (ws) {
+                    for (int64_t j = 0; j < rw; ++j)
+                        acc += (mean_h[(size_t)j] * (double)ws[j]) * (double)uk[j];
+                } else {
+                    for (int64_t j = 0; j < rw; ++j)
+                        acc += mean_h[(size_t)j] * (double)uk[j];
+                }
+                const double pk = acc * s_ood;
                 proj_sq += pk * pk;
             }
-            const double rem = 1.0 - proj_sq;
+            const double rem = z_sq - proj_sq;
             const double d_ood = std::sqrt(rem > 0.0 ? rem : 0.0);
             if (write_slot && ood_out && slot < ood_cap) ood_out[slot] = (float)d_ood;
             if (tau_ood > 0.0 && d_ood > tau_ood) {
@@ -582,9 +603,10 @@ static void ref_apply_stream_steer(const RadTensor* h, int64_t hb, int64_t hs,
     const double v_norm = std::sqrt(v_sq);
     double step = 1.0;
     double post_sq = h_sq + 2.0 * hv + v_sq;
-    if (mode == 2) {
+    if (mode == 2 || mode == 3) {
         const double proj = hv / v_norm;
-        double delta = (double)target_proj - proj;
+        const double t_star = (mode == 3) ? ((double)target_proj * h_norm) : (double)target_proj;
+        double delta = t_star - proj;
         if (delta <= 0.0) return;  /* exact identity when <h_s, v_hat> >= t* */
         if (delta > v_norm) delta = v_norm;
         step = delta / v_norm;
@@ -644,8 +666,8 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
     }
     const RadTensor* gu_t = (a->n_t > 6 && a->t[6].data) ? &a->t[6] : nullptr;
     const RadTensor* gt_t = (a->n_t > 7 && a->t[7].data) ? &a->t[7] : nullptr;
-    const float* gate_u   = (n_gates > 0 && post_router && gu_t && gt_t) ? (const float*)gu_t->data : nullptr;
-    const float* gate_tbl = (n_gates > 0 && post_router && gu_t && gt_t) ? (const float*)gt_t->data : nullptr;
+    const float* gate_u   = (n_gates > 0 && gu_t && gt_t) ? (const float*)gu_t->data : nullptr;
+    const float* gate_tbl = (n_gates > 0 && gu_t && gt_t) ? (const float*)gt_t->data : nullptr;
     const int active_gates = gate_tbl ? std::min<int>((int)n_gates, std::min<int>((int)gate_tbl[0], 4)) : 0;
 
     for (int64_t r = 0; r < rows; ++r) {
@@ -688,21 +710,21 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
                     if (e1 >= 0 || e2 >= 0) {
                         const float eff_s1 = w1 * step_alpha;
                         const float eff_s2 = w2 * step_alpha;
-                        int row_mode = (int)inject_mode;
+                        int row_mode = (inject_mode == 4) ? 3 : (int)inject_mode;
                         int mode_e = (e1 >= 0) ? e1 : e2;
                         if (inject_mode == 3) {
                             const int64_t mode_off = n_routes * 3;
                             const int m1 = (e1 >= 0 && mode_off + e1 < rm_nel) ? rm[mode_off + e1] : 0;
                             const int m2 = (e2 >= 0 && mode_off + e2 < rm_nel) ? rm[mode_off + e2] : 0;
                             row_mode = (m1 >= m2) ? m1 : m2;
-                            if (row_mode == 2 && m1 != 2 && m2 == 2) mode_e = e2;
+                            if ((row_mode == 2 || row_mode == 3) && m1 != row_mode && m2 == row_mode) mode_e = e2;
                         }
                         const int64_t tp_base = n_routes * 3 + n_experts;
                         for (int64_t c = 0; c < hc; ++c) {
                             const float* d1 = (e1 >= 0) ? (dp + (int64_t)e1 * dir_e_stride + c * dir_s_stride) : nullptr;
                             const float* d2 = (e2 >= 0) ? (dp + (int64_t)e2 * dir_e_stride + c * dir_s_stride) : nullptr;
                             float tp = target_proj;
-                            if (inject_mode == 3 && row_mode == 2 && mode_e >= 0) {
+                            if (inject_mode == 3 && (row_mode == 2 || row_mode == 3) && mode_e >= 0) {
                                 const int64_t tp_idx = tp_base + (layer_idx * n_experts + mode_e) * s_cnt + (per_stream ? c : 0);
                                 if (tp_idx < rm_nel) tp = ref_i32_bits_to_f32(rm[tp_idx]);
                             }
@@ -714,6 +736,7 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
         }
 
         if (active_gates > 0 && phase != 0) {
+            const int64_t tp_base = n_routes * 3 + n_experts;
             for (int k = 0; k < active_gates; ++k) {
                 const float u = gate_u[r * n_gates + k];
                 if (!(u > 0.0f)) continue;
@@ -721,8 +744,12 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
                 const int ge = (int)cfg[9];
                 if (ge < 0 || ge >= n_experts) continue;
                 const int gm = (int)cfg[10];
-                const float gt = cfg[11];
                 for (int64_t c = 0; c < hc; ++c) {
+                    float gt = cfg[11];
+                    if (inject_mode == 3 && (gm == 2 || gm == 3)) {
+                        const int64_t tp_idx = tp_base + (layer_idx * n_experts + ge) * s_cnt + (per_stream ? c : 0);
+                        if (tp_idx < rm_nel) gt = ref_i32_bits_to_f32(rm[tp_idx]);
+                    }
                     const float* dg = dp + (int64_t)ge * dir_e_stride + c * dir_s_stride;
                     ref_apply_stream_steer(h, hb, hs, c, n, dg, u, nullptr, 0.0f, gm, gt);
                 }
@@ -755,8 +782,12 @@ int ref_hc_token_gate_eval(const RadArgs* a, RadStream) {
     float* sc_out = (float*)rscores->data;
     float* u_out  = (float*)ru->data;
     const int active_k = std::min<int>((int)n_gates, std::min<int>((int)tbl[0], 4));
-    const float* mu = tbl + 80;
-    const float* W  = tbl + 80 + n;
+    const int tbl_flags = (int)tbl[2];
+    const bool per_gate_mu = (tbl_flags & 1) != 0;
+    const bool gate_full   = ((tbl_flags & 2) != 0) && (hc > 1);
+    const int64_t gw = gate_full ? hn : n;
+    const float* mu_base = tbl + 80;
+    const float* W_base  = tbl + 80 + (per_gate_mu ? (n_gates * gw) : gw);
 
     /* Pass 1: raw per-row scores [rows, n_gates] (NaN for phase-ineligible rows). */
     for (int64_t r = 0; r < rows; ++r) {
@@ -781,32 +812,73 @@ int ref_hc_token_gate_eval(const RadArgs* a, RadStream) {
         }
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
         const double inv_hc = 1.0 / (double)hc;
-        std::vector<double> mean_h((size_t)n, 0.0);
-        double ss = 0.0;
-        for (int64_t j = 0; j < n; ++j) {
-            double hv = 0.0;
-            for (int64_t c = 0; c < hc; ++c) hv += (double)ldt(h, hb + (c * n + j) * hs);
-            const double d = hv * inv_hc - (double)mu[j];
-            mean_h[(size_t)j] = d;
-            ss += d * d;
-        }
-        const double inv_norm = 1.0 / std::sqrt(ss + 1e-12);
-        for (int k = 0; k < n_gates; ++k) {
-            if (!elig[k]) {
-                sc_out[r * n_gates + k] = std::nanf("");
-                u_out[r * n_gates + k]  = 0.0f;
-                continue;
+        if (!per_gate_mu) {
+            std::vector<double> mean_h((size_t)gw, 0.0);
+            double ss = 0.0;
+            if (gate_full) {
+                for (int64_t j = 0; j < gw; ++j) {
+                    const double d = (double)ldt(h, hb + j * hs) - (double)mu_base[j];
+                    mean_h[(size_t)j] = d;
+                    ss += d * d;
+                }
+            } else {
+                for (int64_t j = 0; j < n; ++j) {
+                    double hv = 0.0;
+                    for (int64_t c = 0; c < hc; ++c) hv += (double)ldt(h, hb + (c * n + j) * hs);
+                    const double d = hv * inv_hc - (double)mu_base[j];
+                    mean_h[(size_t)j] = d;
+                    ss += d * d;
+                }
             }
-            const float* wk = W + (int64_t)k * n;
-            const float bk  = tbl[16 + k * 16 + 7];
-            double acc = 0.0;
-            for (int64_t j = 0; j < n; ++j) acc += mean_h[(size_t)j] * (double)wk[j];
-            sc_out[r * n_gates + k] = (float)((double)bk + acc * inv_norm);
+            const double inv_norm = 1.0 / std::sqrt(ss + 1e-12);
+            for (int k = 0; k < n_gates; ++k) {
+                if (!elig[k]) {
+                    sc_out[r * n_gates + k] = std::nanf("");
+                    u_out[r * n_gates + k]  = 0.0f;
+                    continue;
+                }
+                const float* cfg = tbl + 16 + k * 16;
+                const float* wk  = W_base + (int64_t)k * gw;
+                const double gsign = (cfg[12] != 0.0f) ? (double)cfg[14] : 1.0;
+                double acc = 0.0;
+                for (int64_t j = 0; j < gw; ++j) acc += mean_h[(size_t)j] * (double)wk[j];
+                sc_out[r * n_gates + k] = (float)((double)cfg[7] + gsign * acc * inv_norm);
+            }
+        } else {
+            for (int k = 0; k < n_gates; ++k) {
+                if (!elig[k]) {
+                    sc_out[r * n_gates + k] = std::nanf("");
+                    u_out[r * n_gates + k]  = 0.0f;
+                    continue;
+                }
+                const float* cfg  = tbl + 16 + k * 16;
+                const float* mu_k = mu_base + (int64_t)k * gw;
+                const float* wk   = W_base  + (int64_t)k * gw;
+                double ss = 0.0, acc = 0.0;
+                if (gate_full) {
+                    for (int64_t j = 0; j < gw; ++j) {
+                        const double d = (double)ldt(h, hb + j * hs) - (double)mu_k[j];
+                        ss  += d * d;
+                        acc += d * (double)wk[j];
+                    }
+                } else {
+                    for (int64_t j = 0; j < n; ++j) {
+                        double hv = 0.0;
+                        for (int64_t c = 0; c < hc; ++c) hv += (double)ldt(h, hb + (c * n + j) * hs);
+                        const double d = hv * inv_hc - (double)mu_k[j];
+                        ss  += d * d;
+                        acc += d * (double)wk[j];
+                    }
+                }
+                const double inv_norm = 1.0 / std::sqrt(ss + 1e-12);
+                const double gsign = (cfg[12] != 0.0f) ? (double)cfg[14] : 1.0;
+                sc_out[r * n_gates + k] = (float)((double)cfg[7] + gsign * acc * inv_norm);
+            }
         }
     }
 
-    /* Pass 2: speculative-local Leaky-PID preview chained per card slot strictly in local
-     * registers (NEVER mutating `st_in`), matching non-speculative step-by-step bit-for-bit! */
+    /* Pass 2: speculative-local Leaky-PID or soft-ramp preview chained per card slot strictly in
+     * local registers (NEVER mutating `st_in`), matching non-speculative step-by-step bit-for-bit! */
     std::vector<float> local_st((size_t)(max_slots * n_gates * 2));
     std::memcpy(local_st.data(), st_in, local_st.size() * sizeof(float));
     for (int64_t r = 0; r < rows; ++r) {
@@ -827,6 +899,33 @@ int ref_hc_token_gate_eval(const RadArgs* a, RadStream) {
             const float u_max  = cfg[5];
             const float thresh = cfg[6];
             float* st = local_st.data() + (size_t)((slot * n_gates + k) * 2);
+            if (cfg[12] != 0.0f) {
+                const float tau_hi = cfg[13];
+                const float gscale = cfg[15];
+                float e_t = 0.0f;
+                if (tau_hi > thresh) {
+                    const float t = (sc - thresh) / (tau_hi - thresh);
+                    e_t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+                } else {
+                    e_t = (sc >= thresh) ? 1.0f : 0.0f;
+                }
+                const bool pid_on = (ki != 0.0f || kd != 0.0f || gamma != 0.0f);
+                if (!pid_on) {
+                    u_out[r * n_gates + k] = e_t * gscale;
+                    st[0] = 0.0f;
+                    st[1] = e_t;
+                } else {
+                    const float u_raw = kp * e_t + ki * st[0] + kd * (e_t - st[1]);
+                    float I_next = gamma * st[0] + e_t;
+                    if (I_next < 0.0f) I_next = 0.0f;
+                    if (I_next > i_max) I_next = i_max;
+                    float u_c = u_raw < 0.0f ? 0.0f : (u_raw > u_max ? u_max : u_raw);
+                    u_out[r * n_gates + k] = u_c * gscale;
+                    st[0] = I_next;
+                    st[1] = e_t;
+                }
+                continue;
+            }
             const float e = sc - thresh;
             float I_next = gamma * st[0] + e;
             if (I_next < 0.0f) I_next = 0.0f;

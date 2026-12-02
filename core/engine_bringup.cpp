@@ -1246,7 +1246,11 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.cast_ood_rank           = cv.cast_ood_rank;
             table.cast_ood_raw_rank       = cv.cast_ood_raw_rank;
             table.cast_ood_max_dist       = cv.cast_ood_max_dist;
+            table.cast_ood_whiten_mode    = cv.cast_ood_whiten_mode;
             table.cast_post_tool_token    = cv.cast_post_tool_token;
+            table.cast_gate_layer         = cv.cast_gate_layer;
+            table.cast_gate_full_stream   = cv.cast_gate_full_stream;
+            table.cast_gate_per_gate_mu   = cv.cast_gate_per_gate_mu;
             table.cast_gates              = std::move(cv.cast_gates);
             table.cast_gate_tbl           = std::move(cv.cast_gate_tbl);
             table.cast_think_exit         = cv.cast_think_exit;

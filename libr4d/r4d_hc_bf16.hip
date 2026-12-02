@@ -611,8 +611,8 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
                           float* __restrict__ ood_dist,
                           long rows, long n, int hc, long hrow,
                           int n_routes, int max_slots, int tok_cap, int ood_cap,
-                          int ood_rank, int router_full_stream, float min_margin,
-                          float soft_margin, float top2_min_score) {
+                          int ood_rank, int ood_whiten_mode, int router_full_stream,
+                          float min_margin, float soft_margin, float top2_min_score) {
     const long r = blockIdx.x;
     if (r >= rows) return;
     const int32_t flag = on[r];
@@ -654,30 +654,86 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
         float tot = 0.0f;
         for (int k = 0; k < kWaves; ++k) tot += s_red[k];
         s_red[0] = rsqrtf(tot + 1e-12f);
+        s_red[1] = tot;
     }
     __syncthreads();
     const float inv_norm = s_red[0];
+    const float ss_tot   = s_red[1];
 
-    /* Optional Rank-R Subspace OOD Router Abstention (0% overhead when ood_rank == 0). */
-    if (ood_rank > 0) {
+    /* Optional Rank-R Subspace / Diagonal-Whitened OOD Router Abstention (0% overhead when off). */
+    if (ood_rank > 0 || ood_whiten_mode > 0) {
         const float* ood_hdr = rtbl + (long)(1 + n_routes) * rw + 2 * n_routes;
         const float tau_ood  = ood_hdr[0];
         const float* u_ood   = ood_hdr + 1;
+        const float* ws      = (ood_whiten_mode > 0) ? (u_ood + (long)ood_rank * rw) : nullptr;
         __shared__ float s_proj_sq;
+        __shared__ float s_ood_scale;
+        __shared__ float s_ood_zsq;
         __shared__ int   s_abstain;
-        if (threadIdx.x == 0) { s_proj_sq = 0.0f; s_abstain = 0; }
+        if (threadIdx.x == 0) {
+            s_proj_sq   = 0.0f;
+            s_ood_scale = inv_norm;
+            s_ood_zsq   = ss_tot * inv_norm * inv_norm;
+            s_abstain   = 0;
+        }
         __syncthreads();
-        for (int k = 0; k < ood_rank; ++k) {
-            const float* uk = u_ood + (long)k * rw;
-            float acc = 0.0f;
+        if (ws != nullptr) {
+            float ss_w = 0.0f;
             if (full_stream) {
-                for (long j = threadIdx.x; j < rw; j += kThreads)
-                    acc += (bf2f(hp[j]) - mu[j]) * uk[j];
+                for (long j = threadIdx.x; j < rw; j += kThreads) {
+                    const float wd = (bf2f(hp[j]) - mu[j]) * ws[j];
+                    ss_w += wd * wd;
+                }
             } else {
                 for (long j = threadIdx.x; j < n; j += kThreads) {
                     float hv = 0.0f;
                     for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
-                    acc += (hv * inv_hc - mu[j]) * uk[j];
+                    const float wd = (hv * inv_hc - mu[j]) * ws[j];
+                    ss_w += wd * wd;
+                }
+            }
+            float wsum = r4d_wave_sum(ss_w);
+            if ((threadIdx.x % kWave) == 0) s_red[threadIdx.x / kWave] = wsum;
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                float tot = 0.0f;
+                for (int wi = 0; wi < kWaves; ++wi) tot += s_red[wi];
+                if (ood_whiten_mode == 2) {
+                    s_ood_scale = 1.0f;
+                    s_ood_zsq   = tot;
+                } else {
+                    const float sc = rsqrtf(tot + 1e-12f);
+                    s_ood_scale = sc;
+                    s_ood_zsq   = tot * sc * sc;
+                }
+            }
+            __syncthreads();
+        }
+        const float ood_scale = s_ood_scale;
+        for (int k = 0; k < ood_rank; ++k) {
+            const float* uk = u_ood + (long)k * rw;
+            float acc = 0.0f;
+            if (full_stream) {
+                if (ws != nullptr) {
+                    for (long j = threadIdx.x; j < rw; j += kThreads)
+                        acc += ((bf2f(hp[j]) - mu[j]) * ws[j]) * uk[j];
+                } else {
+                    for (long j = threadIdx.x; j < rw; j += kThreads)
+                        acc += (bf2f(hp[j]) - mu[j]) * uk[j];
+                }
+            } else {
+                if (ws != nullptr) {
+                    for (long j = threadIdx.x; j < n; j += kThreads) {
+                        float hv = 0.0f;
+                        for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+                        acc += ((hv * inv_hc - mu[j]) * ws[j]) * uk[j];
+                    }
+                } else {
+                    for (long j = threadIdx.x; j < n; j += kThreads) {
+                        float hv = 0.0f;
+                        for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+                        acc += (hv * inv_hc - mu[j]) * uk[j];
+                    }
                 }
             }
             float wsum = r4d_wave_sum(acc);
@@ -686,13 +742,13 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
             if (threadIdx.x == 0) {
                 float tot = 0.0f;
                 for (int wi = 0; wi < kWaves; ++wi) tot += s_red[wi];
-                const float pk = tot * inv_norm;
+                const float pk = tot * ood_scale;
                 s_proj_sq += pk * pk;
             }
             __syncthreads();
         }
         if (threadIdx.x == 0) {
-            const float d_ood = sqrtf(fmaxf(0.0f, 1.0f - s_proj_sq));
+            const float d_ood = sqrtf(fmaxf(0.0f, s_ood_zsq - s_proj_sq));
             if (write_slot && ood_dist != nullptr && slot < ood_cap) ood_dist[slot] = d_ood;
             if (tau_ood > 0.0f && d_ood > tau_ood) {
                 s_abstain = 1;
@@ -845,9 +901,10 @@ __device__ __forceinline__ void r4d_apply_stream_steer_bf16(
         if (h_sq > 1e-24f && v_sq > 1e-24f) {
             const float h_norm = sqrtf(h_sq);
             const float v_norm = sqrtf(v_sq);
-            if (mode == 2) {
+            if (mode == 2 || mode == 3) {
                 const float proj = hv / v_norm;
-                float delta = target_proj - proj;
+                const float t_star = (mode == 3) ? (target_proj * h_norm) : target_proj;
+                float delta = t_star - proj;
                 if (delta > 0.0f) {
                     if (delta > v_norm) delta = v_norm;
                     step = delta / v_norm;
@@ -937,17 +994,17 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
                 if (e1 >= 0 || e2 >= 0) {
                     const float eff_s1 = w1 * step_alpha;
                     const float eff_s2 = w2 * step_alpha;
-                    int row_mode = inject_mode;
+                    int row_mode = (inject_mode == 4) ? 3 : inject_mode;
                     int mode_e = (e1 >= 0) ? e1 : e2;
                     if (inject_mode == 3) {
                         const long mode_off = (long)n_routes * 3;
                         const int m1 = (e1 >= 0 && mode_off + e1 < rmap_nel) ? rmap[mode_off + e1] : 0;
                         const int m2 = (e2 >= 0 && mode_off + e2 < rmap_nel) ? rmap[mode_off + e2] : 0;
                         row_mode = (m1 >= m2) ? m1 : m2;
-                        if (row_mode == 2 && m1 != 2 && m2 == 2) mode_e = e2;
+                        if ((row_mode == 2 || row_mode == 3) && m1 != row_mode && m2 == row_mode) mode_e = e2;
                     }
                     float tp = target_proj;
-                    if (inject_mode == 3 && row_mode == 2 && mode_e >= 0) {
+                    if (inject_mode == 3 && (row_mode == 2 || row_mode == 3) && mode_e >= 0) {
                         const int s_cnt = (dir_s_stride > 0) ? hc : 1;
                         const long tp_idx = (long)n_routes * 3 + n_experts +
                                             ((long)layer_idx * n_experts + mode_e) * s_cnt +
@@ -962,8 +1019,10 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
         }
     }
 
-    if (n_gates > 0 && post_router && gate_u && gate_tbl && phase != 0) {
+    if (n_gates > 0 && gate_u && gate_tbl && phase != 0) {
         const int active_k = min(n_gates, min((int)gate_tbl[0], 4));
+        const int s_cnt = (dir_s_stride > 0) ? hc : 1;
+        const long tp_base = (long)n_routes * 3 + n_experts;
         for (int k = 0; k < active_k; ++k) {
             const float u = gate_u[r * n_gates + k];
             if (!(u > 0.0f)) continue;
@@ -971,7 +1030,12 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
             const int ge = (int)cfg[9];
             if (ge < 0 || ge >= n_experts) continue;
             const int gm = (int)cfg[10];
-            const float gt = cfg[11];
+            float gt = cfg[11];
+            if (inject_mode == 3 && (gm == 2 || gm == 3)) {
+                const long tp_idx = tp_base + ((long)layer_idx * n_experts + ge) * s_cnt +
+                                    ((dir_s_stride > 0) ? s : 0L);
+                if (tp_idx < rmap_nel) gt = __int_as_float(rmap[tp_idx]);
+            }
             const float* dg = dir + (long)ge * dir_e_stride + s * dir_s_stride;
             r4d_apply_stream_steer_bf16(hp, n, dg, u, nullptr, 0.0f, gm, gt, s_red);
         }
@@ -1016,54 +1080,122 @@ void hc_token_gate_score_kernel(const unsigned short* __restrict__ h,
     }
 
     const unsigned short* hp = h + r * hrow;
-    const float* mu = gate_tbl + 80;
-    const float* W  = gate_tbl + 80 + n;
+    const int tbl_flags = (int)gate_tbl[2];
+    const bool per_gate_mu = (tbl_flags & 1) != 0;
+    const bool gate_full   = ((tbl_flags & 2) != 0) && (hc > 1);
+    const long gw = gate_full ? ((long)hc * n) : n;
+    const float* mu_base = gate_tbl + 80;
+    const float* W_base  = gate_tbl + 80 + (per_gate_mu ? ((long)n_gates * gw) : gw);
     const float inv_hc = 1.0f / (float)hc;
+    __shared__ float s_red[2 * kWaves];
 
-    float ss = 0.0f;
-    for (long j = threadIdx.x; j < n; j += kThreads) {
-        float hv = 0.0f;
-        for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
-        const float d = hv * inv_hc - mu[j];
-        ss += d * d;
-    }
-    __shared__ float s_red[kWaves];
-    float w = r4d_wave_sum(ss);
-    if ((threadIdx.x % kWave) == 0) s_red[threadIdx.x / kWave] = w;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float tot = 0.0f;
-        for (int wi = 0; wi < kWaves; ++wi) tot += s_red[wi];
-        s_red[0] = rsqrtf(tot + 1e-12f);
-    }
-    __syncthreads();
-    const float inv_norm = s_red[0];
-
-    for (int k = 0; k < n_gates; ++k) {
-        if (!elig[k]) {
-            if (threadIdx.x == 0) {
-                row_scores[r * n_gates + k] = qnan;
-                row_u[r * n_gates + k]      = 0.0f;
+    if (!per_gate_mu) {
+        float ss = 0.0f;
+        if (gate_full) {
+            for (long j = threadIdx.x; j < gw; j += kThreads) {
+                const float d = bf2f(hp[j]) - mu_base[j];
+                ss += d * d;
             }
-            continue;
+        } else {
+            for (long j = threadIdx.x; j < n; j += kThreads) {
+                float hv = 0.0f;
+                for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+                const float d = hv * inv_hc - mu_base[j];
+                ss += d * d;
+            }
         }
-        const float* wk = W + (long)k * n;
-        const float bk  = gate_tbl[16 + k * 16 + 7];
-        float acc = 0.0f;
-        for (long j = threadIdx.x; j < n; j += kThreads) {
-            float hv = 0.0f;
-            for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
-            acc += (hv * inv_hc - mu[j]) * wk[j];
-        }
-        float wsum = r4d_wave_sum(acc);
-        if ((threadIdx.x % kWave) == 0) s_red[threadIdx.x / kWave] = wsum;
+        float w = r4d_wave_sum(ss);
+        if ((threadIdx.x % kWave) == 0) s_red[threadIdx.x / kWave] = w;
         __syncthreads();
         if (threadIdx.x == 0) {
             float tot = 0.0f;
             for (int wi = 0; wi < kWaves; ++wi) tot += s_red[wi];
-            row_scores[r * n_gates + k] = bk + tot * inv_norm;
+            s_red[0] = rsqrtf(tot + 1e-12f);
         }
         __syncthreads();
+        const float inv_norm = s_red[0];
+
+        for (int k = 0; k < n_gates; ++k) {
+            if (!elig[k]) {
+                if (threadIdx.x == 0) {
+                    row_scores[r * n_gates + k] = qnan;
+                    row_u[r * n_gates + k]      = 0.0f;
+                }
+                continue;
+            }
+            const float* cfg = gate_tbl + 16 + k * 16;
+            const float* wk  = W_base + (long)k * gw;
+            const float bk   = cfg[7];
+            const float gsign = (cfg[12] != 0.0f) ? cfg[14] : 1.0f;
+            float acc = 0.0f;
+            if (gate_full) {
+                for (long j = threadIdx.x; j < gw; j += kThreads)
+                    acc += (bf2f(hp[j]) - mu_base[j]) * wk[j];
+            } else {
+                for (long j = threadIdx.x; j < n; j += kThreads) {
+                    float hv = 0.0f;
+                    for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+                    acc += (hv * inv_hc - mu_base[j]) * wk[j];
+                }
+            }
+            float wsum = r4d_wave_sum(acc);
+            if ((threadIdx.x % kWave) == 0) s_red[threadIdx.x / kWave] = wsum;
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                float tot = 0.0f;
+                for (int wi = 0; wi < kWaves; ++wi) tot += s_red[wi];
+                row_scores[r * n_gates + k] = bk + gsign * tot * inv_norm;
+            }
+            __syncthreads();
+        }
+    } else {
+        for (int k = 0; k < n_gates; ++k) {
+            if (!elig[k]) {
+                if (threadIdx.x == 0) {
+                    row_scores[r * n_gates + k] = qnan;
+                    row_u[r * n_gates + k]      = 0.0f;
+                }
+                continue;
+            }
+            const float* cfg  = gate_tbl + 16 + k * 16;
+            const float* mu_k = mu_base + (long)k * gw;
+            const float* wk   = W_base  + (long)k * gw;
+            const float bk    = cfg[7];
+            const float gsign = (cfg[12] != 0.0f) ? cfg[14] : 1.0f;
+            float ss = 0.0f, acc = 0.0f;
+            if (gate_full) {
+                for (long j = threadIdx.x; j < gw; j += kThreads) {
+                    const float d = bf2f(hp[j]) - mu_k[j];
+                    ss  += d * d;
+                    acc += d * wk[j];
+                }
+            } else {
+                for (long j = threadIdx.x; j < n; j += kThreads) {
+                    float hv = 0.0f;
+                    for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+                    const float d = hv * inv_hc - mu_k[j];
+                    ss  += d * d;
+                    acc += d * wk[j];
+                }
+            }
+            const float wss  = r4d_wave_sum(ss);
+            const float wacc = r4d_wave_sum(acc);
+            if ((threadIdx.x % kWave) == 0) {
+                const int wi = threadIdx.x / kWave;
+                s_red[wi]          = wss;
+                s_red[kWaves + wi] = wacc;
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                float tot_ss = 0.0f, tot_acc = 0.0f;
+                for (int wi = 0; wi < kWaves; ++wi) {
+                    tot_ss  += s_red[wi];
+                    tot_acc += s_red[kWaves + wi];
+                }
+                row_scores[r * n_gates + k] = bk + gsign * tot_acc * rsqrtf(tot_ss + 1e-12f);
+            }
+            __syncthreads();
+        }
     }
 }
 
@@ -1082,6 +1214,9 @@ void hc_token_gate_chain_kernel(const float* __restrict__ gate_tbl,
     const float* cfg = gate_tbl + 16 + k * 16;
     const float kp = cfg[0], ki = cfg[1], kd = cfg[2];
     const float gamma = cfg[3], i_max = cfg[4], u_max = cfg[5], thresh = cfg[6];
+    const bool  soft_ramp = (cfg[12] != 0.0f);
+    const float tau_hi = cfg[13], gscale = cfg[15];
+    const bool  pid_on = (ki != 0.0f || kd != 0.0f || gamma != 0.0f);
     const int st_idx = (slot * n_gates + k) * 2;
     float I_cur  = gate_state[st_idx + 0];  /* STRICTLY READ-ONLY */
     float e_prev = gate_state[st_idx + 1];
@@ -1092,6 +1227,28 @@ void hc_token_gate_chain_kernel(const float* __restrict__ gate_tbl,
         const float sc = row_scores[r * n_gates + k];
         if (!isfinite(sc)) {
             row_u[r * n_gates + k] = 0.0f;
+            continue;
+        }
+        if (soft_ramp) {
+            float e_t = 0.0f;
+            if (tau_hi > thresh) {
+                const float t = (sc - thresh) / (tau_hi - thresh);
+                e_t = fminf(fmaxf(t, 0.0f), 1.0f);
+            } else {
+                e_t = (sc >= thresh) ? 1.0f : 0.0f;
+            }
+            if (!pid_on) {
+                row_u[r * n_gates + k] = e_t * gscale;
+                I_cur  = 0.0f;
+                e_prev = e_t;
+            } else {
+                const float u_raw  = kp * e_t + ki * I_cur + kd * (e_t - e_prev);
+                const float I_next = fminf(fmaxf(gamma * I_cur + e_t, 0.0f), i_max);
+                const float u_c    = fminf(fmaxf(u_raw, 0.0f), u_max);
+                row_u[r * n_gates + k] = u_c * gscale;
+                I_cur  = I_next;
+                e_prev = e_t;
+            }
             continue;
         }
         const float e = sc - thresh;
@@ -6232,11 +6389,13 @@ extern "C" int r4d_rad_hc_cast_route(const RadArgs* a, RadStream stream) {
     long long rows = 0, n = 0, hc = 0, hrow = 0;
     const int rc = hc_common(a, h, &rows, &n, &hc, &hrow, 1);
     if (rc != RAD_OK) return rc;
-    long long n_routes = 1, max_slots = 256, ood_rank = 0, router_full = 0;
+    long long n_routes = 1, max_slots = 256, ood_rank = 0, ood_whiten = 0, router_full = 0;
     (void)r4d_geti(a, "n_routes", &n_routes);
     (void)r4d_geti(a, "max_slots", &max_slots);
     (void)r4d_geti(a, "ood_rank", &ood_rank);
+    (void)r4d_geti(a, "ood_whiten_mode", &ood_whiten);
     (void)r4d_geti(a, "router_full_stream", &router_full);
+    if (ood_whiten < 0 || ood_whiten > 2) return R4D_NO(RAD_E_SHAPE);
     const float min_margin     = (float)r4d_getf(a, "min_margin", 0.0);
     const float soft_margin    = (float)r4d_getf(a, "soft_margin", 0.0);
     const float top2_min_score = (float)r4d_getf(a, "top2_min_score", 0.0);
@@ -6262,7 +6421,7 @@ extern "C" int r4d_rad_hc_cast_route(const RadArgs* a, RadStream stream) {
                     (const int32_t*)on->data, (int32_t*)seq->data, tok_ptr, ood_ptr,
                     (long)rows, (long)n, (int)hc, (long)hrow,
                     (int)n_routes, (int)max_slots, tok_cap, ood_cap, (int)ood_rank,
-                    (int)(router_full != 0),
+                    (int)ood_whiten, (int)(router_full != 0),
                     min_margin, soft_margin, top2_min_score);
 }
 

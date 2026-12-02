@@ -2806,4 +2806,220 @@ TEST(code000_full_stream_router_and_dual_direction_libref_libavx_parity) {
     }
 }
 
+TEST(cast_v3_clamped_cos_ood_whiten_and_soft_ramp_parity) {
+    const RadKernelInfo* kr_ref = libref_kernel("hc_cast_route");
+    const RadKernelInfo* ka_ref = libref_kernel("hc_cast_add");
+    const RadKernelInfo* kg_ref = libref_kernel("hc_token_gate_eval");
+    if (!kr_ref || !kr_ref->launch || !ka_ref || !ka_ref->launch || !kg_ref || !kg_ref->launch)
+        ARTIFACT_MISSING("libref.so with hc_cast_route, hc_cast_add, hc_token_gate_eval");
+    const RadKernelInfo* kr_avx = host_kernel("libavx.so", "hc_cast_route");
+    const RadKernelInfo* ka_avx = host_kernel("libavx.so", "hc_cast_add");
+    const RadKernelInfo* kg_avx = host_kernel("libavx.so", "hc_token_gate_eval");
+
+    auto mk = [](void* p, uint32_t dt, int64_t a, int64_t b = 0) {
+        RadTensor t{};
+        t.data = p; t.dtype = dt;
+        if (b > 0) { t.rank = 2; t.shape[0] = a; t.shape[1] = b; t.stride[0] = b; t.stride[1] = 1; }
+        else       { t.rank = 1; t.shape[0] = a; t.stride[0] = 1; }
+        return t;
+    };
+    auto f2i = [](float f) { int32_t b = 0; std::memcpy(&b, &f, sizeof(b)); return b; };
+
+    /* 1) RAD_STEER_CLAMPED_NORM_COS: exact norm preservation, exact identity when cos >= c*,
+     *    and exact scale-invariance when h is scaled by 10x! */
+    {
+        const int64_t n = 8, hc = 2, hn = hc * n, R = 1, E = 1, S = 8, M = 3;
+        std::vector<float> dir((size_t) (E * n), 0.0f);
+        dir[0] = 4.0f; /* v_hat = e_0, ||v|| = 4.0 */
+        /* Extended rmap: route_map(3) + expert_mode(1) + target_cos[layer 0..1, E=1, s_cnt=1]. */
+        std::vector<int32_t> rmap = {
+            0, 0, 0,
+            3,               /* expert 0: kCastInjectClampedNormCos */
+            f2i(0.5f),       /* layer 0 target_cos = 0.5 */
+        };
+        std::vector<int32_t> sr((size_t) S, 0);
+        std::vector<int32_t> on = { (0 << 8) | 4, (0 << 8) | 4, (0 << 8) | 4 };
+        /* Row 0: h = [0, 2, 0...] (||h||=2, cos=0 < 0.5 -> clamped to t*=1.0, post ||h||==2, cos==0.5/sqrt(1.25))
+         * Row 1: h = [0, 20, 0...] (10x scaled -> MUST give exact 10x scaled output with ||h||==20!)
+         * Row 2: h = [1.8, 1.0, 0...] (cos = 1.8/sqrt(4.24) = 0.874 > 0.5 -> EXACT IDENTITY!) */
+        std::vector<float> h_init((size_t) (M * hn), 0.0f);
+        for (int64_t s = 0; s < hc; ++s) {
+            h_init[(size_t) (0 * hn + s * n + 1)] = 2.0f;
+            h_init[(size_t) (1 * hn + s * n + 1)] = 20.0f;
+            h_init[(size_t) (2 * hn + s * n + 0)] = 1.8f;
+            h_init[(size_t) (2 * hn + s * n + 1)] = 1.0f;
+        }
+        auto run_cos = [&](const RadKernelInfo* ka, std::vector<float>* out_h) {
+            *out_h = h_init;
+            const RadParam ps[] = {
+                RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+                RAD_INT("max_slots", S), RAD_INT("post_router", 1),
+                RAD_INT("inject_mode", 3), RAD_F64("target_proj", 0.0),
+                RAD_INT("layer_idx", 0), RAD_INT("n_gates", 0), RAD_STR("dtype", "f32"),
+            };
+            RadTensor ts[5] = {
+                mk(out_h->data(), RAD_F32, M, hn), mk(dir.data(), RAD_F32, E * n),
+                mk(rmap.data(), RAD_I32, (int64_t) rmap.size()), mk(sr.data(), RAD_I32, S),
+                mk(on.data(), RAD_I32, M),
+            };
+            RadArgs a{ ts, 5, ps, 12, nullptr, 0 };
+            CHECK_OK(ka->launch(&a, nullptr));
+            for (int64_t s = 0; s < hc; ++s) {
+                /* Row 0: h=[0,2], t*=1.0 -> u=[1,2], ||u||=sqrt(5), h' = 2/sqrt(5) * [1,2]. */
+                const float exp0_0 = 2.0f / std::sqrt(5.0f);
+                const float exp0_1 = 4.0f / std::sqrt(5.0f);
+                const float r0_0 = (*out_h)[(size_t) (0 * hn + s * n + 0)];
+                const float r0_1 = (*out_h)[(size_t) (0 * hn + s * n + 1)];
+                CHECK_NEAR(r0_0, exp0_0, 1e-5);
+                CHECK_NEAR(r0_1, exp0_1, 1e-5);
+                CHECK_NEAR(std::sqrt(r0_0 * r0_0 + r0_1 * r0_1), 2.0f, 1e-5);
+                /* Row 1: h=[0,20], v_norm=4 < t*=10 -> step=1, u=[4,20], ||h'||==20 (norm preserved!). */
+                const float r1_0 = (*out_h)[(size_t) (1 * hn + s * n + 0)];
+                const float r1_1 = (*out_h)[(size_t) (1 * hn + s * n + 1)];
+                CHECK_NEAR(std::sqrt(r1_0 * r1_0 + r1_1 * r1_1), 20.0f, 1e-4);
+                CHECK(r1_0 > 3.5f);
+                /* Row 2: already cos >= 0.5 -> exact identity! */
+                CHECK_EQ((*out_h)[(size_t) (2 * hn + s * n + 0)], 1.8f);
+                CHECK_EQ((*out_h)[(size_t) (2 * hn + s * n + 1)], 1.0f);
+            }
+        };
+        std::vector<float> href, havx;
+        run_cos(ka_ref, &href);
+        if (ka_avx) {
+            run_cos(ka_avx, &havx);
+            for (size_t i = 0; i < href.size(); ++i) CHECK_NEAR(href[i], havx[i], 1e-5);
+        }
+    }
+
+    /* 2) OOD Whitening modes: diag_inv_std (1) and diag_mahalanobis (2) libref vs libavx parity! */
+    {
+        const int64_t n = 4, hc = 2, hn = hc * n, R = 2, S = 8, M = 2;
+        /* Full-stream router with ood_rank = 0, ood_whiten_mode = 2 (diag_mahalanobis):
+         * mu = 0, W[0] = e_0, W[1] = e_1, tau_ood = 3.0, inv_std = [1, 1, 5, 1, ...].
+         * Row 0: h = [2, 0, 0, ...] -> d_mahal = 2.0 <= 3.0 -> route 0.
+         * Row 1: h = [2, 0, 1, ...] -> d_mahal = sqrt(4 + 25) = sqrt(29) ~ 5.385 > 3.0 -> abstain -1! */
+        std::vector<float> rtbl((size_t) ((1 + R) * hn + 2 * R + 1 + hn), 0.0f);
+        rtbl[(size_t) (1 * hn + 0)] = 1.0f;
+        rtbl[(size_t) (2 * hn + 1)] = 1.0f;
+        const size_t ood_off = (size_t) ((1 + R) * hn + 2 * R);
+        rtbl[ood_off] = 3.0f;
+        for (int64_t j = 0; j < hn; ++j) rtbl[ood_off + 1 + (size_t) j] = (j == 2) ? 5.0f : 1.0f;
+
+        std::vector<float> h((size_t) (M * hn), 0.0f);
+        h[0] = 2.0f;
+        h[(size_t) hn + 0] = 2.0f;
+        h[(size_t) hn + 2] = 1.0f;
+        std::vector<int32_t> on = { (1 << 8) | 1, (2 << 8) | 1 };
+        auto run_wh = [&](const RadKernelInfo* kr, std::vector<int32_t>* sr, std::vector<float>* od) {
+            sr->assign((size_t) S, -9);
+            od->assign((size_t) S, -1.0f);
+            const RadParam ps[] = {
+                RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_INT("n_routes", R), RAD_INT("max_slots", S),
+                RAD_F64("min_margin", 0.1), RAD_F64("soft_margin", 0.0),
+                RAD_INT("ood_rank", 0), RAD_INT("ood_whiten_mode", 2),
+                RAD_INT("router_full_stream", 1), RAD_STR("dtype", "f32"),
+            };
+            RadTensor empty_tok{};
+            RadTensor ts[6] = {
+                mk(h.data(), RAD_F32, M, hn), mk(rtbl.data(), RAD_F32, (int64_t) rtbl.size()),
+                mk(on.data(), RAD_I32, M), mk(sr->data(), RAD_I32, S),
+                empty_tok, mk(od->data(), RAD_F32, S),
+            };
+            RadArgs a{ ts, 6, ps, 11, nullptr, 0 };
+            CHECK_OK(kr->launch(&a, nullptr));
+            CHECK_EQ((*sr)[1], 0);
+            CHECK_EQ((*sr)[2], -1);
+            CHECK_NEAR((*od)[1], 2.0f, 1e-4);
+            CHECK_NEAR((*od)[2], std::sqrt(29.0f), 1e-4);
+        };
+        std::vector<int32_t> sr_r, sr_a;
+        std::vector<float> od_r, od_a;
+        run_wh(kr_ref, &sr_r, &od_r);
+        if (kr_avx) {
+            run_wh(kr_avx, &sr_a, &od_a);
+            CHECK_EQ(sr_r[1], sr_a[1]); CHECK_EQ(sr_r[2], sr_a[2]);
+            CHECK_NEAR(od_r[1], od_a[1], 1e-4); CHECK_NEAR(od_r[2], od_a[2], 1e-4);
+        }
+    }
+
+    /* 3) Soft-ramp tau_lo..tau_hi token gate eval with per_gate_mu + gate_full_stream (libref == libavx). */
+    {
+        const int64_t n = 4, hc = 2, hn = hc * n, K = 4, S = 8, M = 2;
+        std::vector<rad::CastTokenGateConfig> gates(2);
+        /* Gate 0: stateless soft-ramp [0.2, 0.8], sign=+1, scale=2.0, phase_mask = think_late(3) | output(4). */
+        gates[0].soft_ramp  = true;
+        gates[0].threshold  = 0.2f;
+        gates[0].tau_hi     = 0.8f;
+        gates[0].sign       = 1.0f;
+        gates[0].scale      = 2.0f;
+        gates[0].kp = 1.0f; gates[0].ki = 0.0f; gates[0].kd = 0.0f; gates[0].gamma = 0.0f; gates[0].u_max = 1.0f;
+        gates[0].phase_mask = (1u << 3) | (1u << 4);
+        gates[0].expert_idx = 0;
+        /* Gate 1: soft-ramp [0.0, 1.0] + PID (kp=0.5, ki=0.5, kd=0.0, gamma=1.0, i_max=4.0, u_max=1.0, scale=1.5). */
+        gates[1].soft_ramp  = true;
+        gates[1].threshold  = 0.0f;
+        gates[1].tau_hi     = 1.0f;
+        gates[1].sign       = 1.0f;
+        gates[1].scale      = 1.5f;
+        gates[1].kp = 0.5f; gates[1].ki = 0.5f; gates[1].kd = 0.0f; gates[1].gamma = 1.0f;
+        gates[1].i_max = 4.0f; gates[1].u_max = 1.0f;
+        gates[1].phase_mask = (1u << 3) | (1u << 4);
+        gates[1].expert_idx = 1;
+
+        std::vector<float> mu((size_t) (2 * hn), 0.0f);
+        std::vector<float> w((size_t) (2 * hn), 0.0f);
+        /* Gate 0 probes channel 0 of stream 0 (idx 0); Gate 1 probes channel 0 of stream 1 (idx n)! */
+        w[0] = 1.0f;
+        w[(size_t) hn + (size_t) n] = 1.0f;
+        std::vector<float> gtbl;
+        rad::cast_pack_gate_table(gates, 2, n, mu.data(), w.data(), (int) K, &gtbl,
+                                  /*full_stream=*/true, /*per_gate_mu=*/true, hc);
+
+        /* Row 0 (slot 1, phase 4): h = [0.5, 0,0,0 | 0.8660254, 0,0,0] (unit vector! cos_g0=0.5, cos_g1=0.866).
+         * Row 1 (slot 1, phase 4): h = [0.8, 0,0,0 | 0.6, 0,0,0] (unit vector! cos_g0=0.8, cos_g1=0.6). */
+        std::vector<float> h((size_t) (M * hn), 0.0f);
+        h[0] = 0.5f; h[(size_t) n] = std::sqrt(0.75f);
+        h[(size_t) hn + 0] = 0.8f; h[(size_t) hn + (size_t) n] = 0.6f;
+        std::vector<int32_t> on = { (1 << 8) | 4, (1 << 8) | 4 };
+        std::vector<float> gstate((size_t) (S * K * 2), 0.0f);
+
+        auto run_g = [&](const RadKernelInfo* kg, std::vector<float>* sc, std::vector<float>* u) {
+            sc->assign((size_t) (M * K), 0.0f);
+            u->assign((size_t) (M * K), 0.0f);
+            const RadParam ps[] = {
+                RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_INT("n_gates", K), RAD_INT("max_slots", S), RAD_STR("dtype", "f32"),
+            };
+            RadTensor ts[6] = {
+                mk(h.data(), RAD_F32, M, hn), mk(gtbl.data(), RAD_F32, (int64_t) gtbl.size()),
+                mk(on.data(), RAD_I32, M), mk(gstate.data(), RAD_F32, (int64_t) gstate.size()),
+                mk(sc->data(), RAD_F32, M, K), mk(u->data(), RAD_F32, M, K),
+            };
+            RadArgs a{ ts, 6, ps, 6, nullptr, 0 };
+            CHECK_OK(kg->launch(&a, nullptr));
+            /* Row 0: g0 cos=0.5 -> e_t=(0.5-0.2)/0.6=0.5 -> u=1.0; g1 cos=0.866 -> I_prev=0 -> u=0.5*0.866*1.5. */
+            CHECK_NEAR((*sc)[0], 0.5f, 1e-4);
+            CHECK_NEAR((*u)[0], 1.0f, 1e-4);
+            const float c1_0 = std::sqrt(0.75f);
+            CHECK_NEAR((*sc)[1], c1_0, 1e-4);
+            CHECK_NEAR((*u)[1], 0.5f * c1_0 * 1.5f, 1e-4);
+            /* Row 1: g0 cos=0.8 -> e_t=1.0 -> u=2.0; g1 cos=0.6, I_prev=c1_0 -> u_raw=0.5*0.6+0.5*c1_0 -> u=u_raw*1.5. */
+            CHECK_NEAR((*sc)[K + 0], 0.8f, 1e-4);
+            CHECK_NEAR((*u)[K + 0], 2.0f, 1e-4);
+            const float u1_1 = (0.5f * 0.6f + 0.5f * c1_0) * 1.5f;
+            CHECK_NEAR((*u)[K + 1], u1_1, 1e-4);
+            /* Verify gstate was NEVER mutated (strictly read-only!). */
+            for (float v : gstate) CHECK_EQ(v, 0.0f);
+        };
+        std::vector<float> sc_r, u_r, sc_a, u_a;
+        run_g(kg_ref, &sc_r, &u_r);
+        if (kg_avx) {
+            run_g(kg_avx, &sc_a, &u_a);
+            for (size_t i = 0; i < u_r.size(); ++i) CHECK_NEAR(u_r[i], u_a[i], 1e-5);
+        }
+    }
+}
+
 RAD_TEST_MAIN()

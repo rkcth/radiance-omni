@@ -388,7 +388,7 @@ typedef struct RadControlVector {
     int64_t        cast_router_layer; /* layer after which hc_cast_route (and optional hc_token_gate_eval) runs */
     int64_t        cast_n_routes;     /* 1..16 */
     int64_t        cast_n_experts;    /* 1..16 */
-    int64_t        cast_max_slots;    /* bits 0..31: 256+4096; bits 32..47: cond_n_slots; bit 48: router_full_stream */
+    int64_t        cast_max_slots;    /* bits 0..31: 256+4096; 32..47: cond_n_slots; 48: router_full_stream; 49..50: ood_whiten_mode; 51: gate_full_stream; 52: gate_per_gate_mu; 53..62: gate_layer */
     int32_t        cast_first;        /* inclusive first CAST steered layer */
     int32_t        cast_last;         /* inclusive last CAST steered layer */
     float          cast_min_margin;   /* margin threshold below which route latches -1 */

@@ -604,7 +604,7 @@ static const RadConstraint cHcProject[] = {
 static const RadParamSpec pHcCastRoute[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("max_slots"),
     P_F64("min_margin"), P_F64O("soft_margin"), P_F64O("top2_min_score"),
-    P_INTO("ood_rank"), P_INTO("router_full_stream"), P_STR("dtype"),
+    P_INTO("ood_rank"), P_INTO("ood_whiten_mode"), P_INTO("router_full_stream"), P_STR("dtype"),
 };
 static const RadOperandSpec oHcCastRoute[] = {
     { "h", RAD_OPD_IN, 0 }, { "rtbl", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
