@@ -133,7 +133,7 @@ __global__ void bw_kv_store_kernel(const void* k, const void* v,
                                    const void* slot_mapping, bw::TensorView sm_v,
                                    void* kv_cache,
                                    int64_t rows, int64_t n_head_kv, int64_t head_dim,
-                                   int64_t block_size,
+                                   int64_t block_size, int64_t n_blocks,
                                    int64_t k_rs, int64_t k_hs, int64_t k_ds,
                                    int64_t v_rs, int64_t v_hs, int64_t v_ds,
                                    int64_t sb, int64_t sh, int64_t so, int64_t sd,
@@ -151,6 +151,7 @@ __global__ void bw_kv_store_kernel(const void* k, const void* v,
     if (slot < 0) return;
 
     const int64_t blk = slot / block_size;
+    if (blk >= n_blocks) return;
     const int64_t off = slot % block_size;
     const int64_t dst = blk * sb + h * sh + off * so;
     const float kv_val = bw::ld_dt(kdt_in, k, r * k_rs + h * k_hs + d * k_ds) * k_inv_scale;
@@ -164,7 +165,7 @@ __global__ void bw_kv_store_i8_kernel(const void* k, const void* v,
                                       const void* slot_mapping, bw::TensorView sm_v,
                                       uint8_t* kv_cache,
                                       int64_t rows, int64_t n_head_kv, int64_t head_dim,
-                                      int64_t block_size,
+                                      int64_t block_size, int64_t n_blocks,
                                       int64_t k_rs, int64_t k_hs, int64_t k_ds,
                                       int64_t v_rs, int64_t v_hs, int64_t v_ds,
                                       int64_t sb, int64_t sh, int64_t so,
@@ -178,6 +179,7 @@ __global__ void bw_kv_store_i8_kernel(const void* k, const void* v,
     if (slot < 0) return;
 
     const int64_t blk = slot / block_size;
+    if (blk >= n_blocks) return;
     const int64_t off = slot % block_size;
     uint8_t* row_ptr = kv_cache + blk * sb + h * sh + off * so;
 
@@ -343,6 +345,9 @@ extern "C" int bw_rad_kv_store(const RadArgs* a, RadStream s) {
     const int64_t so = (kv->rank == 4) ? kv->stride[2] : (kv->dtype == RAD_I8 ? (2 * hd + 4) : (2 * hd));
     const int64_t sh = (kv->rank == 4) ? kv->stride[1] : bs * so;
     const int64_t sb = (kv->rank == 4) ? kv->stride[0] : nk * sh;
+    const int64_t blk_el = nk * bs * (kv->dtype == RAD_I8 ? (2 * hd + 4) : (2 * hd));
+    const int64_t n_blocks = (kv->rank == 4) ? kv->shape[0] : (blk_el > 0 ? rad_tensor_numel(kv) / blk_el : 0);
+    if (n_blocks <= 0) return RAD_E_SHAPE;
 
     bw::drain_stale_error("bw_kv_store");
     if (kv->dtype == RAD_I8) {
@@ -351,7 +356,7 @@ extern "C" int bw_rad_kv_store(const RadArgs* a, RadStream s) {
         bw_kv_store_i8_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
             k->data, v->data, smap->data, bw::make_view(smap),
             static_cast<uint8_t*>(kv->data),
-            rows, nk, hd, bs, k_rs, k_hs, k_ds, v_rs, v_hs, v_ds, sb, sh, so, k->dtype, v->dtype);
+            rows, nk, hd, bs, n_blocks, k_rs, k_hs, k_ds, v_rs, v_hs, v_ds, sb, sh, so, k->dtype, v->dtype);
     } else {
         /* Apply k_scale/v_scale ONLY for FP8 E4M3 KV caches (libref/ref_attn.cpp:952-954). */
         float k_inv = 1.0f, v_inv = 1.0f;
@@ -365,7 +370,7 @@ extern "C" int bw_rad_kv_store(const RadArgs* a, RadStream s) {
         const unsigned grid = static_cast<unsigned>((total + 255) / 256);
         bw_kv_store_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
             k->data, v->data, smap->data, bw::make_view(smap), kv->data,
-            rows, nk, hd, bs, k_rs, k_hs, k_ds, v_rs, v_hs, v_ds, sb, sh, so, sd,
+            rows, nk, hd, bs, n_blocks, k_rs, k_hs, k_ds, v_rs, v_hs, v_ds, sb, sh, so, sd,
             k->dtype, v->dtype, kv->dtype, k_inv, v_inv);
     }
     return bw::check_cuda(cudaGetLastError());

@@ -420,13 +420,50 @@ int d_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
     return RAD_OK;
 }
 
+struct CudaHostMemsetArgs {
+    void*  dst;
+    int    value;
+    size_t bytes;
+};
+
+static void CUDART_CB cuda_host_memset_cb(void* userdata) {
+    auto* req = static_cast<CudaHostMemsetArgs*>(userdata);
+    if (req) {
+        std::memset(req->dst, req->value & 0xFF, req->bytes);
+        delete req;
+    }
+}
+
 int d_memset_async(void* dst, int value, int64_t bytes, RadStream s) {
     if (!s) return RAD_E_INVAL;
     if (bytes == 0) return RAD_OK;
     if (!dst || bytes < 0) return RAD_E_INVAL;
-    CUDA_TRY(cudaMemsetAsync(dst, value, static_cast<size_t>(bytes),
-                             reinterpret_cast<cudaStream_t>(s)));
-    return RAD_OK;
+    cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
+    cudaPointerAttributes attr {};
+    cudaError_t err = cudaPointerGetAttributes(&attr, dst);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        device_set_error("rad_memset_async: destination must be device-accessible memory");
+        return RAD_E_UNSUPPORTED;
+    }
+    if (attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged) {
+        CUDA_TRY(cudaMemsetAsync(dst, value & 0xFF, static_cast<size_t>(bytes), cs));
+        return RAD_OK;
+    }
+    if (attr.type == cudaMemoryTypeHost) {
+        /* CUDA cudaMemsetAsync only accepts device/managed pointers; run memset in-stream via
+         * cudaLaunchHostFunc for RAD_MEM_HOST_PINNED / RAD_MEM_HOST_MAPPED (device.h Contract 1). */
+        auto* req = new (std::nothrow) CudaHostMemsetArgs { dst, value & 0xFF, static_cast<size_t>(bytes) };
+        if (!req) return RAD_E_NOMEM;
+        cudaError_t ce = cudaLaunchHostFunc(cs, cuda_host_memset_cb, req);
+        if (ce != cudaSuccess) {
+            delete req;
+            return cuda_fail(ce, "cudaLaunchHostFunc(memset)");
+        }
+        return RAD_OK;
+    }
+    device_set_error("rad_memset_async: destination must be device-accessible memory");
+    return RAD_E_UNSUPPORTED;
 }
 
 int d_memcpy_ranges_async(void* dst, const void* src, int64_t prefix,

@@ -239,7 +239,7 @@ static inline TensorView make_view(const RadTensor* t) {
     TensorView v {};
     if (!t) return v;
     v.dtype = t->dtype;
-    v.rank  = t->rank > RAD_MAX_RANK ? RAD_MAX_RANK : t->rank;
+    v.rank  = t->rank > static_cast<uint32_t>(RAD_MAX_RANK) ? static_cast<uint32_t>(RAD_MAX_RANK) : t->rank;
     for (uint32_t i = 0; i < v.rank; ++i) {
         v.shape[i]  = t->shape[i];
         v.stride[i] = t->stride[i];

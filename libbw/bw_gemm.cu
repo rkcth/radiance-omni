@@ -38,12 +38,16 @@ struct AlgoKey {
     int            a_type;
     int            b_type;
     int            y_type;
+    uint32_t       align_a;
+    uint32_t       align_b;
+    uint32_t       align_y;
     int64_t        M, N, K;
     int64_t        lda, ldb, ldy;
     size_t         ws_sz;
 
     bool operator==(const AlgoKey& o) const {
         return dev == o.dev && a_type == o.a_type && b_type == o.b_type && y_type == o.y_type &&
+               align_a == o.align_a && align_b == o.align_b && align_y == o.align_y &&
                M == o.M && N == o.N && K == o.K && lda == o.lda && ldb == o.ldb && ldy == o.ldy &&
                ws_sz == o.ws_sz;
     }
@@ -55,7 +59,8 @@ struct AlgoKeyHash {
         auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
         mix(static_cast<uint64_t>(k.dev));
         mix(static_cast<uint64_t>(k.a_type) | (static_cast<uint64_t>(k.b_type) << 8) |
-            (static_cast<uint64_t>(k.y_type) << 16));
+            (static_cast<uint64_t>(k.y_type) << 16) | (static_cast<uint64_t>(k.align_a) << 24) |
+            (static_cast<uint64_t>(k.align_b) << 32) | (static_cast<uint64_t>(k.align_y) << 40));
         mix(static_cast<uint64_t>(k.M));
         mix(static_cast<uint64_t>(k.N));
         mix(static_cast<uint64_t>(k.K));
@@ -67,8 +72,18 @@ struct AlgoKeyHash {
     }
 };
 
+static inline uint32_t ptr_align16(const void* p) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    if ((a & 15u) == 0) return 16u;
+    if ((a & 7u)  == 0) return 8u;
+    if ((a & 3u)  == 0) return 4u;
+    if ((a & 1u)  == 0) return 2u;
+    return 1u;
+}
+
 struct CachedAlgo {
     bool                 found = false;
+    bool                 logged_fallback = false;
     cublasLtMatmulAlgo_t algo {};
 };
 
@@ -214,8 +229,12 @@ int bw_run_gemm_nt(const RadArgs* a, const RadTensor* A, const RadTensor* B, con
                 cs = cublasLtMatrixLayoutCreate(&layY, y_type, static_cast<uint64_t>(N), static_cast<uint64_t>(M), ldy);
 
             if (cs == CUBLAS_STATUS_SUCCESS) {
+                const uint32_t align_a = ptr_align16(A->data);
+                const uint32_t align_b = ptr_align16(B->data);
+                const uint32_t align_y = ptr_align16(Y->data);
                 const AlgoKey key { dev, static_cast<int>(a_type), static_cast<int>(b_type),
-                                    static_cast<int>(y_type), M, N, K, lda, ldb, ldy, ws_sz };
+                                    static_cast<int>(y_type), align_a, align_b, align_y,
+                                    M, N, K, lda, ldb, ldy, ws_sz };
                 CachedAlgo cached {};
                 bool have_cache = false;
                 {
@@ -235,6 +254,15 @@ int bw_run_gemm_nt(const RadArgs* a, const RadTensor* A, const RadTensor* B, con
                             cublasLtMatmulPreferenceSetAttribute(
                                 pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_sz, sizeof(ws_sz));
                         }
+                        /* Column-major mapping: cuBLASLt A=B->data, B=A->data, C=D=Y->data. */
+                        cublasLtMatmulPreferenceSetAttribute(
+                            pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &align_b, sizeof(align_b));
+                        cublasLtMatmulPreferenceSetAttribute(
+                            pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &align_a, sizeof(align_a));
+                        cublasLtMatmulPreferenceSetAttribute(
+                            pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &align_y, sizeof(align_y));
+                        cublasLtMatmulPreferenceSetAttribute(
+                            pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &align_y, sizeof(align_y));
                         if (cublasLtMatmulAlgoGetHeuristic(
                                 handle, desc, layB, layA, layY, layY, pref, 1, &heur, &returned) == CUBLAS_STATUS_SUCCESS &&
                             returned > 0) {
@@ -259,6 +287,23 @@ int bw_run_gemm_nt(const RadArgs* a, const RadTensor* A, const RadTensor* B, con
                 } else {
                     cs = CUBLAS_STATUS_NOT_SUPPORTED;
                 }
+
+                if (cs != CUBLAS_STATUS_SUCCESS) {
+                    bool should_log = false;
+                    {
+                        std::lock_guard<std::mutex> lk(g_lt_mu);
+                        auto it = g_algo_cache.find(key);
+                        if (it != g_algo_cache.end() && !it->second.logged_fallback) {
+                            it->second.logged_fallback = true;
+                            should_log = true;
+                        }
+                    }
+                    if (should_log) {
+                        std::fprintf(stderr, "libbw: %s cuBLASLt status=%d for M=%lld N=%lld K=%lld (align=%u/%u/%u) -- falling back to CUDA kernel\n",
+                                     op_label, static_cast<int>(cs), (long long)M, (long long)N, (long long)K,
+                                     align_a, align_b, align_y);
+                    }
+                }
             }
 
             if (layY) cublasLtMatrixLayoutDestroy(layY);
@@ -272,8 +317,12 @@ int bw_run_gemm_nt(const RadArgs* a, const RadTensor* A, const RadTensor* B, con
             }
             /* Clear any runtime error left by a refused cuBLASLt call before running fallback. */
             (void)cudaGetLastError();
-            std::fprintf(stderr, "libbw: %s cuBLASLt status=%d for M=%lld N=%lld K=%lld -- falling back to CUDA kernel\n",
-                         op_label, static_cast<int>(cs), (long long)M, (long long)N, (long long)K);
+        } else {
+            static std::atomic<bool> logged_no_handle{false};
+            if (!logged_no_handle.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr, "libbw: %s cublasLtCreate failed on dev %d -- falling back to CUDA kernel\n",
+                             op_label, dev);
+            }
         }
     }
 

@@ -58,6 +58,7 @@ RUN /src/tests/kernel_schema_sync.sh /build/bin/rad-schemas \
       /build/radiance_home/kernels/libref.so \
       /build/radiance_home/kernels/libavx.so \
  && /build/bin/bw_selftest --catalogue-only /build/radiance_home/kernels/libbw.so \
+ && /build/bin/bw_selftest --cpu-dry-run /build/radiance_home/kernels/libbw.so /build/radiance_home/kernels/libref.so \
  && RADIANCE_HOME=/build/radiance_home CUDA_VISIBLE_DEVICES="" /build/tests/abi_layout_test \
  && RADIANCE_HOME=/build/radiance_home CUDA_VISIBLE_DEVICES="" /build/tests/cvec_test \
  && RADIANCE_HOME=/build/radiance_home CUDA_VISIBLE_DEVICES="" /build/tests/projection_test \
@@ -84,4 +85,4 @@ COPY --from=builder /build/radiance_home /opt/radiance/share/radiance
 
 # Default entrypoint runs live Blackwell parity selftest (libbw vs libref) on RTX PRO 6000 / RTX 5070 Ti.
 # Override command with `radiance serve ...` to serve models directly.
-CMD ["bw_selftest", "/opt/radiance/share/radiance/kernels/libbw.so", "/opt/radiance/share/radiance/kernels/libref.so"]
+CMD ["bw_selftest", "--require-gpu", "/opt/radiance/share/radiance/kernels/libbw.so", "/opt/radiance/share/radiance/kernels/libref.so"]

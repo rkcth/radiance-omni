@@ -257,6 +257,7 @@ extern "C" int bw_rad_attn_paged(const RadArgs* a, RadStream s) {
     cfg.max_blocks = (bt->rank >= 2) ? bt->shape[1] : (rad_tensor_numel(bt) / cfg.n_seq);
     cfg.bt_pitch   = (bt->rank >= 2) ? bt->stride[0] : cfg.max_blocks;
     if (cfg.max_blocks <= 0) return RAD_E_SHAPE;
+    if (bt->dtype != RAD_I32) return RAD_E_DTYPE;
 
     cfg.q_head_stride = (q->rank >= 3) ? q->stride[q->rank - 2] : cfg.head_dim;
     cfg.q_ds          = (q->rank > 0)  ? q->stride[q->rank - 1] : 1;
