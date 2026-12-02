@@ -969,6 +969,10 @@ void rad_dev_host_wrote(void)                     { dev()->host_wrote(); }
  * 32), 160 MiB, over the measured. */
 extern "C" int64_t rad_dev_resident_scratch_bytes(const RadDeviceProps* p) {
     if (!p || p->is_host_backend || p->unified) return 0;
+    /* CUDA devices do not allocate RDNA4's per-CU 5 MiB queue scratch rings (which would charge
+     * 940 MiB on 188-SM RTX PRO 6000 and 350 MiB on 70-SM RTX 5070 Ti). Reserve a realistic
+     * 192 MiB budget covering cuBLASLt driver context + stream workspace headroom. */
+    if (std::strncmp(p->arch, "sm_", 3) == 0) return 192LL * 1024 * 1024;
     return (int64_t)p->n_cu * (5LL * 1024 * 1024);
 }
 

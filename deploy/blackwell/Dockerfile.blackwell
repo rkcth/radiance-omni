@@ -60,6 +60,7 @@ RUN /src/tests/kernel_schema_sync.sh /build/bin/rad-schemas \
  && /build/bin/bw_selftest --catalogue-only /build/radiance_home/kernels/libbw.so \
  && RADIANCE_HOME=/build/radiance_home CUDA_VISIBLE_DEVICES="" /build/tests/abi_layout_test \
  && RADIANCE_HOME=/build/radiance_home CUDA_VISIBLE_DEVICES="" /build/tests/cvec_test \
+ && RADIANCE_HOME=/build/radiance_home CUDA_VISIBLE_DEVICES="" /build/tests/projection_test \
  && RADIANCE_HOME=/build/radiance_home CUDA_VISIBLE_DEVICES="" /build/tests/ricursive_arch_test
 
 # ------------------------------------------------------------------ runtime image

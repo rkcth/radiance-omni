@@ -18,6 +18,16 @@
 
 namespace bw {
 
+/* Drain any stale sticky cudart error before launching a kernel so an earlier recovered query
+ * (e.g. cudaEventQuery -> cudaErrorNotReady) can never poison a healthy launch. */
+static inline void drain_stale_error(const char* who = nullptr) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess && e != cudaErrorNotReady) {
+        std::fprintf(stderr, "libbw: cleared stale CUDA error before %s: %s (%s)\n",
+                     who ? who : "launch", cudaGetErrorString(e), cudaGetErrorName(e));
+    }
+}
+
 /* CUDA error check helper for kernel launch shims. */
 static inline int check_cuda(cudaError_t e) {
     if (e == cudaSuccess) return RAD_OK;
@@ -103,32 +113,47 @@ __device__ __forceinline__ uint8_t f32_to_fp8e4m3(float f) {
 
 __device__ __forceinline__ float ld_dt(uint32_t dt, const void* p, int64_t idx) {
     switch (dt) {
-        case RAD_BF16:     return bf16_to_f32(static_cast<const uint16_t*>(p)[idx]);
-        case RAD_F16:      return f16_to_f32(static_cast<const uint16_t*>(p)[idx]);
-        case RAD_F32:      return static_cast<const float*>(p)[idx];
+        case RAD_BF16:   return bf16_to_f32(static_cast<const uint16_t*>(p)[idx]);
+        case RAD_F16:    return f16_to_f32(static_cast<const uint16_t*>(p)[idx]);
+        case RAD_F32:    return static_cast<const float*>(p)[idx];
         case RAD_F8E4M3: return fp8e4m3_to_f32(static_cast<const uint8_t*>(p)[idx]);
-        case RAD_I8:       return static_cast<float>(static_cast<const int8_t*>(p)[idx]);
-        case RAD_I32:      return static_cast<float>(static_cast<const int32_t*>(p)[idx]);
-        default:           return 0.0f;
+        case RAD_I8:     return static_cast<float>(static_cast<const int8_t*>(p)[idx]);
+        case RAD_U8:     return static_cast<float>(static_cast<const uint8_t*>(p)[idx]);
+        case RAD_I32:    return static_cast<float>(static_cast<const int32_t*>(p)[idx]);
+        case RAD_U32:    return static_cast<float>(static_cast<const uint32_t*>(p)[idx]);
+        case RAD_I64:    return static_cast<float>(static_cast<const int64_t*>(p)[idx]);
+        default:         return 0.0f;
+    }
+}
+
+__device__ __forceinline__ int64_t ld_int(uint32_t dt, const void* p, int64_t idx) {
+    switch (dt) {
+        case RAD_I32: return static_cast<int64_t>(static_cast<const int32_t*>(p)[idx]);
+        case RAD_U32: return static_cast<int64_t>(static_cast<const uint32_t*>(p)[idx]);
+        case RAD_I64: return static_cast<const int64_t*>(p)[idx];
+        case RAD_I16: return static_cast<int64_t>(static_cast<const int16_t*>(p)[idx]);
+        case RAD_I8:  return static_cast<int64_t>(static_cast<const int8_t*>(p)[idx]);
+        case RAD_U8:  return static_cast<int64_t>(static_cast<const uint8_t*>(p)[idx]);
+        default:      return 0;
     }
 }
 
 __device__ __forceinline__ void st_dt(uint32_t dt, void* p, int64_t idx, float v) {
     switch (dt) {
-        case RAD_BF16:     static_cast<uint16_t*>(p)[idx] = f32_to_bf16(v); break;
-        case RAD_F16:      static_cast<uint16_t*>(p)[idx] = f32_to_f16(v);  break;
-        case RAD_F32:      static_cast<float*>(p)[idx]    = v;              break;
+        case RAD_BF16:   static_cast<uint16_t*>(p)[idx] = f32_to_bf16(v); break;
+        case RAD_F16:    static_cast<uint16_t*>(p)[idx] = f32_to_f16(v);  break;
+        case RAD_F32:    static_cast<float*>(p)[idx]    = v;              break;
         case RAD_F8E4M3: static_cast<uint8_t*>(p)[idx]  = f32_to_fp8e4m3(v); break;
-        default:           break;
+        default:         break;
     }
 }
 
 __device__ __forceinline__ float round_dt(uint32_t dt, float v) {
     switch (dt) {
-        case RAD_BF16:     return bf16_to_f32(f32_to_bf16(v));
-        case RAD_F16:      return f16_to_f32(f32_to_f16(v));
+        case RAD_BF16:   return bf16_to_f32(f32_to_bf16(v));
+        case RAD_F16:    return f16_to_f32(f32_to_f16(v));
         case RAD_F8E4M3: return fp8e4m3_to_f32(f32_to_fp8e4m3(v));
-        default:           return v;
+        default:         return v;
     }
 }
 
@@ -152,6 +177,8 @@ __device__ __forceinline__ float warp_max_f32(float v) {
     return v;
 }
 
+/* WAR-safe block reductions: capture smem[0] into a register and synchronize before returning,
+ * so back-to-back calls to the same template instantiation can never race on shared memory. */
 template <int kThreads>
 __device__ __forceinline__ float block_sum_f32(float v) {
     static_assert(kThreads <= 1024 && (kThreads % 32) == 0, "kThreads must be a multiple of 32");
@@ -168,7 +195,9 @@ __device__ __forceinline__ float block_sum_f32(float v) {
         if (lane == 0) smem[0] = out;
     }
     __syncthreads();
-    return smem[0];
+    const float res = smem[0];
+    __syncthreads();
+    return res;
 }
 
 template <int kThreads>
@@ -187,10 +216,135 @@ __device__ __forceinline__ double block_sum_f64(double v) {
         if (lane == 0) smem[0] = out;
     }
     __syncthreads();
-    return smem[0];
+    const double res = smem[0];
+    __syncthreads();
+    return res;
 }
 
-/* ================================================================== host tensor shape helpers */
+/* ================================================================== exact libref stride views
+ *
+ * Verbatim port of libref/ref_common.h:rowoff (L359-373), offlin (L338-355), and
+ * libref/ref_gemm.h:row_stride (L26-36). Handles rank-2 per-head norms ([T, H*d] with cols=d),
+ * rank-3 QKV slices ([T, H, d] with outer stride > H*d), and rank-3 flattened GEMMs ([T, H, D]
+ * read as [T, H*D]) with exact parity to libref.
+ */
+struct TensorView {
+    uint32_t dtype;
+    uint32_t rank;
+    int64_t  shape[RAD_MAX_RANK];
+    int64_t  stride[RAD_MAX_RANK];
+};
+
+static inline TensorView make_view(const RadTensor* t) {
+    TensorView v {};
+    if (!t) return v;
+    v.dtype = t->dtype;
+    v.rank  = t->rank > RAD_MAX_RANK ? RAD_MAX_RANK : t->rank;
+    for (uint32_t i = 0; i < v.rank; ++i) {
+        v.shape[i]  = t->shape[i];
+        v.stride[i] = t->stride[i];
+    }
+    return v;
+}
+
+__host__ __device__ __forceinline__ int64_t laststride(const TensorView& t) {
+    return t.rank > 0 ? t.stride[t.rank - 1] : 1;
+}
+
+/* Verbatim libref/ref_common.h:359-373 rowoff, plus strided rank-2 sub-row support when a
+ * [T, H*cols] slice has stride[0] > H*cols. */
+__host__ __device__ __forceinline__ int64_t rowoff(const TensorView& t, int64_t r, int64_t cols) {
+    if (t.rank >= 2 && t.shape[t.rank - 1] == cols) {
+        int64_t off = 0;
+        for (int i = static_cast<int>(t.rank) - 2; i >= 0; --i) {
+            const int64_t s = t.shape[i];
+            if (s <= 0) return 0;
+            off += (r % s) * t.stride[i];
+            r /= s;
+        }
+        return off;
+    }
+    if (t.rank == 2 && t.shape[1] > cols && (t.shape[1] % cols) == 0) {
+        const int64_t inner = t.shape[1] / cols;
+        return (r / inner) * t.stride[0] + (r % inner) * cols * t.stride[1];
+    }
+    if (t.rank >= 2) {
+        /* Fold trailing dims that span `cols` (e.g., [T, H, D] read as [T, H*D]). */
+        int64_t span = 1;
+        for (int i = static_cast<int>(t.rank) - 1; i >= 0; --i) {
+            span *= t.shape[i];
+            if (span == cols) {
+                int64_t off = 0;
+                for (int j = i - 1; j >= 0; --j) {
+                    const int64_t s = t.shape[j];
+                    if (s <= 0) return 0;
+                    off += (r % s) * t.stride[j];
+                    r /= s;
+                }
+                return off;
+            }
+            if (span > cols) break;
+        }
+    }
+    return r * cols;
+}
+
+__host__ __device__ __forceinline__ int64_t offlin(const TensorView& t, int64_t lin) {
+    if (t.rank == 0) return lin;
+    int64_t off = 0;
+    for (int i = static_cast<int>(t.rank) - 1; i >= 0; --i) {
+        const int64_t s = t.shape[i];
+        if (s <= 0) return 0;
+        off += (lin % s) * t.stride[i];
+        lin /= s;
+    }
+    return off;
+}
+
+/* Verbatim libref/ref_gemm.h:26-36 row_stride for 2D matrix views [rows, cols]. */
+static inline int64_t row_stride(const RadTensor* t, int64_t cols) {
+    if (!t || t->rank < 2) return cols;
+    int64_t span = 1;
+    for (int i = static_cast<int>(t->rank) - 1; i >= 0; --i) {
+        span *= t->shape[i];
+        if (span == cols) return (i > 0) ? t->stride[i - 1] : cols;
+        if (span > cols) break;
+    }
+    return t->stride[t->rank - 2];
+}
+
+/* Check that trailing dimensions forming `cols` are contiguous (stride 1 along columns) and
+ * leading dimensions collapse cleanly to a uniform 2D row stride (required for cuBLASLt). */
+static inline bool is_uniform_2d(const RadTensor* t, int64_t cols, int64_t* out_ld) {
+    if (!t || t->rank == 0 || cols <= 0) return false;
+    if (t->stride[t->rank - 1] != 1) return false;
+    if (t->rank == 1) {
+        *out_ld = cols;
+        return t->shape[0] == cols;
+    }
+    int64_t span = 1;
+    int split = -1;
+    for (int i = static_cast<int>(t->rank) - 1; i >= 0; --i) {
+        if (t->shape[i] != 1 && t->stride[i] != span) return false;
+        span *= t->shape[i];
+        if (span == cols) { split = i; break; }
+        if (span > cols) return false;
+    }
+    if (split < 0) return false;
+    if (split == 0) {
+        *out_ld = cols;
+        return true;
+    }
+    const int64_t ld = t->stride[split - 1];
+    if (ld < cols) return false;
+    int64_t row_span = t->shape[split - 1];
+    for (int i = split - 2; i >= 0; --i) {
+        if (t->shape[i] != 1 && t->stride[i] != row_span * ld) return false;
+        row_span *= t->shape[i];
+    }
+    *out_ld = ld;
+    return true;
+}
 
 static inline int64_t tensor_rows_for(const RadTensor* t, int64_t width) {
     if (!t || width <= 0) return 0;
@@ -198,14 +352,10 @@ static inline int64_t tensor_rows_for(const RadTensor* t, int64_t width) {
     return (nel > 0 && nel % width == 0) ? (nel / width) : 0;
 }
 
-static inline int64_t row_pitch(const RadTensor* t, int64_t width) {
-    if (!t || t->rank == 0) return width;
-    if (t->rank == 1) return width;
-    return t->stride[t->rank - 2];
-}
-
-static inline int64_t elem_stride(const RadTensor* t) {
-    return (t && t->rank > 0) ? t->stride[t->rank - 1] : 1;
+/* Verbatim libref/ref_common.h:322-325: operand gives live row count; band parameter is a ceiling. */
+static inline int64_t band_rows(int64_t from_operand, int64_t band) {
+    if (from_operand <= 0) return 0;
+    return (band > 0 && from_operand > band) ? 0 : from_operand;
 }
 
 }  /* namespace bw */

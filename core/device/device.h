@@ -864,8 +864,6 @@ size_t  aql_code_registered(void);
 #if defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA
 /* Null when the build has CUDA but no NVIDIA GPU is visible, so the host backend runs cleanly. */
 const DeviceBackend* cuda_backend_if_present(void);
-/* Bind the thread-local stream used by optional CUDA Graph tape capture (RADIANCE_CUDA_GRAPHS=1). */
-void                 cuda_tape_bind_stream(RadStream s);
 #endif
 
 /* ------------------------------------------------------------------ the error slot */

@@ -105,9 +105,9 @@ BW_IQR_HD static inline uint32_t read_bits(const uint8_t* base, uint64_t bit_pos
     return (w >> shift) & mask;
 }
 
-/* Compute TrellisMad int8 value directly from trellis state (zero LUT read). */
+/* Compute TrellisMad int8 value directly from trellis state (24-bit multiply matching v_mad_u32_u24). */
 BW_IQR_HD static inline int8_t trellis_mad_val(uint32_t st, uint32_t A, uint32_t B) {
-    const uint32_t x = (st * A + B) & 0x3F3F3F3Fu;
+    const uint32_t x = ((st & 0xFFFFFFu) * (A & 0xFFFFFFu) + B) & 0x3F3F3F3Fu;
     const uint32_t sum = (x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + ((x >> 24) & 0xFFu);
     return static_cast<int8_t>(static_cast<int32_t>(sum) - 126);
 }

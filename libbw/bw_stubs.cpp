@@ -20,22 +20,31 @@ BW_WEAK_STUB(bw_rad_scale_rows)
 BW_WEAK_STUB(bw_rad_silu_mul)
 BW_WEAK_STUB(bw_rad_swiglu_clamped)
 BW_WEAK_STUB(bw_rad_gelu_mul)
+BW_WEAK_STUB(bw_rad_act_mul)
 BW_WEAK_STUB(bw_rad_lerp_sigmoid)
 BW_WEAK_STUB(bw_rad_embed_lookup)
+BW_WEAK_STUB(bw_rad_gather_rows)
 BW_WEAK_STUB(bw_rad_cast)
 BW_WEAK_STUB(bw_rad_rope)
 BW_WEAK_STUB(bw_rad_kv_store)
 BW_WEAK_STUB(bw_rad_attn_paged)
 BW_WEAK_STUB(bw_rad_gemm_nt)
-BW_WEAK_STUB(bw_rad_gemm_nt_fp8)
 BW_WEAK_STUB(bw_rad_logits_gemm)
 BW_WEAK_STUB(bw_rad_dequant_w4)
-BW_WEAK_STUB(bw_rad_gemm_nt_q)
+BW_WEAK_STUB(bw_rad_sample_temp)
 BW_WEAK_STUB(bw_rad_sample_topk)
+BW_WEAK_STUB(bw_rad_sample_pick)
 BW_WEAK_STUB(bw_rad_sample_argmax)
 BW_WEAK_STUB(bw_rad_hc_project)
 BW_WEAK_STUB(bw_rad_hc_cast_route)
 BW_WEAK_STUB(bw_rad_hc_cast_add)
 BW_WEAK_STUB(bw_rad_hc_token_gate_eval)
 
+extern "C" __attribute__((weak)) int bw_rad_gemm_init(const RadParam*, int, int, int, void** state) {
+    if (state) *state = nullptr;
+    return RAD_OK;
+}
+extern "C" __attribute__((weak)) int64_t bw_rad_gemm_scratch(const RadArgs*) { return 0; }
+extern "C" __attribute__((weak)) uint64_t bw_gemm_lt_hits(void) { return 0; }
+extern "C" __attribute__((weak)) uint64_t bw_gemm_fallback_hits(void) { return 0; }
 extern "C" __attribute__((weak)) void bw_gemm_shutdown(void) {}

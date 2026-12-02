@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include "advance_impl.h"
+#include "device/device.h"
 #include "rad_abi.h"
 
 namespace {
@@ -26,16 +27,28 @@ __global__ void rad_step_compact_cuda(rad::AdvanceArgs a) {
 
 extern "C" int rad_step_advance_launch(const rad::AdvanceArgs* args, void* stream) {
     if (!args || args->n_seq <= 0) return 0;
+    (void)cudaGetLastError();  /* drain any stale pre-launch error */
     const unsigned blocks = static_cast<unsigned>((args->n_seq + kThreads - 1) / kThreads);
     rad_step_advance_cuda<<<blocks, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(*args);
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        rad::device_set_error("rad_step_advance_cuda: %s (%s)", cudaGetErrorString(e), cudaGetErrorName(e));
+        return -1;
+    }
+    return 0;
 }
 
 extern "C" int rad_step_compact_launch(const rad::AdvanceArgs* args, void* stream) {
     if (!args || args->n_seq <= 0) return 0;
     const int items = rad::adv_compact_items(*args);
     if (items <= 0) return 0;
+    (void)cudaGetLastError();
     dim3 grid(static_cast<unsigned>(items), static_cast<unsigned>(args->n_seq));
     rad_step_compact_cuda<<<grid, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(*args);
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        rad::device_set_error("rad_step_compact_cuda: %s (%s)", cudaGetErrorString(e), cudaGetErrorName(e));
+        return -1;
+    }
+    return 0;
 }

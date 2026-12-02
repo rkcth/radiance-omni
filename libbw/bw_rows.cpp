@@ -53,6 +53,7 @@ static const RadOperandSpec oScaleRows[] = { OPD("x"), OPD("s"), OPD_O("add"), O
 
 static const RadOperandSpec oGateUp[] = { OPD("gate_up"), OUT("y") };
 static const RadParamSpec   pSwigluClamped[] = { P_INT("M"), P_INT("n"), P_F64("limit"), P_STR("dtype") };
+static const RadParamSpec   pActMul[] = { P_INT("M"), P_INT("n"), P_STR("act"), P_STR("dtype") };
 
 static const RadOperandSpec oLerpSigmoid[] = { OPD("a"), OPD("b"), WGT("w"), OUT("y") };
 
@@ -60,6 +61,8 @@ static const RadParamSpec   pEmbedM[] = { P_INT("M"), P_INT("n_embd"), P_INT("n_
                                           P_STR("dtype"), P_INTO("vocab_offset"),
                                           P_F64O("wscale"), P_F64O("mult") };
 static const RadOperandSpec oEmbed[]  = { OPD("tokens"), WGT("wte"), OUT("x") };
+
+static const RadOperandSpec oGather[] = { OPD("x"), OPD("idx"), OUT("y") };
 
 static const RadParamSpec   pCast[]  = { P_INT("M"), P_INT("n"), P_STR("from"), P_STR("to") };
 static const RadOperandSpec oUnary[] = { OPD("x"), OUT("y") };
@@ -101,18 +104,12 @@ static const RadOperandSpec oLogits[] = { OPD("x"), WGT("lm_head"), OUT("logits"
 static const RadParamSpec   pDequantW4[] = { P_INT("N"), P_INT("K"), P_INT("group"), P_STR("dtype"), P_INT("twos") };
 static const RadOperandSpec oDequantW4[] = { WGT("wq"), WGT("ws"), OUT("y") };
 
-static const RadParamSpec pGemmQ[] = {
-    P_INT("M"), P_INT("N"), P_INT("K"), P_INT("group"), P_STR("dtype"),
-    P_INTO("pb1"), P_INTO("pb2"), P_INTO("split_n"), P_INTO("w_rb")
-};
-static const RadOperandSpec oGemmQ[] = {
-    OPD("a"), OPD_O("a_scale"), WGT("b"), WGT("b_scale"), OUT("y"), OPD_O("a_sum"), WGT_O("b_ref")
-};
-
-static const RadParamSpec   pTopk[]   = { P_INT("M"), P_INT("n_vocab"), P_INTO("vocab_off") };
-static const RadOperandSpec oTopk[]   = { OPD("logits"), OPD("params"), OUT("cand_idx"), OUT("cand_val"), OUT_O("pairs") };
-
 static const RadParamSpec   pMVocab[] = { P_INT("M"), P_INT("n_vocab") };
+static const RadParamSpec   pMCand[]  = { P_INT("M"), P_INT("n_cand") };
+static const RadParamSpec   pTopk[]   = { P_INT("M"), P_INT("n_vocab"), P_INTO("vocab_off") };
+static const RadOperandSpec oTemp[]   = { INOUT("logits"), OPD("params") };
+static const RadOperandSpec oTopk[]   = { OPD("logits"), OPD("params"), OUT("cand_idx"), OUT("cand_val"), OUT_O("pairs") };
+static const RadOperandSpec oPick[]   = { OPD("cand_idx"), OPD("cand_val"), OPD("params"), OUT("token") };
 static const RadOperandSpec oArgmax[] = { OPD("logits"), OPD("params"), OUT("token") };
 
 static const RadParamSpec pHcProject[] = {
@@ -160,17 +157,20 @@ static const RadOpSchema kBwSchemas[] = {
     { "silu_mul",           ARR(pMnD),             ARR(oGateUp),          "SwiGLU (silu(gate)*up) on Blackwell sm_120." },
     { "swiglu_clamped",     ARR(pSwigluClamped),   ARR(oGateUp),          "Clamped SwiGLU on Blackwell sm_120." },
     { "gelu_mul",           ARR(pMnD),             ARR(oGateUp),          "GeGLU (gelu(gate)*up) on Blackwell sm_120." },
+    { "act_mul",            ARR(pActMul),          ARR(oBinary),          "Activation(a) * b on Blackwell sm_120." },
     { "lerp_sigmoid",       ARR(pMnD),             ARR(oLerpSigmoid),     "Ripple/Ricursive lerp(a, b, rd(sigmoid(w[0]))) on Blackwell sm_120." },
     { "embed_lookup",       ARR(pEmbedM),          ARR(oEmbed),           "Embedding gather on Blackwell sm_120." },
+    { "gather_rows",        ARR(pMnD),             ARR(oGather),          "Row gather on Blackwell sm_120." },
     { "cast",               ARR(pCast),            ARR(oUnary),           "Exact RTNE dtype cast on Blackwell sm_120." },
     { "rope",               ARR(pRope),            ARR(oRope),            "Rotary position embedding on Blackwell sm_120." },
     { "kv_store",           ARR(pKvStore),         ARR(oKvStore),         "Paged KV cache store on Blackwell sm_120." },
     { "attn_paged",         ARR(pAttnPaged),       ARR(oAttnPaged),       "Paged FlashAttention-style warp-cooperative attention on Blackwell sm_120." },
-    { "gemm_nt",            ARR(pGemm),            ARR(oGemm),            "cuBLASLt BF16/FP16/F32/FP8 dense GEMM (Y = A @ B^T) on Blackwell sm_120." },
+    { "gemm_nt",            ARR(pGemm),            ARR(oGemm),            "cuBLASLt BF16/FP16/F32 dense GEMM (Y = A @ B^T) on Blackwell sm_120." },
     { "logits_gemm",        ARR(pLogits),          ARR(oLogits),          "cuBLASLt LM head logits projection on Blackwell sm_120." },
     { "dequant_w4",         ARR(pDequantW4),       ARR(oDequantW4),       "4-bit fragment-order dequantization on Blackwell sm_120." },
-    { "gemm_nt_q",          ARR(pGemmQ),           ARR(oGemmQ),           "Quantized & IQR-trellis GEMM on Blackwell sm_120." },
+    { "sample_temp",        ARR(pMVocab),          ARR(oTemp),            "Per-row temperature scaling on Blackwell sm_120." },
     { "sample_topk",        ARR(pTopk),            ARR(oTopk),            "Top-k logit selection on Blackwell sm_120." },
+    { "sample_pick",        ARR(pMCand),           ARR(oPick),            "Seeded inverse-CDF sampling on Blackwell sm_120." },
     { "sample_argmax",      ARR(pMVocab),          ARR(oArgmax),          "Greedy argmax sampling on Blackwell sm_120." },
     { "hc_project",         ARR(pHcProject),       ARR(oHcProject),       "Control-vector projection & CAST conditional probe on Blackwell sm_120." },
     { "hc_cast_route",      ARR(pHcCastRoute),     ARR(oHcCastRoute),     "CAST v3+ ridge router (full-stream + OOD whitening) on Blackwell sm_120." },
@@ -183,6 +183,10 @@ static const RadOpSchema kBwSchemas[] = {
 static const RadConstraint cFloatDt[] = {
     { "dtype", RAD_C_IN, 0, "bf16,f16,f32" },
 };
+static const RadConstraint cActMul[] = {
+    { "act",   RAD_C_IN, 0, "silu,gelu,gelu_tanh,sigmoid,quick_gelu,relu" },
+    { "dtype", RAD_C_IN, 0, "bf16,f16,f32" },
+};
 static const RadConstraint cFloatCast[] = {
     { "from", RAD_C_IN, 0, "bf16,f16,f32,fp8_e4m3" },
     { "to",   RAD_C_IN, 0, "bf16,f16,f32,fp8_e4m3" },
@@ -190,18 +194,9 @@ static const RadConstraint cFloatCast[] = {
 static const RadConstraint cGemmDense[] = {
     { "dtype", RAD_C_IN, 0, "bf16,f16,f32" },
 };
-static const RadConstraint cGemmFp8[] = {
-    { "dtype", RAD_C_IN, 0, "fp8_e4m3" },
-};
 static const RadConstraint cKvStore[] = {
     { "block_size", RAD_C_EQ, 16, nullptr },
     { "kv_dtype",   RAD_C_IN,  0, "bf16,f16,fp8_e4m3,i8" },
-};
-static const RadConstraint cAttnPaged[] = {
-    { "block_size", RAD_C_EQ,  16, nullptr },
-    { "head_dim",   RAD_C_IN,   0, nullptr }, /* handled via range below */
-    { "q_dtype",    RAD_C_IN,   0, "bf16,f16,f32" },
-    { "kv_dtype",   RAD_C_IN,   0, "bf16,f16,fp8_e4m3,i8" },
 };
 static const RadConstraint cAttnPagedClean[] = {
     { "block_size", RAD_C_EQ, 16, nullptr },
@@ -215,9 +210,6 @@ static const RadConstraint cAttnPagedClean[] = {
 static const RadConstraint cDequantW4[] = {
     { "dtype", RAD_C_IN, 0, "bf16,f16,f32" },
 };
-static const RadConstraint cGemmQ[] = {
-    { "dtype", RAD_C_IN, 0, "iq4r,iq8r,iq6r,w8a16,w4a16,i8" },
-};
 static const RadConstraint cScaleRows[] = {
     { "act",   RAD_C_IN, 0, "sigmoid,none" },
     { "dtype", RAD_C_IN, 0, "bf16,f16,f32" },
@@ -229,16 +221,16 @@ static const RadConstraint cNone[] = {
     { "M", RAD_C_GE, 1, nullptr },
 };
 
-/* Silence unused helper if refactored */
-static inline void bw_unused_guard() { (void)cAttnPaged; }
-
-#define BW_ROW(name_, op_, fam_, doc_, prio_, c_, fn_, sh_, caps_) { \
-    name_, op_, fam_, doc_, "any", "bf16,f16,f32",                  \
-    RAD_DOMAIN_DEVICE, prio_,                                       \
-    ARR(c_), nullptr, 0, nullptr,                                   \
-    nullptr, nullptr, fn_, nullptr, nullptr, nullptr,               \
-    sh_, nullptr, nullptr, caps_                                    \
+#define BW_ROW_EX(name_, op_, fam_, doc_, prio_, c_, init_, fn_, scratch_, sh_, caps_) { \
+    name_, op_, fam_, doc_, "any", "bf16,f16,f32",                                       \
+    RAD_DOMAIN_DEVICE, prio_,                                                            \
+    ARR(c_), nullptr, 0, nullptr,                                                        \
+    init_, nullptr, fn_, scratch_, nullptr, nullptr,                                     \
+    sh_, nullptr, nullptr, caps_                                                         \
 }
+
+#define BW_ROW(name_, op_, fam_, doc_, prio_, c_, fn_, sh_, caps_) \
+    BW_ROW_EX(name_, op_, fam_, doc_, prio_, c_, nullptr, fn_, nullptr, sh_, caps_)
 
 static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_rmsnorm",            "rmsnorm",            "norm",   "sm_120 RMSNorm",              BW_PRIO_ONLY,       cFloatDt,        bw_rad_rmsnorm,            bw_shape_rmsnorm,            0),
@@ -251,18 +243,20 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_silu_mul",           "silu_mul",           "elem",   "sm_120 SwiGLU",               BW_PRIO_ONLY,       cFloatDt,        bw_rad_silu_mul,           bw_shape_silu_mul,           0),
     BW_ROW("bw_swiglu_clamped",     "swiglu_clamped",     "elem",   "sm_120 clamped SwiGLU",       BW_PRIO_ONLY,       cFloatDt,        bw_rad_swiglu_clamped,     bw_shape_swiglu_clamped,     0),
     BW_ROW("bw_gelu_mul",           "gelu_mul",           "elem",   "sm_120 GeGLU",                BW_PRIO_ONLY,       cFloatDt,        bw_rad_gelu_mul,           bw_shape_gelu_mul,           0),
+    BW_ROW("bw_act_mul",            "act_mul",            "elem",   "sm_120 act(a)*b",             BW_PRIO_ONLY,       cActMul,         bw_rad_act_mul,            bw_shape_act_mul,            0),
     BW_ROW("bw_lerp_sigmoid",       "lerp_sigmoid",       "elem",   "sm_120 Ripple lerp_sigmoid",  BW_PRIO_ONLY,       cFloatDt,        bw_rad_lerp_sigmoid,       bw_shape_lerp_sigmoid,       0),
     BW_ROW("bw_embed_lookup",       "embed_lookup",       "elem",   "sm_120 embedding gather",     BW_PRIO_ONLY,       cFloatDt,        bw_rad_embed_lookup,       bw_shape_embed_lookup,       0),
+    BW_ROW("bw_gather_rows",        "gather_rows",        "elem",   "sm_120 row gather",           BW_PRIO_ONLY,       cFloatDt,        bw_rad_gather_rows,        bw_shape_gather_rows,        0),
     BW_ROW("bw_cast",               "cast",               "elem",   "sm_120 RTNE dtype cast",      BW_PRIO_ONLY,       cFloatCast,      bw_rad_cast,               bw_shape_cast,               0),
     BW_ROW("bw_rope",               "rope",               "attn",   "sm_120 RoPE (neox/gptj/mrope)", BW_PRIO_ONLY,     cRope,           bw_rad_rope,               bw_shape_rope,               0),
     BW_ROW("bw_kv_store",           "kv_store",           "attn",   "sm_120 paged KV store",       BW_PRIO_ONLY,       cKvStore,        bw_rad_kv_store,           bw_shape_kv_store,           0),
     BW_ROW("bw_attn_paged",         "attn_paged",         "attn",   "sm_120 paged FlashAttention", BW_PRIO_ATTN_PAGED, cAttnPagedClean, bw_rad_attn_paged,         bw_shape_attn_paged,         0),
-    BW_ROW("bw_gemm_nt",            "gemm_nt",            "gemm",   "sm_120 cuBLASLt dense GEMM",  BW_PRIO_GEMM_DENSE, cGemmDense,      bw_rad_gemm_nt,            bw_shape_gemm_nt,            0),
-    BW_ROW("bw_gemm_nt_fp8",        "gemm_nt",            "gemm",   "sm_120 cuBLASLt FP8 GEMM",    BW_PRIO_GEMM_FP8,   cGemmFp8,        bw_rad_gemm_nt_fp8,        bw_shape_gemm_nt,            0),
-    BW_ROW("bw_logits_gemm",        "logits_gemm",        "gemm",   "sm_120 cuBLASLt logits GEMM", BW_PRIO_LOGITS,     cGemmDense,      bw_rad_logits_gemm,        bw_shape_logits_gemm,        0),
+    BW_ROW_EX("bw_gemm_nt",         "gemm_nt",            "gemm",   "sm_120 cuBLASLt dense GEMM",  BW_PRIO_GEMM_DENSE, cGemmDense,      bw_rad_gemm_init, bw_rad_gemm_nt,     bw_rad_gemm_scratch, bw_shape_gemm_nt,     0),
+    BW_ROW_EX("bw_logits_gemm",     "logits_gemm",        "gemm",   "sm_120 cuBLASLt logits GEMM", BW_PRIO_LOGITS,     cGemmDense,      bw_rad_gemm_init, bw_rad_logits_gemm, bw_rad_gemm_scratch, bw_shape_logits_gemm, 0),
     BW_ROW("bw_dequant_w4",         "dequant_w4",         "quant",  "sm_120 W4 dequant",           BW_PRIO_ONLY,       cDequantW4,      bw_rad_dequant_w4,         bw_shape_dequant_w4,         0),
-    BW_ROW("bw_gemm_nt_q",          "gemm_nt_q",          "quant",  "sm_120 IQR-trellis/W8 GEMM",  BW_PRIO_GEMM_QUANT, cGemmQ,          bw_rad_gemm_nt_q,          bw_shape_gemm_nt_q,          0),
+    BW_ROW("bw_sample_temp",        "sample_temp",        "sample", "sm_120 temperature scaling",  BW_PRIO_ONLY,       cNone,           bw_rad_sample_temp,        bw_shape_sample_temp,        0),
     BW_ROW("bw_sample_topk",        "sample_topk",        "sample", "sm_120 top-k sampler",        BW_PRIO_ONLY,       cNone,           bw_rad_sample_topk,        bw_shape_sample_topk,        0),
+    BW_ROW("bw_sample_pick",        "sample_pick",        "sample", "sm_120 seeded inverse-CDF",   BW_PRIO_ONLY,       cNone,           bw_rad_sample_pick,        bw_shape_sample_pick,        0),
     BW_ROW("bw_sample_argmax",      "sample_argmax",      "sample", "sm_120 greedy argmax",        BW_PRIO_ONLY,       cNone,           bw_rad_sample_argmax,      bw_shape_sample_argmax,      0),
     BW_ROW("bw_hc_project",         "hc_project",         "norm",   "sm_120 HATS/cvec projection", BW_PRIO_ONLY,       cFloatDt,        bw_rad_hc_project,         bw_shape_hc_project,         RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD),
     BW_ROW("bw_hc_cast_route",      "hc_cast_route",      "norm",   "sm_120 CAST v3+ router",      BW_PRIO_ONLY,       cFloatDt,        bw_rad_hc_cast_route,      bw_shape_hc_cast_route,      0),
@@ -273,7 +267,6 @@ static const RadKernelInfo kBwKernels[] = {
 extern "C" {
 
 int rad_kernel_schema_count(void) {
-    bw_unused_guard();
     return (int)(sizeof(kBwSchemas) / sizeof(kBwSchemas[0]));
 }
 
