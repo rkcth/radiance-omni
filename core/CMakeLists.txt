@@ -135,6 +135,18 @@ if(RAD_HIP_FOUND)
   endforeach()
 endif()
 
+if(RAD_CUDA_FOUND)
+  target_compile_definitions(rad_core PUBLIC RAD_HAVE_CUDA=1)
+  target_link_libraries(rad_core PUBLIC CUDA::cudart)
+  target_sources(rad_core PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/sched/advance.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab.cu)
+  set_target_properties(rad_core PROPERTIES
+    CUDA_STANDARD 17
+    CUDA_STANDARD_REQUIRED ON
+    CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+endif()
+
 # The engine binary. core/main.cpp is owned by the engine component.
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp)
   add_executable(radiance main.cpp)

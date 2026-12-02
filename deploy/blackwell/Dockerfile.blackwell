@@ -1,0 +1,86 @@
+# Dockerfile.blackwell -- Native NVIDIA Blackwell (sm_120) CUDA build & test container for Radiance.
+#
+# Targets BOTH:
+#   - NVIDIA RTX PRO 6000 (96 GB, GB202, sm_120) on Cloud Run / workstation
+#   - NVIDIA RTX 5070 Ti  (16 GB GDDR7, GB203, sm_120) consumer desktop
+# via CMAKE_CUDA_ARCHITECTURES="120;120-virtual" (native sm_120 SASS + forward-compatible PTX).
+#
+# Build verification runs real nvcc 12.8 + cublasLt + schema sync + catalogue selftest during build.
+FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      clang \
+      libomp-dev \
+      cmake \
+      ninja-build \
+      pkg-config \
+      python3 \
+      ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY . /src
+
+# Build core engine + libbw (sm_120 CUDA) + libref + libavx + rad-schemas + bw_selftest.
+# Host C++20 uses clang++ (matches Radiance's toolchain); CUDA device units use nvcc 12.8 with
+# g++ as CUDA host compiler (officially supported by CUDA 12.8 on Ubuntu 24.04).
+RUN cmake -B /build -G Ninja \
+      -DCMAKE_C_COMPILER=clang \
+      -DCMAKE_CXX_COMPILER=clang++ \
+      -DCMAKE_CUDA_HOST_COMPILER=g++ \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DRADIANCE_CUDA=ON \
+      -DRAD_WITH_HIP=OFF \
+      -DRAD_WITH_FFMPEG=OFF \
+      -DRAD_BUILD_TESTS=ON \
+      -DCMAKE_CUDA_ARCHITECTURES="120;120-virtual" \
+ && cmake --build /build --target \
+      radiance \
+      libbw \
+      libref \
+      libquant \
+      libavx \
+      rad-schemas \
+      bw_selftest \
+      qwen35_bf16 qwen35_fp8 gemma4 gemma4_bf16 qwen4exp_fp8 ricursive \
+      abi_layout_test cvec_test projection_test ricursive_arch_test \
+      -j"$(nproc)"
+
+# Offline build-time verification: schema sync, OPS.md check, ABI layout check, and plugin catalogue.
+RUN /src/tests/kernel_schema_sync.sh /build/bin/rad-schemas \
+      /build/radiance_home/kernels/libbw.so \
+      /build/radiance_home/kernels/libref.so \
+      /build/radiance_home/kernels/libavx.so \
+ && /src/tools/ops_doc_check.sh /src/docs/OPS.md /build/bin/rad-schemas \
+      /build/radiance_home/kernels/libbw.so \
+      /build/radiance_home/kernels/libref.so \
+      /build/radiance_home/kernels/libavx.so \
+ && /build/bin/bw_selftest --catalogue-only /build/radiance_home/kernels/libbw.so \
+ && RADIANCE_HOME=/build/radiance_home CUDA_VISIBLE_DEVICES="" /build/tests/abi_layout_test \
+ && RADIANCE_HOME=/build/radiance_home CUDA_VISIBLE_DEVICES="" /build/tests/cvec_test \
+ && RADIANCE_HOME=/build/radiance_home CUDA_VISIBLE_DEVICES="" /build/tests/ricursive_arch_test
+
+# ------------------------------------------------------------------ runtime image
+FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
+
+# libcublas-12-8 (including libcublasLt) is already preinstalled in nvidia/cuda:12.8.1-runtime.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libomp5 \
+      libgomp1 \
+      ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV RADIANCE_HOME=/opt/radiance/share/radiance
+ENV PATH="/opt/radiance/bin:${PATH}"
+
+WORKDIR /opt/radiance
+COPY --from=builder /build/bin/radiance /opt/radiance/bin/radiance
+COPY --from=builder /build/bin/bw_selftest /opt/radiance/bin/bw_selftest
+COPY --from=builder /build/bin/rad-schemas /opt/radiance/bin/rad-schemas
+COPY --from=builder /build/radiance_home /opt/radiance/share/radiance
+
+# Default entrypoint runs live Blackwell parity selftest (libbw vs libref) on RTX PRO 6000 / RTX 5070 Ti.
+# Override command with `radiance serve ...` to serve models directly.
+CMD ["bw_selftest", "/opt/radiance/share/radiance/kernels/libbw.so", "/opt/radiance/share/radiance/kernels/libref.so"]

@@ -102,6 +102,16 @@ static const DeviceBackend* select_backend() {
         warn_cwsr_off();
         return b;
     }
+#endif
+#if defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA
+    if (const DeviceBackend* b = cuda_backend_if_present()) {
+        RAD_INFO("device: CUDA backend, %d device(s) [%s]", b->count(),
+                 device_inventory(b).c_str());
+        return b;
+    }
+    RAD_INFO("device: built with CUDA but no NVIDIA GPU is visible -- using the host backend");
+#endif
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
     RAD_INFO("device: built with HIP but no device is visible -- using the host backend");
     g_host_beside_hip = *host_backend();
     g_host_beside_hip.code_mark = aql_code_registered;

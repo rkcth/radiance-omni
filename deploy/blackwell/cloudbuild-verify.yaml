@@ -1,0 +1,19 @@
+# Google Cloud Build compile & test verification for Radiance Blackwell (sm_120;120-virtual).
+# Verifies real nvcc 12.8 compilation of cuda_device.cpp, advance.cu, wtab.cu, all libbw/*.cu
+# units, cublasLt linkage, bw_selftest, kernel_schema_sync, ops_doc_check, and unit tests.
+# Submit from repo root:
+#   gcloud builds submit --project=radiance-gpu-lab-2612 \
+#     --config=deploy/blackwell/cloudbuild-verify.yaml .
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -f
+      - deploy/blackwell/Dockerfile.blackwell
+      - -t
+      - radiance-blackwell-sm120:verify
+      - .
+options:
+  machineType: E2_HIGHCPU_32
+  logging: CLOUD_LOGGING_ONLY
+timeout: 1800s

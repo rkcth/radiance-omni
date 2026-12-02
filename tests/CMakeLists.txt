@@ -158,7 +158,7 @@ set(RAD_TEST_OMP_ENV "OMP_WAIT_POLICY=passive" "OMP_NUM_THREADS=${RAD_TEST_OMP_T
 set(RAD_TEST_CARD_ENV "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home" ${RAD_TEST_OMP_ENV}
                       "RAD_TEST_STRICT=1" "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp"
                       ${RAD_TEST_SAN_ENV})
-set(RAD_TEST_ENV ${RAD_TEST_CARD_ENV} "ROCR_VISIBLE_DEVICES=99")
+set(RAD_TEST_ENV ${RAD_TEST_CARD_ENV} "ROCR_VISIBLE_DEVICES=99" "CUDA_VISIBLE_DEVICES=")
 
 # Binaries that need more CPU than the default budget, and what costs it. Lower an entry when its
 # cost comes down, so the tripwire stays tight.
@@ -1114,6 +1114,11 @@ endif()
 if(TARGET glm)
   list(APPEND RAD_OPSDOC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/glm.so)
 endif()
+if(TARGET libbw)
+  list(APPEND RAD_OPSDOC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/libbw.so)
+elseif(TARGET bw_schema_probe)
+  list(APPEND RAD_OPSDOC_PLUGINS ${RAD_PLUGIN_OUT}/testkernels/bw_schema_probe.so)
+endif()
 add_test(NAME ops_doc
          COMMAND ${CMAKE_SOURCE_DIR}/tools/ops_doc_check.sh
                  ${CMAKE_SOURCE_DIR}/docs/OPS.md $<TARGET_FILE:rad-schemas>
@@ -1128,11 +1133,14 @@ set_tests_properties(ops_doc PROPERTIES
 # libr3d and libhalo are only loaded beside the others where a build has gfx11 targets (the image
 # builds all five). tests/kernel_schema_sync.sh diffs every one this build produced at once.
 set(RAD_SCHEMA_SYNC_PLUGINS)
-foreach(p libref libavx libr4d libr3d libhalo glm spechub lora_plain exl3i)
+foreach(p libref libavx libr4d libr3d libhalo libbw glm spechub lora_plain exl3i)
   if(TARGET ${p})
     list(APPEND RAD_SCHEMA_SYNC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/${p}.so)
   endif()
 endforeach()
+if(TARGET bw_schema_probe)
+  list(APPEND RAD_SCHEMA_SYNC_PLUGINS ${RAD_PLUGIN_OUT}/testkernels/bw_schema_probe.so)
+endif()
 add_test(NAME kernel_schema_sync
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/kernel_schema_sync.sh $<TARGET_FILE:rad-schemas>
                  ${RAD_SCHEMA_SYNC_PLUGINS})

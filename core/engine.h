@@ -1055,6 +1055,11 @@ private:
                     std::string* err);
     int  cvec_copy(int slot, const std::vector<float>& rows, const std::vector<float>& cond_rec,
                    std::string* err);
+    CvecSlots::Writer cvec_writer() {
+        return [this](int slot, const std::vector<float>& rows, std::string* err) {
+            return cvec_write(slot, rows, {}, err);
+        };
+    }
     CvecSlots::CondWriter cvec_cond_writer() {
         return [this](int slot, const std::vector<float>& rows, const std::vector<float>& cond_rec,
                       std::string* err) {

@@ -1,0 +1,19 @@
+# Google Cloud Build pipeline for Radiance Blackwell (sm_120) CUDA container.
+# Submit from repository root:
+#   gcloud builds submit --project=radiance-gpu-lab-2612 \
+#     --config=deploy/blackwell/cloudbuild.yaml .
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -f
+      - deploy/blackwell/Dockerfile.blackwell
+      - -t
+      - us-central1-docker.pkg.dev/$PROJECT_ID/radiance/radiance-blackwell-sm120:$SHORT_SHA
+      - -t
+      - us-central1-docker.pkg.dev/$PROJECT_ID/radiance/radiance-blackwell-sm120:latest
+      - .
+options:
+  machineType: E2_HIGHCPU_32
+  logging: CLOUD_LOGGING_ONLY
+timeout: 1800s

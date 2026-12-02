@@ -1,0 +1,816 @@
+/* bw_hc.cu -- HATS / CAST v3+ & Code-000 CUDA kernels for NVIDIA Blackwell sm_120:
+ *   - hc_project         (control vector projection/add + dual per-stream layout + conditional probe)
+ *   - hc_cast_route      (ridge router + full-stream router + OOD whitening modes 0/1/2 + top-2)
+ *   - hc_cast_add        (phase-gated steering + modes 0..4 incl. expert_target_cos + token gates)
+ *   - hc_token_gate_eval (commit-only read-only Leaky-PID + Code-000 soft-ramp token_gates)
+ *
+ * Numeric contract: double-precision inner reductions matching libref/ref_hc.cpp bit-for-bit!
+ */
+#include "bw_common.cuh"
+
+#include <cmath>
+
+namespace {
+
+__device__ __forceinline__ int32_t bw_f32_as_i32(float f) {
+    return static_cast<int32_t>(__float_as_int(f));
+}
+__device__ __forceinline__ float bw_i32_as_f32(int32_t i) {
+    return __int_as_float(i);
+}
+
+/* ================================================================== hc_project */
+
+template <int kThreads>
+__global__ void bw_hc_project_cond_probe_kernel(const void* h, const int32_t* cond_on,
+                                                const float* ctbl, void* cond_state,
+                                                int64_t rows, int64_t n, int64_t hc,
+                                                int64_t h_pitch, uint32_t h_dt,
+                                                int64_t layer_idx, int64_t cond_slots,
+                                                int64_t cond_stride) {
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    if (r >= rows) return;
+    const int32_t cflag = cond_on[r];
+    if ((cflag & 0xF) != 2) return;
+    const int64_t slot = (cflag >> 16) & 0xFF;
+    const int64_t card = (cflag >> 8) & 0xFF;
+    if (slot < 0 || slot >= cond_slots || card < 0 || card >= 256) return;
+
+    const float* rec = ctbl + slot * cond_stride;
+    const int32_t clayer = bw_f32_as_i32(rec[0]);
+    if (clayer < 1 || clayer != static_cast<int32_t>(layer_idx)) return;
+
+    const float tau    = rec[1];
+    const bool  invert = bw_f32_as_i32(rec[2]) != 0;
+    const bool  has_mu = bw_f32_as_i32(rec[3]) != 0;
+    const float* chat  = rec + 16;
+    const float* mu    = rec + 16 + n;
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    const int64_t hb   = r * h_pitch;
+
+    double dot = 0.0, ss = 0.0;
+    for (int64_t j = threadIdx.x; j < n; j += kThreads) {
+        float hv = 0.0f;
+        for (int64_t c = 0; c < hc; ++c) hv += bw::ld_dt(h_dt, h, hb + c * n + j);
+        const float d = hv * inv_hc - (has_mu ? mu[j] : 0.0f);
+        dot += static_cast<double>(d) * static_cast<double>(chat[j]);
+        ss  += static_cast<double>(d) * static_cast<double>(d);
+    }
+    dot = bw::block_sum_f64<kThreads>(dot);
+    ss  = bw::block_sum_f64<kThreads>(ss);
+
+    if (threadIdx.x == 0) {
+        const float score = static_cast<float>(dot / sqrt(ss + 1e-12));
+        const int32_t act = (invert ? (score <= tau) : (score >= tau)) ? 1 : 0;
+        const size_t idx = static_cast<size_t>(card * cond_slots + slot);
+        int32_t* cact_p = static_cast<int32_t*>(cond_state);
+        float*   csc_p  = static_cast<float*>(cond_state) + static_cast<size_t>(256 * cond_slots);
+        cact_p[idx] = act;
+        csc_p[idx]  = score;
+    }
+}
+
+template <int kThreads>
+__global__ void bw_hc_project_apply_kernel(void* h, const float* v, const int32_t* on,
+                                           const int32_t* cond_on, const float* ctbl,
+                                           const int32_t* cact_p,
+                                           int64_t rows, int64_t n, int64_t hc,
+                                           int64_t h_pitch, uint32_t h_dt,
+                                           int64_t vstride, float scale,
+                                           int has_cond, int64_t layer_idx,
+                                           int64_t cond_slots, int64_t cond_stride) {
+    const int64_t k = static_cast<int64_t>(blockIdx.x);
+    if (k >= rows * hc) return;
+    const int64_t r = k / hc;
+    const int64_t c = k % hc;
+    const int32_t sw = on[r];
+    if (sw == 0) return;
+
+    if (has_cond) {
+        const int32_t cflag = cond_on[r];
+        if (cflag != 0) {
+            const int ph = cflag & 0xF;
+            const int64_t slot = (cflag >> 16) & 0xFF;
+            const int64_t card = (cflag >> 8) & 0xFF;
+            if (slot < 0 || slot >= cond_slots || card < 0 || card >= 256 || ph == 1) return;
+            if (ph == 2) {
+                const int32_t clayer = bw_f32_as_i32(ctbl[slot * cond_stride]);
+                if (clayer < 1 || layer_idx < static_cast<int64_t>(clayer)) return;
+            }
+            if (cact_p[card * cond_slots + slot] == 0) return;
+        }
+    }
+
+    const int64_t hb = r * h_pitch + c * n;
+    if (sw < 0) {
+        const float* vp = v + (-sw - 1) + c * vstride;
+        for (int64_t i = threadIdx.x; i < n; i += kThreads) {
+            const float hv = bw::ld_dt(h_dt, h, hb + i);
+            bw::st_dt(h_dt, h, hb + i, hv + scale * vp[i]);
+        }
+        return;
+    }
+    const float* vp = v + (sw - 1) + c * vstride;
+    double acc = 0.0;
+    for (int64_t i = threadIdx.x; i < n; i += kThreads) {
+        acc += static_cast<double>(bw::ld_dt(h_dt, h, hb + i)) * static_cast<double>(vp[i]);
+    }
+    acc = bw::block_sum_f64<kThreads>(acc);
+    const float g = static_cast<float>(acc * static_cast<double>(scale));
+    for (int64_t i = threadIdx.x; i < n; i += kThreads) {
+        const float hv = bw::ld_dt(h_dt, h, hb + i);
+        bw::st_dt(h_dt, h, hb + i, hv - g * vp[i]);
+    }
+}
+
+/* ================================================================== hc_cast_route */
+
+template <int kThreads>
+__global__ void bw_hc_cast_route_kernel(const void* h, const float* rt, const int32_t* on,
+                                        int32_t* sr, int32_t* tr, int64_t tok_cap,
+                                        float* ood_out, int64_t ood_cap,
+                                        int64_t rows, int64_t n, int64_t hc, int64_t h_pitch,
+                                        uint32_t h_dt, int n_routes, int max_slots,
+                                        float min_margin, float soft_margin, float top2_min_score,
+                                        int ood_rank, int ood_whiten, int full_stream) {
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    if (r >= rows) return;
+
+    const int32_t flag = on[r];
+    const bool per_tok = (flag & 0x10) != 0;
+    const int ph = flag & 0xF;
+    if (!per_tok && ph != 1 && ph != 5 && ph != 6) return;
+    if (per_tok && ph == 0) return;
+
+    const int slot = (flag >> 8) & 0xFFF;
+    const bool write_tok  = per_tok && (tr != nullptr) && (r < tok_cap);
+    const bool write_slot = (!per_tok || ph == 1 || ph == 5) &&
+                            slot >= 0 && slot < max_slots && (!per_tok || slot < 256);
+    if (!write_tok && !write_slot) return;
+
+    const int64_t rw = full_stream ? (hc * n) : n;
+    const int64_t hb = r * h_pitch;
+    const double inv_hc = 1.0 / static_cast<double>(hc);
+
+    auto load_centered = [=] __device__ (int64_t j) -> double {
+        if (full_stream) {
+            return static_cast<double>(bw::ld_dt(h_dt, h, hb + j)) - static_cast<double>(rt[j]);
+        }
+        double hv = 0.0;
+        for (int64_t c = 0; c < hc; ++c) hv += static_cast<double>(bw::ld_dt(h_dt, h, hb + c * n + j));
+        return hv * inv_hc - static_cast<double>(rt[j]);
+    };
+
+    double ss = 0.0;
+    for (int64_t j = threadIdx.x; j < rw; j += kThreads) {
+        const double d = load_centered(j);
+        ss += d * d;
+    }
+    ss = bw::block_sum_f64<kThreads>(ss);
+    const double inv_norm = 1.0 / sqrt(ss + 1e-12);
+
+    /* Optional OOD subspace abstention (with optional diagonal whitening mode 1/2). */
+    if (ood_rank > 0 || ood_whiten > 0) {
+        const float* ood_hdr = rt + (1 + n_routes) * rw + 2 * n_routes;
+        const double tau_ood = static_cast<double>(ood_hdr[0]);
+        const float* u_ood   = ood_hdr + 1;
+        const float* ws      = (ood_whiten > 0) ? (u_ood + static_cast<int64_t>(ood_rank) * rw) : nullptr;
+
+        double norm_sq = ss;
+        if (ws) {
+            double ss_w = 0.0;
+            for (int64_t j = threadIdx.x; j < rw; j += kThreads) {
+                const double wd = load_centered(j) * static_cast<double>(ws[j]);
+                ss_w += wd * wd;
+            }
+            norm_sq = bw::block_sum_f64<kThreads>(ss_w);
+        }
+        const bool ood_norm = (ood_whiten != 2);
+        const double s_ood  = ood_norm ? (1.0 / sqrt(norm_sq + 1e-12)) : 1.0;
+        const double z_sq   = ood_norm ? (norm_sq * s_ood * s_ood) : norm_sq;
+        double proj_sq = 0.0;
+        for (int k = 0; k < ood_rank; ++k) {
+            const float* uk = u_ood + static_cast<int64_t>(k) * rw;
+            double acc = 0.0;
+            for (int64_t j = threadIdx.x; j < rw; j += kThreads) {
+                double d = load_centered(j);
+                if (ws) d *= static_cast<double>(ws[j]);
+                acc += d * static_cast<double>(uk[j]);
+            }
+            acc = bw::block_sum_f64<kThreads>(acc);
+            const double pk = acc * s_ood;
+            proj_sq += pk * pk;
+        }
+        const double rem = z_sq - proj_sq;
+        const double d_ood = sqrt(rem > 0.0 ? rem : 0.0);
+        if (threadIdx.x == 0 && write_slot && ood_out && slot < ood_cap) {
+            ood_out[slot] = static_cast<float>(d_ood);
+        }
+        if (tau_ood > 0.0 && d_ood > tau_ood) {
+            if (threadIdx.x == 0) {
+                if (write_tok)  tr[r]    = -1;
+                if (write_slot) sr[slot] = -1;
+            }
+            return;
+        }
+    }
+
+    const float* bias = rt + (1 + n_routes) * rw;
+    __shared__ double s_scores[16];
+    for (int c = 0; c < n_routes; ++c) {
+        const float* wc = rt + static_cast<int64_t>(1 + c) * rw;
+        double acc = 0.0;
+        for (int64_t j = threadIdx.x; j < rw; j += kThreads) {
+            acc += load_centered(j) * static_cast<double>(wc[j]);
+        }
+        acc = bw::block_sum_f64<kThreads>(acc);
+        if (threadIdx.x == 0) s_scores[c] = static_cast<double>(bias[c]) + acc * inv_norm;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        int best1_r = -1, best2_r = -1;
+        double best1_s = -1e30, best2_s = -1e30, best3_s = -1e30;
+        for (int c = 0; c < n_routes; ++c) {
+            const double sc = s_scores[c];
+            if (sc > best1_s) {
+                best3_s = best2_s;
+                best2_s = best1_s; best2_r = best1_r;
+                best1_s = sc;      best1_r = c;
+            } else if (sc > best2_s) {
+                best3_s = best2_s;
+                best2_s = sc;      best2_r = c;
+            } else if (sc > best3_s) {
+                best3_s = sc;
+            }
+        }
+        bool top2_active = false;
+        if (top2_min_score > 0.0f && n_routes >= 2 && best1_r >= 0 && best2_r >= 0 &&
+            best2_s >= static_cast<double>(top2_min_score)) {
+            const uint32_t cmask = static_cast<uint32_t>(static_cast<int>(bias[n_routes + best1_r]));
+            top2_active = ((cmask >> best2_r) & 1u) != 0;
+        }
+        const double margin = top2_active
+            ? ((n_routes >= 3) ? (best1_s - best3_s) : best1_s)
+            : (best1_s - best2_s);
+        int best = best1_r;
+        if (n_routes > 1 && margin < static_cast<double>(min_margin)) best = -1;
+        int32_t out_val = best;
+        if (best >= 0) {
+            double w1 = 1.0;
+            int cq = 0;
+            if (soft_margin > 0.0f && n_routes > 1) {
+                double conf = margin / static_cast<double>(soft_margin);
+                if (conf < 0.25) conf = 0.25;
+                if (conf > 1.0)  conf = 1.0;
+                cq = static_cast<int>(llrint(conf * 128.0));
+                if (cq < 32)  cq = 32;
+                if (cq > 128) cq = 128;
+                w1 = static_cast<double>(cq) * (1.0 / 128.0);
+            }
+            int w2_q6 = 0;
+            int r2_pack = 0;
+            if (top2_active) {
+                double denom = best1_s - static_cast<double>(top2_min_score);
+                if (denom < 0.25) denom = 0.25;
+                double ratio = (best2_s - static_cast<double>(top2_min_score)) / denom;
+                if (ratio < 0.0) ratio = 0.0;
+                if (ratio > 1.0) ratio = 1.0;
+                const double w2 = w1 * ratio;
+                w2_q6 = static_cast<int>(llrint(w2 * 64.0));
+                if (w2_q6 < 0)  w2_q6 = 0;
+                if (w2_q6 > 64) w2_q6 = 64;
+                if (w2_q6 > 0) r2_pack = best2_r & 0xF;
+            }
+            out_val = (w2_q6 << 17) | (cq << 8) | (r2_pack << 4) | (best & 0xF);
+        }
+        if (write_tok)  tr[r]    = out_val;
+        if (write_slot) sr[slot] = out_val;
+    }
+}
+
+/* ================================================================== hc_cast_add */
+
+template <int kThreads>
+__device__ void bw_apply_stream_steer(void* h, int64_t hb, int64_t c, int64_t n, uint32_t h_dt,
+                                      const float* d1, float s1, const float* d2, float s2,
+                                      int mode, float target_proj) {
+    const int64_t base = hb + c * n;
+    if (mode == 0) {
+        for (int64_t j = threadIdx.x; j < n; j += kThreads) {
+            float v = bw::ld_dt(h_dt, h, base + j);
+            if (d1) v += s1 * d1[j];
+            if (d2) v += s2 * d2[j];
+            bw::st_dt(h_dt, h, base + j, v);
+        }
+        __syncthreads();
+        return;
+    }
+    double h_sq = 0.0, v_sq = 0.0, hv = 0.0;
+    for (int64_t j = threadIdx.x; j < n; j += kThreads) {
+        const double hj = static_cast<double>(bw::ld_dt(h_dt, h, base + j));
+        double vj = 0.0;
+        if (d1) vj += static_cast<double>(s1) * static_cast<double>(d1[j]);
+        if (d2) vj += static_cast<double>(s2) * static_cast<double>(d2[j]);
+        h_sq += hj * hj;
+        v_sq += vj * vj;
+        hv   += hj * vj;
+    }
+    h_sq = bw::block_sum_f64<kThreads>(h_sq);
+    v_sq = bw::block_sum_f64<kThreads>(v_sq);
+    hv   = bw::block_sum_f64<kThreads>(hv);
+    if (h_sq <= 1e-24 || v_sq <= 1e-24) return;
+
+    const double h_norm = sqrt(h_sq);
+    const double v_norm = sqrt(v_sq);
+    double step = 1.0;
+    double post_sq = h_sq + 2.0 * hv + v_sq;
+    if (mode == 2 || mode == 3) {
+        const double proj = hv / v_norm;
+        const double t_star = (mode == 3) ? (static_cast<double>(target_proj) * h_norm)
+                                          : static_cast<double>(target_proj);
+        double delta = t_star - proj;
+        if (delta <= 0.0) return;
+        if (delta > v_norm) delta = v_norm;
+        step = delta / v_norm;
+        post_sq = h_sq + 2.0 * delta * proj + delta * delta;
+    }
+    const double renorm = h_norm / sqrt(post_sq > 1e-24 ? post_sq : 1e-24);
+    for (int64_t j = threadIdx.x; j < n; j += kThreads) {
+        const double hj = static_cast<double>(bw::ld_dt(h_dt, h, base + j));
+        double vj = 0.0;
+        if (d1) vj += static_cast<double>(s1) * static_cast<double>(d1[j]);
+        if (d2) vj += static_cast<double>(s2) * static_cast<double>(d2[j]);
+        bw::st_dt(h_dt, h, base + j, static_cast<float>((hj + step * vj) * renorm));
+    }
+    __syncthreads();
+}
+
+template <int kThreads>
+__global__ void bw_hc_cast_add_kernel(void* h, const float* dp, const int32_t* rm, int64_t rm_nel,
+                                      const int32_t* sr, const int32_t* on,
+                                      const int32_t* tr, int64_t tok_cap,
+                                      const float* gate_u, const float* gate_tbl, int active_gates,
+                                      int64_t rows, int64_t n, int64_t hc, int64_t h_pitch,
+                                      uint32_t h_dt, int n_routes, int n_experts, int max_slots,
+                                      int post_router, int inject_mode, float target_proj,
+                                      int layer_idx, int n_gates, int per_stream) {
+    const int64_t k = static_cast<int64_t>(blockIdx.x);
+    if (k >= rows * hc) return;
+    const int64_t r = k / hc;
+    const int64_t c = k % hc;
+
+    const int64_t dir_e_stride = per_stream ? (hc * n) : n;
+    const int64_t dir_s_stride = per_stream ? n : 0;
+    const int64_t s_cnt        = per_stream ? hc : 1;
+    const int64_t hb = r * h_pitch;
+
+    const int32_t flag = on[r];
+    const bool per_tok = (flag & 0x10) != 0;
+    const int phase = flag & 0xF;
+    const bool base_phase_ok =
+        (!per_tok || post_router) &&
+        ((phase >= 2 && phase <= 4) ||
+         ((phase == 5 || phase == 6 || phase == 8 || phase == 9) && post_router));
+
+    if (base_phase_ok) {
+        const int eff_phase = (phase == 5 || phase == 6 || phase == 8) ? 4 : (phase == 9 ? 2 : phase);
+        int32_t sr_val = -1;
+        if (per_tok) {
+            if (tr && r < tok_cap) sr_val = tr[r];
+        } else {
+            const int slot = (flag >> 8) & 0xFFF;
+            if (slot >= 0 && slot < max_slots) sr_val = sr[slot];
+        }
+        if (sr_val >= 0) {
+            const int r1 = sr_val & 0xF;
+            const int r2 = (sr_val >> 4) & 0xF;
+            if (r1 < n_routes) {
+                const int sq = (flag >> 20) & 0x3FF;
+                const float step_alpha = sq ? static_cast<float>(sq) * (1.0f / 128.0f) : 1.0f;
+                const int cq = (sr_val >> 8) & 0x1FF;
+                const float w1 = cq ? static_cast<float>(cq) * (1.0f / 128.0f) : 1.0f;
+                const int w2_q6 = (sr_val >> 17) & 0x7F;
+                const float w2 = static_cast<float>(w2_q6) * (1.0f / 64.0f);
+                const int p_idx = eff_phase - 2;
+                const int e1_raw = rm[r1 * 3 + p_idx];
+                const int e1 = (e1_raw >= 0 && e1_raw < n_experts) ? e1_raw : -1;
+                int e2 = -1;
+                if (w2 > 0.0f && r2 < n_routes) {
+                    const int e2_raw = rm[r2 * 3 + p_idx];
+                    if (e2_raw >= 0 && e2_raw < n_experts && e2_raw != e1) e2 = e2_raw;
+                }
+                if (e1 >= 0 || e2 >= 0) {
+                    const float eff_s1 = w1 * step_alpha;
+                    const float eff_s2 = w2 * step_alpha;
+                    int row_mode = (inject_mode == 4) ? 3 : inject_mode;
+                    int mode_e   = (e1 >= 0) ? e1 : e2;
+                    if (inject_mode == 3) {
+                        const int64_t mode_off = static_cast<int64_t>(n_routes) * 3;
+                        const int m1 = (e1 >= 0 && mode_off + e1 < rm_nel) ? rm[mode_off + e1] : 0;
+                        const int m2 = (e2 >= 0 && mode_off + e2 < rm_nel) ? rm[mode_off + e2] : 0;
+                        row_mode = (m1 >= m2) ? m1 : m2;
+                        if ((row_mode == 2 || row_mode == 3) && m1 != row_mode && m2 == row_mode) mode_e = e2;
+                    }
+                    const int64_t tp_base = static_cast<int64_t>(n_routes) * 3 + n_experts;
+                    const float* d1 = (e1 >= 0) ? (dp + static_cast<int64_t>(e1) * dir_e_stride + c * dir_s_stride) : nullptr;
+                    const float* d2 = (e2 >= 0) ? (dp + static_cast<int64_t>(e2) * dir_e_stride + c * dir_s_stride) : nullptr;
+                    float tp = target_proj;
+                    if (inject_mode == 3 && (row_mode == 2 || row_mode == 3) && mode_e >= 0) {
+                        const int64_t tp_idx = tp_base + (static_cast<int64_t>(layer_idx) * n_experts + mode_e) * s_cnt + (per_stream ? c : 0);
+                        if (tp_idx < rm_nel) tp = bw_i32_as_f32(rm[tp_idx]);
+                    }
+                    bw_apply_stream_steer<kThreads>(h, hb, c, n, h_dt, d1, eff_s1, d2, eff_s2, row_mode, tp);
+                }
+            }
+        }
+    }
+
+    if (active_gates > 0 && phase != 0) {
+        const int64_t tp_base = static_cast<int64_t>(n_routes) * 3 + n_experts;
+        for (int g = 0; g < active_gates; ++g) {
+            const float u = gate_u[r * n_gates + g];
+            if (!(u > 0.0f)) continue;
+            const float* cfg = gate_tbl + 16 + g * 16;
+            const int ge = static_cast<int>(cfg[9]);
+            if (ge < 0 || ge >= n_experts) continue;
+            const int gm = static_cast<int>(cfg[10]);
+            float gt = cfg[11];
+            if (inject_mode == 3 && (gm == 2 || gm == 3)) {
+                const int64_t tp_idx = tp_base + (static_cast<int64_t>(layer_idx) * n_experts + ge) * s_cnt + (per_stream ? c : 0);
+                if (tp_idx < rm_nel) gt = bw_i32_as_f32(rm[tp_idx]);
+            }
+            const float* dg = dp + static_cast<int64_t>(ge) * dir_e_stride + c * dir_s_stride;
+            bw_apply_stream_steer<kThreads>(h, hb, c, n, h_dt, dg, u, nullptr, 0.0f, gm, gt);
+        }
+    }
+}
+
+/* ================================================================== hc_token_gate_eval */
+
+/* Pass 1: compute raw per-row scores [rows, n_gates] in parallel (1 block per row). */
+template <int kThreads>
+__global__ void bw_hc_tgate_scores_kernel(const void* h, const float* tbl, const int32_t* on,
+                                          float* sc_out, float* u_out,
+                                          int64_t rows, int64_t n, int64_t hc, int64_t h_pitch,
+                                          uint32_t h_dt, int n_gates) {
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    if (r >= rows) return;
+
+    const int active_k  = min(n_gates, min(static_cast<int>(tbl[0]), 4));
+    const int tbl_flags = static_cast<int>(tbl[2]);
+    const bool per_gate_mu = (tbl_flags & 1) != 0;
+    const bool gate_full   = ((tbl_flags & 2) != 0) && (hc > 1);
+    const int64_t gw = gate_full ? (hc * n) : n;
+    const float* mu_base = tbl + 80;
+    const float* W_base  = tbl + 80 + (per_gate_mu ? (n_gates * gw) : gw);
+
+    const int32_t flag = on[r];
+    const int ph = flag & 0xF;
+    const bool post_tool = (flag & 0x20) != 0;
+    bool any_elig = false;
+    bool elig[4] = { false, false, false, false };
+    for (int k = 0; k < active_k; ++k) {
+        const uint32_t pmask = static_cast<uint32_t>(static_cast<int>(tbl[16 + k * 16 + 8]));
+        const bool ok = (ph >= 1 && ph <= 6) && (((pmask >> ph) & 1u) != 0) &&
+                        (((pmask & 0x80u) == 0u) || post_tool);
+        elig[k] = ok;
+        any_elig = any_elig || ok;
+    }
+    if (!any_elig) {
+        if (threadIdx.x == 0) {
+            for (int k = 0; k < n_gates; ++k) {
+                sc_out[r * n_gates + k] = nanf("");
+                u_out[r * n_gates + k]  = 0.0f;
+            }
+        }
+        return;
+    }
+
+    const int64_t hb = r * h_pitch;
+    const double inv_hc = 1.0 / static_cast<double>(hc);
+    auto load_h = [=] __device__ (int64_t j) -> double {
+        if (gate_full) return static_cast<double>(bw::ld_dt(h_dt, h, hb + j));
+        double hv = 0.0;
+        for (int64_t c = 0; c < hc; ++c) hv += static_cast<double>(bw::ld_dt(h_dt, h, hb + c * n + j));
+        return hv * inv_hc;
+    };
+
+    if (!per_gate_mu) {
+        double ss = 0.0;
+        for (int64_t j = threadIdx.x; j < gw; j += kThreads) {
+            const double d = load_h(j) - static_cast<double>(mu_base[j]);
+            ss += d * d;
+        }
+        ss = bw::block_sum_f64<kThreads>(ss);
+        const double inv_norm = 1.0 / sqrt(ss + 1e-12);
+        for (int k = 0; k < n_gates; ++k) {
+            if (!elig[k]) {
+                if (threadIdx.x == 0) {
+                    sc_out[r * n_gates + k] = nanf("");
+                    u_out[r * n_gates + k]  = 0.0f;
+                }
+                continue;
+            }
+            const float* cfg = tbl + 16 + k * 16;
+            const float* wk  = W_base + static_cast<int64_t>(k) * gw;
+            double acc = 0.0;
+            for (int64_t j = threadIdx.x; j < gw; j += kThreads) {
+                const double d = load_h(j) - static_cast<double>(mu_base[j]);
+                acc += d * static_cast<double>(wk[j]);
+            }
+            acc = bw::block_sum_f64<kThreads>(acc);
+            if (threadIdx.x == 0) {
+                const double gsign = (cfg[12] != 0.0f) ? static_cast<double>(cfg[14]) : 1.0;
+                sc_out[r * n_gates + k] = static_cast<float>(static_cast<double>(cfg[7]) + gsign * acc * inv_norm);
+            }
+        }
+    } else {
+        for (int k = 0; k < n_gates; ++k) {
+            if (!elig[k]) {
+                if (threadIdx.x == 0) {
+                    sc_out[r * n_gates + k] = nanf("");
+                    u_out[r * n_gates + k]  = 0.0f;
+                }
+                continue;
+            }
+            const float* cfg  = tbl + 16 + k * 16;
+            const float* mu_k = mu_base + static_cast<int64_t>(k) * gw;
+            const float* wk   = W_base  + static_cast<int64_t>(k) * gw;
+            double ss = 0.0, acc = 0.0;
+            for (int64_t j = threadIdx.x; j < gw; j += kThreads) {
+                const double d = load_h(j) - static_cast<double>(mu_k[j]);
+                ss  += d * d;
+                acc += d * static_cast<double>(wk[j]);
+            }
+            ss  = bw::block_sum_f64<kThreads>(ss);
+            acc = bw::block_sum_f64<kThreads>(acc);
+            if (threadIdx.x == 0) {
+                const double inv_norm = 1.0 / sqrt(ss + 1e-12);
+                const double gsign = (cfg[12] != 0.0f) ? static_cast<double>(cfg[14]) : 1.0;
+                sc_out[r * n_gates + k] = static_cast<float>(static_cast<double>(cfg[7]) + gsign * acc * inv_norm);
+            }
+        }
+    }
+}
+
+/* Pass 2: speculative-local Leaky-PID / soft-ramp preview chained per (slot, gate) strictly in
+ * registers (NEVER mutating `st_in`), matching libref/ref_hc.cpp bit-for-bit! */
+__global__ void bw_hc_tgate_pid_kernel(const float* tbl, const int32_t* on, const float* st_in,
+                                       const float* sc_out, float* u_out,
+                                       int64_t rows, int n_gates, int max_slots) {
+    const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (tid >= max_slots * n_gates) return;
+    const int k    = tid % n_gates;
+    const int slot = tid / n_gates;
+
+    const int active_k = min(n_gates, min(static_cast<int>(tbl[0]), 4));
+    const float* cfg = tbl + 16 + k * 16;
+    const float kp     = cfg[0];
+    const float ki     = cfg[1];
+    const float kd     = cfg[2];
+    const float gamma  = cfg[3];
+    const float i_max  = cfg[4];
+    const float u_max  = cfg[5];
+    const float thresh = cfg[6];
+
+    float st0 = st_in[(slot * n_gates + k) * 2];
+    float st1 = st_in[(slot * n_gates + k) * 2 + 1];
+
+    for (int64_t r = 0; r < rows; ++r) {
+        const int row_slot = (on[r] >> 8) & 0xFFF;
+        if (row_slot != slot) continue;
+        const float sc = sc_out[r * n_gates + k];
+        if (!isfinite(sc) || k >= active_k) {
+            u_out[r * n_gates + k] = 0.0f;
+            continue;
+        }
+        if (cfg[12] != 0.0f) {
+            const float tau_hi = cfg[13];
+            const float gscale = cfg[15];
+            float e_t = 0.0f;
+            if (tau_hi > thresh) {
+                const float t = (sc - thresh) / (tau_hi - thresh);
+                e_t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+            } else {
+                e_t = (sc >= thresh) ? 1.0f : 0.0f;
+            }
+            const bool pid_on = (ki != 0.0f || kd != 0.0f || gamma != 0.0f);
+            if (!pid_on) {
+                u_out[r * n_gates + k] = e_t * gscale;
+                st0 = 0.0f;
+                st1 = e_t;
+            } else {
+                const float u_raw = kp * e_t + ki * st0 + kd * (e_t - st1);
+                float I_next = gamma * st0 + e_t;
+                if (I_next < 0.0f) I_next = 0.0f;
+                if (I_next > i_max) I_next = i_max;
+                float u_c = u_raw < 0.0f ? 0.0f : (u_raw > u_max ? u_max : u_raw);
+                u_out[r * n_gates + k] = u_c * gscale;
+                st0 = I_next;
+                st1 = e_t;
+            }
+            continue;
+        }
+        const float e = sc - thresh;
+        float I_next = gamma * st0 + e;
+        if (I_next < 0.0f) I_next = 0.0f;
+        if (I_next > i_max) I_next = i_max;
+        const float p_term = kp * (e > 0.0f ? e : 0.0f);
+        const float i_term = ki * I_next;
+        const float d_err  = e - st1;
+        const float d_term = kd * (d_err > 0.0f ? d_err : 0.0f);
+        float u = p_term + i_term + d_term;
+        if (u < 0.0f) u = 0.0f;
+        if (u > u_max) u = u_max;
+        u_out[r * n_gates + k] = u;
+        st0 = I_next;
+        st1 = e;
+    }
+}
+
+}  /* namespace */
+
+extern "C" int bw_rad_hc_project(const RadArgs* a, RadStream s) {
+    const RadTensor* h  = rad_arg_in(a, 0);
+    const RadTensor* v  = rad_arg_in(a, 1);
+    const RadTensor* on = rad_arg_in(a, 2);
+    if (!h || !v || !on) return RAD_E_INVAL;
+    const int64_t n  = rad_args_geti_or(a, "n", 0);
+    const int64_t hc = rad_args_geti_or(a, "hc", 1);
+    const float   sc = static_cast<float>(rad_args_getf_or(a, "scale", 1.0));
+    if (n <= 0 || hc < 1) return RAD_E_SHAPE;
+    const int64_t v_nel = rad_tensor_numel(v);
+    const bool per_stream = (hc > 1 && v_nel == hc * n);
+    if (v_nel < n || (v_nel != n && !per_stream)) return RAD_E_SHAPE;
+    const int64_t hn = hc * n;
+    const int64_t rows = bw::tensor_rows_for(h, hn);
+    if (rows <= 0) return RAD_E_SHAPE;
+
+    const RadTensor* cond_on    = rad_arg_in(a, 3);
+    const RadTensor* cond_tbl   = rad_arg_in(a, 4);
+    const RadTensor* cond_state = rad_arg_in(a, 5);
+    const int64_t layer_idx  = rad_args_geti_or(a, "layer_idx", 0);
+    const int64_t cond_slots = rad_args_geti_or(a, "cond_slots", 0);
+    const int has_cond = (cond_on && cond_tbl && cond_state && cond_slots > 0) ? 1 : 0;
+    const int64_t cond_stride = ((16 + 2 * n + 15) & ~15ll);
+    cudaStream_t stream = bw::to_cuda_stream(s);
+    constexpr int kT = 256;
+
+    if (has_cond) {
+        bw_hc_project_cond_probe_kernel<kT><<<static_cast<unsigned>(rows), kT, 0, stream>>>(
+            h->data, static_cast<const int32_t*>(cond_on->data),
+            static_cast<const float*>(cond_tbl->data), cond_state->data,
+            rows, n, hc, bw::row_pitch(h, hn), h->dtype, layer_idx, cond_slots, cond_stride);
+        const int rc = bw::check_cuda(cudaGetLastError());
+        if (rc != RAD_OK) return rc;
+    }
+
+    bw_hc_project_apply_kernel<kT><<<static_cast<unsigned>(rows * hc), kT, 0, stream>>>(
+        h->data, static_cast<const float*>(v->data), static_cast<const int32_t*>(on->data),
+        has_cond ? static_cast<const int32_t*>(cond_on->data) : nullptr,
+        has_cond ? static_cast<const float*>(cond_tbl->data) : nullptr,
+        has_cond ? static_cast<const int32_t*>(cond_state->data) : nullptr,
+        rows, n, hc, bw::row_pitch(h, hn), h->dtype, per_stream ? n : 0, sc,
+        has_cond, layer_idx, cond_slots, cond_stride);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_hc_cast_route(const RadArgs* a, RadStream s) {
+    const RadTensor* h    = rad_arg_in(a, 0);
+    const RadTensor* rtbl = rad_arg_in(a, 1);
+    const RadTensor* on   = rad_arg_in(a, 2);
+    const RadTensor* seq  = rad_arg_in(a, 3);
+    const RadTensor* tok  = rad_arg_in(a, 4);  /* optional */
+    const RadTensor* ood  = rad_arg_in(a, 5);  /* optional */
+    if (!h || !rtbl || !on || !seq) return RAD_E_INVAL;
+
+    const int64_t n  = rad_args_geti_or(a, "n", 0);
+    const int64_t hc = rad_args_geti_or(a, "hc", 1);
+    const int n_routes  = static_cast<int>(rad_args_geti_or(a, "n_routes", 1));
+    const int max_slots = static_cast<int>(rad_args_geti_or(a, "max_slots", 256));
+    const float min_margin     = static_cast<float>(rad_args_getf_or(a, "min_margin", 0.0));
+    const float soft_margin    = static_cast<float>(rad_args_getf_or(a, "soft_margin", 0.0));
+    const float top2_min_score = static_cast<float>(rad_args_getf_or(a, "top2_min_score", 0.0));
+    const int ood_rank    = static_cast<int>(rad_args_geti_or(a, "ood_rank", 0));
+    const int ood_whiten  = static_cast<int>(rad_args_geti_or(a, "ood_whiten_mode", 0));
+    const int full_stream = (rad_args_geti_or(a, "router_full_stream", 0) != 0 && hc > 1) ? 1 : 0;
+    if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16) return RAD_E_SHAPE;
+
+    const int64_t hn = hc * n;
+    const int64_t rows = bw::tensor_rows_for(h, hn);
+    if (rows <= 0) return RAD_E_SHAPE;
+
+    int32_t* sr = static_cast<int32_t*>(seq->data);
+    int32_t* tr = nullptr;
+    int64_t tok_cap = 0;
+    if (tok) {
+        tr = static_cast<int32_t*>(tok->data);
+        tok_cap = (tok->rank >= 1 && tok->shape[0] > 0) ? tok->shape[0] : 0;
+    } else if (max_slots > 256) {
+        tr = sr + 256;
+        tok_cap = max_slots - 256;
+    }
+
+    constexpr int kT = 256;
+    bw_hc_cast_route_kernel<kT><<<static_cast<unsigned>(rows), kT, 0, bw::to_cuda_stream(s)>>>(
+        h->data, static_cast<const float*>(rtbl->data), static_cast<const int32_t*>(on->data),
+        sr, tr, tok_cap,
+        ood ? static_cast<float*>(ood->data) : nullptr, ood ? rad_tensor_numel(ood) : 0,
+        rows, n, hc, bw::row_pitch(h, hn), h->dtype,
+        n_routes, max_slots, min_margin, soft_margin, top2_min_score,
+        ood_rank, ood_whiten, full_stream);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_hc_cast_add(const RadArgs* a, RadStream s) {
+    const RadTensor* h    = rad_arg_in(a, 0);
+    const RadTensor* dir  = rad_arg_in(a, 1);
+    const RadTensor* rmap = rad_arg_in(a, 2);
+    const RadTensor* seq  = rad_arg_in(a, 3);
+    const RadTensor* on   = rad_arg_in(a, 4);
+    const RadTensor* tok  = rad_arg_in(a, 5);  /* optional */
+    const RadTensor* gu   = rad_arg_in(a, 6);  /* optional */
+    const RadTensor* gt   = rad_arg_in(a, 7);  /* optional */
+    if (!h || !dir || !rmap || !seq || !on) return RAD_E_INVAL;
+
+    const int64_t n  = rad_args_geti_or(a, "n", 0);
+    const int64_t hc = rad_args_geti_or(a, "hc", 1);
+    const int n_routes    = static_cast<int>(rad_args_geti_or(a, "n_routes", 1));
+    const int n_experts   = static_cast<int>(rad_args_geti_or(a, "n_experts", 1));
+    const int max_slots   = static_cast<int>(rad_args_geti_or(a, "max_slots", 256));
+    const int post_router = static_cast<int>(rad_args_geti_or(a, "post_router", 0));
+    const int inject_mode = static_cast<int>(rad_args_geti_or(a, "inject_mode", 0));
+    const float target_proj = static_cast<float>(rad_args_getf_or(a, "target_proj", 0.0));
+    const int layer_idx   = static_cast<int>(rad_args_geti_or(a, "layer_idx", 0));
+    const int n_gates     = static_cast<int>(rad_args_geti_or(a, "n_gates", 0));
+    if (n <= 0 || hc < 1) return RAD_E_SHAPE;
+
+    const int64_t hn = hc * n;
+    const int64_t rows = bw::tensor_rows_for(h, hn);
+    if (rows <= 0) return RAD_E_SHAPE;
+
+    const int64_t dir_nel = rad_tensor_numel(dir);
+    const int per_stream = (hc > 1 && dir_nel == static_cast<int64_t>(n_experts) * hc * n) ? 1 : 0;
+    const int32_t* sr = static_cast<const int32_t*>(seq->data);
+    const int32_t* tr = nullptr;
+    int64_t tok_cap = 0;
+    if (tok) {
+        tr = static_cast<const int32_t*>(tok->data);
+        tok_cap = (tok->rank >= 1 && tok->shape[0] > 0) ? tok->shape[0] : 0;
+    } else if (max_slots > 256) {
+        tr = sr + 256;
+        tok_cap = max_slots - 256;
+    }
+    const int active_gates = (n_gates > 0 && gu && gt) ? (n_gates < 4 ? n_gates : 4) : 0;
+
+    constexpr int kT = 256;
+    bw_hc_cast_add_kernel<kT><<<static_cast<unsigned>(rows * hc), kT, 0, bw::to_cuda_stream(s)>>>(
+        h->data, static_cast<const float*>(dir->data),
+        static_cast<const int32_t*>(rmap->data), rad_tensor_numel(rmap),
+        sr, static_cast<const int32_t*>(on->data), tr, tok_cap,
+        (active_gates > 0) ? static_cast<const float*>(gu->data) : nullptr,
+        (active_gates > 0) ? static_cast<const float*>(gt->data) : nullptr,
+        active_gates, rows, n, hc, bw::row_pitch(h, hn), h->dtype,
+        n_routes, n_experts, max_slots, post_router, inject_mode, target_proj,
+        layer_idx, n_gates, per_stream);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_hc_token_gate_eval(const RadArgs* a, RadStream s) {
+    const RadTensor* h       = rad_arg_in(a, 0);
+    const RadTensor* gtbl    = rad_arg_in(a, 1);
+    const RadTensor* on      = rad_arg_in(a, 2);
+    const RadTensor* gstate  = rad_arg_in(a, 3);
+    const RadTensor* rscores = rad_arg_in(a, 4);
+    const RadTensor* ru      = rad_arg_in(a, 5);
+    if (!h || !gtbl || !on || !gstate || !rscores || !ru) return RAD_E_INVAL;
+
+    const int64_t n  = rad_args_geti_or(a, "n", 0);
+    const int64_t hc = rad_args_geti_or(a, "hc", 1);
+    const int n_gates   = static_cast<int>(rad_args_geti_or(a, "n_gates", 1));
+    const int max_slots = static_cast<int>(rad_args_geti_or(a, "max_slots", 256));
+    if (n <= 0 || hc < 1 || n_gates < 1 || n_gates > 4 || max_slots < 1) return RAD_E_SHAPE;
+
+    const int64_t hn = hc * n;
+    const int64_t rows = bw::tensor_rows_for(h, hn);
+    if (rows <= 0) return RAD_E_SHAPE;
+
+    cudaStream_t stream = bw::to_cuda_stream(s);
+    constexpr int kT = 256;
+    bw_hc_tgate_scores_kernel<kT><<<static_cast<unsigned>(rows), kT, 0, stream>>>(
+        h->data, static_cast<const float*>(gtbl->data), static_cast<const int32_t*>(on->data),
+        static_cast<float*>(rscores->data), static_cast<float*>(ru->data),
+        rows, n, hc, bw::row_pitch(h, hn), h->dtype, n_gates);
+    const int rc = bw::check_cuda(cudaGetLastError());
+    if (rc != RAD_OK) return rc;
+
+    const int total_sg = max_slots * n_gates;
+    const unsigned grid = static_cast<unsigned>((total_sg + 127) / 128);
+    bw_hc_tgate_pid_kernel<<<grid, 128, 0, stream>>>(
+        static_cast<const float*>(gtbl->data), static_cast<const int32_t*>(on->data),
+        static_cast<const float*>(gstate->data),
+        static_cast<const float*>(rscores->data), static_cast<float*>(ru->data),
+        rows, n_gates, max_slots);
+    return bw::check_cuda(cudaGetLastError());
+}

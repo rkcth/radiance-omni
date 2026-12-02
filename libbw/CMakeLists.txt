@@ -1,0 +1,79 @@
+# libbw -- NVIDIA Blackwell (sm_120) CUDA kernel plugin for Radiance.
+#
+# Targets BOTH workstation/server RTX PRO 6000 (96 GB, GB202) and consumer RTX 5070 Ti
+# (16 GB GDDR7, GB203) via CMAKE_CUDA_ARCHITECTURES="120;120-virtual" (native sm_120 SASS +
+# forward-compatible PTX).
+#
+# Pure host declaration sources (bw_plugin.cpp, bw_rows.cpp, bw_shapes.cpp) compile without
+# CUDA so schema verification (`rad-schemas`, `ops_doc_check.sh`) works on CPU-only hosts too.
+if(NOT COMMAND rad_add_plugin)
+  cmake_minimum_required(VERSION 3.21)
+  project(libbw LANGUAGES CXX CUDA)
+  find_package(radiance REQUIRED)
+  rad_plugin_defaults()
+endif()
+
+set(BW_HOST_SRCS
+  bw_plugin.cpp
+  bw_rows.cpp
+  bw_shapes.cpp
+)
+
+set(BW_CUDA_SRCS
+  bw_norm.cu
+  bw_elem.cu
+  bw_rope_kv.cu
+  bw_attn.cu
+  bw_gemm.cu
+  bw_iqr.cu
+  bw_sample.cu
+  bw_hc.cu
+)
+
+if(RAD_CUDA_FOUND)
+  find_package(CUDAToolkit REQUIRED)
+
+  # Default to sm_120 native SASS + sm_120 virtual PTX for RTX PRO 6000 & RTX 5070 Ti.
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR NOT CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES "120;120-virtual")
+  endif()
+
+  add_library(libbw MODULE ${BW_HOST_SRCS} ${BW_CUDA_SRCS})
+  target_link_libraries(libbw PRIVATE radiance::abi CUDA::cudart CUDA::cublasLt)
+  target_include_directories(libbw PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  set_target_properties(libbw PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "libbw"
+    CUDA_STANDARD 17
+    CUDA_STANDARD_REQUIRED ON
+    CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
+    CUDA_SEPARABLE_COMPILATION OFF
+    LIBRARY_OUTPUT_DIRECTORY ${RAD_PLUGIN_OUT}/kernels)
+  # Disable FMA contraction in device code where exact RTNE parity with libref matters.
+  target_compile_options(libbw PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;-O3;--expt-extended-lambda>)
+
+  install(TARGETS libbw LIBRARY DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/kernels)
+
+  # Parity selftest comparing libbw directly against libref on live Blackwell hardware.
+  add_executable(bw_selftest bw_selftest.cpp)
+  target_link_libraries(bw_selftest PRIVATE radiance::abi CUDA::cudart ${CMAKE_DL_LIBS})
+  target_include_directories(bw_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  set_target_properties(bw_selftest PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+  add_dependencies(bw_selftest libbw libref)
+  install(TARGETS bw_selftest RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+else()
+  # Host-only schema probe plugin (never installed into kernels/, lives in testkernels/ so
+  # tests/kernel_schema_sync.sh and tools/ops_doc_check.sh verify 0 schema disagreements on CPU).
+  if(RAD_BUILD_TESTS)
+    add_library(bw_schema_probe MODULE ${BW_HOST_SRCS} bw_stubs.cpp)
+    target_link_libraries(bw_schema_probe PRIVATE radiance::abi)
+    target_include_directories(bw_schema_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    file(MAKE_DIRECTORY ${RAD_PLUGIN_OUT}/testkernels)
+    set_target_properties(bw_schema_probe PROPERTIES
+      PREFIX ""
+      OUTPUT_NAME "bw_schema_probe"
+      LIBRARY_OUTPUT_DIRECTORY ${RAD_PLUGIN_OUT}/testkernels)
+  endif()
+endif()

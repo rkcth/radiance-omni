@@ -16,6 +16,12 @@ endif()
 # detection.
 set(RAD_WITH_HIP "AUTO" CACHE STRING "ON | OFF | AUTO -- build the HIP backend and device kernels")
 set_property(CACHE RAD_WITH_HIP PROPERTY STRINGS ON OFF AUTO)
+set(RAD_WITH_CUDA "AUTO" CACHE STRING "ON | OFF | AUTO -- build the CUDA backend and Blackwell (sm_120) kernels")
+set_property(CACHE RAD_WITH_CUDA PROPERTY STRINGS ON OFF AUTO)
+option(RADIANCE_CUDA "Alias for RAD_WITH_CUDA=ON" OFF)
+if(RADIANCE_CUDA)
+  set(RAD_WITH_CUDA "ON")
+endif()
 set(RAD_WITH_FFMPEG "AUTO" CACHE STRING
     "ON | OFF | AUTO -- decode image, video and audio parts with libavformat/libavcodec/libswscale/libswresample")
 set_property(CACHE RAD_WITH_FFMPEG PROPERTY STRINGS ON OFF AUTO)
@@ -83,6 +89,32 @@ elseif(NOT RAD_HIPCC)
     "radiance: HIP backend OFF -- hipcc was not found, so this build has no device kernels.\n"
     "  Expected on a machine without ROCm, wrong on one with cards. Looked in /opt/rocm/bin, "
     "/opt/rocm/llvm/bin and $ROCM_PATH.")
+endif()
+
+# ---------------------------------------------------------------- CUDA detection (Blackwell sm_120)
+# Supports both workstation RTX PRO 6000 (96 GB, GB202) and consumer RTX 5070 Ti (16 GB, GB203)
+# via default CMAKE_CUDA_ARCHITECTURES="120;120-virtual" (native sm_120 SASS + forward PTX).
+set(RAD_CUDA_FOUND OFF)
+if(NOT RAD_WITH_CUDA STREQUAL "OFF")
+  find_program(RAD_NVCC nvcc HINTS /usr/local/cuda/bin ENV CUDA_HOME ENV CUDA_PATH)
+  if(RAD_NVCC)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR NOT CMAKE_CUDA_ARCHITECTURES)
+      set(CMAKE_CUDA_ARCHITECTURES "120;120-virtual" CACHE STRING
+          "CUDA target architectures (default: Blackwell sm_120 SASS + PTX)" FORCE)
+    endif()
+    include(CheckLanguage)
+    check_language(CUDA)
+    if(CMAKE_CUDA_COMPILER)
+      enable_language(CUDA)
+      find_package(CUDAToolkit REQUIRED)
+      set(RAD_CUDA_FOUND ON)
+      message(STATUS "radiance: CUDA backend ON, architectures '${CMAKE_CUDA_ARCHITECTURES}' (${CMAKE_CUDA_COMPILER})")
+    elseif(RAD_WITH_CUDA STREQUAL "ON")
+      message(FATAL_ERROR "RAD_WITH_CUDA=ON but CMake could not enable the CUDA compiler.")
+    endif()
+  elseif(RAD_WITH_CUDA STREQUAL "ON")
+    message(FATAL_ERROR "RAD_WITH_CUDA=ON (or RADIANCE_CUDA=ON) but nvcc was not found.")
+  endif()
 endif()
 
 # ASan + UBSan for host code only. AMD's amdgcn ASan needs xnack+ for its page-fault-based shadow,
@@ -155,6 +187,10 @@ if(RAD_HIP_FOUND)
       "or /opt/rocm/include. Set ROCM_PATH.")
   endif()
   target_compile_definitions(rad_abi INTERFACE __HIP_PLATFORM_AMD__=1)
+endif()
+
+if(RAD_CUDA_FOUND)
+  target_compile_definitions(rad_abi INTERFACE RAD_HAVE_CUDA=1)
 endif()
 
 set(RAD_PLUGIN_OUT ${CMAKE_BINARY_DIR}/radiance_home)
@@ -324,6 +360,12 @@ endif()
 # (rad_plugin_open), so other RDNA3 cards get libr3d alone.
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libhalo/CMakeLists.txt)
   add_subdirectory(libhalo)
+endif()
+# libbw: NVIDIA Blackwell (sm_120) CUDA kernel plugin (RTX PRO 6000 96 GB & RTX 5070 Ti 16 GB).
+# On CUDA builds produces radiance_home/kernels/libbw.so + bw_selftest; on CPU test builds
+# produces testkernels/bw_schema_probe.so so schema sync is verified on every host.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libbw/CMakeLists.txt)
+  add_subdirectory(libbw)
 endif()
 # libavx: the production host kernels (x86 SIMD, dispatched by CPU feature), built on every x86-64.
 # Not optional: host-placed ops need a kernel other than the oracle (rad_gate_reference_kernels

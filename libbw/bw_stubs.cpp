@@ -1,0 +1,41 @@
+/* bw_stubs.cpp -- weak fallback stubs for host-only schema probe builds.
+ *
+ * When libbw is compiled with CUDA (RAD_CUDA_FOUND=ON), every strong definition in bw_*.cu
+ * overrides these weak symbols at link time. On CPU-only hosts without nvcc, tests can link
+ * bw_plugin.cpp + bw_rows.cpp + bw_shapes.cpp + bw_stubs.cpp to verify 0 schema disagreements
+ * via rad-schemas and ops_doc_check.sh.
+ */
+#include "bw_plugin.h"
+
+#define BW_WEAK_STUB(fn) \
+    extern "C" __attribute__((weak)) int fn(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+
+BW_WEAK_STUB(bw_rad_rmsnorm)
+BW_WEAK_STUB(bw_rad_rmsnorm_add)
+BW_WEAK_STUB(bw_rad_layernorm)
+BW_WEAK_STUB(bw_rad_add)
+BW_WEAK_STUB(bw_rad_mul)
+BW_WEAK_STUB(bw_rad_mul_weight)
+BW_WEAK_STUB(bw_rad_scale_rows)
+BW_WEAK_STUB(bw_rad_silu_mul)
+BW_WEAK_STUB(bw_rad_swiglu_clamped)
+BW_WEAK_STUB(bw_rad_gelu_mul)
+BW_WEAK_STUB(bw_rad_lerp_sigmoid)
+BW_WEAK_STUB(bw_rad_embed_lookup)
+BW_WEAK_STUB(bw_rad_cast)
+BW_WEAK_STUB(bw_rad_rope)
+BW_WEAK_STUB(bw_rad_kv_store)
+BW_WEAK_STUB(bw_rad_attn_paged)
+BW_WEAK_STUB(bw_rad_gemm_nt)
+BW_WEAK_STUB(bw_rad_gemm_nt_fp8)
+BW_WEAK_STUB(bw_rad_logits_gemm)
+BW_WEAK_STUB(bw_rad_dequant_w4)
+BW_WEAK_STUB(bw_rad_gemm_nt_q)
+BW_WEAK_STUB(bw_rad_sample_topk)
+BW_WEAK_STUB(bw_rad_sample_argmax)
+BW_WEAK_STUB(bw_rad_hc_project)
+BW_WEAK_STUB(bw_rad_hc_cast_route)
+BW_WEAK_STUB(bw_rad_hc_cast_add)
+BW_WEAK_STUB(bw_rad_hc_token_gate_eval)
+
+extern "C" __attribute__((weak)) void bw_gemm_shutdown(void) {}

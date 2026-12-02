@@ -1,0 +1,7 @@
+/.git
+/.gitignore
+/build*
+**/*.rad
+compile_commands.json
+dashboard/node_modules
+dashboard/dist
