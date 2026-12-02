@@ -219,6 +219,14 @@ int bw_shape_cast(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     return o.finish(operand, out);
 }
 
+int bw_shape_fill(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    OpdList o;
+    o.t(D, { M, n });
+    return o.finish(operand, out);
+}
+
 int bw_shape_rope(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0);
     const int64_t hd = gi(p, n_p, "head_dim", 0);
@@ -331,6 +339,196 @@ int bw_shape_dequant_w4(const RadParam* p, int n_p, int operand, RadOpdDesc* out
     o.t(RAD_I4,   { N * K });
     o.t(RAD_F32,  { N * (K / g) });
     o.t(RAD_BF16, { N, K });
+    return o.finish(operand, out);
+}
+
+int bw_shape_had_quant_act_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || g <= 0 || (n % g) != 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(D,       { M, n });
+    o.t(RAD_I8,  { M, n });
+    o.t(RAD_F32, { M, n / g });
+    return o.finish(operand, out);
+}
+
+int bw_shape_quant_act_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || g <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t ngrp = (n + g - 1) / g;
+    OpdList o;
+    o.t(D,       { M, n });
+    o.t(RAD_I8,  { M, n });
+    o.t(RAD_F32, { M, ngrp });
+    return o.finish(operand, out);
+}
+
+int bw_shape_quant_act_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || g <= 0 || (n % 16) != 0 || (n % g) != 0) return RAD_E_UNSUPPORTED;
+    const int64_t mpad = ((M + 15) / 16) * 16;
+    OpdList o;
+    o.t(D,       { M, n });
+    o.t(RAD_I8,  { M, n });
+    o.t(RAD_F32, { M, 1 });
+    o.t(RAD_F32, { n / g, mpad });
+    return o.finish(operand, out);
+}
+
+int bw_shape_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || g <= 0 || (n % g) != 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(D,       { M, n });
+    o.t(D,       { M, n });
+    o.t(RAD_F32, { n });
+    o.t(RAD_I8,  { M, n });
+    o.t(RAD_F32, { M, n / g });
+    o.t(D,       { M, n });
+    return o.finish(operand, out);
+}
+
+int bw_shape_gated_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || g <= 0 || (n % g) != 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(D,       { M, 2 * n });
+    o.t(RAD_I8,  { M, n });
+    o.t(RAD_F32, { M, n / g });
+    o.t(D,       { M, n });
+    return o.finish(operand, out);
+}
+
+int bw_shape_gate_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || g <= 0 || (n % g) != 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(D,       { M, n });
+    o.t(D,       { M, n });
+    o.t(RAD_I8,  { M, n });
+    o.t(RAD_F32, { M, n / g });
+    o.t(D,       { M, n });
+    return o.finish(operand, out);
+}
+
+int bw_shape_dflash_conv(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t T = gi(p, n_p, "T", 0), H = gi(p, n_p, "hidden_size", 0);
+    const int64_t taps = gi(p, n_p, "taps", 0), NG = gi(p, n_p, "NG", 0);
+    if (T <= 0 || H <= 0 || taps <= 0 || NG <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(D, { T, H });
+    o.t(D, { T, taps, NG });
+    o.t(D, { taps, H });
+    o.t(D, { T, H });
+    return o.finish(operand, out);
+}
+
+int bw_shape_row_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), R = gi(p, n_p, "R", 0);
+    if (M <= 0 || N <= 0 || R <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(D,       { M, N });
+    o.t(RAD_I32, { M, R });
+    o.t(RAD_F32, { M, R });
+    o.t(RAD_F32, { M, R, 2 });
+    return o.finish(operand, out);
+}
+
+int bw_shape_row_topk_merge(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), R = gi(p, n_p, "R", 0), W = gi(p, n_p, "world_size", 1);
+    if (M <= 0 || R <= 0 || W <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(RAD_F32, { M, W * R, 2 });
+    o.t(RAD_I32, { M, R });
+    o.t(RAD_F32, { M, R });
+    return o.finish(operand, out);
+}
+
+int bw_shape_dflash_select(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), steps = gi(p, n_p, "steps", 0);
+    const int64_t K = gi(p, n_p, "top_k", 0), R = gi(p, n_p, "rank", 0);
+    const int64_t nv = gi(p, n_p, "n_vocab", 0), astr = gi(p, n_p, "anchor_stride", 1);
+    if (M <= 0 || steps <= 0 || K <= 0 || R <= 0 || nv <= 0 || astr <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(RAD_I32, { M * steps, K }, RAD_FILL_INDEX, nv, -1);
+    o.t(RAD_F32, { M * steps, K });
+    o.t(D,       { M * steps, R });
+    o.t(RAD_I32, { M * astr }, RAD_FILL_INDEX, nv, -1);
+    o.t(D,       { nv, R });
+    o.t(D,       { nv, R });
+    o.t(RAD_I32, { M, steps });
+    return o.finish(operand, out);
+}
+
+int bw_shape_sample_penalties(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), nv = gi(p, n_p, "n_vocab", 0);
+    if (M <= 0 || nv <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(RAD_F32, { M, nv });
+    o.sample_params(M, 32);
+    o.t(RAD_I32, { M, 32 }, RAD_FILL_INDEX, nv, -1);
+    return o.finish(operand, out);
+}
+
+int bw_shape_sample_dry(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), nv = gi(p, n_p, "n_vocab", 0);
+    if (M <= 0 || nv <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(RAD_F32, { M, nv });
+    o.sample_params(M, 32);
+    o.t(RAD_I32, { M, 32 }, RAD_FILL_INDEX, nv, -1);
+    o.t(RAD_U8,  { M, 32 }, RAD_FILL_INDEX);
+    return o.finish(operand, out);
+}
+
+int bw_shape_sample_ngram_ban(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), nv = gi(p, n_p, "n_vocab", 0);
+    if (M <= 0 || nv <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(RAD_F32, { M, nv });
+    o.sample_params(M, 32);
+    o.t(RAD_I32, { M, 32 }, RAD_FILL_INDEX, nv, -1);
+    o.t(RAD_I32, { M, 2 }, RAD_FILL_INDEX);
+    o.skip();
+    return o.finish(operand, out);
+}
+
+int bw_shape_sample_mask(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), nv = gi(p, n_p, "n_vocab", 0);
+    if (M <= 0 || nv <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(RAD_F32, { M, nv });
+    o.sample_params(M, 0, M);
+    o.t(RAD_U32, { M, (nv + 31) / 32 }, RAD_FILL_INDEX);
+    return o.finish(operand, out);
+}
+
+int bw_shape_sample_narrow(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), nc = gi(p, n_p, "n_cand", 0);
+    if (M <= 0 || nc <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(RAD_I32, { M, nc }, RAD_FILL_INDEX, nc, -1);
+    o.t(RAD_F32, { M, nc });
+    o.sample_params(M);
+    return o.finish(operand, out);
+}
+
+int bw_shape_sample_logprobs(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), nv = gi(p, n_p, "n_vocab", 0), k = gi(p, n_p, "k", 0);
+    if (M <= 0 || nv <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(RAD_F32, { M, nv });
+    o.sample_params(M);
+    o.t(RAD_F32, { M, 2 + 2 * k });
     return o.finish(operand, out);
 }
 

@@ -138,12 +138,25 @@ __device__ __forceinline__ int64_t ld_int(uint32_t dt, const void* p, int64_t id
     }
 }
 
+__device__ __forceinline__ void st_int(uint32_t dt, void* p, int64_t idx, int64_t v) {
+    switch (dt) {
+        case RAD_I32: static_cast<int32_t*>(p)[idx]  = static_cast<int32_t>(v);  break;
+        case RAD_U32: static_cast<uint32_t*>(p)[idx] = static_cast<uint32_t>(v); break;
+        case RAD_I64: static_cast<int64_t*>(p)[idx]  = v;                        break;
+        case RAD_I16: static_cast<int16_t*>(p)[idx]  = static_cast<int16_t>(v);  break;
+        case RAD_I8:  static_cast<int8_t*>(p)[idx]   = static_cast<int8_t>(v);   break;
+        case RAD_U8:  static_cast<uint8_t*>(p)[idx]  = static_cast<uint8_t>(v);  break;
+        default:      break;
+    }
+}
+
 __device__ __forceinline__ void st_dt(uint32_t dt, void* p, int64_t idx, float v) {
     switch (dt) {
         case RAD_BF16:   static_cast<uint16_t*>(p)[idx] = f32_to_bf16(v); break;
         case RAD_F16:    static_cast<uint16_t*>(p)[idx] = f32_to_f16(v);  break;
         case RAD_F32:    static_cast<float*>(p)[idx]    = v;              break;
         case RAD_F8E4M3: static_cast<uint8_t*>(p)[idx]  = f32_to_fp8e4m3(v); break;
+        case RAD_I32:    static_cast<int32_t*>(p)[idx]  = static_cast<int32_t>(v); break;
         default:         break;
     }
 }
@@ -192,6 +205,27 @@ __device__ __forceinline__ float block_sum_f32(float v) {
     float out = (threadIdx.x < kWarps) ? smem[threadIdx.x] : 0.0f;
     if (wid == 0) {
         out = warp_sum_f32(out);
+        if (lane == 0) smem[0] = out;
+    }
+    __syncthreads();
+    const float res = smem[0];
+    __syncthreads();
+    return res;
+}
+
+template <int kThreads>
+__device__ __forceinline__ float block_max_f32(float v) {
+    static_assert(kThreads <= 1024 && (kThreads % 32) == 0, "kThreads must be a multiple of 32");
+    constexpr int kWarps = kThreads / 32;
+    __shared__ float smem[kWarps];
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    v = warp_max_f32(v);
+    if (lane == 0) smem[wid] = v;
+    __syncthreads();
+    float out = (threadIdx.x < kWarps) ? smem[threadIdx.x] : -INFINITY;
+    if (wid == 0) {
+        out = warp_max_f32(out);
         if (lane == 0) smem[0] = out;
     }
     __syncthreads();

@@ -17,6 +17,7 @@ set(BW_HOST_SRCS
   bw_plugin.cpp
   bw_rows.cpp
   bw_shapes.cpp
+  bw_iqr_layout.cpp
 )
 
 set(BW_CUDA_SRCS
@@ -26,6 +27,8 @@ set(BW_CUDA_SRCS
   bw_attn.cu
   bw_gemm.cu
   bw_iqr.cu
+  bw_quant_act.cu
+  bw_dflash.cu
   bw_sample.cu
   bw_hc.cu
 )

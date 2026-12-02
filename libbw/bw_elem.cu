@@ -213,6 +213,15 @@ __global__ void bw_cast_kernel(const void* x, bw::TensorView xv,
               bw::ld_dt(xv.dtype, x, xb + c * bw::laststride(xv)));
 }
 
+__global__ void bw_fill_kernel(void* y, bw::TensorView yv, int64_t rows, int64_t n, float val) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= rows * n) return;
+    const int64_t r  = idx / n;
+    const int64_t c  = idx % n;
+    const int64_t yb = bw::rowoff(yv, r, n);
+    bw::st_dt(yv.dtype, y, yb + c * bw::laststride(yv), val);
+}
+
 }  /* namespace */
 
 static int bw_launch_binary(const RadArgs* a, RadStream s, int is_mul) {
@@ -402,5 +411,19 @@ extern "C" int bw_rad_cast(const RadArgs* a, RadStream s) {
     const unsigned grid = static_cast<unsigned>((rows * n + 255) / 256);
     bw_cast_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
         x->data, bw::make_view(x), y->data, bw::make_view(y), rows, n);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_fill(const RadArgs* a, RadStream s) {
+    const RadTensor* y = rad_arg_in(a, 0);
+    if (!y) return RAD_E_INVAL;
+    const int64_t n    = rad_args_geti_or(a, "n", rad_tensor_lastdim(y));
+    const int64_t rows = bw::tensor_rows_for(y, n);
+    if (n <= 0 || rows <= 0) return RAD_E_SHAPE;
+    const float val = static_cast<float>(rad_args_getf_or(a, "value", 0.0));
+    bw::drain_stale_error("bw_fill");
+    const unsigned grid = static_cast<unsigned>((rows * n + 255) / 256);
+    bw_fill_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+        y->data, bw::make_view(y), rows, n, val);
     return bw::check_cuda(cudaGetLastError());
 }
