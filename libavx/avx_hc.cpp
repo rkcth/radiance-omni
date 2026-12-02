@@ -644,9 +644,12 @@ AVX_KERNEL(hc_cast_route) {
     const float   soft_margin    = p_f32(a, "soft_margin", 0.0f);
     const float   top2_min_score = p_f32(a, "top2_min_score", 0.0f);
     const int64_t ood_rank       = p_int(a, "ood_rank", 0);
+    const int64_t router_full    = p_int(a, "router_full_stream", 0);
     if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16 || ood_rank < 0 || ood_rank > 128)
         return RAD_E_SHAPE;
     const int64_t hn = hc * n;
+    const bool full_stream = (router_full != 0) && (hc > 1);
+    const int64_t rw = full_stream ? hn : n;
     const int64_t rows = numel(h) / hn;
     if (rows <= 0 || numel(on) < rows) return RAD_E_SHAPE;
     const float* rt = (const float*)rtbl->data;
@@ -678,35 +681,52 @@ AVX_KERNEL(hc_cast_route) {
         if (!write_tok && !write_slot) continue;
 
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
-        float* mean_h = scratch_f32((size_t)n);
-        float* tmp    = scratch_f32_b((size_t)n);
-        std::memset(mean_h, 0, (size_t)n * sizeof(float));
-        for (int64_t c = 0; c < hc; ++c) {
-            if (hs == 1) {
-                const float* row = in_row(h, hb + c * n, n, tmp);
-                int64_t j = 0;
-                for (; j + VF_N <= n; j += VF_N)
-                    vf_storeu(mean_h + j, vf_add(vf_loadu(mean_h + j), vf_loadu(row + j)));
-                for (; j < n; ++j) mean_h[j] += row[j];
-            } else {
-                for (int64_t j = 0; j < n; ++j) mean_h[j] += ldt(h, hb + (c * n + j) * hs);
-            }
-        }
-        const float inv_hc = 1.0f / (float)hc;
+        float* mean_h = scratch_f32((size_t)rw);
+        float* tmp    = scratch_f32_b((size_t)rw);
         double ss = 0.0;
-        for (int64_t j = 0; j < n; ++j) {
-            const float d = mean_h[j] * inv_hc - rt[j];
-            mean_h[j] = d;
-            ss += (double)d * (double)d;
+        if (full_stream) {
+            if (hs == 1) {
+                const float* row = in_row(h, hb, rw, tmp);
+                for (int64_t j = 0; j < rw; ++j) {
+                    const float d = row[j] - rt[j];
+                    mean_h[j] = d;
+                    ss += (double)d * (double)d;
+                }
+            } else {
+                for (int64_t j = 0; j < rw; ++j) {
+                    const float d = ldt(h, hb + j * hs) - rt[j];
+                    mean_h[j] = d;
+                    ss += (double)d * (double)d;
+                }
+            }
+        } else {
+            std::memset(mean_h, 0, (size_t)n * sizeof(float));
+            for (int64_t c = 0; c < hc; ++c) {
+                if (hs == 1) {
+                    const float* row = in_row(h, hb + c * n, n, tmp);
+                    int64_t j = 0;
+                    for (; j + VF_N <= n; j += VF_N)
+                        vf_storeu(mean_h + j, vf_add(vf_loadu(mean_h + j), vf_loadu(row + j)));
+                    for (; j < n; ++j) mean_h[j] += row[j];
+                } else {
+                    for (int64_t j = 0; j < n; ++j) mean_h[j] += ldt(h, hb + (c * n + j) * hs);
+                }
+            }
+            const float inv_hc = 1.0f / (float)hc;
+            for (int64_t j = 0; j < n; ++j) {
+                const float d = mean_h[j] * inv_hc - rt[j];
+                mean_h[j] = d;
+                ss += (double)d * (double)d;
+            }
         }
         const double inv_norm = 1.0 / std::sqrt(ss + 1e-12);
         if (ood_rank > 0) {
-            const float* ood_hdr = rt + (1 + n_routes) * n + 2 * n_routes;
+            const float* ood_hdr = rt + (1 + n_routes) * rw + 2 * n_routes;
             const double tau_ood = (double)ood_hdr[0];
             const float* u_ood   = ood_hdr + 1;
             double proj_sq = 0.0;
             for (int64_t k = 0; k < ood_rank; ++k) {
-                const double acc = (double)dotf(mean_h, u_ood + k * n, n);
+                const double acc = (double)dotf(mean_h, u_ood + k * rw, rw);
                 const double pk = acc * inv_norm;
                 proj_sq += pk * pk;
             }
@@ -719,11 +739,11 @@ AVX_KERNEL(hc_cast_route) {
                 continue;
             }
         }
-        const float* bias = rt + (1 + n_routes) * n;
+        const float* bias = rt + (1 + n_routes) * rw;
         int best1_r = -1, best2_r = -1;
         double best1_s = -1e30, best2_s = -1e30, best3_s = -1e30;
         for (int c = 0; c < n_routes; ++c) {
-            const double acc = (double)dotf(mean_h, rt + (1 + c) * n, n);
+            const double acc = (double)dotf(mean_h, rt + (1 + c) * rw, rw);
             const double sc = (double)bias[c] + acc * inv_norm;
             if (sc > best1_s) {
                 best3_s = best2_s;

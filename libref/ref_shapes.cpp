@@ -523,9 +523,11 @@ int ref_hc_cast_route_shape(const RadParam* p, int n_p, int operand, RadOpdDesc*
     const int64_t M  = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
     const int64_t hc = gi(p, n_p, "hc", 1), R = gi(p, n_p, "n_routes", 1), S = gi(p, n_p, "max_slots", 256);
     const int64_t ood_r = gi(p, n_p, "ood_rank", 0);
+    const int64_t rfs   = gi(p, n_p, "router_full_stream", 0);
+    const int64_t rw    = (rfs != 0 && hc > 1) ? (hc * n) : n;
     Opd o;
     o.t(D, { M, hc * n });
-    o.t((uint32_t) RAD_F32, { (1 + R) * n + 2 * R + (ood_r > 0 ? (1 + ood_r * n) : 0) });
+    o.t((uint32_t) RAD_F32, { (1 + R) * rw + 2 * R + (ood_r > 0 ? (1 + ood_r * rw) : 0) });
     o.t((uint32_t) RAD_I32, { M });
     o.t((uint32_t) RAD_I32, { S });
     o.skip();

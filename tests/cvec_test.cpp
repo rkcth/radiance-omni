@@ -1701,4 +1701,194 @@ TEST(cast_think_exit_zero_kv_loader_boost_grammar_and_pid_rollback) {
     CHECK_EQ(pid_last_u[0], 0.0f); /* untouched sibling card */
 }
 
+TEST(code000_cast_dual_layout_full_stream_router_and_noncast_per_stream) {
+    /* Verify 100% native Code-000 GGUF compatibility with zero ABI break:
+     *   1. CAST direction.<l> [n_embd, hc*E] (with or without controlvector.per_stream=1)
+     *      produces byte-identical cast_dir_data & cast_salt to [hc*n_embd, E].
+     *   2. Full-stream router.mu [n_embd, hc] + router.w [n_embd, hc*R] (and flat [hc*n_embd] /
+     *      [hc*n_embd, R]) auto-detects cast_router_full_stream=true, packs bit 48 of
+     *      RadControlVector::cast_max_slots without colliding with cond_n_slots (bits 32..47) or
+     *      max_slots (bits 0..31), and supports full-stream router.ood_basis.
+     *   3. Non-CAST project/add 2D [n_embd, hc] loads identically to 1D [hc*n_embd]; multi-rank
+     *      [n_embd, 2*hc] is rejected cleanly under ABI 46. */
+    constexpr int64_t D = 8, HC = 4, L = 4, R = 3, E = 2;
+    const int64_t HD = HC * D;
+
+    std::vector<float> mu_full((size_t) HD);
+    std::vector<float> w_full((size_t) (R * HD));
+    std::vector<float> dir_vals((size_t) (E * HD));
+    for (int64_t i = 0; i < HD; ++i) mu_full[(size_t) i] = 0.05f * (float) (i % 7 - 3);
+    for (int64_t i = 0; i < R * HD; ++i) w_full[(size_t) i] = 0.1f * (float) ((i % 11) - 5);
+    for (int64_t i = 0; i < E * HD; ++i) dir_vals[(size_t) i] = 0.25f * (float) ((i % 9) - 4);
+
+    const char* kCastJson = R"({
+        "mode": "cast", "scale": 1.5, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "min_margin": 0.05,
+            "router_bias": [0.1, -0.2, 0.0],
+            "route_map": [[0, 0, 1], [1, 1, 0], [-1, -1, -1]],
+            "route_names": ["r0", "r1", "neutral"],
+            "expert_names": ["e0", "e1"]
+        }
+    })";
+
+    /* 1a) Code 000 exact CAST GGUF: per_stream=1, mu [D, HC], w [D, HC*R], dir [D, HC*E]. */
+    GgufWriter w_c000;
+    w_c000.strs.push_back({ "general.architecture", "controlvector" });
+    w_c000.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    w_c000.ints.push_back({ "controlvector.per_stream", 1 });
+    w_c000.tensors.push_back({ "router.mu", mu_full, HC });
+    w_c000.tensors.push_back({ "router.w",  w_full,  HC * R });
+    for (int l = 1; l < L; ++l)
+        w_c000.tensors.push_back({ "direction." + std::to_string(l), dir_vals, HC * E });
+
+    /* 1b) Flat full-stream equivalent: no per_stream KV, mu [HC*D], w [HC*D, R], dir [HC*D, E]. */
+    GgufWriter w_flat;
+    w_flat.strs.push_back({ "general.architecture", "controlvector" });
+    w_flat.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    w_flat.tensors.push_back({ "router.mu", mu_full, 0 });
+    w_flat.tensors.push_back({ "router.w",  w_full,  R });
+    for (int l = 1; l < L; ++l)
+        w_flat.tensors.push_back({ "direction." + std::to_string(l), dir_vals, E });
+
+    const Loaded c0_l   = load(w_c000, D, L, "cast-c000-full.gguf", kCastJson, HC);
+    const Loaded flat_l = load(w_flat, D, L, "cast-flat-full.gguf", kCastJson, HC);
+    REQUIRE_OK(c0_l.rc);
+    REQUIRE_OK(flat_l.rc);
+    CHECK(c0_l.cv.cast_router_full_stream);
+    CHECK(flat_l.cv.cast_router_full_stream);
+    CHECK_EQ(c0_l.cv.cast_router_streams, HC);
+    CHECK_EQ(c0_l.cv.cast_dir_streams, HC);
+    CHECK_EQ(c0_l.cv.cast_router_width(), HD);
+    CHECK_EQ(c0_l.cv.cast_dir_width(), HD);
+    CHECK_EQ(c0_l.cv.cast_router_data.size(), (size_t) ((1 + R) * HD + 2 * R));
+    CHECK_EQ(c0_l.cv.cast_router_data.size(), flat_l.cv.cast_router_data.size());
+    for (size_t i = 0; i < c0_l.cv.cast_router_data.size(); ++i)
+        CHECK_EQ(c0_l.cv.cast_router_data[i], flat_l.cv.cast_router_data[i]);
+    CHECK_EQ(c0_l.cv.cast_dir_data.size(), flat_l.cv.cast_dir_data.size());
+    for (size_t i = 0; i < c0_l.cv.cast_dir_data.size(); ++i)
+        CHECK_EQ(c0_l.cv.cast_dir_data[i], flat_l.cv.cast_dir_data[i]);
+    CHECK_EQ(c0_l.cv.cast_salt, flat_l.cv.cast_salt);
+
+    /* 1c) Code 000 [D, HC*E] directions paired with stream-mean [D] router == our [HC*D, E]. */
+    std::vector<float> mu_avg((size_t) D, 0.1f);
+    std::vector<float> w_avg((size_t) (R * D), 0.2f);
+    GgufWriter w_avg_c000, w_avg_ours;
+    for (auto* wp : { &w_avg_c000, &w_avg_ours }) {
+        wp->strs.push_back({ "general.architecture", "controlvector" });
+        wp->strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+        wp->tensors.push_back({ "router.mu", mu_avg, 0 });
+        wp->tensors.push_back({ "router.w",  w_avg,  R });
+    }
+    w_avg_c000.ints.push_back({ "controlvector.per_stream", 1 });
+    for (int l = 1; l < L; ++l) {
+        w_avg_c000.tensors.push_back({ "direction." + std::to_string(l), dir_vals, HC * E });
+        w_avg_ours.tensors.push_back({ "direction." + std::to_string(l), dir_vals, E });
+    }
+    const Loaded ac0_l  = load(w_avg_c000, D, L, "cast-avg-c000-dir.gguf", kCastJson, HC);
+    const Loaded aour_l = load(w_avg_ours, D, L, "cast-avg-ours-dir.gguf", kCastJson, HC);
+    REQUIRE_OK(ac0_l.rc);
+    REQUIRE_OK(aour_l.rc);
+    CHECK(!ac0_l.cv.cast_router_full_stream);
+    CHECK_EQ(ac0_l.cv.cast_dir_streams, HC);
+    CHECK_EQ(ac0_l.cv.cast_salt, aour_l.cv.cast_salt);
+    CHECK(ac0_l.cv.cast_salt != c0_l.cv.cast_salt);
+
+    /* 2) RadControlVector view zero-ABI bit packing: bit 48 (router_full_stream) coexists cleanly
+     *    with cond_n_slots (bits 32..47) and max_slots (bits 0..31). */
+    rad::ControlVector cv_view = c0_l.cv;
+    cv_view.cond_n_slots = 8;
+    float dummy_dir = 0.0f, dummy_cast_dir = 0.0f, dummy_rtbl = 0.0f;
+    int32_t dummy_rmap = 0, dummy_sr = 0;
+    rad::CastDevice fake_dev{};
+    fake_dev.base      = &dummy_cast_dir;
+    fake_dev.dir       = &dummy_cast_dir;
+    fake_dev.router    = &dummy_rtbl;
+    fake_dev.rmap      = &dummy_rmap;
+    fake_dev.seq_route = &dummy_sr;
+    const RadControlVector v = rad::control_vector_view(cv_view, &dummy_dir, &fake_dev);
+    CHECK_EQ(v.cast_max_slots & 0xFFFFFFFFll, (int64_t) (rad::kCastMaxSeqSlots + rad::kCastPerTokCap));
+    CHECK_EQ((int64_t) (((uint64_t) v.cast_max_slots >> 32) & 0xFFFFull), (int64_t) 8);
+    CHECK((((uint64_t) v.cast_max_slots & (1ull << 48)) != 0));
+    CHECK((v.cast_flags & (1u << 15)) != 0);
+
+    /* 3) Full-stream router.ood_basis accepted in both [HC*D, rank] and [D, HC*rank] layouts. */
+    const char* kCastOodJson = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_map": [[0, 0, 1], [1, 1, 0], [-1, -1, -1]],
+            "ood_max_dist": 0.45
+        }
+    })";
+    std::vector<float> ood_full((size_t) (2 * HD), 0.1f);
+    GgufWriter w_ood_c0 = w_c000;
+    w_ood_c0.tensors.push_back({ "router.ood_basis", ood_full, HC * 2 });
+    GgufWriter w_ood_flat = w_flat;
+    w_ood_flat.tensors.push_back({ "router.ood_basis", ood_full, 2 });
+    const Loaded ood0 = load(w_ood_c0, D, L, "cast-c000-ood.gguf", kCastOodJson, HC);
+    const Loaded ood1 = load(w_ood_flat, D, L, "cast-flat-ood.gguf", kCastOodJson, HC);
+    REQUIRE_OK(ood0.rc);
+    REQUIRE_OK(ood1.rc);
+    CHECK(ood0.cv.has_cast_ood());
+    CHECK_EQ(ood0.cv.cast_ood_raw_rank, 2);
+    CHECK_EQ(ood0.cv.cast_ood_rank, 4);
+    CHECK_EQ(ood0.cv.cast_router_data.size(), (size_t) ((1 + R) * HD + 2 * R + 1 + 4 * HD));
+    CHECK_EQ(ood0.cv.cast_salt, ood1.cv.cast_salt);
+
+    /* 4) Mismatched router.mu (averaged) vs router.w (full-stream) & mislabelled per_stream=1 rejected. */
+    GgufWriter w_mismatch;
+    w_mismatch.strs.push_back({ "general.architecture", "controlvector" });
+    w_mismatch.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    w_mismatch.tensors.push_back({ "router.mu", mu_avg, 0 });
+    w_mismatch.tensors.push_back({ "router.w",  w_full, HC * R });
+    for (int l = 1; l < L; ++l)
+        w_mismatch.tensors.push_back({ "direction." + std::to_string(l), dir_vals, HC * E });
+    CHECK_EQ(load(w_mismatch, D, L, "cast-mismatch-rt.gguf", kCastJson, HC).rc, (int) RAD_E_INVAL);
+
+    GgufWriter w_bad_ps;
+    w_bad_ps.strs.push_back({ "general.architecture", "controlvector" });
+    w_bad_ps.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    w_bad_ps.ints.push_back({ "controlvector.per_stream", 1 });
+    w_bad_ps.tensors.push_back({ "router.mu", mu_avg, 0 });
+    w_bad_ps.tensors.push_back({ "router.w",  w_avg,  R });
+    for (int l = 1; l < L; ++l)
+        w_bad_ps.tensors.push_back({ "direction." + std::to_string(l), std::vector<float>((size_t) (E * D), 0.5f), E });
+    CHECK_EQ(load(w_bad_ps, D, L, "cast-bad-ps.gguf", kCastJson, HC).rc, (int) RAD_E_INVAL);
+
+    /* 5) Non-CAST project/add: code 000 2D [D, HC] + per_stream=1 == our 1D [HC*D]; multi-rank rejected. */
+    std::vector<float> ps_dir((size_t) HD);
+    for (int64_t i = 0; i < HD; ++i) ps_dir[(size_t) i] = 0.2f * (float) ((i % 7) - 3) + 0.05f;
+    GgufWriter w_nc_2d, w_nc_1d, w_nc_mr;
+    for (auto* wp : { &w_nc_2d, &w_nc_1d, &w_nc_mr }) {
+        wp->strs.push_back({ "general.architecture", "controlvector" });
+        wp->strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    }
+    w_nc_2d.ints.push_back({ "controlvector.per_stream", 1 });
+    w_nc_mr.ints.push_back({ "controlvector.per_stream", 1 });
+    std::vector<float> mr_dir((size_t) (2 * HD), 0.3f);
+    for (int l = 1; l < L; ++l) {
+        w_nc_2d.tensors.push_back({ "direction." + std::to_string(l), ps_dir, HC });
+        w_nc_1d.tensors.push_back({ "direction." + std::to_string(l), ps_dir, 0 });
+        w_nc_mr.tensors.push_back({ "direction." + std::to_string(l), mr_dir, 2 * HC });
+    }
+    const char* kProjJson = R"({"mode": "project", "scale": 1.0, "layer_range": [1, 3]})";
+    const char* kAddJson  = R"({"mode": "add",     "scale": 0.75, "layer_range": [1, 3]})";
+    for (const char* js : { kProjJson, kAddJson }) {
+        const Loaded l2d = load(w_nc_2d, D, L, "nc-2d.gguf", js, HC);
+        const Loaded l1d = load(w_nc_1d, D, L, "nc-1d.gguf", js, HC);
+        REQUIRE_OK(l2d.rc);
+        REQUIRE_OK(l1d.rc);
+        CHECK_EQ(l2d.cv.dir_streams, HC);
+        CHECK_EQ(l2d.cv.dir.size(), l1d.cv.dir.size());
+        for (size_t i = 0; i < l2d.cv.dir.size(); ++i) CHECK_EQ(l2d.cv.dir[i], l1d.cv.dir[i]);
+        for (size_t i = 0; i < l2d.cv.scales.size(); ++i) CHECK_EQ(l2d.cv.scales[i], l1d.cv.scales[i]);
+    }
+    const Loaded lmr = load(w_nc_mr, D, L, "nc-mr.gguf", kProjJson, HC);
+    CHECK_EQ(lmr.rc, (int) RAD_E_INVAL);
+    CHECK(lmr.err.find("multi-rank") != std::string::npos);
+}
+
 RAD_TEST_MAIN()

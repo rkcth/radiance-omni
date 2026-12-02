@@ -1220,6 +1220,8 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.cast_n_routes     = cv.cast_n_routes;
             table.cast_n_experts    = cv.cast_n_experts;
             table.cast_dir_streams  = cv.cast_dir_streams;
+            table.cast_router_streams = cv.cast_router_streams;
+            table.cast_router_full_stream = cv.cast_router_full_stream;
             table.cast_first        = cv.cast_first;
             table.cast_last         = cv.cast_last;
             table.cast_think_after  = cv.cast_think_after;

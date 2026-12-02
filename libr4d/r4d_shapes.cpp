@@ -592,14 +592,16 @@ extern "C" int r4d_shape_hc_cast_route(const RadParam* p, int n_p, int operand, 
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
     const int64_t R = pi(p, n_p, "n_routes"), S = pi(p, n_p, "max_slots");
     const int64_t ood_r = pi(p, n_p, "ood_rank", 0);
+    const int64_t rfs   = pi(p, n_p, "router_full_stream", 0);
+    const int64_t rw    = (rfs != 0 && hc > 1) ? (hc * n) : n;
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = {
-        opd(D, M, hc * n),                                                            /* h */
-        opd((uint32_t) RAD_F32, (1 + R) * n + 2 * R + (ood_r > 0 ? (1 + ood_r * n) : 0)), /* rtbl */
-        opd_idx(M, 1, 1, 0),                                                          /* on */
-        opd((uint32_t) RAD_I32, S),                                                   /* seq_route */
-        opd_none(),                                                                   /* tok_route */
-        opd_none(),                                                                   /* ood_dist */
+        opd(D, M, hc * n),                                                              /* h */
+        opd((uint32_t) RAD_F32, (1 + R) * rw + 2 * R + (ood_r > 0 ? (1 + ood_r * rw) : 0)), /* rtbl */
+        opd_idx(M, 1, 1, 0),                                                            /* on */
+        opd((uint32_t) RAD_I32, S),                                                     /* seq_route */
+        opd_none(),                                                                     /* tok_route */
+        opd_none(),                                                                     /* ood_dist */
     };
     R4D_PICK(l);
 }

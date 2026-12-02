@@ -586,20 +586,44 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             if (e < -1 || e >= E)
                 return fail("control vector " + path + ": cast.route_map expert index out of range");
 
+        int64_t per_stream_kv = 0;
+        const bool kv_per_stream =
+            f.get_i64("controlvector.per_stream", &per_stream_kv) && per_stream_kv != 0;
+
         const GgufTensor* t_mu = f.tensor("router.mu");
         const GgufTensor* t_w  = f.tensor("router.w");
         if (!t_mu || !t_w)
             return fail("control vector " + path + ": CAST package missing router.mu or router.w");
-        if (gguf_to_rad_dtype(t_mu->ggml_type) != RAD_F32 || t_mu->n_dims != 1 ||
-            t_mu->ne[0] != n_embd)
-            return fail("control vector " + path + ": router.mu must be F32 [n_embd]");
-        if (gguf_to_rad_dtype(t_w->ggml_type) != RAD_F32 || t_w->n_dims != 2 ||
-            t_w->ne[0] != n_embd || t_w->ne[1] != R)
-            return fail("control vector " + path + ": router.w must be F32 [n_embd, n_routes]");
+        const bool mu_avg = (t_mu->n_dims == 1 && t_mu->ne[0] == n_embd);
+        const bool mu_full = hc_max > 1 && (
+            (t_mu->n_dims == 2 && t_mu->ne[0] == n_embd && t_mu->ne[1] == hc_max) ||
+            (t_mu->n_dims == 1 && t_mu->ne[0] == hc_max * n_embd));
+        if (gguf_to_rad_dtype(t_mu->ggml_type) != RAD_F32 || (!mu_avg && !mu_full))
+            return fail("control vector " + path + ": router.mu must be F32 [n_embd]" +
+                        (hc_max > 1 ? " or F32 [n_embd, hc] / [hc * n_embd]" : ""));
+        const bool w_avg = (t_w->n_dims == 2 && t_w->ne[0] == n_embd && t_w->ne[1] == R);
+        const bool w_full = hc_max > 1 && (
+            (t_w->n_dims == 2 && t_w->ne[0] == n_embd && t_w->ne[1] == hc_max * R) ||
+            (t_w->n_dims == 2 && t_w->ne[0] == hc_max * n_embd && t_w->ne[1] == R));
+        if (gguf_to_rad_dtype(t_w->ggml_type) != RAD_F32 || (!w_avg && !w_full))
+            return fail("control vector " + path + ": router.w must be F32 [n_embd, n_routes]" +
+                        (hc_max > 1 ? " or F32 [n_embd, hc * n_routes] / [hc * n_embd, n_routes]" : ""));
+        if (mu_full != w_full)
+            return fail("control vector " + path +
+                        ": router.mu and router.w must both be stream-averaged or both full-stream");
+        const bool router_full_stream = mu_full;
+        const int64_t router_streams  = router_full_stream ? hc_max : 1;
+        const int64_t router_w        = router_full_stream ? (hc_max * n_embd) : n_embd;
         const float* d_mu = (const float*) f.tensor_data(*t_mu);
         const float* d_w  = (const float*) f.tensor_data(*t_w);
         if (!d_mu || !d_w)
             return fail("control vector " + path + ": router.mu/router.w outside file");
+        for (int64_t i = 0; i < router_w; ++i)
+            if (!std::isfinite(d_mu[i]))
+                return fail("control vector " + path + ": non-finite value in router.mu");
+        for (int64_t i = 0; i < (int64_t) R * router_w; ++i)
+            if (!std::isfinite(d_w[i]))
+                return fail("control vector " + path + ": non-finite value in router.w");
 
         const GgufTensor* t_ood    = f.tensor("router.ood_basis");
         const GgufTensor* t_gate_w = f.tensor("gate.w");
@@ -634,9 +658,13 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                 try { layer = std::stoll(num); } catch (...) { layer = -1; }
                 if (layer < 1 || layer >= n_model_layers)
                     return fail("control vector " + path + ": " + t.name + " outside model layers");
-                const bool w_ok = (t.ne[0] == n_embd) || (hc_max > 1 && t.ne[0] == hc_max * n_embd);
-                const bool d_ok = (t.n_dims == 2 && t.ne[1] == K_gates) || (t.n_dims == 1 && K_gates == 1);
-                if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32 || !w_ok || !d_ok)
+                const bool g_bcast  = (t.ne[0] == n_embd) &&
+                                      ((t.n_dims == 2 && t.ne[1] == K_gates) || (t.n_dims == 1 && K_gates == 1));
+                const bool g_ps_our = (hc_max > 1 && t.ne[0] == hc_max * n_embd) &&
+                                      ((t.n_dims == 2 && t.ne[1] == K_gates) || (t.n_dims == 1 && K_gates == 1));
+                const bool g_ps_c0  = (hc_max > 1 && t.n_dims == 2 && t.ne[0] == n_embd &&
+                                       t.ne[1] == hc_max * K_gates);
+                if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32 || (!g_bcast && !g_ps_our && !g_ps_c0))
                     return fail("control vector " + path + ": " + t.name + " must be F32 [width, K]");
                 has_gate_dirs = true;
                 continue;
@@ -648,14 +676,16 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             try { layer = std::stoll(num); } catch (...) { layer = -1; }
             if (layer < 1 || layer >= n_model_layers)
                 return fail("control vector " + path + ": " + t.name + " outside model layers");
-            const bool w_ok = (t.ne[0] == n_embd) || (hc_max > 1 && t.ne[0] == hc_max * n_embd);
-            if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32 || t.n_dims != 2 ||
-                !w_ok || t.ne[1] != E)
+            const bool is_bcast  = (t.n_dims == 2 && t.ne[0] == n_embd && t.ne[1] == E);
+            const bool is_ps_our = (hc_max > 1 && t.n_dims == 2 && t.ne[0] == hc_max * n_embd && t.ne[1] == E);
+            const bool is_ps_c0  = (hc_max > 1 && t.n_dims == 2 && t.ne[0] == n_embd && t.ne[1] == hc_max * E);
+            if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32 || (!is_bcast && !is_ps_our && !is_ps_c0))
                 return fail("control vector " + path + ": " + t.name +
                             " must be F32 [n_embd, n_experts]" +
-                            (hc_max > 1 ? " or F32 [hc * n_embd, n_experts]" : ""));
-            if (cast_w == 0) cast_w = t.ne[0];
-            else if (t.ne[0] != cast_w)
+                            (hc_max > 1 ? ", F32 [hc * n_embd, n_experts], or F32 [n_embd, hc * n_experts]" : ""));
+            const int64_t eff_w = is_bcast ? n_embd : (hc_max * n_embd);
+            if (cast_w == 0) cast_w = eff_w;
+            else if (eff_w != cast_w)
                 return fail("control vector " + path + ": " + t.name +
                             " width mixes broadcast [n_embd] and per-stream [hc * n_embd]");
             if (dir_first < 0 || layer < dir_first) dir_first = layer;
@@ -663,6 +693,9 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             ++n_dir;
         }
         if (n_dir == 0) return fail("control vector " + path + ": no direction.<l> tensors");
+        if (kv_per_stream && hc_max > 1 && cast_w == n_embd)
+            return fail("control vector " + path +
+                        ": controlvector.per_stream=1 requires per-stream direction.<l> tensors");
         const int64_t cast_streams = (cast_w == n_embd) ? 1 : hc_max;
         int first = pj.last < 0 ? (int) dir_first : pj.first;
         int last  = pj.last < 0 ? (int) dir_last  : pj.last;
@@ -680,14 +713,23 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         float ood_tau = std::isfinite(pj.cast_ood_max_dist) ? std::max(0.0f, pj.cast_ood_max_dist) : 0.0f;
         if (t_ood) {
             const auto ood_dt = gguf_to_rad_dtype(t_ood->ggml_type);
-            if ((ood_dt != RAD_F32 && ood_dt != RAD_F16) || t_ood->n_dims != 2 ||
-                t_ood->ne[0] != n_embd || t_ood->ne[1] < 1 || t_ood->ne[1] > kCastMaxOodRank)
-                return fail("control vector " + path + ": router.ood_basis must be F32/F16 [n_embd, 1.." +
+            int64_t parsed_ood_rank = 0;
+            if (t_ood->n_dims == 2 && t_ood->ne[0] == router_w &&
+                t_ood->ne[1] >= 1 && t_ood->ne[1] <= kCastMaxOodRank) {
+                parsed_ood_rank = t_ood->ne[1];
+            } else if (router_full_stream && t_ood->n_dims == 2 && t_ood->ne[0] == n_embd &&
+                       t_ood->ne[1] >= hc_max && (t_ood->ne[1] % hc_max) == 0 &&
+                       (t_ood->ne[1] / hc_max) <= kCastMaxOodRank) {
+                parsed_ood_rank = t_ood->ne[1] / hc_max;
+            }
+            if ((ood_dt != RAD_F32 && ood_dt != RAD_F16) || parsed_ood_rank <= 0)
+                return fail("control vector " + path + ": router.ood_basis must be F32/F16 [" +
+                            std::to_string(router_w) + ", 1.." +
                             std::to_string(kCastMaxOodRank) + "]");
             if (!f.tensor_data(*t_ood))
                 return fail("control vector " + path + ": router.ood_basis outside file");
             if (ood_tau > 0.0f) {
-                ood_raw_rank = (int) t_ood->ne[1];
+                ood_raw_rank = (int) parsed_ood_rank;
                 ood_pad_rank = cast_ood_code_to_rank(cast_ood_rank_to_code(ood_raw_rank));
             }
         }
@@ -746,6 +788,8 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         out->cast_n_routes = R;
         out->cast_n_experts = E_total;
         out->cast_dir_streams = cast_streams;
+        out->cast_router_streams = router_streams;
+        out->cast_router_full_stream = router_full_stream;
         out->cast_first = first;
         out->cast_last = last;
         out->cast_think_after = pj.cast_think_after;
@@ -773,19 +817,19 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         out->cast_ood_max_dist = ood_pad_rank > 0 ? ood_tau : 0.0f;
         out->cast_post_tool_token = pj.cast_post_tool_token;
 
-        /* Router table: [mu (n_embd), W[0..R-1] (R * n_embd), bias[0..R-1] (R), compat_bits[0..R-1] (R)]
-         * plus optional [tau_ood (1), U_ood (ood_pad_rank * n_embd)] when OOD abstention is active. */
-        const size_t base_rtbl = (size_t)((1 + R) * n_embd + 2 * R);
-        const size_t full_rtbl = base_rtbl + (ood_pad_rank > 0 ? (size_t)(1 + ood_pad_rank * n_embd) : 0u);
+        /* Router table: [mu (router_w), W[0..R-1] (R * router_w), bias[0..R-1] (R), compat_bits[0..R-1] (R)]
+         * plus optional [tau_ood (1), U_ood (ood_pad_rank * router_w)] when OOD abstention is active. */
+        const size_t base_rtbl = (size_t)((1 + R) * router_w + 2 * R);
+        const size_t full_rtbl = base_rtbl + (ood_pad_rank > 0 ? (size_t)(1 + ood_pad_rank * router_w) : 0u);
         out->cast_router_data.assign(full_rtbl, 0.0f);
-        std::memcpy(out->cast_router_data.data(), d_mu, (size_t)n_embd * sizeof(float));
-        std::memcpy(out->cast_router_data.data() + n_embd, d_w, (size_t)(R * n_embd) * sizeof(float));
-        std::memcpy(out->cast_router_data.data() + (1 + R) * n_embd,
+        std::memcpy(out->cast_router_data.data(), d_mu, (size_t)router_w * sizeof(float));
+        std::memcpy(out->cast_router_data.data() + router_w, d_w, (size_t)(R * router_w) * sizeof(float));
+        std::memcpy(out->cast_router_data.data() + (1 + R) * router_w,
                     pj.cast_router_bias.data(), (size_t)R * sizeof(float));
         if (ood_pad_rank > 0 && t_ood) {
             out->cast_router_data[base_rtbl] = ood_tau;
             float* u_dst = out->cast_router_data.data() + base_rtbl + 1;
-            const int64_t n_copy = (int64_t) ood_raw_rank * n_embd;
+            const int64_t n_copy = (int64_t) ood_raw_rank * router_w;
             if (gguf_to_rad_dtype(t_ood->ggml_type) == RAD_F32) {
                 std::memcpy(u_dst, f.tensor_data(*t_ood), (size_t) n_copy * sizeof(float));
             } else {
@@ -806,7 +850,11 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             for (int64_t i = 0; i < E * cast_w; ++i) dst[i] = src[i] * scale;
             if (has_gate_dirs) {
                 if (const GgufTensor* tg = f.tensor("gate.dir." + std::to_string(l))) {
-                    if (tg->ne[0] != cast_w)
+                    const int64_t tg_eff_w =
+                        (hc_max > 1 && tg->n_dims == 2 && tg->ne[0] == n_embd && tg->ne[1] == hc_max * K_gates)
+                            ? (hc_max * n_embd)
+                            : tg->ne[0];
+                    if (tg_eff_w != cast_w)
                         return fail("control vector " + path + ": gate.dir." + std::to_string(l) + " width mismatch");
                     const float* gsrc = (const float*) f.tensor_data(*tg);
                     if (!gsrc) return fail("control vector " + path + ": gate.dir." + std::to_string(l) + " outside file");
@@ -890,7 +938,17 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                 const uint16_t* src16 = (const uint16_t*) f.tensor_data(*t_gate_w);
                 for (size_t i = 0; i < gw_f32.size(); ++i) gw_f32[i] = f16_bits_to_f32(src16[i]);
             }
-            cast_pack_gate_table(out->cast_gates, rl, n_embd, d_mu, gw_f32.data(),
+            std::vector<float> gate_mu((size_t) n_embd, 0.0f);
+            if (router_full_stream) {
+                const double inv_hc = 1.0 / (double) hc_max;
+                for (int64_t j = 0; j < n_embd; ++j) {
+                    double acc = 0.0;
+                    for (int64_t s = 0; s < hc_max; ++s) acc += (double) d_mu[s * n_embd + j];
+                    gate_mu[(size_t) j] = (float) (acc * inv_hc);
+                }
+            }
+            cast_pack_gate_table(out->cast_gates, rl, n_embd,
+                                 router_full_stream ? gate_mu.data() : d_mu, gw_f32.data(),
                                  kCastMaxTokenGates, &out->cast_gate_tbl);
         }
 
@@ -953,7 +1011,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                 }
             }
         }
-        float* compat_dst = out->cast_router_data.data() + (size_t)((1 + R) * n_embd + R);
+        float* compat_dst = out->cast_router_data.data() + (size_t)((1 + R) * router_w + R);
         for (int r = 0; r < R; ++r) compat_dst[r] = (float)compat_mask[(size_t)r];
         uint64_t ch = fnv("cast", 4);
         ch = fnv(out->cast_router_data.data(), out->cast_router_data.size() * sizeof(float), ch);
@@ -961,6 +1019,8 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         ch = fnv(out->cast_rmap.data(), out->cast_rmap.size() * sizeof(int32_t), ch);
         if (out->cast_dir_streams > 1)
             ch = fnv(&out->cast_dir_streams, sizeof(out->cast_dir_streams), ch);
+        if (out->cast_router_full_stream)
+            ch = fnv(&out->cast_router_streams, sizeof(out->cast_router_streams), ch);
         if (out->cast_think_ramp_start != out->cast_think_after ||
             out->cast_think_ramp_end != out->cast_think_after ||
             out->cast_prefill_out_boost != 1.0f || out->cast_reroute_on_think_close ||
@@ -1052,16 +1112,28 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         if (layer < 1 || layer >= n_model_layers)
             return fail("control vector " + path + ": direction." + std::to_string(layer) +
                         " is outside this model's " + std::to_string(n_model_layers) + " layers");
-        const bool w_ok = (t.ne[0] == n_embd) || (hc_max > 1 && t.ne[0] == hc_max * n_embd);
-        if (t.n_dims != 1 || !w_ok)
+        const bool is_1d_bcast = (t.n_dims == 1 && t.ne[0] == n_embd) ||
+                                 (t.n_dims == 2 && t.ne[0] == n_embd && t.ne[1] == 1);
+        const bool is_1d_ps    = (hc_max > 1 && t.n_dims == 1 && t.ne[0] == hc_max * n_embd);
+        const bool is_2d_ps    = (hc_max > 1 && t.n_dims == 2 && t.ne[0] == n_embd && t.ne[1] == hc_max);
+        if (!is_1d_bcast && !is_1d_ps && !is_2d_ps) {
+            if (t.n_dims == 2 && t.ne[0] == n_embd && t.ne[1] > 1)
+                return fail("control vector " + path + ": " + t.name + " has multi-rank shape [" +
+                            std::to_string(t.ne[0]) + ", " + std::to_string(t.ne[1]) +
+                            "]; ABI 46 loads one direction per slot (split multi-rank bases into "
+                            "separate slots and stack via control_vector: [...])");
             return fail("control vector " + path + ": " + t.name + " is shape [" +
                         std::to_string(t.ne[0]) + "] with rank " + std::to_string(t.n_dims) +
                         "; this model's residual streams are " + std::to_string(n_embd) +
-                        (hc_max > 1 ? (" (or " + std::to_string(hc_max * n_embd) + " per-stream)")
+                        (hc_max > 1 ? (" (or " + std::to_string(hc_max * n_embd) + " / [" +
+                                       std::to_string(n_embd) + ", " + std::to_string(hc_max) +
+                                       "] per-stream)")
                                     : "") +
                         " wide and a direction is one row of that");
-        if (dir_w == 0) dir_w = t.ne[0];
-        else if (t.ne[0] != dir_w)
+        }
+        const int64_t eff_w = is_1d_bcast ? n_embd : (hc_max * n_embd);
+        if (dir_w == 0) dir_w = eff_w;
+        else if (eff_w != dir_w)
             return fail("control vector " + path + ": " + t.name +
                         " width mixes broadcast [n_embd] and per-stream [hc * n_embd]");
         if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32)
@@ -1072,6 +1144,11 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         ++n_dir;
     }
     if (n_dir == 0) return fail("control vector " + path + ": the file holds no directions");
+    int64_t noncast_ps_kv = 0;
+    if (f.get_i64("controlvector.per_stream", &noncast_ps_kv) && noncast_ps_kv != 0 &&
+        hc_max > 1 && dir_w == n_embd)
+        return fail("control vector " + path +
+                    ": controlvector.per_stream=1 requires per-stream direction.<l> tensors");
     const int64_t streams = (dir_w == n_embd) ? 1 : hc_max;
 
     /* The package's parameters: its JSON, else every direction the file carries at scale 1, as
@@ -1204,7 +1281,11 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         auto extract_unit = [&](const GgufTensor& src_t, const char* what) -> int {
             const float* src = (const float*) f.tensor_data(src_t);
             if (!src) return fail("control vector " + path + ": " + what + " lies outside the file");
-            const int64_t s_cnt = (src_t.ne[0] == n_embd) ? 1 : hc_max;
+            const int64_t s_cnt =
+                (hc_max > 1 && (src_t.ne[0] == hc_max * n_embd ||
+                                (src_t.n_dims == 2 && src_t.ne[0] == n_embd && src_t.ne[1] == hc_max)))
+                    ? hc_max
+                    : 1;
             const double inv_s = 1.0 / (double) s_cnt;
             double nn = 0.0;
             for (int64_t j = 0; j < n_embd; ++j) {
@@ -1429,9 +1510,10 @@ RadControlVector control_vector_view(const ControlVector& cv, const float* dir_d
         if (cv.has_cast_gates())     v.cast_flags |= (1u << 28);
         if (cv.has_cast_ood())       v.cast_flags |= (cast_ood_rank_to_code(cv.cast_ood_rank) << 29);
     }
-    if (cv.cond_n_slots > 0) {
+    if (cv.cond_n_slots > 0 || cv.cast_router_full_stream) {
         const uint64_t lo = (uint64_t) v.cast_max_slots & 0xFFFFFFFFull;
-        const uint64_t hi = (uint64_t) (uint32_t) cv.cond_n_slots;
+        uint64_t hi = (uint64_t) (uint32_t) (cv.cond_n_slots & 0xFFFF);
+        if (cv.cast_router_full_stream) hi |= (1ull << 16); /* bit 48 of cast_max_slots */
         v.cast_max_slots = (int64_t) ((hi << 32) | lo);
     }
     return v;

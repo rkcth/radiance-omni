@@ -62,7 +62,8 @@ inline constexpr int     kCastMaxOodRank     = 128;
 
 /* Conditional projection (Lee et al. 2024 CAST-style gating on any mode="project" slot).
  * Tail arena appended inside `cv->dir` past `cond_n_slots * n_layers * dir_w` floats (zero ABI
- * change to RadControlVector; `cond_n_slots` is encoded in the upper 32 bits of `cast_max_slots`).
+ * change to RadControlVector; `cond_n_slots` is encoded in bits 32..47 of `cast_max_slots`, and
+ * `router_full_stream` in bit 48).
  * Per-slot descriptor layout (`cond_proj_slot_stride(n_embd)` floats, 64B aligned):
  *   [0] = condition_layer (i32 bits; -1 = unconditional)
  *   [1] = condition_threshold (f32 tau in [-1, 1])
@@ -243,7 +244,9 @@ struct ControlVector {
     int                      cast_router_layer = -1;
     int                      cast_n_routes = 0;
     int                      cast_n_experts = 0;
-    int64_t                  cast_dir_streams = 1;  /* 1 = broadcast [n_embd], >1 = per-stream [hc * n_embd] */
+    int64_t                  cast_dir_streams = 1;    /* 1 = broadcast [n_embd], >1 = per-stream [hc * n_embd] */
+    int64_t                  cast_router_streams = 1; /* 1 = stream-mean [n_embd], >1 = full-stream [hc * n_embd] */
+    bool                     cast_router_full_stream = false; /* true when router operates on full hc * n_embd state */
     int                      cast_first = -1, cast_last = -1;
     int64_t                  cast_think_after = 24;
     int64_t                  cast_think_ramp_start = 24;
@@ -257,7 +260,7 @@ struct ControlVector {
     float                    cast_top2_min_score = 0.0f;
     std::vector<std::string> cast_route_names;
     std::vector<std::string> cast_expert_names;
-    std::vector<float>       cast_router_data;  /* [(1 + n_routes) * n_embd + 2 * n_routes (+ 1 + ood_rank * n_embd)] f32 */
+    std::vector<float>       cast_router_data;  /* [(1 + n_routes) * cast_router_width() + 2 * n_routes (+ 1 + ood_rank * cast_router_width())] f32 */
     std::vector<float>       cast_dir_data;     /* [n_layers * n_experts * cast_dir_width()] f32 (pre-scaled) */
     std::vector<int32_t>     cast_rmap;         /* [n_routes * 3 (+ n_experts + n_layers * n_experts * cast_dir_streams when steer_geom)] i32 */
     uint64_t                 cast_salt = 0;
@@ -285,6 +288,9 @@ struct ControlVector {
     bool has_think_exit() const { return has_cast() && cast_think_exit.enabled; }
     int64_t dir_width() const { return n_embd * (dir_streams > 1 ? dir_streams : 1); }
     int64_t cast_dir_width() const { return n_embd * (cast_dir_streams > 1 ? cast_dir_streams : 1); }
+    int64_t cast_router_width() const {
+        return n_embd * (cast_router_full_stream && cast_router_streams > 1 ? cast_router_streams : 1);
+    }
     /* Whether layer `l` is steered, i.e. a kernel has something to project. Mirror of the loader's
      * range check, used by the architecture plugin at declare. */
     bool covers(int64_t l) const {

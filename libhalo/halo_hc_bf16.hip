@@ -480,7 +480,7 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
                           float* __restrict__ ood_dist,
                           long rows, long n, int hc, long hrow,
                           int n_routes, int max_slots, int tok_cap, int ood_cap,
-                          int ood_rank, float min_margin,
+                          int ood_rank, int router_full_stream, float min_margin,
                           float soft_margin, float top2_min_score) {
     const long r = blockIdx.x;
     if (r >= rows) return;
@@ -497,14 +497,23 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
 
     const unsigned short* hp = h + r * hrow;
     const float* mu = rtbl;
+    const bool full_stream = (router_full_stream != 0) && (hc > 1);
+    const long rw = full_stream ? ((long)hc * n) : n;
     const float inv_hc = 1.0f / (float)hc;
 
     float ss = 0.0f;
-    for (long j = threadIdx.x; j < n; j += kThreads) {
-        float hv = 0.0f;
-        for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
-        const float d = hv * inv_hc - mu[j];
-        ss += d * d;
+    if (full_stream) {
+        for (long j = threadIdx.x; j < rw; j += kThreads) {
+            const float d = bf2f(hp[j]) - mu[j];
+            ss += d * d;
+        }
+    } else {
+        for (long j = threadIdx.x; j < n; j += kThreads) {
+            float hv = 0.0f;
+            for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+            const float d = hv * inv_hc - mu[j];
+            ss += d * d;
+        }
     }
     __shared__ float s_red[kWaves];
     float w = halo_wave_sum(ss);
@@ -520,7 +529,7 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
 
     /* Optional Rank-R Subspace OOD Router Abstention (0% overhead when ood_rank == 0). */
     if (ood_rank > 0) {
-        const float* ood_hdr = rtbl + (long)(1 + n_routes) * n + 2 * n_routes;
+        const float* ood_hdr = rtbl + (long)(1 + n_routes) * rw + 2 * n_routes;
         const float tau_ood  = ood_hdr[0];
         const float* u_ood   = ood_hdr + 1;
         __shared__ float s_proj_sq;
@@ -528,12 +537,17 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
         if (threadIdx.x == 0) { s_proj_sq = 0.0f; s_abstain = 0; }
         __syncthreads();
         for (int k = 0; k < ood_rank; ++k) {
-            const float* uk = u_ood + (long)k * n;
+            const float* uk = u_ood + (long)k * rw;
             float acc = 0.0f;
-            for (long j = threadIdx.x; j < n; j += kThreads) {
-                float hv = 0.0f;
-                for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
-                acc += (hv * inv_hc - mu[j]) * uk[j];
+            if (full_stream) {
+                for (long j = threadIdx.x; j < rw; j += kThreads)
+                    acc += (bf2f(hp[j]) - mu[j]) * uk[j];
+            } else {
+                for (long j = threadIdx.x; j < n; j += kThreads) {
+                    float hv = 0.0f;
+                    for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+                    acc += (hv * inv_hc - mu[j]) * uk[j];
+                }
             }
             float wsum = halo_wave_sum(acc);
             if ((threadIdx.x % kWave) == 0) s_red[threadIdx.x / kWave] = wsum;
@@ -559,15 +573,20 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
         if (s_abstain) return;
     }
 
-    const float* bias = rtbl + (long)(1 + n_routes) * n;
+    const float* bias = rtbl + (long)(1 + n_routes) * rw;
     __shared__ float s_scores[16];
     for (int c = 0; c < n_routes && c < 16; ++c) {
-        const float* wc = rtbl + (long)(1 + c) * n;
+        const float* wc = rtbl + (long)(1 + c) * rw;
         float acc = 0.0f;
-        for (long j = threadIdx.x; j < n; j += kThreads) {
-            float hv = 0.0f;
-            for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
-            acc += (hv * inv_hc - mu[j]) * wc[j];
+        if (full_stream) {
+            for (long j = threadIdx.x; j < rw; j += kThreads)
+                acc += (bf2f(hp[j]) - mu[j]) * wc[j];
+        } else {
+            for (long j = threadIdx.x; j < n; j += kThreads) {
+                float hv = 0.0f;
+                for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+                acc += (hv * inv_hc - mu[j]) * wc[j];
+            }
         }
         float wsum = halo_wave_sum(acc);
         if ((threadIdx.x % kWave) == 0) s_red[threadIdx.x / kWave] = wsum;
@@ -1085,9 +1104,10 @@ extern "C" int halo_rad_hc_cast_route(const RadArgs* a, RadStream stream) {
     long long rows = 0, n = 0, hc = 0, hrow = 0;
     const int rc = hc_common(a, h, &rows, &n, &hc, &hrow, 1);
     if (rc != RAD_OK) return rc;
-    const long long n_routes  = halo_geti_or(a, "n_routes", 1);
-    const long long max_slots = halo_geti_or(a, "max_slots", 256);
-    const long long ood_rank  = halo_geti_or(a, "ood_rank", 0);
+    const long long n_routes    = halo_geti_or(a, "n_routes", 1);
+    const long long max_slots   = halo_geti_or(a, "max_slots", 256);
+    const long long ood_rank    = halo_geti_or(a, "ood_rank", 0);
+    const long long router_full = halo_geti_or(a, "router_full_stream", 0);
     const float min_margin     = (float)halo_getf(a, "min_margin", 0.0);
     const float soft_margin    = (float)halo_getf(a, "soft_margin", 0.0);
     const float top2_min_score = (float)halo_getf(a, "top2_min_score", 0.0);
@@ -1113,6 +1133,7 @@ extern "C" int halo_rad_hc_cast_route(const RadArgs* a, RadStream stream) {
                      (const int32_t*)on->data, (int32_t*)seq->data, tok_ptr, ood_ptr,
                      (long)rows, (long)n, (int)hc, (long)hrow,
                      (int)n_routes, (int)max_slots, tok_cap, ood_cap, (int)ood_rank,
+                     (int)(router_full != 0),
                      min_margin, soft_margin, top2_min_score);
 }
 

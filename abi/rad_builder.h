@@ -382,13 +382,13 @@ typedef struct RadControlVector {
     int64_t        n_layers;
     /* ---- appended for sequence-latched CAST auto-routing (mode="cast"); all zero when absent */
     const float*   cast_dir;          /* device, [n_layers, cast_n_experts, n_embd or hc*n_embd] f32 (pre-scaled) */
-    const float*   cast_router;       /* device, [(1 + R) * n + 2 * R (+ 1 + ood_rank * n when ood_rank > 0)] f32 */
+    const float*   cast_router;       /* device, [(1 + R) * rw + 2 * R (+ 1 + ood_rank * rw when ood_rank > 0)] f32 (rw=n or hc*n) */
     const int32_t* cast_rmap;         /* device, [R * 3 (+ E + n_layers * E * s_cnt when bit 13 set)] i32 */
     int32_t*       cast_seq_route;    /* device, [cast_max_slots] i32 (followed by optional ood_dist + PID arena when bits 28..31 set) */
     int64_t        cast_router_layer; /* layer after which hc_cast_route (and optional hc_token_gate_eval) runs */
     int64_t        cast_n_routes;     /* 1..16 */
     int64_t        cast_n_experts;    /* 1..16 */
-    int64_t        cast_max_slots;    /* 256 + 4096 */
+    int64_t        cast_max_slots;    /* bits 0..31: 256+4096; bits 32..47: cond_n_slots; bit 48: router_full_stream */
     int32_t        cast_first;        /* inclusive first CAST steered layer */
     int32_t        cast_last;         /* inclusive last CAST steered layer */
     float          cast_min_margin;   /* margin threshold below which route latches -1 */

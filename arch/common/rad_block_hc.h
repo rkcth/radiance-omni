@@ -455,7 +455,7 @@ struct HcProject {
     /* The per-token switch, declared once per model as a derived buffer. 0 when the deployment has
      * no vector (or one of another width), which leaves every layer unsteered.
      * Rows 0..2 carry up to 3 stacked passes' switches; when conditional projection is enabled
-     * (`(uint64_t)cv->cast_max_slots >> 32 > 0`), rows 3..5 carry per-pass conditional flags. */
+     * (`(((uint64_t)cv->cast_max_slots >> 32) & 0xFFFFull) > 0`), rows 3..5 carry per-pass conditional flags. */
     static rad_buf declare_mask(RadBuilder* b, const char* name, const Geom& g,
                                 const RadControlVector* cv) {
         if (!b || g.n_embd <= 0 || g.max_tok <= 0) return 0;
@@ -466,7 +466,7 @@ struct HcProject {
                     name, (long long) cv->n_embd, (long long) g.n_embd);
             return 0;
         }
-        const int64_t cond_n = (int64_t)((uint64_t) cv->cast_max_slots >> 32);
+        const int64_t cond_n = (int64_t)(((uint64_t) cv->cast_max_slots >> 32) & 0xFFFFull);
         RadBufDecl d{};
         d.dtype    = RAD_I32;
         d.rank     = 2;
@@ -498,7 +498,7 @@ struct HcProject {
         const bool per_stream = (hc_streams > 1) && ((cv->cast_flags & (1u << 14)) != 0);
         dir_w      = per_stream ? (hc * n) : n;
         dir        = cv->dir + (size_t) layer * (size_t) dir_w;
-        cond_slots = (int64_t)((uint64_t) cv->cast_max_slots >> 32);
+        cond_slots = (int64_t)(((uint64_t) cv->cast_max_slots >> 32) & 0xFFFFull);
         if (cond_slots > 0) {
             const int64_t dir_off = hc_cond_dir_elems(cond_slots, cv->n_layers, dir_w);
             cond_tbl_elems   = hc_cond_tbl_elems(cond_slots, n);
@@ -615,7 +615,11 @@ struct HcCastRoute {
         n_routes   = cv->cast_n_routes;
         max_slots  = cv->cast_max_slots & 0xFFFFFFFFll;
         ood_rank   = hc_cast_ood_code_to_rank(cv->cast_flags >> 29);
-        rtbl_elems = (1 + n_routes) * n + 2 * n_routes + (ood_rank > 0 ? (1 + ood_rank * n) : 0);
+        const int64_t router_full_stream =
+            (hc_streams > 1 && (((uint64_t) cv->cast_max_slots & (1ull << 48)) != 0)) ? 1 : 0;
+        const int64_t rw_dim = router_full_stream ? (hc * n) : n;
+        rtbl_elems = (1 + n_routes) * rw_dim + 2 * n_routes +
+                     (ood_rank > 0 ? (1 + ood_rank * rw_dim) : 0);
         rtbl       = cv->cast_router;
         seq_route  = cv->cast_seq_route;
         on         = mask;
@@ -632,6 +636,7 @@ struct HcCastRoute {
                               RAD_F64("soft_margin", soft_margin),
                               RAD_F64("top2_min_score", top2_min_score),
                               RAD_INT("ood_rank", ood_rank),
+                              RAD_INT("router_full_stream", router_full_stream),
                               RAD_STR("dtype", g.dtype)),
                    RAD_NOWEIGHTS),
                {h, mask}, {});

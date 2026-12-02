@@ -2608,4 +2608,202 @@ TEST(cast_prefill_suffix_k_derive_and_kernel_parity) {
     }
 }
 
+TEST(code000_full_stream_router_and_dual_direction_libref_libavx_parity) {
+    /* Exact parity between libref, libavx, and Code 000's full-stream hc*n_embd router math:
+     *   score[r] = bias[r] + sum_{s,j} (h[s,j] - mu[s,j]) * W[r,s,j] / sqrt(ss + 1e-12)
+     * Uses rows whose stream-average is ZERO (invisible to a stream-averaged router!) so ONLY the
+     * full-stream router can separate Route 0, Route 1, Route 2, and full-stream OOD abstention. */
+    const RadKernelInfo* kr_ref = libref_kernel("hc_cast_route");
+    const RadKernelInfo* ka_ref = libref_kernel("hc_cast_add");
+    const RadKernelInfo* kr_avx = host_kernel("libavx.so", "hc_cast_route");
+    const RadKernelInfo* ka_avx = host_kernel("libavx.so", "hc_cast_add");
+    if (!kr_ref || !ka_ref) ARTIFACT_MISSING("libref.so with CAST kernels");
+
+    auto mk = [](void* p, uint32_t dt, int64_t a, int64_t b = 0) {
+        RadTensor t{};
+        t.data = p; t.dtype = dt;
+        if (b > 0) { t.rank = 2; t.shape[0] = a; t.shape[1] = b; t.stride[0] = b; t.stride[1] = 1; }
+        else       { t.rank = 1; t.shape[0] = a; t.stride[0] = 1; }
+        return t;
+    };
+
+    const int64_t hc = 4, n = 8, hn = hc * n, R = 3, E = 2, S = 16, M = 4, ood_rank = 2;
+    /* Router table layout for router_full_stream=1:
+     *   mu[hn], W[R, hn], bias[R], compat[R], tau_ood[1], U_ood[ood_rank, hn]. */
+    std::vector<float> rtbl((size_t) ((1 + R) * hn + 2 * R + 1 + ood_rank * hn), 0.0f);
+    /* Non-zero per-stream mu. */
+    for (int64_t s = 0; s < hc; ++s)
+        for (int64_t j = 0; j < n; ++j)
+            rtbl[(size_t) (s * n + j)] = 0.05f * (float) (s + 1) * (float) ((j & 1) ? 1 : -1);
+
+    /* Route 0 fires on (+stream0, -stream1) ch 0; Route 1 on (+stream2, -stream3) ch 1;
+     * Route 2 on (+stream0, -stream2) ch 2. All three have ZERO stream-mean! */
+    rtbl[(size_t) (1 * hn + 0 * n + 0)] =  1.0f;
+    rtbl[(size_t) (1 * hn + 1 * n + 0)] = -1.0f;
+    rtbl[(size_t) (2 * hn + 2 * n + 1)] =  1.0f;
+    rtbl[(size_t) (2 * hn + 3 * n + 1)] = -1.0f;
+    rtbl[(size_t) (3 * hn + 0 * n + 2)] =  1.0f;
+    rtbl[(size_t) (3 * hn + 2 * n + 2)] = -1.0f;
+
+    /* Bias: slight offset to test bias addition. */
+    float* bias = rtbl.data() + (1 + R) * hn;
+    bias[0] = 0.05f; bias[1] = 0.02f; bias[2] = -0.01f;
+
+    /* Orthonormal OOD basis spanning the first two route contrast axes (rank 2):
+     *   u0 = (+e_{0,0} - e_{1,0}) / sqrt(2), u1 = (+e_{2,1} - e_{3,1}) / sqrt(2).
+     * Row 0 (route 0) and Row 1 (route 1) lie IN subspace (d_ood ~ 0);
+     * Row 2 (route 2, axis ch 2) lies ORTHOGONAL to subspace (d_ood ~ 1 > tau=0.5 -> abstains -1)! */
+    const float inv_s2 = (float) (1.0 / std::sqrt(2.0));
+    float* ood_hdr = rtbl.data() + (1 + R) * hn + 2 * R;
+    ood_hdr[0] = 0.5f; /* tau_ood */
+    float* u_ood = ood_hdr + 1;
+    u_ood[0 * hn + 0 * n + 0] =  inv_s2;
+    u_ood[0 * hn + 1 * n + 0] = -inv_s2;
+    u_ood[1 * hn + 2 * n + 1] =  inv_s2;
+    u_ood[1 * hn + 3 * n + 1] = -inv_s2;
+
+    std::vector<float> h0((size_t) (M * hn), 0.0f);
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t j = 0; j < hn; ++j)
+            h0[(size_t) (r * hn + j)] = rtbl[(size_t) j]; /* centered at mu */
+    /* Row 0 (slot 1): strong Route 0 contrast (zero stream-mean delta). */
+    h0[(size_t) (0 * hn + 0 * n + 0)] +=  2.0f;
+    h0[(size_t) (0 * hn + 1 * n + 0)] += -2.0f;
+    /* Row 1 (slot 2): strong Route 1 contrast (zero stream-mean delta). */
+    h0[(size_t) (1 * hn + 2 * n + 1)] +=  2.0f;
+    h0[(size_t) (1 * hn + 3 * n + 1)] += -2.0f;
+    /* Row 2 (slot 3): strong Route 2 contrast (zero stream-mean delta; OOD when ood_rank=2!). */
+    h0[(size_t) (2 * hn + 0 * n + 2)] +=  2.0f;
+    h0[(size_t) (2 * hn + 2 * n + 2)] += -2.0f;
+    /* Row 3 (slot 4): equal mix of Route 0 and Route 1 -> margin < 0.2 -> abstains (-1). */
+    h0[(size_t) (3 * hn + 0 * n + 0)] +=  1.0f;
+    h0[(size_t) (3 * hn + 1 * n + 0)] += -1.0f;
+    h0[(size_t) (3 * hn + 2 * n + 1)] +=  1.0f;
+    h0[(size_t) (3 * hn + 3 * n + 1)] += -1.0f;
+
+    std::vector<int32_t> on_route = { (1 << 8) | 1, (2 << 8) | 1, (3 << 8) | 1, (4 << 8) | 1 };
+
+    /* Reference Code 000 double-precision calculation (without OOD): */
+    std::vector<int32_t> expect_no_ood(4, -1);
+    for (int64_t r = 0; r < M; ++r) {
+        double ss = 0.0;
+        for (int64_t j = 0; j < hn; ++j) {
+            const double d = (double) h0[(size_t) (r * hn + j)] - (double) rtbl[(size_t) j];
+            ss += d * d;
+        }
+        const double inv_n = 1.0 / std::sqrt(ss + 1e-12);
+        int best = -1;
+        double b1 = -1e30, b2 = -1e30;
+        for (int c = 0; c < R; ++c) {
+            double acc = 0.0;
+            for (int64_t j = 0; j < hn; ++j)
+                acc += ((double) h0[(size_t) (r * hn + j)] - (double) rtbl[(size_t) j]) *
+                       (double) rtbl[(size_t) ((1 + c) * hn + j)];
+            const double sc = (double) bias[c] + acc * inv_n;
+            if (sc > b1) { b2 = b1; b1 = sc; best = c; }
+            else if (sc > b2) { b2 = sc; }
+        }
+        if ((b1 - b2) < 0.2) best = -1;
+        expect_no_ood[(size_t) r] = best;
+    }
+    CHECK_EQ(expect_no_ood[0], 0);
+    CHECK_EQ(expect_no_ood[1], 1);
+    CHECK_EQ(expect_no_ood[2], 2);
+    CHECK_EQ(expect_no_ood[3], -1);
+
+    /* Per-stream directions (flat memory identical for [n, hc*E] and [hc*n, E]): */
+    std::vector<int32_t> rmap = { 0, 0, 0,  1, 1, 1,  -1, -1, -1 };
+    std::vector<float> dir((size_t) (E * hn), 0.0f);
+    for (int64_t s = 0; s < hc; ++s) {
+        dir[(size_t) ((0 * hc + s) * n + 5)] =  1.0f + 0.25f * (float) s;
+        dir[(size_t) ((1 * hc + s) * n + 6)] = -2.0f - 0.25f * (float) s;
+    }
+
+    auto run_pair = [&](const RadKernelInfo* kr, const RadKernelInfo* ka,
+                        std::vector<int32_t>* sr_no_ood, std::vector<int32_t>* sr_ood,
+                        std::vector<float>* ood_out, std::vector<float>* h_steered) {
+        /* Pass A: full-stream router without OOD (exact Code 000 mode). */
+        sr_no_ood->assign((size_t) S, -9);
+        {
+            const RadParam psr[] = {
+                RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_INT("n_routes", R), RAD_INT("max_slots", S),
+                RAD_F64("min_margin", 0.2), RAD_F64("soft_margin", 0.0),
+                RAD_INT("ood_rank", 0), RAD_INT("router_full_stream", 1), RAD_STR("dtype", "f32"),
+            };
+            RadTensor tsr[4] = {
+                mk(h0.data(), RAD_F32, M, hn), mk(rtbl.data(), RAD_F32, (int64_t) ((1 + R) * hn + 2 * R)),
+                mk(on_route.data(), RAD_I32, M), mk(sr_no_ood->data(), RAD_I32, S),
+            };
+            RadArgs ar{ tsr, 4, psr, 10, nullptr, 0 };
+            CHECK_OK(kr->launch(&ar, nullptr));
+            CHECK_EQ((*sr_no_ood)[1], expect_no_ood[0]);
+            CHECK_EQ((*sr_no_ood)[2], expect_no_ood[1]);
+            CHECK_EQ((*sr_no_ood)[3], expect_no_ood[2]);
+            CHECK_EQ((*sr_no_ood)[4], expect_no_ood[3]);
+        }
+
+        /* Pass B: full-stream router WITH full-stream OOD abstention (row 2 abstains!). */
+        sr_ood->assign((size_t) S, -9);
+        ood_out->assign((size_t) S, -1.0f);
+        {
+            const RadParam psr[] = {
+                RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_INT("n_routes", R), RAD_INT("max_slots", S),
+                RAD_F64("min_margin", 0.2), RAD_F64("soft_margin", 0.0),
+                RAD_INT("ood_rank", ood_rank), RAD_INT("router_full_stream", 1), RAD_STR("dtype", "f32"),
+            };
+            RadTensor empty_tok{};
+            RadTensor tsr[6] = {
+                mk(h0.data(), RAD_F32, M, hn), mk(rtbl.data(), RAD_F32, (int64_t) rtbl.size()),
+                mk(on_route.data(), RAD_I32, M), mk(sr_ood->data(), RAD_I32, S),
+                empty_tok, mk(ood_out->data(), RAD_F32, S),
+            };
+            RadArgs ar{ tsr, 6, psr, 10, nullptr, 0 };
+            CHECK_OK(kr->launch(&ar, nullptr));
+            CHECK_EQ((*sr_ood)[1], 0);
+            CHECK_EQ((*sr_ood)[2], 1);
+            CHECK_EQ((*sr_ood)[3], -1); /* OOD abstained! */
+            CHECK_EQ((*sr_ood)[4], -1);
+            CHECK_NEAR((*ood_out)[1], 0.0f, 1e-3);
+            CHECK_NEAR((*ood_out)[2], 0.0f, 1e-3);
+            CHECK_NEAR((*ood_out)[3], 1.0f, 1e-4);
+        }
+
+        /* Pass C: hc_cast_add steers row 0 (expert 0) & row 1 (expert 1) per-stream, skips row 2 & 3. */
+        *h_steered = h0;
+        std::vector<int32_t> on_out = { (1 << 8) | 4, (2 << 8) | 4, (3 << 8) | 4, (4 << 8) | 4 };
+        const RadParam psa[] = {
+            RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+            RAD_INT("max_slots", S), RAD_INT("post_router", 1), RAD_STR("dtype", "f32"),
+        };
+        RadTensor tsa[5] = {
+            mk(h_steered->data(), RAD_F32, M, hn), mk(dir.data(), RAD_F32, E * hn),
+            mk(rmap.data(), RAD_I32, R * 3), mk(sr_ood->data(), RAD_I32, S), mk(on_out.data(), RAD_I32, M),
+        };
+        RadArgs aa{ tsa, 5, psa, 8, nullptr, 0 };
+        CHECK_OK(ka->launch(&aa, nullptr));
+        for (int64_t s = 0; s < hc; ++s) {
+            CHECK_NEAR((*h_steered)[(size_t) (0 * hn + s * n + 5)],
+                       h0[(size_t) (0 * hn + s * n + 5)] + 1.0f + 0.25f * (float) s, 1e-5);
+            CHECK_NEAR((*h_steered)[(size_t) (1 * hn + s * n + 6)],
+                       h0[(size_t) (1 * hn + s * n + 6)] - 2.0f - 0.25f * (float) s, 1e-5);
+            CHECK_EQ((*h_steered)[(size_t) (2 * hn + s * n + 5)], h0[(size_t) (2 * hn + s * n + 5)]);
+            CHECK_EQ((*h_steered)[(size_t) (3 * hn + s * n + 6)], h0[(size_t) (3 * hn + s * n + 6)]);
+        }
+    };
+
+    std::vector<int32_t> sr_ref0, sr_ref1, sr_avx0, sr_avx1;
+    std::vector<float> ood_ref, ood_avx, h_ref, h_avx;
+    run_pair(kr_ref, ka_ref, &sr_ref0, &sr_ref1, &ood_ref, &h_ref);
+    if (kr_avx && ka_avx) {
+        run_pair(kr_avx, ka_avx, &sr_avx0, &sr_avx1, &ood_avx, &h_avx);
+        for (size_t i = 0; i < sr_ref0.size(); ++i) CHECK_EQ(sr_ref0[i], sr_avx0[i]);
+        for (size_t i = 0; i < sr_ref1.size(); ++i) CHECK_EQ(sr_ref1[i], sr_avx1[i]);
+        for (size_t i = 0; i < ood_ref.size(); ++i) CHECK_NEAR(ood_ref[i], ood_avx[i], 1e-3);
+        for (size_t i = 0; i < h_ref.size(); ++i)   CHECK_NEAR(h_ref[i], h_avx[i], 1e-5);
+    }
+}
+
 RAD_TEST_MAIN()
