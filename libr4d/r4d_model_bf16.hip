@@ -2589,28 +2589,24 @@ extern "C" int r4d_rad_lerp_sigmoid(const RadArgs* a, RadStream s) {
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
     if (W->dtype == RAD_F32) {
         if (chain)
-            hipLaunchKernelGGL((r4dchain_lerp_sigmoid<float>), dim3((uint32_t)M), dim3(kThreads), 0,
-                               (hipStream_t)s, (const uint16_t*)A->data, (const uint16_t*)B->data,
-                               (const float*)W->data, (uint16_t*)Y->data, (uint32_t)n,
-                               (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld);
-        else
-            hipLaunchKernelGGL((lerp_sigmoid_kernel<float>), dim3((uint32_t)M), dim3(kThreads), 0,
-                               (hipStream_t)s, (const uint16_t*)A->data, (const uint16_t*)B->data,
-                               (const float*)W->data, (uint16_t*)Y->data, (uint32_t)n,
-                               (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld);
-    } else {
-        if (chain)
-            hipLaunchKernelGGL((r4dchain_lerp_sigmoid<uint16_t>), dim3((uint32_t)M), dim3(kThreads), 0,
-                               (hipStream_t)s, (const uint16_t*)A->data, (const uint16_t*)B->data,
-                               (const uint16_t*)W->data, (uint16_t*)Y->data, (uint32_t)n,
-                               (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld);
-        else
-            hipLaunchKernelGGL((lerp_sigmoid_kernel<uint16_t>), dim3((uint32_t)M), dim3(kThreads), 0,
-                               (hipStream_t)s, (const uint16_t*)A->data, (const uint16_t*)B->data,
-                               (const uint16_t*)W->data, (uint16_t*)Y->data, (uint32_t)n,
-                               (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld);
+            return R4D_EMIT(s, (r4dchain_lerp_sigmoid<float>), dim3((uint32_t)M), dim3(kThreads), 0,
+                            (const uint16_t*)A->data, (const uint16_t*)B->data,
+                            (const float*)W->data, (uint16_t*)Y->data, (uint32_t)n,
+                            (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld);
+        return R4D_EMIT(s, (lerp_sigmoid_kernel<float>), dim3((uint32_t)M), dim3(kThreads), 0,
+                        (const uint16_t*)A->data, (const uint16_t*)B->data,
+                        (const float*)W->data, (uint16_t*)Y->data, (uint32_t)n,
+                        (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld);
     }
-    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    if (chain)
+        return R4D_EMIT(s, (r4dchain_lerp_sigmoid<uint16_t>), dim3((uint32_t)M), dim3(kThreads), 0,
+                        (const uint16_t*)A->data, (const uint16_t*)B->data,
+                        (const uint16_t*)W->data, (uint16_t*)Y->data, (uint32_t)n,
+                        (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld);
+    return R4D_EMIT(s, (lerp_sigmoid_kernel<uint16_t>), dim3((uint32_t)M), dim3(kThreads), 0,
+                    (const uint16_t*)A->data, (const uint16_t*)B->data,
+                    (const uint16_t*)W->data, (uint16_t*)Y->data, (uint32_t)n,
+                    (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld);
 }
 
 /* ------------------------------------------------------------------ sigmoid */

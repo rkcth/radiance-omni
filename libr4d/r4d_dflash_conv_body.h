@@ -3,10 +3,10 @@
 // Free of <hip/hip_runtime.h> so the same source compiles standalone to gfx1201 assembly with a
 // stock clang (no ROCm) for ISA review, as well as into libr4d.so.
 //
-// The op, per DFlash2's _grouped_conv with taps=2, group_size=16:
+// The op, per DFlash2's _grouped_conv (taps=2 or taps=4, group_size=16):
 //
-//   out[t,h] = (base[0,h] + delta[t,0,g]) * x[t,h]
-//            + (base[1,h] + delta[t,1,g]) * x[t-1,h] * ((t % block) >= 1)     g = h / group
+//   out[t,h] = sum_{tap=0}^{TAPS-1} (base[tap,h] + delta[t,tap,g]) * x[t-tap,h] * ((t % block) >= tap)
+//              where g = h / group
 //
 // The reference uses ~6 [T,H] elementwise passes plus a materialised [T, taps, num_groups, group]
 // coefficient tensor; the fused form reads x, delta and base once and writes out once.

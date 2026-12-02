@@ -170,6 +170,7 @@ struct PackageJson {
     bool                     cast_think_exit_pid_full_set = false;
     std::map<std::string, CastThinkExitConfig> cast_think_exit_by_effort;
     std::map<std::string, bool>                cast_think_exit_effort_pid_full_set;
+    std::vector<int>                           cast_ttc_route_n;
     struct GateSpec {
         CastTokenGateConfig cfg;
         std::string         expert_name;
@@ -717,6 +718,25 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
                     out->cast_think_exit_effort_pid_full_set[ek] = eff_pid_full_set;
                 }
             }
+            /* Optional router-coupled TTC branch counts per route (`cast.ttc_route_n`: [n_routes] ints in 1..16). */
+            if (const auto trn = cj->find("ttc_route_n"); trn != cj->end() && !trn->is_null()) {
+                if (!trn->is_array() || trn->empty()) {
+                    *why = "control vector " + path + ": cast.ttc_route_n must be a non-empty array of integers in [1, 16]";
+                    return RAD_E_INVAL;
+                }
+                for (const auto& item : *trn) {
+                    if (!item.is_number_integer()) {
+                        *why = "control vector " + path + ": cast.ttc_route_n entries must be integers in [1, 16]";
+                        return RAD_E_INVAL;
+                    }
+                    const int64_t nv = item.get<int64_t>();
+                    if (nv < 1 || nv > 16) {
+                        *why = "control vector " + path + ": cast.ttc_route_n entries must be in [1, 16]";
+                        return RAD_E_INVAL;
+                    }
+                    out->cast_ttc_route_n.push_back((int) nv);
+                }
+            }
             /* Top-level soft-ramp "token_gates" object (Code-000 compatible schema). */
             if (const auto tgj = j.find("token_gates"); tgj != j.end() && !tgj->is_null()) {
                 if (!tgj->is_object()) {
@@ -978,6 +998,8 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             return fail("control vector " + path + ": cast.router_bias length != n_routes");
         if ((int) pj.cast_rmap.size() != R * 3)
             return fail("control vector " + path + ": cast.route_map length != n_routes * 3");
+        if (!pj.cast_ttc_route_n.empty() && (int) pj.cast_ttc_route_n.size() != R)
+            return fail("control vector " + path + ": cast.ttc_route_n length != n_routes");
         for (int32_t e : pj.cast_rmap)
             if (e < -1 || e >= E)
                 return fail("control vector " + path + ": cast.route_map expert index out of range");
@@ -1779,6 +1801,9 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             ch = fnv(&out->cast_post_tool_token, sizeof(out->cast_post_tool_token), ch);
         if (out->cast_prefill_suffix_k > 0)
             ch = fnv(&out->cast_prefill_suffix_k, sizeof(out->cast_prefill_suffix_k), ch);
+        /* Server-side router-coupled TTC branch counts: touches zero KV/hidden state, so it
+         * deliberately leaves cast_salt (prefix-cache identity) unchanged. */
+        out->cast_ttc_route_n = pj.cast_ttc_route_n;
         /* Stage-2 zero-KV </think> sampler exit: pure sampler logit bias, touches zero KV state,
          * so it deliberately leaves cast_salt (prefix-cache identity) unchanged. */
         auto finalize_think_exit = [&](CastThinkExitConfig* te, bool pid_full_set) {

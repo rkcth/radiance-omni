@@ -18,8 +18,10 @@
  *
  * Weights come from a BF16 or recipe-quantized Ripple checkpoint; the plugin probes layer 0's
  * attn_q encoding and automatically serves plain BF16, rotated int8 / IQ8R, computed-trellis
- * IQR-V4 (u4/u5 fwht128), W4A8/W8A8, or FP8/MXFP4 from one plugin. Also supports Ripple's
- * hybrid-SWA/NoPE DFlash2 drafter (`draft.`) and control-vector (`HcProject`) hooks.
+ * IQR-V4 (u4/u5 fwht128), W4A8/W8A8/W4A16, unrotated i8a8, or GGUF from one plugin. Also
+ * supports Ripple's hybrid-SWA/NoPE DFlash2 drafter (`draft.`) and control-vector (`HcProject`)
+ * hooks. (RDNA4 `libr4d` and CPU backends; Hermes `<tool_call>` wire format is not yet wired in
+ * `core/text`.)
  */
 #include <arch/rad_arch.h>
 #include <arch/rad_block_dflash2.h>
@@ -43,6 +45,45 @@ static int64_t meta_i(const RadModelMeta* meta, const char* a, const char* b, in
     int64_t v = meta_text_geti(meta, a, INT64_MIN);
     if (v == INT64_MIN && b) v = meta_text_geti(meta, b, INT64_MIN);
     return v == INT64_MIN ? def : v;
+}
+
+/* Strictly parse a whitespace/comma/bracket-separated list of unique layer indices in [0, n_layer).
+ * Returns the parsed count (>= 0), or a negative RAD_E_* error on malformed, out-of-range,
+ * duplicate, or overflowing entries. */
+static int parse_layer_ids_strict(const char* tag, const char* s, int64_t n_layer,
+                                  int* out, int cap) {
+    if (!s || !*s) return 0;
+    int n = 0;
+    const char* p = s;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+               *p == ',' || *p == '[' || *p == ']') ++p;
+        if (!*p) break;
+        char* end = nullptr;
+        const long long v = std::strtoll(p, &end, 10);
+        if (end == p) {
+            fprintf(stderr, "radiance: %s: invalid layer id in '%s'\n", tag, s);
+            return RAD_E_FORMAT;
+        }
+        if (v < 0 || v >= n_layer) {
+            fprintf(stderr, "radiance: %s: layer id %lld out of range [0, %lld)\n",
+                    tag, v, (long long)n_layer);
+            return RAD_E_FORMAT;
+        }
+        for (int i = 0; i < n; ++i) {
+            if (out[i] == (int)v) {
+                fprintf(stderr, "radiance: %s: duplicate layer id %lld in '%s'\n", tag, v, s);
+                return RAD_E_FORMAT;
+            }
+        }
+        if (n >= cap) {
+            fprintf(stderr, "radiance: %s: too many layer ids (max %d) in '%s'\n", tag, cap, s);
+            return RAD_E_FORMAT;
+        }
+        out[n++] = (int)v;
+        p = end;
+    }
+    return n;
 }
 
 /* ================================================================ attention sub-block */
@@ -73,6 +114,8 @@ struct RicursiveAttn {
         const char* valres_lambda = nullptr;
         bool use_rope = true;
         int64_t window = 0;   /* 0: full attention */
+        bool fold_prev_post = false;  /* fold previous MLP's post + x into nq_h */
+        bool defer_add = false;       /* leave w.post for RicursiveMlp's nq_h residual fold */
     };
 
     Geom g{};
@@ -89,8 +132,8 @@ struct RicursiveAttn {
     rad_op op_rope_q = 0, op_rope_k = 0;
     rad_op op_kv_store = 0, op_qkr_store = 0;
     int64_t qkr_rows = 0;
-    rad_op op_attn = 0, op_gate_mul = 0;
-    rad_op op_ar = 0, op_post_norm = 0, op_add = 0;
+    rad_op op_attn = 0, op_gate_mul = 0, op_gate_hq = 0;
+    rad_op op_ar = 0, op_post_norm = 0, op_ar_post_norm = 0, op_add = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup group,
                 const Wire& wire, const Src& src);
@@ -133,8 +176,12 @@ inline int RicursiveAttn::declare(RadBuilder* b, Names& nm, const Geom& geom, in
         if (!w_valres) return RAD_E_INVAL;
     }
 
-    /* PeriNorm pre-norm: no residual fold because the previous block ended with post-norm + add. */
-    RAD_ARCH_TRY(nq_h.declare(b, g, w_in_norm, w.x, w.h, g.n_embd, 0, 0, kArNone));
+    /* Pre-norm: fold previous sub-block's (x += post) into NormQuant when rotated & safe. */
+    if (src.fold_prev_post && w.h.cq() && w.h.cs()) {
+        RAD_ARCH_TRY(nq_h.declare(b, g, w_in_norm, w.post, w.h, g.n_embd, w.x, 0, kArNone));
+    } else {
+        RAD_ARCH_TRY(nq_h.declare(b, g, w_in_norm, w.x, w.h, g.n_embd, 0, 0, kArNone));
+    }
 
     RAD_ARCH_TRY(q.declare(b, nm, g, nm.f("blk.%d.attn_q", l), q_dim, g.n_embd,
                            RAD_SHARD_ROW, grp_layer(l), {src.q}, w.h, w.q));
@@ -219,16 +266,31 @@ inline int RicursiveAttn::declare(RadBuilder* b, Names& nm, const Geom& geom, in
             op_qkr_store = rw(b, op_qkr_store, {w.q, w.k, w.v}, {w.q, w.k, w.v});
     }
 
+    RAD_ARCH_TRY(o.probe(b, nm, g, nm.f("blk.%d.attn_output", l), {src.o}));
     if (src.gate && w.gate) {
-        op_gate_mul = rw(b, RAD_OP(b, "act_mul",
-                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
-                                        RAD_STR("act", "sigmoid"), RAD_STR("dtype", g.dtype)),
-                             RAD_NOWEIGHTS),
-                         {w.gate, w.attn.x}, {w.attn.x});
-        if (!op_gate_mul) return RAD_E_INVAL;
+        const int64_t cg = w.attn.cg();
+        if (!g.w_bf16 && w.attn.q8_fed && w.attn.q8_rot && o.probed_i8 &&
+            cg > 0 && (q_dim % cg) == 0 && !std::strcmp(g.dtype, "bf16") &&
+            rad_op_declared(b, "gate_had_quant_i8g")) {
+            op_gate_hq = RAD_OP(b, "gate_had_quant_i8g",
+                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
+                                           RAD_INT("group", cg), RAD_STR("dtype", g.dtype),
+                                           RAD_STR("act", "sigmoid")),
+                                RAD_NOWEIGHTS);
+            if (!op_gate_hq || !rad_op_resolved(b, op_gate_hq)) op_gate_hq = 0;
+            else op_gate_hq = rw(b, op_gate_hq, {w.gate, w.attn.x}, {w.attn.q8, w.attn.s8});
+        }
+        if (!op_gate_hq) {
+            op_gate_mul = rw(b, RAD_OP(b, "act_mul",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
+                                            RAD_STR("act", "sigmoid"), RAD_STR("dtype", g.dtype)),
+                                 RAD_NOWEIGHTS),
+                             {w.gate, w.attn.x}, {w.attn.x});
+            if (!op_gate_mul) return RAD_E_INVAL;
+        }
     }
 
-    if (w.attn.cq() && w.attn.cs()) RAD_ARCH_TRY(q_attn.declare(b, g, w.attn, q_dim));
+    if (!op_gate_hq && w.attn.cq() && w.attn.cs()) RAD_ARCH_TRY(q_attn.declare(b, g, w.attn, q_dim));
     RAD_ARCH_TRY(o.declare(b, nm, g, nm.f("blk.%d.attn_output", l), g.n_embd, q_dim,
                            RAD_SHARD_COL, grp_layer(l), {src.o}, w.attn, w.h.x));
 
@@ -239,14 +301,26 @@ inline int RicursiveAttn::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                                      RAD_STR("dtype", g.dtype)),
                           RAD_WEIGHTS(w_post_norm)),
                       {w.h.x}, {w.post});
-    op_add = rw(b, RAD_OP(b, "add",
-                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                               RAD_STR("dtype", g.dtype)),
-                    RAD_NOWEIGHTS),
-                {w.x, w.post}, {w.x});
+    if (g.world == 2 && (g.n_embd % 8) == 0 && !std::strcmp(g.dtype, "bf16") &&
+        rad_op_declared(b, "ar_rmsnorm")) {
+        op_ar_post_norm = RAD_OP(b, "ar_rmsnorm",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                            RAD_F64("eps", g.eps), RAD_INT("world_size", g.world),
+                                            RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                                 RAD_WEIGHTS(w_post_norm));
+        if (!op_ar_post_norm || !rad_op_resolved(b, op_ar_post_norm)) op_ar_post_norm = 0;
+        else op_ar_post_norm = rw(b, op_ar_post_norm, {w.h.x}, {w.h.x, w.post});
+    }
+    if (!src.defer_add) {
+        op_add = rw(b, RAD_OP(b, "add",
+                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                   RAD_STR("dtype", g.dtype)),
+                        RAD_NOWEIGHTS),
+                    {w.x, w.post}, {w.x});
+    }
 
     const bool rope_ok = !src.use_rope || op_qkr_store || (op_rope_q && op_rope_k);
-    return op_attn && op_kv_store && rope_ok && op_post_norm && op_add &&
+    return op_attn && op_kv_store && rope_ok && op_post_norm && (src.defer_add || op_add) &&
            (op_qkr_store || (op_q_norm && op_k_norm))
                ? RAD_OK : RAD_E_INVAL;
 }
@@ -261,7 +335,7 @@ inline void RicursiveAttn::step(RadCtx* c, const RadBatch* batch) const {
     nq_h.step(c, T);
     q.step(c, w.h, w.q, T);
     k.step(c, w.h, w.k, T);
-    if (op_gate_mul) gate.step(c, w.h, w.gate, T);
+    if (op_gate_mul || op_gate_hq) gate.step(c, w.h, w.gate, T);
 
     if (op_valres) {
         RAD_ISSUE(c, op_valres, brows(w.valres, T), brows(w.h.x, T), RAD_W(w_valres),
@@ -293,14 +367,24 @@ inline void RicursiveAttn::step(RadCtx* c, const RadBatch* batch) const {
                 praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                 brows(w.attn.x, T));
 
-    if (op_gate_mul) {
-        RAD_ISSUE(c, op_gate_mul, brows(w.gate, T), brows(w.attn.x, T), brows(w.attn.x, T));
+    if (op_gate_hq) {
+        RAD_ISSUE_N(c, op_gate_hq, T, brows(w.gate, T), brows(w.attn.x, T),
+                    brows(w.attn.q8, T), brows(w.attn.s8, T), RAD_NONE);
+    } else {
+        if (op_gate_mul) {
+            RAD_ISSUE(c, op_gate_mul, brows(w.gate, T), brows(w.attn.x, T), brows(w.attn.x, T));
+        }
+        q_attn.step(c, T);
     }
-    q_attn.step(c, T);
     o.step(c, w.attn, w.h.x, T);
-    if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
-    RAD_ISSUE(c, op_post_norm, brows(w.h.x, T), RAD_W(w_post_norm), brows(w.post, T));
-    RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.post, T), brows(w.x, T));
+    if (op_ar_post_norm && ar_wire_is_exact(g, T)) {
+        RAD_ISSUE_N(c, op_ar_post_norm, T, brows(w.h.x, T), RAD_NONE,
+                    RAD_W(w_post_norm), brows(w.post, T));
+    } else {
+        if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
+        RAD_ISSUE(c, op_post_norm, brows(w.h.x, T), RAD_W(w_post_norm), brows(w.post, T));
+    }
+    if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.post, T), brows(w.x, T));
 }
 
 /* ================================================================ FFN sub-block (PeriNorm) */
@@ -320,6 +404,8 @@ struct RicursiveMlp {
         const char* up = nullptr;
         const char* down = nullptr;
         double clamp_limit = 0.0;
+        bool fold_prev_post = false;
+        bool defer_add = false;
     };
 
     Geom g{};
@@ -328,7 +414,7 @@ struct RicursiveMlp {
     NormQuant nq_h{};
     LinearQ gate_up{}, down{};
     GateQuant gq{};
-    rad_op op_ar = 0, op_post_norm = 0, op_add = 0;
+    rad_op op_ar = 0, op_post_norm = 0, op_ar_post_norm = 0, op_add = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 const Wire& wire, const Src& src);
@@ -347,15 +433,23 @@ inline int RicursiveMlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int
                          RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
     if (!w_pre_norm || !w_post_norm) return RAD_E_INVAL;
 
-    RAD_ARCH_TRY(nq_h.declare(b, g, w_pre_norm, w.x, w.h, g.n_embd, 0, 0, kArNone));
+    if (src.fold_prev_post && w.h.cq() && w.h.cs()) {
+        RAD_ARCH_TRY(nq_h.declare(b, g, w_pre_norm, w.post, w.h, g.n_embd, w.x, 0, kArNone));
+    } else {
+        RAD_ARCH_TRY(nq_h.declare(b, g, w_pre_norm, w.x, w.h, g.n_embd, 0, 0, kArNone));
+    }
     RAD_ARCH_TRY(gate_up.declare(b, nm, g, nm.f("blk.%d.ffn_gate_up", l), 2 * g.n_ff, g.n_embd,
                                  RAD_SHARD_ROW, grp_layer(l), {src.gate, src.up}, w.h, w.gate_up,
                                  0, {g.n_ff, g.n_ff}));
 
     RAD_ARCH_TRY(down.probe(b, nm, g, nm.f("blk.%d.ffn_down", l), {src.down}));
     gq.fuse_clamped = true;
-    const bool need_x = g.w_bf16 || down.reads_x;
-    RAD_ARCH_TRY(gq.declare(b, g, w.gate_up, w.ffn, g.n_ff, "silu", 0, need_x, false,
+    const bool plain_ffn = !w.ffn.cq() && !w.ffn.cs();
+    Geom g_gq = g;
+    if (plain_ffn) g_gq.w_bf16 = true;
+    const bool down_fed = w.ffn.q8_fed && down.probed_i8;
+    const bool need_x = g_gq.w_bf16 || (down.reads_x && !down_fed);
+    RAD_ARCH_TRY(gq.declare(b, g_gq, w.gate_up, w.ffn, g.n_ff, "silu", 0, need_x, false,
                             src.clamp_limit, false));
     RAD_ARCH_TRY(down.declare(b, nm, g, nm.f("blk.%d.ffn_down", l), g.n_embd, g.n_ff,
                               RAD_SHARD_COL, grp_layer(l), {src.down}, w.ffn, w.h.x));
@@ -367,12 +461,24 @@ inline int RicursiveMlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int
                                      RAD_STR("dtype", g.dtype)),
                           RAD_WEIGHTS(w_post_norm)),
                       {w.h.x}, {w.post});
-    op_add = rw(b, RAD_OP(b, "add",
-                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                               RAD_STR("dtype", g.dtype)),
-                    RAD_NOWEIGHTS),
-                {w.x, w.post}, {w.x});
-    return op_post_norm && op_add ? RAD_OK : RAD_E_INVAL;
+    if (g.world == 2 && (g.n_embd % 8) == 0 && !std::strcmp(g.dtype, "bf16") &&
+        rad_op_declared(b, "ar_rmsnorm")) {
+        op_ar_post_norm = RAD_OP(b, "ar_rmsnorm",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                            RAD_F64("eps", g.eps), RAD_INT("world_size", g.world),
+                                            RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                                 RAD_WEIGHTS(w_post_norm));
+        if (!op_ar_post_norm || !rad_op_resolved(b, op_ar_post_norm)) op_ar_post_norm = 0;
+        else op_ar_post_norm = rw(b, op_ar_post_norm, {w.h.x}, {w.h.x, w.post});
+    }
+    if (!src.defer_add) {
+        op_add = rw(b, RAD_OP(b, "add",
+                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                   RAD_STR("dtype", g.dtype)),
+                        RAD_NOWEIGHTS),
+                    {w.x, w.post}, {w.x});
+    }
+    return op_post_norm && (src.defer_add || op_add) ? RAD_OK : RAD_E_INVAL;
 }
 
 inline void RicursiveMlp::step(RadCtx* c, const RadBatch* batch) const {
@@ -381,9 +487,14 @@ inline void RicursiveMlp::step(RadCtx* c, const RadBatch* batch) const {
     gate_up.step(c, w.h, w.gate_up, T);
     gq.step(c, w.gate_up, T);
     down.step(c, w.ffn, w.h.x, T);
-    if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
-    RAD_ISSUE(c, op_post_norm, brows(w.h.x, T), RAD_W(w_post_norm), brows(w.post, T));
-    RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.post, T), brows(w.x, T));
+    if (op_ar_post_norm && ar_wire_is_exact(g, T)) {
+        RAD_ISSUE_N(c, op_ar_post_norm, T, brows(w.h.x, T), RAD_NONE,
+                    RAD_W(w_post_norm), brows(w.post, T));
+    } else {
+        if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
+        RAD_ISSUE(c, op_post_norm, brows(w.h.x, T), RAD_W(w_post_norm), brows(w.post, T));
+    }
+    if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.post, T), brows(w.x, T));
 }
 
 /* ================================================================ model */
@@ -423,7 +534,7 @@ struct Model {
     int n_taps = 0;
     rad_buf b_dfsrc = 0;
     rad_op op_tap = 0;
-    rad_kvgroup kv_draft = 0;
+    rad_kvgroup kv_draft = 0, kv_draft_full = 0;
     Dflash2::Wire dfw{};
     Dflash2 df{};
     bool have_df = false;
@@ -438,33 +549,46 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2"));
 
     Dflash2::Config dc{};
-    dc.prefetch = ctx->weight_prefetch_off ? 0 : kPfDraftBytes;
-    dc.n_taps   = m.n_taps;
-    dc.block    = ctx->max_spec + 1;
-    dc.taps     = rad_meta_geti(meta, "draft.dflash_config.conv_kernel_size", 2);
-    dc.group    = rad_meta_geti(meta, "draft.dflash_config.conv_group_size", 16);
-    dc.sel_rank = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 0);
-    dc.sel_topk = rad_meta_geti(meta, "draft.dflash_config.selector_top_k", 0);
-    dc.causal   = meta_text_getb(meta, "is_causal", false, "draft.") ? 1 : 0;
+    dc.prefetch    = ctx->weight_prefetch_off ? 0 : kPfDraftBytes;
+    dc.n_taps      = m.n_taps;
+    dc.block       = ctx->max_spec + 1;
+    dc.short_block = 1;   /* rad_drafter_short_block below for c >= 4 throughput */
+    dc.taps        = rad_meta_geti(meta, "draft.dflash_config.conv_kernel_size", 2);
+    dc.group       = rad_meta_geti(meta, "draft.dflash_config.conv_group_size", 16);
+    dc.sel_rank    = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 0);
+    dc.sel_topk    = rad_meta_geti(meta, "draft.dflash_config.selector_top_k", 0);
+    dc.causal      = meta_text_getb(meta, "is_causal", false, "draft.") ? 1 : 0;
     if (meta_text_getb(meta, "use_sliding_window", false, "draft."))
         dc.window = rad_meta_geti(meta, "draft.dflash_config.swa_window_size",
                                   rad_meta_geti(meta, "draft.sliding_window", 0));
 
+    if (dg.n_layer <= 0 || dg.n_layer > 32) {
+        fprintf(stderr, "radiance: ricursive: DFlash2 layer count %lld out of range [1, 32]\n",
+                (long long)dg.n_layer);
+        return RAD_E_UNSUPPORTED;
+    }
+
     /* Per-layer hybrid full/sliding schedule and NoPE layers (Ripple-65B-Preview-DFlash2:
      * 4 sliding+RoPE layers + layer 4 full+NoPE). */
+    int64_t n_df_full = 0, n_df_win = 0;
     if (const char* lt = rad_meta_gets(meta, "draft.layer_types", nullptr)) {
         std::vector<int> dkinds;
         RAD_ARCH_TRY(parse_layer_kinds("ricursive/dflash2", lt, {"full_attention"},
                                        "sliding_attention", &dkinds));
-        if ((int64_t)dkinds.size() < dg.n_layer) return RAD_E_FORMAT;
-        for (int64_t l = 0; l < dg.n_layer && l < 32; ++l)
-            if (dkinds[(size_t)l]) dc.full_attn_mask |= (1u << l);
+        if ((int64_t)dkinds.size() != dg.n_layer) return RAD_E_FORMAT;
+        for (int64_t l = 0; l < dg.n_layer; ++l) {
+            if (dkinds[(size_t)l]) { dc.full_attn_mask |= (1u << l); ++n_df_full; }
+            else ++n_df_win;
+        }
+    } else {
+        n_df_win = dg.n_layer;
     }
     if (const char* nr = rad_meta_gets(meta, "draft.no_rope_layers", nullptr)) {
         int nr_ids[32];
-        const int n_nr = parse_layer_ids(nr, dg.n_layer, nr_ids, 32);
-        for (int i = 0; i < n_nr; ++i)
-            if (nr_ids[i] >= 0 && nr_ids[i] < 32) dc.no_rope_mask |= (1u << nr_ids[i]);
+        const int n_nr = parse_layer_ids_strict("ricursive/dflash2/no_rope_layers", nr,
+                                                dg.n_layer, nr_ids, 32);
+        if (n_nr < 0) return n_nr;
+        for (int i = 0; i < n_nr; ++i) dc.no_rope_mask |= (1u << nr_ids[i]);
     }
 
     if (dc.sel_rank <= 0 || dc.sel_topk <= 0) {
@@ -480,6 +604,11 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
                 ctx->max_spec, (long long)dc.block, trained);
         return RAD_E_UNSUPPORTED;
     }
+    if (trained > 0 && dc.block != trained) {
+        rad_note(b, "DFlash2 drafter was trained at block_size=%lld; running at block=%lld "
+                    "(--num-speculative-tokens %d) may reduce acceptance",
+                 trained, (long long)dc.block, ctx->max_spec);
+    }
 
     const double escale = rad_meta_getf(meta, "draft.dflash_config.input_embedding_scale", 1.0);
     const double omul   = rad_meta_getf(meta, "draft.dflash_config.output_multiplier", 1.0);
@@ -490,16 +619,75 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         return RAD_E_UNSUPPORTED;
     }
 
-    /* If any drafter layer is full_attention, keep full KV history in the drafter KV group
-     * while sliding layers still apply dc.window in op_attn. */
-    const int64_t kv_win = dc.full_attn_mask ? 0 : dc.window;
-    RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, kv_win, base_layer, &m.kv_draft));
+    const int32_t mask_id = (int32_t)rad_meta_geti(meta, "draft.dflash_config.mask_token_id", -1);
+    if (mask_id < 0 || (int64_t)mask_id >= dg.n_vocab_all) {
+        fprintf(stderr, "radiance: ricursive: DFlash2 checkpoint declares invalid mask_token_id %d\n",
+                mask_id);
+        return RAD_E_FORMAT;
+    }
+    /* Mask padded vocabulary rows (e.g. Ripple-65B-Preview: 100278..100351) out of the 2-bit
+     * draft head's top-k so quantization noise cannot propose non-token IDs. Keep mask_token_id
+     * itself valid for embed_lookup. */
+    int64_t vocab_real = meta_i(meta, "unpadded_vocab_size", "vocab_real", 0);
+    const int64_t pad_id = meta_i(meta, "pad_token_id", "tokenizer.ggml.padding_token_id", 0);
+    if (vocab_real <= 0 && mask_id > 0 && (int64_t)mask_id < dg.n_vocab_all &&
+        (pad_id <= 0 || (int64_t)mask_id > pad_id))
+        vocab_real = (int64_t)mask_id;
+    if (vocab_real > 0 && vocab_real < dg.n_vocab_all) dc.vocab_real = vocab_real;
+
+    /* Split drafter KV when layers mix sliding_attention and full_attention (Ripple's DFlash2:
+     * 4 layers at window=4096 + layer 4 capped at its 16384-token training horizon). Splitting
+     * reclaims ~2 GiB/card of KV VRAM and keeps layer 4 inside its trained NoPE distribution. */
+    const int64_t draft_full_win =
+        rad_meta_geti(meta, "draft.dflash_config.training_context", 16384);
+    int64_t drf_window = dc.window;
+    if (n_df_full > 0 && n_df_win > 0 && dc.window > 0) {
+        RadKVGroupDecl kw{};
+        kw.kind      = RAD_KV_WINDOW;
+        kw.dtype     = rad_kv_cache_dtype(ctx, RAD_BF16);
+        kw.window    = dc.window;
+        kw.n_head_kv = dg.n_head_kv;
+        kw.head_dim  = dg.head_dim;
+        m.kv_draft = rad_decl_kv_group(b, nm.f("kv_draft_win"), &kw);
+        if (!m.kv_draft) return RAD_E_INVAL;
+
+        RadKVGroupDecl kf = kw;
+        kf.kind   = draft_full_win > 0 ? RAD_KV_WINDOW : RAD_KV_FULL;
+        kf.window = draft_full_win > 0 ? draft_full_win : 0;
+        m.kv_draft_full = rad_decl_kv_group(b, nm.f("kv_draft_full"), &kf);
+        if (!m.kv_draft_full) return RAD_E_INVAL;
+
+        for (int64_t l = 0; l < dg.n_layer; ++l) {
+            const rad_kvgroup grp = (dc.full_attn_mask & (1u << l)) ? m.kv_draft_full : m.kv_draft;
+            RAD_ARCH_TRY(rad_bind_layer_kv(b, base_layer + (int)l, grp));
+        }
+        dg.kv_dtype    = rad_dtype_name(kw.dtype);
+        dc.full_window = kf.window;
+        m.df.kv_full   = m.kv_draft_full;
+        drf_window     = kf.window;
+    } else {
+        const int64_t kv_win = dc.full_attn_mask ? (draft_full_win > 0 ? draft_full_win : 0)
+                                                 : dc.window;
+        RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, kv_win, base_layer, &m.kv_draft));
+        dc.full_window = kv_win;
+        drf_window     = kv_win;
+    }
 
     const int64_t qd  = dg.n_head * dg.head_dim;
     const int64_t kvd = dg.n_head_kv * dg.head_dim;
     int64_t qr = dg.max_seqs * dc.block;
     if (qr > dg.max_tok) qr = dg.max_tok;
-    const int64_t sr   = dg.max_seqs * dc.steps();
+    int64_t sr = dg.max_seqs * dc.steps();
+    {
+        const int64_t srows_lo = dc.short_rows > 0 ? dc.short_rows : Dflash2::kShortBlock;
+        const int64_t blo      = (dc.short_block && srows_lo >= 2 && dc.block > srows_lo) ? srows_lo : 0;
+        int64_t sr_cap         = (qr / dc.block) * dc.steps();
+        if (blo > 0) {
+            const int64_t lo_cap = std::min(dg.max_seqs, qr / blo) * (blo - 1);
+            if (lo_cap > sr_cap) sr_cap = lo_cap;
+        }
+        if (sr_cap > 0 && sr > sr_cap) sr = sr_cap;
+    }
     const int64_t spad = ((sr + 15) / 16) * 16;
 
     Dflash2::Wire& dw = m.dfw;
@@ -588,20 +776,19 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     drf.block          = dc.block;
     drf.proposal       = dw.tokens;
     drf.proposal_pitch = dc.steps();
-    drf.window         = kv_win;
-    drf.mask_token     = (int32_t)rad_meta_geti(meta, "draft.dflash_config.mask_token_id", -1);
-    if (drf.mask_token < 0) {
-        fprintf(stderr, "radiance: ricursive: DFlash2 checkpoint declares no mask_token_id\n");
-        return RAD_E_FORMAT;
-    }
+    drf.window         = drf_window;
+    drf.mask_token     = mask_id;
     RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
+    if (m.df.block_lo > 0) RAD_ARCH_TRY(rad_drafter_short_block(b, m.df.block_lo));
 
     rad_note(b, "DFlash2 drafter: %lld layers at absolute %d..%d, %lld/%lld heads x %lld, "
-                "ffn %lld, window %lld (full_mask=0x%x, nope_mask=0x%x), %d taps, block %lld",
+                "ffn %lld, window %lld / full_window %lld (full_mask=0x%x, nope_mask=0x%x), "
+                "%d taps, block %lld (short %lld), vocab_real %lld",
              (long long)dg.n_layer, base_layer, base_layer + (int)dg.n_layer - 1,
              (long long)dg.n_head, (long long)dg.n_head_kv, (long long)dg.head_dim,
-             (long long)dg.n_ff, (long long)dc.window, dc.full_attn_mask, dc.no_rope_mask,
-             m.n_taps, (long long)dc.block);
+             (long long)dg.n_ff, (long long)dc.window, (long long)dc.full_window,
+             dc.full_attn_mask, dc.no_rope_mask, m.n_taps, (long long)dc.block,
+             (long long)m.df.block_lo, (long long)dc.vocab_real);
     return RAD_OK;
 }
 
@@ -610,7 +797,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
 
-    Model& m = g_model[rad_build_slot(ctx)];
+    static thread_local Model probe_model;
+    Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
     m = Model{};
     m.nm = Names(ctx->scope);
 
@@ -655,7 +843,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (const char* lt = meta_text_gets(meta, "layer_types", nullptr)) {
         RAD_ARCH_TRY(parse_layer_kinds("ricursive", lt, {"full_attention"}, "sliding_attention",
                                        &layer_full));
-        if ((int64_t)layer_full.size() < g.n_layer) {
+        if ((int64_t)layer_full.size() != g.n_layer) {
             fprintf(stderr, "radiance: ricursive: layer_types has %zu entries for %lld layers\n",
                     layer_full.size(), (long long)g.n_layer);
             return RAD_E_FORMAT;
@@ -701,11 +889,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(m.layers[0].attn.q.probe(b, nm, g, nm.f("blk.0.attn_q"),
                                           { nm.ckpt("model.layers.0.self_attn.q_proj.weight") }));
     bool plain_bf16 = false;
+    bool w8_unrot = false;
     {
         RadEncoding enc{};
         const bool has_enc = weight_enc(b, nm.f("blk.0.attn_q.weight"), &enc);
         plain_bf16 = !has_enc || rad_enc_is(&enc, "plain");
         m.trunk_rot = has_enc && trunk_rotation(enc, &m.trunk_g8);
+        w8_unrot = has_enc && !m.trunk_rot && linear_is_w8(enc);
     }
     g.w_bf16 = plain_bf16;
 
@@ -724,12 +914,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.use_valres) m.valres = decl_b(b, nm.f("valres"), RAD_BF16, {T, g.n_embd});
     m.post = decl_b(b, nm.f("post"), RAD_BF16, {T, g.n_embd});
 
+    /* Only rotated trunks (IQR/IQ8R/i8a8h) and unrotated i8a8 declare ActQ int8 code buffers.
+     * Plain BF16, W4A8/W8A8 (row_i8), W4A16, and GGUF read BF16 ActQ::x directly without dead
+     * FP8 quantization ops (retired block-FP8/MXFP4 trunks are refused by LinearQ). */
     m.h.x = decl_b(b, nm.f("h"), RAD_BF16, {T, g.n_embd});
     if (rot) {
         RAD_ARCH_TRY(m.h.declare_qs(b, nm, g, "h", g.n_embd, 0, true, false, g8));
         m.h.q8_fed = m.h.q8_rot = h_fed;
-    } else if (!plain_bf16) {
-        RAD_ARCH_TRY(m.h.declare_qs(b, nm, g, "h", g.n_embd, 0, true, true, RAD_SCALE_GROUP));
+    } else if (w8_unrot) {
+        RAD_ARCH_TRY(m.h.declare_qs(b, nm, g, "h", g.n_embd, 0, true, false, RAD_SCALE_GROUP));
     }
 
     if (m.use_valres) {
@@ -737,8 +930,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (rot) {
             RAD_ARCH_TRY(m.vin.declare_qs(b, nm, g, "vin", g.n_embd, 0, true, false, g8));
             m.vin.q8_fed = m.vin.q8_rot = q_fed;
-        } else if (!plain_bf16) {
-            RAD_ARCH_TRY(m.vin.declare_qs(b, nm, g, "vin", g.n_embd, 0, true, true,
+        } else if (w8_unrot) {
+            RAD_ARCH_TRY(m.vin.declare_qs(b, nm, g, "vin", g.n_embd, 0, true, false,
                                           RAD_SCALE_GROUP));
         }
     }
@@ -752,8 +945,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (rot) {
         RAD_ARCH_TRY(m.attn.declare_qs(b, nm, g, "attn_out", qd, 0, true, false, g8));
         m.attn.q8_fed = m.attn.q8_rot = q_fed;
-    } else if (!plain_bf16) {
-        RAD_ARCH_TRY(m.attn.declare_qs(b, nm, g, "attn_out", qd, 0, true, true, RAD_SCALE_GROUP));
+    } else if (w8_unrot) {
+        RAD_ARCH_TRY(m.attn.declare_qs(b, nm, g, "attn_out", qd, 0, true, false, RAD_SCALE_GROUP));
     }
 
     m.gate_up = decl_b(b, nm.f("gate_up"), RAD_BF16, {T, 2 * g.n_ff});
@@ -761,8 +954,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (rot) {
         RAD_ARCH_TRY(m.ffn.declare_qs(b, nm, g, "ffn", g.n_ff, 0, true, false, g8));
         m.ffn.q8_fed = m.ffn.q8_rot = q_fed;
-    } else if (!plain_bf16) {
-        RAD_ARCH_TRY(m.ffn.declare_qs(b, nm, g, "ffn", g.n_ff, 0, true, true, RAD_SCALE_GROUP));
+    } else if (w8_unrot) {
+        RAD_ARCH_TRY(m.ffn.declare_qs(b, nm, g, "ffn", g.n_ff, 0, true, false, RAD_SCALE_GROUP));
     }
 
     m.h_out = decl_b(b, nm.f("h_out"), RAD_BF16, {g.max_logit_rows, g.n_embd});
@@ -770,17 +963,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(rad_declare_logits(b, m.logits));
 
     /* Optional DFlash2 taps */
+    std::vector<uint8_t> is_tap((size_t)g.n_layer, 0);
     if (ctx->max_spec > 0) {
         const char* da = rad_meta_gets(meta, "draft.architectures", "");
-        if (da && std::strstr(da, "DFlash")) {
-            m.n_taps = parse_layer_ids(
-                rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr),
-                g.n_layer, m.tap_layer, Model::MAX_TAPS);
-            if (m.n_taps > 0) {
-                m.b_dfsrc = decl_b(b, nm.f("dflash_src"), g.act_dtype,
-                                   {g.max_tok, (int64_t)m.n_taps * g.n_embd});
-                m.op_tap = cast_op(b, g.max_tok, g.n_embd, g.dtype, g.dtype, m.x, m.b_dfsrc);
+        if (da && std::strstr(da, "DFlash2")) {
+            const char* tids = rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr);
+            const int nt = parse_layer_ids_strict("ricursive/dflash2/target_layer_ids", tids,
+                                                  g.n_layer, m.tap_layer, Model::MAX_TAPS);
+            if (nt < 0) return nt;
+            if (nt == 0) {
+                fprintf(stderr, "radiance: ricursive: DFlash2 declares no target_layer_ids\n");
+                return RAD_E_FORMAT;
             }
+            m.n_taps = nt;
+            for (int i = 0; i < nt; ++i) is_tap[(size_t)m.tap_layer[i]] = 1;
+            m.b_dfsrc = decl_b(b, nm.f("dflash_src"), g.act_dtype,
+                               {g.max_tok, (int64_t)m.n_taps * g.n_embd});
+            m.op_tap = cast_op(b, g.max_tok, g.n_embd, g.dtype, g.dtype, m.x, m.b_dfsrc);
         }
     }
 
@@ -822,6 +1021,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RicursiveMlp::Wire mw{};
     mw.x = m.x; mw.h = m.h; mw.gate_up = m.gate_up; mw.ffn = m.ffn; mw.post = m.post;
 
+    const bool can_fold_res = (m.h.cq() && m.h.cs());
+    bool prev_mlp_deferred = false;
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.sliding = (layer_full[(size_t)l] == 0);
@@ -829,19 +1030,27 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const rad_kvgroup grp = lay.sliding ? m.kv_win : m.kv_full;
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, grp));
 
+        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
+                                      m.b_proj_on, m.x, 1));
+        const bool defer_attn_add = can_fold_res;
+        const bool defer_mlp_add  = can_fold_res && (l + 1 < g.n_layer) &&
+                                    !is_tap[(size_t)l] && !lay.proj.steered();
+
         RicursiveAttn::Src as{};
-        as.in_norm   = nm.ckpt("%s.input_layernorm.weight", pre);
-        as.post_norm = nm.ckpt("%s.post_attention_layernorm.weight", pre);
-        as.q         = nm.ckpt("%s.self_attn.q_proj.weight", pre);
-        as.k         = nm.ckpt("%s.self_attn.k_proj.weight", pre);
-        as.v         = nm.ckpt("%s.self_attn.v_proj.weight", pre);
-        as.gate      = m.use_gated_attn ? nm.ckpt("%s.self_attn.g_proj.weight", pre) : nullptr;
-        as.o         = nm.ckpt("%s.self_attn.o_proj.weight", pre);
-        as.q_norm    = nm.ckpt("%s.self_attn.q_norm.weight", pre);
-        as.k_norm    = nm.ckpt("%s.self_attn.k_norm.weight", pre);
-        as.valres_lambda = m.use_valres ? nm.ckpt("%s.self_attn.value_res_lambda", pre) : nullptr;
-        as.use_rope  = lay.sliding;
-        as.window    = lay.sliding ? sliding : 0;
+        as.in_norm        = nm.ckpt("%s.input_layernorm.weight", pre);
+        as.post_norm      = nm.ckpt("%s.post_attention_layernorm.weight", pre);
+        as.q              = nm.ckpt("%s.self_attn.q_proj.weight", pre);
+        as.k              = nm.ckpt("%s.self_attn.k_proj.weight", pre);
+        as.v              = nm.ckpt("%s.self_attn.v_proj.weight", pre);
+        as.gate           = m.use_gated_attn ? nm.ckpt("%s.self_attn.g_proj.weight", pre) : nullptr;
+        as.o              = nm.ckpt("%s.self_attn.o_proj.weight", pre);
+        as.q_norm         = nm.ckpt("%s.self_attn.q_norm.weight", pre);
+        as.k_norm         = nm.ckpt("%s.self_attn.k_norm.weight", pre);
+        as.valres_lambda  = m.use_valres ? nm.ckpt("%s.self_attn.value_res_lambda", pre) : nullptr;
+        as.use_rope       = lay.sliding;
+        as.window         = lay.sliding ? sliding : 0;
+        as.fold_prev_post = prev_mlp_deferred;
+        as.defer_add      = defer_attn_add;
 
         int st = lay.attn.declare(b, nm, g, (int)l, grp, aw, as);
         if (st < 0) {
@@ -851,12 +1060,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
 
         RicursiveMlp::Src ms{};
-        ms.pre_norm    = nm.ckpt("%s.pre_feedforward_layernorm.weight", pre);
-        ms.post_norm   = nm.ckpt("%s.post_feedforward_layernorm.weight", pre);
-        ms.gate        = nm.ckpt("%s.mlp.gate_proj.weight", pre);
-        ms.up          = nm.ckpt("%s.mlp.up_proj.weight", pre);
-        ms.down        = nm.ckpt("%s.mlp.down_proj.weight", pre);
-        ms.clamp_limit = m.ffn_clamp;
+        ms.pre_norm       = nm.ckpt("%s.pre_feedforward_layernorm.weight", pre);
+        ms.post_norm      = nm.ckpt("%s.post_feedforward_layernorm.weight", pre);
+        ms.gate           = nm.ckpt("%s.mlp.gate_proj.weight", pre);
+        ms.up             = nm.ckpt("%s.mlp.up_proj.weight", pre);
+        ms.down           = nm.ckpt("%s.mlp.down_proj.weight", pre);
+        ms.clamp_limit    = m.ffn_clamp;
+        ms.fold_prev_post = defer_attn_add;
+        ms.defer_add      = defer_mlp_add;
 
         st = lay.mlp.declare(b, nm, g, (int)l, mw, ms);
         if (st < 0) {
@@ -865,8 +1076,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             return st;
         }
 
-        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
-                                      m.b_proj_on, m.x, 1));
+        prev_mlp_deferred = defer_mlp_add;
     }
 
     m.final_rms = rw(b, RAD_OP(b, "rmsnorm",
@@ -951,6 +1161,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    out->shape_probe_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;
     out->control_vector_ok = 1;
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
@@ -966,14 +1177,11 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_PROBE(ricursive)
-static const char* const kRicursiveBreaks[] = { "<tool_call>" };
 static const RadChatFormat kRicursiveChatFormat = {
     .struct_size = sizeof(RadChatFormat),
     .name = "ricursive",
-    .reasoning_open = "<think>",
-    .reasoning_close = "</think>",
-    .reasoning_breaks = kRicursiveBreaks,
-    .n_reasoning_breaks = 1,
+    .reasoning_open = "<think>\n",
+    .reasoning_close = "</think>\n",
     .reasoning_in_prompt = RAD_CHAT_THINK_FROM_PROMPT,
 };
 extern "C" const RadChatFormat* rad_arch_chat_format(const RadModelMeta*) {

@@ -1,6 +1,7 @@
 /* Ricursive / Ripple declaration and step tests (arch/ricursive), without a GPU or checkpoint:
- * plain BF16, IQ8R, IQR-V4 computed-trellis, DFlash2 hybrid SWA+NoPE drafter, control vectors,
- * both KV cache dtypes, TP=1 and TP=2. */
+ * plain BF16, IQ8R, IQR-V4 computed-trellis, W4A8/W8A8/unrotated i8a8/GGUF, DFlash2 hybrid
+ * SWA+NoPE drafter (TP=1 & TP=2, BF16 & i8 KV, split draft KV, short_block, vocab_real),
+ * control vectors (ctx.cvec=1), feature ablations, and negative metadata validation. */
 #define RAD_ARCH_NO_EXPORTS 1
 #include "arch_fakes.h"
 #include "rad_plugin.h"
@@ -41,6 +42,31 @@ MetaKV ripple_meta(int64_t n_layers = 80) {
     return k;
 }
 
+void add_dflash2_meta(MetaKV& mk, const char* taps = "1 3 5 7 9") {
+    mk.set("draft.architectures", "DFlash2DraftModel")
+      .set("draft.num_hidden_layers", "5")
+      .set("draft.hidden_size", "5120")
+      .set("draft.intermediate_size", "40960")
+      .set("draft.num_attention_heads", "80")
+      .set("draft.num_key_value_heads", "8")
+      .set("draft.head_dim", "128")
+      .set("draft.rms_norm_eps", "1e-6")
+      .set("draft.rope_theta", "10000.0")
+      .set("draft.is_causal", "false")
+      .set("draft.use_sliding_window", "true")
+      .set("draft.sliding_window", "4096")
+      .set("draft.layer_types",
+           "sliding_attention sliding_attention sliding_attention sliding_attention full_attention")
+      .set("draft.no_rope_layers", "4")
+      .set("draft.dflash_config.block_size", "16")
+      .set("draft.dflash_config.conv_group_size", "16")
+      .set("draft.dflash_config.conv_kernel_size", "4")
+      .set("draft.dflash_config.mask_token_id", "100278")
+      .set("draft.dflash_config.selector_rank", "256")
+      .set("draft.dflash_config.selector_top_k", "32")
+      .set("draft.dflash_config.target_layer_ids", taps);
+}
+
 RadEncoding iq8r() {
     RadEncoding e = rad_enc_affine(RAD_I8, RAD_U8, 1, 256);
     rad_enc_add_plane(&e, "scale.1", RAD_BF16, 1, 0);
@@ -61,13 +87,33 @@ RadEncoding iqr_v4_u4() {
     return e;
 }
 
-void trunk_encs(RadBuilder* b, const RadEncoding& trunk_e) {
+RadEncoding w4a8_row_i8() {
+    return rad_enc_affine(RAD_I4, RAD_F16, 1, 128);
+}
+
+RadEncoding i8a8_unrot() {
+    return rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+}
+
+RadEncoding w4a16_asym() {
+    RadEncoding e = rad_enc_affine(RAD_U4, RAD_F16, 1, 128);
+    rad_enc_add_plane(&e, "zero", RAD_U4, 1, 128);
+    return e;
+}
+
+void trunk_encs(RadBuilder* b, const RadEncoding& trunk_e, bool include_draft = false) {
     b->encs.clear();
     for (const char* t : { "attn_q.weight", "attn_gate.weight", "attn_k.weight",
                            "attn_v.weight", "attn_output.weight",
                            "ffn_gate_up.weight", "ffn_down.weight" })
         b->encs.push_back({ t, trunk_e });
     b->encs.push_back({ "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) });
+    if (include_draft) {
+        b->encs.push_back({ "dflash.fc.weight", trunk_e });
+        RadEncoding dh = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+        rad_enc_add_plane(&dh, "zero", RAD_U8, 1, 128);
+        b->encs.push_back({ "dflash.draft_head.weight", dh });
+    }
 }
 
 void steps_lint_clean(RadBuilder& b, int rank, int world) {
@@ -112,6 +158,11 @@ TEST(bf16_ripple_65b_schedule_valres_gate_clamp_both_kv_and_tp) {
                 CHECK_NEAR(m.embed_scale, 71.55417527999327, 1e-6);
                 CHECK_NEAR(m.ffn_clamp, 20.0, 1e-6);
 
+                /* embed_lookup carries mult = embed_scale */
+                const RecOp* emb = find_op(b, "embed_lookup", 0);
+                REQUIRE(emb != nullptr);
+                CHECK_NEAR(pflt(emb, "mult"), 71.55417527999327, 1e-6);
+
                 REQUIRE_EQ(b.kv_groups.size(), (size_t)2);
                 for (const auto& g : b.kv_groups)
                     CHECK_EQ(g.d.dtype, (uint32_t)(i8 ? RAD_I8 : RAD_BF16));
@@ -123,6 +174,7 @@ TEST(bf16_ripple_65b_schedule_valres_gate_clamp_both_kv_and_tp) {
                 REQUIRE_EQ(count_op(b, "attn_paged"), 10);
                 REQUIRE_EQ(count_op(b, "rope"), 2 * 8);
                 REQUIRE_EQ(count_op(b, "qkv_norm_rope_kv_store"), 10);
+                CHECK_EQ(count_op(b, "ar_rmsnorm"), world == 2 ? 20 : 0);
 
                 for (int l = 0; l < 10; ++l) {
                     const bool full = ((l + 1) % 5 == 0);
@@ -141,7 +193,7 @@ TEST(bf16_ripple_65b_schedule_valres_gate_clamp_both_kv_and_tp) {
     }
 }
 
-TEST(iq8r_and_iqr_v4_rotated_trunks_declare_and_lint_clean) {
+TEST(iq8r_and_iqr_v4_rotated_trunks_fuse_gate_ar_and_residual_fold) {
     for (int mode = 0; mode < 2; ++mode) {
         const RadEncoding enc = mode == 0 ? iq8r() : iqr_v4_u4();
         const int64_t exp_g8 = mode == 0 ? 256 : 128;
@@ -162,6 +214,12 @@ TEST(iq8r_and_iqr_v4_rotated_trunks_declare_and_lint_clean) {
                 CHECK(m.attn.q8_fed && m.attn.q8_rot);
                 CHECK(m.ffn.q8_fed && m.ffn.q8_rot);
                 CHECK_EQ(count_op(b, "rmsnorm_had_quant_i8g"), 20);
+                CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 10);
+                CHECK_EQ(count_op(b, "act_mul"), 0);
+                CHECK_EQ(count_op(b, "ar_rmsnorm"), world == 2 ? 20 : 0);
+                /* Only layer 9's MLP needs an explicit add; the other 19 sub-blocks fold into
+                 * the next sub-block's NormQuant residual! */
+                CHECK_EQ(count_op(b, "add"), 1);
                 CHECK_EQ(count_op(b, "gemm_nt"), 0);
                 CHECK_EQ(count_op(b, "gemm_nt_q"), 70);
 
@@ -171,10 +229,71 @@ TEST(iq8r_and_iqr_v4_rotated_trunks_declare_and_lint_clean) {
     }
 }
 
+TEST(non_rotated_quantized_trunks_emit_zero_fp8_quant_ops) {
+    const RadEncoding cases[] = { w4a8_row_i8(), i8a8_unrot(), w4a16_asym() };
+    for (int ci = 0; ci < 3; ++ci) {
+        MetaKV mk = ripple_meta(5);
+        RadBuilder b;
+        trunk_encs(&b, cases[ci]);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        REQUIRE_EQ(ricursive::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+        CHECK_EQ(count_op(b, "rmsnorm_quant_fp8"), 0);
+        CHECK_EQ(count_op(b, "quant_act_fp8"), 0);
+        CHECK_EQ(count_op(b, "swiglu_clamped_quant_fp8"), 0);
+        CHECK_EQ(count_op(b, "gated_quant_fp8"), 0);
+        CHECK_EQ(count_op(b, "swiglu_clamped"), 5);
+
+        steps_lint_clean(b, 0, 1);
+    }
+}
+
+TEST(feature_ablations_and_control_vectors_lint_clean) {
+    /* Ablate valres, gated_attention, embed_scale=null, ffn_clamp=0 */
+    {
+        MetaKV mk = ripple_meta(5);
+        mk.set("use_valres", "false")
+          .set("use_gated_attention", "false")
+          .set("embed_scale", "null")
+          .set("ffn_clamp_threshold", "0.0");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        REQUIRE_EQ(ricursive::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const ricursive::Model& m = ricursive::g_model[0];
+        CHECK(!m.use_valres);
+        CHECK(!m.use_gated_attn);
+        CHECK_NEAR(m.embed_scale, 1.0, 1e-9);
+        CHECK_NEAR(m.ffn_clamp, 0.0, 1e-9);
+        CHECK_EQ(count_op(b, "lerp_sigmoid"), 0);
+        CHECK_EQ(count_op(b, "act_mul"), 0);
+        CHECK_EQ(count_op(b, "swiglu_clamped"), 0);
+        CHECK_EQ(count_op(b, "silu_mul"), 5);
+        steps_lint_clean(b, 0, 1);
+    }
+
+    /* Control vectors (ctx.cvec != nullptr) on rotated IQR-V4 trunk at TP=2 */
+    std::vector<float> cv_dir((size_t)(5 * 5120), 0.01f);
+    std::vector<float> cv_scales(5, 1.0f);
+    const RadControlVector cv{ cv_dir.data(), cv_scales.data(), 5120, 5 };
+    for (int rank = 0; rank < 2; ++rank) {
+        MetaKV mk = ripple_meta(5);
+        RadBuilder b;
+        trunk_encs(&b, iqr_v4_u4());
+        RadBuildCtx ctx = build_ctx(rank, 2);
+        ctx.cvec = &cv;
+        REQUIRE_EQ(ricursive::declare(&b, mk.meta(), &ctx), RAD_OK);
+        /* Per-layer !lay.proj.steered() fold: only steered layers + final layer emit MLP add (4 vs 5). */
+        CHECK_EQ(count_op(b, "add"), 4);
+        CHECK_EQ(count_op(b, "hc_project"), 4);
+        steps_lint_clean(b, rank, 2);
+    }
+}
+
 TEST(probe_reports_control_vector_and_dflash2_depth) {
     MetaKV mk = ripple_meta(80);
     RadArchProbe out{};
     REQUIRE_EQ(ricursive::probe(mk.meta(), &out), RAD_OK);
+    CHECK_EQ(out.shape_probe_ok, 1);
     CHECK_EQ(out.control_vector_ok, 1);
     CHECK_EQ(out.draft_depth, 0);
 
@@ -182,69 +301,132 @@ TEST(probe_reports_control_vector_and_dflash2_depth) {
       .set("draft.dflash_config.block_size", "16");
     out = RadArchProbe{};
     REQUIRE_EQ(ricursive::probe(mk.meta(), &out), RAD_OK);
+    CHECK_EQ(out.shape_probe_ok, 1);
     CHECK_EQ(out.control_vector_ok, 1);
     CHECK_EQ(out.draft_depth, 15);
     CHECK_EQ(out.draft_depth_fixed, 1);
 }
 
-TEST(dflash2_hybrid_swa_and_nope_declares_and_steps_clean) {
-    MetaKV mk = ripple_meta(10);
-    mk.set("draft.architectures", "DFlash2DraftModel")
-      .set("draft.num_hidden_layers", "5")
-      .set("draft.hidden_size", "5120")
-      .set("draft.intermediate_size", "40960")
-      .set("draft.num_attention_heads", "80")
-      .set("draft.num_key_value_heads", "8")
-      .set("draft.head_dim", "128")
-      .set("draft.rms_norm_eps", "1e-6")
-      .set("draft.rope_theta", "10000.0")
-      .set("draft.is_causal", "false")
-      .set("draft.use_sliding_window", "true")
-      .set("draft.sliding_window", "4096")
-      .set("draft.layer_types",
-           "sliding_attention sliding_attention sliding_attention sliding_attention full_attention")
-      .set("draft.no_rope_layers", "4")
-      .set("draft.dflash_config.block_size", "16")
-      .set("draft.dflash_config.conv_group_size", "16")
-      .set("draft.dflash_config.conv_kernel_size", "4")
-      .set("draft.dflash_config.mask_token_id", "100278")
-      .set("draft.dflash_config.selector_rank", "256")
-      .set("draft.dflash_config.selector_top_k", "32")
-      .set("draft.dflash_config.target_layer_ids", "1 3 5 7 9");
+TEST(dflash2_production_iqr_tp2_i8kv_split_kv_and_short_block) {
+    for (const bool i8 : { false, true }) {
+        for (int world : { 1, 2 }) {
+            for (int rank = 0; rank < world; ++rank) {
+                MetaKV mk = ripple_meta(10);
+                add_dflash2_meta(mk, "1 3 5 7 9");
 
-    RadBuilder b;
-    RadBuildCtx ctx = build_ctx(0, 1);
-    ctx.max_spec = 15;
-    REQUIRE_EQ(ricursive::declare(&b, mk.meta(), &ctx), RAD_OK);
+                RadBuilder b;
+                trunk_encs(&b, iqr_v4_u4(), /*include_draft=*/true);
+                RadBuildCtx ctx = build_ctx(rank, world);
+                ctx.max_spec = 15;
+                if (i8) ctx.kv_dtype = RAD_I8;
+                REQUIRE_EQ(ricursive::declare(&b, mk.meta(), &ctx), RAD_OK);
 
-    const ricursive::Model& m = ricursive::g_model[0];
-    CHECK(m.have_df);
-    CHECK_EQ(m.n_taps, 5);
-    CHECK_EQ(m.df.cfg.no_rope_mask, (uint32_t)(1u << 4));
-    CHECK_EQ(m.df.cfg.full_attn_mask, (uint32_t)(1u << 4));
-    CHECK(m.df.op_attn_full != 0);
+                const ricursive::Model& m = ricursive::g_model[rank];
+                CHECK(m.have_df);
+                CHECK_EQ(m.n_taps, 5);
+                CHECK_EQ(m.df.cfg.no_rope_mask, (uint32_t)(1u << 4));
+                CHECK_EQ(m.df.cfg.full_attn_mask, (uint32_t)(1u << 4));
+                CHECK_EQ(m.df.cfg.window, (int64_t)4096);
+                CHECK_EQ(m.df.cfg.full_window, (int64_t)16384);
+                CHECK_EQ(m.df.cfg.vocab_real, (int64_t)100278);
+                CHECK_EQ(m.df.block_lo, (int64_t)4);
+                CHECK(m.df.op_attn_full != 0);
+                CHECK(m.kv_draft != 0 && m.kv_draft_full != 0);
+                CHECK_EQ(m.df.kv_full, m.kv_draft_full);
+                /* 2 trunk KV groups + 2 split drafter KV groups (4096 window + 16384 window) */
+                REQUIRE_EQ(b.kv_groups.size(), (size_t)4);
+                CHECK_EQ(b.kv_groups[2].d.kind, (int)RAD_KV_WINDOW);
+                CHECK_EQ(b.kv_groups[2].d.window, (int64_t)4096);
+                CHECK_EQ(b.kv_groups[3].d.kind, (int)RAD_KV_WINDOW);
+                CHECK_EQ(b.kv_groups[3].d.window, (int64_t)16384);
+                /* Rank 1 (or world=1) holds padded vocab [100278..100352) and declares op_dpad */
+                if (world == 1 || rank == 1) CHECK(m.df.op_dpad != 0);
+                else                         CHECK(m.df.op_dpad == 0);
 
-    /* Trunk step + DFlash2 context pass (sharing dflash_src) + DFlash2 query pass all lint clean */
-    steps_lint_clean(b, 0, 1);
-    RadBatch tr_b = decode_batch();
-    RadCtx c_tr{.b = &b, .batch = &tr_b, .rank = 0, .world = 1};
-    ricursive::step(&c_tr, &tr_b);
-    RadBatch ctx_b = decode_batch();
-    ctx_b.draft_pass = -1;
-    RadCtx c_ctx{.b = &b, .batch = &ctx_b, .rank = 0, .world = 1};
-    ricursive::step(&c_ctx, &ctx_b);
-    CHECK_EQ(report_lint(lint_step(b, { &c_tr, &c_ctx })), (size_t)0);
-    CHECK(c_ctx.step_fail.empty());
+                /* Trunk + context pass + full-block query pass + short-block (4) query pass */
+                steps_lint_clean(b, rank, world);
 
-    RadBatch qry_b = decode_batch();
-    qry_b.draft_pass = 1;
-    qry_b.n_seq = 1;
-    qry_b.n_tok = 16;
-    qry_b.max_q_len = 16;
-    RadCtx c_qry{.b = &b, .batch = &qry_b, .rank = 0, .world = 1};
-    ricursive::step(&c_qry, &qry_b);
-    CHECK_LINT(b, &c_qry);
-    CHECK(c_qry.step_fail.empty());
+                RadBatch tr_b = decode_batch();
+                RadCtx c_tr{.b = &b, .batch = &tr_b, .rank = rank, .world = world};
+                ricursive::step(&c_tr, &tr_b);
+
+                RadBatch ctx_b = decode_batch();
+                ctx_b.draft_pass = -1;
+                RadCtx c_ctx{.b = &b, .batch = &ctx_b, .rank = rank, .world = world};
+                ricursive::step(&c_ctx, &ctx_b);
+                CHECK_EQ(report_lint(lint_step(b, { &c_tr, &c_ctx })), (size_t)0);
+                CHECK(c_ctx.step_fail.empty());
+                /* Context pass must issue rope on layers 0..3 only (4 ropes, skipping NoPE layer 4) */
+                int ctx_ropes = 0;
+                for (const auto& is : c_ctx.issues)
+                    if (b.ops[(size_t)(is.op - 1)].op == "rope") ++ctx_ropes;
+                CHECK_EQ(ctx_ropes, 4);
+
+                for (int64_t blk : { (int64_t)16, (int64_t)4 }) {
+                    RadBatch qry_b = decode_batch();
+                    qry_b.draft_pass = 1;
+                    qry_b.n_seq = 1;
+                    qry_b.n_tok = blk;
+                    qry_b.max_q_len = blk;
+                    RadCtx c_qry{.b = &b, .batch = &qry_b, .rank = rank, .world = world};
+                    ricursive::step(&c_qry, &qry_b);
+                    CHECK_LINT(b, &c_qry);
+                    CHECK(c_qry.step_fail.empty());
+                }
+            }
+        }
+    }
+}
+
+TEST(negative_validation_rejects_bad_configs) {
+    /* 1. world > n_head_kv (n_head_kv = 8, world = 16) */
+    {
+        MetaKV mk = ripple_meta(5);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 16);
+        CHECK(ricursive::declare(&b, mk.meta(), &ctx) < 0);
+    }
+    /* 2. Out-of-range target_layer_ids */
+    {
+        MetaKV mk = ripple_meta(10);
+        add_dflash2_meta(mk, "1 3 5 7 99");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 15;
+        CHECK(ricursive::declare(&b, mk.meta(), &ctx) < 0);
+    }
+    /* 3. Duplicate target_layer_ids */
+    {
+        MetaKV mk = ripple_meta(10);
+        add_dflash2_meta(mk, "1 3 5 5 9");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 15;
+        CHECK(ricursive::declare(&b, mk.meta(), &ctx) < 0);
+    }
+    /* 4. Non-power-of-two block_size (max_spec = 6 -> block = 7) */
+    {
+        MetaKV mk = ripple_meta(10);
+        add_dflash2_meta(mk, "1 3 5 7 9");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 6;
+        CHECK(ricursive::declare(&b, mk.meta(), &ctx) < 0);
+    }
+    /* 5. Clamped sr when max_seqs * block > max_tok */
+    {
+        MetaKV mk = ripple_meta(10);
+        add_dflash2_meta(mk, "1 3 5 7 9");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 15;
+        ctx.max_seqs = 256;
+        ctx.max_tok = 2048;
+        REQUIRE_EQ(ricursive::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const ricursive::Model& m = ricursive::g_model[0];
+        CHECK_EQ(m.df.qrows, (int64_t)2048);
+        CHECK_EQ(m.df.srows, (int64_t)((2048 / 16) * 15));
+    }
 }
 
 RAD_TEST_MAIN()

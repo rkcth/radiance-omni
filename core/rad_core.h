@@ -904,10 +904,11 @@ enum class TtcMode : uint8_t { Off = 0, Auto = 1, Math = 2, General = 3 };
 
 struct TtcConfig {
     TtcMode mode          = TtcMode::Off;
-    int     max_n         = 1;     /* 1..16; <= 1 disables TTC unless overridden */
+    int     max_n         = 1;     /* 1..16; <= 1 disables static TTC unless overridden or route-coupled */
     bool    elastic       = true;  /* clamp effective N under live scheduler & KV load */
     bool    early_cancel  = true;  /* cancel running siblings once strict math majority forms */
-    std::map<std::string, int> effort_n; /* optional low/medium/high/xhigh -> N */
+    std::vector<int>         route_n;     /* optional per-CAST-route branch counts [0..n_routes-1], each 1..16 */
+    std::vector<std::string> route_names; /* populated from active CAST bundle for X-TTC-Route telemetry */
 };
 
 struct Config {
@@ -1098,8 +1099,8 @@ struct Config {
 
     bool ttc_enabled() const {
         if (ttc.mode != TtcMode::Off && ttc.max_n > 1) return true;
-        for (const auto& kv : ttc.effort_n)
-            if (kv.second > 1) return true;
+        for (int n : ttc.route_n)
+            if (n > 1) return true;
         return max_ttc_seqs > 0;
     }
     int64_t effective_max_ttc_seqs() const {

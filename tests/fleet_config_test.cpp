@@ -748,7 +748,7 @@ TEST(ttc_and_max_ttc_seqs_yaml_and_slot_sizing) {
         CHECK(c.ttc.early_cancel);
     }
 
-    /* Explicit max-ttc-seqs + ttc-effort-n YAML map + elastic/early-cancel toggles. */
+    /* Explicit max-ttc-seqs + ttc-route-n YAML list + elastic/early-cancel toggles. */
     {
         fleet::FleetConfig fc;
         CHECK_EQ(yload(
@@ -761,11 +761,7 @@ TEST(ttc_and_max_ttc_seqs_yaml_and_slot_sizing) {
             "    ttc-max-n: 4\n"
             "    ttc-elastic: false\n"
             "    ttc-early-cancel: false\n"
-            "    ttc-effort-n:\n"
-            "      low: 1\n"
-            "      medium: 2\n"
-            "      high: 3\n"
-            "      xhigh: 4\n",
+            "    ttc-route-n: [1, 3, 1, 2]\n",
             &fc), RAD_OK);
         const Config& c = fc.models[0].cfg;
         CHECK(c.ttc_enabled());
@@ -776,17 +772,20 @@ TEST(ttc_and_max_ttc_seqs_yaml_and_slot_sizing) {
         CHECK(c.ttc.mode == TtcMode::Math);
         CHECK(!c.ttc.elastic);
         CHECK(!c.ttc.early_cancel);
-        CHECK_EQ(c.ttc.effort_n.at("low"), 1);
-        CHECK_EQ(c.ttc.effort_n.at("medium"), 2);
-        CHECK_EQ(c.ttc.effort_n.at("high"), 3);
-        CHECK_EQ(c.ttc.effort_n.at("xhigh"), 4);
+        REQUIRE_EQ(c.ttc.route_n.size(), 4u);
+        CHECK_EQ(c.ttc.route_n[0], 1);
+        CHECK_EQ(c.ttc.route_n[1], 3);
+        CHECK_EQ(c.ttc.route_n[2], 1);
+        CHECK_EQ(c.ttc.route_n[3], 2);
     }
 
-    /* Invalid TTC values are rejected cleanly. */
+    /* Invalid TTC values (and removed thinking-based ttc-effort-n) are rejected cleanly. */
     CHECK(refused("models:\n  m: {model: /tmp/m.gguf, ttc-default-mode: bogus}\n"));
     CHECK(refused("models:\n  m: {model: /tmp/m.gguf, ttc-max-n: 0}\n"));
     CHECK(refused("models:\n  m: {model: /tmp/m.gguf, ttc-max-n: 17}\n"));
-    CHECK(refused("models:\n  m: {model: /tmp/m.gguf, ttc-effort-n: {low: 99}}\n"));
+    CHECK(refused("models:\n  m: {model: /tmp/m.gguf, ttc-route-n: [1, 99]}\n"));
+    CHECK(refused("models:\n  m: {model: /tmp/m.gguf, ttc-route-n: [0, 3]}\n"));
+    CHECK(refused("models:\n  m: {model: /tmp/m.gguf, ttc-effort-n: {low: 1}}\n"));
 }
 
 RAD_TEST_MAIN()

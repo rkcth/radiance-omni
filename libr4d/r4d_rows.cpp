@@ -5558,6 +5558,9 @@ static const RadConstraint cArTi8Ts4Lane[] = {
 static const RadConstraint cDflashConv[] = {
     C_EQ("taps", 2), C_EQ("group_size", 16), C_DIV("hidden_size", 128), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cDflashConvT4[] = {
+    C_EQ("taps", 4), C_EQ("group_size", 16), C_DIV("hidden_size", 128), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cDflashSelect[] = {
     C_GE("steps", 1), C_GE("top_k", 1), C_LE("top_k", 32),
     C_DIV("rank", 32), C_LE("rank", 512), C_IN("dtype", "bf16"),
@@ -8681,15 +8684,6 @@ R4D_WIN_PAIR(128, 16)   /* Muse Glimmer's 32/2-head sliding layers */
   r4d_rad_attn_window_h128_gqa10_scratch,
   nullptr, nullptr,
   r4d_shape_attn_paged },
-{ "attn_qrow_h128_gqa10_bf16kv", "attn_paged_qrow", "attn",
-  "paged attention reading q at its own row pitch, any window, causal or not",
-  "head_dim 128, 10 queries per kv head, paged block 16, any q_len, varlen",
-  "bf16 query (any row pitch), bf16 kv cache, bf16 out, f32 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cWinH128G10Bf16), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_window_h128_gqa10_bf16,
-  r4d_rad_attn_window_h128_gqa10_scratch,
-  nullptr, nullptr, nullptr },
 { "attn_window_h128_gqa10_i8kv", "attn_paged", "attn",
   "paged attention, any window, causal or not; split-KV with a merge where tiles are few",
   "head_dim 128, 10 queries per kv head, paged block 16, any q_len, varlen",
@@ -8700,15 +8694,6 @@ R4D_WIN_PAIR(128, 16)   /* Muse Glimmer's 32/2-head sliding layers */
   r4d_rad_attn_window_h128_gqa10_scratch,
   nullptr, nullptr,
   r4d_shape_attn_paged },
-{ "attn_qrow_h128_gqa10_i8kv", "attn_paged_qrow", "attn",
-  "paged attention reading q at its own row pitch, any window, causal or not",
-  "head_dim 128, 10 queries per kv head, paged block 16, any q_len, varlen",
-  "bf16 query (any row pitch), int8 (an f16 scale of K and of V per token and head) kv cache, bf16 out, f32 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cWinH128G10I8), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_window_h128_gqa10_i8,
-  r4d_rad_attn_window_h128_gqa10_scratch,
-  nullptr, nullptr, nullptr },
 R4D_WIN_PAIR(256, 1) R4D_WIN_PAIR(256, 2) R4D_WIN_PAIR(256, 4) R4D_WIN_PAIR(256, 8)
 R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512, 8)
 R4D_WIN_PAIR(512, 16)
@@ -11540,6 +11525,17 @@ R4D_ROT_QK_ROWS(i6r, I6r, "6")
   nullptr, nullptr, r4d_rad_dflash_conv, nullptr, nullptr, nullptr,
   r4d_shape_dflash_conv },
 
+{ "dflash_conv_t4_g16_bf16", "dflash_conv", "dflash",
+  "DFlash2 grouped dynamic depthwise conv: coefficient add, four taps and the block-position mask "
+  "in one pass",
+  "taps 4, group_size 16, hidden_size divisible by group_size*8, block_size a power of two; delta "
+  "is a slice of the [T, 2, taps, NG] projection so its row pitch is 2*taps*NG; out must not alias x",
+  "bf16 x / delta / base / out, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDflashConvT4), NOTUNE,
+  nullptr, nullptr, r4d_rad_dflash_conv, nullptr, nullptr, nullptr,
+  r4d_shape_dflash_conv },
+
 { "dflash_markov_greedy_bf16", "dflash_markov_greedy", "dflash",
   "Full-vocabulary DSpark Markov bias and serial greedy argmax; dependent positions each follow "
   "a complete scan of the draft-head vocabulary",
@@ -12816,6 +12812,7 @@ extern "C" int rad_kernel_chain(int i) {
         "gemm_iq8r_nt_m16", "had_quant_act_iq8r", "rmsnorm_had_quant_iq8r",
         "gated_had_quant_iq8r", "gate_had_quant_iq8r",
         "gemm_bf16_nt_m16", "gemm_bf16_nt_m64", "dflash_conv_t2_g16_bf16",
+        "dflash_conv_t4_g16_bf16",
         /* ...and the same GEMM over a bf16x12 weight at decode heights (its prefill row,
          * gemm_bf16x12_nt_tiled, stays plain) */
         "gemm_bf16x12_nt_m16", "gemm_bf16x12_nt_m64",
@@ -12906,8 +12903,7 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_window_h128_gqa1_bf16kv", "attn_window_h128_gqa1_i8kv",
         "attn_qrow_h128_gqa1_bf16kv", "attn_qrow_h128_gqa1_i8kv",
         "attn_window_h128_gqa10_bf16kv", "attn_window_h128_gqa10_i8kv",
-        "attn_qrow_h128_gqa10_bf16kv", "attn_qrow_h128_gqa10_i8kv",
-        "lerp_sigmoid_bf16",
+        "lerp_sigmoid_bf16", "swiglu_clamped_bf16",
         /* the routed experts' rows summed back to token order, where that is one launch. The gated
          * delta net's convolution and recurrent update as two ops (the plain-bf16 plugins) have
          * no chained form: tried, Qwen3.5-0.8B's step gained 1.5% and Qwen3.8-27B's as bf16

@@ -266,8 +266,27 @@ bool ttc_classify_prompt_is_math(std::string_view user_prompt) {
     return false;
 }
 
+bool ttc_has_route_expansion(const std::vector<int>& route_n) {
+    for (int n : route_n)
+        if (n > 1) return true;
+    return false;
+}
+
+int ttc_route_target_n(const std::vector<int>& route_n, int32_t route_id) {
+    if (route_id < 0 || (size_t) route_id >= route_n.size()) return 1;
+    return std::clamp(route_n[(size_t) route_id], 1, 16);
+}
+
+std::string ttc_route_label(const std::vector<std::string>& route_names, int32_t route_id) {
+    if (route_id == -1) return "abstain";
+    if (route_id < 0) return "none";
+    if ((size_t) route_id < route_names.size() && !route_names[(size_t) route_id].empty())
+        return route_names[(size_t) route_id];
+    return "route_" + std::to_string(route_id);
+}
+
 TtcResolved ttc_resolve(const TtcConfig& server_cfg, int64_t max_ttc_seqs,
-                        const TtcRequestOptions& req_opt, const std::string& reasoning_effort,
+                        const TtcRequestOptions& req_opt,
                         bool tools_present, bool multi_prompt_or_n, bool is_chat_oai,
                         std::string_view user_prompt, const SchedMetrics& sm,
                         int64_t server_in_flight) {
@@ -277,27 +296,35 @@ TtcResolved ttc_resolve(const TtcConfig& server_cfg, int64_t max_ttc_seqs,
     if (tools_present)    { out.bypass_reason = "tools";    return out; }
     if (multi_prompt_or_n){ out.bypass_reason = "multi_n";  return out; }
 
-    /* Resolve mode: explicit request > server default; if request sets n > 1 with server mode Off,
-     * default cleanly to Auto so X-TTC-N: 3 works without requiring X-TTC-Mode too. */
+    const bool has_route_n = ttc_has_route_expansion(server_cfg.route_n);
+
+    /* Resolve mode: explicit request > server default; if request sets n > 1 or route_n is active
+     * with server mode Off, default cleanly to Auto. */
     TtcMode mode = req_opt.mode.has_value() ? *req_opt.mode : server_cfg.mode;
     if (!req_opt.mode.has_value() && mode == TtcMode::Off &&
-        req_opt.n.has_value() && *req_opt.n > 1) {
+        ((req_opt.n.has_value() && *req_opt.n > 1) || (!req_opt.n.has_value() && has_route_n))) {
         mode = TtcMode::Auto;
     }
     if (mode == TtcMode::Off) { out.bypass_reason = "off"; return out; }
 
-    /* Resolve requested N: explicit request > ttc-effort-n[effort] > server ttc-max-n. */
-    int want_n = server_cfg.max_n;
-    if (!reasoning_effort.empty() && !server_cfg.effort_n.empty()) {
-        const std::string lo = to_lower(reasoning_effort);
-        const auto it = server_cfg.effort_n.find(lo);
-        if (it != server_cfg.effort_n.end()) want_n = it->second;
-    }
-    if (req_opt.n.has_value()) want_n = *req_opt.n;
-    if (want_n <= 1) { out.bypass_reason = "n<=1"; return out; }
-
     out.elastic      = req_opt.elastic.has_value() ? *req_opt.elastic : server_cfg.elastic;
     out.early_cancel = req_opt.early_cancel.has_value() ? *req_opt.early_cancel : server_cfg.early_cancel;
+
+    /* Route-coupled zero-waste TTC: when no explicit per-request N is given and `ttc_route_n`
+     * defines per-route branch counts, run Branch 0 prefill first and spawn siblings ONLY if the
+     * latched CAST route requests N > 1. */
+    if (!req_opt.n.has_value() && has_route_n) {
+        out.route_coupled = true;
+        out.effective_n   = 1;
+        out.mode = (mode == TtcMode::Auto)
+                       ? (ttc_classify_prompt_is_math(user_prompt) ? TtcMode::Math : TtcMode::General)
+                       : mode;
+        return out;
+    }
+
+    /* Static / explicit N path: explicit request > server ttc-max-n. */
+    const int want_n = req_opt.n.has_value() ? *req_opt.n : server_cfg.max_n;
+    if (want_n <= 1) { out.bypass_reason = "n<=1"; return out; }
 
     TtcElasticInput ein;
     ein.requested_n      = want_n;

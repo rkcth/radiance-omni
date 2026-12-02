@@ -1,0 +1,181 @@
+{
+  "mode": "cast",
+  "scale": 1.0,
+  "layer_range": [
+    20,
+    58
+  ],
+  "arch": "qwen35",
+  "base_model": "StillDeadcode/qwen3.8-27b-iq8r-dflash",
+  "description": "9-Route Per-Token CAST v2 All-BiPO Universal Auto-Router for Qwen3.8-27B (L20 router, L20..58 zero-skip, 7 BiPO experts + coding-fast, max_bipo_ref_cos=3.58e-09) + CAST v3+ Rank-32 OOD abstention (tau=0.5991)",
+  "cast": {
+    "router_layer": 20,
+    "n_routes": 9,
+    "n_experts": 8,
+    "think_after": 24,
+    "think_ramp_start": 384,
+    "think_ramp_end": 2048,
+    "prefill_out_boost": 1.0,
+    "reroute_on_think_close": false,
+    "per_token_route": true,
+    "min_margin": 0.1,
+    "soft_margin": 0.25,
+    "top2_min_score": 0.25,
+    "route_names": [
+      "code_tech",
+      "math_general",
+      "prose_creative",
+      "critical_review",
+      "code_review",
+      "structured_extraction",
+      "professional_writing",
+      "source_grounded",
+      "neutral_strict"
+    ],
+    "expert_names": [
+      "coding-fast_s1.0",
+      "brevity-bipo_s1.0",
+      "prose-spare-bipo_s1.0",
+      "critic-bipo_s1.0",
+      "codereview-bipo_s1.0",
+      "struct-extract-bipo_s1.0",
+      "professional-writing-bipo_s1.0",
+      "source-grounded-bipo_s1.0"
+    ],
+    "router_bias": [
+      -0.801332414150238,
+      -0.7906979322433472,
+      -0.7355759143829346,
+      -0.7294932007789612,
+      -0.8015897274017334,
+      -0.8151129484176636,
+      -0.7462066411972046,
+      -0.7859818935394287,
+      -0.7940094470977783
+    ],
+    "route_map": [
+      [
+        -1,
+        0,
+        0
+      ],
+      [
+        -1,
+        1,
+        1
+      ],
+      [
+        -1,
+        -1,
+        2
+      ],
+      [
+        -1,
+        1,
+        3
+      ],
+      [
+        -1,
+        4,
+        4
+      ],
+      [
+        -1,
+        1,
+        5
+      ],
+      [
+        -1,
+        1,
+        6
+      ],
+      [
+        -1,
+        7,
+        7
+      ],
+      [
+        -1,
+        -1,
+        -1
+      ]
+    ],
+    "ood_max_dist": 0.5991
+  },
+  "eval": {
+    "cv_all_pct": 98.7,
+    "cv_prefill_pct": 99.8,
+    "cv_decode_pct": 98.1,
+    "traps_acc_pct": 97.2,
+    "unseen_180_pct": 95.0,
+    "alpha": 0.1
+  },
+  "cast_v3_ood_calibration": {
+    "rank": 32,
+    "ood_max_dist": 0.5991,
+    "tau_source": "max(oof,eval)_p99.5+0.015",
+    "orth_err": 1.1285677281591688e-08,
+    "energy_captured_pct": 95.9,
+    "formula_max_diff": 4.972749659271081e-08,
+    "train_insample": {
+      "n": 630,
+      "mean": 0.19141298662550105,
+      "p50": 0.18580545826054715,
+      "p90": 0.2794050766503947,
+      "p95": 0.31211036578335494,
+      "p99": 0.3855670713010397,
+      "p995": 0.3975194105212127,
+      "max": 0.43715081537308065,
+      "abstain_pct": 0.0,
+      "recall_pct": 100.0
+    },
+    "train_oof_cv": {
+      "n": 630,
+      "mean": 0.20658285890278424,
+      "p50": 0.19836029862919913,
+      "p90": 0.3088754665130688,
+      "p95": 0.3524495535893849,
+      "p99": 0.4567130710287804,
+      "p995": 0.4604782346157459,
+      "max": 0.536972494598745,
+      "abstain_pct": 0.0,
+      "recall_pct": 100.0
+    },
+    "eval_unseen": {
+      "n": 180,
+      "mean": 0.2862460996506391,
+      "p50": 0.2587571694790934,
+      "p90": 0.4424633282971864,
+      "p95": 0.4964247068096271,
+      "p99": 0.5740218697679853,
+      "p995": 0.5841436569560174,
+      "max": 0.5849715167485205,
+      "abstain_pct": 0.0,
+      "recall_pct": 100.0
+    },
+    "traps": {
+      "n": 36,
+      "mean": 0.34083111720971854,
+      "p50": 0.32915255326844883,
+      "p90": 0.4466667522236822,
+      "p95": 0.47146862014857793,
+      "p99": 0.5652695939017295,
+      "p995": 0.5818499353043295,
+      "max": 0.5984302767069288,
+      "abstain_pct": 0.0,
+      "recall_pct": 100.0
+    },
+    "synthetic_isotropic_ood": {
+      "n": 500,
+      "mean": 0.9968722099018669,
+      "p50": 0.99691437581507,
+      "p90": 0.9978348958631775,
+      "p95": 0.9980385841302635,
+      "p99": 0.9983111424413332,
+      "p995": 0.9983253032363328,
+      "max": 0.9987496853580953,
+      "abstain_pct": 100.0,
+      "recall_pct": 0.0
+    }
+  }
+}

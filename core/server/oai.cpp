@@ -2464,7 +2464,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
 
     RAD_TRY(parse_thinking(b, lim, &opt, err));
     /* Propagate effective reasoning_effort onto OaiRequest so Engine::stage_think_exit_rows
-     * (`think_exit_by_effort`) and native TTC (`ttc-effort-n`) see the exact resolved level. */
+     * (`think_exit_by_effort`) sees the exact resolved level. */
     if (auto it = opt.template_kwargs.find("reasoning_effort"); it != opt.template_kwargs.end()) {
         const json v = json::parse(it->second, nullptr, false);
         if (v.is_string()) out->reasoning_effort = v.get<std::string>();

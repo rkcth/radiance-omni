@@ -501,8 +501,10 @@ private:
     bool  pump(std::vector<Generation>& gens, const OaiRequest& r);
     bool  all_done(const std::vector<Generation>& gens) const;
 
-    HttpResponse blocking_completion(const HttpRequest& req, OaiRequest& r);
-    HttpResponse streaming_completion(const HttpRequest& req, OaiRequest& r);
+    HttpResponse blocking_completion(const HttpRequest& req, OaiRequest& r,
+                                     std::vector<Generation>* pre_submitted = nullptr);
+    HttpResponse streaming_completion(const HttpRequest& req, OaiRequest& r,
+                                      std::vector<Generation>* pre_submitted = nullptr);
 
     /* Native C++ KV-shared parallel Test-Time Compute (server.cpp). */
     struct TtcRunState;
@@ -516,10 +518,14 @@ private:
                          const std::vector<TtcJudgeCandidate>& candidates,
                          OaiRequest* judge_req, std::vector<Generation>* judge_gens,
                          ApiError* err);
+    HttpResponse ttc_route_coupled_completion(const HttpRequest& req, OaiRequest& r,
+                                              TtcResolved tr, int64_t eff_max_ttc_seqs);
     HttpResponse ttc_blocking_completion(const HttpRequest& req, OaiRequest& r,
-                                         const TtcResolved& tr);
+                                         const TtcResolved& tr,
+                                         std::vector<Generation>* pre_submitted = nullptr);
     HttpResponse ttc_streaming_completion(const HttpRequest& req, OaiRequest& r,
-                                          const TtcResolved& tr);
+                                          const TtcResolved& tr,
+                                          std::vector<Generation>* pre_submitted = nullptr);
 
     /* `quiet` says the request's line at the debug level: one of the many small passes a
      * realtime session makes, which its own lines account for. */

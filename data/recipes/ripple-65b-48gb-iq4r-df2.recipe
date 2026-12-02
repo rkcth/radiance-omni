@@ -1,0 +1,37 @@
+# ripple-65b-48gb-iq4r-df2.recipe -- 48 GB VRAM tier for Ricursive AI Ripple-65B-Preview (IQR-V4) +
+# Ripple-65B-Preview-DFlash2 (5-layer 4B speculative drafter, block_size=16 -> 15 draft tokens).
+#
+#   rad-convert <Ripple-65B-Preview> \
+#       --draft-model <Ripple-65B-Preview-DFlash2> \
+#       --recipe data/recipes/ripple-65b-48gb-iq4r-df2.recipe \
+#       -o ripple-65b-48gb-iq4r-df2.rad
+#
+# Target VRAM tier: 48 GB (leaving ~14.9 GiB for long-context bf16/i8 KV cache + split drafter
+# KV windows 4096 / 16384).
+# Valid (VRAM + System RAM) configurations:
+#   - 48 GB VRAM + 64 GB System RAM (full VRAM resident, TP=1)
+#   - 2x 24 GB VRAM (48 GB total) + 64 GB System RAM (TP=2)
+#   - 2x 32 GB VRAM (64 GB total, e.g. 2x R9700) + 64 GB System RAM (TP=2, 761K i8 KV context)
+#   - 64 GB+ Unified Memory (e.g. Strix Halo 64/128 GB; once libhalo kernels are ported)
+# Estimated weights: ~33.1 GiB total (~16.6 GiB/card at --tp 2).
+# Q/gate use tcq_rows=256 and K/V use tcq_rows=128 so TP=1, 2, 4, 8 all shard cleanly.
+# Note: Without calibration Hessians (`calib=`), `gptq` rules run RTN (and `tcq_order=1` is a no-op).
+
+blk.*.attn_q.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.attn_gate.weight    gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.attn_k.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.attn_v.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.attn_output.weight  gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.ffn_gate_up.weight  gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.ffn_down.weight     gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+
+output.weight             rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+dflash.draft_head.weight  rtn  codes=u2 zero=u8 group=128 scale=f16 rule=search
+
+dflash.fc.weight                 gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+dflash.blk.*.attn_q.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+dflash.blk.*.attn_k.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+dflash.blk.*.attn_v.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+dflash.blk.*.attn_output.weight  gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+dflash.blk.*.ffn_gate_up.weight  gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1
+dflash.blk.*.ffn_down.weight     gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1

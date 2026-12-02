@@ -1256,6 +1256,7 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.cast_gate_tbl           = std::move(cv.cast_gate_tbl);
             table.cast_think_exit         = cv.cast_think_exit;
             table.cast_think_exit_by_effort = cv.cast_think_exit_by_effort;
+            table.cast_ttc_route_n        = std::move(cv.cast_ttc_route_n);
             table.n_dirs            = cv.n_dirs;
             table.path              = file;
         } else {
@@ -1721,6 +1722,8 @@ int Engine::declare() {
             cfg.reroute_on_think_close = cvec_.cast_reroute_on_think_close;
             cfg.per_token_route = cvec_.cast_per_token_route;
             cfg.post_tool_token = cvec_.cast_post_tool_token;
+            cfg.report_route_to_sink =
+                !cfg_.ttc.route_n.empty() || cvec_.has_cast_ttc_route_n();
             cfg.sanitize();
             cast_cfg_ = cfg;
             if (cvec_.has_think_exit()) {

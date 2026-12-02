@@ -100,8 +100,8 @@ static const Flag g_flags[] = {
                                         "scheduler concurrency and KV headroom" },
     { "--ttc-early-cancel",   "BOOL",   "true (default) | false -- immediately cancel running sibling\n"
                                         "branches once a strict math majority forms" },
-    { "--ttc-effort-n",       "MAP",    "EFFORT=N[,EFFORT=N...]: per-reasoning_effort branch count\n"
-                                        "(low, medium, high, xhigh -> 1..16)" },
+    { "--ttc-route-n",        "LIST",   "N0,N1,...: per-CAST-route branch counts (1..16 per route;\n"
+                                        "overrides .control-vector.json cast.ttc_route_n)" },
     { "--max-model-len",      "N",      "context bound; 0 takes the model's training context" },
     { "--rope-scaling",       "SPEC",   "yarn:FACTOR[:ORIG]: static YaRN over the container's own rotary\n"
                                         "keys, no reconvert (docs/YARN.md); none: off" },
@@ -832,32 +832,29 @@ int config_parse(int argc, char** argv, Config* c) {
             if (S("--ttc-elastic")) c->ttc.elastic = on;
             else                    c->ttc.early_cancel = on;
         }
-        else if (S("--ttc-effort-n"))          {
+        else if (S("--ttc-route-n"))           {
             if (!(v = need(i))) return RAD_E_INVAL;
+            c->ttc.route_n.clear();
             const std::string all = v;
             size_t at = 0;
             while (at <= all.size()) {
                 const size_t end = std::min(all.find(',', at), all.size());
-                const std::string pair = all.substr(at, end - at);
-                if (!pair.empty()) {
-                    const size_t eq = pair.find('=');
-                    if (eq == std::string::npos || eq == 0 || eq + 1 == pair.size()) {
-                        RAD_ERR("--ttc-effort-n takes EFFORT=N pairs separated by commas, not '%s'",
-                                pair.c_str());
-                        return RAD_E_INVAL;
-                    }
-                    std::string ek = pair.substr(0, eq);
-                    for (char& ch : ek) ch = (char)std::tolower((unsigned char)ch);
-                    if (ek != "low" && ek != "medium" && ek != "high" && ek != "xhigh") {
-                        RAD_ERR("--ttc-effort-n key '%s' must be low, medium, high or xhigh", ek.c_str());
-                        return RAD_E_INVAL;
-                    }
+                const std::string item = all.substr(at, end - at);
+                if (!item.empty()) {
                     int64_t nv = 1;
-                    if (!parse_int("--ttc-effort-n", pair.substr(eq + 1).c_str(), 1, 16, &nv))
+                    if (!parse_int("--ttc-route-n", item.c_str(), 1, 16, &nv))
                         return RAD_E_INVAL;
-                    c->ttc.effort_n[ek] = (int)nv;
+                    if (c->ttc.route_n.size() >= 16) {
+                        RAD_ERR("--ttc-route-n accepts at most 16 route entries");
+                        return RAD_E_INVAL;
+                    }
+                    c->ttc.route_n.push_back((int)nv);
                 }
                 at = end + 1;
+            }
+            if (c->ttc.route_n.empty()) {
+                RAD_ERR("--ttc-route-n requires at least one integer in [1, 16]");
+                return RAD_E_INVAL;
             }
         }
         else if (S("--max-model-len"))         { if (!num(0, INT64_MAX, &c->max_ctx)) return RAD_E_INVAL; }
@@ -1950,12 +1947,12 @@ const ShowRow kShow[] = {
     { "--ttc-max-n",          [](const Config& c) { return num(c.ttc.max_n); } },
     { "--ttc-elastic",        [](const Config& c) { return onoff(c.ttc.elastic); } },
     { "--ttc-early-cancel",   [](const Config& c) { return onoff(c.ttc.early_cancel); } },
-    { "--ttc-effort-n",       [](const Config& c) {
-          if (c.ttc.effort_n.empty()) return std::string("(none)");
+    { "--ttc-route-n",        [](const Config& c) {
+          if (c.ttc.route_n.empty()) return std::string("(from control vector / none)");
           std::string s;
-          for (const auto& kv : c.ttc.effort_n) {
-              if (!s.empty()) s += ", ";
-              s += kv.first + "=" + std::to_string(kv.second);
+          for (int n : c.ttc.route_n) {
+              if (!s.empty()) s += ",";
+              s += std::to_string(n);
           }
           return s; } },
     { "--max-model-len",      [](const Config& c) {

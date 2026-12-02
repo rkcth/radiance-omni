@@ -6537,13 +6537,14 @@ static void gdn_gated_norm_sliced_gate(const Plugin& pl) {
  * group index (which delta belongs to which channel), the block-position mask, and whether base is
  * indexed by channel or by group. */
 static void dflash_conv_numeric(const Plugin& pl, int64_t nt, int64_t H, int64_t group,
-                                int64_t taps, int64_t bsz) {
-    if (!sel("dflash_conv_t2_g16_bf16")) return;
+                                int64_t taps, int64_t bsz,
+                                const char* row = "dflash_conv_t2_g16_bf16") {
+    if (!sel(row)) return;
     const int64_t NG = H / group;
     char nm[128];
-    std::snprintf(nm, sizeof nm, "dflash_conv_t2_g16_bf16 numeric T=%lld H=%lld block=%lld",
-                  (long long)nt, (long long)H, (long long)bsz);
-    const RadKernelInfo* r = find(pl, "dflash_conv_t2_g16_bf16");
+    std::snprintf(nm, sizeof nm, "%s numeric T=%lld H=%lld block=%lld",
+                  row, (long long)nt, (long long)H, (long long)bsz);
+    const RadKernelInfo* r = find(pl, row);
     if (!r) { ok(nm, false, "row absent"); return; }
 
     const int64_t dpitch = 2 * taps * NG;
@@ -11875,6 +11876,46 @@ void mul_weight_f32_case(const Plugin& pl) {
                 want[(size_t)(m * n + i)] = bfr(x[(size_t)(m * n + i)] * w[(size_t)(wn == 1 ? 0 : i)]);
         const int64_t bad = differ(down_bf16(dy, want.size()), want);
         ok((nm + " exact").c_str(), bad == 0, fmt("%lld elements differ", (long long)bad));
+    }
+}
+
+/* lerp_sigmoid_bf16: F32 and BF16 scalar weights, plain (M=128) and decode-sized (M=1, 16),
+ * against PyTorch's exact two-branch lerp(a, b, bf16(sigmoid(w[0]))). */
+void lerp_sigmoid_cases(const Plugin& pl) {
+    const RadKernelInfo* r = find(pl, "lerp_sigmoid_bf16");
+    if (!r) { ok("lerp_sigmoid_bf16", false, "row absent"); return; }
+    const int64_t n = 5120;
+    for (const bool wf32 : { true, false }) {
+        for (const int64_t M : { (int64_t)1, (int64_t)16, (int64_t)128 }) {
+            for (const float lam : { 0.0f, 20.0f, -20.0f, 2.140625f }) {
+                std::vector<float> a = randv((size_t)(M * n), 2.5f);
+                std::vector<float> b = randv((size_t)(M * n), 2.5f);
+                std::vector<float> w = { lam };
+                void* da = up_bf16(a);
+                void* db = up_bf16(b);
+                void* dw = wf32 ? up_f32(w) : up_bf16(w);
+                void* dy = dalloc((size_t)(M * n) * 2);
+                const int rc = launch(
+                    r,
+                    { T(da, RAD_BF16, { M, n }), T(db, RAD_BF16, { M, n }),
+                      T(dw, wf32 ? RAD_F32 : RAD_BF16, { 1 }), T(dy, RAD_BF16, { M, n }) },
+                    { PI("M", M), PI("n", n), PS("dtype", "bf16") });
+                const std::string nm = fmt("lerp_sigmoid_bf16 %s M=%lld lam=%.2f",
+                                           wf32 ? "f32w" : "bf16w", (long long)M, (double)lam);
+                if (rc != RAD_OK) { ok(nm.c_str(), false, "rc " + std::to_string(rc)); continue; }
+                const float lam_eff = wf32 ? lam : bfr(lam);
+                const float s = bfr(1.0f / (1.0f + std::exp(-lam_eff)));
+                std::vector<float> want(a.size());
+                for (size_t i = 0; i < a.size(); ++i) {
+                    const float ai = bfr(a[i]), bi = bfr(b[i]);
+                    const float y = (s < 0.5f) ? (ai + s * (bi - ai))
+                                               : (bi - (bi - ai) * (1.0f - s));
+                    want[i] = bfr(y);
+                }
+                const int64_t bad = differ(down_bf16(dy, want.size()), want);
+                ok(nm.c_str(), bad == 0, fmt("%lld elements differ", (long long)bad));
+            }
+        }
     }
 }
 
@@ -37526,6 +37567,22 @@ static void device_phase(const Plugin& pl) {
     attn_numeric_case(pl, "attn_decode_h128_gqa2_i8",   128, 2,  1, "i8", 0, 256);
     attn_numeric_case(pl, "attn_decode_h128_gqa2_bf16kv",  128, 2,  1, "bf16",     0, 256);
     attn_numeric_case(pl, "attn_decode_h128_gqa2_bf16kv",  128, 2, 24, "bf16",     0, 256);
+    /* Ripple-65B (ricursive): head_dim 128, gqa 10 (80 query / 8 kv), 4:1 sliding w=1024 / full,
+     * both bf16 and i8 KV caches across decode, verify (q_len=16), and WMMA prefill past 1024. */
+    attn_numeric_case(pl, "attn_window_h128_gqa10_bf16kv",   128, 10,  1, "bf16",    0,  256);
+    attn_numeric_case(pl, "attn_window_h128_gqa10_bf16kv",   128, 10,  1, "bf16", 1024, 2048);
+    attn_numeric_case(pl, "attn_window_h128_gqa10_bf16kv",   128, 10, 16, "bf16", 1024, 2048);
+    attn_numeric_case(pl, "attn_window_h128_gqa10_bf16kv",   128, 10, 16, "bf16",    0, 4096);
+    attn_numeric_case(pl, "attn_window_h128_gqa10_i8kv",     128, 10,  1, "i8",      0,  256);
+    attn_numeric_case(pl, "attn_window_h128_gqa10_i8kv",     128, 10,  1, "i8",   1024, 2048);
+    attn_numeric_case(pl, "attn_window_h128_gqa10_i8kv",     128, 10, 16, "i8",   1024, 2048);
+    attn_numeric_case(pl, "attn_window_h128_gqa10_i8kv",     128, 10, 16, "i8",      0, 4096);
+    attn_numeric_case(pl, "attn_prefill_h128_gqa10w_bf16kv", 128, 10, 32, "bf16",    0,  256);
+    attn_numeric_case(pl, "attn_prefill_h128_gqa10w_bf16kv", 128, 10, 64, "bf16", 1024, 2048);
+    attn_numeric_case(pl, "attn_prefill_h128_gqa10w_bf16kv", 128, 10, 96, "bf16", 1024, 4096);
+    attn_numeric_case(pl, "attn_prefill_h128_gqa10w_i8",     128, 10, 32, "i8",      0,  256);
+    attn_numeric_case(pl, "attn_prefill_h128_gqa10w_i8",     128, 10, 64, "i8",   1024, 2048);
+    attn_numeric_case(pl, "attn_prefill_h128_gqa10w_i8",     128, 10, 96, "i8",   1024, 4096);
     /* Nemotron-H's 32 query heads over 2 at one rank. */
     attn_numeric_case(pl, "attn_prefill_h128_gqa16_i8", 128, 16, 32, "i8", 0, 256);
     attn_case(pl, "attn_prefill_h128_gqa16_bf16kv", 128, 16, 32, "bf16",     1);
@@ -38710,6 +38767,11 @@ static void device_phase(const Plugin& pl) {
         dflash_conv_numeric(pl, 64, 256, 16, 2, 16);
         dflash_conv_numeric(pl, 32, 5120, 16, 2, 8);
     }
+    if (sel("dflash_conv_t4_g16_bf16")) {
+        dflash_conv_numeric(pl, 64, 256, 16, 4, 16, "dflash_conv_t4_g16_bf16");
+        dflash_conv_numeric(pl, 64, 5120, 16, 4, 16, "dflash_conv_t4_g16_bf16");
+        dflash_conv_numeric(pl, 16, 5120, 16, 4, 4, "dflash_conv_t4_g16_bf16");
+    }
 
     /* --- dflash select, numerically: the chaining is what is tested.
      *
@@ -39689,6 +39751,7 @@ static void device_phase(const Plugin& pl) {
     if (sel("sub_i32")) au::sub_i32_cases(pl);
     if (sel("gelu_bf16")) au::gelu_case(pl);
     if (sel("mul_weight_bf16")) au::mul_weight_f32_case(pl);
+    if (sel("lerp_sigmoid_bf16")) au::lerp_sigmoid_cases(pl);
     if (sel("qk_norm_rope_bf16")) au::qk_norm_rope_f32_gain_case(pl);
     if (sel("attn_dense_h64_bf16")) {
         au::attn_causal_case(pl, "attn_dense_h64_bf16", 64, 16, 72, { 0, 89 });

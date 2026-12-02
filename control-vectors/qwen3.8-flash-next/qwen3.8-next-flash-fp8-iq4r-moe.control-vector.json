@@ -1,0 +1,242 @@
+{
+  "mode": "cast",
+  "scale": 1.0,
+  "layer_range": [
+    14,
+    44
+  ],
+  "arch": "qwen4exp",
+  "hc_streams": 4,
+  "base_model": "qwen3.8-next-flash-fp8-iq4r-moe.rad",
+  "description": "9-Route Sequence-Latched CAST v2 Universal Auto-Router for Qwen3.8-Flash-Next (L20 prefill router, 100.0% CV, 97.2% traps, 95.6% unseen180, 7 refusal-orth experts L14..44, prose=prose-spare-derep_s0.0261) + CAST v3+ Rank-32 OOD abstention (tau=0.7652) + CAST v3+ Commit-Only Leaky-PID Loop/Retry Breaker (K=2, post_tool_token=248067)",
+  "cast": {
+    "router_layer": 20,
+    "n_routes": 9,
+    "n_experts": 7,
+    "think_after": 24,
+    "think_ramp_start": 384,
+    "think_ramp_end": 2048,
+    "prefill_out_boost": 1.0,
+    "reroute_on_think_close": false,
+    "per_token_route": false,
+    "min_margin": 0.15,
+    "soft_margin": 0.45,
+    "top2_min_score": 0.0,
+    "route_names": [
+      "code_tech",
+      "math_general",
+      "prose_creative",
+      "critical_review",
+      "code_review",
+      "structured_extraction",
+      "professional_writing",
+      "source_grounded",
+      "neutral_strict"
+    ],
+    "expert_names": [
+      "brevity-caa_s0.039",
+      "prose-spare-derep_s0.0261",
+      "critic-v2_s0.1315",
+      "codereview-bipo-hc4_s1.0",
+      "struct-extract-bipo-hc4_s0.6",
+      "professional-writing_s0.03",
+      "source-grounded_s0.0491"
+    ],
+    "router_bias": [
+      -0.8029534816741943,
+      -0.7832093834877014,
+      -0.7502047419548035,
+      -0.7666786313056946,
+      -0.8007091879844666,
+      -0.7689582109451294,
+      -0.7816780805587769,
+      -0.7869660258293152,
+      -0.7586421966552734
+    ],
+    "route_map": [
+      [
+        -1,
+        0,
+        -1
+      ],
+      [
+        -1,
+        0,
+        -1
+      ],
+      [
+        -1,
+        -1,
+        1
+      ],
+      [
+        -1,
+        0,
+        2
+      ],
+      [
+        -1,
+        3,
+        3
+      ],
+      [
+        -1,
+        0,
+        4
+      ],
+      [
+        -1,
+        0,
+        5
+      ],
+      [
+        -1,
+        6,
+        6
+      ],
+      [
+        -1,
+        -1,
+        -1
+      ]
+    ],
+    "ood_max_dist": 0.7652,
+    "post_tool_token": 248067,
+    "token_gates": [
+      {
+        "name": "think_loop_breaker",
+        "kp": 0.6,
+        "ki": 0.45,
+        "kd": 0.2,
+        "gamma": 0.92,
+        "i_max": 7.0,
+        "u_max": 0.0,
+        "threshold": 1.1718,
+        "bias": -0.187784,
+        "phase_mask": 12,
+        "expert_idx": 0,
+        "inject_mode": "additive"
+      },
+      {
+        "name": "post_tool_retry_breaker",
+        "kp": 0.9,
+        "ki": 0.675,
+        "kd": 0.3,
+        "gamma": 0.92,
+        "i_max": 7.0,
+        "u_max": 2.0,
+        "threshold": 1.0218,
+        "bias": -0.187784,
+        "phase_mask": 140,
+        "expert_idx": 0,
+        "inject_mode": "additive"
+      }
+    ],
+    "prefill_suffix_k": 32,
+    "think_exit": {
+      "enabled": true,
+      "think_close_token": -1,
+      "min_think_tokens": 2048,
+      "pid_gate_index": -1,
+      "max_think_tokens": 0,
+      "reserve_output_tokens": 2560,
+      "ramp_tokens": 512,
+      "bias_start": 2.0,
+      "bias_max": 15.0
+    }
+  },
+  "eval": {
+    "router_layer": 20,
+    "alpha": 0.05,
+    "cv_prefill_pct": 100.0,
+    "traps_acc_pct": 97.2,
+    "unseen_180_pct": 95.6
+  },
+  "cast_v3_ood_calibration": {
+    "rank": 32,
+    "ood_max_dist": 0.7652,
+    "tau_source": "max(oof,eval)_p99.5+0.015",
+    "orth_err": 4.10837031061817e-09,
+    "energy_captured_pct": 89.6,
+    "formula_max_diff": 9.401279005283314e-09,
+    "train_insample": {
+      "n": 630,
+      "mean": 0.30831639803534844,
+      "p50": 0.2984690399870324,
+      "p90": 0.43658075806252244,
+      "p95": 0.46170515993482164,
+      "p99": 0.5222487047768972,
+      "p995": 0.5261089179592694,
+      "max": 0.5384050941793612,
+      "abstain_pct": 0.0,
+      "recall_pct": 100.0
+    },
+    "train_oof_cv": {
+      "n": 630,
+      "mean": 0.3320263317294305,
+      "p50": 0.3178431522774672,
+      "p90": 0.47065608712639095,
+      "p95": 0.5090494205238985,
+      "p99": 0.5692402419478192,
+      "p995": 0.6192953349648065,
+      "max": 0.6725810154896482,
+      "abstain_pct": 0.0,
+      "recall_pct": 100.0
+    },
+    "eval_unseen": {
+      "n": 180,
+      "mean": 0.440555764083046,
+      "p50": 0.42083804734559593,
+      "p90": 0.6577050597540994,
+      "p95": 0.7126368243636231,
+      "p99": 0.7400044583564381,
+      "p995": 0.7501506460223916,
+      "max": 0.7522727010567742,
+      "abstain_pct": 0.0,
+      "recall_pct": 100.0
+    },
+    "traps": {
+      "n": 36,
+      "mean": 0.520019755680686,
+      "p50": 0.5219494615167768,
+      "p90": 0.6082809869757129,
+      "p95": 0.6592394433005047,
+      "p99": 0.7290712663812379,
+      "p995": 0.7356829279050292,
+      "max": 0.7422945894288202,
+      "abstain_pct": 0.0,
+      "recall_pct": 100.0
+    },
+    "synthetic_isotropic_ood": {
+      "n": 500,
+      "mean": 0.9935887949408843,
+      "p50": 0.9937803304662419,
+      "p90": 0.9955549166976615,
+      "p95": 0.9960691932708081,
+      "p99": 0.9966841531545855,
+      "p995": 0.9970172746266182,
+      "max": 0.9974034074945037,
+      "abstain_pct": 100.0,
+      "recall_pct": 0.0
+    }
+  },
+  "cast_v3_pid_calibration": {
+    "synthetic_self_test": false,
+    "n_samples": 374,
+    "n_pos": 187,
+    "n_neg": 187,
+    "router_layer": 20,
+    "l2": 0.1,
+    "target_fpr": 0.01,
+    "post_tool_token": 248067,
+    "post_tool_boost": 1.5,
+    "cv_auroc": 0.984,
+    "threshold": 1.1718,
+    "oof_tpr_at_thr": 0.7273,
+    "oof_fpr_at_thr": 0.0107,
+    "neg_p50": -1.5427,
+    "neg_p99": 1.1218,
+    "pos_p50": 1.627,
+    "pos_p10": 0.4171
+  }
+}

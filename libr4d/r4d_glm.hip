@@ -558,14 +558,24 @@ int router_scatter_body(const RadArgs* a, RadStream stream) {
 #undef R4D_RSS
 #undef R4D_RSS_I
 }
-__global__ void swiglu_clamped_kernel(const uint16_t* gu, uint16_t* y, long gp, long yp, int n,
-                                      float limit) {
+__device__ __forceinline__ void swiglu_clamped_body(const uint16_t* gu, uint16_t* y, long gp,
+                                                    long yp, int n, float limit) {
     const long r = blockIdx.x;
     const int i = blockIdx.y * 256 + threadIdx.x;
     if (i >= n) return;
     const float g = fminf(bf16_to_f32(gu[r * gp + i]), limit);
     const float u = fminf(fmaxf(bf16_to_f32(gu[r * gp + n + i]), -limit), limit);
     y[r * yp + i] = f32_to_bf16((g / (1.0f + expf(-g))) * u);
+}
+__global__ void swiglu_clamped_kernel(const uint16_t* gu, uint16_t* y, long gp, long yp, int n,
+                                      float limit) {
+    swiglu_clamped_body(gu, y, gp, yp, n, limit);
+}
+__global__ void r4dchain_swiglu_clamped(const uint16_t* gu, uint16_t* y, long gp, long yp, int n,
+                                        float limit) {
+    r4d_chain_wait();
+    swiglu_clamped_body(gu, y, gp, yp, n, limit);
+    r4d_chain_done();
 }
 // swiglu_step: the SiLU first, its value clipped above (Ling-3.0; vLLM's SwigluStepAndMul).
 __global__ void swiglu_step_kernel(const uint16_t* gu, uint16_t* y, long gp, long yp, int n,
@@ -593,6 +603,11 @@ int clamped_body(const RadArgs* a, RadStream stream, bool step = false) {
         return R4D_EMIT(stream, swiglu_step_kernel, dim3(y.shape[0], (n + 255) / 256), dim3(256), 0,
                         (const uint16_t*)gu.data, (uint16_t*)y.data, gu.stride[0], y.stride[0],
                         (int)n, limit);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && y.shape[0] <= 64;
+    if (chain)
+        return R4D_EMIT(stream, r4dchain_swiglu_clamped, dim3(y.shape[0], (n + 255) / 256),
+                        dim3(256), 0, (const uint16_t*)gu.data, (uint16_t*)y.data, gu.stride[0],
+                        y.stride[0], (int)n, limit);
     return R4D_EMIT(stream, swiglu_clamped_kernel, dim3(y.shape[0], (n + 255) / 256), dim3(256), 0,
                     (const uint16_t*)gu.data, (uint16_t*)y.data, gu.stride[0], y.stride[0], (int)n,
                     limit);

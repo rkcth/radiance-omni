@@ -2192,4 +2192,81 @@ TEST(cast_think_exit_by_effort_inheritance_fallback_validation_and_salt) {
     CHECK_EQ(load(w, D, L, "cast-eff-badval.gguf", kJsonBadNested, 1).rc, (int) RAD_E_INVAL);
 }
 
+TEST(cast_ttc_route_n_parsing_validation_and_salt_invariance) {
+    constexpr int64_t D = 8, L = 4, R = 3, E = 2;
+    GgufWriter w;
+    w.strs.push_back({ "general.architecture", "controlvector" });
+    w.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    w.tensors.push_back({ "router.mu", std::vector<float>((size_t) D, 0.0f), 0 });
+    w.tensors.push_back({ "router.w",  std::vector<float>((size_t) (R * D), 0.25f), R });
+    for (int l = 1; l < L; ++l)
+        w.tensors.push_back({ "direction." + std::to_string(l),
+                              std::vector<float>((size_t) (E * D), 0.1f), E });
+
+    const char* kBaseJson = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "route_names": ["general_qa", "deep_reasoning", "code"],
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1], [0, 1, 0]]
+        }
+    })";
+    const char* kRouteNJson = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "route_names": ["general_qa", "deep_reasoning", "code"],
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1], [0, 1, 0]],
+            "ttc_route_n": [1, 3, 2]
+        }
+    })";
+    const char* kBadLen = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1], [0, 1, 0]],
+            "ttc_route_n": [1, 3]
+        }
+    })";
+    const char* kBadRange0 = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1], [0, 1, 0]],
+            "ttc_route_n": [0, 3, 1]
+        }
+    })";
+    const char* kBadRange17 = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1], [0, 1, 0]],
+            "ttc_route_n": [1, 17, 1]
+        }
+    })";
+
+    const Loaded b = load(w, D, L, "cast-trn-base.gguf", kBaseJson, 1);
+    const Loaded r = load(w, D, L, "cast-trn-ok.gguf", kRouteNJson, 1);
+    REQUIRE_OK(b.rc);
+    REQUIRE_OK(r.rc);
+    CHECK(!b.cv.has_cast_ttc_route_n());
+    CHECK(r.cv.has_cast_ttc_route_n());
+    REQUIRE_EQ(r.cv.cast_ttc_route_n.size(), 3u);
+    CHECK_EQ(r.cv.cast_ttc_route_n[0], 1);
+    CHECK_EQ(r.cv.cast_ttc_route_n[1], 3);
+    CHECK_EQ(r.cv.cast_ttc_route_n[2], 2);
+    /* Server-side TTC branch count metadata MUST NOT invalidate KV prefix-cache salt. */
+    CHECK_EQ(b.cv.cast_salt, r.cv.cast_salt);
+
+    /* Wrong length and out-of-range values are rejected cleanly. */
+    CHECK_EQ(load(w, D, L, "cast-trn-badlen.gguf", kBadLen, 1).rc, (int) RAD_E_INVAL);
+    CHECK_EQ(load(w, D, L, "cast-trn-bad0.gguf", kBadRange0, 1).rc, (int) RAD_E_INVAL);
+    CHECK_EQ(load(w, D, L, "cast-trn-bad17.gguf", kBadRange17, 1).rc, (int) RAD_E_INVAL);
+}
+
 RAD_TEST_MAIN()

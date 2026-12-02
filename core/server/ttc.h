@@ -36,11 +36,14 @@ struct TtcElasticInput {
 
 /* Resolved execution plan for a single request. */
 struct TtcResolved {
-    int         effective_n  = 1;
-    TtcMode     mode         = TtcMode::Off; /* Math or General when effective_n > 1 */
-    bool        elastic      = true;
-    bool        early_cancel = true;
-    bool        active() const { return effective_n > 1 && mode != TtcMode::Off; }
+    int         effective_n   = 1;
+    TtcMode     mode          = TtcMode::Off; /* Math or General when active */
+    bool        elastic       = true;
+    bool        early_cancel  = true;
+    bool        route_coupled = false; /* inspect CAST prefill route on Branch 0 before spawning siblings */
+    int32_t     route_id      = -2;    /* -2=none, -1=abstain/OOD, >=0=primary CAST route index */
+    std::string route_name;
+    bool        active() const { return (effective_n > 1 || route_coupled) && mode != TtcMode::Off; }
     std::string bypass_reason;
 };
 
@@ -83,9 +86,15 @@ int ttc_compute_elastic_n(const TtcElasticInput& in);
 /* Deterministic prompt classifier for `mode == Auto` (returns true for math/proof/calculation). */
 bool ttc_classify_prompt_is_math(std::string_view user_prompt);
 
-/* Resolve full TTC execution plan for a chat request. */
+/* Helpers for router-coupled `ttc_route_n` dispatch. */
+bool        ttc_has_route_expansion(const std::vector<int>& route_n);
+int         ttc_route_target_n(const std::vector<int>& route_n, int32_t route_id);
+std::string ttc_route_label(const std::vector<std::string>& route_names, int32_t route_id);
+
+/* Resolve full TTC execution plan for a chat request (route-coupled via `ttc_route_n`, explicit
+ * per-request `ttc.n`, or static `ttc-max-n`; independent of thinking level / reasoning_effort). */
 TtcResolved ttc_resolve(const TtcConfig& server_cfg, int64_t max_ttc_seqs,
-                        const TtcRequestOptions& req_opt, const std::string& reasoning_effort,
+                        const TtcRequestOptions& req_opt,
                         bool tools_present, bool multi_prompt_or_n, bool is_chat_oai,
                         std::string_view user_prompt, const SchedMetrics& sm,
                         int64_t server_in_flight);

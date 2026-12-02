@@ -289,6 +289,7 @@ struct ControlVector {
     std::vector<float>               cast_gate_tbl;               /* [80 + (per_gate_mu ? 2*stride : 1+stride) * gw] f32 */
     CastThinkExitConfig              cast_think_exit;             /* Stage-2 zero-KV </think> sampler exit (default off) */
     std::map<std::string, CastThinkExitConfig> cast_think_exit_by_effort; /* optional low/medium/high/xhigh overrides */
+    std::vector<int>                 cast_ttc_route_n;            /* optional per-route TTC branch counts [n_routes], each 1..16 */
 
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
     bool has_condition() const {
@@ -300,6 +301,7 @@ struct ControlVector {
         return has_cast() && (cast_ood_rank > 0 || cast_ood_whiten_mode > 0);
     }
     bool has_cast_gates() const { return has_cast() && !cast_gates.empty() && !cast_gate_tbl.empty(); }
+    bool has_cast_ttc_route_n() const { return has_cast() && !cast_ttc_route_n.empty(); }
     bool has_think_exit() const {
         if (!has_cast()) return false;
         if (cast_think_exit.enabled) return true;

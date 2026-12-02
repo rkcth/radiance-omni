@@ -6221,6 +6221,55 @@ TEST(op_act_mul) {
     CHECK(run("act_mul", bad) < 0);
 }
 
+/* lerp_sigmoid: PyTorch two-branch lerp(a, b, bf16(sigmoid(w[0]))), with F32 and BF16 weights. */
+TEST(op_lerp_sigmoid) {
+    auto bfr = [](float f) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    auto ref_lerp = [&](float a, float b, float lam, bool bf16) {
+        float s = 1.0f / (1.0f + std::exp(-lam));
+        if (bf16) s = bfr(s);
+        float out = (s < 0.5f) ? (a + s * (b - a)) : (b - (b - a) * (1.0f - s));
+        return bf16 ? bfr(out) : out;
+    };
+    for (const float lam : { 0.0f, 20.0f, -20.0f, 2.140625f, -1.25f }) {
+        /* BF16 activations with F32 scalar weight (arch/ricursive's production form) and BF16 weight */
+        for (const bool wf32 : { true, false }) {
+            T ta(RAD_BF16, {2, 4}), tb(RAD_BF16, {2, 4}), ty(RAD_BF16, {2, 4});
+            ta.f({ -3.5f, 0.25f, 12.0f, -0.125f,  1.0f, -1.0f, 4.5f, 0.0f });
+            tb.f({  2.0f, 1.75f, -4.0f,  0.875f, -2.5f,  3.0f, 4.5f, 6.25f });
+            T tw(wf32 ? RAD_F32 : RAD_BF16, {1});
+            tw.f({ lam });
+            A args;
+            args.t(ta).t(tb).t(tw).t(ty).i("M", 2).i("n", 4).s("dtype", "bf16");
+            CHECK_OK(run("lerp_sigmoid", args));
+            const float lam_eff = wf32 ? lam : bfr(lam);
+            for (int64_t i = 0; i < 8; ++i) {
+                const float want = ref_lerp(ta.at(i), tb.at(i), lam_eff, true);
+                CHECK_NEAR(ty.at(i), want, 1e-6);
+            }
+        }
+        /* F32 activations + F32 scalar weight */
+        T ta(RAD_F32, {1, 4}), tb(RAD_F32, {1, 4}), tw(RAD_F32, {1}), ty(RAD_F32, {1, 4});
+        ta.f({ -1.5f, 0.5f, 2.0f, -4.0f });
+        tb.f({  3.5f, -0.5f, 2.0f, 1.0f });
+        tw.f({ lam });
+        A args;
+        args.t(ta).t(tb).t(tw).t(ty).i("M", 1).i("n", 4).s("dtype", "f32");
+        CHECK_OK(run("lerp_sigmoid", args));
+        for (int64_t i = 0; i < 4; ++i)
+            CHECK_NEAR(ty.at(i), ref_lerp(ta.at(i), tb.at(i), lam, false), 1e-5);
+    }
+    /* Non-scalar weight must be rejected. */
+    T ta(RAD_BF16, {1, 4}), tb(RAD_BF16, {1, 4}), tw_bad(RAD_F32, {2}), ty(RAD_BF16, {1, 4});
+    A bad; bad.t(ta).t(tb).t(tw_bad).t(ty).i("M", 1).i("n", 4).s("dtype", "bf16");
+    CHECK(run("lerp_sigmoid", bad) < 0);
+}
+
 /* act_mul's relu over one tensor in both operands: relu(x)^2, zero below. */
 TEST(op_act_mul_relu_of_one_tensor_squares_it) {
     T x(RAD_F32, {1, 4}); x.f({ 3, -2, 0.5f, 0 });

@@ -1096,14 +1096,19 @@ void Server::record(const OaiRequest& r, const std::vector<Generation>& gens, Fi
 
 /* ------------------------------------------------------------------ non-streaming */
 
-HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) {
+HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r,
+                                         std::vector<Generation>* pre_submitted) {
     r.t_received_ns = req.t_received_ns;
     std::vector<Generation> gens;
-    ApiError err;
-    if (submit_all(r, &gens, &err) < 0) {
-        retire(gens);
-        release(r.n_choices());
-        return error_response(err, req.peer, r.shape);
+    if (pre_submitted) {
+        gens = std::move(*pre_submitted);
+    } else {
+        ApiError err;
+        if (submit_all(r, &gens, &err) < 0) {
+            retire(gens);
+            release(r.n_choices());
+            return error_response(err, req.peer, r.shape);
+        }
     }
 
     for (;;) {
@@ -1344,17 +1349,22 @@ static std::string progress_chunk(const OaiRequest& r, int index, const Sink& s)
     return sse_event(o.dump());
 }
 
-HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r) {
+HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r,
+                                          std::vector<Generation>* pre_submitted) {
     r.t_received_ns = req.t_received_ns;
     auto st = std::make_shared<StreamState>();
     st->r = r;
     st->peer_closed = req.closed;
 
-    ApiError err;
-    if (submit_all(st->r, &st->gens, &err) < 0) {
-        retire(st->gens);
-        release(r.n_choices());
-        return error_response(err, req.peer, r.shape);
+    if (pre_submitted) {
+        st->gens = std::move(*pre_submitted);
+    } else {
+        ApiError err;
+        if (submit_all(st->r, &st->gens, &err) < 0) {
+            retire(st->gens);
+            release(r.n_choices());
+            return error_response(err, req.peer, r.shape);
+        }
     }
     if (st->r.endpoint == Endpoint::Chat)
         for (auto& g : st->gens)
@@ -1820,8 +1830,119 @@ int Server::ttc_start_judge(const OaiRequest& r, TtcMode mode,
     return submit_all(*judge_req, judge_gens, err);
 }
 
+HttpResponse Server::ttc_route_coupled_completion(const HttpRequest& req, OaiRequest& r,
+                                                  TtcResolved tr, int64_t eff_max_ttc_seqs) {
+    r.t_received_ns = req.t_received_ns;
+
+    /* 1. Submit Branch 0 alone (zero extra branches if the CAST prefill router picks N == 1). */
+    OaiRequest br0 = r;
+    br0.n = 1;
+    br0.stream = false;
+    br0.ttc.internal = true;
+
+    std::vector<Generation> gens;
+    ApiError err;
+    if (submit_all(br0, &gens, &err) < 0) {
+        retire(gens);
+        release(1);
+        return error_response(err, req.peer, r.shape);
+    }
+
+    /* 2. Wait for the prefill-last step to publish the CAST route decision on Branch 0's sink
+     *    (0 extra forward passes: Branch 0 prefills once and populates the shared prompt KV cache). */
+    for (;;) {
+        const auto& s0 = *gens[0].sink;
+        if (s0.cast_route() != -2 || s0.n_produced() > 0 || s0.done()) break;
+        if (auto no = abandoned(req, gens, 1, r.shape, &r)) return *no;
+        gens[0].sink->wait();
+    }
+
+    const int32_t route_id = gens[0].sink->cast_route();
+    const int route_want = ttc_route_target_n(opt_.ttc.route_n, route_id);
+    const std::string route_lbl = ttc_route_label(opt_.ttc.route_names, route_id);
+
+    int eff_n = 1;
+    std::string n1_strategy = (route_id == -1) ? "route_abstain" : "route_n1";
+    if (route_want > 1) {
+        const SchedMetrics sm = deps_.sched ? deps_.sched->metrics() : SchedMetrics{};
+        TtcElasticInput ein;
+        ein.requested_n      = route_want;
+        ein.elastic          = tr.elastic;
+        ein.max_ttc_seqs     = eff_max_ttc_seqs;
+        ein.active_seqs      = std::max<int64_t>(
+            sm.running + sm.waiting,
+            std::max<int64_t>(0, in_flight_.load(std::memory_order_relaxed) - 1));
+        ein.kv_tokens_used   = sm.kv_tokens_used;
+        ein.kv_tokens_cached = sm.kv_tokens_cached;
+        ein.kv_tokens_total  = sm.kv_tokens_total;
+        eff_n = ttc_compute_elastic_n(ein);
+        if (eff_n <= 1) {
+            n1_strategy = "route_elastic_clamped";
+        } else {
+            /* Admit the remaining eff_n - 1 sibling slots; if full, keep Branch 0 cleanly at N=1. */
+            if (auto no = admit(eff_n - 1, req.peer, r.shape, "ttc.n")) {
+                (void) no;
+                eff_n = 1;
+                n1_strategy = "route_elastic_clamped";
+            }
+        }
+    }
+
+    /* 3a. Normal / abstained / clamped route (N == 1): Branch 0 finishes/streams directly with
+     *     zero extra branches and full single-stream speed & TTFT! */
+    if (eff_n <= 1) {
+        HttpResponse res = r.stream ? streaming_completion(req, r, &gens)
+                                    : blocking_completion(req, r, &gens);
+        if (res.status == 200) {
+            res.set_header("X-TTC-Effective-N", "1");
+            res.set_header("X-TTC-Strategy", n1_strategy);
+            res.set_header("X-TTC-Route", route_lbl);
+            res.set_header("X-TTC-Cancelled", "0");
+            res.set_header("X-TTC-Winner", "0");
+            res.set_header("X-TTC-Judge-Calls", "0");
+        }
+        return res;
+    }
+
+    /* 3b. Hard route (eff_n > 1): immediately spawn the remaining eff_n - 1 KV-shared sibling
+     *     branches reusing Branch 0's freshly prefilled prompt KV prefix. */
+    OaiRequest br_sib = r;
+    br_sib.n = eff_n - 1;
+    br_sib.stream = false;
+    br_sib.ttc.internal = true;
+
+    std::vector<Generation> sibs;
+    if (submit_all(br_sib, &sibs, &err) < 0) {
+        retire(sibs);
+        release(eff_n - 1);
+        /* Fall back gracefully to Branch 0 instead of dropping an already-prefilled request. */
+        HttpResponse res = r.stream ? streaming_completion(req, r, &gens)
+                                    : blocking_completion(req, r, &gens);
+        if (res.status == 200) {
+            res.set_header("X-TTC-Effective-N", "1");
+            res.set_header("X-TTC-Strategy", "route_sibling_fallback");
+            res.set_header("X-TTC-Route", route_lbl);
+            res.set_header("X-TTC-Cancelled", "0");
+            res.set_header("X-TTC-Winner", "0");
+            res.set_header("X-TTC-Judge-Calls", "0");
+        }
+        return res;
+    }
+
+    for (auto& sg : sibs) {
+        sg.index = (int) gens.size();
+        gens.push_back(std::move(sg));
+    }
+    tr.effective_n = eff_n;
+    tr.route_id    = route_id;
+    tr.route_name  = route_lbl;
+    return r.stream ? ttc_streaming_completion(req, r, tr, &gens)
+                    : ttc_blocking_completion(req, r, tr, &gens);
+}
+
 HttpResponse Server::ttc_blocking_completion(const HttpRequest& req, OaiRequest& r,
-                                             const TtcResolved& tr) {
+                                             const TtcResolved& tr,
+                                             std::vector<Generation>* pre_submitted) {
     r.t_received_ns = req.t_received_ns;
 
     OaiRequest br = r;
@@ -1830,11 +1951,15 @@ HttpResponse Server::ttc_blocking_completion(const HttpRequest& req, OaiRequest&
     br.ttc.internal = true;
 
     std::vector<Generation> gens;
-    ApiError err;
-    if (submit_all(br, &gens, &err) < 0) {
-        retire(gens);
-        release(tr.effective_n);
-        return error_response(err, req.peer, r.shape);
+    if (pre_submitted) {
+        gens = std::move(*pre_submitted);
+    } else {
+        ApiError err;
+        if (submit_all(br, &gens, &err) < 0) {
+            retire(gens);
+            release(tr.effective_n);
+            return error_response(err, req.peer, r.shape);
+        }
     }
 
     std::vector<TtcBranchSnapshot> snaps((size_t) tr.effective_n);
@@ -1997,6 +2122,7 @@ HttpResponse Server::ttc_blocking_completion(const HttpRequest& req, OaiRequest&
     HttpResponse res = HttpResponse::json_body(200, std::move(body));
     res.set_header("X-TTC-Effective-N", std::to_string(tr.effective_n));
     res.set_header("X-TTC-Strategy", strategy);
+    if (!tr.route_name.empty()) res.set_header("X-TTC-Route", tr.route_name);
     res.set_header("X-TTC-Cancelled", std::to_string(cancelled_branches));
     res.set_header("X-TTC-Winner", std::to_string(winner_idx));
     res.set_header("X-TTC-Judge-Calls", std::to_string(judge_calls));
@@ -2004,7 +2130,8 @@ HttpResponse Server::ttc_blocking_completion(const HttpRequest& req, OaiRequest&
 }
 
 HttpResponse Server::ttc_streaming_completion(const HttpRequest& req, OaiRequest& r,
-                                              const TtcResolved& tr) {
+                                              const TtcResolved& tr,
+                                              std::vector<Generation>* pre_submitted) {
     r.t_received_ns = req.t_received_ns;
 
     auto st = std::make_shared<TtcRunState>();
@@ -2019,11 +2146,15 @@ HttpResponse Server::ttc_streaming_completion(const HttpRequest& req, OaiRequest
     for (int i = 0; i < tr.effective_n; ++i) st->snaps[(size_t) i].index = i;
     st->snap_built.assign((size_t) tr.effective_n, false);
 
-    ApiError err;
-    if (submit_all(st->br, &st->gens, &err) < 0) {
-        retire(st->gens);
-        release(tr.effective_n);
-        return error_response(err, req.peer, r.shape);
+    if (pre_submitted) {
+        st->gens = std::move(*pre_submitted);
+    } else {
+        ApiError err;
+        if (submit_all(st->br, &st->gens, &err) < 0) {
+            retire(st->gens);
+            release(tr.effective_n);
+            return error_response(err, req.peer, r.shape);
+        }
     }
 
     HttpResponse res;
@@ -2035,6 +2166,7 @@ HttpResponse Server::ttc_streaming_completion(const HttpRequest& req, OaiRequest
     res.set_header("X-TTC-Effective-N", std::to_string(tr.effective_n));
     res.set_header("X-TTC-Strategy",
                    tr.mode == TtcMode::Math ? "math_streaming" : "general_streaming");
+    if (!tr.route_name.empty()) res.set_header("X-TTC-Route", tr.route_name);
 
     Server* self = this;
 
@@ -2047,6 +2179,7 @@ HttpResponse Server::ttc_streaming_completion(const HttpRequest& req, OaiRequest
 
         out += ": ttc-meta effective_n=" + std::to_string(st->tr.effective_n) +
                " strategy=" + st->strategy +
+               (st->tr.route_name.empty() ? std::string() : (" route=" + st->tr.route_name)) +
                " winner=" + std::to_string(st->winner_idx) +
                " cancelled=" + std::to_string(st->cancelled_branches) +
                " judge_calls=" + std::to_string(st->judge_calls) + "\n\n";
@@ -2434,20 +2567,25 @@ HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
         r.ttc.n.has_value() || r.ttc.mode.has_value() ||
         r.ttc.elastic.has_value() || r.ttc.early_cancel.has_value() ||
         opt_.ttc.mode != TtcMode::Off || opt_.ttc.max_n > 1 ||
-        !opt_.ttc.effort_n.empty();
+        ttc_has_route_expansion(opt_.ttc.route_n);
 
+    const int64_t eff_max_ttc_seqs =
+        opt_.max_ttc_seqs > 0 ? opt_.max_ttc_seqs : opt_.max_seqs;
     TtcResolved tr;
     if (!r.ttc.internal && ttc_mentioned) {
-        const int64_t eff_max_ttc_seqs =
-            opt_.max_ttc_seqs > 0 ? opt_.max_ttc_seqs : opt_.max_seqs;
         const SchedMetrics sm = deps_.sched ? deps_.sched->metrics() : SchedMetrics{};
-        tr = ttc_resolve(opt_.ttc, eff_max_ttc_seqs, r.ttc, r.reasoning_effort,
+        tr = ttc_resolve(opt_.ttc, eff_max_ttc_seqs, r.ttc,
                          r.tools_present, r.prompts.size() > 1 || r.n > 1,
                          r.endpoint == Endpoint::Chat && r.shape != ApiShape::LlamaNative,
                          r.ttc_user_prompt, sm, in_flight_.load(std::memory_order_relaxed));
     }
 
     if (tr.active()) {
+        if (tr.route_coupled) {
+            if (auto no = admit(1, req.peer, r.shape, "n")) return *no;
+            log_admitted(r);
+            return ttc_route_coupled_completion(req, r, tr, eff_max_ttc_seqs);
+        }
         if (auto no = admit(tr.effective_n, req.peer, r.shape, "ttc.n")) return *no;
         log_admitted(r);
         return r.stream ? ttc_streaming_completion(req, r, tr)

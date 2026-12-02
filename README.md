@@ -1,64 +1,139 @@
-# radiance
+# Radiance Omni
 
-An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
+**Radiance Omni** is a multi-vendor community fork of [`StillDeadcode/radiance`](https://codeberg.org/StillDeadcode/radiance) written in C++20, HIP, and CUDA. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video, and 3D generation behind one process and one port — across **AMD RDNA4 / RDNA3 / Strix Halo**, **NVIDIA Blackwell (`sm_120`)**, and **x86-64 CPU**.
 
-Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic (`/v1/messages`), vLLM (`/v1/rerank`, `/metrics`, `/tokenize`) and llama-server (`/completion`, `/infill`, `/props`). Architectures, kernel libraries and quantisers are `.so` plugins using a stable C ABI ([`docs/PLUGIN.md`](docs/PLUGIN.md)).
-
-**Hardware support:**
-- **AMD RDNA4** (`gfx1200`, `gfx1201`, `gfx12-generic`): `libr4d`, plus `plugin/exl3i` (EXL3-V3 trellis linears) and `plugin/glm`.
-- **AMD RDNA3 / 3.5** (`gfx11xx`, `gfx11-generic`, Strix Halo `gfx1151`): `libhalo` (WMMA) and `libr3d`.
-- **CPU (x86-64)**: `libavx` (AVX-512 / AVX2+FMA / AVX / scalar) serves every model without a GPU.
-
-Support development on [Patreon](https://patreon.com/StillDeadCode).
+Its HTTP and WebSocket API serves OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic-compatible (`/v1/messages`), reranking/metrics (`/v1/rerank`, `/metrics`, `/tokenize`), and legacy completion (`/completion`, `/infill`, `/props`) endpoints. Architectures, kernel libraries, and quantisers are `.so` plugins using a stable C ABI (ABI 46, [`docs/PLUGIN.md`](docs/PLUGIN.md)).
 
 ---
 
-## Quick Start (Docker)
+## What Makes Radiance Omni Special
 
-The host needs Docker and an `amdgpu` kernel driver supporting ROCm 10.1 (no host ROCm install required). Enable **Above 4G Decoding** and **Resizable BAR** in firmware for full performance.
+1. **Multi-Vendor GPU Support (AMD + Native NVIDIA Blackwell `sm_120` + CPU)**
+   - **AMD RDNA4** (`gfx1200`, `gfx1201`, `gfx12-generic`): `libr4d`, plus `plugin/exl3i` (EXL3-V3 trellis linears) and `plugin/glm`.
+   - **AMD RDNA3 / 3.5** (`gfx11xx`, `gfx11-generic`, Strix Halo `gfx1151`): `libhalo` (WMMA) and `libr3d`.
+   - **NVIDIA Blackwell (`sm_120` / `sm_120-virtual`)**: Native CUDA device backend (`core/device/cuda_device.cpp`) and Phase-1 `libbw` kernel plugin (`cuBLASLt`, paged FlashAttention-style kernels, full HATS/CAST v3+ steering ops, Ripple `lerp_sigmoid`) compiled with `CMAKE_CUDA_ARCHITECTURES="120;120-virtual"` and dynamic `cudaMemGetInfo` budgeting — verified **40/40 PASS** on live **NVIDIA RTX PRO 6000 (96 GB, GB202)** and engineered with zero >16 GB assumptions for consumer **NVIDIA RTX 5070 Ti (16 GB GDDR7, GB203)**.
+   - **CPU (x86-64)**: `libavx` (AVX-512 / AVX2+FMA / AVX / scalar) and `libref` serve models without a GPU.
 
-The [`stilldeadcode/radiance`](https://hub.docker.com/r/stilldeadcode/radiance) image bundles kernels for `gfx1201`, `gfx12-generic`, `gfx11-generic` and `gfx1151`:
+2. **HATS / CAST v3+ GPU-Native Control Vectors (Bundled in [`control-vectors/`](control-vectors/))**
+   - Full GPU-native steering (`RAD_STEER_CLAMPED_NORM_COS`, `hc=1` and `hc=4` full-stream routers, Rank-32 OOD abstention with whitening modes 0/1/2, commit-only Leaky-PID and soft-ramp `token_gates`, conditional `auto-refusal`, per-request `X-Control-Vector` header).
+   - 100% binary-compatible with Code-000 CAST v3 GGUF dual-layout control vectors.
+   - Clean production control-vector bundles included directly in [`control-vectors/`](control-vectors/) and published at [`rkcth/Radiance-Control-Vectors`](https://huggingface.co/rkcth/Radiance-Control-Vectors).
 
-```sh
-docker pull stilldeadcode/radiance
-git clone https://codeberg.org/StillDeadcode/radiance.git
-cp -r radiance/deploy/compose ~/radiance-compose && cd ~/radiance-compose
-cp .env.example .env                 # set RADIANCE_MODELS, RADIANCE_API_KEY, device GIDs
-docker compose -f tp2.yaml up -d     # tp1.yaml for 1 card, tp2.yaml for 2, tp4.yaml for 4
-```
+3. **Stage-2 Zero-KV `</think>` / `<channel|>` Exit (`think_exit_by_effort`)**
+   - Opt-in sampler logit-bias reasoning budget enforcement with zero extra KV memory and per-effort profiles (`low` / `medium` / `high`).
+   - **Sealed Vault Verified Benchmarks:**
+     - **Qwen3.8-Flash-Next:** AIME **`65% -> 90%`**, BigCodeBench-Hard **`10.1% -> 29.7%`**.
+     - **Qwen3.8-27B:** AIME **`61.7% -> 78.3%`** (`80.0%` with TTC), BigCodeBench-Hard **`16.9% -> 30.4%`** at **`-54.3%` output tokens**.
 
-Each compose file serves multiple models behind one port, loading and swapping them on demand ([`docs/MULTIMODEL.md`](docs/MULTIMODEL.md)). Edit the matching `tp*.radiance.yaml` to keep only the models you have. See [`docs/DOCKER.md`](docs/DOCKER.md) for standalone `docker run` and custom `docker/build.sh` targets.
+4. **Router-Coupled Native C++ KV-Shared Parallel TTC (`ttc_route_n`)**
+   - Native in-process test-time compute (`core/server/ttc.{h,cpp}`) with shared prompt KV cache, CAST router-coupled branching (`ttc_route_n`), Elastic `N`, Early Sibling Cancellation, and `--max-ttc-seqs` slot sizing.
 
-Send a request or open the web dashboard at `http://localhost:8000/`:
+5. **Ricursive AI Ripple-65B (`arch/ricursive`) + Hybrid DFlash2 Speculative Decoding**
+   - Full PeriNorm dense decoder with 4:1 SWA+RoPE / Full+NoPE attention, value residual (`lerp_sigmoid`), gated attention, clamped SwiGLU, split `kv_draft` (`4096` / `16384`), and `taps=4` DFlash2 (`140–174 tok/s`, `761K` `i8` KV context on `2× R9700`).
 
-```sh
-curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"minicpm5-2b-iq8r","messages":[{"role":"user","content":"hi"}],"max_tokens":50}'
-```
+6. **RDNA4 `r4dchain` Hang Guard**
+   - Fixes the HDP-vs-`write_index` race, enforces slot reuse margin, and uses relaxed polling on all-reduce barriers for rock-solid long-running RDNA4 chained execution.
+
+---
+
+## Models & Control Vectors (`rkcth` Collection)
+
+Browse the full **Radiance Omni** model & control-vector collection on Hugging Face: **[https://huggingface.co/rkcth](https://huggingface.co/rkcth)**
+
+| Category | Model / Bundle | Hugging Face Repository |
+|---|---|---|
+| **Control Vectors** | Qwen3.8-Flash-Next & Qwen3.8-27B CAST v3+ (also bundled in [`control-vectors/`](control-vectors/)) | [`rkcth/Radiance-Control-Vectors`](https://huggingface.co/rkcth/Radiance-Control-Vectors) |
+| **Text / MoE LLM** | Swift-1.5 Qwen3.8-Flash-Next (AutoRound) | [`rkcth/Swift-1.5-Qwen3.8-Flash-Next-AutoRound-Radiance`](https://huggingface.co/rkcth/Swift-1.5-Qwen3.8-Flash-Next-AutoRound-Radiance) |
+| **Multimodal MoE** | Huihui Gemma-4 26B-A4B-it Abliterated (INT8) | [`rkcth/Huihui-Gemma-4-26B-A4B-it-Abliterated-Radiance-INT8`](https://huggingface.co/rkcth/Huihui-Gemma-4-26B-A4B-it-Abliterated-Radiance-INT8) |
+| **Multimodal Dense** | Huihui Gemma-4 31B-it Abliterated (W4A8) | [`rkcth/Huihui-Gemma-4-31B-it-Abliterated-Radiance-W4A8`](https://huggingface.co/rkcth/Huihui-Gemma-4-31B-it-Abliterated-Radiance-W4A8) |
+| **Video (FL2VA)** | MiniMax-H3 FL2VA (W4A8) | [`rkcth/MiniMax-H3-FL2VA-Radiance-W4A8`](https://huggingface.co/rkcth/MiniMax-H3-FL2VA-Radiance-W4A8) |
+| **Video (Ref2VA)** | MiniMax-H3 Ref2VA (W4A8) | [`rkcth/MiniMax-H3-Ref2VA-Radiance-W4A8`](https://huggingface.co/rkcth/MiniMax-H3-Ref2VA-Radiance-W4A8) |
+| **Video (TI2V)** | Wan 2.2 TI2V-5B (BF16) | [`rkcth/Wan-2.2-TI2V-5B-Radiance-BF16`](https://huggingface.co/rkcth/Wan-2.2-TI2V-5B-Radiance-BF16) |
+| **Image Edit** | Krea 2 Raw Edit (IQ8R) | [`rkcth/Krea-2-Raw-Radiance-Edit-IQ8R`](https://huggingface.co/rkcth/Krea-2-Raw-Radiance-Edit-IQ8R) |
+| **Image Generation** | Qwen-Image 2.1 Uncensored (IQ8R) | [`rkcth/Radiance-IQ8R-from-Qwen-Image-2.1-Uncensored`](https://huggingface.co/rkcth/Radiance-IQ8R-from-Qwen-Image-2.1-Uncensored) |
+
+Full architecture support details (Qwen3.5/3.6/3.8, Gemma 3 & 4, Ricursive Ripple-65B, GLM-5.3, DeepSeek-V4.1, ERNIE-5.5, Nemotron, Inkling 2, Muse Glimmer, MiniCPM5, Spark X2.6, LFM2/3, embeddings, rerankers, ASR, TTS, image, video, and 3D) live in [`docs/ARCHITECTURES.md`](docs/ARCHITECTURES.md).
+
+---
+
+## Hardware Requirements (All Valid VRAM + System RAM Configurations)
+
+Every tier below leaves explicit headroom for KV cache, scratch arenas, and multi-turn context (`--kv-cache-dtype i8` or `bf16`). See [`data/recipes/VRAM_TIERS.md`](data/recipes/VRAM_TIERS.md) for full recipe details.
+
+| Model / Quant | Recipe / Package | Est. Weights | All Valid `(VRAM + System RAM)` Configurations |
+|---|---|---:|---|
+| **Qwen3.8-27B** (`IQ3R-S-V4`) | [`q38-27b-iq3r-s-v4.recipe`](data/recipes/q38-27b-iq3r-s-v4.recipe) | ~11.5 GiB | • **16 GB VRAM + 24 GB System RAM** (full VRAM, TP=1 — RTX 5070 Ti / RX 9070 XT)<br>• **24 GB+ Unified Memory** |
+| **Qwen3.8-27B** (`IQ4R-V4`) | [`q38-27b-iq4r-v4.recipe`](data/recipes/q38-27b-iq4r-v4.recipe) | ~14.5 GiB | • **24 GB VRAM + 32 GB System RAM** (full VRAM, TP=1)<br>• **32 GB VRAM + 32 GB System RAM** (full VRAM, extended KV)<br>• **32 GB+ Unified Memory** |
+| **Qwen3.8-27B** (`IQ6R-V4`) | [`q38-27b-iq6r-v4.recipe`](data/recipes/q38-27b-iq6r-v4.recipe) | ~21.0 GiB | • **32 GB VRAM + 32 GB System RAM** (full VRAM, TP=1 — R9700 / RTX 5090)<br>• **32 GB+ Unified Memory** |
+| **Qwen3.8-Flash-Next MoE** (`AutoRound` / `IQ4R`) | [`rkcth/Swift-1.5-Qwen3.8-Flash-Next-AutoRound-Radiance`](https://huggingface.co/rkcth/Swift-1.5-Qwen3.8-Flash-Next-AutoRound-Radiance) | ~42–48 GiB | • **16 GB VRAM + 64 GB System RAM** (`expert_tiered` host-RAM paging, TP=1)<br>• **24 GB VRAM + 64 GB System RAM** (`expert_tiered` hot cache, TP=1)<br>• **32 GB VRAM + 48 GB System RAM** (`expert_tiered`, TP=1)<br>• **64 GB VRAM (2× 32 GB) + 32 GB System RAM** (full VRAM, TP=2)<br>• **96 GB VRAM (RTX PRO 6000) + 32 GB System RAM** (full VRAM, TP=1)<br>• **64 GB+ Unified Memory** (Strix Halo) |
+| **Gemma-4 26B-A4B MoE** (`INT8`) | [`rkcth/Huihui-Gemma-4-26B-A4B-it-Abliterated-Radiance-INT8`](https://huggingface.co/rkcth/Huihui-Gemma-4-26B-A4B-it-Abliterated-Radiance-INT8) | ~26.0 GiB | • **16 GB VRAM + 48 GB System RAM** (`expert_tiered`, TP=1)<br>• **32 GB VRAM + 32 GB System RAM** (full VRAM, TP=1)<br>• **48 GB+ Unified Memory** |
+| **Gemma-4 31B Dense** (`W4A8`) | [`rkcth/Huihui-Gemma-4-31B-it-Abliterated-Radiance-W4A8`](https://huggingface.co/rkcth/Huihui-Gemma-4-31B-it-Abliterated-Radiance-W4A8) | ~20.0 GiB | • **24 GB VRAM + 32 GB System RAM** (full VRAM, TP=1, `i8` KV)<br>• **32 GB VRAM + 32 GB System RAM** (full VRAM, TP=1, long KV)<br>• **32 GB+ Unified Memory** |
+| **Ripple-65B** (`24 GB IQ2R`) | [`ripple-65b-24gb-iq2r.recipe`](data/recipes/ripple-65b-24gb-iq2r.recipe) | ~18.5 GiB | • **24 GB VRAM + 32 GB System RAM** (full VRAM, TP=1, `i8` KV)<br>• **2× 16 GB VRAM (32 GB) + 32 GB System RAM** (TP=2)<br>• **32 GB+ Unified Memory** *(16 GB single-card omitted for 65B dense)* |
+| **Ripple-65B** (`32 GB IQ3R`) | [`ripple-65b-32gb-iq3r.recipe`](data/recipes/ripple-65b-32gb-iq3r.recipe) | ~25.4 GiB | • **32 GB VRAM + 48 GB System RAM** (full VRAM, TP=1 — R9700 / RTX 5090)<br>• **2× 16 GB VRAM (32 GB) + 48 GB System RAM** (TP=2)<br>• **48 GB+ Unified Memory** |
+| **Ripple-65B + DFlash2** (`48 GB IQ4R-DF2`) | [`ripple-65b-48gb-iq4r-df2.recipe`](data/recipes/ripple-65b-48gb-iq4r-df2.recipe) | ~33.1 GiB | • **48 GB VRAM + 64 GB System RAM** (full VRAM, TP=1)<br>• **2× 24 GB VRAM (48 GB) + 64 GB System RAM** (TP=2)<br>• **2× 32 GB VRAM (64 GB) + 64 GB System RAM** (TP=2, `761K` `i8` KV)<br>• **64 GB+ Unified Memory** |
+| **Ripple-65B + DFlash2** (`64 GB IQ6R-DF2`) | [`ripple-65b-64gb-iq6r-df2.recipe`](data/recipes/ripple-65b-64gb-iq6r-df2.recipe) | ~49.5 GiB | • **2× 32 GB VRAM (64 GB) + 64 GB System RAM** (full VRAM, TP=2)<br>• **96 GB VRAM (RTX PRO 6000) + 64 GB System RAM** (full VRAM, TP=1)<br>• **96 GB+ Unified Memory** (Strix Halo 128 GB) |
+| **Video / Image** (MiniMax-H3, Wan 2.2, Krea 2, Qwen-Image 2.1) | `rkcth/*` containers above | ~10–26 GiB | • **16 GB VRAM + 32 GB System RAM** (Wan 2.2 5B BF16, Krea 2 / Qwen-Image 2.1 IQ8R)<br>• **24–32 GB VRAM + 48 GB System RAM** (MiniMax-H3 FL2VA / Ref2VA W4A8)<br>• **32–48 GB+ Unified Memory** |
 
 ---
 
 ## Build from Source
 
-Requires Linux, git, CMake 3.21+, Ninja, and C++20 (tested with the `clang` shipped in ROCm 10.1; ROCm 7.2 is also supported; set `ROCM_PATH` if not `/opt/rocm`).
+Requires Linux, git, CMake 3.21+, Ninja, and C++20 (`clang` / `clang++`).
+
+### AMD ROCm (RDNA4 / RDNA3 / Strix Halo) or CPU-Only
 
 ```sh
-git clone https://codeberg.org/StillDeadcode/radiance.git && cd radiance
-./build.sh                                                 # build for attached GPUs + fast tests
-./build.sh --no-hip                                        # host CPU backend only
-cmake -S . -B build -G Ninja -DRAD_GPU_TARGETS='gfx1201'   # cross-compile for specific targets
+./build.sh                                                 # build for attached AMD GPUs + fast tests
+./build.sh --no-hip                                        # host CPU backend only (libavx / libref)
+cmake -S . -B build -G Ninja -DRAD_GPU_TARGETS='gfx1201'   # cross-compile for specific AMD targets
 ```
 
-To install, set `-DCMAKE_INSTALL_PREFIX=/opt/radiance` at initial configure time and run `cmake --install build`. (The compiled-in plugin search path comes from that prefix; from a build tree, set `RADIANCE_HOME=$PWD/build/radiance_home`.)
+### NVIDIA Blackwell (`sm_120`: RTX PRO 6000 & RTX 5070 Ti)
+
+Requires CUDA Toolkit 12.8+ (`nvcc` + `libcublasLt`) and Clang for host C++20:
+
+```sh
+cmake -S . -B build-cuda -G Ninja \
+  -DCMAKE_C_COMPILER=clang \
+  -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_CUDA_HOST_COMPILER=g++ \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DRADIANCE_CUDA=ON \
+  -DRAD_WITH_HIP=OFF \
+  -DCMAKE_CUDA_ARCHITECTURES="120;120-virtual"
+
+cmake --build build-cuda --target radiance libbw libref libavx bw_selftest -j"$(nproc)"
+
+# Run live Blackwell parity selftest (all 29 Phase-1 ops vs libref):
+build-cuda/bin/bw_selftest --require-gpu \
+  build-cuda/radiance_home/kernels/libbw.so \
+  build-cuda/radiance_home/kernels/libref.so
+```
+
+Or build the Blackwell container directly using [`deploy/blackwell/Dockerfile.blackwell`](deploy/blackwell/Dockerfile.blackwell):
+
+```sh
+docker build -f deploy/blackwell/Dockerfile.blackwell -t radiance-omni-blackwell:sm120 .
+docker run --rm --gpus all radiance-omni-blackwell:sm120
+```
+
+---
+
+## Quick Start (`radiance.yaml`)
 
 Create a `radiance.yaml` (see [`docs/GUIDE.md`](docs/GUIDE.md) and [`docs/MULTIMODEL.md`](docs/MULTIMODEL.md) for all keys):
 
 ```yaml
 server:
   port: 8000
+
 models:
-  minicpm5-2b-iq8r:
-    model: StillDeadcode/minicpm5-2b-iq8r   # local .rad, HF checkpoint dir, or HF repo id
+  qwen38-flash-next:
+    model: rkcth/Swift-1.5-Qwen3.8-Flash-Next-AutoRound-Radiance
+    tp: 2
+    control-vector: control-vectors/qwen3.8-flash-next/qwen3.8-next-flash-fp8-iq4r-moe.control-vector.gguf
+    ttc-default-mode: auto
+    max-ttc-seqs: 16
 ```
 
 ```sh
@@ -67,65 +142,31 @@ build/bin/radiance --config radiance.yaml --check
 build/bin/radiance --config radiance.yaml
 ```
 
-> Migrating from pre-2.0 CLI flags? Run `rad-yaml --model x.rad --tp 2 > radiance.yaml` to convert them.
+Send a chat completion request or open the web dashboard at `http://localhost:8000/`:
 
----
-
-## Supported Models
-
-Radiance serves self-contained `.rad` containers (weights, tokenizer, chat template, and optional drafter/vision tower) as well as unquantised Hugging Face checkpoints directly. Ready-to-run containers and recipes are listed below; full architecture details live in [`docs/ARCHITECTURES.md`](docs/ARCHITECTURES.md).
-
-### Text & Multimodal LLMs
-
-| Family | Notable Models & Modalities | Pre-built Containers / Conversion |
-|---|---|---|
-| **Qwen3.5 / 3.6 / 3.8** | Qwen3.8-27B (vision, DFlash2), Qwen3.6-35B-A3B MoE (MTP), Qwen3.8-Flash-Next MoE (vision, MTP), Qwen3-VL 32B | [Flash-Next IQR-V4](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4) · [27B IQ8R](https://huggingface.co/StillDeadcode/qwen3.8-27b-iq8r-dflash) · [27B IQR-V4](https://huggingface.co/StillDeadcode/qwen3.8-27b-iqr-v4) · [35B-A3B IQ8R](https://huggingface.co/StillDeadcode/qwen3.6-35b-a3b-iq8r) · [Control Vectors](https://huggingface.co/rkcth/Radiance-Control-Vectors) |
-| **Gemma 3 & 4** | Gemma 4 12B / 26B-A4B MoE / 31B (vision, audio on E2B/E4B, DFlash2/MTP), TranslateGemma 27B | [31B EXL3-V3](https://huggingface.co/keptn/gemma4-31b-exl3) · [12B EXL3-V3](https://huggingface.co/keptn/gemma4-12b-exl3) · [TranslateGemma 27B](https://huggingface.co/StillDeadcode/translategemma-27b-i8) |
-| **GLM-5.3 / DeepSeek-V4.1 / ERNIE-5.5** | GLM-5.3-Flash (vision, MTP), DeepSeek-V4.1-Flash (vision, DSpark), ERNIE-5.5-Flash-Preview (DSpark) | [GLM-5.3 IQR-V4](https://huggingface.co/animusnull/glm-5.3-flash-iqr-v4) · [DeepSeek-V4.1](https://huggingface.co/bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad) · `rad-convert` |
-| **Nemotron / Ling / Inkling / Flint** | Nemotron-3.5-Bolt 74B-A9B & E4B, Ling-3.0-tiny, Inkling 2 Mini (vision, DFlash2), Recursive Flint | [Inkling 2 Mini IQR-V4](https://huggingface.co/StillDeadcode/inkling-2-mini-iq4r-v4) · [Bolt-E4B EXL3](https://huggingface.co/keptn/nemotron-3.5-bolt-e4b-exl3) · [Flint IQ8R](https://huggingface.co/StillDeadcode/flint-iq8r) · [Ling-3.0-tiny](https://huggingface.co/StillDeadcode/ling-3.0-tiny-iq8r) |
-| **MiniCPM / Spark / Muse / LFM / Hy-Memory** | MiniCPM5-2B (DSpark), Spark X2.6 4B (DSpark), Meta Muse Glimmer 30B (vision/video, DFlash2), LFM2/LFM3, Hy-Memory-30B-A3B | [MiniCPM5-2B IQ8R](https://huggingface.co/StillDeadcode/minicpm5-2b-iq8r) · [Muse Glimmer IQ8R](https://huggingface.co/StillDeadcode/muse-glimmer-30b-iq8r-dflash) · [Spark X2.6](https://huggingface.co/gostar77/spark-x2.6-4b-radiance) · [Hy-Memory](https://huggingface.co/gostar77/hy-memory-30b-a3b-radiance) |
-| **OCR & Decision** | Unlimited-OCR, Cloudflare Clef, Convai Laya | [Unlimited-OCR](https://huggingface.co/Aijuus/unlimited-ocr-bf16) · `rad-convert` |
-
-### Image, Video, Audio & 3D Generation
-
-| Modality | Models | Pre-built Containers / Conversion |
-|---|---|---|
-| **Image** (`/v1/images/*`) | Qwen-Image 2.1 / Turbo, MOSS-Image, Krea 2 Raw / Turbo, FLUX.3 [klein], SDXL & finetunes, Anima | [Qwen-Image 2.1](https://huggingface.co/StillDeadcode/radiance-qwen-image-2.1-iq8r) · [Turbo](https://huggingface.co/StillDeadcode/radiance-qwen-image-2.1-turbo-iq8r) · [Krea 2 Turbo](https://huggingface.co/StillDeadcode/krea-2-turbo-radiance-iq8r) · [FLUX.3](https://huggingface.co/StillDeadcode/radiance-flux-3-klein-iq8r) |
-| **Video** (`/v1/videos`) | MiniMax-H3 / FastH3 (stereo audio), LTX-2.5 (stereo audio), Wan 2.2 TI2V-5B | [MiniMax-H3](https://huggingface.co/StillDeadcode/minimax-h3-i8) · [FastH3](https://huggingface.co/StillDeadcode/fasth3-8-step-v2-i8) · [LTX-2.5 Distilled](https://huggingface.co/StillDeadcode/radiance-ltx-2.5-distilled-iq8r) |
-| **Speech & Music** (`/v1/audio/speech`) | Breeze-TTS-2 (streaming + WS), Fish Audio drama-3, MiniMax-Music3 (44.1 kHz stereo) | [Breeze-TTS-2](https://huggingface.co/StillDeadcode/radiance-breeze-tts2-bf16) · [Music3](https://huggingface.co/StillDeadcode/minimax-music3-bf16) · `data/recipes/drama3-i8.recipe` |
-| **3D Shape** (`/generate`) | Hunyuan3D-2 | `rad-convert` |
-
-### Embeddings, Rerankers & Speech Recognition
-
-| Task | Models | Source |
-|---|---|---|
-| **Embeddings** (`/v1/embeddings`) | EmbeddingGemma 2 (text/image/video/audio), Qwen3-Embedding (0.6B/4B/8B), Nemotron-3.5-Embed (1B/8B), nomic-embed-text-v2-moe | Serve HF checkpoints directly or `rad-convert` |
-| **Rerankers** (`/v1/rerank`) | Qwen3-Reranker (0.6B/4B/8B), Nemotron-3.5-Rerank 8B | Serve HF checkpoints directly |
-| **ASR** (`/v1/audio/transcriptions`, `/v1/realtime`) | Qwen3-ASR 1.7B (30 languages, live WebSocket) | [Qwen/Qwen3-ASR-1.7B-hf](https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf) |
-
-> **Format note:** Legacy block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers from 1.x are refused at startup; use BF16, IQ8R, IQR-V4, EXL3-V3 or GGUF containers instead.
+```sh
+curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen38-flash-next","messages":[{"role":"user","content":"Hello!"}],"max_tokens":64}'
+```
 
 ---
 
 ## Convert a Checkpoint
 
-`rad-convert` packs a Hugging Face or GGUF checkpoint into a `.rad` container using recipes from `data/recipes/` (use `scripts/hfget.sh <org/repo> <dir>` to download):
+`rad-convert` packs a Hugging Face or GGUF checkpoint into a self-contained `.rad` container using recipes from `data/recipes/`:
 
 ```sh
 # Pack as-is (BF16)
-build/bin/rad-convert /srv/models/hf/XHToken-Spark-X2.6-4B -o spark-x2.6-4b-bf16.rad --max-ctx 4096
+build/bin/rad-convert /path/to/checkpoint -o model-bf16.rad --max-ctx 4096
 
-# Quantise with a recipe and bundle a drafter
-build/bin/rad-convert /srv/models/hf/google/gemma-4-31B-it -o gemma4-31b-q8-df.rad \
-  --recipe data/recipes/gemma4-31b-dense-bf16-q8-df.recipe \
-  --set quantization_config.quant_method=compressed-tensors \
-  --draft-model /srv/models/hf/z-lab/gemma-4-31B-it-DFlash
-
-# Inside Docker (recipes live in /opt/radiance/share/radiance/recipes/)
-docker run --rm -v /srv/models:/models --entrypoint rad-convert stilldeadcode/radiance ...
+# Convert Ripple-65B + DFlash2 drafter with IQR-V4 recipe
+build/bin/rad-convert /path/to/Ripple-65B-Preview \
+  --draft-model /path/to/Ripple-65B-Preview-DFlash2 \
+  --recipe data/recipes/ripple-65b-iq4r-df2.recipe \
+  -o ripple-65b-iq4r-df2.rad
 ```
 
-See [`docs/TOOLS.md`](docs/TOOLS.md) for all `rad-convert`, `rad-sidecar`, `rad-info`, `rad-kbench` and `rad-tune` options.
+See [`docs/TOOLS.md`](docs/TOOLS.md) for all `rad-convert`, `rad-sidecar`, `rad-info`, `rad-kbench`, and `rad-tune` options.
 
 ---
 
@@ -133,7 +174,7 @@ See [`docs/TOOLS.md`](docs/TOOLS.md) for all `rad-convert`, `rad-sidecar`, `rad-
 
 ```sh
 ctest --preset fast   # inner loop (<15 s); build.sh runs this
-ctest --preset host   # all CPU/host tests (~5 min)
+ctest --preset host   # all CPU/host tests
 ctest --preset gpu    # GPU tests (require exclusive access to cards)
 ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 ```
@@ -144,16 +185,17 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 
 | Document | Contents |
 |---|---|
-| [`docs/GUIDE.md`](docs/GUIDE.md) | Configuration keys, memory/TP/context/speculation tuning, HTTP & WS API reference, operations |
+| [`control-vectors/README.md`](control-vectors/README.md) | Bundled CAST v3+ control vectors, quickstart, and `fleet.yaml` examples |
+| [`docs/GUIDE.md`](docs/GUIDE.md) | Configuration keys, memory/TP/context/speculation/TTC tuning, HTTP & WS API reference |
 | [`docs/MULTIMODEL.md`](docs/MULTIMODEL.md) | Multi-model fleet serving, parking/eviction, pools, hot reload |
-| [`docs/DOCKER.md`](docs/DOCKER.md) | Docker image, compose files, `docker run` flags, custom builds |
-| [`docs/PREPARING_YOUR_RIG.md`](docs/PREPARING_YOUR_RIG.md) | Bare-metal setup guide for a multi-GPU AMD Linux host |
-| [`docs/TOOLS.md`](docs/TOOLS.md) | CLI tools (`rad-convert`, `rad-info`, `rad-kbench`, `rad-tune`, `rad-sidecar`, `rad-yaml`, etc.) and recipe syntax |
-| [`docs/ARCHITECTURES.md`](docs/ARCHITECTURES.md) | Supported model plugins, geometry and per-family notes |
-| [`docs/PLUGIN.md`](docs/PLUGIN.md) | Writing kernel, architecture and quantiser `.so` plugins (ABI 46) |
-| [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) | Contributor guide, layout and build conventions |
+| [`docs/DOCKER.md`](docs/DOCKER.md) | Docker images, compose files, `docker run` flags, custom builds |
+| [`docs/PREPARING_YOUR_RIG.md`](docs/PREPARING_YOUR_RIG.md) | Bare-metal setup guide for multi-GPU Linux hosts |
+| [`docs/TOOLS.md`](docs/TOOLS.md) | CLI tools (`rad-convert`, `rad-info`, `rad-kbench`, `rad-tune`, `rad-sidecar`, `rad-yaml`) |
+| [`docs/ARCHITECTURES.md`](docs/ARCHITECTURES.md) | Supported model plugins, geometry, and per-family notes |
+| [`docs/PLUGIN.md`](docs/PLUGIN.md) | Writing kernel, architecture, and quantiser `.so` plugins (ABI 46) |
+| [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) | Contributor guide, layout, and build conventions |
 | [`docs/OPS.md`](docs/OPS.md) | Machine-checked op schema contract between arch plugins and kernel libraries |
-| [`docs/KERNELS.md`](docs/KERNELS.md) | Kernel libraries and running `rad-kbench` verification/benchmarks |
+| [`docs/KERNELS.md`](docs/KERNELS.md) | Kernel libraries (`libr4d`, `libhalo`, `libr3d`, `libbw`, `libavx`, `libref`) and `rad-kbench` |
 | [`docs/DIAGNOSE.md`](docs/DIAGNOSE.md) | Built-in `diagnose` self-measurement mode |
 | [`docs/IQR.md`](docs/IQR.md), [`docs/MOE-W4.md`](docs/MOE-W4.md) | Low-bit quantisation formats (IQR-V1..V4, W4/W5/W6 MoE experts) |
 | [`docs/KV-STREAMING.md`](docs/KV-STREAMING.md), [`docs/QSA.md`](docs/QSA.md), [`docs/YARN.md`](docs/YARN.md) | Long-context subsystems (host-streamed KV, QSA, YaRN) |
@@ -162,6 +204,8 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 
 ---
 
-## License
+## Attribution & License
 
-[Apache-2.0](LICENSE), copyright Deadcode and the radiance contributors. Keep [`NOTICE`](NOTICE) with any copy or derivative. Model weights retain their respective upstream licenses. The Docker image includes third-party libraries under their own licenses (listed in `/usr/share/doc/THIRD-PARTY` inside the image).
+**Radiance Omni** is a community fork of [`StillDeadcode/radiance`](https://codeberg.org/StillDeadcode/radiance). Support upstream Radiance development on [Patreon](https://patreon.com/StillDeadCode).
+
+Licensed under [Apache-2.0](LICENSE), copyright Deadcode and the radiance contributors. Keep [`NOTICE`](NOTICE) with any copy or derivative. Model weights and control vectors retain their respective licenses.

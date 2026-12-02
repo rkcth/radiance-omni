@@ -24,6 +24,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/bailing_hybrid*` | `bailing_hybrid` | Ling-3.0-flash / tiny (IQ8R + 5 GGUF variants: `iq4_nl`, `q4_K_M`, `q5_K_M`, `q6_K`, `q8_0`), MLA paged prefill |
 | `arch/nemotronh` | `nemotronh` | NVIDIA Nemotron-3.5-Bolt-74B-A9B hybrid Mamba/attention/MoE, IQ2_XXS/IQ8R, LiliCorr drafter |
 | `arch/flint` | `flint` | Recursive Flint 39.8B-A2.5B, sink attention + 513 sliding window, IQ8R |
+| `arch/ricursive` | `ricursive` | Ricursive AI Ripple-65B-Preview (BF16 on CPU/Blackwell/RDNA4; IQR-V4/IQ8R on RDNA4), PeriNorm 4:1 SWA+RoPE / Full+NoPE, value residual (`lerp_sigmoid`), gated attention, clamped SwiGLU, hybrid DFlash2 (`taps=4`), control vectors |
 | `arch/inkling2` | `inkling2` | Inkling 2 Mini loop backbone, relative attention (`RADIANCE_REL_COMPACT_MIN`), vision, DFlash2, `hc=1` control vector |
 | `arch/museglimmer`, `museglimmer_ct` | `museglimmer` | Meta Muse Glimmer 30B (BF16, W4A8, IQ8R, IQR-V4), windowed ViT + video, DFlash2 |
 | `arch/llama_fp8`, `llama_dense_fp8` | `llama` | LLaMA-family & MiniCPM5-2B (BF16, IQ8R, DSpark drafter) |
@@ -70,6 +71,9 @@ Convert BF16 checkpoints with `data/recipes/qwen3vl-32b-w4a8.recipe` (`rad-conve
 
 ### Qwen3-Embedding & Qwen3-Reranker (`qwen3_embed`)
 Serve Hugging Face checkpoints directly (`tp: 1`), or quantise FFNs with `data/recipes/qwen3-retrieval-ffn-iq8r-rtn.recipe`. Reference parity scripts live in `tests/qwen3_retrieval_reference.py` and `tests/mkqwen3retrievalgolden.py`.
+
+### Ricursive Ripple-65B (`ricursive`)
+Convert BF16 checkpoints with `data/recipes/ripple-65b-iq4r-df2.recipe` (`rad-convert <Ripple-65B-Preview> --draft-model <Ripple-65B-Preview-DFlash2> --recipe data/recipes/ripple-65b-iq4r-df2.recipe -o ripple-65b-iq4r-df2.rad`), or `ripple-65b-iq4r.recipe` / `ripple-65b-iq8r.recipe` without DFlash2 (add `--calib` / `calib=` for calibrated GPTQ Hessians; without `calib=`, `gptq` rules fall back to RTN). Serve quantized IQR-V4/IQ8R containers on RDNA4 (`2× R9700`, `tp: 2`, `kv-cache-dtype: bf16` or `i8`) or BF16 checkpoints on RDNA4, Blackwell (`libbw`), and CPU (`libref`/`libavx`); RDNA3 `libhalo`/`libr3d` kernels are not yet ported. Chat format extracts `<think>\n`..`</think>\n` reasoning; Hermes JSON-in-tag `<tool_call>` support is not yet wired in `core/text`.
 
 ### Recursive Flint (`flint`)
 Convert with `data/recipes/flint-iq8r.recipe`, adding `flint-zero-bias.safetensors` (`--add`) and `flint-chat-template.jinja` (`--chat-template`). Uses sink attention with a 513-token sliding window; serve via `radiance.yaml` (`tp: 2`, `kv-cache-dtype: i8`).

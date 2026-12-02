@@ -718,7 +718,9 @@ extern "C" int r4d_shape_lerp_sigmoid(const RadParam* p, int n_p, int operand, R
     const int64_t M = pi(p, n_p, "M");
     const int64_t n = pi(p, n_p, "n");
     const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = { opd(D, M, n), opd(D, M, n), opd(D, 1, 1), opd(D, M, n) };
+    /* Scalar logit weight matches arch/ricursive (RAD_F32, rank-1 {1}); the kernel also accepts
+     * BF16 weights, exercised explicitly in r4d_selftest. */
+    const RadOpdDesc l[] = { opd(D, M, n), opd(D, M, n), opd((uint32_t)RAD_F32, 1), opd(D, M, n) };
     R4D_PICK(l);
 }
 

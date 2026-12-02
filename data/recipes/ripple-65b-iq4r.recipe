@@ -12,14 +12,14 @@
 # Notes:
 #   - GPTQ without a `calib=` directory falls back to round-to-nearest trellis quantization; pass
 #     `calib=/path/to/RADGRAM2` if you have calibration Hessians.
-#   - K/V use tcq_rows=256 so TP=1, 2, 4 all shard cleanly on whole trellis blocks
-#     (n_head_kv=8, head_dim=128 -> kv_dim=1024, 512/rank at TP2, 256/rank at TP4).
+#   - Q/gate use tcq_rows=256 and K/V use tcq_rows=128 so TP=1, 2, 4, 8 all shard cleanly on whole
+#     trellis blocks (q_dim=10240 -> 1280/rank at TP8; kv_dim=1024 -> 128/rank at TP8).
 #   - Embedding, norms, value_res_lambda stay BF16/F32; lm_head is unrotated int8 (logits_gemm_i8).
 
-blk.*.attn_q.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
-blk.*.attn_gate.weight    gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
-blk.*.attn_k.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
-blk.*.attn_v.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.attn_q.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.attn_gate.weight    gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.attn_k.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.attn_v.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
 blk.*.attn_output.weight  gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
 blk.*.ffn_gate_up.weight  gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
 blk.*.ffn_down.weight     gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1

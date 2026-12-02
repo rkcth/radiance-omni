@@ -194,7 +194,7 @@ struct OaiRequest {
     int32_t image_mode = 0, image_base_size = 0, image_size = 0;
 
     /* Effective reasoning effort (e.g. "low", "medium", "high", "xhigh") after mapping/defaults,
-     * used for per-effort Stage-2 Zero-KV `think_exit_by_effort` and `ttc-effort-n`. */
+     * used for per-effort Stage-2 Zero-KV `think_exit_by_effort`. */
     std::string       reasoning_effort;
     /* Bounded verbatim text of the last user message, for native TTC classification & judging. */
     std::string       ttc_user_prompt;

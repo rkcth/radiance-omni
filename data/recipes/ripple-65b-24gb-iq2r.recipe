@@ -1,0 +1,26 @@
+# ripple-65b-24gb-iq2r.recipe -- 24 GB VRAM tier for Ricursive AI Ripple-65B-Preview (IQR-V4, no drafter).
+#
+#   CALIB=<calib_hessians> rad-convert <Ripple-65B-Preview> \
+#       --recipe data/recipes/ripple-65b-24gb-iq2r.recipe \
+#       -o ripple-65b-24gb-iq2r.rad
+#
+# Target VRAM tier: 24 GB (leaves ~5.5 GiB for i8 KV cache and activations;
+# 16 GB is intentionally omitted for 65B dense — use q38-27b-iq3r-s-v4.recipe on 16 GB cards).
+# Valid (VRAM + System RAM) configurations:
+#   - 24 GB VRAM + 32 GB System RAM (full VRAM resident, TP=1, i8 KV cache)
+#   - 2x 16 GB VRAM (32 GB total) + 32 GB System RAM (TP=2, generous KV headroom)
+#   - 32 GB+ Unified Memory (e.g. Strix Halo; once libhalo kernels are ported)
+# Estimated weights: ~18.5 GiB (FFNs at u2 tcq=15, attention at u3 tcq=16, lm_head at i8).
+# Q/gate use tcq_rows=256 and K/V use tcq_rows=128 so TP=1, 2, 4, 8 all shard cleanly.
+# IMPORTANT: Pass calibration Hessians via `calib=` for u2 FFN quality; without `calib=`,
+# `gptq` rules fall back to RTN (and `tcq_order=1` is a no-op).
+
+blk.*.attn_q.weight       gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1
+blk.*.attn_gate.weight    gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1
+blk.*.attn_k.weight       gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1
+blk.*.attn_v.weight       gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1
+blk.*.attn_output.weight  gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1
+blk.*.ffn_gate_up.weight  gptq codes=u2 tcq=15 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.04 damp=0.01 tcq_order=1
+blk.*.ffn_down.weight     gptq codes=u2 tcq=15 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.04 damp=0.01 tcq_order=1
+
+output.weight             rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search

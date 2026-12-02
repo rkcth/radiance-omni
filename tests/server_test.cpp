@@ -8129,4 +8129,163 @@ TEST(ttc_end_to_end_early_cancel_judge_streaming_precedence_and_effort) {
     }
 }
 
+TEST(ttc_route_coupled_zero_waste_n1_deep_reasoning_and_abstain) {
+    auto hdr = [](const HttpResponse& r, const char* key) -> std::string {
+        for (const auto& kv : r.headers)
+            if (kv.first == key) return kv.second;
+        return "";
+    };
+
+    /* 1. Normal route (route=0 "general_qa" -> ttc_route_n=1): ZERO extra branches for both
+     *    blocking AND live streaming, even when reasoning_effort="xhigh" is requested! */
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
+            o.max_seqs = 4;
+            o.max_ttc_seqs = 16;
+            o.default_max_tokens = 128;
+            o.ttc.mode = TtcMode::Auto;
+            o.ttc.route_n = { 1, 3, 1 };
+            o.ttc.route_names = { "general_qa", "deep_reasoning", "code" };
+        } });
+        f.sched.cast_route = 0; /* general_qa */
+        f.sched.reply = "Paris is the capital of France.";
+
+        const HttpResponse rb = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "reasoning_effort":"xhigh",
+            "messages":[{"role":"user","content":"What is the capital of France?"}]
+        })");
+        CHECK_EQ(rb.status, 200);
+        CHECK_EQ(hdr(rb, "X-TTC-Effective-N"), std::string("1"));
+        CHECK_EQ(hdr(rb, "X-TTC-Route"), std::string("general_qa"));
+        CHECK_EQ(hdr(rb, "X-TTC-Strategy"), std::string("route_n1"));
+        CHECK_EQ(hdr(rb, "X-TTC-Cancelled"), std::string("0"));
+        CHECK_EQ(f.sched.submitted.size(), 1u);
+        CHECK_EQ(f.srv->in_flight(), 0);
+
+        /* Streaming on normal route streams Branch 0 live with 0 extra branches! */
+        HttpResponse rs = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "stream":true,
+            "messages":[{"role":"user","content":"Say hello."}]
+        })");
+        REQUIRE(rs.streaming());
+        CHECK_EQ(hdr(rs, "X-TTC-Effective-N"), std::string("1"));
+        CHECK_EQ(hdr(rs, "X-TTC-Route"), std::string("general_qa"));
+        CHECK_EQ(hdr(rs, "X-TTC-Strategy"), std::string("route_n1"));
+        const std::string sbody = drain(rs);
+        CHECK(has(sbody, "Paris is the capital"));
+        CHECK(has(sbody, "data: [DONE]"));
+        CHECK_EQ(f.sched.submitted.size(), 2u); /* 1 blocking + 1 streaming = zero extra branches */
+        CHECK_EQ(f.srv->in_flight(), 0);
+    }
+
+    /* 2. Hard route (route=1 "deep_reasoning" -> ttc_route_n=3): Branch 0 prefills & publishes
+     *    route=1, server immediately spawns 2 KV-shared siblings (total N=3), and early-cancels
+     *    the slow 3rd branch once 2/3 majority agrees on \boxed{17}! */
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
+            o.max_seqs = 4;
+            o.max_ttc_seqs = 16;
+            o.default_max_tokens = 128;
+            o.ttc.mode = TtcMode::Auto;
+            o.ttc.route_n = { 1, 3, 1 };
+            o.ttc.route_names = { "general_qa", "deep_reasoning", "code" };
+        } });
+        f.sched.manual = true;
+
+        std::thread producer([&] {
+            /* Wait for Branch 0 alone to be submitted (no siblings yet!). */
+            REQUIRE(eventually([&] {
+                std::lock_guard<std::mutex> lk(f.sched.mu);
+                return f.sched.seen.size() == 1;
+            }));
+            /* Publish deep_reasoning (route=1) after Branch 0 prefill! */
+            f.sched.set_cast_route(0, 1);
+            /* Server MUST now spawn exactly 2 sibling branches (total 3)! */
+            REQUIRE(eventually([&] {
+                std::lock_guard<std::mutex> lk(f.sched.mu);
+                return f.sched.seen.size() == 3;
+            }));
+            f.sched.push(2, "long derivation...");
+            f.sched.push(0, R"(Proof 0 -> \boxed{17})");
+            f.sched.finish(0, Finish::Stop);
+            f.sched.push(1, R"(Proof 1 -> \boxed{017})");
+            f.sched.finish(1, Finish::Stop);
+        });
+
+        const HttpResponse r = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"Solve for prime p. Put answer in \\boxed{}"}]
+        })");
+        producer.join();
+
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(hdr(r, "X-TTC-Effective-N"), std::string("3"));
+        CHECK_EQ(hdr(r, "X-TTC-Route"), std::string("deep_reasoning"));
+        CHECK_EQ(hdr(r, "X-TTC-Strategy"), std::string("math_majority"));
+        CHECK_EQ(hdr(r, "X-TTC-Cancelled"), std::string("1"));
+        CHECK_EQ(f.srv->in_flight(), 0);
+        {
+            std::lock_guard<std::mutex> lk(f.sched.mu);
+            REQUIRE_EQ(f.sched.submitted.size(), 3u);
+            CHECK(f.sched.prompts[0] == f.sched.prompts[1]);
+            CHECK(f.sched.prompts[0] == f.sched.prompts[2]);
+            CHECK(std::find(f.sched.cancelled.begin(), f.sched.cancelled.end(),
+                            f.sched.submitted[2]) != f.sched.cancelled.end());
+        }
+    }
+
+    /* 3. OOD / Abstained route (route=-1): stays cleanly at N=1 with 0 extra branches! */
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
+            o.max_seqs = 4;
+            o.max_ttc_seqs = 16;
+            o.default_max_tokens = 128;
+            o.ttc.mode = TtcMode::Auto;
+            o.ttc.route_n = { 1, 3, 1 };
+            o.ttc.route_names = { "general_qa", "deep_reasoning", "code" };
+        } });
+        f.sched.cast_route = -1; /* OOD / abstained */
+        f.sched.reply = "Safe single-pass answer.";
+
+        const HttpResponse r = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"Out-of-distribution prompt"}]
+        })");
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(hdr(r, "X-TTC-Effective-N"), std::string("1"));
+        CHECK_EQ(hdr(r, "X-TTC-Route"), std::string("abstain"));
+        CHECK_EQ(hdr(r, "X-TTC-Strategy"), std::string("route_abstain"));
+        CHECK_EQ(f.sched.submitted.size(), 1u);
+        CHECK_EQ(f.srv->in_flight(), 0);
+    }
+
+    /* 4. Explicit X-TTC-N: 3 override bypasses ttc_route_n for direct testing/benchmarks! */
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
+            o.max_seqs = 4;
+            o.max_ttc_seqs = 16;
+            o.default_max_tokens = 128;
+            o.ttc.mode = TtcMode::Auto;
+            o.ttc.route_n = { 1, 3, 1 };
+            o.ttc.route_names = { "general_qa", "deep_reasoning", "code" };
+        } });
+        f.sched.cast_route = 0; /* would be N=1 under ttc_route_n */
+        f.sched.reply = R"(Answer: \boxed{99})";
+
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/v1/chat/completions";
+        q.headers["X-TTC-N"] = "3";
+        q.headers["X-TTC-Mode"] = "math";
+        q.body = R"({"model":"test-model","messages":[{"role":"user","content":"Find \\boxed{}"}]})";
+        const HttpResponse r = f.srv->router().dispatch(q);
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(hdr(r, "X-TTC-Effective-N"), std::string("3"));
+        CHECK_EQ(f.sched.submitted.size(), 3u);
+        CHECK_EQ(f.srv->in_flight(), 0);
+    }
+}
+
 RAD_TEST_MAIN()
