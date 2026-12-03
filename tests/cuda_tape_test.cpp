@@ -82,6 +82,8 @@ struct MockRuntime {
     bool permute_get_nodes          = false;
     bool events_complete_immediately = true;
     std::vector<int> launched_exec_ids;
+    std::vector<std::pair<MockStream*, MockStream*>> live_stream_syncs;
+    std::unordered_map<MockEvent*, MockStream*>      last_ext_rec_stream;
     std::string      last_error;
 
     static void* host_memset_tag() {
@@ -146,6 +148,21 @@ struct MockRuntime {
         (void)add_node(s, nd);
     }
 
+    void launch_other(MockStream* s, int other_type) {
+        NodeDesc nd;
+        nd.kind       = NodeKind::Other;
+        nd.rec_kind   = 0;
+        nd.other_type = other_type;
+        (void)add_node(s, nd);
+    }
+
+    void launch_empty(MockStream* s) {
+        NodeDesc nd;
+        nd.kind     = NodeKind::Empty;
+        nd.rec_kind = 1;
+        (void)add_node(s, nd);
+    }
+
     /* Internal event record: creates NO graph node; tracks dependency frontier inside capture. */
     int record_event_internal(MockEvent* e, MockStream* s) {
         auto it = active_cap.find(s);
@@ -173,6 +190,23 @@ struct MockRuntime {
         } else {
             e->ready = events_complete_immediately;
             ++e->signal_count;
+            last_ext_rec_stream[e] = s;
+        }
+        return RAD_OK;
+    }
+
+    int wait_event_external(MockStream* dst, MockEvent* e) {
+        if (active_cap.count(dst)) {
+            NodeDesc nd;
+            nd.kind      = NodeKind::EventWait;
+            nd.rec_kind  = 1;
+            nd.event_ptr = e;
+            (void)add_node(dst, nd);
+            return RAD_OK;
+        }
+        auto it = last_ext_rec_stream.find(e);
+        if (it != last_ext_rec_stream.end()) {
+            live_stream_syncs.emplace_back(it->second, dst);
         }
         return RAD_OK;
     }
@@ -348,7 +382,17 @@ struct MockTapeOps {
         return rt->record_event_external(ev, s);
     }
 
-    int sync_stream(StreamT) const {
+    int wait_event_external(StreamT s, EventT ev) const {
+        return rt->wait_event_external(s, ev);
+    }
+
+    int sync_stream(StreamT s) const {
+        /* Enforce CUDA's real rule: cudaStreamSynchronize on an actively capturing stream fails
+         * with cudaErrorStreamCaptureUnsupported! */
+        if (rt->active_cap.count(s)) {
+            rt->last_error = "cudaErrorStreamCaptureUnsupported";
+            return RAD_E_DEVICE;
+        }
         return RAD_OK;
     }
 
@@ -632,22 +676,197 @@ TEST(uncapturable_op_still_executes_captured_work_before_refusing_tape) {
     CHECK(eng.tape_begin() == RAD_OK);
     rt.launch_kernel(&s0, &kKernelA, 4, 64, 0, { 1 });
     rt.launch_kernel(&s0, &kKernelB, 4, 64, 0, { 2 });
-    eng.note_uncapturable(&s0, "rad_event_sync called during CUDA stream capture");
     CHECK(rt.total_kernels_executed == 0);
 
-    /* tape_end(1) refuses to keep the tape, BUT MUST still execute the 2 captured kernels! */
+    /* Uncapturable sync MUST flush & execute the active stretch FIRST so sync_stream(&s0) runs
+     * legally outside capture (never hitting cudaErrorStreamCaptureUnsupported)! */
+    CHECK(eng.note_uncapturable(&s0, "rad_stream_sync called during CUDA stream capture") == RAD_OK);
+    CHECK(rt.total_kernels_executed == 2);
+    CHECK(eng.ops().sync_stream(&s0) == RAD_OK);
+
+    /* Subsequent ops after an uncapturable sync run eagerly and still execute! */
+    rt.launch_kernel(&s0, &kKernelC, 4, 64, 0, { 3 });
+    CHECK(rt.total_kernels_executed == 3);
+    CHECK(rt.live_ops_outside_capture == 1);
+
+    /* tape_end(1) refuses to keep the tape cleanly with zero dropped kernels. */
     RadTape t = eng.tape_end(1);
     CHECK(t == nullptr);
-    CHECK(rt.total_kernels_executed == 2);
-    CHECK(rt.last_error.find("rad_event_sync") != std::string::npos);
+    CHECK(rt.total_kernels_executed == 3);
+    CHECK(rt.last_error.find("rad_stream_sync") != std::string::npos);
 
     /* Same if inspect_graph fails: captured kernels still execute, tape is refused. */
     rt.fail_inspect = true;
     CHECK(eng.tape_begin() == RAD_OK);
-    rt.launch_kernel(&s0, &kKernelC, 4, 64, 0, { 3 });
+    rt.launch_kernel(&s0, &kKernelC, 4, 64, 0, { 4 });
     CHECK(eng.tape_end(1) == nullptr);
-    CHECK(rt.total_kernels_executed == 3);
+    CHECK(rt.total_kernels_executed == 4);
     rt.fail_inspect = false;
+
+    eng.tape_reap();
+    CHECK(rt.live_graphs.empty());
+    CHECK(rt.live_execs.empty());
+    CHECK(rt.live_events.empty());
+}
+
+TEST(dual_lane_pause_and_play_order_primary_and_secondary) {
+    MockRuntime rt;
+    Engine eng(MockTapeOps{ &rt });
+    MockStream s0{ 0 }, s1{ 1 };
+    eng.set_stream(&s0, &s1);
+
+    CHECK(eng.tape_begin() == RAD_OK);
+    rt.launch_kernel(&s0, &kKernelA, 4, 64, 0, { 1 });
+    rt.launch_kernel(&s1, &kKernelB, 4, 64, 0, { 2 });
+
+    /* Pause closes & launches stretch 0 on s0, MUST order s0 -> s1 before live work on s1! */
+    rt.live_stream_syncs.clear();
+    eng.tape_pause(1);
+    CHECK(!rt.live_stream_syncs.empty());
+    CHECK(rt.live_stream_syncs.back().first == &s0 && rt.live_stream_syncs.back().second == &s1);
+
+    /* Live work on s1 during pause (e.g. table_refresh / resolve_weight). */
+    rt.launch_kernel(&s1, &kKernelC, 2, 32, 0, { 3 });
+
+    /* Resuming capture MUST order s1 -> s0 before beginning stretch 1! */
+    rt.live_stream_syncs.clear();
+    eng.tape_pause(0);
+    CHECK(!rt.live_stream_syncs.empty());
+    CHECK(rt.live_stream_syncs.back().first == &s1 && rt.live_stream_syncs.back().second == &s0);
+
+    rt.launch_kernel(&s0, &kKernelA, 4, 64, 0, { 4 });
+    RadTape t = eng.tape_end(1);
+    CHECK(t != nullptr);
+
+    /* Replay MUST order s1 -> s0 before launching AND s0 -> s1 after launching! */
+    rt.live_stream_syncs.clear();
+    CHECK(eng.tape_play(t, 0, eng.tape_len(t)) == RAD_OK);
+    CHECK(rt.live_stream_syncs.size() == 2);
+    CHECK(rt.live_stream_syncs[0].first == &s1 && rt.live_stream_syncs[0].second == &s0);
+    CHECK(rt.live_stream_syncs[1].first == &s0 && rt.live_stream_syncs[1].second == &s1);
+
+    eng.tape_destroy(t);
+    CHECK(rt.live_graphs.empty());
+    CHECK(rt.live_execs.empty());
+    CHECK(rt.live_events.empty());
+}
+
+TEST(tape_pause_commit_failure_is_sticky_on_next_cut) {
+    MockRuntime rt;
+    Engine eng(MockTapeOps{ &rt });
+    MockStream s0{ 0 };
+    eng.set_stream(&s0);
+
+    CHECK(eng.tape_begin() == RAD_OK);
+    rt.launch_kernel(&s0, &kKernelA, 4, 64, 0, { 1 });
+
+    /* Inject launch failure during tape_pause(1): commit error must stick and propagate out of
+     * the next tape_cut() and tape_mark() so Ctx aborts the step instead of silently succeeding! */
+    rt.fail_launch_after = rt.total_launches;
+    eng.tape_pause(1);
+    rt.fail_launch_after = -1;
+    eng.tape_pause(0);
+
+    CHECK(eng.tape_mark() < 0);
+    CHECK(eng.tape_cut() < 0);
+    CHECK(eng.tape_end(1) == nullptr);
+
+    eng.tape_reap();
+    CHECK(rt.live_graphs.empty());
+    CHECK(rt.live_execs.empty());
+    CHECK(rt.live_events.empty());
+}
+
+TEST(dual_lane_mid_stretch_pause_does_not_cause_false_audit_diff) {
+    MockRuntime rt;
+    Engine eng(MockTapeOps{ &rt });
+    MockStream s0{ 0 }, s1{ 1 };
+    eng.set_stream(&s0, &s1);
+
+    /* Pass 1: P1 (kKernelC) on s0, L1 (kKernelB) on s1, mid-stretch pause, P2 (kKernelA) on s0.
+     * Note kKernelA < kKernelB < kKernelC in pointer/desc order so a global sort of Pass 2 puts
+     * P2 ahead of L1 while Pass 1 split them across a pause boundary! */
+    CHECK(eng.tape_begin() == RAD_OK);
+    rt.launch_kernel(&s0, &kKernelC, 4, 64, 0, { 1 });
+    rt.launch_kernel(&s1, &kKernelB, 4, 64, 0, { 2 });
+    eng.tape_pause(1);
+    eng.tape_pause(0);
+    rt.launch_kernel(&s0, &kKernelA, 4, 64, 0, { 3 });
+    RadTape t1 = eng.tape_end(1);
+    CHECK(t1 != nullptr);
+
+    /* Pass 2: identical ops with NO mid-stretch pause. */
+    CHECK(eng.tape_begin() == RAD_OK);
+    rt.launch_kernel(&s0, &kKernelC, 4, 64, 0, { 1 });
+    rt.launch_kernel(&s1, &kKernelB, 4, 64, 0, { 2 });
+    rt.launch_kernel(&s0, &kKernelA, 4, 64, 0, { 3 });
+    RadTape t2 = eng.tape_end(1);
+    CHECK(t2 != nullptr);
+
+    char why[256] = {};
+    CHECK(eng.tape_diff(t1, t2, why, static_cast<int>(sizeof why)) == -1);
+
+    /* Verify a real mismatch across different stretch counts is STILL detected! */
+    CHECK(eng.tape_begin() == RAD_OK);
+    rt.launch_kernel(&s0, &kKernelC, 4, 64, 0, { 1 });
+    rt.launch_kernel(&s1, &kKernelB, 4, 64, 0, { 2 });
+    rt.launch_kernel(&s0, &kKernelA, 4, 64, 0, { 99 }); /* arg differs */
+    RadTape t3 = eng.tape_end(1);
+    CHECK(t3 != nullptr);
+    CHECK(eng.tape_diff(t1, t3, why, static_cast<int>(sizeof why)) >= 0);
+
+    eng.tape_destroy(t1);
+    eng.tape_destroy(t2);
+    eng.tape_destroy(t3);
+}
+
+TEST(identical_parallel_nodes_with_distinct_children_canonicalize_invariantly) {
+    MockRuntime rt;
+    Engine eng(MockTapeOps{ &rt });
+    MockStream s0{ 0 }, s1{ 1 };
+    eng.set_stream(&s0, &s1);
+
+    /* Two parallel Empty nodes (identical NodeDesc!) feeding distinct children (kKernelA on s0,
+     * kKernelC on s1). Reverse cudaGraphGetNodes enumeration on Pass 2 must STILL produce the
+     * exact same canonical node indices and edges! */
+    rt.permute_get_nodes = false;
+    CHECK(eng.tape_begin() == RAD_OK);
+    rt.launch_empty(&s0);
+    rt.launch_kernel(&s0, &kKernelA, 4, 64, 0, { 1 });
+    rt.launch_empty(&s1);
+    rt.launch_kernel(&s1, &kKernelC, 4, 64, 0, { 2 });
+    RadTape t1 = eng.tape_end(1);
+    CHECK(t1 != nullptr);
+
+    rt.permute_get_nodes = true;
+    CHECK(eng.tape_begin() == RAD_OK);
+    rt.launch_empty(&s0);
+    rt.launch_kernel(&s0, &kKernelA, 4, 64, 0, { 1 });
+    rt.launch_empty(&s1);
+    rt.launch_kernel(&s1, &kKernelC, 4, 64, 0, { 2 });
+    RadTape t2 = eng.tape_end(1);
+    CHECK(t2 != nullptr);
+
+    char why[256] = {};
+    CHECK(eng.tape_diff(t1, t2, why, static_cast<int>(sizeof why)) == -1);
+
+    eng.tape_destroy(t1);
+    eng.tape_destroy(t2);
+}
+
+TEST(opaque_other_node_refuses_tape_at_end_without_dropping_work) {
+    MockRuntime rt;
+    Engine eng(MockTapeOps{ &rt });
+    MockStream s0{ 0 };
+    eng.set_stream(&s0);
+
+    CHECK(eng.tape_begin() == RAD_OK);
+    rt.launch_kernel(&s0, &kKernelA, 4, 64, 0, { 1 });
+    rt.launch_other(&s0, 42);
+    RadTape t = eng.tape_end(1);
+    CHECK(t == nullptr);
+    CHECK(rt.total_kernels_executed == 1);
+    CHECK(rt.last_error.find("opaque") != std::string::npos);
 
     eng.tape_reap();
     CHECK(rt.live_graphs.empty());

@@ -347,6 +347,7 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
      * refreshes it on this lane with whatever the mover has changed by then. */
     if (rec_) {
         tape_cut();
+        if (step_status_ < 0) return step_status_;
         TapeStep st;
         st.kind = kTapeTable;
         st.lane = (uint8_t)lane_;

@@ -659,9 +659,12 @@ const char* pgets(const RadParam* p, int n_p, const char* k) {
 
 int build_inst(BwArInst* in, long long group, int rank, int world, int64_t max_numel,
                int dtype_code, int host) {
-    if (world < 2 || world > bw_ar::kMaxRanks) return RAD_E_SHAPE;
+    if (world != 2 && world != 3 && world != 4 && world != 8) return RAD_E_SHAPE;
     if (rank < 0 || rank >= world) return RAD_E_INVAL;
     if (max_numel <= 0) return RAD_E_INVAL;
+
+    const int64_t sb = bw_ar::slot_bytes_for(max_numel, dtype_code);
+    if (sb <= 0) return RAD_E_SHAPE;
 
     in->group         = group;
     in->rank          = rank;
@@ -670,7 +673,7 @@ int build_inst(BwArInst* in, long long group, int rank, int world, int64_t max_n
     in->esize         = bw_ar::dtype_esize(dtype_code);
     in->host          = host;
     in->max_numel     = max_numel;
-    in->slot_bytes    = static_cast<size_t>(bw_ar::slot_bytes_for(max_numel, dtype_code));
+    in->slot_bytes    = static_cast<size_t>(sb);
     in->slot_stride16 = in->slot_bytes / 16u;
     in->max_blocks    = bw_ar::kMaxBlocks;
 
@@ -1038,7 +1041,7 @@ int ar_rmsnorm_init_impl(const RadParam* p, int n_p, int rank, int world, int ho
     if (ws_param != world) return RAD_E_SHAPE;
     if (world != 2 && world != 3 && world != 4 && world != 8) return RAD_E_SHAPE;
     const long long wire = pgeti_hi(p, n_p, "wire", 0);
-    if (wire != 0 && wire != 6) return RAD_E_UNSUPPORTED;
+    if (wire != 0) return RAD_E_UNSUPPORTED;
     const long long M = pgeti_hi(p, n_p, "M", 0);
     const long long K = pgeti_hi(p, n_p, "n", 0);
     if (M <= 0 || K <= 0 || (K % 8) != 0 || M > LLONG_MAX / K) return RAD_E_SHAPE;
@@ -1139,6 +1142,7 @@ int bw_rad_all_reduce_twoshot(const RadArgs* a, RadStream s) {
 int bw_rad_ar_rmsnorm(const RadArgs* a, RadStream s) {
     const auto* in = static_cast<const BwArInst*>(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
 
     const RadTensor* x   = rad_arg_in(a, 0);
     const RadTensor* res = rad_arg_in(a, 1); /* optional */
@@ -1169,7 +1173,7 @@ int bw_rad_ar_rmsnorm(const RadArgs* a, RadStream s) {
     if (res && y->data == res->data && y->stride[0] != res->stride[0]) return RAD_E_STRIDE;
 
     const int64_t wire = rad_args_geti_or(a, "wire", 0);
-    if (wire != 0 && wire != 6) return RAD_E_UNSUPPORTED;
+    if (wire != 0) return RAD_E_UNSUPPORTED;
 
     const float eps  = static_cast<float>(rad_args_getf_or(a, "eps", 1e-6));
     const float wadd = static_cast<float>(rad_args_getf_or(a, "wadd", 0.0));

@@ -678,6 +678,7 @@ private:
      * play step, appends `st` on this lane, and runs `run` with the device tape paused. */
     template <class F> int tape_host(TapeStep st, F&& run) {
         tape_cut();
+        if (step_status_ < 0) return step_status_;
         st.lane = (uint8_t)lane_;
         rec_->steps.push_back(st);
         tape_pause(true);

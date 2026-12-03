@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -118,19 +119,21 @@ struct GraphSnapshot {
 };
 
 /* Deterministic strict-weak ordering on NodeDesc used to break ties during topological
- * canonicalization of captured DAGs. */
+ * canonicalization of captured DAGs. Uses std::less<const void*> for well-defined total order
+ * on unrelated pointers. */
 inline bool node_desc_less(const NodeDesc& a, const NodeDesc& b) {
+    const std::less<const void*> ptr_less{};
     if (a.kind != b.kind) return a.kind < b.kind;
-    if (a.func != b.func) return a.func < b.func;
+    if (a.func != b.func) return ptr_less(a.func, b.func);
     for (int i = 0; i < 3; ++i) if (a.grid[i] != b.grid[i]) return a.grid[i] < b.grid[i];
     for (int i = 0; i < 3; ++i) if (a.block[i] != b.block[i]) return a.block[i] < b.block[i];
     if (a.smem_bytes != b.smem_bytes) return a.smem_bytes < b.smem_bytes;
     if (a.has_arg_bytes != b.has_arg_bytes) return a.has_arg_bytes < b.has_arg_bytes;
     if (a.arg_bytes != b.arg_bytes) return a.arg_bytes < b.arg_bytes;
-    if (a.dst_ptr != b.dst_ptr) return a.dst_ptr < b.dst_ptr;
-    if (a.src_ptr != b.src_ptr) return a.src_ptr < b.src_ptr;
-    if (a.dst_array != b.dst_array) return a.dst_array < b.dst_array;
-    if (a.src_array != b.src_array) return a.src_array < b.src_array;
+    if (a.dst_ptr != b.dst_ptr) return ptr_less(a.dst_ptr, b.dst_ptr);
+    if (a.src_ptr != b.src_ptr) return ptr_less(a.src_ptr, b.src_ptr);
+    if (a.dst_array != b.dst_array) return ptr_less(a.dst_array, b.dst_array);
+    if (a.src_array != b.src_array) return ptr_less(a.src_array, b.src_array);
     for (int i = 0; i < 3; ++i) if (a.src_pos[i] != b.src_pos[i]) return a.src_pos[i] < b.src_pos[i];
     for (int i = 0; i < 3; ++i) if (a.dst_pos[i] != b.dst_pos[i]) return a.dst_pos[i] < b.dst_pos[i];
     if (a.src_pitch != b.src_pitch) return a.src_pitch < b.src_pitch;
@@ -141,21 +144,69 @@ inline bool node_desc_less(const NodeDesc& a, const NodeDesc& b) {
     if (a.copy_kind != b.copy_kind) return a.copy_kind < b.copy_kind;
     if (a.fill_val != b.fill_val) return a.fill_val < b.fill_val;
     if (a.elem_size != b.elem_size) return a.elem_size < b.elem_size;
-    if (a.host_fn != b.host_fn) return a.host_fn < b.host_fn;
+    if (a.host_fn != b.host_fn) return ptr_less(a.host_fn, b.host_fn);
     if (a.is_host_memset != b.is_host_memset) return a.is_host_memset < b.is_host_memset;
     if (a.is_host_memset) {
-        if (a.host_memset.dst != b.host_memset.dst) return a.host_memset.dst < b.host_memset.dst;
-        if (a.host_memset.value != b.host_memset.value) return a.host_memset.value < b.host_memset.value;
-        if (a.host_memset.bytes != b.host_memset.bytes) return a.host_memset.bytes < b.host_memset.bytes;
+        if (a.host_memset.dst != b.host_memset.dst)
+            return ptr_less(a.host_memset.dst, b.host_memset.dst);
+        if (a.host_memset.value != b.host_memset.value)
+            return a.host_memset.value < b.host_memset.value;
+        if (a.host_memset.bytes != b.host_memset.bytes)
+            return a.host_memset.bytes < b.host_memset.bytes;
     } else if (a.host_data != b.host_data) {
-        return a.host_data < b.host_data;
+        return ptr_less(a.host_data, b.host_data);
     }
-    if (a.event_ptr != b.event_ptr) return a.event_ptr < b.event_ptr;
+    if (a.event_ptr != b.event_ptr) return ptr_less(a.event_ptr, b.event_ptr);
     return a.other_type < b.other_type;
 }
 
+inline uint64_t hash_mix_u64(uint64_t h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+inline uint64_t hash_node_desc(const NodeDesc& a) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h = hash_mix_u64(h, static_cast<uint64_t>(a.kind));
+    h = hash_mix_u64(h, reinterpret_cast<uintptr_t>(a.func));
+    for (int i = 0; i < 3; ++i) h = hash_mix_u64(h, a.grid[i]);
+    for (int i = 0; i < 3; ++i) h = hash_mix_u64(h, a.block[i]);
+    h = hash_mix_u64(h, a.smem_bytes);
+    h = hash_mix_u64(h, a.has_arg_bytes ? 1ULL : 0ULL);
+    h = hash_mix_u64(h, a.arg_bytes.size());
+    for (uint8_t b : a.arg_bytes) h = hash_mix_u64(h, b);
+    h = hash_mix_u64(h, reinterpret_cast<uintptr_t>(a.dst_ptr));
+    h = hash_mix_u64(h, reinterpret_cast<uintptr_t>(a.src_ptr));
+    h = hash_mix_u64(h, reinterpret_cast<uintptr_t>(a.dst_array));
+    h = hash_mix_u64(h, reinterpret_cast<uintptr_t>(a.src_array));
+    for (int i = 0; i < 3; ++i) h = hash_mix_u64(h, a.src_pos[i]);
+    for (int i = 0; i < 3; ++i) h = hash_mix_u64(h, a.dst_pos[i]);
+    h = hash_mix_u64(h, a.src_pitch);
+    h = hash_mix_u64(h, a.dst_pitch);
+    h = hash_mix_u64(h, a.width);
+    h = hash_mix_u64(h, a.height);
+    h = hash_mix_u64(h, a.depth);
+    h = hash_mix_u64(h, static_cast<uint64_t>(a.copy_kind));
+    h = hash_mix_u64(h, static_cast<uint64_t>(a.fill_val));
+    h = hash_mix_u64(h, a.elem_size);
+    h = hash_mix_u64(h, reinterpret_cast<uintptr_t>(a.host_fn));
+    h = hash_mix_u64(h, a.is_host_memset ? 1ULL : 0ULL);
+    if (a.is_host_memset) {
+        h = hash_mix_u64(h, reinterpret_cast<uintptr_t>(a.host_memset.dst));
+        h = hash_mix_u64(h, static_cast<uint64_t>(a.host_memset.value));
+        h = hash_mix_u64(h, a.host_memset.bytes);
+    } else {
+        h = hash_mix_u64(h, reinterpret_cast<uintptr_t>(a.host_data));
+    }
+    h = hash_mix_u64(h, reinterpret_cast<uintptr_t>(a.event_ptr));
+    h = hash_mix_u64(h, static_cast<uint64_t>(a.other_type));
+    return h;
+}
+
 /* Reorder `snap.nodes` and remap `snap.edges` into a deterministic topological order so
- * `tape_diff` is independent of arbitrary `cudaGraphGetNodes` enumeration order. */
+ * `tape_diff` is independent of arbitrary `cudaGraphGetNodes` enumeration order.
+ * Breaks ties between parallel nodes with identical NodeDesc using a bottom-up descendant DAG
+ * signature so differing downstream topologies never swap indices under permuted enumeration. */
 inline void canonicalize_snapshot(GraphSnapshot* snap) {
     if (!snap || snap->nodes.size() <= 1) {
         if (snap) std::sort(snap->edges.begin(), snap->edges.end());
@@ -175,8 +226,45 @@ inline void canonicalize_snapshot(GraphSnapshot* snap) {
         }
     }
 
+    /* Pass 1: plain topological order for bottom-up descendant signature computation. */
+    std::vector<int> indeg_tmp = indeg;
+    std::queue<int> q;
+    for (size_t i = 0; i < n; ++i) {
+        if (indeg_tmp[i] == 0) q.push(static_cast<int>(i));
+    }
+    std::vector<int> topo;
+    topo.reserve(n);
+    while (!q.empty()) {
+        const int u = q.front();
+        q.pop();
+        topo.push_back(u);
+        for (int v : adj[static_cast<size_t>(u)]) {
+            if (--indeg_tmp[static_cast<size_t>(v)] == 0) q.push(v);
+        }
+    }
+    if (topo.size() != n) {
+        /* Defensive fallback (CUDA graphs are always acyclic). */
+        std::sort(snap->edges.begin(), snap->edges.end());
+        return;
+    }
+
+    std::vector<uint64_t> sig(n, 0);
+    std::vector<uint64_t> child_sigs;
+    for (size_t ri = n; ri > 0; --ri) {
+        const size_t u = static_cast<size_t>(topo[ri - 1]);
+        uint64_t h = hash_node_desc(snap->nodes[u]);
+        child_sigs.clear();
+        child_sigs.reserve(adj[u].size());
+        for (int v : adj[u]) child_sigs.push_back(sig[static_cast<size_t>(v)]);
+        std::sort(child_sigs.begin(), child_sigs.end());
+        h = hash_mix_u64(h, child_sigs.size());
+        for (uint64_t cs : child_sigs) h = hash_mix_u64(h, cs);
+        sig[u] = h;
+    }
+
+    /* Pass 2: canonical Kahn min-heap ordered by (NodeDesc, descendant signature). */
     auto cmp = [&](int lhs, int rhs) {
-        /* priority_queue pops the largest element, so invert `node_desc_less` for min-heap. */
+        /* priority_queue pops the largest element, so invert ordering for min-heap. */
         if (node_desc_less(snap->nodes[static_cast<size_t>(lhs)],
                            snap->nodes[static_cast<size_t>(rhs)])) {
             return false;
@@ -184,6 +272,9 @@ inline void canonicalize_snapshot(GraphSnapshot* snap) {
         if (node_desc_less(snap->nodes[static_cast<size_t>(rhs)],
                            snap->nodes[static_cast<size_t>(lhs)])) {
             return true;
+        }
+        if (sig[static_cast<size_t>(lhs)] != sig[static_cast<size_t>(rhs)]) {
+            return sig[static_cast<size_t>(lhs)] > sig[static_cast<size_t>(rhs)];
         }
         return lhs > rhs;
     };
@@ -203,7 +294,6 @@ inline void canonicalize_snapshot(GraphSnapshot* snap) {
         }
     }
     if (order.size() != n) {
-        /* Defensive fallback (CUDA graphs are always acyclic). */
         std::sort(snap->edges.begin(), snap->edges.end());
         return;
     }
@@ -395,6 +485,7 @@ public:
     struct Tape {
         uint64_t                                        magic           = kCudaTapeMagic;
         StreamT                                         primary         = nullptr;
+        StreamT                                         secondary       = nullptr;
         uint32_t                                        primary_qid     = 0;
         std::vector<Stretch>                            stretches;
         int                                             total_records   = 0;
@@ -403,8 +494,10 @@ public:
         EventT                                          last_play_ev    = nullptr;
         EventT                                          fork_ev         = nullptr;
         EventT                                          join_ev         = nullptr;
+        EventT                                          lane_sync_ev    = nullptr;
         bool                                            launched        = false;
         bool                                            play_ev_pending = false;
+        int                                             commit_err      = RAD_OK;
         std::string                                     bad;
     };
 
@@ -468,8 +561,15 @@ public:
         if (ts.bound_primary == s)   ts.bound_primary   = nullptr;
         if (ts.bound_secondary == s) ts.bound_secondary = nullptr;
         if (ts.active.secondary == s) ts.active.secondary = nullptr;
+        if (ts.active.tape && ts.active.tape->secondary == s) ts.active.tape->secondary = nullptr;
         auto& af = ts.active.all_forked;
         af.erase(std::remove(af.begin(), af.end(), s), af.end());
+    }
+
+    void forget_event(EventT e) {
+        auto it = tls_map().find(this);
+        if (it == tls_map().end()) return;
+        it->second.active.ev_stream.erase(e);
     }
 
     void set_stream(StreamT primary, StreamT secondary = nullptr) {
@@ -478,7 +578,20 @@ public:
         ts.bound_secondary = (secondary != primary) ? secondary : nullptr;
         if (ts.active.tape) {
             ts.active.secondary = ts.bound_secondary;
-            if (ts.active.secondary) track_forked(ts.active, ts.active.secondary);
+            if (ts.bound_secondary) ts.active.tape->secondary = ts.bound_secondary;
+            if (ts.active.secondary && ts.active.capturing && ts.active.tape->fork_ev) {
+                bool side_active = false;
+                if (ops_.stream_is_capturing(ts.active.secondary, &side_active) == RAD_OK && !side_active) {
+                    const int rrc = ops_.record_event_internal(ts.active.tape->fork_ev, ts.active.primary);
+                    const int wrc = (rrc == RAD_OK)
+                                        ? ops_.wait_event_internal(ts.active.secondary, ts.active.tape->fork_ev)
+                                        : rrc;
+                    if (wrc != RAD_OK && ts.active.tape->bad.empty()) {
+                        ts.active.tape->bad = "failed to fork secondary stream mid-stretch";
+                    }
+                }
+                track_forked(ts.active, ts.active.secondary);
+            }
         }
     }
 
@@ -525,13 +638,24 @@ public:
         if (dst != ts.active.primary) track_forked(ts.active, dst);
     }
 
-    void note_uncapturable(StreamT s, const char* reason) {
+    /* Flush and commit any active capture stretch BEFORE executing an uncapturable op
+     * (`rad_stream_sync`, `rad_event_sync`, pageable `rad_memcpy_async`) so CUDA stream capture is
+     * never invalidated and zero previously captured GPU ops are dropped. Keeps `t->bad` set so
+     * capture stays disabled for the rest of the pass and `tape_end(1)` cleanly refuses the tape. */
+    int note_uncapturable(StreamT s, const char* reason) {
         ThreadState& ts = tls();
-        if (!ts.active.tape || !ts.active.capturing || ts.active.pause_depth > 0) return;
-        if (s != nullptr && !is_capturing_stream(s)) return;
-        if (ts.active.tape->bad.empty()) {
-            ts.active.tape->bad = reason ? reason : "uncapturable device operation";
+        if (!ts.active.tape || !ts.active.capturing || ts.active.pause_depth > 0) return RAD_OK;
+        if (s != nullptr && !is_capturing_stream(s)) return RAD_OK;
+        Tape* t = ts.active.tape;
+        if (t->bad.empty()) {
+            t->bad = reason ? reason : "uncapturable device operation";
         }
+        const int rc = close_stretch_locked(ts.active, /*launch_now=*/true);
+        if (rc != RAD_OK) {
+            if (t->commit_err == RAD_OK) t->commit_err = rc;
+            return rc;
+        }
+        return RAD_OK;
     }
 
     int tape_begin() {
@@ -547,10 +671,12 @@ public:
         auto* t = new (std::nothrow) Tape();
         if (!t) return RAD_E_NOMEM;
         t->primary     = ts.bound_primary;
+        t->secondary   = ts.bound_secondary;
         t->primary_qid = stream_id(t->primary);
         if (ops_.create_event(&t->last_play_ev) != RAD_OK ||
             ops_.create_event(&t->fork_ev) != RAD_OK ||
-            ops_.create_event(&t->join_ev) != RAD_OK) {
+            ops_.create_event(&t->join_ev) != RAD_OK ||
+            ops_.create_event(&t->lane_sync_ev) != RAD_OK) {
             free_tape_now(t);
             return RAD_E_DEVICE;
         }
@@ -578,6 +704,7 @@ public:
     int tape_mark() {
         ThreadState& ts = tls();
         if (!ts.active.tape) return RAD_E_STATE;
+        if (ts.active.tape->commit_err != RAD_OK) return ts.active.tape->commit_err;
         int live = 0;
         if (ts.active.capturing && ts.active.pause_depth == 0) {
             const int rc = ops_.capture_node_count(ts.active.primary, &live);
@@ -591,11 +718,12 @@ public:
     }
 
     /* Close and immediately launch the current stretch at a host-work seam, then restart capture
-     * if unpaused and the tape is still recordable. Returns negative error if captured work could
-     * not be committed to the GPU (preventing silent dropped ops). */
+     * if unpaused and the tape is still recordable. Returns negative error if this or an earlier
+     * stretch (e.g. inside tape_pause or note_uncapturable) failed to commit to the GPU. */
     int tape_cut() {
         ThreadState& ts = tls();
         if (!ts.active.tape) return RAD_E_STATE;
+        if (ts.active.tape->commit_err != RAD_OK) return ts.active.tape->commit_err;
         if (ts.active.capturing) {
             const int rc = close_stretch_locked(ts.active, /*launch_now=*/true);
             if (rc != RAD_OK) {
@@ -619,14 +747,17 @@ public:
         if (on) {
             if (ts.active.pause_depth == 0 && ts.active.capturing) {
                 const int rc = close_stretch_locked(ts.active, /*launch_now=*/true);
-                if (rc != RAD_OK && ts.active.tape->bad.empty()) {
-                    ts.active.tape->bad = "failed to close CUDA graph stretch on pause";
+                if (rc != RAD_OK) {
+                    if (ts.active.tape->commit_err == RAD_OK) ts.active.tape->commit_err = rc;
+                    if (ts.active.tape->bad.empty())
+                        ts.active.tape->bad = "failed to close CUDA graph stretch on pause";
                 }
             }
             ++ts.active.pause_depth;
         } else if (ts.active.pause_depth > 0) {
             --ts.active.pause_depth;
-            if (ts.active.pause_depth == 0 && !ts.active.capturing && ts.active.tape->bad.empty()) {
+            if (ts.active.pause_depth == 0 && !ts.active.capturing &&
+                ts.active.tape->bad.empty() && ts.active.tape->commit_err == RAD_OK) {
                 const int brc = begin_stretch_locked(ts.active);
                 if (brc != RAD_OK && ts.active.tape->bad.empty()) {
                     ts.active.tape->bad = "failed to resume CUDA graph capture after pause";
@@ -755,23 +886,28 @@ public:
         ThreadState& ts = tls();
         const bool had_outer = (ts.active.tape != nullptr);
         if (had_outer) tape_pause(1);
-        int rc = RAD_OK;
+        const StreamT sec = t->secondary ? t->secondary : ts.bound_secondary;
+        int rc = sync_secondary_to_primary(t, t->primary, sec);
         StreamT last_stream = nullptr;
-        for (size_t idx = first; idx <= last; ++idx) {
-            const Stretch& st = t->stretches[idx];
-            rc = ops_.launch(st.exec, st.stream);
-            if (rc != RAD_OK) break;
-            t->launched = true;
-            last_stream = st.stream;
+        if (rc == RAD_OK) {
+            for (size_t idx = first; idx <= last; ++idx) {
+                const Stretch& st = t->stretches[idx];
+                rc = ops_.launch(st.exec, st.stream);
+                if (rc != RAD_OK) break;
+                t->launched = true;
+                last_stream = st.stream;
+            }
         }
-        /* Always arm last_play_ev whenever at least one stretch launched, even if a later stretch
-         * failed, so deferred retirement never frees in-flight exec/host_memset payloads early. */
+        /* Always order primary -> secondary and arm last_play_ev whenever at least one stretch
+         * launched, even if a later stretch failed, so live lane-1 work never races with the
+         * launched graph and deferred retirement never frees in-flight handles early. */
         if (last_stream) {
+            if (sync_primary_to_secondary(t, last_stream, sec) != RAD_OK) {
+                (void)ops_.sync_stream(last_stream);
+            }
             if (t->last_play_ev && ops_.record_event_external(t->last_play_ev, last_stream) == RAD_OK) {
                 t->play_ev_pending = true;
             } else {
-                /* If completion event recording failed, synchronize immediately so the launched
-                 * stretch has completed before any future destruction. */
                 (void)ops_.sync_stream(last_stream);
                 t->play_ev_pending = false;
             }
@@ -791,41 +927,9 @@ public:
         };
         if (!a || !b) return say(0, "a null tape");
 
-        /* Compare flattened canonicalized records across stretches so a one-time mid-stretch
-         * `tape_pause` on pass #1 (which splits a stretch without changing Ctx's kTapePlay range)
-         * does not cause a false audit mismatch against pass #2. */
-        const int n = std::min(a->total_records, b->total_records);
-        size_t sa_idx = 0, sb_idx = 0;
-        for (int i = 0; i < n; ++i) {
-            while (sa_idx < a->stretches.size() && i >= a->stretches[sa_idx].rec_end) ++sa_idx;
-            while (sb_idx < b->stretches.size() && i >= b->stretches[sb_idx].rec_end) ++sb_idx;
-            if (sa_idx >= a->stretches.size() || sb_idx >= b->stretches.size()) {
-                return say(i, "internal stretch index out of bounds");
-            }
-            const Stretch& sa = a->stretches[sa_idx];
-            const Stretch& sb = b->stretches[sb_idx];
-            if (sa.stream != sb.stream) {
-                char buf[192];
-                std::snprintf(buf, sizeof buf, "stream %u against %u", sa.queue_id, sb.queue_id);
-                return say(i, buf);
-            }
-            const NodeDesc& na = sa.snap.nodes[static_cast<size_t>(i - sa.rec_begin)];
-            const NodeDesc& nb = sb.snap.nodes[static_cast<size_t>(i - sb.rec_begin)];
-            char nwhy[384] = {};
-            if (!node_desc_equal(na, nb, nwhy, static_cast<int>(sizeof nwhy))) {
-                return say(i, nwhy);
-            }
-        }
-        if (a->total_records != b->total_records) {
-            char buf[192];
-            std::snprintf(buf, sizeof buf, "%d records against %d",
-                          a->total_records, b->total_records);
-            return say(n, buf);
-        }
-
-        /* When stretch boundaries match, also verify canonical DAG edge topology per stretch. */
-        if (a->stretches.size() == b->stretches.size()) {
-            bool same_bounds = true;
+        /* Determine whether both tapes share identical stretch boundaries (99.99% of audits). */
+        bool same_bounds = (a->stretches.size() == b->stretches.size());
+        if (same_bounds) {
             for (size_t si = 0; si < a->stretches.size(); ++si) {
                 if (a->stretches[si].rec_begin != b->stretches[si].rec_begin ||
                     a->stretches[si].rec_end   != b->stretches[si].rec_end) {
@@ -833,18 +937,73 @@ public:
                     break;
                 }
             }
-            if (same_bounds) {
-                for (size_t si = 0; si < a->stretches.size(); ++si) {
-                    if (a->stretches[si].snap.edges != b->stretches[si].snap.edges) {
-                        char buf[192];
-                        std::snprintf(buf, sizeof buf,
-                                      "stretch %zu graph edges differ (%zu against %zu)",
-                                      si, a->stretches[si].snap.edges.size(),
-                                      b->stretches[si].snap.edges.size());
-                        return say(a->stretches[si].rec_begin, buf);
+        }
+
+        if (same_bounds) {
+            for (size_t si = 0; si < a->stretches.size(); ++si) {
+                const Stretch& sa = a->stretches[si];
+                const Stretch& sb = b->stretches[si];
+                if (sa.stream != sb.stream) {
+                    char buf[192];
+                    std::snprintf(buf, sizeof buf, "stream %u against %u",
+                                  sa.queue_id, sb.queue_id);
+                    return say(sa.rec_begin, buf);
+                }
+                const size_t n = std::min(sa.snap.nodes.size(), sb.snap.nodes.size());
+                for (size_t j = 0; j < n; ++j) {
+                    char nwhy[384] = {};
+                    if (!node_desc_equal(sa.snap.nodes[j], sb.snap.nodes[j],
+                                         nwhy, static_cast<int>(sizeof nwhy))) {
+                        return say(sa.rec_begin + static_cast<int>(j), nwhy);
                     }
                 }
+                if (sa.snap.edges != sb.snap.edges) {
+                    char buf[192];
+                    std::snprintf(buf, sizeof buf,
+                                  "stretch %zu graph edges differ (%zu against %zu)",
+                                  si, sa.snap.edges.size(), sb.snap.edges.size());
+                    return say(sa.rec_begin, buf);
+                }
             }
+            return -1;
+        }
+
+        /* Stretch boundaries differ (e.g. a one-time mid-stretch `tape_pause` on pass #1 with
+         * dual lanes active split one stretch while pass #2 kept it whole). Compare the global
+         * sorted multiset of captured NodeDescs + primary stream identity so independent dual-lane
+         * topological reorderings across the pause seam cannot trigger a false audit failure,
+         * while any differing kernel/arg/copy/event is still caught deterministically. */
+        if (a->primary != b->primary) {
+            char buf[192];
+            std::snprintf(buf, sizeof buf, "stream %u against %u",
+                          a->primary_qid, b->primary_qid);
+            return say(0, buf);
+        }
+        std::vector<const NodeDesc*> va, vb;
+        va.reserve(static_cast<size_t>(a->total_records));
+        vb.reserve(static_cast<size_t>(b->total_records));
+        for (const Stretch& st : a->stretches) {
+            for (const NodeDesc& nd : st.snap.nodes) va.push_back(&nd);
+        }
+        for (const Stretch& st : b->stretches) {
+            for (const NodeDesc& nd : st.snap.nodes) vb.push_back(&nd);
+        }
+        auto ptr_cmp = [](const NodeDesc* x, const NodeDesc* y) {
+            return node_desc_less(*x, *y);
+        };
+        std::sort(va.begin(), va.end(), ptr_cmp);
+        std::sort(vb.begin(), vb.end(), ptr_cmp);
+        const size_t n = std::min(va.size(), vb.size());
+        for (size_t i = 0; i < n; ++i) {
+            char nwhy[384] = {};
+            if (!node_desc_equal(*va[i], *vb[i], nwhy, static_cast<int>(sizeof nwhy))) {
+                return say(static_cast<int>(i), nwhy);
+            }
+        }
+        if (va.size() != vb.size()) {
+            char buf[192];
+            std::snprintf(buf, sizeof buf, "%zu records against %zu", va.size(), vb.size());
+            return say(static_cast<int>(n), buf);
         }
         return -1;
     }
@@ -914,9 +1073,28 @@ private:
         }
     }
 
+    int sync_secondary_to_primary(Tape* t, StreamT primary, StreamT secondary) {
+        if (!secondary || secondary == primary || !t || !t->lane_sync_ev) return RAD_OK;
+        const int rrc = ops_.record_event_external(t->lane_sync_ev, secondary);
+        if (rrc != RAD_OK) return rrc;
+        return ops_.wait_event_external(primary, t->lane_sync_ev);
+    }
+
+    int sync_primary_to_secondary(Tape* t, StreamT primary, StreamT secondary) {
+        if (!secondary || secondary == primary || !t || !t->lane_sync_ev) return RAD_OK;
+        const int rrc = ops_.record_event_external(t->lane_sync_ev, primary);
+        if (rrc != RAD_OK) return rrc;
+        return ops_.wait_event_external(secondary, t->lane_sync_ev);
+    }
+
     int begin_stretch_locked(ActiveCapture& ac) {
         ac.ev_stream.clear();
         ac.all_forked.clear();
+        /* Order the upcoming graph strictly after any live work previously issued on secondary
+         * (e.g. paused/inter-stretch resolve_weight, table_refresh, or kvstage_run on lane1_). */
+        const int s_rc = sync_secondary_to_primary(ac.tape, ac.primary, ac.secondary);
+        if (s_rc != RAD_OK) return s_rc;
+
         const int rc = ops_.begin_capture(ac.primary);
         if (rc != RAD_OK) return rc;
         ac.capturing = true;
@@ -945,6 +1123,12 @@ private:
         Tape* t = ac.tape;
         if (!t) return RAD_E_STATE;
 
+        auto fail_commit = [&](int rc) {
+            const int err_rc = (rc != RAD_OK) ? rc : RAD_E_DEVICE;
+            if (launch_now && t->commit_err == RAD_OK) t->commit_err = err_rc;
+            return err_rc;
+        };
+
         /* Unconditionally join every forked side stream back into `primary` via an internal
          * zero-node dependency edge before ending capture, handling both unjoined work and
          * post-join reuse on `lane1_`. */
@@ -969,7 +1153,7 @@ private:
         const int erc = ops_.end_capture(ac.primary, &g);
         if (erc != RAD_OK || !g) {
             if (g) ops_.destroy_graph(g);
-            return erc != RAD_OK ? erc : RAD_E_DEVICE;
+            return fail_commit(erc);
         }
 
         /* Discarding an unlaunched stretch because the step already failed (keep == 0). */
@@ -991,6 +1175,12 @@ private:
             ops_.destroy_graph(g);
             return RAD_OK;
         } else {
+            for (const NodeDesc& nd : snap.nodes) {
+                if (nd.kind == NodeKind::Other) {
+                    if (t->bad.empty()) t->bad = "unsupported opaque CUDA graph node type";
+                    break;
+                }
+            }
             canonicalize_snapshot(&snap);
         }
 
@@ -999,17 +1189,22 @@ private:
         if (inst_rc != RAD_OK || !exec) {
             if (exec) ops_.destroy_exec(exec);
             ops_.destroy_graph(g);
-            return inst_rc != RAD_OK ? inst_rc : RAD_E_DEVICE;
+            return fail_commit(inst_rc);
         }
 
         const int lrc = ops_.launch(exec, ac.primary);
         if (lrc != RAD_OK) {
             ops_.destroy_exec(exec);
             ops_.destroy_graph(g);
-            return lrc;
+            return fail_commit(lrc);
         }
 
         t->launched = true;
+        /* Order any subsequent live work on secondary (lane1_) after this graph launch so
+         * paused/inter-stretch table_refresh or kvstage_run cannot race with the graph. */
+        if (sync_primary_to_secondary(t, ac.primary, ac.secondary) != RAD_OK) {
+            (void)ops_.sync_stream(ac.primary);
+        }
         if (t->last_play_ev && ops_.record_event_external(t->last_play_ev, ac.primary) == RAD_OK) {
             t->play_ev_pending = true;
         } else {
@@ -1047,6 +1242,7 @@ private:
             if (st.exec)  ops_.destroy_exec(st.exec);
             if (st.graph) ops_.destroy_graph(st.graph);
         }
+        if (t->lane_sync_ev) ops_.destroy_event(t->lane_sync_ev);
         if (t->join_ev)      ops_.destroy_event(t->join_ev);
         if (t->fork_ev)      ops_.destroy_event(t->fork_ev);
         if (t->last_play_ev) ops_.destroy_event(t->last_play_ev);

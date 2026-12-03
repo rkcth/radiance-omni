@@ -33,10 +33,13 @@ constexpr int dtype_esize(int dtype_code) {
     return dtype_code == 2 ? 4 : 2;
 }
 
-/* Per-slot byte capacity (16-byte aligned, minimum 16 bytes) for `max_numel` elements. */
+/* Per-slot byte capacity (16-byte aligned, minimum 16 bytes) for `max_numel` elements.
+ * Returns 0 on signed overflow so callers can reject oversized allocations cleanly. */
 constexpr int64_t slot_bytes_for(int64_t max_numel, int dtype_code) {
-    const int64_t raw = max_numel * static_cast<int64_t>(dtype_esize(dtype_code));
-    return raw <= 0 ? 16LL : align16(raw);
+    if (max_numel <= 0) return 16LL;
+    const int64_t es = static_cast<int64_t>(dtype_esize(dtype_code));
+    if (max_numel > (INT64_MAX - 15LL) / es) return 0LL;
+    return align16(max_numel * es);
 }
 
 /* Number of scratch slots per rank: double-buffered (parity 0/1) x source rank slots.

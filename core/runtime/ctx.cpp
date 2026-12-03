@@ -660,6 +660,7 @@ int Ctx::route_flush() {
 int Ctx::route_report(int layer, const RadRouting* r) {
     if (rec_ && r) {
         tape_cut();
+        if (step_status_ < 0) return step_status_;
         TapeStep st;
         st.kind = kTapeRoute;
         st.a = (int32_t)rec_->route.size();

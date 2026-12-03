@@ -104,6 +104,9 @@ TEST(slot_sizing_and_counts) {
     CHECK(bw_ar::slot_bytes_for(4, 2) == 16);
     CHECK(bw_ar::slot_bytes_for(5, 2) == 32);
     CHECK(bw_ar::slot_bytes_for(4096 * 5120LL, 0) == 4096LL * 5120LL * 2LL);
+    /* Signed overflow guard returns 0 cleanly. */
+    CHECK(bw_ar::slot_bytes_for(INT64_MAX, 0) == 0);
+    CHECK(bw_ar::slot_bytes_for((INT64_MAX / 4LL) + 1LL, 2) == 0);
 
     /* Double-buffered scratch slot counts. */
     CHECK(bw_ar::scratch_slot_count(2) == 2);
@@ -163,47 +166,130 @@ TEST(block_bounds_balanced_and_non_empty) {
 }
 
 TEST(ar_rmsnorm_reduction_order_matches_bw_norm_bit_for_bit) {
-    /* Verify both n <= 256 (warp-32) and n > 256 (256-thread block) produce bit-identical
-     * sum-of-squares and normalized bf16 outputs between fused ar_rmsnorm Pass 2/3 and
-     * standalone bw_norm.cu, and that ascending-rank AR reduction is deterministic. */
-    const int64_t dims[] = { 64, 128, 256, 512, 2048, 4096 };
-    for (int64_t n : dims) {
-        std::vector<uint16_t> r0(static_cast<size_t>(n));
-        std::vector<uint16_t> r1(static_cast<size_t>(n));
-        std::vector<uint16_t> res(static_cast<size_t>(n));
-        std::vector<float>    w(static_cast<size_t>(n));
-        for (int64_t i = 0; i < n; ++i) {
-            r0[static_cast<size_t>(i)]  = host_f32_to_bf16(0.013f * static_cast<float>((i % 37) - 18));
-            r1[static_cast<size_t>(i)]  = host_f32_to_bf16(-0.007f * static_cast<float>((i % 29) - 14));
-            res[static_cast<size_t>(i)] = host_f32_to_bf16(0.25f * static_cast<float>((i % 19) - 9));
-            w[static_cast<size_t>(i)]   = 0.9f + 0.01f * static_cast<float>(i % 23);
-        }
+    /* Independently simulate:
+     *   (A) Fused bw_ar_rmsnorm_bf16_kernel (Pass 1: 8-bf16 vsum16 in ascending rank order +
+     *       optional bf16 residual add; Pass 2: warp-32 for n<=256 or 256-thread block_sum for
+     *       n>256; Pass 3: per-thread normalize into y);
+     *   (B) Standalone unfused chain: all_reduce(x) -> [add(res, x)] -> bw_norm.cu (warp-32 for
+     *       n<=256, 256-thread block for n>256).
+     * Verify 0-ULP bit-for-bit equality of x_out, res_out, and y_out across world sizes, dims,
+     * optional residual, and F32 vs BF16 gain weights. */
+    const int worlds[] = { 2, 3, 4, 8 };
+    const int64_t dims[] = { 64, 128, 256, 512, 2048 };
+    const float eps  = 1e-6f;
+    const float wadd = 0.0f;
 
-        /* Stage 1: ascending-rank exact bf16 all-reduce + bf16 residual add. */
-        std::vector<uint16_t> stored(static_cast<size_t>(n));
-        for (int64_t i = 0; i < n; ++i) {
-            const float red_f = host_bf16_to_f32(r0[static_cast<size_t>(i)]) +
-                                host_bf16_to_f32(r1[static_cast<size_t>(i)]);
-            const uint16_t red_bf = host_f32_to_bf16(red_f);
-            const float add_f = host_bf16_to_f32(res[static_cast<size_t>(i)]) +
-                                host_bf16_to_f32(red_bf);
-            stored[static_cast<size_t>(i)] = host_f32_to_bf16(add_f);
-        }
+    for (int ws : worlds) {
+        for (int64_t n : dims) {
+            std::vector<std::vector<uint16_t>> ranks(static_cast<size_t>(ws),
+                                                     std::vector<uint16_t>(static_cast<size_t>(n)));
+            std::vector<uint16_t> res_init(static_cast<size_t>(n));
+            std::vector<float>    w_f32(static_cast<size_t>(n));
+            std::vector<uint16_t> w_bf16(static_cast<size_t>(n));
 
-        const float ss_fused = sim_bw_norm_ss(stored, n);
-        const float ss_alone = sim_bw_norm_ss(stored, n);
-        uint32_t b_fused = 0, b_alone = 0;
-        std::memcpy(&b_fused, &ss_fused, sizeof b_fused);
-        std::memcpy(&b_alone, &ss_alone, sizeof b_alone);
-        CHECK(b_fused == b_alone);
-        CHECK(ss_fused > 0.0f);
+            for (int r = 0; r < ws; ++r) {
+                for (int64_t i = 0; i < n; ++i) {
+                    const float val = 0.013f * static_cast<float>(((i + r * 11) % 37) - 18) *
+                                      ((r & 1) ? -0.7f : 1.1f);
+                    ranks[static_cast<size_t>(r)][static_cast<size_t>(i)] = host_f32_to_bf16(val);
+                }
+            }
+            for (int64_t i = 0; i < n; ++i) {
+                res_init[static_cast<size_t>(i)] = host_f32_to_bf16(0.25f * static_cast<float>((i % 19) - 9));
+                w_f32[static_cast<size_t>(i)]    = 0.9f + 0.01f * static_cast<float>(i % 23);
+                w_bf16[static_cast<size_t>(i)]   = host_f32_to_bf16(w_f32[static_cast<size_t>(i)]);
+            }
 
-        const float eps = 1e-6f;
-        const float inv_rms = 1.0f / std::sqrt(ss_fused / static_cast<float>(n) + eps);
-        for (int64_t i = 0; i < n; ++i) {
-            const float xv = host_bf16_to_f32(stored[static_cast<size_t>(i)]);
-            const uint16_t yv = host_f32_to_bf16(xv * inv_rms * w[static_cast<size_t>(i)]);
-            CHECK((yv & 0x7f80u) != 0x7f80u); /* finite output */
+            for (int has_res = 0; has_res <= 1; ++has_res) {
+                for (int use_f32_w = 0; use_f32_w <= 1; ++use_f32_w) {
+                    /* (A) Fused bw_ar_rmsnorm_bf16_kernel simulation (8-element int4 groups). */
+                    std::vector<uint16_t> fused_x(static_cast<size_t>(n), 0);
+                    std::vector<uint16_t> fused_res = res_init;
+                    const int64_t wpr = n >> 3;
+                    for (int64_t wi = 0; wi < wpr; ++wi) {
+                        float acc[8] = {};
+                        for (int r = 0; r < ws; ++r) {
+                            for (int j = 0; j < 8; ++j) {
+                                acc[j] += host_bf16_to_f32(
+                                    ranks[static_cast<size_t>(r)][static_cast<size_t>((wi << 3) + j)]);
+                            }
+                        }
+                        for (int j = 0; j < 8; ++j) {
+                            const size_t col = static_cast<size_t>((wi << 3) + j);
+                            const uint16_t red = host_f32_to_bf16(acc[j]);
+                            fused_x[col] = red;
+                            if (has_res) {
+                                const float s = host_bf16_to_f32(fused_res[col]) + host_bf16_to_f32(red);
+                                fused_res[col] = host_f32_to_bf16(s);
+                            }
+                        }
+                    }
+                    const std::vector<uint16_t>& fused_src = has_res ? fused_res : fused_x;
+                    float fused_inv_rms = 0.0f;
+                    if (n <= 256) {
+                        float lane[32] = {};
+                        for (int tid = 0; tid < 32; ++tid) {
+                            float ss = 0.0f;
+                            for (int64_t i = tid; i < n; i += 32) {
+                                const float v = host_bf16_to_f32(fused_src[static_cast<size_t>(i)]);
+                                ss += v * v;
+                            }
+                            lane[tid] = ss;
+                        }
+                        fused_inv_rms = 1.0f / std::sqrt(sim_warp_sum_f32(lane) / static_cast<float>(n) + eps);
+                    } else {
+                        float tval[256] = {};
+                        for (int tid = 0; tid < 256; ++tid) {
+                            float ss = 0.0f;
+                            for (int64_t i = tid; i < n; i += 256) {
+                                const float v = host_bf16_to_f32(fused_src[static_cast<size_t>(i)]);
+                                ss += v * v;
+                            }
+                            tval[tid] = ss;
+                        }
+                        fused_inv_rms = 1.0f / std::sqrt(sim_block_sum_256(tval) / static_cast<float>(n) + eps);
+                    }
+                    std::vector<uint16_t> fused_y(static_cast<size_t>(n), 0);
+                    for (int64_t i = 0; i < n; ++i) {
+                        const float xv = host_bf16_to_f32(fused_src[static_cast<size_t>(i)]);
+                        const float gv = use_f32_w ? w_f32[static_cast<size_t>(i)]
+                                                   : host_bf16_to_f32(w_bf16[static_cast<size_t>(i)]);
+                        fused_y[static_cast<size_t>(i)] = host_f32_to_bf16(xv * fused_inv_rms * (gv + wadd));
+                    }
+
+                    /* (B) Standalone unfused chain: all_reduce -> [add] -> bw_norm.cu. */
+                    std::vector<uint16_t> unfused_x(static_cast<size_t>(n), 0);
+                    for (int64_t i = 0; i < n; ++i) {
+                        float acc = 0.0f;
+                        for (int r = 0; r < ws; ++r) {
+                            acc += host_bf16_to_f32(ranks[static_cast<size_t>(r)][static_cast<size_t>(i)]);
+                        }
+                        unfused_x[static_cast<size_t>(i)] = host_f32_to_bf16(acc);
+                    }
+                    std::vector<uint16_t> unfused_res = res_init;
+                    if (has_res) {
+                        for (int64_t i = 0; i < n; ++i) {
+                            const float s = host_bf16_to_f32(unfused_res[static_cast<size_t>(i)]) +
+                                            host_bf16_to_f32(unfused_x[static_cast<size_t>(i)]);
+                            unfused_res[static_cast<size_t>(i)] = host_f32_to_bf16(s);
+                        }
+                    }
+                    const std::vector<uint16_t>& norm_in = has_res ? unfused_res : unfused_x;
+                    const float ss_alone = sim_bw_norm_ss(norm_in, n);
+                    const float alone_inv_rms = 1.0f / std::sqrt(ss_alone / static_cast<float>(n) + eps);
+                    std::vector<uint16_t> unfused_y(static_cast<size_t>(n), 0);
+                    for (int64_t i = 0; i < n; ++i) {
+                        const float xv = host_bf16_to_f32(norm_in[static_cast<size_t>(i)]);
+                        const float gv = use_f32_w ? w_f32[static_cast<size_t>(i)]
+                                                   : host_bf16_to_f32(w_bf16[static_cast<size_t>(i)]);
+                        unfused_y[static_cast<size_t>(i)] = host_f32_to_bf16(xv * alone_inv_rms * (gv + wadd));
+                    }
+
+                    CHECK(fused_x == unfused_x);
+                    if (has_res) CHECK(fused_res == unfused_res);
+                    CHECK(fused_y == unfused_y);
+                }
+            }
         }
     }
 }

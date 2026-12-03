@@ -81,10 +81,12 @@ static void CUDART_CB cuda_host_memset_replay_cb(void* userdata);
 struct RealCudaTapeOps;
 cuda_tape::TapeEngine<RealCudaTapeOps>& cuda_tape_engine();
 void cuda_tape_forget_stream(cudaStream_t s);
+void cuda_tape_forget_event(cudaEvent_t ev);
+bool cuda_tape_is_capturing_stream(cudaStream_t s);
 void cuda_tape_note_event_record(cudaEvent_t ev, cudaStream_t s);
 void cuda_tape_note_event_wait(cudaStream_t s, cudaEvent_t ev);
 bool cuda_tape_is_event_captured(cudaEvent_t ev);
-void cuda_tape_note_uncapturable(cudaStream_t s, const char* reason);
+int  cuda_tape_note_uncapturable(cudaStream_t s, const char* reason);
 cuda_tape::HostMemsetPayload* cuda_tape_alloc_host_memset(cudaStream_t s, void* dst, int value, size_t bytes);
 
 /* ------------------------------------------------------------------ devices */
@@ -345,7 +347,8 @@ int d_stream_sync(RadStream s) {
         return RAD_E_INVAL;
     }
     cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
-    cuda_tape_note_uncapturable(cs, "rad_stream_sync called during CUDA stream capture");
+    const int unc = cuda_tape_note_uncapturable(cs, "rad_stream_sync called during CUDA stream capture");
+    if (unc != RAD_OK) return unc;
     CUDA_TRY(cudaStreamSynchronize(cs));
     return RAD_OK;
 }
@@ -369,7 +372,10 @@ int d_event_create(RadEvent* out, unsigned flags) {
 void d_event_destroy(RadEvent e) {
     if (!e) return;
     auto* wrap = static_cast<CudaEvent*>(e);
-    if (wrap->ev) CUDA_NOTE(cudaEventDestroy(wrap->ev));
+    if (wrap->ev) {
+        cuda_tape_forget_event(wrap->ev);
+        CUDA_NOTE(cudaEventDestroy(wrap->ev));
+    }
     delete wrap;
 }
 
@@ -378,16 +384,19 @@ int d_event_record(RadEvent e, RadStream s) {
     auto* wrap = static_cast<CudaEvent*>(e);
     cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    const bool capturing = (cudaStreamIsCapturing(cs, &cap_st) == cudaSuccess &&
-                            cap_st == cudaStreamCaptureStatusActive);
-    if (!capturing) (void)cudaGetLastError();
+    const cudaError_t ce = cudaStreamIsCapturing(cs, &cap_st);
+    const bool capturing = (ce == cudaSuccess && cap_st == cudaStreamCaptureStatusActive);
+    if (ce != cudaSuccess) (void)cudaGetLastError();
     if (capturing && (wrap->flags & RAD_EVENT_HOST_WAIT)) {
-        /* Host-waited events (e.g. host_touch_ev_) must emit an EventRecord graph node so every
-         * graph replay re-signals the event for subsequent rad_event_sync calls. */
+        /* Host-waited events (e.g. host_touch_ev_, waited on by host rad_event_sync rather than
+         * stream-side rad_event_wait) must emit an EventRecord graph node so every replay
+         * re-signals the event. */
         CUDA_TRY(cudaEventRecordWithFlags(wrap->ev, cs, cudaEventRecordExternal));
+        cuda_tape_forget_event(wrap->ev);
     } else {
         CUDA_TRY(cudaEventRecord(wrap->ev, cs));
         if (capturing) cuda_tape_note_event_record(wrap->ev, cs);
+        else           cuda_tape_forget_event(wrap->ev);
     }
     return RAD_OK;
 }
@@ -397,9 +406,9 @@ int d_event_wait(RadStream s, RadEvent e) {
     auto* wrap = static_cast<CudaEvent*>(e);
     cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    const bool capturing = (cudaStreamIsCapturing(cs, &cap_st) == cudaSuccess &&
-                            cap_st == cudaStreamCaptureStatusActive);
-    if (!capturing) (void)cudaGetLastError();
+    const cudaError_t ce = cudaStreamIsCapturing(cs, &cap_st);
+    const bool capturing = (ce == cudaSuccess && cap_st == cudaStreamCaptureStatusActive);
+    if (ce != cudaSuccess) (void)cudaGetLastError();
     const unsigned wait_flags = (capturing && !cuda_tape_is_event_captured(wrap->ev))
                                     ? static_cast<unsigned>(cudaEventWaitExternal)
                                     : static_cast<unsigned>(cudaEventWaitDefault);
@@ -431,7 +440,8 @@ int d_event_sync(RadEvent e) {
         device_set_error("rad_event_sync: event was created without RAD_EVENT_HOST_WAIT");
         return RAD_E_INVAL;
     }
-    cuda_tape_note_uncapturable(nullptr, "rad_event_sync called during CUDA stream capture");
+    const int unc = cuda_tape_note_uncapturable(nullptr, "rad_event_sync called during CUDA stream capture");
+    if (unc != RAD_OK) return unc;
     CUDA_TRY(cudaEventSynchronize(wrap->ev));
     return RAD_OK;
 }
@@ -450,6 +460,16 @@ void d_host_wrote(void) {
 
 /* ------------------------------------------------------------------ copies & fills */
 
+bool ptr_is_pageable_host(const void* p) {
+    cudaPointerAttributes attr {};
+    const cudaError_t err = cudaPointerGetAttributes(&attr, p);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return true;
+    }
+    return attr.type == cudaMemoryTypeUnregistered;
+}
+
 int d_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream s) {
     if (!s) {
         device_set_error("rad_memcpy_async: null stream");
@@ -461,8 +481,14 @@ int d_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream s) {
         return RAD_E_INVAL;
     }
     if (dst == src) return RAD_OK;
-    CUDA_TRY(cudaMemcpyAsync(dst, src, static_cast<size_t>(bytes), cudaMemcpyDefault,
-                             reinterpret_cast<cudaStream_t>(s)));
+    cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
+    if (cuda_tape_is_capturing_stream(cs) &&
+        (ptr_is_pageable_host(dst) || ptr_is_pageable_host(src))) {
+        const int unc = cuda_tape_note_uncapturable(
+            cs, "rad_memcpy_async with pageable host memory during CUDA stream capture");
+        if (unc != RAD_OK) return unc;
+    }
+    CUDA_TRY(cudaMemcpyAsync(dst, src, static_cast<size_t>(bytes), cudaMemcpyDefault, cs));
     return RAD_OK;
 }
 
@@ -482,10 +508,17 @@ int d_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
         device_set_error("rad_memcpy_2d_async: null pointer");
         return RAD_E_INVAL;
     }
+    cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
+    if (cuda_tape_is_capturing_stream(cs) &&
+        (ptr_is_pageable_host(dst) || ptr_is_pageable_host(src))) {
+        const int unc = cuda_tape_note_uncapturable(
+            cs, "rad_memcpy_2d_async with pageable host memory during CUDA stream capture");
+        if (unc != RAD_OK) return unc;
+    }
     CUDA_TRY(cudaMemcpy2DAsync(dst, static_cast<size_t>(dpitch),
                                src, static_cast<size_t>(spitch),
                                static_cast<size_t>(width), static_cast<size_t>(height),
-                               cudaMemcpyDefault, reinterpret_cast<cudaStream_t>(s)));
+                               cudaMemcpyDefault, cs));
     return RAD_OK;
 }
 
@@ -1280,6 +1313,11 @@ struct RealCudaTapeOps {
         return RAD_OK;
     }
 
+    int wait_event_external(StreamT s, EventT ev) const {
+        CUDA_TRY(cudaStreamWaitEvent(s, ev, 0));
+        return RAD_OK;
+    }
+
     int sync_stream(StreamT s) const {
         CUDA_TRY(cudaStreamSynchronize(s));
         return RAD_OK;
@@ -1477,6 +1515,12 @@ cuda_tape::TapeEngine<RealCudaTapeOps>& cuda_tape_engine() {
 void cuda_tape_forget_stream(cudaStream_t s) {
     cuda_tape_engine().forget_stream(s);
 }
+void cuda_tape_forget_event(cudaEvent_t ev) {
+    cuda_tape_engine().forget_event(ev);
+}
+bool cuda_tape_is_capturing_stream(cudaStream_t s) {
+    return cuda_tape_engine().is_capturing_stream(s);
+}
 void cuda_tape_note_event_record(cudaEvent_t ev, cudaStream_t s) {
     cuda_tape_engine().note_event_record(ev, s);
 }
@@ -1486,8 +1530,8 @@ void cuda_tape_note_event_wait(cudaStream_t s, cudaEvent_t ev) {
 bool cuda_tape_is_event_captured(cudaEvent_t ev) {
     return cuda_tape_engine().is_event_captured(ev);
 }
-void cuda_tape_note_uncapturable(cudaStream_t s, const char* reason) {
-    cuda_tape_engine().note_uncapturable(s, reason);
+int cuda_tape_note_uncapturable(cudaStream_t s, const char* reason) {
+    return cuda_tape_engine().note_uncapturable(s, reason);
 }
 cuda_tape::HostMemsetPayload* cuda_tape_alloc_host_memset(cudaStream_t s, void* dst, int value,
                                                            size_t bytes) {
