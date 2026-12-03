@@ -260,7 +260,8 @@ static const RadOperandSpec oGdnKktSolve[] = { { "k", RAD_OPD_IN, 0 },
                                                { "A", RAD_OPD_OUT, 0 } };
 
 static const RadParamSpec pGdnChunkScan[] = { P_INT("M"), P_INT("head_k"), P_INT("head_v"),
-                                              P_CHUNK("chunk"), P_F64O("scale"), P_INTO("state_fp16") };
+                                              P_CHUNK("chunk"), P_F64O("scale"), P_INTO("state_fp16"),
+                                              P_INTO("stochastic_round"), P_INTO("sr_seed"), P_INTO("sr_head_offset") };
 static const RadOperandSpec oGdnChunkScan[] = { { "q", RAD_OPD_IN, 0 },
                                                 { "k", RAD_OPD_IN, 0 },
                                                 { "v", RAD_OPD_IN, 0 },
@@ -416,7 +417,8 @@ static const RadParamSpec pMoeGemm[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_I
 static const RadParamSpec pGdnRecurrent[] = { P_INT("q_len"), P_INT("head_k"), P_INT("head_v"),
                                              P_INTO("n_head_v"), P_F64O("scale"), P_F64O("eps"),
                                              P_F64O("l2_eps"), P_F64O("softplus_thr"),
-                                             P_STRO("act"), P_INTO("state_fp16"), P_STRO("state_form") };
+                                             P_STRO("act"), P_INTO("state_fp16"), P_STRO("state_form"),
+                                             P_INTO("stochastic_round"), P_INTO("sr_seed"), P_INTO("sr_head_offset") };
 static const RadOperandSpec oGdnRecurrent[] = { { "q", RAD_OPD_IN, 0 },
                                                { "k", RAD_OPD_IN, 0 },
                                                { "v", RAD_OPD_IN, 0 },
@@ -452,7 +454,8 @@ static const RadParamSpec pGdnConvRecurrent[] = { P_INT("q_len"), P_INT("head_k"
                                                  P_INT("conv_width"), P_INTO("n_head_v"),
                                                  P_F64O("scale"), P_F64O("eps"), P_F64O("l2_eps"),
                                                  P_F64O("softplus_thr"), P_STRO("act"),
-                                                 P_INTO("state_fp16"), P_STRO("state_form") };
+                                                 P_INTO("state_fp16"), P_STRO("state_form"),
+                                                 P_INTO("stochastic_round"), P_INTO("sr_seed"), P_INTO("sr_head_offset") };
 static const RadOperandSpec oGdnConvRecurrent[] = { { "x", RAD_OPD_IN, 0 },
                                                    { "conv_w", RAD_OPD_WEIGHT, 0 },
                                                    { "conv_b", RAD_OPD_WEIGHT, 1 },

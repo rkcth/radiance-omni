@@ -154,12 +154,20 @@ struct SchedMetrics {
     /* Restores from the host tier the pool could not hold whole, even after giving up the VRAM
      * copies of other conversations, counted once per admission (RestoreResult::Cut). */
     int64_t prefix_restore_cuts = 0;
+    /* Non-blocking async host-tier restores: currently parked requests, total async restores
+     * parked, and parked restores cancelled before admission. */
+    int32_t restoring = 0;
+    int64_t prefix_restores_async = 0;
+    int64_t prefix_restores_cancelled = 0;
     /* Tokens of context held only by the cache, i.e. what eviction would free. Excludes blocks
      * shared with a running sequence. Same token axis as the paged groups, so comparable with
      * kv_tokens_used. */
     int64_t prefix_held_tokens = 0;
     float   linear_hit_rate = 0.0f;
     int64_t checkpoints_written = 0;
+    /* Full-attention prefix tokens whose cached blocks were preserved past the linear checkpoint
+     * boundary during hybrid replay (avoiding duplicate block allocation and KV-store writes). */
+    int64_t attn_preserved_replay_tokens = 0;
 
     /* Throughput: tokens over wall time in a 1-second decaying window (Scheduler::step_finished);
      * the counters beside them are exact. */

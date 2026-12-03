@@ -125,9 +125,10 @@ static const Flag g_flags[] = {
                                         "int4, one scale each; i6r the same at int6 (3/4 of i8's);\n"
                                         "Qwen3.8-Flash-Next only. fp8 (E4M3): GLM-5.3's latent cache;\n"
                                         "DeepSeek-V4.1's compressed latent and index keys, exact" },
-    { "--state-cache-dtype",  "T",      "f32 (default) | f16 -- the recurrent state cache (delta net):\n"
-                                        "f16 halves the state pool, its checkpoints and its traffic,\n"
-                                        "and is lossy; the qwen35 plugins serve it" },
+    { "--state-cache-dtype",  "T",      "f32 (default) | f16 | f16sr -- the recurrent state cache (delta net):\n"
+                                        "f16 halves the state pool, its checkpoints and its traffic;\n"
+                                        "f16sr adds deterministic Philox stochastic rounding on f16 state\n"
+                                        "stores to eliminate cumulative rounding drift; the qwen35 plugins serve it" },
     { "--kv-resident",        "N",      "stream the sparse attention group's KV from host memory,\n"
     "                                    keeping N tokens of it in a VRAM ring (0, the default, is\n"
     "                                    off). Raised to 32768 and to what one decode step selects;\n"
@@ -952,8 +953,8 @@ int config_parse(int argc, char** argv, Config* c) {
         }
         else if (S("--state-cache-dtype")) {
             if (!(v = need(i))) return RAD_E_INVAL;
-            if (std::strcmp(v, "f32") && std::strcmp(v, "f16")) {
-                RAD_ERR("--state-cache-dtype takes f32 or f16, not '%s'", v);
+            if (std::strcmp(v, "f32") && std::strcmp(v, "f16") && std::strcmp(v, "f16sr")) {
+                RAD_ERR("--state-cache-dtype takes f32, f16 or f16sr, not '%s'", v);
                 return RAD_E_INVAL;
             }
             c->state_cache_dtype = v;

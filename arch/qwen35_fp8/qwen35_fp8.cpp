@@ -611,10 +611,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * the draft depth). libr4d compiles both widths (`SDT`, from the cache's dtype); the f16
      * round trip is ~5e-4 relative (elements are O(0.1)). f16 halves the state pool, its host
      * checkpoints and the state traffic, and changes the generated text, so f32 is the default. */
+    const uint32_t sbase = rad_state_dtype_base(ctx->state_dtype);
+    const bool state_sr  = sbase == RAD_F16 && rad_state_dtype_sr(ctx->state_dtype);
+    gc.state_sr          = state_sr;
     RadKVGroupDecl sd{};
     sd.kind         = RAD_KV_LINEAR;
-    sd.dtype        = ctx->state_dtype == RAD_F16 ? RAD_F16 : RAD_F32;
-    if (sd.dtype == RAD_F16) rad_note(b, "GDN state cache f16 (--state-cache-dtype f16)");
+    sd.dtype        = sbase == RAD_F16 ? RAD_F16 : RAD_F32;
+    if (sd.dtype == RAD_F16)
+        rad_note(b, state_sr ? "GDN state cache f16sr (--state-cache-dtype f16sr)"
+                             : "GDN state cache f16 (--state-cache-dtype f16)");
     sd.n_head_kv    = gc.n_head_v;
     sd.state_dim[0] = gc.head_v;
     sd.state_dim[1] = gc.head_k;
