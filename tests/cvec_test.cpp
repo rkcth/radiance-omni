@@ -2302,6 +2302,28 @@ TEST(cast_geodesic_cos_parse) {
             "expert_target_cos": [[1.05, 0.55, 0.65], [0.0, 0.0, 0.0]]
         }
     })";
+    const char* kGeoBadOne = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "route_names": ["r0", "r1"],
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "expert_inject_mode": ["geodesic_cos", "additive"],
+            "expert_target_cos": [[0.999999999, 0.55, 0.65], [0.0, 0.0, 0.0]]
+        }
+    })";
+    const char* kClampOneOk = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "route_names": ["r0", "r1"],
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "expert_inject_mode": ["clamped_norm_cos", "additive"],
+            "expert_target_cos": [[1.0, -1.0, 0.5], [0.0, 0.0, 0.0]]
+        }
+    })";
 
     const Loaded ok = load(w, D, L, "cast-geo-ok.gguf", kGeoOk, 1);
     REQUIRE_OK(ok.rc);
@@ -2312,6 +2334,43 @@ TEST(cast_geodesic_cos_parse) {
     CHECK_NEAR(ok.cv.cast_target_proj[(size_t) (2 * E + 0)], 0.55f, 1e-6);
     CHECK_NEAR(ok.cv.cast_target_proj[(size_t) (3 * E + 0)], 0.65f, 1e-6);
     CHECK_EQ(load(w, D, L, "cast-geo-bad.gguf", kGeoBadCos, 1).rc, (int) RAD_E_INVAL);
+    CHECK_EQ(load(w, D, L, "cast-geo-bad-one.gguf", kGeoBadOne, 1).rc, (int) RAD_E_INVAL);
+    /* Closed [-1, 1] stays valid for existing clamped_norm_cos packages! */
+    REQUIRE_OK(load(w, D, L, "cast-clamp-one.gguf", kClampOneOk, 1).rc);
+
+    /* Legacy cast.token_gates[] geodesic_cos validation (requires target_cos in (-1, 1)). */
+    GgufWriter wg = w;
+    wg.tensors.push_back({ "gate.w", std::vector<float>((size_t) D, 0.25f), 1 });
+    const char* kLegacyGateOk = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "route_names": ["r0", "r1"], "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "token_gates": [{ "expert_idx": 0, "inject_mode": "geodesic_cos", "target_cos": 0.5 }]
+        }
+    })";
+    const char* kLegacyGateNoCos = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "route_names": ["r0", "r1"], "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "token_gates": [{ "expert_idx": 0, "inject_mode": "geodesic_cos" }]
+        }
+    })";
+    const char* kLegacyGateOne = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "route_names": ["r0", "r1"], "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "token_gates": [{ "expert_idx": 0, "inject_mode": "geodesic_cos", "target_cos": 1.0 }]
+        }
+    })";
+    REQUIRE_OK(load(wg, D, L, "cast-lg-ok.gguf", kLegacyGateOk, 1).rc);
+    CHECK_EQ(load(wg, D, L, "cast-lg-nocos.gguf", kLegacyGateNoCos, 1).rc, (int) RAD_E_INVAL);
+    CHECK_EQ(load(wg, D, L, "cast-lg-one.gguf", kLegacyGateOne, 1).rc, (int) RAD_E_INVAL);
 }
 
 RAD_TEST_MAIN()

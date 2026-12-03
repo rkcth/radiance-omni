@@ -525,6 +525,7 @@ static int bw_launch_unary(const RadArgs* a, RadStream s, int which, float cap, 
     const RadTensor* x = rad_arg_in(a, 0);
     const RadTensor* y = rad_arg_in(a, 1);
     if (!x || !y) return RAD_E_INVAL;
+    if (!bw::is_float_dt(x->dtype) || !bw::is_float_dt(y->dtype)) return RAD_E_DTYPE;
     const int64_t nel = rad_tensor_numel(y);
     if (nel <= 0 || rad_tensor_numel(x) < nel) return RAD_E_SHAPE;
     bw::drain_stale_error(tag);
@@ -550,6 +551,8 @@ extern "C" int bw_rad_scale(const RadArgs* a, RadStream s) {
     const RadTensor* sc = rad_arg_in(a, 1);
     const RadTensor* y  = rad_arg_in(a, 2);
     if (!x || !sc || !y) return RAD_E_INVAL;
+    if (!bw::is_float_dt(x->dtype) || !bw::is_float_dt(sc->dtype) || !bw::is_float_dt(y->dtype))
+        return RAD_E_DTYPE;
     const int64_t nel = rad_tensor_numel(y);
     if (nel <= 0 || rad_tensor_numel(x) < nel || rad_tensor_numel(sc) < 1) return RAD_E_SHAPE;
     bw::drain_stale_error("bw_scale");
@@ -565,6 +568,9 @@ extern "C" int bw_rad_clamp(const RadArgs* a, RadStream s) {
     const RadTensor* hi = rad_arg_in(a, 2);
     const RadTensor* y  = rad_arg_in(a, 3);
     if (!x || !lo || !hi || !y) return RAD_E_INVAL;
+    if (!bw::is_float_dt(x->dtype) || !bw::is_float_dt(lo->dtype) ||
+        !bw::is_float_dt(hi->dtype) || !bw::is_float_dt(y->dtype))
+        return RAD_E_DTYPE;
     const int64_t n    = rad_args_geti_or(a, "n", rad_tensor_numel(y));
     const int64_t rows = bw::tensor_rows_for(y, n);
     if (n <= 0 || rows <= 0 || rad_tensor_numel(x) < rows * n ||
@@ -583,6 +589,7 @@ extern "C" int bw_rad_scatter_rows(const RadArgs* a, RadStream s) {
     const RadTensor* idx = rad_arg_in(a, 1);
     const RadTensor* x   = rad_arg_in(a, 2);
     if (!v || !idx || !x) return RAD_E_INVAL;
+    if (!bw::is_float_dt(v->dtype) || !bw::is_float_dt(x->dtype)) return RAD_E_DTYPE;
     const int64_t n = rad_args_geti_or(a, "n", rad_tensor_lastdim(v));
     if (n <= 0) return RAD_E_SHAPE;
     const int64_t M        = bw::tensor_rows_for(v, n);

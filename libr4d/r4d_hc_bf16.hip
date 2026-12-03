@@ -868,6 +868,7 @@ __device__ __forceinline__ void r4d_apply_stream_steer_bf16(
             for (long i = threadIdx.x; i < n; i += kThreads)
                 hp[i] = f2bf(bf2f(hp[i]) + s2 * d2[i]);
         }
+        __syncthreads();
         return;
     }
     float l_hsq = 0.0f, l_vsq = 0.0f, l_hv = 0.0f;
@@ -890,6 +891,105 @@ __device__ __forceinline__ void r4d_apply_stream_steer_bf16(
         s_red[2 * kWaves + wi] = w_hv;
     }
     __syncthreads();
+    if (mode == 4) {
+        if (threadIdx.x == 0) {
+            float h_sq = 0.0f, v_sq = 0.0f, hv = 0.0f;
+            for (int wi = 0; wi < kWaves; ++wi) {
+                h_sq += s_red[wi];
+                v_sq += s_red[kWaves + wi];
+                hv   += s_red[2 * kWaves + wi];
+            }
+            int active = 0;
+            float h_norm = 0.0f, v_norm = 0.0f, c0 = 0.0f, c_star = 0.0f, proj_scale = 0.0f;
+            if (h_sq > 1e-24f && v_sq > 1e-24f && isfinite(target_proj)) {
+                h_norm = sqrtf(h_sq);
+                v_norm = sqrtf(v_sq);
+                const float proj = hv / v_norm;
+                c0     = fminf(1.0f, fmaxf(-1.0f, proj / h_norm));
+                c_star = fminf(1.0f, fmaxf(-1.0f, target_proj));
+                if (c0 < c_star) {
+                    active = 1;
+                    proj_scale = hv / v_sq;
+                }
+            }
+            s_red[0] = active ? 1.0f : 0.0f;
+            s_red[1] = proj_scale;
+            s_red[2] = h_sq;
+            s_red[3] = h_norm;
+            s_red[4] = v_norm;
+            s_red[5] = c0;
+            s_red[6] = c_star;
+        }
+        __syncthreads();
+        const int active = (s_red[0] != 0.0f);
+        const float proj_scale = s_red[1];
+        const float h_sq   = s_red[2];
+        const float h_norm = s_red[3];
+        const float v_norm = s_red[4];
+        const float c0     = s_red[5];
+        const float c_star = s_red[6];
+        __syncthreads();
+        if (!active) return;
+        float l_psq = 0.0f;
+        for (long i = threadIdx.x; i < n; i += kThreads) {
+            const float hj = bf2f(hp[i]);
+            float vj = 0.0f;
+            if (d1) vj += s1 * d1[i];
+            if (d2) vj += s2 * d2[i];
+            const float pj = hj - proj_scale * vj;
+            l_psq += pj * pj;
+        }
+        const float w_psq = r4d_wave_sum(l_psq);
+        if ((threadIdx.x % kWave) == 0) s_red[threadIdx.x / kWave] = w_psq;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float perp_sq = 0.0f;
+            for (int wi = 0; wi < kWaves; ++wi) perp_sq += s_red[wi];
+            const float alpha = (v_norm < 1.0f) ? v_norm : 1.0f;
+            float c_new = c_star;
+            float s_new = sqrtf(fmaxf(0.0f, 1.0f - c_star * c_star));
+            if (alpha < 1.0f) {
+                const float th0 = acosf(c0);
+                const float th1 = acosf(c_star);
+                const float th  = th0 - alpha * (th0 - th1);
+                c_new = cosf(th);
+                s_new = sinf(th);
+            }
+            int do_write = 0;
+            float a_v = 0.0f, a_p = 0.0f;
+            if (perp_sq <= 1e-12f * h_sq) {
+                if (c_new >= 1.0f - 1e-6f) {
+                    a_v = h_norm / v_norm;
+                    a_p = 0.0f;
+                    do_write = 1;
+                }
+            } else {
+                const float perp_norm = sqrtf(perp_sq);
+                a_v = (h_norm * c_new) / v_norm;
+                a_p = (h_norm * s_new) / perp_norm;
+                do_write = 1;
+            }
+            s_red[0] = do_write ? 1.0f : 0.0f;
+            s_red[1] = a_v;
+            s_red[2] = a_p;
+        }
+        __syncthreads();
+        const int do_write = (s_red[0] != 0.0f);
+        const float a_v = s_red[1];
+        const float a_p = s_red[2];
+        __syncthreads();
+        if (!do_write) return;
+        for (long i = threadIdx.x; i < n; i += kThreads) {
+            const float hj = bf2f(hp[i]);
+            float vj = 0.0f;
+            if (d1) vj += s1 * d1[i];
+            if (d2) vj += s2 * d2[i];
+            const float pj = hj - proj_scale * vj;
+            hp[i] = f2bf(a_v * vj + a_p * pj);
+        }
+        __syncthreads();
+        return;
+    }
     if (threadIdx.x == 0) {
         float h_sq = 0.0f, v_sq = 0.0f, hv = 0.0f;
         for (int wi = 0; wi < kWaves; ++wi) {
@@ -902,47 +1002,20 @@ __device__ __forceinline__ void r4d_apply_stream_steer_bf16(
         if (h_sq > 1e-24f && v_sq > 1e-24f) {
             const float h_norm = sqrtf(h_sq);
             const float v_norm = sqrtf(v_sq);
-            if (mode == 4) {
-                const float proj   = hv / v_norm;
-                const float c0     = fminf(1.0f, fmaxf(-1.0f, proj / h_norm));
-                const float c_star = fminf(1.0f, fmaxf(-1.0f, target_proj));
-                if (c0 < c_star) {
-                    const float perp_sq = fmaxf(0.0f, h_sq - proj * proj);
-                    const float alpha   = (v_norm < 1.0f) ? v_norm : 1.0f;
-                    float c_new = c_star;
-                    float s_new = sqrtf(fmaxf(0.0f, 1.0f - c_star * c_star));
-                    if (alpha < 1.0f) {
-                        const float th0 = acosf(c0);
-                        const float th1 = acosf(c_star);
-                        const float th  = th0 - alpha * (th0 - th1);
-                        c_new = cosf(th);
-                        s_new = sinf(th);
-                    }
-                    if (perp_sq <= 1e-12f * h_sq) {
-                        if (c_new >= 1.0f - 1e-6f) {
-                            coeff_h = 0.0f;
-                            coeff_v = h_norm / v_norm;
-                            active = 1;
-                        }
-                    } else {
-                        const float perp_norm = sqrtf(perp_sq);
-                        coeff_h = (h_norm * s_new) / perp_norm;
-                        coeff_v = (h_norm * c_new - coeff_h * proj) / v_norm;
+            if (mode == 2 || mode == 3) {
+                if (isfinite(target_proj)) {
+                    const float proj = hv / v_norm;
+                    const float t_star = (mode == 3) ? (target_proj * h_norm) : target_proj;
+                    float delta = t_star - proj;
+                    if (delta > 0.0f) {
+                        if (delta > v_norm) delta = v_norm;
+                        const float step = delta / v_norm;
+                        const float post_sq = h_sq + 2.0f * delta * proj + delta * delta;
+                        const float renorm = h_norm * rsqrtf(fmaxf(post_sq, 1e-24f));
+                        coeff_h = renorm;
+                        coeff_v = step * renorm;
                         active = 1;
                     }
-                }
-            } else if (mode == 2 || mode == 3) {
-                const float proj = hv / v_norm;
-                const float t_star = (mode == 3) ? (target_proj * h_norm) : target_proj;
-                float delta = t_star - proj;
-                if (delta > 0.0f) {
-                    if (delta > v_norm) delta = v_norm;
-                    const float step = delta / v_norm;
-                    const float post_sq = h_sq + 2.0f * delta * proj + delta * delta;
-                    const float renorm = h_norm * rsqrtf(fmaxf(post_sq, 1e-24f));
-                    coeff_h = renorm;
-                    coeff_v = step * renorm;
-                    active = 1;
                 }
             } else {
                 const float post_sq = h_sq + 2.0f * hv + v_sq;
@@ -957,9 +1030,11 @@ __device__ __forceinline__ void r4d_apply_stream_steer_bf16(
         s_red[2] = coeff_v;
     }
     __syncthreads();
-    if (s_red[0] == 0.0f) return;
+    const int active = (s_red[0] != 0.0f);
     const float coeff_h = s_red[1];
     const float coeff_v = s_red[2];
+    __syncthreads();
+    if (!active) return;
     if (d1 && d2) {
         for (long i = threadIdx.x; i < n; i += kThreads)
             hp[i] = f2bf(coeff_h * bf2f(hp[i]) + coeff_v * (s1 * d1[i] + s2 * d2[i]));
@@ -970,6 +1045,7 @@ __device__ __forceinline__ void r4d_apply_stream_steer_bf16(
         for (long i = threadIdx.x; i < n; i += kThreads)
             hp[i] = f2bf(coeff_h * bf2f(hp[i]) + coeff_v * s2 * d2[i]);
     }
+    __syncthreads();
 }
 
 __global__ __launch_bounds__(kThreads)
@@ -1040,12 +1116,12 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
                         if ((row_mode >= 2 && row_mode <= 4) && m1 != row_mode && m2 == row_mode) mode_e = e2;
                     }
                     float tp = target_proj;
-                    if (inject_mode == 3 && (row_mode >= 2 && row_mode <= 4) && mode_e >= 0) {
+                    if (inject_mode == 3 && (row_mode >= 2 && row_mode <= 4) && mode_e >= 0 && layer_idx >= 0) {
                         const int s_cnt = (dir_s_stride > 0) ? hc : 1;
                         const long tp_idx = (long)n_routes * 3 + n_experts +
                                             ((long)layer_idx * n_experts + mode_e) * s_cnt +
                                             ((dir_s_stride > 0) ? s : 0L);
-                        if (tp_idx < rmap_nel) tp = __int_as_float(rmap[tp_idx]);
+                        if (tp_idx >= 0 && tp_idx < rmap_nel) tp = __int_as_float(rmap[tp_idx]);
                     }
                     const float* d1 = (e1 >= 0) ? (dir + (long)e1 * dir_e_stride + s * dir_s_stride) : nullptr;
                     const float* d2 = (e2 >= 0) ? (dir + (long)e2 * dir_e_stride + s * dir_s_stride) : nullptr;
@@ -1057,6 +1133,7 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
 
     if (n_gates > 0 && gate_u && gate_tbl && phase != 0) {
         const int active_k = min(n_gates, min((int)gate_tbl[0], 4));
+        const bool per_gate_mu = ((int)gate_tbl[2] & 1) != 0;
         const int s_cnt = (dir_s_stride > 0) ? hc : 1;
         const long tp_base = (long)n_routes * 3 + n_experts;
         for (int k = 0; k < active_k; ++k) {
@@ -1067,10 +1144,10 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
             if (ge < 0 || ge >= n_experts) continue;
             const int gm = (int)cfg[10];
             float gt = cfg[11];
-            if (inject_mode == 3 && (gm >= 2 && gm <= 4)) {
+            if (per_gate_mu && inject_mode == 3 && (gm >= 2 && gm <= 4) && layer_idx >= 0) {
                 const long tp_idx = tp_base + ((long)layer_idx * n_experts + ge) * s_cnt +
                                     ((dir_s_stride > 0) ? s : 0L);
-                if (tp_idx < rmap_nel) gt = __int_as_float(rmap[tp_idx]);
+                if (tp_idx >= 0 && tp_idx < rmap_nel) gt = __int_as_float(rmap[tp_idx]);
             }
             const float* dg = dir + (long)ge * dir_e_stride + s * dir_s_stride;
             r4d_apply_stream_steer_bf16(hp, n, dg, u, nullptr, 0.0f, gm, gt, s_red);

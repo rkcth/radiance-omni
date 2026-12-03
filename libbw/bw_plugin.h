@@ -65,7 +65,7 @@ int bw_rad_fill           (const RadArgs*, RadStream);
 
 /* RoPE & KV store (bw_rope_kv.cu) */
 int bw_rad_rope                   (const RadArgs*, RadStream);
-int bw_rad_rope_rows              (const RadArgs*, RadStream);
+int bw_rad_ds41_rope_rows         (const RadArgs*, RadStream);
 int bw_rad_rope_table             (const RadArgs*, RadStream);
 int bw_rad_qk_norm_rope           (const RadArgs*, RadStream);
 int bw_rad_kv_store               (const RadArgs*, RadStream);
@@ -222,6 +222,7 @@ int bw_shape_gather_rows           (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_cast                  (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_fill                  (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_rope                   (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_ds41_rope_rows         (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_kv_store               (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_qkv_norm_rope_kv_store (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_attn_paged            (const RadParam*, int, int, RadOpdDesc*);

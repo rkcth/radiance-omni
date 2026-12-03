@@ -366,35 +366,76 @@ __device__ void bw_apply_stream_steer(void* h, int64_t hb, int64_t hs,
     const double v_norm = sqrt(v_sq);
     double coeff_h = 1.0, coeff_v = 1.0;
     if (mode == 4) {
-        /* RAD_STEER_GEODESIC_COS: exact norm-preserving great-circle rotation in span(h, d_hat). */
+        /* RAD_STEER_GEODESIC_COS: two-pass direct orthogonal residual (immune to h_sq - proj^2
+         * cancellation on antiparallel h = -k*v); FP64 transcendentals computed on thread 0 only. */
+        if (!isfinite(target_proj)) return;
         const double proj   = hv / v_norm;
         const double c0     = fmin(1.0, fmax(-1.0, proj / h_norm));
         const double c_star = fmin(1.0, fmax(-1.0, static_cast<double>(target_proj)));
         if (c0 >= c_star) return;
-        const double perp_sq = fmax(0.0, h_sq - proj * proj);
-        const double alpha   = (v_norm < 1.0) ? v_norm : 1.0;
-        double c_new = c_star;
-        double s_new = sqrt(fmax(0.0, 1.0 - c_star * c_star));
-        if (alpha < 1.0) {
-            const double th0 = acos(c0);
-            const double th1 = acos(c_star);
-            const double th  = th0 - alpha * (th0 - th1);
-            c_new = cos(th);
-            s_new = sin(th);
+        const double proj_scale = hv / v_sq;
+        double perp_sq = 0.0;
+        for (int64_t j = threadIdx.x; j < n; j += kThreads) {
+            const int64_t idx = hb + (c * n + j) * hs;
+            const double hj = static_cast<double>(bw::ld_dt(h_dt, h, idx));
+            double vj = 0.0;
+            if (d1) vj += static_cast<double>(s1) * static_cast<double>(d1[j]);
+            if (d2) vj += static_cast<double>(s2) * static_cast<double>(d2[j]);
+            const double pj = hj - proj_scale * vj;
+            perp_sq += pj * pj;
         }
-        if (perp_sq <= 1e-24 * h_sq) {
-            if (c_new < 1.0 - 1e-12) return;
-            coeff_h = 0.0;
-            coeff_v = h_norm / v_norm;
-        } else {
-            const double perp_norm = sqrt(perp_sq);
-            coeff_h = (h_norm * s_new) / perp_norm;
-            coeff_v = (h_norm * c_new - coeff_h * proj) / v_norm;
+        perp_sq = bw::block_sum_f64<kThreads>(perp_sq);
+        __shared__ double s_geo[3];
+        if (threadIdx.x == 0) {
+            const double alpha = (v_norm < 1.0) ? v_norm : 1.0;
+            double c_new = c_star;
+            double s_new = sqrt(fmax(0.0, 1.0 - c_star * c_star));
+            if (alpha < 1.0) {
+                const double th0 = acos(c0);
+                const double th1 = acos(c_star);
+                const double th  = th0 - alpha * (th0 - th1);
+                c_new = cos(th);
+                s_new = sin(th);
+            }
+            double active = 0.0, a_v = 0.0, a_p = 0.0;
+            if (perp_sq <= 1e-12 * h_sq) {
+                if (c_new >= 1.0 - 1e-6) {
+                    active = 1.0;
+                    a_v = h_norm / v_norm;
+                    a_p = 0.0;
+                }
+            } else {
+                const double perp_norm = sqrt(perp_sq);
+                active = 1.0;
+                a_v = (h_norm * c_new) / v_norm;
+                a_p = (h_norm * s_new) / perp_norm;
+            }
+            s_geo[0] = active;
+            s_geo[1] = a_v;
+            s_geo[2] = a_p;
         }
+        __syncthreads();
+        const bool do_write = (s_geo[0] != 0.0);
+        const double a_v = s_geo[1];
+        const double a_p = s_geo[2];
+        __syncthreads();
+        if (!do_write) return;
+        for (int64_t j = threadIdx.x; j < n; j += kThreads) {
+            const int64_t idx = hb + (c * n + j) * hs;
+            const double hj = static_cast<double>(bw::ld_dt(h_dt, h, idx));
+            double vj = 0.0;
+            if (d1) vj += static_cast<double>(s1) * static_cast<double>(d1[j]);
+            if (d2) vj += static_cast<double>(s2) * static_cast<double>(d2[j]);
+            const double pj = hj - proj_scale * vj;
+            bw::st_dt(h_dt, h, idx, static_cast<float>(a_v * vj + a_p * pj));
+        }
+        __syncthreads();
+        return;
     } else {
         double step = 1.0;
         double post_sq = h_sq + 2.0 * hv + v_sq;
         if (mode == 2 || mode == 3) {
+            if (!isfinite(target_proj)) return;
             const double proj = hv / v_norm;
             const double t_star = (mode == 3) ? (static_cast<double>(target_proj) * h_norm)
                                               : static_cast<double>(target_proj);
@@ -491,9 +532,9 @@ __global__ void bw_hc_cast_add_kernel(void* h, bw::TensorView hv_t,
                     const float* d1 = (e1 >= 0) ? (dp + static_cast<int64_t>(e1) * dir_e_stride + c * dir_s_stride) : nullptr;
                     const float* d2 = (e2 >= 0) ? (dp + static_cast<int64_t>(e2) * dir_e_stride + c * dir_s_stride) : nullptr;
                     float tp = target_proj;
-                    if (inject_mode == 3 && (row_mode >= 2 && row_mode <= 4) && mode_e >= 0) {
+                    if (inject_mode == 3 && (row_mode >= 2 && row_mode <= 4) && mode_e >= 0 && layer_idx >= 0) {
                         const int64_t tp_idx = tp_base + (static_cast<int64_t>(layer_idx) * n_experts + mode_e) * s_cnt + (per_stream ? c : 0);
-                        if (tp_idx < rm_nel) tp = bw_i32_as_f32(rm[tp_idx]);
+                        if (tp_idx >= 0 && tp_idx < rm_nel) tp = bw_i32_as_f32(rm[tp_idx]);
                     }
                     bw_apply_stream_steer<kThreads>(h, hb, hs, c, n, hv_t.dtype, d1, eff_s1, d2, eff_s2, row_mode, tp);
                 }
@@ -506,6 +547,7 @@ __global__ void bw_hc_cast_add_kernel(void* h, bw::TensorView hv_t,
         ? min(n_gates, min(max(0, static_cast<int>(gate_tbl[0])), 4)) : 0;
     if (active_gates > 0 && phase != 0) {
         const int64_t tp_base = static_cast<int64_t>(n_routes) * 3 + n_experts;
+        const bool per_gate_mu = (static_cast<int>(gate_tbl[2]) & 1) != 0;
         for (int g = 0; g < active_gates; ++g) {
             const float u = gate_u[r * n_gates + g];
             if (!(u > 0.0f)) continue;
@@ -514,9 +556,9 @@ __global__ void bw_hc_cast_add_kernel(void* h, bw::TensorView hv_t,
             if (ge < 0 || ge >= n_experts) continue;
             const int gm = static_cast<int>(cfg[10]);
             float gt = cfg[11];
-            if (inject_mode == 3 && (gm >= 2 && gm <= 4)) {
+            if (per_gate_mu && inject_mode == 3 && (gm >= 2 && gm <= 4) && layer_idx >= 0) {
                 const int64_t tp_idx = tp_base + (static_cast<int64_t>(layer_idx) * n_experts + ge) * s_cnt + (per_stream ? c : 0);
-                if (tp_idx < rm_nel) gt = bw_i32_as_f32(rm[tp_idx]);
+                if (tp_idx >= 0 && tp_idx < rm_nel) gt = bw_i32_as_f32(rm[tp_idx]);
             }
             const float* dg = dp + static_cast<int64_t>(ge) * dir_e_stride + c * dir_s_stride;
             bw_apply_stream_steer<kThreads>(h, hb, hs, c, n, hv_t.dtype, dg, u, nullptr, 0.0f, gm, gt);

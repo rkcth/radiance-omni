@@ -248,13 +248,17 @@ static bool parse_cast_inject_mode(const Json& v, int32_t* out) {
     return false;
 }
 
+static bool is_valid_geodesic_cos(float fv) {
+    return std::isfinite(fv) && fv > -1.0f && fv < 1.0f;
+}
+
 static bool parse_target_entry(const Json& v, std::vector<float>* out,
                                const std::string& label, std::string* why, bool is_cos = false) {
     out->clear();
     if (v.is_number()) {
         const double dv = v.get<double>();
-        if (!std::isfinite(dv) || (is_cos && (dv <= -1.0 || dv >= 1.0))) {
-            if (why) *why = label + (is_cos ? " must be finite in (-1, 1)" : " must be finite");
+        if (!std::isfinite(dv) || (is_cos && (dv < -1.0 || dv > 1.0))) {
+            if (why) *why = label + (is_cos ? " must be finite in [-1, 1]" : " must be finite");
             return false;
         }
         out->push_back((float) dv);
@@ -268,8 +272,8 @@ static bool parse_target_entry(const Json& v, std::vector<float>* out,
                 return false;
             }
             const double dv = item.get<double>();
-            if (!std::isfinite(dv) || (is_cos && (dv <= -1.0 || dv >= 1.0))) {
-                if (why) *why = label + (is_cos ? " array entries must be finite in (-1, 1)"
+            if (!std::isfinite(dv) || (is_cos && (dv < -1.0 || dv > 1.0))) {
+                if (why) *why = label + (is_cos ? " array entries must be finite in [-1, 1]"
                                                 : " array entries must be finite");
                 return false;
             }
@@ -620,6 +624,7 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                     }
                     if (const auto f = gj.find("target_proj"); f != gj.end() && f->is_number())
                         gs.cfg.target_proj = (float) f->get<double>();
+                    bool has_target_cos = false;
                     if (const auto f = gj.find("target_cos"); f != gj.end() && !f->is_null()) {
                         if (gj.find("target_proj") != gj.end() && !(*gj.find("target_proj")).is_null()) {
                             *why = "control vector " + path + ": cast.token_gates[] cannot set both target_proj and target_cos";
@@ -629,9 +634,29 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                             *why = "control vector " + path + ": cast.token_gates[].target_cos must be a number";
                             return RAD_E_INVAL;
                         }
-                        gs.cfg.target_proj = (float) f->get<double>();
+                        const double dv = f->get<double>();
+                        if (!std::isfinite(dv) || dv < -1.0 || dv > 1.0) {
+                            *why = "control vector " + path + ": cast.token_gates[].target_cos must be finite in [-1, 1]";
+                            return RAD_E_INVAL;
+                        }
+                        gs.cfg.target_proj = (float) dv;
+                        has_target_cos = true;
                         if (gs.cfg.inject_mode == kCastInjectClampedNormPreserving)
                             gs.cfg.inject_mode = kCastInjectClampedNormCos;
+                    }
+                    if (gs.cfg.inject_mode == kCastInjectClampedNormCos && !has_target_cos) {
+                        *why = "control vector " + path + ": cast.token_gates[] clamped_norm_cos requires target_cos";
+                        return RAD_E_INVAL;
+                    }
+                    if (gs.cfg.inject_mode == kCastInjectGeodesicCos) {
+                        if (!has_target_cos) {
+                            *why = "control vector " + path + ": cast.token_gates[] geodesic_cos requires target_cos";
+                            return RAD_E_INVAL;
+                        }
+                        if (!is_valid_geodesic_cos(gs.cfg.target_proj)) {
+                            *why = "control vector " + path + ": cast.token_gates[] geodesic_cos target_cos must be finite in (-1, 1)";
+                            return RAD_E_INVAL;
+                        }
                     }
                     out->cast_token_gates.push_back(std::move(gs));
                 }
@@ -902,6 +927,15 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                                (spec.inject_mode == kCastInjectGeodesicCos ? "geodesic_cos" : "clamped_norm_cos") +
                                "' requires target_cos";
                         return RAD_E_INVAL;
+                    }
+                    if (spec.inject_mode == kCastInjectGeodesicCos) {
+                        for (float tv : spec.target_vals) {
+                            if (!is_valid_geodesic_cos(tv)) {
+                                *why = "control vector " + path + ": gate '" + spec.name +
+                                       "' geodesic_cos target_cos must be finite in (-1, 1)";
+                                return RAD_E_INVAL;
+                            }
+                        }
                     }
                     if (const auto v = g.find("gate_layer"); v != g.end() && !v->is_null()) {
                         if (!v->is_number_integer()) {
@@ -1634,6 +1668,14 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                             (expert_modes[(size_t) e] == kCastInjectGeodesicCos
                                  ? " geodesic_cos requires expert_target_cos"
                                  : " clamped_norm_cos requires expert_target_cos"));
+            if (expert_modes[(size_t) e] == kCastInjectGeodesicCos &&
+                (size_t) e < pj.cast_expert_targets.size()) {
+                for (float tv : pj.cast_expert_targets[(size_t) e]) {
+                    if (!is_valid_geodesic_cos(tv))
+                        return fail("control vector " + path + ": expert " + std::to_string(e) +
+                                    " geodesic_cos target_cos must be finite in (-1, 1)");
+                }
+            }
         }
         for (int g = 0; g < K_top; ++g)
             expert_modes[(size_t)(E + g)] = pj.top_token_gates[(size_t) g].inject_mode;
@@ -1868,15 +1910,31 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                     const float* tsrc = (const float*) f.tensor_data(*tp);
                     if (!tsrc)
                         return fail("control vector " + path + ": target_proj." + std::to_string(l) + " outside file");
+                    auto check_tp_val = [&](int e, float tv) -> bool {
+                        if (!std::isfinite(tv)) return false;
+                        if (expert_modes[(size_t) e] == kCastInjectGeodesicCos && !is_valid_geodesic_cos(tv))
+                            return false;
+                        if (expert_modes[(size_t) e] == kCastInjectClampedNormCos && (tv < -1.0f || tv > 1.0f))
+                            return false;
+                        return true;
+                    };
                     if (tp->n_dims == 1 || tp->ne[0] == 1) {
-                        for (int e = 0; e < E; ++e)
+                        for (int e = 0; e < E; ++e) {
+                            if (!check_tp_val(e, tsrc[e]))
+                                return fail("control vector " + path + ": target_proj." + std::to_string(l) +
+                                            " invalid target value for expert " + std::to_string(e));
                             for (int64_t s = 0; s < cast_streams; ++s)
                                 out->cast_target_proj[(size_t)((l * E_total + e) * cast_streams + s)] = tsrc[e];
+                        }
                     } else if (tp->ne[0] == cast_streams) {
                         for (int e = 0; e < E; ++e)
-                            for (int64_t s = 0; s < cast_streams; ++s)
-                                out->cast_target_proj[(size_t)((l * E_total + e) * cast_streams + s)] =
-                                    tsrc[(size_t)(e * cast_streams + s)];
+                            for (int64_t s = 0; s < cast_streams; ++s) {
+                                const float tv = tsrc[(size_t)(e * cast_streams + s)];
+                                if (!check_tp_val(e, tv))
+                                    return fail("control vector " + path + ": target_proj." + std::to_string(l) +
+                                                " invalid target value for expert " + std::to_string(e));
+                                out->cast_target_proj[(size_t)((l * E_total + e) * cast_streams + s)] = tv;
+                            }
                     } else {
                         return fail("control vector " + path + ": target_proj." + std::to_string(l) +
                                     " stream count mismatch");

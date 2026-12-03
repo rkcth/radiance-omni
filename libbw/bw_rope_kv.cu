@@ -615,10 +615,18 @@ extern "C" int bw_rad_qkv_norm_rope_kv_store(const RadArgs* a, RadStream s) {
     const float eps    = static_cast<float>(rad_args_getf_or(a, "eps", 1e-6));
     const float rscale = static_cast<float>(rad_args_getf_or(a, "scale", 1.0));
     const float wadd   = static_cast<float>(rad_args_getf_or(a, "wadd", 0.0));
+    const RadYarn yarn = rad_yarn_args(a);
+    const RadLlama3 l3 = rad_llama3_args(a);
+    if (!rad_yarn_valid(yarn) || !rad_llama3_valid(l3)) return RAD_E_INVAL;
+    if (yarn.factor != 0.0f || l3.factor != 0.0f) return RAD_E_UNSUPPORTED;
     const char* mode_s = rad_args_gets_or(a, "mode", "neox");
     const char* lad    = rad_args_gets_or(a, "ladder", "rotary");
     if (hd != 128 || nh < 0 || nk <= 0 || bs <= 0) return RAD_E_SHAPE;
+    if (!bw::is_float_dt(k->dtype) || !bw::is_float_dt(v->dtype) || !bw::is_float_dt(kw->dtype))
+        return RAD_E_DTYPE;
     if (nh > 0 && (!q || !qw)) return RAD_E_INVAL;
+    if (nh > 0 && (!bw::is_float_dt(q->dtype) || !bw::is_float_dt(qw->dtype)))
+        return RAD_E_DTYPE;
     if (rot < 0 || rot > hd || (rot & 1)) return RAD_E_SHAPE;
     if (std::strcmp(mode_s, "neox") != 0) return RAD_E_UNSUPPORTED;
     int64_t den = rot;
@@ -691,10 +699,18 @@ struct QkNormRopeCfg {
     bw::TensorView pos_v;
     int n_sec;
     int64_t sec[8], comp[8];
+    int has_inv;
+    float inv[128];
+};
+
+struct RopeTableInv {
+    int has_inv;
+    float inv[128];
 };
 
 /* 1 warp per head (Q heads + K heads + optional V-norm heads), arbitrary head_dim.
- * Matches libref/ref_attn.cpp:1338-1474 verbatim, including dtype rounding between norm and RoPE! */
+ * Uses host-precomputed double-precision inv[] (for half <= 128) to match libref/ref_attn.cpp
+ * at long-context positions (pos >= 16384) and eliminate per-element powf(). */
 __global__ void bw_qk_norm_rope_kernel(void* qkv, const void* pos,
                                        const void* qw, bw::TensorView qwv,
                                        const void* kw, bw::TensorView kwv,
@@ -753,13 +769,18 @@ __global__ void bw_qk_norm_rope_kernel(void* qkv, const void* pos,
         /* blocks / gptj_blocks */
         const bool adjacent = (cfg.mode == 3);
         int64_t start = 0;
+        int64_t pair_base = 0;
         for (int c = 0; c < cfg.n_sec; ++c) {
             const int64_t sc_len = cfg.sec[c];
             const float pc = p[cfg.comp[c]];
             for (int64_t j = lane; j < sc_len; j += 32) {
-                const float inv = 1.0f / powf(cfg.theta, static_cast<float>(j) / static_cast<float>(sc_len));
-                float sn, cs;
-                sincosf(pc * inv, &sn, &cs);
+                const float inv = cfg.has_inv
+                    ? cfg.inv[pair_base + j]
+                    : (1.0f / static_cast<float>(pow(static_cast<double>(cfg.theta),
+                                                     static_cast<double>(j) / static_cast<double>(sc_len))));
+                const double ang = static_cast<double>(pc * inv);
+                const float cs = static_cast<float>(cos(ang));
+                const float sn = static_cast<float>(sin(ang));
                 const int64_t i0 = adjacent ? (start + 2 * j) : (start + j);
                 const int64_t i1 = adjacent ? (start + 2 * j + 1) : (start + sc_len + j);
                 const float x0 = bw::ld_dt(cfg.dt, qkv, base + i0 * cfg.ds);
@@ -768,6 +789,7 @@ __global__ void bw_qk_norm_rope_kernel(void* qkv, const void* pos,
                 bw::st_dt(cfg.dt, qkv, base + i1 * cfg.ds, x0 * sn + x1 * cs);
             }
             start += 2 * sc_len;
+            pair_base += sc_len;
         }
         return;
     }
@@ -775,7 +797,10 @@ __global__ void bw_qk_norm_rope_kernel(void* qkv, const void* pos,
     /* neox (0), gptj (1), imrope (4), axial (5) */
     for (int64_t i = lane; i < half; i += 32) {
         int comp = 0;
-        float inv = 1.0f / powf(cfg.theta, static_cast<float>(2 * i) / static_cast<float>(cfg.rot));
+        float inv = cfg.has_inv
+            ? cfg.inv[i]
+            : (1.0f / static_cast<float>(pow(static_cast<double>(cfg.theta),
+                                             static_cast<double>(2 * i) / static_cast<double>(cfg.rot))));
         if (cfg.mode == 4 && cfg.multi && cfg.n_sec >= 3) {
             if ((i % 3) == 1 && i < 3 * cfg.sec[1]) comp = 1;
             else if ((i % 3) == 2 && i < 3 * cfg.sec[2]) comp = 2;
@@ -784,15 +809,19 @@ __global__ void bw_qk_norm_rope_kernel(void* qkv, const void* pos,
             for (int c = 0; c < cfg.n_sec; ++c) {
                 if (i < st + cfg.sec[c]) {
                     comp = cfg.multi ? c : 0;
-                    inv = 1.0f / powf(cfg.theta, static_cast<float>(2 * (i - st)) /
-                                                     static_cast<float>(2 * cfg.sec[c]));
+                    if (!cfg.has_inv) {
+                        inv = 1.0f / static_cast<float>(
+                            pow(static_cast<double>(cfg.theta),
+                                static_cast<double>(2 * (i - st)) / static_cast<double>(2 * cfg.sec[c])));
+                    }
                     break;
                 }
                 st += cfg.sec[c];
             }
         }
-        float sn, cs;
-        sincosf(p[comp] * inv, &sn, &cs);
+        const double ang = static_cast<double>(p[comp] * inv);
+        const float cs = static_cast<float>(cos(ang));
+        const float sn = static_cast<float>(sin(ang));
         const int64_t i0 = (cfg.mode == 1) ? (2 * i) : i;
         const int64_t i1 = (cfg.mode == 1) ? (2 * i + 1) : (i + half);
         const float x0 = bw::ld_dt(cfg.dt, qkv, base + i0 * cfg.ds);
@@ -805,7 +834,7 @@ __global__ void bw_qk_norm_rope_kernel(void* qkv, const void* pos,
 __global__ void bw_rope_table_kernel(const void* pos, bw::TensorView pv,
                                      void* cs, bw::TensorView csv,
                                      int64_t M, int64_t rows, int64_t rot, int64_t den,
-                                     float theta, float rscale, RadYarn yarn) {
+                                     float theta, float rscale, RadYarn yarn, RopeTableInv ti) {
     const int64_t half = rot >> 1;
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= M * half) return;
@@ -814,19 +843,26 @@ __global__ void bw_rope_table_kernel(const void* pos, bw::TensorView pv,
     const int64_t pp = bw::ld_int(pv.dtype, pos, bw::offlin(pv, m));
     if (pp < 0 || pp >= rows) return;
     const float p = static_cast<float>(pp) / ((rscale != 0.0f) ? rscale : 1.0f);
-    const float base_inv = 1.0f / powf(theta, static_cast<float>(2 * i) / static_cast<float>(den));
-    const float inv = yarn.frequency(base_inv, static_cast<int>(i));
-    float sn, cs_v;
-    sincosf(p * inv, &sn, &cs_v);
+    float inv;
+    if (ti.has_inv) {
+        inv = ti.inv[i];
+    } else {
+        const float base_inv = 1.0f / static_cast<float>(
+            pow(static_cast<double>(theta), static_cast<double>(2 * i) / static_cast<double>(den)));
+        inv = yarn.frequency(base_inv, static_cast<int>(i));
+    }
+    const double ang = static_cast<double>(p * inv);
+    const float cs_v = static_cast<float>(cos(ang));
+    const float sn   = static_cast<float>(sin(ang));
     bw::st_dt(csv.dtype, cs, bw::offlin(csv, pp * rot + i), cs_v * yarn.magnitude);
     bw::st_dt(csv.dtype, cs, bw::offlin(csv, pp * rot + half + i), sn * yarn.magnitude);
 }
 
-__global__ void bw_rope_rows_kernel(void* x, bw::TensorView xv,
-                                    const void* cs, bw::TensorView csv,
-                                    const void* pos, bw::TensorView pv,
-                                    int64_t M, int64_t rows, int64_t nh, int64_t hd,
-                                    int64_t rot, int64_t off, int gptj, float sign) {
+__global__ void bw_ds41_rope_rows_kernel(void* x, bw::TensorView xv,
+                                         const void* cs, bw::TensorView csv,
+                                         const void* pos, bw::TensorView pv,
+                                         int64_t M, int64_t rows, int64_t nh, int64_t hd,
+                                         int64_t rot, int64_t off, int gptj, float sign) {
     const int64_t half = rot >> 1;
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= M * nh * half) return;
@@ -856,6 +892,9 @@ extern "C" int bw_rad_qk_norm_rope(const RadArgs* a, RadStream s) {
     const RadTensor* qw  = rad_arg_in(a, 2);
     const RadTensor* kw  = rad_arg_in(a, 3);
     if (!qkv) return RAD_E_INVAL;
+    if (!bw::is_float_dt(qkv->dtype) ||
+        (qw && !bw::is_float_dt(qw->dtype)) || (kw && !bw::is_float_dt(kw->dtype)))
+        return RAD_E_DTYPE;
 
     QkNormRopeCfg cfg {};
     cfg.hd     = rad_args_geti_or(a, "head_dim", 0);
@@ -896,10 +935,15 @@ extern "C" int bw_rad_qk_norm_rope(const RadArgs* a, RadStream s) {
             }
         }
         if ((cfg.mode == 4 && cfg.n_sec < 3) || (cfg.mode != 4 && cfg.n_sec <= 0)) return RAD_E_SHAPE;
+        int64_t tot = 0;
+        for (int c = 0; c < cfg.n_sec; ++c) {
+            if (cfg.sec[c] <= 0) return RAD_E_SHAPE;
+            tot += cfg.sec[c];
+            cfg.comp[c] = c;
+        }
+        if ((cfg.mode == 2 || cfg.mode == 3 || cfg.mode == 5) && 2 * tot != cfg.rot)
+            return RAD_E_SHAPE;
         if (cfg.mode == 2 || cfg.mode == 3) {
-            int64_t tot = 0;
-            for (int c = 0; c < cfg.n_sec; ++c) { tot += cfg.sec[c]; cfg.comp[c] = c; }
-            if (2 * tot != cfg.rot) return RAD_E_SHAPE;
             if (const char* cs = rad_args_gets(a, "comps")) {
                 int k = 0;
                 const char* p = cs;
@@ -912,6 +956,8 @@ extern "C" int bw_rad_qk_norm_rope(const RadArgs* a, RadStream s) {
                 }
                 if (k != cfg.n_sec) return RAD_E_SHAPE;
             }
+            for (int c = 0; c < cfg.n_sec; ++c)
+                if (cfg.comp[c] < 0 || cfg.comp[c] >= 8) return RAD_E_SHAPE;
         }
     }
 
@@ -935,6 +981,29 @@ extern "C" int bw_rad_qk_norm_rope(const RadArgs* a, RadStream s) {
     cfg.ds    = (qkv->rank > 0) ? qkv->stride[qkv->rank - 1] : 1;
     cfg.dt    = qkv->dtype;
 
+    /* Precompute exact double-precision inv[] on host when half <= 128. */
+    const int64_t half = cfg.rot >> 1;
+    if (turn && half > 0 && half <= 128) {
+        cfg.has_inv = 1;
+        if (cfg.mode == 2 || cfg.mode == 3 || cfg.mode == 5) {
+            int64_t idx = 0;
+            for (int c = 0; c < cfg.n_sec; ++c) {
+                const int64_t sl = cfg.sec[c];
+                for (int64_t j = 0; j < sl; ++j) {
+                    cfg.inv[idx++] = 1.0f / static_cast<float>(
+                        std::pow(static_cast<double>(cfg.theta),
+                                 static_cast<double>(j) / static_cast<double>(sl)));
+                }
+            }
+        } else {
+            for (int64_t i = 0; i < half; ++i) {
+                cfg.inv[i] = 1.0f / static_cast<float>(
+                    std::pow(static_cast<double>(cfg.theta),
+                             static_cast<double>(2 * i) / static_cast<double>(cfg.rot)));
+            }
+        }
+    }
+
     bw::drain_stale_error("bw_qk_norm_rope");
     const int64_t total_h = cfg.nh + cfg.nk + (cfg.v_norm ? cfg.nk : 0);
     const unsigned grid = static_cast<unsigned>((cfg.rows * total_h * 32 + 127) / 128);
@@ -949,6 +1018,7 @@ extern "C" int bw_rad_rope_table(const RadArgs* a, RadStream s) {
     const RadTensor* pos = rad_arg_in(a, 0);
     const RadTensor* cs  = rad_arg_in(a, 1);
     if (!pos || !cs) return RAD_E_INVAL;
+    if (!bw::is_float_dt(cs->dtype)) return RAD_E_DTYPE;
     const int64_t rot = rad_args_geti_or(a, "rot", 0);
     const int64_t hd  = rad_args_geti_or(a, "head_dim", 0);
     const float theta = static_cast<float>(rad_args_getf_or(a, "theta", 10000.0));
@@ -969,20 +1039,33 @@ extern "C" int bw_rad_rope_table(const RadArgs* a, RadStream s) {
     const RadYarn yarn = rad_yarn_args(a);
     if (!rad_yarn_valid(yarn) || (yarn.factor != 0.0f && rscale != 1.0f)) return RAD_E_INVAL;
 
+    RopeTableInv ti {};
+    const int64_t half = rot >> 1;
+    if (half <= 128) {
+        ti.has_inv = 1;
+        for (int64_t i = 0; i < half; ++i) {
+            const float base_inv = 1.0f / static_cast<float>(
+                std::pow(static_cast<double>(theta),
+                         static_cast<double>(2 * i) / static_cast<double>(den)));
+            ti.inv[i] = yarn.frequency(base_inv, static_cast<int>(i));
+        }
+    }
+
     bw::drain_stale_error("bw_rope_table");
-    const int64_t total = M * (rot >> 1);
+    const int64_t total = M * half;
     const unsigned grid = static_cast<unsigned>((total + 255) / 256);
     bw_rope_table_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
         pos->data, bw::make_view(pos), cs->data, bw::make_view(cs),
-        M, rows, rot, den, theta, rscale, yarn);
+        M, rows, rot, den, theta, rscale, yarn, ti);
     return bw::check_cuda(cudaGetLastError());
 }
 
-extern "C" int bw_rad_rope_rows(const RadArgs* a, RadStream s) {
+extern "C" int bw_rad_ds41_rope_rows(const RadArgs* a, RadStream s) {
     const RadTensor* x   = rad_arg_in(a, 0);
     const RadTensor* cs  = rad_arg_in(a, 1);
     const RadTensor* pos = rad_arg_in(a, 2);
     if (!x || !cs || !pos) return RAD_E_INVAL;
+    if (!bw::is_float_dt(x->dtype) || !bw::is_float_dt(cs->dtype)) return RAD_E_DTYPE;
     const int64_t nh  = rad_args_geti_or(a, "n_head", 0);
     const int64_t hd  = rad_args_geti_or(a, "head_dim", 0);
     const int64_t rot = rad_args_geti_or(a, "rot", 0);
@@ -997,11 +1080,11 @@ extern "C" int bw_rad_rope_rows(const RadArgs* a, RadStream s) {
         cs->rank != 2 || cs->shape[1] != rot || rad_tensor_numel(pos) != x->shape[0])
         return RAD_E_SHAPE;
 
-    bw::drain_stale_error("bw_rope_rows");
+    bw::drain_stale_error("bw_ds41_rope_rows");
     const int64_t M = x->shape[0];
     const int64_t total = M * nh * (rot >> 1);
     const unsigned grid = static_cast<unsigned>((total + 255) / 256);
-    bw_rope_rows_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+    bw_ds41_rope_rows_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
         x->data, bw::make_view(x), cs->data, bw::make_view(cs),
         pos->data, bw::make_view(pos), M, cs->shape[0], nh, hd, rot, off, gptj, inv ? -1.0f : 1.0f);
     return bw::check_cuda(cudaGetLastError());
