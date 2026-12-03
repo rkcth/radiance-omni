@@ -5,6 +5,7 @@
  * tools/ops_doc_check.sh with 0 disagreements).
  */
 #include "bw_plugin.h"
+#include "bw_ar_logic.h"
 
 #include <cstring>
 
@@ -473,6 +474,19 @@ static const RadOperandSpec oEntryStore[] = { OPD("x"), OPD("page"), INOUT("cach
 static const RadParamSpec   pTokenMap[] = { P_INT("M"), P_INT("n_vocab") };
 static const RadOperandSpec oTokenMap[] = { OPD("ids"), WGT("table"), OUT("mapped") };
 
+/* Multi-GPU collectives (100% schema-synced with libref and libr4d). */
+static const RadParamSpec   pAllReduce[] = {
+    P_INT("world_size"), P_INT("numel"), P_STR("dtype"), P_INT("exact"),
+    P_INTO("min_bytes"), P_INTO("hops"), P_INTO("overlap"),
+};
+static const RadOperandSpec oAllReduce[] = { INOUT("x"), OUT_O("y") };
+
+static const RadParamSpec   pArRmsNorm[] = {
+    P_INT("M"), P_INT("n"), P_F64("eps"), P_INT("world_size"), P_STR("dtype"),
+    P_F64O("wadd"), P_INTO("wire"),
+};
+static const RadOperandSpec oArRmsNorm[] = { INOUT("x"), INOUT_O("residual"), WGT("w"), OUT("y") };
+
 static const RadOpSchema kBwSchemas[] = {
     { "rmsnorm",                ARR(pRmsnorm),         ARR(oRmsnorm),         "RMSNorm on Blackwell sm_120." },
     { "rmsnorm_add",            ARR(pRmsnormAdd),      ARR(oRmsnormAdd),      "Fused residual add + RMSNorm on Blackwell sm_120." },
@@ -622,6 +636,9 @@ static const RadOpSchema kBwSchemas[] = {
     { "index_topk",                     ARR(pIndexTopk),          ARR(oIndexTopk),          "Two-level top-k level-2 ascending position selector on Blackwell sm_120." },
     { "entry_store",                    ARR(pEntryStore),         ARR(oEntryStore),         "Paged compressed/index entry store (bf16/E4M3) on Blackwell sm_120." },
     { "token_map",                      ARR(pTokenMap),           ARR(oTokenMap),           "Compressed-vocabulary token id remap table on Blackwell sm_120." },
+    /* Multi-GPU collectives */
+    { "all_reduce",                     ARR(pAllReduce),          ARR(oAllReduce),          "Direct P2P / host-mailbox multi-GPU exact all-reduce on Blackwell sm_120." },
+    { "ar_rmsnorm",                     ARR(pArRmsNorm),          ARR(oArRmsNorm),          "Fused exact all-reduce + optional residual add + RMSNorm on Blackwell sm_120." },
 };
 
 /* ================================================================== constraint sets */
@@ -904,6 +921,65 @@ static const RadConstraint cQsaBlockKey[] = {
     { "dtype", RAD_C_IN, 0,   "bf16,f16,f32" },
 };
 
+/* Multi-GPU collective constraints (P2P = 1 vs pinned host-mailbox = 0). */
+#define BW_AR_ONESHOT_CONSTRAINTS(name_, ws_, p2p_)                              \
+    static const RadConstraint name_[] = {                                       \
+        { "world_size", RAD_C_EQ, (ws_), nullptr },                              \
+        { "exact",      RAD_C_EQ, 1,     nullptr },                              \
+        { "dtype",      RAD_C_IN, 0,     "bf16,f16,fp16,f32,fp32" },             \
+        { RAD_FACT_P2P, RAD_C_EQ, (p2p_), nullptr },                             \
+    }
+
+BW_AR_ONESHOT_CONSTRAINTS(cArExact2,     2, 1);
+BW_AR_ONESHOT_CONSTRAINTS(cArExact3,     3, 1);
+BW_AR_ONESHOT_CONSTRAINTS(cArExact4,     4, 1);
+BW_AR_ONESHOT_CONSTRAINTS(cArExact8,     8, 1);
+BW_AR_ONESHOT_CONSTRAINTS(cArExact2Host, 2, 0);
+BW_AR_ONESHOT_CONSTRAINTS(cArExact3Host, 3, 0);
+BW_AR_ONESHOT_CONSTRAINTS(cArExact4Host, 4, 0);
+BW_AR_ONESHOT_CONSTRAINTS(cArExact8Host, 8, 0);
+
+#define BW_AR_TWOSHOT_CONSTRAINTS(name_, ws_, p2p_)                                           \
+    static const RadConstraint name_[] = {                                                    \
+        { "world_size", RAD_C_EQ,  (ws_), nullptr },                                          \
+        { "exact",      RAD_C_EQ,  1,     nullptr },                                          \
+        { "dtype",      RAD_C_IN,  0,     "bf16,f16,fp16,f32,fp32" },                         \
+        { "numel",      RAD_C_DIV, 64,    nullptr },                                          \
+        { "numel",      RAD_C_GE,  bw_ar::kOneShotMaxElems + 1, nullptr },                    \
+        { "numel",      RAD_C_LE,  bw_ar::kTwoShotMaxElems,     nullptr },                    \
+        { RAD_FACT_P2P, RAD_C_EQ,  (p2p_), nullptr },                                         \
+    }
+
+BW_AR_TWOSHOT_CONSTRAINTS(cArTsExact4,     4, 1);
+BW_AR_TWOSHOT_CONSTRAINTS(cArTsExact8,     8, 1);
+BW_AR_TWOSHOT_CONSTRAINTS(cArTsExact4Host, 4, 0);
+BW_AR_TWOSHOT_CONSTRAINTS(cArTsExact8Host, 8, 0);
+
+#define BW_AR_RMSNORM_CONSTRAINTS(name_, ws_, p2p_)                              \
+    static const RadConstraint name_[] = {                                       \
+        { "n",          RAD_C_DIV, 8,     nullptr },                             \
+        { "dtype",      RAD_C_IN,  0,     "bf16" },                              \
+        { "world_size", RAD_C_EQ,  (ws_), nullptr },                             \
+        { RAD_FACT_P2P, RAD_C_EQ,  (p2p_), nullptr },                            \
+    }
+
+BW_AR_RMSNORM_CONSTRAINTS(cArRms2,     2, 1);
+BW_AR_RMSNORM_CONSTRAINTS(cArRms3,     3, 1);
+BW_AR_RMSNORM_CONSTRAINTS(cArRms4,     4, 1);
+BW_AR_RMSNORM_CONSTRAINTS(cArRms8,     8, 1);
+BW_AR_RMSNORM_CONSTRAINTS(cArRms2Host, 2, 0);
+BW_AR_RMSNORM_CONSTRAINTS(cArRms3Host, 3, 0);
+BW_AR_RMSNORM_CONSTRAINTS(cArRms4Host, 4, 0);
+BW_AR_RMSNORM_CONSTRAINTS(cArRms8Host, 8, 0);
+
+#define BW_ROW_AR(name_, op_, fam_, doc_, prio_, c_, init_, fini_, fn_, sh_, fuse_) {          \
+    name_, op_, fam_, doc_, "any", "bf16,f16,f32",                                             \
+    RAD_DOMAIN_DEVICE, prio_,                                                                  \
+    ARR(c_), nullptr, 0, nullptr,                                                              \
+    init_, fini_, fn_, nullptr, nullptr, nullptr,                                              \
+    sh_, nullptr, fuse_, 0                                                                     \
+}
+
 #define BW_ROW_FULL(name_, op_, fam_, doc_, prio_, c_, init_, fn_, scratch_, lay_, relay_, sh_, unlay_, caps_) { \
     name_, op_, fam_, doc_, "any", "bf16,f16,f32",                                                                \
     RAD_DOMAIN_DEVICE, prio_,                                                                                     \
@@ -1113,6 +1189,28 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_index_topk",                     "index_topk",                     "attn", "sm_120 index ascending top-k",          BW_PRIO_ONLY,       cNone,         bw_rad_index_topk,                bw_shape_index_topk,           0),
     BW_ROW("bw_entry_store",                    "entry_store",                    "attn", "sm_120 paged compressed entry store",   BW_PRIO_ONLY,       cFloatDt,      bw_rad_entry_store,               bw_shape_entry_store,          0),
     BW_ROW("bw_token_map",                      "token_map",                      "embed","sm_120 Engram token id remap",          BW_PRIO_ONLY,       cNone,         bw_rad_token_map,                 bw_shape_token_map,            0),
+
+    /* Multi-GPU Collectives (P2P direct peer-memory + pinned host-mailbox twins, CUDA-Graph safe) */
+    BW_ROW_AR("bw_ar_oneshot_2rank_exact",      "all_reduce", "ar", "sm_120 2-rank one-shot P2P exact all-reduce",           BW_PRIO_AR_ONESHOT, cArExact2,     bw_rad_ar_init,         bw_rad_ar_fini, bw_rad_all_reduce_oneshot, bw_shape_all_reduce, nullptr),
+    BW_ROW_AR("bw_ar_oneshot_3rank_exact",      "all_reduce", "ar", "sm_120 3-rank one-shot P2P exact all-reduce",           BW_PRIO_AR_ONESHOT, cArExact3,     bw_rad_ar_init,         bw_rad_ar_fini, bw_rad_all_reduce_oneshot, bw_shape_all_reduce, nullptr),
+    BW_ROW_AR("bw_ar_oneshot_4rank_exact",      "all_reduce", "ar", "sm_120 4-rank one-shot P2P exact all-reduce",           BW_PRIO_AR_ONESHOT, cArExact4,     bw_rad_ar_init,         bw_rad_ar_fini, bw_rad_all_reduce_oneshot, bw_shape_all_reduce, nullptr),
+    BW_ROW_AR("bw_ar_oneshot_8rank_exact",      "all_reduce", "ar", "sm_120 8-rank one-shot P2P exact all-reduce",           BW_PRIO_AR_ONESHOT, cArExact8,     bw_rad_ar_init,         bw_rad_ar_fini, bw_rad_all_reduce_oneshot, bw_shape_all_reduce, nullptr),
+    BW_ROW_AR("bw_ar_twoshot_4rank_exact",      "all_reduce", "ar", "sm_120 4-rank two-shot P2P exact all-reduce",           BW_PRIO_AR_TWOSHOT, cArTsExact4,   bw_rad_ar_init,         bw_rad_ar_fini, bw_rad_all_reduce_twoshot, bw_shape_all_reduce, nullptr),
+    BW_ROW_AR("bw_ar_twoshot_8rank_exact",      "all_reduce", "ar", "sm_120 8-rank two-shot P2P exact all-reduce",           BW_PRIO_AR_TWOSHOT, cArTsExact8,   bw_rad_ar_init,         bw_rad_ar_fini, bw_rad_all_reduce_twoshot, bw_shape_all_reduce, nullptr),
+    BW_ROW_AR("bw_ar_oneshot_2rank_exact_host", "all_reduce", "ar", "sm_120 2-rank one-shot host-mailbox exact all-reduce",  BW_PRIO_AR_ONESHOT, cArExact2Host, bw_rad_ar_host_init,    bw_rad_ar_fini, bw_rad_all_reduce_oneshot, bw_shape_all_reduce, nullptr),
+    BW_ROW_AR("bw_ar_oneshot_3rank_exact_host", "all_reduce", "ar", "sm_120 3-rank one-shot host-mailbox exact all-reduce",  BW_PRIO_AR_ONESHOT, cArExact3Host, bw_rad_ar_host_init,    bw_rad_ar_fini, bw_rad_all_reduce_oneshot, bw_shape_all_reduce, nullptr),
+    BW_ROW_AR("bw_ar_oneshot_4rank_exact_host", "all_reduce", "ar", "sm_120 4-rank one-shot host-mailbox exact all-reduce",  BW_PRIO_AR_ONESHOT, cArExact4Host, bw_rad_ar_host_init,    bw_rad_ar_fini, bw_rad_all_reduce_oneshot, bw_shape_all_reduce, nullptr),
+    BW_ROW_AR("bw_ar_oneshot_8rank_exact_host", "all_reduce", "ar", "sm_120 8-rank one-shot host-mailbox exact all-reduce",  BW_PRIO_AR_ONESHOT, cArExact8Host, bw_rad_ar_host_init,    bw_rad_ar_fini, bw_rad_all_reduce_oneshot, bw_shape_all_reduce, nullptr),
+    BW_ROW_AR("bw_ar_twoshot_4rank_exact_host", "all_reduce", "ar", "sm_120 4-rank two-shot host-mailbox exact all-reduce",  BW_PRIO_AR_TWOSHOT, cArTsExact4Host, bw_rad_ar_host_init,  bw_rad_ar_fini, bw_rad_all_reduce_twoshot, bw_shape_all_reduce, nullptr),
+    BW_ROW_AR("bw_ar_twoshot_8rank_exact_host", "all_reduce", "ar", "sm_120 8-rank two-shot host-mailbox exact all-reduce",  BW_PRIO_AR_TWOSHOT, cArTsExact8Host, bw_rad_ar_host_init,  bw_rad_ar_fini, bw_rad_all_reduce_twoshot, bw_shape_all_reduce, nullptr),
+    BW_ROW_AR("bw_ar_rmsnorm_2rank_bf16",       "ar_rmsnorm", "ar", "sm_120 2-rank fused P2P all-reduce + residual + RMSNorm", BW_PRIO_ONLY, cArRms2,     bw_rad_ar_rmsnorm_init,      bw_rad_ar_fini, bw_rad_ar_rmsnorm, bw_shape_ar_rmsnorm, bw_fuse_ar_rmsnorm),
+    BW_ROW_AR("bw_ar_rmsnorm_3rank_bf16",       "ar_rmsnorm", "ar", "sm_120 3-rank fused P2P all-reduce + residual + RMSNorm", BW_PRIO_ONLY, cArRms3,     bw_rad_ar_rmsnorm_init,      bw_rad_ar_fini, bw_rad_ar_rmsnorm, bw_shape_ar_rmsnorm, bw_fuse_ar_rmsnorm),
+    BW_ROW_AR("bw_ar_rmsnorm_4rank_bf16",       "ar_rmsnorm", "ar", "sm_120 4-rank fused P2P all-reduce + residual + RMSNorm", BW_PRIO_ONLY, cArRms4,     bw_rad_ar_rmsnorm_init,      bw_rad_ar_fini, bw_rad_ar_rmsnorm, bw_shape_ar_rmsnorm, bw_fuse_ar_rmsnorm),
+    BW_ROW_AR("bw_ar_rmsnorm_8rank_bf16",       "ar_rmsnorm", "ar", "sm_120 8-rank fused P2P all-reduce + residual + RMSNorm", BW_PRIO_ONLY, cArRms8,     bw_rad_ar_rmsnorm_init,      bw_rad_ar_fini, bw_rad_ar_rmsnorm, bw_shape_ar_rmsnorm, bw_fuse_ar_rmsnorm),
+    BW_ROW_AR("bw_ar_rmsnorm_2rank_bf16_host",  "ar_rmsnorm", "ar", "sm_120 2-rank fused host-mailbox all-reduce + residual + RMSNorm", BW_PRIO_ONLY, cArRms2Host, bw_rad_ar_rmsnorm_host_init, bw_rad_ar_fini, bw_rad_ar_rmsnorm, bw_shape_ar_rmsnorm, bw_fuse_ar_rmsnorm),
+    BW_ROW_AR("bw_ar_rmsnorm_3rank_bf16_host",  "ar_rmsnorm", "ar", "sm_120 3-rank fused host-mailbox all-reduce + residual + RMSNorm", BW_PRIO_ONLY, cArRms3Host, bw_rad_ar_rmsnorm_host_init, bw_rad_ar_fini, bw_rad_ar_rmsnorm, bw_shape_ar_rmsnorm, bw_fuse_ar_rmsnorm),
+    BW_ROW_AR("bw_ar_rmsnorm_4rank_bf16_host",  "ar_rmsnorm", "ar", "sm_120 4-rank fused host-mailbox all-reduce + residual + RMSNorm", BW_PRIO_ONLY, cArRms4Host, bw_rad_ar_rmsnorm_host_init, bw_rad_ar_fini, bw_rad_ar_rmsnorm, bw_shape_ar_rmsnorm, bw_fuse_ar_rmsnorm),
+    BW_ROW_AR("bw_ar_rmsnorm_8rank_bf16_host",  "ar_rmsnorm", "ar", "sm_120 8-rank fused host-mailbox all-reduce + residual + RMSNorm", BW_PRIO_ONLY, cArRms8Host, bw_rad_ar_rmsnorm_host_init, bw_rad_ar_fini, bw_rad_ar_rmsnorm, bw_shape_ar_rmsnorm, bw_fuse_ar_rmsnorm),
 };
 
 extern "C" {
@@ -1133,6 +1231,12 @@ int rad_kernel_count(void) {
 const RadKernelInfo* rad_kernel_at(int i) {
     if (i < 0 || i >= rad_kernel_count()) return nullptr;
     return &kBwKernels[i];
+}
+
+int rad_kernel_collective(int i) {
+    if (i < 0 || i >= rad_kernel_count()) return 0;
+    const char* fam = kBwKernels[i].family;
+    return (fam && std::strcmp(fam, "ar") == 0) ? 1 : 0;
 }
 
 }  /* extern "C" */

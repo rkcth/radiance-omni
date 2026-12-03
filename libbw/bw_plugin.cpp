@@ -84,6 +84,7 @@ extern "C" int rad_plugin_open(void) {
 }
 
 extern "C" void rad_plugin_close(void) {
+    bw_ar_shutdown();
     bw_gemm_shutdown();
 }
 

@@ -22,6 +22,8 @@ extern "C" {
  * well above libref's priority 0 so Blackwell device kernels are selected whenever a Blackwell
  * GPU is active). */
 enum {
+    BW_PRIO_AR_TWOSHOT  = 65,
+    BW_PRIO_AR_ONESHOT  = 60,
     BW_PRIO_GEMM_DENSE  = 60,
     BW_PRIO_GEMM_IQR    = 60,
     BW_PRIO_GEMM_I8     = 60,
@@ -256,6 +258,17 @@ int     bw_rad_index_candidates           (const RadArgs*, RadStream);
 int     bw_rad_index_topk                 (const RadArgs*, RadStream);
 int     bw_rad_entry_store                (const RadArgs*, RadStream);
 int     bw_rad_token_map                  (const RadArgs*, RadStream);
+
+/* Multi-GPU collectives (bw_ar.cu) */
+int     bw_rad_ar_init                    (const RadParam*, int, int, int, void**);
+int     bw_rad_ar_host_init               (const RadParam*, int, int, int, void**);
+int     bw_rad_ar_rmsnorm_init            (const RadParam*, int, int, int, void**);
+int     bw_rad_ar_rmsnorm_host_init       (const RadParam*, int, int, int, void**);
+void    bw_rad_ar_fini                    (void*);
+void    bw_ar_shutdown                    (void);
+int     bw_rad_all_reduce_oneshot         (const RadArgs*, RadStream);
+int     bw_rad_all_reduce_twoshot         (const RadArgs*, RadStream);
+int     bw_rad_ar_rmsnorm                 (const RadArgs*, RadStream);
 int64_t bw_rad_mla_attn_scratch           (const RadArgs*);
 int64_t bw_rad_mla_attn_sparse_scratch    (const RadArgs*);
 
@@ -389,6 +402,11 @@ int bw_shape_index_candidates      (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_index_topk            (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_entry_store           (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_token_map             (const RadParam*, int, int, RadOpdDesc*);
+
+/* Collective shape & fusion hooks */
+int bw_shape_all_reduce            (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_ar_rmsnorm            (const RadParam*, int, int, RadOpdDesc*);
+int bw_fuse_ar_rmsnorm             (const RadParam*, int, uint64_t, int, RadFuseStep*);
 
 #ifdef __cplusplus
 }
