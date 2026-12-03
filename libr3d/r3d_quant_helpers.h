@@ -46,7 +46,7 @@ __device__ __forceinline__ float wave_max_f(float v) {
     return v;
 }
 
-template <uint32_t NWaves = 8>
+template <uint32_t NWaves>
 __device__ __forceinline__ float block_max(float v, float* lds) {
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     v = wave_max(v);

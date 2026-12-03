@@ -58,7 +58,7 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void had_quant_act_i8_k
 #pragma unroll
         for (int j = 0; j < VPL; ++j) { lds[base + j] = v[j]; m = fmaxf(m, fabsf(v[j])); }
     }
-    m = block_max(m, red);
+    m = block_max<kWaves>(m, red);
     m = fmaxf(m, kI8Floor);
     const float inv = kTopI8 / m;
     if (threadIdx.x == 0) s[row] = m * rnorm / kTopI8;

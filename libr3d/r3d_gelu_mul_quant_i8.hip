@@ -43,7 +43,7 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void gelu_mul_quant_i8_
         if (yop) yop[i] = y;
         m = fmaxf(m, fabsf(bf16_to_f32(y)));
     }
-    m = block_max(m, lm);
+    m = block_max<kWaves>(m, lm);
     const float scale = fmaxf(m, kI8Floor) / kTopI8;
     const float inv = 1.0f / scale;
     if (threadIdx.x == 0) s[row] = scale;

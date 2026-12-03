@@ -23,11 +23,6 @@
 #include <cstring>
 
 namespace {
-// gfx1151: bf16 -> f32 as a shift (every bf16 is a float). libr4d's r4d_gdn_wmma.h carried this
-// name; libhalo's halo_gdn_wmma.h is the RDNA3.5 fragment layer and does not, and the other
-// libhalo units define it locally the same way.
-// bf2f provided by halo_vec_helpers.h.
-
 
 __global__ void elu_f32_kernel(const float* x, float* y, int rows, int n, int xp, int yp) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

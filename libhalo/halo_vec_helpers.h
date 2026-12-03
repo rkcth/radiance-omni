@@ -8,7 +8,6 @@ namespace {
 
 constexpr int kT = 256;
 
-__device__ __forceinline__ float bf2f(uint16_t h) { return bf16_to_f32(h); }
 __device__ __forceinline__ float bfr(float v) { return bf16_to_f32(f32_to_bf16(v)); }
 
 /* Eight bf16 at a 16-byte-aligned address, widened, and the reverse. */

@@ -5,11 +5,13 @@
 #include "server.h"
 #include "rad_internal.h"
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace rad {
