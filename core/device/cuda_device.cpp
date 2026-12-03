@@ -8,7 +8,13 @@
  *     server Blackwell RTX PRO 6000 (96 GB, GB202, sm_120) and consumer Blackwell RTX 5070 Ti
  *     (16 GB GDDR7, GB203, sm_120) cleanly under TP=1 + expert_tiered host-pool / dynamic KV
  *     budgeting as well as multi-GPU P2P topologies where supported by the driver.
- *   - Keeps tape_* = nullptr until Phase-2 per-stretch CUDA Graph sub-graph capture is implemented.
+ *   - Implements per-stretch CUDA Graph recording, replay, and node-level diffing (`tape_*`)
+ *     via `core/device/cuda_tape.h` over `cudaStreamBeginCapture` / `cudaStreamEndCapture` /
+ *     `cudaGraphInstantiateWithFlags` / `cudaGraphLaunch` / `cudaGraphGetNodes`.
+ *   - Expert-prefetch DMA hooks (`xp_*` / `event_dma`) stay nullptr until CUDA-side
+ *     `core/runtime/xprefetch.cu` and Stream Memory Operation (`cuStreamWriteValue32` /
+ *     `cuStreamWaitValue32`) support land; keeping `xp_supported` unset prevents `xprefetch.cpp`
+ *     from invoking its non-HIP stubs.
  *   - Clears sticky cudart error state on cudaErrorNotReady and inside cuda_fail so polling
  *     events never poison subsequent kernel launches.
  *
@@ -18,6 +24,7 @@
 
 #if defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA
 
+#include "cuda_tape.h"
 #include "../rad_internal.h"
 
 #include <cuda.h>
@@ -36,6 +43,7 @@
 #include <mutex>
 #include <new>
 #include <numeric>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -67,6 +75,16 @@ void cuda_note(cudaError_t e, const char* who) {
     }
 }
 #define CUDA_NOTE(call) cuda_note((call), #call)
+
+/* Forward declarations for per-stretch CUDA Graph tape hooks referenced by stream/event/memset. */
+static void CUDART_CB cuda_host_memset_replay_cb(void* userdata);
+struct RealCudaTapeOps;
+cuda_tape::TapeEngine<RealCudaTapeOps>& cuda_tape_engine();
+void cuda_tape_forget_stream(cudaStream_t s);
+void cuda_tape_note_event_record(cudaEvent_t ev, cudaStream_t s);
+void cuda_tape_note_event_wait(cudaStream_t s, cudaEvent_t ev);
+void cuda_tape_note_uncapturable(cudaStream_t s, const char* reason);
+cuda_tape::HostMemsetPayload* cuda_tape_alloc_host_memset(cudaStream_t s, void* dst, int value, size_t bytes);
 
 /* ------------------------------------------------------------------ devices */
 
@@ -315,7 +333,9 @@ int d_stream_create(RadStream* out, int high_priority) {
 
 void d_stream_destroy(RadStream s) {
     if (!s) return;
-    CUDA_NOTE(cudaStreamDestroy(reinterpret_cast<cudaStream_t>(s)));
+    cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
+    cuda_tape_forget_stream(cs);
+    CUDA_NOTE(cudaStreamDestroy(cs));
 }
 
 int d_stream_sync(RadStream s) {
@@ -323,7 +343,9 @@ int d_stream_sync(RadStream s) {
         device_set_error("rad_stream_sync: null stream");
         return RAD_E_INVAL;
     }
-    CUDA_TRY(cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(s)));
+    cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
+    cuda_tape_note_uncapturable(cs, "rad_stream_sync called during CUDA stream capture");
+    CUDA_TRY(cudaStreamSynchronize(cs));
     return RAD_OK;
 }
 
@@ -353,14 +375,18 @@ void d_event_destroy(RadEvent e) {
 int d_event_record(RadEvent e, RadStream s) {
     if (!e || !s) return RAD_E_INVAL;
     auto* wrap = static_cast<CudaEvent*>(e);
-    CUDA_TRY(cudaEventRecord(wrap->ev, reinterpret_cast<cudaStream_t>(s)));
+    cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
+    CUDA_TRY(cudaEventRecord(wrap->ev, cs));
+    cuda_tape_note_event_record(wrap->ev, cs);
     return RAD_OK;
 }
 
 int d_event_wait(RadStream s, RadEvent e) {
     if (!e || !s) return RAD_E_INVAL;
     auto* wrap = static_cast<CudaEvent*>(e);
-    CUDA_TRY(cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(s), wrap->ev, 0));
+    cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
+    CUDA_TRY(cudaStreamWaitEvent(cs, wrap->ev, 0));
+    cuda_tape_note_event_wait(cs, wrap->ev);
     return RAD_OK;
 }
 
@@ -387,6 +413,7 @@ int d_event_sync(RadEvent e) {
         device_set_error("rad_event_sync: event was created without RAD_EVENT_HOST_WAIT");
         return RAD_E_INVAL;
     }
+    cuda_tape_note_uncapturable(nullptr, "rad_event_sync called during CUDA stream capture");
     CUDA_TRY(cudaEventSynchronize(wrap->ev));
     return RAD_OK;
 }
@@ -458,6 +485,15 @@ static void CUDART_CB cuda_host_memset_cb(void* userdata) {
     }
 }
 
+/* Replay-safe host callback for pinned-host memsets captured inside a CUDA Graph stretch:
+ * payload lifetime is owned by the CudaTape and reclaimed only after deferred retirement. */
+static void CUDART_CB cuda_host_memset_replay_cb(void* userdata) {
+    auto* req = static_cast<cuda_tape::HostMemsetPayload*>(userdata);
+    if (req && req->dst && req->bytes > 0) {
+        std::memset(req->dst, req->value & 0xFF, req->bytes);
+    }
+}
+
 int d_memset_async(void* dst, int value, int64_t bytes, RadStream s) {
     if (!s) {
         device_set_error("rad_memset_async: null stream");
@@ -483,8 +519,14 @@ int d_memset_async(void* dst, int value, int64_t bytes, RadStream s) {
     if (attr.type == cudaMemoryTypeHost) {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(cs, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
-            device_set_error("rad_memset_async: host-pinned memset is not supported during CUDA stream capture");
-            return RAD_E_UNSUPPORTED;
+            cuda_tape::HostMemsetPayload* payload =
+                cuda_tape_alloc_host_memset(cs, dst, value & 0xFF, static_cast<size_t>(bytes));
+            if (!payload) {
+                device_set_error("rad_memset_async: host-pinned memset during external CUDA stream capture is unsupported");
+                return RAD_E_UNSUPPORTED;
+            }
+            CUDA_TRY(cudaLaunchHostFunc(cs, cuda_host_memset_replay_cb, payload));
+            return RAD_OK;
         }
         /* CUDA cudaMemsetAsync only accepts device/managed pointers; run memset in-stream via
          * cudaLaunchHostFunc for RAD_MEM_HOST_PINNED / RAD_MEM_HOST_MAPPED (device.h Contract 1). */
@@ -576,6 +618,9 @@ struct CudaVmmApi {
     CUresult (*mem_set_access)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) = nullptr;
     CUresult (*primary_ctx_retain)(CUcontext*, CUdevice) = nullptr;
     CUresult (*get_error_string)(CUresult, const char**) = nullptr;
+    /* Optional CUDA 12.4+ driver hooks for exact kernel-argument byte extraction in tape_diff. */
+    CUresult (*graph_kernel_node_get_params)(CUgraphNode, CUDA_KERNEL_NODE_PARAMS*) = nullptr;
+    CUresult (*func_get_param_info)(CUfunction, size_t, size_t*, size_t*) = nullptr;
     std::atomic<bool> ready { false };
 };
 
@@ -640,6 +685,8 @@ bool ensure_cuda_vmm() {
             load(g_vmm.mem_set_access,      "cuMemSetAccess");
         (void)load(g_vmm.primary_ctx_retain, "cuDevicePrimaryCtxRetain");
         (void)load(g_vmm.get_error_string,   "cuGetErrorString");
+        (void)load(g_vmm.graph_kernel_node_get_params, "cuGraphKernelNodeGetParams_v2");
+        (void)load(g_vmm.func_get_param_info,          "cuFuncGetParamInfo");
         if (!ok) return;
         if (g_vmm.init(0) != CUDA_SUCCESS) return;
         g_vmm.ready.store(true, std::memory_order_release);
@@ -1063,6 +1110,349 @@ int d_vmem_protect(void* addr, int64_t bytes) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ Per-stretch CUDA Graph tapes */
+
+void extract_extra_arg_bytes(void* const* extra, bool* has_bytes, std::vector<uint8_t>* out) {
+    if (!extra) return;
+    const void* buf = nullptr;
+    size_t      len = 0;
+    for (size_t i = 0; extra[i] != CU_LAUNCH_PARAM_END; ++i) {
+        if (extra[i] == CU_LAUNCH_PARAM_BUFFER_POINTER && extra[i + 1] != CU_LAUNCH_PARAM_END) {
+            buf = extra[++i];
+        } else if (extra[i] == CU_LAUNCH_PARAM_BUFFER_SIZE && extra[i + 1] != CU_LAUNCH_PARAM_END) {
+            if (extra[i + 1]) len = *static_cast<const size_t*>(extra[i + 1]);
+            ++i;
+        }
+    }
+    if (buf && len > 0) {
+        const auto* p = static_cast<const uint8_t*>(buf);
+        out->assign(p, p + len);
+        *has_bytes = true;
+    }
+}
+
+void extract_kernel_arg_bytes(cudaGraphNode_t node, const cudaKernelNodeParams& kp,
+                              bool* has_bytes, std::vector<uint8_t>* out) {
+    *has_bytes = false;
+    out->clear();
+    if (kp.extra) {
+        extract_extra_arg_bytes(kp.extra, has_bytes, out);
+        if (*has_bytes) return;
+    }
+    /* On CUDA 12.4+ (including Blackwell CUDA 12.8), query exact per-parameter byte sizes from
+     * the driver API so every kernel argument byte is compared safely with zero OOB reads. */
+    if (!ensure_cuda_vmm() || !g_vmm.graph_kernel_node_get_params || !g_vmm.func_get_param_info)
+        return;
+    CUDA_KERNEL_NODE_PARAMS drv {};
+    if (g_vmm.graph_kernel_node_get_params(reinterpret_cast<CUgraphNode>(node), &drv) != CUDA_SUCCESS)
+        return;
+    if (drv.extra) {
+        extract_extra_arg_bytes(drv.extra, has_bytes, out);
+        if (*has_bytes) return;
+    }
+    if (!drv.func || !drv.kernelParams) return;
+    constexpr size_t kMaxParams = 256;
+    constexpr size_t kMaxTotalBytes = 65536;
+    std::vector<uint8_t> buf;
+    for (size_t pi = 0; pi < kMaxParams; ++pi) {
+        size_t off = 0, sz = 0;
+        const CUresult pr = g_vmm.func_get_param_info(drv.func, pi, &off, &sz);
+        if (pr == CUDA_ERROR_INVALID_VALUE) {
+            *has_bytes = true;
+            *out = std::move(buf);
+            return;
+        }
+        if (pr != CUDA_SUCCESS) return;
+        if (sz == 0) continue;
+        if (!drv.kernelParams[pi] || buf.size() + sz > kMaxTotalBytes) return;
+        const auto* src = static_cast<const uint8_t*>(drv.kernelParams[pi]);
+        buf.insert(buf.end(), src, src + sz);
+    }
+}
+
+struct RealCudaTapeOps {
+    using StreamT = cudaStream_t;
+    using EventT  = cudaEvent_t;
+    using GraphT  = cudaGraph_t;
+    using ExecT   = cudaGraphExec_t;
+
+    void set_error(const char* msg) const {
+        device_set_error("%s", msg ? msg : "cuda tape error");
+    }
+
+    int begin_capture(StreamT s) const {
+        CUDA_TRY(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+        return RAD_OK;
+    }
+
+    int end_capture(StreamT s, GraphT* out_graph) const {
+        CUDA_TRY(cudaStreamEndCapture(s, out_graph));
+        return RAD_OK;
+    }
+
+    int capture_node_count(StreamT s, int* out_count) const {
+        if (!out_count) return RAD_E_INVAL;
+        *out_count = 0;
+        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+        cudaGraph_t g = nullptr;
+        CUDA_TRY(cudaStreamGetCaptureInfo_v2(s, &st, nullptr, &g, nullptr, nullptr));
+        if (st == cudaStreamCaptureStatusInvalidated) {
+            device_set_error("cudaStreamGetCaptureInfo_v2: stream capture was invalidated");
+            return RAD_E_STATE;
+        }
+        if (st != cudaStreamCaptureStatusActive || !g) return RAD_OK;
+        size_t n = 0;
+        CUDA_TRY(cudaGraphGetNodes(g, nullptr, &n));
+        if (n > static_cast<size_t>(INT_MAX)) return RAD_E_FULL;
+        *out_count = static_cast<int>(n);
+        return RAD_OK;
+    }
+
+    int instantiate(GraphT g, ExecT* out_exec) const {
+        CUDA_TRY(cudaGraphInstantiateWithFlags(out_exec, g, 0));
+        return RAD_OK;
+    }
+
+    int launch(ExecT exec, StreamT s) const {
+        CUDA_TRY(cudaGraphLaunch(exec, s));
+        return RAD_OK;
+    }
+
+    void destroy_exec(ExecT exec) const {
+        if (exec) CUDA_NOTE(cudaGraphExecDestroy(exec));
+    }
+
+    void destroy_graph(GraphT g) const {
+        if (g) CUDA_NOTE(cudaGraphDestroy(g));
+    }
+
+    int create_event(EventT* out) const {
+        CUDA_TRY(cudaEventCreateWithFlags(out, cudaEventDisableTiming));
+        return RAD_OK;
+    }
+
+    void destroy_event(EventT ev) const {
+        if (ev) CUDA_NOTE(cudaEventDestroy(ev));
+    }
+
+    int record_event(EventT ev, StreamT s) const {
+        CUDA_TRY(cudaEventRecord(ev, s));
+        return RAD_OK;
+    }
+
+    int wait_event(StreamT s, EventT ev) const {
+        CUDA_TRY(cudaStreamWaitEvent(s, ev, 0));
+        return RAD_OK;
+    }
+
+    int query_event(EventT ev) const {
+        const cudaError_t e = cudaEventQuery(ev);
+        if (e == cudaSuccess) return 1;
+        if (e == cudaErrorNotReady) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        return cuda_fail(e, "cudaEventQuery(tape)");
+    }
+
+    int stream_is_capturing(StreamT s, bool* out_active) const {
+        if (!out_active) return RAD_E_INVAL;
+        *out_active = false;
+        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+        const cudaError_t e = cudaStreamIsCapturing(s, &st);
+        if (e != cudaSuccess) {
+            (void)cudaGetLastError();
+            return RAD_E_DEVICE;
+        }
+        *out_active = (st == cudaStreamCaptureStatusActive);
+        return RAD_OK;
+    }
+
+    int inspect_graph(GraphT g, cuda_tape::GraphSnapshot* out) const {
+        if (!out) return RAD_E_INVAL;
+        out->nodes.clear();
+        out->edges.clear();
+
+        size_t n_nodes = 0;
+        CUDA_TRY(cudaGraphGetNodes(g, nullptr, &n_nodes));
+        if (n_nodes == 0) return RAD_OK;
+        if (n_nodes > static_cast<size_t>(INT_MAX)) return RAD_E_FULL;
+
+        std::vector<cudaGraphNode_t> nodes(n_nodes);
+        CUDA_TRY(cudaGraphGetNodes(g, nodes.data(), &n_nodes));
+        out->nodes.resize(n_nodes);
+
+        std::unordered_map<cudaGraphNode_t, int> node_idx;
+        node_idx.reserve(n_nodes);
+        for (size_t i = 0; i < n_nodes; ++i) {
+            node_idx.emplace(nodes[i], static_cast<int>(i));
+            cudaGraphNodeType ntype = cudaGraphNodeTypeEmpty;
+            CUDA_TRY(cudaGraphNodeGetType(nodes[i], &ntype));
+            cuda_tape::NodeDesc& nd = out->nodes[i];
+            switch (ntype) {
+                case cudaGraphNodeTypeKernel: {
+                    cudaKernelNodeParams kp {};
+                    CUDA_TRY(cudaGraphKernelNodeGetParams(nodes[i], &kp));
+                    nd.kind       = cuda_tape::NodeKind::Kernel;
+                    nd.rec_kind   = 0;
+                    nd.func       = kp.func;
+                    nd.grid[0]    = kp.gridDim.x;
+                    nd.grid[1]    = kp.gridDim.y;
+                    nd.grid[2]    = kp.gridDim.z;
+                    nd.block[0]   = kp.blockDim.x;
+                    nd.block[1]   = kp.blockDim.y;
+                    nd.block[2]   = kp.blockDim.z;
+                    nd.smem_bytes = kp.sharedMemBytes;
+                    extract_kernel_arg_bytes(nodes[i], kp, &nd.has_arg_bytes, &nd.arg_bytes);
+                    break;
+                }
+                case cudaGraphNodeTypeMemcpy: {
+                    cudaMemcpy3DParms mp {};
+                    CUDA_TRY(cudaGraphMemcpyNodeGetParams(nodes[i], &mp));
+                    nd.kind      = cuda_tape::NodeKind::Memcpy;
+                    nd.rec_kind  = 0;
+                    nd.src_ptr   = mp.srcPtr.ptr;
+                    nd.dst_ptr   = mp.dstPtr.ptr;
+                    nd.src_pitch = mp.srcPtr.pitch;
+                    nd.dst_pitch = mp.dstPtr.pitch;
+                    nd.width     = mp.extent.width;
+                    nd.height    = mp.extent.height;
+                    nd.depth     = mp.extent.depth;
+                    nd.copy_kind = static_cast<int>(mp.kind);
+                    break;
+                }
+                case cudaGraphNodeTypeMemset: {
+                    cudaMemsetParams ms {};
+                    CUDA_TRY(cudaGraphMemsetNodeGetParams(nodes[i], &ms));
+                    nd.kind      = cuda_tape::NodeKind::Memset;
+                    nd.rec_kind  = 0;
+                    nd.dst_ptr   = ms.dst;
+                    nd.dst_pitch = ms.pitch;
+                    nd.fill_val  = static_cast<int>(ms.value);
+                    nd.elem_size = ms.elementSize;
+                    nd.width     = ms.width;
+                    nd.height    = ms.height;
+                    break;
+                }
+                case cudaGraphNodeTypeHost: {
+                    cudaHostNodeParams hp {};
+                    CUDA_TRY(cudaGraphHostNodeGetParams(nodes[i], &hp));
+                    nd.kind      = cuda_tape::NodeKind::Host;
+                    nd.rec_kind  = 0;
+                    nd.host_fn   = reinterpret_cast<const void*>(hp.fn);
+                    nd.host_data = hp.userData;
+                    if (hp.fn == cuda_host_memset_replay_cb && hp.userData) {
+                        nd.is_host_memset = true;
+                        nd.host_memset =
+                            *static_cast<const cuda_tape::HostMemsetPayload*>(hp.userData);
+                    }
+                    break;
+                }
+                case cudaGraphNodeTypeEventRecord: {
+                    cudaEvent_t ev = nullptr;
+                    CUDA_TRY(cudaGraphEventRecordNodeGetEvent(nodes[i], &ev));
+                    nd.kind      = cuda_tape::NodeKind::EventRecord;
+                    nd.rec_kind  = 1;
+                    nd.event_ptr = static_cast<const void*>(ev);
+                    break;
+                }
+                case cudaGraphNodeTypeWaitEvent: {
+                    cudaEvent_t ev = nullptr;
+                    CUDA_TRY(cudaGraphEventWaitNodeGetEvent(nodes[i], &ev));
+                    nd.kind      = cuda_tape::NodeKind::EventWait;
+                    nd.rec_kind  = 1;
+                    nd.event_ptr = static_cast<const void*>(ev);
+                    break;
+                }
+                case cudaGraphNodeTypeEmpty:
+                    nd.kind     = cuda_tape::NodeKind::Empty;
+                    nd.rec_kind = 1;
+                    break;
+                default:
+                    nd.kind     = cuda_tape::NodeKind::Other;
+                    nd.rec_kind = 0;
+                    break;
+            }
+        }
+
+        size_t n_edges = 0;
+        CUDA_TRY(cudaGraphGetEdges(g, nullptr, nullptr, &n_edges));
+        if (n_edges > 0) {
+            std::vector<cudaGraphNode_t> from(n_edges), to(n_edges);
+            CUDA_TRY(cudaGraphGetEdges(g, from.data(), to.data(), &n_edges));
+            out->edges.reserve(n_edges);
+            for (size_t i = 0; i < n_edges; ++i) {
+                auto fi = node_idx.find(from[i]);
+                auto ti = node_idx.find(to[i]);
+                if (fi != node_idx.end() && ti != node_idx.end()) {
+                    out->edges.emplace_back(fi->second, ti->second);
+                }
+            }
+        }
+        return RAD_OK;
+    }
+};
+
+/* Leaky heap singleton avoids static-destruction-order hazards against CUDA teardown at exit. */
+cuda_tape::TapeEngine<RealCudaTapeOps>& cuda_tape_engine() {
+    static auto* eng = new cuda_tape::TapeEngine<RealCudaTapeOps>();
+    return *eng;
+}
+
+void cuda_tape_forget_stream(cudaStream_t s) {
+    cuda_tape_engine().forget_stream(s);
+}
+void cuda_tape_note_event_record(cudaEvent_t ev, cudaStream_t s) {
+    cuda_tape_engine().note_event_record(ev, s);
+}
+void cuda_tape_note_event_wait(cudaStream_t s, cudaEvent_t ev) {
+    cuda_tape_engine().note_event_wait(s, ev);
+}
+void cuda_tape_note_uncapturable(cudaStream_t s, const char* reason) {
+    cuda_tape_engine().note_uncapturable(s, reason);
+}
+cuda_tape::HostMemsetPayload* cuda_tape_alloc_host_memset(cudaStream_t s, void* dst, int value,
+                                                           size_t bytes) {
+    return cuda_tape_engine().alloc_captured_host_memset(s, dst, value, bytes);
+}
+
+void d_tape_set_stream(RadStream primary) {
+    cuda_tape_engine().set_stream(reinterpret_cast<cudaStream_t>(primary));
+}
+int d_tape_begin(void) {
+    return cuda_tape_engine().tape_begin();
+}
+int d_tape_mark(void) {
+    return cuda_tape_engine().tape_mark();
+}
+int d_tape_cut(void) {
+    return cuda_tape_engine().tape_cut();
+}
+void d_tape_pause(int on) {
+    cuda_tape_engine().tape_pause(on);
+}
+RadTape d_tape_end(int keep) {
+    return cuda_tape_engine().tape_end(keep);
+}
+int d_tape_len(RadTape t) {
+    return cuda_tape_engine().tape_len(t);
+}
+int d_tape_play(RadTape t, int from, int to) {
+    return cuda_tape_engine().tape_play(t, from, to);
+}
+int d_tape_diff(RadTape a, RadTape b, char* why, int cap) {
+    return cuda_tape_engine().tape_diff(a, b, why, cap);
+}
+void d_tape_destroy(RadTape t) {
+    cuda_tape_engine().tape_destroy(t);
+}
+int d_tape_record(RadTape t, int i, int* kind, uint32_t* queue) {
+    return cuda_tape_engine().tape_record(t, i, kind, queue);
+}
+int d_tape_set_overlap(RadTape t, int i, int on) {
+    return cuda_tape_engine().tape_set_overlap(t, i, on);
+}
+
 /* ------------------------------------------------------------------ backend table */
 
 const DeviceBackend g_cuda = {
@@ -1091,6 +1481,16 @@ const DeviceBackend g_cuda = {
     .memset_async        = d_memset_async,
     .memcpy_ranges_async = d_memcpy_ranges_async,
     .memcpy_list_async   = d_memcpy_list_async,
+    .tape_begin          = d_tape_begin,
+    .tape_mark           = d_tape_mark,
+    .tape_pause          = d_tape_pause,
+    .tape_end            = d_tape_end,
+    .tape_len            = d_tape_len,
+    .tape_play           = d_tape_play,
+    .tape_diff           = d_tape_diff,
+    .tape_destroy        = d_tape_destroy,
+    .tape_record         = d_tape_record,
+    .tape_set_overlap    = d_tape_set_overlap,
     .vmem_granularity    = d_vmem_granularity,
     .vmem_reserve        = d_vmem_reserve,
     .vmem_release        = d_vmem_release,
@@ -1104,6 +1504,8 @@ const DeviceBackend g_cuda = {
     .runtime_version     = d_runtime_version,
     .dma_lane            = d_dma_lane,
     .vmem_commit_units   = d_vmem_commit_units,
+    .tape_set_stream     = d_tape_set_stream,
+    .tape_cut            = d_tape_cut,
 };
 
 }  /* namespace */

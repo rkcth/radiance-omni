@@ -857,11 +857,13 @@ int  rad_stream_sync(RadStream s) {
 namespace rad {
 
 bool    tape_supported()       { return dev()->tape_begin != nullptr; }
+void    tape_set_stream(RadStream s) { if (dev()->tape_set_stream) dev()->tape_set_stream(s); }
 int     dev_vram_used(int device, int64_t* out) {
     return dev()->vram_used ? dev()->vram_used(device, out) : RAD_E_UNSUPPORTED;
 }
 int     tape_begin()           { return dev()->tape_begin ? dev()->tape_begin() : RAD_E_UNSUPPORTED; }
 int     tape_mark()            { return dev()->tape_mark ? dev()->tape_mark() : RAD_E_UNSUPPORTED; }
+int     tape_cut_mark()        { return dev()->tape_cut ? dev()->tape_cut() : tape_mark(); }
 void    tape_pause(bool on)    { if (dev()->tape_pause) dev()->tape_pause(on ? 1 : 0); }
 RadTape tape_end(bool keep)    { return dev()->tape_end ? dev()->tape_end(keep ? 1 : 0) : nullptr; }
 int     tape_len(RadTape t)    { return dev()->tape_len ? dev()->tape_len(t) : RAD_E_UNSUPPORTED; }
