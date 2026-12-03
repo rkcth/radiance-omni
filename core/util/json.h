@@ -934,6 +934,21 @@ void json_append_double(std::string& out, double d);
  * 0.10000000149011612). */
 void json_append_float(std::string& out, float f);
 
+/* Maximum object/array nesting depth of `root`, iterative so deeply nested untrusted payloads
+ * cannot overflow the stack. */
+inline size_t json_depth(const Json& root) {
+    std::vector<std::pair<const Json*, size_t>> todo{ { &root, 1 } };
+    size_t deepest = 0;
+    while (!todo.empty()) {
+        const auto [j, d] = todo.back();
+        todo.pop_back();
+        if (!j->is_structured()) continue;
+        if (d > deepest) deepest = d;
+        for (const auto& c : *j) todo.push_back({ &c, d + 1 });
+    }
+    return deepest;
+}
+
 std::istream& operator>>(std::istream& in, Json& j);
 std::ostream& operator<<(std::ostream& out, const Json& j);
 

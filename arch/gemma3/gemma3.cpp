@@ -716,62 +716,9 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
     RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, base_layer, &m.kv_draft));
 
-    const int64_t qd  = dg.n_head * dg.head_dim;
-    const int64_t kvd = dg.n_head_kv * dg.head_dim;
-    int64_t qr = dg.max_seqs * dc.block;
-    if (qr > dg.max_tok) qr = dg.max_tok;
-    const int64_t sr   = dg.max_seqs * dc.steps();
-    const int64_t spad = ((sr + 15) / 16) * 16;
-
     Dflash2::Wire& dw = m.dfw;
-    dw.src     = m.b_dfsrc;
-    dw.c       = decl_b(b, nm.f("df_c"),    dg.act_dtype, {dg.max_tok, dg.n_embd});
-    dw.ck      = decl_b(b, nm.f("df_ck"),   dg.act_dtype, {dg.max_tok, kvd});
-    dw.cv      = decl_b(b, nm.f("df_cv"),   dg.act_dtype, {dg.max_tok, kvd});
-    dw.x       = decl_b(b, nm.f("df_x"),    dg.act_dtype, {qr, dg.n_embd});
-    dw.h       = decl_b(b, nm.f("df_h"),    dg.act_dtype, {qr, dg.n_embd});
-    dw.h2      = decl_b(b, nm.f("df_h2"),   dg.act_dtype, {qr, dg.n_embd});
-    dw.coef    = decl_b(b, nm.f("df_coef"), dg.act_dtype, {qr, dc.coef_dim(dg.n_embd)});
-    dw.q       = decl_b(b, nm.f("df_q"),    dg.act_dtype, {qr, qd});
-    dw.k       = decl_b(b, nm.f("df_k"),    dg.act_dtype, {qr, kvd});
-    dw.v       = decl_b(b, nm.f("df_v"),    dg.act_dtype, {qr, kvd});
-    dw.attn    = decl_b(b, nm.f("df_attn"), dg.act_dtype, {qr, qd});
-    dw.gate_up = decl_b(b, nm.f("df_gate_up"), dg.act_dtype, {qr, 2 * dg.n_ff});
-    dw.ffn     = decl_b(b, nm.f("df_ffn"),  dg.act_dtype, {qr, dg.n_ff});
-    dw.srcq    = decl_b(b, nm.f("df_srcq"), RAD_F8E4M3, {dg.max_tok, dc.n_taps * dg.n_embd});
-    dw.srcs    = decl_b(b, nm.f("df_srcs"), RAD_F32,    {dg.max_tok, scale_groups(dc.n_taps * dg.n_embd)});
-    dw.cq      = decl_b(b, nm.f("df_cq"),   RAD_F8E4M3, {dg.max_tok, dg.n_embd});
-    dw.cs      = decl_b(b, nm.f("df_cs"),   RAD_F32,    {dg.max_tok, scale_groups(dg.n_embd)});
-    dw.h2q     = decl_b(b, nm.f("df_h2q"),  RAD_F8E4M3, {qr, dg.n_embd});
-    dw.h2s     = decl_b(b, nm.f("df_h2s"),  RAD_F32,    {qr, scale_groups(dg.n_embd)});
-    dw.atq     = decl_b(b, nm.f("df_atq"),  RAD_F8E4M3, {qr, qd});
-    dw.ats     = decl_b(b, nm.f("df_ats"),  RAD_F32,    {qr, scale_groups(qd)});
-    dw.ffq     = decl_b(b, nm.f("df_ffq"),  RAD_F8E4M3, {qr, dg.n_ff});
-    dw.ffs     = decl_b(b, nm.f("df_ffs"),  RAD_F32,    {qr, scale_groups(dg.n_ff)});
-    dw.sel_h   = decl_b(b, nm.f("df_selh"), dg.act_dtype, {sr, dg.n_embd});
-    dw.hp      = decl_b(b, nm.f("df_hp"),   dg.act_dtype, {sr, dc.sel_rank});
-    dw.dq      = decl_b(b, nm.f("df_dq"),   RAD_I8,  {sr, dg.n_embd});
-    dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
-    dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
-    dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
-    /* Candidates are rescored against the trunk's head when logit_rerank can read its rows (fp8
-     * or int8) and every candidate a rank proposes is one it owns; the planes are then kRerankR
-     * wide and the selector reads the first sel_topk. */
-    {
-        const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
-        if ((hd == RAD_F8E4M3 || hd == RAD_I8) && (Dflash2::head_sharded(dg) || dg.world <= 1)) {
-            m.df.w_lm  = m.w_lm;
-            m.df.top_w = Dflash2::kRerankR;
-        }
-    }
-    const int64_t tw = m.df.w_lm ? m.df.top_w : dc.sel_topk;
-    dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, tw});
-    dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, tw});
-    if (Dflash2::head_sharded(dg)) {
-        dw.dpair = decl_b(b, nm.f("df_dpair"), RAD_F32, {sr, tw, 2});
-        dw.dgath = decl_b(b, nm.f("df_dgath"), RAD_F32, {sr, (int64_t)dg.world * tw, 2});
-    }
-    dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, dc.steps()});
+    RAD_ARCH_TRY(m.df.declare_wire(b, nm, dg, dc, m.b_dfsrc, &dw, /*do_probe_i8=*/false,
+                                   m.w_lm, /*rerank_bf16=*/false));
 
     RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, "draft",
                               nm.ckpt("%s", ck_embd), dw));

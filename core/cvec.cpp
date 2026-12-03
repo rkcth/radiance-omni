@@ -2,6 +2,7 @@
  * core/text/gguf.cpp, which maps the file and sizes its tensors. */
 #include "cvec.h"
 #include "rad_core.h"
+#include "rad_plugin.h"
 
 #include "format/hats.h"
 #include "text/gguf.h"
@@ -303,30 +304,6 @@ static float resolve_layer_target(const std::vector<float>& vals, int64_t layer,
                "), or n_layers (" + std::to_string(n_model_layers) + ")";
     }
     return 0.0f;
-}
-
-static float f16_bits_to_f32(uint16_t h) {
-    const uint32_t sign = (uint32_t)(h >> 15) << 31;
-    uint32_t exp  = (h >> 10) & 0x1Fu;
-    uint32_t mant = h & 0x3FFu;
-    uint32_t bits = 0;
-    if (exp == 0) {
-        if (mant == 0) {
-            bits = sign;
-        } else {
-            exp = 127 - 14;
-            while ((mant & 0x400u) == 0) { mant <<= 1; --exp; }
-            mant &= 0x3FFu;
-            bits = sign | (exp << 23) | (mant << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7F800000u | (mant << 13);
-    } else {
-        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
-    }
-    float f = 0.0f;
-    std::memcpy(&f, &bits, sizeof(f));
-    return f;
 }
 
 static int32_t f32_to_i32_bits(float f) {
@@ -1849,7 +1826,7 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                     std::memcpy(u_dst, f.tensor_data(*t_ood), (size_t) n_copy * sizeof(float));
                 } else {
                     const uint16_t* src16 = (const uint16_t*) f.tensor_data(*t_ood);
-                    for (int64_t i = 0; i < n_copy; ++i) u_dst[i] = f16_bits_to_f32(src16[i]);
+                    for (int64_t i = 0; i < n_copy; ++i) u_dst[i] = rad_f16_to_f32(src16[i]);
                 }
             }
             if (ood_whiten_mode > 0 && !ood_whiten_vec.empty()) {
@@ -2070,7 +2047,7 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                 std::memcpy(gw_f32.data(), f.tensor_data(*t_gate_w), gw_f32.size() * sizeof(float));
             } else {
                 const uint16_t* src16 = (const uint16_t*) f.tensor_data(*t_gate_w);
-                for (size_t i = 0; i < gw_f32.size(); ++i) gw_f32[i] = f16_bits_to_f32(src16[i]);
+                for (size_t i = 0; i < gw_f32.size(); ++i) gw_f32[i] = rad_f16_to_f32(src16[i]);
             }
             std::vector<float> gate_mu((size_t) n_embd, 0.0f);
             if (router_full_stream) {
@@ -2732,6 +2709,29 @@ std::string strength_rule(CvecMode mode = CvecMode::Project) {
         : "an uploaded strength must be above 0 and at most " + cap;
 }
 
+int read_hats_vector(const HatsFile& hf, const std::string& label, bool upload_limits,
+                     const std::string& arch, int64_t n_embd, int64_t n_model_layers,
+                     const CvecTune& tune, ControlVector* out, std::string* err, int64_t n_hc) {
+    PackageJson embedded_pj;
+    std::string why;
+    if (parse_package_json(hf.manifest(), label, &embedded_pj, &why) != RAD_OK) {
+        if (err) *err = why;
+        return RAD_E_INVAL;
+    }
+    CvecSource src;
+    CvecSource::from_hats(hf, &src);
+    return read_vector(src, label, embedded_pj, std::string(), upload_limits, arch, n_embd,
+                       n_model_layers, tune, out, err, n_hc);
+}
+
+int check_upload_strength(const ControlVector& cv, const std::string& label, std::string* err) {
+    if (!(std::fabs(cv.user_scale) <= kCvecMaxStrength)) {
+        if (err) *err = "control vector " + label + ": " + strength_rule(cv.mode);
+        return RAD_E_INVAL;
+    }
+    return RAD_OK;
+}
+
 int load_buffer(std::vector<uint8_t> bytes, const std::string& label, const PackageJson& pj,
                 const std::string& arch, int64_t n_embd, int64_t n_model_layers,
                 const CvecTune& tune, ControlVector* out, std::string* err, int64_t n_hc = 1) {
@@ -2748,21 +2748,9 @@ int load_buffer(std::vector<uint8_t> bytes, const std::string& label, const Pack
             if (err) *err = "control vector " + herr;
             return RAD_E_INVAL;
         }
-        PackageJson embedded_pj;
-        std::string why;
-        if (parse_package_json(hf.manifest(), label, &embedded_pj, &why) != RAD_OK) {
-            if (err) *err = why;
-            return RAD_E_INVAL;
-        }
-        CvecSource src;
-        CvecSource::from_hats(hf, &src);
-        RAD_TRY(read_vector(src, label, embedded_pj, std::string(), true, arch, n_embd,
-                            n_model_layers, tune, out, err, n_hc));
-        if (!(std::fabs(out->user_scale) <= kCvecMaxStrength)) {
-            if (err) *err = "control vector " + label + ": " + strength_rule(out->mode);
-            return RAD_E_INVAL;
-        }
-        return RAD_OK;
+        RAD_TRY(read_hats_vector(hf, label, true, arch, n_embd, n_model_layers, tune, out, err,
+                                 n_hc));
+        return check_upload_strength(*out, label, err);
     }
     GgufFile f;
     if (f.open_memory(std::move(bytes), label) != RAD_OK) {
@@ -2773,11 +2761,7 @@ int load_buffer(std::vector<uint8_t> bytes, const std::string& label, const Pack
     if (!CvecSource::from_gguf(f, label, &src, err)) return RAD_E_INVAL;
     RAD_TRY(read_vector(src, label, pj, std::string(), true, arch, n_embd, n_model_layers, tune,
                         out, err, n_hc));
-    if (!(std::fabs(out->user_scale) <= kCvecMaxStrength)) {
-        if (err) *err = "control vector " + label + ": " + strength_rule(out->mode);
-        return RAD_E_INVAL;
-    }
-    return RAD_OK;
+    return check_upload_strength(*out, label, err);
 }
 
 }  /* namespace */
@@ -2809,16 +2793,8 @@ int control_vector_load_memory(const uint8_t* data, size_t size, const std::stri
             if (err) *err = "control vector " + herr;
             return RAD_E_INVAL;
         }
-        PackageJson embedded_pj;
-        std::string why;
-        if (parse_package_json(hf.manifest(), label, &embedded_pj, &why) != RAD_OK) {
-            if (err) *err = why;
-            return RAD_E_INVAL;
-        }
-        CvecSource src;
-        CvecSource::from_hats(hf, &src);
-        return read_vector(src, label, embedded_pj, std::string(), false, arch, n_embd,
-                           n_model_layers, tune, out, err, n_hc);
+        return read_hats_vector(hf, label, false, arch, n_embd, n_model_layers, tune, out, err,
+                                n_hc);
     }
     std::vector<uint8_t> copy(data, data + size);
     return load_buffer(std::move(copy), label, PackageJson{}, arch, n_embd, n_model_layers, tune,

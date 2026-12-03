@@ -1111,10 +1111,6 @@ static const RadTunable tMoeGemmFp8[] = {
       "the WMMA accumulator: 0 = f32, 1 = the half-precision tile (a documented low-precision mode: "
       "the loss grows with k depth, no throughput gain; see the README)" },
 };
-/* Every mrows is legal: the kernel clamps the tail, so the tune is free to pick any point. */
-static int moe_tune_valid(const RadParam* p, int n_p, const RadParam* c, int n_c) {
-    (void)p; (void)n_p; (void)c; (void)n_c; return 1;
-}
 /* Only the compiled (mrows, vgpr) points are legal: <32> has both budgets (the capped one measures
  * +38% at T=N=K=4096 NE=8), while <16> and <64> have the natural allocation only -- they measure
  * 7-8% slower under the cap, because their spill traffic outweighs the extra wave. */

@@ -1683,6 +1683,24 @@ static int bw_router_scored_impl(const RadArgs* a, int score_mode, RadStream s) 
     return bw::check_cuda(cudaGetLastError());
 }
 
+static inline void parse_moe_nk_classes(const RadArgs* a, const RadTensor* W0, int ncls,
+                                        int64_t Nc[4], int64_t Kc[4]) {
+    static const char* const kN4[4] = { "N", "N_1", "N_2", "N_3" };
+    static const char* const kK4[4] = { "K", "K_1", "K_2", "K_3" };
+    Nc[0] = rad_args_geti_or(a, "N", W0->rank >= 3 ? W0->shape[1] : 0);
+    Kc[0] = rad_args_geti_or(a, "K", W0->rank >= 3 ? W0->shape[2] : 0);
+    for (int q = 1; q < ncls; ++q) {
+        Nc[q] = rad_args_geti_or(a, ncls == 4 ? kN4[q] : "N_odd", Nc[0]);
+        Kc[q] = rad_args_geti_or(a, ncls == 4 ? kK4[q] : "K_odd", Kc[0]);
+    }
+}
+
+static inline int parse_moe_a_order(const RadArgs* a, int* sorted_a) {
+    const char* ord = rad_args_gets_or(a, "a_order", "token");
+    *sorted_a = (std::strcmp(ord, "sorted") == 0) ? 1 : 0;
+    return (*sorted_a || std::strcmp(ord, "token") == 0) ? RAD_OK : RAD_E_UNSUPPORTED;
+}
+
 static int bw_moe_gemm_iqr_impl(const RadArgs* a, int ncls, RadStream s) {
     const int n_req = (ncls == 4) ? 13 : 9;
     if (!a || a->n_t < n_req) return RAD_E_INVAL;
@@ -1707,9 +1725,8 @@ static int bw_moe_gemm_iqr_impl(const RadArgs* a, int ncls, RadStream s) {
         return RAD_E_DTYPE;
     const int64_t rp = (int64_t(1) << fm.lrun) / 16;
 
-    const char* ord = rad_args_gets_or(a, "a_order", "token");
-    const int sorted_a = (std::strcmp(ord, "sorted") == 0) ? 1 : 0;
-    if (!sorted_a && std::strcmp(ord, "token") != 0) return RAD_E_UNSUPPORTED;
+    int sorted_a = 0;
+    if (parse_moe_a_order(a, &sorted_a) != RAD_OK) return RAD_E_UNSUPPORTED;
 
     const int64_t parts    = rad_args_geti_or(a, "parts", 1);
     const int64_t n_expert = rad_args_geti_or(a, "n_expert", 0);
@@ -1720,15 +1737,8 @@ static int bw_moe_gemm_iqr_impl(const RadArgs* a, int ncls, RadStream s) {
     if (a_group != 128 && a_group != 256) return RAD_E_UNSUPPORTED;
     const int ag_shift = (a_group == 256) ? 1 : 0;
 
-    static const char* const kN4[4] = { "N", "N_1", "N_2", "N_3" };
-    static const char* const kK4[4] = { "K", "K_1", "K_2", "K_3" };
     int64_t Nc[4] = {}, Kc[4] = {};
-    Nc[0] = rad_args_geti_or(a, "N", Wc[0]->rank >= 3 ? Wc[0]->shape[1] : 0);
-    Kc[0] = rad_args_geti_or(a, "K", Wc[0]->rank >= 3 ? Wc[0]->shape[2] : 0);
-    for (int q = 1; q < ncls; ++q) {
-        Nc[q] = rad_args_geti_or(a, ncls == 4 ? kN4[q] : "N_odd", Nc[0]);
-        Kc[q] = rad_args_geti_or(a, ncls == 4 ? kK4[q] : "K_odd", Kc[0]);
-    }
+    parse_moe_nk_classes(a, Wc[0], ncls, Nc, Kc);
 
     int64_t N_out = 0, K_max = 0;
     BwMoeCls cls[4] {};
@@ -1819,9 +1829,8 @@ static int bw_moe_gemm_i8a8_impl(const RadArgs* a, int ncls, RadStream s) {
     if (ws_dt != RAD_BF16 && ws_dt != RAD_F32 && ws_dt != RAD_F16) return RAD_E_DTYPE;
     const int64_t ws_bits = (ws_dt == RAD_F32) ? 32 : 16;
 
-    const char* ord = rad_args_gets_or(a, "a_order", "token");
-    const int sorted_a = (std::strcmp(ord, "sorted") == 0) ? 1 : 0;
-    if (!sorted_a && std::strcmp(ord, "token") != 0) return RAD_E_UNSUPPORTED;
+    int sorted_a = 0;
+    if (parse_moe_a_order(a, &sorted_a) != RAD_OK) return RAD_E_UNSUPPORTED;
 
     const int64_t parts    = rad_args_geti_or(a, "parts", 1);
     const int64_t n_expert = rad_args_geti_or(a, "n_expert", 0);
@@ -1832,15 +1841,8 @@ static int bw_moe_gemm_i8a8_impl(const RadArgs* a, int ncls, RadStream s) {
     if (a_group != grp && a_group != 2 * grp) return RAD_E_UNSUPPORTED;
     const int ag_shift = (a_group == 2 * grp) ? 1 : 0;
 
-    static const char* const kN4[4] = { "N", "N_1", "N_2", "N_3" };
-    static const char* const kK4[4] = { "K", "K_1", "K_2", "K_3" };
     int64_t Nc[4] = {}, Kc[4] = {};
-    Nc[0] = rad_args_geti_or(a, "N", Wc[0]->rank >= 3 ? Wc[0]->shape[1] : 0);
-    Kc[0] = rad_args_geti_or(a, "K", Wc[0]->rank >= 3 ? Wc[0]->shape[2] : 0);
-    for (int q = 1; q < ncls; ++q) {
-        Nc[q] = rad_args_geti_or(a, ncls == 4 ? kN4[q] : "N_odd", Nc[0]);
-        Kc[q] = rad_args_geti_or(a, ncls == 4 ? kK4[q] : "K_odd", Kc[0]);
-    }
+    parse_moe_nk_classes(a, Wc[0], ncls, Nc, Kc);
 
     int64_t N_out = 0, K_max = 0;
     BwMoeCls cls[4] {};
@@ -1906,9 +1908,8 @@ static int bw_moe_gemm_fp8_impl(const RadArgs* a, int ncls, RadStream s) {
         return RAD_E_DTYPE;
     if (As && !bw::is_float_dt(As->dtype) && As->dtype != RAD_F8E4M3) return RAD_E_DTYPE;
 
-    const char* ord = rad_args_gets_or(a, "a_order", "token");
-    const int sorted_a = (std::strcmp(ord, "sorted") == 0) ? 1 : 0;
-    if (!sorted_a && std::strcmp(ord, "token") != 0) return RAD_E_UNSUPPORTED;
+    int sorted_a = 0;
+    if (parse_moe_a_order(a, &sorted_a) != RAD_OK) return RAD_E_UNSUPPORTED;
 
     const int64_t parts    = rad_args_geti_or(a, "parts", 1);
     const int64_t n_expert = rad_args_geti_or(a, "n_expert", 0);
@@ -1919,15 +1920,8 @@ static int bw_moe_gemm_fp8_impl(const RadArgs* a, int ncls, RadStream s) {
     if (a_group != grp && a_group != 2 * grp) return RAD_E_UNSUPPORTED;
     const int ag_shift = (a_group == 2 * grp) ? 1 : 0;
 
-    static const char* const kN4[4] = { "N", "N_1", "N_2", "N_3" };
-    static const char* const kK4[4] = { "K", "K_1", "K_2", "K_3" };
     int64_t Nc[4] = {}, Kc[4] = {};
-    Nc[0] = rad_args_geti_or(a, "N", Wc[0]->rank >= 3 ? Wc[0]->shape[1] : 0);
-    Kc[0] = rad_args_geti_or(a, "K", Wc[0]->rank >= 3 ? Wc[0]->shape[2] : 0);
-    for (int q = 1; q < ncls; ++q) {
-        Nc[q] = rad_args_geti_or(a, ncls == 4 ? kN4[q] : "N_odd", Nc[0]);
-        Kc[q] = rad_args_geti_or(a, ncls == 4 ? kK4[q] : "K_odd", Kc[0]);
-    }
+    parse_moe_nk_classes(a, Wc[0], ncls, Nc, Kc);
 
     uint32_t ws_dt = static_cast<uint32_t>(RAD_F32);
     for (int q = 0; q < ncls; ++q) {
@@ -2170,9 +2164,8 @@ extern "C" int bw_rad_moe_gemm(const RadArgs* a, RadStream s) {
     if (!bw::is_float_dt(A->dtype) || !bw::is_float_dt(W->dtype) || !bw::is_float_dt(Y->dtype))
         return RAD_E_DTYPE;
 
-    const char* ord = rad_args_gets_or(a, "a_order", "token");
-    const int sorted_a = (std::strcmp(ord, "sorted") == 0) ? 1 : 0;
-    if (!sorted_a && std::strcmp(ord, "token") != 0) return RAD_E_UNSUPPORTED;
+    int sorted_a = 0;
+    if (parse_moe_a_order(a, &sorted_a) != RAD_OK) return RAD_E_UNSUPPORTED;
 
     const int64_t N        = rad_args_geti_or(a, "N", W->rank >= 3 ? W->shape[1] : 0);
     const int64_t K        = rad_args_geti_or(a, "K", W->rank >= 3 ? W->shape[2] : 0);
@@ -2234,9 +2227,8 @@ extern "C" int bw_rad_moe_gemm_w4a8(const RadArgs* a, RadStream s) {
     if (As->dtype != RAD_F32 || W->dtype != RAD_I4 || Ws->dtype != RAD_BF16 || Y->dtype != RAD_BF16)
         return RAD_E_DTYPE;
 
-    const char* ord = rad_args_gets_or(a, "a_order", "token");
-    const int sorted_a = (std::strcmp(ord, "sorted") == 0) ? 1 : 0;
-    if (!sorted_a && std::strcmp(ord, "token") != 0) return RAD_E_UNSUPPORTED;
+    int sorted_a = 0;
+    if (parse_moe_a_order(a, &sorted_a) != RAD_OK) return RAD_E_UNSUPPORTED;
 
     const int64_t n_expert = rad_args_geti_or(a, "n_expert", W->rank >= 3 ? W->shape[0] * 2 : 0);
     const int64_t top_k    = rad_args_geti_or(a, "top_k", 1);

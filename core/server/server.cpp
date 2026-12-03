@@ -1114,6 +1114,32 @@ void Server::record(const OaiRequest& r, const std::vector<Generation>& gens, Fi
 
 /* ------------------------------------------------------------------ non-streaming */
 
+/* Parse a completed chat reply into `c->msg` and `c->finish`, matching the streaming path's rules. */
+static void parse_reply_into_choice(const OaiRequest& r, const std::string& text, ChoiceOut* c) {
+    if (r.reply_parser) {
+        std::unique_ptr<IReplyReader> rd = r.reply_parser->open();
+        rd->feed(text, nullptr);
+        rd->finish(nullptr);
+        c->msg = rd->message();
+        /* Claim a tool call only when every call closed and its arguments parse
+         * (json_partial.h), the streaming path's rule (calls_complete). */
+        const bool complete = r.parse_tools && calls_complete(c->msg);
+        if (complete && (c->finish == Finish::Stop || c->finish == Finish::StopString))
+            c->finish = Finish::ToolCalls;
+        if (c->msg.open_call) {
+            /* A half-finished call (necessarily the last) becomes content, so no tool is
+             * invoked with truncated arguments. Reasoning and earlier closed calls are
+             * kept, as the stream announced them; the finish reason is the stream's. */
+            c->msg.content = rd->content_with_open_call(text);
+            c->msg.tool_calls.pop_back();
+            c->msg.open_call = false;
+        }
+    } else {
+        c->msg.content = text;
+    }
+    for (auto& tc : c->msg.tool_calls) if (tc.id.empty()) tc.id = random_id("call_");
+}
+
 HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r,
                                          std::vector<Generation>* pre_submitted) {
     r.t_received_ns = req.t_received_ns;
@@ -1158,28 +1184,7 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r,
              * `reasoning_content` from the answer. It is the reader the streaming path feeds
              * piecewise, fed the whole reply, so both paths agree. Without tools it reads no
              * calls. */
-            if (r.reply_parser) {
-                std::unique_ptr<IReplyReader> rd = r.reply_parser->open();
-                rd->feed(g.text, nullptr);
-                rd->finish(nullptr);
-                c.msg = rd->message();
-                /* Claim a tool call only when every call closed and its arguments parse
-                 * (json_partial.h), the streaming path's rule (calls_complete). */
-                const bool complete = r.parse_tools && calls_complete(c.msg);
-                if (complete && (c.finish == Finish::Stop || c.finish == Finish::StopString))
-                    c.finish = Finish::ToolCalls;
-                if (c.msg.open_call) {
-                    /* A half-finished call (necessarily the last) becomes content, so no tool is
-                     * invoked with truncated arguments. Reasoning and earlier closed calls are
-                     * kept, as the stream announced them; the finish reason is the stream's. */
-                    c.msg.content = rd->content_with_open_call(g.text);
-                    c.msg.tool_calls.pop_back();
-                    c.msg.open_call = false;
-                }
-            } else {
-                c.msg.content = g.text;
-            }
-            for (auto& tc : c.msg.tool_calls) if (tc.id.empty()) tc.id = random_id("call_");
+            parse_reply_into_choice(r, g.text, &c);
         } else {
             c.text = r.echo ? r.prompts[g.prompt_index].text + g.text : g.text;
         }
@@ -1714,23 +1719,7 @@ ChoiceOut Server::ttc_build_choice(const OaiRequest& r, const Generation& g) {
     if (r.want_logprobs) c.logprobs = kept_logprobs(g.logprobs, g.stop_cut);
     if (r.return_tokens) c.tokens = g.tokens;
 
-    if (r.reply_parser) {
-        std::unique_ptr<IReplyReader> rd = r.reply_parser->open();
-        rd->feed(g.text, nullptr);
-        rd->finish(nullptr);
-        c.msg = rd->message();
-        const bool complete = r.parse_tools && calls_complete(c.msg);
-        if (complete && (c.finish == Finish::Stop || c.finish == Finish::StopString))
-            c.finish = Finish::ToolCalls;
-        if (c.msg.open_call) {
-            c.msg.content = rd->content_with_open_call(g.text);
-            c.msg.tool_calls.pop_back();
-            c.msg.open_call = false;
-        }
-    } else {
-        c.msg.content = g.text;
-    }
-    for (auto& tc : c.msg.tool_calls) if (tc.id.empty()) tc.id = random_id("call_");
+    parse_reply_into_choice(r, g.text, &c);
     return c;
 }
 

@@ -145,20 +145,6 @@ const std::string& ChatTemplate::source() const { return impl_->src; }
  * path that bypasses the template. */
 static constexpr size_t kMaxSchemaDepth = 512;
 
-/* Iterative, because the values it must catch are too deep to recurse over. */
-static size_t json_depth(const ojson& root) {
-    std::vector<std::pair<const ojson*, size_t>> todo{ { &root, 1 } };
-    size_t deepest = 0;
-    while (!todo.empty()) {
-        const auto [j, d] = todo.back();
-        todo.pop_back();
-        if (!j->is_structured()) continue;
-        deepest = std::max(deepest, d);
-        for (const auto& c : *j) todo.push_back({ &c, d + 1 });
-    }
-    return deepest;
-}
-
 /* The conversation with every system message merged, in order, into one at its head, or false
  * when that is the conversation already (none, or one leading) or a system message carries more
  * than text. The Chat Completions API places no constraint on system messages, while many

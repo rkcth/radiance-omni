@@ -78,24 +78,6 @@ constexpr int kWaves   = kThreads / kWave;
 constexpr int kHcMax   = 8;      // streams; the reference refuses hc <= 1 and nothing needs > 8
 constexpr int kDownTAMax = 64;   // columns of W_down a workgroup owns, at most
 constexpr int kUpRows  = 64;     // rows of W_up a workgroup owns
-constexpr int kWantWG  = 64;     // workgroups worth launching, when the CU count cannot be read
-
-/* Returns WGPs, not CUs: `hipDeviceProp_t::multiProcessorCount` reports WGPs on RDNA, two CUs
- * each (the R9700 has 64 CUs in 32 WGPs). Left as is on purpose: it is a floor on workgroups worth
- * launching, and here grids of 40, 80 and 160 perform the same. Halving `ta` only doubles redundant
- * work, since each workgroup re-reads all of `h` and the norm weight (60 KiB here) before its own
- * W_down columns (4.8 MB of re-read at ta=4, 2.4 MB at ta=8). A kernel short of blocks should
- * double the number at its own call site. */
-static inline int want_wg() {
-    static const int v = [] {
-        int dev = 0;
-        if (hipGetDevice(&dev) != hipSuccess) return kWantWG;
-        hipDeviceProp_t pr{};
-        if (hipGetDeviceProperties(&pr, dev) != hipSuccess) return kWantWG;
-        return pr.multiProcessorCount > 0 ? pr.multiProcessorCount : kWantWG;
-    }();
-    return v;
-}
 
 constexpr int kUpTB    = 128;    // CHANNELS a workgroup owns -- and one fp8 scale group
 constexpr int kFp8Grp  = 128;

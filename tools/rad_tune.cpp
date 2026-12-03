@@ -567,20 +567,8 @@ int main(int argc, char** argv) {
          * destinations, in-range block tables) and candidates are timed on realistic work. */
         std::vector<KfOperand> kop(sh.size());
         for (size_t k = 0; k < sh.size(); ++k) {
-            KfOperand& d = kop[k];
-            d.role       = k < (size_t)schema->n_operands ? schema->operands[k].role : RAD_OPD_IN;
-            d.dtype      = sh[k].dtype;
-            d.shape      = sh[k].shape;
-            d.absent     = sh[k].absent;
-            d.fill       = sh[k].fill;
-            d.is_index   = sh[k].is_index;
-            d.idx_unique = sh[k].idx_unique;
-            d.idx_cu     = sh[k].idx_cu;
-            d.idx_prefix = sh[k].idx_prefix;
-            d.idx_history = sh[k].idx_history;
-            d.idx_max    = sh[k].idx_max;
-            d.idx_const  = sh[k].idx_const;
-            d.fill_chunk = sh[k].fill_chunk;
+            kop[k].role = k < (size_t)schema->n_operands ? schema->operands[k].role : RAD_OPD_IN;
+            kf_apply_shape(kop[k], sh[k]);
         }
         const int64_t vocab_rows = kf_vocab_rows(kop);
 

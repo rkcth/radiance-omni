@@ -5,9 +5,13 @@
 #include "server.h"
 #include "rad_internal.h"
 
+#include <cstddef>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace rad {
@@ -91,6 +95,37 @@ int64_t speech_quiet_point(const std::vector<float>& x, int64_t lo, int64_t hi, 
 void append_pcm16(const std::vector<float>& x, std::string* out);
 /* A RIFF/WAVE header for `bytes` of 16-bit PCM; -1 states no length, as a stream's must. */
 std::string wav_header(int64_t bytes, int64_t rate, int64_t channels);
+
+/* Drive a WebSocket session's inbox reader loop while keeping its worker thread joined on any exit. */
+template <class Session, class Conn>
+inline void run_ws_inbox_loop(Session& s, std::thread& worker, Conn& ws, size_t max_queued_bytes) {
+    struct Join {
+        Session& s;
+        std::thread& t;
+        ~Join() {
+            {
+                std::lock_guard<std::mutex> lk(s.m);
+                s.peer_gone = true;
+            }
+            s.cv.notify_one();
+            if (t.joinable()) t.join();
+        }
+    } join{ s, worker };
+
+    std::string msg;
+    bool binary = false;
+    while (ws.read(&msg, &binary)) {
+        std::lock_guard<std::mutex> lk(s.m);
+        if (s.inbox_bytes + msg.size() > max_queued_bytes) {
+            s.overflow = true;
+            s.cv.notify_one();
+            break;
+        }
+        s.inbox_bytes += msg.size();
+        s.inbox.emplace_back(std::move(msg), binary);
+        s.cv.notify_one();
+    }
+}
 
 }  /* namespace server */
 }  /* namespace rad */

@@ -1,7 +1,6 @@
 /* lora/adapter.cpp -- see adapter.h. Host code only. */
 #include "adapter.h"
-
-#include "rad_plugin.h"
+#include "lora_priv.h"
 
 #include <algorithm>
 #include <atomic>
@@ -23,37 +22,10 @@ namespace {
 
 #define TRY(x) do { const int s_ = (x); if (s_ < 0) return s_; } while (0)
 
-std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
-std::string fmt(const char* f, ...) {
-    char buf[2048];
-    va_list ap;
-    va_start(ap, f);
-    vsnprintf(buf, sizeof buf, f, ap);
-    va_end(ap);
-    return buf;
-}
-
-int fail(std::string* err, int code, const std::string& m) {
-    if (err) *err = m;
-    return code;
-}
-
-std::string shape_str(const std::vector<int64_t>& s) {
-    std::string r = "[";
-    for (size_t i = 0; i < s.size(); ++i) r += (i ? ", " : "") + std::to_string(s[i]);
-    return r + "]";
-}
-
 /* ---------------------------------------------------------------- tensors as f32 */
 bool float_dtype(uint32_t dt) { return dt == RAD_BF16 || dt == RAD_F16 || dt == RAD_F32; }
 
-float elem(const StTensor& t, int64_t i) {
-    switch (t.dtype) {
-        case RAD_BF16: { uint16_t v; std::memcpy(&v, t.data + 2 * i, 2); return rad_bf16_to_f32(v); }
-        case RAD_F16:  { uint16_t v; std::memcpy(&v, t.data + 2 * i, 2); return rad_f16_to_f32(v); }
-        default:       { float v; std::memcpy(&v, t.data + 4 * i, 4); return v; }
-    }
-}
+float elem(const StTensor& t, int64_t i) { return elem_f32(t, i); }
 
 /* A tensor as a row-major matrix [shape[0], product of the rest]. */
 int as_matrix(const StTensor* t, const char* what, int64_t* rows, int64_t* cols,

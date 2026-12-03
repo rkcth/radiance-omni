@@ -36,6 +36,7 @@
 
 #include "halo_plugin.h"
 #include "halo_enc.h"
+#include "rad_plugin.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -47,55 +48,8 @@
  * Written out so the file builds without ROCm or a float16 extension: __fp16 is not portable and
  * _Float16 is not available on every host compiler. */
 
-static uint16_t f32_to_f16(float f) {
-    uint32_t x;
-    std::memcpy(&x, &f, 4);
-    const uint32_t sign = (x >> 16) & 0x8000u;
-    int32_t exp = (int32_t)((x >> 23) & 0xFFu) - 127 + 15;
-    uint32_t man = x & 0x7FFFFFu;
-
-    if (((x >> 23) & 0xFFu) == 0xFFu)                    /* inf / nan */
-        return (uint16_t)(sign | 0x7C00u | (man ? 0x200u : 0u));
-    if (exp >= 0x1F) return (uint16_t)(sign | 0x7C00u);  /* overflow -> inf */
-    if (exp <= 0) {
-        if (exp < -10) return (uint16_t)sign;            /* underflow -> zero */
-        man |= 0x800000u;                                /* subnormal: shift in the hidden bit */
-        const int shift = 14 - exp;
-        const uint32_t v = man >> shift;
-        const uint32_t rem = man & ((1u << shift) - 1u);
-        const uint32_t half = 1u << (shift - 1);
-        uint32_t out = v;
-        if (rem > half || (rem == half && (v & 1u))) ++out;   /* round to nearest even */
-        return (uint16_t)(sign | out);
-    }
-    uint32_t v = ((uint32_t)exp << 10) | (man >> 13);
-    const uint32_t rem = man & 0x1FFFu;
-    if (rem > 0x1000u || (rem == 0x1000u && (v & 1u))) ++v;
-    return (uint16_t)(sign | v);
-}
-
-static float f16_to_f32(uint16_t h) {
-    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-    const uint32_t exp  = (h >> 10) & 0x1Fu;
-    const uint32_t man  = h & 0x3FFu;
-    uint32_t out;
-    if (exp == 0) {
-        if (man == 0) out = sign;
-        else {
-            int e = -1;
-            uint32_t m = man;
-            do { m <<= 1; ++e; } while (!(m & 0x400u));
-            out = sign | ((uint32_t)(127 - 15 - e) << 23) | ((m & 0x3FFu) << 13);
-        }
-    } else if (exp == 0x1F) {
-        out = sign | 0x7F800000u | (man << 13);
-    } else {
-        out = sign | ((exp + 127 - 15) << 23) | (man << 13);
-    }
-    float f;
-    std::memcpy(&f, &out, 4);
-    return f;
-}
+static inline uint16_t f32_to_f16(float f) { return rad_f32_to_f16(f); }
+static inline float    f16_to_f32(uint16_t h) { return rad_f16_to_f32(h); }
 
 /* The scale dword: a group's f16 scale in the low half and the f16 of -(1024 + zero) in the high
  * half, broadcast into a v_pk_add_f16. The kernel builds 1024 + code and adds that constant, which

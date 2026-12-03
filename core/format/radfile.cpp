@@ -1283,10 +1283,7 @@ static int pad_file(int fd, int64_t n) {
     return RAD_OK;
 }
 
-/* Sections in header order, 8-aligned, then the blob at a 2 MiB boundary so the mapping can use
- * huge pages. Interns the header's own strings, so it is the last thing that may. */
-void RadWriter::layout(RadFileHeader* hp) {
-    int64_t off = (int64_t)sizeof(RadFileHeader);
+void RadWriter::fill_header_tables(RadFileHeader& h, int64_t& off) {
     auto place8 = [&](int64_t bytes) {
         off = align_up(off, 8);
         int64_t at = off;
@@ -1294,7 +1291,6 @@ void RadWriter::layout(RadFileHeader* hp) {
         return at;
     };
 
-    RadFileHeader& h = *hp;
     h = RadFileHeader{};
     h.magic       = RAD_MAGIC;
     h.version     = RAD_FORMAT_VER;
@@ -1323,7 +1319,14 @@ void RadWriter::layout(RadFileHeader* hp) {
     }
     h.prof_off   = (uint64_t)place8((int64_t)(prof_.size() * sizeof(RadFileProfile)));
     h.prof_count = prof_.size();
+}
 
+/* Sections in header order, 8-aligned, then the blob at a 2 MiB boundary so the mapping can use
+ * huge pages. Interns the header's own strings, so it is the last thing that may. */
+void RadWriter::layout(RadFileHeader* hp) {
+    int64_t off = (int64_t)sizeof(RadFileHeader);
+    RadFileHeader& h = *hp;
+    fill_header_tables(h, off);
     h.data_off   = (uint64_t)align_up(off, RAD_ALIGN_POOL);
     h.data_bytes = (uint64_t)blob_bytes_;
     h.file_bytes = h.data_off + h.data_bytes;
@@ -1490,40 +1493,8 @@ int RadWriter::finish_append() {
     const int64_t blob_end = append_base_ + blob_bytes_;
 
     int64_t off = blob_end;
-    auto place8 = [&](int64_t bytes) {
-        off = align_up(off, 8);
-        int64_t at = off;
-        off += bytes;
-        return at;
-    };
-
     RadFileHeader h{};
-    h.magic       = RAD_MAGIC;
-    h.version     = RAD_FORMAT_VER;
-    h.arch_id     = intern(arch_);
-    h.model_name  = intern(model_);
-    h.quant       = intern(quant_);
-    h.recipe      = intern(recipe_);
-    h.created_by  = intern(created_by_);
-
-    h.str_off    = (uint64_t)place8((int64_t)strblob_.size());
-    h.str_bytes  = strblob_.size();
-    h.meta_off   = (uint64_t)place8((int64_t)(meta_.size() * sizeof(RadFileKV)));
-    h.meta_count = meta_.size();
-    h.dir_off    = (uint64_t)place8((int64_t)(dir_.size() * sizeof(RadFileEntry)));
-    h.dir_count  = dir_.size();
-    h.plane_off  = (uint64_t)place8((int64_t)(planes_.size() * sizeof(RadFilePlane)));
-    h.plane_count= planes_.size();
-    h.enc_off    = (uint64_t)place8((int64_t)(encs_.size() * sizeof(RadEncoding)));
-    h.enc_count  = encs_.size();
-    h.vocab_off  = (uint64_t)place8((int64_t)vocab_blob_.size());
-    h.vocab_bytes= have_vocab_ ? vocab_blob_.size() : 0;
-    if (have_aux_vocab_) {
-        h.reserved[RAD_HDR_AUX_VOCAB_OFF]   = (uint64_t)place8((int64_t)aux_vocab_blob_.size());
-        h.reserved[RAD_HDR_AUX_VOCAB_BYTES] = aux_vocab_blob_.size();
-    }
-    h.prof_off   = (uint64_t)place8((int64_t)(prof_.size() * sizeof(RadFileProfile)));
-    h.prof_count = prof_.size();
+    fill_header_tables(h, off);
 
     /* The blob spans the old blob and the new weights, still pool-aligned at its start, with the
      * old tail's padding inside. */
