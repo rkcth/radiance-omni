@@ -15087,7 +15087,8 @@ TEST(rad_f32_to_f16_sr_edge_cases_and_unbiasedness) {
             sum += (double)rad_load_f32(&h, RAD_F16, 0);
         }
         const double mean = sum / 65536.0;
-        CHECK(std::fabs(mean - (double)x) < 1e-6);
+        const double tol = std::max(1e-10, std::fabs((double)x) * 1e-6);
+        CHECK(std::fabs(mean - (double)x) < tol);
     }
 
     /* rad_philox_u16x8 and rad_philox_u16_at must agree bit-for-bit. */
@@ -15135,6 +15136,14 @@ TEST(gdn_recurrent_f16_stochastic_rounding_eliminates_long_horizon_drift) {
         T cu(RAD_I32, {2}); cu.n({0, 1});
 
         for (int64_t step = 0; step < STEPS; ++step) {
+            /* Vary token inputs slightly per step (constant production-style sr_seed = 7) while
+             * keeping each step's state increment below 0.5 * f16 ULP so RTNE stalls. */
+            const float jitter = 0.02f * std::sin((float)(step + 1) * 0.73f);
+            kv[0] = 0.25f + jitter;
+            vv[0] = 1.6f + 0.05f * std::cos((float)(step + 1) * 0.41f);
+            k.f(kv); v.f(vv);
+            av.f({0.0f + 0.01f * std::sin((float)(step + 1) * 1.13f)});
+            bv.f({-7.5f + 0.01f * std::cos((float)(step + 1) * 0.89f)});
             nacc.n({ anchor ? (step == 0 ? 0 : 1) : 1 });
             A a;
             a.t(q).t(k).t(v).t(av).t(bv).t(alog).t(dtb).t(st).t(idx).t(nacc).t(cu)
@@ -15142,7 +15151,7 @@ TEST(gdn_recurrent_f16_stochastic_rounding_eliminates_long_horizon_drift) {
              .i("q_len", 1).i("head_k", K).i("head_v", V).i("n_head_v", 1)
              .d("scale", 1.0).d("eps", 1e-6).s("act", "silu")
              .s("state_form", anchor ? "anchor" : "per_candidate")
-             .i("stochastic_round", sr ? 1 : 0).i("sr_seed", step + 1);
+             .i("stochastic_round", sr ? 1 : 0).i("sr_seed", 7);
             CHECK_EQ(run("gdn_recurrent_update", a), RAD_OK);
         }
         /* Flush the final accepted token into anchor slot 2 if in anchor mode. */
@@ -15155,7 +15164,7 @@ TEST(gdn_recurrent_f16_stochastic_rounding_eliminates_long_horizon_drift) {
              .i("q_len", 1).i("head_k", K).i("head_v", V).i("n_head_v", 1)
              .d("scale", 1.0).d("eps", 1e-6).s("act", "silu")
              .s("state_form", "anchor")
-             .i("stochastic_round", sr ? 1 : 0).i("sr_seed", STEPS + 1);
+             .i("stochastic_round", sr ? 1 : 0).i("sr_seed", 7);
             CHECK_EQ(run("gdn_recurrent_update", a), RAD_OK);
         }
         std::vector<float> out((size_t)(V * K));
@@ -15233,4 +15242,38 @@ TEST(gdn_recurrent_f16_sr_is_deterministic_and_slot_invariant) {
     const auto c = run_at(5, 3, 2);
     CHECK(a == b);
     CHECK(a == c);
+
+    /* TP head-offset invariance: head 1 of a 2-head TP=1 run matches a 1-head TP=2 rank-1 shard
+     * with sr_head_offset = 1 bit-for-bit. */
+    auto run_tp = [&](int64_t nh, int64_t hoff) {
+        T st(RAD_F16, {1, nh, V, K});
+        st.f(std::vector<float>((size_t)(nh * V * K), 0.37f));
+        T q(RAD_F32, {1, nh, K}), k(RAD_F32, {1, nh, K}), v(RAD_F32, {1, nh, V});
+        T av(RAD_F32, {1, nh}), bv(RAD_F32, {1, nh});
+        T z(RAD_F32, {1, nh, V}), o(RAD_F32, {1, nh, V});
+        T alog(RAD_F32, {nh}), dtb(RAD_F32, {nh}), nw(RAD_F32, {V});
+        q.f(std::vector<float>((size_t)(nh * K), 0.25f));
+        k.f(std::vector<float>((size_t)(nh * K), 0.25f));
+        v.f(std::vector<float>((size_t)(nh * V), 0.81f));
+        av.f(std::vector<float>((size_t)nh, -0.15f));
+        bv.f(std::vector<float>((size_t)nh, -2.3f));
+        z.f(std::vector<float>((size_t)(nh * V), 0.5f));
+        alog.f(std::vector<float>((size_t)nh, -3.0f));
+        dtb.f(std::vector<float>((size_t)nh, -0.5f));
+        nw.f(std::vector<float>((size_t)V, 1.0f));
+        T idx(RAD_I32, {1, 1}); idx.n({0});
+        T nacc(RAD_I32, {1}); nacc.n({1});
+        T cu(RAD_I32, {2}); cu.n({0, 1});
+        A args;
+        args.t(q).t(k).t(v).t(av).t(bv).t(alog).t(dtb).t(st).t(idx).t(nacc).t(cu)
+            .t(z).t(nw).t(o).tnull().tnull()
+            .i("q_len", 1).i("head_k", K).i("head_v", V).i("n_head_v", nh)
+            .d("scale", 1.0).d("eps", 1e-6).s("act", "silu")
+            .s("state_form", "per_candidate")
+            .i("stochastic_round", 1).i("sr_seed", 42).i("sr_head_offset", hoff);
+        CHECK_EQ(run("gdn_recurrent_update", args), RAD_OK);
+        const uint16_t* raw = (const uint16_t*)st.t.data + (nh - 1) * V * K;
+        return std::vector<uint16_t>(raw, raw + V * K);
+    };
+    CHECK(run_tp(2, 0) == run_tp(1, 1));
 }

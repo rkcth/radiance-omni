@@ -2189,6 +2189,148 @@ TEST(hybrid_windowed_model_preserves_full_attention_and_writes_window_during_rep
     f.commit_plain();
 }
 
+/* Hybrid programs declaring a page-indexed KV writer (qsa_work / qsa_block_key / entry_store)
+ * cannot mask writes with slot_mapping = -1, so full-attention tail preservation past the linear
+ * checkpoint is automatically disabled to prevent in-place CoW block corruption. */
+TEST(hybrid_page_indexed_kv_writer_disables_full_attention_tail_preservation) {
+    Fixture f;
+    f.build();
+    OpInfo qsa{};
+    qsa.op = "qsa_work";
+    f.prog.ops.push_back(qsa);
+    CHECK_OK(f.start());
+    CHECK(!f.pc.preserve_tail_attn);
+    f.pc.seed(784);       /* 49 blocks */
+    f.pc.lin = 256;       /* checkpoint at 16 blocks */
+    f.pc.src = 3;
+    const int64_t free_before = f.kv.free_blocks(0);
+
+    const uint64_t a = f.submit(1000, 8);
+    const RadBatch* b1 = f.sch.step();
+    REQUIRE(b1 != nullptr);
+    CHECK_EQ(b1->ctx_lens[0], 256);
+    CHECK_EQ(b1->n_tok, 256);
+    /* Only the 16 blocks up to reuse=256 were adopted; the 16 blocks for [256, 512) are freshly
+     * allocated and written with valid non-negative slot_mapping. */
+    CHECK_EQ((int)f.kv.block_table(a, 0).size(), 32);
+    CHECK_EQ(f.kv.free_blocks(0), free_before - 16);
+    for (int t = 0; t < 256; ++t) CHECK(b1->kv[0].slot_mapping[t] >= 0);
+    CHECK_EQ(f.sch.metrics().attn_preserved_replay_tokens, 0);
+    f.commit_plain();
+}
+
+/* Under --prefix-resume exact, off-grid full-attention prefix KV past the linear checkpoint is
+ * NOT adopted so replay recomputes the exact cold-prefill chunk shapes bit-identically. */
+TEST(hybrid_exact_prefix_resume_does_not_preserve_off_grid_tail_attention) {
+    Fixture f;
+    f.build();
+    f.cfg.prefix_exact = true;
+    CHECK_OK(f.start());
+    CHECK(!f.pc.preserve_tail_attn);
+    f.pc.seed(784);       /* 49 blocks */
+    f.pc.lin = 256;       /* checkpoint at 16 blocks */
+    f.pc.src = 3;
+    const int64_t free_before = f.kv.free_blocks(0);
+
+    const uint64_t a = f.submit(1000, 8);
+    const RadBatch* b1 = f.sch.step();
+    REQUIRE(b1 != nullptr);
+    CHECK_EQ(b1->ctx_lens[0], 256);
+    CHECK_EQ(b1->n_tok, 256);
+    CHECK_EQ((int)f.kv.block_table(a, 0).size(), 32);
+    CHECK_EQ(f.kv.free_blocks(0), free_before - 16);
+    for (int t = 0; t < 256; ++t) CHECK(b1->kv[0].slot_mapping[t] >= 0);
+    CHECK_EQ(f.sch.metrics().attn_preserved_replay_tokens, 0);
+    f.commit_plain();
+}
+
+/* ADV_HIST preserves host-staged slot_mapping == -1 on the `aux` host-known lead rows (so shared
+ * CoW prefix blocks are never overwritten by a serial drafter history pass) while still rewriting
+ * verified rows j >= aux from block_tables. */
+TEST(adv_hist_preserves_host_staged_negative_slot_mapping_on_lead_rows) {
+    alignas(64) char slab[4096];
+    std::memset(slab, 0, sizeof(slab));
+
+    int32_t* tok   = reinterpret_cast<int32_t*>(slab + 0);
+    int32_t* pos   = reinterpret_cast<int32_t*>(slab + 64);
+    int32_t* ctx   = reinterpret_cast<int32_t*>(slab + 128);
+    int32_t* out   = reinterpret_cast<int32_t*>(slab + 192);
+    int32_t* sid   = reinterpret_cast<int32_t*>(slab + 256);
+    int32_t* cu    = reinterpret_cast<int32_t*>(slab + 320);
+    int32_t* qlen  = reinterpret_cast<int32_t*>(slab + 384);
+    int32_t* row   = reinterpret_cast<int32_t*>(slab + 448); /* 4 * pitch=1 */
+    int32_t* slots = reinterpret_cast<int32_t*>(slab + 512);
+    int32_t* used  = reinterpret_cast<int32_t*>(slab + 576);
+    int32_t* bt    = reinterpret_cast<int32_t*>(slab + 640);
+    int32_t* first = reinterpret_cast<int32_t*>(slab + 768);
+    AdvGroup* grp  = reinterpret_cast<AdvGroup*>(slab + 832);
+
+    /* Sequence 0: 4 history rows = 2 host-known lead rows (aux=2, positions 14,15 inside cached
+     * prefix -> host staged slot_mapping = -1) + 2 verified rows (acc=1 -> positions 16,17). */
+    tok[0] = 101; tok[1] = 102; tok[2] = 0; tok[3] = 0;
+    out[0] = 5;
+    sid[0] = 0;
+    cu[0]  = 0;
+    qlen[0] = 4;
+    row[0] = 1; /* dev flag */
+    row[1] = 0; /* rtok */
+    row[2] = 0; /* rout */
+    row[3] = 2; /* aux = 2 host-known lead rows */
+    slots[0] = -1;
+    slots[1] = -1;
+    slots[2] = 999;
+    slots[3] = 999;
+    bt[0] = 7;  /* block 0 -> positions [0, 16) */
+    bt[1] = 11; /* block 1 -> positions [16, 32) */
+    first[0] = 0;
+
+    grp[0].block_size = 16;
+    grp[0].paged = 1;
+    grp[0].pitch = 4;
+    grp[0].slot_off = 512;
+    grp[0].used_off = 576;
+    grp[0].bt_off = 640;
+    grp[0].first_off = 768;
+    grp[0].ring = 0;
+
+    StepSlot st{};
+    st.head = 17; /* base = 17 - 1 - 2 = 14; last = 2 + 1 = 3 */
+    st.acc = 1;
+    const int32_t sampled[4] = { 201, 202, 203, 204 };
+
+    AdvanceArgs a{};
+    a.mode = ADV_HIST;
+    a.n_seq = 1;
+    a.n_groups = 1;
+    a.slab = slab;
+    a.tok_off = 0;
+    a.pos_off = 64;
+    a.ctx_off = 128;
+    a.out_off = 192;
+    a.sid_off = 256;
+    a.cu_off = 320;
+    a.q_off = 384;
+    a.row_off = 448;
+    a.row_pitch = 1;
+    a.grp_off = 832;
+    a.st = &st;
+    a.src = sampled;
+    a.shared_kv = 0;
+
+    adv_row(a, 0);
+
+    CHECK_EQ(ctx[0], 14);
+    CHECK_EQ(used[0], 18);          /* base(14) + last(3) + 1 = 18 */
+    CHECK_EQ(slots[0], -1);         /* lead row 0 preserved */
+    CHECK_EQ(slots[1], -1);         /* lead row 1 preserved */
+    CHECK_EQ(slots[2], 11 * 16 + 0);/* pos 16 -> block 11, off 0 */
+    CHECK_EQ(slots[3], 11 * 16 + 1);/* pos 17 -> block 11, off 1 */
+    CHECK_EQ(pos[0], 14);
+    CHECK_EQ(pos[1], 15);
+    CHECK_EQ(pos[2], 16);
+    CHECK_EQ(pos[3], 17);
+}
+
 /* A restore that came back cut is counted once, by the admission it served: a request refused
  * and asked again restores again, and only the attempt that admits it counts. */
 TEST(a_cut_restore_is_counted_once_per_admission) {
@@ -2379,6 +2521,113 @@ TEST(async_host_tier_restore_on_idle_engine_admits_on_completion) {
     CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Running);
     CHECK_EQ(f.sch.metrics().restoring, 0);
     f.commit_plain();
+}
+
+/* Even when max_in_flight blocks a newly-restored request from being admitted on the step its
+ * DMA finishes, poll_restores() clears its restoring state and metrics().restoring immediately. */
+TEST(async_host_tier_restore_clears_restoring_metric_even_when_admission_is_capped) {
+    Fixture f;
+    f.build();
+    f.cfg.max_seqs = 2;
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(16, 8);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().running, 1);
+
+    const uint64_t b = f.submit(64, 4);
+    f.pc.pending_restore_ids.insert(b);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+
+    /* Cap admission to 1 (a is already running), then complete b's restore: b stays Waiting,
+     * yet metrics().restoring drops to 0 on the very step poll_restores() reports completion. */
+    CHECK_OK(f.sch.set_max_in_flight(1));
+    f.pc.complete_async_restore(b);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().restoring, 0);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+
+    /* Raising the cap admits b immediately on the next step. */
+    CHECK_OK(f.sch.set_max_in_flight(2));
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.metrics().running, 2);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+    (void)a;
+}
+
+/* On an idle engine, a cold request queued behind a parked async host-tier restore (whose
+ * reserved blocks temporarily leave no room) must stay Waiting rather than failing with
+ * admission_capacity / idle_admission. */
+TEST(cold_request_behind_in_flight_async_restore_waits_instead_of_failing_idle_capacity) {
+    for (int gate = 0; gate < 2; ++gate) {
+        Fixture f;
+        f.build(/*blocks=*/10, /*states=*/64);
+        f.cfg.prefill_room_gate = (gate != 0);
+        CHECK_OK(f.start());
+
+        /* Warm request A parks on async restore; simulate its restore reserving 8 of 10 blocks. */
+        const uint64_t a = f.submit(64, 4);
+        const uint64_t b = f.submit(64, 4);   /* needs 4 blocks, only 2 free while A restores */
+        f.pc.pending_restore_ids.insert(a);
+        std::vector<int32_t> held;
+        for (int i = 0; i < 8; ++i) held.push_back(f.kv.grab(0));
+
+        CHECK(f.sch.step() == nullptr);
+        CHECK_EQ(f.sch.metrics().restoring, 1);
+        CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Waiting);
+        CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+
+        /* Release simulated restore reservation and complete A; both requests run cleanly. */
+        for (int32_t blk : held) f.kv.release(0, blk);
+        f.pc.complete_async_restore(a);
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+        f.commit_plain();
+    }
+}
+
+/* Secondary warm waiters parked behind an active restore clear their restoring bit when the
+ * primary restore finishes or is cancelled, even if admission capacity prevents immediate entry. */
+TEST(secondary_warm_waiter_clears_restoring_when_primary_restore_finishes_or_cancels) {
+    Fixture f;
+    f.build();
+    f.cfg.max_seqs = 2;
+    CHECK_OK(f.start());
+
+    const uint64_t r0 = f.submit(16, 8);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+
+    const uint64_t a = f.submit(64, 4);
+    const uint64_t b = f.submit(64, 4);
+    f.pc.pending_restore_ids.insert(a);
+    f.pc.pending_restore_ids.insert(b);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().restoring, 2);
+
+    /* Cap admission to 1 (r0 is running), cancel A, and report secondary waiter B released by
+     * poll_restores (as Engine::poll_restore_locked does via PendingRestore::waiters). */
+    CHECK_OK(f.sch.set_max_in_flight(1));
+    CHECK_OK(f.sch.cancel(a));
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    f.pc.pending_restore_ids.erase(b);
+    f.pc.newly_completed_ids.push_back(b);
+
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().restoring, 0);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+    /* Cancelling B now must NOT falsely increment prefix_restores_cancelled. */
+    const int64_t cancel_before = f.sch.metrics().prefix_restores_cancelled;
+    CHECK_OK(f.sch.cancel(b));
+    CHECK_EQ(f.sch.metrics().prefix_restores_cancelled, cancel_before);
+    (void)r0;
 }
 
 TEST(a_hit_that_no_checkpoint_covers_replays_from_zero) {

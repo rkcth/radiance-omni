@@ -165,7 +165,7 @@ __global__ __launch_bounds__(NTHR) void halo_gdn_chunk_scan_kernel(
     const typename cs_state<SDT>::T* __restrict__ h0, unsigned short* __restrict__ o,
     typename cs_state<SDT>::T* __restrict__ ht, const int* __restrict__ cu,
     const int* __restrict__ sidx, long sidx_stride, long st_slot, long st_head,
-    int H, int Hg, float scale, int sr, uint64_t sr_seed)
+    int H, int Hg, float scale, int sr, uint64_t sr_seed, uint32_t sr_hoff)
 {
   __shared__ Smem s;
   const int bv = blockIdx.x, hv = blockIdx.y, nq = blockIdx.z;
@@ -578,7 +578,7 @@ __global__ __launch_bounds__(NTHR) void halo_gdn_chunk_scan_kernel(
       const float4 a = *(const float4*)d, b = *(const float4*)(d + 4);
       if (sr) {
         uint16_t r[8];
-        rad_philox_u16x8(sr_seed, smix, (uint32_t)hv, (uint32_t)(v0 + row_l),
+        rad_philox_u16x8(sr_seed, smix, (uint32_t)hv + sr_hoff, (uint32_t)(v0 + row_l),
                          (uint32_t)(c >> 3), r);
         union { uint4 w; uint16_t h[8]; } x;
         x.h[0] = rad_f32_to_f16_sr(a.x, r[0]); x.h[1] = rad_f32_to_f16_sr(a.y, r[1]);
@@ -606,7 +606,7 @@ static int halo_gdn_chunk_scan_launch(
     const void* ssm_state_indices, long indices_stride, long state_slot_stride,
     long state_head_stride,
     int N, int H, int Hg, int K, int V, int bt, float scale, int state_fp16,
-    int sr, uint64_t sr_seed, void* stream)
+    int sr, uint64_t sr_seed, uint32_t sr_hoff, void* stream)
 {
   if (K != KD || V != VD || bt != BT) return -1;
   // hq = hv / (H / Hg) truncates: H not a multiple of Hg would silently map v heads to the wrong
@@ -622,7 +622,7 @@ static int halo_gdn_chunk_scan_launch(
       (const unsigned short*)A, (const float*)g, (const float*)beta,                       \
       (const cs_state<SDTC>::T*)h0, (unsigned short*)o, (cs_state<SDTC>::T*)ht,            \
       (const int*)cu, (const int*)ssm_state_indices, (indices_stride > 0 ? indices_stride : 1),  \
-      st_slot, st_head, H, Hg, scale, sr, sr_seed)
+      st_slot, st_head, H, Hg, scale, sr, sr_seed, sr_hoff)
 #define CS_PICK(SDTC)                                                                      \
   do { if (h0 && ht) CS_LAUNCH(SDTC, true, true);                                          \
        else if (h0)  CS_LAUNCH(SDTC, true, false);                                         \
@@ -644,7 +644,7 @@ extern "C" int halo_gdn_chunk_scan_k128_v128_c64_bf16_sidx(
   return halo_gdn_chunk_scan_launch(q, k, v, A, g, beta, h0, o, ht, cu,
                                     ssm_state_indices, indices_stride, state_slot_stride,
                                     state_head_stride, N, H, Hg, K, V, bt, scale, state_fp16,
-                                    0, 0, stream);
+                                    0, 0, 0, stream);
 }
 
 // Packed-layout entry point for the out-of-tree vLLM caller: one state per batch row,
@@ -746,12 +746,14 @@ extern "C" int halo_rad_gdn_chunk_scan(const RadArgs* a, RadStream s) {
     const int state_fp16 = st_dt == RAD_F16;
     const int sr = halo_geti_or(a, "stochastic_round", 0) != 0 ? 1 : 0;
     const uint64_t sr_seed = (uint64_t)halo_geti_or(a, "sr_seed", 0);
+    const uint32_t sr_hoff = (uint32_t)halo_geti_or(a, "sr_head_offset", 0);
 
     return HALO_RAW(halo_gdn_chunk_scan_launch(
         q->data, k->data, v->data, A->data, g->data, bt->data,
         h0 ? h0->data : nullptr, o->data, ht ? ht->data : nullptr, cu->data,
         sidx ? sidx->data : nullptr, sidx && sidx->rank >= 2 ? (long)sidx->stride[0] : 1,
         (long)st_slot, (long)st_head,
-        N, (int)H, (int)Hg, (int)K, (int)V, (int)bt_chunk, scale, state_fp16, sr, sr_seed, s));
+        N, (int)H, (int)Hg, (int)K, (int)V, (int)bt_chunk, scale, state_fp16,
+        sr, sr_seed, sr_hoff, s));
 }
 

@@ -1142,7 +1142,7 @@ bool KVManager::can_grow(uint64_t id, int64_t n_tokens) const {
             if (need < 0) need = 0;
             /* ensure() takes one copy-on-write block for a partially filled block; include it
              * here so the gate does not admit a sequence that then has to steal from another. */
-            if (s->n_tokens > 0 && s->n_tokens % p.block_size != 0) {
+            if (n_tokens > s->n_tokens && s->n_tokens > 0 && s->n_tokens % p.block_size != 0) {
                 const int64_t bi = s->n_tokens / p.block_size - first;
                 if (bi >= 0 && bi < (int64_t)s->blocks[g].size() &&
                     refcount_[g][(size_t)s->blocks[g][(size_t)bi]] > 1)
@@ -1575,7 +1575,7 @@ int KVManager::ensure(uint64_t id, int64_t n_tokens, int64_t keep_from,
             if (need[g] < 0) need[g] = 0;
             /* Copy-on-write: the partial block is the only one a write reaches; if it is shared,
              * it needs one extra block. */
-            if (s->n_tokens > 0 && s->n_tokens % p.block_size != 0) {
+            if (n_tokens > s->n_tokens && s->n_tokens > 0 && s->n_tokens % p.block_size != 0) {
                 int64_t bi = s->n_tokens / p.block_size - first;
                 if (bi >= 0 && bi < (int64_t)s->blocks[g].size()
                     && refcount_[g][(size_t)s->blocks[g][(size_t)bi]] > 1) need[g] += 1;
@@ -1600,7 +1600,7 @@ int KVManager::ensure(uint64_t id, int64_t n_tokens, int64_t keep_from,
         const auto& p = plans_[g];
         if (p.paged()) {
             int64_t first = s->first_block_pos[g] / p.block_size;
-            if (s->n_tokens > 0 && s->n_tokens % p.block_size != 0) {
+            if (n_tokens > s->n_tokens && s->n_tokens > 0 && s->n_tokens % p.block_size != 0) {
                 int64_t bi = s->n_tokens / p.block_size - first;
                 if (bi >= 0 && bi < (int64_t)s->blocks[g].size()) {
                     int32_t old = s->blocks[g][(size_t)bi];

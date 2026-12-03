@@ -692,6 +692,10 @@ private:
      * meta.n_layers; drafter layers bind from `base_layer` up) that the cache does not index and
      * no checkpoint slot carries? Unlike a drafter hole, recomputing the tail cannot repair it;
      * every hit is refused (admit_one). */
+    /* True when any declared op writes paged KV via block tables rather than slot_mapping
+     * (qsa_work / qsa_block_key / entry_store): those writers do not honor slot_mapping = -1,
+     * so full-attention prefix KV past a linear checkpoint cannot be preserved by masking slots. */
+    bool          has_page_indexed_kv_writer_ = false;
     bool          hit_holes_trunk_ = false;
     /* The end-of-generation ids, sorted and unique (set_eog), and a lookup in them. */
     std::vector<int32_t> eog_;
@@ -850,6 +854,7 @@ private:
      * deferred free). A count, so the sweeps cost nothing on the steps where there are none. */
     int      n_deferred_ = 0;
     int32_t  n_restoring_ = 0;
+    std::vector<uint64_t> restore_done_ids_;
     /* Items a waiting request needs encoded, in the order its requests reached the queue's head;
      * each at most once (Item::queued). mu_ held. */
     std::vector<std::shared_ptr<mm::Item>> enc_want_;

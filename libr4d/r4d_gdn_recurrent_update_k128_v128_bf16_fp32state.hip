@@ -285,7 +285,7 @@ __device__ __forceinline__ void ru_conv_rewrite(unsigned short* sp, const unsign
   oq_pitch, long os_ld, const int* __restrict__ cu, const int* __restrict__ sidx, long        \
   sidx_stride, const int* __restrict__ naccept, const unsigned short* __restrict__ zg,        \
   long zg_pitch, const float* __restrict__ nw, float neps, int nact, int H, int Hg, float     \
-  scale, float sp_thr, const RuConv cv, int sr, uint64_t sr_seed
+  scale, float sp_thr, const RuConv cv, int sr, uint64_t sr_seed, uint32_t sr_hoff
 template <int ABF16, int NORM, int VS, int NT, int ANC, int STG = 0, int SDT = 0,
           int CV = 0, int TREE = 0>
 __device__ __forceinline__ void ru_update_body(RU_PARAMS)
@@ -492,7 +492,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
   }
 
   if (ANC) {
-    float last_fg = 0.0f, last_fbt = 0.0f;
+    float last_fg = 0.0f, last_fbt = 0.0f, last_fk0 = 0.0f, last_fv0 = 0.0f;
     for (int t = 0; t < nacc; ++t) {
       const ST* f = fr + (size_t)t * RU_FSTR;
       float kk[RU_HK];
@@ -504,6 +504,8 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       const float bt = (float)f[4 * RU_K + RU_V + 2 * grp + 1];
       last_fg = fg;
       last_fbt = bt;
+      last_fk0 = (float)f[grp * RU_K];
+      last_fv0 = (float)f[4 * RU_K];
       float dot = 0.0f;
 #pragma unroll
       for (int j = 0; j < RU_HK; ++j) { h[j] *= eg; dot += h[j] * kk[j]; }
@@ -515,25 +517,26 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
     // Publish the advanced anchor, then barrier: every replay read above must complete before the
     // token loop overwrites the factor block with this step's factors.
     const uint32_t smix = (SDT && sr)
-        ? (nacc > 0 ? rad_gdn_sr_mix(last_fg, last_fbt, (uint32_t)nacc)
-                    : rad_gdn_sr_mix(0.0f, 0.0f, 0u))
+        ? (nacc > 0 ? rad_gdn_sr_mix4(last_fg, last_fbt, last_fk0, last_fv0, (uint32_t)nacc)
+                    : rad_gdn_sr_mix4(0.0f, 0.0f, 0.0f, 0.0f, 0u))
         : 0u;
+    const uint32_t gh = (uint32_t)hv + sr_hoff;
     const size_t rowoff = (size_t)hv * st_head + (size_t)row * RU_K + k0;
     ST* p  = state + (size_t)(RU_ANC_MARK ? sa2 : sa1) * st_slot + rowoff;
     ST* p0 = state + (size_t)sa0 * st_slot + rowoff;
     ST* p2 = state + (size_t)sa2 * st_slot + rowoff;
 #pragma unroll
     for (int j = 0; j < RU_HK; j += 8)
-      ru_store8_sr<NT, SDT>(p + j, &h[j], sr, sr_seed, smix, (uint32_t)hv, (uint32_t)row,
+      ru_store8_sr<NT, SDT>(p + j, &h[j], sr, sr_seed, smix, gh, (uint32_t)row,
                             (uint32_t)((k0 + j) >> 3));
     if (dup_a && !RU_ANC_MARK) {
 #pragma unroll
       for (int j = 0; j < RU_HK; j += 8)
-        ru_store8_sr<NT, SDT>(p0 + j, &h[j], sr, sr_seed, smix, (uint32_t)hv, (uint32_t)row,
+        ru_store8_sr<NT, SDT>(p0 + j, &h[j], sr, sr_seed, smix, gh, (uint32_t)row,
                               (uint32_t)((k0 + j) >> 3));
 #pragma unroll
       for (int j = 0; j < RU_HK; j += 8)
-        ru_store8_sr<NT, SDT>(p2 + j, &h[j], sr, sr_seed, smix, (uint32_t)hv, (uint32_t)row,
+        ru_store8_sr<NT, SDT>(p2 + j, &h[j], sr, sr_seed, smix, gh, (uint32_t)row,
                               (uint32_t)((k0 + j) >> 3));
     }
     __syncthreads();
@@ -1049,7 +1052,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
               + (size_t)row * RU_K + k0;
 #pragma unroll
         for (int j = 0; j < RU_HK; j += 8)
-          ru_store8_sr<NT, SDT>(p + j, &h[j], sr, sr_seed, smix, (uint32_t)hv, (uint32_t)row,
+          ru_store8_sr<NT, SDT>(p + j, &h[j], sr, sr_seed, smix, (uint32_t)hv + sr_hoff, (uint32_t)row,
                                 (uint32_t)((k0 + j) >> 3));
       }
     }
@@ -1143,7 +1146,7 @@ void r4d_gdn_recurrent_update_kernel(RU_PARAMS)
   ru_update_body<ABF16, NORM, VS, NT, ANC, STG, SDT, CV, TREE>(
       q, k, v, av, bv, ab_stride, A_log, dt_bias, state, st_slot, st_head, o, oq, os, oq_pitch,
       os_ld, cu, sidx, sidx_stride, naccept, zg, zg_pitch, nw, neps, nact, H, Hg, scale, sp_thr,
-      cv, sr, sr_seed);
+      cv, sr, sr_seed, sr_hoff);
   if (CH::on) r4d_chain_done();
 }
 #undef RU_PARAMS
@@ -1187,7 +1190,7 @@ static int ru_update_launch(
     const void* ssm_state_indices, long indices_stride, const void* num_accepted,
     const void* z_gate, long z_pitch, const void* norm_weight, float norm_eps, int norm_act,
     int N, int H, int Hg, int K, int V, float scale, float softplus_thr, int state_fp16,
-    void* stream, int oq_i8, bool anc, int sr = 0, uint64_t sr_seed = 0)
+    void* stream, int oq_i8, bool anc, int sr = 0, uint64_t sr_seed = 0, uint32_t sr_hoff = 0)
 {
   if (K != RU_K || V != RU_V) return -1;
   if (H % Hg) return -2;
@@ -1215,7 +1218,7 @@ static int ru_update_launch(
                      (const int*)cu, (const int*)ssm_state_indices,                          \
                      indices_stride, (const int*)num_accepted,                                \
                      (const unsigned short*)z_gate, z_pitch, (const float*)norm_weight, norm_eps,      \
-                     norm_act, H, Hg, scale, softplus_thr, RuConv{}, sr, sr_seed)
+                     norm_act, H, Hg, scale, softplus_thr, RuConv{}, sr, sr_seed, sr_hoff)
 #define RU_PICKV(AB, NTC, ANCC, SDTC)                                                         \
   do { if (vs == 4)      RU_LAUNCH(AB, 0, 4, NTC, ANCC, 0, SDTC);                             \
        else if (vs == 2) RU_LAUNCH(AB, 0, 2, NTC, ANCC, 0, SDTC);                             \
@@ -1310,7 +1313,7 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
                                     long z_pitch, const void* nw, float neps, int nact, int N,
                                     int H, int Hg, float scale, float thr, int state_fp16,
                                     RadStream stream, int oq_i8, bool anc, bool w_f32,
-                                    bool chain, int sr = 0, uint64_t sr_seed = 0) {
+                                    bool chain, int sr = 0, uint64_t sr_seed = 0, uint32_t sr_hoff = 0) {
   if (anc && sidx_stride < 6) return RAD_E_SHAPE;
   if (anc && sidx_stride * RU_FSTR > st_head) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
@@ -1334,7 +1337,7 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
                      (unsigned char*)oq, (float*)os, oq_pitch, os_ld, (const int*)cu,          \
                      (const int*)sidx, sidx_stride, (const int*)nacc,                          \
                      (const unsigned short*)z, z_pitch, (const float*)nw, neps, nact, H, Hg,   \
-                     scale, thr, cv, sr, sr_seed)
+                     scale, thr, cv, sr, sr_seed, sr_hoff)
 #define RC_PICKNT(ANCC, SDTC, CVC) \
   do { if (nt) RC_LAUNCH(1, ANCC, SDTC, CVC); else RC_LAUNCH(0, ANCC, SDTC, CVC); } while (0)
 #define RC_PICKANC(SDTC, CVC) \
@@ -1362,7 +1365,7 @@ static int ru_conv_recurrent_tree_launch(const RuConv& cv, const void* a, const 
                                          const void* nw, float neps, int nact, int N, int H,
                                          int Hg, float scale, float thr, int state_fp16,
                                          RadStream stream, int oq_i8, bool chain,
-                                         int sr = 0, uint64_t sr_seed = 0) {
+                                         int sr = 0, uint64_t sr_seed = 0, uint32_t sr_hoff = 0) {
   if (sidx_stride < 6) return RAD_E_SHAPE;
   if ((long)RU_TMAX * RU_FSTR > st_head) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
@@ -1377,7 +1380,7 @@ static int ru_conv_recurrent_tree_launch(const RuConv& cv, const void* a, const 
                      (unsigned char*)oq, (float*)os, oq_pitch, os_ld, (const int*)cu,          \
                      (const int*)sidx, sidx_stride, (const int*)nacc,                          \
                      (const unsigned short*)z, z_pitch, (const float*)nw, neps, nact, H, Hg,   \
-                     scale, thr, cv, sr, sr_seed)
+                     scale, thr, cv, sr, sr_seed, sr_hoff)
 #define RT_LAUNCH(NM, NTC, SDTC)                                                              \
   do { if (chain) RT_LAUNCH_CH(NM, NTC, SDTC, r4dchain);                                       \
        else       RT_LAUNCH_CH(NM, NTC, SDTC, R4dUnchained); } while (0)
@@ -1507,7 +1510,8 @@ extern "C" int r4d_rad_gdn_recurrent_update(const RadArgs* a, RadStream s) {
         neps, nact, N, (int)H, (int)Hg, (int)K, (int)V, scale, thr, sfp16, s,
         oq && oq->dtype == RAD_I8 ? 1 : 0, anc != 0,
         r4d_geti_or(a, "stochastic_round", 0) != 0 ? 1 : 0,
-        (uint64_t)r4d_geti_or(a, "sr_seed", 0)));
+        (uint64_t)r4d_geti_or(a, "sr_seed", 0),
+        (uint32_t)r4d_geti_or(a, "sr_head_offset", 0)));
 }
 
 
@@ -1647,7 +1651,8 @@ static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream s, bool had, boo
             wide ? 3 : had ? 2 : oq && oq->dtype == RAD_I8 ? 1 : 0,
             r4d_geti_or(a, "chain", 0) != 0,
             r4d_geti_or(a, "stochastic_round", 0) != 0 ? 1 : 0,
-            (uint64_t)r4d_geti_or(a, "sr_seed", 0));
+            (uint64_t)r4d_geti_or(a, "sr_seed", 0),
+        (uint32_t)r4d_geti_or(a, "sr_head_offset", 0));
     }
     return ru_conv_recurrent_launch(
         cv, ta->data, tb->data, (long)ab_stride, alog->data, dtb->data, state->data,
@@ -1660,7 +1665,8 @@ static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream s, bool had, boo
         cw->dtype == RAD_F32,
         r4d_geti_or(a, "chain", 0) != 0,
         r4d_geti_or(a, "stochastic_round", 0) != 0 ? 1 : 0,
-        (uint64_t)r4d_geti_or(a, "sr_seed", 0));
+        (uint64_t)r4d_geti_or(a, "sr_seed", 0),
+        (uint32_t)r4d_geti_or(a, "sr_head_offset", 0));
 }
 
 extern "C" int r4d_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s) {

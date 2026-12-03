@@ -310,12 +310,14 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k)),
                      RAD_NOWEIGHTS),
                  {w.k, w.beta, w.gdec}, {w.kkt});
+    const int64_t sr_hoff = cfg.v_first >= 0 ? cfg.v_first : g.rank * cfg.n_head_v;
     {
         const RadParam sp[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
                                 RAD_INT("head_v", cfg.head_v), RAD_F64("scale", q_scale),
-                                RAD_INT("stochastic_round", 1), RAD_INT("sr_seed", l) };
+                                RAD_INT("stochastic_round", 1), RAD_INT("sr_seed", l),
+                                RAD_INT("sr_head_offset", sr_hoff) };
         op_scan = rw(b, rad_decl_op(b, "gdn_chunk_scan", sp,
-                                    (int)(sizeof sp / sizeof *sp) - (cfg.state_sr ? 0 : 2),
+                                    (int)(sizeof sp / sizeof *sp) - (cfg.state_sr ? 0 : 3),
                                     nullptr, 0),
                      {w.q, w.k, w.v, w.kkt, w.gdec, w.beta}, {w.o.x});
     }
@@ -342,10 +344,11 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                                 RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
                                 RAD_STR("state_form",
                                         g.max_spec > 0 ? "anchor" : "per_candidate"),
-                                RAD_INT("stochastic_round", 1), RAD_INT("sr_seed", l) };
+                                RAD_INT("stochastic_round", 1), RAD_INT("sr_seed", l),
+                                RAD_INT("sr_head_offset", sr_hoff) };
         const rad_weight rw_[] = { w_a_log, w_dt_bias, w_out_norm };
         op_recur = rw(b, rad_decl_op(b, "gdn_recurrent_update", rp,
-                                     (int)(sizeof rp / sizeof *rp) - (cfg.state_sr ? 0 : 2),
+                                     (int)(sizeof rp / sizeof *rp) - (cfg.state_sr ? 0 : 3),
                                      rw_, 3),
                       {w.q, w.k, w.v, w.ab, w.in.x}, {w.o.x});
     }
@@ -366,7 +369,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
          * otherwise), where this rank's value heads pair up. */
         const bool cr_wide = w.o.q8_rot && w.o.g8 == RAD_I8_GROUP_WIDE && cfg.n_head_v % 2 == 0;
         cr_codes = w.o.cq() && (!w.o.q8_rot || w.o.g8 == RAD_SCALE_GROUP || cr_wide);
-        RadParam cp[12] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+        RadParam cp[13] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
                             RAD_INT("head_v", cfg.head_v),
                             RAD_INT("conv_width", cfg.conv_width),
                             RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
@@ -377,6 +380,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         if (cfg.state_sr) {
             cp[ncp++] = RAD_INT("stochastic_round", 1);
             cp[ncp++] = RAD_INT("sr_seed", l);
+            cp[ncp++] = RAD_INT("sr_head_offset", sr_hoff);
         }
         const rad_weight cw[] = { w_conv, w_a_log, w_dt_bias, w_out_norm };
         op_cr = rw(b, rad_decl_op(b, w.o.q8_rot && cr_codes ? "gdn_conv_recurrent_update_had"
@@ -399,7 +403,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         const char* name = had ? "gdn_conv_recurrent_update_had_tree"
                                : "gdn_conv_recurrent_update_tree";
         const int64_t hi = g.max_tok < 16 ? g.max_tok : 16;
-        RadParam tp[12] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+        RadParam tp[13] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
                             RAD_INT("head_v", cfg.head_v),
                             RAD_INT("conv_width", cfg.conv_width),
                             RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
@@ -410,6 +414,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         if (cfg.state_sr) {
             tp[ntp++] = RAD_INT("stochastic_round", 1);
             tp[ntp++] = RAD_INT("sr_seed", l);
+            tp[ntp++] = RAD_INT("sr_head_offset", sr_hoff);
         }
         const rad_weight tw[] = { w_conv, w_a_log, w_dt_bias, w_out_norm };
         if (rad_op_declared(b, name) && g.max_spec + 1 <= hi)

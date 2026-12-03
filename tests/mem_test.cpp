@@ -9303,3 +9303,126 @@ TEST(kv_ensure_after_larger_adopt_allocates_state_and_preserves_blocks) {
     f.kv.free_sequence(2);
     CHECK_EQ(f.kv.free_blocks(g_full), free_after_adopt);
 }
+
+/* Async restore race: if an off-device entry is forgotten/expired and republished in VRAM by
+ * another sequence while its async promote is in flight, PrefixCache::rebind() returns
+ * RAD_E_STATE without overwriting or leaking the live reborn entry's blocks. */
+TEST(prefix_cache_rebind_rejects_reborn_resident_entry_without_leaking_blocks) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    const auto prompt = tok_run(9100, 48);   /* 2 full blocks (32 tokens) + tail */
+    publish(x.f, 1, prompt, 32);
+    x.f.kv.free_sequence(1);
+    copy_now(x.t);
+    CHECK_EQ(x.f.pc.drop_clean(), 2);
+
+    const std::vector<BlockHash> ch = chain_of(prompt);
+    REQUIRE(ch.size() >= 2);
+    TierJob j;
+    REQUIRE(x.t.plan_promote(ch[0], &j));
+    std::vector<int32_t> reserved;
+    REQUIRE_EQ(x.f.kv.reserve_blocks(G_FULL, 1, &reserved), 1);
+    j.blocks = reserved;
+    j.started = true;
+
+    /* While promotion is pending, key is cleared/forgotten and republished under fresh blocks. */
+    x.f.pc.clear();
+    publish(x.f, 2, prompt, 32);
+    x.f.kv.free_sequence(2);
+    std::vector<std::vector<int32_t>> reborn_blocks;
+    CHECK_EQ(x.f.pc.lookup(prompt, {}, &reborn_blocks).n_attn_tokens, 32);
+    REQUIRE_EQ((int)reborn_blocks[0].size(), 2);
+    const int32_t reborn_blk0 = reborn_blocks[0][0];
+    const int64_t free_before = x.f.kv.free_blocks(G_FULL);
+
+    /* Promotion finishes: IdleTiers transitions record to reborn Device blocks; rebind() sees
+     * e.in_lru == true and refuses to overwrite reborn_blk0. */
+    x.t.report(j, true, 100);
+    CHECK_EQ(x.f.pc.rebind(j.key, j.blocks), RAD_E_STATE);
+
+    /* Caller releases redundant reservation without forgetting the reborn tier record. */
+    x.f.kv.release_block(G_FULL, j.blocks[0]);
+    CHECK_EQ(x.f.kv.free_blocks(G_FULL), free_before + 1);
+
+    std::vector<std::vector<int32_t>> after_blocks;
+    CHECK_EQ(x.f.pc.lookup(prompt, {}, &after_blocks).n_attn_tokens, 32);
+    CHECK_EQ(after_blocks[0][0], reborn_blk0);
+    CHECK(!x.t.doomed(ch[0]));
+
+    /* Clearing the cache now returns every block with zero leaks. */
+    x.f.pc.clear();
+    CHECK_EQ(x.f.kv.pool_bytes_used(G_FULL), 0ll);
+}
+
+/* PrefixCache::has_off_device_prefix() returns true for both idle host-tier entries AND entries
+ * whose promotion is currently in flight (!in_lru && !resident_off_device), preventing a second
+ * request sharing that prefix from bypassing the pending restore and cold-prefilling. */
+TEST(prefix_cache_has_off_device_prefix_detects_in_flight_promotion) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    const auto prompt = tok_run(9200, 48);
+    publish(x.f, 1, prompt, 32);
+    x.f.kv.free_sequence(1);
+    CHECK(!x.f.pc.has_off_device_prefix(prompt, {}));
+    copy_now(x.t);
+    CHECK_EQ(x.f.pc.drop_clean(), 2);
+    CHECK(x.f.pc.has_off_device_prefix(prompt, {}));
+
+    const std::vector<BlockHash> ch = chain_of(prompt);
+    TierJob j0, j1;
+    REQUIRE(x.t.plan_promote(ch[0], &j0));
+    REQUIRE(x.t.plan_promote(ch[1], &j1));
+    /* Both keys are now pending: restorable_from() is empty, yet has_off_device_prefix() stays true. */
+    CHECK(x.f.pc.restorable_from(prompt, {}).empty());
+    CHECK(x.f.pc.has_off_device_prefix(prompt, {}));
+}
+
+/* Hybrid tail preservation in sweep_dead():
+ * - With set_preserve_tail_attn(true) and a valid checkpoint (resume > 0), sweep_dead() keeps
+ *   cached blocks [resume, reach) intact when the tip past them is lost.
+ * - A snapshotless session (resume == 0) is still swept.
+ * - An off-device entry currently mid-promotion (!in_lru && !resident_off_device) is never
+ *   forgotten or erased by sweep_dead(). */
+TEST(sweep_dead_preserves_tail_attention_and_skips_in_flight_promotion) {
+    /* (A) Tail preservation when resume > 0. */
+    {
+        TierFixture x;
+        CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+        x.f.pc.set_preserve_tail_attn(true);
+        const auto prompt = tok_run(9300, 80);   /* 4 blocks (64 tokens) + tail */
+        publish(x.f, 1, prompt, 64);
+        const auto ch = chain_of(prompt);
+        ckpt_at(x.f, 1, ch, 16);                 /* checkpoint at block 1 (16 tokens) */
+        x.f.kv.free_sequence(1);
+
+        /* Evict tip block 3 (only 1 block) with no host copy -> reach = 3, resume = 1. */
+        CHECK_EQ(x.f.pc.evict_lru(1), 1);
+        CHECK_EQ(x.f.pc.sweep_dead(), 0);
+        const CacheHit h = x.f.pc.lookup(prompt, {});
+        CHECK_EQ(h.n_attn_tokens, 48);
+        CHECK_EQ(h.n_linear_tokens, 16);
+        CHECK(h.checkpoint_slot >= 0);
+    }
+
+    /* (B) Snapshotless session (resume == 0) is still swept, EXCEPT mid-promotion entries. */
+    {
+        TierFixture x;
+        CHECK_OK(x.build(/*with_linear=*/true));
+        x.f.pc.set_preserve_tail_attn(true);
+        const auto prompt = tok_run(9400, 64);   /* 3 blocks (48 tokens) + tail */
+        publish(x.f, 1, prompt, 48);
+        x.f.kv.free_sequence(1);
+        copy_now(x.t);
+        CHECK_EQ(x.f.pc.drop_clean(), 3);
+
+        const auto ch = chain_of(prompt);
+        /* Put block 1 mid-promotion: sweep_dead must stop there and keep block 1 & block 0. */
+        TierJob j1;
+        REQUIRE(x.t.plan_promote(ch[1], &j1));
+        /* Drop block 2 off-device so tip is missing (reach = 2, resume = 0). */
+        x.f.pc.drop_offdevice(ch[2]);
+        CHECK_EQ(x.f.pc.sweep_dead(), 0);
+        CHECK(x.f.pc.has_off_device_prefix(prompt, {}));
+        CHECK(!x.t.doomed(ch[1]));
+    }
+}

@@ -120,10 +120,12 @@ struct TierPump {
         std::vector<TierJob> jobs;
         std::vector<char>    enqueued_ok;
         std::vector<int>     rank_st;   /* per rank: 0 in flight, 1 landed, negative failed */
+        std::vector<uint64_t> waiters;  /* secondary warm requests parked behind this restore */
     };
     std::atomic<bool>                            restore_active{false};
     PendingRestore                               restore;
     std::unordered_map<uint64_t, RestoreResult>  restore_done;
+    std::vector<uint64_t>                        restore_completed_ids;
 };
 
 /* The buffer probe (engine_probe.cpp): the buffers RADIANCE_DUMP_BUF names, at -vv only. The step

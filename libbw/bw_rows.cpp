@@ -308,14 +308,14 @@ static const RadParamSpec   pKkt[]           = { P_INT("M"), P_INT("head_k"), P_
 static const RadOperandSpec oKkt[]           = { OPD("k"), OPD("beta"), OPD("g"), OPD("cu"), OUT("A") };
 static const RadParamSpec   pChunkScan[]     = { P_INT("M"), P_INT("head_k"), P_INT("head_v"),
                                                  P_CHUNK("chunk"), P_F64O("scale"), P_INTO("state_fp16"),
-                                                 P_INTO("stochastic_round"), P_INTO("sr_seed") };
+                                                 P_INTO("stochastic_round"), P_INTO("sr_seed"), P_INTO("sr_head_offset") };
 static const RadOperandSpec oChunkScan[]     = { OPD("q"), OPD("k"), OPD("v"), OPD("A"), OPD("g"), OPD("beta"),
                                                  OPD_O("h0"), OPD("cu"), OUT("o"), OUT_O("ht"), OPD_O("state_idx") };
 static const RadParamSpec   pRecurrent[]     = { P_INT("q_len"), P_INT("head_k"), P_INT("head_v"),
                                                  P_INTO("n_head_v"), P_F64O("scale"), P_F64O("eps"),
                                                  P_F64O("l2_eps"), P_F64O("softplus_thr"), P_STRO("act"),
                                                  P_INTO("state_fp16"), P_STRO("state_form"),
-                                                 P_INTO("stochastic_round"), P_INTO("sr_seed") };
+                                                 P_INTO("stochastic_round"), P_INTO("sr_seed"), P_INTO("sr_head_offset") };
 static const RadOperandSpec oRecurrent[]     = { OPD("q"), OPD("k"), OPD("v"), OPD("a"), OPD("b"),
                                                  WGT("A_log"), WGT("dt_bias"), INOUT("state"), OPD("state_idx"),
                                                  OPD("num_accepted"), OPD("cu"), OPD_O("z"), WGT_O("norm_w"),
@@ -328,7 +328,7 @@ static const RadParamSpec   pConvRecurrent[] = { P_INT("q_len"), P_INT("head_k")
                                                  P_INT("conv_width"), P_INTO("n_head_v"), P_F64O("scale"),
                                                  P_F64O("eps"), P_F64O("l2_eps"), P_F64O("softplus_thr"),
                                                  P_STRO("act"), P_INTO("state_fp16"), P_STRO("state_form"),
-                                                 P_INTO("stochastic_round"), P_INTO("sr_seed") };
+                                                 P_INTO("stochastic_round"), P_INTO("sr_seed"), P_INTO("sr_head_offset") };
 static const RadOperandSpec oConvRecurrent[] = { OPD("x"), WGT("conv_w"), WGT_O("conv_b"), INOUT("conv_state"),
                                                  OPD("conv_idx"), OPD("a"), OPD("b"), WGT("A_log"), WGT("dt_bias"),
                                                  INOUT("state"), OPD("state_idx"), OPD("num_accepted"), OPD("cu"),

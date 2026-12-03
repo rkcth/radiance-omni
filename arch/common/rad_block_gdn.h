@@ -229,11 +229,13 @@ inline int GdnBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                      RAD_NOWEIGHTS),
                  {w.k, w.beta, w.gdec}, {w.kkt});
     {
+        const int64_t sr_hoff = g.rank * cfg.n_head_v;
         const RadParam sp[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
                                 RAD_INT("head_v", cfg.head_v), RAD_F64("scale", q_scale),
-                                RAD_INT("stochastic_round", 1), RAD_INT("sr_seed", l) };
+                                RAD_INT("stochastic_round", 1), RAD_INT("sr_seed", l),
+                                RAD_INT("sr_head_offset", sr_hoff) };
         op_scan = rw(b, rad_decl_op(b, "gdn_chunk_scan", sp,
-                                    (int)(sizeof sp / sizeof *sp) - (cfg.state_sr ? 0 : 2),
+                                    (int)(sizeof sp / sizeof *sp) - (cfg.state_sr ? 0 : 3),
                                     nullptr, 0),
                      {w.q, w.k, w.v, w.kkt, w.gdec, w.beta}, {w.o});
     }
@@ -261,6 +263,7 @@ inline int GdnBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
      * matches KVGroupPlan::state_copies (2 when speculating, else 1), and lets a reference decline
      * the form it lacks and the kernel refuse a pool sized for the other. */
     {
+        const int64_t sr_hoff = g.rank * cfg.n_head_v;
         const RadParam rp[] = { RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
                                 RAD_INT("head_v", cfg.head_v),
                                 RAD_INT("n_head_v", cfg.n_head_v),
@@ -268,10 +271,11 @@ inline int GdnBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                 RAD_F64("eps", g.eps), RAD_STR("act", "silu"),
                                 RAD_STR("state_form",
                                         g.max_spec > 0 ? "anchor" : "per_candidate"),
-                                RAD_INT("stochastic_round", 1), RAD_INT("sr_seed", l) };
+                                RAD_INT("stochastic_round", 1), RAD_INT("sr_seed", l),
+                                RAD_INT("sr_head_offset", sr_hoff) };
         const rad_weight rw_[] = { w_a_log, w_dt_bias, w_out_norm };
         op_recur = rw(b, rad_decl_op(b, "gdn_recurrent_update", rp,
-                                     (int)(sizeof rp / sizeof *rp) - (cfg.state_sr ? 0 : 2),
+                                     (int)(sizeof rp / sizeof *rp) - (cfg.state_sr ? 0 : 3),
                                      rw_, 3),
                       {w.q, w.k, w.v, w.in, w.z}, {w.o});
     }

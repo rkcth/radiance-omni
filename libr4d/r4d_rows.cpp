@@ -472,6 +472,7 @@ static const RadParamSpec pGdnChunkScan[] = {
     P_INTO("state_fp16"),
     P_INTO("stochastic_round"),
     P_INTO("sr_seed"),
+    P_INTO("sr_head_offset"),
 };
 static const RadOperandSpec oGdnChunkScan[] = {
     { "q",    RAD_OPD_IN,  0 },
@@ -514,6 +515,7 @@ static const RadParamSpec pGdnRecurrentUpdate[] = {
     P_STRO("state_form"),
     P_INTO("stochastic_round"),
     P_INTO("sr_seed"),
+    P_INTO("sr_head_offset"),
 };
 static const RadOperandSpec oGdnRecurrentUpdate[] = {
     { "q",            RAD_OPD_IN,     0 },
@@ -562,6 +564,7 @@ static const RadParamSpec pGdnConvRecurrentUpdate[] = {
     P_STRO("state_form"),
     P_INTO("stochastic_round"),
     P_INTO("sr_seed"),
+    P_INTO("sr_head_offset"),
 };
 /* The `_had` op's: gdn_conv_recurrent_update's and the codes' scale group, 128 when absent. */
 static const RadParamSpec pGdnConvRecurrentUpdateHad[] = {
@@ -580,6 +583,7 @@ static const RadParamSpec pGdnConvRecurrentUpdateHad[] = {
     P_INTO("group"),
     P_INTO("stochastic_round"),
     P_INTO("sr_seed"),
+    P_INTO("sr_head_offset"),
 };
 static const RadOperandSpec oGdnConvRecurrentUpdate[] = {
     { "x",            RAD_OPD_IN,     0 },

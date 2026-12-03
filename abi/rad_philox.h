@@ -120,6 +120,19 @@ RAD_PHILOX_HD uint32_t rad_gdn_sr_mix(float a_val, float b_val, uint32_t tag) {
     return ua ^ ((ub << 16) | (ub >> 16)) ^ (tag * 0x9E3779B9u);
 }
 
+/* Four-scalar mixer used on anchor-mode factor replay so stochastic rounding retains full
+ * per-step entropy from (k[0], v[0]) even when f16-quantized (g, beta) saturate to 0 or 1. */
+RAD_PHILOX_HD uint32_t rad_gdn_sr_mix4(float a_val, float b_val, float c_val, float d_val,
+                                       uint32_t tag) {
+    const uint32_t x = rad_gdn_sr_mix(a_val, b_val, tag);
+    const uint32_t y = rad_gdn_sr_mix(c_val, d_val, tag ^ 0x9E3779B9u);
+    uint32_t z = x ^ (y * 0x85EBCA6Bu);
+    z ^= z >> 16;
+    z *= 0xC2B2AE35u;
+    z ^= z >> 16;
+    return z;
+}
+
 /* Eight uniform 16-bit values for an 8-element aligned slice of a recurrent state matrix: one
  * Philox4x32-10 call yields 128 bits = 8 x uint16_t. Counter = (k_group, row, head, step_mix). */
 RAD_PHILOX_HD void rad_philox_u16x8(uint64_t seed, uint32_t step_mix,

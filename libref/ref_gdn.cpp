@@ -519,6 +519,7 @@ int ref_gdn_chunk_scan(const RadArgs* a, RadStream) {
     const float scale = p_f32(a, "scale", 1.0f);
     const bool sr = p_int(a, "stochastic_round", 0) != 0 && ht->data && ht->dtype == RAD_F16;
     const uint64_t sr_seed = (uint64_t)p_int(a, "sr_seed", 0);
+    const uint32_t sr_hoff = (uint32_t)p_int(a, "sr_head_offset", 0);
     if (K <= 0 || V <= 0 || chunk <= 0) return RAD_E_SHAPE;
 
     const int64_t N = numel(cu) - 1;
@@ -668,9 +669,10 @@ int ref_gdn_chunk_scan(const RadArgs* a, RadStream) {
                                      ldt(beta, at2(bv, bos + slen - 1, h)), (uint32_t)slen)
                     : rad_gdn_sr_mix(0.0f, 0.0f, 0u);
                 uint16_t* hp = (uint16_t*)ht->data;
+                const uint32_t gh = (uint32_t)h + sr_hoff;
                 for (int64_t e = 0; e < V; ++e)
                     for (int64_t d = 0; d < K; ++d) {
-                        const uint16_t r16 = rad_philox_u16_at(sr_seed, smix, (uint32_t)h,
+                        const uint16_t r16 = rad_philox_u16_at(sr_seed, smix, gh,
                                                                (uint32_t)e, (uint32_t)d);
                         hp[at4(htv, sn, h, e, d)] = rad_f32_to_f16_sr(St[d * V + e], r16);
                     }
@@ -757,6 +759,7 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
     const float spthr = p_f32(a, "softplus_thr", 20.0f);
     const bool sr = p_int(a, "stochastic_round", 0) != 0 && state->dtype == RAD_F16;
     const uint64_t sr_seed = (uint64_t)p_int(a, "sr_seed", 0);
+    const uint32_t sr_hoff = (uint32_t)p_int(a, "sr_head_offset", 0);
     static const char* kActs[] = { "silu", "sigmoid" };
     const int nact = p_enum(a, "act", kActs, 2, 0);
     if (nact != 0 && nact != 1) return RAD_E_INVAL;
@@ -888,14 +891,18 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
              * anchor at column 2, and stamp each factor copy with the column it sits in. */
             for (int64_t t = 0; t < na; ++t) replay(fb + t * al.fstr);
             if (sr) {
+                const int64_t flast = fb + (na - 1) * al.fstr;
                 const uint32_t smix = na > 0
-                    ? rad_gdn_sr_mix(ldt(state, fb + (na - 1) * al.fstr + al.gb),
-                                     ldt(state, fb + (na - 1) * al.fstr + al.gb + 1), (uint32_t)na)
-                    : rad_gdn_sr_mix(0.0f, 0.0f, 0u);
+                    ? rad_gdn_sr_mix4(ldt(state, flast + al.gb),
+                                      ldt(state, flast + al.gb + 1),
+                                      ldt(state, flast),
+                                      ldt(state, flast + al.vb), (uint32_t)na)
+                    : rad_gdn_sr_mix4(0.0f, 0.0f, 0.0f, 0.0f, 0u);
                 uint16_t* sp = (uint16_t*)state->data;
+                const uint32_t gh = (uint32_t)h + sr_hoff;
                 for (int64_t e = 0; e < V; ++e)
                     for (int64_t d = 0; d < K; ++d) {
-                        const uint16_t r16 = rad_philox_u16_at(sr_seed, smix, (uint32_t)h,
+                        const uint16_t r16 = rad_philox_u16_at(sr_seed, smix, gh,
                                                                (uint32_t)e, (uint32_t)d);
                         sp[at4(stv, col[2], h, e, d)] = rad_f32_to_f16_sr(St[d * V + e], r16);
                     }
@@ -1005,9 +1012,10 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
                 if (sr) {
                     const uint32_t smix = rad_gdn_sr_mix(ra_raw, rb_raw, (uint32_t)t + 1u);
                     uint16_t* sp = (uint16_t*)state->data;
+                    const uint32_t gh = (uint32_t)h + sr_hoff;
                     for (int64_t e = 0; e < V; ++e)
                         for (int64_t d = 0; d < K; ++d) {
-                            const uint16_t r16 = rad_philox_u16_at(sr_seed, smix, (uint32_t)h,
+                            const uint16_t r16 = rad_philox_u16_at(sr_seed, smix, gh,
                                                                    (uint32_t)e, (uint32_t)d);
                             sp[at4(stv, so, h, e, d)] = rad_f32_to_f16_sr(St[d * V + e], r16);
                         }

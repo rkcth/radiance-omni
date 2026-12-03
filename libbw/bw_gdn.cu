@@ -412,7 +412,7 @@ __global__ void bw_gdn_chunk_scan_fast_kernel(
     void* o, BwV3 ov, void* ht, BwV4 htv,
     const void* sidx, int64_t sw, uint32_t si_dt,
     int64_t N, int64_t H, int64_t grp, int64_t K_rt, int64_t V,
-    int64_t chunk, float scale, int sr_en, uint64_t sr_seed) {
+    int64_t chunk, float scale, int sr_en, uint64_t sr_seed, uint32_t sr_hoff) {
     const int64_t K    = (K_FIXED > 0) ? K_FIXED : K_rt;
     const int64_t n_vt = (V + 63) / 64;
     const int64_t per_n = H * n_vt;
@@ -559,11 +559,14 @@ __global__ void bw_gdn_chunk_scan_fast_kernel(
                                  static_cast<uint32_t>(slen))
                 : rad_gdn_sr_mix(0.0f, 0.0f, 0u);
             uint16_t* hp = static_cast<uint16_t*>(ht);
-            for (int64_t d = 0; d < K; ++d) {
-                const uint16_t r16 = rad_philox_u16_at(sr_seed, smix, static_cast<uint32_t>(h),
-                                                       static_cast<uint32_t>(e),
-                                                       static_cast<uint32_t>(d));
-                hp[at4(htv, sn, h, e, d)] = rad_f32_to_f16_sr(sr[d], r16);
+            const uint32_t gh = static_cast<uint32_t>(h) + sr_hoff;
+            for (int64_t d0 = 0; d0 < K; d0 += 8) {
+                uint16_t r16[8];
+                rad_philox_u16x8(sr_seed, smix, gh, static_cast<uint32_t>(e),
+                                 static_cast<uint32_t>(d0 >> 3), r16);
+                const int64_t lim = (K - d0 < 8) ? (K - d0) : 8;
+                for (int64_t j = 0; j < lim; ++j)
+                    hp[at4(htv, sn, h, e, d0 + j)] = rad_f32_to_f16_sr(sr[d0 + j], r16[j]);
             }
         } else if constexpr (K_FIXED > 0) {
 #pragma unroll
@@ -639,7 +642,7 @@ __global__ void bw_gdn_recurrent_update_fast_kernel(
     const void* par, bw::TensorView pv,
     int64_t n_seq, int64_t Hv, int64_t grp, int64_t K_rt, int64_t V,
     float scale, float l2eps, float neps, float spthr, int nact, int anchor,
-    int sr_en, uint64_t sr_seed) {
+    int sr_en, uint64_t sr_seed, uint32_t sr_hoff) {
     const int64_t K   = (K_FIXED > 0) ? K_FIXED : K_rt;
     const int64_t bid = static_cast<int64_t>(blockIdx.x);
     const int64_t n   = bid / Hv;
@@ -756,17 +759,24 @@ __global__ void bw_gdn_recurrent_update_fast_kernel(
         for (int64_t t = 0; t < na; ++t) replay_tok(fb + t * al.fstr);
         if (e_ok) {
             if (sr_en && stv.dtype == RAD_F16) {
+                const int64_t flast = fb + (na - 1) * al.fstr;
                 const uint32_t smix = (na > 0)
-                    ? rad_gdn_sr_mix(bw::ld_dt(stv.dtype, state, fb + (na - 1) * al.fstr + al.gb),
-                                     bw::ld_dt(stv.dtype, state, fb + (na - 1) * al.fstr + al.gb + 1),
-                                     static_cast<uint32_t>(na))
-                    : rad_gdn_sr_mix(0.0f, 0.0f, 0u);
+                    ? rad_gdn_sr_mix4(bw::ld_dt(stv.dtype, state, flast + al.gb),
+                                      bw::ld_dt(stv.dtype, state, flast + al.gb + 1),
+                                      bw::ld_dt(stv.dtype, state, flast),
+                                      bw::ld_dt(stv.dtype, state, flast + al.vb),
+                                      static_cast<uint32_t>(na))
+                    : rad_gdn_sr_mix4(0.0f, 0.0f, 0.0f, 0.0f, 0u);
                 uint16_t* sp = static_cast<uint16_t*>(state);
-                for (int64_t d = 0; d < K; ++d) {
-                    const uint16_t r16 = rad_philox_u16_at(sr_seed, smix, static_cast<uint32_t>(h),
-                                                           static_cast<uint32_t>(e),
-                                                           static_cast<uint32_t>(d));
-                    sp[at4(stv, col[2], h, e, d)] = rad_f32_to_f16_sr(sr[d], r16);
+                const uint32_t gh = static_cast<uint32_t>(h) + sr_hoff;
+                for (int64_t d0 = 0; d0 < K; d0 += 8) {
+                    uint16_t r16[8];
+                    rad_philox_u16x8(sr_seed, smix, gh, static_cast<uint32_t>(e),
+                                     static_cast<uint32_t>(d0 >> 3), r16);
+                    const int64_t lim = (K - d0 < 8) ? (K - d0) : 8;
+                    for (int64_t j = 0; j < lim; ++j)
+                        sp[at4(stv, col[2], h, e, d0 + j)] =
+                            rad_f32_to_f16_sr(sr[d0 + j], r16[j]);
                 }
             } else if constexpr (K_FIXED > 0) {
 #pragma unroll
@@ -938,14 +948,19 @@ __global__ void bw_gdn_recurrent_update_fast_kernel(
                         const uint32_t smix = rad_gdn_sr_mix(ra_raw, rb_raw,
                                                              static_cast<uint32_t>(t) + 1u);
                         uint16_t* sp = static_cast<uint16_t*>(state);
-                        for (int64_t d = 0; d < K; ++d) {
-                            float sv = dec_root * sr[d];
-                            for (int32_t a = static_cast<int32_t>(t); a >= 0; a = s_par_tree[a])
-                                sv = fmaf(coef[a], s_kn_tree[a][d], sv);
-                            const uint16_t r16 = rad_philox_u16_at(
-                                sr_seed, smix, static_cast<uint32_t>(h),
-                                static_cast<uint32_t>(e), static_cast<uint32_t>(d));
-                            sp[at4(stv, so, h, e, d)] = rad_f32_to_f16_sr(sv, r16);
+                        const uint32_t gh = static_cast<uint32_t>(h) + sr_hoff;
+                        for (int64_t d0 = 0; d0 < K; d0 += 8) {
+                            uint16_t r16[8];
+                            rad_philox_u16x8(sr_seed, smix, gh, static_cast<uint32_t>(e),
+                                             static_cast<uint32_t>(d0 >> 3), r16);
+                            const int64_t lim = (K - d0 < 8) ? (K - d0) : 8;
+                            for (int64_t j = 0; j < lim; ++j) {
+                                const int64_t d = d0 + j;
+                                float sv = dec_root * sr[d];
+                                for (int32_t a = static_cast<int32_t>(t); a >= 0; a = s_par_tree[a])
+                                    sv = fmaf(coef[a], s_kn_tree[a][d], sv);
+                                sp[at4(stv, so, h, e, d)] = rad_f32_to_f16_sr(sv, r16[j]);
+                            }
                         }
                     } else if constexpr (K_FIXED > 0) {
 #pragma unroll
@@ -1000,11 +1015,15 @@ __global__ void bw_gdn_recurrent_update_fast_kernel(
                         const uint32_t smix = rad_gdn_sr_mix(ra_raw, rb_raw,
                                                              static_cast<uint32_t>(t) + 1u);
                         uint16_t* sp = static_cast<uint16_t*>(state);
-                        for (int64_t d = 0; d < K; ++d) {
-                            const uint16_t r16 = rad_philox_u16_at(
-                                sr_seed, smix, static_cast<uint32_t>(h),
-                                static_cast<uint32_t>(e), static_cast<uint32_t>(d));
-                            sp[at4(stv, so, h, e, d)] = rad_f32_to_f16_sr(sr[d], r16);
+                        const uint32_t gh = static_cast<uint32_t>(h) + sr_hoff;
+                        for (int64_t d0 = 0; d0 < K; d0 += 8) {
+                            uint16_t r16[8];
+                            rad_philox_u16x8(sr_seed, smix, gh, static_cast<uint32_t>(e),
+                                             static_cast<uint32_t>(d0 >> 3), r16);
+                            const int64_t lim = (K - d0 < 8) ? (K - d0) : 8;
+                            for (int64_t j = 0; j < lim; ++j)
+                                sp[at4(stv, so, h, e, d0 + j)] =
+                                    rad_f32_to_f16_sr(sr[d0 + j], r16[j]);
                         }
                     } else if constexpr (K_FIXED > 0) {
 #pragma unroll
@@ -1339,6 +1358,7 @@ extern "C" int bw_rad_gdn_chunk_scan(const RadArgs* a, RadStream s) {
 
     const int sr_en        = rad_args_geti_or(a, "stochastic_round", 0) != 0 ? 1 : 0;
     const uint64_t sr_seed = static_cast<uint64_t>(rad_args_geti_or(a, "sr_seed", 0));
+    const uint32_t sr_hoff = static_cast<uint32_t>(rad_args_geti_or(a, "sr_head_offset", 0));
 
     bw::drain_stale_error("bw_gdn_chunk_scan");
 #define BW_GDN_LAUNCH_SCAN(KF)                                                                     \
@@ -1351,7 +1371,7 @@ extern "C" int bw_rad_gdn_chunk_scan(const RadArgs* a, RadStream s) {
         cu->data, bw::make_view(cu),                                                               \
         o->data, mk_v3(o, H, V), ht->data, mk_v4(ht, H, V, K),                                     \
         sidx ? sidx->data : nullptr, sw, sidx ? sidx->dtype : static_cast<uint32_t>(RAD_I32),      \
-        N, H, H / Hg, K, V, chunk, scale, sr_en, sr_seed)
+        N, H, H / Hg, K, V, chunk, scale, sr_en, sr_seed, sr_hoff)
     if (K == 64)       { BW_GDN_LAUNCH_SCAN(64);  }
     else if (K == 128) { BW_GDN_LAUNCH_SCAN(128); }
     else               { BW_GDN_LAUNCH_SCAN(0);   }
@@ -1415,6 +1435,7 @@ static int bw_gdn_recurrent_impl(const RadArgs* a, const RadTensor* par, RadStre
 
     const int sr_en        = rad_args_geti_or(a, "stochastic_round", 0) != 0 ? 1 : 0;
     const uint64_t sr_seed = static_cast<uint64_t>(rad_args_geti_or(a, "sr_seed", 0));
+    const uint32_t sr_hoff = static_cast<uint32_t>(rad_args_geti_or(a, "sr_head_offset", 0));
 
     bw::drain_stale_error("bw_gdn_recurrent_update");
     BwV2 empty2 {};
@@ -1439,7 +1460,7 @@ static int bw_gdn_recurrent_impl(const RadArgs* a, const RadTensor* par, RadStre
         oq ? oq->data : nullptr, bw::make_view(oq),                                                \
         osc ? osc->data : nullptr, bw::make_view(osc),                                             \
         par ? par->data : nullptr, bw::make_view(par),                                             \
-        n_seq, Hv, Hv / Hg, K, V, scale, l2eps, neps, spthr, nact, anchor, sr_en, sr_seed)
+        n_seq, Hv, Hv / Hg, K, V, scale, l2eps, neps, spthr, nact, anchor, sr_en, sr_seed, sr_hoff)
     if (K == 64)       { BW_GDN_LAUNCH_REC(64);  }
     else if (K == 128) { BW_GDN_LAUNCH_REC(128); }
     else               { BW_GDN_LAUNCH_REC(0);   }
@@ -1533,6 +1554,7 @@ static int bw_gdn_conv_rec_impl(const RadArgs* a, const RadTensor* par, RadStrea
 
     const int sr_en        = rad_args_geti_or(a, "stochastic_round", 0) != 0 ? 1 : 0;
     const uint64_t sr_seed = static_cast<uint64_t>(rad_args_geti_or(a, "sr_seed", 0));
+    const uint32_t sr_hoff = static_cast<uint32_t>(rad_args_geti_or(a, "sr_head_offset", 0));
 
     bw::drain_stale_error("bw_gdn_conv_recurrent_update");
     BwV3 empty3 {};
@@ -1557,7 +1579,7 @@ static int bw_gdn_conv_rec_impl(const RadArgs* a, const RadTensor* par, RadStrea
         oq ? oq->data : nullptr, bw::make_view(oq),                                                \
         osc ? osc->data : nullptr, bw::make_view(osc),                                             \
         par ? par->data : nullptr, bw::make_view(par),                                             \
-        n_seq, Hv, Hv / Hg, K, V, scale, l2eps, neps, spthr, nact, anchor, sr_en, sr_seed)
+        n_seq, Hv, Hv / Hg, K, V, scale, l2eps, neps, spthr, nact, anchor, sr_en, sr_seed, sr_hoff)
     if (K == 64)       { BW_GDN_LAUNCH_CREC(64);  }
     else if (K == 128) { BW_GDN_LAUNCH_CREC(128); }
     else               { BW_GDN_LAUNCH_CREC(0);   }

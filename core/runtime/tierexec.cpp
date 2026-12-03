@@ -670,7 +670,11 @@ int TierExec::wait_restore() {
     if (!restore_out_) return 1;
     (void)rad_dev_set(device_);
     const int st = rad_event_sync(ev_restore_);
-    if (st != RAD_OK) warn_once("waiting for the restore into the pool", st);
+    if (st != RAD_OK) {
+        restore_out_ = false;
+        warn_once("waiting for the restore into the pool", st);
+        return st;
+    }
     return restore_state();
 }
 

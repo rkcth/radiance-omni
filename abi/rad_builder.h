@@ -218,10 +218,13 @@ typedef struct RadBuildCtx {
     int      tp_attn_rows;
 
     /* ---- appended in ABI 27 (recurrent state at f16) */
-    /* RAD_F16 from --state-cache-dtype f16: the recurrent state caches (RAD_KV_LINEAR groups) are
-     * stored at f16 instead of the plugin's f32, which halves the state pool, its checkpoints and
-     * its traffic and changes the generated text. 0 (the zero-initialised default) is the
-     * plugin's own width. The engine sets it only for a plugin whose probe has
+    /* RAD_F16 from --state-cache-dtype f16, or (RAD_F16 | RAD_STATE_DTYPE_SR_BIT) from
+     * --state-cache-dtype f16sr: the recurrent state caches (RAD_KV_LINEAR groups) are stored at
+     * f16 instead of the plugin's f32, which halves the state pool, its checkpoints and its
+     * traffic and changes the generated text. When RAD_STATE_DTYPE_SR_BIT is set, plugins enable
+     * deterministic Philox stochastic rounding on f16 recurrent state writes. Plugins should read
+     * this field through rad_state_dtype_base() and rad_state_dtype_sr(). 0 (the zero-initialised
+     * default) is the plugin's own width. The engine sets it only for a plugin whose probe has
      * RadArchProbe::state_f16_ok and refuses the flag otherwise.
      *
      * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */

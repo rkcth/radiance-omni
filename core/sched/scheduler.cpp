@@ -119,6 +119,16 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     }
     has_linear_state_ = false;
     for (const auto& g : kvgeom_.g) if (!g.paged) has_linear_state_ = true;
+    has_page_indexed_kv_writer_ = false;
+    for (const OpInfo& op : prog.ops) {
+        if (op.op == "qsa_work" || op.op == "qsa_block_key" || op.op == "entry_store") {
+            has_page_indexed_kv_writer_ = true;
+            break;
+        }
+    }
+    if (cfg_.prefix_cache && pc_)
+        pc_->set_preserve_tail_attn(has_linear_state_ && geo_.checkpoints() && !geo_.exact &&
+                                    !has_page_indexed_kv_writer_);
 
     /* R-SWA: which groups carry runtime per-sequence windows, and the W they arm a sequence
      * with. Empty unless the engine declared one (KVManager::declare_runtime_window), so a model
@@ -959,8 +969,10 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
         s.restoring = false;
         if (n_restoring_ > 0) --n_restoring_;
         ++m_.prefix_restores_cancelled;
-        if (cfg_.prefix_cache && pc_) pc_->cancel_restore(s.req->id);
     }
+    /* Always cancel any pending or completed restore state (even if poll_restores() already
+     * cleared s.restoring before cancel arrived). */
+    if (cfg_.prefix_cache && pc_) pc_->cancel_restore(s.req->id);
     s.attn_cached = 0;
     s.attn_cached_mask = 0;
     if (cfg_.prefix_cache && pc_) pc_->release(*s.req);
@@ -1839,12 +1851,13 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
              * Put leaked slots back, then admit. A recompute the empty pool cannot hold is
              * failed below (spec §17) rather than left in kAdmitWait, which parks the engine.
              * A request this pass has just admitted is not in running_ yet, and it runs. */
-            if (!preempted_can_prefill(s) && running_.empty() && took_.empty())
+            if (!preempted_can_prefill(s) && running_.empty() && took_.empty() &&
+                n_restoring_ == 0)
                 (void)kv_->release_idle_states();
         }
         if (!preempted_can_prefill(s)) {
-            if (!(running_.empty() && took_.empty() && preempt_wait_overdue(s) &&
-                  kv_->can_ever_fit(s.seq_len())))
+            if (!(running_.empty() && took_.empty() && n_restoring_ == 0 &&
+                  preempt_wait_overdue(s) && kv_->can_ever_fit(s.seq_len())))
                 return kAdmitWait;
         }
     }
@@ -2015,11 +2028,13 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         uint64_t attn_mask = 0;
         if (reuse > 0) {
             const std::vector<int32_t>& cg = pc_->cached_groups();
-            if (has_linear_state_ && geo_.checkpoints() && h.checkpoint_slot >= 0 &&
+            if (has_linear_state_ && geo_.checkpoints() && !geo_.exact &&
+                !has_page_indexed_kv_writer_ && h.checkpoint_slot >= 0 &&
                 h.n_attn_tokens > reuse && !r.embed && !cg.empty()) {
                 int64_t entry_bs = 1;
                 int32_t max_blk_tok = std::min<int32_t>(h.n_attn_tokens, last);
                 for (size_t i = 0; i < cg.size() && i < hit_blocks_.size(); ++i) {
+                    if (cg[i] < 0 || cg[i] >= 64) { entry_bs = 0; break; }
                     const int64_t bs = kvgeom_.g[(size_t)cg[i]].block_size;
                     if (bs <= 0) { entry_bs = 0; break; }
                     entry_bs = std::lcm(entry_bs, bs);
@@ -2102,7 +2117,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
              * (spec §17) like the preempted path, rather than waiting forever. */
             if (!kv_->can_ever_fit(s.seq_len() + 1))
                 ;   /* fall through: ensure_from() reports the shortfall */
-            else if (running_.empty() && took_.empty()) {
+            else if (running_.empty() && took_.empty() && n_restoring_ == 0) {
                 /* Nothing is running, so the next step will not free a block or a slot. The
                  * rounds above reclaim at most kEvictRounds x kEvictBlocks entries, less than a
                  * long prompt needs from a cache that fills a large pool (a 370K-token prompt is
@@ -2229,6 +2244,8 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
     server::sink_prompt_progress(r.sink, r.n_computed, (int32_t)r.prompt.size(), r.n_cached);
     s.sched_tokens = (int32_t)want;
     s.pending_ckpt = ckpt;
+    /* Sequence now owns its adopted KV references; drop any temporary restore/refusal hold. */
+    if (cfg_.prefix_cache && pc_) pc_->release(r);
     ++m_.admitted;
     return RAD_OK;
 }
@@ -2331,11 +2348,13 @@ bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
                              h.checkpoint_slot >= 0 && reuse == h.n_linear_tokens;
         if (reuse > 0 && (hit_holes_trunk_ || (hit_needs_window_ && !win_hit))) reuse = 0;
         int64_t hit = reuse;
-        if (reuse > 0 && has_linear_state_ && geo_.checkpoints() &&
-            h.checkpoint_slot >= 0 && h.n_attn_tokens > reuse && !r.embed) {
+        if (reuse > 0 && has_linear_state_ && geo_.checkpoints() && !geo_.exact &&
+            !has_page_indexed_kv_writer_ && h.checkpoint_slot >= 0 &&
+            h.n_attn_tokens > reuse && !r.embed) {
             const std::vector<int32_t>& cg = pc_->cached_groups();
             int64_t entry_bs = 1;
             for (int32_t g : cg) {
+                if (g < 0 || g >= 64) { entry_bs = 0; break; }
                 const int64_t bs = kvgeom_.g[(size_t)g].block_size;
                 if (bs <= 0) { entry_bs = 0; break; }
                 entry_bs = std::lcm(entry_bs, bs);
@@ -2429,7 +2448,19 @@ const RadBatch* Scheduler::step() {
     step_decode_tok_ = 0;
     mixed_target_prefill_planned_ = 0;
     mixed_target_prefill_continues_ = false;
-    if (cfg_.prefix_cache && pc_) (void)pc_->poll_restores();
+    if (cfg_.prefix_cache && pc_) {
+        restore_done_ids_.clear();
+        (void)pc_->poll_restores(&restore_done_ids_);
+        for (uint64_t done_id : restore_done_ids_) {
+            auto it = by_id_.find(done_id);
+            if (it == by_id_.end()) continue;
+            SchedReq& sr = *reqs_[(size_t)it->second];
+            if (sr.restoring) {
+                sr.restoring = false;
+                if (n_restoring_ > 0) --n_restoring_;
+            }
+        }
+    }
 
     /* A preempted prefill waits for the whole-recompute gate so it cannot loop. That wait is
      * bounded here, for every overdue preempted request, not only the queue head: a head that
@@ -2927,7 +2958,7 @@ const RadBatch* Scheduler::step() {
              * the GPU idles). A refusal that is only a wait for a deferred restore
              * (admit_next_step_) still waits. */
             if (idle_refuse_ && as < 0 && running_.empty() && took_.empty() && plan_.e.empty() &&
-                !admit_next_step_ && s.req) {
+                n_restoring_ == 0 && !admit_next_step_ && s.req) {
                 idle_refuse_ = false;
                 RAD_WARN("request %llu failed: its prompt of %zu tokens does not fit the KV "
                          "cache with nothing running (%s); a larger cache (gpu memory, "
@@ -2963,7 +2994,8 @@ const RadBatch* Scheduler::step() {
              * Eviction that reached its work bound while progressing gets another pass. */
             if (as < 0 && admission_failure_ == AdmissionFailure::Capacity &&
                 s.req && s.req->state != ReqState::Preempted && running_.empty() &&
-                took_.empty() && plan_.e.empty() && !admit_next_step_ && n_deferred_ == 0) {
+                took_.empty() && plan_.e.empty() && n_restoring_ == 0 && !admit_next_step_ &&
+                n_deferred_ == 0) {
                 if (!reclaimed_idle_states) {
                     reclaimed_idle_states = true;
                     if (kv_->release_idle_states() > 0) continue;
@@ -2982,7 +3014,8 @@ const RadBatch* Scheduler::step() {
              * next step, and failing them lost two of ten preempted requests under KV pressure
              * once their prompts were published at the preemption (1. 11. 2026). */
             if (as < 0 && running_.empty() && took_.empty() && plan_.e.empty() &&
-                !admit_next_step_ && admission_failure_ != AdmissionFailure::ExternalCapacity &&
+                n_restoring_ == 0 && !admit_next_step_ &&
+                admission_failure_ != AdmissionFailure::ExternalCapacity &&
                 s.req && s.req->state == ReqState::Preempted &&
                 preempt_wait_overdue(s)) {
                 RAD_WARN("request %llu failed: overdue preempted prefill could not be admitted "
