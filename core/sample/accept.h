@@ -55,8 +55,10 @@ int accept_greedy(const int32_t* draft, int n_draft, const int32_t* target,
  *   - If draft_probs is provided (and draft_idx is null), it must be [n_cand] aligned with
  *     cand_idx and give q(cand_idx[j]).
  *   - If both draft_probs and draft_idx are provided, they give a token-ID-indexed draft shortlist
- *     of width n_draft_cand (unused slots have draft_idx[k] < 0); q(y) is looked up by token ID
- *     independently of target cand_idx ordering (zero-sync GPU compatible).
+ *     of width n_draft_cand covering the draft distribution's support (unused slots have
+ *     draft_idx[k] < 0, omitted tokens are treated as q(y) = 0, and draft_q must equal
+ *     q(draft_tok)); q(y) is looked up by token ID independently of target cand_idx ordering
+ *     (zero-sync GPU compatible).
  *   - If draft_probs is null and draft_q >= 1.0 (deterministic point-mass proposal q = delta_x),
  *     q(y) = 0 for y != draft_tok is exact and rejection runs with min(1, p(x)) + p(y | y != x).
  *   - If draft_tok < 0, !(draft_q > 0), or (draft_probs == null && draft_q < 1.0) (stochastic

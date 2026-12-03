@@ -223,23 +223,36 @@ int Engine::step_state_init() {
 
     RAD_TRY(rad_event_create_as(&step_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
     RAD_TRY(rad_event_create_as(&tok_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
-    if (cvec_.has_cast() && !ranks_.empty() && ranks_[0] &&
+    static const bool cast_trace_on = []() {
+        const char* e = std::getenv("RADIANCE_CAST_TRACE");
+        return e && *e && std::strcmp(e, "0") != 0;
+    }();
+    const bool need_cast_d2h = cvec_.has_cast() &&
+        (cast_trace_on || !cfg_.ttc.route_n.empty() || cvec_.has_cast_ttc_route_n());
+    if (need_cast_d2h && !ranks_.empty() && ranks_[0] &&
         rad_dev_set(ranks_[0]->device) >= 0) {
-        RadStream ds = nullptr;
+        /* Borrow rank 0's mover transfer stream when present (same policy as TierExec): on RDNA4
+         * a fourth hardware queue costs up to 65% of a decode step (core/place/mover.h). Only
+         * create an owned stream when the mover has none, keeping the card at <= 3 queues. */
+        RadStream ds = ranks_[0]->mover.transfer_stream();
+        bool owned = false;
         RadEvent er = nullptr, ed = nullptr;
         int32_t* rh = static_cast<int32_t*>(
             rad_dev_alloc(kCastMaxSeqSlots * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
         float* oh = static_cast<float*>(
             rad_dev_alloc(kCastMaxSeqSlots * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED));
-        if (rh && oh && rad_stream_create(&ds, 0) >= 0 &&
+        if (!ds && rh && oh && rad_stream_create(&ds, 0) >= 0)
+            owned = true;
+        if (rh && oh && ds &&
             rad_event_create_local(&er) >= 0 && rad_event_create(&ed) >= 0) {
-            d2h_stream_     = ds;
-            cast_d2h_ready_ = er;
-            cast_d2h_done_  = ed;
-            cast_routes_h_  = rh;
-            cast_ood_h_     = oh;
+            d2h_stream_       = ds;
+            d2h_stream_owned_ = owned;
+            cast_d2h_ready_   = er;
+            cast_d2h_done_    = ed;
+            cast_routes_h_    = rh;
+            cast_ood_h_       = oh;
         } else {
-            if (ds) rad_stream_destroy(ds);
+            if (owned && ds) rad_stream_destroy(ds);
             if (er) rad_event_destroy(er);
             if (ed) rad_event_destroy(ed);
             if (rh) rad_dev_free(rh, RAD_MEM_HOST_PINNED);
@@ -275,8 +288,9 @@ void Engine::step_state_fini() {
     if (!ranks_.empty() && ranks_[0]) (void)rad_dev_set(ranks_[0]->device);
     if (d2h_stream_) {
         (void)rad_stream_sync(d2h_stream_);
-        rad_stream_destroy(d2h_stream_);
+        if (d2h_stream_owned_) rad_stream_destroy(d2h_stream_);
         d2h_stream_ = nullptr;
+        d2h_stream_owned_ = false;
     }
     if (cast_d2h_ready_) { rad_event_destroy(cast_d2h_ready_); cast_d2h_ready_ = nullptr; }
     if (cast_d2h_done_)  { rad_event_destroy(cast_d2h_done_);  cast_d2h_done_  = nullptr; }

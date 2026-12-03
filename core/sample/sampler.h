@@ -155,10 +155,13 @@ public:
     /* Optional exact stochastic rejection sampling proposals for the upcoming build_step (cleared
      * automatically at the end of build_step; empty => zero overhead, uses sample_pick).
      * For zero-sync GPU execution where target cand_idx ordering is unknown on host, supply a
-     * token-ID-indexed draft shortlist via (draft_idx, draft_probs, draft_k). When draft_idx is
-     * null and draft_probs is non-null, draft_probs[0..max_candidates) must align with cand_idx.
-     * When draft_probs is null, rejection is enabled only for deterministic point-mass proposals
-     * (draft_q >= 1.0); stochastic rows without draft_probs fall back to exact target sampling. */
+     * token-ID-indexed draft shortlist via (draft_idx, draft_probs, draft_k) covering the draft
+     * distribution's support (omitted tokens are treated as q(y) = 0, and draft_q must equal
+     * q(draft_tok)). When draft_idx is null and draft_probs is non-null, draft_probs must hold
+     * [max_candidates] floats aligned with cand_idx. When draft_probs is null, rejection is enabled
+     * only for deterministic point-mass proposals (draft_q >= 1.0); stochastic rows without
+     * draft_probs fall back to exact target sampling. Under tensor parallelism, every rank must
+     * receive identical RejectRow entries. */
     struct RejectRow {
         int32_t        row         = -1;
         int32_t        draft_tok   = -1;

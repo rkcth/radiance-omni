@@ -288,7 +288,7 @@ int Engine::drain_streams() {
         if (RadStream stream = rank->mover.transfer_stream()) check(rad_stream_sync(stream), "expert transfer stream");
         check(rank->tierx.quiesce(), "KV transfer stream");
     }
-    if (d2h_stream_ && !ranks_.empty() && ranks_[0]) {
+    if (d2h_stream_owned_ && d2h_stream_ && !ranks_.empty() && ranks_[0]) {
         if (rad_dev_set(ranks_[0]->device) < 0) {
             RAD_ERR("memory handoff: rank 0 d2h stream device switch failed");
             if (status >= 0) status = RAD_E_DEVICE;
@@ -1055,7 +1055,7 @@ Engine::~Engine() {
      * and frees the arena, but the mover's stream also copies into the arena (the prefill
      * stager's ring, lent slab slots) and would otherwise drain only later, with the mover. A fill
      * landing in a freed arena is a GPU memory fault. */
-    if (d2h_stream_) {
+    if (d2h_stream_owned_ && d2h_stream_) {
         if (!ranks_.empty() && ranks_[0]) (void)rad_dev_set(ranks_[0]->device);
         (void)rad_stream_sync(d2h_stream_);
     }
@@ -1838,8 +1838,11 @@ int Engine::step_loop() {
         }
 
         if (t_on) phase_mark(PH_SAVE);
-        /* Optional CAST routing readback: enqueued asynchronously onto dedicated `d2h_stream_`
-         * (with zero mid-step compute-stream sync) and consumed right before `sched_.commit(res)`. */
+        /* Optional CAST routing readback: enqueued asynchronously onto `d2h_stream_` (borrowed
+         * mover stream or owned transfer stream, zero mid-step compute-stream sync) and consumed
+         * right before `sched_.commit(res)`. Drafter passes issued below never run the trunk HC
+         * router, so `seq_route`/`ood_dist` stay untouched until `issue_ahead`'s `cast_d2h_done_`
+         * fence. */
         issue_cast_route_readback();
         /* Optional conditional projection trace (RADIANCE_CAST_TRACE=1; zero sync when off). */
         if (cvec_.cond_n_slots > 0 && !cvec_views_.empty() && cvec_views_[0].dir) {
