@@ -1703,6 +1703,7 @@ extern "C" int halo_rad_gemm_fp8a8_gated_m16(const RadArgs* a, RadStream s) {
     if (!dt || std::strcmp(dt, "fp8a8")) return HALO_NO(RAD_E_DTYPE);
     const char* act = halo_gets(a, "act");
     if (act && *act && std::strcmp(act, "silu")) return HALO_NO(RAD_E_UNSUPPORTED);
+    if (halo_getf(a, "limit", 0.0) > 0.0) return HALO_NO(RAD_E_UNSUPPORTED);
     if (halo_geti_or(a, "group", 128) != 128) return HALO_NO(RAD_E_SHAPE);
 
     const long long N = halo_geti_or(a, "N", halo_dim(tw, 0));

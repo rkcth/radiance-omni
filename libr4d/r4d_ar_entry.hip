@@ -986,7 +986,8 @@ extern "C" int r4d_rad_ar_gather_2rank(const RadArgs* a, RadStream s) {
         r4d_ar_gather_2rank(in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags,
                             in->my_seq, in->slot16, c.inp, c.out, c.numel, in->dtype, in->rank,
                             (long)row, (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain,
-                            c.acq, (long)dpitch, (long)spitch, in->my_stage));
+                            c.acq, (long)dpitch, (long)spitch, in->my_stage,
+                            r4d_geti_or(a, "chain", 0) != 0 ? 1 : 0));
     return RAD_OK;
 }
 
@@ -1169,7 +1170,7 @@ extern "C" int r4d_rad_ar_oneshot_2rank_wht6(const RadArgs* a, RadStream s) {
                                   c.in->locpack, c.in->slot_bytes, c.in->slot_bytes / 2,
                                   c.inp, c.out, c.numel, c.in->dtype,
                                   (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                  c.in->my_stage));
+                                  c.in->my_stage, r4d_geti_or(a, "chain", 0) != 0 ? 1 : 0));
     return RAD_OK;
 }
 
@@ -1578,7 +1579,6 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
     const RadTensor* wpo = r4d_opt(a, AL_WPOST);
     if (!x || !w || !q || !sc) return RAD_E_INVAL;
     if (hi8 && q->dtype != RAD_I8) return RAD_E_DTYPE;
-    if (hi8 && wpo) return RAD_E_UNSUPPORTED;
     if (!r4d_contig(w)) return RAD_E_STRIDE;
     if (wpo && (!rs || !r4d_contig(wpo) || r4d_numel(wpo) != r4d_numel(w) || wpo->dtype != w->dtype))
         return RAD_E_SHAPE;
@@ -1668,7 +1668,7 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
               (int)rp, (int)yp, (int)qp, (int)sp,
               (long)(uintptr_t)s, nblocks, nthreads, cfgv.drain, cfgv.acq, wire,
               in->locpack, in->slot_bytes / 2, in->my_stage, (int)grp,
-              r4d_geti_or(a, "chain", 0) != 0 ? 1 : 0)
+              r4d_geti_or(a, "chain", 0) != 0 ? 1 : 0, wpo ? r4d_addr(wpo) : 0)
         : r4d_ar_rmsnorm_quant_fp8(
               in->peer_scratch[0], in->my_scratch,
               in->peer_flags[0], in->my_flags, in->my_seq,
@@ -1718,7 +1718,16 @@ extern "C" int r4d_rad_ar_rmsnorm(const RadArgs* a, RadStream s) {
     const long long rp = rs ? r4d_row_pitch(rs) : 0;
     if (xp < 0 || yp < 0 || rp < 0) return RAD_E_STRIDE;
     if (xp != K) return RAD_E_STRIDE;
-    if (r4d_geti_or(a, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
+    const int wire = (int)r4d_geti_or(a, "wire", 0);
+    if (wire != 0 && wire != 6) return RAD_E_INVAL;
+    if (wire == 6) {
+        const int ce = r4d_ar_rmsnorm_quant_fp8_chunk_elems();
+        if (ce <= 0 || K % 64) return RAD_E_SHAPE;
+        if (!in->locpack) return RAD_E_STATE;
+        const long long chunks = M * ((K + ce - 1) / ce), groups = chunks * (ce / 64);
+        const long long half = in->slot_bytes / 2;
+        if (chunks * (long long)(ce * 3 / 4) > half || groups * 4 > half) return RAD_E_SHAPE;
+    }
 
     R4dArCfg cfgv;
     r4d_cfg_ar(a, &cfgv);
@@ -1734,7 +1743,7 @@ extern "C" int r4d_rad_ar_rmsnorm(const RadArgs* a, RadStream s) {
         in->slot16, r4d_addr(x), rs ? r4d_addr(rs) : 0, r4d_addr(w), r4d_addr(y), (int)M, (int)K,
         (float)r4d_getf(a, "eps", 1e-6), (float)r4d_getf(a, "wadd", 0.0), w->dtype == RAD_F32,
         (int)rp, (int)yp, (long)(uintptr_t)s, nblocks, 0, cfgv.drain, cfgv.acq, in->my_stage,
-        r4d_geti_or(a, "chain", 0) != 0 ? 1 : 0);
+        r4d_geti_or(a, "chain", 0) != 0 ? 1 : 0, wire, in->locpack, in->slot_bytes / 2);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 

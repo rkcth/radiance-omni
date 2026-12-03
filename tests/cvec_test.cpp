@@ -14,7 +14,7 @@
 
 #include "cvec.h"
 #include "rad_core.h"
-#include "rad_core.h"
+#include "text/tokenizer.h"
 
 #include <atomic>
 #include <chrono>
@@ -2414,6 +2414,270 @@ TEST(cast_geodesic_cos_parse) {
     REQUIRE_OK(load(wg, D, L, "cast-lg-ok.gguf", kLegacyGateOk, 1).rc);
     CHECK_EQ(load(wg, D, L, "cast-lg-nocos.gguf", kLegacyGateNoCos, 1).rc, (int) RAD_E_INVAL);
     CHECK_EQ(load(wg, D, L, "cast-lg-one.gguf", kLegacyGateOne, 1).rc, (int) RAD_E_INVAL);
+}
+
+TEST(cast_think_exit_multitoken_bpe_config_auto_resolve_and_force_close) {
+    /* 1. Explicit think_close_tokens / think_open_tokens config parsing + validation. */
+    constexpr int64_t D = 8, L = 4, R = 2, E = 2;
+    GgufWriter w;
+    w.strs.push_back({ "general.architecture", "controlvector" });
+    w.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    w.tensors.push_back({ "router.mu", std::vector<float>((size_t) D, 0.0f), 0 });
+    w.tensors.push_back({ "router.w",  std::vector<float>((size_t) (R * D), 0.25f), R });
+    for (int l = 1; l < L; ++l)
+        w.tensors.push_back({ "direction." + std::to_string(l),
+                              std::vector<float>((size_t) (E * D), 0.1f), E });
+
+    const char* kMultiSeqJson = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "route_names": ["code_tech", "deep_reasoning"],
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "think_exit": {
+                "enabled": true,
+                "think_open_tokens": [27, 42, 29],
+                "think_close_tokens": [524, 42, 29],
+                "min_think_tokens": 16,
+                "max_think_tokens": 32,
+                "ramp_tokens": 8,
+                "bias_start": 2.0,
+                "bias_max": 15.0
+            },
+            "think_exit_by_effort": {
+                "low": { "max_think_tokens": 16 },
+                "high": { "think_close_token": 248069 }
+            }
+        }
+    })";
+    const char* kBadSeqEmpty = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "route_names": ["r0", "r1"], "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "think_exit": { "enabled": true, "think_close_tokens": [] }
+        }
+    })";
+    const char* kBadSeqNeg = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "route_names": ["r0", "r1"], "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "think_exit": { "enabled": true, "think_close_tokens": [524, -1, 29] }
+        }
+    })";
+    const Loaded ok = load(w, D, L, "cast-bpe-seq-ok.gguf", kMultiSeqJson, 1);
+    REQUIRE_OK(ok.rc);
+    CHECK(ok.cv.has_think_exit());
+    CHECK_EQ(ok.cv.cast_think_exit.think_close_token, -1);
+    CHECK_EQ(ok.cv.cast_think_exit.think_close_len, 3);
+    CHECK_EQ(ok.cv.cast_think_exit.think_close_seq[0], 524);
+    CHECK_EQ(ok.cv.cast_think_exit.think_close_seq[1], 42);
+    CHECK_EQ(ok.cv.cast_think_exit.think_close_seq[2], 29);
+    CHECK_EQ(ok.cv.cast_think_exit.think_open_len, 3);
+    CHECK_EQ(ok.cv.cast_think_exit.think_open_seq[0], 27);
+    CHECK_EQ(ok.cv.cast_think_exit.think_open_seq[1], 42);
+    CHECK_EQ(ok.cv.cast_think_exit.think_open_seq[2], 29);
+    /* Effort override inherits multi-token close_seq unless overridden by a single token. */
+    const auto& low_cfg = ok.cv.think_exit_for_effort("low");
+    CHECK_EQ(low_cfg.think_close_len, 3);
+    CHECK_EQ(low_cfg.think_close_seq[0], 524);
+    const auto& high_cfg = ok.cv.think_exit_for_effort("high");
+    CHECK_EQ(high_cfg.think_close_len, 1);
+    CHECK_EQ(high_cfg.think_close_token, 248069);
+    CHECK_EQ(high_cfg.think_close_seq[0], 248069);
+    CHECK_EQ(load(w, D, L, "cast-bpe-seq-empty.gguf", kBadSeqEmpty, 1).rc, (int) RAD_E_INVAL);
+    CHECK_EQ(load(w, D, L, "cast-bpe-seq-neg.gguf", kBadSeqNeg, 1).rc, (int) RAD_E_INVAL);
+
+    /* 2. Auto-resolution from BPE tokenizer when think_close_token == -1 (no special </think> token). */
+    rad::VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    vb.tokens = {
+        "<", "/", ">", "t", "h", "i", "n", "k", "\n",
+        "</", "th", "in", "thi", "thin", "think", "f", "o", "foo"
+    };
+    vb.merges = {
+        { 0, 1 },   /* < + / -> </ */
+        { 3, 4 },   /* t + h -> th */
+        { 10, 5 },  /* th + i -> thi */
+        { 12, 6 },  /* thi + n -> thin */
+        { 13, 7 },  /* thin + k -> think */
+    };
+    auto vocab = std::make_shared<rad::Vocab>();
+    REQUIRE_OK(vocab->load(std::move(vb)));
+    CHECK_EQ(vocab->find("</think>"), -1);
+
+    rad::ReasoningSpan auto_span{};
+    CHECK(rad::cast_resolve_think_sequences(vocab, "<think>\n", "</think>\n", &auto_span));
+    CHECK_EQ(auto_span.close, -1); /* multi-token -> single-token known() stays false */
+    CHECK(!auto_span.known());
+    CHECK(auto_span.has_close_seq());
+    CHECK_EQ(auto_span.effective_close_len(), 3);
+    CHECK_EQ(auto_span.effective_close_tok(0), 9);  /* "</" */
+    CHECK_EQ(auto_span.effective_close_tok(1), 14); /* "think" */
+    CHECK_EQ(auto_span.effective_close_tok(2), 2);  /* ">" */
+    CHECK_EQ(auto_span.effective_open_len(), 3);
+    CHECK_EQ(auto_span.effective_open_tok(0), 0);   /* "<" */
+    CHECK_EQ(auto_span.effective_open_tok(1), 14);  /* "think" */
+    CHECK_EQ(auto_span.effective_open_tok(2), 2);   /* ">" */
+
+    /* Single-token special vocab still resolves to length-1 known() span (Qwen3.8 / Gemma 4). */
+    rad::VocabBuild svb;
+    svb.kind = RAD_TOK_BPE;
+    svb.tokens = { "a", "<think>", "</think>" };
+    svb.types  = { RAD_TT_NORMAL, RAD_TT_CONTROL, RAD_TT_CONTROL };
+    auto svocab = std::make_shared<rad::Vocab>();
+    REQUIRE_OK(svocab->load(std::move(svb)));
+    rad::ReasoningSpan single_span{};
+    CHECK(rad::cast_resolve_think_sequences(svocab, "<think>", "</think>", &single_span));
+    CHECK(single_span.known());
+    CHECK_EQ(single_span.close, 2);
+    CHECK_EQ(single_span.open, 1);
+    CHECK_EQ(single_span.effective_close_len(), 1);
+
+    /* 3. Multi-token rolling prefix matching (partial false prefix `</foo`, overlapping `</</think>`,
+     *    and prompt-tail `<think>` / `</think>` detection). */
+    {
+        rad::ReasoningSpan ms = auto_span;
+        ms.starts_open = false;
+        /* Prompt ends with <think> -> prompt_starts_open is true, prompt_closed is false. */
+        std::vector<int32_t> p_open = { 17, 0, 14, 2, 8 };
+        CHECK(rad::reasoning_prompt_starts_open(p_open, ms));
+        CHECK(!rad::reasoning_prompt_closed_think(p_open, ms));
+        /* Prompt ends with <think>\n</think>\n -> prompt_closed is true, prompt_starts_open false. */
+        std::vector<int32_t> p_closed = { 0, 14, 2, 8, 9, 14, 2, 8 };
+        CHECK(rad::reasoning_prompt_closed_think(p_closed, ms));
+        CHECK(!rad::reasoning_prompt_starts_open(p_closed, ms));
+
+        /* Rolling match: Lead -> "<" "think" ">" -> Think -> body + "</" "foo" (false prefix!) +
+         * "</" "</" "think" ">" (overlapping!) -> Done. */
+        rad::ReasoningCount rc;
+        rc.start(ms);
+        CHECK_EQ(rc.st, rad::ReasoningCount::Lead);
+        rc.push(ms, 0); CHECK_EQ(rc.st, rad::ReasoningCount::Lead); CHECK_EQ(rc.open_matched, 1u);
+        rc.push(ms, 14); CHECK_EQ(rc.st, rad::ReasoningCount::Lead); CHECK_EQ(rc.open_matched, 2u);
+        rc.push(ms, 2); CHECK_EQ(rc.st, rad::ReasoningCount::Think); CHECK_EQ(rc.body, 0);
+        /* Body token + false prefix "</" + "foo": close_matched resets to 0 and body credits all 3! */
+        rc.push(ms, 17); CHECK_EQ(rc.body, 1); CHECK_EQ(rc.close_matched, 0u);
+        rc.push(ms, 9);  CHECK_EQ(rc.body, 1); CHECK_EQ(rc.close_matched, 1u);
+        rc.push(ms, 17); CHECK_EQ(rc.body, 3); CHECK_EQ(rc.close_matched, 0u);
+        /* Overlapping "</" followed by "</" "think" ">": first "</" credited to body, then closes! */
+        rc.push(ms, 9);  CHECK_EQ(rc.close_matched, 1u);
+        rc.push(ms, 9);  CHECK_EQ(rc.close_matched, 1u); CHECK_EQ(rc.body, 4);
+        rc.push(ms, 14); CHECK_EQ(rc.close_matched, 2u); CHECK_EQ(rc.st, rad::ReasoningCount::Think);
+        rc.push(ms, 2);  CHECK_EQ(rc.st, rad::ReasoningCount::Done);
+        CHECK_EQ(rc.body, 4);
+        CHECK_EQ(rc.close_matched, 0u);
+    }
+
+    /* 4. Single-token think_exit unchanged (boost-only, force == false). */
+    {
+        rad::CastThinkExitConfig scfg;
+        scfg.enabled = true;
+        scfg.think_close_token = 248069;
+        scfg.min_think_tokens = 4;
+        scfg.max_think_tokens = 4;
+        scfg.ramp_tokens = 4;
+        scfg.pid_gate_index = -1;
+        scfg.bias_start = 2.0f;
+        scfg.bias_max = 15.0f;
+        scfg.sanitize();
+        rad::ReasoningSpan rs{};
+        rs.close = 248069;
+        rs.starts_open = true;
+        std::vector<int32_t> prompt = { 1, 2, 3 };
+        std::vector<int32_t> out(10, 7);
+        std::vector<rad::CastThinkExitRowAction> acts;
+        CHECK(rad::cast_think_exit_plan_rows(scfg, rs, prompt, out, 0, 0.0f, 1.0f, 4096,
+                                             0, 1, nullptr, 0, nullptr, false, &acts));
+        REQUIRE_EQ(acts.size(), 1u);
+        CHECK(!acts[0].force);
+        CHECK_EQ(acts[0].tok, 248069);
+        CHECK_NEAR(acts[0].boost, 15.0f, 1e-4);
+    }
+
+    /* 5. Multi-step deterministic forced emission of close_seq[0..2] + speculative DFlash2 steps +
+     *    clean transition out of think-phase! */
+    {
+        rad::CastThinkExitConfig mcfg;
+        mcfg.enabled = true;
+        mcfg.think_close_token = -1; /* auto-resolved from auto_span */
+        mcfg.min_think_tokens = 4;
+        mcfg.max_think_tokens = 4;
+        mcfg.ramp_tokens = 4;
+        mcfg.pid_gate_index = -1;
+        mcfg.bias_start = 2.0f;
+        mcfg.bias_max = 15.0f;
+        mcfg.sanitize();
+
+        rad::ReasoningSpan ms = auto_span;
+        ms.starts_open = true;
+        std::vector<int32_t> prompt = { 0, 14, 2 };
+        std::vector<int32_t> out(8, 17); /* t_think = 8 >= max(4) + ramp(4) => full progress! */
+        uint8_t fp = 0;
+        uint8_t bm = 0;
+        std::vector<rad::CastThinkExitRowAction> acts;
+
+        /* Step 0 (plain): full progress forces close_seq[0] = 9 ("</"). */
+        bool trig = rad::cast_think_exit_plan_rows(mcfg, ms, prompt, out, fp, 0.0f, 1.0f, 4096,
+                                                   0, 1, nullptr, 0, nullptr, false, &acts, &bm);
+        CHECK(trig);
+        REQUIRE_EQ(acts.size(), 1u);
+        CHECK(acts[0].force);
+        CHECK_EQ(acts[0].tok, 9);
+        /* Commit close_seq[0] = 9 -> force_pos advances 0 -> 1. */
+        int32_t c0[1] = { 9 };
+        fp = rad::cast_think_exit_advance_force_pos(ms.close_seq, 3, fp, bm, trig, c0, 1);
+        CHECK_EQ(fp, 1u);
+        out.push_back(9);
+
+        /* Step 1 (speculative DFlash2 chain with 3 drafts: [14, 2, 17] matching close_seq[1],
+         * close_seq[2], then answer token 17!):
+         *   row 0 forces close_seq[1] = 14,
+         *   row 1 (after draft[0]=14) forces close_seq[2] = 2,
+         *   row 2 (after draft[0]=14, draft[1]=2) is OUT of think-phase -> UNFORCED!
+         *   row 3 is also UNFORCED! */
+        int32_t drafts_match[3] = { 14, 2, 17 };
+        acts.clear();
+        trig = rad::cast_think_exit_plan_rows(mcfg, ms, prompt, out, fp, 0.0f, 1.0f, 4096,
+                                              10, 4, drafts_match, 3, nullptr, false, &acts, &bm);
+        CHECK(trig);
+        REQUIRE_EQ(acts.size(), 2u);
+        CHECK_EQ(acts[0].row, 10); CHECK(acts[0].force); CHECK_EQ(acts[0].tok, 14);
+        CHECK_EQ(acts[1].row, 11); CHECK(acts[1].force); CHECK_EQ(acts[1].tok, 2);
+
+        /* Suppose DFlash2 rejected at row 0 (e.g. draft[0] was 17 instead of 14), so only 14 committed. */
+        int32_t c1[1] = { 14 };
+        fp = rad::cast_think_exit_advance_force_pos(ms.close_seq, 3, fp, bm, trig, c1, 1);
+        CHECK_EQ(fp, 2u);
+        out.push_back(14);
+
+        /* Step 2 (speculative with non-matching draft [17, 17]): row 0 forces close_seq[2] = 2,
+         * row 1 is unreachable (draft[0] != 2) -> only row 0 forced! */
+        int32_t drafts_miss[2] = { 17, 17 };
+        acts.clear();
+        trig = rad::cast_think_exit_plan_rows(mcfg, ms, prompt, out, fp, 0.0f, 1.0f, 4096,
+                                              20, 3, drafts_miss, 2, nullptr, false, &acts, &bm);
+        CHECK(trig);
+        REQUIRE_EQ(acts.size(), 1u);
+        CHECK_EQ(acts[0].row, 20); CHECK(acts[0].force); CHECK_EQ(acts[0].tok, 2);
+
+        /* Commit close_seq[2] = 2 -> transitions cleanly out of think-phase (fp == 0). */
+        int32_t c2[1] = { 2 };
+        fp = rad::cast_think_exit_advance_force_pos(ms.close_seq, 3, fp, bm, trig, c2, 1);
+        CHECK_EQ(fp, 0u);
+        out.push_back(2);
+
+        /* Step 3 (answer phase): think_exit is now completely inactive! */
+        acts.clear();
+        trig = rad::cast_think_exit_plan_rows(mcfg, ms, prompt, out, fp, 0.0f, 1.0f, 4096,
+                                              30, 1, nullptr, 0, nullptr, false, &acts, &bm);
+        CHECK(!trig);
+        CHECK(acts.empty());
+    }
 }
 
 RAD_TEST_MAIN()

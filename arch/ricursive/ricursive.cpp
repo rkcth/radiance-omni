@@ -116,24 +116,29 @@ struct RicursiveAttn {
         int64_t window = 0;   /* 0: full attention */
         bool fold_prev_post = false;  /* fold previous MLP's post + x into nq_h */
         bool defer_add = false;       /* leave w.post for RicursiveMlp's nq_h residual fold */
+        rad_weight prev_post_norm = 0; /* non-zero: fuse prev MLP AR + post_norm + add + in_norm */
     };
 
     Geom g{};
     Wire w{};
     int layer = 0;
     rad_kvgroup kv = 0;
+    bool skip_ar_post = false;        /* true when next MLP's sandwich op owns AR + post_norm */
+    bool sand_need_hx = false;        /* true when valres or any bf16 linear reads w.h.x */
 
     rad_weight w_in_norm = 0, w_post_norm = 0, w_q_norm = 0, w_k_norm = 0, w_valres = 0;
+    rad_weight w_prev_post_norm = 0;
     LinearQ q{}, k{}, v{}, gate{}, o{};
     NormQuant nq_h{};
     QuantAct q_vin{}, q_attn{};
-    rad_op op_valres = 0;
+    rad_op op_sand_exact = 0, op_sand_w6 = 0;
+    rad_op op_valres = 0, op_valres_hq = 0;
     rad_op op_q_norm = 0, op_k_norm = 0;
     rad_op op_rope_q = 0, op_rope_k = 0;
     rad_op op_kv_store = 0, op_qkr_store = 0;
     int64_t qkr_rows = 0;
     rad_op op_attn = 0, op_gate_mul = 0, op_gate_hq = 0;
-    rad_op op_ar = 0, op_post_norm = 0, op_ar_post_norm = 0, op_add = 0;
+    rad_op op_ar = 0, op_post_norm = 0, op_ar_post_norm = 0, op_ar_post_norm_w6 = 0, op_add = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup group,
                 const Wire& wire, const Src& src);
@@ -176,11 +181,42 @@ inline int RicursiveAttn::declare(RadBuilder* b, Names& nm, const Geom& geom, in
         if (!w_valres) return RAD_E_INVAL;
     }
 
-    /* Pre-norm: fold previous sub-block's (x += post) into NormQuant when rotated & safe. */
-    if (src.fold_prev_post && w.h.cq() && w.h.cs()) {
-        RAD_ARCH_TRY(nq_h.declare(b, g, w_in_norm, w.post, w.h, g.n_embd, w.x, 0, kArNone));
-    } else {
-        RAD_ARCH_TRY(nq_h.declare(b, g, w_in_norm, w.x, w.h, g.n_embd, 0, 0, kArNone));
+    /* Pre-norm: try PeriNorm sandwich (AR + prev post_norm + add + in_norm + FWHT + int8) when
+     * previous MLP deferred its tail and libr4d serves ar_rmsnorm_post_had_quant_i8g for both
+     * exact and compressed wires; otherwise fall back to NormQuant. */
+    w_prev_post_norm = src.prev_post_norm;
+    if (w_prev_post_norm && g.world == 2 && w.h.q8_fed && w.h.q8_rot && w.h.cg() > 0 &&
+        (g.n_embd % w.h.cg()) == 0 && (g.wire_exact || (g.n_embd % kArWire6Chunk) == 0) &&
+        !std::strcmp(g.dtype, "bf16") && rad_op_declared(b, "ar_rmsnorm_post_had_quant_i8g")) {
+        const rad_op ex = RAD_OP(b, "ar_rmsnorm_post_had_quant_i8g",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                            RAD_F64("eps", g.eps), RAD_INT("group", w.h.cg()),
+                                            RAD_INT("world_size", g.world),
+                                            RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd),
+                                            RAD_INT("wire", 0)),
+                                 RAD_WEIGHTS(w_in_norm, w_prev_post_norm));
+        rad_op w6 = 0;
+        if (ex && rad_op_resolved(b, ex) && !g.wire_exact) {
+            w6 = RAD_OP(b, "ar_rmsnorm_post_had_quant_i8g",
+                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                   RAD_F64("eps", g.eps), RAD_INT("group", w.h.cg()),
+                                   RAD_INT("world_size", g.world),
+                                   RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd),
+                                   RAD_INT("wire", 6)),
+                        RAD_WEIGHTS(w_in_norm, w_prev_post_norm));
+            if (!w6 || !rad_op_resolved(b, w6)) w6 = 0;
+        }
+        if (ex && rad_op_resolved(b, ex) && (g.wire_exact || w6)) {
+            op_sand_exact = rw(b, ex, {w.h.x, w.x}, {w.h.x, w.x, w.h.q8, w.h.s8});
+            if (w6) op_sand_w6 = rw(b, w6, {w.h.x, w.x}, {w.h.x, w.x, w.h.q8, w.h.s8});
+        }
+    }
+    if (!op_sand_exact) {
+        if (src.fold_prev_post && w.h.cq() && w.h.cs()) {
+            RAD_ARCH_TRY(nq_h.declare(b, g, w_in_norm, w.post, w.h, g.n_embd, w.x, 0, kArNone));
+        } else {
+            RAD_ARCH_TRY(nq_h.declare(b, g, w_in_norm, w.x, w.h, g.n_embd, 0, 0, kArNone));
+        }
     }
 
     RAD_ARCH_TRY(q.declare(b, nm, g, nm.f("blk.%d.attn_q", l), q_dim, g.n_embd,
@@ -193,19 +229,36 @@ inline int RicursiveAttn::declare(RadBuilder* b, Names& nm, const Geom& geom, in
     }
 
     if (w_valres) {
-        op_valres = rw(b, RAD_OP(b, "lerp_sigmoid",
-                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                                     RAD_STR("dtype", g.dtype)),
-                          RAD_WEIGHTS(w_valres)),
-                       {w.valres, w.h.x}, {w.vin.x});
-        if (!op_valres) return RAD_E_INVAL;
-        if (w.vin.cq() && w.vin.cs()) RAD_ARCH_TRY(q_vin.declare(b, g, w.vin, g.n_embd));
+        RAD_ARCH_TRY(v.probe(b, nm, g, nm.f("blk.%d.attn_v", l), {src.v}));
+        const int64_t vg = w.vin.cg();
+        if (!g.w_bf16 && w.vin.q8_fed && w.vin.q8_rot && v.probed_i8 &&
+            vg > 0 && (g.n_embd % vg) == 0 && !std::strcmp(g.dtype, "bf16") &&
+            rad_op_declared(b, "lerp_sigmoid_had_quant_i8g")) {
+            op_valres_hq = RAD_OP(b, "lerp_sigmoid_had_quant_i8g",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                             RAD_INT("group", vg), RAD_STR("dtype", g.dtype)),
+                                  RAD_WEIGHTS(w_valres));
+            if (!op_valres_hq || !rad_op_resolved(b, op_valres_hq)) op_valres_hq = 0;
+            else op_valres_hq = rw(b, op_valres_hq, {w.valres, w.h.x}, {w.vin.q8, w.vin.s8});
+        }
+        if (!op_valres_hq) {
+            op_valres = rw(b, RAD_OP(b, "lerp_sigmoid",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                         RAD_STR("dtype", g.dtype)),
+                              RAD_WEIGHTS(w_valres)),
+                           {w.valres, w.h.x}, {w.vin.x});
+            if (!op_valres) return RAD_E_INVAL;
+            if (w.vin.cq() && w.vin.cs()) RAD_ARCH_TRY(q_vin.declare(b, g, w.vin, g.n_embd));
+        }
         RAD_ARCH_TRY(v.declare(b, nm, g, nm.f("blk.%d.attn_v", l), kv_dim, g.n_embd,
                                RAD_SHARD_ROW, grp_layer(l), {src.v}, w.vin, w.v));
     } else {
         RAD_ARCH_TRY(v.declare(b, nm, g, nm.f("blk.%d.attn_v", l), kv_dim, g.n_embd,
                                RAD_SHARD_ROW, grp_layer(l), {src.v}, w.h, w.v));
     }
+    auto needs_bf16 = [](const LinearQ& ln) { return ln.reads_x && !ln.i8; };
+    sand_need_hx = (w_valres != 0) || needs_bf16(q) || needs_bf16(k) ||
+                   (!w_valres && needs_bf16(v)) || (src.gate && w.gate && needs_bf16(gate));
 
     auto head_norm = [&](int64_t heads, rad_weight wt) {
         return RAD_OP(b, "rmsnorm",
@@ -310,6 +363,19 @@ inline int RicursiveAttn::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                                  RAD_WEIGHTS(w_post_norm));
         if (!op_ar_post_norm || !rad_op_resolved(b, op_ar_post_norm)) op_ar_post_norm = 0;
         else op_ar_post_norm = rw(b, op_ar_post_norm, {w.h.x}, {w.h.x, w.post});
+        if (op_ar_post_norm && !g.wire_exact && (g.n_embd % kArWire6Chunk) == 0) {
+            op_ar_post_norm_w6 = RAD_OP(b, "ar_rmsnorm",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                   RAD_INT("n", g.n_embd), RAD_F64("eps", g.eps),
+                                                   RAD_INT("world_size", g.world),
+                                                   RAD_STR("dtype", g.dtype),
+                                                   RAD_F64("wadd", g.wadd), RAD_INT("wire", 6)),
+                                        RAD_WEIGHTS(w_post_norm));
+            if (!op_ar_post_norm_w6 || !rad_op_resolved(b, op_ar_post_norm_w6))
+                op_ar_post_norm_w6 = 0;
+            else
+                op_ar_post_norm_w6 = rw(b, op_ar_post_norm_w6, {w.h.x}, {w.h.x, w.post});
+        }
     }
     if (!src.defer_add) {
         op_add = rw(b, RAD_OP(b, "add",
@@ -332,12 +398,23 @@ inline void RicursiveAttn::step(RadCtx* c, const RadBatch* batch) const {
     const int32_t* used = kvb ? kvb->seqused : nullptr;
     const int64_t T = batch->n_tok;
 
-    nq_h.step(c, T);
+    const rad_op sand = (op_sand_w6 && !ar_wire_is_exact(g, T)) ? op_sand_w6 : op_sand_exact;
+    if (sand) {
+        RAD_ISSUE_N(c, sand, T, brows(w.h.x, T), brows(w.x, T), RAD_W(w_in_norm),
+                    brows(w.h.q8, T), brows(w.h.s8, T),
+                    sand_need_hx ? brows(w.h.x, T) : RAD_NONE, RAD_W(w_prev_post_norm));
+    } else {
+        nq_h.step(c, T);
+    }
     q.step(c, w.h, w.q, T);
     k.step(c, w.h, w.k, T);
     if (op_gate_mul || op_gate_hq) gate.step(c, w.h, w.gate, T);
 
-    if (op_valres) {
+    if (op_valres_hq) {
+        RAD_ISSUE_N(c, op_valres_hq, T, brows(w.valres, T), brows(w.h.x, T), RAD_W(w_valres),
+                    brows(w.vin.q8, T), brows(w.vin.s8, T), RAD_NONE);
+        v.step(c, w.vin, w.v, T);
+    } else if (op_valres) {
         RAD_ISSUE(c, op_valres, brows(w.valres, T), brows(w.h.x, T), RAD_W(w_valres),
                   brows(w.vin.x, T));
         q_vin.step(c, T);
@@ -377,14 +454,19 @@ inline void RicursiveAttn::step(RadCtx* c, const RadBatch* batch) const {
         q_attn.step(c, T);
     }
     o.step(c, w.attn, w.h.x, T);
-    if (op_ar_post_norm && ar_wire_is_exact(g, T)) {
-        RAD_ISSUE_N(c, op_ar_post_norm, T, brows(w.h.x, T), RAD_NONE,
-                    RAD_W(w_post_norm), brows(w.post, T));
-    } else {
-        if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
-        RAD_ISSUE(c, op_post_norm, brows(w.h.x, T), RAD_W(w_post_norm), brows(w.post, T));
+    if (!skip_ar_post) {
+        if (op_ar_post_norm && ar_wire_is_exact(g, T)) {
+            RAD_ISSUE_N(c, op_ar_post_norm, T, brows(w.h.x, T), RAD_NONE,
+                        RAD_W(w_post_norm), brows(w.post, T));
+        } else if (op_ar_post_norm_w6) {
+            RAD_ISSUE_N(c, op_ar_post_norm_w6, T, brows(w.h.x, T), RAD_NONE,
+                        RAD_W(w_post_norm), brows(w.post, T));
+        } else {
+            if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
+            RAD_ISSUE(c, op_post_norm, brows(w.h.x, T), RAD_W(w_post_norm), brows(w.post, T));
+        }
+        if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.post, T), brows(w.x, T));
     }
-    if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.post, T), brows(w.x, T));
 }
 
 /* ================================================================ FFN sub-block (PeriNorm) */
@@ -406,15 +488,21 @@ struct RicursiveMlp {
         double clamp_limit = 0.0;
         bool fold_prev_post = false;
         bool defer_add = false;
+        rad_weight prev_post_norm = 0; /* non-zero: fuse prev Attn AR + post_norm + add + pre_norm */
     };
 
     Geom g{};
     Wire w{};
-    rad_weight w_pre_norm = 0, w_post_norm = 0;
+    bool skip_ar_post = false;
+    bool sand_need_hx = false;
+    rad_weight w_pre_norm = 0, w_post_norm = 0, w_prev_post_norm = 0;
     NormQuant nq_h{};
     LinearQ gate_up{}, down{};
     GateQuant gq{};
-    rad_op op_ar = 0, op_post_norm = 0, op_ar_post_norm = 0, op_add = 0;
+    rad_op op_sand_exact = 0, op_sand_w6 = 0;
+    rad_op op_gu_gated = 0;
+    int64_t gated_rows = 0;
+    rad_op op_ar = 0, op_post_norm = 0, op_ar_post_norm = 0, op_ar_post_norm_w6 = 0, op_add = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 const Wire& wire, const Src& src);
@@ -433,14 +521,44 @@ inline int RicursiveMlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int
                          RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
     if (!w_pre_norm || !w_post_norm) return RAD_E_INVAL;
 
-    if (src.fold_prev_post && w.h.cq() && w.h.cs()) {
-        RAD_ARCH_TRY(nq_h.declare(b, g, w_pre_norm, w.post, w.h, g.n_embd, w.x, 0, kArNone));
-    } else {
-        RAD_ARCH_TRY(nq_h.declare(b, g, w_pre_norm, w.x, w.h, g.n_embd, 0, 0, kArNone));
+    w_prev_post_norm = src.prev_post_norm;
+    if (w_prev_post_norm && g.world == 2 && w.h.q8_fed && w.h.q8_rot && w.h.cg() > 0 &&
+        (g.n_embd % w.h.cg()) == 0 && (g.wire_exact || (g.n_embd % kArWire6Chunk) == 0) &&
+        !std::strcmp(g.dtype, "bf16") && rad_op_declared(b, "ar_rmsnorm_post_had_quant_i8g")) {
+        const rad_op ex = RAD_OP(b, "ar_rmsnorm_post_had_quant_i8g",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                            RAD_F64("eps", g.eps), RAD_INT("group", w.h.cg()),
+                                            RAD_INT("world_size", g.world),
+                                            RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd),
+                                            RAD_INT("wire", 0)),
+                                 RAD_WEIGHTS(w_pre_norm, w_prev_post_norm));
+        rad_op w6 = 0;
+        if (ex && rad_op_resolved(b, ex) && !g.wire_exact) {
+            w6 = RAD_OP(b, "ar_rmsnorm_post_had_quant_i8g",
+                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                   RAD_F64("eps", g.eps), RAD_INT("group", w.h.cg()),
+                                   RAD_INT("world_size", g.world),
+                                   RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd),
+                                   RAD_INT("wire", 6)),
+                        RAD_WEIGHTS(w_pre_norm, w_prev_post_norm));
+            if (!w6 || !rad_op_resolved(b, w6)) w6 = 0;
+        }
+        if (ex && rad_op_resolved(b, ex) && (g.wire_exact || w6)) {
+            op_sand_exact = rw(b, ex, {w.h.x, w.x}, {w.h.x, w.x, w.h.q8, w.h.s8});
+            if (w6) op_sand_w6 = rw(b, w6, {w.h.x, w.x}, {w.h.x, w.x, w.h.q8, w.h.s8});
+        }
+    }
+    if (!op_sand_exact) {
+        if (src.fold_prev_post && w.h.cq() && w.h.cs()) {
+            RAD_ARCH_TRY(nq_h.declare(b, g, w_pre_norm, w.post, w.h, g.n_embd, w.x, 0, kArNone));
+        } else {
+            RAD_ARCH_TRY(nq_h.declare(b, g, w_pre_norm, w.x, w.h, g.n_embd, 0, 0, kArNone));
+        }
     }
     RAD_ARCH_TRY(gate_up.declare(b, nm, g, nm.f("blk.%d.ffn_gate_up", l), 2 * g.n_ff, g.n_embd,
                                  RAD_SHARD_ROW, grp_layer(l), {src.gate, src.up}, w.h, w.gate_up,
                                  0, {g.n_ff, g.n_ff}));
+    sand_need_hx = gate_up.reads_x && !gate_up.i8;
 
     RAD_ARCH_TRY(down.probe(b, nm, g, nm.f("blk.%d.ffn_down", l), {src.down}));
     gq.fuse_clamped = true;
@@ -451,6 +569,15 @@ inline int RicursiveMlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int
     const bool need_x = g_gq.w_bf16 || (down.reads_x && !down_fed);
     RAD_ARCH_TRY(gq.declare(b, g_gq, w.gate_up, w.ffn, g.n_ff, "silu", 0, need_x, false,
                             src.clamp_limit, false));
+    if (gate_up.iqr && !gate_up.f32_scale && w.h.q8_fed && w.h.q8_rot &&
+        w.ffn.q8_fed && w.ffn.q8_rot && w.h.cg() == RAD_SCALE_GROUP &&
+        w.ffn.cg() == RAD_SCALE_GROUP) {
+        op_gu_gated = decl_gated_fold_iqr(
+            b, g.max_tok, gate_up.N, gate_up.K, gate_up.w, gate_up.ws, {w.h.q8, w.h.s8},
+            gq.want_x ? std::initializer_list<rad_buf>{w.ffn.q8, w.ffn.s8, w.ffn.x}
+                      : std::initializer_list<rad_buf>{w.ffn.q8, w.ffn.s8},
+            &gated_rows, src.clamp_limit);
+    }
     RAD_ARCH_TRY(down.declare(b, nm, g, nm.f("blk.%d.ffn_down", l), g.n_embd, g.n_ff,
                               RAD_SHARD_COL, grp_layer(l), {src.down}, w.ffn, w.h.x));
 
@@ -470,6 +597,19 @@ inline int RicursiveMlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int
                                  RAD_WEIGHTS(w_post_norm));
         if (!op_ar_post_norm || !rad_op_resolved(b, op_ar_post_norm)) op_ar_post_norm = 0;
         else op_ar_post_norm = rw(b, op_ar_post_norm, {w.h.x}, {w.h.x, w.post});
+        if (op_ar_post_norm && !g.wire_exact && (g.n_embd % kArWire6Chunk) == 0) {
+            op_ar_post_norm_w6 = RAD_OP(b, "ar_rmsnorm",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                   RAD_INT("n", g.n_embd), RAD_F64("eps", g.eps),
+                                                   RAD_INT("world_size", g.world),
+                                                   RAD_STR("dtype", g.dtype),
+                                                   RAD_F64("wadd", g.wadd), RAD_INT("wire", 6)),
+                                        RAD_WEIGHTS(w_post_norm));
+            if (!op_ar_post_norm_w6 || !rad_op_resolved(b, op_ar_post_norm_w6))
+                op_ar_post_norm_w6 = 0;
+            else
+                op_ar_post_norm_w6 = rw(b, op_ar_post_norm_w6, {w.h.x}, {w.h.x, w.post});
+        }
     }
     if (!src.defer_add) {
         op_add = rw(b, RAD_OP(b, "add",
@@ -483,18 +623,37 @@ inline int RicursiveMlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int
 
 inline void RicursiveMlp::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t T = batch->n_tok;
-    nq_h.step(c, T);
-    gate_up.step(c, w.h, w.gate_up, T);
-    gq.step(c, w.gate_up, T);
-    down.step(c, w.ffn, w.h.x, T);
-    if (op_ar_post_norm && ar_wire_is_exact(g, T)) {
-        RAD_ISSUE_N(c, op_ar_post_norm, T, brows(w.h.x, T), RAD_NONE,
-                    RAD_W(w_post_norm), brows(w.post, T));
+    const rad_op sand = (op_sand_w6 && !ar_wire_is_exact(g, T)) ? op_sand_w6 : op_sand_exact;
+    if (sand) {
+        RAD_ISSUE_N(c, sand, T, brows(w.h.x, T), brows(w.x, T), RAD_W(w_pre_norm),
+                    brows(w.h.q8, T), brows(w.h.s8, T),
+                    sand_need_hx ? brows(w.h.x, T) : RAD_NONE, RAD_W(w_prev_post_norm));
     } else {
-        if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
-        RAD_ISSUE(c, op_post_norm, brows(w.h.x, T), RAD_W(w_post_norm), brows(w.post, T));
+        nq_h.step(c, T);
     }
-    if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.post, T), brows(w.x, T));
+    if (op_gu_gated && T <= gated_rows) {
+        RAD_ISSUE_N(c, op_gu_gated, T, brows(w.h.q8, T), brows(w.h.s8, T),
+                    RAD_W(gate_up.w), RAD_W(gate_up.ws),
+                    brows(w.ffn.q8, T), brows(w.ffn.s8, T),
+                    gq.want_x ? brows(w.ffn.x, T) : RAD_NONE);
+    } else {
+        gate_up.step(c, w.h, w.gate_up, T);
+        gq.step(c, w.gate_up, T);
+    }
+    down.step(c, w.ffn, w.h.x, T);
+    if (!skip_ar_post) {
+        if (op_ar_post_norm && ar_wire_is_exact(g, T)) {
+            RAD_ISSUE_N(c, op_ar_post_norm, T, brows(w.h.x, T), RAD_NONE,
+                        RAD_W(w_post_norm), brows(w.post, T));
+        } else if (op_ar_post_norm_w6) {
+            RAD_ISSUE_N(c, op_ar_post_norm_w6, T, brows(w.h.x, T), RAD_NONE,
+                        RAD_W(w_post_norm), brows(w.post, T));
+        } else {
+            if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
+            RAD_ISSUE(c, op_post_norm, brows(w.h.x, T), RAD_W(w_post_norm), brows(w.post, T));
+        }
+        if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.post, T), brows(w.x, T));
+    }
 }
 
 /* ================================================================ model */
@@ -1051,6 +1210,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         as.window         = lay.sliding ? sliding : 0;
         as.fold_prev_post = prev_mlp_deferred;
         as.defer_add      = defer_attn_add;
+        as.prev_post_norm = (prev_mlp_deferred && l > 0) ? m.layers[(size_t)(l - 1)].mlp.w_post_norm : 0;
 
         int st = lay.attn.declare(b, nm, g, (int)l, grp, aw, as);
         if (st < 0) {
@@ -1058,6 +1218,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     (long long)l, st);
             return st;
         }
+        if (prev_mlp_deferred && l > 0 && lay.attn.op_sand_exact)
+            m.layers[(size_t)(l - 1)].mlp.skip_ar_post = true;
 
         RicursiveMlp::Src ms{};
         ms.pre_norm       = nm.ckpt("%s.pre_feedforward_layernorm.weight", pre);
@@ -1068,6 +1230,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ms.clamp_limit    = m.ffn_clamp;
         ms.fold_prev_post = defer_attn_add;
         ms.defer_add      = defer_mlp_add;
+        ms.prev_post_norm = defer_attn_add ? lay.attn.w_post_norm : 0;
 
         st = lay.mlp.declare(b, nm, g, (int)l, mw, ms);
         if (st < 0) {
@@ -1075,6 +1238,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     (long long)l, st);
             return st;
         }
+        if (defer_attn_add && lay.mlp.op_sand_exact)
+            lay.attn.skip_ar_post = true;
 
         prev_mlp_deferred = defer_mlp_add;
     }
@@ -1186,10 +1351,10 @@ static const RadChatFormat kRicursiveChatFormat = {
     .name_prefix        = "<tool_call>",
     .name_suffix        = "",
     .call_end           = "</tool_call>",
-    .args_form          = RAD_CHAT_ARGS_OBJECT,
-    .object_args_key    = "arguments",
     .triggers           = kRicursiveTriggers,
     .n_triggers         = 1,
+    .args_form          = RAD_CHAT_ARGS_OBJECT,
+    .object_args_key    = "arguments",
 };
 
 inline const RadChatFormat* ricursive_chat_format() { return &kRicursiveChatFormat; }

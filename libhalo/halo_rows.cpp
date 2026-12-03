@@ -1819,6 +1819,15 @@ static const RadParamSpec pGemmNtQGated[] = {
     { "group", RAD_P_INT, RAD_REQUIRED },
     { "dtype", RAD_P_STR, RAD_REQUIRED },
     { "act",   RAD_P_STR, RAD_REQUIRED },
+    P_F64O("limit"),
+};
+static const RadParamSpec pGemmNtQGatedMx[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "N",     RAD_P_INT, RAD_REQUIRED },
+    { "K",     RAD_P_INT, RAD_REQUIRED },
+    { "group", RAD_P_INT, RAD_REQUIRED },
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+    { "act",   RAD_P_STR, RAD_REQUIRED },
 };
 static const RadOperandSpec oGemmNtQGated[] = {
     { "a",        RAD_OPD_IN,     0 },
@@ -4039,7 +4048,7 @@ static const RadOpSchema kSchemas[] = {
            "columns) and optionally the bf16 product, and no [M, 2n] tensor is ever written. "
            "Byte-identical to the two ops it replaces, which is what makes it substitutable "
            "rather than a second numerical path."),
-    SCHEMA("gemm_nt_q_gated_mx", pGemmNtQGated, oGemmNtQGatedMx,
+    SCHEMA("gemm_nt_q_gated_mx", pGemmNtQGatedMx, oGemmNtQGatedMx,
            "gemm_nt_q_gated over an OCP-MXFP4 [2n, K] gate_up weight: gemm_nt_q at dtype mxfp4a8 "
            "(`b_ref` the per-row reference exponent) with gated_quant_fp8's pass folded into the "
            "epilogue, byte-identical to the two ops it replaces."),

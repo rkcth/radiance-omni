@@ -31,6 +31,7 @@ struct CastRuntimeConfig {
     bool    per_token_route        = false;
     int32_t post_tool_token        = -1;
     bool    report_route_to_sink   = false; /* publish prefill route to Request::sink for route-coupled TTC */
+    ReasoningSpan default_reasoning{};      /* auto-resolved <think>/<\/think> fallback for multi-token BPE models */
 
     void sanitize() {
         think_after = std::max<int64_t>(0, think_after);

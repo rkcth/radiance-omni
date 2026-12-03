@@ -434,7 +434,7 @@ static const RadOperandSpec oLoraExpand[] = { OPD("t"), OPD("slot"), OPD("lora_b
 /* `act` is required here (optional in the quantiser); `N` is the weight's rows, twice the output
  * width. */
 static const RadParamSpec pGemmQGated[]    = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("group"),
-                                               P_STR("dtype"), P_STR("act") };
+                                               P_STR("dtype"), P_STR("act"), P_F64O("limit") };
 static const RadOperandSpec oGemmQGated[]  = { OPD("a"), OPD("a_scale"), WGT("b"), WGT("b_scale"),
                                                OUT("q"), OUT("scale"), OUT_O("out_bf16") };
 

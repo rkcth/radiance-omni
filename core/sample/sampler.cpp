@@ -710,6 +710,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
     couple_build_.step = step;
     couple_build_.rows = 0;
     couple_build_.seqs.clear();
+    const std::vector<ForcedRow> forced_rows = std::move(think_exit_forced_);
+    think_exit_forced_.clear();
 
     /* DRY's host half for one row whose history `h[0, take)` is staged. Over the window the
      * kernel uses (the tail of the row, `dry_penalty_last_n` long when positive) it computes the
@@ -1069,6 +1071,26 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
 
             if (budget && think.inside() && think.body >= sp.thinking_budget)
                 force_close(p, row, sp.reasoning.close);
+            if (!forced_rows.empty()) {
+                for (const ForcedRow& fr : forced_rows) {
+                    if (fr.row == (int32_t)row && fr.tok >= 0 && fr.tok < cfg_.n_vocab) {
+                        force_close(p, row, fr.tok);
+                        /* Bypass draft coupling on a forced close row so speculative block-verify
+                         * never overrides or drops the deterministic close token. */
+                        if (couple_) {
+                            couple_stage_[row] = RadMtpCoupleState{};
+                            if (blk_row0 >= 0 && row >= blk_row0) {
+                                const int new_len = (int)(row - blk_row0);
+                                for (int64_t j = blk_row0; j < row; ++j)
+                                    couple_stage_[j].blk = new_len;
+                                blk_row0 = -1;
+                                blk_len = 0;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
             if (!sp.suppress_tokens.empty()) suppress(p, row, sp.suppress_tokens);
 
             if (want_lp) {

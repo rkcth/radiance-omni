@@ -28,6 +28,7 @@
 #include "r4d_q8.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 /* The i8a8 narrow tile's grid and split rules and its finisher counters (r4d_gemm_i8a8.hip): a
@@ -93,14 +94,20 @@ struct GatedOut {
     uint16_t* Yb;           /* [M][y_ld] the unrotated bf16 product, or null */
     unsigned int* cnt;      /* an arrival counter per 128-column group */
     uint32_t n, q_ld, s_ld, y_ld;
+    float limit = 0.0f;     /* > 0 => asymmetrically clamped SwiGLU (min(g, limit) * clamp(u, -limit, limit)) */
 };
 
 /* Token m's gated value at column `col` from the gate and up rows' f32 sums (row scale applied). */
 __device__ __forceinline__ void gated_put(const GatedOut& go, uint32_t m, uint32_t col, float vg,
                                           float vu) {
-    const float gv = bf16_to_f32(f32_to_bf16(vg));
+    float gv = bf16_to_f32(f32_to_bf16(vg));
+    float uv = bf16_to_f32(f32_to_bf16(vu));
+    if (go.limit > 0.0f) {
+        gv = fminf(gv, go.limit);
+        uv = fminf(fmaxf(uv, -go.limit), go.limit);
+    }
     const float a = gv / (1.0f + expf(-gv));
-    const uint16_t h = f32_to_bf16(a * bf16_to_f32(f32_to_bf16(vu)));
+    const uint16_t h = f32_to_bf16(a * uv);
     go.H[(size_t)m * go.n + col] = h;
     if (go.Yb) go.Yb[(size_t)m * go.y_ld + col] = h;
 }
@@ -1224,6 +1231,8 @@ int gated_operands(const RadArgs* a, Operands* g, GatedOut* go) {
         return R4D_NO(RAD_E_ALIGN);
     const Form f = form(g->word);
     if (is_trellis(f.kind) && g->N % ((long long)1 << f.lrun)) return R4D_NO(RAD_E_SHAPE);
+    const double lim = r4d_getf(a, "limit", 0.0);
+    if (!std::isfinite(lim) || lim < 0.0) return R4D_NO(RAD_E_INVAL);
     go->Q = (int8_t*)q->data;
     go->S = (float*)sc->data;
     go->Yb = yb ? (uint16_t*)yb->data : nullptr;
@@ -1231,6 +1240,7 @@ int gated_operands(const RadArgs* a, Operands* g, GatedOut* go) {
     go->q_ld = (uint32_t)q_ld;
     go->s_ld = (uint32_t)s_ld;
     go->y_ld = (uint32_t)y_ld;
+    go->limit = (float)lim;
     return RAD_OK;
 }
 

@@ -1211,7 +1211,7 @@ int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
         out->dev = nullptr;
         return 0;
     }
-    const int bit = b->draft_pass + 8;
+    const int bit = (b->draft_pass + 8) * 2 + (b->n_tok > 1 ? 1 : 0);
     if (rank_ == 0 && bit >= 0 && bit < 64 && !(tape_told_ & (1ull << bit))) {
         tape_told_ |= 1ull << bit;
         RAD_INFO("recorded pass: draft pass %d at %lld token(s) -- %d records, %d of the %d "

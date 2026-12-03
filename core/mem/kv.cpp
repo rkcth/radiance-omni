@@ -1842,25 +1842,77 @@ int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t 
                 return RAD_E_STATE;
             }
             const int64_t lb = p.layer_bytes_per_block();
-            for (int64_t j = 0; j < p.window_blocks; ++j) {
-                const int32_t b = (*win)[row0 + (size_t)j];
-                if (b < 0) continue;
-                if (b >= p.n_blocks) {
-                    RAD_ERR("checkpoint %s slot %d: window group %d names block %d of %lld", dir,
-                            (int)ck_slot, (int)g, (int)b, (long long)p.n_blocks);
-                    return RAD_E_STATE;
-                }
-                char* dev = (char*)p.base + (int64_t)b * lb;
-                char* host = ck + off + j * p.bytes_per_block;
-                const int cs = save ? rad_memcpy_2d_async(host, lb, dev, p.layer_stride(), lb,
-                                                          p.n_layers, s)
-                                    : rad_memcpy_2d_async(dev, p.layer_stride(), host, lb, lb,
-                                                          p.n_layers, s);
-                if (cs < 0) {
-                    RAD_ERR("checkpoint %s slot %d: the device refused window page %lld of "
-                            "group %d: %s", dir, (int)ck_slot, (long long)j, (int)g,
-                            rad_strerror(cs));
+            const int64_t lstride = p.layer_stride();
+            const bool use_list = std::strcmp(device_backend_name(), "aql") == 0;
+            if (use_list) {
+                /* On AQL, batch all window-page layer copies onto the card's DMA queue in chunks
+                 * capped well below the 1 MiB SDMA ring, eliminating per-page compute blits and
+                 * system-scope L2 barriers. */
+                constexpr size_t kMaxBatchSegs = 4096;
+                std::vector<RadCopySeg> segs;
+                segs.reserve(std::min<size_t>((size_t)(p.window_blocks * p.n_layers), kMaxBatchSegs));
+                auto flush = [&]() -> int {
+                    if (segs.empty()) return RAD_OK;
+                    const int cs = rad_memcpy_list_async(segs.data(), (int)segs.size(), 0, s);
+                    segs.clear();
                     return cs;
+                };
+                for (int64_t j = 0; j < p.window_blocks; ++j) {
+                    const int32_t b = (*win)[row0 + (size_t)j];
+                    if (b < 0) continue;
+                    if (b >= p.n_blocks) {
+                        RAD_ERR("checkpoint %s slot %d: window group %d names block %d of %lld",
+                                dir, (int)ck_slot, (int)g, (int)b, (long long)p.n_blocks);
+                        return RAD_E_STATE;
+                    }
+                    char* dev  = (char*)p.base + (int64_t)b * lb;
+                    char* host = ck + off + j * p.bytes_per_block;
+                    for (int64_t l = 0; l < p.n_layers; ++l) {
+                        RadCopySeg seg{};
+                        seg.src   = save ? (const void*)(dev + l * lstride)
+                                         : (const void*)(host + l * lb);
+                        seg.dst   = save ? (void*)(host + l * lb)
+                                         : (void*)(dev + l * lstride);
+                        seg.bytes = lb;
+                        segs.push_back(seg);
+                        if (segs.size() >= kMaxBatchSegs) {
+                            const int cs = flush();
+                            if (cs < 0) {
+                                RAD_ERR("checkpoint %s slot %d: the device refused batched window "
+                                        "copy of group %d: %s", dir, (int)ck_slot, (int)g,
+                                        rad_strerror(cs));
+                                return cs;
+                            }
+                        }
+                    }
+                }
+                const int cs = flush();
+                if (cs < 0) {
+                    RAD_ERR("checkpoint %s slot %d: the device refused batched window copy of "
+                            "group %d: %s", dir, (int)ck_slot, (int)g, rad_strerror(cs));
+                    return cs;
+                }
+            } else {
+                for (int64_t j = 0; j < p.window_blocks; ++j) {
+                    const int32_t b = (*win)[row0 + (size_t)j];
+                    if (b < 0) continue;
+                    if (b >= p.n_blocks) {
+                        RAD_ERR("checkpoint %s slot %d: window group %d names block %d of %lld",
+                                dir, (int)ck_slot, (int)g, (int)b, (long long)p.n_blocks);
+                        return RAD_E_STATE;
+                    }
+                    char* dev = (char*)p.base + (int64_t)b * lb;
+                    char* host = ck + off + j * p.bytes_per_block;
+                    const int cs = save ? rad_memcpy_2d_async(host, lb, dev, lstride, lb,
+                                                              p.n_layers, s)
+                                        : rad_memcpy_2d_async(dev, lstride, host, lb, lb,
+                                                              p.n_layers, s);
+                    if (cs < 0) {
+                        RAD_ERR("checkpoint %s slot %d: the device refused window page %lld of "
+                                "group %d: %s", dir, (int)ck_slot, (long long)j, (int)g,
+                                rad_strerror(cs));
+                        return cs;
+                    }
                 }
             }
             off += p.window_blocks * p.bytes_per_block;

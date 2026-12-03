@@ -5,6 +5,7 @@
 
 #include "format/hats.h"
 #include "text/gguf.h"
+#include "text/tokenizer.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -714,8 +715,65 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                     if (was_set) *was_set = true;
                     return RAD_OK;
                 };
+                auto read_tok_seq = [&](const char* k1, const char* k2,
+                                        int32_t* tok_dst, int32_t* seq_dst, int32_t* len_dst) -> int {
+                    auto f = te.find(k1);
+                    if (f == te.end() && k2) f = te.find(k2);
+                    if (f == te.end() || f->is_null()) return RAD_OK;
+                    if (!f->is_array() || f->empty() || f->size() > (size_t) kCastThinkMaxSeq) {
+                        *why = "control vector " + path + ": " + pfx + "." + std::string(k1) +
+                               " must be a non-empty array of 1.." +
+                               std::to_string(kCastThinkMaxSeq) + " non-negative integers";
+                        return RAD_E_INVAL;
+                    }
+                    int32_t n = 0;
+                    for (const auto& item : *f) {
+                        if (!item.is_number_integer()) {
+                            *why = "control vector " + path + ": " + pfx + "." + std::string(k1) +
+                                   " entries must be integers";
+                            return RAD_E_INVAL;
+                        }
+                        const int64_t val = item.get<int64_t>();
+                        if (val < 0 || val > 10000000) {
+                            *why = "control vector " + path + ": " + pfx + "." + std::string(k1) +
+                                   " entry out of range";
+                            return RAD_E_INVAL;
+                        }
+                        seq_dst[n++] = (int32_t) val;
+                    }
+                    for (int32_t i = n; i < kCastThinkMaxSeq; ++i) seq_dst[i] = 0;
+                    *len_dst = n;
+                    *tok_dst = (n == 1) ? seq_dst[0] : -1;
+                    return RAD_OK;
+                };
+                int32_t open_tok_prev = cfg->think_open_token;
+                int32_t close_tok_prev = cfg->think_close_token;
+                RAD_TRY(read_int("think_open_token", "think_open_token_id",
+                                 &cfg->think_open_token, -1, 10000000));
+                if (cfg->think_open_token != open_tok_prev) {
+                    if (cfg->think_open_token >= 0) {
+                        cfg->think_open_seq[0] = cfg->think_open_token;
+                        cfg->think_open_len = 1;
+                    } else {
+                        cfg->think_open_len = 0;
+                    }
+                }
                 RAD_TRY(read_int("think_close_token", "think_close_token_id",
                                  &cfg->think_close_token, -1, 10000000));
+                if (cfg->think_close_token != close_tok_prev) {
+                    if (cfg->think_close_token >= 0) {
+                        cfg->think_close_seq[0] = cfg->think_close_token;
+                        cfg->think_close_len = 1;
+                    } else {
+                        cfg->think_close_len = 0;
+                    }
+                }
+                RAD_TRY(read_tok_seq("think_open_tokens", "think_open_seq",
+                                     &cfg->think_open_token, cfg->think_open_seq,
+                                     &cfg->think_open_len));
+                RAD_TRY(read_tok_seq("think_close_tokens", "think_close_seq",
+                                     &cfg->think_close_token, cfg->think_close_seq,
+                                     &cfg->think_close_len));
                 RAD_TRY(read_int("min_think_tokens", nullptr, &cfg->min_think_tokens, 0, 1048576));
                 RAD_TRY(read_int("pid_gate_index", nullptr, &cfg->pid_gate_index, -1,
                                  kCastMaxTokenGates - 1));
@@ -3712,6 +3770,81 @@ void CvecSlots::close() {
     std::lock_guard<std::mutex> lk(s_->mu);
     s_->closed = true;
     s_->cv.notify_all();
+}
+
+bool cast_resolve_think_sequences(const std::shared_ptr<const Vocab>& vocab,
+                                  const std::string& open_tag, const std::string& close_tag,
+                                  ReasoningSpan* out_span) {
+    if (!out_span) return false;
+    *out_span = ReasoningSpan{};
+    if (!vocab || !vocab->ready()) return false;
+
+    auto trim_ws = [](const std::string& s) -> std::string {
+        size_t a = 0, b = s.size();
+        while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n'))
+            --b;
+        return s.substr(a, b - a);
+    };
+
+    Tokenizer tok;
+    const bool tok_ok = (tok.init(vocab) == RAD_OK);
+
+    auto resolve_one = [&](const std::string& raw_tag, std::vector<int32_t>* seq_out) -> bool {
+        seq_out->clear();
+        const std::string tag = trim_ws(raw_tag);
+        if (tag.empty()) return false;
+        /* Fast path: exact single-token special ID in vocab (e.g. Qwen3.8 </think>, Gemma 4 <channel|>). */
+        const int32_t single = vocab->find(tag);
+        if (single >= 0) {
+            seq_out->push_back(single);
+            return true;
+        }
+        if (!tok_ok) return false;
+
+        /* Multi-token BPE / SPM auto-tokenization: compare "\n<tag>\n" (mid-text boundary without
+         * BOS metaspace prefix) against raw "<tag>". */
+        std::vector<int32_t> nl_ids, wrapped_ids, raw_ids;
+        if (tok.encode("\n", nl_ids, false, true) == RAD_OK && !nl_ids.empty() &&
+            tok.encode("\n" + tag + "\n", wrapped_ids, false, true) == RAD_OK &&
+            wrapped_ids.size() > 2 * nl_ids.size()) {
+            bool prefix_nl = true, suffix_nl = true;
+            for (size_t i = 0; i < nl_ids.size(); ++i) {
+                if (wrapped_ids[i] != nl_ids[i]) prefix_nl = false;
+                if (wrapped_ids[wrapped_ids.size() - nl_ids.size() + i] != nl_ids[i])
+                    suffix_nl = false;
+            }
+            if (prefix_nl && suffix_nl) {
+                std::vector<int32_t> inner(wrapped_ids.begin() + (ptrdiff_t) nl_ids.size(),
+                                           wrapped_ids.end() - (ptrdiff_t) nl_ids.size());
+                if (!inner.empty() && inner.size() <= (size_t) kReasoningMaxSeq &&
+                    tok.decode(inner, true) == tag) {
+                    *seq_out = std::move(inner);
+                    return true;
+                }
+            }
+        }
+        if (tok.encode(tag, raw_ids, false, true) == RAD_OK &&
+            !raw_ids.empty() && raw_ids.size() <= (size_t) kReasoningMaxSeq) {
+            *seq_out = std::move(raw_ids);
+            return true;
+        }
+        return false;
+    };
+
+    const std::string ctag = close_tag.empty() ? std::string("</think>") : close_tag;
+    const std::string otag = open_tag.empty() ? std::string("<think>") : open_tag;
+
+    std::vector<int32_t> cseq, oseq;
+    if (!resolve_one(ctag, &cseq)) return false;
+    out_span->close = (cseq.size() == 1) ? cseq[0] : -1;
+    out_span->set_close_seq(cseq.data(), (int) cseq.size());
+
+    if (resolve_one(otag, &oseq)) {
+        out_span->open = (oseq.size() == 1) ? oseq[0] : -1;
+        out_span->set_open_seq(oseq.data(), (int) oseq.size());
+    }
+    return out_span->has_close_seq();
 }
 
 }  /* namespace rad */

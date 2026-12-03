@@ -2035,12 +2035,24 @@ TEST(usage_reports_the_reasoning_tokens_inside_completion_tokens) {
     }
     {
         Fixture f;
-        f.tmpl.think_close = "</t>";       /* four tokens: not a countable block */
+        f.tmpl.think_open = "<t>";
+        f.tmpl.think_close = "</t>";       /* four tokens: not a single-token countable block */
         f.tmpl.think_starts_open = true;
         HttpResponse r = f.post("/v1/chat/completions",
                                 R"({"messages":[{"role":"user","content":"hi"}]})");
         CHECK_EQ(r.status, 200);
         CHECK(!json::parse(r.body)["usage"].contains("completion_tokens_details"));
+        /* Multi-token BPE sequences are still carried on sp.reasoning for CAST / Stage-2 think_exit. */
+        f.sched.join_all();
+        std::lock_guard<std::mutex> lk(f.sched.mu);
+        CHECK(!f.sched.last_sp.reasoning.known());
+        CHECK(f.sched.last_sp.reasoning.has_close_seq());
+        CHECK(f.sched.last_sp.reasoning.starts_open);
+        CHECK_EQ(f.sched.last_sp.reasoning.effective_close_len(), 4);
+        CHECK_EQ(f.sched.last_sp.reasoning.effective_close_tok(0), (int32_t)'<');
+        CHECK_EQ(f.sched.last_sp.reasoning.effective_close_tok(1), (int32_t)'/');
+        CHECK_EQ(f.sched.last_sp.reasoning.effective_close_tok(2), (int32_t)'t');
+        CHECK_EQ(f.sched.last_sp.reasoning.effective_close_tok(3), (int32_t)'>');
     }
 }
 

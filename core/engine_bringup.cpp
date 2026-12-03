@@ -34,6 +34,7 @@
 #include "runtime/xprefetch.h"
 #include "sample/gbnf.h"
 #include "sched/scheduler.h"
+#include "text/chatfmt.h"
 #include "text/token_view.h"
 #include "text/tokenizer.h"
 
@@ -1860,13 +1861,71 @@ int Engine::declare() {
             cfg.post_tool_token = cvec_.cast_post_tool_token;
             cfg.report_route_to_sink =
                 !cfg_.ttc.route_n.empty() || cvec_.has_cast_ttc_route_n();
+            /* Auto-resolve `<think>` / `</think>` token sequences (single-token special IDs or
+             * multi-token BPE sequences like Ripple-65B's `</` + `think` + `>`) for CAST phase
+             * tracking and Stage-2 think_exit. */
+            think_exit_default_tok_ = cvec_.cast_think_exit.think_close_token;
+            think_exit_default_span_ = ReasoningSpan{};
+            {
+                std::string open_tag = "<think>";
+                std::string close_tag = "</think>";
+                const RadChatFormat* dfmt = rad_tools_chat_format(plugins_, meta_);
+                if (dfmt) {
+                    if (dfmt->reasoning_open && *dfmt->reasoning_open)
+                        open_tag = dfmt->reasoning_open;
+                    if (dfmt->reasoning_close && *dfmt->reasoning_close)
+                        close_tag = dfmt->reasoning_close;
+                } else if (vocab_ && !vocab_->chat_template().empty()) {
+                    ChatFormat tf{};
+                    std::string tr, tw;
+                    const std::string bos = vocab_->bos() >= 0 ? vocab_->text(vocab_->bos()) : "";
+                    const std::string eos = vocab_->eos() >= 0 ? vocab_->text(vocab_->eos()) : "";
+                    if (chat_format_from_template(vocab_->chat_template(), bos, eos, &tf, &tr, &tw) == RAD_OK) {
+                        if (!tf.reasoning_open.empty()) open_tag = tf.reasoning_open;
+                        if (!tf.reasoning_close.empty()) close_tag = tf.reasoning_close;
+                    }
+                }
+                if (vocab_) {
+                    cast_resolve_think_sequences(vocab_, open_tag, close_tag, &think_exit_default_span_);
+                }
+                if (cvec_.cast_think_exit.think_close_len > 0) {
+                    think_exit_default_span_.close =
+                        (cvec_.cast_think_exit.think_close_len == 1)
+                            ? cvec_.cast_think_exit.think_close_seq[0] : -1;
+                    think_exit_default_span_.set_close_seq(cvec_.cast_think_exit.think_close_seq,
+                                                           cvec_.cast_think_exit.think_close_len);
+                } else if (cvec_.cast_think_exit.think_close_token >= 0) {
+                    think_exit_default_span_.close = cvec_.cast_think_exit.think_close_token;
+                    think_exit_default_span_.set_close_seq(&cvec_.cast_think_exit.think_close_token, 1);
+                }
+                if (cvec_.cast_think_exit.think_open_len > 0) {
+                    think_exit_default_span_.open =
+                        (cvec_.cast_think_exit.think_open_len == 1)
+                            ? cvec_.cast_think_exit.think_open_seq[0] : -1;
+                    think_exit_default_span_.set_open_seq(cvec_.cast_think_exit.think_open_seq,
+                                                          cvec_.cast_think_exit.think_open_len);
+                } else if (cvec_.cast_think_exit.think_open_token >= 0) {
+                    think_exit_default_span_.open = cvec_.cast_think_exit.think_open_token;
+                    think_exit_default_span_.set_open_seq(&cvec_.cast_think_exit.think_open_token, 1);
+                }
+                if (think_exit_default_tok_ < 0 && think_exit_default_span_.effective_close_len() == 1)
+                    think_exit_default_tok_ = think_exit_default_span_.effective_close_tok(0);
+                if (think_exit_default_span_.has_close_seq()) {
+                    cfg.default_reasoning = think_exit_default_span_;
+                    if (cvec_.has_think_exit() && think_exit_default_span_.effective_close_len() > 1) {
+                        std::string seqs;
+                        for (int i = 0; i < think_exit_default_span_.effective_close_len(); ++i) {
+                            if (i > 0) seqs += ",";
+                            seqs += std::to_string(think_exit_default_span_.effective_close_tok(i));
+                        }
+                        RAD_INFO("control vectors: think_exit auto-resolved multi-token BPE close "
+                                 "sequence [%s] (%d tokens)",
+                                 seqs.c_str(), think_exit_default_span_.effective_close_len());
+                    }
+                }
+            }
             cfg.sanitize();
             cast_cfg_ = cfg;
-            if (cvec_.has_think_exit()) {
-                think_exit_default_tok_ = cvec_.cast_think_exit.think_close_token;
-                if (think_exit_default_tok_ < 0 && vocab_)
-                    think_exit_default_tok_ = vocab_->find("</think>");
-            }
         }
         /* With slots each request carries its slot's salt (Request::cvec_salt). Compute the
          * single-vector salt before appending any conditional projection tail arena. */

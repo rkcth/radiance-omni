@@ -220,14 +220,20 @@ static int d_projection_on_rows_cond(const DeriveInput& in, int32_t* out, int64_
 }
 
 /* ------------------------------------------------------- cast_on_rows */
-static bool prompt_closed_think(const Request* r) {
-    if (!r || !r->sp.reasoning.known() || r->sp.reasoning.starts_open) return false;
-    const int32_t close_tok = r->sp.reasoning.close;
-    const size_t n = r->prompt.size();
-    const size_t start = n > 6 ? n - 6 : 0;
-    for (size_t i = start; i < n; ++i)
-        if (r->prompt[i] == close_tok) return true;
-    return false;
+static ReasoningSpan effective_cast_reasoning(const Request* r, const CastRuntimeConfig& cfg) {
+    if (!r) return ReasoningSpan{};
+    ReasoningSpan s = r->sp.reasoning;
+    if (!s.has_close_seq() && cfg.default_reasoning.has_close_seq()) {
+        s.close = cfg.default_reasoning.close;
+        s.open  = cfg.default_reasoning.open;
+        s.close_len = cfg.default_reasoning.close_len;
+        s.open_len  = cfg.default_reasoning.open_len;
+        for (int i = 0; i < kReasoningMaxSeq; ++i) {
+            s.close_seq[i] = cfg.default_reasoning.close_seq[i];
+            s.open_seq[i]  = cfg.default_reasoning.open_seq[i];
+        }
+    }
+    return s;
 }
 
 /* [n_tok] -- per-token CAST routing/phase code: 0 for non-CAST or unsteered early prefill tokens;
@@ -270,12 +276,15 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
         int64_t think_body = 0;
         bool in_think = false;
         bool just_closed_think = false;
-        if (r->sp.reasoning.known() && !prompt_closed_think(r)) {
+        ReasoningSpan rspan = effective_cast_reasoning(r, cfg);
+        if (rspan.has_close_seq() && !reasoning_prompt_closed_think(r->prompt, rspan)) {
+            if (!rspan.starts_open && reasoning_prompt_starts_open(r->prompt, rspan))
+                rspan.starts_open = true;
             ReasoningCount rc;
-            rc.start(r->sp.reasoning);
+            rc.start(rspan);
             for (size_t oi = 0; oi < r->output.size(); ++oi) {
                 const auto prev_st = rc.st;
-                rc.push(r->sp.reasoning, r->output[oi]);
+                rc.push(rspan, r->output[oi]);
                 if (rc.st == ReasoningCount::Done) {
                     if (prev_st != ReasoningCount::Done && oi + 1 == r->output.size())
                         just_closed_think = true;
@@ -285,7 +294,7 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
             if (rc.st == ReasoningCount::Think) {
                 in_think = true;
                 think_body = rc.body;
-            } else if (rc.st == ReasoningCount::Lead && r->output.empty() && r->sp.reasoning.starts_open) {
+            } else if (rc.st == ReasoningCount::Lead && r->output.empty() && rspan.starts_open) {
                 in_think = true;
                 think_body = 0;
             }

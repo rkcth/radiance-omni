@@ -12,10 +12,10 @@ void r4d_ar_oneshot_2rank_wht6(long peer_scratch, long my_scratch, long peer_fla
                                long seq_ctrs, long loc_pack, long slot_stride_bytes,
                                long scale_off_bytes, long inp, long out, long n_elem, long dtype,
                                long stream, long nblocks, long nthreads, long drain, long acq,
-                               long stage) {
+                               long stage, long chain) {
   r4d_ar_wht6_launch(peer_scratch, my_scratch, peer_flags, my_flags, seq_ctrs, loc_pack,
                      slot_stride_bytes, scale_off_bytes, inp, out, n_elem, dtype, stream, nblocks,
-                     nthreads, drain, acq, stage);
+                     nthreads, drain, acq, stage, chain);
 }
 
 // Block cap of both all-reduce kernels (the flag array is sized from it).

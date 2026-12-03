@@ -614,41 +614,213 @@ enum class ReqState { Waiting, Running, Preempted, Finished, Failed, Cancelled }
  * The block starts the reply: open from the first token when the generation prompt opened it
  * (`starts_open`), or opened by `open` as the first token; the first `close` ends it. A reply that
  * starts any other way has no block. */
+/* Maximum token length for a multi-token BPE `<think>` or `</think>` marker sequence
+ * (e.g. `</` + `think` + `>` on models without a single special token ID). */
+static constexpr int kReasoningMaxSeq = 8;
+
+/* Reasoning block delimiters as token ids. The block is either open at the start of the reply
+ * (`starts_open`), or opened by `open` (or `open_seq`) as the first token(s); the first `close`
+ * (or `close_seq`) ends it. A reply that starts any other way has no block. */
 struct ReasoningSpan {
     int32_t open = -1;            /* the token a reply opens its own block with; -1 for none */
-    int32_t close = -1;           /* the token that ends the block; -1: no countable block */
+    int32_t close = -1;           /* the single token that ends the block; -1: no single-token block */
     bool    starts_open = false;  /* the generation prompt left the reply inside the block */
     /* A message header the reply writes before `open` (Inkling 2's <|message_model|>): passed
      * over, not counted, while the reply has not yet opened its block; -1 for none. */
     int32_t frame = -1;
+    /* Optional multi-token BPE sequences (length 1..kReasoningMaxSeq). When a single special
+     * token exists, `close >= 0` (and `close_len <= 1`); when a BPE tokenizer splits `</think>`
+     * across multiple tokens, `close` stays -1 (preserving single-token `known()` contracts)
+     * while `close_len > 1` carries `close_seq[0..close_len-1]`. */
+    int32_t open_seq[kReasoningMaxSeq]  = {};
+    int32_t close_seq[kReasoningMaxSeq] = {};
+    uint8_t open_len  = 0;
+    uint8_t close_len = 0;
+
     bool known() const { return close >= 0; }
+    bool has_close_seq() const { return close >= 0 || close_len > 0; }
+    int  effective_close_len() const {
+        if (close_len > 0) return (int)close_len <= kReasoningMaxSeq ? (int)close_len : kReasoningMaxSeq;
+        return close >= 0 ? 1 : 0;
+    }
+    int32_t effective_close_tok(int idx) const {
+        const int len = effective_close_len();
+        if (idx < 0 || idx >= len) return -1;
+        return (close_len > 0) ? close_seq[idx] : close;
+    }
+    int  effective_open_len() const {
+        if (open_len > 0) return (int)open_len <= kReasoningMaxSeq ? (int)open_len : kReasoningMaxSeq;
+        return open >= 0 ? 1 : 0;
+    }
+    int32_t effective_open_tok(int idx) const {
+        const int len = effective_open_len();
+        if (idx < 0 || idx >= len) return -1;
+        return (open_len > 0) ? open_seq[idx] : open;
+    }
+    void set_close_seq(const int32_t* seq, int len) {
+        close_len = 0;
+        for (int i = 0; i < kReasoningMaxSeq; ++i) close_seq[i] = 0;
+        if (!seq || len <= 0) return;
+        const int n = len <= kReasoningMaxSeq ? len : kReasoningMaxSeq;
+        for (int i = 0; i < n; ++i) {
+            if (seq[i] < 0) return;
+            close_seq[i] = seq[i];
+        }
+        close_len = (uint8_t)n;
+        if (n == 1 && close < 0) close = seq[0];
+    }
+    void set_open_seq(const int32_t* seq, int len) {
+        open_len = 0;
+        for (int i = 0; i < kReasoningMaxSeq; ++i) open_seq[i] = 0;
+        if (!seq || len <= 0) return;
+        const int n = len <= kReasoningMaxSeq ? len : kReasoningMaxSeq;
+        for (int i = 0; i < n; ++i) {
+            if (seq[i] < 0) return;
+            open_seq[i] = seq[i];
+        }
+        open_len = (uint8_t)n;
+        if (n == 1 && open < 0) open = seq[0];
+    }
 };
 
 /* A reply's position relative to its ReasoningSpan, advanced one emitted token at a time. Shared
- * by the server's count and the sampler's budget so both agree where the block ends. */
+ * by the server's count, the sampler's budget, CAST phase tracking, and Stage-2 think_exit.
+ * Supports both single-token (`close >= 0`) and multi-token BPE (`close_len > 1`) markers with
+ * exact KMP-style rolling prefix matching so partial false prefixes (e.g. `</foo`) reset cleanly
+ * and overlapping prefixes (e.g. `</</think>`) never miss a match. */
 struct ReasoningCount {
     enum State : uint8_t { Lead, Think, Done };
     State   st = Lead;
     int64_t tokens = 0;           /* reasoning tokens: the markers the reply wrote, and the body */
     int64_t body = 0;             /* the tokens between the markers, which a budget limits */
+    uint8_t open_matched = 0;     /* partial prefix match progress for multi-token open_seq */
+    uint8_t close_matched = 0;    /* partial prefix match progress for multi-token close_seq */
 
     void start(const ReasoningSpan& s) {
-        st = !s.known() ? Done : s.starts_open ? Think : Lead;
+        st = !s.has_close_seq() ? Done : s.starts_open ? Think : Lead;
         tokens = body = 0;
+        open_matched = close_matched = 0;
     }
     void push(const ReasoningSpan& s, int32_t tok) {
         if (st == Lead) {
-            if (s.open >= 0 && tok == s.open) { st = Think; ++tokens; }
-            else if (s.frame >= 0 && tok == s.frame) {}   /* the header before the opener */
-            else st = Done;
+            const int olen = s.effective_open_len();
+            if (open_matched == 0 && s.frame >= 0 && tok == s.frame) {
+                /* the header before the opener */
+            } else if (olen > 0 && tok == s.effective_open_tok((int)open_matched)) {
+                ++open_matched;
+                ++tokens;
+                if ((int)open_matched >= olen) {
+                    st = Think;
+                    open_matched = 0;
+                }
+            } else {
+                open_matched = 0;
+                st = Done;
+            }
         } else if (st == Think) {
             ++tokens;
-            if (tok == s.close) st = Done;
-            else ++body;
+            const int clen = s.effective_close_len();
+            if (clen <= 1) {
+                if (clen == 1 && tok == s.effective_close_tok(0)) st = Done;
+                else ++body;
+            } else {
+                /* Exact longest prefix of close_seq matching suffix of (close_seq[0..prev-1] + tok). */
+                const int prev = (int)close_matched;
+                int next = 0;
+                if (prev < clen && tok == s.effective_close_tok(prev)) {
+                    next = prev + 1;
+                } else {
+                    /* Compute longest suffix of [close_seq[0..prev-1], tok] matching prefix of close_seq. */
+                    int32_t win[kReasoningMaxSeq + 1];
+                    for (int i = 0; i < prev; ++i) win[i] = s.effective_close_tok(i);
+                    win[prev] = tok;
+                    const int wlen = prev + 1;
+                    for (int cand = (wlen < clen ? wlen : clen); cand >= 1; --cand) {
+                        bool ok = true;
+                        for (int j = 0; j < cand; ++j) {
+                            if (win[wlen - cand + j] != s.effective_close_tok(j)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) { next = cand; break; }
+                    }
+                }
+                body += (int64_t)(prev + 1 - next);
+                if (next >= clen) {
+                    st = Done;
+                    close_matched = 0;
+                } else {
+                    close_matched = (uint8_t)next;
+                }
+            }
         }
     }
     bool inside() const { return st == Think; }
 };
+
+/* Helper: locate the last start index >= `scan_start` of contiguous `needle[0..nlen-1]` in `hay`,
+ * or -1 if absent. */
+inline int64_t reasoning_find_last_seq(const std::vector<int32_t>& hay, size_t scan_start,
+                                       const int32_t* needle, int nlen) {
+    if (nlen <= 0 || hay.size() < (size_t)nlen) return -1;
+    const size_t max_i = hay.size() - (size_t)nlen;
+    if (scan_start > max_i) return -1;
+    for (size_t i = max_i + 1; i-- > scan_start;) {
+        bool ok = true;
+        for (int j = 0; j < nlen; ++j) {
+            if (hay[i + (size_t)j] != needle[j]) { ok = false; break; }
+        }
+        if (ok) return (int64_t)i;
+    }
+    return -1;
+}
+
+/* True if the prompt tail already closed `<think>` (e.g. thinking-OFF `<think>\n\n</think>\n\n`).
+ * Mirrors the single-token last-6 check and generalizes cleanly to multi-token BPE sequences. */
+inline bool reasoning_prompt_closed_think(const std::vector<int32_t>& prompt,
+                                          const ReasoningSpan& s) {
+    if (!s.has_close_seq() || s.starts_open) return false;
+    const int clen = s.effective_close_len();
+    int32_t cseq[kReasoningMaxSeq];
+    for (int i = 0; i < clen; ++i) cseq[i] = s.effective_close_tok(i);
+    const size_t n = prompt.size();
+    const size_t window = (size_t)(5 + clen); /* 6 tokens for clen==1 */
+    const size_t start = n > window ? n - window : 0;
+    const int64_t cpos = reasoning_find_last_seq(prompt, start, cseq, clen);
+    if (cpos < 0) return false;
+    /* If a fresh opener appears strictly after the close in the tail, prompt is back in think. */
+    const int olen = s.effective_open_len();
+    if (olen > 0) {
+        int32_t oseq[kReasoningMaxSeq];
+        for (int i = 0; i < olen; ++i) oseq[i] = s.effective_open_tok(i);
+        const int64_t opos = reasoning_find_last_seq(prompt, (size_t)cpos + (size_t)clen, oseq, olen);
+        if (opos >= 0) return false;
+    }
+    return true;
+}
+
+/* True if the prompt tail leaves the reply inside `<think>` (either `s.starts_open` is set or the
+ * prompt tail ends with an unclosed multi-token/single-token `open_seq`). */
+inline bool reasoning_prompt_starts_open(const std::vector<int32_t>& prompt,
+                                         const ReasoningSpan& s) {
+    if (!s.has_close_seq()) return false;
+    if (s.starts_open) return true;
+    const int olen = s.effective_open_len();
+    if (olen <= 0) return false;
+    int32_t oseq[kReasoningMaxSeq];
+    for (int i = 0; i < olen; ++i) oseq[i] = s.effective_open_tok(i);
+    const size_t n = prompt.size();
+    const size_t window = (size_t)(8 + olen);
+    const size_t start = n > window ? n - window : 0;
+    const int64_t opos = reasoning_find_last_seq(prompt, start, oseq, olen);
+    if (opos < 0) return false;
+    const int clen = s.effective_close_len();
+    int32_t cseq[kReasoningMaxSeq];
+    for (int i = 0; i < clen; ++i) cseq[i] = s.effective_close_tok(i);
+    const int64_t cpos = reasoning_find_last_seq(prompt, (size_t)opos + (size_t)olen, cseq, clen);
+    return cpos < 0;
+}
 
 /* Most alternatives one token's logprobs may carry: OpenAI's top_logprobs bound; larger requests
  * are refused. The sampler's `sample_logprobs` is one wider (Sampler::kLpK) for the
@@ -745,6 +917,13 @@ struct SamplingParams {
      * end-of-image and end-of-audio markers). Global ids, duplicates ignored; empty is off. The
      * sampler takes them out of the row as it does a grammar's mask. */
     std::vector<int32_t> suppress_tokens;
+};
+
+/* One row-level forced-token override staged by Engine (e.g. Stage-2 multi-token `</think>`
+ * force-close) and consumed by Sampler::build_step on every rank. */
+struct SampleForcedRow {
+    int32_t row = -1;
+    int32_t tok = -1;
 };
 
 /* Raw logits at chosen vocabulary ids at the prompt's last position, for a caller that answers

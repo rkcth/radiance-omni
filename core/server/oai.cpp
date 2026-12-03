@@ -1991,11 +1991,22 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
             span.close       = c[0];
             span.open        = (o.size() == 1 || open_first) ? o[0] : -1;
             span.starts_open = render.think_starts_open;
+            span.set_close_seq(c.data(), 1);
+            if (span.open >= 0) span.set_open_seq(&span.open, 1);
             /* A one-token message header the reply opens with, ahead of the opener. */
             if (span.open >= 0 && !render.think_frame.empty()) {
                 const std::vector<int32_t> f = d.tok->encode(render.think_frame, false, true);
                 if (f.size() == 1 && f[0] != span.open && f[0] != span.close) span.frame = f[0];
             }
+        } else if (!c.empty() && c.size() <= (size_t) kReasoningMaxSeq &&
+                   (render.think_starts_open || (!o.empty() && o.size() <= (size_t) kReasoningMaxSeq))) {
+            /* Multi-token BPE `<think>` / `</think>` sequence (e.g. Ripple-65B): keep `span.close == -1`
+             * so single-token `span.known()` contracts (thinking_token_budget & usage breakdown) stay
+             * unchanged, while carrying the exact multi-token sequences for CAST & Stage-2 think_exit. */
+            span.starts_open = render.think_starts_open;
+            span.set_close_seq(c.data(), (int) c.size());
+            if (!o.empty() && o.size() <= (size_t) kReasoningMaxSeq)
+                span.set_open_seq(o.data(), (int) o.size());
         }
     }
     sp->reasoning = span;

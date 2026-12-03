@@ -493,7 +493,8 @@ static const RadOperandSpec oGateUp[] = { { "gate_up", RAD_OPD_IN, 0 }, { "y", R
  * string because an implementation compiles one gate; an optional key would let a row resolve for a
  * gate it does not have. */
 static const RadParamSpec pGemmQGated[] = { P_INT("M"), P_INT("N"), P_INT("K"),
-                                            P_INT("group"), P_STR("dtype"), P_STR("act") };
+                                            P_INT("group"), P_STR("dtype"), P_STR("act"),
+                                            P_F64O("limit") };
 /* The vocabulary projection's schema, slot for slot with the reference's: the geometry is the
  * head's (`n_vocab` x `n_embd`), the dtype is the activation's, and `logits` is f32, which is why
  * the op is separate from gemm_nt. */

@@ -430,7 +430,8 @@ static const RadOperandSpec oGatedQuantFp8[] = { OPD("gate_up"), OUT("q"), OUT("
 /* `act` is required here, unlike on the quantiser (docs/OPS.md; see ref_gemm_nt_q_gated). `N` is
  * the weight's rows, twice the fused width, so the output is [M, N/2]. */
 static const RadParamSpec pGemmQGated[] = { P_INT("M"), P_INT("N"), P_INT("K"),
-                                            P_INT("group"), P_STR("dtype"), P_STR("act") };
+                                            P_INT("group"), P_STR("dtype"), P_STR("act"),
+                                            P_F64O("limit") };
 static const RadOperandSpec oGemmQGated[] = { OPD("a"), OPD("a_scale"), WGT("b"),
                                               WGT("b_scale"), OUT("q"), OUT("scale"),
                                               OUT_O("out_bf16") };
