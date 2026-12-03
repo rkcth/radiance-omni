@@ -204,6 +204,41 @@ int     bw_rad_moe_gemm_w4a8              (const RadArgs*, RadStream);
 int     bw_rad_moe_gemm_fp8               (const RadArgs*, RadStream);
 int     bw_rad_moe_gemm_fp8_mod4          (const RadArgs*, RadStream);
 
+/* Wave B2A: Split-KV FlashDecoding, Tree/Dense Attn, Dense Quant GEMMs, FP8 Quant, PLE, Vision, MLA, QSA */
+int64_t bw_rad_attn_paged_scratch         (const RadArgs*);
+int     bw_rad_attn_paged_tree            (const RadArgs*, RadStream);
+int     bw_rad_attn_dense                 (const RadArgs*, RadStream);
+int     bw_rad_gemm_nt_bias               (const RadArgs*, RadStream);
+int     bw_rad_gemm_nt_f32                (const RadArgs*, RadStream);
+int     bw_rad_gemm_fp8a8                 (const RadArgs*, RadStream);
+int     bw_rad_gemm_w4a8                  (const RadArgs*, RadStream);
+int     bw_rad_gemm_mxfp4a8               (const RadArgs*, RadStream);
+int     bw_rad_quant_act_fp8              (const RadArgs*, RadStream);
+int     bw_rad_rmsnorm_quant_fp8          (const RadArgs*, RadStream);
+int     bw_rad_gated_quant_fp8            (const RadArgs*, RadStream);
+int     bw_rad_embed_lookup_q             (const RadArgs*, RadStream);
+int     bw_rad_ple_gate                   (const RadArgs*, RadStream);
+int     bw_rad_ple_conv                   (const RadArgs*, RadStream);
+int     bw_rad_ngram_ids                  (const RadArgs*, RadStream);
+int     bw_rad_grid_embed                 (const RadArgs*, RadStream);
+int     bw_rad_grid_embed_hw              (const RadArgs*, RadStream);
+int     bw_rad_grid_embed_pad             (const RadArgs*, RadStream);
+int     bw_rad_pool_rows                  (const RadArgs*, RadStream);
+int     bw_rad_pool_cols                  (const RadArgs*, RadStream);
+int     bw_rad_relu                       (const RadArgs*, RadStream);
+int     bw_rad_situ_mul                   (const RadArgs*, RadStream);
+int     bw_rad_swiglu_step                (const RadArgs*, RadStream);
+int     bw_rad_iota                       (const RadArgs*, RadStream);
+int     bw_rad_scatter_add_rows           (const RadArgs*, RadStream);
+int     bw_rad_mla_project                (const RadArgs*, RadStream);
+int     bw_rad_mla_attn                   (const RadArgs*, RadStream);
+int     bw_rad_mla_attn_sparse            (const RadArgs*, RadStream);
+int     bw_rad_qsa_block_key              (const RadArgs*, RadStream);
+int     bw_rad_qsa_score                  (const RadArgs*, RadStream);
+int     bw_rad_qsa_select                 (const RadArgs*, RadStream);
+int     bw_rad_qsa_tail_store             (const RadArgs*, RadStream);
+int     bw_rad_qsa_work                   (const RadArgs*, RadStream);
+
 /* ================================================================== operand shape hooks */
 int bw_shape_rmsnorm               (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_rmsnorm_add           (const RadParam*, int, int, RadOpdDesc*);
@@ -293,6 +328,32 @@ int bw_shape_moe_gather            (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_moe_gemm              (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_moe_gemm_q            (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_moe_gemm_q_mod4       (const RadParam*, int, int, RadOpdDesc*);
+
+/* Wave B2A shape hooks */
+int bw_shape_gemm_nt_bias          (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gemm_nt_f32           (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_quant_act_fp8         (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_rmsnorm_quant_fp8     (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gated_quant_fp8       (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_embed_lookup_q        (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_ple_gate              (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_ple_conv              (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_ngram_ids             (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_grid_embed            (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_grid_embed_hw         (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_pool_rows             (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_pool_cols             (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_iota                  (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_attn_paged_tree       (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_attn_dense            (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_mla_project           (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_mla_attn              (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_mla_attn_sparse       (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_qsa_block_key         (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_qsa_score             (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_qsa_select            (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_qsa_tail_store        (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_qsa_work              (const RadParam*, int, int, RadOpdDesc*);
 
 #ifdef __cplusplus
 }

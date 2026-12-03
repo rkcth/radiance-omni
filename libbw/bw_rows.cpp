@@ -12,6 +12,7 @@
 #define P_INTO(k)  { k, RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE }
 #define P_INTD(k)  { k, RAD_P_INT, RAD_DERIVED,  RAD_PROLE_NONE }
 #define P_CHUNK(k) { k, RAD_P_INT, RAD_DERIVED,  RAD_PROLE_SEQ_CHUNK }
+#define P_CAP(k)   { k, RAD_P_INT, RAD_REQUIRED, RAD_PROLE_CAPACITY }
 #define P_STR(k)   { k, RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE }
 #define P_STRO(k)  { k, RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE }
 #define P_F64(k)   { k, RAD_P_F64, RAD_REQUIRED, RAD_PROLE_NONE }
@@ -385,6 +386,47 @@ static const RadOperandSpec oMoeGemmQMod4[]        = { OPD("a"), OPD_O("a_scale"
                                                        WTAB("w_1"), WTAB("w_1_scale"), WTAB("w_2"), WTAB("w_2_scale"),
                                                        WTAB("w_3"), WTAB("w_3_scale"), OUT("y"), OPD_O("split") };
 
+/* Wave B2A param & operand specs */
+static const RadParamSpec   pGemmBias[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype"), P_STRO("act") };
+static const RadOperandSpec oGemmBias[] = { OPD("a"), WGT("b"), WGT("bias"), OPD_O("res"), OUT("y") };
+static const RadParamSpec   pGemmNtF32[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype"), P_STRO("w_dtype") };
+static const RadParamSpec   pQuantFp8[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype"), P_INTO("ue8m0") };
+static const RadOperandSpec oQuantFp8[] = { OPD("x"), OUT("q"), OUT("scale") };
+static const RadParamSpec   pEmbedQ[] = { P_INT("M"), P_INT("n_embd"), P_INT("n_vocab"), P_STR("dtype"), P_INTO("vocab_offset"), P_F64O("wscale") };
+static const RadOperandSpec oEmbedQ[] = { OPD("tokens"), WGT("wte"), WGT_O("scale"), OUT("x"), OPD_O("ahead") };
+static const RadParamSpec   pPleGate[] = { P_INT("M"), P_INT("n"), P_INT("hc"), P_F64("eps"), P_STR("dtype"), P_F64O("wadd"), P_F64O("gate_eps") };
+static const RadOperandSpec oPleGate[] = { OPD("k"), OPD("q"), OPD("v"), WGT("w_key"), WGT("w_query"), WGT("w_conv"), OUT("gv"), OUT("gvn") };
+static const RadParamSpec   pPleConv[] = { P_INT("M"), P_INT("n"), P_INT("width"), P_INT("dilation"), P_STR("dtype") };
+static const RadOperandSpec oPleConv[] = { OPD("x"), WGT("w"), INOUT("conv_state"), OPD("cu"), OPD_O("resid"), OPD_O("cache_idx"), OPD_O("has_init"), OPD_O("num_accepted"), OUT("y") };
+static const RadParamSpec   pNgramIds[] = { P_INT("M"), P_INT("heads"), P_INT("ngram"), P_INT("eos") };
+static const RadOperandSpec oNgramIds[] = { OPD("tok"), INOUT("state"), OPD("cu"), WGT("mult"), WGT("vocab_sizes"), WGT("offsets"), OPD_O("cache_idx"), OPD_O("has_init"), OPD_O("num_accepted"), OUT("ids"), OUT_O("ahead_ids") };
+static const RadParamSpec   pGridEmbed[] = { P_INT("M"), P_INT("n"), P_INT("side"), P_STR("dtype") };
+static const RadOperandSpec oGridEmbed[] = { INOUT("x"), WGT("table"), OPD("coord") };
+static const RadParamSpec   pGridEmbedCpe[] = { P_INT("M"), P_INT("n"), P_INT("side"), P_STR("dtype"), P_INTO("n_prefix") };
+static const RadOperandSpec oGridEmbedCpe[] = { INOUT("x"), WGT("table"), OPD("coord"), WGT_O("prefix") };
+static const RadParamSpec   pPoolRows[] = { P_INT("M"), P_INT("n"), P_INT("k"), P_F64O("mult"), P_STR("dtype") };
+static const RadParamSpec   pSituMul[] = { P_INT("M"), P_INT("n"), P_STR("dtype"), P_F64O("gate_cap"), P_F64O("up_cap") };
+static const RadParamSpec   pIota[] = { P_INT("M"), P_INT("start"), P_INT("step"), P_INTO("period") };
+static const RadOperandSpec oIota[] = { OUT("y") };
+static const RadOperandSpec oAttnPagedTree[] = { OPD("q"), OPD("kv_cache"), OPD("block_table"), OPD("seqused"), OPD_O("k_descale"), OPD_O("v_descale"), OPD_O("cu_seqlens"), OUT("out"), OPD("spec_parent") };
+static const RadParamSpec   pAttnDense[] = { P_INT("M"), P_INT("head_dim"), P_INT("gqa"), P_INT("causal"), P_STR("dtype"), P_F64O("scale"), P_INTO("max_seqlen"), P_INTO("window"), P_INTO("cu_div"), P_INTO("block"), P_INTO("window_right") };
+static const RadOperandSpec oAttnDense[] = { OPD("q"), OPD("k"), OPD("v"), OPD("cu_seqlens"), OUT("out") };
+static const RadParamSpec   pMlaProject[] = { P_INT("M"), P_INT("heads"), P_INT("head_dim"), P_INT("latent_dim"), P_STR("mode"), P_STR("dtype"), P_INTO("w_stride"), P_INTO("w_offset") };
+static const RadParamSpec   pMlaAttn[] = { P_INT("M"), P_INT("latent_dim"), P_INT("heads"), P_INT("blocks"), P_INT("block_size"), P_F64("scale"), P_STR("dtype"), P_STRO("kv_dtype") };
+static const RadOperandSpec oMlaAttn[] = { OPD("q"), OPD("kv"), OPD("bt"), OPD("length"), OUT("out") };
+static const RadParamSpec   pMlaAttnSparse[] = { P_INT("M"), P_INT("heads"), P_INT("latent_dim"), P_INT("rope_dim"), P_INT("block_size"), P_F64("scale"), P_STR("dtype"), P_STRO("kv_dtype") };
+static const RadOperandSpec oMlaAttnSparse[] = { OPD("q"), OPD_O("q_rope"), OPD("kv"), OPD("slots"), OPD("length"), WGT_O("sinks"), OUT("out") };
+static const RadParamSpec   pQsaBlockKey[] = { P_INT("M"), P_INT("n"), P_INT("ratio"), P_INT("rotary_dim"), P_INTO("pos0"), P_INTO("block_size"), P_F64("eps"), P_F64("theta"), P_F64O("scale"), P_F64O("wadd"), P_STR("dtype"), P_STRO("mode"), P_STRO("sections"), P_F64O("yarn_factor"), P_F64O("yarn_low"), P_F64O("yarn_high"), P_F64O("yarn_magnitude") };
+static const RadOperandSpec oQsaBlockKey[] = { OPD("k"), WGT("w"), OPD_O("page"), OPD_O("pos"), OUT("out") };
+static const RadParamSpec   pQsaScore[] = { P_INT("M"), P_INT("n"), P_INT("heads"), P_INT("blocks"), P_INT("seqs"), P_STR("dtype") };
+static const RadOperandSpec oQsaScore[] = { OPD("q"), OPD("bk"), OPD("bt"), OPD("cu"), OPD("nc"), OUT("score") };
+static const RadParamSpec   pQsaSelect[] = { P_INT("M"), P_INT("blocks"), P_INT("topk"), P_INT("ratio"), P_INT("seqs"), P_INTO("signed") };
+static const RadOperandSpec oQsaSelect[] = { OPD("score"), OPD("bt"), OPD("nc"), OPD("pos"), OPD("cu"), OUT("sel"), OUT("nsel"), OUT("seqused") };
+static const RadParamSpec   pQsaTailStore[] = { P_INT("M"), P_INT("n"), P_INT("ratio"), P_INT("ring"), P_INT("seqs"), P_STR("dtype") };
+static const RadOperandSpec oQsaTailStore[] = { OPD("k"), OPD("pos"), OPD("cu"), INOUT("state"), OPD("sidx") };
+static const RadParamSpec   pQsaWork[] = { P_INT("M"), P_INT("n"), P_INT("ratio"), P_INT("ring"), P_INT("seqs"), P_CAP("work"), P_STR("dtype") };
+static const RadOperandSpec oQsaWork[] = { OPD("k"), OPD("pos"), OPD("cu"), OPD("state"), OPD("sidx"), OPD("bt"), OPD_O("rope"), OUT("stage"), OUT("page"), OUT("bpos"), OUT("nc") };
+
 static const RadOpSchema kBwSchemas[] = {
     { "rmsnorm",                ARR(pRmsnorm),         ARR(oRmsnorm),         "RMSNorm on Blackwell sm_120." },
     { "rmsnorm_add",            ARR(pRmsnormAdd),      ARR(oRmsnormAdd),      "Fused residual add + RMSNorm on Blackwell sm_120." },
@@ -490,6 +532,36 @@ static const RadOpSchema kBwSchemas[] = {
     { "moe_gemm",                       ARR(pMoeGemm),            ARR(oMoeGemm),            "Grouped BF16/F16/F32 MoE expert GEMM on Blackwell sm_120." },
     { "moe_gemm_q",                     ARR(pMoeGemmQ),           ARR(oMoeGemmQ),           "Grouped quantized MoE GEMM (IQR-V4, i8a8, w4a8, fp8) on Blackwell sm_120." },
     { "moe_gemm_q_mod4",                ARR(pMoeGemmQMod4),       ARR(oMoeGemmQMod4),       "Grouped 4-class quantized MoE GEMM on Blackwell sm_120." },
+    /* Wave B2A: Dense Quant/Bias/F32 GEMM, FP8 Quant, PLE, Vision, Tree/Dense Attn, MLA, QSA */
+    { "gemm_nt_bias",                   ARR(pGemmBias),           ARR(oGemmBias),           "Dense GEMM with bias, activation, and residual epilogue on Blackwell sm_120." },
+    { "gemm_nt_f32",                    ARR(pGemmNtF32),          ARR(oGemm),               "BF16 x (BF16/F32) -> F32 GEMM on Blackwell sm_120." },
+    { "quant_act_fp8",                  ARR(pQuantFp8),           ARR(oQuantFp8),           "Group-scaled FP8 E4M3 activation quantizer on Blackwell sm_120." },
+    { "rmsnorm_quant_fp8",              ARR(pRmsQuantFp8),        ARR(oRmsQuantFp8),        "Fused residual-add + RMSNorm + FP8/I8 quantizer on Blackwell sm_120." },
+    { "gated_quant_fp8",                ARR(pGatedQuantFp8),      ARR(oGatedQuantFp8),      "Fused gated activation + FP8/I8 quantizer on Blackwell sm_120." },
+    { "embed_lookup_q",                 ARR(pEmbedQ),             ARR(oEmbedQ),             "Scaled quantized embedding lookup on Blackwell sm_120." },
+    { "ple_gate",                       ARR(pPleGate),            ARR(oPleGate),            "PLE grouped-norm signed-sqrt gated projection on Blackwell sm_120." },
+    { "ple_conv",                       ARR(pPleConv),            ARR(oPleConv),            "PLE dilated causal depthwise 1D convolution on Blackwell sm_120." },
+    { "ngram_ids",                      ARR(pNgramIds),           ARR(oNgramIds),           "PLE n-gram hash row index generator on Blackwell sm_120." },
+    { "grid_embed",                     ARR(pGridEmbed),          ARR(oGridEmbed),          "Align-corners bilinear 2D position embedding on Blackwell sm_120." },
+    { "grid_embed_hw",                  ARR(pGridEmbedCpe),       ARR(oGridEmbedCpe),       "Align-false HW bilinear 2D position embedding on Blackwell sm_120." },
+    { "grid_embed_pad",                 ARR(pGridEmbed),          ARR(oGridEmbed),          "Zero-padded bilinear 2D position embedding on Blackwell sm_120." },
+    { "pool_rows",                      ARR(pPoolRows),           ARR(oUnary),              "Vision k-row mean pooler on Blackwell sm_120." },
+    { "pool_cols",                      ARR(pPoolRows),           ARR(oUnary),              "Vision k-column mean pooler on Blackwell sm_120." },
+    { "relu",                           ARR(pMnD),                ARR(oUnary),              "Elementwise ReLU on Blackwell sm_120." },
+    { "situ_mul",                       ARR(pSituMul),            ARR(oGateUp),             "Softcapped SiTU gated product on Blackwell sm_120." },
+    { "swiglu_step",                    ARR(pSwigluClamped),      ARR(oGateUp),             "Post-SiLU clamped SwiGLU on Blackwell sm_120." },
+    { "iota",                           ARR(pIota),               ARR(oIota),               "Integer arithmetic sequence fill on Blackwell sm_120." },
+    { "scatter_add_rows",               ARR(pMnD),                ARR(oScatterRows),        "Deterministic row scatter-add on Blackwell sm_120." },
+    { "attn_paged_tree",                ARR(pAttnPaged),          ARR(oAttnPagedTree),      "Paged speculative tree FlashAttention + Split-KV on Blackwell sm_120." },
+    { "attn_dense",                     ARR(pAttnDense),          ARR(oAttnDense),          "Varlen dense/ViT FlashAttention on Blackwell sm_120." },
+    { "mla_project",                    ARR(pMlaProject),         ARR(oGemm),               "MLA absorb/expand per-head projection on Blackwell sm_120." },
+    { "mla_attn",                       ARR(pMlaAttn),            ARR(oMlaAttn),            "MLA paged latent attention on Blackwell sm_120." },
+    { "mla_attn_sparse",                ARR(pMlaAttnSparse),      ARR(oMlaAttnSparse),      "MLA sparse slot latent attention on Blackwell sm_120." },
+    { "qsa_block_key",                  ARR(pQsaBlockKey),        ARR(oQsaBlockKey),        "QSA pooled-norm-RoPE block key generator on Blackwell sm_120." },
+    { "qsa_score",                      ARR(pQsaScore),           ARR(oQsaScore),           "QSA ReLU block indexer scorer on Blackwell sm_120." },
+    { "qsa_select",                     ARR(pQsaSelect),          ARR(oQsaSelect),          "QSA exact radix top-k page selector on Blackwell sm_120." },
+    { "qsa_tail_store",                 ARR(pQsaTailStore),       ARR(oQsaTailStore),       "QSA rolling tail ring store on Blackwell sm_120." },
+    { "qsa_work",                       ARR(pQsaWork),            ARR(oQsaWork),            "QSA completed-block work-list builder on Blackwell sm_120." },
 };
 
 /* ================================================================== constraint sets */
@@ -600,7 +672,7 @@ static const RadConstraint cKvStore[] = {
 static const RadConstraint cAttnPagedClean[] = {
     { "block_size", RAD_C_EQ, 16, nullptr },
     { "head_dim",   RAD_C_GE, 32, nullptr },
-    { "head_dim",   RAD_C_LE, 256, nullptr },
+    { "head_dim",   RAD_C_LE, 512, nullptr },
     { "gqa",        RAD_C_GE,  1, nullptr },
     { "gqa",        RAD_C_LE, 16, nullptr },
     { "q_dtype",    RAD_C_IN,  0, "bf16,f16,f32" },
@@ -713,6 +785,65 @@ static const RadConstraint cMoeGemmFp8[] = {
     { "K",     RAD_C_DIV, 128, nullptr },
 };
 
+/* Wave B2A constraints */
+static const RadConstraint cGemmFp8A8[] = {
+    { "dtype", RAD_C_IN, 0, "fp8a8,fp8a8f32" },
+};
+static const RadConstraint cGemmW4A8[] = {
+    { "dtype", RAD_C_IN,  0,  "w4a8" },
+    { "K",     RAD_C_DIV, 16, nullptr },
+};
+static const RadConstraint cGemmMxFp4A8[] = {
+    { "dtype", RAD_C_IN,  0,  "mxfp4a8" },
+    { "K",     RAD_C_DIV, 32, nullptr },
+};
+static const RadConstraint cGemmNtF32[] = {
+    { "dtype", RAD_C_IN, 0, "bf16" },
+};
+static const RadConstraint cPleConv[] = {
+    { "dtype",    RAD_C_IN, 0,  "bf16,f16,f32" },
+    { "width",    RAD_C_LE, 65, nullptr },
+    { "dilation", RAD_C_LE, 64, nullptr },
+};
+static const RadConstraint cNgramIds[] = {
+    { "M",     RAD_C_GE, 1, nullptr },
+    { "ngram", RAD_C_GE, 2, nullptr },
+    { "ngram", RAD_C_LE, 8, nullptr },
+};
+static const RadConstraint cAttnPagedTree[] = {
+    { "block_size", RAD_C_EQ, 16,  nullptr },
+    { "head_dim",   RAD_C_GE, 32,  nullptr },
+    { "head_dim",   RAD_C_LE, 512, nullptr },
+    { "gqa",        RAD_C_GE,  1,  nullptr },
+    { "gqa",        RAD_C_LE, 16,  nullptr },
+    { "q_len",      RAD_C_LE, 64,  nullptr },
+    { "causal",     RAD_C_EQ,  1,  nullptr },
+    { "q_dtype",    RAD_C_IN,  0,  "bf16,f16,f32" },
+    { "kv_dtype",   RAD_C_IN,  0,  "bf16,f16,fp8_e4m3,i8" },
+};
+static const RadConstraint cAttnDense[] = {
+    { "head_dim", RAD_C_GE, 1,   nullptr },
+    { "head_dim", RAD_C_LE, 512, nullptr },
+    { "dtype",    RAD_C_IN, 0,   "bf16,f16,f32" },
+};
+static const RadConstraint cMlaProject[] = {
+    { "mode",  RAD_C_IN, 0, "absorb,expand" },
+    { "dtype", RAD_C_IN, 0, "bf16" },
+};
+static const RadConstraint cMlaAttn[] = {
+    { "latent_dim", RAD_C_LE, 2048, nullptr },
+    { "dtype",      RAD_C_IN, 0,    "bf16,f16,f32" },
+};
+static const RadConstraint cMlaAttnSparse[] = {
+    { "latent_dim", RAD_C_LE, 2048, nullptr },
+    { "rope_dim",   RAD_C_LE, 512,  nullptr },
+    { "dtype",      RAD_C_IN, 0,    "bf16,f16,f32" },
+};
+static const RadConstraint cQsaBlockKey[] = {
+    { "n",     RAD_C_LE, 256, nullptr },
+    { "dtype", RAD_C_IN, 0,   "bf16,f16,f32" },
+};
+
 #define BW_ROW_FULL(name_, op_, fam_, doc_, prio_, c_, init_, fn_, scratch_, lay_, relay_, sh_, unlay_, caps_) { \
     name_, op_, fam_, doc_, "any", "bf16,f16,f32",                                                                \
     RAD_DOMAIN_DEVICE, prio_,                                                                                     \
@@ -752,7 +883,7 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_rope",                   "rope",                   "attn",   "sm_120 RoPE (neox/gptj/mrope)",      BW_PRIO_ONLY,       cRope,           bw_rad_rope,                   bw_shape_rope,                   0),
     BW_ROW("bw_kv_store",               "kv_store",               "attn",   "sm_120 paged KV store",              BW_PRIO_ONLY,       cKvStore,        bw_rad_kv_store,               bw_shape_kv_store,               0),
     BW_ROW("bw_qkv_norm_rope_kv_store", "qkv_norm_rope_kv_store", "attn",   "sm_120 fused QK norm+RoPE+KV store", BW_PRIO_ONLY,       cQkvNormRopeKv,  bw_rad_qkv_norm_rope_kv_store, bw_shape_qkv_norm_rope_kv_store, 0),
-    BW_ROW("bw_attn_paged",             "attn_paged",             "attn",   "sm_120 paged FlashAttention",        BW_PRIO_ATTN_PAGED, cAttnPagedClean, bw_rad_attn_paged,             bw_shape_attn_paged,             0),
+    BW_ROW_EX("bw_attn_paged",          "attn_paged",             "attn",   "sm_120 paged FlashAttention + Split-KV", BW_PRIO_ATTN_PAGED, cAttnPagedClean, nullptr, bw_rad_attn_paged, bw_rad_attn_paged_scratch, bw_shape_attn_paged, 0),
 
     /* Dense & quantized GEMMs */
     BW_ROW_EX("bw_gemm_nt",             "gemm_nt",                "gemm",   "sm_120 cuBLASLt dense GEMM",         BW_PRIO_GEMM_DENSE, cGemmDense,      bw_rad_gemm_init, bw_rad_gemm_nt,     bw_rad_gemm_scratch, bw_shape_gemm_nt,     0),
@@ -867,6 +998,46 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_moe_gemm_w4a8",                  "moe_gemm_q",                     "moe",  "sm_120 INT4-A8 grouped MoE GEMM",    BW_PRIO_GEMM_QUANT,cMoeGemmW4,    bw_rad_moe_gemm_w4a8,             bw_shape_moe_gemm_q,           0),
     BW_ROW("bw_moe_gemm_fp8",                   "moe_gemm_q",                     "moe",  "sm_120 FP8 grouped MoE GEMM",        BW_PRIO_GEMM_QUANT,cMoeGemmFp8,   bw_rad_moe_gemm_fp8,              bw_shape_moe_gemm_q,           0),
     BW_ROW("bw_moe_gemm_fp8_mod4",              "moe_gemm_q_mod4",                "moe",  "sm_120 FP8 4-class MoE GEMM",        BW_PRIO_GEMM_QUANT,cMoeGemmFp8,   bw_rad_moe_gemm_fp8_mod4,         bw_shape_moe_gemm_q_mod4,      0),
+
+    /* Wave B2A: Dense Quantized GEMMs & Linear */
+    BW_ROW("bw_gemm_fp8a8",                     "gemm_nt_q",                      "gemm", "sm_120 dense FP8A8 block-scaled GEMM",  BW_PRIO_GEMM_QUANT, cGemmFp8A8,    bw_rad_gemm_fp8a8,                nullptr,                       0),
+    BW_ROW("bw_gemm_w4a8",                      "gemm_nt_q",                      "gemm", "sm_120 dense W4A8 dp4a GEMM",           BW_PRIO_GEMM_QUANT, cGemmW4A8,     bw_rad_gemm_w4a8,                 nullptr,                       0),
+    BW_ROW("bw_gemm_mxfp4a8",                   "gemm_nt_q",                      "gemm", "sm_120 dense MXFP4A8 E8M0 GEMM",        BW_PRIO_GEMM_QUANT, cGemmMxFp4A8,  bw_rad_gemm_mxfp4a8,              nullptr,                       0),
+    BW_ROW_EX("bw_gemm_nt_bias",                "gemm_nt_bias",                   "gemm", "sm_120 cuBLASLt GEMM + bias/act/res",   BW_PRIO_GEMM_DENSE, cGemmDense,    bw_rad_gemm_init, bw_rad_gemm_nt_bias, bw_rad_gemm_scratch, bw_shape_gemm_nt_bias, 0),
+    BW_ROW_EX("bw_gemm_nt_f32",                 "gemm_nt_f32",                    "gemm", "sm_120 BF16x(BF16/F32)->F32 GEMM",      BW_PRIO_GEMM_DENSE, cGemmNtF32,    bw_rad_gemm_init, bw_rad_gemm_nt_f32,  bw_rad_gemm_scratch, bw_shape_gemm_nt_f32,  0),
+
+    /* Wave B2A: FP8 Activation Quantizers & Scaled Embedding */
+    BW_ROW("bw_quant_act_fp8",                  "quant_act_fp8",                  "quant","sm_120 group-scaled FP8 quantizer",     BW_PRIO_ONLY,       cFloatDt,      bw_rad_quant_act_fp8,             bw_shape_quant_act_fp8,        0),
+    BW_ROW("bw_rmsnorm_quant_fp8",              "rmsnorm_quant_fp8",              "quant","sm_120 fused RMSNorm + FP8 quant",      BW_PRIO_ONLY,       cFloatDt,      bw_rad_rmsnorm_quant_fp8,         bw_shape_rmsnorm_quant_fp8,    0),
+    BW_ROW("bw_gated_quant_fp8",                "gated_quant_fp8",                "quant","sm_120 fused gated + FP8 quant",        BW_PRIO_ONLY,       cFloatDt,      bw_rad_gated_quant_fp8,           bw_shape_gated_quant_fp8,      0),
+    BW_ROW("bw_embed_lookup_q",                 "embed_lookup_q",                 "elem", "sm_120 scaled E4M3/BF16 embed gather",  BW_PRIO_ONLY,       cFloatDt,      bw_rad_embed_lookup_q,            bw_shape_embed_lookup_q,       0),
+
+    /* Wave B2A: PLE, Vision, & Elementwise */
+    BW_ROW("bw_ple_gate",                       "ple_gate",                       "elem", "sm_120 PLE grouped-norm signed-sqrt",   BW_PRIO_ONLY,       cFloatDt,      bw_rad_ple_gate,                  bw_shape_ple_gate,             0),
+    BW_ROW("bw_ple_conv",                       "ple_conv",                       "elem", "sm_120 PLE dilated causal conv1d",      BW_PRIO_ONLY,       cPleConv,      bw_rad_ple_conv,                  bw_shape_ple_conv,             0),
+    BW_ROW("bw_ngram_ids",                      "ngram_ids",                      "elem", "sm_120 PLE n-gram hash row ids",        BW_PRIO_ONLY,       cNgramIds,     bw_rad_ngram_ids,                 bw_shape_ngram_ids,            0),
+    BW_ROW("bw_grid_embed",                     "grid_embed",                     "elem", "sm_120 bilinear 2D grid pos embed",     BW_PRIO_ONLY,       cFloatDt,      bw_rad_grid_embed,                bw_shape_grid_embed,           0),
+    BW_ROW("bw_grid_embed_hw",                  "grid_embed_hw",                  "elem", "sm_120 align-false HW grid pos embed",  BW_PRIO_ONLY,       cFloatDt,      bw_rad_grid_embed_hw,             bw_shape_grid_embed_hw,        0),
+    BW_ROW("bw_grid_embed_pad",                 "grid_embed_pad",                 "elem", "sm_120 zero-padded 2D grid pos embed",  BW_PRIO_ONLY,       cFloatDt,      bw_rad_grid_embed_pad,            bw_shape_grid_embed,           0),
+    BW_ROW("bw_pool_rows",                      "pool_rows",                      "elem", "sm_120 vision k-row mean pool",         BW_PRIO_ONLY,       cFloatDt,      bw_rad_pool_rows,                 bw_shape_pool_rows,            0),
+    BW_ROW("bw_pool_cols",                      "pool_cols",                      "elem", "sm_120 vision k-col mean pool",         BW_PRIO_ONLY,       cFloatDt,      bw_rad_pool_cols,                 bw_shape_pool_cols,            0),
+    BW_ROW("bw_relu",                           "relu",                           "elem", "sm_120 ReLU",                           BW_PRIO_ONLY,       cFloatDt,      bw_rad_relu,                      bw_shape_unary,                0),
+    BW_ROW("bw_situ_mul",                       "situ_mul",                       "elem", "sm_120 softcapped SiTU gate*up",        BW_PRIO_ONLY,       cFloatDt,      bw_rad_situ_mul,                  bw_shape_silu_mul,             0),
+    BW_ROW("bw_swiglu_step",                    "swiglu_step",                    "elem", "sm_120 post-SiLU clamped SwiGLU",       BW_PRIO_ONLY,       cFloatDt,      bw_rad_swiglu_step,               bw_shape_swiglu_clamped,       0),
+    BW_ROW("bw_iota",                           "iota",                           "elem", "sm_120 integer sequence iota",          BW_PRIO_ONLY,       cNone,         bw_rad_iota,                      bw_shape_iota,                 0),
+    BW_ROW("bw_scatter_add_rows",               "scatter_add_rows",               "elem", "sm_120 deterministic row scatter-add",  BW_PRIO_ONLY,       cFloatDt,      bw_rad_scatter_add_rows,          bw_shape_scatter_rows,         0),
+
+    /* Wave B2A: Tree/Dense Attention, MLA, & QSA Sparse-KV */
+    BW_ROW_EX("bw_attn_paged_tree",             "attn_paged_tree",                "attn", "sm_120 speculative tree FlashDecoding", BW_PRIO_ATTN_PAGED, cAttnPagedTree, nullptr, bw_rad_attn_paged_tree, bw_rad_attn_paged_scratch, bw_shape_attn_paged_tree, 0),
+    BW_ROW("bw_attn_dense",                     "attn_dense",                     "attn", "sm_120 varlen dense/ViT FlashAttention",BW_PRIO_ONLY,       cAttnDense,    bw_rad_attn_dense,                bw_shape_attn_dense,           0),
+    BW_ROW("bw_mla_project",                    "mla_project",                    "attn", "sm_120 MLA absorb/expand projection",   BW_PRIO_ONLY,       cMlaProject,   bw_rad_mla_project,               bw_shape_mla_project,          0),
+    BW_ROW("bw_mla_attn",                       "mla_attn",                       "attn", "sm_120 MLA paged latent attention",     BW_PRIO_ONLY,       cMlaAttn,      bw_rad_mla_attn,                  bw_shape_mla_attn,             0),
+    BW_ROW("bw_mla_attn_sparse",                "mla_attn_sparse",                "attn", "sm_120 MLA sparse slot attention",      BW_PRIO_ONLY,       cMlaAttnSparse,bw_rad_mla_attn_sparse,           bw_shape_mla_attn_sparse,      0),
+    BW_ROW("bw_qsa_block_key",                  "qsa_block_key",                  "attn", "sm_120 QSA pooled-norm-RoPE block key", BW_PRIO_ONLY,       cQsaBlockKey,  bw_rad_qsa_block_key,             bw_shape_qsa_block_key,        0),
+    BW_ROW("bw_qsa_score",                      "qsa_score",                      "attn", "sm_120 QSA ReLU block indexer score",   BW_PRIO_ONLY,       cFloatDt,      bw_rad_qsa_score,                 bw_shape_qsa_score,            0),
+    BW_ROW("bw_qsa_select",                     "qsa_select",                     "attn", "sm_120 QSA exact radix top-k select",   BW_PRIO_ONLY,       cNone,         bw_rad_qsa_select,                bw_shape_qsa_select,           0),
+    BW_ROW("bw_qsa_tail_store",                 "qsa_tail_store",                 "attn", "sm_120 QSA rolling tail ring store",    BW_PRIO_ONLY,       cFloatDt,      bw_rad_qsa_tail_store,            bw_shape_qsa_tail_store,       0),
+    BW_ROW("bw_qsa_work",                       "qsa_work",                       "attn", "sm_120 QSA completed-block work list",  BW_PRIO_ONLY,       cFloatDt,      bw_rad_qsa_work,                  bw_shape_qsa_work,             0),
 };
 
 extern "C" {

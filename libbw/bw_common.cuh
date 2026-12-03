@@ -109,6 +109,26 @@ __device__ __forceinline__ uint8_t f32_to_fp8e4m3(float f) {
     return static_cast<uint8_t>(s | (static_cast<uint32_t>(ee) << 3) | q);
 }
 
+__device__ __forceinline__ float mxfp4_to_f32(uint8_t nib) {
+    constexpr float kMag[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+    const float v = kMag[nib & 0x7u];
+    return (nib & 0x8u) ? -v : v;
+}
+
+__device__ __forceinline__ float e8m0_to_f32(uint8_t e) {
+    if (e == 0xffu) return __uint_as_float(0x7fc00000u);
+    if (e == 0x00u) return __uint_as_float(0x00400000u);  /* 2^-127 */
+    return __uint_as_float(static_cast<uint32_t>(e) << 23);
+}
+
+__device__ __forceinline__ float ue8m0_ceil(float raw) {
+    if (raw < 1.17549435e-38f) raw = 1.17549435e-38f;
+    const uint32_t bits = __float_as_uint(raw);
+    uint32_t e = (bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0u);
+    if (e > 0x7f000000u) e = 0x7f000000u;
+    return __uint_as_float(e);
+}
+
 /* ================================================================== generic dtype load / store */
 
 __device__ __forceinline__ float ld_dt(uint32_t dt, const void* p, int64_t idx) {
@@ -117,6 +137,7 @@ __device__ __forceinline__ float ld_dt(uint32_t dt, const void* p, int64_t idx) 
         case RAD_F16:    return f16_to_f32(static_cast<const uint16_t*>(p)[idx]);
         case RAD_F32:    return static_cast<const float*>(p)[idx];
         case RAD_F8E4M3: return fp8e4m3_to_f32(static_cast<const uint8_t*>(p)[idx]);
+        case RAD_E8M0:   return e8m0_to_f32(static_cast<const uint8_t*>(p)[idx]);
         case RAD_I8:     return static_cast<float>(static_cast<const int8_t*>(p)[idx]);
         case RAD_U8:     return static_cast<float>(static_cast<const uint8_t*>(p)[idx]);
         case RAD_I32:    return static_cast<float>(static_cast<const int32_t*>(p)[idx]);
@@ -144,9 +165,13 @@ __device__ __forceinline__ int64_t ld_int(uint32_t dt, const void* p, int64_t id
     }
 }
 
-static inline bool is_int_or_mask_dt(uint32_t dt) {
+static inline bool is_int_dt(uint32_t dt) {
     return dt == RAD_I32 || dt == RAD_U32 || dt == RAD_I64 || dt == RAD_I16 ||
-           dt == RAD_I8 || dt == RAD_U8 || dt == RAD_BOOL || dt == RAD_F32;
+           dt == RAD_I8 || dt == RAD_U8 || dt == RAD_BOOL;
+}
+
+static inline bool is_int_or_mask_dt(uint32_t dt) {
+    return is_int_dt(dt) || dt == RAD_F32;
 }
 
 __device__ __forceinline__ void st_int(uint32_t dt, void* p, int64_t idx, int64_t v) {

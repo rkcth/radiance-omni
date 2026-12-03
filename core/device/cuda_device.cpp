@@ -20,14 +20,24 @@
 
 #include "../rad_internal.h"
 
+#include <cuda.h>
 #include <cuda_runtime.h>
+#include <dlfcn.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <new>
+#include <numeric>
+#include <utility>
+#include <vector>
 
 namespace rad {
 namespace {
@@ -147,6 +157,8 @@ int d_peer_access(int self, int peer) {
     return can ? 1 : 0;
 }
 
+int vmm_on_peer_enabled(int self, int peer);
+
 int d_enable_peer(int self, int peer) {
     if (self == peer) return RAD_OK;
     int can = 0;
@@ -164,7 +176,7 @@ int d_enable_peer(int self, int peer) {
     CUDA_NOTE(cudaSetDevice(prev));
     if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled)
         return cuda_fail(e, "cudaDeviceEnablePeerAccess");
-    return RAD_OK;
+    return vmm_on_peer_enabled(self, peer);
 }
 
 int d_pci_address(int device, char* out, int cap) {
@@ -507,32 +519,546 @@ int d_memcpy_list_async(const RadCopySeg* segs, int n, unsigned /*flags*/, RadSt
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ Elastic VMem (CUDA Driver VMM)
+ *
+ * Loaded dynamically from libcuda.so.1 so build containers without an NVIDIA driver link cleanly
+ * while runtime environments (RTX PRO 6000 96 GB & RTX 5070 Ti 16 GB) get full cuMemCreate /
+ * cuMemAddressReserve / cuMemMap / cuMemSetAccess slab lending. */
+
+struct CudaVmmApi {
+    CUresult (*init)(unsigned int) = nullptr;
+    CUresult (*device_get)(CUdevice*, int) = nullptr;
+    CUresult (*device_get_attr)(int*, CUdevice_attribute, CUdevice) = nullptr;
+    CUresult (*mem_get_granularity)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags) = nullptr;
+    CUresult (*mem_addr_reserve)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long) = nullptr;
+    CUresult (*mem_addr_free)(CUdeviceptr, size_t) = nullptr;
+    CUresult (*mem_create)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long) = nullptr;
+    CUresult (*mem_map)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long) = nullptr;
+    CUresult (*mem_unmap)(CUdeviceptr, size_t) = nullptr;
+    CUresult (*mem_release)(CUmemGenericAllocationHandle) = nullptr;
+    CUresult (*mem_set_access)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) = nullptr;
+    CUresult (*primary_ctx_retain)(CUcontext*, CUdevice) = nullptr;
+    CUresult (*get_error_string)(CUresult, const char**) = nullptr;
+    std::atomic<bool> ready { false };
+};
+
+CudaVmmApi     g_vmm;
+std::once_flag g_vmm_once;
+
+struct CudaVRes {
+    uintptr_t base;
+    uintptr_t end;
+    int       dev;
+};
+
+struct CudaVMap {
+    CUmemGenericAllocationHandle handle;
+    int64_t                      bytes;
+    int                          dev;
+};
+
+constexpr int kVmmMaxDevs = 64;
+
+/* Leaky heap singleton avoids static-destruction-order hazards at process exit. */
+struct VmmState {
+    std::mutex                                    mu;
+    std::vector<CudaVRes>                         vres;
+    std::map<uintptr_t, CudaVMap>                 vmaps;
+    std::array<std::atomic<int64_t>, kVmmMaxDevs> gran_cache;
+    std::array<std::atomic<bool>, kVmmMaxDevs>    ctx_retained;
+    std::array<uint64_t, kVmmMaxDevs>             peer_mask;
+
+    VmmState() {
+        for (auto& g : gran_cache) g.store(-1, std::memory_order_relaxed);
+        for (auto& c : ctx_retained) c.store(false, std::memory_order_relaxed);
+        peer_mask.fill(0);
+    }
+};
+
+VmmState& vmm_state() {
+    static VmmState* s = new VmmState();
+    return *s;
+}
+
+bool ensure_cuda_vmm() {
+    std::call_once(g_vmm_once, [] {
+        void* lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!lib) lib = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!lib) return;
+        auto load = [&](auto& fn, const char* name) -> bool {
+            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(lib, name));
+            return fn != nullptr;
+        };
+        const bool ok =
+            load(g_vmm.init,                "cuInit") &&
+            load(g_vmm.device_get,          "cuDeviceGet") &&
+            load(g_vmm.device_get_attr,     "cuDeviceGetAttribute") &&
+            load(g_vmm.mem_get_granularity, "cuMemGetAllocationGranularity") &&
+            load(g_vmm.mem_addr_reserve,    "cuMemAddressReserve") &&
+            load(g_vmm.mem_addr_free,       "cuMemAddressFree") &&
+            load(g_vmm.mem_create,          "cuMemCreate") &&
+            load(g_vmm.mem_map,             "cuMemMap") &&
+            load(g_vmm.mem_unmap,           "cuMemUnmap") &&
+            load(g_vmm.mem_release,         "cuMemRelease") &&
+            load(g_vmm.mem_set_access,      "cuMemSetAccess");
+        (void)load(g_vmm.primary_ctx_retain, "cuDevicePrimaryCtxRetain");
+        (void)load(g_vmm.get_error_string,   "cuGetErrorString");
+        if (!ok) return;
+        if (g_vmm.init(0) != CUDA_SUCCESS) return;
+        g_vmm.ready.store(true, std::memory_order_release);
+    });
+    return g_vmm.ready.load(std::memory_order_acquire);
+}
+
+bool ensure_vmm_primary_ctx(int dev) {
+    if (dev < 0 || dev >= kVmmMaxDevs) return false;
+    VmmState& st = vmm_state();
+    if (st.ctx_retained[static_cast<size_t>(dev)].load(std::memory_order_acquire)) return true;
+    if (!ensure_cuda_vmm()) return false;
+    CUdevice cu_dev = 0;
+    if (g_vmm.device_get(&cu_dev, dev) != CUDA_SUCCESS) return false;
+    if (g_vmm.primary_ctx_retain) {
+        CUcontext ctx = nullptr;
+        if (g_vmm.primary_ctx_retain(&ctx, cu_dev) != CUDA_SUCCESS) return false;
+    } else {
+        int prev = 0;
+        const bool had_prev = (cudaGetDevice(&prev) == cudaSuccess);
+        if (!had_prev) (void)cudaGetLastError();
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        if (had_prev && prev != dev) (void)cudaSetDevice(prev);
+    }
+    st.ctx_retained[static_cast<size_t>(dev)].store(true, std::memory_order_release);
+    return true;
+}
+
+int cu_fail(CUresult r, const char* who) {
+    const char* msg = "CUDA driver error";
+    if (g_vmm.get_error_string) (void)g_vmm.get_error_string(r, &msg);
+    device_set_error("%s: %s (%d)", who, msg ? msg : "unknown", static_cast<int>(r));
+    if (r == CUDA_ERROR_OUT_OF_MEMORY) return RAD_E_NOMEM;
+    if (r == CUDA_ERROR_INVALID_VALUE || r == CUDA_ERROR_INVALID_DEVICE) return RAD_E_INVAL;
+    if (r == CUDA_ERROR_NOT_SUPPORTED) return RAD_E_UNSUPPORTED;
+    return RAD_E_DEVICE;
+}
+
+bool vmm_range_ok(const void* addr, int64_t bytes, uintptr_t* lo_out, uintptr_t* hi_out) {
+    if (!addr || bytes <= 0) return false;
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(addr);
+    const uint64_t  u  = static_cast<uint64_t>(bytes);
+    if (u > static_cast<uint64_t>(UINTPTR_MAX - lo)) return false;
+    *lo_out = lo;
+    *hi_out = lo + static_cast<uintptr_t>(u);
+    return true;
+}
+
+int vmm_find_res_locked(const VmmState& st, uintptr_t lo, uintptr_t hi) {
+    for (const auto& r : st.vres) {
+        if (lo >= r.base && hi <= r.end) return r.dev;
+    }
+    return -1;
+}
+
+bool vmm_has_overlap_locked(const VmmState& st, uintptr_t lo, uintptr_t hi) {
+    auto it = st.vmaps.lower_bound(lo);
+    if (it != st.vmaps.end() && it->first < hi) return true;
+    if (it != st.vmaps.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + static_cast<uintptr_t>(prev->second.bytes) > lo) return true;
+    }
+    return false;
+}
+
+CUresult vmm_set_access_locked(const VmmState& st, uintptr_t lo, size_t bytes, int owner_dev) {
+    CUmemAccessDesc acc[kVmmMaxDevs];
+    size_t n_acc = 0;
+    acc[n_acc].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    acc[n_acc].location.id   = owner_dev;
+    acc[n_acc].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    ++n_acc;
+    if (owner_dev >= 0 && owner_dev < kVmmMaxDevs) {
+        uint64_t mask = st.peer_mask[static_cast<size_t>(owner_dev)];
+        for (int p = 0; p < kVmmMaxDevs && mask; ++p) {
+            if ((mask & (1ull << p)) && p != owner_dev) {
+                acc[n_acc].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                acc[n_acc].location.id   = p;
+                acc[n_acc].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                ++n_acc;
+            }
+            mask &= ~(1ull << p);
+        }
+    }
+    return g_vmm.mem_set_access(static_cast<CUdeviceptr>(lo), bytes, acc, n_acc);
+}
+
+int64_t vmm_granularity_for(int dev) {
+    if (dev < 0 || dev >= kVmmMaxDevs || !ensure_cuda_vmm()) return 0;
+    VmmState& st = vmm_state();
+    const int64_t cached = st.gran_cache[static_cast<size_t>(dev)].load(std::memory_order_acquire);
+    if (cached >= 0) return cached;
+
+    CUdevice cu_dev = 0;
+    int vmm_ok = 0;
+    if (g_vmm.device_get(&cu_dev, dev) != CUDA_SUCCESS ||
+        g_vmm.device_get_attr(&vmm_ok, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu_dev) != CUDA_SUCCESS ||
+        !vmm_ok) {
+        st.gran_cache[static_cast<size_t>(dev)].store(0, std::memory_order_release);
+        return 0;
+    }
+    CUmemAllocationProp prop {};
+    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id   = dev;
+    size_t gran = 0;
+    if (g_vmm.mem_get_granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS ||
+        gran == 0 || gran > static_cast<size_t>(INT64_MAX)) {
+        st.gran_cache[static_cast<size_t>(dev)].store(0, std::memory_order_release);
+        return 0;
+    }
+    const int64_t g = static_cast<int64_t>(gran);
+    const int64_t pool_align = static_cast<int64_t>(RAD_ALIGN_POOL);
+    const int64_t div = std::gcd(g, pool_align);
+    const int64_t mult = pool_align / div;
+    if (g > INT64_MAX / mult) {
+        st.gran_cache[static_cast<size_t>(dev)].store(0, std::memory_order_release);
+        return 0;
+    }
+    const int64_t result = g * mult;
+    st.gran_cache[static_cast<size_t>(dev)].store(result, std::memory_order_release);
+    return result;
+}
+
+int vmm_on_peer_enabled(int self, int peer) {
+    if (self < 0 || self >= kVmmMaxDevs || peer < 0 || peer >= kVmmMaxDevs || self == peer) return RAD_OK;
+    if (vmm_granularity_for(self) <= 0) {
+        VmmState& st = vmm_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        for (const auto& kv : st.vmaps) {
+            if (kv.second.dev == peer) {
+                device_set_error("rad_dev_enable_peer(%d, %d): device %d does not support VMM peer access",
+                                 self, peer, self);
+                return RAD_E_UNSUPPORTED;
+            }
+        }
+        return RAD_OK;
+    }
+    if (!ensure_vmm_primary_ctx(self)) {
+        device_set_error("rad_dev_enable_peer(%d, %d): failed to retain primary context on device %d",
+                         self, peer, self);
+        return RAD_E_DEVICE;
+    }
+    VmmState& st = vmm_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    const uint64_t old_mask = st.peer_mask[static_cast<size_t>(peer)];
+    if ((old_mask & (1ull << self)) != 0u) return RAD_OK;
+    st.peer_mask[static_cast<size_t>(peer)] = old_mask | (1ull << self);
+    std::vector<std::pair<uintptr_t, size_t>> updated;
+    for (const auto& kv : st.vmaps) {
+        if (kv.second.dev == peer) {
+            const CUresult r = vmm_set_access_locked(st, kv.first, static_cast<size_t>(kv.second.bytes), peer);
+            if (r != CUDA_SUCCESS) {
+                st.peer_mask[static_cast<size_t>(peer)] = old_mask;
+                for (const auto& u : updated) {
+                    (void)vmm_set_access_locked(st, u.first, u.second, peer);
+                }
+                return cu_fail(r, "cuMemSetAccess(peer)");
+            }
+            updated.push_back({ kv.first, static_cast<size_t>(kv.second.bytes) });
+        }
+    }
+    return RAD_OK;
+}
+
+int64_t d_vmem_granularity(void) {
+    if (!ensure_cuda_vmm()) return 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kVmmMaxDevs) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return vmm_granularity_for(dev);
+}
+
+void* d_vmem_reserve(int64_t bytes, int64_t align) {
+    if (bytes <= 0 || align < 0 || !ensure_cuda_vmm()) return nullptr;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kVmmMaxDevs) {
+        (void)cudaGetLastError();
+        device_set_error("vmem_reserve(%lld): no active CUDA device", (long long)bytes);
+        return nullptr;
+    }
+    const int64_t gran = vmm_granularity_for(dev);
+    if (gran <= 0 || (bytes % gran) != 0) {
+        device_set_error("vmem_reserve(%lld): bytes must be a multiple of granularity %lld",
+                         (long long)bytes, (long long)gran);
+        return nullptr;
+    }
+    if (!ensure_vmm_primary_ctx(dev)) {
+        device_set_error("vmem_reserve(%lld): failed to retain CUDA primary context on device %d",
+                         (long long)bytes, dev);
+        return nullptr;
+    }
+    /* CUDA cuMemAddressReserve requires alignment to be a power-of-two multiple of gran. */
+    size_t al = static_cast<size_t>(gran);
+    if (align > 0) {
+        uint64_t a = static_cast<uint64_t>(align);
+        if ((a & (a - 1u)) != 0u) {
+            device_set_error("vmem_reserve(%lld): non-power-of-two align %lld", (long long)bytes, (long long)align);
+            return nullptr;
+        }
+        if (a < static_cast<uint64_t>(gran)) a = static_cast<uint64_t>(gran);
+        al = static_cast<size_t>(a);
+    }
+    VmmState& st = vmm_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    CUdeviceptr ptr = 0;
+    const CUresult r = g_vmm.mem_addr_reserve(&ptr, static_cast<size_t>(bytes), al, 0, 0);
+    if (r != CUDA_SUCCESS || ptr == 0) {
+        (void)cu_fail(r, "cuMemAddressReserve");
+        return nullptr;
+    }
+    const uintptr_t base = static_cast<uintptr_t>(ptr);
+    try {
+        st.vres.push_back(CudaVRes{ base, base + static_cast<uintptr_t>(bytes), dev });
+    } catch (const std::bad_alloc&) {
+        (void)g_vmm.mem_addr_free(ptr, static_cast<size_t>(bytes));
+        device_set_error("vmem_reserve(%lld): host OOM tracking reservation", (long long)bytes);
+        return nullptr;
+    }
+    return reinterpret_cast<void*>(base);
+}
+
+void d_vmem_release(void* base, int64_t bytes) {
+    uintptr_t lo = 0, hi = 0;
+    if (!vmm_range_ok(base, bytes, &lo, &hi) || !ensure_cuda_vmm()) return;
+    VmmState& st = vmm_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    size_t res_idx = st.vres.size();
+    for (size_t i = 0; i < st.vres.size(); ++i) {
+        if (st.vres[i].base == lo && st.vres[i].end == hi) {
+            res_idx = i;
+            break;
+        }
+    }
+    if (res_idx == st.vres.size()) {
+        RAD_WARN("device(cuda): vmem_release(%p, %lld) does not match any live reservation",
+                 base, (long long)bytes);
+        return;
+    }
+    /* Defensively unmap & release any lingering committed ranges inside [lo, hi). */
+    auto it = st.vmaps.lower_bound(lo);
+    while (it != st.vmaps.end() && it->first < hi) {
+        const CUresult ur = g_vmm.mem_unmap(static_cast<CUdeviceptr>(it->first),
+                                            static_cast<size_t>(it->second.bytes));
+        if (ur == CUDA_SUCCESS) {
+            (void)g_vmm.mem_release(it->second.handle);
+            it = st.vmaps.erase(it);
+        } else {
+            RAD_WARN("device(cuda): vmem_release cleanup cuMemUnmap(%p, %lld) failed (%d)",
+                     reinterpret_cast<void*>(it->first), (long long)it->second.bytes, static_cast<int>(ur));
+            return;
+        }
+    }
+    const CUresult r = g_vmm.mem_addr_free(static_cast<CUdeviceptr>(lo), static_cast<size_t>(bytes));
+    if (r == CUDA_SUCCESS) {
+        st.vres.erase(st.vres.begin() + static_cast<ptrdiff_t>(res_idx));
+    } else {
+        RAD_WARN("device(cuda): cuMemAddressFree(%p, %lld) failed (%d)",
+                 base, (long long)bytes, static_cast<int>(r));
+    }
+}
+
+int d_vmem_commit_units(void* addr, int64_t bytes, int64_t unit) {
+    uintptr_t lo = 0, hi = 0;
+    if (!vmm_range_ok(addr, bytes, &lo, &hi) || unit <= 0 || (bytes % unit) != 0) return RAD_E_INVAL;
+    if (!ensure_cuda_vmm()) return RAD_E_UNSUPPORTED;
+
+    VmmState& st = vmm_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    const int dev = vmm_find_res_locked(st, lo, hi);
+    if (dev < 0) {
+        device_set_error("vmem_commit(%p, %lld): range outside any live reservation", addr, (long long)bytes);
+        return RAD_E_INVAL;
+    }
+    const int64_t gran = vmm_granularity_for(dev);
+    if (gran <= 0 || (unit % gran) != 0) {
+        device_set_error("vmem_commit(%p, %lld): unit %lld must be a positive multiple of granularity %lld",
+                         addr, (long long)bytes, (long long)unit, (long long)gran);
+        return RAD_E_INVAL;
+    }
+    if (!ensure_vmm_primary_ctx(dev)) {
+        device_set_error("vmem_commit(%p, %lld): failed to retain CUDA primary context on device %d",
+                         addr, (long long)bytes, dev);
+        return RAD_E_DEVICE;
+    }
+    if (vmm_has_overlap_locked(st, lo, hi)) {
+        device_set_error("vmem_commit(%p, %lld): range overlaps an already-committed mapping", addr, (long long)bytes);
+        return RAD_E_INVAL;
+    }
+
+    CUmemAllocationProp prop {};
+    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id   = dev;
+
+    const int64_t n_units = bytes / unit;
+    std::vector<CUmemGenericAllocationHandle> handles;
+    try {
+        handles.reserve(static_cast<size_t>(n_units));
+    } catch (const std::bad_alloc&) {
+        return RAD_E_NOMEM;
+    }
+    auto rollback = [&] {
+        if (!handles.empty()) {
+            (void)g_vmm.mem_unmap(static_cast<CUdeviceptr>(lo),
+                                  handles.size() * static_cast<size_t>(unit));
+            for (const auto h : handles) (void)g_vmm.mem_release(h);
+        }
+    };
+
+    for (int64_t i = 0; i < n_units; ++i) {
+        CUmemGenericAllocationHandle h = 0;
+        CUresult r = g_vmm.mem_create(&h, static_cast<size_t>(unit), &prop, 0);
+        if (r != CUDA_SUCCESS) {
+            rollback();
+            return cu_fail(r, "cuMemCreate");
+        }
+        const CUdeviceptr dptr = static_cast<CUdeviceptr>(lo + static_cast<uintptr_t>(i * unit));
+        r = g_vmm.mem_map(dptr, static_cast<size_t>(unit), 0, h, 0);
+        if (r != CUDA_SUCCESS) {
+            (void)g_vmm.mem_release(h);
+            rollback();
+            return cu_fail(r, "cuMemMap");
+        }
+        handles.push_back(h);
+    }
+
+    const CUresult ar = vmm_set_access_locked(st, lo, static_cast<size_t>(bytes), dev);
+    if (ar != CUDA_SUCCESS) {
+        rollback();
+        return cu_fail(ar, "cuMemSetAccess");
+    }
+
+    int64_t inserted = 0;
+    try {
+        for (int64_t i = 0; i < n_units; ++i) {
+            st.vmaps.emplace(lo + static_cast<uintptr_t>(i * unit),
+                             CudaVMap{ handles[static_cast<size_t>(i)], unit, dev });
+            ++inserted;
+        }
+    } catch (const std::bad_alloc&) {
+        for (int64_t i = 0; i < inserted; ++i) {
+            st.vmaps.erase(lo + static_cast<uintptr_t>(i * unit));
+        }
+        rollback();
+        return RAD_E_NOMEM;
+    }
+    return 1;  /* conservative: caller must not assume zero-fill */
+}
+
+int d_vmem_commit(void* addr, int64_t bytes) {
+    return d_vmem_commit_units(addr, bytes, bytes);
+}
+
+int d_vmem_decommit(void* addr, int64_t bytes) {
+    uintptr_t lo = 0, hi = 0;
+    if (!vmm_range_ok(addr, bytes, &lo, &hi)) return RAD_E_INVAL;
+    if (!ensure_cuda_vmm()) return RAD_E_UNSUPPORTED;
+
+    VmmState& st = vmm_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto it = st.vmaps.lower_bound(lo);
+    if (it != st.vmaps.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + static_cast<uintptr_t>(prev->second.bytes) > lo) {
+            device_set_error("vmem_decommit(%p, %lld): partial leading mapping overlap", addr, (long long)bytes);
+            return RAD_E_INVAL;
+        }
+    }
+    uintptr_t cursor = lo;
+    auto scan = it;
+    while (scan != st.vmaps.end() && scan->first < hi) {
+        if (scan->first != cursor) {
+            device_set_error("vmem_decommit(%p, %lld): unmapped gap inside decommit range", addr, (long long)bytes);
+            return RAD_E_INVAL;
+        }
+        const uintptr_t end = scan->first + static_cast<uintptr_t>(scan->second.bytes);
+        if (end > hi) {
+            device_set_error("vmem_decommit(%p, %lld): partial trailing mapping overlap", addr, (long long)bytes);
+            return RAD_E_INVAL;
+        }
+        cursor = end;
+        ++scan;
+    }
+    if (cursor != hi || it == scan) {
+        device_set_error("vmem_decommit(%p, %lld): range is not fully committed", addr, (long long)bytes);
+        return RAD_E_INVAL;
+    }
+
+    const CUresult ur = g_vmm.mem_unmap(static_cast<CUdeviceptr>(lo), static_cast<size_t>(bytes));
+    if (ur != CUDA_SUCCESS) return cu_fail(ur, "cuMemUnmap");
+
+    int rc = RAD_OK;
+    while (it != scan) {
+        const CUresult rr = g_vmm.mem_release(it->second.handle);
+        if (rr != CUDA_SUCCESS && rc == RAD_OK) rc = cu_fail(rr, "cuMemRelease");
+        it = st.vmaps.erase(it);
+    }
+    return rc;
+}
+
+int d_vmem_protect(void* addr, int64_t bytes) {
+    /* Access is granted atomically inside d_vmem_commit / d_vmem_commit_units (and updated on
+     * d_enable_peer), so vmem_protect is an O(1) idempotent validation check matching aql.cpp. */
+    uintptr_t lo = 0, hi = 0;
+    if (!vmm_range_ok(addr, bytes, &lo, &hi)) return RAD_E_INVAL;
+    if (!ensure_cuda_vmm()) return RAD_E_UNSUPPORTED;
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ backend table */
 
 const DeviceBackend g_cuda = {
-    "cuda",
-    d_count, d_set, d_props, d_enable_peer,
-    d_alloc, d_free, d_host_ptr, d_device_ptr,
-    d_stream_create, d_stream_destroy, d_stream_sync,
-    d_event_create, d_event_destroy, d_event_record, d_event_wait,
-    d_event_query, d_event_sync, d_event_elapsed_ms,
-    d_host_wrote,
-    d_memcpy_async, d_memcpy_2d_async, d_memset_async,
-    d_memcpy_ranges_async, d_memcpy_list_async,
-    nullptr, nullptr,  /* link_hold, link_gate */
-    /* Recorded passes (CUDA Graphs): null in Phase 1; Phase 2 will wire per-stretch sub-graph
-     * capture respecting tape_mark/tape_pause and async-safe deferred graph destruction. */
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    /* Elastic VMem: null in Phase 1 (pools sized dynamically from cudaMemGetInfo at bringup;
-     * Phase 2 will wire CUDA Driver VMM cuMemCreate/cuMemMap for 16 GB slab lending). */
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    d_vram_used,
-    nullptr, nullptr,  /* code_mark, code_runs */
-    d_integrated,
-    d_peer_access,
-    d_pci_address,
-    d_runtime_version,
-    d_dma_lane,
+    .name                = "cuda",
+    .count               = d_count,
+    .set                 = d_set,
+    .props               = d_props,
+    .enable_peer         = d_enable_peer,
+    .alloc               = d_alloc,
+    .free                = d_free,
+    .host_ptr            = d_host_ptr,
+    .device_ptr          = d_device_ptr,
+    .stream_create       = d_stream_create,
+    .stream_destroy      = d_stream_destroy,
+    .stream_sync         = d_stream_sync,
+    .event_create        = d_event_create,
+    .event_destroy       = d_event_destroy,
+    .event_record        = d_event_record,
+    .event_wait          = d_event_wait,
+    .event_query         = d_event_query,
+    .event_sync          = d_event_sync,
+    .event_elapsed_ms    = d_event_elapsed_ms,
+    .host_wrote          = d_host_wrote,
+    .memcpy_async        = d_memcpy_async,
+    .memcpy_2d_async     = d_memcpy_2d_async,
+    .memset_async        = d_memset_async,
+    .memcpy_ranges_async = d_memcpy_ranges_async,
+    .memcpy_list_async   = d_memcpy_list_async,
+    .vmem_granularity    = d_vmem_granularity,
+    .vmem_reserve        = d_vmem_reserve,
+    .vmem_release        = d_vmem_release,
+    .vmem_commit         = d_vmem_commit,
+    .vmem_decommit       = d_vmem_decommit,
+    .vmem_protect        = d_vmem_protect,
+    .vram_used           = d_vram_used,
+    .integrated          = d_integrated,
+    .peer_access         = d_peer_access,
+    .pci_address         = d_pci_address,
+    .runtime_version     = d_runtime_version,
+    .dma_lane            = d_dma_lane,
+    .vmem_commit_units   = d_vmem_commit_units,
 };
 
 }  /* namespace */
