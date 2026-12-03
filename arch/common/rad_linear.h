@@ -2163,20 +2163,23 @@ inline rad_op decl_gated_fold_iqr(RadBuilder* b, int64_t rows, int64_t N, int64_
     if (rows <= 0 || N % 256 || K % 256) return 0;
     if (!rad_op_declared(b, "gemm_nt_q_gated")) return 0;
     const int64_t hi = rows < 16 ? rows : 16;
+    /* RAD_OP_OPT probes the active backend's domain without recording Program::misses, so GPU
+     * backends without an IQR gated kernel (e.g. libbw, libr3d) fall back cleanly with zero
+     * device_holes() and zero host pinning. */
     const rad_op raw = limit > 0.0
-        ? RAD_OP(b, "gemm_nt_q_gated",
-                 RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
-                            RAD_INT("group", RAD_SCALE_GROUP),
-                            RAD_STR("dtype", "i8a8h"),
-                            RAD_STR("act", "silu"),
-                            RAD_F64("limit", limit)),
-                 RAD_WEIGHTS(w, ws))
-        : RAD_OP(b, "gemm_nt_q_gated",
-                 RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
-                            RAD_INT("group", RAD_SCALE_GROUP),
-                            RAD_STR("dtype", "i8a8h"),
-                            RAD_STR("act", "silu")),
-                 RAD_WEIGHTS(w, ws));
+        ? RAD_OP_OPT(b, "gemm_nt_q_gated",
+                     RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
+                                RAD_INT("group", RAD_SCALE_GROUP),
+                                RAD_STR("dtype", "i8a8h"),
+                                RAD_STR("act", "silu"),
+                                RAD_F64("limit", limit)),
+                     RAD_WEIGHTS(w, ws))
+        : RAD_OP_OPT(b, "gemm_nt_q_gated",
+                     RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
+                                RAD_INT("group", RAD_SCALE_GROUP),
+                                RAD_STR("dtype", "i8a8h"),
+                                RAD_STR("act", "silu")),
+                     RAD_WEIGHTS(w, ws));
     if (!raw || !rad_op_resolved(b, raw)) return 0;
     const rad_op op = rw(b, raw, reads, writes);
     if (op) *gated_rows = hi;

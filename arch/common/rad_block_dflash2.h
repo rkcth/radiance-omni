@@ -273,7 +273,7 @@ struct Dflash2 {
     Wire    w{};
     int     first_layer = 0;   /* absolute, for the KV group's layer_slot lookup */
     int64_t qrows = 0, crows = 0, srows = 0;
-    int64_t gated_rows = 0;    /* the band op_gug was declared over; 0 when there is no fold */
+    int64_t gated_rows[MAX_LAYERS] = {};    /* per-layer band op_gug was declared over; 0 if none */
     rad_kvgroup kv = 0;
     /* Optional second KV group for layers selected by cfg.full_attn_mask (set by the plugin before
      * declare() to split sliding vs full-attention drafter layers into separate KV pools). */
@@ -783,15 +783,19 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     }
     /* In place, like the per-head q/k norms below: a row's scale is computed before the row is
      * written. */
-    /* Context hidden_norm + quantize fused into one launch where a library serves it. */
+    /* Context hidden_norm + quantize fused into one launch where a library serves it.
+     * Skipped for LiliCorr (cfg.lili): LiliCorr::step() reads the in-place normalized w.c on
+     * every query pass. For fp8 rmsnorm_quant_fp8, also require wadd == 0 so libr3d never aborts
+     * on non-zero wadd with null residual. */
     {
         const char* cnop = cfg.act_i8 ? "rmsnorm_had_quant_i8g" : "rmsnorm_quant_fp8";
-        if (!std::strcmp(g.dtype, "bf16") && (g.n_embd % qgr) == 0 && rad_op_declared(b, cnop)) {
-            const rad_op h = RAD_OP(b, cnop,
-                                    RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("n", g.n_embd),
-                                               RAD_F64("eps", g.eps), RAD_INT("group", qgr),
-                                               RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
-                                    RAD_WEIGHTS(w_hnorm));
+        if (!cfg.lili && !std::strcmp(g.dtype, "bf16") && (g.n_embd % qgr) == 0 &&
+            (cfg.act_i8 || g.wadd == 0.0f) && rad_op_declared(b, cnop)) {
+            const rad_op h = RAD_OP_OPT(b, cnop,
+                                        RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("n", g.n_embd),
+                                                   RAD_F64("eps", g.eps), RAD_INT("group", qgr),
+                                                   RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                                        RAD_WEIGHTS(w_hnorm));
             if (h && rad_op_resolved(b, h))
                 op_cnorm_q = rw(b, h, {w.c}, {w.cq, w.cs});
         }
@@ -933,10 +937,10 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
          * for block-fp8 weights, IQR gated tile for IQR rotated weights (group 128). */
         if (!w_gu[i].mx && !w_gu[i].w8h)
             op_gug[i] = decl_gated_fold(b, qrows, 2 * g.n_ff, g.n_embd, w_gu[i].w, w_gu[i].s,
-                                        {w.h2q, w.h2s}, {w.ffq, w.ffs}, &gated_rows);
+                                        {w.h2q, w.h2s}, {w.ffq, w.ffs}, &gated_rows[i]);
         else if (!w_gu[i].mx && w_gu[i].iqr && w_gu[i].g8 == RAD_SCALE_GROUP)
             op_gug[i] = decl_gated_fold_iqr(b, qrows, 2 * g.n_ff, g.n_embd, w_gu[i].w, w_gu[i].s,
-                                            {w.h2q, w.h2s}, {w.ffq, w.ffs}, &gated_rows);
+                                            {w.h2q, w.h2s}, {w.ffq, w.ffs}, &gated_rows[i]);
         op_dn[i] = w_dn[i].gemm(b, qrows, g.n_embd, g.n_ff, {w.ffq, w.ffs}, {w.h});
     }
 
@@ -1004,11 +1008,12 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
      * two rmsnorms, the two ropes and kv_store (docs/OPS.md), which stay declared beside it for
      * a library that does not. No YaRN (the fold takes none). */
     {
-        /* Only for a shape a library serves: an op declared for one that resolves to no device
-         * kernel is a hole that refuses startup (Program::device_holes), whether or not it is
-         * issued, so the block asks within libr4d's span for the fold (head_dim 128, 256 or 512,
-         * bf16 rows, either cache). */
-        const bool fold_shape = (g.head_dim == 128 || g.head_dim == 256 || g.head_dim == 512) &&
+        /* Ask within the served span (head_dim 128 for bf16/i8 KV, or 256/512 for any KV),
+         * using RAD_OP_OPT so libraries lacking a head_dim/kv_dtype combination record zero
+         * Program::device_holes() misses and fall back cleanly. */
+        const bool hd128_kv = !std::strcmp(g.kv_dtype, "bf16") || !std::strcmp(g.kv_dtype, "i8");
+        const bool fold_shape = ((g.head_dim == 128 && hd128_kv) || g.head_dim == 256 ||
+                                 g.head_dim == 512) &&
                                 !std::strcmp(g.dtype, "bf16");
         if (fold_shape && g.yarn.factor == 0.0f &&
             rad_op_declared(b, "qkv_norm_rope_kv_store")) {
@@ -1017,28 +1022,28 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                 const int i = (int)l;
                 const bool no_rope = (cfg.no_rope_mask & (1u << i)) != 0;
                 op_qkr[i] = no_rope
-                    ? RAD_OP(b, "qkv_norm_rope_kv_store",
-                             RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("head_dim", g.head_dim),
-                                        RAD_INT("n_head", g.n_head),
-                                        RAD_INT("n_head_kv", g.n_head_kv),
-                                        RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
-                                        RAD_F64("scale", g.rope_scale), RAD_STR("mode", "neox"),
-                                        RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype),
-                                        RAD_INT("v_norm", 0), RAD_INT("rotary_dim", 0),
-                                        RAD_INT("block_size", bsz),
-                                        RAD_STR("kv_dtype", g.kv_dtype)),
-                             RAD_WEIGHTS(w_qn[i], w_kn[i]))
-                    : RAD_OP(b, "qkv_norm_rope_kv_store",
-                             RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("head_dim", g.head_dim),
-                                        RAD_INT("n_head", g.n_head),
-                                        RAD_INT("n_head_kv", g.n_head_kv),
-                                        RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
-                                        RAD_F64("scale", g.rope_scale), RAD_STR("mode", "neox"),
-                                        RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype),
-                                        RAD_INT("v_norm", 0),
-                                        RAD_INT("block_size", bsz),
-                                        RAD_STR("kv_dtype", g.kv_dtype)),
-                             RAD_WEIGHTS(w_qn[i], w_kn[i]));
+                    ? RAD_OP_OPT(b, "qkv_norm_rope_kv_store",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("head_dim", g.head_dim),
+                                            RAD_INT("n_head", g.n_head),
+                                            RAD_INT("n_head_kv", g.n_head_kv),
+                                            RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
+                                            RAD_F64("scale", g.rope_scale), RAD_STR("mode", "neox"),
+                                            RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype),
+                                            RAD_INT("v_norm", 0), RAD_INT("rotary_dim", 0),
+                                            RAD_INT("block_size", bsz),
+                                            RAD_STR("kv_dtype", g.kv_dtype)),
+                                 RAD_WEIGHTS(w_qn[i], w_kn[i]))
+                    : RAD_OP_OPT(b, "qkv_norm_rope_kv_store",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("head_dim", g.head_dim),
+                                            RAD_INT("n_head", g.n_head),
+                                            RAD_INT("n_head_kv", g.n_head_kv),
+                                            RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
+                                            RAD_F64("scale", g.rope_scale), RAD_STR("mode", "neox"),
+                                            RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype),
+                                            RAD_INT("v_norm", 0),
+                                            RAD_INT("block_size", bsz),
+                                            RAD_STR("kv_dtype", g.kv_dtype)),
+                                 RAD_WEIGHTS(w_qn[i], w_kn[i]));
                 if (!op_qkr[i] || !rad_op_resolved(b, op_qkr[i])) {
                     for (int j = 0; j <= i; ++j) op_qkr[j] = 0;
                     break;
@@ -1051,26 +1056,26 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                 const int i = (int)l;
                 const bool no_rope = (cfg.no_rope_mask & (1u << i)) != 0;
                 op_cqkr[i] = no_rope
-                    ? RAD_OP(b, "qkv_norm_rope_kv_store",
-                             RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("head_dim", g.head_dim),
-                                        RAD_INT("n_head", 0), RAD_INT("n_head_kv", g.n_head_kv),
-                                        RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
-                                        RAD_F64("scale", g.rope_scale), RAD_STR("mode", "neox"),
-                                        RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype),
-                                        RAD_INT("v_norm", 0), RAD_INT("rotary_dim", 0),
-                                        RAD_INT("block_size", bsz),
-                                        RAD_STR("kv_dtype", g.kv_dtype)),
-                             RAD_WEIGHTS(w_kn[i], w_kn[i]))
-                    : RAD_OP(b, "qkv_norm_rope_kv_store",
-                             RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("head_dim", g.head_dim),
-                                        RAD_INT("n_head", 0), RAD_INT("n_head_kv", g.n_head_kv),
-                                        RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
-                                        RAD_F64("scale", g.rope_scale), RAD_STR("mode", "neox"),
-                                        RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype),
-                                        RAD_INT("v_norm", 0),
-                                        RAD_INT("block_size", bsz),
-                                        RAD_STR("kv_dtype", g.kv_dtype)),
-                             RAD_WEIGHTS(w_kn[i], w_kn[i]));
+                    ? RAD_OP_OPT(b, "qkv_norm_rope_kv_store",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("head_dim", g.head_dim),
+                                            RAD_INT("n_head", 0), RAD_INT("n_head_kv", g.n_head_kv),
+                                            RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
+                                            RAD_F64("scale", g.rope_scale), RAD_STR("mode", "neox"),
+                                            RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype),
+                                            RAD_INT("v_norm", 0), RAD_INT("rotary_dim", 0),
+                                            RAD_INT("block_size", bsz),
+                                            RAD_STR("kv_dtype", g.kv_dtype)),
+                                 RAD_WEIGHTS(w_kn[i], w_kn[i]))
+                    : RAD_OP_OPT(b, "qkv_norm_rope_kv_store",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("head_dim", g.head_dim),
+                                            RAD_INT("n_head", 0), RAD_INT("n_head_kv", g.n_head_kv),
+                                            RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
+                                            RAD_F64("scale", g.rope_scale), RAD_STR("mode", "neox"),
+                                            RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype),
+                                            RAD_INT("v_norm", 0),
+                                            RAD_INT("block_size", bsz),
+                                            RAD_STR("kv_dtype", g.kv_dtype)),
+                                 RAD_WEIGHTS(w_kn[i], w_kn[i]));
                 if (!op_cqkr[i] || !rad_op_resolved(b, op_cqkr[i])) {
                     for (int j = 0; j <= i; ++j) op_cqkr[j] = 0;
                     break;
@@ -1538,7 +1543,7 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, fconv[i], T, brows(w.h, T), bcol(w.coef, 0, half, T),
                     wrow_slice(w_fcb[i], 0, 1, cfg.taps * g.n_embd), brows(w.h2, T));
         RAD_ISSUE_N(c, op_qh2, T, brows(w.h2, T), brows(w.h2q, T), brows(w.h2s, T));
-        if (op_gug[i] && T <= gated_rows) {
+        if (op_gug[i] && T <= gated_rows[i]) {
             RAD_ISSUE_N(c, op_gug[i], T, brows(w.h2q, T), brows(w.h2s, T),
                         RAD_W(w_gu[i].w), RAD_W(w_gu[i].s), brows(w.ffq, T), brows(w.ffs, T),
                         RAD_NONE);

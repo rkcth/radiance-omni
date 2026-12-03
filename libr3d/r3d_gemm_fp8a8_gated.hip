@@ -534,7 +534,9 @@ extern "C" int r3d_rad_gemm_nt_q_gated(const RadArgs* a, RadStream s)
      * `mode` fallback. */
     const int act = r3d_act_code(a, "act", nullptr, -1);
     if (act != R3D_ACT_SILU && act != R3D_ACT_SIGMOID) return R3D_NO(RAD_E_INVAL);
-    if (r3d_getf(a, "limit", 0.0) > 0.0) return R3D_NO(RAD_E_UNSUPPORTED);
+    const double lim = r3d_getf(a, "limit", 0.0);
+    if (!std::isfinite(lim) || lim < 0.0) return R3D_NO(RAD_E_INVAL);
+    if (lim > 0.0) return R3D_NO(RAD_E_UNSUPPORTED);
 
     const long long K = r3d_geti_or(a, "K", r3d_dim(B, (int)B->rank - 1));
     const long long N = r3d_geti_or(a, "N", r3d_dim(B, (int)B->rank - 2));

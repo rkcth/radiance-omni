@@ -2030,6 +2030,10 @@ static const RadOpSchema kSchemas[] = {
       nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr, fn, nullptr, nullptr, nullptr,           \
       nullptr, nullptr, nullptr, caps }
 
+static const RadConstraint cGemmQGatedFp8[] = {
+    { "dtype", RAD_C_IN, 0, "fp8a8" },
+};
+
 /* ---- the codebook experts' layout hooks, on moe_gemm_q and moe_gemm_q_mod4
  *
  * A codebook expert's codes view (`codes,table`) and two-level scale view (`scale,scale.1`) are
@@ -2481,10 +2485,10 @@ SIMPLE("avx_lora_expand", "lora_expand", "gemm",
 SIMPLE("avx_lora_expand_mm", "lora_expand_mm", "gemm",
        "y += scale * (bf16(t) B[slot]^T) per row, base rows untouched",
        "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y", L(lora_expand_mm)),
-SIMPLE("avx_gemm_nt_q_gated", "gemm_nt_q_gated", "gemm",
-       "gemm_nt_q over a gate_up plane with the gated E4M3 quantiser in the epilogue",
-       "i8 / fp8 / float A; w4, w2, mxfp4, i8 or float B; fp8_e4m3 out, f32 scale",
-       L(gemm_nt_q_gated)),
+ROW("avx_gemm_nt_q_gated", "gemm_nt_q_gated", "gemm",
+    "gemm_nt_q over a gate_up plane with the gated E4M3 quantiser in the epilogue",
+    "fp8_e4m3 operands, fp8_e4m3 out, f32 scale",
+    cGemmQGatedFp8, 1, L(gemm_nt_q_gated)),
 
 ROW("avx_attn_paged", "attn_paged", "attn",
     "paged causal / sliding-window attention, any query length",

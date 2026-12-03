@@ -617,6 +617,9 @@ enum class ReqState { Waiting, Running, Preempted, Finished, Failed, Cancelled }
 /* Maximum token length for a multi-token BPE `<think>` or `</think>` marker sequence
  * (e.g. `</` + `think` + `>` on models without a single special token ID). */
 static constexpr int kReasoningMaxSeq = 8;
+/* Maximum boundary-glued BPE token variants per end (e.g. `>\n`, `>\n\n`, `\n</`) accepted as
+ * equivalent when matching `<think>` / `</think>` in model output or prompt tail. */
+static constexpr int kReasoningMaxAlt = 8;
 
 /* Reasoning block delimiters as token ids. The block is either open at the start of the reply
  * (`starts_open`), or opened by `open` (or `open_seq`) as the first token(s); the first `close`
@@ -636,6 +639,16 @@ struct ReasoningSpan {
     int32_t close_seq[kReasoningMaxSeq] = {};
     uint8_t open_len  = 0;
     uint8_t close_len = 0;
+    /* Optional BPE boundary-glued first/last token variants (e.g. Ripple-65B's `>\n` = 397,
+     * `>\n\n` = 1363 beside `>` = 29, or `\n</` beside `</`). Checked by `matches_*_pos()`. */
+    int32_t open_first_alt[kReasoningMaxAlt]  = {};
+    int32_t open_last_alt[kReasoningMaxAlt]   = {};
+    int32_t close_first_alt[kReasoningMaxAlt] = {};
+    int32_t close_last_alt[kReasoningMaxAlt]  = {};
+    uint8_t open_first_alt_n  = 0;
+    uint8_t open_last_alt_n   = 0;
+    uint8_t close_first_alt_n = 0;
+    uint8_t close_last_alt_n  = 0;
 
     bool known() const { return close >= 0; }
     bool has_close_seq() const { return close >= 0 || close_len > 0; }
@@ -657,9 +670,74 @@ struct ReasoningSpan {
         if (idx < 0 || idx >= len) return -1;
         return (open_len > 0) ? open_seq[idx] : open;
     }
-    void set_close_seq(const int32_t* seq, int len) {
+    static void add_alt_entry(int32_t* arr, uint8_t* n, int32_t primary, int32_t tok) {
+        if (tok < 0 || tok == primary) return;
+        for (uint8_t i = 0; i < *n; ++i)
+            if (arr[i] == tok) return;
+        if (*n < (uint8_t)kReasoningMaxAlt) arr[(*n)++] = tok;
+    }
+    void add_open_first_alt(int32_t tok) {
+        const int len = effective_open_len();
+        if (len > 0) add_alt_entry(open_first_alt, &open_first_alt_n, effective_open_tok(0), tok);
+    }
+    void add_open_last_alt(int32_t tok) {
+        const int len = effective_open_len();
+        if (len > 0) add_alt_entry(open_last_alt, &open_last_alt_n, effective_open_tok(len - 1), tok);
+    }
+    void add_close_first_alt(int32_t tok) {
+        const int len = effective_close_len();
+        if (len > 0) add_alt_entry(close_first_alt, &close_first_alt_n, effective_close_tok(0), tok);
+    }
+    void add_close_last_alt(int32_t tok) {
+        const int len = effective_close_len();
+        if (len > 0) add_alt_entry(close_last_alt, &close_last_alt_n, effective_close_tok(len - 1), tok);
+    }
+    bool matches_open_pos(int idx, int32_t tok) const {
+        const int len = effective_open_len();
+        if (idx < 0 || idx >= len || tok < 0) return false;
+        if (tok == effective_open_tok(idx)) return true;
+        if (idx == 0) {
+            for (uint8_t i = 0; i < open_first_alt_n; ++i)
+                if (open_first_alt[i] == tok) return true;
+        }
+        if (idx == len - 1) {
+            for (uint8_t i = 0; i < open_last_alt_n; ++i)
+                if (open_last_alt[i] == tok) return true;
+        }
+        return false;
+    }
+    bool matches_close_pos(int idx, int32_t tok) const {
+        const int len = effective_close_len();
+        if (idx < 0 || idx >= len || tok < 0) return false;
+        if (tok == effective_close_tok(idx)) return true;
+        if (idx == 0) {
+            for (uint8_t i = 0; i < close_first_alt_n; ++i)
+                if (close_first_alt[i] == tok) return true;
+        }
+        if (idx == len - 1) {
+            for (uint8_t i = 0; i < close_last_alt_n; ++i)
+                if (close_last_alt[i] == tok) return true;
+        }
+        return false;
+    }
+    void clear_close_alts() {
+        close_first_alt_n = close_last_alt_n = 0;
+        for (int i = 0; i < kReasoningMaxAlt; ++i) {
+            close_first_alt[i] = 0;
+            close_last_alt[i] = 0;
+        }
+    }
+    void clear_open_alts() {
+        open_first_alt_n = open_last_alt_n = 0;
+        for (int i = 0; i < kReasoningMaxAlt; ++i) {
+            open_first_alt[i] = 0;
+            open_last_alt[i] = 0;
+        }
+    }
+    void set_close_seq(const int32_t* seq, int len, bool update_single = true) {
         close_len = 0;
         for (int i = 0; i < kReasoningMaxSeq; ++i) close_seq[i] = 0;
+        clear_close_alts();
         if (!seq || len <= 0) return;
         const int n = len <= kReasoningMaxSeq ? len : kReasoningMaxSeq;
         for (int i = 0; i < n; ++i) {
@@ -667,11 +745,12 @@ struct ReasoningSpan {
             close_seq[i] = seq[i];
         }
         close_len = (uint8_t)n;
-        if (n == 1 && close < 0) close = seq[0];
+        if (update_single && n == 1 && close < 0) close = seq[0];
     }
-    void set_open_seq(const int32_t* seq, int len) {
+    void set_open_seq(const int32_t* seq, int len, bool update_single = true) {
         open_len = 0;
         for (int i = 0; i < kReasoningMaxSeq; ++i) open_seq[i] = 0;
+        clear_open_alts();
         if (!seq || len <= 0) return;
         const int n = len <= kReasoningMaxSeq ? len : kReasoningMaxSeq;
         for (int i = 0; i < n; ++i) {
@@ -679,15 +758,34 @@ struct ReasoningSpan {
             open_seq[i] = seq[i];
         }
         open_len = (uint8_t)n;
-        if (n == 1 && open < 0) open = seq[0];
+        if (update_single && n == 1 && open < 0) open = seq[0];
+    }
+    void copy_close_from(const ReasoningSpan& src, bool update_single = true) {
+        const int cl = src.effective_close_len();
+        int32_t tmp[kReasoningMaxSeq];
+        for (int i = 0; i < cl; ++i) tmp[i] = src.effective_close_tok(i);
+        if (update_single) close = src.close;
+        set_close_seq(tmp, cl, update_single);
+        for (uint8_t i = 0; i < src.close_first_alt_n; ++i) add_close_first_alt(src.close_first_alt[i]);
+        for (uint8_t i = 0; i < src.close_last_alt_n; ++i)  add_close_last_alt(src.close_last_alt[i]);
+    }
+    void copy_open_from(const ReasoningSpan& src, bool update_single = true) {
+        const int ol = src.effective_open_len();
+        int32_t tmp[kReasoningMaxSeq];
+        for (int i = 0; i < ol; ++i) tmp[i] = src.effective_open_tok(i);
+        if (update_single) open = src.open;
+        set_open_seq(tmp, ol, update_single);
+        for (uint8_t i = 0; i < src.open_first_alt_n; ++i) add_open_first_alt(src.open_first_alt[i]);
+        for (uint8_t i = 0; i < src.open_last_alt_n; ++i)  add_open_last_alt(src.open_last_alt[i]);
     }
 };
 
 /* A reply's position relative to its ReasoningSpan, advanced one emitted token at a time. Shared
  * by the server's count, the sampler's budget, CAST phase tracking, and Stage-2 think_exit.
  * Supports both single-token (`close >= 0`) and multi-token BPE (`close_len > 1`) markers with
- * exact KMP-style rolling prefix matching so partial false prefixes (e.g. `</foo`) reset cleanly
- * and overlapping prefixes (e.g. `</</think>`) never miss a match. */
+ * exact KMP-style rolling prefix matching (including boundary-glued BPE variants such as `>\n` /
+ * `>\n\n` / `\n</`) so partial false prefixes (e.g. `</foo`) reset cleanly and overlapping prefixes
+ * (e.g. `</</think>`) never miss a match. */
 struct ReasoningCount {
     enum State : uint8_t { Lead, Think, Done };
     State   st = Lead;
@@ -695,18 +793,20 @@ struct ReasoningCount {
     int64_t body = 0;             /* the tokens between the markers, which a budget limits */
     uint8_t open_matched = 0;     /* partial prefix match progress for multi-token open_seq */
     uint8_t close_matched = 0;    /* partial prefix match progress for multi-token close_seq */
+    int32_t close_hist[kReasoningMaxSeq] = {}; /* actual tokens matched in close_seq[0..close_matched-1] */
 
     void start(const ReasoningSpan& s) {
         st = !s.has_close_seq() ? Done : s.starts_open ? Think : Lead;
         tokens = body = 0;
         open_matched = close_matched = 0;
+        for (int i = 0; i < kReasoningMaxSeq; ++i) close_hist[i] = 0;
     }
     void push(const ReasoningSpan& s, int32_t tok) {
         if (st == Lead) {
             const int olen = s.effective_open_len();
             if (open_matched == 0 && s.frame >= 0 && tok == s.frame) {
                 /* the header before the opener */
-            } else if (olen > 0 && tok == s.effective_open_tok((int)open_matched)) {
+            } else if (olen > 0 && s.matches_open_pos((int)open_matched, tok)) {
                 ++open_matched;
                 ++tokens;
                 if ((int)open_matched >= olen) {
@@ -721,24 +821,24 @@ struct ReasoningCount {
             ++tokens;
             const int clen = s.effective_close_len();
             if (clen <= 1) {
-                if (clen == 1 && tok == s.effective_close_tok(0)) st = Done;
+                if (clen == 1 && s.matches_close_pos(0, tok)) st = Done;
                 else ++body;
             } else {
-                /* Exact longest prefix of close_seq matching suffix of (close_seq[0..prev-1] + tok). */
+                /* Exact longest prefix of close_seq (with boundary alts) matching suffix of
+                 * (close_hist[0..prev-1] + tok). */
                 const int prev = (int)close_matched;
+                int32_t win[kReasoningMaxSeq + 1];
+                for (int i = 0; i < prev; ++i) win[i] = close_hist[i];
+                win[prev] = tok;
+                const int wlen = prev + 1;
                 int next = 0;
-                if (prev < clen && tok == s.effective_close_tok(prev)) {
+                if (prev < clen && s.matches_close_pos(prev, tok)) {
                     next = prev + 1;
                 } else {
-                    /* Compute longest suffix of [close_seq[0..prev-1], tok] matching prefix of close_seq. */
-                    int32_t win[kReasoningMaxSeq + 1];
-                    for (int i = 0; i < prev; ++i) win[i] = s.effective_close_tok(i);
-                    win[prev] = tok;
-                    const int wlen = prev + 1;
                     for (int cand = (wlen < clen ? wlen : clen); cand >= 1; --cand) {
                         bool ok = true;
                         for (int j = 0; j < cand; ++j) {
-                            if (win[wlen - cand + j] != s.effective_close_tok(j)) {
+                            if (!s.matches_close_pos(j, win[wlen - cand + j])) {
                                 ok = false;
                                 break;
                             }
@@ -751,6 +851,7 @@ struct ReasoningCount {
                     st = Done;
                     close_matched = 0;
                 } else {
+                    for (int j = 0; j < next; ++j) close_hist[j] = win[wlen - next + j];
                     close_matched = (uint8_t)next;
                 }
             }
@@ -759,17 +860,34 @@ struct ReasoningCount {
     bool inside() const { return st == Think; }
 };
 
-/* Helper: locate the last start index >= `scan_start` of contiguous `needle[0..nlen-1]` in `hay`,
- * or -1 if absent. */
-inline int64_t reasoning_find_last_seq(const std::vector<int32_t>& hay, size_t scan_start,
-                                       const int32_t* needle, int nlen) {
+/* Helpers: locate the last start index >= `scan_start` of a close/open sequence in `hay` (matching
+ * boundary-glued BPE variants via `matches_close_pos` / `matches_open_pos`), or -1 if absent. */
+inline int64_t reasoning_find_last_close(const std::vector<int32_t>& hay, size_t scan_start,
+                                         const ReasoningSpan& s) {
+    const int nlen = s.effective_close_len();
     if (nlen <= 0 || hay.size() < (size_t)nlen) return -1;
     const size_t max_i = hay.size() - (size_t)nlen;
     if (scan_start > max_i) return -1;
     for (size_t i = max_i + 1; i-- > scan_start;) {
         bool ok = true;
         for (int j = 0; j < nlen; ++j) {
-            if (hay[i + (size_t)j] != needle[j]) { ok = false; break; }
+            if (!s.matches_close_pos(j, hay[i + (size_t)j])) { ok = false; break; }
+        }
+        if (ok) return (int64_t)i;
+    }
+    return -1;
+}
+
+inline int64_t reasoning_find_last_open(const std::vector<int32_t>& hay, size_t scan_start,
+                                        const ReasoningSpan& s) {
+    const int nlen = s.effective_open_len();
+    if (nlen <= 0 || hay.size() < (size_t)nlen) return -1;
+    const size_t max_i = hay.size() - (size_t)nlen;
+    if (scan_start > max_i) return -1;
+    for (size_t i = max_i + 1; i-- > scan_start;) {
+        bool ok = true;
+        for (int j = 0; j < nlen; ++j) {
+            if (!s.matches_open_pos(j, hay[i + (size_t)j])) { ok = false; break; }
         }
         if (ok) return (int64_t)i;
     }
@@ -782,19 +900,14 @@ inline bool reasoning_prompt_closed_think(const std::vector<int32_t>& prompt,
                                           const ReasoningSpan& s) {
     if (!s.has_close_seq() || s.starts_open) return false;
     const int clen = s.effective_close_len();
-    int32_t cseq[kReasoningMaxSeq];
-    for (int i = 0; i < clen; ++i) cseq[i] = s.effective_close_tok(i);
     const size_t n = prompt.size();
     const size_t window = (size_t)(5 + clen); /* 6 tokens for clen==1 */
     const size_t start = n > window ? n - window : 0;
-    const int64_t cpos = reasoning_find_last_seq(prompt, start, cseq, clen);
+    const int64_t cpos = reasoning_find_last_close(prompt, start, s);
     if (cpos < 0) return false;
     /* If a fresh opener appears strictly after the close in the tail, prompt is back in think. */
-    const int olen = s.effective_open_len();
-    if (olen > 0) {
-        int32_t oseq[kReasoningMaxSeq];
-        for (int i = 0; i < olen; ++i) oseq[i] = s.effective_open_tok(i);
-        const int64_t opos = reasoning_find_last_seq(prompt, (size_t)cpos + (size_t)clen, oseq, olen);
+    if (s.effective_open_len() > 0) {
+        const int64_t opos = reasoning_find_last_open(prompt, (size_t)cpos + (size_t)clen, s);
         if (opos >= 0) return false;
     }
     return true;
@@ -808,17 +921,12 @@ inline bool reasoning_prompt_starts_open(const std::vector<int32_t>& prompt,
     if (s.starts_open) return true;
     const int olen = s.effective_open_len();
     if (olen <= 0) return false;
-    int32_t oseq[kReasoningMaxSeq];
-    for (int i = 0; i < olen; ++i) oseq[i] = s.effective_open_tok(i);
     const size_t n = prompt.size();
     const size_t window = (size_t)(8 + olen);
     const size_t start = n > window ? n - window : 0;
-    const int64_t opos = reasoning_find_last_seq(prompt, start, oseq, olen);
+    const int64_t opos = reasoning_find_last_open(prompt, start, s);
     if (opos < 0) return false;
-    const int clen = s.effective_close_len();
-    int32_t cseq[kReasoningMaxSeq];
-    for (int i = 0; i < clen; ++i) cseq[i] = s.effective_close_tok(i);
-    const int64_t cpos = reasoning_find_last_seq(prompt, (size_t)opos + (size_t)olen, cseq, clen);
+    const int64_t cpos = reasoning_find_last_close(prompt, (size_t)opos + (size_t)olen, s);
     return cpos < 0;
 }
 

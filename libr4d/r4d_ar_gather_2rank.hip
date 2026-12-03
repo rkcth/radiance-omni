@@ -113,6 +113,7 @@ __device__ __forceinline__ void r4d_ar_gather_2rank_body(
     // bytes as the peer's.
     while (r4d_ar_seq_behind(r4d_g_load_acq(&my_flags[b]), s)) {
       if (++z > R4D_AR_GATHER_SPIN_MAX) __builtin_trap();
+      __builtin_amdgcn_s_sleep(1);
     }
   }
   __syncthreads();

@@ -694,8 +694,9 @@ int ref_gemm_nt_q_gated(const RadArgs* a, RadStream) {
             float gt = round_dt(RAD_BF16, row[(size_t)i]);
             float up = round_dt(RAD_BF16, row[(size_t)(n + i)]);
             if (limit > 0.0f) {
-                gt = gt < limit ? gt : limit;
-                up = up > -limit ? (up < limit ? up : limit) : -limit;
+                if (gt > limit) gt = limit;
+                if (up > limit) up = limit;
+                else if (up < -limit) up = -limit;
             }
             const float sg = act_sigmoid(gt);
             const uint16_t h = f32_to_bf16((act == 0 ? gt * sg : sg) * up);

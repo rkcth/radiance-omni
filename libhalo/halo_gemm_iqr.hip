@@ -37,6 +37,7 @@
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace {
@@ -483,14 +484,25 @@ int gated_launch(const RadArgs* a, RadStream stream) {
     int rc = iqr_launch(&g, stream);
     if (rc != RAD_OK) return rc;
     const double lim = halo_getf(a, "limit", 0.0);
+    const float lim_f = (float)lim;
+    if (!std::isfinite(lim) || !std::isfinite(lim_f) || lim < 0.0) return HALO_NO(RAD_E_INVAL);
     if (lim > 0.0) {
+        if (q->dtype != RAD_I8 || sc->dtype != RAD_F32) return HALO_NO(RAD_E_DTYPE);
+        long long mid_stride = N;
+        if (yb) {
+            if (yb->dtype != RAD_BF16) return HALO_NO(RAD_E_DTYPE);
+            mid_stride = halo_row_pitch(yb);
+            if (yb->rank != 2 || yb->shape[0] != M || yb->shape[1] != N / 2 ||
+                mid_stride < N / 2)
+                return HALO_NO(RAD_E_SHAPE);
+        }
         RadTensor mid{};
         mid.data = yb ? yb->data : a->scratch;
         mid.dtype = RAD_BF16;
         mid.rank = 2;
         mid.shape[0] = M;
         mid.shape[1] = N / 2;
-        mid.stride[0] = yb ? halo_row_pitch(yb) : N;
+        mid.stride[0] = mid_stride;
         mid.stride[1] = 1;
         RadParam sp[2] = {};
         sp[0].key = "n";     sp[0].kind = RAD_P_INT; sp[0].ival = N / 2;

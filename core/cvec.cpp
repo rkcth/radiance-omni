@@ -677,7 +677,7 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                     cfg->enabled = f->get<bool>();
                 }
                 auto read_int = [&](const char* k1, const char* k2, int32_t* dst,
-                                    int64_t lo, int64_t hi) -> int {
+                                    int64_t lo, int64_t hi, bool* was_set = nullptr) -> int {
                     auto f = te.find(k1);
                     if (f == te.end() && k2) f = te.find(k2);
                     if (f == te.end() || f->is_null()) return RAD_OK;
@@ -693,6 +693,7 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                         return RAD_E_INVAL;
                     }
                     *dst = (int32_t) val;
+                    if (was_set) *was_set = true;
                     return RAD_OK;
                 };
                 auto read_flt = [&](const char* k1, const char* k2, float* dst,
@@ -746,11 +747,12 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                     *tok_dst = (n == 1) ? seq_dst[0] : -1;
                     return RAD_OK;
                 };
-                int32_t open_tok_prev = cfg->think_open_token;
-                int32_t close_tok_prev = cfg->think_close_token;
+                bool open_tok_set = false;
+                bool close_tok_set = false;
                 RAD_TRY(read_int("think_open_token", "think_open_token_id",
-                                 &cfg->think_open_token, -1, 10000000));
-                if (cfg->think_open_token != open_tok_prev) {
+                                 &cfg->think_open_token, -1, 10000000, &open_tok_set));
+                if (open_tok_set) {
+                    for (int32_t i = 0; i < kCastThinkMaxSeq; ++i) cfg->think_open_seq[i] = 0;
                     if (cfg->think_open_token >= 0) {
                         cfg->think_open_seq[0] = cfg->think_open_token;
                         cfg->think_open_len = 1;
@@ -759,8 +761,9 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                     }
                 }
                 RAD_TRY(read_int("think_close_token", "think_close_token_id",
-                                 &cfg->think_close_token, -1, 10000000));
-                if (cfg->think_close_token != close_tok_prev) {
+                                 &cfg->think_close_token, -1, 10000000, &close_tok_set));
+                if (close_tok_set) {
+                    for (int32_t i = 0; i < kCastThinkMaxSeq; ++i) cfg->think_close_seq[i] = 0;
                     if (cfg->think_close_token >= 0) {
                         cfg->think_close_seq[0] = cfg->think_close_token;
                         cfg->think_close_len = 1;
@@ -3790,59 +3793,154 @@ bool cast_resolve_think_sequences(const std::shared_ptr<const Vocab>& vocab,
     Tokenizer tok;
     const bool tok_ok = (tok.init(vocab) == RAD_OK);
 
-    auto resolve_one = [&](const std::string& raw_tag, std::vector<int32_t>* seq_out) -> bool {
+    auto resolve_one = [&](const std::string& raw_tag, std::vector<int32_t>* seq_out,
+                           std::vector<int32_t>* first_alts, std::vector<int32_t>* last_alts) -> bool {
         seq_out->clear();
+        first_alts->clear();
+        last_alts->clear();
         const std::string tag = trim_ws(raw_tag);
         if (tag.empty()) return false;
-        /* Fast path: exact single-token special ID in vocab (e.g. Qwen3.8 </think>, Gemma 4 <channel|>). */
-        const int32_t single = vocab->find(tag);
-        if (single >= 0) {
-            seq_out->push_back(single);
-            return true;
-        }
-        if (!tok_ok) return false;
 
-        /* Multi-token BPE / SPM auto-tokenization: compare "\n<tag>\n" (mid-text boundary without
-         * BOS metaspace prefix) against raw "<tag>". */
-        std::vector<int32_t> nl_ids, wrapped_ids, raw_ids;
-        if (tok.encode("\n", nl_ids, false, true) == RAD_OK && !nl_ids.empty() &&
-            tok.encode("\n" + tag + "\n", wrapped_ids, false, true) == RAD_OK &&
-            wrapped_ids.size() > 2 * nl_ids.size()) {
-            bool prefix_nl = true, suffix_nl = true;
-            for (size_t i = 0; i < nl_ids.size(); ++i) {
-                if (wrapped_ids[i] != nl_ids[i]) prefix_nl = false;
-                if (wrapped_ids[wrapped_ids.size() - nl_ids.size() + i] != nl_ids[i])
-                    suffix_nl = false;
+        /* Fast path: exact single-token ID in vocab, verified reachable via encode() (or control). */
+        const int32_t single = vocab->find(tag);
+        bool single_ok = false;
+        if (single >= 0) {
+            if (!tok_ok || vocab->type(single) == RAD_TT_CONTROL) {
+                single_ok = true;
+            } else {
+                std::vector<int32_t> chk;
+                if (tok.encode(tag, chk, false, true) == RAD_OK && chk.size() == 1 && chk[0] == single)
+                    single_ok = true;
             }
-            if (prefix_nl && suffix_nl) {
-                std::vector<int32_t> inner(wrapped_ids.begin() + (ptrdiff_t) nl_ids.size(),
-                                           wrapped_ids.end() - (ptrdiff_t) nl_ids.size());
-                if (!inner.empty() && inner.size() <= (size_t) kReasoningMaxSeq &&
-                    tok.decode(inner, true) == tag) {
-                    *seq_out = std::move(inner);
-                    return true;
+        }
+        if (single_ok) {
+            seq_out->push_back(single);
+        } else {
+            if (!tok_ok) return false;
+            /* Multi-token BPE / SPM auto-tokenization: prefer mid-text stripped encodings so SPM /
+             * ByteLevel BOS metaspace prefixes are excluded from the canonical sequence. */
+            std::vector<int32_t> nl_ids, wrapped_ids, a_ids, anchored_ids, raw_ids;
+            if (tok.encode("\n", nl_ids, false, true) == RAD_OK && !nl_ids.empty() &&
+                tok.encode("\n" + tag + "\n", wrapped_ids, false, true) == RAD_OK &&
+                wrapped_ids.size() > 2 * nl_ids.size()) {
+                bool prefix_nl = true, suffix_nl = true;
+                for (size_t i = 0; i < nl_ids.size(); ++i) {
+                    if (wrapped_ids[i] != nl_ids[i]) prefix_nl = false;
+                    if (wrapped_ids[wrapped_ids.size() - nl_ids.size() + i] != nl_ids[i])
+                        suffix_nl = false;
+                }
+                if (prefix_nl && suffix_nl) {
+                    std::vector<int32_t> inner(wrapped_ids.begin() + (ptrdiff_t) nl_ids.size(),
+                                               wrapped_ids.end() - (ptrdiff_t) nl_ids.size());
+                    if (!inner.empty() && inner.size() <= (size_t) kReasoningMaxSeq &&
+                        tok.decode(inner, true) == tag) {
+                        *seq_out = std::move(inner);
+                    }
                 }
             }
+            if (seq_out->empty() &&
+                tok.encode("a", a_ids, false, true) == RAD_OK && !a_ids.empty() &&
+                tok.encode("a" + tag, anchored_ids, false, true) == RAD_OK &&
+                anchored_ids.size() > a_ids.size()) {
+                bool prefix_a = true;
+                for (size_t i = 0; i < a_ids.size(); ++i)
+                    if (anchored_ids[i] != a_ids[i]) { prefix_a = false; break; }
+                if (prefix_a) {
+                    std::vector<int32_t> inner(anchored_ids.begin() + (ptrdiff_t) a_ids.size(),
+                                               anchored_ids.end());
+                    if (!inner.empty() && inner.size() <= (size_t) kReasoningMaxSeq &&
+                        tok.decode(inner, true) == tag) {
+                        *seq_out = std::move(inner);
+                    }
+                }
+            }
+            if (seq_out->empty() &&
+                tok.encode(tag, raw_ids, false, true) == RAD_OK &&
+                !raw_ids.empty() && raw_ids.size() <= (size_t) kReasoningMaxSeq) {
+                *seq_out = std::move(raw_ids);
+            }
+            if (seq_out->empty()) return false;
         }
-        if (tok.encode(tag, raw_ids, false, true) == RAD_OK &&
-            !raw_ids.empty() && raw_ids.size() <= (size_t) kReasoningMaxSeq) {
-            *seq_out = std::move(raw_ids);
-            return true;
+
+        /* Probe boundary-glued whitespace/newline BPE variants (e.g. Ripple-65B's `>\n` = 397,
+         * `>\n\n` = 1363 beside `>` = 29, or `\n</` beside `</`) so natural output and prompt-tail
+         * tags match without losing single-token/canonical force-close behavior. */
+        if (tok_ok) {
+            std::vector<int32_t> nl_ids;
+            (void) tok.encode("\n", nl_ids, false, true);
+            const size_t L = seq_out->size();
+            auto probe_variant = [&](const std::string& cand, bool has_pfx, bool has_sfx) {
+                std::vector<int32_t> vids;
+                if (tok.encode(cand, vids, false, true) != RAD_OK || vids.empty()) return;
+                /* Strip unmerged standalone leading/trailing newline tokens before comparing. */
+                size_t lo = 0, hi = vids.size();
+                if (!nl_ids.empty()) {
+                    while (hi - lo > L && hi - lo >= nl_ids.size()) {
+                        bool match = true;
+                        for (size_t i = 0; i < nl_ids.size(); ++i)
+                            if (vids[lo + i] != nl_ids[i]) { match = false; break; }
+                        if (!match) break;
+                        lo += nl_ids.size();
+                    }
+                    while (hi - lo > L && hi - lo >= nl_ids.size()) {
+                        bool match = true;
+                        for (size_t i = 0; i < nl_ids.size(); ++i)
+                            if (vids[hi - nl_ids.size() + i] != nl_ids[i]) { match = false; break; }
+                        if (!match) break;
+                        hi -= nl_ids.size();
+                    }
+                }
+                if (hi - lo != L) return;
+                if (L == 1) {
+                    const int32_t t = vids[lo];
+                    if (t != (*seq_out)[0]) {
+                        if (has_sfx) last_alts->push_back(t);
+                        else if (has_pfx) first_alts->push_back(t);
+                    }
+                    return;
+                }
+                if (L == 2) {
+                    if (has_sfx && vids[lo] == (*seq_out)[0] && vids[lo + 1] != (*seq_out)[1])
+                        last_alts->push_back(vids[lo + 1]);
+                    if (has_pfx && vids[lo + 1] == (*seq_out)[1] && vids[lo] != (*seq_out)[0])
+                        first_alts->push_back(vids[lo]);
+                    return;
+                }
+                for (size_t i = 1; i + 1 < L; ++i)
+                    if (vids[lo + i] != (*seq_out)[i]) return;
+                if (has_pfx && vids[lo] != (*seq_out)[0])
+                    first_alts->push_back(vids[lo]);
+                if (has_sfx && vids[lo + L - 1] != (*seq_out)[L - 1])
+                    last_alts->push_back(vids[lo + L - 1]);
+            };
+            probe_variant(tag + "\n",           false, true);
+            probe_variant(tag + "\n\n",         false, true);
+            probe_variant(tag + " ",            false, true);
+            probe_variant("\n" + tag,           true,  false);
+            probe_variant("\n\n" + tag,         true,  false);
+            probe_variant(" " + tag,            true,  false);
+            probe_variant("\n" + tag + "\n",    true,  true);
+            probe_variant("\n" + tag + "\n\n",  true,  true);
+            if (!raw_tag.empty() && raw_tag != tag) probe_variant(raw_tag, true, true);
         }
-        return false;
+        return true;
     };
 
     const std::string ctag = close_tag.empty() ? std::string("</think>") : close_tag;
     const std::string otag = open_tag.empty() ? std::string("<think>") : open_tag;
 
-    std::vector<int32_t> cseq, oseq;
-    if (!resolve_one(ctag, &cseq)) return false;
+    std::vector<int32_t> cseq, cf_alt, cl_alt, oseq, of_alt, ol_alt;
+    if (!resolve_one(ctag, &cseq, &cf_alt, &cl_alt)) return false;
     out_span->close = (cseq.size() == 1) ? cseq[0] : -1;
     out_span->set_close_seq(cseq.data(), (int) cseq.size());
+    for (int32_t t : cf_alt) out_span->add_close_first_alt(t);
+    for (int32_t t : cl_alt) out_span->add_close_last_alt(t);
 
-    if (resolve_one(otag, &oseq)) {
+    if (resolve_one(otag, &oseq, &of_alt, &ol_alt)) {
         out_span->open = (oseq.size() == 1) ? oseq[0] : -1;
         out_span->set_open_seq(oseq.data(), (int) oseq.size());
+        for (int32_t t : of_alt) out_span->add_open_first_alt(t);
+        for (int32_t t : ol_alt) out_span->add_open_last_alt(t);
     }
     return out_span->has_close_seq();
 }

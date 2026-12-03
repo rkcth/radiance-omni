@@ -1020,6 +1020,11 @@ Engine::~Engine() {
     for (float* p : kld_host_) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
     if (pooled_host_) rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED);
     for (auto& r : ranks_) if (r->score_host) rad_dev_free(r->score_host, RAD_MEM_HOST_PINNED);
+    for (auto& r : ranks_) if (r->think_exit_h) {
+        rad_dev_free(r->think_exit_h, RAD_MEM_HOST_PINNED);
+        r->think_exit_h = nullptr;
+        r->think_exit_cap = 0;
+    }
     /* The tiering summary, here for the same reason, and only for a dynamic plan. Its per-layer
      * residency histogram shows whether the global ranking starved a layer, which a hit rate
      * cannot. */
@@ -2000,6 +2005,16 @@ int Engine::step_loop() {
         if (t_on) phase_mark(PH_COMMIT);
         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return fail_loop(st); }
         think_exit_commit_step(plan, so, res);
+
+        /* With the ids read ahead of the drafter's passes, the commit streamed the tokens while
+         * the card ran them. Wait for the passes now, BEFORE reading any step_end_-fenced D2H
+         * copies (cast_pid_scores_h_, stream_ctl_p_) or reusing slots the commit released. */
+        if (so.early) {
+            st = rad_event_sync(step_end_);
+            if (st < 0) { RAD_ERR("step %d: waiting for its draft passes: %s", b->step,
+                                  rad_strerror(st)); return fail_loop(st); }
+            so.early = false;
+        }
         st = cast_pid_commit_step(plan, so, res);
         if (st < 0) return fail_loop(st);
         /* The step has drained, so its counters are readable. A chunk that produced no row did not
@@ -2008,16 +2023,6 @@ int Engine::step_loop() {
         if (so.n_rows > 0) {
             st = stream_probe_take(b, res.n_prefill_done > 0, res.n_finished > 0);
             if (st < 0) return fail_loop(st);
-        }
-
-        /* With the ids read ahead of the drafter's passes, the commit streamed the tokens while
-         * the card ran them. Wait for the passes now, before the slots below are read and before
-         * anything reuses what the commit released. */
-        if (so.early) {
-            st = rad_event_sync(step_end_);
-            if (st < 0) { RAD_ERR("step %d: waiting for its draft passes: %s", b->step,
-                                  rad_strerror(st)); return fail_loop(st); }
-            so.early = false;
         }
 
         /* The drafter for the next step already ran on the card; what remains is to check its
@@ -2221,7 +2226,7 @@ int Engine::cast_pid_commit_step(const StepPlan& plan, const StepOut& so,
                                      cast_pid_last_u_.data()) > 0) {
                 dirty = true;
             }
-            if (i < so.eos.size() && so.eos[i]) {
+            if (i < so.eos.size() && so.eos[i] && !(e.req && e.req->ignore_eos)) {
                 std::memset(card_st, 0, (size_t)(kCastMaxTokenGates * 2) * sizeof(float));
                 std::memset(card_u,  0, (size_t)(kCastMaxTokenGates) * sizeof(float));
                 dirty = true;
@@ -2295,11 +2300,13 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
 
         actions.clear();
         uint8_t base_matched = 0;
+        uint64_t full_force_mask = 0;
+        ReasoningCount base_rc{};
         const int n_pos = 1 + std::max<int>(0, e.n_spec);
         const bool active = cast_think_exit_plan_rows(
             cfg, span, r->prompt, r->output, prev_fp, pid_u, gate_u_max, (int64_t) r->max_tokens,
             so.first_row[i], n_pos, e.draft, (int) e.n_draft, e.draft_parent, plan.spec_is_tree,
-            &actions, &base_matched);
+            &actions, &base_matched, &full_force_mask, &base_rc);
 
         for (const CastThinkExitRowAction& act : actions) {
             if (act.force)
@@ -2312,12 +2319,10 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
             ThinkExitPending pend;
             pend.seq = e.seq;
             pend.plan_idx = i;
-            pend.close_len = (uint8_t) span.effective_close_len();
-            for (int j = 0; j < (int) pend.close_len; ++j)
-                pend.close_seq[j] = span.effective_close_tok(j);
-            pend.base_matched = base_matched;
+            pend.span = span;
+            pend.base_rc = base_rc;
+            pend.full_force_mask = full_force_mask;
             pend.prev_force_pos = prev_fp;
-            pend.triggered = active;
             pend.n_draft = std::min<int>((int) e.n_draft, RAD_SCHED_MAX_SPEC);
             if (e.draft && pend.n_draft > 0) {
                 for (int d = 0; d < pend.n_draft; ++d) pend.draft[d] = e.draft[d];
@@ -2339,7 +2344,8 @@ void Engine::think_exit_commit_step(const StepPlan& plan, const StepOut& so,
     for (const ThinkExitPending& pend : think_exit_pending_) {
         const size_t i = pend.plan_idx;
         if (i >= plan.e.size()) continue;
-        if (i < so.eos.size() && so.eos[i]) {
+        const StepEntry& e = plan.e[i];
+        if (i < so.eos.size() && so.eos[i] && !(e.req && e.req->ignore_eos)) {
             think_exit_force_pos_.erase(pend.seq);
             continue;
         }
@@ -2350,6 +2356,7 @@ void Engine::think_exit_commit_step(const StepPlan& plan, const StepOut& so,
             continue;
         }
         int32_t committed[RAD_SCHED_MAX_SPEC + 1];
+        int32_t row_idx[RAD_SCHED_MAX_SPEC + 1];
         int n_new = 0;
         const int32_t acc = (i < so.accepted.size()) ? std::max<int32_t>(0, so.accepted[i]) : 0;
         const int32_t* path = (!so.path.empty() && plan.spec_is_tree)
@@ -2357,23 +2364,36 @@ void Engine::think_exit_commit_step(const StepPlan& plan, const StepOut& so,
                                   : nullptr;
         for (int32_t j = 0; j < acc && n_new < RAD_SCHED_MAX_SPEC; ++j) {
             const int32_t d = path ? (path[j] - 1) : j;
-            if (d >= 0 && d < pend.n_draft) committed[n_new++] = pend.draft[d];
-            else if (j < pend.n_draft) committed[n_new++] = pend.draft[j];
+            const int32_t ridx = path ? (j == 0 ? 0 : path[j - 1]) : j;
+            if (d >= 0 && d < pend.n_draft) {
+                row_idx[n_new]   = ridx;
+                committed[n_new] = pend.draft[d];
+                ++n_new;
+            } else if (j < pend.n_draft) {
+                row_idx[n_new]   = j;
+                committed[n_new] = pend.draft[j];
+                ++n_new;
+            }
         }
-        if (i < so.token.size()) committed[n_new++] = so.token[i];
+        if (i < so.token.size()) {
+            const int32_t bonus_ridx = (path && acc > 0) ? path[acc - 1] : acc;
+            row_idx[n_new]   = bonus_ridx;
+            committed[n_new] = so.token[i];
+            ++n_new;
+        }
 
         const uint8_t next_fp = cast_think_exit_advance_force_pos(
-            pend.close_seq, (int) pend.close_len, pend.prev_force_pos, pend.base_matched,
-            pend.triggered, committed, n_new);
+            pend.span, pend.prev_force_pos, pend.base_rc, pend.full_force_mask,
+            committed, n_new, row_idx);
         if (next_fp > 0) {
             think_exit_force_pos_[pend.seq] = next_fp;
         } else {
             think_exit_force_pos_.erase(pend.seq);
         }
         if (trace && (pend.prev_force_pos != next_fp || next_fp > 0)) {
-            RAD_INFO("cast trace: think_exit seq=%llu force_pos %u -> %u (n_new=%d, len=%u)",
+            RAD_INFO("cast trace: think_exit seq=%llu force_pos %u -> %u (n_new=%d, len=%d)",
                      (unsigned long long) pend.seq, (unsigned) pend.prev_force_pos,
-                     (unsigned) next_fp, n_new, (unsigned) pend.close_len);
+                     (unsigned) next_fp, n_new, pend.span.effective_close_len());
         }
     }
     think_exit_pending_.clear();
@@ -2390,6 +2410,8 @@ void Engine::think_exit_commit_step(const StepPlan& plan, const StepOut& so,
 }
 
 /* Apply staged `</think>` logit nudges on the owning vocabulary shard right before Sampler::run.
+ * Uses per-rank pinned host staging (`r.think_exit_h`) so async D2H/H2D DMA never references a
+ * stack vector (no UAF on host/async streams, no pageable stream drain on AQL).
  * Finite-only (`std::isfinite`) guard ensures `-inf` / `NaN` logits are never altered, and
  * `sample_mask` inside Sampler::run still overrides forbidden grammar tokens to `-inf`. */
 int Engine::issue_think_exit_rows(Rank& r) {
@@ -2409,12 +2431,25 @@ int Engine::issue_think_exit_rows(Rank& r) {
     }
     if (active.empty()) return RAD_OK;
 
+    const int64_t need = (int64_t) active.size();
+    if (need > r.think_exit_cap) {
+        const int64_t ncap = std::max<int64_t>(need, std::max<int64_t>(64, r.think_exit_cap * 2));
+        float* buf = static_cast<float*>(
+            rad_dev_alloc(ncap * (int64_t) sizeof(float), RAD_MEM_HOST_PINNED));
+        if (!buf) return RAD_E_NOMEM;
+        if (r.think_exit_h) {
+            (void) rad_stream_sync(r.ctx.stream());
+            rad_dev_free(r.think_exit_h, RAD_MEM_HOST_PINNED);
+        }
+        r.think_exit_h = buf;
+        r.think_exit_cap = ncap;
+    }
+
     const RadStream st = r.ctx.stream();
-    std::vector<float> vals(active.size(), 0.0f);
     for (size_t j = 0; j < active.size(); ++j) {
         const ThinkExitRow& tr = think_exit_rows_[active[j]];
         const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
-        RAD_TRY(rad_memcpy_async(&vals[j], logits + elem * (int64_t) sizeof(float),
+        RAD_TRY(rad_memcpy_async(&r.think_exit_h[j], logits + elem * (int64_t) sizeof(float),
                                  sizeof(float), st));
     }
     RAD_TRY(rad_stream_sync(st));
@@ -2425,11 +2460,11 @@ int Engine::issue_think_exit_rows(Rank& r) {
     }();
     for (size_t j = 0; j < active.size(); ++j) {
         const ThinkExitRow& tr = think_exit_rows_[active[j]];
-        float v = vals[j];
+        float v = r.think_exit_h[j];
         if (!cast_think_exit_apply_logit(&v, 1, 0, 0, tr.boost)) continue;
-        vals[j] = v;
+        r.think_exit_h[j] = v;
         const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
-        RAD_TRY(rad_memcpy_async(logits + elem * (int64_t) sizeof(float), &vals[j],
+        RAD_TRY(rad_memcpy_async(logits + elem * (int64_t) sizeof(float), &r.think_exit_h[j],
                                  sizeof(float), st));
         if (trace)
             RAD_INFO("cast trace: think_exit row=%d tok=%d boost=%.3f logit=%.3f",
@@ -3304,7 +3339,10 @@ void Engine::drain_completed() {
     /* Taken, not read: HTTP cancels append to the list, and nothing else consumes it, so each id
      * is seen exactly once. */
     sched_.take_completed(&done_);
-    for (uint64_t id : done_) for (auto& rk : ranks_) rk->sampler.end_request(id);
+    for (uint64_t id : done_) {
+        think_exit_force_pos_.erase(id);
+        for (auto& rk : ranks_) rk->sampler.end_request(id);
+    }
 }
 
 /* Zero freshly assigned recurrent slots before the step that reads them. The manager records the

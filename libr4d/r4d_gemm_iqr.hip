@@ -103,8 +103,10 @@ __device__ __forceinline__ void gated_put(const GatedOut& go, uint32_t m, uint32
     float gv = bf16_to_f32(f32_to_bf16(vg));
     float uv = bf16_to_f32(f32_to_bf16(vu));
     if (go.limit > 0.0f) {
-        gv = fminf(gv, go.limit);
-        uv = fminf(fmaxf(uv, -go.limit), go.limit);
+        /* NaN-preserving clamp matching ref_swiglu_clamped / avx / libbw. */
+        if (gv > go.limit) gv = go.limit;
+        if (uv > go.limit) uv = go.limit;
+        else if (uv < -go.limit) uv = -go.limit;
     }
     const float a = gv / (1.0f + expf(-gv));
     const uint16_t h = f32_to_bf16(a * uv);
@@ -1232,7 +1234,8 @@ int gated_operands(const RadArgs* a, Operands* g, GatedOut* go) {
     const Form f = form(g->word);
     if (is_trellis(f.kind) && g->N % ((long long)1 << f.lrun)) return R4D_NO(RAD_E_SHAPE);
     const double lim = r4d_getf(a, "limit", 0.0);
-    if (!std::isfinite(lim) || lim < 0.0) return R4D_NO(RAD_E_INVAL);
+    const float lim_f = (float)lim;
+    if (!std::isfinite(lim) || !std::isfinite(lim_f) || lim < 0.0) return R4D_NO(RAD_E_INVAL);
     go->Q = (int8_t*)q->data;
     go->S = (float*)sc->data;
     go->Yb = yb ? (uint16_t*)yb->data : nullptr;
@@ -1240,7 +1243,7 @@ int gated_operands(const RadArgs* a, Operands* g, GatedOut* go) {
     go->q_ld = (uint32_t)q_ld;
     go->s_ld = (uint32_t)s_ld;
     go->y_ld = (uint32_t)y_ld;
-    go->limit = (float)lim;
+    go->limit = lim_f;
     return RAD_OK;
 }
 

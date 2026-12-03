@@ -78,6 +78,7 @@
 
 #include "halo_plugin.h"
 
+#include <cmath>
 #include <cstring>
 #include <initializer_list>
 
@@ -492,6 +493,13 @@ extern "C" int halo_fuse_gemm_nt_q_gated(const RadParam* p, int n_p, uint64_t pr
     /* Required on this op, unlike on the quantiser, because only silu is compiled; an optional
      * parameter would let the row resolve for a gate it cannot serve. */
     if (!act_is(p, n_p, "silu", "silu")) return RAD_E_UNSUPPORTED;
+    for (int i = 0; i < n_p; ++i) {
+        if (p[i].key && !std::strcmp(p[i].key, "limit")) {
+            const double lim = p[i].kind == RAD_P_F64 ? p[i].dval : (double)p[i].ival;
+            if (!std::isfinite(lim) || lim < 0.0) return RAD_E_INVAL;
+            if (lim > 0.0) return RAD_E_UNSUPPORTED;
+        }
+    }
 
     switch (step) {
     case 0: {

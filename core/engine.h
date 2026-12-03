@@ -1048,15 +1048,14 @@ private:
         float   boost = 0.0f;
     };
     struct ThinkExitPending {
-        uint64_t seq            = 0;
-        size_t   plan_idx       = 0;
-        int32_t  close_seq[kCastThinkMaxSeq] = {};
-        uint8_t  close_len      = 0;
-        uint8_t  base_matched   = 0;
-        uint8_t  prev_force_pos = 0;
-        bool     triggered      = false;
-        int      n_draft        = 0;
-        int32_t  draft[RAD_SCHED_MAX_SPEC] = {};
+        uint64_t       seq             = 0;
+        size_t         plan_idx        = 0;
+        ReasoningSpan  span{};
+        ReasoningCount base_rc{};
+        uint64_t       full_force_mask = 0;
+        uint8_t        prev_force_pos  = 0;
+        int            n_draft         = 0;
+        int32_t        draft[RAD_SCHED_MAX_SPEC] = {};
     };
     int32_t                        think_exit_default_tok_ = -1;
     ReasoningSpan                  think_exit_default_span_{};

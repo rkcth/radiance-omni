@@ -1944,7 +1944,7 @@ static const RadParamSpec pGemmNtQGated[] = {
 static const RadParamSpec pLerpSigmoidHadQuant[] = {
     { "M",     RAD_P_INT, RAD_REQUIRED },
     { "n",     RAD_P_INT, RAD_REQUIRED },
-    { "group", RAD_P_INT, RAD_OPTIONAL },
+    { "group", RAD_P_INT, RAD_REQUIRED },
     { "dtype", RAD_P_STR, RAD_REQUIRED },
 };
 static const RadOperandSpec oLerpSigmoidHadQuant[] = {

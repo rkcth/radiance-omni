@@ -292,23 +292,17 @@ int ttc_compute_elastic_n(const TtcElasticInput& in) {
     }
     if (!in.elastic) return req_n;
 
-    /* 1. KV free-page safety floor: evictable prefix cache counts as available headroom. */
+    /* Pure Room + KV Safety elasticity:
+     * 1. Hard slot room cap (`room = max(1, max_ttc_seqs - active)`) applied above: e.g.
+     *    max_ttc_seqs=16 cleanly serves 5 concurrent users at N=3 (15/16) and shrinks only when
+     *    fewer than N slots actually remain.
+     * 2. KV free-page safety floor: evictable prefix cache counts as available headroom. */
     if (in.kv_tokens_total > 0) {
         const int64_t held_live = std::max<int64_t>(0, in.kv_tokens_used - in.kv_tokens_cached);
         const int64_t avail = std::max<int64_t>(0, in.kv_tokens_total - held_live);
         const double free_ratio = (double) avail / (double) in.kv_tokens_total;
         if (free_ratio < in.kv_safety_floor) return 1;
         if (free_ratio < in.kv_caution_floor) req_n = std::min(req_n, 2);
-    }
-
-    /* 2. Concurrency elasticity over max_ttc_seqs:
-     *    - occupancy <= 0.25 (e.g. c=1..2 on max_ttc_seqs=16): full requested N
-     *    - 0.25 < occupancy <= 0.55 (e.g. c=4): step smoothly to <= 2
-     *    - occupancy > 0.55 (e.g. c=6..8): drop gracefully to N=1 */
-    if (in.max_ttc_seqs > 0) {
-        const double occ = (double) active / (double) in.max_ttc_seqs;
-        if (occ > 0.55) return 1;
-        if (occ > 0.25) req_n = std::min(req_n, 2);
     }
     return std::max(1, req_n);
 }

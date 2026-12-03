@@ -223,15 +223,17 @@ static int d_projection_on_rows_cond(const DeriveInput& in, int32_t* out, int64_
 static ReasoningSpan effective_cast_reasoning(const Request* r, const CastRuntimeConfig& cfg) {
     if (!r) return ReasoningSpan{};
     ReasoningSpan s = r->sp.reasoning;
-    if (!s.has_close_seq() && cfg.default_reasoning.has_close_seq()) {
-        s.close = cfg.default_reasoning.close;
-        s.open  = cfg.default_reasoning.open;
-        s.close_len = cfg.default_reasoning.close_len;
-        s.open_len  = cfg.default_reasoning.open_len;
-        for (int i = 0; i < kReasoningMaxSeq; ++i) {
-            s.close_seq[i] = cfg.default_reasoning.close_seq[i];
-            s.open_seq[i]  = cfg.default_reasoning.open_seq[i];
-        }
+    /* Priority matches Stage-2 `cast_think_exit_resolve_span`:
+     * explicit bundle override > request span > auto-resolved engine default. */
+    if (cfg.explicit_reasoning.has_close_seq()) {
+        s.copy_close_from(cfg.explicit_reasoning, /*update_single=*/true);
+    } else if (!s.has_close_seq() && cfg.default_reasoning.has_close_seq()) {
+        s.copy_close_from(cfg.default_reasoning, /*update_single=*/true);
+    }
+    if (cfg.explicit_reasoning.effective_open_len() > 0) {
+        s.copy_open_from(cfg.explicit_reasoning, /*update_single=*/true);
+    } else if (s.effective_open_len() <= 0 && cfg.default_reasoning.effective_open_len() > 0) {
+        s.copy_open_from(cfg.default_reasoning, /*update_single=*/true);
     }
     return s;
 }

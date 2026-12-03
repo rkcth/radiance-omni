@@ -286,6 +286,18 @@ extern "C" int rad_op_declared(RadBuilder* b, const char* op) {
     return op && b->declared(op);
 }
 
+extern "C" rad_op rad_decl_op_opt(RadBuilder* b, const char* op, const RadParam* params,
+                                  int n_params, const rad_weight* weights, int n_weights) {
+    if (!op || !b->declared(op)) return RAD_NULL_HANDLE;
+    if (b->refuse.count(op)) return RAD_NULL_HANDLE;
+    for (int i = 0; i < n_params; ++i) {
+        if (params[i].kind == RAD_P_STR && params[i].key && !std::strcmp(params[i].key, "dtype") &&
+            params[i].sval && b->refuse_dtype.count({ op, params[i].sval }))
+            return RAD_NULL_HANDLE;
+    }
+    return rad_decl_op(b, op, params, n_params, weights, n_weights);
+}
+
 extern "C" rad_kvgroup rad_decl_kv_group(RadBuilder* b, const char* name,
                                          const RadKVGroupDecl* d) {
     RecKV k{name, *d, false, false, false, b->ops.size()};

@@ -2917,11 +2917,12 @@ int a_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
             RAD_TRY(a_memcpy_async((char*)dst + r * dpitch, (const char*)src + r * spitch, width, rs));
         return RAD_OK;
     }
+    const bool link = (ls != kDevLocal || ld != kDevLocal);
     const uint8_t fence = (ls != kDevLocal ? kFenceAcquireSystem : 0) |
                           (ld != kDevLocal ? kFenceReleaseSystem : 0);
     set_next_fence(fence);
     const int rc = rad_aql_blit_copy2d((void*)gd, (uint64_t)dpitch, gs, (uint64_t)spitch,
-                                       (uint64_t)width, (uint64_t)height, s);
+                                       (uint64_t)width, (uint64_t)height, s, link);
     set_next_fence(0);
     return rc < 0 ? RAD_E_DEVICE : RAD_OK;
 }

@@ -519,9 +519,9 @@ __device__ __forceinline__ unsigned int arq_load_acq(const unsigned int* p) {
 template <bool WF32, bool RES, uint32_t THR, int WIRE, bool POST = false, bool HI8 = false,
           bool PAD = false, uint32_t SUB = 1, class CH = R4dUnchained, bool QZ = true>
 __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
-    uint16_t* __restrict__ x, uint16_t* __restrict__ res, const void* __restrict__ w,
+    uint16_t* x, uint16_t* __restrict__ res, const void* __restrict__ w,
     const void* __restrict__ wp,
-    uint16_t* __restrict__ y, uint8_t* __restrict__ q, float* __restrict__ s,
+    uint16_t* y, uint8_t* __restrict__ q, float* __restrict__ s,
     int4* peer_base, const int4* my_base, unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, char* loc_pack, long loc_scale_off, int M, uint32_t n, uint32_t nkb,
     float eps, float wadd, uint32_t r_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld,
@@ -663,6 +663,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
          * peer never filled. */
         while (r4d_ar_seq_behind(arq_load_acq(&my_flags[b]), sq)) {
             if (++z > R4D_ARQ_SPIN_MAX) __builtin_trap();
+            __builtin_amdgcn_s_sleep(1);
         }
     }
     __syncthreads();
@@ -774,7 +775,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     const uint16_t* __restrict__ P = (const uint16_t*)ms;
 
     for (int row = r0; row < r1; ++row) {
-        uint16_t* __restrict__ xr = x + (size_t)row * n;
+        uint16_t* xr = x + (size_t)row * n;
         const uint16_t* __restrict__ pr = P + (size_t)row * n;
         uint16_t* __restrict__ rr = RES ? res + (size_t)row * r_ld : nullptr;
         const uint16_t* __restrict__ nr = RES ? rr : xr;
@@ -1422,7 +1423,7 @@ __device__ __forceinline__ void lerp_sigmoid_had_quant_body(
 }
 
 template <bool WF32, uint32_t SUB>
-__global__ void lerp_sigmoid_had_quant_kernel(
+__global__ __launch_bounds__(1024) void lerp_sigmoid_had_quant_kernel(
     const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, const void* __restrict__ w,
     uint16_t* __restrict__ y, uint8_t* __restrict__ q, float* __restrict__ s,
     uint32_t n, uint32_t nkb, uint32_t a_ld, uint32_t b_ld, uint32_t y_ld,
@@ -1431,12 +1432,12 @@ __global__ void lerp_sigmoid_had_quant_kernel(
 }
 
 template <bool WF32, uint32_t SUB>
-__global__ void r4dchain_lerp_sigmoid_had_quant(
+__global__ __launch_bounds__(1024) void r4dchain_lerp_sigmoid_had_quant(
     const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, const void* __restrict__ w,
     uint16_t* __restrict__ y, uint8_t* __restrict__ q, float* __restrict__ s,
     uint32_t n, uint32_t nkb, uint32_t a_ld, uint32_t b_ld, uint32_t y_ld,
     uint32_t q_ld, uint32_t s_ld) {
-    r4d_chain_wait_vec();
+    r4d_chain_wait();
     lerp_sigmoid_had_quant_body<WF32, SUB>(a, b, w, y, q, s, n, nkb, a_ld, b_ld, y_ld, q_ld, s_ld);
     r4d_chain_done();
 }

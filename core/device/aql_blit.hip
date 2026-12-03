@@ -239,18 +239,22 @@ extern "C" int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, voi
 }
 
 extern "C" int rad_aql_blit_copy2d(void* dst, uint64_t dpitch, const void* src, uint64_t spitch,
-                                   uint64_t width, uint64_t height, void* stream) {
+                                   uint64_t width, uint64_t height, void* stream, bool link) {
     if (width == 0 || height == 0) return 0;
     const hipStream_t s = (hipStream_t)stream;
     const unsigned by = (unsigned)(height < 65535 ? height : 65535);
     if (aligned16((uint64_t)(uintptr_t)dst | (uint64_t)(uintptr_t)src | dpitch | spitch | width)) {
         const uint64_t w16 = width / 16;
-        if (rad_dev_chain_enabled())
-            hipLaunchKernelGGL(r4dchain_copy2d16, dim3(blocks_for(w16, kThreads), by),
+        const unsigned bx = blocks_for(w16, kThreads);
+        /* Keep host/peer link copies and wide prefill grids unchained so system-scope fences are
+         * preserved and decode chaining never risks CU occupancy starvation behind a wide grid. */
+        if (!link && rad_dev_chain_enabled() && height <= 64 &&
+            (uint64_t)bx * (uint64_t)by <= 256u)
+            hipLaunchKernelGGL(r4dchain_copy2d16, dim3(bx, by),
                                dim3(kThreads), 0, s, (const u32x4*)src, (u32x4*)dst, spitch / 16,
                                dpitch / 16, w16, height);
         else
-            hipLaunchKernelGGL(aql_copy2d16, dim3(blocks_for(w16, kThreads), by), dim3(kThreads),
+            hipLaunchKernelGGL(aql_copy2d16, dim3(bx, by), dim3(kThreads),
                                0, s, (const u32x4*)src, (u32x4*)dst, spitch / 16, dpitch / 16, w16,
                                height);
     } else {

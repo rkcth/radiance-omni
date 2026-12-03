@@ -3843,4 +3843,34 @@ TEST(accept_tree_invalid_args_and_accept_cut_at_eog_boundaries) {
     CHECK_EQ(accept_cut_at_eog(en, 3, is_eog), 3);
 }
 
+TEST(force_close_with_suppress_and_ngram_ban) {
+    HostChain ch(32, 4, 0);
+    NEED_CHAIN(ch)
+    std::vector<float> lg(32, 0.0f);
+    lg[31] = 10.0f; /* highest logit is 31, forced close token is 7 */
+
+    /* 1. Forced close token NOT suppressed, even when ngram_ban_n=2 would otherwise ban it:
+     *    force_close disables ngram_ban on that row and emits token 7 cleanly (never -1/0). */
+    SamplingParams sp = greedy_params();
+    sp.suppress_tokens = { 31 };
+    sp.ngram_ban_n = 2;
+    sp.ngram_window = 16;
+    Request r = make_req(1, { 5, 7, 5 }, sp); /* history ends in 5, so 2-gram (5, 7) would ban 7! */
+    ch.s.set_think_exit_forced({ Sampler::ForcedRow{ 0, 7 } });
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 7);
+    CHECK_EQ(ch.s.staged_ngram(0)[0], 0);
+
+    /* 2. Forced close token IS in suppress_tokens: force_close declines cleanly so the row is NOT
+     *    masked to all `-inf`; sampler picks the highest remaining unsuppressed token (30). */
+    SamplingParams sp2 = greedy_params();
+    sp2.suppress_tokens = { 7, 31 };
+    lg[30] = 5.0f;
+    Request r2 = make_req(2, { 1 }, sp2);
+    ch.s.set_think_exit_forced({ Sampler::ForcedRow{ 0, 7 } });
+    CHECK_OK(ch.step({ &r2 }, lg, &tok));
+    CHECK_EQ(tok[0], 30);
+}
+
 RAD_TEST_MAIN()

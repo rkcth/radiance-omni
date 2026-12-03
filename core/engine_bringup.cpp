@@ -1888,26 +1888,28 @@ int Engine::declare() {
                 if (vocab_) {
                     cast_resolve_think_sequences(vocab_, open_tag, close_tag, &think_exit_default_span_);
                 }
+                ReasoningSpan explicit_span{};
                 if (cvec_.cast_think_exit.think_close_len > 0) {
-                    think_exit_default_span_.close =
+                    explicit_span.close =
                         (cvec_.cast_think_exit.think_close_len == 1)
                             ? cvec_.cast_think_exit.think_close_seq[0] : -1;
-                    think_exit_default_span_.set_close_seq(cvec_.cast_think_exit.think_close_seq,
-                                                           cvec_.cast_think_exit.think_close_len);
+                    explicit_span.set_close_seq(cvec_.cast_think_exit.think_close_seq,
+                                                cvec_.cast_think_exit.think_close_len);
                 } else if (cvec_.cast_think_exit.think_close_token >= 0) {
-                    think_exit_default_span_.close = cvec_.cast_think_exit.think_close_token;
-                    think_exit_default_span_.set_close_seq(&cvec_.cast_think_exit.think_close_token, 1);
+                    explicit_span.close = cvec_.cast_think_exit.think_close_token;
+                    explicit_span.set_close_seq(&cvec_.cast_think_exit.think_close_token, 1);
                 }
                 if (cvec_.cast_think_exit.think_open_len > 0) {
-                    think_exit_default_span_.open =
+                    explicit_span.open =
                         (cvec_.cast_think_exit.think_open_len == 1)
                             ? cvec_.cast_think_exit.think_open_seq[0] : -1;
-                    think_exit_default_span_.set_open_seq(cvec_.cast_think_exit.think_open_seq,
-                                                          cvec_.cast_think_exit.think_open_len);
+                    explicit_span.set_open_seq(cvec_.cast_think_exit.think_open_seq,
+                                               cvec_.cast_think_exit.think_open_len);
                 } else if (cvec_.cast_think_exit.think_open_token >= 0) {
-                    think_exit_default_span_.open = cvec_.cast_think_exit.think_open_token;
-                    think_exit_default_span_.set_open_seq(&cvec_.cast_think_exit.think_open_token, 1);
+                    explicit_span.open = cvec_.cast_think_exit.think_open_token;
+                    explicit_span.set_open_seq(&cvec_.cast_think_exit.think_open_token, 1);
                 }
+                cfg.explicit_reasoning = explicit_span;
                 if (think_exit_default_tok_ < 0 && think_exit_default_span_.effective_close_len() == 1)
                     think_exit_default_tok_ = think_exit_default_span_.effective_close_tok(0);
                 if (think_exit_default_span_.has_close_seq()) {
@@ -1919,8 +1921,10 @@ int Engine::declare() {
                             seqs += std::to_string(think_exit_default_span_.effective_close_tok(i));
                         }
                         RAD_INFO("control vectors: think_exit auto-resolved multi-token BPE close "
-                                 "sequence [%s] (%d tokens)",
-                                 seqs.c_str(), think_exit_default_span_.effective_close_len());
+                                 "sequence [%s] (%d tokens, %u first-alts, %u last-alts)",
+                                 seqs.c_str(), think_exit_default_span_.effective_close_len(),
+                                 (unsigned) think_exit_default_span_.close_first_alt_n,
+                                 (unsigned) think_exit_default_span_.close_last_alt_n);
                     }
                 }
             }

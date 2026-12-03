@@ -528,4 +528,47 @@ TEST(ricursive_chat_format_declares_hermes_tool_calls_and_think) {
     CHECK_EQ(std::string(cf->triggers[0]), std::string("<tool_call>"));
 }
 
+TEST(ricursive_cast_v3_wires_router_add_and_skips_sand_on_cast_layers) {
+    MetaKV mk = ripple_meta(8);
+    RadBuilder b;
+    RadBuildCtx ctx = build_ctx(0, 1);
+
+    float dummy_dir[8] = {};
+    float dummy_router[8] = {};
+    int32_t dummy_rmap[4] = { 0, 1, 0, 1 };
+    int32_t dummy_seq_route[4] = {};
+    float dummy_scales[8] = { 0, 0, 1, 1, 1, 1, 0, 0 };
+    RadControlVector cv{};
+    cv.n_layers = 8;
+    cv.n_embd = 5120;
+    cv.dir = dummy_dir;
+    cv.scales = dummy_scales;
+    cv.cast_dir = dummy_dir;
+    cv.cast_n_routes = 4;
+    cv.cast_n_experts = 2;
+    cv.cast_max_slots = 256;
+    cv.cast_router_layer = 2;
+    cv.cast_first = 2;
+    cv.cast_last = 5;
+    cv.cast_flags = 1u;
+    cv.cast_router = dummy_router;
+    cv.cast_rmap = dummy_rmap;
+    cv.cast_seq_route = dummy_seq_route;
+    ctx.cvec = &cv;
+
+    REQUIRE_EQ(ricursive::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const ricursive::Model& m = ricursive::g_model[0];
+    CHECK(m.b_cast_on != RAD_NULL_HANDLE);
+    CHECK(m.layers[2].cast_route.op != RAD_NULL_HANDLE);
+    CHECK(m.layers[2].cast_add.op != RAD_NULL_HANDLE);
+    CHECK(m.layers[3].cast_add.op != RAD_NULL_HANDLE);
+    CHECK(m.layers[5].cast_add.op != RAD_NULL_HANDLE);
+    CHECK_EQ(m.layers[1].cast_add.op, RAD_NULL_HANDLE);
+    CHECK_EQ(m.layers[6].cast_add.op, RAD_NULL_HANDLE);
+    CHECK(m.layers[2].mlp.op_add != RAD_NULL_HANDLE);
+    CHECK(m.layers[3].mlp.op_add != RAD_NULL_HANDLE);
+    CHECK_EQ(m.layers[3].attn.op_sand_exact, RAD_NULL_HANDLE);
+    CHECK_EQ(m.layers[4].attn.op_sand_exact, RAD_NULL_HANDLE);
+}
+
 RAD_TEST_MAIN()

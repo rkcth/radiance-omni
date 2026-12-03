@@ -459,53 +459,75 @@ inline ReasoningSpan cast_think_exit_resolve_span(const CastThinkExitConfig& cfg
                                                   const ReasoningSpan& default_span,
                                                   int64_t n_vocab) {
     ReasoningSpan out = req_span;
+    auto valid_tok = [&](int32_t t) -> bool {
+        return t >= 0 && (n_vocab <= 0 || t < n_vocab);
+    };
     auto valid_seq = [&](const int32_t* seq, int len) -> bool {
         if (!seq || len <= 0 || len > kReasoningMaxSeq) return false;
         for (int i = 0; i < len; ++i)
-            if (seq[i] < 0 || (n_vocab > 0 && seq[i] >= n_vocab)) return false;
+            if (!valid_tok(seq[i])) return false;
+        return true;
+    };
+    auto copy_close_checked = [&](const ReasoningSpan& src) -> bool {
+        const int cl = src.effective_close_len();
+        int32_t tmp[kReasoningMaxSeq];
+        for (int i = 0; i < cl; ++i) tmp[i] = src.effective_close_tok(i);
+        if (!valid_seq(tmp, cl)) return false;
+        out.close = (cl == 1) ? src.close : -1;
+        out.set_close_seq(tmp, cl, /*update_single=*/false);
+        for (uint8_t i = 0; i < src.close_first_alt_n; ++i)
+            if (valid_tok(src.close_first_alt[i])) out.add_close_first_alt(src.close_first_alt[i]);
+        for (uint8_t i = 0; i < src.close_last_alt_n; ++i)
+            if (valid_tok(src.close_last_alt[i])) out.add_close_last_alt(src.close_last_alt[i]);
+        return true;
+    };
+    auto copy_open_checked = [&](const ReasoningSpan& src) -> bool {
+        const int ol = src.effective_open_len();
+        int32_t tmp[kReasoningMaxSeq];
+        for (int i = 0; i < ol; ++i) tmp[i] = src.effective_open_tok(i);
+        if (!valid_seq(tmp, ol)) return false;
+        out.open = (ol == 1) ? src.open : -1;
+        out.set_open_seq(tmp, ol, /*update_single=*/false);
+        for (uint8_t i = 0; i < src.open_first_alt_n; ++i)
+            if (valid_tok(src.open_first_alt[i])) out.add_open_first_alt(src.open_first_alt[i]);
+        for (uint8_t i = 0; i < src.open_last_alt_n; ++i)
+            if (valid_tok(src.open_last_alt[i])) out.add_open_last_alt(src.open_last_alt[i]);
         return true;
     };
     /* Close sequence priority: explicit cfg > request span > engine default span. */
     if (cfg.think_close_len > 0 && valid_seq(cfg.think_close_seq, cfg.think_close_len)) {
         out.close = (cfg.think_close_len == 1) ? cfg.think_close_seq[0] : -1;
         out.set_close_seq(cfg.think_close_seq, cfg.think_close_len);
-    } else if (cfg.think_close_token >= 0 && (n_vocab <= 0 || cfg.think_close_token < n_vocab)) {
+    } else if (valid_tok(cfg.think_close_token)) {
         out.close = cfg.think_close_token;
         out.set_close_seq(&cfg.think_close_token, 1);
     } else if (req_span.has_close_seq()) {
-        const int cl = req_span.effective_close_len();
-        int32_t tmp[kReasoningMaxSeq];
-        for (int i = 0; i < cl; ++i) tmp[i] = req_span.effective_close_tok(i);
-        if (valid_seq(tmp, cl)) out.set_close_seq(tmp, cl);
-        else { out.close = -1; out.close_len = 0; }
+        if (!copy_close_checked(req_span)) {
+            out.close = -1;
+            out.set_close_seq(nullptr, 0, false);
+        }
     } else if (default_span.has_close_seq()) {
-        const int cl = default_span.effective_close_len();
-        int32_t tmp[kReasoningMaxSeq];
-        for (int i = 0; i < cl; ++i) tmp[i] = default_span.effective_close_tok(i);
-        if (valid_seq(tmp, cl)) {
-            out.close = (cl == 1) ? tmp[0] : -1;
-            out.set_close_seq(tmp, cl);
+        if (!copy_close_checked(default_span)) {
+            out.close = -1;
+            out.set_close_seq(nullptr, 0, false);
         }
     }
     /* Open sequence priority: explicit cfg > request span > engine default span. */
     if (cfg.think_open_len > 0 && valid_seq(cfg.think_open_seq, cfg.think_open_len)) {
         out.open = (cfg.think_open_len == 1) ? cfg.think_open_seq[0] : -1;
         out.set_open_seq(cfg.think_open_seq, cfg.think_open_len);
-    } else if (cfg.think_open_token >= 0 && (n_vocab <= 0 || cfg.think_open_token < n_vocab)) {
+    } else if (valid_tok(cfg.think_open_token)) {
         out.open = cfg.think_open_token;
         out.set_open_seq(&cfg.think_open_token, 1);
     } else if (req_span.effective_open_len() > 0) {
-        const int ol = req_span.effective_open_len();
-        int32_t tmp[kReasoningMaxSeq];
-        for (int i = 0; i < ol; ++i) tmp[i] = req_span.effective_open_tok(i);
-        if (valid_seq(tmp, ol)) out.set_open_seq(tmp, ol);
+        if (!copy_open_checked(req_span)) {
+            out.open = -1;
+            out.set_open_seq(nullptr, 0, false);
+        }
     } else if (default_span.effective_open_len() > 0) {
-        const int ol = default_span.effective_open_len();
-        int32_t tmp[kReasoningMaxSeq];
-        for (int i = 0; i < ol; ++i) tmp[i] = default_span.effective_open_tok(i);
-        if (valid_seq(tmp, ol)) {
-            out.open = (ol == 1) ? tmp[0] : -1;
-            out.set_open_seq(tmp, ol);
+        if (!copy_open_checked(default_span)) {
+            out.open = -1;
+            out.set_open_seq(nullptr, 0, false);
         }
     }
     return out;
@@ -526,10 +548,13 @@ struct CastThinkExitRowAction {
  *   - If `force_pos > 0` (already mid-close on committed output): deterministically forces
  *     `close_seq[force_pos]` on row 0 and advances through matching speculative drafts so forced
  *     close tokens are never dropped or duplicated, then leaves post-close rows unforced!
- *   - If `force_pos == 0`: applies soft ramp boost to `close_seq[0]` while `0 < boost < bias_max`,
- *     deterministically forces `close_seq[0]` once full progress (`boost >= bias_max`) is reached,
- *     and if a speculative ancestor already emitted `close_seq[0..m-1]` while triggered, forces
- *     `close_seq[m]` cleanly so speculative multi-token steps finish `</think>` without drop/dup!
+ *   - If `force_pos == 0`:
+ *     - During soft ramp (`0 < boost < bias_max`): NEVER forces (`force = false`, `full_force_mask`
+ *       bit stays 0), only nudging `close_seq[0]` when `close_matched == 0` so natural non-think
+ *       closing tags like `</div>` / `</code>` / `</tool_call>` are never hijacked!
+ *     - Once full progress (`boost >= bias_max`) is reached: sets bit `k` in `*out_full_force_mask`
+ *       and deterministically forces `close_seq[matched]` (or `close_seq[0]` when `matched == 0`)
+ *       so speculative and plain steps finish `</think>` cleanly without drop or duplication!
  * Returns true if think_exit was active/triggered for this sequence on this step. */
 inline bool cast_think_exit_plan_rows(const CastThinkExitConfig& cfg,
                                       const ReasoningSpan& span_in,
@@ -541,8 +566,12 @@ inline bool cast_think_exit_plan_rows(const CastThinkExitConfig& cfg,
                                       const int32_t* draft, int n_draft,
                                       const int32_t* draft_parent, bool spec_is_tree,
                                       std::vector<CastThinkExitRowAction>* out_actions,
-                                      uint8_t* out_base_matched = nullptr) {
+                                      uint8_t* out_base_matched = nullptr,
+                                      uint64_t* out_full_force_mask = nullptr,
+                                      ReasoningCount* out_base_rc = nullptr) {
     if (out_base_matched) *out_base_matched = 0;
+    if (out_full_force_mask) *out_full_force_mask = 0;
+    if (out_base_rc) *out_base_rc = ReasoningCount{};
     if (!cfg.enabled || !span_in.has_close_seq() || n_pos <= 0) return false;
     const int clen = span_in.effective_close_len();
     if (clen <= 0) return false;
@@ -561,9 +590,11 @@ inline bool cast_think_exit_plan_rows(const CastThinkExitConfig& cfg,
     }
     if (base_rc.st == ReasoningCount::Done) return false;
     if (out_base_matched) *out_base_matched = base_rc.close_matched;
+    if (out_base_rc) *out_base_rc = base_rc;
 
     const uint8_t cur_fp = (clen > 1 && force_pos > 0 && (int)force_pos < clen) ? force_pos : 0;
     bool any_active = (cur_fp > 0);
+    uint64_t ff_mask = 0;
 
     for (int k = 0; k < n_pos; ++k) {
         ReasoningCount cur = base_rc;
@@ -576,7 +607,8 @@ inline bool cast_think_exit_plan_rows(const CastThinkExitConfig& cfg,
                 int node = k;
                 while (node > 0 && node <= n_draft && cl < 64) {
                     chain[cl++] = draft[node - 1];
-                    node = draft_parent[node - 1];
+                    const int pnode = draft_parent[node - 1];
+                    node = (pnode < 0 || pnode >= node) ? node - 1 : pnode;
                 }
                 for (int ci = cl - 1; ci >= 0; --ci) anc[dk++] = chain[ci];
             } else {
@@ -613,7 +645,7 @@ inline bool cast_think_exit_plan_rows(const CastThinkExitConfig& cfg,
             int pos = (int)cur_fp;
             bool path_ok = true;
             for (int di = 0; di < dk; ++di) {
-                if (pos < clen && anc[di] == span.effective_close_tok(pos)) {
+                if (pos < clen && span.matches_close_pos(pos, anc[di])) {
                     ++pos;
                 } else {
                     path_ok = false;
@@ -621,6 +653,7 @@ inline bool cast_think_exit_plan_rows(const CastThinkExitConfig& cfg,
                 }
             }
             if (path_ok && pos < clen) {
+                if (k < 64) ff_mask |= (1ull << (unsigned)k);
                 if (out_actions)
                     out_actions->push_back(
                         CastThinkExitRowAction{ first_row + k, span.effective_close_tok(pos), 0.0f, true });
@@ -638,73 +671,64 @@ inline bool cast_think_exit_plan_rows(const CastThinkExitConfig& cfg,
 
         const int matched = (int)cur.close_matched;
         const bool full_force = (cfg.bias_max <= 0.0f) || (boost >= cfg.bias_max - 1e-5f);
-        if (matched > 0 && matched < clen) {
-            /* Already emitted `close_seq[0..matched-1]` while triggered (either at output tail or
-             * along this speculative path): deterministically force `close_seq[matched]` so we
-             * complete `</think>` cleanly without dropping or duplicating tokens. */
+        if (full_force) {
+            /* Full exit ramp reached: deterministically force `close_seq[matched]` (or `close_seq[0]`)
+             * and record bit `k` in `ff_mask` so commit latches continuation ONLY for full-force rows. */
+            if (k < 64) ff_mask |= (1ull << (unsigned)k);
+            const int idx = (matched > 0 && matched < clen) ? matched : 0;
             if (out_actions)
                 out_actions->push_back(
-                    CastThinkExitRowAction{ first_row + k, span.effective_close_tok(matched), 0.0f, true });
-        } else if (full_force) {
-            /* Full exit ramp reached: deterministically force `close_seq[0]`. */
-            if (out_actions)
-                out_actions->push_back(
-                    CastThinkExitRowAction{ first_row + k, span.effective_close_tok(0), 0.0f, true });
-        } else {
-            /* Soft ramp: nudge `close_seq[0]` upward for a natural paragraph-boundary close. */
+                    CastThinkExitRowAction{ first_row + k, span.effective_close_tok(idx), 0.0f, true });
+        } else if (matched == 0) {
+            /* Soft ramp: gently nudge `close_seq[0]` upward without forcing. Never hijack an
+             * already-started `</` prefix (e.g. `</div>`, `</code>`, `</tool_call>`) during soft ramp. */
             if (out_actions)
                 out_actions->push_back(
                     CastThinkExitRowAction{ first_row + k, span.effective_close_tok(0), boost, false });
         }
     }
+    if (out_full_force_mask) *out_full_force_mask = ff_mask;
     return any_active;
 }
 
 /* Advance per-sequence `think_exit_force_pos` across the newly committed tokens `new_toks[0..n-1]`
- * after `sched_.commit(res)`. Returns the new `force_pos` in `0 .. close_len - 1` (0 when idle or
- * once `close_seq[close_len - 1]` has completed and transitioned out of think-phase). */
-inline uint8_t cast_think_exit_advance_force_pos(const int32_t* close_seq, int close_len,
-                                                 uint8_t prev_force_pos, uint8_t base_matched,
-                                                 bool triggered, const int32_t* new_toks,
-                                                 int n_new) {
-    if (!close_seq || close_len <= 1 || !new_toks || n_new <= 0) return 0;
-    int fp = (prev_force_pos > 0 && (int)prev_force_pos < close_len) ? (int)prev_force_pos : 0;
-    int matched = (base_matched < (uint8_t)close_len) ? (int)base_matched : 0;
+ * after `sched_.commit(res)`. `full_force_mask` bit `row_indices[i]` (defaulting to `i`) indicates
+ * whether the logit row that produced `new_toks[i]` had reached full-force mode; soft-ramp and
+ * below-`min_think_tokens` rows never latch `force_pos > 0`. Returns the new `force_pos` in
+ * `0 .. close_len - 1` (0 when idle or once `close_seq` completes and transitions out of think). */
+inline uint8_t cast_think_exit_advance_force_pos(const ReasoningSpan& span,
+                                                 uint8_t prev_force_pos,
+                                                 const ReasoningCount& base_rc,
+                                                 uint64_t full_force_mask,
+                                                 const int32_t* new_toks,
+                                                 int n_new,
+                                                 const int32_t* row_indices = nullptr) {
+    const int clen = span.effective_close_len();
+    if (clen <= 1 || !new_toks || n_new <= 0) return 0;
+    int fp = (prev_force_pos > 0 && (int)prev_force_pos < clen) ? (int)prev_force_pos : 0;
+    ReasoningCount cur = base_rc;
 
     for (int i = 0; i < n_new; ++i) {
         const int32_t tok = new_toks[i];
+        const int ridx = row_indices ? row_indices[i] : i;
+        const bool row_ff = (ridx >= 0 && ridx < 64) && (((full_force_mask >> (unsigned)ridx) & 1ull) != 0);
+        cur.push(span, tok);
+        if (cur.st == ReasoningCount::Done) return 0;
         if (fp > 0) {
-            if (tok == close_seq[fp]) {
+            if (span.matches_close_pos(fp, tok)) {
                 ++fp;
-                matched = fp;
-                if (fp >= close_len) return 0; /* closed cleanly -> transition out of think-phase */
+                if (fp >= clen) return 0;
             } else {
-                /* Grammar or unexpected divergence: drop forced continuation. */
-                fp = 0;
-                matched = (tok == close_seq[0]) ? 1 : 0;
+                /* Grammar or unexpected divergence: drop forced continuation unless this row
+                 * itself was full-force and restarted a valid close prefix. */
+                fp = (row_ff && cur.st == ReasoningCount::Think && cur.close_matched > 0)
+                         ? (int)cur.close_matched : 0;
             }
             continue;
         }
-        /* Advance rolling prefix match for close_seq. */
-        int next = 0;
-        if (matched < close_len && tok == close_seq[matched]) {
-            next = matched + 1;
-        } else {
-            int32_t win[kCastThinkMaxSeq + 1];
-            for (int j = 0; j < matched; ++j) win[j] = close_seq[j];
-            win[matched] = tok;
-            const int wlen = matched + 1;
-            for (int cand = (wlen < close_len ? wlen : close_len); cand >= 1; --cand) {
-                bool ok = true;
-                for (int j = 0; j < cand; ++j) {
-                    if (win[wlen - cand + j] != close_seq[j]) { ok = false; break; }
-                }
-                if (ok) { next = cand; break; }
-            }
+        if (row_ff && cur.st == ReasoningCount::Think && cur.close_matched > 0) {
+            fp = (int)cur.close_matched;
         }
-        matched = next;
-        if (matched >= close_len) return 0; /* closed cleanly within this step! */
-        if (triggered && matched > 0) fp = matched;
     }
     return (uint8_t)fp;
 }

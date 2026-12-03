@@ -2732,3 +2732,32 @@ TEST(a_causal_video_declaration_bounds_the_trim_and_largest_chunk) {
     d.frames_tail = -d.frames_per_chunk;
     CHECK_EQ(declare(d, true), RAD_E_INVAL);
 }
+
+TEST(decl_op_opt_never_records_device_holes) {
+    Registry reg;
+    REQUIRE_EQ(reg.load_dir(home() + "/kernels", { "libref" }), RAD_OK);
+
+    RadModelMeta meta = make_meta();
+    RadBuildCtx ctx = make_ctx();
+    Builder b(reg, meta, ctx);
+
+    const rad_weight w_b  = decl_w(b, "w.gate_up", 256, 128);
+    const rad_weight w_bs = decl_w(b, "w.gate_up_scale", 256, 1);
+    const rad_weight wts[2] = { w_b, w_bs };
+    const size_t ops_before = b.program().ops.size();
+
+    /* Probe gemm_nt_q_gated with dtype="i8a8h" against libref (constrained to fp8a8):
+     * optional_only=true must return RAD_NULL_HANDLE WITHOUT recording any op or miss
+     * (prevents Blackwell / RDNA3 startup refusal via Program::device_holes()). */
+    const RadParam ps[] = {
+        RAD_RANGE("M", 1, 16), RAD_INT("N", 256), RAD_INT("K", 128),
+        RAD_INT("group", 128), RAD_STR("act", "silu"), RAD_STR("dtype", "i8a8h"),
+        RAD_F64("limit", 20.0),
+    };
+    const rad_op opt_h = b.decl_op("gemm_nt_q_gated", ps, 7, wts, 2, /*optional_only=*/true);
+    CHECK_EQ(opt_h, RAD_NULL_HANDLE);
+    CHECK_EQ(b.program().ops.size(), ops_before);
+    CHECK(b.program().misses.empty());
+    CHECK(b.program().device_holes(/*host_only=*/false).empty());
+    CHECK(b.program().device_holes(/*host_only=*/true).empty());
+}
