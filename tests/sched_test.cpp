@@ -11589,3 +11589,283 @@ TEST(max_in_flight_caps_admission_live_without_evicting_running_sequences) {
     CHECK_EQ((int)f.sch.find(d)->state, (int)ReqState::Running);
     (void)c;
 }
+
+/* ================================================================== prefix-aware media encoding */
+namespace {
+
+std::shared_ptr<mm::Item> make_unencoded_image(int32_t rows, int64_t n_embd, uint64_t key_hi,
+                                               uint64_t key_lo = 1) {
+    auto it = std::make_shared<mm::Item>();
+    it->kind = mm::Kind::Image;
+    it->grid_t = 1;
+    it->grid_h = rows;
+    it->grid_w = 1;
+    it->n_seg = 1;
+    it->seg_rows = rows;
+    it->rows_h = rows;
+    it->rows_w = 1;
+    it->n_patch = rows;
+    it->patch_dim = n_embd;
+    it->pixels.assign((size_t)(rows * n_embd), (uint16_t)(key_hi & 0xffffu));
+    it->key_hi = key_hi;
+    it->key_lo = key_lo;
+    it->encoded = false;
+    return it;
+}
+
+void attach_image_run(mm::PromptMedia& pm, std::shared_ptr<mm::Item> it, int32_t tok, int32_t n) {
+    const int32_t idx = (int32_t)pm.items.size();
+    pm.items.push_back(mm::Placed{ std::move(it), tok });
+    mm::RopeLayout::Run run;
+    run.tok = tok;
+    run.n = n;
+    run.w = n;
+    run.base = tok;
+    run.shift = 0;
+    run.item = idx;
+    run.row0 = 0;
+    run.flat = true;
+    pm.rope.runs.push_back(run);
+}
+
+}  /* namespace */
+
+TEST(prefix_hit_skips_reencoding_earlier_turn_media) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+            /*windowed=*/false, /*linear=*/false);
+    f.prog.encoder.modalities = RAD_MM_IMAGE;
+    f.prog.encoder.n_embd = 4;
+    f.prog.encoder.patch_dim = 4;
+    f.prog.encoder.merge = 1;
+    f.prog.encoder.max_patches = 1024;
+    CHECK_OK(f.start());
+
+    /* Turn-1 prefix of 128 tokens is already cached in KV. */
+    f.pc.seed(128);
+
+    /* (A) Follow-up turn carrying only Turn-1's image [10, 74): covered by reuse=128, so it is
+     * never queued for encoding and admits immediately on the first step. */
+    auto img0 = make_unencoded_image(64, 4, 0x1001);
+    auto r1 = f.request(160, 8);
+    r1->media = std::make_shared<mm::PromptMedia>();
+    attach_image_run(*r1->media, img0, 10, 64);
+    const uint64_t id1 = f.add(std::move(r1));
+    REQUIRE(id1 != 0);
+
+    const RadBatch* b1 = f.sch.step();
+    REQUIRE(b1 != nullptr);
+    CHECK(!f.sch.encodes_pending());
+    CHECK(!img0->queued);
+    CHECK(!img0->encoded);
+    CHECK_EQ((int)f.sch.find(id1)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.find(id1)->n_cached, 128);
+    CHECK_EQ(f.sch.find(id1)->n_computed, 128);
+    CHECK_EQ(b1->n_tok, (int64_t)32);
+    CHECK_EQ(b1->n_mm_rows, (int64_t)0);
+    CHECK_EQ(f.sch.metrics().encode_prefix_skipped, (int64_t)1);
+    f.commit_plain();
+    CHECK_OK(f.sch.cancel(id1));
+
+    /* (B) Follow-up turn carrying Turn-1's image [10, 74) AND a new Turn-2 image [140, 204):
+     * only the uncovered Turn-2 image is queued for encoding. */
+    auto img_old = make_unencoded_image(64, 4, 0x1001);
+    auto img_new = make_unencoded_image(64, 4, 0x2002);
+    auto r2 = f.request(220, 8);
+    r2->media = std::make_shared<mm::PromptMedia>();
+    attach_image_run(*r2->media, img_old, 10, 64);
+    attach_image_run(*r2->media, img_new, 140, 64);
+    const uint64_t id2 = f.add(std::move(r2));
+    REQUIRE(id2 != 0);
+
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ((int)f.sch.find(id2)->state, (int)ReqState::Waiting);
+    CHECK(f.sch.encodes_pending());
+    CHECK(!img_old->queued);
+    CHECK(img_new->queued);
+
+    std::vector<std::shared_ptr<mm::Item>> to_encode;
+    f.sch.take_encodes(&to_encode);
+    REQUIRE_EQ(to_encode.size(), 1u);
+    CHECK(to_encode[0].get() == img_new.get());
+    img_new->embd.assign(64 * 4, 0x4242);
+    img_new->encoded = true;
+    f.sch.encodes_done(1, 64);
+
+    const RadBatch* b2 = f.sch.step();
+    REQUIRE(b2 != nullptr);
+    CHECK(!img_old->encoded);
+    CHECK_EQ((int)f.sch.find(id2)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.find(id2)->n_cached, 128);
+    CHECK_EQ(b2->n_tok, (int64_t)(220 - 128));
+    CHECK_EQ(b2->n_mm_rows, (int64_t)64);
+    CHECK_EQ(f.sch.metrics().encode_prefix_skipped, (int64_t)2);
+    f.commit_plain();
+}
+
+TEST(prefix_hit_mid_image_rewinds_cleanly_before_media_span) {
+    /* (A) Full-attention model: image spans [20, 100), prefix hit lands mid-image at 64 -> must
+     * rewind to block boundary 16 (< 20), require encoding, and stage all 80 image rows. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+                /*windowed=*/false, /*linear=*/false);
+        f.prog.encoder.modalities = RAD_MM_IMAGE;
+        f.prog.encoder.n_embd = 4;
+        f.prog.encoder.patch_dim = 4;
+        f.prog.encoder.merge = 1;
+        f.prog.encoder.max_patches = 1024;
+        CHECK_OK(f.start());
+
+        f.pc.seed(64);
+        auto img = make_unencoded_image(80, 4, 0x3003);
+        auto r = f.request(160, 8);
+        r->media = std::make_shared<mm::PromptMedia>();
+        attach_image_run(*r->media, img, 20, 80);
+        const uint64_t id = f.add(std::move(r));
+
+        CHECK(f.sch.step() == nullptr);
+        CHECK(f.sch.encodes_pending());
+        std::vector<std::shared_ptr<mm::Item>> to_encode;
+        f.sch.take_encodes(&to_encode);
+        REQUIRE_EQ(to_encode.size(), 1u);
+        img->embd.assign(80 * 4, 0x1111);
+        img->encoded = true;
+        f.sch.encodes_done(1, 80);
+
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(f.sch.find(id)->n_cached, 16);
+        CHECK_EQ(f.sch.find(id)->n_computed, 16);
+        CHECK_EQ(b->n_tok, (int64_t)(160 - 16));
+        CHECK_EQ(b->n_mm_rows, (int64_t)80);
+        CHECK_EQ(f.sch.metrics().encode_prefix_skipped, (int64_t)0);
+        f.commit_plain();
+    }
+
+    /* (B) Hybrid linear-state model: checkpoint interval 64, image spans [100, 164), initial hit
+     * lands mid-image at checkpoint 128 -> must re-query capped <= 96 and resume cleanly at the
+     * earlier checkpoint 64. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+                /*windowed=*/false, /*linear=*/true);
+        f.cfg.checkpoint_interval = 64;
+        f.pc.interval = 64;
+        f.prog.encoder.modalities = RAD_MM_IMAGE;
+        f.prog.encoder.n_embd = 4;
+        f.prog.encoder.patch_dim = 4;
+        f.prog.encoder.merge = 1;
+        f.prog.encoder.max_patches = 1024;
+        CHECK_OK(f.start());
+
+        f.pc.seed(128);
+        f.pc.lin = 128;
+        f.pc.src = 3;
+        auto img = make_unencoded_image(64, 4, 0x4004);
+        auto r = f.request(220, 8);
+        r->media = std::make_shared<mm::PromptMedia>();
+        attach_image_run(*r->media, img, 100, 64);
+        const uint64_t id = f.add(std::move(r));
+
+        CHECK(f.sch.step() == nullptr);
+        std::vector<std::shared_ptr<mm::Item>> to_encode;
+        f.sch.take_encodes(&to_encode);
+        REQUIRE_EQ(to_encode.size(), 1u);
+        img->embd.assign(64 * 4, 0x2222);
+        img->encoded = true;
+        f.sch.encodes_done(1, 64);
+
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(f.sch.find(id)->n_cached, 64);
+        CHECK_EQ(f.sch.find(id)->n_computed, 64);
+        CHECK_EQ(f.sch.plan().e[0].ckpt_restore, 3);
+        f.commit_plain();
+    }
+
+    /* (C) Mid-image hit when image starts before block 1 ([4, 68), hit at 32) -> rewinds to 0. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+                /*windowed=*/false, /*linear=*/false);
+        f.prog.encoder.modalities = RAD_MM_IMAGE;
+        f.prog.encoder.n_embd = 4;
+        f.prog.encoder.patch_dim = 4;
+        f.prog.encoder.merge = 1;
+        f.prog.encoder.max_patches = 1024;
+        CHECK_OK(f.start());
+
+        f.pc.seed(32);
+        auto img = make_unencoded_image(64, 4, 0x5005);
+        auto r = f.request(128, 8);
+        r->media = std::make_shared<mm::PromptMedia>();
+        attach_image_run(*r->media, img, 4, 64);
+        const uint64_t id = f.add(std::move(r));
+
+        CHECK(f.sch.step() == nullptr);
+        std::vector<std::shared_ptr<mm::Item>> to_encode;
+        f.sch.take_encodes(&to_encode);
+        REQUIRE_EQ(to_encode.size(), 1u);
+        img->embd.assign(64 * 4, 0x3333);
+        img->encoded = true;
+        f.sch.encodes_done(1, 64);
+
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(f.sch.find(id)->n_cached, 0);
+        CHECK_EQ(f.sch.find(id)->n_computed, 0);
+        CHECK_EQ(b->n_tok, (int64_t)128);
+        CHECK_EQ(b->n_mm_rows, (int64_t)64);
+        f.commit_plain();
+    }
+}
+
+TEST(prefix_skipped_media_reencodes_safely_if_hit_evicted_after_preemption) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+            /*windowed=*/false, /*linear=*/false);
+    f.prog.encoder.modalities = RAD_MM_IMAGE;
+    f.prog.encoder.n_embd = 4;
+    f.prog.encoder.patch_dim = 4;
+    f.prog.encoder.merge = 1;
+    f.prog.encoder.max_patches = 1024;
+    CHECK_OK(f.start());
+
+    f.pc.seed(128);
+    auto img = make_unencoded_image(64, 4, 0x6006);
+    auto r = f.request(160, 8);
+    r->media = std::make_shared<mm::PromptMedia>();
+    attach_image_run(*r->media, img, 10, 64);
+    const uint64_t id = f.add(std::move(r));
+
+    /* Admitted with image skipped. */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK(!img->encoded);
+    CHECK_EQ(f.sch.find(id)->n_cached, 128);
+    f.commit_plain();
+
+    /* Force preemption, then simulate prefix-cache eviction (attn=0). */
+    CHECK_EQ(f.sch.preempt_until([] { return false; }), 1);
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Preempted);
+    f.pc.attn = 0;
+    f.pc.seeded.clear();
+
+    /* Re-admission now misses prefix cache -> safely queues img for encoding instead of crashing. */
+    CHECK(f.sch.step() == nullptr);
+    CHECK(f.sch.encodes_pending());
+    std::vector<std::shared_ptr<mm::Item>> to_encode;
+    f.sch.take_encodes(&to_encode);
+    REQUIRE_EQ(to_encode.size(), 1u);
+    CHECK(to_encode[0].get() == img.get());
+    img->embd.assign(64 * 4, 0x4444);
+    img->encoded = true;
+    f.sch.encodes_done(1, 64);
+
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.find(id)->n_computed, 0);
+    CHECK_EQ(b->n_mm_rows, (int64_t)64);
+    f.commit_plain();
+}

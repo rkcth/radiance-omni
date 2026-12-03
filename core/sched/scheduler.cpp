@@ -1810,6 +1810,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                          int64_t mixed_target_shares) {
     idle_refuse_ = false;
     room_wait_ = false;
+    media_wait_ = false;
     Request& r = *s.req;
 
     /* A REQUEST THAT WAS PREEMPTED WAITS FOR ROOM FOR THE WHOLE RECOMPUTE, plus one block of
@@ -1891,85 +1892,144 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         s.restore_cut = rr == RestoreResult::Cut;
         HitCap cap;
         const bool capped = refill_cap(r, &cap);
-        const CacheHit h = pc_->lookup(r, &hit_blocks_, capped ? &cap : nullptr);
+        CacheHit h = pc_->lookup(r, &hit_blocks_, capped ? &cap : nullptr);
+        const int32_t orig_branch_at = h.branch_at;
         if (h.given_back > 0) {
             m_.draft_refill_tokens += h.given_back;
             ++m_.draft_refills;
         }
-        int32_t reuse = h.n_attn_tokens;
-        if (geo_.checkpoints() && h.n_linear_tokens < reuse) {
-            /* A hit between checkpoints reuses the attention blocks but must replay the linear
-             * layers from the last checkpoint (§7.3). RadBatch carries one query length for all
-             * groups (per-group q_lens on RadKVGroupBatch would be needed), so recompute from
-             * the checkpoint instead. */
-            reuse = h.n_linear_tokens;
-        }
-        int32_t last = (int32_t)r.prompt.size() - 1;   /* one token must remain to produce logits */
-        if (reuse > last) reuse = last;
-        if (reuse < 0) reuse = 0;
+        auto resolve_reuse = [&](const CacheHit& hit, bool* win_hit_out, bool log_cut) -> int32_t {
+            s.hit_cut = SchedReq::HitCut::None;
+            int32_t reuse = hit.n_attn_tokens;
+            if (geo_.checkpoints() && hit.n_linear_tokens < reuse) {
+                /* A hit between checkpoints reuses the attention blocks but must replay the linear
+                 * layers from the last checkpoint (§7.3). RadBatch carries one query length for all
+                 * groups (per-group q_lens on RadKVGroupBatch would be needed), so recompute from
+                 * the checkpoint instead. */
+                reuse = hit.n_linear_tokens;
+            }
+            const int32_t last = (int32_t)r.prompt.size() - 1;   /* one token must remain to produce logits */
+            if (reuse > last) reuse = last;
+            if (reuse < 0) reuse = 0;
 
-        /* --prefix-resume exact: resume only on the grid an idle cold prefill chunks this prompt
-         * on (ChunkGeometry::grid), so the tokens recomputed below are cut into the cold run's own
-         * chunks. A snapshot is already on it (plan_chunk writes none off it, but for a request's
-         * own Request::checkpoint_at); a hit at a block (no snapshot needed) steps back to it. */
-        if (geo_.exact && reuse > 0 &&
-            !(geo_.checkpoints() && h.checkpoint_slot >= 0 && reuse == h.n_linear_tokens)) {
-            const int32_t g = (int32_t)geo_.grid_floor(reuse);
-            if (g < reuse)
-                RAD_DEBUG("admit %llu: prefix hit of %lld tokens resumes at %lld, on the "
-                          "%lld-token chunk grid (--prefix-resume exact)", (unsigned long long)r.id,
-                          (long long)reuse, (long long)g, (long long)geo_.grid);
-            reuse = g;
+            /* --prefix-resume exact: resume only on the grid an idle cold prefill chunks this prompt
+             * on (ChunkGeometry::grid), so the tokens recomputed below are cut into the cold run's own
+             * chunks. A snapshot is already on it (plan_chunk writes none off it, but for a request's
+             * own Request::checkpoint_at); a hit at a block (no snapshot needed) steps back to it. */
+            if (geo_.exact && reuse > 0 &&
+                !(geo_.checkpoints() && hit.checkpoint_slot >= 0 && reuse == hit.n_linear_tokens)) {
+                const int32_t g = (int32_t)geo_.grid_floor(reuse);
+                if (g < reuse && log_cut)
+                    RAD_DEBUG("admit %llu: prefix hit of %lld tokens resumes at %lld, on the "
+                              "%lld-token chunk grid (--prefix-resume exact)", (unsigned long long)r.id,
+                              (long long)reuse, (long long)g, (long long)geo_.grid);
+                reuse = g;
+            }
+
+            /* A hit on a hybrid model needs a checkpoint. The adopted blocks cover the paged
+             * attention groups, but nothing covers a recurrent group, whose state lives in a
+             * per-sequence slot; skipping tokens also requires restoring that state (`ckpt_src`,
+             * then KVManager::checkpoint_restore). `reuse` is already clamped to hit.n_linear_tokens;
+             * this guarantees reuse > 0 never happens without a snapshot, which would continue every
+             * recurrent layer from stale state and produce fluent but wrong text. */
+            if (reuse > 0 && has_linear_state_ && hit.checkpoint_slot < 0) reuse = 0;
+            if (hit.n_attn_tokens > 0 && reuse == 0 && geo_.checkpoints()) {
+                s.hit_cut = SchedReq::HitCut::NoSnapshot;
+                if (log_cut)
+                    RAD_DEBUG("admit %llu: prefix hit of %lld tokens reuses nothing -- no snapshot at or "
+                              "below it", (unsigned long long)r.id, (long long)hit.n_attn_tokens);
+            } else if (reuse < hit.n_attn_tokens) {
+                /* Within an interval of the hit is the ordinary case: a turn's tail past its last
+                 * checkpoint. Further down, the previous reply was longer than an interval (decode
+                 * writes no snapshot), the retention policy kept nothing nearer, or the attention
+                 * blocks reach past the snapshot a cut restore stopped at. */
+                if (geo_.checkpoints() && hit.n_attn_tokens - reuse > geo_.checkpoint_interval)
+                    s.hit_cut = SchedReq::HitCut::ResumedBelow;
+                if (log_cut)
+                    RAD_DEBUG("admit %llu: prefix hit of %lld tokens resumes at the snapshot at %lld",
+                              (unsigned long long)r.id, (long long)hit.n_attn_tokens, (long long)reuse);
+            }
+            /* A window snapshot covers the trunk's windowed groups at the checkpoint only. The lookup
+             * clamped the hit to it (a window counts as state there, and linear state beside it
+             * resumes there too), so a hit with a slot is exactly at a snapshot; one without is no
+             * hit. */
+            const bool win = geo_.checkpoints() && kv_->has_window_snapshot() && reuse > 0 &&
+                             hit.checkpoint_slot >= 0 && reuse == hit.n_linear_tokens;
+
+            /* Windowed-group clamp: the trunk's own KV includes a paged group the cache does not
+             * index. prefix.cpp skips RAD_KV_WINDOW groups (their blocks below the window are
+             * recycled), so the adopted blocks cover the cached groups only, while `used = ctx_len +
+             * n_tokens` (batch.cpp) makes each windowed trunk layer read positions below ctx_len this
+             * sequence never wrote. grab_block's min-heap (kv.cpp) hands out the blocks the latest
+             * tenant wrote, so the model would attend to the previous request's KV. Zero the reuse
+             * and re-prefill unless a window snapshot covers it.
+             *
+             * A drafter's own group (bound at base_layer and above) is not this clamp's business: it
+             * rides in the window snapshot where the engine puts it there
+             * (IKVManager::window_snapshot; on a model with linear state only under
+             * --checkpoint-draft-window), and otherwise draft refill caps the hit so the recompute
+             * covers the drafter's window. */
+            if (reuse > 0 && (hit_holes_trunk_ || (hit_needs_window_ && !win))) {
+                reuse = 0;
+                s.hit_cut = SchedReq::HitCut::Window;
+                if (log_cut)
+                    RAD_DEBUG("admit %llu: prefix hit %lld zeroed -- a trunk paged group is not "
+                              "prefix-cached (windowed) and no window snapshot covers it; re-prefilling",
+                              (unsigned long long)r.id,
+                              (long long)hit.n_attn_tokens);
+            }
+            *win_hit_out = win && reuse > 0;
+            return reuse;
+        };
+
+        bool win_hit = false;
+        int32_t reuse = resolve_reuse(h, &win_hit, true);
+
+        /* Partial-span media boundary safety: never resume mid-image or mid-media-run. Rewind to
+         * a clean aligned boundary before the cut span, and re-query checkpoints when recurrent or
+         * window state is active so the restored snapshot matches the rewound position. */
+        while (r.media && reuse > 0) {
+            const int32_t safe = media_prefix_safe_reuse(*r.media, reuse);
+            if (safe == reuse) break;
+            RAD_DEBUG("admit %llu: prefix hit of %lld tokens cut a media span; rewinding to %lld",
+                      (unsigned long long)r.id, (long long)reuse, (long long)safe);
+            if (safe <= 0) {
+                reuse = 0;
+                h.n_linear_tokens = 0;
+                h.checkpoint_slot = -1;
+                win_hit = false;
+                break;
+            }
+            if (geo_.checkpoints() || has_linear_state_ || win_hit) {
+                HitCap mcap;
+                mcap.tokens = capped ? std::min<int64_t>(cap.tokens, (int64_t)safe) : (int64_t)safe;
+                mcap.max_give_back = INT64_MAX;
+                h = pc_->lookup(r, &hit_blocks_, &mcap);
+                reuse = resolve_reuse(h, &win_hit, false);
+                if (reuse > safe) {
+                    if (has_linear_state_ || win_hit) {
+                        reuse = 0;
+                        h.n_linear_tokens = 0;
+                        h.checkpoint_slot = -1;
+                        win_hit = false;
+                    } else {
+                        reuse = safe;
+                    }
+                }
+                if (reuse <= 0) break;
+                continue;
+            }
+            reuse = safe;
+            break;
         }
 
-        /* A hit on a hybrid model needs a checkpoint. The adopted blocks cover the paged
-         * attention groups, but nothing covers a recurrent group, whose state lives in a
-         * per-sequence slot; skipping tokens also requires restoring that state (`ckpt_src`,
-         * then KVManager::checkpoint_restore). `reuse` is already clamped to h.n_linear_tokens;
-         * this guarantees reuse > 0 never happens without a snapshot, which would continue every
-         * recurrent layer from stale state and produce fluent but wrong text. */
-        if (reuse > 0 && has_linear_state_ && h.checkpoint_slot < 0) reuse = 0;
-        if (h.n_attn_tokens > 0 && reuse == 0 && geo_.checkpoints()) {
-            s.hit_cut = SchedReq::HitCut::NoSnapshot;
-            RAD_DEBUG("admit %llu: prefix hit of %lld tokens reuses nothing -- no snapshot at or "
-                      "below it", (unsigned long long)r.id, (long long)h.n_attn_tokens);
-        } else if (reuse < h.n_attn_tokens) {
-            /* Within an interval of the hit is the ordinary case: a turn's tail past its last
-             * checkpoint. Further down, the previous reply was longer than an interval (decode
-             * writes no snapshot), the retention policy kept nothing nearer, or the attention
-             * blocks reach past the snapshot a cut restore stopped at. */
-            if (geo_.checkpoints() && h.n_attn_tokens - reuse > geo_.checkpoint_interval)
-                s.hit_cut = SchedReq::HitCut::ResumedBelow;
-            RAD_DEBUG("admit %llu: prefix hit of %lld tokens resumes at the snapshot at %lld",
-                      (unsigned long long)r.id, (long long)h.n_attn_tokens, (long long)reuse);
-        }
-        /* A window snapshot covers the trunk's windowed groups at the checkpoint only. The lookup
-         * clamped the hit to it (a window counts as state there, and linear state beside it
-         * resumes there too), so a hit with a slot is exactly at a snapshot; one without is no
-         * hit. */
-        const bool win_hit = geo_.checkpoints() && kv_->has_window_snapshot() && reuse > 0 &&
-                             h.checkpoint_slot >= 0 && reuse == h.n_linear_tokens;
-
-        /* Windowed-group clamp: the trunk's own KV includes a paged group the cache does not
-         * index. prefix.cpp skips RAD_KV_WINDOW groups (their blocks below the window are
-         * recycled), so the adopted blocks cover the cached groups only, while `used = ctx_len +
-         * n_tokens` (batch.cpp) makes each windowed trunk layer read positions below ctx_len this
-         * sequence never wrote. grab_block's min-heap (kv.cpp) hands out the blocks the latest
-         * tenant wrote, so the model would attend to the previous request's KV. Zero the reuse
-         * and re-prefill unless a window snapshot covers it.
-         *
-         * A drafter's own group (bound at base_layer and above) is not this clamp's business: it
-         * rides in the window snapshot where the engine puts it there
-         * (IKVManager::window_snapshot; on a model with linear state only under
-         * --checkpoint-draft-window), and otherwise draft refill caps the hit so the recompute
-         * covers the drafter's window. */
-        if (reuse > 0 && (hit_holes_trunk_ || (hit_needs_window_ && !win_hit))) {
-            reuse = 0;
-            s.hit_cut = SchedReq::HitCut::Window;
-            RAD_DEBUG("admit %llu: prefix hit %lld zeroed -- a trunk paged group is not "
-                      "prefix-cached (windowed) and no window snapshot covers it; re-prefilling",
-                      (unsigned long long)r.id,
-                      (long long)h.n_attn_tokens);
+        /* Prefix-aware media gate: check readiness before adopting blocks so a request waiting for
+         * uncovered items does not thrash adopt/preempt. Items whose entire span lies in [0, reuse)
+         * are skipped; only uncovered unencoded items are queued for the encoder. */
+        if (r.media && !media_ready(s, reuse)) {
+            if (pc_) pc_->hold(r);
+            media_wait_ = true;
+            return kAdmitWait;
         }
 
         /* Claim the cached blocks; otherwise the sequence would skip those tokens and attend to
@@ -2015,10 +2075,10 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
          * request with the same head skips it -- the same system prompt or instructions in front
          * of a different text, as TranslateGemma's chunks are. The interval and tail snapshots
          * miss it: the head is shorter than an interval, and each prompt's tail is its own. */
-        if (geo_.checkpoints() && r.checkpoint_at == 0 && h.branch_at - reuse >= kSharedHeadMin) {
-            r.checkpoint_at = h.branch_at;
+        if (geo_.checkpoints() && r.checkpoint_at == 0 && orig_branch_at - reuse >= kSharedHeadMin) {
+            r.checkpoint_at = orig_branch_at;
             RAD_DEBUG("admit %llu: a head other prompts share ends at %lld; a snapshot there",
-                      (unsigned long long)r.id, (long long)h.branch_at);
+                      (unsigned long long)r.id, (long long)orig_branch_at);
         }
 
         r.n_computed = reuse;
@@ -2026,6 +2086,15 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         s.ckpt_src = (reuse > 0 && reuse == h.n_linear_tokens &&
                       (has_linear_state_ || win_hit)) ? h.checkpoint_slot : -1;
         s.hit_attn = h.n_attn_tokens;
+    }
+
+    /* Re-verify media readiness against the actual r.n_computed (covers both an adopt/seed drop
+     * above and an r.n_computed kept from a prior attempt). */
+    if (r.media && !media_ready(s, r.n_computed)) {
+        if (r.n_computed > 0 || s.ckpt_src >= 0) undo_hit(s);
+        if (cfg_.prefix_cache && pc_) pc_->hold(r);
+        media_wait_ = true;
+        return kAdmitWait;
     }
 
     /* A fresh prefill is admitted only when its WHOLE prompt plus one decode position fits
@@ -2072,6 +2141,14 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                 return kAdmitWait;
             }
         }
+    }
+
+    /* If the room-gate path above dropped the prefix hit (undo_hit -> n_computed == 0), any
+     * skipped unencoded media item is now required before admission. */
+    if (r.media && !media_ready(s, r.n_computed)) {
+        if (cfg_.prefix_cache && pc_) pc_->hold(r);
+        media_wait_ = true;
+        return kAdmitWait;
     }
 
     int64_t target = s.seq_len();
@@ -2167,6 +2244,13 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
     server::sink_prompt_progress(r.sink, r.n_computed, (int32_t)r.prompt.size(), r.n_cached);
     s.sched_tokens = (int32_t)want;
     s.pending_ckpt = ckpt;
+    if (r.media && r.n_computed > 0) {
+        for (size_t pi = 0; pi < r.media->items.size(); ++pi) {
+            const mm::Item* it = r.media->items[pi].item.get();
+            if (it && !it->encoded && media_item_covered(*r.media, pi, r.n_computed))
+                ++m_.encode_prefix_skipped;
+        }
+    }
     ++m_.admitted;
     return RAD_OK;
 }
@@ -2260,6 +2344,7 @@ bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
         const int64_t last = target - 1;
         if (hit > last) hit = last;
         if (hit < 0) hit = 0;
+        if (r.media && hit > 0) hit = media_prefix_safe_reuse(*r.media, (int32_t)hit);
         if (!enough(hit)) return false;
     }
 
@@ -2808,9 +2893,18 @@ const RadBatch* Scheduler::step() {
                               RAD_E_FULL, "it leaves no room in the context");
                 continue;
             }
-            /* Media first: a request whose items are not encoded keeps its place and the next is
-             * asked; the engine encodes before the next step (encodes_pending). */
-            if (s.req->media && !media_ready(s)) { ++at; continue; }
+            /* Media gate: if an item is already queued for the encoder, wait without repeating a
+             * prefix lookup. If prefix caching cannot cover any unencoded item's span, gate here
+             * before admission; otherwise admit_one resolves the KV prefix hit first so earlier
+             * cached images are never re-encoded. */
+            if (s.req->media) {
+                if (media_waiting_queued(s)) { ++at; continue; }
+                if (!(cfg_.prefix_cache && pc_ && media_has_skippable_span(*s.req)) &&
+                    !media_ready(s, s.req->n_computed)) {
+                    ++at;
+                    continue;
+                }
+            }
             /* Leave one share for the next queued request when there is one and a slot for it
              * (busy_cap). Embed inputs are whole-or-nothing, so a share could only turn their
              * admission into a refusal. */
@@ -2855,7 +2949,8 @@ const RadBatch* Scheduler::step() {
              * same victim was forced off and re-admitted 26 times in 16 s while the overdue request
              * waited. */
             if (as == kAdmitWait) {
-                if (s.req->state == ReqState::Preempted && preempt_wait_overdue(s)) break;
+                if (!media_wait_ && s.req->state == ReqState::Preempted && preempt_wait_overdue(s))
+                    break;
                 /* A fresh prompt waiting for room holds the queue behind it: shorter requests
                  * admitted past it would keep taking the room it waits for, and nothing ages a
                  * waiting fresh request the way an overdue preempted one is aged. */
@@ -3139,11 +3234,84 @@ bool Scheduler::prefill_continues() const {
     return false;
 }
 
-bool Scheduler::media_ready(SchedReq& s) {
+bool Scheduler::media_item_covered(const mm::PromptMedia& pm, size_t item_idx,
+                                   int64_t n_computed) {
+    if (n_computed <= 0) return false;
+    bool has_run = false;
+    for (const mm::RopeLayout::Run& run : pm.rope.runs) {
+        if (run.item != (int32_t)item_idx || run.n <= 0) continue;
+        has_run = true;
+        if ((int64_t)run.tok + run.n > n_computed) return false;
+    }
+    return has_run;
+}
+
+bool Scheduler::media_has_skippable_span(const Request& r) {
+    if (!r.media || r.prompt.size() < 2) return false;
+    const int64_t max_reuse = (int64_t)r.prompt.size() - 1;
+    const mm::PromptMedia& pm = *r.media;
+    for (size_t pi = 0; pi < pm.items.size(); ++pi) {
+        const mm::Item* it = pm.items[pi].item.get();
+        if (!it || it->encoded) continue;
+        if (media_item_covered(pm, pi, max_reuse)) return true;
+    }
+    return false;
+}
+
+bool Scheduler::media_waiting_queued(const SchedReq& s) const {
+    if (!s.req || !s.req->media) return false;
+    for (const mm::Placed& p : s.req->media->items) {
+        if (p.item && !p.item->encoded && p.item->queued) return true;
+    }
+    return false;
+}
+
+int32_t Scheduler::media_prefix_safe_reuse(const mm::PromptMedia& pm, int32_t reuse) const {
+    if (reuse <= 0 || pm.rope.runs.empty()) return reuse;
+    const int64_t align = std::max<int64_t>(geo_.attn_block, 1);
+    while (reuse > 0) {
+        int64_t limit = reuse;
+        /* Keep every image atomic across prefix hits: never resume strictly inside an image's
+         * overall token span [first_run_begin, last_run_end). */
+        for (size_t pi = 0; pi < pm.items.size(); ++pi) {
+            const mm::Item* it = pm.items[pi].item.get();
+            if (!it || it->kind != mm::Kind::Image) continue;
+            int64_t item_begin = INT64_MAX;
+            int64_t item_end = 0;
+            bool has_run = false;
+            for (const mm::RopeLayout::Run& run : pm.rope.runs) {
+                if (run.item != (int32_t)pi || run.n <= 0) continue;
+                has_run = true;
+                item_begin = std::min<int64_t>(item_begin, run.tok);
+                item_end = std::max<int64_t>(item_end, (int64_t)run.tok + run.n);
+            }
+            if (has_run && item_begin < reuse && reuse < item_end)
+                limit = std::min<int64_t>(limit, item_begin);
+        }
+        /* For all modalities (including multi-segment video/audio), never land strictly inside
+         * an individual media run. */
+        for (const mm::RopeLayout::Run& run : pm.rope.runs) {
+            if (run.n <= 0) continue;
+            if ((int64_t)run.tok < reuse && reuse < (int64_t)run.tok + run.n)
+                limit = std::min<int64_t>(limit, run.tok);
+        }
+        if (limit >= reuse) break;
+        int64_t next = limit <= 0 ? 0 : (geo_.exact ? geo_.grid_floor(limit) : limit / align * align);
+        if (next >= reuse) next = 0;
+        reuse = (int32_t)next;
+    }
+    return reuse;
+}
+
+bool Scheduler::media_ready(SchedReq& s, int64_t n_computed) {
     bool ready = true;
-    for (mm::Placed& p : s.req->media->items) {
+    mm::PromptMedia& pm = *s.req->media;
+    for (size_t pi = 0; pi < pm.items.size(); ++pi) {
+        mm::Placed& p = pm.items[pi];
+        if (!p.item) continue;
         mm::Item& it = *p.item;
         if (it.encoded) continue;
+        if (media_item_covered(pm, pi, n_computed)) continue;
         ready = false;
         if (!it.queued) {
             it.queued = true;
