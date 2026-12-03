@@ -379,6 +379,26 @@ void PrefixCache::touch(const BlockHash& h, uint64_t now_ns) const {
     if (it != map_.end()) touch(it->second, now_ns);
 }
 
+int32_t PrefixCache::probe_hit_tokens(const std::vector<int32_t>& tokens,
+                                      const std::vector<MMContentKey>& mm) const {
+    if (!enabled_ || block_size_ <= 0 || tokens.empty()) return 0;
+    const int64_t n_full = (int64_t)tokens.size() / block_size_;
+    if (n_full <= 0) return 0;
+    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    int64_t matched = 0;
+    for (; matched < n_full; ++matched) {
+        auto it = map_.find(hs[(size_t)matched]);
+        if (it == map_.end() || !it->second.in_lru) break;
+        if (!same_tokens(it->second, tokens.data() + matched * block_size_)) break;
+    }
+    if (matched * block_size_ >= (int64_t)tokens.size() && matched > 0) --matched;
+    const int64_t attn_tok = matched * block_size_;
+    if (attn_tok <= 0) return 0;
+    if (!has_linear_) return (int32_t)attn_tok;
+    const auto best = deepest_ckpt(hs, attn_tok);
+    return best == ck_by_prefix_.end() ? 0 : (int32_t)best->second.pos;
+}
+
 CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
                              const std::vector<MMContentKey>& mm,
                              std::vector<std::vector<int32_t>>* blocks_out,

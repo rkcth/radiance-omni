@@ -284,6 +284,12 @@ public:
                     std::vector<std::vector<int32_t>>* blocks_out = nullptr,
                     const HitCap* cap = nullptr, uint64_t session = 0) const;
 
+    /* Side-effect-free prefix hit probe for cache-aware admission ordering: returns reusable
+     * tokens (clamped to the deepest linear checkpoint when recurrent state is cached) without
+     * mutating LRU order, statistics, or checkpoint ownership. */
+    int32_t probe_hit_tokens(const std::vector<int32_t>& tokens,
+                             const std::vector<MMContentKey>& mm) const;
+
     /* Publish the whole entries a sequence just filled. `blocks[i]` is the block table of
      * cached_groups()[i]. Takes a KV reference on every newly indexed block. */
     int insert(uint64_t session,

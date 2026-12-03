@@ -465,6 +465,9 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     /* Everything the step path touches is reserved here, so a step never calls the allocator. */
     plan_.e.reserve((size_t)cfg.max_seqs);
     part_.reserve((size_t)cfg.max_seqs);
+    took_.reserve((size_t)cfg.max_seqs);
+    admitted_slots_.reserve((size_t)cfg.max_seqs);
+    if (cfg.cache_aware_window > 0) cache_win_.reserve((size_t)cfg.cache_aware_window);
     running_.reserve((size_t)cfg.max_seqs);
     waiting_.reserve((size_t)cfg.max_seqs * 4 + 64);
     free_slots_.reserve((size_t)cfg.max_seqs);
@@ -684,6 +687,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
      * release and its restore would be cut. */
     s.restore_waited = false;
     s.restore_cut = false;
+    s.cache_skips = 0;
     s.req->state = ReqState::Waiting;
 
     /* The step path appends to `output`, so its capacity is settled here, on the arrival thread.
@@ -1796,11 +1800,77 @@ bool Scheduler::preempt_back() {
     r.n_draft = 0;
     r.draft = nullptr;
     s.running = false;
+    s.cache_skips = 0;
 
     running_.pop_back();
     queue_insert(waiting_, slot);   /* original arrival -> the front of its priority class */
     ++m_.preemptions;
     return published;
+}
+
+float Scheduler::cached_kv_utilisation() const {
+    if (!kv_) return 0.0f;
+    float worst = 0.0f;
+    auto check_group = [&](int32_t g) {
+        if (g < 0 || (size_t)g >= kvgeom_.g.size() || !kvgeom_.g[(size_t)g].paged) return;
+        const int64_t tot = kv_->total_blocks(g);
+        if (tot <= 0) return;
+        const int64_t free_b = std::clamp<int64_t>(kv_->free_blocks(g), 0, tot);
+        const float util = 1.0f - (float)free_b / (float)tot;
+        if (util > worst) worst = util;
+    };
+    if (pc_ && !pc_->cached_groups().empty()) {
+        for (int32_t g : pc_->cached_groups()) check_group(g);
+    } else {
+        for (int32_t g = 0; g < (int32_t)kvgeom_.g.size(); ++g) check_group(g);
+    }
+    return worst;
+}
+
+size_t Scheduler::apply_cache_aware_window() {
+    if (cfg_.cache_aware_window <= 1 || !cfg_.prefix_cache || !pc_ || waiting_.size() <= 1)
+        return 0;
+    if (cached_kv_utilisation() < (float)cfg_.cache_aware_threshold)
+        return 0;
+
+    const int64_t max_skips = std::max<int64_t>(1, cfg_.cache_aware_max_skips);
+    const SchedReq& s0 = *reqs_[(size_t)waiting_[0]];
+    if (!s0.req || s0.req->state != ReqState::Waiting || s0.req->n_computed != 0 ||
+        s0.cache_skips >= max_skips)
+        return 0;
+
+    const int prio0 = s0.req->priority;
+    const size_t limit = std::min<size_t>(waiting_.size(), (size_t)cfg_.cache_aware_window);
+    size_t win_end = 1;
+    while (win_end < limit) {
+        const SchedReq& sk = *reqs_[(size_t)waiting_[win_end]];
+        if (!sk.req || sk.req->state != ReqState::Waiting || sk.req->n_computed != 0 ||
+            sk.req->priority != prio0 || sk.cache_skips >= max_skips)
+            break;
+        ++win_end;
+    }
+    if (win_end <= 1) return 0;
+
+    cache_win_.clear();
+    if (cache_win_.capacity() < win_end) cache_win_.reserve(win_end);
+    bool needs_reorder = false;
+    int32_t min_seen = INT32_MAX;
+    for (size_t i = 0; i < win_end; ++i) {
+        const int32_t slot = waiting_[i];
+        const int32_t hit = pc_->probe_hit(*reqs_[(size_t)slot]->req);
+        ++m_.cache_aware_probes;
+        if (hit > min_seen) needs_reorder = true;
+        if (hit < min_seen) min_seen = hit;
+        cache_win_.push_back(CacheWindowEntry{ slot, hit });
+    }
+    if (!needs_reorder) return 0;
+
+    std::stable_sort(cache_win_.begin(), cache_win_.end(),
+                     [](const CacheWindowEntry& a, const CacheWindowEntry& b) {
+                         return a.hit > b.hit;
+                     });
+    for (size_t i = 0; i < win_end; ++i) waiting_[i] = cache_win_[i].slot;
+    return win_end;
 }
 
 /* ------------------------------------------------------------------ admission */
@@ -2786,7 +2856,9 @@ const RadBatch* Scheduler::step() {
         /* `at` walks the queue and `took_` is what it admitted: a request whose media is not
          * encoded yet stays where it is and the one behind it is asked, so the queue is compacted
          * after the walk rather than cut at its front. */
+        const size_t cache_win = apply_cache_aware_window();
         took_.clear();
+        admitted_slots_.clear();
         size_t at = 0;
         bool reclaimed_idle_states = false;
         while (at < waiting_.size() &&
@@ -2946,13 +3018,39 @@ const RadBatch* Scheduler::step() {
             ++at;
         }
         if (!took_.empty()) {
-            for (size_t i : took_) queue_insert(running_, waiting_[i]);
+            for (size_t i : took_) {
+                const int32_t slot = waiting_[i];
+                reqs_[(size_t)slot]->cache_skips = 0;
+                admitted_slots_.push_back(slot);
+                queue_insert(running_, slot);
+            }
             size_t w = 0, k = 0;
             for (size_t i = 0; i < waiting_.size(); ++i) {
                 if (k < took_.size() && took_[k] == i) { ++k; continue; }
                 waiting_[w++] = waiting_[i];
             }
             waiting_.resize(w);
+        }
+        if (cache_win > 0) {
+            /* Charge each bypassed still-waiting same-priority peer one skip so no request can
+             * starve behind continuous warm arrivals, then restore canonical FIFO order. */
+            for (int32_t adm_slot : admitted_slots_) {
+                const SchedReq& adm = *reqs_[(size_t)adm_slot];
+                if (!adm.req) continue;
+                bool jumped = false;
+                for (int32_t w_slot : waiting_) {
+                    SchedReq& ws = *reqs_[(size_t)w_slot];
+                    if (!ws.req || ws.req->state != ReqState::Waiting || ws.req->n_computed != 0)
+                        continue;
+                    if (ws.req->priority == adm.req->priority && ws.arrival < adm.arrival) {
+                        ++ws.cache_skips;
+                        jumped = true;
+                    }
+                }
+                if (jumped) ++m_.cache_aware_reorders;
+            }
+            std::sort(waiting_.begin(), waiting_.end(),
+                      [&](int32_t a, int32_t b) { return ahead_of(a, b); });
         }
     }
 

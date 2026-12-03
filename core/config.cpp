@@ -89,6 +89,13 @@ static const Flag g_flags[] = {
                                         "recompute gate before reclaiming cache blocks and\n"
                                         "preempting the lowest-priority running request; 0\n"
                                         "(default 5000) falls back on the next step" },
+    { "--cache-aware-window", "N",      "reorder up to the first N same-priority waiting requests by\n"
+                                        "deepest prefix-cache hit when KV pool utilisation reaches\n"
+                                        "--cache-aware-threshold; 0 (default) is off" },
+    { "--cache-aware-threshold", "F",   "KV pool utilisation in [0, 1] at which --cache-aware-window\n"
+                                        "engages to protect cached prefixes (default 0.7)" },
+    { "--cache-aware-max-skips", "N",   "maximum cache-aware bypasses a waiting request may incur\n"
+                                        "before returning to strict FIFO front (default 4)" },
     { "--max-num-seqs",       "N",      "the largest number of sequences one step may carry" },
     { "--max-ttc-seqs",       "N",      "lightweight decode slot ceiling for parallel KV-shared TTC\n"
                                         "branches (decoupled from --max-num-seqs KV reservation;\n"
@@ -808,6 +815,17 @@ int config_parse(int argc, char** argv, Config* c) {
             else { RAD_ERR("--prefill-room-gate takes on or off -- got '%s'", v); return RAD_E_INVAL; }
         }
         else if (S("--preempt-wait-ms"))       { if (!num(0, INT64_MAX, &c->preempt_wait_ms)) return RAD_E_INVAL; }
+        else if (S("--cache-aware-window"))    { if (!num(0, 256, &c->cache_aware_window)) return RAD_E_INVAL; }
+        else if (S("--cache-aware-threshold")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            double d = 0.0;
+            if (!parse_num(a.c_str(), v, &d) || !(d >= 0.0 && d <= 1.0)) {
+                RAD_ERR("--cache-aware-threshold must be in [0, 1], not '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->cache_aware_threshold = d;
+        }
+        else if (S("--cache-aware-max-skips")) { if (!num(1, 1024, &c->cache_aware_max_skips)) return RAD_E_INVAL; }
         else if (S("--max-num-seqs"))          { if (!num(1, INT64_MAX, &c->max_seqs)) return RAD_E_INVAL; }
         else if (S("--max-ttc-seqs"))          { if (!num(0, 256, &c->max_ttc_seqs)) return RAD_E_INVAL; }
         else if (S("--ttc-default-mode"))      {
@@ -1966,6 +1984,10 @@ const ShowRow kShow[] = {
     { "--prefill-room-gate", [](const Config& c) {
           return c.prefill_room_gate ? std::string("on") : std::string("off"); } },
     { "--preempt-wait-ms",    [](const Config& c) { return num(c.preempt_wait_ms); } },
+    { "--cache-aware-window", [](const Config& c) {
+          return c.cache_aware_window > 0 ? num(c.cache_aware_window) : std::string("0 (off)"); } },
+    { "--cache-aware-threshold", [](const Config& c) { return std::to_string(c.cache_aware_threshold); } },
+    { "--cache-aware-max-skips", [](const Config& c) { return num(c.cache_aware_max_skips); } },
     { "--long-prefill-token-threshold", [](const Config& c) {
           return c.long_prefill_token_threshold > 0 ? num(c.long_prefill_token_threshold)
                                                     : std::string("0 (off)"); } },

@@ -2518,6 +2518,32 @@ TEST(prefix_cache_holds_a_reference_on_every_indexed_block) {
     CHECK_EQ(f.kv.free_blocks(G_FULL), before + 2);
 }
 
+TEST(prefix_cache_probe_hit_tokens_is_side_effect_free) {
+    Fixture f;
+    CHECK_OK(f.build(/*with_linear=*/false));
+    auto a = tok_run(100, 48);
+    auto b = tok_run(500, 48);
+    publish(f, 1, a, 32);
+    publish(f, 2, b, 32);
+    f.kv.free_sequence(1);
+    f.kv.free_sequence(2);
+
+    const auto st0 = f.pc.stats();
+    /* Probe a (which is older in LRU than b) and verify stats did not change. */
+    CHECK_EQ(f.pc.probe_hit_tokens(a, {}), 32);
+    CHECK_EQ(f.pc.probe_hit_tokens(b, {}), 32);
+    CHECK_EQ(f.pc.probe_hit_tokens(tok_run(999, 48), {}), 0);
+    const auto st1 = f.pc.stats();
+    CHECK_EQ(st1.lookups, st0.lookups);
+    CHECK_EQ(st1.block_hits, st0.block_hits);
+    CHECK_EQ(st1.block_misses, st0.block_misses);
+
+    /* Probing a must NOT have promoted a ahead of b in LRU: evicting 2 blocks drops a, keeps b! */
+    CHECK_EQ(f.pc.evict_lru(2), 2ll);
+    CHECK_EQ(f.pc.probe_hit_tokens(a, {}), 0);
+    CHECK_EQ(f.pc.probe_hit_tokens(b, {}), 32);
+}
+
 /* The cache reports the context it holds, which distinguishes a full KV pool from a leaking one:
  * the pool counts every held block, and on a conversational server most of a full pool is
  * finished turns kept for reuse. */

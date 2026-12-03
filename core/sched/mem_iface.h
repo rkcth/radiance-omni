@@ -213,6 +213,9 @@ struct IPrefixCache {
      * null, ends the hit early (HitCap, core/mem/prefix.h). */
     virtual CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* blocks_out,
                             const HitCap* cap) const = 0;
+    /* Side-effect-free probe returning reusable prefix tokens for cache-aware admission window
+     * ordering. Must not touch LRU order, stats, or checkpoint ownership. */
+    virtual int32_t probe_hit(const Request& r) const { (void)r; return 0; }
     virtual const std::vector<int32_t>& cached_groups() const = 0;
     /* The drafter's refill window (Scheduler::init): retention keeps a snapshot that deep below a
      * session's tip, so a refill-capped hit has one to end on (PrefixCache::set_drafter_floor). */
@@ -557,6 +560,10 @@ struct PCBinding final : IPrefixCache {
         media_keys(r, &mm_, salt_id);
         /* r.id: the admission takes its conversation's snapshots over. */
         return m->lookup(r.prompt, mm_, out, cap, r.id);
+    }
+    int32_t probe_hit(const Request& r) const override {
+        media_keys(r, &mm_, salt_id);
+        return m->probe_hit_tokens(r.prompt, mm_);
     }
 
     /* Installed by the engine when the idle tiers are on; empty otherwise. */

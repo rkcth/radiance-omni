@@ -464,6 +464,11 @@ struct FakePC : IPrefixCache {
     }
 
     mutable int64_t lookups = 0;
+    /* Optional per-request prefix-hit override for cache-aware admission tests. */
+    std::function<int32_t(const Request&)> probe_fn;
+    int32_t probe_hit(const Request& r) const override {
+        return probe_fn ? probe_fn(r) : attn;
+    }
     /* Lookups that only probe (no blocks asked for) and carried a cap: the preempted-prefill gate's
      * credit under a drafter refill. */
     mutable int64_t capped_probes = 0;
