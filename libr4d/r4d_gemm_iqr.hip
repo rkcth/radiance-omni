@@ -95,7 +95,9 @@ struct GatedOut {
     unsigned int* cnt;      /* an arrival counter per 128-column group */
     uint32_t n, q_ld, s_ld, y_ld;
     float limit = 0.0f;     /* > 0 => asymmetrically clamped SwiGLU (min(g, limit) * clamp(u, -limit, limit)) */
+    uint32_t pad_ = 0;      /* explicit zero tail pad so HIP kernarg packet bytes are deterministic */
 };
+static_assert(sizeof(GatedOut) == 64, "GatedOut must have no implicit tail padding");
 
 /* Token m's gated value at column `col` from the gate and up rows' f32 sums (row scale applied). */
 __device__ __forceinline__ void gated_put(const GatedOut& go, uint32_t m, uint32_t col, float vg,
@@ -1244,6 +1246,7 @@ int gated_operands(const RadArgs* a, Operands* g, GatedOut* go) {
     go->s_ld = (uint32_t)s_ld;
     go->y_ld = (uint32_t)y_ld;
     go->limit = lim_f;
+    go->pad_ = 0;
     return RAD_OK;
 }
 
@@ -1275,7 +1278,7 @@ extern "C" int64_t r4d_rad_gemm_iqr_gated_scratch(const RadArgs* a) {
 
 extern "C" int R4D_IQR_CAT(r4d_iqr_gated_p, R4D_IQR_PART)(const RadArgs* a, RadStream s) {
     Operands g;
-    GatedOut go;
+    GatedOut go{};
     const int rc = gated_operands(a, &g, &go);
     if (rc != RAD_OK) return rc;
     if (!a->scratch || (long long)a->scratch_bytes < align256(g.M * (g.N / 2) * 2))
