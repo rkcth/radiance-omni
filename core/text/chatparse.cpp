@@ -1103,6 +1103,8 @@ size_t ReplyParser::hold_bound() const {
     size_t frame = 0;
     if (!F.f.message_open.empty())
         frame = F.f.message_open.size() + std::max(F.open_core.size(), F.f.content_open.size());
+    if (F.f.name_in_envelope())
+        frame = std::max(frame, F.f.name_prefix.size());
     return F.longest + frame + std::max(term, kFenceOpen.size()) + ValueOut::kHead + 1 +
            3 * 3 + ValueOut::kScalar;
 }
@@ -3121,27 +3123,33 @@ struct ReplyStream::Impl {
      * tail (`}`), each bounded; everything else goes straight through, so the arguments still
      * stream. The bytes it drops are logged, so a call's position is still the reply's
      * (ReplyCall::at). */
-    enum class Fr : uint8_t { Scan, Head, EnvHead, EnvValue, EnvTail };
+    enum class Fr : uint8_t { Scan, Head, EnvHead, EnvValue, EnvTail, EnvRev };
     Fr          fr = Fr::Scan;
     std::string fh;                    /* the bytes held */
     std::string fpass;                 /* bytes passed on, not yet read by the parser */
-    bool        fr_on = false, fr_env = false;
-    bool        fr_lead[256] = {};     /* a byte that may begin the header or name_suffix */
+    bool        fr_on = false, fr_env = false, fr_hermes = false;
+    bool        fr_lead[256] = {};     /* a byte that may begin the header, name_suffix, or name_prefix */
     size_t      fr_out = 0, fr_dropped = 0;
     std::vector<std::pair<size_t, size_t>> fr_drops;   /* (offset passed on, dropped so far) */
     /* the envelope: whether its key came first, and how far its arguments have been read */
     bool        env_reversed = false;
     int         ev_depth = 0;
-    bool        ev_started = false, ev_str = false, ev_esc = false, et_str = false, et_esc = false;
+    bool        ev_started = false, ev_str = false, ev_esc = false, ev_nonobj = false,
+                et_str = false, et_esc = false;
     size_t      ev_end = 0;            /* bytes of call_end's core matched outside a string */
     static constexpr size_t kMaxEnvHead = kMaxLooseName + 64;
+    static constexpr size_t kMaxEnvRev  = 65536;
 
     void frame_init() {
         const std::string& h = F.f.message_open;
         fr_env = P.calls && F.f.args_envelope();
+        fr_hermes = P.calls && F.f.name_in_envelope();
         fr_on = !h.empty() || fr_env;
         if (!h.empty()) fr_lead[(unsigned char)h[0]] = true;
-        if (fr_env) fr_lead[(unsigned char)F.f.name_suffix[0]] = true;
+        if (fr_env) {
+            const std::string& trig = fr_hermes ? F.f.name_prefix : F.f.name_suffix;
+            fr_lead[(unsigned char)trig[0]] = true;
+        }
     }
     void fr_pass(std::string_view s) { fpass.append(s); }
     void fr_flush() {
@@ -3166,13 +3174,19 @@ struct ReplyStream::Impl {
     static bool starts(std::string_view lit, std::string_view s) {
         return !lit.empty() && s.size() <= lit.size() && lit.compare(0, s.size(), s) == 0;
     }
-    void fr_name_check(const std::string& quoted) {
-        std::string nm = quoted;
+    static std::string fr_unquote(const std::string& quoted) {
         try {
             const Json v = Json::parse(quoted);
-            if (v.is_string()) nm = v.get<std::string>();
+            if (v.is_string()) return v.get<std::string>();
         } catch (...) {
         }
+        return quoted;
+    }
+    static bool fr_hermes_name_ok(const std::string& nm) {
+        return !nm.empty() && nm.find('{') == std::string::npos;
+    }
+    void fr_name_check(const std::string& quoted) {
+        const std::string nm = fr_unquote(quoted);
         if (msg.calls.empty() || msg.calls.back().name != nm) lenient();
     }
     void fr_again(const std::string& s) {
@@ -3196,7 +3210,7 @@ struct ReplyStream::Impl {
 
     void frame_finish() {
         switch (fr) {
-        case Fr::Scan: case Fr::Head: case Fr::EnvHead:
+        case Fr::Scan: case Fr::Head: case Fr::EnvHead: case Fr::EnvRev:
             /* an unfinished header or envelope head: as written */
             fr_pass(fh);
             break;
@@ -3267,7 +3281,7 @@ struct ReplyStream::Impl {
         fh.clear();
         env_reversed = reversed;
         ev_depth = 0;
-        ev_started = ev_str = ev_esc = et_str = et_esc = false;
+        ev_started = ev_str = ev_esc = ev_nonobj = et_str = et_esc = false;
         ev_end = 0;
         fr = Fr::EnvValue;
     }
@@ -3279,15 +3293,16 @@ struct ReplyStream::Impl {
         case Fr::Scan: {
             fh.push_back(ch);
             if (!h.empty() && fh == h) { fr = Fr::Head; return; }
-            if (fr_env && fh == F.f.name_suffix) {
+            const std::string& trig = fr_hermes ? F.f.name_prefix : F.f.name_suffix;
+            if (fr_env && fh == trig) {
                 fr_pass(fh);
                 fh.clear();
                 fr_flush();
-                /* a call's name ended: its envelope follows */
-                if (st == St::ObjStart) fr = Fr::EnvHead;
+                /* a call's opener (Hermes) or name suffix (Inkling) ended: its envelope follows */
+                if (fr_hermes ? (st == St::OpenName) : (st == St::ObjStart)) fr = Fr::EnvHead;
                 return;
             }
-            if (starts(h, fh) || (fr_env && starts(F.f.name_suffix, fh))) return;
+            if (starts(h, fh) || (fr_env && starts(trig, fh))) return;
             const std::string again = fh.substr(1);
             fr_pass(std::string_view(fh).substr(0, 1));
             fh.clear();
@@ -3323,7 +3338,10 @@ struct ReplyStream::Impl {
             return;
         }
         case Fr::EnvHead: {
-            if (fh.empty() && is_ws(c)) { fr_pass(std::string_view(&ch, 1)); return; }
+            if (!fr_hermes && fh.empty() && is_ws(c)) {
+                fr_pass(std::string_view(&ch, 1));
+                return;
+            }
             fh.push_back(ch);
             std::string nm;
             size_t other = 0;
@@ -3337,18 +3355,47 @@ struct ReplyStream::Impl {
                 }
                 return;
             case Eh::Canonical:
+                if (fr_hermes) {
+                    const std::string unq = fr_unquote(nm);
+                    if (!fr_hermes_name_ok(unq)) {
+                        lenient();
+                        fr_pass(fh);
+                        fh.clear();
+                        fr = Fr::Scan;
+                        return;
+                    }
+                    fr_drop(fh.size() - unq.size());
+                    fr_pass(unq);
+                    env_start(false);
+                    return;
+                }
                 fr_name_check(nm);
                 fr_drop(fh.size());
                 env_start(false);
                 return;
             case Eh::KeyFirst:
                 lenient();
+                if (fr_hermes) {
+                    ev_depth = 1;
+                    ev_str = ev_esc = false;
+                    ev_end = 0;
+                    fr = Fr::EnvRev;
+                    return;
+                }
                 fr_drop(fh.size());
                 env_start(true);
                 return;
             case Eh::NameOnly:
                 /* named, with no arguments */
                 lenient();
+                if (fr_hermes) {
+                    const std::string unq = fr_unquote(nm);
+                    if (!fr_hermes_name_ok(unq)) { fr_pass(fh); break; }
+                    const std::string keep = unq + "{}";
+                    fr_drop(fh.size() - keep.size());
+                    fr_pass(keep);
+                    break;
+                }
                 fr_name_check(nm);
                 fr_drop(fh.size() - 2);
                 fr_pass("{}");
@@ -3356,6 +3403,14 @@ struct ReplyStream::Impl {
             case Eh::NameThenOther: {
                 /* named, then the arguments' own members: the object without its name */
                 lenient();
+                if (fr_hermes) {
+                    const std::string unq = fr_unquote(nm);
+                    if (!fr_hermes_name_ok(unq)) { fr_pass(fh); break; }
+                    const std::string keep = unq + "{" + fh.substr(other);
+                    fr_drop(fh.size() - keep.size());
+                    fr_pass(keep);
+                    break;
+                }
                 fr_name_check(nm);
                 const std::string keep = "{" + fh.substr(other);
                 fr_drop(fh.size() - keep.size());
@@ -3363,7 +3418,7 @@ struct ReplyStream::Impl {
                 break;
             }
             case Eh::Plain:
-                /* no envelope: the object is the arguments */
+                /* no envelope: the object is the arguments (or prose for Hermes) */
                 lenient();
                 fr_pass(fh);
                 break;
@@ -3381,20 +3436,33 @@ struct ReplyStream::Impl {
                     /* The call ended inside its arguments: the envelope is left open, and the
                      * arguments' reader says what the object was. */
                     lenient();
-                    fr_pass(std::string_view(&ch, 1));
+                    if (ev_nonobj) fr_pass(ec);
+                    else fr_pass(std::string_view(&ch, 1));
                     fr = Fr::Scan;
                     return;
                 }
             }
             if (!ev_started) {
-                if (is_ws(c)) { fr_pass(std::string_view(&ch, 1)); return; }
+                if (is_ws(c)) {
+                    if (fr_hermes) fr_drop(1);
+                    else fr_pass(std::string_view(&ch, 1));
+                    return;
+                }
                 ev_started = true;
+                if (fr_hermes && c != '{') {
+                    /* Non-object value (e.g. null or empty): emit `{}` so OpenName commits the
+                     * call and enters ObjEnd, then drop the non-object value up to EnvTail. */
+                    lenient();
+                    fr_pass("{}");
+                    ev_nonobj = true;
+                }
             }
             if (ev_str) {
                 if (ev_esc) ev_esc = false;
                 else if (c == '\\') ev_esc = true;
                 else if (c == '"') ev_str = false;
-                fr_pass(std::string_view(&ch, 1));
+                if (ev_nonobj) fr_drop(1);
+                else fr_pass(std::string_view(&ch, 1));
                 return;
             }
             if ((c == '}' || c == ']' || c == ',') && ev_depth == 0) {
@@ -3403,7 +3471,8 @@ struct ReplyStream::Impl {
                 fr_byte(ch);
                 return;
             }
-            fr_pass(std::string_view(&ch, 1));
+            if (ev_nonobj) fr_drop(1);
+            else fr_pass(std::string_view(&ch, 1));
             if (c == '"') ev_str = true;
             else if (c == '{' || c == '[') ++ev_depth;
             else if ((c == '}' || c == ']') && --ev_depth == 0) fr = Fr::EnvTail;
@@ -3444,6 +3513,61 @@ struct ReplyStream::Impl {
                 lenient();
                 fr_drop(fh.size());
                 fh.clear();
+            }
+            return;
+        }
+        case Fr::EnvRev: {
+            fh.push_back(ch);
+            const std::string& ec = F.end_core;
+            if (!ev_str && !ec.empty()) {
+                ev_end = c == (unsigned char)ec[ev_end] ? ev_end + 1
+                                                        : (c == (unsigned char)ec[0] ? 1 : 0);
+                if (ev_end == ec.size()) {
+                    fr_pass(fh);
+                    fh.clear();
+                    fr = Fr::Scan;
+                    return;
+                }
+            }
+            if (ev_str) {
+                if (ev_esc) ev_esc = false;
+                else if (c == '\\') ev_esc = true;
+                else if (c == '"') ev_str = false;
+            } else {
+                if (c == '"') ev_str = true;
+                else if (c == '{') ++ev_depth;
+                else if (c == '}' && --ev_depth == 0) {
+                    std::string out;
+                    try {
+                        const Json env = Json::parse(fh);
+                        if (env.is_object() && env.contains("name") && env["name"].is_string()) {
+                            const std::string nm = env["name"].get<std::string>();
+                            if (fr_hermes_name_ok(nm)) {
+                                const std::string a =
+                                    (env.contains(F.f.object_args_key) &&
+                                     env[F.f.object_args_key].is_object())
+                                        ? env[F.f.object_args_key].dump()
+                                        : std::string("{}");
+                                out = nm + a;
+                            }
+                        }
+                    } catch (...) {
+                    }
+                    if (!out.empty()) {
+                        if (fh.size() > out.size()) fr_drop(fh.size() - out.size());
+                        fr_pass(out);
+                    } else {
+                        fr_pass(fh);
+                    }
+                    fh.clear();
+                    fr = Fr::Scan;
+                    return;
+                }
+            }
+            if (fh.size() > kMaxEnvRev) {
+                fr_pass(fh);
+                fh.clear();
+                fr = Fr::Scan;
             }
             return;
         }
