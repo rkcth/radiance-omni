@@ -406,9 +406,15 @@ void d_host_wrote(void) {
 /* ------------------------------------------------------------------ copies & fills */
 
 int d_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream s) {
-    if (!s) return RAD_E_INVAL;
+    if (!s) {
+        device_set_error("rad_memcpy_async: null stream");
+        return RAD_E_INVAL;
+    }
     if (bytes == 0) return RAD_OK;
-    if (!dst || !src || bytes < 0) return RAD_E_INVAL;
+    if (!dst || !src || bytes < 0) {
+        device_set_error("rad_memcpy_async: invalid arguments");
+        return RAD_E_INVAL;
+    }
     if (dst == src) return RAD_OK;
     CUDA_TRY(cudaMemcpyAsync(dst, src, static_cast<size_t>(bytes), cudaMemcpyDefault,
                              reinterpret_cast<cudaStream_t>(s)));
@@ -417,14 +423,20 @@ int d_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream s) {
 
 int d_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch,
                       int64_t width, int64_t height, RadStream s) {
-    if (!s) return RAD_E_INVAL;
+    if (!s) {
+        device_set_error("rad_memcpy_2d_async: null stream");
+        return RAD_E_INVAL;
+    }
     if (width < 0 || height < 0 || dpitch < width || spitch < width) {
         device_set_error("rad_memcpy_2d_async: invalid pitches/dims (dp=%lld sp=%lld w=%lld h=%lld)",
                          (long long)dpitch, (long long)spitch, (long long)width, (long long)height);
         return RAD_E_INVAL;
     }
     if (width == 0 || height == 0) return RAD_OK;
-    if (!dst || !src) return RAD_E_INVAL;
+    if (!dst || !src) {
+        device_set_error("rad_memcpy_2d_async: null pointer");
+        return RAD_E_INVAL;
+    }
     CUDA_TRY(cudaMemcpy2DAsync(dst, static_cast<size_t>(dpitch),
                                src, static_cast<size_t>(spitch),
                                static_cast<size_t>(width), static_cast<size_t>(height),
@@ -447,9 +459,15 @@ static void CUDART_CB cuda_host_memset_cb(void* userdata) {
 }
 
 int d_memset_async(void* dst, int value, int64_t bytes, RadStream s) {
-    if (!s) return RAD_E_INVAL;
+    if (!s) {
+        device_set_error("rad_memset_async: null stream");
+        return RAD_E_INVAL;
+    }
     if (bytes == 0) return RAD_OK;
-    if (!dst || bytes < 0) return RAD_E_INVAL;
+    if (!dst || bytes < 0) {
+        device_set_error("rad_memset_async: invalid arguments");
+        return RAD_E_INVAL;
+    }
     cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
     cudaPointerAttributes attr {};
     cudaError_t err = cudaPointerGetAttributes(&attr, dst);
@@ -463,6 +481,11 @@ int d_memset_async(void* dst, int value, int64_t bytes, RadStream s) {
         return RAD_OK;
     }
     if (attr.type == cudaMemoryTypeHost) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cs, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+            device_set_error("rad_memset_async: host-pinned memset is not supported during CUDA stream capture");
+            return RAD_E_UNSUPPORTED;
+        }
         /* CUDA cudaMemsetAsync only accepts device/managed pointers; run memset in-stream via
          * cudaLaunchHostFunc for RAD_MEM_HOST_PINNED / RAD_MEM_HOST_MAPPED (device.h Contract 1). */
         auto* req = new (std::nothrow) CudaHostMemsetArgs { dst, value & 0xFF, static_cast<size_t>(bytes) };
@@ -485,6 +508,19 @@ int d_memcpy_ranges_async(void* dst, const void* src, int64_t prefix,
                          (long long)prefix, n);
         return RAD_E_INVAL;
     }
+    if (prefix == 0 && n == 0) return RAD_OK;
+    if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) != 0u) {
+        device_set_error("rad_memcpy_ranges_async(%p <- %p): both bases must be 16-byte aligned",
+                         dst, src);
+        return RAD_E_UNSUPPORTED;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (ranges[i].src < 0 || ranges[i].dst < 0 || ranges[i].bytes < 0 ||
+            (ranges[i].src & 3) || (ranges[i].dst & 3) || (ranges[i].bytes & 3)) {
+            device_set_error("rad_memcpy_ranges_async: unaligned/negative range %d", i);
+            return RAD_E_INVAL;
+        }
+    }
     cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
     if (prefix > 0) {
         CUDA_TRY(cudaMemcpyAsync(dst, src, static_cast<size_t>(prefix), cudaMemcpyDefault, cs));
@@ -492,11 +528,6 @@ int d_memcpy_ranges_async(void* dst, const void* src, int64_t prefix,
     const auto* sb = static_cast<const uint8_t*>(src);
     auto*       db = static_cast<uint8_t*>(dst);
     for (int i = 0; i < n; ++i) {
-        if (ranges[i].src < 0 || ranges[i].dst < 0 || ranges[i].bytes < 0 ||
-            (ranges[i].src & 3) || (ranges[i].dst & 3) || (ranges[i].bytes & 3)) {
-            device_set_error("rad_memcpy_ranges_async: unaligned/negative range %d", i);
-            return RAD_E_INVAL;
-        }
         if (ranges[i].bytes == 0) continue;
         CUDA_TRY(cudaMemcpyAsync(db + ranges[i].dst, sb + ranges[i].src,
                                  static_cast<size_t>(ranges[i].bytes), cudaMemcpyDefault, cs));
@@ -505,8 +536,14 @@ int d_memcpy_ranges_async(void* dst, const void* src, int64_t prefix,
 }
 
 int d_memcpy_list_async(const RadCopySeg* segs, int n, unsigned /*flags*/, RadStream s) {
-    if (!s) return RAD_E_INVAL;
-    if (n < 0 || (n > 0 && !segs)) return RAD_E_INVAL;
+    if (!s) {
+        device_set_error("rad_memcpy_list_async: null stream");
+        return RAD_E_INVAL;
+    }
+    if (n < 0 || (n > 0 && !segs)) {
+        device_set_error("rad_memcpy_list_async: invalid arguments");
+        return RAD_E_INVAL;
+    }
     if (n == 0) return RAD_OK;
     cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
     for (int i = 0; i < n; ++i) {
@@ -760,8 +797,16 @@ int vmm_on_peer_enabled(int self, int peer) {
             const CUresult r = vmm_set_access_locked(st, kv.first, static_cast<size_t>(kv.second.bytes), peer);
             if (r != CUDA_SUCCESS) {
                 st.peer_mask[static_cast<size_t>(peer)] = old_mask;
+                CUmemAccessDesc revoke {};
+                revoke.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                revoke.location.id   = self;
+                revoke.flags         = CU_MEM_ACCESS_FLAGS_PROT_NONE;
                 for (const auto& u : updated) {
-                    (void)vmm_set_access_locked(st, u.first, u.second, peer);
+                    const CUresult rr = g_vmm.mem_set_access(static_cast<CUdeviceptr>(u.first), u.second, &revoke, 1);
+                    if (rr != CUDA_SUCCESS) {
+                        std::fprintf(stderr, "radiance: cuda vmm peer rollback revoke failed (CUresult=%d)\n",
+                                     static_cast<int>(rr));
+                    }
                 }
                 return cu_fail(r, "cuMemSetAccess(peer)");
             }

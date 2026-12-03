@@ -854,3 +854,181 @@ extern "C" int bw_rad_dflash_select(const RadArgs* a, RadStream s) {
         M, steps, K, R, NV, a_stride);
     return bw::check_cuda(cudaGetLastError());
 }
+
+namespace {
+
+/* Stage 1 of full-vocab Markov greedy: 1 block of 64 threads per (m, tile), computing the exact
+ * tile max (score, token) over 64 consecutive vocab tokens for step `l`. */
+__global__ void bw_markov_tile_kernel(const void* logits, bw::TensorView lv,
+                                      const void* anchor, bw::TensorView av,
+                                      const void* pred, bw::TensorView pv,
+                                      const void* succ, bw::TensorView sv,
+                                      void* tscores, bw::TensorView tsv,
+                                      void* ttokens, bw::TensorView ttv,
+                                      const void* out, bw::TensorView ov,
+                                      int64_t M, int64_t steps, int64_t R, int64_t V,
+                                      int64_t astr, int64_t n_tiles, int64_t l, int is_f32) {
+    const int64_t mt   = static_cast<int64_t>(blockIdx.x);
+    const int64_t m    = mt / n_tiles;
+    const int64_t tile = mt % n_tiles;
+    if (m >= M) return;
+
+    const int64_t first = tile * 64;
+    const int64_t token = first + threadIdx.x;
+    const int64_t pid   = (l == 0)
+                        ? bw::ld_int(av.dtype, anchor, bw::offlin(av, m * astr))
+                        : bw::ld_int(ov.dtype, out, bw::rowoff(ov, m, steps) + (l - 1) * bw::laststride(ov));
+    const bool pid_ok   = (pid >= 0 && pid < V);
+    const int64_t pb    = pid_ok ? bw::rowoff(pv, pid, R) : 0;
+    const int64_t ps    = bw::laststride(pv);
+
+    float my_sc  = -INFINITY;
+    int64_t my_t = first;
+    if (token < V) {
+        const int64_t row  = m * steps + l;
+        const float   base = bw::ld_dt(lv.dtype, logits, bw::rowoff(lv, row, V) + token * bw::laststride(lv));
+        float sc = is_f32 ? 0.0f : base;
+        if (pid_ok) {
+            const int64_t sb = bw::rowoff(sv, token, R), ss = bw::laststride(sv);
+            for (int64_t r = 0; r < R; ++r) {
+                sc += bw::ld_dt(pv.dtype, pred, pb + r * ps) * bw::ld_dt(sv.dtype, succ, sb + r * ss);
+            }
+        }
+        if (is_f32) sc += base;
+        if (!isnan(sc)) {
+            my_sc = sc;
+            my_t  = token;
+        }
+    }
+
+    __shared__ float   s_sc[2];
+    __shared__ int64_t s_tk[2];
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   osc = __shfl_down_sync(0xffffffffu, my_sc, off);
+        const int64_t otk = __shfl_down_sync(0xffffffffu, my_t,  off);
+        if (osc > my_sc || (osc == my_sc && otk < my_t)) { my_sc = osc; my_t = otk; }
+    }
+    if (lane == 0) { s_sc[wid] = my_sc; s_tk[wid] = my_t; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float   best = s_sc[0];
+        int64_t bt   = s_tk[0];
+        if (s_sc[1] > best || (s_sc[1] == best && s_tk[1] < bt)) { best = s_sc[1]; bt = s_tk[1]; }
+        bw::st_dt(tsv.dtype, tscores, bw::rowoff(tsv, m, n_tiles) + tile * bw::laststride(tsv), best);
+        bw::st_int(ttv.dtype, ttokens, bw::rowoff(ttv, m, n_tiles) + tile * bw::laststride(ttv), bt);
+    }
+}
+
+/* Stage 2: reduce n_tiles per row m to out[m, l]. */
+__global__ void bw_markov_reduce_kernel(const void* tscores, bw::TensorView tsv,
+                                        const void* ttokens, bw::TensorView ttv,
+                                        void* out, bw::TensorView ov,
+                                        int64_t M, int64_t steps, int64_t n_tiles, int64_t l) {
+    const int64_t m = static_cast<int64_t>(blockIdx.x);
+    if (m >= M) return;
+    const int64_t tsb = bw::rowoff(tsv, m, n_tiles), tss = bw::laststride(tsv);
+    const int64_t ttb = bw::rowoff(ttv, m, n_tiles), tts = bw::laststride(ttv);
+
+    float   best = -INFINITY;
+    int64_t bt   = 0;
+    bool    has  = false;
+    for (int64_t t = threadIdx.x; t < n_tiles; t += 256) {
+        const float   sc = bw::ld_dt(tsv.dtype, tscores, tsb + t * tss);
+        const int64_t tk = bw::ld_int(ttv.dtype, ttokens, ttb + t * tts);
+        if (isnan(sc)) continue;
+        if (!has || sc > best || (sc == best && tk < bt)) { best = sc; bt = tk; has = true; }
+    }
+
+    __shared__ float   s_sc[8];
+    __shared__ int64_t s_tk[8];
+    __shared__ int     s_has[8];
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   osc = __shfl_down_sync(0xffffffffu, best, off);
+        const int64_t otk = __shfl_down_sync(0xffffffffu, bt,   off);
+        const int     oh  = __shfl_down_sync(0xffffffffu, has ? 1 : 0, off);
+        if (oh && (!has || osc > best || (osc == best && otk < bt))) { best = osc; bt = otk; has = true; }
+    }
+    if (lane == 0) { s_sc[wid] = best; s_tk[wid] = bt; s_has[wid] = has ? 1 : 0; }
+    __syncthreads();
+    if (wid == 0) {
+        float   b = (lane < 8 && s_has[lane]) ? s_sc[lane] : -INFINITY;
+        int64_t k = (lane < 8 && s_has[lane]) ? s_tk[lane] : 0;
+        int     h = (lane < 8) ? s_has[lane] : 0;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float   osc = __shfl_down_sync(0xffffffffu, b, off);
+            const int64_t otk = __shfl_down_sync(0xffffffffu, k, off);
+            const int     oh  = __shfl_down_sync(0xffffffffu, h, off);
+            if (oh && (!h || osc > b || (osc == b && otk < k))) { b = osc; k = otk; h = 1; }
+        }
+        if (lane == 0) {
+            bw::st_int(ov.dtype, out, bw::rowoff(ov, m, steps) + l * bw::laststride(ov), h ? k : 0);
+        }
+    }
+}
+
+int bw_launch_markov_greedy(const RadArgs* a, RadStream s, uint32_t logits_dtype, const char* who) {
+    if (!a || a->n_t < 7) return RAD_E_INVAL;
+    const RadTensor* logits      = rad_arg_in(a, 0);
+    const RadTensor* anchor      = rad_arg_in(a, 1);
+    const RadTensor* pred        = rad_arg_in(a, 2);
+    const RadTensor* succ        = rad_arg_in(a, 3);
+    const RadTensor* tile_scores = rad_arg_in(a, 4);
+    const RadTensor* tile_tokens = rad_arg_in(a, 5);
+    const RadTensor* out         = rad_arg_in(a, 6);
+    if (!logits || !anchor || !pred || !succ || !tile_scores || !tile_tokens || !out) return RAD_E_INVAL;
+    if (logits->dtype != logits_dtype || pred->dtype != RAD_BF16 || succ->dtype != RAD_BF16 ||
+        tile_scores->dtype != RAD_F32 || tile_tokens->dtype != RAD_I32 || out->dtype != RAD_I32)
+        return RAD_E_DTYPE;
+    if (anchor->dtype != RAD_I32) return RAD_E_SHAPE;
+
+    const int64_t steps = rad_args_geti_or(a, "steps", 0);
+    const int64_t R     = rad_args_geti_or(a, "rank", 0);
+    const int64_t V     = rad_args_geti_or(a, "n_vocab", 0);
+    const int64_t astr  = rad_args_geti_or(a, "anchor_stride", 1);
+    const int64_t M     = (steps > 0 && V > 0) ? (rad_tensor_numel(logits) / (steps * V)) : 0;
+    if (M <= 0 || steps <= 0 || R <= 0 || V <= 0 || astr <= 0) return RAD_E_SHAPE;
+    const int64_t n_tiles = (V + 63) / 64;
+    if (rad_tensor_numel(logits) < M * steps * V || rad_tensor_numel(anchor) < (M - 1) * astr + 1 ||
+        rad_tensor_numel(pred) < V * R || rad_tensor_numel(succ) < V * R ||
+        rad_tensor_numel(tile_scores) < M * n_tiles || rad_tensor_numel(tile_tokens) < M * n_tiles ||
+        rad_tensor_numel(out) < M * steps)
+        return RAD_E_SHAPE;
+
+    bw::drain_stale_error(who);
+    cudaStream_t cs = bw::to_cuda_stream(s);
+    const int is_f32 = (logits_dtype == RAD_F32) ? 1 : 0;
+    for (int64_t l = 0; l < steps; ++l) {
+        bw_markov_tile_kernel<<<static_cast<unsigned>(M * n_tiles), 64, 0, cs>>>(
+            logits->data, bw::make_view(logits), anchor->data, bw::make_view(anchor),
+            pred->data, bw::make_view(pred), succ->data, bw::make_view(succ),
+            tile_scores->data, bw::make_view(tile_scores),
+            tile_tokens->data, bw::make_view(tile_tokens),
+            out->data, bw::make_view(out), M, steps, R, V, astr, n_tiles, l, is_f32);
+        const int rc1 = bw::check_cuda(cudaGetLastError());
+        if (rc1 != RAD_OK) return rc1;
+        bw_markov_reduce_kernel<<<static_cast<unsigned>(M), 256, 0, cs>>>(
+            tile_scores->data, bw::make_view(tile_scores),
+            tile_tokens->data, bw::make_view(tile_tokens),
+            out->data, bw::make_view(out), M, steps, n_tiles, l);
+        const int rc2 = bw::check_cuda(cudaGetLastError());
+        if (rc2 != RAD_OK) return rc2;
+    }
+    return RAD_OK;
+}
+
+}  /* namespace */
+
+extern "C" int bw_rad_dflash_markov_greedy(const RadArgs* a, RadStream s) {
+    return bw_launch_markov_greedy(a, s, RAD_BF16, "bw_dflash_markov_greedy");
+}
+
+extern "C" int bw_rad_dflash_markov_greedy_f32(const RadArgs* a, RadStream s) {
+    return bw_launch_markov_greedy(a, s, RAD_F32, "bw_dflash_markov_greedy_f32");
+}

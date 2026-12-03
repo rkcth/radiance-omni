@@ -1,19 +1,116 @@
 /* bw_mla_qsa.cu -- MLA (mla_project, mla_attn, mla_attn_sparse) and QSA Sparse-KV
  * (qsa_block_key, qsa_score, qsa_select, qsa_tail_store, qsa_work) kernels for Blackwell sm_120.
+ *
+ * Wave B2B sm_120 Optimizations:
+ *   - Batched cuBLASLt Tensor Core path for `bw_mla_project` (absorb & expand, 0-ws Graph-safe).
+ *   - Split-KV FlashDecoding + declare-time scratch + 1-barrier double-buffered block dot for
+ *     `bw_mla_attn` and `bw_mla_attn_sparse` (3x fewer barriers/key + saturates 188 SMs!).
+ *   - SMEM-staged `bw_qsa_select` (single global memory pass for <= 4096 blocks vs 33 passes).
  */
 #include "bw_common.cuh"
 #include "rad_yarn.h"
 
+#include <cublasLt.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
+
+extern "C" void* bw_shared_lt_handle(int dev, int allow_create);
 
 namespace {
 
 constexpr int kMlaThreads = 256;
 constexpr int kMlaMaxD    = 2048;
 constexpr int kMlaMaxR    = 512;
+constexpr int kMlaMaxSplits = 32;
 constexpr int kQsaMaxN    = 256;
+constexpr int kQsaSelectSmemMax = 4096;
+constexpr size_t kMaxMlaAlgoCache = 2048;
+
+struct MlaAlgoKey {
+    int      dev;
+    int      absorb;
+    uint32_t alignA, alignB, alignC;
+    int64_t  M, h, d, l;
+    int64_t  lda, ldb, ldc;
+    int64_t  bstrA, bstrB, bstrC;
+
+    bool operator==(const MlaAlgoKey& o) const {
+        return dev == o.dev && absorb == o.absorb &&
+               alignA == o.alignA && alignB == o.alignB && alignC == o.alignC &&
+               M == o.M && h == o.h && d == o.d && l == o.l &&
+               lda == o.lda && ldb == o.ldb && ldc == o.ldc &&
+               bstrA == o.bstrA && bstrB == o.bstrB && bstrC == o.bstrC;
+    }
+};
+
+struct MlaAlgoKeyHash {
+    size_t operator()(const MlaAlgoKey& k) const noexcept {
+        uint64_t h = 14695981039346656037ull;
+        auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+        mix(static_cast<uint64_t>(k.dev) | (static_cast<uint64_t>(k.absorb) << 8) |
+            (static_cast<uint64_t>(k.alignA) << 16) | (static_cast<uint64_t>(k.alignB) << 24) |
+            (static_cast<uint64_t>(k.alignC) << 32));
+        mix(static_cast<uint64_t>(k.M));   mix(static_cast<uint64_t>(k.h));
+        mix(static_cast<uint64_t>(k.d));   mix(static_cast<uint64_t>(k.l));
+        mix(static_cast<uint64_t>(k.lda)); mix(static_cast<uint64_t>(k.ldb)); mix(static_cast<uint64_t>(k.ldc));
+        mix(static_cast<uint64_t>(k.bstrA)); mix(static_cast<uint64_t>(k.bstrB)); mix(static_cast<uint64_t>(k.bstrC));
+        return static_cast<size_t>(h);
+    }
+};
+
+struct MlaCachedAlgo {
+    bool                 found = false;
+    cublasLtMatmulAlgo_t algo {};
+};
+
+std::mutex g_mla_lt_mu;
+std::unordered_map<MlaAlgoKey, MlaCachedAlgo, MlaAlgoKeyHash> g_mla_algo_cache;
+std::atomic<uint64_t> g_mla_lt_hits{0};
+
+static inline uint32_t mla_align16(uintptr_t a) {
+    if ((a & 15u) == 0u) return 16u;
+    if ((a & 7u)  == 0u) return 8u;
+    if ((a & 3u)  == 0u) return 4u;
+    if ((a & 1u)  == 0u) return 2u;
+    return 1u;
+}
+
+static inline uint32_t mla_stride_align16(int64_t elems, uint32_t elem_bytes) {
+    if (elems == 0) return 16u;
+    const uint64_t u = static_cast<uint64_t>(elems < 0 ? -elems : elems) * elem_bytes;
+    return mla_align16(static_cast<uintptr_t>(u));
+}
+
+/* 1-barrier double-buffered block sum across 256 threads (8 warps). Caller flips buf ^= 1 per step. */
+__device__ __forceinline__ float bw_mla_block_sum_1bar(float v, float (&s_w)[2][8], int buf) {
+    v = bw::warp_sum_f32(v);
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    if (lane == 0) s_w[buf][wid] = v;
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) tot += s_w[buf][w];
+    return tot;
+}
+
+static inline int choose_mla_splits(int64_t jobs, int64_t max_len, int64_t dim, int64_t avail_sc) {
+    if (avail_sc <= 0 || max_len < 128 || jobs <= 0 || dim <= 0) return 1;
+    int64_t want = (384 + jobs - 1) / jobs;
+    if (want > kMlaMaxSplits) want = kMlaMaxSplits;
+    if (want > max_len / 32)  want = max_len / 32;
+    if (want < 2) return 1;
+    const int64_t per_split = jobs * (dim + 3) * static_cast<int64_t>(sizeof(float));
+    if (per_split <= 0) return 1;
+    const int64_t cap = avail_sc / per_split;
+    if (cap < 2) return 1;
+    return static_cast<int>(std::min<int64_t>(want, cap));
+}
 
 __device__ __forceinline__ float bw_round_dt(uint32_t dt, float v) {
     if (dt == RAD_BF16) return bw::bf16_to_f32(bw::f32_to_bf16(v));
@@ -118,7 +215,7 @@ __global__ void bw_mla_project_kernel(const uint16_t* __restrict__ x, int64_t xs
     }
 }
 
-/* ================================================================== 2. mla_attn */
+/* ================================================================== 2. mla_attn (+ Split-KV) */
 
 template <int D_ITERS>
 __global__ void bw_mla_attn_kernel(const void* q, uint32_t qdt, int64_t qs0, int64_t qs1, int64_t qs2,
@@ -127,8 +224,11 @@ __global__ void bw_mla_attn_kernel(const void* q, uint32_t qdt, int64_t qs0, int
                                    const int32_t* bt, int64_t bt_cols, int64_t bts0, int64_t bts1,
                                    const int32_t* len, int64_t lens0,
                                    void* out, uint32_t odt, int64_t os0, int64_t os1, int64_t os2,
-                                   int64_t M, int64_t h, int64_t d, int64_t bs, float scale) {
-    const int64_t job = static_cast<int64_t>(blockIdx.x);
+                                   int64_t M, int64_t h, int64_t d, int64_t bs, float scale,
+                                   float* partial, int n_splits) {
+    const int64_t blk = static_cast<int64_t>(blockIdx.x);
+    const int64_t job = blk / n_splits;
+    const int     sp  = static_cast<int>(blk % n_splits);
     if (job >= M * h) return;
     const int64_t r    = job / h;
     const int64_t head = job % h;
@@ -140,6 +240,10 @@ __global__ void bw_mla_attn_kernel(const void* q, uint32_t qdt, int64_t qs0, int
     if (live < 0) live = 0;
     if (live > max_live) live = max_live;
 
+    const int64_t chunk = (live + n_splits - 1) / n_splits;
+    const int64_t j_lo  = static_cast<int64_t>(sp) * chunk;
+    const int64_t j_hi  = (j_lo + chunk < live) ? (j_lo + chunk) : live;
+
     float q_reg[D_ITERS];
     float acc[D_ITERS];
     const int64_t qbase = r * qs0 + head * qs1;
@@ -150,20 +254,22 @@ __global__ void bw_mla_attn_kernel(const void* q, uint32_t qdt, int64_t qs0, int
         acc[i]   = 0.0f;
     }
 
+    __shared__ float s_w[2][8];
+    int buf = 0;
     float m_max = -INFINITY;
     float l_sum = 0.0f;
     const int64_t half_d = d / 2;
 
-    for (int64_t j = 0; j < live; ++j) {
+    for (int64_t j = j_lo; j < j_hi; ++j) {
         const int64_t page = static_cast<int64_t>(bt[r * bts0 + (j / bs) * bts1]);
         if (page < 0 || page >= kv_pages) continue;
         const int64_t base = page * kvs0 + (j % bs) * kvs2;
 
         float s0 = 1.0f, s1 = 1.0f;
         if (i8) {
-            const uint8_t* sp = static_cast<const uint8_t*>(kv) + base + d;
-            const uint16_t b0 = static_cast<uint16_t>(sp[0]) | (static_cast<uint16_t>(sp[1]) << 8);
-            const uint16_t b1 = static_cast<uint16_t>(sp[2]) | (static_cast<uint16_t>(sp[3]) << 8);
+            const uint8_t* sp_p = static_cast<const uint8_t*>(kv) + base + d;
+            const uint16_t b0 = static_cast<uint16_t>(sp_p[0]) | (static_cast<uint16_t>(sp_p[1]) << 8);
+            const uint16_t b1 = static_cast<uint16_t>(sp_p[2]) | (static_cast<uint16_t>(sp_p[3]) << 8);
             s0 = bw::f16_to_f32(b0);
             s1 = bw::f16_to_f32(b1);
         }
@@ -186,7 +292,8 @@ __global__ void bw_mla_attn_kernel(const void* q, uint32_t qdt, int64_t qs0, int
                 k_reg[i] = 0.0f;
             }
         }
-        const float sc = bw::block_sum_f32<kMlaThreads>(dot) * scale;
+        const float sc = bw_mla_block_sum_1bar(dot, s_w, buf) * scale;
+        buf ^= 1;
         if (sc == -INFINITY) continue;
 
         const float m_new = (isnan(m_max) || isnan(sc)) ? NAN : fmaxf(m_max, sc);
@@ -201,6 +308,21 @@ __global__ void bw_mla_attn_kernel(const void* q, uint32_t qdt, int64_t qs0, int
         }
     }
 
+    if (n_splits > 1) {
+        const int64_t pbase = (job * n_splits + sp) * (d + 3);
+#pragma unroll
+        for (int i = 0; i < D_ITERS; ++i) {
+            const int64_t c = static_cast<int64_t>(i) * kMlaThreads + tid;
+            if (c < d) partial[pbase + c] = acc[i];
+        }
+        if (tid == 0) {
+            partial[pbase + d]     = m_max;
+            partial[pbase + d + 1] = l_sum;
+            partial[pbase + d + 2] = (l_sum > 0.0f || isnan(m_max) || isnan(l_sum)) ? 1.0f : 0.0f;
+        }
+        return;
+    }
+
     const bool bad = isnan(m_max) || isnan(l_sum);
     const float inv = bad ? NAN : ((l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f);
     const int64_t obase = r * os0 + head * os1;
@@ -213,7 +335,75 @@ __global__ void bw_mla_attn_kernel(const void* q, uint32_t qdt, int64_t qs0, int
     }
 }
 
-/* ================================================================== 3. mla_attn_sparse */
+__global__ void bw_mla_combine_kernel(const float* __restrict__ partial,
+                                      const void* sinks, uint32_t sk_dt, int64_t sk_ds,
+                                      void* out, uint32_t odt, int64_t os0, int64_t os1, int64_t os2,
+                                      int64_t M, int64_t h, int64_t d, int n_splits) {
+    const int64_t job = static_cast<int64_t>(blockIdx.x);
+    if (job >= M * h) return;
+    const int64_t r    = job / h;
+    const int64_t head = job % h;
+    const int     tid  = threadIdx.x;
+    const int64_t stride = d + 3;
+
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+    bool  any_valid = false;
+    bool  bad = false;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        const int64_t pbase = (job * n_splits + sp) * stride;
+        const float ms = partial[pbase + d];
+        const float ls = partial[pbase + d + 1];
+        const float av = partial[pbase + d + 2];
+        if (av > 0.0f) any_valid = true;
+        if (isnan(ms) || isnan(ls)) { bad = true; continue; }
+        if (ls <= 0.0f) continue;
+        const float m_new = fmaxf(m_max, ms);
+        const float a0 = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
+        const float a1 = expf(ms - m_new);
+        l_sum = l_sum * a0 + ls * a1;
+        m_max = m_new;
+    }
+
+    float sk_alpha = 1.0f;
+    if (any_valid && sinks) {
+        const float sk = bw::ld_dt(sk_dt, sinks, head * sk_ds);
+        if (isnan(sk)) {
+            bad = true;
+        } else if (sk > -INFINITY && !bad) {
+            const float m_new = fmaxf(m_max, sk);
+            const float a0 = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
+            l_sum = l_sum * a0 + expf(sk - m_new);
+            sk_alpha = a0;
+            m_max = m_new;
+        }
+    }
+    if (any_valid && (isnan(m_max) || isnan(l_sum))) bad = true;
+    const float inv = bad ? NAN : ((any_valid && l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f);
+    const int64_t obase = r * os0 + head * os1;
+
+    for (int64_t c = tid; c < d; c += kMlaThreads) {
+        float acc = 0.0f;
+        if (any_valid && !bad && l_sum > 0.0f) {
+            float m_cur = -INFINITY;
+            for (int sp = 0; sp < n_splits; ++sp) {
+                const int64_t pbase = (job * n_splits + sp) * stride;
+                const float ms = partial[pbase + d];
+                const float ls = partial[pbase + d + 1];
+                if (ls <= 0.0f || isnan(ms) || isnan(ls)) continue;
+                const float m_new = fmaxf(m_cur, ms);
+                const float a0 = (m_cur == -INFINITY) ? 0.0f : expf(m_cur - m_new);
+                const float a1 = expf(ms - m_new);
+                acc = acc * a0 + partial[pbase + c] * a1;
+                m_cur = m_new;
+            }
+            acc = (acc * sk_alpha) * inv;
+        }
+        bw::st_dt(odt, out, obase + c * os2, bad ? NAN : (any_valid ? acc : 0.0f));
+    }
+}
+
+/* ================================================================== 3. mla_attn_sparse (+ Split-KV) */
 
 template <int L_ITERS, int R_ITERS>
 __global__ void bw_mla_attn_sparse_kernel(const void* q, uint32_t qdt, int64_t q_rs, int64_t q_hs,
@@ -224,8 +414,11 @@ __global__ void bw_mla_attn_sparse_kernel(const void* q, uint32_t qdt, int64_t q
                                           const void* sinks, uint32_t sk_dt, int64_t sk_ds,
                                           void* out, int64_t o_rs, int64_t o_hs,
                                           int64_t M, int64_t heads, int64_t L, int64_t R,
-                                          int64_t bs, int64_t max_slots, int64_t max_sel, float scale) {
-    const int64_t rh = static_cast<int64_t>(blockIdx.x);
+                                          int64_t bs, int64_t max_slots, int64_t max_sel, float scale,
+                                          float* partial, int n_splits) {
+    const int64_t blk = static_cast<int64_t>(blockIdx.x);
+    const int64_t rh  = blk / n_splits;
+    const int     sp  = static_cast<int>(blk % n_splits);
     if (rh >= M * heads) return;
     const int64_t r   = rh / heads;
     const int64_t h   = rh % heads;
@@ -234,6 +427,10 @@ __global__ void bw_mla_attn_sparse_kernel(const void* q, uint32_t qdt, int64_t q
     int64_t live = static_cast<int64_t>(len[r * ln_ds]);
     if (live < 0) live = 0;
     if (live > max_sel) live = max_sel;
+
+    const int64_t chunk = (live + n_splits - 1) / n_splits;
+    const int64_t k_lo  = static_cast<int64_t>(sp) * chunk;
+    const int64_t k_hi  = (k_lo + chunk < live) ? (k_lo + chunk) : live;
 
     float q_reg[L_ITERS];
     float acc[L_ITERS];
@@ -255,11 +452,13 @@ __global__ void bw_mla_attn_sparse_kernel(const void* q, uint32_t qdt, int64_t q
         }
     }
 
+    __shared__ float s_w[2][8];
+    int buf = 0;
     float m_max = -INFINITY;
     float l_sum = 0.0f;
     int   any_valid = 0;
 
-    for (int64_t k = 0; k < live; ++k) {
+    for (int64_t k = k_lo; k < k_hi; ++k) {
         const int64_t sl = static_cast<int64_t>(slots[r * sl_rs + k * sl_cs]);
         if (sl < 0 || sl >= max_slots) continue;
         any_valid = 1;
@@ -287,7 +486,8 @@ __global__ void bw_mla_attn_sparse_kernel(const void* q, uint32_t qdt, int64_t q
                 }
             }
         }
-        const float sc = bw::block_sum_f32<kMlaThreads>(dot) * scale;
+        const float sc = bw_mla_block_sum_1bar(dot, s_w, buf) * scale;
+        buf ^= 1;
         if (sc == -INFINITY) continue;
 
         const float m_new = (isnan(m_max) || isnan(sc)) ? NAN : fmaxf(m_max, sc);
@@ -299,6 +499,21 @@ __global__ void bw_mla_attn_sparse_kernel(const void* q, uint32_t qdt, int64_t q
         for (int i = 0; i < L_ITERS; ++i) {
             acc[i] = fmaf(p_val, k_reg[i], acc[i] * alpha);
         }
+    }
+
+    if (n_splits > 1) {
+        const int64_t pbase = (rh * n_splits + sp) * (L + 3);
+#pragma unroll
+        for (int i = 0; i < L_ITERS; ++i) {
+            const int64_t c = static_cast<int64_t>(i) * kMlaThreads + tid;
+            if (c < L) partial[pbase + c] = acc[i];
+        }
+        if (tid == 0) {
+            partial[pbase + L]     = m_max;
+            partial[pbase + L + 1] = l_sum;
+            partial[pbase + L + 2] = any_valid ? 1.0f : 0.0f;
+        }
+        return;
     }
 
     if (any_valid && sinks) {
@@ -338,23 +553,28 @@ int launch_mla_sparse_l(unsigned grid, cudaStream_t cs,
                         const void* sinks, uint32_t sk_dt, int64_t sk_ds,
                         void* out, int64_t o_rs, int64_t o_hs,
                         int64_t M, int64_t heads, int64_t L, int64_t R,
-                        int64_t bs, int64_t max_slots, int64_t max_sel, float scale) {
+                        int64_t bs, int64_t max_slots, int64_t max_sel, float scale,
+                        float* partial, int n_splits) {
     if (R <= 0) {
         bw_mla_attn_sparse_kernel<L_ITERS, 0><<<grid, kMlaThreads, 0, cs>>>(
             q, qdt, q_rs, q_hs, qr, qr_rs, qr_hs, kv, kvdt, kv_ps, kv_ts,
             slots, sl_rs, sl_cs, len, ln_ds, sinks, sk_dt, sk_ds, out, o_rs, o_hs,
-            M, heads, L, R, bs, max_slots, max_sel, scale);
+            M, heads, L, R, bs, max_slots, max_sel, scale, partial, n_splits);
     } else if (R <= 256) {
         bw_mla_attn_sparse_kernel<L_ITERS, 1><<<grid, kMlaThreads, 0, cs>>>(
             q, qdt, q_rs, q_hs, qr, qr_rs, qr_hs, kv, kvdt, kv_ps, kv_ts,
             slots, sl_rs, sl_cs, len, ln_ds, sinks, sk_dt, sk_ds, out, o_rs, o_hs,
-            M, heads, L, R, bs, max_slots, max_sel, scale);
+            M, heads, L, R, bs, max_slots, max_sel, scale, partial, n_splits);
     } else {
         bw_mla_attn_sparse_kernel<L_ITERS, 2><<<grid, kMlaThreads, 0, cs>>>(
             q, qdt, q_rs, q_hs, qr, qr_rs, qr_hs, kv, kvdt, kv_ps, kv_ts,
             slots, sl_rs, sl_cs, len, ln_ds, sinks, sk_dt, sk_ds, out, o_rs, o_hs,
-            M, heads, L, R, bs, max_slots, max_sel, scale);
+            M, heads, L, R, bs, max_slots, max_sel, scale, partial, n_splits);
     }
+    const int rc = bw::check_cuda(cudaGetLastError());
+    if (rc != RAD_OK || n_splits <= 1) return rc;
+    bw_mla_combine_kernel<<<static_cast<unsigned>(M * heads), kMlaThreads, 0, cs>>>(
+        partial, sinks, sk_dt, sk_ds, out, qdt, o_rs, o_hs, 1, M, heads, L, n_splits);
     return bw::check_cuda(cudaGetLastError());
 }
 
@@ -536,8 +756,13 @@ __global__ void bw_qsa_select_kernel(const void* sc, bw::TensorView scv,
     if (n > pblk) n = pblk;
     if (n < 0) n = 0;
 
-    auto is_live_val = [&](int64_t b, float& out_v) -> bool {
-        if (bw::ld_int(btv.dtype, bt, s * btv.stride[0] + b * btv.stride[1]) < 0) return false;
+    __shared__ float   s_sc[kQsaSelectSmemMax];
+    __shared__ int32_t s_pg[kQsaSelectSmemMax];
+    const bool use_smem = (n <= kQsaSelectSmemMax);
+
+    auto load_global = [&](int64_t b, float& out_v, int32_t& out_pg) -> bool {
+        const int64_t pg = bw::ld_int(btv.dtype, bt, s * btv.stride[0] + b * btv.stride[1]);
+        if (pg < 0) return false;
         const float v = bw::ld_dt(scv.dtype, sc, m * scv.stride[0] + b * scv.stride[1]);
         if (sgn) {
             if (!isfinite(v)) return false;
@@ -546,16 +771,44 @@ __global__ void bw_qsa_select_kernel(const void* sc, bw::TensorView scv,
             if (!(v > -1e30f)) return false;
             out_v = (v > 0.0f) ? v : 0.0f;
         }
+        out_pg = static_cast<int32_t>(pg);
         return true;
     };
 
-    /* Count live blocks in parallel. */
+    /* Single coalesced global read into SMEM when n <= 4096 (eliminates 32 global passes!). */
     int l_cnt = 0;
-    for (int64_t b = tid; b < n; b += 256) {
-        float tmp = 0.0f;
-        if (is_live_val(b, tmp)) ++l_cnt;
+    if (use_smem) {
+        for (int64_t b = tid; b < n; b += 256) {
+            float v = 0.0f;
+            int32_t pg = -1;
+            if (load_global(b, v, pg)) {
+                s_sc[b] = v;
+                s_pg[b] = pg;
+                ++l_cnt;
+            } else {
+                s_pg[b] = -1;
+            }
+        }
+        __syncthreads();
+    } else {
+        for (int64_t b = tid; b < n; b += 256) {
+            float tmp = 0.0f;
+            int32_t pg = -1;
+            if (load_global(b, tmp, pg)) ++l_cnt;
+        }
     }
     const int live_total = bw_block_sum_i32(l_cnt);
+
+    auto is_live_val = [&](int64_t b, float& out_v, int32_t& out_pg) -> bool {
+        if (use_smem) {
+            const int32_t pg = s_pg[b];
+            if (pg < 0) return false;
+            out_pg = pg;
+            out_v  = s_sc[b];
+            return true;
+        }
+        return load_global(b, out_v, out_pg);
+    };
 
     uint32_t thr_ord = 0u;
     if (live_total > static_cast<int>(topk)) {
@@ -565,7 +818,8 @@ __global__ void bw_qsa_select_kernel(const void* sc, bw::TensorView scv,
             int ge = 0;
             for (int64_t b = tid; b < n; b += 256) {
                 float v = 0.0f;
-                if (is_live_val(b, v) && bw_f32_to_ord(v) >= mid) ++ge;
+                int32_t pg = -1;
+                if (is_live_val(b, v, pg) && bw_f32_to_ord(v) >= mid) ++ge;
             }
             const int ge_tot = bw_block_sum_i32(ge);
             if (ge_tot >= static_cast<int>(topk)) lo = mid;
@@ -580,28 +834,28 @@ __global__ void bw_qsa_select_kernel(const void* sc, bw::TensorView scv,
         if (live_total <= static_cast<int>(topk)) {
             for (int64_t b = 0; b < n; ++b) {
                 float v = 0.0f;
-                if (!is_live_val(b, v)) continue;
-                const int64_t pg = bw::ld_int(btv.dtype, bt, s * btv.stride[0] + b * btv.stride[1]);
+                int32_t pg = -1;
+                if (!is_live_val(b, v, pg)) continue;
                 bw::st_int(sev.dtype, se, m * o_rs + (out++) * o_cs, pg);
             }
         } else {
             const float thr = bw_ord_to_f32(thr_ord);
             for (int64_t b = 0; b < n && out < topk; ++b) {
                 float v = 0.0f;
-                if (is_live_val(b, v) && v > thr) {
-                    const int64_t pg = bw::ld_int(btv.dtype, bt, s * btv.stride[0] + b * btv.stride[1]);
+                int32_t pg = -1;
+                if (is_live_val(b, v, pg) && v > thr) {
                     bw::st_int(sev.dtype, se, m * o_rs + (out++) * o_cs, pg);
                 }
             }
             for (int64_t b = 0; b < n && out < topk; ++b) {
                 float v = 0.0f;
-                if (is_live_val(b, v) && v == thr) {
-                    const int64_t pg = bw::ld_int(btv.dtype, bt, s * btv.stride[0] + b * btv.stride[1]);
+                int32_t pg = -1;
+                if (is_live_val(b, v, pg) && v == thr) {
                     bw::st_int(sev.dtype, se, m * o_rs + (out++) * o_cs, pg);
                 }
             }
         }
-        if (n < nb && ((p + 1) % ratio) != 0) {
+        if (p >= 0 && n < nb && ((p + 1) % ratio) != 0) {
             const int64_t part = bw::ld_int(btv.dtype, bt, s * btv.stride[0] + n * btv.stride[1]);
             if (part >= 0) bw::st_int(sev.dtype, se, m * o_rs + (out++) * o_cs, part);
         }
@@ -781,6 +1035,15 @@ static int bw_parse_sections(const RadArgs* a, int64_t* out, int cap) {
 
 }  /* namespace */
 
+extern "C" uint64_t bw_mla_lt_hits(void) {
+    return g_mla_lt_hits.load(std::memory_order_relaxed);
+}
+
+extern "C" void bw_mla_lt_cache_clear(void) {
+    std::lock_guard<std::mutex> lk(g_mla_lt_mu);
+    g_mla_algo_cache.clear();
+}
+
 extern "C" int bw_rad_mla_project(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     if (!rad_arg_in(a, 0) || !rad_arg_in(a, 1) || !rad_arg_in(a, 2)) return RAD_E_INVAL;
@@ -805,16 +1068,143 @@ extern "C" int bw_rad_mla_project(const RadArgs* a, RadStream s) {
 
     const int64_t M = x.shape[0];
     const int64_t out_cols = absorb ? l : d;
+    const int64_t in_cols  = absorb ? d : l;
     bw::drain_stale_error("bw_mla_project");
+    cudaStream_t cs = bw::to_cuda_stream(s);
+
+    /* Fast path: single batched cuBLASLt Tensor Core BF16 GEMM across all h heads (0-ws Graph-safe). */
+    if (x.stride[2] == 1 && w.stride[1] == 1 && y.stride[2] == 1) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); dev = 0; }
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        const bool capturing = (cudaStreamIsCapturing(cs, &cap_st) == cudaSuccess &&
+                                cap_st != cudaStreamCaptureStatusNone);
+        cublasLtHandle_t lt = static_cast<cublasLtHandle_t>(bw_shared_lt_handle(dev, !capturing));
+        if (lt) {
+            cublasLtMatmulDesc_t op = nullptr;
+            cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr;
+            const cublasOperation_t transA = absorb ? CUBLAS_OP_N : CUBLAS_OP_T;
+            const cublasOperation_t transB = CUBLAS_OP_N;
+            bool ok = (cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS)
+                   && (cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &transA, sizeof(transA)) == CUBLAS_STATUS_SUCCESS)
+                   && (cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &transB, sizeof(transB)) == CUBLAS_STATUS_SUCCESS);
+            /* Column-major mapping: C_col[out_cols, M] = op(W_col[l, d]) @ X_col[in_cols, M]. */
+            ok = ok && (cublasLtMatrixLayoutCreate(&layA, CUDA_R_16BF, static_cast<uint64_t>(l), static_cast<uint64_t>(d), w.stride[0]) == CUBLAS_STATUS_SUCCESS)
+                    && (cublasLtMatrixLayoutCreate(&layB, CUDA_R_16BF, static_cast<uint64_t>(in_cols), static_cast<uint64_t>(M), x.stride[0]) == CUBLAS_STATUS_SUCCESS)
+                    && (cublasLtMatrixLayoutCreate(&layC, CUDA_R_16BF, static_cast<uint64_t>(out_cols), static_cast<uint64_t>(M), y.stride[0]) == CUBLAS_STATUS_SUCCESS);
+            const int32_t bcnt = static_cast<int32_t>(h);
+            const int64_t bstrA = ws * w.stride[0];
+            const int64_t bstrB = x.stride[1];
+            const int64_t bstrC = y.stride[1];
+            ok = ok && (cublasLtMatrixLayoutSetAttribute(layA, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bcnt, sizeof(bcnt)) == CUBLAS_STATUS_SUCCESS)
+                    && (cublasLtMatrixLayoutSetAttribute(layB, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bcnt, sizeof(bcnt)) == CUBLAS_STATUS_SUCCESS)
+                    && (cublasLtMatrixLayoutSetAttribute(layC, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bcnt, sizeof(bcnt)) == CUBLAS_STATUS_SUCCESS)
+                    && (cublasLtMatrixLayoutSetAttribute(layA, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &bstrA, sizeof(bstrA)) == CUBLAS_STATUS_SUCCESS)
+                    && (cublasLtMatrixLayoutSetAttribute(layB, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &bstrB, sizeof(bstrB)) == CUBLAS_STATUS_SUCCESS)
+                    && (cublasLtMatrixLayoutSetAttribute(layC, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &bstrC, sizeof(bstrC)) == CUBLAS_STATUS_SUCCESS);
+            if (ok) {
+                const uint16_t* w_base = static_cast<const uint16_t*>(w.data) + wo * w.stride[0];
+                const uint32_t alignA = std::min(mla_align16(reinterpret_cast<uintptr_t>(w_base)),
+                                                 std::min(mla_stride_align16(w.stride[0], 2u), mla_stride_align16(bstrA, 2u)));
+                const uint32_t alignB = std::min(mla_align16(reinterpret_cast<uintptr_t>(x.data)),
+                                                 std::min(mla_stride_align16(x.stride[0], 2u), mla_stride_align16(bstrB, 2u)));
+                const uint32_t alignC = std::min(mla_align16(reinterpret_cast<uintptr_t>(y.data)),
+                                                 std::min(mla_stride_align16(y.stride[0], 2u), mla_stride_align16(bstrC, 2u)));
+                const MlaAlgoKey key { dev, absorb ? 1 : 0, alignA, alignB, alignC,
+                                       M, h, d, l, w.stride[0], x.stride[0], y.stride[0],
+                                       bstrA, bstrB, bstrC };
+                MlaCachedAlgo cached {};
+                bool have_cache = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_mla_lt_mu);
+                    auto it = g_mla_algo_cache.find(key);
+                    if (it != g_mla_algo_cache.end()) {
+                        cached = it->second;
+                        have_cache = true;
+                    }
+                }
+                if (!have_cache) {
+                    cublasLtMatmulPreference_t pref = nullptr;
+                    cublasLtMatmulHeuristicResult_t heur {};
+                    int returned = 0;
+                    if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+                        const size_t max_ws = 0;
+                        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws));
+                        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &alignA, sizeof(alignA));
+                        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &alignB, sizeof(alignB));
+                        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &alignC, sizeof(alignC));
+                        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &alignC, sizeof(alignC));
+                        if (cublasLtMatmulAlgoGetHeuristic(lt, op, layA, layB, layC, layC, pref, 1, &heur, &returned) == CUBLAS_STATUS_SUCCESS &&
+                            returned > 0) {
+                            cached.found = true;
+                            cached.algo  = heur.algo;
+                        }
+                        cublasLtMatmulPreferenceDestroy(pref);
+                    }
+                    std::lock_guard<std::mutex> lk(g_mla_lt_mu);
+                    if (g_mla_algo_cache.size() >= kMaxMlaAlgoCache) g_mla_algo_cache.clear();
+                    g_mla_algo_cache.emplace(key, cached);
+                }
+                cublasStatus_t st = CUBLAS_STATUS_NOT_SUPPORTED;
+                if (cached.found) {
+                    const float alpha = 1.0f, beta = 0.0f;
+                    st = cublasLtMatmul(lt, op, &alpha, w_base, layA, x.data, layB, &beta,
+                                        y.data, layC, y.data, layC, &cached.algo, nullptr, 0, cs);
+                }
+                if (layC) cublasLtMatrixLayoutDestroy(layC);
+                if (layB) cublasLtMatrixLayoutDestroy(layB);
+                if (layA) cublasLtMatrixLayoutDestroy(layA);
+                if (op)   cublasLtMatmulDescDestroy(op);
+                if (st == CUBLAS_STATUS_SUCCESS) {
+                    g_mla_lt_hits.fetch_add(1, std::memory_order_relaxed);
+                    return RAD_OK;
+                }
+                if (!capturing) (void)cudaGetLastError();
+            } else {
+                if (layC) cublasLtMatrixLayoutDestroy(layC);
+                if (layB) cublasLtMatrixLayoutDestroy(layB);
+                if (layA) cublasLtMatrixLayoutDestroy(layA);
+                if (op)   cublasLtMatmulDescDestroy(op);
+            }
+        }
+    }
+
     constexpr int kThreads = 256;
     const int64_t warps = M * h * out_cols;
     const unsigned grid = static_cast<unsigned>((warps * 32 + kThreads - 1) / kThreads);
-    bw_mla_project_kernel<<<grid, kThreads, 0, bw::to_cuda_stream(s)>>>(
+    bw_mla_project_kernel<<<grid, kThreads, 0, cs>>>(
         static_cast<const uint16_t*>(x.data), x.stride[0], x.stride[1], x.stride[2],
         static_cast<const uint16_t*>(w.data), w.stride[0], w.stride[1],
         static_cast<uint16_t*>(y.data), y.stride[0], y.stride[1], y.stride[2],
         M, h, d, l, ws, wo, absorb ? 1 : 0);
     return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int64_t bw_rad_mla_attn_scratch(const RadArgs* a) {
+    if (!a) return 0;
+    int64_t d = rad_args_geti_or(a, "latent_dim", 0);
+    int64_t h = rad_args_geti_or(a, "heads", 0);
+    int64_t M = rad_args_geti_or(a, "M", 0);
+    if (a->t && a->n_t >= 4 && a->t[0].rank == 3) {
+        if (M <= 0) M = a->t[0].shape[0];
+        if (h <= 0) h = a->t[0].shape[1];
+        if (d <= 0) d = a->t[0].shape[2];
+    }
+    if (d <= 0 || d > kMlaMaxD || h <= 0) return 0;
+    const int64_t rows_cap = (M > 0) ? std::min<int64_t>(16, M) : 16;
+    const int64_t per_split = rows_cap * h * (d + 3) * static_cast<int64_t>(sizeof(float));
+    if (per_split <= 0) return 0;
+    int64_t want = (384 + rows_cap * h - 1) / (rows_cap * h);
+    if (want < 4) want = 4;
+    if (want > kMlaMaxSplits) want = kMlaMaxSplits;
+    constexpr int64_t kMaxScratch = 32LL * 1024LL * 1024LL;
+    const int64_t splits = std::min<int64_t>(want, std::max<int64_t>(1, kMaxScratch / per_split));
+    if (splits < 2) return 0;
+    return (per_split * splits + 255) & ~static_cast<int64_t>(255);
+}
+
+extern "C" int64_t bw_rad_mla_attn_sparse_scratch(const RadArgs* a) {
+    return bw_rad_mla_attn_scratch(a);
 }
 
 extern "C" int bw_rad_mla_attn(const RadArgs* a, RadStream s) {
@@ -846,8 +1236,12 @@ extern "C" int bw_rad_mla_attn(const RadArgs* a, RadStream s) {
         return RAD_E_STRIDE;
 
     const int64_t M = q->shape[0];
+    const int64_t avail_sc = (a->scratch && a->scratch_bytes > 0) ? a->scratch_bytes : 0;
+    const int n_splits = choose_mla_splits(M * h, bt->shape[1] * bs, d, avail_sc);
+    float* partial = (n_splits > 1) ? static_cast<float*>(a->scratch) : nullptr;
+
     bw::drain_stale_error("bw_mla_attn");
-    const unsigned grid = static_cast<unsigned>(M * h);
+    const unsigned grid = static_cast<unsigned>(M * h * n_splits);
     cudaStream_t cs = bw::to_cuda_stream(s);
     if (d <= 256) {
         bw_mla_attn_kernel<1><<<grid, kMlaThreads, 0, cs>>>(
@@ -856,7 +1250,7 @@ extern "C" int bw_rad_mla_attn(const RadArgs* a, RadStream s) {
             static_cast<const int32_t*>(bt->data), bt->shape[1], bt->stride[0], bt->stride[1],
             static_cast<const int32_t*>(len->data), len->stride[0],
             out->data, out->dtype, out->stride[0], out->stride[1], out->stride[2],
-            M, h, d, bs, scale);
+            M, h, d, bs, scale, partial, n_splits);
     } else if (d <= 512) {
         bw_mla_attn_kernel<2><<<grid, kMlaThreads, 0, cs>>>(
             q->data, q->dtype, q->stride[0], q->stride[1], q->stride[2],
@@ -864,7 +1258,7 @@ extern "C" int bw_rad_mla_attn(const RadArgs* a, RadStream s) {
             static_cast<const int32_t*>(bt->data), bt->shape[1], bt->stride[0], bt->stride[1],
             static_cast<const int32_t*>(len->data), len->stride[0],
             out->data, out->dtype, out->stride[0], out->stride[1], out->stride[2],
-            M, h, d, bs, scale);
+            M, h, d, bs, scale, partial, n_splits);
     } else if (d <= 1024) {
         bw_mla_attn_kernel<4><<<grid, kMlaThreads, 0, cs>>>(
             q->data, q->dtype, q->stride[0], q->stride[1], q->stride[2],
@@ -872,7 +1266,7 @@ extern "C" int bw_rad_mla_attn(const RadArgs* a, RadStream s) {
             static_cast<const int32_t*>(bt->data), bt->shape[1], bt->stride[0], bt->stride[1],
             static_cast<const int32_t*>(len->data), len->stride[0],
             out->data, out->dtype, out->stride[0], out->stride[1], out->stride[2],
-            M, h, d, bs, scale);
+            M, h, d, bs, scale, partial, n_splits);
     } else {
         bw_mla_attn_kernel<8><<<grid, kMlaThreads, 0, cs>>>(
             q->data, q->dtype, q->stride[0], q->stride[1], q->stride[2],
@@ -880,8 +1274,13 @@ extern "C" int bw_rad_mla_attn(const RadArgs* a, RadStream s) {
             static_cast<const int32_t*>(bt->data), bt->shape[1], bt->stride[0], bt->stride[1],
             static_cast<const int32_t*>(len->data), len->stride[0],
             out->data, out->dtype, out->stride[0], out->stride[1], out->stride[2],
-            M, h, d, bs, scale);
+            M, h, d, bs, scale, partial, n_splits);
     }
+    const int rc = bw::check_cuda(cudaGetLastError());
+    if (rc != RAD_OK || n_splits <= 1) return rc;
+    bw_mla_combine_kernel<<<static_cast<unsigned>(M * h), kMlaThreads, 0, cs>>>(
+        partial, nullptr, RAD_F32, 0, out->data, out->dtype,
+        out->stride[0], out->stride[1], out->stride[2], M, h, d, n_splits);
     return bw::check_cuda(cudaGetLastError());
 }
 
@@ -940,8 +1339,12 @@ extern "C" int bw_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
     if (len->rank != 1 || len->shape[0] < M || len->stride[0] < 1) return RAD_E_SHAPE;
     if (sinks && rad_tensor_numel(sinks) < heads) return RAD_E_SHAPE;
 
+    const int64_t avail_sc = (a->scratch && a->scratch_bytes > 0) ? a->scratch_bytes : 0;
+    const int n_splits = choose_mla_splits(M * heads, slots->shape[1], L, avail_sc);
+    float* partial = (n_splits > 1) ? static_cast<float*>(a->scratch) : nullptr;
+
     bw::drain_stale_error("bw_mla_attn_sparse");
-    const unsigned grid = static_cast<unsigned>(M * heads);
+    const unsigned grid = static_cast<unsigned>(M * heads * n_splits);
     cudaStream_t cs = bw::to_cuda_stream(s);
     const void* qr_ptr = (R > 0 && qr) ? qr->data : nullptr;
     const void* sk_ptr = sinks ? sinks->data : nullptr;
@@ -952,25 +1355,25 @@ extern "C" int bw_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
             kv->data, kv->dtype, kv->stride[0], kv->stride[2],
             static_cast<const int32_t*>(slots->data), slots->stride[0], slots->stride[1],
             static_cast<const int32_t*>(len->data), len->stride[0], sk_ptr, sk_dt, sk_ds,
-            out->data, o_rs, o_hs, M, heads, L, R, bs, kv->shape[0] * bs, slots->shape[1], scale);
+            out->data, o_rs, o_hs, M, heads, L, R, bs, kv->shape[0] * bs, slots->shape[1], scale, partial, n_splits);
     } else if (L <= 512) {
         return launch_mla_sparse_l<2>(grid, cs, q->data, q->dtype, q_rs, q_hs, qr_ptr, qr_rs, qr_hs,
             kv->data, kv->dtype, kv->stride[0], kv->stride[2],
             static_cast<const int32_t*>(slots->data), slots->stride[0], slots->stride[1],
             static_cast<const int32_t*>(len->data), len->stride[0], sk_ptr, sk_dt, sk_ds,
-            out->data, o_rs, o_hs, M, heads, L, R, bs, kv->shape[0] * bs, slots->shape[1], scale);
+            out->data, o_rs, o_hs, M, heads, L, R, bs, kv->shape[0] * bs, slots->shape[1], scale, partial, n_splits);
     } else if (L <= 1024) {
         return launch_mla_sparse_l<4>(grid, cs, q->data, q->dtype, q_rs, q_hs, qr_ptr, qr_rs, qr_hs,
             kv->data, kv->dtype, kv->stride[0], kv->stride[2],
             static_cast<const int32_t*>(slots->data), slots->stride[0], slots->stride[1],
             static_cast<const int32_t*>(len->data), len->stride[0], sk_ptr, sk_dt, sk_ds,
-            out->data, o_rs, o_hs, M, heads, L, R, bs, kv->shape[0] * bs, slots->shape[1], scale);
+            out->data, o_rs, o_hs, M, heads, L, R, bs, kv->shape[0] * bs, slots->shape[1], scale, partial, n_splits);
     } else {
         return launch_mla_sparse_l<8>(grid, cs, q->data, q->dtype, q_rs, q_hs, qr_ptr, qr_rs, qr_hs,
             kv->data, kv->dtype, kv->stride[0], kv->stride[2],
             static_cast<const int32_t*>(slots->data), slots->stride[0], slots->stride[1],
             static_cast<const int32_t*>(len->data), len->stride[0], sk_ptr, sk_dt, sk_ds,
-            out->data, o_rs, o_hs, M, heads, L, R, bs, kv->shape[0] * bs, slots->shape[1], scale);
+            out->data, o_rs, o_hs, M, heads, L, R, bs, kv->shape[0] * bs, slots->shape[1], scale, partial, n_splits);
     }
 }
 

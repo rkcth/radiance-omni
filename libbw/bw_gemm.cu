@@ -105,16 +105,20 @@ std::unordered_map<AlgoKey, CachedAlgo, AlgoKeyHash> g_algo_cache;
 std::atomic<uint64_t> g_lt_hits{0};
 std::atomic<uint64_t> g_fallback_hits{0};
 
-cublasLtHandle_t ensure_lt_handle(int dev) {
+cublasLtHandle_t get_lt_handle_locked(int dev, bool allow_create) {
     if (dev < 0 || dev >= kMaxDevices) return nullptr;
     std::lock_guard<std::mutex> lk(g_lt_mu);
     LtDevice& d = g_lt[dev];
-    if (!d.handle) {
+    if (!d.handle && allow_create) {
         if (cublasLtCreate(&d.handle) != CUBLAS_STATUS_SUCCESS) {
             d.handle = nullptr;
         }
     }
     return d.handle;
+}
+
+cublasLtHandle_t ensure_lt_handle(int dev) {
+    return get_lt_handle_locked(dev, true);
 }
 
 /* Obtain a stream-isolated workspace: prefer RadArgs::scratch (per-lane arena from Ctx),
@@ -139,6 +143,10 @@ void get_stream_workspace(int dev, cudaStream_t stream, const RadArgs* a,
         return;
     }
     if (d.stream_ws.size() >= kMaxStreamWsPerDev) return;  /* zero-workspace cuBLASLt fallback */
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+        return;  /* never call cudaMalloc during CUDA Graph stream capture */
+    }
     size_t req = kLtWorkspaceBytes;
     size_t freeb = 0, totalb = 0;
     if (cudaMemGetInfo(&freeb, &totalb) == cudaSuccess) {
@@ -207,7 +215,10 @@ int bw_run_gemm_nt(const RadArgs* a, const RadTensor* A, const RadTensor* B, con
             (void)cudaGetLastError();
             dev = 0;
         }
-        cublasLtHandle_t handle = ensure_lt_handle(dev);
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        const bool capturing = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                                cap_st != cudaStreamCaptureStatusNone);
+        cublasLtHandle_t handle = get_lt_handle_locked(dev, !capturing);
         if (handle) {
             void*  ws    = nullptr;
             size_t ws_sz = 0;
@@ -355,7 +366,14 @@ extern "C" int64_t bw_rad_gemm_scratch(const RadArgs*) {
 extern "C" uint64_t bw_gemm_lt_hits(void)       { return g_lt_hits.load(std::memory_order_relaxed); }
 extern "C" uint64_t bw_gemm_fallback_hits(void) { return g_fallback_hits.load(std::memory_order_relaxed); }
 
+extern "C" void* bw_shared_lt_handle(int dev, int allow_create) {
+    return static_cast<void*>(get_lt_handle_locked(dev, allow_create != 0));
+}
+
+extern "C" void bw_mla_lt_cache_clear(void);
+
 extern "C" void bw_gemm_shutdown(void) {
+    bw_mla_lt_cache_clear();
     int prev = -1;
     const bool have_prev = (cudaGetDevice(&prev) == cudaSuccess);
     if (!have_prev) (void)cudaGetLastError();

@@ -39,6 +39,7 @@ set(BW_CUDA_SRCS
   bw_moe.cu
   bw_ple_vision.cu
   bw_mla_qsa.cu
+  bw_sparse_kv.cu
 )
 
 if(RAD_CUDA_FOUND)

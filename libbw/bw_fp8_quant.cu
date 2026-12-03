@@ -409,6 +409,38 @@ __global__ void bw_embed_lookup_q_kernel(const void* tok, bw::TensorView tv,
     bw::st_dt(xv.dtype, x, xb + i * xs, val);
 }
 
+__global__ void bw_embed_lookup_planes_kernel(const void* tok, bw::TensorView tv,
+                                              const uint8_t* cd, uint32_t cdt, int64_t rb,
+                                              const void* sc, bw::TensorView scv,
+                                              const void* tb, uint32_t tb_dt,
+                                              void* x, bw::TensorView xv,
+                                              int64_t M, int64_t E, int64_t V, int64_t G,
+                                              int64_t voff, float mult) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= M * E) return;
+    const int64_t m  = idx / E;
+    const int64_t i  = idx % E;
+    const int64_t id = bw::ld_int(tv.dtype, tok, bw::offlin(tv, m)) - voff;
+    const int64_t xb = bw::rowoff(xv, m, E), xs = bw::laststride(xv);
+    float val = 0.0f;
+    if (id >= 0 && id < V) {
+        const uint8_t* row = cd + id * rb;
+        int code = 0;
+        if (cdt == RAD_I8) {
+            code = static_cast<int>(static_cast<int8_t>(row[i]));
+        } else if (cdt == RAD_U8) {
+            code = static_cast<int>(row[i]);
+        } else {
+            const int u = (row[i >> 1] >> ((i & 1) * 4)) & 15;
+            code = (cdt == RAD_I4) ? ((u ^ 8) - 8) : u;
+        }
+        const float v = tb ? bw::ld_dt(tb_dt, tb, code) : static_cast<float>(code);
+        const int64_t sb = bw::rowoff(scv, id, E / G), ss = bw::laststride(scv);
+        val = v * bw::ld_dt(scv.dtype, sc, sb + (i / G) * ss) * mult;
+    }
+    bw::st_dt(xv.dtype, x, xb + i * xs, val);
+}
+
 }  /* namespace */
 
 extern "C" int bw_rad_quant_act_fp8(const RadArgs* a, RadStream s) {
@@ -530,12 +562,13 @@ extern "C" int bw_rad_gated_quant_fp8(const RadArgs* a, RadStream s) {
         span(gu, &glo, &ghi);
         span(ob, &olo, &ohi);
         if (glo < ohi && olo < ghi) {
+            const int64_t os_last = (ob->rank >= 1) ? ob->stride[ob->rank - 1] : 1;
+            const int64_t gs_last = (gu->rank >= 1) ? gu->stride[gu->rank - 1] : 1;
             const bool same_row_slice =
-                (ob->data == gu->data) && (ob->dtype == gu->dtype) &&
+                (ob->data == gu->data) && (ob->dtype == gu->dtype) && (os_last == gs_last) &&
                 (rows == 1 ||
                  (ob->rank >= 2 && gu->rank >= 2 &&
-                  ob->stride[ob->rank - 2] == gu->stride[gu->rank - 2] &&
-                  ob->stride[ob->rank - 1] == gu->stride[gu->rank - 1]));
+                  ob->stride[ob->rank - 2] == gu->stride[gu->rank - 2]));
             if (!same_row_slice) return RAD_E_INVAL;
         }
     }
@@ -591,5 +624,47 @@ extern "C" int bw_rad_embed_lookup_q(const RadArgs* a, RadStream s) {
     bw_embed_lookup_q_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
         tok->data, bw::make_view(tok), wte->data, bw::make_view(wte),
         sc_ptr, sc_dt, x->data, bw::make_view(x), M, n_embd, n_vocab, voff);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_embed_lookup_planes(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor* tok = rad_arg_in(a, 0);
+    const RadTensor* cd  = rad_arg_in(a, 1);
+    const RadTensor* sc  = rad_arg_in(a, 2);
+    const RadTensor* tb  = rad_arg_in(a, 3);  /* optional */
+    const RadTensor* x   = rad_arg_in(a, 4);
+    if (!tok || !cd || !sc || !x) return RAD_E_INVAL;
+    if (!bw::is_int_dt(tok->dtype) || !bw::is_float_dt(sc->dtype) || !bw::is_float_dt(x->dtype))
+        return RAD_E_DTYPE;
+    if (tb && !bw::is_float_dt(tb->dtype)) return RAD_E_DTYPE;
+
+    const int64_t E    = rad_args_geti_or(a, "n_embd", 0);
+    const int64_t V    = rad_args_geti_or(a, "n_vocab", 0);
+    const int64_t G    = rad_args_geti_or(a, "group", 0);
+    const int64_t voff = rad_args_geti_or(a, "vocab_offset", 0);
+    const float   mult = static_cast<float>(rad_args_getf_or(a, "mult", 1.0));
+    if (E <= 0 || V <= 0 || G <= 0 || (E % G) != 0 || voff < 0 ||
+        cd->rank != 2 || cd->shape[0] < V || cd->shape[1] != E ||
+        sc->rank != 2 || sc->shape[0] < V || sc->shape[1] != E / G)
+        return RAD_E_SHAPE;
+
+    const uint32_t cdt = cd->dtype;
+    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4 : ((cdt == RAD_U8 || cdt == RAD_I8) ? 8 : 0);
+    if (!bits) return RAD_E_DTYPE;
+    if (tb && (cdt == RAD_I4 || cdt == RAD_I8 || rad_tensor_numel(tb) < (static_cast<int64_t>(1) << bits)))
+        return RAD_E_DTYPE;
+
+    const int64_t rb = rad_dtype_bytes(cdt, E);
+    const int64_t M  = rad_tensor_numel(x) / E;
+    if (rb <= 0 || M <= 0 || rad_tensor_numel(tok) < M) return RAD_E_SHAPE;
+
+    bw::drain_stale_error("bw_embed_lookup_planes");
+    const unsigned grid = static_cast<unsigned>((M * E + 255) / 256);
+    bw_embed_lookup_planes_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+        tok->data, bw::make_view(tok), static_cast<const uint8_t*>(cd->data), cdt, rb,
+        sc->data, bw::make_view(sc),
+        tb ? tb->data : nullptr, tb ? tb->dtype : static_cast<uint32_t>(RAD_F32),
+        x->data, bw::make_view(x), M, E, V, G, voff, mult);
     return bw::check_cuda(cudaGetLastError());
 }

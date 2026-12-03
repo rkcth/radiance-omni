@@ -81,6 +81,9 @@ int      bw_rad_gemm_nt        (const RadArgs*, RadStream);
 int      bw_rad_logits_gemm    (const RadArgs*, RadStream);
 uint64_t bw_gemm_lt_hits       (void);
 uint64_t bw_gemm_fallback_hits (void);
+void*    bw_shared_lt_handle   (int dev, int allow_create);
+uint64_t bw_mla_lt_hits        (void);
+void     bw_mla_lt_cache_clear (void);
 void     bw_gemm_shutdown      (void);
 
 /* Quantized GEMM & dequant (bw_iqr.cu) */
@@ -239,6 +242,23 @@ int     bw_rad_qsa_select                 (const RadArgs*, RadStream);
 int     bw_rad_qsa_tail_store             (const RadArgs*, RadStream);
 int     bw_rad_qsa_work                   (const RadArgs*, RadStream);
 
+/* Wave B2B: DeepSeek-V4.1 Sparse-KV / Indexer / Engram, Sinks, Markov Greedy, Pair Argmax, Plane Embed */
+int     bw_rad_attn_paged_sink            (const RadArgs*, RadStream);
+int     bw_rad_dflash_markov_greedy       (const RadArgs*, RadStream);
+int     bw_rad_dflash_markov_greedy_f32   (const RadArgs*, RadStream);
+int     bw_rad_pair_argmax                (const RadArgs*, RadStream);
+int     bw_rad_embed_lookup_planes        (const RadArgs*, RadStream);
+int     bw_rad_quant_roundtrip            (const RadArgs*, RadStream);
+int     bw_rad_softmax_pool               (const RadArgs*, RadStream);
+int     bw_rad_attn_sparse_sink           (const RadArgs*, RadStream);
+int     bw_rad_index_score                (const RadArgs*, RadStream);
+int     bw_rad_index_candidates           (const RadArgs*, RadStream);
+int     bw_rad_index_topk                 (const RadArgs*, RadStream);
+int     bw_rad_entry_store                (const RadArgs*, RadStream);
+int     bw_rad_token_map                  (const RadArgs*, RadStream);
+int64_t bw_rad_mla_attn_scratch           (const RadArgs*);
+int64_t bw_rad_mla_attn_sparse_scratch    (const RadArgs*);
+
 /* ================================================================== operand shape hooks */
 int bw_shape_rmsnorm               (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_rmsnorm_add           (const RadParam*, int, int, RadOpdDesc*);
@@ -354,6 +374,21 @@ int bw_shape_qsa_score             (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_qsa_select            (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_qsa_tail_store        (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_qsa_work              (const RadParam*, int, int, RadOpdDesc*);
+
+/* Wave B2B shape hooks */
+int bw_shape_attn_paged_sink       (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_dflash_markov_greedy  (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_dflash_markov_f32     (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_pair_argmax           (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_embed_lookup_planes   (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_quant_roundtrip       (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_softmax_pool          (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_attn_sparse_sink      (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_index_score           (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_index_candidates      (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_index_topk            (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_entry_store           (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_token_map             (const RadParam*, int, int, RadOpdDesc*);
 
 #ifdef __cplusplus
 }
