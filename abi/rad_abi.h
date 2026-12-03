@@ -23,6 +23,15 @@ extern "C" {
 /* Extra encoder feature planes carried with each request. */
 #define RAD_ENCODER_MAX_AUX 4
 
+/* CAST v3+ per-stream steering geometry modes (stored in cast_rmap / gate_tbl, zero ABI layout change). */
+enum {
+    RAD_STEER_ADDITIVE                = 0,
+    RAD_STEER_NORM_PRESERVING         = 1,
+    RAD_STEER_CLAMPED_NORM_PRESERVING = 2,
+    RAD_STEER_CLAMPED_NORM_COS        = 3,
+    RAD_STEER_GEODESIC_COS            = 4,
+};
+
 /* ================================================================== plugin identity */
 /* One value per plugin, not flags (QUANT is 3). RAD_PLUGIN_QUANT is a quantiser plugin:
  * rad_quant.h is its whole contract. */

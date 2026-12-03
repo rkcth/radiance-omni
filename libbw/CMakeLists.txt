@@ -31,6 +31,9 @@ set(BW_CUDA_SRCS
   bw_dflash.cu
   bw_sample.cu
   bw_hc.cu
+  bw_mhc.cu
+  bw_gdn.cu
+  bw_moe.cu
 )
 
 if(RAD_CUDA_FOUND)

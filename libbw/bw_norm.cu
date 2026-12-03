@@ -194,3 +194,22 @@ extern "C" int bw_rad_layernorm(const RadArgs* a, RadStream s) {
         rows, n, eps);
     return bw::check_cuda(cudaGetLastError());
 }
+
+extern "C" int bw_rad_rmsnorm_p(const RadArgs* a, RadStream s) {
+    const RadTensor* x = rad_arg_in(a, 0);
+    const RadTensor* y = rad_arg_in(a, 1);
+    if (!x || !y) return RAD_E_INVAL;
+    const int64_t n = rad_args_geti_or(a, "n", rad_tensor_lastdim(y));
+    const int64_t rows = bw::tensor_rows_for(y, n);
+    if (n <= 0 || rows <= 0 || rad_tensor_numel(x) < rows * n) return RAD_E_SHAPE;
+    const float eps = static_cast<float>(rad_args_getf_or(a, "eps", 1e-6));
+    if (!std::isfinite(eps) || eps < 0.0f) return RAD_E_INVAL;
+    bw::drain_stale_error("bw_rmsnorm_p");
+    constexpr int kT = 256;
+    bw_rmsnorm_kernel<kT><<<static_cast<unsigned>(rows), kT, 0, bw::to_cuda_stream(s)>>>(
+        x->data, bw::make_view(x),
+        nullptr, bw::TensorView{},
+        y->data, bw::make_view(y),
+        rows, n, eps, 0.0f, 1.0f);
+    return bw::check_cuda(cudaGetLastError());
+}

@@ -105,6 +105,7 @@ enum : int32_t {
     kCastInjectNormPreserving        = 1,
     kCastInjectClampedNormPreserving = 2,
     kCastInjectClampedNormCos        = 3,
+    kCastInjectGeodesicCos           = 4,
 };
 
 /* CAST v3+ OOD basis rank encoding into cast_flags bits 29..31 (0 = off; zero-padded up to bucket). */

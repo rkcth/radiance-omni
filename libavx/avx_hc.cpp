@@ -906,29 +906,60 @@ static void avx_apply_stream_steer(const RadTensor* h, int64_t hb, int64_t hs,
     if (h_sq <= 1e-24 || v_sq <= 1e-24) return;
     const double h_norm = std::sqrt(h_sq);
     const double v_norm = std::sqrt(v_sq);
-    double step = 1.0;
-    double post_sq = h_sq + 2.0 * hv_dot + v_sq;
-    if (mode == 2 || mode == 3) {
-        const double proj = hv_dot / v_norm;
-        const double t_star = (mode == 3) ? ((double)target_proj * h_norm) : (double)target_proj;
-        double delta = t_star - proj;
-        if (delta <= 0.0) return;  /* exact identity when <h_s, v_hat> >= t* */
-        if (delta > v_norm) delta = v_norm;
-        step = delta / v_norm;
-        post_sq = h_sq + 2.0 * delta * proj + delta * delta;
+    double coeff_h = 1.0, coeff_v = 1.0;
+    if (mode == 4) {
+        const double proj   = hv_dot / v_norm;
+        const double c0     = std::max(-1.0, std::min(1.0, proj / h_norm));
+        const double c_star = std::max(-1.0, std::min(1.0, (double)target_proj));
+        if (c0 >= c_star) return;
+        const double perp_sq = std::max(0.0, h_sq - proj * proj);
+        const double alpha   = (v_norm < 1.0) ? v_norm : 1.0;
+        double c_new = c_star;
+        double s_new = std::sqrt(std::max(0.0, 1.0 - c_star * c_star));
+        if (alpha < 1.0) {
+            const double th0 = std::acos(c0);
+            const double th1 = std::acos(c_star);
+            const double th  = th0 - alpha * (th0 - th1);
+            c_new = std::cos(th);
+            s_new = std::sin(th);
+        }
+        if (perp_sq <= 1e-24 * h_sq) {
+            if (c_new < 1.0 - 1e-12) return;
+            coeff_h = 0.0;
+            coeff_v = h_norm / v_norm;
+        } else {
+            const double perp_norm = std::sqrt(perp_sq);
+            coeff_h = (h_norm * s_new) / perp_norm;
+            coeff_v = (h_norm * c_new - coeff_h * proj) / v_norm;
+        }
+    } else {
+        double step = 1.0;
+        double post_sq = h_sq + 2.0 * hv_dot + v_sq;
+        if (mode == 2 || mode == 3) {
+            const double proj = hv_dot / v_norm;
+            const double t_star = (mode == 3) ? ((double)target_proj * h_norm) : (double)target_proj;
+            double delta = t_star - proj;
+            if (delta <= 0.0) return;  /* exact identity when <h_s, v_hat> >= t* */
+            if (delta > v_norm) delta = v_norm;
+            step = delta / v_norm;
+            post_sq = h_sq + 2.0 * delta * proj + delta * delta;
+        }
+        const double renorm = h_norm / std::sqrt(post_sq > 1e-24 ? post_sq : 1e-24);
+        coeff_h = renorm;
+        coeff_v = step * renorm;
     }
-    const float renorm = (float)(h_norm / std::sqrt(post_sq > 1e-24 ? post_sq : 1e-24));
-    const float fstep  = (float)step;
+    const float fch = (float)coeff_h;
+    const float fcv = (float)coeff_v;
     if (hs == 1) {
-        const vf vr = vf_set1(renorm), vst = vf_set1(fstep);
+        const vf vch = vf_set1(fch), vcv = vf_set1(fcv);
         int64_t j = 0;
         for (; j + VF_N <= n; j += VF_N)
-            vf_storeu(hv + j, vf_mul(vr, vf_fma(vst, vf_loadu(vv + j), vf_loadu(hv + j))));
-        for (; j < n; ++j) hv[j] = (hv[j] + fstep * vv[j]) * renorm;
+            vf_storeu(hv + j, vf_fma(vcv, vf_loadu(vv + j), vf_mul(vch, vf_loadu(hv + j))));
+        for (; j < n; ++j) hv[j] = fch * hv[j] + fcv * vv[j];
         out_row(h, base, n, hv);
     } else {
         for (int64_t j = 0; j < n; ++j)
-            stt(h, hb + (c * n + j) * hs, (hv[j] + fstep * vv[j]) * renorm);
+            stt(h, hb + (c * n + j) * hs, fch * hv[j] + fcv * vv[j]);
     }
 }
 
@@ -1022,17 +1053,17 @@ AVX_KERNEL(hc_cast_add) {
                     if (e1 >= 0 || e2 >= 0) {
                         const float eff_s1 = w1 * step_alpha;
                         const float eff_s2 = w2 * step_alpha;
-                        int row_mode = (inject_mode == 4) ? 3 : (int)inject_mode;
+                        int row_mode = (inject_mode == 5) ? 4 : ((inject_mode == 4) ? 3 : (int)inject_mode);
                         int mode_e = (e1 >= 0) ? e1 : e2;
                         if (inject_mode == 3) {
                             const int64_t mode_off = n_routes * 3;
                             const int m1 = (e1 >= 0 && mode_off + e1 < rm_nel) ? rm[mode_off + e1] : 0;
                             const int m2 = (e2 >= 0 && mode_off + e2 < rm_nel) ? rm[mode_off + e2] : 0;
                             row_mode = (m1 >= m2) ? m1 : m2;
-                            if ((row_mode == 2 || row_mode == 3) && m1 != row_mode && m2 == row_mode) mode_e = e2;
+                            if ((row_mode >= 2 && row_mode <= 4) && m1 != row_mode && m2 == row_mode) mode_e = e2;
                         }
                         float tp = target_proj;
-                        if (inject_mode == 3 && (row_mode == 2 || row_mode == 3) && mode_e >= 0) {
+                        if (inject_mode == 3 && (row_mode >= 2 && row_mode <= 4) && mode_e >= 0) {
                             const int64_t tp_idx = n_routes * 3 + n_experts +
                                                    (layer_idx * n_experts + mode_e) * s_cnt +
                                                    (per_stream ? c : 0);
@@ -1056,7 +1087,7 @@ AVX_KERNEL(hc_cast_add) {
                 if (ge < 0 || ge >= n_experts) continue;
                 const int gm = (int)cfg[10];
                 float gt = cfg[11];
-                if (inject_mode == 3 && (gm == 2 || gm == 3)) {
+                if (inject_mode == 3 && (gm >= 2 && gm <= 4)) {
                     const int64_t tp_idx = tp_base + (layer_idx * n_experts + ge) * s_cnt +
                                            (per_stream ? c : 0);
                     if (tp_idx < rm_nel) gt = avx_i32_bits_to_f32(rm[tp_idx]);

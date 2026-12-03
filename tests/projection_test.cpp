@@ -2892,6 +2892,59 @@ TEST(cast_v3_clamped_cos_ood_whiten_and_soft_ramp_parity) {
         }
     }
 
+    /* 1b) RAD_STEER_GEODESIC_COS (mode = 4): exact norm preservation, exact target cosine c*,
+     *     exact 10x scale-invariance, exact identity when cos >= c*, and libref==libavx parity! */
+    {
+        const int64_t n = 8, hc = 2, hn = hc * n, R = 1, E = 1, S = 8, M = 3;
+        std::vector<float> dir((size_t) (E * n), 0.0f);
+        dir[0] = 2.0f; /* v_hat = e_0, ||v|| = 2.0 >= 1 -> full geodesic rotation to c* = 0.6 */
+        std::vector<int32_t> rmap = {
+            0, 0, 0,
+            RAD_STEER_GEODESIC_COS, /* expert 0: mode 4 */
+            f2i(0.6f),              /* layer 0 target_cos = 0.6 (sin = 0.8) */
+        };
+        std::vector<int32_t> sr((size_t) S, 0);
+        std::vector<int32_t> on = { (0 << 8) | 4, (0 << 8) | 4, (0 << 8) | 4 };
+        std::vector<float> h_init((size_t) (M * hn), 0.0f);
+        for (int64_t s = 0; s < hc; ++s) {
+            h_init[(size_t) (0 * hn + s * n + 1)] = 5.0f;  /* cos=0 -> exact [3.0, 4.0], ||h'||=5.0 */
+            h_init[(size_t) (1 * hn + s * n + 1)] = 50.0f; /* 10x scaled -> exact [30.0, 40.0]! */
+            h_init[(size_t) (2 * hn + s * n + 0)] = 4.0f;  /* cos=0.8 > 0.6 -> exact identity! */
+            h_init[(size_t) (2 * hn + s * n + 1)] = 3.0f;
+        }
+        auto run_geo = [&](const RadKernelInfo* ka, std::vector<float>* out_h) {
+            *out_h = h_init;
+            const RadParam ps[] = {
+                RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+                RAD_INT("max_slots", S), RAD_INT("post_router", 1),
+                RAD_INT("inject_mode", 3), RAD_F64("target_proj", 0.0),
+                RAD_INT("layer_idx", 0), RAD_INT("n_gates", 0), RAD_STR("dtype", "f32"),
+            };
+            RadTensor ts[5] = {
+                mk(out_h->data(), RAD_F32, M, hn), mk(dir.data(), RAD_F32, E * n),
+                mk(rmap.data(), RAD_I32, (int64_t) rmap.size()), mk(sr.data(), RAD_I32, S),
+                mk(on.data(), RAD_I32, M),
+            };
+            RadArgs a{ ts, 5, ps, 12, nullptr, 0 };
+            CHECK_OK(ka->launch(&a, nullptr));
+            for (int64_t s = 0; s < hc; ++s) {
+                CHECK_NEAR((*out_h)[(size_t) (0 * hn + s * n + 0)], 3.0f, 1e-5);
+                CHECK_NEAR((*out_h)[(size_t) (0 * hn + s * n + 1)], 4.0f, 1e-5);
+                CHECK_NEAR((*out_h)[(size_t) (1 * hn + s * n + 0)], 30.0f, 1e-4);
+                CHECK_NEAR((*out_h)[(size_t) (1 * hn + s * n + 1)], 40.0f, 1e-4);
+                CHECK_EQ((*out_h)[(size_t) (2 * hn + s * n + 0)], 4.0f);
+                CHECK_EQ((*out_h)[(size_t) (2 * hn + s * n + 1)], 3.0f);
+            }
+        };
+        std::vector<float> href, havx;
+        run_geo(ka_ref, &href);
+        if (ka_avx) {
+            run_geo(ka_avx, &havx);
+            for (size_t i = 0; i < href.size(); ++i) CHECK_NEAR(href[i], havx[i], 1e-5);
+        }
+    }
+
     /* 2) OOD Whitening modes: diag_inv_std (1) and diag_mahalanobis (2) libref vs libavx parity! */
     {
         const int64_t n = 4, hc = 2, hn = hc * n, R = 2, S = 8, M = 2;

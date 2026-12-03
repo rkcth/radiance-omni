@@ -1084,4 +1084,72 @@ int bw_rad_unrelayout_i8_logits(const RadParam* p, int n_p, int operand, const R
     return RAD_OK;
 }
 
+/* ================================================================== 5. MoE per-class layout adapters */
+
+namespace {
+struct BwMoeParams {
+    RadParam p[32];
+    int      n = 0;
+    int      operand = 0;
+};
+
+int bw_moe_params(const RadParam* p, int n_p, int operand, bool mod4, BwMoeParams* v) {
+    if (n_p < 0 || n_p > 32 || (n_p > 0 && !p)) return RAD_E_INVAL;
+    const int max_op = mod4 ? 11 : 7;
+    if (operand != 2 && operand != 3 && (operand < 6 || operand > max_op))
+        return RAD_E_UNSUPPORTED;
+    v->n = n_p;
+    v->operand = (operand >= 6) ? (2 + (operand & 1)) : operand;
+    for (int i = 0; i < n_p; ++i) v->p[i] = p[i];
+    if (operand >= 6) {
+        static const char* const kN[4] = { "N", "N_1", "N_2", "N_3" };
+        static const char* const kK[4] = { "K", "K_1", "K_2", "K_3" };
+        const int q = (operand - 4) / 2;  /* 6/7 -> 1, 8/9 -> 2, 10/11 -> 3 */
+        const int64_t nq = pgeti_or(p, n_p, mod4 ? kN[q] : "N_odd", -1);
+        const int64_t kq = pgeti_or(p, n_p, mod4 ? kK[q] : "K_odd", -1);
+        for (int i = 0; i < n_p; ++i) {
+            if (!v->p[i].key) continue;
+            if (nq > 0 && std::strcmp(v->p[i].key, "N") == 0) v->p[i].ival = nq;
+            if (kq > 0 && std::strcmp(v->p[i].key, "K") == 0) v->p[i].ival = kq;
+        }
+    }
+    return RAD_OK;
+}
+}  /* namespace */
+
+#define BW_MOE_LAYOUT_PAIR(stem, target, mod4)                                                    \
+    int bw_rad_layout_##stem(const RadParam* p, int n_p, int operand, const RadEncoding* enc,     \
+                             const int* sel, const RadTensor* pl, int n, RadLayout* out) {        \
+        BwMoeParams v;                                                                            \
+        const int rc = bw_moe_params(p, n_p, operand, mod4, &v);                                  \
+        return rc != RAD_OK ? rc                                                                  \
+                            : bw_rad_layout_##target(v.p, v.n, v.operand, enc, sel, pl, n, out);  \
+    }                                                                                             \
+    int bw_rad_relayout_##stem(const RadParam* p, int n_p, int operand, const RadEncoding* enc,   \
+                               const int* sel, const RadTensor* pl, int n, void* dst,             \
+                               int64_t dst_bytes) {                                               \
+        BwMoeParams v;                                                                            \
+        const int rc = bw_moe_params(p, n_p, operand, mod4, &v);                                  \
+        return rc != RAD_OK                                                                       \
+                   ? rc                                                                           \
+                   : bw_rad_relayout_##target(v.p, v.n, v.operand, enc, sel, pl, n, dst,          \
+                                              dst_bytes);                                         \
+    }                                                                                             \
+    int bw_rad_unrelayout_##stem(const RadParam* p, int n_p, int operand, const RadEncoding* enc, \
+                                 const int* sel, const void* src, int64_t src_bytes,              \
+                                 const RadTensor* pl, int n) {                                    \
+        BwMoeParams v;                                                                            \
+        const int rc = bw_moe_params(p, n_p, operand, mod4, &v);                                  \
+        return rc != RAD_OK                                                                       \
+                   ? rc                                                                           \
+                   : bw_rad_unrelayout_##target(v.p, v.n, v.operand, enc, sel, src, src_bytes,    \
+                                                pl, n);                                           \
+    }
+
+BW_MOE_LAYOUT_PAIR(moe_iqr, iqr, false)
+BW_MOE_LAYOUT_PAIR(moe_iqr_mod4, iqr, true)
+BW_MOE_LAYOUT_PAIR(moe_i8, i8_block, false)
+BW_MOE_LAYOUT_PAIR(moe_i8_mod4, i8_block, true)
+#undef BW_MOE_LAYOUT_PAIR
+
 }  /* extern "C" */

@@ -222,6 +222,62 @@ __global__ void bw_fill_kernel(void* y, bw::TensorView yv, int64_t rows, int64_t
     bw::st_dt(yv.dtype, y, yb + c * bw::laststride(yv), val);
 }
 
+__global__ void bw_unary_act_kernel(const void* x, bw::TensorView xv,
+                                    void* y, bw::TensorView yv,
+                                    int64_t nel, int which, float cap) {
+    /* which: 0=gelu_exact, 1=silu, 2=sigmoid, 3=gelu_tanh, 4=logit_softcap */
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= nel) return;
+    const float v = bw::ld_dt(xv.dtype, x, bw::offlin(xv, i));
+    float o = v;
+    if (which == 0)      o = bw_gelu_exact(v);
+    else if (which == 1) o = bw_silu(v);
+    else if (which == 2) o = bw_sigmoid(v);
+    else if (which == 3) o = bw_gelu_tanh(v);
+    else                 o = cap * tanhf(v / cap);
+    bw::st_dt(yv.dtype, y, bw::offlin(yv, i), o);
+}
+
+__global__ void bw_scale_scalar_kernel(const void* x, bw::TensorView xv,
+                                       const void* s, bw::TensorView sv,
+                                       void* y, bw::TensorView yv, int64_t nel) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= nel) return;
+    const float sc = bw::ld_dt(sv.dtype, s, 0);
+    bw::st_dt(yv.dtype, y, bw::offlin(yv, i), bw::ld_dt(xv.dtype, x, bw::offlin(xv, i)) * sc);
+}
+
+__global__ void bw_clamp_kernel(const void* x, bw::TensorView xv,
+                                const void* lo_t, bw::TensorView lov,
+                                const void* hi_t, bw::TensorView hiv,
+                                void* y, bw::TensorView yv,
+                                int64_t rows, int64_t n) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= rows * n) return;
+    const int64_t r = idx / n;
+    const int64_t c = idx % n;
+    const float lo = bw::ld_dt(lov.dtype, lo_t, 0);
+    const float hi = bw::ld_dt(hiv.dtype, hi_t, 0);
+    float v = bw::ld_dt(xv.dtype, x, bw::rowoff(xv, r, n) + c * bw::laststride(xv));
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    bw::st_dt(yv.dtype, y, bw::rowoff(yv, r, n) + c * bw::laststride(yv), v);
+}
+
+__global__ void bw_scatter_rows_kernel(const void* v, bw::TensorView vv,
+                                       const void* idx_t, bw::TensorView iv,
+                                       void* x, bw::TensorView xv,
+                                       int64_t M, int64_t dst_rows, int64_t n) {
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid >= M * n) return;
+    const int64_t m = tid / n;
+    const int64_t c = tid % n;
+    const int64_t r = bw::ld_int(iv.dtype, idx_t, bw::offlin(iv, m));
+    if (r < 0 || r >= dst_rows) return;
+    const float val = bw::ld_dt(vv.dtype, v, bw::rowoff(vv, m, n) + c * bw::laststride(vv));
+    bw::st_dt(xv.dtype, x, bw::rowoff(xv, r, n) + c * bw::laststride(xv), val);
+}
+
 }  /* namespace */
 
 static int bw_launch_binary(const RadArgs* a, RadStream s, int is_mul) {
@@ -462,5 +518,80 @@ extern "C" int bw_rad_fill(const RadArgs* a, RadStream s) {
     const unsigned grid = static_cast<unsigned>((total + 255) / 256);
     bw_fill_kernel<<<grid, 256, 0, cs>>>(
         y->data, bw::make_view(y), rows, n, val);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+static int bw_launch_unary(const RadArgs* a, RadStream s, int which, float cap, const char* tag) {
+    const RadTensor* x = rad_arg_in(a, 0);
+    const RadTensor* y = rad_arg_in(a, 1);
+    if (!x || !y) return RAD_E_INVAL;
+    const int64_t nel = rad_tensor_numel(y);
+    if (nel <= 0 || rad_tensor_numel(x) < nel) return RAD_E_SHAPE;
+    bw::drain_stale_error(tag);
+    const unsigned grid = static_cast<unsigned>((nel + 255) / 256);
+    bw_unary_act_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+        x->data, bw::make_view(x), y->data, bw::make_view(y), nel, which, cap);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_gelu(const RadArgs* a, RadStream s)      { return bw_launch_unary(a, s, 0, 1.0f, "bw_gelu"); }
+extern "C" int bw_rad_silu(const RadArgs* a, RadStream s)      { return bw_launch_unary(a, s, 1, 1.0f, "bw_silu"); }
+extern "C" int bw_rad_sigmoid(const RadArgs* a, RadStream s)   { return bw_launch_unary(a, s, 2, 1.0f, "bw_sigmoid"); }
+extern "C" int bw_rad_gelu_tanh(const RadArgs* a, RadStream s) { return bw_launch_unary(a, s, 3, 1.0f, "bw_gelu_tanh"); }
+
+extern "C" int bw_rad_logit_softcap(const RadArgs* a, RadStream s) {
+    const float cap = static_cast<float>(rad_args_getf_or(a, "cap", 30.0));
+    if (!(cap > 0.0f) || !std::isfinite(cap)) return RAD_E_INVAL;
+    return bw_launch_unary(a, s, 4, cap, "bw_logit_softcap");
+}
+
+extern "C" int bw_rad_scale(const RadArgs* a, RadStream s) {
+    const RadTensor* x  = rad_arg_in(a, 0);
+    const RadTensor* sc = rad_arg_in(a, 1);
+    const RadTensor* y  = rad_arg_in(a, 2);
+    if (!x || !sc || !y) return RAD_E_INVAL;
+    const int64_t nel = rad_tensor_numel(y);
+    if (nel <= 0 || rad_tensor_numel(x) < nel || rad_tensor_numel(sc) < 1) return RAD_E_SHAPE;
+    bw::drain_stale_error("bw_scale");
+    const unsigned grid = static_cast<unsigned>((nel + 255) / 256);
+    bw_scale_scalar_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+        x->data, bw::make_view(x), sc->data, bw::make_view(sc), y->data, bw::make_view(y), nel);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_clamp(const RadArgs* a, RadStream s) {
+    const RadTensor* x  = rad_arg_in(a, 0);
+    const RadTensor* lo = rad_arg_in(a, 1);
+    const RadTensor* hi = rad_arg_in(a, 2);
+    const RadTensor* y  = rad_arg_in(a, 3);
+    if (!x || !lo || !hi || !y) return RAD_E_INVAL;
+    const int64_t n    = rad_args_geti_or(a, "n", rad_tensor_numel(y));
+    const int64_t rows = bw::tensor_rows_for(y, n);
+    if (n <= 0 || rows <= 0 || rad_tensor_numel(x) < rows * n ||
+        rad_tensor_numel(lo) < 1 || rad_tensor_numel(hi) < 1)
+        return RAD_E_SHAPE;
+    bw::drain_stale_error("bw_clamp");
+    const unsigned grid = static_cast<unsigned>((rows * n + 255) / 256);
+    bw_clamp_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+        x->data, bw::make_view(x), lo->data, bw::make_view(lo),
+        hi->data, bw::make_view(hi), y->data, bw::make_view(y), rows, n);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_scatter_rows(const RadArgs* a, RadStream s) {
+    const RadTensor* v   = rad_arg_in(a, 0);
+    const RadTensor* idx = rad_arg_in(a, 1);
+    const RadTensor* x   = rad_arg_in(a, 2);
+    if (!v || !idx || !x) return RAD_E_INVAL;
+    const int64_t n = rad_args_geti_or(a, "n", rad_tensor_lastdim(v));
+    if (n <= 0) return RAD_E_SHAPE;
+    const int64_t M        = bw::tensor_rows_for(v, n);
+    const int64_t dst_rows = bw::tensor_rows_for(x, n);
+    if (M <= 0 || dst_rows <= 0 || rad_tensor_numel(idx) < M) return RAD_E_SHAPE;
+    bw::drain_stale_error("bw_scatter_rows");
+    const unsigned grid = static_cast<unsigned>((M * n + 255) / 256);
+    bw_scatter_rows_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+        v->data, bw::make_view(v), idx->data, bw::make_view(idx),
+        x->data, bw::make_view(x), M, dst_rows, n);
     return bw::check_cuda(cudaGetLastError());
 }

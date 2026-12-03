@@ -1,0 +1,954 @@
+/* bw_mhc.cu -- Hyper-Connections (hc=4: hc_enter, hc_read, hc_write) and Manifold-Constrained
+ * Hyper-Connections (mhc_pre, mhc_pre_partial, mhc_pre_finish, mhc_post, mhc_contract, mhc_mix,
+ * mhc_collapse, mhc_head, stream_gate_add) for Blackwell sm_120.
+ *
+ * Parity verified against libref/ref_hc.cpp, libref/ref_mhc.cpp, and libref/ref_sparse_kv.cpp:
+ *   - All intermediate roundings match libref verbatim (N rounded to h->dtype, d rounded to
+ *     down->dtype, gate rounded to up->dtype, optional q/rq quantize stored x).
+ *   - Zero host synchronizations, uniform __syncthreads(), explicit fmaf() under --fmad=false.
+ */
+#include "bw_common.cuh"
+
+#include <cmath>
+#include <cstring>
+
+namespace {
+
+__device__ __forceinline__ float bw_mhc_sigmoid(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float bw_mhc_silu(float x) {
+    return x * bw_mhc_sigmoid(x);
+}
+
+/* ================================================================== 1. hc_enter & hc_write */
+
+__global__ void bw_hc_enter_kernel(const void* x, bw::TensorView xv,
+                                   void* h, bw::TensorView hv,
+                                   int64_t rows, int64_t n, int64_t hc) {
+    const int64_t total = rows * hc * n;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int64_t i = idx % n;
+    const int64_t t = idx / n;
+    const int64_t c = t % hc;
+    const int64_t r = t / hc;
+    const float v = bw::ld_dt(xv.dtype, x, bw::rowoff(xv, r, n) + i * bw::laststride(xv));
+    bw::st_dt(hv.dtype, h, bw::rowoff(hv, r, hc * n) + (c * n + i) * bw::laststride(hv), v);
+}
+
+__global__ void bw_hc_write_kernel(const void* y, bw::TensorView yv,
+                                   const void* inj, bw::TensorView iv,
+                                   void* h, bw::TensorView hv,
+                                   int64_t rows, int64_t n, int64_t hc) {
+    const int64_t total = rows * hc * n;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int64_t i = idx % n;
+    const int64_t t = idx / n;
+    const int64_t c = t % hc;
+    const int64_t r = t / hc;
+    const float gain = bw::ld_dt(iv.dtype, inj, bw::rowoff(iv, r, hc) + c * bw::laststride(iv));
+    const float yval = bw::ld_dt(yv.dtype, y, bw::rowoff(yv, r, n) + i * bw::laststride(yv));
+    const int64_t hoff = bw::rowoff(hv, r, hc * n) + (c * n + i) * bw::laststride(hv);
+    const float hval = bw::ld_dt(hv.dtype, h, hoff);
+    bw::st_dt(hv.dtype, h, hoff, fmaf(gain, yval, hval));
+}
+
+/* ================================================================== 2. hc_read */
+
+/* In-SMEM FWHT over a power-of-two group <= 256 (matching libref/ref_common.h fwht). */
+__device__ void bw_mhc_fwht_smem(float* buf, int g) {
+    const float inv = rsqrtf(static_cast<float>(g));
+    for (int len = 1; len < g; len <<= 1) {
+        const int step = len << 1;
+        for (int idx = threadIdx.x; idx < (g >> 1); idx += blockDim.x) {
+            const int blk = idx / len;
+            const int off = idx % len;
+            const int a = blk * step + off;
+            const int b = a + len;
+            const float va = buf[a];
+            const float vb = buf[b];
+            buf[a] = va + vb;
+            buf[b] = va - vb;
+        }
+        __syncthreads();
+    }
+    for (int idx = threadIdx.x; idx < g; idx += blockDim.x) buf[idx] *= inv;
+    __syncthreads();
+}
+
+__device__ __forceinline__ float bw_q8_quant_store(const float* src_buf, int len,
+                                                   float qmax, void* q_ptr, uint32_t q_dt,
+                                                   int64_t qb, int64_t qs, int64_t k0,
+                                                   float* s_red) {
+    float am = 0.0f;
+    for (int i = threadIdx.x; i < len; i += blockDim.x) {
+        const float v = fabsf(src_buf[i]);
+        if (v > am) am = v;
+    }
+    const float mx = bw::block_max_f32<256>(am);
+    if (threadIdx.x == 0) {
+        const float sc = (mx > 0.0f) ? (mx / qmax) : 1.0f;
+        s_red[0] = sc;
+        s_red[1] = (mx > 0.0f) ? (qmax / mx) : 0.0f;
+    }
+    __syncthreads();
+    const float sc  = s_red[0];
+    const float inv = s_red[1];
+    for (int i = threadIdx.x; i < len; i += blockDim.x) {
+        const float v = src_buf[i];
+        if (q_dt == RAD_I8) {
+            float qv = isnan(v) ? 0.0f : rintf(v * inv);
+            if (qv > 127.0f)  qv = 127.0f;
+            if (qv < -127.0f) qv = -127.0f;
+            static_cast<int8_t*>(q_ptr)[qb + (k0 + i) * qs] = static_cast<int8_t>(qv);
+        } else {
+            bw::st_dt(q_dt, q_ptr, qb + (k0 + i) * qs, v * inv);
+        }
+    }
+    __syncthreads();
+    return sc;
+}
+
+/* 1 CTA (256 threads) per row r: supports arbitrary n, hc <= 16, lowrank <= 256, optional inj,
+ * optional q/s (fp8_e4m3 or i8), and optional rotated rq/rs (group <= 256 power of 2). */
+template <int kThreads>
+__global__ void bw_hc_read_kernel(const void* h, bw::TensorView hv,
+                                  const void* w, bw::TensorView wv,
+                                  const void* down, bw::TensorView dv,
+                                  const void* up, bw::TensorView uv,
+                                  const void* injw, bw::TensorView iwv,
+                                  void* x, bw::TensorView xv,
+                                  void* inj, bw::TensorView iv,
+                                  void* q, bw::TensorView qv,
+                                  void* sc_out, bw::TensorView sv,
+                                  void* rq, bw::TensorView rqv,
+                                  void* rsc_out, bw::TensorView rsv,
+                                  int64_t rows, int64_t n, int64_t hc, int64_t lr,
+                                  float eps, float wadd, int64_t g, int64_t rg) {
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    if (r >= rows) return;
+
+    const int64_t hn = hc * n;
+    const int64_t hb = bw::rowoff(hv, r, hn), hs = bw::laststride(hv);
+    const int64_t xb = bw::rowoff(xv, r, n),  xs = bw::laststride(xv);
+    const int64_t ws = bw::laststride(wv);
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+
+    __shared__ float s_sc[16];
+    __shared__ float s_d[256];
+    __shared__ float s_buf[256];
+    __shared__ float s_qred[2];
+
+    /* 1. Per-stream RMS inverse scale s_sc[0..hc-1]. */
+    for (int64_t c = 0; c < hc; ++c) {
+        double ss = 0.0;
+        for (int64_t i = threadIdx.x; i < n; i += kThreads) {
+            const double v = static_cast<double>(bw::ld_dt(hv.dtype, h, hb + (c * n + i) * hs));
+            ss += v * v;
+        }
+        ss = bw::block_sum_f64<kThreads>(ss);
+        if (threadIdx.x == 0)
+            s_sc[c] = rsqrtf(static_cast<float>(ss / static_cast<double>(n)) + eps);
+        __syncthreads();
+    }
+
+    auto norm_at = [&](int64_t idx) -> float {
+        const int64_t c = idx / n;
+        const float hv_v = bw::ld_dt(hv.dtype, h, hb + idx * hs);
+        const float wv_v = bw::ld_dt(wv.dtype, w, idx * ws) + wadd;
+        return bw::round_dt(hv.dtype, hv_v * s_sc[c] * wv_v);
+    };
+
+    /* 2. Low-rank down projection: d[j] = round(ddt, silu(dot(N, down[j]) / hc)). */
+    const int64_t ds = bw::laststride(dv);
+    for (int64_t j = 0; j < lr; ++j) {
+        const int64_t db = bw::rowoff(dv, j, hn);
+        float acc = 0.0f;
+        for (int64_t i = threadIdx.x; i < hn; i += kThreads) {
+            acc = fmaf(norm_at(i), bw::ld_dt(dv.dtype, down, db + i * ds), acc);
+        }
+        acc = bw::block_sum_f32<kThreads>(acc);
+        if (threadIdx.x == 0) {
+            s_d[j] = bw::round_dt(dv.dtype, bw_mhc_silu(acc * inv_hc));
+        }
+        __syncthreads();
+    }
+
+    /* 3. Optional per-stream write gates: inj[r, c] = 2 * sigmoid(dot(N, injw[c]) / hc). */
+    if (injw && inj) {
+        const int64_t ib  = bw::rowoff(iv, r, hc), is = bw::laststride(iv);
+        const int64_t iws = bw::laststride(iwv);
+        for (int64_t c = 0; c < hc; ++c) {
+            const int64_t iwb = bw::rowoff(iwv, c, hn);
+            float acc = 0.0f;
+            for (int64_t i = threadIdx.x; i < hn; i += kThreads) {
+                acc = fmaf(norm_at(i), bw::ld_dt(iwv.dtype, injw, iwb + i * iws), acc);
+            }
+            acc = bw::block_sum_f32<kThreads>(acc);
+            if (threadIdx.x == 0) {
+                bw::st_dt(iv.dtype, inj, ib + c * is, 2.0f * bw_mhc_sigmoid(acc * inv_hc));
+            }
+            __syncthreads();
+        }
+    }
+
+    /* 4. Up projection + gated mix over streams -> store x[r, 0..n-1]. */
+    const int64_t us = bw::laststride(uv);
+    for (int64_t i = threadIdx.x; i < n; i += kThreads) {
+        float acc = 0.0f;
+        for (int64_t c = 0; c < hc; ++c) {
+            const int64_t row = c * n + i;
+            const int64_t ub  = bw::rowoff(uv, row, lr);
+            float gv = 0.0f;
+            for (int64_t j = 0; j < lr; ++j) {
+                gv = fmaf(s_d[j], bw::ld_dt(uv.dtype, up, ub + j * us), gv);
+            }
+            const float g_r = bw::round_dt(uv.dtype, bw_mhc_sigmoid(gv));
+            acc = fmaf(g_r, norm_at(row), acc);
+        }
+        bw::st_dt(xv.dtype, x, xb + i * xs, acc * inv_hc);
+    }
+    __syncthreads();
+
+    /* 5. Optional unrotated quantised x -> (q, s), reading stored x. */
+    if (q && sc_out && g > 0) {
+        const int64_t ngrp = (n + g - 1) / g;
+        const int64_t qb = bw::rowoff(qv, r, n), qs = bw::laststride(qv);
+        const int64_t sb = bw::rowoff(sv, r, ngrp), ss = bw::laststride(sv);
+        const float qmax = (qv.dtype == RAD_I8) ? 127.0f : 448.0f;
+        for (int64_t gi = 0; gi < ngrp; ++gi) {
+            const int64_t k0  = gi * g;
+            const int64_t len = (k0 + g < n) ? g : (n - k0);
+            if (len <= 256) {
+                for (int i = threadIdx.x; i < static_cast<int>(len); i += kThreads)
+                    s_buf[i] = bw::ld_dt(xv.dtype, x, xb + (k0 + i) * xs);
+                __syncthreads();
+                const float sc = bw_q8_quant_store(s_buf, static_cast<int>(len), qmax,
+                                                   q, qv.dtype, qb, qs, k0, s_qred);
+                if (threadIdx.x == 0) bw::st_dt(sv.dtype, sc_out, sb + gi * ss, sc);
+                __syncthreads();
+            } else {
+                float am = 0.0f;
+                for (int64_t i = threadIdx.x; i < len; i += kThreads) {
+                    const float v = fabsf(bw::ld_dt(xv.dtype, x, xb + (k0 + i) * xs));
+                    if (v > am) am = v;
+                }
+                const float mx = bw::block_max_f32<kThreads>(am);
+                const float sc = (mx > 0.0f) ? (mx / qmax) : 1.0f;
+                const float inv = (mx > 0.0f) ? (qmax / mx) : 0.0f;
+                for (int64_t i = threadIdx.x; i < len; i += kThreads) {
+                    const float v = bw::ld_dt(xv.dtype, x, xb + (k0 + i) * xs);
+                    if (qv.dtype == RAD_I8) {
+                        float qv_f = isnan(v) ? 0.0f : rintf(v * inv);
+                        qv_f = fminf(127.0f, fmaxf(-127.0f, qv_f));
+                        static_cast<int8_t*>(q)[qb + (k0 + i) * qs] = static_cast<int8_t>(qv_f);
+                    } else {
+                        bw::st_dt(qv.dtype, q, qb + (k0 + i) * qs, v * inv);
+                    }
+                }
+                if (threadIdx.x == 0) bw::st_dt(sv.dtype, sc_out, sb + gi * ss, sc);
+                __syncthreads();
+            }
+        }
+    }
+
+    /* 6. Optional Hadamard-rotated quantised x -> (rq, rs). */
+    if (rq && rsc_out && rg > 0 && rg <= 256) {
+        const int64_t rgrp = n / rg;
+        const int64_t rqb = bw::rowoff(rqv, r, n), rqs = bw::laststride(rqv);
+        const int64_t rsb = bw::rowoff(rsv, r, rgrp), rss = bw::laststride(rsv);
+        const float qmax = (rqv.dtype == RAD_I8) ? 127.0f : 448.0f;
+        for (int64_t gi = 0; gi < rgrp; ++gi) {
+            const int64_t k0 = gi * rg;
+            for (int i = threadIdx.x; i < static_cast<int>(rg); i += kThreads)
+                s_buf[i] = bw::ld_dt(xv.dtype, x, xb + (k0 + i) * xs);
+            __syncthreads();
+            bw_mhc_fwht_smem(s_buf, static_cast<int>(rg));
+            const float sc = bw_q8_quant_store(s_buf, static_cast<int>(rg), qmax,
+                                               rq, rqv.dtype, rqb, rqs, k0, s_qred);
+            if (threadIdx.x == 0) bw::st_dt(rsv.dtype, rsc_out, rsb + gi * rss, sc);
+            __syncthreads();
+        }
+    }
+}
+
+/* ================================================================== 3. mHC kernels */
+
+__device__ void bw_mhc_sinkhorn_finish(const float* coeff,
+                                       const void* scale, bw::TensorView scv,
+                                       const void* base, bw::TensorView bsv,
+                                       void* post, bw::TensorView pv,
+                                       void* comb, bw::TensorView cv,
+                                       void* pre_out, bw::TensorView prv,
+                                       float* s_pre, int64_t r, int64_t hc,
+                                       int64_t iters, float heps) {
+    if (threadIdx.x == 0) {
+        float c[64];
+        const int64_t scs = bw::laststride(scv);
+        const int64_t bss = bw::laststride(bsv);
+        const float sc0 = bw::ld_dt(scv.dtype, scale, 0);
+        const float sc1 = bw::ld_dt(scv.dtype, scale, scs);
+        const float sc2 = bw::ld_dt(scv.dtype, scale, 2 * scs);
+        const int64_t pb = bw::rowoff(pv, r, hc), ps = bw::laststride(pv);
+        for (int64_t j = 0; j < hc; ++j) {
+            const float b0 = bw::ld_dt(bsv.dtype, base, j * bss);
+            s_pre[j] = bw_mhc_sigmoid(fmaf(coeff[j], sc0, b0)) + heps;
+            const float b1 = bw::ld_dt(bsv.dtype, base, (hc + j) * bss);
+            bw::st_dt(pv.dtype, post, pb + j * ps, 2.0f * bw_mhc_sigmoid(fmaf(coeff[hc + j], sc1, b1)));
+        }
+        for (int64_t j = 0; j < hc; ++j) {
+            float mx = -INFINITY;
+            for (int64_t k = 0; k < hc; ++k) {
+                const int64_t q = 2 * hc + j * hc + k;
+                const float v = fmaf(coeff[q], sc2, bw::ld_dt(bsv.dtype, base, q * bss));
+                c[j * hc + k] = v;
+                if (v > mx) mx = v;
+            }
+            float sum = 0.0f;
+            for (int64_t k = 0; k < hc; ++k) {
+                c[j * hc + k] = expf(c[j * hc + k] - mx);
+                sum += c[j * hc + k];
+            }
+            for (int64_t k = 0; k < hc; ++k) c[j * hc + k] = c[j * hc + k] / sum + heps;
+        }
+        for (int64_t it = 0; it < iters; ++it) {
+            if (it > 0) {
+                for (int64_t j = 0; j < hc; ++j) {
+                    float sum = 0.0f;
+                    for (int64_t k = 0; k < hc; ++k) sum += c[j * hc + k];
+                    const float inv = 1.0f / (sum + heps);
+                    for (int64_t k = 0; k < hc; ++k) c[j * hc + k] *= inv;
+                }
+            }
+            for (int64_t k = 0; k < hc; ++k) {
+                float sum = 0.0f;
+                for (int64_t j = 0; j < hc; ++j) sum += c[j * hc + k];
+                const float inv = 1.0f / (sum + heps);
+                for (int64_t j = 0; j < hc; ++j) c[j * hc + k] *= inv;
+            }
+        }
+        const int64_t cb = bw::rowoff(cv, r, hc * hc), cs = bw::laststride(cv);
+        for (int64_t j = 0; j < hc * hc; ++j) bw::st_dt(cv.dtype, comb, cb + j * cs, c[j]);
+        if (pre_out) {
+            const int64_t prb = bw::rowoff(prv, r, hc), prs = bw::laststride(prv);
+            for (int64_t j = 0; j < hc; ++j) bw::st_dt(prv.dtype, pre_out, prb + j * prs, s_pre[j]);
+        }
+    }
+    __syncthreads();
+}
+
+template <int kThreads>
+__global__ void bw_mhc_pre_or_mix_kernel(const void* h, bw::TensorView hv,
+                                         const void* fn, bw::TensorView fv,
+                                         const void* scale, bw::TensorView scv,
+                                         const void* base, bw::TensorView bsv,
+                                         void* x_or_pre, bw::TensorView xpv,
+                                         void* post, bw::TensorView pv,
+                                         void* comb, bw::TensorView cv,
+                                         int64_t rows, int64_t n, int64_t hc,
+                                         int64_t iters, float eps, float heps,
+                                         int eps_outside, int is_mix) {
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    if (r >= rows) return;
+
+    const int64_t width = hc * n;
+    const int64_t mix   = hc * (hc + 2);
+    const int64_t hb = bw::rowoff(hv, r, width), hs = bw::laststride(hv);
+    const int64_t fs = bw::laststride(fv);
+
+    __shared__ float s_coeff[80];
+    __shared__ float s_pre[8];
+
+    float sq = 0.0f;
+    for (int64_t i = threadIdx.x; i < width; i += kThreads) {
+        const float v = bw::ld_dt(hv.dtype, h, hb + i * hs);
+        sq = fmaf(v, v, sq);
+    }
+    sq = bw::block_sum_f32<kThreads>(sq);
+    const float mean = sq / static_cast<float>(width);
+    const float inv  = eps_outside ? (1.0f / (sqrtf(mean) + eps)) : rsqrtf(mean + eps);
+
+    for (int64_t j = 0; j < mix; ++j) {
+        const int64_t fb = bw::rowoff(fv, j, width);
+        float dot = 0.0f;
+        for (int64_t i = threadIdx.x; i < width; i += kThreads) {
+            dot = fmaf(bw::ld_dt(hv.dtype, h, hb + i * hs),
+                       bw::ld_dt(fv.dtype, fn, fb + i * fs), dot);
+        }
+        dot = bw::block_sum_f32<kThreads>(dot);
+        if (threadIdx.x == 0) s_coeff[j] = dot * inv;
+        __syncthreads();
+    }
+
+    bw_mhc_sinkhorn_finish(s_coeff, scale, scv, base, bsv, post, pv, comb, cv,
+                           is_mix ? x_or_pre : nullptr, xpv, s_pre, r, hc, iters, heps);
+
+    if (!is_mix) {
+        const int64_t xb = bw::rowoff(xpv, r, n), xs = bw::laststride(xpv);
+        for (int64_t i = threadIdx.x; i < n; i += kThreads) {
+            float v = 0.0f;
+            for (int64_t j = 0; j < hc; ++j)
+                v = fmaf(s_pre[j], bw::ld_dt(hv.dtype, h, hb + (j * n + i) * hs), v);
+            bw::st_dt(xpv.dtype, x_or_pre, xb + i * xs, v);
+        }
+    }
+}
+
+template <int kThreads>
+__global__ void bw_mhc_pre_partial_kernel(const void* h, bw::TensorView hv,
+                                          const void* fn, bw::TensorView fv,
+                                          void* part, bw::TensorView pv,
+                                          int64_t rows, int64_t width, int64_t mix,
+                                          int64_t S, int64_t chunk, int64_t first, int64_t count) {
+    const int64_t rc = static_cast<int64_t>(blockIdx.x);
+    if (rc >= rows * count) return;
+    const int64_t r  = rc / count;
+    const int64_t c  = rc % count;
+    const int64_t lo = (first + c) * chunk;
+    const int64_t hb = bw::rowoff(hv, r, width), hs = bw::laststride(hv);
+    const int64_t pb = bw::rowoff(pv, r, count * S), ps = bw::laststride(pv);
+    const int64_t fs = bw::laststride(fv);
+
+    for (int64_t j = 0; j < S; ++j) {
+        float sum = 0.0f;
+        if (j < mix) {
+            const int64_t fb = bw::rowoff(fv, j, width);
+            for (int64_t i = lo + threadIdx.x; i < lo + chunk; i += kThreads) {
+                sum = fmaf(bw::ld_dt(hv.dtype, h, hb + i * hs),
+                           bw::ld_dt(fv.dtype, fn, fb + i * fs), sum);
+            }
+            sum = bw::block_sum_f32<kThreads>(sum);
+        } else if (j == mix) {
+            for (int64_t i = lo + threadIdx.x; i < lo + chunk; i += kThreads) {
+                const float v = bw::ld_dt(hv.dtype, h, hb + i * hs);
+                sum = fmaf(v, v, sum);
+            }
+            sum = bw::block_sum_f32<kThreads>(sum);
+        }
+        if (threadIdx.x == 0) bw::st_dt(pv.dtype, part, pb + (c * S + j) * ps, sum);
+        __syncthreads();
+    }
+}
+
+template <int kThreads>
+__global__ void bw_mhc_pre_finish_kernel(const void* part, bw::TensorView ptv,
+                                         const void* h, bw::TensorView hv,
+                                         const void* scale, bw::TensorView scv,
+                                         const void* base, bw::TensorView bsv,
+                                         void* x, bw::TensorView xv,
+                                         void* post, bw::TensorView pv,
+                                         void* comb, bw::TensorView cv,
+                                         int64_t rows, int64_t n, int64_t hc,
+                                         int64_t chunks, int64_t S,
+                                         int64_t iters, float eps, float heps, int eps_outside) {
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    if (r >= rows) return;
+
+    const int64_t width = hc * n;
+    const int64_t mix   = hc * (hc + 2);
+    __shared__ float s_coeff[80];
+    __shared__ float s_pre[8];
+
+    if (threadIdx.x == 0) {
+        const int64_t ptb = bw::rowoff(ptv, r, chunks * S), pts = bw::laststride(ptv);
+        float sq = 0.0f;
+        for (int64_t c = 0; c < chunks; ++c) sq += bw::ld_dt(ptv.dtype, part, ptb + (c * S + mix) * pts);
+        const float mean = sq / static_cast<float>(width);
+        const float inv  = eps_outside ? (1.0f / (sqrtf(mean) + eps)) : rsqrtf(mean + eps);
+        for (int64_t j = 0; j < mix; ++j) {
+            float dot = 0.0f;
+            for (int64_t c = 0; c < chunks; ++c) dot += bw::ld_dt(ptv.dtype, part, ptb + (c * S + j) * pts);
+            s_coeff[j] = dot * inv;
+        }
+    }
+    __syncthreads();
+
+    bw_mhc_sinkhorn_finish(s_coeff, scale, scv, base, bsv, post, pv, comb, cv,
+                           nullptr, bw::TensorView{}, s_pre, r, hc, iters, heps);
+
+    const int64_t hb = bw::rowoff(hv, r, width), hs = bw::laststride(hv);
+    const int64_t xb = bw::rowoff(xv, r, n), xs = bw::laststride(xv);
+    for (int64_t i = threadIdx.x; i < n; i += kThreads) {
+        float v = 0.0f;
+        for (int64_t j = 0; j < hc; ++j)
+            v = fmaf(s_pre[j], bw::ld_dt(hv.dtype, h, hb + (j * n + i) * hs), v);
+        bw::st_dt(xv.dtype, x, xb + i * xs, v);
+    }
+}
+
+__global__ void bw_mhc_post_kernel(const void* x, bw::TensorView xv,
+                                   const void* h, bw::TensorView hv,
+                                   const void* post, bw::TensorView pv,
+                                   const void* comb, bw::TensorView cv,
+                                   void* out, bw::TensorView ov,
+                                   int64_t rows, int64_t n, int64_t hc) {
+    const int64_t total = rows * hc * n;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int64_t i = idx % n;
+    const int64_t t = idx / n;
+    const int64_t k = t % hc;
+    const int64_t r = t / hc;
+    const int64_t hb = bw::rowoff(hv, r, hc * n), hs = bw::laststride(hv);
+    const int64_t cb = bw::rowoff(cv, r, hc * hc), cs = bw::laststride(cv);
+    const int64_t pb = bw::rowoff(pv, r, hc), ps = bw::laststride(pv);
+    const int64_t xb = bw::rowoff(xv, r, n), xs = bw::laststride(xv);
+    const int64_t ob = bw::rowoff(ov, r, hc * n), os = bw::laststride(ov);
+    float v = 0.0f;
+    for (int64_t j = 0; j < hc; ++j) {
+        v = fmaf(bw::ld_dt(cv.dtype, comb, cb + (j * hc + k) * cs),
+                 bw::ld_dt(hv.dtype, h, hb + (j * n + i) * hs), v);
+    }
+    v = fmaf(bw::ld_dt(pv.dtype, post, pb + k * ps), bw::ld_dt(xv.dtype, x, xb + i * xs), v);
+    bw::st_dt(ov.dtype, out, ob + (k * n + i) * os, v);
+}
+
+__global__ void bw_mhc_contract_kernel(const void* h, bw::TensorView hv,
+                                       void* x, bw::TensorView xv,
+                                       int64_t rows, int64_t n, int64_t hc) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= rows * n) return;
+    const int64_t r = idx / n;
+    const int64_t i = idx % n;
+    const int64_t hb = bw::rowoff(hv, r, hc * n), hs = bw::laststride(hv);
+    float v = 0.0f;
+    for (int64_t j = 0; j < hc; ++j) v += bw::ld_dt(hv.dtype, h, hb + (j * n + i) * hs);
+    bw::st_dt(xv.dtype, x, bw::rowoff(xv, r, n) + i * bw::laststride(xv), v / static_cast<float>(hc));
+}
+
+__global__ void bw_mhc_collapse_kernel(const void* h, bw::TensorView hv,
+                                       const void* pre, bw::TensorView prv,
+                                       void* x, bw::TensorView xv,
+                                       int64_t rows, int64_t n, int64_t hc) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= rows * n) return;
+    const int64_t r = idx / n;
+    const int64_t i = idx % n;
+    const int64_t hb = bw::rowoff(hv, r, hc * n), hs = bw::laststride(hv);
+    const int64_t prb = bw::rowoff(prv, r, hc), prs = bw::laststride(prv);
+    float v = 0.0f;
+    for (int64_t j = 0; j < hc; ++j)
+        v = fmaf(bw::ld_dt(prv.dtype, pre, prb + j * prs),
+                 bw::ld_dt(hv.dtype, h, hb + (j * n + i) * hs), v);
+    bw::st_dt(xv.dtype, x, bw::rowoff(xv, r, n) + i * bw::laststride(xv), v);
+}
+
+template <int kThreads>
+__global__ void bw_mhc_head_kernel(const void* h, bw::TensorView hv,
+                                   const void* fn, bw::TensorView fv,
+                                   const void* scale, bw::TensorView scv,
+                                   const void* base, bw::TensorView bsv,
+                                   void* x, bw::TensorView xv,
+                                   int64_t rows, int64_t n, int64_t hc,
+                                   float eps, float heps, int eps_outside) {
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    if (r >= rows) return;
+    const int64_t width = hc * n;
+    const int64_t hb = bw::rowoff(hv, r, width), hs = bw::laststride(hv);
+    const int64_t fs = bw::laststride(fv);
+    __shared__ float s_p[8];
+
+    float sq = 0.0f;
+    for (int64_t i = threadIdx.x; i < width; i += kThreads) {
+        const float v = bw::ld_dt(hv.dtype, h, hb + i * hs);
+        sq = fmaf(v, v, sq);
+    }
+    sq = bw::block_sum_f32<kThreads>(sq);
+    const float mean = sq / static_cast<float>(width);
+    const float inv  = eps_outside ? (1.0f / (sqrtf(mean) + eps)) : rsqrtf(mean + eps);
+
+    const int64_t scs = bw::laststride(scv), bss = bw::laststride(bsv);
+    for (int64_t j = 0; j < hc; ++j) {
+        const int64_t fb = bw::rowoff(fv, j, width);
+        float dot = 0.0f;
+        for (int64_t i = threadIdx.x; i < width; i += kThreads)
+            dot = fmaf(bw::ld_dt(hv.dtype, h, hb + i * hs),
+                       bw::ld_dt(fv.dtype, fn, fb + i * fs), dot);
+        dot = bw::block_sum_f32<kThreads>(dot);
+        if (threadIdx.x == 0) {
+            const float sc = bw::ld_dt(scv.dtype, scale, j * scs);
+            const float bs = bw::ld_dt(bsv.dtype, base, j * bss);
+            s_p[j] = bw_mhc_sigmoid(fmaf(dot * inv, sc, bs)) + heps;
+        }
+        __syncthreads();
+    }
+    const int64_t xb = bw::rowoff(xv, r, n), xs = bw::laststride(xv);
+    for (int64_t i = threadIdx.x; i < n; i += kThreads) {
+        float v = 0.0f;
+        for (int64_t j = 0; j < hc; ++j)
+            v = fmaf(s_p[j], bw::ld_dt(hv.dtype, h, hb + (j * n + i) * hs), v);
+        bw::st_dt(xv.dtype, x, xb + i * xs, v);
+    }
+}
+
+template <int kThreads>
+__global__ void bw_stream_gate_add_kernel(const void* h, bw::TensorView hv,
+                                          const void* k, bw::TensorView kv,
+                                          const void* v, bw::TensorView vv,
+                                          const void* w, bw::TensorView wv,
+                                          void* out, bw::TensorView ov,
+                                          int64_t rows, int64_t n, int64_t hc,
+                                          float eps, float ge) {
+    const int64_t ms = static_cast<int64_t>(blockIdx.x);
+    if (ms >= rows * hc) return;
+    const int64_t m = ms / hc;
+    const int64_t s = ms % hc;
+    const int64_t hb = bw::rowoff(hv, m, hc * n), hs = bw::laststride(hv);
+    const int64_t kb = bw::rowoff(kv, m, hc * n), ks = bw::laststride(kv);
+    const int64_t vb = bw::rowoff(vv, m, n),      vs = bw::laststride(vv);
+    const int64_t ob = bw::rowoff(ov, m, hc * n), os = bw::laststride(ov);
+    const int64_t ws = bw::laststride(wv);
+
+    float sh = 0.0f, sk = 0.0f, dot = 0.0f;
+    for (int64_t i = threadIdx.x; i < n; i += kThreads) {
+        const float hval = bw::ld_dt(hv.dtype, h, hb + (s * n + i) * hs);
+        const float kval = bw::ld_dt(kv.dtype, k, kb + (s * n + i) * ks);
+        const float wval = bw::ld_dt(wv.dtype, w, (s * n + i) * ws);
+        sh  = fmaf(hval, hval, sh);
+        sk  = fmaf(kval, kval, sk);
+        dot = fmaf(hval * wval, kval, dot);
+    }
+    sh  = bw::block_sum_f32<kThreads>(sh);
+    sk  = bw::block_sum_f32<kThreads>(sk);
+    dot = bw::block_sum_f32<kThreads>(dot);
+
+    const float fn = static_cast<float>(n);
+    const float rstd = rsqrtf(sh / fn + eps) * rsqrtf(sk / fn + eps);
+    const float ndot = dot * rstd * rsqrtf(fn);
+    const float gate = bw_mhc_sigmoid(copysignf(sqrtf(fmaxf(fabsf(ndot), ge)), ndot));
+
+    for (int64_t i = threadIdx.x; i < n; i += kThreads) {
+        const float hval = bw::ld_dt(hv.dtype, h, hb + (s * n + i) * hs);
+        const float vval = bw::ld_dt(vv.dtype, v, vb + i * vs);
+        bw::st_dt(ov.dtype, out, ob + (s * n + i) * os, fmaf(gate, vval, hval));
+    }
+}
+
+static inline int64_t mhc_part_stride(int64_t hc) { return ((hc * (hc + 2) + 1) + 3) / 4 * 4; }
+
+static inline bool mhc_is_mat(const RadTensor* t, int64_t r, int64_t c) {
+    return t && t->data && t->rank == 2 && t->shape[0] == r && t->shape[1] == c;
+}
+
+}  /* namespace */
+
+/* ================================================================== C ABI entry points */
+
+extern "C" int bw_rad_hc_enter(const RadArgs* a, RadStream s) {
+    const RadTensor* x = rad_arg_in(a, 0);
+    const RadTensor* h = rad_arg_in(a, 1);
+    if (!x || !h) return RAD_E_INVAL;
+    const int64_t n  = rad_args_geti_or(a, "n", 0);
+    const int64_t hc = rad_args_geti_or(a, "hc", 0);
+    if (n <= 0 || hc <= 1) return RAD_E_SHAPE;
+    const int64_t rows = rad_tensor_numel(x) / n;
+    if (rows <= 0 || rad_tensor_numel(h) < rows * hc * n) return RAD_E_SHAPE;
+    bw::drain_stale_error("bw_hc_enter");
+    const unsigned grid = static_cast<unsigned>((rows * hc * n + 255) / 256);
+    bw_hc_enter_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+        x->data, bw::make_view(x), h->data, bw::make_view(h), rows, n, hc);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_hc_write(const RadArgs* a, RadStream s) {
+    const RadTensor* y   = rad_arg_in(a, 0);
+    const RadTensor* inj = rad_arg_in(a, 1);
+    const RadTensor* h   = rad_arg_in(a, 2);
+    if (!y || !inj || !h) return RAD_E_INVAL;
+    const int64_t n  = rad_args_geti_or(a, "n", 0);
+    const int64_t hc = rad_args_geti_or(a, "hc", 0);
+    if (n <= 0 || hc <= 1) return RAD_E_SHAPE;
+    const int64_t rows = rad_tensor_numel(y) / n;
+    if (rows <= 0 || rad_tensor_numel(h) < rows * hc * n || rad_tensor_numel(inj) < rows * hc)
+        return RAD_E_SHAPE;
+    bw::drain_stale_error("bw_hc_write");
+    const unsigned grid = static_cast<unsigned>((rows * hc * n + 255) / 256);
+    bw_hc_write_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+        y->data, bw::make_view(y), inj->data, bw::make_view(inj),
+        h->data, bw::make_view(h), rows, n, hc);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_hc_read(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 6) return RAD_E_INVAL;
+    const RadTensor* h    = rad_arg_in(a, 0);
+    const RadTensor* w    = rad_arg_in(a, 1);
+    const RadTensor* down = rad_arg_in(a, 2);
+    const RadTensor* up   = rad_arg_in(a, 3);
+    const RadTensor* injw = rad_arg_in(a, 4);
+    const RadTensor* x    = rad_arg_in(a, 5);
+    const RadTensor* inj  = (a->n_t > 6) ? rad_arg_in(a, 6) : nullptr;
+    const RadTensor* q    = (a->n_t > 7) ? rad_arg_in(a, 7) : nullptr;
+    const RadTensor* sc   = (a->n_t > 8) ? rad_arg_in(a, 8) : nullptr;
+    const RadTensor* rq   = (a->n_t > 9) ? rad_arg_in(a, 9) : nullptr;
+    const RadTensor* rsc  = (a->n_t > 10) ? rad_arg_in(a, 10) : nullptr;
+    if (!h || !w || !down || !up || !x) return RAD_E_INVAL;
+
+    const int64_t n  = rad_args_geti_or(a, "n", 0);
+    const int64_t hc = rad_args_geti_or(a, "hc", 0);
+    const int64_t lr = rad_args_geti_or(a, "lowrank", 0);
+    const float eps  = static_cast<float>(rad_args_getf_or(a, "eps", 1e-6));
+    const float wadd = static_cast<float>(rad_args_getf_or(a, "wadd", 0.0));
+    if (n <= 0 || hc <= 1 || hc > 16 || lr <= 0 || lr > 256) return RAD_E_SHAPE;
+    const int64_t hn = hc * n;
+    const int64_t rows = rad_tensor_numel(h) / hn;
+    if (rows <= 0 || rad_tensor_numel(x) < rows * n || rad_tensor_numel(w) < hn ||
+        rad_tensor_numel(down) < lr * hn || rad_tensor_numel(up) < hn * lr)
+        return RAD_E_SHAPE;
+    if (down->dtype >= RAD_DT_PLUGIN_BASE || up->dtype >= RAD_DT_PLUGIN_BASE) return RAD_E_DTYPE;
+    if (injw && (rad_tensor_numel(injw) < hc * hn || !inj || rad_tensor_numel(inj) < rows * hc))
+        return RAD_E_SHAPE;
+
+    int64_t g = 0, rg = 0;
+    if (q) {
+        g = rad_args_geti_or(a, "group", 0);
+        if (g <= 0 || g > n) g = n;
+        const int64_t ngrp = (n + g - 1) / g;
+        if (!sc || rad_tensor_numel(q) < rows * n || rad_tensor_numel(sc) < rows * ngrp)
+            return RAD_E_SHAPE;
+    }
+    if (rq) {
+        rg = rad_args_geti_or(a, "group", 0);
+        if (rg <= 0 || rg > 256 || (rg & (rg - 1)) != 0 || (n % rg) != 0 ||
+            !rsc || rad_tensor_numel(rq) < rows * n || rad_tensor_numel(rsc) < rows * (n / rg))
+            return RAD_E_SHAPE;
+    }
+
+    bw::drain_stale_error("bw_hc_read");
+    bw_hc_read_kernel<256><<<static_cast<unsigned>(rows), 256, 0, bw::to_cuda_stream(s)>>>(
+        h->data, bw::make_view(h), w->data, bw::make_view(w),
+        down->data, bw::make_view(down), up->data, bw::make_view(up),
+        injw ? injw->data : nullptr, bw::make_view(injw),
+        x->data, bw::make_view(x),
+        inj ? inj->data : nullptr, bw::make_view(inj),
+        q ? q->data : nullptr, bw::make_view(q),
+        sc ? sc->data : nullptr, bw::make_view(sc),
+        rq ? rq->data : nullptr, bw::make_view(rq),
+        rsc ? rsc->data : nullptr, bw::make_view(rsc),
+        rows, n, hc, lr, eps, wadd, g, rg);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+static int bw_launch_mhc_pre_or_mix(const RadArgs* a, RadStream s, int is_mix) {
+    const RadTensor* h     = rad_arg_in(a, 0);
+    const RadTensor* fn    = rad_arg_in(a, 1);
+    const RadTensor* scale = rad_arg_in(a, 2);
+    const RadTensor* base  = rad_arg_in(a, 3);
+    const RadTensor* xp    = rad_arg_in(a, 4);
+    const RadTensor* post  = rad_arg_in(a, 5);
+    const RadTensor* comb  = rad_arg_in(a, 6);
+    if (!h || !fn || !scale || !base || !xp || !post || !comb) return RAD_E_INVAL;
+    const int64_t n     = rad_args_geti_or(a, "n", 0);
+    const int64_t hc    = rad_args_geti_or(a, "hc", 0);
+    const int64_t iters = rad_args_geti_or(a, "iterations", 0);
+    const float   eps   = static_cast<float>(rad_args_getf_or(a, "eps", 0.0));
+    const float   heps  = static_cast<float>(rad_args_getf_or(a, "hc_eps", 0.0));
+    const int     eps_out = is_mix ? 0 : static_cast<int>(rad_args_geti_or(a, "eps_outside", 0));
+    if (n <= 0 || hc < 2 || hc > 8 || iters < 1 || iters > 256 ||
+        !std::isfinite(eps) || !std::isfinite(heps) || eps <= 0.0f || heps < 0.0f)
+        return RAD_E_SHAPE;
+    if (h->rank != 2 || h->shape[0] < 1) return RAD_E_SHAPE;
+    const int64_t rows = h->shape[0], width = hc * n, mix = hc * (hc + 2);
+    if (!mhc_is_mat(h, rows, width) || !mhc_is_mat(fn, mix, width) || fn->dtype != RAD_F32 ||
+        scale->rank != 1 || scale->dtype != RAD_F32 || rad_tensor_numel(scale) != 3 ||
+        base->rank != 1 || base->dtype != RAD_F32 || rad_tensor_numel(base) != mix ||
+        !mhc_is_mat(post, rows, hc) || post->dtype != RAD_F32 ||
+        !mhc_is_mat(comb, rows, hc * hc) || comb->dtype != RAD_F32)
+        return RAD_E_SHAPE;
+    if (is_mix) {
+        if (!mhc_is_mat(xp, rows, hc) || xp->dtype != RAD_F32) return RAD_E_SHAPE;
+    } else {
+        if (!mhc_is_mat(xp, rows, n)) return RAD_E_SHAPE;
+    }
+    bw::drain_stale_error(is_mix ? "bw_mhc_mix" : "bw_mhc_pre");
+    bw_mhc_pre_or_mix_kernel<256><<<static_cast<unsigned>(rows), 256, 0, bw::to_cuda_stream(s)>>>(
+        h->data, bw::make_view(h), fn->data, bw::make_view(fn),
+        scale->data, bw::make_view(scale), base->data, bw::make_view(base),
+        xp->data, bw::make_view(xp), post->data, bw::make_view(post),
+        comb->data, bw::make_view(comb),
+        rows, n, hc, iters, eps, heps, eps_out, is_mix);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_mhc_pre(const RadArgs* a, RadStream s) { return bw_launch_mhc_pre_or_mix(a, s, 0); }
+extern "C" int bw_rad_mhc_mix(const RadArgs* a, RadStream s) { return bw_launch_mhc_pre_or_mix(a, s, 1); }
+
+extern "C" int bw_rad_mhc_pre_partial(const RadArgs* a, RadStream s) {
+    const RadTensor* h    = rad_arg_in(a, 0);
+    const RadTensor* fn   = rad_arg_in(a, 1);
+    const RadTensor* part = rad_arg_in(a, 2);
+    if (!h || !fn || !part) return RAD_E_INVAL;
+    const int64_t n     = rad_args_geti_or(a, "n", 0);
+    const int64_t hc    = rad_args_geti_or(a, "hc", 0);
+    const int64_t chunk = rad_args_geti_or(a, "chunk", 0);
+    const int64_t first = rad_args_geti_or(a, "first", -1);
+    const int64_t count = rad_args_geti_or(a, "chunks", 0);
+    if (n <= 0 || hc < 2 || hc > 8 || chunk <= 0 || (hc * n) % chunk != 0 ||
+        first < 0 || count < 1 || first + count > (hc * n) / chunk)
+        return RAD_E_SHAPE;
+    if (h->rank != 2 || h->shape[0] < 1) return RAD_E_SHAPE;
+    const int64_t rows = h->shape[0], width = hc * n, mix = hc * (hc + 2), S = mhc_part_stride(hc);
+    if (!mhc_is_mat(h, rows, width) || !mhc_is_mat(fn, mix, width) || fn->dtype != RAD_F32 ||
+        !mhc_is_mat(part, rows, count * S) || part->dtype != RAD_F32)
+        return RAD_E_SHAPE;
+    bw::drain_stale_error("bw_mhc_pre_partial");
+    bw_mhc_pre_partial_kernel<256><<<static_cast<unsigned>(rows * count), 256, 0, bw::to_cuda_stream(s)>>>(
+        h->data, bw::make_view(h), fn->data, bw::make_view(fn),
+        part->data, bw::make_view(part), rows, width, mix, S, chunk, first, count);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_mhc_pre_finish(const RadArgs* a, RadStream s) {
+    const RadTensor* part  = rad_arg_in(a, 0);
+    const RadTensor* h     = rad_arg_in(a, 1);
+    const RadTensor* scale = rad_arg_in(a, 2);
+    const RadTensor* base  = rad_arg_in(a, 3);
+    const RadTensor* x     = rad_arg_in(a, 4);
+    const RadTensor* post  = rad_arg_in(a, 5);
+    const RadTensor* comb  = rad_arg_in(a, 6);
+    if (!part || !h || !scale || !base || !x || !post || !comb) return RAD_E_INVAL;
+    const int64_t n     = rad_args_geti_or(a, "n", 0);
+    const int64_t hc    = rad_args_geti_or(a, "hc", 0);
+    const int64_t iters = rad_args_geti_or(a, "iterations", 0);
+    const int64_t chunk = rad_args_geti_or(a, "chunk", 0);
+    const float   eps   = static_cast<float>(rad_args_getf_or(a, "eps", 0.0));
+    const float   heps  = static_cast<float>(rad_args_getf_or(a, "hc_eps", 0.0));
+    const int     eps_out = static_cast<int>(rad_args_geti_or(a, "eps_outside", 0));
+    if (n <= 0 || hc < 2 || hc > 8 || iters < 1 || iters > 256 || chunk <= 0 || (hc * n) % chunk != 0 ||
+        !std::isfinite(eps) || !std::isfinite(heps) || eps <= 0.0f || heps < 0.0f)
+        return RAD_E_SHAPE;
+    if (h->rank != 2 || h->shape[0] < 1) return RAD_E_SHAPE;
+    const int64_t rows = h->shape[0], width = hc * n, mix = hc * (hc + 2);
+    const int64_t S = mhc_part_stride(hc), chunks = width / chunk;
+    if (!mhc_is_mat(part, rows, chunks * S) || part->dtype != RAD_F32 ||
+        !mhc_is_mat(h, rows, width) || !mhc_is_mat(x, rows, n) ||
+        scale->rank != 1 || scale->dtype != RAD_F32 || rad_tensor_numel(scale) != 3 ||
+        base->rank != 1 || base->dtype != RAD_F32 || rad_tensor_numel(base) != mix ||
+        !mhc_is_mat(post, rows, hc) || post->dtype != RAD_F32 ||
+        !mhc_is_mat(comb, rows, hc * hc) || comb->dtype != RAD_F32)
+        return RAD_E_SHAPE;
+    bw::drain_stale_error("bw_mhc_pre_finish");
+    bw_mhc_pre_finish_kernel<256><<<static_cast<unsigned>(rows), 256, 0, bw::to_cuda_stream(s)>>>(
+        part->data, bw::make_view(part), h->data, bw::make_view(h),
+        scale->data, bw::make_view(scale), base->data, bw::make_view(base),
+        x->data, bw::make_view(x), post->data, bw::make_view(post),
+        comb->data, bw::make_view(comb),
+        rows, n, hc, chunks, S, iters, eps, heps, eps_out);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_mhc_post(const RadArgs* a, RadStream s) {
+    const RadTensor* x    = rad_arg_in(a, 0);
+    const RadTensor* h    = rad_arg_in(a, 1);
+    const RadTensor* post = rad_arg_in(a, 2);
+    const RadTensor* comb = rad_arg_in(a, 3);
+    const RadTensor* out  = rad_arg_in(a, 4);
+    if (!x || !h || !post || !comb || !out) return RAD_E_INVAL;
+    const int64_t n = rad_args_geti_or(a, "n", 0), hc = rad_args_geti_or(a, "hc", 0);
+    if (n <= 0 || hc < 2 || hc > 8 || x->rank != 2 || x->shape[0] < 1) return RAD_E_SHAPE;
+    const int64_t rows = x->shape[0];
+    if (!mhc_is_mat(x, rows, n) || !mhc_is_mat(h, rows, hc * n) || !mhc_is_mat(post, rows, hc) ||
+        !mhc_is_mat(comb, rows, hc * hc) || !mhc_is_mat(out, rows, hc * n) || out->data == h->data ||
+        post->dtype != RAD_F32 || comb->dtype != RAD_F32)
+        return RAD_E_SHAPE;
+    bw::drain_stale_error("bw_mhc_post");
+    const unsigned grid = static_cast<unsigned>((rows * hc * n + 255) / 256);
+    bw_mhc_post_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+        x->data, bw::make_view(x), h->data, bw::make_view(h),
+        post->data, bw::make_view(post), comb->data, bw::make_view(comb),
+        out->data, bw::make_view(out), rows, n, hc);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_mhc_contract(const RadArgs* a, RadStream s) {
+    const RadTensor* h = rad_arg_in(a, 0);
+    const RadTensor* x = rad_arg_in(a, 1);
+    if (!h || !x) return RAD_E_INVAL;
+    const int64_t n = rad_args_geti_or(a, "n", 0), hc = rad_args_geti_or(a, "hc", 0);
+    if (n <= 0 || hc < 2 || hc > 8 || h->rank != 2 || h->shape[0] < 1) return RAD_E_SHAPE;
+    const int64_t rows = h->shape[0];
+    if (!mhc_is_mat(h, rows, hc * n) || !mhc_is_mat(x, rows, n)) return RAD_E_SHAPE;
+    bw::drain_stale_error("bw_mhc_contract");
+    const unsigned grid = static_cast<unsigned>((rows * n + 255) / 256);
+    bw_mhc_contract_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+        h->data, bw::make_view(h), x->data, bw::make_view(x), rows, n, hc);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_mhc_collapse(const RadArgs* a, RadStream s) {
+    const RadTensor* h   = rad_arg_in(a, 0);
+    const RadTensor* pre = rad_arg_in(a, 1);
+    const RadTensor* x   = rad_arg_in(a, 2);
+    if (!h || !pre || !x) return RAD_E_INVAL;
+    const int64_t n = rad_args_geti_or(a, "n", 0), hc = rad_args_geti_or(a, "hc", 0);
+    if (n <= 0 || hc < 2 || hc > 8 || h->rank != 2 || h->shape[0] < 1) return RAD_E_SHAPE;
+    const int64_t rows = h->shape[0];
+    if (!mhc_is_mat(h, rows, hc * n) || !mhc_is_mat(pre, rows, hc) || pre->dtype != RAD_F32 ||
+        !mhc_is_mat(x, rows, n))
+        return RAD_E_SHAPE;
+    bw::drain_stale_error("bw_mhc_collapse");
+    const unsigned grid = static_cast<unsigned>((rows * n + 255) / 256);
+    bw_mhc_collapse_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+        h->data, bw::make_view(h), pre->data, bw::make_view(pre),
+        x->data, bw::make_view(x), rows, n, hc);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_mhc_head(const RadArgs* a, RadStream s) {
+    const RadTensor* h     = rad_arg_in(a, 0);
+    const RadTensor* fn    = rad_arg_in(a, 1);
+    const RadTensor* scale = rad_arg_in(a, 2);
+    const RadTensor* base  = rad_arg_in(a, 3);
+    const RadTensor* x     = rad_arg_in(a, 4);
+    if (!h || !fn || !scale || !base || !x) return RAD_E_INVAL;
+    const int64_t n  = rad_args_geti_or(a, "n", 0);
+    const int64_t hc = rad_args_geti_or(a, "hc", 0);
+    const float eps  = static_cast<float>(rad_args_getf_or(a, "eps", 0.0));
+    const float heps = static_cast<float>(rad_args_getf_or(a, "hc_eps", 0.0));
+    const int eps_out = static_cast<int>(rad_args_geti_or(a, "eps_outside", 1));
+    if (n <= 0 || hc < 2 || hc > 8 || !std::isfinite(eps) || !std::isfinite(heps) ||
+        eps <= 0.0f || heps < 0.0f || h->rank != 2 || h->shape[0] < 1)
+        return RAD_E_SHAPE;
+    const int64_t rows = h->shape[0], width = hc * n;
+    if (!mhc_is_mat(h, rows, width) || !mhc_is_mat(fn, hc, width) || fn->dtype != RAD_F32 ||
+        scale->rank != 1 || scale->dtype != RAD_F32 || rad_tensor_numel(scale) != hc ||
+        base->rank != 1 || base->dtype != RAD_F32 || rad_tensor_numel(base) != hc ||
+        !mhc_is_mat(x, rows, n))
+        return RAD_E_SHAPE;
+    bw::drain_stale_error("bw_mhc_head");
+    bw_mhc_head_kernel<256><<<static_cast<unsigned>(rows), 256, 0, bw::to_cuda_stream(s)>>>(
+        h->data, bw::make_view(h), fn->data, bw::make_view(fn),
+        scale->data, bw::make_view(scale), base->data, bw::make_view(base),
+        x->data, bw::make_view(x), rows, n, hc, eps, heps, eps_out);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_stream_gate_add(const RadArgs* a, RadStream s) {
+    const RadTensor* h   = rad_arg_in(a, 0);
+    const RadTensor* k   = rad_arg_in(a, 1);
+    const RadTensor* v   = rad_arg_in(a, 2);
+    const RadTensor* w   = rad_arg_in(a, 3);
+    const RadTensor* out = rad_arg_in(a, 4);
+    if (!h || !k || !v || !w || !out) return RAD_E_INVAL;
+    const int64_t n  = rad_args_geti_or(a, "n", 0);
+    const int64_t hc = rad_args_geti_or(a, "hc", 0);
+    const float eps  = static_cast<float>(rad_args_getf_or(a, "eps", -1.0));
+    const float ge   = static_cast<float>(rad_args_getf_or(a, "gate_eps", -1.0));
+    if (n < 1 || hc < 1 || hc > 16 || !(eps >= 0.0f) || !(ge >= 0.0f) ||
+        h->rank != 2 || h->shape[0] < 1)
+        return RAD_E_SHAPE;
+    const int64_t rows = h->shape[0];
+    if (!mhc_is_mat(h, rows, hc * n) || !mhc_is_mat(k, rows, hc * n) ||
+        !mhc_is_mat(v, rows, n) || rad_tensor_numel(w) != hc * n || w->dtype != RAD_F32 ||
+        !mhc_is_mat(out, rows, hc * n))
+        return RAD_E_SHAPE;
+    bw::drain_stale_error("bw_stream_gate_add");
+    bw_stream_gate_add_kernel<256><<<static_cast<unsigned>(rows * hc), 256, 0, bw::to_cuda_stream(s)>>>(
+        h->data, bw::make_view(h), k->data, bw::make_view(k),
+        v->data, bw::make_view(v), w->data, bw::make_view(w),
+        out->data, bw::make_view(out), rows, n, hc, eps, ge);
+    return bw::check_cuda(cudaGetLastError());
+}

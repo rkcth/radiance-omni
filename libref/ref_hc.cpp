@@ -601,25 +601,57 @@ static void ref_apply_stream_steer(const RadTensor* h, int64_t hb, int64_t hs,
     if (h_sq <= 1e-24 || v_sq <= 1e-24) return;
     const double h_norm = std::sqrt(h_sq);
     const double v_norm = std::sqrt(v_sq);
-    double step = 1.0;
-    double post_sq = h_sq + 2.0 * hv + v_sq;
-    if (mode == 2 || mode == 3) {
-        const double proj = hv / v_norm;
-        const double t_star = (mode == 3) ? ((double)target_proj * h_norm) : (double)target_proj;
-        double delta = t_star - proj;
-        if (delta <= 0.0) return;  /* exact identity when <h_s, v_hat> >= t* */
-        if (delta > v_norm) delta = v_norm;
-        step = delta / v_norm;
-        post_sq = h_sq + 2.0 * delta * proj + delta * delta;
+    double coeff_h = 1.0, coeff_v = 1.0;
+    if (mode == 4) {
+        /* RAD_STEER_GEODESIC_COS: exact norm-preserving great-circle rotation in span(h, d_hat)
+         * toward target cosine c_star (with smooth geodesic interpolation when v_norm < 1). */
+        const double proj   = hv / v_norm;
+        const double c0     = std::max(-1.0, std::min(1.0, proj / h_norm));
+        const double c_star = std::max(-1.0, std::min(1.0, (double)target_proj));
+        if (c0 >= c_star) return;
+        const double perp_sq = std::max(0.0, h_sq - proj * proj);
+        const double alpha   = (v_norm < 1.0) ? v_norm : 1.0;
+        double c_new = c_star;
+        double s_new = std::sqrt(std::max(0.0, 1.0 - c_star * c_star));
+        if (alpha < 1.0) {
+            const double th0 = std::acos(c0);
+            const double th1 = std::acos(c_star);
+            const double th  = th0 - alpha * (th0 - th1);
+            c_new = std::cos(th);
+            s_new = std::sin(th);
+        }
+        if (perp_sq <= 1e-24 * h_sq) {
+            if (c_new < 1.0 - 1e-12) return;
+            coeff_h = 0.0;
+            coeff_v = h_norm / v_norm;
+        } else {
+            const double perp_norm = std::sqrt(perp_sq);
+            coeff_h = (h_norm * s_new) / perp_norm;
+            coeff_v = (h_norm * c_new - coeff_h * proj) / v_norm;
+        }
+    } else {
+        double step = 1.0;
+        double post_sq = h_sq + 2.0 * hv + v_sq;
+        if (mode == 2 || mode == 3) {
+            const double proj = hv / v_norm;
+            const double t_star = (mode == 3) ? ((double)target_proj * h_norm) : (double)target_proj;
+            double delta = t_star - proj;
+            if (delta <= 0.0) return;  /* exact identity when <h_s, v_hat> >= t* */
+            if (delta > v_norm) delta = v_norm;
+            step = delta / v_norm;
+            post_sq = h_sq + 2.0 * delta * proj + delta * delta;
+        }
+        const double renorm = h_norm / std::sqrt(post_sq > 1e-24 ? post_sq : 1e-24);
+        coeff_h = renorm;
+        coeff_v = step * renorm;
     }
-    const double renorm = h_norm / std::sqrt(post_sq > 1e-24 ? post_sq : 1e-24);
     for (int64_t j = 0; j < n; ++j) {
         const int64_t idx = hb + (c * n + j) * hs;
         const double hj = (double)ldt(h, idx);
         double vj = 0.0;
         if (d1) vj += (double)s1 * (double)d1[j];
         if (d2) vj += (double)s2 * (double)d2[j];
-        stt(h, idx, (float)((hj + step * vj) * renorm));
+        stt(h, idx, (float)(coeff_h * hj + coeff_v * vj));
     }
 }
 
@@ -710,21 +742,21 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
                     if (e1 >= 0 || e2 >= 0) {
                         const float eff_s1 = w1 * step_alpha;
                         const float eff_s2 = w2 * step_alpha;
-                        int row_mode = (inject_mode == 4) ? 3 : (int)inject_mode;
+                        int row_mode = (inject_mode == 5) ? 4 : ((inject_mode == 4) ? 3 : (int)inject_mode);
                         int mode_e = (e1 >= 0) ? e1 : e2;
                         if (inject_mode == 3) {
                             const int64_t mode_off = n_routes * 3;
                             const int m1 = (e1 >= 0 && mode_off + e1 < rm_nel) ? rm[mode_off + e1] : 0;
                             const int m2 = (e2 >= 0 && mode_off + e2 < rm_nel) ? rm[mode_off + e2] : 0;
                             row_mode = (m1 >= m2) ? m1 : m2;
-                            if ((row_mode == 2 || row_mode == 3) && m1 != row_mode && m2 == row_mode) mode_e = e2;
+                            if ((row_mode >= 2 && row_mode <= 4) && m1 != row_mode && m2 == row_mode) mode_e = e2;
                         }
                         const int64_t tp_base = n_routes * 3 + n_experts;
                         for (int64_t c = 0; c < hc; ++c) {
                             const float* d1 = (e1 >= 0) ? (dp + (int64_t)e1 * dir_e_stride + c * dir_s_stride) : nullptr;
                             const float* d2 = (e2 >= 0) ? (dp + (int64_t)e2 * dir_e_stride + c * dir_s_stride) : nullptr;
                             float tp = target_proj;
-                            if (inject_mode == 3 && (row_mode == 2 || row_mode == 3) && mode_e >= 0) {
+                            if (inject_mode == 3 && (row_mode >= 2 && row_mode <= 4) && mode_e >= 0) {
                                 const int64_t tp_idx = tp_base + (layer_idx * n_experts + mode_e) * s_cnt + (per_stream ? c : 0);
                                 if (tp_idx < rm_nel) tp = ref_i32_bits_to_f32(rm[tp_idx]);
                             }
@@ -746,7 +778,7 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
                 const int gm = (int)cfg[10];
                 for (int64_t c = 0; c < hc; ++c) {
                     float gt = cfg[11];
-                    if (inject_mode == 3 && (gm == 2 || gm == 3)) {
+                    if (inject_mode == 3 && (gm >= 2 && gm <= 4)) {
                         const int64_t tp_idx = tp_base + (layer_idx * n_experts + ge) * s_cnt + (per_stream ? c : 0);
                         if (tp_idx < rm_nel) gt = ref_i32_bits_to_f32(rm[tp_idx]);
                     }

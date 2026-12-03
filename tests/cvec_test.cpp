@@ -2269,4 +2269,49 @@ TEST(cast_ttc_route_n_parsing_validation_and_salt_invariance) {
     CHECK_EQ(load(w, D, L, "cast-trn-bad17.gguf", kBadRange17, 1).rc, (int) RAD_E_INVAL);
 }
 
+TEST(cast_geodesic_cos_parse) {
+    constexpr int64_t D = 8, L = 4, R = 2, E = 2;
+    GgufWriter w;
+    w.strs.push_back({ "general.architecture", "controlvector" });
+    w.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    w.tensors.push_back({ "router.mu", std::vector<float>((size_t) D, 0.0f), 0 });
+    w.tensors.push_back({ "router.w",  std::vector<float>((size_t) (R * D), 0.25f), R });
+    for (int l = 1; l < L; ++l)
+        w.tensors.push_back({ "direction." + std::to_string(l),
+                              std::vector<float>((size_t) (E * D), 0.1f), E });
+
+    const char* kGeoOk = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "route_names": ["r0", "r1"],
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "expert_inject_mode": ["geodesic_cos", "additive"],
+            "expert_target_cos": [[0.45, 0.55, 0.65], [0.0, 0.0, 0.0]]
+        }
+    })";
+    const char* kGeoBadCos = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "route_names": ["r0", "r1"],
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "expert_inject_mode": ["geodesic_cos", "additive"],
+            "expert_target_cos": [[1.05, 0.55, 0.65], [0.0, 0.0, 0.0]]
+        }
+    })";
+
+    const Loaded ok = load(w, D, L, "cast-geo-ok.gguf", kGeoOk, 1);
+    REQUIRE_OK(ok.rc);
+    REQUIRE_EQ(ok.cv.cast_expert_inject_mode.size(), 2u);
+    CHECK_EQ(ok.cv.cast_expert_inject_mode[0], rad::kCastInjectGeodesicCos);
+    CHECK_EQ(ok.cv.cast_expert_inject_mode[1], rad::kCastInjectAdditive);
+    CHECK_NEAR(ok.cv.cast_target_proj[(size_t) (1 * E + 0)], 0.45f, 1e-6);
+    CHECK_NEAR(ok.cv.cast_target_proj[(size_t) (2 * E + 0)], 0.55f, 1e-6);
+    CHECK_NEAR(ok.cv.cast_target_proj[(size_t) (3 * E + 0)], 0.65f, 1e-6);
+    CHECK_EQ(load(w, D, L, "cast-geo-bad.gguf", kGeoBadCos, 1).rc, (int) RAD_E_INVAL);
+}
+
 RAD_TEST_MAIN()

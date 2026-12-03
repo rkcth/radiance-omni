@@ -897,42 +897,78 @@ __device__ __forceinline__ void r4d_apply_stream_steer_bf16(
             v_sq += s_red[kWaves + wi];
             hv   += s_red[2 * kWaves + wi];
         }
-        float step = 0.0f, renorm = 1.0f;
+        float coeff_h = 1.0f, coeff_v = 0.0f;
+        int active = 0;
         if (h_sq > 1e-24f && v_sq > 1e-24f) {
             const float h_norm = sqrtf(h_sq);
             const float v_norm = sqrtf(v_sq);
-            if (mode == 2 || mode == 3) {
+            if (mode == 4) {
+                const float proj   = hv / v_norm;
+                const float c0     = fminf(1.0f, fmaxf(-1.0f, proj / h_norm));
+                const float c_star = fminf(1.0f, fmaxf(-1.0f, target_proj));
+                if (c0 < c_star) {
+                    const float perp_sq = fmaxf(0.0f, h_sq - proj * proj);
+                    const float alpha   = (v_norm < 1.0f) ? v_norm : 1.0f;
+                    float c_new = c_star;
+                    float s_new = sqrtf(fmaxf(0.0f, 1.0f - c_star * c_star));
+                    if (alpha < 1.0f) {
+                        const float th0 = acosf(c0);
+                        const float th1 = acosf(c_star);
+                        const float th  = th0 - alpha * (th0 - th1);
+                        c_new = cosf(th);
+                        s_new = sinf(th);
+                    }
+                    if (perp_sq <= 1e-12f * h_sq) {
+                        if (c_new >= 1.0f - 1e-6f) {
+                            coeff_h = 0.0f;
+                            coeff_v = h_norm / v_norm;
+                            active = 1;
+                        }
+                    } else {
+                        const float perp_norm = sqrtf(perp_sq);
+                        coeff_h = (h_norm * s_new) / perp_norm;
+                        coeff_v = (h_norm * c_new - coeff_h * proj) / v_norm;
+                        active = 1;
+                    }
+                }
+            } else if (mode == 2 || mode == 3) {
                 const float proj = hv / v_norm;
                 const float t_star = (mode == 3) ? (target_proj * h_norm) : target_proj;
                 float delta = t_star - proj;
                 if (delta > 0.0f) {
                     if (delta > v_norm) delta = v_norm;
-                    step = delta / v_norm;
+                    const float step = delta / v_norm;
                     const float post_sq = h_sq + 2.0f * delta * proj + delta * delta;
-                    renorm = h_norm * rsqrtf(fmaxf(post_sq, 1e-24f));
+                    const float renorm = h_norm * rsqrtf(fmaxf(post_sq, 1e-24f));
+                    coeff_h = renorm;
+                    coeff_v = step * renorm;
+                    active = 1;
                 }
             } else {
-                step = 1.0f;
                 const float post_sq = h_sq + 2.0f * hv + v_sq;
-                renorm = h_norm * rsqrtf(fmaxf(post_sq, 1e-24f));
+                const float renorm = h_norm * rsqrtf(fmaxf(post_sq, 1e-24f));
+                coeff_h = renorm;
+                coeff_v = renorm;
+                active = 1;
             }
         }
-        s_red[0] = step;
-        s_red[1] = renorm;
+        s_red[0] = active ? 1.0f : 0.0f;
+        s_red[1] = coeff_h;
+        s_red[2] = coeff_v;
     }
     __syncthreads();
-    const float step = s_red[0];
-    const float renorm = s_red[1];
-    if (step == 0.0f) return;
+    if (s_red[0] == 0.0f) return;
+    const float coeff_h = s_red[1];
+    const float coeff_v = s_red[2];
     if (d1 && d2) {
         for (long i = threadIdx.x; i < n; i += kThreads)
-            hp[i] = f2bf((bf2f(hp[i]) + step * (s1 * d1[i] + s2 * d2[i])) * renorm);
+            hp[i] = f2bf(coeff_h * bf2f(hp[i]) + coeff_v * (s1 * d1[i] + s2 * d2[i]));
     } else if (d1) {
         for (long i = threadIdx.x; i < n; i += kThreads)
-            hp[i] = f2bf((bf2f(hp[i]) + step * s1 * d1[i]) * renorm);
+            hp[i] = f2bf(coeff_h * bf2f(hp[i]) + coeff_v * s1 * d1[i]);
     } else if (d2) {
         for (long i = threadIdx.x; i < n; i += kThreads)
-            hp[i] = f2bf((bf2f(hp[i]) + step * s2 * d2[i]) * renorm);
+            hp[i] = f2bf(coeff_h * bf2f(hp[i]) + coeff_v * s2 * d2[i]);
     }
 }
 
@@ -994,17 +1030,17 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
                 if (e1 >= 0 || e2 >= 0) {
                     const float eff_s1 = w1 * step_alpha;
                     const float eff_s2 = w2 * step_alpha;
-                    int row_mode = (inject_mode == 4) ? 3 : inject_mode;
+                    int row_mode = (inject_mode == 5) ? 4 : ((inject_mode == 4) ? 3 : inject_mode);
                     int mode_e = (e1 >= 0) ? e1 : e2;
                     if (inject_mode == 3) {
                         const long mode_off = (long)n_routes * 3;
                         const int m1 = (e1 >= 0 && mode_off + e1 < rmap_nel) ? rmap[mode_off + e1] : 0;
                         const int m2 = (e2 >= 0 && mode_off + e2 < rmap_nel) ? rmap[mode_off + e2] : 0;
                         row_mode = (m1 >= m2) ? m1 : m2;
-                        if ((row_mode == 2 || row_mode == 3) && m1 != row_mode && m2 == row_mode) mode_e = e2;
+                        if ((row_mode >= 2 && row_mode <= 4) && m1 != row_mode && m2 == row_mode) mode_e = e2;
                     }
                     float tp = target_proj;
-                    if (inject_mode == 3 && (row_mode == 2 || row_mode == 3) && mode_e >= 0) {
+                    if (inject_mode == 3 && (row_mode >= 2 && row_mode <= 4) && mode_e >= 0) {
                         const int s_cnt = (dir_s_stride > 0) ? hc : 1;
                         const long tp_idx = (long)n_routes * 3 + n_experts +
                                             ((long)layer_idx * n_experts + mode_e) * s_cnt +
@@ -1031,7 +1067,7 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
             if (ge < 0 || ge >= n_experts) continue;
             const int gm = (int)cfg[10];
             float gt = cfg[11];
-            if (inject_mode == 3 && (gm == 2 || gm == 3)) {
+            if (inject_mode == 3 && (gm >= 2 && gm <= 4)) {
                 const long tp_idx = tp_base + ((long)layer_idx * n_experts + ge) * s_cnt +
                                     ((dir_s_stride > 0) ? s : 0L);
                 if (tp_idx < rmap_nel) gt = __int_as_float(rmap[tp_idx]);

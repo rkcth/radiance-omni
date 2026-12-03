@@ -233,7 +233,7 @@ struct PackageJson {
 static bool parse_cast_inject_mode(const Json& v, int32_t* out) {
     if (v.is_number_integer()) {
         const int m = v.get<int>();
-        if (m < 0 || m > 3) return false;
+        if (m < 0 || m > 4) return false;
         *out = (int32_t) m;
         return true;
     }
@@ -243,17 +243,18 @@ static bool parse_cast_inject_mode(const Json& v, int32_t* out) {
         if (s == "norm_preserving")         { *out = kCastInjectNormPreserving;        return true; }
         if (s == "clamped_norm_preserving") { *out = kCastInjectClampedNormPreserving; return true; }
         if (s == "clamped_norm_cos")        { *out = kCastInjectClampedNormCos;        return true; }
+        if (s == "geodesic_cos")            { *out = kCastInjectGeodesicCos;           return true; }
     }
     return false;
 }
 
 static bool parse_target_entry(const Json& v, std::vector<float>* out,
-                               const std::string& label, std::string* why) {
+                               const std::string& label, std::string* why, bool is_cos = false) {
     out->clear();
     if (v.is_number()) {
         const double dv = v.get<double>();
-        if (!std::isfinite(dv)) {
-            if (why) *why = label + " must be finite";
+        if (!std::isfinite(dv) || (is_cos && (dv <= -1.0 || dv >= 1.0))) {
+            if (why) *why = label + (is_cos ? " must be finite in (-1, 1)" : " must be finite");
             return false;
         }
         out->push_back((float) dv);
@@ -267,8 +268,9 @@ static bool parse_target_entry(const Json& v, std::vector<float>* out,
                 return false;
             }
             const double dv = item.get<double>();
-            if (!std::isfinite(dv)) {
-                if (why) *why = label + " array entries must be finite";
+            if (!std::isfinite(dv) || (is_cos && (dv <= -1.0 || dv >= 1.0))) {
+                if (why) *why = label + (is_cos ? " array entries must be finite in (-1, 1)"
+                                                : " array entries must be finite");
                 return false;
             }
             out->push_back((float) dv);
@@ -461,7 +463,7 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
             /* CAST v3+: per-stream steering geometry (inject_mode + target_proj / expert_target_proj / expert_target_cos). */
             if (const auto v = cj->find("inject_mode"); v != cj->end()) {
                 if (!parse_cast_inject_mode(*v, &out->cast_default_inject_mode)) {
-                    *why = "control vector " + path + ": cast.inject_mode must be 'additive', 'norm_preserving', 'clamped_norm_preserving', 'clamped_norm_cos', or 0..3";
+                    *why = "control vector " + path + ": cast.inject_mode must be 'additive', 'norm_preserving', 'clamped_norm_preserving', 'clamped_norm_cos', 'geodesic_cos', or 0..4";
                     return RAD_E_INVAL;
                 }
             }
@@ -537,7 +539,7 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                     if (!parse_target_entry((*etc)[ei], &out->cast_expert_targets[ei],
                                             "control vector " + path + ": cast.expert_target_cos[" +
                                                 std::to_string(ei) + "]",
-                                            &twhy)) {
+                                            &twhy, /*is_cos=*/true)) {
                         *why = twhy;
                         return RAD_E_INVAL;
                     }
@@ -857,7 +859,7 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                     if (const auto v = g.find("inject_mode"); v != g.end() && !v->is_null()) {
                         if (!parse_cast_inject_mode(*v, &spec.inject_mode)) {
                             *why = "control vector " + path + ": gate '" + spec.name +
-                                   "' inject_mode must be 'additive', 'norm_preserving', 'clamped_norm_preserving', or 'clamped_norm_cos'";
+                                   "' inject_mode must be 'additive', 'norm_preserving', 'clamped_norm_preserving', 'clamped_norm_cos', or 'geodesic_cos'";
                             return RAD_E_INVAL;
                         }
                     }
@@ -880,7 +882,7 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                         std::string twhy;
                         if (!parse_target_entry(*v, &spec.target_vals,
                                                 "control vector " + path + ": gate '" + spec.name + "' target_cos",
-                                                &twhy)) {
+                                                &twhy, /*is_cos=*/true)) {
                             *why = twhy;
                             return RAD_E_INVAL;
                         }
@@ -893,9 +895,12 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                                    "' inject_mode 'clamped_norm_preserving' requires target_proj or target_cos";
                             return RAD_E_INVAL;
                         }
-                    } else if (spec.inject_mode == kCastInjectClampedNormCos && !spec.has_target_cos) {
+                    } else if ((spec.inject_mode == kCastInjectClampedNormCos ||
+                                spec.inject_mode == kCastInjectGeodesicCos) && !spec.has_target_cos) {
                         *why = "control vector " + path + ": gate '" + spec.name +
-                               "' inject_mode 'clamped_norm_cos' requires target_cos";
+                               "' inject_mode '" +
+                               (spec.inject_mode == kCastInjectGeodesicCos ? "geodesic_cos" : "clamped_norm_cos") +
+                               "' requires target_cos";
                         return RAD_E_INVAL;
                     }
                     if (const auto v = g.find("gate_layer"); v != g.end() && !v->is_null()) {
@@ -1623,9 +1628,12 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             const bool has_cos = (size_t) e < pj.cast_expert_has_cos.size() && pj.cast_expert_has_cos[(size_t) e];
             if (expert_modes[(size_t) e] == kCastInjectClampedNormPreserving && has_cos)
                 expert_modes[(size_t) e] = kCastInjectClampedNormCos;
-            if (expert_modes[(size_t) e] == kCastInjectClampedNormCos && !has_cos)
+            if ((expert_modes[(size_t) e] == kCastInjectClampedNormCos ||
+                 expert_modes[(size_t) e] == kCastInjectGeodesicCos) && !has_cos)
                 return fail("control vector " + path + ": expert " + std::to_string(e) +
-                            " clamped_norm_cos requires expert_target_cos");
+                            (expert_modes[(size_t) e] == kCastInjectGeodesicCos
+                                 ? " geodesic_cos requires expert_target_cos"
+                                 : " clamped_norm_cos requires expert_target_cos"));
         }
         for (int g = 0; g < K_top; ++g)
             expert_modes[(size_t)(E + g)] = pj.top_token_gates[(size_t) g].inject_mode;
@@ -1841,7 +1849,8 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                 for (int g = 0; g < K_top; ++g) {
                     const auto& sp = pj.top_token_gates[(size_t) g];
                     const int sm = sp.inject_mode;
-                    if ((sm == kCastInjectClampedNormPreserving || sm == kCastInjectClampedNormCos) &&
+                    if ((sm == kCastInjectClampedNormPreserving || sm == kCastInjectClampedNormCos ||
+                         sm == kCastInjectGeodesicCos) &&
                         l >= tg_g_first[(size_t) g] && l <= tg_g_last[(size_t) g]) {
                         bool ok = true;
                         std::string twhy;
