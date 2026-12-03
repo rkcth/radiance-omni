@@ -350,6 +350,19 @@ static inline int rad_ctx_draft_head(const RadBuildCtx* ctx) {
     return ctx && ctx->max_spec > 0 && !ctx->draft_head_off;
 }
 
+/* Flag bit carried in RadBuildCtx::state_dtype for --state-cache-dtype f16sr (deterministic
+ * Philox stochastic rounding on f16 recurrent state stores). Plain --state-cache-dtype f16
+ * leaves the bit clear so older plugins comparing `state_dtype == RAD_F16` stay unaffected. */
+#define RAD_STATE_DTYPE_SR_BIT 0x80000000u
+
+static inline uint32_t rad_state_dtype_base(uint32_t state_dtype) {
+    return state_dtype & ~RAD_STATE_DTYPE_SR_BIT;
+}
+
+static inline int rad_state_dtype_sr(uint32_t state_dtype) {
+    return (state_dtype & RAD_STATE_DTYPE_SR_BIT) != 0;
+}
+
 /* ================================================================== control vectors */
 /* A direction per layer, in the shape llama.cpp's `--cvec-mode project` applies it:
  *

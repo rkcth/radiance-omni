@@ -15056,3 +15056,181 @@ TEST(wan_vae_norm_rounds_length_before_division) {
     CHECK_OK(run("l2norm_chan", a));
     CHECK_EQ(y.at(0), 2.78125f); CHECK_EQ(y.at(1), 0.46484375f);
 }
+
+TEST(rad_f32_to_f16_sr_edge_cases_and_unbiasedness) {
+    /* Exact f16 values must never be perturbed by any r16. */
+    const float exact[] = { 0.0f, -0.0f, 1.0f, -1.0f, 0.5f, 65504.0f, -65504.0f,
+                            1.0f / 16384.0f, 1.0f / 16777216.0f };
+    for (float v : exact) {
+        uint16_t ref_h = 0;
+        rad_store_f32(&ref_h, RAD_F16, 0, v);
+        for (uint32_t r : { 0u, 1u, 4096u, 8191u, 32768u, 65535u }) {
+            CHECK_EQ(rad_f32_to_f16_sr(v, (uint16_t)r), ref_h);
+        }
+    }
+    /* NaN, Inf, and saturation of finite values in [65504, 65536). */
+    CHECK_EQ(rad_f32_to_f16_sr(INFINITY, 0), (uint16_t)0x7C00u);
+    CHECK_EQ(rad_f32_to_f16_sr(-INFINITY, 65535), (uint16_t)0xFC00u);
+    CHECK((rad_f32_to_f16_sr(NAN, 12345) & 0x7FFFu) > 0x7C00u);
+    CHECK_EQ(rad_f32_to_f16_sr(65520.0f, 65535), (uint16_t)0x7BFFu);
+    CHECK_EQ(rad_f32_to_f16_sr(-65520.0f, 65535), (uint16_t)0xFBFFu);
+    CHECK_EQ(rad_f32_to_f16_sr(65536.0f, 0), (uint16_t)0x7C00u);
+
+    /* Unbiasedness across all 65536 values of r16 for normal, negative, and subnormal inputs. */
+    const float probes[] = { 1.0f + 0.0001f, -0.371234f, 0.1234567f,
+                             (1.0f / 16384.0f) - (0.5f / 16777216.0f),
+                             3.75f / 16777216.0f, -17.25f / 16777216.0f };
+    for (float x : probes) {
+        double sum = 0.0;
+        for (uint32_t r = 0; r < 65536u; ++r) {
+            uint16_t h = rad_f32_to_f16_sr(x, (uint16_t)r);
+            sum += (double)rad_load_f32(&h, RAD_F16, 0);
+        }
+        const double mean = sum / 65536.0;
+        CHECK(std::fabs(mean - (double)x) < 1e-6);
+    }
+
+    /* rad_philox_u16x8 and rad_philox_u16_at must agree bit-for-bit. */
+    uint16_t out8[8];
+    rad_philox_u16x8(0x123456789ABCDEF0ull, 0xCAFEBABEu, 5u, 17u, 3u, out8);
+    for (uint32_t e = 0; e < 8u; ++e)
+        CHECK_EQ(rad_philox_u16_at(0x123456789ABCDEF0ull, 0xCAFEBABEu, 5u, 17u, 24u + e), out8[e]);
+}
+
+/* Long-horizon f16 GDN recurrent state drift: small persistent sub-ULP updates stall under RTNE
+ * (accumulating systematic bias), whereas deterministic Philox stochastic rounding remains
+ * unbiased and tracks fp32 closely in both per_candidate and anchor state forms. */
+TEST(gdn_recurrent_f16_stochastic_rounding_eliminates_long_horizon_drift) {
+    const int64_t K = 16, V = 16, STEPS = 1500;
+    /* Unit-norm k and q, small positive v updates with gentle decay so each step perturbs S by
+     * ~0.2 * f16_ULP (~1e-4 at S ~ 0.5) -- RTNE rounds every update back down to the same f16
+     * lattice point and stalls completely, while SR integrates the sub-ULP updates without bias. */
+    std::vector<float> qv(K, 1.0f / std::sqrt((float)K));
+    std::vector<float> kv(K, 1.0f / std::sqrt((float)K));
+    std::vector<float> vv(V, 1.0f);
+    std::vector<float> zv(V, 1.0f), ones(V, 1.0f);
+
+    auto run_horizon = [&](uint32_t sdt, bool sr, bool anchor) {
+        const int64_t SLOTS = anchor ? 6 : 1;
+        T st(sdt, {SLOTS, 1, V, K});
+        /* Initialise state near 0.5 where f16 ULP = 2^-11 ~= 4.88e-4. */
+        std::vector<float> init((size_t)(SLOTS * V * K), 0.0f);
+        const int64_t init_slot = anchor ? 2 : 0;
+        for (int64_t i = 0; i < V * K; ++i) init[(size_t)(init_slot * V * K + i)] = 0.5f;
+        st.f(init);
+
+        T q(RAD_F32, {1, 1, K}), k(RAD_F32, {1, 1, K}), v(RAD_F32, {1, 1, V});
+        T av(RAD_F32, {1, 1}), bv(RAD_F32, {1, 1}), z(RAD_F32, {1, 1, V}), o(RAD_F32, {1, 1, V});
+        T alog(RAD_F32, {1}), dtb(RAD_F32, {1}), nw(RAD_F32, {V});
+        q.f(qv); k.f(kv); v.f(vv); z.f(zv); nw.f(ones);
+        /* g = -exp(-10) * softplus(0) ~= -3.1e-5; beta = sigmoid(-7.5) ~= 5.53e-4.
+         * Each step pushes S by ~1.3e-4 (< 0.5 * f16_ULP = 2.44e-4 at S = 0.5). */
+        av.f({0.0f}); bv.f({-7.5f});
+        alog.f({-10.0f}); dtb.f({0.0f});
+
+        T idx(RAD_I32, {1, SLOTS});
+        if (anchor) idx.n({0, 1, 2, 3, 4, 5});
+        else        idx.n({0});
+        T nacc(RAD_I32, {1});
+        T cu(RAD_I32, {2}); cu.n({0, 1});
+
+        for (int64_t step = 0; step < STEPS; ++step) {
+            nacc.n({ anchor ? (step == 0 ? 0 : 1) : 1 });
+            A a;
+            a.t(q).t(k).t(v).t(av).t(bv).t(alog).t(dtb).t(st).t(idx).t(nacc).t(cu)
+             .t(z).t(nw).t(o).tnull().tnull()
+             .i("q_len", 1).i("head_k", K).i("head_v", V).i("n_head_v", 1)
+             .d("scale", 1.0).d("eps", 1e-6).s("act", "silu")
+             .s("state_form", anchor ? "anchor" : "per_candidate")
+             .i("stochastic_round", sr ? 1 : 0).i("sr_seed", step + 1);
+            CHECK_EQ(run("gdn_recurrent_update", a), RAD_OK);
+        }
+        /* Flush the final accepted token into anchor slot 2 if in anchor mode. */
+        if (anchor) {
+            nacc.n({1});
+            cu.n({0, 1});
+            A a;
+            a.t(q).t(k).t(v).t(av).t(bv).t(alog).t(dtb).t(st).t(idx).t(nacc).t(cu)
+             .t(z).t(nw).t(o).tnull().tnull()
+             .i("q_len", 1).i("head_k", K).i("head_v", V).i("n_head_v", 1)
+             .d("scale", 1.0).d("eps", 1e-6).s("act", "silu")
+             .s("state_form", "anchor")
+             .i("stochastic_round", sr ? 1 : 0).i("sr_seed", STEPS + 1);
+            CHECK_EQ(run("gdn_recurrent_update", a), RAD_OK);
+        }
+        std::vector<float> out((size_t)(V * K));
+        for (int64_t i = 0; i < V * K; ++i) out[(size_t)i] = st.at(init_slot * V * K + i);
+        return out;
+    };
+
+    for (bool anchor : { false, true }) {
+        const std::vector<float> s_f32  = run_horizon(RAD_F32, false, anchor);
+        const std::vector<float> s_rtne = run_horizon(RAD_F16, false, anchor);
+        const std::vector<float> s_sr   = run_horizon(RAD_F16, true,  anchor);
+
+        double bias_rtne = 0.0, bias_sr = 0.0, rmse_rtne = 0.0, rmse_sr = 0.0;
+        for (size_t i = 0; i < s_f32.size(); ++i) {
+            const double dr = (double)s_rtne[i] - (double)s_f32[i];
+            const double ds = (double)s_sr[i]   - (double)s_f32[i];
+            bias_rtne += dr;
+            bias_sr   += ds;
+            rmse_rtne += dr * dr;
+            rmse_sr   += ds * ds;
+        }
+        bias_rtne = std::fabs(bias_rtne / (double)s_f32.size());
+        bias_sr   = std::fabs(bias_sr   / (double)s_f32.size());
+        rmse_rtne = std::sqrt(rmse_rtne / (double)s_f32.size());
+        rmse_sr   = std::sqrt(rmse_sr   / (double)s_f32.size());
+
+        /* RTNE stalls and drifts by > 0.05; stochastic rounding has > 10x lower bias and RMSE. */
+        CHECK(bias_rtne > 0.05);
+        CHECK(bias_sr < bias_rtne * 0.1);
+        CHECK(rmse_sr < rmse_rtne * 0.2);
+    }
+}
+
+/* Stochastic rounding must be deterministic and invariant to state slot index and batch row. */
+TEST(gdn_recurrent_f16_sr_is_deterministic_and_slot_invariant) {
+    const int64_t K = 16, V = 16;
+    auto run_at = [&](int64_t slot, int64_t batch_rows, int64_t target_row) {
+        const int64_t SLOTS = slot + 2;
+        T st(RAD_F16, {SLOTS, 1, V, K});
+        std::vector<float> init((size_t)(SLOTS * V * K), 0.37f);
+        st.f(init);
+        T q(RAD_F32, {batch_rows, 1, K}), k(RAD_F32, {batch_rows, 1, K}), v(RAD_F32, {batch_rows, 1, V});
+        T av(RAD_F32, {batch_rows, 1}), bv(RAD_F32, {batch_rows, 1});
+        T z(RAD_F32, {batch_rows, 1, V}), o(RAD_F32, {batch_rows, 1, V});
+        T alog(RAD_F32, {1}), dtb(RAD_F32, {1}), nw(RAD_F32, {V});
+        std::vector<float> qv((size_t)(batch_rows * K), 0.25f), kv((size_t)(batch_rows * K), 0.25f);
+        std::vector<float> vv((size_t)(batch_rows * V), 0.81f), zv((size_t)(batch_rows * V), 0.5f);
+        std::vector<float> avv((size_t)batch_rows, -0.15f), bvv((size_t)batch_rows, -2.3f);
+        q.f(qv); k.f(kv); v.f(vv); av.f(avv); bv.f(bvv); z.f(zv);
+        alog.f({-3.0f}); dtb.f({-0.5f}); nw.f(std::vector<float>(V, 1.0f));
+        T idx(RAD_I32, {batch_rows, 1});
+        std::vector<int64_t> idv((size_t)batch_rows, 0);
+        idv[(size_t)target_row] = slot;
+        idx.n(idv);
+        T nacc(RAD_I32, {batch_rows}); nacc.n(std::vector<int64_t>((size_t)batch_rows, 1));
+        T cu(RAD_I32, {batch_rows + 1});
+        std::vector<int64_t> cuv((size_t)(batch_rows + 1));
+        for (int64_t i = 0; i <= batch_rows; ++i) cuv[(size_t)i] = i;
+        cu.n(cuv);
+
+        A a;
+        a.t(q).t(k).t(v).t(av).t(bv).t(alog).t(dtb).t(st).t(idx).t(nacc).t(cu)
+         .t(z).t(nw).t(o).tnull().tnull()
+         .i("q_len", 1).i("head_k", K).i("head_v", V).i("n_head_v", 1)
+         .d("scale", 1.0).d("eps", 1e-6).s("act", "silu")
+         .s("state_form", "per_candidate")
+         .i("stochastic_round", 1).i("sr_seed", 42);
+        CHECK_EQ(run("gdn_recurrent_update", a), RAD_OK);
+        const uint16_t* p = (const uint16_t*)st.t.data + slot * V * K;
+        return std::vector<uint16_t>(p, p + V * K);
+    };
+
+    const auto a = run_at(0, 1, 0);
+    const auto b = run_at(0, 1, 0);
+    const auto c = run_at(5, 3, 2);
+    CHECK(a == b);
+    CHECK(a == c);
+}

@@ -63,6 +63,7 @@ struct GdnQ {
          * take 6, 5 and 5 (18, 15, 15 of 48 V heads), with no padding. */
         int64_t k_first = -1, v_first = -1;
         int64_t n_head_k_all = 0, n_head_v_all = 0;
+        bool    state_sr = false; /* deterministic Philox stochastic rounding on f16 state stores */
         bool    uneven() const { return k_first >= 0; }
 
         int64_t k_dim()    const { return n_head_k * head_k; }
@@ -309,11 +310,15 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k)),
                      RAD_NOWEIGHTS),
                  {w.k, w.beta, w.gdec}, {w.kkt});
-    op_scan = rw(b, RAD_OP(b, "gdn_chunk_scan",
-                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
-                                RAD_INT("head_v", cfg.head_v), RAD_F64("scale", q_scale)),
-                     RAD_NOWEIGHTS),
-                 {w.q, w.k, w.v, w.kkt, w.gdec, w.beta}, {w.o.x});
+    {
+        const RadParam sp[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
+                                RAD_INT("head_v", cfg.head_v), RAD_F64("scale", q_scale),
+                                RAD_INT("stochastic_round", 1), RAD_INT("sr_seed", l) };
+        op_scan = rw(b, rad_decl_op(b, "gdn_chunk_scan", sp,
+                                    (int)(sizeof sp / sizeof *sp) - (cfg.state_sr ? 0 : 2),
+                                    nullptr, 0),
+                     {w.q, w.k, w.v, w.kkt, w.gdec, w.beta}, {w.o.x});
+    }
     op_gnorm = rw(b, RAD_OP(b, "gdn_gated_rmsnorm",
                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("channels", cfg.head_v),
                                  RAD_F64("eps", g.eps), RAD_STR("act", cfg.act)),
@@ -329,16 +334,21 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                             RAD_WEIGHTS(w_conv)),
                         {w.in.x}, {w.q, w.k, w.v});
     /* `state_form`: anchor when speculating, else per_candidate (rad_block_gdn.h explains). */
-    op_recur = rw(b, RAD_OP(b, "gdn_recurrent_update",
-                      RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
-                                 RAD_INT("head_v", cfg.head_v),
-                                 RAD_INT("n_head_v", cfg.n_head_v),
-                                 RAD_F64("scale", q_scale),
-                                 RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
-                                 RAD_STR("state_form",
-                                         g.max_spec > 0 ? "anchor" : "per_candidate")),
-                      RAD_WEIGHTS(w_a_log, w_dt_bias, w_out_norm)),
-                  {w.q, w.k, w.v, w.ab, w.in.x}, {w.o.x});
+    {
+        const RadParam rp[] = { RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
+                                RAD_INT("head_v", cfg.head_v),
+                                RAD_INT("n_head_v", cfg.n_head_v),
+                                RAD_F64("scale", q_scale),
+                                RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
+                                RAD_STR("state_form",
+                                        g.max_spec > 0 ? "anchor" : "per_candidate"),
+                                RAD_INT("stochastic_round", 1), RAD_INT("sr_seed", l) };
+        const rad_weight rw_[] = { w_a_log, w_dt_bias, w_out_norm };
+        op_recur = rw(b, rad_decl_op(b, "gdn_recurrent_update", rp,
+                                     (int)(sizeof rp / sizeof *rp) - (cfg.state_sr ? 0 : 2),
+                                     rw_, 3),
+                      {w.q, w.k, w.v, w.ab, w.in.x}, {w.o.x});
+    }
     /* The epilogue's codes for an fp8 or int8 out-projection (int8 when ActQ::q8_fed; the codes
      * dtype picks the quantiser). A bf16 out-projection reads only `o.x` and these stay absent.
      * Rotated int8 codes (ActQ::q8_rot) only the conv fold writes (gdn_conv_recurrent_update_had);
@@ -356,18 +366,22 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
          * otherwise), where this rank's value heads pair up. */
         const bool cr_wide = w.o.q8_rot && w.o.g8 == RAD_I8_GROUP_WIDE && cfg.n_head_v % 2 == 0;
         cr_codes = w.o.cq() && (!w.o.q8_rot || w.o.g8 == RAD_SCALE_GROUP || cr_wide);
-        const RadParam cp[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
-                                RAD_INT("head_v", cfg.head_v),
-                                RAD_INT("conv_width", cfg.conv_width),
-                                RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
-                                RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
-                                RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate"),
-                                RAD_INT("group", RAD_I8_GROUP_WIDE) };
+        RadParam cp[12] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+                            RAD_INT("head_v", cfg.head_v),
+                            RAD_INT("conv_width", cfg.conv_width),
+                            RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                            RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
+                            RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate") };
+        int ncp = 9;
+        if (cr_wide && cr_codes) cp[ncp++] = RAD_INT("group", RAD_I8_GROUP_WIDE);
+        if (cfg.state_sr) {
+            cp[ncp++] = RAD_INT("stochastic_round", 1);
+            cp[ncp++] = RAD_INT("sr_seed", l);
+        }
         const rad_weight cw[] = { w_conv, w_a_log, w_dt_bias, w_out_norm };
         op_cr = rw(b, rad_decl_op(b, w.o.q8_rot && cr_codes ? "gdn_conv_recurrent_update_had"
                                                             : "gdn_conv_recurrent_update",
-                                  cp, (int)(sizeof cp / sizeof *cp) - (cr_wide && cr_codes ? 0 : 1),
-                                  cw, 4),
+                                  cp, ncp, cw, 4),
                    {w.in.x, w.ab}, {w.o.x});
         if (op_cr && cr_codes) {
             const rad_buf oq[2] = { w.o.cq(), w.o.cs() };
@@ -385,17 +399,21 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         const char* name = had ? "gdn_conv_recurrent_update_had_tree"
                                : "gdn_conv_recurrent_update_tree";
         const int64_t hi = g.max_tok < 16 ? g.max_tok : 16;
-        const RadParam tp[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
-                                RAD_INT("head_v", cfg.head_v),
-                                RAD_INT("conv_width", cfg.conv_width),
-                                RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
-                                RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
-                                RAD_STR("state_form", "anchor"),
-                                RAD_INT("group", RAD_I8_GROUP_WIDE) };
+        RadParam tp[12] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+                            RAD_INT("head_v", cfg.head_v),
+                            RAD_INT("conv_width", cfg.conv_width),
+                            RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                            RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
+                            RAD_STR("state_form", "anchor") };
+        int ntp = 9;
+        if (wide) tp[ntp++] = RAD_INT("group", RAD_I8_GROUP_WIDE);
+        if (cfg.state_sr) {
+            tp[ntp++] = RAD_INT("stochastic_round", 1);
+            tp[ntp++] = RAD_INT("sr_seed", l);
+        }
         const rad_weight tw[] = { w_conv, w_a_log, w_dt_bias, w_out_norm };
         if (rad_op_declared(b, name) && g.max_spec + 1 <= hi)
-            op_cr_tree = rw(b, rad_decl_op(b, name, tp,
-                                           (int)(sizeof tp / sizeof *tp) - (wide ? 0 : 1), tw, 4),
+            op_cr_tree = rw(b, rad_decl_op(b, name, tp, ntp, tw, 4),
                             {w.in.x, w.ab}, {w.o.x});
         if (op_cr_tree && cr_codes) {
             const rad_buf oq[2] = { w.o.cq(), w.o.cs() };

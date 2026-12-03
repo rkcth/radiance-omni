@@ -40,6 +40,7 @@
  */
 #include "avx_vec.h"
 #include "avx_common.h"
+#include "rad_philox.h"
 
 #include <algorithm>
 #include <vector>
@@ -757,6 +758,8 @@ AVX_KERNEL(gdn_chunk_scan) {
     const int64_t K = p_int(a, "head_k", 0), V = p_int(a, "head_v", 0);
     const int64_t chunk = p_int(a, "chunk", A->rank >= 3 ? A->shape[A->rank - 1] : 0);
     const float scale = p_f32(a, "scale", 1.0f);
+    const bool sr = p_int(a, "stochastic_round", 0) != 0 && ht->data && ht->dtype == RAD_F16;
+    const uint64_t sr_seed = (uint64_t)p_int(a, "sr_seed", 0);
     if (K <= 0 || V <= 0 || chunk <= 0) return RAD_E_SHAPE;
 
     const int64_t N = numel(cu) - 1;
@@ -925,7 +928,19 @@ AVX_KERNEL(gdn_chunk_scan) {
         }
 
         if (ht->data) {
-            if (htv.s3 == 1) {
+            if (sr) {
+                const uint32_t smix = slen > 0
+                    ? rad_gdn_sr_mix(ldt(g, at2(gv, bos + slen - 1, h)),
+                                     ldt(beta, at2(bv, bos + slen - 1, h)), (uint32_t)slen)
+                    : rad_gdn_sr_mix(0.0f, 0.0f, 0u);
+                uint16_t* hp = (uint16_t*)ht->data;
+                for (int64_t e = 0; e < V; ++e)
+                    for (int64_t d = 0; d < K; ++d) {
+                        const uint16_t r16 = rad_philox_u16_at(sr_seed, smix, (uint32_t)h,
+                                                               (uint32_t)e, (uint32_t)d);
+                        hp[at4(htv, sn, h, e, d)] = rad_f32_to_f16_sr(S[e * K + d], r16);
+                    }
+            } else if (htv.s3 == 1) {
                 for (int64_t e = 0; e < V; ++e)
                     row_from_f32(ht->dtype, S + e * K,
                                  (void*)byte_at(ht->data, ht->dtype, at4(htv, sn, h, e, 0)),
@@ -1016,6 +1031,8 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
     const float l2eps = p_f32(a, "l2_eps", 1e-6f);
     const float neps = p_f32(a, "eps", 1e-6f);
     const float spthr = p_f32(a, "softplus_thr", 20.0f);
+    const bool sr = p_int(a, "stochastic_round", 0) != 0 && state->dtype == RAD_F16;
+    const uint64_t sr_seed = (uint64_t)p_int(a, "sr_seed", 0);
     static const char* kActs[] = { "silu", "sigmoid" };
     const int nact = p_enum(a, "act", kActs, 2, 0);
     if (nact != 0 && nact != 1) return RAD_E_INVAL;
@@ -1157,11 +1174,26 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
             /* Replay the previous step's accepted tokens from their factors, then publish the
              * state at column 2 and stamp each factor copy with its column. */
             for (int64_t t = 0; t < na; ++t) replay(fb + t * al.fstr);
-            for (int64_t e = 0; e < V; ++e)        /* the anchor block is dense (checked) */
-                row_from_f32(state->dtype, S + e * K,
-                             (void*)byte_at(state->data, state->dtype,
-                                            col[2] * sstride + h * hstride + e * K),
-                             K);
+            if (sr) {
+                const uint32_t smix = na > 0
+                    ? rad_gdn_sr_mix(ldt(state, fb + (na - 1) * al.fstr + al.gb),
+                                     ldt(state, fb + (na - 1) * al.fstr + al.gb + 1), (uint32_t)na)
+                    : rad_gdn_sr_mix(0.0f, 0.0f, 0u);
+                uint16_t* sp = (uint16_t*)state->data;
+                for (int64_t e = 0; e < V; ++e)
+                    for (int64_t d = 0; d < K; ++d) {
+                        const uint16_t r16 = rad_philox_u16_at(sr_seed, smix, (uint32_t)h,
+                                                               (uint32_t)e, (uint32_t)d);
+                        sp[col[2] * sstride + h * hstride + e * K + d] =
+                            rad_f32_to_f16_sr(S[e * K + d], r16);
+                    }
+            } else {
+                for (int64_t e = 0; e < V; ++e)        /* the anchor block is dense (checked) */
+                    row_from_f32(state->dtype, S + e * K,
+                                 (void*)byte_at(state->data, state->dtype,
+                                                col[2] * sstride + h * hstride + e * K),
+                                 K);
+            }
             for (int c = 0; c < 3; ++c) stt(state, fbs[c] + al.mark, (float)(c + 1));
         }
 
@@ -1180,8 +1212,10 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
 
         for (int64_t t = 0; t < q_len; ++t) {
             const int64_t tok = bos + t;
-            const float gval = negexp * softplus(ldt(av, at2(a2, tok, h)) + dtb, spthr);
-            const float bt = 1.0f / (1.0f + sc_exp(-ldt(bvt, at2(b2, tok, h))));
+            const float ra_raw = ldt(av, at2(a2, tok, h));
+            const float rb_raw = ldt(bvt, at2(b2, tok, h));
+            const float gval = negexp * softplus(ra_raw + dtb, spthr);
+            const float bt = 1.0f / (1.0f + sc_exp(-rb_raw));
 
             if (qv.s2 == 1 && kv.s2 == 1) {
                 row_to_f32(q->dtype, byte_at(q->data, q->dtype, at3(qv, tok, hk, 0)), qn, K);
@@ -1311,7 +1345,17 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
             if (anchor) continue;
             const int64_t so = sidx ? ldi(sidx, at2(si, n, t < sw ? t : sw - 1)) : n;
             if (so >= 0) {
-                if (dstride == 1) {
+                if (sr) {
+                    const uint32_t smix = rad_gdn_sr_mix(ra_raw, rb_raw, (uint32_t)t + 1u);
+                    uint16_t* sp = (uint16_t*)state->data;
+                    for (int64_t e = 0; e < V; ++e)
+                        for (int64_t d = 0; d < K; ++d) {
+                            const uint16_t r16 = rad_philox_u16_at(sr_seed, smix, (uint32_t)h,
+                                                                   (uint32_t)e, (uint32_t)d);
+                            sp[so * sstride + h * hstride + e * vstride + d * dstride] =
+                                rad_f32_to_f16_sr(S[e * K + d], r16);
+                        }
+                } else if (dstride == 1) {
                     for (int64_t e = 0; e < V; ++e)
                         row_from_f32(state->dtype, S + e * K,
                                      (void*)byte_at(state->data, state->dtype,

@@ -58,6 +58,7 @@ struct GdnBF16 {
         int64_t head_v     = 0;
         int64_t conv_width = 4;
         int64_t chunk      = 64;   /* the chunked-scan interval, and the checkpoint interval */
+        bool    state_sr   = false; /* deterministic Philox stochastic rounding on f16 state stores */
 
         int64_t k_dim()    const { return n_head_k * head_k; }
         int64_t v_dim()    const { return n_head_v * head_v; }
@@ -227,11 +228,15 @@ inline int GdnBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k)),
                      RAD_NOWEIGHTS),
                  {w.k, w.beta, w.gdec}, {w.kkt});
-    op_scan = rw(b, RAD_OP(b, "gdn_chunk_scan",
-                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
-                                RAD_INT("head_v", cfg.head_v), RAD_F64("scale", q_scale)),
-                     RAD_NOWEIGHTS),
-                 {w.q, w.k, w.v, w.kkt, w.gdec, w.beta}, {w.o});
+    {
+        const RadParam sp[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
+                                RAD_INT("head_v", cfg.head_v), RAD_F64("scale", q_scale),
+                                RAD_INT("stochastic_round", 1), RAD_INT("sr_seed", l) };
+        op_scan = rw(b, rad_decl_op(b, "gdn_chunk_scan", sp,
+                                    (int)(sizeof sp / sizeof *sp) - (cfg.state_sr ? 0 : 2),
+                                    nullptr, 0),
+                     {w.q, w.k, w.v, w.kkt, w.gdec, w.beta}, {w.o});
+    }
     op_gnorm = rw(b, RAD_OP(b, "gdn_gated_rmsnorm",
                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("channels", cfg.head_v),
                                  RAD_F64("eps", g.eps), RAD_STR("act", "silu")),
@@ -255,16 +260,21 @@ inline int GdnBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
      * prefix from a scratch slot (two slots at any depth). `o` is the same, `state` differs. It
      * matches KVGroupPlan::state_copies (2 when speculating, else 1), and lets a reference decline
      * the form it lacks and the kernel refuse a pool sized for the other. */
-    op_recur = rw(b, RAD_OP(b, "gdn_recurrent_update",
-                      RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
-                                 RAD_INT("head_v", cfg.head_v),
-                                 RAD_INT("n_head_v", cfg.n_head_v),
-                                 RAD_F64("scale", q_scale),
-                                 RAD_F64("eps", g.eps), RAD_STR("act", "silu"),
-                                 RAD_STR("state_form",
-                                         g.max_spec > 0 ? "anchor" : "per_candidate")),
-                      RAD_WEIGHTS(w_a_log, w_dt_bias, w_out_norm)),
-                  {w.q, w.k, w.v, w.in, w.z}, {w.o});
+    {
+        const RadParam rp[] = { RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
+                                RAD_INT("head_v", cfg.head_v),
+                                RAD_INT("n_head_v", cfg.n_head_v),
+                                RAD_F64("scale", q_scale),
+                                RAD_F64("eps", g.eps), RAD_STR("act", "silu"),
+                                RAD_STR("state_form",
+                                        g.max_spec > 0 ? "anchor" : "per_candidate"),
+                                RAD_INT("stochastic_round", 1), RAD_INT("sr_seed", l) };
+        const rad_weight rw_[] = { w_a_log, w_dt_bias, w_out_norm };
+        op_recur = rw(b, rad_decl_op(b, "gdn_recurrent_update", rp,
+                                     (int)(sizeof rp / sizeof *rp) - (cfg.state_sr ? 0 : 2),
+                                     rw_, 3),
+                      {w.q, w.k, w.v, w.in, w.z}, {w.o});
+    }
 
     op_out = rw(b, RAD_OP(b, "gemm_nt",
                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", g.n_embd),
