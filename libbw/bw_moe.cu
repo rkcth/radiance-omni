@@ -227,7 +227,8 @@ __global__ void bw_router_topk_kernel(const void* lg, bw::TensorView lgv,
                 kept_id[r >> 5] = bi;
                 kept_sc[r >> 5] = p;
             }
-        } else if (lane == 0) {
+        } else if ((r & 31) == lane) {
+            /* Same owning lane writes and later normalizes r >= 512 -> zero cross-lane RAW race! */
             bw::st_int(idv.dtype, ids, ib + r * is, bi);
             bw::st_dt(wv.dtype, w, wb + r * ws, p);
         }
@@ -241,11 +242,14 @@ __global__ void bw_router_topk_kernel(const void* lg, bw::TensorView lgv,
         bw::st_dt(wv.dtype, w, wb + r * ws, kept_sc[r >> 5] * mult);
     }
     if (kept > 512 && norm && wsum > 0.0f) {
-        __syncwarp();
         for (int64_t r = 512 + lane; r < kept; r += 32) {
             const int64_t off = wb + r * ws;
             bw::st_dt(wv.dtype, w, off, bw::ld_dt(wv.dtype, w, off) * mult);
         }
+    }
+    for (int64_t r = kept + lane; r < top_k; r += 32) {
+        bw::st_int(idv.dtype, ids, ib + r * is, -1);
+        bw::st_dt(wv.dtype, w, wb + r * ws, 0.0f);
     }
 }
 
@@ -339,9 +343,14 @@ __global__ void bw_router_scored_topk_kernel(const void* lg, bw::TensorView lgv,
     }
 
     const float mult = norm ? (scale / (chosen_sum + 1e-20f)) : scale;
-    for (int64_t r = lane; r < kept; r += 32) {
-        bw::st_int(idv.dtype, ids, ib + r * is, kept_id[r >> 5]);
-        bw::st_dt(wv.dtype, w, wb + r * ws, kept_sc[r >> 5] * mult);
+    for (int64_t r = lane; r < top_k; r += 32) {
+        if (r < kept) {
+            bw::st_int(idv.dtype, ids, ib + r * is, kept_id[r >> 5]);
+            bw::st_dt(wv.dtype, w, wb + r * ws, kept_sc[r >> 5] * mult);
+        } else {
+            bw::st_int(idv.dtype, ids, ib + r * is, -1);
+            bw::st_dt(wv.dtype, w, wb + r * ws, 0.0f);
+        }
     }
 }
 
@@ -416,9 +425,14 @@ __global__ void bw_router_sigmoid_group_topk_kernel(const void* lg, bw::TensorVi
             ++kept;
         }
         const float mult = norm ? (scale / (sum + 1e-20f)) : scale;
-        for (int64_t r = 0; r < kept; ++r) {
-            bw::st_int(idv.dtype, ids, ib + r * is, s_idx[r]);
-            bw::st_dt(wv.dtype, w, wb + r * ws, s_chosen[r] * mult);
+        for (int64_t r = 0; r < top_k; ++r) {
+            if (r < kept) {
+                bw::st_int(idv.dtype, ids, ib + r * is, s_idx[r]);
+                bw::st_dt(wv.dtype, w, wb + r * ws, s_chosen[r] * mult);
+            } else {
+                bw::st_int(idv.dtype, ids, ib + r * is, -1);
+                bw::st_dt(wv.dtype, w, wb + r * ws, 0.0f);
+            }
         }
     }
 }
@@ -591,9 +605,9 @@ __global__ void bw_moe_scatter_large_e_kernel(
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
     for (int32_t e = 0; e < n_expert; ++e) bw::st_int(cntv.dtype, cnt, bw::offlin(cntv, e), 0);
     for (int64_t i = 0; i < T; ++i) {
-        const int32_t raw = static_cast<int32_t>(bw::ld_int(idv.dtype, ids, bw::offlin(idv, i))) - base;
-        if (raw < 0 || raw >= n_expert) continue;
-        const int32_t pl = bw_sort_place(raw, n_expert, prot);
+        const int64_t raw = bw::ld_int(idv.dtype, ids, bw::offlin(idv, i)) - static_cast<int64_t>(base);
+        if (raw < 0 || raw >= static_cast<int64_t>(n_expert)) continue;
+        const int32_t pl = bw_sort_place(static_cast<int32_t>(raw), n_expert, prot);
         const int64_t o  = bw::offlin(cntv, pl);
         bw::st_int(cntv.dtype, cnt, o, bw::ld_int(cntv.dtype, cnt, o) + 1);
     }
@@ -608,9 +622,9 @@ __global__ void bw_moe_scatter_large_e_kernel(
     for (int32_t e = 0; e < n_expert; ++e)
         bw::st_int(cntv.dtype, cnt, bw::offlin(cntv, e), bw::ld_int(offv.dtype, off, bw::offlin(offv, e)));
     for (int64_t i = 0; i < T; ++i) {
-        const int32_t raw = static_cast<int32_t>(bw::ld_int(idv.dtype, ids, bw::offlin(idv, i))) - base;
-        if (raw < 0 || raw >= n_expert) continue;
-        const int32_t pl  = bw_sort_place(raw, n_expert, prot);
+        const int64_t raw = bw::ld_int(idv.dtype, ids, bw::offlin(idv, i)) - static_cast<int64_t>(base);
+        if (raw < 0 || raw >= static_cast<int64_t>(n_expert)) continue;
+        const int32_t pl  = bw_sort_place(static_cast<int32_t>(raw), n_expert, prot);
         const int64_t o   = bw::offlin(cntv, pl);
         const int64_t cur = bw::ld_int(cntv.dtype, cnt, o);
         bw::st_int(cntv.dtype, cnt, o, cur + 1);
@@ -1453,17 +1467,20 @@ __global__ __launch_bounds__(128) void bw_moe_gemm_w4a8_kernel(
     const int64_t w_stride = (static_cast<int64_t>(gridDim.x) * blockDim.x) >> 5;
     const int64_t y_cs     = bw::laststride(yv);
     const int64_t nkb      = K / 128;
+    const int64_t off0     = bw::ld_int(offv.dtype, off, bw::offlin(offv, 0));
 
     for (int64_t widx = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
          widx < T * N; widx += w_stride) {
         const int64_t i = widx / N;
         const int64_t n = widx % N;
         const int64_t flat = bw::ld_int(sv.dtype, sorted, bw::offlin(sv, i));
-        const int64_t src  = sorted_a ? i : (flat >= 0 ? (flat / top_k) : -1);
-        if (src < 0 || (!sorted_a && src >= AR)) continue;
-
-        const int32_t e = find_expert(off, offv, n_expert, static_cast<int32_t>(i));
-        if (e < 0) continue;
+        const int64_t src  = (flat >= 0) ? (sorted_a ? i : (flat / top_k)) : -1;
+        const int32_t e    = (src >= 0 && src < AR)
+            ? find_expert(off, offv, n_expert, static_cast<int32_t>(i)) : -1;
+        if (e < 0) {
+            if (lane == 0 && i >= off0) bw::st_dt(yv.dtype, Y, i * y_rs + n * y_cs, 0.0f);
+            continue;
+        }
 
         const BwMoeCls& cl = (e & 1) ? c1 : c0;
         const int64_t ix   = e >> 1;
@@ -1530,7 +1547,7 @@ __global__ __launch_bounds__(128) void bw_moe_gemm_fp8_kernel(
         const int64_t col = widx % N_out;
 
         const int64_t flat = bw::ld_int(sv.dtype, sorted, bw::offlin(sv, i));
-        const int64_t src  = sorted_a ? i : (flat >= 0 ? (flat / top_k) : -1);
+        const int64_t src  = (flat >= 0) ? (sorted_a ? i : (flat / top_k)) : -1;
         const int32_t e    = (src >= 0 && src < AR) ? find_expert(off, offv, n_expert, static_cast<int32_t>(i)) : -1;
         if (e < 0) {
             if (lane == 0 && i >= off0) bw::st_dt(yv.dtype, Y, i * y_rs + col * y_cs, 0.0f);
@@ -1725,6 +1742,9 @@ static int bw_moe_gemm_iqr_impl(const RadArgs* a, int ncls, RadStream s) {
             if (!Wc[q]->data || !Wsc[q]->data || Wc[q]->rank < 3 || Wsc[q]->rank < 3 ||
                 Wc[q]->shape[0] < cnt || Wsc[q]->shape[0] < cnt)
                 return RAD_E_SHAPE;
+            if (Wc[q]->stride[0] != 0 &&
+                (!bw::is_aligned16(Wc[q]->data) || ((weight_bytes(fm, Nc[q], Kc[q]) & 15) != 0)))
+                return RAD_E_ALIGN;
         }
         cls[q].w    = Wc[q]->data;
         cls[q].s    = Wsc[q]->data;
@@ -1909,7 +1929,11 @@ static int bw_moe_gemm_fp8_impl(const RadArgs* a, int ncls, RadStream s) {
         Kc[q] = rad_args_geti_or(a, ncls == 4 ? kK4[q] : "K_odd", Kc[0]);
     }
 
-    const uint32_t ws_dt = Wsc[0] ? Wsc[0]->dtype : static_cast<uint32_t>(RAD_F32);
+    uint32_t ws_dt = static_cast<uint32_t>(RAD_F32);
+    for (int q = 0; q < ncls; ++q) {
+        const int64_t cnt = (n_expert + ncls - 1 - q) / ncls;
+        if (cnt > 0 && Wsc[q]) { ws_dt = Wsc[q]->dtype; break; }
+    }
     if (ws_dt != RAD_F32 && ws_dt != RAD_BF16 && ws_dt != RAD_F16 && ws_dt != RAD_F8E4M3)
         return RAD_E_DTYPE;
     const int64_t ws_bits = (ws_dt == RAD_F32) ? 32 : ((ws_dt == RAD_F8E4M3) ? 8 : 16);
@@ -2223,7 +2247,7 @@ extern "C" int bw_rad_moe_gemm_w4a8(const RadArgs* a, RadStream s) {
     const int64_t N_odd    = rad_args_geti_or(a, "N_odd", N);
     const int64_t K_odd    = rad_args_geti_or(a, "K_odd", K);
     if (n_expert <= 0 || top_k <= 0 || N <= 0 || K <= 0 || (K % 128) != 0 ||
-        grp != 128 || parts != 1 || N_odd != N || K_odd != K)
+        grp != 128 || parts <= 0 || (N % parts) != 0 || N_odd != N || K_odd != K)
         return RAD_E_SHAPE;
 
     const int64_t n_even = (n_expert + 1) / 2, n_odd = n_expert / 2;

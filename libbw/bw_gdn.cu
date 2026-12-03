@@ -87,10 +87,8 @@ __device__ __forceinline__ float bw_gdn_silu(float x) {
     return x * bw_gdn_sigmoid(x);
 }
 __device__ __forceinline__ float bw_gdn_softplus(float x, float thr) {
-    const float cap = fminf(thr, 80.0f);
-    if (x > cap)  return x;
-    if (x < -cap) return 0.0f;
-    return log1pf(expf(x));
+    if (x > thr) return x;
+    return (x > 0.0f) ? (x + log1pf(expf(-x))) : log1pf(expf(x));
 }
 
 __device__ __forceinline__ int64_t bw_tree_parent(const void* par, const bw::TensorView& pv,
@@ -435,9 +433,14 @@ __global__ void bw_gdn_chunk_scan_fast_kernel(
 
     constexpr int kArr = (K_FIXED > 0) ? K_FIXED : 128;
     float sr[kArr];
-#pragma unroll 4
-    for (int d = 0; d < ((K_FIXED > 0) ? K_FIXED : static_cast<int>(K)); ++d)
-        sr[d] = (e_ok && h0) ? bw::ld_dt(h0v.dtype, h0, at4(h0v, sn, h, e, d)) : 0.0f;
+    if constexpr (K_FIXED > 0) {
+#pragma unroll
+        for (int d = 0; d < K_FIXED; ++d)
+            sr[d] = (e_ok && h0) ? bw::ld_dt(h0v.dtype, h0, at4(h0v, sn, h, e, d)) : 0.0f;
+    } else {
+        for (int d = 0; d < static_cast<int>(K); ++d)
+            sr[d] = (e_ok && h0) ? bw::ld_dt(h0v.dtype, h0, at4(h0v, sn, h, e, d)) : 0.0f;
+    }
 
     __shared__ float s_vp[64][65];
     __shared__ float s_vec[128];
@@ -690,7 +693,7 @@ __global__ void bw_gdn_recurrent_update_fast_kernel(
     __shared__ float s_o[128];
     /* Low-rank tree storage in SMEM (16.5 KB total, zero global scratch!). */
     __shared__ float   s_kn_tree[kMaxTree][128];
-    __shared__ float   s_G_tree[kMaxTree];
+    __shared__ float   s_g_tree[kMaxTree];
     __shared__ int32_t s_par_tree[kMaxTree];
 
     auto replay_tok = [&](int64_t f) {
@@ -843,46 +846,64 @@ __global__ void bw_gdn_recurrent_update_fast_kernel(
             }
             if (tid == 0) {
                 s_par_tree[t] = p;
-                s_G_tree[t]   = (p >= 0 ? s_G_tree[p] : 0.0f) + gt_use;
+                s_g_tree[t]   = gt_use;
             }
             __syncthreads();
 
-            const float Gt = s_G_tree[t];
-            const float dec_root = expf(Gt);
-
-            /* (1) Compute (e^{g_t} S_p k_t)_e = e^{G_t} (S_0 k_t)_e + sum_{a in path(p)} e^{G_t - G_a} u_{a,e} (k_a . k_t). */
-            float sk_e = 0.0f;
+            /* (1) Compute (e^{g_t} S_p k_t)_e = e^{G_t} (S_0 k_t)_e + sum_{a in path(p)} exp(sum_{u in (a..t]} g_u) u_{a,e} (k_a . k_t).
+             * Accumulating per-node g_acc upward avoids (-inf)-(-inf) NaN and large-g subtraction absorption! */
+            float sk0 = 0.0f;
             if (e_ok) {
-                float sk0 = 0.0f;
-                for (int64_t d = 0; d < K; ++d) sk0 = fmaf(sr[d], s_kn_tree[t][d], sk0);
-                sk_e = dec_root * sk0;
+                if constexpr (K_FIXED > 0) {
+#pragma unroll
+                    for (int d = 0; d < K_FIXED; ++d) sk0 = fmaf(sr[d], s_kn_tree[t][d], sk0);
+                } else {
+                    for (int64_t d = 0; d < K; ++d) sk0 = fmaf(sr[d], s_kn_tree[t][d], sk0);
+                }
             }
+            float sk_e = 0.0f;
+            float g_acc = gt_use;
             for (int32_t a = p; a >= 0; a = s_par_tree[a]) {
                 const float prod = (tid < K) ? (s_kn_tree[a][tid] * s_kn_tree[t][tid]) : 0.0f;
                 const float dot_ak = bw::block_sum_f32<128>(prod);
-                if (e_ok) sk_e = fmaf(expf(Gt - s_G_tree[a]) * dot_ak, u_tree[a], sk_e);
+                if (e_ok) sk_e = fmaf(expf(g_acc) * dot_ak, u_tree[a], sk_e);
+                g_acc += s_g_tree[a];
             }
-            if (e_ok) u_tree[t] = bt_use * (ve_use - sk_e);
+            const float dec_root = expf(g_acc);
+            if (e_ok) {
+                sk_e = fmaf(dec_root, sk0, sk_e);
+                u_tree[t] = bt_use * (ve_use - sk_e);
+            }
 
             /* (2) Compute output o_{t,e} = (S_t q_t)_e. */
             if (e_ok) {
                 float sq0 = 0.0f;
-                for (int64_t d = 0; d < K; ++d) sq0 = fmaf(sr[d], s_qn[d], sq0);
+                if constexpr (K_FIXED > 0) {
+#pragma unroll
+                    for (int d = 0; d < K_FIXED; ++d) sq0 = fmaf(sr[d], s_qn[d], sq0);
+                } else {
+                    for (int64_t d = 0; d < K; ++d) sq0 = fmaf(sr[d], s_qn[d], sq0);
+                }
                 oe = dec_root * sq0;
             }
+            float g_acc_q = 0.0f;
             for (int32_t a = static_cast<int32_t>(t); a >= 0; a = s_par_tree[a]) {
                 const float prod = (tid < K) ? (s_kn_tree[a][tid] * s_qn[tid]) : 0.0f;
                 const float dot_aq = bw::block_sum_f32<128>(prod);
-                if (e_ok) oe = fmaf(expf(Gt - s_G_tree[a]) * dot_aq, u_tree[a], oe);
+                if (e_ok) oe = fmaf(expf(g_acc_q) * dot_aq, u_tree[a], oe);
+                g_acc_q += s_g_tree[a];
             }
 
-            /* (3) If per_candidate mode on tree, materialize S_t[e, d] with hoisted expf(Gt - G_a). */
+            /* (3) If per_candidate mode on tree, materialize S_t[e, d] with hoisted expf(g_acc). */
             if (!anchor) {
                 const int64_t so = sidx ? bw::ld_int(si.dtype, sidx, at2(si, n, (t < sw) ? t : (sw - 1))) : n;
                 if (so >= 0 && e_ok) {
                     float coef[kMaxTree];
-                    for (int32_t a = static_cast<int32_t>(t); a >= 0; a = s_par_tree[a])
-                        coef[a] = expf(Gt - s_G_tree[a]) * u_tree[a];
+                    float g_acc_m = 0.0f;
+                    for (int32_t a = static_cast<int32_t>(t); a >= 0; a = s_par_tree[a]) {
+                        coef[a] = expf(g_acc_m) * u_tree[a];
+                        g_acc_m += s_g_tree[a];
+                    }
                     if constexpr (K_FIXED > 0) {
 #pragma unroll
                         for (int d = 0; d < K_FIXED; ++d) {
@@ -965,8 +986,9 @@ __global__ void bw_gdn_recurrent_update_fast_kernel(
         if (oq && osc) {
             const float qmax = (oqv.dtype == RAD_I8) ? 127.0f : 448.0f;
             const float am   = bw::block_max_f32<128>(e_ok ? fabsf(s_o[tid]) : 0.0f);
-            const float qsc  = (am > 0.0f) ? (am * (1.0f / qmax)) : 1.0f;
-            const float qinv = (qsc > 0.0f && isfinite(qsc)) ? (1.0f / qsc) : 0.0f;
+            const float qsc = (am > 0.0f) ? (am * (1.0f / qmax)) : 1.0f;
+            float qinv = (qsc > 0.0f) ? (1.0f / qsc) : 0.0f;
+            if (!isfinite(qinv)) qinv = 0.0f;
             if (e_ok) {
                 const int64_t qb = bw::rowoff(oqv, tok, Hv * V), qs = bw::laststride(oqv);
                 float c = s_o[tid] * qinv;
@@ -1181,8 +1203,8 @@ static int bw_gdn_conv_update_impl(const RadArgs* a, const RadTensor* par, RadSt
     const int64_t xrow = (x->rank >= 2) ? x->stride[x->rank - 2] : conv_dim;
     const int64_t xcol = (x->rank > 0) ? x->stride[x->rank - 1] : 1;
     const int64_t state_len = (cs->rank >= 3) ? cs->shape[cs->rank - 1] : ((width > 1) ? (width - 1) : 1);
-    const int64_t q_len_p = rad_args_geti_or(a, "q_len", 1);
-    if (width > 1 && state_len < (width - 2) + q_len_p) return RAD_E_SHAPE;
+    /* Do NOT compare ranged-band ceiling q_len_p against state_len; runtime cu[n+1]-cu[n] is checked on device! */
+    if (width > 1 && state_len < width - 1) return RAD_E_SHAPE;
     const int64_t sidx_s0 = (sidx && sidx->rank >= 1) ? sidx->stride[0] : 1;
 
     bw::drain_stale_error("bw_gdn_conv_update");
@@ -1314,8 +1336,6 @@ static int bw_gdn_recurrent_impl(const RadArgs* a, const RadTensor* par, RadStre
     const int nact    = (std::strcmp(acts, "sigmoid") == 0) ? 1 : (std::strcmp(acts, "silu") == 0 ? 0 : -1);
     if (nact < 0) return RAD_E_INVAL;
     if (K <= 0 || V <= 0 || K > 128 || V > 128) return RAD_E_SHAPE;
-    const int64_t q_len_p = rad_args_geti_or(a, "q_len", 1);
-    if (par && q_len_p > kMaxTree) return RAD_E_UNSUPPORTED;
 
     int64_t Hv = rad_args_geti_or(a, "n_head_v", 0);
     if (Hv <= 0) Hv = (v->rank >= 3) ? v->shape[v->rank - 2] : 0;
@@ -1332,7 +1352,8 @@ static int bw_gdn_recurrent_impl(const RadArgs* a, const RadTensor* par, RadStre
     const BwV4 stv = mk_v4(state, Hv, V, K);
     if (anchor) {
         BwAnchorLayout al(K, V);
-        if (!sidx || sw < 6 || al.tmax < 1 || q_len_p > al.tmax) return RAD_E_SHAPE;
+        /* Do NOT compare ranged-band ceiling q_len_p against al.tmax; runtime cu[n+1]-cu[n] is checked on device! */
+        if (!sidx || sw < 6 || al.tmax < 1) return RAD_E_SHAPE;
         if (stv.s3 != 1 || stv.s2 != K) return RAD_E_STRIDE;
     }
 
@@ -1418,8 +1439,6 @@ static int bw_gdn_conv_rec_impl(const RadArgs* a, const RadTensor* par, RadStrea
     if (nact < 0) return RAD_E_INVAL;
     if (K <= 0 || V <= 0 || K > 128 || V > 128 || width <= 0 || width - 1 > kConvHistMax)
         return RAD_E_SHAPE;
-    const int64_t q_len_p = rad_args_geti_or(a, "q_len", 1);
-    if (par && q_len_p > kMaxTree) return RAD_E_UNSUPPORTED;
     if (o->rank != 3 || cx->rank < 2) return RAD_E_SHAPE;
 
     const int64_t T  = o->shape[0];
@@ -1440,14 +1459,14 @@ static int bw_gdn_conv_rec_impl(const RadArgs* a, const RadTensor* par, RadStrea
     const BwV4 stv = mk_v4(state, Hv, V, K);
     if (anchor) {
         BwAnchorLayout al(K, V);
-        if (!sidx || sw < 6 || al.tmax < 1 || q_len_p > al.tmax) return RAD_E_SHAPE;
+        if (!sidx || sw < 6 || al.tmax < 1) return RAD_E_SHAPE;
         if (stv.s3 != 1 || stv.s2 != K) return RAD_E_STRIDE;
     }
 
     const int64_t cxrow = (cx->rank >= 2) ? cx->stride[cx->rank - 2] : conv_dim;
     const int64_t cxcol = (cx->rank > 0)  ? cx->stride[cx->rank - 1] : 1;
     const int64_t c_state_len = (cs->rank >= 3) ? cs->shape[cs->rank - 1] : ((width > 1) ? (width - 1) : 1);
-    if (width > 1 && c_state_len < (width - 2) + q_len_p) return RAD_E_SHAPE;
+    if (width > 1 && c_state_len < width - 1) return RAD_E_SHAPE;
     const int64_t cidx_s0 = (cidx && cidx->rank >= 1) ? cidx->stride[0] : 1;
     const uint32_t cidx_dt = cidx ? cidx->dtype : static_cast<uint32_t>(RAD_I32);
     const BwV2 cwv = mk_v2(cw, width);
@@ -1482,18 +1501,20 @@ static int bw_gdn_conv_rec_impl(const RadArgs* a, const RadTensor* par, RadStrea
     else               { BW_GDN_LAUNCH_CREC(0);   }
 #undef BW_GDN_LAUNCH_CREC
 
-    /* Shift conv_state cleanly after all heads finish reading (shift_only=1 skips all conv math!). */
-    const unsigned grid2 = static_cast<unsigned>((n_seq * conv_dim + 255) / 256);
-    bw_gdn_conv_update_kernel<<<grid2, 256, 0, bw::to_cuda_stream(s)>>>(
-        cx->data, cx->dtype, cxrow, cxcol, cw->data, cwv,
-        cb ? cb->data : nullptr, bw::make_view(cb),
-        cs->data, csv, c_state_len,
-        cidx ? cidx->data : nullptr, cidx_s0, cidx_dt,
-        nacc ? nacc->data : nullptr, bw::make_view(nacc),
-        cu->data, bw::make_view(cu),
-        par ? par->data : nullptr, bw::make_view(par),
-        nullptr, empty3, nullptr, empty3, nullptr, empty3,
-        n_seq, Hg, Hv, K, V, width, 1);
+    /* Shift conv_state cleanly after all heads finish reading (skip when width <= 1!). */
+    if (width > 1) {
+        const unsigned grid2 = static_cast<unsigned>((n_seq * conv_dim + 255) / 256);
+        bw_gdn_conv_update_kernel<<<grid2, 256, 0, bw::to_cuda_stream(s)>>>(
+            cx->data, cx->dtype, cxrow, cxcol, cw->data, cwv,
+            cb ? cb->data : nullptr, bw::make_view(cb),
+            cs->data, csv, c_state_len,
+            cidx ? cidx->data : nullptr, cidx_s0, cidx_dt,
+            nacc ? nacc->data : nullptr, bw::make_view(nacc),
+            cu->data, bw::make_view(cu),
+            par ? par->data : nullptr, bw::make_view(par),
+            nullptr, empty3, nullptr, empty3, nullptr, empty3,
+            n_seq, Hg, Hv, K, V, width, 1);
+    }
     return bw::check_cuda(cudaGetLastError());
 }
 

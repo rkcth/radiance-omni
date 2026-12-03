@@ -422,11 +422,15 @@ extern "C" int bw_rad_embed_lookup(const RadArgs* a, RadStream s) {
     const RadTensor* wte  = rad_arg_in(a, 1);
     const RadTensor* out  = rad_arg_in(a, 2);
     if (!toks || !wte || !out) return RAD_E_INVAL;
+    if (!bw::is_int_or_mask_dt(toks->dtype) || !bw::is_float_dt(wte->dtype) || !bw::is_float_dt(out->dtype))
+        return RAD_E_DTYPE;
     const int64_t ne   = rad_args_geti_or(a, "n_embd", rad_tensor_lastdim(out));
     const int64_t nv   = rad_args_geti_or(a, "n_vocab", wte->rank >= 2 ? wte->shape[0] : 0);
     const int64_t voff = rad_args_geti_or(a, "vocab_offset", 0);
     const int64_t rows = bw::tensor_rows_for(out, ne);
-    if (ne <= 0 || nv <= 0 || rows <= 0 || rad_tensor_numel(toks) < rows) return RAD_E_SHAPE;
+    if (ne <= 0 || nv <= 0 || voff < 0 || rows <= 0 ||
+        rad_tensor_numel(toks) < rows || rad_tensor_numel(wte) < nv * ne)
+        return RAD_E_SHAPE;
     /* NOTE: wscale is strictly layout/quantizer metadata; embed_lookup multiplies ONLY by mult,
      * matching libref/ref_gemm.cpp:592-595 and libr4d/r4d_rows.cpp:2558-2563. */
     const float mult = static_cast<float>(rad_args_getf_or(a, "mult", 1.0));
@@ -456,10 +460,16 @@ extern "C" int bw_rad_gather_rows(const RadArgs* a, RadStream s) {
     return bw::check_cuda(cudaGetLastError());
 }
 
+static inline bool bw_cast_fill_dt_ok(uint32_t dt) {
+    return dt == RAD_BF16 || dt == RAD_F16 || dt == RAD_F32 || dt == RAD_F8E4M3 ||
+           dt == RAD_I8 || dt == RAD_U8 || dt == RAD_I32 || dt == RAD_U32 || dt == RAD_I64;
+}
+
 extern "C" int bw_rad_cast(const RadArgs* a, RadStream s) {
     const RadTensor* x = rad_arg_in(a, 0);
     const RadTensor* y = rad_arg_in(a, 1);
     if (!x || !y) return RAD_E_INVAL;
+    if (!bw_cast_fill_dt_ok(x->dtype) || !bw_cast_fill_dt_ok(y->dtype)) return RAD_E_DTYPE;
     const int64_t n = rad_args_geti_or(a, "n", rad_tensor_lastdim(y));
     const int64_t rows = bw::tensor_rows_for(y, n);
     if (n <= 0 || rows <= 0 || rad_tensor_numel(x) < rows * n) return RAD_E_SHAPE;
@@ -478,6 +488,7 @@ __global__ void bw_fill_vec16_kernel(uint4* __restrict__ y, int64_t n_vec, uint4
 extern "C" int bw_rad_fill(const RadArgs* a, RadStream s) {
     const RadTensor* y = rad_arg_in(a, 0);
     if (!y) return RAD_E_INVAL;
+    if (!bw_cast_fill_dt_ok(y->dtype)) return RAD_E_DTYPE;
     const int64_t n    = rad_args_geti_or(a, "n", rad_tensor_lastdim(y));
     const int64_t rows = bw::tensor_rows_for(y, n);
     if (n <= 0 || rows <= 0) return RAD_E_SHAPE;

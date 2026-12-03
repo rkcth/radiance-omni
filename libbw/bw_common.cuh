@@ -139,8 +139,14 @@ __device__ __forceinline__ int64_t ld_int(uint32_t dt, const void* p, int64_t id
         case RAD_I8:   return static_cast<int64_t>(static_cast<const int8_t*>(p)[idx]);
         case RAD_U8:   return static_cast<int64_t>(static_cast<const uint8_t*>(p)[idx]);
         case RAD_BOOL: return static_cast<int64_t>(static_cast<const uint8_t*>(p)[idx] != 0 ? 1 : 0);
+        case RAD_F32:  return static_cast<int64_t>(static_cast<const float*>(p)[idx]);
         default:       return 0;
     }
+}
+
+static inline bool is_int_or_mask_dt(uint32_t dt) {
+    return dt == RAD_I32 || dt == RAD_U32 || dt == RAD_I64 || dt == RAD_I16 ||
+           dt == RAD_I8 || dt == RAD_U8 || dt == RAD_BOOL || dt == RAD_F32;
 }
 
 __device__ __forceinline__ void st_int(uint32_t dt, void* p, int64_t idx, int64_t v) {

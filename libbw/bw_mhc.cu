@@ -88,8 +88,9 @@ __device__ __forceinline__ float bw_q8_quant_store(const float* src_buf, int len
     }
     const float mx = bw::block_max_f32<kThreads>(am);
     if (threadIdx.x == 0) {
-        const float sc  = (mx > 0.0f) ? (mx * (1.0f / qmax)) : 1.0f;
-        const float inv = (sc > 0.0f && isfinite(sc)) ? (1.0f / sc) : 0.0f;
+        const float sc = (mx > 0.0f) ? (mx * (1.0f / qmax)) : 1.0f;
+        float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        if (!isfinite(inv)) inv = 0.0f;
         s_red[0] = sc;
         s_red[1] = inv;
     }
@@ -140,7 +141,7 @@ __global__ void bw_hc_read_kernel(const void* h, bw::TensorView hv,
     const int64_t ws = bw::laststride(wv);
     const float inv_hc = 1.0f / static_cast<float>(hc);
 
-    extern __shared__ uint8_t s_dyn[];
+    extern __shared__ __align__(16) uint8_t s_dyn[];
     __shared__ float s_sc[16];
     __shared__ float s_d[512];
     __shared__ float s_buf[256];
@@ -730,8 +731,10 @@ extern "C" int bw_rad_hc_read(const RadArgs* a, RadStream s) {
         return RAD_E_DTYPE;
     if (injw && !bw::is_float_dt(injw->dtype)) return RAD_E_DTYPE;
     if (inj && !bw::is_float_dt(inj->dtype))   return RAD_E_DTYPE;
-    const char* mix_s = rad_args_gets_or(a, "mix", "plain");
-    if (std::strcmp(mix_s, "plain") != 0) return RAD_E_UNSUPPORTED;
+    const char* mix_s = rad_args_gets_or(a, "mix", "bf16");
+    if (std::strcmp(mix_s, "bf16") != 0 && std::strcmp(mix_s, "f16") != 0 &&
+        std::strcmp(mix_s, "f32") != 0)
+        return RAD_E_UNSUPPORTED;
 
     const int64_t n  = rad_args_geti_or(a, "n", 0);
     const int64_t hc = rad_args_geti_or(a, "hc", 0);
@@ -750,19 +753,21 @@ extern "C" int bw_rad_hc_read(const RadArgs* a, RadStream s) {
     int64_t g = 0, rg = 0;
     if (q) {
         if (q->dtype != RAD_I8 && q->dtype != RAD_F8E4M3) return RAD_E_DTYPE;
+        if (!sc) return RAD_E_SHAPE;
+        if (!bw::is_float_dt(sc->dtype)) return RAD_E_DTYPE;
         g = rad_args_geti_or(a, "group", 0);
         if (g <= 0 || g > n) g = n;
         const int64_t ngrp = (n + g - 1) / g;
-        if (!sc || !bw::is_float_dt(sc->dtype) || rad_tensor_numel(q) < rows * n ||
-            rad_tensor_numel(sc) < rows * ngrp)
+        if (rad_tensor_numel(q) < rows * n || rad_tensor_numel(sc) < rows * ngrp)
             return RAD_E_SHAPE;
     }
     if (rq) {
         if (rq->dtype != RAD_I8 && rq->dtype != RAD_F8E4M3) return RAD_E_DTYPE;
+        if (!rsc) return RAD_E_SHAPE;
+        if (!bw::is_float_dt(rsc->dtype)) return RAD_E_DTYPE;
         rg = rad_args_geti_or(a, "group", 0);
         if (rg <= 0 || rg > 256 || (rg & (rg - 1)) != 0 || (n % rg) != 0 ||
-            !rsc || !bw::is_float_dt(rsc->dtype) || rad_tensor_numel(rq) < rows * n ||
-            rad_tensor_numel(rsc) < rows * (n / rg))
+            rad_tensor_numel(rq) < rows * n || rad_tensor_numel(rsc) < rows * (n / rg))
             return RAD_E_SHAPE;
     }
 
@@ -1012,7 +1017,10 @@ extern "C" int bw_rad_stream_gate_add(const RadArgs* a, RadStream s) {
         !mhc_is_mat(v, rows, n) || rad_tensor_numel(w) != hc * n || w->dtype != RAD_F32 ||
         !mhc_is_mat(out, rows, hc * n))
         return RAD_E_SHAPE;
-    if (mask && rad_tensor_numel(mask) < rows) return RAD_E_SHAPE;
+    if (mask) {
+        if (!bw::is_int_or_mask_dt(mask->dtype)) return RAD_E_DTYPE;
+        if (rad_tensor_numel(mask) < rows) return RAD_E_SHAPE;
+    }
     bw::drain_stale_error("bw_stream_gate_add");
     bw_stream_gate_add_kernel<256><<<static_cast<unsigned>(rows * hc), 256, 0, bw::to_cuda_stream(s)>>>(
         h->data, bw::make_view(h), k->data, bw::make_view(k),

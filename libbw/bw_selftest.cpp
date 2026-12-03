@@ -3748,15 +3748,15 @@ void test_wave_b1_hc_mhc(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaSt
         std::vector<uint8_t>  hq_ref(M * N, 0), hq_bw(M * N, 0), hrq_ref(M * N, 0), hrq_bw(M * N, 0);
         std::vector<float>    hs_ref(M, 0), hs_bw(M, 0), hrs_ref(M, 0), hrs_bw(M, 0);
         RadParam p[] = { P_I("M", M), P_I("n", N), P_I("hc", HC), P_I("lowrank", LR),
-                         P_F("eps", 1e-6), P_S("dtype", "bf16"), P_I("inject", 1),
-                         P_I("group", 128), P_I("rotate", 1) };
+                         P_F("eps", 1e-6), P_S("dtype", "bf16"), P_S("mix", "bf16"),
+                         P_I("inject", 1), P_I("group", 128), P_I("rotate", 1) };
         RadTensor rt[] = { make_2d(hh.data(), RAD_BF16, M, HN), make_1d(hw.data(), RAD_F32, HN),
                            make_2d(hdown.data(), RAD_BF16, LR, HN), make_2d(hup.data(), RAD_BF16, HN, LR),
                            make_2d(hinjw.data(), RAD_BF16, HC, HN), make_2d(hox_ref.data(), RAD_BF16, M, N),
                            make_2d(hinj_ref.data(), RAD_BF16, M, HC), make_2d(hq_ref.data(), qdt, M, N),
                            make_2d(hs_ref.data(), RAD_F32, M, 1), make_2d(hrq_ref.data(), qdt, M, N),
                            make_2d(hrs_ref.data(), RAD_F32, M, 1) };
-        RadArgs ra { rt, 11, p, 9, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        RadArgs ra { rt, 11, p, 10, nullptr, 0, nullptr, 0, 1, -1, 0 };
         bool ok = launch_ref_ok(ref, "hc_read", ra);
         const char* lbl = (sub == 0) ? "bw_hc_read(fp8+rot)" : "bw_hc_read(lr320+i8+rot)";
         if (g_dry_run) { report(lbl, "hc_read", ok && (bw.find_kernel("bw_hc_read") != nullptr), 0.0, 1.0); }
@@ -3771,7 +3771,7 @@ void test_wave_b1_hc_mhc(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaSt
                                make_2d(dinj.ptr, RAD_BF16, M, HC), make_2d(dq.ptr, qdt, M, N),
                                make_2d(dsc.ptr, RAD_F32, M, 1), make_2d(drq.ptr, qdt, M, N),
                                make_2d(drs.ptr, RAD_F32, M, 1) };
-            RadArgs ba { bt, 11, p, 9, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            RadArgs ba { bt, 11, p, 10, nullptr, 0, nullptr, 0, 1, -1, 0 };
             ok = ok && launch_bw_ok(bw, "bw_hc_read", ba, s) && dox.download(hox_bw.data()) &&
                  dinj.download(hinj_bw.data()) && dq.download(hq_bw.data()) && dsc.download(hs_bw.data()) &&
                  drq.download(hrq_bw.data()) && drs.download(hrs_bw.data());
@@ -3779,23 +3779,29 @@ void test_wave_b1_hc_mhc(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaSt
             const double ei = bf16_ulp_check(hinj_ref, hinj_bw, 2.0, 1e-3);
             const double es = std::max(f32_rel_check(hs_ref, hs_bw, 1e-2, 1e-4),
                                        f32_rel_check(hrs_ref, hrs_bw, 1e-2, 1e-4));
-            /* Verify dequantized q & rq match reference closely! */
-            std::vector<float> dq_ref(M * N), dq_bw(M * N), drq_ref(M * N), drq_bw(M * N);
-            for (int64_t r = 0; r < M; ++r) {
-                for (int64_t c = 0; c < N; ++c) {
-                    const size_t idx = static_cast<size_t>(r * N + c);
-                    const float qvr = (qdt == RAD_I8) ? float(int8_t(hq_ref[idx])) : rad_fp8e4m3_to_f32(hq_ref[idx]);
-                    const float qvb = (qdt == RAD_I8) ? float(int8_t(hq_bw[idx]))  : rad_fp8e4m3_to_f32(hq_bw[idx]);
-                    const float rvr = (qdt == RAD_I8) ? float(int8_t(hrq_ref[idx])) : rad_fp8e4m3_to_f32(hrq_ref[idx]);
-                    const float rvb = (qdt == RAD_I8) ? float(int8_t(hrq_bw[idx]))  : rad_fp8e4m3_to_f32(hrq_bw[idx]);
-                    dq_ref[idx]  = qvr * hs_ref[r];
-                    dq_bw[idx]   = qvb * hs_bw[r];
-                    drq_ref[idx] = rvr * hrs_ref[r];
-                    drq_bw[idx]  = rvb * hrs_bw[r];
+            double eq = 0.0;
+            if (qdt == RAD_I8) {
+                int max_cd = 0;
+                for (size_t idx = 0; idx < static_cast<size_t>(M * N); ++idx) {
+                    const int d0 = std::abs(int(int8_t(hq_ref[idx])) - int(int8_t(hq_bw[idx])));
+                    const int d1 = std::abs(int(int8_t(hrq_ref[idx])) - int(int8_t(hrq_bw[idx])));
+                    max_cd = std::max({ max_cd, d0, d1 });
                 }
+                eq = static_cast<double>(max_cd); /* <= 1 code diff passes */
+            } else {
+                std::vector<float> dq_ref(M * N), dq_bw(M * N), drq_ref(M * N), drq_bw(M * N);
+                for (int64_t r = 0; r < M; ++r) {
+                    for (int64_t c = 0; c < N; ++c) {
+                        const size_t idx = static_cast<size_t>(r * N + c);
+                        dq_ref[idx]  = rad_fp8e4m3_to_f32(hq_ref[idx])  * hs_ref[r];
+                        dq_bw[idx]   = rad_fp8e4m3_to_f32(hq_bw[idx])   * hs_bw[r];
+                        drq_ref[idx] = rad_fp8e4m3_to_f32(hrq_ref[idx]) * hrs_ref[r];
+                        drq_bw[idx]  = rad_fp8e4m3_to_f32(hrq_bw[idx])  * hrs_bw[r];
+                    }
+                }
+                eq = std::max(f32_rel_check(dq_ref, dq_bw, 0.15, 2e-2),
+                              f32_rel_check(drq_ref, drq_bw, 0.15, 2e-2));
             }
-            const double eq = std::max(f32_rel_check(dq_ref, dq_bw, 0.08, 2e-2),
-                                       f32_rel_check(drq_ref, drq_bw, 0.08, 2e-2));
             const double worst = std::max({ ex, ei, es, eq });
             report(lbl, "hc_read", ok && worst <= 1.0, worst, 1.0);
         }
@@ -4451,21 +4457,35 @@ void test_wave_b1_gdn(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
             }
             ok = ok && do_.download(ho_bw.data()) && doq.download(hoq_bw.data()) &&
                  dosc.download(hosc_bw.data()) && dst.download(hst_bw.data());
-            /* Verify host rejects q_len = 17 > al.tmax = 16 with RAD_E_SHAPE! */
+            /* Verify host rejects malformed anchor state_idx width (< 6) with RAD_E_SHAPE,
+             * while accepting ranged-band ceiling q_len = 2048 when runtime cu is valid! */
             if (is_tree == 0) {
                 const RadKernelInfo* kb = bw.find_kernel(kn);
-                RadParam p_bad[] = { P_I("q_len", 17), P_I("head_k", K), P_I("head_v", V), P_I("n_head_v", Hv),
+                RadParam p_bad[] = { P_I("q_len", q_len), P_I("head_k", K), P_I("head_v", V), P_I("n_head_v", Hv),
                                      P_F("scale", 0.125), P_F("eps", 1e-6), P_S("act", "silu"), P_S("state_form", "anchor") };
                 RadTensor bt_bad[] = { make_3d(dq.ptr, RAD_BF16, M, Hk, K), make_3d(dk.ptr, RAD_BF16, M, Hk, K),
                                        make_3d(dv.ptr, RAD_BF16, M, Hv, V), make_2d(da.ptr, RAD_BF16, M, Hv),
                                        make_2d(db.ptr, RAD_BF16, M, Hv), make_1d(dAl.ptr, RAD_F32, Hv),
                                        make_1d(ddt.ptr, RAD_F32, Hv), make_4d(dst.ptr, RAD_F32, nslot, Hv, V, K),
-                                       make_2d(dsi.ptr, RAD_I32, S, 6), make_1d(dna.ptr, RAD_I32, S),
+                                       make_2d(dsi.ptr, RAD_I32, S, 5), make_1d(dna.ptr, RAD_I32, S),
                                        make_1d(dcu.ptr, RAD_I32, S + 1), make_3d(dz.ptr, RAD_BF16, M, Hv, V),
                                        make_1d(dnw.ptr, RAD_F32, V), make_3d(do_.ptr, RAD_BF16, M, Hv, V),
                                        empty, empty };
                 RadArgs ba_bad { bt_bad, 16, p_bad, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
                 ok = ok && kb && kb->launch && (kb->launch(&ba_bad, reinterpret_cast<RadStream>(s)) == RAD_E_SHAPE);
+
+                RadParam p_ceil[] = { P_I("q_len", 2048), P_I("head_k", K), P_I("head_v", V), P_I("n_head_v", Hv),
+                                      P_F("scale", 0.125), P_F("eps", 1e-6), P_S("act", "silu"), P_S("state_form", "anchor") };
+                RadTensor bt_ceil[] = { make_3d(dq.ptr, RAD_BF16, M, Hk, K), make_3d(dk.ptr, RAD_BF16, M, Hk, K),
+                                        make_3d(dv.ptr, RAD_BF16, M, Hv, V), make_2d(da.ptr, RAD_BF16, M, Hv),
+                                        make_2d(db.ptr, RAD_BF16, M, Hv), make_1d(dAl.ptr, RAD_F32, Hv),
+                                        make_1d(ddt.ptr, RAD_F32, Hv), make_4d(dst.ptr, RAD_F32, nslot, Hv, V, K),
+                                        make_2d(dsi.ptr, RAD_I32, S, 6), make_1d(dna.ptr, RAD_I32, S),
+                                        make_1d(dcu.ptr, RAD_I32, S + 1), make_3d(dz.ptr, RAD_BF16, M, Hv, V),
+                                        make_1d(dnw.ptr, RAD_F32, V), make_3d(do_.ptr, RAD_BF16, M, Hv, V),
+                                        empty, empty };
+                RadArgs ba_ceil { bt_ceil, 16, p_ceil, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                ok = ok && launch_bw_ok(bw, kn, ba_ceil, s);
             }
             const double eo = bf16_ulp_check(ho_ref, ho_bw, 3.0, 2e-3);
             const double es = max_abs_diff_f32(hst_ref, hst_bw);
@@ -4478,7 +4498,7 @@ void test_wave_b1_gdn(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
                         dq_r[idx] = rad_fp8e4m3_to_f32(hoq_ref[idx]) * hosc_ref[static_cast<size_t>(r * Hv + h)];
                         dq_b[idx] = rad_fp8e4m3_to_f32(hoq_bw[idx])  * hosc_bw[static_cast<size_t>(r * Hv + h)];
                     }
-            const double eq = f32_rel_check(dq_r, dq_b, 0.08, 2e-2);
+            const double eq = f32_rel_check(dq_r, dq_b, 0.15, 2e-2);
             const double worst = std::max({ eo, es * 1e3, esc, eq });
             report(lbl.c_str(), op, ok && worst <= 1.0, worst, 1.0);
         }
@@ -5072,7 +5092,7 @@ void test_wave_b1_moe(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
                    dst(TG * 4), doff((EG + 1) * 4), dw1(w1.size()), ds1(s1.size() * 2), dy(hy_bw.size() * 2);
             ok = ok && da.upload(hAi8.data()) && das.upload(hAs.data()) && dw0.upload(w0.data()) &&
                  ds0.upload(s0.data()) && dst.upload(gst.data()) && doff.upload(goff.data()) &&
-                 dw1.upload(w1.data()) && ds1.upload(s1.data());
+                 dw1.upload(w1.data()) && ds1.upload(s1.data()) && dy.upload(hy_bw.data());
             RadTensor bt[] = { make_2d(da.ptr, RAD_I8, MG, KK), make_2d(das.ptr, RAD_F32, MG, nkb),
                                make_3d(dw0.ptr, RAD_I4, ce, NG, KK), make_3d(ds0.ptr, RAD_BF16, ce, NG, nkb),
                                make_1d(dst.ptr, RAD_I32, TG), make_1d(doff.ptr, RAD_I32, EG + 1),

@@ -598,7 +598,7 @@ static void ref_apply_stream_steer(const RadTensor* h, int64_t hb, int64_t hs,
         v_sq += vj * vj;
         hv   += hj * vj;
     }
-    if (h_sq <= 1e-24 || v_sq <= 1e-24) return;
+    if (!std::isfinite(h_sq) || !std::isfinite(v_sq) || !std::isfinite(hv) || h_sq <= 1e-24 || v_sq <= 1e-24) return;
     const double h_norm = std::sqrt(h_sq);
     const double v_norm = std::sqrt(v_sq);
     double coeff_h = 1.0, coeff_v = 1.0;
@@ -621,6 +621,7 @@ static void ref_apply_stream_steer(const RadTensor* h, int64_t hb, int64_t hs,
             const double pj = hj - proj_scale * vj;
             perp_sq += pj * pj;
         }
+        if (!std::isfinite(perp_sq)) return;
         const double alpha = (v_norm < 1.0) ? v_norm : 1.0;
         double c_new = c_star;
         double s_new = std::sqrt(std::max(0.0, 1.0 - c_star * c_star));

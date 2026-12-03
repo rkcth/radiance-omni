@@ -631,7 +631,7 @@ static const RadConstraint cHcRead[] = {
     { "dtype",   RAD_C_IN, 0,   "bf16,f16,f32" },
     { "hc",      RAD_C_LE, 16,  nullptr },
     { "lowrank", RAD_C_LE, 512, nullptr },
-    { "mix",     RAD_C_IN, 0,   "plain" },
+    { "mix",     RAD_C_IN, 0,   "bf16,f16,f32" },
 };
 static const RadConstraint cMhc[] = {
     { "dtype", RAD_C_IN, 0, "bf16,f16,f32" },

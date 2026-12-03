@@ -264,6 +264,7 @@ int bw_shape_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     const int64_t hd = gi(p, n_p, "head_dim", 0);
     const int64_t nk = gi(p, n_p, "n_head_kv", 0);
     const int64_t bs = gi(p, n_p, "block_size", 16);
+    if (M <= 0 || hd <= 0 || nk <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
     const uint32_t kdt = act_dt(p, n_p, "kv_dtype");
     const int64_t nb = (M + bs - 1) / bs + 1;
     const int64_t row_el = (kdt == RAD_I8) ? (2 * hd + 4) : (2 * hd);
@@ -420,15 +421,15 @@ int bw_shape_qkv_norm_rope_kv_store(const RadParam* p, int n_p, int operand, Rad
     const int64_t M = gi(p, n_p, "M", 0), hd = gi(p, n_p, "head_dim", 0);
     const int64_t nh = gi(p, n_p, "n_head", 0), nk = gi(p, n_p, "n_head_kv", 0);
     const int64_t bs = gi(p, n_p, "block_size", 16);
-    if (M <= 0 || hd <= 0 || nk <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
+    if (M <= 0 || hd <= 0 || nh <= 0 || nk <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
     const int64_t nblk = (M + bs - 1) / bs + 1;
     const int64_t row_el = (KVD == RAD_I8) ? (2 * hd + 4) : (2 * hd);
     OpdList o;
-    if (nh > 0) o.t(D, { M, nh, hd }); else o.skip();
+    o.t(D,       { M, nh, hd });
     o.t(D,       { M, nk, hd });
     o.t(D,       { M, nk, hd });
     o.t(RAD_I32, { M }, RAD_FILL_INDEX, 128, -1);
-    if (nh > 0) o.t(D, { hd }); else o.skip();
+    o.t(D,       { hd });
     o.t(D,       { hd });
     o.t(RAD_I32, { M }, RAD_FILL_INDEX, nblk * bs, -1, RAD_OPD_F_IDX_UNIQUE);
     o.t(KVD,     { nblk, nk, bs, row_el });

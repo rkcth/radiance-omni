@@ -721,11 +721,20 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
  * Sequence-latched CAST steering (additive, per-stream norm_preserving, per-stream
  * clamped_norm_preserving, plus optional commit-only PID token gates). Zero reduction overhead
  * when mode == 0 (additive). */
+__device__ __forceinline__ double halo_wave_sum_f64(double v) {
+    v += __builtin_bit_cast(double, halo_xor_lane_u64<16>(__builtin_bit_cast(unsigned long long, v)));
+    v += __builtin_bit_cast(double, halo_xor_lane_u64<8>(__builtin_bit_cast(unsigned long long, v)));
+    v += __builtin_bit_cast(double, halo_xor_lane_u64<4>(__builtin_bit_cast(unsigned long long, v)));
+    v += __builtin_bit_cast(double, halo_xor_lane_u64<2>(__builtin_bit_cast(unsigned long long, v)));
+    v += __builtin_bit_cast(double, halo_xor_lane_u64<1>(__builtin_bit_cast(unsigned long long, v)));
+    return v;
+}
+
 __device__ __forceinline__ void halo_apply_stream_steer_bf16(
     unsigned short* __restrict__ hp, long n,
     const float* __restrict__ d1, float s1,
     const float* __restrict__ d2, float s2,
-    int mode, float target_proj, float* s_red) {
+    int mode, float target_proj, double* s_red) {
     if (mode == 0) {
         if (d1 && d2) {
             for (long i = threadIdx.x; i < n; i += kThreads)
@@ -740,19 +749,19 @@ __device__ __forceinline__ void halo_apply_stream_steer_bf16(
         __syncthreads();
         return;
     }
-    float l_hsq = 0.0f, l_vsq = 0.0f, l_hv = 0.0f;
+    double l_hsq = 0.0, l_vsq = 0.0, l_hv = 0.0;
     for (long i = threadIdx.x; i < n; i += kThreads) {
-        const float hj = bf2f(hp[i]);
-        float vj = 0.0f;
-        if (d1) vj += s1 * d1[i];
-        if (d2) vj += s2 * d2[i];
+        const double hj = static_cast<double>(bf2f(hp[i]));
+        double vj = 0.0;
+        if (d1) vj += static_cast<double>(s1) * static_cast<double>(d1[i]);
+        if (d2) vj += static_cast<double>(s2) * static_cast<double>(d2[i]);
         l_hsq += hj * hj;
         l_vsq += vj * vj;
         l_hv  += hj * vj;
     }
-    const float w_hsq = halo_wave_sum(l_hsq);
-    const float w_vsq = halo_wave_sum(l_vsq);
-    const float w_hv  = halo_wave_sum(l_hv);
+    const double w_hsq = halo_wave_sum_f64(l_hsq);
+    const double w_vsq = halo_wave_sum_f64(l_vsq);
+    const double w_hv  = halo_wave_sum_f64(l_hv);
     if ((threadIdx.x % kWave) == 0) {
         const int wi = threadIdx.x / kWave;
         s_red[wi]              = w_hsq;
@@ -762,26 +771,27 @@ __device__ __forceinline__ void halo_apply_stream_steer_bf16(
     __syncthreads();
     if (mode == 4) {
         if (threadIdx.x == 0) {
-            float h_sq = 0.0f, v_sq = 0.0f, hv = 0.0f;
+            double h_sq = 0.0, v_sq = 0.0, hv = 0.0;
             for (int wi = 0; wi < kWaves; ++wi) {
                 h_sq += s_red[wi];
                 v_sq += s_red[kWaves + wi];
                 hv   += s_red[2 * kWaves + wi];
             }
             int active = 0;
-            float h_norm = 0.0f, v_norm = 0.0f, c0 = 0.0f, c_star = 0.0f, proj_scale = 0.0f;
-            if (h_sq > 1e-24f && v_sq > 1e-24f && isfinite(target_proj)) {
-                h_norm = sqrtf(h_sq);
-                v_norm = sqrtf(v_sq);
-                const float proj = hv / v_norm;
-                c0     = fminf(1.0f, fmaxf(-1.0f, proj / h_norm));
-                c_star = fminf(1.0f, fmaxf(-1.0f, target_proj));
+            double h_norm = 0.0, v_norm = 0.0, c0 = 0.0, c_star = 0.0, proj_scale = 0.0;
+            if (isfinite(h_sq) && isfinite(v_sq) && isfinite(hv) &&
+                h_sq > 1e-24 && v_sq > 1e-24 && isfinite(target_proj)) {
+                h_norm = sqrt(h_sq);
+                v_norm = sqrt(v_sq);
+                const double proj = hv / v_norm;
+                c0     = fmin(1.0, fmax(-1.0, proj / h_norm));
+                c_star = fmin(1.0, fmax(-1.0, static_cast<double>(target_proj)));
                 if (c0 < c_star) {
                     active = 1;
                     proj_scale = hv / v_sq;
                 }
             }
-            s_red[0] = active ? 1.0f : 0.0f;
+            s_red[0] = active ? 1.0 : 0.0;
             s_red[1] = proj_scale;
             s_red[2] = h_sq;
             s_red[3] = h_norm;
@@ -790,110 +800,113 @@ __device__ __forceinline__ void halo_apply_stream_steer_bf16(
             s_red[6] = c_star;
         }
         __syncthreads();
-        const int active = (s_red[0] != 0.0f);
-        const float proj_scale = s_red[1];
-        const float h_sq   = s_red[2];
-        const float h_norm = s_red[3];
-        const float v_norm = s_red[4];
-        const float c0     = s_red[5];
-        const float c_star = s_red[6];
+        const int active = (s_red[0] != 0.0);
+        const double proj_scale = s_red[1];
+        const double h_sq   = s_red[2];
+        const double h_norm = s_red[3];
+        const double v_norm = s_red[4];
+        const double c0     = s_red[5];
+        const double c_star = s_red[6];
         __syncthreads();
         if (!active) return;
-        float l_psq = 0.0f;
+        double l_psq = 0.0;
         for (long i = threadIdx.x; i < n; i += kThreads) {
-            const float hj = bf2f(hp[i]);
-            float vj = 0.0f;
-            if (d1) vj += s1 * d1[i];
-            if (d2) vj += s2 * d2[i];
-            const float pj = hj - proj_scale * vj;
+            const double hj = static_cast<double>(bf2f(hp[i]));
+            double vj = 0.0;
+            if (d1) vj += static_cast<double>(s1) * static_cast<double>(d1[i]);
+            if (d2) vj += static_cast<double>(s2) * static_cast<double>(d2[i]);
+            const double pj = hj - proj_scale * vj;
             l_psq += pj * pj;
         }
-        const float w_psq = halo_wave_sum(l_psq);
+        const double w_psq = halo_wave_sum_f64(l_psq);
         if ((threadIdx.x % kWave) == 0) s_red[threadIdx.x / kWave] = w_psq;
         __syncthreads();
         if (threadIdx.x == 0) {
-            float perp_sq = 0.0f;
+            double perp_sq = 0.0;
             for (int wi = 0; wi < kWaves; ++wi) perp_sq += s_red[wi];
-            const float alpha = (v_norm < 1.0f) ? v_norm : 1.0f;
-            float c_new = c_star;
-            float s_new = sqrtf(fmaxf(0.0f, 1.0f - c_star * c_star));
-            if (alpha < 1.0f) {
-                const float th0 = acosf(c0);
-                const float th1 = acosf(c_star);
-                const float th  = th0 - alpha * (th0 - th1);
-                c_new = cosf(th);
-                s_new = sinf(th);
+            const double alpha = (v_norm < 1.0) ? v_norm : 1.0;
+            double c_new = c_star;
+            double s_new = sqrt(fmax(0.0, 1.0 - c_star * c_star));
+            if (alpha < 1.0) {
+                const double th0 = acos(c0);
+                const double th1 = acos(c_star);
+                const double th  = th0 - alpha * (th0 - th1);
+                c_new = cos(th);
+                s_new = sin(th);
             }
             int do_write = 0;
-            float a_v = 0.0f, a_p = 0.0f;
-            if (perp_sq <= 1e-12f * h_sq) {
-                if (c_new >= 1.0f - 1e-6f) {
+            double a_v = 0.0, a_p = 0.0;
+            if (!isfinite(perp_sq)) {
+                do_write = 0;
+            } else if (perp_sq <= 1e-12 * h_sq) {
+                if (c_new >= 1.0 - 1e-6) {
                     a_v = h_norm / v_norm;
-                    a_p = 0.0f;
+                    a_p = 0.0;
                     do_write = 1;
                 }
             } else {
-                const float perp_norm = sqrtf(perp_sq);
+                const double perp_norm = sqrt(perp_sq);
                 a_v = (h_norm * c_new) / v_norm;
                 a_p = (h_norm * s_new) / perp_norm;
                 do_write = 1;
             }
-            s_red[0] = do_write ? 1.0f : 0.0f;
+            s_red[0] = do_write ? 1.0 : 0.0;
             s_red[1] = a_v;
             s_red[2] = a_p;
         }
         __syncthreads();
-        const int do_write = (s_red[0] != 0.0f);
-        const float a_v = s_red[1];
-        const float a_p = s_red[2];
+        const int do_write = (s_red[0] != 0.0);
+        const double a_v = s_red[1];
+        const double a_p = s_red[2];
         __syncthreads();
         if (!do_write) return;
         for (long i = threadIdx.x; i < n; i += kThreads) {
-            const float hj = bf2f(hp[i]);
-            float vj = 0.0f;
-            if (d1) vj += s1 * d1[i];
-            if (d2) vj += s2 * d2[i];
-            const float pj = hj - proj_scale * vj;
-            hp[i] = f2bf(a_v * vj + a_p * pj);
+            const double hj = static_cast<double>(bf2f(hp[i]));
+            double vj = 0.0;
+            if (d1) vj += static_cast<double>(s1) * static_cast<double>(d1[i]);
+            if (d2) vj += static_cast<double>(s2) * static_cast<double>(d2[i]);
+            const double pj = hj - proj_scale * vj;
+            hp[i] = f2bf(static_cast<float>(a_v * vj + a_p * pj));
         }
         __syncthreads();
         return;
     }
     if (threadIdx.x == 0) {
-        float h_sq = 0.0f, v_sq = 0.0f, hv = 0.0f;
+        double h_sq = 0.0, v_sq = 0.0, hv = 0.0;
         for (int wi = 0; wi < kWaves; ++wi) {
             h_sq += s_red[wi];
             v_sq += s_red[kWaves + wi];
             hv   += s_red[2 * kWaves + wi];
         }
-        float step = 0.0f, renorm = 1.0f;
-        if (h_sq > 1e-24f && v_sq > 1e-24f) {
-            const float h_norm = sqrtf(h_sq);
-            const float v_norm = sqrtf(v_sq);
+        double step = 0.0, renorm = 1.0;
+        if (isfinite(h_sq) && isfinite(v_sq) && isfinite(hv) && h_sq > 1e-24 && v_sq > 1e-24) {
+            const double h_norm = sqrt(h_sq);
+            const double v_norm = sqrt(v_sq);
             if (mode == 2 || mode == 3) {
                 if (isfinite(target_proj)) {
-                    const float proj = hv / v_norm;
-                    const float t_star = (mode == 3) ? (target_proj * h_norm) : target_proj;
-                    float delta = t_star - proj;
-                    if (delta > 0.0f) {
+                    const double proj = hv / v_norm;
+                    const double t_star = (mode == 3) ? (static_cast<double>(target_proj) * h_norm)
+                                                      : static_cast<double>(target_proj);
+                    double delta = t_star - proj;
+                    if (delta > 0.0) {
                         if (delta > v_norm) delta = v_norm;
                         step = delta / v_norm;
-                        const float post_sq = h_sq + 2.0f * delta * proj + delta * delta;
-                        renorm = h_norm * rsqrtf(fmaxf(post_sq, 1e-24f));
+                        const double post_sq = h_sq + 2.0 * delta * proj + delta * delta;
+                        renorm = h_norm / sqrt(fmax(post_sq, 1e-24));
                     }
                 }
             } else {
-                step = 1.0f;
-                const float post_sq = h_sq + 2.0f * hv + v_sq;
-                renorm = h_norm * rsqrtf(fmaxf(post_sq, 1e-24f));
+                step = 1.0;
+                const double post_sq = h_sq + 2.0 * hv + v_sq;
+                renorm = h_norm / sqrt(fmax(post_sq, 1e-24));
             }
         }
         s_red[0] = step;
         s_red[1] = renorm;
     }
     __syncthreads();
-    const float step = s_red[0];
-    const float renorm = s_red[1];
+    const float step = static_cast<float>(s_red[0]);
+    const float renorm = static_cast<float>(s_red[1]);
     __syncthreads();
     if (step == 0.0f) return;
     if (d1 && d2) {
@@ -934,7 +947,7 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
          ((phase == 5 || phase == 6 || phase == 8 || phase == 9) && post_router));
     const long s = (long)blockIdx.x;
     unsigned short* __restrict__ hp = h + r * hrow + s * n;
-    __shared__ float s_red[3 * kWaves];
+    __shared__ double s_red[3 * kWaves];
 
     if (base_phase_ok) {
         const int eff_phase = (phase == 5 || phase == 6 || phase == 8) ? 4 : (phase == 9 ? 2 : phase);

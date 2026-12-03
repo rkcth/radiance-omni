@@ -360,7 +360,7 @@ __device__ void bw_apply_stream_steer(void* h, int64_t hb, int64_t hs,
     h_sq = bw::block_sum_f64<kThreads>(h_sq);
     v_sq = bw::block_sum_f64<kThreads>(v_sq);
     hv   = bw::block_sum_f64<kThreads>(hv);
-    if (h_sq <= 1e-24 || v_sq <= 1e-24) return;
+    if (!isfinite(h_sq) || !isfinite(v_sq) || !isfinite(hv) || h_sq <= 1e-24 || v_sq <= 1e-24) return;
 
     const double h_norm = sqrt(h_sq);
     const double v_norm = sqrt(v_sq);
@@ -385,6 +385,7 @@ __device__ void bw_apply_stream_steer(void* h, int64_t hb, int64_t hs,
             perp_sq += pj * pj;
         }
         perp_sq = bw::block_sum_f64<kThreads>(perp_sq);
+        if (!isfinite(perp_sq)) return;
         __shared__ double s_geo[3];
         if (threadIdx.x == 0) {
             const double alpha = (v_norm < 1.0) ? v_norm : 1.0;
