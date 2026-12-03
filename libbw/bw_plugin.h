@@ -37,6 +37,7 @@ enum {
 /* Norms (bw_norm.cu) */
 int bw_rad_rmsnorm      (const RadArgs*, RadStream);
 int bw_rad_rmsnorm_add  (const RadArgs*, RadStream);
+int bw_rad_rmsnorm_p    (const RadArgs*, RadStream);
 int bw_rad_layernorm    (const RadArgs*, RadStream);
 
 /* Elementwise & activations (bw_elem.cu) */
@@ -44,6 +45,13 @@ int bw_rad_add            (const RadArgs*, RadStream);
 int bw_rad_mul            (const RadArgs*, RadStream);
 int bw_rad_mul_weight     (const RadArgs*, RadStream);
 int bw_rad_scale_rows     (const RadArgs*, RadStream);
+int bw_rad_scale          (const RadArgs*, RadStream);
+int bw_rad_sigmoid        (const RadArgs*, RadStream);
+int bw_rad_silu           (const RadArgs*, RadStream);
+int bw_rad_gelu           (const RadArgs*, RadStream);
+int bw_rad_gelu_tanh      (const RadArgs*, RadStream);
+int bw_rad_clamp          (const RadArgs*, RadStream);
+int bw_rad_logit_softcap  (const RadArgs*, RadStream);
 int bw_rad_silu_mul       (const RadArgs*, RadStream);
 int bw_rad_swiglu_clamped (const RadArgs*, RadStream);
 int bw_rad_gelu_mul       (const RadArgs*, RadStream);
@@ -51,11 +59,15 @@ int bw_rad_act_mul        (const RadArgs*, RadStream);
 int bw_rad_lerp_sigmoid   (const RadArgs*, RadStream);
 int bw_rad_embed_lookup   (const RadArgs*, RadStream);
 int bw_rad_gather_rows    (const RadArgs*, RadStream);
+int bw_rad_scatter_rows   (const RadArgs*, RadStream);
 int bw_rad_cast           (const RadArgs*, RadStream);
 int bw_rad_fill           (const RadArgs*, RadStream);
 
 /* RoPE & KV store (bw_rope_kv.cu) */
 int bw_rad_rope                   (const RadArgs*, RadStream);
+int bw_rad_ds41_rope_rows         (const RadArgs*, RadStream);
+int bw_rad_rope_table             (const RadArgs*, RadStream);
+int bw_rad_qk_norm_rope           (const RadArgs*, RadStream);
 int bw_rad_kv_store               (const RadArgs*, RadStream);
 int bw_rad_qkv_norm_rope_kv_store (const RadArgs*, RadStream);
 
@@ -95,6 +107,18 @@ int bw_rad_unrelayout_w8a8      (const RadParam*, int, int, const RadEncoding*, 
 int bw_rad_layout_i8_logits     (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
 int bw_rad_relayout_i8_logits   (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
 int bw_rad_unrelayout_i8_logits (const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
+int bw_rad_layout_moe_iqr           (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+int bw_rad_relayout_moe_iqr         (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+int bw_rad_unrelayout_moe_iqr       (const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
+int bw_rad_layout_moe_iqr_mod4      (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+int bw_rad_relayout_moe_iqr_mod4    (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+int bw_rad_unrelayout_moe_iqr_mod4  (const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
+int bw_rad_layout_moe_i8            (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+int bw_rad_relayout_moe_i8          (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+int bw_rad_unrelayout_moe_i8        (const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
+int bw_rad_layout_moe_i8_mod4       (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+int bw_rad_relayout_moe_i8_mod4     (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+int bw_rad_unrelayout_moe_i8_mod4   (const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
 
 /* Activation quantizers & FWHT-128 fusions (bw_quant_act.cu) */
 int bw_rad_had_quant_act_i8g            (const RadArgs*, RadStream);
@@ -134,6 +158,52 @@ int bw_rad_hc_cast_route      (const RadArgs*, RadStream);
 int bw_rad_hc_cast_add        (const RadArgs*, RadStream);
 int bw_rad_hc_token_gate_eval (const RadArgs*, RadStream);
 
+/* Hyper-Connections (hc=4) & mHC (bw_mhc.cu) */
+int bw_rad_hc_enter        (const RadArgs*, RadStream);
+int bw_rad_hc_read         (const RadArgs*, RadStream);
+int bw_rad_hc_write        (const RadArgs*, RadStream);
+int bw_rad_mhc_pre         (const RadArgs*, RadStream);
+int bw_rad_mhc_pre_partial (const RadArgs*, RadStream);
+int bw_rad_mhc_pre_finish  (const RadArgs*, RadStream);
+int bw_rad_mhc_post        (const RadArgs*, RadStream);
+int bw_rad_mhc_contract    (const RadArgs*, RadStream);
+int bw_rad_mhc_mix         (const RadArgs*, RadStream);
+int bw_rad_mhc_collapse    (const RadArgs*, RadStream);
+int bw_rad_mhc_head        (const RadArgs*, RadStream);
+int bw_rad_stream_gate_add (const RadArgs*, RadStream);
+
+/* GDN / Linear-Attention / Conv1d (bw_gdn.cu) */
+int bw_rad_gdn_conv_prep                  (const RadArgs*, RadStream);
+int bw_rad_gdn_conv_update                (const RadArgs*, RadStream);
+int bw_rad_gdn_conv_update_tree           (const RadArgs*, RadStream);
+int bw_rad_gdn_kkt_solve                  (const RadArgs*, RadStream);
+int bw_rad_gdn_chunk_scan                 (const RadArgs*, RadStream);
+int bw_rad_gdn_recurrent_update           (const RadArgs*, RadStream);
+int bw_rad_gdn_recurrent_update_tree      (const RadArgs*, RadStream);
+int bw_rad_gdn_conv_recurrent_update      (const RadArgs*, RadStream);
+int bw_rad_gdn_conv_recurrent_update_tree (const RadArgs*, RadStream);
+int bw_rad_gdn_gated_rmsnorm              (const RadArgs*, RadStream);
+int bw_rad_conv1d_dw                      (const RadArgs*, RadStream);
+
+/* MoE routers, scatter/gather, grouped GEMMs (bw_moe.cu) */
+int     bw_rad_router_topk                (const RadArgs*, RadStream);
+int     bw_rad_router_sigmoid_topk        (const RadArgs*, RadStream);
+int     bw_rad_router_scored_topk         (const RadArgs*, RadStream);
+int     bw_rad_router_sigmoid_group_topk  (const RadArgs*, RadStream);
+int     bw_rad_moe_scatter                (const RadArgs*, RadStream);
+int     bw_rad_router_topk_scatter        (const RadArgs*, RadStream);
+int     bw_rad_router_gemm_topk_scatter   (const RadArgs*, RadStream);
+int64_t bw_rad_moe_gather_scratch         (const RadArgs*);
+int     bw_rad_moe_gather                 (const RadArgs*, RadStream);
+int     bw_rad_moe_gemm                   (const RadArgs*, RadStream);
+int     bw_rad_moe_gemm_iqr               (const RadArgs*, RadStream);
+int     bw_rad_moe_gemm_iqr_mod4          (const RadArgs*, RadStream);
+int     bw_rad_moe_gemm_i8a8              (const RadArgs*, RadStream);
+int     bw_rad_moe_gemm_i8a8_mod4         (const RadArgs*, RadStream);
+int     bw_rad_moe_gemm_w4a8              (const RadArgs*, RadStream);
+int     bw_rad_moe_gemm_fp8               (const RadArgs*, RadStream);
+int     bw_rad_moe_gemm_fp8_mod4          (const RadArgs*, RadStream);
+
 /* ================================================================== operand shape hooks */
 int bw_shape_rmsnorm               (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_rmsnorm_add           (const RadParam*, int, int, RadOpdDesc*);
@@ -152,6 +222,7 @@ int bw_shape_gather_rows           (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_cast                  (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_fill                  (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_rope                   (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_ds41_rope_rows         (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_kv_store               (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_qkv_norm_rope_kv_store (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_attn_paged            (const RadParam*, int, int, RadOpdDesc*);
@@ -183,6 +254,45 @@ int bw_shape_hc_project            (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_hc_cast_route         (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_hc_cast_add           (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_hc_token_gate_eval    (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_unary                 (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_scale                 (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_clamp                 (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_scatter_rows          (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_qk_norm_rope          (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_rope_table            (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_hc_enter              (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_hc_read               (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_hc_write              (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_mhc_pre               (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_mhc_pre_partial       (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_mhc_pre_finish        (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_mhc_post              (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_mhc_contract          (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_mhc_mix               (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_mhc_collapse          (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_mhc_head              (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_stream_gate_add       (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gdn_conv_prep         (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gdn_conv_update       (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gdn_conv_update_tree  (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gdn_kkt_solve         (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gdn_chunk_scan        (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gdn_recurrent         (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gdn_recurrent_tree    (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gdn_conv_rec          (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gdn_conv_rec_tree     (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gdn_gated_rmsnorm     (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_conv1d_dw             (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_router_topk           (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_router_sigmoid        (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_router_sigmoid_group  (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_moe_scatter           (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_router_topk_scatter   (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_router_gemm_scatter   (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_moe_gather            (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_moe_gemm              (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_moe_gemm_q            (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_moe_gemm_q_mod4       (const RadParam*, int, int, RadOpdDesc*);
 
 #ifdef __cplusplus
 }

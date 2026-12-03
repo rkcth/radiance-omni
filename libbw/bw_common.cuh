@@ -126,27 +126,39 @@ __device__ __forceinline__ float ld_dt(uint32_t dt, const void* p, int64_t idx) 
     }
 }
 
+static inline bool is_float_dt(uint32_t dt) {
+    return dt == RAD_BF16 || dt == RAD_F16 || dt == RAD_F32;
+}
+
 __device__ __forceinline__ int64_t ld_int(uint32_t dt, const void* p, int64_t idx) {
     switch (dt) {
-        case RAD_I32: return static_cast<int64_t>(static_cast<const int32_t*>(p)[idx]);
-        case RAD_U32: return static_cast<int64_t>(static_cast<const uint32_t*>(p)[idx]);
-        case RAD_I64: return static_cast<const int64_t*>(p)[idx];
-        case RAD_I16: return static_cast<int64_t>(static_cast<const int16_t*>(p)[idx]);
-        case RAD_I8:  return static_cast<int64_t>(static_cast<const int8_t*>(p)[idx]);
-        case RAD_U8:  return static_cast<int64_t>(static_cast<const uint8_t*>(p)[idx]);
-        default:      return 0;
+        case RAD_I32:  return static_cast<int64_t>(static_cast<const int32_t*>(p)[idx]);
+        case RAD_U32:  return static_cast<int64_t>(static_cast<const uint32_t*>(p)[idx]);
+        case RAD_I64:  return static_cast<const int64_t*>(p)[idx];
+        case RAD_I16:  return static_cast<int64_t>(static_cast<const int16_t*>(p)[idx]);
+        case RAD_I8:   return static_cast<int64_t>(static_cast<const int8_t*>(p)[idx]);
+        case RAD_U8:   return static_cast<int64_t>(static_cast<const uint8_t*>(p)[idx]);
+        case RAD_BOOL: return static_cast<int64_t>(static_cast<const uint8_t*>(p)[idx] != 0 ? 1 : 0);
+        case RAD_F32:  return static_cast<int64_t>(static_cast<const float*>(p)[idx]);
+        default:       return 0;
     }
+}
+
+static inline bool is_int_or_mask_dt(uint32_t dt) {
+    return dt == RAD_I32 || dt == RAD_U32 || dt == RAD_I64 || dt == RAD_I16 ||
+           dt == RAD_I8 || dt == RAD_U8 || dt == RAD_BOOL || dt == RAD_F32;
 }
 
 __device__ __forceinline__ void st_int(uint32_t dt, void* p, int64_t idx, int64_t v) {
     switch (dt) {
-        case RAD_I32: static_cast<int32_t*>(p)[idx]  = static_cast<int32_t>(v);  break;
-        case RAD_U32: static_cast<uint32_t*>(p)[idx] = static_cast<uint32_t>(v); break;
-        case RAD_I64: static_cast<int64_t*>(p)[idx]  = v;                        break;
-        case RAD_I16: static_cast<int16_t*>(p)[idx]  = static_cast<int16_t>(v);  break;
-        case RAD_I8:  static_cast<int8_t*>(p)[idx]   = static_cast<int8_t>(v);   break;
-        case RAD_U8:  static_cast<uint8_t*>(p)[idx]  = static_cast<uint8_t>(v);  break;
-        default:      break;
+        case RAD_I32:  static_cast<int32_t*>(p)[idx]  = static_cast<int32_t>(v);  break;
+        case RAD_U32:  static_cast<uint32_t*>(p)[idx] = static_cast<uint32_t>(v); break;
+        case RAD_I64:  static_cast<int64_t*>(p)[idx]  = v;                        break;
+        case RAD_I16:  static_cast<int16_t*>(p)[idx]  = static_cast<int16_t>(v);  break;
+        case RAD_I8:   static_cast<int8_t*>(p)[idx]   = static_cast<int8_t>(v);   break;
+        case RAD_U8:   static_cast<uint8_t*>(p)[idx]  = static_cast<uint8_t>(v);  break;
+        case RAD_BOOL: static_cast<uint8_t*>(p)[idx]  = static_cast<uint8_t>(v != 0 ? 1 : 0); break;
+        default:       break;
     }
 }
 

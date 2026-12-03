@@ -484,6 +484,7 @@ int ref_token_map(const RadArgs* a, RadStream) {
 int ref_stream_gate_add(const RadArgs* a, RadStream) {
     if (!have(a, 5)) return RAD_E_INVAL;
     const RadTensor &h = a->t[0], &k = a->t[1], &v = a->t[2], &w = a->t[3], &out = a->t[4];
+    const RadTensor* mask = t_in(a, 5);
     const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0);
     const float eps = p_f32(a, "eps", -1.0f), ge = p_f32(a, "gate_eps", -1.0f);
     if (n < 1 || hc < 1 || hc > 16 || !(eps >= 0) || !(ge >= 0) || h.rank != 2 || h.shape[0] < 1 ||
@@ -491,10 +492,16 @@ int ref_stream_gate_add(const RadArgs* a, RadStream) {
         v.rank != 2 || v.shape[0] != h.shape[0] || v.shape[1] != n || numel(&w) != hc * n ||
         w.dtype != RAD_F32 || out.rank != 2 || out.shape[0] != h.shape[0] || out.shape[1] != hc * n)
         return RAD_E_SHAPE;
+    if (mask && numel(mask) < h.shape[0]) return RAD_E_SHAPE;
 #pragma omp parallel for schedule(static)
     for (int64_t m = 0; m < h.shape[0]; ++m) {
         const int64_t hb = rowoff(&h, m, hc * n), kb = rowoff(&k, m, hc * n);
         const int64_t vb = rowoff(&v, m, n), ob = rowoff(&out, m, hc * n);
+        if (mask && ld_int(mask->dtype, mask->data, offlin(mask, m)) != 0) {
+            for (int64_t i = 0; i < hc * n; ++i)
+                stt(&out, ob + i * laststride(&out), ldt(&h, hb + i * laststride(&h)));
+            continue;
+        }
         for (int64_t s = 0; s < hc; ++s) {
             float sh = 0, sk = 0, dot = 0;
             for (int64_t i = 0; i < n; ++i) {

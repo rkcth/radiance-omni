@@ -1084,4 +1084,186 @@ int bw_rad_unrelayout_i8_logits(const RadParam* p, int n_p, int operand, const R
     return RAD_OK;
 }
 
+/* ================================================================== 5. MoE per-class layout adapters */
+
+namespace {
+struct BwMoeParams {
+    RadParam p[32];
+    int      n = 0;
+    int      operand = 0;
+};
+
+int bw_moe_params(const RadParam* p, int n_p, int operand, bool mod4, BwMoeParams* v) {
+    if (n_p < 0 || n_p > 32 || (n_p > 0 && !p)) return RAD_E_INVAL;
+    const int max_op = mod4 ? 11 : 7;
+    if (operand != 2 && operand != 3 && (operand < 6 || operand > max_op))
+        return RAD_E_UNSUPPORTED;
+    v->n = n_p;
+    v->operand = (operand >= 6) ? (2 + (operand & 1)) : operand;
+    for (int i = 0; i < n_p; ++i) v->p[i] = p[i];
+    if (operand >= 6) {
+        static const char* const kN[4] = { "N", "N_1", "N_2", "N_3" };
+        static const char* const kK[4] = { "K", "K_1", "K_2", "K_3" };
+        const int q = (operand - 4) / 2;  /* 6/7 -> 1, 8/9 -> 2, 10/11 -> 3 */
+        const int64_t nq = pgeti_or(p, n_p, mod4 ? kN[q] : "N_odd", -1);
+        const int64_t kq = pgeti_or(p, n_p, mod4 ? kK[q] : "K_odd", -1);
+        for (int i = 0; i < n_p; ++i) {
+            if (!v->p[i].key) continue;
+            if (nq > 0 && std::strcmp(v->p[i].key, "N") == 0) v->p[i].ival = nq;
+            if (kq > 0 && std::strcmp(v->p[i].key, "K") == 0) v->p[i].ival = kq;
+        }
+    }
+    return RAD_OK;
+}
+
+/* Validate MoE IQR-V4 constraints: TrellisMad + kRowF32 + lrb==0 + lrun>=4, and
+ * (N_class / parts) % (1 << lrun) == 0 so run boundaries never straddle fused gate/up halves. */
+int bw_moe_iqr_check(const RadParam* p, int n_p, const RadEncoding* enc) {
+    const char* d = pgets(p, n_p, "dtype");
+    if (!d || std::strcmp(d, "i8a8h") != 0) return RAD_E_DTYPE;
+    Form f{};
+    int64_t entries = 0;
+    if (!iqr_classify(enc, "fwht128", &f, &entries) || !built(word(f))) return RAD_E_DTYPE;
+    if (f.kind != kTrellisMad || f.scale != kRowF32 || f.lrb != 0 || f.lrun < 4)
+        return RAD_E_DTYPE;
+    const int64_t N     = pgeti_or(p, n_p, "N", 0);
+    const int64_t parts = pgeti_or(p, n_p, "parts", 1);
+    if (parts <= 0 || N <= 0 || (N % (16 * parts)) != 0 ||
+        ((N / parts) % (static_cast<int64_t>(1) << f.lrun)) != 0)
+        return RAD_E_SHAPE;
+    return RAD_OK;
+}
+
+/* MoE INT8/IQ8R layout:
+ *   - For G == 128 (plain i8 / bf16 scales): validate encoding (returning RAD_E_DTYPE on mismatch),
+ *     then return RAD_E_UNSUPPORTED so the core keeps `w.identity = true` for zero-copy streaming
+ *     on 16 GB Blackwell GPUs!
+ *   - For G == 256 (IQ8R 2-plane scale fusion, `scale * scale.1 -> bf16`): fuse scales via RAD_OK;
+ *     codes are identity (RAD_E_UNSUPPORTED) unless explicitly requested. Note we allow arbitrary N
+ *     (no N % 16 restriction) because `bw_moe_gemm_i8a8_kernel` handles arbitrary N. */
+int moe_i8_layout_impl(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                       const int* sel, const RadTensor* pl, int n, RadLayout* out,
+                       int64_t* oN, int64_t* oK, int64_t* oG) {
+    if (!out || !pl) return RAD_E_INVAL;
+    if (operand != Q_B && operand != Q_BSCALE) return RAD_E_UNSUPPORTED;
+    const int64_t N = pgeti_or(p, n_p, "N", 0);
+    const int64_t K = pgeti_or(p, n_p, "K", 0);
+    const int64_t G = pgeti_or(p, n_p, "group", 128);
+    if (N <= 0 || K <= 0 || (G != 128 && G != 256) || (K % G) != 0) return RAD_E_SHAPE;
+    const char* d = pgets(p, n_p, "dtype");
+    const bool rot  = d && std::strcmp(d, "i8a8h") == 0;
+    const bool wide = (G == 256);
+    if (wide ? !(rot && enc_is_iq8r(enc)) : !enc_is_i8_128(enc, rot ? "fwht128" : ""))
+        return RAD_E_DTYPE;
+    const int64_t sk = K / G;
+    if (oN) *oN = N;
+    if (oK) *oK = K;
+    if (oG) *oG = G;
+    if (!wide) {
+        if (operand == Q_BSCALE) {
+            if (!selects1(enc, sel, n, "scale") || !dims2(pl[0], N, sk)) return RAD_E_SHAPE;
+        } else {
+            if (!selects1(enc, sel, n, "codes") || !dims2(pl[0], N, K)) return RAD_E_SHAPE;
+        }
+        /* Identity layout for G == 128: let the core keep canonical buffers zero-copy! */
+        return RAD_E_UNSUPPORTED;
+    }
+    if (operand == Q_BSCALE) {
+        if (!selects2(enc, sel, n, "scale", "scale.1") ||
+            !dims2(pl[0], N, sk) || !dims2(pl[1], N, 1))
+            return RAD_E_SHAPE;
+        lfill(out, "bw.iq8r.s.row", RAD_BF16, N, sk, N * sk * 2);
+        return RAD_OK;
+    }
+    if (!selects1(enc, sel, n, "codes") || !dims2(pl[0], N, K)) return RAD_E_SHAPE;
+    /* IQ8R codes are already row-major RAD_I8 — keep identity for zero-copy streaming! */
+    return RAD_E_UNSUPPORTED;
+}
+}  /* namespace */
+
+#define BW_MOE_IQR_LAYOUT_PAIR(stem, mod4)                                                        \
+    int bw_rad_layout_##stem(const RadParam* p, int n_p, int operand, const RadEncoding* enc,     \
+                             const int* sel, const RadTensor* pl, int n, RadLayout* out) {        \
+        BwMoeParams v;                                                                            \
+        int rc = bw_moe_params(p, n_p, operand, mod4, &v);                                        \
+        if (rc != RAD_OK) return rc;                                                              \
+        rc = bw_moe_iqr_check(v.p, v.n, enc);                                                     \
+        return rc != RAD_OK ? rc                                                                  \
+                            : bw_rad_layout_iqr(v.p, v.n, v.operand, enc, sel, pl, n, out);       \
+    }                                                                                             \
+    int bw_rad_relayout_##stem(const RadParam* p, int n_p, int operand, const RadEncoding* enc,   \
+                               const int* sel, const RadTensor* pl, int n, void* dst,             \
+                               int64_t dst_bytes) {                                               \
+        BwMoeParams v;                                                                            \
+        int rc = bw_moe_params(p, n_p, operand, mod4, &v);                                        \
+        if (rc != RAD_OK) return rc;                                                              \
+        rc = bw_moe_iqr_check(v.p, v.n, enc);                                                     \
+        return rc != RAD_OK ? rc                                                                  \
+                            : bw_rad_relayout_iqr(v.p, v.n, v.operand, enc, sel, pl, n, dst,      \
+                                                  dst_bytes);                                     \
+    }                                                                                             \
+    int bw_rad_unrelayout_##stem(const RadParam* p, int n_p, int operand, const RadEncoding* enc, \
+                                 const int* sel, const void* src, int64_t src_bytes,              \
+                                 const RadTensor* pl, int n) {                                    \
+        BwMoeParams v;                                                                            \
+        int rc = bw_moe_params(p, n_p, operand, mod4, &v);                                        \
+        if (rc != RAD_OK) return rc;                                                              \
+        rc = bw_moe_iqr_check(v.p, v.n, enc);                                                     \
+        return rc != RAD_OK ? rc                                                                  \
+                            : bw_rad_unrelayout_iqr(v.p, v.n, v.operand, enc, sel, src,           \
+                                                    src_bytes, pl, n);                            \
+    }
+
+#define BW_MOE_I8_LAYOUT_PAIR(stem, mod4)                                                         \
+    int bw_rad_layout_##stem(const RadParam* p, int n_p, int operand, const RadEncoding* enc,     \
+                             const int* sel, const RadTensor* pl, int n, RadLayout* out) {        \
+        BwMoeParams v;                                                                            \
+        const int rc = bw_moe_params(p, n_p, operand, mod4, &v);                                  \
+        return rc != RAD_OK                                                                       \
+                   ? rc                                                                           \
+                   : moe_i8_layout_impl(v.p, v.n, v.operand, enc, sel, pl, n, out,                \
+                                        nullptr, nullptr, nullptr);                               \
+    }                                                                                             \
+    int bw_rad_relayout_##stem(const RadParam* p, int n_p, int operand, const RadEncoding* enc,   \
+                               const int* sel, const RadTensor* pl, int n, void* dst,             \
+                               int64_t dst_bytes) {                                               \
+        BwMoeParams v;                                                                            \
+        int rc = bw_moe_params(p, n_p, operand, mod4, &v);                                        \
+        if (rc != RAD_OK) return rc;                                                              \
+        RadLayout L{};                                                                            \
+        int64_t N = 0, K = 0, G = 0;                                                              \
+        rc = moe_i8_layout_impl(v.p, v.n, v.operand, enc, sel, pl, n, &L, &N, &K, &G);            \
+        if (rc != RAD_OK) return rc;                                                              \
+        if (dst_bytes != L.bytes || !pl[0].data || !pl[1].data) return RAD_E_SHAPE;               \
+        const int64_t sk = K / G;                                                                 \
+        uint16_t* d = static_cast<uint16_t*>(dst);                                                \
+        for (int64_t r = 0; r < N; ++r) {                                                         \
+            const uint8_t* s1 = row_ptr(pl[0], r);                                                \
+            const float s2    = rad_load_f32(pl[1].data, RAD_BF16, r);                            \
+            for (int64_t kb = 0; kb < sk; ++kb)                                                   \
+                rad_store_f32(d, RAD_BF16, r * sk + kb, static_cast<float>(s1[kb]) * s2);         \
+        }                                                                                         \
+        return RAD_OK;                                                                            \
+    }                                                                                             \
+    int bw_rad_unrelayout_##stem(const RadParam* p, int n_p, int operand, const RadEncoding* enc, \
+                                 const int* sel, const void* src, int64_t src_bytes,              \
+                                 const RadTensor* pl, int n) {                                    \
+        BwMoeParams v;                                                                            \
+        int rc = bw_moe_params(p, n_p, operand, mod4, &v);                                        \
+        if (rc != RAD_OK) return rc;                                                              \
+        RadLayout L{};                                                                            \
+        rc = moe_i8_layout_impl(v.p, v.n, v.operand, enc, sel, pl, n, &L,                         \
+                                nullptr, nullptr, nullptr);                                       \
+        if (rc != RAD_OK) return rc;                                                              \
+        (void)src; (void)src_bytes;                                                               \
+        return RAD_E_UNSUPPORTED;  /* IQ8R product is lossy to split */                           \
+    }
+
+BW_MOE_IQR_LAYOUT_PAIR(moe_iqr, false)
+BW_MOE_IQR_LAYOUT_PAIR(moe_iqr_mod4, true)
+BW_MOE_I8_LAYOUT_PAIR(moe_i8, false)
+BW_MOE_I8_LAYOUT_PAIR(moe_i8_mod4, true)
+#undef BW_MOE_IQR_LAYOUT_PAIR
+#undef BW_MOE_I8_LAYOUT_PAIR
+
 }  /* extern "C" */

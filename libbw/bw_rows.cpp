@@ -11,6 +11,7 @@
 #define P_INT(k)   { k, RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE }
 #define P_INTO(k)  { k, RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE }
 #define P_INTD(k)  { k, RAD_P_INT, RAD_DERIVED,  RAD_PROLE_NONE }
+#define P_CHUNK(k) { k, RAD_P_INT, RAD_DERIVED,  RAD_PROLE_SEQ_CHUNK }
 #define P_STR(k)   { k, RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE }
 #define P_STRO(k)  { k, RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE }
 #define P_F64(k)   { k, RAD_P_F64, RAD_REQUIRED, RAD_PROLE_NONE }
@@ -24,6 +25,7 @@
 #define INOUT_O(n) { n, RAD_OPD_INOUT,  1 }
 #define WGT(n)     { n, RAD_OPD_WEIGHT, 0 }
 #define WGT_O(n)   { n, RAD_OPD_WEIGHT, 1 }
+#define WTAB(n)    { n, RAD_OPD_WTAB,   0 }
 
 #define ARR(a) (a), (int)(sizeof(a) / sizeof((a)[0]))
 
@@ -223,6 +225,166 @@ static const RadOperandSpec oHcTokenGateEval[] = {
     OPD("h"), OPD("gate_tbl"), OPD("on"), OPD("gate_state"), OUT("row_scores"), OUT("row_u")
 };
 
+/* ---- Wave B1 op schemas ---- */
+static const RadParamSpec   pMnCap[]       = { P_INT("M"), P_INT("n"), P_F64("cap"), P_STR("dtype") };
+static const RadOperandSpec oScale[]       = { OPD("x"), WGT("s"), OUT("y") };
+static const RadOperandSpec oClamp[]       = { OPD("x"), WGT("lo"), WGT("hi"), OUT("y") };
+static const RadOperandSpec oScatterRows[] = { OPD("v"), OPD("idx"), INOUT("x") };
+
+static const RadParamSpec pRopeTable[] = {
+    P_INT("M"), P_INT("rot"), P_F64("theta"), P_F64("scale"), P_STR("dtype"),
+    P_F64O("yarn_factor"), P_F64O("yarn_low"), P_F64O("yarn_high"), P_F64O("yarn_magnitude"),
+    P_INTO("head_dim"), P_STRO("ladder")
+};
+static const RadOperandSpec oRopeTable[] = { OPD("positions"), OUT("cos_sin") };
+static const RadParamSpec   pDs41RopeRows[] = {
+    P_INT("M"), P_INT("n_head"), P_INT("head_dim"),
+    P_INT("rot"), P_INT("off"), P_STR("mode"), P_INT("inverse"), P_STR("dtype")
+};
+static const RadOperandSpec oDs41RopeRows[] = { INOUT("x"), OPD("cos_sin"), OPD("positions") };
+
+static const RadParamSpec pQkNormRope[] = {
+    P_INT("M"), P_INT("head_dim"), P_INT("n_head"), P_INT("n_head_kv"),
+    P_F64("theta"), P_F64("eps"), P_F64O("scale"), P_STRO("mode"), P_INTO("rotary_dim"),
+    P_F64O("wadd"), P_INTO("v_norm"), P_STRO("sections"), P_STRO("comps")
+};
+static const RadOperandSpec oQkNormRope[] = { INOUT("qkv"), OPD_O("positions"), WGT_O("q_w"), WGT_O("k_w") };
+
+static const RadParamSpec   pHcWrite[] = { P_INT("M"), P_INT("n"), P_INT("hc"), P_STR("dtype") };
+static const RadOperandSpec oHcEnter[] = { OPD("x"), OUT("h") };
+static const RadOperandSpec oHcWrite[] = { OPD("y"), OPD("inj"), INOUT("h") };
+static const RadParamSpec   pHcRead[]  = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("lowrank"), P_F64("eps"), P_STR("dtype"),
+    P_F64O("wadd"), P_INTO("inject"), P_INTO("group"), P_INTO("rotate"), P_STRO("mix")
+};
+static const RadOperandSpec oHcRead[]  = {
+    OPD("h"), WGT("w"), WGT("mix_down"), WGT("mix_up"), WGT_O("inject_w"),
+    OUT("x"), OUT_O("inj"), OUT_O("q"), OUT_O("scale"), OUT_O("rq"), OUT_O("rscale")
+};
+
+static const RadParamSpec   pMhcPre[]        = { P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("iterations"),
+                                                 P_F64("eps"), P_F64("hc_eps"), P_INTO("eps_outside"), P_STR("dtype") };
+static const RadOperandSpec oMhcPre[]        = { OPD("h"), WGT("fn"), WGT("scale"), WGT("base"),
+                                                 OUT("x"), OUT("post"), OUT("comb") };
+static const RadParamSpec   pMhcPrePartial[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
+                                                 P_INT("chunk"), P_INT("first"), P_INT("chunks"), P_STR("dtype") };
+static const RadOperandSpec oMhcPrePartial[] = { OPD("h"), WGT("fn"), OUT("part") };
+static const RadParamSpec   pMhcPreFinish[]  = { P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("iterations"),
+                                                 P_F64("eps"), P_F64("hc_eps"), P_INT("chunk"),
+                                                 P_INTO("eps_outside"), P_STR("dtype") };
+static const RadOperandSpec oMhcPreFinish[]  = { OPD("part"), OPD("h"), WGT("scale"), WGT("base"),
+                                                 OUT("x"), OUT("post"), OUT("comb") };
+static const RadOperandSpec oMhcPost[]       = { OPD("x"), OPD("h"), OPD("post"), OPD("comb"), OUT("out") };
+static const RadOperandSpec oMhcContract[]   = { OPD("h"), OUT("x") };
+static const RadParamSpec   pMhcMix[]        = { P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("iterations"),
+                                                 P_F64("eps"), P_F64("hc_eps"), P_STR("dtype") };
+static const RadOperandSpec oMhcMix[]        = { OPD("h"), WGT("fn"), WGT("scale"), WGT("base"),
+                                                 OUT("pre"), OUT("post"), OUT("comb") };
+static const RadOperandSpec oMhcCollapse[]   = { OPD("h"), OPD("pre"), OUT("x") };
+static const RadParamSpec   pMhcHead[]       = { P_INT("M"), P_INT("n"), P_INT("hc"),
+                                                 P_F64("eps"), P_F64("hc_eps"), P_INTO("eps_outside"), P_STR("dtype") };
+static const RadOperandSpec oMhcHead[]       = { OPD("h"), WGT("fn"), WGT("scale"), WGT("base"), OUT("x") };
+static const RadParamSpec   pStreamGate[]    = { P_INT("M"), P_INT("n"), P_INT("hc"), P_F64("eps"),
+                                                 P_F64("gate_eps"), P_STR("dtype") };
+static const RadOperandSpec oStreamGate[]    = { OPD("h"), OPD("k"), OPD("v"), WGT("w"), OUT("out"), OPD_O("mask") };
+
+static const RadParamSpec   pConvPrep[]      = { P_INT("M"), P_INT("head_k"), P_INT("head_v"),
+                                                 P_CHUNK("chunk"), P_INT("conv_width"),
+                                                 P_F64O("l2_eps"), P_F64O("softplus_thr") };
+static const RadOperandSpec oConvPrep[]      = { OPD("x"), WGT("w"), WGT_O("b"), WGT("A_log"), WGT("dt_bias"),
+                                                 INOUT("conv_state"), OPD("cu"), OPD_O("a"), OPD_O("b_gate"),
+                                                 OPD_O("cache_idx"), OPD_O("has_init"),
+                                                 OUT("q"), OUT("k"), OUT("v"), OUT("g"), OUT("beta") };
+static const RadParamSpec   pConvUpdate[]    = { P_INT("q_len"), P_INT("head_k"), P_INT("head_v"),
+                                                 P_INT("conv_width"), P_INTO("max_query_len") };
+static const RadOperandSpec oConvUpdate[]    = { OPD("x"), WGT("w"), WGT_O("b"), INOUT("conv_state"),
+                                                 OPD("state_idx"), OPD("num_accepted"), OPD("cu"),
+                                                 OUT("q"), OUT("k"), OUT("v") };
+static const RadOperandSpec oConvUpdateTree[]= { OPD("x"), WGT("w"), WGT_O("b"), INOUT("conv_state"),
+                                                 OPD("state_idx"), OPD("num_accepted"), OPD("cu"),
+                                                 OUT("q"), OUT("k"), OUT("v"), OPD("spec_parent") };
+static const RadParamSpec   pKkt[]           = { P_INT("M"), P_INT("head_k"), P_CHUNK("chunk") };
+static const RadOperandSpec oKkt[]           = { OPD("k"), OPD("beta"), OPD("g"), OPD("cu"), OUT("A") };
+static const RadParamSpec   pChunkScan[]     = { P_INT("M"), P_INT("head_k"), P_INT("head_v"),
+                                                 P_CHUNK("chunk"), P_F64O("scale"), P_INTO("state_fp16") };
+static const RadOperandSpec oChunkScan[]     = { OPD("q"), OPD("k"), OPD("v"), OPD("A"), OPD("g"), OPD("beta"),
+                                                 OPD_O("h0"), OPD("cu"), OUT("o"), OUT_O("ht"), OPD_O("state_idx") };
+static const RadParamSpec   pRecurrent[]     = { P_INT("q_len"), P_INT("head_k"), P_INT("head_v"),
+                                                 P_INTO("n_head_v"), P_F64O("scale"), P_F64O("eps"),
+                                                 P_F64O("l2_eps"), P_F64O("softplus_thr"), P_STRO("act"),
+                                                 P_INTO("state_fp16"), P_STRO("state_form") };
+static const RadOperandSpec oRecurrent[]     = { OPD("q"), OPD("k"), OPD("v"), OPD("a"), OPD("b"),
+                                                 WGT("A_log"), WGT("dt_bias"), INOUT("state"), OPD("state_idx"),
+                                                 OPD("num_accepted"), OPD("cu"), OPD_O("z"), WGT_O("norm_w"),
+                                                 OUT("o"), OUT_O("o_q"), OUT_O("o_scale") };
+static const RadOperandSpec oRecurrentTree[] = { OPD("q"), OPD("k"), OPD("v"), OPD("a"), OPD("b"),
+                                                 WGT("A_log"), WGT("dt_bias"), INOUT("state"), OPD("state_idx"),
+                                                 OPD("num_accepted"), OPD("cu"), OPD_O("z"), WGT_O("norm_w"),
+                                                 OUT("o"), OUT_O("o_q"), OUT_O("o_scale"), OPD("spec_parent") };
+static const RadParamSpec   pConvRecurrent[] = { P_INT("q_len"), P_INT("head_k"), P_INT("head_v"),
+                                                 P_INT("conv_width"), P_INTO("n_head_v"), P_F64O("scale"),
+                                                 P_F64O("eps"), P_F64O("l2_eps"), P_F64O("softplus_thr"),
+                                                 P_STRO("act"), P_INTO("state_fp16"), P_STRO("state_form") };
+static const RadOperandSpec oConvRecurrent[] = { OPD("x"), WGT("conv_w"), WGT_O("conv_b"), INOUT("conv_state"),
+                                                 OPD("conv_idx"), OPD("a"), OPD("b"), WGT("A_log"), WGT("dt_bias"),
+                                                 INOUT("state"), OPD("state_idx"), OPD("num_accepted"), OPD("cu"),
+                                                 OPD("z"), WGT("norm_w"), OUT("o"), OUT_O("o_q"), OUT_O("o_scale") };
+static const RadOperandSpec oConvRecTree[]   = { OPD("x"), WGT("conv_w"), WGT_O("conv_b"), INOUT("conv_state"),
+                                                 OPD("conv_idx"), OPD("a"), OPD("b"), WGT("A_log"), WGT("dt_bias"),
+                                                 INOUT("state"), OPD("state_idx"), OPD("num_accepted"), OPD("cu"),
+                                                 OPD("z"), WGT("norm_w"), OUT("o"), OUT_O("o_q"), OUT_O("o_scale"),
+                                                 OPD("spec_parent") };
+static const RadParamSpec   pGatedNorm[]     = { P_INT("M"), P_INT("channels"), P_F64("eps"), P_STR("act") };
+static const RadOperandSpec oGatedNorm[]     = { OPD("x"), OPD("z"), WGT("w"), OUT("o") };
+static const RadParamSpec   pConv1dDw[]      = { P_INT("M"), P_INT("n"), P_INT("k"), P_INTO("cu_div"), P_STR("dtype") };
+static const RadOperandSpec oConv1dDw[]      = { OPD("x"), WGT("w"), OPD("cu_seqlens"), OUT("y"), WGT_O("b") };
+
+static const RadParamSpec   pRouter[]              = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"), P_INT("norm"), P_STR("dtype") };
+static const RadOperandSpec oRouter[]              = { OPD("logits"), OUT("expert_ids"), OUT("expert_w") };
+static const RadParamSpec   pRouterSigmoid[]       = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"), P_INT("norm"),
+                                                       P_F64("route_scale"), P_STR("dtype") };
+static const RadOperandSpec oRouterSigmoid[]       = { OPD("logits"), WGT("bias"), OUT("ids"), OUT("weights") };
+static const RadParamSpec   pRouterScored[]        = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"), P_INT("norm"),
+                                                       P_F64("route_scale"), P_STR("score"), P_STR("dtype") };
+static const RadParamSpec   pRouterSigmoidGroup[]  = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
+                                                       P_INT("n_group"), P_INT("topk_group"), P_INT("norm"),
+                                                       P_F64("route_scale"), P_STR("dtype") };
+static const RadParamSpec   pScatter[]             = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
+                                                       P_INTO("expert_base"), P_STRO("protect") };
+static const RadOperandSpec oScatter[]             = { OPD("expert_ids"), OUT("sorted_tok"),
+                                                       OUT("expert_offset"), OUT("expert_count") };
+static const RadParamSpec   pRouterTopkScatter[]   = { P_INT("M"), P_INT("n_expert"), P_INTO("n_local"),
+                                                       P_INT("top_k"), P_INT("norm"), P_STR("dtype"),
+                                                       P_INTO("expert_base"), P_STRO("protect") };
+static const RadOperandSpec oRouterTopkScatter[]   = { OPD("logits"), OUT("expert_ids"), OUT("expert_w"),
+                                                       OUT("sorted_tok"), OUT("expert_offset"), OUT("expert_count") };
+static const RadParamSpec   pRouterGemmScatter[]   = { P_INT("M"), P_INT("K"), P_INT("n_expert"), P_INTO("n_local"),
+                                                       P_INT("top_k"), P_INT("norm"), P_STR("dtype"),
+                                                       P_INTO("expert_base"), P_STRO("protect") };
+static const RadOperandSpec oRouterGemmScatter[]   = { OPD("a"), WGT("b"), WGT_O("gate_b"), OUT("logits"),
+                                                       OUT("expert_ids"), OUT("expert_w"), OUT("sorted_tok"),
+                                                       OUT("expert_offset"), OUT("expert_count"), OUT_O("gate") };
+static const RadParamSpec   pMoeGather[]           = { P_INT("M"), P_INT("n"), P_INT("top_k"), P_STR("dtype"), P_STRO("act") };
+static const RadOperandSpec oMoeGather[]           = { OPD("y_expert"), OPD("expert_w"), OPD("sorted_tok"),
+                                                       OPD_O("shared"), OPD_O("shared_gate"), OUT("y") };
+static const RadParamSpec   pMoeGemm[]             = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"),
+                                                       P_INT("top_k"), P_STR("a_order"), P_STR("dtype") };
+static const RadOperandSpec oMoeGemm[]             = { OPD("a"), WTAB("w"), OPD("sorted_tok"), OPD("expert_offset"), OUT("y") };
+static const RadParamSpec   pMoeGemmQ[]            = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"),
+                                                       P_INT("top_k"), P_INT("group"), P_STR("a_order"), P_STR("dtype"),
+                                                       P_INTO("N_odd"), P_INTO("K_odd"), P_INTO("parts"), P_INTO("a_group") };
+static const RadOperandSpec oMoeGemmQ[]            = { OPD("a"), OPD_O("a_scale"), WTAB("w"), WTAB("w_scale"),
+                                                       OPD("sorted_tok"), OPD("expert_offset"),
+                                                       WTAB("w_odd"), WTAB("w_odd_scale"), OUT("y"), OPD_O("split") };
+static const RadParamSpec   pMoeGemmQMod4[]        = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"),
+                                                       P_INT("top_k"), P_INT("group"), P_STR("a_order"), P_STR("dtype"),
+                                                       P_INTO("N_1"), P_INTO("K_1"), P_INTO("N_2"), P_INTO("K_2"),
+                                                       P_INTO("N_3"), P_INTO("K_3"), P_INTO("parts"), P_INTO("a_group") };
+static const RadOperandSpec oMoeGemmQMod4[]        = { OPD("a"), OPD_O("a_scale"), WTAB("w"), WTAB("w_scale"),
+                                                       OPD("sorted_tok"), OPD("expert_offset"),
+                                                       WTAB("w_1"), WTAB("w_1_scale"), WTAB("w_2"), WTAB("w_2_scale"),
+                                                       WTAB("w_3"), WTAB("w_3_scale"), OUT("y"), OPD_O("split") };
+
 static const RadOpSchema kBwSchemas[] = {
     { "rmsnorm",                ARR(pRmsnorm),         ARR(oRmsnorm),         "RMSNorm on Blackwell sm_120." },
     { "rmsnorm_add",            ARR(pRmsnormAdd),      ARR(oRmsnormAdd),      "Fused residual add + RMSNorm on Blackwell sm_120." },
@@ -275,8 +437,59 @@ static const RadOpSchema kBwSchemas[] = {
     { "sample_logprobs",        ARR(pLogprobs),        ARR(oLogprobs),        "Raw distribution logprobs summary on Blackwell sm_120." },
     { "hc_project",             ARR(pHcProject),       ARR(oHcProject),       "Control-vector projection & CAST conditional probe on Blackwell sm_120." },
     { "hc_cast_route",          ARR(pHcCastRoute),     ARR(oHcCastRoute),     "CAST v3+ ridge router (full-stream + OOD whitening) on Blackwell sm_120." },
-    { "hc_cast_add",            ARR(pHcCastAdd),       ARR(oHcCastAdd),       "CAST v3+ steering injection (norm-preserving + target-cos + token gates) on Blackwell sm_120." },
+    { "hc_cast_add",            ARR(pHcCastAdd),       ARR(oHcCastAdd),       "CAST v3+ steering injection (norm-preserving + target-cos + geodesic-cos + token gates) on Blackwell sm_120." },
     { "hc_token_gate_eval",     ARR(pHcTokenGateEval), ARR(oHcTokenGateEval), "CAST v3+ commit-only Leaky-PID & soft-ramp token gate evaluator on Blackwell sm_120." },
+    /* Wave B1: Elem / Norm / RoPE */
+    { "rmsnorm_p",              ARR(pLayernorm),       ARR(oUnary),           "Weightless RMSNorm on Blackwell sm_120." },
+    { "scale",                  ARR(pMnD),             ARR(oScale),           "Scalar tensor scale on Blackwell sm_120." },
+    { "sigmoid",                ARR(pMnD),             ARR(oUnary),           "Elementwise sigmoid on Blackwell sm_120." },
+    { "silu",                   ARR(pMnD),             ARR(oUnary),           "Elementwise SiLU on Blackwell sm_120." },
+    { "gelu",                   ARR(pMnD),             ARR(oUnary),           "Exact erf GeLU on Blackwell sm_120." },
+    { "gelu_tanh",              ARR(pMnD),             ARR(oUnary),           "Tanh GeLU approximation on Blackwell sm_120." },
+    { "clamp",                  ARR(pMnD),             ARR(oClamp),           "Scalar-bounds clamp on Blackwell sm_120." },
+    { "logit_softcap",          ARR(pMnCap),           ARR(oUnary),           "Final-logit softcap on Blackwell sm_120." },
+    { "scatter_rows",           ARR(pMnD),             ARR(oScatterRows),     "Row scatter on Blackwell sm_120." },
+    { "rope_rows",              ARR(pRope),            ARR(oRope),            "Row-form RoPE on Blackwell sm_120." },
+    { "ds41_rope_rows",         ARR(pDs41RopeRows),    ARR(oDs41RopeRows),    "Table-driven row-form RoPE on Blackwell sm_120." },
+    { "rope_table",             ARR(pRopeTable),       ARR(oRopeTable),       "Position-indexed cos/sin RoPE table on Blackwell sm_120." },
+    { "qk_norm_rope",           ARR(pQkNormRope),      ARR(oQkNormRope),      "Per-head QK RMSNorm + RoPE on Blackwell sm_120." },
+    /* Wave B1: HC=4 & mHC */
+    { "hc_enter",               ARR(pHcWrite),         ARR(oHcEnter),         "Hyper-connections stream entry on Blackwell sm_120." },
+    { "hc_read",                ARR(pHcRead),          ARR(oHcRead),          "Hyper-connections grouped RMSNorm + low-rank gated read on Blackwell sm_120." },
+    { "hc_write",               ARR(pHcWrite),         ARR(oHcWrite),         "Hyper-connections gated stream write on Blackwell sm_120." },
+    { "mhc_pre",                ARR(pMhcPre),          ARR(oMhcPre),          "Manifold HC pre-projection + Sinkhorn mixing + collapse on Blackwell sm_120." },
+    { "mhc_pre_partial",        ARR(pMhcPrePartial),   ARR(oMhcPrePartial),   "Manifold HC column-chunked partial projection on Blackwell sm_120." },
+    { "mhc_pre_finish",         ARR(pMhcPreFinish),    ARR(oMhcPreFinish),    "Manifold HC finish from column-chunked partials on Blackwell sm_120." },
+    { "mhc_post",               ARR(pHcWrite),         ARR(oMhcPost),         "Manifold HC post-projection stream update on Blackwell sm_120." },
+    { "mhc_contract",           ARR(pHcWrite),         ARR(oMhcContract),     "Manifold HC stream mean contraction on Blackwell sm_120." },
+    { "mhc_mix",                ARR(pMhcMix),          ARR(oMhcMix),          "Manifold HC Sinkhorn mixing coefficients on Blackwell sm_120." },
+    { "mhc_collapse",           ARR(pHcWrite),         ARR(oMhcCollapse),     "Manifold HC pre-weighted stream collapse on Blackwell sm_120." },
+    { "mhc_head",               ARR(pMhcHead),         ARR(oMhcHead),         "Manifold HC learned head contraction on Blackwell sm_120." },
+    { "stream_gate_add",        ARR(pStreamGate),      ARR(oStreamGate),      "Stream-gated residual add on Blackwell sm_120." },
+    /* Wave B1: GDN / Linear-Attention / Conv1d */
+    { "gdn_conv_prep",                  ARR(pConvPrep),      ARR(oConvPrep),      "GDN prefill conv + L2-norm + gate cumsum on Blackwell sm_120." },
+    { "gdn_conv_update",                ARR(pConvUpdate),    ARR(oConvUpdate),    "GDN decode rolling conv update on Blackwell sm_120." },
+    { "gdn_conv_update_tree",           ARR(pConvUpdate),    ARR(oConvUpdateTree),"GDN tree-verify rolling conv update on Blackwell sm_120." },
+    { "gdn_kkt_solve",                  ARR(pKkt),           ARR(oKkt),           "GDN chunk KKT triangular inverse solve on Blackwell sm_120." },
+    { "gdn_chunk_scan",                 ARR(pChunkScan),     ARR(oChunkScan),     "GDN register-resident chunked scan on Blackwell sm_120." },
+    { "gdn_recurrent_update",           ARR(pRecurrent),     ARR(oRecurrent),     "GDN decode recurrent update + gated RMSNorm on Blackwell sm_120." },
+    { "gdn_recurrent_update_tree",      ARR(pRecurrent),     ARR(oRecurrentTree), "GDN low-rank tree-verify recurrent update on Blackwell sm_120." },
+    { "gdn_conv_recurrent_update",      ARR(pConvRecurrent), ARR(oConvRecurrent), "GDN fused inline conv + recurrent update on Blackwell sm_120." },
+    { "gdn_conv_recurrent_update_tree", ARR(pConvRecurrent), ARR(oConvRecTree),   "GDN fused inline conv + tree-verify recurrent update on Blackwell sm_120." },
+    { "gdn_gated_rmsnorm",              ARR(pGatedNorm),     ARR(oGatedNorm),     "GDN gated RMSNorm on Blackwell sm_120." },
+    { "conv1d_dw",                      ARR(pConv1dDw),      ARR(oConv1dDw),      "Segment-wise causal depthwise 1D conv on Blackwell sm_120." },
+    /* Wave B1: MoE */
+    { "router_topk",                    ARR(pRouter),             ARR(oRouter),             "Softmax + exact top-k MoE router on Blackwell sm_120." },
+    { "router_sigmoid_topk",            ARR(pRouterSigmoid),      ARR(oRouterSigmoid),      "Sigmoid correction-bias MoE router on Blackwell sm_120." },
+    { "router_scored_topk",             ARR(pRouterScored),       ARR(oRouterSigmoid),      "Scored (sigmoid/sqrtsoftplus/softmax) MoE router on Blackwell sm_120." },
+    { "router_sigmoid_group_topk",      ARR(pRouterSigmoidGroup), ARR(oRouterSigmoid),      "Group-limited sigmoid MoE router on Blackwell sm_120." },
+    { "moe_scatter",                    ARR(pScatter),            ARR(oScatter),            "Zero-scratch stable counting sort by expert on Blackwell sm_120." },
+    { "router_topk_scatter",            ARR(pRouterTopkScatter),  ARR(oRouterTopkScatter),  "Fused router_topk + moe_scatter on Blackwell sm_120." },
+    { "router_gemm_topk_scatter",       ARR(pRouterGemmScatter),  ARR(oRouterGemmScatter),  "Fused router GEMM + opt gate + topk + scatter on Blackwell sm_120." },
+    { "moe_gather",                     ARR(pMoeGather),          ARR(oMoeGather),          "Deterministic ascending-slot MoE gather on Blackwell sm_120." },
+    { "moe_gemm",                       ARR(pMoeGemm),            ARR(oMoeGemm),            "Grouped BF16/F16/F32 MoE expert GEMM on Blackwell sm_120." },
+    { "moe_gemm_q",                     ARR(pMoeGemmQ),           ARR(oMoeGemmQ),           "Grouped quantized MoE GEMM (IQR-V4, i8a8, w4a8, fp8) on Blackwell sm_120." },
+    { "moe_gemm_q_mod4",                ARR(pMoeGemmQMod4),       ARR(oMoeGemmQMod4),       "Grouped 4-class quantized MoE GEMM on Blackwell sm_120." },
 };
 
 /* ================================================================== constraint sets */
@@ -406,6 +619,99 @@ static const RadConstraint cRope[] = {
 static const RadConstraint cNone[] = {
     { "M", RAD_C_GE, 1, nullptr },
 };
+static const RadConstraint cQkNormRope[] = {
+    { "M",        RAD_C_GE, 1, nullptr },
+    { "head_dim", RAD_C_GE, 2, nullptr },
+};
+static const RadConstraint cDs41RopeRows[] = {
+    { "dtype", RAD_C_IN, 0, "bf16,f16,f32" },
+    { "mode",  RAD_C_IN, 0, "neox,gptj" },
+};
+static const RadConstraint cHcRead[] = {
+    { "dtype",   RAD_C_IN, 0,   "bf16,f16,f32" },
+    { "hc",      RAD_C_LE, 16,  nullptr },
+    { "lowrank", RAD_C_LE, 512, nullptr },
+    { "mix",     RAD_C_IN, 0,   "bf16,f16,f32" },
+};
+static const RadConstraint cMhc[] = {
+    { "dtype", RAD_C_IN, 0, "bf16,f16,f32" },
+    { "hc",    RAD_C_GE, 2, nullptr },
+    { "hc",    RAD_C_LE, 8, nullptr },
+};
+static const RadConstraint cStreamGate[] = {
+    { "dtype", RAD_C_IN, 0,  "bf16,f16,f32" },
+    { "hc",    RAD_C_GE, 1,  nullptr },
+    { "hc",    RAD_C_LE, 16, nullptr },
+};
+static const RadConstraint cGdnConvPrep[] = {
+    { "chunk",      RAD_C_EQ, 64,  nullptr },
+    { "head_k",     RAD_C_LE, 128, nullptr },
+    { "conv_width", RAD_C_LE, 17,  nullptr },
+};
+static const RadConstraint cGdnChunk64[] = {
+    { "chunk",  RAD_C_EQ, 64,  nullptr },
+    { "head_k", RAD_C_LE, 128, nullptr },
+};
+static const RadConstraint cGdnChunkScan[] = {
+    { "chunk",  RAD_C_EQ, 64,  nullptr },
+    { "head_k", RAD_C_LE, 128, nullptr },
+    { "head_v", RAD_C_LE, 128, nullptr },
+};
+static const RadConstraint cGdnRec[] = {
+    { "head_k", RAD_C_LE, 128, nullptr },
+    { "head_v", RAD_C_LE, 128, nullptr },
+};
+static const RadConstraint cGdnRecTree[] = {
+    { "head_k", RAD_C_LE, 128, nullptr },
+    { "head_v", RAD_C_LE, 128, nullptr },
+    { "q_len",  RAD_C_LE, 32,  nullptr },
+};
+static const RadConstraint cGdnConvRec[] = {
+    { "head_k",     RAD_C_LE, 128, nullptr },
+    { "head_v",     RAD_C_LE, 128, nullptr },
+    { "conv_width", RAD_C_LE, 17,  nullptr },
+};
+static const RadConstraint cGdnConvRecTree[] = {
+    { "head_k",     RAD_C_LE, 128, nullptr },
+    { "head_v",     RAD_C_LE, 128, nullptr },
+    { "q_len",      RAD_C_LE, 32,  nullptr },
+    { "conv_width", RAD_C_LE, 17,  nullptr },
+};
+static const RadConstraint cGdnConvUp[] = {
+    { "q_len",      RAD_C_GE, 1,  nullptr },
+    { "conv_width", RAD_C_LE, 17, nullptr },
+};
+static const RadConstraint cGdnGatedNorm[] = {
+    { "act", RAD_C_IN, 0, "silu,sigmoid" },
+};
+static const RadConstraint cRouterSigmoid512[] = {
+    { "dtype",    RAD_C_IN, 0,   "bf16,f16,f32" },
+    { "n_expert", RAD_C_LE, 512, nullptr },
+};
+static const RadConstraint cRouterScored[] = {
+    { "score",    RAD_C_IN, 0,   "sigmoid,sqrtsoftplus,softmax" },
+    { "dtype",    RAD_C_IN, 0,   "bf16,f16,f32" },
+    { "n_expert", RAD_C_LE, 512, nullptr },
+};
+static const RadConstraint cMoeGemmIqr[] = {
+    { "dtype", RAD_C_IN,  0,   "i8a8h" },
+    { "group", RAD_C_EQ,  128, nullptr },
+    { "N",     RAD_C_DIV, 16,  nullptr },
+    { "K",     RAD_C_DIV, 128, nullptr },
+};
+static const RadConstraint cMoeGemmI8[] = {
+    { "dtype", RAD_C_IN,  0,   "i8a8,i8a8h" },
+    { "K",     RAD_C_DIV, 128, nullptr },
+};
+static const RadConstraint cMoeGemmW4[] = {
+    { "dtype", RAD_C_IN,  0,   "w4a8" },
+    { "group", RAD_C_EQ,  128, nullptr },
+    { "K",     RAD_C_DIV, 128, nullptr },
+};
+static const RadConstraint cMoeGemmFp8[] = {
+    { "dtype", RAD_C_IN,  0,   "fp8a8,fp8a8f32" },
+    { "K",     RAD_C_DIV, 128, nullptr },
+};
 
 #define BW_ROW_FULL(name_, op_, fam_, doc_, prio_, c_, init_, fn_, scratch_, lay_, relay_, sh_, unlay_, caps_) { \
     name_, op_, fam_, doc_, "any", "bf16,f16,f32",                                                                \
@@ -501,6 +807,66 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_hc_cast_route",          "hc_cast_route",          "norm",   "sm_120 CAST v3+ router",             BW_PRIO_ONLY,       cFloatDt,        bw_rad_hc_cast_route,         bw_shape_hc_cast_route,         0),
     BW_ROW("bw_hc_cast_add",            "hc_cast_add",            "norm",   "sm_120 CAST v3+ steering",           BW_PRIO_ONLY,       cFloatDt,        bw_rad_hc_cast_add,           bw_shape_hc_cast_add,           0),
     BW_ROW("bw_hc_token_gate_eval",     "hc_token_gate_eval",     "norm",   "sm_120 CAST v3+ token gates",        BW_PRIO_ONLY,       cFloatDt,        bw_rad_hc_token_gate_eval,    bw_shape_hc_token_gate_eval,    0),
+
+    /* Wave B1: Elem / Norm / RoPE */
+    BW_ROW("bw_rmsnorm_p",              "rmsnorm_p",              "norm",   "sm_120 weightless RMSNorm",          BW_PRIO_ONLY,       cFloatDt,        bw_rad_rmsnorm_p,             bw_shape_unary,                 0),
+    BW_ROW("bw_scale",                  "scale",                  "elem",   "sm_120 scalar scale",                BW_PRIO_ONLY,       cFloatDt,        bw_rad_scale,                 bw_shape_scale,                 0),
+    BW_ROW("bw_sigmoid",                "sigmoid",                "elem",   "sm_120 sigmoid",                     BW_PRIO_ONLY,       cFloatDt,        bw_rad_sigmoid,               bw_shape_unary,                 0),
+    BW_ROW("bw_silu",                   "silu",                   "elem",   "sm_120 SiLU",                        BW_PRIO_ONLY,       cFloatDt,        bw_rad_silu,                  bw_shape_unary,                 0),
+    BW_ROW("bw_gelu",                   "gelu",                   "elem",   "sm_120 exact erf GeLU",              BW_PRIO_ONLY,       cFloatDt,        bw_rad_gelu,                  bw_shape_unary,                 0),
+    BW_ROW("bw_gelu_tanh",              "gelu_tanh",              "elem",   "sm_120 tanh GeLU",                   BW_PRIO_ONLY,       cFloatDt,        bw_rad_gelu_tanh,             bw_shape_unary,                 0),
+    BW_ROW("bw_clamp",                  "clamp",                  "elem",   "sm_120 scalar clamp",                BW_PRIO_ONLY,       cFloatDt,        bw_rad_clamp,                 bw_shape_clamp,                 0),
+    BW_ROW("bw_logit_softcap",          "logit_softcap",          "elem",   "sm_120 logit softcap",               BW_PRIO_ONLY,       cFloatDt,        bw_rad_logit_softcap,         bw_shape_unary,                 0),
+    BW_ROW("bw_scatter_rows",           "scatter_rows",           "elem",   "sm_120 row scatter",                 BW_PRIO_ONLY,       cFloatDt,        bw_rad_scatter_rows,          bw_shape_scatter_rows,          0),
+    BW_ROW("bw_rope_rows",              "rope_rows",              "attn",   "sm_120 row-form RoPE",               BW_PRIO_ONLY,       cRope,           bw_rad_rope,                  bw_shape_rope,                  0),
+    BW_ROW("bw_ds41_rope_rows",         "ds41_rope_rows",         "attn",   "sm_120 table-driven row-form RoPE",  BW_PRIO_ONLY,       cDs41RopeRows,   bw_rad_ds41_rope_rows,        bw_shape_ds41_rope_rows,        0),
+    BW_ROW("bw_rope_table",             "rope_table",             "attn",   "sm_120 position RoPE table",         BW_PRIO_ONLY,       cFloatDt,        bw_rad_rope_table,            bw_shape_rope_table,            0),
+    BW_ROW("bw_qk_norm_rope",           "qk_norm_rope",           "attn",   "sm_120 QK norm + RoPE",              BW_PRIO_ONLY,       cQkNormRope,     bw_rad_qk_norm_rope,          bw_shape_qk_norm_rope,          0),
+
+    /* Wave B1: HC=4 & mHC */
+    BW_ROW("bw_hc_enter",               "hc_enter",               "norm",   "sm_120 HC stream entry",             BW_PRIO_ONLY,       cFloatDt,        bw_rad_hc_enter,              bw_shape_hc_enter,              0),
+    BW_ROW("bw_hc_read",                "hc_read",                "norm",   "sm_120 HC grouped-norm gated read",  BW_PRIO_ONLY,       cHcRead,         bw_rad_hc_read,               bw_shape_hc_read,               0),
+    BW_ROW("bw_hc_write",               "hc_write",               "norm",   "sm_120 HC gated stream write",       BW_PRIO_ONLY,       cFloatDt,        bw_rad_hc_write,              bw_shape_hc_write,              0),
+    BW_ROW("bw_mhc_pre",                "mhc_pre",                "norm",   "sm_120 mHC Sinkhorn pre",            BW_PRIO_ONLY,       cMhc,            bw_rad_mhc_pre,               bw_shape_mhc_pre,               0),
+    BW_ROW("bw_mhc_pre_partial",        "mhc_pre_partial",        "norm",   "sm_120 mHC pre partial",             BW_PRIO_ONLY,       cMhc,            bw_rad_mhc_pre_partial,       bw_shape_mhc_pre_partial,       0),
+    BW_ROW("bw_mhc_pre_finish",         "mhc_pre_finish",         "norm",   "sm_120 mHC pre finish",              BW_PRIO_ONLY,       cMhc,            bw_rad_mhc_pre_finish,        bw_shape_mhc_pre_finish,        0),
+    BW_ROW("bw_mhc_post",               "mhc_post",               "norm",   "sm_120 mHC post update",             BW_PRIO_ONLY,       cMhc,            bw_rad_mhc_post,              bw_shape_mhc_post,              0),
+    BW_ROW("bw_mhc_contract",           "mhc_contract",           "norm",   "sm_120 mHC stream mean",             BW_PRIO_ONLY,       cMhc,            bw_rad_mhc_contract,          bw_shape_mhc_contract,          0),
+    BW_ROW("bw_mhc_mix",                "mhc_mix",                "norm",   "sm_120 mHC Sinkhorn mix",            BW_PRIO_ONLY,       cMhc,            bw_rad_mhc_mix,               bw_shape_mhc_mix,               0),
+    BW_ROW("bw_mhc_collapse",           "mhc_collapse",           "norm",   "sm_120 mHC weighted collapse",       BW_PRIO_ONLY,       cMhc,            bw_rad_mhc_collapse,          bw_shape_mhc_collapse,          0),
+    BW_ROW("bw_mhc_head",               "mhc_head",               "norm",   "sm_120 mHC head contraction",        BW_PRIO_ONLY,       cMhc,            bw_rad_mhc_head,              bw_shape_mhc_head,              0),
+    BW_ROW("bw_stream_gate_add",        "stream_gate_add",        "norm",   "sm_120 stream-gated residual add",   BW_PRIO_ONLY,       cStreamGate,     bw_rad_stream_gate_add,       bw_shape_stream_gate_add,       0),
+
+    /* Wave B1: GDN / Linear-Attention / Conv1d */
+    BW_ROW("bw_gdn_conv_prep",                  "gdn_conv_prep",                  "gdn",  "sm_120 GDN prefill conv+norm+gate",  BW_PRIO_ONLY, cGdnConvPrep,    bw_rad_gdn_conv_prep,                  bw_shape_gdn_conv_prep,        0),
+    BW_ROW("bw_gdn_conv_update",                "gdn_conv_update",                "gdn",  "sm_120 GDN decode rolling conv",     BW_PRIO_ONLY, cGdnConvUp,      bw_rad_gdn_conv_update,                bw_shape_gdn_conv_update,      0),
+    BW_ROW("bw_gdn_conv_update_tree",           "gdn_conv_update_tree",           "gdn",  "sm_120 GDN tree rolling conv",       BW_PRIO_ONLY, cGdnConvUp,      bw_rad_gdn_conv_update_tree,           bw_shape_gdn_conv_update_tree, 0),
+    BW_ROW("bw_gdn_kkt_solve",                  "gdn_kkt_solve",                  "gdn",  "sm_120 GDN chunk KKT inverse",       BW_PRIO_ONLY, cGdnChunk64,     bw_rad_gdn_kkt_solve,                  bw_shape_gdn_kkt_solve,        0),
+    BW_ROW("bw_gdn_chunk_scan",                 "gdn_chunk_scan",                 "gdn",  "sm_120 GDN chunked scan",            BW_PRIO_ONLY, cGdnChunkScan,   bw_rad_gdn_chunk_scan,                 bw_shape_gdn_chunk_scan,       0),
+    BW_ROW("bw_gdn_recurrent_update",           "gdn_recurrent_update",           "gdn",  "sm_120 GDN decode recurrence",       BW_PRIO_ONLY, cGdnRec,         bw_rad_gdn_recurrent_update,           bw_shape_gdn_recurrent,        0),
+    BW_ROW("bw_gdn_recurrent_update_tree",      "gdn_recurrent_update_tree",      "gdn",  "sm_120 GDN tree recurrence",         BW_PRIO_ONLY, cGdnRecTree,     bw_rad_gdn_recurrent_update_tree,      bw_shape_gdn_recurrent_tree,   0),
+    BW_ROW("bw_gdn_conv_recurrent_update",      "gdn_conv_recurrent_update",      "gdn",  "sm_120 GDN fused conv+recurrence",   BW_PRIO_ONLY, cGdnConvRec,     bw_rad_gdn_conv_recurrent_update,      bw_shape_gdn_conv_rec,         0),
+    BW_ROW("bw_gdn_conv_recurrent_update_tree", "gdn_conv_recurrent_update_tree", "gdn",  "sm_120 GDN fused tree conv+rec",     BW_PRIO_ONLY, cGdnConvRecTree, bw_rad_gdn_conv_recurrent_update_tree, bw_shape_gdn_conv_rec_tree,    0),
+    BW_ROW("bw_gdn_gated_rmsnorm",              "gdn_gated_rmsnorm",              "gdn",  "sm_120 GDN gated RMSNorm",           BW_PRIO_ONLY, cGdnGatedNorm,   bw_rad_gdn_gated_rmsnorm,              bw_shape_gdn_gated_rmsnorm,    0),
+    BW_ROW("bw_conv1d_dw",                      "conv1d_dw",                      "elem", "sm_120 causal depthwise 1D conv",    BW_PRIO_ONLY, cFloatDt,        bw_rad_conv1d_dw,                      bw_shape_conv1d_dw,            0),
+
+    /* Wave B1: MoE */
+    BW_ROW("bw_router_topk",                    "router_topk",                    "moe",  "sm_120 softmax top-k router",        BW_PRIO_ONLY,      cFloatDt,          bw_rad_router_topk,               bw_shape_router_topk,          0),
+    BW_ROW("bw_router_sigmoid_topk",            "router_sigmoid_topk",            "moe",  "sm_120 sigmoid bias router",         BW_PRIO_ONLY,      cRouterSigmoid512, bw_rad_router_sigmoid_topk,       bw_shape_router_sigmoid,       0),
+    BW_ROW("bw_router_scored_topk",             "router_scored_topk",             "moe",  "sm_120 scored bias router",          BW_PRIO_ONLY,      cRouterScored,     bw_rad_router_scored_topk,        bw_shape_router_sigmoid,       0),
+    BW_ROW("bw_router_sigmoid_group_topk",      "router_sigmoid_group_topk",      "moe",  "sm_120 group-limited sigmoid router",BW_PRIO_ONLY,      cRouterSigmoid512, bw_rad_router_sigmoid_group_topk, bw_shape_router_sigmoid_group, 0),
+    BW_ROW("bw_moe_scatter",                    "moe_scatter",                    "moe",  "sm_120 stable counting sort",        BW_PRIO_ONLY,      cNone,             bw_rad_moe_scatter,               bw_shape_moe_scatter,          0),
+    BW_ROW("bw_router_topk_scatter",            "router_topk_scatter",            "moe",  "sm_120 fused router+scatter",        BW_PRIO_ONLY,      cFloatDt,          bw_rad_router_topk_scatter,       bw_shape_router_topk_scatter,  0),
+    BW_ROW("bw_router_gemm_topk_scatter",       "router_gemm_topk_scatter",       "moe",  "sm_120 fused router GEMM+scatter",   BW_PRIO_ONLY,      cFloatDt,          bw_rad_router_gemm_topk_scatter,  bw_shape_router_gemm_scatter,  0),
+    BW_ROW_EX("bw_moe_gather",                  "moe_gather",                     "moe",  "sm_120 ascending-slot MoE gather",   BW_PRIO_ONLY,      cFloatDt,          nullptr, bw_rad_moe_gather, bw_rad_moe_gather_scratch, bw_shape_moe_gather, 0),
+    BW_ROW("bw_moe_gemm",                       "moe_gemm",                       "moe",  "sm_120 grouped BF16/F16/F32 MoE",    BW_PRIO_ONLY,      cFloatDt,          bw_rad_moe_gemm,                  bw_shape_moe_gemm,             0),
+    BW_ROW_FULL("bw_moe_gemm_iqr",              "moe_gemm_q",                     "moe",  "sm_120 IQR-V4 grouped MoE GEMM",     BW_PRIO_GEMM_IQR,  cMoeGemmIqr,       nullptr, bw_rad_moe_gemm_iqr,      nullptr, bw_rad_layout_moe_iqr,      bw_rad_relayout_moe_iqr,      nullptr,                  bw_rad_unrelayout_moe_iqr,      0),
+    BW_ROW_FULL("bw_moe_gemm_iqr_mod4",         "moe_gemm_q_mod4",                "moe",  "sm_120 IQR-V4 4-class MoE GEMM",     BW_PRIO_GEMM_IQR,  cMoeGemmIqr,       nullptr, bw_rad_moe_gemm_iqr_mod4, nullptr, bw_rad_layout_moe_iqr_mod4, bw_rad_relayout_moe_iqr_mod4, nullptr,                  bw_rad_unrelayout_moe_iqr_mod4, 0),
+    BW_ROW_FULL("bw_moe_gemm_i8a8",             "moe_gemm_q",                     "moe",  "sm_120 INT8/IQ8R grouped MoE GEMM",  BW_PRIO_GEMM_I8,   cMoeGemmI8,    nullptr, bw_rad_moe_gemm_i8a8,     nullptr, bw_rad_layout_moe_i8,       bw_rad_relayout_moe_i8,       bw_shape_moe_gemm_q,      bw_rad_unrelayout_moe_i8,       0),
+    BW_ROW_FULL("bw_moe_gemm_i8a8_mod4",        "moe_gemm_q_mod4",                "moe",  "sm_120 INT8/IQ8R 4-class MoE GEMM",  BW_PRIO_GEMM_I8,   cMoeGemmI8,    nullptr, bw_rad_moe_gemm_i8a8_mod4,nullptr, bw_rad_layout_moe_i8_mod4,  bw_rad_relayout_moe_i8_mod4,  bw_shape_moe_gemm_q_mod4, bw_rad_unrelayout_moe_i8_mod4,  0),
+    BW_ROW("bw_moe_gemm_w4a8",                  "moe_gemm_q",                     "moe",  "sm_120 INT4-A8 grouped MoE GEMM",    BW_PRIO_GEMM_QUANT,cMoeGemmW4,    bw_rad_moe_gemm_w4a8,             bw_shape_moe_gemm_q,           0),
+    BW_ROW("bw_moe_gemm_fp8",                   "moe_gemm_q",                     "moe",  "sm_120 FP8 grouped MoE GEMM",        BW_PRIO_GEMM_QUANT,cMoeGemmFp8,   bw_rad_moe_gemm_fp8,              bw_shape_moe_gemm_q,           0),
+    BW_ROW("bw_moe_gemm_fp8_mod4",              "moe_gemm_q_mod4",                "moe",  "sm_120 FP8 4-class MoE GEMM",        BW_PRIO_GEMM_QUANT,cMoeGemmFp8,   bw_rad_moe_gemm_fp8_mod4,         bw_shape_moe_gemm_q_mod4,      0),
 };
 
 extern "C" {

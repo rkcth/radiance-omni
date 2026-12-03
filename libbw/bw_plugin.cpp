@@ -64,7 +64,7 @@ extern "C" int rad_plugin_open(void) {
     bool has_amd_gpu = false;
     while (const dirent* e = readdir(d)) {
         if (e->d_name[0] == '.') continue;
-        char path[256];
+        char path[320];
         std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/topology/nodes/%s/properties", e->d_name);
         FILE* f = std::fopen(path, "r");
         if (!f) continue;
