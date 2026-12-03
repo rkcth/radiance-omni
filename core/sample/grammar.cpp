@@ -190,11 +190,12 @@ bool append_gbnf_quoted(std::string& out, const std::string& s, std::string* err
         else if (c < 0x20 || c == 0x7f) { append_hex2(out, c); ++i; }
         else if (c < 0x80)  { out.push_back((char)c); ++i; }
         else {
-            /* Validate UTF-8 multi-byte sequence before copying verbatim into GBNF literal. */
+            /* Validate UTF-8 multi-byte sequence and Unicode scalar range before copying verbatim. */
             size_t len = 0;
-            if      ((c & 0xE0) == 0xC0) len = 2;
-            else if ((c & 0xF0) == 0xE0) len = 3;
-            else if ((c & 0xF8) == 0xF0) len = 4;
+            uint32_t cp = 0;
+            if      ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1Fu; }
+            else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0Fu; }
+            else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07u; }
             else {
                 if (err) *err = "invalid UTF-8 byte in grammar literal";
                 return false;
@@ -204,10 +205,19 @@ bool append_gbnf_quoted(std::string& out, const std::string& s, std::string* err
                 return false;
             }
             for (size_t k = 1; k < len; ++k) {
-                if (((uint8_t)s[i + k] & 0xC0) != 0x80) {
+                const uint8_t bk = (uint8_t)s[i + k];
+                if ((bk & 0xC0) != 0x80) {
                     if (err) *err = "invalid UTF-8 continuation byte in grammar literal";
                     return false;
                 }
+                cp = (cp << 6) | (bk & 0x3Fu);
+            }
+            const bool overlong = (len == 2 && cp < 0x80u) ||
+                                  (len == 3 && cp < 0x800u) ||
+                                  (len == 4 && cp < 0x10000u);
+            if (overlong || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+                if (err) *err = "invalid Unicode scalar value in grammar literal";
+                return false;
             }
             out.append(s, i, len);
             i += len;
@@ -361,6 +371,8 @@ private:
             if (!is_hex(c)) return fail(RAD_E_INVAL, "invalid hex escape in regex");
             v = (v << 4) | (uint32_t)hex_val(c);
         }
+        if (digits == 4 && v >= 0xD800u && v <= 0xDFFFu)
+            return fail(RAD_E_INVAL, "UTF-16 surrogate escape is not a valid Unicode scalar");
         *out_cp = v;
         return RAD_OK;
     }

@@ -1986,7 +1986,7 @@ const ShowRow kShow[] = {
     { "--preempt-wait-ms",    [](const Config& c) { return num(c.preempt_wait_ms); } },
     { "--cache-aware-window", [](const Config& c) {
           return c.cache_aware_window > 0 ? num(c.cache_aware_window) : std::string("0 (off)"); } },
-    { "--cache-aware-threshold", [](const Config& c) { return std::to_string(c.cache_aware_threshold); } },
+    { "--cache-aware-threshold", [](const Config& c) { return fnum(c.cache_aware_threshold); } },
     { "--cache-aware-max-skips", [](const Config& c) { return num(c.cache_aware_max_skips); } },
     { "--long-prefill-token-threshold", [](const Config& c) {
           return c.long_prefill_token_threshold > 0 ? num(c.long_prefill_token_threshold)

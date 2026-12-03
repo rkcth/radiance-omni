@@ -9212,6 +9212,113 @@ TEST(oai_chat_guided_fields_work_with_real_chat_template_bridge) {
         CHECK_EQ(refine.sp.grammar, branch0.sp.grammar);
         CHECK_EQ(refine.sp.grammar_prefix, branch0.sp.grammar_prefix);
         CHECK(refine.sp.grammar.find("user-grammar-user-grammar-") == std::string::npos);
+
+        /* TTC refine with reasoning_format: "none" must keep raw unwrapped grammar. */
+        reply_idx = 0;
+        const size_t before_rf_none = f_ttc.sched.seen.size();
+        const HttpResponse tr_none = f_ttc.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"pick"}],
+            "reasoning_format":"none",
+            "guided_choice":["yes","no"],
+            "ttc":{"mode":"refine","n":2}
+        })");
+        REQUIRE_EQ(tr_none.status, 200);
+        REQUIRE(f_ttc.sched.seen.size() >= before_rf_none + 3u);
+        const Request& rf_none_branch = f_ttc.sched.seen[before_rf_none];
+        const Request& rf_none_refine = f_ttc.sched.seen.back();
+        CHECK(rf_none_branch.sp.grammar_prefix.empty());
+        CHECK(rf_none_refine.sp.grammar_prefix.empty());
+        CHECK_EQ(rf_none_refine.sp.grammar, rf_none_branch.sp.grammar);
+
+        /* TTC refine with continue_final_message: true must align refine's grammar_prefix to a
+         * fresh assistant generation_prompt (NOT the continued assistant prefill). */
+        reply_idx = 0;
+        const size_t before_cont = f_ttc.sched.seen.size();
+        const HttpResponse tr_cont = f_ttc.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"pick"},{"role":"assistant","content":"y"}],
+            "continue_final_message":true,
+            "guided_choice":["yes","no"],
+            "ttc":{"mode":"refine","n":2}
+        })");
+        REQUIRE_EQ(tr_cont.status, 200);
+        REQUIRE(f_ttc.sched.seen.size() >= before_cont + 3u);
+        const Request& cont_refine = f_ttc.sched.seen.back();
+        CHECK(cont_refine.sp.grammar_prefix.find("<think>") != std::string::npos);
+        CHECK(cont_refine.sp.grammar.find("user-grammar-user-grammar-") == std::string::npos);
+
+        /* Empty generation_prompt with framed ChatFormat (like Inkling-2 message_open +
+         * content_open): TTC refine must wrap exactly once, never double-wrapping! */
+        {
+            const std::string empty_gp_tmpl =
+                "{%- for m in messages -%}"
+                "<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n"
+                "{%- endfor -%}";
+            VocabBuild evb;
+            evb.tokens = { "<unk>", "<|im_end|>", "<|im_start|>", "<|message_model|>",
+                           "<|content_thinking|>", "<|content_text|>", "<|end_message|>" };
+            evb.types  = { RAD_TT_UNKNOWN, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL,
+                           RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL };
+            for (int c = 1; c < 128; ++c) {
+                evb.tokens.push_back(std::string(1, (char)c));
+                evb.types.push_back(RAD_TT_NORMAL);
+            }
+            evb.bos = -1;
+            evb.eos = 1;
+            evb.chat_template = empty_gp_tmpl;
+            Vocab evocab;
+            REQUIRE_EQ(evocab.load(std::move(evb)), RAD_OK);
+
+            SimpleVocab evv;
+            evv.add("<unk>");
+            evv.add("<|im_end|>", /*eog=*/true);
+            evv.add("<|im_start|>");
+            evv.add("<|message_model|>");
+            evv.add("<|content_thinking|>");
+            evv.add("<|content_text|>");
+            evv.add("<|end_message|>");
+            for (int c = 1; c < 128; ++c) evv.add(std::string(1, (char)c));
+
+            RadChatFormat fmt{};
+            fmt.struct_size        = sizeof(fmt);
+            fmt.message_open       = "<|message_model|>";
+            fmt.reasoning_open     = "<|content_thinking|>";
+            fmt.reasoning_close    = "<|end_message|>";
+            fmt.reasoning_anywhere = 1;
+            fmt.content_open       = "<|content_text|>";
+            fmt.content_close      = "<|end_message|>";
+            server::ChatTemplateBridge echat;
+            REQUIRE_EQ(echat.init(evocab, &fmt, "test-framed"), RAD_OK);
+            server::GrammarBridge egram(&evv);
+
+            Fixture fe(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+                o.ttc.mode = TtcMode::Refine;
+                o.ttc.max_n = 2;
+                o.ttc.elastic = false;
+                d.chat = &echat;
+                d.grammar = &egram;
+            } });
+            int ei = 0;
+            fe.sched.reply_for = [&](const std::vector<int32_t>&) -> std::string {
+                return (ei++ == 0) ? "<|message_model|><|content_text|>yes<|end_message|>"
+                                   : "<|message_model|><|content_text|>no<|end_message|>";
+            };
+            const HttpResponse er = fe.post("/v1/chat/completions", R"({
+                "model":"test-model",
+                "messages":[{"role":"user","content":"pick"}],
+                "max_tokens":128,
+                "guided_choice":["yes","no"],
+                "ttc":{"mode":"refine","n":2}
+            })");
+            REQUIRE_EQ(er.status, 200);
+            REQUIRE(fe.sched.seen.size() >= 3u);
+            const Request& eb0 = fe.sched.seen[0];
+            const Request& erf = fe.sched.seen.back();
+            CHECK(eb0.sp.grammar_prefix.empty());
+            CHECK_EQ(erf.sp.grammar, eb0.sp.grammar);
+            CHECK(erf.sp.grammar.find("user-grammar-user-grammar-") == std::string::npos);
+        }
     }
 
     /* stop_token_ids stays hard-capped at 256 even when lim.max_stops == INT64_MAX (precheck). */

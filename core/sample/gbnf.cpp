@@ -1248,11 +1248,7 @@ static int program_for_impl(const std::string& text, const std::string& root,
     /* Keyed on (vocab_fingerprint, root, text) inside the vocabulary's own bounded LRU cache.
      * Compute the key outside `C.mu` so large grammar texts do not contend on the cache lock. */
     VocabGbnf& C = gbnf_cache_for(vocab);
-    uint64_t fp = 0;
-    {
-        std::lock_guard<std::mutex> lk(C.mu);
-        fp = vocab_fp_locked(C, vocab);
-    }
+    const uint64_t fp = gbnf_vocab_fingerprint(vocab);
     ProgramKey key = ProgramKey::make(fp, root, text);
     {
         std::lock_guard<std::mutex> lk(C.mu);

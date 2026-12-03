@@ -455,7 +455,7 @@ int vet_keys(const json& body, Endpoint ep, const OaiLimits& lim,
                 return RAD_E_UNSUPPORTED;
             }
         }
-        if (!guarded) unknown.push_back(k);
+        if (!guarded && unknown.size() < 64) unknown.push_back(k);
     }
     if (!unknown.empty()) {
         const std::string joined = format_ignored_fields_header(unknown);
@@ -2884,6 +2884,10 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     out->sp.grammar_lazy     = render.grammar_lazy;
     out->sp.grammar_triggers = render.grammar_triggers;
     out->sp.grammar_prefix   = render.grammar_raw ? std::string() : render.generation_prompt;
+    out->ttc_raw_grammar     = opt.grammar;
+    out->ttc_json_schema     = opt.json_schema;
+    out->ttc_reasoning_format = opt.reasoning_format;
+    out->ttc_enable_thinking = opt.enable_thinking;
     out->reply_parser        = render.parser;
     out->preserved_tokens    = render.preserved_tokens;
     out->parse_tools         = out->tools_present && render.parser != nullptr;

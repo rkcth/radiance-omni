@@ -198,6 +198,13 @@ struct OaiRequest {
     std::string       reasoning_effort;
     /* Bounded verbatim text of the last user message, for native TTC classification & judging. */
     std::string       ttc_user_prompt;
+    /* Original unwrapped grammar constraint and thinking options for internal TTC refine
+     * synthesis so refine never double-wraps already-wrapped grammars (even on empty
+     * generation_prompt formats) and stays aligned with enable_thinking / reasoning_format. */
+    std::string       ttc_raw_grammar;
+    std::string       ttc_json_schema;
+    std::string       ttc_reasoning_format;
+    bool              ttc_enable_thinking = true;
     TtcRequestOptions ttc;
 
     /* Unrecognized top-level request JSON keys ignored under lenient mode (default), reported

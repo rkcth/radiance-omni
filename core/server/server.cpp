@@ -2117,8 +2117,10 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
 
     /* Preserve user's structured-output grammar and use low temperature for crisp synthesis.
      * Lazy tool-call grammars are dropped (refine synthesizes prose, not forced tool calls).
-     * Already template-wrapped grammars (`!grammar_prefix.empty()`) are kept verbatim and NOT
-     * re-passed through `opt.grammar`, avoiding double-wrapping on reasoning/framed formats. */
+     * Re-render from the original unwrapped constraint (`ttc_raw_grammar` / `ttc_json_schema`)
+     * with the user's effective `enable_thinking` and `reasoning_format` so refine never
+     * double-wraps (even on empty-generation_prompt formats) and aligns `grammar_prefix` cleanly
+     * even after `enable_thinking: false` or `continue_final_message: true`. */
     refine_req->sp = r.sp;
     refine_req->sp.temp = std::min(r.sp.temp, 0.3f);
     refine_req->sp.min_tokens = 0;
@@ -2131,15 +2133,21 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
         refine_req->sp.grammar_prefix.clear();
     }
 
-    const bool has_unwrapped_raw_grammar =
-        !refine_req->sp.grammar.empty() && refine_req->sp.grammar_prefix.empty();
+    const bool has_orig_constraint =
+        !refine_req->sp.grammar_lazy &&
+        (!r.ttc_raw_grammar.empty() || !r.ttc_json_schema.empty());
 
     std::string rendered;
     if (deps_.chat) {
         json msgs = json::array({ json{ { "role", "user" }, { "content", prompt_text } } });
         ChatRenderOptions opt;
         opt.add_generation_prompt = true;
-        if (has_unwrapped_raw_grammar) opt.grammar = refine_req->sp.grammar;
+        opt.enable_thinking       = r.ttc_enable_thinking;
+        opt.reasoning_format      = r.ttc_reasoning_format;
+        if (has_orig_constraint) {
+            opt.grammar     = r.ttc_raw_grammar;
+            opt.json_schema = r.ttc_json_schema;
+        }
         opt.quiet = true;
         ChatRender render;
         std::string why;
@@ -2155,19 +2163,29 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
             }
             if (render.think_starts_open && !render.think_close.empty())
                 refine_req->stops_after = render.think_close;
-            if (has_unwrapped_raw_grammar && !render.grammar.empty() && !render.grammar_raw) {
-                std::shared_ptr<const GbnfProgram> compiled;
-                bool ok = true;
-                if (deps_.grammar) {
-                    std::string gwhy;
-                    ok = deps_.grammar->compile(render.grammar, &compiled, gwhy) >= 0;
-                }
-                if (ok) {
-                    refine_req->sp.grammar = render.grammar;
-                    refine_req->sp.grammar_lazy = render.grammar_lazy;
+            if (has_orig_constraint && !render.grammar.empty()) {
+                const std::string next_prefix =
+                    render.grammar_raw ? std::string() : render.generation_prompt;
+                if (render.grammar == r.sp.grammar) {
+                    refine_req->sp.grammar          = render.grammar;
+                    refine_req->sp.grammar_lazy     = render.grammar_lazy;
                     refine_req->sp.grammar_triggers = render.grammar_triggers;
-                    refine_req->sp.grammar_prefix = render.generation_prompt;
-                    refine_req->sp.grammar_program = std::move(compiled);
+                    refine_req->sp.grammar_prefix   = next_prefix;
+                    refine_req->sp.grammar_program  = r.sp.grammar_program;
+                } else {
+                    std::shared_ptr<const GbnfProgram> compiled;
+                    bool ok = true;
+                    if (deps_.grammar) {
+                        std::string gwhy;
+                        ok = deps_.grammar->compile(render.grammar, &compiled, gwhy) >= 0;
+                    }
+                    if (ok) {
+                        refine_req->sp.grammar          = render.grammar;
+                        refine_req->sp.grammar_lazy     = render.grammar_lazy;
+                        refine_req->sp.grammar_triggers = render.grammar_triggers;
+                        refine_req->sp.grammar_prefix   = next_prefix;
+                        refine_req->sp.grammar_program  = std::move(compiled);
+                    }
                 }
             }
         }
