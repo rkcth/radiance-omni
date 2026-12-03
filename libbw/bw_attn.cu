@@ -1,27 +1,34 @@
-/* bw_attn.cu -- Paged FlashAttention + Split-KV FlashDecoding, Speculative Tree Attention
- * (`attn_paged_tree`), and Dense/Vision Attention (`attn_dense`) for Blackwell sm_120.
+/* bw_attn.cu -- Paged FlashAttention (SM120 Tensor-Core FA2 tiled path + Split-KV FlashDecoding),
+ * Speculative Tree Attention (`attn_paged_tree`), and Dense/Vision Attention (`attn_dense`) for
+ * Blackwell sm_120.
  *
  * Highlights:
- *   - Long-context Split-KV FlashDecoding in `bw_attn_paged` & `bw_attn_paged_tree`: declare-time
- *     scratch sized from geometry params (active in real engine serving!), splitting KV positions
- *     across up to 64 warps per (row, q_head) to saturate all 188 SMs (RTX PRO 6000) / 70 SMs
- *     (RTX 5070 Ti), with exact log-sum-exp combine + NaN propagation.
- *   - Compile-time template-dispatched `HD_ITERS` (`2, 4, 8, 16` for `head_dim <= 64, 128, 256, 512`)
- *     with `#pragma unroll` so `q_reg[]` and `acc[]` remain strictly in registers (zero `.local`
- *     spills), plus `block_size == 16` shift specialization.
- *   - Full `RAD_PHASE_MIXED` (`cu_seqlens[0] > 0`) lower-bound safety, un-clamped `ctx_len`
- *     position/window/tree math, Gemma 4 / ERNIE-5.5 `head_dim <= 512`, and `attn_dense` ViT/encoder
- *     support (`causal`, `window`, `window_right`, `block`, `cu_div`, GQA).
+ *   - SM120 Tensor-Core FA2 tiled path (`bw_attn_paged_tc_kernel`): routed cleanly for
+ *     prefill/mixed/verify rows (`q_len * gqa >= 16`) with BF16 queries and BF16 / I8 / F8E4M3
+ *     paged KV caches (`head_dim <= 256`). Uses `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`,
+ *     GQA-packed BM=64 x BN=32 tiling, bank-conflict-free SMEM K/V gather through `block_table`,
+ *     register-resident Q and online FP32 softmax, causal + sliding-window + tree verify masks
+ *     (`tmask`), and per-head attention sinks.
+ *   - Low-batch decode Split-KV FlashDecoding (`q_len * gqa < 16`): static declare-time split-KV
+ *     envelope (`bw_attn::compute_split_kv_envelope`, CUDA-Graph safe), splitting KV positions
+ *     across up to 64 warps per (row, q_head) with exact log-sum-exp combine + NaN propagation.
+ *   - Explicit zero-padded by-value kernel argument structs verified with `static_assert` for
+ *     CUDA Graph `tape_diff` byte-exactness.
  */
 #include "bw_common.cuh"
+#include "bw_attn_logic.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace {
 
-constexpr int kMaxHd          = 512;
-constexpr int kMaxKvSplits    = 64;
+using bw_attn::kMaxHd;
+using bw_attn::kMaxKvSplits;
+
+static_assert(sizeof(bw::TensorView) == 2 * sizeof(uint32_t) + 2 * RAD_MAX_RANK * sizeof(int64_t),
+              "bw::TensorView must have no implicit padding");
 
 struct AttnPagedCfg {
     int64_t rows;
@@ -45,13 +52,16 @@ struct AttnPagedCfg {
     int64_t kv_so;
     int64_t kv_sd;
     int     causal;
+    int     pad_causal;
     int64_t window;
     float   scale;
+    int     pad_scale;
     bw::TensorView q_v;
     bw::TensorView o_v;
     uint32_t kv_dt;
     int     has_kdes;
     int     has_vdes;
+    int     pad_vdes;
     int64_t kdes_nel;
     int64_t vdes_nel;
     bw::TensorView kdes_v;
@@ -60,10 +70,57 @@ struct AttnPagedCfg {
     bw::TensorView cu_v;
     bw::TensorView tpar_v;
     int     has_tpar;
+    int     pad_tpar;
     bw::TensorView sk_v;
     int     has_sinks;
     int     n_splits;
 };
+static_assert(sizeof(AttnPagedCfg) == 23 * sizeof(int64_t) + 12 * sizeof(int) + 8 * sizeof(bw::TensorView),
+              "AttnPagedCfg must have no implicit padding");
+
+__device__ __forceinline__ float bw_nan_fmaxf(float a, float b) {
+    return (isnan(a) || isnan(b)) ? NAN : fmaxf(a, b);
+}
+
+__device__ __forceinline__ uint32_t bw_pack_bf16x2(float lo, float hi) {
+    return static_cast<uint32_t>(bw::f32_to_bf16(lo)) |
+           (static_cast<uint32_t>(bw::f32_to_bf16(hi)) << 16);
+}
+
+__device__ __forceinline__ uint16_t bw_e4m3_to_bf16(uint8_t b) {
+    /* Every OCP FP8 E4M3 value (3 mantissa bits, exp 2^-9..2^8) is 100% bit-exact in BF16. */
+    const uint32_t s = static_cast<uint32_t>(b & 0x80u) << 8;
+    const uint32_t e = (static_cast<uint32_t>(b) >> 3) & 0xfu;
+    const uint32_t m = static_cast<uint32_t>(b) & 0x7u;
+    if (e == 0u) return static_cast<uint16_t>(s | (__float_as_uint(static_cast<float>(m) * 0.001953125f) >> 16));
+    if (e == 0xfu && m == 0x7u) return static_cast<uint16_t>(s | 0x7fc0u);
+    return static_cast<uint16_t>(s | ((e + 120u) << 7) | (m << 4));
+}
+
+__device__ __forceinline__ uint16_t bw_i8_to_bf16(int8_t v) {
+    /* Every int8 value in [-128, 127] has <= 8 significant bits, so BF16 representation is exact. */
+    return static_cast<uint16_t>(__float_as_uint(static_cast<float>(v)) >> 16);
+}
+
+__device__ __forceinline__ void bw_mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
 
 __device__ __forceinline__ float bw_load_descale(const void* ptr, const bw::TensorView& tv,
                                                  int64_t nel, int64_t seq, int64_t kv_heads,
@@ -654,6 +711,536 @@ __global__ void bw_attn_paged_combine_kernel(const float* __restrict__ scratch,
     }
 }
 
+/* ================================================================== SM120 Tensor-Core FA2 Paged Attention
+ *
+ * FA2-style tiled paged attention for prefill / mixed / tree-verify rows (q_len * gqa >= 16):
+ *   - BM = 64 GQA-packed Q-items per CTA (4 warps x 16 rows), BN = 32 KV tokens per tile.
+ *   - Q stays in MMA registers (`q_frag[HD_PAD/16][4]`); K (`sK`) and transposed V (`sV_T`) are
+ *     gathered cooperatively through `block_table` into padded bank-conflict-free SMEM.
+ *   - Supports BF16, I8 (per-slot f16 K/V scales), and F8E4M3 (exact E4M3->BF16 + k/v_descale).
+ *   - Exact FP32 online softmax in registers (`m_max`, `l_sum`, `alpha`) with zero SMEM staging for
+ *     P, causal + sliding-window + tree verify (`tmask`) masking, and per-head attention sinks.
+ *   - Cross-sequence isolation in ragged/mixed batches (`cu_seqlens != nullptr`) via distinct-seq
+ *     loop with masked accumulate on boundary warps.
+ */
+__device__ __forceinline__ uint32_t bw_ld_u32_pair(const uint16_t* p) {
+    uint32_t v = 0;
+    std::memcpy(&v, p, sizeof(uint32_t));
+    return v;
+}
+
+template <int HD_PAD, bool BS16>
+__global__ __launch_bounds__(128) void bw_attn_paged_tc_kernel(
+    const void* q, const void* kv,
+    const int32_t* block_table, const void* seqused,
+    const void* k_descale, const void* v_descale,
+    const void* cu_seqlens, const void* tpar,
+    const void* sinks, void* out, AttnPagedCfg cfg) {
+    constexpr int BM         = bw_attn::kTcBlockM;   /* 64 */
+    constexpr int BN         = bw_attn::kTcBlockN;   /* 32 */
+    constexpr int K_TILES    = HD_PAD / 16;
+    constexpr int D_BLKS     = HD_PAD / 8;
+    constexpr int SK_HSTRIDE = HD_PAD + 8;           /* bf16 stride along d (+8 pad, 16B-aligned) */
+    constexpr int SV_HSTRIDE = BN + 8;               /* 40 bf16 (= 80 B, 16B-aligned) along n */
+
+    alignas(16) __shared__ uint16_t sK[BN][SK_HSTRIDE];
+    alignas(16) __shared__ uint16_t sV_T[HD_PAD][SV_HSTRIDE];
+    __shared__ float    s_ksc[BN];
+    __shared__ float    s_vsc[BN];
+    __shared__ int      s_valid_k[BN];
+
+    __shared__ int64_t  s_row[BM];
+    __shared__ int64_t  s_qh[BM];
+    __shared__ int64_t  s_seq[BM];
+    __shared__ int64_t  s_klo[BM];
+    __shared__ int64_t  s_khi[BM];
+    __shared__ int64_t  s_base[BM];
+    __shared__ uint64_t s_tmask[BM];
+    __shared__ int      s_tree[BM];
+    __shared__ int      s_valid_q[BM];
+    __shared__ int64_t  s_seq_list[BM];
+    __shared__ int      s_n_seqs;
+    __shared__ int64_t  s_tile_klo;
+    __shared__ int64_t  s_tile_khi;
+
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;       /* 0..3 */
+    const int lane = tid & 31;
+    const int grp  = lane >> 2;      /* 0..7 */
+    const int tg   = lane & 3;       /* 0..3 */
+
+    const int64_t blk = static_cast<int64_t>(blockIdx.x);
+    int64_t kvh = 0;
+    int64_t item_base = 0;
+    int64_t item_limit = 0;
+    int64_t row_base = 0;
+
+    if (!cu_seqlens) {
+        const int64_t items_per_seq = cfg.fixed_q_len * cfg.gqa;
+        const int64_t tiles_per_seq = (items_per_seq + BM - 1) / BM;
+        const int64_t tile_in_seq   = blk % tiles_per_seq;
+        const int64_t rem           = blk / tiles_per_seq;
+        kvh                         = rem % cfg.kv_heads;
+        const int64_t seq_fixed     = rem / cfg.kv_heads;
+        if (seq_fixed >= cfg.n_seq) return;
+        item_base  = tile_in_seq * BM;
+        item_limit = items_per_seq;
+        row_base   = seq_fixed * cfg.fixed_q_len;
+    } else {
+        const int64_t total_items = cfg.rows * cfg.gqa;
+        const int64_t n_tiles     = (total_items + BM - 1) / BM;
+        const int64_t tile_idx    = blk % n_tiles;
+        kvh                       = blk / n_tiles;
+        if (kvh >= cfg.kv_heads) return;
+        item_base  = tile_idx * BM;
+        item_limit = total_items;
+        row_base   = 0;
+    }
+
+    /* 1. Compute per-item QueryBounds in parallel for the BM=64 tile. */
+    if (tid < BM) {
+        const int64_t q_item = item_base + tid;
+        if (q_item < item_limit) {
+            const int64_t row = row_base + (q_item / cfg.gqa);
+            const int64_t qh  = kvh * cfg.gqa + (q_item % cfg.gqa);
+            const QueryBounds qb = bw_compute_query_bounds(row, seqused, cu_seqlens, tpar, cfg);
+            s_row[tid]     = row;
+            s_qh[tid]      = qh;
+            s_seq[tid]     = qb.seq;
+            s_klo[tid]     = qb.k_lo;
+            s_khi[tid]     = qb.k_hi;
+            s_base[tid]    = qb.base;
+            s_tmask[tid]   = qb.tmask;
+            s_tree[tid]    = qb.tree;
+            s_valid_q[tid] = qb.valid;
+        } else {
+            s_row[tid]     = 0;
+            s_qh[tid]      = 0;
+            s_seq[tid]     = -1;
+            s_klo[tid]     = 0;
+            s_khi[tid]     = 0;
+            s_base[tid]    = 0;
+            s_tmask[tid]   = 0;
+            s_tree[tid]    = 0;
+            s_valid_q[tid] = 0;
+        }
+    }
+    __syncthreads();
+
+    /* Collect distinct valid sequences present in this tile (1 sequence on uniform/prefill tiles). */
+    if (tid == 0) {
+        int ns = 0;
+        for (int m = 0; m < BM; ++m) {
+            if (!s_valid_q[m]) continue;
+            const int64_t sq = s_seq[m];
+            bool seen = false;
+            for (int k = 0; k < ns; ++k) {
+                if (s_seq_list[k] == sq) { seen = true; break; }
+            }
+            if (!seen) s_seq_list[ns++] = sq;
+        }
+        s_n_seqs = ns;
+    }
+    __syncthreads();
+
+    const int n_seqs = s_n_seqs;
+    if (n_seqs == 0) return;
+
+    /* 2. Load Q fragment into registers ONCE for this warp's 16 Q-items. */
+    const int wm = wid * 16;
+    const int r0 = wm + grp;
+    const int r1 = wm + grp + 8;
+
+    const bool valid0 = (s_valid_q[r0] != 0);
+    const bool valid1 = (s_valid_q[r1] != 0);
+    const int64_t q_base0 = valid0 ? (bw::rowoff(cfg.q_v, s_row[r0], cfg.q_heads * cfg.head_dim)
+                                      + s_qh[r0] * cfg.q_head_stride) : 0;
+    const int64_t q_base1 = valid1 ? (bw::rowoff(cfg.q_v, s_row[r1], cfg.q_heads * cfg.head_dim)
+                                      + s_qh[r1] * cfg.q_head_stride) : 0;
+    const uint16_t* q_u16 = static_cast<const uint16_t*>(q);
+
+    auto load_q_pair = [&](bool valid, int64_t q_base, int d0) -> uint32_t {
+        if (!valid || d0 >= cfg.head_dim) return 0u;
+        const uint32_t lo = q_u16[q_base + static_cast<int64_t>(d0) * cfg.q_ds];
+        const uint32_t hi = (d0 + 1 < cfg.head_dim)
+                          ? q_u16[q_base + static_cast<int64_t>(d0 + 1) * cfg.q_ds]
+                          : 0u;
+        return lo | (hi << 16);
+    };
+
+    uint32_t q_frag[K_TILES][4];
+#pragma unroll
+    for (int kt = 0; kt < K_TILES; ++kt) {
+        const int d_lo = kt * 16 + tg * 2;
+        q_frag[kt][0] = load_q_pair(valid0, q_base0, d_lo);
+        q_frag[kt][1] = load_q_pair(valid1, q_base1, d_lo);
+        q_frag[kt][2] = load_q_pair(valid0, q_base0, d_lo + 8);
+        q_frag[kt][3] = load_q_pair(valid1, q_base1, d_lo + 8);
+    }
+
+    /* Running FP32 online softmax state & output accumulators in registers. */
+    float m_max0 = -INFINITY, l_sum0 = 0.0f;
+    float m_max1 = -INFINITY, l_sum1 = 0.0f;
+    float o_acc[D_BLKS][4];
+#pragma unroll
+    for (int db = 0; db < D_BLKS; ++db) {
+        o_acc[db][0] = 0.0f; o_acc[db][1] = 0.0f;
+        o_acc[db][2] = 0.0f; o_acc[db][3] = 0.0f;
+    }
+
+    /* 3. Iterate over each distinct sequence present in the tile. */
+    for (int si = 0; si < n_seqs; ++si) {
+        const int64_t cur_seq = s_seq_list[si];
+        if (tid == 0) {
+            int64_t klo = INT64_MAX;
+            int64_t khi = 0;
+            for (int m = 0; m < BM; ++m) {
+                if (s_valid_q[m] && s_seq[m] == cur_seq && s_klo[m] < s_khi[m]) {
+                    if (s_klo[m] < klo) klo = s_klo[m];
+                    if (s_khi[m] > khi) khi = s_khi[m];
+                }
+            }
+            s_tile_klo = (klo == INT64_MAX) ? 0 : klo;
+            s_tile_khi = (klo == INT64_MAX) ? 0 : khi;
+        }
+        __syncthreads();
+
+        const int64_t tile_klo = s_tile_klo;
+        const int64_t tile_khi = s_tile_khi;
+        if (tile_klo >= tile_khi) {
+            __syncthreads();
+            continue;
+        }
+
+        const bool r0_active = valid0 && (s_seq[r0] == cur_seq);
+        const bool r1_active = valid1 && (s_seq[r1] == cur_seq);
+        const bool warp_active = (__ballot_sync(0xffffffffu, r0_active || r1_active) != 0u);
+
+        const float kd = (cfg.kv_dt != RAD_I8 && cfg.has_kdes)
+                       ? bw_load_descale(k_descale, cfg.kdes_v, cfg.kdes_nel, cur_seq, cfg.kv_heads, kvh)
+                       : 1.0f;
+        const float eff_scale = cfg.scale * kd;
+        const int32_t* bt_row = block_table + cur_seq * cfg.bt_pitch;
+
+        const int64_t  klo0 = s_klo[r0], khi0 = s_khi[r0], base0 = s_base[r0];
+        const uint64_t tm0  = s_tmask[r0];
+        const int      tr0  = s_tree[r0];
+        const int64_t  klo1 = s_klo[r1], khi1 = s_khi[r1], base1 = s_base[r1];
+        const uint64_t tm1  = s_tmask[r1];
+        const int      tr1  = s_tree[r1];
+
+        for (int64_t k_tile = tile_klo; k_tile < tile_khi; k_tile += BN) {
+            /* Cooperative K/V tile gather through block_table (4 warps x 8 slots = BN=32). */
+            for (int n = wid; n < BN; n += 4) {
+                const int64_t k_pos = k_tile + n;
+                int32_t phys_blk = -1;
+                int64_t blk_off  = 0;
+                if (k_pos < tile_khi) {
+                    const int64_t blk_idx = BS16 ? (k_pos >> 4) : (k_pos / cfg.block_size);
+                    blk_off               = BS16 ? (k_pos & 15) : (k_pos % cfg.block_size);
+                    if (blk_idx >= 0 && blk_idx < cfg.max_blocks) {
+                        phys_blk = bt_row[blk_idx * cfg.bt_cs];
+                    }
+                }
+                const bool k_ok = (phys_blk >= 0 && phys_blk < cfg.kv_blocks);
+                if (lane == 0) s_valid_k[n] = k_ok ? 1 : 0;
+
+                if (k_ok) {
+                    const int64_t kv_row = static_cast<int64_t>(phys_blk) * cfg.kv_sb
+                                         + kvh * cfg.kv_sh
+                                         + blk_off * cfg.kv_so;
+                    if (cfg.kv_dt == RAD_BF16) {
+                        if (lane == 0) { s_ksc[n] = 1.0f; s_vsc[n] = 1.0f; }
+                        const uint16_t* kv16 = static_cast<const uint16_t*>(kv);
+                        for (int d = lane; d < HD_PAD; d += 32) {
+                            const uint16_t kv_b = (d < cfg.head_dim)
+                                                ? kv16[kv_row + static_cast<int64_t>(d) * cfg.kv_sd] : 0u;
+                            const uint16_t vv_b = (d < cfg.head_dim)
+                                                ? kv16[kv_row + (cfg.head_dim + d) * cfg.kv_sd] : 0u;
+                            sK[n][d] = kv_b;
+                            sV_T[d][n] = vv_b;
+                        }
+                    } else if (cfg.kv_dt == RAD_F8E4M3) {
+                        if (lane == 0) { s_ksc[n] = 1.0f; s_vsc[n] = 1.0f; }
+                        const uint8_t* kv8 = static_cast<const uint8_t*>(kv);
+                        for (int d = lane; d < HD_PAD; d += 32) {
+                            const uint16_t kv_b = (d < cfg.head_dim)
+                                                ? bw_e4m3_to_bf16(kv8[kv_row + static_cast<int64_t>(d) * cfg.kv_sd]) : 0u;
+                            const uint16_t vv_b = (d < cfg.head_dim)
+                                                ? bw_e4m3_to_bf16(kv8[kv_row + (cfg.head_dim + d) * cfg.kv_sd]) : 0u;
+                            sK[n][d] = kv_b;
+                            sV_T[d][n] = vv_b;
+                        }
+                    } else { /* RAD_I8 */
+                        const uint8_t* rp = static_cast<const uint8_t*>(kv) + kv_row;
+                        if (lane == 0) {
+                            s_ksc[n] = bw_load_i8_slot_scale(rp, cfg.head_dim, 0);
+                            s_vsc[n] = bw_load_i8_slot_scale(rp, cfg.head_dim, 1);
+                        }
+                        const int8_t* kp = reinterpret_cast<const int8_t*>(rp);
+                        const int8_t* vp = kp + cfg.head_dim;
+                        for (int d = lane; d < HD_PAD; d += 32) {
+                            const uint16_t kv_b = (d < cfg.head_dim) ? bw_i8_to_bf16(kp[d]) : 0u;
+                            const uint16_t vv_b = (d < cfg.head_dim) ? bw_i8_to_bf16(vp[d]) : 0u;
+                            sK[n][d] = kv_b;
+                            sV_T[d][n] = vv_b;
+                        }
+                    }
+                } else {
+                    if (lane == 0) { s_ksc[n] = 1.0f; s_vsc[n] = 0.0f; }
+                    for (int d = lane; d < HD_PAD; d += 32) {
+                        sK[n][d] = 0u;
+                        sV_T[d][n] = 0u;
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (warp_active) {
+                /* 3a. S = Q @ K^T via mma.sync.m16n8k16.row.col.f32.bf16.bf16.f32 (4 N-tiles of 8). */
+                float s_acc[4][4] = {
+                    { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f },
+                    { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f }
+                };
+#pragma unroll
+                for (int kt = 0; kt < K_TILES; ++kt) {
+                    const uint32_t a0 = q_frag[kt][0];
+                    const uint32_t a1 = q_frag[kt][1];
+                    const uint32_t a2 = q_frag[kt][2];
+                    const uint32_t a3 = q_frag[kt][3];
+                    const int koff = kt * 16;
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const uint32_t b0 = bw_ld_u32_pair(&sK[nt * 8 + grp][koff + tg * 2]);
+                        const uint32_t b1 = bw_ld_u32_pair(&sK[nt * 8 + grp][koff + tg * 2 + 8]);
+                        bw_mma_m16n8k16_bf16(s_acc[nt][0], s_acc[nt][1], s_acc[nt][2], s_acc[nt][3],
+                                             a0, a1, a2, a3, b0, b1);
+                    }
+                }
+
+                /* 3b. Apply scale, I8 per-slot K scale, and exact causal/window/tree mask. */
+                float m_tile0 = -INFINITY;
+                float m_tile1 = -INFINITY;
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        const int col = nt * 8 + tg * 2 + c;
+                        const int64_t k_pos = k_tile + col;
+                        const bool k_ok = (s_valid_k[col] != 0);
+                        const float sc_k = eff_scale * s_ksc[col];
+
+                        const bool vis0 = r0_active && k_ok &&
+                                          bw_attn::key_visible(k_pos, klo0, khi0, tr0, base0, tm0);
+                        const float sv0 = vis0 ? (s_acc[nt][c] * sc_k) : -INFINITY;
+                        s_acc[nt][c] = sv0;
+                        if (vis0 && sv0 != -INFINITY) m_tile0 = bw_nan_fmaxf(m_tile0, sv0);
+
+                        const bool vis1 = r1_active && k_ok &&
+                                          bw_attn::key_visible(k_pos, klo1, khi1, tr1, base1, tm1);
+                        const float sv1 = vis1 ? (s_acc[nt][2 + c] * sc_k) : -INFINITY;
+                        s_acc[nt][2 + c] = sv1;
+                        if (vis1 && sv1 != -INFINITY) m_tile1 = bw_nan_fmaxf(m_tile1, sv1);
+                    }
+                }
+
+                /* Reduce tile row-max across the 4 lanes owning the same Q row (grp). */
+                m_tile0 = bw_nan_fmaxf(m_tile0, __shfl_xor_sync(0xffffffffu, m_tile0, 1));
+                m_tile0 = bw_nan_fmaxf(m_tile0, __shfl_xor_sync(0xffffffffu, m_tile0, 2));
+                m_tile1 = bw_nan_fmaxf(m_tile1, __shfl_xor_sync(0xffffffffu, m_tile1, 1));
+                m_tile1 = bw_nan_fmaxf(m_tile1, __shfl_xor_sync(0xffffffffu, m_tile1, 2));
+
+                /* 3c. Online FP32 softmax update + O rescaling + P * v_sc preparation. */
+                const bool upd0 = r0_active && (m_tile0 != -INFINITY || isnan(m_tile0));
+                const bool upd1 = r1_active && (m_tile1 != -INFINITY || isnan(m_tile1));
+
+                float p_v[4][4] = {
+                    { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f },
+                    { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f }
+                };
+
+                if (upd0) {
+                    const float m_new0 = bw_nan_fmaxf(m_max0, m_tile0);
+                    const float alpha0 = (m_max0 == -INFINITY) ? 0.0f : expf(m_max0 - m_new0);
+#pragma unroll
+                    for (int db = 0; db < D_BLKS; ++db) {
+                        o_acc[db][0] *= alpha0;
+                        o_acc[db][1] *= alpha0;
+                    }
+                    float l_tile0 = 0.0f;
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+                        for (int c = 0; c < 2; ++c) {
+                            const float sv = s_acc[nt][c];
+                            if (sv != -INFINITY || isnan(sv)) {
+                                const float pv = isnan(m_new0) ? NAN : expf(sv - m_new0);
+                                l_tile0 += pv;
+                                p_v[nt][c] = pv * s_vsc[nt * 8 + tg * 2 + c];
+                            }
+                        }
+                    }
+                    l_tile0 += __shfl_xor_sync(0xffffffffu, l_tile0, 1);
+                    l_tile0 += __shfl_xor_sync(0xffffffffu, l_tile0, 2);
+                    l_sum0 = l_sum0 * alpha0 + l_tile0;
+                    m_max0 = m_new0;
+                }
+
+                if (upd1) {
+                    const float m_new1 = bw_nan_fmaxf(m_max1, m_tile1);
+                    const float alpha1 = (m_max1 == -INFINITY) ? 0.0f : expf(m_max1 - m_new1);
+#pragma unroll
+                    for (int db = 0; db < D_BLKS; ++db) {
+                        o_acc[db][2] *= alpha1;
+                        o_acc[db][3] *= alpha1;
+                    }
+                    float l_tile1 = 0.0f;
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+                        for (int c = 0; c < 2; ++c) {
+                            const float sv = s_acc[nt][2 + c];
+                            if (sv != -INFINITY || isnan(sv)) {
+                                const float pv = isnan(m_new1) ? NAN : expf(sv - m_new1);
+                                l_tile1 += pv;
+                                p_v[nt][2 + c] = pv * s_vsc[nt * 8 + tg * 2 + c];
+                            }
+                        }
+                    }
+                    l_tile1 += __shfl_xor_sync(0xffffffffu, l_tile1, 1);
+                    l_tile1 += __shfl_xor_sync(0xffffffffu, l_tile1, 2);
+                    l_sum1 = l_sum1 * alpha1 + l_tile1;
+                    m_max1 = m_new1;
+                }
+
+                /* 3d. O += P @ V via mma.sync.m16n8k16.row.col.f32.bf16.bf16.f32 (2 K-steps of 16).
+                 *     Zero SMEM/shuffle needed: P's (nt=2*ks, 2*ks+1) registers already match MMA A! */
+                const bool all_both_upd = (__all_sync(0xffffffffu, upd0 && upd1) != 0);
+                const bool any_upd      = (__ballot_sync(0xffffffffu, upd0 || upd1) != 0u);
+                if (any_upd) {
+#pragma unroll
+                    for (int ks = 0; ks < 2; ++ks) {
+                        const uint32_t pa0 = bw_pack_bf16x2(p_v[ks * 2 + 0][0], p_v[ks * 2 + 0][1]);
+                        const uint32_t pa1 = bw_pack_bf16x2(p_v[ks * 2 + 0][2], p_v[ks * 2 + 0][3]);
+                        const uint32_t pa2 = bw_pack_bf16x2(p_v[ks * 2 + 1][0], p_v[ks * 2 + 1][1]);
+                        const uint32_t pa3 = bw_pack_bf16x2(p_v[ks * 2 + 1][2], p_v[ks * 2 + 1][3]);
+                        const int v_koff = ks * 16;
+                        if (all_both_upd) {
+#pragma unroll
+                            for (int db = 0; db < D_BLKS; ++db) {
+                                const uint32_t vb0 = bw_ld_u32_pair(&sV_T[db * 8 + grp][v_koff + tg * 2]);
+                                const uint32_t vb1 = bw_ld_u32_pair(&sV_T[db * 8 + grp][v_koff + tg * 2 + 8]);
+                                bw_mma_m16n8k16_bf16(o_acc[db][0], o_acc[db][1], o_acc[db][2], o_acc[db][3],
+                                                     pa0, pa1, pa2, pa3, vb0, vb1);
+                            }
+                        } else {
+                            /* Partially masked or multi-sequence warp: isolate inactive rows from V NaNs. */
+#pragma unroll
+                            for (int db = 0; db < D_BLKS; ++db) {
+                                const uint32_t vb0 = bw_ld_u32_pair(&sV_T[db * 8 + grp][v_koff + tg * 2]);
+                                const uint32_t vb1 = bw_ld_u32_pair(&sV_T[db * 8 + grp][v_koff + tg * 2 + 8]);
+                                float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+                                bw_mma_m16n8k16_bf16(t0, t1, t2, t3, pa0, pa1, pa2, pa3, vb0, vb1);
+                                if (upd0) { o_acc[db][0] += t0; o_acc[db][1] += t1; }
+                                if (upd1) { o_acc[db][2] += t2; o_acc[db][3] += t3; }
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    /* 4. Epilogue: optional per-head attention sinks, v_descale, normalization, and store. */
+    auto finalize_row = [&](bool valid, int r_idx, float m_max, float l_sum, int half_idx) {
+        if (!valid) return;
+        const int64_t row = s_row[r_idx];
+        const int64_t qh  = s_qh[r_idx];
+        const int64_t seq = s_seq[r_idx];
+
+        const bool has_keys = (l_sum > 0.0f) || isnan(m_max) || isnan(l_sum);
+        if (cfg.has_sinks && has_keys) {
+            const float sk = bw::ld_dt(cfg.sk_v.dtype, sinks, bw::offlin(cfg.sk_v, qh));
+            if (isnan(sk)) {
+                m_max = NAN; l_sum = NAN;
+            } else if (sk > -INFINITY) {
+                const float m_new = isnan(m_max) ? NAN : fmaxf(m_max, sk);
+                const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
+                l_sum = l_sum * alpha + expf(sk - m_new);
+                m_max = m_new;
+#pragma unroll
+                for (int db = 0; db < D_BLKS; ++db) {
+                    if (half_idx == 0) { o_acc[db][0] *= alpha; o_acc[db][1] *= alpha; }
+                    else               { o_acc[db][2] *= alpha; o_acc[db][3] *= alpha; }
+                }
+            }
+        }
+
+        const float vd = (cfg.kv_dt != RAD_I8 && cfg.has_vdes)
+                       ? bw_load_descale(v_descale, cfg.vdes_v, cfg.vdes_nel, seq, cfg.kv_heads, kvh)
+                       : 1.0f;
+        const bool bad = isnan(m_max) || isnan(l_sum);
+        const float inv_l = bad ? NAN : ((l_sum > 0.0f) ? (vd / l_sum) : 0.0f);
+        const int64_t o_base = bw::rowoff(cfg.o_v, row, cfg.q_heads * cfg.head_dim)
+                             + qh * cfg.o_head_stride;
+#pragma unroll
+        for (int db = 0; db < D_BLKS; ++db) {
+            const int d0 = db * 8 + tg * 2;
+            const float v0 = (half_idx == 0) ? o_acc[db][0] : o_acc[db][2];
+            const float v1 = (half_idx == 0) ? o_acc[db][1] : o_acc[db][3];
+            if (d0 < cfg.head_dim) {
+                bw::st_dt(cfg.o_v.dtype, out, o_base + static_cast<int64_t>(d0) * cfg.o_ds,
+                          bad ? NAN : (v0 * inv_l));
+            }
+            if (d0 + 1 < cfg.head_dim) {
+                bw::st_dt(cfg.o_v.dtype, out, o_base + static_cast<int64_t>(d0 + 1) * cfg.o_ds,
+                          bad ? NAN : (v1 * inv_l));
+            }
+        }
+    };
+
+    finalize_row(valid0, r0, m_max0, l_sum0, 0);
+    finalize_row(valid1, r1, m_max1, l_sum1, 1);
+}
+
+template <int HD_PAD>
+int launch_attn_paged_tc(const RadTensor* q, const RadTensor* kv,
+                         const RadTensor* bt, const RadTensor* su,
+                         const RadTensor* kd, const RadTensor* vd,
+                         const RadTensor* cus, const RadTensor* tpar,
+                         const RadTensor* sinks, const RadTensor* out,
+                         const AttnPagedCfg& cfg, cudaStream_t cs) {
+    constexpr int BM = bw_attn::kTcBlockM;
+    const bool bs16 = (cfg.block_size == 16);
+    int64_t n_blocks = 0;
+    if (!cus) {
+        const int64_t items_per_seq = cfg.fixed_q_len * cfg.gqa;
+        const int64_t tiles_per_seq = (items_per_seq + BM - 1) / BM;
+        n_blocks = cfg.n_seq * cfg.kv_heads * tiles_per_seq;
+    } else {
+        const int64_t total_items = cfg.rows * cfg.gqa;
+        const int64_t n_tiles     = (total_items + BM - 1) / BM;
+        n_blocks = n_tiles * cfg.kv_heads;
+    }
+    if (n_blocks <= 0) return RAD_OK;
+    const unsigned grid = static_cast<unsigned>(n_blocks);
+    if (bs16) {
+        bw_attn_paged_tc_kernel<HD_PAD, true><<<grid, 128, 0, cs>>>(
+            q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
+            kd ? kd->data : nullptr, vd ? vd->data : nullptr,
+            cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
+            sinks ? sinks->data : nullptr, out->data, cfg);
+    } else {
+        bw_attn_paged_tc_kernel<HD_PAD, false><<<grid, 128, 0, cs>>>(
+            q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
+            kd ? kd->data : nullptr, vd ? vd->data : nullptr,
+            cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
+            sinks ? sinks->data : nullptr, out->data, cfg);
+    }
+    return bw::check_cuda(cudaGetLastError());
+}
+
 template <int HD_ITERS>
 int launch_attn_paged_hd(const RadArgs* a, const RadTensor* q, const RadTensor* kv,
                          const RadTensor* bt, const RadTensor* su,
@@ -739,20 +1326,6 @@ int launch_attn_paged_hd(const RadArgs* a, const RadTensor* q, const RadTensor* 
     return bw::check_cuda(cudaGetLastError());
 }
 
-int choose_kv_splits(int64_t rows, int64_t q_heads, int64_t max_ctx, int64_t head_dim,
-                     int64_t scratch_bytes) {
-    if (rows > 32 || max_ctx < 512 || scratch_bytes <= 0) return 1;
-    const int64_t per_split_bytes = rows * q_heads * (head_dim + 2) * static_cast<int64_t>(sizeof(float));
-    if (per_split_bytes <= 0) return 1;
-    const int64_t max_by_mem = scratch_bytes / per_split_bytes;
-    const int64_t max_by_ctx = max_ctx / 64;
-    /* Target >= 384 warps (2+ waves across 188-SM RTX PRO 6000 & 70-SM RTX 5070 Ti). */
-    int64_t want = (384 + rows * q_heads - 1) / (rows * q_heads);
-    if (want < 4) want = 4;
-    const int64_t sp = std::min({ want, static_cast<int64_t>(kMaxKvSplits), max_by_mem, max_by_ctx });
-    return (sp >= 2) ? static_cast<int>(sp) : 1;
-}
-
 int bw_attn_paged_impl(const RadArgs* a, RadStream s, bool is_tree, bool has_sink) {
     if (!a || a->n_t < ((is_tree || has_sink) ? 9 : 8)) return RAD_E_INVAL;
     const RadTensor* q     = rad_arg_in(a, 0);
@@ -777,7 +1350,8 @@ int bw_attn_paged_impl(const RadArgs* a, RadStream s, bool is_tree, bool has_sin
     if ((cus && !bw::is_int_dt(cus->dtype)) || (tpar && !bw::is_int_dt(tpar->dtype))) return RAD_E_DTYPE;
     if ((kd && !bw::is_float_dt(kd->dtype)) || (vd && !bw::is_float_dt(vd->dtype))) return RAD_E_DTYPE;
 
-    AttnPagedCfg cfg {};
+    AttnPagedCfg cfg;
+    std::memset(&cfg, 0, sizeof cfg);
     cfg.head_dim   = rad_args_geti_or(a, "head_dim", q->rank >= 3 ? q->shape[q->rank - 1] : 0);
     cfg.gqa        = rad_args_geti_or(a, "gqa", 1);
     cfg.block_size = rad_args_geti_or(a, "block_size", kv->rank == 4 ? kv->shape[2] : 16);
@@ -842,12 +1416,24 @@ int bw_attn_paged_impl(const RadArgs* a, RadStream s, bool is_tree, bool has_sin
     cfg.kdes_v   = bw::make_view(kd);
     cfg.vdes_v   = bw::make_view(vd);
 
+    const int64_t q_len_eff = bw_attn::effective_q_len(cfg.rows, cfg.n_seq, cus != nullptr);
+    const bool use_tc = bw_attn::use_tensor_core_path(q_len_eff, cfg.gqa, cfg.head_dim,
+                                                      q->dtype, kv->dtype);
+
     const int64_t max_ctx  = cfg.max_blocks * cfg.block_size;
     const int64_t avail_sc = (a->scratch && a->scratch_bytes > 0) ? a->scratch_bytes : 0;
-    cfg.n_splits = choose_kv_splits(cfg.rows, cfg.q_heads, max_ctx, cfg.head_dim, avail_sc);
+    cfg.n_splits = bw_attn::choose_launch_splits(cfg.rows, cfg.q_heads, max_ctx, cfg.head_dim,
+                                                 avail_sc, use_tc);
 
     bw::drain_stale_error(has_sink ? "bw_attn_paged_sink" : (is_tree ? "bw_attn_paged_tree" : "bw_attn_paged"));
     cudaStream_t cs = bw::to_cuda_stream(s);
+
+    if (use_tc) {
+        const int hd_bkt = bw_attn::tc_hd_bucket(cfg.head_dim);
+        if (hd_bkt == 64)       return launch_attn_paged_tc<64>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, cfg, cs);
+        else if (hd_bkt == 128) return launch_attn_paged_tc<128>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, cfg, cs);
+        else if (hd_bkt == 256) return launch_attn_paged_tc<256>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, cfg, cs);
+    }
 
     if (cfg.head_dim <= 64)       return launch_attn_paged_hd<2>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, cfg, cs);
     else if (cfg.head_dim <= 128) return launch_attn_paged_hd<4>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, cfg, cs);
@@ -865,11 +1451,13 @@ struct AttnDenseCfg {
     int64_t gqa;
     int64_t head_dim;
     int     causal;
+    int     pad_causal;
     int64_t window;
     int64_t wright;
     int64_t block;
     int64_t cdiv;
     float   scale;
+    int     pad_scale;
     int64_t q_rs, q_hs, q_ds;
     int64_t k_rs, k_hs, k_ds;
     int64_t v_rs, v_hs, v_ds;
@@ -877,6 +1465,8 @@ struct AttnDenseCfg {
     uint32_t q_dt, k_dt, v_dt, o_dt;
     bw::TensorView cu_v;
 };
+static_assert(sizeof(AttnDenseCfg) == 22 * sizeof(int64_t) + 8 * sizeof(int) + sizeof(bw::TensorView),
+              "AttnDenseCfg must have no implicit padding");
 
 static inline int64_t bw_dense_row_stride(const RadTensor* t, int64_t cols) {
     if (!t || t->rank < 2) return cols;
@@ -1020,24 +1610,10 @@ extern "C" int64_t bw_rad_attn_paged_scratch(const RadArgs* a) {
     if (bs <= 0) bs = 16;
     if (hd <= 0 || hd > kMaxHd || bs <= 0) return 0;
     if (qh <= 0) qh = (gqa > 0) ? (gqa * 8) : 32;
-    if (max_ctx > 0 && max_ctx < 512) return 0;
 
-    const int64_t ql       = std::max<int64_t>(1, q_len);
-    const int64_t rows_cap = (max_seqs > 0)
-                           ? ((max_seqs >= 32 || ql >= 32) ? 32 : std::min<int64_t>(32, max_seqs * ql))
-                           : 32;
-    const int64_t per_split  = rows_cap * qh * (hd + 2) * static_cast<int64_t>(sizeof(float));
-    if (per_split <= 0) return 0;
-
-    int64_t want_sp = (384 + rows_cap * qh - 1) / (rows_cap * qh);
-    if (want_sp < 8) want_sp = 8;
-    if (want_sp > kMaxKvSplits) want_sp = kMaxKvSplits;
-    constexpr int64_t kMaxScratchBytes = 32LL * 1024LL * 1024LL;
-    const int64_t cap_sp = std::max<int64_t>(1, kMaxScratchBytes / per_split);
-    const int64_t splits = std::min(want_sp, cap_sp);
-    if (splits < 2) return 0;
-    const int64_t need = per_split * splits;
-    return (need + 255) & ~static_cast<int64_t>(255);
+    const bw_attn::SplitKvEnvelope env =
+        bw_attn::compute_split_kv_envelope(max_seqs, q_len, qh, hd, max_ctx);
+    return env.scratch_bytes;
 }
 
 extern "C" int bw_rad_attn_paged(const RadArgs* a, RadStream s) {
@@ -1065,7 +1641,8 @@ extern "C" int bw_rad_attn_dense(const RadArgs* a, RadStream s) {
         !bw::is_int_or_mask_dt(cu->dtype))
         return RAD_E_DTYPE;
 
-    AttnDenseCfg cfg{};
+    AttnDenseCfg cfg;
+    std::memset(&cfg, 0, sizeof cfg);
     cfg.head_dim = rad_args_geti_or(a, "head_dim", q->rank >= 3 ? q->shape[q->rank - 1] : 0);
     cfg.gqa      = rad_args_geti_or(a, "gqa", 1);
     cfg.causal   = static_cast<int>(rad_args_geti_or(a, "causal", 0));

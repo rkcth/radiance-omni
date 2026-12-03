@@ -135,6 +135,16 @@ static const RadParamSpec   pSwigluClampedHad[] = { P_INT("M"), P_INT("n"), P_F6
 static const RadOperandSpec oGatedQuantFp8[] = { OPD("gate_up"), OUT("q"), OUT("scale"), OUT_O("out_bf16") };
 static const RadOperandSpec oGateQuantFp8[]  = { OPD("gate"), OPD("x"), OUT("q"), OUT("scale"), OUT_O("out_bf16") };
 
+static const RadParamSpec pQkvNormRope[] = {
+    P_INT("M"), P_INT("head_dim"), P_INT("n_head"), P_INT("n_head_kv"),
+    P_F64("theta"), P_F64("eps"), P_F64O("scale"), P_STRO("mode"),
+    P_INTO("rotary_dim"), P_STRO("ladder"), P_F64O("wadd"), P_INTO("v_from_k"),
+    P_INTO("v_norm"), P_STR("dtype")
+};
+static const RadOperandSpec oQkvNormRope[] = {
+    INOUT("q"), INOUT("k"), INOUT("v"), OPD("positions"), WGT("q_w"), WGT("k_w")
+};
+
 static const RadParamSpec pQkvNormRopeKv[] = {
     P_INT("M"), P_INT("head_dim"), P_INT("n_head"), P_INT("n_head_kv"),
     P_F64("theta"), P_F64("eps"), P_F64O("scale"), P_STRO("mode"),
@@ -145,6 +155,28 @@ static const RadParamSpec pQkvNormRopeKv[] = {
 static const RadOperandSpec oQkvNormRopeKv[] = {
     INOUT("q"), INOUT("k"), INOUT("v"), OPD("positions"),
     WGT("q_w"), WGT("k_w"), OPD("slot_mapping"), INOUT("kv_cache")
+};
+
+static const RadParamSpec pQkNormRopeGate[] = {
+    P_INT("M"), P_INT("head_dim"), P_INT("n_head"), P_INT("n_head_kv"),
+    P_INT("rot"), P_STR("q_dtype"), P_F64O("eps"), P_F64O("wadd"),
+    P_INTO("cs_f32"), P_INTO("pos_i64")
+};
+static const RadOperandSpec oQkNormRopeGate[] = {
+    OPD_O("q_gate"), OPD("k"), OPD("cos_sin"), OPD("positions"),
+    WGT_O("q_w"), WGT("k_w"), OUT_O("q_out"), OUT("k_out"), OUT_O("gate_out")
+};
+
+static const RadParamSpec pQkNormRopeGateKv[] = {
+    P_INT("M"), P_INT("head_dim"), P_INT("n_head"), P_INT("n_head_kv"),
+    P_INT("rot"), P_STR("q_dtype"), P_F64O("eps"), P_F64O("wadd"),
+    P_INTO("cs_f32"), P_INTO("pos_i64"), P_INT("block_size"), P_STR("kv_dtype"),
+    P_F64O("k_scale"), P_F64O("v_scale")
+};
+static const RadOperandSpec oQkNormRopeGateKv[] = {
+    OPD_O("q_gate"), OPD("k"), OPD("cos_sin"), OPD("positions"),
+    WGT_O("q_w"), WGT("k_w"), OUT_O("q_out"), OUT("k_out"), OUT_O("gate_out"),
+    OPD("v"), OPD("slot_mapping"), INOUT("kv_cache")
 };
 
 /* DFlash2 & selection ops */
@@ -492,7 +524,10 @@ static const RadOpSchema kBwSchemas[] = {
     { "cast",                   ARR(pCast),            ARR(oUnary),           "Exact RTNE dtype cast on Blackwell sm_120." },
     { "rope",                   ARR(pRope),            ARR(oRope),            "Rotary position embedding on Blackwell sm_120." },
     { "kv_store",               ARR(pKvStore),         ARR(oKvStore),         "Paged KV cache store on Blackwell sm_120." },
-    { "qkv_norm_rope_kv_store", ARR(pQkvNormRopeKv),   ARR(oQkvNormRopeKv),   "Fused per-head QK RMSNorm + NeoX RoPE + paged KV store on Blackwell sm_120." },
+    { "qkv_norm_rope",              ARR(pQkvNormRope),      ARR(oQkvNormRope),      "Fused per-head QK RMSNorm + NeoX RoPE on separate Q/K/V on Blackwell sm_120." },
+    { "qkv_norm_rope_kv_store",     ARR(pQkvNormRopeKv),    ARR(oQkvNormRopeKv),    "Fused per-head QK RMSNorm + NeoX RoPE + paged KV store on Blackwell sm_120." },
+    { "qk_norm_rope_gate",          ARR(pQkNormRopeGate),   ARR(oQkNormRopeGate),   "Fused [q|gate] split + QK RMSNorm + table NeoX RoPE on Blackwell sm_120." },
+    { "qk_norm_rope_gate_kv_store", ARR(pQkNormRopeGateKv), ARR(oQkNormRopeGateKv), "Fused [q|gate] split + QK RMSNorm + table NeoX RoPE + paged KV store on Blackwell sm_120." },
     { "attn_paged",             ARR(pAttnPaged),       ARR(oAttnPaged),       "Paged FlashAttention-style warp-cooperative attention on Blackwell sm_120." },
     { "gemm_nt",                ARR(pGemm),            ARR(oGemm),            "cuBLASLt BF16/FP16/F32 dense GEMM (Y = A @ B^T) on Blackwell sm_120." },
     { "gemm_nt_q",              ARR(pGemmQ),           ARR(oGemmQ),           "Quantized GEMM (IQR-V4 TrellisMad, i8a8/i8a8h/IQ8R, w2a8, w8a8) on Blackwell sm_120." },
@@ -687,12 +722,33 @@ static const RadConstraint cHadQuantIq8r[] = {
     { "group", RAD_C_EQ,  256, nullptr },
     { "n",     RAD_C_DIV, 256, nullptr },
 };
+static const RadConstraint cQkvNormRope[] = {
+    { "head_dim",   RAD_C_GE,  2,   nullptr },
+    { "head_dim",   RAD_C_LE,  512, nullptr },
+    { "head_dim",   RAD_C_DIV, 2,   nullptr },
+    { "dtype",      RAD_C_IN,  0,   "bf16,f16,f32" },
+};
 static const RadConstraint cQkvNormRopeKv[] = {
-    { "head_dim",   RAD_C_EQ, 128, nullptr },
-    { "mode",       RAD_C_IN, 0,   "neox" },
-    { "block_size", RAD_C_EQ, 16,  nullptr },
-    { "dtype",      RAD_C_IN, 0,   "bf16,f16,f32" },
-    { "kv_dtype",   RAD_C_IN, 0,   "bf16,f16,fp8_e4m3,i8" },
+    { "head_dim",   RAD_C_GE,  2,   nullptr },
+    { "head_dim",   RAD_C_LE,  512, nullptr },
+    { "head_dim",   RAD_C_DIV, 2,   nullptr },
+    { "block_size", RAD_C_GE,  1,   nullptr },
+    { "dtype",      RAD_C_IN,  0,   "bf16,f16,f32" },
+    { "kv_dtype",   RAD_C_IN,  0,   "bf16,f16,f32,fp8_e4m3,i8" },
+};
+static const RadConstraint cQkNormRopeGate[] = {
+    { "head_dim",   RAD_C_GE,  2,   nullptr },
+    { "head_dim",   RAD_C_LE,  512, nullptr },
+    { "head_dim",   RAD_C_DIV, 2,   nullptr },
+    { "q_dtype",    RAD_C_IN,  0,   "bf16,f16,f32" },
+};
+static const RadConstraint cQkNormRopeGateKv[] = {
+    { "head_dim",   RAD_C_GE,  2,   nullptr },
+    { "head_dim",   RAD_C_LE,  512, nullptr },
+    { "head_dim",   RAD_C_DIV, 2,   nullptr },
+    { "q_dtype",    RAD_C_IN,  0,   "bf16,f16,f32" },
+    { "block_size", RAD_C_GE,  1,   nullptr },
+    { "kv_dtype",   RAD_C_IN,  0,   "bf16,f16,f32,fp8_e4m3,i8" },
 };
 static const RadConstraint cQuantI8[] = {
     { "dtype", RAD_C_IN,  0,  "bf16,f16,f32" },
@@ -942,7 +998,10 @@ static const RadKernelInfo kBwKernels[] = {
     /* Attention & RoPE & KV */
     BW_ROW("bw_rope",                   "rope",                   "attn",   "sm_120 RoPE (neox/gptj/mrope)",      BW_PRIO_ONLY,       cRope,           bw_rad_rope,                   bw_shape_rope,                   0),
     BW_ROW("bw_kv_store",               "kv_store",               "attn",   "sm_120 paged KV store",              BW_PRIO_ONLY,       cKvStore,        bw_rad_kv_store,               bw_shape_kv_store,               0),
-    BW_ROW("bw_qkv_norm_rope_kv_store", "qkv_norm_rope_kv_store", "attn",   "sm_120 fused QK norm+RoPE+KV store", BW_PRIO_ONLY,       cQkvNormRopeKv,  bw_rad_qkv_norm_rope_kv_store, bw_shape_qkv_norm_rope_kv_store, 0),
+    BW_ROW("bw_qkv_norm_rope",              "qkv_norm_rope",              "attn", "sm_120 fused QK norm+RoPE (sep Q/K/V)", BW_PRIO_ONLY, cQkvNormRope,      bw_rad_qkv_norm_rope,              bw_shape_qkv_norm_rope,              0),
+    BW_ROW("bw_qkv_norm_rope_kv_store",     "qkv_norm_rope_kv_store",     "attn", "sm_120 fused QK norm+RoPE+KV store",    BW_PRIO_ONLY, cQkvNormRopeKv,    bw_rad_qkv_norm_rope_kv_store,     bw_shape_qkv_norm_rope_kv_store,     0),
+    BW_ROW("bw_qk_norm_rope_gate",          "qk_norm_rope_gate",          "attn", "sm_120 fused [q|gate] norm+table RoPE", BW_PRIO_ONLY, cQkNormRopeGate,   bw_rad_qk_norm_rope_gate,          bw_shape_qk_norm_rope_gate,          0),
+    BW_ROW("bw_qk_norm_rope_gate_kv_store", "qk_norm_rope_gate_kv_store", "attn", "sm_120 fused [q|gate] norm+RoPE+KV",    BW_PRIO_ONLY, cQkNormRopeGateKv, bw_rad_qk_norm_rope_gate_kv_store, bw_shape_qk_norm_rope_gate_kv_store, 0),
     BW_ROW_EX("bw_attn_paged",          "attn_paged",             "attn",   "sm_120 paged FlashAttention + Split-KV", BW_PRIO_ATTN_PAGED, cAttnPagedClean, nullptr, bw_rad_attn_paged, bw_rad_attn_paged_scratch, bw_shape_attn_paged, 0),
 
     /* Dense & quantized GEMMs */
