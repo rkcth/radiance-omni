@@ -669,8 +669,7 @@ void BatchBuilder::fini() {
     free_media();
     free_set(set_);
     derived_.clear();
-    cast_route_slots_.clear();
-    cast_route_sinks_.clear();
+    cast_route_events_.clear();
 }
 
 /* ------------------------------------------------------------------ derivations */
@@ -685,8 +684,7 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s) {
     in.n_seq = (int64_t)plan.e.size();
     in.state_chunk = geo_.state_chunk;
     in.cast_cfg = &cast_cfg_;
-    in.cast_trace_slots = &cast_route_slots_;
-    in.cast_trace_sinks = &cast_route_sinks_;
+    in.cast_route_events = &cast_route_events_;
     in.cond_proj_trace = &cond_proj_trace_;
 
     /* derived_ is sorted by (derivation, group), so an entry matching the previous one on both

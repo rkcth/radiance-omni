@@ -1074,7 +1074,7 @@ private:
     RadEvent  cast_d2h_done_  = nullptr;
     int32_t*  cast_routes_h_  = nullptr;
     float*    cast_ood_h_     = nullptr;
-    std::vector<std::pair<int32_t, void*>> cast_route_pending_;
+    std::vector<CastRouteEvent> cast_route_pending_;
     bool      cast_route_has_ood_ = false;
     bool      cast_route_on_d2h_  = false;
     void issue_cast_route_readback();

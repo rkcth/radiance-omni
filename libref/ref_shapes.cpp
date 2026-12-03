@@ -3709,6 +3709,7 @@ int ref_sample_reject_shape(const RadParam* p, int n_p, int operand, RadOpdDesc*
     o.t_idx({ M }, nc, -1, 0);                                      /* draft_tok */
     o.t((uint32_t)RAD_F32, { M });                                  /* draft_q */
     o.t((uint32_t)RAD_F32, { M, nc });                              /* draft_probs (optional) */
+    o.t_idx({ M, nc }, nc, -1, 0);                                  /* draft_idx (optional) */
     o.t((uint32_t)RAD_I32, { M });                                  /* token */
     return o.finish("sample_reject", operand, out);
 }

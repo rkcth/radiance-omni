@@ -615,6 +615,7 @@ static const RadOperandSpec oReject[]    = { { "cand_idx", RAD_OPD_IN, 0 },
                                              { "draft_tok", RAD_OPD_IN, 0 },
                                              { "draft_q", RAD_OPD_IN, 0 },
                                              { "draft_probs", RAD_OPD_IN, 1 },
+                                             { "draft_idx", RAD_OPD_IN, 1 },
                                              { "token", RAD_OPD_OUT, 0 } };
 
 

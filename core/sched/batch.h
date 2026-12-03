@@ -105,6 +105,14 @@ struct StepEntry {
     int32_t dev_aux = 0;
 };
 
+/* Deferred CAST route publication event: stores sequence id rather than raw Request::sink*
+ * so publication under Scheduler::mu_ cannot race request cancellation/retirement. */
+struct CastRouteEvent {
+    int32_t  card        = -1;
+    uint64_t req_id      = 0;
+    bool     notify_sink = false;
+};
+
 struct StepPlan {
     std::vector<StepEntry> e;
     int64_t n_tok = 0;
@@ -178,24 +186,18 @@ public:
     void set_cast_config(const CastRuntimeConfig& cfg) {
         cast_cfg_ = cfg;
         cast_cfg_.sanitize();
-        cast_route_slots_.clear();
-        cast_route_sinks_.clear();
+        cast_route_events_.clear();
     }
     std::vector<int32_t> take_cast_route_slots() {
         std::vector<int32_t> out;
-        out.swap(cast_route_slots_);
+        out.reserve(cast_route_events_.size());
+        for (const CastRouteEvent& ev : cast_route_events_) out.push_back(ev.card);
+        cast_route_events_.clear();
         return out;
     }
-    std::vector<std::pair<int32_t, void*>> take_cast_route_events() {
-        std::vector<std::pair<int32_t, void*>> out;
-        const size_t n = cast_route_slots_.size();
-        out.reserve(n);
-        for (size_t i = 0; i < n; ++i) {
-            void* sk = i < cast_route_sinks_.size() ? cast_route_sinks_[i] : nullptr;
-            out.push_back({ cast_route_slots_[i], sk });
-        }
-        cast_route_slots_.clear();
-        cast_route_sinks_.clear();
+    std::vector<CastRouteEvent> take_cast_route_events() {
+        std::vector<CastRouteEvent> out;
+        out.swap(cast_route_events_);
         return out;
     }
     std::vector<int32_t> take_cond_proj_trace() {
@@ -416,10 +418,9 @@ private:
 
     int64_t               derived_bytes_ = 0;
     std::vector<Derived>  derived_;
-    CastRuntimeConfig     cast_cfg_{};
-    std::vector<int32_t>  cast_route_slots_;
-    std::vector<void*>    cast_route_sinks_;
-    std::vector<int32_t>  cond_proj_trace_;
+    CastRuntimeConfig           cast_cfg_{};
+    std::vector<CastRouteEvent> cast_route_events_;
+    std::vector<int32_t>        cond_proj_trace_;
 
     /* Media staging, allocated only when the program declares an encoder (mm_on_).
      *

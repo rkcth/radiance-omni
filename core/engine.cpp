@@ -288,6 +288,19 @@ int Engine::drain_streams() {
         if (RadStream stream = rank->mover.transfer_stream()) check(rad_stream_sync(stream), "expert transfer stream");
         check(rank->tierx.quiesce(), "KV transfer stream");
     }
+    if (d2h_stream_ && !ranks_.empty() && ranks_[0]) {
+        if (rad_dev_set(ranks_[0]->device) < 0) {
+            RAD_ERR("memory handoff: rank 0 d2h stream device switch failed");
+            if (status >= 0) status = RAD_E_DEVICE;
+        } else {
+            const int rc = rad_stream_sync(d2h_stream_);
+            if (rc < 0) {
+                RAD_ERR("memory handoff: rank 0 d2h stream did not drain: %s (%s)",
+                        rad_strerror(rc), rad_dev_last_error());
+                if (status >= 0) status = rc;
+            }
+        }
+    }
     if (map_fence_pending_.load(std::memory_order_acquire)) {
         const int rc = dev_settle_maps();
         if (rc >= 0) map_fence_pending_.store(false, std::memory_order_release);
@@ -1879,8 +1892,13 @@ int Engine::step_loop() {
         /* If an async CAST route D2H copy is in flight on d2h_stream_, fence rank 0's compute
          * stream on the GPU before issuing the next step ahead so seq_route/ood_dist cannot race. */
         if (!cast_route_pending_.empty() && cast_route_on_d2h_ && cast_d2h_done_ &&
-            !ranks_.empty() && ranks_[0] && rad_dev_set(ranks_[0]->device) >= 0) {
-            (void)rad_event_wait(ranks_[0]->ctx.stream(), cast_d2h_done_);
+            !ranks_.empty() && ranks_[0]) {
+            int f_st = rad_dev_set(ranks_[0]->device);
+            if (f_st >= 0) f_st = rad_event_wait(ranks_[0]->ctx.stream(), cast_d2h_done_);
+            if (f_st < 0) {
+                const int d_st = d2h_stream_ ? rad_stream_sync(d2h_stream_) : f_st;
+                if (d_st < 0) return fail_loop(d_st);
+            }
         }
         /* Then the next step's forward pass, before this step is read back. Its rows continue from
          * the card's acceptance and verify the new drafts; its sampler waits for this step's
@@ -2357,16 +2375,16 @@ void Engine::think_exit_commit_step(const StepPlan& plan, const StepOut& so,
 }
 
 static void publish_cast_route_events(const ControlVector& cvec,
-                                      const std::vector<std::pair<int32_t, void*>>& route_events,
+                                      Scheduler& sched,
+                                      const std::vector<CastRouteEvent>& route_events,
                                       const int32_t* routes_h, const float* ood_h,
                                       bool has_ood, bool cast_trace_on) {
-    for (const auto& ev : route_events) {
-        const int32_t card = ev.first;
-        void* const sink = ev.second;
+    for (const CastRouteEvent& ev : route_events) {
+        const int32_t card = ev.card;
         if (card < 0 || card >= kCastMaxSeqSlots) continue;
         const int32_t raw = routes_h[card];
         const int32_t rt1 = raw < 0 ? -1 : (raw & 0xF);
-        if (sink) server::sink_cast_route(sink, rt1);
+        if (ev.notify_sink) sched.publish_cast_route(ev.req_id, rt1);
         if (!cast_trace_on) continue;
         const int32_t rt2 = raw < 0 ? -1 : ((raw >> 4) & 0xF);
         const int32_t cq  = raw < 0 ? 0  : ((raw >> 8) & 0x1FF);
@@ -2430,17 +2448,24 @@ void Engine::issue_cast_route_readback() {
         const RadStream cst = ranks_[0]->ctx.stream();
         const int64_t rbytes = kCastMaxSeqSlots * (int64_t)sizeof(int32_t);
         const int64_t obytes = kCastMaxSeqSlots * (int64_t)sizeof(float);
-        if (rad_event_record(cast_d2h_ready_, cst) >= 0 &&
-            rad_event_wait(d2h_stream_, cast_d2h_ready_) >= 0 &&
-            rad_memcpy_async(cast_routes_h_, cast_devs_[0].seq_route, rbytes, d2h_stream_) >= 0 &&
-            (!has_ood ||
-             rad_memcpy_async(cast_ood_h_, cast_devs_[0].ood_dist, obytes, d2h_stream_) >= 0) &&
-            rad_event_record(cast_d2h_done_, d2h_stream_) >= 0) {
+        bool d2h_queued = false;
+        bool ok = (rad_event_record(cast_d2h_ready_, cst) >= 0 &&
+                   rad_event_wait(d2h_stream_, cast_d2h_ready_) >= 0);
+        if (ok) {
+            d2h_queued = true;
+            ok = (rad_memcpy_async(cast_routes_h_, cast_devs_[0].seq_route, rbytes, d2h_stream_) >= 0 &&
+                  (!has_ood ||
+                   rad_memcpy_async(cast_ood_h_, cast_devs_[0].ood_dist, obytes, d2h_stream_) >= 0) &&
+                  rad_event_record(cast_d2h_done_, d2h_stream_) >= 0);
+        }
+        if (ok) {
             cast_route_pending_ = std::move(route_events);
             cast_route_has_ood_ = has_ood;
             cast_route_on_d2h_  = true;
             return;
         }
+        /* Partial async enqueue failed: drain d2h_stream_ so no untracked DMA remains in flight. */
+        if (d2h_queued) (void)rad_stream_sync(d2h_stream_);
     }
 
     /* Fallback when dedicated d2h_stream_ is unavailable: synchronous readback on compute stream. */
@@ -2452,8 +2477,9 @@ void Engine::issue_cast_route_readback() {
     const bool ok_o = !has_ood ||
                       rad_memcpy_async(ood_h, cast_devs_[0].ood_dist,
                                        sizeof(ood_h), cst) >= 0;
-    if (ok_r && ok_o && rad_stream_sync(cst) >= 0)
-        publish_cast_route_events(cvec_, route_events, routes_h, ood_h, has_ood, cast_trace_on);
+    const bool synced = (!ok_r && !(has_ood && ok_o)) ? false : (rad_stream_sync(cst) >= 0);
+    if (ok_r && ok_o && synced)
+        publish_cast_route_events(cvec_, sched_, route_events, routes_h, ood_h, has_ood, cast_trace_on);
 }
 
 void Engine::finish_cast_route_readback() {
@@ -2472,7 +2498,7 @@ void Engine::finish_cast_route_readback() {
         const char* e = std::getenv("RADIANCE_CAST_TRACE");
         return e && *e && std::strcmp(e, "0") != 0;
     }();
-    publish_cast_route_events(cvec_, route_events, cast_routes_h_, cast_ood_h_,
+    publish_cast_route_events(cvec_, sched_, route_events, cast_routes_h_, cast_ood_h_,
                               has_ood, cast_trace_on);
 }
 
@@ -2490,8 +2516,9 @@ int Engine::issue_think_exit_rows(Rank& r) {
     const int64_t width = scfg.n_vocab_local;
     const int64_t voff  = scfg.vocab_off;
     const int64_t n_rows = r.sampler.staged_rows();
+    if (n_rows <= 0) return RAD_OK;
     char* const logits  = static_cast<char*>(r.ctx.buf_ptr(r.program.logits_buf));
-    if (!logits || width <= 0 || n_rows <= 0) return RAD_E_STATE;
+    if (!logits || width <= 0) return RAD_E_STATE;
 
     std::vector<size_t> active;
     active.reserve(think_exit_rows_.size());

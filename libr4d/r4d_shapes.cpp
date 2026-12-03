@@ -1331,6 +1331,7 @@ extern "C" int r4d_shape_sample_reject(const RadParam* p, int n_p, int operand,
         opd_idx(M, 0, nc),
         opd((uint32_t)RAD_F32, M),
         opd((uint32_t)RAD_F32, M, nc),
+        opd_idx(M, nc, nc),
         opd((uint32_t)RAD_I32, M),
     };
     R4D_PICK(l);

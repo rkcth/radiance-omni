@@ -599,12 +599,14 @@ AVX_KERNEL(sample_mask) {
 AVX_KERNEL(sample_logit_bias) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *en = &a->t[1], *vl = &a->t[2];
+    if (en->dtype != RAD_I32) return RAD_E_DTYPE;
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
     if (n_vocab <= 0) return RAD_E_SHAPE;
     const int64_t M = numel(lg) / n_vocab;
     if (M <= 0) return RAD_E_SHAPE;
-    const int64_t K = en->rank >= 2 ? en->shape[0] : (numel(en) / 2);
-    if (K < 0 || numel(en) < K * 2 || numel(vl) < K) return RAD_E_SHAPE;
+    if (en->rank != 2 || en->shape[1] != 2) return RAD_E_SHAPE;
+    const int64_t K = en->shape[0];
+    if (K < 0 || numel(vl) < K) return RAD_E_SHAPE;
     if (K == 0) return RAD_OK;
 
     const int64_t ls = laststride(lg);
@@ -680,19 +682,34 @@ AVX_KERNEL(sample_pick) {
 
 /* ------------------------------------------------------------------ sample_reject */
 AVX_KERNEL(sample_reject) {
-    if (!a || a->n_t < 7 || !a->t[0].data || !a->t[1].data || !a->t[2].data ||
-        !a->t[3].data || !a->t[4].data || !a->t[6].data)
+    if (!a || !a->t || a->n_t < 8 || !a->t[0].data || !a->t[1].data || !a->t[2].data ||
+        !a->t[3].data || !a->t[4].data || !a->t[7].data)
         return RAD_E_INVAL;
     const RadTensor *ci = &a->t[0], *cv = &a->t[1], *pr = &a->t[2];
     const RadTensor *dt = &a->t[3], *dq = &a->t[4];
     const RadTensor *dp = a->t[5].data ? &a->t[5] : nullptr;
-    const RadTensor *tok = &a->t[6];
+    const RadTensor *di = a->t[6].data ? &a->t[6] : nullptr;
+    const RadTensor *tok = &a->t[7];
+    if (di && !dp) return RAD_E_INVAL;
+    if (ci->dtype != RAD_I32 || dt->dtype != RAD_I32 || tok->dtype != RAD_I32 ||
+        (di && di->dtype != RAD_I32))
+        return RAD_E_DTYPE;
     const int64_t n_cand = p_int(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
     if (n_cand <= 0) return RAD_E_SHAPE;
     const int64_t M = numel(ci) / n_cand;
     if (M <= 0 || numel(cv) < M * n_cand || numel(dt) < M || numel(dq) < M || numel(tok) < M)
         return RAD_E_SHAPE;
-    if (dp && numel(dp) < M * n_cand) return RAD_E_SHAPE;
+    int64_t n_draft_cand = 0;
+    if (di) {
+        n_draft_cand = di->rank >= 2 ? di->shape[di->rank - 1] : 0;
+        if (n_draft_cand <= 0 || numel(di) < M * n_draft_cand || numel(dp) < M * n_draft_cand)
+            return RAD_E_SHAPE;
+        if (dp->rank >= 2 && dp->shape[dp->rank - 1] != n_draft_cand) return RAD_E_SHAPE;
+    } else if (dp) {
+        n_draft_cand = n_cand;
+        if (numel(dp) < M * n_cand) return RAD_E_SHAPE;
+        if (dp->rank >= 2 && dp->shape[dp->rank - 1] != n_cand) return RAD_E_SHAPE;
+    }
     Rows R;
     AVX_TRY(rows_of_params(pr, M, &R));
 
@@ -701,8 +718,10 @@ AVX_KERNEL(sample_reject) {
         if (R.p[m].flags & RAD_SP_GREEDY) continue;
         const int64_t ib = rowoff(ci, m, n_cand), is = laststride(ci);
         const int64_t vb = rowoff(cv, m, n_cand), vs = laststride(cv);
-        const int64_t pb = dp ? rowoff(dp, m, n_cand) : 0;
+        const int64_t pb = dp ? rowoff(dp, m, n_draft_cand) : 0;
         const int64_t ps = dp ? laststride(dp) : 1;
+        const int64_t db = di ? rowoff(di, m, n_draft_cand) : 0;
+        const int64_t ds = di ? laststride(di) : 1;
 
         float mx = -INFINITY;
         for (int64_t i = 0; i < n_cand; ++i) {
@@ -751,8 +770,10 @@ AVX_KERNEL(sample_reject) {
 
         const int64_t x = ldi(dt, offlin(dt, m));
         const float qx_f = ldt(dq, offlin(dq, m));
-        const bool has_draft = (x >= 0) && std::isfinite(qx_f) && (qx_f > 0.0f);
-        if (!has_draft) {
+        const bool has_draft  = (x >= 0) && std::isfinite(qx_f) && (qx_f > 0.0f);
+        const bool has_full_q = (dp != nullptr);
+        const bool det_q      = (!has_full_q && qx_f >= 1.0f);
+        if (!has_draft || !(has_full_q || det_q)) {
             const double u_pick = (double)rad_sample_uniform01(R.p[m].seed ^ RAD_SAMPLE_KEY_PICK,
                                                                R.p[m].pos);
             st_int_dt(tok->dtype, tok->data, offlin(tok, m), draw_from_p(u_pick));
@@ -767,13 +788,29 @@ AVX_KERNEL(sample_reject) {
             p_x += std::exp((double)v - (double)mx) / sum;
         }
 
-        const double qx = (double)qx_f;
+        const double qx = (!has_full_q && (double)qx_f > 1.0) ? 1.0 : (double)qx_f;
         const double u_acc = (double)rad_sample_uniform01(R.p[m].seed ^ RAD_SAMPLE_KEY_ACCEPT,
                                                           R.p[m].pos);
         if (p_x >= qx || u_acc * qx < p_x) {
             st_int_dt(tok->dtype, tok->data, offlin(tok, m), x);
             continue;
         }
+
+        auto lookup_q = [&](int64_t i, int64_t id) -> double {
+            if (!dp) return 0.0;
+            if (di) {
+                double q = 0.0;
+                for (int64_t k = 0; k < n_draft_cand; ++k) {
+                    if (ldi(di, db + k * ds) == id) {
+                        const float qf = ldt(dp, pb + k * ps);
+                        if (std::isfinite(qf) && qf > 0.0f) q += (double)qf;
+                    }
+                }
+                return q;
+            }
+            const float qf = ldt(dp, pb + i * ps);
+            return (std::isfinite(qf) && qf > 0.0f) ? (double)qf : 0.0;
+        };
 
         const double u_res = (double)rad_sample_uniform01(R.p[m].seed ^ RAD_SAMPLE_KEY_RESID,
                                                           R.p[m].pos);
@@ -784,12 +821,7 @@ AVX_KERNEL(sample_reject) {
             const float v = ldt(cv, vb + i * vs);
             if (!std::isfinite(v)) continue;
             const double pj = std::exp((double)v - (double)mx) / sum;
-            double qj = 0.0;
-            if (dp) {
-                const float qf = ldt(dp, pb + i * ps);
-                if (std::isfinite(qf) && qf > 0.0f) qj = (double)qf;
-            }
-            const double rj = pj - qj;
+            const double rj = pj - lookup_q(i, id);
             if (rj > 0.0) resid += rj;
         }
 
@@ -803,12 +835,7 @@ AVX_KERNEL(sample_reject) {
                 const float v = ldt(cv, vb + i * vs);
                 if (!std::isfinite(v)) continue;
                 const double pj = std::exp((double)v - (double)mx) / sum;
-                double qj = 0.0;
-                if (dp) {
-                    const float qf = ldt(dp, pb + i * ps);
-                    if (std::isfinite(qf) && qf > 0.0f) qj = (double)qf;
-                }
-                const double rj = pj - qj;
+                const double rj = pj - lookup_q(i, id);
                 if (rj > 0.0) {
                     last_r = id;
                     c -= rj;

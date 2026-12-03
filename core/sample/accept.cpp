@@ -27,8 +27,10 @@ int accept_greedy(const int32_t* draft, int n_draft, const int32_t* target,
 int accept_reject_token(const int32_t* cand_idx, const float* cand_val, int64_t n_cand,
                         int32_t draft_tok, float draft_q, const float* draft_probs,
                         double u_accept, double u_resid, double u_pick,
-                        int32_t* out_tok, bool* accepted) {
+                        int32_t* out_tok, bool* accepted,
+                        const int32_t* draft_idx, int64_t n_draft_cand) {
     if (!cand_idx || !cand_val || !out_tok || n_cand <= 0) return RAD_E_INVAL;
+    if (draft_idx && (!draft_probs || n_draft_cand <= 0)) return RAD_E_INVAL;
     if (accepted) *accepted = false;
 
     float mx = -INFINITY;
@@ -76,8 +78,10 @@ int accept_reject_token(const int32_t* cand_idx, const float* cand_val, int64_t 
         return last;
     };
 
-    const bool has_draft = (draft_tok >= 0) && std::isfinite(draft_q) && (draft_q > 0.0f);
-    if (!has_draft) {
+    const bool has_draft  = (draft_tok >= 0) && std::isfinite(draft_q) && (draft_q > 0.0f);
+    const bool has_full_q = (draft_probs != nullptr);
+    const bool det_q      = (!has_full_q && draft_q >= 1.0f);
+    if (!has_draft || !(has_full_q || det_q)) {
         const int32_t y = draw_from_p(u_pick);
         *out_tok = y;
         if (accepted) *accepted = (draft_tok >= 0 && y == draft_tok);
@@ -92,12 +96,28 @@ int accept_reject_token(const int32_t* cand_idx, const float* cand_val, int64_t 
         p_x += std::exp((double)v - (double)mx) / sum;
     }
 
-    const double qx = (double)draft_q;
+    const double qx = (!has_full_q && (double)draft_q > 1.0) ? 1.0 : (double)draft_q;
     if (p_x >= qx || u_accept * qx < p_x) {
         *out_tok = draft_tok;
         if (accepted) *accepted = true;
         return RAD_OK;
     }
+
+    auto lookup_q = [&](int64_t j, int32_t id) -> double {
+        if (!draft_probs) return 0.0;
+        if (draft_idx) {
+            double q = 0.0;
+            for (int64_t k = 0; k < n_draft_cand; ++k) {
+                if (draft_idx[k] == id) {
+                    const float dp = draft_probs[k];
+                    if (std::isfinite(dp) && dp > 0.0f) q += (double)dp;
+                }
+            }
+            return q;
+        }
+        const float dp = draft_probs[j];
+        return (std::isfinite(dp) && dp > 0.0f) ? (double)dp : 0.0;
+    };
 
     /* Rejected (p_x < qx): resample from exact normalized residual max(0, p - q). */
     double R = 0.0;
@@ -107,11 +127,7 @@ int accept_reject_token(const int32_t* cand_idx, const float* cand_val, int64_t 
         const float v = cand_val[j];
         if (!std::isfinite(v)) continue;
         const double pj = std::exp((double)v - (double)mx) / sum;
-        double qj = 0.0;
-        if (draft_probs) {
-            const float dp = draft_probs[j];
-            if (std::isfinite(dp) && dp > 0.0f) qj = (double)dp;
-        }
+        const double qj = lookup_q(j, id);
         const double rj = pj - qj;
         if (rj > 0.0) R += rj;
     }
@@ -125,11 +141,7 @@ int accept_reject_token(const int32_t* cand_idx, const float* cand_val, int64_t 
             const float v = cand_val[j];
             if (!std::isfinite(v)) continue;
             const double pj = std::exp((double)v - (double)mx) / sum;
-            double qj = 0.0;
-            if (draft_probs) {
-                const float dp = draft_probs[j];
-                if (std::isfinite(dp) && dp > 0.0f) qj = (double)dp;
-            }
+            const double qj = lookup_q(j, id);
             const double rj = pj - qj;
             if (rj > 0.0) {
                 last_r = id;
@@ -151,11 +163,14 @@ int accept_reject_token(const int32_t* cand_idx, const float* cand_val, int64_t 
 
 int accept_reject(const int32_t* draft, const float* draft_q, const float* draft_probs,
                   int n_draft, const int32_t* cand_idx, const float* cand_val, int64_t n_cand,
-                  uint64_t seed, uint64_t pos_base, int32_t* out, int32_t* n_accepted) {
+                  uint64_t seed, uint64_t pos_base, int32_t* out, int32_t* n_accepted,
+                  const int32_t* draft_idx, int64_t n_draft_cand) {
     if (!cand_idx || !cand_val || !out || !n_accepted || n_draft < 0 || n_cand <= 0)
         return RAD_E_INVAL;
     if (n_draft > 0 && !draft) return RAD_E_INVAL;
+    if (draft_idx && (!draft_probs || n_draft_cand <= 0)) return RAD_E_INVAL;
 
+    const int64_t d_stride = draft_idx ? n_draft_cand : n_cand;
     int acc = 0;
     for (; acc < n_draft; ++acc) {
         const uint64_t pos = pos_base + (uint64_t)acc;
@@ -163,13 +178,15 @@ int accept_reject(const int32_t* draft, const float* draft_q, const float* draft
         const double u_res  = (double)rad_sample_uniform01(seed ^ RAD_SAMPLE_KEY_RESID,  pos);
         const double u_pick = (double)rad_sample_uniform01(seed ^ RAD_SAMPLE_KEY_PICK,   pos);
         const float q = draft_q ? draft_q[acc] : 0.0f;
-        const float* dp = draft_probs ? (draft_probs + (int64_t)acc * n_cand) : nullptr;
+        const float* dp = draft_probs ? (draft_probs + (int64_t)acc * d_stride) : nullptr;
+        const int32_t* di = draft_idx ? (draft_idx + (int64_t)acc * d_stride) : nullptr;
         int32_t tok = -1;
         bool ok = false;
         const int st = accept_reject_token(cand_idx + (int64_t)acc * n_cand,
                                            cand_val + (int64_t)acc * n_cand,
                                            n_cand, draft[acc], q, dp,
-                                           u_acc, u_res, u_pick, &tok, &ok);
+                                           u_acc, u_res, u_pick, &tok, &ok,
+                                           di, n_draft_cand);
         if (st < 0) return st;
         out[acc] = tok;
         if (!ok) {

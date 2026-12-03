@@ -622,6 +622,7 @@ int bw_shape_sample_reject(const RadParam* p, int n_p, int operand, RadOpdDesc* 
     o.t(RAD_I32, { M }, RAD_FILL_INDEX, nc, -1);
     o.t(RAD_F32, { M });
     o.t(RAD_F32, { M, nc });
+    o.t(RAD_I32, { M, nc }, RAD_FILL_INDEX, nc, -1);
     o.t(RAD_I32, { M });
     return o.finish(operand, out);
 }

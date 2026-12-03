@@ -1098,7 +1098,8 @@ static const RadOperandSpec oPick[]      = { OPD("cand_idx"), OPD("cand_val"), O
                                              OUT("token") };
 static const RadOperandSpec oReject[]    = { OPD("cand_idx"), OPD("cand_val"), OPD("params"),
                                              OPD("draft_tok"), OPD("draft_q"),
-                                             OPD_O("draft_probs"), OUT("token") };
+                                             OPD_O("draft_probs"), OPD_O("draft_idx"),
+                                             OUT("token") };
 /* `gathered` is [M, world_size * n_cand] (u32 id, f32 logit) pairs with global token ids, each rank
  * having added its vocab offset before the gather. */
 static const RadOperandSpec oMerge[]     = { OPD("gathered"), OPD("params"),

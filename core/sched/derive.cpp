@@ -335,16 +335,15 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                     scale_q8 = (int32_t) std::clamp<long long>(
                         std::llround((double) cfg.prefill_out_boost * 128.0), 1, 1023);
                 }
-                if ((trace || cfg.report_route_to_sink) && in.cast_trace_slots) {
-                    in.cast_trace_slots->push_back(e.card);
-                    if (in.cast_trace_sinks) in.cast_trace_sinks->push_back(r->sink);
+                if ((trace || cfg.report_route_to_sink) && in.cast_route_events) {
+                    in.cast_route_events->push_back(
+                        CastRouteEvent{ e.card, r->id, r->sink != nullptr });
                 }
             } else if (!in_think) {
                 if (cfg.reroute_on_think_close && just_closed_think && pos == committed_last) {
                     phase = 6;
-                    if (trace && in.cast_trace_slots) {
-                        in.cast_trace_slots->push_back(e.card);
-                        if (in.cast_trace_sinks) in.cast_trace_sinks->push_back(nullptr);
+                    if (trace && in.cast_route_events) {
+                        in.cast_route_events->push_back(CastRouteEvent{ e.card, r->id, false });
                     }
                 } else {
                     phase = dec_base_phase;  /* 4 = OUTPUT */

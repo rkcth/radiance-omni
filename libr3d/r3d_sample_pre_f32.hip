@@ -820,13 +820,14 @@ extern "C" int r3d_rad_sample_logit_bias(const RadArgs* a, RadStream stream) {
     long long n_vocab = 0, rows = 0, lg_ld = 0;
     R3D_NEED(logits_rows(a, lg, &n_vocab, &rows, &lg_ld));
     if (!en || !en->data || !vl || !vl->data) return R3D_NO(RAD_E_INVAL);
-    if (en->dtype != RAD_I32 && en->dtype != RAD_U32) return R3D_NO(RAD_E_DTYPE);
+    if (en->dtype != RAD_I32) return R3D_NO(RAD_E_DTYPE);
     if (vl->dtype != RAD_F32) return R3D_NO(RAD_E_DTYPE);
     if (!r3d_contig(vl)) return R3D_NO(RAD_E_STRIDE);
+    if (en->rank != 2 || en->shape[1] != 2) return R3D_NO(RAD_E_SHAPE);
     long long K = 0;
     const long long en_ld = r3d_rows_pitch(en, 2, &K);
     if (en_ld < 0) return R3D_NO(RAD_E_STRIDE);
-    if (K < 0 || r3d_numel(vl) < K) return R3D_NO(RAD_E_SHAPE);
+    if (K != en->shape[0] || K < 0 || r3d_numel(vl) < K) return R3D_NO(RAD_E_SHAPE);
     return r3d_launch_status(r3d_sample_logit_bias(r3d_addr(lg), r3d_addr(en), r3d_addr(vl),
                                                    (int)rows, (int)n_vocab, lg_ld, (int)K, en_ld,
                                                    (long)(uintptr_t)stream));

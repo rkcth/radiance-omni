@@ -3874,15 +3874,17 @@ TEST(force_close_with_suppress_and_ngram_ban) {
 }
 
 TEST(sample_logit_bias_device_op_is_finite_only_and_deterministic) {
-    HostChain ch(32, 4, 0);
+    HostChain ch(32, 8, 0);
     NEED_CHAIN(ch)
     CHECK(ch.s.has_logit_bias());
-    CHECK(ch.s.bias_cap() >= 4);
+    CHECK(ch.s.bias_cap() >= 8);
+    CHECK(!ch.s.has_reject()); /* max_spec == 0 skips rejection staging allocation */
 
     /* Row 0: token 5 gets +8.0 boost over token 3 (logit 5.0) -> picks 5.
      * Row 1: token 5 is -inf (masked) -> +100.0 boost MUST NOT revive it -> picks 3.
      * Row 2: token 5 is NaN -> +100.0 boost MUST NOT touch it.
-     * Row 3: duplicate (3, 9) entries sum deterministically (+4.0 + 3.0 = +7.0 > 5.0) -> picks 9. */
+     * Row 3: duplicate (3, 9) entries in a SINGLE launch sum deterministically
+     *        (+4.0 + 3.0 = +7.0 > 5.0) -> picks 9. */
     std::vector<float> lg(4 * 32, 0.0f);
     lg[0 * 32 + 3] = 5.0f;
     lg[1 * 32 + 3] = 5.0f;
@@ -3902,13 +3904,11 @@ TEST(sample_logit_bias_device_op_is_finite_only_and_deterministic) {
     REQUIRE(lg_ptr != nullptr);
     CHECK_OK(rad_memcpy_async(lg_ptr, lg.data(), (int64_t)lg.size() * 4, ch.ctx.stream()));
 
-    /* Pass 4 entries (including duplicate (3,9) and out-of-range check via 2 separate calls). */
-    const int32_t pairs1[8] = { 0, 5,  1, 5,  2, 5,  3, 9 };
-    const float   vals1[4]  = { 8.0f, 100.0f, 100.0f, 4.0f };
-    CHECK_OK(ch.s.apply_logit_bias(&ch.ctx, ch.logits, 4, pairs1, vals1, 4));
-    const int32_t pairs2[8] = { 3, 9,  -1, 0,  0, 999,  0, 3 };
-    const float   vals2[4]  = { 3.0f, 50.0f, 50.0f, NAN };
-    CHECK_OK(ch.s.apply_logit_bias(&ch.ctx, ch.logits, 4, pairs2, vals2, 4));
+    /* Pass all 8 entries in a single call (testing intra-launch duplicate (3,9) accumulation,
+     * out-of-range guards, and NaN-bias ignore without overwriting single-buffered staging). */
+    const int32_t pairs[16] = { 0, 5,  1, 5,  2, 5,  3, 9,  3, 9,  -1, 0,  0, 999,  0, 3 };
+    const float   vals[8]   = { 8.0f, 100.0f, 100.0f, 4.0f, 3.0f, 50.0f, 50.0f, NAN };
+    CHECK_OK(ch.s.apply_logit_bias(&ch.ctx, ch.logits, 4, pairs, vals, 8));
     CHECK_OK(ch.s.run(&ch.ctx, ch.logits, ch.tokens));
 
     std::vector<float> lg_out(lg.size(), 0.0f);
@@ -4079,15 +4079,45 @@ TEST(sample_reject_exact_distribution_and_acceptance_gain) {
         CHECK(tv < 0.01);
         CHECK_NEAR((double)acc / (double)N, P[1], 0.015);
     }
+
+    /* 4. Exactness guard: stochastic draft_q < 1.0 WITHOUT draft_probs must fall back cleanly to
+     *    exact target draw p (zero bias; omitting q(y) on p=(0.1,0.4,0.5), q=(0.5,0.4,0.1) would
+     *    otherwise introduce TV = 0.178 bias). */
+    {
+        const int32_t cidx[3] = { 0, 1, 2 };
+        const float   cval[3] = { std::log(0.1f), std::log(0.4f), std::log(0.5f) };
+        const double  P[3]    = { 0.1, 0.4, 0.5 };
+        const int N = 20000;
+        int64_t counts[3] = {};
+        for (int k = 0; k < N; ++k) {
+            int32_t out = -1;
+            bool ok = false;
+            CHECK_OK(accept_reject_token(
+                cidx, cval, 3, 0, 0.5f, nullptr,
+                rad_sample_uniform01(8888ull ^ RAD_SAMPLE_KEY_ACCEPT, (uint64_t)k),
+                rad_sample_uniform01(8888ull ^ RAD_SAMPLE_KEY_RESID,  (uint64_t)k),
+                rad_sample_uniform01(8888ull ^ RAD_SAMPLE_KEY_PICK,   (uint64_t)k),
+                &out, &ok));
+            REQUIRE(out >= 0 && out < 3);
+            ++counts[out];
+        }
+        double tv = 0.0;
+        for (int i = 0; i < 3; ++i)
+            tv += 0.5 * std::fabs((double)counts[i] / (double)N - P[i]);
+        CHECK(tv < 0.015);
+    }
 }
 
-/* End-to-end Sampler + `sample_reject` op test: verifies bit-parity with accept_reject_token,
- * filtered draft rejection, bonus row fallback (draft_q <= 0), and sequence accept_reject. */
+/* End-to-end Sampler + `sample_reject` op test: verifies zero-sync token-ID-indexed draft
+ * shortlist lookup (`draft_idx` + `draft_probs`), bit-parity with `accept_reject_token` across
+ * stochastic acceptance (0 < p_x < q_x) and multi-candidate residual resampling, filtered draft
+ * rejection, bonus row fallback, and sequence `accept_reject`. */
 TEST(sample_reject_device_op_and_sampler_integration) {
     HostChain ch(16, 4, 2, nullptr, 8);
     NEED_CHAIN(ch)
     CHECK(ch.s.has_reject());
 
+    /* Part A: deterministic sanity (always accept p >= q, reject forbidden -inf, bonus row). */
     SamplingParams sp;
     sp.temp  = 1.0f;
     sp.top_k = 8;
@@ -4098,11 +4128,6 @@ TEST(sample_reject_device_op_and_sampler_integration) {
     r.draft   = draft;
     r.n_draft = 2;
 
-    /* Target logits for 3 rows (2 draft verify rows + 1 bonus row).
-     * Row 0: peaked on draft[0] = 2 (p(2) ~ 0.9999) with draft_q = 0.5 -> always accepted (p >= q).
-     * Row 1: draft[1] = 5 has logit -inf (forbidden/filtered -> p(5) = 0) with draft_q = 0.8 ->
-     *        always rejected, resamples surviving token 7 (logit 20.0).
-     * Row 2 (bonus): unstaged (draft_tok = -1, draft_q = 0) -> falls back to exact target draw 9. */
     std::vector<float> lg(3 * 16, -20.0f);
     lg[0 * 16 + 2] = 10.0f;
     lg[0 * 16 + 3] = 0.0f;
@@ -4111,14 +4136,14 @@ TEST(sample_reject_device_op_and_sampler_integration) {
     lg[1 * 16 + 6] = 0.0f;
     lg[2 * 16 + 9] = 20.0f;
 
-    std::vector<float> q0(8, 0.0f);
-    q0[0] = 0.5f;
-    std::vector<float> q1(8, 0.0f);
-    q1[0] = 0.1f;
+    const int32_t d0_idx[2] = { 3, 2 };
+    const float   d0_p[2]   = { 0.5f, 0.5f };
+    const int32_t d1_idx[3] = { 6, 5, 7 };
+    const float   d1_p[3]   = { 0.1f, 0.8f, 0.1f };
 
     ch.s.set_reject_rows({
-        Sampler::RejectRow{ 0, 2, 0.5f, q0.data() },
-        Sampler::RejectRow{ 1, 5, 0.8f, q1.data() },
+        Sampler::RejectRow{ 0, 2, 0.5f, d0_p, d0_idx, 2 },
+        Sampler::RejectRow{ 1, 5, 0.8f, d1_p, d1_idx, 3 },
     });
     std::vector<int32_t> tok;
     CHECK_OK(ch.step({ &r }, lg, &tok));
@@ -4127,17 +4152,75 @@ TEST(sample_reject_device_op_and_sampler_integration) {
     CHECK_EQ(tok[1], 7);  /* rejected forbidden draft[1], resampled surviving token 7 */
     CHECK_EQ(tok[2], 9);  /* bonus row fell back cleanly to exact target draw */
 
-    /* Sequence-level accept_reject matches: stops at first rejection (pos 1) and emits [2, 7]. */
+    /* Sequence-level accept_reject with token-ID-indexed draft_idx matches: stops at pos 1. */
     const int32_t cidx[3 * 2] = { 2, 3,  7, 6,  9, 8 };
     const float   cval[3 * 2] = { 10.0f, 0.0f,  20.0f, 0.0f,  20.0f, -20.0f };
     const float   dq[2]       = { 0.5f, 0.8f };
-    const float   dp[2 * 2]   = { 0.5f, 0.5f,  0.1f, 0.1f };
+    const int32_t didx[2 * 3] = { 3, 2, -1,  6, 5, 7 };
+    const float   dp[2 * 3]   = { 0.5f, 0.5f, 0.0f,  0.1f, 0.8f, 0.1f };
     int32_t out[3] = {};
     int32_t n_acc = -1;
-    CHECK_OK(accept_reject(draft, dq, dp, 2, cidx, cval, 2, sp.seed, 0, out, &n_acc));
+    CHECK_OK(accept_reject(draft, dq, dp, 2, cidx, cval, 2, sp.seed, 0, out, &n_acc, didx, 3));
     CHECK_EQ(n_acc, 1);
     CHECK_EQ(out[0], 2);
     CHECK_EQ(out[1], 7);
+
+    /* Part B: Stochastic acceptance (0 < p_x < q_x) + multi-candidate residual resampling with
+     * scrambled token-ID-indexed draft shortlist (cand_idx order != draft_idx order), verifying
+     * exact bit-parity between Sampler's `sample_reject` op and host `accept_reject_token` over
+     * 64 varied seeds. */
+    {
+        /* Top-4 target tokens sorted descending by top-k: [11, 4, 14, 1].
+         * Draft shortlist in different order: [1, 14, 11, 4], heavily biased toward token 14 so
+         * 0 < p(14) < q(14) exercises both stochastic acceptance and multi-candidate residual. */
+        const int32_t top_ids[4]  = { 11, 4, 14, 1 };
+        const float   top_vals[4] = { 1.4f, 1.0f, 0.5f, 0.2f };
+        const int32_t s_didx[4]   = { 1, 14, 11, 4 };
+        const float   s_dprob[4]  = { 0.05f, 0.65f, 0.20f, 0.10f };
+        const int32_t s_draft[1]  = { 14 };
+
+        std::vector<float> slg(2 * 16, -INFINITY);
+        for (int j = 0; j < 4; ++j) {
+            slg[0 * 16 + top_ids[j]] = top_vals[j];
+            slg[1 * 16 + top_ids[j]] = top_vals[j];
+        }
+
+        int n_accepted = 0, n_resid_11 = 0, n_resid_4 = 0, n_resid_1 = 0;
+        for (uint64_t seed = 100; seed < 164; ++seed) {
+            SamplingParams ssp;
+            ssp.temp  = 1.0f;
+            ssp.top_k = 4;
+            ssp.seed  = seed;
+            Request sr = make_req(100 + seed, { 1 }, ssp);
+            sr.draft   = s_draft;
+            sr.n_draft = 1;
+
+            ch.s.set_reject_rows({
+                Sampler::RejectRow{ 0, 14, 0.65f, s_dprob, s_didx, 4 },
+            });
+            std::vector<int32_t> gtok;
+            CHECK_OK(ch.step({ &sr }, slg, &gtok));
+            REQUIRE_EQ(gtok.size(), (size_t)2);
+
+            int32_t ref_tok = -1;
+            bool ref_acc = false;
+            CHECK_OK(accept_reject_token(
+                top_ids, top_vals, 4, 14, 0.65f, s_dprob,
+                (double)rad_sample_uniform01(seed ^ RAD_SAMPLE_KEY_ACCEPT, 0),
+                (double)rad_sample_uniform01(seed ^ RAD_SAMPLE_KEY_RESID,  0),
+                (double)rad_sample_uniform01(seed ^ RAD_SAMPLE_KEY_PICK,   0),
+                &ref_tok, &ref_acc, s_didx, 4));
+            CHECK_EQ(gtok[0], ref_tok);
+
+            if (ref_acc) ++n_accepted;
+            else if (ref_tok == 11) ++n_resid_11;
+            else if (ref_tok == 4)  ++n_resid_4;
+            else if (ref_tok == 1)  ++n_resid_1;
+        }
+        /* All branches (stochastic accept + multiple residual targets) must be exercised. */
+        CHECK(n_accepted > 5 && n_accepted < 55);
+        CHECK(n_resid_11 > 0 && n_resid_4 > 0 && n_resid_1 > 0);
+    }
 }
 
 RAD_TEST_MAIN()

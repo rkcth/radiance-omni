@@ -52,24 +52,36 @@ int accept_greedy(const int32_t* draft, int n_draft, const int32_t* target,
  *     residual max(0, p(y) - q(y)) using u_resid when draft_probs[0..n_cand) is supplied (or from
  *     p(y) * I[y != draft_tok] when draft_probs is null, exact for deterministic drafters
  *     q = delta_{draft_tok}).
- *   - If draft_tok < 0 or !(draft_q > 0) (draft probabilities unavailable, e.g. n-gram /
- *     prompt-lookup / bonus row): draws directly from target distribution p using u_pick.
+ *   - If draft_probs is provided (and draft_idx is null), it must be [n_cand] aligned with
+ *     cand_idx and give q(cand_idx[j]).
+ *   - If both draft_probs and draft_idx are provided, they give a token-ID-indexed draft shortlist
+ *     of width n_draft_cand (unused slots have draft_idx[k] < 0); q(y) is looked up by token ID
+ *     independently of target cand_idx ordering (zero-sync GPU compatible).
+ *   - If draft_probs is null and draft_q >= 1.0 (deterministic point-mass proposal q = delta_x),
+ *     q(y) = 0 for y != draft_tok is exact and rejection runs with min(1, p(x)) + p(y | y != x).
+ *   - If draft_tok < 0, !(draft_q > 0), or (draft_probs == null && draft_q < 1.0) (stochastic
+ *     draft without full q(y)): falls back cleanly to an exact draw from target distribution p
+ *     using u_pick (guaranteeing zero mathematical bias).
  * Writes the emitted token to *out_tok and optionally sets *accepted (true iff draft_tok was
  * accepted). Returns RAD_OK or RAD_E_INVAL. */
 int accept_reject_token(const int32_t* cand_idx, const float* cand_val, int64_t n_cand,
                         int32_t draft_tok, float draft_q, const float* draft_probs,
                         double u_accept, double u_resid, double u_pick,
-                        int32_t* out_tok, bool* accepted = nullptr);
+                        int32_t* out_tok, bool* accepted = nullptr,
+                        const int32_t* draft_idx = nullptr, int64_t n_draft_cand = 0);
 
 /* Sequence-level exact stochastic rejection verification over `n_draft` draft tokens and
- * `n_draft + 1` target candidate rows (`cand_idx`, `cand_val`, and optional `draft_probs` laid out
- * as [n_draft + 1, n_cand]). Each verified position k uses deterministic splitmix64 uniforms
- * (RAD_SAMPLE_KEY_ACCEPT, RAD_SAMPLE_KEY_RESID, RAD_SAMPLE_KEY_PICK) at (seed, pos_base + k).
- * When `draft_q` is null or `draft_q[k] <= 0`, position k falls back cleanly to an exact target
+ * `n_draft + 1` target candidate rows (`cand_idx`, `cand_val` laid out as [n_draft + 1, n_cand],
+ * and optional `draft_probs` / `draft_idx` laid out as [n_draft, stride] where stride is
+ * `n_draft_cand` if `draft_idx != nullptr` else `n_cand`). Each verified position k uses
+ * deterministic splitmix64 uniforms (RAD_SAMPLE_KEY_ACCEPT, RAD_SAMPLE_KEY_RESID,
+ * RAD_SAMPLE_KEY_PICK) at (seed, pos_base + k). When `draft_q` is null, `draft_q[k] <= 0`, or
+ * `draft_probs == null && draft_q[k] < 1.0`, position k falls back cleanly to an exact target
  * draw and agreement check. Writes n_accepted + 1 tokens into `out` and sets *n_accepted. */
 int accept_reject(const int32_t* draft, const float* draft_q, const float* draft_probs,
                   int n_draft, const int32_t* cand_idx, const float* cand_val, int64_t n_cand,
-                  uint64_t seed, uint64_t pos_base, int32_t* out, int32_t* n_accepted);
+                  uint64_t seed, uint64_t pos_base, int32_t* out, int32_t* n_accepted,
+                  const int32_t* draft_idx = nullptr, int64_t n_draft_cand = 0);
 
 /* The same rule over a tree (rad_drafter_tree). Node 0 is the verify's first row (the bonus token
  * it starts from); node j, 1 <= j <= n_draft, is draft[j - 1], verified at row j, and its parent

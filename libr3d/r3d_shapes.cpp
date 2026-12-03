@@ -966,7 +966,7 @@ int r3d_shape_sample_reject(const RadParam* p, int n_p, int operand, RadOpdDesc*
     const RadOpdDesc list[] = {
         opd_idx(M, nc, -1, 0, nc), opd((uint32_t)RAD_F32, M, nc), opd_params(M, 0, 0),
         opd_idx(M, nc), opd((uint32_t)RAD_F32, M), opd((uint32_t)RAD_F32, M, nc),
-        opd((uint32_t)RAD_I32, M)
+        opd_idx(M, nc, -1, 0, nc), opd((uint32_t)RAD_I32, M)
     };
     R3D_PICK(list);
 }

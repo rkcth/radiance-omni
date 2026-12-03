@@ -1184,7 +1184,8 @@ static const RadOperandSpec oPick[]      = { OPD("cand_idx"), OPD("cand_val"), O
                                              OUT("token") };
 static const RadOperandSpec oReject[]    = { OPD("cand_idx"), OPD("cand_val"), OPD("params"),
                                              OPD("draft_tok"), OPD("draft_q"),
-                                             OPD_O("draft_probs"), OUT("token") };
+                                             OPD_O("draft_probs"), OPD_O("draft_idx"),
+                                             OUT("token") };
 static const RadOperandSpec oMerge[]     = { OPD("gathered"), OPD("params"),
                                              OUT("cand_idx"), OUT("cand_val") };
 

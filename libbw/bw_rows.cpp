@@ -191,7 +191,8 @@ static const RadOperandSpec oNarrow[]    = { INOUT("cand_idx"), INOUT("cand_val"
 static const RadOperandSpec oPick[]      = { OPD("cand_idx"), OPD("cand_val"), OPD("params"), OUT("token") };
 static const RadOperandSpec oReject[]    = { OPD("cand_idx"), OPD("cand_val"), OPD("params"),
                                              OPD("draft_tok"), OPD("draft_q"),
-                                             OPD_O("draft_probs"), OUT("token") };
+                                             OPD_O("draft_probs"), OPD_O("draft_idx"),
+                                             OUT("token") };
 static const RadOperandSpec oArgmax[]    = { OPD("logits"), OPD("params"), OUT("token") };
 static const RadOperandSpec oLogprobs[]  = { OPD("logits"), OPD_O("params"), OUT("stats") };
 

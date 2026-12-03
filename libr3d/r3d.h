@@ -296,8 +296,9 @@ int r3d_sample_topk(long lg, long params, long ci, long cv, long pairs, int M, i
 int r3d_sample_pick(long ci, long cv, long params, long tok, int M, int n_cand,
                     long long ci_ld, long long cv_ld, long stream);
 int r3d_sample_reject(long ci, long cv, long params, long draft_tok, long draft_q,
-                      long draft_probs, long tok, int M, int n_cand, long long ci_ld,
-                      long long cv_ld, long long dp_ld, long stream);
+                      long draft_probs, long draft_idx, long tok, int M, int n_cand,
+                      int n_draft_cand, long long ci_ld, long long cv_ld, long long dp_ld,
+                      long long di_ld, long stream);
 
 /* The four narrowing stages share one shape and edit `cand_idx` / `cand_val` in place: top-p is a
  * prefix rule in candidate order, min-p a floor under the best candidate's probability, typical a
