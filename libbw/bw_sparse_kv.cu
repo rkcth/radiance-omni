@@ -228,8 +228,11 @@ struct AttnSparseSinkCfg {
     int64_t cbs, cblocks, cbt_cols, cslots;
     int     comp, lf;
     float   scale;
+    int     pad_scale;
     bw::TensorView qv, wcv, wbtv, wuv, ccv, cbtv, selv, posv, cuv, skv, ov;
 };
+static_assert(sizeof(AttnSparseSinkCfg) == 14 * sizeof(int64_t) + 4 * sizeof(int) + 11 * sizeof(bw::TensorView),
+              "AttnSparseSinkCfg must have no implicit padding");
 
 template <int D_ITERS>
 __global__ void bw_attn_sparse_sink_kernel(const void* q, const void* wc, const void* wbt,

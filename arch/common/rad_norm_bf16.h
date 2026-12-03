@@ -62,7 +62,8 @@ inline int NormBF16::declare(RadBuilder* b, const Geom& geom, rad_weight gain, r
         op_arn = rw(b, RAD_OP(b, "ar_rmsnorm",
                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                    RAD_F64("eps", g.eps), RAD_INT("world_size", g.world),
-                                   RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                                   RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd),
+                                   RAD_INT("wire", 0)),
                         RAD_WEIGHTS(w)),
                     {h, x}, {h, x});
         if (!op_arn) return RAD_E_INVAL;

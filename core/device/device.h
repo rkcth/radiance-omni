@@ -414,6 +414,13 @@ struct DeviceBackend {
      * packet. Null on a backend that keeps none. */
     void    (*stream_counts)(int device, int* open, int* idle);
     int     (*stream_trim)(int device, int keep);
+    /* ---- optional stream-capture hooks for graph-based tape backends (e.g. CUDA Graphs).
+     * `tape_set_stream` names the primary compute stream (and optional second lane) for the
+     * upcoming or active recording. `tape_cut` closes the current capture stretch at a host-work
+     * seam and returns the monotone record count; null on packet-list backends where `tape_mark`
+     * alone suffices. */
+    void    (*tape_set_stream)(RadStream primary, RadStream secondary);
+    int     (*tape_cut)(void);
 };
 
 
@@ -421,8 +428,10 @@ const DeviceBackend* host_backend(void);
 
 /* The current backend's recorded passes; RAD_E_UNSUPPORTED (or null) from one that has none. */
 bool    tape_supported();
+void    tape_set_stream(RadStream primary, RadStream secondary = nullptr);
 int     tape_begin();
 int     tape_mark();
+int     tape_cut_mark();
 void    tape_pause(bool on);
 RadTape tape_end(bool keep);
 int     tape_len(RadTape t);

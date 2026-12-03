@@ -42,6 +42,7 @@ struct RopeCfg {
     uint32_t dt;
     uint32_t pos_dt;
     int     multi;
+    int     pad_multi;
     int64_t pos_cs;
     int64_t pos_ms;
     bw::TensorView pos_v;
@@ -52,8 +53,12 @@ struct RopeCfg {
     RadYarn yarn;
     RadLlama3 l3;
     int     n_sections;
+    int     pad_nsec;
     int64_t sections[8];
 };
+static_assert(sizeof(RopeCfg) == 20 * sizeof(int64_t) + 10 * sizeof(int) +
+                                     sizeof(bw::TensorView) + sizeof(RadYarn) + sizeof(RadLlama3),
+              "RopeCfg must have no implicit padding");
 
 __device__ __forceinline__ float bw_load_pos(const void* pos, const RopeCfg& cfg,
                                              int comp, int64_t row) {
@@ -718,10 +723,14 @@ struct QkNormRopeCfg {
     int64_t n_comp, pcs, pms;
     bw::TensorView pos_v;
     int n_sec;
+    int pad_nsec;
     int64_t sec[8], comp[8];
     int has_inv;
     float inv[128];
+    int pad_tail;
 };
+static_assert(sizeof(QkNormRopeCfg) == 26 * sizeof(int64_t) + 140 * sizeof(int) + sizeof(bw::TensorView),
+              "QkNormRopeCfg must have no implicit padding");
 
 struct RopeTableInv {
     int has_inv;

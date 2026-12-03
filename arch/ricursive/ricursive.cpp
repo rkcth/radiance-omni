@@ -166,7 +166,8 @@ static void decl_post_norm_ar(RadBuilder* b, const Geom& g, rad_weight w_post_no
                                                 RAD_F64("eps", g.eps),
                                                 RAD_INT("world_size", g.world),
                                                 RAD_STR("dtype", g.dtype),
-                                                RAD_F64("wadd", g.wadd)),
+                                                RAD_F64("wadd", g.wadd),
+                                                RAD_INT("wire", 0)),
                                      RAD_WEIGHTS(w_post_norm));
         if (!*op_ar_post_norm || !rad_op_resolved(b, *op_ar_post_norm)) *op_ar_post_norm = 0;
         else *op_ar_post_norm = rw(b, *op_ar_post_norm, {hx}, {hx, post});

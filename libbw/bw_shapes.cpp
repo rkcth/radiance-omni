@@ -1949,4 +1949,100 @@ int bw_shape_token_map(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     return o.finish(operand, out);
 }
 
+int bw_shape_all_reduce(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t numel = gi(p, n_p, "numel", 0);
+    if (numel <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    OpdList o;
+    o.t(D, { numel });
+    o.t(D, { numel }); /* optional second destination; absent means in place */
+    return o.finish(operand, out);
+}
+
+int bw_shape_ar_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0);
+    const int64_t n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(RAD_BF16, { M, n }); /* x (inout: message & reduced sum) */
+    o.t(RAD_BF16, { M, n }); /* residual (optional inout) */
+    o.t(RAD_F32,  { n });    /* w (f32 or bf16 gain; shim inspects operand dtype) */
+    o.t(RAD_BF16, { M, n }); /* y (norm output) */
+    return o.finish(operand, out);
+}
+
+/* Unfused equivalence chain for ar_rmsnorm: all_reduce(x) -> [add(x, residual -> residual)] ->
+ * rmsnorm(residual_or_x, w -> y). Equivalent to libr4d/r4d_fuse.cpp. */
+int bw_fuse_ar_rmsnorm(const RadParam* p, int n_p, uint64_t present, int step,
+                       RadFuseStep* out) {
+    if (!out) return RAD_E_INVAL;
+    const int64_t M     = gi(p, n_p, "M", 0);
+    const int64_t n     = gi(p, n_p, "n", 0);
+    const int64_t world = gi(p, n_p, "world_size", 0);
+    const int64_t wire  = gi(p, n_p, "wire", 0);
+    if (M <= 0 || n <= 0 || world <= 0 || M > INT64_MAX / n) return RAD_E_UNSUPPORTED;
+    if (wire != 0) return RAD_E_UNSUPPORTED;
+
+    auto find_param = [&](const char* key) -> const RadParam* {
+        for (int i = 0; i < n_p; ++i) {
+            if (p[i].key && std::strcmp(p[i].key, key) == 0) return &p[i];
+        }
+        return nullptr;
+    };
+    auto add_param = [&](const RadParam& rp) {
+        if (out->n_p < RAD_MAX_FUSE_PARAMS) out->p[out->n_p++] = rp;
+    };
+    auto mirror = [&](const char* key, bool required) -> bool {
+        const RadParam* rp = find_param(key);
+        if (!rp) return !required;
+        add_param(*rp);
+        return true;
+    };
+    auto add_int = [&](const char* key, int64_t val) {
+        RadParam rp {};
+        rp.key  = key;
+        rp.kind = RAD_P_INT;
+        rp.ival = val;
+        add_param(rp);
+    };
+
+    const bool has_res = RAD_FUSE_HAS(present, 1) != 0;
+    const int  s       = (step >= 1 && !has_res) ? (step + 1) : step;
+    std::memset(out, 0, sizeof *out);
+
+    switch (s) {
+        case 0:
+            out->op = "all_reduce";
+            if (!mirror("world_size", true) || !mirror("dtype", true)) return RAD_E_UNSUPPORTED;
+            add_int("numel", M * n);
+            add_int("exact", 1);
+            out->from[0] = 0;
+            out->from[1] = RAD_FUSE_NONE;
+            out->n_from  = 2;
+            return RAD_OK;
+        case 1:
+            out->op = "add";
+            if (!mirror("M", true) || !mirror("n", true) || !mirror("dtype", true))
+                return RAD_E_UNSUPPORTED;
+            out->from[0] = 0;
+            out->from[1] = 1;
+            out->from[2] = 1;
+            out->n_from  = 3;
+            return RAD_OK;
+        case 2:
+            out->op = "rmsnorm";
+            if (!mirror("M", true) || !mirror("n", true) || !mirror("eps", true) ||
+                !mirror("dtype", true))
+                return RAD_E_UNSUPPORTED;
+            (void)mirror("wadd", false);
+            out->from[0] = has_res ? static_cast<int16_t>(1) : static_cast<int16_t>(0);
+            out->from[1] = 2;
+            out->from[2] = 3;
+            out->n_from  = 3;
+            return RAD_OK;
+        default:
+            return RAD_E_NOTFOUND;
+    }
+}
+
 }  /* extern "C" */

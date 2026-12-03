@@ -20,21 +20,27 @@ namespace {
 static constexpr int kConvHistMax = 16;
 
 struct BwV2 {
-    int64_t s0, s1;
+    int64_t  s0, s1;
     uint32_t dtype;
+    uint32_t pad;
 };
 struct BwV3 {
-    int64_t s0, s1, s2;
+    int64_t  s0, s1, s2;
     uint32_t dtype;
+    uint32_t pad;
 };
 struct BwV4 {
-    int64_t s0, s1, s2, s3;
+    int64_t  s0, s1, s2, s3;
     uint32_t dtype;
+    uint32_t pad;
 };
+static_assert(sizeof(BwV2) == 2 * sizeof(int64_t) + 2 * sizeof(uint32_t), "BwV2 must have no padding");
+static_assert(sizeof(BwV3) == 3 * sizeof(int64_t) + 2 * sizeof(uint32_t), "BwV3 must have no padding");
+static_assert(sizeof(BwV4) == 4 * sizeof(int64_t) + 2 * sizeof(uint32_t), "BwV4 must have no padding");
 
 static inline BwV2 mk_v2(const RadTensor* t, int64_t d1) {
-    if (!t) return BwV2{ 0, 1, RAD_F32 };
-    BwV2 v{ d1, 1, t->dtype };
+    if (!t) return BwV2{ 0, 1, RAD_F32, 0u };
+    BwV2 v{ d1, 1, t->dtype, 0u };
     if (t->rank >= 2) {
         v.s0 = t->stride[t->rank - 2];
         v.s1 = t->stride[t->rank - 1];
@@ -43,8 +49,8 @@ static inline BwV2 mk_v2(const RadTensor* t, int64_t d1) {
 }
 
 static inline BwV3 mk_v3(const RadTensor* t, int64_t d1, int64_t d2) {
-    if (!t) return BwV3{ 0, 0, 1, RAD_F32 };
-    BwV3 v{ d1 * d2, d2, 1, t->dtype };
+    if (!t) return BwV3{ 0, 0, 1, RAD_F32, 0u };
+    BwV3 v{ d1 * d2, d2, 1, t->dtype, 0u };
     if (t->rank >= 3) {
         v.s0 = t->stride[t->rank - 3];
         v.s1 = t->stride[t->rank - 2];
@@ -54,14 +60,14 @@ static inline BwV3 mk_v3(const RadTensor* t, int64_t d1, int64_t d2) {
 }
 
 static inline BwV3 mk_v3_rows(const RadTensor* t, int64_t d1, int64_t d2) {
-    if (!t) return BwV3{ 0, 0, 1, RAD_F32 };
+    if (!t) return BwV3{ 0, 0, 1, RAD_F32, 0u };
     if (t->rank != 2) return mk_v3(t, d1, d2);
-    return BwV3{ t->stride[0], d2 * t->stride[1], t->stride[1], t->dtype };
+    return BwV3{ t->stride[0], d2 * t->stride[1], t->stride[1], t->dtype, 0u };
 }
 
 static inline BwV4 mk_v4(const RadTensor* t, int64_t d1, int64_t d2, int64_t d3) {
-    if (!t) return BwV4{ 0, 0, 0, 1, RAD_F32 };
-    BwV4 v{ d1 * d2 * d3, d2 * d3, d3, 1, t->dtype };
+    if (!t) return BwV4{ 0, 0, 0, 1, RAD_F32, 0u };
+    BwV4 v{ d1 * d2 * d3, d2 * d3, d3, 1, t->dtype, 0u };
     if (t->rank >= 4) {
         v.s0 = t->stride[t->rank - 4];
         v.s1 = t->stride[t->rank - 3];

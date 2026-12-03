@@ -660,6 +660,7 @@ int Ctx::route_flush() {
 int Ctx::route_report(int layer, const RadRouting* r) {
     if (rec_ && r) {
         tape_cut();
+        if (step_status_ < 0) return step_status_;
         TapeStep st;
         st.kind = kTapeRoute;
         st.a = (int32_t)rec_->route.size();
@@ -997,6 +998,7 @@ int Ctx::lane_init() {
      * on the new stream could read lane 0's output before it is written. */
     if (const int rc = rad_event_record(lane_ev_[0], stream_); rc < 0) return rollback(rc);
     if (const int rc = rad_event_wait(lane1_, lane_ev_[0]); rc < 0) return rollback(rc);
+    if (rec_) tape_set_stream(stream_, lane1_);
     return RAD_OK;
 }
 
@@ -1116,7 +1118,16 @@ bool Ctx::tape_seen(uint64_t key) {
 }
 
 void Ctx::tape_cut() {
-    const int m = tape_mark();
+    const int m = tape_cut_mark();
+    if (m < 0) {
+        rec_commit_fail_ = true;
+        if (step_status_ >= 0) {
+            step_status_ = m;
+            step_fail_ = fmt("a recorded pass could not commit its captured stretch: %s",
+                             rad_dev_last_error());
+        }
+        return;
+    }
     if (m > rec_mark_) {
         TapeStep st;
         st.kind = kTapePlay;
@@ -1169,20 +1180,22 @@ Ctx::LinkTraffic Ctx::traffic() const {
 int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
     *out = PassTape{};
     out->key = key;
+    tape_set_stream(stream_, lane1_);
     if (tape_begin() < 0) { arch_step_(this, b); return 0; }
     const int64_t i0 = n_issues_, c0 = ar_calls_.load(), y0 = ar_bytes_.load();
     LinkTraffic tr0;
     const bool tr = traffic_lib(&tr0);
     rec_ = out;
     rec_mark_ = 0;
+    rec_commit_fail_ = false;
     haz_ops_.clear();
     haz_rng_.clear();
     arch_step_(this, b);
-    tape_cut();
+    if (step_status_ >= 0) tape_cut();
     rec_ = nullptr;
     RadTape t = tape_end(step_status_ >= 0);
     if (!t) {
-        if (step_status_ >= 0) {
+        if (step_status_ >= 0 || rec_commit_fail_) {
             tape_refused_.push_back(key);
             RAD_WARN("rank %d: draft pass %d at %lld tokens is issued in full every step: %s",
                      rank_, b->draft_pass, (long long)b->n_tok, rad_dev_last_error());

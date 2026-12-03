@@ -95,6 +95,7 @@ struct StreamWs {
 
 struct LtDevice {
     cublasLtHandle_t handle = nullptr;
+    StreamWs         eager_ws {};
     std::unordered_map<uintptr_t, StreamWs> stream_ws;
 };
 
@@ -105,6 +106,23 @@ std::unordered_map<AlgoKey, CachedAlgo, AlgoKeyHash> g_algo_cache;
 std::atomic<uint64_t> g_lt_hits{0};
 std::atomic<uint64_t> g_fallback_hits{0};
 
+void alloc_lt_ws(StreamWs* out) {
+    size_t req = kLtWorkspaceBytes;
+    size_t freeb = 0, totalb = 0;
+    if (cudaMemGetInfo(&freeb, &totalb) == cudaSuccess) {
+        if (freeb < 512u * 1024u * 1024u) req = kLtMinWsBytes;
+    } else {
+        (void)cudaGetLastError();
+    }
+    void* p = nullptr;
+    if (cudaMalloc(&p, req) == cudaSuccess && p) {
+        out->ptr = p;
+        out->sz  = req;
+    } else {
+        (void)cudaGetLastError();
+    }
+}
+
 cublasLtHandle_t get_lt_handle_locked(int dev, bool allow_create) {
     if (dev < 0 || dev >= kMaxDevices) return nullptr;
     std::lock_guard<std::mutex> lk(g_lt_mu);
@@ -114,6 +132,9 @@ cublasLtHandle_t get_lt_handle_locked(int dev, bool allow_create) {
             d.handle = nullptr;
         }
     }
+    if (allow_create && !d.eager_ws.ptr && d.stream_ws.empty()) {
+        alloc_lt_ws(&d.eager_ws);
+    }
     return d.handle;
 }
 
@@ -122,7 +143,8 @@ cublasLtHandle_t ensure_lt_handle(int dev) {
 }
 
 /* Obtain a stream-isolated workspace: prefer RadArgs::scratch (per-lane arena from Ctx),
- * otherwise look up or allocate a per-(device, stream) workspace for cold callers. */
+ * otherwise look up or adopt the eagerly pre-allocated workspace (so capture-time and live
+ * calls select identical cuBLASLt algorithms without calling cudaMalloc during capture). */
 void get_stream_workspace(int dev, cudaStream_t stream, const RadArgs* a,
                           void** out_ws, size_t* out_sz) {
     if (a && a->scratch && a->scratch_bytes >= static_cast<int64_t>(kLtMinWsBytes)) {
@@ -142,25 +164,27 @@ void get_stream_workspace(int dev, cudaStream_t stream, const RadArgs* a,
         *out_sz = it->second.sz;
         return;
     }
+    if (d.eager_ws.ptr) {
+        /* Hand off the pre-allocated workspace to this stream with zero cudaMalloc. */
+        d.stream_ws[skey] = d.eager_ws;
+        *out_ws = d.eager_ws.ptr;
+        *out_sz = d.eager_ws.sz;
+        d.eager_ws = StreamWs{};
+        return;
+    }
     if (d.stream_ws.size() >= kMaxStreamWsPerDev) return;  /* zero-workspace cuBLASLt fallback */
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+    const cudaError_t ce = cudaStreamIsCapturing(stream, &cap_st);
+    if (ce != cudaSuccess) (void)cudaGetLastError();
+    if (ce == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
         return;  /* never call cudaMalloc during CUDA Graph stream capture */
     }
-    size_t req = kLtWorkspaceBytes;
-    size_t freeb = 0, totalb = 0;
-    if (cudaMemGetInfo(&freeb, &totalb) == cudaSuccess) {
-        if (freeb < 512u * 1024u * 1024u) req = kLtMinWsBytes;
-    } else {
-        (void)cudaGetLastError();
-    }
-    void* p = nullptr;
-    if (cudaMalloc(&p, req) == cudaSuccess && p) {
-        d.stream_ws[skey] = StreamWs{ p, req };
-        *out_ws = p;
-        *out_sz = req;
-    } else {
-        (void)cudaGetLastError();
+    StreamWs ws {};
+    alloc_lt_ws(&ws);
+    if (ws.ptr) {
+        d.stream_ws[skey] = ws;
+        *out_ws = ws.ptr;
+        *out_sz = ws.sz;
     }
 }
 
@@ -379,8 +403,9 @@ extern "C" void bw_gemm_shutdown(void) {
     if (!have_prev) (void)cudaGetLastError();
     std::lock_guard<std::mutex> lk(g_lt_mu);
     for (int i = 0; i < kMaxDevices; ++i) {
-        if (!g_lt[i].handle && g_lt[i].stream_ws.empty()) continue;
+        if (!g_lt[i].handle && !g_lt[i].eager_ws.ptr && g_lt[i].stream_ws.empty()) continue;
         if (cudaSetDevice(i) == cudaSuccess) {
+            if (g_lt[i].eager_ws.ptr) cudaFree(g_lt[i].eager_ws.ptr);
             for (auto& kv : g_lt[i].stream_ws) {
                 if (kv.second.ptr) cudaFree(kv.second.ptr);
             }
@@ -388,6 +413,7 @@ extern "C" void bw_gemm_shutdown(void) {
         } else {
             (void)cudaGetLastError();
         }
+        g_lt[i].eager_ws = StreamWs{};
         g_lt[i].stream_ws.clear();
         g_lt[i].handle = nullptr;
     }

@@ -166,6 +166,28 @@ BW_WEAK_STUB(bw_rad_index_candidates)
 BW_WEAK_STUB(bw_rad_index_topk)
 BW_WEAK_STUB(bw_rad_entry_store)
 BW_WEAK_STUB(bw_rad_token_map)
+BW_WEAK_STUB(bw_rad_all_reduce_oneshot)
+BW_WEAK_STUB(bw_rad_all_reduce_twoshot)
+BW_WEAK_STUB(bw_rad_ar_rmsnorm)
+
+extern "C" __attribute__((weak)) int bw_rad_ar_init(const RadParam*, int, int, int, void** state) {
+    if (state) *state = nullptr;
+    return RAD_E_UNSUPPORTED;
+}
+extern "C" __attribute__((weak)) int bw_rad_ar_host_init(const RadParam*, int, int, int, void** state) {
+    if (state) *state = nullptr;
+    return RAD_E_UNSUPPORTED;
+}
+extern "C" __attribute__((weak)) int bw_rad_ar_rmsnorm_init(const RadParam*, int, int, int, void** state) {
+    if (state) *state = nullptr;
+    return RAD_E_UNSUPPORTED;
+}
+extern "C" __attribute__((weak)) int bw_rad_ar_rmsnorm_host_init(const RadParam*, int, int, int, void** state) {
+    if (state) *state = nullptr;
+    return RAD_E_UNSUPPORTED;
+}
+extern "C" __attribute__((weak)) void bw_rad_ar_fini(void*) {}
+extern "C" __attribute__((weak)) void bw_ar_shutdown(void) {}
 
 extern "C" __attribute__((weak)) int bw_rad_gemm_init(const RadParam*, int, int, int, void** state) {
     if (state) *state = nullptr;
