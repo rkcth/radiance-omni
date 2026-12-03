@@ -165,6 +165,32 @@ std::string averr(int e) {
     return b;
 }
 
+/* Attach a custom read-only memory AVIO context and open `fmt` under `whitelist`. */
+int open_mem_format(const uint8_t* data, size_t n, const char* whitelist, const char* kind_label,
+                    MemIO* io, AVIOContext** avio, AVFormatContext** fmt, std::string* why) {
+    io->p = data; io->n = n; io->at = 0;
+    constexpr int kBuf = 64 * 1024;
+    uint8_t* buf = static_cast<uint8_t*>(av_malloc(kBuf));
+    if (!buf) { *why = "out of memory"; return RAD_E_NOMEM; }
+    *avio = avio_alloc_context(buf, kBuf, 0, io, mem_read, nullptr, mem_seek);
+    if (!*avio) { av_free(buf); *why = "out of memory"; return RAD_E_NOMEM; }
+    *fmt = avformat_alloc_context();
+    if (!*fmt) { *why = "out of memory"; return RAD_E_NOMEM; }
+    (*fmt)->pb = *avio;
+    (*fmt)->flags |= AVFMT_FLAG_CUSTOM_IO;
+    AVDictionary* opts = nullptr;
+    av_dict_set(&opts, "format_whitelist", whitelist, 0);
+    av_dict_set(&opts, "protocol_whitelist", "", 0);
+    const int e = avformat_open_input(fmt, nullptr, nullptr, &opts);
+    av_dict_free(&opts);
+    if (e < 0) {
+        *fmt = nullptr;   /* freed by a failed open */
+        *why = std::string("not a recognised ") + kind_label + " format (" + averr(e) + ")";
+        return RAD_E_INVAL;
+    }
+    return RAD_OK;
+}
+
 /* One opened input over a memory buffer: the demuxer, its best video stream and a decoder for it.
  * Every libav object is released in the destructor, so an early return anywhere leaks nothing. */
 struct Input {
@@ -190,26 +216,8 @@ struct Input {
     /* `max_pixels` > 0 makes the decoder refuse a larger picture itself. */
     int open(const uint8_t* data, size_t n, bool want_decoder, std::string* why,
              int64_t max_pixels = 0) {
-        io.p = data; io.n = n; io.at = 0;
-        constexpr int kBuf = 64 * 1024;
-        uint8_t* buf = static_cast<uint8_t*>(av_malloc(kBuf));
-        if (!buf) { *why = "out of memory"; return RAD_E_NOMEM; }
-        avio = avio_alloc_context(buf, kBuf, 0, &io, mem_read, nullptr, mem_seek);
-        if (!avio) { av_free(buf); *why = "out of memory"; return RAD_E_NOMEM; }
-        fmt = avformat_alloc_context();
-        if (!fmt) { *why = "out of memory"; return RAD_E_NOMEM; }
-        fmt->pb = avio;
-        fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
-        AVDictionary* opts = nullptr;
-        av_dict_set(&opts, "format_whitelist", kFormats, 0);
-        av_dict_set(&opts, "protocol_whitelist", "", 0);
-        int e = avformat_open_input(&fmt, nullptr, nullptr, &opts);
-        av_dict_free(&opts);
-        if (e < 0) {
-            fmt = nullptr;   /* freed by a failed open */
-            *why = "not a recognised image or video format (" + averr(e) + ")";
-            return RAD_E_INVAL;
-        }
+        RAD_TRY(open_mem_format(data, n, kFormats, "image or video", &io, &avio, &fmt, why));
+        int e = 0;
         still = want_decoder && still_size(fmt->iformat, data, n, &still_w, &still_h);
         if (!still) {
             e = avformat_find_stream_info(fmt, nullptr);
@@ -369,9 +377,9 @@ int decode_frames(Input& in, Keep&& keep, std::string* why) {
     return st;
 }
 
-}  /* namespace */
-
-int decode_image(const uint8_t* data, size_t n, int64_t max_pixels, Frame* out, std::string* why) {
+template <class Convert>
+int decode_image_impl(const uint8_t* data, size_t n, int64_t max_pixels, std::string* why,
+                      Convert&& convert) {
     std::string w;
     if (!why) why = &w;
     if (!data || n == 0) { *why = "empty"; return RAD_E_INVAL; }
@@ -394,7 +402,7 @@ int decode_image(const uint8_t* data, size_t n, int64_t max_pixels, Frame* out, 
             *why = "the decoded image is larger than the server's pixel limit";
             return RAD_E_INVAL;
         }
-        const int c = to_rgb(f, &sws, out, why);
+        const int c = convert(f, &sws, why);
         if (c < 0) return c;
         got = true;
         return 1;
@@ -405,39 +413,21 @@ int decode_image(const uint8_t* data, size_t n, int64_t max_pixels, Frame* out, 
     return RAD_OK;
 }
 
+}  /* namespace */
+
+int decode_image(const uint8_t* data, size_t n, int64_t max_pixels, Frame* out, std::string* why) {
+    return decode_image_impl(data, n, max_pixels, why,
+                             [&](const AVFrame* f, SwsContext** sws, std::string* wy) {
+                                 return to_rgb(f, sws, out, wy);
+                             });
+}
+
 int decode_image_rgba(const uint8_t* data, size_t n, int64_t max_pixels, FrameRGBA* out,
                       std::string* why) {
-    std::string w;
-    if (!why) why = &w;
-    if (!data || n == 0) { *why = "empty"; return RAD_E_INVAL; }
-    Input in;
-    RAD_TRY(in.open(data, n, true, why, max_pixels));
-    const AVCodecParameters* cp = in.fmt->streams[in.stream]->codecpar;
-    const int hw = in.still ? in.still_w : cp->width, hh = in.still ? in.still_h : cp->height;
-    if (hw <= 0 || hh <= 0) { *why = "the image has no size"; return RAD_E_INVAL; }
-    if ((int64_t)hw * hh > max_pixels) {
-        *why = "the image is " + std::to_string(hw) + "x" + std::to_string(hh) +
-               ", over the server's " + std::to_string(max_pixels) + "-pixel limit for a source";
-        return RAD_E_INVAL;
-    }
-    SwsContext* sws = nullptr;
-    bool got = false;
-    const int s = decode_frames(in, [&](int64_t, const AVFrame* f) -> int {
-        /* Re-check the decoded frame against the cap, as decode_image and the video path do:
-         * the bitstream, not the header, decides what the converter allocates. */
-        if ((int64_t)f->width * f->height > max_pixels) {
-            *why = "the decoded image is larger than the server's pixel limit";
-            return RAD_E_INVAL;
-        }
-        const int c = to_rgba(f, &sws, out, why);
-        if (c < 0) return c;
-        got = true;
-        return 1;
-    }, why);
-    sws_freeContext(sws);
-    if (s < 0) return s;
-    if (!got) { *why = "the image decoded to no frame"; return RAD_E_INVAL; }
-    return RAD_OK;
+    return decode_image_impl(data, n, max_pixels, why,
+                             [&](const AVFrame* f, SwsContext** sws, std::string* wy) {
+                                 return to_rgba(f, sws, out, wy);
+                             });
 }
 
 /* One picture through one encoder: convert to the encoder's pixel format (swscale; full-range
@@ -658,26 +648,8 @@ struct AudioIn {
     }
 
     int open(const uint8_t* data, size_t n, std::string* why) {
-        io.p = data; io.n = n; io.at = 0;
-        constexpr int kBuf = 64 * 1024;
-        uint8_t* buf = static_cast<uint8_t*>(av_malloc(kBuf));
-        if (!buf) { *why = "out of memory"; return RAD_E_NOMEM; }
-        avio = avio_alloc_context(buf, kBuf, 0, &io, mem_read, nullptr, mem_seek);
-        if (!avio) { av_free(buf); *why = "out of memory"; return RAD_E_NOMEM; }
-        fmt = avformat_alloc_context();
-        if (!fmt) { *why = "out of memory"; return RAD_E_NOMEM; }
-        fmt->pb = avio;
-        fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
-        AVDictionary* opts = nullptr;
-        av_dict_set(&opts, "format_whitelist", kAudioFormats, 0);
-        av_dict_set(&opts, "protocol_whitelist", "", 0);
-        int e = avformat_open_input(&fmt, nullptr, nullptr, &opts);
-        av_dict_free(&opts);
-        if (e < 0) {
-            fmt = nullptr;
-            *why = "not a recognised audio format (" + averr(e) + ")";
-            return RAD_E_INVAL;
-        }
+        RAD_TRY(open_mem_format(data, n, kAudioFormats, "audio", &io, &avio, &fmt, why));
+        int e = 0;
         e = avformat_find_stream_info(fmt, nullptr);
         if (e < 0) { *why = "could not read the stream headers (" + averr(e) + ")"; return RAD_E_INVAL; }
         const AVCodec* codec = nullptr;

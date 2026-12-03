@@ -14,6 +14,7 @@
 #include "rad_core.h"
 #include "sink.h"
 
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -777,6 +778,9 @@ int64_t     unix_now();
 /* `s` with every occurrence of `from` replaced by `to`; text a replacement brings in is not
  * scanned again. */
 std::string replace_all(std::string s, const std::string& from, const std::string& to);
+
+/* Round a probability/score to four decimal places for JSON API responses. */
+inline double round4_dec(double v) { return std::round(v * 10000.0) / 10000.0; }
 
 }  /* namespace server */
 }  /* namespace rad */

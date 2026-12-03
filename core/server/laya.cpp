@@ -158,8 +158,6 @@ int question(const std::string& path, const json& src, LayaQuestion* q, std::str
     return RAD_OK;
 }
 
-double round4(double v) { return std::round(v * 10000.0) / 10000.0; }
-
 /* temp_bucket, and the clamp the package applies to every fitted temperature as it loads. */
 double temperature_of(const LayaQuestion& q, size_t k, const LayaSettings& s) {
     const char* size = k <= 2 ? "2" : k <= 5 ? "3-5" : k <= 10 ? "6-10" : "11+";
@@ -320,16 +318,16 @@ int laya_answer(const LayaQuestion& q, const std::vector<float>& pooled, const L
     json a = json::object();
     a["type"] = q.type;
     if (q.type == "noul") {
-        a["noul"] = round4(p[1]);
+        a["noul"] = round4_dec(p[1]);
         *out = std::move(a);
         return RAD_OK;
     }
     json probs = json::object();
-    for (size_t i = 0; i < k; ++i) probs[q.keys[i]] = round4(p[i]);
+    for (size_t i = 0; i < k; ++i) probs[q.keys[i]] = round4_dec(p[i]);
     if (q.type == "choice") {
         const size_t best = (size_t)(std::max_element(p.begin(), p.end()) - p.begin());
         a["choice"] = q.labels[best];
-        a["confidence"] = round4(entropy_confidence(p));
+        a["confidence"] = round4_dec(entropy_confidence(p));
         a["probabilities"] = std::move(probs);
     } else {
         double expected = 0.0;
@@ -338,8 +336,8 @@ int laya_answer(const LayaQuestion& q, const std::vector<float>& pooled, const L
             expected += (double)i * (double)p[i];
             legend[q.keys[i]] = q.legend[i];
         }
-        a["score"] = round4(expected);
-        a["confidence"] = round4(entropy_confidence(p));
+        a["score"] = round4_dec(expected);
+        a["confidence"] = round4_dec(entropy_confidence(p));
         a["probabilities"] = std::move(probs);
         a["legend"] = std::move(legend);
     }

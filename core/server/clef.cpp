@@ -75,8 +75,6 @@ int question_options(const std::string& path, const std::string& type, const jso
     return RAD_OK;
 }
 
-double round4(double v) { return std::round(v * 10000.0) / 10000.0; }
-
 }  /* namespace */
 
 std::string clef_render(const json& v) {
@@ -318,7 +316,7 @@ int clef_answer(const ClefQuestion& q, const std::vector<float>& logits, json* o
     json a = json::object();
     a["type"] = q.type;
     if (q.type == "noul") {
-        a["noul"] = round4(prob("true"));
+        a["noul"] = round4_dec(prob("true"));
         *out = std::move(a);
         return RAD_OK;
     }
@@ -327,8 +325,8 @@ int clef_answer(const ClefQuestion& q, const std::vector<float>& logits, json* o
         std::string best = q.response_order[0];
         for (const std::string& o : q.response_order) if (prob(o) > prob(best)) best = o;
         a["choice"] = best;
-        a["confidence"] = round4(prob(best));
-        for (const std::string& o : q.response_order) probs[o] = round4(prob(o));
+        a["confidence"] = round4_dec(prob(best));
+        for (const std::string& o : q.response_order) probs[o] = round4_dec(prob(o));
         a["probabilities"] = std::move(probs);
     } else {
         double expected = 0.0, top = 0.0;
@@ -337,10 +335,10 @@ int clef_answer(const ClefQuestion& q, const std::vector<float>& logits, json* o
             expected += (double)i * p[i];
             top = std::max(top, p[i]);
             legend[q.options[i]] = json::parse(q.legend[i]);
-            probs[q.options[i]] = round4(p[i]);
+            probs[q.options[i]] = round4_dec(p[i]);
         }
-        a["score"] = round4(expected);
-        a["confidence"] = round4(top);
+        a["score"] = round4_dec(expected);
+        a["confidence"] = round4_dec(top);
         a["legend"] = std::move(legend);
         a["probabilities"] = std::move(probs);
     }

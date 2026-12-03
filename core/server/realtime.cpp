@@ -250,33 +250,7 @@ void Server::handle_realtime(const HttpRequest& req, WsConn& ws) {
     s.model = opt_.model_id;
     s.model_rate = deps_.mm->audio_rate();
     std::thread worker([this, &s, &ws] { realtime_run(s, ws); });
-    /* The session's thread ends once the peer is gone, however this one leaves. */
-    struct Join {
-        RealtimeSession& s;
-        std::thread& t;
-        ~Join() {
-            {
-                std::lock_guard<std::mutex> lk(s.m);
-                s.peer_gone = true;
-            }
-            s.cv.notify_one();
-            if (t.joinable()) t.join();
-        }
-    } join{ s, worker };
-
-    std::string msg;
-    bool binary = false;
-    while (ws.read(&msg, &binary)) {
-        std::lock_guard<std::mutex> lk(s.m);
-        if (s.inbox_bytes + msg.size() > kMaxQueuedBytes) {
-            s.overflow = true;
-            s.cv.notify_one();
-            break;
-        }
-        s.inbox_bytes += msg.size();
-        s.inbox.emplace_back(std::move(msg), binary);
-        s.cv.notify_one();
-    }
+    run_ws_inbox_loop(s, worker, ws, kMaxQueuedBytes);
 }
 
 /* ------------------------------------------------------------------ the session's thread */
