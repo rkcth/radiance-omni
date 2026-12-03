@@ -74,6 +74,12 @@ const Case kCases[] = {
     { "iq3_xxs", 8, 256, false },
 };
 
+std::string fixture_path(const char* name) {
+    const std::string p1 = std::string(RAD_TEST_DATA_DIR) + "/" + name;
+    if (std::ifstream(p1, std::ios::binary).good()) return p1;
+    return home() + "/test_data/" + name;
+}
+
 }  /* namespace */
 
 TEST(a_missing_card_is_refused) {
@@ -186,7 +192,7 @@ TEST(real_iq2_blocks_match_host) {
     if (fn(zero, 1) != RAD_OK) SKIP("no card visible");
     REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
 
-    std::ifstream f(RAD_TEST_DATA_DIR "/real_iq2_cases.bin", std::ios::binary);
+    std::ifstream f(fixture_path("real_iq2_cases.bin"), std::ios::binary);
     REQUIRE(f.good());
     std::vector<float> all((7 * (256 + 256)));
     f.read(reinterpret_cast<char*>(all.data()), (std::streamsize)all.size() * sizeof(float));
@@ -223,7 +229,7 @@ TEST(real_iq3_blocks_match_host) {
     const int zero[] = { 0 };
     if (fn(zero, 1) != RAD_OK) SKIP("no card visible");
     REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
-    std::ifstream f(RAD_TEST_DATA_DIR "/real_iq3_cases.bin", std::ios::binary);
+    std::ifstream f(fixture_path("real_iq3_cases.bin"), std::ios::binary);
     REQUIRE(f.good());
     std::vector<float> all((1 * (256 + 256)));
     f.read(reinterpret_cast<char*>(all.data()), (std::streamsize)all.size() * sizeof(float));
@@ -241,6 +247,47 @@ TEST(real_iq3_blocks_match_host) {
     std::fprintf(stderr, "    real iq3 block: %s%s\n", ok ? "same bytes" : "DIFFERS at ", ok ? "" : where.c_str());
     CHECK(ok);
     REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
+}
+
+TEST(zero_scale_blocks_match_host) {
+    NEED_LIBQUANT();
+    const RadQuantizerInfo* q = quantizer("ggml");
+    REQUIRE(q != nullptr);
+    const RadQuantDevicesFn fn = devices_hook();
+    REQUIRE(fn != nullptr);
+    const int zero[] = { 0 };
+    if (fn(zero, 1) != RAD_OK) SKIP("no card visible");
+    REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
+
+    /* Row 0: all zeros. Row 1: tiny/zero-importance values that pass max >= eps yet yield
+     * group scale == 0 (max_scale == 0), ensuring qsblock is zeroed bit-exact with CPU. */
+    std::vector<float> w(2 * 256, 0.0f);
+    for (int i = 0; i < 256; ++i) w[256 + i] = (i & 1) ? 1.0f : -1.0f;
+    std::vector<float> zero_imp(256, 0.0f);
+    std::vector<float> pos_imp(256, 1.0f);
+    const std::vector<float> all_zero(256, 0.0f);
+    for (const char* type : { "iq2_xxs", "iq3_xxs" }) {
+        for (int mode = 0; mode < 2; ++mode) {
+            const float* ip = mode == 0 ? zero_imp.data() : pos_imp.data();
+            const std::vector<float>& win = mode == 0 ? w : all_zero;
+            const int64_t nrows = mode == 0 ? 2 : 1;
+            Opts h;
+            h.s("type", type).i("gpu", 0);
+            const Quantised host = quantise(q, h, "blk.0.zero.weight", nrows, 256, win, ip);
+            REQUIRE_EQ(host.status, RAD_OK);
+            REQUIRE_EQ(fn(zero, 1), (int)RAD_OK);
+            Opts g;
+            g.s("type", type).i("gpu", 1).i("gpu_min_bytes", 1);
+            const Quantised card = quantise(q, g, "blk.0.zero.weight", nrows, 256, win, ip);
+            REQUIRE_EQ(card.status, RAD_OK);
+            std::string where;
+            const bool ok = same(host, card, &where);
+            std::fprintf(stderr, "    %-8s zero-scale mode %d: %s%s\n", type, mode,
+                         ok ? "same bytes" : "DIFFERS at ", ok ? "" : where.c_str());
+            CHECK(ok);
+            REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
+        }
+    }
 }
 
 TEST(bench_card_vs_host) {

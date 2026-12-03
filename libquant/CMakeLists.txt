@@ -40,6 +40,10 @@ rad_add_plugin(libquant quantizers SOURCES ${LQ_SRC} HIP_SOURCES ${LQ_HIP_SRC}
 if(LQ_HIP_SRC OR LQ_CUDA_SRC)
   target_compile_definitions(libquant PRIVATE LQ_CARD=1)
 endif()
+if(LQ_CUDA_SRC)
+  # Emit per-kernel register and local-memory spill stats in build logs to catch sm_120 spills.
+  target_compile_options(libquant PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--resource-usage>)
+endif()
 
 # -ffp-contract=off: quantiser output is a stored file, so two builds must produce the same bytes. A
 # compiler-chosen FMA can move a value on a rounding boundary into the next code. The GGML card
@@ -62,6 +66,7 @@ endif()
 # built-in loops are single-threaded and take hours on a 21504-wide down projection.
 find_library(LQ_OPENBLAS openblas)
 if(LQ_OPENBLAS)
+  message(STATUS "libquant: OpenBLAS LAPACK ON (${LQ_OPENBLAS})")
   target_compile_definitions(libquant PRIVATE RAD_LQ_LAPACK=1)
   target_link_libraries(libquant PRIVATE ${LQ_OPENBLAS})
 endif()

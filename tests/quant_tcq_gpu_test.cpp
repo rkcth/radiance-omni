@@ -17,6 +17,7 @@
 
 #include <dlfcn.h>
 
+#include <cstdlib>
 #include <thread>
 
 using namespace rad;
@@ -53,7 +54,7 @@ const std::string& calib_dir() {
     static const struct Dir {
         TempDir t{ "rad_tcq_gpu" };
         Dir() {
-            for (int64_t K : { 128, 256, 320, 384, 512 }) {
+            for (int64_t K : { 128, 130, 256, 320, 384, 512, 768, 1280 }) {
                 const std::string stem = "blk.0.k" + std::to_string(K);
                 write_gram(t.path + "/gram.r0." + stem + ".bin", K, 2048, gram(K, 2048, 300 + K));
             }
@@ -66,27 +67,50 @@ struct Case {
     const char* what;
     int L, k, rb;
     int64_t N, K;
-    bool calib, v2;      /* v2: E4M3 under one f32, fwht128, dyn=1 (the IQR recipes' form) */
+    bool calib, v2;      /* v2: E4M3 under one f32, fwht128, dyn=1 (the V2/V3 recipes' form) */
     float scale = 1.0f;  /* times the weight */
-    const char* code = nullptr;   /* tcq_code= (a computed table) */
-    int tcq_rows = 256;           /* run length (128 / 256 / 512) */
+    const char* code = nullptr;   /* tcq_code= (mad / mad16) */
+    int tcq_rows = 256;           /* run length (128 / 256 / 512 / 1024) */
+    bool v4 = false;              /* v4: block=1x*, scale=f32, fwht128, tcq_order=1 (65B IQR-V4) */
+    bool colf = false;            /* tcq_colf=1 (with v4, no tcq_order) */
+    bool sim = false;             /* gptqsim quantiser (for mad16) */
 };
 
 Opts opts(const Case& c) {
     Opts o;
-    o.s("codes", ("u" + std::to_string(c.k)).c_str()).i("tcq", c.L).i("tcq_rows", c.tcq_rows)
-        .i("group", 128);
+    o.s("codes", ("u" + std::to_string(c.k)).c_str()).i("tcq", c.L).i("tcq_rows", c.tcq_rows);
     if (c.rb) o.i("tcq_rb", c.rb);
-    if (c.v2) {
-        o.s("scale", "fp8_e4m3").s("scale2", "f32").s("block2", "*x*").s("transform", "fwht128")
-            .i("dyn", 1).f("damp", 0.05);
+    if (c.v4) {
+        o.s("block", "1x*").s("scale", "f32").s("transform", "fwht128")
+            .f("tcq_gain", 1.12).f("damp", 0.01);
+        if (c.colf) o.i("tcq_colf", 1);
+        else if (c.calib) o.i("tcq_order", 1);
+    } else if (c.v2) {
+        o.i("group", 128).s("scale", "fp8_e4m3").s("scale2", "f32").s("block2", "*x*")
+            .s("transform", "fwht128").i("dyn", 1).f("damp", 0.05);
     } else {
+        if (c.K % 128 == 0) o.i("group", 128);
+        else o.s("block", "1x*");
         o.s("scale", c.scale < 1e-6f ? "f32" : "bf16");
     }
     if (c.calib) o.s("calib", calib_dir().c_str());
     if (c.code) o.s("tcq_code", c.code);
     return o;
 }
+
+struct EnvGuard {
+    const char* key;
+    std::string prev;
+    bool had = false;
+    EnvGuard(const char* k, const char* val) : key(k) {
+        if (const char* p = std::getenv(k)) { had = true; prev = p; }
+        setenv(k, val, 1);
+    }
+    ~EnvGuard() {
+        if (had) setenv(key, prev.c_str(), 1);
+        else unsetenv(key);
+    }
+};
 
 bool same(const Quantised& a, const Quantised& b, std::string* where) {
     if (a.enc.n_planes != b.enc.n_planes) { *where = "plane count"; return false; }
@@ -150,22 +174,45 @@ TEST(the_card_writes_the_hosts_bytes) {
         { "L16 k4 rb32, the computed code",           16, 4, 32, 256, 256, true,  true,  1.0f, "mad" },
         { "L16 k3 rb32, the computed code",           16, 3, 32, 256, 256, true,  true,  1.0f, "mad" },
         { "L15 k2, one cost buffer, computed",        15, 2, 0,  256, 256, true,  true,  1.0f, "mad" },
+        { "L15 k2 rb32, computed",                    15, 2, 32, 256, 256, true,  true,  1.0f, "mad" },
         { "L16 k6 rb32, the computed code",           16, 6, 32, 256, 128, true,  true,  1.0f, "mad" },
         { "L15 k2 mad fwht128 tcq_rows=128",          15, 2, 0,  256, 256, true,  true,  1.0f, "mad", 128 },
         { "L16 k3 mad fwht128 tcq_rows=128",          16, 3, 32, 256, 256, true,  true,  1.0f, "mad", 128 },
         { "L16 k4 mad fwht128 tcq_rows=128",          16, 4, 32, 256, 256, true,  true,  1.0f, "mad", 128 },
         { "L16 k6 mad fwht128 tcq_rows=128",          16, 6, 32, 256, 128, true,  true,  1.0f, "mad", 128 },
-        { "L16 k4 mad fwht128 tcq_rows=512",          16, 4, 32, 512, 128, true,  true,  1.0f, "mad", 512 },
+        { "L16 k4 mad fwht128 tcq_rows=512 K=768",    16, 4, 32, 512, 768, true,  true,  1.0f, "mad", 512 },
+        /* Exact 65B IQR-V4 recipe paths: tcq_rb=0 (f.plain), block=1x*, scale=f32, dyn=0, mad,
+         * fwht128, both uncalibrated 2D RTN and calibrated tcq_order=1, across k=2..7. */
+        { "V4 L15 k2 mad RTN 2D grid",                15, 2, 0,  512, 512, false, false, 1.0f, "mad", 256, true },
+        { "V4 L15 k2 mad calib tcq_order=1",          15, 2, 0,  256, 256, true,  false, 1.0f, "mad", 256, true },
+        { "V4 L16 k3 mad RTN 2D grid",                16, 3, 0,  512, 512, false, false, 1.0f, "mad", 256, true },
+        { "V4 L16 k3 mad calib tcq_order=1",          16, 3, 0,  256, 256, true,  false, 1.0f, "mad", 256, true },
+        { "V4 L16 k4 mad RTN 2D grid",                16, 4, 0,  512, 512, false, false, 1.0f, "mad", 256, true },
+        { "V4 L16 k4 mad calib r512 K=1280 tail y>1", 16, 4, 0,  512,1280, true,  false, 1.0f, "mad", 512, true },
+        { "V4 L16 k4 mad colf=1 calib",               16, 4, 0,  256, 256, true,  false, 1.0f, "mad", 256, true, true },
+        { "V4 L16 k5 mad calib tcq_order=1",          16, 5, 0,  256, 256, true,  false, 1.0f, "mad", 256, true },
+        { "V4 L16 k6 mad RTN 2D grid r128",           16, 6, 0,  256, 256, false, false, 1.0f, "mad", 128, true },
+        { "V4 L16 k6 mad calib tcq_order=1 r128",     16, 6, 0,  256, 256, true,  false, 1.0f, "mad", 128, true },
+        { "V4 L16 k7 mad calib SH=2 r128",            16, 7, 0,  128, 128, true,  false, 1.0f, "mad", 128, true },
+        /* Scalar tcq_tail fallback (K=130 not 4-aligned) + mad16 via gptqsim. */
+        { "L10 k4 K=130 scalar tail fallback",        10, 4, 0,  256, 130, true,  false, 1.0f, "mad", 128 },
+        { "L16 k4 mad16 plain via gptqsim",           16, 4, 0,  256, 128, true,  false, 1.0f, "mad16", 256, true, false, true },
+        { "L16 k4 mad16 rb32 via gptqsim",            16, 4, 32, 256, 128, true,  true,  1.0f, "mad16", 256, false, false, true },
+        /* Opt-in dynamic SMEM (> 48 KB): tcq_rows=1024 on Q=8192 (~77 KB) and Q=4096 (~54 KB). */
+        { "V4 L16 k3 mad opt-in SMEM r1024",          16, 3, 0, 1024, 128, false, false, 1.0f, "mad", 1024, true },
+        { "L16 k4 rb32 mad opt-in SMEM r1024",        16, 4, 32,1024, 128, true,  true,  1.0f, "mad", 1024 },
     };
     for (const Case& c : cases) {
         std::vector<float> w = draw(c.N * c.K, 500 + (uint64_t)c.L * 16 + (uint64_t)c.k, 6.0f);
         for (float& v : w) v *= c.scale;
         const std::string name = "blk.0.k" + std::to_string(c.K) + ".weight";
+        const RadQuantizerInfo* q = quantizer(c.sim ? "gptqsim" : "gptq");
+        REQUIRE(q != nullptr);
         Opts o = opts(c);
         REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
-        const Quantised host = quantise(quantizer("gptq"), o, name.c_str(), c.N, c.K, w);
+        const Quantised host = quantise(q, o, name.c_str(), c.N, c.K, w);
         REQUIRE_EQ(fn(zero, 1), (int)RAD_OK);
-        const Quantised card = quantise(quantizer("gptq"), o, name.c_str(), c.N, c.K, w);
+        const Quantised card = quantise(q, o, name.c_str(), c.N, c.K, w);
         REQUIRE_EQ(host.status, RAD_OK);
         REQUIRE_EQ(card.status, RAD_OK);
         std::string where;
@@ -175,10 +222,11 @@ TEST(the_card_writes_the_hosts_bytes) {
         CHECK(ok);
     }
 
-    /* A tall weight still fits one card's free VRAM only in row chunks; the chunk boundaries must
-     * not move a scale or a run's seam. */
+    /* A tall weight forced into multiple row chunks via RAD_LQ_TCQ_MAX_CHUNK_ROWS=512 so
+     * slice_scales/merge_scales are genuinely exercised even on 96 GB cards. */
     {
-        const Case c = { "L12 k4 V2 form, rows in 2048-row chunks", 12, 4, 0, 4096 + 100, 128,
+        EnvGuard chunk_cap("RAD_LQ_TCQ_MAX_CHUNK_ROWS", "512");
+        const Case c = { "L12 k4 V2 form, forced 512-row chunks", 12, 4, 0, 4096 + 100, 128,
                          true, true };
         std::vector<float> w = draw(c.N * c.K, 881, 6.0f);
         const std::string name = "blk.0.k" + std::to_string(c.K) + ".weight";
@@ -196,10 +244,10 @@ TEST(the_card_writes_the_hosts_bytes) {
         CHECK(ok);
     }
 
-    /* RTN (no Hessian) leaves out du and derr, so its chunks are taller; the same seam and scale
-     * checks must hold at that width. */
+    /* RTN (no Hessian) forced into multi-chunk execution to check 2D RTN across chunk boundaries. */
     {
-        const Case c = { "L12 k4 no Hessian, 3584-row chunks", 12, 4, 0, 4096 + 100, 128,
+        EnvGuard chunk_cap("RAD_LQ_TCQ_MAX_CHUNK_ROWS", "512");
+        const Case c = { "L12 k4 no Hessian, forced 512-row chunks", 12, 4, 0, 4096 + 100, 128,
                          false, false };
         std::vector<float> w = draw(c.N * c.K, 882, 6.0f);
         const std::string name = "blk.0.k" + std::to_string(c.K) + ".weight";

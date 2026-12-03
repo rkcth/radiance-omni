@@ -2063,7 +2063,12 @@ int main(int argc, char** argv) {
         if (gpus.empty()) {
             worker();
         } else {
-            const unsigned n = std::max(1u, (unsigned)gpus.size());
+            unsigned per_gpu = 1u;
+            if (const char* env = std::getenv("RAD_CONVERT_LARGE_PER_GPU")) {
+                const long v = std::atol(env);
+                if (v >= 1 && v <= 8) per_gpu = (unsigned)v;
+            }
+            const unsigned n = std::max(1u, (unsigned)gpus.size() * per_gpu);
             std::vector<std::thread> side;
             side.reserve(n > 0 ? n - 1 : 0);
             for (unsigned i = 1; i < n; ++i) side.emplace_back(worker);

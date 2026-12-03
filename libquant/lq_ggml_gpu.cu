@@ -1,13 +1,13 @@
 /* lq_ggml_gpu.cu -- GGML IQ2_XXS/IQ3_XXS on NVIDIA CUDA GPUs. See lq_ggml_gpu.h.
  *
- * One CTA holds eight 256-value blocks; each block is eight lanes, one lane per 32-value
- * group. The lane runs llama.cpp's group search in the host's order, writes its grid/sign bytes,
- * and the CTA reduces the eight group scales to the block's d and scale bits. The host then
- * unpacks the returned GGUF blocks into planes exactly as the host loop does.
+ * One CTA holds sixteen 256-value blocks (128 threads = 4 warps, filling all 4 sm_120
+ * sub-partition schedulers); each block is eight lanes, one lane per 32-value group. The lanes
+ * cooperatively stage each 256-value block into shared memory, run llama.cpp's group search in
+ * the host's exact order, write grid/sign bytes, and reduce the eight group scales to the
+ * block's d and scale bits (zeroing qsblock when max_scale == 0 to match CPU bit-for-bit).
  *
- * The search is a copy of lq_ggml_port.cpp's quantize_row_iq2_xxs_impl/iq3_xxs_impl, so the card
- * must write the host's bytes. Compiled with --fmad=false --ftz=false --prec-div=true
- * --prec-sqrt=true and uses the host's f16/nearest_int bit tricks.
+ * Immutable lookup tables (d_grid, d_map, d_neigh) are persistently cached per (device, type).
+ * Compiled with --fmad=false --ftz=false --prec-div=true --prec-sqrt=true.
  */
 #include <cuda_runtime.h>
 
@@ -22,7 +22,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <string>
+#include <utility>
 
 namespace lq::ggml {
 
@@ -31,8 +34,8 @@ namespace {
 constexpr int kBlock = 256;
 constexpr int kGroup = 32;
 constexpr int kGroups = kBlock / kGroup;
-constexpr int kBlocksPerWg = 8;
-constexpr int kWgThreads = kBlocksPerWg * kGroups;
+constexpr int kBlocksPerWg = 16;
+constexpr int kWgThreads = kBlocksPerWg * kGroups;   /* 128 threads = 4 warps */
 
 #define DMAX(a, b) ((a) > (b) ? (a) : (b))
 #define FDIV(a, b) __fdiv_rn((a), (b))
@@ -139,15 +142,18 @@ __device__ __forceinline__ float make_qp_quants_d(int n, int nmax, const float *
     return suml2 > 0.0f ? FDIV(sumlx, suml2) : 0.0f;
 }
 
-/* iq2_find_best_neighbour, exactly. */
-__device__ __forceinline__ int find_best_iq2(const uint16_t * neighbours, const uint64_t * grid,
+/* iq2_find_best_neighbour, exactly (with NaN/Inf safe fallback to prevent grid[-1] OOB). */
+__device__ __forceinline__ int find_best_iq2(const uint16_t * __restrict__ neighbours,
+                                              const uint64_t * __restrict__ grid,
                                               const float * xval, const float * weight, float scale,
                                               int8_t * L) {
-    const int num_neighbors = neighbours[0];
+    const int num_neighbors = (int)__ldg(&neighbours[0]);
     float best_d2 = FLT_MAX;
     int grid_index = -1;
     for (int j = 1; j <= num_neighbors; ++j) {
-        const int8_t * pg = (const int8_t *)(grid + neighbours[j]);
+        const uint16_t nj = __ldg(&neighbours[j]);
+        const uint64_t gw = __ldg(&grid[nj]);
+        const int8_t * pg = (const int8_t *)&gw;
         float d2 = 0;
         for (int i = 0; i < 8; ++i) {
             const float q = pg[i];
@@ -156,23 +162,28 @@ __device__ __forceinline__ int find_best_iq2(const uint16_t * neighbours, const 
         }
         if (d2 < best_d2) {
             best_d2 = d2;
-            grid_index = neighbours[j];
+            grid_index = (int)nj;
         }
     }
-    const int8_t * pg = (const int8_t *)(grid + grid_index);
+    if (grid_index < 0) grid_index = num_neighbors > 0 ? (int)__ldg(&neighbours[1]) : 0;
+    const uint64_t gw = __ldg(&grid[grid_index]);
+    const int8_t * pg = (const int8_t *)&gw;
     for (int i = 0; i < 8; ++i) L[i] = (int8_t)((pg[i] - 1) / 2);
     return grid_index;
 }
 
-/* iq3_find_best_neighbour, exactly. */
-__device__ __forceinline__ int find_best_iq3(const uint16_t * neighbours, const uint32_t * grid,
+/* iq3_find_best_neighbour, exactly (with NaN/Inf safe fallback to prevent grid[-1] OOB). */
+__device__ __forceinline__ int find_best_iq3(const uint16_t * __restrict__ neighbours,
+                                              const uint32_t * __restrict__ grid,
                                               const float * xval, const float * weight, float scale,
                                               int8_t * L) {
-    const int num_neighbors = neighbours[0];
+    const int num_neighbors = (int)__ldg(&neighbours[0]);
     float best_d2 = FLT_MAX;
     int grid_index = -1;
     for (int j = 1; j <= num_neighbors; ++j) {
-        const int8_t * pg = (const int8_t *)(grid + neighbours[j]);
+        const uint16_t nj = __ldg(&neighbours[j]);
+        const uint32_t gw = __ldg(&grid[nj]);
+        const int8_t * pg = (const int8_t *)&gw;
         float d2 = 0;
         for (int i = 0; i < 4; ++i) {
             const float q = pg[i];
@@ -181,19 +192,22 @@ __device__ __forceinline__ int find_best_iq3(const uint16_t * neighbours, const 
         }
         if (d2 < best_d2) {
             best_d2 = d2;
-            grid_index = neighbours[j];
+            grid_index = (int)nj;
         }
     }
-    const int8_t * pg = (const int8_t *)(grid + grid_index);
+    if (grid_index < 0) grid_index = num_neighbors > 0 ? (int)__ldg(&neighbours[1]) : 0;
+    const uint32_t gw = __ldg(&grid[grid_index]);
+    const int8_t * pg = (const int8_t *)&gw;
     for (int i = 0; i < 4; ++i) L[i] = (int8_t)((pg[i] - 1) / 2);
     return grid_index;
 }
 
 /* One IQ2_XXS 32-value group. qs is the group's 8-byte q2 slot; returns the group scale and
  * leaves the scale nibble zero. */
-__device__ __forceinline__ float iq2_group(const float * xb, const float * qw, float sigma2,
-                                           const uint64_t * grid, const int * map,
-                                           const uint16_t * neighbours, uint8_t * qs) {
+__device__ __forceinline__ float iq2_group(const float * xb, const float * __restrict__ qw,
+                                           float sigma2, const uint64_t * __restrict__ grid,
+                                           const int * __restrict__ map,
+                                           const uint16_t * __restrict__ neighbours, uint8_t * qs) {
     float weight[32];
     float xval[32];
     float waux[32];
@@ -201,7 +215,7 @@ __device__ __forceinline__ float iq2_group(const float * xb, const float * qw, f
     int8_t Laux[32];
     uint8_t signs[4];
 
-    for (int i = 0; i < 32; ++i) weight[i] = qw[i] * __fsqrt_rn(sigma2 + xb[i] * xb[i]);
+    for (int i = 0; i < 32; ++i) weight[i] = __ldg(&qw[i]) * __fsqrt_rn(sigma2 + xb[i] * xb[i]);
     for (int i = 0; i < 32; ++i) waux[i] = __fsqrt_rn(weight[i]);
 
     for (int k = 0; k < 4; ++k) {
@@ -235,14 +249,14 @@ __device__ __forceinline__ float iq2_group(const float * xb, const float * qw, f
     float max = xval[0];
     for (int i = 1; i < 32; ++i) max = DMAX(max, xval[i]);
 
-    if (max < 1e-15f) {
+    if (max < 1e-15f || !(max == max)) {
         for (int i = 0; i < 8; ++i) qs[i] = 0;
         return 0.0f;
     }
 
     float scale = make_qp_quants_d(32, 4, xval, L, weight);
     const float eff_max = scale * 3.0f;
-    if (eff_max <= 0) {
+    if (!(eff_max > 0)) {
         for (int i = 0; i < 8; ++i) qs[i] = 0;
         return 0.0f;
     }
@@ -258,13 +272,12 @@ __device__ __forceinline__ float iq2_group(const float * xb, const float * qw, f
             }
             uint16_t u = 0;
             for (int i = 0; i < 8; ++i) u |= (uint16_t)((uint16_t)Laux[8 * k + i] << (2 * i));
-            int grid_index = map[u];
-            if (grid_index < 0) {
-                const uint16_t * nb = neighbours - map[u] - 1;
-                grid_index = find_best_iq2(nb, grid, xval + 8 * k, waux + 8 * k, this_scale,
-                                           Laux + 8 * k);
+            const int mval = __ldg(&map[u]);
+            if (mval < 0) {
+                const uint16_t * nb = neighbours - mval - 1;
+                (void)find_best_iq2(nb, grid, xval + 8 * k, waux + 8 * k, this_scale,
+                                    Laux + 8 * k);
             }
-            (void)grid_index;
         }
         float sumqx = 0;
         float sumq2 = 0;
@@ -290,12 +303,13 @@ __device__ __forceinline__ float iq2_group(const float * xb, const float * qw, f
                 l = dmax_i(0, dmin_i(2, l));
                 u |= (uint16_t)((uint16_t)l << (2 * i));
             }
-            int grid_index = map[u];
+            int grid_index = __ldg(&map[u]);
             if (grid_index < 0) {
-                const uint16_t * nb = neighbours - map[u] - 1;
+                const uint16_t * nb = neighbours - grid_index - 1;
                 grid_index = find_best_iq2(nb, grid, xval + 8 * k, waux + 8 * k, scale, L + 8 * k);
             }
-            const int8_t * pg = (const int8_t *)(grid + grid_index);
+            const uint64_t gw = __ldg(&grid[grid_index]);
+            const int8_t * pg = (const int8_t *)&gw;
             for (int i = 0; i < 8; ++i) L[8 * k + i] = (int8_t)((pg[i] - 1) / 2);
         }
         float sumqx = 0;
@@ -318,7 +332,8 @@ __device__ __forceinline__ float iq2_group(const float * xb, const float * qw, f
     for (int k = 0; k < 4; ++k) {
         uint16_t u = 0;
         for (int i = 0; i < 8; ++i) u |= (uint16_t)((uint16_t)L[8 * k + i] << (2 * i));
-        const int grid_index = map[u];
+        int grid_index = __ldg(&map[u]);
+        if (grid_index < 0) grid_index = 0;
         lo |= (uint32_t)grid_index << (8 * k);
         hi |= (uint32_t)signs[k] << (7 * k);
     }
@@ -331,9 +346,10 @@ __device__ __forceinline__ float iq2_group(const float * xb, const float * qw, f
 
 /* One IQ3_XXS 32-value group. qs is the group's 8-byte q3 slot, sign_scale its packed sign/scale
  * word; returns the group scale. */
-__device__ __forceinline__ float iq3_group(const float * xb, const float * qw, float sigma2,
-                                           const uint32_t * grid, const int * map,
-                                           const uint16_t * neighbours, uint8_t * qs,
+__device__ __forceinline__ float iq3_group(const float * xb, const float * __restrict__ qw,
+                                           float sigma2, const uint32_t * __restrict__ grid,
+                                           const int * __restrict__ map,
+                                           const uint16_t * __restrict__ neighbours, uint8_t * qs,
                                            uint8_t * sign_scale) {
     float weight[32];
     float xval[32];
@@ -341,19 +357,19 @@ __device__ __forceinline__ float iq3_group(const float * xb, const float * qw, f
     int8_t L[32];
     int8_t Laux[32];
     uint8_t signs[4];
-    bool on_grid[8];
-    bool on_aux[8];
+    uint32_t on_grid_mask = 0xFFu;
 
     /* Host memset(L, 0, 32) before the IQ3 grid search; leave no lane undefined. */
     for (int i = 0; i < 32; ++i) L[i] = 0;
 
     for (int i = 0; i < 32; ++i) {
+        /* Explicit IEEE round-to-nearest-even sqrt matching host sqrtf regardless of flags. */
         if (qw)
-            weight[i] = qw[i] * sqrtf(sigma2 + xb[i] * xb[i]);
+            weight[i] = __ldg(&qw[i]) * __fsqrt_rn(sigma2 + xb[i] * xb[i]);
         else
             weight[i] = xb[i] * xb[i];
     }
-    for (int i = 0; i < 32; ++i) waux[i] = sqrtf(weight[i]);
+    for (int i = 0; i < 32; ++i) waux[i] = __fsqrt_rn(weight[i]);
 
     for (int k = 0; k < 4; ++k) {
         int nflip = 0;
@@ -385,18 +401,18 @@ __device__ __forceinline__ float iq3_group(const float * xb, const float * qw, f
 
     float max = xval[0];
     for (int i = 1; i < 32; ++i) max = DMAX(max, xval[i]);
-    if (max < 1e-8f) {
+    if (max < 1e-8f || !(max == max)) {
         for (int i = 0; i < 8; ++i) qs[i] = 0;
         for (int i = 0; i < 4; ++i) sign_scale[i] = 0;
         return 0.0f;
     }
 
-    for (int k = 0; k < 8; ++k) on_grid[k] = true;
     float best = 0;
     float scale = FDIV(max, 15.0f);
     for (int is = -15; is <= 15; ++is) {
         const float id = FDIV((15.0f + (float)is * 0.2f), max);
         const float this_scale = FDIV(1.0f, id);
+        uint32_t on_aux_mask = 0xFFu;
         for (int k = 0; k < 8; ++k) {
             for (int i = 0; i < 4; ++i) {
                 int l = nearest_int_d(0.5f * (id * xval[4 * k + i] - 1));
@@ -404,11 +420,10 @@ __device__ __forceinline__ float iq3_group(const float * xb, const float * qw, f
             }
             uint16_t u = 0;
             for (int i = 0; i < 4; ++i) u |= (uint16_t)((uint16_t)Laux[4 * k + i] << (3 * i));
-            const int grid_index = map[u];
-            on_aux[k] = true;
+            const int grid_index = __ldg(&map[u]);
             if (grid_index < 0) {
-                on_aux[k] = false;
-                const uint16_t * nb = neighbours - map[u] - 1;
+                on_aux_mask &= ~(1u << k);
+                const uint16_t * nb = neighbours - grid_index - 1;
                 find_best_iq3(nb, grid, xval + 4 * k, waux + 4 * k, this_scale, Laux + 4 * k);
             }
         }
@@ -424,17 +439,14 @@ __device__ __forceinline__ float iq3_group(const float * xb, const float * qw, f
             scale = FDIV(sumqx, sumq2);
             best = scale * sumqx;
             for (int i = 0; i < 32; ++i) L[i] = Laux[i];
-            for (int k = 0; k < 8; ++k) on_grid[k] = on_aux[k];
+            on_grid_mask = on_aux_mask;
         }
     }
 
-    int n_not_ongrid = 0;
-    for (int k = 0; k < 8; ++k)
-        if (!on_grid[k]) ++n_not_ongrid;
-    if (n_not_ongrid > 0 && scale > 0) {
+    if ((on_grid_mask != 0xFFu) && scale > 0) {
         const float id = FDIV(1.0f, scale);
         for (int k = 0; k < 8; ++k) {
-            if (on_grid[k]) continue;
+            if ((on_grid_mask >> k) & 1u) continue;
             uint16_t u = 0;
             for (int i = 0; i < 4; ++i) {
                 int l = nearest_int_d(0.5f * (id * xval[4 * k + i] - 1));
@@ -442,9 +454,9 @@ __device__ __forceinline__ float iq3_group(const float * xb, const float * qw, f
                 u |= (uint16_t)((uint16_t)l << (3 * i));
                 L[4 * k + i] = (int8_t)l;
             }
-            const int grid_index = map[u];
+            const int grid_index = __ldg(&map[u]);
             if (grid_index < 0) {
-                const uint16_t * nb = neighbours - map[u] - 1;
+                const uint16_t * nb = neighbours - grid_index - 1;
                 find_best_iq3(nb, grid, xval + 4 * k, waux + 4 * k, scale, L + 4 * k);
             }
         }
@@ -466,7 +478,8 @@ __device__ __forceinline__ float iq3_group(const float * xb, const float * qw, f
     for (int k = 0; k < 8; ++k) {
         uint16_t u = 0;
         for (int i = 0; i < 4; ++i) u |= (uint16_t)((uint16_t)L[4 * k + i] << (3 * i));
-        const int grid_index = map[u];
+        int grid_index = __ldg(&map[u]);
+        if (grid_index < 0) grid_index = 0;
         qs[k] = (uint8_t)grid_index;
     }
     uint32_t w = (uint32_t)signs[0] | ((uint32_t)signs[1] << 7) |
@@ -494,6 +507,7 @@ __global__ void __launch_bounds__(kWgThreads) ggml_iq2_xxs_kernel(GgmlArgs a) {
     const int64_t b = (int64_t)blockIdx.x * kBlocksPerWg + bg;
     const bool valid = b < a.total_blocks;
 
+    __shared__ float xsmem[kBlocksPerWg][kBlock];
     __shared__ float sigma[kBlocksPerWg];
     __shared__ float group_scale[kBlocksPerWg][kGroups];
     __shared__ float block_d[kBlocksPerWg];
@@ -504,16 +518,25 @@ __global__ void __launch_bounds__(kWgThreads) ggml_iq2_xxs_kernel(GgmlArgs a) {
     const float * qw = valid && a.imp ? a.imp + blk * kBlock + lane * kGroup : nullptr;
     uint8_t * qsblock = valid ? (uint8_t *)a.dst + b * 66 + 2 : nullptr;
 
+    /* Cooperatively stage xbl[256] into SMEM with coalesced global loads across the 8 lanes. */
+    if (valid) {
+        for (int i = lane; i < kBlock; i += kGroups) xsmem[bg][i] = xbl[i];
+    }
+    __syncthreads();
+
     if (valid && lane == 0) {
         float sum = 0;
 #pragma unroll 1
-        for (int i = 0; i < kBlock; ++i) sum += xbl[i] * xbl[i];
+        for (int i = 0; i < kBlock; ++i) {
+            const float xv = xsmem[bg][i];
+            sum += xv * xv;
+        }
         sigma[bg] = FDIV(sum, (float)kBlock);
     }
     __syncthreads();
 
     if (valid) {
-        const float s = iq2_group(xbl + lane * kGroup, qw, sigma[bg],
+        const float s = iq2_group(&xsmem[bg][lane * kGroup], qw, sigma[bg],
                                   (const uint64_t *)a.grid, a.map, a.neighbours,
                                   qsblock + lane * 8);
         group_scale[bg][lane] = s;
@@ -533,12 +556,17 @@ __global__ void __launch_bounds__(kWgThreads) ggml_iq2_xxs_kernel(GgmlArgs a) {
     }
     __syncthreads();
 
-    if (valid && block_d[bg] > 0) {
+    if (valid) {
         uint8_t * qs = qsblock + lane * 8;
-        const float id = FDIV(1.0f, block_d[bg]);
-        int l = nearest_int_d(0.5f * (id * group_scale[bg][lane] - 1));
-        l = dmax_i(0, dmin_i(15, l));
-        qs[7] |= (uint8_t)(l << 4);
+        if (block_d[bg] > 0) {
+            const float id = FDIV(1.0f, block_d[bg]);
+            int l = nearest_int_d(0.5f * (id * group_scale[bg][lane] - 1));
+            l = dmax_i(0, dmin_i(15, l));
+            qs[7] |= (uint8_t)(l << 4);
+        } else {
+            /* Match host memset(qs, 0, ...) when max_scale == 0 (e.g. exact cancellation). */
+            for (int i = 0; i < 8; ++i) qs[i] = 0;
+        }
     }
 }
 
@@ -548,6 +576,7 @@ __global__ void __launch_bounds__(kWgThreads) ggml_iq3_xxs_kernel(GgmlArgs a) {
     const int64_t b = (int64_t)blockIdx.x * kBlocksPerWg + bg;
     const bool valid = b < a.total_blocks;
 
+    __shared__ float xsmem[kBlocksPerWg][kBlock];
     __shared__ float sigma[kBlocksPerWg];
     __shared__ float group_scale[kBlocksPerWg][kGroups];
     __shared__ float block_d[kBlocksPerWg];
@@ -558,16 +587,24 @@ __global__ void __launch_bounds__(kWgThreads) ggml_iq3_xxs_kernel(GgmlArgs a) {
     const float * qw = valid && a.imp ? a.imp + blk * kBlock + lane * kGroup : nullptr;
     uint8_t * qsblock = valid ? (uint8_t *)a.dst + b * 98 + 2 : nullptr;
 
+    if (valid) {
+        for (int i = lane; i < kBlock; i += kGroups) xsmem[bg][i] = xbl[i];
+    }
+    __syncthreads();
+
     if (valid && lane == 0) {
         float sum = 0;
 #pragma unroll 1
-        for (int i = 0; i < kBlock; ++i) sum += xbl[i] * xbl[i];
+        for (int i = 0; i < kBlock; ++i) {
+            const float xv = xsmem[bg][i];
+            sum += xv * xv;
+        }
         sigma[bg] = FDIV((2.0f * sum), (float)kBlock);
     }
     __syncthreads();
 
     if (valid) {
-        const float s = iq3_group(xbl + lane * kGroup, qw, sigma[bg],
+        const float s = iq3_group(&xsmem[bg][lane * kGroup], qw, sigma[bg],
                                   (const uint32_t *)a.grid, a.map, a.neighbours,
                                   qsblock + lane * 8, qsblock + 64 + lane * 4);
         group_scale[bg][lane] = s;
@@ -587,14 +624,41 @@ __global__ void __launch_bounds__(kWgThreads) ggml_iq3_xxs_kernel(GgmlArgs a) {
     }
     __syncthreads();
 
-    if (valid && block_d[bg] > 0) {
+    if (valid) {
+        uint8_t * qs = qsblock + lane * 8;
         uint8_t * sp = qsblock + 64 + lane * 4;
-        const float id = FDIV(1.0f, block_d[bg]);
-        int l = nearest_int_d(0.5f * (id * group_scale[bg][lane] - 1));
-        l = dmax_i(0, dmin_i(15, l));
-        sp[3] |= (uint8_t)(l << 4);
+        if (block_d[bg] > 0) {
+            const float id = FDIV(1.0f, block_d[bg]);
+            int l = nearest_int_d(0.5f * (id * group_scale[bg][lane] - 1));
+            l = dmax_i(0, dmin_i(15, l));
+            sp[3] |= (uint8_t)(l << 4);
+        } else {
+            /* Match host memset(qs, 0, ...) when max_scale == 0. */
+            for (int i = 0; i < 8; ++i) qs[i] = 0;
+            for (int i = 0; i < 4; ++i) sp[i] = 0;
+        }
     }
 }
+
+struct DeviceGuard {
+    int prev = -1;
+    bool restore = false;
+    explicit DeviceGuard(int target) {
+        if (cudaGetDevice(&prev) == cudaSuccess) {
+            restore = (prev != target);
+        } else {
+            (void)cudaGetLastError();
+            prev = -1;
+        }
+    }
+    DeviceGuard(const DeviceGuard&) = delete;
+    DeviceGuard& operator=(const DeviceGuard&) = delete;
+    ~DeviceGuard() {
+        if (restore && prev >= 0) {
+            if (cudaSetDevice(prev) != cudaSuccess) (void)cudaGetLastError();
+        }
+    }
+};
 
 template <typename T>
 struct DevBuf {
@@ -602,10 +666,12 @@ struct DevBuf {
     DevBuf() = default;
     DevBuf(const DevBuf&) = delete;
     DevBuf& operator=(const DevBuf&) = delete;
-    ~DevBuf() { if (p) (void)cudaFree(p); }
+    ~DevBuf() { if (p && cudaFree(p) != cudaSuccess) (void)cudaGetLastError(); }
     int alloc(size_t n) {
         if (n == 0) return 0;
-        return cudaMalloc((void **)&p, n) == cudaSuccess ? 0 : -1;
+        if (cudaMalloc((void **)&p, n) == cudaSuccess) return 0;
+        (void)cudaGetLastError();
+        return -1;
     }
 };
 
@@ -614,12 +680,72 @@ struct PinnedBuf {
     PinnedBuf() = default;
     PinnedBuf(const PinnedBuf&) = delete;
     PinnedBuf& operator=(const PinnedBuf&) = delete;
-    ~PinnedBuf() { if (p) (void)cudaFreeHost(p); }
+    ~PinnedBuf() { if (p && cudaFreeHost(p) != cudaSuccess) (void)cudaGetLastError(); }
     int alloc(size_t n) {
         if (n == 0) return 0;
-        return cudaHostAlloc(&p, n, cudaHostAllocDefault) == cudaSuccess ? 0 : -1;
+        if (cudaHostAlloc(&p, n, cudaHostAllocDefault) == cudaSuccess) return 0;
+        (void)cudaGetLastError();
+        return -1;
     }
 };
+
+/* Declared AFTER PinnedBuf/DevBuf so ~StreamGuard always drains GPU work before freeing buffers. */
+struct StreamGuard {
+    cudaStream_t s = nullptr;
+    ~StreamGuard() {
+        if (s) {
+            if (cudaStreamSynchronize(s) != cudaSuccess) (void)cudaGetLastError();
+            if (cudaStreamDestroy(s) != cudaSuccess) (void)cudaGetLastError();
+        }
+    }
+};
+
+/* Persistent per-(device, ggml_type) cache of immutable lookup tables (d_grid, d_map, d_neigh),
+ * avoiding repeated cudaMalloc/cudaMemcpy/cudaFree syncs on every quantize_gpu call. */
+struct CachedTables {
+    void * d_grid = nullptr;
+    int * d_map = nullptr;
+    uint16_t * d_neigh = nullptr;
+};
+
+bool get_cached_tables(int card, enum ggml_type type, const SearchTables& tb,
+                       CachedTables* out, std::string* why) {
+    static std::mutex mu;
+    static std::map<std::pair<int, int>, CachedTables> cache;
+    std::lock_guard<std::mutex> lk(mu);
+    const std::pair<int, int> key{ card, (int)type };
+    auto it = cache.find(key);
+    if (it != cache.end()) {
+        *out = it->second;
+        return true;
+    }
+    const size_t grid_bytes = (size_t)tb.grid_size * (type == GGML_TYPE_IQ2_XXS ? 8 : 4);
+    const size_t map_bytes = (size_t)tb.map_size * sizeof(int);
+    const size_t neigh_bytes = (size_t)tb.neighbours_size * sizeof(uint16_t);
+    CachedTables ct{};
+    auto cleanup = [&]() {
+        if (ct.d_grid) (void)cudaFree(ct.d_grid);
+        if (ct.d_map) (void)cudaFree(ct.d_map);
+        if (ct.d_neigh) (void)cudaFree(ct.d_neigh);
+        (void)cudaGetLastError();
+        return false;
+    };
+    if (cudaMalloc(&ct.d_grid, grid_bytes) != cudaSuccess ||
+        cudaMalloc((void **)&ct.d_map, map_bytes) != cudaSuccess ||
+        cudaMalloc((void **)&ct.d_neigh, neigh_bytes) != cudaSuccess) {
+        if (why) *why = "allocating GGML lookup tables on card";
+        return cleanup();
+    }
+    if (cudaMemcpy(ct.d_grid, tb.grid, grid_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(ct.d_map, tb.map, map_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(ct.d_neigh, tb.neighbours, neigh_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (why) *why = "copying GGML lookup tables to card";
+        return cleanup();
+    }
+    cache[key] = ct;
+    *out = ct;
+    return true;
+}
 
 int card_for_thread() {
     const int n = gpu_device_count();
@@ -633,6 +759,7 @@ int card_for_thread() {
 }
 
 bool fail(std::string * why, const char * msg, cudaError_t e = cudaSuccess) {
+    if (e != cudaSuccess) (void)cudaGetLastError();
     if (why) {
         *why = msg;
         if (e != cudaSuccess) *why += ": " + std::string(cudaGetErrorString(e));
@@ -658,79 +785,64 @@ int quantize_gpu(enum ggml_type type, const float * src, void * dst, int64_t nro
 
     const int card = card_for_thread();
     if (card < 0) return RAD_E_UNSUPPORTED;
+    DeviceGuard dguard(card);
     cudaError_t e = cudaSetDevice(card);
     if (e != cudaSuccess) { fail(why, "selecting card", e); return RAD_E_DEVICE; }
+
+    CachedTables ct{};
+    if (!get_cached_tables(card, type, tb, &ct, why)) return RAD_E_UNSUPPORTED;
 
     const int64_t blocks = nrow * (n_per_row / kBlock);
     const int64_t row_bytes = (int64_t)ggml_row_size(type, n_per_row);
     const size_t in_bytes = (size_t)(nrow * n_per_row) * sizeof(float);
     const size_t out_bytes = (size_t)(nrow * row_bytes);
     const size_t imp_bytes = (size_t)n_per_row * sizeof(float);
-    const size_t grid_bytes = (size_t)tb.grid_size * (type == GGML_TYPE_IQ2_XXS ? 8 : 4);
-    const size_t map_bytes = (size_t)tb.map_size * sizeof(int);
-    const size_t neigh_bytes = (size_t)tb.neighbours_size * sizeof(uint16_t);
 
+    /* Declare all buffers BEFORE StreamGuard so stream drains before buffers free on any path. */
     PinnedBuf pin_in, pin_out;
-    DevBuf<uint8_t> d_in, d_out, d_grid, d_map, d_neigh, d_imp;
+    DevBuf<uint8_t> d_in, d_out, d_imp;
+    StreamGuard stream;
     if (pin_in.alloc(in_bytes) || pin_out.alloc(out_bytes) ||
-        d_in.alloc(in_bytes) || d_out.alloc(out_bytes) || d_grid.alloc(grid_bytes) ||
-        d_map.alloc(map_bytes) || d_neigh.alloc(neigh_bytes) ||
+        d_in.alloc(in_bytes) || d_out.alloc(out_bytes) ||
         (imp && d_imp.alloc(imp_bytes))) {
-        (void)cudaGetLastError();
         fail(why, "allocating card buffers");
         return RAD_E_UNSUPPORTED;   /* host fallback */
     }
 
     std::memcpy(pin_in.p, src, in_bytes);
-    cudaStream_t stream = nullptr;
-    e = cudaStreamCreate(&stream);
+    e = cudaStreamCreateWithFlags(&stream.s, cudaStreamNonBlocking);
     if (e != cudaSuccess) { fail(why, "creating stream", e); return RAD_E_DEVICE; }
 
-    auto fail_stream = [&](const char * msg, cudaError_t err) {
-        fail(why, msg, err);
-        (void)cudaStreamDestroy(stream);
-        return RAD_E_DEVICE;
-    };
-
-    e = cudaMemcpyAsync(d_in.p, pin_in.p, in_bytes, cudaMemcpyHostToDevice, stream);
-    if (e != cudaSuccess) return fail_stream("copying rows to card", e);
+    e = cudaMemcpyAsync(d_in.p, pin_in.p, in_bytes, cudaMemcpyHostToDevice, stream.s);
+    if (e != cudaSuccess) { fail(why, "copying rows to card", e); return RAD_E_DEVICE; }
     if (imp) {
-        e = cudaMemcpyAsync(d_imp.p, imp, imp_bytes, cudaMemcpyHostToDevice, stream);
-        if (e != cudaSuccess) return fail_stream("copying imatrix", e);
+        e = cudaMemcpyAsync(d_imp.p, imp, imp_bytes, cudaMemcpyHostToDevice, stream.s);
+        if (e != cudaSuccess) { fail(why, "copying imatrix", e); return RAD_E_DEVICE; }
     }
-    e = cudaMemcpyAsync(d_grid.p, tb.grid, grid_bytes, cudaMemcpyHostToDevice, stream);
-    if (e != cudaSuccess) return fail_stream("copying grid", e);
-    e = cudaMemcpyAsync(d_map.p, tb.map, map_bytes, cudaMemcpyHostToDevice, stream);
-    if (e != cudaSuccess) return fail_stream("copying grid map", e);
-    e = cudaMemcpyAsync(d_neigh.p, tb.neighbours, neigh_bytes, cudaMemcpyHostToDevice, stream);
-    if (e != cudaSuccess) return fail_stream("copying neighbours", e);
 
     GgmlArgs a{};
     a.src = (const float *)d_in.p;
     a.dst = d_out.p;
     a.imp = imp ? (const float *)d_imp.p : nullptr;
-    a.grid = d_grid.p;
-    a.map = (const int *)d_map.p;
-    a.neighbours = (const uint16_t *)d_neigh.p;
+    a.grid = ct.d_grid;
+    a.map = ct.d_map;
+    a.neighbours = ct.d_neigh;
     a.nrow = nrow;
     a.n_per_row = n_per_row;
     a.nblocks_per_row = n_per_row / kBlock;
     a.total_blocks = blocks;
 
     const int64_t wg = (blocks + kBlocksPerWg - 1) / kBlocksPerWg;
-    if (type == GGML_TYPE_IQ2_XXS)
-        ggml_iq2_xxs_kernel<<<dim3((unsigned)wg), dim3(kWgThreads), 0, stream>>>(a);
-    else
-        ggml_iq3_xxs_kernel<<<dim3((unsigned)wg), dim3(kWgThreads), 0, stream>>>(a);
-    e = cudaGetLastError();
-    if (e != cudaSuccess) return fail_stream("launching kernel", e);
+    void * kargs[] = { &a };
+    const void * kfn = (type == GGML_TYPE_IQ2_XXS) ? (const void *)ggml_iq2_xxs_kernel
+                                                   : (const void *)ggml_iq3_xxs_kernel;
+    e = cudaLaunchKernel(kfn, dim3((unsigned)wg), dim3(kWgThreads), kargs, 0, stream.s);
+    if (e != cudaSuccess) { fail(why, "launching kernel", e); return RAD_E_DEVICE; }
 
-    e = cudaMemcpyAsync(pin_out.p, d_out.p, out_bytes, cudaMemcpyDeviceToHost, stream);
-    if (e != cudaSuccess) return fail_stream("copying blocks back", e);
-    e = cudaStreamSynchronize(stream);
-    if (e != cudaSuccess) return fail_stream("waiting for card", e);
-    e = cudaStreamDestroy(stream);
-    if (e != cudaSuccess) { fail(why, "destroying stream", e); return RAD_E_DEVICE; }
+    e = cudaMemcpyAsync(pin_out.p, d_out.p, out_bytes, cudaMemcpyDeviceToHost, stream.s);
+    if (e != cudaSuccess) { fail(why, "copying blocks back", e); return RAD_E_DEVICE; }
+    e = cudaStreamSynchronize(stream.s);
+    if (e != cudaSuccess) { fail(why, "waiting for card", e); return RAD_E_DEVICE; }
     std::memcpy(dst, pin_out.p, out_bytes);
     return RAD_OK;
 }
