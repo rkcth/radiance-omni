@@ -22,20 +22,6 @@ int64_t grammar_mask_words(int64_t n_vocab) { return bitmask_words(n_vocab); }
  * or stack. At this depth a schema converts in tens of milliseconds to a couple of megabytes. */
 static constexpr size_t kMaxSchemaDepth = 512;
 
-/* Iterative, because the values it must catch are too deep to recurse over. */
-static size_t json_depth(const Json& root) {
-    std::vector<std::pair<const Json*, size_t>> todo{ { &root, 1 } };
-    size_t deepest = 0;
-    while (!todo.empty()) {
-        const auto [j, d] = todo.back();
-        todo.pop_back();
-        if (!j->is_structured()) continue;
-        deepest = std::max(deepest, d);
-        for (const auto& c : *j) todo.push_back({ &c, d + 1 });
-    }
-    return deepest;
-}
-
 namespace {
 
 /* Converted grammars by schema text. A client resends its schema on every request, and

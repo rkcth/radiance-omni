@@ -1,9 +1,8 @@
 /* lora.cpp -- see lora.h. Pure host code: nothing here reaches a device. */
 #include "lora.h"
+#include "lora_priv.h"
 
-#include "../format/safetensors.h"
 #include "../format/share.h"
-#include "rad_plugin.h"
 
 #include "util/json.h"
 
@@ -25,21 +24,6 @@ namespace lora {
 namespace {
 
 using ojson = Json;
-
-std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
-std::string fmt(const char* f, ...) {
-    char buf[2048];
-    va_list ap;
-    va_start(ap, f);
-    vsnprintf(buf, sizeof buf, f, ap);
-    va_end(ap);
-    return buf;
-}
-
-int fail(std::string* err, int code, const std::string& m) {
-    if (err) *err = m;
-    return code;
-}
 
 std::vector<std::string> split_dots(const std::string& s) {
     std::vector<std::string> v;
@@ -209,28 +193,6 @@ rad_weight b_weight(const OpInfo& op) {
     return op.weights.empty() ? 0 : op.weights[0];
 }
 
-bool read_file(const std::string& path, std::string* out) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return false;
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    *out = ss.str();
-    return true;
-}
-
-std::string shape_str(const std::vector<int64_t>& s) {
-    std::string r = "[";
-    for (size_t i = 0; i < s.size(); ++i) r += (i ? ", " : "") + std::to_string(s[i]);
-    return r + "]";
-}
-
-float elem_f32(const StTensor& t, int64_t i) {
-    switch (t.dtype) {
-        case RAD_BF16: { uint16_t v; std::memcpy(&v, t.data + 2 * i, 2); return rad_bf16_to_f32(v); }
-        case RAD_F16:  { uint16_t v; std::memcpy(&v, t.data + 2 * i, 2); return rad_f16_to_f32(v); }
-        default:       { float v; std::memcpy(&v, t.data + 4 * i, 4); return v; }
-    }
-}
 /* bf16 RNE of one element; a bf16 source is copied as is. */
 uint16_t elem_bf16(const StTensor& t, int64_t i) {
     if (t.dtype == RAD_BF16) { uint16_t v; std::memcpy(&v, t.data + 2 * i, 2); return v; }

@@ -3796,6 +3796,12 @@ std::string Engine::cvec_list_json() const {
     return o.dump();
 }
 
+static std::string cvec_cond_summary(const ControlVector& cv) {
+    if (!cv.has_condition()) return {};
+    return fmt(", cond L%d tau=%.3f%s", cv.condition_layer,
+               (double)cv.condition_threshold, cv.condition_invert ? " inv" : "");
+}
+
 int Engine::cvec_upload_bytes(const std::string& name, std::vector<uint8_t> bytes,
                               const CvecTune& tune, std::string* err) {
     if (!cvec_slots_) { *err = "this deployment has no control-vector slots"; return RAD_E_UNSUPPORTED; }
@@ -3807,10 +3813,7 @@ int Engine::cvec_upload_bytes(const std::string& name, std::vector<uint8_t> byte
     if (rc == RAD_OK)
         RAD_INFO("control vectors: '%s' uploaded (%s): layers %d..%d, strength %.3f%s", name.c_str(),
                  control_vector_mode_name(cv.mode), cv.first, cv.last, (double)cv.user_scale,
-                 cv.has_condition()
-                     ? fmt(", cond L%d tau=%.3f%s", cv.condition_layer,
-                           (double)cv.condition_threshold, cv.condition_invert ? " inv" : "").c_str()
-                     : "");
+                 cvec_cond_summary(cv).c_str());
     return rc;
 }
 
@@ -3825,10 +3828,7 @@ int Engine::cvec_upload_path(const std::string& name, const std::string& path,
         RAD_INFO("control vectors: '%s' loaded from %s (%s): layers %d..%d, strength %.3f%s",
                  name.c_str(), path.c_str(), control_vector_mode_name(cv.mode),
                  cv.first, cv.last, (double)cv.user_scale,
-                 cv.has_condition()
-                     ? fmt(", cond L%d tau=%.3f%s", cv.condition_layer,
-                           (double)cv.condition_threshold, cv.condition_invert ? " inv" : "").c_str()
-                     : "");
+                 cvec_cond_summary(cv).c_str());
     return rc;
 }
 

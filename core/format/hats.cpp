@@ -1,6 +1,7 @@
 /* hats.cpp -- Native C++ reader and writer for single-file .hats v1.0 bundles. */
 #include "hats.h"
 #include "crypto_hash.h"
+#include "rad_plugin.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -162,36 +163,9 @@ size_t hats_dtype_itemsize(uint16_t dtype) {
     }
 }
 
-float hats_f16_to_f32(uint16_t h) {
-    const uint32_t sign = (uint32_t)(h >> 15) << 31;
-    uint32_t exp  = (h >> 10) & 0x1Fu;
-    uint32_t mant = h & 0x3FFu;
-    uint32_t bits = 0;
-    if (exp == 0) {
-        if (mant == 0) {
-            bits = sign;
-        } else {
-            exp = 127 - 14;
-            while ((mant & 0x400u) == 0) { mant <<= 1; --exp; }
-            mant &= 0x3FFu;
-            bits = sign | (exp << 23) | (mant << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7F800000u | (mant << 13);
-    } else {
-        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
-    }
-    float f = 0.0f;
-    std::memcpy(&f, &bits, sizeof(f));
-    return f;
-}
+float hats_f16_to_f32(uint16_t h) { return rad_f16_to_f32(h); }
 
-float hats_bf16_to_f32(uint16_t b) {
-    const uint32_t bits = ((uint32_t)b) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &bits, sizeof(f));
-    return f;
-}
+float hats_bf16_to_f32(uint16_t b) { return rad_bf16_to_f32(b); }
 
 HatsFile::~HatsFile() { close(); }
 

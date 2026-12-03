@@ -2097,6 +2097,35 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         return RAD_OK;
     }
 
+    auto finish_fp4 = [&](const SrcTensor* p, const SrcTensor* s, int64_t N, int64_t K,
+                          float factor, bool divide) -> int {
+        const int64_t nsc = N * (K / 16);
+        auto raw = std::make_unique<uint8_t[]>((size_t)nsc * 4);
+        float* tab = reinterpret_cast<float*>(raw.get());
+        const uint8_t* sb = (const uint8_t*)s->data;
+        for (int64_t i = 0; i < nsc; ++i) {
+            const float f = rad_fp8e4m3_to_f32(sb[(size_t)i]);
+            tab[i] = divide ? (f / factor) : (f * factor);
+            if (!std::isfinite(tab[i]))
+                return refuse(RAD_E_FORMAT, "'" + s->name + "' holds a scale that is not finite "
+                                            "at element " + std::to_string(i));
+        }
+        owned_.push_back(std::move(raw));
+        SrcTensor sv = *s;
+        sv.rad_dtype = RAD_F32;
+        sv.data      = owned_.back().get();
+        sv.bytes     = nsc * 4;
+        SrcTensor pv = *p;
+        pv.rad_dtype = RAD_FP4E2M1;
+        pv.shape     = { N, K };
+        sliced_.push_back(std::move(pv));
+        *codes = &sliced_.back();
+        sliced_.push_back(std::move(sv));
+        *scale = &sliced_.back();
+        imported_[name] = { *codes, *scale };
+        return RAD_OK;
+    };
+
     if (im == Import::ModelOpt) {
         /* ModelOpt's NVFP4: `X.weight` U8 [N, K/2] (two e2m1 codes a byte, the even k in the low
          * nibble), `X.weight_scale` e4m3 [N, K/16] and `X.weight_scale_2` f32, one per tensor.
@@ -2127,30 +2156,7 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         if (!(m > 0.0f) || !std::isfinite(m))
             return refuse(RAD_E_FORMAT, "'" + s2->name + "' is not a usable f32 multiplier: " +
                                         std::to_string(m));
-        const int64_t nsc = N * (K / 16);
-        auto raw = std::make_unique<uint8_t[]>((size_t)nsc * 4);
-        float* tab = reinterpret_cast<float*>(raw.get());
-        const uint8_t* sb = (const uint8_t*)s->data;
-        for (int64_t i = 0; i < nsc; ++i) {
-            tab[i] = rad_fp8e4m3_to_f32(sb[(size_t)i]) * m;
-            if (!std::isfinite(tab[i]))
-                return refuse(RAD_E_FORMAT, "'" + s->name + "' holds a scale that is not finite "
-                                            "at element " + std::to_string(i));
-        }
-        owned_.push_back(std::move(raw));
-        SrcTensor sv = *s;
-        sv.rad_dtype = RAD_F32;
-        sv.data      = owned_.back().get();
-        sv.bytes     = nsc * 4;
-        SrcTensor pv = *p;
-        pv.rad_dtype = RAD_FP4E2M1;
-        pv.shape     = { N, K };
-        sliced_.push_back(std::move(pv));
-        *codes = &sliced_.back();
-        sliced_.push_back(std::move(sv));
-        *scale = &sliced_.back();
-        imported_[name] = { *codes, *scale };
-        return RAD_OK;
+        return finish_fp4(p, s, N, K, m, /*divide=*/false);
     }
 
     if (im == Import::Nvfp4) {
@@ -2200,30 +2206,7 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
             return refuse(RAD_E_FORMAT, "'" + g->name + "' is not a usable f32 divisor: " +
                                         std::to_string(d));
         /* e4m3 is exact in f32, so each entry is one f32 division, as in the reference dequant. */
-        const int64_t nsc = N * (K / 16);
-        auto raw = std::make_unique<uint8_t[]>((size_t)nsc * 4);
-        float* tab = reinterpret_cast<float*>(raw.get());
-        const uint8_t* sb = (const uint8_t*)s->data;
-        for (int64_t i = 0; i < nsc; ++i) {
-            tab[i] = rad_fp8e4m3_to_f32(sb[(size_t)i]) / d;
-            if (!std::isfinite(tab[i]))
-                return refuse(RAD_E_FORMAT, "'" + s->name + "' holds a scale that is not finite "
-                                            "at element " + std::to_string(i));
-        }
-        owned_.push_back(std::move(raw));
-        SrcTensor sv = *s;
-        sv.rad_dtype = RAD_F32;
-        sv.data      = owned_.back().get();
-        sv.bytes     = nsc * 4;
-        SrcTensor pv = *p;
-        pv.rad_dtype = RAD_FP4E2M1;
-        pv.shape     = { N, K };
-        sliced_.push_back(std::move(pv));
-        *codes = &sliced_.back();
-        sliced_.push_back(std::move(sv));
-        *scale = &sliced_.back();
-        imported_[name] = { *codes, *scale };
-        return RAD_OK;
+        return finish_fp4(p, s, N, K, d, /*divide=*/true);
     }
 
     /* GPTQ-packed: `X.weight` ships as X.qweight, X.scales, X.qzeros and optionally X.g_idx. The

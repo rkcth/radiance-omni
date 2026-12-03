@@ -307,6 +307,7 @@ public:
 
 private:
     rad_stroff intern(std::string_view s);
+    void       fill_header_tables(RadFileHeader& h, int64_t& off);
     void       layout(RadFileHeader* h);
     uint32_t   intern_encoding(const RadEncoding& e);
     int        check_unit_invariant(const Weight& w, uint64_t off, uint64_t unit_bytes);
