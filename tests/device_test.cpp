@@ -87,6 +87,13 @@ bool need_vmem_host() {
     return false;
 }
 
+bool need_stream_gates() {
+    const auto* be = rad::active_backend();
+    if (be && be->stream_gate) return true;
+    radtest::skip("no stream gates on this backend");
+    return false;
+}
+
 /* False, with the case marked skipped, on a card. */
 bool need_host_backend() {
     if (rad::device_is_host()) return true;
@@ -1413,6 +1420,7 @@ TEST(a_host_sync_on_an_event_not_made_for_it_is_refused) {
  * for submission. The check behind the gate is bounded: a gate that does not hold would let a 2 KiB
  * copy land well inside 20 ms. */
 TEST(nothing_behind_a_closed_gate_runs_until_it_opens) {
+    if (!need_stream_gates()) return;
     Stream st;
     DevBuf<uint8_t> src(4096, RAD_MEM_HOST_PINNED);
     DevBuf<uint8_t> dst(4096, RAD_MEM_HOST_PINNED);
@@ -1493,6 +1501,7 @@ TEST(a_dma_lists_mark_stays_out_of_the_pool_until_the_engine_has_read_it) {
 /* A host wait on a stream at a closed gate could only end when the waiting thread opened it, so it
  * is refused with RAD_E_STATE instead of hanging, and works again once the gate is open. */
 TEST(a_host_wait_on_a_gated_stream_is_refused_not_a_deadlock) {
+    if (!need_stream_gates()) return;
     Stream st;
     void* gate = nullptr;
     REQUIRE_EQ(rad_stream_gate(st.s, &gate), RAD_OK);
@@ -1537,6 +1546,7 @@ TEST(a_full_gated_queue_refuses_the_next_submission_instead_of_waiting) {
  * host stalls 20 ms between the two records; without a gate that stall is inside the interval,
  * with one it is not. Timing is the behaviour here, and the margins are an order of magnitude. */
 TEST(events_behind_a_gate_leave_the_hosts_submission_time_out) {
+    if (!need_stream_gates()) return;
     Stream st;
     DevBuf<uint8_t> a(4096, RAD_MEM_DEVICE);
     REQUIRE(a);

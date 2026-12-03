@@ -427,6 +427,52 @@ static const RadOperandSpec oQsaTailStore[] = { OPD("k"), OPD("pos"), OPD("cu"),
 static const RadParamSpec   pQsaWork[] = { P_INT("M"), P_INT("n"), P_INT("ratio"), P_INT("ring"), P_INT("seqs"), P_CAP("work"), P_STR("dtype") };
 static const RadOperandSpec oQsaWork[] = { OPD("k"), OPD("pos"), OPD("cu"), OPD("state"), OPD("sidx"), OPD("bt"), OPD_O("rope"), OUT("stage"), OUT("page"), OUT("bpos"), OUT("nc") };
 
+/* Wave B2B schemas */
+static const RadOperandSpec oAttnPagedSink[] = {
+    OPD("q"), OPD("kv_cache"), OPD("block_table"), OPD("seqused"),
+    OPD_O("k_descale"), OPD_O("v_descale"), OPD_O("cu_seqlens"), WGT("sinks"), OUT("out")
+};
+static const RadParamSpec   pDflashMarkov[] = {
+    P_INT("M"), P_INT("steps"), P_INT("rank"), P_INT("n_vocab"), P_INTO("anchor_stride"), P_STR("dtype")
+};
+static const RadOperandSpec oDflashMarkov[] = {
+    OPD("logits"), OPD("anchor"), WGT("pred"), WGT("succ"), OUT("tile_scores"), OUT("tile_tokens"), OUT("tokens")
+};
+static const RadParamSpec   pPairArgmax[] = { P_INT("M"), P_INT("n"), P_STR("dtype") };
+static const RadOperandSpec oPairArgmax[] = { OPD("pairs"), OUT("idx"), OUT_O("val") };
+static const RadParamSpec   pEmbedPlanes[] = {
+    P_INT("M"), P_INT("n_embd"), P_INT("n_vocab"), P_INT("group"), P_STR("dtype"), P_INTO("vocab_offset"), P_F64O("mult")
+};
+static const RadOperandSpec oEmbedPlanes[] = { OPD("tokens"), WGT("codes"), WGT("scale"), WGT_O("table"), OUT("x") };
+static const RadParamSpec   pQuantRoundtrip[] = { P_INT("M"), P_INT("n"), P_INT("block"), P_STR("format"), P_STR("scale"), P_STR("dtype") };
+static const RadOperandSpec oQuantRoundtrip[] = { INOUT("x") };
+static const RadParamSpec   pSoftmaxPool[] = { P_INT("M"), P_INT("n"), P_INT("ratio"), P_STR("dtype") };
+static const RadOperandSpec oSoftmaxPool[] = { OPD("stage"), OUT("out"), OPD_O("page") };
+static const RadParamSpec   pAttnSparseSink[] = {
+    P_INT("M"), P_INT("heads"), P_INT("dim"), P_INT("window"), P_INT("ratio"), P_INT("topk"),
+    P_F64("scale"), P_STR("dtype"), P_STRO("latent_format")
+};
+static const RadOperandSpec oAttnSparseSink[] = {
+    OPD("q"), OPD("window_cache"), OPD("window_bt"), OPD("window_used"),
+    OPD_O("comp_cache"), OPD_O("comp_bt"), OPD_O("sel"), OPD("positions"), OPD("cu_seqlens"),
+    WGT("sinks"), OUT("out")
+};
+static const RadParamSpec   pIndexScore[] = {
+    P_INT("M"), P_INT("heads"), P_INT("dim"), P_INT("ratio"), P_INT("width"), P_F64("wscale"),
+    P_STR("dtype"), P_INTO("row_part"), P_STRO("key_format")
+};
+static const RadOperandSpec oIndexScore[] = {
+    OPD("q"), OPD("w"), OPD("index_cache"), OPD("bt"), OPD("positions"), OPD("cu_seqlens"), OUT("score")
+};
+static const RadParamSpec   pIndexCand[] = { P_INT("M"), P_INT("width"), P_INT("block"), P_INT("topk_blocks"), P_INT("ratio") };
+static const RadOperandSpec oIndexCand[] = { OPD("score"), OPD("positions"), OUT("keep") };
+static const RadParamSpec   pIndexTopk[] = { P_INT("M"), P_INT("width"), P_INT("topk"), P_INT("ratio"), P_INTO("block") };
+static const RadOperandSpec oIndexTopk[] = { OPD("score"), OPD_O("keep"), OPD("positions"), OUT("sel") };
+static const RadParamSpec   pEntryStore[] = { P_INT("M"), P_INT("n"), P_INT("block_size"), P_STR("dtype"), P_STRO("format") };
+static const RadOperandSpec oEntryStore[] = { OPD("x"), OPD("page"), INOUT("cache") };
+static const RadParamSpec   pTokenMap[] = { P_INT("M"), P_INT("n_vocab") };
+static const RadOperandSpec oTokenMap[] = { OPD("ids"), WGT("table"), OUT("mapped") };
+
 static const RadOpSchema kBwSchemas[] = {
     { "rmsnorm",                ARR(pRmsnorm),         ARR(oRmsnorm),         "RMSNorm on Blackwell sm_120." },
     { "rmsnorm_add",            ARR(pRmsnormAdd),      ARR(oRmsnormAdd),      "Fused residual add + RMSNorm on Blackwell sm_120." },
@@ -562,6 +608,20 @@ static const RadOpSchema kBwSchemas[] = {
     { "qsa_select",                     ARR(pQsaSelect),          ARR(oQsaSelect),          "QSA exact radix top-k page selector on Blackwell sm_120." },
     { "qsa_tail_store",                 ARR(pQsaTailStore),       ARR(oQsaTailStore),       "QSA rolling tail ring store on Blackwell sm_120." },
     { "qsa_work",                       ARR(pQsaWork),            ARR(oQsaWork),            "QSA completed-block work-list builder on Blackwell sm_120." },
+    /* Wave B2B: DeepSeek-V4.1 Sparse-KV / Indexer / Engram, Sinks, Markov Greedy, Pair Argmax, Plane Embed */
+    { "attn_paged_sink",                ARR(pAttnPaged),          ARR(oAttnPagedSink),      "Paged FlashAttention + Split-KV with per-head attention sinks on Blackwell sm_120." },
+    { "dflash_markov_greedy",           ARR(pDflashMarkov),       ARR(oDflashMarkov),       "Full-vocabulary greedy Markov walk (BF16 base logits) on Blackwell sm_120." },
+    { "dflash_markov_greedy_f32",       ARR(pDflashMarkov),       ARR(oDflashMarkov),       "Full-vocabulary greedy Markov walk (F32 base logits) on Blackwell sm_120." },
+    { "pair_argmax",                    ARR(pPairArgmax),         ARR(oPairArgmax),         "Per-row top-1 over packed (int32 id, f32 val) pairs on Blackwell sm_120." },
+    { "embed_lookup_planes",            ARR(pEmbedPlanes),        ARR(oEmbedPlanes),        "Affine-plane quantized embedding gather (i8/u8/i4/u4) on Blackwell sm_120." },
+    { "quant_roundtrip",                ARR(pQuantRoundtrip),     ARR(oQuantRoundtrip),     "Block-scaled FP8/FP4 quantise-dequantise round trip on Blackwell sm_120." },
+    { "softmax_pool",                   ARR(pSoftmaxPool),        ARR(oSoftmaxPool),        "Channel-wise softmax pooling of ratio rows on Blackwell sm_120." },
+    { "attn_sparse_sink",               ARR(pAttnSparseSink),     ARR(oAttnSparseSink),     "Latent sparse attention with per-head sink over paged caches on Blackwell sm_120." },
+    { "index_score",                    ARR(pIndexScore),         ARR(oIndexScore),         "Paged multi-head ReLU index scorer on Blackwell sm_120." },
+    { "index_candidates",               ARR(pIndexCand),          ARR(oIndexCand),          "Two-level top-k level-1 block-max bitmask selector on Blackwell sm_120." },
+    { "index_topk",                     ARR(pIndexTopk),          ARR(oIndexTopk),          "Two-level top-k level-2 ascending position selector on Blackwell sm_120." },
+    { "entry_store",                    ARR(pEntryStore),         ARR(oEntryStore),         "Paged compressed/index entry store (bf16/E4M3) on Blackwell sm_120." },
+    { "token_map",                      ARR(pTokenMap),           ARR(oTokenMap),           "Compressed-vocabulary token id remap table on Blackwell sm_120." },
 };
 
 /* ================================================================== constraint sets */
@@ -1031,13 +1091,28 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW_EX("bw_attn_paged_tree",             "attn_paged_tree",                "attn", "sm_120 speculative tree FlashDecoding", BW_PRIO_ATTN_PAGED, cAttnPagedTree, nullptr, bw_rad_attn_paged_tree, bw_rad_attn_paged_scratch, bw_shape_attn_paged_tree, 0),
     BW_ROW("bw_attn_dense",                     "attn_dense",                     "attn", "sm_120 varlen dense/ViT FlashAttention",BW_PRIO_ONLY,       cAttnDense,    bw_rad_attn_dense,                bw_shape_attn_dense,           0),
     BW_ROW("bw_mla_project",                    "mla_project",                    "attn", "sm_120 MLA absorb/expand projection",   BW_PRIO_ONLY,       cMlaProject,   bw_rad_mla_project,               bw_shape_mla_project,          0),
-    BW_ROW("bw_mla_attn",                       "mla_attn",                       "attn", "sm_120 MLA paged latent attention",     BW_PRIO_ONLY,       cMlaAttn,      bw_rad_mla_attn,                  bw_shape_mla_attn,             0),
-    BW_ROW("bw_mla_attn_sparse",                "mla_attn_sparse",                "attn", "sm_120 MLA sparse slot attention",      BW_PRIO_ONLY,       cMlaAttnSparse,bw_rad_mla_attn_sparse,           bw_shape_mla_attn_sparse,      0),
+    BW_ROW_EX("bw_mla_attn",                    "mla_attn",                       "attn", "sm_120 MLA paged Split-KV attention",   BW_PRIO_ONLY,       cMlaAttn,      nullptr, bw_rad_mla_attn,        bw_rad_mla_attn_scratch,        bw_shape_mla_attn,        0),
+    BW_ROW_EX("bw_mla_attn_sparse",             "mla_attn_sparse",                "attn", "sm_120 MLA sparse Split-KV attention",  BW_PRIO_ONLY,       cMlaAttnSparse,nullptr, bw_rad_mla_attn_sparse, bw_rad_mla_attn_sparse_scratch, bw_shape_mla_attn_sparse, 0),
     BW_ROW("bw_qsa_block_key",                  "qsa_block_key",                  "attn", "sm_120 QSA pooled-norm-RoPE block key", BW_PRIO_ONLY,       cQsaBlockKey,  bw_rad_qsa_block_key,             bw_shape_qsa_block_key,        0),
     BW_ROW("bw_qsa_score",                      "qsa_score",                      "attn", "sm_120 QSA ReLU block indexer score",   BW_PRIO_ONLY,       cFloatDt,      bw_rad_qsa_score,                 bw_shape_qsa_score,            0),
-    BW_ROW("bw_qsa_select",                     "qsa_select",                     "attn", "sm_120 QSA exact radix top-k select",   BW_PRIO_ONLY,       cNone,         bw_rad_qsa_select,                bw_shape_qsa_select,           0),
+    BW_ROW("bw_qsa_select",                     "qsa_select",                     "attn", "sm_120 QSA exact SMEM top-k select",    BW_PRIO_ONLY,       cNone,         bw_rad_qsa_select,                bw_shape_qsa_select,           0),
     BW_ROW("bw_qsa_tail_store",                 "qsa_tail_store",                 "attn", "sm_120 QSA rolling tail ring store",    BW_PRIO_ONLY,       cFloatDt,      bw_rad_qsa_tail_store,            bw_shape_qsa_tail_store,       0),
     BW_ROW("bw_qsa_work",                       "qsa_work",                       "attn", "sm_120 QSA completed-block work list",  BW_PRIO_ONLY,       cFloatDt,      bw_rad_qsa_work,                  bw_shape_qsa_work,             0),
+
+    /* Wave B2B: DeepSeek-V4.1 Sparse-KV / Indexer / Engram, Sinks, Markov Greedy, Pair Argmax, Plane Embed */
+    BW_ROW_EX("bw_attn_paged_sink",             "attn_paged_sink",                "attn", "sm_120 paged attention + sinks",        BW_PRIO_ATTN_PAGED, cAttnPagedClean, nullptr, bw_rad_attn_paged_sink, bw_rad_attn_paged_scratch, bw_shape_attn_paged_sink, 0),
+    BW_ROW("bw_dflash_markov_greedy",           "dflash_markov_greedy",           "draft","sm_120 full-vocab Markov greedy BF16",  BW_PRIO_ONLY,       cFloatDt,      bw_rad_dflash_markov_greedy,      bw_shape_dflash_markov_greedy, 0),
+    BW_ROW("bw_dflash_markov_greedy_f32",       "dflash_markov_greedy_f32",       "draft","sm_120 full-vocab Markov greedy F32",   BW_PRIO_ONLY,       cFloatDt,      bw_rad_dflash_markov_greedy_f32,  bw_shape_dflash_markov_f32,    0),
+    BW_ROW("bw_pair_argmax",                    "pair_argmax",                    "moe",  "sm_120 packed-pair top-1 argmax",       BW_PRIO_ONLY,       cFloatDt,      bw_rad_pair_argmax,               bw_shape_pair_argmax,          0),
+    BW_ROW("bw_embed_lookup_planes",            "embed_lookup_planes",            "vocab","sm_120 affine-plane embed gather",      BW_PRIO_ONLY,       cFloatDt,      bw_rad_embed_lookup_planes,       bw_shape_embed_lookup_planes,  0),
+    BW_ROW("bw_quant_roundtrip",                "quant_roundtrip",                "quant","sm_120 FP8/FP4 quant roundtrip",        BW_PRIO_ONLY,       cFloatDt,      bw_rad_quant_roundtrip,           bw_shape_quant_roundtrip,      0),
+    BW_ROW("bw_softmax_pool",                   "softmax_pool",                   "attn", "sm_120 channel-wise softmax pool",      BW_PRIO_ONLY,       cFloatDt,      bw_rad_softmax_pool,              bw_shape_softmax_pool,         0),
+    BW_ROW("bw_attn_sparse_sink",               "attn_sparse_sink",               "attn", "sm_120 latent sparse attn + sink",      BW_PRIO_ONLY,       cFloatDt,      bw_rad_attn_sparse_sink,          bw_shape_attn_sparse_sink,     0),
+    BW_ROW("bw_index_score",                    "index_score",                    "attn", "sm_120 paged ReLU index scorer",        BW_PRIO_ONLY,       cFloatDt,      bw_rad_index_score,               bw_shape_index_score,          0),
+    BW_ROW("bw_index_candidates",               "index_candidates",               "attn", "sm_120 index block-max bitmask",        BW_PRIO_ONLY,       cNone,         bw_rad_index_candidates,          bw_shape_index_candidates,     0),
+    BW_ROW("bw_index_topk",                     "index_topk",                     "attn", "sm_120 index ascending top-k",          BW_PRIO_ONLY,       cNone,         bw_rad_index_topk,                bw_shape_index_topk,           0),
+    BW_ROW("bw_entry_store",                    "entry_store",                    "attn", "sm_120 paged compressed entry store",   BW_PRIO_ONLY,       cFloatDt,      bw_rad_entry_store,               bw_shape_entry_store,          0),
+    BW_ROW("bw_token_map",                      "token_map",                      "embed","sm_120 Engram token id remap",          BW_PRIO_ONLY,       cNone,         bw_rad_token_map,                 bw_shape_token_map,            0),
 };
 
 extern "C" {

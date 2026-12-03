@@ -1145,3 +1145,62 @@ extern "C" int bw_rad_sample_logprobs(const RadArgs* a, RadStream s) {
         static_cast<float*>(st->data), bw::make_view(st), M, nv, k, voff);
     return bw::check_cuda(cudaGetLastError());
 }
+
+namespace {
+__global__ void bw_pair_argmax_kernel(const float* pf, bw::TensorView pv,
+                                      void* idx, bw::TensorView iv,
+                                      void* val, bw::TensorView vv,
+                                      int64_t M, int64_t n) {
+    const int64_t m = static_cast<int64_t>(blockIdx.x);
+    if (m >= M) return;
+    const int lane = threadIdx.x & 31;
+
+    int32_t bid = -1;
+    float   bv  = -INFINITY;
+    for (int64_t j = lane; j < n; j += 32) {
+        const float f_id = pf[bw::offlin(pv, (m * n + j) * 2)];
+        const int32_t id = __float_as_int(f_id);
+        if (id < 0) continue;
+        const float v = pf[bw::offlin(pv, (m * n + j) * 2 + 1)];
+        if (bid < 0 || v > bv || (v == bv && id < bid)) {
+            bid = id;
+            bv  = v;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const int32_t oid = __shfl_down_sync(0xffffffffu, bid, off);
+        const float   ov  = __shfl_down_sync(0xffffffffu, bv,  off);
+        if (oid >= 0 && (bid < 0 || ov > bv || (ov == bv && oid < bid))) {
+            bid = oid;
+            bv  = ov;
+        }
+    }
+    if (lane == 0) {
+        bw::st_int(iv.dtype, idx, bw::offlin(iv, m), bid);
+        if (val) bw::st_dt(vv.dtype, val, bw::offlin(vv, m), bv);
+    }
+}
+}  /* namespace */
+
+extern "C" int bw_rad_pair_argmax(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 2) return RAD_E_INVAL;
+    const RadTensor* p   = rad_arg_in(a, 0);
+    const RadTensor* idx = rad_arg_in(a, 1);
+    const RadTensor* val = (a->n_t > 2) ? rad_arg_in(a, 2) : nullptr;
+    if (!p || !idx) return RAD_E_INVAL;
+    if (p->dtype != RAD_F32 || !bw::is_int_dt(idx->dtype)) return RAD_E_DTYPE;
+    if (val && !bw::is_float_dt(val->dtype)) return RAD_E_DTYPE;
+
+    const int64_t n = rad_args_geti_or(a, "n", 0);
+    if (n <= 0) return RAD_E_SHAPE;
+    const int64_t M = rad_tensor_numel(p) / (n * 2);
+    if (M <= 0 || rad_tensor_numel(idx) < M || (val && rad_tensor_numel(val) < M)) return RAD_E_SHAPE;
+
+    bw::drain_stale_error("bw_pair_argmax");
+    bw_pair_argmax_kernel<<<static_cast<unsigned>(M), 32, 0, bw::to_cuda_stream(s)>>>(
+        static_cast<const float*>(p->data), bw::make_view(p),
+        idx->data, bw::make_view(idx),
+        val ? val->data : nullptr, bw::make_view(val), M, n);
+    return bw::check_cuda(cudaGetLastError());
+}

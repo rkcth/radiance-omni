@@ -139,6 +139,10 @@ void get_stream_workspace(int dev, cudaStream_t stream, const RadArgs* a,
         return;
     }
     if (d.stream_ws.size() >= kMaxStreamWsPerDev) return;  /* zero-workspace cuBLASLt fallback */
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+        return;  /* never call cudaMalloc during CUDA Graph stream capture */
+    }
     size_t req = kLtWorkspaceBytes;
     size_t freeb = 0, totalb = 0;
     if (cudaMemGetInfo(&freeb, &totalb) == cudaSuccess) {
