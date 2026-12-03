@@ -162,19 +162,20 @@ __global__ void bw_gemm_fp8a8_warp_kernel(const uint8_t* __restrict__ A, int64_t
     }
 }
 
-/* Prefill shared-memory tiled FP8A8 kernel: BM=16, BN=16, BK=64 (16x weight reuse across M). */
+/* Prefill shared-memory tiled FP8A8 kernel: BM=16, BN=16, BK=64 with 100% coalesced sA & sB loads. */
 __global__ void bw_gemm_fp8a8_tiled_kernel(const uint8_t* __restrict__ A, int64_t ars,
                                            const uint8_t* __restrict__ B, int64_t brs,
                                            BwScales SA, BwScales SB,
                                            void* __restrict__ Y, bw::TensorView yv,
                                            int64_t M, int64_t N, int64_t K) {
     constexpr int BM = 16, BN = 16, BK = 64;
-    const int tx = threadIdx.x;  /* 0..15 -> n */
-    const int ty = threadIdx.y;  /* 0..15 -> m */
+    const int tx = threadIdx.x;  /* 0..15 -> n (compute), k (coalesced load!) */
+    const int ty = threadIdx.y;  /* 0..15 -> m (compute), row (coalesced load!) */
     const int64_t m0 = static_cast<int64_t>(blockIdx.y) * BM;
     const int64_t n0 = static_cast<int64_t>(blockIdx.x) * BN;
     const int64_t m  = m0 + ty;
     const int64_t n  = n0 + tx;
+    const int64_t nb = n0 + ty;
 
     __shared__ float sA[BM][BK + 1];
     __shared__ float sB[BN][BK + 1];
@@ -191,9 +192,7 @@ __global__ void bw_gemm_fp8a8_tiled_kernel(const uint8_t* __restrict__ A, int64_
             const int64_t kl = (ks + BK < k1) ? BK : (k1 - ks);
             for (int c = tx; c < BK; c += BN) {
                 sA[ty][c] = (m < M && c < kl) ? bw::fp8e4m3_to_f32(A[m * ars + ks + c]) : 0.0f;
-            }
-            for (int c = ty; c < BK; c += BM) {
-                sB[tx][c] = (n < N && c < kl) ? bw::fp8e4m3_to_f32(B[n * brs + ks + c]) : 0.0f;
+                sB[ty][c] = (nb < N && c < kl) ? bw::fp8e4m3_to_f32(B[nb * brs + ks + c]) : 0.0f;
             }
             __syncthreads();
             if (m < M && n < N) {
@@ -261,12 +260,22 @@ __global__ void bw_gemm_w4a8_i8_dp4a_kernel(const int8_t* __restrict__ A, int64_
                 const int64_t kk = k0 + (s << 4);
                 /* Load 16 i8 bytes in step order: dwords 1 and 2 are swapped relative to column order. */
                 uint32_t a0, a1, a2, a3;
-                if ((reinterpret_cast<uintptr_t>(ar + kk) & 15u) == 0u) {
+                const uintptr_t addr = reinterpret_cast<uintptr_t>(ar + kk);
+                if ((addr & 15u) == 0u) {
                     const uint4 av = *reinterpret_cast<const uint4*>(ar + kk);
                     a0 = av.x; a1 = av.z; a2 = av.y; a3 = av.w;
-                } else {
+                } else if ((addr & 3u) == 0u) {
                     const uint32_t* ap = reinterpret_cast<const uint32_t*>(ar + kk);
                     a0 = ap[0]; a1 = ap[2]; a2 = ap[1]; a3 = ap[3];
+                } else {
+                    const uint8_t* p8 = reinterpret_cast<const uint8_t*>(ar + kk);
+                    auto ld32 = [&](int off) -> uint32_t {
+                        return static_cast<uint32_t>(p8[off])
+                             | (static_cast<uint32_t>(p8[off + 1]) << 8)
+                             | (static_cast<uint32_t>(p8[off + 2]) << 16)
+                             | (static_cast<uint32_t>(p8[off + 3]) << 24);
+                    };
+                    a0 = ld32(0); a1 = ld32(8); a2 = ld32(4); a3 = ld32(12);
                 }
                 const uint8_t* bp = br + (kk >> 1);
                 const uint16_t w0 = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
@@ -388,17 +397,20 @@ __global__ void bw_gemm_mxfp4a8_warp_kernel(const void* __restrict__ A, uint32_t
     }
 }
 
-/* Prefill shared-memory tiled MXFP4A8 kernel for M > 4, single-part contiguous FP8/BF16 A & group 32. */
+/* Prefill shared-memory tiled MXFP4A8 kernel with 100% coalesced sA & sB loads + ParoQuant part slice. */
 __global__ void bw_gemm_mxfp4a8_tiled_kernel(const void* __restrict__ A, uint32_t adt, int64_t ars,
                                              const uint8_t* __restrict__ B, int64_t b_row_bytes,
                                              BwScales SA, BwScales SB,
                                              void* __restrict__ Y, bw::TensorView yv,
-                                             int64_t M, int64_t N, int64_t K) {
+                                             int64_t M, int64_t N_total, int64_t n_beg, int64_t n_end,
+                                             int64_t K, int64_t ak0, int64_t sk0) {
     constexpr int BM = 16, BN = 16, BK = 32;
-    const int tx = threadIdx.x;  /* 0..15 -> n */
-    const int ty = threadIdx.y;  /* 0..15 -> m */
-    const int64_t m = static_cast<int64_t>(blockIdx.y) * BM + ty;
-    const int64_t n = static_cast<int64_t>(blockIdx.x) * BN + tx;
+    const int tx = threadIdx.x;  /* 0..15 -> n (compute), k/byte (coalesced load!) */
+    const int ty = threadIdx.y;  /* 0..15 -> m (compute), row (coalesced load!) */
+    const int64_t m  = static_cast<int64_t>(blockIdx.y) * BM + ty;
+    const int64_t n0 = n_beg + static_cast<int64_t>(blockIdx.x) * BN;
+    const int64_t n  = n0 + tx;
+    const int64_t nb = n0 + ty;
 
     __shared__ float sA[BM][BK + 1];
     __shared__ float sB[BN][BK + 1];
@@ -408,28 +420,29 @@ __global__ void bw_gemm_mxfp4a8_tiled_kernel(const void* __restrict__ A, uint32_
     for (int64_t gi = 0; gi < ngrp; ++gi) {
         const int64_t k0 = gi * 32;
         for (int c = tx; c < 32; c += BN) {
-            sA[ty][c] = (m < M) ? bw::ld_dt(adt, A, m * ars + k0 + c) : 0.0f;
+            sA[ty][c] = (m < M) ? bw::ld_dt(adt, A, m * ars + ak0 + k0 + c) : 0.0f;
         }
-        for (int c = ty; c < 32; c += BM) {
-            if (n < N) {
-                const uint8_t b = B[n * b_row_bytes + ((k0 + c) >> 1)];
-                const uint8_t nib = ((k0 + c) & 1) ? static_cast<uint8_t>(b >> 4) : static_cast<uint8_t>(b & 0xFu);
-                sB[tx][c] = bw::mxfp4_to_f32(nib);
-            } else {
-                sB[tx][c] = 0.0f;
-            }
+        /* Each thread loads 1 packed byte (= 2 nibbles) -> 16 contiguous bytes per row, 0 duplicate reads! */
+        if (nb < n_end) {
+            const uint8_t b = B[nb * b_row_bytes + (k0 >> 1) + tx];
+            sB[ty][tx * 2 + 0] = bw::mxfp4_to_f32(static_cast<uint8_t>(b & 0xFu));
+            sB[ty][tx * 2 + 1] = bw::mxfp4_to_f32(static_cast<uint8_t>(b >> 4));
+        } else {
+            sB[ty][tx * 2 + 0] = 0.0f;
+            sB[ty][tx * 2 + 1] = 0.0f;
         }
         __syncthreads();
-        if (m < M && n < N) {
+        if (m < M && n < n_end) {
             float sub = 0.0f;
 #pragma unroll 8
             for (int c = 0; c < 32; ++c) sub = fmaf(sA[ty][c], sB[tx][c], sub);
-            acc += (sub * SA.at(m, k0)) * SB.grp(n, gi);
+            const float sa = SA.p ? SA.grp(m, sk0 + (SA.group > 0 ? (k0 / SA.group) : 0)) : 1.0f;
+            acc += (sub * sa) * SB.grp(n, gi);
         }
         __syncthreads();
     }
-    if (m < M && n < N) {
-        bw::st_dt(yv.dtype, Y, bw::rowoff(yv, m, N) + n * bw::laststride(yv), acc);
+    if (m < M && n < n_end) {
+        bw::st_dt(yv.dtype, Y, bw::rowoff(yv, m, N_total) + n * bw::laststride(yv), acc);
     }
 }
 
@@ -444,6 +457,8 @@ extern "C" int bw_rad_gemm_fp8a8(const RadArgs* a, RadStream s) {
     const RadTensor* Y   = rad_arg_in(a, 4);
     if (!A || !B || !Y) return RAD_E_INVAL;
     if (rad_arg_in(a, 5) || rad_arg_in(a, 6)) return RAD_E_UNSUPPORTED;
+    if (rad_args_geti_or(a, "pb1", 0) != 0 || rad_args_geti_or(a, "pb2", 0) != 0)
+        return RAD_E_UNSUPPORTED;
     if (A->dtype != RAD_F8E4M3 || B->dtype != RAD_F8E4M3 || !bw::is_float_dt(Y->dtype))
         return RAD_E_DTYPE;
     if (as_ && !bw::is_float_dt(as_->dtype) && as_->dtype != RAD_E8M0) return RAD_E_DTYPE;
@@ -496,6 +511,8 @@ extern "C" int bw_rad_gemm_w4a8(const RadArgs* a, RadStream s) {
     const RadTensor* Y   = rad_arg_in(a, 4);
     if (!A || !B || !Y) return RAD_E_INVAL;
     if (rad_arg_in(a, 5) || rad_arg_in(a, 6)) return RAD_E_UNSUPPORTED;
+    if (rad_args_geti_or(a, "pb1", 0) != 0 || rad_args_geti_or(a, "pb2", 0) != 0)
+        return RAD_E_UNSUPPORTED;
     if (B->dtype != RAD_I4 || !bw::is_float_dt(Y->dtype)) return RAD_E_DTYPE;
     if (A->dtype != RAD_I8 && A->dtype != RAD_F8E4M3) return RAD_E_DTYPE;
     if (as_ && !bw::is_float_dt(as_->dtype) && as_->dtype != RAD_E8M0) return RAD_E_DTYPE;
@@ -504,6 +521,7 @@ extern "C" int bw_rad_gemm_w4a8(const RadArgs* a, RadStream s) {
     const int64_t K = rad_args_geti_or(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
     const int64_t N = rad_args_geti_or(a, "N", B->rank >= 2 ? B->shape[B->rank - 2] : 0);
     if (K <= 0 || (K & 1) != 0 || N <= 0) return RAD_E_SHAPE;
+    if (B->rank >= 2 && B->shape[B->rank - 1] != K) return RAD_E_SHAPE;
     if (A->dtype == RAD_I8 && (K % 16) != 0) return RAD_E_SHAPE;
     const int64_t M = bw::tensor_rows_for(Y, N);
     if (M <= 0 || rad_tensor_numel(A) < M * K || rad_tensor_numel(B) < N * K) return RAD_E_SHAPE;
@@ -558,6 +576,7 @@ extern "C" int bw_rad_gemm_mxfp4a8(const RadArgs* a, RadStream s) {
     const int64_t K = rad_args_geti_or(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
     const int64_t N = rad_args_geti_or(a, "N", B->rank >= 2 ? B->shape[B->rank - 2] : 0);
     if (K <= 0 || (K % 32) != 0 || N <= 0) return RAD_E_SHAPE;
+    if (B->rank >= 2 && B->shape[B->rank - 1] != K) return RAD_E_SHAPE;
     const int64_t M = bw::tensor_rows_for(Y, N);
     if (M <= 0 || rad_tensor_numel(B) < N * K) return RAD_E_SHAPE;
     if (!rad_tensor_is_contiguous(B)) return RAD_E_STRIDE;
@@ -571,7 +590,8 @@ extern "C" int bw_rad_gemm_mxfp4a8(const RadArgs* a, RadStream s) {
     if (parts > 1) {
         if (A->rank < 2 || A->shape[A->rank - 1] != acols || (e1 % 16) != 0 || (e2 % 16) != 0)
             return RAD_E_SHAPE;
-        if (!as_ || as_->rank < 2 || (as_->shape[as_->rank - 1] % parts) != 0)
+        if (!as_ || as_->rank < 2 || as_->shape[as_->rank - 2] <= 0 ||
+            as_->shape[as_->rank - 1] <= 0 || (as_->shape[as_->rank - 1] % parts) != 0)
             return RAD_E_SHAPE;
     }
     if (rad_tensor_numel(A) < M * acols) return RAD_E_SHAPE;
@@ -580,11 +600,12 @@ extern "C" int bw_rad_gemm_mxfp4a8(const RadArgs* a, RadStream s) {
     int64_t sa_part = 0;
     if (parts > 1) {
         sa_part = as_->shape[as_->rank - 1] / parts;
+        const int64_t srows = as_->shape[as_->rank - 2];
         SA.p     = as_->data;
         SA.dt    = as_->dtype;
         SA.rs    = as_->stride[as_->rank - 2];
         SA.cs    = as_->stride[as_->rank - 1];
-        SA.rblk  = 1;
+        SA.rblk  = (srows >= M) ? 1 : bw_grid_block(M, srows);
         SA.group = bw_grid_block(K, sa_part);
         SA.e8m0  = (as_->dtype == RAD_E8M0) ? 1 : 0;
     } else {
@@ -602,13 +623,23 @@ extern "C" int bw_rad_gemm_mxfp4a8(const RadArgs* a, RadStream s) {
     bw::drain_stale_error("bw_gemm_mxfp4a8");
     cudaStream_t cs = bw::to_cuda_stream(s);
     const bool coarse_a = (!SA.p || SA.group >= (SB.group > 0 ? SB.group : 32));
-    if (parts == 1 && M > 4 && acs == 1 && SB.group == 32 && coarse_a) {
+    if (M > 4 && acs == 1 && SB.group == 32 && coarse_a) {
+        /* Host-loop ParoQuant parts so multi-part prefills stay on the coalesced tiled kernel! */
+        const int64_t bounds[4] = { 0, e1, e2, N };
         dim3 block(16, 16);
-        dim3 grid(static_cast<unsigned>((N + 15) / 16), static_cast<unsigned>((M + 15) / 16));
-        bw_gemm_mxfp4a8_tiled_kernel<<<grid, block, 0, cs>>>(
-            A->data, A->dtype, ars,
-            static_cast<const uint8_t*>(B->data), b_row_bytes,
-            SA, SB, Y->data, bw::make_view(Y), M, N, K);
+        for (int p = 0; p < parts; ++p) {
+            const int64_t nb = bounds[p];
+            const int64_t ne = (p == parts - 1) ? N : bounds[p + 1];
+            if (ne <= nb) continue;
+            dim3 grid(static_cast<unsigned>((ne - nb + 15) / 16), static_cast<unsigned>((M + 15) / 16));
+            bw_gemm_mxfp4a8_tiled_kernel<<<grid, block, 0, cs>>>(
+                A->data, A->dtype, ars,
+                static_cast<const uint8_t*>(B->data), b_row_bytes,
+                SA, SB, Y->data, bw::make_view(Y), M, N, nb, ne, K, p * K, p * sa_part);
+            const int rc = bw::check_cuda(cudaGetLastError());
+            if (rc != RAD_OK) return rc;
+        }
+        return RAD_OK;
     } else {
         constexpr int kThreads = 256;
         const int64_t warps = M * N;

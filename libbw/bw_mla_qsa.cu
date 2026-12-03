@@ -12,9 +12,7 @@ namespace {
 
 constexpr int kMlaThreads = 256;
 constexpr int kMlaMaxD    = 2048;
-constexpr int kMlaMaxPerT = kMlaMaxD / kMlaThreads; /* 8 */
 constexpr int kMlaMaxR    = 512;
-constexpr int kMlaMaxRPer = kMlaMaxR / kMlaThreads; /* 2 */
 constexpr int kQsaMaxN    = 256;
 
 __device__ __forceinline__ float bw_round_dt(uint32_t dt, float v) {
@@ -122,6 +120,7 @@ __global__ void bw_mla_project_kernel(const uint16_t* __restrict__ x, int64_t xs
 
 /* ================================================================== 2. mla_attn */
 
+template <int D_ITERS>
 __global__ void bw_mla_attn_kernel(const void* q, uint32_t qdt, int64_t qs0, int64_t qs1, int64_t qs2,
                                    const void* kv, uint32_t kvdt, int64_t kv_pages,
                                    int64_t kvs0, int64_t kvs2, int64_t kvs3,
@@ -141,11 +140,11 @@ __global__ void bw_mla_attn_kernel(const void* q, uint32_t qdt, int64_t qs0, int
     if (live < 0) live = 0;
     if (live > max_live) live = max_live;
 
-    float q_reg[kMlaMaxPerT];
-    float acc[kMlaMaxPerT];
-    const int n_it = static_cast<int>((d + kMlaThreads - 1) / kMlaThreads);
+    float q_reg[D_ITERS];
+    float acc[D_ITERS];
     const int64_t qbase = r * qs0 + head * qs1;
-    for (int i = 0; i < n_it; ++i) {
+#pragma unroll
+    for (int i = 0; i < D_ITERS; ++i) {
         const int64_t c = static_cast<int64_t>(i) * kMlaThreads + tid;
         q_reg[i] = (c < d) ? bw::ld_dt(qdt, q, qbase + c * qs2) : 0.0f;
         acc[i]   = 0.0f;
@@ -170,8 +169,9 @@ __global__ void bw_mla_attn_kernel(const void* q, uint32_t qdt, int64_t qs0, int
         }
 
         float dot = 0.0f;
-        float k_reg[kMlaMaxPerT];
-        for (int i = 0; i < n_it; ++i) {
+        float k_reg[D_ITERS];
+#pragma unroll
+        for (int i = 0; i < D_ITERS; ++i) {
             const int64_t c = static_cast<int64_t>(i) * kMlaThreads + tid;
             if (c < d) {
                 float kv_v;
@@ -189,20 +189,22 @@ __global__ void bw_mla_attn_kernel(const void* q, uint32_t qdt, int64_t qs0, int
         const float sc = bw::block_sum_f32<kMlaThreads>(dot) * scale;
         if (sc == -INFINITY) continue;
 
-        const float m_new = fmaxf(m_max, sc);
+        const float m_new = isnan(sc) ? sc : fmaxf(m_max, sc);
         const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
         const float p_val = (m_new == -INFINITY) ? 0.0f : expf(sc - m_new);
         l_sum = l_sum * alpha + p_val;
         m_max = m_new;
 
-        for (int i = 0; i < n_it; ++i) {
+#pragma unroll
+        for (int i = 0; i < D_ITERS; ++i) {
             acc[i] = fmaf(p_val, k_reg[i], acc[i] * alpha);
         }
     }
 
     const float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
     const int64_t obase = r * os0 + head * os1;
-    for (int i = 0; i < n_it; ++i) {
+#pragma unroll
+    for (int i = 0; i < D_ITERS; ++i) {
         const int64_t c = static_cast<int64_t>(i) * kMlaThreads + tid;
         if (c < d) {
             bw::st_dt(odt, out, obase + c * os2, acc[i] * inv);
@@ -212,6 +214,7 @@ __global__ void bw_mla_attn_kernel(const void* q, uint32_t qdt, int64_t qs0, int
 
 /* ================================================================== 3. mla_attn_sparse */
 
+template <int L_ITERS, int R_ITERS>
 __global__ void bw_mla_attn_sparse_kernel(const void* q, uint32_t qdt, int64_t q_rs, int64_t q_hs,
                                           const void* qr, int64_t qr_rs, int64_t qr_hs,
                                           const void* kv, uint32_t kvdt, int64_t kv_ps, int64_t kv_ts,
@@ -231,22 +234,24 @@ __global__ void bw_mla_attn_sparse_kernel(const void* q, uint32_t qdt, int64_t q
     if (live < 0) live = 0;
     if (live > max_sel) live = max_sel;
 
-    float q_reg[kMlaMaxPerT];
-    float acc[kMlaMaxPerT];
-    const int n_l = static_cast<int>((L + kMlaThreads - 1) / kMlaThreads);
+    float q_reg[L_ITERS];
+    float acc[L_ITERS];
     const int64_t qbase = r * q_rs + h * q_hs;
-    for (int i = 0; i < n_l; ++i) {
+#pragma unroll
+    for (int i = 0; i < L_ITERS; ++i) {
         const int64_t c = static_cast<int64_t>(i) * kMlaThreads + tid;
         q_reg[i] = (c < L) ? bw::ld_dt(qdt, q, qbase + c) : 0.0f;
         acc[i]   = 0.0f;
     }
 
-    float qr_reg[kMlaMaxRPer];
-    const int n_r = (R > 0) ? static_cast<int>((R + kMlaThreads - 1) / kMlaThreads) : 0;
+    float qr_reg[R_ITERS > 0 ? R_ITERS : 1];
     const int64_t rbase = r * qr_rs + h * qr_hs;
-    for (int i = 0; i < n_r; ++i) {
-        const int64_t c = static_cast<int64_t>(i) * kMlaThreads + tid;
-        qr_reg[i] = (c < R) ? bw::ld_dt(qdt, qr, rbase + c) : 0.0f;
+    if constexpr (R_ITERS > 0) {
+#pragma unroll
+        for (int i = 0; i < R_ITERS; ++i) {
+            const int64_t c = static_cast<int64_t>(i) * kMlaThreads + tid;
+            qr_reg[i] = (c < R) ? bw::ld_dt(qdt, qr, rbase + c) : 0.0f;
+        }
     }
 
     float m_max = -INFINITY;
@@ -260,8 +265,9 @@ __global__ void bw_mla_attn_sparse_kernel(const void* q, uint32_t qdt, int64_t q
         const int64_t kb = (sl / bs) * kv_ps + (sl % bs) * kv_ts;
 
         float dot = 0.0f;
-        float k_reg[kMlaMaxPerT];
-        for (int i = 0; i < n_l; ++i) {
+        float k_reg[L_ITERS];
+#pragma unroll
+        for (int i = 0; i < L_ITERS; ++i) {
             const int64_t c = static_cast<int64_t>(i) * kMlaThreads + tid;
             if (c < L) {
                 const float kv_v = bw::ld_dt(kvdt, kv, kb + c);
@@ -271,21 +277,25 @@ __global__ void bw_mla_attn_sparse_kernel(const void* q, uint32_t qdt, int64_t q
                 k_reg[i] = 0.0f;
             }
         }
-        for (int i = 0; i < n_r; ++i) {
-            const int64_t c = static_cast<int64_t>(i) * kMlaThreads + tid;
-            if (c < R) {
-                dot = fmaf(qr_reg[i], bw::ld_dt(kvdt, kv, kb + L + c), dot);
+        if constexpr (R_ITERS > 0) {
+#pragma unroll
+            for (int i = 0; i < R_ITERS; ++i) {
+                const int64_t c = static_cast<int64_t>(i) * kMlaThreads + tid;
+                if (c < R) {
+                    dot = fmaf(qr_reg[i], bw::ld_dt(kvdt, kv, kb + L + c), dot);
+                }
             }
         }
         const float sc = bw::block_sum_f32<kMlaThreads>(dot) * scale;
         if (sc == -INFINITY) continue;
 
-        const float m_new = fmaxf(m_max, sc);
+        const float m_new = isnan(sc) ? sc : fmaxf(m_max, sc);
         const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
         const float p_val = (m_new == -INFINITY) ? 0.0f : expf(sc - m_new);
         l_sum = l_sum * alpha + p_val;
         m_max = m_new;
-        for (int i = 0; i < n_l; ++i) {
+#pragma unroll
+        for (int i = 0; i < L_ITERS; ++i) {
             acc[i] = fmaf(p_val, k_reg[i], acc[i] * alpha);
         }
     }
@@ -296,18 +306,50 @@ __global__ void bw_mla_attn_sparse_kernel(const void* q, uint32_t qdt, int64_t q
             const float m_new = fmaxf(m_max, sk);
             const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
             l_sum = l_sum * alpha + expf(sk - m_new);
-            for (int i = 0; i < n_l; ++i) acc[i] *= alpha;
+#pragma unroll
+            for (int i = 0; i < L_ITERS; ++i) acc[i] *= alpha;
         }
     }
 
     const float inv = (any_valid && l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
     const int64_t obase = r * o_rs + h * o_hs;
-    for (int i = 0; i < n_l; ++i) {
+#pragma unroll
+    for (int i = 0; i < L_ITERS; ++i) {
         const int64_t c = static_cast<int64_t>(i) * kMlaThreads + tid;
         if (c < L) {
             bw::st_dt(qdt, out, obase + c, any_valid ? (acc[i] * inv) : 0.0f);
         }
     }
+}
+
+template <int L_ITERS>
+int launch_mla_sparse_l(unsigned grid, cudaStream_t cs,
+                        const void* q, uint32_t qdt, int64_t q_rs, int64_t q_hs,
+                        const void* qr, int64_t qr_rs, int64_t qr_hs,
+                        const void* kv, uint32_t kvdt, int64_t kv_ps, int64_t kv_ts,
+                        const int32_t* slots, int64_t sl_rs, int64_t sl_cs,
+                        const int32_t* len, int64_t ln_ds,
+                        const void* sinks, uint32_t sk_dt, int64_t sk_ds,
+                        void* out, int64_t o_rs, int64_t o_hs,
+                        int64_t M, int64_t heads, int64_t L, int64_t R,
+                        int64_t bs, int64_t max_slots, int64_t max_sel, float scale) {
+    if (R <= 0) {
+        bw_mla_attn_sparse_kernel<L_ITERS, 0><<<grid, kMlaThreads, 0, cs>>>(
+            q, qdt, q_rs, q_hs, qr, qr_rs, qr_hs, kv, kvdt, kv_ps, kv_ts,
+            slots, sl_rs, sl_cs, len, ln_ds, sinks, sk_dt, sk_ds, out, o_rs, o_hs,
+            M, heads, L, R, bs, max_slots, max_sel, scale);
+    } else if (R <= 256) {
+        bw_mla_attn_sparse_kernel<L_ITERS, 1><<<grid, kMlaThreads, 0, cs>>>(
+            q, qdt, q_rs, q_hs, qr, qr_rs, qr_hs, kv, kvdt, kv_ps, kv_ts,
+            slots, sl_rs, sl_cs, len, ln_ds, sinks, sk_dt, sk_ds, out, o_rs, o_hs,
+            M, heads, L, R, bs, max_slots, max_sel, scale);
+    } else {
+        bw_mla_attn_sparse_kernel<L_ITERS, 2><<<grid, kMlaThreads, 0, cs>>>(
+            q, qdt, q_rs, q_hs, qr, qr_rs, qr_hs, kv, kvdt, kv_ps, kv_ts,
+            slots, sl_rs, sl_cs, len, ln_ds, sinks, sk_dt, sk_ds, out, o_rs, o_hs,
+            M, heads, L, R, bs, max_slots, max_sel, scale);
+    }
+    return bw::check_cuda(cudaGetLastError());
 }
 
 /* ================================================================== 4. qsa_block_key */
@@ -332,7 +374,7 @@ __global__ void bw_qsa_block_key_kernel(const void* k, bw::TensorView kv,
     const int tid = threadIdx.x;
 
     const int64_t orow = page ? bw::ld_int(pgv.dtype, page, bw::offlin(pgv, b)) : b;
-    if (orow < 0) return;
+    if (orow < 0 || orow >= ov.shape[0]) return;
 
     __shared__ float  s_y[kQsaMaxN];
     __shared__ double s_ss[4];
@@ -459,7 +501,9 @@ __device__ __forceinline__ int bw_block_sum_i32(int val) {
         if (lane == 0) s_w[0] = v;
     }
     __syncthreads();
-    return s_w[0];
+    const int res = s_w[0];
+    __syncthreads();
+    return res;
 }
 
 /* 1 block of 256 threads per row m: exact 32-bit radix binary search for topk-th largest live score,
@@ -536,7 +580,7 @@ __global__ void bw_qsa_select_kernel(const void* sc, bw::TensorView scv,
             }
         } else {
             const float thr = bw_ord_to_f32(thr_ord);
-            for (int64_t b = 0; b < n; ++b) {
+            for (int64_t b = 0; b < n && out < topk; ++b) {
                 float v = 0.0f;
                 if (is_live_val(b, v) && v > thr) {
                     const int64_t pg = bw::ld_int(btv.dtype, bt, s * btv.stride[0] + b * btv.stride[1]);
@@ -622,8 +666,11 @@ __global__ void bw_qsa_work_kernel(const void* k, bw::TensorView kv,
         for (int64_t s = tid; s < n_seq; s += blockDim.x) {
             const int64_t t0 = bw::ld_int(cuv.dtype, cu, bw::offlin(cuv, s));
             const int64_t t1 = bw::ld_int(cuv.dtype, cu, bw::offlin(cuv, s + 1));
-            const int64_t c  = (t1 > t0 && t1 <= T)
-                ? ((bw::ld_int(pov.dtype, po, bw::offlin(pov, t1 - 1)) + 1) / ratio) : 0;
+            int64_t c = 0;
+            if (t1 > t0 && t0 >= 0 && t1 <= T) {
+                const int64_t lp = bw::ld_int(pov.dtype, po, bw::offlin(pov, t1 - 1));
+                c = (lp >= 0) ? ((lp + 1) / ratio) : 0;
+            }
             bw::st_int(ncv.dtype, nc, bw::offlin(ncv, s), c);
         }
     }
@@ -637,6 +684,7 @@ __global__ void bw_qsa_work_kernel(const void* k, bw::TensorView kv,
         if (t1 <= t0 || t0 < 0 || t1 > T) continue;
         const int64_t p0  = bw::ld_int(pov.dtype, po, bw::offlin(pov, t0));
         const int64_t p1  = bw::ld_int(pov.dtype, po, bw::offlin(pov, t1 - 1));
+        if (p0 < 0 || p1 < 0) continue;
         const int64_t b0  = p0 / ratio;
         const int64_t b1  = (p1 + 1) / ratio - 1;
         const int64_t cnt = (b1 >= b0) ? (b1 - b0 + 1) : 0;
@@ -666,18 +714,21 @@ __global__ void bw_qsa_work_kernel(const void* k, bw::TensorView kv,
     const int64_t si = bw::ld_int(sxv.dtype, sx, bw_col0(sxv, found_s));
     const int64_t f  = found_b * ratio;
     if (tid == 0) {
-        const int64_t pval = (si < 0 || si >= slots) ? -1
+        const int64_t pval = (si < 0 || si >= slots || found_b < 0 || found_b >= btv.shape[1]) ? -1
             : bw::ld_int(btv.dtype, bt, found_s * btv.stride[0] + found_b * btv.stride[1]);
         bw::st_int(pgv.dtype, pg, bw::offlin(pgv, w), pval);
         if (!rp) {
             bw::st_int(bpv.dtype, bp, bpos_off(0), f);
         } else {
             const int64_t rs = rpv.stride[0], rc = rpv.stride[1];
-            const int64_t rp0 = bw::ld_int(rpv.dtype, rp, found_t0 * rc);
+            const int64_t rp0 = (found_t0 >= 0 && found_t0 < T)
+                ? bw::ld_int(rpv.dtype, rp, found_t0 * rc) : 0;
             for (int c = 0; c < 3; ++c) {
-                const int64_t v = (f >= found_p0)
-                    ? bw::ld_int(rpv.dtype, rp, c * rs + (found_t0 + f - found_p0) * rc)
-                    : (f + (rp0 - found_p0));
+                int64_t v = f + (rp0 - found_p0);
+                if (f >= found_p0) {
+                    const int64_t ridx = found_t0 + (f - found_p0);
+                    v = (ridx >= 0 && ridx < T) ? bw::ld_int(rpv.dtype, rp, c * rs + ridx * rc) : 0;
+                }
                 bw::st_int(bpv.dtype, bp, bpos_off(c), v);
             }
         }
@@ -695,7 +746,7 @@ __global__ void bw_qsa_work_kernel(const void* k, bw::TensorView kv,
             if (row >= 0 && row < T) {
                 val = bw::ld_dt(kv.dtype, k, row * kv.stride[0] + d * kv.stride[1]);
             }
-        } else {
+        } else if (q >= 0) {
             val = bw::ld_dt(tlv.dtype, tl,
                             si * tlv.stride[0] + (q % ring) * tlv.stride[2] + d * tlv.stride[3]);
         }
@@ -791,13 +842,40 @@ extern "C" int bw_rad_mla_attn(const RadArgs* a, RadStream s) {
     const int64_t M = q->shape[0];
     bw::drain_stale_error("bw_mla_attn");
     const unsigned grid = static_cast<unsigned>(M * h);
-    bw_mla_attn_kernel<<<grid, kMlaThreads, 0, bw::to_cuda_stream(s)>>>(
-        q->data, q->dtype, q->stride[0], q->stride[1], q->stride[2],
-        kv->data, kv->dtype, kv->shape[0], kv->stride[0], kv->stride[2], kv->stride[3],
-        static_cast<const int32_t*>(bt->data), bt->shape[1], bt->stride[0], bt->stride[1],
-        static_cast<const int32_t*>(len->data), len->stride[0],
-        out->data, out->dtype, out->stride[0], out->stride[1], out->stride[2],
-        M, h, d, bs, scale);
+    cudaStream_t cs = bw::to_cuda_stream(s);
+    if (d <= 256) {
+        bw_mla_attn_kernel<1><<<grid, kMlaThreads, 0, cs>>>(
+            q->data, q->dtype, q->stride[0], q->stride[1], q->stride[2],
+            kv->data, kv->dtype, kv->shape[0], kv->stride[0], kv->stride[2], kv->stride[3],
+            static_cast<const int32_t*>(bt->data), bt->shape[1], bt->stride[0], bt->stride[1],
+            static_cast<const int32_t*>(len->data), len->stride[0],
+            out->data, out->dtype, out->stride[0], out->stride[1], out->stride[2],
+            M, h, d, bs, scale);
+    } else if (d <= 512) {
+        bw_mla_attn_kernel<2><<<grid, kMlaThreads, 0, cs>>>(
+            q->data, q->dtype, q->stride[0], q->stride[1], q->stride[2],
+            kv->data, kv->dtype, kv->shape[0], kv->stride[0], kv->stride[2], kv->stride[3],
+            static_cast<const int32_t*>(bt->data), bt->shape[1], bt->stride[0], bt->stride[1],
+            static_cast<const int32_t*>(len->data), len->stride[0],
+            out->data, out->dtype, out->stride[0], out->stride[1], out->stride[2],
+            M, h, d, bs, scale);
+    } else if (d <= 1024) {
+        bw_mla_attn_kernel<4><<<grid, kMlaThreads, 0, cs>>>(
+            q->data, q->dtype, q->stride[0], q->stride[1], q->stride[2],
+            kv->data, kv->dtype, kv->shape[0], kv->stride[0], kv->stride[2], kv->stride[3],
+            static_cast<const int32_t*>(bt->data), bt->shape[1], bt->stride[0], bt->stride[1],
+            static_cast<const int32_t*>(len->data), len->stride[0],
+            out->data, out->dtype, out->stride[0], out->stride[1], out->stride[2],
+            M, h, d, bs, scale);
+    } else {
+        bw_mla_attn_kernel<8><<<grid, kMlaThreads, 0, cs>>>(
+            q->data, q->dtype, q->stride[0], q->stride[1], q->stride[2],
+            kv->data, kv->dtype, kv->shape[0], kv->stride[0], kv->stride[2], kv->stride[3],
+            static_cast<const int32_t*>(bt->data), bt->shape[1], bt->stride[0], bt->stride[1],
+            static_cast<const int32_t*>(len->data), len->stride[0],
+            out->data, out->dtype, out->stride[0], out->stride[1], out->stride[2],
+            M, h, d, bs, scale);
+    }
     return bw::check_cuda(cudaGetLastError());
 }
 
@@ -858,17 +936,36 @@ extern "C" int bw_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
 
     bw::drain_stale_error("bw_mla_attn_sparse");
     const unsigned grid = static_cast<unsigned>(M * heads);
-    bw_mla_attn_sparse_kernel<<<grid, kMlaThreads, 0, bw::to_cuda_stream(s)>>>(
-        q->data, q->dtype, q_rs, q_hs,
-        (R > 0 && qr) ? qr->data : nullptr, qr_rs, qr_hs,
-        kv->data, kv->dtype, kv->stride[0], kv->stride[2],
-        static_cast<const int32_t*>(slots->data), slots->stride[0], slots->stride[1],
-        static_cast<const int32_t*>(len->data), len->stride[0],
-        sinks ? sinks->data : nullptr, sinks ? sinks->dtype : static_cast<uint32_t>(RAD_F32),
-        sinks ? bw::laststride(bw::make_view(sinks)) : 0,
-        out->data, o_rs, o_hs,
-        M, heads, L, R, bs, kv->shape[0] * bs, slots->shape[1], scale);
-    return bw::check_cuda(cudaGetLastError());
+    cudaStream_t cs = bw::to_cuda_stream(s);
+    const void* qr_ptr = (R > 0 && qr) ? qr->data : nullptr;
+    const void* sk_ptr = sinks ? sinks->data : nullptr;
+    const uint32_t sk_dt = sinks ? sinks->dtype : static_cast<uint32_t>(RAD_F32);
+    const int64_t sk_ds = sinks ? bw::laststride(bw::make_view(sinks)) : 0;
+    if (L <= 256) {
+        return launch_mla_sparse_l<1>(grid, cs, q->data, q->dtype, q_rs, q_hs, qr_ptr, qr_rs, qr_hs,
+            kv->data, kv->dtype, kv->stride[0], kv->stride[2],
+            static_cast<const int32_t*>(slots->data), slots->stride[0], slots->stride[1],
+            static_cast<const int32_t*>(len->data), len->stride[0], sk_ptr, sk_dt, sk_ds,
+            out->data, o_rs, o_hs, M, heads, L, R, bs, kv->shape[0] * bs, slots->shape[1], scale);
+    } else if (L <= 512) {
+        return launch_mla_sparse_l<2>(grid, cs, q->data, q->dtype, q_rs, q_hs, qr_ptr, qr_rs, qr_hs,
+            kv->data, kv->dtype, kv->stride[0], kv->stride[2],
+            static_cast<const int32_t*>(slots->data), slots->stride[0], slots->stride[1],
+            static_cast<const int32_t*>(len->data), len->stride[0], sk_ptr, sk_dt, sk_ds,
+            out->data, o_rs, o_hs, M, heads, L, R, bs, kv->shape[0] * bs, slots->shape[1], scale);
+    } else if (L <= 1024) {
+        return launch_mla_sparse_l<4>(grid, cs, q->data, q->dtype, q_rs, q_hs, qr_ptr, qr_rs, qr_hs,
+            kv->data, kv->dtype, kv->stride[0], kv->stride[2],
+            static_cast<const int32_t*>(slots->data), slots->stride[0], slots->stride[1],
+            static_cast<const int32_t*>(len->data), len->stride[0], sk_ptr, sk_dt, sk_ds,
+            out->data, o_rs, o_hs, M, heads, L, R, bs, kv->shape[0] * bs, slots->shape[1], scale);
+    } else {
+        return launch_mla_sparse_l<8>(grid, cs, q->data, q->dtype, q_rs, q_hs, qr_ptr, qr_rs, qr_hs,
+            kv->data, kv->dtype, kv->stride[0], kv->stride[2],
+            static_cast<const int32_t*>(slots->data), slots->stride[0], slots->stride[1],
+            static_cast<const int32_t*>(len->data), len->stride[0], sk_ptr, sk_dt, sk_ds,
+            out->data, o_rs, o_hs, M, heads, L, R, bs, kv->shape[0] * bs, slots->shape[1], scale);
+    }
 }
 
 extern "C" int bw_rad_qsa_block_key(const RadArgs* a, RadStream s) {
@@ -910,7 +1007,7 @@ extern "C" int bw_rad_qsa_block_key(const RadArgs* a, RadStream s) {
     int64_t sec[8] = {};
     const int n_sec = bw_parse_sections(a, sec, 8);
     if (n_sec < 0 || n_sec > 3) return RAD_E_SHAPE;
-    const bool mc = (mode != 0) && (n_sec > 0) && pos2 && (pos->shape[1] >= 3);
+    const bool mc = ((mode == 1 && n_sec > 0) || (mode == 2 && n_sec >= 3)) && pos2 && (pos->shape[1] >= 3);
 
     const RadYarn yarn = rad_yarn_args(a);
     if (!rad_yarn_valid(yarn) || (yarn.factor != 0.0f && (rot <= 0 || rscale != 1.0f)))
@@ -920,34 +1017,27 @@ extern "C" int bw_rad_qsa_block_key(const RadArgs* a, RadStream s) {
     rf.mag = yarn.magnitude;
     const int64_t half = rot / 2;
     if (half > 0) {
+        /* Exact single-precision reciprocal matching ref_attn.cpp:1145 & bw_rope_kv.cu:799,822. */
         for (int64_t i = 0; i < half; ++i) {
-            const float ratio_f = static_cast<float>(2 * i) / static_cast<float>(rot);
-            const float base_inv = static_cast<float>(1.0 / std::pow(static_cast<double>(theta), static_cast<double>(ratio_f)));
+            const float ratio_f  = static_cast<float>(2 * i) / static_cast<float>(rot);
+            const float base_inv = 1.0f / static_cast<float>(std::pow(static_cast<double>(theta), static_cast<double>(ratio_f)));
             rf.inv[i]  = yarn.frequency(base_inv, static_cast<int>(i));
             rf.comp[i] = 0;
         }
         if (mc) {
-            int64_t sum = 0;
-            for (int c = 0; c < n_sec; ++c) sum += sec[c];
-            if (sum != half) return RAD_E_SHAPE;
             if (mode == 1) {
-                /* mrope: contiguous bands */
+                int64_t sum = 0;
+                for (int c = 0; c < n_sec; ++c) sum += sec[c];
+                if (sum != half) return RAD_E_SHAPE;
                 int64_t off = 0;
                 for (int c = 0; c < n_sec; ++c) {
                     for (int64_t j = 0; j < sec[c]; ++j) rf.comp[off++] = static_cast<uint8_t>(c);
                 }
-            } else {
-                /* imrope: interleaved 0,1,2,0,1,2... for secondary sections then remaining 0 */
-                int64_t lim1 = (n_sec > 1) ? sec[1] : 0;
-                int64_t lim2 = (n_sec > 2) ? sec[2] : 0;
-                for (int64_t i = 0; i < half; ++i) rf.comp[i] = 0;
-                for (int64_t j = 0; j < lim1; ++j) {
-                    const int64_t idx = 3 * j + 1;
-                    if (idx < half) rf.comp[idx] = 1;
-                }
-                for (int64_t j = 0; j < lim2; ++j) {
-                    const int64_t idx = 3 * j + 2;
-                    if (idx < half) rf.comp[idx] = 2;
+            } else if (mode == 2 && n_sec >= 3) {
+                /* Exact match with ref_attn.cpp:1152-1155. */
+                for (int64_t i = 0; i < half; ++i) {
+                    if ((i % 3) == 1 && i < 3 * sec[1])      rf.comp[i] = 1;
+                    else if ((i % 3) == 2 && i < 3 * sec[2]) rf.comp[i] = 2;
                 }
             }
         }

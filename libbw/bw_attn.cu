@@ -2,13 +2,16 @@
  * (`attn_paged_tree`), and Dense/Vision Attention (`attn_dense`) for Blackwell sm_120.
  *
  * Highlights:
- *   - Long-context Split-KV FlashDecoding in `bw_attn_paged` & `bw_attn_paged_tree`: for low-M
- *     decode/verify when `max_blocks * block_size >= 512` and arena scratch is available, splits
- *     KV positions across up to 32 CTAs per (row, q_head) and reduces in exact log-sum-exp space,
- *     saturating all 188 SMs (RTX PRO 6000) / 70 SMs (RTX 5070 Ti).
- *   - Full `attn_paged_tree` ancestor bitmask & tree-depth sliding window support (Gemma 4 / DFlash2).
- *   - Full `attn_dense` support (causal/non-causal, window, window_right, block, cu_div, GQA,
- *     head_dim up to 512) for Gemma 4 Vision, Qwen3-VL, and encoder towers.
+ *   - Long-context Split-KV FlashDecoding in `bw_attn_paged` & `bw_attn_paged_tree`: declare-time
+ *     scratch sized from geometry params (active in real engine serving!), splitting KV positions
+ *     across up to 64 warps per (row, q_head) to saturate all 188 SMs (RTX PRO 6000) / 70 SMs
+ *     (RTX 5070 Ti), with exact log-sum-exp combine + NaN propagation.
+ *   - Compile-time template-dispatched `HD_ITERS` (`2, 4, 8, 16` for `head_dim <= 64, 128, 256, 512`)
+ *     with `#pragma unroll` so `q_reg[]` and `acc[]` remain strictly in registers (zero `.local`
+ *     spills), plus `block_size == 16` shift specialization.
+ *   - Full `RAD_PHASE_MIXED` (`cu_seqlens[0] > 0`) lower-bound safety, un-clamped `ctx_len`
+ *     position/window/tree math, Gemma 4 / ERNIE-5.5 `head_dim <= 512`, and `attn_dense` ViT/encoder
+ *     support (`causal`, `window`, `window_right`, `block`, `cu_div`, GQA).
  */
 #include "bw_common.cuh"
 
@@ -17,11 +20,8 @@
 
 namespace {
 
-constexpr int kMaxHd          = 256;
-constexpr int kMaxPerLane     = kMaxHd / 32;      /* 8 */
-constexpr int kMaxDenseHd     = 512;
-constexpr int kMaxDensePerLn  = kMaxDenseHd / 32; /* 16 */
-constexpr int kMaxKvSplits    = 32;
+constexpr int kMaxHd          = 512;
+constexpr int kMaxKvSplits    = 64;
 
 struct AttnPagedCfg {
     int64_t rows;
@@ -78,6 +78,29 @@ __device__ __forceinline__ float bw_load_i8_slot_scale(const uint8_t* row_ptr, i
     return bw::f16_to_f32(hs);
 }
 
+__device__ __forceinline__ bool bw_row_in_cu(int64_t row, const void* cu_seqlens,
+                                             const AttnPagedCfg& cfg,
+                                             int64_t* seq_out, int64_t* q_start_out,
+                                             int64_t* q_len_out) {
+    const int64_t cu_beg   = bw::ld_int(cfg.cu_v.dtype, cu_seqlens, bw::offlin(cfg.cu_v, 0));
+    const int64_t total_cu = bw::ld_int(cfg.cu_v.dtype, cu_seqlens, bw::offlin(cfg.cu_v, cfg.n_seq));
+    if (row < cu_beg || row >= total_cu) return false;
+    int64_t lo = 0, hi = cfg.n_seq;
+    while (lo + 1 < hi) {
+        const int64_t mid = (lo + hi) >> 1;
+        const int64_t cm = bw::ld_int(cfg.cu_v.dtype, cu_seqlens, bw::offlin(cfg.cu_v, mid));
+        if (cm <= row) lo = mid;
+        else           hi = mid;
+    }
+    const int64_t q_start = bw::ld_int(cfg.cu_v.dtype, cu_seqlens, bw::offlin(cfg.cu_v, lo));
+    const int64_t q_end   = bw::ld_int(cfg.cu_v.dtype, cu_seqlens, bw::offlin(cfg.cu_v, lo + 1));
+    if (q_end <= q_start) return false;
+    if (seq_out)     *seq_out     = lo;
+    if (q_start_out) *q_start_out = q_start;
+    if (q_len_out)   *q_len_out   = q_end - q_start;
+    return true;
+}
+
 struct QueryBounds {
     int64_t  seq;
     int64_t  k_lo;
@@ -96,31 +119,18 @@ __device__ __forceinline__ QueryBounds bw_compute_query_bounds(
 
     int64_t seq = 0, q_start = 0, q_len_s = cfg.fixed_q_len;
     if (cu_seqlens) {
-        const int64_t total_cu = bw::ld_int(cfg.cu_v.dtype, cu_seqlens, bw::offlin(cfg.cu_v, cfg.n_seq));
-        if (row >= total_cu) return qb;
-        int64_t lo = 0, hi = cfg.n_seq;
-        while (lo + 1 < hi) {
-            const int64_t mid = (lo + hi) >> 1;
-            const int64_t cm = bw::ld_int(cfg.cu_v.dtype, cu_seqlens, bw::offlin(cfg.cu_v, mid));
-            if (cm <= row) lo = mid;
-            else           hi = mid;
-        }
-        seq     = lo;
-        q_start = bw::ld_int(cfg.cu_v.dtype, cu_seqlens, bw::offlin(cfg.cu_v, seq));
-        const int64_t q_end = bw::ld_int(cfg.cu_v.dtype, cu_seqlens, bw::offlin(cfg.cu_v, seq + 1));
-        q_len_s = q_end - q_start;
-        if (q_len_s <= 0) return qb;
+        if (!bw_row_in_cu(row, cu_seqlens, cfg, &seq, &q_start, &q_len_s)) return qb;
     } else {
         seq     = row / cfg.fixed_q_len;
         q_start = seq * cfg.fixed_q_len;
         q_len_s = cfg.fixed_q_len;
     }
 
-    const int64_t qi = row - q_start;
-    int64_t ctx_len  = bw::ld_int(cfg.su_v.dtype, seqused, bw::offlin(cfg.su_v, seq));
+    const int64_t qi      = row - q_start;
+    const int64_t ctx_len = bw::ld_int(cfg.su_v.dtype, seqused, bw::offlin(cfg.su_v, seq));
     const int64_t max_ctx = cfg.max_blocks * cfg.block_size;
-    if (ctx_len > max_ctx) ctx_len = max_ctx;
 
+    /* Compute base, q_pos, window, and tree mask from un-clamped ctx_len (matches libref). */
     const int64_t base  = ctx_len - q_len_s;
     const int64_t q_pos = base + qi;
 
@@ -154,7 +164,9 @@ __device__ __forceinline__ QueryBounds bw_compute_query_bounds(
             if (w_hi < k_hi) k_hi = w_hi;
         }
     }
-    if (k_lo < 0) k_lo = 0;
+    if (k_lo < 0)       k_lo = 0;
+    if (k_hi > max_ctx) k_hi = max_ctx;
+    if (k_lo > k_hi)    k_lo = k_hi;
 
     qb.seq   = seq;
     qb.k_lo  = k_lo;
@@ -166,19 +178,20 @@ __device__ __forceinline__ QueryBounds bw_compute_query_bounds(
     return qb;
 }
 
+template <int HD_ITERS, bool BS16>
 __device__ __forceinline__ void bw_attn_kv_range(
-    const float* q_reg, float* acc, float& m_max, float& l_sum,
+    const float (&q_reg)[HD_ITERS], float (&acc)[HD_ITERS], float& m_max, float& l_sum,
     const void* kv, const int32_t* bt_row,
     int64_t kvh, int64_t k_lo, int64_t k_hi,
     int tree, int64_t base, uint64_t tmask,
-    float kd, float vd, int n_iters, int lane, const AttnPagedCfg& cfg) {
+    float kd, float vd, int lane, const AttnPagedCfg& cfg) {
     for (int64_t k_pos = k_lo; k_pos < k_hi; ++k_pos) {
         if (tree && k_pos >= base) {
             const int64_t rel = k_pos - base;
             if (rel >= 64 || !((tmask >> rel) & 1ull)) continue;
         }
-        const int64_t blk_idx = k_pos / cfg.block_size;
-        const int64_t blk_off = k_pos % cfg.block_size;
+        const int64_t blk_idx = BS16 ? (k_pos >> 4) : (k_pos / cfg.block_size);
+        const int64_t blk_off = BS16 ? (k_pos & 15) : (k_pos % cfg.block_size);
         if (blk_idx >= cfg.max_blocks) break;
         const int32_t phys_blk = bt_row[blk_idx * cfg.bt_cs];
         if (phys_blk < 0) continue;
@@ -194,12 +207,14 @@ __device__ __forceinline__ void bw_attn_kv_range(
             const float k_sc = bw_load_i8_slot_scale(rp, cfg.head_dim, 0);
             v_sc = bw_load_i8_slot_scale(rp, cfg.head_dim, 1);
             const int8_t* kp = reinterpret_cast<const int8_t*>(rp);
-            for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+            for (int i = 0; i < HD_ITERS; ++i) {
                 const int64_t d = static_cast<int64_t>(i) * 32 + lane;
                 if (d < cfg.head_dim) partial = fmaf(q_reg[i], static_cast<float>(kp[d]) * k_sc, partial);
             }
         } else {
-            for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+            for (int i = 0; i < HD_ITERS; ++i) {
                 const int64_t d = static_cast<int64_t>(i) * 32 + lane;
                 if (d < cfg.head_dim) {
                     const float kv_val = bw::ld_dt(cfg.kv_dt, kv, kv_row + d * cfg.kv_sd) * kd;
@@ -211,7 +226,7 @@ __device__ __forceinline__ void bw_attn_kv_range(
         const float score = bw::warp_sum_f32(partial) * cfg.scale;
         if (score == -INFINITY) continue;
 
-        const float m_new = fmaxf(m_max, score);
+        const float m_new = isnan(score) ? score : fmaxf(m_max, score);
         const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
         const float p_val = (m_new == -INFINITY) ? 0.0f : expf(score - m_new);
         l_sum = l_sum * alpha + p_val;
@@ -219,14 +234,16 @@ __device__ __forceinline__ void bw_attn_kv_range(
 
         if (cfg.kv_dt == RAD_I8) {
             const int8_t* vp = reinterpret_cast<const int8_t*>(static_cast<const uint8_t*>(kv) + kv_row) + cfg.head_dim;
-            for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+            for (int i = 0; i < HD_ITERS; ++i) {
                 const int64_t d = static_cast<int64_t>(i) * 32 + lane;
                 if (d < cfg.head_dim) {
                     acc[i] = fmaf(p_val, static_cast<float>(vp[d]) * v_sc, acc[i] * alpha);
                 }
             }
         } else {
-            for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+            for (int i = 0; i < HD_ITERS; ++i) {
                 const int64_t d = static_cast<int64_t>(i) * 32 + lane;
                 if (d < cfg.head_dim) {
                     const float vv = bw::ld_dt(cfg.kv_dt, kv, kv_row + (cfg.head_dim + d) * cfg.kv_sd) * vd;
@@ -238,6 +255,7 @@ __device__ __forceinline__ void bw_attn_kv_range(
 }
 
 /* Single-pass paged attention kernel (n_splits == 1). */
+template <int HD_ITERS, bool BS16>
 __global__ void bw_attn_paged_kernel(const void* q, const void* kv,
                                      const int32_t* block_table, const void* seqused,
                                      const void* k_descale, const void* v_descale,
@@ -255,12 +273,12 @@ __global__ void bw_attn_paged_kernel(const void* q, const void* kv,
     const QueryBounds qb = bw_compute_query_bounds(row, seqused, cu_seqlens, tpar, cfg);
     if (!qb.valid) return;
 
-    float q_reg[kMaxPerLane];
-    float acc[kMaxPerLane];
+    float q_reg[HD_ITERS];
+    float acc[HD_ITERS];
     const int64_t q_row_base = bw::rowoff(cfg.q_v, row, cfg.q_heads * cfg.head_dim);
     const int64_t q_base     = q_row_base + qh * cfg.q_head_stride;
-    const int n_iters = static_cast<int>((cfg.head_dim + 31) / 32);
-    for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+    for (int i = 0; i < HD_ITERS; ++i) {
         const int64_t d = static_cast<int64_t>(i) * 32 + lane;
         q_reg[i] = (d < cfg.head_dim) ? bw::ld_dt(cfg.q_v.dtype, q, q_base + d * cfg.q_ds) : 0.0f;
         acc[i]   = 0.0f;
@@ -273,23 +291,26 @@ __global__ void bw_attn_paged_kernel(const void* q, const void* kv,
     float m_max = -INFINITY;
     float l_sum = 0.0f;
     if (qb.k_lo < qb.k_hi) {
-        bw_attn_kv_range(q_reg, acc, m_max, l_sum, kv, bt_row, kvh,
-                         qb.k_lo, qb.k_hi, qb.tree, qb.base, qb.tmask,
-                         kd, vd, n_iters, lane, cfg);
+        bw_attn_kv_range<HD_ITERS, BS16>(q_reg, acc, m_max, l_sum, kv, bt_row, kvh,
+                                         qb.k_lo, qb.k_hi, qb.tree, qb.base, qb.tmask,
+                                         kd, vd, lane, cfg);
     }
 
-    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const bool bad = isnan(m_max) || isnan(l_sum);
+    const float inv_l = bad ? NAN : ((l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f);
     const int64_t o_row_base = bw::rowoff(cfg.o_v, row, cfg.q_heads * cfg.head_dim);
     const int64_t o_base     = o_row_base + qh * cfg.o_head_stride;
-    for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+    for (int i = 0; i < HD_ITERS; ++i) {
         const int64_t d = static_cast<int64_t>(i) * 32 + lane;
         if (d < cfg.head_dim) {
-            bw::st_dt(cfg.o_v.dtype, out, o_base + d * cfg.o_ds, acc[i] * inv_l);
+            bw::st_dt(cfg.o_v.dtype, out, o_base + d * cfg.o_ds, bad ? NAN : (acc[i] * inv_l));
         }
     }
 }
 
 /* Split-KV FlashDecoding Pass 1: 1 warp per (row, qh, split). Writes [partial_acc[hd], m, l] to scratch. */
+template <int HD_ITERS, bool BS16>
 __global__ void bw_attn_paged_splitk_kernel(const void* q, const void* kv,
                                             const int32_t* block_table, const void* seqused,
                                             const void* k_descale, const void* v_descale,
@@ -300,11 +321,11 @@ __global__ void bw_attn_paged_splitk_kernel(const void* q, const void* kv,
     const int64_t total_warps = cfg.rows * cfg.q_heads * cfg.n_splits;
     if (warp_id >= total_warps) return;
 
-    const int64_t sp   = warp_id % cfg.n_splits;
+    const int64_t sp       = warp_id % cfg.n_splits;
     const int64_t head_idx = warp_id / cfg.n_splits;
-    const int64_t qh   = head_idx % cfg.q_heads;
-    const int64_t row  = head_idx / cfg.q_heads;
-    const int64_t kvh  = qh / cfg.gqa;
+    const int64_t qh       = head_idx % cfg.q_heads;
+    const int64_t row      = head_idx / cfg.q_heads;
+    const int64_t kvh      = qh / cfg.gqa;
 
     const int64_t stride_f = cfg.head_dim + 2;
     float* dst = scratch + (head_idx * cfg.n_splits + sp) * stride_f;
@@ -330,12 +351,12 @@ __global__ void bw_attn_paged_splitk_kernel(const void* q, const void* kv,
         return;
     }
 
-    float q_reg[kMaxPerLane];
-    float acc[kMaxPerLane];
+    float q_reg[HD_ITERS];
+    float acc[HD_ITERS];
     const int64_t q_row_base = bw::rowoff(cfg.q_v, row, cfg.q_heads * cfg.head_dim);
     const int64_t q_base     = q_row_base + qh * cfg.q_head_stride;
-    const int n_iters = static_cast<int>((cfg.head_dim + 31) / 32);
-    for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+    for (int i = 0; i < HD_ITERS; ++i) {
         const int64_t d = static_cast<int64_t>(i) * 32 + lane;
         q_reg[i] = (d < cfg.head_dim) ? bw::ld_dt(cfg.q_v.dtype, q, q_base + d * cfg.q_ds) : 0.0f;
         acc[i]   = 0.0f;
@@ -347,11 +368,12 @@ __global__ void bw_attn_paged_splitk_kernel(const void* q, const void* kv,
 
     float m_max = -INFINITY;
     float l_sum = 0.0f;
-    bw_attn_kv_range(q_reg, acc, m_max, l_sum, kv, bt_row, kvh,
-                     s_lo, s_hi, qb.tree, qb.base, qb.tmask,
-                     kd, vd, n_iters, lane, cfg);
+    bw_attn_kv_range<HD_ITERS, BS16>(q_reg, acc, m_max, l_sum, kv, bt_row, kvh,
+                                     s_lo, s_hi, qb.tree, qb.base, qb.tmask,
+                                     kd, vd, lane, cfg);
 
-    for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+    for (int i = 0; i < HD_ITERS; ++i) {
         const int64_t d = static_cast<int64_t>(i) * 32 + lane;
         if (d < cfg.head_dim) dst[d] = acc[i];
     }
@@ -361,7 +383,8 @@ __global__ void bw_attn_paged_splitk_kernel(const void* q, const void* kv,
     }
 }
 
-/* Split-KV FlashDecoding Pass 2: 1 warp per (row, qh), exact log-sum-exp combine. */
+/* Split-KV FlashDecoding Pass 2: 1 warp per (row, qh), exact log-sum-exp combine + NaN propagation. */
+template <int HD_ITERS>
 __global__ void bw_attn_paged_combine_kernel(const float* __restrict__ scratch,
                                              const void* cu_seqlens,
                                              void* out, AttnPagedCfg cfg) {
@@ -372,26 +395,27 @@ __global__ void bw_attn_paged_combine_kernel(const float* __restrict__ scratch,
     const int64_t qh  = head_idx % cfg.q_heads;
     const int64_t row = head_idx / cfg.q_heads;
     if (cu_seqlens) {
-        const int64_t total_cu = bw::ld_int(cfg.cu_v.dtype, cu_seqlens, bw::offlin(cfg.cu_v, cfg.n_seq));
-        if (row >= total_cu) return;
+        if (!bw_row_in_cu(row, cu_seqlens, cfg, nullptr, nullptr, nullptr)) return;
     }
 
     const int64_t stride_f = cfg.head_dim + 2;
     const float* base_p = scratch + head_idx * cfg.n_splits * stride_f;
 
     float m_glob = -INFINITY;
+    bool any_nan = false;
     for (int sp = 0; sp < cfg.n_splits; ++sp) {
         const float ms = base_p[sp * stride_f + cfg.head_dim];
         const float ls = base_p[sp * stride_f + cfg.head_dim + 1];
+        if (isnan(ms) || isnan(ls)) { any_nan = true; continue; }
         if (ls > 0.0f && ms > m_glob) m_glob = ms;
     }
 
-    float acc[kMaxPerLane];
-    const int n_iters = static_cast<int>((cfg.head_dim + 31) / 32);
-    for (int i = 0; i < n_iters; ++i) acc[i] = 0.0f;
+    float acc[HD_ITERS];
+#pragma unroll
+    for (int i = 0; i < HD_ITERS; ++i) acc[i] = 0.0f;
 
     float l_glob = 0.0f;
-    if (m_glob > -INFINITY) {
+    if (!any_nan && m_glob > -INFINITY) {
         for (int sp = 0; sp < cfg.n_splits; ++sp) {
             const float* src = base_p + sp * stride_f;
             const float ms   = src[cfg.head_dim];
@@ -399,7 +423,8 @@ __global__ void bw_attn_paged_combine_kernel(const float* __restrict__ scratch,
             if (!(ls > 0.0f) || ms == -INFINITY) continue;
             const float w = expf(ms - m_glob);
             l_glob += ls * w;
-            for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+            for (int i = 0; i < HD_ITERS; ++i) {
                 const int64_t d = static_cast<int64_t>(i) * 32 + lane;
                 if (d < cfg.head_dim) acc[i] = fmaf(src[d], w, acc[i]);
             }
@@ -409,12 +434,65 @@ __global__ void bw_attn_paged_combine_kernel(const float* __restrict__ scratch,
     const float inv_l = (l_glob > 0.0f) ? (1.0f / l_glob) : 0.0f;
     const int64_t o_row_base = bw::rowoff(cfg.o_v, row, cfg.q_heads * cfg.head_dim);
     const int64_t o_base     = o_row_base + qh * cfg.o_head_stride;
-    for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+    for (int i = 0; i < HD_ITERS; ++i) {
         const int64_t d = static_cast<int64_t>(i) * 32 + lane;
         if (d < cfg.head_dim) {
-            bw::st_dt(cfg.o_v.dtype, out, o_base + d * cfg.o_ds, acc[i] * inv_l);
+            bw::st_dt(cfg.o_v.dtype, out, o_base + d * cfg.o_ds, any_nan ? NAN : (acc[i] * inv_l));
         }
     }
+}
+
+template <int HD_ITERS>
+int launch_attn_paged_hd(const RadArgs* a, const RadTensor* q, const RadTensor* kv,
+                         const RadTensor* bt, const RadTensor* su,
+                         const RadTensor* kd, const RadTensor* vd,
+                         const RadTensor* cus, const RadTensor* tpar,
+                         const RadTensor* out, const AttnPagedCfg& cfg, cudaStream_t cs) {
+    constexpr int kThreads = 256;
+    const bool bs16 = (cfg.block_size == 16);
+    if (cfg.n_splits > 1) {
+        const int64_t n_warps1 = cfg.rows * cfg.q_heads * cfg.n_splits;
+        const unsigned grid1   = static_cast<unsigned>((n_warps1 * 32 + kThreads - 1) / kThreads);
+        if (bs16) {
+            bw_attn_paged_splitk_kernel<HD_ITERS, true><<<grid1, kThreads, 0, cs>>>(
+                q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
+                kd ? kd->data : nullptr, vd ? vd->data : nullptr,
+                cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
+                static_cast<float*>(a->scratch), cfg);
+        } else {
+            bw_attn_paged_splitk_kernel<HD_ITERS, false><<<grid1, kThreads, 0, cs>>>(
+                q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
+                kd ? kd->data : nullptr, vd ? vd->data : nullptr,
+                cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
+                static_cast<float*>(a->scratch), cfg);
+        }
+        const int rc1 = bw::check_cuda(cudaGetLastError());
+        if (rc1 != RAD_OK) return rc1;
+
+        const int64_t n_warps2 = cfg.rows * cfg.q_heads;
+        const unsigned grid2   = static_cast<unsigned>((n_warps2 * 32 + kThreads - 1) / kThreads);
+        bw_attn_paged_combine_kernel<HD_ITERS><<<grid2, kThreads, 0, cs>>>(
+            static_cast<const float*>(a->scratch), cus ? cus->data : nullptr, out->data, cfg);
+        return bw::check_cuda(cudaGetLastError());
+    }
+
+    const int64_t n_warps = cfg.rows * cfg.q_heads;
+    const unsigned grid   = static_cast<unsigned>((n_warps * 32 + kThreads - 1) / kThreads);
+    if (bs16) {
+        bw_attn_paged_kernel<HD_ITERS, true><<<grid, kThreads, 0, cs>>>(
+            q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
+            kd ? kd->data : nullptr, vd ? vd->data : nullptr,
+            cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
+            out->data, cfg);
+    } else {
+        bw_attn_paged_kernel<HD_ITERS, false><<<grid, kThreads, 0, cs>>>(
+            q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
+            kd ? kd->data : nullptr, vd ? vd->data : nullptr,
+            cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
+            out->data, cfg);
+    }
+    return bw::check_cuda(cudaGetLastError());
 }
 
 int choose_kv_splits(int64_t rows, int64_t q_heads, int64_t max_ctx, int64_t head_dim,
@@ -422,11 +500,12 @@ int choose_kv_splits(int64_t rows, int64_t q_heads, int64_t max_ctx, int64_t hea
     if (rows > 32 || max_ctx < 512 || scratch_bytes <= 0) return 1;
     const int64_t per_split_bytes = rows * q_heads * (head_dim + 2) * static_cast<int64_t>(sizeof(float));
     if (per_split_bytes <= 0) return 1;
-    int64_t max_by_mem = scratch_bytes / per_split_bytes;
-    int64_t max_by_ctx = max_ctx / 64;
-    int64_t want = (256 + rows * q_heads - 1) / (rows * q_heads);
+    const int64_t max_by_mem = scratch_bytes / per_split_bytes;
+    const int64_t max_by_ctx = max_ctx / 64;
+    /* Target >= 384 warps (2+ waves across 188-SM RTX PRO 6000 & 70-SM RTX 5070 Ti). */
+    int64_t want = (384 + rows * q_heads - 1) / (rows * q_heads);
     if (want < 4) want = 4;
-    int64_t sp = std::min({ want, static_cast<int64_t>(kMaxKvSplits), max_by_mem, max_by_ctx });
+    const int64_t sp = std::min({ want, static_cast<int64_t>(kMaxKvSplits), max_by_mem, max_by_ctx });
     return (sp >= 2) ? static_cast<int>(sp) : 1;
 }
 
@@ -466,6 +545,7 @@ int bw_attn_paged_impl(const RadArgs* a, RadStream s, bool is_tree) {
     if (cus && rad_tensor_numel(cus) != cfg.n_seq + 1) return RAD_E_SHAPE;
     if (tpar && rad_tensor_numel(tpar) < cfg.rows) return RAD_E_SHAPE;
     cfg.fixed_q_len = cus ? 0 : (cfg.rows / cfg.n_seq);
+    if (is_tree && !cus && cfg.fixed_q_len > 64) return RAD_E_UNSUPPORTED;
 
     cfg.max_blocks = (bt->rank >= 2) ? bt->shape[bt->rank - 1] : (rad_tensor_numel(bt) / cfg.n_seq);
     cfg.bt_pitch   = (bt->rank >= 2) ? bt->stride[bt->rank - 2] : cfg.max_blocks;
@@ -473,10 +553,10 @@ int bw_attn_paged_impl(const RadArgs* a, RadStream s, bool is_tree) {
     if (cfg.max_blocks <= 0) return RAD_E_SHAPE;
     if (bt->dtype != RAD_I32) return RAD_E_DTYPE;
 
-    cfg.q_head_stride = (q->rank >= 3) ? q->stride[q->rank - 2] : cfg.head_dim;
     cfg.q_ds          = (q->rank > 0)  ? q->stride[q->rank - 1] : 1;
-    cfg.o_head_stride = (out->rank >= 3) ? out->stride[out->rank - 2] : cfg.head_dim;
+    cfg.q_head_stride = (q->rank >= 3) ? q->stride[q->rank - 2] : (cfg.head_dim * cfg.q_ds);
     cfg.o_ds          = (out->rank > 0)  ? out->stride[out->rank - 1] : 1;
+    cfg.o_head_stride = (out->rank >= 3) ? out->stride[out->rank - 2] : (cfg.head_dim * cfg.o_ds);
 
     cfg.kv_sd = (kv->rank == 4) ? kv->stride[3] : 1;
     cfg.kv_so = (kv->rank == 4) ? kv->stride[2] : (kv->dtype == RAD_I8 ? (2 * cfg.head_dim + 4) : (2 * cfg.head_dim));
@@ -500,40 +580,17 @@ int bw_attn_paged_impl(const RadArgs* a, RadStream s, bool is_tree) {
     cfg.kdes_v   = bw::make_view(kd);
     cfg.vdes_v   = bw::make_view(vd);
 
-    const int64_t max_ctx = cfg.max_blocks * cfg.block_size;
+    const int64_t max_ctx  = cfg.max_blocks * cfg.block_size;
     const int64_t avail_sc = (a->scratch && a->scratch_bytes > 0) ? a->scratch_bytes : 0;
     cfg.n_splits = choose_kv_splits(cfg.rows, cfg.q_heads, max_ctx, cfg.head_dim, avail_sc);
 
     bw::drain_stale_error(is_tree ? "bw_attn_paged_tree" : "bw_attn_paged");
     cudaStream_t cs = bw::to_cuda_stream(s);
-    constexpr int kThreads = 256;
 
-    if (cfg.n_splits > 1) {
-        const int64_t n_warps1 = cfg.rows * cfg.q_heads * cfg.n_splits;
-        const unsigned grid1   = static_cast<unsigned>((n_warps1 * 32 + kThreads - 1) / kThreads);
-        bw_attn_paged_splitk_kernel<<<grid1, kThreads, 0, cs>>>(
-            q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
-            kd ? kd->data : nullptr, vd ? vd->data : nullptr,
-            cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
-            static_cast<float*>(a->scratch), cfg);
-        const int rc1 = bw::check_cuda(cudaGetLastError());
-        if (rc1 != RAD_OK) return rc1;
-
-        const int64_t n_warps2 = cfg.rows * cfg.q_heads;
-        const unsigned grid2   = static_cast<unsigned>((n_warps2 * 32 + kThreads - 1) / kThreads);
-        bw_attn_paged_combine_kernel<<<grid2, kThreads, 0, cs>>>(
-            static_cast<const float*>(a->scratch), cus ? cus->data : nullptr, out->data, cfg);
-        return bw::check_cuda(cudaGetLastError());
-    }
-
-    const int64_t n_warps = cfg.rows * cfg.q_heads;
-    const unsigned grid = static_cast<unsigned>((n_warps * 32 + kThreads - 1) / kThreads);
-    bw_attn_paged_kernel<<<grid, kThreads, 0, cs>>>(
-        q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
-        kd ? kd->data : nullptr, vd ? vd->data : nullptr,
-        cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
-        out->data, cfg);
-    return bw::check_cuda(cudaGetLastError());
+    if (cfg.head_dim <= 64)       return launch_attn_paged_hd<2>(a, q, kv, bt, su, kd, vd, cus, tpar, out, cfg, cs);
+    else if (cfg.head_dim <= 128) return launch_attn_paged_hd<4>(a, q, kv, bt, su, kd, vd, cus, tpar, out, cfg, cs);
+    else if (cfg.head_dim <= 256) return launch_attn_paged_hd<8>(a, q, kv, bt, su, kd, vd, cus, tpar, out, cfg, cs);
+    else                          return launch_attn_paged_hd<16>(a, q, kv, bt, su, kd, vd, cus, tpar, out, cfg, cs);
 }
 
 /* ================================================================== Dense / Vision Attention */
@@ -570,6 +627,7 @@ static inline int64_t bw_dense_row_stride(const RadTensor* t, int64_t cols) {
     return t->stride[t->rank - 2];
 }
 
+template <int HD_ITERS>
 __global__ void bw_attn_dense_kernel(const void* q, const void* k, const void* v,
                                      const void* cu, void* out, AttnDenseCfg cfg) {
     const int64_t warp_id = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
@@ -612,11 +670,11 @@ __global__ void bw_attn_dense_kernel(const void* q, const void* k, const void* v
         if (blk + cfg.block < jend) jend = blk + cfg.block;
     }
 
-    float q_reg[kMaxDensePerLn];
-    float acc[kMaxDensePerLn];
+    float q_reg[HD_ITERS];
+    float acc[HD_ITERS];
     const int64_t qb = row * cfg.q_rs + h * cfg.q_hs;
-    const int n_iters = static_cast<int>((cfg.head_dim + 31) / 32);
-    for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+    for (int i = 0; i < HD_ITERS; ++i) {
         const int64_t d = static_cast<int64_t>(i) * 32 + lane;
         q_reg[i] = (d < cfg.head_dim) ? bw::ld_dt(cfg.q_dt, q, qb + d * cfg.q_ds) : 0.0f;
         acc[i]   = 0.0f;
@@ -627,21 +685,23 @@ __global__ void bw_attn_dense_kernel(const void* q, const void* k, const void* v
     for (int64_t j = jbeg; j < jend; ++j) {
         const int64_t kb = j * cfg.k_rs + kh * cfg.k_hs;
         float dot = 0.0f;
-        for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+        for (int i = 0; i < HD_ITERS; ++i) {
             const int64_t d = static_cast<int64_t>(i) * 32 + lane;
             if (d < cfg.head_dim) dot = fmaf(q_reg[i], bw::ld_dt(cfg.k_dt, k, kb + d * cfg.k_ds), dot);
         }
         const float score = bw::warp_sum_f32(dot) * cfg.scale;
         if (score == -INFINITY) continue;
 
-        const float m_new = fmaxf(m_max, score);
+        const float m_new = isnan(score) ? score : fmaxf(m_max, score);
         const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
         const float p_val = (m_new == -INFINITY) ? 0.0f : expf(score - m_new);
         l_sum = l_sum * alpha + p_val;
         m_max = m_new;
 
         const int64_t vb = j * cfg.v_rs + kh * cfg.v_hs;
-        for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+        for (int i = 0; i < HD_ITERS; ++i) {
             const int64_t d = static_cast<int64_t>(i) * 32 + lane;
             if (d < cfg.head_dim) {
                 acc[i] = fmaf(p_val, bw::ld_dt(cfg.v_dt, v, vb + d * cfg.v_ds), acc[i] * alpha);
@@ -649,12 +709,14 @@ __global__ void bw_attn_dense_kernel(const void* q, const void* k, const void* v
         }
     }
 
-    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const bool bad = isnan(m_max) || isnan(l_sum);
+    const float inv_l = bad ? NAN : ((l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f);
     const int64_t ob = row * cfg.o_rs + h * cfg.o_hs;
-    for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+    for (int i = 0; i < HD_ITERS; ++i) {
         const int64_t d = static_cast<int64_t>(i) * 32 + lane;
         if (d < cfg.head_dim) {
-            bw::st_dt(cfg.o_dt, out, ob + d * cfg.o_ds, acc[i] * inv_l);
+            bw::st_dt(cfg.o_dt, out, ob + d * cfg.o_ds, bad ? NAN : (acc[i] * inv_l));
         }
     }
 }
@@ -662,23 +724,54 @@ __global__ void bw_attn_dense_kernel(const void* q, const void* k, const void* v
 }  /* namespace */
 
 extern "C" int64_t bw_rad_attn_paged_scratch(const RadArgs* a) {
-    if (!a || a->n_t < 8 || !a->t) return 0;
-    const RadTensor* q  = &a->t[0];
-    const RadTensor* kv = &a->t[1];
-    const RadTensor* bt = &a->t[2];
-    const RadTensor* su = &a->t[3];
-    if (q->rank <= 0 || kv->rank <= 0 || bt->rank <= 0 || su->rank <= 0) return 0;
-    const int64_t hd   = rad_args_geti_or(a, "head_dim", q->rank >= 3 ? q->shape[q->rank - 1] : 0);
-    const int64_t gqa  = rad_args_geti_or(a, "gqa", 1);
-    const int64_t bs   = rad_args_geti_or(a, "block_size", kv->rank == 4 ? kv->shape[2] : 16);
-    const int64_t kvh  = (kv->rank == 4) ? kv->shape[1] : 0;
-    const int64_t qh   = gqa * kvh;
-    const int64_t nseq = rad_tensor_numel(su);
-    if (hd <= 0 || qh <= 0 || bs <= 0 || nseq <= 0) return 0;
-    const int64_t rows = rad_tensor_numel(q) / (qh * hd);
-    const int64_t maxb = (bt->rank >= 2) ? bt->shape[bt->rank - 1] : (rad_tensor_numel(bt) / nseq);
-    if (rows <= 0 || rows > 32 || maxb * bs < 512) return 0;
-    const int64_t need = rows * qh * kMaxKvSplits * (hd + 2) * static_cast<int64_t>(sizeof(float));
+    if (!a) return 0;
+    const bool have_t = (a->t && a->n_t >= 8 &&
+                         a->t[0].rank > 0 && a->t[1].rank > 0 &&
+                         a->t[2].rank > 0 && a->t[3].rank > 0);
+    int64_t hd       = rad_args_geti_or(a, "head_dim", 0);
+    int64_t gqa      = rad_args_geti_or(a, "gqa", 1);
+    int64_t bs       = rad_args_geti_or(a, "block_size", 16);
+    int64_t qh       = rad_args_geti_or(a, "n_head", 0);
+    int64_t max_seqs = rad_args_geti_or(a, "max_seqs", 0);
+    int64_t q_len    = rad_args_geti_or(a, "q_len", 1);
+    int64_t max_ctx  = rad_args_geti_or(a, "max_ctx", 0);
+
+    if (have_t) {
+        const RadTensor* q  = &a->t[0];
+        const RadTensor* kv = &a->t[1];
+        const RadTensor* bt = &a->t[2];
+        const RadTensor* su = &a->t[3];
+        if (hd <= 0 && q->rank >= 3) hd = q->shape[q->rank - 1];
+        if (bs <= 0 && kv->rank == 4) bs = kv->shape[2];
+        if (qh <= 0 && kv->rank == 4) qh = gqa * kv->shape[1];
+        const int64_t nseq = rad_tensor_numel(su);
+        if (max_seqs <= 0) max_seqs = nseq;
+        if (hd > 0 && qh > 0 && nseq > 0) {
+            const int64_t t_rows = rad_tensor_numel(q) / (qh * hd);
+            if (t_rows > 0) { max_seqs = t_rows; q_len = 1; }
+        }
+        if (max_ctx <= 0 && nseq > 0 && bs > 0) {
+            const int64_t maxb = (bt->rank >= 2) ? bt->shape[bt->rank - 1] : (rad_tensor_numel(bt) / nseq);
+            max_ctx = maxb * bs;
+        }
+    }
+    if (hd <= 0 || hd > kMaxHd || bs <= 0) return 0;
+    if (qh <= 0) qh = (gqa > 0) ? (gqa * 8) : 32;
+    if (max_ctx > 0 && max_ctx < 512) return 0;
+
+    const int64_t total_rows = (max_seqs > 0) ? (max_seqs * std::max<int64_t>(1, q_len)) : 32;
+    const int64_t rows_cap   = std::min<int64_t>(32, std::max<int64_t>(1, total_rows));
+    const int64_t per_split  = rows_cap * qh * (hd + 2) * static_cast<int64_t>(sizeof(float));
+    if (per_split <= 0) return 0;
+
+    int64_t want_sp = (384 + rows_cap * qh - 1) / (rows_cap * qh);
+    if (want_sp < 8) want_sp = 8;
+    if (want_sp > kMaxKvSplits) want_sp = kMaxKvSplits;
+    constexpr int64_t kMaxScratchBytes = 32LL * 1024LL * 1024LL;
+    const int64_t cap_sp = std::max<int64_t>(1, kMaxScratchBytes / per_split);
+    const int64_t splits = std::min(want_sp, cap_sp);
+    if (splits < 2) return 0;
+    const int64_t need = per_split * splits;
     return (need + 255) & ~static_cast<int64_t>(255);
 }
 
@@ -714,7 +807,7 @@ extern "C" int bw_rad_attn_dense(const RadArgs* a, RadStream s) {
     if (cfg.head_dim <= 0 || cfg.gqa <= 0 || cfg.window < 0 || cfg.block < 0 ||
         cfg.cdiv <= 0 || cfg.wright < 0 || (cfg.wright > 0 && (cfg.causal || cfg.window == 0)))
         return RAD_E_SHAPE;
-    if (cfg.head_dim > kMaxDenseHd) return RAD_E_UNSUPPORTED;
+    if (cfg.head_dim > kMaxHd) return RAD_E_UNSUPPORTED;
 
     cfg.q_heads  = (q->rank >= 3) ? q->shape[q->rank - 2]
                  : (q->rank == 2 ? (q->shape[1] / cfg.head_dim) : 1);
@@ -753,7 +846,10 @@ extern "C" int bw_rad_attn_dense(const RadArgs* a, RadStream s) {
     constexpr int kThreads = 256;
     const int64_t n_warps = cfg.total_q * cfg.q_heads;
     const unsigned grid = static_cast<unsigned>((n_warps * 32 + kThreads - 1) / kThreads);
-    bw_attn_dense_kernel<<<grid, kThreads, 0, bw::to_cuda_stream(s)>>>(
-        q->data, k->data, v->data, cu->data, o->data, cfg);
+    cudaStream_t cs = bw::to_cuda_stream(s);
+    if (cfg.head_dim <= 64)       bw_attn_dense_kernel<2><<<grid, kThreads, 0, cs>>>(q->data, k->data, v->data, cu->data, o->data, cfg);
+    else if (cfg.head_dim <= 128) bw_attn_dense_kernel<4><<<grid, kThreads, 0, cs>>>(q->data, k->data, v->data, cu->data, o->data, cfg);
+    else if (cfg.head_dim <= 256) bw_attn_dense_kernel<8><<<grid, kThreads, 0, cs>>>(q->data, k->data, v->data, cu->data, o->data, cfg);
+    else                          bw_attn_dense_kernel<16><<<grid, kThreads, 0, cs>>>(q->data, k->data, v->data, cu->data, o->data, cfg);
     return bw::check_cuda(cudaGetLastError());
 }

@@ -607,7 +607,7 @@ std::string dev_fault_where(const void* p) {
 }
 
 int dev_settle_maps() {
-    if (device_is_host()) return RAD_OK;
+    if (device_is_host() || std::strcmp(dev()->name, "cuda") == 0) return RAD_OK;
     void* x = dev()->alloc(4096, RAD_MEM_HOST_PINNED);
     if (!x) {
         device_set_error("vmem: no page of pinned host memory to flush the cards' translations with");

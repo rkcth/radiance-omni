@@ -11,6 +11,7 @@ if(NOT COMMAND rad_add_plugin)
   project(libbw LANGUAGES CXX CUDA)
   find_package(radiance REQUIRED)
   rad_plugin_defaults()
+  set(RAD_CUDA_FOUND ON)
 endif()
 
 set(BW_HOST_SRCS
@@ -59,10 +60,10 @@ if(RAD_CUDA_FOUND)
     CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
     CUDA_SEPARABLE_COMPILATION OFF
     LIBRARY_OUTPUT_DIRECTORY ${RAD_PLUGIN_OUT}/kernels)
-  # Preserve Radiance's cross-rank determinism policy (--fmad=false, cf. RadAddPlugin.cmake);
+  # Preserve Radiance's cross-rank determinism policy (--fmad=false, IEEE-754 div/sqrt/ftz);
   # hot GEMM/quant loops use explicit fmaf() where FMA is desired.
   target_compile_options(libbw PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3;--expt-extended-lambda;--fmad=false>)
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3;--expt-extended-lambda;--fmad=false;--ftz=false;--prec-div=true;--prec-sqrt=true>)
 
   install(TARGETS libbw LIBRARY DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/kernels)
 

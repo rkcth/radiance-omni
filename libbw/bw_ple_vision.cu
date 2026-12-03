@@ -26,31 +26,9 @@ __device__ __forceinline__ float bw_silu(float x) {
     return x * bw_sigmoid(x);
 }
 
-__device__ __forceinline__ double bw_block_sum_f64(double val) {
-    for (int off = 16; off > 0; off >>= 1) {
-        val += __shfl_xor_sync(0xFFFFFFFFu, val, off);
-    }
-    __shared__ double s_w[kPleThreads / 32];
-    const int lane = threadIdx.x & 31;
-    const int wid  = threadIdx.x >> 5;
-    if (lane == 0) s_w[wid] = val;
-    __syncthreads();
-    double total = 0.0;
-    if (wid == 0) {
-        double v = (lane < (kPleThreads / 32)) ? s_w[lane] : 0.0;
-        for (int off = 16; off > 0; off >>= 1) {
-            v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
-        }
-        if (lane == 0) s_w[0] = v;
-    }
-    __syncthreads();
-    total = s_w[0];
-    return total;
-}
-
 /* ================================================================== 1. ple_gate */
 
-/* 1 block per (m, c): matches ref_ple_gate (libref/ref_ple.cpp:69) with FP64 dot. */
+/* 1 block per (m, c): matches ref_ple_gate (libref/ref_ple.cpp:47-69) with FP64 RMS & dot. */
 __global__ void bw_ple_gate_kernel(const void* k, bw::TensorView kv,
                                    const void* q, bw::TensorView qv,
                                    const void* v, bw::TensorView vv,
@@ -74,17 +52,17 @@ __global__ void bw_ple_gate_kernel(const void* k, bw::TensorView kv,
     const int64_t gb   = bw::rowoff(gvv, m, hn),  gls  = bw::laststride(gvv);
     const int64_t nb   = bw::rowoff(gvnv, m, hn), gnls = bw::laststride(gvnv);
 
-    /* Pass 1: group RMS of k and q */
-    float ssk = 0.0f, ssq = 0.0f;
+    /* Pass 1: group RMS of k and q in FP64 (matches ref_ple.cpp:47-54, no F32 overflow) */
+    double ssk = 0.0, ssq = 0.0;
     for (int64_t d = threadIdx.x; d < n; d += kPleThreads) {
         const int64_t j = c * n + d;
-        const float kv_ = bw::ld_dt(kv.dtype, k, kb + j * kls);
-        const float qv_ = bw::ld_dt(qv.dtype, q, qb + j * qls);
-        ssk = fmaf(kv_, kv_, ssk);
-        ssq = fmaf(qv_, qv_, ssq);
+        const double kv_ = static_cast<double>(bw::ld_dt(kv.dtype, k, kb + j * kls));
+        const double qv_ = static_cast<double>(bw::ld_dt(qv.dtype, q, qb + j * qls));
+        ssk += kv_ * kv_;
+        ssq += qv_ * qv_;
     }
-    const float rk = rsqrtf(bw::block_sum_f32<kPleThreads>(ssk) / static_cast<float>(n) + eps);
-    const float rq = rsqrtf(bw::block_sum_f32<kPleThreads>(ssq) / static_cast<float>(n) + eps);
+    const float rk = static_cast<float>(1.0 / sqrt(bw::block_sum_f64<kPleThreads>(ssk) / static_cast<double>(n) + static_cast<double>(eps)));
+    const float rq = static_cast<float>(1.0 / sqrt(bw::block_sum_f64<kPleThreads>(ssq) / static_cast<double>(n) + static_cast<double>(eps)));
 
     /* Pass 2: FP64 dot of dtype-rounded normed k and q */
     double dot = 0.0;
@@ -96,21 +74,21 @@ __global__ void bw_ple_gate_kernel(const void* k, bw::TensorView kv,
                                      (bw::ld_dt(wqv.dtype, wq, j * wqs) + wadd));
         dot += static_cast<double>(kk) * static_cast<double>(qq);
     }
-    const double dot_tot = bw_block_sum_f64(dot);
+    const double dot_tot = bw::block_sum_f64<kPleThreads>(dot);
     float s_val = static_cast<float>(dot_tot / sqrt(static_cast<double>(n)));
     const float mag = sqrtf(fabsf(s_val) < geps ? geps : fabsf(s_val));
     s_val = (s_val > 0.0f) ? mag : ((s_val < 0.0f) ? -mag : 0.0f);
     const float gate = bw_sigmoid(s_val);
 
-    /* Pass 3: write gv (rounded) and compute RMS of narrowed gv */
-    float ssg = 0.0f;
+    /* Pass 3: write gv (rounded) and compute FP64 RMS of narrowed gv */
+    double ssg = 0.0;
     for (int64_t d = threadIdx.x; d < n; d += kPleThreads) {
         const int64_t j = c * n + d;
         const float gval = bw_round_dt(gvv.dtype, gate * bw::ld_dt(vv.dtype, v, vb + d * vls));
         bw::st_dt(gvv.dtype, gv, gb + j * gls, gval);
-        ssg = fmaf(gval, gval, ssg);
+        ssg += static_cast<double>(gval) * static_cast<double>(gval);
     }
-    const float rg = rsqrtf(bw::block_sum_f32<kPleThreads>(ssg) / static_cast<float>(n) + eps);
+    const float rg = static_cast<float>(1.0 / sqrt(bw::block_sum_f64<kPleThreads>(ssg) / static_cast<double>(n) + static_cast<double>(eps)));
 
     /* Pass 4: write gvn */
     for (int64_t d = threadIdx.x; d < n; d += kPleThreads) {
@@ -133,7 +111,7 @@ __global__ void bw_ple_conv_kernel(const void* x, bw::TensorView xv,
                                    const void* nacc, bw::TensorView nav,
                                    void* y, bw::TensorView yv,
                                    int64_t M, int64_t N, int64_t n, int64_t wid, int64_t dil,
-                                   int64_t state_len) {
+                                   int64_t state_len, int64_t max_slots) {
     const int64_t sc = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (sc >= N * n) return;
     const int64_t s = sc / n;
@@ -144,7 +122,7 @@ __global__ void bw_ple_conv_kernel(const void* x, bw::TensorView xv,
     const int64_t slen = bw::ld_int(cuv.dtype, cu, bw::offlin(cuv, s + 1)) - bos;
     if (slen <= 0 || bos < 0 || bos + slen > M) return;
     const int64_t slot = sidx ? bw::ld_int(siv.dtype, sidx, bw::offlin(siv, s)) : s;
-    if (slot < 0) return;
+    if (slot < 0 || (max_slots > 0 && slot >= max_slots)) return;
 
     const bool warm = !hini || (bw::ld_int(hiv.dtype, hini, bw::offlin(hiv, s)) != 0);
     const int64_t off = nacc ? (bw::ld_int(nav.dtype, nacc, bw::offlin(nav, s)) - 1) : 0;
@@ -226,7 +204,8 @@ __global__ void bw_ngram_ids_kernel(const void* tok, bw::TensorView tokv,
                                     void* ids, bw::TensorView idv,
                                     void* ahead, bw::TensorView ahv,
                                     int64_t M, int64_t A, int64_t n_seq,
-                                    int64_t heads, int64_t ngram, int64_t eos, int64_t W) {
+                                    int64_t heads, int64_t ngram, int64_t eos, int64_t W,
+                                    int64_t max_slots) {
     const int64_t s = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (s >= n_seq) return;
 
@@ -238,7 +217,7 @@ __global__ void bw_ngram_ids_kernel(const void* tok, bw::TensorView tokv,
     if (T <= 0 || bos < 0 || eot > M) return;
 
     const int64_t slot = sidx ? bw::ld_int(siv.dtype, sidx, bw::offlin(siv, s)) : s;
-    if (slot < 0) return;
+    if (slot < 0 || (max_slots > 0 && slot >= max_slots)) return;
     const bool warm = !hini || (bw::ld_int(hiv.dtype, hini, bw::offlin(hiv, s)) != 0);
     const int64_t o = nacc ? (bw::ld_int(nav.dtype, nacc, bw::offlin(nav, s)) - 1) : 0;
     if (o < 0 || o + ctx > W) return;
@@ -469,17 +448,21 @@ __global__ void bw_swiglu_step_kernel(const void* gu, bw::TensorView guv,
     if (idx >= rows * n) return;
     const int64_t r = idx / n, i = idx % n;
     const int64_t gb = bw::rowoff(guv, r, 2 * n), gs = bw::laststride(guv);
-    const float g = fminf(bw_silu(bw::ld_dt(guv.dtype, gu, gb + i * gs)), limit);
-    const float u = fminf(fmaxf(bw::ld_dt(guv.dtype, gu, gb + (n + i) * gs), -limit), limit);
+    /* Propagate NaN matching std::min / std::clamp in ref_elementwise.cpp. */
+    const float sg = bw_silu(bw::ld_dt(guv.dtype, gu, gb + i * gs));
+    const float g  = isnan(sg) ? sg : fminf(sg, limit);
+    const float ur = bw::ld_dt(guv.dtype, gu, gb + (n + i) * gs);
+    const float u  = isnan(ur) ? ur : fminf(fmaxf(ur, -limit), limit);
     bw::st_dt(yv.dtype, y, bw::rowoff(yv, r, n) + i * bw::laststride(yv), g * u);
 }
 
 __global__ void bw_iota_kernel(void* y, bw::TensorView yv, int64_t n,
-                               int64_t start, int64_t step, int64_t period) {
+                               int64_t start, int64_t step, int64_t period, int is_flt) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int64_t v = start + (period ? (i % period) : i) * step;
-    bw::st_int(yv.dtype, y, bw::offlin(yv, i), v);
+    if (is_flt) bw::st_dt(yv.dtype, y, bw::offlin(yv, i), static_cast<float>(v));
+    else        bw::st_int(yv.dtype, y, bw::offlin(yv, i), v);
 }
 
 /* Deterministic column-parallel scatter_add_rows: race-free even when idx contains duplicates. */
@@ -555,9 +538,7 @@ extern "C" int bw_rad_ple_gate(const RadArgs* a, RadStream s) {
     const int64_t n  = rad_args_geti_or(a, "n", 0);
     const int64_t hc = rad_args_geti_or(a, "hc", 0);
     if (n <= 0 || hc <= 0) return RAD_E_SHAPE;
-    const int64_t M_p = rad_args_geti_or(a, "M", 0);
-    int64_t M = rad_tensor_numel(v) / n;
-    if (M_p > 0 && M_p < M) M = M_p;
+    const int64_t M  = rad_tensor_numel(v) / n;
     const int64_t hn = hc * n;
     if (M <= 0 || rad_tensor_numel(k) < M * hn || rad_tensor_numel(q) < M * hn ||
         rad_tensor_numel(v) < M * n || rad_tensor_numel(wk) < hn || rad_tensor_numel(wq) < hn ||
@@ -594,6 +575,9 @@ extern "C" int bw_rad_ple_conv(const RadArgs* a, RadStream s) {
         (cs->data && !bw::is_float_dt(cs->dtype)) || !bw::is_int_or_mask_dt(cu->dtype))
         return RAD_E_DTYPE;
     if (resid && !bw::is_float_dt(resid->dtype)) return RAD_E_DTYPE;
+    if (sidx && !bw::is_int_or_mask_dt(sidx->dtype)) return RAD_E_DTYPE;
+    if (hini && !bw::is_int_or_mask_dt(hini->dtype)) return RAD_E_DTYPE;
+    if (nacc && !bw::is_int_or_mask_dt(nacc->dtype)) return RAD_E_DTYPE;
 
     const int64_t n   = rad_args_geti_or(a, "n", 0);
     const int64_t wid = rad_args_geti_or(a, "width", 0);
@@ -602,17 +586,20 @@ extern "C" int bw_rad_ple_conv(const RadArgs* a, RadStream s) {
     const int64_t hist_len = (wid - 1) * dil;
     if (hist_len > kPleHistMax) return RAD_E_UNSUPPORTED;
 
-    const int64_t M_p = rad_args_geti_or(a, "M", 0);
-    int64_t M = rad_tensor_numel(x) / n;
-    if (M_p > 0 && M_p < M) M = M_p;
+    const int64_t M = rad_tensor_numel(x) / n;
     const int64_t N = rad_tensor_numel(cu) - 1;
     if (M <= 0 || N <= 0 || rad_tensor_numel(x) < M * n || rad_tensor_numel(y) < M * n ||
         rad_tensor_numel(w) < n * wid)
         return RAD_E_SHAPE;
     if (resid && rad_tensor_numel(resid) < M * n) return RAD_E_SHAPE;
+    if ((sidx && rad_tensor_numel(sidx) < N) || (hini && rad_tensor_numel(hini) < N) ||
+        (nacc && rad_tensor_numel(nacc) < N))
+        return RAD_E_SHAPE;
 
     const int64_t state_len = (cs->rank >= 3) ? cs->shape[cs->rank - 1] : hist_len;
     if (cs->data && state_len < hist_len) return RAD_E_SHAPE;
+    const int64_t max_slots = (cs->data && cs->rank >= 3) ? cs->shape[0]
+                            : ((cs->data && state_len > 0) ? (rad_tensor_numel(cs) / (n * state_len)) : 0);
 
     bw::drain_stale_error("bw_ple_conv");
     const unsigned grid = static_cast<unsigned>((N * n + 255) / 256);
@@ -623,7 +610,7 @@ extern "C" int bw_rad_ple_conv(const RadArgs* a, RadStream s) {
         sidx ? sidx->data : nullptr, bw::make_view(sidx),
         hini ? hini->data : nullptr, bw::make_view(hini),
         nacc ? nacc->data : nullptr, bw::make_view(nacc),
-        y->data, bw::make_view(y), M, N, n, wid, dil, state_len);
+        y->data, bw::make_view(y), M, N, n, wid, dil, state_len, max_slots);
     return bw::check_cuda(cudaGetLastError());
 }
 
@@ -641,6 +628,16 @@ extern "C" int bw_rad_ngram_ids(const RadArgs* a, RadStream s) {
     const RadTensor* ids   = rad_arg_in(a, 9);
     const RadTensor* ahead = (a->n_t > 10) ? rad_arg_in(a, 10) : nullptr;
     if (!tok || !st || !cu || !mult || !vsz || !off_ || !ids) return RAD_E_INVAL;
+    if (!bw::is_int_or_mask_dt(tok->dtype) || !bw::is_int_or_mask_dt(st->dtype) ||
+        !bw::is_int_or_mask_dt(cu->dtype) || !bw::is_int_or_mask_dt(mult->dtype) ||
+        !bw::is_int_or_mask_dt(vsz->dtype) || !bw::is_int_or_mask_dt(off_->dtype) ||
+        !bw::is_int_or_mask_dt(ids->dtype))
+        return RAD_E_DTYPE;
+    if ((sidx && !bw::is_int_or_mask_dt(sidx->dtype)) ||
+        (hini && !bw::is_int_or_mask_dt(hini->dtype)) ||
+        (nacc && !bw::is_int_or_mask_dt(nacc->dtype)) ||
+        (ahead && !bw::is_int_or_mask_dt(ahead->dtype)))
+        return RAD_E_DTYPE;
 
     const int64_t heads = rad_args_geti_or(a, "heads", 0);
     const int64_t ngram = rad_args_geti_or(a, "ngram", 0);
@@ -648,17 +645,20 @@ extern "C" int bw_rad_ngram_ids(const RadArgs* a, RadStream s) {
     if (heads <= 0 || ngram < 2 || eos < 0 || (heads % (ngram - 1)) != 0) return RAD_E_SHAPE;
     if (ngram > 8) return RAD_E_UNSUPPORTED;
 
-    const int64_t A   = ahead ? (rad_tensor_numel(ahead) / heads) : 0;
-    const int64_t M_p = rad_args_geti_or(a, "M", 0);
-    int64_t M = rad_tensor_numel(tok) - A;
-    if (M_p > 0 && M_p < M) M = M_p;
+    /* Derive M from `ids` (NOT tok - A), so ckpt_cut p==0 (tok=T+A, ahead=RAD_NONE, ids=T) works! */
+    const int64_t A     = ahead ? (rad_tensor_numel(ahead) / heads) : 0;
+    const int64_t M     = bw::tensor_rows_for(ids, heads);
     const int64_t ctx   = ngram - 1;
     const int64_t n_seq = rad_tensor_numel(cu) - 1;
     const int64_t W     = (st->rank >= 2) ? st->shape[st->rank - 1] : ctx;
-    if (M <= 0 || n_seq <= 0 || W < ctx || rad_tensor_numel(mult) < ngram ||
-        rad_tensor_numel(vsz) < heads || rad_tensor_numel(off_) < heads ||
-        rad_tensor_numel(ids) < M * heads)
+    if (M <= 0 || n_seq <= 0 || W < ctx || rad_tensor_numel(tok) < M + A ||
+        rad_tensor_numel(mult) < ngram || rad_tensor_numel(vsz) < heads ||
+        rad_tensor_numel(off_) < heads || rad_tensor_numel(ids) < M * heads)
         return RAD_E_SHAPE;
+    if ((sidx && rad_tensor_numel(sidx) < n_seq) || (hini && rad_tensor_numel(hini) < n_seq) ||
+        (nacc && rad_tensor_numel(nacc) < n_seq))
+        return RAD_E_SHAPE;
+    const int64_t max_slots = (st->rank >= 2) ? st->shape[0] : (W > 0 ? (rad_tensor_numel(st) / W) : 0);
 
     bw::drain_stale_error("bw_ngram_ids");
     const unsigned grid = static_cast<unsigned>((n_seq + 63) / 64);
@@ -671,7 +671,7 @@ extern "C" int bw_rad_ngram_ids(const RadArgs* a, RadStream s) {
         nacc ? nacc->data : nullptr, bw::make_view(nacc),
         ids->data, bw::make_view(ids),
         ahead ? ahead->data : nullptr, bw::make_view(ahead),
-        M, A, n_seq, heads, ngram, eos, W);
+        M, A, n_seq, heads, ngram, eos, W, max_slots);
     return bw::check_cuda(cudaGetLastError());
 }
 
@@ -792,7 +792,7 @@ extern "C" int bw_rad_iota(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 1) return RAD_E_INVAL;
     const RadTensor* y = rad_arg_in(a, 0);
     if (!y) return RAD_E_INVAL;
-    if (!bw::is_int_or_mask_dt(y->dtype)) return RAD_E_DTYPE;
+    if (!bw::is_int_or_mask_dt(y->dtype) && !bw::is_float_dt(y->dtype)) return RAD_E_DTYPE;
     const int64_t start  = rad_args_geti_or(a, "start", 0);
     const int64_t step   = rad_args_geti_or(a, "step", 1);
     const int64_t period = rad_args_geti_or(a, "period", 0);
@@ -801,8 +801,9 @@ extern "C" int bw_rad_iota(const RadArgs* a, RadStream s) {
 
     bw::drain_stale_error("bw_iota");
     const unsigned grid = static_cast<unsigned>((n + 255) / 256);
+    const int is_flt = bw::is_float_dt(y->dtype) ? 1 : 0;
     bw_iota_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
-        y->data, bw::make_view(y), n, start, step, period);
+        y->data, bw::make_view(y), n, start, step, period, is_flt);
     return bw::check_cuda(cudaGetLastError());
 }
 

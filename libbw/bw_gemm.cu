@@ -19,6 +19,7 @@
 
 #include <cublasLt.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -422,35 +423,49 @@ __device__ __forceinline__ float bw_round_dt(uint32_t dt, float v) {
     return v;
 }
 
-__global__ void bw_gemm_bias_epilogue_kernel(void* Y, bw::TensorView yv,
-                                             const void* bias, bw::TensorView bsv,
-                                             const void* res, bw::TensorView rv,
-                                             int act, int64_t M, int64_t N) {
+__global__ void bw_gemm_bias_epilogue_f32_kernel(const float* __restrict__ tmp,
+                                                 const float* __restrict__ res_snap,
+                                                 void* Y, bw::TensorView yv,
+                                                 const void* bias, bw::TensorView bsv,
+                                                 const void* res, bw::TensorView rv,
+                                                 int act, int64_t m0, int64_t mc, int64_t N) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= mc * N) return;
+    const int64_t lm = idx / N;
+    const int64_t n  = idx % N;
+    const int64_t m  = m0 + lm;
+    /* Exact single-rounding parity with ref_gemm.cpp:53-55: FP32 (acc + bias), then narrow once. */
+    float v = tmp[idx];
+    if (bias) v += bw::ld_dt(bsv.dtype, bias, bw::offlin(bsv, n));
+    v = bw_round_dt(yv.dtype, v);
+    if (act == 1)      v = bw_round_dt(yv.dtype, bw_gelu_exact(v));
+    else if (act == 2) v = bw_round_dt(yv.dtype, bw_gelu_tanh(v));
+    if (res_snap) {
+        v = v + res_snap[idx];
+    } else if (res) {
+        const int64_t ro = bw::rowoff(rv, m, N) + n * bw::laststride(rv);
+        v = v + bw::ld_dt(rv.dtype, res, ro);
+    }
+    const int64_t yo = bw::rowoff(yv, m, N) + n * bw::laststride(yv);
+    bw::st_dt(yv.dtype, Y, yo, v);
+}
+
+__global__ void bw_snapshot_res_f32_kernel(const void* res, bw::TensorView rv,
+                                           float* __restrict__ dst, int64_t M, int64_t N) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= M * N) return;
     const int64_t m = idx / N;
     const int64_t n = idx % N;
-    const int64_t yo = bw::rowoff(yv, m, N) + n * bw::laststride(yv);
-    float v = bw::ld_dt(yv.dtype, Y, yo);
-    if (bias) {
-        v = bw_round_dt(yv.dtype, v + bw::ld_dt(bsv.dtype, bias, bw::offlin(bsv, n)));
-    }
-    if (act == 1)      v = bw_round_dt(yv.dtype, bw_gelu_exact(v));
-    else if (act == 2) v = bw_round_dt(yv.dtype, bw_gelu_tanh(v));
-    if (res) {
-        const int64_t ro = bw::rowoff(rv, m, N) + n * bw::laststride(rv);
-        v = v + bw::ld_dt(rv.dtype, res, ro);
-    }
-    bw::st_dt(yv.dtype, Y, yo, v);
+    dst[idx] = bw::ld_dt(rv.dtype, res, bw::rowoff(rv, m, N) + n * bw::laststride(rv));
 }
 
-/* Register-buffered GEMM+bias+act+res kernel for in-place aliasing where res overlaps Y. */
-__global__ void bw_gemm_nt_bias_alias_kernel(const void* A, bw::TensorView av,
-                                             const void* B, bw::TensorView bv,
-                                             const void* bias, bw::TensorView bsv,
-                                             const void* res, bw::TensorView rv,
-                                             void* Y, bw::TensorView yv,
-                                             int act, int64_t M, int64_t N, int64_t K) {
+/* Fallback GEMM+bias+act+res kernel when scratch is unavailable or shifted partial overlap exceeds scratch. */
+__global__ void bw_gemm_nt_bias_fallback_kernel(const void* A, bw::TensorView av,
+                                                const void* B, bw::TensorView bv,
+                                                const void* bias, bw::TensorView bsv,
+                                                const void* res, bw::TensorView rv,
+                                                void* Y, bw::TensorView yv,
+                                                int act, int64_t M, int64_t N, int64_t K) {
     const int64_t widx = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
     const int lane = threadIdx.x & 31;
     if (widx >= M * N) return;
@@ -476,6 +491,13 @@ __global__ void bw_gemm_nt_bias_alias_kernel(const void* A, bw::TensorView av,
         const int64_t yo = bw::rowoff(yv, m, N) + n * bw::laststride(yv);
         bw::st_dt(yv.dtype, Y, yo, acc);
     }
+}
+
+bool bw_exact_same_layout(const RadTensor* a, const RadTensor* b, int64_t N) {
+    if (!a || !b || a->data != b->data || a->dtype != b->dtype) return false;
+    int64_t ra = 0, rb = 0;
+    if (!bw::is_uniform_2d(a, N, &ra) || !bw::is_uniform_2d(b, N, &rb)) return false;
+    return ra == rb && bw::laststride(bw::make_view(a)) == bw::laststride(bw::make_view(b));
 }
 
 /* Warp-parallel BF16 x F32 -> F32 GEMM for small-N router/index projections. */
@@ -548,31 +570,84 @@ extern "C" int bw_rad_gemm_nt_bias(const RadArgs* a, RadStream s) {
     if (bias && rad_tensor_numel(bias) < N) return RAD_E_SHAPE;
     if (res && rad_tensor_numel(res) < M * N) return RAD_E_SHAPE;
 
-    if (res && bw_spans_overlap(res, ty)) {
-        bw::drain_stale_error("bw_gemm_nt_bias");
-        constexpr int kThreads = 256;
-        const int64_t warps = M * N;
-        const unsigned grid = static_cast<unsigned>((warps * 32 + kThreads - 1) / kThreads);
-        bw_gemm_nt_bias_alias_kernel<<<grid, kThreads, 0, bw::to_cuda_stream(s)>>>(
-            ta->data, bw::make_view(ta), tb->data, bw::make_view(tb),
-            bias ? bias->data : nullptr, bw::make_view(bias),
-            res->data, bw::make_view(res), ty->data, bw::make_view(ty),
-            act, M, N, K);
-        return bw::check_cuda(cudaGetLastError());
+    const bool overlaps  = res && bw_spans_overlap(res, ty);
+    const bool same_lay  = overlaps && bw_exact_same_layout(res, ty, N);
+    const bool shifted   = overlaps && !same_lay;
+
+    /* Pure GEMM with no bias/act/res -> direct cuBLASLt. */
+    if (!bias && act == 0 && !res) {
+        return bw_run_gemm_nt(a, ta, tb, ty, M, N, K, s, "bw_gemm_nt_bias");
     }
 
-    const int rc = bw_run_gemm_nt(a, ta, tb, ty, M, N, K, s, "bw_gemm_nt_bias");
-    if (rc != RAD_OK) return rc;
-    if (bias || act != 0 || res) {
-        const unsigned grid = static_cast<unsigned>((M * N + 255) / 256);
-        bw_gemm_bias_epilogue_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
-            ty->data, bw::make_view(ty),
-            bias ? bias->data : nullptr, bw::make_view(bias),
-            res ? res->data : nullptr, bw::make_view(res),
-            act, M, N);
-        return bw::check_cuda(cudaGetLastError());
+    /* Route ALL bias/act/res cases (including ViT in-place res == Y!) through cuBLASLt into an
+     * FP32 scratch tile buffer so: (1) acc + bias is rounded ONCE in FP32 matching ref_gemm.cpp,
+     * (2) res == Y stays 100% on Blackwell Tensor Cores, and (3) shifted partial overlaps snapshot
+     * res cleanly before any write to Y (zero cross-block data race). */
+    int64_t a_rs = 0;
+    const bool uniform_a = bw::is_uniform_2d(ta, K, &a_rs);
+    const int64_t lt_ws  = static_cast<int64_t>(kLtMinWsBytes);
+    const int64_t tmp_b  = (a->scratch && a->scratch_bytes > lt_ws)
+                         ? ((a->scratch_bytes - lt_ws) & ~static_cast<int64_t>(255)) : 0;
+    const int64_t tmp_f  = tmp_b / static_cast<int64_t>(sizeof(float));
+    const int64_t a_eb   = (rad_dtype_bits(ta->dtype) + 7) / 8;
+
+    if (uniform_a && tmp_f >= N && (!shifted || tmp_f >= 2 * M * N)) {
+        cudaStream_t cs = bw::to_cuda_stream(s);
+        float* tmp_ptr  = reinterpret_cast<float*>(static_cast<uint8_t*>(a->scratch) + lt_ws);
+        float* snap_ptr = nullptr;
+        if (shifted) {
+            snap_ptr = tmp_ptr + M * N;
+            bw::drain_stale_error("bw_gemm_nt_bias");
+            const unsigned sg = static_cast<unsigned>((M * N + 255) / 256);
+            bw_snapshot_res_f32_kernel<<<sg, 256, 0, cs>>>(res->data, bw::make_view(res), snap_ptr, M, N);
+            const int rcs = bw::check_cuda(cudaGetLastError());
+            if (rcs != RAD_OK) return rcs;
+        }
+        const int64_t m_chunk = shifted ? M : std::min<int64_t>(M, tmp_f / N);
+        RadArgs sub_a = *a;
+        sub_a.scratch       = a->scratch;
+        sub_a.scratch_bytes = lt_ws;
+        for (int64_t m0 = 0; m0 < M; m0 += m_chunk) {
+            const int64_t mc = std::min<int64_t>(m_chunk, M - m0);
+            RadTensor ta_sub {};
+            ta_sub.data      = static_cast<uint8_t*>(ta->data) + m0 * a_rs * a_eb;
+            ta_sub.dtype     = ta->dtype;
+            ta_sub.rank      = 2;
+            ta_sub.shape[0]  = mc;  ta_sub.shape[1]  = K;
+            ta_sub.stride[0] = a_rs; ta_sub.stride[1] = 1;
+
+            RadTensor t_tmp {};
+            t_tmp.data      = tmp_ptr;
+            t_tmp.dtype     = RAD_F32;
+            t_tmp.rank      = 2;
+            t_tmp.shape[0]  = mc; t_tmp.shape[1]  = N;
+            t_tmp.stride[0] = N;  t_tmp.stride[1] = 1;
+
+            const int rc = bw_run_gemm_nt(&sub_a, &ta_sub, tb, &t_tmp, mc, N, K, s, "bw_gemm_nt_bias");
+            if (rc != RAD_OK) return rc;
+            const unsigned eg = static_cast<unsigned>((mc * N + 255) / 256);
+            bw_gemm_bias_epilogue_f32_kernel<<<eg, 256, 0, cs>>>(
+                tmp_ptr, snap_ptr, ty->data, bw::make_view(ty),
+                bias ? bias->data : nullptr, bw::make_view(bias),
+                res ? res->data : nullptr, bw::make_view(res),
+                act, m0, mc, N);
+            const int rce = bw::check_cuda(cudaGetLastError());
+            if (rce != RAD_OK) return rce;
+        }
+        return RAD_OK;
     }
-    return RAD_OK;
+
+    if (shifted) return RAD_E_UNSUPPORTED;
+    bw::drain_stale_error("bw_gemm_nt_bias");
+    constexpr int kThreads = 256;
+    const int64_t warps = M * N;
+    const unsigned grid = static_cast<unsigned>((warps * 32 + kThreads - 1) / kThreads);
+    bw_gemm_nt_bias_fallback_kernel<<<grid, kThreads, 0, bw::to_cuda_stream(s)>>>(
+        ta->data, bw::make_view(ta), tb->data, bw::make_view(tb),
+        bias ? bias->data : nullptr, bw::make_view(bias),
+        res ? res->data : nullptr, bw::make_view(res), ty->data, bw::make_view(ty),
+        act, M, N, K);
+    return bw::check_cuda(cudaGetLastError());
 }
 
 extern "C" int bw_rad_gemm_nt_f32(const RadArgs* a, RadStream s) {

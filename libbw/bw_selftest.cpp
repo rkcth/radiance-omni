@@ -20,6 +20,7 @@
 #include "bw_iqr.h"
 
 #if defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA
+#include <cuda.h>
 #include <cuda_runtime.h>
 #else
 typedef void* cudaStream_t;
@@ -5630,50 +5631,55 @@ void test_wave_b2a_gemm_quant(const LoadedPlugin& bw, const LoadedPlugin& ref, c
             RadArgs ba { bt, 3, p, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
             ok = ok && launch_bw_ok(bw, "bw_quant_act_fp8", ba, s) && dQ.download(hQ_bw.data())
                     && dS.download(hSf_bw.data());
-            std::vector<float> dq_ref(M * N), dq_bw(M * N);
-            for (int64_t r = 0; r < M; ++r) {
-                for (int64_t c = 0; c < N; ++c) {
-                    const int64_t g = c / grp;
-                    dq_ref[r * N + c] = rad_fp8e4m3_to_f32(hQ_ref[r * N + c]) * hSf_ref[r * ngrp + g];
-                    dq_bw[r * N + c]  = rad_fp8e4m3_to_f32(hQ_bw[r * N + c])  * hSf_bw[r * ngrp + g];
-                }
-            }
-            const double dq_err = f32_rel_check(dq_ref, dq_bw, 0.15, 2e-2);
-            const double sc_err = f32_rel_check(hSf_ref, hSf_bw, ue8 ? 1e-6 : 1e-3, 1e-6);
-            report(lbl, "quant_act_fp8", ok && dq_err <= 1.0 && sc_err <= 1.0, std::max(dq_err, sc_err), 1.0);
+            const bool q_exact = (hQ_ref == hQ_bw);
+            const double sc_err = f32_rel_check(hSf_ref, hSf_bw, ue8 ? 1e-6 : 1e-5, 1e-6);
+            report(lbl, "quant_act_fp8", ok && q_exact && sc_err <= 1.0, q_exact ? sc_err : 2.0, 1.0);
         }
     }
 
-    /* 14g. bw_rmsnorm_quant_fp8: residual (INOUT) + wadd + out_bf16 */
-    {
+    /* 14g. bw_rmsnorm_quant_fp8: residual+out_bf16 AND in-place aliasing (res==out_bf16 & !res x==out_bf16) */
+    for (int mode = 0; mode < 3; ++mode) {
         const int64_t M = 6, N = 128, grp = 64, ngrp = N / grp;
         std::vector<uint16_t> hX(M * N), hRes0(M * N), hW(N);
         for (auto& v : hX)    v = rad_f32_to_bf16(rand_f32(2.0f));
         for (auto& v : hRes0) v = rad_f32_to_bf16(rand_f32(1.5f));
         for (auto& v : hW)    v = rad_f32_to_bf16(rand_f32(0.5f));
+        std::vector<uint16_t> hX_r = hX, hX_b = hX;
         std::vector<uint16_t> hRes_ref = hRes0, hRes_bw = hRes0, hOut_ref(M * N, 0), hOut_bw(M * N, 0);
         std::vector<uint8_t> hQ_ref(M * N), hQ_bw(M * N);
         std::vector<float> hS_ref(M * ngrp), hS_bw(M * ngrp);
         RadParam p[] = { P_I("M", M), P_I("n", N), P_F("eps", 1e-6), P_I("group", grp),
                          P_S("dtype", "bf16"), P_F("wadd", 1.0) };
-        RadTensor rt[] = { make_2d(hX.data(), RAD_BF16, M, N), make_2d(hRes_ref.data(), RAD_BF16, M, N),
+        RadTensor empty {};
+        RadTensor rt[] = { make_2d(hX_r.data(), RAD_BF16, M, N),
+                           (mode == 2) ? empty : make_2d(hRes_ref.data(), RAD_BF16, M, N),
                            make_1d(hW.data(), RAD_BF16, N), make_2d(hQ_ref.data(), RAD_F8E4M3, M, N),
-                           make_2d(hS_ref.data(), RAD_F32, M, ngrp), make_2d(hOut_ref.data(), RAD_BF16, M, N) };
+                           make_2d(hS_ref.data(), RAD_F32, M, ngrp),
+                           (mode == 1) ? make_2d(hRes_ref.data(), RAD_BF16, M, N)
+                                       : ((mode == 2) ? make_2d(hX_r.data(), RAD_BF16, M, N)
+                                                      : make_2d(hOut_ref.data(), RAD_BF16, M, N)) };
         RadArgs ra { rt, 6, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
         bool ok = launch_ref_ok(ref, "rmsnorm_quant_fp8", ra);
+        const char* lbl = (mode == 0) ? "bw_rmsnorm_quant_fp8"
+                        : ((mode == 1) ? "bw_rmsnorm_quant_fp8(alias-res==ob)" : "bw_rmsnorm_quant_fp8(alias-x==ob)");
         if (g_dry_run) {
-            report("bw_rmsnorm_quant_fp8[dry]", "rmsnorm_quant_fp8", ok, 0.0, 0.0);
+            report(lbl, "rmsnorm_quant_fp8", ok, 0.0, 0.0);
         } else {
-            DevBuf dX(hX.size() * 2), dR(hRes_bw.size() * 2), dW(hW.size() * 2),
+            DevBuf dX(hX_b.size() * 2), dR(hRes_bw.size() * 2), dW(hW.size() * 2),
                    dQ(hQ_bw.size()), dS(hS_bw.size() * 4), dO(hOut_bw.size() * 2);
-            ok = ok && dX.upload(hX.data()) && dR.upload(hRes_bw.data()) && dW.upload(hW.data()) && dQ.ok && dS.ok && dO.ok;
-            RadTensor bt[] = { make_2d(dX.ptr, RAD_BF16, M, N), make_2d(dR.ptr, RAD_BF16, M, N),
+            ok = ok && dX.upload(hX_b.data()) && dR.upload(hRes_bw.data()) && dW.upload(hW.data()) && dQ.ok && dS.ok && dO.ok;
+            RadTensor bt[] = { make_2d(dX.ptr, RAD_BF16, M, N),
+                               (mode == 2) ? empty : make_2d(dR.ptr, RAD_BF16, M, N),
                                make_1d(dW.ptr, RAD_BF16, N), make_2d(dQ.ptr, RAD_F8E4M3, M, N),
-                               make_2d(dS.ptr, RAD_F32, M, ngrp), make_2d(dO.ptr, RAD_BF16, M, N) };
+                               make_2d(dS.ptr, RAD_F32, M, ngrp),
+                               (mode == 1) ? make_2d(dR.ptr, RAD_BF16, M, N)
+                                           : ((mode == 2) ? make_2d(dX.ptr, RAD_BF16, M, N)
+                                                          : make_2d(dO.ptr, RAD_BF16, M, N)) };
             RadArgs ba { bt, 6, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
             ok = ok && launch_bw_ok(bw, "bw_rmsnorm_quant_fp8", ba, s)
-                    && dR.download(hRes_bw.data()) && dQ.download(hQ_bw.data())
-                    && dS.download(hS_bw.data()) && dO.download(hOut_bw.data());
+                    && dQ.download(hQ_bw.data()) && dS.download(hS_bw.data())
+                    && ((mode == 2) ? dX.download(hX_b.data()) : dR.download(hRes_bw.data()))
+                    && ((mode == 0) ? dO.download(hOut_bw.data()) : true);
             std::vector<float> dq_ref(M * N), dq_bw(M * N);
             for (int64_t r = 0; r < M; ++r) {
                 for (int64_t c = 0; c < N; ++c) {
@@ -5681,12 +5687,14 @@ void test_wave_b2a_gemm_quant(const LoadedPlugin& bw, const LoadedPlugin& ref, c
                     dq_bw[r * N + c]  = rad_fp8e4m3_to_f32(hQ_bw[r * N + c])  * hS_bw[r * ngrp + c / grp];
                 }
             }
-            const double e_res = bf16_ulp_check(hRes_ref, hRes_bw, 2.0, 5e-4);
-            const double e_out = bf16_ulp_check(hOut_ref, hOut_bw, 2.0, 5e-4);
-            const double e_dq  = f32_rel_check(dq_ref, dq_bw, 0.15, 2e-2);
+            const double e_out = (mode == 0) ? std::max(bf16_ulp_check(hRes_ref, hRes_bw, 2.0, 5e-4),
+                                                        bf16_ulp_check(hOut_ref, hOut_bw, 2.0, 5e-4))
+                               : ((mode == 1) ? bf16_ulp_check(hRes_ref, hRes_bw, 2.0, 5e-4)
+                                              : bf16_ulp_check(hX_r, hX_b, 2.0, 5e-4));
+            const double e_dq  = f32_rel_check(dq_ref, dq_bw, 2e-2, 5e-3);
             const double e_sc  = f32_rel_check(hS_ref, hS_bw, 2e-3, 1e-6);
-            const double worst = std::max({ e_res, e_out, e_dq, e_sc });
-            report("bw_rmsnorm_quant_fp8", "rmsnorm_quant_fp8", ok && worst <= 1.0, worst, 1.0);
+            const double worst = std::max({ e_out, e_dq, e_sc });
+            report(lbl, "rmsnorm_quant_fp8", ok && worst <= 1.0, worst, 1.0);
         }
     }
 
@@ -5725,7 +5733,7 @@ void test_wave_b2a_gemm_quant(const LoadedPlugin& bw, const LoadedPlugin& ref, c
                 }
             }
             const double e_out = sig ? 0.0 : bf16_ulp_check(hOut_ref, hOut_bw, 2.0, 5e-4);
-            const double e_dq  = f32_rel_check(dq_ref, dq_bw, 0.15, 2e-2);
+            const double e_dq  = f32_rel_check(dq_ref, dq_bw, 2e-2, 5e-3);
             const double e_sc  = f32_rel_check(hS_ref, hS_bw, 2e-3, 1e-6);
             const double worst = std::max({ e_out, e_dq, e_sc });
             report(lbl, "gated_quant_fp8", ok && worst <= 1.0, worst, 1.0);
@@ -5890,6 +5898,41 @@ void test_wave_b2a_ple_vision_elem(const LoadedPlugin& bw, const LoadedPlugin& r
             const bool eq = (hIds_r == hIds_b) && (hAh_r == hAh_b) && (hSt_r == hSt_b);
             report("bw_ngram_ids", "ngram_ids", ok && eq, eq ? 0.0 : 1.0, 0.0);
         }
+
+        /* 15c2. bw_ngram_ids ckpt_cut (ahead==empty, cu stops at ck=4 < rows, band M_p=M+A) */
+        {
+            const int64_t M2 = M + A;
+            std::vector<int32_t> hSt_r2 = hSt0, hSt_b2 = hSt0, hIds_r2(M2 * H, -1), hIds_b2(M2 * H, -1);
+            std::vector<int32_t> hCu2 = { 0, 4 }, hCi2 = { 1 }, hIn2 = { 0 };
+            RadTensor empty {};
+            RadParam p2[] = { P_I("M", M2), P_I("heads", H), P_I("ngram", ng), P_I("eos", eos) };
+            RadTensor rt2[] = { make_1d(hTok.data(), RAD_I32, M2), make_2d(hSt_r2.data(), RAD_I32, slots, W),
+                                make_1d(hCu2.data(), RAD_I32, 2), make_1d(hMul.data(), RAD_I64, ng),
+                                make_1d(hVs.data(), RAD_I64, H), make_1d(hOff.data(), RAD_I64, H),
+                                make_1d(hCi2.data(), RAD_I32, 1), make_1d(hIn2.data(), RAD_I32, 1),
+                                empty, make_2d(hIds_r2.data(), RAD_I32, M2, H), empty };
+            RadArgs ra2 { rt2, 11, p2, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            bool ok2 = launch_ref_ok(ref, "ngram_ids", ra2);
+            if (g_dry_run) {
+                report("bw_ngram_ids(ckpt-cut-no-ahead)[dry]", "ngram_ids", ok2, 0.0, 0.0);
+            } else {
+                DevBuf dTok(M2 * 4), dSt(hSt_b2.size() * 4), dCu(8), dMul(ng * 8), dVs(H * 8), dOff(H * 8),
+                       dCi(4), dIn(4), dIds(hIds_b2.size() * 4);
+                ok2 = ok2 && dTok.upload(hTok.data()) && dSt.upload(hSt_b2.data()) && dCu.upload(hCu2.data())
+                          && dMul.upload(hMul.data()) && dVs.upload(hVs.data()) && dOff.upload(hOff.data())
+                          && dCi.upload(hCi2.data()) && dIn.upload(hIn2.data()) && dIds.upload(hIds_b2.data());
+                RadTensor bt2[] = { make_1d(dTok.ptr, RAD_I32, M2), make_2d(dSt.ptr, RAD_I32, slots, W),
+                                    make_1d(dCu.ptr, RAD_I32, 2), make_1d(dMul.ptr, RAD_I64, ng),
+                                    make_1d(dVs.ptr, RAD_I64, H), make_1d(dOff.ptr, RAD_I64, H),
+                                    make_1d(dCi.ptr, RAD_I32, 1), make_1d(dIn.ptr, RAD_I32, 1),
+                                    empty, make_2d(dIds.ptr, RAD_I32, M2, H), empty };
+                RadArgs ba2 { bt2, 11, p2, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                ok2 = ok2 && launch_bw_ok(bw, "bw_ngram_ids", ba2, s) && dIds.download(hIds_b2.data())
+                          && dSt.download(hSt_b2.data());
+                const bool eq2 = (hIds_r2 == hIds_b2) && (hSt_r2 == hSt_b2);
+                report("bw_ngram_ids(ckpt-cut-no-ahead)", "ngram_ids", ok2 && eq2, eq2 ? 0.0 : 1.0, 0.0);
+            }
+        }
     }
 
     /* 15d. bw_grid_embed, bw_grid_embed_hw (+n_prefix), bw_grid_embed_pad */
@@ -5902,7 +5945,11 @@ void test_wave_b2a_ple_vision_elem(const LoadedPlugin& bw, const LoadedPlugin& r
         /* coord: (4, M) = {row, col, H, W} */
         std::vector<int32_t> hCoord(4 * M);
         for (int64_t m = 0; m < M; ++m) {
-            if (kind == 2 && m == 3) {
+            if (kind == 1 && m < npre) {
+                /* Exercise gr < 0 prefix-token branch in grid_embed_hw! */
+                hCoord[0 * M + m] = -1; hCoord[1 * M + m] = static_cast<int32_t>(m);
+                hCoord[2 * M + m] = 3;  hCoord[3 * M + m] = 4;
+            } else if (kind == 2 && m == 3) {
                 hCoord[0 * M + m] = -1; hCoord[1 * M + m] = 5; hCoord[2 * M + m] = 4; hCoord[3 * M + m] = 4;
             } else {
                 hCoord[0 * M + m] = static_cast<int32_t>(m % 3);
@@ -5943,7 +5990,8 @@ void test_wave_b2a_ple_vision_elem(const LoadedPlugin& bw, const LoadedPlugin& r
         std::vector<uint16_t> hY_r(M * N, 0), hY_b(M * N, 0);
         const char* op = cols ? "pool_cols" : "pool_rows";
         const char* kn = cols ? "bw_pool_cols" : "bw_pool_rows";
-        RadParam p[] = { P_I("M", M), P_I("n", N), P_I("k", K), P_F("mult", 0.5), P_S("dtype", "bf16") };
+        RadParam p[] = { P_I("M", cols ? M : (M * K)), P_I("n", cols ? (N * K) : N),
+                         P_I("k", K), P_F("mult", 0.5), P_S("dtype", "bf16") };
         RadTensor rt[] = { make_2d(hX.data(), RAD_BF16, cols ? M : (M * K), cols ? (N * K) : N),
                            make_2d(hY_r.data(), RAD_BF16, M, N) };
         RadArgs ra { rt, 2, p, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
@@ -6094,8 +6142,13 @@ void test_wave_b2a_attn_splitkv(const LoadedPlugin& bw, const LoadedPlugin& ref,
         RadArgs ra { rt, 8, p, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
         bool ok = launch_ref_ok(ref, "attn_paged", ra);
         const RadKernelInfo* kg = bw.find_kernel("bw_attn_paged");
+        /* Verify declare-time (a->t == nullptr, a->n_t == 0) scratch sizing activates Split-KV! */
+        RadParam dp[] = { P_I("q_len", 2048), P_I("head_dim", hd), P_I("gqa", gqa), P_I("n_head", nh),
+                          P_I("block_size", bs), P_I("max_seqs", 4), P_I("max_ctx", 4096) };
+        RadArgs decl_a { nullptr, 0, dp, 7, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        const size_t decl_sc  = (kg && kg->scratch) ? kg->scratch(&decl_a) : 0;
         const size_t sc_bytes = (kg && kg->scratch) ? kg->scratch(&ra) : 0;
-        ok = ok && (kg && kg->scratch) && (g_dry_run || sc_bytes > 0);
+        ok = ok && (kg && kg->scratch) && (g_dry_run || (decl_sc > 0 && sc_bytes > 0));
         if (g_dry_run) {
             report("bw_attn_paged(splitkv-1024-fp8)[dry]", "attn_paged", ok, 0.0, 0.0);
         } else {
@@ -6111,8 +6164,56 @@ void test_wave_b2a_attn_splitkv(const LoadedPlugin& bw, const LoadedPlugin& ref,
                                empty, make_3d(dO.ptr, RAD_BF16, M, nh, hd) };
             RadArgs ba { bt, 8, p, 8, dSc.ptr, static_cast<int64_t>(sc_bytes), nullptr, 0, 1, -1, 0 };
             ok = ok && launch_bw_ok(bw, "bw_attn_paged", ba, s) && dO.download(hO_b.data());
-            const double err = bf16_ulp_check(hO_r, hO_b, 2.0, 5e-3);
+            const double err = bf16_ulp_check(hO_r, hO_b, 2.0, 5e-4);
             report("bw_attn_paged(splitkv-1024-fp8)", "attn_paged", ok && err <= 1.0, err, 1.0);
+        }
+    }
+
+    /* 16a2. bw_attn_paged RAD_PHASE_MIXED (cu_seqlens[0] > 0 + Split-KV): decode rows 0..1 MUST remain untouched! */
+    {
+        const int64_t M = 8, nh = 4, nkvh = 2, gqa = 2, hd = 64, bs = 16, mb = 40, npages = 64;
+        std::vector<uint16_t> hQ(M * nh * hd), hKV(npages * nkvh * bs * 2 * hd);
+        for (auto& v : hQ)  v = rad_f32_to_bf16(rand_f32(1.2f));
+        for (auto& v : hKV) v = rad_f32_to_bf16(rand_f32(1.2f));
+        const uint16_t kSent = rad_f32_to_bf16(7.75f);
+        std::vector<uint16_t> hO_r(M * nh * hd, kSent), hO_b(M * nh * hd, kSent);
+        std::vector<int32_t> hBT(1 * mb, 0), hSeq = { 560 }, hCu = { 2, 6 }; /* rows 0,1 decode; 2..5 prefill; 6..7 pad */
+        for (int64_t i = 0; i < mb; ++i) hBT[i] = static_cast<int32_t>((i * 7 + 1) % npages);
+        RadParam p[] = { P_I("q_len", 4), P_I("head_dim", hd), P_I("gqa", gqa),
+                         P_I("block_size", bs), P_I("causal", 1), P_I("window", 0),
+                         P_S("q_dtype", "bf16"), P_S("kv_dtype", "bf16") };
+        RadTensor empty {};
+        RadTensor kv_t = make_4d(hKV.data(), RAD_BF16, npages, nkvh, bs, 2 * hd);
+        RadTensor rt[] = { make_3d(hQ.data(), RAD_BF16, M, nh, hd), kv_t,
+                           make_2d(hBT.data(), RAD_I32, 1, mb), make_1d(hSeq.data(), RAD_I32, 1),
+                           empty, empty, make_1d(hCu.data(), RAD_I32, 2),
+                           make_3d(hO_r.data(), RAD_BF16, M, nh, hd) };
+        RadArgs ra { rt, 8, p, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "attn_paged", ra);
+        const RadKernelInfo* kg = bw.find_kernel("bw_attn_paged");
+        const size_t sc_bytes = (kg && kg->scratch) ? kg->scratch(&ra) : 0;
+        if (g_dry_run) {
+            report("bw_attn_paged(mixed-cu0>0+splitkv)[dry]", "attn_paged", ok, 0.0, 0.0);
+        } else {
+            DevBuf dQ(hQ.size() * 2), dKV(hKV.size() * 2), dBT(hBT.size() * 4), dSq(4),
+                   dCu(8), dO(hO_b.size() * 2), dSc(sc_bytes > 0 ? sc_bytes : 1);
+            ok = ok && dQ.upload(hQ.data()) && dKV.upload(hKV.data()) && dBT.upload(hBT.data())
+                    && dSq.upload(hSeq.data()) && dCu.upload(hCu.data()) && dO.upload(hO_b.data()) && dSc.ok;
+            RadTensor bt[] = { make_3d(dQ.ptr, RAD_BF16, M, nh, hd),
+                               make_4d(dKV.ptr, RAD_BF16, npages, nkvh, bs, 2 * hd),
+                               make_2d(dBT.ptr, RAD_I32, 1, mb), make_1d(dSq.ptr, RAD_I32, 1),
+                               empty, empty, make_1d(dCu.ptr, RAD_I32, 2),
+                               make_3d(dO.ptr, RAD_BF16, M, nh, hd) };
+            RadArgs ba { bt, 8, p, 8, dSc.ptr, static_cast<int64_t>(sc_bytes), nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_attn_paged", ba, s) && dO.download(hO_b.data());
+            bool preserved = true;
+            for (int64_t r : { 0, 1, 6, 7 }) {
+                for (int64_t c = 0; c < nh * hd; ++c) {
+                    if (hO_b[r * nh * hd + c] != kSent) preserved = false;
+                }
+            }
+            const double err = bf16_ulp_check(hO_r, hO_b, 2.0, 5e-4);
+            report("bw_attn_paged(mixed-cu0>0+splitkv)", "attn_paged", ok && preserved && err <= 1.0, preserved ? err : 99.0, 1.0);
         }
     }
 
@@ -6308,13 +6409,13 @@ void test_wave_b2a_mla_qsa(const LoadedPlugin& bw, const LoadedPlugin& ref, cuda
         }
     }
 
-    /* 17d. bw_qsa_block_key: paged + YaRN + wadd */
+    /* 17d. bw_qsa_block_key: paged + YaRN + wadd + realistic long-context positions (65536..131072) */
     {
         const int64_t M = 4, N = 32, ratio = 4, rot = 16, npages = 6;
         std::vector<uint16_t> hK(M * ratio * N), hW(N), hO_r(npages * N, 0), hO_b(npages * N, 0);
         for (auto& v : hK) v = rad_f32_to_bf16(rand_f32(1.5f));
         for (auto& v : hW) v = rad_f32_to_bf16(rand_f32(0.5f));
-        std::vector<int32_t> hPg = { 5, 1, 3, 2 }, hPos = { 8, 12, 20, 28 };
+        std::vector<int32_t> hPg = { 5, 1, 3, 2 }, hPos = { 65536, 65540, 100000, 131072 };
         RadParam p[] = { P_I("M", M), P_I("n", N), P_I("ratio", ratio), P_I("rotary_dim", rot),
                          P_I("pos0", 8), P_I("block_size", ratio), P_F("eps", 1e-6), P_F("theta", 10000.0),
                          P_F("scale", 1.0), P_F("wadd", 1.0), P_S("dtype", "bf16"), P_S("mode", "neox"),
@@ -6360,7 +6461,7 @@ void test_wave_b2a_mla_qsa(const LoadedPlugin& bw, const LoadedPlugin& ref, cuda
             DevBuf dQ(hQ.size() * 2), dBK(hBK.size() * 2), dBT(hBT.size() * 4),
                    dCu((seqs + 1) * 4), dNc(seqs * 4), dSc(hSc_b.size() * 4);
             ok = ok && dQ.upload(hQ.data()) && dBK.upload(hBK.data()) && dBT.upload(hBT.data())
-                    && dCu.upload(hCu.data()) && dNc.upload(hNc.data()) && dSc.ok;
+                    && dCu.upload(hCu.data()) && dNc.upload(hNc.data()) && dSc.upload(hSc_b.data());
             RadTensor bt[] = { make_2d(dQ.ptr, RAD_BF16, M, H * N), make_2d(dBK.ptr, RAD_BF16, nb, N),
                                make_2d(dBT.ptr, RAD_I32, seqs, nb), make_1d(dCu.ptr, RAD_I32, seqs + 1),
                                make_1d(dNc.ptr, RAD_I32, seqs), make_2d(dSc.ptr, RAD_F32, M, nb) };
@@ -6371,30 +6472,36 @@ void test_wave_b2a_mla_qsa(const LoadedPlugin& bw, const LoadedPlugin& ref, cuda
         }
     }
 
-    /* 17f. bw_qsa_select: signed=1 + deliberate score ties + partial block */
-    {
-        const int64_t M = 5, nb = 12, topk = 4, ratio = 4, seqs = 2;
+    /* 17f. bw_qsa_select: multi-warp nb=128 + signed=0 & signed=1 + ties + dead pages + NaN/-inf + live<=topk */
+    for (int sgn = 0; sgn <= 1; ++sgn) {
+        const int64_t M = 5, nb = 128, topk = 8, ratio = 4, seqs = 2;
         std::vector<float> hSc(M * nb);
         for (int64_t m = 0; m < M; ++m) {
             for (int64_t b = 0; b < nb; ++b) {
-                /* Deliberate ties (quantized to 0.5 steps) + negative scores */
                 hSc[m * nb + b] = std::floor(rand_f32(4.0f) * 2.0f) * 0.5f;
             }
+            /* Inject NaN and -inf edge cases across multiple warps */
+            hSc[m * nb + 7]  = -std::numeric_limits<float>::infinity();
+            hSc[m * nb + 73] = std::numeric_limits<float>::quiet_NaN();
         }
         std::vector<int32_t> hBT(seqs * nb);
         for (int64_t i = 0; i < seqs * nb; ++i) hBT[i] = static_cast<int32_t>(100 + i);
-        std::vector<int32_t> hNc = { 9, 10 }, hPos = { 37, 38, 41, 42, 43 }, hCu = { 0, 2, 5 };
+        hBT[0 * nb + 5]  = -1;  /* dead page */
+        hBT[1 * nb + 65] = -1;  /* dead page in warp 2 */
+        /* Seq 0: nc=5 (<= topk branch!); Seq 1: nc=110 (> topk across 4 warps!) */
+        std::vector<int32_t> hNc = { 5, 110 }, hPos = { 21, 22, 441, 442, 443 }, hCu = { 0, 2, 5 };
         std::vector<int32_t> hSel_r(M * (topk + 1), -2), hSel_b(M * (topk + 1), -2),
                              hNsel_r(M, 0), hNsel_b(M, 0), hSu_r(M, 0), hSu_b(M, 0);
         RadParam p[] = { P_I("M", M), P_I("blocks", nb), P_I("topk", topk), P_I("ratio", ratio),
-                         P_I("seqs", seqs), P_I("signed", 1) };
+                         P_I("seqs", seqs), P_I("signed", sgn) };
         RadTensor rt[] = { make_2d(hSc.data(), RAD_F32, M, nb), make_2d(hBT.data(), RAD_I32, seqs, nb),
                            make_1d(hNc.data(), RAD_I32, seqs), make_1d(hPos.data(), RAD_I32, M),
                            make_1d(hCu.data(), RAD_I32, seqs + 1), make_2d(hSel_r.data(), RAD_I32, M, topk + 1),
                            make_1d(hNsel_r.data(), RAD_I32, M), make_1d(hSu_r.data(), RAD_I32, M) };
         RadArgs ra { rt, 8, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
         bool ok = launch_ref_ok(ref, "qsa_select", ra);
-        if (g_dry_run) { report("bw_qsa_select[dry]", "qsa_select", ok, 0.0, 0.0); }
+        const char* lbl = sgn ? "bw_qsa_select(nb128-signed)" : "bw_qsa_select(nb128-unsigned)";
+        if (g_dry_run) { report(lbl, "qsa_select", ok, 0.0, 0.0); }
         else {
             DevBuf dSc(hSc.size() * 4), dBT(hBT.size() * 4), dNc(seqs * 4), dPs(M * 4), dCu((seqs + 1) * 4),
                    dSl(hSel_b.size() * 4), dNs(M * 4), dSu(M * 4);
@@ -6408,7 +6515,7 @@ void test_wave_b2a_mla_qsa(const LoadedPlugin& bw, const LoadedPlugin& ref, cuda
             ok = ok && launch_bw_ok(bw, "bw_qsa_select", ba, s) && dSl.download(hSel_b.data())
                     && dNs.download(hNsel_b.data()) && dSu.download(hSu_b.data());
             const bool eq = (hSel_r == hSel_b) && (hNsel_r == hNsel_b) && (hSu_r == hSu_b);
-            report("bw_qsa_select", "qsa_select", ok && eq, eq ? 0.0 : 1.0, 0.0);
+            report(lbl, "qsa_select", ok && eq, eq ? 0.0 : 1.0, 0.0);
         }
     }
 
@@ -6488,6 +6595,86 @@ void test_wave_b2a_mla_qsa(const LoadedPlugin& bw, const LoadedPlugin& ref, cuda
             report("bw_qsa_work", "qsa_work", ok && eq, eq ? 0.0 : 1.0, 0.0);
         }
     }
+}
+
+/* ================================================================== 18. Live CUDA Driver VMM Smoke Test */
+
+void test_cuda_vmm_live(cudaStream_t s) {
+    if (g_dry_run) {
+        report("cuda_driver_vmm_live[dry]", nullptr, true, 0.0, 0.0);
+        return;
+    }
+#if defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA
+    void* lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
+    bool ok = (lib != nullptr);
+    auto fn_init    = lib ? reinterpret_cast<CUresult(*)(unsigned int)>(dlsym(lib, "cuInit")) : nullptr;
+    auto fn_dget    = lib ? reinterpret_cast<CUresult(*)(CUdevice*, int)>(dlsym(lib, "cuDeviceGet")) : nullptr;
+    auto fn_dattr   = lib ? reinterpret_cast<CUresult(*)(int*, CUdevice_attribute, CUdevice)>(dlsym(lib, "cuDeviceGetAttribute")) : nullptr;
+    auto fn_gran    = lib ? reinterpret_cast<CUresult(*)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags)>(dlsym(lib, "cuMemGetAllocationGranularity")) : nullptr;
+    auto fn_res     = lib ? reinterpret_cast<CUresult(*)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long)>(dlsym(lib, "cuMemAddressReserve")) : nullptr;
+    auto fn_free    = lib ? reinterpret_cast<CUresult(*)(CUdeviceptr, size_t)>(dlsym(lib, "cuMemAddressFree")) : nullptr;
+    auto fn_create  = lib ? reinterpret_cast<CUresult(*)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long)>(dlsym(lib, "cuMemCreate")) : nullptr;
+    auto fn_map     = lib ? reinterpret_cast<CUresult(*)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long)>(dlsym(lib, "cuMemMap")) : nullptr;
+    auto fn_unmap   = lib ? reinterpret_cast<CUresult(*)(CUdeviceptr, size_t)>(dlsym(lib, "cuMemUnmap")) : nullptr;
+    auto fn_rel     = lib ? reinterpret_cast<CUresult(*)(CUmemGenericAllocationHandle)>(dlsym(lib, "cuMemRelease")) : nullptr;
+    auto fn_acc     = lib ? reinterpret_cast<CUresult(*)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t)>(dlsym(lib, "cuMemSetAccess")) : nullptr;
+    ok = ok && fn_init && fn_dget && fn_dattr && fn_gran && fn_res && fn_free
+            && fn_create && fn_map && fn_unmap && fn_rel && fn_acc;
+    if (ok) {
+        int dev = 0;
+        CUdevice cdev = 0;
+        int vmm_ok = 0;
+        ok = (cudaGetDevice(&dev) == cudaSuccess) && (fn_init(0) == CUDA_SUCCESS)
+          && (fn_dget(&cdev, dev) == CUDA_SUCCESS)
+          && (fn_dattr(&vmm_ok, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cdev) == CUDA_SUCCESS)
+          && (vmm_ok != 0);
+        CUmemAllocationProp prop {};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = dev;
+        size_t gran = 0;
+        ok = ok && (fn_gran(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS) && (gran > 0);
+        if (ok) {
+            CUdeviceptr base = 0;
+            const size_t total = gran * 2;
+            ok = (fn_res(&base, total, gran, 0, 0) == CUDA_SUCCESS) && (base != 0);
+            if (ok) {
+                CUmemGenericAllocationHandle h0 = 0, h1 = 0;
+                const bool m0 = (fn_create(&h0, gran, &prop, 0) == CUDA_SUCCESS)
+                             && (fn_map(base, gran, 0, h0, 0) == CUDA_SUCCESS);
+                const bool m1 = m0 && (fn_create(&h1, gran, &prop, 0) == CUDA_SUCCESS)
+                             && (fn_map(base + gran, gran, 0, h1, 0) == CUDA_SUCCESS);
+                CUmemAccessDesc acc {};
+                acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                acc.location.id   = dev;
+                acc.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                ok = m1 && (fn_acc(base, total, &acc, 1) == CUDA_SUCCESS);
+                if (ok) {
+                    /* H2D -> D2H round-trip across both adjacent granules verifies RW accessibility. */
+                    std::vector<uint32_t> h_in(1024), h_out(1024, 0u);
+                    for (size_t i = 0; i < h_in.size(); ++i) h_in[i] = 0xA5000000u ^ static_cast<uint32_t>(i * 2654435761u);
+                    void* ptr_hi = reinterpret_cast<void*>(static_cast<uintptr_t>(base + gran));
+                    ok = (cudaMemcpyAsync(ptr_hi, h_in.data(), h_in.size() * 4, cudaMemcpyHostToDevice, s) == cudaSuccess)
+                      && (cudaMemcpyAsync(h_out.data(), ptr_hi, h_out.size() * 4, cudaMemcpyDeviceToHost, s) == cudaSuccess)
+                      && (cudaStreamSynchronize(s) == cudaSuccess)
+                      && (h_in == h_out);
+                }
+                /* Single coalesced cuMemUnmap across both adjacent mappings. */
+                if (m1) ok = (fn_unmap(base, total) == CUDA_SUCCESS) && ok;
+                else if (m0) (void)fn_unmap(base, gran);
+                if (h1) (void)fn_rel(h1);
+                if (h0) (void)fn_rel(h0);
+                ok = (fn_free(base, total) == CUDA_SUCCESS) && ok;
+            }
+        }
+    }
+    if (lib) dlclose(lib);
+    report("cuda_driver_vmm_live", nullptr, ok, ok ? 0.0 : 1.0, 0.0);
+#else
+    (void)s;
+    report("cuda_driver_vmm_live", nullptr, false, 1.0, 0.0);
+#endif
 }
 
 }  /* namespace */
@@ -6599,6 +6786,7 @@ int main(int argc, char** argv) {
     test_wave_b2a_attn_splitkv(bw, ref, s);
     test_wave_b2a_mla_qsa(bw, ref, s);
     test_cuda_event_error_hygiene(bw, s);
+    test_cuda_vmm_live(s);
 
     /* Assert 100% op coverage AND (on live GPU) 100% kernel-row coverage! */
     bool full_cov = true;

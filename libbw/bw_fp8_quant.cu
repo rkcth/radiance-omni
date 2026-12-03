@@ -1,10 +1,12 @@
 /* bw_fp8_quant.cu -- FP8 activation quantizers & scaled embedding lookup for Blackwell sm_120.
  *
  * Implements:
- *   - bw_quant_act_fp8      (quant_act_fp8: group-scaled E4M3 with optional ue8m0 power-of-two ceil)
- *   - bw_rmsnorm_quant_fp8  (rmsnorm_quant_fp8: fused [residual add +] RMSNorm + bf16-round + FP8/I8 quant)
- *   - bw_gated_quant_fp8    (gated_quant_fp8: fused silu/sigmoid gate*up + bf16-round + FP8/I8 quant)
- *   - bw_embed_lookup_q     (embed_lookup_q: scaled embedding gather, supporting E4M3/BF16/F16/F32 tables)
+ *   - bw_quant_act_fp8      (quant_act_fp8: warp-per-group register-cached E4M3 + ue8m0)
+ *   - bw_rmsnorm_quant_fp8  (rmsnorm_quant_fp8: fused [residual add +] RMSNorm + bf16-round +
+ *                            warp-parallel single-pass FP8/I8 quant; 100% safe on res/x == out_bf16)
+ *   - bw_gated_quant_fp8    (gated_quant_fp8: warp-per-group single-pass silu/sigmoid + FP8/I8 quant;
+ *                            100% safe on out_bf16 aliasing gate_up)
+ *   - bw_embed_lookup_q     (embed_lookup_q: table-scaled E4M3/BF16/F16/F32 embedding gather)
  */
 #include "bw_common.cuh"
 
@@ -14,9 +16,18 @@
 namespace {
 
 constexpr int kQuantThreads = 256;
+constexpr int kWarpMaxGrp   = 256;  /* 8 floats/lane -> 0 SMEM, 0 barriers, single load pass */
 
 __device__ __forceinline__ float bw_sigmoid_f(float x) {
     return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float bw_warp_max_f32(float v) {
+    for (int off = 16; off > 0; off >>= 1) {
+        const float o = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        if (o > v) v = o;
+    }
+    return v;
 }
 
 __device__ __forceinline__ void bw_store_q8_code(uint32_t qdt, void* q, int64_t off, float c) {
@@ -33,12 +44,67 @@ __device__ __forceinline__ void bw_store_q8_code(uint32_t qdt, void* q, int64_t 
 
 /* ================================================================== 1. quant_act_fp8 */
 
-/* 1 block per (row, group) -> high occupancy across both rows and groups. */
-__global__ void bw_quant_act_fp8_kernel(const void* x, bw::TensorView xv,
-                                        void* q, bw::TensorView qv,
-                                        void* sc_out, bw::TensorView sv,
-                                        int64_t rows, int64_t n, int64_t g, int64_t ngrp,
-                                        int ue8m0) {
+/* Fast path: 1 warp per (row, group) for g <= 256 (single DRAM read, register-cached, 0 barriers). */
+__global__ void bw_quant_act_fp8_warp_kernel(const void* x, bw::TensorView xv,
+                                             void* q, bw::TensorView qv,
+                                             void* sc_out, bw::TensorView sv,
+                                             int64_t rows, int64_t n, int64_t g, int64_t ngrp,
+                                             int ue8m0) {
+    const int64_t wid  = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const int     lane = threadIdx.x & 31;
+    if (wid >= rows * ngrp) return;
+
+    const int64_t r   = wid / ngrp;
+    const int64_t gi  = wid % ngrp;
+    const int64_t k0  = gi * g;
+    const int64_t k1  = (k0 + g < n) ? (k0 + g) : n;
+    const int64_t len = k1 - k0;
+    const int64_t xb  = bw::rowoff(xv, r, n), xs = bw::laststride(xv);
+    const int64_t qb  = bw::rowoff(qv, r, n), qs = bw::laststride(qv);
+
+    float reg[8];
+    float am = 0.0f;
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        const int64_t i = static_cast<int64_t>(it) * 32 + lane;
+        if (i < len) {
+            const float v = bw::ld_dt(xv.dtype, x, xb + (k0 + i) * xs);
+            reg[it] = v;
+            const float av = fabsf(v);
+            if (av > am) am = av;
+        } else {
+            reg[it] = 0.0f;
+        }
+    }
+    const float mx = bw_warp_max_f32(am);
+    constexpr float kTop = 448.0f;
+    const float sc = (mx > 0.0f)
+        ? (ue8m0 ? bw::ue8m0_ceil(mx * (1.0f / kTop)) : (mx * (1.0f / kTop)))
+        : 1.0f;
+    /* Keep inv = 1/sc (including inf on subnormals) to match ref_common.h:633 saturation. */
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        const int64_t i = static_cast<int64_t>(it) * 32 + lane;
+        if (i < len) {
+            float c = reg[it] * inv;
+            if (c > kTop)  c = kTop;
+            if (c < -kTop) c = -kTop;
+            bw::st_dt(qv.dtype, q, qb + (k0 + i) * qs, c);
+        }
+    }
+    if (lane == 0) {
+        bw::st_dt(sv.dtype, sc_out, bw::rowoff(sv, r, ngrp) + gi * bw::laststride(sv), sc);
+    }
+}
+
+/* Generic fallback for g > 256 (1 block per (row, group)). */
+__global__ void bw_quant_act_fp8_block_kernel(const void* x, bw::TensorView xv,
+                                              void* q, bw::TensorView qv,
+                                              void* sc_out, bw::TensorView sv,
+                                              int64_t rows, int64_t n, int64_t g, int64_t ngrp,
+                                              int ue8m0) {
     const int64_t blk = static_cast<int64_t>(blockIdx.x);
     const int64_t r   = blk / ngrp;
     const int64_t gi  = blk % ngrp;
@@ -47,10 +113,8 @@ __global__ void bw_quant_act_fp8_kernel(const void* x, bw::TensorView xv,
     const int64_t k0  = gi * g;
     const int64_t k1  = (k0 + g < n) ? (k0 + g) : n;
     const int64_t len = k1 - k0;
-    const int64_t xb  = bw::rowoff(xv, r, n);
-    const int64_t xs  = bw::laststride(xv);
-    const int64_t qb  = bw::rowoff(qv, r, n);
-    const int64_t qs  = bw::laststride(qv);
+    const int64_t xb  = bw::rowoff(xv, r, n), xs = bw::laststride(xv);
+    const int64_t qb  = bw::rowoff(qv, r, n), qs = bw::laststride(qv);
 
     float am = 0.0f;
     for (int64_t i = threadIdx.x; i < len; i += kQuantThreads) {
@@ -62,14 +126,13 @@ __global__ void bw_quant_act_fp8_kernel(const void* x, bw::TensorView xv,
     const float sc = (mx > 0.0f)
         ? (ue8m0 ? bw::ue8m0_ceil(mx * (1.0f / kTop)) : (mx * (1.0f / kTop)))
         : 1.0f;
-    float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    if (!isfinite(inv)) inv = 0.0f;
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
 
     for (int64_t i = threadIdx.x; i < len; i += kQuantThreads) {
         float c = bw::ld_dt(xv.dtype, x, xb + (k0 + i) * xs) * inv;
         if (c > kTop)  c = kTop;
         if (c < -kTop) c = -kTop;
-        bw_store_q8_code(qv.dtype, q, qb + (k0 + i) * qs, c);
+        bw::st_dt(qv.dtype, q, qb + (k0 + i) * qs, c);
     }
     if (threadIdx.x == 0) {
         bw::st_dt(sv.dtype, sc_out, bw::rowoff(sv, r, ngrp) + gi * bw::laststride(sv), sc);
@@ -78,8 +141,11 @@ __global__ void bw_quant_act_fp8_kernel(const void* x, bw::TensorView xv,
 
 /* ================================================================== 2. rmsnorm_quant_fp8 */
 
-/* 1 block per row: optional in-place residual add, RMSNorm -> bf16-round -> optional out_bf16 +
- * per-group FP8 E4M3 or INT8 quantization. Matches ref_rmsnorm_quant_fp8 (ref_quant.cpp:552). */
+/* 1 block (8 warps) per row:
+ *   Pass 1: optional residual add + full-row variance -> rinv.
+ *   Pass 2: for g <= 256, 8 warps process 8 groups in parallel in registers (0 barriers, 1 read of
+ *           res/x, 100% safe when res == out_bf16 or !res && x == out_bf16!).
+ *           For g > 256, defers out_bf16 store until Pass 2b so res/x is never clobbered mid-pass. */
 __global__ void bw_rmsnorm_quant_fp8_kernel(const void* x, bw::TensorView xv,
                                             void* res, bw::TensorView rv,
                                             const void* w, bw::TensorView wv,
@@ -100,7 +166,6 @@ __global__ void bw_rmsnorm_quant_fp8_kernel(const void* x, bw::TensorView xv,
     const int64_t obb = ob ? bw::rowoff(obv, r, n) : 0;
     const int64_t obs = ob ? bw::laststride(obv)   : 1;
 
-    /* Pass 1: optional residual add (narrowed to res->dtype before variance, matching libref) + ss. */
     float ss_acc = 0.0f;
     for (int64_t i = threadIdx.x; i < n; i += kQuantThreads) {
         float val = bw::ld_dt(xv.dtype, x, xb + i * xs);
@@ -115,7 +180,56 @@ __global__ void bw_rmsnorm_quant_fp8_kernel(const void* x, bw::TensorView xv,
     const float rinv   = rsqrtf(ss_tot / static_cast<float>(n) + eps);
     const float top    = (qv.dtype == RAD_I8) ? 127.0f : 448.0f;
 
-    /* Pass 2: group-by-group norm -> bf16 narrow -> optional ob store -> absmax -> q & scale store. */
+    if (g <= kWarpMaxGrp) {
+        const int wid  = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        for (int64_t gi = wid; gi < ngrp; gi += (kQuantThreads >> 5)) {
+            const int64_t k0  = gi * g;
+            const int64_t k1  = (k0 + g < n) ? (k0 + g) : n;
+            const int64_t len = k1 - k0;
+
+            float reg[8];
+            float am = 0.0f;
+#pragma unroll
+            for (int it = 0; it < 8; ++it) {
+                const int64_t i = static_cast<int64_t>(it) * 32 + lane;
+                if (i < len) {
+                    const int64_t c = k0 + i;
+                    const float src_v = res ? bw::ld_dt(rv.dtype, res, rb + c * rs_)
+                                            : bw::ld_dt(xv.dtype, x, xb + c * xs);
+                    const float wn = bw::ld_dt(wv.dtype, w, c * ws) + wadd;
+                    const float nv = bw::bf16_to_f32(bw::f32_to_bf16(src_v * rinv * wn));
+                    reg[it] = nv;
+                    const float av = fabsf(nv);
+                    if (av > am) am = av;
+                } else {
+                    reg[it] = 0.0f;
+                }
+            }
+            const float mx  = bw_warp_max_f32(am);
+            const float sc  = (mx > 0.0f) ? (mx * (1.0f / top)) : 1.0f;
+            const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+
+#pragma unroll
+            for (int it = 0; it < 8; ++it) {
+                const int64_t i = static_cast<int64_t>(it) * 32 + lane;
+                if (i < len) {
+                    const int64_t c = k0 + i;
+                    if (ob) bw::st_dt(obv.dtype, ob, obb + c * obs, reg[it]);
+                    float cv = reg[it] * inv;
+                    if (cv > top)  cv = top;
+                    if (cv < -top) cv = -top;
+                    bw_store_q8_code(qv.dtype, q, qb + c * qs, cv);
+                }
+            }
+            if (lane == 0) {
+                bw::st_dt(sv.dtype, sc_out, sb + gi * ss, sc);
+            }
+        }
+        return;
+    }
+
+    /* Large-group fallback (g > 256): defer ob store to Loop 2 so res/x == ob never aliases Loop 1->2! */
     for (int64_t gi = 0; gi < ngrp; ++gi) {
         const int64_t k0  = gi * g;
         const int64_t k1  = (k0 + g < n) ? (k0 + g) : n;
@@ -128,14 +242,12 @@ __global__ void bw_rmsnorm_quant_fp8_kernel(const void* x, bw::TensorView xv,
                                     : bw::ld_dt(xv.dtype, x, xb + c * xs);
             const float wn = bw::ld_dt(wv.dtype, w, c * ws) + wadd;
             const float nv = bw::bf16_to_f32(bw::f32_to_bf16(src_v * rinv * wn));
-            if (ob) bw::st_dt(obv.dtype, ob, obb + c * obs, nv);
             const float av = fabsf(nv);
             if (av > am) am = av;
         }
-        const float mx = bw::block_max_f32<kQuantThreads>(am);
-        const float sc = (mx > 0.0f) ? (mx * (1.0f / top)) : 1.0f;
-        float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-        if (!isfinite(inv)) inv = 0.0f;
+        const float mx  = bw::block_max_f32<kQuantThreads>(am);
+        const float sc  = (mx > 0.0f) ? (mx * (1.0f / top)) : 1.0f;
+        const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
 
         for (int64_t i = threadIdx.x; i < len; i += kQuantThreads) {
             const int64_t c = k0 + i;
@@ -143,6 +255,7 @@ __global__ void bw_rmsnorm_quant_fp8_kernel(const void* x, bw::TensorView xv,
                                     : bw::ld_dt(xv.dtype, x, xb + c * xs);
             const float wn = bw::ld_dt(wv.dtype, w, c * ws) + wadd;
             const float nv = bw::bf16_to_f32(bw::f32_to_bf16(src_v * rinv * wn));
+            if (ob) bw::st_dt(obv.dtype, ob, obb + c * obs, nv);
             float cv = nv * inv;
             if (cv > top)  cv = top;
             if (cv < -top) cv = -top;
@@ -157,13 +270,74 @@ __global__ void bw_rmsnorm_quant_fp8_kernel(const void* x, bw::TensorView xv,
 
 /* ================================================================== 3. gated_quant_fp8 */
 
-/* 1 block per (row, group): fused silu/sigmoid(gate)*up -> bf16 round -> optional ob + FP8/I8 quant. */
-__global__ void bw_gated_quant_fp8_kernel(const void* gu, bw::TensorView guv,
-                                          void* q, bw::TensorView qv,
-                                          void* sc_out, bw::TensorView sv,
-                                          void* ob, bw::TensorView obv,
-                                          int64_t rows, int64_t n, int64_t g, int64_t ngrp,
-                                          int act) {
+/* Fast path: 1 warp per (row, group) for g <= 256 (single expf pass, register-cached, alias-safe). */
+__global__ void bw_gated_quant_fp8_warp_kernel(const void* gu, bw::TensorView guv,
+                                               void* q, bw::TensorView qv,
+                                               void* sc_out, bw::TensorView sv,
+                                               void* ob, bw::TensorView obv,
+                                               int64_t rows, int64_t n, int64_t g, int64_t ngrp,
+                                               int act) {
+    const int64_t wid  = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const int     lane = threadIdx.x & 31;
+    if (wid >= rows * ngrp) return;
+
+    const int64_t r   = wid / ngrp;
+    const int64_t gi  = wid % ngrp;
+    const int64_t k0  = gi * g;
+    const int64_t k1  = (k0 + g < n) ? (k0 + g) : n;
+    const int64_t len = k1 - k0;
+    const int64_t gb  = bw::rowoff(guv, r, 2 * n), gs = bw::laststride(guv);
+    const int64_t qb  = bw::rowoff(qv, r, n),      qs = bw::laststride(qv);
+    const int64_t obb = ob ? bw::rowoff(obv, r, n) : 0;
+    const int64_t obs = ob ? bw::laststride(obv)   : 1;
+    const float   top = (qv.dtype == RAD_I8) ? 127.0f : 448.0f;
+
+    float reg[8];
+    float am = 0.0f;
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        const int64_t i = static_cast<int64_t>(it) * 32 + lane;
+        if (i < len) {
+            const int64_t c = k0 + i;
+            const float gt  = bw::ld_dt(guv.dtype, gu, gb + c * gs);
+            const float up  = bw::ld_dt(guv.dtype, gu, gb + (n + c) * gs);
+            const float sg  = bw_sigmoid_f(gt);
+            const float val = bw::bf16_to_f32(bw::f32_to_bf16((act == 0 ? gt * sg : sg) * up));
+            reg[it] = val;
+            const float av = fabsf(val);
+            if (av > am) am = av;
+        } else {
+            reg[it] = 0.0f;
+        }
+    }
+    const float mx  = bw_warp_max_f32(am);
+    const float sc  = (mx > 0.0f) ? (mx * (1.0f / top)) : 1.0f;
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        const int64_t i = static_cast<int64_t>(it) * 32 + lane;
+        if (i < len) {
+            const int64_t c = k0 + i;
+            if (ob) bw::st_dt(obv.dtype, ob, obb + c * obs, reg[it]);
+            float cv = reg[it] * inv;
+            if (cv > top)  cv = top;
+            if (cv < -top) cv = -top;
+            bw_store_q8_code(qv.dtype, q, qb + c * qs, cv);
+        }
+    }
+    if (lane == 0) {
+        bw::st_dt(sv.dtype, sc_out, bw::rowoff(sv, r, ngrp) + gi * bw::laststride(sv), sc);
+    }
+}
+
+/* Generic fallback for g > 256 (defers ob store to Pass 2 so ob aliasing gu never corrupts). */
+__global__ void bw_gated_quant_fp8_block_kernel(const void* gu, bw::TensorView guv,
+                                                void* q, bw::TensorView qv,
+                                                void* sc_out, bw::TensorView sv,
+                                                void* ob, bw::TensorView obv,
+                                                int64_t rows, int64_t n, int64_t g, int64_t ngrp,
+                                                int act) {
     const int64_t blk = static_cast<int64_t>(blockIdx.x);
     const int64_t r   = blk / ngrp;
     const int64_t gi  = blk % ngrp;
@@ -180,26 +354,25 @@ __global__ void bw_gated_quant_fp8_kernel(const void* gu, bw::TensorView guv,
 
     float am = 0.0f;
     for (int64_t i = threadIdx.x; i < len; i += kQuantThreads) {
-        const int64_t c  = k0 + i;
-        const float gt   = bw::ld_dt(guv.dtype, gu, gb + c * gs);
-        const float up   = bw::ld_dt(guv.dtype, gu, gb + (n + c) * gs);
-        const float sg   = bw_sigmoid_f(gt);
-        const float val  = bw::bf16_to_f32(bw::f32_to_bf16((act == 0 ? gt * sg : sg) * up));
-        if (ob) bw::st_dt(obv.dtype, ob, obb + c * obs, val);
-        const float av = fabsf(val);
+        const int64_t c = k0 + i;
+        const float gt  = bw::ld_dt(guv.dtype, gu, gb + c * gs);
+        const float up  = bw::ld_dt(guv.dtype, gu, gb + (n + c) * gs);
+        const float sg  = bw_sigmoid_f(gt);
+        const float val = bw::bf16_to_f32(bw::f32_to_bf16((act == 0 ? gt * sg : sg) * up));
+        const float av  = fabsf(val);
         if (av > am) am = av;
     }
-    const float mx = bw::block_max_f32<kQuantThreads>(am);
-    const float sc = (mx > 0.0f) ? (mx * (1.0f / top)) : 1.0f;
-    float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    if (!isfinite(inv)) inv = 0.0f;
+    const float mx  = bw::block_max_f32<kQuantThreads>(am);
+    const float sc  = (mx > 0.0f) ? (mx * (1.0f / top)) : 1.0f;
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
 
     for (int64_t i = threadIdx.x; i < len; i += kQuantThreads) {
-        const int64_t c  = k0 + i;
-        const float gt   = bw::ld_dt(guv.dtype, gu, gb + c * gs);
-        const float up   = bw::ld_dt(guv.dtype, gu, gb + (n + c) * gs);
-        const float sg   = bw_sigmoid_f(gt);
-        const float val  = bw::bf16_to_f32(bw::f32_to_bf16((act == 0 ? gt * sg : sg) * up));
+        const int64_t c = k0 + i;
+        const float gt  = bw::ld_dt(guv.dtype, gu, gb + c * gs);
+        const float up  = bw::ld_dt(guv.dtype, gu, gb + (n + c) * gs);
+        const float sg  = bw_sigmoid_f(gt);
+        const float val = bw::bf16_to_f32(bw::f32_to_bf16((act == 0 ? gt * sg : sg) * up));
+        if (ob) bw::st_dt(obv.dtype, ob, obb + c * obs, val);
         float cv = val * inv;
         if (cv > top)  cv = top;
         if (cv < -top) cv = -top;
@@ -244,8 +417,7 @@ extern "C" int bw_rad_quant_act_fp8(const RadArgs* a, RadStream s) {
     const RadTensor* q  = rad_arg_in(a, 1);
     const RadTensor* sc = rad_arg_in(a, 2);
     if (!x || !q || !sc) return RAD_E_INVAL;
-    if (!bw::is_float_dt(x->dtype) || !bw::is_float_dt(sc->dtype) ||
-        (q->dtype != RAD_F8E4M3 && q->dtype != RAD_I8))
+    if (!bw::is_float_dt(x->dtype) || !bw::is_float_dt(sc->dtype) || q->dtype != RAD_F8E4M3)
         return RAD_E_DTYPE;
 
     const int64_t n = rad_args_geti_or(a, "n", 0);
@@ -260,41 +432,52 @@ extern "C" int bw_rad_quant_act_fp8(const RadArgs* a, RadStream s) {
     const int ue8m0 = rad_args_geti_or(a, "ue8m0", 0) != 0 ? 1 : 0;
 
     bw::drain_stale_error("bw_quant_act_fp8");
-    const unsigned grid = static_cast<unsigned>(rows * ngrp);
-    bw_quant_act_fp8_kernel<<<grid, kQuantThreads, 0, bw::to_cuda_stream(s)>>>(
-        x->data, bw::make_view(x), q->data, bw::make_view(q),
-        sc->data, bw::make_view(sc), rows, n, g, ngrp, ue8m0);
+    cudaStream_t cs = bw::to_cuda_stream(s);
+    if (g <= kWarpMaxGrp) {
+        const int64_t warps = rows * ngrp;
+        const unsigned grid = static_cast<unsigned>((warps * 32 + kQuantThreads - 1) / kQuantThreads);
+        bw_quant_act_fp8_warp_kernel<<<grid, kQuantThreads, 0, cs>>>(
+            x->data, bw::make_view(x), q->data, bw::make_view(q),
+            sc->data, bw::make_view(sc), rows, n, g, ngrp, ue8m0);
+    } else {
+        const unsigned grid = static_cast<unsigned>(rows * ngrp);
+        bw_quant_act_fp8_block_kernel<<<grid, kQuantThreads, 0, cs>>>(
+            x->data, bw::make_view(x), q->data, bw::make_view(q),
+            sc->data, bw::make_view(sc), rows, n, g, ngrp, ue8m0);
+    }
     return bw::check_cuda(cudaGetLastError());
 }
 
 extern "C" int bw_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 5) return RAD_E_INVAL;
     const RadTensor* x   = rad_arg_in(a, 0);
-    const RadTensor* res = rad_arg_in(a, 1);
+    const RadTensor* res = rad_arg_in(a, 1);  /* optional */
     const RadTensor* w   = rad_arg_in(a, 2);
     const RadTensor* q   = rad_arg_in(a, 3);
     const RadTensor* sc  = rad_arg_in(a, 4);
-    const RadTensor* ob  = (a->n_t > 5) ? rad_arg_in(a, 5) : nullptr;
+    const RadTensor* ob  = (a->n_t > 5) ? rad_arg_in(a, 5) : nullptr;  /* optional */
     if (!x || !w || !q || !sc) return RAD_E_INVAL;
     if (!bw::is_float_dt(x->dtype) || !bw::is_float_dt(w->dtype) || !bw::is_float_dt(sc->dtype) ||
         (q->dtype != RAD_F8E4M3 && q->dtype != RAD_I8))
         return RAD_E_DTYPE;
     if (res && !bw::is_float_dt(res->dtype)) return RAD_E_DTYPE;
-    if (ob && !bw::is_float_dt(ob->dtype)) return RAD_E_DTYPE;
+    if (ob  && !bw::is_float_dt(ob->dtype))  return RAD_E_DTYPE;
 
-    const int64_t n    = rad_args_geti_or(a, "n", w->rank ? w->shape[w->rank - 1] : 0);
-    const float   eps  = static_cast<float>(rad_args_getf_or(a, "eps", 1e-6));
-    const float   wadd = static_cast<float>(rad_args_getf_or(a, "wadd", 0.0));
+    const int64_t n = rad_args_geti_or(a, "n", 0);
     if (n <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rad_tensor_numel(x) / n;
+    if (rows <= 0 || rad_tensor_numel(w) < n || rad_tensor_numel(q) < rows * n)
+        return RAD_E_SHAPE;
+    if (res && rad_tensor_numel(res) < rows * n) return RAD_E_SHAPE;
+    if (ob  && rad_tensor_numel(ob)  < rows * n) return RAD_E_SHAPE;
+
     int64_t g = rad_args_geti_or(a, "group", 0);
     if (g <= 0 || g > n) g = n;
     const int64_t ngrp = (n + g - 1) / g;
-    const int64_t rows = rad_tensor_numel(x) / n;
-    if (rows <= 0 || rad_tensor_numel(q) < rows * n || rad_tensor_numel(sc) < rows * ngrp ||
-        rad_tensor_numel(w) < n)
-        return RAD_E_SHAPE;
-    if (res && rad_tensor_numel(res) < rows * n) return RAD_E_SHAPE;
-    if (ob && rad_tensor_numel(ob) < rows * n) return RAD_E_SHAPE;
+    if (rad_tensor_numel(sc) < rows * ngrp) return RAD_E_SHAPE;
+
+    const float eps  = static_cast<float>(rad_args_getf_or(a, "eps", 1e-6));
+    const float wadd = static_cast<float>(rad_args_getf_or(a, "wadd", 0.0));
 
     bw::drain_stale_error("bw_rmsnorm_quant_fp8");
     const unsigned grid = static_cast<unsigned>(rows);
@@ -321,31 +504,39 @@ extern "C" int bw_rad_gated_quant_fp8(const RadArgs* a, RadStream s) {
         return RAD_E_DTYPE;
     if (ob && !bw::is_float_dt(ob->dtype)) return RAD_E_DTYPE;
 
+    const char* act_s = rad_args_gets_or(a, "act", "silu");
+    int act = 0;
+    if (std::strcmp(act_s, "silu") == 0)         act = 0;
+    else if (std::strcmp(act_s, "sigmoid") == 0) act = 1;
+    else return RAD_E_UNSUPPORTED;
+
     const int64_t n = rad_args_geti_or(a, "n", 0);
     if (n <= 0) return RAD_E_SHAPE;
-    const char* act_s = rad_args_gets_or(a, "act", nullptr);
-    int act = static_cast<int>(rad_args_geti_or(a, "mode", 0));
-    if (act_s) {
-        if (std::strcmp(act_s, "silu") == 0)         act = 0;
-        else if (std::strcmp(act_s, "sigmoid") == 0) act = 1;
-        else return RAD_E_INVAL;
-    }
-    if (act != 0 && act != 1) return RAD_E_INVAL;
+    const int64_t rows = rad_tensor_numel(gu) / (2 * n);
+    if (rows <= 0 || rad_tensor_numel(q) < rows * n) return RAD_E_SHAPE;
+    if (ob && rad_tensor_numel(ob) < rows * n) return RAD_E_SHAPE;
 
     int64_t g = rad_args_geti_or(a, "group", 0);
     if (g <= 0 || g > n) g = n;
     const int64_t ngrp = (n + g - 1) / g;
-    const int64_t rows = rad_tensor_numel(gu) / (2 * n);
-    if (rows <= 0 || rad_tensor_numel(q) < rows * n || rad_tensor_numel(sc) < rows * ngrp)
-        return RAD_E_SHAPE;
-    if (ob && rad_tensor_numel(ob) < rows * n) return RAD_E_SHAPE;
+    if (rad_tensor_numel(sc) < rows * ngrp) return RAD_E_SHAPE;
 
     bw::drain_stale_error("bw_gated_quant_fp8");
-    const unsigned grid = static_cast<unsigned>(rows * ngrp);
-    bw_gated_quant_fp8_kernel<<<grid, kQuantThreads, 0, bw::to_cuda_stream(s)>>>(
-        gu->data, bw::make_view(gu), q->data, bw::make_view(q),
-        sc->data, bw::make_view(sc), ob ? ob->data : nullptr, bw::make_view(ob),
-        rows, n, g, ngrp, act);
+    cudaStream_t cs = bw::to_cuda_stream(s);
+    if (g <= kWarpMaxGrp) {
+        const int64_t warps = rows * ngrp;
+        const unsigned grid = static_cast<unsigned>((warps * 32 + kQuantThreads - 1) / kQuantThreads);
+        bw_gated_quant_fp8_warp_kernel<<<grid, kQuantThreads, 0, cs>>>(
+            gu->data, bw::make_view(gu), q->data, bw::make_view(q),
+            sc->data, bw::make_view(sc), ob ? ob->data : nullptr, bw::make_view(ob),
+            rows, n, g, ngrp, act);
+    } else {
+        const unsigned grid = static_cast<unsigned>(rows * ngrp);
+        bw_gated_quant_fp8_block_kernel<<<grid, kQuantThreads, 0, cs>>>(
+            gu->data, bw::make_view(gu), q->data, bw::make_view(q),
+            sc->data, bw::make_view(sc), ob ? ob->data : nullptr, bw::make_view(ob),
+            rows, n, g, ngrp, act);
+    }
     return bw::check_cuda(cudaGetLastError());
 }
 
@@ -357,7 +548,7 @@ extern "C" int bw_rad_embed_lookup_q(const RadArgs* a, RadStream s) {
     const RadTensor* x   = rad_arg_in(a, 3);
     if (!tok || !wte || !x) return RAD_E_INVAL;
     if (!bw::is_int_or_mask_dt(tok->dtype) || !bw::is_float_dt(x->dtype)) return RAD_E_DTYPE;
-    if (wte->dtype != RAD_F8E4M3 && !bw::is_float_dt(wte->dtype)) return RAD_E_DTYPE;
+    if (!bw::is_float_dt(wte->dtype) && wte->dtype != RAD_F8E4M3) return RAD_E_DTYPE;
     if (sc && !bw::is_float_dt(sc->dtype)) return RAD_E_DTYPE;
 
     const int64_t n_embd  = rad_args_geti_or(a, "n_embd", wte->rank >= 2 ? wte->shape[wte->rank - 1] : 0);

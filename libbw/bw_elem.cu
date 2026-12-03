@@ -209,8 +209,13 @@ __global__ void bw_cast_kernel(const void* x, bw::TensorView xv,
     const int64_t c = idx % n;
     const int64_t xb = bw::rowoff(xv, r, n);
     const int64_t yb = bw::rowoff(yv, r, n);
-    bw::st_dt(yv.dtype, y, yb + c * bw::laststride(yv),
-              bw::ld_dt(xv.dtype, x, xb + c * bw::laststride(xv)));
+    const int64_t xo = xb + c * bw::laststride(xv);
+    const int64_t yo = yb + c * bw::laststride(yv);
+    if (xv.dtype == RAD_I32 && yv.dtype == RAD_I32) {
+        static_cast<int32_t*>(y)[yo] = static_cast<const int32_t*>(x)[xo];
+        return;
+    }
+    bw::st_dt(yv.dtype, y, yo, bw::ld_dt(xv.dtype, x, xo));
 }
 
 __global__ void bw_fill_kernel(void* y, bw::TensorView yv, int64_t rows, int64_t n, float val) {

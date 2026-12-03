@@ -672,7 +672,7 @@ static const RadConstraint cKvStore[] = {
 static const RadConstraint cAttnPagedClean[] = {
     { "block_size", RAD_C_EQ, 16, nullptr },
     { "head_dim",   RAD_C_GE, 32, nullptr },
-    { "head_dim",   RAD_C_LE, 256, nullptr },
+    { "head_dim",   RAD_C_LE, 512, nullptr },
     { "gqa",        RAD_C_GE,  1, nullptr },
     { "gqa",        RAD_C_LE, 16, nullptr },
     { "q_dtype",    RAD_C_IN,  0, "bf16,f16,f32" },
@@ -790,7 +790,8 @@ static const RadConstraint cGemmFp8A8[] = {
     { "dtype", RAD_C_IN, 0, "fp8a8,fp8a8f32" },
 };
 static const RadConstraint cGemmW4A8[] = {
-    { "dtype", RAD_C_IN, 0, "w4a8" },
+    { "dtype", RAD_C_IN,  0, "w4a8" },
+    { "K",     RAD_C_DIV, 2, nullptr },
 };
 static const RadConstraint cGemmMxFp4A8[] = {
     { "dtype", RAD_C_IN,  0,  "mxfp4a8" },
@@ -799,15 +800,26 @@ static const RadConstraint cGemmMxFp4A8[] = {
 static const RadConstraint cGemmNtF32[] = {
     { "dtype", RAD_C_IN, 0, "bf16" },
 };
+static const RadConstraint cPleConv[] = {
+    { "dtype",    RAD_C_IN, 0,  "bf16,f16,f32" },
+    { "width",    RAD_C_LE, 65, nullptr },
+    { "dilation", RAD_C_LE, 64, nullptr },
+};
+static const RadConstraint cNgramIds[] = {
+    { "M",     RAD_C_GE, 1, nullptr },
+    { "ngram", RAD_C_GE, 2, nullptr },
+    { "ngram", RAD_C_LE, 8, nullptr },
+};
 static const RadConstraint cAttnPagedTree[] = {
-    { "block_size", RAD_C_EQ, 16, nullptr },
-    { "head_dim",   RAD_C_GE, 32, nullptr },
-    { "head_dim",   RAD_C_LE, 256, nullptr },
-    { "gqa",        RAD_C_GE,  1, nullptr },
-    { "gqa",        RAD_C_LE, 16, nullptr },
-    { "causal",     RAD_C_EQ,  1, nullptr },
-    { "q_dtype",    RAD_C_IN,  0, "bf16,f16,f32" },
-    { "kv_dtype",   RAD_C_IN,  0, "bf16,f16,fp8_e4m3,i8" },
+    { "block_size", RAD_C_EQ, 16,  nullptr },
+    { "head_dim",   RAD_C_GE, 32,  nullptr },
+    { "head_dim",   RAD_C_LE, 512, nullptr },
+    { "gqa",        RAD_C_GE,  1,  nullptr },
+    { "gqa",        RAD_C_LE, 16,  nullptr },
+    { "q_len",      RAD_C_LE, 64,  nullptr },
+    { "causal",     RAD_C_EQ,  1,  nullptr },
+    { "q_dtype",    RAD_C_IN,  0,  "bf16,f16,f32" },
+    { "kv_dtype",   RAD_C_IN,  0,  "bf16,f16,fp8_e4m3,i8" },
 };
 static const RadConstraint cAttnDense[] = {
     { "head_dim", RAD_C_GE, 1,   nullptr },
@@ -1002,8 +1014,8 @@ static const RadKernelInfo kBwKernels[] = {
 
     /* Wave B2A: PLE, Vision, & Elementwise */
     BW_ROW("bw_ple_gate",                       "ple_gate",                       "elem", "sm_120 PLE grouped-norm signed-sqrt",   BW_PRIO_ONLY,       cFloatDt,      bw_rad_ple_gate,                  bw_shape_ple_gate,             0),
-    BW_ROW("bw_ple_conv",                       "ple_conv",                       "elem", "sm_120 PLE dilated causal conv1d",      BW_PRIO_ONLY,       cFloatDt,      bw_rad_ple_conv,                  bw_shape_ple_conv,             0),
-    BW_ROW("bw_ngram_ids",                      "ngram_ids",                      "elem", "sm_120 PLE n-gram hash row ids",        BW_PRIO_ONLY,       cNone,         bw_rad_ngram_ids,                 bw_shape_ngram_ids,            0),
+    BW_ROW("bw_ple_conv",                       "ple_conv",                       "elem", "sm_120 PLE dilated causal conv1d",      BW_PRIO_ONLY,       cPleConv,      bw_rad_ple_conv,                  bw_shape_ple_conv,             0),
+    BW_ROW("bw_ngram_ids",                      "ngram_ids",                      "elem", "sm_120 PLE n-gram hash row ids",        BW_PRIO_ONLY,       cNgramIds,     bw_rad_ngram_ids,                 bw_shape_ngram_ids,            0),
     BW_ROW("bw_grid_embed",                     "grid_embed",                     "elem", "sm_120 bilinear 2D grid pos embed",     BW_PRIO_ONLY,       cFloatDt,      bw_rad_grid_embed,                bw_shape_grid_embed,           0),
     BW_ROW("bw_grid_embed_hw",                  "grid_embed_hw",                  "elem", "sm_120 align-false HW grid pos embed",  BW_PRIO_ONLY,       cFloatDt,      bw_rad_grid_embed_hw,             bw_shape_grid_embed_hw,        0),
     BW_ROW("bw_grid_embed_pad",                 "grid_embed_pad",                 "elem", "sm_120 zero-padded 2D grid pos embed",  BW_PRIO_ONLY,       cFloatDt,      bw_rad_grid_embed_pad,            bw_shape_grid_embed,           0),
