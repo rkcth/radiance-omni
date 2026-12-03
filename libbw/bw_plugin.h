@@ -262,6 +262,11 @@ int     bw_rad_token_map                  (const RadArgs*, RadStream);
 int64_t bw_rad_mla_attn_scratch           (const RadArgs*);
 int64_t bw_rad_mla_attn_sparse_scratch    (const RadArgs*);
 
+/* Multi-LoRA (bw_lora.cu) */
+int     bw_rad_lora_shrink                (const RadArgs*, RadStream);
+int     bw_rad_lora_expand                (const RadArgs*, RadStream);
+int     bw_rad_lora_expand_mm             (const RadArgs*, RadStream);
+
 /* ================================================================== operand shape hooks */
 int bw_shape_rmsnorm               (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_rmsnorm_add           (const RadParam*, int, int, RadOpdDesc*);
@@ -395,6 +400,9 @@ int bw_shape_index_candidates      (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_index_topk            (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_entry_store           (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_token_map             (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_lora_shrink           (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_lora_expand           (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_lora_expand_mm        (const RadParam*, int, int, RadOpdDesc*);
 
 #ifdef __cplusplus
 }

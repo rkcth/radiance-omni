@@ -505,6 +505,16 @@ static const RadOperandSpec oEntryStore[] = { OPD("x"), OPD("page"), INOUT("cach
 static const RadParamSpec   pTokenMap[] = { P_INT("M"), P_INT("n_vocab") };
 static const RadOperandSpec oTokenMap[] = { OPD("ids"), WGT("table"), OUT("mapped") };
 
+/* Runtime multi-LoRA schemas (exact match to libref/ref_registry.cpp & libr4d/r4d_rows.cpp) */
+static const RadParamSpec   pLoraShrink[] = { P_INT("M"), P_INT("K"), P_INT("R"), P_INT("S"),
+                                              P_INTO("group"), P_STR("dtype") };
+static const RadOperandSpec oLoraShrink[] = { OPD("a"), OPD_O("a_scale"), OPD("slot"),
+                                              OPD("lora_a"), OUT("t") };
+static const RadParamSpec   pLoraExpand[] = { P_INT("M"), P_INT("N"), P_INT("R"), P_INT("S"),
+                                              P_STR("dtype") };
+static const RadOperandSpec oLoraExpand[] = { OPD("t"), OPD("slot"), OPD("lora_b"), OPD("scale"),
+                                              INOUT("y") };
+
 static const RadOpSchema kBwSchemas[] = {
     { "rmsnorm",                ARR(pRmsnorm),         ARR(oRmsnorm),         "RMSNorm on Blackwell sm_120." },
     { "rmsnorm_add",            ARR(pRmsnormAdd),      ARR(oRmsnormAdd),      "Fused residual add + RMSNorm on Blackwell sm_120." },
@@ -657,6 +667,9 @@ static const RadOpSchema kBwSchemas[] = {
     { "index_topk",                     ARR(pIndexTopk),          ARR(oIndexTopk),          "Two-level top-k level-2 ascending position selector on Blackwell sm_120." },
     { "entry_store",                    ARR(pEntryStore),         ARR(oEntryStore),         "Paged compressed/index entry store (bf16/E4M3) on Blackwell sm_120." },
     { "token_map",                      ARR(pTokenMap),           ARR(oTokenMap),           "Compressed-vocabulary token id remap table on Blackwell sm_120." },
+    { "lora_shrink",                    ARR(pLoraShrink),         ARR(oLoraShrink),         "Per-row multi-adapter LoRA shrink (t = x @ lora_a[slot]^T) on Blackwell sm_120." },
+    { "lora_expand",                    ARR(pLoraExpand),         ARR(oLoraExpand),         "Per-row multi-adapter LoRA expand (y += scale * t @ lora_b[slot]^T) on Blackwell sm_120." },
+    { "lora_expand_mm",                 ARR(pLoraExpand),         ARR(oLoraExpand),         "SM120 Tensor-Core BF16-t multi-adapter LoRA expand on Blackwell sm_120." },
 };
 
 /* ================================================================== constraint sets */
@@ -959,6 +972,20 @@ static const RadConstraint cQsaBlockKey[] = {
     { "n",     RAD_C_LE, 256, nullptr },
     { "dtype", RAD_C_IN, 0,   "bf16,f16,f32" },
 };
+static const RadConstraint cLoraShrink[] = {
+    { "R",     RAD_C_GE, 1,       nullptr },
+    { "R",     RAD_C_LE, 65536,   nullptr },
+    { "S",     RAD_C_GE, 1,       nullptr },
+    { "S",     RAD_C_LE, 1048576, nullptr },
+    { "dtype", RAD_C_IN, 0,       "bf16,f16,f32,fp8_e4m3,fp8_e5m2,i8" },
+};
+static const RadConstraint cLoraExpand[] = {
+    { "R",     RAD_C_GE, 1,       nullptr },
+    { "R",     RAD_C_LE, 65536,   nullptr },
+    { "S",     RAD_C_GE, 1,       nullptr },
+    { "S",     RAD_C_LE, 1048576, nullptr },
+    { "dtype", RAD_C_IN, 0,       "bf16,f16,f32" },
+};
 
 #define BW_ROW_FULL(name_, op_, fam_, doc_, prio_, c_, init_, fn_, scratch_, lay_, relay_, sh_, unlay_, caps_) { \
     name_, op_, fam_, doc_, "any", "bf16,f16,f32",                                                                \
@@ -1172,6 +1199,9 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_index_topk",                     "index_topk",                     "attn", "sm_120 index ascending top-k",          BW_PRIO_ONLY,       cNone,         bw_rad_index_topk,                bw_shape_index_topk,           0),
     BW_ROW("bw_entry_store",                    "entry_store",                    "attn", "sm_120 paged compressed entry store",   BW_PRIO_ONLY,       cFloatDt,      bw_rad_entry_store,               bw_shape_entry_store,          0),
     BW_ROW("bw_token_map",                      "token_map",                      "embed","sm_120 Engram token id remap",          BW_PRIO_ONLY,       cNone,         bw_rad_token_map,                 bw_shape_token_map,            0),
+    BW_ROW("bw_lora_shrink",                    "lora_shrink",                    "gemm", "sm_120 multi-LoRA shrink (MMA+scalar)", BW_PRIO_ONLY,       cLoraShrink,   bw_rad_lora_shrink,               bw_shape_lora_shrink,          0),
+    BW_ROW("bw_lora_expand",                    "lora_expand",                    "gemm", "sm_120 multi-LoRA tiled FP32 expand",   BW_PRIO_ONLY,       cLoraExpand,   bw_rad_lora_expand,               bw_shape_lora_expand,          0),
+    BW_ROW("bw_lora_expand_mm",                 "lora_expand_mm",                 "gemm", "sm_120 multi-LoRA MMA expand",          BW_PRIO_ONLY,       cLoraExpand,   bw_rad_lora_expand_mm,            bw_shape_lora_expand_mm,       0),
 };
 
 extern "C" {

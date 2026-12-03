@@ -1971,4 +1971,42 @@ int bw_shape_token_map(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     return o.finish(operand, out);
 }
 
+int bw_shape_lora_shrink(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M  = gi(p, n_p, "M", 0), K = gi(p, n_p, "K", 0);
+    const int64_t R  = gi(p, n_p, "R", 0), S = gi(p, n_p, "S", 0);
+    if (M <= 0 || K <= 0 || R <= 0 || S <= 0) return RAD_E_UNSUPPORTED;
+    int64_t group = gi(p, n_p, "group", 0);
+    const bool coded = (D == static_cast<uint32_t>(RAD_F8E4M3) ||
+                        D == static_cast<uint32_t>(RAD_F8E5M2) ||
+                        D == static_cast<uint32_t>(RAD_I8));
+    if (coded && group <= 0) group = 128;
+    OpdList o;
+    o.t(D, { M, K });
+    if (coded) o.t(RAD_F32, { M, (K + group - 1) / group });
+    else       o.skip();
+    o.t_idx({ M }, M > 1 ? (S + 1) : S, -1, 0);
+    o.t(RAD_BF16, { S, R, K });
+    o.t(RAD_F32,  { M, R });
+    return o.finish(operand, out);
+}
+
+int bw_shape_lora_expand(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M  = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0);
+    const int64_t R  = gi(p, n_p, "R", 0), S = gi(p, n_p, "S", 0);
+    if (M <= 0 || N <= 0 || R <= 0 || S <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(RAD_F32,  { M, R });
+    o.t_idx({ M }, M > 1 ? (S + 1) : S, -1, 0);
+    o.t(RAD_BF16, { S, N, R });
+    o.t(RAD_F32,  { S, N });
+    o.t(D,        { M, N });
+    return o.finish(operand, out);
+}
+
+int bw_shape_lora_expand_mm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    return bw_shape_lora_expand(p, n_p, operand, out);
+}
+
 }  /* extern "C" */

@@ -7512,6 +7512,107 @@ void test_cuda_graph_capture_live(const LoadedPlugin& bw, cudaStream_t s) {
 #endif
 }
 
+/* ================================================================== 21. Blackwell Runtime Multi-LoRA Ops */
+
+void test_lora_ops(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream_t s) {
+    const int64_t M = 8, K = 64, N = 48, R = 16, S = 3;
+    std::vector<uint16_t> hA(M * K), hLa(S * R * K), hLb(S * N * R);
+    std::vector<uint16_t> hY0(M * N), hY_r(M * N), hY_b(M * N);
+    std::vector<uint16_t> hYmm_r(M * N), hYmm_b(M * N);
+    std::vector<float> hT_r(M * R, 0.0f), hT_b(M * R, 0.0f);
+    std::vector<float> hScale(S * N, 0.0f);
+    std::vector<int32_t> hSlot = { -1, 0, 1, -1, 2, 0, 1, 2 };
+
+    for (auto& v : hA)  v = rad_f32_to_bf16(rand_f32(0.5f));
+    for (auto& v : hLa) v = rad_f32_to_bf16(rand_f32(0.25f));
+    for (auto& v : hLb) v = rad_f32_to_bf16(rand_f32(0.25f));
+    for (auto& v : hY0) v = rad_f32_to_bf16(rand_f32(1.0f));
+    for (int64_t sl = 0; sl < S; ++sl) {
+        for (int64_t n = 0; n < N; ++n) {
+            hScale[sl * N + n] = (n < (sl + 1) * 16) ? (0.125f * static_cast<float>(sl + 1)) : 0.0f;
+        }
+    }
+
+    RadParam pS[] = { P_I("M", M), P_I("K", K), P_I("R", R), P_I("S", S), P_I("group", 0), P_S("dtype", "bf16") };
+    RadTensor null_t {};
+    RadTensor rtS[] = {
+        make_2d(hA.data(), RAD_BF16, M, K),
+        null_t,
+        make_1d(hSlot.data(), RAD_I32, M),
+        make_3d(hLa.data(), RAD_BF16, S, R, K),
+        make_2d(hT_r.data(), RAD_F32, M, R),
+    };
+    RadArgs raS { rtS, 5, pS, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+    bool okS = launch_ref_ok(ref, "lora_shrink", raS);
+
+    hY_r = hY0;
+    RadParam pE[] = { P_I("M", M), P_I("N", N), P_I("R", R), P_I("S", S), P_S("dtype", "bf16") };
+    RadTensor rtE[] = {
+        make_2d(hT_r.data(), RAD_F32, M, R),
+        make_1d(hSlot.data(), RAD_I32, M),
+        make_3d(hLb.data(), RAD_BF16, S, N, R),
+        make_2d(hScale.data(), RAD_F32, S, N),
+        make_2d(hY_r.data(), RAD_BF16, M, N),
+    };
+    RadArgs raE { rtE, 5, pE, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+    bool okE = launch_ref_ok(ref, "lora_expand", raE);
+
+    hYmm_r = hY0;
+    RadTensor rtEmm[] = {
+        make_2d(hT_r.data(), RAD_F32, M, R),
+        make_1d(hSlot.data(), RAD_I32, M),
+        make_3d(hLb.data(), RAD_BF16, S, N, R),
+        make_2d(hScale.data(), RAD_F32, S, N),
+        make_2d(hYmm_r.data(), RAD_BF16, M, N),
+    };
+    RadArgs raEmm { rtEmm, 5, pE, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+    bool okEmm = launch_ref_ok(ref, "lora_expand_mm", raEmm);
+
+    if (g_dry_run) {
+        report("bw_lora_shrink[dry]", "lora_shrink", okS, 0.0, 0.0);
+        report("bw_lora_expand[dry]", "lora_expand", okE, 0.0, 0.0);
+        report("bw_lora_expand_mm[dry]", "lora_expand_mm", okEmm, 0.0, 0.0);
+        return;
+    }
+
+    DevBuf dA(hA.size() * 2), dSlot(hSlot.size() * 4), dLa(hLa.size() * 2), dT(hT_b.size() * 4),
+           dLb(hLb.size() * 2), dScale(hScale.size() * 4), dY(hY0.size() * 2);
+    okS = okS && dA.upload(hA.data()) && dSlot.upload(hSlot.data()) && dLa.upload(hLa.data()) && dT.ok;
+    RadTensor btS[] = {
+        make_2d(dA.ptr, RAD_BF16, M, K),
+        null_t,
+        make_1d(dSlot.ptr, RAD_I32, M),
+        make_3d(dLa.ptr, RAD_BF16, S, R, K),
+        make_2d(dT.ptr, RAD_F32, M, R),
+    };
+    RadArgs baS { btS, 5, pS, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+    okS = okS && launch_bw_ok(bw, "bw_lora_shrink", baS, s) && dT.download(hT_b.data());
+    double max_t_err = 0.0;
+    for (int64_t i = 0; i < M * R; ++i) {
+        const double d = std::fabs(static_cast<double>(hT_r[i]) - static_cast<double>(hT_b[i]));
+        if (d > max_t_err) max_t_err = d;
+    }
+    report("bw_lora_shrink", "lora_shrink", okS && max_t_err <= 2e-3, max_t_err, 2e-3);
+
+    okE = okE && dT.upload(hT_r.data()) && dLb.upload(hLb.data()) && dScale.upload(hScale.data()) && dY.upload(hY0.data());
+    RadTensor btE[] = {
+        make_2d(dT.ptr, RAD_F32, M, R),
+        make_1d(dSlot.ptr, RAD_I32, M),
+        make_3d(dLb.ptr, RAD_BF16, S, N, R),
+        make_2d(dScale.ptr, RAD_F32, S, N),
+        make_2d(dY.ptr, RAD_BF16, M, N),
+    };
+    RadArgs baE { btE, 5, pE, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+    okE = okE && launch_bw_ok(bw, "bw_lora_expand", baE, s) && dY.download(hY_b.data());
+    const double errE = bf16_ulp_check(hY_r, hY_b, 2.0, 5e-3);
+    report("bw_lora_expand", "lora_expand", okE && errE <= 1.0, errE, 1.0);
+
+    okEmm = okEmm && dY.upload(hY0.data());
+    okEmm = okEmm && launch_bw_ok(bw, "bw_lora_expand_mm", baE, s) && dY.download(hYmm_b.data());
+    const double errEmm = bf16_ulp_check(hYmm_r, hYmm_b, 2.0, 5e-3);
+    report("bw_lora_expand_mm", "lora_expand_mm", okEmm && errEmm <= 1.0, errEmm, 1.0);
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -7621,6 +7722,7 @@ int main(int argc, char** argv) {
     test_wave_b2a_attn_splitkv(bw, ref, s);
     test_wave_b2a_mla_qsa(bw, ref, s);
     test_wave_b2b_ops(bw, ref, s);
+    test_lora_ops(bw, ref, s);
     test_cuda_event_error_hygiene(bw, s);
     test_cuda_vmm_live(s);
     test_cuda_graph_capture_live(bw, s);
