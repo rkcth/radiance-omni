@@ -895,8 +895,10 @@ __global__ void bw_markov_tile_kernel(const void* logits, bw::TensorView lv,
             }
         }
         if (is_f32) sc += base;
-        my_sc = sc;
-        my_t  = token;
+        if (!isnan(sc)) {
+            my_sc = sc;
+            my_t  = token;
+        }
     }
 
     __shared__ float   s_sc[2];
@@ -936,6 +938,7 @@ __global__ void bw_markov_reduce_kernel(const void* tscores, bw::TensorView tsv,
     for (int64_t t = threadIdx.x; t < n_tiles; t += 256) {
         const float   sc = bw::ld_dt(tsv.dtype, tscores, tsb + t * tss);
         const int64_t tk = bw::ld_int(ttv.dtype, ttokens, ttb + t * tts);
+        if (isnan(sc)) continue;
         if (!has || sc > best || (sc == best && tk < bt)) { best = sc; bt = tk; has = true; }
     }
 

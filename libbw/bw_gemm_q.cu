@@ -180,7 +180,7 @@ __global__ void bw_gemm_fp8a8_warp_kernel(const uint8_t* __restrict__ A, int64_t
     const int64_t n = widx % N;
     const int64_t g = (SB.group > 0) ? SB.group : K;
     const int64_t ngrp = (K + g - 1) / g;
-    const bool coarse_a = (!SA.p || SA.group >= g);
+    const bool coarse_a = (!SA.p || SA.group >= K || (SA.group >= g && (SA.group % g) == 0));
     const bool contig = (acs == 1 && bcs == 1);
     const uint8_t* ar = A + m * ars;
     const uint8_t* br = B + n * brs;
@@ -431,7 +431,7 @@ __global__ void bw_gemm_w4a8_i8_dp4a_kernel(const int8_t* __restrict__ A, int64_
     const int64_t n = widx % N;
     const int64_t g = (SB.group > 0) ? SB.group : K;
     const int64_t ngrp = (K + g - 1) / g;
-    const bool coarse_a = (!SA.p || SA.group >= g);
+    const bool coarse_a = (!SA.p || SA.group >= K || (SA.group >= g && (SA.group % g) == 0));
     const int8_t*  ar = A + m * ars;
     const uint8_t* br = B + n * b_row_bytes;
 
@@ -623,7 +623,7 @@ __global__ void bw_gemm_w4a8_generic_kernel(const void* __restrict__ A, uint32_t
     const int64_t n = widx % N;
     const int64_t g = (SB.group > 0) ? SB.group : K;
     const int64_t ngrp = (K + g - 1) / g;
-    const bool coarse_a = (!SA.p || SA.group >= g);
+    const bool coarse_a = (!SA.p || SA.group >= K || (SA.group >= g && (SA.group % g) == 0));
     const int64_t a0 = m * ars;
     const uint8_t* br = B + n * b_row_bytes;
 
@@ -667,7 +667,7 @@ __global__ void bw_gemm_mxfp4a8_warp_kernel(const void* __restrict__ A, uint32_t
     const int64_t sk0  = part * sa_part;
     const int64_t g    = (SB.group > 0) ? SB.group : 32;
     const int64_t ngrp = (K + g - 1) / g;
-    const bool coarse_a = (!SA.p || SA.group >= g);
+    const bool coarse_a = (!SA.p || SA.group >= K || (SA.group >= g && (SA.group % g) == 0));
     const int64_t a0 = m * ars;
     const uint8_t* br = B + n * b_row_bytes;
 
@@ -904,7 +904,7 @@ extern "C" int bw_rad_gemm_fp8a8(const RadArgs* a, RadStream s) {
     bw::drain_stale_error("bw_gemm_fp8a8");
     cudaStream_t cs = bw::to_cuda_stream(s);
     const int64_t sg = (SB.group > 0) ? SB.group : K;
-    const bool coarse_a = (!SA.p || SA.group >= sg);
+    const bool coarse_a = (!SA.p || SA.group >= K || (SA.group >= sg && (SA.group % sg) == 0));
     if (M >= 8 && acs == 1 && bcs == 1 && coarse_a && (sg % 16) == 0 && (K % 16) == 0) {
         const int64_t ntm = (M + 31) / 32;
         const int64_t ntn = (N + 31) / 32;
@@ -970,7 +970,7 @@ extern "C" int bw_rad_gemm_w4a8(const RadArgs* a, RadStream s) {
     bw::drain_stale_error("bw_gemm_w4a8");
     cudaStream_t cs = bw::to_cuda_stream(s);
     const int64_t sg = (SB.group > 0) ? SB.group : K;
-    const bool coarse_a = (!SA.p || SA.group >= sg);
+    const bool coarse_a = (!SA.p || SA.group >= K || (SA.group >= sg && (SA.group % sg) == 0));
     if (A->dtype == RAD_I8 && M >= 8 && coarse_a && (sg % 32) == 0 && (K % 32) == 0) {
         const int64_t ntm = (M + 31) / 32;
         const int64_t ntn = (N + 31) / 32;
@@ -1064,7 +1064,8 @@ extern "C" int bw_rad_gemm_mxfp4a8(const RadArgs* a, RadStream s) {
 
     bw::drain_stale_error("bw_gemm_mxfp4a8");
     cudaStream_t cs = bw::to_cuda_stream(s);
-    const bool coarse_a = (!SA.p || SA.group >= (SB.group > 0 ? SB.group : 32));
+    const int64_t sg_mx = (SB.group > 0) ? SB.group : 32;
+    const bool coarse_a = (!SA.p || SA.group >= K || (SA.group >= sg_mx && (SA.group % sg_mx) == 0));
     const bool exact_f16_a = (A->dtype == RAD_F8E4M3 || A->dtype == RAD_I8 || A->dtype == RAD_F16);
     if (M >= 8 && acs == 1 && SB.group == 32 && coarse_a && exact_f16_a) {
         const int64_t bounds[4] = { 0, e1, e2, N };

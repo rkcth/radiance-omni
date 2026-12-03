@@ -625,6 +625,7 @@ __global__ void bw_attn_paged_combine_kernel(const float* __restrict__ scratch,
                 if (d < cfg.head_dim) acc[i] = fmaf(src[d], w, acc[i]);
             }
         }
+        if (isnan(l_glob)) any_nan = true;
     }
 
     if (cfg.has_sinks && has_keys && !any_nan) {

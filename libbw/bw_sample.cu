@@ -1162,6 +1162,7 @@ __global__ void bw_pair_argmax_kernel(const float* pf, bw::TensorView pv,
         const int32_t id = __float_as_int(f_id);
         if (id < 0) continue;
         const float v = pf[bw::offlin(pv, (m * n + j) * 2 + 1)];
+        if (isnan(v)) continue;
         if (bid < 0 || v > bv || (v == bv && id < bid)) {
             bid = id;
             bv  = v;
@@ -1171,7 +1172,7 @@ __global__ void bw_pair_argmax_kernel(const float* pf, bw::TensorView pv,
     for (int off = 16; off > 0; off >>= 1) {
         const int32_t oid = __shfl_down_sync(0xffffffffu, bid, off);
         const float   ov  = __shfl_down_sync(0xffffffffu, bv,  off);
-        if (oid >= 0 && (bid < 0 || ov > bv || (ov == bv && oid < bid))) {
+        if (oid >= 0 && !isnan(ov) && (bid < 0 || isnan(bv) || ov > bv || (ov == bv && oid < bid))) {
             bid = oid;
             bv  = ov;
         }

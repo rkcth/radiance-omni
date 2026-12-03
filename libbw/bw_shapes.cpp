@@ -1741,26 +1741,19 @@ int bw_shape_qsa_work(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
 /* ================================================================== Wave B2B shape hooks */
 
 int bw_shape_attn_paged_sink(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t ql = gi(p, n_p, "q_len", 1);
-    const int64_t hd = gi(p, n_p, "head_dim", 128);
+    if (operand < 7)  return bw_shape_attn_paged(p, n_p, operand, out);
+    if (operand == 8) return bw_shape_attn_paged(p, n_p, 7, out);
+    if (operand != 7 || !out) return RAD_E_SHAPE;
     const int64_t gqa = gi(p, n_p, "gqa", 1);
-    const int64_t bs = gi(p, n_p, "block_size", 16);
-    if (ql <= 0 || hd <= 0 || gqa <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
-    const uint32_t qd = act_dt(p, n_p, "q_dtype");
-    const uint32_t kd = act_dt(p, n_p, "kv_dtype");
-    const int64_t ns = 2, nkv = 2, nh = gqa * nkv, mb = 4, np = 16;
-    const int64_t klast = (kd == RAD_I8) ? (2 * hd + 4) : (2 * hd);
-    OpdList o;
-    o.t(qd, { ns * ql, nh, hd });
-    o.t(kd, { np, nkv, bs, klast });
-    o.t_idx({ ns, mb }, np);
-    o.t_idx({ ns }, ql, mb * bs, 0);
-    if (kd == RAD_F8E4M3) { o.t(RAD_F32, { nkv }); o.t(RAD_F32, { nkv }); }
-    else { o.skip(); o.skip(); }
-    o.skip();
-    o.t(RAD_F32, { nh });
-    o.t(qd, { ns * ql, nh, hd });
-    return o.finish(operand, out);
+    const int64_t nh  = gi(p, n_p, "n_head", gqa);
+    if (nh <= 0) return RAD_E_UNSUPPORTED;
+    std::memset(out, 0, sizeof *out);
+    out->fill      = static_cast<uint32_t>(RAD_FILL_NORMAL);
+    out->idx_const = -1;
+    out->dtype     = static_cast<uint32_t>(RAD_F32);
+    out->rank      = 1;
+    out->shape[0]  = nh;
+    return RAD_OK;
 }
 
 static int bw_shape_markov_common(const RadParam* p, int n_p, int operand, RadOpdDesc* out, uint32_t ldt) {

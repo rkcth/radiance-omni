@@ -50,6 +50,7 @@ __device__ __forceinline__ float bw_sp_warp_max_f32(float v) {
 }
 
 __device__ __forceinline__ uint32_t bw_sp_f32_to_sortable_u32(float v) {
+    if (v == 0.0f) v = 0.0f;
     const uint32_t u = __float_as_uint(v);
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
@@ -120,11 +121,12 @@ __device__ __forceinline__ float bw_qr_block_scale(float amax, int fmt, int scl)
 
 __device__ __forceinline__ float bw_qr_roundtrip(float v, float sc, int fmt) {
     const float q = v / sc;
+    if (isnan(q)) return (fmt == 0) ? q : 0.0f;
     if (fmt == 0) {
-        const float c = fminf(fmaxf(q, -448.0f), 448.0f);
+        const float c = (q < -448.0f) ? -448.0f : ((q > 448.0f) ? 448.0f : q);
         return rad_kvf_e4m3(rad_kvf_to_e4m3(c)) * sc;
     }
-    const float c = fminf(fmaxf(q, -6.0f), 6.0f);
+    const float c = (q < -6.0f) ? -6.0f : ((q > 6.0f) ? 6.0f : q);
     return bw_mxfp4_elem_to_f32(static_cast<uint8_t>(bw_e2m1_code(c))) * sc;
 }
 
@@ -337,11 +339,13 @@ __global__ void bw_attn_sparse_sink_kernel(const void* q, const void* wc, const 
         }
     }
 
-    const float sk    = bw::ld_dt(cfg.skv.dtype, sink, h * bw::laststride(cfg.skv));
-    const float m_fin = fmaxf(m_max, sk);
-    const float a_fin = expf(m_max - m_fin);
+    const float sk      = bw::ld_dt(cfg.skv.dtype, sink, h * bw::laststride(cfg.skv));
+    const bool  pre_nan = isnan(sk) || isnan(den) || isnan(m_max);
+    const float m_fin   = fmaxf(m_max, sk);
+    const float a_fin   = expf(m_max - m_fin);
     den = den * a_fin + expf(sk - m_fin);
-    const float inv = (any_k && den > 0.0f) ? (a_fin / den) : 0.0f;
+    const bool  out_nan = pre_nan || isnan(den);
+    const float inv     = (any_k && den > 0.0f) ? (a_fin / den) : 0.0f;
 
     const int64_t ob = bw::rowoff(cfg.ov, m, cfg.H * cfg.D) + h * cfg.D * bw::laststride(cfg.ov);
     const int64_t os = bw::laststride(cfg.ov);
@@ -349,7 +353,7 @@ __global__ void bw_attn_sparse_sink_kernel(const void* q, const void* wc, const 
     for (int it = 0; it < D_ITERS; ++it) {
         const int64_t d = static_cast<int64_t>(it) * kSpAttnThreads + tid;
         if (d < cfg.D) {
-            bw::st_dt(cfg.ov.dtype, out, ob + d * os, any_k ? (acc[it] * inv) : 0.0f);
+            bw::st_dt(cfg.ov.dtype, out, ob + d * os, out_nan ? NAN : (any_k ? (acc[it] * inv) : 0.0f));
         }
     }
 }
@@ -413,7 +417,8 @@ __global__ void bw_index_score_kernel(const void* q, bw::TensorView qv,
         if (lane == 0) {
             dot = bw_sp_round_dt(dt, dot);
             const float wh = bw_sp_round_dt(dt, bw::ld_dt(wv.dtype, w, wb + h * ws) * wscale);
-            acc += bw_sp_round_dt(dt, fmaxf(dot, 0.0f) * wh);
+            const float rdot = isnan(dot) ? dot : fmaxf(dot, 0.0f);
+            acc += bw_sp_round_dt(dt, rdot * wh);
         }
     }
     if (lane == 0) {

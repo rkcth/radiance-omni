@@ -75,6 +75,7 @@ struct LoadedPlugin {
     void (*close_fn)(void) = nullptr;
     uint64_t (*lt_hits_fn)(void) = nullptr;
     uint64_t (*fallback_hits_fn)(void) = nullptr;
+    uint64_t (*mla_lt_hits_fn)(void) = nullptr;
 
     bool load(const char* path) {
         handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -92,6 +93,7 @@ struct LoadedPlugin {
         close_fn     = reinterpret_cast<void (*)(void)>(dlsym(handle, "rad_plugin_close"));
         lt_hits_fn       = reinterpret_cast<uint64_t (*)(void)>(dlsym(handle, "bw_gemm_lt_hits"));
         fallback_hits_fn = reinterpret_cast<uint64_t (*)(void)>(dlsym(handle, "bw_gemm_fallback_hits"));
+        mla_lt_hits_fn   = reinterpret_cast<uint64_t (*)(void)>(dlsym(handle, "bw_mla_lt_hits"));
         if (!abi_fn || !info_fn || !schema_count || !schema_at || !kernel_count || !kernel_at) {
             std::fprintf(stderr, "%s missing required plugin exports\n", path);
             return false;
@@ -273,6 +275,7 @@ struct DevBuf {
         } else {
             /* Pre-poison every device buffer with 0xCD so silent no-op kernels cannot pass. */
             ce = cudaMemset(ptr, 0xCD, bytes);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(0);
             if (ce != cudaSuccess) ok = false;
         }
 #endif
@@ -290,6 +293,7 @@ struct DevBuf {
 #if defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA
         if (!ok) return false;
         cudaError_t ce = cudaMemcpy(ptr, src, sz, cudaMemcpyHostToDevice);
+        if (ce == cudaSuccess) ce = cudaStreamSynchronize(0);
         if (ce != cudaSuccess) { ok = false; return false; }
         return true;
 #else
@@ -6324,10 +6328,13 @@ void test_wave_b2a_mla_qsa(const LoadedPlugin& bw, const LoadedPlugin& ref, cuda
             ok = ok && dX.upload(hX.data()) && dW.upload(hW.data()) && dY.ok;
             RadTensor bt[] = { make_3d(dX.ptr, RAD_BF16, M, H, in_d), make_2d(dW.ptr, RAD_BF16, H * ws, L),
                                make_3d(dY.ptr, RAD_BF16, M, H, out_d) };
+            const uint64_t mla_hits_before = bw.mla_lt_hits_fn ? bw.mla_lt_hits_fn() : 0;
             RadArgs ba { bt, 3, p, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
             ok = ok && launch_bw_ok(bw, "bw_mla_project", ba, s) && dY.download(hY_b.data());
+            const uint64_t mla_hits_after = bw.mla_lt_hits_fn ? bw.mla_lt_hits_fn() : 0;
+            const bool lt_used = (bw.mla_lt_hits_fn != nullptr) && (mla_hits_after > mla_hits_before);
             const double err = bf16_ulp_check(hY_r, hY_b, 2.0, 5e-3);
-            report(lbl, "mla_project", ok && err <= 1.0, err, 1.0);
+            report(lbl, "mla_project", ok && lt_used && err <= 1.0, lt_used ? err : 99.0, 1.0);
         }
     }
 
@@ -6746,6 +6753,11 @@ void test_wave_b2b_ops(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStre
             hLg32[i] = v;
             hLg16[i] = rad_f32_to_bf16(v);
         }
+        /* Inject NaN logits (step 0 & final step) to prove NaN never beats finite scores. */
+        hLg32[steps * V + 3] = std::numeric_limits<float>::quiet_NaN();
+        hLg16[steps * V + 3] = 0x7FC0u;
+        hLg32[(steps + steps - 1) * V + 5] = std::numeric_limits<float>::quiet_NaN();
+        hLg16[(steps + steps - 1) * V + 5] = 0x7FC0u;
         for (auto& v : hPred) v = rad_f32_to_bf16(rand_f32(0.5f));
         for (auto& v : hSucc) v = rad_f32_to_bf16(rand_f32(0.5f));
         std::vector<int32_t> hAnc = { 5, 190, 0 }, hTT_r(M * tiles, 0), hTT_b(M * tiles, 0),
@@ -6776,9 +6788,22 @@ void test_wave_b2b_ops(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStre
                                make_2d(dTS.ptr, RAD_F32, M, tiles), make_2d(dTT.ptr, RAD_I32, M, tiles),
                                make_2d(dOut.ptr, RAD_I32, M, steps) };
             RadArgs ba { bt, 7, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
-            ok = ok && launch_bw_ok(bw, kn, ba, s) && dOut.download(hOut_b.data());
-            const bool eq = (hOut_r == hOut_b);
-            report(kn, op, ok && eq, eq ? 0.0 : 1.0, 0.0);
+            ok = ok && launch_bw_ok(bw, kn, ba, s)
+                    && dOut.download(hOut_b.data())
+                    && dTS.download(hTS_b.data())
+                    && dTT.download(hTT_b.data());
+            bool eq = (hOut_r == hOut_b) && (hTT_r == hTT_b);
+            double ts_err = 0.0;
+            for (size_t i = 0; i < hTS_r.size(); ++i) {
+                if (!std::isfinite(hTS_r[i]) || !std::isfinite(hTS_b[i])) {
+                    eq = false;
+                    ts_err = 99.0;
+                } else {
+                    ts_err = std::max(ts_err, static_cast<double>(std::fabs(hTS_r[i] - hTS_b[i])));
+                }
+            }
+            if (ts_err > 1e-4) eq = false;
+            report(kn, op, ok && eq, eq ? ts_err : std::max(ts_err, 1.0), 1e-4);
         }
     }
 
@@ -6790,7 +6815,9 @@ void test_wave_b2b_ops(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStre
         for (int64_t m = 0; m < M; ++m) {
             for (int64_t j = 0; j < N; ++j) {
                 int32_t id = (m == 3) ? -1 : ((j % 3 == 0) ? -1 : static_cast<int32_t>(100 - j * 5));
-                float v = (m == 1 && (j == 2 || j == 7)) ? 3.5f : rand_f32(3.0f);
+                float v = (m == 1 && (j == 2 || j == 7)) ? 3.5f
+                        : (m == 2 && j == 4) ? std::numeric_limits<float>::quiet_NaN()
+                        : rand_f32(3.0f);
                 std::memcpy(&hP[(m * N + j) * 2], &id, 4);
                 hP[(m * N + j) * 2 + 1] = v;
             }
@@ -6859,6 +6886,8 @@ void test_wave_b2b_ops(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStre
         const int64_t M = 6, N = 128, blk = fp4 ? 16 : 32;
         std::vector<uint16_t> hX0(M * N);
         for (auto& v : hX0) v = rad_f32_to_bf16(rand_f32(3.0f));
+        /* Exercise NaN parity: FP8 preserves NaN, FP4 maps NaN -> +0.0f (matching libref). */
+        hX0[17] = 0x7FC0u;
         std::vector<uint16_t> hX_r = hX0, hX_b = hX0;
         RadParam p[] = { P_I("M", M), P_I("n", N), P_I("block", blk),
                          P_S("format", fp4 ? "fp4_e2m1" : "fp8_e4m3"),
@@ -6874,7 +6903,13 @@ void test_wave_b2b_ops(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStre
             RadTensor bt[] = { make_2d(dX.ptr, RAD_BF16, M, N) };
             RadArgs ba { bt, 1, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
             ok = ok && launch_bw_ok(bw, "bw_quant_roundtrip", ba, s) && dX.download(hX_b.data());
-            const bool exact = (hX_r == hX_b);
+            bool exact = true;
+            for (size_t i = 0; i < hX_r.size(); ++i) {
+                const bool rn = std::isnan(rad_bf16_to_f32(hX_r[i]));
+                const bool bn = std::isnan(rad_bf16_to_f32(hX_b[i]));
+                if (rn && bn) continue;
+                if (hX_r[i] != hX_b[i]) { exact = false; break; }
+            }
             report(lbl, "quant_roundtrip", ok && exact, exact ? 0.0 : 1.0, 0.0);
         }
     }
@@ -6912,8 +6947,9 @@ void test_wave_b2b_ops(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStre
         std::vector<uint16_t> hX(M * N);
         for (auto& v : hX) v = rad_f32_to_bf16(rand_f32(2.0f));
         std::vector<int32_t> hPg = { 3, -1, 0, 2 };
-        std::vector<uint16_t> hC16_r(M * bs * (N / bs), 0), hC16_b(M * bs * (N / bs), 0);
-        std::vector<uint8_t>  hC8_r(M * bs * (ne / bs), 0), hC8_b(M * bs * (ne / bs), 0);
+        /* Pre-fill with non-zero poison to prove page==-1 stays untouched and E4M3 pad bytes are zeroed. */
+        std::vector<uint16_t> hC16_r(M * bs * (N / bs), 0x5A3Cu), hC16_b(M * bs * (N / bs), 0x5A3Cu);
+        std::vector<uint8_t>  hC8_r(M * bs * (ne / bs), 0xA5u),   hC8_b(M * bs * (ne / bs), 0xA5u);
         RadParam p[] = { P_I("M", M), P_I("n", N), P_I("block_size", bs),
                          P_S("dtype", "bf16"), P_S("format", kvf ? "e4m3_ue8m0_32" : "bf16") };
         RadTensor rt[] = { make_2d(hX.data(), RAD_BF16, M, N), make_1d(hPg.data(), RAD_I32, M),
@@ -7006,7 +7042,11 @@ void test_wave_b2b_ops(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStre
         const int64_t KW = ((C + blk - 1) / blk + 31) / 32;
         std::vector<uint16_t> hQ(M * H * Dm), hW(M * H), hKC(ncb * ratio * (Dm / ratio));
         for (auto& v : hQ)  v = rad_f32_to_bf16(rand_f32(1.5f));
-        for (auto& v : hW)  v = rad_f32_to_bf16(0.2f + std::fabs(rand_f32(0.8f)));
+        /* Include signed head weights so relu(dot)*wh genuinely produces -0.0f for tie-break parity! */
+        for (size_t i = 0; i < hW.size(); ++i) {
+            const float sgn = (i % 3 == 0) ? -1.0f : 1.0f;
+            hW[i] = rad_f32_to_bf16(sgn * (0.2f + std::fabs(rand_f32(0.8f))));
+        }
         for (auto& v : hKC) v = rad_f32_to_bf16(rand_f32(1.5f));
         std::vector<int32_t> hBT(ncb);
         for (int64_t i = 0; i < ncb; ++i) hBT[i] = static_cast<int32_t>(i);
@@ -7051,12 +7091,24 @@ void test_wave_b2b_ops(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStre
                                 make_1d(dCu.ptr, RAD_I32, 2), make_2d(dSc.ptr, RAD_F32, M, C) };
             RadArgs baS { btS, 7, pS, 9, nullptr, 0, nullptr, 0, 1, -1, 0 };
             okS = okS && launch_bw_ok(bw, "bw_index_score", baS, s) && dSc.download(hSc_b.data());
-            double errS = 0.0;
+            std::vector<uint16_t> hSc_r16, hSc_b16;
+            bool inf_ok = true;
             for (size_t i = 0; i < hSc_r.size(); ++i) {
-                if (std::isinf(hSc_r[i]) && std::isinf(hSc_b[i]) && (hSc_r[i] < 0) == (hSc_b[i] < 0)) continue;
-                errS = std::max(errS, static_cast<double>(std::fabs(hSc_r[i] - hSc_b[i])));
+                if (std::isnan(hSc_r[i]) || std::isnan(hSc_b[i])) {
+                    if (!(std::isnan(hSc_r[i]) && std::isnan(hSc_b[i]))) inf_ok = false;
+                    continue;
+                }
+                const bool ri = std::isinf(hSc_r[i]);
+                const bool bi = std::isinf(hSc_b[i]);
+                if (ri || bi) {
+                    if (!(ri && bi && (hSc_r[i] < 0) == (hSc_b[i] < 0))) inf_ok = false;
+                } else {
+                    hSc_r16.push_back(rad_f32_to_bf16(hSc_r[i]));
+                    hSc_b16.push_back(rad_f32_to_bf16(hSc_b[i]));
+                }
             }
-            report("bw_index_score", "index_score", okS && errS <= 5e-2, errS, 5e-2);
+            const double errS = inf_ok ? bf16_ulp_check(hSc_r16, hSc_b16, 2.0, 5e-3) : 99.0;
+            report("bw_index_score", "index_score", okS && inf_ok && errS <= 1.0, errS, 1.0);
 
             /* Feed exact ref scores into candidates + topk so selection parity is 100% deterministic. */
             okC = okC && dSc.upload(hSc_r.data());
@@ -7108,42 +7160,61 @@ void test_cuda_graph_capture_live(const LoadedPlugin& bw, cudaStream_t s) {
         return;
     }
 #if defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA
-    /* Captures a realistic mini Blackwell decode transformer chain:
-     *   bw_rmsnorm -> bw_gemm_nt (cuBLASLt) -> bw_quant_act_fp8 -> bw_gemm_fp8a8 -> bw_silu_mul -> bw_cast -> bw_sample_argmax
-     * inside cudaStreamBeginCapture(cudaStreamCaptureModeThreadLocal), instantiates a CUDA Graph,
-     * replays it TWICE with distinct inputs, and asserts bit-exact match vs eager execution! */
-    const int64_t M = 2, D = 128, V = 64;
+    /* Captures a full Wave B2B Blackwell decode/prefill chain at M=8:
+     *   bw_rmsnorm -> bw_gemm_nt (cuBLASLt) -> bw_mla_project (batched cuBLASLt) ->
+     *   bw_attn_paged (GQA KV head-sharing) -> bw_quant_act_fp8 -> bw_gemm_fp8a8 (sm_120 MMA!) ->
+     *   bw_silu_mul -> bw_cast -> bw_sample_argmax
+     * Plus captures a cold bw_gemm_nt (scratch==nullptr) on a fresh stream to prove the
+     * cudaStreamIsCapturing guard in bw_gemm.cu live! Replays TWICE with distinct inputs
+     * and asserts hLog_e1 != hLog_e2 and bit-exact match vs eager execution. */
+    const int64_t M = 8, D = 128, V = 64;
     const RadKernelInfo* kRms  = bw.find_kernel("bw_rmsnorm");
     const RadKernelInfo* kGemm = bw.find_kernel("bw_gemm_nt");
+    const RadKernelInfo* kMla  = bw.find_kernel("bw_mla_project");
+    const RadKernelInfo* kAttn = bw.find_kernel("bw_attn_paged");
     const RadKernelInfo* kQfp8 = bw.find_kernel("bw_quant_act_fp8");
     const RadKernelInfo* kFp8G = bw.find_kernel("bw_gemm_fp8a8");
     const RadKernelInfo* kSilu = bw.find_kernel("bw_silu_mul");
     const RadKernelInfo* kCast = bw.find_kernel("bw_cast");
     const RadKernelInfo* kArgm = bw.find_kernel("bw_sample_argmax");
-    bool ok = kRms && kGemm && kQfp8 && kFp8G && kSilu && kCast && kArgm;
+    bool ok = kRms && kGemm && kMla && kAttn && kQfp8 && kFp8G && kSilu && kCast && kArgm;
     void* gemm_inst = nullptr;
+    void* mla_inst  = nullptr;
     int64_t gemm_sc = 0;
     if (ok && kGemm->init) {
         ok = (kGemm->init(nullptr, 0, 0, 1, &gemm_inst) == RAD_OK);
         gemm_sc = kGemm->scratch ? static_cast<int64_t>(kGemm->scratch(nullptr)) : 0;
     }
+    if (ok && kMla->init) {
+        ok = (kMla->init(nullptr, 0, 0, 1, &mla_inst) == RAD_OK);
+    }
 
+    const int64_t mla_H = 4, mla_D = 32, mla_L = 32;  /* mla_H * mla_L == D == 128 */
+    const int64_t att_nh = 2, att_gqa = 2, att_hd = 64, att_bs = 16; /* att_nh * att_hd == D == 128 */
     std::vector<uint16_t> hX1(M * D), hX2(M * D), hWrms(D), hW1(D * D);
+    std::vector<uint16_t> hWmla(mla_H * mla_D * mla_L), hKV(1 * 1 * att_bs * 2 * att_hd);
+    std::vector<int32_t>  hBT = { 0 }, hSq = { 16 };
     std::vector<uint8_t>  hWfp8(2 * V * D);
     std::vector<float>    hWsc(2 * V * 2);
     for (auto& v : hX1)   v = rad_f32_to_bf16(rand_f32(1.5f));
     for (auto& v : hX2)   v = rad_f32_to_bf16(rand_f32(1.5f));
     for (auto& v : hWrms) v = rad_f32_to_bf16(0.8f + rand_f32(0.3f));
     for (auto& v : hW1)   v = rad_f32_to_bf16(rand_f32(0.25f));
+    for (auto& v : hWmla) v = rad_f32_to_bf16(rand_f32(0.3f));
+    for (auto& v : hKV)   v = rad_f32_to_bf16(rand_f32(1.0f));
     for (auto& v : hWfp8) v = rad_f32_to_fp8e4m3(rand_f32(1.5f));
     for (auto& v : hWsc)  v = 0.05f + std::fabs(rand_f32(0.1f));
 
     DevBuf dX(M * D * 2), dWrms(D * 2), dNrm(M * D * 2), dW1(D * D * 2), dH1(M * D * 2),
+           dWmla(hWmla.size() * 2), dMla(M * D * 2), dKV(hKV.size() * 2), dBT(4), dSq(4), dAttn(M * D * 2),
            dQ8(M * D), dAsc(M * 2 * 4), dWfp8(2 * V * D), dWsc(2 * V * 2 * 4),
-           dGU(M * 2 * V * 2), dAct(M * V * 2), dLog(M * V * 4), dTok(M * 4), dSc(gemm_sc > 0 ? gemm_sc : 1);
+           dGU(M * 2 * V * 2), dAct(M * V * 2), dLog(M * V * 4), dTok(M * 4),
+           dCold(M * D * 2), dSc(gemm_sc > 0 ? gemm_sc : 1);
     ok = ok && dX.ok && dWrms.upload(hWrms.data()) && dNrm.ok && dW1.upload(hW1.data()) && dH1.ok
+            && dWmla.upload(hWmla.data()) && dMla.ok && dKV.upload(hKV.data()) && dBT.upload(hBT.data())
+            && dSq.upload(hSq.data()) && dAttn.ok
             && dQ8.ok && dAsc.ok && dWfp8.upload(hWfp8.data()) && dWsc.upload(hWsc.data())
-            && dGU.ok && dAct.ok && dLog.ok && dTok.ok && dSc.ok;
+            && dGU.ok && dAct.ok && dLog.ok && dTok.ok && dCold.ok && dSc.ok;
 
     RadParam pRms[]  = { P_I("M", M), P_I("n", D), P_F("eps", 1e-6), P_S("dtype", "bf16") };
     RadTensor tRms[] = { make_2d(dX.ptr, RAD_BF16, M, D), make_1d(dWrms.ptr, RAD_BF16, D), make_2d(dNrm.ptr, RAD_BF16, M, D) };
@@ -7153,8 +7224,24 @@ void test_cuda_graph_capture_live(const LoadedPlugin& bw, cudaStream_t s) {
     RadTensor tGemm[] = { make_2d(dNrm.ptr, RAD_BF16, M, D), make_2d(dW1.ptr, RAD_BF16, D, D), make_2d(dH1.ptr, RAD_BF16, M, D) };
     RadArgs aGemm { tGemm, 3, pGemm, 4, dSc.ptr, gemm_sc, gemm_inst, 0, 1, -1, 0 };
 
+    RadParam pMla[]  = { P_I("M", M), P_I("heads", mla_H), P_I("head_dim", mla_D), P_I("latent_dim", mla_L),
+                         P_S("mode", "absorb"), P_S("dtype", "bf16"), P_I("w_stride", mla_D), P_I("w_offset", 0) };
+    RadTensor tMla[] = { make_3d(dH1.ptr, RAD_BF16, M, mla_H, mla_D), make_2d(dWmla.ptr, RAD_BF16, mla_H * mla_D, mla_L),
+                         make_3d(dMla.ptr, RAD_BF16, M, mla_H, mla_L) };
+    RadArgs aMla { tMla, 3, pMla, 8, nullptr, 0, mla_inst, 0, 1, -1, 0 };
+
+    RadTensor empty {};
+    RadParam pAttn[]  = { P_I("q_len", M), P_I("head_dim", att_hd), P_I("gqa", att_gqa), P_I("block_size", att_bs),
+                          P_I("n_head", att_nh), P_F("scale", 1.0 / 8.0), P_S("q_dtype", "bf16"), P_S("kv_dtype", "bf16") };
+    RadTensor tAttn[] = { make_3d(dMla.ptr, RAD_BF16, M, att_nh, att_hd),
+                          make_4d(dKV.ptr, RAD_BF16, 1, 1, att_bs, 2 * att_hd),
+                          make_2d(dBT.ptr, RAD_I32, 1, 1), make_1d(dSq.ptr, RAD_I32, 1),
+                          empty, empty, empty,
+                          make_3d(dAttn.ptr, RAD_BF16, M, att_nh, att_hd) };
+    RadArgs aAttn { tAttn, 8, pAttn, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+
     RadParam pQfp8[]  = { P_I("M", M), P_I("n", D), P_I("group", 64), P_S("dtype", "bf16") };
-    RadTensor tQfp8[] = { make_2d(dH1.ptr, RAD_BF16, M, D), make_2d(dQ8.ptr, RAD_F8E4M3, M, D), make_2d(dAsc.ptr, RAD_F32, M, 2) };
+    RadTensor tQfp8[] = { make_2d(dAttn.ptr, RAD_BF16, M, D), make_2d(dQ8.ptr, RAD_F8E4M3, M, D), make_2d(dAsc.ptr, RAD_F32, M, 2) };
     RadArgs aQfp8 { tQfp8, 3, pQfp8, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
 
     RadParam pFp8G[]  = { P_I("M", M), P_I("N", 2 * V), P_I("K", D), P_I("group", 64), P_S("dtype", "fp8a8") };
@@ -7171,15 +7258,20 @@ void test_cuda_graph_capture_live(const LoadedPlugin& bw, cudaStream_t s) {
     RadTensor tCast[] = { make_2d(dAct.ptr, RAD_BF16, M, V), make_2d(dLog.ptr, RAD_F32, M, V) };
     RadArgs aCast { tCast, 2, pCast, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
 
-    RadTensor empty {};
     RadParam pArgm[]  = { P_I("M", M), P_I("n_vocab", V) };
     RadTensor tArgm[] = { make_2d(dLog.ptr, RAD_F32, M, V), empty, make_1d(dTok.ptr, RAD_I32, M) };
     RadArgs aArgm { tArgm, 3, pArgm, 2, nullptr, 0, nullptr, 0, 1, -1, 0 };
 
-    auto run_chain = [&]() -> bool {
-        RadStream rs = reinterpret_cast<RadStream>(s);
+    /* Cold bw_gemm_nt (scratch == nullptr) for testing cudaStreamIsCapturing on a fresh stream! */
+    RadTensor tCold[] = { make_2d(dNrm.ptr, RAD_BF16, M, D), make_2d(dW1.ptr, RAD_BF16, D, D), make_2d(dCold.ptr, RAD_BF16, M, D) };
+    RadArgs aCold { tCold, 3, pGemm, 4, nullptr, 0, gemm_inst, 0, 1, -1, 0 };
+
+    auto run_chain = [&](cudaStream_t st) -> bool {
+        RadStream rs = reinterpret_cast<RadStream>(st);
         return (kRms->launch(&aRms, rs) == RAD_OK)
             && (kGemm->launch(&aGemm, rs) == RAD_OK)
+            && (kMla->launch(&aMla, rs) == RAD_OK)
+            && (kAttn->launch(&aAttn, rs) == RAD_OK)
             && (kQfp8->launch(&aQfp8, rs) == RAD_OK)
             && (kFp8G->launch(&aFp8G, rs) == RAD_OK)
             && (kSilu->launch(&aSilu, rs) == RAD_OK)
@@ -7187,35 +7279,47 @@ void test_cuda_graph_capture_live(const LoadedPlugin& bw, cudaStream_t s) {
             && (kArgm->launch(&aArgm, rs) == RAD_OK);
     };
 
-    /* Eager baseline on hX1 and hX2 (also warms cuBLASLt algo cache prior to capture). */
+    /* Eager baseline on hX1 and hX2 (also warms cuBLASLt algo caches prior to capture). */
     std::vector<float> hLog_e1(M * V), hLog_e2(M * V), hLog_g1(M * V), hLog_g2(M * V);
     std::vector<int32_t> hTok_e1(M), hTok_e2(M), hTok_g1(M), hTok_g2(M);
-    ok = ok && dX.upload(hX1.data()) && run_chain() && (cudaStreamSynchronize(s) == cudaSuccess)
-            && dLog.download(hLog_e1.data()) && dTok.download(hTok_e1.data());
-    ok = ok && dX.upload(hX2.data()) && run_chain() && (cudaStreamSynchronize(s) == cudaSuccess)
+    std::vector<uint16_t> hH1_e1(M * D), hCold_g1(M * D);
+    const uint64_t mla_hits_before = bw.mla_lt_hits_fn ? bw.mla_lt_hits_fn() : 0;
+    ok = ok && dX.upload(hX1.data()) && run_chain(s) && (cudaStreamSynchronize(s) == cudaSuccess)
+            && dLog.download(hLog_e1.data()) && dTok.download(hTok_e1.data()) && dH1.download(hH1_e1.data());
+    ok = ok && dX.upload(hX2.data()) && run_chain(s) && (cudaStreamSynchronize(s) == cudaSuccess)
             && dLog.download(hLog_e2.data()) && dTok.download(hTok_e2.data());
+    ok = ok && (hLog_e1 != hLog_e2);
 
-    /* Capture graph -> instantiate -> replay TWICE with distinct inputs hX1 then hX2! */
+    /* Capture main chain + cold scratch==nullptr bw_gemm_nt on a FRESH stream s_cap! */
+    cudaStream_t s_cap = nullptr;
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
     if (ok) {
-        ok = (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
-        if (ok) ok = run_chain();
-        if (cudaStreamEndCapture(s, &graph) != cudaSuccess || !graph) ok = false;
+        ok = (cudaStreamCreateWithFlags(&s_cap, cudaStreamNonBlocking) == cudaSuccess) && (s_cap != nullptr);
+    }
+    if (ok) {
+        ok = (cudaStreamBeginCapture(s_cap, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+        if (ok) ok = run_chain(s_cap) && (kGemm->launch(&aCold, reinterpret_cast<RadStream>(s_cap)) == RAD_OK);
+        if (cudaStreamEndCapture(s_cap, &graph) != cudaSuccess || !graph) ok = false;
+        const uint64_t mla_hits_after = bw.mla_lt_hits_fn ? bw.mla_lt_hits_fn() : 0;
+        if (bw.mla_lt_hits_fn == nullptr || mla_hits_after < mla_hits_before + 3) ok = false;
         if (ok) ok = (cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess) && (exec != nullptr);
         if (ok) {
             ok = dX.upload(hX1.data())
-              && (cudaGraphLaunch(exec, s) == cudaSuccess) && (cudaStreamSynchronize(s) == cudaSuccess)
-              && dLog.download(hLog_g1.data()) && dTok.download(hTok_g1.data())
+              && (cudaGraphLaunch(exec, s_cap) == cudaSuccess) && (cudaStreamSynchronize(s_cap) == cudaSuccess)
+              && dLog.download(hLog_g1.data()) && dTok.download(hTok_g1.data()) && dCold.download(hCold_g1.data())
               && dX.upload(hX2.data())
-              && (cudaGraphLaunch(exec, s) == cudaSuccess) && (cudaStreamSynchronize(s) == cudaSuccess)
+              && (cudaGraphLaunch(exec, s_cap) == cudaSuccess) && (cudaStreamSynchronize(s_cap) == cudaSuccess)
               && dLog.download(hLog_g2.data()) && dTok.download(hTok_g2.data())
               && (hLog_e1 == hLog_g1) && (hTok_e1 == hTok_g1)
-              && (hLog_e2 == hLog_g2) && (hTok_e2 == hTok_g2);
+              && (hLog_e2 == hLog_g2) && (hTok_e2 == hTok_g2)
+              && (bf16_ulp_check(hH1_e1, hCold_g1, 2.0, 5e-3) <= 1.0);
         }
     }
     if (exec)  cudaGraphExecDestroy(exec);
     if (graph) cudaGraphDestroy(graph);
+    if (s_cap) cudaStreamDestroy(s_cap);
+    if (mla_inst && kMla && kMla->fini) kMla->fini(mla_inst);
     if (gemm_inst && kGemm && kGemm->fini) kGemm->fini(gemm_inst);
     report("cuda_graph_capture_replay_live", nullptr, ok, ok ? 0.0 : 1.0, 0.0);
 #else

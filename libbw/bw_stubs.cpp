@@ -176,4 +176,7 @@ extern "C" __attribute__((weak)) int64_t bw_rad_mla_attn_scratch(const RadArgs*)
 extern "C" __attribute__((weak)) int64_t bw_rad_mla_attn_sparse_scratch(const RadArgs*) { return 0; }
 extern "C" __attribute__((weak)) uint64_t bw_gemm_lt_hits(void) { return 0; }
 extern "C" __attribute__((weak)) uint64_t bw_gemm_fallback_hits(void) { return 0; }
-extern "C" __attribute__((weak)) void bw_gemm_shutdown(void) {}
+extern "C" __attribute__((weak)) void*    bw_shared_lt_handle(int, int) { return nullptr; }
+extern "C" __attribute__((weak)) uint64_t bw_mla_lt_hits(void) { return 0; }
+extern "C" __attribute__((weak)) void     bw_mla_lt_cache_clear(void) {}
+extern "C" __attribute__((weak)) void     bw_gemm_shutdown(void) {}

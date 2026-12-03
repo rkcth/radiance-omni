@@ -13,9 +13,13 @@
 #include <cublasLt.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
+
+extern "C" void* bw_shared_lt_handle(int dev, int allow_create);
 
 namespace {
 
@@ -25,23 +29,61 @@ constexpr int kMlaMaxR    = 512;
 constexpr int kMlaMaxSplits = 32;
 constexpr int kQsaMaxN    = 256;
 constexpr int kQsaSelectSmemMax = 4096;
+constexpr size_t kMaxMlaAlgoCache = 2048;
 
-/* Per-device cached cuBLASLt handle for batched MLA projections (leaky singleton, Graph-safe). */
-struct MlaLtPool {
-    std::mutex      mu;
-    cublasLtHandle_t handles[16] = {};
+struct MlaAlgoKey {
+    int      dev;
+    int      absorb;
+    uint32_t alignA, alignB, alignC;
+    int64_t  M, h, d, l;
+    int64_t  lda, ldb, ldc;
+    int64_t  bstrA, bstrB, bstrC;
+
+    bool operator==(const MlaAlgoKey& o) const {
+        return dev == o.dev && absorb == o.absorb &&
+               alignA == o.alignA && alignB == o.alignB && alignC == o.alignC &&
+               M == o.M && h == o.h && d == o.d && l == o.l &&
+               lda == o.lda && ldb == o.ldb && ldc == o.ldc &&
+               bstrA == o.bstrA && bstrB == o.bstrB && bstrC == o.bstrC;
+    }
 };
 
-cublasLtHandle_t bw_mla_lt_handle(int dev) {
-    if (dev < 0 || dev >= 16) return nullptr;
-    static MlaLtPool* pool = new MlaLtPool();
-    std::lock_guard<std::mutex> lk(pool->mu);
-    if (!pool->handles[dev]) {
-        if (cublasLtCreate(&pool->handles[dev]) != CUBLAS_STATUS_SUCCESS) {
-            pool->handles[dev] = nullptr;
-        }
+struct MlaAlgoKeyHash {
+    size_t operator()(const MlaAlgoKey& k) const noexcept {
+        uint64_t h = 14695981039346656037ull;
+        auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+        mix(static_cast<uint64_t>(k.dev) | (static_cast<uint64_t>(k.absorb) << 8) |
+            (static_cast<uint64_t>(k.alignA) << 16) | (static_cast<uint64_t>(k.alignB) << 24) |
+            (static_cast<uint64_t>(k.alignC) << 32));
+        mix(static_cast<uint64_t>(k.M));   mix(static_cast<uint64_t>(k.h));
+        mix(static_cast<uint64_t>(k.d));   mix(static_cast<uint64_t>(k.l));
+        mix(static_cast<uint64_t>(k.lda)); mix(static_cast<uint64_t>(k.ldb)); mix(static_cast<uint64_t>(k.ldc));
+        mix(static_cast<uint64_t>(k.bstrA)); mix(static_cast<uint64_t>(k.bstrB)); mix(static_cast<uint64_t>(k.bstrC));
+        return static_cast<size_t>(h);
     }
-    return pool->handles[dev];
+};
+
+struct MlaCachedAlgo {
+    bool                 found = false;
+    cublasLtMatmulAlgo_t algo {};
+};
+
+std::mutex g_mla_lt_mu;
+std::unordered_map<MlaAlgoKey, MlaCachedAlgo, MlaAlgoKeyHash> g_mla_algo_cache;
+std::atomic<uint64_t> g_mla_lt_hits{0};
+
+static inline uint32_t mla_align16(uintptr_t a) {
+    if ((a & 15u) == 0u) return 16u;
+    if ((a & 7u)  == 0u) return 8u;
+    if ((a & 3u)  == 0u) return 4u;
+    if ((a & 1u)  == 0u) return 2u;
+    return 1u;
+}
+
+static inline uint32_t mla_stride_align16(int64_t elems, uint32_t elem_bytes) {
+    if (elems == 0) return 16u;
+    const uint64_t u = static_cast<uint64_t>(elems < 0 ? -elems : elems) * elem_bytes;
+    return mla_align16(static_cast<uintptr_t>(u));
 }
 
 /* 1-barrier double-buffered block sum across 256 threads (8 warps). Caller flips buf ^= 1 per step. */
@@ -993,6 +1035,15 @@ static int bw_parse_sections(const RadArgs* a, int64_t* out, int cap) {
 
 }  /* namespace */
 
+extern "C" uint64_t bw_mla_lt_hits(void) {
+    return g_mla_lt_hits.load(std::memory_order_relaxed);
+}
+
+extern "C" void bw_mla_lt_cache_clear(void) {
+    std::lock_guard<std::mutex> lk(g_mla_lt_mu);
+    g_mla_algo_cache.clear();
+}
+
 extern "C" int bw_rad_mla_project(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     if (!rad_arg_in(a, 0) || !rad_arg_in(a, 1) || !rad_arg_in(a, 2)) return RAD_E_INVAL;
@@ -1025,7 +1076,10 @@ extern "C" int bw_rad_mla_project(const RadArgs* a, RadStream s) {
     if (x.stride[2] == 1 && w.stride[1] == 1 && y.stride[2] == 1) {
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); dev = 0; }
-        cublasLtHandle_t lt = bw_mla_lt_handle(dev);
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        const bool capturing = (cudaStreamIsCapturing(cs, &cap_st) == cudaSuccess &&
+                                cap_st != cudaStreamCaptureStatusNone);
+        cublasLtHandle_t lt = static_cast<cublasLtHandle_t>(bw_shared_lt_handle(dev, !capturing));
         if (lt) {
             cublasLtMatmulDesc_t op = nullptr;
             cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr;
@@ -1049,15 +1103,63 @@ extern "C" int bw_rad_mla_project(const RadArgs* a, RadStream s) {
                     && (cublasLtMatrixLayoutSetAttribute(layB, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &bstrB, sizeof(bstrB)) == CUBLAS_STATUS_SUCCESS)
                     && (cublasLtMatrixLayoutSetAttribute(layC, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &bstrC, sizeof(bstrC)) == CUBLAS_STATUS_SUCCESS);
             if (ok) {
-                const float alpha = 1.0f, beta = 0.0f;
                 const uint16_t* w_base = static_cast<const uint16_t*>(w.data) + wo * w.stride[0];
-                cublasStatus_t st = cublasLtMatmul(lt, op, &alpha, w_base, layA, x.data, layB, &beta, y.data, layC, y.data, layC, nullptr, nullptr, 0, cs);
+                const uint32_t alignA = std::min(mla_align16(reinterpret_cast<uintptr_t>(w_base)),
+                                                 std::min(mla_stride_align16(w.stride[0], 2u), mla_stride_align16(bstrA, 2u)));
+                const uint32_t alignB = std::min(mla_align16(reinterpret_cast<uintptr_t>(x.data)),
+                                                 std::min(mla_stride_align16(x.stride[0], 2u), mla_stride_align16(bstrB, 2u)));
+                const uint32_t alignC = std::min(mla_align16(reinterpret_cast<uintptr_t>(y.data)),
+                                                 std::min(mla_stride_align16(y.stride[0], 2u), mla_stride_align16(bstrC, 2u)));
+                const MlaAlgoKey key { dev, absorb ? 1 : 0, alignA, alignB, alignC,
+                                       M, h, d, l, w.stride[0], x.stride[0], y.stride[0],
+                                       bstrA, bstrB, bstrC };
+                MlaCachedAlgo cached {};
+                bool have_cache = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_mla_lt_mu);
+                    auto it = g_mla_algo_cache.find(key);
+                    if (it != g_mla_algo_cache.end()) {
+                        cached = it->second;
+                        have_cache = true;
+                    }
+                }
+                if (!have_cache) {
+                    cublasLtMatmulPreference_t pref = nullptr;
+                    cublasLtMatmulHeuristicResult_t heur {};
+                    int returned = 0;
+                    if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+                        const size_t max_ws = 0;
+                        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws));
+                        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &alignA, sizeof(alignA));
+                        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &alignB, sizeof(alignB));
+                        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &alignC, sizeof(alignC));
+                        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &alignC, sizeof(alignC));
+                        if (cublasLtMatmulAlgoGetHeuristic(lt, op, layA, layB, layC, layC, pref, 1, &heur, &returned) == CUBLAS_STATUS_SUCCESS &&
+                            returned > 0) {
+                            cached.found = true;
+                            cached.algo  = heur.algo;
+                        }
+                        cublasLtMatmulPreferenceDestroy(pref);
+                    }
+                    std::lock_guard<std::mutex> lk(g_mla_lt_mu);
+                    if (g_mla_algo_cache.size() >= kMaxMlaAlgoCache) g_mla_algo_cache.clear();
+                    g_mla_algo_cache.emplace(key, cached);
+                }
+                cublasStatus_t st = CUBLAS_STATUS_NOT_SUPPORTED;
+                if (cached.found) {
+                    const float alpha = 1.0f, beta = 0.0f;
+                    st = cublasLtMatmul(lt, op, &alpha, w_base, layA, x.data, layB, &beta,
+                                        y.data, layC, y.data, layC, &cached.algo, nullptr, 0, cs);
+                }
                 if (layC) cublasLtMatrixLayoutDestroy(layC);
                 if (layB) cublasLtMatrixLayoutDestroy(layB);
                 if (layA) cublasLtMatrixLayoutDestroy(layA);
                 if (op)   cublasLtMatmulDescDestroy(op);
-                if (st == CUBLAS_STATUS_SUCCESS) return RAD_OK;
-                (void)cudaGetLastError();
+                if (st == CUBLAS_STATUS_SUCCESS) {
+                    g_mla_lt_hits.fetch_add(1, std::memory_order_relaxed);
+                    return RAD_OK;
+                }
+                if (!capturing) (void)cudaGetLastError();
             } else {
                 if (layC) cublasLtMatrixLayoutDestroy(layC);
                 if (layB) cublasLtMatrixLayoutDestroy(layB);

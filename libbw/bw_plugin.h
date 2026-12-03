@@ -81,6 +81,9 @@ int      bw_rad_gemm_nt        (const RadArgs*, RadStream);
 int      bw_rad_logits_gemm    (const RadArgs*, RadStream);
 uint64_t bw_gemm_lt_hits       (void);
 uint64_t bw_gemm_fallback_hits (void);
+void*    bw_shared_lt_handle   (int dev, int allow_create);
+uint64_t bw_mla_lt_hits        (void);
+void     bw_mla_lt_cache_clear (void);
 void     bw_gemm_shutdown      (void);
 
 /* Quantized GEMM & dequant (bw_iqr.cu) */

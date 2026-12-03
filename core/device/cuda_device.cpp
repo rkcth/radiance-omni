@@ -481,6 +481,11 @@ int d_memset_async(void* dst, int value, int64_t bytes, RadStream s) {
         return RAD_OK;
     }
     if (attr.type == cudaMemoryTypeHost) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cs, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+            device_set_error("rad_memset_async: host-pinned memset is not supported during CUDA stream capture");
+            return RAD_E_UNSUPPORTED;
+        }
         /* CUDA cudaMemsetAsync only accepts device/managed pointers; run memset in-stream via
          * cudaLaunchHostFunc for RAD_MEM_HOST_PINNED / RAD_MEM_HOST_MAPPED (device.h Contract 1). */
         auto* req = new (std::nothrow) CudaHostMemsetArgs { dst, value & 0xFF, static_cast<size_t>(bytes) };
@@ -509,6 +514,13 @@ int d_memcpy_ranges_async(void* dst, const void* src, int64_t prefix,
                          dst, src);
         return RAD_E_UNSUPPORTED;
     }
+    for (int i = 0; i < n; ++i) {
+        if (ranges[i].src < 0 || ranges[i].dst < 0 || ranges[i].bytes < 0 ||
+            (ranges[i].src & 3) || (ranges[i].dst & 3) || (ranges[i].bytes & 3)) {
+            device_set_error("rad_memcpy_ranges_async: unaligned/negative range %d", i);
+            return RAD_E_INVAL;
+        }
+    }
     cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
     if (prefix > 0) {
         CUDA_TRY(cudaMemcpyAsync(dst, src, static_cast<size_t>(prefix), cudaMemcpyDefault, cs));
@@ -516,11 +528,6 @@ int d_memcpy_ranges_async(void* dst, const void* src, int64_t prefix,
     const auto* sb = static_cast<const uint8_t*>(src);
     auto*       db = static_cast<uint8_t*>(dst);
     for (int i = 0; i < n; ++i) {
-        if (ranges[i].src < 0 || ranges[i].dst < 0 || ranges[i].bytes < 0 ||
-            (ranges[i].src & 3) || (ranges[i].dst & 3) || (ranges[i].bytes & 3)) {
-            device_set_error("rad_memcpy_ranges_async: unaligned/negative range %d", i);
-            return RAD_E_INVAL;
-        }
         if (ranges[i].bytes == 0) continue;
         CUDA_TRY(cudaMemcpyAsync(db + ranges[i].dst, sb + ranges[i].src,
                                  static_cast<size_t>(ranges[i].bytes), cudaMemcpyDefault, cs));
@@ -795,7 +802,11 @@ int vmm_on_peer_enabled(int self, int peer) {
                 revoke.location.id   = self;
                 revoke.flags         = CU_MEM_ACCESS_FLAGS_PROT_NONE;
                 for (const auto& u : updated) {
-                    (void)g_vmm.mem_set_access(static_cast<CUdeviceptr>(u.first), u.second, &revoke, 1);
+                    const CUresult rr = g_vmm.mem_set_access(static_cast<CUdeviceptr>(u.first), u.second, &revoke, 1);
+                    if (rr != CUDA_SUCCESS) {
+                        std::fprintf(stderr, "radiance: cuda vmm peer rollback revoke failed (CUresult=%d)\n",
+                                     static_cast<int>(rr));
+                    }
                 }
                 return cu_fail(r, "cuMemSetAccess(peer)");
             }
