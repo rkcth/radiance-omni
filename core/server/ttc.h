@@ -2,11 +2,14 @@
  *
  * Strictly opt-in (Off / N=1 by default). Zero Python proxy, zero exec(), 100% pure inference:
  *   - Per-request JSON body `"ttc": {...}` + HTTP headers `X-TTC-*` (JSON > headers > server defaults)
- *   - Automatic bypass to N=1 when tools/functions are present, non-chat, or internal judge recursion
+ *   - Automatic bypass to N=1 when tools/functions are present, non-chat, or internal recursion
  *   - Live scheduler-aware Elastic N admission respecting `max-ttc-seqs` & KV free-page safety floor
  *   - Nested-brace-safe `\boxed{...}` extraction, strict majority consensus (`>= N/2 + 1`) with
- *     immediate early cancellation of running sibling branches, and 1-shot internal Verification /
- *     Listwise Judge fallback on ties or general prompts.
+ *     immediate early cancellation of running sibling branches, exact-tie +1 tie-breaker branch
+ *     from shared prompt KV, and GBNF-constrained Critic / Verification Judge fallback
+ *   - Smart per-route `Auto` dispatch over latched CAST route (`Math`, `Patch`, `Refine`, `General`),
+ *     disagreement-gated Pick + Bounded Search/Replace Patch (`Patch`), and context-aware 1-shot
+ *     union synthesizer (`Refine`) with fail-safe unpatched-winner fallback.
  */
 #pragma once
 #include "../rad_core.h"
@@ -36,23 +39,27 @@ struct TtcElasticInput {
 
 /* Resolved execution plan for a single request. */
 struct TtcResolved {
-    int         effective_n   = 1;
-    TtcMode     mode          = TtcMode::Off; /* Math or General when active */
-    bool        elastic       = true;
-    bool        early_cancel  = true;
-    bool        route_coupled = false; /* inspect CAST prefill route on Branch 0 before spawning siblings */
-    int32_t     route_id      = -2;    /* -2=none, -1=abstain/OOD, >=0=primary CAST route index */
+    int         effective_n     = 1;
+    TtcMode     mode            = TtcMode::Off; /* resolved execution mode when active */
+    bool        auto_requested  = false;        /* true when Auto was requested (enables CAST per-route upgrade) */
+    bool        elastic         = true;
+    bool        early_cancel    = true;
+    bool        route_coupled   = false;        /* inspect CAST prefill route on Branch 0 before spawning siblings */
+    int         patch_max_hunks = 5;
+    float       patch_max_delta = 0.15f;
+    int32_t     route_id        = -2;           /* -2=none, -1=abstain/OOD, >=0=primary CAST route index */
     std::string route_name;
     bool        active() const { return (effective_n > 1 || route_coupled) && mode != TtcMode::Off; }
     std::string bypass_reason;
 };
 
 struct TtcBranchSnapshot {
-    int         index        = 0;
-    bool        closed       = false;
+    int         index         = 0;
+    bool        closed        = false;
     bool        finished_stop = false; /* Finish::Stop or Finish::StopString (preferred over Length) */
     std::string content;               /* final assistant content (reasoning already split or stripped) */
     std::string extracted;             /* cached normalized math answer */
+    bool        think_closed  = true;  /* false if raw output contains an unclosed `<think>` block */
 };
 
 struct TtcConsensusResult {
@@ -63,10 +70,31 @@ struct TtcConsensusResult {
     int         distinct_count = 0;
 };
 
+struct TtcAgreementResult {
+    bool             all_agree    = false;
+    int              winner_index = -1;
+    int              valid_count  = 0;
+    std::vector<int> valid_indices;
+};
+
 struct TtcJudgeCandidate {
     int         branch_index = 0;
-    std::string answer_label; /* short normalized answer for math, empty for general */
-    std::string text;         /* candidate response text (trimmed for judge context) */
+    std::string answer_label; /* short normalized answer for math, empty for non-math */
+    std::string text;         /* candidate response text */
+};
+
+struct TtcPatchOptions {
+    int    max_hunks          = 5;
+    double max_delta_ratio    = 0.15;
+    bool   check_code_balance = false;
+};
+
+struct TtcPatchResult {
+    bool        ok            = false;
+    bool        no_change     = false;
+    std::string patched_text;
+    int         hunks_applied = 0;
+    std::string reject_reason;
 };
 
 const char* ttc_mode_name(TtcMode m);
@@ -86,6 +114,13 @@ int ttc_compute_elastic_n(const TtcElasticInput& in);
 /* Deterministic prompt classifier for `mode == Auto` (returns true for math/proof/calculation). */
 bool ttc_classify_prompt_is_math(std::string_view user_prompt);
 
+/* Smart per-route Auto dispatch over latched CAST route & optional `cast.ttc_route_mode` override. */
+TtcMode ttc_resolve_route_mode(TtcMode requested_mode,
+                               const std::vector<TtcMode>& route_mode_overrides,
+                               int32_t route_id,
+                               std::string_view route_name,
+                               std::string_view user_prompt);
+
 /* Helpers for router-coupled `ttc_route_n` dispatch. */
 bool        ttc_has_route_expansion(const std::vector<int>& route_n);
 int         ttc_route_target_n(const std::vector<int>& route_n, int32_t route_id);
@@ -99,8 +134,25 @@ TtcResolved ttc_resolve(const TtcConfig& server_cfg, int64_t max_ttc_seqs,
                         std::string_view user_prompt, const SchedMetrics& sm,
                         int64_t server_in_flight);
 
-/* Strip `<think>...</think>` reasoning blocks before extracting a final math answer. */
+/* Strip `<think>...</think>` reasoning blocks before extracting answers or aggregating. */
 std::string ttc_strip_think(std::string_view text);
+
+/* Returns false if raw text opens `<think>` without a closing `</think>`. */
+bool ttc_has_closed_think(std::string_view raw_text);
+
+/* Deterministic completeness checks for code_tech (balanced fences/brackets) & structured JSON. */
+bool ttc_check_code_structure(std::string_view content);
+bool ttc_check_json_complete(std::string_view content);
+
+/* Normalize draft text for fast agreement gating (strip think, normalize newlines & whitespace). */
+std::string ttc_normalize_for_agreement(std::string_view content);
+
+/* Agreement gate + completeness filter across closed branches (0 extra calls when drafts agree). */
+TtcAgreementResult ttc_check_draft_agreement(const std::vector<TtcBranchSnapshot>& snaps,
+                                             std::string_view route_name);
+
+/* Reject outputs leaking internal multi-draft meta-references (`draft 1`, `candidate 2`, etc.). */
+bool ttc_has_meta_leak(std::string_view text);
 
 /* Nested-brace-safe last `\boxed{...}` / `\fbox{...}` / `FINAL ANSWER:` extractor. */
 std::string ttc_extract_math_answer(std::string_view text);
@@ -112,11 +164,45 @@ std::string ttc_normalize_math_answer(std::string_view raw);
 TtcConsensusResult ttc_check_math_majority(const std::vector<TtcBranchSnapshot>& branches,
                                            int total_n);
 
-/* Build concise internal judge prompt (Math Verification Judge or General Listwise Critic). */
+/* Returns true iff there is an exact top-count math tie that +1 shared-KV branch can resolve
+ * into a strict majority (`top_count + 1 >= ((current_n + 1) / 2) + 1`). */
+bool ttc_should_spawn_math_tiebreak(const std::vector<TtcBranchSnapshot>& branches,
+                                    int current_n);
+
+/* Build tight GBNF grammar constraining Critic output strictly to `WINNER: 1` .. `WINNER: N`. */
+std::string ttc_build_critic_grammar(int n_candidates);
+
+/* Build concise internal judge prompt (Math Verification Judge or General/Patch Critic). */
 std::string ttc_build_judge_prompt(TtcMode mode, std::string_view user_prompt,
-                                   const std::vector<TtcJudgeCandidate>& candidates);
+                                   const std::vector<TtcJudgeCandidate>& candidates,
+                                   std::string_view route_name = {});
 
 /* Parse 0-based winner index `[0, n_candidates)` from judge output, or -1 if malformed. */
 int ttc_parse_judge_winner(std::string_view judge_text, int n_candidates);
+
+/* Build context-aware targeted Search/Replace patch prompt for `Patch` mode.
+ * Returns empty string if context window cannot safely fit prompt + winner + 1.25x decode headroom. */
+std::string ttc_build_patch_prompt(std::string_view user_prompt,
+                                   std::string_view route_name,
+                                   std::string_view winner_text,
+                                   const std::vector<TtcJudgeCandidate>& competing_drafts,
+                                   int64_t max_ctx_tokens,
+                                   int max_hunks = 5,
+                                   double max_delta_ratio = 0.15);
+
+/* Validate and apply `NO_CHANGE` or strict `<<<SEARCH ... === ... >>>REPLACE` hunks with hard
+ * C++ safety bounds (max hunks, max mutated char delta, unique anchors, no meta-leaks, optional
+ * code balance check). */
+TtcPatchResult ttc_apply_patch_hunks(std::string_view winner_text,
+                                     std::string_view patch_output,
+                                     const TtcPatchOptions& opt = TtcPatchOptions{});
+
+/* Build dynamic context-aware 1-shot union synthesis prompt for `Refine` mode.
+ * Never mid-truncates a draft: keeps all N drafts whole if they fit; falls back to top-2 whole;
+ * returns empty string if even top-2 cannot fit with output headroom. */
+std::string ttc_build_refine_prompt(std::string_view user_prompt,
+                                    std::string_view route_name,
+                                    const std::vector<TtcJudgeCandidate>& drafts,
+                                    int64_t max_ctx_tokens);
 
 }  /* namespace rad::server */

@@ -14,6 +14,7 @@
 
 #include "cvec.h"
 #include "rad_core.h"
+#include "rad_core.h"
 
 #include <atomic>
 #include <chrono>
@@ -2267,6 +2268,48 @@ TEST(cast_ttc_route_n_parsing_validation_and_salt_invariance) {
     CHECK_EQ(load(w, D, L, "cast-trn-badlen.gguf", kBadLen, 1).rc, (int) RAD_E_INVAL);
     CHECK_EQ(load(w, D, L, "cast-trn-bad0.gguf", kBadRange0, 1).rc, (int) RAD_E_INVAL);
     CHECK_EQ(load(w, D, L, "cast-trn-bad17.gguf", kBadRange17, 1).rc, (int) RAD_E_INVAL);
+
+    /* Optional cast.ttc_route_mode parsing, validation, and exact cast_salt invariance. */
+    const char* kRouteModeOk = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "route_names": ["general_qa", "deep_reasoning", "code"],
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1], [0, 1, 0]],
+            "ttc_route_n": [1, 3, 2],
+            "ttc_route_mode": ["general", "patch", "refine"]
+        }
+    })";
+    const char* kRouteModeBadLen = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1], [0, 1, 0]],
+            "ttc_route_mode": ["patch", "refine"]
+        }
+    })";
+    const char* kRouteModeBadVal = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1], [0, 1, 0]],
+            "ttc_route_mode": ["general", "bogus_mode", "refine"]
+        }
+    })";
+
+    const Loaded rm = load(w, D, L, "cast-trm-ok.gguf", kRouteModeOk, 1);
+    REQUIRE_OK(rm.rc);
+    CHECK(rm.cv.has_cast_ttc_route_mode());
+    REQUIRE_EQ(rm.cv.cast_ttc_route_mode.size(), 3u);
+    CHECK(rm.cv.cast_ttc_route_mode[0] == rad::TtcMode::General);
+    CHECK(rm.cv.cast_ttc_route_mode[1] == rad::TtcMode::Patch);
+    CHECK(rm.cv.cast_ttc_route_mode[2] == rad::TtcMode::Refine);
+    CHECK_EQ(b.cv.cast_salt, rm.cv.cast_salt);
+    CHECK_EQ(load(w, D, L, "cast-trm-badlen.gguf", kRouteModeBadLen, 1).rc, (int) RAD_E_INVAL);
+    CHECK_EQ(load(w, D, L, "cast-trm-badval.gguf", kRouteModeBadVal, 1).rc, (int) RAD_E_INVAL);
 }
 
 RAD_TEST_MAIN()

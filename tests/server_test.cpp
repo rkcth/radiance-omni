@@ -8288,4 +8288,386 @@ TEST(ttc_route_coupled_zero_waste_n1_deep_reasoning_and_abstain) {
     }
 }
 
+TEST(ttc_modes_route_dispatch_agreement_patch_and_grammar) {
+    /* 1. Mode parsing including Patch and Refine aliases. */
+    TtcMode m = TtcMode::Off;
+    CHECK(ttc_parse_mode("off", &m) && m == TtcMode::Off);
+    CHECK(ttc_parse_mode("auto", &m) && m == TtcMode::Auto);
+    CHECK(ttc_parse_mode("math", &m) && m == TtcMode::Math);
+    CHECK(ttc_parse_mode("general", &m) && m == TtcMode::General);
+    CHECK(ttc_parse_mode("patch", &m) && m == TtcMode::Patch);
+    CHECK(ttc_parse_mode("pick_patch", &m) && m == TtcMode::Patch);
+    CHECK(ttc_parse_mode("refine", &m) && m == TtcMode::Refine);
+    CHECK(ttc_parse_mode("synthesize", &m) && m == TtcMode::Refine);
+    CHECK(ttc_parse_mode("synth", &m) && m == TtcMode::Refine);
+    CHECK(!ttc_parse_mode("unknown_mode", &m));
+    CHECK_EQ(std::string(ttc_mode_name(TtcMode::Patch)), std::string("patch"));
+    CHECK_EQ(std::string(ttc_mode_name(TtcMode::Refine)), std::string("refine"));
+
+    /* 2. Smart per-route Auto dispatch + optional cast.ttc_route_mode override. */
+    const std::vector<TtcMode> no_ov;
+    CHECK(ttc_resolve_route_mode(TtcMode::Auto, no_ov, 0, "math_general", "Compute sum") == TtcMode::Math);
+    CHECK(ttc_resolve_route_mode(TtcMode::Auto, no_ov, 1, "code_review", "Review this PR") == TtcMode::Refine);
+    CHECK(ttc_resolve_route_mode(TtcMode::Auto, no_ov, 2, "critical_review", "Critique this design") == TtcMode::Refine);
+    CHECK(ttc_resolve_route_mode(TtcMode::Auto, no_ov, 3, "code_tech", "Implement a lock-free ring buffer") == TtcMode::Patch);
+    CHECK(ttc_resolve_route_mode(TtcMode::Auto, no_ov, 4, "professional_writing", "Draft an executive memo") == TtcMode::Patch);
+    CHECK(ttc_resolve_route_mode(TtcMode::Auto, no_ov, 5, "source_grounded", "Summarize the report") == TtcMode::Patch);
+    CHECK(ttc_resolve_route_mode(TtcMode::Auto, no_ov, 6, "deep_reasoning", "Analyze causal tradeoffs") == TtcMode::Patch);
+    CHECK(ttc_resolve_route_mode(TtcMode::Auto, no_ov, 6, "deep_reasoning", "Solve for integer x in \\boxed{}") == TtcMode::Math);
+    CHECK(ttc_resolve_route_mode(TtcMode::Auto, no_ov, 7, "prose_creative", "Write a short story") == TtcMode::General);
+    CHECK(ttc_resolve_route_mode(TtcMode::Auto, no_ov, 8, "neutral_strict", "Answer yes or no") == TtcMode::General);
+    /* Explicit per-route override from .hats / .control-vector.json wins over defaults. */
+    const std::vector<TtcMode> ov = { TtcMode::Auto, TtcMode::General, TtcMode::Refine };
+    CHECK(ttc_resolve_route_mode(TtcMode::Auto, ov, 1, "code_review", "Review") == TtcMode::General);
+    CHECK(ttc_resolve_route_mode(TtcMode::Auto, ov, 2, "prose_creative", "Story") == TtcMode::Refine);
+    /* Explicit non-Auto request mode always overrides everything. */
+    CHECK(ttc_resolve_route_mode(TtcMode::Refine, ov, 1, "prose_creative", "Story") == TtcMode::Refine);
+    CHECK(ttc_resolve_route_mode(TtcMode::Patch, ov, 0, "math_general", "Find \\boxed{}") == TtcMode::Patch);
+
+    /* 3. Agreement gate + completeness filter (code_tech fences/braces, JSON, closed <think>). */
+    {
+        std::vector<TtcBranchSnapshot> snaps(3);
+        snaps[0] = { 0, true, true, "<think>step a</think>Hello   world", "", true };
+        snaps[1] = { 1, true, true, "<think>step b</think>Hello world\n", "", true };
+        snaps[2] = { 2, true, true, "<think>unclosed thinking", "", false }; /* filtered out! */
+        const TtcAgreementResult ag = ttc_check_draft_agreement(snaps, "professional_writing");
+        CHECK(ag.all_agree);
+        CHECK_EQ(ag.valid_count, 2);
+        CHECK(ag.winner_index == 0 || ag.winner_index == 1);
+    }
+    {
+        /* code_tech drops unbalanced code fence / braces and ships the single complete draft! */
+        std::vector<TtcBranchSnapshot> snaps(2);
+        snaps[0] = { 0, true, true, "```python\ndef f(x):\n    return (x + 1\n```", "", true }; /* broken parens */
+        snaps[1] = { 1, true, true, "```python\ndef f(x):\n    return (x + 1)\n```", "", true };
+        const TtcAgreementResult ag = ttc_check_draft_agreement(snaps, "code_tech");
+        CHECK(ag.all_agree);
+        CHECK_EQ(ag.valid_count, 1);
+        CHECK_EQ(ag.winner_index, 1);
+    }
+    {
+        /* structured_extraction drops truncated JSON and admits valid JSON. */
+        std::vector<TtcBranchSnapshot> snaps(2);
+        snaps[0] = { 0, true, true, R"({"a": 1, "b":)", "", true };
+        snaps[1] = { 1, true, true, R"({"a": 1, "b": 2})", "", true };
+        const TtcAgreementResult ag = ttc_check_draft_agreement(snaps, "structured_extraction");
+        CHECK(ag.all_agree);
+        CHECK_EQ(ag.valid_count, 1);
+        CHECK_EQ(ag.winner_index, 1);
+    }
+
+    /* 4. Math exact-tie breaker decision. */
+    {
+        std::vector<TtcBranchSnapshot> tie2(2);
+        tie2[0] = { 0, true, true, R"(\boxed{10})", "10", true };
+        tie2[1] = { 1, true, true, R"(\boxed{20})", "20", true };
+        CHECK(ttc_should_spawn_math_tiebreak(tie2, 2));
+
+        std::vector<TtcBranchSnapshot> tie4(4);
+        tie4[0] = { 0, true, true, R"(\boxed{7})", "7", true };
+        tie4[1] = { 1, true, true, R"(\boxed{7})", "7", true };
+        tie4[2] = { 2, true, true, R"(\boxed{9})", "9", true };
+        tie4[3] = { 3, true, true, R"(\boxed{9})", "9", true };
+        CHECK(ttc_should_spawn_math_tiebreak(tie4, 4));
+
+        /* 3-way 1-1-1 split at N=3 cannot reach strict majority 3/4 with +1 branch -> false! */
+        std::vector<TtcBranchSnapshot> split3(3);
+        split3[0] = { 0, true, true, R"(\boxed{1})", "1", true };
+        split3[1] = { 1, true, true, R"(\boxed{2})", "2", true };
+        split3[2] = { 2, true, true, R"(\boxed{3})", "3", true };
+        CHECK(!ttc_should_spawn_math_tiebreak(split3, 3));
+    }
+
+    /* 5. Constrained Critic GBNF grammar. */
+    CHECK_EQ(ttc_build_critic_grammar(3),
+             std::string("root ::= \"WINNER: \" (\"1\" | \"2\" | \"3\") \"\\n\"?\n"));
+
+    /* 6. Meta-reference leak detector. */
+    CHECK(ttc_has_meta_leak("As Draft 2 points out, the loop leaks memory."));
+    CHECK(ttc_has_meta_leak("Combining the drafts yields a better answer."));
+    CHECK(ttc_has_meta_leak("Candidate #1 missed an edge case."));
+    CHECK(ttc_has_meta_leak("Response 3 is more concise."));
+    CHECK(!ttc_has_meta_leak("Upgrade Python to version 3.12 and set draft_mode = 1."));
+    CHECK(!ttc_has_meta_leak("Fixed the off-by-one boundary condition in binary_search()."));
+
+    /* 7. Bounded Diff-Patch Engine (`ttc_apply_patch_hunks`). */
+    const std::string base_code =
+        "```python\n"
+        "def sum_even(nums):\n"
+        "    total = 0\n"
+        "    for i in range(len(nums) - 1):\n"
+        "        if nums[i] % 2 == 1:\n"
+        "            total += nums[i]\n"
+        "    return total\n"
+        "```\n";
+    TtcPatchOptions popt;
+    popt.max_hunks = 5;
+    popt.max_delta_ratio = 0.15;
+    popt.check_code_balance = true;
+
+    /* 7a. NO_CHANGE */
+    {
+        const TtcPatchResult r = ttc_apply_patch_hunks(base_code, "NO_CHANGE", popt);
+        CHECK(r.ok && r.no_change);
+        CHECK_EQ(r.patched_text, base_code);
+    }
+    /* 7b. Valid multi-hunk apply within budget */
+    {
+        const std::string patch =
+            "<<<SEARCH\n"
+            "for i in range(len(nums) - 1):\n"
+            "===\n"
+            "for i in range(len(nums)):\n"
+            ">>>REPLACE\n"
+            "<<<SEARCH\n"
+            "if nums[i] % 2 == 1:\n"
+            "===\n"
+            "if nums[i] % 2 == 0:\n"
+            ">>>REPLACE\n";
+        const TtcPatchResult r = ttc_apply_patch_hunks(base_code, patch, popt);
+        CHECK(r.ok && !r.no_change);
+        CHECK_EQ(r.hunks_applied, 2);
+        CHECK(r.patched_text.find("range(len(nums)):") != std::string::npos);
+        CHECK(r.patched_text.find("% 2 == 0:") != std::string::npos);
+    }
+    /* 7c. Anchor mismatch -> reject */
+    {
+        const std::string patch = "<<<SEARCH\nnonexistent_line()\n===\nfixed()\n>>>REPLACE\n";
+        const TtcPatchResult r = ttc_apply_patch_hunks(base_code, patch, popt);
+        CHECK(!r.ok);
+        CHECK_EQ(r.reject_reason, std::string("anchor_not_found"));
+    }
+    /* 7d. Ambiguous anchor -> reject */
+    {
+        const std::string dup = "alpha\nline\nbeta\nline\ngamma\n";
+        const std::string patch = "<<<SEARCH\nline\n===\nLINE\n>>>REPLACE\n";
+        const TtcPatchResult r = ttc_apply_patch_hunks(dup, patch, TtcPatchOptions{});
+        CHECK(!r.ok);
+        CHECK_EQ(r.reject_reason, std::string("anchor_ambiguous"));
+    }
+    /* 7e. >5 hunks budget rejection */
+    {
+        const std::string text = "a1 b2 c3 d4 e5 f6 g7 " + std::string(400, 'x');
+        std::string patch;
+        for (const char* k : { "a1", "b2", "c3", "d4", "e5", "f6" }) {
+            patch += std::string("<<<SEARCH\n") + k + "\n===\n" + k + "!\n>>>REPLACE\n";
+        }
+        const TtcPatchResult r = ttc_apply_patch_hunks(text, patch, TtcPatchOptions{ 5, 0.25, false });
+        CHECK(!r.ok);
+        CHECK_EQ(r.reject_reason, std::string("too_many_hunks"));
+    }
+    /* 7f. >15% delta budget rejection */
+    {
+        const std::string short_w = "The quick brown fox jumps over the lazy dog in the park today.";
+        const std::string patch =
+            "<<<SEARCH\nquick brown fox jumps over the lazy dog\n===\n"
+            "completely rewritten replacement paragraph with tons of extra text\n>>>REPLACE\n";
+        const TtcPatchResult r = ttc_apply_patch_hunks(short_w, patch, TtcPatchOptions{ 5, 0.15, false });
+        CHECK(!r.ok);
+        CHECK_EQ(r.reject_reason, std::string("delta_budget_exceeded"));
+    }
+    /* 7g. Meta-chatter leak rejection */
+    {
+        const std::string patch =
+            "<<<SEARCH\nreturn total\n===\n# per Draft 2\nreturn total\n>>>REPLACE\n";
+        const TtcPatchResult r = ttc_apply_patch_hunks(base_code, patch, popt);
+        CHECK(!r.ok);
+        CHECK_EQ(r.reject_reason, std::string("meta_leak"));
+    }
+    /* 7h. Broken code structure rejection */
+    {
+        const std::string patch =
+            "<<<SEARCH\nreturn total\n===\nreturn (total\n>>>REPLACE\n";
+        const TtcPatchResult r = ttc_apply_patch_hunks(base_code, patch, popt);
+        CHECK(!r.ok);
+        CHECK_EQ(r.reject_reason, std::string("code_structure_broken"));
+    }
+
+    /* 8. Dynamic context-aware Refine prompt sizing (all N whole -> top-2 whole -> empty). */
+    {
+        std::vector<TtcJudgeCandidate> drafts(3);
+        drafts[0] = { 0, "", "DRAFT_A:" + std::string(300, 'a') };
+        drafts[1] = { 1, "", "DRAFT_B:" + std::string(300, 'b') };
+        drafts[2] = { 2, "", "DRAFT_C:" + std::string(300, 'c') };
+        /* Ample context: keeps all 3 whole! */
+        const std::string p_all = ttc_build_refine_prompt("Review PR", "code_review", drafts, 4096);
+        CHECK(p_all.find("DRAFT_A:") != std::string::npos);
+        CHECK(p_all.find("DRAFT_B:") != std::string::npos);
+        CHECK(p_all.find("DRAFT_C:") != std::string::npos);
+        /* Tight context: falls back cleanly to top-2 whole without mid-truncating any draft! */
+        const std::string p_top2 = ttc_build_refine_prompt("Review PR", "code_review", drafts, 740);
+        CHECK(p_top2.find("DRAFT_A:" + std::string(300, 'a')) != std::string::npos);
+        CHECK(p_top2.find("DRAFT_B:" + std::string(300, 'b')) != std::string::npos);
+        CHECK(p_top2.find("DRAFT_C:") == std::string::npos);
+        /* Insufficient context: returns empty so server ships best complete winner safely. */
+        CHECK(ttc_build_refine_prompt("Review PR", "code_review", drafts, 100).empty());
+    }
+}
+
+TEST(ttc_end_to_end_tiebreak_agree_patch_and_refine) {
+    auto hdr = [](const HttpResponse& r, const char* key) -> std::string {
+        for (const auto& kv : r.headers)
+            if (kv.first == key) return kv.second;
+        return "";
+    };
+
+    /* A. Math 2-2 exact tie at N=4 -> spawns +1 tie-breaker branch from shared prompt KV ->
+     *    resolves cleanly to 3-2 majority with 0 judge calls! */
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
+            o.max_seqs = 4;
+            o.max_ttc_seqs = 16;
+            o.default_max_tokens = 128;
+        } });
+        std::atomic<int> seq{0};
+        f.sched.reply_for = [&](const std::vector<int32_t>&) -> std::string {
+            const int k = seq.fetch_add(1);
+            if (k == 0 || k == 1) return R"(Derivation A -> \boxed{42})";
+            if (k == 2 || k == 3) return R"(Derivation B -> \boxed{99})";
+            /* k == 4: +1 tie-breaker branch breaks 2-2 tie in favor of 42! */
+            return R"(Tie-breaker derivation -> \boxed{42})";
+        };
+
+        const HttpResponse r = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"Compute integer x in \\boxed{}"}],
+            "ttc":{"n":4,"mode":"math"}
+        })");
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(hdr(r, "X-TTC-Effective-N"), std::string("5"));
+        CHECK_EQ(hdr(r, "X-TTC-Strategy"), std::string("math_tiebreak_branch"));
+        CHECK_EQ(hdr(r, "X-TTC-Judge-Calls"), std::string("0"));
+        CHECK_EQ(f.sched.submitted.size(), 5u);
+        CHECK(f.sched.prompts[0] == f.sched.prompts[4]); /* reuses exact shared prompt KV! */
+        CHECK_EQ(f.srv->in_flight(), 0);
+    }
+
+    /* B. Agreement Gate Fast-Path: 3 agreeing drafts skip Critic/Patcher/Refine (0 extra calls). */
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
+            o.max_seqs = 4;
+            o.max_ttc_seqs = 16;
+            o.default_max_tokens = 128;
+        } });
+        f.sched.reply = "The function returns x * 2 cleanly.";
+
+        const HttpResponse r = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"Explain what double(x) does."}],
+            "ttc":{"n":3,"mode":"patch"}
+        })");
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(hdr(r, "X-TTC-Strategy"), std::string("patch_agree_fast"));
+        CHECK_EQ(hdr(r, "X-TTC-Judge-Calls"), std::string("0"));
+        CHECK_EQ(f.sched.submitted.size(), 3u);
+        CHECK_EQ(f.srv->in_flight(), 0);
+    }
+
+    /* C. Route-coupled `code_tech` -> auto-resolves to `Patch`:
+     *    1) Critic picks winner + valid search/replace hunk -> `patch_applied`
+     *    2) Invalid/meta-leaking patch -> safe `patch_fallback_winner` shipping unpatched winner! */
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
+            o.max_seqs = 4;
+            o.max_ttc_seqs = 16;
+            o.default_max_tokens = 256;
+            o.ttc.mode = TtcMode::Auto;
+            o.ttc.route_n = { 1, 2, 2 };
+            o.ttc.route_names = { "prose_creative", "code_tech", "code_review" };
+        } });
+        f.sched.cast_route = 1; /* code_tech -> Patch */
+
+        std::atomic<int> seq{0};
+        f.sched.reply_for = [&](const std::vector<int32_t>&) -> std::string {
+            const int k = seq.fetch_add(1);
+            /* Req 1: 2 code drafts + critic picks 1 + surgical 1-hunk fix -> patch_applied */
+            if (k == 0) return "```python\ndef add_one(items):\n    out = []\n    for i in range(len(items) - 1):\n        out.append(items[i] + 1)\n    return out\n```";
+            if (k == 1) return "```python\ndef add_one(items):\n    return [x + 1 for x in items]\n```";
+            if (k == 2) return "WINNER: 1";
+            if (k == 3) return "<<<SEARCH\nfor i in range(len(items) - 1):\n===\nfor i in range(len(items)):\n>>>REPLACE\n";
+            /* Req 2: 2 code drafts + critic picks 1 + bad anchor -> patch_fallback_winner */
+            if (k == 4) return "```python\ndef mul2(x):\n    return x * 2\n```";
+            if (k == 5) return "```python\ndef mul2(x):\n    return x + x\n```";
+            if (k == 6) return "WINNER: 1";
+            return "<<<SEARCH\nnonexistent_anchor\n===\nbroken\n>>>REPLACE\n";
+        };
+
+        const HttpResponse r1 = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"Write add_one(items) in Python."}]
+        })");
+        CHECK_EQ(r1.status, 200);
+        CHECK_EQ(hdr(r1, "X-TTC-Route"), std::string("code_tech"));
+        CHECK_EQ(hdr(r1, "X-TTC-Strategy"), std::string("patch_applied"));
+        CHECK_EQ(hdr(r1, "X-TTC-Judge-Calls"), std::string("2"));
+        const json j1 = json::parse(r1.body);
+        CHECK(j1["choices"][0]["message"]["content"].get<std::string>().find("range(len(items)):") !=
+              std::string::npos);
+
+        const HttpResponse r2 = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"Write mul2(x) in Python."}]
+        })");
+        CHECK_EQ(r2.status, 200);
+        CHECK_EQ(hdr(r2, "X-TTC-Strategy"), std::string("patch_fallback_winner"));
+        const json j2 = json::parse(r2.body);
+        CHECK(j2["choices"][0]["message"]["content"].get<std::string>().find("return x * 2") !=
+              std::string::npos);
+        CHECK_EQ(f.srv->in_flight(), 0);
+    }
+
+    /* D. Route-coupled `code_review` -> auto-resolves to `Refine`:
+     *    1) Clean union synthesis -> `refine_union`
+     *    2) Meta-leaking synthesis ("Draft 1 found...") -> `refine_fallback_winner`! */
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
+            o.max_seqs = 4;
+            o.max_ttc_seqs = 16;
+            o.default_max_tokens = 256;
+            o.ttc.mode = TtcMode::Auto;
+            o.ttc.route_n = { 1, 2, 2 };
+            o.ttc.route_names = { "prose_creative", "code_tech", "code_review" };
+        } });
+        f.sched.cast_route = 2; /* code_review -> Refine */
+
+        std::atomic<int> seq{0};
+        f.sched.reply_for = [&](const std::vector<int32_t>&) -> std::string {
+            const int k = seq.fetch_add(1);
+            if (k == 0) return "Finding A: null pointer dereference in parse().";
+            if (k == 1) return "Finding B: unchecked buffer length in copy().";
+            if (k == 2) return "1. High: null pointer dereference in parse().\n2. High: unchecked buffer length in copy().";
+            if (k == 3) return "Clean finding 1: SQL injection in query().";
+            if (k == 4) return "Clean finding 2: missing auth check in delete().";
+            return "Based on Draft 1 and Draft 2, there are two bugs."; /* meta leak -> must reject! */
+        };
+
+        const HttpResponse r1 = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "temperature":0.8,
+            "messages":[{"role":"user","content":"Review this C++ patch for bugs."}]
+        })");
+        CHECK_EQ(r1.status, 200);
+        CHECK_EQ(hdr(r1, "X-TTC-Route"), std::string("code_review"));
+        CHECK_EQ(hdr(r1, "X-TTC-Strategy"), std::string("refine_union"));
+        CHECK_EQ(hdr(r1, "X-TTC-Judge-Calls"), std::string("1"));
+        const json j1 = json::parse(r1.body);
+        CHECK(j1["choices"][0]["message"]["content"].get<std::string>().find("parse()") != std::string::npos);
+        CHECK(j1["choices"][0]["message"]["content"].get<std::string>().find("copy()") != std::string::npos);
+        /* Verify Refine call clamped temp <= 0.3f! */
+        REQUIRE_EQ(f.sched.seen.size(), 3u);
+        CHECK(f.sched.seen[2].sp.temp <= 0.301f);
+
+        const HttpResponse r2 = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"Review this handler."}]
+        })");
+        CHECK_EQ(r2.status, 200);
+        CHECK_EQ(hdr(r2, "X-TTC-Strategy"), std::string("refine_fallback_winner"));
+        const json j2 = json::parse(r2.body);
+        CHECK_EQ(j2["choices"][0]["message"]["content"].get<std::string>(),
+                 std::string("Clean finding 1: SQL injection in query()."));
+        CHECK_EQ(f.srv->in_flight(), 0);
+    }
+}
+
 RAD_TEST_MAIN()

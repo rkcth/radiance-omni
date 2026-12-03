@@ -900,14 +900,24 @@ struct Request {
 enum { RAD_P2P_AUTO = 0, RAD_P2P_ON = 1, RAD_P2P_OFF = 2 };
 
 /* Native C++ KV-shared parallel Test-Time Compute (TTC) mode (100% opt-in; Off by default). */
-enum class TtcMode : uint8_t { Off = 0, Auto = 1, Math = 2, General = 3 };
+enum class TtcMode : uint8_t {
+    Off     = 0,
+    Auto    = 1,
+    Math    = 2,
+    General = 3,
+    Patch   = 4,   /* Disagreement-gated Pick + Targeted Search/Replace Patch */
+    Refine  = 5,   /* 1-shot union synthesizer (code_review / critical_review / explicit opt-in) */
+};
 
 struct TtcConfig {
-    TtcMode mode          = TtcMode::Off;
-    int     max_n         = 1;     /* 1..16; <= 1 disables static TTC unless overridden or route-coupled */
-    bool    elastic       = true;  /* clamp effective N under live scheduler & KV load */
-    bool    early_cancel  = true;  /* cancel running siblings once strict math majority forms */
+    TtcMode mode            = TtcMode::Off;
+    int     max_n           = 1;     /* 1..16; <= 1 disables static TTC unless overridden or route-coupled */
+    bool    elastic         = true;  /* clamp effective N under live scheduler & KV load */
+    bool    early_cancel    = true;  /* cancel running siblings once strict math majority forms */
+    int     patch_max_hunks = 5;     /* bounded diff-patch budget: max hunks */
+    float   patch_max_delta = 0.15f; /* bounded diff-patch budget: max mutated char ratio vs winner */
     std::vector<int>         route_n;     /* optional per-CAST-route branch counts [0..n_routes-1], each 1..16 */
+    std::vector<TtcMode>     route_mode;  /* optional per-CAST-route TTC mode overrides [0..n_routes-1] */
     std::vector<std::string> route_names; /* populated from active CAST bundle for X-TTC-Route telemetry */
 };
 

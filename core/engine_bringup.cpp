@@ -1305,6 +1305,7 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.cast_think_exit         = cv.cast_think_exit;
             table.cast_think_exit_by_effort = cv.cast_think_exit_by_effort;
             table.cast_ttc_route_n        = std::move(cv.cast_ttc_route_n);
+            table.cast_ttc_route_mode     = std::move(cv.cast_ttc_route_mode);
             table.n_dirs            = cv.n_dirs;
             table.path              = primary_label;
             /* Built-in auto_refusal inside a single .hats CAST bundle: seed into slot "auto-refusal"

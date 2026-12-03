@@ -47,6 +47,8 @@
 
 namespace rad {
 
+enum class TtcMode : uint8_t;
+
 /* The largest vector file an admin upload may be, and the largest strength an upload or a re-tune
  * may state (a file the deployment found at startup keeps its own). The published vector is under
  * half a MiB; a strength past a handful destroys the model. */
@@ -298,6 +300,7 @@ struct ControlVector {
     CastThinkExitConfig              cast_think_exit;             /* Stage-2 zero-KV </think> sampler exit (default off) */
     std::map<std::string, CastThinkExitConfig> cast_think_exit_by_effort; /* optional low/medium/high/xhigh overrides */
     std::vector<int>                 cast_ttc_route_n;            /* optional per-route TTC branch counts [n_routes], each 1..16 */
+    std::vector<TtcMode>             cast_ttc_route_mode;         /* optional per-route TTC mode overrides [n_routes] */
 
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
     bool has_condition() const {
@@ -314,6 +317,7 @@ struct ControlVector {
     }
     bool has_cast_gates() const { return has_cast() && !cast_gates.empty() && !cast_gate_tbl.empty(); }
     bool has_cast_ttc_route_n() const { return has_cast() && !cast_ttc_route_n.empty(); }
+    bool has_cast_ttc_route_mode() const { return has_cast() && !cast_ttc_route_mode.empty(); }
     bool has_think_exit() const {
         if (!has_cast()) return false;
         if (cast_think_exit.enabled) return true;

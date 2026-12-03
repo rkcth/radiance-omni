@@ -180,6 +180,7 @@ struct PackageJson {
     std::map<std::string, CastThinkExitConfig> cast_think_exit_by_effort;
     std::map<std::string, bool>                cast_think_exit_effort_pid_full_set;
     std::vector<int>                           cast_ttc_route_n;
+    std::vector<TtcMode>                       cast_ttc_route_mode;
     struct GateSpec {
         CastTokenGateConfig cfg;
         std::string         expert_name;
@@ -751,6 +752,31 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                     out->cast_ttc_route_n.push_back((int) nv);
                 }
             }
+            /* Optional per-route TTC mode overrides (`cast.ttc_route_mode`: [n_routes] strings). */
+            if (const auto trm = cj->find("ttc_route_mode"); trm != cj->end() && !trm->is_null()) {
+                if (!trm->is_array() || trm->empty()) {
+                    *why = "control vector " + path + ": cast.ttc_route_mode must be a non-empty array of mode strings";
+                    return RAD_E_INVAL;
+                }
+                for (const auto& item : *trm) {
+                    if (!item.is_string()) {
+                        *why = "control vector " + path + ": cast.ttc_route_mode entries must be strings";
+                        return RAD_E_INVAL;
+                    }
+                    std::string lo = item.get<std::string>();
+                    for (char& ch : lo) ch = (char) std::tolower((unsigned char) ch);
+                    if      (lo == "off" || lo == "none" || lo == "false" || lo == "0") out->cast_ttc_route_mode.push_back(TtcMode::Off);
+                    else if (lo == "auto")                                              out->cast_ttc_route_mode.push_back(TtcMode::Auto);
+                    else if (lo == "math")                                              out->cast_ttc_route_mode.push_back(TtcMode::Math);
+                    else if (lo == "general" || lo == "code")                           out->cast_ttc_route_mode.push_back(TtcMode::General);
+                    else if (lo == "patch" || lo == "pick_patch" || lo == "pick-patch") out->cast_ttc_route_mode.push_back(TtcMode::Patch);
+                    else if (lo == "refine" || lo == "synthesize" || lo == "synth")     out->cast_ttc_route_mode.push_back(TtcMode::Refine);
+                    else {
+                        *why = "control vector " + path + ": invalid cast.ttc_route_mode entry '" + lo + "'";
+                        return RAD_E_INVAL;
+                    }
+                }
+            }
             /* Top-level soft-ramp "token_gates" object (Code-000 compatible schema). */
             if (const auto tgj = j.find("token_gates"); tgj != j.end() && !tgj->is_null()) {
                 if (!tgj->is_object()) {
@@ -1229,6 +1255,8 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             return fail("control vector " + path + ": cast.route_map length != n_routes * 3");
         if (!pj.cast_ttc_route_n.empty() && (int) pj.cast_ttc_route_n.size() != R)
             return fail("control vector " + path + ": cast.ttc_route_n length != n_routes");
+        if (!pj.cast_ttc_route_mode.empty() && (int) pj.cast_ttc_route_mode.size() != R)
+            return fail("control vector " + path + ": cast.ttc_route_mode length != n_routes");
         for (int32_t e : pj.cast_rmap)
             if (e < -1 || e >= E)
                 return fail("control vector " + path + ": cast.route_map expert index out of range");
@@ -2072,6 +2100,7 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         /* Server-side router-coupled TTC branch counts: touches zero KV/hidden state, so it
          * deliberately leaves cast_salt (prefix-cache identity) unchanged. */
         out->cast_ttc_route_n = pj.cast_ttc_route_n;
+        out->cast_ttc_route_mode = pj.cast_ttc_route_mode;
         /* Stage-2 zero-KV </think> sampler exit: pure sampler logit bias, touches zero KV state,
          * so it deliberately leaves cast_salt (prefix-cache identity) unchanged. */
         auto finalize_think_exit = [&](CastThinkExitConfig* te, bool pid_full_set) {

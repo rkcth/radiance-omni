@@ -4431,6 +4431,8 @@ int Engine::run_server() {
     o.ttc = cfg_.ttc;
     if (cvec_.has_cast()) {
         o.ttc.route_names = cvec_.cast_route_names;
+        if (o.ttc.route_mode.empty() && cvec_.has_cast_ttc_route_mode())
+            o.ttc.route_mode = cvec_.cast_ttc_route_mode;
         if (o.ttc.route_n.empty() && cvec_.has_cast_ttc_route_n()) {
             o.ttc.route_n = cvec_.cast_ttc_route_n;
             /* When the loaded CAST bundle activates route-coupled TTC without an explicit
