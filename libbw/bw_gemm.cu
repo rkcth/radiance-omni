@@ -441,7 +441,7 @@ __global__ void bw_gemm_bias_epilogue_f32_kernel(const float* __restrict__ tmp,
     if (act == 1)      v = bw_round_dt(yv.dtype, bw_gelu_exact(v));
     else if (act == 2) v = bw_round_dt(yv.dtype, bw_gelu_tanh(v));
     if (res_snap) {
-        v = v + res_snap[idx];
+        v = v + res_snap[m * N + n];
     } else if (res) {
         const int64_t ro = bw::rowoff(rv, m, N) + n * bw::laststride(rv);
         v = v + bw::ld_dt(rv.dtype, res, ro);
@@ -585,27 +585,36 @@ extern "C" int bw_rad_gemm_nt_bias(const RadArgs* a, RadStream s) {
      * res cleanly before any write to Y (zero cross-block data race). */
     int64_t a_rs = 0;
     const bool uniform_a = bw::is_uniform_2d(ta, K, &a_rs);
+    cudaStream_t cs = bw::to_cuda_stream(s);
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); dev = 0; }
+    void* ws_ptr = nullptr;
+    size_t ws_sz = 0;
+    get_stream_workspace(dev, cs, a, &ws_ptr, &ws_sz);
     const int64_t lt_ws  = static_cast<int64_t>(kLtMinWsBytes);
-    const int64_t tmp_b  = (a->scratch && a->scratch_bytes > lt_ws)
-                         ? ((a->scratch_bytes - lt_ws) & ~static_cast<int64_t>(255)) : 0;
+    const int64_t tmp_b  = (ws_ptr && static_cast<int64_t>(ws_sz) > lt_ws)
+                         ? ((static_cast<int64_t>(ws_sz) - lt_ws) & ~static_cast<int64_t>(255)) : 0;
     const int64_t tmp_f  = tmp_b / static_cast<int64_t>(sizeof(float));
     const int64_t a_eb   = (rad_dtype_bits(ta->dtype) + 7) / 8;
 
-    if (uniform_a && tmp_f >= N && (!shifted || tmp_f >= 2 * M * N)) {
-        cudaStream_t cs = bw::to_cuda_stream(s);
-        float* tmp_ptr  = reinterpret_cast<float*>(static_cast<uint8_t*>(a->scratch) + lt_ws);
+    if (uniform_a && tmp_f >= N && (!shifted || tmp_f >= M * N + N)) {
+        float* base_tmp = reinterpret_cast<float*>(static_cast<uint8_t*>(ws_ptr) + lt_ws);
         float* snap_ptr = nullptr;
+        float* tmp_ptr  = base_tmp;
+        int64_t avail_tmp_f = tmp_f;
         if (shifted) {
-            snap_ptr = tmp_ptr + M * N;
+            snap_ptr    = base_tmp;
+            tmp_ptr     = base_tmp + M * N;
+            avail_tmp_f = tmp_f - M * N;
             bw::drain_stale_error("bw_gemm_nt_bias");
             const unsigned sg = static_cast<unsigned>((M * N + 255) / 256);
             bw_snapshot_res_f32_kernel<<<sg, 256, 0, cs>>>(res->data, bw::make_view(res), snap_ptr, M, N);
             const int rcs = bw::check_cuda(cudaGetLastError());
             if (rcs != RAD_OK) return rcs;
         }
-        const int64_t m_chunk = shifted ? M : std::min<int64_t>(M, tmp_f / N);
+        const int64_t m_chunk = std::min<int64_t>(M, avail_tmp_f / N);
         RadArgs sub_a = *a;
-        sub_a.scratch       = a->scratch;
+        sub_a.scratch       = ws_ptr;
         sub_a.scratch_bytes = lt_ws;
         for (int64_t m0 = 0; m0 < M; m0 += m_chunk) {
             const int64_t mc = std::min<int64_t>(m_chunk, M - m0);

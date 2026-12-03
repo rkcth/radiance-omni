@@ -790,8 +790,8 @@ static const RadConstraint cGemmFp8A8[] = {
     { "dtype", RAD_C_IN, 0, "fp8a8,fp8a8f32" },
 };
 static const RadConstraint cGemmW4A8[] = {
-    { "dtype", RAD_C_IN,  0, "w4a8" },
-    { "K",     RAD_C_DIV, 2, nullptr },
+    { "dtype", RAD_C_IN,  0,  "w4a8" },
+    { "K",     RAD_C_DIV, 16, nullptr },
 };
 static const RadConstraint cGemmMxFp4A8[] = {
     { "dtype", RAD_C_IN,  0,  "mxfp4a8" },

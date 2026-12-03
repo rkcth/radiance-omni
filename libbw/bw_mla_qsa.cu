@@ -189,7 +189,7 @@ __global__ void bw_mla_attn_kernel(const void* q, uint32_t qdt, int64_t qs0, int
         const float sc = bw::block_sum_f32<kMlaThreads>(dot) * scale;
         if (sc == -INFINITY) continue;
 
-        const float m_new = isnan(sc) ? sc : fmaxf(m_max, sc);
+        const float m_new = (isnan(m_max) || isnan(sc)) ? NAN : fmaxf(m_max, sc);
         const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
         const float p_val = (m_new == -INFINITY) ? 0.0f : expf(sc - m_new);
         l_sum = l_sum * alpha + p_val;
@@ -201,13 +201,14 @@ __global__ void bw_mla_attn_kernel(const void* q, uint32_t qdt, int64_t qs0, int
         }
     }
 
-    const float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const bool bad = isnan(m_max) || isnan(l_sum);
+    const float inv = bad ? NAN : ((l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f);
     const int64_t obase = r * os0 + head * os1;
 #pragma unroll
     for (int i = 0; i < D_ITERS; ++i) {
         const int64_t c = static_cast<int64_t>(i) * kMlaThreads + tid;
         if (c < d) {
-            bw::st_dt(odt, out, obase + c * os2, acc[i] * inv);
+            bw::st_dt(odt, out, obase + c * os2, bad ? NAN : (acc[i] * inv));
         }
     }
 }
@@ -289,7 +290,7 @@ __global__ void bw_mla_attn_sparse_kernel(const void* q, uint32_t qdt, int64_t q
         const float sc = bw::block_sum_f32<kMlaThreads>(dot) * scale;
         if (sc == -INFINITY) continue;
 
-        const float m_new = isnan(sc) ? sc : fmaxf(m_max, sc);
+        const float m_new = (isnan(m_max) || isnan(sc)) ? NAN : fmaxf(m_max, sc);
         const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
         const float p_val = (m_new == -INFINITY) ? 0.0f : expf(sc - m_new);
         l_sum = l_sum * alpha + p_val;
@@ -302,22 +303,27 @@ __global__ void bw_mla_attn_sparse_kernel(const void* q, uint32_t qdt, int64_t q
 
     if (any_valid && sinks) {
         const float sk = bw::ld_dt(sk_dt, sinks, h * sk_ds);
-        if (sk > -INFINITY) {
-            const float m_new = fmaxf(m_max, sk);
+        if (isnan(sk)) {
+            m_max = NAN;
+            l_sum = NAN;
+        } else if (sk > -INFINITY) {
+            const float m_new = isnan(m_max) ? NAN : fmaxf(m_max, sk);
             const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
             l_sum = l_sum * alpha + expf(sk - m_new);
+            m_max = m_new;
 #pragma unroll
             for (int i = 0; i < L_ITERS; ++i) acc[i] *= alpha;
         }
     }
 
-    const float inv = (any_valid && l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const bool bad = any_valid && (isnan(m_max) || isnan(l_sum));
+    const float inv = bad ? NAN : ((any_valid && l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f);
     const int64_t obase = r * o_rs + h * o_hs;
 #pragma unroll
     for (int i = 0; i < L_ITERS; ++i) {
         const int64_t c = static_cast<int64_t>(i) * kMlaThreads + tid;
         if (c < L) {
-            bw::st_dt(qdt, out, obase + c, any_valid ? (acc[i] * inv) : 0.0f);
+            bw::st_dt(qdt, out, obase + c, bad ? NAN : (any_valid ? (acc[i] * inv) : 0.0f));
         }
     }
 }

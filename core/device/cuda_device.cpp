@@ -36,6 +36,7 @@
 #include <mutex>
 #include <new>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 namespace rad {
@@ -156,7 +157,7 @@ int d_peer_access(int self, int peer) {
     return can ? 1 : 0;
 }
 
-void vmm_on_peer_enabled(int self, int peer);
+int vmm_on_peer_enabled(int self, int peer);
 
 int d_enable_peer(int self, int peer) {
     if (self == peer) return RAD_OK;
@@ -175,8 +176,7 @@ int d_enable_peer(int self, int peer) {
     CUDA_NOTE(cudaSetDevice(prev));
     if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled)
         return cuda_fail(e, "cudaDeviceEnablePeerAccess");
-    vmm_on_peer_enabled(self, peer);
-    return RAD_OK;
+    return vmm_on_peer_enabled(self, peer);
 }
 
 int d_pci_address(int device, char* out, int cap) {
@@ -537,8 +537,9 @@ struct CudaVmmApi {
     CUresult (*mem_unmap)(CUdeviceptr, size_t) = nullptr;
     CUresult (*mem_release)(CUmemGenericAllocationHandle) = nullptr;
     CUresult (*mem_set_access)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) = nullptr;
+    CUresult (*primary_ctx_retain)(CUcontext*, CUdevice) = nullptr;
     CUresult (*get_error_string)(CUresult, const char**) = nullptr;
-    bool ready = false;
+    std::atomic<bool> ready { false };
 };
 
 CudaVmmApi     g_vmm;
@@ -560,14 +561,16 @@ constexpr int kVmmMaxDevs = 64;
 
 /* Leaky heap singleton avoids static-destruction-order hazards at process exit. */
 struct VmmState {
-    std::mutex                                mu;
-    std::vector<CudaVRes>                     vres;
-    std::map<uintptr_t, CudaVMap>             vmaps;
+    std::mutex                                    mu;
+    std::vector<CudaVRes>                         vres;
+    std::map<uintptr_t, CudaVMap>                 vmaps;
     std::array<std::atomic<int64_t>, kVmmMaxDevs> gran_cache;
-    std::array<uint64_t, kVmmMaxDevs>         peer_mask;
+    std::array<std::atomic<bool>, kVmmMaxDevs>    ctx_retained;
+    std::array<uint64_t, kVmmMaxDevs>             peer_mask;
 
     VmmState() {
         for (auto& g : gran_cache) g.store(-1, std::memory_order_relaxed);
+        for (auto& c : ctx_retained) c.store(false, std::memory_order_relaxed);
         peer_mask.fill(0);
     }
 };
@@ -598,12 +601,37 @@ bool ensure_cuda_vmm() {
             load(g_vmm.mem_unmap,           "cuMemUnmap") &&
             load(g_vmm.mem_release,         "cuMemRelease") &&
             load(g_vmm.mem_set_access,      "cuMemSetAccess");
-        (void)load(g_vmm.get_error_string,  "cuGetErrorString");
+        (void)load(g_vmm.primary_ctx_retain, "cuDevicePrimaryCtxRetain");
+        (void)load(g_vmm.get_error_string,   "cuGetErrorString");
         if (!ok) return;
         if (g_vmm.init(0) != CUDA_SUCCESS) return;
-        g_vmm.ready = true;
+        g_vmm.ready.store(true, std::memory_order_release);
     });
-    return g_vmm.ready;
+    return g_vmm.ready.load(std::memory_order_acquire);
+}
+
+bool ensure_vmm_primary_ctx(int dev) {
+    if (dev < 0 || dev >= kVmmMaxDevs) return false;
+    VmmState& st = vmm_state();
+    if (st.ctx_retained[static_cast<size_t>(dev)].load(std::memory_order_acquire)) return true;
+    if (!ensure_cuda_vmm()) return false;
+    CUdevice cu_dev = 0;
+    if (g_vmm.device_get(&cu_dev, dev) != CUDA_SUCCESS) return false;
+    if (g_vmm.primary_ctx_retain) {
+        CUcontext ctx = nullptr;
+        if (g_vmm.primary_ctx_retain(&ctx, cu_dev) != CUDA_SUCCESS) return false;
+    } else {
+        int prev = 0;
+        const bool had_prev = (cudaGetDevice(&prev) == cudaSuccess);
+        if (!had_prev) (void)cudaGetLastError();
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        if (had_prev && prev != dev) (void)cudaSetDevice(prev);
+    }
+    st.ctx_retained[static_cast<size_t>(dev)].store(true, std::memory_order_release);
+    return true;
 }
 
 int cu_fail(CUresult r, const char* who) {
@@ -665,30 +693,8 @@ CUresult vmm_set_access_locked(const VmmState& st, uintptr_t lo, size_t bytes, i
     return g_vmm.mem_set_access(static_cast<CUdeviceptr>(lo), bytes, acc, n_acc);
 }
 
-void vmm_on_peer_enabled(int self, int peer) {
-    if (self < 0 || self >= kVmmMaxDevs || peer < 0 || peer >= kVmmMaxDevs || self == peer) return;
-    VmmState& st = vmm_state();
-    std::lock_guard<std::mutex> lk(st.mu);
-    st.peer_mask[static_cast<size_t>(peer)] |= (1ull << self);
-    if (!g_vmm.ready) return;
-    for (const auto& kv : st.vmaps) {
-        if (kv.second.dev == peer) {
-            const CUresult r = vmm_set_access_locked(st, kv.first, static_cast<size_t>(kv.second.bytes), peer);
-            if (r != CUDA_SUCCESS) {
-                RAD_WARN("device(cuda): cuMemSetAccess peer(%d->%d) on %p failed (%d)",
-                         self, peer, reinterpret_cast<void*>(kv.first), static_cast<int>(r));
-            }
-        }
-    }
-}
-
-int64_t d_vmem_granularity(void) {
-    if (!ensure_cuda_vmm()) return 0;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kVmmMaxDevs) {
-        (void)cudaGetLastError();
-        return 0;
-    }
+int64_t vmm_granularity_for(int dev) {
+    if (dev < 0 || dev >= kVmmMaxDevs || !ensure_cuda_vmm()) return 0;
     VmmState& st = vmm_state();
     const int64_t cached = st.gran_cache[static_cast<size_t>(dev)].load(std::memory_order_acquire);
     if (cached >= 0) return cached;
@@ -724,22 +730,78 @@ int64_t d_vmem_granularity(void) {
     return result;
 }
 
-void* d_vmem_reserve(int64_t bytes, int64_t align) {
-    if (bytes <= 0 || !ensure_cuda_vmm()) return nullptr;
-    const int64_t gran = d_vmem_granularity();
-    if (gran <= 0 || (bytes % gran) != 0) {
-        device_set_error("vmem_reserve(%lld): bytes must be a multiple of granularity %lld",
-                         (long long)bytes, (long long)gran);
-        return nullptr;
+int vmm_on_peer_enabled(int self, int peer) {
+    if (self < 0 || self >= kVmmMaxDevs || peer < 0 || peer >= kVmmMaxDevs || self == peer) return RAD_OK;
+    if (vmm_granularity_for(self) <= 0) {
+        VmmState& st = vmm_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        for (const auto& kv : st.vmaps) {
+            if (kv.second.dev == peer) {
+                device_set_error("rad_dev_enable_peer(%d, %d): device %d does not support VMM peer access",
+                                 self, peer, self);
+                return RAD_E_UNSUPPORTED;
+            }
+        }
+        return RAD_OK;
     }
+    if (!ensure_vmm_primary_ctx(self)) {
+        device_set_error("rad_dev_enable_peer(%d, %d): failed to retain primary context on device %d",
+                         self, peer, self);
+        return RAD_E_DEVICE;
+    }
+    VmmState& st = vmm_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    const uint64_t old_mask = st.peer_mask[static_cast<size_t>(peer)];
+    if ((old_mask & (1ull << self)) != 0u) return RAD_OK;
+    st.peer_mask[static_cast<size_t>(peer)] = old_mask | (1ull << self);
+    std::vector<std::pair<uintptr_t, size_t>> updated;
+    for (const auto& kv : st.vmaps) {
+        if (kv.second.dev == peer) {
+            const CUresult r = vmm_set_access_locked(st, kv.first, static_cast<size_t>(kv.second.bytes), peer);
+            if (r != CUDA_SUCCESS) {
+                st.peer_mask[static_cast<size_t>(peer)] = old_mask;
+                for (const auto& u : updated) {
+                    (void)vmm_set_access_locked(st, u.first, u.second, peer);
+                }
+                return cu_fail(r, "cuMemSetAccess(peer)");
+            }
+            updated.push_back({ kv.first, static_cast<size_t>(kv.second.bytes) });
+        }
+    }
+    return RAD_OK;
+}
+
+int64_t d_vmem_granularity(void) {
+    if (!ensure_cuda_vmm()) return 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kVmmMaxDevs) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return vmm_granularity_for(dev);
+}
+
+void* d_vmem_reserve(int64_t bytes, int64_t align) {
+    if (bytes <= 0 || align < 0 || !ensure_cuda_vmm()) return nullptr;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kVmmMaxDevs) {
         (void)cudaGetLastError();
         device_set_error("vmem_reserve(%lld): no active CUDA device", (long long)bytes);
         return nullptr;
     }
-    /* CUDA cuMemAddressReserve requires alignment to be 0 or a power-of-two multiple of gran. */
-    size_t al = 0;
+    const int64_t gran = vmm_granularity_for(dev);
+    if (gran <= 0 || (bytes % gran) != 0) {
+        device_set_error("vmem_reserve(%lld): bytes must be a multiple of granularity %lld",
+                         (long long)bytes, (long long)gran);
+        return nullptr;
+    }
+    if (!ensure_vmm_primary_ctx(dev)) {
+        device_set_error("vmem_reserve(%lld): failed to retain CUDA primary context on device %d",
+                         (long long)bytes, dev);
+        return nullptr;
+    }
+    /* CUDA cuMemAddressReserve requires alignment to be a power-of-two multiple of gran. */
+    size_t al = static_cast<size_t>(gran);
     if (align > 0) {
         uint64_t a = static_cast<uint64_t>(align);
         if ((a & (a - 1u)) != 0u) {
@@ -758,7 +820,13 @@ void* d_vmem_reserve(int64_t bytes, int64_t align) {
         return nullptr;
     }
     const uintptr_t base = static_cast<uintptr_t>(ptr);
-    st.vres.push_back(CudaVRes{ base, base + static_cast<uintptr_t>(bytes), dev });
+    try {
+        st.vres.push_back(CudaVRes{ base, base + static_cast<uintptr_t>(bytes), dev });
+    } catch (const std::bad_alloc&) {
+        (void)g_vmm.mem_addr_free(ptr, static_cast<size_t>(bytes));
+        device_set_error("vmem_reserve(%lld): host OOM tracking reservation", (long long)bytes);
+        return nullptr;
+    }
     return reinterpret_cast<void*>(base);
 }
 
@@ -814,6 +882,17 @@ int d_vmem_commit_units(void* addr, int64_t bytes, int64_t unit) {
         device_set_error("vmem_commit(%p, %lld): range outside any live reservation", addr, (long long)bytes);
         return RAD_E_INVAL;
     }
+    const int64_t gran = vmm_granularity_for(dev);
+    if (gran <= 0 || (unit % gran) != 0) {
+        device_set_error("vmem_commit(%p, %lld): unit %lld must be a positive multiple of granularity %lld",
+                         addr, (long long)bytes, (long long)unit, (long long)gran);
+        return RAD_E_INVAL;
+    }
+    if (!ensure_vmm_primary_ctx(dev)) {
+        device_set_error("vmem_commit(%p, %lld): failed to retain CUDA primary context on device %d",
+                         addr, (long long)bytes, dev);
+        return RAD_E_DEVICE;
+    }
     if (vmm_has_overlap_locked(st, lo, hi)) {
         device_set_error("vmem_commit(%p, %lld): range overlaps an already-committed mapping", addr, (long long)bytes);
         return RAD_E_INVAL;
@@ -826,7 +905,11 @@ int d_vmem_commit_units(void* addr, int64_t bytes, int64_t unit) {
 
     const int64_t n_units = bytes / unit;
     std::vector<CUmemGenericAllocationHandle> handles;
-    handles.reserve(static_cast<size_t>(n_units));
+    try {
+        handles.reserve(static_cast<size_t>(n_units));
+    } catch (const std::bad_alloc&) {
+        return RAD_E_NOMEM;
+    }
     auto rollback = [&] {
         if (!handles.empty()) {
             (void)g_vmm.mem_unmap(static_cast<CUdeviceptr>(lo),
@@ -858,9 +941,19 @@ int d_vmem_commit_units(void* addr, int64_t bytes, int64_t unit) {
         return cu_fail(ar, "cuMemSetAccess");
     }
 
-    for (int64_t i = 0; i < n_units; ++i) {
-        st.vmaps[lo + static_cast<uintptr_t>(i * unit)] =
-            CudaVMap{ handles[static_cast<size_t>(i)], unit, dev };
+    int64_t inserted = 0;
+    try {
+        for (int64_t i = 0; i < n_units; ++i) {
+            st.vmaps.emplace(lo + static_cast<uintptr_t>(i * unit),
+                             CudaVMap{ handles[static_cast<size_t>(i)], unit, dev });
+            ++inserted;
+        }
+    } catch (const std::bad_alloc&) {
+        for (int64_t i = 0; i < inserted; ++i) {
+            st.vmaps.erase(lo + static_cast<uintptr_t>(i * unit));
+        }
+        rollback();
+        return RAD_E_NOMEM;
     }
     return 1;  /* conservative: caller must not assume zero-fill */
 }

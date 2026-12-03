@@ -165,9 +165,13 @@ __device__ __forceinline__ int64_t ld_int(uint32_t dt, const void* p, int64_t id
     }
 }
 
-static inline bool is_int_or_mask_dt(uint32_t dt) {
+static inline bool is_int_dt(uint32_t dt) {
     return dt == RAD_I32 || dt == RAD_U32 || dt == RAD_I64 || dt == RAD_I16 ||
-           dt == RAD_I8 || dt == RAD_U8 || dt == RAD_BOOL || dt == RAD_F32;
+           dt == RAD_I8 || dt == RAD_U8 || dt == RAD_BOOL;
+}
+
+static inline bool is_int_or_mask_dt(uint32_t dt) {
+    return is_int_dt(dt) || dt == RAD_F32;
 }
 
 __device__ __forceinline__ void st_int(uint32_t dt, void* p, int64_t idx, int64_t v) {

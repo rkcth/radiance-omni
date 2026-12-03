@@ -122,7 +122,7 @@ __global__ void bw_ple_conv_kernel(const void* x, bw::TensorView xv,
     const int64_t slen = bw::ld_int(cuv.dtype, cu, bw::offlin(cuv, s + 1)) - bos;
     if (slen <= 0 || bos < 0 || bos + slen > M) return;
     const int64_t slot = sidx ? bw::ld_int(siv.dtype, sidx, bw::offlin(siv, s)) : s;
-    if (slot < 0 || (max_slots > 0 && slot >= max_slots)) return;
+    if (slot < 0 || (cs && slot >= max_slots)) return;
 
     const bool warm = !hini || (bw::ld_int(hiv.dtype, hini, bw::offlin(hiv, s)) != 0);
     const int64_t off = nacc ? (bw::ld_int(nav.dtype, nacc, bw::offlin(nav, s)) - 1) : 0;
@@ -217,7 +217,7 @@ __global__ void bw_ngram_ids_kernel(const void* tok, bw::TensorView tokv,
     if (T <= 0 || bos < 0 || eot > M) return;
 
     const int64_t slot = sidx ? bw::ld_int(siv.dtype, sidx, bw::offlin(siv, s)) : s;
-    if (slot < 0 || (max_slots > 0 && slot >= max_slots)) return;
+    if (slot < 0 || slot >= max_slots) return;
     const bool warm = !hini || (bw::ld_int(hiv.dtype, hini, bw::offlin(hiv, s)) != 0);
     const int64_t o = nacc ? (bw::ld_int(nav.dtype, nacc, bw::offlin(nav, s)) - 1) : 0;
     if (o < 0 || o + ctx > W) return;
@@ -596,10 +596,19 @@ extern "C" int bw_rad_ple_conv(const RadArgs* a, RadStream s) {
         (nacc && rad_tensor_numel(nacc) < N))
         return RAD_E_SHAPE;
 
-    const int64_t state_len = (cs->rank >= 3) ? cs->shape[cs->rank - 1] : hist_len;
-    if (cs->data && state_len < hist_len) return RAD_E_SHAPE;
-    const int64_t max_slots = (cs->data && cs->rank >= 3) ? cs->shape[0]
-                            : ((cs->data && state_len > 0) ? (rad_tensor_numel(cs) / (n * state_len)) : 0);
+    int64_t state_len = hist_len;
+    int64_t max_slots = 0;
+    if (cs->data) {
+        if (cs->rank >= 3) {
+            state_len = cs->shape[cs->rank - 1];
+            if (state_len < hist_len || cs->shape[cs->rank - 2] < n) return RAD_E_SHAPE;
+            max_slots = cs->shape[cs->rank - 3];
+        } else {
+            if (state_len <= 0) return RAD_E_SHAPE;
+            max_slots = rad_tensor_numel(cs) / (n * state_len);
+        }
+        if (max_slots <= 0) return RAD_E_SHAPE;
+    }
 
     bw::drain_stale_error("bw_ple_conv");
     const unsigned grid = static_cast<unsigned>((N * n + 255) / 256);
@@ -628,15 +637,15 @@ extern "C" int bw_rad_ngram_ids(const RadArgs* a, RadStream s) {
     const RadTensor* ids   = rad_arg_in(a, 9);
     const RadTensor* ahead = (a->n_t > 10) ? rad_arg_in(a, 10) : nullptr;
     if (!tok || !st || !cu || !mult || !vsz || !off_ || !ids) return RAD_E_INVAL;
-    if (!bw::is_int_or_mask_dt(tok->dtype) || !bw::is_int_or_mask_dt(st->dtype) ||
-        !bw::is_int_or_mask_dt(cu->dtype) || !bw::is_int_or_mask_dt(mult->dtype) ||
-        !bw::is_int_or_mask_dt(vsz->dtype) || !bw::is_int_or_mask_dt(off_->dtype) ||
-        !bw::is_int_or_mask_dt(ids->dtype))
+    if (!bw::is_int_dt(tok->dtype) || !bw::is_int_dt(st->dtype) ||
+        !bw::is_int_dt(cu->dtype) || !bw::is_int_dt(mult->dtype) ||
+        !bw::is_int_dt(vsz->dtype) || !bw::is_int_dt(off_->dtype) ||
+        !bw::is_int_dt(ids->dtype))
         return RAD_E_DTYPE;
-    if ((sidx && !bw::is_int_or_mask_dt(sidx->dtype)) ||
-        (hini && !bw::is_int_or_mask_dt(hini->dtype)) ||
-        (nacc && !bw::is_int_or_mask_dt(nacc->dtype)) ||
-        (ahead && !bw::is_int_or_mask_dt(ahead->dtype)))
+    if ((sidx && !bw::is_int_dt(sidx->dtype)) ||
+        (hini && !bw::is_int_dt(hini->dtype)) ||
+        (nacc && !bw::is_int_dt(nacc->dtype)) ||
+        (ahead && !bw::is_int_dt(ahead->dtype)))
         return RAD_E_DTYPE;
 
     const int64_t heads = rad_args_geti_or(a, "heads", 0);
@@ -658,7 +667,8 @@ extern "C" int bw_rad_ngram_ids(const RadArgs* a, RadStream s) {
     if ((sidx && rad_tensor_numel(sidx) < n_seq) || (hini && rad_tensor_numel(hini) < n_seq) ||
         (nacc && rad_tensor_numel(nacc) < n_seq))
         return RAD_E_SHAPE;
-    const int64_t max_slots = (st->rank >= 2) ? st->shape[0] : (W > 0 ? (rad_tensor_numel(st) / W) : 0);
+    const int64_t max_slots = bw::tensor_rows_for(st, W);
+    if (max_slots <= 0) return RAD_E_SHAPE;
 
     bw::drain_stale_error("bw_ngram_ids");
     const unsigned grid = static_cast<unsigned>((n_seq + 63) / 64);

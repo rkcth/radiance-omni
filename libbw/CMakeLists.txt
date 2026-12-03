@@ -51,6 +51,7 @@ if(RAD_CUDA_FOUND)
 
   add_library(libbw MODULE ${BW_HOST_SRCS} ${BW_CUDA_SRCS})
   target_link_libraries(libbw PRIVATE radiance::abi CUDA::cudart CUDA::cublasLt)
+  target_compile_definitions(libbw PRIVATE RAD_HAVE_CUDA=1)
   target_include_directories(libbw PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   set_target_properties(libbw PROPERTIES
     PREFIX ""
@@ -70,10 +71,14 @@ if(RAD_CUDA_FOUND)
   # Parity selftest comparing libbw directly against libref on live Blackwell hardware.
   add_executable(bw_selftest bw_selftest.cpp)
   target_link_libraries(bw_selftest PRIVATE radiance::abi CUDA::cudart ${CMAKE_DL_LIBS})
+  target_compile_definitions(bw_selftest PRIVATE RAD_HAVE_CUDA=1)
   target_include_directories(bw_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   set_target_properties(bw_selftest PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-  add_dependencies(bw_selftest libbw libref)
+  add_dependencies(bw_selftest libbw)
+  if(TARGET libref)
+    add_dependencies(bw_selftest libref)
+  endif()
   install(TARGETS bw_selftest RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 else()
   # Host-only schema probe plugin (never installed into kernels/, lives in testkernels/ so

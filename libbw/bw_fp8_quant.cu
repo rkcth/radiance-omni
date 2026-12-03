@@ -177,7 +177,7 @@ __global__ void bw_rmsnorm_quant_fp8_kernel(const void* x, bw::TensorView xv,
         ss_acc = fmaf(val, val, ss_acc);
     }
     const float ss_tot = bw::block_sum_f32<kQuantThreads>(ss_acc);
-    const float rinv   = rsqrtf(ss_tot / static_cast<float>(n) + eps);
+    const float rinv   = 1.0f / sqrtf(ss_tot / static_cast<float>(n) + eps);
     const float top    = (qv.dtype == RAD_I8) ? 127.0f : 448.0f;
 
     if (g <= kWarpMaxGrp) {
@@ -270,7 +270,7 @@ __global__ void bw_rmsnorm_quant_fp8_kernel(const void* x, bw::TensorView xv,
 
 /* ================================================================== 3. gated_quant_fp8 */
 
-/* Fast path: 1 warp per (row, group) for g <= 256 (single expf pass, register-cached, alias-safe). */
+/* Fast path: 1 warp per (row, group) for g <= 256 (single expf pass, register-cached, safe for disjoint ob or same-row strided slice of gu). */
 __global__ void bw_gated_quant_fp8_warp_kernel(const void* gu, bw::TensorView guv,
                                                void* q, bw::TensorView qv,
                                                void* sc_out, bw::TensorView sv,
@@ -331,7 +331,7 @@ __global__ void bw_gated_quant_fp8_warp_kernel(const void* gu, bw::TensorView gu
     }
 }
 
-/* Generic fallback for g > 256 (defers ob store to Pass 2 so ob aliasing gu never corrupts). */
+/* Generic fallback for g > 256 (defers ob store to Pass 2; safe for disjoint ob or same-row strided slice of gu). */
 __global__ void bw_gated_quant_fp8_block_kernel(const void* gu, bw::TensorView guv,
                                                 void* q, bw::TensorView qv,
                                                 void* sc_out, bw::TensorView sv,
@@ -515,6 +515,30 @@ extern "C" int bw_rad_gated_quant_fp8(const RadArgs* a, RadStream s) {
     const int64_t rows = rad_tensor_numel(gu) / (2 * n);
     if (rows <= 0 || rad_tensor_numel(q) < rows * n) return RAD_E_SHAPE;
     if (ob && rad_tensor_numel(ob) < rows * n) return RAD_E_SHAPE;
+
+    if (ob) {
+        auto span = [](const RadTensor* t, uintptr_t* lo, uintptr_t* hi) {
+            int64_t last = 0;
+            for (uint32_t i = 0; i < t->rank; ++i) {
+                if (t->shape[i] > 0) last += (t->shape[i] - 1) * t->stride[i];
+            }
+            const int64_t eb = (rad_dtype_bits(t->dtype) + 7) / 8;
+            *lo = reinterpret_cast<uintptr_t>(t->data);
+            *hi = *lo + static_cast<uintptr_t>((last + 1) * eb);
+        };
+        uintptr_t glo = 0, ghi = 0, olo = 0, ohi = 0;
+        span(gu, &glo, &ghi);
+        span(ob, &olo, &ohi);
+        if (glo < ohi && olo < ghi) {
+            const bool same_row_slice =
+                (ob->data == gu->data) && (ob->dtype == gu->dtype) &&
+                (rows == 1 ||
+                 (ob->rank >= 2 && gu->rank >= 2 &&
+                  ob->stride[ob->rank - 2] == gu->stride[gu->rank - 2] &&
+                  ob->stride[ob->rank - 1] == gu->stride[gu->rank - 1]));
+            if (!same_row_slice) return RAD_E_INVAL;
+        }
+    }
 
     int64_t g = rad_args_geti_or(a, "group", 0);
     if (g <= 0 || g > n) g = n;

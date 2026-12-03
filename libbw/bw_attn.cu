@@ -39,6 +39,7 @@ struct AttnPagedCfg {
     int64_t q_ds;
     int64_t o_head_stride;
     int64_t o_ds;
+    int64_t kv_blocks;
     int64_t kv_sb;
     int64_t kv_sh;
     int64_t kv_so;
@@ -194,7 +195,7 @@ __device__ __forceinline__ void bw_attn_kv_range(
         const int64_t blk_off = BS16 ? (k_pos & 15) : (k_pos % cfg.block_size);
         if (blk_idx >= cfg.max_blocks) break;
         const int32_t phys_blk = bt_row[blk_idx * cfg.bt_cs];
-        if (phys_blk < 0) continue;
+        if (phys_blk < 0 || phys_blk >= cfg.kv_blocks) continue;
 
         const int64_t kv_row = static_cast<int64_t>(phys_blk) * cfg.kv_sb
                              + kvh * cfg.kv_sh
@@ -226,7 +227,7 @@ __device__ __forceinline__ void bw_attn_kv_range(
         const float score = bw::warp_sum_f32(partial) * cfg.scale;
         if (score == -INFINITY) continue;
 
-        const float m_new = isnan(score) ? score : fmaxf(m_max, score);
+        const float m_new = (isnan(m_max) || isnan(score)) ? NAN : fmaxf(m_max, score);
         const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
         const float p_val = (m_new == -INFINITY) ? 0.0f : expf(score - m_new);
         l_sum = l_sum * alpha + p_val;
@@ -522,6 +523,13 @@ int bw_attn_paged_impl(const RadArgs* a, RadStream s, bool is_tree) {
     const RadTensor* tpar = (a->n_t > 8) ? rad_arg_in(a, 8) : nullptr;
     if (!q || !kv || !bt || !su || !out) return RAD_E_INVAL;
     if (is_tree && !tpar) return RAD_E_INVAL;
+    if (!bw::is_float_dt(q->dtype) || !bw::is_float_dt(out->dtype)) return RAD_E_DTYPE;
+    if (kv->dtype != RAD_BF16 && kv->dtype != RAD_F16 && kv->dtype != RAD_F32 &&
+        kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_I8)
+        return RAD_E_DTYPE;
+    if (bt->dtype != RAD_I32 || !bw::is_int_dt(su->dtype)) return RAD_E_DTYPE;
+    if ((cus && !bw::is_int_dt(cus->dtype)) || (tpar && !bw::is_int_dt(tpar->dtype))) return RAD_E_DTYPE;
+    if ((kd && !bw::is_float_dt(kd->dtype)) || (vd && !bw::is_float_dt(vd->dtype))) return RAD_E_DTYPE;
 
     AttnPagedCfg cfg {};
     cfg.head_dim   = rad_args_geti_or(a, "head_dim", q->rank >= 3 ? q->shape[q->rank - 1] : 0);
@@ -533,8 +541,13 @@ int bw_attn_paged_impl(const RadArgs* a, RadStream s, bool is_tree) {
     if (cfg.head_dim <= 0 || cfg.head_dim > kMaxHd || cfg.gqa <= 0 || cfg.block_size <= 0 || cfg.window < 0)
         return RAD_E_SHAPE;
 
-    cfg.kv_heads = (kv->rank == 4) ? kv->shape[1] : 0;
-    if (cfg.kv_heads <= 0) return RAD_E_SHAPE;
+    if (kv->rank != 4 || kv->shape[0] <= 0 || kv->shape[1] <= 0 || kv->shape[2] != cfg.block_size)
+        return RAD_E_SHAPE;
+    const int64_t kv_min_dim3 = (kv->dtype == RAD_I8) ? (2 * cfg.head_dim + 4) : (2 * cfg.head_dim);
+    if (kv->shape[3] < kv_min_dim3) return RAD_E_SHAPE;
+    if (kv->dtype == RAD_I8 && kv->stride[3] != 1) return RAD_E_SHAPE;
+    cfg.kv_blocks = kv->shape[0];
+    cfg.kv_heads  = kv->shape[1];
     cfg.q_heads = cfg.gqa * cfg.kv_heads;
     cfg.n_seq   = rad_tensor_numel(su);
     cfg.rows    = rad_tensor_numel(q) / (cfg.q_heads * cfg.head_dim);
@@ -547,11 +560,11 @@ int bw_attn_paged_impl(const RadArgs* a, RadStream s, bool is_tree) {
     cfg.fixed_q_len = cus ? 0 : (cfg.rows / cfg.n_seq);
     if (is_tree && !cus && cfg.fixed_q_len > 64) return RAD_E_UNSUPPORTED;
 
+    if (bt->rank >= 2 && bt->shape[bt->rank - 2] < cfg.n_seq) return RAD_E_SHAPE;
     cfg.max_blocks = (bt->rank >= 2) ? bt->shape[bt->rank - 1] : (rad_tensor_numel(bt) / cfg.n_seq);
     cfg.bt_pitch   = (bt->rank >= 2) ? bt->stride[bt->rank - 2] : cfg.max_blocks;
     cfg.bt_cs      = (bt->rank >= 2) ? bt->stride[bt->rank - 1] : 1;
-    if (cfg.max_blocks <= 0) return RAD_E_SHAPE;
-    if (bt->dtype != RAD_I32) return RAD_E_DTYPE;
+    if (cfg.max_blocks <= 0 || rad_tensor_numel(bt) < cfg.n_seq * cfg.max_blocks) return RAD_E_SHAPE;
 
     cfg.q_ds          = (q->rank > 0)  ? q->stride[q->rank - 1] : 1;
     cfg.q_head_stride = (q->rank >= 3) ? q->stride[q->rank - 2] : (cfg.head_dim * cfg.q_ds);
@@ -693,7 +706,7 @@ __global__ void bw_attn_dense_kernel(const void* q, const void* k, const void* v
         const float score = bw::warp_sum_f32(dot) * cfg.scale;
         if (score == -INFINITY) continue;
 
-        const float m_new = isnan(score) ? score : fmaxf(m_max, score);
+        const float m_new = (isnan(m_max) || isnan(score)) ? NAN : fmaxf(m_max, score);
         const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
         const float p_val = (m_new == -INFINITY) ? 0.0f : expf(score - m_new);
         l_sum = l_sum * alpha + p_val;
@@ -730,7 +743,7 @@ extern "C" int64_t bw_rad_attn_paged_scratch(const RadArgs* a) {
                          a->t[2].rank > 0 && a->t[3].rank > 0);
     int64_t hd       = rad_args_geti_or(a, "head_dim", 0);
     int64_t gqa      = rad_args_geti_or(a, "gqa", 1);
-    int64_t bs       = rad_args_geti_or(a, "block_size", 16);
+    int64_t bs       = rad_args_geti_or(a, "block_size", 0);
     int64_t qh       = rad_args_geti_or(a, "n_head", 0);
     int64_t max_seqs = rad_args_geti_or(a, "max_seqs", 0);
     int64_t q_len    = rad_args_geti_or(a, "q_len", 1);
@@ -755,12 +768,15 @@ extern "C" int64_t bw_rad_attn_paged_scratch(const RadArgs* a) {
             max_ctx = maxb * bs;
         }
     }
+    if (bs <= 0) bs = 16;
     if (hd <= 0 || hd > kMaxHd || bs <= 0) return 0;
     if (qh <= 0) qh = (gqa > 0) ? (gqa * 8) : 32;
     if (max_ctx > 0 && max_ctx < 512) return 0;
 
-    const int64_t total_rows = (max_seqs > 0) ? (max_seqs * std::max<int64_t>(1, q_len)) : 32;
-    const int64_t rows_cap   = std::min<int64_t>(32, std::max<int64_t>(1, total_rows));
+    const int64_t ql       = std::max<int64_t>(1, q_len);
+    const int64_t rows_cap = (max_seqs > 0)
+                           ? ((max_seqs >= 32 || ql >= 32) ? 32 : std::min<int64_t>(32, max_seqs * ql))
+                           : 32;
     const int64_t per_split  = rows_cap * qh * (hd + 2) * static_cast<int64_t>(sizeof(float));
     if (per_split <= 0) return 0;
 

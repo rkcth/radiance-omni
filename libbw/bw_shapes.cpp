@@ -1724,7 +1724,7 @@ int bw_shape_qsa_work(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     const uint32_t D = act_dt(p, n_p);
     OpdList o;
     o.t(D, { M, n });
-    o.t_idx({ M }, ratio);
+    o.t_idx({ M }, 0, ratio - 1, 0);
     o.t_idx({ seqs + 1 }, 0, -1, RAD_OPD_F_IDX_CU);
     o.t(D, { seqs, 1, ring, n });
     o.t_idx({ seqs }, seqs, -1, RAD_OPD_F_IDX_UNIQUE);
