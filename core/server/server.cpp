@@ -1931,6 +1931,7 @@ int Server::ttc_start_judge(const OaiRequest& r, TtcMode mode,
         ChatRenderOptions opt;
         opt.add_generation_prompt = true;
         opt.enable_thinking = false;
+        opt.reasoning_format = "none";
         opt.grammar = critic_gbnf;
         opt.quiet = true;
         ChatRender render;
@@ -2114,18 +2115,31 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
         !opt_.control_vector_variant.empty() && refine_req->model == opt_.control_vector_variant;
     refine_req->control_vector = is_variant ? -1 : 0;
 
-    /* Preserve user's structured-output grammar and use low temperature for crisp synthesis. */
+    /* Preserve user's structured-output grammar and use low temperature for crisp synthesis.
+     * Lazy tool-call grammars are dropped (refine synthesizes prose, not forced tool calls).
+     * Already template-wrapped grammars (`!grammar_prefix.empty()`) are kept verbatim and NOT
+     * re-passed through `opt.grammar`, avoiding double-wrapping on reasoning/framed formats. */
     refine_req->sp = r.sp;
     refine_req->sp.temp = std::min(r.sp.temp, 0.3f);
     refine_req->sp.min_tokens = 0;
     refine_req->sp.stop_token_ids.clear();
+    if (refine_req->sp.grammar_lazy) {
+        refine_req->sp.grammar.clear();
+        refine_req->sp.grammar_program.reset();
+        refine_req->sp.grammar_lazy = false;
+        refine_req->sp.grammar_triggers.clear();
+        refine_req->sp.grammar_prefix.clear();
+    }
+
+    const bool has_unwrapped_raw_grammar =
+        !refine_req->sp.grammar.empty() && refine_req->sp.grammar_prefix.empty();
 
     std::string rendered;
     if (deps_.chat) {
         json msgs = json::array({ json{ { "role", "user" }, { "content", prompt_text } } });
         ChatRenderOptions opt;
         opt.add_generation_prompt = true;
-        opt.grammar = r.sp.grammar;
+        if (has_unwrapped_raw_grammar) opt.grammar = refine_req->sp.grammar;
         opt.quiet = true;
         ChatRender render;
         std::string why;
@@ -2141,7 +2155,7 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
             }
             if (render.think_starts_open && !render.think_close.empty())
                 refine_req->stops_after = render.think_close;
-            if (!render.grammar.empty() && !render.grammar_raw) {
+            if (has_unwrapped_raw_grammar && !render.grammar.empty() && !render.grammar_raw) {
                 std::shared_ptr<const GbnfProgram> compiled;
                 bool ok = true;
                 if (deps_.grammar) {

@@ -7,6 +7,7 @@
 #include "util/json.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <exception>
 #include <list>
 #include <mutex>
@@ -341,6 +342,11 @@ private:
             if ((bk & 0xC0) != 0x80) return fail(RAD_E_INVAL, "invalid UTF-8 continuation in regex");
             cp = (cp << 6) | (bk & 0x3Fu);
         }
+        const bool overlong = (len == 2 && cp < 0x80u) ||
+                              (len == 3 && cp < 0x800u) ||
+                              (len == 4 && cp < 0x10000u);
+        if (overlong || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu))
+            return fail(RAD_E_INVAL, "invalid Unicode scalar value in regex");
         p_ += len;
         *out_cp = cp;
         return RAD_OK;

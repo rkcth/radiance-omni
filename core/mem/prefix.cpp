@@ -304,7 +304,10 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
     }
 
     enabled_ = true;
-    if (has_linear_) probe_hs_.reserve(1024);
+    if (has_linear_) {
+        const int64_t want_blocks = cfg.max_ctx > 0 ? (cfg.max_ctx / block_size_ + 1) : 1024;
+        probe_hs_.reserve((size_t)std::max<int64_t>(1024, want_blocks));
+    }
     report_ = fmt("prefix cache: %zu paged group(s) in %lld-token entries; checkpoints "
                   "every %lld tokens (%lld slots of %s a rank, pinned host memory), retention "
                   "'%s'\n",

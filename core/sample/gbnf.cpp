@@ -1162,7 +1162,10 @@ void cache_trim(VocabGbnf& C) {
         else C.pinned_bytes = 0;
         e.pinned.reset();
         ++C.evictions;
-        if (e.alive.expired()) C.programs.erase(*victim.first);
+        if (e.alive.expired()) {
+            auto vit = C.programs.find(*victim.first);
+            if (vit != C.programs.end()) C.programs.erase(vit);
+        }
     }
     if (C.programs.size() > C.lru.size()) {
         for (auto it = C.programs.begin(); it != C.programs.end();) {

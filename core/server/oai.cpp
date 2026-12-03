@@ -427,6 +427,7 @@ bool in_list(const char* const (&list)[N], const std::string& k) {
 
 int vet_keys(const json& body, Endpoint ep, const OaiLimits& lim,
              std::vector<std::string>* ignored_out, ApiError* err, bool native = false) {
+    if (ignored_out) ignored_out->clear();
     std::vector<std::string> unknown;
     for (auto it = body.begin(); it != body.end(); ++it) {
         const std::string& k = it.key();

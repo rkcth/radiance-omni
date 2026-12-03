@@ -11923,6 +11923,53 @@ TEST(cache_aware_promoted_failure_releases_pure_attention_blocks_and_holds) {
     (void)holder;
 }
 
+/* Regression: a non-promoted post-window waiter that hits room_wait_ after the window admits must
+ * NOT be torn down by release_promoted_attempt() — it keeps its adopted pure-attention blocks and
+ * its pc_->hold() pin. */
+TEST(cache_aware_window_does_not_tear_down_post_window_waiter) {
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024,
+            /*windowed=*/false, /*linear=*/false);
+    f.cfg.max_seqs = 6;
+    f.cfg.prefix_cache = true;
+    f.cfg.prefill_room_gate = true;
+    f.cfg.cache_aware_window = 2; /* window covers ONLY [0, 2): c1 and w1 */
+    f.cfg.cache_aware_threshold = 0.50;
+    CHECK_OK(f.start());
+
+    /* Holder takes 112 tok (7 -> 8 blocks after decode); seed 4 blocks (64 tok) -> 12/20 = 60% util. */
+    const uint64_t holder = f.submit(112, 32);
+    f.pc.attn = 0;
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(7);
+    f.pc.seed(64);
+
+    /* Window [0, 2): cold c1 (16 tok, 2 blocks) and warm w1 (16 tok, 2 blocks, probe=16).
+     * Both fit and admit (w1 promoted ahead of c1, then c1 admits too -> 8 + 2 + 2 = 12 live + 4
+     * seed = 16/20, 4 free blocks).
+     * Post-window index 2: post_w (160 tok = 11 blocks, hit = 64 tok = 4 cached -> needs 7 fresh
+     * blocks > 4 free -> hits room_wait_). Because post_w is NOT promoted ahead of any older
+     * waiter, is_promoted() MUST be false and post_w keeps its pure-attention adoption and hold! */
+    const uint64_t c1     = f.submit(16, 4);
+    const uint64_t w1     = f.submit(16, 4);
+    const uint64_t post_w = f.submit(160, 4);
+    f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == w1 ? 16 : 0; };
+    f.pc.attn = 64;
+    f.pc.lin  = 0;
+    f.pc.src  = -1;
+
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(w1)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(c1)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(post_w)->state, (int)ReqState::Waiting);
+    /* Post-window waiter MUST keep its hold and pure-attention prefix adoption! */
+    CHECK(std::find(f.pc.holds.begin(), f.pc.holds.end(), post_w) != f.pc.holds.end());
+    CHECK(std::find(f.pc.releases.begin(), f.pc.releases.end(), post_w) == f.pc.releases.end());
+    CHECK_EQ(f.sch.find(post_w)->n_computed, 64);
+    f.commit_plain(7);
+    (void)holder;
+}
+
 /* Regression: per-request stop_token_ids and min_tokens must NOT disable step pipelining
  * (step_next()) for the batch. */
 TEST(stop_token_ids_and_min_tokens_keep_step_pipelining_active) {

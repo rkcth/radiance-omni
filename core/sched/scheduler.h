@@ -1085,6 +1085,7 @@ private:
         uint32_t orig_idx = 0;
     };
     std::vector<CacheWindowEntry> cache_win_;
+    std::vector<int64_t>          cache_live_used_;
     std::vector<int32_t>          admitted_slots_;
     /* A step's prefill entries while step() moves its decode entries first; reserved at init,
      * since std::stable_partition would take a temporary buffer from the allocator every step. */

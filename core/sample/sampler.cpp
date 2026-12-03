@@ -494,6 +494,10 @@ void Sampler::attach_vocab(const VocabView* v) {
     const int32_t n = v->n_tokens();
     for (int32_t id = 0; id < n; ++id)
         if (v->is_eog(id)) eog_ids_.push_back(id);
+    const size_t min_cap = 256 + eog_ids_.size();
+    min_tok_scratch_.reserve(min_cap);
+    cleared_local_.reserve(min_cap);
+    cleared_full_.reserve(min_cap);
 }
 
 int Sampler::check_request(const SamplingParams& sp, std::string* why) const {

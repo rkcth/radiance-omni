@@ -468,6 +468,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     took_.reserve((size_t)cfg.max_seqs);
     admitted_slots_.reserve((size_t)cfg.max_seqs);
     if (cfg.cache_aware_window > 0) cache_win_.reserve((size_t)cfg.cache_aware_window);
+    cache_live_used_.assign(kvgeom_.g.size(), 0);
     running_.reserve((size_t)cfg.max_seqs);
     waiting_.reserve((size_t)cfg.max_seqs * 4 + 64);
     free_slots_.reserve((size_t)cfg.max_seqs);
@@ -1879,9 +1880,26 @@ Scheduler::CacheWindowResult Scheduler::apply_cache_aware_window() {
     constexpr size_t kMaxNewProbesPerStep = 32;
     size_t new_probes = 0;
 
-    /* Check whether a younger candidate's uncached prompt blocks can plausibly fit in the KV pool
-     * alongside currently running sequences (even assuming full cache reclamation). Skipping
-     * obviously impossible promotions avoids wasteful cache eviction churn before FIFO fallback. */
+    /* Compute live running block usage once per FULL paged KV group for this step, then check
+     * whether each younger candidate's uncached prompt blocks can plausibly fit alongside
+     * currently running sequences (even assuming full cache reclamation). */
+    if (kv_) {
+        for (size_t gi = 0; gi < kvgeom_.g.size(); ++gi) {
+            const KVGeom::G& g = kvgeom_.g[gi];
+            if (g.kind != RAD_KV_FULL || !g.paged || g.block_size <= 0) {
+                cache_live_used_[gi] = 0;
+                continue;
+            }
+            int64_t live_used = 0;
+            for (int32_t rs : running_) {
+                const SchedReq& rr = *reqs_[(size_t)rs];
+                if (!rr.req) continue;
+                live_used += (int64_t)kv_->block_table(rr.req->id, (int32_t)gi).size();
+                live_used += blocks_still_needed(*rr.req, (int32_t)gi, g.block_size);
+            }
+            cache_live_used_[gi] = live_used;
+        }
+    }
     auto can_plausibly_fit = [&](const SchedReq& sk, int32_t hit_tok) -> bool {
         if (!kv_ || !sk.req) return true;
         const int64_t need_tok = std::max<int64_t>(1, sk.seq_len() + 1 - (int64_t)hit_tok);
@@ -1891,15 +1909,8 @@ Scheduler::CacheWindowResult Scheduler::apply_cache_aware_window() {
                 continue;
             const int64_t tot = kv_->total_blocks((int32_t)gi);
             if (tot <= 0) continue;
-            int64_t live_used = 0;
-            for (int32_t rs : running_) {
-                const SchedReq& rr = *reqs_[(size_t)rs];
-                if (!rr.req) continue;
-                live_used += (int64_t)kv_->block_table(rr.req->id, (int32_t)gi).size();
-                live_used += blocks_still_needed(*rr.req, (int32_t)gi, g.block_size);
-            }
             const int64_t cand_fresh = (need_tok + g.block_size - 1) / g.block_size;
-            if (live_used + cand_fresh > tot) return false;
+            if (cache_live_used_[gi] + cand_fresh > tot) return false;
         }
         return true;
     };
@@ -2945,10 +2956,16 @@ const RadBatch* Scheduler::step() {
         admitted_slots_.clear();
         size_t at = 0;
         bool reclaimed_idle_states = false;
-        /* When a promoted younger waiter fails admission, release any tentative prefix-block
-         * adoption (pure-attention models do not undo it on room_wait_) and any pc_->hold() pin
-         * before moving it back behind older/higher-priority waiters so it cannot block eviction
-         * or cause false idle_admission failures. */
+        /* True iff `sl` at `idx` currently sits ahead of a remaining canonical-earlier waiter
+         * in `waiting_` (i.e. will actually move behind an older/higher-priority waiter when
+         * canonical FIFO order is restored). Post-window waiters and lower-priority preempted
+         * requests always return false and are never torn down. */
+        auto is_promoted = [&](size_t idx, int32_t sl) -> bool {
+            if (!cache_win_active) return false;
+            for (size_t j = idx + 1; j < waiting_.size(); ++j)
+                if (ahead_of(waiting_[j], sl)) return true;
+            return false;
+        };
         auto release_promoted_attempt = [&](SchedReq& ps) {
             if (!ps.req) return;
             if (ps.req->n_computed > 0 || kv_->has_sequence(ps.req->id)) undo_hit(ps);
@@ -3036,13 +3053,13 @@ const RadBatch* Scheduler::step() {
                  * warm request was promoted ahead of the FIFO front and does not fit, fall back
                  * to FIFO in the same step so an older waiter that does fit is never stalled. */
                 if (room_wait_) {
-                    if (cache_win_active && slot != cache_win.orig_front_slot) {
+                    if (is_promoted(at, slot)) {
                         release_promoted_attempt(s);
                         if (restore_fifo_fallback()) continue;
                     }
                     break;
                 }
-                if (cache_win_active && slot != cache_win.orig_front_slot)
+                if (is_promoted(at, slot))
                     release_promoted_attempt(s);
                 ++at;
                 continue;
@@ -3091,7 +3108,7 @@ const RadBatch* Scheduler::step() {
                 /* If a promoted younger request failed admission, release any tentative prefix
                  * adoption / hold before moving it behind older waiters, and if nothing was
                  * admitted yet, fall back to canonical FIFO order in the same step. */
-                if (cache_win_active && slot != cache_win.orig_front_slot) {
+                if (is_promoted(at, slot)) {
                     release_promoted_attempt(s);
                     if (restore_fifo_fallback()) continue;
                 }
@@ -3467,18 +3484,18 @@ bool Scheduler::is_eog(int32_t id) const {
     return std::binary_search(eog_.begin(), eog_.end(), id);
 }
 
-/* Whether the step just issued likely ends every request it carries: its token and accepted drafts
- * can reach each request's max_tokens, or its drafts hold an end-of-generation id (unless
- * ignore_eos). A step issued ahead behind it would verify nothing, yet the card would run its
- * forward pass and drafter passes, and a request arriving as the reply ends (a client's next turn)
- * would wait behind them, about a decode step of TTFT. A wrong guess costs one step built after
- * the commit instead of before it. */
 static bool req_has_stop_token_id(const Request& r, int32_t tok) {
     for (int32_t id : r.sp.stop_token_ids)
         if (id == tok) return true;
     return false;
 }
 
+/* Whether the step just issued likely ends every request it carries: its token and accepted drafts
+ * can reach each request's max_tokens, or its drafts hold an end-of-generation id (unless
+ * ignore_eos). A step issued ahead behind it would verify nothing, yet the card would run its
+ * forward pass and drafter passes, and a request arriving as the reply ends (a client's next turn)
+ * would wait behind them, about a decode step of TTFT. A wrong guess costs one step built after
+ * the commit instead of before it. */
 bool Scheduler::ends_every_request() const {
     for (const StepEntry& e : plan_.e) {
         if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) return false;

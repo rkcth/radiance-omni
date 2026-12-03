@@ -9182,6 +9182,36 @@ TEST(oai_chat_guided_fields_work_with_real_chat_template_bridge) {
         const server::ParsedMessage pm = rd->message();
         CHECK_EQ(pm.reasoning, std::string("considering options\n"));
         CHECK_EQ(pm.content, std::string("\nyes"));
+
+        /* TTC refine mode on the same reasoning template + guided_choice must NOT double-wrap
+         * the already-wrapped grammar. */
+        Fixture f_ttc(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+            o.ttc.mode = TtcMode::Refine;
+            o.ttc.max_n = 2;
+            o.ttc.elastic = false;
+            d.chat = &tchat;
+            d.grammar = &tgram;
+        } });
+        int reply_idx = 0;
+        f_ttc.sched.reply_for = [&](const std::vector<int32_t>&) -> std::string {
+            const int k = reply_idx++;
+            return k == 0 ? "draft a\n</think>\nyes"
+                          : (k == 1 ? "draft b\n</think>\nno"
+                                    : "refined\n</think>\nyes");
+        };
+        const HttpResponse tr = f_ttc.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"pick"}],
+            "guided_choice":["yes","no"],
+            "ttc":{"mode":"refine","n":2}
+        })");
+        REQUIRE_EQ(tr.status, 200);
+        REQUIRE(f_ttc.sched.seen.size() >= 3u);
+        const Request& branch0 = f_ttc.sched.seen[0];
+        const Request& refine  = f_ttc.sched.seen.back();
+        CHECK_EQ(refine.sp.grammar, branch0.sp.grammar);
+        CHECK_EQ(refine.sp.grammar_prefix, branch0.sp.grammar_prefix);
+        CHECK(refine.sp.grammar.find("user-grammar-user-grammar-") == std::string::npos);
     }
 
     /* stop_token_ids stays hard-capped at 256 even when lim.max_stops == INT64_MAX (precheck). */
