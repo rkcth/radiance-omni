@@ -285,7 +285,6 @@ struct FakeKV : IKVManager {
         auto it = seqs.find(id);
         if (it == seqs.end()) return false;
         const Seq& q = it->second;
-        if (n <= q.n) return true;
         for (size_t i = 0; i < gs.size(); ++i) {
             if (geom.g[i].paged) {
                 int64_t need = rows_for((int)i, n) - (int64_t)q.blocks[i].size();

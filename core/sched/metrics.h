@@ -161,6 +161,9 @@ struct SchedMetrics {
     int64_t prefix_held_tokens = 0;
     float   linear_hit_rate = 0.0f;
     int64_t checkpoints_written = 0;
+    /* Full-attention prefix tokens whose cached blocks were preserved past the linear checkpoint
+     * boundary during hybrid replay (avoiding duplicate block allocation and KV-store writes). */
+    int64_t attn_preserved_replay_tokens = 0;
 
     /* Throughput: tokens over wall time in a 1-second decaying window (Scheduler::step_finished);
      * the counters beside them are exact. */

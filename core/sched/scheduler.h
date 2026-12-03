@@ -164,6 +164,10 @@ struct SchedReq {
     bool     restore_cut = false;
     /* Parked while an async host-tier KV restore runs on the transfer stream. */
     bool     restoring = false;
+    /* Preserved full-attention prefix KV boundary (tokens) adopted past the linear checkpoint
+     * boundary, and the bitmask of KV groups adopted up to `attn_cached`. */
+    int32_t  attn_cached = 0;
+    uint64_t attn_cached_mask = 0;
 
     /* The whole sequence is prompt ++ output; n_computed indexes into it. */
     int64_t  seq_len() const {
@@ -907,6 +911,8 @@ private:
         /* The furthest position round 1 can write at: the verify step's last position, reached
          * when every draft is accepted. The card knows the real one; this bounds it. */
         int64_t        base_pos = 0;
+        int32_t        attn_cached = 0;
+        uint64_t       attn_cached_mask = 0;
     };
     std::vector<SerialSeq> serial_;
     StepPlan            serial_plan_;
@@ -922,6 +928,8 @@ private:
         int32_t        ctx_len = 0;
         int32_t        n_tokens = 0;
         int32_t        n_spec = 0;        /* the trunk entry's drafts: a tree verify when > 0 */
+        int32_t        attn_cached = 0;
+        uint64_t       attn_cached_mask = 0;
         int64_t        base_pos = 0;      /* the anchor's position: the sequence's next one */
         bool           can_draft = false;
         /* On the card: the anchor's position is the card's, and `base_pos` the furthest it can

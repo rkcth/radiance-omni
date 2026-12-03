@@ -9258,3 +9258,48 @@ TEST(prefix_cache_clear_retires_unpinned_checkpoints_and_keeps_pinned_ones) {
     f.pc.clear();
     CHECK_EQ(f.ck.used_slots(), 0);
 }
+
+/* Hybrid linear-only replay: when full-attention blocks are adopted past the linear resume point
+ * (s->n_tokens == 384), ensure(id, 320, 256) and can_grow(id, 257) still allocate/check stateful
+ * slots without losing adopted blocks or shrinking s->n_tokens. */
+TEST(kv_ensure_after_larger_adopt_allocates_state_and_preserves_blocks) {
+    Fixture f;
+    f.build(/*hybrid=*/true, /*ckpt_slots=*/4);
+    const std::vector<int32_t> toks = tok_run(101, 400);
+    publish(f, /*id=*/1, toks, 384);
+    f.kv.free_sequence(1);
+
+    std::vector<std::vector<int32_t>> hit;
+    const CacheHit ch = f.pc.lookup(toks, {}, &hit);
+    REQUIRE_EQ(ch.n_attn_tokens, 384);
+    REQUIRE_EQ((int)hit[0].size(), 24);
+
+    const int32_t g_full = f.pc.cached_groups()[0];
+    CHECK_OK(f.kv.add_sequence(2));
+    CHECK_OK(f.kv.adopt(2, g_full, hit[0], 384));
+    int n_stateful = 0;
+    for (const auto& p : f.kv.plans())
+        if (p.stateful()) {
+            ++n_stateful;
+            CHECK_EQ(f.kv.state_slot(2, p.index), -1);
+        }
+    REQUIRE(n_stateful > 0);
+    const int64_t free_after_adopt = f.kv.free_blocks(g_full);
+
+    CHECK(f.kv.can_grow(2, 257));
+    CHECK_OK(f.kv.ensure(2, 320, 256));
+    /* Stateful groups received slots while 0 new full-attention blocks were allocated. */
+    for (const auto& p : f.kv.plans())
+        if (p.stateful()) CHECK(f.kv.state_slot(2, p.index) >= 0);
+    CHECK_EQ(f.kv.free_blocks(g_full), free_after_adopt);
+    REQUIRE_EQ((int)f.kv.block_table(2, g_full).size(), 24);
+    for (int i = 0; i < 24; ++i)
+        CHECK_EQ(f.kv.block_table(2, g_full)[(size_t)i], hit[0][(size_t)i]);
+
+    /* Growing past 384 allocates only the 1 new block for [384, 400). */
+    CHECK_OK(f.kv.ensure(2, 400, 320));
+    CHECK_EQ(f.kv.free_blocks(g_full), free_after_adopt - 1);
+    CHECK_EQ((int)f.kv.block_table(2, g_full).size(), 25);
+    f.kv.free_sequence(2);
+    CHECK_EQ(f.kv.free_blocks(g_full), free_after_adopt);
+}
