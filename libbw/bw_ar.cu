@@ -20,6 +20,7 @@
 #include <chrono>
 #include <climits>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -36,18 +37,18 @@ constexpr unsigned long long kArSpinMax = 4000000000ULL;
 /* ================================================================== device primitives */
 
 __device__ __forceinline__ void st_sys_rel_u32(unsigned int* p, unsigned int v) {
-    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+    asm volatile("st.release.sys.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
 }
 
 __device__ __forceinline__ unsigned int ld_sys_rlx_u32(const unsigned int* p) {
     unsigned int v;
-    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    asm volatile("ld.relaxed.sys.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
 }
 
 __device__ __forceinline__ unsigned int ld_sys_acq_u32(const unsigned int* p) {
     unsigned int v;
-    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    asm volatile("ld.acquire.sys.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
 }
 
@@ -124,7 +125,9 @@ __device__ __forceinline__ void bw_ar_handshake(const PeerPack<WS - 1>& peers,
     __threadfence_system();
 }
 
-/* Vectorized 128-bit RTNE elementwise sum in strict ascending rank order `0 .. WS-1`. */
+/* Vectorized 128-bit RTNE elementwise sum in strict ascending rank order `0 .. WS-1`.
+ * Uses __ldcv (volatile / cache-invalidate) on peer scratch slots so pinned host-mailbox SysMem
+ * parity reuse never reads stale L2 lines across PCIe writes. */
 template <int DT, int WS>
 __device__ __forceinline__ int4 vsum16(const int4* const* __restrict__ src, int64_t k, int rank) {
     int4 out {};
@@ -133,7 +136,7 @@ __device__ __forceinline__ int4 vsum16(const int4* const* __restrict__ src, int6
         float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 #pragma unroll
         for (int r = 0; r < WS; ++r) {
-            const int4 v = (r == rank) ? src[r][k] : __ldcg(&src[r][k]);
+            const int4 v = (r == rank) ? src[r][k] : __ldcv(&src[r][k]);
             const auto* p = reinterpret_cast<const uint16_t*>(&v);
 #pragma unroll
             for (int j = 0; j < 8; ++j) acc[j] += bw::bf16_to_f32(p[j]);
@@ -146,7 +149,7 @@ __device__ __forceinline__ int4 vsum16(const int4* const* __restrict__ src, int6
         float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 #pragma unroll
         for (int r = 0; r < WS; ++r) {
-            const int4 v = (r == rank) ? src[r][k] : __ldcg(&src[r][k]);
+            const int4 v = (r == rank) ? src[r][k] : __ldcv(&src[r][k]);
             const auto* p = reinterpret_cast<const uint16_t*>(&v);
 #pragma unroll
             for (int j = 0; j < 8; ++j) acc[j] += bw::f16_to_f32(p[j]);
@@ -159,7 +162,7 @@ __device__ __forceinline__ int4 vsum16(const int4* const* __restrict__ src, int6
         float acc[4] = { 0, 0, 0, 0 };
 #pragma unroll
         for (int r = 0; r < WS; ++r) {
-            const int4 v = (r == rank) ? src[r][k] : __ldcg(&src[r][k]);
+            const int4 v = (r == rank) ? src[r][k] : __ldcv(&src[r][k]);
             const auto* p = reinterpret_cast<const float*>(&v);
 #pragma unroll
             for (int j = 0; j < 4; ++j) acc[j] += p[j];
@@ -172,18 +175,18 @@ __device__ __forceinline__ int4 vsum16(const int4* const* __restrict__ src, int6
 }
 
 template <int DT>
-__device__ __forceinline__ float ld_elem_cg(const void* base, int64_t idx, bool is_self) {
+__device__ __forceinline__ float ld_elem_cv(const void* base, int64_t idx, bool is_self) {
     if constexpr (DT == 0) {
         const auto* p = static_cast<const uint16_t*>(base);
-        const uint16_t v = is_self ? p[idx] : __ldcg(&p[idx]);
+        const uint16_t v = is_self ? p[idx] : __ldcv(&p[idx]);
         return bw::bf16_to_f32(v);
     } else if constexpr (DT == 1) {
         const auto* p = static_cast<const uint16_t*>(base);
-        const uint16_t v = is_self ? p[idx] : __ldcg(&p[idx]);
+        const uint16_t v = is_self ? p[idx] : __ldcv(&p[idx]);
         return bw::f16_to_f32(v);
     } else {
         const auto* p = static_cast<const float*>(base);
-        return is_self ? p[idx] : __ldcg(&p[idx]);
+        return is_self ? p[idx] : __ldcv(&p[idx]);
     }
 }
 
@@ -213,7 +216,7 @@ __device__ __forceinline__ size_t peer_slot_offset_words(int parity, int src_ran
 /* Vectorized 128-bit one-shot exact all-reduce (WS = 2, 3, 4, 8; DT = 0 bf16, 1 f16, 2 f32). */
 template <int DT, int WS>
 __global__ void bw_ar_oneshot_vec_kernel(
-    const int4* __restrict__ in4, int4* __restrict__ out4,
+    const int4* in4, int4* out4,
     PeerPack<WS - 1> peers, const int4* __restrict__ my_scratch,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     int64_t n16, size_t slot_stride16, int rank) {
@@ -270,10 +273,10 @@ __global__ void bw_ar_oneshot_vec_kernel(
     }
 }
 
-/* Scalar fallback one-shot exact all-reduce for arbitrary unaligned or non-multiple-of-16B counts. */
+/* Scalar fallback one-shot exact all-reduce for arbitrary non-multiple-of-16B counts. */
 template <int DT, int WS>
 __global__ void bw_ar_oneshot_scalar_kernel(
-    const void* __restrict__ in_p, void* __restrict__ out_p,
+    const void* in_p, void* out_p,
     PeerPack<WS - 1> peers, const void* __restrict__ my_scratch,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     int64_t numel, size_t slot_stride_bytes, int rank) {
@@ -325,7 +328,7 @@ __global__ void bw_ar_oneshot_scalar_kernel(
         float acc = 0.0f;
 #pragma unroll
         for (int r = 0; r < WS; ++r) {
-            acc += ld_elem_cg<DT>(src[r], i, r == rank);
+            acc += ld_elem_cv<DT>(src[r], i, r == rank);
         }
         st_elem<DT>(out_p, i, acc);
     }
@@ -338,7 +341,7 @@ __global__ void bw_ar_oneshot_scalar_kernel(
  * space as one-shot, so mixed one-shot/two-shot calls share one BwArInst cleanly. */
 template <int DT, int WS>
 __global__ void bw_ar_twoshot_vec_kernel(
-    const int4* __restrict__ in4, int4* __restrict__ out4,
+    const int4* in4, int4* out4,
     PeerPack<WS - 1> peers, const int4* __restrict__ my_scratch,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     int64_t n16, size_t slot_stride16, int rank) {
@@ -355,13 +358,7 @@ __global__ void bw_ar_twoshot_vec_kernel(
     const int parity = static_cast<int>(s_slot);
 
     int64_t off[WS + 1];
-    const int64_t base = n16 / WS;
-    const int64_t rem  = n16 % WS;
-    off[0] = 0;
-#pragma unroll
-    for (int r = 0; r < WS; ++r) {
-        off[r + 1] = off[r] + base + (r < rem ? 1 : 0);
-    }
+    bw_ar::shard_bounds(n16, WS, off);
 
     int4* ps[NPEERS];
     const size_t push_off = peer_slot_offset_words<WS>(parity, rank, slot_stride16);
@@ -421,7 +418,7 @@ __global__ void bw_ar_twoshot_vec_kernel(
         const int64_t lo     = off[r] + static_cast<int64_t>(b) * chunk;
         const int64_t hi     = (lo + chunk < off[r + 1]) ? (lo + chunk) : off[r + 1];
         for (int64_t k = lo + tid; k < hi; k += nt) {
-            out4[k] = __ldcg(&rsrc[k]);
+            out4[k] = __ldcv(&rsrc[k]);
         }
     }
 }
@@ -433,11 +430,13 @@ __global__ void bw_ar_twoshot_vec_kernel(
  *   - `x` is contiguous `[M, n]` with `n % 8 == 0` and 16-byte aligned; receives the reduced BF16.
  *   - `residual` (optional) is `[M, n]` BF16 with row pitch `r_ld`; receives `bf16(res + red)`.
  *   - `w` is contiguous `[n]` F32 (`W_F32=true`) or BF16 (`W_F32=false`).
- *   - `y` is `[M, n]` BF16 with row pitch `y_ld`; may alias `x` safely. */
+ *   - `y` is `[M, n]` BF16 with row pitch `y_ld`; may alias `x` or `res` (with matching pitch).
+ *   - Sum-of-squares reduction order matches `bw_norm.cu` (`n <= 256` warp-32, `n > 256` 256-thread
+ *     block reduction) for exact byte-identity with `all_reduce + [add] + rmsnorm`. */
 template <int WS, bool HAS_RES, bool W_F32, int kThreads>
 __global__ void bw_ar_rmsnorm_bf16_kernel(
-    uint16_t* __restrict__ x, uint16_t* __restrict__ res,
-    const void* __restrict__ w, uint16_t* __restrict__ y,
+    uint16_t* x, uint16_t* res,
+    const void* __restrict__ w, uint16_t* y,
     PeerPack<WS - 1> peers, const int4* __restrict__ my_scratch,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     int64_t M, int64_t n, int64_t r_ld, int64_t y_ld,
@@ -448,13 +447,13 @@ __global__ void bw_ar_rmsnorm_bf16_kernel(
     const int tid = threadIdx.x;
 
     __shared__ unsigned int s_seq, s_slot;
+    __shared__ float s_inv_rms;
     bw_ar_seq_take(seq_ctrs, static_cast<unsigned int>(bw_ar::kMaxBlocks), s_seq, s_slot);
     const unsigned int want = 2u * s_seq;
     const int parity = static_cast<int>(s_slot);
 
-    const int64_t rows_per_blk = (M + nb - 1) / nb;
-    const int64_t r_begin      = static_cast<int64_t>(b) * rows_per_blk;
-    const int64_t r_end        = (r_begin + rows_per_blk < M) ? (r_begin + rows_per_blk) : M;
+    int64_t r_begin = 0, r_end = 0;
+    bw_ar::block_bounds(M, b, nb, r_begin, r_end);
 
     const int64_t wpr     = n >> 3; /* 16-byte words per row (8 bf16 each) */
     const int64_t w_begin = r_begin * wpr;
@@ -486,49 +485,56 @@ __global__ void bw_ar_rmsnorm_bf16_kernel(
     int4* x4_mut = reinterpret_cast<int4*>(x);
     for (int64_t row = r_begin; row < r_end; ++row) {
         const int64_t row_w0 = row * wpr;
-        float ss = 0.0f;
 
-        /* Pass 1: reduce x[row], optional residual add, and accumulate sum of squares. */
+        /* Pass 1: reduce x[row] and apply optional bf16 residual add. */
         for (int64_t wi = tid; wi < wpr; wi += kThreads) {
             const int4 red4 = vsum16<0, WS>(src, row_w0 + wi, rank);
             x4_mut[row_w0 + wi] = red4;
-            const auto* rp = reinterpret_cast<const uint16_t*>(&red4);
-            const int64_t col0 = wi << 3;
             if constexpr (HAS_RES) {
-                uint16_t* rrow = res + row * r_ld + col0;
+                const auto* rp = reinterpret_cast<const uint16_t*>(&red4);
+                uint16_t* rrow = res + row * r_ld + (wi << 3);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    const float sum_f  = bw::bf16_to_f32(rrow[j]) + bw::bf16_to_f32(rp[j]);
-                    const uint16_t sb  = bw::f32_to_bf16(sum_f);
-                    rrow[j] = sb;
-                    const float sf     = bw::bf16_to_f32(sb);
-                    ss += sf * sf;
-                }
-            } else {
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const float rf = bw::bf16_to_f32(rp[j]);
-                    ss += rf * rf;
+                    const float sum_f = bw::bf16_to_f32(rrow[j]) + bw::bf16_to_f32(rp[j]);
+                    rrow[j] = bw::f32_to_bf16(sum_f);
                 }
             }
         }
+        __syncthreads();
 
-        const float mean_sq = bw::block_sum_f32<kThreads>(ss) / static_cast<float>(n);
-        const float inv_rms = rsqrtf(mean_sq + eps);
-
-        /* Pass 2: normalize from stored residual (or reduced x) into y[row]. */
+        /* Pass 2: sum-of-squares in exact bw_norm.cu reduction order. */
         const uint16_t* norm_src = HAS_RES ? (res + row * r_ld) : (x + row * n);
-        uint16_t*       yrow     = y + row * y_ld;
-        for (int64_t wi = tid; wi < wpr; wi += kThreads) {
-            const int64_t col0 = wi << 3;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int64_t col = col0 + j;
-                const float xv = bw::bf16_to_f32(norm_src[col]);
-                const float gv = W_F32 ? static_cast<const float*>(w)[col]
-                                       : bw::bf16_to_f32(static_cast<const uint16_t*>(w)[col]);
-                yrow[col] = bw::f32_to_bf16(xv * inv_rms * (gv + wadd));
+        float inv_rms = 0.0f;
+        if (n <= 256) {
+            if (tid < 32) {
+                float ss = 0.0f;
+                for (int64_t i = tid; i < n; i += 32) {
+                    const float v = bw::bf16_to_f32(norm_src[i]);
+                    ss += v * v;
+                }
+                const float mean_sq = bw::warp_sum_f32(ss) / static_cast<float>(n);
+                if (tid == 0) s_inv_rms = rsqrtf(mean_sq + eps);
             }
+            __syncthreads();
+            inv_rms = s_inv_rms;
+            __syncthreads();
+        } else {
+            float ss = 0.0f;
+            for (int64_t i = tid; i < n; i += kThreads) {
+                const float v = bw::bf16_to_f32(norm_src[i]);
+                ss += v * v;
+            }
+            const float mean_sq = bw::block_sum_f32<kThreads>(ss) / static_cast<float>(n);
+            inv_rms = rsqrtf(mean_sq + eps);
+        }
+
+        /* Pass 3: normalize from stored residual (or reduced x) into y[row]. */
+        uint16_t* yrow = y + row * y_ld;
+        for (int64_t i = tid; i < n; i += kThreads) {
+            const float xv = bw::bf16_to_f32(norm_src[i]);
+            const float gv = W_F32 ? static_cast<const float*>(w)[i]
+                                   : bw::bf16_to_f32(static_cast<const uint16_t*>(w)[i]);
+            yrow[i] = bw::f32_to_bf16(xv * inv_rms * (gv + wadd));
         }
     }
 }
@@ -574,7 +580,7 @@ int rv_barrier(Rendezvous& rv, int world, bool mark_failed = false) {
     const bool ok = rv.cv.wait_for(lk, std::chrono::seconds(60),
                                    [&] { return rv.epoch != e; });
     if (!ok) {
-        --rv.arrived;
+        if (--rv.arrived == 0) rv.failed = 0;
         return RAD_E_STATE;
     }
     return rv.epoch_failed[e & 7] ? RAD_E_DEVICE : RAD_OK;
@@ -674,8 +680,11 @@ int build_inst(BwArInst* in, long long group, int rank, int world, int64_t max_n
     }
 
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
+    bool dev_ok = (cudaGetDevice(&dev) == cudaSuccess);
+    if (!dev_ok) {
         (void)cudaGetLastError();
+        Rendezvous& rv = rv_for(group);
+        (void)rv_barrier(rv, world, /*mark_failed=*/true);
         return RAD_E_DEVICE;
     }
     in->dev = dev;
@@ -705,6 +714,11 @@ int build_inst(BwArInst* in, long long group, int rank, int world, int64_t max_n
             cudaMemset(in->my_seq, 0, seq_bytes) != cudaSuccess) {
             alloc_ok = false;
         }
+    }
+    /* Synchronize the default stream before publishing pointers so async cudaMemset of my_flags
+     * and my_seq completes before any cudaStreamNonBlocking stream or peer rank touches them. */
+    if (alloc_ok && cudaStreamSynchronize(nullptr) != cudaSuccess) {
+        alloc_ok = false;
     }
     if (!alloc_ok) {
         (void)cudaGetLastError();
@@ -810,6 +824,26 @@ int acquire_inst(const CacheKey& k, BwArInst** out) {
     return RAD_OK;
 }
 
+void sync_and_free_inst(BwArInst* in) {
+    if (!in) return;
+    int prev = -1;
+    const bool have_prev = (cudaGetDevice(&prev) == cudaSuccess);
+    if (!have_prev) (void)cudaGetLastError();
+    if (in->dev >= 0 && (!have_prev || prev != in->dev)) {
+        if (cudaSetDevice(in->dev) == cudaSuccess) {
+            (void)cudaDeviceSynchronize();
+        } else {
+            (void)cudaGetLastError();
+        }
+    } else {
+        (void)cudaDeviceSynchronize();
+    }
+    free_inst_buffers(in);
+    if (have_prev && prev != in->dev) {
+        (void)cudaSetDevice(prev);
+    }
+}
+
 void release_inst(BwArInst* in) {
     if (!in) return;
     bool should_free = false;
@@ -818,7 +852,7 @@ void release_inst(BwArInst* in) {
         for (size_t i = 0; i < g_cache.size(); ++i) {
             if (g_cache[i].in == in) {
                 if (--g_cache[i].refs <= 0) {
-                    g_cache.erase(g_cache.begin() + static_cast<ptrdiff_t>(i));
+                    g_cache.erase(g_cache.begin() + static_cast<std::ptrdiff_t>(i));
                     should_free = true;
                 }
                 break;
@@ -826,7 +860,7 @@ void release_inst(BwArInst* in) {
         }
     }
     if (should_free) {
-        free_inst_buffers(in);
+        sync_and_free_inst(in);
         delete in;
     }
 }
@@ -848,15 +882,18 @@ int launch_oneshot(const BwArInst* in, const void* x_data, void* y_data,
                    int64_t numel, int dt_code, cudaStream_t cs) {
     const int esize = bw_ar::dtype_esize(dt_code);
     const int64_t bytes = numel * static_cast<int64_t>(esize);
-    const bool vec_ok = (bytes % 16 == 0) &&
-                        rad_ptr_aligned(x_data, 16) &&
-                        rad_ptr_aligned(y_data, 16);
+    const bool vec_geom = (bytes % 16 == 0);
+    if (vec_geom && (!rad_ptr_aligned(x_data, 16) || !rad_ptr_aligned(y_data, 16))) {
+        /* Reject rank-local misalignment rather than falling back to a scalar kernel with a
+         * different grid block count than aligned peer ranks. */
+        return RAD_E_ALIGN;
+    }
     const auto peers = make_peer_pack<WS - 1>(in);
     constexpr int kThreads = 256;
 
-    if (vec_ok) {
+    if (vec_geom) {
         const int64_t n16 = bytes / 16;
-        const int work_blocks = static_cast<int>((n16 + kThreads - 1) / kThreads);
+        const int64_t work_blocks = (n16 + kThreads - 1) / kThreads;
         const int nb = bw_ar::clamp_blocks(work_blocks, bw_ar::kOneShotDefaultBlocks, in->max_blocks);
         const auto* in4  = static_cast<const int4*>(x_data);
         auto*       out4 = static_cast<int4*>(y_data);
@@ -878,7 +915,7 @@ int launch_oneshot(const BwArInst* in, const void* x_data, void* y_data,
                 return RAD_E_DTYPE;
         }
     } else {
-        const int work_blocks = static_cast<int>((numel + kThreads - 1) / kThreads);
+        const int64_t work_blocks = (numel + kThreads - 1) / kThreads;
         const int nb = bw_ar::clamp_blocks(work_blocks, bw_ar::kOneShotDefaultBlocks, in->max_blocks);
         switch (dt_code) {
             case 0:
@@ -908,13 +945,17 @@ int launch_twoshot(const BwArInst* in, const void* x_data, void* y_data,
                    int64_t numel, int dt_code, cudaStream_t cs) {
     const int esize = bw_ar::dtype_esize(dt_code);
     const int64_t bytes = numel * static_cast<int64_t>(esize);
-    if ((bytes % 16) != 0 || !rad_ptr_aligned(x_data, 16) || !rad_ptr_aligned(y_data, 16) ||
-        bytes / 16 < WS) {
+    if ((bytes % 16) != 0 || bytes / 16 < WS) {
+        /* Uniform geometry fallback: every rank takes the exact same path. */
         return launch_oneshot<WS>(in, x_data, y_data, numel, dt_code, cs);
+    }
+    if (!rad_ptr_aligned(x_data, 16) || !rad_ptr_aligned(y_data, 16)) {
+        /* Never fall back to one-shot on rank-local misalignment (handshake counts differ). */
+        return RAD_E_ALIGN;
     }
     const int64_t n16 = bytes / 16;
     constexpr int kThreads = 256;
-    const int work_blocks = static_cast<int>((n16 / WS + kThreads - 1) / kThreads);
+    const int64_t work_blocks = (n16 / WS + kThreads - 1) / kThreads;
     const int nb = bw_ar::clamp_blocks(work_blocks, bw_ar::kTwoShotDefaultBlocks, in->max_blocks);
     const auto peers = make_peer_pack<WS - 1>(in);
     const auto* in4  = static_cast<const int4*>(x_data);
@@ -944,7 +985,9 @@ int launch_ar_rmsnorm(const BwArInst* in, uint16_t* x, uint16_t* res, const void
                       int64_t M, int64_t n, int64_t r_ld, int64_t y_ld,
                       float eps, float wadd, bool w_f32, cudaStream_t cs) {
     constexpr int kThreads = 256;
-    const int nb = bw_ar::clamp_blocks(static_cast<int>(M), in->max_blocks, in->max_blocks);
+    /* Cap concurrent CTAs to kOneShotDefaultBlocks (24) so all blocks stay simultaneously
+     * resident on every Blackwell SKU (e.g. RTX 5070 Ti 70 SMs) with zero grid deadlock. */
+    const int nb = bw_ar::clamp_blocks(M, bw_ar::kOneShotDefaultBlocks, in->max_blocks);
     const auto peers = make_peer_pack<WS - 1>(in);
     const auto* my4  = static_cast<const int4*>(in->my_scratch);
     if (res) {
@@ -995,7 +1038,7 @@ int ar_rmsnorm_init_impl(const RadParam* p, int n_p, int rank, int world, int ho
     if (ws_param != world) return RAD_E_SHAPE;
     if (world != 2 && world != 3 && world != 4 && world != 8) return RAD_E_SHAPE;
     const long long wire = pgeti_hi(p, n_p, "wire", 0);
-    if (wire != 0) return RAD_E_UNSUPPORTED;
+    if (wire != 0 && wire != 6) return RAD_E_UNSUPPORTED;
     const long long M = pgeti_hi(p, n_p, "M", 0);
     const long long K = pgeti_hi(p, n_p, "n", 0);
     if (M <= 0 || K <= 0 || (K % 8) != 0 || M > LLONG_MAX / K) return RAD_E_SHAPE;
@@ -1080,7 +1123,7 @@ void bw_ar_shutdown(void) {
         g_cache.clear();
     }
     for (BwArInst* in : leftover) {
-        free_inst_buffers(in);
+        sync_and_free_inst(in);
         delete in;
     }
 }
@@ -1122,9 +1165,11 @@ int bw_rad_ar_rmsnorm(const RadArgs* a, RadStream s) {
     if (y->stride[1] != 1 || y->stride[0] < K) return RAD_E_STRIDE;
     if (y->data == x->data && y->stride[0] != K) return RAD_E_STRIDE;
     if (res && (res->stride[1] != 1 || res->stride[0] < K)) return RAD_E_STRIDE;
+    if (res && res->data == x->data) return RAD_E_INVAL;
+    if (res && y->data == res->data && y->stride[0] != res->stride[0]) return RAD_E_STRIDE;
 
     const int64_t wire = rad_args_geti_or(a, "wire", 0);
-    if (wire != 0) return RAD_E_UNSUPPORTED;
+    if (wire != 0 && wire != 6) return RAD_E_UNSUPPORTED;
 
     const float eps  = static_cast<float>(rad_args_getf_or(a, "eps", 1e-6));
     const float wadd = static_cast<float>(rad_args_getf_or(a, "wadd", 0.0));

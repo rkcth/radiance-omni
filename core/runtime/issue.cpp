@@ -1078,6 +1078,15 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
      * The device caches host-arena memory, so rad_dev_host_wrote after the launch makes the
      * host's writes visible to later kernels. */
     const bool touch0[2] = { host_touch_pending_[0], host_touch_pending_[1] };
+    /* A host-site op while recording: cut and pause BEFORE host_join / row_prefetch_run so a
+     * stream-capture backend (CUDA Graphs) closes and launches the preceding stretch before the
+     * host synchronizes or reads host-arena inputs. */
+    const bool host_paused = rec_ && dom == RAD_DOMAIN_HOST;
+    if (host_paused) {
+        tape_cut();
+        if (step_status_ < 0) return step_status_;
+        tape_pause(true);
+    }
     if (dom == RAD_DOMAIN_HOST) {
         /* Timed apart from the op: it is the cost of stopping the pipeline. */
         if (profiling_) {
@@ -1085,10 +1094,16 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
             const int js = host_join(opd, n_opd);
             const auto j1 = std::chrono::steady_clock::now();
             prof_join_ms_[(size_t)h] += std::chrono::duration<double, std::milli>(j1 - j0).count();
-            if (js < 0) return abort_step(h, b, dom, ip, n, js);
+            if (js < 0) {
+                if (host_paused) tape_pause(false);
+                return abort_step(h, b, dom, ip, n, js);
+            }
         } else {
             const int js = host_join(opd, n_opd);
-            if (js < 0) return abort_step(h, b, dom, ip, n, js);
+            if (js < 0) {
+                if (host_paused) tape_pause(false);
+                return abort_step(h, b, dom, ip, n, js);
+            }
         }
     }
 
@@ -1157,11 +1172,9 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         scratch_n_[lane_] = n;
     }
 
-    /* A host-site op while recording: cut the tape and keep the op, to be joined and rerun on
-     * these operands at every play. Its launch is not recorded, or anything it submitted would be
-     * submitted twice. */
-    if (rec_ && dom == RAD_DOMAIN_HOST) {
-        tape_cut();
+    /* A host-site op while recording: keep the op to be joined and rerun on these operands at
+     * every play. The tape was already cut and paused above before host_join / row_prefetch_run. */
+    if (host_paused) {
         TapeHost th;
         th.h = h;
         th.launch = ip.launch;
@@ -1179,8 +1192,6 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         rec_->host.push_back(th);
         rec_->steps.push_back(st);
     }
-    const bool host_paused = rec_ && dom == RAD_DOMAIN_HOST;
-    if (host_paused) tape_pause(true);
     const int rec0 = rec_ && !host_paused ? tape_mark() : 0;
 
     /* In a staged pass a collective holds the card's link; the stager's copy lists yield meanwhile

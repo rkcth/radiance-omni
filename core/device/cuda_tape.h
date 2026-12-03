@@ -2,29 +2,34 @@
  *
  * Pure C++ state machine parameterized on `Ops` so the exact same implementation drives
  * `core/device/cuda_device.cpp` (over CUDA Runtime/Driver Graph APIs) AND host-only unit tests
- * (`tests/cuda_tape_test.cpp` over an in-memory mock graph driver).
+ * (`tests/cuda_tape_test.cpp` over a faithful mock CUDA Graph driver).
  *
  * Design invariants:
  *   1. Per-stretch capture: `tape_begin()` starts stream capture on the primary stream bound by
- *      `tape_set_stream()`. `tape_mark()` queries live node count without interrupting capture so
- *      per-op hazard bookkeeping (`Ctx::issue` -> `haz_note`) keeps all ops inside one graph.
+ *      `tape_set_stream(primary, secondary)` and immediately forks `secondary` (lane 1, if live)
+ *      into the same capture graph so both lanes remain attached across every cut and pause.
+ *      `tape_mark()` queries live node count without interrupting capture.
  *      `tape_cut()` (at host-work seams) and `tape_pause(true)` (nesting 0 -> 1) close the
  *      current capture into a `cudaGraph_t`, instantiate a `cudaGraphExec_t`, and IMMEDIATELY
- *      launch it on the primary stream so recording executes the pass for real (including outputs
- *      consumed by mid-pass host ops and the 1024th-play audit pass).
- *   2. Stretch alignment: `tape_play(t, from, to)` validates that `[from, to)` aligns exactly to
+ *      launch it on the primary stream so recording executes the pass for real.
+ *   2. Zero silent dropped work: whenever `launch_now` is true (i.e. step has not aborted), any
+ *      non-empty captured graph is ALWAYS instantiated and launched even if `tape->bad` was set
+ *      or graph inspection failed. If `end_capture`, `instantiate`, or `launch` itself fails,
+ *      `tape_cut()` returns a negative error code so `Ctx` aborts the step cleanly.
+ *   3. Stretch alignment: `tape_play(t, from, to)` validates that `[from, to)` aligns exactly to
  *      whole captured stretches `[s_first..s_last]` and refuses misaligned sub-ranges with
  *      `RAD_E_INVAL`.
- *   3. Second-lane fork/join: side streams forked via `event_record(ev, primary)` +
- *      `event_wait(side, ev)` are tracked; any side stream still unjoined at stretch close is
- *      deterministically joined back to `primary` before `end_capture` so capture never fails with
- *      unjoined-stream errors.
- *   4. Host-pinned memset callbacks: `d_memset_async` on pinned host memory during capture stores
- *      its argument struct inside the `Tape` (never self-deleting on callback) so repeated graph
- *      replays never use-after-free and `tape_diff` compares the payload values directly.
- *   5. Deferred reclamation: `tape_destroy()` (and `tape_end(0)` when earlier stretches already
- *      launched) retires the tape behind a completion event on the primary stream and destroys
- *      graph handles + host-memset payloads only once the GPU has finished executing it.
+ *   4. Second-lane fork/join: every forked side stream (including `secondary`) is unconditionally
+ *      joined back into `primary` via an internal capture event before `end_capture`, preventing
+ *      `cudaErrorStreamCaptureUnjoined` on post-join reuse and `cudaErrorStreamCaptureIsolation`
+ *      across stretch boundaries.
+ *   5. Audit stability: graph nodes and edges are canonicalized via Kahn's topological sort so
+ *      `tape_diff` is invariant to arbitrary `cudaGraphGetNodes` enumeration order, and flattened
+ *      record comparison prevents false mismatches when a one-time `tape_pause` splits a stretch
+ *      on pass #1 but not on pass #2.
+ *   6. Host-pinned memset callbacks & deferred reclamation: `HostMemsetPayload` lives inside the
+ *      `Tape`, and `tape_destroy()` / `tape_end(0)` retire launched tapes behind a completion
+ *      event on the primary stream (falling back to stream sync if event recording fails).
  */
 #ifndef RAD_CORE_DEVICE_CUDA_TAPE_H
 #define RAD_CORE_DEVICE_CUDA_TAPE_H
@@ -39,6 +44,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <queue>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -69,35 +75,41 @@ enum class NodeKind : uint8_t {
 };
 
 struct NodeDesc {
-    NodeKind             kind       = NodeKind::Other;
+    NodeKind             kind          = NodeKind::Other;
     /* Record kind exposed by DeviceBackend::tape_record: 0 = dispatch/work, 1 = event/sync. */
-    int                  rec_kind   = 0;
+    int                  rec_kind      = 0;
     /* Kernel fields */
-    const void*          func       = nullptr;
-    uint32_t             grid[3]    = { 0, 0, 0 };
-    uint32_t             block[3]   = { 0, 0, 0 };
-    uint32_t             smem_bytes = 0;
+    const void*          func          = nullptr;
+    uint32_t             grid[3]       = { 0, 0, 0 };
+    uint32_t             block[3]      = { 0, 0, 0 };
+    uint32_t             smem_bytes    = 0;
     bool                 has_arg_bytes = false;
     std::vector<uint8_t> arg_bytes;
     /* Memcpy fields */
-    const void*          src_ptr    = nullptr;
-    void*                dst_ptr    = nullptr;
-    size_t               src_pitch  = 0;
-    size_t               dst_pitch  = 0;
-    size_t               width      = 0;
-    size_t               height     = 0;
-    size_t               depth      = 0;
-    int                  copy_kind  = 0;
+    const void*          src_ptr       = nullptr;
+    void*                dst_ptr       = nullptr;
+    const void*          src_array     = nullptr;
+    void*                dst_array     = nullptr;
+    size_t               src_pos[3]    = { 0, 0, 0 };
+    size_t               dst_pos[3]    = { 0, 0, 0 };
+    size_t               src_pitch     = 0;
+    size_t               dst_pitch     = 0;
+    size_t               width         = 0;
+    size_t               height        = 0;
+    size_t               depth         = 0;
+    int                  copy_kind     = 0;
     /* Memset / Host-memset fields */
-    int                  fill_val   = 0;
-    size_t               elem_size  = 0;
+    int                  fill_val      = 0;
+    size_t               elem_size     = 0;
     /* Host callback fields */
-    const void*          host_fn    = nullptr;
-    const void*          host_data  = nullptr;
+    const void*          host_fn       = nullptr;
+    const void*          host_data     = nullptr;
     bool                 is_host_memset = false;
     HostMemsetPayload    host_memset{};
     /* Event fields */
-    const void*          event_ptr  = nullptr;
+    const void*          event_ptr     = nullptr;
+    /* Unrecognized/opaque node type (e.g. child graph or conditional node). */
+    int                  other_type    = -1;
 };
 
 struct GraphSnapshot {
@@ -105,11 +117,118 @@ struct GraphSnapshot {
     std::vector<std::pair<int, int>> edges;
 };
 
+/* Deterministic strict-weak ordering on NodeDesc used to break ties during topological
+ * canonicalization of captured DAGs. */
+inline bool node_desc_less(const NodeDesc& a, const NodeDesc& b) {
+    if (a.kind != b.kind) return a.kind < b.kind;
+    if (a.func != b.func) return a.func < b.func;
+    for (int i = 0; i < 3; ++i) if (a.grid[i] != b.grid[i]) return a.grid[i] < b.grid[i];
+    for (int i = 0; i < 3; ++i) if (a.block[i] != b.block[i]) return a.block[i] < b.block[i];
+    if (a.smem_bytes != b.smem_bytes) return a.smem_bytes < b.smem_bytes;
+    if (a.has_arg_bytes != b.has_arg_bytes) return a.has_arg_bytes < b.has_arg_bytes;
+    if (a.arg_bytes != b.arg_bytes) return a.arg_bytes < b.arg_bytes;
+    if (a.dst_ptr != b.dst_ptr) return a.dst_ptr < b.dst_ptr;
+    if (a.src_ptr != b.src_ptr) return a.src_ptr < b.src_ptr;
+    if (a.dst_array != b.dst_array) return a.dst_array < b.dst_array;
+    if (a.src_array != b.src_array) return a.src_array < b.src_array;
+    for (int i = 0; i < 3; ++i) if (a.src_pos[i] != b.src_pos[i]) return a.src_pos[i] < b.src_pos[i];
+    for (int i = 0; i < 3; ++i) if (a.dst_pos[i] != b.dst_pos[i]) return a.dst_pos[i] < b.dst_pos[i];
+    if (a.src_pitch != b.src_pitch) return a.src_pitch < b.src_pitch;
+    if (a.dst_pitch != b.dst_pitch) return a.dst_pitch < b.dst_pitch;
+    if (a.width != b.width) return a.width < b.width;
+    if (a.height != b.height) return a.height < b.height;
+    if (a.depth != b.depth) return a.depth < b.depth;
+    if (a.copy_kind != b.copy_kind) return a.copy_kind < b.copy_kind;
+    if (a.fill_val != b.fill_val) return a.fill_val < b.fill_val;
+    if (a.elem_size != b.elem_size) return a.elem_size < b.elem_size;
+    if (a.host_fn != b.host_fn) return a.host_fn < b.host_fn;
+    if (a.is_host_memset != b.is_host_memset) return a.is_host_memset < b.is_host_memset;
+    if (a.is_host_memset) {
+        if (a.host_memset.dst != b.host_memset.dst) return a.host_memset.dst < b.host_memset.dst;
+        if (a.host_memset.value != b.host_memset.value) return a.host_memset.value < b.host_memset.value;
+        if (a.host_memset.bytes != b.host_memset.bytes) return a.host_memset.bytes < b.host_memset.bytes;
+    } else if (a.host_data != b.host_data) {
+        return a.host_data < b.host_data;
+    }
+    if (a.event_ptr != b.event_ptr) return a.event_ptr < b.event_ptr;
+    return a.other_type < b.other_type;
+}
+
+/* Reorder `snap.nodes` and remap `snap.edges` into a deterministic topological order so
+ * `tape_diff` is independent of arbitrary `cudaGraphGetNodes` enumeration order. */
+inline void canonicalize_snapshot(GraphSnapshot* snap) {
+    if (!snap || snap->nodes.size() <= 1) {
+        if (snap) std::sort(snap->edges.begin(), snap->edges.end());
+        return;
+    }
+    const size_t n = snap->nodes.size();
+    std::vector<std::vector<int>> adj(n);
+    std::vector<int> indeg(n, 0);
+    std::sort(snap->edges.begin(), snap->edges.end());
+    snap->edges.erase(std::unique(snap->edges.begin(), snap->edges.end()), snap->edges.end());
+    for (const auto& e : snap->edges) {
+        if (e.first >= 0 && e.second >= 0 &&
+            static_cast<size_t>(e.first) < n && static_cast<size_t>(e.second) < n &&
+            e.first != e.second) {
+            adj[static_cast<size_t>(e.first)].push_back(e.second);
+            ++indeg[static_cast<size_t>(e.second)];
+        }
+    }
+
+    auto cmp = [&](int lhs, int rhs) {
+        /* priority_queue pops the largest element, so invert `node_desc_less` for min-heap. */
+        if (node_desc_less(snap->nodes[static_cast<size_t>(lhs)],
+                           snap->nodes[static_cast<size_t>(rhs)])) {
+            return false;
+        }
+        if (node_desc_less(snap->nodes[static_cast<size_t>(rhs)],
+                           snap->nodes[static_cast<size_t>(lhs)])) {
+            return true;
+        }
+        return lhs > rhs;
+    };
+    std::priority_queue<int, std::vector<int>, decltype(cmp)> pq(cmp);
+    for (size_t i = 0; i < n; ++i) {
+        if (indeg[i] == 0) pq.push(static_cast<int>(i));
+    }
+
+    std::vector<int> order;
+    order.reserve(n);
+    while (!pq.empty()) {
+        const int u = pq.top();
+        pq.pop();
+        order.push_back(u);
+        for (int v : adj[static_cast<size_t>(u)]) {
+            if (--indeg[static_cast<size_t>(v)] == 0) pq.push(v);
+        }
+    }
+    if (order.size() != n) {
+        /* Defensive fallback (CUDA graphs are always acyclic). */
+        std::sort(snap->edges.begin(), snap->edges.end());
+        return;
+    }
+
+    std::vector<int> old_to_new(n, 0);
+    std::vector<NodeDesc> new_nodes;
+    new_nodes.reserve(n);
+    for (size_t new_idx = 0; new_idx < n; ++new_idx) {
+        const int old_idx = order[new_idx];
+        old_to_new[static_cast<size_t>(old_idx)] = static_cast<int>(new_idx);
+        new_nodes.push_back(std::move(snap->nodes[static_cast<size_t>(old_idx)]));
+    }
+    for (auto& e : snap->edges) {
+        e.first  = old_to_new[static_cast<size_t>(e.first)];
+        e.second = old_to_new[static_cast<size_t>(e.second)];
+    }
+    std::sort(snap->edges.begin(), snap->edges.end());
+    snap->nodes = std::move(new_nodes);
+}
+
 /* Compare two normalized NodeDesc entries. Returns true if equal; otherwise writes a human-readable
  * difference into `why` and returns false. */
 inline bool node_desc_equal(const NodeDesc& a, const NodeDesc& b, char* why, int cap) {
-    auto fail = [&](const char* fmt_msg) {
-        if (why && cap > 0) std::snprintf(why, static_cast<size_t>(cap), "%s", fmt_msg);
+    auto fail = [&](const char* msg) {
+        if (why && cap > 0) std::snprintf(why, static_cast<size_t>(cap), "%s", msg);
         return false;
     };
     if (a.kind != b.kind) {
@@ -147,7 +266,7 @@ inline bool node_desc_equal(const NodeDesc& a, const NodeDesc& b, char* why, int
             }
             if (a.has_arg_bytes) {
                 if (a.arg_bytes.size() != b.arg_bytes.size() ||
-                    (a.arg_bytes.size() > 0 &&
+                    (!a.arg_bytes.empty() &&
                      std::memcmp(a.arg_bytes.data(), b.arg_bytes.data(), a.arg_bytes.size()) != 0)) {
                     size_t k = 0;
                     const size_t lim = std::min(a.arg_bytes.size(), b.arg_bytes.size());
@@ -164,6 +283,9 @@ inline bool node_desc_equal(const NodeDesc& a, const NodeDesc& b, char* why, int
 
         case NodeKind::Memcpy:
             if (a.src_ptr != b.src_ptr || a.dst_ptr != b.dst_ptr ||
+                a.src_array != b.src_array || a.dst_array != b.dst_array ||
+                std::memcmp(a.src_pos, b.src_pos, sizeof a.src_pos) != 0 ||
+                std::memcmp(a.dst_pos, b.dst_pos, sizeof a.dst_pos) != 0 ||
                 a.src_pitch != b.src_pitch || a.dst_pitch != b.dst_pitch ||
                 a.width != b.width || a.height != b.height || a.depth != b.depth ||
                 a.copy_kind != b.copy_kind) {
@@ -237,8 +359,17 @@ inline bool node_desc_equal(const NodeDesc& a, const NodeDesc& b, char* why, int
             return true;
 
         case NodeKind::Empty:
-        case NodeKind::Other:
             return true;
+
+        case NodeKind::Other:
+            /* Fail closed on opaque/uninspectable node types (e.g. child graphs) so tape_diff
+             * never silently approves differing nested graphs. */
+            if (why && cap > 0) {
+                std::snprintf(why, static_cast<size_t>(cap),
+                              "opaque graph node type %d against %d cannot be verified equal",
+                              a.other_type, b.other_type);
+            }
+            return false;
     }
     return true;
 }
@@ -262,14 +393,15 @@ public:
     };
 
     struct Tape {
-        uint64_t                                        magic         = kCudaTapeMagic;
-        StreamT                                         primary       = nullptr;
-        uint32_t                                        primary_qid   = 0;
+        uint64_t                                        magic           = kCudaTapeMagic;
+        StreamT                                         primary         = nullptr;
+        uint32_t                                        primary_qid     = 0;
         std::vector<Stretch>                            stretches;
-        int                                             total_records = 0;
+        int                                             total_records   = 0;
         std::vector<uint8_t>                            rec_overlap;
         std::vector<std::unique_ptr<HostMemsetPayload>> host_memsets;
         EventT                                          last_play_ev    = nullptr;
+        EventT                                          fork_ev         = nullptr;
         EventT                                          join_ev         = nullptr;
         bool                                            launched        = false;
         bool                                            play_ev_pending = false;
@@ -277,30 +409,43 @@ public:
     };
 
     struct ActiveCapture {
-        Tape*                                 tape        = nullptr;
-        StreamT                               primary     = nullptr;
-        int                                   pause_depth = 0;
-        bool                                  capturing   = false;
-        std::unordered_map<EventT, StreamT>   ev_stream;
-        std::vector<StreamT>                  forked_unjoined;
+        Tape*                               tape        = nullptr;
+        StreamT                             primary     = nullptr;
+        StreamT                             secondary   = nullptr;
+        int                                 pause_depth = 0;
+        bool                                capturing   = false;
+        std::unordered_map<EventT, StreamT> ev_stream;
+        std::vector<StreamT>                all_forked;
     };
 
     explicit TapeEngine(Ops ops = Ops{}) : ops_(std::move(ops)) {}
 
-    /* Non-copyable; owns retired tape queue. */
+    ~TapeEngine() {
+        tls_map().erase(this);
+        std::vector<Tape*> leftover;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            leftover.swap(retired_);
+        }
+        for (Tape* t : leftover) free_tape_now(t);
+    }
+
     TapeEngine(const TapeEngine&) = delete;
     TapeEngine& operator=(const TapeEngine&) = delete;
 
-    /* Per-thread state accessor. Each TapeEngine instance uses a thread-local slot keyed by
-     * `this` so multiple test instances in one process stay strictly isolated. */
     struct ThreadState {
-        StreamT       bound_stream = nullptr;
+        StreamT       bound_primary   = nullptr;
+        StreamT       bound_secondary = nullptr;
         ActiveCapture active;
     };
 
-    ThreadState& tls() {
+    static std::unordered_map<const TapeEngine*, ThreadState>& tls_map() {
         thread_local std::unordered_map<const TapeEngine*, ThreadState> map;
-        return map[this];
+        return map;
+    }
+
+    ThreadState& tls() {
+        return tls_map()[this];
     }
 
     uint32_t stream_id(StreamT s) {
@@ -313,21 +458,44 @@ public:
     }
 
     void forget_stream(StreamT s) {
-        std::lock_guard<std::mutex> lk(mu_);
-        stream_ids_.erase(s);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stream_ids_.erase(s);
+        }
+        auto it = tls_map().find(this);
+        if (it == tls_map().end()) return;
+        ThreadState& ts = it->second;
+        if (ts.bound_primary == s)   ts.bound_primary   = nullptr;
+        if (ts.bound_secondary == s) ts.bound_secondary = nullptr;
+        if (ts.active.secondary == s) ts.active.secondary = nullptr;
+        auto& af = ts.active.all_forked;
+        af.erase(std::remove(af.begin(), af.end(), s), af.end());
     }
 
-    void set_stream(StreamT s) {
-        tls().bound_stream = s;
+    void set_stream(StreamT primary, StreamT secondary = nullptr) {
+        ThreadState& ts = tls();
+        ts.bound_primary   = primary;
+        ts.bound_secondary = (secondary != primary) ? secondary : nullptr;
+        if (ts.active.tape) {
+            ts.active.secondary = ts.bound_secondary;
+            if (ts.active.secondary) track_forked(ts.active, ts.active.secondary);
+        }
     }
 
     bool is_capturing_stream(StreamT s) {
         const ThreadState& ts = tls();
         if (!ts.active.tape || !ts.active.capturing || ts.active.pause_depth > 0) return false;
-        if (s == ts.active.primary) return true;
+        if (s == ts.active.primary || (ts.active.secondary && s == ts.active.secondary)) return true;
         bool active = false;
         if (ops_.stream_is_capturing(s, &active) == RAD_OK && active) return true;
         return false;
+    }
+
+    /* True when `e` was recorded on a capturing stream during the current active stretch. */
+    bool is_event_captured(EventT e) {
+        const ThreadState& ts = tls();
+        if (!ts.active.tape || !ts.active.capturing || ts.active.pause_depth > 0) return false;
+        return ts.active.ev_stream.find(e) != ts.active.ev_stream.end();
     }
 
     /* Allocate a tape-owned HostMemsetPayload while capturing on `s`. Returns nullptr if `s` is
@@ -354,21 +522,7 @@ public:
         if (!ts.active.tape || !ts.active.capturing || ts.active.pause_depth > 0) return;
         auto it = ts.active.ev_stream.find(e);
         if (it == ts.active.ev_stream.end()) return;
-        const StreamT src = it->second;
-        if (dst != ts.active.primary) {
-            if (src != ts.active.primary && src != dst) {
-                auto st = std::find(ts.active.forked_unjoined.begin(),
-                                    ts.active.forked_unjoined.end(), src);
-                if (st != ts.active.forked_unjoined.end()) ts.active.forked_unjoined.erase(st);
-            }
-            if (std::find(ts.active.forked_unjoined.begin(), ts.active.forked_unjoined.end(), dst) ==
-                ts.active.forked_unjoined.end()) {
-                ts.active.forked_unjoined.push_back(dst);
-            }
-        } else if (src != ts.active.primary) {
-            auto jt = std::find(ts.active.forked_unjoined.begin(), ts.active.forked_unjoined.end(), src);
-            if (jt != ts.active.forked_unjoined.end()) ts.active.forked_unjoined.erase(jt);
-        }
+        if (dst != ts.active.primary) track_forked(ts.active, dst);
     }
 
     void note_uncapturable(StreamT s, const char* reason) {
@@ -386,38 +540,37 @@ public:
             ops_.set_error("rad tape(cuda): a capture is already open on this thread");
             return RAD_E_STATE;
         }
-        if (!ts.bound_stream) {
+        if (!ts.bound_primary) {
             ops_.set_error("rad tape(cuda): no primary stream bound for capture");
             return RAD_E_STATE;
         }
         auto* t = new (std::nothrow) Tape();
         if (!t) return RAD_E_NOMEM;
-        t->primary     = ts.bound_stream;
+        t->primary     = ts.bound_primary;
         t->primary_qid = stream_id(t->primary);
-        if (ops_.create_event(&t->last_play_ev) != RAD_OK) {
-            delete t;
+        if (ops_.create_event(&t->last_play_ev) != RAD_OK ||
+            ops_.create_event(&t->fork_ev) != RAD_OK ||
+            ops_.create_event(&t->join_ev) != RAD_OK) {
+            free_tape_now(t);
             return RAD_E_DEVICE;
-        }
-        if (ops_.create_event(&t->join_ev) != RAD_OK) {
-            ops_.destroy_event(t->last_play_ev);
-            delete t;
-            return RAD_E_DEVICE;
-        }
-
-        const int rc = ops_.begin_capture(t->primary);
-        if (rc != RAD_OK) {
-            ops_.destroy_event(t->join_ev);
-            ops_.destroy_event(t->last_play_ev);
-            delete t;
-            return rc;
         }
 
         ts.active.tape        = t;
         ts.active.primary     = t->primary;
+        ts.active.secondary   = ts.bound_secondary;
         ts.active.pause_depth = 0;
-        ts.active.capturing   = true;
+        ts.active.capturing   = false;
         ts.active.ev_stream.clear();
-        ts.active.forked_unjoined.clear();
+        ts.active.all_forked.clear();
+
+        const int rc = begin_stretch_locked(ts.active);
+        if (rc != RAD_OK) {
+            ts.active.tape      = nullptr;
+            ts.active.primary   = nullptr;
+            ts.active.secondary = nullptr;
+            free_tape_now(t);
+            return rc;
+        }
         return RAD_OK;
     }
 
@@ -437,20 +590,22 @@ public:
         return ts.active.tape->total_records + live;
     }
 
-    /* Close the current stretch at a host-work seam and restart capture if unpaused. */
+    /* Close and immediately launch the current stretch at a host-work seam, then restart capture
+     * if unpaused and the tape is still recordable. Returns negative error if captured work could
+     * not be committed to the GPU (preventing silent dropped ops). */
     int tape_cut() {
         ThreadState& ts = tls();
         if (!ts.active.tape) return RAD_E_STATE;
         if (ts.active.capturing) {
-            const int rc = close_stretch_locked(ts.active, /*launch_now=*/ts.active.tape->bad.empty());
-            if (rc != RAD_OK && ts.active.tape->bad.empty()) {
-                ts.active.tape->bad = "failed to close CUDA graph capture stretch";
+            const int rc = close_stretch_locked(ts.active, /*launch_now=*/true);
+            if (rc != RAD_OK) {
+                if (ts.active.tape->bad.empty())
+                    ts.active.tape->bad = "failed to commit captured CUDA graph stretch";
+                return rc;
             }
             if (ts.active.pause_depth == 0 && ts.active.tape->bad.empty()) {
-                const int brc = ops_.begin_capture(ts.active.primary);
-                if (brc == RAD_OK) {
-                    ts.active.capturing = true;
-                } else if (ts.active.tape->bad.empty()) {
+                const int brc = begin_stretch_locked(ts.active);
+                if (brc != RAD_OK && ts.active.tape->bad.empty()) {
                     ts.active.tape->bad = "failed to restart CUDA graph capture after stretch cut";
                 }
             }
@@ -463,7 +618,7 @@ public:
         if (!ts.active.tape) return;
         if (on) {
             if (ts.active.pause_depth == 0 && ts.active.capturing) {
-                const int rc = close_stretch_locked(ts.active, /*launch_now=*/ts.active.tape->bad.empty());
+                const int rc = close_stretch_locked(ts.active, /*launch_now=*/true);
                 if (rc != RAD_OK && ts.active.tape->bad.empty()) {
                     ts.active.tape->bad = "failed to close CUDA graph stretch on pause";
                 }
@@ -472,10 +627,8 @@ public:
         } else if (ts.active.pause_depth > 0) {
             --ts.active.pause_depth;
             if (ts.active.pause_depth == 0 && !ts.active.capturing && ts.active.tape->bad.empty()) {
-                const int brc = ops_.begin_capture(ts.active.primary);
-                if (brc == RAD_OK) {
-                    ts.active.capturing = true;
-                } else if (ts.active.tape->bad.empty()) {
+                const int brc = begin_stretch_locked(ts.active);
+                if (brc != RAD_OK && ts.active.tape->bad.empty()) {
                     ts.active.tape->bad = "failed to resume CUDA graph capture after pause";
                 }
             }
@@ -488,9 +641,9 @@ public:
         if (!t) return nullptr;
 
         if (ts.active.capturing) {
-            /* If `keep` is true and capture is clean, launch any final non-empty stretch so the
-             * recorded pass executes. If `keep` is false or capture failed, end without launching. */
-            const int rc = close_stretch_locked(ts.active, /*launch_now=*/(keep != 0 && t->bad.empty()));
+            /* Whenever `keep` is true (step has not aborted), ALWAYS launch any captured non-empty
+             * stretch even if `t->bad` is set so captured GPU ops never silently disappear. */
+            const int rc = close_stretch_locked(ts.active, /*launch_now=*/(keep != 0));
             if (rc != RAD_OK && t->bad.empty()) {
                 t->bad = "failed to end final CUDA graph capture stretch";
             }
@@ -498,10 +651,11 @@ public:
 
         ts.active.tape        = nullptr;
         ts.active.primary     = nullptr;
+        ts.active.secondary   = nullptr;
         ts.active.pause_depth = 0;
         ts.active.capturing   = false;
         ts.active.ev_stream.clear();
-        ts.active.forked_unjoined.clear();
+        ts.active.all_forked.clear();
 
         tape_reap();
 
@@ -585,7 +739,6 @@ public:
             ops_.set_error(msg);
             return RAD_E_INVAL;
         }
-        /* Verify stretches [first..last] tile [from, to) contiguously. */
         int cursor = from;
         for (size_t idx = first; idx <= last; ++idx) {
             if (t->stretches[idx].rec_begin != cursor) {
@@ -599,7 +752,6 @@ public:
             return RAD_E_STATE;
         }
 
-        /* Pause any outer capture on this thread while replaying, matching aql.cpp. */
         ThreadState& ts = tls();
         const bool had_outer = (ts.active.tape != nullptr);
         if (had_outer) tape_pause(1);
@@ -612,9 +764,17 @@ public:
             t->launched = true;
             last_stream = st.stream;
         }
-        if (rc == RAD_OK && last_stream && t->last_play_ev) {
-            if (ops_.record_event(t->last_play_ev, last_stream) == RAD_OK)
+        /* Always arm last_play_ev whenever at least one stretch launched, even if a later stretch
+         * failed, so deferred retirement never frees in-flight exec/host_memset payloads early. */
+        if (last_stream) {
+            if (t->last_play_ev && ops_.record_event_external(t->last_play_ev, last_stream) == RAD_OK) {
                 t->play_ev_pending = true;
+            } else {
+                /* If completion event recording failed, synchronize immediately so the launched
+                 * stretch has completed before any future destruction. */
+                (void)ops_.sync_stream(last_stream);
+                t->play_ev_pending = false;
+            }
         }
         if (had_outer) tape_pause(0);
         return rc;
@@ -631,48 +791,60 @@ public:
         };
         if (!a || !b) return say(0, "a null tape");
 
-        const size_t ns = std::min(a->stretches.size(), b->stretches.size());
-        for (size_t si = 0; si < ns; ++si) {
-            const Stretch& sa = a->stretches[si];
-            const Stretch& sb = b->stretches[si];
+        /* Compare flattened canonicalized records across stretches so a one-time mid-stretch
+         * `tape_pause` on pass #1 (which splits a stretch without changing Ctx's kTapePlay range)
+         * does not cause a false audit mismatch against pass #2. */
+        const int n = std::min(a->total_records, b->total_records);
+        size_t sa_idx = 0, sb_idx = 0;
+        for (int i = 0; i < n; ++i) {
+            while (sa_idx < a->stretches.size() && i >= a->stretches[sa_idx].rec_end) ++sa_idx;
+            while (sb_idx < b->stretches.size() && i >= b->stretches[sb_idx].rec_end) ++sb_idx;
+            if (sa_idx >= a->stretches.size() || sb_idx >= b->stretches.size()) {
+                return say(i, "internal stretch index out of bounds");
+            }
+            const Stretch& sa = a->stretches[sa_idx];
+            const Stretch& sb = b->stretches[sb_idx];
             if (sa.stream != sb.stream) {
                 char buf[192];
-                std::snprintf(buf, sizeof buf, "stretch %zu stream %u against %u",
-                              si, sa.queue_id, sb.queue_id);
-                return say(sa.rec_begin, buf);
+                std::snprintf(buf, sizeof buf, "stream %u against %u", sa.queue_id, sb.queue_id);
+                return say(i, buf);
             }
-            if (sa.rec_begin != sb.rec_begin) {
-                char buf[192];
-                std::snprintf(buf, sizeof buf, "stretch %zu begins at %d against %d",
-                              si, sa.rec_begin, sb.rec_begin);
-                return say(std::min(sa.rec_begin, sb.rec_begin), buf);
-            }
-            const size_t nn = std::min(sa.snap.nodes.size(), sb.snap.nodes.size());
-            for (size_t ni = 0; ni < nn; ++ni) {
-                char nwhy[384] = {};
-                if (!node_desc_equal(sa.snap.nodes[ni], sb.snap.nodes[ni], nwhy,
-                                     static_cast<int>(sizeof nwhy))) {
-                    return say(sa.rec_begin + static_cast<int>(ni), nwhy);
-                }
-            }
-            if (sa.snap.nodes.size() != sb.snap.nodes.size()) {
-                char buf[192];
-                std::snprintf(buf, sizeof buf, "stretch %zu has %zu nodes against %zu",
-                              si, sa.snap.nodes.size(), sb.snap.nodes.size());
-                return say(sa.rec_begin + static_cast<int>(nn), buf);
-            }
-            if (sa.snap.edges != sb.snap.edges) {
-                char buf[192];
-                std::snprintf(buf, sizeof buf, "stretch %zu graph edges differ (%zu against %zu)",
-                              si, sa.snap.edges.size(), sb.snap.edges.size());
-                return say(sa.rec_begin, buf);
+            const NodeDesc& na = sa.snap.nodes[static_cast<size_t>(i - sa.rec_begin)];
+            const NodeDesc& nb = sb.snap.nodes[static_cast<size_t>(i - sb.rec_begin)];
+            char nwhy[384] = {};
+            if (!node_desc_equal(na, nb, nwhy, static_cast<int>(sizeof nwhy))) {
+                return say(i, nwhy);
             }
         }
-        if (a->stretches.size() != b->stretches.size()) {
+        if (a->total_records != b->total_records) {
             char buf[192];
-            std::snprintf(buf, sizeof buf, "%zu stretches against %zu",
-                          a->stretches.size(), b->stretches.size());
-            return say(std::min(a->total_records, b->total_records), buf);
+            std::snprintf(buf, sizeof buf, "%d records against %d",
+                          a->total_records, b->total_records);
+            return say(n, buf);
+        }
+
+        /* When stretch boundaries match, also verify canonical DAG edge topology per stretch. */
+        if (a->stretches.size() == b->stretches.size()) {
+            bool same_bounds = true;
+            for (size_t si = 0; si < a->stretches.size(); ++si) {
+                if (a->stretches[si].rec_begin != b->stretches[si].rec_begin ||
+                    a->stretches[si].rec_end   != b->stretches[si].rec_end) {
+                    same_bounds = false;
+                    break;
+                }
+            }
+            if (same_bounds) {
+                for (size_t si = 0; si < a->stretches.size(); ++si) {
+                    if (a->stretches[si].snap.edges != b->stretches[si].snap.edges) {
+                        char buf[192];
+                        std::snprintf(buf, sizeof buf,
+                                      "stretch %zu graph edges differ (%zu against %zu)",
+                                      si, a->stretches[si].snap.edges.size(),
+                                      b->stretches[si].snap.edges.size());
+                        return say(a->stretches[si].rec_begin, buf);
+                    }
+                }
+            }
         }
         return -1;
     }
@@ -690,8 +862,10 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             for (size_t i = 0; i < retired_.size();) {
                 Tape* t = retired_[i];
+                /* Only treat query_event == 1 (explicitly completed) as idle; keep retired on 0
+                 * (not ready) or < 0 (query error) so live GPU handles are never freed early. */
                 const bool idle = !t->launched || !t->play_ev_pending || !t->last_play_ev ||
-                                  (ops_.query_event(t->last_play_ev) != 0);
+                                  (ops_.query_event(t->last_play_ev) == 1);
                 if (idle) {
                     ready.push_back(t);
                     retired_[i] = retired_.back();
@@ -704,7 +878,6 @@ public:
         for (Tape* t : ready) free_tape_now(t);
     }
 
-    /* Diagnostic accessor for tests. */
     size_t retired_count() const {
         std::lock_guard<std::mutex> lk(mu_);
         return retired_.size();
@@ -734,25 +907,62 @@ private:
         return false;
     }
 
+    static void track_forked(ActiveCapture& ac, StreamT side) {
+        if (!side || side == ac.primary) return;
+        if (std::find(ac.all_forked.begin(), ac.all_forked.end(), side) == ac.all_forked.end()) {
+            ac.all_forked.push_back(side);
+        }
+    }
+
+    int begin_stretch_locked(ActiveCapture& ac) {
+        ac.ev_stream.clear();
+        ac.all_forked.clear();
+        const int rc = ops_.begin_capture(ac.primary);
+        if (rc != RAD_OK) return rc;
+        ac.capturing = true;
+
+        /* If a second lane (lane1_) is live, immediately fork it into this stretch's capture via
+         * an internal event so lane-1 ops are always captured across every stretch boundary. */
+        if (ac.secondary && ac.secondary != ac.primary && ac.tape && ac.tape->fork_ev) {
+            const int rrc = ops_.record_event_internal(ac.tape->fork_ev, ac.primary);
+            const int wrc = (rrc == RAD_OK)
+                                ? ops_.wait_event_internal(ac.secondary, ac.tape->fork_ev)
+                                : rrc;
+            if (wrc != RAD_OK) {
+                GraphT drop = nullptr;
+                (void)ops_.end_capture(ac.primary, &drop);
+                if (drop) ops_.destroy_graph(drop);
+                ac.capturing = false;
+                return wrc;
+            }
+            track_forked(ac, ac.secondary);
+        }
+        return RAD_OK;
+    }
+
     int close_stretch_locked(ActiveCapture& ac, bool launch_now) {
         ac.capturing = false;
         Tape* t = ac.tape;
         if (!t) return RAD_E_STATE;
 
-        /* Deterministically auto-join any forked side stream still unjoined before end_capture. */
-        if (!ac.forked_unjoined.empty() && t->join_ev) {
-            for (StreamT side : ac.forked_unjoined) {
+        /* Unconditionally join every forked side stream back into `primary` via an internal
+         * zero-node dependency edge before ending capture, handling both unjoined work and
+         * post-join reuse on `lane1_`. */
+        if (!ac.all_forked.empty() && t->join_ev) {
+            for (StreamT side : ac.all_forked) {
                 bool side_active = false;
                 if (ops_.stream_is_capturing(side, &side_active) == RAD_OK && side_active) {
-                    const int rrc = ops_.record_event(t->join_ev, side);
-                    const int wrc = (rrc == RAD_OK) ? ops_.wait_event(ac.primary, t->join_ev) : rrc;
+                    const int rrc = ops_.record_event_internal(t->join_ev, side);
+                    const int wrc = (rrc == RAD_OK)
+                                        ? ops_.wait_event_internal(ac.primary, t->join_ev)
+                                        : rrc;
                     if (wrc != RAD_OK && t->bad.empty()) {
-                        t->bad = "failed to auto-join forked side stream before ending capture";
+                        t->bad = "failed to join forked side stream before ending capture";
                     }
                 }
             }
         }
-        ac.forked_unjoined.clear();
+        ac.all_forked.clear();
         ac.ev_stream.clear();
 
         GraphT g = nullptr;
@@ -762,28 +972,26 @@ private:
             return erc != RAD_OK ? erc : RAD_E_DEVICE;
         }
 
-        /* Discarding an unlaunched stretch (keep == 0 or capture already invalidated): destroy
-         * the raw graph immediately without wasting inspect/instantiate work. */
+        /* Discarding an unlaunched stretch because the step already failed (keep == 0). */
         if (!launch_now) {
             ops_.destroy_graph(g);
             return RAD_OK;
         }
 
+        /* Check if the graph has any nodes. Even if inspect_graph fails on an exotic node, we
+         * STILL instantiate and launch `g` (marking `t->bad`) so captured GPU work never drops. */
         GraphSnapshot snap;
         const int irc = ops_.inspect_graph(g, &snap);
-        if (irc != RAD_OK) {
-            ops_.destroy_graph(g);
-            return irc;
-        }
-
-        /* Canonical edge order so tape_diff is insensitive to runtime edge iteration order. */
-        std::sort(snap.edges.begin(), snap.edges.end());
-
-        /* Empty 0-node stretch (e.g. tape_cut followed immediately by tape_pause or tape_end):
-         * discard cleanly without creating a zero-length stretch. */
-        if (snap.nodes.empty()) {
+        bool inspect_ok = (irc == RAD_OK);
+        if (!inspect_ok) {
+            if (t->bad.empty()) t->bad = "failed to inspect captured CUDA graph nodes";
+            snap.nodes.clear();
+            snap.edges.clear();
+        } else if (snap.nodes.empty()) {
             ops_.destroy_graph(g);
             return RAD_OK;
+        } else {
+            canonicalize_snapshot(&snap);
         }
 
         ExecT exec = nullptr;
@@ -794,6 +1002,21 @@ private:
             return inst_rc != RAD_OK ? inst_rc : RAD_E_DEVICE;
         }
 
+        const int lrc = ops_.launch(exec, ac.primary);
+        if (lrc != RAD_OK) {
+            ops_.destroy_exec(exec);
+            ops_.destroy_graph(g);
+            return lrc;
+        }
+
+        t->launched = true;
+        if (t->last_play_ev && ops_.record_event_external(t->last_play_ev, ac.primary) == RAD_OK) {
+            t->play_ev_pending = true;
+        } else {
+            (void)ops_.sync_stream(ac.primary);
+            t->play_ev_pending = false;
+        }
+
         Stretch st;
         st.stream    = ac.primary;
         st.queue_id  = t->primary_qid;
@@ -802,18 +1025,6 @@ private:
         st.rec_begin = t->total_records;
         st.rec_end   = t->total_records + static_cast<int>(snap.nodes.size());
         st.snap      = std::move(snap);
-
-        if (launch_now) {
-            const int lrc = ops_.launch(st.exec, st.stream);
-            if (lrc != RAD_OK) {
-                ops_.destroy_exec(st.exec);
-                ops_.destroy_graph(st.graph);
-                return lrc;
-            }
-            t->launched = true;
-            if (t->last_play_ev && ops_.record_event(t->last_play_ev, st.stream) == RAD_OK)
-                t->play_ev_pending = true;
-        }
 
         t->total_records = st.rec_end;
         t->stretches.push_back(std::move(st));
@@ -837,16 +1048,17 @@ private:
             if (st.graph) ops_.destroy_graph(st.graph);
         }
         if (t->join_ev)      ops_.destroy_event(t->join_ev);
+        if (t->fork_ev)      ops_.destroy_event(t->fork_ev);
         if (t->last_play_ev) ops_.destroy_event(t->last_play_ev);
         t->magic = 0;
         delete t;
     }
 
-    Ops                                  ops_;
-    mutable std::mutex                   mu_;
-    std::vector<Tape*>                   retired_;
+    Ops                                   ops_;
+    mutable std::mutex                    mu_;
+    std::vector<Tape*>                    retired_;
     std::unordered_map<StreamT, uint32_t> stream_ids_;
-    uint32_t                             next_stream_id_ = 1;
+    uint32_t                              next_stream_id_ = 1;
 };
 
 }  /* namespace cuda_tape */

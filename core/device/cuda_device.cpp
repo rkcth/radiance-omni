@@ -83,6 +83,7 @@ cuda_tape::TapeEngine<RealCudaTapeOps>& cuda_tape_engine();
 void cuda_tape_forget_stream(cudaStream_t s);
 void cuda_tape_note_event_record(cudaEvent_t ev, cudaStream_t s);
 void cuda_tape_note_event_wait(cudaStream_t s, cudaEvent_t ev);
+bool cuda_tape_is_event_captured(cudaEvent_t ev);
 void cuda_tape_note_uncapturable(cudaStream_t s, const char* reason);
 cuda_tape::HostMemsetPayload* cuda_tape_alloc_host_memset(cudaStream_t s, void* dst, int value, size_t bytes);
 
@@ -376,8 +377,18 @@ int d_event_record(RadEvent e, RadStream s) {
     if (!e || !s) return RAD_E_INVAL;
     auto* wrap = static_cast<CudaEvent*>(e);
     cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
-    CUDA_TRY(cudaEventRecord(wrap->ev, cs));
-    cuda_tape_note_event_record(wrap->ev, cs);
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(cs, &cap_st) == cudaSuccess &&
+                            cap_st == cudaStreamCaptureStatusActive);
+    if (!capturing) (void)cudaGetLastError();
+    if (capturing && (wrap->flags & RAD_EVENT_HOST_WAIT)) {
+        /* Host-waited events (e.g. host_touch_ev_) must emit an EventRecord graph node so every
+         * graph replay re-signals the event for subsequent rad_event_sync calls. */
+        CUDA_TRY(cudaEventRecordWithFlags(wrap->ev, cs, cudaEventRecordExternal));
+    } else {
+        CUDA_TRY(cudaEventRecord(wrap->ev, cs));
+        if (capturing) cuda_tape_note_event_record(wrap->ev, cs);
+    }
     return RAD_OK;
 }
 
@@ -385,7 +396,14 @@ int d_event_wait(RadStream s, RadEvent e) {
     if (!e || !s) return RAD_E_INVAL;
     auto* wrap = static_cast<CudaEvent*>(e);
     cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
-    CUDA_TRY(cudaStreamWaitEvent(cs, wrap->ev, 0));
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(cs, &cap_st) == cudaSuccess &&
+                            cap_st == cudaStreamCaptureStatusActive);
+    if (!capturing) (void)cudaGetLastError();
+    const unsigned wait_flags = (capturing && !cuda_tape_is_event_captured(wrap->ev))
+                                    ? static_cast<unsigned>(cudaEventWaitExternal)
+                                    : static_cast<unsigned>(cudaEventWaitDefault);
+    CUDA_TRY(cudaStreamWaitEvent(cs, wrap->ev, wait_flags));
     cuda_tape_note_event_wait(cs, wrap->ev);
     return RAD_OK;
 }
@@ -618,9 +636,11 @@ struct CudaVmmApi {
     CUresult (*mem_set_access)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) = nullptr;
     CUresult (*primary_ctx_retain)(CUcontext*, CUdevice) = nullptr;
     CUresult (*get_error_string)(CUresult, const char**) = nullptr;
-    /* Optional CUDA 12.4+ driver hooks for exact kernel-argument byte extraction in tape_diff. */
+    /* Optional CUDA 12.x driver hooks for exact kernel-argument byte extraction & Driver-API
+     * (e.g. cuBLASLt) kernel node inspection in tape_diff. */
     CUresult (*graph_kernel_node_get_params)(CUgraphNode, CUDA_KERNEL_NODE_PARAMS*) = nullptr;
     CUresult (*func_get_param_info)(CUfunction, size_t, size_t*, size_t*) = nullptr;
+    CUresult (*kernel_get_function)(CUfunction*, CUkernel) = nullptr;
     std::atomic<bool> ready { false };
 };
 
@@ -687,6 +707,7 @@ bool ensure_cuda_vmm() {
         (void)load(g_vmm.get_error_string,   "cuGetErrorString");
         (void)load(g_vmm.graph_kernel_node_get_params, "cuGraphKernelNodeGetParams_v2");
         (void)load(g_vmm.func_get_param_info,          "cuFuncGetParamInfo");
+        (void)load(g_vmm.kernel_get_function,          "cuKernelGetFunction");
         if (!ok) return;
         if (g_vmm.init(0) != CUDA_SUCCESS) return;
         g_vmm.ready.store(true, std::memory_order_release);
@@ -1131,32 +1152,26 @@ void extract_extra_arg_bytes(void* const* extra, bool* has_bytes, std::vector<ui
     }
 }
 
-void extract_kernel_arg_bytes(cudaGraphNode_t node, const cudaKernelNodeParams& kp,
-                              bool* has_bytes, std::vector<uint8_t>* out) {
+void extract_driver_kernel_arg_bytes(const CUDA_KERNEL_NODE_PARAMS& drv,
+                                     bool* has_bytes, std::vector<uint8_t>* out) {
     *has_bytes = false;
     out->clear();
-    if (kp.extra) {
-        extract_extra_arg_bytes(kp.extra, has_bytes, out);
-        if (*has_bytes) return;
-    }
-    /* On CUDA 12.4+ (including Blackwell CUDA 12.8), query exact per-parameter byte sizes from
-     * the driver API so every kernel argument byte is compared safely with zero OOB reads. */
-    if (!ensure_cuda_vmm() || !g_vmm.graph_kernel_node_get_params || !g_vmm.func_get_param_info)
-        return;
-    CUDA_KERNEL_NODE_PARAMS drv {};
-    if (g_vmm.graph_kernel_node_get_params(reinterpret_cast<CUgraphNode>(node), &drv) != CUDA_SUCCESS)
-        return;
     if (drv.extra) {
         extract_extra_arg_bytes(drv.extra, has_bytes, out);
         if (*has_bytes) return;
     }
-    if (!drv.func || !drv.kernelParams) return;
-    constexpr size_t kMaxParams = 256;
+    if (!g_vmm.func_get_param_info || !drv.kernelParams) return;
+    CUfunction fn = drv.func;
+    if (!fn && drv.kern && g_vmm.kernel_get_function) {
+        if (g_vmm.kernel_get_function(&fn, drv.kern) != CUDA_SUCCESS) fn = nullptr;
+    }
+    if (!fn) return;
+    constexpr size_t kMaxParams     = 256;
     constexpr size_t kMaxTotalBytes = 65536;
     std::vector<uint8_t> buf;
     for (size_t pi = 0; pi < kMaxParams; ++pi) {
         size_t off = 0, sz = 0;
-        const CUresult pr = g_vmm.func_get_param_info(drv.func, pi, &off, &sz);
+        const CUresult pr = g_vmm.func_get_param_info(fn, pi, &off, &sz);
         if (pr == CUDA_ERROR_INVALID_VALUE) {
             *has_bytes = true;
             *out = std::move(buf);
@@ -1168,6 +1183,21 @@ void extract_kernel_arg_bytes(cudaGraphNode_t node, const cudaKernelNodeParams& 
         const auto* src = static_cast<const uint8_t*>(drv.kernelParams[pi]);
         buf.insert(buf.end(), src, src + sz);
     }
+}
+
+void extract_kernel_arg_bytes(cudaGraphNode_t node, const cudaKernelNodeParams& kp,
+                              bool* has_bytes, std::vector<uint8_t>* out) {
+    *has_bytes = false;
+    out->clear();
+    if (kp.extra) {
+        extract_extra_arg_bytes(kp.extra, has_bytes, out);
+        if (*has_bytes) return;
+    }
+    if (!ensure_cuda_vmm() || !g_vmm.graph_kernel_node_get_params) return;
+    CUDA_KERNEL_NODE_PARAMS drv {};
+    if (g_vmm.graph_kernel_node_get_params(reinterpret_cast<CUgraphNode>(node), &drv) != CUDA_SUCCESS)
+        return;
+    extract_driver_kernel_arg_bytes(drv, has_bytes, out);
 }
 
 struct RealCudaTapeOps {
@@ -1235,13 +1265,23 @@ struct RealCudaTapeOps {
         if (ev) CUDA_NOTE(cudaEventDestroy(ev));
     }
 
-    int record_event(EventT ev, StreamT s) const {
+    int record_event_internal(EventT ev, StreamT s) const {
         CUDA_TRY(cudaEventRecord(ev, s));
         return RAD_OK;
     }
 
-    int wait_event(StreamT s, EventT ev) const {
+    int wait_event_internal(StreamT s, EventT ev) const {
         CUDA_TRY(cudaStreamWaitEvent(s, ev, 0));
+        return RAD_OK;
+    }
+
+    int record_event_external(EventT ev, StreamT s) const {
+        CUDA_TRY(cudaEventRecord(ev, s));
+        return RAD_OK;
+    }
+
+    int sync_stream(StreamT s) const {
+        CUDA_TRY(cudaStreamSynchronize(s));
         return RAD_OK;
     }
 
@@ -1252,7 +1292,8 @@ struct RealCudaTapeOps {
             (void)cudaGetLastError();
             return 0;
         }
-        return cuda_fail(e, "cudaEventQuery(tape)");
+        (void)cudaGetLastError();
+        return RAD_E_DEVICE;
     }
 
     int stream_is_capturing(StreamT s, bool* out_active) const {
@@ -1292,33 +1333,66 @@ struct RealCudaTapeOps {
             switch (ntype) {
                 case cudaGraphNodeTypeKernel: {
                     cudaKernelNodeParams kp {};
-                    CUDA_TRY(cudaGraphKernelNodeGetParams(nodes[i], &kp));
-                    nd.kind       = cuda_tape::NodeKind::Kernel;
-                    nd.rec_kind   = 0;
-                    nd.func       = kp.func;
-                    nd.grid[0]    = kp.gridDim.x;
-                    nd.grid[1]    = kp.gridDim.y;
-                    nd.grid[2]    = kp.gridDim.z;
-                    nd.block[0]   = kp.blockDim.x;
-                    nd.block[1]   = kp.blockDim.y;
-                    nd.block[2]   = kp.blockDim.z;
-                    nd.smem_bytes = kp.sharedMemBytes;
-                    extract_kernel_arg_bytes(nodes[i], kp, &nd.has_arg_bytes, &nd.arg_bytes);
+                    const cudaError_t ke = cudaGraphKernelNodeGetParams(nodes[i], &kp);
+                    if (ke == cudaSuccess) {
+                        nd.kind       = cuda_tape::NodeKind::Kernel;
+                        nd.rec_kind   = 0;
+                        nd.func       = kp.func;
+                        nd.grid[0]    = kp.gridDim.x;
+                        nd.grid[1]    = kp.gridDim.y;
+                        nd.grid[2]    = kp.gridDim.z;
+                        nd.block[0]   = kp.blockDim.x;
+                        nd.block[1]   = kp.blockDim.y;
+                        nd.block[2]   = kp.blockDim.z;
+                        nd.smem_bytes = kp.sharedMemBytes;
+                        extract_kernel_arg_bytes(nodes[i], kp, &nd.has_arg_bytes, &nd.arg_bytes);
+                    } else if (ke == cudaErrorInvalidDeviceFunction &&
+                               ensure_cuda_vmm() && g_vmm.graph_kernel_node_get_params) {
+                        /* Driver-API / cuBLASLt kernel nodes lack a Runtime host stub; inspect
+                         * via cuGraphKernelNodeGetParams_v2 instead of failing capture. */
+                        (void)cudaGetLastError();
+                        CUDA_KERNEL_NODE_PARAMS drv {};
+                        const CUresult dr = g_vmm.graph_kernel_node_get_params(
+                            reinterpret_cast<CUgraphNode>(nodes[i]), &drv);
+                        if (dr != CUDA_SUCCESS) return cu_fail(dr, "cuGraphKernelNodeGetParams_v2");
+                        nd.kind       = cuda_tape::NodeKind::Kernel;
+                        nd.rec_kind   = 0;
+                        nd.func       = drv.func ? static_cast<const void*>(drv.func)
+                                                 : static_cast<const void*>(drv.kern);
+                        nd.grid[0]    = drv.gridDimX;
+                        nd.grid[1]    = drv.gridDimY;
+                        nd.grid[2]    = drv.gridDimZ;
+                        nd.block[0]   = drv.blockDimX;
+                        nd.block[1]   = drv.blockDimY;
+                        nd.block[2]   = drv.blockDimZ;
+                        nd.smem_bytes = drv.sharedMemBytes;
+                        extract_driver_kernel_arg_bytes(drv, &nd.has_arg_bytes, &nd.arg_bytes);
+                    } else {
+                        return cuda_fail(ke, "cudaGraphKernelNodeGetParams");
+                    }
                     break;
                 }
                 case cudaGraphNodeTypeMemcpy: {
                     cudaMemcpy3DParms mp {};
                     CUDA_TRY(cudaGraphMemcpyNodeGetParams(nodes[i], &mp));
-                    nd.kind      = cuda_tape::NodeKind::Memcpy;
-                    nd.rec_kind  = 0;
-                    nd.src_ptr   = mp.srcPtr.ptr;
-                    nd.dst_ptr   = mp.dstPtr.ptr;
-                    nd.src_pitch = mp.srcPtr.pitch;
-                    nd.dst_pitch = mp.dstPtr.pitch;
-                    nd.width     = mp.extent.width;
-                    nd.height    = mp.extent.height;
-                    nd.depth     = mp.extent.depth;
-                    nd.copy_kind = static_cast<int>(mp.kind);
+                    nd.kind       = cuda_tape::NodeKind::Memcpy;
+                    nd.rec_kind   = 0;
+                    nd.src_ptr    = mp.srcPtr.ptr;
+                    nd.dst_ptr    = mp.dstPtr.ptr;
+                    nd.src_array  = mp.srcArray;
+                    nd.dst_array  = mp.dstArray;
+                    nd.src_pos[0] = mp.srcPos.x;
+                    nd.src_pos[1] = mp.srcPos.y;
+                    nd.src_pos[2] = mp.srcPos.z;
+                    nd.dst_pos[0] = mp.dstPos.x;
+                    nd.dst_pos[1] = mp.dstPos.y;
+                    nd.dst_pos[2] = mp.dstPos.z;
+                    nd.src_pitch  = mp.srcPtr.pitch;
+                    nd.dst_pitch  = mp.dstPtr.pitch;
+                    nd.width      = mp.extent.width;
+                    nd.height     = mp.extent.height;
+                    nd.depth      = mp.extent.depth;
+                    nd.copy_kind  = static_cast<int>(mp.kind);
                     break;
                 }
                 case cudaGraphNodeTypeMemset: {
@@ -1369,8 +1443,9 @@ struct RealCudaTapeOps {
                     nd.rec_kind = 1;
                     break;
                 default:
-                    nd.kind     = cuda_tape::NodeKind::Other;
-                    nd.rec_kind = 0;
+                    nd.kind       = cuda_tape::NodeKind::Other;
+                    nd.rec_kind   = 0;
+                    nd.other_type = static_cast<int>(ntype);
                     break;
             }
         }
@@ -1408,6 +1483,9 @@ void cuda_tape_note_event_record(cudaEvent_t ev, cudaStream_t s) {
 void cuda_tape_note_event_wait(cudaStream_t s, cudaEvent_t ev) {
     cuda_tape_engine().note_event_wait(s, ev);
 }
+bool cuda_tape_is_event_captured(cudaEvent_t ev) {
+    return cuda_tape_engine().is_event_captured(ev);
+}
 void cuda_tape_note_uncapturable(cudaStream_t s, const char* reason) {
     cuda_tape_engine().note_uncapturable(s, reason);
 }
@@ -1416,8 +1494,9 @@ cuda_tape::HostMemsetPayload* cuda_tape_alloc_host_memset(cudaStream_t s, void* 
     return cuda_tape_engine().alloc_captured_host_memset(s, dst, value, bytes);
 }
 
-void d_tape_set_stream(RadStream primary) {
-    cuda_tape_engine().set_stream(reinterpret_cast<cudaStream_t>(primary));
+void d_tape_set_stream(RadStream primary, RadStream secondary) {
+    cuda_tape_engine().set_stream(reinterpret_cast<cudaStream_t>(primary),
+                                  reinterpret_cast<cudaStream_t>(secondary));
 }
 int d_tape_begin(void) {
     return cuda_tape_engine().tape_begin();

@@ -8,6 +8,12 @@
 
 #include <cstdint>
 
+#ifdef __CUDACC__
+#define BW_AR_HD __host__ __device__ __forceinline__
+#else
+#define BW_AR_HD inline
+#endif
+
 namespace bw_ar {
 
 constexpr int     kMaxRanks             = 8;
@@ -53,7 +59,7 @@ constexpr int64_t seq_word_count(int max_blocks) {
 /* Even shard partition of `n16` 16-byte words across `world` ranks.
  * Writes `world + 1` prefix boundaries into `off[0..world]` such that:
  *   off[0] == 0, off[world] == n16, and each shard differs by at most 1 word. */
-inline void shard_bounds(int64_t n16, int world, int64_t* off) {
+BW_AR_HD void shard_bounds(int64_t n16, int world, int64_t* off) {
     if (!off || world <= 0) return;
     off[0] = 0;
     const int64_t base = n16 / world;
@@ -63,12 +69,28 @@ inline void shard_bounds(int64_t n16, int world, int64_t* off) {
     }
 }
 
-/* Clamp grid block count to [1, min(cap, max_blocks, work_units)]. */
-constexpr int clamp_blocks(int work_units, int cap, int max_blocks) {
-    int nb = work_units < cap ? work_units : cap;
-    if (nb > max_blocks) nb = max_blocks;
+/* Balanced contiguous partition of `total` items across `nb` blocks (overflow-free for int64_t).
+ * When `total >= nb`, every block gets at least 1 item and sizes differ by at most 1. */
+BW_AR_HD void block_bounds(int64_t total, int b, int nb, int64_t& lo, int64_t& hi) {
+    if (nb <= 0 || total <= 0 || b < 0 || b >= nb) {
+        lo = 0;
+        hi = 0;
+        return;
+    }
+    const int64_t base = total / nb;
+    const int64_t rem  = total % nb;
+    const int64_t bi   = static_cast<int64_t>(b);
+    lo = bi * base + (bi < rem ? bi : rem);
+    hi = lo + base + (bi < rem ? 1 : 0);
+}
+
+/* Clamp grid block count to [1, min(cap, max_blocks, work_units)] without 64->32 truncation. */
+constexpr int clamp_blocks(int64_t work_units, int cap, int max_blocks) {
+    int64_t lim = cap < max_blocks ? static_cast<int64_t>(cap) : static_cast<int64_t>(max_blocks);
+    if (lim < 1) lim = 1;
+    int64_t nb = work_units < lim ? work_units : lim;
     if (nb < 1) nb = 1;
-    return nb;
+    return static_cast<int>(nb);
 }
 
 }  /* namespace bw_ar */
