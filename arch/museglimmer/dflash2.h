@@ -85,82 +85,11 @@ inline int declare_muse_dflash2(Dflash2* ds, Dflash2::Wire* w, rad_kvgroup* kv,
 
     RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, base_layer, kv));
 
-    const int64_t qd  = dg.n_head * dg.head_dim;
-    const int64_t kvd = dg.n_head_kv * dg.head_dim;
-    const uint32_t act_dtype = dc.act_i8 ? RAD_I8 : RAD_F8E4M3;
-    const int64_t act_group = dc.act_i8 ? dc.act_g8 : (int64_t)RAD_SCALE_GROUP;
-    const auto act_groups = [act_group](int64_t n) { return (n + act_group - 1) / act_group; };
-    int64_t qr = dg.max_seqs * dc.block;
-    if (qr > dg.max_tok) qr = dg.max_tok;
-    const int64_t sr   = dg.max_seqs * dc.steps();
-    const int64_t spad = ((sr + 15) / 16) * 16;
-
     Dflash2::Wire& dw = *w;
-    dw.src     = taps.src;
-    dw.c       = decl_b(b, nm.f("df_c"),    dg.act_dtype, {dg.max_tok, dg.n_embd});
-    dw.ck      = decl_b(b, nm.f("df_ck"),   dg.act_dtype, {dg.max_tok, kvd});
-    dw.cv      = decl_b(b, nm.f("df_cv"),   dg.act_dtype, {dg.max_tok, kvd});
-    dw.x       = decl_b(b, nm.f("df_x"),    dg.act_dtype, {qr, dg.n_embd});
-    dw.h       = decl_b(b, nm.f("df_h"),    dg.act_dtype, {qr, dg.n_embd});
-    dw.h2      = decl_b(b, nm.f("df_h2"),   dg.act_dtype, {qr, dg.n_embd});
-    dw.coef    = decl_b(b, nm.f("df_coef"), dg.act_dtype, {qr, dc.coef_dim(dg.n_embd)});
-    dw.q       = decl_b(b, nm.f("df_q"),    dg.act_dtype, {qr, qd});
-    dw.k       = decl_b(b, nm.f("df_k"),    dg.act_dtype, {qr, kvd});
-    dw.v       = decl_b(b, nm.f("df_v"),    dg.act_dtype, {qr, kvd});
-    dw.attn    = decl_b(b, nm.f("df_attn"), dg.act_dtype, {qr, qd});
-    dw.gate_up = decl_b(b, nm.f("df_gate_up"), dg.act_dtype, {qr, 2 * dg.n_ff});
-    dw.ffn     = decl_b(b, nm.f("df_ffn"),  dg.act_dtype, {qr, dg.n_ff});
-    dw.srcq    = decl_b(b, nm.f("df_srcq"), act_dtype,
-                        {dg.max_tok, dc.n_taps * dg.n_embd});
-    dw.srcs    = decl_b(b, nm.f("df_srcs"), RAD_F32,
-                        {dg.max_tok, act_groups(dc.n_taps * dg.n_embd)});
-    dw.cq      = decl_b(b, nm.f("df_cq"),   act_dtype, {dg.max_tok, dg.n_embd});
-    dw.cs      = decl_b(b, nm.f("df_cs"),   RAD_F32,    {dg.max_tok, act_groups(dg.n_embd)});
-    dw.h2q     = decl_b(b, nm.f("df_h2q"),  act_dtype, {qr, dg.n_embd});
-    dw.h2s     = decl_b(b, nm.f("df_h2s"),  RAD_F32,    {qr, act_groups(dg.n_embd)});
-    dw.atq     = decl_b(b, nm.f("df_atq"),  act_dtype, {qr, qd});
-    dw.ats     = decl_b(b, nm.f("df_ats"),  RAD_F32,    {qr, act_groups(qd)});
-    dw.ffq     = decl_b(b, nm.f("df_ffq"),  act_dtype, {qr, dg.n_ff});
-    dw.ffs     = decl_b(b, nm.f("df_ffs"),  RAD_F32,    {qr, act_groups(dg.n_ff)});
-    dw.sel_h   = decl_b(b, nm.f("df_selh"), dg.act_dtype, {sr, dg.n_embd});
-    dw.hp      = decl_b(b, nm.f("df_hp"),   dg.act_dtype, {sr, dc.sel_rank});
-    dw.dq      = decl_b(b, nm.f("df_dq"),   RAD_I8,  {sr, dg.n_embd});
-    dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
-    dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
-    dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
-    {
-        const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
-        if (head_w && (hd == RAD_F8E4M3 || hd == RAD_I8) &&
-            (Dflash2::head_sharded(dg) || dg.world <= 1)) {
-            ds->w_lm  = head_w;
-            ds->top_w = Dflash2::kRerankR;
-        }
-    }
-    const int64_t tw = ds->w_lm ? ds->top_w : dc.sel_topk;
-    dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, tw});
-    dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, tw});
-    if (Dflash2::head_sharded(dg)) {
-        dw.dpair = decl_b(b, nm.f("df_dpair"), RAD_F32, {sr, tw, 2});
-        dw.dgath = decl_b(b, nm.f("df_dgath"), RAD_F32, {sr, (int64_t)dg.world * tw, 2});
-    }
-    dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, dc.steps()});
+    RAD_ARCH_TRY(ds->declare_wire(b, nm, dg, dc, taps.src, &dw, /*do_probe_i8=*/false,
+                                  head_w, /*rerank_bf16=*/false));
     if (ctx->draft_coupling) {
-        if (dc.steps() > RAD_MTP_COUPLE_MAX_ROUNDS || dc.sel_topk > RAD_DFLASH_COUPLE_MAX_K ||
-            dc.sel_rank % RAD_DFLASH_EDGE_PARTS || dc.sel_rank > RAD_DFLASH_COUPLE_MAX_R) {
-            fprintf(stderr, "radiance: museglimmer: --draft-coupling on DFlash2 needs at most "
-                            "%d drafts, %d candidates and a selector rank that is a multiple of "
-                            "%d up to %d\n",
-                    RAD_MTP_COUPLE_MAX_ROUNDS, RAD_DFLASH_COUPLE_MAX_K, RAD_DFLASH_EDGE_PARTS,
-                    RAD_DFLASH_COUPLE_MAX_R);
-            return RAD_E_UNSUPPORTED;
-        }
-        dc.q_temp = 0.6;
-        dw.couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
-                                 {dg.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS}, RAD_BUF_PERSIST);
-        dw.couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
-                                 {dc.steps(), dg.max_seqs, RAD_MTP_COUPLE_STATE_WORDS},
-                                 RAD_BUF_PERSIST);
-        if (!dw.couple_draws || !dw.couple_state) return RAD_E_INVAL;
+        RAD_ARCH_TRY(Dflash2::declare_coupling(b, nm, dg, dc, &dw, /*note_coupled=*/false));
     }
 
     RAD_ARCH_TRY(ds->declare(b, nm, dg, dc, base_layer, *kv, tok_embd, "draft",

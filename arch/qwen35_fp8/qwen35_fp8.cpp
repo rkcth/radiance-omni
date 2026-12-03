@@ -393,126 +393,17 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     /* Activations. The context pass has one row per committed token over a whole prefill chunk;
      * the query pass one row per draft position, `block` per sequence; the two are sized apart.
      * All are small: the drafter's cost is its weights. */
-    const int64_t qd  = dg.n_head * dg.head_dim;
-    const int64_t kvd = dg.n_head_kv * dg.head_dim;
-    int64_t qr = dg.max_seqs * dc.block;
-    if (qr > dg.max_tok) qr = dg.max_tok;
-    const int64_t sr   = dg.max_seqs * dc.steps();
-    const int64_t spad = ((sr + 15) / 16) * 16;
-
     Dflash2::Wire& dw = m.dfw;
-    dw.src     = m.b_dfsrc;
-    dw.c       = decl_b(b, nm.f("df_c"),    dg.act_dtype, {dg.max_tok, dg.n_embd});
-    dw.ck      = decl_b(b, nm.f("df_ck"),   dg.act_dtype, {dg.max_tok, kvd});
-    dw.cv      = decl_b(b, nm.f("df_cv"),   dg.act_dtype, {dg.max_tok, kvd});
-    dw.x       = decl_b(b, nm.f("df_x"),    dg.act_dtype, {qr, dg.n_embd});
-    dw.h       = decl_b(b, nm.f("df_h"),    dg.act_dtype, {qr, dg.n_embd});
-    dw.h2      = decl_b(b, nm.f("df_h2"),   dg.act_dtype, {qr, dg.n_embd});
-    dw.coef    = decl_b(b, nm.f("df_coef"), dg.act_dtype, {qr, dc.coef_dim(dg.n_embd)});
-    dw.q       = decl_b(b, nm.f("df_q"),    dg.act_dtype, {qr, qd});
-    dw.k       = decl_b(b, nm.f("df_k"),    dg.act_dtype, {qr, kvd});
-    dw.v       = decl_b(b, nm.f("df_v"),    dg.act_dtype, {qr, kvd});
-    dw.attn    = decl_b(b, nm.f("df_attn"), dg.act_dtype, {qr, qd});
-    dw.gate_up = decl_b(b, nm.f("df_gate_up"), dg.act_dtype, {qr, 2 * dg.n_ff});
-    dw.ffn     = decl_b(b, nm.f("df_ffn"),  dg.act_dtype, {qr, dg.n_ff});
-    /* The codes the drafter's six linears read: every activation feeding one has an 8-bit copy
-     * and an f32 scale plane. E4M3 with a scale per 128 for block fp8 or MXFP4 linears
-     * (rad_linear.h's DenseQ), int8 with a scale per 128 or IQ8R's 256 for rotated int8 ones, which the drafter's
-     * `fc` tells apart.
-     * `srcq` is the largest (50 MiB at a 2048-token chunk and five taps) and halves the bytes of
-     * the context pass's dominant GEMM. */
-    RAD_ARCH_TRY(Dflash2::probe_i8(b, nm, "draft", &dc.act_i8, &dc.act_g8));
-    dc.fc_mapped = true;
-    const uint32_t dqt = dc.act_i8 ? RAD_I8 : RAD_F8E4M3;
-    const int64_t  dqg = dc.act_i8 ? dc.act_g8 : (int64_t)RAD_SCALE_GROUP;
-    if (dc.act_i8 && ((dc.n_taps * dg.n_embd) % dqg || dg.n_embd % dqg || qd % dqg ||
-                      dg.n_ff % dqg)) {
-        fprintf(stderr, "radiance: a rotated int8 drafter takes widths in whole %lld-column scale groups; "
-                        "this one is n_embd %lld, q %lld, n_ff %lld\n", (long long)dqg,
-                (long long)dg.n_embd, (long long)qd, (long long)dg.n_ff);
-        return RAD_E_INVAL;
-    }
-    auto dqs = [&](int64_t n) { return (n + dqg - 1) / dqg; };
-    dw.srcq    = decl_b(b, nm.f("df_srcq"), dqt, {dg.max_tok, dc.n_taps * dg.n_embd});
-    dw.srcs    = decl_b(b, nm.f("df_srcs"), RAD_F32, {dg.max_tok, dqs(dc.n_taps * dg.n_embd)});
-    dw.cq      = decl_b(b, nm.f("df_cq"),   dqt,     {dg.max_tok, dg.n_embd});
-    dw.cs      = decl_b(b, nm.f("df_cs"),   RAD_F32, {dg.max_tok, dqs(dg.n_embd)});
-    dw.h2q     = decl_b(b, nm.f("df_h2q"),  dqt,     {qr, dg.n_embd});
-    dw.h2s     = decl_b(b, nm.f("df_h2s"),  RAD_F32, {qr, dqs(dg.n_embd)});
-    dw.atq     = decl_b(b, nm.f("df_atq"),  dqt,     {qr, qd});
-    dw.ats     = decl_b(b, nm.f("df_ats"),  RAD_F32, {qr, dqs(qd)});
-    dw.ffq     = decl_b(b, nm.f("df_ffq"),  dqt,     {qr, dg.n_ff});
-    dw.ffs     = decl_b(b, nm.f("df_ffs"),  RAD_F32, {qr, dqs(dg.n_ff)});
-    dw.sel_h   = decl_b(b, nm.f("df_selh"), dg.act_dtype, {sr, dg.n_embd});
-    dw.hp      = decl_b(b, nm.f("df_hp"),   dg.act_dtype, {sr, dc.sel_rank});
-    dw.dq      = decl_b(b, nm.f("df_dq"),   RAD_I8,  {sr, dg.n_embd});
-    dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
-    /* Group-major, [n_embd/group][ceil(M/16)*16]: quant_act_i8's asum plane, whose first
-     * dimension is the K group, not the token. */
-    dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
-    /* This rank's plane. `head_rows` is the block's own answer to whether the 2-bit head is
-     * vocab-sharded; asking it keeps the buffer consistent with the op declared over it. */
-    dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
-    /* Candidates are rescored against the target's head when logit_rerank can read its plane
-     * (fp8 or int8 rows) and every candidate a rank proposes is one it owns; the planes are then
-     * kRerankR wide and the selector reads the first sel_topk. */
-    {
-        const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
-        if ((hd == RAD_F8E4M3 || hd == RAD_I8) && (Dflash2::head_sharded(dg) || dg.world <= 1)) {
-            m.df.w_lm  = m.w_lm_head;
-            m.df.top_w = Dflash2::kRerankR;
-        }
-    }
-    const int64_t tw = m.df.w_lm ? m.df.top_w : dc.sel_topk;
-    dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, tw});
-    dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, tw});
-    /* The vocab-parallel candidate exchange, and only when there is one: this rank's top-R as
-     * (int32 id, float value) pairs and the all-gathered world_size * R of them. */
-    if (Dflash2::head_sharded(dg)) {
-        dw.dpair = decl_b(b, nm.f("df_dpair"), RAD_F32, {sr, tw, 2});
-        dw.dgath = decl_b(b, nm.f("df_dgath"), RAD_F32, {sr, (int64_t)dg.world * tw, 2});
-    }
-    /* The proposal buffer (RadDrafterDecl::proposal): a DFlash2 pass proposes through the
-     * selector, never through the sampler's token buffer. */
+    RAD_ARCH_TRY(m.df.declare_wire(b, nm, dg, dc, m.b_dfsrc, &dw, /*do_probe_i8=*/true,
+                                   m.w_lm_head, /*rerank_bf16=*/false));
     const int64_t nodes = dc.tree_nodes > 0 ? dc.tree_nodes : dc.steps();
-    dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, nodes});
-    /* Trees: the selector's lattice grown best-first, each edge weighed by the softmax of its
-     * scores over a temperature; 1.25 as on the Gemma 4 31B's DFlash2 drafter and in
-     * zedongpeng.com/blog/2026/qwen38-4090-decode. */
     if (m.tree) {
         dc.tree      = true;
         dc.tree_temp = 1.25;
         dw.parents   = decl_b(b, nm.f("dflash_parents"), RAD_I32, {dg.max_seqs, nodes});
     }
-
-    /* --draft-coupling (RadBuildCtx::draft_coupling): the walk samples each draft from Q, its
-     * scores' softmax over the best eight candidates, and the sampler couples the target's own draw
-     * to it (abi/rad_spechub.h). The planes are named as the MTP head's, which is how the engine
-     * finds them. Q's temperature keeps the output exact at any value and moves only acceptance;
-     * 0.6 is where held-out acceptance peaked on Qwen3.8-27B MXFP4 + its DFlash2 drafter at request
-     * temperature 1 (tokens a step at x4, 32 rows: ordinary rule 3.52; Q at 1.0 3.71, 0.7 3.88,
-     * 0.5 3.85, 0.35 3.77): the walk's scores are flatter than the target's law, and a sharper Q
-     * puts its mass where the target's is. */
     if (ctx->draft_coupling) {
-        if (dc.steps() > RAD_MTP_COUPLE_MAX_ROUNDS || dc.sel_topk > RAD_DFLASH_COUPLE_MAX_K ||
-            dc.sel_rank % RAD_DFLASH_EDGE_PARTS || dc.sel_rank > RAD_DFLASH_COUPLE_MAX_R) {
-            rad_note(b, "--draft-coupling on: DFlash2's coupled walk takes at most %d drafts, %d "
-                        "candidates and a selector rank that is a multiple of %d up to %d",
-                     RAD_MTP_COUPLE_MAX_ROUNDS, RAD_DFLASH_COUPLE_MAX_K, RAD_DFLASH_EDGE_PARTS,
-                     RAD_DFLASH_COUPLE_MAX_R);
-            return RAD_E_UNSUPPORTED;
-        }
-        dc.q_temp = 0.6;
-        dw.couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
-                                 {dg.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS}, RAD_BUF_PERSIST);
-        dw.couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
-                                 {dc.steps(), dg.max_seqs, RAD_MTP_COUPLE_STATE_WORDS},
-                                 RAD_BUF_PERSIST);
-        if (!dw.couple_draws || !dw.couple_state) return RAD_E_INVAL;
-        rad_note(b, "DFlash2 coupled: the walk samples x~Q (FP64 softmax of its edge scores / %g "
-                    "over the best eight candidates) at each of %lld positions, and the sampler "
-                    "couples the target's own draw to it; fixed-seed tokens are NOT preserved",
-                 dc.q_temp, (long long)dc.steps());
+        RAD_ARCH_TRY(Dflash2::declare_coupling(b, nm, dg, dc, &dw, /*note_coupled=*/true));
     }
 
     RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, "draft",
