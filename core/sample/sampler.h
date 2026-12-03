@@ -149,6 +149,23 @@ public:
         think_exit_forced_ = rows;
     }
 
+    /* Optional exact stochastic rejection sampling proposals for the upcoming build_step (cleared
+     * automatically at the end of build_step; empty => zero overhead, uses sample_pick). */
+    struct RejectRow {
+        int32_t      row         = -1;
+        int32_t      draft_tok   = -1;
+        float        draft_q     = 0.0f;
+        const float* draft_probs = nullptr; /* optional [max_candidates] aligned to cand_idx */
+    };
+    void set_reject_rows(const std::vector<RejectRow>& rows) {
+        reject_rows_ = rows;
+    }
+    bool has_reject() const {
+        return op_reject_ != RAD_NULL_HANDLE && buf_rej_tok_ != RAD_NULL_HANDLE &&
+               buf_rej_q_ != RAD_NULL_HANDLE && rej_tok_stage_ != nullptr &&
+               rej_q_stage_ != nullptr;
+    }
+
     /* ---------------------------------------------------------- declare phase */
 
     /* Declare every sampler op and buffer the chain needs and allocate the pinned staging. Runs
@@ -327,6 +344,7 @@ private:
     rad_op op_typical_   = RAD_NULL_HANDLE;
     rad_op op_xtc_       = RAD_NULL_HANDLE;
     rad_op op_pick_      = RAD_NULL_HANDLE;
+    rad_op op_reject_    = RAD_NULL_HANDLE;
     rad_op op_argmax_    = RAD_NULL_HANDLE;
     rad_op op_allgather_ = RAD_NULL_HANDLE;
     rad_op op_merge_     = RAD_NULL_HANDLE;   /* the candidate merge, under tensor parallel */
@@ -336,6 +354,15 @@ private:
     int32_t* trav_stage_ = nullptr;           /* pinned, 2 words a sampled row */
     bool    trav_        = false;
     std::vector<ForcedRow> think_exit_forced_;
+    std::vector<RejectRow> reject_rows_;
+    rad_buf buf_rej_tok_   = RAD_NULL_HANDLE;   /* [rows] i32: draft_tok (-1 for bonus/fallback) */
+    rad_buf buf_rej_q_     = RAD_NULL_HANDLE;   /* [rows] f32: scalar q(draft_tok) (<=0 fallback) */
+    rad_buf buf_rej_probs_ = RAD_NULL_HANDLE;   /* [rows, ncand] f32: optional aligned q(y) */
+    int32_t* rej_tok_stage_   = nullptr;
+    float*   rej_q_stage_     = nullptr;
+    float*   rej_probs_stage_ = nullptr;
+    bool     any_reject_       = false;
+    bool     any_reject_probs_ = false;
     rad_op op_logprobs_  = RAD_NULL_HANDLE;   /* summary of the raw distribution */
     rad_op op_lp_gather_ = RAD_NULL_HANDLE;   /* every rank's summary, under a split vocabulary */
 

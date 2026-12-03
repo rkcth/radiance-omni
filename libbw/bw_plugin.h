@@ -153,6 +153,7 @@ int bw_rad_sample_minp      (const RadArgs*, RadStream);
 int bw_rad_sample_typical   (const RadArgs*, RadStream);
 int bw_rad_sample_xtc       (const RadArgs*, RadStream);
 int bw_rad_sample_pick      (const RadArgs*, RadStream);
+int bw_rad_sample_reject    (const RadArgs*, RadStream);
 int bw_rad_sample_argmax    (const RadArgs*, RadStream);
 int bw_rad_sample_logprobs  (const RadArgs*, RadStream);
 
@@ -305,6 +306,7 @@ int bw_shape_sample_logit_bias     (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_sample_topk           (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_sample_narrow         (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_sample_pick           (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_sample_reject         (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_sample_argmax         (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_sample_logprobs       (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_hc_project            (const RadParam*, int, int, RadOpdDesc*);

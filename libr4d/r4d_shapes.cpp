@@ -1319,6 +1319,23 @@ extern "C" int r4d_shape_sample_pick(const RadParam* p, int n_p, int operand,
     R4D_PICK(l);
 }
 
+extern "C" int r4d_shape_sample_reject(const RadParam* p, int n_p, int operand,
+                                       RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t nc = pi(p, n_p, "n_cand");
+    if (M <= 0 || nc <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd_idx(M, nc, nc),
+        opd((uint32_t)RAD_F32, M, nc),
+        opd_sample_params(M),
+        opd_idx(M, 0, nc),
+        opd((uint32_t)RAD_F32, M),
+        opd((uint32_t)RAD_F32, M, nc),
+        opd((uint32_t)RAD_I32, M),
+    };
+    R4D_PICK(l);
+}
+
 /* `sample_merge_topk` is declined, as in ref. `gathered` is world_size * n_cand (u32 global token
  * id, f32 logit) pairs in one word-typed buffer (i32 or u32 in both plugins: one buffer, one
  * dtype). The logit lane is read by bit pattern, and an integer draw makes every logit a denormal;

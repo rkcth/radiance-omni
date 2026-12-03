@@ -2759,6 +2759,15 @@ static const RadOperandSpec oPick[] = {
     { "params",   RAD_OPD_IN,  0 },
     { "token",    RAD_OPD_OUT, 0 },
 };
+static const RadOperandSpec oReject[] = {
+    { "cand_idx",    RAD_OPD_IN,  0 },
+    { "cand_val",    RAD_OPD_IN,  0 },
+    { "params",      RAD_OPD_IN,  0 },
+    { "draft_tok",   RAD_OPD_IN,  0 },
+    { "draft_q",     RAD_OPD_IN,  0 },
+    { "draft_probs", RAD_OPD_IN,  1 },
+    { "token",       RAD_OPD_OUT, 0 },
+};
 static const RadOperandSpec oMergeTopk[] = {
     { "gathered", RAD_OPD_IN,  0 },
     { "params",   RAD_OPD_IN,  0 },
@@ -3704,6 +3713,9 @@ static const RadOpSchema kSchemas[] = {
            "above xtc_threshold except the least likely of them. A no-op unless two clear it."),
     SCHEMA("sample_pick", pMCand, oPick,
            "the inverse-CDF draw over the candidate set, from the specified splitmix64 stream."),
+    SCHEMA("sample_reject", pMCand, oReject,
+           "exact stochastic rejection sampling over the candidate set: min(1, p/q) acceptance "
+           "with normalize(max(0, p - q)) residual resampling and exact target draw fallback."),
     SCHEMA("sample_merge_topk", pMCand, oMergeTopk,
            "the vocab-parallel merge: the k largest of the all-gathered per-rank candidate sets, "
            "in the same descending form the single-rank path produces."),
@@ -7687,6 +7699,15 @@ HALO_REL_ROW(8, i8kv, i8kv, cRelG8I8, "int8 (an f16 scale of K and of V per toke
   ROW(cSampleCand), NOTUNE,
   nullptr, nullptr, halo_rad_sample_pick, nullptr, nullptr, nullptr,
   halo_shape_sample_pick },
+
+{ "sample_reject_f32", "sample_reject", "sample",
+  "exact stochastic rejection sampling with residual resampling",
+  "parallel exp staging with ordered FP64 accumulation; falls back to target draw when draft_q <= 0",
+  "i32 cand_idx, f32 cand_val, params, i32 draft_tok, f32 draft_q, optional f32 draft_probs, i32 token",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
+  ROW(cSampleCand), NOTUNE,
+  nullptr, nullptr, halo_rad_sample_reject, nullptr, nullptr, nullptr,
+  halo_shape_sample_reject },
 
 { "sample_merge_topk_f32", "sample_merge_topk", "sample",
   "the vocab-parallel merge of the all-gathered per-rank candidate sets",

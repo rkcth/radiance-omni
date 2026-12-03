@@ -3927,4 +3927,217 @@ TEST(sample_logit_bias_device_op_is_finite_only_and_deterministic) {
     CHECK_NEAR(lg_out[3 * 32 + 9], 7.0f, 1e-6f);
 }
 
+/* Exact stochastic rejection sampling: verify distribution exactness (Pearson chi-square + TV
+ * distance against exact target p) across T = 0.6 and T = 1.0, and verify acceptance-rate gain
+ * sum_y min(p(y), q(y)) over agreement-only sum_y p(y) q(y). */
+TEST(sample_reject_exact_distribution_and_acceptance_gain) {
+    auto softmax_t = [](const std::vector<float>& logits, float temp) {
+        std::vector<float> scaled(logits.size());
+        float mx = -INFINITY;
+        for (size_t i = 0; i < logits.size(); ++i) {
+            scaled[i] = logits[i] / temp;
+            if (scaled[i] > mx) mx = scaled[i];
+        }
+        std::vector<double> p(logits.size());
+        double s = 0.0;
+        for (size_t i = 0; i < logits.size(); ++i) {
+            p[i] = std::exp((double)scaled[i] - (double)mx);
+            s += p[i];
+        }
+        for (double& v : p) v /= s;
+        return std::pair<std::vector<float>, std::vector<double>>(scaled, p);
+    };
+    auto draw_cat = [](const std::vector<double>& prob, double u) -> int32_t {
+        double c = u;
+        for (size_t i = 0; i < prob.size(); ++i) {
+            c -= prob[i];
+            if (c < 0.0) return (int32_t)i;
+        }
+        return (int32_t)prob.size() - 1;
+    };
+
+    /* 1. Identical Uniform(4) target & draft: exact rejection achieves 100% acceptance vs 25%
+     *    for agreement-only P(y == x) (4x gain!). */
+    {
+        const int32_t cidx[4] = { 0, 1, 2, 3 };
+        const float   cval[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        const float   qvec[4] = { 0.25f, 0.25f, 0.25f, 0.25f };
+        int64_t rej_acc = 0, agr_acc = 0;
+        int64_t counts[4] = {};
+        const int N = 20000;
+        for (int k = 0; k < N; ++k) {
+            const uint64_t pos = (uint64_t)k;
+            const int32_t x = draw_cat({ 0.25, 0.25, 0.25, 0.25 },
+                                       rad_sample_uniform01(12345ull ^ 0x1111ull, pos));
+            const int32_t y_agr = draw_cat({ 0.25, 0.25, 0.25, 0.25 },
+                                           rad_sample_uniform01(12345ull ^ RAD_SAMPLE_KEY_PICK, pos));
+            if (x == y_agr) ++agr_acc;
+            int32_t out = -1;
+            bool ok = false;
+            CHECK_OK(accept_reject_token(
+                cidx, cval, 4, x, qvec[x], qvec,
+                rad_sample_uniform01(12345ull ^ RAD_SAMPLE_KEY_ACCEPT, pos),
+                rad_sample_uniform01(12345ull ^ RAD_SAMPLE_KEY_RESID,  pos),
+                rad_sample_uniform01(12345ull ^ RAD_SAMPLE_KEY_PICK,   pos),
+                &out, &ok));
+            CHECK(ok);
+            CHECK_EQ(out, x);
+            ++rej_acc;
+            ++counts[out];
+        }
+        CHECK_EQ(rej_acc, N);
+        const double agr_rate = (double)agr_acc / (double)N;
+        CHECK_NEAR(agr_rate, 0.25, 0.02);
+        CHECK((double)rej_acc / (double)agr_acc > 3.5);
+    }
+
+    /* 2. Mismatched target p != draft q across T = 0.6 and T = 1.0:
+     *    verify chi-square, TV distance < 0.01, and exact acceptance rate = sum min(p, q) >> sum p*q. */
+    const std::vector<float> target_raw = { 2.4f, 2.2f, 1.9f, 1.4f, 0.9f, 0.2f };
+    const std::vector<float> draft_raw  = { 1.8f, 2.5f, 1.5f, 1.7f, 0.6f, 0.5f };
+    const int32_t cidx[6] = { 0, 1, 2, 3, 4, 5 };
+    for (float temp : { 0.6f, 1.0f }) {
+        const auto [t_scaled, P] = softmax_t(target_raw, temp);
+        const auto [d_scaled, Q] = softmax_t(draft_raw, temp);
+        (void)d_scaled;
+        float qf[6];
+        for (int i = 0; i < 6; ++i) qf[i] = (float)Q[(size_t)i];
+
+        double want_acc = 0.0, want_agr = 0.0;
+        for (int i = 0; i < 6; ++i) {
+            want_acc += std::min(P[(size_t)i], Q[(size_t)i]);
+            want_agr += P[(size_t)i] * Q[(size_t)i];
+        }
+
+        const int N = 40000;
+        int64_t counts[6] = {};
+        int64_t acc = 0;
+        const uint64_t seed = temp < 0.8f ? 424242ull : 987654ull;
+        for (int k = 0; k < N; ++k) {
+            const uint64_t pos = (uint64_t)k;
+            const int32_t x = draw_cat(Q, rad_sample_uniform01(seed ^ 0xCAFEBABEull, pos));
+            int32_t out = -1;
+            bool ok = false;
+            CHECK_OK(accept_reject_token(
+                cidx, t_scaled.data(), 6, x, qf[x], qf,
+                rad_sample_uniform01(seed ^ RAD_SAMPLE_KEY_ACCEPT, pos),
+                rad_sample_uniform01(seed ^ RAD_SAMPLE_KEY_RESID,  pos),
+                rad_sample_uniform01(seed ^ RAD_SAMPLE_KEY_PICK,   pos),
+                &out, &ok));
+            REQUIRE(out >= 0 && out < 6);
+            if (ok) { CHECK_EQ(out, x); ++acc; }
+            else    { CHECK(out != x); }
+            ++counts[out];
+        }
+
+        /* Pearson chi-square (df = 5, p=0.001 critical value = 20.52) and TV distance. */
+        double chi2 = 0.0, tv = 0.0;
+        for (int i = 0; i < 6; ++i) {
+            const double exp_c = (double)N * P[(size_t)i];
+            const double diff = (double)counts[i] - exp_c;
+            chi2 += (diff * diff) / exp_c;
+            tv += 0.5 * std::fabs((double)counts[i] / (double)N - P[(size_t)i]);
+        }
+        CHECK(chi2 < 20.5);
+        CHECK(tv < 0.01);
+
+        const double got_acc = (double)acc / (double)N;
+        const double sig = std::sqrt(want_acc * (1.0 - want_acc) / (double)N);
+        CHECK_NEAR(got_acc, want_acc, 5.0 * sig);
+        CHECK(got_acc > want_agr + 0.20);
+    }
+
+    /* 3. Deterministic drafter (draft_q = 1.0, draft_probs = nullptr): exact marginal p. */
+    {
+        const auto [t_scaled, P] = softmax_t(target_raw, 1.0f);
+        const int N = 30000;
+        int64_t counts[6] = {};
+        int64_t acc = 0;
+        const int32_t x = 1;
+        for (int k = 0; k < N; ++k) {
+            const uint64_t pos = (uint64_t)k;
+            int32_t out = -1;
+            bool ok = false;
+            CHECK_OK(accept_reject_token(
+                cidx, t_scaled.data(), 6, x, 1.0f, nullptr,
+                rad_sample_uniform01(7777ull ^ RAD_SAMPLE_KEY_ACCEPT, pos),
+                rad_sample_uniform01(7777ull ^ RAD_SAMPLE_KEY_RESID,  pos),
+                rad_sample_uniform01(7777ull ^ RAD_SAMPLE_KEY_PICK,   pos),
+                &out, &ok));
+            REQUIRE(out >= 0 && out < 6);
+            if (ok) ++acc;
+            ++counts[out];
+        }
+        double chi2 = 0.0, tv = 0.0;
+        for (int i = 0; i < 6; ++i) {
+            const double exp_c = (double)N * P[(size_t)i];
+            const double diff = (double)counts[i] - exp_c;
+            chi2 += (diff * diff) / exp_c;
+            tv += 0.5 * std::fabs((double)counts[i] / (double)N - P[(size_t)i]);
+        }
+        CHECK(chi2 < 20.5);
+        CHECK(tv < 0.01);
+        CHECK_NEAR((double)acc / (double)N, P[1], 0.015);
+    }
+}
+
+/* End-to-end Sampler + `sample_reject` op test: verifies bit-parity with accept_reject_token,
+ * filtered draft rejection, bonus row fallback (draft_q <= 0), and sequence accept_reject. */
+TEST(sample_reject_device_op_and_sampler_integration) {
+    HostChain ch(16, 4, 2, nullptr, 8);
+    NEED_CHAIN(ch)
+    CHECK(ch.s.has_reject());
+
+    SamplingParams sp;
+    sp.temp  = 1.0f;
+    sp.top_k = 8;
+    sp.seed  = 314159ull;
+
+    const int32_t draft[2] = { 2, 5 };
+    Request r = make_req(42, { 1, 2 }, sp);
+    r.draft   = draft;
+    r.n_draft = 2;
+
+    /* Target logits for 3 rows (2 draft verify rows + 1 bonus row).
+     * Row 0: peaked on draft[0] = 2 (p(2) ~ 0.9999) with draft_q = 0.5 -> always accepted (p >= q).
+     * Row 1: draft[1] = 5 has logit -inf (forbidden/filtered -> p(5) = 0) with draft_q = 0.8 ->
+     *        always rejected, resamples surviving token 7 (logit 20.0).
+     * Row 2 (bonus): unstaged (draft_tok = -1, draft_q = 0) -> falls back to exact target draw 9. */
+    std::vector<float> lg(3 * 16, -20.0f);
+    lg[0 * 16 + 2] = 10.0f;
+    lg[0 * 16 + 3] = 0.0f;
+    lg[1 * 16 + 5] = -INFINITY;
+    lg[1 * 16 + 7] = 20.0f;
+    lg[1 * 16 + 6] = 0.0f;
+    lg[2 * 16 + 9] = 20.0f;
+
+    std::vector<float> q0(8, 0.0f);
+    q0[0] = 0.5f;
+    std::vector<float> q1(8, 0.0f);
+    q1[0] = 0.1f;
+
+    ch.s.set_reject_rows({
+        Sampler::RejectRow{ 0, 2, 0.5f, q0.data() },
+        Sampler::RejectRow{ 1, 5, 0.8f, q1.data() },
+    });
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    REQUIRE_EQ(tok.size(), (size_t)3);
+    CHECK_EQ(tok[0], 2);  /* accepted draft[0] */
+    CHECK_EQ(tok[1], 7);  /* rejected forbidden draft[1], resampled surviving token 7 */
+    CHECK_EQ(tok[2], 9);  /* bonus row fell back cleanly to exact target draw */
+
+    /* Sequence-level accept_reject matches: stops at first rejection (pos 1) and emits [2, 7]. */
+    const int32_t cidx[3 * 2] = { 2, 3,  7, 6,  9, 8 };
+    const float   cval[3 * 2] = { 10.0f, 0.0f,  20.0f, 0.0f,  20.0f, -20.0f };
+    const float   dq[2]       = { 0.5f, 0.8f };
+    const float   dp[2 * 2]   = { 0.5f, 0.5f,  0.1f, 0.1f };
+    int32_t out[3] = {};
+    int32_t n_acc = -1;
+    CHECK_OK(accept_reject(draft, dq, dp, 2, cidx, cval, 2, sp.seed, 0, out, &n_acc));
+    CHECK_EQ(n_acc, 1);
+    CHECK_EQ(out[0], 2);
+    CHECK_EQ(out[1], 7);
+}
+
 RAD_TEST_MAIN()

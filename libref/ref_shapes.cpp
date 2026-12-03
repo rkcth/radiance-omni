@@ -3698,6 +3698,21 @@ int ref_sample_pick_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     return o.finish("sample_pick", operand, out);
 }
 
+int ref_sample_reject_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0);
+    const int64_t nc = gi(p, n_p, "n_cand", 0);
+    if (M <= 0 || nc <= 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t_idx({ M, nc }, nc, -1, 0);                                  /* cand_idx */
+    o.t((uint32_t)RAD_F32, { M, nc });                              /* cand_val */
+    sample_params(o, M, 0, 0);                                      /* params */
+    o.t_idx({ M }, nc, -1, 0);                                      /* draft_tok */
+    o.t((uint32_t)RAD_F32, { M });                                  /* draft_q */
+    o.t((uint32_t)RAD_F32, { M, nc });                              /* draft_probs (optional) */
+    o.t((uint32_t)RAD_I32, { M });                                  /* token */
+    return o.finish("sample_reject", operand, out);
+}
+
 /* sample_merge_topk is declined although its extents are known. `gathered` packs (u32 global id,
  * f32 logit) pairs in a word-typed buffer, so logits are read by bit pattern and no fill domain
  * yields sensible floats: an integer draw makes every logit a denormal, which a flushing device

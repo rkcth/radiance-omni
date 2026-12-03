@@ -346,6 +346,7 @@ extern "C" int r3d_shape_sample_minp       (const RadParam*, int, int, RadOpdDes
 extern "C" int r3d_shape_sample_typical    (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_sample_xtc        (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_sample_pick       (const RadParam*, int, int, RadOpdDesc*);
+extern "C" int r3d_shape_sample_reject     (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_sample_penalties  (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_sample_dry        (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_sample_ngram_ban  (const RadParam*, int, int, RadOpdDesc*);
@@ -364,6 +365,7 @@ int r3d_rad_sample_argmax      (const RadArgs* a, RadStream s);
 int r3d_rad_sample_temp        (const RadArgs* a, RadStream s);
 int r3d_rad_sample_topk        (const RadArgs* a, RadStream s);
 int r3d_rad_sample_pick        (const RadArgs* a, RadStream s);
+int r3d_rad_sample_reject      (const RadArgs* a, RadStream s);
 int r3d_rad_sample_topp        (const RadArgs* a, RadStream s);
 int r3d_rad_sample_minp        (const RadArgs* a, RadStream s);
 int r3d_rad_sample_typical     (const RadArgs* a, RadStream s);

@@ -1012,6 +1012,144 @@ __device__ __forceinline__ void pick_body(
     }
     tok[m] = chosen >= 0 ? chosen : last;
 }
+
+// ---------------------------------------------------------------------------- sample_reject
+// Exact stochastic rejection sampling over the candidate set: accepts draft_tok[m] with
+// probability min(1, p(x) / q(x)), and on rejection resamples from normalize(max(0, p - q)).
+// Parallel max + exp staging into LDS (up to 1024 candidates) with ordered FP64 accumulation on
+// thread 0 to match libref bit-for-bit.
+__global__ __launch_bounds__(kThreads) void reject_kernel(
+    const int32_t* __restrict__ ci, const float* __restrict__ cv, const SP* __restrict__ sp,
+    const int32_t* __restrict__ draft_tok, const float* __restrict__ draft_q,
+    const float* __restrict__ draft_probs, int32_t* __restrict__ tok,
+    uint32_t n_cand, uint32_t ci_ld, uint32_t cv_ld, uint32_t dp_ld) {
+    __shared__ float red[kWaves];
+    __shared__ double sh_w[1024];
+
+    const uint32_t m = blockIdx.x;
+    const SP p = sp[m];
+    if (p.flags & SP_GREEDY) return;
+    const int32_t* __restrict__ oi = ci + (size_t)m * ci_ld;
+    const float*   __restrict__ ov = cv + (size_t)m * cv_ld;
+    const float*   __restrict__ op = draft_probs ? (draft_probs + (size_t)m * dp_ld) : nullptr;
+
+    float mx = -INFINITY;
+    for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads) {
+        if (oi[i] >= 0) {
+            const float v = ov[i];
+            if (isfinite(v)) mx = fmaxf(mx, v);
+        }
+    }
+    mx = block_max(mx, red);
+    if (!isfinite(mx)) { if (threadIdx.x == 0) tok[m] = -1; return; }
+
+    const bool staged = n_cand <= 1024u;
+    if (staged) {
+        for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads) {
+            const float v = ov[i];
+            sh_w[i] = (oi[i] >= 0 && isfinite(v)) ? exp((double)v - (double)mx) : 0.0;
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x != 0) return;
+
+    auto weight_of = [&](uint32_t i) -> double {
+        if (staged) return sh_w[i];
+        const float v = ov[i];
+        return (oi[i] >= 0 && isfinite(v)) ? exp((double)v - (double)mx) : 0.0;
+    };
+
+    double sum = 0.0;
+    int32_t last_valid = -1;
+    for (uint32_t i = 0; i < n_cand; ++i) {
+        const int32_t id = oi[i];
+        if (id < 0) continue;
+        const float v = ov[i];
+        if (!isfinite(v)) continue;
+        last_valid = id;
+        sum += weight_of(i);
+    }
+    if (!(sum > 0.0) || !isfinite(sum)) { tok[m] = last_valid; return; }
+
+    auto draw_from_p = [&](double u) -> int32_t {
+        double c = u * sum;
+        int32_t last = last_valid;
+        for (uint32_t i = 0; i < n_cand; ++i) {
+            const int32_t id = oi[i];
+            if (id < 0) continue;
+            const double w = weight_of(i);
+            if (w > 0.0) {
+                last = id;
+                c -= w;
+                if (c < 0.0) return id;
+            }
+        }
+        return last;
+    };
+
+    const int32_t x = draft_tok[m];
+    const float qx_f = draft_q[m];
+    const bool has_draft = (x >= 0) && isfinite(qx_f) && (qx_f > 0.0f);
+    if (!has_draft) {
+        const double u_pick = (double)uniform01(p.seed ^ RAD_SAMPLE_KEY_PICK, p.pos);
+        tok[m] = draw_from_p(u_pick);
+        return;
+    }
+
+    double p_x = 0.0;
+    for (uint32_t i = 0; i < n_cand; ++i) {
+        if (oi[i] == x) p_x += weight_of(i) / sum;
+    }
+    const double qx = (double)qx_f;
+    const double u_acc = (double)uniform01(p.seed ^ RAD_SAMPLE_KEY_ACCEPT, p.pos);
+    if (p_x >= qx || u_acc * qx < p_x) {
+        tok[m] = x;
+        return;
+    }
+
+    const double u_res = (double)uniform01(p.seed ^ RAD_SAMPLE_KEY_RESID, p.pos);
+    double resid = 0.0;
+    for (uint32_t i = 0; i < n_cand; ++i) {
+        const int32_t id = oi[i];
+        if (id < 0 || id == x) continue;
+        const double w = weight_of(i);
+        if (!(w > 0.0)) continue;
+        const double pj = w / sum;
+        double qj = 0.0;
+        if (op) {
+            const float qf = op[i];
+            if (isfinite(qf) && qf > 0.0f) qj = (double)qf;
+        }
+        const double rj = pj - qj;
+        if (rj > 0.0) resid += rj;
+    }
+    if (resid > 0.0 && isfinite(resid)) {
+        double c = u_res * resid;
+        int32_t last_r = -1;
+        int32_t chosen = -1;
+        for (uint32_t i = 0; i < n_cand; ++i) {
+            const int32_t id = oi[i];
+            if (id < 0 || id == x) continue;
+            const double w = weight_of(i);
+            if (!(w > 0.0)) continue;
+            const double pj = w / sum;
+            double qj = 0.0;
+            if (op) {
+                const float qf = op[i];
+                if (isfinite(qf) && qf > 0.0f) qj = (double)qf;
+            }
+            const double rj = pj - qj;
+            if (rj > 0.0) {
+                last_r = id;
+                c -= rj;
+                if (c < 0.0) { chosen = id; break; }
+            }
+        }
+        tok[m] = chosen >= 0 ? chosen : last_r;
+    } else {
+        tok[m] = draw_from_p(u_res);
+    }
+}
 __global__ __launch_bounds__(kThreads) void pick_kernel(
     const int32_t* __restrict__ ci, const float* __restrict__ cv, const SP* __restrict__ sp,
     int32_t* __restrict__ tok, uint32_t n_cand, uint32_t ci_ld, uint32_t cv_ld) {
@@ -1578,6 +1716,44 @@ extern "C" int r4d_rad_sample_pick(const RadArgs* a, RadStream s) {
     return r4d_sample_pick_f32(r4d_addr(ci), r4d_addr(cv), r4d_addr(pr), r4d_addr(tok),
                                (int)M, (int)n_cand, (int)ci_ld, (int)cv_ld,
                                (long)(uintptr_t)s, ch);
+}
+
+extern "C" int r4d_rad_sample_reject(const RadArgs* a, RadStream s) {
+    const RadTensor* ci  = r4d_opt(a, 0);
+    const RadTensor* cv  = r4d_opt(a, 1);
+    const RadTensor* pr  = r4d_opt(a, 2);
+    const RadTensor* dt  = r4d_opt(a, 3);
+    const RadTensor* dq  = r4d_opt(a, 4);
+    const RadTensor* dp  = r4d_opt(a, 5);
+    const RadTensor* tok = r4d_opt(a, 6);
+    if (!ci || !cv || !dt || !dq || !tok) return R4D_NO(RAD_E_INVAL);
+    R4D_NEED(dt_i32(ci));
+    R4D_NEED(dt_f32(cv));
+    R4D_NEED(dt_i32(dt));
+    R4D_NEED(dt_f32(dq));
+    R4D_NEED(dt_i32(tok));
+    if (dp) R4D_NEED(dt_f32(dp));
+    if (!r4d_contig(dt) || !r4d_contig(dq) || !r4d_contig(tok)) return R4D_NO(RAD_E_STRIDE);
+
+    const long long n_cand = r4d_geti_or(a, "n_cand", r4d_dim(ci, (int)ci->rank - 1));
+    if (n_cand <= 0) return R4D_NO(RAD_E_SHAPE);
+    long long M = 0, Mv = 0, Mp = 0;
+    const long long ci_ld = r4d_rows_pitch(ci, n_cand, &M);
+    const long long cv_ld = r4d_rows_pitch(cv, n_cand, &Mv);
+    const long long dp_ld = dp ? r4d_rows_pitch(dp, n_cand, &Mp) : 0;
+    if (ci_ld < 0 || cv_ld < 0 || (dp && dp_ld < 0)) return R4D_NO(RAD_E_STRIDE);
+    if (M <= 0 || Mv < M || r4d_numel(dt) < M || r4d_numel(dq) < M || r4d_numel(tok) < M)
+        return R4D_NO(RAD_E_SHAPE);
+    if (dp && Mp < M) return R4D_NO(RAD_E_SHAPE);
+    R4D_NEED(params_ok(pr, M));
+
+    hipLaunchKernelGGL(reject_kernel, dim3((uint32_t)M), dim3(kThreads), 0, (hipStream_t)s,
+                       (const int32_t*)ci->data, (const float*)cv->data, (const SP*)pr->data,
+                       (const int32_t*)dt->data, (const float*)dq->data,
+                       dp ? (const float*)dp->data : nullptr, (int32_t*)tok->data,
+                       (uint32_t)n_cand, (uint32_t)ci_ld, (uint32_t)cv_ld,
+                       (uint32_t)(dp ? dp_ld : 0));
+    return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }
 
 /* ------------------------------------------------------------------ merge_topk */

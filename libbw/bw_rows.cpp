@@ -189,6 +189,9 @@ static const RadOperandSpec oLogitBias[] = { INOUT("logits"), OPD("entries"), OP
 static const RadOperandSpec oTopk[]      = { OPD("logits"), OPD("params"), OUT("cand_idx"), OUT("cand_val"), OUT_O("pairs") };
 static const RadOperandSpec oNarrow[]    = { INOUT("cand_idx"), INOUT("cand_val"), OPD("params") };
 static const RadOperandSpec oPick[]      = { OPD("cand_idx"), OPD("cand_val"), OPD("params"), OUT("token") };
+static const RadOperandSpec oReject[]    = { OPD("cand_idx"), OPD("cand_val"), OPD("params"),
+                                             OPD("draft_tok"), OPD("draft_q"),
+                                             OPD_O("draft_probs"), OUT("token") };
 static const RadOperandSpec oArgmax[]    = { OPD("logits"), OPD("params"), OUT("token") };
 static const RadOperandSpec oLogprobs[]  = { OPD("logits"), OPD_O("params"), OUT("stats") };
 
@@ -523,6 +526,7 @@ static const RadOpSchema kBwSchemas[] = {
     { "sample_typical",         ARR(pMCand),           ARR(oNarrow),          "Locally typical candidate narrowing on Blackwell sm_120." },
     { "sample_xtc",             ARR(pMCand),           ARR(oNarrow),          "XTC candidate narrowing on Blackwell sm_120." },
     { "sample_pick",            ARR(pMCand),           ARR(oPick),            "Seeded inverse-CDF sampling on Blackwell sm_120." },
+    { "sample_reject",          ARR(pMCand),           ARR(oReject),          "Exact stochastic rejection sampling with residual resampling on Blackwell sm_120." },
     { "sample_argmax",          ARR(pMVocab),          ARR(oArgmax),          "Greedy argmax sampling on Blackwell sm_120." },
     { "sample_logprobs",        ARR(pLogprobs),        ARR(oLogprobs),        "Raw distribution logprobs summary on Blackwell sm_120." },
     { "hc_project",             ARR(pHcProject),       ARR(oHcProject),       "Control-vector projection & CAST conditional probe on Blackwell sm_120." },
@@ -993,6 +997,7 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_sample_typical",         "sample_typical",         "sample", "sm_120 locally typical narrowing",   BW_PRIO_ONLY,       cNone,           bw_rad_sample_typical,        bw_shape_sample_narrow,         0),
     BW_ROW("bw_sample_xtc",             "sample_xtc",             "sample", "sm_120 XTC narrowing",               BW_PRIO_ONLY,       cNone,           bw_rad_sample_xtc,            bw_shape_sample_narrow,         0),
     BW_ROW("bw_sample_pick",            "sample_pick",            "sample", "sm_120 seeded inverse-CDF",          BW_PRIO_ONLY,       cNone,           bw_rad_sample_pick,           bw_shape_sample_pick,           0),
+    BW_ROW("bw_sample_reject",          "sample_reject",          "sample", "sm_120 exact rejection sampling",    BW_PRIO_ONLY,       cNone,           bw_rad_sample_reject,         bw_shape_sample_reject,         0),
     BW_ROW("bw_sample_argmax",          "sample_argmax",          "sample", "sm_120 greedy argmax",               BW_PRIO_ONLY,       cNone,           bw_rad_sample_argmax,         bw_shape_sample_argmax,         0),
     BW_ROW("bw_sample_logprobs",        "sample_logprobs",        "sample", "sm_120 logprobs summary",            BW_PRIO_ONLY,       cNone,           bw_rad_sample_logprobs,       bw_shape_sample_logprobs,       0),
 

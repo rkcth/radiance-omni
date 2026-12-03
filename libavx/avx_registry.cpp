@@ -1182,6 +1182,9 @@ static const RadOperandSpec oLogprobs[]  = { OPD("logits"), OPD_O("params"), OUT
 static const RadOperandSpec oNarrow[]    = { INOUT("cand_idx"), INOUT("cand_val"), OPD("params") };
 static const RadOperandSpec oPick[]      = { OPD("cand_idx"), OPD("cand_val"), OPD("params"),
                                              OUT("token") };
+static const RadOperandSpec oReject[]    = { OPD("cand_idx"), OPD("cand_val"), OPD("params"),
+                                             OPD("draft_tok"), OPD("draft_q"),
+                                             OPD_O("draft_probs"), OUT("token") };
 static const RadOperandSpec oMerge[]     = { OPD("gathered"), OPD("params"),
                                              OUT("cand_idx"), OUT("cand_val") };
 
@@ -1956,6 +1959,8 @@ static const RadOpSchema kSchemas[] = {
   "seeded inverse-CDF draw. The uniform is splitmix64 over (seed * 0x9E3779B97F4A7C15 + pos), "
   "top 24 bits as a float in [0,1), so a host reference, a device kernel and a rerun draw the "
   "same stream." },
+{ "sample_reject", ARR(pMCand), ARR(oReject),
+  "exact stochastic rejection sampling with min(1, p/q) acceptance and (p - q)_+ residual." },
 { "sample_merge_topk", ARR(pMCand), ARR(oMerge), "the vocab-parallel candidate merge." },
 { "sample_argmax", ARR(pMVocab), ARR(oArgmax), "greedy, ties to the lower token id." },
 { "sample_logprobs", ARR(pLogprobs), ARR(oLogprobs),
@@ -2904,6 +2909,8 @@ SIMPLE("avx_sample_logit_bias", "sample_logit_bias", "sample",
        "sparse finite-only additive logit bias", DT_FLOAT, L(sample_logit_bias)),
 SIMPLE("avx_sample_pick", "sample_pick", "sample", "seeded inverse-CDF draw", DT_FLOAT,
        L(sample_pick)),
+SIMPLE("avx_sample_reject", "sample_reject", "sample",
+       "exact stochastic rejection sampling with residual resampling", DT_FLOAT, L(sample_reject)),
 SIMPLE("avx_sample_argmax", "sample_argmax", "sample", "greedy pick", DT_FLOAT, L(sample_argmax)),
 SIMPLE("avx_sample_logprobs", "sample_logprobs", "sample", "the raw distribution's summary",
        DT_FLOAT, L(sample_logprobs)),

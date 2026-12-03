@@ -1041,6 +1041,7 @@ int halo_rad_sample_minp      (const RadArgs*, RadStream);
 int halo_rad_sample_typical   (const RadArgs*, RadStream);
 int halo_rad_sample_xtc       (const RadArgs*, RadStream);
 int halo_rad_sample_pick      (const RadArgs*, RadStream);
+int halo_rad_sample_reject    (const RadArgs*, RadStream);
 int halo_rad_sample_merge_topk(const RadArgs*, RadStream);
 
 /* -- operand descriptions (halo_shapes.cpp, pure host) --
@@ -1101,6 +1102,7 @@ int halo_shape_sample_argmax    (const RadParam*, int, int operand, RadOpdDesc*)
 int halo_shape_sample_logprobs  (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_sample_narrow    (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_sample_pick      (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_sample_reject    (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_sample_chain     (const RadParam*, int, int operand, RadOpdDesc*);
 
 int halo_shape_attn_paged        (const RadParam*, int, int operand, RadOpdDesc*);

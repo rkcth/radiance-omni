@@ -609,6 +609,13 @@ static const RadOperandSpec oPick[]      = { { "cand_idx", RAD_OPD_IN, 0 },
                                              { "cand_val", RAD_OPD_IN, 0 },
                                              { "params", RAD_OPD_IN, 0 },
                                              { "token", RAD_OPD_OUT, 0 } };
+static const RadOperandSpec oReject[]    = { { "cand_idx", RAD_OPD_IN, 0 },
+                                             { "cand_val", RAD_OPD_IN, 0 },
+                                             { "params", RAD_OPD_IN, 0 },
+                                             { "draft_tok", RAD_OPD_IN, 0 },
+                                             { "draft_q", RAD_OPD_IN, 0 },
+                                             { "draft_probs", RAD_OPD_IN, 1 },
+                                             { "token", RAD_OPD_OUT, 0 } };
 
 
 /* The fused norm-quantiser from the model unit, libref's slot for slot. `residual` is INOUT because
@@ -984,6 +991,9 @@ static const RadOpSchema kSchemas[] = {
            "in the order the candidates arrive. A kernel that draws from the same distribution "
            "differs from the reference on every token, and kbench reads that as a failure, because "
            "for a sampler it is one."),
+    SCHEMA("sample_reject", pMCand, oReject,
+           "Exact stochastic rejection sampling over the candidate set: accepts draft_tok with "
+           "probability min(1, p/q) and resamples from normalize(max(0, p - q)) on rejection."),
     SCHEMA("sample_penalties", pPenal, oPenalties,
            "Presence, frequency and repetition penalties in place, over the row's history, with the "
            "DRY and penalty terms libref spells out."),
@@ -3080,6 +3090,15 @@ static const RadKernelInfo kKernels[] = {
   ROW(cSampleCand), NOTUNE,
   nullptr, nullptr, r3d_rad_sample_pick, nullptr, nullptr, nullptr,
   r3d_shape_sample_pick },
+
+{ "sample_reject_f32", "sample_reject", "sample",
+  "exact stochastic rejection sampling with residual resampling",
+  "parallel exp staging with ordered FP64 accumulation; falls back to target draw when draft_q <= 0",
+  "i32 cand_idx, f32 cand_val, params, i32 draft_tok, f32 draft_q, optional f32 draft_probs, i32 token",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cSampleCand), NOTUNE,
+  nullptr, nullptr, r3d_rad_sample_reject, nullptr, nullptr, nullptr,
+  r3d_shape_sample_reject },
 
 { "sample_topp_f32", "sample_topp", "sample",
   "nucleus: the shortest prefix whose cumulative probability reaches top_p",
