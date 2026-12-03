@@ -178,6 +178,73 @@ BW_HD uint8_t f32_to_ue4m3(float f) {
     return static_cast<uint8_t>(f32_to_fp8e4m3(f) & 0x7fu);
 }
 
+/* ================================================================== Activations & block quant */
+
+BW_HD float sigmoid_f32(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+BW_HD float silu_f32(float x) {
+    return x * sigmoid_f32(x);
+}
+
+BW_HD float gelu_tanh_f32(float x) {
+    constexpr float k0 = 0.7978845608028654f;
+    constexpr float k1 = 0.044715f;
+    return 0.5f * x * (1.0f + tanhf(k0 * (x + k1 * x * x * x)));
+}
+
+BW_HD uint8_t ue8m0_ceil_u8(float x) {
+    if (!(x > 0.0f)) return 127u;
+    const uint32_t u = f32_to_u32(x);
+    uint32_t e = (u >> 23) & 0xffu;
+    if (e == 0xffu) return 254u;
+    if (e == 0u) return 1u;
+    if (u & 0x7fffffu) {
+        if (e < 254u) ++e;
+    }
+    return static_cast<uint8_t>(e);
+}
+
+/* Fused 1x32 OCP MXFP4 (E2M1 + UE8M0) block quantization over 32 floats -> 16 packed bytes. */
+BW_HD void quant_mxfp4_group32(const float in[32], uint8_t out_packed[16], uint8_t* out_ue8m0) {
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        const float av = fabsf(in[i]);
+        if (av > amax) amax = av;
+    }
+    const uint8_t sc_u8 = (amax > 0.0f) ? ue8m0_ceil_u8(amax * (1.0f / 6.0f)) : 127u;
+    const float sc = e8m0_to_f32(sc_u8);
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    *out_ue8m0 = sc_u8;
+    for (int i = 0; i < 16; ++i) {
+        const uint8_t lo = f32_to_mxfp4(in[2 * i + 0] * inv);
+        const uint8_t hi = f32_to_mxfp4(in[2 * i + 1] * inv);
+        out_packed[i] = static_cast<uint8_t>((lo & 0x0fu) | ((hi & 0x0fu) << 4));
+    }
+}
+
+/* Fused 1x16 NVFP4 (E2M1 + UE4M3) block quantization over 16 floats -> 8 packed bytes.
+ * `global_inv_scale` = 1 / tensor_amax_scale (maps local scale amax/6 into UE4M3 range [0, 448]). */
+BW_HD void quant_nvfp4_group16(const float in[16], float global_inv_scale,
+                               uint8_t out_packed[8], uint8_t* out_ue4m3) {
+    float amax = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        const float av = fabsf(in[i]);
+        if (av > amax) amax = av;
+    }
+    const float sc_raw = (amax > 0.0f) ? (amax * (1.0f / 6.0f) * global_inv_scale) : 0.0f;
+    const uint8_t sc_u8 = (amax > 0.0f) ? f32_to_ue4m3(sc_raw) : 0x38u;  /* 1.0 in UE4M3 */
+    const float sc_eff = (global_inv_scale > 0.0f) ? (ue4m3_to_f32(sc_u8) / global_inv_scale) : 0.0f;
+    const float inv = (sc_eff > 0.0f) ? (1.0f / sc_eff) : 0.0f;
+    *out_ue4m3 = sc_u8;
+    for (int i = 0; i < 8; ++i) {
+        const uint8_t lo = f32_to_mxfp4(in[2 * i + 0] * inv);
+        const uint8_t hi = f32_to_mxfp4(in[2 * i + 1] * inv);
+        out_packed[i] = static_cast<uint8_t>((lo & 0x0fu) | ((hi & 0x0fu) << 4));
+    }
+}
+
 /* ================================================================== Step & MMA layout helpers */
 
 /* INT8 activation step permutation (swaps dwords 1 and 2 within each 16-byte chunk). */

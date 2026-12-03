@@ -392,6 +392,14 @@ static const RadOperandSpec oGemmBias[] = { OPD("a"), WGT("b"), WGT("bias"), OPD
 static const RadParamSpec   pGemmNtF32[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype"), P_STRO("w_dtype") };
 static const RadParamSpec   pQuantFp8[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype"), P_INTO("ue8m0") };
 static const RadOperandSpec oQuantFp8[] = { OPD("x"), OUT("q"), OUT("scale") };
+static const RadParamSpec   pRmsQuantI8[] = { P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("dtype"), P_F64O("wadd") };
+static const RadOperandSpec oRmsQuantI8[] = { OPD("x"), INOUT_O("residual"), WGT("w"),
+                                              OUT("q"), OUT("scale"), OUT_O("out_bf16"),
+                                              WGT_O("w_post"), WGT_O("scalar") };
+static const RadParamSpec   pGemmNtQGated[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("group"),
+                                                P_STR("dtype"), P_STR("act"), P_F64O("limit") };
+static const RadOperandSpec oGemmNtQGated[] = { OPD("a"), OPD("a_scale"), WGT("b"), WGT("b_scale"),
+                                                OUT("q"), OUT("scale"), OUT_O("out_bf16") };
 static const RadParamSpec   pEmbedQ[] = { P_INT("M"), P_INT("n_embd"), P_INT("n_vocab"), P_STR("dtype"), P_INTO("vocab_offset"), P_F64O("wscale") };
 static const RadOperandSpec oEmbedQ[] = { OPD("tokens"), WGT("wte"), WGT_O("scale"), OUT("x"), OPD_O("ahead") };
 static const RadParamSpec   pPleGate[] = { P_INT("M"), P_INT("n"), P_INT("hc"), P_F64("eps"), P_STR("dtype"), P_F64O("wadd"), P_F64O("gate_eps") };
@@ -584,6 +592,12 @@ static const RadOpSchema kBwSchemas[] = {
     { "quant_act_fp8",                  ARR(pQuantFp8),           ARR(oQuantFp8),           "Group-scaled FP8 E4M3 activation quantizer on Blackwell sm_120." },
     { "rmsnorm_quant_fp8",              ARR(pRmsQuantFp8),        ARR(oRmsQuantFp8),        "Fused residual-add + RMSNorm + FP8/I8 quantizer on Blackwell sm_120." },
     { "gated_quant_fp8",                ARR(pGatedQuantFp8),      ARR(oGatedQuantFp8),      "Fused gated activation + FP8/I8 quantizer on Blackwell sm_120." },
+    { "gate_quant_fp8",                 ARR(pGatedQuantFp8),      ARR(oGateQuantFp8),       "Fused separate gate*x + FP8/I8 quantizer on Blackwell sm_120." },
+    { "rmsnorm_quant_i8",               ARR(pRmsQuantI8),         ARR(oRmsQuantI8),         "Fused sandwich post-norm + residual + RMSNorm + per-row INT8 quantizer on Blackwell sm_120." },
+    { "rmsnorm_quant_i8g",              ARR(pRmsQuantI8),         ARR(oRmsQuantI8),         "Fused sandwich post-norm + residual + RMSNorm + per-128 INT8 quantizer on Blackwell sm_120." },
+    { "gelu_mul_quant_i8",              ARR(pMnD),                ARR(oGatedQuantFp8),      "Fused GeGLU + per-row INT8 quantizer on Blackwell sm_120." },
+    { "gelu_mul_quant_i8g",             ARR(pMnD),                ARR(oGatedQuantFp8),      "Fused GeGLU + per-128 INT8 quantizer on Blackwell sm_120." },
+    { "gemm_nt_q_gated",                ARR(pGemmNtQGated),       ARR(oGemmNtQGated),       "Fused FP8/MXFP4 gate_up GEMM + gated activation + FP8/I8 quantizer on Blackwell sm_120." },
     { "embed_lookup_q",                 ARR(pEmbedQ),             ARR(oEmbedQ),             "Scaled quantized embedding lookup on Blackwell sm_120." },
     { "ple_gate",                       ARR(pPleGate),            ARR(oPleGate),            "PLE grouped-norm signed-sqrt gated projection on Blackwell sm_120." },
     { "ple_conv",                       ARR(pPleConv),            ARR(oPleConv),            "PLE dilated causal depthwise 1D convolution on Blackwell sm_120." },
@@ -861,6 +875,19 @@ static const RadConstraint cGemmMxFp4A8[] = {
     { "dtype", RAD_C_IN,  0,  "mxfp4a8" },
     { "K",     RAD_C_DIV, 32, nullptr },
 };
+static const RadConstraint cGemmNtQGated[] = {
+    { "dtype", RAD_C_IN,  0, "fp8a8,mxfp4a8" },
+    { "act",   RAD_C_IN,  0, "silu,sigmoid" },
+    { "N",     RAD_C_DIV, 2, nullptr },
+};
+static const RadConstraint cQuantI8Div16[] = {
+    { "dtype", RAD_C_IN,  0,  "bf16,f16,f32" },
+    { "n",     RAD_C_DIV, 16, nullptr },
+};
+static const RadConstraint cQuantI8Div128[] = {
+    { "dtype", RAD_C_IN,  0,   "bf16,f16,f32" },
+    { "n",     RAD_C_DIV, 128, nullptr },
+};
 static const RadConstraint cGemmNtF32[] = {
     { "dtype", RAD_C_IN, 0, "bf16" },
 };
@@ -1073,9 +1100,15 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW_EX("bw_gemm_nt_f32",                 "gemm_nt_f32",                    "gemm", "sm_120 BF16x(BF16/F32)->F32 GEMM",      BW_PRIO_GEMM_DENSE, cGemmNtF32,    bw_rad_gemm_init, bw_rad_gemm_nt_f32,  bw_rad_gemm_scratch, bw_shape_gemm_nt_f32,  0),
 
     /* Wave B2A: FP8 Activation Quantizers & Scaled Embedding */
-    BW_ROW("bw_quant_act_fp8",                  "quant_act_fp8",                  "quant","sm_120 group-scaled FP8 quantizer",     BW_PRIO_ONLY,       cFloatDt,      bw_rad_quant_act_fp8,             bw_shape_quant_act_fp8,        0),
-    BW_ROW("bw_rmsnorm_quant_fp8",              "rmsnorm_quant_fp8",              "quant","sm_120 fused RMSNorm + FP8 quant",      BW_PRIO_ONLY,       cFloatDt,      bw_rad_rmsnorm_quant_fp8,         bw_shape_rmsnorm_quant_fp8,    0),
-    BW_ROW("bw_gated_quant_fp8",                "gated_quant_fp8",                "quant","sm_120 fused gated + FP8 quant",        BW_PRIO_ONLY,       cFloatDt,      bw_rad_gated_quant_fp8,           bw_shape_gated_quant_fp8,      0),
+    BW_ROW("bw_quant_act_fp8",                  "quant_act_fp8",                  "quant","sm_120 group-scaled FP8 quantizer",     BW_PRIO_ONLY,       cFloatDt,       bw_rad_quant_act_fp8,             bw_shape_quant_act_fp8,        0),
+    BW_ROW("bw_rmsnorm_quant_fp8",              "rmsnorm_quant_fp8",              "quant","sm_120 fused RMSNorm + FP8 quant",      BW_PRIO_ONLY,       cFloatDt,       bw_rad_rmsnorm_quant_fp8,         bw_shape_rmsnorm_quant_fp8,    0),
+    BW_ROW("bw_gated_quant_fp8",                "gated_quant_fp8",                "quant","sm_120 fused gated + FP8 quant",        BW_PRIO_ONLY,       cFloatDt,       bw_rad_gated_quant_fp8,           bw_shape_gated_quant_fp8,      0),
+    BW_ROW("bw_gate_quant_fp8",                 "gate_quant_fp8",                 "quant","sm_120 fused gate*x + FP8 quant",       BW_PRIO_ONLY,       cFloatDt,       bw_rad_gate_quant_fp8,            bw_shape_gate_quant_fp8,       0),
+    BW_ROW("bw_rmsnorm_quant_i8",               "rmsnorm_quant_i8",               "quant","sm_120 fused RMSNorm + per-row INT8",   BW_PRIO_ONLY,       cQuantI8Div16,  bw_rad_rmsnorm_quant_i8,          bw_shape_rmsnorm_quant_i8,     0),
+    BW_ROW("bw_rmsnorm_quant_i8g",              "rmsnorm_quant_i8g",              "quant","sm_120 fused RMSNorm + per-128 INT8",   BW_PRIO_ONLY,       cQuantI8Div128, bw_rad_rmsnorm_quant_i8g,         bw_shape_rmsnorm_quant_i8g,    0),
+    BW_ROW("bw_gelu_mul_quant_i8",              "gelu_mul_quant_i8",              "quant","sm_120 fused GeGLU + per-row INT8",     BW_PRIO_ONLY,       cQuantI8Div16,  bw_rad_gelu_mul_quant_i8,         bw_shape_gelu_mul_quant_i8,    0),
+    BW_ROW("bw_gelu_mul_quant_i8g",             "gelu_mul_quant_i8g",             "quant","sm_120 fused GeGLU + per-128 INT8",     BW_PRIO_ONLY,       cQuantI8Div128, bw_rad_gelu_mul_quant_i8g,        bw_shape_gelu_mul_quant_i8g,   0),
+    BW_ROW("bw_gemm_nt_q_gated",                "gemm_nt_q_gated",                "gemm", "sm_120 fused gate_up GEMM + quant",     BW_PRIO_GEMM_QUANT, cGemmNtQGated,  bw_rad_gemm_nt_q_gated,           bw_shape_gemm_nt_q_gated,      0),
     BW_ROW("bw_embed_lookup_q",                 "embed_lookup_q",                 "elem", "sm_120 scaled E4M3/BF16 embed gather",  BW_PRIO_ONLY,       cFloatDt,      bw_rad_embed_lookup_q,            bw_shape_embed_lookup_q,       0),
 
     /* Wave B2A: PLE, Vision, & Elementwise */
