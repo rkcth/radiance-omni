@@ -38,6 +38,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
     lim_.max_n = opt_.max_n;
     lim_.max_stops = opt_.max_stops;
     lim_.max_stop_bytes = opt_.max_stop_bytes;
+    lim_.strict_api = opt_.strict_api;
     lim_.control_vector_names = (bool)deps_.control_vector.acquire;
     lim_.allow_image = opt_.allow_image;
     lim_.allow_video = opt_.allow_video;
@@ -876,9 +877,22 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
         const bool finished = g.sink->done();
 
         size_t n;
-        while ((n = g.sink->read(buf, 128, r.want_logprobs ? alts.data() : nullptr)) > 0) {
+        bool stopped_by_token_id = false;
+        while (!stopped_by_token_id &&
+               (n = g.sink->read(buf, 128, r.want_logprobs ? alts.data() : nullptr)) > 0) {
             progress = true;
             for (size_t i = 0; i < n; ++i) {
+                if (!r.sp.stop_token_ids.empty() && g.n_tokens_seen >= (int64_t)r.sp.min_tokens &&
+                    std::find(r.sp.stop_token_ids.begin(), r.sp.stop_token_ids.end(),
+                              buf[i].token) != r.sp.stop_token_ids.end()) {
+                    g.finish = Finish::Stop;
+                    g.closed = true;
+                    stopped_by_token_id = true;
+                    g.sink->request_cancel();
+                    deps_.sched->cancel(g.id);
+                    break;
+                }
+                ++g.n_tokens_seen;
                 g.think.push(r.sp.reasoning, buf[i].token);
                 if (r.shape == ApiShape::LlamaNative || r.return_tokens)
                     g.tokens.push_back(buf[i].token);
@@ -901,6 +915,7 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
                 g.logprobs.push_back(std::move(e));
             }
         }
+        if (stopped_by_token_id) continue;
 
         /* The decoder may have swallowed the stop string itself; the scan below cannot find it
          * in text it was already removed from. */
@@ -1203,12 +1218,18 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r,
     release(r.n_choices());
 
     const TimingsOut timings = timings_of(gens, r.t_received_ns);
+    auto with_ignored = [&](HttpResponse resp) {
+        if (!r.ignored_fields.empty())
+            resp.set_header("X-Radiance-Ignored-Fields",
+                            format_ignored_fields_header(r.ignored_fields));
+        return resp;
+    };
     if (r.shape == ApiShape::LlamaNative) {
         /* llama-server answers one result, and an array of them for several prompts. */
         json res = json::array();
         for (const auto& g : gens) res.push_back(native_result(r, g, g.text));
         metrics_.observe_http(200);
-        return HttpResponse::json_body(200, json_dump(res.size() == 1 ? res[0] : res));
+        return with_ignored(HttpResponse::json_body(200, json_dump(res.size() == 1 ? res[0] : res)));
     }
     std::string body = r.shape == ApiShape::Anthropic
                            ? anthropic_message_body(r, choices.front(), usage)
@@ -1218,7 +1239,7 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r,
                            ? chat_completion_body(r, choices, usage, timings)
                            : text_completion_body(r, choices, usage, timings);
     metrics_.observe_http(200);
-    return HttpResponse::json_body(200, std::move(body));
+    return with_ignored(HttpResponse::json_body(200, std::move(body)));
 }
 
 /* ------------------------------------------------------------------ llama-server's native shape */
@@ -1398,6 +1419,8 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r,
     res.content_type = "text/event-stream; charset=utf-8";
     res.set_header("Cache-Control", "no-cache");
     res.set_header("Connection", "keep-alive");
+    if (!r.ignored_fields.empty())
+        res.set_header("X-Radiance-Ignored-Fields", format_ignored_fields_header(r.ignored_fields));
     /* nginx buffers proxied responses by default; this header is its documented opt-out. */
     res.set_header("X-Accel-Buffering", "no");
 
@@ -2643,6 +2666,8 @@ HttpResponse Server::ttc_blocking_completion(const HttpRequest& req, OaiRequest&
     res.set_header("X-TTC-Cancelled", std::to_string(cancelled_branches));
     res.set_header("X-TTC-Winner", std::to_string(winner_idx));
     res.set_header("X-TTC-Judge-Calls", std::to_string(judge_calls));
+    if (!r.ignored_fields.empty())
+        res.set_header("X-Radiance-Ignored-Fields", format_ignored_fields_header(r.ignored_fields));
     return res;
 }
 
@@ -2680,6 +2705,8 @@ HttpResponse Server::ttc_streaming_completion(const HttpRequest& req, OaiRequest
     res.content_type = "text/event-stream; charset=utf-8";
     res.set_header("Cache-Control", "no-cache");
     res.set_header("Connection", "keep-alive");
+    if (!r.ignored_fields.empty())
+        res.set_header("X-Radiance-Ignored-Fields", format_ignored_fields_header(r.ignored_fields));
     res.set_header("X-Accel-Buffering", "no");
     res.set_header("X-TTC-Effective-N", std::to_string(tr.effective_n));
     res.set_header("X-TTC-Strategy", std::string(ttc_mode_prefix(tr.mode)) + "_streaming");
@@ -3659,8 +3686,11 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, bool rerank) {
     retire(gens);
     release(n_in);
     metrics_.observe_http(200);
-    return HttpResponse::json_body(200,
-                                   rerank ? rerank_body(r, vecs, u) : embeddings_body(r, vecs, u));
+    HttpResponse resp = HttpResponse::json_body(
+        200, rerank ? rerank_body(r, vecs, u) : embeddings_body(r, vecs, u));
+    if (!r.ignored_fields.empty())
+        resp.set_header("X-Radiance-Ignored-Fields", format_ignored_fields_header(r.ignored_fields));
+    return resp;
 }
 
 /* /v1/systemone (systemone.h): one engine request per question, each reading its answer

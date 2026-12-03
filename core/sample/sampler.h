@@ -158,8 +158,8 @@ public:
     int declare(RadBuilder* b, const SamplerConfig& cfg);
 
     /* The vocabulary the grammar backends walk. Set after the tokeniser loads, before the first
-     * request. */
-    void attach_vocab(const VocabView* v) { vocab_ = v; }
+     * request. Caches the vocabulary's end-of-generation ids once for `min_tokens` suppression. */
+    void attach_vocab(const VocabView* v);
 
     /* ---------------------------------------------------------- admission */
 
@@ -292,9 +292,14 @@ private:
     /* Take `ids` out of the row: from the grammar's mask where it has one, from a full row where
      * not. */
     void suppress(DeviceSampleParams& p, int64_t row, const std::vector<int32_t>& ids);
+    /* Suppress `ids` unless doing so would leave zero admissible tokens in the row (e.g. when a
+     * completed grammar admits only EOG while `min_tokens` is still active). */
+    void suppress_unless_empty(DeviceSampleParams& p, int64_t row, const std::vector<int32_t>& ids);
 
     SamplerConfig    cfg_{};
     const VocabView* vocab_ = nullptr;
+    std::vector<int32_t> eog_ids_;
+    std::vector<int32_t> min_tok_scratch_;
     bool             declared_ = false;
 
     /* Declared op handles; RAD_NULL_HANDLE means unresolved, which admission refuses by name. */

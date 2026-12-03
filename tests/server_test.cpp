@@ -5694,6 +5694,7 @@ TEST(every_request_key_is_served_refused_or_ignored_as_its_list_says) {
         { "n", { 2, none } }, { "seed", { 1, none } }, { "stop", { json::parse(R"(["zz"])"), none } },
         { "max_tokens", { 4, none } }, { "max_output_tokens", { 4, none } },
         { "max_new_tokens", { 4, none } }, { "n_predict", { 4, none } },
+        { "min_tokens", { 2, none } }, { "stop_token_ids", { json::parse(R"([10,11])"), none } },
         { "temperature", { 0.5, none } },
         { "top_p", { 0.9, none } }, { "top_k", { 5, none } }, { "min_p", { 0.1, none } },
         { "typical_p", { 0.9, none } }, { "typ_p", { 0.9, none } },
@@ -5706,6 +5707,11 @@ TEST(every_request_key_is_served_refused_or_ignored_as_its_list_says) {
         { "dry_sequence_breakers", { json::parse(R"(["\n"])"), none } },
         { "samplers", { json::parse(R"(["top_k","temperature"])"), none } },
         { "grammar", { "root ::= \"a\"", none } }, { "json_schema", { json::parse(R"({"type":"object"})"), none } },
+        { "structured_outputs", { json::parse(R"({"choice":["a","b"]})"), none } },
+        { "guided_json", { json::parse(R"({"type":"object"})"), none } },
+        { "guided_regex", { "[a-z]+", none } },
+        { "guided_choice", { json::parse(R"(["a","b"])"), none } },
+        { "guided_grammar", { "root ::= \"a\"", none } },
         { "priority", { 1, none } }, { "ignore_eos", { false, none } },
         { "timings_per_token", { true, json::parse(R"({"stream":true})") } },
         { "return_progress", { true, json::parse(R"({"stream":true})") } },
@@ -8696,6 +8702,267 @@ TEST(ttc_end_to_end_tiebreak_agree_patch_and_refine) {
                  std::string("Clean finding 1: SQL injection in query()."));
         CHECK_EQ(f.srv->in_flight(), 0);
     }
+}
+
+TEST(oai_lenient_default_emits_ignored_fields_header_and_strict_api_rejects) {
+    auto hdr = [](const HttpResponse& r, const std::string& name) -> std::string {
+        for (const auto& h : r.headers)
+            if (h.first == name) return h.second;
+        return std::string();
+    };
+
+    /* Default (lenient) mode: unknown fields are accepted with HTTP 200 and listed sanitized in
+     * X-Radiance-Ignored-Fields on both non-streaming and streaming responses. */
+    {
+        Fixture f;
+        f.sched.reply = "hello";
+
+        /* Known fields only -> no X-Radiance-Ignored-Fields header emitted. */
+        const HttpResponse clean = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"hi"}],
+            "max_tokens":16
+        })");
+        CHECK_EQ(clean.status, 200);
+        CHECK_EQ(hdr(clean, "X-Radiance-Ignored-Fields"), std::string(""));
+
+        /* Unknown fields -> HTTP 200 + sanitized comma-separated header (CRLF/control chars scrubbed). */
+        const HttpResponse r = f.post("/v1/chat/completions",
+            "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+            "\"custom_client_flag\":true,\"bad\\r\\nkey,1\":42}");
+        CHECK_EQ(r.status, 200);
+        const std::string ig = hdr(r, "X-Radiance-Ignored-Fields");
+        CHECK(ig.find("custom_client_flag") != std::string::npos);
+        CHECK(ig.find("bad__key_1") != std::string::npos);
+        CHECK(ig.find('\r') == std::string::npos);
+        CHECK(ig.find('\n') == std::string::npos);
+
+        /* Streaming response also emits X-Radiance-Ignored-Fields. */
+        const HttpResponse rs = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "stream":true,
+            "messages":[{"role":"user","content":"hi"}],
+            "client_trace_id":"abc"
+        })");
+        CHECK_EQ(rs.status, 200);
+        CHECK(rs.streaming());
+        CHECK_EQ(hdr(rs, "X-Radiance-Ignored-Fields"), std::string("client_trace_id"));
+        std::string chunk;
+        while (rs.next(chunk)) {}
+        if (rs.on_close) rs.on_close(true);
+
+        /* /v1/completions also emits X-Radiance-Ignored-Fields in lenient mode. */
+        const HttpResponse rc = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"hi",
+            "extra_vendor_knob":123
+        })");
+        CHECK_EQ(rc.status, 200);
+        CHECK_EQ(hdr(rc, "X-Radiance-Ignored-Fields"), std::string("extra_vendor_knob"));
+    }
+
+    /* Opt-in --strict-api: unrecognized fields return HTTP 400 naming the field(s). */
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) { o.strict_api = true; } });
+        f.sched.reply = "hello";
+
+        const HttpResponse ok = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"hi"}],
+            "max_tokens":16
+        })");
+        CHECK_EQ(ok.status, 200);
+
+        const HttpResponse bad_chat = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"hi"}],
+            "mystery_param":true
+        })");
+        CHECK_EQ(bad_chat.status, 400);
+        CHECK(bad_chat.body.find("mystery_param") != std::string::npos);
+        CHECK(bad_chat.body.find("--strict-api") != std::string::npos);
+
+        const HttpResponse bad_cmpl = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"hi",
+            "unknown_completion_opt":7
+        })");
+        CHECK_EQ(bad_cmpl.status, 400);
+        CHECK(bad_cmpl.body.find("unknown_completion_opt") != std::string::npos);
+    }
+}
+
+TEST(oai_min_tokens_and_stop_token_ids) {
+    Fixture f;
+    /* FakeTokenizer maps each ASCII byte directly to its byte value as token id. */
+    f.sched.reply = "abcXYZ";
+
+    /* 1. min_tokens and stop_token_ids are parsed and forwarded on Request::sp. */
+    {
+        const HttpResponse r = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"hi",
+            "max_tokens":16,
+            "min_tokens":2,
+            "stop_token_ids":[88, 89]
+        })");
+        CHECK_EQ(r.status, 200);
+        REQUIRE(!f.sched.seen.empty());
+        const Request& rq = f.sched.seen.back();
+        CHECK_EQ(rq.sp.min_tokens, 2);
+        CHECK_EQ(rq.sp.stop_token_ids.size(), 2u);
+        CHECK_EQ(rq.sp.stop_token_ids[0], 88);
+        CHECK_EQ(rq.sp.stop_token_ids[1], 89);
+
+        /* Token 88 is 'X' (at output index 3 >= min_tokens=2), so output stops at "abc"! */
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["choices"][0]["text"].get<std::string>(), std::string("abc"));
+        CHECK_EQ(j["choices"][0]["finish_reason"].get<std::string>(), std::string("stop"));
+    }
+
+    /* 2. stop_token_ids does NOT fire while output index < min_tokens. */
+    {
+        f.sched.reply = "XabcXdef";
+        const HttpResponse r = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"hi",
+            "max_tokens":16,
+            "min_tokens":2,
+            "stop_token_ids":[88]
+        })");
+        CHECK_EQ(r.status, 200);
+        const json j = json::parse(r.body);
+        /* First 'X' (idx 0 < 2) ignored; second 'X' (idx 4 >= 2) stops -> "Xabc". */
+        CHECK_EQ(j["choices"][0]["text"].get<std::string>(), std::string("Xabc"));
+    }
+
+    /* 3. Validation refusals: negative min_tokens, min_tokens > max_tokens, bad stop_token_ids. */
+    CHECK_EQ(f.post("/v1/completions", R"({"prompt":"hi","min_tokens":-1})").status, 400);
+    CHECK_EQ(f.post("/v1/completions", R"({"prompt":"hi","max_tokens":4,"min_tokens":5})").status, 400);
+    CHECK_EQ(f.post("/v1/completions", R"({"prompt":"hi","stop_token_ids":"bad"})").status, 400);
+    CHECK_EQ(f.post("/v1/completions", R"({"prompt":"hi","stop_token_ids":[-1]})").status, 400);
+    CHECK_EQ(f.post("/v1/completions", R"({"prompt":"hi","stop_token_ids":["a"]})").status, 400);
+}
+
+TEST(oai_structured_outputs_and_guided_fields) {
+    Fixture f;
+    f.sched.reply = "yes";
+
+    /* guided_choice -> GBNF alternation */
+    {
+        const HttpResponse r = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"pick:",
+            "guided_choice":["yes","no","maybe"]
+        })");
+        CHECK_EQ(r.status, 200);
+        REQUIRE(!f.sched.seen.empty());
+        const std::string& g = f.sched.seen.back().sp.grammar;
+        CHECK(g.find("\"yes\"") != std::string::npos);
+        CHECK(g.find("\"no\"") != std::string::npos);
+        CHECK(g.find("\"maybe\"") != std::string::npos);
+    }
+
+    /* guided_regex -> GBNF grammar */
+    {
+        const HttpResponse r = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"code:",
+            "guided_regex":"^[A-Z]{2}-[0-9]+$"
+        })");
+        CHECK_EQ(r.status, 200);
+        REQUIRE(!f.sched.seen.empty());
+        const std::string& g = f.sched.seen.back().sp.grammar;
+        CHECK(g.find("root ::=") != std::string::npos);
+        CHECK(g.find("[A-Z]{2}") != std::string::npos);
+        CHECK(g.find("[0-9]+") != std::string::npos);
+    }
+
+    /* guided_json (object AND JSON-encoded string) -> JSON Schema grammar */
+    {
+        const HttpResponse r1 = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"json:",
+            "guided_json":{"type":"object","properties":{"k":{"type":"string"}}}
+        })");
+        CHECK_EQ(r1.status, 200);
+        CHECK(!f.sched.seen.back().sp.grammar.empty());
+
+        const HttpResponse r2 = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"json:",
+            "guided_json":"{\"type\":\"object\"}"
+        })");
+        CHECK_EQ(r2.status, 200);
+        CHECK(!f.sched.seen.back().sp.grammar.empty());
+    }
+
+    /* guided_grammar -> direct GBNF */
+    {
+        const HttpResponse r = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"g:",
+            "guided_grammar":"root ::= \"ok\"\n"
+        })");
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(f.sched.seen.back().sp.grammar, std::string("root ::= \"ok\"\n"));
+    }
+
+    /* structured_outputs container: json, json_object, regex, choice, grammar */
+    {
+        CHECK_EQ(f.post("/v1/completions", R"({
+            "prompt":"a","structured_outputs":{"choice":["red","blue"]}
+        })").status, 200);
+        CHECK(f.sched.seen.back().sp.grammar.find("\"red\"") != std::string::npos);
+
+        CHECK_EQ(f.post("/v1/completions", R"({
+            "prompt":"a","structured_outputs":{"regex":"\\d{4}"}
+        })").status, 200);
+        CHECK(f.sched.seen.back().sp.grammar.find("[0-9]{4}") != std::string::npos);
+
+        CHECK_EQ(f.post("/v1/completions", R"({
+            "prompt":"a","structured_outputs":{"json_object":true}
+        })").status, 200);
+        CHECK(!f.sched.seen.back().sp.grammar.empty());
+
+        CHECK_EQ(f.post("/v1/completions", R"({
+            "prompt":"a","structured_outputs":{"json":{"type":"object"}}
+        })").status, 200);
+        CHECK(!f.sched.seen.back().sp.grammar.empty());
+
+        CHECK_EQ(f.post("/v1/completions", R"({
+            "prompt":"a","structured_outputs":{"grammar":"root ::= \"hi\"\n"}
+        })").status, 200);
+        CHECK_EQ(f.sched.seen.back().sp.grammar, std::string("root ::= \"hi\"\n"));
+    }
+
+    /* Also works on /v1/chat/completions! */
+    {
+        const HttpResponse r = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"yes or no?"}],
+            "guided_choice":["yes","no"]
+        })");
+        CHECK_EQ(r.status, 200);
+        CHECK(f.sched.seen.back().sp.grammar.find("\"yes\"") != std::string::npos);
+    }
+
+    /* Conflict & invalid input refusals */
+    CHECK_EQ(f.post("/v1/completions", R"({
+        "prompt":"a","guided_choice":["a"],"guided_regex":"a"
+    })").status, 400);
+    CHECK_EQ(f.post("/v1/completions", R"({
+        "prompt":"a","structured_outputs":{"choice":["a"],"regex":"a"}
+    })").status, 400);
+    CHECK_EQ(f.post("/v1/completions", R"({
+        "prompt":"a","guided_choice":[]
+    })").status, 400);
+    CHECK_EQ(f.post("/v1/completions", R"({
+        "prompt":"a","guided_regex":"(unclosed"
+    })").status, 400);
+    CHECK_EQ(f.post("/v1/completions", R"({
+        "prompt":"a","structured_outputs":{"unknown_constraint":"x"}
+    })").status, 400);
 }
 
 RAD_TEST_MAIN()

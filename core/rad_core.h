@@ -1025,6 +1025,10 @@ struct SamplingParams {
      * end-of-image and end-of-audio markers). Global ids, duplicates ignored; empty is off. The
      * sampler takes them out of the row as it does a grammar's mask. */
     std::vector<int32_t> suppress_tokens;
+    /* Minimum output tokens to generate before EOG and `stop_token_ids` may be sampled (0 = off). */
+    int32_t              min_tokens = 0;
+    /* Additional per-request stop token IDs that end generation alongside model EOG tokens. */
+    std::vector<int32_t> stop_token_ids;
 };
 
 /* One row-level forced-token override staged by Engine (e.g. Stage-2 multi-token `</think>`
@@ -1772,6 +1776,9 @@ struct Config {
     int64_t http_max_body_mib = 512;
     int     retry_after_s = 1;
     bool    cors = true;
+    /* --strict-api: refuse unrecognized request JSON keys with HTTP 400 instead of ignoring them
+     * and reporting them in X-Radiance-Ignored-Fields. Default false for cross-client compatibility. */
+    bool    strict_api = false;
 
     /* ---------------- MEDIA PREPROCESSING ----------------
      * Each one replaces what the container's preprocessor configuration states (mm::VisionConfig).

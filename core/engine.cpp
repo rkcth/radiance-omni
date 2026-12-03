@@ -2992,15 +2992,22 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
                 RAD_TRY(accept_greedy(e.draft, e.n_spec, &so.rows[(size_t)so.first_row[i]], out,
                                       &acc));
 
-            /* Truncated at the first end-of-generation token, so `accepted` and `token` (which
-             * drive the KV rollback, the conv cursor and the emitted text) say how far the step
-             * really got. */
-            acc = accept_cut_at_eog(out, acc,
-                                    [&](int32_t t) { return vocab_ && vocab_->is_eog(t); });
+            /* Truncated at the first end-of-generation or per-request stop token, so `accepted`
+             * and `token` (which drive the KV rollback, the conv cursor and the emitted text) say
+             * how far the step really got. */
+            auto is_stop_tok = [&](int32_t t) {
+                if (vocab_ && vocab_->is_eog(t)) return true;
+                if (e.req) {
+                    for (int32_t sid : e.req->sp.stop_token_ids)
+                        if (sid == t) return true;
+                }
+                return false;
+            };
+            acc = accept_cut_at_eog(out, acc, is_stop_tok);
 
             so.accepted[i] = acc;
             so.token[i]    = out[acc];
-            so.eos[i]      = vocab_ && vocab_->is_eog(so.token[i]) ? 1 : 0;
+            so.eos[i]      = is_stop_tok(so.token[i]) ? 1 : 0;
             if (tree) {
                 if (so.path.empty()) so.path.assign(plan.e.size() * RAD_SCHED_MAX_SPEC, 0);
                 for (int32_t t = 0; t < acc; ++t) so.path[i * RAD_SCHED_MAX_SPEC + t] = path[t];
@@ -3037,7 +3044,14 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
             continue;
         }
         so.token[i] = so.rows[(size_t)so.first_row[i]];
-        so.eos[i]   = vocab_ && vocab_->is_eog(so.token[i]) ? 1 : 0;
+        {
+            bool is_stop = vocab_ && vocab_->is_eog(so.token[i]);
+            if (!is_stop && e.req) {
+                for (int32_t sid : e.req->sp.stop_token_ids)
+                    if (sid == so.token[i]) { is_stop = true; break; }
+            }
+            so.eos[i] = is_stop ? 1 : 0;
+        }
         if (e.req && e.req->sp.n_probs >= 0)
             RAD_TRY(row_logprobs(so, so.first_row[i], so.token[i]));
         /* Advance the grammar on every rank: each builds the mask for its own vocabulary shard from
@@ -4598,6 +4612,7 @@ int Engine::run_server() {
     o.max_body_bytes  = (size_t)cfg_.http_max_body_mib << 20;
     o.retry_after_s   = cfg_.retry_after_s;
     o.cors            = cfg_.cors;
+    o.strict_api      = cfg_.strict_api;
     {
         const std::string moved = request_overrides(cfg_);
         if (!moved.empty()) RAD_INFO("request defaults and bounds from the command line: %s",

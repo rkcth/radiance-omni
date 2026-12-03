@@ -3873,4 +3873,55 @@ TEST(force_close_with_suppress_and_ngram_ban) {
     CHECK_EQ(tok[0], 30);
 }
 
+TEST(min_tokens_suppresses_eog_and_stop_token_ids_until_threshold) {
+    /* 16-token vocab: token 15 is EOG, token 14 is per-request stop_token_id. */
+    SimpleVocab v;
+    for (int i = 0; i < 15; ++i) v.add(std::string(1, (char)('a' + i)), false);
+    v.add("<eos>", true);
+
+    HostChain ch(16, 2, 0);
+    NEED_CHAIN(ch)
+    ch.s.attach_vocab(&v);
+
+    /* Logits strongly favor EOG (15), then stop_token_id (14), then normal token (3). */
+    std::vector<float> lg(16, -5.0f);
+    lg[15] = 10.0f;
+    lg[14] = 8.0f;
+    lg[3]  = 4.0f;
+
+    SamplingParams sp = greedy_params();
+    sp.min_tokens = 2;
+    sp.stop_token_ids = { 14 };
+
+    /* Output length 0 (< 2): both EOG (15) and stop_token_id (14) are suppressed -> picks 3. */
+    Request r = make_req(1, { 0 }, sp);
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 3);
+
+    /* Output length 1 (< 2): still suppressed -> picks 3. */
+    r.output.push_back(3);
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 3);
+
+    /* Output length 2 (>= 2): suppression lifts -> picks EOG (15). */
+    r.output.push_back(3);
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 15);
+
+    /* Grammar interaction: if a completed grammar admits ONLY EOG (15), suppress_unless_empty
+     * restores EOG so the row does not become all `-inf`. */
+    SamplingParams sp_g = greedy_params();
+    sp_g.min_tokens = 5;
+    sp_g.grammar = "root ::= \"a\"\n";
+    Request rg = make_req(2, { 0 }, sp_g);
+    std::string gerr;
+    REQUIRE_EQ(ch.s.begin_request(rg.id, sp_g, &gerr), RAD_OK);
+    REQUIRE_EQ(ch.s.accept_token(rg.id, 0), RAD_OK); /* consumed "a"; now ONLY EOG (15) is valid */
+    rg.output.push_back(0);
+    CHECK_OK(ch.step({ &rg }, lg, &tok));
+    CHECK_EQ(tok[0], 15);
+    ch.s.end_request(rg.id);
+}
+
 RAD_TEST_MAIN()

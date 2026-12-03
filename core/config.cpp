@@ -463,6 +463,8 @@ static const Flag g_flags[] = {
     "                                    (default 512)" },
     { "--retry-after",        "S",      "the Retry-After a 429 carries, in seconds (default 1)" },
     { "--no-cors",            nullptr,  "send no CORS headers, so a page on another origin cannot read the API" },
+    { "--strict-api",         nullptr,  "reject unrecognized request JSON fields with HTTP 400 instead of\n"
+                                        "                                    ignoring them and reporting them in X-Radiance-Ignored-Fields" },
 
     { "--image-min-pixels",   "N",      "an image is resized to at least N pixels (default: the container's)" },
     { "--image-max-pixels",   "N",      "and to at most N; one encoder pass (--mm-max-patches) still bounds it" },
@@ -1521,6 +1523,7 @@ int config_parse(int argc, char** argv, Config* c) {
         }
         else if (S("--max-body-mib"))          { if (!num(1, (int64_t)1 << 20, &c->http_max_body_mib)) return RAD_E_INVAL; }
         else if (S("--no-cors"))               c->cors = false;
+        else if (S("--strict-api"))            c->strict_api = true;
         else if (S("--image-min-pixels") || S("--image-max-pixels") || S("--video-min-pixels") ||
                  S("--video-max-pixels") || S("--max-source-pixels")) {
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -2180,6 +2183,9 @@ const ShowRow kShow[] = {
     { "--retry-after",        [](const Config& c) { return num(c.retry_after_s) + " s"; } },
     { "--no-cors",            [](const Config& c) {
           return std::string(c.cors ? "not given: CORS headers sent" : "no CORS headers"); } },
+    { "--strict-api",         [](const Config& c) {
+          return std::string(c.strict_api ? "on: unrecognized request fields return 400"
+                                          : "off: unrecognized fields ignored and reported in X-Radiance-Ignored-Fields"); } },
     { "--image-min-pixels",   [](const Config& c) { return opt(c.image_min_pixels, "the container's"); } },
     { "--image-max-pixels",   [](const Config& c) { return opt(c.image_max_pixels, "the container's"); } },
     { "--video-min-pixels",   [](const Config& c) { return opt(c.video_min_pixels, "the container's"); } },
