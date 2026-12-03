@@ -512,6 +512,10 @@ private:
      * would let the cache use the raw interval while the scheduler uses the rounded one. */
     ChunkGeometry                 geo_;
 
+    /* Cross-request multimodal encoder output cache (spec §11). Declared before `sched_` so the
+     * scheduler (which holds a non-owning pointer to it) is always destroyed first. */
+    mm::EncoderCache              enc_cache_;
+
     /* One scheduler for every rank: one decision per step, one batch, shared by pointer. */
     Scheduler                     sched_;
     std::unique_ptr<IKVManager>   kv_iface_;
@@ -930,7 +934,6 @@ private:
      * inside one. `enc_cache_` caches encoded embeddings across requests and turns by content key. */
     int  run_encodes();
     int32_t enc_step_ = 0;
-    mm::EncoderCache enc_cache_;
     void drain_completed();
     /* Terminal ids drain_completed() took, reused so steady state allocates nothing. */
     std::vector<uint64_t> done_;

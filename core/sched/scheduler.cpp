@@ -807,6 +807,7 @@ static server::Finish finish_of(ReqState st, const std::string& reason) {
  * the idle tiers hold a copy of. */
 int64_t Scheduler::reset_prefix_cache() {
     std::lock_guard<std::mutex> lk(mu_);
+    if (enc_cache_) enc_cache_->clear();
     if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
     const int64_t dropped = pc_->reset();
     RAD_INFO("prefix cache: reset, %lld entries dropped", (long long)dropped);
@@ -1862,6 +1863,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
     if (r.n_computed == 0) {
         s.ckpt_src = -1;
         s.hit_attn = 0;
+        s.draft_refill_given_back = 0;
         s.hit_owed = true;
         s.hit_cut = SchedReq::HitCut::None;
     }
@@ -1895,11 +1897,9 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         HitCap cap;
         const bool capped = refill_cap(r, &cap);
         CacheHit h = pc_->lookup(r, &hit_blocks_, capped ? &cap : nullptr);
+        const int32_t orig_attn_tokens = h.n_attn_tokens;
         const int32_t orig_branch_at = h.branch_at;
-        if (h.given_back > 0) {
-            m_.draft_refill_tokens += h.given_back;
-            ++m_.draft_refills;
-        }
+        s.draft_refill_given_back = h.given_back;
         auto resolve_reuse = [&](const CacheHit& hit, bool* win_hit_out, bool log_cut) -> int32_t {
             s.hit_cut = SchedReq::HitCut::None;
             int32_t reuse = hit.n_attn_tokens;
@@ -1987,13 +1987,20 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         bool win_hit = false;
         int32_t reuse = resolve_reuse(h, &win_hit, true);
 
-        /* Partial-span media boundary safety: never resume mid-image or mid-media-run. Rewind to
-         * a clean aligned boundary before the cut span, and re-query checkpoints when recurrent or
-         * window state is active so the restored snapshot matches the rewound position. */
+        /* Partial-span media boundary safety:
+         * - Causal media runs (!encoder.bidirectional or audio) are bit-consistent when resumed
+         *   mid-run; keep `reuse` intact while media_item_covered() requires full coverage so the
+         *   partially covered item is still encoded and staged from `run.row0 + (reuse - run.tok)`.
+         * - Bidirectional vision runs (encoder.bidirectional != 0) attend across the whole run, so
+         *   rewind cleanly before any cut run and re-query checkpoints capped at `safe` when
+         *   recurrent or window state is active. */
+        constexpr int kMaxBidiRewindQueries = 4;
+        int bidi_queries = 0;
         while (r.media && reuse > 0) {
             const int32_t safe = media_prefix_safe_reuse(*r.media, reuse);
             if (safe == reuse) break;
-            RAD_DEBUG("admit %llu: prefix hit of %lld tokens cut a media span; rewinding to %lld",
+            RAD_DEBUG("admit %llu: prefix hit of %lld tokens cut a bidirectional media span; "
+                      "rewinding to %lld",
                       (unsigned long long)r.id, (long long)reuse, (long long)safe);
             if (safe <= 0) {
                 reuse = 0;
@@ -2003,8 +2010,15 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                 break;
             }
             if (geo_.checkpoints() || has_linear_state_ || win_hit) {
+                if (++bidi_queries > kMaxBidiRewindQueries) {
+                    reuse = 0;
+                    h.n_linear_tokens = 0;
+                    h.checkpoint_slot = -1;
+                    win_hit = false;
+                    break;
+                }
                 HitCap mcap;
-                mcap.tokens = capped ? std::min<int64_t>(cap.tokens, (int64_t)safe) : (int64_t)safe;
+                mcap.tokens = (int64_t)safe;
                 mcap.max_give_back = INT64_MAX;
                 h = pc_->lookup(r, &hit_blocks_, &mcap);
                 reuse = resolve_reuse(h, &win_hit, false);
@@ -2087,7 +2101,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         r.n_cached = reuse;
         s.ckpt_src = (reuse > 0 && reuse == h.n_linear_tokens &&
                       (has_linear_state_ || win_hit)) ? h.checkpoint_slot : -1;
-        s.hit_attn = h.n_attn_tokens;
+        s.hit_attn = orig_attn_tokens;
     }
 
     /* Re-verify media readiness against the actual r.n_computed (covers both an adopt/seed drop
@@ -2224,6 +2238,10 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
             m_.attn_cached_tokens += s.hit_attn;
             m_.linear_cached_tokens += r.n_cached;
             if (s.hit_attn > r.n_cached) m_.hit_cut_tokens += s.hit_attn - r.n_cached;
+            if (s.draft_refill_given_back > 0) {
+                m_.draft_refill_tokens += s.draft_refill_given_back;
+                ++m_.draft_refills;
+            }
             if (s.restore_cut) ++m_.prefix_restore_cuts;
             switch (s.hit_cut) {
                 case SchedReq::HitCut::NoSnapshot: ++m_.hit_cut_no_snapshot; break;
@@ -2231,6 +2249,13 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                 case SchedReq::HitCut::Adopt:      ++m_.hit_cut_adopt;       break;
                 case SchedReq::HitCut::ResumedBelow: ++m_.hit_cut_resumed_below; break;
                 case SchedReq::HitCut::None:       break;
+            }
+        }
+        if (r.media && r.n_computed > 0) {
+            for (size_t pi = 0; pi < r.media->items.size(); ++pi) {
+                const mm::Item* it = r.media->items[pi].item.get();
+                if (it && !it->encoded && media_item_covered(*r.media, pi, r.n_computed))
+                    ++m_.encode_prefix_skipped;
             }
         }
         s.hit_owed = false;
@@ -2246,13 +2271,6 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
     server::sink_prompt_progress(r.sink, r.n_computed, (int32_t)r.prompt.size(), r.n_cached);
     s.sched_tokens = (int32_t)want;
     s.pending_ckpt = ckpt;
-    if (r.media && r.n_computed > 0) {
-        for (size_t pi = 0; pi < r.media->items.size(); ++pi) {
-            const mm::Item* it = r.media->items[pi].item.get();
-            if (it && !it->encoded && media_item_covered(*r.media, pi, r.n_computed))
-                ++m_.encode_prefix_skipped;
-        }
-    }
     ++m_.admitted;
     return RAD_OK;
 }
@@ -2336,17 +2354,45 @@ bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
          * loop this gate exists to stop. The exact-mode grid floor is folded in as a bound too
          * -- crediting less than admission adopts only delays a re-admission by one round,
          * crediting more reopens the loop. */
-        /* The same drafter-refill cap admit_one applies, so the credit is what admission adopts. */
+        /* The same drafter-refill cap and bidirectional media rewind admit_one applies, so the
+         * credit never exceeds what admission will actually adopt. */
         HitCap cap;
         const bool capped = refill_cap(r, &cap);
-        const CacheHit h = pc_->lookup(r, nullptr, capped ? &cap : nullptr);
-        int64_t hit = h.n_attn_tokens;
-        if (geo_.checkpoints() && h.n_linear_tokens < hit) hit = h.n_linear_tokens;
-        if (geo_.exact && hit > 0) hit = geo_.grid_floor(hit);
+        CacheHit h = pc_->lookup(r, nullptr, capped ? &cap : nullptr);
         const int64_t last = target - 1;
-        if (hit > last) hit = last;
-        if (hit < 0) hit = 0;
-        if (r.media && hit > 0) hit = media_prefix_safe_reuse(*r.media, (int32_t)hit);
+        auto clamp_hit = [&](const CacheHit& ch) -> int64_t {
+            int64_t v = ch.n_attn_tokens;
+            if (geo_.checkpoints() && ch.n_linear_tokens < v) v = ch.n_linear_tokens;
+            if (v > last) v = last;
+            if (v < 0) v = 0;
+            if (geo_.exact && v > 0 &&
+                !(geo_.checkpoints() && ch.checkpoint_slot >= 0 && v == ch.n_linear_tokens))
+                v = geo_.grid_floor(v);
+            if (v > 0 && has_linear_state_ && ch.checkpoint_slot < 0) v = 0;
+            const bool win = geo_.checkpoints() && kv_->has_window_snapshot() && v > 0 &&
+                             ch.checkpoint_slot >= 0 && v == ch.n_linear_tokens;
+            if (v > 0 && (hit_holes_trunk_ || (hit_needs_window_ && !win))) v = 0;
+            return v;
+        };
+        int64_t hit = clamp_hit(h);
+        constexpr int kMaxBidiRewindQueries = 4;
+        int bidi_queries = 0;
+        while (r.media && hit > 0) {
+            const int32_t safe = media_prefix_safe_reuse(*r.media, (int32_t)hit);
+            if (safe == hit) break;
+            if (safe <= 0) { hit = 0; break; }
+            if (geo_.checkpoints() || has_linear_state_ || hit_needs_window_) {
+                if (++bidi_queries > kMaxBidiRewindQueries) { hit = 0; break; }
+                HitCap mcap{ (int64_t)safe, INT64_MAX };
+                h = pc_->lookup(r, nullptr, &mcap);
+                hit = clamp_hit(h);
+                if (hit > safe)
+                    hit = (has_linear_state_ || hit_needs_window_) ? 0 : (int64_t)safe;
+                continue;
+            }
+            hit = safe;
+            break;
+        }
         if (!enough(hit)) return false;
     }
 
@@ -2447,7 +2493,8 @@ const RadBatch* Scheduler::step() {
     bool overdue = false;
     for (int32_t slot : waiting_) {
         const SchedReq& s = *reqs_[(size_t)slot];
-        if (s.req && s.req->state == ReqState::Preempted && preempt_wait_overdue(s)) {
+        if (s.req && s.req->state == ReqState::Preempted && preempt_wait_overdue(s) &&
+            !media_waiting_queued(s)) {
             overdue = true;
             break;
         }
@@ -2459,7 +2506,8 @@ const RadBatch* Scheduler::step() {
             bool fit = false;
             for (int32_t slot : waiting_) {
                 SchedReq& s = *reqs_[(size_t)slot];
-                if (!s.req || s.req->state != ReqState::Preempted || !preempt_wait_overdue(s))
+                if (!s.req || s.req->state != ReqState::Preempted || !preempt_wait_overdue(s) ||
+                    media_waiting_queued(s))
                     continue;
                 if (preempted_can_prefill(s)) { fit = true; break; }
             }
@@ -2484,7 +2532,8 @@ const RadBatch* Scheduler::step() {
             int32_t waiter = -1;
             for (int32_t slot : waiting_) {
                 const SchedReq& s = *reqs_[(size_t)slot];
-                if (s.req && s.req->state == ReqState::Preempted && preempt_wait_overdue(s)) {
+                if (s.req && s.req->state == ReqState::Preempted && preempt_wait_overdue(s) &&
+                    !media_waiting_queued(s)) {
                     waiter = slot;           /* waiting_ is sorted: the first is the one ahead */
                     break;
                 }
@@ -3269,33 +3318,20 @@ bool Scheduler::media_waiting_queued(const SchedReq& s) const {
 }
 
 int32_t Scheduler::media_prefix_safe_reuse(const mm::PromptMedia& pm, int32_t reuse) const {
-    if (reuse <= 0 || pm.rope.runs.empty()) return reuse;
+    /* Only bidirectional vision runs attend across the whole run and therefore cannot be split
+     * across a prefix-cache resume boundary. Causal media runs (and audio) keep `reuse` intact
+     * while media_item_covered() ensures any partially covered item is still encoded. */
+    if (!prog_ || !prog_->encoder.bidirectional || reuse <= 0 || pm.rope.runs.empty()) return reuse;
     const int64_t align = std::max<int64_t>(geo_.attn_block, 1);
     while (reuse > 0) {
         int64_t limit = reuse;
-        /* Keep every image atomic across prefix hits: never resume strictly inside an image's
-         * overall token span [first_run_begin, last_run_end). */
-        for (size_t pi = 0; pi < pm.items.size(); ++pi) {
-            const mm::Item* it = pm.items[pi].item.get();
-            if (!it || it->kind != mm::Kind::Image) continue;
-            int64_t item_begin = INT64_MAX;
-            int64_t item_end = 0;
-            bool has_run = false;
-            for (const mm::RopeLayout::Run& run : pm.rope.runs) {
-                if (run.item != (int32_t)pi || run.n <= 0) continue;
-                has_run = true;
-                item_begin = std::min<int64_t>(item_begin, run.tok);
-                item_end = std::max<int64_t>(item_end, (int64_t)run.tok + run.n);
-            }
-            if (has_run && item_begin < reuse && reuse < item_end)
-                limit = std::min<int64_t>(limit, item_begin);
-        }
-        /* For all modalities (including multi-segment video/audio), never land strictly inside
-         * an individual media run. */
         for (const mm::RopeLayout::Run& run : pm.rope.runs) {
-            if (run.n <= 0) continue;
+            if (run.n <= 0 || run.item < 0 || (size_t)run.item >= pm.items.size() ||
+                !pm.items[(size_t)run.item].item)
+                continue;
+            if (pm.items[(size_t)run.item].item->kind == mm::Kind::Audio) continue;
             if ((int64_t)run.tok < reuse && reuse < (int64_t)run.tok + run.n)
-                limit = std::min<int64_t>(limit, run.tok);
+                limit = std::min<int64_t>(limit, (int64_t)run.tok);
         }
         if (limit >= reuse) break;
         int64_t next = limit <= 0 ? 0 : (geo_.exact ? geo_.grid_floor(limit) : limit / align * align);
@@ -3400,7 +3436,9 @@ void Scheduler::take_encodes(std::vector<std::shared_ptr<mm::Item>>* out) {
              * a single oversized item exceeds mm_max_encoder_tokens_per_step. */
             if (taken_items > 0) {
                 if (max_items > 0 && taken_items >= max_items) break;
-                if (max_tokens > 0 && taken_tokens + cost > max_tokens) break;
+                if (max_tokens > 0 &&
+                    (taken_tokens >= max_tokens || cost > max_tokens - taken_tokens))
+                    break;
             }
             out->push_back(std::move(front.item));
             enc_want_.pop_front();

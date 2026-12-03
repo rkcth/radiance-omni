@@ -11705,8 +11705,9 @@ TEST(prefix_hit_skips_reencoding_earlier_turn_media) {
 }
 
 TEST(prefix_hit_mid_image_rewinds_cleanly_before_media_span) {
-    /* (A) Full-attention model: image spans [20, 100), prefix hit lands mid-image at 64 -> must
-     * rewind to block boundary 16 (< 20), require encoding, and stage all 80 image rows. */
+    /* (A) Causal full-attention model (bidirectional == 0): image spans [20, 100), prefix hit
+     * lands mid-image at 64 -> keeps reuse=64 (zero wasted KV), still requires encoding because
+     * item_end (100) > 64, and stages exact remaining rows [44..79] (36 rows). */
     {
         Fixture f;
         f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
@@ -11716,6 +11717,52 @@ TEST(prefix_hit_mid_image_rewinds_cleanly_before_media_span) {
         f.prog.encoder.patch_dim = 4;
         f.prog.encoder.merge = 1;
         f.prog.encoder.max_patches = 1024;
+        f.prog.encoder.bidirectional = 0;
+        CHECK_OK(f.start());
+
+        f.pc.seed(64);
+        auto img = make_unencoded_image(80, 4, 0x3002);
+        auto r = f.request(160, 8);
+        r->media = std::make_shared<mm::PromptMedia>();
+        attach_image_run(*r->media, img, 20, 80);
+        const uint64_t id = f.add(std::move(r));
+
+        CHECK(f.sch.step() == nullptr);
+        CHECK(f.sch.encodes_pending());
+        std::vector<std::shared_ptr<mm::Item>> to_encode;
+        f.sch.take_encodes(&to_encode);
+        REQUIRE_EQ(to_encode.size(), 1u);
+        img->embd.resize(80 * 4);
+        for (size_t i = 0; i < img->embd.size(); ++i) img->embd[i] = (uint16_t)(0x1000u + i);
+        img->encoded = true;
+        f.sch.encodes_done(1, 80);
+
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(f.sch.find(id)->n_cached, 64);
+        CHECK_EQ(f.sch.find(id)->n_computed, 64);
+        CHECK_EQ(b->n_tok, (int64_t)(160 - 64));
+        CHECK_EQ(b->n_mm_rows, (int64_t)36);
+        CHECK_EQ(f.sch.metrics().encode_prefix_skipped, (int64_t)0);
+        const uint16_t* staged = static_cast<const uint16_t*>(b->mm_embd);
+        REQUIRE(staged != nullptr);
+        for (size_t i = 0; i < 36 * 4; ++i) CHECK_EQ(staged[i], (uint16_t)(0x1000u + 44 * 4 + i));
+        f.commit_plain();
+    }
+
+    /* (B) Bidirectional full-attention model (bidirectional == 1): image spans [20, 100), prefix
+     * hit lands mid-image at 64 -> must rewind to block boundary 16 (< 20), require encoding, and
+     * stage all 80 image rows so bidirectional attention stays 100% consistent. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+                /*windowed=*/false, /*linear=*/false);
+        f.prog.encoder.modalities = RAD_MM_IMAGE;
+        f.prog.encoder.n_embd = 4;
+        f.prog.encoder.patch_dim = 4;
+        f.prog.encoder.merge = 1;
+        f.prog.encoder.max_patches = 1024;
+        f.prog.encoder.bidirectional = 1;
         CHECK_OK(f.start());
 
         f.pc.seed(64);
@@ -11744,9 +11791,9 @@ TEST(prefix_hit_mid_image_rewinds_cleanly_before_media_span) {
         f.commit_plain();
     }
 
-    /* (B) Hybrid linear-state model: checkpoint interval 64, image spans [100, 164), initial hit
-     * lands mid-image at checkpoint 128 -> must re-query capped <= 96 and resume cleanly at the
-     * earlier checkpoint 64. */
+    /* (C) Bidirectional hybrid linear-state model: checkpoint interval 64, image spans [100, 164),
+     * initial hit lands mid-image at checkpoint 128 -> must re-query capped <= 96 and resume
+     * cleanly at the earlier checkpoint 64. */
     {
         Fixture f;
         f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
@@ -11758,6 +11805,7 @@ TEST(prefix_hit_mid_image_rewinds_cleanly_before_media_span) {
         f.prog.encoder.patch_dim = 4;
         f.prog.encoder.merge = 1;
         f.prog.encoder.max_patches = 1024;
+        f.prog.encoder.bidirectional = 1;
         CHECK_OK(f.start());
 
         f.pc.seed(128);
@@ -11785,7 +11833,8 @@ TEST(prefix_hit_mid_image_rewinds_cleanly_before_media_span) {
         f.commit_plain();
     }
 
-    /* (C) Mid-image hit when image starts before block 1 ([4, 68), hit at 32) -> rewinds to 0. */
+    /* (D) Bidirectional mid-image hit when image starts before block 1 ([4, 68), hit at 32) ->
+     * rewinds cleanly to 0. */
     {
         Fixture f;
         f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
@@ -11795,6 +11844,7 @@ TEST(prefix_hit_mid_image_rewinds_cleanly_before_media_span) {
         f.prog.encoder.patch_dim = 4;
         f.prog.encoder.merge = 1;
         f.prog.encoder.max_patches = 1024;
+        f.prog.encoder.bidirectional = 1;
         CHECK_OK(f.start());
 
         f.pc.seed(32);
@@ -12167,4 +12217,79 @@ TEST(bounded_encoder_cancellation_purges_pending_items_safely) {
     CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Running);
     CHECK_EQ(step_c->n_mm_rows, (int64_t)64);
     f.commit_plain();
+}
+
+TEST(overdue_preempted_request_waiting_on_media_does_not_force_preempt_decoder) {
+    /* Small pool: 20 blocks (320 tokens) so a 160-token request A and a 160-token decoder V
+     * cannot both fit at once after A loses its prefix hit and waits on queued media. */
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+            /*windowed=*/false, /*linear=*/false);
+    f.cfg.preempt_wait_ms = 0;   /* overdue immediately once preempted */
+    f.prog.encoder.modalities = RAD_MM_IMAGE;
+    f.prog.encoder.n_embd = 4;
+    f.prog.encoder.patch_dim = 4;
+    f.prog.encoder.merge = 1;
+    f.prog.encoder.max_patches = 1024;
+    CHECK_OK(f.start());
+
+    /* Admit A with img0 skipped via prefix hit 128, then preempt A and evict prefix blocks. */
+    f.pc.seed(128);
+    auto img0 = make_unencoded_image(64, 4, 0x9500);
+    auto ra = f.request(160, 8);
+    ra->media = std::make_shared<mm::PromptMedia>();
+    attach_image_run(*ra->media, img0, 10, 64);
+    const uint64_t a = f.add(std::move(ra));
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+
+    CHECK_EQ(f.sch.preempt_until([] { return false; }), 1);
+    f.pc.attn = 0;
+    f.pc.seeded.clear();
+
+    /* Step once so A misses prefix and queues img0 into enc_want_. */
+    CHECK(f.sch.step() == nullptr);
+    CHECK(img0->queued);
+
+    /* Now admit a lower-arrival decoder V (160 tokens -> fills 11 of 20 blocks; A needs 11+11>20
+     * so A would not fit beside V). V must keep decoding without forced preemption while A's
+     * img0 is still queued for encoding. */
+    const uint64_t v = f.submit(160, 16);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(v)->state, (int)ReqState::Running);
+    f.commit_plain();
+
+    /* Step again while V is decoding and A is overdue + media_waiting_queued: zero forced
+     * preemptions! */
+    const RadBatch* s2 = f.sch.step();
+    REQUIRE(s2 != nullptr);
+    CHECK_EQ((int)f.sch.find(v)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.metrics().preempt_forced, (int64_t)0);
+    f.commit_plain();
+    (void)a;
+}
+
+TEST(reset_prefix_cache_clears_bound_encoder_cache) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+            /*windowed=*/false, /*linear=*/false);
+    f.prog.encoder.modalities = RAD_MM_IMAGE;
+    f.prog.encoder.n_embd = 4;
+    f.prog.encoder.patch_dim = 4;
+    f.prog.encoder.merge = 1;
+    f.prog.encoder.max_patches = 1024;
+    CHECK_OK(f.start());
+
+    mm::EncoderCache cache(1 << 20);
+    f.sch.set_encoder_cache(&cache);
+    auto img = make_unencoded_image(16, 4, 0x9600);
+    const mm::EncoderCacheKey key =
+        mm::EncoderCache::make_key(*img, f.prog.encoder, f.prog.encoder_name);
+    std::vector<uint16_t> embd(16 * 4, 0x3c00u);
+    REQUIRE(cache.insert(key, embd, {}));
+    CHECK_EQ(cache.stats().entries, (int64_t)1);
+
+    CHECK(f.sch.reset_prefix_cache() >= 0);
+    CHECK_EQ(cache.stats().entries, (int64_t)0);
+    CHECK_EQ(cache.stats().used_bytes, (size_t)0);
 }

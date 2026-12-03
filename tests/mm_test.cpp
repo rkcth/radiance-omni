@@ -3002,9 +3002,13 @@ TEST(encoder_cache_hit_miss_bit_parity_and_key_discrimination) {
     t2.types[3] = 1;
     CHECK(!(mm::EncoderCache::make_key(t2, typed_enc, "ds_vision") == kt));
 
-    /* (D) Empty unkeyed item is uncacheable. */
+    /* (D) Empty unkeyed item is uncacheable, and overflowing encoder dimensions are rejected. */
     mm::Item empty;
     CHECK(!mm::EncoderCache::make_key(empty, enc, "vision").valid_key());
+    RadEncoderDecl ovf = enc;
+    ovf.n_embd = (1LL << 62) + 1;
+    ovf.n_aux = 1;
+    CHECK(!mm::EncoderCache::make_key(a, ovf, "vision").valid_key());
 }
 
 TEST(encoder_cache_lru_byte_budget_eviction_and_oversized_guard) {

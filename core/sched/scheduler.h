@@ -154,6 +154,7 @@ struct SchedReq {
      * owed. Counted once, when admission succeeds; counting each retry of a request that does not
      * fit would inflate the prompt and hit totals. */
     int32_t  hit_attn = 0;
+    int32_t  draft_refill_given_back = 0;
     bool     hit_owed = false;
     /* Why that hit was cut, for the counters (SchedMetrics::hit_cut_*): to nothing, or to a
      * snapshot more than an interval below it. */
@@ -878,7 +879,8 @@ private:
     static bool media_has_skippable_span(const Request& r);
     /* True when item `item_idx` has at least one laid-out run and every run ends <= `n_computed`. */
     static bool media_item_covered(const mm::PromptMedia& pm, size_t item_idx, int64_t n_computed);
-    /* Rewinds a candidate prefix reuse boundary so it never lands strictly inside a media span. */
+    /* Rewinds a candidate prefix reuse boundary when a bidirectional vision run would be split;
+     * causal runs keep `reuse` unchanged (the partially covered item is still encoded). */
     int32_t media_prefix_safe_reuse(const mm::PromptMedia& pm, int32_t reuse) const;
 
     /* Set by shutdown(); add() refuses from then on. */

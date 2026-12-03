@@ -70,8 +70,10 @@ EncoderCacheKey EncoderCache::make_key(const Item& it, const RadEncoderDecl& enc
         out_rows = it.n_rows();
     }
     if (out_rows <= 0) return k;
-    const int64_t denom = enc.n_embd * (int64_t)sizeof(uint16_t) * (int64_t)(1 + enc.n_aux);
-    if (denom <= 0 || out_rows > INT64_MAX / denom) return k;
+    const int64_t planes = 1 + (int64_t)enc.n_aux;
+    if (enc.n_embd > INT64_MAX / (int64_t)sizeof(uint16_t) / planes) return k;
+    const int64_t denom = enc.n_embd * (int64_t)sizeof(uint16_t) * planes;
+    if (out_rows > INT64_MAX / denom) return k;
 
     k.kind = (int32_t)it.kind;
     k.grid_t = it.grid_t;
@@ -261,6 +263,8 @@ bool EncoderCache::insert(const EncoderCacheKey& key, const std::vector<uint16_t
     if (bytes <= max_bytes_) {
         evict_until_locked(max_bytes_ - bytes);
     }
+    /* Reserve before mutating lru_ so map_.emplace cannot throw and orphan a list node. */
+    map_.reserve(map_.size() + 1);
     lru_.push_front(Entry{ key, std::move(payload) });
     map_.emplace(key, lru_.begin());
     used_bytes_ += bytes;
