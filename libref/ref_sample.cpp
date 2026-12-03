@@ -794,7 +794,7 @@ int ref_sample_reject(const RadArgs* a, RadStream) {
             p_x += std::exp((double)v - (double)mx) / sum;
         }
 
-        const double qx = (!has_full_q && (double)qx_f > 1.0) ? 1.0 : (double)qx_f;
+        const double qx = ((double)qx_f > 1.0) ? 1.0 : (double)qx_f;
         const double u_acc = (double)rad_sample_uniform01(R.p[m].seed ^ RAD_SAMPLE_KEY_ACCEPT,
                                                           R.p[m].pos);
         if (p_x >= qx || u_acc * qx < p_x) {

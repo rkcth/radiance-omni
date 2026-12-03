@@ -567,7 +567,7 @@ __global__ void bw_sample_reject_kernel(const int32_t* ci, bw::TensorView civ,
     for (int64_t i = 0; i < n_cand; ++i) {
         if (ci[ib + i * is] == x) p_x += weight_of(i) / sum;
     }
-    const double qx = (!has_full_q && static_cast<double>(qx_f) > 1.0)
+    const double qx = (static_cast<double>(qx_f) > 1.0)
                           ? 1.0
                           : static_cast<double>(qx_f);
     const double u_acc = static_cast<double>(bw_uniform01(pr.seed ^ RAD_SAMPLE_KEY_ACCEPT, pr.pos));

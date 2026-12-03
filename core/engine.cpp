@@ -2492,7 +2492,12 @@ void Engine::finish_cast_route_readback() {
     cast_route_on_d2h_ = false;
     if (!on_d2h || !cast_d2h_done_ || !cast_routes_h_) return;
     if (ranks_.empty() || !ranks_[0] || rad_dev_set(ranks_[0]->device) < 0) return;
-    if (rad_event_sync(cast_d2h_done_) < 0) return;
+    const int ev_st = rad_event_sync(cast_d2h_done_);
+    if (ev_st < 0) {
+        RAD_WARN("cast: async route readback sync failed (%s); dropping %zu route event(s)",
+                 rad_strerror(ev_st), route_events.size());
+        return;
+    }
 
     static const bool cast_trace_on = []() {
         const char* e = std::getenv("RADIANCE_CAST_TRACE");

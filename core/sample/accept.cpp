@@ -96,7 +96,7 @@ int accept_reject_token(const int32_t* cand_idx, const float* cand_val, int64_t 
         p_x += std::exp((double)v - (double)mx) / sum;
     }
 
-    const double qx = (!has_full_q && (double)draft_q > 1.0) ? 1.0 : (double)draft_q;
+    const double qx = ((double)draft_q > 1.0) ? 1.0 : (double)draft_q;
     if (p_x >= qx || u_accept * qx < p_x) {
         *out_tok = draft_tok;
         if (accepted) *accepted = true;

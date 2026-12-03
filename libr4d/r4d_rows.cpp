@@ -8327,7 +8327,7 @@ static const RadKernelInfo kKernels[] = {
 { "sample_reject_f32", "sample_reject", "sample",
   "exact stochastic rejection sampling with residual resampling",
   "parallel exp staging with ordered FP64 accumulation; falls back to target draw when draft_q <= 0",
-  "i32 cand_idx, f32 cand_val, params, i32 draft_tok, f32 draft_q, optional f32 draft_probs, i32 token",
+  "i32 cand_idx, f32 cand_val, params, i32 draft_tok, f32 draft_q, optional f32 draft_probs, optional i32 draft_idx, i32 token",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cSampleCand), NOTUNE,
   nullptr, nullptr, r4d_rad_sample_reject, nullptr, nullptr, nullptr,

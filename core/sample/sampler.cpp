@@ -1240,16 +1240,27 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
              * exact. Stochastic rows lacking draft_probs stay at draft_tok=-1 -> exact target draw. */
             if (!rr.draft_probs && rr.draft_q < 1.0f) continue;
             rej_tok_stage_[rr.row] = rr.draft_tok;
-            rej_q_stage_[rr.row]   = rr.draft_q;
-            if (need_idx && rr.draft_idx && rr.draft_probs) {
+            rej_q_stage_[rr.row]   = std::min(rr.draft_q, 1.0f);
+            if (need_idx) {
                 const size_t base = (size_t)rr.row * (size_t)cfg_.max_candidates;
-                std::memcpy(rej_idx_stage_ + base, rr.draft_idx,
-                            (size_t)rr.draft_k * sizeof(int32_t));
-                std::memcpy(rej_probs_stage_ + base, rr.draft_probs,
-                            (size_t)rr.draft_k * sizeof(float));
-            } else if (need_probs && rr.draft_probs) {
-                std::memcpy(rej_probs_stage_ + (size_t)rr.row * (size_t)cfg_.max_candidates,
-                            rr.draft_probs, (size_t)cfg_.max_candidates * sizeof(float));
+                for (int64_t k = 0; k < cfg_.max_candidates; ++k) {
+                    rej_idx_stage_[base + (size_t)k]   = -1;
+                    rej_probs_stage_[base + (size_t)k] = 0.0f;
+                }
+                if (rr.draft_idx && rr.draft_probs) {
+                    std::memcpy(rej_idx_stage_ + base, rr.draft_idx,
+                                (size_t)rr.draft_k * sizeof(int32_t));
+                    std::memcpy(rej_probs_stage_ + base, rr.draft_probs,
+                                (size_t)rr.draft_k * sizeof(float));
+                }
+            } else if (need_probs) {
+                const size_t base = (size_t)rr.row * (size_t)cfg_.max_candidates;
+                std::memset(rej_probs_stage_ + base, 0,
+                            (size_t)cfg_.max_candidates * sizeof(float));
+                if (rr.draft_probs) {
+                    std::memcpy(rej_probs_stage_ + base, rr.draft_probs,
+                                (size_t)cfg_.max_candidates * sizeof(float));
+                }
             }
             any_reject_ = true;
         }

@@ -4221,6 +4221,50 @@ TEST(sample_reject_device_op_and_sampler_integration) {
         CHECK(n_accepted > 5 && n_accepted < 55);
         CHECK(n_resid_11 > 0 && n_resid_4 > 0 && n_resid_1 > 0);
     }
+
+    /* Part C: Mixed batch containing BOTH a stochastic row with draft_probs AND a deterministic
+     * point-mass row with draft_q > 1.0f and draft_probs == nullptr. Clamping qx <= 1.0 ensures
+     * the deterministic row preserves exact P(emit x) = p(x) = 0.50 (not 0.50 / 2.0 = 0.25). */
+    {
+        const int32_t d_s[1]    = { 2 };
+        const int32_t d_det[1]  = { 0 };
+        const int32_t s_didx[2] = { 2, 3 };
+        const float   s_dp[2]   = { 0.5f, 0.5f };
+
+        std::vector<float> mlg(4 * 16, -INFINITY);
+        /* Request 0 (rows 0, 1): stochastic row on tokens {2, 3}. */
+        mlg[0 * 16 + 2] = 0.0f; mlg[0 * 16 + 3] = 0.0f;
+        mlg[1 * 16 + 2] = 0.0f; mlg[1 * 16 + 3] = 0.0f;
+        /* Request 1 (rows 2, 3): deterministic point-mass row on tokens {0, 1} with p = (0.5, 0.5). */
+        mlg[2 * 16 + 0] = 0.0f; mlg[2 * 16 + 1] = 0.0f;
+        mlg[3 * 16 + 0] = 0.0f; mlg[3 * 16 + 1] = 0.0f;
+
+        const int N = 400;
+        int det_tok0 = 0;
+        for (int k = 0; k < N; ++k) {
+            SamplingParams msp;
+            msp.temp  = 1.0f;
+            msp.top_k = 4;
+            msp.seed  = 9000ull + (uint64_t)k;
+            Request mr0 = make_req(1000 + (uint64_t)k * 2, { 1 }, msp);
+            mr0.draft   = d_s;
+            mr0.n_draft = 1;
+            Request mr1 = make_req(1001 + (uint64_t)k * 2, { 1 }, msp);
+            mr1.draft   = d_det;
+            mr1.n_draft = 1;
+
+            ch.s.set_reject_rows({
+                Sampler::RejectRow{ 0, 2, 0.5f, s_dp, s_didx, 2 },
+                Sampler::RejectRow{ 2, 0, 2.0f, nullptr, nullptr, 0 },
+            });
+            std::vector<int32_t> mtok;
+            CHECK_OK(ch.step({ &mr0, &mr1 }, mlg, &mtok));
+            REQUIRE_EQ(mtok.size(), (size_t)4);
+            if (mtok[2] == 0) ++det_tok0;
+        }
+        /* True P(tok=0) = 0.50 (expected ~200/400; biased un-clamped would be ~100/400). */
+        CHECK_NEAR((double)det_tok0 / (double)N, 0.50, 0.08);
+    }
 }
 
 RAD_TEST_MAIN()

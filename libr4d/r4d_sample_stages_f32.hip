@@ -1114,7 +1114,7 @@ __global__ __launch_bounds__(kThreads) void reject_kernel(
     for (uint32_t i = 0; i < n_cand; ++i) {
         if (oi[i] == x) p_x += weight_of(i) / sum;
     }
-    const double qx = (!has_full_q && (double)qx_f > 1.0) ? 1.0 : (double)qx_f;
+    const double qx = ((double)qx_f > 1.0) ? 1.0 : (double)qx_f;
     const double u_acc = (double)uniform01(p.seed ^ RAD_SAMPLE_KEY_ACCEPT, p.pos);
     if (p_x >= qx || u_acc * qx < p_x) {
         tok[m] = x;
@@ -1771,12 +1771,14 @@ extern "C" int r4d_rad_sample_reject(const RadArgs* a, RadStream s) {
     if (di) {
         n_draft_cand = di->rank >= 2 ? di->shape[di->rank - 1] : 0;
         if (n_draft_cand <= 0) return R4D_NO(RAD_E_SHAPE);
+        if (dp->rank >= 2 && dp->shape[dp->rank - 1] != n_draft_cand) return R4D_NO(RAD_E_SHAPE);
         di_ld = r4d_rows_pitch(di, n_draft_cand, &Md);
         dp_ld = r4d_rows_pitch(dp, n_draft_cand, &Mp);
         if (di_ld < 0 || dp_ld < 0) return R4D_NO(RAD_E_STRIDE);
         if (Md < M || Mp < M) return R4D_NO(RAD_E_SHAPE);
     } else if (dp) {
         n_draft_cand = n_cand;
+        if (dp->rank >= 2 && dp->shape[dp->rank - 1] != n_cand) return R4D_NO(RAD_E_SHAPE);
         dp_ld = r4d_rows_pitch(dp, n_cand, &Mp);
         if (dp_ld < 0) return R4D_NO(RAD_E_STRIDE);
         if (Mp < M) return R4D_NO(RAD_E_SHAPE);
