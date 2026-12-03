@@ -44,15 +44,15 @@ namespace {
  * save (it keys on grammar text). Bounded O(1) LRU because keys come from clients; only
  * successful conversions are kept, and conversion runs outside the lock. */
 struct SchemaCache {
-    struct Entry;
-    using Map     = std::unordered_map<std::string, Entry>;
-    using LruList = std::list<Map::value_type*>;
+    using LruList = std::list<const std::string*>;
 
     struct Entry {
         std::string       gbnf;
         size_t            bytes = 0;
         LruList::iterator lru_it;
     };
+
+    using Map = std::unordered_map<std::string, Entry>;
 
     std::mutex mu;
     Map        by_schema;
@@ -74,22 +74,27 @@ struct SchemaCache {
         const size_t entry_bytes = schema.size() + gbnf.size();
         auto it = by_schema.find(schema);
         if (it != by_schema.end()) {
+            std::string copy = gbnf;  /* allocate before mutating */
             total_bytes -= it->second.bytes;
-            it->second.gbnf  = gbnf;
+            it->second.gbnf  = std::move(copy);
             it->second.bytes = entry_bytes;
             total_bytes += entry_bytes;
             lru.splice(lru.begin(), lru, it->second.lru_it);
         } else {
+            LruList node(1, nullptr);  /* pre-allocate LRU node for strong exception safety */
             auto ins = by_schema.emplace(schema, Entry{ gbnf, entry_bytes, {} });
-            lru.push_front(&*ins.first);
+            *node.begin() = &ins.first->first;
+            lru.splice(lru.begin(), node);
             ins.first->second.lru_it = lru.begin();
             total_bytes += entry_bytes;
         }
         while (lru.size() > 1 && (lru.size() > kMaxEntries || total_bytes > kMaxBytes)) {
-            Map::value_type* victim = lru.back();
+            const std::string* victim_key = lru.back();
             lru.pop_back();
-            total_bytes -= victim->second.bytes;
-            by_schema.erase(victim->first);
+            auto vit = by_schema.find(*victim_key);
+            if (vit == by_schema.end()) continue;
+            total_bytes -= vit->second.bytes;
+            by_schema.erase(vit);
         }
     }
 };
@@ -280,6 +285,7 @@ private:
         else if (cp == '[')  dst += "\\[";
         else if (cp == '"')  dst += "\\\"";
         else if (cp == '-')  dst += "\\x2d";
+        else if (cp == '^')  dst += "\\x5e";
         else if (cp == '\n') dst += "\\n";
         else if (cp == '\r') dst += "\\r";
         else if (cp == '\t') dst += "\\t";
@@ -438,6 +444,48 @@ private:
         return RAD_OK;
     }
 
+    static bool is_ascii_alpha(uint32_t cp) {
+        return ('a' <= cp && cp <= 'z') || ('A' <= cp && cp <= 'Z');
+    }
+
+    int parse_class_escape(bool allow_shorthand, std::string& dst,
+                           bool* is_shorthand, uint32_t* out_cp) {
+        if (p_ >= end_) return fail(RAD_E_INVAL, "trailing backslash in regex character class");
+        uint32_t e = 0;
+        RAD_TRY(read_utf8_cp(&e));
+        switch (e) {
+            case 'd':
+                if (!allow_shorthand) return fail(RAD_E_INVAL, "shorthand class cannot be a range endpoint");
+                dst += "0-9"; *is_shorthand = true; return RAD_OK;
+            case 'w':
+                if (!allow_shorthand) return fail(RAD_E_INVAL, "shorthand class cannot be a range endpoint");
+                dst += "a-zA-Z0-9_"; *is_shorthand = true; return RAD_OK;
+            case 's':
+                if (!allow_shorthand) return fail(RAD_E_INVAL, "shorthand class cannot be a range endpoint");
+                dst += " \\t\\r\\n\\x0c\\x0b"; *is_shorthand = true; return RAD_OK;
+            case 'D': case 'W': case 'S':
+                if (!allow_shorthand) return fail(RAD_E_INVAL, "shorthand class cannot be a range endpoint");
+                return fail(RAD_E_UNSUPPORTED,
+                            "negated shorthand escapes (\\D, \\W, \\S) inside [...] are not supported");
+            case 'n': *out_cp = '\n'; return RAD_OK;
+            case 'r': *out_cp = '\r'; return RAD_OK;
+            case 't': *out_cp = '\t'; return RAD_OK;
+            case 'f': *out_cp = '\f'; return RAD_OK;
+            case 'v': *out_cp = '\v'; return RAD_OK;
+            case 'b': *out_cp = 0x08; return RAD_OK;
+            case '0': *out_cp = 0x00; return RAD_OK;
+            case 'x': return parse_hex_escape(2, out_cp);
+            case 'u': return parse_hex_escape(4, out_cp);
+            default:
+                if (is_ascii_alpha(e) || ('1' <= e && e <= '9')) {
+                    return fail(RAD_E_UNSUPPORTED,
+                                std::string("unsupported regex escape \\") + (char)e);
+                }
+                *out_cp = e;
+                return RAD_OK;
+        }
+    }
+
     int parse_class(std::string& dst) {
         ++p_;  /* consume '[' */
         bool neg = false;
@@ -460,24 +508,7 @@ private:
             uint32_t lo = 0;
             if (s_[p_] == '\\') {
                 ++p_;
-                if (p_ >= end_) return fail(RAD_E_INVAL, "trailing backslash in regex character class");
-                const char e = s_[p_++];
-                switch (e) {
-                    case 'd': dst += "0-9"; is_shorthand = true; break;
-                    case 'w': dst += "a-zA-Z0-9_"; is_shorthand = true; break;
-                    case 's': dst += " \\t\\r\\n\\x0c\\x0b"; is_shorthand = true; break;
-                    case 'D': case 'W': case 'S':
-                        return fail(RAD_E_UNSUPPORTED,
-                                    "negated shorthand escapes (\\D, \\W, \\S) inside [...] are not supported");
-                    case 'n': lo = '\n'; break;
-                    case 'r': lo = '\r'; break;
-                    case 't': lo = '\t'; break;
-                    case 'f': lo = '\f'; break;
-                    case 'v': lo = '\v'; break;
-                    case 'x': RAD_TRY(parse_hex_escape(2, &lo)); break;
-                    case 'u': RAD_TRY(parse_hex_escape(4, &lo)); break;
-                    default:  lo = (uint8_t)e; break;
-                }
+                RAD_TRY(parse_class_escape(true, dst, &is_shorthand, &lo));
             } else {
                 RAD_TRY(read_utf8_cp(&lo));
             }
@@ -489,20 +520,8 @@ private:
                 uint32_t hi = 0;
                 if (s_[p_] == '\\') {
                     ++p_;
-                    if (p_ >= end_) return fail(RAD_E_INVAL, "trailing backslash in regex range");
-                    const char e = s_[p_++];
-                    switch (e) {
-                        case 'd': case 'w': case 's': case 'D': case 'W': case 'S':
-                            return fail(RAD_E_INVAL, "shorthand class cannot be a range endpoint");
-                        case 'n': hi = '\n'; break;
-                        case 'r': hi = '\r'; break;
-                        case 't': hi = '\t'; break;
-                        case 'f': hi = '\f'; break;
-                        case 'v': hi = '\v'; break;
-                        case 'x': RAD_TRY(parse_hex_escape(2, &hi)); break;
-                        case 'u': RAD_TRY(parse_hex_escape(4, &hi)); break;
-                        default:  hi = (uint8_t)e; break;
-                    }
+                    bool dummy = false;
+                    RAD_TRY(parse_class_escape(false, dst, &dummy, &hi));
                 } else {
                     RAD_TRY(read_utf8_cp(&hi));
                 }
@@ -551,7 +570,8 @@ private:
         if (c == '\\') {
             ++p_;
             if (p_ >= end_) return fail(RAD_E_INVAL, "trailing backslash at end of regex");
-            const char e = s_[p_++];
+            uint32_t e = 0;
+            RAD_TRY(read_utf8_cp(&e));
             switch (e) {
                 case 'd': dst += "[0-9]"; return RAD_OK;
                 case 'D': dst += "[^0-9]"; return RAD_OK;
@@ -568,12 +588,16 @@ private:
                 case 'u': { uint32_t cp = 0; RAD_TRY(parse_hex_escape(4, &cp)); return emit_literal_cp(cp, dst); }
                 case 'b': case 'B': case 'A': case 'Z': case 'z':
                     return fail(RAD_E_UNSUPPORTED,
-                                std::string("zero-width regex assertion \\") + e + " is not supported");
+                                std::string("zero-width regex assertion \\") + (char)e + " is not supported");
                 case '0': case '1': case '2': case '3': case '4':
                 case '5': case '6': case '7': case '8': case '9':
                     return fail(RAD_E_UNSUPPORTED, "regex backreferences are not supported");
                 default:
-                    return emit_literal_cp((uint8_t)e, dst);
+                    if (is_ascii_alpha(e)) {
+                        return fail(RAD_E_UNSUPPORTED,
+                                    std::string("unsupported regex escape \\") + (char)e);
+                    }
+                    return emit_literal_cp(e, dst);
             }
         }
         uint32_t cp = 0;
@@ -655,14 +679,18 @@ int gbnf_ctor(const GrammarSpec& spec, const VocabView& vocab,
         text = std::move(gbnf);
     }
 
+    const std::string root = spec.root.empty() ? "root" : spec.root;
     std::unique_ptr<GbnfGrammar> g;
     int st = RAD_OK;
-    if (spec.program && spec.kind == GrammarKind::Gbnf &&
-        gbnf_program_vocab_fingerprint(*spec.program) == gbnf_vocab_fingerprint(&vocab)) {
+    if (spec.program && spec.text.empty()) {
+        st = GbnfGrammar::create_from_program(spec.program, &vocab, spec.lazy,
+                                              spec.trigger_words, spec.trigger_tokens, &g, err);
+    } else if (spec.program && spec.kind == GrammarKind::Gbnf &&
+               gbnf_program_matches(*spec.program, &vocab, root, text)) {
         st = GbnfGrammar::create_from_program(spec.program, &vocab, spec.lazy,
                                               spec.trigger_words, spec.trigger_tokens, &g, err);
     } else {
-        st = GbnfGrammar::create(text, spec.root.empty() ? "root" : spec.root, &vocab,
+        st = GbnfGrammar::create(text, root, &vocab,
                                  spec.lazy, spec.trigger_words, spec.trigger_tokens, &g, err);
     }
     if (st < 0) return st;

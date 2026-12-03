@@ -885,11 +885,7 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
                 if (!r.sp.stop_token_ids.empty() && g.n_tokens_seen >= (int64_t)r.sp.min_tokens &&
                     std::find(r.sp.stop_token_ids.begin(), r.sp.stop_token_ids.end(),
                               buf[i].token) != r.sp.stop_token_ids.end()) {
-                    g.finish = Finish::Stop;
-                    g.closed = true;
                     stopped_by_token_id = true;
-                    g.sink->request_cancel();
-                    deps_.sched->cancel(g.id);
                     break;
                 }
                 ++g.n_tokens_seen;
@@ -915,7 +911,6 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
                 g.logprobs.push_back(std::move(e));
             }
         }
-        if (stopped_by_token_id) continue;
 
         /* The decoder may have swallowed the stop string itself; the scan below cannot find it
          * in text it was already removed from. */
@@ -937,47 +932,61 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
          *
          * Stop strings deferred past the reasoning block match only after its closer, which is
          * searched incrementally from (closer length - 1) bytes behind the previous end. */
-        size_t floor = 0;
-        if (!r.stops_after.empty()) {
-            if (g.stops_floor == std::string::npos) {
-                const size_t n = r.stops_after.size();
-                const size_t from = g.closer_scanned >= n ? g.closer_scanned - n + 1 : 0;
-                const size_t m = g.text.find(r.stops_after, from);
-                g.closer_scanned = g.text.size();
-                if (m != std::string::npos) g.stops_floor = m + n;
+        auto scan_stops = [&]() -> bool {
+            size_t floor = 0;
+            if (!r.stops_after.empty()) {
+                if (g.stops_floor == std::string::npos) {
+                    const size_t cn = r.stops_after.size();
+                    const size_t from = g.closer_scanned >= cn ? g.closer_scanned - cn + 1 : 0;
+                    const size_t m = g.text.find(r.stops_after, from);
+                    g.closer_scanned = g.text.size();
+                    if (m != std::string::npos) g.stops_floor = m + cn;
+                }
+                floor = g.stops_floor;
             }
-            floor = g.stops_floor;
-        }
-        if (maxstop && floor != std::string::npos && g.stop_cut == std::string::npos &&
-            !g.text.empty()) {
-            size_t start = g.scanned >= maxstop ? g.scanned - maxstop + 1 : 0;
-            if (start < floor) start = floor;
-            for (const auto& s : r.stop) {
-                if (s.empty()) continue;
-                size_t at = g.text.find(s, start);
-                if (at != std::string::npos && (g.stop_cut == std::string::npos || at < g.stop_cut)) {
-                    g.stop_cut = at;
-                    g.stop_word = s;
+            if (maxstop && floor != std::string::npos && g.stop_cut == std::string::npos &&
+                !g.text.empty()) {
+                size_t start = g.scanned >= maxstop ? g.scanned - maxstop + 1 : 0;
+                if (start < floor) start = floor;
+                for (const auto& s : r.stop) {
+                    if (s.empty()) continue;
+                    size_t at = g.text.find(s, start);
+                    if (at != std::string::npos && (g.stop_cut == std::string::npos || at < g.stop_cut)) {
+                        g.stop_cut = at;
+                        g.stop_word = s;
+                    }
+                }
+                g.scanned = g.text.size();
+                if (g.stop_cut != std::string::npos) {
+                    g.text.resize(g.stop_cut);
+                    g.finish = Finish::StopString;
+                    g.closed = true;
+                    progress = true;
+                    /* No further token reaches the client, so free its blocks now (spec §14). */
+                    g.sink->request_cancel();
+                    deps_.sched->cancel(g.id);
+                    return true;
                 }
             }
-            g.scanned = g.text.size();
-            if (g.stop_cut != std::string::npos) {
-                g.text.resize(g.stop_cut);
-                g.finish = Finish::StopString;
-                g.closed = true;
+            return false;
+        };
+        if (scan_stops()) continue;
+
+        if (finished || stopped_by_token_id) {
+            std::string tail = g.detok->flush();
+            if (!tail.empty()) {
+                g.text += tail;
                 progress = true;
-                /* No further token reaches the client, so free its blocks now (spec §14). */
+                if (scan_stops()) continue;
+            }
+            if (stopped_by_token_id) {
+                g.finish = Finish::Stop;
                 g.sink->request_cancel();
                 deps_.sched->cancel(g.id);
-                continue;
+            } else {
+                g.finish = g.sink->finish_reason();
+                if (g.sink->overflowed()) metrics_.observe_overflow();
             }
-        }
-
-        if (finished) {
-            std::string tail = g.detok->flush();
-            if (!tail.empty()) { g.text += tail; progress = true; }
-            g.finish = g.sink->finish_reason();
-            if (g.sink->overflowed()) metrics_.observe_overflow();
             g.closed = true;
             progress = true;
         }
@@ -1908,6 +1917,8 @@ int Server::ttc_start_judge(const OaiRequest& r, TtcMode mode,
     judge_req->sp.top_k = 1;
     judge_req->sp.top_p = 1.0f;
     judge_req->sp.min_p = 0.0f;
+    judge_req->sp.min_tokens = 0;
+    judge_req->sp.stop_token_ids.clear();
     judge_req->sp.grammar = critic_gbnf;
     judge_req->sp.grammar_program.reset();
     judge_req->sp.grammar_lazy = false;
@@ -1938,7 +1949,8 @@ int Server::ttc_start_judge(const OaiRequest& r, TtcMode mode,
                 judge_req->sp.grammar = render.grammar;
                 judge_req->sp.grammar_lazy = render.grammar_lazy;
                 judge_req->sp.grammar_triggers = render.grammar_triggers;
-                judge_req->sp.grammar_prefix = render.generation_prompt;
+                judge_req->sp.grammar_prefix =
+                    render.grammar_raw ? std::string() : render.generation_prompt;
             }
         }
     }
@@ -2016,6 +2028,8 @@ int Server::ttc_start_patch(const OaiRequest& r, std::string_view route_name,
 
     patch_req->sp = r.sp;
     patch_req->sp.temp = std::min(r.sp.temp, 0.2f);
+    patch_req->sp.min_tokens = 0;
+    patch_req->sp.stop_token_ids.clear();
     patch_req->sp.grammar.clear();
     patch_req->sp.grammar_program.reset();
     patch_req->sp.grammar_lazy = false;
@@ -2103,6 +2117,8 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
     /* Preserve user's structured-output grammar and use low temperature for crisp synthesis. */
     refine_req->sp = r.sp;
     refine_req->sp.temp = std::min(r.sp.temp, 0.3f);
+    refine_req->sp.min_tokens = 0;
+    refine_req->sp.stop_token_ids.clear();
 
     std::string rendered;
     if (deps_.chat) {
@@ -2125,17 +2141,19 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
             }
             if (render.think_starts_open && !render.think_close.empty())
                 refine_req->stops_after = render.think_close;
-            if (!render.grammar.empty()) {
-                refine_req->sp.grammar = render.grammar;
-                refine_req->sp.grammar_lazy = render.grammar_lazy;
-                refine_req->sp.grammar_triggers = render.grammar_triggers;
-                refine_req->sp.grammar_prefix = render.generation_prompt;
+            if (!render.grammar.empty() && !render.grammar_raw) {
+                std::shared_ptr<const GbnfProgram> compiled;
+                bool ok = true;
                 if (deps_.grammar) {
                     std::string gwhy;
-                    if (deps_.grammar->compile(refine_req->sp.grammar,
-                                               &refine_req->sp.grammar_program, gwhy) < 0) {
-                        refine_req->sp.grammar_program = r.sp.grammar_program;
-                    }
+                    ok = deps_.grammar->compile(render.grammar, &compiled, gwhy) >= 0;
+                }
+                if (ok) {
+                    refine_req->sp.grammar = render.grammar;
+                    refine_req->sp.grammar_lazy = render.grammar_lazy;
+                    refine_req->sp.grammar_triggers = render.grammar_triggers;
+                    refine_req->sp.grammar_prefix = render.generation_prompt;
+                    refine_req->sp.grammar_program = std::move(compiled);
                 }
             }
         }

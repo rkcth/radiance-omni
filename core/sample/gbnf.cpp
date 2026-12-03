@@ -181,23 +181,31 @@ struct ProgramKey {
     uint64_t    vocab_fp = 0;
     std::string root;
     std::string text;
-    uint64_t    hash = 0;
+    uint64_t    hash  = 0;
+    uint64_t    hash2 = 0;
 
     static ProgramKey make(uint64_t fp, const std::string& r, const std::string& t) {
         ProgramKey k;
         k.vocab_fp = fp;
         k.root = r;
         k.text = t;
-        uint64_t h = mix64(fp ^ 0x517cc1b727220a95ull);
-        h = fnv1a_bytes(h, r.data(), r.size());
-        h = mix64(h ^ (uint64_t)r.size());
-        h = fnv1a_bytes(h, t.data(), t.size());
-        k.hash = mix64(h ^ (uint64_t)t.size());
+        uint64_t h1 = mix64(fp ^ 0x517cc1b727220a95ull);
+        h1 = fnv1a_bytes(h1, r.data(), r.size());
+        h1 = mix64(h1 ^ (uint64_t)r.size());
+        h1 = fnv1a_bytes(h1, t.data(), t.size());
+        k.hash = mix64(h1 ^ (uint64_t)t.size());
+
+        uint64_t h2 = mix64(fp ^ 0x9e3779b97f4a7c15ull);
+        h2 = fnv1a_bytes(h2 ^ 0xa0761d6478bd642full, t.data(), t.size());
+        h2 = mix64(h2 ^ (uint64_t)t.size());
+        h2 = fnv1a_bytes(h2 ^ 0xe7037ed1a0b428dbull, r.data(), r.size());
+        k.hash2 = mix64(h2 ^ (uint64_t)r.size());
         return k;
     }
 
     bool operator==(const ProgramKey& o) const {
-        return hash == o.hash && vocab_fp == o.vocab_fp && root == o.root && text == o.text;
+        return hash == o.hash && hash2 == o.hash2 && vocab_fp == o.vocab_fp &&
+               root == o.root && text == o.text;
     }
 };
 
@@ -220,9 +228,7 @@ struct VocabGbnf {
      * `max_entries` / `max_bytes` most recently used programs in O(1) while keeping weak
      * references to any evicted program still held by an in-flight request, so active requests
      * always share one compiled program and the scheduler thread never recompiles. */
-    struct Cached;
-    using ProgramMap = std::unordered_map<ProgramKey, Cached, ProgramKeyHash>;
-    using LruList    = std::list<ProgramMap::value_type*>;
+    using LruList = std::list<const ProgramKey*>;
 
     struct Cached {
         std::shared_ptr<const GbnfProgram> pinned;
@@ -231,6 +237,8 @@ struct VocabGbnf {
         bool                               in_lru = false;
         LruList::iterator                  lru_it;
     };
+
+    using ProgramMap = std::unordered_map<ProgramKey, Cached, ProgramKeyHash>;
 
     ProgramMap programs;
     LruList    lru;
@@ -1009,10 +1017,16 @@ struct GbnfProgram {
     gbnf::MaskPlanPtr  plan;                 /* see gbnf_mask.cpp */
     GbnfProgramInfo    info;
     uint64_t           vocab_fingerprint = 0;
+    std::string        source_root;
+    size_t             source_len   = 0;
+    uint64_t           source_hash1 = 0;
+    uint64_t           source_hash2 = 0;
 
-    /* Masks computed rather than served from the memo below (the sampler's instrument). Atomic
-     * because it is used outside the lock; relaxed because nothing is ordered against it. */
+    /* Masks computed rather than served from the memo below (the sampler's instrument), and total
+     * byte footprint of the mask memo (so the LRU cache byte bound covers runtime mask growth).
+     * Atomic because both are read outside `mu`. */
     mutable std::atomic<uint64_t>   computed{0};
+    mutable std::atomic<size_t>     memo_bytes{0};
 
     /* The mask cache is shared by every rank's thread. Masks are a few KiB, copied out under the
      * lock and computed outside it; two threads racing on one state both compute the same mask,
@@ -1038,15 +1052,22 @@ struct GbnfProgram {
 
     void store(const GbnfState& k, const uint32_t* src, int64_t n_words) const {
         std::lock_guard<std::mutex> lk(mu);
+        size_t cur = memo_bytes.load(std::memory_order_relaxed);
         if (masks.size() >= kMaxMasks && !masks.count(k)) {
             auto victim = masks.begin();
             for (auto it = masks.begin(); it != masks.end(); ++it)
                 if (it->second.used < victim->second.used) victim = it;
+            const size_t vbytes = victim->second.mask.size() * sizeof(uint32_t);
+            cur = (cur >= vbytes) ? (cur - vbytes) : 0;
             masks.erase(victim);
         }
         Entry& e = masks[k];
+        const size_t prev_bytes = e.mask.size() * sizeof(uint32_t);
+        const size_t next_bytes = (size_t)n_words * sizeof(uint32_t);
         e.mask.assign(src, src + n_words);
         e.used = ++clock;
+        cur = (cur >= prev_bytes ? cur - prev_bytes : 0) + next_bytes;
+        memo_bytes.store(cur, std::memory_order_relaxed);
     }
 };
 
@@ -1055,41 +1076,81 @@ const GbnfRuleSet& gbnf::program_rules(const GbnfProgram& p) { return p.rules; }
 GbnfProgramInfo gbnf_program_info(const GbnfProgram& p) { return p.info; }
 uint64_t gbnf_program_vocab_fingerprint(const GbnfProgram& p) { return p.vocab_fingerprint; }
 
+bool gbnf_program_matches(const GbnfProgram& p, const VocabView* vocab,
+                          const std::string& root, const std::string& text) {
+    if (!vocab) return false;
+    const uint64_t fp = gbnf_vocab_fingerprint(vocab);
+    if (p.vocab_fingerprint != fp) return false;
+    const std::string eff_root = root.empty() ? "root" : root;
+    if (p.source_root != eff_root || p.source_len != text.size()) return false;
+    const ProgramKey k = ProgramKey::make(fp, eff_root, text);
+    return p.source_hash1 == k.hash && p.source_hash2 == k.hash2;
+}
+
 namespace {
 
-/* Pin `it` as most recently used in O(1). Caller holds C.mu. */
+size_t cache_entry_bytes(const ProgramKey& k, const GbnfProgram& p) {
+    return k.root.size() + k.text.size() + p.info.bytes +
+           p.memo_bytes.load(std::memory_order_relaxed);
+}
+
+/* Recompute `C.pinned_bytes` from live pinned entries so mask-memo growth after pinning is always
+ * accounted for against `C.max_bytes`. Caller holds C.mu. */
+void cache_refresh_bytes(VocabGbnf& C) {
+    size_t total = 0;
+    for (const ProgramKey* kp : C.lru) {
+        auto it = C.programs.find(*kp);
+        if (it == C.programs.end() || !it->second.pinned) continue;
+        const size_t b = cache_entry_bytes(it->first, *it->second.pinned);
+        it->second.bytes = b;
+        total += b;
+    }
+    C.pinned_bytes = total;
+}
+
+/* Pin `it` as most recently used in O(1) with strong exception safety. Caller holds C.mu. */
 void cache_pin(VocabGbnf& C, VocabGbnf::ProgramMap::iterator it,
                const std::shared_ptr<const GbnfProgram>& p) {
     VocabGbnf::Cached& e = it->second;
+    const size_t bytes = cache_entry_bytes(it->first, *p);
     if (e.in_lru) {
+        if (C.pinned_bytes >= e.bytes) C.pinned_bytes -= e.bytes;
+        else C.pinned_bytes = 0;
+        e.bytes = bytes;
+        C.pinned_bytes += bytes;
         C.lru.splice(C.lru.begin(), C.lru, e.lru_it);
         return;
     }
-    e.pinned = p;
-    e.bytes  = p->info.bytes;
-    C.pinned_bytes += e.bytes;
-    C.lru.push_front(&*it);
+    /* Allocate the list node before mutating cache state so bad_alloc leaves state unchanged. */
+    VocabGbnf::LruList node(1, &it->first);
+    C.lru.splice(C.lru.begin(), node);
     e.lru_it = C.lru.begin();
     e.in_lru = true;
+    e.pinned = p;
+    e.bytes  = bytes;
+    C.pinned_bytes += bytes;
 }
 
-/* Unpin least recently used programs past either cap in O(1) per victim, and periodically reap
- * expired weak entries. Caller holds C.mu. */
+/* Unpin least recently used programs past either cap in O(1) per victim, and reap expired weak
+ * entries promptly. Caller holds C.mu. */
 void cache_trim(VocabGbnf& C) {
+    if (!C.lru.empty()) cache_refresh_bytes(C);
     while (!C.lru.empty() &&
            (C.lru.size() > C.max_entries ||
             (C.pinned_bytes > C.max_bytes && (C.max_bytes == 0 || C.lru.size() > 1)))) {
-        VocabGbnf::ProgramMap::value_type* node = C.lru.back();
+        const ProgramKey* kp = C.lru.back();
         C.lru.pop_back();
-        VocabGbnf::Cached& e = node->second;
+        auto it = C.programs.find(*kp);
+        if (it == C.programs.end()) continue;
+        VocabGbnf::Cached& e = it->second;
         e.in_lru = false;
         if (C.pinned_bytes >= e.bytes) C.pinned_bytes -= e.bytes;
         else C.pinned_bytes = 0;
         e.pinned.reset();
         ++C.evictions;
-        if (e.alive.expired()) C.programs.erase(node->first);
+        if (e.alive.expired()) C.programs.erase(it);
     }
-    if (C.programs.size() > C.max_entries * 2 + 64) {
+    if (C.programs.size() > C.max_entries + 16) {
         for (auto it = C.programs.begin(); it != C.programs.end();) {
             if (!it->second.in_lru && it->second.alive.expired()) it = C.programs.erase(it);
             else ++it;
@@ -1166,14 +1227,17 @@ void gbnf_cache_clear(const VocabView* vocab) {
 static int program_for_impl(const std::string& text, const std::string& root,
                             const VocabView* vocab, std::shared_ptr<const GbnfProgram>* out,
                             std::string* err) {
-    /* Keyed on (vocab_fingerprint, root, text) inside the vocabulary's own bounded LRU cache. */
+    /* Keyed on (vocab_fingerprint, root, text) inside the vocabulary's own bounded LRU cache.
+     * Compute the key outside `C.mu` so large grammar texts do not contend on the cache lock. */
     VocabGbnf& C = gbnf_cache_for(vocab);
     uint64_t fp = 0;
-    ProgramKey key;
     {
         std::lock_guard<std::mutex> lk(C.mu);
         fp = vocab_fp_locked(C, vocab);
-        key = ProgramKey::make(fp, root, text);
+    }
+    ProgramKey key = ProgramKey::make(fp, root, text);
+    {
+        std::lock_guard<std::mutex> lk(C.mu);
         if (auto hit = cache_find(C, key)) {
             ++C.hits;
             *out = std::move(hit);
@@ -1223,6 +1287,10 @@ static int program_for_impl(const std::string& text, const std::string& root,
      * them. */
     auto p = std::make_shared<GbnfProgram>();
     p->vocab_fingerprint = fp;
+    p->source_root       = root;
+    p->source_len        = text.size();
+    p->source_hash1      = key.hash;
+    p->source_hash2      = key.hash2;
     for (const GbnfRule& r : parser.rules()) {
         p->rules.start.push_back((uint32_t)p->rules.elems.size());
         p->rules.elems.insert(p->rules.elems.end(), r.begin(), r.end());
@@ -1347,7 +1415,7 @@ int GbnfGrammar::create(const std::string& text, const std::string& root, const 
                         const std::vector<std::string>& trigger_words,
                         const std::vector<int32_t>& trigger_tokens,
                         std::unique_ptr<GbnfGrammar>* out, std::string* err) {
-    if (!out) return RAD_E_INVAL;
+    if (!out || !vocab) return RAD_E_INVAL;
     /* A lazy grammar constrains nothing until a trigger fires, so without one it never would. */
     if (lazy && trigger_words.empty() && trigger_tokens.empty()) {
         if (err) *err = "a lazy grammar needs at least one word or token trigger; without one it "

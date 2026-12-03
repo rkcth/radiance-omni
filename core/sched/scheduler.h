@@ -166,6 +166,9 @@ struct SchedReq {
      * Once this reaches cfg_.cache_aware_max_skips, the request is pinned at strict FIFO front so
      * no waiting request can ever be starved. */
     int32_t  cache_skips = 0;
+    /* Memoized prefix probe result for the last observed IPrefixCache::cache_generation(). */
+    uint64_t probe_gen        = 0;
+    int32_t  probe_hit_cached = 0;
 
     /* The whole sequence is prompt ++ output; n_computed indexes into it. */
     int64_t  seq_len() const {
@@ -1057,8 +1060,14 @@ private:
     float cached_kv_utilisation() const;
     /* Reorder up to the first cfg_.cache_aware_window eligible same-priority, non-preempted
      * waiting requests by deepest prefix-cache hit when KV pool utilisation >= threshold.
-     * Returns the window size that was reordered (0 if no reorder occurred). */
-    size_t apply_cache_aware_window();
+     * Returns the reordered range and original front slot (empty if no reorder occurred). */
+    struct CacheWindowResult {
+        size_t  start = 0;
+        size_t  end   = 0;
+        int32_t orig_front_slot = -1;
+        bool    active() const { return end > start; }
+    };
+    CacheWindowResult apply_cache_aware_window();
     /* RAD_OK, or a negative status when the request cannot be admitted now, nor anything behind
      * it. `reserve`: tokens of the step to leave for the requests queued behind this one
      * (--busy-prefill-chunk; busy_cap); 0 plans the chunk on the whole budget. */
@@ -1071,8 +1080,9 @@ private:
     std::vector<size_t> took_;
     /* Pre-reserved scratch for --cache-aware-window so the step path allocates nothing. */
     struct CacheWindowEntry {
-        int32_t slot = -1;
-        int32_t hit  = 0;
+        int32_t  slot     = -1;
+        int32_t  hit      = 0;
+        uint32_t orig_idx = 0;
     };
     std::vector<CacheWindowEntry> cache_win_;
     std::vector<int32_t>          admitted_slots_;

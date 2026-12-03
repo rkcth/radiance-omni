@@ -215,7 +215,9 @@ struct IPrefixCache {
                             const HitCap* cap) const = 0;
     /* Side-effect-free probe returning reusable prefix tokens for cache-aware admission window
      * ordering. Must not touch LRU order, stats, or checkpoint ownership. */
-    virtual int32_t probe_hit(const Request& r) const { (void)r; return 0; }
+    virtual int32_t  probe_hit(const Request& r) const { (void)r; return 0; }
+    /* Monotonic cache mutation generation (0 = unversioned / always re-probe). */
+    virtual uint64_t cache_generation() const { return 0; }
     virtual const std::vector<int32_t>& cached_groups() const = 0;
     /* The drafter's refill window (Scheduler::init): retention keeps a snapshot that deep below a
      * session's tip, so a refill-capped hit has one to end on (PrefixCache::set_drafter_floor). */
@@ -565,6 +567,7 @@ struct PCBinding final : IPrefixCache {
         media_keys(r, &mm_, salt_id);
         return m->probe_hit_tokens(r.prompt, mm_);
     }
+    uint64_t cache_generation() const override { return m->cache_generation(); }
 
     /* Installed by the engine when the idle tiers are on; empty otherwise. */
     std::function<RestoreResult(const Request&, bool whole_only)> restore_fn;

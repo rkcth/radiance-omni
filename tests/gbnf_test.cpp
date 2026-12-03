@@ -2358,6 +2358,100 @@ TEST(grammar_from_choice_and_regex_lower_to_valid_gbnf) {
         CHECK(grammar_from_regex("(a)\\1", &gbnf, &err) < 0);
         CHECK(grammar_from_regex("[z-a]", &gbnf, &err) < 0);
         CHECK(grammar_from_choice({}, &gbnf, &err) < 0);
+        /* Unknown ASCII alphabetic escapes must fail closed rather than becoming literals. */
+        CHECK(grammar_from_regex("\\h", &gbnf, &err) < 0);
+        CHECK(grammar_from_regex("\\e", &gbnf, &err) < 0);
+        CHECK(grammar_from_regex("\\a", &gbnf, &err) < 0);
+        CHECK(grammar_from_regex("\\G", &gbnf, &err) < 0);
+        CHECK(grammar_from_regex("\\K", &gbnf, &err) < 0);
+        CHECK(grammar_from_regex("\\Qabc\\E", &gbnf, &err) < 0);
+        CHECK(grammar_from_regex("[\\h]", &gbnf, &err) < 0);
+    }
+
+    /* Escaped caret inside character class must match literal '^', NOT negate the class;
+     * real negated class [^a] still negates; [\b] matches backspace 0x08; escaped UTF-8 works. */
+    {
+        auto check_regex = [&](const std::string& pat, const std::string& s, bool expect_ok) {
+            std::string gbnf, err;
+            REQUIRE_EQ(grammar_from_regex(pat, &gbnf, &err), RAD_OK);
+            std::unique_ptr<GbnfGrammar> g;
+            REQUIRE_EQ(GbnfGrammar::create(gbnf, "root", &bv->v, false, {}, {}, &g, &err), RAD_OK);
+            const int rc = g->accept_str(s);
+            if (expect_ok) {
+                CHECK_OK(rc);
+                CHECK(g->complete());
+            } else {
+                CHECK(rc < 0 || !g->complete());
+            }
+        };
+        check_regex("[\\^a]", "^", true);
+        check_regex("[\\^a]", "a", true);
+        check_regex("[\\^a]", "b", false);
+        check_regex("[\\^]", "^", true);
+        check_regex("[\\^]", "a", false);
+        check_regex("[^a]", "b", true);
+        check_regex("[^a]", "^", true);
+        check_regex("[^a]", "a", false);
+        check_regex("[\\b]", std::string(1, '\x08'), true);
+        check_regex("[\\b]", "b", false);
+        check_regex("\\\xc3\xa9", "\xc3\xa9", true);
+        check_regex("\\\xc3\xa9", "e", false);
+    }
+}
+
+TEST(grammar_create_validates_precompiled_program_identity_and_vocab) {
+    auto bv1 = bpe_like(101, 800);
+    auto bv2 = bpe_like(103, 1200);
+    bv2->v.add("__distinct_vocab_103__");
+    REQUIRE(bv1 != nullptr && bv2 != nullptr);
+
+    const std::string g_alpha = "root ::= \"alpha\"\n";
+    const std::string g_beta  = "root ::= \"beta\"\n";
+    std::shared_ptr<const GbnfProgram> p_alpha;
+    std::string err;
+    REQUIRE_EQ(gbnf_compile(g_alpha, "root", &bv1->v, &p_alpha, &err), RAD_OK);
+    REQUIRE(p_alpha != nullptr);
+    CHECK(gbnf_program_matches(*p_alpha, &bv1->v, "root", g_alpha));
+    CHECK(!gbnf_program_matches(*p_alpha, &bv1->v, "root", g_beta));
+    CHECK(!gbnf_program_matches(*p_alpha, &bv1->v, "other", g_alpha));
+    CHECK(!gbnf_program_matches(*p_alpha, &bv2->v, "root", g_alpha));
+
+    /* If spec.text differs from spec.program, grammar_create must NOT silently run the stale
+     * program: it compiles spec.text instead. */
+    {
+        GrammarSpec spec;
+        spec.kind    = GrammarKind::Gbnf;
+        spec.text    = g_beta;
+        spec.program = p_alpha;
+        std::unique_ptr<GrammarBackend> gb;
+        REQUIRE_EQ(grammar_create(spec, bv1->v, &gb, &err), RAD_OK);
+        const int64_t n_words = bitmask_words(bv1->v.n_tokens());
+        std::vector<uint32_t> mask((size_t)n_words, 0);
+        REQUIRE_EQ(gb->fill_mask(mask.data(), n_words), RAD_OK);
+        /* Token 'b' must be allowed, and token 'a' must NOT be allowed at position 0. */
+        int32_t tok_a = -1, tok_b = -1;
+        for (int32_t id = 0; id < bv1->v.n_tokens(); ++id) {
+            if (bv1->v.token_piece(id) == "a") tok_a = id;
+            if (bv1->v.token_piece(id) == "b") tok_b = id;
+        }
+        REQUIRE(tok_a >= 0 && tok_b >= 0);
+        CHECK((mask[(size_t)(tok_b >> 5)] & (1u << (tok_b & 31))) != 0);
+        CHECK((mask[(size_t)(tok_a >> 5)] & (1u << (tok_a & 31))) == 0);
+    }
+
+    /* Empty spec.text + mismatched vocab must return RAD_E_STATE, not RAD_E_FORMAT. */
+    {
+        GrammarSpec spec;
+        spec.kind    = GrammarKind::Gbnf;
+        spec.program = p_alpha;
+        std::unique_ptr<GrammarBackend> gb;
+        CHECK_EQ(grammar_create(spec, bv2->v, &gb, &err), RAD_E_STATE);
+    }
+
+    /* Null vocab passed to GbnfGrammar::create returns RAD_E_INVAL cleanly. */
+    {
+        std::unique_ptr<GbnfGrammar> g;
+        CHECK_EQ(GbnfGrammar::create(g_alpha, "root", nullptr, false, {}, {}, &g, &err), RAD_E_INVAL);
     }
 }
 

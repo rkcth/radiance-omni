@@ -747,6 +747,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
             hres.set_header("Access-Control-Allow-Origin", "*");
             hres.set_header("Access-Control-Allow-Headers", kCorsHeaders);
             hres.set_header("Access-Control-Allow-Methods", kCorsMethods);
+            hres.set_header("Access-Control-Expose-Headers", "X-Radiance-Ignored-Fields");
         }
         /* The probe paths and the dashboard page are exempt. A load balancer cannot send a
          * bearer token, and a browser opening the page cannot send a header; the page holds no

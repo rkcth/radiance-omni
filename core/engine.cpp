@@ -2992,22 +2992,28 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
                 RAD_TRY(accept_greedy(e.draft, e.n_spec, &so.rows[(size_t)so.first_row[i]], out,
                                       &acc));
 
-            /* Truncated at the first end-of-generation or per-request stop token, so `accepted`
-             * and `token` (which drive the KV rollback, the conv cursor and the emitted text) say
-             * how far the step really got. */
-            auto is_stop_tok = [&](int32_t t) {
-                if (vocab_ && vocab_->is_eog(t)) return true;
-                if (e.req) {
-                    for (int32_t sid : e.req->sp.stop_token_ids)
-                        if (sid == t) return true;
-                }
+            /* Truncated at the first end-of-generation token or active per-request stop token
+             * (once `min_tokens` has been reached), so `accepted` and `token` (which drive the KV
+             * rollback, the conv cursor and the emitted text) say how far the step really got.
+             * `so.eos[i]` stays strictly `is_eog`; `Scheduler::commit` handles `stop_token_ids`
+             * independently of `ignore_eos` and grammar `min_tokens` suppression. */
+            const int64_t out_before = e.req ? (int64_t)e.req->output.size() : 0;
+            const int64_t min_toks   = e.req ? (int64_t)e.req->sp.min_tokens : 0;
+            auto is_stop_id = [&](int32_t t) {
+                if (!e.req) return false;
+                for (int32_t sid : e.req->sp.stop_token_ids)
+                    if (sid == t) return true;
                 return false;
             };
-            acc = accept_cut_at_eog(out, acc, is_stop_tok);
+            for (int32_t k = 0; k < acc; ++k) {
+                const bool eog = vocab_ && vocab_->is_eog(out[k]);
+                const bool stop_hit = out_before + k >= min_toks && is_stop_id(out[k]);
+                if (eog || stop_hit) { acc = k; break; }
+            }
 
             so.accepted[i] = acc;
             so.token[i]    = out[acc];
-            so.eos[i]      = is_stop_tok(so.token[i]) ? 1 : 0;
+            so.eos[i]      = (vocab_ && vocab_->is_eog(so.token[i])) ? 1 : 0;
             if (tree) {
                 if (so.path.empty()) so.path.assign(plan.e.size() * RAD_SCHED_MAX_SPEC, 0);
                 for (int32_t t = 0; t < acc; ++t) so.path[i * RAD_SCHED_MAX_SPEC + t] = path[t];
@@ -3044,14 +3050,7 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
             continue;
         }
         so.token[i] = so.rows[(size_t)so.first_row[i]];
-        {
-            bool is_stop = vocab_ && vocab_->is_eog(so.token[i]);
-            if (!is_stop && e.req) {
-                for (int32_t sid : e.req->sp.stop_token_ids)
-                    if (sid == so.token[i]) { is_stop = true; break; }
-            }
-            so.eos[i] = is_stop ? 1 : 0;
-        }
+        so.eos[i]   = (vocab_ && vocab_->is_eog(so.token[i])) ? 1 : 0;
         if (e.req && e.req->sp.n_probs >= 0)
             RAD_TRY(row_logprobs(so, so.first_row[i], so.token[i]));
         /* Advance the grammar on every rank: each builds the mask for its own vocabulary shard from

@@ -316,6 +316,8 @@ GbnfProgramInfo gbnf_program_info(const GbnfProgram& p);
 /* Content fingerprint of the vocabulary a program was compiled against. */
 uint64_t gbnf_vocab_fingerprint(const VocabView* vocab);
 uint64_t gbnf_program_vocab_fingerprint(const GbnfProgram& p);
+bool     gbnf_program_matches(const GbnfProgram& p, const VocabView* vocab,
+                              const std::string& root, const std::string& text);
 
 /* Compiled-grammar program LRU cache inspection and bounds (per vocabulary). */
 GbnfCacheStats gbnf_cache_stats(const VocabView* vocab);

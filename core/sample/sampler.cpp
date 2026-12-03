@@ -1263,10 +1263,8 @@ void Sampler::suppress_unless_empty(DeviceSampleParams& p, int64_t row,
 
     /* Existing mask (grammar / suppress_tokens): test whether clearing `ids` leaves at least one
      * admissible token; if not, restore the masked bits so the row stays valid. */
-    std::vector<int32_t> cleared_local;
-    std::vector<int32_t> cleared_full;
-    cleared_local.reserve(ids.size());
-    if (vocab_parallel()) cleared_full.reserve(ids.size());
+    cleared_local_.clear();
+    cleared_full_.clear();
 
     for (int32_t id : ids) {
         if (id < 0 || id >= cfg_.n_vocab) continue;
@@ -1275,14 +1273,14 @@ void Sampler::suppress_unless_empty(DeviceSampleParams& p, int64_t row,
             const uint32_t bit = 1u << (uint32_t)(at & 31);
             if (dst[at >> 5] & bit) {
                 dst[at >> 5] &= ~bit;
-                cleared_local.push_back((int32_t)at);
+                cleared_local_.push_back((int32_t)at);
             }
         }
         if (vocab_parallel() && (size_t)(id >> 5) < mask_full_.size()) {
             const uint32_t bit = 1u << (uint32_t)(id & 31);
             if (mask_full_[(size_t)(id >> 5)] & bit) {
                 mask_full_[(size_t)(id >> 5)] &= ~bit;
-                cleared_full.push_back(id);
+                cleared_full_.push_back(id);
             }
         }
     }
@@ -1291,8 +1289,8 @@ void Sampler::suppress_unless_empty(DeviceSampleParams& p, int64_t row,
         ? has_any_bit(mask_full_.data(), cfg_.n_vocab)
         : has_any_bit(dst, cfg_.n_vocab_local);
     if (!ok) {
-        for (int32_t at : cleared_local) dst[at >> 5] |= 1u << (uint32_t)(at & 31);
-        for (int32_t id : cleared_full)  mask_full_[(size_t)(id >> 5)] |= 1u << (uint32_t)(id & 31);
+        for (int32_t at : cleared_local_) dst[at >> 5] |= 1u << (uint32_t)(at & 31);
+        for (int32_t id : cleared_full_)  mask_full_[(size_t)(id >> 5)] |= 1u << (uint32_t)(id & 31);
     }
 }
 

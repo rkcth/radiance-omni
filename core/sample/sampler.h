@@ -387,6 +387,10 @@ private:
     /* The whole-vocabulary mask the grammar fills, from which this rank's shard is cut. Used
      * only when the head is sharded; see declare(). */
     std::vector<uint32_t> mask_full_;
+    /* Reusable rollback scratch for suppress_unless_empty() so min_tokens masking allocates
+     * nothing on the step path. */
+    std::vector<int32_t>  cleared_local_;
+    std::vector<int32_t>  cleared_full_;
 
     /* Debug-level timing of the grammar mask, build_step and accept_token. The mask walk is
        scheduler-thread work that can set the step time of a constrained request. */

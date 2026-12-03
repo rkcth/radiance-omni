@@ -11746,3 +11746,124 @@ TEST(cache_aware_admission_never_starves_cold_waiters) {
     f.commit_plain(9);
     (void)holder;
 }
+
+/* Regression: a promoted younger warm request that cannot fit must fall back to FIFO in the SAME
+ * step so an older cold waiter that fits is never stalled (neither under --prefill-room-gate nor
+ * under default admission). */
+TEST(cache_aware_admission_falls_back_to_fifo_when_promoted_warm_cannot_fit) {
+    for (int gate = 0; gate < 2; ++gate) {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = (gate != 0);
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.50;
+        f.cfg.cache_aware_max_skips = 3;
+        CHECK_OK(f.start());
+
+        /* Holder takes 14/20 = 70% blocks (>= 50% threshold), leaving 6 blocks free. */
+        const uint64_t holder = f.submit(224, 32);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+
+        /* Older cold request A (32 tok = 2 blocks) FITS now. Younger warm request B (160 tok = 10
+         * blocks, only 16 tok cached -> needs 9 fresh blocks > 6 free) does NOT fit now. */
+        const uint64_t cold_a = f.submit(32, 4);
+        const uint64_t warm_b = f.submit(160, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm_b ? 16 : 0; };
+        f.pc.attn = 16;
+        f.pc.lin  = 16;
+        f.pc.src  = 1;
+
+        REQUIRE(f.sch.step() != nullptr);
+        /* B was tried first, failed to fit, and FIFO fallback immediately admitted A in the same
+         * step! */
+        CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Waiting);
+        f.commit_plain(7);
+        (void)holder;
+    }
+}
+
+/* Regression: when running == admit_cap (no admission possible), the cache-aware window does zero
+ * probes; and when reordering DOES run on the step path, it performs zero heap allocations. */
+TEST(cache_aware_admission_skips_probes_when_full_and_does_not_allocate) {
+    /* 1. Zero probes when running == admit_cap. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 2;
+        f.cfg.prefix_cache = true;
+        f.cfg.cache_aware_window = 8;
+        f.cfg.cache_aware_threshold = 0.50;
+        CHECK_OK(f.start());
+
+        const uint64_t h1 = f.submit(192, 32); /* 12/20 = 60% util >= 50% */
+        const uint64_t h2 = f.submit(16, 32);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        CHECK_EQ(f.sch.metrics().running, 2); /* at admit_cap */
+
+        const uint64_t w1 = f.submit(32, 4);
+        const uint64_t w2 = f.submit(32, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == w2 ? 16 : 0; };
+
+        for (int step = 0; step < 5; ++step) {
+            REQUIRE(f.sch.step() != nullptr);
+            f.commit_plain(7);
+        }
+        CHECK_EQ(f.sch.metrics().cache_aware_probes, 0);
+        (void)h1; (void)h2; (void)w1;
+    }
+
+    /* 2. Zero heap allocations during cache-aware window reorder + FIFO fallback on the step path. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = true;
+        f.cfg.cache_aware_window = 8;
+        f.cfg.cache_aware_threshold = 0.50;
+        CHECK_OK(f.start());
+
+        /* Holder occupies 18/20 = 90% blocks (>= 50% threshold), leaving only 2 blocks free. */
+        const uint64_t holder = f.submit(288, 32);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+
+        /* Queue 4 waiters that each need 4 blocks (do not fit yet), with warm ones behind cold
+         * ones so apply_cache_aware_window() actively probes, reorders with std::sort, tries the
+         * promoted warm waiter (room_wait_), and falls back to FIFO in the same step. */
+        const uint64_t c1 = f.submit(64, 4);
+        const uint64_t c2 = f.submit(64, 4);
+        const uint64_t w1 = f.submit(64, 4);
+        const uint64_t w2 = f.submit(64, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t {
+            if (r.id == w2) return 32;
+            if (r.id == w1) return 16;
+            return 0;
+        };
+        f.pc.committed.reserve(64);
+        f.pc.holds.reserve(64);
+        f.pc.restores.reserve(64);
+        f.pc.restores_whole.reserve(64);
+
+        /* Warm up one step so hit_blocks_ has capacity >= 1. */
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        const int64_t probes_before = f.sch.metrics().cache_aware_probes;
+
+        /* Steady-state step with active cache-aware reorder + FIFO fallback must allocate 0 bytes. */
+        g_allocs = 0;
+        g_counting = true;
+        const RadBatch* b = f.sch.step();
+        g_counting = false;
+
+        REQUIRE(b != nullptr);
+        CHECK(f.sch.metrics().cache_aware_probes >= probes_before + 4);
+        CHECK_EQ(g_allocs, 0L);
+        (void)holder; (void)c1; (void)c2; (void)w1;
+    }
+}

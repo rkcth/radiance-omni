@@ -292,8 +292,9 @@ ApiError err_internal(const std::string& why) {
  * "off" value, so each is accepted at that value and refused by name at any other. A 200 thus
  * means every answer-changing field was honoured.
  *
- * Anything else is ignored, as llama.cpp and vLLM do: an unknown field is far more often a
- * client's own extension than a misunderstood request. Ignored names are logged at debug.
+ * Anything else is ignored by default for cross-client compatibility (logged at debug and
+ * surfaced via the `X-Radiance-Ignored-Fields` HTTP response header); when `--strict-api` is
+ * enabled, unrecognized keys are rejected with HTTP 400 naming the offending key.
  */
 namespace {
 
@@ -1580,15 +1581,27 @@ static int parse_output_format(const json& b, const OaiDeps& d, OaiRequest* r, A
             *err = err_bad(param, "expected a non-empty array of strings");
             return RAD_E_INVAL;
         }
-        std::vector<std::string> choices;
-        choices.reserve(val.size());
+        constexpr size_t kMaxChoiceCount = 4096;
+        constexpr size_t kMaxChoiceTotal = 1u << 20;
+        if (val.size() > kMaxChoiceCount) {
+            *err = err_bad(param, "choice list exceeds maximum of 4096 entries");
+            return RAD_E_INVAL;
+        }
+        size_t total_bytes = 0;
         for (const auto& item : val) {
             if (!item.is_string()) {
                 *err = err_bad(param, "every choice entry must be a string");
                 return RAD_E_INVAL;
             }
-            choices.push_back(item.get<std::string>());
+            total_bytes += item.get_ref<const std::string&>().size();
+            if (total_bytes > kMaxChoiceTotal) {
+                *err = err_bad(param, "choice list exceeds maximum total size of 1 MiB");
+                return RAD_E_INVAL;
+            }
         }
+        std::vector<std::string> choices;
+        choices.reserve(val.size());
+        for (const auto& item : val) choices.push_back(item.get_ref<const std::string&>());
         std::string gbnf, why;
         const int st = grammar_from_choice(choices, &gbnf, &why);
         if (st < 0) { *err = err_bad(param, why); return st; }
@@ -2159,7 +2172,14 @@ static int clamp_max_tokens(size_t n_prompt, const OaiLimits& lim, const char* f
         (out->max_tokens <= 0 || (int64_t)out->max_tokens > lim.max_tokens_cap))
         out->max_tokens = (int32_t)lim.max_tokens_cap;
 
-    if (lim.max_ctx <= 0) return RAD_OK;          /* no bound declared, nothing to clamp against */
+    if (lim.max_ctx <= 0) {
+        if (out->max_tokens > 0 && out->sp.min_tokens > out->max_tokens) {
+            *err = err_bad("min_tokens", "must not exceed effective max_tokens (" +
+                                             std::to_string(out->max_tokens) + ")");
+            return RAD_E_INVAL;
+        }
+        return RAD_OK;          /* no context bound declared, nothing further to clamp against */
+    }
 
     const int64_t room = lim.max_ctx - (int64_t)n_prompt;
     if (room <= 0) {
@@ -2845,7 +2865,10 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     /* A requested constraint that came back without a grammar is refused, not served
      * unconstrained. */
     if (render.grammar.empty() && !(opt.grammar.empty() && opt.json_schema.empty())) {
-        *err = err_unsupported(opt.json_schema.empty() ? "grammar" : "response_format",
+        const std::string param = !grammar_source.empty()
+                                      ? grammar_source
+                                      : (opt.json_schema.empty() ? "grammar" : "response_format");
+        *err = err_unsupported(param,
                                "this model's chat template produced no grammar for it, so the "
                                "constraint could not be enforced");
         return RAD_E_UNSUPPORTED;
@@ -2853,11 +2876,15 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
 
     /* What the render decided. A tool-calling template may return a grammar when none went in;
      * it is lazy, so the reply is free prose until a call starts. Dropping `grammar_lazy` would
-     * force every reply to be a tool call. */
+     * force every reply to be a tool call. A caller-supplied raw GBNF (from `grammar`,
+     * `guided_choice`, `guided_regex`, `guided_grammar`, or `structured_outputs`) constrains only
+     * the assistant reply, so `grammar_prefix` must remain empty for it. */
     out->sp.grammar          = render.grammar;
     out->sp.grammar_lazy     = render.grammar_lazy;
     out->sp.grammar_triggers = render.grammar_triggers;
-    out->sp.grammar_prefix   = render.generation_prompt;
+    const bool raw_caller_grammar =
+        render.grammar_raw || (!opt.grammar.empty() && opt.json_schema.empty());
+    out->sp.grammar_prefix   = raw_caller_grammar ? std::string() : render.generation_prompt;
     out->reply_parser        = render.parser;
     out->preserved_tokens    = render.preserved_tokens;
     out->parse_tools         = out->tools_present && render.parser != nullptr;

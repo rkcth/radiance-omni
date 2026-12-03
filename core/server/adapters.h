@@ -696,11 +696,16 @@ public:
          * in the reply is prose to this request. */
         const bool calls = opt.tool_choice != "none" && tools.is_array() && !tools.empty();
         const bool doc = !opt.json_schema.empty();
+        if (calls && !opt.grammar.empty()) {
+            if (why) *why = "tools cannot be combined with a custom grammar";
+            return RAD_E_INVAL;
+        }
 
         out->prompt            = std::move(p.prompt);
         out->additional_stops  = std::move(p.additional_stops);
         out->generation_prompt = p.generation_prompt;
         out->preserved_tokens  = declared_ ? chat_format_markers(f) : p.preserved_tokens;
+        out->grammar_raw       = false;
         out->grammar_triggers.clear();
 
         /* The grammar and the parser below are pure functions of the tools, the schema, the
@@ -763,6 +768,13 @@ public:
             out->grammar_lazy = g.lazy;
             for (const std::string& w : g.trigger_words)
                 out->grammar_triggers.push_back({ kTriggerWord, w });
+        } else if (p.grammar.empty() && !opt.grammar.empty()) {
+            /* Caller supplied a raw GBNF / regex / choice grammar without tools or JSON schema.
+             * Pass it through verbatim and flag `grammar_raw` so the caller does not replay the
+             * template's `generation_prompt` onto a grammar that constrains only the reply. */
+            out->grammar      = opt.grammar;
+            out->grammar_lazy = false;
+            out->grammar_raw  = true;
         } else {
             out->grammar      = std::move(p.grammar);
             out->grammar_lazy = p.grammar_lazy;
@@ -800,21 +812,37 @@ public:
             b.think_close       = out->think_close;
             b.think_frame       = out->think_frame;
             b.think_starts_open = out->think_starts_open;
-            std::lock_guard<std::mutex> lk(built_mu_);
-            auto it = built_.find(built_key);
-            if (it != built_.end()) {
-                auto lru_it = it->second.lru_it;
-                it->second = std::move(b);
-                it->second.lru_it = lru_it;
-                built_lru_.splice(built_lru_.begin(), built_lru_, lru_it);
-            } else {
-                auto ins = built_.emplace(std::move(built_key), std::move(b));
-                built_lru_.push_front(&*ins.first);
-                ins.first->second.lru_it = built_lru_.begin();
-                while (built_lru_.size() > kMaxBuiltEntries) {
-                    auto* victim = built_lru_.back();
+            size_t entry_bytes = built_key.size() + b.grammar.size() +
+                                 b.think_open.size() + b.think_close.size() + b.think_frame.size();
+            for (const auto& tr : b.triggers) entry_bytes += tr.value.size();
+            b.bytes = entry_bytes;
+            if (entry_bytes <= kMaxBuiltBytes) {
+                std::lock_guard<std::mutex> lk(built_mu_);
+                auto it = built_.find(built_key);
+                if (it != built_.end()) {
+                    auto lru_it = it->second.lru_it;
+                    const size_t old_bytes = it->second.bytes;
+                    it->second = std::move(b);
+                    it->second.lru_it = lru_it;
+                    built_bytes_ = (built_bytes_ >= old_bytes ? built_bytes_ - old_bytes : 0) + entry_bytes;
+                    built_lru_.splice(built_lru_.begin(), built_lru_, lru_it);
+                } else {
+                    BuiltLru node(1, nullptr);  /* pre-allocate LRU node for strong exception safety */
+                    auto ins = built_.emplace(std::move(built_key), std::move(b));
+                    *node.begin() = &ins.first->first;
+                    built_lru_.splice(built_lru_.begin(), node);
+                    ins.first->second.lru_it = built_lru_.begin();
+                    built_bytes_ += entry_bytes;
+                }
+                while (built_lru_.size() > 1 &&
+                       (built_lru_.size() > kMaxBuiltEntries || built_bytes_ > kMaxBuiltBytes)) {
+                    const std::string* victim_key = built_lru_.back();
                     built_lru_.pop_back();
-                    built_.erase(victim->first);
+                    auto vit = built_.find(*victim_key);
+                    if (vit == built_.end()) continue;
+                    built_bytes_ = (built_bytes_ >= vit->second.bytes)
+                                       ? (built_bytes_ - vit->second.bytes) : 0;
+                    built_.erase(vit);
                 }
             }
         }
@@ -827,10 +855,9 @@ private:
     static constexpr int kTriggerWord = 1;
 
     /* What one (tools, schema, options) build produced; see apply(). */
-    struct BuiltCall;
-    using BuiltMap = std::unordered_map<std::string, BuiltCall>;
-    using BuiltLru = std::list<BuiltMap::value_type*>;
+    using BuiltLru = std::list<const std::string*>;
     static constexpr size_t kMaxBuiltEntries = 256;
+    static constexpr size_t kMaxBuiltBytes   = 64ull << 20;
 
     struct BuiltCall {
         std::string grammar;
@@ -839,8 +866,11 @@ private:
         std::shared_ptr<IReplyParser> parser;
         std::string think_open, think_close, think_frame;
         bool think_starts_open = false;
+        size_t bytes = 0;
         BuiltLru::iterator lru_it;
     };
+
+    using BuiltMap = std::unordered_map<std::string, BuiltCall>;
 
     ChatTemplate t_;
     std::vector<std::string> terminators_;
@@ -850,6 +880,7 @@ private:
     mutable std::mutex built_mu_;
     mutable BuiltMap   built_;
     mutable BuiltLru   built_lru_;
+    mutable size_t     built_bytes_ = 0;
 };
 
 /* ================================================================== grammar

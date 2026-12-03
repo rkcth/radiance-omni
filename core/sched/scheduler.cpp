@@ -688,6 +688,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.restore_waited = false;
     s.restore_cut = false;
     s.cache_skips = 0;
+    s.probe_gen = 0;
+    s.probe_hit_cached = 0;
     s.req->state = ReqState::Waiting;
 
     /* The step path appends to `output`, so its capacity is settled here, on the arrival thread.
@@ -1801,6 +1803,8 @@ bool Scheduler::preempt_back() {
     r.draft = nullptr;
     s.running = false;
     s.cache_skips = 0;
+    s.probe_gen = 0;
+    s.probe_hit_cached = 0;
 
     running_.pop_back();
     queue_insert(waiting_, slot);   /* original arrival -> the front of its priority class */
@@ -1827,50 +1831,94 @@ float Scheduler::cached_kv_utilisation() const {
     return worst;
 }
 
-size_t Scheduler::apply_cache_aware_window() {
+static bool has_unencoded_media(const SchedReq& s) {
+    if (!s.req || !s.req->media) return false;
+    for (const mm::Placed& p : s.req->media->items)
+        if (p.item && !p.item->encoded) return true;
+    return false;
+}
+
+Scheduler::CacheWindowResult Scheduler::apply_cache_aware_window() {
+    CacheWindowResult res;
     if (cfg_.cache_aware_window <= 1 || !cfg_.prefix_cache || !pc_ || waiting_.size() <= 1)
-        return 0;
+        return res;
     if (cached_kv_utilisation() < (float)cfg_.cache_aware_threshold)
-        return 0;
+        return res;
+
+    /* Skip leading media-unready fresh waiters without side effects so they keep their place
+     * waiting on the encoder without disabling the window or accumulating skips. Never skip a
+     * preempted request: preempted recomputes keep strict priority. */
+    size_t win_start = 0;
+    while (win_start < waiting_.size()) {
+        const SchedReq& sw = *reqs_[(size_t)waiting_[win_start]];
+        if (!sw.req || sw.req->state != ReqState::Waiting || sw.req->n_computed != 0)
+            return res;
+        if (!has_unencoded_media(sw)) break;
+        ++win_start;
+    }
+    if (win_start + 1 >= waiting_.size()) return res;
 
     const int64_t max_skips = std::max<int64_t>(1, cfg_.cache_aware_max_skips);
-    const SchedReq& s0 = *reqs_[(size_t)waiting_[0]];
-    if (!s0.req || s0.req->state != ReqState::Waiting || s0.req->n_computed != 0 ||
-        s0.cache_skips >= max_skips)
-        return 0;
+    const SchedReq& s0 = *reqs_[(size_t)waiting_[win_start]];
+    if (s0.cache_skips >= max_skips) return res;
 
     const int prio0 = s0.req->priority;
-    const size_t limit = std::min<size_t>(waiting_.size(), (size_t)cfg_.cache_aware_window);
-    size_t win_end = 1;
+    const size_t limit = std::min<size_t>(waiting_.size(), win_start + (size_t)cfg_.cache_aware_window);
+    size_t win_end = win_start + 1;
     while (win_end < limit) {
         const SchedReq& sk = *reqs_[(size_t)waiting_[win_end]];
         if (!sk.req || sk.req->state != ReqState::Waiting || sk.req->n_computed != 0 ||
-            sk.req->priority != prio0 || sk.cache_skips >= max_skips)
+            sk.req->priority != prio0 || sk.cache_skips >= max_skips ||
+            has_unencoded_media(sk))
             break;
         ++win_end;
     }
-    if (win_end <= 1) return 0;
+    if (win_end - win_start <= 1) return res;
+
+    const uint64_t gen = pc_->cache_generation();
+    constexpr size_t kMaxNewProbesPerStep = 32;
+    size_t new_probes = 0;
 
     cache_win_.clear();
-    if (cache_win_.capacity() < win_end) cache_win_.reserve(win_end);
     bool needs_reorder = false;
     int32_t min_seen = INT32_MAX;
-    for (size_t i = 0; i < win_end; ++i) {
+    size_t probed_end = win_start;
+    for (size_t i = win_start; i < win_end; ++i) {
         const int32_t slot = waiting_[i];
-        const int32_t hit = pc_->probe_hit(*reqs_[(size_t)slot]->req);
-        ++m_.cache_aware_probes;
+        SchedReq& sk = *reqs_[(size_t)slot];
+        int32_t hit = 0;
+        if (gen != 0 && sk.probe_gen == gen) {
+            hit = sk.probe_hit_cached;
+        } else {
+            if (new_probes >= kMaxNewProbesPerStep) break;
+            hit = pc_->probe_hit(*sk.req);
+            ++m_.cache_aware_probes;
+            ++new_probes;
+            if (gen != 0) {
+                sk.probe_gen = gen;
+                sk.probe_hit_cached = hit;
+            }
+        }
         if (hit > min_seen) needs_reorder = true;
         if (hit < min_seen) min_seen = hit;
-        cache_win_.push_back(CacheWindowEntry{ slot, hit });
+        cache_win_.push_back(CacheWindowEntry{ slot, hit, (uint32_t)(i - win_start) });
+        probed_end = i + 1;
     }
-    if (!needs_reorder) return 0;
+    if (!needs_reorder || cache_win_.size() <= 1) return res;
 
-    std::stable_sort(cache_win_.begin(), cache_win_.end(),
-                     [](const CacheWindowEntry& a, const CacheWindowEntry& b) {
-                         return a.hit > b.hit;
-                     });
-    for (size_t i = 0; i < win_end; ++i) waiting_[i] = cache_win_[i].slot;
-    return win_end;
+    /* Use std::sort with original window index tie-breaker (zero heap allocation, unlike
+     * std::stable_sort which invokes get_temporary_buffer / operator new). */
+    std::sort(cache_win_.begin(), cache_win_.end(),
+              [](const CacheWindowEntry& a, const CacheWindowEntry& b) {
+                  if (a.hit != b.hit) return a.hit > b.hit;
+                  return a.orig_idx < b.orig_idx;
+              });
+    res.start = win_start;
+    res.end   = probed_end;
+    res.orig_front_slot = waiting_[win_start];
+    for (size_t i = 0; i < cache_win_.size(); ++i)
+        waiting_[win_start + i] = cache_win_[i].slot;
+    return res;
 }
 
 /* ------------------------------------------------------------------ admission */
@@ -2855,12 +2903,27 @@ const RadBatch* Scheduler::step() {
     if (!preempted_here && !hold_prefill) {
         /* `at` walks the queue and `took_` is what it admitted: a request whose media is not
          * encoded yet stays where it is and the one behind it is asked, so the queue is compacted
-         * after the walk rather than cut at its front. */
-        const size_t cache_win = apply_cache_aware_window();
+         * after the walk rather than cut at its front. Only probe/reorder the cache-aware window
+         * when an admission can actually proceed this step. */
+        const bool can_admit = !waiting_.empty() &&
+                               (int64_t)running_.size() < admit_cap &&
+                               (int64_t)plan_.e.size() < admit_cap &&
+                               budget > 0 &&
+                               !(cfg_.prefill_span > 1 && span_now_ && !plan_.e.empty());
+        CacheWindowResult cache_win = can_admit ? apply_cache_aware_window() : CacheWindowResult{};
+        bool cache_win_active = cache_win.active();
         took_.clear();
         admitted_slots_.clear();
         size_t at = 0;
         bool reclaimed_idle_states = false;
+        auto restore_fifo_fallback = [&]() -> bool {
+            if (!cache_win_active || !took_.empty()) return false;
+            std::sort(waiting_.begin(), waiting_.end(),
+                      [&](int32_t a, int32_t b) { return ahead_of(a, b); });
+            cache_win_active = false;
+            at = 0;
+            return true;
+        };
         while (at < waiting_.size() &&
                (int64_t)running_.size() < admit_cap &&
                (int64_t)plan_.e.size() < admit_cap && budget > 0) {
@@ -2930,8 +2993,13 @@ const RadBatch* Scheduler::step() {
                 if (s.req->state == ReqState::Preempted && preempt_wait_overdue(s)) break;
                 /* A fresh prompt waiting for room holds the queue behind it: shorter requests
                  * admitted past it would keep taking the room it waits for, and nothing ages a
-                 * waiting fresh request the way an overdue preempted one is aged. */
-                if (room_wait_) break;
+                 * waiting fresh request the way an overdue preempted one is aged. If a younger
+                 * warm request was promoted ahead of the FIFO front and does not fit, fall back
+                 * to FIFO in the same step so an older waiter that does fit is never stalled. */
+                if (room_wait_) {
+                    if (slot != cache_win.orig_front_slot && restore_fifo_fallback()) continue;
+                    break;
+                }
                 ++at;
                 continue;
             }
@@ -2975,7 +3043,13 @@ const RadBatch* Scheduler::step() {
                               "overdue preempted prefill could not be admitted on an idle engine");
                 continue;
             }
-            if (as < 0) break;                     /* head of line: do not admit behind it */
+            if (as < 0) {
+                /* If a promoted younger request failed admission before anything was admitted,
+                 * fall back to canonical FIFO order in the same step so the older front waiter
+                 * is not stalled behind an un-admittable warm request. */
+                if (slot != cache_win.orig_front_slot && restore_fifo_fallback()) continue;
+                break;                     /* head of line: do not admit behind it */
+            }
             if (admit_full_ > s.sched_tokens && capped_at < 0) {
                 capped_at = (int32_t)plan_.e.size();
                 capped_full = admit_full_;
@@ -3031,16 +3105,17 @@ const RadBatch* Scheduler::step() {
             }
             waiting_.resize(w);
         }
-        if (cache_win > 0) {
-            /* Charge each bypassed still-waiting same-priority peer one skip so no request can
-             * starve behind continuous warm arrivals, then restore canonical FIFO order. */
+        if (cache_win_active) {
+            /* Charge each bypassed still-waiting ready same-priority peer one skip so no request
+             * can starve behind continuous warm arrivals, then restore canonical FIFO order. */
             for (int32_t adm_slot : admitted_slots_) {
                 const SchedReq& adm = *reqs_[(size_t)adm_slot];
                 if (!adm.req) continue;
                 bool jumped = false;
                 for (int32_t w_slot : waiting_) {
                     SchedReq& ws = *reqs_[(size_t)w_slot];
-                    if (!ws.req || ws.req->state != ReqState::Waiting || ws.req->n_computed != 0)
+                    if (!ws.req || ws.req->state != ReqState::Waiting || ws.req->n_computed != 0 ||
+                        has_unencoded_media(ws))
                         continue;
                     if (ws.req->priority == adm.req->priority && ws.arrival < adm.arrival) {
                         ++ws.cache_skips;

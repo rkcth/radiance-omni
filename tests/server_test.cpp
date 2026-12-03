@@ -9,6 +9,9 @@
 #include "rad_plugin.h"
 
 #include "lora/slots.h"
+#include "sample/grammar.h"
+#include "sample/vocab_view.h"
+#include "server/adapters.h"
 #include "server/liveview.h"
 #include "server/metrics.h"
 #include "text/chat.h"
@@ -8963,6 +8966,174 @@ TEST(oai_structured_outputs_and_guided_fields) {
     CHECK_EQ(f.post("/v1/completions", R"({
         "prompt":"a","structured_outputs":{"unknown_constraint":"x"}
     })").status, 400);
+
+    /* Huge guided_choice array refused before copying. */
+    {
+        std::string body = R"({"prompt":"a","guided_choice":[)";
+        for (int i = 0; i < 4097; ++i) {
+            if (i) body += ",";
+            body += "\"x\"";
+        }
+        body += "]}";
+        CHECK_EQ(f.post("/v1/completions", body).status, 400);
+    }
+
+    /* clamp_max_tokens enforces min_tokens <= max_tokens_cap even when max_ctx == 0. */
+    {
+        OaiLimits lim = f.limits();
+        lim.max_ctx = 0;
+        lim.max_tokens_cap = 10;
+        OaiRequest req;
+        ApiError err;
+        const int rc = parse_completion_request(
+            R"({"prompt":"hi","min_tokens":20,"max_tokens":50})", f.odeps(), lim, &req, &err);
+        CHECK_EQ(rc, RAD_E_INVAL);
+        CHECK_EQ(err.param, std::string("min_tokens"));
+    }
+}
+
+/* End-to-end production path: real ChatTemplateBridge with non-empty generation_prompt
+ * (`<|im_start|>assistant\n`) + parse_chat_request + GrammarBridge + grammar_create for
+ * guided_choice, guided_regex, guided_grammar, and structured_outputs. */
+TEST(oai_chat_guided_fields_work_with_real_chat_template_bridge) {
+    /* Minimal ChatML Jinja template whose generation_prompt is `<|im_start|>assistant\n`. */
+    const std::string tmpl =
+        "{%- for m in messages -%}"
+        "<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}"
+        "<|im_start|>assistant\n"
+        "{%- endif -%}";
+
+    VocabBuild vb;
+    vb.tokens = { "<unk>", "<|im_end|>", "<|im_start|>" };
+    vb.types  = { RAD_TT_UNKNOWN, RAD_TT_CONTROL, RAD_TT_CONTROL };
+    for (int c = 1; c < 128; ++c) {
+        vb.tokens.push_back(std::string(1, (char)c));
+        vb.types.push_back(RAD_TT_NORMAL);
+    }
+    vb.bos = -1;
+    vb.eos = 1;
+    vb.chat_template = tmpl;
+    Vocab vocab;
+    REQUIRE_EQ(vocab.load(std::move(vb)), RAD_OK);
+
+    SimpleVocab vv;
+    vv.add("<unk>");
+    vv.add("<|im_end|>", /*eog=*/true);
+    vv.add("<|im_start|>");
+    for (int c = 1; c < 128; ++c) vv.add(std::string(1, (char)c));
+
+    server::ChatTemplateBridge chat_bridge;
+    REQUIRE_EQ(chat_bridge.init(vocab), RAD_OK);
+    server::GrammarBridge gram_bridge(&vv);
+
+    Fixture f;
+    OaiDeps deps = f.odeps();
+    deps.chat    = &chat_bridge;
+    deps.grammar = &gram_bridge;
+
+    auto run_chat_case = [&](const std::string& extra_json, const std::string& good_reply,
+                             const std::string& bad_reply) {
+        const std::string body =
+            R"({"model":"test-model","messages":[{"role":"user","content":"go"}],)" +
+            extra_json + "}";
+        OaiRequest req;
+        ApiError err;
+        REQUIRE_EQ(parse_chat_request(body, deps, f.limits(), &req, &err), RAD_OK);
+        CHECK(!req.sp.grammar.empty());
+        CHECK(req.sp.grammar_prefix.empty()); /* raw caller grammar must NOT replay generation_prompt */
+        REQUIRE(req.sp.grammar_program != nullptr);
+
+        GrammarSpec spec;
+        spec.kind    = GrammarKind::Gbnf;
+        spec.text    = req.sp.grammar;
+        spec.prefix  = req.sp.grammar_prefix;
+        spec.program = req.sp.grammar_program;
+        std::unique_ptr<GrammarBackend> gb;
+        std::string gerr;
+        REQUIRE_EQ(grammar_create(spec, vv, &gb, &gerr), RAD_OK);
+
+        /* Advance byte-tokens for good_reply -> must succeed and reach complete(). */
+        for (unsigned char ch : good_reply) {
+            const int32_t tid = 2 + (int32_t)ch;
+            CHECK_OK(gb->accept_token(tid));
+        }
+        CHECK(gb->complete());
+
+        /* Advance byte-tokens for bad_reply on a fresh walker -> must fail or be incomplete. */
+        std::unique_ptr<GrammarBackend> gb2;
+        REQUIRE_EQ(grammar_create(spec, vv, &gb2, &gerr), RAD_OK);
+        bool accepted_all = true;
+        for (unsigned char ch : bad_reply) {
+            const int32_t tid = 2 + (int32_t)ch;
+            if (gb2->accept_token(tid) < 0) { accepted_all = false; break; }
+        }
+        CHECK(!accepted_all || !gb2->complete());
+    };
+
+    run_chat_case(R"("guided_choice":["yes","no"])", "yes", "maybe");
+    run_chat_case(R"("guided_regex":"^[A-Z]{2}-[0-9]{2}$")", "AB-42", "ab-42");
+    run_chat_case(R"("guided_grammar":"root ::= \"ok\"\n")", "ok", "no");
+    run_chat_case(R"("structured_outputs":{"choice":["red","blue"]})", "red", "green");
+    run_chat_case(R"("structured_outputs":{"regex":"[0-9]{3}"})", "123", "12a");
+
+    /* Combining tools with a raw caller grammar must be refused cleanly. */
+    {
+        const std::string body = R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"go"}],
+            "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],
+            "guided_choice":["yes","no"]
+        })";
+        OaiRequest req;
+        ApiError err;
+        CHECK(parse_chat_request(body, deps, f.limits(), &req, &err) < 0);
+    }
+}
+
+/* Server::pump must flush detokenizer-held tail bytes (e.g. a partial stop-string prefix) when
+ * stop_token_ids terminates a generation, in both non-streaming and streaming modes. */
+TEST(oai_stop_token_ids_flushes_detokenizer_held_tail_bytes) {
+    Fixture f;
+    /* Tokenize pieces so we know exact IDs for 'h', 'i', '\n', and a stop token '!'. */
+    const std::vector<int32_t> toks = f.tok.encode("hi\n!after", false, false);
+    REQUIRE(toks.size() >= 5);
+    const int32_t stop_id = toks[3]; /* '!' */
+    f.sched.reply = "hi\n!after";
+
+    /* Non-streaming: stop string "\n\n" causes detokenizer to buffer the single '\n' before '!'. */
+    {
+        const std::string body =
+            R"({"model":"test-model","prompt":"p","stop":["\n\n"],"stop_token_ids":[)" +
+            std::to_string(stop_id) + R"(]})";
+        const HttpResponse r = f.post("/v1/completions", body);
+        REQUIRE_EQ(r.status, 200);
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["choices"][0]["text"].get<std::string>(), std::string("hi\n"));
+        CHECK_EQ(j["choices"][0]["finish_reason"].get<std::string>(), std::string("stop"));
+    }
+
+    /* Streaming: same held '\n' must also arrive before [DONE]. */
+    {
+        const std::string body =
+            R"({"model":"test-model","prompt":"p","stream":true,"stop":["\n\n"],"stop_token_ids":[)" +
+            std::to_string(stop_id) + R"(]})";
+        HttpResponse r = f.post("/v1/completions", body);
+        REQUIRE_EQ(r.status, 200);
+        REQUIRE(r.streaming());
+        int bad = 0;
+        const std::vector<std::string> payloads = sse_payloads(drain(r), &bad);
+        CHECK_EQ(bad, 0);
+        std::string assembled;
+        for (const std::string& payload : payloads) {
+            if (payload == "[DONE]") break;
+            const json j = json::parse(payload);
+            if (j.contains("choices") && !j["choices"].empty() && j["choices"][0].contains("text"))
+                assembled += j["choices"][0]["text"].get<std::string>();
+        }
+        CHECK_EQ(assembled, std::string("hi\n"));
+    }
 }
 
 RAD_TEST_MAIN()
