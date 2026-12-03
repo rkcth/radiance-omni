@@ -13,7 +13,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cmath>
+#include <type_traits>
 
+#include "bw_fp_math.h"
 #include "bw_plugin.h"
 
 namespace bw {
@@ -43,13 +45,11 @@ static inline cudaStream_t to_cuda_stream(RadStream s) {
 /* ================================================================== exact RTNE conversions */
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t h) {
-    return __uint_as_float(static_cast<uint32_t>(h) << 16);
+    return bw_math::bf16_to_f32(h);
 }
 
 __device__ __forceinline__ uint16_t f32_to_bf16(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
-    return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+    return bw_math::f32_to_bf16(f);
 }
 
 __device__ __forceinline__ float f16_to_f32(uint16_t h) {
@@ -61,72 +61,23 @@ __device__ __forceinline__ uint16_t f32_to_f16(float f) {
 }
 
 __device__ __forceinline__ float fp8e4m3_to_f32(uint8_t b) {
-    uint32_t s = static_cast<uint32_t>(b >> 7) << 31;
-    uint32_t e = static_cast<uint32_t>(b >> 3) & 0xfu;
-    uint32_t m = static_cast<uint32_t>(b) & 0x7u;
-    uint32_t u;
-    if (e == 0u) {
-        if (m == 0u) {
-            u = s;
-        } else {
-            int sh = 0;
-            while (!(m & 0x8u)) { m <<= 1; ++sh; }
-            m &= 0x7u;
-            u = s | (static_cast<uint32_t>(127 - 6 - sh) << 23) | (m << 20);
-        }
-    } else if (e == 0xfu && m == 0x7u) {
-        u = s | 0x7fc00000u;
-    } else {
-        u = s | ((e - 7u + 127u) << 23) | (m << 20);
-    }
-    return __uint_as_float(u);
+    return bw_math::fp8e4m3_to_f32(b);
 }
 
 __device__ __forceinline__ uint8_t f32_to_fp8e4m3(float f) {
-    uint32_t u = __float_as_uint(f);
-    uint8_t  s = static_cast<uint8_t>((u >> 24) & 0x80u);
-    uint32_t a = u & 0x7fffffffu;
-    if (a > 0x7f800000u) return static_cast<uint8_t>(s | 0x7fu);
-    if (a >= 0x43e00000u) return static_cast<uint8_t>(s | 0x7eu);
-    int e = static_cast<int>(a >> 23) - 127;
-    uint32_t m = a & 0x7fffffu;
-    if (e < -10) return s;
-    if (e < -6) {
-        int sh = -6 - e + 20;
-        m |= 0x800000u;
-        uint32_t lo = m & ((1u << sh) - 1u);
-        uint32_t q  = m >> sh;
-        uint32_t half = 1u << (sh - 1);
-        if (lo > half || (lo == half && (q & 1u))) ++q;
-        return static_cast<uint8_t>(s | q);
-    }
-    uint32_t q  = m >> 20;
-    uint32_t lo = m & 0xfffffu;
-    if (lo > 0x80000u || (lo == 0x80000u && (q & 1u))) ++q;
-    int ee = e + 7;
-    if (q == 0x8u) { q = 0; ++ee; }
-    if (ee > 15 || (ee == 15 && q >= 7u)) return static_cast<uint8_t>(s | 0x7eu);
-    return static_cast<uint8_t>(s | (static_cast<uint32_t>(ee) << 3) | q);
+    return bw_math::f32_to_fp8e4m3(f);
 }
 
 __device__ __forceinline__ float mxfp4_to_f32(uint8_t nib) {
-    constexpr float kMag[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
-    const float v = kMag[nib & 0x7u];
-    return (nib & 0x8u) ? -v : v;
+    return bw_math::mxfp4_to_f32(nib);
 }
 
 __device__ __forceinline__ float e8m0_to_f32(uint8_t e) {
-    if (e == 0xffu) return __uint_as_float(0x7fc00000u);
-    if (e == 0x00u) return __uint_as_float(0x00400000u);  /* 2^-127 */
-    return __uint_as_float(static_cast<uint32_t>(e) << 23);
+    return bw_math::e8m0_to_f32(e);
 }
 
 __device__ __forceinline__ float ue8m0_ceil(float raw) {
-    if (raw < 1.17549435e-38f) raw = 1.17549435e-38f;
-    const uint32_t bits = __float_as_uint(raw);
-    uint32_t e = (bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0u);
-    if (e > 0x7f000000u) e = 0x7f000000u;
-    return __uint_as_float(e);
+    return bw_math::ue8m0_ceil(raw);
 }
 
 /* ================================================================== generic dtype load / store */
@@ -315,6 +266,10 @@ struct TensorView {
     int64_t  shape[RAD_MAX_RANK];
     int64_t  stride[RAD_MAX_RANK];
 };
+static_assert(sizeof(TensorView) == 8 + 16 * RAD_MAX_RANK,
+              "TensorView must have zero implicit padding for CUDA Graph tape_diff");
+static_assert(std::is_trivially_copyable<TensorView>::value,
+              "TensorView must be trivially copyable");
 
 static inline TensorView make_view(const RadTensor* t) {
     TensorView v {};
