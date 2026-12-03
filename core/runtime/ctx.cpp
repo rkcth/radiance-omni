@@ -1120,6 +1120,7 @@ bool Ctx::tape_seen(uint64_t key) {
 void Ctx::tape_cut() {
     const int m = tape_cut_mark();
     if (m < 0) {
+        rec_commit_fail_ = true;
         if (step_status_ >= 0) {
             step_status_ = m;
             step_fail_ = fmt("a recorded pass could not commit its captured stretch: %s",
@@ -1186,6 +1187,7 @@ int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
     const bool tr = traffic_lib(&tr0);
     rec_ = out;
     rec_mark_ = 0;
+    rec_commit_fail_ = false;
     haz_ops_.clear();
     haz_rng_.clear();
     arch_step_(this, b);
@@ -1193,7 +1195,7 @@ int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
     rec_ = nullptr;
     RadTape t = tape_end(step_status_ >= 0);
     if (!t) {
-        if (step_status_ >= 0) {
+        if (step_status_ >= 0 || rec_commit_fail_) {
             tape_refused_.push_back(key);
             RAD_WARN("rank %d: draft pass %d at %lld tokens is issued in full every step: %s",
                      rank_, b->draft_pass, (long long)b->n_tok, rad_dev_last_error());

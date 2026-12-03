@@ -668,6 +668,7 @@ private:
     bool                  record_passes_ = true;   /* CtxDesc::record_passes */
     PassTape*             rec_ = nullptr;      /* the tape being recorded, while one is */
     int                   rec_mark_ = 0;       /* the backend record its current play step starts at */
+    bool                  rec_commit_fail_ = false; /* captured stretch commit failed; refuse key */
     std::atomic<uint64_t> domain_epoch_{0};    /* bumped by set_op_domain */
 
     int      run_pass(const RadBatch* b);

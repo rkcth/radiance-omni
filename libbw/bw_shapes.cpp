@@ -1946,7 +1946,7 @@ int bw_shape_ar_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out
 }
 
 /* Unfused equivalence chain for ar_rmsnorm: all_reduce(x) -> [add(x, residual -> residual)] ->
- * rmsnorm(residual_or_x, w -> y). Matches libr4d/r4d_fuse.cpp byte-for-byte. */
+ * rmsnorm(residual_or_x, w -> y). Equivalent to libr4d/r4d_fuse.cpp. */
 int bw_fuse_ar_rmsnorm(const RadParam* p, int n_p, uint64_t present, int step,
                        RadFuseStep* out) {
     if (!out) return RAD_E_INVAL;
@@ -1954,7 +1954,7 @@ int bw_fuse_ar_rmsnorm(const RadParam* p, int n_p, uint64_t present, int step,
     const int64_t n     = gi(p, n_p, "n", 0);
     const int64_t world = gi(p, n_p, "world_size", 0);
     const int64_t wire  = gi(p, n_p, "wire", 0);
-    if (M <= 0 || n <= 0 || world <= 0) return RAD_E_UNSUPPORTED;
+    if (M <= 0 || n <= 0 || world <= 0 || M > INT64_MAX / n) return RAD_E_UNSUPPORTED;
     if (wire != 0) return RAD_E_UNSUPPORTED;
 
     auto find_param = [&](const char* key) -> const RadParam* {

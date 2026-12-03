@@ -91,11 +91,11 @@ __device__ __forceinline__ void bw_mma_m16n8k32_s8(
 struct BwScales {
     const void* p;
     uint32_t    dt;
+    int         e8m0;
     int64_t     rs;
     int64_t     cs;
     int64_t     group;
     int64_t     rblk;
-    int         e8m0;
 
     __device__ __forceinline__ float grp(int64_t row, int64_t g) const {
         if (!p) return 1.0f;
@@ -108,6 +108,8 @@ struct BwScales {
         return grp(row, group > 0 ? (k / group) : 0);
     }
 };
+static_assert(sizeof(BwScales) == sizeof(void*) + 2 * sizeof(int) + 4 * sizeof(int64_t),
+              "BwScales must have no implicit padding");
 
 static inline int64_t bw_grid_block(int64_t ext, int64_t blocks) {
     if (ext <= 0) return 1;

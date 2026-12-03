@@ -84,6 +84,7 @@ struct PeerPack {
     void*         scratch[NPEERS];
     unsigned int* flags[NPEERS];
 };
+static_assert(sizeof(PeerPack<1>) == 2 * sizeof(void*), "PeerPack must have no padding");
 
 /* System-scope per-block handshake with all WS-1 peers at flag value `want`. */
 template <int WS>
@@ -692,7 +693,9 @@ int build_inst(BwArInst* in, long long group, int rank, int world, int64_t max_n
     }
     in->dev = dev;
 
-    const size_t scratch_total = static_cast<size_t>(bw_ar::scratch_slot_count(world)) * in->slot_bytes;
+    const size_t nslots = static_cast<size_t>(bw_ar::scratch_slot_count(world));
+    if (in->slot_bytes > SIZE_MAX / nslots) return RAD_E_SHAPE;
+    const size_t scratch_total = nslots * in->slot_bytes;
     const size_t flags_bytes   = static_cast<size_t>(bw_ar::flag_word_count(world, bw_ar::kMaxBlocks)) * sizeof(unsigned int);
     const size_t seq_bytes     = static_cast<size_t>(bw_ar::seq_word_count(bw_ar::kMaxBlocks)) * sizeof(unsigned int);
 
@@ -837,6 +840,7 @@ void sync_and_free_inst(BwArInst* in) {
             (void)cudaDeviceSynchronize();
         } else {
             (void)cudaGetLastError();
+            (void)cudaDeviceSynchronize();
         }
     } else {
         (void)cudaDeviceSynchronize();
@@ -918,6 +922,10 @@ int launch_oneshot(const BwArInst* in, const void* x_data, void* y_data,
                 return RAD_E_DTYPE;
         }
     } else {
+        if (!rad_ptr_aligned(x_data, static_cast<size_t>(esize)) ||
+            !rad_ptr_aligned(y_data, static_cast<size_t>(esize))) {
+            return RAD_E_ALIGN;
+        }
         const int64_t work_blocks = (numel + kThreads - 1) / kThreads;
         const int nb = bw_ar::clamp_blocks(work_blocks, bw_ar::kOneShotDefaultBlocks, in->max_blocks);
         switch (dt_code) {

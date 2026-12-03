@@ -239,6 +239,13 @@ void* d_alloc(int64_t bytes, int kind) {
         device_set_error("rad_dev_alloc(%lld): size must be positive", (long long)bytes);
         return nullptr;
     }
+    if (kind != RAD_MEM_HOST) {
+        /* CUDA allocation APIs are forbidden under cudaStreamCaptureModeThreadLocal; flush any
+         * active capture stretch first so already-captured work commits instead of invalidating. */
+        if (cuda_tape_note_uncapturable(nullptr, "rad_dev_alloc called during CUDA stream capture") != RAD_OK) {
+            return nullptr;
+        }
+    }
     void* p = nullptr;
     cudaError_t e = cudaSuccess;
     switch (kind) {
@@ -271,6 +278,10 @@ void* d_alloc(int64_t bytes, int kind) {
 
 void d_free(void* p, int kind) {
     if (!p) return;
+    if (kind != RAD_MEM_HOST) {
+        /* Flush any active capture before cudaFree/cudaFreeHost to avoid capture invalidation. */
+        (void)cuda_tape_note_uncapturable(nullptr, "rad_dev_free called during CUDA stream capture");
+    }
     switch (kind) {
         case RAD_MEM_DEVICE:
             CUDA_NOTE(cudaFree(p));
@@ -569,7 +580,9 @@ int d_memset_async(void* dst, int value, int64_t bytes, RadStream s) {
     }
     if (attr.type == cudaMemoryTypeHost) {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(cs, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+        const cudaError_t cap_err = cudaStreamIsCapturing(cs, &cap_st);
+        if (cap_err != cudaSuccess) (void)cudaGetLastError();
+        if (cap_err == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
             cuda_tape::HostMemsetPayload* payload =
                 cuda_tape_alloc_host_memset(cs, dst, value & 0xFF, static_cast<size_t>(bytes));
             if (!payload) {
@@ -615,6 +628,12 @@ int d_memcpy_ranges_async(void* dst, const void* src, int64_t prefix,
         }
     }
     cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
+    if (cuda_tape_is_capturing_stream(cs) &&
+        (ptr_is_pageable_host(dst) || ptr_is_pageable_host(src))) {
+        const int unc = cuda_tape_note_uncapturable(
+            cs, "rad_memcpy_ranges_async with pageable host memory during CUDA stream capture");
+        if (unc != RAD_OK) return unc;
+    }
     if (prefix > 0) {
         CUDA_TRY(cudaMemcpyAsync(dst, src, static_cast<size_t>(prefix), cudaMemcpyDefault, cs));
     }
@@ -643,6 +662,20 @@ int d_memcpy_list_async(const RadCopySeg* segs, int n, unsigned /*flags*/, RadSt
         if (segs[i].bytes < 0) return RAD_E_INVAL;
         if (segs[i].bytes == 0 || segs[i].dst == segs[i].src) continue;
         if (!segs[i].dst || !segs[i].src) return RAD_E_INVAL;
+    }
+    if (cuda_tape_is_capturing_stream(cs)) {
+        for (int i = 0; i < n; ++i) {
+            if (segs[i].bytes == 0 || segs[i].dst == segs[i].src) continue;
+            if (ptr_is_pageable_host(segs[i].dst) || ptr_is_pageable_host(segs[i].src)) {
+                const int unc = cuda_tape_note_uncapturable(
+                    cs, "rad_memcpy_list_async with pageable host memory during CUDA stream capture");
+                if (unc != RAD_OK) return unc;
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        if (segs[i].bytes == 0 || segs[i].dst == segs[i].src) continue;
         CUDA_TRY(cudaMemcpyAsync(segs[i].dst, segs[i].src,
                                  static_cast<size_t>(segs[i].bytes), cudaMemcpyDefault, cs));
     }
@@ -1370,44 +1403,42 @@ struct RealCudaTapeOps {
             cuda_tape::NodeDesc& nd = out->nodes[i];
             switch (ntype) {
                 case cudaGraphNodeTypeKernel: {
-                    cudaKernelNodeParams kp {};
-                    const cudaError_t ke = cudaGraphKernelNodeGetParams(nodes[i], &kp);
-                    if (ke == cudaSuccess) {
-                        nd.kind       = cuda_tape::NodeKind::Kernel;
-                        nd.rec_kind   = 0;
-                        nd.func       = kp.func;
-                        nd.grid[0]    = kp.gridDim.x;
-                        nd.grid[1]    = kp.gridDim.y;
-                        nd.grid[2]    = kp.gridDim.z;
-                        nd.block[0]   = kp.blockDim.x;
-                        nd.block[1]   = kp.blockDim.y;
-                        nd.block[2]   = kp.blockDim.z;
-                        nd.smem_bytes = kp.sharedMemBytes;
-                        extract_kernel_arg_bytes(nodes[i], kp, &nd.has_arg_bytes, &nd.arg_bytes);
-                    } else if (ke == cudaErrorInvalidDeviceFunction &&
-                               ensure_cuda_vmm() && g_vmm.graph_kernel_node_get_params) {
-                        /* Driver-API / cuBLASLt kernel nodes lack a Runtime host stub; inspect
-                         * via cuGraphKernelNodeGetParams_v2 instead of failing capture. */
-                        (void)cudaGetLastError();
+                    /* Prefer Driver API cuGraphKernelNodeGetParams_v2 whenever available: it
+                     * handles BOTH Runtime kernels and Driver/cuBLASLt CUkernel nodes uniformly
+                     * without failing on CUDA 12.x/Blackwell cuLaunchKernelEx nodes. */
+                    if (ensure_cuda_vmm() && g_vmm.graph_kernel_node_get_params) {
                         CUDA_KERNEL_NODE_PARAMS drv {};
                         const CUresult dr = g_vmm.graph_kernel_node_get_params(
                             reinterpret_cast<CUgraphNode>(nodes[i]), &drv);
-                        if (dr != CUDA_SUCCESS) return cu_fail(dr, "cuGraphKernelNodeGetParams_v2");
-                        nd.kind       = cuda_tape::NodeKind::Kernel;
-                        nd.rec_kind   = 0;
-                        nd.func       = drv.func ? static_cast<const void*>(drv.func)
-                                                 : static_cast<const void*>(drv.kern);
-                        nd.grid[0]    = drv.gridDimX;
-                        nd.grid[1]    = drv.gridDimY;
-                        nd.grid[2]    = drv.gridDimZ;
-                        nd.block[0]   = drv.blockDimX;
-                        nd.block[1]   = drv.blockDimY;
-                        nd.block[2]   = drv.blockDimZ;
-                        nd.smem_bytes = drv.sharedMemBytes;
-                        extract_driver_kernel_arg_bytes(drv, &nd.has_arg_bytes, &nd.arg_bytes);
-                    } else {
-                        return cuda_fail(ke, "cudaGraphKernelNodeGetParams");
+                        if (dr == CUDA_SUCCESS) {
+                            nd.kind       = cuda_tape::NodeKind::Kernel;
+                            nd.rec_kind   = 0;
+                            nd.func       = drv.func ? static_cast<const void*>(drv.func)
+                                                     : static_cast<const void*>(drv.kern);
+                            nd.grid[0]    = drv.gridDimX;
+                            nd.grid[1]    = drv.gridDimY;
+                            nd.grid[2]    = drv.gridDimZ;
+                            nd.block[0]   = drv.blockDimX;
+                            nd.block[1]   = drv.blockDimY;
+                            nd.block[2]   = drv.blockDimZ;
+                            nd.smem_bytes = drv.sharedMemBytes;
+                            extract_driver_kernel_arg_bytes(drv, &nd.has_arg_bytes, &nd.arg_bytes);
+                            break;
+                        }
                     }
+                    cudaKernelNodeParams kp {};
+                    CUDA_TRY(cudaGraphKernelNodeGetParams(nodes[i], &kp));
+                    nd.kind       = cuda_tape::NodeKind::Kernel;
+                    nd.rec_kind   = 0;
+                    nd.func       = kp.func;
+                    nd.grid[0]    = kp.gridDim.x;
+                    nd.grid[1]    = kp.gridDim.y;
+                    nd.grid[2]    = kp.gridDim.z;
+                    nd.block[0]   = kp.blockDim.x;
+                    nd.block[1]   = kp.blockDim.y;
+                    nd.block[2]   = kp.blockDim.z;
+                    nd.smem_bytes = kp.sharedMemBytes;
+                    extract_kernel_arg_bytes(nodes[i], kp, &nd.has_arg_bytes, &nd.arg_bytes);
                     break;
                 }
                 case cudaGraphNodeTypeMemcpy: {

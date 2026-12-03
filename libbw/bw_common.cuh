@@ -315,6 +315,8 @@ struct TensorView {
     int64_t  shape[RAD_MAX_RANK];
     int64_t  stride[RAD_MAX_RANK];
 };
+static_assert(sizeof(TensorView) == 2 * sizeof(uint32_t) + 2 * RAD_MAX_RANK * sizeof(int64_t),
+              "TensorView must have no implicit padding");
 
 static inline TensorView make_view(const RadTensor* t) {
     TensorView v {};

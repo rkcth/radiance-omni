@@ -370,7 +370,8 @@ inline int RicursiveAttn::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                                                 RAD_F64("eps", g.eps),
                                                 RAD_INT("world_size", g.world),
                                                 RAD_STR("dtype", g.dtype),
-                                                RAD_F64("wadd", g.wadd)),
+                                                RAD_F64("wadd", g.wadd),
+                                                RAD_INT("wire", 0)),
                                      RAD_WEIGHTS(w_post_norm));
         if (!op_ar_post_norm || !rad_op_resolved(b, op_ar_post_norm)) op_ar_post_norm = 0;
         else op_ar_post_norm = rw(b, op_ar_post_norm, {w.h.x}, {w.h.x, w.post});
@@ -623,7 +624,8 @@ inline int RicursiveMlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int
                                                 RAD_F64("eps", g.eps),
                                                 RAD_INT("world_size", g.world),
                                                 RAD_STR("dtype", g.dtype),
-                                                RAD_F64("wadd", g.wadd)),
+                                                RAD_F64("wadd", g.wadd),
+                                                RAD_INT("wire", 0)),
                                      RAD_WEIGHTS(w_post_norm));
         if (!op_ar_post_norm || !rad_op_resolved(b, op_ar_post_norm)) op_ar_post_norm = 0;
         else op_ar_post_norm = rw(b, op_ar_post_norm, {w.h.x}, {w.h.x, w.post});

@@ -960,6 +960,7 @@ BW_AR_TWOSHOT_CONSTRAINTS(cArTsExact8Host, 8, 0);
         { "n",          RAD_C_DIV, 8,     nullptr },                             \
         { "dtype",      RAD_C_IN,  0,     "bf16" },                              \
         { "world_size", RAD_C_EQ,  (ws_), nullptr },                             \
+        { "wire",       RAD_C_EQ,  0,     nullptr },                             \
         { RAD_FACT_P2P, RAD_C_EQ,  (p2p_), nullptr },                            \
     }
 

@@ -45,13 +45,16 @@ struct AttnPagedCfg {
     int64_t kv_so;
     int64_t kv_sd;
     int     causal;
+    int     pad_causal;
     int64_t window;
     float   scale;
+    int     pad_scale;
     bw::TensorView q_v;
     bw::TensorView o_v;
     uint32_t kv_dt;
     int     has_kdes;
     int     has_vdes;
+    int     pad_vdes;
     int64_t kdes_nel;
     int64_t vdes_nel;
     bw::TensorView kdes_v;
@@ -60,10 +63,13 @@ struct AttnPagedCfg {
     bw::TensorView cu_v;
     bw::TensorView tpar_v;
     int     has_tpar;
+    int     pad_tpar;
     bw::TensorView sk_v;
     int     has_sinks;
     int     n_splits;
 };
+static_assert(sizeof(AttnPagedCfg) == 23 * sizeof(int64_t) + 12 * sizeof(int) + 8 * sizeof(bw::TensorView),
+              "AttnPagedCfg must have no implicit padding");
 
 __device__ __forceinline__ float bw_load_descale(const void* ptr, const bw::TensorView& tv,
                                                  int64_t nel, int64_t seq, int64_t kv_heads,
@@ -865,11 +871,13 @@ struct AttnDenseCfg {
     int64_t gqa;
     int64_t head_dim;
     int     causal;
+    int     pad_causal;
     int64_t window;
     int64_t wright;
     int64_t block;
     int64_t cdiv;
     float   scale;
+    int     pad_scale;
     int64_t q_rs, q_hs, q_ds;
     int64_t k_rs, k_hs, k_ds;
     int64_t v_rs, v_hs, v_ds;
@@ -877,6 +885,8 @@ struct AttnDenseCfg {
     uint32_t q_dt, k_dt, v_dt, o_dt;
     bw::TensorView cu_v;
 };
+static_assert(sizeof(AttnDenseCfg) == 22 * sizeof(int64_t) + 8 * sizeof(int) + sizeof(bw::TensorView),
+              "AttnDenseCfg must have no implicit padding");
 
 static inline int64_t bw_dense_row_stride(const RadTensor* t, int64_t cols) {
     if (!t || t->rank < 2) return cols;

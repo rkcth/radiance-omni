@@ -327,7 +327,9 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
          * it allocates on the step path. */
         RAD_DEBUG("op %u operand %d issued a weight table of %lld entries that the declaration did "
                   "not describe; allocating it now", (unsigned)h, operand, (long long)n);
+        if (rec_) tape_pause(true);
         const int rc = ensure_weight_table(key, first, n, &slot);
+        if (rec_) tape_pause(false);
         if (rc < 0)
             return abort_step_msg(h, RAD_E_NOMEM,
                                   fmt("operand %d is a table of %lld weights and the %lld bytes it "
