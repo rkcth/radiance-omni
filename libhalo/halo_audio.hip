@@ -13,6 +13,7 @@
 #include "halo.h"
 #include "halo_args.h"
 #include "halo_common.h"
+#include "halo_vec_helpers.h"
 #include "halo_f32_tile.h"
 #include "halo_gdn_wmma.h"
 #include "rad_philox.h"
@@ -25,7 +26,7 @@ namespace {
 // gfx1151: bf16 -> f32 as a shift (every bf16 is a float). libr4d's r4d_gdn_wmma.h carried this
 // name; libhalo's halo_gdn_wmma.h is the RDNA3.5 fragment layer and does not, and the other
 // libhalo units define it locally the same way.
-__device__ __forceinline__ float bf2f(uint16_t h) { return __uint_as_float((uint32_t)h << 16); }
+// bf2f provided by halo_vec_helpers.h.
 
 
 __global__ void elu_f32_kernel(const float* x, float* y, int rows, int n, int xp, int yp) {
@@ -66,7 +67,7 @@ __global__ void vq_euclidean_kernel(float* x, const float* cb, int* codes, int n
         x[(size_t)r * xp + j] -= cb[(size_t)pick[0] * cp + j];
 }
 
-constexpr int kT = 256;
+// 256 threads per workgroup (kT from halo_vec_helpers.h).
 
 /* Small f32 encoder primitives. The generator remains bf16; these keep the released
  * reference tokenizer in f32 instead of routing its transformer through a host fallback. */
@@ -163,30 +164,6 @@ __global__ void encoder_attn(const float* q, const float* k, const float* v, con
 
 // A window entry's flags (RadAudioGenBatch, RAD_AGEN_F_*), as libref restates them.
 enum { kFirst = 1, kLast = 8, kJoin = 16 };
-
-__device__ __forceinline__ float bfr(float v) { return bf2f(f32_to_bf16(v)); }
-
-__device__ __forceinline__ void ld8(const uint16_t* p, float* f) {
-    const uint4 u = *(const uint4*)p;
-    f[0] = bf16w_lo(u.x); f[1] = bf16w_hi(u.x); f[2] = bf16w_lo(u.y); f[3] = bf16w_hi(u.y);
-    f[4] = bf16w_lo(u.z); f[5] = bf16w_hi(u.z); f[6] = bf16w_lo(u.w); f[7] = bf16w_hi(u.w);
-}
-__device__ __forceinline__ void st8(uint16_t* p, const float* f) {
-    uint4 u;
-    u.x = (uint32_t)f32_to_bf16(f[0]) | ((uint32_t)f32_to_bf16(f[1]) << 16);
-    u.y = (uint32_t)f32_to_bf16(f[2]) | ((uint32_t)f32_to_bf16(f[3]) << 16);
-    u.z = (uint32_t)f32_to_bf16(f[4]) | ((uint32_t)f32_to_bf16(f[5]) << 16);
-    u.w = (uint32_t)f32_to_bf16(f[6]) | ((uint32_t)f32_to_bf16(f[7]) << 16);
-    *(uint4*)p = u;
-}
-
-// The sequence that owns row r: linear, because a vocoder pass has two (a stereo pair) and a
-// window pass a handful.
-__device__ __forceinline__ int seq_of(const int* cu, int n_seq, int r) {
-    int s = 0;
-    while (s + 1 < n_seq && cu[s + 1] <= r) ++s;
-    return s;
-}
 
 __device__ __forceinline__ uint64_t seed_of(const uint32_t* seed, int e) {
     return (uint64_t)seed[2 * e] | ((uint64_t)seed[2 * e + 1] << 32);
@@ -1150,12 +1127,6 @@ constexpr int kSmallSeq = 32;
 
 
 // ---------------------------------------------------------------------------- shims
-inline int st_of(hipError_t e) { return e == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE); }
-inline unsigned blocks_for(int64_t n) { return (unsigned)((n + kT - 1) / kT); }
-inline bool is_bf16(const RadTensor* t) { return t && t->dtype == RAD_BF16; }
-inline bool is_i32(const RadTensor* t) { return t && t->dtype == RAD_I32; }
-inline bool is_f32(const RadTensor* t) { return t && t->dtype == RAD_F32; }
-
 // conv1d's `act` as conv_act's code, -1 for a name it does not know. Absent is none.
 inline int conv1d_act(const char* act) {
     if (!act || !std::strcmp(act, "none")) return 0;

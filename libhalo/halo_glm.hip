@@ -5,6 +5,7 @@
 #include "halo_common.h"
 #include "halo_emit.h"
 #include "halo_moe_sort.h"
+#include "halo_router_sigmoid.h"
 #include "halo_fp8_wmma.h"   // halo_fp8::cvt_pk_fp8_f32 (gfx1151 has no fp8 convert)
 #include <climits>
 #include <cmath>
@@ -122,70 +123,9 @@ int gemm_f32_body(const RadArgs* a, RadStream stream) {
 // rank is never selected.
 // OWN is a template bound because the keys are registers; a lane-derived trip count would index
 // them divergently, which gfx12 lowers to a v_movrels loop.
-__device__ __forceinline__ unsigned long long router_rank_key(float rank, int e) {
-    uint32_t u = __float_as_uint(rank);
-    if (u == 0x80000000u) u = 0;
-    const uint32_t k = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-    return rank == rank ? ((unsigned long long)k << 32) | (uint32_t)~e : 0ull;
-}
-__device__ __forceinline__ unsigned long long router_wave_max(unsigned long long b) {
-    unsigned long long o;
-    o = halo_xor_lane_u64<16>(b);
-    b = b > o ? b : o;
-    o = halo_xor_lane_u64<8>(b);
-    b = b > o ? b : o;
-    o = halo_xor_lane_u64<4>(b);
-    b = b > o ? b : o;
-    o = halo_xor_lane_u64<2>(b);
-    b = b > o ? b : o;
-    o = halo_xor_lane_u64<1>(b);
-    b = b > o ? b : o;
-    return b;
-}
-// One row in one wave, from any grid: the standalone select and the fused one below run this. A
-// lane below `k` returns its slot's expert as written to `ids`.
-template <int OWN>
-__device__ __forceinline__ int router_sigmoid_row(const float* logits, const float* bias, int* ids,
-                                                  float* weights, long lp, long bp, long ip,
-                                                  long wp, int r, int ne, int k, int norm,
-                                                  float factor, int lane) {
-    float p[OWN];
-    unsigned long long key[OWN];
-#pragma unroll
-    for (int i = 0; i < OWN; ++i) {
-        const int e = lane + 32 * i, s = e < ne ? e : 0;
-        p[i] = 1.0f / (1.0f + expf(-logits[(long)r * lp + s]));
-        key[i] = e < ne ? router_rank_key(p[i] + bias[(long)s * bp], e) : 0ull;
-    }
-    unsigned long long below = ~0ull, mine = 0;
-    for (int j = 0; j < k; ++j) {
-        unsigned long long best = 0;
-#pragma unroll
-        for (int i = 0; i < OWN; ++i) {
-            const unsigned long long c = key[i] < below ? key[i] : 0ull;
-            best = c > best ? c : best;
-        }
-        best = router_wave_max(best);
-        if (lane == j) mine = best;
-        below = best;
-    }
-    const int e = mine ? (int)~(uint32_t)mine : 0;
-    float chosen = 0;
-#pragma unroll
-    for (int i = 0; i < OWN; ++i) {
-        const float v = __shfl(p[i], e & 31, 32);
-        if ((e >> 5) == i) chosen = v;
-    }
-    float total = 0;
-    for (int j = 0; j < k; ++j)
-        total += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(chosen), j));
-    const float mult = norm ? factor / (total + 1e-20f) : factor;
-    if (lane < k) {
-        ids[(long)r * ip + lane] = e;
-        weights[(long)r * wp + lane] = chosen * mult;
-    }
-    return e;
-}
+using halo_routersigmoid::router_rank_key;
+using halo_routersigmoid::router_wave_max;
+using halo_routersigmoid::router_sigmoid_row;
 // router_sigmoid_group_topk in one wave per row: router_sigmoid_row's keys, but only the experts of
 // the `kg` best of `ng` equal groups are selectable. A group ranks by the sum of its two highest
 // ranks; lane g holds group g's sum (ng <= 32), and the groups are taken as the experts are, the

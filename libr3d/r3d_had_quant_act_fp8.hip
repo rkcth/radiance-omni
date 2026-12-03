@@ -17,6 +17,7 @@
 #include "r3d.h"
 #include "r3d_args.h"
 #include "r3d_common.h"
+#include "r3d_quant_helpers.h"
 #include "r3d_launch.h"
 #include "r3d_fwht.h"
 #include <cmath>
@@ -25,29 +26,6 @@ namespace {
 
 constexpr uint32_t kThreads = 256;
 constexpr uint32_t kWaves = kThreads / kWave;
-constexpr float kTopE4M3 = 448.0f;
-
-__device__ __forceinline__ float ld_bf(const uint16_t* p, uint32_t i) {
-    return bf16_to_f32((uint16_t)ldg_u16(p + i));
-}
-__device__ __forceinline__ float clamp_top(float c, float top) {
-    if (c > top) c = top;
-    if (c < -top) c = -top;
-    return c;
-}
-__device__ __forceinline__ uint32_t e4m3_codes4(const float* v, float inv) {
-    const uint32_t lo = e4m3x2_pack(clamp_top(v[0] * inv, kTopE4M3), clamp_top(v[1] * inv, kTopE4M3));
-    const uint32_t hi = e4m3x2_pack(clamp_top(v[2] * inv, kTopE4M3), clamp_top(v[3] * inv, kTopE4M3));
-    return lo | (hi << 16);
-}
-__device__ __forceinline__ float wave_max_f(float v) {
-    v = fmaxf(v, r3d_xor_lane<16>(v));
-    v = fmaxf(v, r3d_xor_lane<8>(v));
-    v = fmaxf(v, r3d_xor_lane<4>(v));
-    v = fmaxf(v, r3d_xor_lane<2>(v));
-    v = fmaxf(v, r3d_xor_lane<1>(v));
-    return v;
-}
 
 __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void had_quant_act_fp8_kernel(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s, uint32_t n) {

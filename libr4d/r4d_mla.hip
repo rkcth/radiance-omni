@@ -387,7 +387,14 @@ int64_t paged_scratch_bytes(long rows, long heads) {
 /* Operands: q [M, heads, 512], q_rope [M, heads, 64], kv [pages, 1, bs, >= 576], block_table
  * [seqs, blocks], seqused [seqs], cu_seqlens [seqs + 1], gate [M, >= heads] (optional), out
  * [M, heads, 512]. */
-int paged_body(const RadArgs* a, RadStream stream) {
+struct MlaPagedArgs {
+    RadTensor q, qr, o;
+    const RadTensor *kv = nullptr, *bt = nullptr, *su = nullptr, *cu = nullptr, *gate = nullptr;
+    long heads = 0, bs = 0;
+    float scale = 0.0f;
+};
+
+int parse_mla_paged_args(const RadArgs* a, MlaPagedArgs* out) {
     if (!a || a->n_t < 8) return RAD_E_INVAL;
     RadTensor q = a->t[0], qr = a->t[1], o = a->t[7];
     const auto &kv = a->t[2], &bt = a->t[3], &su = a->t[4], &cu = a->t[5];
@@ -429,6 +436,21 @@ int paged_body(const RadArgs* a, RadStream stream) {
         (gate && (gate->rank != 2 || gate->shape[0] != q.shape[0] || gate->shape[1] < heads ||
                   gate->stride[1] != 1)))
         return RAD_E_SHAPE;
+    out->q = q; out->qr = qr; out->o = o;
+    out->kv = &kv; out->bt = &bt; out->su = &su; out->cu = &cu; out->gate = gate;
+    out->heads = heads; out->bs = bs; out->scale = scale;
+    return RAD_OK;
+}
+
+int paged_body(const RadArgs* a, RadStream stream) {
+    MlaPagedArgs p;
+    const int prc = parse_mla_paged_args(a, &p);
+    if (prc != RAD_OK) return prc;
+    const RadTensor &q = p.q, &qr = p.qr, &o = p.o;
+    const RadTensor &kv = *p.kv, &bt = *p.bt, &su = *p.su, &cu = *p.cu;
+    const RadTensor* gate = p.gate;
+    const long heads = p.heads, bs = p.bs;
+    const float scale = p.scale;
     /* The split comes from the head count alone (paged_splits). Only a batch whose partials the
      * scratch cannot hold takes fewer, as many as fit. */
     const long rows = q.shape[0], slots = a->scratch ? a->scratch_bytes / (PART * 4) : 0;
@@ -655,47 +677,14 @@ constexpr long kTileFloor = 64;
  * above), one page table a sequence and the gate optional, plus the M floor. The cache goes out
  * as 16-byte loads only where the tensor is aligned for it, the matrix row's rule. */
 int tile_body(const RadArgs* a, RadStream stream) {
-    if (!a || a->n_t < 8) return RAD_E_INVAL;
-    RadTensor q = a->t[0], qr = a->t[1], o = a->t[7];
-    const auto &kv = a->t[2], &bt = a->t[3], &su = a->t[4], &cu = a->t[5];
-    const RadTensor* gate = r4d_opt(a, 6);
-    const long heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0);
-    const float scale = (float)r4d_getf(a, "scale", 0);
-    auto heads_view = [&](RadTensor& t, long width) {
-        if (heads > 0 && t.rank == 2 && t.shape[1] == heads * width) {
-            t.rank = 3;
-            t.shape[1] = heads;
-            t.shape[2] = width;
-            t.stride[2] = t.stride[1];
-            t.stride[1] *= width;
-        }
-    };
-    heads_view(q, D);
-    heads_view(qr, RD);
-    heads_view(o, D);
-    if (q.dtype != RAD_BF16 || qr.dtype != RAD_BF16 || kv.dtype != RAD_BF16 ||
-        o.dtype != RAD_BF16 || bt.dtype != RAD_I32 || su.dtype != RAD_I32 || cu.dtype != RAD_I32 ||
-        (gate && gate->dtype != RAD_BF16))
-        return RAD_E_DTYPE;
-    if (!q.data || !qr.data || !kv.data || !bt.data || !su.data || !cu.data || !o.data)
-        return RAD_E_INVAL;
-    if (r4d_geti_or(a, "latent_dim", 0) != D || r4d_geti_or(a, "rope_dim", 0) != RD || heads < 1 ||
-        heads > 64 || bs < 1 || bs > 256 || !std::isfinite(scale) || scale <= 0 || q.rank != 3 ||
-        q.shape[0] < 1 || q.shape[0] > 65535 || q.shape[1] != heads || q.shape[2] != D ||
-        q.stride[2] != 1 || q.stride[1] < D || q.stride[0] < heads * q.stride[1] || qr.rank != 3 ||
-        qr.shape[0] != q.shape[0] || qr.shape[1] != heads || qr.shape[2] != RD ||
-        qr.stride[2] != 1 || qr.stride[1] < RD || qr.stride[0] < heads * qr.stride[1] ||
-        kv.rank != 4 || kv.shape[0] < 1 || kv.shape[0] > INT_MAX || kv.shape[1] != 1 ||
-        kv.shape[2] != bs || kv.shape[3] < D + RD || kv.stride[3] != 1 || kv.stride[2] < D + RD ||
-        kv.stride[0] < bs * kv.stride[2] || bt.rank != 2 || bt.shape[1] < 1 ||
-        bt.shape[1] > INT_MAX / bs || bt.stride[1] < 1 || bt.stride[0] < bt.shape[1] * bt.stride[1] ||
-        su.rank != 1 || su.shape[0] < 1 || bt.shape[0] < su.shape[0] || !r4d_contig(&su) ||
-        !r4d_contig(&cu) || r4d_numel(&cu) != su.shape[0] + 1 || o.rank != 3 ||
-        o.shape[0] != q.shape[0] || o.shape[1] != heads || o.shape[2] != D || o.stride[2] != 1 ||
-        o.stride[1] < D || o.stride[0] < heads * o.stride[1] ||
-        (gate && (gate->rank != 2 || gate->shape[0] != q.shape[0] || gate->shape[1] < heads ||
-                  gate->stride[1] != 1)))
-        return RAD_E_SHAPE;
+    MlaPagedArgs p;
+    const int prc = parse_mla_paged_args(a, &p);
+    if (prc != RAD_OK) return prc;
+    const RadTensor &q = p.q, &qr = p.qr, &o = p.o;
+    const RadTensor &kv = *p.kv, &bt = *p.bt, &su = *p.su, &cu = *p.cu;
+    const RadTensor* gate = p.gate;
+    const long heads = p.heads, bs = p.bs;
+    const float scale = p.scale;
     if (q.shape[0] < kTileFloor) return RAD_E_SHAPE;
     const PagedMeta m{ q.stride[0],   q.stride[1],      qr.stride[0],      qr.stride[1],
                        kv.stride[0],  kv.stride[2],     bt.stride[0],      bt.stride[1],
