@@ -43,6 +43,8 @@
 #include "util/json.h"
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -2014,6 +2016,287 @@ TEST(gbnf_refuses_malformed_syntax_and_left_recursion) {
         CHECK(!err.empty());
         if (c.want == RAD_E_UNSUPPORTED || c.want == RAD_E_NOTFOUND) CHECK_EQ(rc, c.want);
     }
+}
+
+TEST(gbnf_lru_cache_hit_miss_and_vocab_fingerprint) {
+    auto bv1 = bpe_like(71, 800);
+    auto bv2 = bpe_like(73, 1200);  /* distinct vocabulary */
+    REQUIRE(bv1 != nullptr);
+    REQUIRE(bv2 != nullptr);
+    bv2->v.add("__distinct_vocab_marker__");
+
+    const uint64_t fp1 = gbnf_vocab_fingerprint(&bv1->v);
+    const uint64_t fp2 = gbnf_vocab_fingerprint(&bv2->v);
+    CHECK(fp1 != 0);
+    CHECK(fp2 != 0);
+    CHECK(fp1 != fp2);
+
+    const GbnfCacheStats s0 = gbnf_cache_stats(&bv1->v);
+    CHECK_EQ(s0.max_entries, (size_t)256);
+    CHECK_EQ(s0.hits, (uint64_t)0);
+    CHECK_EQ(s0.misses, (uint64_t)0);
+
+    const std::string g1 = "root ::= \"{\" \"\\\"ok\\\":\" (\"true\" | \"false\") \"}\"\n";
+    std::shared_ptr<const GbnfProgram> p1, p2, p_other_vocab;
+    std::string err;
+    REQUIRE_EQ(gbnf_compile(g1, "root", &bv1->v, &p1, &err), RAD_OK);
+    CHECK_EQ(gbnf_program_vocab_fingerprint(*p1), fp1);
+    {
+        const GbnfCacheStats s = gbnf_cache_stats(&bv1->v);
+        CHECK_EQ(s.misses, (uint64_t)1);
+        CHECK_EQ(s.hits, (uint64_t)0);
+        CHECK_EQ(s.pinned_entries, (size_t)1);
+        CHECK(s.pinned_bytes > 0);
+    }
+
+    /* Second compile of identical grammar on same vocab hits the cache and shares the immutable
+     * GbnfProgram pointer. */
+    REQUIRE_EQ(gbnf_compile(g1, "root", &bv1->v, &p2, &err), RAD_OK);
+    CHECK(p1.get() == p2.get());
+    {
+        const GbnfCacheStats s = gbnf_cache_stats(&bv1->v);
+        CHECK_EQ(s.misses, (uint64_t)1);
+        CHECK_EQ(s.hits, (uint64_t)1);
+        CHECK_EQ(s.pinned_entries, (size_t)1);
+    }
+
+    /* Compiling the same grammar text against a different vocabulary produces a distinct program
+     * with the second vocabulary's fingerprint, and create_from_program refuses cross-vocab use. */
+    REQUIRE_EQ(gbnf_compile(g1, "root", &bv2->v, &p_other_vocab, &err), RAD_OK);
+    CHECK(p_other_vocab.get() != p1.get());
+    CHECK_EQ(gbnf_program_vocab_fingerprint(*p_other_vocab), fp2);
+
+    std::unique_ptr<GbnfGrammar> bad_g;
+    CHECK_EQ(GbnfGrammar::create_from_program(p1, &bv2->v, false, {}, {}, &bad_g, &err),
+             RAD_E_STATE);
+}
+
+TEST(gbnf_lru_cache_eviction_order) {
+    auto bv = bpe_like(79, 800);
+    REQUIRE(bv != nullptr);
+    gbnf_cache_configure(&bv->v, /*max_entries=*/4, /*max_bytes=*/64ull << 20);
+
+    std::string err;
+    std::vector<const GbnfProgram*> ptrs(5, nullptr);
+    auto grammar_i = [](int i) {
+        return "root ::= \"item_" + std::to_string(i) + "\" [0-9]+\n";
+    };
+
+    /* Fill capacity (4 entries): [0, 1, 2, 3], LRU = 0. */
+    for (int i = 0; i < 4; ++i) {
+        std::shared_ptr<const GbnfProgram> p;
+        REQUIRE_EQ(gbnf_compile(grammar_i(i), "root", &bv->v, &p, &err), RAD_OK);
+        ptrs[(size_t)i] = p.get();
+    }
+    CHECK_EQ(gbnf_cache_stats(&bv->v).pinned_entries, (size_t)4);
+    CHECK_EQ(gbnf_cache_stats(&bv->v).evictions, (uint64_t)0);
+
+    /* Touch entry 0 so it becomes MRU; now entry 1 is LRU. */
+    {
+        std::shared_ptr<const GbnfProgram> p0;
+        REQUIRE_EQ(gbnf_compile(grammar_i(0), "root", &bv->v, &p0, &err), RAD_OK);
+        CHECK(p0.get() == ptrs[0]);
+    }
+
+    /* Insert entry 4 -> must evict entry 1 (LRU), keeping entry 0 pinned! */
+    {
+        std::shared_ptr<const GbnfProgram> p4;
+        REQUIRE_EQ(gbnf_compile(grammar_i(4), "root", &bv->v, &p4, &err), RAD_OK);
+        ptrs[4] = p4.get();
+    }
+    {
+        const GbnfCacheStats s = gbnf_cache_stats(&bv->v);
+        CHECK_EQ(s.pinned_entries, (size_t)4);
+        CHECK_EQ(s.evictions, (uint64_t)1);
+    }
+
+    /* Entry 0 is still a cache hit (same pointer). */
+    const uint64_t hits_before = gbnf_cache_stats(&bv->v).hits;
+    {
+        std::shared_ptr<const GbnfProgram> p0;
+        REQUIRE_EQ(gbnf_compile(grammar_i(0), "root", &bv->v, &p0, &err), RAD_OK);
+        CHECK(p0.get() == ptrs[0]);
+    }
+    CHECK_EQ(gbnf_cache_stats(&bv->v).hits, hits_before + 1);
+
+    /* Entry 1 was evicted and unheld -> recompiling it must be a miss (evicting entry 2). */
+    const uint64_t misses_before = gbnf_cache_stats(&bv->v).misses;
+    {
+        std::shared_ptr<const GbnfProgram> p1;
+        REQUIRE_EQ(gbnf_compile(grammar_i(1), "root", &bv->v, &p1, &err), RAD_OK);
+        CHECK(p1 != nullptr);
+    }
+    CHECK_EQ(gbnf_cache_stats(&bv->v).misses, misses_before + 1);
+    CHECK_EQ(gbnf_cache_stats(&bv->v).evictions, (uint64_t)2);
+
+    /* Clearing drops all pinned entries and resets stats. */
+    gbnf_cache_clear(&bv->v);
+    const GbnfCacheStats cleared = gbnf_cache_stats(&bv->v);
+    CHECK_EQ(cleared.pinned_entries, (size_t)0);
+    CHECK_EQ(cleared.pinned_bytes, (size_t)0);
+    CHECK_EQ(cleared.hits, (uint64_t)0);
+    CHECK_EQ(cleared.misses, (uint64_t)0);
+}
+
+TEST(gbnf_lru_cache_concurrent_readers_and_isolated_walkers) {
+    auto bv = bpe_like(83, 800);
+    REQUIRE(bv != nullptr);
+    const std::string g_json =
+        "root ::= \"{\" \"\\\"a\\\":\" [0-9]+ \",\\\"b\\\":\" (\"yes\" | \"no\") \"}\"\n";
+    const int64_t n_words = bitmask_words(bv->v.n_tokens());
+
+    /* Compute reference masks for two diverging valid strings. */
+    const std::vector<int32_t> toks_yes = bv->tokenize("{\"a\":123,\"b\":yes}");
+    const std::vector<int32_t> toks_no  = bv->tokenize("{\"a\":9,\"b\":no}");
+    REQUIRE(!toks_yes.empty());
+    REQUIRE(!toks_no.empty());
+
+    auto collect_masks = [&](const std::vector<int32_t>& seq,
+                             const std::shared_ptr<const GbnfProgram>& prog,
+                             std::vector<std::vector<uint32_t>>* out) {
+        GrammarSpec spec;
+        spec.kind = GrammarKind::Gbnf;
+        spec.text = g_json;
+        spec.program = prog;
+        std::unique_ptr<GrammarBackend> gr;
+        std::string err;
+        REQUIRE_EQ(grammar_create(spec, bv->v, &gr, &err), RAD_OK);
+        out->clear();
+        for (int32_t tok : seq) {
+            std::vector<uint32_t> m((size_t)n_words, 0u);
+            REQUIRE_EQ(gr->fill_mask(m.data(), n_words), RAD_OK);
+            out->push_back(std::move(m));
+            REQUIRE_EQ(gr->accept_token(tok), RAD_OK);
+        }
+        CHECK(gr->complete());
+    };
+
+    std::shared_ptr<const GbnfProgram> ref_prog;
+    std::string ref_err;
+    REQUIRE_EQ(gbnf_compile(g_json, "root", &bv->v, &ref_prog, &ref_err), RAD_OK);
+    std::vector<std::vector<uint32_t>> ref_yes, ref_no;
+    collect_masks(toks_yes, ref_prog, &ref_yes);
+    collect_masks(toks_no, ref_prog, &ref_no);
+    REQUIRE_EQ(ref_yes.size(), toks_yes.size());
+    REQUIRE_EQ(ref_no.size(), toks_no.size());
+
+    /* Launch 8 concurrent worker threads compiling/looking up the shared cached program and
+     * walking independent diverging sequences with speculative push_state/rollback. */
+    constexpr int kThreads = 8;
+    constexpr int kIters = 12;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            for (int iter = 0; iter < kIters; ++iter) {
+                std::shared_ptr<const GbnfProgram> prog;
+                std::string err;
+                if (gbnf_compile(g_json, "root", &bv->v, &prog, &err) != RAD_OK ||
+                    prog.get() != ref_prog.get()) {
+                    failures.fetch_add(1);
+                    return;
+                }
+                const bool choose_yes = ((t + iter) & 1) == 0;
+                const auto& seq = choose_yes ? toks_yes : toks_no;
+                const auto& ref = choose_yes ? ref_yes  : ref_no;
+
+                GrammarSpec spec;
+                spec.kind = GrammarKind::Gbnf;
+                spec.text = g_json;
+                spec.program = prog;
+                std::unique_ptr<GrammarBackend> gr;
+                if (grammar_create(spec, bv->v, &gr, &err) != RAD_OK) {
+                    failures.fetch_add(1);
+                    return;
+                }
+                for (size_t i = 0; i < seq.size(); ++i) {
+                    std::vector<uint32_t> m((size_t)n_words, 0u);
+                    if (gr->fill_mask(m.data(), n_words) != RAD_OK || m != ref[i]) {
+                        failures.fetch_add(1);
+                        return;
+                    }
+                    /* Exercise speculative push/rollback isolation on the shared program. */
+                    if (gr->push_state() != RAD_OK ||
+                        gr->accept_token(seq[i]) != RAD_OK ||
+                        gr->rollback() != RAD_OK) {
+                        failures.fetch_add(1);
+                        return;
+                    }
+                    if (gr->accept_token(seq[i]) != RAD_OK) {
+                        failures.fetch_add(1);
+                        return;
+                    }
+                }
+                if (!gr->complete()) {
+                    failures.fetch_add(1);
+                    return;
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    CHECK_EQ(failures.load(), 0);
+    CHECK(gbnf_cache_stats(&bv->v).hits >= (uint64_t)(kThreads * kIters));
+}
+
+TEST(gbnf_cached_program_identical_masks_vs_uncached) {
+    /* Two identical vocabularies built with the same seed: one with the LRU cache enabled,
+     * one configured with max_entries=0 (uncached). Masks must be bit-for-bit identical. */
+    auto bv_cached   = bpe_like(89, 1000);
+    auto bv_uncached = bpe_like(89, 1000);
+    REQUIRE(bv_cached != nullptr);
+    REQUIRE(bv_uncached != nullptr);
+    CHECK_EQ(gbnf_vocab_fingerprint(&bv_cached->v), gbnf_vocab_fingerprint(&bv_uncached->v));
+
+    gbnf_cache_configure(&bv_uncached->v, /*max_entries=*/0, /*max_bytes=*/0);
+
+    const std::string schema =
+        R"({"type":"object","properties":{"name":{"type":"string"},"count":{"type":"integer"}},"required":["name","count"],"additionalProperties":false})";
+    std::string gbnf, err;
+    REQUIRE_EQ(grammar_from_json_schema(schema, "root", &gbnf, &err), RAD_OK);
+
+    /* Warm the cached program and verify hit on second compile. */
+    std::shared_ptr<const GbnfProgram> p_warm1, p_warm2;
+    REQUIRE_EQ(gbnf_compile(gbnf, "root", &bv_cached->v, &p_warm1, &err), RAD_OK);
+    REQUIRE_EQ(gbnf_compile(gbnf, "root", &bv_cached->v, &p_warm2, &err), RAD_OK);
+    CHECK(p_warm1.get() == p_warm2.get());
+    CHECK_EQ(gbnf_cache_stats(&bv_cached->v).hits, (uint64_t)1);
+
+    /* Create cached walker (via precompiled GrammarSpec::program) and uncached walker. */
+    GrammarSpec spec_cached;
+    spec_cached.kind = GrammarKind::Gbnf;
+    spec_cached.text = gbnf;
+    spec_cached.program = p_warm2;
+    std::unique_ptr<GrammarBackend> gr_cached;
+    REQUIRE_EQ(grammar_create(spec_cached, bv_cached->v, &gr_cached, &err), RAD_OK);
+
+    GrammarSpec spec_uncached;
+    spec_uncached.kind = GrammarKind::Gbnf;
+    spec_uncached.text = gbnf;
+    std::unique_ptr<GrammarBackend> gr_uncached;
+    REQUIRE_EQ(grammar_create(spec_uncached, bv_uncached->v, &gr_uncached, &err), RAD_OK);
+    CHECK_EQ(gbnf_cache_stats(&bv_uncached->v).pinned_entries, (size_t)0);
+
+    const std::string sample = R"({"name":"alpha","count":42})";
+    const std::vector<int32_t> toks = bv_cached->tokenize(sample);
+    REQUIRE(!toks.empty());
+
+    const int64_t n_words = bitmask_words(bv_cached->v.n_tokens());
+    std::vector<uint32_t> m_cached((size_t)n_words, 0u);
+    std::vector<uint32_t> m_uncached((size_t)n_words, 0u);
+    for (int32_t tok : toks) {
+        REQUIRE_EQ(gr_cached->fill_mask(m_cached.data(), n_words), RAD_OK);
+        REQUIRE_EQ(gr_uncached->fill_mask(m_uncached.data(), n_words), RAD_OK);
+        CHECK(m_cached == m_uncached);
+        CHECK_EQ(gr_cached->complete(), gr_uncached->complete());
+        REQUIRE_EQ(gr_cached->accept_token(tok), RAD_OK);
+        REQUIRE_EQ(gr_uncached->accept_token(tok), RAD_OK);
+    }
+    REQUIRE_EQ(gr_cached->fill_mask(m_cached.data(), n_words), RAD_OK);
+    REQUIRE_EQ(gr_uncached->fill_mask(m_uncached.data(), n_words), RAD_OK);
+    CHECK(m_cached == m_uncached);
+    CHECK(gr_cached->complete());
+    CHECK(gr_uncached->complete());
 }
 
 RAD_TEST_MAIN()

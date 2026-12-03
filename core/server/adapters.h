@@ -37,6 +37,7 @@
 #include <atomic>
 #include <chrono>
 #include <iterator>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -726,6 +727,7 @@ public:
             std::lock_guard<std::mutex> lk(built_mu_);
             const auto it = built_.find(built_key);
             if (it != built_.end()) {
+                built_lru_.splice(built_lru_.begin(), built_lru_, it->second.lru_it);
                 const BuiltCall& b = it->second;
                 out->grammar           = b.grammar;
                 out->grammar_lazy      = b.grammar_lazy;
@@ -799,8 +801,22 @@ public:
             b.think_frame       = out->think_frame;
             b.think_starts_open = out->think_starts_open;
             std::lock_guard<std::mutex> lk(built_mu_);
-            if (built_.size() >= 32) built_.clear();
-            built_.emplace(std::move(built_key), std::move(b));
+            auto it = built_.find(built_key);
+            if (it != built_.end()) {
+                auto lru_it = it->second.lru_it;
+                it->second = std::move(b);
+                it->second.lru_it = lru_it;
+                built_lru_.splice(built_lru_.begin(), built_lru_, lru_it);
+            } else {
+                auto ins = built_.emplace(std::move(built_key), std::move(b));
+                built_lru_.push_front(&*ins.first);
+                ins.first->second.lru_it = built_lru_.begin();
+                while (built_lru_.size() > kMaxBuiltEntries) {
+                    auto* victim = built_lru_.back();
+                    built_lru_.pop_back();
+                    built_.erase(victim->first);
+                }
+            }
         }
         return RAD_OK;
     }
@@ -811,6 +827,11 @@ private:
     static constexpr int kTriggerWord = 1;
 
     /* What one (tools, schema, options) build produced; see apply(). */
+    struct BuiltCall;
+    using BuiltMap = std::unordered_map<std::string, BuiltCall>;
+    using BuiltLru = std::list<BuiltMap::value_type*>;
+    static constexpr size_t kMaxBuiltEntries = 256;
+
     struct BuiltCall {
         std::string grammar;
         bool grammar_lazy = false;
@@ -818,6 +839,7 @@ private:
         std::shared_ptr<IReplyParser> parser;
         std::string think_open, think_close, think_frame;
         bool think_starts_open = false;
+        BuiltLru::iterator lru_it;
     };
 
     ChatTemplate t_;
@@ -826,7 +848,8 @@ private:
     bool declared_ = false;
     std::string tool_refusal_;
     mutable std::mutex built_mu_;
-    mutable std::unordered_map<std::string, BuiltCall> built_;
+    mutable BuiltMap   built_;
+    mutable BuiltLru   built_lru_;
 };
 
 /* ================================================================== grammar
@@ -842,13 +865,26 @@ public:
         return grammar_from_json_schema(schema.dump(), "root", &out, &err);
     }
 
-    /* The whole compile (parse, checks, mask plan) runs on the admission thread. The program
-     * rides on the request; the sampler finds it by its text while the request holds it. */
+    /* The whole compile (parse, checks, mask plan) runs on the admission thread against the
+     * per-vocabulary bounded LRU program cache. The shared immutable program rides on the
+     * request so the sampler binds an isolated walker onto it without recompiling. */
     int compile(const std::string& gbnf, std::shared_ptr<const GbnfProgram>* out,
                 std::string& err) const override {
         if (gbnf.empty()) return RAD_OK;
         if (!v_) { err = "no vocabulary attached"; return RAD_E_STATE; }
         return gbnf_compile(gbnf, "root", v_, out, &err);
+    }
+
+    GrammarCacheStats cache_stats() const override {
+        GrammarCacheStats out;
+        if (!v_) return out;
+        const GbnfCacheStats s = gbnf_cache_stats(v_);
+        out.hits      = s.hits;
+        out.misses    = s.misses;
+        out.evictions = s.evictions;
+        out.entries   = s.pinned_entries;
+        out.bytes     = s.pinned_bytes;
+        return out;
     }
 
 private:
