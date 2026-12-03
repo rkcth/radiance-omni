@@ -1025,6 +1025,10 @@ struct SamplingParams {
      * end-of-image and end-of-audio markers). Global ids, duplicates ignored; empty is off. The
      * sampler takes them out of the row as it does a grammar's mask. */
     std::vector<int32_t> suppress_tokens;
+    /* Minimum output tokens to generate before EOG and `stop_token_ids` may be sampled (0 = off). */
+    int32_t              min_tokens = 0;
+    /* Additional per-request stop token IDs that end generation alongside model EOG tokens. */
+    std::vector<int32_t> stop_token_ids;
 };
 
 /* One row-level forced-token override staged by Engine (e.g. Stage-2 multi-token `</think>`
@@ -1275,6 +1279,14 @@ struct Config {
      * before the scheduler evicts cache blocks and preempts a lower-priority running request to
      * make room for it. 0 = fall back on the next step; default 5000 ms. */
     int64_t preempt_wait_ms = 5000;
+    /* --cache-aware-window / --cache-aware-threshold / --cache-aware-max-skips:
+     * Under high KV pool utilisation (>= threshold), reorder up to the first N same-priority,
+     * non-preempted waiting requests by deepest prefix-cache hit first so warm turns adopt cached
+     * prefixes before cold prefills trigger an eviction cliff. A waiter bypassed
+     * `cache_aware_max_skips` times is pinned back to strict FIFO front (zero starvation). */
+    int64_t cache_aware_window = 0;         /* 0 = off; >1 enables cache-aware admission window */
+    double  cache_aware_threshold = 0.70;   /* KV pool utilisation in [0, 1] to engage window */
+    int64_t cache_aware_max_skips = 4;      /* max bypasses per waiter before forced FIFO front */
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
     /* --rope-scaling: "yarn:FACTOR[:ORIG]" writes YaRN over the checkpoint's own rotary keys (the
@@ -1772,6 +1784,9 @@ struct Config {
     int64_t http_max_body_mib = 512;
     int     retry_after_s = 1;
     bool    cors = true;
+    /* --strict-api: refuse unrecognized request JSON keys with HTTP 400 instead of ignoring them
+     * and reporting them in X-Radiance-Ignored-Fields. Default false for cross-client compatibility. */
+    bool    strict_api = false;
 
     /* ---------------- MEDIA PREPROCESSING ----------------
      * Each one replaces what the container's preprocessor configuration states (mm::VisionConfig).

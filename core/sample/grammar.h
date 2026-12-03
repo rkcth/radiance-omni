@@ -19,6 +19,8 @@
 
 namespace rad {
 
+struct GbnfProgram;
+
 enum class GrammarKind {
     Gbnf       = 0,   /* the text is GBNF */
     JsonSchema = 1    /* the text is a JSON Schema, compiled to GBNF at create time */
@@ -42,6 +44,11 @@ struct GrammarSpec {
      * would force the model to emit it again. Empty for a caller-supplied grammar, which
      * describes only the reply. */
     std::string              prefix;
+
+    /* Optional immutable compiled GBNF program from admission-time compilation. When non-null and
+     * matching the active vocabulary fingerprint, grammar_create binds a fresh per-request walker
+     * directly onto this program without re-entering the program cache. */
+    std::shared_ptr<const GbnfProgram> program;
 };
 
 class GrammarBackend {
@@ -94,6 +101,14 @@ int64_t grammar_mask_words(int64_t n_vocab);
  * inspected (e.g. `--debug-graph`). */
 int grammar_from_json_schema(const std::string& schema_json, const std::string& root,
                              std::string* out_gbnf, std::string* err);
+
+/* Lower a finite list of allowed literal strings into a GBNF alternation grammar (`root ::= ...`). */
+int grammar_from_choice(const std::vector<std::string>& choices, std::string* out_gbnf,
+                        std::string* err);
+
+/* Lower a regular expression into an equivalent GBNF grammar (`root ::= ...`). Returns RAD_OK, or
+ * RAD_E_INVAL / RAD_E_UNSUPPORTED with a human-readable reason in *err. */
+int grammar_from_regex(const std::string& pattern, std::string* out_gbnf, std::string* err);
 
 /* Build the grammar backend (always GBNF). Returns RAD_OK, or a negative status with a
  * human-readable reason in *err. */

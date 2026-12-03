@@ -456,6 +456,7 @@ struct ChatRender {
 
     std::string grammar;                     /* the template's, merged with the caller's */
     bool        grammar_lazy = false;
+    bool        grammar_raw  = false;        /* true when caller-supplied GBNF bypassed template wrapping */
     std::vector<SamplingParams::GrammarTrigger> grammar_triggers;
     std::vector<std::string> additional_stops;
 
@@ -563,6 +564,15 @@ public:
     virtual std::unique_ptr<IReplyReader> open() const = 0;
 };
 
+/* Compiled-grammar program cache telemetry. */
+struct GrammarCacheStats {
+    uint64_t hits      = 0;
+    uint64_t misses    = 0;
+    uint64_t evictions = 0;
+    size_t   entries   = 0;
+    size_t   bytes     = 0;
+};
+
 /* JSON-schema -> GBNF (spec §13). Errors are values: RAD_OK, or negative with `err` naming the
  * part of the schema that could not be compiled. */
 class IGrammarCompiler {
@@ -578,6 +588,9 @@ public:
      * 400 naming why. */
     virtual int compile(const std::string& gbnf, std::shared_ptr<const GbnfProgram>* out,
                         std::string& err) const = 0;
+
+    /* Snapshot of compiled-grammar LRU cache stats for this compiler's vocabulary. */
+    virtual GrammarCacheStats cache_stats() const { return {}; }
 };
 
 /* ================================================================== optional backends */

@@ -752,6 +752,9 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--diagnose-prefill", { "1024,4096", "--diagnose", "/d" } },
         { "--diagnose-corpus", { "/c.jsonl", "--diagnose", "/d" } },
         { "--diagnose-baseline", { "/b.json", "--diagnose", "/d" } },
+        { "--cache-aware-window", { "8" } },
+        { "--cache-aware-threshold", { "0.75" } },
+        { "--cache-aware-max-skips", { "4" } },
     };
     return v;
 }

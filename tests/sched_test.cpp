@@ -11589,3 +11589,403 @@ TEST(max_in_flight_caps_admission_live_without_evicting_running_sequences) {
     CHECK_EQ((int)f.sch.find(d)->state, (int)ReqState::Running);
     (void)c;
 }
+
+TEST(cache_aware_admission_protects_warm_prefix_and_respects_priority_and_threshold) {
+    /* 1. Below threshold: strict FIFO preserved, zero probes performed. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/100, /*states=*/32, /*max_tok=*/256, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 2;
+        f.cfg.prefix_cache = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        f.cfg.cache_aware_max_skips = 3;
+        CHECK_OK(f.start());
+
+        /* Hold 1 slot busy with 16 tokens (1/100 = 1% util < 70%). */
+        const uint64_t busy = f.submit(16, 16);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(5);
+        CHECK_OK(f.sch.set_max_in_flight(2));
+
+        /* Queue cold then warm while util is low (< 70%), cap at 1 new admission (max_in_flight=2). */
+        const uint64_t cold = f.submit(32, 4);
+        const uint64_t warm = f.submit(32, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm ? 16 : 0; };
+
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(cold)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.sch.metrics().cache_aware_probes, 0);
+        CHECK_EQ(f.sch.metrics().cache_aware_reorders, 0);
+        f.commit_plain(5);
+        (void)busy;
+    }
+
+    /* 2. Above threshold (>= 70% KV util): warm request queued behind cold request at same
+     *    priority is admitted first, protecting its cached prefix from cold eviction. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 3;
+        f.cfg.prefix_cache = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        f.cfg.cache_aware_max_skips = 3;
+        CHECK_OK(f.start());
+
+        /* Seed 4 blocks (64 tokens) in prefix cache + run 1 holder consuming 11 blocks = 15/20 = 75% util! */
+        f.pc.seed(64);
+        const uint64_t holder = f.submit(176, 16);
+        /* Temporarily override lookup so holder takes fresh blocks (cold). */
+        f.pc.attn = 0;
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        /* Cap live concurrency to 2 so only ONE of the next two queued requests admits per step. */
+        CHECK_OK(f.sch.set_max_in_flight(2));
+
+        const uint64_t cold = f.submit(80, 4);
+        const uint64_t warm = f.submit(80, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm ? 64 : 0; };
+        f.pc.attn = 64; /* warm request gets the 64-token hit upon admission */
+        f.pc.lin  = 64;
+        f.pc.src  = 1;
+
+        REQUIRE(f.sch.step() != nullptr);
+        /* Warm request MUST be promoted ahead of cold request, adopting the 64-token prefix
+         * without evicting it! */
+        CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Running);
+        CHECK_EQ(f.sch.find(warm)->n_cached, 64);
+        CHECK_EQ((int)f.sch.find(cold)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.pc.evict_calls, 0);
+        CHECK(f.sch.metrics().cache_aware_probes >= 2);
+        CHECK_EQ(f.sch.metrics().cache_aware_reorders, 1);
+        f.commit_plain(7);
+        (void)holder;
+    }
+
+    /* 3. Cross-priority invariant: a warm lower-priority request NEVER bypasses a cold
+     *    higher-priority request, even above threshold. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 3;
+        f.cfg.prefix_cache = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.50;
+        CHECK_OK(f.start());
+
+        const uint64_t holder = f.submit(192, 16); /* 12/20 = 60% util >= 50% */
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        CHECK_OK(f.sch.set_max_in_flight(2));
+
+        const uint64_t hi_cold = f.submit(32, 4, /*prio=*/10);
+        const uint64_t lo_warm = f.submit(32, 4, /*prio=*/0);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == lo_warm ? 16 : 0; };
+
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(hi_cold)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(lo_warm)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.sch.metrics().cache_aware_reorders, 0);
+        f.commit_plain(7);
+        (void)holder;
+    }
+}
+
+TEST(cache_aware_admission_never_starves_cold_waiters) {
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+    f.cfg.max_seqs = 4;
+    f.cfg.prefix_cache = true;
+    f.cfg.cache_aware_window = 8;
+    f.cfg.cache_aware_threshold = 0.50;
+    f.cfg.cache_aware_max_skips = 2;
+    CHECK_OK(f.start());
+
+    /* Occupy 12/20 = 60% of the KV pool (>= 50% threshold) with a long-running holder. */
+    const uint64_t holder = f.submit(192, 64);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(9);
+    /* Allow exactly 1 additional sequence alongside holder (cap=2). */
+    CHECK_OK(f.sch.set_max_in_flight(2));
+
+    /* Submit one cold request followed by a continuous wave of warm requests (max_tokens=1 so
+     * each finishes in 1 step and frees its slot for the next admission). */
+    const uint64_t cold = f.submit(16, 1);
+    const uint64_t w1   = f.submit(16, 1);
+    const uint64_t w2   = f.submit(16, 1);
+    const uint64_t w3   = f.submit(16, 1);
+    f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == cold ? 0 : 16; };
+
+    /* Step 1: w1 jumps ahead of cold (cold skips -> 1). */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(w1)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(cold)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().cache_aware_reorders, 1);
+    f.commit_plain(9); /* w1 finishes (max_tokens=1) */
+
+    /* Step 2: w2 jumps ahead of cold (cold skips -> 2 == cache_aware_max_skips). */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(w2)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(cold)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().cache_aware_reorders, 2);
+    f.commit_plain(9); /* w2 finishes */
+
+    /* Step 3: cold hit cache_aware_max_skips (2) -> pinned to strict FIFO front! Even though w3
+     * is warm and waiting right behind it, cold MUST be admitted now (zero starvation). */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(cold)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(w3)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().cache_aware_reorders, 2);
+    f.commit_plain(9);
+
+    /* Step 4: w3 now admits and finishes cleanly. */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(w3)->state, (int)ReqState::Running);
+    f.commit_plain(9);
+    (void)holder;
+}
+
+/* Regression: a promoted younger warm request that cannot fit must fall back to FIFO in the SAME
+ * step so an older cold waiter that fits is never stalled (neither under --prefill-room-gate nor
+ * under default admission). */
+TEST(cache_aware_admission_falls_back_to_fifo_when_promoted_warm_cannot_fit) {
+    for (int gate = 0; gate < 2; ++gate) {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = (gate != 0);
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.50;
+        f.cfg.cache_aware_max_skips = 3;
+        CHECK_OK(f.start());
+
+        /* Holder takes 14/20 = 70% blocks (>= 50% threshold), leaving 6 blocks free. */
+        const uint64_t holder = f.submit(224, 32);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+
+        /* Older cold request A (32 tok = 2 blocks) FITS now. Younger warm request B (160 tok = 10
+         * blocks, only 16 tok cached -> needs 9 fresh blocks > 6 free) does NOT fit now. */
+        const uint64_t cold_a = f.submit(32, 4);
+        const uint64_t warm_b = f.submit(160, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm_b ? 16 : 0; };
+        f.pc.attn = 16;
+        f.pc.lin  = 16;
+        f.pc.src  = 1;
+
+        REQUIRE(f.sch.step() != nullptr);
+        /* B was tried first, failed to fit, and FIFO fallback immediately admitted A in the same
+         * step! */
+        CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Waiting);
+        f.commit_plain(7);
+        (void)holder;
+    }
+}
+
+/* Regression: when running == admit_cap (no admission possible), the cache-aware window does zero
+ * probes; and when reordering DOES run on the step path, it performs zero heap allocations. */
+TEST(cache_aware_admission_skips_probes_when_full_and_does_not_allocate) {
+    /* 1. Zero probes when running == admit_cap. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 2;
+        f.cfg.prefix_cache = true;
+        f.cfg.cache_aware_window = 8;
+        f.cfg.cache_aware_threshold = 0.50;
+        CHECK_OK(f.start());
+
+        const uint64_t h1 = f.submit(192, 32); /* 12/20 = 60% util >= 50% */
+        const uint64_t h2 = f.submit(16, 32);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        CHECK_EQ(f.sch.metrics().running, 2); /* at admit_cap */
+
+        const uint64_t w1 = f.submit(32, 4);
+        const uint64_t w2 = f.submit(32, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == w2 ? 16 : 0; };
+
+        for (int step = 0; step < 5; ++step) {
+            REQUIRE(f.sch.step() != nullptr);
+            f.commit_plain(7);
+        }
+        CHECK_EQ(f.sch.metrics().cache_aware_probes, 0);
+        (void)h1; (void)h2; (void)w1;
+    }
+
+    /* 2. Zero heap allocations during cache-aware window reorder + FIFO fallback on the step path. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = true;
+        f.cfg.cache_aware_window = 8;
+        f.cfg.cache_aware_threshold = 0.50;
+        CHECK_OK(f.start());
+
+        /* Holder occupies 15/20 blocks (16 after decode -> free = 4, util >= 75%). Waiters are
+         * 80 tok (need 6 blocks > 4 free when lookup returns 0), while w2 reports probe hit = 32
+         * (cand_fresh = 4, 16 + 4 = 20 <= 20 so w2 passes rough-fit and IS promoted via std::sort,
+         * hits room_wait_, calls release_promoted_attempt + restore_fifo_fallback, all with ZERO
+         * heap allocations). */
+        const uint64_t holder = f.submit(240, 32);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+
+        const uint64_t c1 = f.submit(80, 4);
+        const uint64_t c2 = f.submit(80, 4);
+        const uint64_t w1 = f.submit(80, 4);
+        const uint64_t w2 = f.submit(80, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t {
+            if (r.id == w2) return 32;
+            if (r.id == w1) return 16;
+            return 0;
+        };
+        f.pc.committed.reserve(64);
+        f.pc.holds.reserve(64);
+        f.pc.releases.reserve(64);
+        f.pc.restores.reserve(64);
+        f.pc.restores_whole.reserve(64);
+
+        /* Warm up one step so hit_blocks_ has capacity >= 1 and holder finishes its first decode. */
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        const int64_t probes_before = f.sch.metrics().cache_aware_probes;
+
+        /* Steady-state step with active cache-aware reorder + FIFO fallback must allocate 0 bytes. */
+        g_allocs = 0;
+        g_counting = true;
+        const RadBatch* b = f.sch.step();
+        g_counting = false;
+
+        REQUIRE(b != nullptr);
+        CHECK(f.sch.metrics().cache_aware_probes >= probes_before + 4);
+        CHECK_EQ(g_allocs, 0L);
+        (void)holder; (void)c1; (void)c2; (void)w1;
+    }
+}
+
+/* Regression: on a pure-attention model (no checkpoints, linear == false, src == -1), a promoted
+ * younger warm waiter that adopts prefix blocks and then fails admission MUST release its adopted
+ * blocks and pc_->hold() before falling back behind older waiters, so older waiters never hit
+ * false idle_admission failures or get blocked from reclaiming cached blocks. */
+TEST(cache_aware_promoted_failure_releases_pure_attention_blocks_and_holds) {
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024,
+            /*windowed=*/false, /*linear=*/false);
+    f.cfg.max_seqs = 4;
+    f.cfg.prefix_cache = true;
+    f.cfg.prefill_room_gate = true;
+    f.cfg.cache_aware_window = 4;
+    f.cfg.cache_aware_threshold = 0.50;
+    CHECK_OK(f.start());
+
+    /* Holder takes 192 tok -> 12 blocks (+1 decode = 13 blocks after commit); seed 4 prefix
+     * blocks (64 tok) -> 17/20 = 85% util, 3 free blocks. */
+    const uint64_t holder = f.submit(192, 32);
+    f.pc.attn = 0;
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(7);
+    f.pc.seed(64);
+
+    /* Older cold A (16 tok -> 2 blocks + 1 holder headroom = 3 <= 3 free) fits right now!
+     * Second older cold A2 (80 tok -> 6 blocks) sits behind A and waits on room_wait_.
+     * Younger warm B (128 tok -> 9 blocks total, hit = 64 tok = 4 cached blocks -> 5 fresh blocks;
+     * 14 live + 5 = 19 <= 20 so B passes rough fit, gets promoted ahead of A and A2, adopts the 4
+     * cached blocks on pure-attention (src = -1), then fails room_wait_). Scheduler MUST call
+     * release_promoted_attempt(B), fall back to FIFO, admit A, stop at A2, and leave B behind A2
+     * with ZERO adopted blocks, ZERO n_computed, and released hold! */
+    const uint64_t cold_a  = f.submit(16, 4);
+    const uint64_t cold_a2 = f.submit(80, 4);
+    const uint64_t warm_b  = f.submit(128, 4);
+    f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm_b ? 64 : 0; };
+    f.pc.attn = 64;
+    f.pc.lin  = 0;
+    f.pc.src  = -1;
+
+    REQUIRE(f.sch.step() != nullptr);
+
+    CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(cold_a2)->state, (int)ReqState::Waiting);
+    CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Waiting);
+    /* Critical invariant: B sits behind A2 retaining ZERO adopted blocks, ZERO n_computed, and
+     * with its prefix hold released! */
+    CHECK_EQ(f.sch.find(warm_b)->n_computed, 0);
+    CHECK_EQ(f.sch.find(warm_b)->n_cached, 0);
+    CHECK(!f.kv.has_sequence(warm_b));
+    CHECK(std::find(f.pc.releases.begin(), f.pc.releases.end(), warm_b) != f.pc.releases.end());
+    f.commit_plain(7);
+    (void)holder;
+}
+
+/* Regression: a non-promoted post-window waiter that hits room_wait_ after the window admits must
+ * NOT be torn down by release_promoted_attempt() — it keeps its adopted pure-attention blocks and
+ * its pc_->hold() pin. */
+TEST(cache_aware_window_does_not_tear_down_post_window_waiter) {
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024,
+            /*windowed=*/false, /*linear=*/false);
+    f.cfg.max_seqs = 6;
+    f.cfg.prefix_cache = true;
+    f.cfg.prefill_room_gate = true;
+    f.cfg.cache_aware_window = 2; /* window covers ONLY [0, 2): c1 and w1 */
+    f.cfg.cache_aware_threshold = 0.50;
+    CHECK_OK(f.start());
+
+    /* Holder takes 112 tok (7 -> 8 blocks after decode); seed 4 blocks (64 tok) -> 12/20 = 60% util. */
+    const uint64_t holder = f.submit(112, 32);
+    f.pc.attn = 0;
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(7);
+    f.pc.seed(64);
+
+    /* Window [0, 2): cold c1 (16 tok, 2 blocks) and warm w1 (16 tok, 2 blocks, probe=16).
+     * Both fit and admit (w1 promoted ahead of c1, then c1 admits too -> 8 + 2 + 2 = 12 live + 4
+     * seed = 16/20, 4 free blocks).
+     * Post-window index 2: post_w (160 tok = 11 blocks, hit = 64 tok = 4 cached -> needs 7 fresh
+     * blocks > 4 free -> hits room_wait_). Because post_w is NOT promoted ahead of any older
+     * waiter, is_promoted() MUST be false and post_w keeps its pure-attention adoption and hold! */
+    const uint64_t c1     = f.submit(16, 4);
+    const uint64_t w1     = f.submit(16, 4);
+    const uint64_t post_w = f.submit(160, 4);
+    f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == w1 ? 16 : 0; };
+    f.pc.attn = 64;
+    f.pc.lin  = 0;
+    f.pc.src  = -1;
+
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(w1)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(c1)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(post_w)->state, (int)ReqState::Waiting);
+    /* Post-window waiter MUST keep its hold and pure-attention prefix adoption! */
+    CHECK(std::find(f.pc.holds.begin(), f.pc.holds.end(), post_w) != f.pc.holds.end());
+    CHECK(std::find(f.pc.releases.begin(), f.pc.releases.end(), post_w) == f.pc.releases.end());
+    CHECK_EQ(f.sch.find(post_w)->n_computed, 64);
+    f.commit_plain(7);
+    (void)holder;
+}
+
+/* Regression: per-request stop_token_ids and min_tokens must NOT disable step pipelining
+ * (step_next()) for the batch. */
+TEST(stop_token_ids_and_min_tokens_keep_step_pipelining_active) {
+    Fixture f;
+    f.build(/*blocks=*/1024, /*states=*/32);
+    CHECK_OK(f.start());
+
+    const uint64_t id = f.submit(16, 64);
+    Request* r = f.sch.find(id);
+    REQUIRE(r != nullptr);
+    r->sp.stop_token_ids = { 42, 99 };
+    r->sp.min_tokens = 10;
+    r->speculation_fixed = true;
+
+    REQUIRE(f.sch.step() != nullptr); /* prefill */
+    f.commit_plain(7);
+    REQUIRE(f.sch.step() != nullptr); /* first decode */
+    CHECK(f.sch.step_next() != nullptr);
+}

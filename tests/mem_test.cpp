@@ -2518,6 +2518,32 @@ TEST(prefix_cache_holds_a_reference_on_every_indexed_block) {
     CHECK_EQ(f.kv.free_blocks(G_FULL), before + 2);
 }
 
+TEST(prefix_cache_probe_hit_tokens_is_side_effect_free) {
+    Fixture f;
+    CHECK_OK(f.build(/*with_linear=*/false));
+    auto a = tok_run(100, 48);
+    auto b = tok_run(500, 48);
+    publish(f, 1, a, 32);
+    publish(f, 2, b, 32);
+    f.kv.free_sequence(1);
+    f.kv.free_sequence(2);
+
+    const auto st0 = f.pc.stats();
+    /* Probe a (which is older in LRU than b) and verify stats did not change. */
+    CHECK_EQ(f.pc.probe_hit_tokens(a, {}), 32);
+    CHECK_EQ(f.pc.probe_hit_tokens(b, {}), 32);
+    CHECK_EQ(f.pc.probe_hit_tokens(tok_run(999, 48), {}), 0);
+    const auto st1 = f.pc.stats();
+    CHECK_EQ(st1.lookups, st0.lookups);
+    CHECK_EQ(st1.block_hits, st0.block_hits);
+    CHECK_EQ(st1.block_misses, st0.block_misses);
+
+    /* Probing a must NOT have promoted a ahead of b in LRU: evicting 2 blocks drops a, keeps b! */
+    CHECK_EQ(f.pc.evict_lru(2), 2ll);
+    CHECK_EQ(f.pc.probe_hit_tokens(a, {}), 0);
+    CHECK_EQ(f.pc.probe_hit_tokens(b, {}), 32);
+}
+
 /* The cache reports the context it holds, which distinguishes a full KV pool from a leaking one:
  * the pool counts every held block, and on a conversational server most of a full pool is
  * finished turns kept for reuse. */
@@ -9234,4 +9260,34 @@ TEST(prefix_cache_clear_retires_unpinned_checkpoints_and_keeps_pinned_ones) {
     f.pc.commit_checkpoint(ch[1]);
     f.pc.clear();
     CHECK_EQ(f.ck.used_slots(), 0);
+}
+
+TEST(prefix_cache_probe_hit_tokens_is_side_effect_free_and_generation_tracks_mutations) {
+    Fixture f;
+    f.build(/*hybrid=*/false, /*ckpt_slots=*/0);
+
+    const uint64_t g0 = f.pc.cache_generation();
+    CHECK(g0 >= 1);
+
+    const std::vector<int32_t> cold = tok_run(9000, 64);
+    CHECK_EQ(f.pc.probe_hit_tokens(cold, {}), 0);
+    CHECK_EQ(f.pc.cache_generation(), g0);
+    CHECK_EQ(f.pc.stats().lookups, 0);
+
+    const std::vector<int32_t> warm = tok_run(100, 48);
+    publish(f, /*id=*/1, warm, 48);
+    const uint64_t g1 = f.pc.cache_generation();
+    CHECK(g1 > g0);
+
+    /* Probe returns 32 (full 48 backed off by one 16-token block) without mutating stats or gen. */
+    CHECK_EQ(f.pc.probe_hit_tokens(warm, {}), 32);
+    CHECK_EQ(f.pc.cache_generation(), g1);
+    CHECK_EQ(f.pc.stats().lookups, 0);
+
+    /* Evicting advances cache_generation and drops the probed hit. */
+    f.kv.free_sequence(1);
+    CHECK(f.pc.evict_lru(10) > 0);
+    const uint64_t g2 = f.pc.cache_generation();
+    CHECK(g2 > g1);
+    CHECK_EQ(f.pc.probe_hit_tokens(warm, {}), 0);
 }
