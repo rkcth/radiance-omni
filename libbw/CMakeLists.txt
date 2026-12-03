@@ -26,14 +26,18 @@ set(BW_CUDA_SRCS
   bw_rope_kv.cu
   bw_attn.cu
   bw_gemm.cu
+  bw_gemm_q.cu
   bw_iqr.cu
   bw_quant_act.cu
+  bw_fp8_quant.cu
   bw_dflash.cu
   bw_sample.cu
   bw_hc.cu
   bw_mhc.cu
   bw_gdn.cu
   bw_moe.cu
+  bw_ple_vision.cu
+  bw_mla_qsa.cu
 )
 
 if(RAD_CUDA_FOUND)

@@ -254,7 +254,8 @@ __global__ void bw_hc_read_kernel(const void* h, bw::TensorView hv,
                 }
                 const float mx  = bw::block_max_f32<kThreads>(am);
                 const float sc  = (mx > 0.0f) ? (mx * (1.0f / qmax)) : 1.0f;
-                const float inv = (sc > 0.0f && isfinite(sc)) ? (1.0f / sc) : 0.0f;
+                float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                if (!isfinite(inv)) inv = 0.0f;
                 for (int64_t i = threadIdx.x; i < len; i += kThreads) {
                     const float v = bw::ld_dt(xv.dtype, x, xb + (k0 + i) * xs);
                     float c = v * inv;

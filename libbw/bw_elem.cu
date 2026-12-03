@@ -461,8 +461,7 @@ extern "C" int bw_rad_gather_rows(const RadArgs* a, RadStream s) {
 }
 
 static inline bool bw_cast_fill_dt_ok(uint32_t dt) {
-    return dt == RAD_BF16 || dt == RAD_F16 || dt == RAD_F32 || dt == RAD_F8E4M3 ||
-           dt == RAD_I8 || dt == RAD_U8 || dt == RAD_I32 || dt == RAD_U32 || dt == RAD_I64;
+    return dt == RAD_BF16 || dt == RAD_F16 || dt == RAD_F32 || dt == RAD_F8E4M3 || dt == RAD_I32;
 }
 
 extern "C" int bw_rad_cast(const RadArgs* a, RadStream s) {

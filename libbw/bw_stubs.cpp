@@ -119,6 +119,38 @@ BW_WEAK_STUB(bw_rad_moe_gemm_i8a8_mod4)
 BW_WEAK_STUB(bw_rad_moe_gemm_w4a8)
 BW_WEAK_STUB(bw_rad_moe_gemm_fp8)
 BW_WEAK_STUB(bw_rad_moe_gemm_fp8_mod4)
+BW_WEAK_STUB(bw_rad_attn_paged_tree)
+BW_WEAK_STUB(bw_rad_attn_dense)
+BW_WEAK_STUB(bw_rad_gemm_nt_bias)
+BW_WEAK_STUB(bw_rad_gemm_nt_f32)
+BW_WEAK_STUB(bw_rad_gemm_fp8a8)
+BW_WEAK_STUB(bw_rad_gemm_w4a8)
+BW_WEAK_STUB(bw_rad_gemm_mxfp4a8)
+BW_WEAK_STUB(bw_rad_quant_act_fp8)
+BW_WEAK_STUB(bw_rad_rmsnorm_quant_fp8)
+BW_WEAK_STUB(bw_rad_gated_quant_fp8)
+BW_WEAK_STUB(bw_rad_embed_lookup_q)
+BW_WEAK_STUB(bw_rad_ple_gate)
+BW_WEAK_STUB(bw_rad_ple_conv)
+BW_WEAK_STUB(bw_rad_ngram_ids)
+BW_WEAK_STUB(bw_rad_grid_embed)
+BW_WEAK_STUB(bw_rad_grid_embed_hw)
+BW_WEAK_STUB(bw_rad_grid_embed_pad)
+BW_WEAK_STUB(bw_rad_pool_rows)
+BW_WEAK_STUB(bw_rad_pool_cols)
+BW_WEAK_STUB(bw_rad_relu)
+BW_WEAK_STUB(bw_rad_situ_mul)
+BW_WEAK_STUB(bw_rad_swiglu_step)
+BW_WEAK_STUB(bw_rad_iota)
+BW_WEAK_STUB(bw_rad_scatter_add_rows)
+BW_WEAK_STUB(bw_rad_mla_project)
+BW_WEAK_STUB(bw_rad_mla_attn)
+BW_WEAK_STUB(bw_rad_mla_attn_sparse)
+BW_WEAK_STUB(bw_rad_qsa_block_key)
+BW_WEAK_STUB(bw_rad_qsa_score)
+BW_WEAK_STUB(bw_rad_qsa_select)
+BW_WEAK_STUB(bw_rad_qsa_tail_store)
+BW_WEAK_STUB(bw_rad_qsa_work)
 
 extern "C" __attribute__((weak)) int bw_rad_gemm_init(const RadParam*, int, int, int, void** state) {
     if (state) *state = nullptr;
@@ -126,6 +158,7 @@ extern "C" __attribute__((weak)) int bw_rad_gemm_init(const RadParam*, int, int,
 }
 extern "C" __attribute__((weak)) int64_t bw_rad_gemm_scratch(const RadArgs*) { return 0; }
 extern "C" __attribute__((weak)) int64_t bw_rad_moe_gather_scratch(const RadArgs*) { return 0; }
+extern "C" __attribute__((weak)) int64_t bw_rad_attn_paged_scratch(const RadArgs*) { return 0; }
 extern "C" __attribute__((weak)) uint64_t bw_gemm_lt_hits(void) { return 0; }
 extern "C" __attribute__((weak)) uint64_t bw_gemm_fallback_hits(void) { return 0; }
 extern "C" __attribute__((weak)) void bw_gemm_shutdown(void) {}

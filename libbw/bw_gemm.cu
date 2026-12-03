@@ -404,3 +404,205 @@ extern "C" int bw_rad_logits_gemm(const RadArgs* a, RadStream s) {
         return RAD_E_SHAPE;
     return bw_run_gemm_nt(a, tx, tlm, tlg, M, nv, ne, s, "bw_logits_gemm");
 }
+
+namespace {
+
+__device__ __forceinline__ float bw_gelu_exact(float x) {
+    return 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f));
+}
+
+__device__ __forceinline__ float bw_gelu_tanh(float x) {
+    constexpr float kS = 0.79788456080286535588f;
+    return 0.5f * x * (1.0f + tanhf(kS * (x + 0.044715f * x * x * x)));
+}
+
+__device__ __forceinline__ float bw_round_dt(uint32_t dt, float v) {
+    if (dt == RAD_BF16) return bw::bf16_to_f32(bw::f32_to_bf16(v));
+    if (dt == RAD_F16)  return bw::f16_to_f32(bw::f32_to_f16(v));
+    return v;
+}
+
+__global__ void bw_gemm_bias_epilogue_kernel(void* Y, bw::TensorView yv,
+                                             const void* bias, bw::TensorView bsv,
+                                             const void* res, bw::TensorView rv,
+                                             int act, int64_t M, int64_t N) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= M * N) return;
+    const int64_t m = idx / N;
+    const int64_t n = idx % N;
+    const int64_t yo = bw::rowoff(yv, m, N) + n * bw::laststride(yv);
+    float v = bw::ld_dt(yv.dtype, Y, yo);
+    if (bias) {
+        v = bw_round_dt(yv.dtype, v + bw::ld_dt(bsv.dtype, bias, bw::offlin(bsv, n)));
+    }
+    if (act == 1)      v = bw_round_dt(yv.dtype, bw_gelu_exact(v));
+    else if (act == 2) v = bw_round_dt(yv.dtype, bw_gelu_tanh(v));
+    if (res) {
+        const int64_t ro = bw::rowoff(rv, m, N) + n * bw::laststride(rv);
+        v = v + bw::ld_dt(rv.dtype, res, ro);
+    }
+    bw::st_dt(yv.dtype, Y, yo, v);
+}
+
+/* Register-buffered GEMM+bias+act+res kernel for in-place aliasing where res overlaps Y. */
+__global__ void bw_gemm_nt_bias_alias_kernel(const void* A, bw::TensorView av,
+                                             const void* B, bw::TensorView bv,
+                                             const void* bias, bw::TensorView bsv,
+                                             const void* res, bw::TensorView rv,
+                                             void* Y, bw::TensorView yv,
+                                             int act, int64_t M, int64_t N, int64_t K) {
+    const int64_t widx = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (widx >= M * N) return;
+    const int64_t m = widx / N;
+    const int64_t n = widx % N;
+    const int64_t ab = bw::rowoff(av, m, K), as = bw::laststride(av);
+    const int64_t bb = bw::rowoff(bv, n, K), bs = bw::laststride(bv);
+    float acc = 0.0f;
+    for (int64_t k = lane; k < K; k += 32) {
+        acc = fmaf(bw::ld_dt(av.dtype, A, ab + k * as),
+                   bw::ld_dt(bv.dtype, B, bb + k * bs), acc);
+    }
+    acc = bw::warp_sum_f32(acc);
+    if (lane == 0) {
+        if (bias) acc += bw::ld_dt(bsv.dtype, bias, bw::offlin(bsv, n));
+        acc = bw_round_dt(yv.dtype, acc);
+        if (act == 1)      acc = bw_round_dt(yv.dtype, bw_gelu_exact(acc));
+        else if (act == 2) acc = bw_round_dt(yv.dtype, bw_gelu_tanh(acc));
+        if (res) {
+            const int64_t ro = bw::rowoff(rv, m, N) + n * bw::laststride(rv);
+            acc = acc + bw::ld_dt(rv.dtype, res, ro);
+        }
+        const int64_t yo = bw::rowoff(yv, m, N) + n * bw::laststride(yv);
+        bw::st_dt(yv.dtype, Y, yo, acc);
+    }
+}
+
+/* Warp-parallel BF16 x F32 -> F32 GEMM for small-N router/index projections. */
+__global__ void bw_gemm_nt_f32_warp_kernel(const void* A, bw::TensorView av,
+                                           const void* B, bw::TensorView bv,
+                                           float* Y, bw::TensorView yv,
+                                           int64_t M, int64_t N, int64_t K) {
+    const int64_t widx = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (widx >= M * N) return;
+    const int64_t m = widx / N;
+    const int64_t n = widx % N;
+    const int64_t ab = bw::rowoff(av, m, K), as = bw::laststride(av);
+    const int64_t bb = bw::rowoff(bv, n, K), bs = bw::laststride(bv);
+    float acc = 0.0f;
+    for (int64_t k = lane; k < K; k += 32) {
+        acc = fmaf(bw::ld_dt(av.dtype, A, ab + k * as),
+                   bw::ld_dt(bv.dtype, B, bb + k * bs), acc);
+    }
+    acc = bw::warp_sum_f32(acc);
+    if (lane == 0) {
+        Y[bw::rowoff(yv, m, N) + n * bw::laststride(yv)] = acc;
+    }
+}
+
+bool bw_spans_overlap(const RadTensor* a, const RadTensor* b) {
+    auto span = [](const RadTensor* t, uintptr_t* lo, uintptr_t* hi) {
+        int64_t last = 0;
+        for (uint32_t i = 0; i < t->rank; ++i) {
+            if (t->shape[i] > 0) last += (t->shape[i] - 1) * t->stride[i];
+        }
+        const int64_t eb = (rad_dtype_bits(t->dtype) + 7) / 8;
+        *lo = reinterpret_cast<uintptr_t>(t->data);
+        *hi = *lo + static_cast<uintptr_t>((last + 1) * eb);
+    };
+    uintptr_t alo, ahi, blo, bhi;
+    span(a, &alo, &ahi);
+    span(b, &blo, &bhi);
+    return alo < bhi && blo < ahi;
+}
+
+}  /* namespace */
+
+extern "C" int bw_rad_gemm_nt_bias(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor* ta   = rad_arg_in(a, 0);
+    const RadTensor* tb   = rad_arg_in(a, 1);
+    const RadTensor* bias = rad_arg_in(a, 2);
+    const RadTensor* res  = rad_arg_in(a, 3);
+    const RadTensor* ty   = rad_arg_in(a, 4);
+    if (!ta || !tb || !ty) return RAD_E_INVAL;
+    if (!bw::is_float_dt(ta->dtype) || !bw::is_float_dt(tb->dtype) || !bw::is_float_dt(ty->dtype))
+        return RAD_E_DTYPE;
+    if (bias && !bw::is_float_dt(bias->dtype)) return RAD_E_DTYPE;
+    if (res && !bw::is_float_dt(res->dtype)) return RAD_E_DTYPE;
+
+    const char* act_s = rad_args_gets_or(a, "act", "none");
+    int act = 0;
+    if (std::strcmp(act_s, "none") == 0)           act = 0;
+    else if (std::strcmp(act_s, "gelu") == 0)      act = 1;
+    else if (std::strcmp(act_s, "gelu_tanh") == 0) act = 2;
+    else return RAD_E_INVAL;
+
+    const int64_t K = rad_args_geti_or(a, "K", tb->rank >= 2 ? tb->shape[tb->rank - 1] : 0);
+    const int64_t N = rad_args_geti_or(a, "N", tb->rank >= 2 ? tb->shape[tb->rank - 2] : 0);
+    const int64_t M = bw::tensor_rows_for(ty, N);
+    if (M <= 0 || N <= 0 || K <= 0 ||
+        rad_tensor_numel(ta) < M * K || rad_tensor_numel(tb) < N * K)
+        return RAD_E_SHAPE;
+    if (bias && rad_tensor_numel(bias) < N) return RAD_E_SHAPE;
+    if (res && rad_tensor_numel(res) < M * N) return RAD_E_SHAPE;
+
+    if (res && bw_spans_overlap(res, ty)) {
+        bw::drain_stale_error("bw_gemm_nt_bias");
+        constexpr int kThreads = 256;
+        const int64_t warps = M * N;
+        const unsigned grid = static_cast<unsigned>((warps * 32 + kThreads - 1) / kThreads);
+        bw_gemm_nt_bias_alias_kernel<<<grid, kThreads, 0, bw::to_cuda_stream(s)>>>(
+            ta->data, bw::make_view(ta), tb->data, bw::make_view(tb),
+            bias ? bias->data : nullptr, bw::make_view(bias),
+            res->data, bw::make_view(res), ty->data, bw::make_view(ty),
+            act, M, N, K);
+        return bw::check_cuda(cudaGetLastError());
+    }
+
+    const int rc = bw_run_gemm_nt(a, ta, tb, ty, M, N, K, s, "bw_gemm_nt_bias");
+    if (rc != RAD_OK) return rc;
+    if (bias || act != 0 || res) {
+        const unsigned grid = static_cast<unsigned>((M * N + 255) / 256);
+        bw_gemm_bias_epilogue_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+            ty->data, bw::make_view(ty),
+            bias ? bias->data : nullptr, bw::make_view(bias),
+            res ? res->data : nullptr, bw::make_view(res),
+            act, M, N);
+        return bw::check_cuda(cudaGetLastError());
+    }
+    return RAD_OK;
+}
+
+extern "C" int bw_rad_gemm_nt_f32(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor* tx = rad_arg_in(a, 0);
+    const RadTensor* tw = rad_arg_in(a, 1);
+    const RadTensor* ty = rad_arg_in(a, 2);
+    if (!tx || !tw || !ty) return RAD_E_INVAL;
+    const int64_t N = rad_args_geti_or(a, "N", 0);
+    const int64_t K = rad_args_geti_or(a, "K", 0);
+    if (N < 1 || K < 1 || tx->rank != 2 || tw->rank != 2 || ty->rank != 2 ||
+        tx->shape[0] < 1 || tx->shape[1] != K || tw->shape[0] != N || tw->shape[1] != K ||
+        ty->shape[0] != tx->shape[0] || ty->shape[1] != N)
+        return RAD_E_SHAPE;
+    const char* wd = rad_args_gets_or(a, "w_dtype", "f32");
+    uint32_t wdt = RAD_F32;
+    if (std::strcmp(wd, "bf16") == 0)     wdt = RAD_BF16;
+    else if (std::strcmp(wd, "f32") != 0) return RAD_E_DTYPE;
+    if (tx->dtype != RAD_BF16 || tw->dtype != wdt || ty->dtype != RAD_F32) return RAD_E_DTYPE;
+
+    const int64_t M = tx->shape[0];
+    if (wdt == RAD_BF16) {
+        return bw_run_gemm_nt(a, tx, tw, ty, M, N, K, s, "bw_gemm_nt_f32");
+    }
+    bw::drain_stale_error("bw_gemm_nt_f32");
+    constexpr int kThreads = 256;
+    const int64_t warps = M * N;
+    const unsigned grid = static_cast<unsigned>((warps * 32 + kThreads - 1) / kThreads);
+    bw_gemm_nt_f32_warp_kernel<<<grid, kThreads, 0, bw::to_cuda_stream(s)>>>(
+        tx->data, bw::make_view(tx), tw->data, bw::make_view(tw),
+        static_cast<float*>(ty->data), bw::make_view(ty), M, N, K);
+    return bw::check_cuda(cudaGetLastError());
+}

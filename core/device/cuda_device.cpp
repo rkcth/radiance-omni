@@ -20,14 +20,20 @@
 
 #include "../rad_internal.h"
 
+#include <cuda.h>
 #include <cuda_runtime.h>
+#include <dlfcn.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <new>
+#include <vector>
 
 namespace rad {
 namespace {
@@ -507,6 +513,256 @@ int d_memcpy_list_async(const RadCopySeg* segs, int n, unsigned /*flags*/, RadSt
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ Elastic VMem (CUDA Driver VMM)
+ *
+ * Loaded dynamically from libcuda.so.1 so build containers without an NVIDIA driver link cleanly
+ * while runtime environments (RTX PRO 6000 96 GB & RTX 5070 Ti 16 GB) get full cuMemCreate /
+ * cuMemAddressReserve / cuMemMap / cuMemSetAccess slab lending. */
+
+struct CudaVmmApi {
+    CUresult (*device_get)(CUdevice*, int) = nullptr;
+    CUresult (*device_get_attr)(int*, CUdevice_attribute, CUdevice) = nullptr;
+    CUresult (*mem_get_granularity)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags) = nullptr;
+    CUresult (*mem_addr_reserve)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long) = nullptr;
+    CUresult (*mem_addr_free)(CUdeviceptr, size_t) = nullptr;
+    CUresult (*mem_create)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long) = nullptr;
+    CUresult (*mem_map)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long) = nullptr;
+    CUresult (*mem_unmap)(CUdeviceptr, size_t) = nullptr;
+    CUresult (*mem_release)(CUmemGenericAllocationHandle) = nullptr;
+    CUresult (*mem_set_access)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) = nullptr;
+    CUresult (*get_error_string)(CUresult, const char**) = nullptr;
+    bool ready = false;
+};
+
+CudaVmmApi     g_vmm;
+std::once_flag g_vmm_once;
+
+struct CudaVRes {
+    uintptr_t base;
+    uintptr_t end;
+    int       dev;
+};
+
+struct CudaVMap {
+    CUmemGenericAllocationHandle handle;
+    int64_t                      bytes;
+    int                          dev;
+};
+
+std::mutex                      g_vmm_mu;
+std::vector<CudaVRes>           g_vres;
+std::map<uintptr_t, CudaVMap>   g_vmaps;
+
+bool ensure_cuda_vmm() {
+    std::call_once(g_vmm_once, [] {
+        void* lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!lib) lib = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!lib) return;
+        auto load = [&](auto& fn, const char* name) -> bool {
+            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(lib, name));
+            return fn != nullptr;
+        };
+        const bool ok =
+            load(g_vmm.device_get,          "cuDeviceGet") &&
+            load(g_vmm.device_get_attr,     "cuDeviceGetAttribute") &&
+            load(g_vmm.mem_get_granularity, "cuMemGetAllocationGranularity") &&
+            load(g_vmm.mem_addr_reserve,    "cuMemAddressReserve") &&
+            load(g_vmm.mem_addr_free,       "cuMemAddressFree") &&
+            load(g_vmm.mem_create,          "cuMemCreate") &&
+            load(g_vmm.mem_map,             "cuMemMap") &&
+            load(g_vmm.mem_unmap,           "cuMemUnmap") &&
+            load(g_vmm.mem_release,         "cuMemRelease") &&
+            load(g_vmm.mem_set_access,      "cuMemSetAccess");
+        (void)load(g_vmm.get_error_string,  "cuGetErrorString");
+        g_vmm.ready = ok;
+    });
+    return g_vmm.ready;
+}
+
+int cu_fail(CUresult r, const char* who) {
+    const char* msg = "CUDA driver error";
+    if (g_vmm.get_error_string) (void)g_vmm.get_error_string(r, &msg);
+    device_set_error("%s: %s (%d)", who, msg ? msg : "unknown", static_cast<int>(r));
+    if (r == CUDA_ERROR_OUT_OF_MEMORY) return RAD_E_NOMEM;
+    if (r == CUDA_ERROR_INVALID_VALUE || r == CUDA_ERROR_INVALID_DEVICE) return RAD_E_INVAL;
+    if (r == CUDA_ERROR_NOT_SUPPORTED) return RAD_E_UNSUPPORTED;
+    return RAD_E_DEVICE;
+}
+
+int vres_dev_of(const void* addr) {
+    const uintptr_t p = reinterpret_cast<uintptr_t>(addr);
+    std::lock_guard<std::mutex> lk(g_vmm_mu);
+    for (const auto& r : g_vres) {
+        if (p >= r.base && p < r.end) return r.dev;
+    }
+    return -1;
+}
+
+int64_t d_vmem_granularity(void) {
+    if (!ensure_cuda_vmm()) return 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    /* Ensure primary context & driver are initialized before driver VMM queries. */
+    (void)cudaFree(0);
+    CUdevice cu_dev = 0;
+    int vmm_ok = 0;
+    if (g_vmm.device_get(&cu_dev, dev) != CUDA_SUCCESS ||
+        g_vmm.device_get_attr(&vmm_ok, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu_dev) != CUDA_SUCCESS ||
+        !vmm_ok) {
+        return 0;
+    }
+    CUmemAllocationProp prop {};
+    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id   = dev;
+    size_t gran = 0;
+    if (g_vmm.mem_get_granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || gran == 0) {
+        return 0;
+    }
+    const int64_t g = static_cast<int64_t>(gran);
+    const int64_t floor_g = std::max<int64_t>(g, static_cast<int64_t>(RAD_ALIGN_POOL));
+    return ((floor_g + g - 1) / g) * g;
+}
+
+void* d_vmem_reserve(int64_t bytes, int64_t align) {
+    if (bytes <= 0 || !ensure_cuda_vmm()) return nullptr;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        device_set_error("vmem_reserve(%lld): no active CUDA device", (long long)bytes);
+        return nullptr;
+    }
+    (void)cudaFree(0);
+    CUdeviceptr ptr = 0;
+    const size_t al = (align > 0) ? static_cast<size_t>(align) : 0u;
+    const CUresult r = g_vmm.mem_addr_reserve(&ptr, static_cast<size_t>(bytes), al, 0, 0);
+    if (r != CUDA_SUCCESS || ptr == 0) {
+        (void)cu_fail(r, "cuMemAddressReserve");
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_vmm_mu);
+        g_vres.push_back(CudaVRes{ static_cast<uintptr_t>(ptr),
+                                   static_cast<uintptr_t>(ptr) + static_cast<uintptr_t>(bytes),
+                                   dev });
+    }
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(ptr));
+}
+
+void d_vmem_release(void* base, int64_t bytes) {
+    if (!base || bytes <= 0 || !ensure_cuda_vmm()) return;
+    {
+        std::lock_guard<std::mutex> lk(g_vmm_mu);
+        const uintptr_t b = reinterpret_cast<uintptr_t>(base);
+        for (size_t i = 0; i < g_vres.size(); ++i) {
+            if (g_vres[i].base == b) {
+                g_vres.erase(g_vres.begin() + static_cast<ptrdiff_t>(i));
+                break;
+            }
+        }
+    }
+    const CUresult r = g_vmm.mem_addr_free(static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(base)),
+                                           static_cast<size_t>(bytes));
+    if (r != CUDA_SUCCESS) {
+        RAD_WARN("device(cuda): cuMemAddressFree(%p, %lld) failed (%d)", base, (long long)bytes, (int)r);
+    }
+}
+
+int d_vmem_commit(void* addr, int64_t bytes) {
+    if (!addr || bytes <= 0) return RAD_E_INVAL;
+    if (!ensure_cuda_vmm()) return RAD_E_UNSUPPORTED;
+    int dev = vres_dev_of(addr);
+    if (dev < 0) {
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return RAD_E_DEVICE;
+        }
+    }
+    CUmemAllocationProp prop {};
+    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id   = dev;
+    CUmemGenericAllocationHandle handle = 0;
+    CUresult r = g_vmm.mem_create(&handle, static_cast<size_t>(bytes), &prop, 0);
+    if (r != CUDA_SUCCESS) return cu_fail(r, "cuMemCreate");
+
+    const CUdeviceptr dptr = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(addr));
+    r = g_vmm.mem_map(dptr, static_cast<size_t>(bytes), 0, handle, 0);
+    if (r != CUDA_SUCCESS) {
+        (void)g_vmm.mem_release(handle);
+        return cu_fail(r, "cuMemMap");
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_vmm_mu);
+        g_vmaps[reinterpret_cast<uintptr_t>(addr)] = CudaVMap{ handle, bytes, dev };
+    }
+    return 1;  /* conservative: caller must not assume zero-fill */
+}
+
+int d_vmem_decommit(void* addr, int64_t bytes) {
+    if (!addr || bytes <= 0) return RAD_E_INVAL;
+    if (!ensure_cuda_vmm()) return RAD_E_UNSUPPORTED;
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(addr);
+    const uintptr_t hi = lo + static_cast<uintptr_t>(bytes);
+
+    std::vector<std::pair<uintptr_t, CudaVMap>> to_unmap;
+    {
+        std::lock_guard<std::mutex> lk(g_vmm_mu);
+        auto it = g_vmaps.lower_bound(lo);
+        if (it != g_vmaps.begin()) {
+            auto prev = std::prev(it);
+            if (prev->first + static_cast<uintptr_t>(prev->second.bytes) > lo) {
+                device_set_error("vmem_decommit(%p, %lld): partial leading mapping overlap", addr, (long long)bytes);
+                return RAD_E_INVAL;
+            }
+        }
+        auto scan = it;
+        while (scan != g_vmaps.end() && scan->first < hi) {
+            if (scan->first + static_cast<uintptr_t>(scan->second.bytes) > hi) {
+                device_set_error("vmem_decommit(%p, %lld): partial trailing mapping overlap", addr, (long long)bytes);
+                return RAD_E_INVAL;
+            }
+            ++scan;
+        }
+        while (it != scan) {
+            to_unmap.push_back(*it);
+            it = g_vmaps.erase(it);
+        }
+    }
+    int rc = RAD_OK;
+    for (const auto& entry : to_unmap) {
+        const CUresult ur = g_vmm.mem_unmap(static_cast<CUdeviceptr>(entry.first),
+                                            static_cast<size_t>(entry.second.bytes));
+        const CUresult rr = g_vmm.mem_release(entry.second.handle);
+        if (ur != CUDA_SUCCESS && rc == RAD_OK) rc = cu_fail(ur, "cuMemUnmap");
+        if (rr != CUDA_SUCCESS && rc == RAD_OK) rc = cu_fail(rr, "cuMemRelease");
+    }
+    return rc;
+}
+
+int d_vmem_protect(void* addr, int64_t bytes) {
+    if (!addr || bytes <= 0) return RAD_E_INVAL;
+    if (!ensure_cuda_vmm()) return RAD_E_UNSUPPORTED;
+    int dev = vres_dev_of(addr);
+    if (dev < 0) {
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return RAD_E_DEVICE;
+        }
+    }
+    CUmemAccessDesc acc {};
+    acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    acc.location.id   = dev;
+    acc.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    const CUresult r = g_vmm.mem_set_access(static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(addr)),
+                                            static_cast<size_t>(bytes), &acc, 1);
+    if (r != CUDA_SUCCESS) return cu_fail(r, "cuMemSetAccess");
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ backend table */
 
 const DeviceBackend g_cuda = {
@@ -520,12 +776,12 @@ const DeviceBackend g_cuda = {
     d_memcpy_async, d_memcpy_2d_async, d_memset_async,
     d_memcpy_ranges_async, d_memcpy_list_async,
     nullptr, nullptr,  /* link_hold, link_gate */
-    /* Recorded passes (CUDA Graphs): null in Phase 1; Phase 2 will wire per-stretch sub-graph
-     * capture respecting tape_mark/tape_pause and async-safe deferred graph destruction. */
+    /* Recorded passes (CUDA Graphs): null until per-stretch sub-graph capture is added. */
     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    /* Elastic VMem: null in Phase 1 (pools sized dynamically from cudaMemGetInfo at bringup;
-     * Phase 2 will wire CUDA Driver VMM cuMemCreate/cuMemMap for 16 GB slab lending). */
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    /* Elastic VMem: CUDA Driver VMM (cuMemCreate/cuMemAddressReserve/cuMemMap/cuMemSetAccess)
+     * for 16 GB RTX 5070 Ti & 96 GB RTX PRO 6000 dynamic KV/expert slab lending. */
+    d_vmem_granularity, d_vmem_reserve, d_vmem_release,
+    d_vmem_commit, d_vmem_decommit, d_vmem_protect,
     d_vram_used,
     nullptr, nullptr,  /* code_mark, code_runs */
     d_integrated,
