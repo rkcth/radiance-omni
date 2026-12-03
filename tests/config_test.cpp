@@ -699,6 +699,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--trusted-proxy", { "127.0.0.0/8" } },
         { "--served-model-name", { "m" } }, { "--mm-max-patches", { "1024" } },
         { "--mm-encoder-cache-mib", { "128" } },
+        { "--mm-max-encoder-items-per-step", { "2" } },
+        { "--mm-max-encoder-tokens-per-step", { "2048" } },
         { "--control-vector", { "off" } },
         { "--control-vector-slots", { "4" } },
         { "--control-vector-variant", { "uncensored", "--control-vector", "off" } },

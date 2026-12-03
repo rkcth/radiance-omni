@@ -11948,3 +11948,223 @@ TEST(cross_request_encoder_cache_serves_repeated_media_without_encoder_pass) {
     }
     f.commit_plain();
 }
+
+/* ================================================================== bounded encoder pass budget */
+TEST(bounded_encoder_pass_chunks_multi_image_prompt_across_steps_beside_decode) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+            /*windowed=*/false, /*linear=*/false);
+    f.cfg.prefix_cache = false;
+    f.cfg.mm_max_encoder_items_per_step = 2;
+    f.cfg.mm_max_encoder_tokens_per_step = 10000;
+    f.prog.encoder.modalities = RAD_MM_IMAGE;
+    f.prog.encoder.n_embd = 4;
+    f.prog.encoder.patch_dim = 4;
+    f.prog.encoder.merge = 1;
+    f.prog.encoder.max_patches = 1024;
+    CHECK_OK(f.start());
+
+    /* Start a concurrent text request A and advance it into decode. */
+    const uint64_t a = f.submit(16, 16);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(10);
+
+    /* Submit VLM request B carrying 5 unencoded images (64 rows each). */
+    std::vector<std::shared_ptr<mm::Item>> imgs;
+    auto rb = f.request(360, 8);
+    rb->media = std::make_shared<mm::PromptMedia>();
+    for (int i = 0; i < 5; ++i) {
+        auto it = make_unencoded_image(64, 4, (uint64_t)(0x7000 + i));
+        attach_image_run(*rb->media, it, 10 + i * 68, 64);
+        imgs.push_back(it);
+    }
+    const uint64_t b = f.add(std::move(rb));
+    REQUIRE(b != 0);
+
+    /* Step 1: A decodes; B waits and queues all 5 images. */
+    const RadBatch* s1 = f.sch.step();
+    REQUIRE(s1 != nullptr);
+    CHECK_EQ(s1->n_seq, 1);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().encode_pending, (int64_t)5);
+    f.commit_plain(11);
+
+    /* Gap 1: bounded to 2 items -> A keeps decoding between encoder passes. */
+    std::vector<std::shared_ptr<mm::Item>> batch;
+    f.sch.take_encodes(&batch);
+    REQUIRE_EQ(batch.size(), 2u);
+    CHECK(batch[0].get() == imgs[0].get());
+    CHECK(batch[1].get() == imgs[1].get());
+    CHECK(f.sch.encodes_pending());
+    CHECK_EQ(f.sch.metrics().encode_pending, (int64_t)5);
+    for (auto& it : batch) { it->embd.assign(64 * 4, 1); it->encoded = true; }
+    f.sch.encodes_done(2, 128);
+    CHECK_EQ(f.sch.metrics().encode_pending, (int64_t)3);
+
+    const RadBatch* s2 = f.sch.step();
+    REQUIRE(s2 != nullptr);
+    CHECK_EQ(s2->n_seq, 1);
+    CHECK_EQ((int)f.sch.find(a)->output.size(), 2);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+    f.commit_plain(12);
+
+    /* Gap 2: next 2 items. */
+    f.sch.take_encodes(&batch);
+    REQUIRE_EQ(batch.size(), 2u);
+    CHECK(batch[0].get() == imgs[2].get());
+    CHECK(batch[1].get() == imgs[3].get());
+    for (auto& it : batch) { it->embd.assign(64 * 4, 2); it->encoded = true; }
+    f.sch.encodes_done(2, 128);
+    CHECK_EQ(f.sch.metrics().encode_pending, (int64_t)1);
+
+    const RadBatch* s3 = f.sch.step();
+    REQUIRE(s3 != nullptr);
+    CHECK_EQ(s3->n_seq, 1);
+    CHECK_EQ((int)f.sch.find(a)->output.size(), 3);
+    f.commit_plain(13);
+
+    /* Gap 3: final 1 item -> B admits cleanly on step 4 with all 320 media rows. */
+    f.sch.take_encodes(&batch);
+    REQUIRE_EQ(batch.size(), 1u);
+    CHECK(batch[0].get() == imgs[4].get());
+    batch[0]->embd.assign(64 * 4, 3);
+    batch[0]->encoded = true;
+    f.sch.encodes_done(1, 64);
+    CHECK(!f.sch.encodes_pending());
+
+    const RadBatch* s4 = f.sch.step();
+    REQUIRE(s4 != nullptr);
+    CHECK_EQ(s4->n_seq, 2);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+    CHECK_EQ(s4->n_mm_rows, (int64_t)(5 * 64));
+    f.commit_plain(14);
+}
+
+TEST(bounded_encoder_token_budget_and_oversized_forward_progress) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+            /*windowed=*/false, /*linear=*/false);
+    f.cfg.prefix_cache = false;
+    f.cfg.mm_max_encoder_items_per_step = 0;     /* unbounded items */
+    f.cfg.mm_max_encoder_tokens_per_step = 100;  /* strict token budget */
+    f.prog.encoder.modalities = RAD_MM_IMAGE;
+    f.prog.encoder.n_embd = 4;
+    f.prog.encoder.patch_dim = 4;
+    f.prog.encoder.merge = 1;
+    f.prog.encoder.max_patches = 1024;
+    CHECK_OK(f.start());
+
+    auto big = make_unencoded_image(150, 4, 0x8001); /* oversized (> 100) */
+    auto m1  = make_unencoded_image(60,  4, 0x8002);
+    auto m2  = make_unencoded_image(60,  4, 0x8003);
+    auto req = f.request(320, 4);
+    req->media = std::make_shared<mm::PromptMedia>();
+    attach_image_run(*req->media, big, 10, 150);
+    attach_image_run(*req->media, m1,  170, 60);
+    attach_image_run(*req->media, m2,  240, 60);
+    const uint64_t id = f.add(std::move(req));
+
+    CHECK(f.sch.step() == nullptr);
+    std::vector<std::shared_ptr<mm::Item>> batch;
+
+    /* Gap 1: oversized item (150 > 100) still admitted alone -> forward progress, no starvation. */
+    f.sch.take_encodes(&batch);
+    REQUIRE_EQ(batch.size(), 1u);
+    CHECK(batch[0].get() == big.get());
+    big->embd.assign(150 * 4, 1);
+    big->encoded = true;
+    f.sch.encodes_done(1, 150);
+
+    /* Gap 2: m1 (60) fits alone because m1+m2 = 120 > 100. */
+    f.sch.take_encodes(&batch);
+    REQUIRE_EQ(batch.size(), 1u);
+    CHECK(batch[0].get() == m1.get());
+    m1->embd.assign(60 * 4, 2);
+    m1->encoded = true;
+    f.sch.encodes_done(1, 60);
+
+    /* Gap 3: m2 (60). */
+    f.sch.take_encodes(&batch);
+    REQUIRE_EQ(batch.size(), 1u);
+    CHECK(batch[0].get() == m2.get());
+    m2->embd.assign(60 * 4, 3);
+    m2->encoded = true;
+    f.sch.encodes_done(1, 60);
+
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Running);
+    CHECK_EQ(b->n_mm_rows, (int64_t)270);
+    f.commit_plain();
+}
+
+TEST(bounded_encoder_cancellation_purges_pending_items_safely) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+            /*windowed=*/false, /*linear=*/false);
+    f.cfg.prefix_cache = false;
+    f.cfg.mm_max_encoder_items_per_step = 2;
+    f.cfg.mm_max_encoder_tokens_per_step = 10000;
+    f.prog.encoder.modalities = RAD_MM_IMAGE;
+    f.prog.encoder.n_embd = 4;
+    f.prog.encoder.patch_dim = 4;
+    f.prog.encoder.merge = 1;
+    f.prog.encoder.max_patches = 1024;
+    CHECK_OK(f.start());
+
+    /* Request B has 6 images; Request C behind it has 2 images. */
+    auto rb = f.request(420, 4);
+    rb->media = std::make_shared<mm::PromptMedia>();
+    for (int i = 0; i < 6; ++i)
+        attach_image_run(*rb->media, make_unencoded_image(32, 4, (uint64_t)(0x9000 + i)),
+                         10 + i * 40, 32);
+    const uint64_t b = f.add(std::move(rb));
+
+    std::vector<std::shared_ptr<mm::Item>> c_imgs;
+    auto rc = f.request(120, 4);
+    rc->media = std::make_shared<mm::PromptMedia>();
+    for (int i = 0; i < 2; ++i) {
+        auto it = make_unencoded_image(32, 4, (uint64_t)(0x9100 + i));
+        attach_image_run(*rc->media, it, 10 + i * 40, 32);
+        c_imgs.push_back(it);
+    }
+    const uint64_t c = f.add(std::move(rc));
+
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ(f.sch.metrics().encode_pending, (int64_t)8);
+
+    /* Gap 1 takes B's first 2 items. */
+    std::vector<std::shared_ptr<mm::Item>> in_flight;
+    f.sch.take_encodes(&in_flight);
+    REQUIRE_EQ(in_flight.size(), 2u);
+    CHECK_EQ(f.sch.metrics().encode_pending, (int64_t)8);
+
+    /* Cancel AND reap B while its first 2 items are still in flight. Remaining 4 items of B
+     * must be purged immediately, while in_flight shared_ptrs remain valid (no UAF). */
+    CHECK_OK(f.sch.cancel(b));
+    CHECK_OK(f.sch.reap(b));
+    CHECK_EQ(f.sch.metrics().encode_pending, (int64_t)4);   /* 2 in_flight + 2 of C */
+
+    for (auto& it : in_flight) {
+        it->embd.assign(32 * 4, 0x5555);
+        it->encoded = true;
+    }
+    f.sch.encodes_done(2, 64);
+    CHECK_EQ(f.sch.metrics().encode_pending, (int64_t)2);
+
+    /* Gap 2 receives ONLY C's 2 items — never B's cancelled items. */
+    std::vector<std::shared_ptr<mm::Item>> batch2;
+    f.sch.take_encodes(&batch2);
+    REQUIRE_EQ(batch2.size(), 2u);
+    CHECK(batch2[0].get() == c_imgs[0].get());
+    CHECK(batch2[1].get() == c_imgs[1].get());
+    for (auto& it : batch2) { it->embd.assign(32 * 4, 0x6666); it->encoded = true; }
+    f.sch.encodes_done(2, 64);
+    CHECK(!f.sch.encodes_pending());
+
+    const RadBatch* step_c = f.sch.step();
+    REQUIRE(step_c != nullptr);
+    CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Running);
+    CHECK_EQ(step_c->n_mm_rows, (int64_t)64);
+    f.commit_plain();
+}

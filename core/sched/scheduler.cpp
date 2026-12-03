@@ -956,6 +956,7 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
     if (publish) (void)publish_prefix(s);
 
     if (cfg_.prefix_cache && pc_) pc_->release(*s.req);
+    if (s.req->media) purge_encodes_for_locked(s.req->id);
     /* The control-vector slot may be written again once no request can reach a step: this one is
      * done with it. A step already issued keeps reading the block, and a write waits for the
      * streams to drain (Engine::run_quiet). */
@@ -3328,10 +3329,31 @@ bool Scheduler::media_ready(SchedReq& s, int64_t n_computed) {
         ready = false;
         if (!it.queued) {
             it.queued = true;
-            enc_want_.push_back(p.item);
+            enc_want_.push_back(EncWant{ s.req->id, p.item });
         }
     }
     return ready;
+}
+
+int64_t Scheduler::item_encoder_tokens(const mm::Item& it) {
+    const int64_t rows = it.n_rows();
+    if (rows > 0) return rows;
+    const int64_t patches = it.n_seg > 0 ? it.patch_at(it.n_seg) : it.n_patch;
+    return patches > 0 ? patches : 1;
+}
+
+void Scheduler::purge_encodes_for_locked(uint64_t req_id) {
+    if (enc_want_.empty()) return;
+    size_t write = 0;
+    for (size_t read = 0; read < enc_want_.size(); ++read) {
+        if (enc_want_[read].req_id == req_id) {
+            if (enc_want_[read].item) enc_want_[read].item->queued = false;
+            continue;
+        }
+        if (write != read) enc_want_[write] = std::move(enc_want_[read]);
+        ++write;
+    }
+    enc_want_.resize(write);
 }
 
 bool Scheduler::encodes_pending() const {
@@ -3350,7 +3372,41 @@ void Scheduler::take_encodes(std::vector<std::shared_ptr<mm::Item>>* out) {
     {
         std::lock_guard<std::mutex> lk(mu_);
         out->clear();
-        out->swap(enc_want_);
+        const int64_t max_items = cfg_.mm_max_encoder_items_per_step;
+        const int64_t max_tokens = cfg_.mm_max_encoder_tokens_per_step;
+        int64_t taken_items = 0;
+        int64_t taken_tokens = 0;
+        while (!enc_want_.empty()) {
+            EncWant& front = enc_want_.front();
+            /* Drop stale, already-encoded, or cancelled entries without charging budget. */
+            bool live = front.item && !front.item->encoded;
+            if (live && front.req_id != 0) {
+                auto bi = by_id_.find(front.req_id);
+                if (bi == by_id_.end() || !reqs_[(size_t)bi->second] ||
+                    !reqs_[(size_t)bi->second]->req) {
+                    live = false;
+                } else {
+                    const ReqState st = reqs_[(size_t)bi->second]->req->state;
+                    if (st != ReqState::Waiting && st != ReqState::Preempted) live = false;
+                }
+            }
+            if (!live) {
+                if (front.item) front.item->queued = false;
+                enc_want_.pop_front();
+                continue;
+            }
+            const int64_t cost = item_encoder_tokens(*front.item);
+            /* Forward-progress guarantee: always admit at least one live item per gap even when
+             * a single oversized item exceeds mm_max_encoder_tokens_per_step. */
+            if (taken_items > 0) {
+                if (max_items > 0 && taken_items >= max_items) break;
+                if (max_tokens > 0 && taken_tokens + cost > max_tokens) break;
+            }
+            out->push_back(std::move(front.item));
+            enc_want_.pop_front();
+            ++taken_items;
+            taken_tokens += cost;
+        }
         if (out->empty()) return;
         enc_active_ = (int64_t)out->size();
         enc_started_ns_ = mono_ns();
@@ -3453,7 +3509,7 @@ bool Scheduler::ends_every_request() const {
 const RadBatch* Scheduler::step_next_locked() {
     if (!step_open_ || next_open_ || plan_.e.empty()) return nullptr;
     /* An admission is a decision about the pool and the queue that the full step makes. */
-    if (!waiting_.empty()) return nullptr;
+    if (!waiting_.empty() || !enc_want_.empty()) return nullptr;
     /* Once the hold is spent, the held chunk goes into the next full step rather than waiting
      * behind decode steps issued ahead. */
     if (held_prefill_ > 0 && interleave_left_ == 0) return nullptr;

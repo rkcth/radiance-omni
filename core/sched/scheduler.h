@@ -23,6 +23,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
 #include <functional>
 #endif
@@ -853,10 +854,19 @@ private:
     /* Requests whose release waits on something that still refers to them (a deferred reap or a
      * deferred free). A count, so the sweeps cost nothing on the steps where there are none. */
     int      n_deferred_ = 0;
-    /* Items a waiting request needs encoded, in the order its requests reached the queue's head;
-     * each at most once (Item::queued). mu_ held. */
-    std::vector<std::shared_ptr<mm::Item>> enc_want_;
+    /* Items a waiting request needs encoded, in FIFO order; each queued at most once
+     * (Item::queued) and tagged with its owning request id so cancellation purges unstarted work
+     * immediately. mu_ held. */
+    struct EncWant {
+        uint64_t                  req_id = 0;
+        std::shared_ptr<mm::Item> item;
+    };
+    std::deque<EncWant> enc_want_;
     mm::EncoderCache* enc_cache_ = nullptr;
+    /* Drop any queued-but-not-yet-taken encoder items owned by `req_id`. mu_ held. */
+    void purge_encodes_for_locked(uint64_t req_id);
+    /* Token cost of one item against Config::mm_max_encoder_tokens_per_step. */
+    static int64_t item_encoder_tokens(const mm::Item& it);
     /* Are all of this request's items covering tokens at or past `n_computed` encoded? Unencoded
      * items whose entire span lies in [0, n_computed) are skipped; remaining unencoded items are
      * queued for the encoder. */
