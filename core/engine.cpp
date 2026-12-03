@@ -3885,6 +3885,11 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         Config sched_cfg = cfg_;
         sched_cfg.max_seqs = cfg_.effective_slot_seqs();
         RAD_TRY(sched_.init(ranks_[0]->program, sched_cfg, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+        const size_t enc_cache_bytes = cfg_.mm_encoder_cache_mib > 0
+                                           ? (size_t)cfg_.mm_encoder_cache_mib << 20
+                                           : 0;
+        enc_cache_.set_max_bytes(enc_cache_bytes);
+        sched_.set_encoder_cache(enc_cache_bytes > 0 ? &enc_cache_ : nullptr);
         if (cvec_.has_cast()) sched_.set_cast_config(cast_cfg_);
     }
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
