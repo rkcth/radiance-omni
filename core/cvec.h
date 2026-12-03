@@ -203,8 +203,8 @@ static constexpr int kCastThinkMaxSeq = kReasoningMaxSeq;
  * Leaky-PID `u` and/or a token safety ceiling (`max_think_tokens`), never mutating residual hidden
  * states or KV cache and never overriding `-inf` grammar masks.
  * Supports both single-token special IDs (`think_close_token >= 0`, length 1) and multi-token BPE
- * sequences (`think_close_seq[0..think_close_len-1]`, length 2..8) with deterministic multi-step
- * force-close emission. */
+ * sequences (`think_close_seq[0..think_close_len-1]`, length 2..8): soft additive logit ramp
+ * below full progress, then deterministic `Sampler::force_close` at full progress. */
 struct CastThinkExitConfig {
     bool    enabled           = false;
     int32_t think_open_token  = -1;     /* < 0 => auto-infer from reasoning.open / tokenizer */
@@ -216,12 +216,12 @@ struct CastThinkExitConfig {
     int32_t min_think_tokens  = 2048;   /* hard floor: NEVER fires while t_think < min_think_tokens */
     int32_t pid_gate_index    = 0;      /* 0..kCastMaxTokenGates-1, or -1 to disable PID trigger */
     float   pid_threshold     = 0.15f;  /* minimum committed PID `u` to trigger soft ramp */
-    float   pid_full          = 1.0f;   /* PID `u` where ramp reaches bias_max (> pid_threshold) */
+    float   pid_full          = 1.0f;   /* PID `u` where ramp reaches full progress / force_close (> pid_threshold) */
     int32_t max_think_tokens      = 0;      /* optional absolute ceiling (0 = disabled); ramps at t_think >= max */
     int32_t reserve_output_tokens = 0;      /* optional adaptive ceiling relative to request max_tokens (0 = disabled) */
     int32_t ramp_tokens           = 256;    /* linear ramp width for smooth paragraph-boundary exit (>= 1) */
     float   bias_start            = 2.0f;   /* starting additive logit boost when triggered */
-    float   bias_max              = 15.0f;  /* maximum additive logit boost at full progress */
+    float   bias_max              = 15.0f;  /* maximum soft logit boost before full-progress force_close */
 
     void sanitize() {
         auto norm_seq = [](int32_t* tok, int32_t* seq, int32_t* len) {
@@ -388,10 +388,14 @@ struct ControlVector {
  *   1. Leaky-PID gate output (`pid_gate_index >= 0 && pid_u >= pid_threshold`),
  *   2. Absolute ceiling (`max_think_tokens > 0 && t_think >= max_think_tokens`),
  *   3. Adaptive per-request reserve (`reserve_output_tokens > 0 && req_max_tokens > reserve_output_tokens`,
- *      starting smoothly at `req_max_tokens - reserve_output_tokens - ramp_tokens`). */
+ *      starting smoothly at `req_max_tokens - reserve_output_tokens - ramp_tokens`).
+ * When `out_progress != nullptr`, writes the combined ramp progress in `[0, 1]` (or `0.0f` when
+ * untriggered/disabled). `bias_max <= 0.0f` disables both soft boosting and full-progress forcing. */
 inline float cast_think_exit_boost(const CastThinkExitConfig& cfg, bool in_think, int64_t t_think,
                                    float pid_u, float pid_u_max = 1.0f,
-                                   int64_t t_generated = -1, int64_t req_max_tokens = 0) {
+                                   int64_t t_generated = -1, int64_t req_max_tokens = 0,
+                                   float* out_progress = nullptr) {
+    if (out_progress) *out_progress = 0.0f;
     if (!cfg.enabled || !in_think || t_think < (int64_t) cfg.min_think_tokens ||
         cfg.bias_max <= 0.0f)
         return 0.0f;
@@ -425,6 +429,7 @@ inline float cast_think_exit_boost(const CastThinkExitConfig& cfg, bool in_think
         }
     }
     if (!triggered) return 0.0f;
+    if (out_progress) *out_progress = progress;
     return cfg.bias_start + progress * (cfg.bias_max - cfg.bias_start);
 }
 
@@ -542,17 +547,20 @@ struct CastThinkExitRowAction {
 };
 
 /* Plan Stage-2 think_exit actions across `n_pos = 1 + n_spec` speculative rows of one sequence.
- * - Single-token (`close_len == 1`): emits additive logit boost (`force = false`), 100% identical
- *   to the original Stage-2 behavior.
+ * - Single-token (`close_len == 1`):
+ *   - During soft ramp (`progress < 1.0`): emits additive logit boost (`force = false`).
+ *   - At full progress (`progress >= 1.0`): sets bit `k` in `*out_full_force_mask` and
+ *     deterministically forces `close_seq[0]` via `Sampler::force_close` (respecting grammar and
+ *     `suppress_tokens`), leaving post-close speculative rows unforced.
  * - Multi-token (`close_len > 1`):
  *   - If `force_pos > 0` (already mid-close on committed output): deterministically forces
  *     `close_seq[force_pos]` on row 0 and advances through matching speculative drafts so forced
  *     close tokens are never dropped or duplicated, then leaves post-close rows unforced!
  *   - If `force_pos == 0`:
- *     - During soft ramp (`0 < boost < bias_max`): NEVER forces (`force = false`, `full_force_mask`
+ *     - During soft ramp (`progress < 1.0`): NEVER forces (`force = false`, `full_force_mask`
  *       bit stays 0), only nudging `close_seq[0]` when `close_matched == 0` so natural non-think
  *       closing tags like `</div>` / `</code>` / `</tool_call>` are never hijacked!
- *     - Once full progress (`boost >= bias_max`) is reached: sets bit `k` in `*out_full_force_mask`
+ *     - Once full progress (`progress >= 1.0`) is reached: sets bit `k` in `*out_full_force_mask`
  *       and deterministically forces `close_seq[matched]` (or `close_seq[0]` when `matched == 0`)
  *       so speculative and plain steps finish `</think>` cleanly without drop or duplication!
  * Returns true if think_exit was active/triggered for this sequence on this step. */
@@ -625,16 +633,23 @@ inline bool cast_think_exit_plan_rows(const CastThinkExitConfig& cfg,
         if (!in_think) continue;
 
         if (clen == 1) {
-            /* Single-token fast path (Qwen3.8 / Gemma 4): 100% identical to original behavior. */
+            /* Single-token path (Qwen3.8 / Gemma 4): soft additive logit ramp while
+             * `progress < 1.0`, then deterministic `Sampler::force_close` at full progress
+             * (`progress >= 1.0`) so triggered prompts close cleanly (subject to grammar and
+             * `suppress_tokens` admissibility and the `min_think_tokens` floor). */
             const int64_t t_think = (cur.st == ReasoningCount::Think) ? cur.body : 0;
             const int64_t t_gen   = (int64_t)output.size() + (int64_t)dk;
+            float progress = 0.0f;
             const float boost = cast_think_exit_boost(cfg, true, t_think, pid_u, gate_u_max,
-                                                      t_gen, req_max_tokens);
+                                                      t_gen, req_max_tokens, &progress);
             if (boost > 0.0f) {
                 any_active = true;
+                const bool full_force = (progress >= 1.0f - 1e-6f);
+                if (full_force && k < 64) ff_mask |= (1ull << (unsigned)k);
                 if (out_actions)
-                    out_actions->push_back(
-                        CastThinkExitRowAction{ first_row + k, span.effective_close_tok(0), boost, false });
+                    out_actions->push_back(CastThinkExitRowAction{
+                        first_row + k, span.effective_close_tok(0),
+                        full_force ? 0.0f : boost, full_force });
             }
             continue;
         }
@@ -664,13 +679,14 @@ inline bool cast_think_exit_plan_rows(const CastThinkExitConfig& cfg,
         /* Not yet mid-forced-close on committed output (`cur_fp == 0`). */
         const int64_t t_think = (cur.st == ReasoningCount::Think) ? cur.body : 0;
         const int64_t t_gen   = (int64_t)output.size() + (int64_t)dk;
+        float progress = 0.0f;
         const float boost = cast_think_exit_boost(cfg, true, t_think, pid_u, gate_u_max,
-                                                  t_gen, req_max_tokens);
-        if (boost <= 0.0f) continue;
+                                                  t_gen, req_max_tokens, &progress);
+        if (!(boost > 0.0f)) continue;
         any_active = true;
 
         const int matched = (int)cur.close_matched;
-        const bool full_force = (cfg.bias_max <= 0.0f) || (boost >= cfg.bias_max - 1e-5f);
+        const bool full_force = (progress >= 1.0f - 1e-6f);
         if (full_force) {
             /* Full exit ramp reached: deterministically force `close_seq[matched]` (or `close_seq[0]`)
              * and record bit `k` in `ff_mask` so commit latches continuation ONLY for full-force rows. */

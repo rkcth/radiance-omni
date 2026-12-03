@@ -3873,4 +3873,33 @@ TEST(force_close_with_suppress_and_ngram_ban) {
     CHECK_EQ(tok[0], 30);
 }
 
+TEST(force_close_truncates_block_and_zeroes_post_close_blk) {
+    HostChain ch(64, 2, 3, nullptr, 8, "spechub.so", true, true);
+    NEED_CHAIN(ch)
+    SamplingParams sp;
+    sp.temp = 1.0f;
+    const int32_t draft[3] = { 21, 30, 23 };
+    Request r = make_req(9, { 1, 2, 3 }, sp);
+    r.draft = draft;
+    r.n_draft = 3;
+    std::string err;
+    CHECK_OK(ch.s.begin_request(r.id, r.sp, &err));
+    const uint64_t n_out = r.output.size();
+    RadMtpCoupleState bound[3];
+    couple_states(r.id, r.sp.seed, draft, 3, rad_mtp_couple_verify_pos(n_out, 1), bound);
+    /* Seed nonzero garbage in .blk (as uninitialized device/host state could hold) to verify
+     * build_step always zeroes couple_stage_[row].blk before optional block marking. */
+    for (int k = 0; k < 3; ++k) bound[k].blk = 7;
+    CHECK_OK(ch.s.set_mtp_couple(r.id, bound, 3));
+    ch.s.set_think_exit_forced({ Sampler::ForcedRow{ 1, 30 } });
+    std::vector<Request*> reqs = { &r };
+    CHECK_OK(ch.s.build_step(reqs));
+    CHECK_EQ(ch.s.staged_couple(0).blk, 1);
+    CHECK_EQ(ch.s.staged_couple(1).round, 0);
+    CHECK_EQ(ch.s.staged_couple(1).blk, 0);
+    CHECK_EQ(ch.s.staged_couple(2).round, 3);
+    CHECK_EQ(ch.s.staged_couple(2).blk, 0);
+    CHECK_EQ(ch.s.staged_couple(3).blk, 0);
+}
+
 RAD_TEST_MAIN()

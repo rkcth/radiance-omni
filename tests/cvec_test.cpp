@@ -2573,7 +2573,8 @@ TEST(cast_think_exit_multitoken_bpe_config_auto_resolve_and_force_close) {
         CHECK_EQ(rc.close_matched, 0u);
     }
 
-    /* 4. Single-token think_exit unchanged (boost-only, force == false). */
+    /* 4. Single-token think_exit: soft additive ramp below full progress, then deterministic
+     *    Sampler::force_close at full progress (and unforced post-close speculative rows!). */
     {
         rad::CastThinkExitConfig scfg;
         scfg.enabled = true;
@@ -2589,14 +2590,171 @@ TEST(cast_think_exit_multitoken_bpe_config_auto_resolve_and_force_close) {
         rs.close = 248069;
         rs.starts_open = true;
         std::vector<int32_t> prompt = { 1, 2, 3 };
-        std::vector<int32_t> out(10, 7);
+        /* Mid-ramp (t_think = 6 -> progress 0.5 -> boost 8.5): soft boost only, never forces. */
+        std::vector<int32_t> out_mid(6, 7);
         std::vector<rad::CastThinkExitRowAction> acts;
-        CHECK(rad::cast_think_exit_plan_rows(scfg, rs, prompt, out, 0, 0.0f, 1.0f, 4096,
-                                             0, 1, nullptr, 0, nullptr, false, &acts));
+        uint64_t ff_mask = 0;
+        CHECK(rad::cast_think_exit_plan_rows(scfg, rs, prompt, out_mid, 0, 0.0f, 1.0f, 4096,
+                                             0, 1, nullptr, 0, nullptr, false, &acts,
+                                             nullptr, &ff_mask));
         REQUIRE_EQ(acts.size(), 1u);
         CHECK(!acts[0].force);
+        CHECK_EQ(ff_mask, 0ull);
         CHECK_EQ(acts[0].tok, 248069);
-        CHECK_NEAR(acts[0].boost, 15.0f, 1e-4);
+        CHECK_NEAR(acts[0].boost, 8.5f, 1e-4);
+
+        /* Full progress (t_think = 10 >= max(4) + ramp(4)): deterministic force_close! */
+        std::vector<int32_t> out_full(10, 7);
+        acts.clear();
+        ff_mask = 0;
+        CHECK(rad::cast_think_exit_plan_rows(scfg, rs, prompt, out_full, 0, 0.0f, 1.0f, 4096,
+                                             0, 1, nullptr, 0, nullptr, false, &acts,
+                                             nullptr, &ff_mask));
+        REQUIRE_EQ(acts.size(), 1u);
+        CHECK(acts[0].force);
+        CHECK_EQ(ff_mask, 1ull);
+        CHECK_EQ(acts[0].tok, 248069);
+        CHECK_NEAR(acts[0].boost, 0.0f, 1e-6);
+
+        /* Speculative transition: t_think = 7 (1 step before full progress), draft = [7, 248069, 42]:
+         *   k=0 (t_think=7): soft boost (11.75), force=false
+         *   k=1 (t_think=8): full progress -> force=true on 248069
+         *   k=2 (after drafted 248069): Done -> NO action (unforced answer tokens!) */
+        std::vector<int32_t> out_edge(7, 7);
+        int32_t draft_toks[3] = { 7, 248069, 42 };
+        acts.clear();
+        ff_mask = 0;
+        CHECK(rad::cast_think_exit_plan_rows(scfg, rs, prompt, out_edge, 0, 0.0f, 1.0f, 4096,
+                                             10, 4, draft_toks, 3, nullptr, false, &acts,
+                                             nullptr, &ff_mask));
+        REQUIRE_EQ(acts.size(), 2u);
+        CHECK_EQ(acts[0].row, 10);
+        CHECK(!acts[0].force);
+        CHECK_NEAR(acts[0].boost, 11.75f, 1e-4);
+        CHECK_EQ(acts[1].row, 11);
+        CHECK(acts[1].force);
+        CHECK_EQ(acts[1].tok, 248069);
+        CHECK_EQ(ff_mask, (1ull << 1));
+
+        /* Flat-boost edge case (bias_start == bias_max > 0): MUST keep soft boost throughout
+         * progress < 1.0 and only fire deterministic force_close once progress reaches 1.0! */
+        {
+            rad::CastThinkExitConfig flat_cfg = scfg;
+            flat_cfg.bias_start = 4.0f;
+            flat_cfg.bias_max = 4.0f;
+            flat_cfg.sanitize();
+
+            /* Start of ramp (t_think = 4 -> progress = 0.0): soft boost 4.0, force = false! */
+            std::vector<int32_t> out_start(4, 7);
+            acts.clear();
+            ff_mask = 0;
+            CHECK(rad::cast_think_exit_plan_rows(flat_cfg, rs, prompt, out_start, 0, 0.0f, 1.0f,
+                                                 4096, 0, 1, nullptr, 0, nullptr, false, &acts,
+                                                 nullptr, &ff_mask));
+            REQUIRE_EQ(acts.size(), 1u);
+            CHECK(!acts[0].force);
+            CHECK_EQ(ff_mask, 0ull);
+            CHECK_NEAR(acts[0].boost, 4.0f, 1e-5);
+
+            /* Mid-ramp (t_think = 6 -> progress = 0.5): still soft boost 4.0, force = false! */
+            acts.clear();
+            ff_mask = 0;
+            CHECK(rad::cast_think_exit_plan_rows(flat_cfg, rs, prompt, out_mid, 0, 0.0f, 1.0f,
+                                                 4096, 0, 1, nullptr, 0, nullptr, false, &acts,
+                                                 nullptr, &ff_mask));
+            REQUIRE_EQ(acts.size(), 1u);
+            CHECK(!acts[0].force);
+            CHECK_EQ(ff_mask, 0ull);
+            CHECK_NEAR(acts[0].boost, 4.0f, 1e-5);
+
+            /* Full progress (t_think = 8 -> progress = 1.0): deterministic force_close! */
+            std::vector<int32_t> out_end(8, 7);
+            acts.clear();
+            ff_mask = 0;
+            CHECK(rad::cast_think_exit_plan_rows(flat_cfg, rs, prompt, out_end, 0, 0.0f, 1.0f,
+                                                 4096, 0, 1, nullptr, 0, nullptr, false, &acts,
+                                                 nullptr, &ff_mask));
+            REQUIRE_EQ(acts.size(), 1u);
+            CHECK(acts[0].force);
+            CHECK_EQ(ff_mask, 1ull);
+            CHECK_EQ(acts[0].tok, 248069);
+            CHECK_NEAR(acts[0].boost, 0.0f, 1e-6);
+        }
+
+        /* bias_max == 0: inert (no soft boost, no force_close). */
+        {
+            rad::CastThinkExitConfig zero_cfg = scfg;
+            zero_cfg.bias_start = 0.0f;
+            zero_cfg.bias_max = 0.0f;
+            zero_cfg.sanitize();
+            acts.clear();
+            ff_mask = 0;
+            CHECK(!rad::cast_think_exit_plan_rows(zero_cfg, rs, prompt, out_full, 0, 0.0f, 1.0f,
+                                                  4096, 0, 1, nullptr, 0, nullptr, false, &acts,
+                                                  nullptr, &ff_mask));
+            CHECK(acts.empty());
+            CHECK_EQ(ff_mask, 0ull);
+        }
+
+        /* Reserve-output trigger (shipped Qwen3.8 pattern: reserve_output_tokens + min_think_tokens)
+         * and speculative tree verify (`spec_is_tree == true`):
+         *   req_max_tokens = 40, reserve = 20, ramp = 4 -> rstart = 16, full force at gen >= 20.
+         *   min_think_tokens = 18 blocks soft ramp at t_think = 17, allows soft at 18, forces at 20. */
+        {
+            rad::CastThinkExitConfig rcfg;
+            rcfg.enabled = true;
+            rcfg.think_close_token = 248069;
+            rcfg.min_think_tokens = 18;
+            rcfg.max_think_tokens = 0;
+            rcfg.reserve_output_tokens = 20;
+            rcfg.ramp_tokens = 4;
+            rcfg.pid_gate_index = -1;
+            rcfg.bias_start = 2.0f;
+            rcfg.bias_max = 15.0f;
+            rcfg.sanitize();
+
+            /* t_think = 17 < min_think_tokens(18): hard floor blocks reserve ramp. */
+            std::vector<int32_t> out17(17, 7);
+            acts.clear();
+            ff_mask = 0;
+            CHECK(!rad::cast_think_exit_plan_rows(rcfg, rs, prompt, out17, 0, 0.0f, 1.0f, 40,
+                                                  0, 1, nullptr, 0, nullptr, false, &acts,
+                                                  nullptr, &ff_mask));
+            CHECK(acts.empty());
+
+            /* t_think = 18 -> gen = 18 -> p_res = (18 - 16) / 4 = 0.5 -> soft boost 8.5. */
+            std::vector<int32_t> out18(18, 7);
+            acts.clear();
+            ff_mask = 0;
+            CHECK(rad::cast_think_exit_plan_rows(rcfg, rs, prompt, out18, 0, 0.0f, 1.0f, 40,
+                                                 0, 1, nullptr, 0, nullptr, false, &acts,
+                                                 nullptr, &ff_mask));
+            REQUIRE_EQ(acts.size(), 1u);
+            CHECK(!acts[0].force);
+            CHECK_NEAR(acts[0].boost, 8.5f, 1e-4);
+
+            /* Speculative tree from t_think = 19 (p_res = 0.75 -> soft boost 11.75):
+             *   node 0 (root): gen=19 -> soft boost (11.75), force=false
+             *   node 1 (parent 0, draft=248069): Done -> NO action (unforced answer!)
+             *   node 2 (parent 0, draft=7): gen=20 -> p_res=1.0 -> force=true on 248069!
+             *   node 3 (parent 1, draft=42): Done -> NO action (child of closed branch!) */
+            std::vector<int32_t> out19(19, 7);
+            int32_t tree_draft[3]  = { 248069, 7, 42 };
+            int32_t tree_parent[3] = { 0, 0, 1 };
+            acts.clear();
+            ff_mask = 0;
+            CHECK(rad::cast_think_exit_plan_rows(rcfg, rs, prompt, out19, 0, 0.0f, 1.0f, 40,
+                                                 20, 4, tree_draft, 3, tree_parent, true, &acts,
+                                                 nullptr, &ff_mask));
+            REQUIRE_EQ(acts.size(), 2u);
+            CHECK_EQ(acts[0].row, 20);
+            CHECK(!acts[0].force);
+            CHECK_NEAR(acts[0].boost, 11.75f, 1e-4);
+            CHECK_EQ(acts[1].row, 22);
+            CHECK(acts[1].force);
+            CHECK_EQ(acts[1].tok, 248069);
+            CHECK_EQ(ff_mask, (1ull << 2));
+        }
     }
 
     /* 5. Multi-step deterministic forced emission of close_seq[0..2] + speculative DFlash2 steps +

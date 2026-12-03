@@ -142,8 +142,8 @@ public:
     Sampler() = default;
     ~Sampler();
 
-    /* Optional Stage-2 multi-token think_exit forced-token overrides for the upcoming build_step
-     * (cleared automatically at the end of build_step; empty => zero overhead). */
+    /* Optional Stage-2 think_exit forced-token overrides (single- or multi-token) for the upcoming
+     * build_step (cleared automatically at the end of build_step; empty => zero overhead). */
     using ForcedRow = SampleForcedRow;
     void set_think_exit_forced(const std::vector<ForcedRow>& rows) {
         think_exit_forced_ = rows;

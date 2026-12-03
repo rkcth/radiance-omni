@@ -2250,8 +2250,8 @@ int Engine::cast_pid_commit_step(const StepPlan& plan, const StepOut& so,
     return RAD_OK;
 }
 
-/* Stage-2 Zero-KV `</think>` sampler logit-bias / multi-token force-close exit: computes
- * per-row boosts and deterministic multi-token close overrides from strictly committed
+/* Stage-2 Zero-KV `</think>` sampler logit-bias / deterministic force-close exit: computes
+ * per-row boosts and deterministic single-/multi-token close overrides from strictly committed
  * (in_think, t_think, pid_u, force_pos) while ranks are parked. Disabled by default -> immediate
  * return with zero overhead. */
 void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
