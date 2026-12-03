@@ -1077,6 +1077,9 @@ static const RadOperandSpec oTemp[]      = { INOUT("logits"), OPD("params") };
 /* `bitmask` is [rows, ceil(n_vocab/32)] uint32, addressed by the row's mask_row -- which is -1 for
  * an unconstrained sequence, so the plane is shared and shorter than M. */
 static const RadOperandSpec oMask[]      = { INOUT("logits"), OPD("params"), OPD("bitmask") };
+/* Sparse finite-only additive logit bias: `entries` is [K, 2] i32 of (row, local_tok), `values`
+ * is [K] f32 of additive boosts applied only where both bias and target logit are finite. */
+static const RadOperandSpec oLogitBias[] = { INOUT("logits"), OPD("entries"), OPD("values") };
 /* `pairs` is the optional vocab-parallel output: [M, 2 * n_cand] u32 of this rank's candidates as
  * (u32 global id, f32 logit), which sample_merge_topk reads after the all-gather. The kernel adds
  * `vocab_off`, so the gather needs no shard layout. */
@@ -1092,6 +1095,10 @@ static const RadParamSpec pLogprobs[]    = { P_INT("M"), P_INT("n_vocab"), P_INT
 static const RadOperandSpec oLogprobs[]  = { OPD("logits"), OPD_O("params"), OUT("stats") };
 static const RadOperandSpec oNarrow[]    = { INOUT("cand_idx"), INOUT("cand_val"), OPD("params") };
 static const RadOperandSpec oPick[]      = { OPD("cand_idx"), OPD("cand_val"), OPD("params"),
+                                             OUT("token") };
+static const RadOperandSpec oReject[]    = { OPD("cand_idx"), OPD("cand_val"), OPD("params"),
+                                             OPD("draft_tok"), OPD("draft_q"),
+                                             OPD_O("draft_probs"), OPD_O("draft_idx"),
                                              OUT("token") };
 /* `gathered` is [M, world_size * n_cand] (u32 id, f32 logit) pairs with global token ids, each rank
  * having added its vocab offset before the gather. */
@@ -2429,11 +2436,18 @@ static const RadOpSchema kSchemas[] = {
 { "sample_mask", ARR(pMVocab), ARR(oMask),
   "A SET BIT MEANS ALLOWED. Word w bit b covers token 32w + b; a cleared bit sets -infinity. The "
   "row's mask_row selects the plane row, or -1 for an unconstrained sequence." },
+{ "sample_logit_bias", ARR(pMVocab), ARR(oLogitBias),
+  "Sparse finite-only additive logit bias. `entries` is [K, 2] i32 of (row, local_tok) and "
+  "`values` is [K] f32; non-finite biases and non-finite logits are left untouched." },
 { "sample_pick", ARR(pMCand), ARR(oPick),
   "Inverse-CDF draw over the candidate set. The uniform is splitmix64 over "
   "(seed * 0x9E3779B97F4A7C15 + pos), taking the top 24 bits as a float in [0,1) -- specified "
   "rather than left to a library, because the same stream has to come out of a host reference, a "
   "device kernel and a rerun." },
+{ "sample_reject", ARR(pMCand), ARR(oReject),
+  "Exact stochastic rejection sampling over the candidate set: accepts draft_tok with probability "
+  "min(1, p(x)/q(x)) and resamples from normalize(max(0, p - q)) on rejection (using optional "
+  "draft_probs). Falls back to exact target draw when draft probabilities are unavailable." },
 { "sample_merge_topk", ARR(pMCand), ARR(oMerge),
   "The vocab-parallel merge: the k largest of the all-gathered per-rank candidate sets, in the "
   "same descending form the single-rank path produces. Token ids in `gathered` are already "
@@ -3483,8 +3497,12 @@ SIMPLE("ref_sample_minp", "sample_minp", "sample", "min-p narrowing in place", D
        ref_sample_minp),
 SIMPLE("ref_sample_mask", "sample_mask", "sample", "grammar bitmask application", DT_FLOAT,
        ref_sample_mask),
+SIMPLE("ref_sample_logit_bias", "sample_logit_bias", "sample",
+       "sparse finite-only additive logit bias", DT_FLOAT, ref_sample_logit_bias),
 SIMPLE("ref_sample_pick", "sample_pick", "sample", "seeded inverse-CDF draw", DT_FLOAT,
        ref_sample_pick),
+SIMPLE("ref_sample_reject", "sample_reject", "sample",
+       "exact stochastic rejection sampling with residual resampling", DT_FLOAT, ref_sample_reject),
 SIMPLE("ref_sample_argmax", "sample_argmax", "sample", "greedy pick", DT_FLOAT, ref_sample_argmax),
 SIMPLE("ref_sample_logprobs", "sample_logprobs", "sample", "the raw distribution's summary",
        DT_FLOAT, ref_sample_logprobs),

@@ -905,6 +905,17 @@ int r3d_shape_sample_mask(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     R3D_PICK(list);
 }
 
+int r3d_shape_sample_logit_bias(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    int64_t M = 0, nv = 0;
+    if (sample_vocab(p, n_p, &M, &nv) < 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_F32, M, nv),
+        opd_idx(M, M < nv ? M : nv, -1, 0, 2),
+        opd((uint32_t)RAD_F32, M),
+    };
+    R3D_PICK(list);
+}
+
 int r3d_shape_sample_logprobs(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     int64_t M = 0, nv = 0;
     if (sample_vocab(p, n_p, &M, &nv) < 0) return RAD_E_UNSUPPORTED;
@@ -946,6 +957,18 @@ int r3d_shape_sample_pick(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     const RadOpdDesc list[] = { opd_idx(M, nc, -1, 0, nc), opd((uint32_t)RAD_F32, M, nc),
                                 opd_params(M, 0, 0), opd((uint32_t)RAD_I32, M) };
     R3D_PICK(list);                          /* cand_idx, cand_val, params (seed and pos), token */
+}
+
+int r3d_shape_sample_reject(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0);
+    const int64_t nc = gi(p, n_p, "n_cand", 0);
+    if (M <= 0 || nc <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {
+        opd_idx(M, nc, -1, 0, nc), opd((uint32_t)RAD_F32, M, nc), opd_params(M, 0, 0),
+        opd_idx(M, nc), opd((uint32_t)RAD_F32, M), opd((uint32_t)RAD_F32, M, nc),
+        opd_idx(M, nc, -1, 0, nc), opd((uint32_t)RAD_I32, M)
+    };
+    R3D_PICK(list);
 }
 
 /* Penalties and DRY: logits, params with a history window, and the history of token ids. DRY's

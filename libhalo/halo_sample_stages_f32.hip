@@ -204,6 +204,36 @@ __global__ __launch_bounds__(kThreads) void mask_kernel(
         if (!((mrow[i >> 5] >> (i & 31)) & 1u)) row[i] = -INFINITY;
 }
 
+// ---------------------------------------------------------------------------- sample_logit_bias
+__global__ __launch_bounds__(kThreads) void logit_bias_kernel(
+    float* __restrict__ lg, const int32_t* __restrict__ entries, const float* __restrict__ values,
+    uint32_t M, uint32_t n_vocab, uint32_t lg_ld, uint32_t K, uint32_t en_ld) {
+    const uint32_t j = blockIdx.x * kThreads + threadIdx.x;
+    if (j >= K) return;
+    const int32_t row = entries[(size_t)j * en_ld];
+    const int32_t col = entries[(size_t)j * en_ld + 1];
+    if (row < 0 || (uint32_t)row >= M || col < 0 || (uint32_t)col >= n_vocab) return;
+    for (uint32_t prev = 0; prev < j; ++prev) {
+        if (entries[(size_t)prev * en_ld] == row && entries[(size_t)prev * en_ld + 1] == col)
+            return;
+    }
+    float* dst = lg + (size_t)row * lg_ld + (uint32_t)col;
+    float v = *dst;
+    if (!isfinite(v)) return;
+    bool changed = false;
+    for (uint32_t next = j; next < K; ++next) {
+        if (entries[(size_t)next * en_ld] == row && entries[(size_t)next * en_ld + 1] == col) {
+            const float b = values[next];
+            if (isfinite(b) && b != 0.0f) {
+                v += b;
+                changed = true;
+                if (!isfinite(v)) break;
+            }
+        }
+    }
+    if (changed) *dst = v;
+}
+
 // ---------------------------------------------------------------------------- sample_penalties
 // ref_sample_penalties, in llama.cpp's order:
 //
@@ -1264,6 +1294,21 @@ static int halo_sample_mask_f32(long lg, long params, long bitmask, int M, int n
     return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
 }
 
+static int halo_sample_logit_bias_f32(long lg, long entries, long values, int M, int n_vocab,
+                                      int lg_ld, int K, int en_ld, long stream) {
+    if (!lg || !entries || !values) return HALO_NO(RAD_E_INVAL);
+    if (M <= 0 || n_vocab <= 0 || K < 0) return HALO_NO(RAD_E_SHAPE);
+    if (K == 0) return RAD_OK;
+    if (!lg_ld) lg_ld = n_vocab;
+    if (!en_ld) en_ld = 2;
+    const uint32_t gx = ((uint32_t)K + kThreads - 1u) / kThreads;
+    hipLaunchKernelGGL(logit_bias_kernel, dim3(gx), dim3(kThreads), 0, (hipStream_t)stream,
+                       (float*)lg, (const int32_t*)entries, (const float*)values,
+                       (uint32_t)M, (uint32_t)n_vocab, (uint32_t)lg_ld, (uint32_t)K,
+                       (uint32_t)en_ld);
+    return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
+}
+
 static int halo_sample_penalties_f32(long lg, long params, long hist, int M, int n_vocab,
                                         int hmax, int lg_ld, int vocab_off, long stream) {
     if (!lg || !params || !hist) return HALO_NO(RAD_E_INVAL);
@@ -1485,6 +1530,25 @@ extern "C" int halo_rad_sample_mask(const RadArgs* a, RadStream s) {
                                (int)rows, (int)ld, (long)(uintptr_t)s);
 }
 
+extern "C" int halo_rad_sample_logit_bias(const RadArgs* a, RadStream s) {
+    const RadTensor* lg;
+    long long M = 0, nv = 0, ld = 0;
+    HALO_NEED(logits_of(a, &lg, &M, &nv, &ld));
+    const RadTensor* en = halo_opt(a, 1);
+    const RadTensor* vl = halo_opt(a, 2);
+    if (!en || !vl) return HALO_NO(RAD_E_INVAL);
+    if (en->dtype != RAD_I32) return HALO_NO(RAD_E_DTYPE);
+    HALO_NEED(dt_f32(vl));
+    if (!halo_contig(vl)) return HALO_NO(RAD_E_STRIDE);
+    if (en->rank != 2 || en->shape[1] != 2) return HALO_NO(RAD_E_SHAPE);
+    long long K = 0;
+    const long long en_ld = halo_rows_pitch(en, 2, &K);
+    if (en_ld < 0) return HALO_NO(RAD_E_STRIDE);
+    if (K != en->shape[0] || K < 0 || halo_numel(vl) < K) return HALO_NO(RAD_E_SHAPE);
+    return halo_sample_logit_bias_f32(halo_addr(lg), halo_addr(en), halo_addr(vl), (int)M, (int)nv,
+                                      (int)ld, (int)K, (int)en_ld, (long)(uintptr_t)s);
+}
+
 /* `history` is [M, max_hist] int32 of global token ids, row m's window addressed by its hist_off /
  * hist_len. `vocab_off` is this rank's first vocabulary row (0 for a whole vocabulary). DRY's
  * optional fourth operand, `breakers`, is a u8 plane of the same shape, nonzero where the token is
@@ -1663,6 +1727,220 @@ extern "C" int halo_rad_sample_pick(const RadArgs* a, RadStream s) {
     return halo_sample_pick_f32(halo_addr(ci), halo_addr(cv), halo_addr(pr), halo_addr(tok),
                                (int)M, (int)n_cand, (int)ci_ld, (int)cv_ld,
                                (long)(uintptr_t)s, ch);
+}
+
+// ---------------------------------------------------------------------------- sample_reject
+namespace {
+__global__ __launch_bounds__(kThreads) void reject_kernel(
+    const int32_t* __restrict__ ci, const float* __restrict__ cv, const SP* __restrict__ sp,
+    const int32_t* __restrict__ draft_tok, const float* __restrict__ draft_q,
+    const float* __restrict__ draft_probs, const int32_t* __restrict__ draft_idx,
+    int32_t* __restrict__ tok,
+    uint32_t n_cand, uint32_t n_draft_cand, uint32_t ci_ld, uint32_t cv_ld,
+    uint32_t dp_ld, uint32_t di_ld) {
+    __shared__ float red[kWaves];
+    __shared__ double sh_w[1024];
+    __shared__ int32_t sh_di[1024];
+    __shared__ float sh_dp[1024];
+
+    const uint32_t m = blockIdx.x;
+    const SP p = sp[m];
+    if (p.flags & SP_GREEDY) return;
+    const int32_t* __restrict__ oi = ci + (size_t)m * ci_ld;
+    const float*   __restrict__ ov = cv + (size_t)m * cv_ld;
+    const float*   __restrict__ op = draft_probs ? (draft_probs + (size_t)m * dp_ld) : nullptr;
+    const int32_t* __restrict__ od = draft_idx   ? (draft_idx   + (size_t)m * di_ld) : nullptr;
+
+    float mx = -INFINITY;
+    for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads) {
+        if (oi[i] >= 0) {
+            const float v = ov[i];
+            if (isfinite(v)) mx = fmaxf(mx, v);
+        }
+    }
+    mx = block_max(mx, red);
+    if (!isfinite(mx)) { if (threadIdx.x == 0) tok[m] = -1; return; }
+
+    const bool staged_w = n_cand <= 1024u;
+    const bool staged_d = (od != nullptr && op != nullptr && n_draft_cand <= 1024u);
+    if (staged_w) {
+        for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads) {
+            const float v = ov[i];
+            sh_w[i] = (oi[i] >= 0 && isfinite(v)) ? exp((double)v - (double)mx) : 0.0;
+        }
+    }
+    if (staged_d) {
+        for (uint32_t k = threadIdx.x; k < n_draft_cand; k += kThreads) {
+            sh_di[k] = od[k];
+            sh_dp[k] = op[k];
+        }
+    }
+    if (staged_w || staged_d) __syncthreads();
+    if (threadIdx.x != 0) return;
+
+    auto weight_of = [&](uint32_t i) -> double {
+        if (staged_w) return sh_w[i];
+        const float v = ov[i];
+        return (oi[i] >= 0 && isfinite(v)) ? exp((double)v - (double)mx) : 0.0;
+    };
+
+    double sum = 0.0;
+    int32_t last_valid = -1;
+    for (uint32_t i = 0; i < n_cand; ++i) {
+        const int32_t id = oi[i];
+        if (id < 0) continue;
+        const float v = ov[i];
+        if (!isfinite(v)) continue;
+        last_valid = id;
+        sum += weight_of(i);
+    }
+    if (!(sum > 0.0) || !isfinite(sum)) { tok[m] = last_valid; return; }
+
+    auto draw_from_p = [&](double u) -> int32_t {
+        double c = u * sum;
+        int32_t last = last_valid;
+        for (uint32_t i = 0; i < n_cand; ++i) {
+            const int32_t id = oi[i];
+            if (id < 0) continue;
+            const double w = weight_of(i);
+            if (w > 0.0) {
+                last = id;
+                c -= w;
+                if (c < 0.0) return id;
+            }
+        }
+        return last;
+    };
+
+    const int32_t x = draft_tok[m];
+    const float qx_f = draft_q[m];
+    const bool has_draft  = (x >= 0) && isfinite(qx_f) && (qx_f > 0.0f);
+    const bool has_full_q = (op != nullptr);
+    const bool det_q      = (!has_full_q && qx_f >= 1.0f);
+    if (!has_draft || !(has_full_q || det_q)) {
+        const double u_pick = (double)uniform01(p.seed ^ RAD_SAMPLE_KEY_PICK, p.pos);
+        tok[m] = draw_from_p(u_pick);
+        return;
+    }
+
+    double p_x = 0.0;
+    for (uint32_t i = 0; i < n_cand; ++i) {
+        if (oi[i] == x) p_x += weight_of(i) / sum;
+    }
+    const double qx = ((double)qx_f > 1.0) ? 1.0 : (double)qx_f;
+    const double u_acc = (double)uniform01(p.seed ^ RAD_SAMPLE_KEY_ACCEPT, p.pos);
+    if (p_x >= qx || u_acc * qx < p_x) {
+        tok[m] = x;
+        return;
+    }
+
+    auto lookup_q = [&](uint32_t i, int32_t id) -> double {
+        if (!op) return 0.0;
+        if (od) {
+            double q = 0.0;
+            for (uint32_t k = 0; k < n_draft_cand; ++k) {
+                const int32_t did = staged_d ? sh_di[k] : od[k];
+                if (did == id) {
+                    const float qf = staged_d ? sh_dp[k] : op[k];
+                    if (isfinite(qf) && qf > 0.0f) q += (double)qf;
+                }
+            }
+            return q;
+        }
+        const float qf = op[i];
+        return (isfinite(qf) && qf > 0.0f) ? (double)qf : 0.0;
+    };
+
+    const double u_res = (double)uniform01(p.seed ^ RAD_SAMPLE_KEY_RESID, p.pos);
+    double resid = 0.0;
+    for (uint32_t i = 0; i < n_cand; ++i) {
+        const int32_t id = oi[i];
+        if (id < 0 || id == x) continue;
+        const double w = weight_of(i);
+        if (!(w > 0.0)) continue;
+        const double pj = w / sum;
+        const double rj = pj - lookup_q(i, id);
+        if (rj > 0.0) resid += rj;
+    }
+    if (resid > 0.0 && isfinite(resid)) {
+        double c = u_res * resid;
+        int32_t last_r = -1;
+        int32_t chosen = -1;
+        for (uint32_t i = 0; i < n_cand; ++i) {
+            const int32_t id = oi[i];
+            if (id < 0 || id == x) continue;
+            const double w = weight_of(i);
+            if (!(w > 0.0)) continue;
+            const double pj = w / sum;
+            const double rj = pj - lookup_q(i, id);
+            if (rj > 0.0) {
+                last_r = id;
+                c -= rj;
+                if (c < 0.0) { chosen = id; break; }
+            }
+        }
+        tok[m] = chosen >= 0 ? chosen : last_r;
+    } else {
+        tok[m] = draw_from_p(u_res);
+    }
+}
+}  // namespace
+
+extern "C" int halo_rad_sample_reject(const RadArgs* a, RadStream s) {
+    const RadTensor* ci  = halo_opt(a, 0);
+    const RadTensor* cv  = halo_opt(a, 1);
+    const RadTensor* pr  = halo_opt(a, 2);
+    const RadTensor* dt  = halo_opt(a, 3);
+    const RadTensor* dq  = halo_opt(a, 4);
+    const RadTensor* dp  = halo_opt(a, 5);
+    const RadTensor* di  = halo_opt(a, 6);
+    const RadTensor* tok = halo_opt(a, 7);
+    if (!ci || !cv || !dt || !dq || !tok) return HALO_NO(RAD_E_INVAL);
+    if (di && !dp) return HALO_NO(RAD_E_INVAL);
+    if (ci->dtype != RAD_I32 || dt->dtype != RAD_I32 || tok->dtype != RAD_I32 ||
+        (di && di->dtype != RAD_I32))
+        return HALO_NO(RAD_E_DTYPE);
+    HALO_NEED(dt_f32(cv));
+    HALO_NEED(dt_f32(dq));
+    if (dp) HALO_NEED(dt_f32(dp));
+    if (!halo_contig(dt) || !halo_contig(dq) || !halo_contig(tok)) return HALO_NO(RAD_E_STRIDE);
+
+    const long long n_cand = halo_geti_or(a, "n_cand", halo_dim(ci, (int)ci->rank - 1));
+    if (n_cand <= 0) return HALO_NO(RAD_E_SHAPE);
+    long long M = 0, Mv = 0, Mp = 0, Md = 0;
+    const long long ci_ld = halo_rows_pitch(ci, n_cand, &M);
+    const long long cv_ld = halo_rows_pitch(cv, n_cand, &Mv);
+    if (ci_ld < 0 || cv_ld < 0) return HALO_NO(RAD_E_STRIDE);
+    if (M <= 0 || Mv < M || halo_numel(dt) < M || halo_numel(dq) < M || halo_numel(tok) < M)
+        return HALO_NO(RAD_E_SHAPE);
+    long long n_draft_cand = 0, dp_ld = 0, di_ld = 0;
+    if (di) {
+        n_draft_cand = di->rank >= 2 ? di->shape[di->rank - 1] : 0;
+        if (n_draft_cand <= 0) return HALO_NO(RAD_E_SHAPE);
+        if (dp->rank >= 2 && dp->shape[dp->rank - 1] != n_draft_cand) return HALO_NO(RAD_E_SHAPE);
+        di_ld = halo_rows_pitch(di, n_draft_cand, &Md);
+        dp_ld = halo_rows_pitch(dp, n_draft_cand, &Mp);
+        if (di_ld < 0 || dp_ld < 0) return HALO_NO(RAD_E_STRIDE);
+        if (Md < M || Mp < M) return HALO_NO(RAD_E_SHAPE);
+    } else if (dp) {
+        n_draft_cand = n_cand;
+        if (dp->rank >= 2 && dp->shape[dp->rank - 1] != n_cand) return HALO_NO(RAD_E_SHAPE);
+        dp_ld = halo_rows_pitch(dp, n_cand, &Mp);
+        if (dp_ld < 0) return HALO_NO(RAD_E_STRIDE);
+        if (Mp < M) return HALO_NO(RAD_E_SHAPE);
+    }
+    HALO_NEED(params_ok(pr, M));
+
+    hipLaunchKernelGGL(reject_kernel, dim3((uint32_t)M), dim3(kThreads), 0, (hipStream_t)s,
+                       (const int32_t*)ci->data, (const float*)cv->data, (const SP*)pr->data,
+                       (const int32_t*)dt->data, (const float*)dq->data,
+                       dp ? (const float*)dp->data : nullptr,
+                       di ? (const int32_t*)di->data : nullptr,
+                       (int32_t*)tok->data,
+                       (uint32_t)n_cand, (uint32_t)n_draft_cand,
+                       (uint32_t)ci_ld, (uint32_t)cv_ld,
+                       (uint32_t)(dp ? dp_ld : 0), (uint32_t)(di ? di_ld : 0));
+    return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
 }
 
 /* ------------------------------------------------------------------ merge_topk */

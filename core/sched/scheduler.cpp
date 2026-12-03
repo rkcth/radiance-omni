@@ -1082,6 +1082,21 @@ int Scheduler::cancel(uint64_t id) {
     return RAD_OK;
 }
 
+void Scheduler::publish_cast_route(uint64_t req_id, int32_t route) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(req_id);
+    if (it == by_id_.end()) return;
+    const int32_t slot = it->second;
+    if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) return;
+    SchedReq& s = *reqs_[(size_t)slot];
+    if (!s.req || !s.req->sink) return;
+    if (s.req->state == ReqState::Finished ||
+        s.req->state == ReqState::Cancelled ||
+        s.req->state == ReqState::Failed)
+        return;
+    server::sink_cast_route(s.req->sink, route);
+}
+
 void Scheduler::take_completed(std::vector<uint64_t>* out) {
     if (!out) return;
     out->clear();

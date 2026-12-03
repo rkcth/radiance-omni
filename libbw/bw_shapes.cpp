@@ -545,6 +545,16 @@ int bw_shape_sample_mask(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     return o.finish(operand, out);
 }
 
+int bw_shape_sample_logit_bias(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), nv = gi(p, n_p, "n_vocab", 0);
+    if (M <= 0 || nv <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(RAD_F32, { M, nv });
+    o.t(RAD_I32, { M, 2 }, RAD_FILL_INDEX, M < nv ? M : nv, -1);
+    o.t(RAD_F32, { M });
+    return o.finish(operand, out);
+}
+
 int bw_shape_sample_narrow(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), nc = gi(p, n_p, "n_cand", 0);
     if (M <= 0 || nc <= 0) return RAD_E_UNSUPPORTED;
@@ -597,6 +607,22 @@ int bw_shape_sample_pick(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     o.t(RAD_I32, { M, nc }, RAD_FILL_INDEX, nc, -1);
     o.t(RAD_F32, { M, nc });
     o.sample_params(M);
+    o.t(RAD_I32, { M });
+    return o.finish(operand, out);
+}
+
+int bw_shape_sample_reject(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0);
+    const int64_t nc = gi(p, n_p, "n_cand", 0);
+    if (M <= 0 || nc <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(RAD_I32, { M, nc }, RAD_FILL_INDEX, nc, -1);
+    o.t(RAD_F32, { M, nc });
+    o.sample_params(M);
+    o.t(RAD_I32, { M }, RAD_FILL_INDEX, nc, -1);
+    o.t(RAD_F32, { M });
+    o.t(RAD_F32, { M, nc });
+    o.t(RAD_I32, { M, nc }, RAD_FILL_INDEX, nc, -1);
     o.t(RAD_I32, { M });
     return o.finish(operand, out);
 }

@@ -2868,6 +2868,11 @@ static const RadOperandSpec oMask[] = {
     { "params",  RAD_OPD_IN,    0 },
     { "bitmask", RAD_OPD_IN,    0 },
 };
+static const RadOperandSpec oLogitBias[] = {
+    { "logits",  RAD_OPD_INOUT, 0 },
+    { "entries", RAD_OPD_IN,    0 },
+    { "values",  RAD_OPD_IN,    0 },
+};
 /* `pairs`, the optional vocab-parallel output: [M, 2 * n_cand] u32 of this rank's candidates as
  * (u32 global id, f32 logit), which sample_merge_topk reads after the all-gather. The kernel adds
  * `vocab_off`, so the gather needs no shard layout. Absent: the single-rank top-k. */
@@ -2911,6 +2916,16 @@ static const RadOperandSpec oPick[] = {
     { "cand_val", RAD_OPD_IN,  0 },
     { "params",   RAD_OPD_IN,  0 },
     { "token",    RAD_OPD_OUT, 0 },
+};
+static const RadOperandSpec oReject[] = {
+    { "cand_idx",    RAD_OPD_IN,  0 },
+    { "cand_val",    RAD_OPD_IN,  0 },
+    { "params",      RAD_OPD_IN,  0 },
+    { "draft_tok",   RAD_OPD_IN,  0 },
+    { "draft_q",     RAD_OPD_IN,  0 },
+    { "draft_probs", RAD_OPD_IN,  1 },
+    { "draft_idx",   RAD_OPD_IN,  1 },
+    { "token",       RAD_OPD_OUT, 0 },
 };
 static const RadOperandSpec oMergeTopk[] = {
     { "gathered", RAD_OPD_IN,  0 },
@@ -4061,6 +4076,9 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("sample_mask", pMVocab, oMask,
            "A SET BIT MEANS ALLOWED. Word w bit b covers token 32w + b; a cleared bit sets "
            "-infinity. The row's mask_row selects the plane row, or -1 when unconstrained."),
+    SCHEMA("sample_logit_bias", pMVocab, oLogitBias,
+           "sparse finite-only additive logit bias. `entries` is [K, 2] i32 of (row, local_tok) "
+           "and `values` is [K] f32; non-finite biases and non-finite logits are untouched."),
     SCHEMA("sample_topk", pTopk, oTopk,
            "the exact top-k candidate set, descending, ties to the lower token id. The width is "
            "the buffer's; a row's own top_k may be narrower and leaves holes."),
@@ -4081,6 +4099,9 @@ static const RadOpSchema kSchemas[] = {
            "above xtc_threshold except the least likely of them. A no-op unless two clear it."),
     SCHEMA("sample_pick", pMCand, oPick,
            "the inverse-CDF draw over the candidate set, from the specified splitmix64 stream."),
+    SCHEMA("sample_reject", pMCand, oReject,
+           "exact stochastic rejection sampling over the candidate set: min(1, p/q) acceptance "
+           "with normalize(max(0, p - q)) residual resampling and exact target draw fallback."),
     SCHEMA("sample_merge_topk", pMCand, oMergeTopk,
            "the vocab-parallel merge: the k largest of the all-gathered per-rank candidate sets, "
            "in the same descending form the single-rank path produces."),
@@ -8213,6 +8234,15 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_sample_mask, nullptr, nullptr, nullptr,
   r4d_shape_sample_mask },
 
+{ "sample_logit_bias_f32", "sample_logit_bias", "sample",
+  "sparse finite-only additive logit bias",
+  "any vocabulary; race-free even on duplicate (row, col) entries and preserves -inf/NaN logits",
+  "f32 logits in place, i32 [K, 2] entries, f32 [K] values",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cSampleVoc), NOTUNE,
+  nullptr, nullptr, r4d_rad_sample_logit_bias, nullptr, nullptr, nullptr,
+  r4d_shape_sample_logit_bias },
+
 { "sample_topk_f32", "sample_topk", "sample",
   "the exact top-k candidate set, descending, ties to the lower token id",
   "any vocabulary; n_cand <= 4096, the width the LDS bitonic sort covers. Eight radix passes over "
@@ -8293,6 +8323,15 @@ static const RadKernelInfo kKernels[] = {
   ROW(cSampleCand), NOTUNE,
   nullptr, nullptr, r4d_rad_sample_pick, nullptr, nullptr, nullptr,
   r4d_shape_sample_pick },
+
+{ "sample_reject_f32", "sample_reject", "sample",
+  "exact stochastic rejection sampling with residual resampling",
+  "parallel exp staging with ordered FP64 accumulation; falls back to target draw when draft_q <= 0",
+  "i32 cand_idx, f32 cand_val, params, i32 draft_tok, f32 draft_q, optional f32 draft_probs, optional i32 draft_idx, i32 token",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cSampleCand), NOTUNE,
+  nullptr, nullptr, r4d_rad_sample_reject, nullptr, nullptr, nullptr,
+  r4d_shape_sample_reject },
 
 { "sample_merge_topk_f32", "sample_merge_topk", "sample",
   "the vocab-parallel merge of the all-gathered per-rank candidate sets",

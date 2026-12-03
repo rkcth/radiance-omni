@@ -1148,7 +1148,7 @@ TEST(cast_v2_per_engine_isolation) {
     cfg_b.reroute_on_think_close = false;
     cfg_b.per_token_route        = true;
 
-    std::vector<int32_t> trace_a, trace_b;
+    std::vector<CastRouteEvent> trace_a, trace_b;
 
     /* Thinking-open request at body = 20:
      *   Engine A: ramp [10..30] => phase 3, scale_q8 = 64, per_token bit = 0.
@@ -1169,10 +1169,10 @@ TEST(cast_v2_per_engine_isolation) {
 
     DeriveInput da{};
     da.plan = &plan; da.cu_seqlens = cu; da.positions = pos; da.n_tok = 1; da.n_seq = 1;
-    da.cast_cfg = &cfg_a; da.cast_trace_slots = &trace_a;
+    da.cast_cfg = &cfg_a; da.cast_route_events = &trace_a;
 
     DeriveInput db = da;
-    db.cast_cfg = &cfg_b; db.cast_trace_slots = &trace_b;
+    db.cast_cfg = &cfg_b; db.cast_route_events = &trace_b;
 
     int32_t out_a[2] = {}, out_b[2] = {}, out_a2[2] = {};
     int64_t n_out = 0;
@@ -1224,7 +1224,7 @@ TEST(cast_v2_per_engine_isolation) {
     /* Null cast_cfg safely uses defaults without crashing. */
     DeriveInput ddef = da;
     ddef.cast_cfg = nullptr;
-    ddef.cast_trace_slots = nullptr;
+    ddef.cast_route_events = nullptr;
     CHECK_OK(row->fn(ddef, out_a, 2, &n_out));
     CHECK_EQ(out_a[0] & 0xF, 4);
     CHECK_EQ(out_a[0] & 0x10, 0);
@@ -1251,7 +1251,7 @@ TEST(cast_v2_per_engine_isolation) {
     pos[0] = (int32_t)(req_bpe.prompt.size() + req_bpe.output.size() - 1);
     DeriveInput dbpe = da;
     dbpe.cast_cfg = &cfg_bpe;
-    dbpe.cast_trace_slots = nullptr;
+    dbpe.cast_route_events = nullptr;
     CHECK_OK(row->fn(dbpe, out_a, 2, &n_out));
     CHECK_EQ(out_a[0] & 0xF, 2);
 

@@ -1020,6 +1020,19 @@ extern "C" int halo_shape_sample_mask(const RadParam* p, int n_p, int operand,
     HALO_PICK(l);
 }
 
+extern "C" int halo_shape_sample_logit_bias(const RadParam* p, int n_p, int operand,
+                                            RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t nv = pi(p, n_p, "n_vocab");
+    if (M <= 0 || nv <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_F32, M, nv),
+        opd_idx(M, 2, M < nv ? M : nv),
+        opd((uint32_t)RAD_F32, M),
+    };
+    HALO_PICK(l);
+}
+
 extern "C" int halo_shape_sample_topk(const RadParam* p, int n_p, int operand,
                                      RadOpdDesc* out) {
 
@@ -1096,6 +1109,24 @@ extern "C" int halo_shape_sample_pick(const RadParam* p, int n_p, int operand,
         opd_idx(M, nc, nc),                  /* see the narrowing stages on the range */
         opd((uint32_t)RAD_F32, M, nc),
         opd_sample_params(M),                /* the draw's seed and position live here */
+        opd((uint32_t)RAD_I32, M),
+    };
+    HALO_PICK(l);
+}
+
+extern "C" int halo_shape_sample_reject(const RadParam* p, int n_p, int operand,
+                                        RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t nc = pi(p, n_p, "n_cand");
+    if (M <= 0 || nc <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd_idx(M, nc, nc),
+        opd((uint32_t)RAD_F32, M, nc),
+        opd_sample_params(M),
+        opd_idx(M, 0, nc),
+        opd((uint32_t)RAD_F32, M),
+        opd((uint32_t)RAD_F32, M, nc),
+        opd_idx(M, nc, nc),
         opd((uint32_t)RAD_I32, M),
     };
     HALO_PICK(l);

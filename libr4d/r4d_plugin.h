@@ -1038,6 +1038,7 @@ int r4d_rad_sample_dry       (const RadArgs*, RadStream);
 int r4d_rad_sample_ngram_ban(const RadArgs*, RadStream);
 int r4d_rad_sample_temp      (const RadArgs*, RadStream);
 int r4d_rad_sample_mask      (const RadArgs*, RadStream);
+int r4d_rad_sample_logit_bias(const RadArgs*, RadStream);
 int r4d_rad_sample_topk      (const RadArgs*, RadStream);
 int r4d_rad_sample_argmax    (const RadArgs*, RadStream);
 int r4d_rad_sample_logprobs  (const RadArgs*, RadStream);
@@ -1046,6 +1047,7 @@ int r4d_rad_sample_minp      (const RadArgs*, RadStream);
 int r4d_rad_sample_typical   (const RadArgs*, RadStream);
 int r4d_rad_sample_xtc       (const RadArgs*, RadStream);
 int r4d_rad_sample_pick      (const RadArgs*, RadStream);
+int r4d_rad_sample_reject    (const RadArgs*, RadStream);
 int r4d_rad_sample_merge_topk(const RadArgs*, RadStream);
 
 /* -- operand descriptions (r4d_shapes.cpp, pure host) --
@@ -1109,11 +1111,13 @@ int r4d_shape_sample_penalties (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_sample_dry       (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_sample_temp      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_sample_mask      (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_sample_logit_bias(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_sample_topk      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_sample_argmax    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_sample_logprobs  (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_sample_narrow    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_sample_pick      (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_sample_reject    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_sample_chain     (const RadParam*, int, int operand, RadOpdDesc*);
 
 int r4d_shape_attn_paged        (const RadParam*, int, int operand, RadOpdDesc*);

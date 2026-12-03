@@ -1067,6 +1067,21 @@ private:
     int  issue_think_exit_rows(Rank& r);
     void think_exit_commit_step(const StepPlan& plan, const StepOut& so,
                                 const Scheduler::StepResult& res);
+    /* Async D2H stream and pinned staging for CAST seq_route/ood_dist readback (avoids mid-step
+     * rad_stream_sync on compute stream; synced right before sched_.commit). Borrows rank 0's
+     * mover transfer stream when present to avoid opening a 4th hardware queue on RDNA4, and is
+     * initialized only when CAST trace or route-coupled TTC reporting is active. */
+    RadStream d2h_stream_       = nullptr;
+    bool      d2h_stream_owned_ = false;
+    RadEvent  cast_d2h_ready_   = nullptr;
+    RadEvent  cast_d2h_done_  = nullptr;
+    int32_t*  cast_routes_h_  = nullptr;
+    float*    cast_ood_h_     = nullptr;
+    std::vector<CastRouteEvent> cast_route_pending_;
+    bool      cast_route_has_ood_ = false;
+    bool      cast_route_on_d2h_  = false;
+    void issue_cast_route_readback();
+    void finish_cast_route_readback();
     /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
      * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
     std::unique_ptr<CvecSlots>     cvec_slots_;

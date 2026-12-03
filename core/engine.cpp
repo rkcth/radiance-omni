@@ -288,6 +288,19 @@ int Engine::drain_streams() {
         if (RadStream stream = rank->mover.transfer_stream()) check(rad_stream_sync(stream), "expert transfer stream");
         check(rank->tierx.quiesce(), "KV transfer stream");
     }
+    if (d2h_stream_owned_ && d2h_stream_ && !ranks_.empty() && ranks_[0]) {
+        if (rad_dev_set(ranks_[0]->device) < 0) {
+            RAD_ERR("memory handoff: rank 0 d2h stream device switch failed");
+            if (status >= 0) status = RAD_E_DEVICE;
+        } else {
+            const int rc = rad_stream_sync(d2h_stream_);
+            if (rc < 0) {
+                RAD_ERR("memory handoff: rank 0 d2h stream did not drain: %s (%s)",
+                        rad_strerror(rc), rad_dev_last_error());
+                if (status >= 0) status = rc;
+            }
+        }
+    }
     if (map_fence_pending_.load(std::memory_order_acquire)) {
         const int rc = dev_settle_maps();
         if (rc >= 0) map_fence_pending_.store(false, std::memory_order_release);
@@ -1042,6 +1055,10 @@ Engine::~Engine() {
      * and frees the arena, but the mover's stream also copies into the arena (the prefill
      * stager's ring, lent slab slots) and would otherwise drain only later, with the mover. A fill
      * landing in a freed arena is a GPU memory fault. */
+    if (d2h_stream_owned_ && d2h_stream_) {
+        if (!ranks_.empty() && ranks_[0]) (void)rad_dev_set(ranks_[0]->device);
+        (void)rad_stream_sync(d2h_stream_);
+    }
     for (auto& r : ranks_) {
         if (RadStream s = r->mover.transfer_stream()) (void)rad_stream_sync(s);
         r->tierx.quiesce();
@@ -1821,75 +1838,12 @@ int Engine::step_loop() {
         }
 
         if (t_on) phase_mark(PH_SAVE);
-        /* Optional CAST routing readback: active when RADIANCE_CAST_TRACE=1 or when router-coupled
-         * TTC (`ttc_route_n`) needs the prefill primary route published to Request::sink (zero sync
-         * otherwise). */
-        if (cvec_.has_cast() && !cast_devs_.empty() && cast_devs_[0].seq_route) {
-            const auto route_events = sched_.take_cast_route_events();
-            if (!route_events.empty() && !ranks_.empty() && ranks_[0] &&
-                rad_dev_set(ranks_[0]->device) >= 0) {
-                static const bool cast_trace_on = []() {
-                    const char* e = std::getenv("RADIANCE_CAST_TRACE");
-                    return e && *e && std::strcmp(e, "0") != 0;
-                }();
-                int32_t routes_h[kCastMaxSeqSlots];
-                float   ood_h[kCastMaxSeqSlots] = {};
-                const bool has_ood = cast_trace_on && cvec_.has_cast_ood() &&
-                                     cast_devs_[0].ood_dist != nullptr;
-                const bool ok_r = rad_memcpy_async(routes_h, cast_devs_[0].seq_route,
-                                                   sizeof(routes_h), ranks_[0]->ctx.stream()) >= 0;
-                const bool ok_o = !has_ood ||
-                                  rad_memcpy_async(ood_h, cast_devs_[0].ood_dist,
-                                                   sizeof(ood_h), ranks_[0]->ctx.stream()) >= 0;
-                if (ok_r && ok_o && rad_stream_sync(ranks_[0]->ctx.stream()) >= 0) {
-                    for (const auto& ev : route_events) {
-                        const int32_t card = ev.first;
-                        void* const sink = ev.second;
-                        if (card < 0 || card >= kCastMaxSeqSlots) continue;
-                        const int32_t raw = routes_h[card];
-                        const int32_t rt1 = raw < 0 ? -1 : (raw & 0xF);
-                        if (sink) server::sink_cast_route(sink, rt1);
-                        if (!cast_trace_on) continue;
-                        const int32_t rt2 = raw < 0 ? -1 : ((raw >> 4) & 0xF);
-                        const int32_t cq  = raw < 0 ? 0  : ((raw >> 8) & 0x1FF);
-                        const int32_t w2q = raw < 0 ? 0  : ((raw >> 17) & 0x7F);
-                        const char* rn1 = (rt1 >= 0 && (size_t)rt1 < cvec_.cast_route_names.size())
-                                              ? cvec_.cast_route_names[(size_t)rt1].c_str()
-                                              : "none";
-                        if (has_ood) {
-                            const float d_ood = ood_h[card];
-                            const int abstained = (rt1 < 0 && d_ood > cvec_.cast_ood_max_dist) ? 1 : 0;
-                            if (w2q > 0) {
-                                const char* rn2 = (rt2 >= 0 && (size_t)rt2 < cvec_.cast_route_names.size())
-                                                      ? cvec_.cast_route_names[(size_t)rt2].c_str()
-                                                      : "none";
-                                const double w1 = cq > 0 ? (double)cq / 128.0 : 1.0;
-                                RAD_INFO("cast: card=%d -> route1=%d (%s, w1=%.3f) + route2=%d (%s, w2=%.3f, ood_dist=%.4f, abstained=%d)",
-                                         card, rt1, rn1, w1, rt2, rn2, (double)w2q / 64.0,
-                                         (double)d_ood, abstained);
-                            } else if (cq > 0) {
-                                RAD_INFO("cast: card=%d -> route=%d (%s, conf=%.3f, ood_dist=%.4f, abstained=%d)",
-                                         card, rt1, rn1, (double)cq / 128.0, (double)d_ood, abstained);
-                            } else {
-                                RAD_INFO("cast: card=%d -> route=%d (%s, ood_dist=%.4f, abstained=%d)",
-                                         card, rt1, rn1, (double)d_ood, abstained);
-                            }
-                        } else if (w2q > 0) {
-                            const char* rn2 = (rt2 >= 0 && (size_t)rt2 < cvec_.cast_route_names.size())
-                                                  ? cvec_.cast_route_names[(size_t)rt2].c_str()
-                                                  : "none";
-                            const double w1 = cq > 0 ? (double)cq / 128.0 : 1.0;
-                            RAD_INFO("cast: card=%d -> route1=%d (%s, w1=%.3f) + route2=%d (%s, w2=%.3f)",
-                                     card, rt1, rn1, w1, rt2, rn2, (double)w2q / 64.0);
-                        } else if (cq > 0) {
-                            RAD_INFO("cast: card=%d -> route=%d (%s, conf=%.3f)", card, rt1, rn1, (double)cq / 128.0);
-                        } else {
-                            RAD_INFO("cast: card=%d -> route=%d (%s)", card, rt1, rn1);
-                        }
-                    }
-                }
-            }
-        }
+        /* Optional CAST routing readback: enqueued asynchronously onto `d2h_stream_` (borrowed
+         * mover stream or owned transfer stream, zero mid-step compute-stream sync) and consumed
+         * right before `sched_.commit(res)`. Drafter passes issued below never run the trunk HC
+         * router, so `seq_route`/`ood_dist` stay untouched until `issue_ahead`'s `cast_d2h_done_`
+         * fence. */
+        issue_cast_route_readback();
         /* Optional conditional projection trace (RADIANCE_CAST_TRACE=1; zero sync when off). */
         if (cvec_.cond_n_slots > 0 && !cvec_views_.empty() && cvec_views_[0].dir) {
             const std::vector<int32_t> cp_trace = sched_.take_cond_proj_trace();
@@ -1938,6 +1892,17 @@ int Engine::step_loop() {
         if (st < 0) return fail_loop(st);
         st = mark_step_end(b, so);
         if (st < 0) return fail_loop(st);
+        /* If an async CAST route D2H copy is in flight on d2h_stream_, fence rank 0's compute
+         * stream on the GPU before issuing the next step ahead so seq_route/ood_dist cannot race. */
+        if (!cast_route_pending_.empty() && cast_route_on_d2h_ && cast_d2h_done_ &&
+            !ranks_.empty() && ranks_[0]) {
+            int f_st = rad_dev_set(ranks_[0]->device);
+            if (f_st >= 0) f_st = rad_event_wait(ranks_[0]->ctx.stream(), cast_d2h_done_);
+            if (f_st < 0) {
+                const int d_st = d2h_stream_ ? rad_stream_sync(d2h_stream_) : f_st;
+                if (d_st < 0) return fail_loop(d_st);
+            }
+        }
         /* Then the next step's forward pass, before this step is read back. Its rows continue from
          * the card's acceptance and verify the new drafts; its sampler waits for this step's
          * commit. The card runs straight on while the host waits, commits and stages. */
@@ -1988,6 +1953,9 @@ int Engine::step_loop() {
             }
         }
 
+        /* Complete deferred CAST route readback BEFORE sched_.commit(res) publishes tokens/done
+         * to Request::sink (server TTC waits on cast_route() != -2 || n_produced() > 0). */
+        finish_cast_route_readback();
         Scheduler::StepResult res{};
         res.n_seq      = (int)plan.e.size();
         res.n_accepted = so.accepted.data();
@@ -2409,8 +2377,144 @@ void Engine::think_exit_commit_step(const StepPlan& plan, const StepOut& so,
     }
 }
 
+static void publish_cast_route_events(const ControlVector& cvec,
+                                      Scheduler& sched,
+                                      const std::vector<CastRouteEvent>& route_events,
+                                      const int32_t* routes_h, const float* ood_h,
+                                      bool has_ood, bool cast_trace_on) {
+    for (const CastRouteEvent& ev : route_events) {
+        const int32_t card = ev.card;
+        if (card < 0 || card >= kCastMaxSeqSlots) continue;
+        const int32_t raw = routes_h[card];
+        const int32_t rt1 = raw < 0 ? -1 : (raw & 0xF);
+        if (ev.notify_sink) sched.publish_cast_route(ev.req_id, rt1);
+        if (!cast_trace_on) continue;
+        const int32_t rt2 = raw < 0 ? -1 : ((raw >> 4) & 0xF);
+        const int32_t cq  = raw < 0 ? 0  : ((raw >> 8) & 0x1FF);
+        const int32_t w2q = raw < 0 ? 0  : ((raw >> 17) & 0x7F);
+        const char* rn1 = (rt1 >= 0 && (size_t)rt1 < cvec.cast_route_names.size())
+                              ? cvec.cast_route_names[(size_t)rt1].c_str()
+                              : "none";
+        if (has_ood && ood_h) {
+            const float d_ood = ood_h[card];
+            const int abstained = (rt1 < 0 && d_ood > cvec.cast_ood_max_dist) ? 1 : 0;
+            if (w2q > 0) {
+                const char* rn2 = (rt2 >= 0 && (size_t)rt2 < cvec.cast_route_names.size())
+                                      ? cvec.cast_route_names[(size_t)rt2].c_str()
+                                      : "none";
+                const double w1 = cq > 0 ? (double)cq / 128.0 : 1.0;
+                RAD_INFO("cast: card=%d -> route1=%d (%s, w1=%.3f) + route2=%d (%s, w2=%.3f, ood_dist=%.4f, abstained=%d)",
+                         card, rt1, rn1, w1, rt2, rn2, (double)w2q / 64.0,
+                         (double)d_ood, abstained);
+            } else if (cq > 0) {
+                RAD_INFO("cast: card=%d -> route=%d (%s, conf=%.3f, ood_dist=%.4f, abstained=%d)",
+                         card, rt1, rn1, (double)cq / 128.0, (double)d_ood, abstained);
+            } else {
+                RAD_INFO("cast: card=%d -> route=%d (%s, ood_dist=%.4f, abstained=%d)",
+                         card, rt1, rn1, (double)d_ood, abstained);
+            }
+        } else if (w2q > 0) {
+            const char* rn2 = (rt2 >= 0 && (size_t)rt2 < cvec.cast_route_names.size())
+                                  ? cvec.cast_route_names[(size_t)rt2].c_str()
+                                  : "none";
+            const double w1 = cq > 0 ? (double)cq / 128.0 : 1.0;
+            RAD_INFO("cast: card=%d -> route1=%d (%s, w1=%.3f) + route2=%d (%s, w2=%.3f)",
+                     card, rt1, rn1, w1, rt2, rn2, (double)w2q / 64.0);
+        } else if (cq > 0) {
+            RAD_INFO("cast: card=%d -> route=%d (%s, conf=%.3f)", card, rt1, rn1, (double)cq / 128.0);
+        } else {
+            RAD_INFO("cast: card=%d -> route=%d (%s)", card, rt1, rn1);
+        }
+    }
+}
+
+/* Enqueue CAST seq_route/ood_dist readback asynchronously onto `d2h_stream_` via an event chain
+ * so the compute stream is never drained mid-step. Falls back gracefully if `d2h_stream_` was not
+ * created. */
+void Engine::issue_cast_route_readback() {
+    cast_route_pending_.clear();
+    cast_route_has_ood_ = false;
+    cast_route_on_d2h_  = false;
+    if (!cvec_.has_cast() || cast_devs_.empty() || !cast_devs_[0].seq_route) return;
+    auto route_events = sched_.take_cast_route_events();
+    if (route_events.empty() || ranks_.empty() || !ranks_[0]) return;
+    if (rad_dev_set(ranks_[0]->device) < 0) return;
+
+    static const bool cast_trace_on = []() {
+        const char* e = std::getenv("RADIANCE_CAST_TRACE");
+        return e && *e && std::strcmp(e, "0") != 0;
+    }();
+    const bool has_ood = cast_trace_on && cvec_.has_cast_ood() &&
+                         cast_devs_[0].ood_dist != nullptr;
+
+    if (d2h_stream_ && cast_d2h_ready_ && cast_d2h_done_ && cast_routes_h_ && cast_ood_h_) {
+        const RadStream cst = ranks_[0]->ctx.stream();
+        const int64_t rbytes = kCastMaxSeqSlots * (int64_t)sizeof(int32_t);
+        const int64_t obytes = kCastMaxSeqSlots * (int64_t)sizeof(float);
+        bool d2h_queued = false;
+        bool ok = (rad_event_record(cast_d2h_ready_, cst) >= 0 &&
+                   rad_event_wait(d2h_stream_, cast_d2h_ready_) >= 0);
+        if (ok) {
+            d2h_queued = true;
+            ok = (rad_memcpy_async(cast_routes_h_, cast_devs_[0].seq_route, rbytes, d2h_stream_) >= 0 &&
+                  (!has_ood ||
+                   rad_memcpy_async(cast_ood_h_, cast_devs_[0].ood_dist, obytes, d2h_stream_) >= 0) &&
+                  rad_event_record(cast_d2h_done_, d2h_stream_) >= 0);
+        }
+        if (ok) {
+            cast_route_pending_ = std::move(route_events);
+            cast_route_has_ood_ = has_ood;
+            cast_route_on_d2h_  = true;
+            return;
+        }
+        /* Partial async enqueue failed: drain d2h_stream_ so no untracked DMA remains in flight. */
+        if (d2h_queued) (void)rad_stream_sync(d2h_stream_);
+    }
+
+    /* Fallback when dedicated d2h_stream_ is unavailable: synchronous readback on compute stream. */
+    int32_t routes_h[kCastMaxSeqSlots];
+    float   ood_h[kCastMaxSeqSlots] = {};
+    const RadStream cst = ranks_[0]->ctx.stream();
+    const bool ok_r = rad_memcpy_async(routes_h, cast_devs_[0].seq_route,
+                                       sizeof(routes_h), cst) >= 0;
+    const bool ok_o = !has_ood ||
+                      rad_memcpy_async(ood_h, cast_devs_[0].ood_dist,
+                                       sizeof(ood_h), cst) >= 0;
+    const bool synced = (!ok_r && !(has_ood && ok_o)) ? false : (rad_stream_sync(cst) >= 0);
+    if (ok_r && ok_o && synced)
+        publish_cast_route_events(cvec_, sched_, route_events, routes_h, ood_h, has_ood, cast_trace_on);
+}
+
+void Engine::finish_cast_route_readback() {
+    if (cast_route_pending_.empty()) return;
+    auto route_events = std::move(cast_route_pending_);
+    cast_route_pending_.clear();
+    const bool has_ood = cast_route_has_ood_;
+    cast_route_has_ood_ = false;
+    const bool on_d2h = cast_route_on_d2h_;
+    cast_route_on_d2h_ = false;
+    if (!on_d2h || !cast_d2h_done_ || !cast_routes_h_) return;
+    if (ranks_.empty() || !ranks_[0] || rad_dev_set(ranks_[0]->device) < 0) return;
+    const int ev_st = rad_event_sync(cast_d2h_done_);
+    if (ev_st < 0) {
+        RAD_WARN("cast: async route readback sync failed (%s); dropping %zu route event(s)",
+                 rad_strerror(ev_st), route_events.size());
+        return;
+    }
+
+    static const bool cast_trace_on = []() {
+        const char* e = std::getenv("RADIANCE_CAST_TRACE");
+        return e && *e && std::strcmp(e, "0") != 0;
+    }();
+    publish_cast_route_events(cvec_, sched_, route_events, cast_routes_h_, cast_ood_h_,
+                              has_ood, cast_trace_on);
+}
+
 /* Apply staged `</think>` logit nudges on the owning vocabulary shard right before Sampler::run.
- * Uses per-rank pinned host staging (`r.think_exit_h`) so async D2H/H2D DMA never references a
+ * Fast path: uploads staged (row, local_tok, boost) entries async H2D and issues `sample_logit_bias`
+ * directly on device with ZERO `rad_stream_sync`.
+ * Fallback path (when `sample_logit_bias` did not resolve or entries exceed staging cap): uses
+ * per-rank pinned host staging (`r.think_exit_h`) so async D2H/H2D DMA never references a
  * stack vector (no UAF on host/async streams, no pageable stream drain on AQL).
  * Finite-only (`std::isfinite`) guard ensures `-inf` / `NaN` logits are never altered, and
  * `sample_mask` inside Sampler::run still overrides forbidden grammar tokens to `-inf`. */
@@ -2419,19 +2523,43 @@ int Engine::issue_think_exit_rows(Rank& r) {
     const SamplerConfig& scfg = r.sampler.config();
     const int64_t width = scfg.n_vocab_local;
     const int64_t voff  = scfg.vocab_off;
+    const int64_t n_rows = r.sampler.staged_rows();
+    if (n_rows <= 0) return RAD_OK;
     char* const logits  = static_cast<char*>(r.ctx.buf_ptr(r.program.logits_buf));
     if (!logits || width <= 0) return RAD_E_STATE;
 
     std::vector<size_t> active;
     active.reserve(think_exit_rows_.size());
     for (size_t i = 0; i < think_exit_rows_.size(); ++i) {
-        const int64_t tok = think_exit_rows_[i].tok;
-        if (tok >= voff && tok < voff + width && think_exit_rows_[i].boost > 0.0f)
+        const ThinkExitRow& tr = think_exit_rows_[i];
+        if (tr.row >= 0 && tr.row < n_rows && tr.tok >= voff && tr.tok < voff + width &&
+            tr.boost > 0.0f && std::isfinite(tr.boost))
             active.push_back(i);
     }
     if (active.empty()) return RAD_OK;
 
+    static const bool trace = []() {
+        const char* e = std::getenv("RADIANCE_CAST_TRACE");
+        return e && *e && std::strcmp(e, "0") != 0;
+    }();
+
     const int64_t need = (int64_t) active.size();
+    if (r.sampler.has_logit_bias() && need <= r.sampler.bias_cap()) {
+        std::vector<int32_t> pairs((size_t) need * 2);
+        std::vector<float>   vals((size_t) need);
+        for (size_t j = 0; j < active.size(); ++j) {
+            const ThinkExitRow& tr = think_exit_rows_[active[j]];
+            pairs[2 * j]     = tr.row;
+            pairs[2 * j + 1] = (int32_t)(tr.tok - voff);
+            vals[j]          = tr.boost;
+            if (trace)
+                RAD_INFO("cast trace: think_exit row=%d tok=%d boost=%.3f (gpu)",
+                         tr.row, tr.tok, (double) tr.boost);
+        }
+        return r.sampler.apply_logit_bias(&r.ctx, r.program.logits_buf, n_rows,
+                                          pairs.data(), vals.data(), need);
+    }
+
     if (need > r.think_exit_cap) {
         const int64_t ncap = std::max<int64_t>(need, std::max<int64_t>(64, r.think_exit_cap * 2));
         float* buf = static_cast<float*>(
@@ -2454,10 +2582,6 @@ int Engine::issue_think_exit_rows(Rank& r) {
     }
     RAD_TRY(rad_stream_sync(st));
 
-    static const bool trace = []() {
-        const char* e = std::getenv("RADIANCE_CAST_TRACE");
-        return e && *e && std::strcmp(e, "0") != 0;
-    }();
     for (size_t j = 0; j < active.size(); ++j) {
         const ThinkExitRow& tr = think_exit_rows_[active[j]];
         float v = r.think_exit_h[j];

@@ -380,7 +380,9 @@ int ref_sample_typical     (const RadArgs*, RadStream);
 int ref_sample_xtc         (const RadArgs*, RadStream);
 int ref_sample_merge_topk  (const RadArgs*, RadStream);
 int ref_sample_mask        (const RadArgs*, RadStream);
+int ref_sample_logit_bias  (const RadArgs*, RadStream);
 int ref_sample_pick        (const RadArgs*, RadStream);
+int ref_sample_reject      (const RadArgs*, RadStream);
 int ref_sample_argmax      (const RadArgs*, RadStream);
 int ref_sample_logprobs    (const RadArgs*, RadStream);
 
@@ -680,7 +682,9 @@ REF_SHAPE_FN(ref_sample_typical);
 REF_SHAPE_FN(ref_sample_xtc);
 REF_SHAPE_FN(ref_sample_merge_topk);
 REF_SHAPE_FN(ref_sample_mask);
+REF_SHAPE_FN(ref_sample_logit_bias);
 REF_SHAPE_FN(ref_sample_pick);
+REF_SHAPE_FN(ref_sample_reject);
 REF_SHAPE_FN(ref_sample_argmax);
 REF_SHAPE_FN(ref_sample_logprobs);
 

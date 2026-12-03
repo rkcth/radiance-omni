@@ -454,6 +454,179 @@ __global__ void bw_sample_pick_kernel(const int32_t* ci, bw::TensorView civ,
     tok[bw::offlin(tkv, m)] = (chosen >= 0) ? chosen : last;
 }
 
+__global__ void bw_sample_reject_kernel(const int32_t* ci, bw::TensorView civ,
+                                        const float* cv, bw::TensorView cvv,
+                                        const RadSampleParams* params,
+                                        const int32_t* draft_tok, bw::TensorView dtv,
+                                        const float* draft_q, bw::TensorView dqv,
+                                        const float* draft_probs, bw::TensorView dpv,
+                                        const int32_t* draft_idx, bw::TensorView div,
+                                        int32_t* tok, bw::TensorView tkv,
+                                        int64_t M, int64_t n_cand, int64_t n_draft_cand) {
+    const int64_t m = static_cast<int64_t>(blockIdx.x);
+    if (m >= M) return;
+    const RadSampleParams pr = params[m];
+    if (pr.flags & RAD_SP_GREEDY) return;
+
+    const int64_t ib = bw::rowoff(civ, m, n_cand), is = bw::laststride(civ);
+    const int64_t vb = bw::rowoff(cvv, m, n_cand), vs = bw::laststride(cvv);
+    const int64_t d_w = draft_idx ? n_draft_cand : n_cand;
+    const int64_t pb = draft_probs ? bw::rowoff(dpv, m, d_w) : 0;
+    const int64_t ps = draft_probs ? bw::laststride(dpv) : 1;
+    const int64_t db = draft_idx ? bw::rowoff(div, m, n_draft_cand) : 0;
+    const int64_t ds = draft_idx ? bw::laststride(div) : 1;
+
+    __shared__ double sh_w[1024];
+    __shared__ int32_t sh_di[1024];
+    __shared__ float sh_dp[1024];
+    const int lane = threadIdx.x;
+
+    float local_mx = -INFINITY;
+    for (int64_t i = lane; i < n_cand; i += blockDim.x) {
+        if (ci[ib + i * is] >= 0) {
+            const float v = cv[vb + i * vs];
+            if (isfinite(v)) local_mx = fmaxf(local_mx, v);
+        }
+    }
+    const float mx = bw::block_max_f32<128>(local_mx);
+    if (!isfinite(mx)) {
+        if (lane == 0) tok[bw::offlin(tkv, m)] = -1;
+        return;
+    }
+
+    const bool staged_w = n_cand <= 1024;
+    const bool staged_d = (draft_idx != nullptr && draft_probs != nullptr && n_draft_cand <= 1024);
+    if (staged_w) {
+        for (int64_t i = lane; i < n_cand; i += blockDim.x) {
+            const float v = cv[vb + i * vs];
+            sh_w[i] = (ci[ib + i * is] >= 0 && isfinite(v))
+                          ? exp(static_cast<double>(v) - static_cast<double>(mx))
+                          : 0.0;
+        }
+    }
+    if (staged_d) {
+        for (int64_t k = lane; k < n_draft_cand; k += blockDim.x) {
+            sh_di[k] = draft_idx[db + k * ds];
+            sh_dp[k] = draft_probs[pb + k * ps];
+        }
+    }
+    if (staged_w || staged_d) __syncthreads();
+    if (lane != 0) return;
+
+    auto weight_of = [&](int64_t i) -> double {
+        if (staged_w) return sh_w[i];
+        const float v = cv[vb + i * vs];
+        return (ci[ib + i * is] >= 0 && isfinite(v))
+                   ? exp(static_cast<double>(v) - static_cast<double>(mx))
+                   : 0.0;
+    };
+
+    double sum = 0.0;
+    int32_t last_valid = -1;
+    for (int64_t i = 0; i < n_cand; ++i) {
+        const int32_t id = ci[ib + i * is];
+        if (id < 0) continue;
+        const float v = cv[vb + i * vs];
+        if (!isfinite(v)) continue;
+        last_valid = id;
+        sum += weight_of(i);
+    }
+    if (!(sum > 0.0) || !isfinite(sum)) {
+        tok[bw::offlin(tkv, m)] = last_valid;
+        return;
+    }
+
+    auto draw_from_p = [&](double u) -> int32_t {
+        double c = u * sum;
+        int32_t last = last_valid;
+        for (int64_t i = 0; i < n_cand; ++i) {
+            const int32_t id = ci[ib + i * is];
+            if (id < 0) continue;
+            const double w = weight_of(i);
+            if (w > 0.0) {
+                last = id;
+                c -= w;
+                if (c < 0.0) return id;
+            }
+        }
+        return last;
+    };
+
+    const int32_t x = draft_tok[bw::offlin(dtv, m)];
+    const float qx_f = draft_q[bw::offlin(dqv, m)];
+    const bool has_draft  = (x >= 0) && isfinite(qx_f) && (qx_f > 0.0f);
+    const bool has_full_q = (draft_probs != nullptr);
+    const bool det_q      = (!has_full_q && qx_f >= 1.0f);
+    if (!has_draft || !(has_full_q || det_q)) {
+        const double u_pick = static_cast<double>(bw_uniform01(pr.seed ^ RAD_SAMPLE_KEY_PICK, pr.pos));
+        tok[bw::offlin(tkv, m)] = draw_from_p(u_pick);
+        return;
+    }
+
+    double p_x = 0.0;
+    for (int64_t i = 0; i < n_cand; ++i) {
+        if (ci[ib + i * is] == x) p_x += weight_of(i) / sum;
+    }
+    const double qx = (static_cast<double>(qx_f) > 1.0)
+                          ? 1.0
+                          : static_cast<double>(qx_f);
+    const double u_acc = static_cast<double>(bw_uniform01(pr.seed ^ RAD_SAMPLE_KEY_ACCEPT, pr.pos));
+    if (p_x >= qx || u_acc * qx < p_x) {
+        tok[bw::offlin(tkv, m)] = x;
+        return;
+    }
+
+    auto lookup_q = [&](int64_t i, int32_t id) -> double {
+        if (!draft_probs) return 0.0;
+        if (draft_idx) {
+            double q = 0.0;
+            for (int64_t k = 0; k < n_draft_cand; ++k) {
+                const int32_t did = staged_d ? sh_di[k] : draft_idx[db + k * ds];
+                if (did == id) {
+                    const float qf = staged_d ? sh_dp[k] : draft_probs[pb + k * ps];
+                    if (isfinite(qf) && qf > 0.0f) q += static_cast<double>(qf);
+                }
+            }
+            return q;
+        }
+        const float qf = draft_probs[pb + i * ps];
+        return (isfinite(qf) && qf > 0.0f) ? static_cast<double>(qf) : 0.0;
+    };
+
+    const double u_res = static_cast<double>(bw_uniform01(pr.seed ^ RAD_SAMPLE_KEY_RESID, pr.pos));
+    double resid = 0.0;
+    for (int64_t i = 0; i < n_cand; ++i) {
+        const int32_t id = ci[ib + i * is];
+        if (id < 0 || id == x) continue;
+        const double w = weight_of(i);
+        if (!(w > 0.0)) continue;
+        const double pj = w / sum;
+        const double rj = pj - lookup_q(i, id);
+        if (rj > 0.0) resid += rj;
+    }
+    if (resid > 0.0 && isfinite(resid)) {
+        double c = u_res * resid;
+        int32_t last_r = -1;
+        int32_t chosen = -1;
+        for (int64_t i = 0; i < n_cand; ++i) {
+            const int32_t id = ci[ib + i * is];
+            if (id < 0 || id == x) continue;
+            const double w = weight_of(i);
+            if (!(w > 0.0)) continue;
+            const double pj = w / sum;
+            const double rj = pj - lookup_q(i, id);
+            if (rj > 0.0) {
+                last_r = id;
+                c -= rj;
+                if (c < 0.0) { chosen = id; break; }
+            }
+        }
+        tok[bw::offlin(tkv, m)] = (chosen >= 0) ? chosen : last_r;
+    } else {
+        tok[bw::offlin(tkv, m)] = draw_from_p(u_res);
+    }
+}
+
 /* ================================================================== remaining sampler stages */
 
 __device__ __forceinline__ bool bw_hist_window(const RadSampleParams& sp, int32_t last_n,
@@ -672,6 +845,42 @@ __global__ void bw_sample_mask_kernel(float* logits, bw::TensorView lgv,
     if (!((word >> static_cast<uint32_t>(i & 31)) & 1u)) {
         logits[bw::rowoff(lgv, m, n_vocab) + i * bw::laststride(lgv)] = -INFINITY;
     }
+}
+
+__global__ void bw_sample_logit_bias_kernel(float* logits, bw::TensorView lgv,
+                                            const void* entries, bw::TensorView env,
+                                            const float* values, bw::TensorView vlv,
+                                            int64_t M, int64_t n_vocab, int64_t K) {
+    const int64_t j = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (j >= K) return;
+    const int64_t es = bw::laststride(env);
+    const int64_t eb = bw::rowoff(env, j, 2);
+    const int64_t row = bw::ld_int(env.dtype, entries, eb);
+    const int64_t col = bw::ld_int(env.dtype, entries, eb + es);
+    if (row < 0 || row >= M || col < 0 || col >= n_vocab) return;
+    for (int64_t prev = 0; prev < j; ++prev) {
+        const int64_t pb = bw::rowoff(env, prev, 2);
+        if (bw::ld_int(env.dtype, entries, pb) == row &&
+            bw::ld_int(env.dtype, entries, pb + es) == col)
+            return;
+    }
+    const int64_t off = bw::rowoff(lgv, row, n_vocab) + col * bw::laststride(lgv);
+    float v = logits[off];
+    if (!isfinite(v)) return;
+    bool changed = false;
+    for (int64_t next = j; next < K; ++next) {
+        const int64_t nb = bw::rowoff(env, next, 2);
+        if (bw::ld_int(env.dtype, entries, nb) == row &&
+            bw::ld_int(env.dtype, entries, nb + es) == col) {
+            const float b = values[bw::offlin(vlv, next)];
+            if (isfinite(b) && b != 0.0f) {
+                v += b;
+                changed = true;
+                if (!isfinite(v)) break;
+            }
+        }
+    }
+    if (changed) logits[off] = v;
 }
 
 /* Narrowing stages: 0=topp, 1=minp, 2=typical, 3=xtc (1 warp/CTA per row; O(n) SMEM typical_p!). */
@@ -1008,6 +1217,52 @@ extern "C" int bw_rad_sample_pick(const RadArgs* a, RadStream s) {
     return bw::check_cuda(cudaGetLastError());
 }
 
+extern "C" int bw_rad_sample_reject(const RadArgs* a, RadStream s) {
+    const RadTensor* ci  = rad_arg_in(a, 0);
+    const RadTensor* cv  = rad_arg_in(a, 1);
+    const RadTensor* pr  = rad_arg_in(a, 2);
+    const RadTensor* dt  = rad_arg_in(a, 3);
+    const RadTensor* dq  = rad_arg_in(a, 4);
+    const RadTensor* dp  = rad_arg_in(a, 5);  /* optional */
+    const RadTensor* di  = rad_arg_in(a, 6);  /* optional */
+    const RadTensor* tok = rad_arg_in(a, 7);
+    if (!ci || !cv || !pr || !dt || !dq || !tok) return RAD_E_INVAL;
+    if (di && !dp) return RAD_E_INVAL;
+    if (ci->dtype != RAD_I32 || cv->dtype != RAD_F32 || !valid_param_dt(pr->dtype) ||
+        dt->dtype != RAD_I32 || dq->dtype != RAD_F32 || tok->dtype != RAD_I32 ||
+        (dp && dp->dtype != RAD_F32) || (di && di->dtype != RAD_I32))
+        return RAD_E_DTYPE;
+    const int64_t nc = rad_args_geti_or(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
+    const int64_t M  = bw::tensor_rows_for(ci, nc);
+    if (nc <= 0 || M <= 0 || rad_tensor_numel(cv) < M * nc || rad_tensor_numel(dt) < M ||
+        rad_tensor_numel(dq) < M || rad_tensor_numel(tok) < M)
+        return RAD_E_SHAPE;
+    int64_t n_draft_cand = 0;
+    if (di) {
+        n_draft_cand = di->rank >= 2 ? di->shape[di->rank - 1] : 0;
+        if (n_draft_cand <= 0 || rad_tensor_numel(di) < M * n_draft_cand ||
+            rad_tensor_numel(dp) < M * n_draft_cand)
+            return RAD_E_SHAPE;
+        if (dp->rank >= 2 && dp->shape[dp->rank - 1] != n_draft_cand) return RAD_E_SHAPE;
+    } else if (dp) {
+        n_draft_cand = nc;
+        if (rad_tensor_numel(dp) < M * nc) return RAD_E_SHAPE;
+        if (dp->rank >= 2 && dp->shape[dp->rank - 1] != nc) return RAD_E_SHAPE;
+    }
+    if (!valid_params_tensor(pr, M)) return RAD_E_STRIDE;
+    bw::drain_stale_error("bw_sample_reject");
+    bw_sample_reject_kernel<<<static_cast<unsigned>(M), 128, 0, bw::to_cuda_stream(s)>>>(
+        static_cast<const int32_t*>(ci->data), bw::make_view(ci),
+        static_cast<const float*>(cv->data), bw::make_view(cv),
+        static_cast<const RadSampleParams*>(pr->data),
+        static_cast<const int32_t*>(dt->data), bw::make_view(dt),
+        static_cast<const float*>(dq->data), bw::make_view(dq),
+        dp ? static_cast<const float*>(dp->data) : nullptr, bw::make_view(dp),
+        di ? static_cast<const int32_t*>(di->data) : nullptr, bw::make_view(di),
+        static_cast<int32_t*>(tok->data), bw::make_view(tok), M, nc, n_draft_cand);
+    return bw::check_cuda(cudaGetLastError());
+}
+
 extern "C" int bw_rad_sample_penalties(const RadArgs* a, RadStream s) {
     const RadTensor* lg   = rad_arg_in(a, 0);
     const RadTensor* pr   = rad_arg_in(a, 1);
@@ -1096,6 +1351,30 @@ extern "C" int bw_rad_sample_mask(const RadArgs* a, RadStream s) {
         static_cast<float*>(lg->data), bw::make_view(lg),
         static_cast<const RadSampleParams*>(pr->data),
         bm->data, bw::make_view(bm), M, nv, words, mask_rows);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_sample_logit_bias(const RadArgs* a, RadStream s) {
+    const RadTensor* lg = rad_arg_in(a, 0);
+    const RadTensor* en = rad_arg_in(a, 1);
+    const RadTensor* vl = rad_arg_in(a, 2);
+    if (!lg || !en || !vl) return RAD_E_INVAL;
+    if (lg->dtype != RAD_F32 || en->dtype != RAD_I32 || vl->dtype != RAD_F32)
+        return RAD_E_DTYPE;
+    const int64_t nv = rad_args_geti_or(a, "n_vocab", rad_tensor_lastdim(lg));
+    const int64_t M  = bw::tensor_rows_for(lg, nv);
+    if (en->rank != 2 || en->shape[1] != 2) return RAD_E_SHAPE;
+    const int64_t K  = en->shape[0];
+    if (nv <= 0 || M <= 0 || K < 0 || rad_tensor_numel(vl) < K)
+        return RAD_E_SHAPE;
+    if (K == 0) return RAD_OK;
+    bw::drain_stale_error("bw_sample_logit_bias");
+    const unsigned grid = static_cast<unsigned>((K + 255) / 256);
+    bw_sample_logit_bias_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+        static_cast<float*>(lg->data), bw::make_view(lg),
+        en->data, bw::make_view(en),
+        static_cast<const float*>(vl->data), bw::make_view(vl),
+        M, nv, K);
     return bw::check_cuda(cudaGetLastError());
 }
 

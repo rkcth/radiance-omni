@@ -2491,7 +2491,8 @@ TEST(op_vocabulary) {
         "all_reduce", "all_gather",
         "embed_lookup", "logits_gemm",
         "sample_penalties", "sample_dry", "sample_ngram_ban", "sample_temp", "sample_topk",
-        "sample_topp", "sample_minp", "sample_typical", "sample_xtc", "sample_mask", "sample_pick",
+        "sample_topp", "sample_minp", "sample_typical", "sample_xtc", "sample_mask",
+        "sample_logit_bias", "sample_pick", "sample_reject",
         "sample_argmax", "sample_merge_topk", "sample_logprobs",
         /* The image generator's (arch/qwenimage21): a DiT's modulation and gates, the per-lane
          * sampler state, the VAE's convolutions and shortcuts, attention over a cached prefix. */
@@ -13869,7 +13870,9 @@ std::vector<Geo> geometries() {
         G("sample_typical", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_xtc", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_mask", "M", 2, a.i("M", R).i("n_vocab", 64)),
+        G("sample_logit_bias", "M", 2, a.i("M", R).i("n_vocab", 64)),
         G("sample_pick", "M", 2, a.i("M", R).i("n_cand", 16)),
+        G("sample_reject", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_merge_topk", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_argmax", "M", 2, a.i("M", R).i("n_vocab", 64)),
         G("sample_logprobs", "M", 2, a.i("M", R).i("n_vocab", 64).i("k", 4)),

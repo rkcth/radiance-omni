@@ -295,6 +295,10 @@ int r3d_sample_topk(long lg, long params, long ci, long cv, long pairs, int M, i
                     long long pairs_ld, int vocab_off, long stream);
 int r3d_sample_pick(long ci, long cv, long params, long tok, int M, int n_cand,
                     long long ci_ld, long long cv_ld, long stream);
+int r3d_sample_reject(long ci, long cv, long params, long draft_tok, long draft_q,
+                      long draft_probs, long draft_idx, long tok, int M, int n_cand,
+                      int n_draft_cand, long long ci_ld, long long cv_ld, long long dp_ld,
+                      long long di_ld, long stream);
 
 /* The four narrowing stages share one shape and edit `cand_idx` / `cand_val` in place: top-p is a
  * prefix rule in candidate order, min-p a floor under the best candidate's probability, typical a
@@ -321,6 +325,8 @@ int r3d_sample_ngram_ban(long lg, long params, long hist, long ngram, long white
                          long stream);
 int r3d_sample_mask(long lg, long params, long bitmask, int M, int n_vocab, long long lg_ld,
                     int mask_rows, long stream);
+int r3d_sample_logit_bias(long lg, long entries, long values, int M, int n_vocab, long long lg_ld,
+                          int K, long long en_ld, long stream);
 /* The gated MLP GEMM: b is E4M3 codes of N = 2n rows (gate rows [0,n), up rows [n,N)), b_scale one
  * bf16 scale per (group, group) block, as the container writes it. The row is narrowed to bf16 as
  * the unfused pair leaves it, gated (act: R3D_ACT_SILU | R3D_ACT_SIGMOID), narrowed again and coded

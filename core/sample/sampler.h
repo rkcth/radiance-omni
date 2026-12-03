@@ -53,6 +53,7 @@
  *                                                                          -> logits (inout)
  *   sample_temp        M(range) n_vocab   logits, params                  -> logits (inout)
  *   sample_mask        M(range) n_vocab   logits, params, bitmask         -> logits (inout)
+ *   sample_logit_bias  M(range) n_vocab   logits, entries, values         -> logits (inout)
  *   sample_topk        M(range) n_vocab vocab_off?   logits, params       -> cand_idx, cand_val,
  *                                                                             pairs?
  *   sample_argmax      M(range) n_vocab   logits, params                  -> token
@@ -61,6 +62,8 @@
  *   sample_typical     M(range) n_cand    cand_idx, cand_val, params      -> cand_idx, cand_val
  *   sample_xtc         M(range) n_cand    cand_idx, cand_val, params      -> cand_idx, cand_val
  *   sample_pick        M(range) n_cand    cand_idx, cand_val, params      -> token
+ *   sample_reject      M(range) n_cand    cand_idx, cand_val, params, draft_tok, draft_q,
+ *                                         draft_probs?, draft_idx?        -> token
  *   sample_merge_topk  M(range) n_cand    gathered, params                -> cand_idx, cand_val
  *   sample_logprobs    M(range) n_vocab k vocab_off?   logits, params     -> stats
  *
@@ -149,6 +152,35 @@ public:
         think_exit_forced_ = rows;
     }
 
+    /* Optional exact stochastic rejection sampling proposals for the upcoming build_step (cleared
+     * automatically at the end of build_step; empty => zero overhead, uses sample_pick).
+     * For zero-sync GPU execution where target cand_idx ordering is unknown on host, supply a
+     * token-ID-indexed draft shortlist via (draft_idx, draft_probs, draft_k) covering the draft
+     * distribution's support (omitted tokens are treated as q(y) = 0, and draft_q must equal
+     * q(draft_tok)). When draft_idx is null and draft_probs is non-null, draft_probs must hold
+     * [max_candidates] floats aligned with cand_idx. When draft_probs is null, rejection is enabled
+     * only for deterministic point-mass proposals (draft_q >= 1.0); stochastic rows without
+     * draft_probs fall back to exact target sampling. Under tensor parallelism, every rank must
+     * receive identical RejectRow entries. */
+    struct RejectRow {
+        int32_t        row         = -1;
+        int32_t        draft_tok   = -1;
+        float          draft_q     = 0.0f;
+        const float*   draft_probs = nullptr;
+        const int32_t* draft_idx   = nullptr;
+        int32_t        draft_k     = 0;
+    };
+    void set_reject_rows(const std::vector<RejectRow>& rows) {
+        reject_rows_ = rows;
+    }
+    bool has_reject() const {
+        return reject_ && op_reject_ != RAD_NULL_HANDLE && buf_rej_tok_ != RAD_NULL_HANDLE &&
+               buf_rej_q_ != RAD_NULL_HANDLE && buf_rej_idx_ != RAD_NULL_HANDLE &&
+               buf_rej_probs_ != RAD_NULL_HANDLE && rej_tok_stage_ != nullptr &&
+               rej_q_stage_ != nullptr && rej_idx_stage_ != nullptr &&
+               rej_probs_stage_ != nullptr;
+    }
+
     /* ---------------------------------------------------------- declare phase */
 
     /* Declare every sampler op and buffer the chain needs and allocate the pinned staging. Runs
@@ -225,6 +257,22 @@ public:
     int logprobs_for(int64_t row, int32_t token, TokenLogprobs* out) const;
     /* Whether `sample_logprobs` resolved; what the server advertises as logprobs support. */
     bool has_logprobs() const { return op_logprobs_ != RAD_NULL_HANDLE; }
+    /* Whether the device `sample_logit_bias` op and its staging resolved (zero-sync sparse bias). */
+    bool has_logit_bias() const {
+        return op_logit_bias_ != RAD_NULL_HANDLE && buf_bias_idx_ != RAD_NULL_HANDLE &&
+               buf_bias_val_ != RAD_NULL_HANDLE && bias_idx_stage_ != nullptr &&
+               bias_val_stage_ != nullptr;
+    }
+    int64_t bias_cap() const { return bias_cap_; }
+    int64_t staged_rows() const { return n_seq_; }
+    /* Upload `n_entries` sparse (row, local_tok) -> additive bias entries into single-buffered
+     * pinned staging and issue `sample_logit_bias` on the compute stream with zero host
+     * synchronisation. Call at most once per synced step (batch multiple entries into one call so
+     * pinned staging is never overwritten while an async H2D copy is in flight). Only finite
+     * logits and finite biases are modified. Returns RAD_E_NOKERNEL if the op did not resolve and
+     * RAD_E_FULL if `n_entries > bias_cap()`. */
+    int apply_logit_bias(RadCtx* c, rad_buf logits, int64_t n_rows,
+                         const int32_t* row_col_pairs, const float* vals, int64_t n_entries);
     const SamplerConfig& config() const { return cfg_; }
 
     /* The rows the last build_step or build_greedy staged, as `run` uploads them; lets the
@@ -306,12 +354,14 @@ private:
     rad_op op_temp_      = RAD_NULL_HANDLE;
     rad_op op_temp_late_ = RAD_NULL_HANDLE;   /* sample_temp over the candidates (temp_last) */
     rad_op op_mask_      = RAD_NULL_HANDLE;
+    rad_op op_logit_bias_ = RAD_NULL_HANDLE;
     rad_op op_topk_      = RAD_NULL_HANDLE;
     rad_op op_topp_      = RAD_NULL_HANDLE;
     rad_op op_minp_      = RAD_NULL_HANDLE;
     rad_op op_typical_   = RAD_NULL_HANDLE;
     rad_op op_xtc_       = RAD_NULL_HANDLE;
     rad_op op_pick_      = RAD_NULL_HANDLE;
+    rad_op op_reject_    = RAD_NULL_HANDLE;
     rad_op op_argmax_    = RAD_NULL_HANDLE;
     rad_op op_allgather_ = RAD_NULL_HANDLE;
     rad_op op_merge_     = RAD_NULL_HANDLE;   /* the candidate merge, under tensor parallel */
@@ -321,6 +371,19 @@ private:
     int32_t* trav_stage_ = nullptr;           /* pinned, 2 words a sampled row */
     bool    trav_        = false;
     std::vector<ForcedRow> think_exit_forced_;
+    std::vector<RejectRow> reject_rows_;
+    bool     reject_           = false;          /* allocated only when cfg_.max_spec > 0 */
+    rad_buf  buf_rej_tok_      = RAD_NULL_HANDLE;/* [rows] i32: draft_tok (-1 for bonus/fallback) */
+    rad_buf  buf_rej_q_        = RAD_NULL_HANDLE;/* [rows] f32: scalar q(draft_tok) (<=0 fallback) */
+    rad_buf  buf_rej_idx_      = RAD_NULL_HANDLE;/* [rows, ncand] i32: optional draft shortlist ids */
+    rad_buf  buf_rej_probs_    = RAD_NULL_HANDLE;/* [rows, ncand] f32: optional draft q(y) */
+    int32_t* rej_tok_stage_    = nullptr;
+    float*   rej_q_stage_      = nullptr;
+    int32_t* rej_idx_stage_    = nullptr;
+    float*   rej_probs_stage_  = nullptr;
+    bool     any_reject_       = false;
+    bool     any_reject_probs_ = false;
+    bool     any_reject_idx_   = false;
     rad_op op_logprobs_  = RAD_NULL_HANDLE;   /* summary of the raw distribution */
     rad_op op_lp_gather_ = RAD_NULL_HANDLE;   /* every rank's summary, under a split vocabulary */
 
@@ -334,6 +397,8 @@ private:
      * exempts that column from the ban. Uploaded with the ban, only when a staged row has one. */
     rad_buf buf_ngram_wl_ = RAD_NULL_HANDLE;
     rad_buf buf_mask_    = RAD_NULL_HANDLE;
+    rad_buf buf_bias_idx_ = RAD_NULL_HANDLE;   /* [rows, 2] i32: (row, local_tok) sparse bias */
+    rad_buf buf_bias_val_ = RAD_NULL_HANDLE;   /* [rows] f32: additive bias values */
     rad_buf buf_cand_i_  = RAD_NULL_HANDLE;
     rad_buf buf_cand_v_  = RAD_NULL_HANDLE;
     rad_buf buf_gather_  = RAD_NULL_HANDLE;
@@ -365,6 +430,9 @@ private:
     int32_t*            ngram_stage_  = nullptr;   /* [rows][2]: n-gram length, window */
     uint32_t*           ngram_wl_stage_ = nullptr; /* [rows][mask_words] exemption bitmask */
     uint32_t*           mask_stage_   = nullptr;
+    int32_t*            bias_idx_stage_ = nullptr; /* [rows, 2] pinned staging for sample_logit_bias */
+    float*              bias_val_stage_ = nullptr; /* [rows] pinned staging for sample_logit_bias */
+    int64_t             bias_cap_       = 0;
 
     int64_t mask_words_ = 0;      /* words for this rank's shard; what the mask op indexes */
     int64_t n_seq_      = 0;

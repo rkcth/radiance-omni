@@ -491,6 +491,36 @@ __global__ __launch_bounds__(kThreads) void sample_mask_kernel(
     }
 }
 
+/* ================================================================== sample_logit_bias */
+__global__ __launch_bounds__(kThreads) void sample_logit_bias_kernel(
+    float* __restrict__ lg, const int32_t* __restrict__ entries, const float* __restrict__ values,
+    uint32_t M, uint32_t n_vocab, uint32_t lg_ld, uint32_t K, uint32_t en_ld) {
+    const uint32_t j = blockIdx.x * kThreads + threadIdx.x;
+    if (j >= K) return;
+    const int32_t row = entries[(size_t)j * en_ld];
+    const int32_t col = entries[(size_t)j * en_ld + 1];
+    if (row < 0 || (uint32_t)row >= M || col < 0 || (uint32_t)col >= n_vocab) return;
+    for (uint32_t prev = 0; prev < j; ++prev) {
+        if (entries[(size_t)prev * en_ld] == row && entries[(size_t)prev * en_ld + 1] == col)
+            return;
+    }
+    float* dst = lg + (size_t)row * lg_ld + (uint32_t)col;
+    float v = *dst;
+    if (!isfinite(v)) return;
+    bool changed = false;
+    for (uint32_t next = j; next < K; ++next) {
+        if (entries[(size_t)next * en_ld] == row && entries[(size_t)next * en_ld + 1] == col) {
+            const float b = values[next];
+            if (isfinite(b) && b != 0.0f) {
+                v += b;
+                changed = true;
+                if (!isfinite(v)) break;
+            }
+        }
+    }
+    if (changed) *dst = v;
+}
+
 /* ------------------------------------------------------------------ shim helpers */
 
 static inline int sp_is_word(const RadTensor* t) {
@@ -649,6 +679,22 @@ extern "C" int r3d_sample_mask(long lg, long params, long bitmask, int M, int n_
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
+extern "C" int r3d_sample_logit_bias(long lg, long entries, long values, int M, int n_vocab,
+                                     long long lg_ld, int K, long long en_ld, long stream) {
+    if (!lg || !entries || !values) return -1;
+    if (M <= 0 || n_vocab <= 0 || K < 0) return -2;
+    if (K == 0) return 0;
+    if (!lg_ld) lg_ld = n_vocab;
+    if (!en_ld) en_ld = 2;
+    if (lg_ld < n_vocab || en_ld < 2) return -3;
+    const uint32_t gx = ((uint32_t)K + kThreads - 1u) / kThreads;
+    R3D_KLAUNCH(R3D_KNAME(sample_logit_bias_kernel), dim3(gx), dim3(kThreads),
+                (hipStream_t)(uintptr_t)stream, (float*)(uintptr_t)lg,
+                (const int32_t*)(uintptr_t)entries, (const float*)(uintptr_t)values,
+                (uint32_t)M, (uint32_t)n_vocab, (uint32_t)lg_ld, (uint32_t)K, (uint32_t)en_ld);
+    return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
 /* ================================================================== shims
  *
  * libref's operand lists: {logits, params, history[, breakers]} for the history stages,
@@ -764,6 +810,27 @@ extern "C" int r3d_rad_sample_mask(const RadArgs* a, RadStream stream) {
     return r3d_launch_status(r3d_sample_mask(r3d_addr(lg), r3d_addr(pr), r3d_addr(bm), (int)rows,
                                             (int)n_vocab, lg_ld, (int)mask_rows,
                                             (long)(uintptr_t)stream));
+}
+
+extern "C" int r3d_rad_sample_logit_bias(const RadArgs* a, RadStream stream) {
+    const RadTensor* lg = r3d_opt(a, 0);
+    const RadTensor* en = r3d_opt(a, 1);
+    const RadTensor* vl = r3d_opt(a, 2);
+    R3D_NEED(logits_ok(lg));
+    long long n_vocab = 0, rows = 0, lg_ld = 0;
+    R3D_NEED(logits_rows(a, lg, &n_vocab, &rows, &lg_ld));
+    if (!en || !en->data || !vl || !vl->data) return R3D_NO(RAD_E_INVAL);
+    if (en->dtype != RAD_I32) return R3D_NO(RAD_E_DTYPE);
+    if (vl->dtype != RAD_F32) return R3D_NO(RAD_E_DTYPE);
+    if (!r3d_contig(vl)) return R3D_NO(RAD_E_STRIDE);
+    if (en->rank != 2 || en->shape[1] != 2) return R3D_NO(RAD_E_SHAPE);
+    long long K = 0;
+    const long long en_ld = r3d_rows_pitch(en, 2, &K);
+    if (en_ld < 0) return R3D_NO(RAD_E_STRIDE);
+    if (K != en->shape[0] || K < 0 || r3d_numel(vl) < K) return R3D_NO(RAD_E_SHAPE);
+    return r3d_launch_status(r3d_sample_logit_bias(r3d_addr(lg), r3d_addr(en), r3d_addr(vl),
+                                                   (int)rows, (int)n_vocab, lg_ld, (int)K, en_ld,
+                                                   (long)(uintptr_t)stream));
 }
 
 /* ================================================================== the lane helpers, proved
