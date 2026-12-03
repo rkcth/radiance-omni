@@ -1020,6 +1020,11 @@ Engine::~Engine() {
     for (float* p : kld_host_) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
     if (pooled_host_) rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED);
     for (auto& r : ranks_) if (r->score_host) rad_dev_free(r->score_host, RAD_MEM_HOST_PINNED);
+    for (auto& r : ranks_) if (r->think_exit_h) {
+        rad_dev_free(r->think_exit_h, RAD_MEM_HOST_PINNED);
+        r->think_exit_h = nullptr;
+        r->think_exit_cap = 0;
+    }
     /* The tiering summary, here for the same reason, and only for a dynamic plan. Its per-layer
      * residency histogram shows whether the global ranking starved a layer, which a hit rate
      * cannot. */
@@ -1675,6 +1680,8 @@ int Engine::step_loop() {
             }
             if (t_on) phase_mark(PH_BEGIN);
             for (auto& rk : ranks_) {
+                if (!think_exit_forced_.empty())
+                    rk->sampler.set_think_exit_forced(think_exit_forced_);
                 const int s = rk->sampler.build_step(so.reqs, b->step);
                 if (s < 0) { RAD_ERR("sampler build_step: %s", rad_strerror(s)); return s; }
                 /* A request the sampler could not serve is cancelled; the step goes on. */
@@ -1997,6 +2004,17 @@ int Engine::step_loop() {
         st = sched_.commit(res);
         if (t_on) phase_mark(PH_COMMIT);
         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return fail_loop(st); }
+        think_exit_commit_step(plan, so, res);
+
+        /* With the ids read ahead of the drafter's passes, the commit streamed the tokens while
+         * the card ran them. Wait for the passes now, BEFORE reading any step_end_-fenced D2H
+         * copies (cast_pid_scores_h_, stream_ctl_p_) or reusing slots the commit released. */
+        if (so.early) {
+            st = rad_event_sync(step_end_);
+            if (st < 0) { RAD_ERR("step %d: waiting for its draft passes: %s", b->step,
+                                  rad_strerror(st)); return fail_loop(st); }
+            so.early = false;
+        }
         st = cast_pid_commit_step(plan, so, res);
         if (st < 0) return fail_loop(st);
         /* The step has drained, so its counters are readable. A chunk that produced no row did not
@@ -2005,16 +2023,6 @@ int Engine::step_loop() {
         if (so.n_rows > 0) {
             st = stream_probe_take(b, res.n_prefill_done > 0, res.n_finished > 0);
             if (st < 0) return fail_loop(st);
-        }
-
-        /* With the ids read ahead of the drafter's passes, the commit streamed the tokens while
-         * the card ran them. Wait for the passes now, before the slots below are read and before
-         * anything reuses what the commit released. */
-        if (so.early) {
-            st = rad_event_sync(step_end_);
-            if (st < 0) { RAD_ERR("step %d: waiting for its draft passes: %s", b->step,
-                                  rad_strerror(st)); return fail_loop(st); }
-            so.early = false;
         }
 
         /* The drafter for the next step already ran on the card; what remains is to check its
@@ -2218,7 +2226,7 @@ int Engine::cast_pid_commit_step(const StepPlan& plan, const StepOut& so,
                                      cast_pid_last_u_.data()) > 0) {
                 dirty = true;
             }
-            if (i < so.eos.size() && so.eos[i]) {
+            if (i < so.eos.size() && so.eos[i] && !(e.req && e.req->ignore_eos)) {
                 std::memset(card_st, 0, (size_t)(kCastMaxTokenGates * 2) * sizeof(float));
                 std::memset(card_u,  0, (size_t)(kCastMaxTokenGates) * sizeof(float));
                 dirty = true;
@@ -2242,53 +2250,41 @@ int Engine::cast_pid_commit_step(const StepPlan& plan, const StepOut& so,
     return RAD_OK;
 }
 
-/* Stage-2 Zero-KV `</think>` sampler logit-bias exit: computes per-row boosts from strictly
- * committed (in_think, t_think, pid_u) while ranks are parked. Disabled by default -> immediate
+/* Stage-2 Zero-KV `</think>` sampler logit-bias / multi-token force-close exit: computes
+ * per-row boosts and deterministic multi-token close overrides from strictly committed
+ * (in_think, t_think, pid_u, force_pos) while ranks are parked. Disabled by default -> immediate
  * return with zero overhead. */
 void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
     think_exit_rows_.clear();
+    think_exit_forced_.clear();
+    think_exit_pending_.clear();
     if (!cvec_.has_think_exit() || so.n_rows <= 0) return;
 
-    auto prompt_closed = [](const Request* r) -> bool {
-        if (!r || !r->sp.reasoning.known() || r->sp.reasoning.starts_open) return false;
-        const int32_t close_tok = r->sp.reasoning.close;
-        const size_t n = r->prompt.size();
-        const size_t start = n > 6 ? n - 6 : 0;
-        for (size_t pi = start; pi < n; ++pi)
-            if (r->prompt[pi] == close_tok) return true;
-        return false;
-    };
-
+    std::vector<CastThinkExitRowAction> actions;
     for (size_t i = 0; i < plan.e.size(); ++i) {
         const StepEntry& e = plan.e[i];
         if (!e.produces_token || i >= so.first_row.size() || so.first_row[i] < 0) continue;
         const Request* r = e.req;
-        if (!r || !r->use_cast || !r->sp.reasoning.known() || prompt_closed(r)) continue;
+        if (!r || !r->use_cast) continue;
 
         /* Per-request reasoning_effort resolution: uses think_exit_by_effort[effort] when
          * configured, falling back cleanly to base cast.think_exit. */
         const CastThinkExitConfig& cfg = cvec_.think_exit_for_effort(r->reasoning_effort);
         if (!cfg.enabled) continue;
+
+        ReasoningSpan def_span = think_exit_default_span_;
+        if (!def_span.has_close_seq() && think_exit_default_tok_ >= 0) {
+            def_span.close = think_exit_default_tok_;
+            def_span.set_close_seq(&think_exit_default_tok_, 1);
+        }
+        const ReasoningSpan span =
+            cast_think_exit_resolve_span(cfg, r->sp.reasoning, def_span, meta_.n_vocab);
+        if (!span.has_close_seq()) continue;
+
         const float gate_u_max =
             (cfg.pid_gate_index >= 0 && (size_t) cfg.pid_gate_index < cvec_.cast_gates.size())
                 ? cvec_.cast_gates[(size_t) cfg.pid_gate_index].u_max
                 : 1.0f;
-
-        const int32_t close_tok = (cfg.think_close_token >= 0)
-                                      ? cfg.think_close_token
-                                      : (r->sp.reasoning.close >= 0 ? r->sp.reasoning.close
-                                                                    : think_exit_default_tok_);
-        if (close_tok < 0 || close_tok >= meta_.n_vocab) continue;
-
-        /* Replay strictly committed tokens (r->output); rejected drafts never mutate state. */
-        ReasoningCount base_rc;
-        base_rc.start(r->sp.reasoning);
-        for (size_t oi = 0; oi < r->output.size(); ++oi) {
-            base_rc.push(r->sp.reasoning, r->output[oi]);
-            if (base_rc.st == ReasoningCount::Done) break;
-        }
-        if (base_rc.st == ReasoningCount::Done) continue;
-
         float pid_u = 0.0f;
         if (cfg.pid_gate_index >= 0 && e.card >= 0 && e.card < kCastMaxSeqSlots &&
             !cast_pid_last_u_.empty()) {
@@ -2296,45 +2292,126 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
             if (u_idx < cast_pid_last_u_.size()) pid_u = cast_pid_last_u_[u_idx];
         }
 
+        uint8_t prev_fp = 0;
+        if (span.effective_close_len() > 1) {
+            const auto fit = think_exit_force_pos_.find(e.seq);
+            if (fit != think_exit_force_pos_.end()) prev_fp = fit->second;
+        }
+
+        actions.clear();
+        uint8_t base_matched = 0;
+        uint64_t full_force_mask = 0;
+        ReasoningCount base_rc{};
         const int n_pos = 1 + std::max<int>(0, e.n_spec);
-        for (int k = 0; k < n_pos; ++k) {
-            ReasoningCount cur = base_rc;
-            int64_t draft_depth = 0;
-            if (k > 0 && e.draft && e.n_draft > 0) {
-                if (plan.spec_is_tree && e.draft_parent) {
-                    /* Walk tree ancestors from node k back to anchor 0, then replay in order. */
-                    int32_t chain[64];
-                    int clen = 0;
-                    int node = k;
-                    while (node > 0 && node <= e.n_draft && clen < 64) {
-                        chain[clen++] = e.draft[node - 1];
-                        node = e.draft_parent[node - 1];
-                    }
-                    draft_depth = clen;
-                    for (int ci = clen - 1; ci >= 0 && cur.st != ReasoningCount::Done; --ci)
-                        cur.push(r->sp.reasoning, chain[ci]);
-                } else {
-                    const int lim = std::min(k, (int) e.n_draft);
-                    draft_depth = lim;
-                    for (int di = 0; di < lim && cur.st != ReasoningCount::Done; ++di)
-                        cur.push(r->sp.reasoning, e.draft[di]);
-                }
+        const bool active = cast_think_exit_plan_rows(
+            cfg, span, r->prompt, r->output, prev_fp, pid_u, gate_u_max, (int64_t) r->max_tokens,
+            so.first_row[i], n_pos, e.draft, (int) e.n_draft, e.draft_parent, plan.spec_is_tree,
+            &actions, &base_matched, &full_force_mask, &base_rc);
+
+        for (const CastThinkExitRowAction& act : actions) {
+            if (act.force)
+                think_exit_forced_.push_back(Sampler::ForcedRow{ act.row, act.tok });
+            else if (act.boost > 0.0f)
+                think_exit_rows_.push_back(ThinkExitRow{ act.row, act.tok, act.boost });
+        }
+
+        if (span.effective_close_len() > 1 && (active || prev_fp > 0)) {
+            ThinkExitPending pend;
+            pend.seq = e.seq;
+            pend.plan_idx = i;
+            pend.span = span;
+            pend.base_rc = base_rc;
+            pend.full_force_mask = full_force_mask;
+            pend.prev_force_pos = prev_fp;
+            pend.n_draft = std::min<int>((int) e.n_draft, RAD_SCHED_MAX_SPEC);
+            if (e.draft && pend.n_draft > 0) {
+                for (int d = 0; d < pend.n_draft; ++d) pend.draft[d] = e.draft[d];
+            } else {
+                pend.n_draft = 0;
             }
-            const bool in_think = (cur.st == ReasoningCount::Think) ||
-                                  (cur.st == ReasoningCount::Lead && r->output.empty() && k == 0 &&
-                                   r->sp.reasoning.starts_open);
-            if (!in_think) continue;
-            const int64_t t_think = (cur.st == ReasoningCount::Think) ? cur.body : 0;
-            const int64_t t_gen   = (int64_t) r->output.size() + draft_depth;
-            const float boost = cast_think_exit_boost(cfg, true, t_think, pid_u, gate_u_max,
-                                                      t_gen, (int64_t) r->max_tokens);
-            if (boost > 0.0f)
-                think_exit_rows_.push_back(ThinkExitRow{ so.first_row[i] + k, close_tok, boost });
+            think_exit_pending_.push_back(pend);
+        }
+    }
+}
+
+void Engine::think_exit_commit_step(const StepPlan& plan, const StepOut& so,
+                                    const Scheduler::StepResult& res) {
+    if (think_exit_pending_.empty() && think_exit_force_pos_.empty()) return;
+    static const bool trace = []() {
+        const char* e = std::getenv("RADIANCE_CAST_TRACE");
+        return e && *e && std::strcmp(e, "0") != 0;
+    }();
+    for (const ThinkExitPending& pend : think_exit_pending_) {
+        const size_t i = pend.plan_idx;
+        if (i >= plan.e.size()) continue;
+        const StepEntry& e = plan.e[i];
+        if (i < so.eos.size() && so.eos[i] && !(e.req && e.req->ignore_eos)) {
+            think_exit_force_pos_.erase(pend.seq);
+            continue;
+        }
+        uint64_t comm_out = 0;
+        bool comm_live = true;
+        if (sched_.committed_seq(pend.seq, &comm_out, &comm_live) && !comm_live) {
+            think_exit_force_pos_.erase(pend.seq);
+            continue;
+        }
+        int32_t committed[RAD_SCHED_MAX_SPEC + 1];
+        int32_t row_idx[RAD_SCHED_MAX_SPEC + 1];
+        int n_new = 0;
+        const int32_t acc = (i < so.accepted.size()) ? std::max<int32_t>(0, so.accepted[i]) : 0;
+        const int32_t* path = (!so.path.empty() && plan.spec_is_tree)
+                                  ? so.path.data() + i * RAD_SCHED_MAX_SPEC
+                                  : nullptr;
+        for (int32_t j = 0; j < acc && n_new < RAD_SCHED_MAX_SPEC; ++j) {
+            const int32_t d = path ? (path[j] - 1) : j;
+            const int32_t ridx = path ? (j == 0 ? 0 : path[j - 1]) : j;
+            if (d >= 0 && d < pend.n_draft) {
+                row_idx[n_new]   = ridx;
+                committed[n_new] = pend.draft[d];
+                ++n_new;
+            } else if (j < pend.n_draft) {
+                row_idx[n_new]   = j;
+                committed[n_new] = pend.draft[j];
+                ++n_new;
+            }
+        }
+        if (i < so.token.size()) {
+            const int32_t bonus_ridx = (path && acc > 0) ? path[acc - 1] : acc;
+            row_idx[n_new]   = bonus_ridx;
+            committed[n_new] = so.token[i];
+            ++n_new;
+        }
+
+        const uint8_t next_fp = cast_think_exit_advance_force_pos(
+            pend.span, pend.prev_force_pos, pend.base_rc, pend.full_force_mask,
+            committed, n_new, row_idx);
+        if (next_fp > 0) {
+            think_exit_force_pos_[pend.seq] = next_fp;
+        } else {
+            think_exit_force_pos_.erase(pend.seq);
+        }
+        if (trace && (pend.prev_force_pos != next_fp || next_fp > 0)) {
+            RAD_INFO("cast trace: think_exit seq=%llu force_pos %u -> %u (n_new=%d, len=%d)",
+                     (unsigned long long) pend.seq, (unsigned) pend.prev_force_pos,
+                     (unsigned) next_fp, n_new, pend.span.effective_close_len());
+        }
+    }
+    think_exit_pending_.clear();
+    if (res.n_finished > 0 && !think_exit_force_pos_.empty()) {
+        for (auto it = think_exit_force_pos_.begin(); it != think_exit_force_pos_.end(); ) {
+            uint64_t comm_out = 0;
+            bool comm_live = true;
+            if (sched_.committed_seq(it->first, &comm_out, &comm_live) && !comm_live)
+                it = think_exit_force_pos_.erase(it);
+            else
+                ++it;
         }
     }
 }
 
 /* Apply staged `</think>` logit nudges on the owning vocabulary shard right before Sampler::run.
+ * Uses per-rank pinned host staging (`r.think_exit_h`) so async D2H/H2D DMA never references a
+ * stack vector (no UAF on host/async streams, no pageable stream drain on AQL).
  * Finite-only (`std::isfinite`) guard ensures `-inf` / `NaN` logits are never altered, and
  * `sample_mask` inside Sampler::run still overrides forbidden grammar tokens to `-inf`. */
 int Engine::issue_think_exit_rows(Rank& r) {
@@ -2354,12 +2431,25 @@ int Engine::issue_think_exit_rows(Rank& r) {
     }
     if (active.empty()) return RAD_OK;
 
+    const int64_t need = (int64_t) active.size();
+    if (need > r.think_exit_cap) {
+        const int64_t ncap = std::max<int64_t>(need, std::max<int64_t>(64, r.think_exit_cap * 2));
+        float* buf = static_cast<float*>(
+            rad_dev_alloc(ncap * (int64_t) sizeof(float), RAD_MEM_HOST_PINNED));
+        if (!buf) return RAD_E_NOMEM;
+        if (r.think_exit_h) {
+            (void) rad_stream_sync(r.ctx.stream());
+            rad_dev_free(r.think_exit_h, RAD_MEM_HOST_PINNED);
+        }
+        r.think_exit_h = buf;
+        r.think_exit_cap = ncap;
+    }
+
     const RadStream st = r.ctx.stream();
-    std::vector<float> vals(active.size(), 0.0f);
     for (size_t j = 0; j < active.size(); ++j) {
         const ThinkExitRow& tr = think_exit_rows_[active[j]];
         const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
-        RAD_TRY(rad_memcpy_async(&vals[j], logits + elem * (int64_t) sizeof(float),
+        RAD_TRY(rad_memcpy_async(&r.think_exit_h[j], logits + elem * (int64_t) sizeof(float),
                                  sizeof(float), st));
     }
     RAD_TRY(rad_stream_sync(st));
@@ -2370,11 +2460,11 @@ int Engine::issue_think_exit_rows(Rank& r) {
     }();
     for (size_t j = 0; j < active.size(); ++j) {
         const ThinkExitRow& tr = think_exit_rows_[active[j]];
-        float v = vals[j];
+        float v = r.think_exit_h[j];
         if (!cast_think_exit_apply_logit(&v, 1, 0, 0, tr.boost)) continue;
-        vals[j] = v;
+        r.think_exit_h[j] = v;
         const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
-        RAD_TRY(rad_memcpy_async(logits + elem * (int64_t) sizeof(float), &vals[j],
+        RAD_TRY(rad_memcpy_async(logits + elem * (int64_t) sizeof(float), &r.think_exit_h[j],
                                  sizeof(float), st));
         if (trace)
             RAD_INFO("cast trace: think_exit row=%d tok=%d boost=%.3f logit=%.3f",
@@ -3249,7 +3339,10 @@ void Engine::drain_completed() {
     /* Taken, not read: HTTP cancels append to the list, and nothing else consumes it, so each id
      * is seen exactly once. */
     sched_.take_completed(&done_);
-    for (uint64_t id : done_) for (auto& rk : ranks_) rk->sampler.end_request(id);
+    for (uint64_t id : done_) {
+        think_exit_force_pos_.erase(id);
+        for (auto& rk : ranks_) rk->sampler.end_request(id);
+    }
 }
 
 /* Zero freshly assigned recurrent slots before the step that reads them. The manager records the

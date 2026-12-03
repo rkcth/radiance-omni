@@ -710,6 +710,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
     couple_build_.step = step;
     couple_build_.rows = 0;
     couple_build_.seqs.clear();
+    const std::vector<ForcedRow> forced_rows = std::move(think_exit_forced_);
+    think_exit_forced_.clear();
 
     /* DRY's host half for one row whose history `h[0, take)` is staged. Over the window the
      * kernel uses (the tail of the row, `dry_penalty_last_n` long when positive) it computes the
@@ -1067,9 +1069,53 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             }
             if (pushed) RAD_TRY(gr->rollback());   /* back to the committed state for the next row */
 
-            if (budget && think.inside() && think.body >= sp.thinking_budget)
-                force_close(p, row, sp.reasoning.close);
+            /* Apply request-level suppressions BEFORE force_close so force_close checks the
+             * combined grammar+suppression mask and can never produce an all-`-inf` row. */
             if (!sp.suppress_tokens.empty()) suppress(p, row, sp.suppress_tokens);
+
+            bool row_forced = false;
+            if (budget && think.inside() && think.body >= sp.thinking_budget)
+                row_forced = force_close(p, row, sp.reasoning.close);
+            if (!forced_rows.empty()) {
+                for (const ForcedRow& fr : forced_rows) {
+                    if (fr.row == (int32_t)row && fr.tok >= 0 && fr.tok < cfg_.n_vocab) {
+                        if (force_close(p, row, fr.tok)) {
+                            row_forced = true;
+                            /* Bypass draft coupling on a forced close row so speculative
+                             * block-verify never overrides or drops the deterministic close token. */
+                            if (couple_) {
+                                if (couple_stage_[row].draw.mode != 0) {
+                                    if (couple_build_.rows > 0) --couple_build_.rows;
+                                    auto& q = couple_build_.seqs;
+                                    for (size_t j = 0; j < q.size(); ++j) {
+                                        if (q[j].first == r->id) {
+                                            if (q[j].second > 1) --q[j].second;
+                                            else q.erase(q.begin() + (ptrdiff_t)j);
+                                            break;
+                                        }
+                                    }
+                                    any_couple_ = (couple_build_.rows > 0);
+                                }
+                                couple_stage_[row] = RadMtpCoupleState{};
+                                if (blk_row0 >= 0 && row >= blk_row0 && row < blk_row0 + blk_len) {
+                                    const int new_len = (int)(row - blk_row0);
+                                    for (int64_t j = blk_row0; j < row; ++j)
+                                        couple_stage_[j].blk = new_len;
+                                    blk_row0 = -1;
+                                    blk_len = 0;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            /* Disable n-gram ban on a forced-close row so op_ngram_ban_ can never set the lone
+             * forced token to `-inf` (which would leave every logit `-inf` and emit `-1`/0). */
+            if (row_forced) {
+                ngram_stage_[2 * row]     = 0;
+                ngram_stage_[2 * row + 1] = 0;
+            }
 
             if (want_lp) {
                 /* Temperature the candidate value carries: early and late, each counted only
@@ -1106,38 +1152,50 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
     return RAD_OK;
 }
 
-void Sampler::force_close(DeviceSampleParams& p, int64_t row, int32_t close) {
+bool Sampler::force_close(DeviceSampleParams& p, int64_t row, int32_t close) {
+    if (close < 0 || close >= cfg_.n_vocab) return false;
     uint32_t* dst = mask_stage_ + row * mask_words_;
     const int64_t at = (int64_t)close - cfg_.vocab_off;
     const bool local = at >= 0 && at < cfg_.n_vocab_local;
     if (p.flags & RAD_SP_MASK) {
-        /* Check the grammar's mask. Under a split vocabulary use mask_full_, since the close may
-         * be another rank's column. */
+        /* Check the grammar/suppression mask. Under a split vocabulary use mask_full_, since the
+         * close token may live on another rank's column. */
         const bool admitted =
             vocab_parallel()
                 ? close < (int64_t)mask_full_.size() * 32 &&
                       (mask_full_[(size_t)(close >> 5)] >> (uint32_t)(close & 31)) & 1u
                 : local && (dst[at >> 5] >> (uint32_t)(at & 31)) & 1u;
-        if (!admitted) return;
+        if (!admitted) return false;
     }
     /* One admissible token, on the rank that holds its column. Other ranks mask the whole row,
-     * which the candidate merge reads as no candidates from them. */
+     * which the candidate merge reads as no candidates from them. Keep mask_full_ coherent under
+     * vocab_parallel() in case another mask consumer checks this row. */
     std::memset(dst, 0, (size_t)mask_words_ * 4);
     if (local) dst[at >> 5] |= 1u << (uint32_t)(at & 31);
+    if (vocab_parallel() && !mask_full_.empty()) {
+        std::fill(mask_full_.begin(), mask_full_.end(), 0u);
+        if ((size_t)(close >> 5) < mask_full_.size())
+            mask_full_[(size_t)(close >> 5)] = 1u << (uint32_t)(close & 31);
+    }
     p.mask_row = (int32_t)row;
     p.flags |= RAD_SP_MASK;
+    return true;
 }
 
 void Sampler::suppress(DeviceSampleParams& p, int64_t row, const std::vector<int32_t>& ids) {
     uint32_t* dst = mask_stage_ + row * mask_words_;
     if (!(p.flags & RAD_SP_MASK)) {
         std::memset(dst, 0xff, (size_t)mask_words_ * 4);
+        if (vocab_parallel() && !mask_full_.empty())
+            std::fill(mask_full_.begin(), mask_full_.end(), 0xffffffffu);
         p.mask_row = (int32_t)row;
         p.flags |= RAD_SP_MASK;
     }
     for (int32_t id : ids) {
         const int64_t at = (int64_t)id - cfg_.vocab_off;
         if (at >= 0 && at < cfg_.n_vocab_local) dst[at >> 5] &= ~(1u << (uint32_t)(at & 31));
+        if (vocab_parallel() && id >= 0 && (size_t)(id >> 5) < mask_full_.size())
+            mask_full_[(size_t)(id >> 5)] &= ~(1u << (uint32_t)(id & 31));
     }
 }
 

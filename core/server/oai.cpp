@@ -1991,10 +1991,123 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
             span.close       = c[0];
             span.open        = (o.size() == 1 || open_first) ? o[0] : -1;
             span.starts_open = render.think_starts_open;
+            span.set_close_seq(c.data(), 1);
+            if (span.open >= 0) span.set_open_seq(&span.open, 1);
             /* A one-token message header the reply opens with, ahead of the opener. */
             if (span.open >= 0 && !render.think_frame.empty()) {
                 const std::vector<int32_t> f = d.tok->encode(render.think_frame, false, true);
                 if (f.size() == 1 && f[0] != span.open && f[0] != span.close) span.frame = f[0];
+            }
+        } else if (!c.empty() && c.size() <= (size_t) kReasoningMaxSeq &&
+                   (render.think_starts_open || (!o.empty() && o.size() <= (size_t) kReasoningMaxSeq))) {
+            /* Multi-token BPE / SPM `<think>` / `</think>` sequence (e.g. Ripple-65B): keep
+             * `span.close == -1` (`update_single = false`) so single-token `span.known()` contracts
+             * (thinking_token_budget & usage breakdown) stay unchanged, strip any BOS metaspace
+             * prefix via mid-text encoding, and collect boundary-glued newline variants (`>\n`,
+             * `>\n\n`, `\n</`) for CAST & Stage-2 think_exit. */
+            const std::vector<int32_t> nl_ids = d.tok->encode("\n", false, true);
+            const std::vector<int32_t> a_ids  = d.tok->encode("a", false, true);
+            auto resolve_mt = [&](const std::string& raw, const std::vector<int32_t>& raw_ids,
+                                  std::vector<int32_t>* seq_out,
+                                  std::vector<int32_t>* f_alts, std::vector<int32_t>* l_alts) {
+                *seq_out = raw_ids;
+                if (!nl_ids.empty()) {
+                    const std::vector<int32_t> w = d.tok->encode("\n" + raw + "\n", false, true);
+                    if (w.size() > 2 * nl_ids.size()) {
+                        bool p = true, s = true;
+                        for (size_t i = 0; i < nl_ids.size(); ++i) {
+                            if (w[i] != nl_ids[i]) p = false;
+                            if (w[w.size() - nl_ids.size() + i] != nl_ids[i]) s = false;
+                        }
+                        if (p && s) {
+                            std::vector<int32_t> inner(w.begin() + (ptrdiff_t) nl_ids.size(),
+                                                       w.end() - (ptrdiff_t) nl_ids.size());
+                            if (!inner.empty() && inner.size() <= (size_t) kReasoningMaxSeq &&
+                                d.tok->decode(inner) == raw) {
+                                *seq_out = std::move(inner);
+                            }
+                        }
+                    }
+                }
+                if (*seq_out == raw_ids && !a_ids.empty()) {
+                    const std::vector<int32_t> aw = d.tok->encode("a" + raw, false, true);
+                    if (aw.size() > a_ids.size()) {
+                        bool p = true;
+                        for (size_t i = 0; i < a_ids.size(); ++i)
+                            if (aw[i] != a_ids[i]) { p = false; break; }
+                        if (p) {
+                            std::vector<int32_t> inner(aw.begin() + (ptrdiff_t) a_ids.size(), aw.end());
+                            if (!inner.empty() && inner.size() <= (size_t) kReasoningMaxSeq &&
+                                d.tok->decode(inner) == raw) {
+                                *seq_out = std::move(inner);
+                            }
+                        }
+                    }
+                }
+                const size_t L = seq_out->size();
+                auto probe = [&](const std::string& cand, bool has_pfx, bool has_sfx) {
+                    const std::vector<int32_t> vids = d.tok->encode(cand, false, true);
+                    if (vids.empty()) return;
+                    size_t lo = 0, hi = vids.size();
+                    if (!nl_ids.empty()) {
+                        while (hi - lo > L && hi - lo >= nl_ids.size()) {
+                            bool m = true;
+                            for (size_t i = 0; i < nl_ids.size(); ++i)
+                                if (vids[lo + i] != nl_ids[i]) { m = false; break; }
+                            if (!m) break;
+                            lo += nl_ids.size();
+                        }
+                        while (hi - lo > L && hi - lo >= nl_ids.size()) {
+                            bool m = true;
+                            for (size_t i = 0; i < nl_ids.size(); ++i)
+                                if (vids[hi - nl_ids.size() + i] != nl_ids[i]) { m = false; break; }
+                            if (!m) break;
+                            hi -= nl_ids.size();
+                        }
+                    }
+                    if (hi - lo != L) return;
+                    if (L == 1) {
+                        if (vids[lo] != (*seq_out)[0]) {
+                            if (has_sfx) l_alts->push_back(vids[lo]);
+                            else if (has_pfx) f_alts->push_back(vids[lo]);
+                        }
+                        return;
+                    }
+                    if (L == 2) {
+                        if (has_sfx && vids[lo] == (*seq_out)[0] && vids[lo + 1] != (*seq_out)[1])
+                            l_alts->push_back(vids[lo + 1]);
+                        if (has_pfx && vids[lo + 1] == (*seq_out)[1] && vids[lo] != (*seq_out)[0])
+                            f_alts->push_back(vids[lo]);
+                        return;
+                    }
+                    for (size_t i = 1; i + 1 < L; ++i)
+                        if (vids[lo + i] != (*seq_out)[i]) return;
+                    if (has_pfx && vids[lo] != (*seq_out)[0]) f_alts->push_back(vids[lo]);
+                    if (has_sfx && vids[lo + L - 1] != (*seq_out)[L - 1]) l_alts->push_back(vids[lo + L - 1]);
+                };
+                probe(raw + "\n",          false, true);
+                probe(raw + "\n\n",        false, true);
+                probe(raw + " ",           false, true);
+                probe("\n" + raw,          true,  false);
+                probe("\n\n" + raw,        true,  false);
+                probe(" " + raw,           true,  false);
+                probe("\n" + raw + "\n",   true,  true);
+                probe("\n" + raw + "\n\n", true,  true);
+            };
+
+            span.starts_open = render.think_starts_open;
+            std::vector<int32_t> cseq, cf, cl;
+            resolve_mt(render.think_close, c, &cseq, &cf, &cl);
+            span.set_close_seq(cseq.data(), (int) cseq.size(), /*update_single=*/false);
+            for (int32_t t : cf) span.add_close_first_alt(t);
+            for (int32_t t : cl) span.add_close_last_alt(t);
+
+            if (!o.empty() && o.size() <= (size_t) kReasoningMaxSeq && !render.think_open.empty()) {
+                std::vector<int32_t> oseq, of, ol;
+                resolve_mt(render.think_open, o, &oseq, &of, &ol);
+                span.set_open_seq(oseq.data(), (int) oseq.size(), /*update_single=*/false);
+                for (int32_t t : of) span.add_open_first_alt(t);
+                for (int32_t t : ol) span.add_open_last_alt(t);
             }
         }
     }

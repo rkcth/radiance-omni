@@ -1040,16 +1040,33 @@ private:
     int  cast_pid_probe_issue(const RadBatch* b);
     int  cast_pid_commit_step(const StepPlan& plan, const StepOut& so,
                               const Scheduler::StepResult& res);
-    /* Stage-2 zero-KV </think> sampler logit-bias exit (empty when disabled -> 0 overhead). */
+    /* Stage-2 zero-KV </think> sampler logit-bias / multi-token force-close exit
+     * (empty when disabled -> 0 overhead). */
     struct ThinkExitRow {
         int32_t row   = 0;
         int32_t tok   = -1;
         float   boost = 0.0f;
     };
+    struct ThinkExitPending {
+        uint64_t       seq             = 0;
+        size_t         plan_idx        = 0;
+        ReasoningSpan  span{};
+        ReasoningCount base_rc{};
+        uint64_t       full_force_mask = 0;
+        uint8_t        prev_force_pos  = 0;
+        int            n_draft         = 0;
+        int32_t        draft[RAD_SCHED_MAX_SPEC] = {};
+    };
     int32_t                        think_exit_default_tok_ = -1;
+    ReasoningSpan                  think_exit_default_span_{};
     std::vector<ThinkExitRow>      think_exit_rows_;
+    std::vector<SampleForcedRow>   think_exit_forced_;
+    std::vector<ThinkExitPending>  think_exit_pending_;
+    std::unordered_map<uint64_t, uint8_t> think_exit_force_pos_;
     void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
     int  issue_think_exit_rows(Rank& r);
+    void think_exit_commit_step(const StepPlan& plan, const StepOut& so,
+                                const Scheduler::StepResult& res);
     /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
      * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
     std::unique_ptr<CvecSlots>     cvec_slots_;

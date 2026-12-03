@@ -2035,12 +2035,24 @@ TEST(usage_reports_the_reasoning_tokens_inside_completion_tokens) {
     }
     {
         Fixture f;
-        f.tmpl.think_close = "</t>";       /* four tokens: not a countable block */
+        f.tmpl.think_open = "<t>";
+        f.tmpl.think_close = "</t>";       /* four tokens: not a single-token countable block */
         f.tmpl.think_starts_open = true;
         HttpResponse r = f.post("/v1/chat/completions",
                                 R"({"messages":[{"role":"user","content":"hi"}]})");
         CHECK_EQ(r.status, 200);
         CHECK(!json::parse(r.body)["usage"].contains("completion_tokens_details"));
+        /* Multi-token BPE sequences are still carried on sp.reasoning for CAST / Stage-2 think_exit. */
+        f.sched.join_all();
+        std::lock_guard<std::mutex> lk(f.sched.mu);
+        CHECK(!f.sched.last_sp.reasoning.known());
+        CHECK(f.sched.last_sp.reasoning.has_close_seq());
+        CHECK(f.sched.last_sp.reasoning.starts_open);
+        CHECK_EQ(f.sched.last_sp.reasoning.effective_close_len(), 4);
+        CHECK_EQ(f.sched.last_sp.reasoning.effective_close_tok(0), (int32_t)'<');
+        CHECK_EQ(f.sched.last_sp.reasoning.effective_close_tok(1), (int32_t)'/');
+        CHECK_EQ(f.sched.last_sp.reasoning.effective_close_tok(2), (int32_t)'t');
+        CHECK_EQ(f.sched.last_sp.reasoning.effective_close_tok(3), (int32_t)'>');
     }
 }
 
@@ -7846,24 +7858,40 @@ TEST(admin_max_in_flight_tunes_concurrency_live_and_validates_bounds) {
 /* ================================================================== native C++ TTC */
 
 TEST(ttc_elastic_n_admission_concurrency_and_kv_floor) {
-    /* Smooth Elastic N step-down over max_ttc_seqs = 16 as live concurrency rises (c=1,2,4,6,8). */
+    /* Pure Room + KV Safety elasticity over max_ttc_seqs = 16:
+     * no arbitrary 25%/55% occupancy clamp — full N while enough slots remain, shrinking only
+     * when fewer than N slots remain or when KV free ratio crosses caution/safety floors. */
     TtcElasticInput in;
-    in.requested_n = 4;
+    in.requested_n = 3;
     in.elastic = true;
     in.max_ttc_seqs = 16;
     in.kv_tokens_total = 100000;
     in.kv_tokens_used = 20000;
     in.kv_tokens_cached = 10000; /* 90% free headroom */
 
-    in.active_seqs = 0;  /* c=1 arriving */
-    CHECK_EQ(ttc_compute_elastic_n(in), 4);
-    in.active_seqs = 4;  /* occupancy = 0.25 (<= 0.25) -> full N=4 */
-    CHECK_EQ(ttc_compute_elastic_n(in), 4);
-    in.active_seqs = 6;  /* occupancy = 0.375 (> 0.25, <= 0.55) -> step down to N=2 */
+    /* 5 concurrent users at N=3 (active=0,3,6,9,12 -> up to 15/16 slots) all get full N=3. */
+    for (int64_t act : { 0, 3, 6, 9, 12 }) {
+        in.active_seqs = act;
+        CHECK_EQ(ttc_compute_elastic_n(in), 3);
+    }
+    in.active_seqs = 13; /* 3 slots left -> N=3 */
+    CHECK_EQ(ttc_compute_elastic_n(in), 3);
+    in.active_seqs = 14; /* 2 slots left -> N=2 */
     CHECK_EQ(ttc_compute_elastic_n(in), 2);
-    in.active_seqs = 9;  /* occupancy = 0.5625 (> 0.55) -> drop smoothly to N=1 */
+    in.active_seqs = 15; /* 1 slot left -> N=1 */
     CHECK_EQ(ttc_compute_elastic_n(in), 1);
-    in.active_seqs = 15; /* only 1 slot left -> N=1 */
+    in.active_seqs = 16; /* full -> floor N=1 */
+    CHECK_EQ(ttc_compute_elastic_n(in), 1);
+
+    /* N=4 similarly stays at 4 up to active=12, then steps 3 -> 2 -> 1 as room tightens. */
+    in.requested_n = 4;
+    in.active_seqs = 12;
+    CHECK_EQ(ttc_compute_elastic_n(in), 4);
+    in.active_seqs = 13;
+    CHECK_EQ(ttc_compute_elastic_n(in), 3);
+    in.active_seqs = 14;
+    CHECK_EQ(ttc_compute_elastic_n(in), 2);
+    in.active_seqs = 15;
     CHECK_EQ(ttc_compute_elastic_n(in), 1);
 
     /* KV free-page pressure overrides concurrency: <30% free caps at N<=2, <15% drops to N=1. */
@@ -7877,7 +7905,7 @@ TEST(ttc_elastic_n_admission_concurrency_and_kv_floor) {
     in.kv_tokens_cached = 60000;
     CHECK_EQ(ttc_compute_elastic_n(in), 4);
 
-    /* With elastic=false, only max_ttc_seqs - active bounds requested_n. */
+    /* With elastic=false, only max_ttc_seqs - active bounds requested_n (ignores KV floors). */
     in.elastic = false;
     in.kv_tokens_cached = 0;
     in.kv_tokens_used = 95000;

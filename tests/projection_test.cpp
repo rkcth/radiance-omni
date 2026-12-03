@@ -1228,6 +1228,50 @@ TEST(cast_v2_per_engine_isolation) {
     CHECK_OK(row->fn(ddef, out_a, 2, &n_out));
     CHECK_EQ(out_a[0] & 0xF, 4);
     CHECK_EQ(out_a[0] & 0x10, 0);
+
+    /* Multi-token BPE `<think>` / `</think>` phase tracking via CastRuntimeConfig::default_reasoning:
+     * THINK_EARLY -> THINK_LATE -> REROUTE_THINK_CLOSE -> OUTPUT, with partial false prefix `</foo`
+     * staying cleanly in THINK_LATE! */
+    CastRuntimeConfig cfg_bpe{};
+    cfg_bpe.think_after = 4;
+    cfg_bpe.think_ramp_start = 4;
+    cfg_bpe.think_ramp_end = 4;
+    cfg_bpe.reroute_on_think_close = true;
+    const int32_t open3[3]  = { 10, 11, 12 };
+    const int32_t close3[3] = { 20, 11, 12 };
+    cfg_bpe.default_reasoning.set_open_seq(open3, 3);
+    cfg_bpe.default_reasoning.set_close_seq(close3, 3);
+
+    Request req_bpe{};
+    req_bpe.use_cast = true;
+    req_bpe.prompt = { 1, 10, 11, 12 }; /* ends with multi-token <think> */
+    /* 2 body tokens => THINK_EARLY (phase 2). */
+    req_bpe.output = { 7, 7 };
+    plan.e[0].req = &req_bpe;
+    pos[0] = (int32_t)(req_bpe.prompt.size() + req_bpe.output.size() - 1);
+    DeriveInput dbpe = da;
+    dbpe.cast_cfg = &cfg_bpe;
+    dbpe.cast_trace_slots = nullptr;
+    CHECK_OK(row->fn(dbpe, out_a, 2, &n_out));
+    CHECK_EQ(out_a[0] & 0xF, 2);
+
+    /* Add false prefix [20, 99] + 2 body tokens => body=6 >= think_after(4) => THINK_LATE (phase 3). */
+    req_bpe.output.insert(req_bpe.output.end(), { 20, 99, 7, 7 });
+    pos[0] = (int32_t)(req_bpe.prompt.size() + req_bpe.output.size() - 1);
+    CHECK_OK(row->fn(dbpe, out_a, 2, &n_out));
+    CHECK_EQ(out_a[0] & 0xF, 3);
+
+    /* Emit full 3-token </think> = [20, 11, 12] => just closed -> phase 6 (REROUTE_THINK_CLOSE). */
+    req_bpe.output.insert(req_bpe.output.end(), { 20, 11, 12 });
+    pos[0] = (int32_t)(req_bpe.prompt.size() + req_bpe.output.size() - 1);
+    CHECK_OK(row->fn(dbpe, out_a, 2, &n_out));
+    CHECK_EQ(out_a[0] & 0xF, 6);
+
+    /* Next answer token => phase 4 (OUTPUT). */
+    req_bpe.output.push_back(7);
+    pos[0] = (int32_t)(req_bpe.prompt.size() + req_bpe.output.size() - 1);
+    CHECK_OK(row->fn(dbpe, out_a, 2, &n_out));
+    CHECK_EQ(out_a[0] & 0xF, 4);
 }
 
 TEST(cast_v2_per_token_multipiece_tok_route) {

@@ -761,6 +761,7 @@ int r4d_rad_gated_had_quant_fp8(const RadArgs*, RadStream);
 int r4d_rad_gated_had_quant_i8g(const RadArgs*, RadStream);
 int r4d_rad_gate_quant_fp8  (const RadArgs*, RadStream);
 int r4d_rad_gate_had_quant_i8g(const RadArgs*, RadStream);
+int r4d_rad_lerp_sigmoid_had_quant_i8g(const RadArgs*, RadStream);
 int r4d_rad_gram_accum      (const RadArgs*, RadStream);
 /* The same accumulator over a plain bf16 activation, no scale operand. */
 int r4d_rad_gram_accum_bf16 (const RadArgs*, RadStream);
@@ -1084,6 +1085,8 @@ int r4d_shape_hc_token_gate_eval  (const RadParam*, int, int operand, RadOpdDesc
 int r4d_shape_binary         (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_mul_weight     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_lerp_sigmoid   (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_lerp_sigmoid_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_ar_rmsnorm_post_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_scatter_rows_bf16(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_layernorm      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_grid_embed     (const RadParam*, int, int operand, RadOpdDesc*);
@@ -1215,6 +1218,8 @@ int r4d_fuse_qk_norm_rope_gate_kv_store_streamed(const RadParam*, int, uint64_t,
                                                  RadFuseStep*);
 int r4d_fuse_ar_rmsnorm_quant_fp8(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_ar_rmsnorm(const RadParam*, int, uint64_t, int, RadFuseStep*);
+int r4d_fuse_ar_rmsnorm_post_had_quant_i8g(const RadParam*, int, uint64_t, int, RadFuseStep*);
+int r4d_fuse_lerp_sigmoid_had_quant_i8g(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_ar_mhc_post_collapse_rmsnorm(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_ar_gather_hc_write  (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_attn_paged_gate_quant(const RadParam*, int, uint64_t, int, RadFuseStep*);

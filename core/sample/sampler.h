@@ -142,6 +142,13 @@ public:
     Sampler() = default;
     ~Sampler();
 
+    /* Optional Stage-2 multi-token think_exit forced-token overrides for the upcoming build_step
+     * (cleared automatically at the end of build_step; empty => zero overhead). */
+    using ForcedRow = SampleForcedRow;
+    void set_think_exit_forced(const std::vector<ForcedRow>& rows) {
+        think_exit_forced_ = rows;
+    }
+
     /* ---------------------------------------------------------- declare phase */
 
     /* Declare every sampler op and buffer the chain needs and allocate the pinned staging. Runs
@@ -281,7 +288,7 @@ private:
     /* Mask staged row `row` to the reasoning block's close token, once the budget is spent
      * inside the block. A grammar mask on the row wins: the close is forced only where the
      * grammar admits it, otherwise at a later position. */
-    void force_close(DeviceSampleParams& p, int64_t row, int32_t close);
+    bool force_close(DeviceSampleParams& p, int64_t row, int32_t close);
     /* Take `ids` out of the row: from the grammar's mask where it has one, from a full row where
      * not. */
     void suppress(DeviceSampleParams& p, int64_t row, const std::vector<int32_t>& ids);
@@ -313,6 +320,7 @@ private:
     rad_buf buf_trav_    = RAD_NULL_HANDLE;   /* [rows, 2] i32: parent row (-1 root), draft token */
     int32_t* trav_stage_ = nullptr;           /* pinned, 2 words a sampled row */
     bool    trav_        = false;
+    std::vector<ForcedRow> think_exit_forced_;
     rad_op op_logprobs_  = RAD_NULL_HANDLE;   /* summary of the raw distribution */
     rad_op op_lp_gather_ = RAD_NULL_HANDLE;   /* every rank's summary, under a split vocabulary */
 

@@ -1705,8 +1705,18 @@ static const RadOperandSpec oArRmsNormQuantFp8[] = {
     { "out_bf16", RAD_OPD_OUT,    1 },
 };
 
+static const RadOperandSpec oArRmsNormPostQuantFp8[] = {
+    { "x",        RAD_OPD_INOUT,  0 },   /* the message and the input; receives the reduced sum */
+    { "residual", RAD_OPD_INOUT,  0 },
+    { "w",        RAD_OPD_WEIGHT, 0 },
+    { "q",        RAD_OPD_OUT,    0 },
+    { "scale",    RAD_OPD_OUT,    0 },
+    { "out_bf16", RAD_OPD_OUT,    1 },
+    { "w_post",   RAD_OPD_WEIGHT, 0 },
+};
+
 /* ar_rmsnorm: the same without the quantiser, for blocks whose linears read the bf16 norm output.
- * No `group` (no codes) and no `wire` (the exact wire only); `y` is the norm output, required. */
+ * Both wires (0 exact, 6 rotated 6-bit); `y` is the norm output, required. */
 static const RadParamSpec pArRmsNorm[] = {
     { "M",          RAD_P_INT, RAD_REQUIRED },
     { "n",          RAD_P_INT, RAD_REQUIRED },
@@ -1714,6 +1724,7 @@ static const RadParamSpec pArRmsNorm[] = {
     { "world_size", RAD_P_INT, RAD_REQUIRED },
     { "dtype",      RAD_P_STR, RAD_REQUIRED },
     P_F64O("wadd"),
+    { "wire",       RAD_P_INT, RAD_OPTIONAL },
 };
 static const RadOperandSpec oArRmsNorm[] = {
     { "x",        RAD_OPD_INOUT,  0 },   /* the message and the input; receives the reduced sum */
@@ -1928,6 +1939,21 @@ static const RadParamSpec pGemmNtQGated[] = {
     { "group", RAD_P_INT, RAD_REQUIRED },
     { "dtype", RAD_P_STR, RAD_REQUIRED },
     { "act",   RAD_P_STR, RAD_REQUIRED },
+    P_F64O("limit"),
+};
+static const RadParamSpec pLerpSigmoidHadQuant[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "n",     RAD_P_INT, RAD_REQUIRED },
+    { "group", RAD_P_INT, RAD_REQUIRED },
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+static const RadOperandSpec oLerpSigmoidHadQuant[] = {
+    { "a",        RAD_OPD_IN,     0 },
+    { "b",        RAD_OPD_IN,     0 },
+    { "w",        RAD_OPD_WEIGHT, 0 },
+    { "q",        RAD_OPD_OUT,    0 },
+    { "scale",    RAD_OPD_OUT,    0 },
+    { "out_bf16", RAD_OPD_OUT,    1 },
 };
 static const RadOperandSpec oGemmNtQGated[] = {
     { "a",        RAD_OPD_IN,     0 },
@@ -4440,6 +4466,9 @@ static const RadOpSchema kSchemas[] = {
            "had_quant_act_i8g's codes of the bf16 product (`out_bf16` the unrotated product), for "
            "an out projection stored rotated (dtype i8a8h). Byte-identical to gate_quant_fp8's "
            "product and had_quant_act_i8g over it."),
+    SCHEMA("lerp_sigmoid_had_quant_i8g", pLerpSigmoidHadQuant, oLerpSigmoidHadQuant,
+           "lerp_sigmoid(a, b, w[0]) rounded to bf16, then 128-wide Hadamard and per-group int8 "
+           "quantisation in one pass (Ripple value-residual fusion)."),
     SCHEMA("quant_act_fp8", pQuantActFp8Schema, oQuantActFp8,
            "per-(row, `group`-column) symmetric E4M3 quantisation of a token-major activation, in "
            "PLAIN ROW-MAJOR order rather than quant_act_i8's fragment order. The scale is "
@@ -4543,10 +4572,13 @@ static const RadOpSchema kSchemas[] = {
            "quantisation that always follow it, in one kernel. Both wires."),
     SCHEMA("ar_rmsnorm", pArRmsNorm, oArRmsNorm,
            "ar_rmsnorm_quant_fp8 without the quantiser: the two-rank all-reduce of x and the "
-           "residual add and RMS norm after it, into a bf16 y, in one kernel. Exact wire only."),
+           "residual add and RMS norm after it, into a bf16 y, in one kernel. Both wires."),
     SCHEMA("ar_rmsnorm_had_quant_i8g", pArRmsNormQuantFp8, oArRmsNormQuantFp8,
            "the two-rank all-reduce of x and rmsnorm_had_quant_i8g after it, in one kernel; "
            "either wire, as ar_rmsnorm_quant_fp8."),
+    SCHEMA("ar_rmsnorm_post_had_quant_i8g", pArRmsNormQuantFp8, oArRmsNormPostQuantFp8,
+           "two-rank all-reduce of x, post-norm by w_post, residual add, pre-norm by w, 128-wide "
+           "Hadamard and per-group int8 quantisation in one kernel (PeriNorm sandwich); both wires."),
     SCHEMA("ar_hc_write", pArHcWrite, oArHcWrite,
            "the all-reduce and the gated residual's write that follows it, in one kernel. Both "
            "wires at two ranks, the exact one at four."),
@@ -6190,6 +6222,12 @@ static const RadConstraint cArRmsNorm[] = {
  * (which also gives the all-reduce's 16B words). */
 static const RadConstraint cRmsNormHadQuantI8g[] = {
     C_DIV("n", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cLerpSigmoidHadQuantI8g[] = {
+    C_DIV("n", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cLerpSigmoidHadQuantIq8r[] = {
+    C_DIV("n", R4D_I8_GROUP_WIDE), C_EQ("group", R4D_I8_GROUP_WIDE), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cArRmsNormHadQuantI8g[] = {
     C_DIV("n", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"),
@@ -10971,6 +11009,27 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   nullptr, nullptr, r4d_rad_gate_had_quant_i8g, nullptr, nullptr, nullptr,
   r4d_shape_gate_quant_fp8, nullptr },
 
+{ "lerp_sigmoid_had_quant_i8g", "lerp_sigmoid_had_quant_i8g", "quant",
+  "vectorised lerp_sigmoid(a, b, w[0]), 128-wide Hadamard and per-(row, 128) int8 quantisation "
+  "in one pass (Ripple value-residual fusion)",
+  "n a multiple of 128 and group 128; bf16 a/b, scalar f32 or bf16 w",
+  "bf16 in, int8 q and f32 scale out, optional bf16 out_bf16; byte-identical to lerp_sigmoid + "
+  "had_quant_act_i8g",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cLerpSigmoidHadQuantI8g), NOTUNE,
+  nullptr, nullptr, r4d_rad_lerp_sigmoid_had_quant_i8g, nullptr, nullptr, nullptr,
+  r4d_shape_lerp_sigmoid_had_quant_i8g, nullptr, r4d_fuse_lerp_sigmoid_had_quant_i8g },
+
+{ "lerp_sigmoid_had_quant_iq8r", "lerp_sigmoid_had_quant_i8g", "quant",
+  "lerp_sigmoid_had_quant_i8g at IQ8R's group: one int8 scale per 256 columns",
+  "n a multiple of 256 and group 256; otherwise as lerp_sigmoid_had_quant_i8g",
+  "bf16 in, int8 q and f32 scale out (one scale per 256 columns, each 128-wide half rotated on "
+  "its own), optional bf16 out_bf16; byte-identical to lerp_sigmoid + had_quant_act_i8g",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cLerpSigmoidHadQuantIq8r), NOTUNE,
+  nullptr, nullptr, r4d_rad_lerp_sigmoid_had_quant_i8g, nullptr, nullptr, nullptr,
+  r4d_shape_lerp_sigmoid_had_quant_i8g, nullptr, r4d_fuse_lerp_sigmoid_had_quant_i8g },
+
 /* ---------------------------------------------------------------------------------- sampling
  *
  * spec §13 requires sampling on device. This is the only implementation of sample_chain (libref
@@ -11320,6 +11379,27 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   ROW(cArRmsNormHadQuantIq8r), ROW(tAr), nullptr,
   r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
   r4d_shape_ar_rmsnorm_had_quant_i8g },
+
+{ "ar_rmsnorm_post_had_quant_i8g", "ar_rmsnorm_post_had_quant_i8g", "quant",
+  "PeriNorm sandwich: two-rank all-reduce of x, post-norm by w_post, residual add, pre-norm by w, "
+  "128-wide Hadamard and per-(row, 128) int8 quantisation in one kernel",
+  "exactly 2 ranks; n a multiple of 128 and x unpitched; group 128; either wire; residual and "
+  "w_post required, out_bf16 optional",
+  "bf16 in, int8 q and f32 scale out plus optional unrotated bf16 norm output; byte-identical to "
+  "all_reduce + rmsnorm(w_post) + add + rmsnorm_had_quant_i8g(w)",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cArRmsNormHadQuantI8g), ROW(tAr), nullptr,
+  r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
+  r4d_shape_ar_rmsnorm_post_had_quant_i8g, nullptr, r4d_fuse_ar_rmsnorm_post_had_quant_i8g },
+
+{ "ar_rmsnorm_post_had_quant_iq8r", "ar_rmsnorm_post_had_quant_i8g", "quant",
+  "ar_rmsnorm_post_had_quant_i8g at IQ8R's group (256 columns per scale)",
+  "exactly 2 ranks; n a multiple of 256 and group 256; otherwise as ar_rmsnorm_post_had_quant_i8g",
+  "bf16 in, int8 q and f32 scale out (one per 256 columns) plus optional unrotated bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cArRmsNormHadQuantIq8r), ROW(tAr), nullptr,
+  r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
+  r4d_shape_ar_rmsnorm_post_had_quant_i8g, nullptr, r4d_fuse_ar_rmsnorm_post_had_quant_i8g },
 
 { "ar_hc_write", "ar_hc_write", "norm",
   "the two-rank all-reduce and the gated residual's write that always follows it, in one kernel: "
@@ -12771,6 +12851,7 @@ extern "C" int rad_kernel_chain(int i) {
     static const char* const kChained[] = {
         "gemm_w4a8_nt_m64", "gelu_mul_quant_i8", "gelu_mul_quant_i8g", "qkv_norm_rope_bf16",
         "qkv_norm_rope_kv_store_i8", "qkv_norm_rope_kv_store_bf16",
+        "qkv_norm_rope_kv_store_h128_bf16", "cast_bf16_bf16", "fill_bf16", "ar_gather_2rank",
         /* the split-KV decode and its merge (r4d_decode_launch_win); their prefill kernel stays
          * plain, and the backend chains only the kernels named r4dchain* */
         "attn_decode_h256_gqa2_i8", "attn_decode_h256_gqa2_bf16kv",
@@ -12784,6 +12865,8 @@ extern "C" int rad_kernel_chain(int i) {
          * M = 5..32, ti8 where the wire is 6. */
         "ar_rmsnorm_quant_i8", "ar_rmsnorm_quant_i8g", "ar_rmsnorm_quant_i8_4rank",
         "ar_rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_iq8r",
+        "ar_rmsnorm_post_had_quant_i8g", "ar_rmsnorm_post_had_quant_iq8r",
+        "lerp_sigmoid_had_quant_i8g", "lerp_sigmoid_had_quant_iq8r",
         /* ...and its bf16 form (no quantiser) for the bf16 blocks' fold, at the same width */
         "ar_rmsnorm_bf16",
         "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm_4rank_ti8",

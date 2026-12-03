@@ -317,7 +317,7 @@ void r4d_ar_oneshot_2rank_wht6(long peer_scratch, long my_scratch, long peer_fla
                                long seq_ctrs, long loc_pack, long slot_stride_bytes,
                                long scale_off_bytes, long inp, long out, long n_elem, long dtype,
                                long stream, long nblocks, long nthreads, long drain, long acq,
-                               long stage = 0);
+                               long stage = 0, long chain = 0);
 // The exact all-reduce of `y` [M][n] bf16 with hc_write as its epilogue: h[r][c*n + i] +=
 // inj[r][c] * y[r][i] over the reduced y, byte-identical to all_reduce then hc_write. `irow` and
 // `hrow` are the pitches of inj [M][hc] and h [M][hc*n] in elements; y is tight. A non-zero `gate`
@@ -382,7 +382,7 @@ void r4d_ar_gather_2rank(long peer_scratch, long my_scratch, long peer_flags, lo
                          long seq_ctrs, long slot_stride16, long inp, long out, long n_elem,
                          long dtype, long rank, long row_elems, long stream, long nblocks,
                          long nthreads, long drain, long acq, long dpitch,
-                         long spitch, long stage = 0);
+                         long spitch, long stage = 0, long chain = 0);
 
 // ---- all-reduce: one-shot, push, 4 or 8 ranks over P2P -------------------------------------
 // The same algorithm at width (r4d_ar_oneshot_Nrank_exact.hip). Peer arguments are in ascending
@@ -803,16 +803,16 @@ int  r4d_ar_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, long peer_
                                   int r_ld, int y_ld, int q_ld, int s_ld, long stream,
                                   int nblocks, int nthreads, int drain, int acq, int wire,
                                   long loc_pack, long loc_scale_off, long stage = 0,
-                                  int group = 128, int chain = 0);
+                                  int group = 128, int chain = 0, long wp = 0);
 // And with no quantiser (ar_rmsnorm): the reduction, the residual add and the norm into `y`
-// (required), bf16 only, the exact wire only, no post-norm. `chain`: the chained form at the decode
-// width (1024 threads), as r4d_ar_rmsnorm_had_quant_i8g's.
+// (required), bf16 only, both wires (`wire` 0 exact or 6 rotated 6-bit), no post-norm. `chain`:
+// the chained form at the decode width (1024 threads), as r4d_ar_rmsnorm_had_quant_i8g's.
 int  r4d_ar_rmsnorm_bf16(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                          long seq_ctrs, long slot_stride16,
                          long x, long res, long w, long y, int M, int n, float eps, float wadd,
                          int w_f32, int r_ld, int y_ld, long stream,
                          int nblocks, int nthreads, int drain, int acq, long stage = 0,
-                         int chain = 0);
+                         int chain = 0, int wire = 0, long loc_pack = 0, long loc_scale_off = 0);
 
 // The same IPC with the sandwich-norm junction after it (r4d_rmsnorm_quant_i8.hip): post-norm of
 // the reduced `x` (`wp`), the residual add, the [1] scalar (`sc`), the norm (`w`) and the w4a8

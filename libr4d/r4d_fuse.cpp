@@ -74,6 +74,8 @@
 
 #include "r4d_plugin.h"
 
+#include <cfloat>
+#include <cmath>
 #include <cstring>
 #include <initializer_list>
 
@@ -90,6 +92,17 @@ int64_t pi(const RadParam* p, int n_p, const char* k, int64_t dflt = 0) {
         if (!p[i].key || std::strcmp(p[i].key, k) != 0) continue;
         if (p[i].kind == RAD_P_INT)   return (int64_t)p[i].ival;
         if (p[i].kind == RAD_P_RANGE) return (int64_t)p[i].ihi;
+        return dflt;
+    }
+    return dflt;
+}
+
+double pf(const RadParam* p, int n_p, const char* k, double dflt = 0.0) {
+    if (!p || !k) return dflt;
+    for (int i = 0; i < n_p; ++i) {
+        if (!p[i].key || std::strcmp(p[i].key, k) != 0) continue;
+        if (p[i].kind == RAD_P_F64) return p[i].dval;
+        if (p[i].kind == RAD_P_INT) return (double)p[i].ival;
         return dflt;
     }
     return dflt;
@@ -458,6 +471,36 @@ extern "C" int r4d_fuse_gemm_nt_q_gated_iqr(const RadParam* p, int n_p, uint64_t
     if (pi(p, n_p, "group", R4D_I8_GROUP) != R4D_I8_GROUP) return RAD_E_UNSUPPORTED;
     if (!dt || std::strcmp(dt, "i8a8h")) return RAD_E_UNSUPPORTED;
     if (!act_is(p, n_p, "silu", "silu")) return RAD_E_UNSUPPORTED;
+    const double lim = pf(p, n_p, "limit", 0.0);
+    if (!std::isfinite(lim) || lim < 0.0 || lim > (double)FLT_MAX) return RAD_E_INVAL;
+
+    if (lim > 0.0) {
+        /* Decompose into libr4d's native unfused rows: gemm_nt_q + swiglu_clamped +
+         * had_quant_act_i8g (libr4d has no swiglu_clamped_had_quant_i8g row). */
+        const int16_t mid = RAD_FUSE_HAS(present, 6) ? (int16_t)6 : RAD_FUSE_TMP(1);
+        switch (step) {
+        case 0: {
+            Step s(out, "gemm_nt_q");
+            s.mirror(p, n_p, "M").mirror(p, n_p, "N").mirror(p, n_p, "K")
+             .mirror(p, n_p, "group").mirror(p, n_p, "dtype");
+            return s.wire({ 0, 1, 2, 3, RAD_FUSE_TMP(0), RAD_FUSE_NONE, RAD_FUSE_NONE });
+        }
+        case 1: {
+            Step s(out, "swiglu_clamped");
+            s.mirror(p, n_p, "M").pint("n", (long long)(N / 2)).mirror(p, n_p, "limit")
+             .pstr("dtype", "bf16");
+            return s.wire({ RAD_FUSE_TMP(0), mid });
+        }
+        case 2: {
+            Step s(out, "had_quant_act_i8g");
+            s.mirror(p, n_p, "M").pint("n", (long long)(N / 2)).mirror(p, n_p, "group")
+             .pstr("dtype", "bf16");
+            return s.wire({ mid, 4, 5 });
+        }
+        default:
+            return RAD_E_NOTFOUND;
+        }
+    }
 
     switch (step) {
     case 0: {
@@ -471,7 +514,38 @@ extern "C" int r4d_fuse_gemm_nt_q_gated_iqr(const RadParam* p, int n_p, uint64_t
         Step s(out, "gated_had_quant_i8g");
         s.mirror(p, n_p, "M").pint("n", (long long)(N / 2)).mirror(p, n_p, "group")
          .pstr("dtype", "bf16").mirror(p, n_p, "act");
-        return s.wire({ RAD_FUSE_TMP(0), 4, 5, 6 });   /* gate_up, q, scale, out_bf16 */
+        return s.wire({ RAD_FUSE_TMP(0), 4, 5, opt_opd(present, 6) });
+    }
+    default:
+        return RAD_E_NOTFOUND;
+    }
+}
+
+/* ==========================================================================================
+ * lerp_sigmoid_had_quant_i8g -- lerp_sigmoid, then had_quant_act_i8g over its bf16 output.
+ * (kernel: libr4d/r4d_fused_quant.hip, lerp_sigmoid_had_quant_kernel)
+ *
+ * Operands: [0] a  [1] b  [2] w  [3] q  [4] scale  [5] out_bf16?
+ */
+extern "C" int r4d_fuse_lerp_sigmoid_had_quant_i8g(const RadParam* p, int n_p, uint64_t present,
+                                                   int step, RadFuseStep* out) {
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", R4D_I8_GROUP);
+    if (M <= 0 || n <= 0 || (g != R4D_I8_GROUP && g != R4D_I8_GROUP_WIDE) || (n % g) != 0)
+        return RAD_E_UNSUPPORTED;
+    const int16_t mid = RAD_FUSE_HAS(present, 5) ? (int16_t)5 : RAD_FUSE_TMP(0);
+    switch (step) {
+    case 0: {
+        Step s(out, "lerp_sigmoid");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "dtype");
+        return s.wire({ 0, 1, 2, mid });            /* a, b, w, y */
+    }
+    case 1: {
+        Step s(out, "had_quant_act_i8g");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").pint("group", (long long)g)
+         .mirror(p, n_p, "dtype");
+        return s.wire({ mid, 3, 4 });               /* x, q, scale */
     }
     default:
         return RAD_E_NOTFOUND;
@@ -820,7 +894,9 @@ extern "C" int r4d_fuse_ar_rmsnorm(const RadParam* p, int n_p, uint64_t present,
     if (!out) return RAD_E_INVAL;
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
     const int64_t world = pi(p, n_p, "world_size");
+    const int64_t wire = pi(p, n_p, "wire", 0);
     if (M <= 0 || n <= 0 || world <= 0) return RAD_E_UNSUPPORTED;
+    if (wire != 0 && wire != 6) return RAD_E_UNSUPPORTED;
     const bool has_res = RAD_FUSE_HAS(present, 1) != 0;
     /* Without a residual there is no `add`. */
     const int s = (step >= 1 && !has_res) ? step + 1 : step;
@@ -829,7 +905,8 @@ extern "C" int r4d_fuse_ar_rmsnorm(const RadParam* p, int n_p, uint64_t present,
     case 0: {
         Step st(out, "all_reduce");
         st.mirror(p, n_p, "world_size").pint("numel", (long long)(M * n))
-          .mirror(p, n_p, "dtype").pint("exact", 1);
+          .mirror(p, n_p, "dtype").pint("exact", wire == 0 ? 1 : 0);
+        if (wire != 0) st.pint("min_bytes", 0);
         return st.wire({ 0, RAD_FUSE_NONE });       /* x (inout), y */
     }
     case 1: {
@@ -842,6 +919,50 @@ extern "C" int r4d_fuse_ar_rmsnorm(const RadParam* p, int n_p, uint64_t present,
         st.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "eps")
           .mirror(p, n_p, "dtype").mirror_opt(p, n_p, "wadd");
         return st.wire({ has_res ? (int16_t)1 : (int16_t)0, 2, 3 });   /* x, w, y */
+    }
+    default:
+        return RAD_E_NOTFOUND;
+    }
+}
+
+/* ==========================================================================================
+ * ar_rmsnorm_post_had_quant_i8g -- PeriNorm sandwich: all_reduce(x), rmsnorm(x, w_post),
+ * residual += post_norm, rmsnorm_had_quant_i8g(residual, w).
+ * (kernel: libr4d/r4d_fused_quant.hip, ar_rmsnorm_quant_kernel with AL_WPOST + HI8)
+ *
+ * Operands: [0] x (inout)  [1] residual (inout)  [2] w  [3] q  [4] scale  [5] out_bf16?  [6] w_post
+ */
+extern "C" int r4d_fuse_ar_rmsnorm_post_had_quant_i8g(const RadParam* p, int n_p, uint64_t present,
+                                                      int step, RadFuseStep* out) {
+    (void)present;
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
+    const int64_t world = pi(p, n_p, "world_size");
+    const int64_t wire = pi(p, n_p, "wire", 0);
+    const int64_t g = pi(p, n_p, "group", R4D_I8_GROUP);
+    if (M <= 0 || n <= 0 || world != 2 || (wire != 0 && wire != 6) ||
+        (g != R4D_I8_GROUP && g != R4D_I8_GROUP_WIDE) || (n % g) != 0)
+        return RAD_E_UNSUPPORTED;
+
+    switch (step) {
+    case 0: {
+        Step s(out, "all_reduce");
+        s.mirror(p, n_p, "world_size").pint("numel", (long long)(M * n))
+         .mirror(p, n_p, "dtype").pint("exact", wire == 0 ? 1 : 0);
+        if (wire != 0) s.pint("min_bytes", 0);
+        return s.wire({ 0, RAD_FUSE_NONE });
+    }
+    case 1: {
+        Step s(out, "rmsnorm");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "eps")
+         .mirror(p, n_p, "dtype").mirror_opt(p, n_p, "wadd");
+        return s.wire({ 0, 6, RAD_FUSE_TMP(0) });
+    }
+    case 2: {
+        Step s(out, "rmsnorm_had_quant_i8g");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "eps")
+         .mirror(p, n_p, "group").mirror(p, n_p, "dtype").mirror_opt(p, n_p, "wadd");
+        return s.wire({ RAD_FUSE_TMP(0), 1, 2, 3, 4, opt_opd(present, 5) });
     }
     default:
         return RAD_E_NOTFOUND;

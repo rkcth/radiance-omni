@@ -1880,6 +1880,7 @@ struct DenseQ {
      * the same rotation (had_quant_act_i8g at that group); the block declares that pair where it
      * would the E4M3 one. `w_rb`: a trellis on a grid of several rows a scale says how many. */
     bool       w8h = false;
+    bool       iqr = false;
     int64_t    g8 = RAD_SCALE_GROUP;
     int64_t    w_rb = 0;
     /* Set before declare by a block that declares the int8 activation pair such a weight reads;
@@ -2057,6 +2058,8 @@ inline int DenseQ::declare_w8h(RadBuilder* b, const char* wn, const char* sn,
     mx  = false;
     ref = 0;
     w8h = true;
+    iqr = (form == W8hForm::Zero || form == W8hForm::Table || form == W8hForm::Grid ||
+           form == W8hForm::Trellis);
     g8 = linear_w8h_group(enc);
     if (N % 16 || K % g8) {
         fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; a rotated int8 weight takes "
@@ -2155,16 +2158,30 @@ inline rad_op decl_gated_fold_mx(RadBuilder* b, int64_t rows, int64_t N, int64_t
  * declares the op at that dtype: a CPU-only engine takes the pair. */
 inline rad_op decl_gated_fold_iqr(RadBuilder* b, int64_t rows, int64_t N, int64_t K, rad_weight w,
                                   rad_weight ws, std::initializer_list<rad_buf> reads,
-                                  std::initializer_list<rad_buf> writes, int64_t* gated_rows) {
+                                  std::initializer_list<rad_buf> writes, int64_t* gated_rows,
+                                  double limit = 0.0) {
     if (rows <= 0 || N % 256 || K % 256) return 0;
+    if (!rad_op_declared(b, "gemm_nt_q_gated")) return 0;
     const int64_t hi = rows < 16 ? rows : 16;
-    const rad_op op = rw(b, RAD_OP(b, "gemm_nt_q_gated",
-                             RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
-                                        RAD_INT("group", RAD_SCALE_GROUP),
-                                        RAD_STR("dtype", "i8a8h"),
-                                        RAD_STR("act", "silu")),
-                             RAD_WEIGHTS(w, ws)),
-                         reads, writes);
+    /* RAD_OP_OPT probes the active backend's domain without recording Program::misses, so GPU
+     * backends without an IQR gated kernel (e.g. libbw, libr3d) fall back cleanly with zero
+     * device_holes() and zero host pinning. */
+    const rad_op raw = limit > 0.0
+        ? RAD_OP_OPT(b, "gemm_nt_q_gated",
+                     RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
+                                RAD_INT("group", RAD_SCALE_GROUP),
+                                RAD_STR("dtype", "i8a8h"),
+                                RAD_STR("act", "silu"),
+                                RAD_F64("limit", limit)),
+                     RAD_WEIGHTS(w, ws))
+        : RAD_OP_OPT(b, "gemm_nt_q_gated",
+                     RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
+                                RAD_INT("group", RAD_SCALE_GROUP),
+                                RAD_STR("dtype", "i8a8h"),
+                                RAD_STR("act", "silu")),
+                     RAD_WEIGHTS(w, ws));
+    if (!raw || !rad_op_resolved(b, raw)) return 0;
+    const rad_op op = rw(b, raw, reads, writes);
     if (op) *gated_rows = hi;
     return op;
 }

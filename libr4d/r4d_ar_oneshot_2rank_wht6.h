@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include "r4d_ar_seq.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"   // r4d_xor_lane
 
 #define R4D_AR_SPIN_MAX 4000000000ULL
@@ -208,6 +209,7 @@ __device__ __forceinline__ void wht6_handshake(unsigned int* peer_flags, unsigne
     unsigned long long z = 0;
     while (r4d_ar_seq_behind(load_sys_acq(&my_flags[b]), s)) {
       if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+      __builtin_amdgcn_s_sleep(1);
     }
   }
   __syncthreads();
@@ -318,7 +320,7 @@ __device__ __forceinline__ Wht6Slot wht6_slot(char* peer_scratch, const char* my
 }
 
 template <typename T>
-__global__ void r4d_ar_oneshot_2rank_wht6_kernel(
+__device__ __forceinline__ void r4d_ar_oneshot_2rank_wht6_body(
     const T* __restrict__ in, char* peer_scratch, const char* my_scratch, char* loc_pack,
     T* __restrict__ out, unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
     int n_groups, int n_chunks, long slot_stride_bytes, long scale_off_bytes, int drain, int acq,
@@ -360,6 +362,30 @@ __global__ void r4d_ar_oneshot_2rank_wht6_kernel(
     wht6_reduce_chunk(st, c, n_groups, lane, lig, gw, w.m_pay, w.m_sc, w.l_pay, w.l_sc);
 }
 
+template <typename T>
+__global__ void r4d_ar_oneshot_2rank_wht6_kernel(
+    const T* __restrict__ in, char* peer_scratch, const char* my_scratch, char* loc_pack,
+    T* __restrict__ out, unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
+    int n_groups, int n_chunks, long slot_stride_bytes, long scale_off_bytes, int drain, int acq,
+    unsigned int nbw, long stage) {
+  r4d_ar_oneshot_2rank_wht6_body<T>(in, peer_scratch, my_scratch, loc_pack, out, peer_flags,
+                                    my_flags, seq_ctrs, n_groups, n_chunks, slot_stride_bytes,
+                                    scale_off_bytes, drain, acq, nbw, stage);
+}
+
+template <typename T>
+__global__ void r4dchain_ar_oneshot_2rank_wht6(
+    const T* __restrict__ in, char* peer_scratch, const char* my_scratch, char* loc_pack,
+    T* __restrict__ out, unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
+    int n_groups, int n_chunks, long slot_stride_bytes, long scale_off_bytes, int drain, int acq,
+    unsigned int nbw, long stage) {
+  r4d_chain_wait();
+  r4d_ar_oneshot_2rank_wht6_body<T>(in, peer_scratch, my_scratch, loc_pack, out, peer_flags,
+                                    my_flags, seq_ctrs, n_groups, n_chunks, slot_stride_bytes,
+                                    scale_off_bytes, drain, acq, nbw, stage);
+  r4d_chain_done();
+}
+
 static int clamp_blocks(int nb, int upper) {
   if (nb < 1) nb = 1; if (nb > upper) nb = upper;
   if (nb > R4D_AR_MAX_BLOCKS) nb = R4D_AR_MAX_BLOCKS; return nb;
@@ -375,7 +401,7 @@ static void r4d_ar_wht6_launch(int64_t peer_scratch, int64_t my_scratch, int64_t
                             int64_t slot_stride_bytes, int64_t scale_off_bytes, int64_t inp,
                             int64_t out, int64_t n_elem, int64_t dtype, int64_t stream_i,
                             int64_t nblocks, int64_t nthreads, int64_t drain, int64_t acq,
-                            int64_t stage = 0) {
+                            int64_t stage = 0, int64_t chain = 0) {
   hipStream_t st = (hipStream_t)stream_i;
   if (dtype != 0 && dtype != 1) throw std::runtime_error("pack ar: only bf16/fp16 payloads");
   if (n_elem % GROUP != 0) throw std::runtime_error("pack ar: n_elem not a multiple of GROUP");
@@ -383,12 +409,17 @@ static void r4d_ar_wht6_launch(int64_t peer_scratch, int64_t my_scratch, int64_t
   const int n_chunks = (n_groups + CHUNK_GROUPS - 1) / CHUNK_GROUPS;
   const int nb = clamp_blocks((int)nblocks, n_chunks);
   const int nt = clamp_threads((int)nthreads);
-#define LF(T) r4d_ar_oneshot_2rank_wht6_kernel<T><<<nb, nt, 0, st>>>( \
+#define LF(K, T) K<T><<<nb, nt, 0, st>>>( \
     (const T*)inp, (char*)peer_scratch, (const char*)my_scratch, (char*)loc_pack, (T*)out, \
     (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n_groups, n_chunks, \
     (long)slot_stride_bytes, (long)scale_off_bytes, (int)drain, (int)acq, \
     (unsigned)R4D_AR_MAX_BLOCKS, (long)stage)
-  if (dtype == 0) LF(__hip_bfloat16);
-  else LF(__half);
+  if (chain) {
+    if (dtype == 0) LF(r4dchain_ar_oneshot_2rank_wht6, __hip_bfloat16);
+    else            LF(r4dchain_ar_oneshot_2rank_wht6, __half);
+  } else {
+    if (dtype == 0) LF(r4d_ar_oneshot_2rank_wht6_kernel, __hip_bfloat16);
+    else            LF(r4d_ar_oneshot_2rank_wht6_kernel, __half);
+  }
 #undef LF
 }

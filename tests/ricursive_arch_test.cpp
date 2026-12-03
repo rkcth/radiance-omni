@@ -174,6 +174,7 @@ TEST(bf16_ripple_65b_schedule_valres_gate_clamp_both_kv_and_tp) {
                 REQUIRE_EQ(count_op(b, "attn_paged"), 10);
                 REQUIRE_EQ(count_op(b, "rope"), 2 * 8);
                 REQUIRE_EQ(count_op(b, "qkv_norm_rope_kv_store"), 10);
+                /* Exact wire (default build_ctx): 20 ar_rmsnorm ops at world==2. */
                 CHECK_EQ(count_op(b, "ar_rmsnorm"), world == 2 ? 20 : 0);
 
                 for (int l = 0; l < 10; ++l) {
@@ -213,12 +214,24 @@ TEST(iq8r_and_iqr_v4_rotated_trunks_fuse_gate_ar_and_residual_fold) {
                 CHECK(m.vin.q8_fed && m.vin.q8_rot);
                 CHECK(m.attn.q8_fed && m.attn.q8_rot);
                 CHECK(m.ffn.q8_fed && m.ffn.q8_rot);
-                CHECK_EQ(count_op(b, "rmsnorm_had_quant_i8g"), 20);
+                /* At world==2 (exact wire), 19 of 20 sub-block boundaries fuse into PeriNorm
+                 * sandwich, leaving layer 0's attn pre-norm as rmsnorm_had_quant_i8g. */
+                CHECK_EQ(count_op(b, "rmsnorm_had_quant_i8g"), world == 2 ? 1 : 20);
+                CHECK_EQ(count_op(b, "ar_rmsnorm_post_had_quant_i8g"), world == 2 ? 19 : 0);
+                CHECK_EQ(count_op(b, "lerp_sigmoid_had_quant_i8g"), 10);
+                CHECK_EQ(count_op(b, "lerp_sigmoid"), 0);
                 CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 10);
                 CHECK_EQ(count_op(b, "act_mul"), 0);
                 CHECK_EQ(count_op(b, "ar_rmsnorm"), world == 2 ? 20 : 0);
+                /* Clamped IQR gated fold declared for IQR-V4 (mode==1), not IQ8R (mode==0). */
+                CHECK_EQ(count_op(b, "gemm_nt_q_gated"), mode == 1 ? 10 : 0);
+                if (mode == 1) {
+                    const RecOp* gg = find_op(b, "gemm_nt_q_gated", 0);
+                    REQUIRE(gg != nullptr);
+                    CHECK_NEAR(pflt(gg, "limit"), 20.0, 1e-6);
+                }
                 /* Only layer 9's MLP needs an explicit add; the other 19 sub-blocks fold into
-                 * the next sub-block's NormQuant residual! */
+                 * the next sub-block's NormQuant / sandwich! */
                 CHECK_EQ(count_op(b, "add"), 1);
                 CHECK_EQ(count_op(b, "gemm_nt"), 0);
                 CHECK_EQ(count_op(b, "gemm_nt_q"), 70);
@@ -226,6 +239,55 @@ TEST(iq8r_and_iqr_v4_rotated_trunks_fuse_gate_ar_and_residual_fold) {
                 steps_lint_clean(b, rank, world);
             }
         }
+    }
+}
+
+TEST(tp2_wire6_and_perinorm_sandwich_t16_dispatch) {
+    for (int rank = 0; rank < 2; ++rank) {
+        MetaKV mk = ripple_meta(10);
+        RadBuilder b;
+        trunk_encs(&b, iqr_v4_u4());
+        RadBuildCtx ctx = build_ctx(rank, 2);
+        ctx.tp_wire_lossy = 1;
+        ctx.tp_wire_min_bytes = 128 * 1024; /* --tp-wire: 160 KiB at T=16 triggers wire=6 */
+        REQUIRE_EQ(ricursive::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+        CHECK_EQ(count_op(b, "ar_rmsnorm"), 40);                  /* 20 exact + 20 wire=6 */
+        CHECK_EQ(count_op(b, "ar_rmsnorm_post_had_quant_i8g"), 38); /* 19 exact + 19 wire=6 */
+        CHECK_EQ(count_op(b, "lerp_sigmoid_had_quant_i8g"), 10);
+        CHECK_EQ(count_op(b, "gemm_nt_q_gated"), 10);
+
+        /* Verify T=16 (160 KiB >= 128 KiB wire6 floor) dispatches wire=6 sandwich, wire=6 final
+         * ar_rmsnorm, clamped gemm_nt_q_gated, and lerp_sigmoid_had_quant_i8g with 0 unfused AR. */
+        RadBatch v16 = prefill_batch();
+        v16.n_tok = 16;
+        v16.max_q_len = 16;
+        RadCtx cv16{.b = &b, .batch = &v16, .rank = rank, .world = 2};
+        ricursive::step(&cv16, &v16);
+        CHECK_LINT(b, &cv16);
+        CHECK(cv16.step_fail.empty());
+        int n_sand_w6 = 0, n_ar_rms_w6 = 0, n_unfused_ar = 0, n_gated = 0, n_valhq = 0;
+        for (const auto& is : cv16.issues) {
+            const RecOp& ro = b.ops[(size_t)(is.op - 1)];
+            if (ro.op == "ar_rmsnorm_post_had_quant_i8g") {
+                CHECK_EQ(pint(&ro, "wire"), 6);
+                ++n_sand_w6;
+            } else if (ro.op == "ar_rmsnorm") {
+                CHECK_EQ(pint(&ro, "wire"), 6);
+                ++n_ar_rms_w6;
+            } else if (ro.op == "all_reduce") {
+                ++n_unfused_ar;
+            } else if (ro.op == "gemm_nt_q_gated") {
+                ++n_gated;
+            } else if (ro.op == "lerp_sigmoid_had_quant_i8g") {
+                ++n_valhq;
+            }
+        }
+        CHECK_EQ(n_sand_w6, 19);
+        CHECK_EQ(n_ar_rms_w6, 1); /* layer 9 MLP tail */
+        CHECK_EQ(n_unfused_ar, 1); /* embed_ar only */
+        CHECK_EQ(n_gated, 10);
+        CHECK_EQ(n_valhq, 10);
     }
 }
 
@@ -331,6 +393,12 @@ TEST(dflash2_production_iqr_tp2_i8kv_split_kv_and_short_block) {
                 CHECK_EQ(m.df.cfg.vocab_real, (int64_t)100278);
                 CHECK_EQ(m.df.block_lo, (int64_t)4);
                 CHECK(m.df.op_attn_full != 0);
+                /* Feature 2 #4/#5: DFlash2 fuses context hidden_norm+quant, IQR gate_up+silu+quant,
+                 * and head_dim=128 qkv_norm_rope_kv_store on both query and context passes. */
+                CHECK(m.df.op_cnorm_q != 0);
+                CHECK(m.df.op_gug[0] != 0);
+                CHECK(m.df.op_qkr[0] != 0);
+                CHECK(m.df.op_cqkr[0] != 0);
                 CHECK(m.kv_draft != 0 && m.kv_draft_full != 0);
                 CHECK_EQ(m.df.kv_full, m.kv_draft_full);
                 /* 2 trunk KV groups + 2 split drafter KV groups (4096 window + 16384 window) */
@@ -356,11 +424,23 @@ TEST(dflash2_production_iqr_tp2_i8kv_split_kv_and_short_block) {
                 ricursive::step(&c_ctx, &ctx_b);
                 CHECK_EQ(report_lint(lint_step(b, { &c_tr, &c_ctx })), (size_t)0);
                 CHECK(c_ctx.step_fail.empty());
-                /* Context pass must issue rope on layers 0..3 only (4 ropes, skipping NoPE layer 4) */
-                int ctx_ropes = 0;
-                for (const auto& is : c_ctx.issues)
-                    if (b.ops[(size_t)(is.op - 1)].op == "rope") ++ctx_ropes;
-                CHECK_EQ(ctx_ropes, 4);
+                /* Context pass uses fused qkv_norm_rope_kv_store on all 5 layers (head_dim=128),
+                 * with NoPE layer 4 declaring rotary_dim=0 and fused op_cnorm_q. */
+                int ctx_qkr = 0, ctx_ropes = 0, ctx_cnq = 0;
+                for (const auto& is : c_ctx.issues) {
+                    const RecOp& ro = b.ops[(size_t)(is.op - 1)];
+                    if (ro.op == "qkv_norm_rope_kv_store") {
+                        ++ctx_qkr;
+                        if (ctx_qkr == 5) CHECK_EQ(pint(&ro, "rotary_dim"), 0);
+                    } else if (ro.op == "rope") {
+                        ++ctx_ropes;
+                    } else if (ro.op == "rmsnorm_had_quant_i8g") {
+                        ++ctx_cnq;
+                    }
+                }
+                CHECK_EQ(ctx_qkr, 5);
+                CHECK_EQ(ctx_ropes, 0);
+                CHECK_EQ(ctx_cnq, 1);
 
                 for (int64_t blk : { (int64_t)16, (int64_t)4 }) {
                     RadBatch qry_b = decode_batch();
@@ -446,6 +526,49 @@ TEST(ricursive_chat_format_declares_hermes_tool_calls_and_think) {
     CHECK_EQ(std::string(cf->object_args_key), std::string("arguments"));
     CHECK_EQ(cf->n_triggers, (uint32_t)1);
     CHECK_EQ(std::string(cf->triggers[0]), std::string("<tool_call>"));
+}
+
+TEST(ricursive_cast_v3_wires_router_add_and_skips_sand_on_cast_layers) {
+    MetaKV mk = ripple_meta(8);
+    RadBuilder b;
+    RadBuildCtx ctx = build_ctx(0, 1);
+
+    float dummy_dir[8] = {};
+    float dummy_router[8] = {};
+    int32_t dummy_rmap[4] = { 0, 1, 0, 1 };
+    int32_t dummy_seq_route[4] = {};
+    float dummy_scales[8] = { 0, 0, 1, 1, 1, 1, 0, 0 };
+    RadControlVector cv{};
+    cv.n_layers = 8;
+    cv.n_embd = 5120;
+    cv.dir = dummy_dir;
+    cv.scales = dummy_scales;
+    cv.cast_dir = dummy_dir;
+    cv.cast_n_routes = 4;
+    cv.cast_n_experts = 2;
+    cv.cast_max_slots = 256;
+    cv.cast_router_layer = 2;
+    cv.cast_first = 2;
+    cv.cast_last = 5;
+    cv.cast_flags = 1u;
+    cv.cast_router = dummy_router;
+    cv.cast_rmap = dummy_rmap;
+    cv.cast_seq_route = dummy_seq_route;
+    ctx.cvec = &cv;
+
+    REQUIRE_EQ(ricursive::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const ricursive::Model& m = ricursive::g_model[0];
+    CHECK(m.b_cast_on != RAD_NULL_HANDLE);
+    CHECK(m.layers[2].cast_route.op != RAD_NULL_HANDLE);
+    CHECK(m.layers[2].cast_add.op != RAD_NULL_HANDLE);
+    CHECK(m.layers[3].cast_add.op != RAD_NULL_HANDLE);
+    CHECK(m.layers[5].cast_add.op != RAD_NULL_HANDLE);
+    CHECK_EQ(m.layers[1].cast_add.op, RAD_NULL_HANDLE);
+    CHECK_EQ(m.layers[6].cast_add.op, RAD_NULL_HANDLE);
+    CHECK(m.layers[2].mlp.op_add != RAD_NULL_HANDLE);
+    CHECK(m.layers[3].mlp.op_add != RAD_NULL_HANDLE);
+    CHECK_EQ(m.layers[3].attn.op_sand_exact, RAD_NULL_HANDLE);
+    CHECK_EQ(m.layers[4].attn.op_sand_exact, RAD_NULL_HANDLE);
 }
 
 RAD_TEST_MAIN()

@@ -1116,6 +1116,8 @@ AVX_KERNEL(gemm_nt_q_gated) {
     if (ob && numel(ob) < M * n) return RAD_E_SHAPE;
 
     const bool mx = B->dtype == RAD_FP4E2M1;
+    const float limit = p_f32(a, "limit", 0.0f);
+    if (!std::isfinite(limit) || limit < 0.0f) return RAD_E_INVAL;
     const Scales SA = make_scales(as_, M, K, false);
     const Scales SB = make_scales(bs_, N, K, mx);
     const Mat ma = as_mat(A, K), mb = as_mat(B, K);
@@ -1138,6 +1140,13 @@ AVX_KERNEL(gemm_nt_q_gated) {
         float* out = scratch_f32_b((size_t)n);
         float* tmp = scratch_f32_c((size_t)n);
         for (int64_t j = 0; j < N; ++j) row[j] = rad_bf16_to_f32(rad_f32_to_bf16(P[m * N + j]));
+        if (limit > 0.0f) {
+            for (int64_t j = 0; j < n; ++j) {
+                if (row[j] > limit) row[j] = limit;
+                if (row[n + j] > limit) row[n + j] = limit;
+                else if (row[n + j] < -limit) row[n + j] = -limit;
+            }
+        }
         gate_bf16(row, row + n, out, n, act, tmp);
         fp8_emit(out, tmp, n, g, q, s, ob, m);
     }

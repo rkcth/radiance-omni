@@ -724,6 +724,24 @@ extern "C" int r4d_shape_lerp_sigmoid(const RadParam* p, int n_p, int operand, R
     R4D_PICK(l);
 }
 
+extern "C" int r4d_shape_lerp_sigmoid_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                    RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", R4D_I8_GROUP);
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    if (g != R4D_I8_GROUP && g != R4D_I8_GROUP_WIDE) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, n),
+        opd(D, M, n),
+        opd((uint32_t)RAD_F32, 1),
+        opd((uint32_t)RAD_I8, M, n),
+        opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
+        opd(D, M, n),
+    };
+    R4D_PICK(l);
+}
+
 extern "C" int r4d_shape_fill(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M");
     const int64_t n = pi(p, n_p, "n");
@@ -1702,6 +1720,24 @@ extern "C" int r4d_shape_ar_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, in
         opd((uint32_t)RAD_I8, M, n),
         opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
         opd((uint32_t)RAD_BF16, M, n),
+    };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_ar_rmsnorm_post_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                       RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", R4D_I8_GROUP);
+    if (g != R4D_I8_GROUP && g != R4D_I8_GROUP_WIDE) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_F32,  n),
+        opd((uint32_t)RAD_I8, M, n),
+        opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_F32,  n),
     };
     R4D_PICK(l);
 }

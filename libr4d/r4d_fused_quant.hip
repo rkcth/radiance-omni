@@ -519,9 +519,9 @@ __device__ __forceinline__ unsigned int arq_load_acq(const unsigned int* p) {
 template <bool WF32, bool RES, uint32_t THR, int WIRE, bool POST = false, bool HI8 = false,
           bool PAD = false, uint32_t SUB = 1, class CH = R4dUnchained, bool QZ = true>
 __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
-    uint16_t* __restrict__ x, uint16_t* __restrict__ res, const void* __restrict__ w,
+    uint16_t* x, uint16_t* __restrict__ res, const void* __restrict__ w,
     const void* __restrict__ wp,
-    uint16_t* __restrict__ y, uint8_t* __restrict__ q, float* __restrict__ s,
+    uint16_t* y, uint8_t* __restrict__ q, float* __restrict__ s,
     int4* peer_base, const int4* my_base, unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, char* loc_pack, long loc_scale_off, int M, uint32_t n, uint32_t nkb,
     float eps, float wadd, uint32_t r_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld,
@@ -663,6 +663,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
          * peer never filled. */
         while (r4d_ar_seq_behind(arq_load_acq(&my_flags[b]), sq)) {
             if (++z > R4D_ARQ_SPIN_MAX) __builtin_trap();
+            __builtin_amdgcn_s_sleep(1);
         }
     }
     __syncthreads();
@@ -774,7 +775,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     const uint16_t* __restrict__ P = (const uint16_t*)ms;
 
     for (int row = r0; row < r1; ++row) {
-        uint16_t* __restrict__ xr = x + (size_t)row * n;
+        uint16_t* xr = x + (size_t)row * n;
         const uint16_t* __restrict__ pr = P + (size_t)row * n;
         uint16_t* __restrict__ rr = RES ? res + (size_t)row * r_ld : nullptr;
         const uint16_t* __restrict__ nr = RES ? rr : xr;
@@ -1042,9 +1043,8 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
                                    long stage, bool wide = false, bool chain = false,
                                    bool qz = true) {
     if (!x || !w || (qz ? (!q || !s) : !y)) return -1;
-    if (!qz && (wire != 0 || wp || hi8)) return -13;   // the bf16 form: exact wire, no post-norm
+    if (!qz && (wp || hi8)) return -13;          // the bf16 form: both wires, no post-norm
     if (wp && !res) return -10;                  // a post-norm needs the stream
-    if (hi8 && wp) return -11;
     if (hi8 && (n % (int)kGroup)) return -12;
     if (wide && (!hi8 || n % (2 * (int)kGroup))) return -12;
     if (!peer_scratch || !my_scratch || !peer_flags || !my_flags || !seq_ctrs) return -1;
@@ -1089,16 +1089,18 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
     do { if (pad) R4D_ARQ_HP(wf, rs, T, W, PO, H, (W == 6), SUB, CH, QZ);                        \
          else R4D_ARQ_HP(wf, rs, T, W, PO, H, false, SUB, CH, QZ); } while (0)
 #define R4D_ARQ_P(wf, rs, T, W, PO) R4D_ARQ_H(wf, rs, T, W, PO, false, 1u, R4dUnchained, true)
-#define R4D_ARQ_T(wf, rs, T, W, CH)                                                              \
-    do { if (wide) R4D_ARQ_H(wf, rs, T, W, false, true, 2u, CH, true);                           \
-         else if (hi8) R4D_ARQ_H(wf, rs, T, W, false, true, 1u, CH, true);                       \
-         else R4D_ARQ_P(wf, rs, T, W, false); } while (0)
+#define R4D_ARQ_T(wf, rs, T, W, PO, CH)                                                          \
+    do { if (wide) R4D_ARQ_H(wf, rs, T, W, PO, true, 2u, CH, true);                              \
+         else if (hi8) R4D_ARQ_H(wf, rs, T, W, PO, true, 1u, CH, true);                          \
+         else R4D_ARQ_P(wf, rs, T, W, PO); } while (0)
 #define R4D_ARQ_W(wf, rs, T, CH)                                                                 \
-    do { if (!qz) R4D_ARQ_H(wf, rs, T, 0, false, false, 1u, CH, false);                          \
-         else if (wire == 6 && rs && wp) R4D_ARQ_P(wf, rs, T, 6, true);                          \
-         else if (wire == 6) R4D_ARQ_T(wf, rs, T, 6, CH);                                        \
-         else if (rs && wp) R4D_ARQ_P(wf, rs, T, 0, true);                                       \
-         else R4D_ARQ_T(wf, rs, T, 0, CH); } while (0)
+    do { if (!qz) {                                                                              \
+             if (wire == 6) R4D_ARQ_H(wf, rs, T, 6, false, false, 1u, CH, false);                \
+             else           R4D_ARQ_H(wf, rs, T, 0, false, false, 1u, CH, false);                \
+         } else if (wire == 6 && rs && wp) R4D_ARQ_T(wf, rs, T, 6, true, CH);                    \
+         else if (wire == 6)               R4D_ARQ_T(wf, rs, T, 6, false, CH);                   \
+         else if (rs && wp)                R4D_ARQ_T(wf, rs, T, 0, true, CH);                    \
+         else                              R4D_ARQ_T(wf, rs, T, 0, false, CH); } while (0)
 #define R4D_ARQ(wf, rs)                                                                          \
     do { if (ch)              R4D_ARQ_W(wf, rs, 1024, r4dchain);                                 \
          else if (thr == 1024) R4D_ARQ_W(wf, rs, 1024, R4dUnchained);                            \
@@ -1137,30 +1139,31 @@ extern "C" int r4d_ar_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, 
                                             int r_ld, int y_ld, int q_ld, int s_ld, long stream,
                                             int nblocks, int nthreads, int drain, int acq,
                                             int wire, long loc_pack, long loc_scale_off,
-                                            long stage, int group, int chain) {
+                                            long stage, int group, int chain, long wp) {
     if (group != (int)kGroup && group != 2 * (int)kGroup) return -12;
     return ar_rmsnorm_quant_launch(peer_scratch, my_scratch, peer_flags, my_flags, seq_ctrs,
                                    slot_stride16, x, res, w, y, q, s, M, n, eps, wadd, w_f32,
                                    r_ld, y_ld, q_ld, s_ld, stream, nblocks, nthreads, drain, acq,
-                                   wire, loc_pack, loc_scale_off, 0, true, stage,
+                                   wire, loc_pack, loc_scale_off, wp, true, stage,
                                    group == 2 * (int)kGroup, chain != 0);
 }
 
 // The same all-reduce, residual add and norm with no quantiser (ar_rmsnorm), for a block whose
-// linears read the bf16 norm output (arch/common's bf16 blocks): `y` is required, the exact wire
-// only, no post-norm. The reduce, the add and the norm's pass are the quantised forms' code, so `x`,
-// the residual and `y` are `all_reduce` + `add` + `rmsnorm`'s bytes. `chain`: the chained form at the
-// decode width.
+// linears read the bf16 norm output (arch/common's bf16 blocks): `y` is required, both wires
+// (`wire` 0 exact or 6 rotated 6-bit), no post-norm. The reduce, the add and the norm's pass are
+// the quantised forms' code, so `x`, the residual and `y` are `all_reduce` + `add` + `rmsnorm`'s
+// bytes. `chain`: the chained form at the decode width.
 extern "C" int r4d_ar_rmsnorm_bf16(long peer_scratch, long my_scratch, long peer_flags,
                                    long my_flags, long seq_ctrs, long slot_stride16,
                                    long x, long res, long w, long y, int M, int n, float eps,
                                    float wadd, int w_f32, int r_ld, int y_ld, long stream,
                                    int nblocks, int nthreads, int drain, int acq, long stage,
-                                   int chain) {
+                                   int chain, int wire, long loc_pack, long loc_scale_off) {
     return ar_rmsnorm_quant_launch(peer_scratch, my_scratch, peer_flags, my_flags, seq_ctrs,
                                    slot_stride16, x, res, w, y, 0, 0, M, n, eps, wadd, w_f32,
                                    r_ld, y_ld, 0, 0, stream, nblocks, nthreads, drain, acq,
-                                   0, 0, 0, 0, false, stage, false, chain != 0, false);
+                                   wire, loc_pack, loc_scale_off, 0, false, stage, false,
+                                   chain != 0, false);
 }
 
 // ============================================================== the plugin ABI entry points
@@ -1349,5 +1352,158 @@ extern "C" int r4d_rad_gate_quant_fp8(const RadArgs* a, RadStream stream) {
 /* gate_quant_fp8 at had_quant_act_i8g's codes, for an out projection stored rotated (i8a8h). */
 extern "C" int r4d_rad_gate_had_quant_i8g(const RadArgs* a, RadStream stream) {
     return rad_gate_quant(a, stream, true);
+}
+
+/* ================================================== lerp_sigmoid_had_quant_i8g (Ripple valres) */
+/* Vectorized lerp_sigmoid(a, b, w[0]) rounded to BF16, optional BF16 store, then 128-wide FWHT +
+ * per-(row, group) int8 quantization in one pass — byte-identical to lerp_sigmoid + had_quant_act_i8g. */
+namespace {
+
+template <bool WF32, uint32_t SUB>
+__device__ __forceinline__ void lerp_sigmoid_had_quant_body(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, const void* __restrict__ w,
+    uint16_t* __restrict__ y, uint8_t* __restrict__ q, float* __restrict__ s,
+    uint32_t n, uint32_t nkb, uint32_t a_ld, uint32_t b_ld, uint32_t y_ld,
+    uint32_t q_ld, uint32_t s_ld) {
+    const uint32_t m = blockIdx.x;
+    const uint32_t lane = threadIdx.x & (kWave - 1u);
+    const uint32_t wave = threadIdx.x / kWave;
+    const uint32_t nw = blockDim.x / kWave;
+    const float wv = WF32 ? ((const float*)w)[0] : bf2f(((const uint16_t*)w)[0]);
+    const float blend = bf2f(f2bf(1.0f / (1.0f + expf(-wv))));
+    const float inv = 1.0f - blend;
+    const bool lo = blend < 0.5f;
+
+    const uint16_t* __restrict__ ar = a + (size_t)m * a_ld;
+    const uint16_t* __restrict__ br = b + (size_t)m * b_ld;
+    uint16_t* __restrict__ yr = y ? y + (size_t)m * y_ld : nullptr;
+    uint8_t* __restrict__ qr = q + (size_t)m * q_ld;
+    float* __restrict__ sr = s + (size_t)m * s_ld;
+
+    for (uint32_t kb = wave; kb < nkb; kb += nw) {
+        float v[SUB][4];
+        float mx = 0.0f;
+#pragma unroll
+        for (uint32_t u = 0; u < SUB; ++u) {
+            const uint32_t c0 = (kb * SUB + u) * (uint32_t)kGroup + lane * 4u;
+            const uint2 va = *(const uint2*)(ar + c0);
+            const uint2 vb = *(const uint2*)(br + c0);
+            const uint16_t aa[4] = { (uint16_t)(va.x & 0xFFFFu), (uint16_t)(va.x >> 16),
+                                     (uint16_t)(va.y & 0xFFFFu), (uint16_t)(va.y >> 16) };
+            const uint16_t bb[4] = { (uint16_t)(vb.x & 0xFFFFu), (uint16_t)(vb.x >> 16),
+                                     (uint16_t)(vb.y & 0xFFFFu), (uint16_t)(vb.y >> 16) };
+            uint16_t hh[4];
+#pragma unroll
+            for (uint32_t j = 0; j < 4; ++j) {
+                const float av = bf2f(aa[j]), bv = bf2f(bb[j]);
+                const float lv = lo ? (av + blend * (bv - av)) : (bv - inv * (bv - av));
+                hh[j] = f2bf(lv);
+                v[u][j] = bf2f(hh[j]);
+            }
+            if (yr) {
+                *(uint2*)(yr + c0) = make_uint2(
+                    (uint32_t)hh[0] | ((uint32_t)hh[1] << 16),
+                    (uint32_t)hh[2] | ((uint32_t)hh[3] << 16));
+            }
+            r4d_fwht_wave<128>(v[u], (int)lane);
+#pragma unroll
+            for (uint32_t j = 0; j < 4; ++j) mx = fmaxf(mx, fabsf(v[u][j]));
+        }
+        mx = r4d_wave_max(mx);
+        const float sc = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
+        const float inv_sc = 1.0f / sc;
+        if (lane == 0) sr[kb] = sc;
+#pragma unroll
+        for (uint32_t u = 0; u < SUB; ++u) {
+            const uint32_t c0 = (kb * SUB + u) * (uint32_t)kGroup + lane * 4u;
+            *(uint32_t*)(qr + c0) = q8_pack4<true>(v[u][0], v[u][1], v[u][2], v[u][3], inv_sc);
+        }
+    }
+    (void)n;
+}
+
+template <bool WF32, uint32_t SUB>
+__global__ __launch_bounds__(1024) void lerp_sigmoid_had_quant_kernel(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, const void* __restrict__ w,
+    uint16_t* __restrict__ y, uint8_t* __restrict__ q, float* __restrict__ s,
+    uint32_t n, uint32_t nkb, uint32_t a_ld, uint32_t b_ld, uint32_t y_ld,
+    uint32_t q_ld, uint32_t s_ld) {
+    lerp_sigmoid_had_quant_body<WF32, SUB>(a, b, w, y, q, s, n, nkb, a_ld, b_ld, y_ld, q_ld, s_ld);
+}
+
+template <bool WF32, uint32_t SUB>
+__global__ __launch_bounds__(1024) void r4dchain_lerp_sigmoid_had_quant(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, const void* __restrict__ w,
+    uint16_t* __restrict__ y, uint8_t* __restrict__ q, float* __restrict__ s,
+    uint32_t n, uint32_t nkb, uint32_t a_ld, uint32_t b_ld, uint32_t y_ld,
+    uint32_t q_ld, uint32_t s_ld) {
+    r4d_chain_wait();
+    lerp_sigmoid_had_quant_body<WF32, SUB>(a, b, w, y, q, s, n, nkb, a_ld, b_ld, y_ld, q_ld, s_ld);
+    r4d_chain_done();
+}
+
+}  // namespace
+
+enum { LHQ_A = 0, LHQ_B, LHQ_W, LHQ_Q, LHQ_S, LHQ_Y };
+
+extern "C" int r4d_rad_lerp_sigmoid_had_quant_i8g(const RadArgs* a, RadStream stream) {
+    const RadTensor* ta = r4d_opt(a, LHQ_A);
+    const RadTensor* tb = r4d_opt(a, LHQ_B);
+    const RadTensor* tw = r4d_opt(a, LHQ_W);
+    const RadTensor* tq = r4d_opt(a, LHQ_Q);
+    const RadTensor* ts = r4d_opt(a, LHQ_S);
+    const RadTensor* ty = r4d_opt(a, LHQ_Y);
+    if (!ta || !tb || !tw || !tq || !ts) return R4D_NO(RAD_E_INVAL);
+    if (ta->dtype != RAD_BF16 || tb->dtype != RAD_BF16 || tq->dtype != RAD_I8 ||
+        ts->dtype != RAD_F32 || (ty && ty->dtype != RAD_BF16))
+        return R4D_NO(RAD_E_DTYPE);
+    if (tw->dtype != RAD_F32 && tw->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (r4d_numel(tw) < 1) return R4D_NO(RAD_E_SHAPE);
+    if (ta->rank != 2 || tb->rank != 2 || tq->rank != 2 || ts->rank != 2) return R4D_NO(RAD_E_SHAPE);
+    if (ty && ty->rank != 2) return R4D_NO(RAD_E_SHAPE);
+
+    const long long M = ta->shape[0], K = ta->shape[1];
+    const long long g0 = r4d_quant_act_fp8_group();
+    const long long grp = r4d_geti_or(a, "group", g0);
+    const bool wide = (grp == R4D_I8_GROUP_WIDE);
+    if (grp != g0 && !wide) return R4D_NO(RAD_E_SHAPE);
+    if (M < 1 || K < 1 || (K % grp) != 0) return R4D_NO(RAD_E_SHAPE);
+    const long long nkb = K / grp;
+    if (tb->shape[0] != M || tb->shape[1] != K || tq->shape[0] != M || tq->shape[1] != K ||
+        ts->shape[0] != M || ts->shape[1] != nkb)
+        return R4D_NO(RAD_E_SHAPE);
+    if (ty && (ty->shape[0] != M || ty->shape[1] != K)) return R4D_NO(RAD_E_SHAPE);
+
+    const long long ap = r4d_row_pitch(ta), bp = r4d_row_pitch(tb);
+    const long long qp = r4d_row_pitch(tq), sp = r4d_row_pitch(ts);
+    const long long yp = ty ? r4d_row_pitch(ty) : 0;
+    if (ap < 0 || bp < 0 || qp < 0 || sp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
+    if ((ap & 3) || (bp & 3) || (qp & 3) || (ty && (yp & 3))) return R4D_NO(RAD_E_ALIGN);
+    if (!r4d_aligned(ta->data, 8) || !r4d_aligned(tb->data, 8) || !r4d_aligned(tq->data, 4) ||
+        (ty && !r4d_aligned(ty->data, 8)))
+        return R4D_NO(RAD_E_ALIGN);
+
+    const int thr = std::min((int)nkb, r4d_act_threads((int)M, (int)K) / (int)kWave) * (int)kWave;
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    int emit_rc = RAD_OK;
+#define R4D_LHQ_K(K_)                                                                             \
+    emit_rc = R4D_EMIT(stream, K_, dim3((uint32_t)M), dim3((uint32_t)thr), 0,                     \
+                       (const uint16_t*)ta->data, (const uint16_t*)tb->data,                      \
+                       (const void*)tw->data, (uint16_t*)(ty ? ty->data : nullptr),               \
+                       (uint8_t*)tq->data, (float*)ts->data, (uint32_t)K, (uint32_t)nkb,          \
+                       (uint32_t)ap, (uint32_t)bp, (uint32_t)(ty ? yp : K), (uint32_t)qp,         \
+                       (uint32_t)sp)
+#define R4D_LHQ_C(WF, SUB)                                                                        \
+    do { if (ch) R4D_LHQ_K((r4dchain_lerp_sigmoid_had_quant<WF, SUB>));                           \
+         else    R4D_LHQ_K((lerp_sigmoid_had_quant_kernel<WF, SUB>)); } while (0)
+#define R4D_LHQ(WF)                                                                               \
+    do { if (wide) R4D_LHQ_C(WF, 2u); else R4D_LHQ_C(WF, 1u); } while (0)
+    if (tw->dtype == RAD_F32) R4D_LHQ(true);
+    else                      R4D_LHQ(false);
+#undef R4D_LHQ
+#undef R4D_LHQ_C
+#undef R4D_LHQ_K
+    if (emit_rc != RAD_OK) return emit_rc;
+    return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }
 

@@ -430,7 +430,8 @@ static const RadOperandSpec oGatedQuantFp8[] = { OPD("gate_up"), OUT("q"), OUT("
 /* `act` is required here, unlike on the quantiser (docs/OPS.md; see ref_gemm_nt_q_gated). `N` is
  * the weight's rows, twice the fused width, so the output is [M, N/2]. */
 static const RadParamSpec pGemmQGated[] = { P_INT("M"), P_INT("N"), P_INT("K"),
-                                            P_INT("group"), P_STR("dtype"), P_STR("act") };
+                                            P_INT("group"), P_STR("dtype"), P_STR("act"),
+                                            P_F64O("limit") };
 static const RadOperandSpec oGemmQGated[] = { OPD("a"), OPD("a_scale"), WGT("b"),
                                               WGT("b_scale"), OUT("q"), OUT("scale"),
                                               OUT_O("out_bf16") };
@@ -2868,6 +2869,10 @@ static int ref_check_dtypes(const char* op, const RadArgs* a) {
       },                                                                                         \
       nullptr, nullptr, nullptr, fn##_shape, nullptr, nullptr, caps }
 
+static const RadConstraint cGemmQGatedFp8[] = {
+    { "dtype", RAD_C_IN, 0, "fp8a8" },
+};
+
 /* A grouped GEMM row with the codebook experts' layout hooks (ref_moe.cpp). */
 #define ROW_CB(nm, opname, fam, what, dts, fn)                                                   \
     { nm, opname, fam, what, SHAPE_ANY, dts, RAD_DOMAIN_HOST, 0,                                 \
@@ -3206,9 +3211,10 @@ SIMPLE("ref_rmsnorm_quant_fp8", "rmsnorm_quant_fp8", "quant",
 SIMPLE("ref_gated_quant_fp8", "gated_quant_fp8", "quant",
        "act(gate) * up over a packed [M, 2n] plane, then the E4M3 quantiser",
        "bf16 in, fp8_e4m3 out, f32 scale", ref_gated_quant_fp8),
-SIMPLE("ref_gemm_nt_q_gated", "gemm_nt_q_gated", "gemm",
-       "gemm_nt_q over a gate_up plane with the gated quantiser in the epilogue",
-       "fp8_e4m3 operands, fp8_e4m3 out, f32 scale", ref_gemm_nt_q_gated),
+ROW("ref_gemm_nt_q_gated", "gemm_nt_q_gated", "gemm",
+    "gemm_nt_q over a gate_up plane with the gated quantiser in the epilogue",
+    "fp8_e4m3 operands, fp8_e4m3 out, f32 scale", cGemmQGatedFp8, 1,
+    nullptr, nullptr, ref_gemm_nt_q_gated, nullptr),
 SIMPLE("ref_dflash_select", "dflash_select", "draft",
        "DFlash2's greedy walk over the candidate lattice",
        "i32 candidates, bf16 codebooks, i32 tokens out", ref_dflash_select),

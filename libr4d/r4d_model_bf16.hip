@@ -453,7 +453,30 @@ __device__ __forceinline__ void lerp_sigmoid_body(
     const uint16_t* __restrict__ ar = a + (size_t)m * a_ld;
     const uint16_t* __restrict__ br = b + (size_t)m * b_ld;
     uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
-    for (uint32_t i = threadIdx.x; i < n; i += kThreads) {
+    const bool aligned = ((((uintptr_t)ar | (uintptr_t)br | (uintptr_t)yr) & 15u) == 0u);
+    uint32_t i0 = 0;
+    if (aligned && n >= 8u) {
+        const uint32_t n8 = n / 8u;
+        const uint4* __restrict__ a4 = (const uint4*)ar;
+        const uint4* __restrict__ b4 = (const uint4*)br;
+        uint4* __restrict__ y4 = (uint4*)yr;
+        auto pack2 = [&](uint32_t aw, uint32_t bw) -> uint32_t {
+            const float a0 = bf16_to_f32((uint16_t)(aw & 0xFFFFu));
+            const float b0 = bf16_to_f32((uint16_t)(bw & 0xFFFFu));
+            const float a1 = bf16_to_f32((uint16_t)(aw >> 16));
+            const float b1 = bf16_to_f32((uint16_t)(bw >> 16));
+            const float v0 = lo ? (a0 + blend * (b0 - a0)) : (b0 - inv * (b0 - a0));
+            const float v1 = lo ? (a1 + blend * (b1 - a1)) : (b1 - inv * (b1 - a1));
+            return (uint32_t)f32_to_bf16(v0) | ((uint32_t)f32_to_bf16(v1) << 16);
+        };
+        for (uint32_t j = threadIdx.x; j < n8; j += kThreads) {
+            const uint4 va = a4[j], vb = b4[j];
+            y4[j] = make_uint4(pack2(va.x, vb.x), pack2(va.y, vb.y),
+                               pack2(va.z, vb.z), pack2(va.w, vb.w));
+        }
+        i0 = n8 * 8u;
+    }
+    for (uint32_t i = i0 + threadIdx.x; i < n; i += kThreads) {
         const float av = bf16_to_f32(ar[i]), bv = bf16_to_f32(br[i]);
         const float v = lo ? (av + blend * (bv - av)) : (bv - inv * (bv - av));
         yr[i] = f32_to_bf16(v);
@@ -1400,6 +1423,15 @@ __global__ __launch_bounds__(kThreads) void fill_kernel(T* __restrict__ y, uint3
     for (uint32_t i = threadIdx.x; i < n; i += kThreads) yr[i] = v;
 }
 
+template<typename T>
+__global__ __launch_bounds__(kThreads) void r4dchain_fill_kernel(T* __restrict__ y, uint32_t n,
+                                                                 uint32_t y_ld, T v) {
+    r4d_chain_wait();
+    T* __restrict__ yr = y + (size_t)blockIdx.x * y_ld;
+    for (uint32_t i = threadIdx.x; i < n; i += kThreads) yr[i] = v;
+    r4d_chain_done();
+}
+
 // Host form of r4d_common.h's f32_to_bf16 (which is __device__), round-to-nearest-even.
 static inline uint16_t f32_to_bf16_host(float f) {
     uint32_t u;
@@ -1407,14 +1439,22 @@ static inline uint16_t f32_to_bf16_host(float f) {
     return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 
-extern "C" int r4d_fill_bf16(long y, int M, int n, int y_ld, float value, long stream) {
+static int fill_bf16_emit(long y, int M, int n, int y_ld, float value, long stream, bool chain) {
     if (!y) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (!y_ld) y_ld = n;
-    hipLaunchKernelGGL(fill_kernel<uint16_t>, dim3((uint32_t)M), dim3(kThreads), 0,
-                       (hipStream_t)stream, (uint16_t*)y, (uint32_t)n, (uint32_t)y_ld,
-                       f32_to_bf16_host(value));
+    const uint16_t bits = f32_to_bf16_host(value);
+    if (chain)
+        hipLaunchKernelGGL(r4dchain_fill_kernel<uint16_t>, dim3((uint32_t)M), dim3(kThreads), 0,
+                           (hipStream_t)stream, (uint16_t*)y, (uint32_t)n, (uint32_t)y_ld, bits);
+    else
+        hipLaunchKernelGGL(fill_kernel<uint16_t>, dim3((uint32_t)M), dim3(kThreads), 0,
+                           (hipStream_t)stream, (uint16_t*)y, (uint32_t)n, (uint32_t)y_ld, bits);
     return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
+extern "C" int r4d_fill_bf16(long y, int M, int n, int y_ld, float value, long stream) {
+    return fill_bf16_emit(y, M, n, y_ld, value, stream, false);
 }
 
 extern "C" int r4d_fill_f32(long y, int M, int n, int y_ld, float value, long stream) {
@@ -2647,8 +2687,11 @@ extern "C" int r4d_rad_fill(const RadArgs* a, RadStream s) {
     if (y_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (M <= 0) return R4D_NO(RAD_E_SHAPE);
     const double v = r4d_getf(a, "value", 0.0);
-    const int e = (y->dtype == RAD_F32 ? r4d_fill_f32 : r4d_fill_bf16)(
-        r4d_addr(y), (int)M, (int)n, (int)y_ld, (float)v, (long)(uintptr_t)s);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const int e = (y->dtype == RAD_F32)
+        ? r4d_fill_f32(r4d_addr(y), (int)M, (int)n, (int)y_ld, (float)v, (long)(uintptr_t)s)
+        : fill_bf16_emit(r4d_addr(y), (int)M, (int)n, (int)y_ld, (float)v, (long)(uintptr_t)s,
+                         chain);
     return e == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 

@@ -627,10 +627,17 @@ void Builder::fill_tune_instances() {
 }
 
 rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
-                        const rad_weight* w, int n_w) {
+                        const rad_weight* w, int n_w, bool optional_only) {
     if (finished_) return err(RAD_E_STATE, "decl_op('%s') after declare finished", opname ? opname : "");
     if (!opname || !*opname) return err(RAD_E_INVAL, "decl_op: null op name");
     if (n_p < 0 || n_w < 0) return err(RAD_E_INVAL, "decl_op('%s'): negative count", opname);
+    if (optional_only) {
+        if (!reg_.schema(opname)) return RAD_NULL_HANDLE;
+        if (ref_) {
+            const size_t at = prog_.ops.size();
+            if (at >= ref_->ops.size() || ref_->ops[at].op != opname) return RAD_NULL_HANDLE;
+        }
+    }
 
     /* ---- the schema, checked by its owner. Registry::validate covers the parameter side: unknown
      * op (naming the near miss), unknown or repeated key, type mismatch, empty range, and the
@@ -750,6 +757,7 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
     }
 
     if (lora_declined) {
+        if (optional_only) return RAD_NULL_HANDLE;
         Band none;
         none.hi = oi.ranged_key.empty() ? INT64_MAX : oi.range_hi;
         for (int d = 0; d < RAD_N_DOMAINS; ++d)
@@ -814,6 +822,35 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
                        moved.c_str(), oi.base.str().c_str(), rb.str().c_str());
         oi.bands = ref_->ops[at].bands;
     } else {
+        if (optional_only) {
+            /* Non-recording probe: require every band to resolve on the active backend's domain
+             * (device on GPU backends, host on --device host) before touching prog_.ops or
+             * prog_.misses. Prevents host-only fallback pinning weights to host or leaving
+             * fatal Program::device_holes() misses on GPU backends that lack an optional op. */
+            const Registry::RowFilter accept = [&](const KernelRow& r, const Geometry& g) -> std::string {
+                const RadKernelInfo* ki = r.info;
+                for (size_t wi = 0; wi < oi.weights.size(); ++wi) {
+                    const rad_weight h = oi.weights[wi];
+                    if (h == 0 || h >= prog_.weights.size()) continue;
+                    const WeightInfo& w = prog_.weights[h];
+                    if (sources_ && !w.enc_known && w.decl.optional) continue;
+                    const int operand = wi < oi.weight_opd.size() && oi.weight_opd[wi] >= 0
+                                            ? (int)oi.weight_opd[wi] : (int)wi;
+                    RadTensor t[RAD_ENC_MAX_PLANES];
+                    weight_planes(w, t);
+                    std::string why = weight_refusal(ki, g, operand, w.enc, w.sel, t, w.n_sel,
+                                                     w.name);
+                    if (!why.empty()) return why;
+                }
+                return std::string();
+            };
+            const auto probe = reg_.build_bands(oi.op, oi.ranged_key, oi.range_lo, oi.range_hi,
+                                                oi.base, oi.weights.empty() ? nullptr : &accept);
+            const int req_dom = device_is_host() ? RAD_DOMAIN_HOST : RAD_DOMAIN_DEVICE;
+            if (probe.empty()) return RAD_NULL_HANDLE;
+            for (const Band& pb : probe)
+                if (!pb.dom[req_dom]) return RAD_NULL_HANDLE;
+        }
         resolve_bands(oi);
     }
 
@@ -2887,6 +2924,12 @@ rad_op rad_decl_op(RadBuilder* b, const char* op, const RadParam* params, int n_
                    const rad_weight* weights, int n_weights) {
     if (!b) return RAD_NULL_HANDLE;
     return B(b)->decl_op(op, params, n_params, weights, n_weights);
+}
+
+rad_op rad_decl_op_opt(RadBuilder* b, const char* op, const RadParam* params, int n_params,
+                       const rad_weight* weights, int n_weights) {
+    if (!b) return RAD_NULL_HANDLE;
+    return B(b)->decl_op(op, params, n_params, weights, n_weights, /*optional_only=*/true);
 }
 
 int rad_op_resolved(RadBuilder* b, rad_op h) {

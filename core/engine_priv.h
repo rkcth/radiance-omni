@@ -88,6 +88,10 @@ struct Engine::Rank {
      * memory ahead of the sampler. Grown to the most rows a step has scored. */
     float*    score_host = nullptr;
     int64_t   score_rows_cap = 0;
+    /* Pinned host staging for Stage-2 think_exit logit boosts (one float per active row on this
+     * rank's shard; avoids stack-buffer async DMA UAF and pageable stream drains). */
+    float*    think_exit_h = nullptr;
+    int64_t   think_exit_cap = 0;
     rad_buf   tok_buf = 0;      /* where the chain writes the sampled ids */
     /* The card's step state (sched/advance.h): one StepSlot per scheduler slot, and the sorted
      * end-of-generation ids acceptance stops at. Every rank keeps its own and computes the same

@@ -458,7 +458,6 @@ int ref_had_quant_act_i8g(const RadArgs* a, RadStream) {
     return had_quant_act_q8(a, 127.0f, 128);
 }
 
-
 /* ---------------------------------------------------------------- the Gram accumulator
  *
  * h[k1][k2] += sum over rows of x[m][k1] * x[m][k2], x being the dequantised E4M3 input (or a bf16
@@ -678,6 +677,8 @@ int ref_gemm_nt_q_gated(const RadArgs* a, RadStream) {
     if (ob && numel(ob) < M * n) return RAD_E_SHAPE;
 
     const bool mx = B->dtype == RAD_FP4E2M1;
+    const float limit = p_f32(a, "limit", 0.0f);
+    if (!std::isfinite(limit) || limit < 0.0f) return RAD_E_INVAL;
     const Scales SA = make_scales(as_, M, K, false);
     const Scales SB = make_scales(bs_, N, K, mx);
     const Mat ma = as_mat(A, K), mb = as_mat(B, K);
@@ -690,8 +691,13 @@ int ref_gemm_nt_q_gated(const RadArgs* a, RadStream) {
         const int64_t obs = ob ? laststride(ob) : 1;
         /* Both halves narrowed to bf16 before the gate (see above). */
         for (int64_t i = 0; i < n; ++i) {
-            const float gt = round_dt(RAD_BF16, row[(size_t)i]);
-            const float up = round_dt(RAD_BF16, row[(size_t)(n + i)]);
+            float gt = round_dt(RAD_BF16, row[(size_t)i]);
+            float up = round_dt(RAD_BF16, row[(size_t)(n + i)]);
+            if (limit > 0.0f) {
+                if (gt > limit) gt = limit;
+                if (up > limit) up = limit;
+                else if (up < -limit) up = -limit;
+            }
             const float sg = act_sigmoid(gt);
             const uint16_t h = f32_to_bf16((act == 0 ? gt * sg : sg) * up);
             if (ob) stt(ob, obb + i * obs, bf16_to_f32(h));
