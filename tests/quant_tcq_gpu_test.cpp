@@ -69,11 +69,12 @@ struct Case {
     bool calib, v2;      /* v2: E4M3 under one f32, fwht128, dyn=1 (the IQR recipes' form) */
     float scale = 1.0f;  /* times the weight */
     const char* code = nullptr;   /* tcq_code= (a computed table) */
+    int tcq_rows = 256;           /* run length (128 / 256 / 512) */
 };
 
 Opts opts(const Case& c) {
     Opts o;
-    o.s("codes", ("u" + std::to_string(c.k)).c_str()).i("tcq", c.L).i("tcq_rows", 256)
+    o.s("codes", ("u" + std::to_string(c.k)).c_str()).i("tcq", c.L).i("tcq_rows", c.tcq_rows)
         .i("group", 128);
     if (c.rb) o.i("tcq_rb", c.rb);
     if (c.v2) {
@@ -149,6 +150,12 @@ TEST(the_card_writes_the_hosts_bytes) {
         { "L16 k4 rb32, the computed code",           16, 4, 32, 256, 256, true,  true,  1.0f, "mad" },
         { "L16 k3 rb32, the computed code",           16, 3, 32, 256, 256, true,  true,  1.0f, "mad" },
         { "L15 k2, one cost buffer, computed",        15, 2, 0,  256, 256, true,  true,  1.0f, "mad" },
+        { "L16 k6 rb32, the computed code",           16, 6, 32, 256, 128, true,  true,  1.0f, "mad" },
+        { "L15 k2 mad fwht128 tcq_rows=128",          15, 2, 0,  256, 256, true,  true,  1.0f, "mad", 128 },
+        { "L16 k3 mad fwht128 tcq_rows=128",          16, 3, 32, 256, 256, true,  true,  1.0f, "mad", 128 },
+        { "L16 k4 mad fwht128 tcq_rows=128",          16, 4, 32, 256, 256, true,  true,  1.0f, "mad", 128 },
+        { "L16 k6 mad fwht128 tcq_rows=128",          16, 6, 32, 256, 128, true,  true,  1.0f, "mad", 128 },
+        { "L16 k4 mad fwht128 tcq_rows=512",          16, 4, 32, 512, 128, true,  true,  1.0f, "mad", 512 },
     };
     for (const Case& c : cases) {
         std::vector<float> w = draw(c.N * c.K, 500 + (uint64_t)c.L * 16 + (uint64_t)c.k, 6.0f);
