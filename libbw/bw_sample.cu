@@ -674,6 +674,42 @@ __global__ void bw_sample_mask_kernel(float* logits, bw::TensorView lgv,
     }
 }
 
+__global__ void bw_sample_logit_bias_kernel(float* logits, bw::TensorView lgv,
+                                            const void* entries, bw::TensorView env,
+                                            const float* values, bw::TensorView vlv,
+                                            int64_t M, int64_t n_vocab, int64_t K) {
+    const int64_t j = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (j >= K) return;
+    const int64_t es = bw::laststride(env);
+    const int64_t eb = bw::rowoff(env, j, 2);
+    const int64_t row = bw::ld_int(env.dtype, entries, eb);
+    const int64_t col = bw::ld_int(env.dtype, entries, eb + es);
+    if (row < 0 || row >= M || col < 0 || col >= n_vocab) return;
+    for (int64_t prev = 0; prev < j; ++prev) {
+        const int64_t pb = bw::rowoff(env, prev, 2);
+        if (bw::ld_int(env.dtype, entries, pb) == row &&
+            bw::ld_int(env.dtype, entries, pb + es) == col)
+            return;
+    }
+    const int64_t off = bw::rowoff(lgv, row, n_vocab) + col * bw::laststride(lgv);
+    float v = logits[off];
+    if (!isfinite(v)) return;
+    bool changed = false;
+    for (int64_t next = j; next < K; ++next) {
+        const int64_t nb = bw::rowoff(env, next, 2);
+        if (bw::ld_int(env.dtype, entries, nb) == row &&
+            bw::ld_int(env.dtype, entries, nb + es) == col) {
+            const float b = values[bw::offlin(vlv, next)];
+            if (isfinite(b) && b != 0.0f) {
+                v += b;
+                changed = true;
+                if (!isfinite(v)) break;
+            }
+        }
+    }
+    if (changed) logits[off] = v;
+}
+
 /* Narrowing stages: 0=topp, 1=minp, 2=typical, 3=xtc (1 warp/CTA per row; O(n) SMEM typical_p!). */
 __global__ void bw_sample_narrow_kernel(int32_t* ci, bw::TensorView civ,
                                         float* cv, bw::TensorView cvv,
@@ -1096,6 +1132,29 @@ extern "C" int bw_rad_sample_mask(const RadArgs* a, RadStream s) {
         static_cast<float*>(lg->data), bw::make_view(lg),
         static_cast<const RadSampleParams*>(pr->data),
         bm->data, bw::make_view(bm), M, nv, words, mask_rows);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_sample_logit_bias(const RadArgs* a, RadStream s) {
+    const RadTensor* lg = rad_arg_in(a, 0);
+    const RadTensor* en = rad_arg_in(a, 1);
+    const RadTensor* vl = rad_arg_in(a, 2);
+    if (!lg || !en || !vl) return RAD_E_INVAL;
+    if (lg->dtype != RAD_F32 || (en->dtype != RAD_I32 && en->dtype != RAD_U32) || vl->dtype != RAD_F32)
+        return RAD_E_DTYPE;
+    const int64_t nv = rad_args_geti_or(a, "n_vocab", rad_tensor_lastdim(lg));
+    const int64_t M  = bw::tensor_rows_for(lg, nv);
+    const int64_t K  = en->rank >= 2 ? en->shape[0] : (rad_tensor_numel(en) / 2);
+    if (nv <= 0 || M <= 0 || K < 0 || rad_tensor_numel(en) < K * 2 || rad_tensor_numel(vl) < K)
+        return RAD_E_SHAPE;
+    if (K == 0) return RAD_OK;
+    bw::drain_stale_error("bw_sample_logit_bias");
+    const unsigned grid = static_cast<unsigned>((K + 255) / 256);
+    bw_sample_logit_bias_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+        static_cast<float*>(lg->data), bw::make_view(lg),
+        en->data, bw::make_view(en),
+        static_cast<const float*>(vl->data), bw::make_view(vl),
+        M, nv, K);
     return bw::check_cuda(cudaGetLastError());
 }
 

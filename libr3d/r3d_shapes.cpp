@@ -905,6 +905,17 @@ int r3d_shape_sample_mask(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     R3D_PICK(list);
 }
 
+int r3d_shape_sample_logit_bias(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    int64_t M = 0, nv = 0;
+    if (sample_vocab(p, n_p, &M, &nv) < 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_F32, M, nv),
+        opd_idx(M, M < nv ? M : nv, -1, 0, 2),
+        opd((uint32_t)RAD_F32, M),
+    };
+    R3D_PICK(list);
+}
+
 int r3d_shape_sample_logprobs(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     int64_t M = 0, nv = 0;
     if (sample_vocab(p, n_p, &M, &nv) < 0) return RAD_E_UNSUPPORTED;

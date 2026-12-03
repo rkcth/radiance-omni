@@ -943,7 +943,7 @@ std::vector<Case> build_cases() {
     /* Sampling. n_vocab 517 exceeds every vector width and is not a multiple of any; n_cand 12 is
      * a realistic candidate set after top-k. */
     for (const char* op : { "sample_penalties", "sample_dry", "sample_ngram_ban", "sample_temp",
-                            "sample_mask", "sample_argmax" })
+                            "sample_mask", "sample_logit_bias", "sample_argmax" })
         add(op, { HI("M", 5), HI("n_vocab", 517) });
     add("sample_topk", { HI("M", 5), HI("n_vocab", 517), HI("vocab_off", 0) });
     /* k 7 and 20 (OpenAI's top_logprobs bound) against 517 columns; the offset case checks that

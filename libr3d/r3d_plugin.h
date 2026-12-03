@@ -350,6 +350,7 @@ extern "C" int r3d_shape_sample_penalties  (const RadParam*, int, int, RadOpdDes
 extern "C" int r3d_shape_sample_dry        (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_sample_ngram_ban  (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_sample_mask       (const RadParam*, int, int, RadOpdDesc*);
+extern "C" int r3d_shape_sample_logit_bias (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_sample_logprobs   (const RadParam*, int, int, RadOpdDesc*);
 
 /* --- r3d_gemm_nt_q_w2a8.hip, r3d_gemm_fp8a8_gated.hip, r3d_dflash_f32.hip; r3d_sample_f32.hip's
@@ -371,6 +372,7 @@ int r3d_rad_sample_penalties   (const RadArgs* a, RadStream s);
 int r3d_rad_sample_dry         (const RadArgs* a, RadStream s);
 int r3d_rad_sample_ngram_ban   (const RadArgs* a, RadStream s);
 int r3d_rad_sample_mask        (const RadArgs* a, RadStream s);
+int r3d_rad_sample_logit_bias  (const RadArgs* a, RadStream s);
 int r3d_rad_sample_logprobs    (const RadArgs* a, RadStream s);
 
 /* --- r3d_attn_paged_h128.hip: the paged attention, banded on q_len. The decode kernel is

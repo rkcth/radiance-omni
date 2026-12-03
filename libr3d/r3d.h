@@ -321,6 +321,8 @@ int r3d_sample_ngram_ban(long lg, long params, long hist, long ngram, long white
                          long stream);
 int r3d_sample_mask(long lg, long params, long bitmask, int M, int n_vocab, long long lg_ld,
                     int mask_rows, long stream);
+int r3d_sample_logit_bias(long lg, long entries, long values, int M, int n_vocab, long long lg_ld,
+                          int K, long long en_ld, long stream);
 /* The gated MLP GEMM: b is E4M3 codes of N = 2n rows (gate rows [0,n), up rows [n,N)), b_scale one
  * bf16 scale per (group, group) block, as the container writes it. The row is narrowed to bf16 as
  * the unfused pair leaves it, gated (act: R3D_ACT_SILU | R3D_ACT_SIGMOID), narrowed again and coded

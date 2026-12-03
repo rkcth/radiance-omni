@@ -3873,4 +3873,58 @@ TEST(force_close_with_suppress_and_ngram_ban) {
     CHECK_EQ(tok[0], 30);
 }
 
+TEST(sample_logit_bias_device_op_is_finite_only_and_deterministic) {
+    HostChain ch(32, 4, 0);
+    NEED_CHAIN(ch)
+    CHECK(ch.s.has_logit_bias());
+    CHECK(ch.s.bias_cap() >= 4);
+
+    /* Row 0: token 5 gets +8.0 boost over token 3 (logit 5.0) -> picks 5.
+     * Row 1: token 5 is -inf (masked) -> +100.0 boost MUST NOT revive it -> picks 3.
+     * Row 2: token 5 is NaN -> +100.0 boost MUST NOT touch it.
+     * Row 3: duplicate (3, 9) entries sum deterministically (+4.0 + 3.0 = +7.0 > 5.0) -> picks 9. */
+    std::vector<float> lg(4 * 32, 0.0f);
+    lg[0 * 32 + 3] = 5.0f;
+    lg[1 * 32 + 3] = 5.0f;
+    lg[1 * 32 + 5] = -INFINITY;
+    lg[2 * 32 + 3] = 5.0f;
+    lg[2 * 32 + 5] = NAN;
+    lg[3 * 32 + 3] = 5.0f;
+
+    SamplingParams sp = greedy_params();
+    Request r0 = make_req(10, { 1 }, sp);
+    Request r1 = make_req(11, { 1 }, sp);
+    Request r2 = make_req(12, { 1 }, sp);
+    Request r3 = make_req(13, { 1 }, sp);
+    CHECK_OK(ch.s.build_step({ &r0, &r1, &r2, &r3 }));
+
+    void* lg_ptr = ch.ctx.buf_ptr(ch.logits);
+    REQUIRE(lg_ptr != nullptr);
+    CHECK_OK(rad_memcpy_async(lg_ptr, lg.data(), (int64_t)lg.size() * 4, ch.ctx.stream()));
+
+    /* Pass 4 entries (including duplicate (3,9) and out-of-range check via 2 separate calls). */
+    const int32_t pairs1[8] = { 0, 5,  1, 5,  2, 5,  3, 9 };
+    const float   vals1[4]  = { 8.0f, 100.0f, 100.0f, 4.0f };
+    CHECK_OK(ch.s.apply_logit_bias(&ch.ctx, ch.logits, 4, pairs1, vals1, 4));
+    const int32_t pairs2[8] = { 3, 9,  -1, 0,  0, 999,  0, 3 };
+    const float   vals2[4]  = { 3.0f, 50.0f, 50.0f, NAN };
+    CHECK_OK(ch.s.apply_logit_bias(&ch.ctx, ch.logits, 4, pairs2, vals2, 4));
+    CHECK_OK(ch.s.run(&ch.ctx, ch.logits, ch.tokens));
+
+    std::vector<float> lg_out(lg.size(), 0.0f);
+    std::vector<int32_t> tok(4, -1);
+    CHECK_OK(rad_memcpy_async(lg_out.data(), lg_ptr, (int64_t)lg_out.size() * 4, ch.ctx.stream()));
+    CHECK_OK(rad_memcpy_async(tok.data(), ch.ctx.buf_ptr(ch.tokens), 4 * 4, ch.ctx.stream()));
+    CHECK_OK(rad_stream_sync(ch.ctx.stream()));
+
+    CHECK_EQ(tok[0], 5);
+    CHECK_EQ(tok[1], 3);
+    CHECK_EQ(tok[3], 9);
+    CHECK_NEAR(lg_out[0 * 32 + 5], 8.0f, 1e-6f);
+    CHECK_NEAR(lg_out[0 * 32 + 3], 5.0f, 1e-6f); /* NaN bias ignored */
+    CHECK(std::isinf(lg_out[1 * 32 + 5]) && lg_out[1 * 32 + 5] < 0.0f);
+    CHECK(std::isnan(lg_out[2 * 32 + 5]));
+    CHECK_NEAR(lg_out[3 * 32 + 9], 7.0f, 1e-6f);
+}
+
 RAD_TEST_MAIN()

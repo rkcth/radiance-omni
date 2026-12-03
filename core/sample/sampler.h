@@ -225,6 +225,20 @@ public:
     int logprobs_for(int64_t row, int32_t token, TokenLogprobs* out) const;
     /* Whether `sample_logprobs` resolved; what the server advertises as logprobs support. */
     bool has_logprobs() const { return op_logprobs_ != RAD_NULL_HANDLE; }
+    /* Whether the device `sample_logit_bias` op and its staging resolved (zero-sync sparse bias). */
+    bool has_logit_bias() const {
+        return op_logit_bias_ != RAD_NULL_HANDLE && buf_bias_idx_ != RAD_NULL_HANDLE &&
+               buf_bias_val_ != RAD_NULL_HANDLE && bias_idx_stage_ != nullptr &&
+               bias_val_stage_ != nullptr;
+    }
+    int64_t bias_cap() const { return bias_cap_; }
+    int64_t staged_rows() const { return n_seq_; }
+    /* Upload `n_entries` sparse (row, local_tok) -> additive bias entries into pinned staging and
+     * issue `sample_logit_bias` on the compute stream with zero host synchronisation. Only finite
+     * logits and finite biases are modified. Returns RAD_E_NOKERNEL if the op did not resolve and
+     * RAD_E_FULL if `n_entries > bias_cap()`. */
+    int apply_logit_bias(RadCtx* c, rad_buf logits, int64_t n_rows,
+                         const int32_t* row_col_pairs, const float* vals, int64_t n_entries);
     const SamplerConfig& config() const { return cfg_; }
 
     /* The rows the last build_step or build_greedy staged, as `run` uploads them; lets the
@@ -306,6 +320,7 @@ private:
     rad_op op_temp_      = RAD_NULL_HANDLE;
     rad_op op_temp_late_ = RAD_NULL_HANDLE;   /* sample_temp over the candidates (temp_last) */
     rad_op op_mask_      = RAD_NULL_HANDLE;
+    rad_op op_logit_bias_ = RAD_NULL_HANDLE;
     rad_op op_topk_      = RAD_NULL_HANDLE;
     rad_op op_topp_      = RAD_NULL_HANDLE;
     rad_op op_minp_      = RAD_NULL_HANDLE;
@@ -334,6 +349,8 @@ private:
      * exempts that column from the ban. Uploaded with the ban, only when a staged row has one. */
     rad_buf buf_ngram_wl_ = RAD_NULL_HANDLE;
     rad_buf buf_mask_    = RAD_NULL_HANDLE;
+    rad_buf buf_bias_idx_ = RAD_NULL_HANDLE;   /* [rows, 2] i32: (row, local_tok) sparse bias */
+    rad_buf buf_bias_val_ = RAD_NULL_HANDLE;   /* [rows] f32: additive bias values */
     rad_buf buf_cand_i_  = RAD_NULL_HANDLE;
     rad_buf buf_cand_v_  = RAD_NULL_HANDLE;
     rad_buf buf_gather_  = RAD_NULL_HANDLE;
@@ -365,6 +382,9 @@ private:
     int32_t*            ngram_stage_  = nullptr;   /* [rows][2]: n-gram length, window */
     uint32_t*           ngram_wl_stage_ = nullptr; /* [rows][mask_words] exemption bitmask */
     uint32_t*           mask_stage_   = nullptr;
+    int32_t*            bias_idx_stage_ = nullptr; /* [rows, 2] pinned staging for sample_logit_bias */
+    float*              bias_val_stage_ = nullptr; /* [rows] pinned staging for sample_logit_bias */
+    int64_t             bias_cap_       = 0;
 
     int64_t mask_words_ = 0;      /* words for this rank's shard; what the mask op indexes */
     int64_t n_seq_      = 0;

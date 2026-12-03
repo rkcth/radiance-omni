@@ -576,6 +576,9 @@ static const RadOperandSpec oTemp[]      = { { "logits", RAD_OPD_INOUT, 0 },
 static const RadOperandSpec oMask[]      = { { "logits", RAD_OPD_INOUT, 0 },
                                              { "params", RAD_OPD_IN, 0 },
                                              { "bitmask", RAD_OPD_IN, 0 } };
+static const RadOperandSpec oLogitBias[] = { { "logits", RAD_OPD_INOUT, 0 },
+                                             { "entries", RAD_OPD_IN, 0 },
+                                             { "values", RAD_OPD_IN, 0 } };
 static const RadOperandSpec oPenalties[] = { { "logits", RAD_OPD_INOUT, 0 },
                                              { "params", RAD_OPD_IN, 0 },
                                              { "history", RAD_OPD_IN, 0 } };
@@ -995,6 +998,9 @@ static const RadOpSchema kSchemas[] = {
            "The grammar's and the tool-caller's doing: set to -inf every id whose bit is clear in "
            "the row's bitmask, addressed by the row's mask_row, which is -1 for a row with no "
            "constraint and so shares a short plane."),
+    SCHEMA("sample_logit_bias", pMVocab, oLogitBias,
+           "Sparse finite-only additive logit bias. `entries` is [K, 2] i32 of (row, local_tok) "
+           "and `values` is [K] f32; non-finite biases and non-finite logits are left untouched."),
     SCHEMA("sample_logprobs", pLogprobs, oLogprobs,
            "The row's log-softmax statistics for the response: max, sum of exp, and the k best "
            "(id, logit) pairs, in [M, 2 + 2k]."),
@@ -2897,6 +2903,15 @@ static const RadKernelInfo kKernels[] = {
   ROW(cSampleF32), NOTUNE,
   nullptr, nullptr, r3d_rad_sample_mask, nullptr, nullptr, nullptr,
   r3d_shape_sample_mask },
+
+{ "sample_logit_bias_f32", "sample_logit_bias", "sample",
+  "sparse finite-only additive logit bias",
+  "race-free even on duplicate (row, col) entries and preserves -inf/NaN logits",
+  "f32 logits in place, i32 [K, 2] entries, f32 [K] values",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cSampleF32), NOTUNE,
+  nullptr, nullptr, r3d_rad_sample_logit_bias, nullptr, nullptr, nullptr,
+  r3d_shape_sample_logit_bias },
 
 { "sample_logprobs_f32", "sample_logprobs", "sample",
   "the row's summary for the response: max, the sum of exp, and the k best (id, logit) pairs",

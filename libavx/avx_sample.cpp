@@ -595,6 +595,35 @@ AVX_KERNEL(sample_mask) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ sample_logit_bias */
+AVX_KERNEL(sample_logit_bias) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *lg = &a->t[0], *en = &a->t[1], *vl = &a->t[2];
+    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
+    if (n_vocab <= 0) return RAD_E_SHAPE;
+    const int64_t M = numel(lg) / n_vocab;
+    if (M <= 0) return RAD_E_SHAPE;
+    const int64_t K = en->rank >= 2 ? en->shape[0] : (numel(en) / 2);
+    if (K < 0 || numel(en) < K * 2 || numel(vl) < K) return RAD_E_SHAPE;
+    if (K == 0) return RAD_OK;
+
+    const int64_t ls = laststride(lg);
+    const int64_t es = laststride(en);
+    for (int64_t j = 0; j < K; ++j) {
+        const int64_t eb  = rowoff(en, j, 2);
+        const int64_t row = ldi(en, eb);
+        const int64_t col = ldi(en, eb + es);
+        if (row < 0 || row >= M || col < 0 || col >= n_vocab) continue;
+        const float bias = ldt(vl, offlin(vl, j));
+        if (!std::isfinite(bias) || bias == 0.0f) continue;
+        const int64_t off = rowoff(lg, row, n_vocab) + col * ls;
+        const float cur = ldt(lg, off);
+        if (!std::isfinite(cur)) continue;
+        stt(lg, off, cur + bias);
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ sample_pick */
 /* Inverse CDF in candidate order, accumulated in f32. If rounding lets `u` (< 1) fall through,
  * the fallback is the last candidate above -infinity, never a grammar-masked one top-k left at

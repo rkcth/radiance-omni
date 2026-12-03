@@ -185,6 +185,7 @@ static const RadOperandSpec oNgramBan[]  = { INOUT("logits"), OPD("params"), OPD
                                              OPD("ngram"), OPD_O("whitelist") };
 static const RadOperandSpec oTemp[]      = { INOUT("logits"), OPD("params") };
 static const RadOperandSpec oMask[]      = { INOUT("logits"), OPD("params"), OPD("bitmask") };
+static const RadOperandSpec oLogitBias[] = { INOUT("logits"), OPD("entries"), OPD("values") };
 static const RadOperandSpec oTopk[]      = { OPD("logits"), OPD("params"), OUT("cand_idx"), OUT("cand_val"), OUT_O("pairs") };
 static const RadOperandSpec oNarrow[]    = { INOUT("cand_idx"), INOUT("cand_val"), OPD("params") };
 static const RadOperandSpec oPick[]      = { OPD("cand_idx"), OPD("cand_val"), OPD("params"), OUT("token") };
@@ -515,6 +516,7 @@ static const RadOpSchema kBwSchemas[] = {
     { "sample_ngram_ban",       ARR(pPenal),           ARR(oNgramBan),        "Windowed no-repeat n-gram ban on Blackwell sm_120." },
     { "sample_temp",            ARR(pMVocab),          ARR(oTemp),            "Per-row temperature scaling on Blackwell sm_120." },
     { "sample_mask",            ARR(pMVocab),          ARR(oMask),            "GBNF grammar bitmask on Blackwell sm_120." },
+    { "sample_logit_bias",      ARR(pMVocab),          ARR(oLogitBias),       "Sparse finite-only additive logit bias on Blackwell sm_120." },
     { "sample_topk",            ARR(pTopk),            ARR(oTopk),            "Top-k logit selection on Blackwell sm_120." },
     { "sample_topp",            ARR(pMCand),           ARR(oNarrow),          "Nucleus top-p candidate narrowing on Blackwell sm_120." },
     { "sample_minp",            ARR(pMCand),           ARR(oNarrow),          "Min-p candidate narrowing on Blackwell sm_120." },
@@ -984,6 +986,7 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_sample_ngram_ban",       "sample_ngram_ban",       "sample", "sm_120 windowed n-gram ban",         BW_PRIO_ONLY,       cNone,           bw_rad_sample_ngram_ban,      bw_shape_sample_ngram_ban,      0),
     BW_ROW("bw_sample_temp",            "sample_temp",            "sample", "sm_120 temperature scaling",         BW_PRIO_ONLY,       cNone,           bw_rad_sample_temp,           bw_shape_sample_temp,           0),
     BW_ROW("bw_sample_mask",            "sample_mask",            "sample", "sm_120 grammar bitmask",             BW_PRIO_ONLY,       cNone,           bw_rad_sample_mask,           bw_shape_sample_mask,           0),
+    BW_ROW("bw_sample_logit_bias",      "sample_logit_bias",      "sample", "sm_120 sparse additive logit bias",  BW_PRIO_ONLY,       cNone,           bw_rad_sample_logit_bias,     bw_shape_sample_logit_bias,     0),
     BW_ROW("bw_sample_topk",            "sample_topk",            "sample", "sm_120 top-k sampler",               BW_PRIO_ONLY,       cNone,           bw_rad_sample_topk,           bw_shape_sample_topk,           0),
     BW_ROW("bw_sample_topp",            "sample_topp",            "sample", "sm_120 top-p narrowing",             BW_PRIO_ONLY,       cNone,           bw_rad_sample_topp,           bw_shape_sample_narrow,         0),
     BW_ROW("bw_sample_minp",            "sample_minp",            "sample", "sm_120 min-p narrowing",             BW_PRIO_ONLY,       cNone,           bw_rad_sample_minp,           bw_shape_sample_narrow,         0),

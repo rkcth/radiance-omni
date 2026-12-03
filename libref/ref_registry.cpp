@@ -1077,6 +1077,9 @@ static const RadOperandSpec oTemp[]      = { INOUT("logits"), OPD("params") };
 /* `bitmask` is [rows, ceil(n_vocab/32)] uint32, addressed by the row's mask_row -- which is -1 for
  * an unconstrained sequence, so the plane is shared and shorter than M. */
 static const RadOperandSpec oMask[]      = { INOUT("logits"), OPD("params"), OPD("bitmask") };
+/* Sparse finite-only additive logit bias: `entries` is [K, 2] i32 of (row, local_tok), `values`
+ * is [K] f32 of additive boosts applied only where both bias and target logit are finite. */
+static const RadOperandSpec oLogitBias[] = { INOUT("logits"), OPD("entries"), OPD("values") };
 /* `pairs` is the optional vocab-parallel output: [M, 2 * n_cand] u32 of this rank's candidates as
  * (u32 global id, f32 logit), which sample_merge_topk reads after the all-gather. The kernel adds
  * `vocab_off`, so the gather needs no shard layout. */
@@ -2429,6 +2432,9 @@ static const RadOpSchema kSchemas[] = {
 { "sample_mask", ARR(pMVocab), ARR(oMask),
   "A SET BIT MEANS ALLOWED. Word w bit b covers token 32w + b; a cleared bit sets -infinity. The "
   "row's mask_row selects the plane row, or -1 for an unconstrained sequence." },
+{ "sample_logit_bias", ARR(pMVocab), ARR(oLogitBias),
+  "Sparse finite-only additive logit bias. `entries` is [K, 2] i32 of (row, local_tok) and "
+  "`values` is [K] f32; non-finite biases and non-finite logits are left untouched." },
 { "sample_pick", ARR(pMCand), ARR(oPick),
   "Inverse-CDF draw over the candidate set. The uniform is splitmix64 over "
   "(seed * 0x9E3779B97F4A7C15 + pos), taking the top 24 bits as a float in [0,1) -- specified "
@@ -3483,6 +3489,8 @@ SIMPLE("ref_sample_minp", "sample_minp", "sample", "min-p narrowing in place", D
        ref_sample_minp),
 SIMPLE("ref_sample_mask", "sample_mask", "sample", "grammar bitmask application", DT_FLOAT,
        ref_sample_mask),
+SIMPLE("ref_sample_logit_bias", "sample_logit_bias", "sample",
+       "sparse finite-only additive logit bias", DT_FLOAT, ref_sample_logit_bias),
 SIMPLE("ref_sample_pick", "sample_pick", "sample", "seeded inverse-CDF draw", DT_FLOAT,
        ref_sample_pick),
 SIMPLE("ref_sample_argmax", "sample_argmax", "sample", "greedy pick", DT_FLOAT, ref_sample_argmax),

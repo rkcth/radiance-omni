@@ -1032,6 +1032,7 @@ int halo_rad_sample_dry       (const RadArgs*, RadStream);
 int halo_rad_sample_ngram_ban(const RadArgs*, RadStream);
 int halo_rad_sample_temp      (const RadArgs*, RadStream);
 int halo_rad_sample_mask      (const RadArgs*, RadStream);
+int halo_rad_sample_logit_bias(const RadArgs*, RadStream);
 int halo_rad_sample_topk      (const RadArgs*, RadStream);
 int halo_rad_sample_argmax    (const RadArgs*, RadStream);
 int halo_rad_sample_logprobs  (const RadArgs*, RadStream);
@@ -1094,6 +1095,7 @@ int halo_shape_sample_penalties (const RadParam*, int, int operand, RadOpdDesc*)
 int halo_shape_sample_dry       (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_sample_temp      (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_sample_mask      (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_sample_logit_bias(const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_sample_topk      (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_sample_argmax    (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_sample_logprobs  (const RadParam*, int, int operand, RadOpdDesc*);

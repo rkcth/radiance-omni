@@ -3606,6 +3606,16 @@ int ref_sample_mask_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     return o.finish("sample_mask", operand, out);
 }
 
+int ref_sample_logit_bias_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    int64_t M = 0, nv = 0;
+    if (sample_vocab(p, n_p, &M, &nv) < 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t((uint32_t)RAD_F32, { M, nv });                              /* logits, INOUT */
+    o.t_idx({ M, 2 }, M < nv ? M : nv, -1, 0);                      /* entries: (row, local_tok) */
+    o.t((uint32_t)RAD_F32, { M });                                  /* values */
+    return o.finish("sample_logit_bias", operand, out);
+}
+
 int ref_sample_argmax_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     int64_t M = 0, nv = 0;
     if (sample_vocab(p, n_p, &M, &nv) < 0) return RAD_E_UNSUPPORTED;

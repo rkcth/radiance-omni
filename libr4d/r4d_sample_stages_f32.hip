@@ -180,6 +180,39 @@ __global__ __launch_bounds__(kThreads) void mask_kernel(
         if (!((mrow[i >> 5] >> (i & 31)) & 1u)) row[i] = -INFINITY;
 }
 
+// ---------------------------------------------------------------------------- sample_logit_bias
+// ref_sample_logit_bias: sparse finite-only additive bias at (row, col) = entries[j].
+// Race-free and bit-identical even with duplicate (row, col) entries: only the first occurrence
+// sums matching finite entries in order and writes once.
+__global__ __launch_bounds__(kThreads) void logit_bias_kernel(
+    float* __restrict__ lg, const int32_t* __restrict__ entries, const float* __restrict__ values,
+    uint32_t M, uint32_t n_vocab, uint32_t lg_ld, uint32_t K, uint32_t en_ld) {
+    const uint32_t j = blockIdx.x * kThreads + threadIdx.x;
+    if (j >= K) return;
+    const int32_t row = entries[(size_t)j * en_ld];
+    const int32_t col = entries[(size_t)j * en_ld + 1];
+    if (row < 0 || (uint32_t)row >= M || col < 0 || (uint32_t)col >= n_vocab) return;
+    for (uint32_t prev = 0; prev < j; ++prev) {
+        if (entries[(size_t)prev * en_ld] == row && entries[(size_t)prev * en_ld + 1] == col)
+            return;
+    }
+    float* dst = lg + (size_t)row * lg_ld + (uint32_t)col;
+    float v = *dst;
+    if (!isfinite(v)) return;
+    bool changed = false;
+    for (uint32_t next = j; next < K; ++next) {
+        if (entries[(size_t)next * en_ld] == row && entries[(size_t)next * en_ld + 1] == col) {
+            const float b = values[next];
+            if (isfinite(b) && b != 0.0f) {
+                v += b;
+                changed = true;
+                if (!isfinite(v)) break;
+            }
+        }
+    }
+    if (changed) *dst = v;
+}
+
 // ---------------------------------------------------------------------------- sample_penalties
 // ref_sample_penalties, in llama.cpp's order:
 //
@@ -1116,6 +1149,21 @@ static int r4d_sample_mask_f32(long lg, long params, long bitmask, int M, int n_
     return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }
 
+static int r4d_sample_logit_bias_f32(long lg, long entries, long values, int M, int n_vocab,
+                                     int lg_ld, int K, int en_ld, long stream) {
+    if (!lg || !entries || !values) return R4D_NO(RAD_E_INVAL);
+    if (M <= 0 || n_vocab <= 0 || K < 0) return R4D_NO(RAD_E_SHAPE);
+    if (K == 0) return RAD_OK;
+    if (!lg_ld) lg_ld = n_vocab;
+    if (!en_ld) en_ld = 2;
+    const uint32_t gx = ((uint32_t)K + kThreads - 1u) / kThreads;
+    hipLaunchKernelGGL(logit_bias_kernel, dim3(gx), dim3(kThreads), 0, (hipStream_t)stream,
+                       (float*)lg, (const int32_t*)entries, (const float*)values,
+                       (uint32_t)M, (uint32_t)n_vocab, (uint32_t)lg_ld, (uint32_t)K,
+                       (uint32_t)en_ld);
+    return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
+}
+
 static int r4d_sample_penalties_f32(long lg, long params, long hist, int M, int n_vocab,
                                         int hmax, int lg_ld, int vocab_off, long stream) {
     if (!lg || !params || !hist) return R4D_NO(RAD_E_INVAL);
@@ -1331,6 +1379,24 @@ extern "C" int r4d_rad_sample_mask(const RadArgs* a, RadStream s) {
     if (rows <= 0) return R4D_NO(RAD_E_SHAPE);
     return r4d_sample_mask_f32(r4d_addr(lg), r4d_addr(pr), r4d_addr(bm), (int)M, (int)nv,
                                (int)rows, (int)ld, (long)(uintptr_t)s);
+}
+
+extern "C" int r4d_rad_sample_logit_bias(const RadArgs* a, RadStream s) {
+    const RadTensor* lg;
+    long long M = 0, nv = 0, ld = 0;
+    R4D_NEED(logits_of(a, &lg, &M, &nv, &ld));
+    const RadTensor* en = r4d_opt(a, 1);
+    const RadTensor* vl = r4d_opt(a, 2);
+    if (!en || !vl) return R4D_NO(RAD_E_INVAL);
+    R4D_NEED(dt_i32(en));
+    R4D_NEED(dt_f32(vl));
+    if (!r4d_contig(vl)) return R4D_NO(RAD_E_STRIDE);
+    long long K = 0;
+    const long long en_ld = r4d_rows_pitch(en, 2, &K);
+    if (en_ld < 0) return R4D_NO(RAD_E_STRIDE);
+    if (K < 0 || r4d_numel(vl) < K) return R4D_NO(RAD_E_SHAPE);
+    return r4d_sample_logit_bias_f32(r4d_addr(lg), r4d_addr(en), r4d_addr(vl), (int)M, (int)nv,
+                                     (int)ld, (int)K, (int)en_ld, (long)(uintptr_t)s);
 }
 
 /* `history` is [M, max_hist] int32 of global token ids, row m's window addressed by its hist_off /

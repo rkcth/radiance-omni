@@ -1020,6 +1020,19 @@ extern "C" int halo_shape_sample_mask(const RadParam* p, int n_p, int operand,
     HALO_PICK(l);
 }
 
+extern "C" int halo_shape_sample_logit_bias(const RadParam* p, int n_p, int operand,
+                                            RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t nv = pi(p, n_p, "n_vocab");
+    if (M <= 0 || nv <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_F32, M, nv),
+        opd_idx(M, 2, M < nv ? M : nv),
+        opd((uint32_t)RAD_F32, M),
+    };
+    HALO_PICK(l);
+}
+
 extern "C" int halo_shape_sample_topk(const RadParam* p, int n_p, int operand,
                                      RadOpdDesc* out) {
 

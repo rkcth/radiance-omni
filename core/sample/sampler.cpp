@@ -217,6 +217,16 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
      * exempts that column. The ban op indexes it by the sampled row, not by mask_row. */
     buf_ngram_wl_ = decl("sampler.ngram_wl", RAD_U32, rows, mask_words_, RAD_BUF_PERSIST);
     buf_mask_   = decl("sampler.mask", RAD_U32, rows, mask_words_, RAD_BUF_PERSIST);
+    buf_bias_idx_ = decl("sampler.bias_idx", RAD_I32, rows, 2, RAD_BUF_PERSIST);
+    {
+        RadBufDecl d{};
+        d.dtype    = RAD_F32;
+        d.rank     = 1;
+        d.shape[0] = rows;
+        d.kind     = RAD_BUF_PERSIST;
+        d.domain   = RAD_DOMAIN_DEVICE;
+        buf_bias_val_ = rad_decl_buffer(b, "sampler.bias_val", &d);
+    }
     /* The coupled state plane, one row per sampled position, PERSIST because an upload fills it
      * before the run phase issues anything. A round's state belongs to the verify row that
      * follows it, so it rides the sampler's row array. */
@@ -248,7 +258,7 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
                          lp_width() * cfg_.world_size, RAD_BUF_PERSIST);
 
     if (!buf_params_ || !buf_params_late_ || !buf_hist_ || !buf_brk_ || !buf_ngram_ ||
-        !buf_ngram_wl_ || !buf_mask_ ||
+        !buf_ngram_wl_ || !buf_mask_ || !buf_bias_idx_ || !buf_bias_val_ ||
         !buf_cand_i_ || !buf_cand_v_ || !buf_lp_ ||
         (vocab_parallel() && (!buf_pairs_ || !buf_gather_ || !buf_lp_g_))) {
         RAD_ERR("sampler: a staging buffer failed to declare");
@@ -293,6 +303,7 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
     op_ngram_ban_ = op_vocab_off("sample_ngram_ban");
     op_temp_      = op_vocab("sample_temp");
     op_mask_      = op_vocab("sample_mask");
+    op_logit_bias_ = op_vocab("sample_logit_bias");
     op_topk_      = op_vocab_off("sample_topk");
     op_argmax_    = op_vocab("sample_argmax");
 
@@ -396,6 +407,10 @@ int Sampler::stage_alloc() {
     ngram_stage_  = (int32_t*)rad_dev_alloc(rows * 2 * 4, RAD_MEM_HOST_PINNED);
     ngram_wl_stage_ = (uint32_t*)rad_dev_alloc(rows * mask_words_ * 4, RAD_MEM_HOST_PINNED);
     mask_stage_   = (uint32_t*)rad_dev_alloc(rows * mask_words_ * 4, RAD_MEM_HOST_PINNED);
+    bias_idx_stage_ = (int32_t*)rad_dev_alloc(rows * 2 * (int64_t)sizeof(int32_t),
+                                              RAD_MEM_HOST_PINNED);
+    bias_val_stage_ = (float*)rad_dev_alloc(rows * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED);
+    bias_cap_       = (bias_idx_stage_ && bias_val_stage_) ? rows : 0;
     /* The coupled rows, pinned: uploaded every coupled step, and a pageable source would turn the
      * async copy into a staged one with a host bounce (spec §8). */
     if (couple_)
@@ -419,8 +434,8 @@ int Sampler::stage_alloc() {
     }
 
     if (!params_stage_ || !greedy_stage_ || !late_stage_ || !hist_stage_ || !brk_stage_ ||
-        !ngram_stage_ || !ngram_wl_stage_ || !mask_stage_ || (couple_ && !couple_stage_) ||
-        (trav_ && !trav_stage_)) {
+        !ngram_stage_ || !ngram_wl_stage_ || !mask_stage_ || !bias_idx_stage_ || !bias_val_stage_ ||
+        (couple_ && !couple_stage_) || (trav_ && !trav_stage_)) {
         RAD_ERR("sampler: could not pin %s of staging",
                 humanb(rows * (3 * (int64_t)sizeof(DeviceSampleParams) + cfg_.max_hist * 5 +
                                mask_words_ * 8 + 8)).c_str());
@@ -439,6 +454,11 @@ void Sampler::stage_free() {
     if (ngram_stage_)    rad_dev_free(ngram_stage_,    RAD_MEM_HOST_PINNED);
     if (ngram_wl_stage_) rad_dev_free(ngram_wl_stage_, RAD_MEM_HOST_PINNED);
     if (mask_stage_)   rad_dev_free(mask_stage_,   RAD_MEM_HOST_PINNED);
+    if (bias_idx_stage_) rad_dev_free(bias_idx_stage_, RAD_MEM_HOST_PINNED);
+    if (bias_val_stage_) rad_dev_free(bias_val_stage_, RAD_MEM_HOST_PINNED);
+    bias_idx_stage_ = nullptr;
+    bias_val_stage_ = nullptr;
+    bias_cap_       = 0;
     if (couple_stage_) rad_dev_free(couple_stage_, RAD_MEM_HOST_PINNED);
     couple_stage_ = nullptr;
     if (trav_stage_) rad_dev_free(trav_stage_, RAD_MEM_HOST_PINNED);
@@ -1232,6 +1252,32 @@ int Sampler::build_greedy(int64_t n) {
     }
     greedy_ready_ = true;
     return RAD_OK;
+}
+
+int Sampler::apply_logit_bias(RadCtx* c, rad_buf logits, int64_t n_rows,
+                              const int32_t* row_col_pairs, const float* vals, int64_t n_entries) {
+    if (!declared_) return RAD_E_STATE;
+    if (!c || !logits || n_rows <= 0 || n_entries < 0) return RAD_E_INVAL;
+    if (n_entries == 0) return RAD_OK;
+    if (!row_col_pairs || !vals) return RAD_E_INVAL;
+    if (!has_logit_bias()) return RAD_E_NOKERNEL;
+    if (n_entries > bias_cap_) return RAD_E_FULL;
+
+    std::memcpy(bias_idx_stage_, row_col_pairs, (size_t)n_entries * 2 * sizeof(int32_t));
+    std::memcpy(bias_val_stage_, vals, (size_t)n_entries * sizeof(float));
+
+    const RadStream s = rad_stream(c);
+    RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_bias_idx_), bias_idx_stage_,
+                             n_entries * 2 * (int64_t)sizeof(int32_t), s));
+    RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_bias_val_), bias_val_stage_,
+                             n_entries * (int64_t)sizeof(float), s));
+
+    RadOperand v[3] = {
+        opd_rows(logits, n_rows),
+        opd_rows(buf_bias_idx_, n_entries),
+        opd_rows(buf_bias_val_, n_entries),
+    };
+    return rad_issue(c, op_logit_bias_, v, 3, n_rows);
 }
 
 int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
