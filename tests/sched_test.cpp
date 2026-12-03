@@ -3,6 +3,7 @@
  */
 #include "rad_test.h"
 
+#include "mm/encoder_cache.h"
 #include "mm/processor.h"
 #include "sched/mtp_couple_bind.h"
 #include "sched/scheduler.h"
@@ -11867,5 +11868,83 @@ TEST(prefix_skipped_media_reencodes_safely_if_hit_evicted_after_preemption) {
     CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Running);
     CHECK_EQ(f.sch.find(id)->n_computed, 0);
     CHECK_EQ(b->n_mm_rows, (int64_t)64);
+    f.commit_plain();
+}
+
+TEST(cross_request_encoder_cache_serves_repeated_media_without_encoder_pass) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+            /*windowed=*/false, /*linear=*/false);
+    f.cfg.prefix_cache = false;   /* Prove reuse works without KV prefix caching. */
+    f.prog.encoder.modalities = RAD_MM_IMAGE;
+    f.prog.encoder.n_embd = 4;
+    f.prog.encoder.patch_dim = 4;
+    f.prog.encoder.merge = 1;
+    f.prog.encoder.max_patches = 1024;
+    f.prog.encoder.n_aux = 1;
+    f.prog.encoder_name = "test_vision";
+    CHECK_OK(f.start());
+
+    mm::EncoderCache enc_cache(1 << 20);
+    f.sch.set_encoder_cache(&enc_cache);
+
+    /* Request 1: cold cache miss -> queued for encoder -> encoded & inserted into cache. */
+    auto img1 = make_unencoded_image(32, 4, 0xabcd01);
+    auto r1 = f.request(100, 4);
+    r1->media = std::make_shared<mm::PromptMedia>();
+    attach_image_run(*r1->media, img1, 10, 32);
+    const uint64_t id1 = f.add(std::move(r1));
+    REQUIRE(id1 != 0);
+
+    CHECK(f.sch.step() == nullptr);
+    CHECK(f.sch.encodes_pending());
+    CHECK_EQ(f.sch.metrics().encode_cache_misses, (int64_t)1);
+
+    std::vector<std::shared_ptr<mm::Item>> to_encode;
+    f.sch.take_encodes(&to_encode);
+    REQUIRE_EQ(to_encode.size(), 1u);
+    img1->embd.resize(32 * 4);
+    img1->aux_embd.resize(1);
+    img1->aux_embd[0].resize(32 * 4);
+    for (size_t i = 0; i < img1->embd.size(); ++i) {
+        img1->embd[i] = (uint16_t)(0x3800u + i);
+        img1->aux_embd[0][i] = (uint16_t)(0x4800u + i);
+    }
+    const mm::EncoderCacheKey key =
+        mm::EncoderCache::make_key(*img1, f.prog.encoder, f.prog.encoder_name);
+    REQUIRE(enc_cache.insert(key, img1->embd, img1->aux_embd));
+    img1->encoded = true;
+    f.sch.encodes_done(1, 32);
+
+    const RadBatch* b1 = f.sch.step();
+    REQUIRE(b1 != nullptr);
+    CHECK_EQ(b1->n_mm_rows, (int64_t)32);
+    f.commit_plain();
+    CHECK_OK(f.sch.cancel(id1));
+
+    /* Request 2: same image at a DIFFERENT prompt position (tok=50) -> immediate cache hit on
+     * first step(), zero encoder queue traffic, bit-identical staged rows! */
+    auto img2 = make_unencoded_image(32, 4, 0xabcd01);
+    auto r2 = f.request(120, 4);
+    r2->media = std::make_shared<mm::PromptMedia>();
+    attach_image_run(*r2->media, img2, 50, 32);
+    const uint64_t id2 = f.add(std::move(r2));
+    REQUIRE(id2 != 0);
+
+    const RadBatch* b2 = f.sch.step();
+    REQUIRE(b2 != nullptr);
+    CHECK(!f.sch.encodes_pending());
+    CHECK(img2->encoded);
+    CHECK(img2->pixels.empty());
+    CHECK_EQ(f.sch.metrics().encode_cache_hits, (int64_t)1);
+    CHECK_EQ(b2->n_mm_rows, (int64_t)32);
+    const uint16_t* staged = static_cast<const uint16_t*>(b2->mm_embd);
+    const uint16_t* staged_aux = static_cast<const uint16_t*>(b2->mm_aux[0]);
+    REQUIRE(staged != nullptr);
+    REQUIRE(staged_aux != nullptr);
+    for (size_t i = 0; i < 32 * 4; ++i) {
+        CHECK_EQ(staged[i], (uint16_t)(0x3800u + i));
+        CHECK_EQ(staged_aux[i], (uint16_t)(0x4800u + i));
+    }
     f.commit_plain();
 }

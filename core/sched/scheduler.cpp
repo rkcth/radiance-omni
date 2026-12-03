@@ -2,6 +2,7 @@
  */
 #include "scheduler.h"
 #include "cvec.h"
+#include "mm/encoder_cache.h"
 #include "mm/processor.h"
 
 #include "server/sink.h"
@@ -3312,6 +3313,18 @@ bool Scheduler::media_ready(SchedReq& s, int64_t n_computed) {
         mm::Item& it = *p.item;
         if (it.encoded) continue;
         if (media_item_covered(pm, pi, n_computed)) continue;
+        if (!it.queued && enc_cache_ && prog_) {
+            const bool audio = it.kind == mm::Kind::Audio;
+            const RadEncoderDecl& enc = audio ? prog_->audio_encoder : prog_->encoder;
+            const std::string& enc_name = audio ? prog_->audio_encoder_name : prog_->encoder_name;
+            const mm::EncoderCacheKey key = mm::EncoderCache::make_key(it, enc, enc_name);
+            if (key.valid_key() && enc_cache_->lookup(key, &it, /*count_miss=*/true)) {
+                it.encoded = true;
+                it.pixels.clear();
+                it.pixels.shrink_to_fit();
+                continue;
+            }
+        }
         ready = false;
         if (!it.queued) {
             it.queued = true;
@@ -4704,6 +4717,13 @@ SchedMetrics Scheduler::metrics_locked() const {
     /* Items asked for and not yet encoded, the ones being encoded now among them. */
     m.encode_pending = (int64_t)enc_want_.size() + enc_active_;
     m.encode_started_ns = enc_started_ns_;
+    if (enc_cache_) {
+        const mm::EncoderCache::Stats cs = enc_cache_->stats();
+        m.encode_cache_hits = cs.hits;
+        m.encode_cache_misses = cs.misses;
+        m.encode_cache_evictions = cs.evictions;
+        m.encode_cache_bytes = (int64_t)cs.used_bytes;
+    }
     for (int32_t slot : waiting_)
         if (reqs_[(size_t)slot]->req->state == ReqState::Preempted) ++m.preempted_waiting;
 

@@ -26,6 +26,7 @@
 #include "build/startup.h"
 #include "diag/diag.h"
 #include "mem/hostarena.h"
+#include "mm/encoder_cache.h"
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
@@ -926,9 +927,10 @@ private:
     int  block_steps_ = 0;
     /* Encoder driver (spec §11, core/engine_mm.cpp): encodes every media item the scheduler waits
      * on, in passes of whole segments, and reads it back into the item. Runs between steps, never
-     * inside one. */
+     * inside one. `enc_cache_` caches encoded embeddings across requests and turns by content key. */
     int  run_encodes();
     int32_t enc_step_ = 0;
+    mm::EncoderCache enc_cache_;
     void drain_completed();
     /* Terminal ids drain_completed() took, reused so steady state allocates nothing. */
     std::vector<uint64_t> done_;

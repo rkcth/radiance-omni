@@ -32,6 +32,8 @@
 
 namespace rad {
 
+namespace mm { class EncoderCache; }
+
 /* The scheduler's own per-request state. Request (rad_core.h) is shared across components and
  * frozen; state only the scheduler needs lives here. */
 struct SchedReq {
@@ -345,6 +347,13 @@ public:
     /* The end of the run take_encodes began: its items and patches are added to the counters
      * with the time since it began (SchedMetrics::encode_items). */
     void     encodes_done(int64_t items, int64_t patches);
+    /* Cross-request multimodal encoder output cache (Engine-owned, optional). When bound,
+     * media_ready populates repeated items directly from the host LRU cache without waiting for
+     * an encoder pass. */
+    void     set_encoder_cache(mm::EncoderCache* cache) {
+        std::lock_guard<std::mutex> lk(mu_);
+        enc_cache_ = cache;
+    }
     /* An encoder pass over whole segments; see BatchBuilder::build_encoder. */
     const RadBatch* build_encoder(const std::vector<BatchBuilder::EncoderPart>& parts, int step,
                                   const RadEncoderDecl& enc) {
@@ -847,6 +856,7 @@ private:
     /* Items a waiting request needs encoded, in the order its requests reached the queue's head;
      * each at most once (Item::queued). mu_ held. */
     std::vector<std::shared_ptr<mm::Item>> enc_want_;
+    mm::EncoderCache* enc_cache_ = nullptr;
     /* Are all of this request's items covering tokens at or past `n_computed` encoded? Unencoded
      * items whose entire span lies in [0, n_computed) are skipped; remaining unencoded items are
      * queued for the encoder. */

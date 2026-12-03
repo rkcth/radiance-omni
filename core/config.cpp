@@ -391,6 +391,8 @@ static const Flag g_flags[] = {
                                         "pixels). Default `auto`: 16384 when the container carries a vision tower (0 in a build\n"
                                         "without a media decoder, which would refuse every media part). 0 serves text\n"
                                         "only and keeps the tower off the card" },
+    { "--mm-encoder-cache-mib", "MIB",  "host-RAM LRU cache budget in MiB for encoded multimodal embeddings reused across\n"
+                                        "requests and turns (default 256; 0 disables)" },
     { "--image-gen-max-pixels", "N",    "an image generator's largest image, in pixels (1048576: 1024 x 1024).\n"
       "                              Default: the model's. Its per-image buffers, and the activation\n"
       "                              arena with them, are sized for it; larger requests are refused" },
@@ -1388,6 +1390,10 @@ int config_parse(int argc, char** argv, Config* c) {
             if (!std::strcmp(v, "auto")) c->mm_max_patches = -1;
             else if (!parse_int(a.c_str(), v, 0, INT64_MAX, &c->mm_max_patches)) return RAD_E_INVAL;
         }
+        else if (S("--mm-encoder-cache-mib")) {
+            if (!(v = need(i)) || !parse_int(a.c_str(), v, 0, 1LL << 20, &c->mm_encoder_cache_mib))
+                return RAD_E_INVAL;
+        }
         else if (S("--reasoning-effort"))      { if (!(v = need(i))) return RAD_E_INVAL;
                                                  c->reasoning_effort = v; }
         else if (S("--reasoning-effort-map"))  {
@@ -2127,6 +2133,7 @@ const ShowRow kShow[] = {
           return o.empty() ? std::string("no socket vouches for a caller") : o; } },
     { "--served-model-name",  [](const Config& c) { return or_none(c.served_model_name, "the container's name"); } },
     { "--mm-max-patches",     [](const Config& c) { return c.mm_max_patches < 0 ? std::string("auto") : num(c.mm_max_patches); } },
+    { "--mm-encoder-cache-mib", [](const Config& c) { return c.mm_encoder_cache_mib == 0 ? std::string("off") : num(c.mm_encoder_cache_mib) + " MiB"; } },
     { "--image-gen-max-pixels", [](const Config& c) { return c.image_gen_max_pixels > 0 ? num(c.image_gen_max_pixels) : std::string("the model's"); } },
     { "--image-gen-max-refs", [](const Config& c) { return c.image_gen_max_refs > 0 ? num(c.image_gen_max_refs) : std::string("the model's"); } },
     { "--generation-config",  [](const Config& c) { return or_none(c.generation_config, "none"); } },
