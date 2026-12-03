@@ -770,11 +770,34 @@ public:
                 out->grammar_triggers.push_back({ kTriggerWord, w });
         } else if (p.grammar.empty() && !opt.grammar.empty()) {
             /* Caller supplied a raw GBNF / regex / choice grammar without tools or JSON schema.
-             * Pass it through verbatim and flag `grammar_raw` so the caller does not replay the
-             * template's `generation_prompt` onto a grammar that constrains only the reply. */
-            out->grammar      = opt.grammar;
-            out->grammar_lazy = false;
-            out->grammar_raw  = true;
+             * When the model's reply format uses a reasoning block or message/content frame,
+             * wrap the grammar through `chat_format_grammar()` so the model can think normally
+             * and emit the constrained answer in `content` (with `generation_prompt` replayed
+             * as `grammar_prefix`, just like `response_format`). On plain formats with no
+             * reasoning or framing, pass it through verbatim and flag `grammar_raw` so
+             * `generation_prompt` is not replayed onto a reply-only grammar. */
+            const bool need_wrap =
+                (f.has_reasoning() && opt.reasoning_format != "none") ||
+                !f.message_open.empty() || !f.content_open.empty();
+            if (need_wrap) {
+                ChatGrammarRequest gq;
+                gq.raw_grammar       = &opt.grammar;
+                gq.generation_prompt = p.generation_prompt;
+                gq.extract_reasoning = opt.reasoning_format != "none";
+                ChatGrammar g;
+                std::string gerr;
+                if (chat_format_grammar(f, gq, &g, &gerr) < 0) {
+                    if (why) *why = "the grammar for this request could not be built: " + gerr;
+                    return RAD_E_INVAL;
+                }
+                out->grammar      = std::move(g.text);
+                out->grammar_lazy = false;
+                out->grammar_raw  = false;
+            } else {
+                out->grammar      = opt.grammar;
+                out->grammar_lazy = false;
+                out->grammar_raw  = true;
+            }
         } else {
             out->grammar      = std::move(p.grammar);
             out->grammar_lazy = p.grammar_lazy;

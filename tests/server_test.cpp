@@ -9090,6 +9090,127 @@ TEST(oai_chat_guided_fields_work_with_real_chat_template_bridge) {
         ApiError err;
         CHECK(parse_chat_request(body, deps, f.limits(), &req, &err) < 0);
     }
+
+    /* Reasoning template (generation_prompt opens `<think>\n`, `starts_open == true`): raw
+     * caller grammars must be wrapped behind the reasoning block so the model thinks inside
+     * `<think>...</think>` and emits the constrained answer into `content`. */
+    {
+        const std::string think_tmpl =
+            "{%- for m in messages -%}"
+            "<|im_start|>{{ m['role'] }}\n"
+            "{%- if m['role'] == 'assistant' and m.get('reasoning_content') -%}"
+            "<think>\n{{ m['reasoning_content'] }}\n</think>\n"
+            "{%- endif -%}"
+            "{{ m['content'] }}<|im_end|>\n"
+            "{%- endfor -%}"
+            "{%- if add_generation_prompt -%}"
+            "{{- '<|im_start|>assistant\n<think>\n' }}"
+            "{%- endif -%}";
+
+        VocabBuild tvb;
+        tvb.tokens = { "<unk>", "<|im_end|>", "<|im_start|>", "<think>", "</think>" };
+        tvb.types  = { RAD_TT_UNKNOWN, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL };
+        for (int c = 1; c < 128; ++c) {
+            tvb.tokens.push_back(std::string(1, (char)c));
+            tvb.types.push_back(RAD_TT_NORMAL);
+        }
+        tvb.bos = -1;
+        tvb.eos = 1;
+        tvb.chat_template = think_tmpl;
+        Vocab tvocab;
+        REQUIRE_EQ(tvocab.load(std::move(tvb)), RAD_OK);
+
+        SimpleVocab tvv;
+        tvv.add("<unk>");
+        tvv.add("<|im_end|>", /*eog=*/true);
+        tvv.add("<|im_start|>");
+        tvv.add("<think>");
+        tvv.add("</think>");
+        for (int c = 1; c < 128; ++c) tvv.add(std::string(1, (char)c));
+
+        server::ChatTemplateBridge tchat;
+        REQUIRE_EQ(tchat.init(tvocab), RAD_OK);
+        server::GrammarBridge tgram(&tvv);
+
+        OaiDeps tdeps = f.odeps();
+        tdeps.chat    = &tchat;
+        tdeps.grammar = &tgram;
+
+        const std::string body = R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"pick"}],
+            "guided_choice":["yes","no"]
+        })";
+        OaiRequest req;
+        ApiError err;
+        REQUIRE_EQ(parse_chat_request(body, tdeps, f.limits(), &req, &err), RAD_OK);
+        CHECK(!req.sp.grammar.empty());
+        /* Wrapped grammar MUST carry generation_prompt as grammar_prefix (not cleared!). */
+        CHECK(req.sp.grammar_prefix.find("<think>") != std::string::npos);
+        REQUIRE(req.sp.grammar_program != nullptr);
+
+        GrammarSpec spec;
+        spec.kind    = GrammarKind::Gbnf;
+        spec.text    = req.sp.grammar;
+        spec.prefix  = req.sp.grammar_prefix;
+        spec.program = req.sp.grammar_program;
+        std::unique_ptr<GrammarBackend> gb;
+        std::string gerr;
+        REQUIRE_EQ(grammar_create(spec, tvv, &gb, &gerr), RAD_OK);
+
+        auto feed_reply = [&](GrammarBackend& g, const std::string& thought, const std::string& ans) -> bool {
+            for (unsigned char ch : thought)
+                if (g.accept_token(4 + (int32_t)ch) < 0) return false;
+            if (g.accept_token(4 + (int32_t)'\n') < 0) return false;
+            if (g.accept_token(4) < 0) return false; /* </think> */
+            if (g.accept_token(4 + (int32_t)'\n') < 0) return false;
+            for (unsigned char ch : ans)
+                if (g.accept_token(4 + (int32_t)ch) < 0) return false;
+            return g.complete();
+        };
+        CHECK(feed_reply(*gb, "considering options", "yes"));
+
+        std::unique_ptr<GrammarBackend> gb_bad;
+        REQUIRE_EQ(grammar_create(spec, tvv, &gb_bad, &gerr), RAD_OK);
+        CHECK(!feed_reply(*gb_bad, "considering options", "maybe"));
+
+        /* ReplyParser must split reasoning and constrained answer cleanly. */
+        REQUIRE(req.reply_parser != nullptr);
+        auto rd = req.reply_parser->open();
+        rd->feed("considering options\n</think>\nyes", nullptr);
+        rd->finish(nullptr);
+        const server::ParsedMessage pm = rd->message();
+        CHECK_EQ(pm.reasoning, std::string("considering options\n"));
+        CHECK_EQ(pm.content, std::string("\nyes"));
+    }
+
+    /* stop_token_ids stays hard-capped at 256 even when lim.max_stops == INT64_MAX (precheck). */
+    {
+        OaiLimits lim = f.limits();
+        lim.max_stops = INT64_MAX;
+        std::string body = R"({"prompt":"hi","stop_token_ids":[)";
+        for (int i = 0; i < 257; ++i) {
+            if (i) body += ",";
+            body += std::to_string(i);
+        }
+        body += "]}";
+        OaiRequest req;
+        ApiError err;
+        CHECK_EQ(parse_completion_request(body, f.odeps(), lim, &req, &err), RAD_E_INVAL);
+        CHECK_EQ(err.param, std::string("stop_token_ids"));
+    }
+
+    /* response_format on /v1/completions is accepted (not reported as ignored, passes strict). */
+    {
+        Fixture fs(Fixture::Tweak{ [](ServerOptions& o, Deps&) { o.strict_api = true; } });
+        fs.sched.reply = "{}";
+        const HttpResponse r = fs.post("/v1/completions", R"({
+            "model":"test-model","prompt":"hi","response_format":{"type":"json_object"}
+        })");
+        CHECK_EQ(r.status, 200);
+        for (const auto& kv : r.headers)
+            CHECK(kv.first != "X-Radiance-Ignored-Fields");
+    }
 }
 
 /* Server::pump must flush detokenizer-held tail bytes (e.g. a partial stop-string prefix) when

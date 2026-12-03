@@ -1879,6 +1879,31 @@ Scheduler::CacheWindowResult Scheduler::apply_cache_aware_window() {
     constexpr size_t kMaxNewProbesPerStep = 32;
     size_t new_probes = 0;
 
+    /* Check whether a younger candidate's uncached prompt blocks can plausibly fit in the KV pool
+     * alongside currently running sequences (even assuming full cache reclamation). Skipping
+     * obviously impossible promotions avoids wasteful cache eviction churn before FIFO fallback. */
+    auto can_plausibly_fit = [&](const SchedReq& sk, int32_t hit_tok) -> bool {
+        if (!kv_ || !sk.req) return true;
+        const int64_t need_tok = std::max<int64_t>(1, sk.seq_len() + 1 - (int64_t)hit_tok);
+        for (size_t gi = 0; gi < kvgeom_.g.size(); ++gi) {
+            const KVGeom::G& g = kvgeom_.g[gi];
+            if (g.kind != RAD_KV_FULL || !g.paged || g.block_size <= 0)
+                continue;
+            const int64_t tot = kv_->total_blocks((int32_t)gi);
+            if (tot <= 0) continue;
+            int64_t live_used = 0;
+            for (int32_t rs : running_) {
+                const SchedReq& rr = *reqs_[(size_t)rs];
+                if (!rr.req) continue;
+                live_used += (int64_t)kv_->block_table(rr.req->id, (int32_t)gi).size();
+                live_used += blocks_still_needed(*rr.req, (int32_t)gi, g.block_size);
+            }
+            const int64_t cand_fresh = (need_tok + g.block_size - 1) / g.block_size;
+            if (live_used + cand_fresh > tot) return false;
+        }
+        return true;
+    };
+
     cache_win_.clear();
     bool needs_reorder = false;
     int32_t min_seen = INT32_MAX;
@@ -1899,9 +1924,12 @@ Scheduler::CacheWindowResult Scheduler::apply_cache_aware_window() {
                 sk.probe_hit_cached = hit;
             }
         }
-        if (hit > min_seen) needs_reorder = true;
-        if (hit < min_seen) min_seen = hit;
-        cache_win_.push_back(CacheWindowEntry{ slot, hit, (uint32_t)(i - win_start) });
+        /* Do not promote a younger candidate that cannot possibly fit alongside running_. */
+        const int32_t eff_hit =
+            (i > win_start && hit > 0 && !can_plausibly_fit(sk, hit)) ? 0 : hit;
+        if (eff_hit > min_seen) needs_reorder = true;
+        if (eff_hit < min_seen) min_seen = eff_hit;
+        cache_win_.push_back(CacheWindowEntry{ slot, eff_hit, (uint32_t)(i - win_start) });
         probed_end = i + 1;
     }
     if (!needs_reorder || cache_win_.size() <= 1) return res;
@@ -2906,6 +2934,7 @@ const RadBatch* Scheduler::step() {
          * after the walk rather than cut at its front. Only probe/reorder the cache-aware window
          * when an admission can actually proceed this step. */
         const bool can_admit = !waiting_.empty() &&
+                               !free_cards_.empty() &&
                                (int64_t)running_.size() < admit_cap &&
                                (int64_t)plan_.e.size() < admit_cap &&
                                budget > 0 &&
@@ -2916,6 +2945,16 @@ const RadBatch* Scheduler::step() {
         admitted_slots_.clear();
         size_t at = 0;
         bool reclaimed_idle_states = false;
+        /* When a promoted younger waiter fails admission, release any tentative prefix-block
+         * adoption (pure-attention models do not undo it on room_wait_) and any pc_->hold() pin
+         * before moving it back behind older/higher-priority waiters so it cannot block eviction
+         * or cause false idle_admission failures. */
+        auto release_promoted_attempt = [&](SchedReq& ps) {
+            if (!ps.req) return;
+            if (ps.req->n_computed > 0 || kv_->has_sequence(ps.req->id)) undo_hit(ps);
+            if (kv_->has_sequence(ps.req->id)) kv_->free_sequence(ps.req->id);
+            if (cfg_.prefix_cache && pc_) pc_->release(*ps.req);
+        };
         auto restore_fifo_fallback = [&]() -> bool {
             if (!cache_win_active || !took_.empty()) return false;
             std::sort(waiting_.begin(), waiting_.end(),
@@ -2997,9 +3036,14 @@ const RadBatch* Scheduler::step() {
                  * warm request was promoted ahead of the FIFO front and does not fit, fall back
                  * to FIFO in the same step so an older waiter that does fit is never stalled. */
                 if (room_wait_) {
-                    if (slot != cache_win.orig_front_slot && restore_fifo_fallback()) continue;
+                    if (cache_win_active && slot != cache_win.orig_front_slot) {
+                        release_promoted_attempt(s);
+                        if (restore_fifo_fallback()) continue;
+                    }
                     break;
                 }
+                if (cache_win_active && slot != cache_win.orig_front_slot)
+                    release_promoted_attempt(s);
                 ++at;
                 continue;
             }
@@ -3044,10 +3088,13 @@ const RadBatch* Scheduler::step() {
                 continue;
             }
             if (as < 0) {
-                /* If a promoted younger request failed admission before anything was admitted,
-                 * fall back to canonical FIFO order in the same step so the older front waiter
-                 * is not stalled behind an un-admittable warm request. */
-                if (slot != cache_win.orig_front_slot && restore_fifo_fallback()) continue;
+                /* If a promoted younger request failed admission, release any tentative prefix
+                 * adoption / hold before moving it behind older waiters, and if nothing was
+                 * admitted yet, fall back to canonical FIFO order in the same step. */
+                if (cache_win_active && slot != cache_win.orig_front_slot) {
+                    release_promoted_attempt(s);
+                    if (restore_fifo_fallback()) continue;
+                }
                 break;                     /* head of line: do not admit behind it */
             }
             if (admit_full_ > s.sched_tokens && capped_at < 0) {
@@ -3489,11 +3536,6 @@ const RadBatch* Scheduler::step_next_locked() {
          * that cannot rewind decides at commit whether the next step may speculate; one that can,
          * or no grammar, keeps its answer. */
         if (!e.produces_token || !r.speculation_fixed) return nullptr;
-        /* Per-request stop_token_ids and active min_tokens gates are evaluated on host; keep the
-         * device-side advance in exact agreement by planning those steps after commit. */
-        if (!r.sp.stop_token_ids.empty() ||
-            (r.sp.min_tokens > 0 && (int64_t)r.output.size() < (int64_t)r.sp.min_tokens))
-            return nullptr;
         /* --draft-suffix: a sequence whose history ended in a recurring pattern at the last commit
          * is likely to continue it; its next step is built after the commit, where the lookup can
          * read the committed end (a step issued ahead is made on the card from the head's drafts). */

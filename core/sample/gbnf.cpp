@@ -177,6 +177,21 @@ uint64_t compute_vocab_fingerprint(const VocabView& v) {
     return h ? h : 1ull;
 }
 
+void compute_program_hashes(uint64_t fp, const std::string& r, const std::string& t,
+                            uint64_t* out_h1, uint64_t* out_h2) {
+    uint64_t h1 = mix64(fp ^ 0x517cc1b727220a95ull);
+    h1 = fnv1a_bytes(h1, r.data(), r.size());
+    h1 = mix64(h1 ^ (uint64_t)r.size());
+    h1 = fnv1a_bytes(h1, t.data(), t.size());
+    *out_h1 = mix64(h1 ^ (uint64_t)t.size());
+
+    uint64_t h2 = mix64(fp ^ 0x9e3779b97f4a7c15ull);
+    h2 = fnv1a_bytes(h2 ^ 0xa0761d6478bd642full, t.data(), t.size());
+    h2 = mix64(h2 ^ (uint64_t)t.size());
+    h2 = fnv1a_bytes(h2 ^ 0xe7037ed1a0b428dbull, r.data(), r.size());
+    *out_h2 = mix64(h2 ^ (uint64_t)r.size());
+}
+
 struct ProgramKey {
     uint64_t    vocab_fp = 0;
     std::string root;
@@ -189,21 +204,12 @@ struct ProgramKey {
         k.vocab_fp = fp;
         k.root = r;
         k.text = t;
-        uint64_t h1 = mix64(fp ^ 0x517cc1b727220a95ull);
-        h1 = fnv1a_bytes(h1, r.data(), r.size());
-        h1 = mix64(h1 ^ (uint64_t)r.size());
-        h1 = fnv1a_bytes(h1, t.data(), t.size());
-        k.hash = mix64(h1 ^ (uint64_t)t.size());
-
-        uint64_t h2 = mix64(fp ^ 0x9e3779b97f4a7c15ull);
-        h2 = fnv1a_bytes(h2 ^ 0xa0761d6478bd642full, t.data(), t.size());
-        h2 = mix64(h2 ^ (uint64_t)t.size());
-        h2 = fnv1a_bytes(h2 ^ 0xe7037ed1a0b428dbull, r.data(), r.size());
-        k.hash2 = mix64(h2 ^ (uint64_t)r.size());
+        compute_program_hashes(fp, r, t, &k.hash, &k.hash2);
         return k;
     }
 
     bool operator==(const ProgramKey& o) const {
+        if (this == &o) return true;
         return hash == o.hash && hash2 == o.hash2 && vocab_fp == o.vocab_fp &&
                root == o.root && text == o.text;
     }
@@ -221,14 +227,16 @@ struct VocabGbnf {
     std::mutex mu;
     std::shared_ptr<const gbnf::VocabIndex> index;
     double   index_ms = 0.0;
-    uint64_t vocab_fp = 0;
-    bool     has_vocab_fp = false;
+    std::atomic<uint64_t> vocab_fp{0};
 
     /* One compiled immutable program per (vocab_fingerprint, root, text). The LRU list pins up to
      * `max_entries` / `max_bytes` most recently used programs in O(1) while keeping weak
      * references to any evicted program still held by an in-flight request, so active requests
-     * always share one compiled program and the scheduler thread never recompiles. */
-    using LruList = std::list<const ProgramKey*>;
+     * always share one compiled program and the scheduler thread never recompiles. Both pointers
+     * point into node-stable `std::unordered_map` entries (pointers to incomplete `Cached` are
+     * complete types in standard C++). */
+    struct Cached;
+    using LruList = std::list<std::pair<const ProgramKey*, Cached*>>;
 
     struct Cached {
         std::shared_ptr<const GbnfProgram> pinned;
@@ -260,16 +268,19 @@ static VocabGbnf& gbnf_cache_for(const VocabView* v) {
 }
 
 static uint64_t vocab_fp_locked(VocabGbnf& C, const VocabView* v) {
-    if (!C.has_vocab_fp) {
-        C.vocab_fp = compute_vocab_fingerprint(*v);
-        C.has_vocab_fp = true;
+    uint64_t fp = C.vocab_fp.load(std::memory_order_acquire);
+    if (fp == 0) {
+        fp = compute_vocab_fingerprint(*v);
+        C.vocab_fp.store(fp, std::memory_order_release);
     }
-    return C.vocab_fp;
+    return fp;
 }
 
 uint64_t gbnf_vocab_fingerprint(const VocabView* vocab) {
     if (!vocab) return 0;
     VocabGbnf& C = gbnf_cache_for(vocab);
+    const uint64_t fast = C.vocab_fp.load(std::memory_order_acquire);
+    if (fast != 0) return fast;
     std::lock_guard<std::mutex> lk(C.mu);
     return vocab_fp_locked(C, vocab);
 }
@@ -1051,20 +1062,23 @@ struct GbnfProgram {
     }
 
     void store(const GbnfState& k, const uint32_t* src, int64_t n_words) const {
+        std::vector<uint32_t> copy(src, src + n_words);  /* allocate before mutating cache */
         std::lock_guard<std::mutex> lk(mu);
         size_t cur = memo_bytes.load(std::memory_order_relaxed);
-        if (masks.size() >= kMaxMasks && !masks.count(k)) {
+        auto it = masks.find(k);
+        if (it == masks.end() && masks.size() >= kMaxMasks) {
             auto victim = masks.begin();
-            for (auto it = masks.begin(); it != masks.end(); ++it)
-                if (it->second.used < victim->second.used) victim = it;
+            for (auto vit = masks.begin(); vit != masks.end(); ++vit)
+                if (vit->second.used < victim->second.used) victim = vit;
             const size_t vbytes = victim->second.mask.size() * sizeof(uint32_t);
             cur = (cur >= vbytes) ? (cur - vbytes) : 0;
             masks.erase(victim);
+            memo_bytes.store(cur, std::memory_order_relaxed);
         }
-        Entry& e = masks[k];
+        Entry& e = (it != masks.end()) ? it->second : masks[k];
         const size_t prev_bytes = e.mask.size() * sizeof(uint32_t);
-        const size_t next_bytes = (size_t)n_words * sizeof(uint32_t);
-        e.mask.assign(src, src + n_words);
+        const size_t next_bytes = copy.size() * sizeof(uint32_t);
+        e.mask = std::move(copy);
         e.used = ++clock;
         cur = (cur >= prev_bytes ? cur - prev_bytes : 0) + next_bytes;
         memo_bytes.store(cur, std::memory_order_relaxed);
@@ -1081,10 +1095,12 @@ bool gbnf_program_matches(const GbnfProgram& p, const VocabView* vocab,
     if (!vocab) return false;
     const uint64_t fp = gbnf_vocab_fingerprint(vocab);
     if (p.vocab_fingerprint != fp) return false;
-    const std::string eff_root = root.empty() ? "root" : root;
+    static const std::string kDefaultRoot = "root";
+    const std::string& eff_root = root.empty() ? kDefaultRoot : root;
     if (p.source_root != eff_root || p.source_len != text.size()) return false;
-    const ProgramKey k = ProgramKey::make(fp, eff_root, text);
-    return p.source_hash1 == k.hash && p.source_hash2 == k.hash2;
+    uint64_t h1 = 0, h2 = 0;
+    compute_program_hashes(fp, eff_root, text, &h1, &h2);
+    return p.source_hash1 == h1 && p.source_hash2 == h2;
 }
 
 namespace {
@@ -1094,15 +1110,15 @@ size_t cache_entry_bytes(const ProgramKey& k, const GbnfProgram& p) {
            p.memo_bytes.load(std::memory_order_relaxed);
 }
 
-/* Recompute `C.pinned_bytes` from live pinned entries so mask-memo growth after pinning is always
- * accounted for against `C.max_bytes`. Caller holds C.mu. */
+/* Recompute `C.pinned_bytes` directly via node pointers (zero hash lookups or string compares)
+ * so mask-memo growth after pinning is accounted for against `C.max_bytes`. Caller holds C.mu. */
 void cache_refresh_bytes(VocabGbnf& C) {
     size_t total = 0;
-    for (const ProgramKey* kp : C.lru) {
-        auto it = C.programs.find(*kp);
-        if (it == C.programs.end() || !it->second.pinned) continue;
-        const size_t b = cache_entry_bytes(it->first, *it->second.pinned);
-        it->second.bytes = b;
+    for (const auto& node : C.lru) {
+        VocabGbnf::Cached* e = node.second;
+        if (!e || !e->pinned) continue;
+        const size_t b = cache_entry_bytes(*node.first, *e->pinned);
+        e->bytes = b;
         total += b;
     }
     C.pinned_bytes = total;
@@ -1122,7 +1138,7 @@ void cache_pin(VocabGbnf& C, VocabGbnf::ProgramMap::iterator it,
         return;
     }
     /* Allocate the list node before mutating cache state so bad_alloc leaves state unchanged. */
-    VocabGbnf::LruList node(1, &it->first);
+    VocabGbnf::LruList node(1, std::make_pair(&it->first, &e));
     C.lru.splice(C.lru.begin(), node);
     e.lru_it = C.lru.begin();
     e.in_lru = true;
@@ -1132,25 +1148,23 @@ void cache_pin(VocabGbnf& C, VocabGbnf::ProgramMap::iterator it,
 }
 
 /* Unpin least recently used programs past either cap in O(1) per victim, and reap expired weak
- * entries promptly. Caller holds C.mu. */
+ * entries so unpinned grammar texts do not linger past expiry. Caller holds C.mu. */
 void cache_trim(VocabGbnf& C) {
     if (!C.lru.empty()) cache_refresh_bytes(C);
     while (!C.lru.empty() &&
            (C.lru.size() > C.max_entries ||
             (C.pinned_bytes > C.max_bytes && (C.max_bytes == 0 || C.lru.size() > 1)))) {
-        const ProgramKey* kp = C.lru.back();
+        const auto victim = C.lru.back();
         C.lru.pop_back();
-        auto it = C.programs.find(*kp);
-        if (it == C.programs.end()) continue;
-        VocabGbnf::Cached& e = it->second;
+        VocabGbnf::Cached& e = *victim.second;
         e.in_lru = false;
         if (C.pinned_bytes >= e.bytes) C.pinned_bytes -= e.bytes;
         else C.pinned_bytes = 0;
         e.pinned.reset();
         ++C.evictions;
-        if (e.alive.expired()) C.programs.erase(it);
+        if (e.alive.expired()) C.programs.erase(*victim.first);
     }
-    if (C.programs.size() > C.max_entries + 16) {
+    if (C.programs.size() > C.lru.size()) {
         for (auto it = C.programs.begin(); it != C.programs.end();) {
             if (!it->second.in_lru && it->second.alive.expired()) it = C.programs.erase(it);
             else ++it;
@@ -1158,7 +1172,7 @@ void cache_trim(VocabGbnf& C) {
     }
 }
 
-/* The program for `key` if pinned or still alive, promoted to MRU. Caller holds C.mu. */
+/* The program for `key` if pinned or still alive, promoted to MRU in O(1). Caller holds C.mu. */
 std::shared_ptr<const GbnfProgram> cache_find(VocabGbnf& C, const ProgramKey& key) {
     auto it = C.programs.find(key);
     if (it == C.programs.end()) return nullptr;
@@ -1175,8 +1189,9 @@ std::shared_ptr<const GbnfProgram> cache_find(VocabGbnf& C, const ProgramKey& ke
         return nullptr;
     }
     if (C.max_entries > 0 && C.max_bytes > 0) {
+        const bool was_pinned = e.in_lru;
         cache_pin(C, it, p);
-        cache_trim(C);
+        if (!was_pinned || C.pinned_bytes > C.max_bytes) cache_trim(C);
     }
     return p;
 }

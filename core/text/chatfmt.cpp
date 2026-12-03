@@ -888,6 +888,11 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
     const ojson& tools = req.tools ? *req.tools : none;
     const bool has_tools = f.has_tools() && tools.is_array() && !tools.empty();
     const bool has_rf = req.json_schema && req.json_schema->is_object() && !req.json_schema->empty();
+    const bool has_raw = req.raw_grammar && !req.raw_grammar->empty();
+    if (has_raw && (has_rf || has_tools)) {
+        if (why) *why = "a custom grammar cannot be combined with tools or a JSON schema";
+        return RAD_E_INVAL;
+    }
     if (req.require_call && (has_rf || !has_tools)) {
         if (why)
             *why = has_rf ? "a required tool call and a response format cannot both be the "
@@ -895,7 +900,63 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                           : "a tool call is required, but there are no tools this format can call";
         return RAD_E_INVAL;
     }
-    if (!has_rf && !(has_tools && !f.triggers.empty())) return RAD_OK;
+    if (!has_rf && !has_raw && !(has_tools && !f.triggers.empty())) return RAD_OK;
+
+    /* Prefix every GBNF rule identifier in a caller-supplied grammar so it can be embedded under
+     * this format's `whole_reply()` root (generation prompt + reasoning block + message envelope)
+     * without colliding with any generated rule name (`root`, `space`, `reasoning`, etc.). */
+    auto prefix_gbnf_rules = [](const std::string& src, const char* prefix) -> std::string {
+        auto is_word = [](char c) {
+            return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+                   ('0' <= c && c <= '9') || c == '-';
+        };
+        std::string dst;
+        dst.reserve(src.size() + 64);
+        const size_t n = src.size();
+        size_t i = 0;
+        while (i < n) {
+            const char c = src[i];
+            if (c == '#') {
+                while (i < n && src[i] != '\n') dst.push_back(src[i++]);
+            } else if (c == '"') {
+                dst.push_back(src[i++]);
+                while (i < n) {
+                    const char sc = src[i++];
+                    dst.push_back(sc);
+                    if (sc == '\\' && i < n) dst.push_back(src[i++]);
+                    else if (sc == '"') break;
+                }
+            } else if (c == '[') {
+                dst.push_back(src[i++]);
+                while (i < n) {
+                    const char cc = src[i++];
+                    dst.push_back(cc);
+                    if (cc == '\\' && i < n) dst.push_back(src[i++]);
+                    else if (cc == ']') break;
+                }
+            } else if (c == '<') {
+                dst.push_back(src[i++]);
+                while (i < n) {
+                    const char tc = src[i++];
+                    dst.push_back(tc);
+                    if (tc == '>') break;
+                }
+            } else if (c == '{') {
+                dst.push_back(src[i++]);
+                while (i < n) {
+                    const char qc = src[i++];
+                    dst.push_back(qc);
+                    if (qc == '}') break;
+                }
+            } else if (is_word(c)) {
+                dst += prefix;
+                while (i < n && is_word(src[i])) dst.push_back(src[i++]);
+            } else {
+                dst.push_back(src[i++]);
+            }
+        }
+        return dst;
+    };
 
     const std::string opener = f.call_open.empty() ? f.name_prefix : f.call_open;
     std::vector<std::string> breaks;
@@ -941,6 +1002,19 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 root.push_back(alt({ seq({ lit("```json"), space(), rule_ref("response-format"), space(),
                                            lit("```") }),
                                      rule_ref("response-format") }));
+                b.add_rule("root", render(seq(std::move(root))));
+                return;
+            }
+            if (has_raw) {
+                /* Wrap a caller-supplied GBNF (guided_choice / guided_regex / guided_grammar /
+                 * structured_outputs) behind the format's generation prompt, optional reasoning
+                 * block, and message/content frame so reasoning models think normally and emit
+                 * the constrained answer in `content`. */
+                std::vector<G> root = whole_reply();
+                const std::string ans_open = f.message_open + f.content_open;
+                if (!ans_open.empty()) root.push_back(opt(seq({ lit(ans_open), space() })));
+                root.push_back(rule_ref("user-grammar-root"));
+                if (!f.content_close.empty()) root.push_back(opt(seq({ space(), lit(f.content_close) })));
                 b.add_rule("root", render(seq(std::move(root))));
                 return;
             }
@@ -1093,7 +1167,12 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
         if (why) *why = e.what();
         return RAD_E_INVAL;
     }
-    out->lazy = !has_rf && !req.require_call;
+    if (has_raw) {
+        if (!out->text.empty() && out->text.back() != '\n') out->text.push_back('\n');
+        out->text += prefix_gbnf_rules(*req.raw_grammar, "user-grammar-");
+        if (!out->text.empty() && out->text.back() != '\n') out->text.push_back('\n');
+    }
+    out->lazy = !has_rf && !has_raw && !req.require_call;
     if (out->lazy) out->trigger_words = f.triggers;
     return RAD_OK;
 }

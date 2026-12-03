@@ -307,7 +307,7 @@ const char* kAcceptedCommon[] = {
     "repeat_last_n", "xtc_probability", "xtc_threshold",
     "dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n",
     "dry_sequence_breakers", "samplers",
-    "grammar", "json_schema", "structured_outputs",
+    "grammar", "json_schema", "response_format", "structured_outputs",
     "guided_json", "guided_regex", "guided_choice", "guided_grammar",
     "priority", "logprobs", "ignore_eos",
     "timings_per_token", "return_progress", "session_id", "n_probs",
@@ -317,7 +317,7 @@ const char* kAcceptedCommon[] = {
 };
 
 const char* kAcceptedChat[] = {
-    "messages", "tools", "tool_choice", "response_format", "top_logprobs",
+    "messages", "tools", "tool_choice", "top_logprobs",
     "parallel_tool_calls", "add_generation_prompt", "max_completion_tokens",
     "chat_template_kwargs", "reasoning_effort", "reasoning", "thinking",
     "enable_thinking", "preserve_thinking",
@@ -1002,9 +1002,9 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
             *err = err_bad("stop_token_ids", "expected an array of non-negative integer token ids");
             return RAD_E_INVAL;
         }
-        const size_t max_stop_ids = std::max<size_t>((size_t)lim.max_stops, 256);
-        if (sit->size() > max_stop_ids) {
-            *err = err_bad("stop_token_ids", "at most " + std::to_string(max_stop_ids) +
+        constexpr size_t kMaxStopTokenIds = 256;
+        if (sit->size() > kMaxStopTokenIds) {
+            *err = err_bad("stop_token_ids", "at most " + std::to_string(kMaxStopTokenIds) +
                                                  " stop token ids are accepted");
             return RAD_E_INVAL;
         }
@@ -2882,9 +2882,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     out->sp.grammar          = render.grammar;
     out->sp.grammar_lazy     = render.grammar_lazy;
     out->sp.grammar_triggers = render.grammar_triggers;
-    const bool raw_caller_grammar =
-        render.grammar_raw || (!opt.grammar.empty() && opt.json_schema.empty());
-    out->sp.grammar_prefix   = raw_caller_grammar ? std::string() : render.generation_prompt;
+    out->sp.grammar_prefix   = render.grammar_raw ? std::string() : render.generation_prompt;
     out->reply_parser        = render.parser;
     out->preserved_tokens    = render.preserved_tokens;
     out->parse_tools         = out->tools_present && render.parser != nullptr;

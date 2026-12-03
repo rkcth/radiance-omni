@@ -166,6 +166,9 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
     couple_ = cfg.draft_coupling;
     trav_ = cfg.draft_coupling && cfg.draft_verify_traversal;
     if (cfg_.n_vocab_local <= 0) cfg_.n_vocab_local = cfg_.n_vocab / cfg_.world_size;
+    min_tok_scratch_.reserve(256);
+    cleared_local_.reserve(256);
+    cleared_full_.reserve(256);
 
     /* The staged mask covers this rank's shard; the grammar's covers the whole vocabulary.
      * `sample_mask` indexes its bitmask from bit zero over `n_vocab_local`, so handing rank 1 the
