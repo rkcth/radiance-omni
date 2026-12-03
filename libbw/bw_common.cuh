@@ -156,7 +156,17 @@ __device__ __forceinline__ void st_dt(uint32_t dt, void* p, int64_t idx, float v
         case RAD_F16:    static_cast<uint16_t*>(p)[idx] = f32_to_f16(v);  break;
         case RAD_F32:    static_cast<float*>(p)[idx]    = v;              break;
         case RAD_F8E4M3: static_cast<uint8_t*>(p)[idx]  = f32_to_fp8e4m3(v); break;
-        case RAD_I32:    static_cast<int32_t*>(p)[idx]  = static_cast<int32_t>(v); break;
+        case RAD_I32: {
+            int32_t iv = 0;
+            if (!isnan(v)) {
+                const float r = rintf(v);
+                if (r >= 2147483648.0f)       iv = 2147483647;
+                else if (r <= -2147483648.0f) iv = -2147483647 - 1;
+                else                          iv = static_cast<int32_t>(r);
+            }
+            static_cast<int32_t*>(p)[idx] = iv;
+            break;
+        }
         default:         break;
     }
 }
@@ -320,7 +330,22 @@ __host__ __device__ __forceinline__ int64_t rowoff(const TensorView& t, int64_t 
             if (span > cols) break;
         }
     }
+    if (t.rank == 1) return r * cols * t.stride[0];
     return r * cols;
+}
+
+static inline bool is_aligned16(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
+
+static inline bool is_contig_tensor(const RadTensor* t) {
+    if (!t) return false;
+    int64_t expected = 1;
+    for (int i = static_cast<int>(t->rank) - 1; i >= 0; --i) {
+        if (t->shape[i] > 1 && t->stride[i] != expected) return false;
+        expected *= (t->shape[i] > 0 ? t->shape[i] : 1);
+    }
+    return true;
 }
 
 __host__ __device__ __forceinline__ int64_t offlin(const TensorView& t, int64_t lin) {

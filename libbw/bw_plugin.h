@@ -55,8 +55,9 @@ int bw_rad_cast           (const RadArgs*, RadStream);
 int bw_rad_fill           (const RadArgs*, RadStream);
 
 /* RoPE & KV store (bw_rope_kv.cu) */
-int bw_rad_rope     (const RadArgs*, RadStream);
-int bw_rad_kv_store (const RadArgs*, RadStream);
+int bw_rad_rope                   (const RadArgs*, RadStream);
+int bw_rad_kv_store               (const RadArgs*, RadStream);
+int bw_rad_qkv_norm_rope_kv_store (const RadArgs*, RadStream);
 
 /* Paged attention (bw_attn.cu) */
 int bw_rad_attn_paged (const RadArgs*, RadStream);
@@ -96,12 +97,13 @@ int bw_rad_relayout_i8_logits   (const RadParam*, int, int, const RadEncoding*, 
 int bw_rad_unrelayout_i8_logits (const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
 
 /* Activation quantizers & FWHT-128 fusions (bw_quant_act.cu) */
-int bw_rad_had_quant_act_i8g     (const RadArgs*, RadStream);
-int bw_rad_rmsnorm_had_quant_i8g (const RadArgs*, RadStream);
-int bw_rad_gated_had_quant_i8g   (const RadArgs*, RadStream);
-int bw_rad_gate_had_quant_i8g    (const RadArgs*, RadStream);
-int bw_rad_quant_act_i8g         (const RadArgs*, RadStream);
-int bw_rad_quant_act_i8          (const RadArgs*, RadStream);
+int bw_rad_had_quant_act_i8g            (const RadArgs*, RadStream);
+int bw_rad_rmsnorm_had_quant_i8g        (const RadArgs*, RadStream);
+int bw_rad_gated_had_quant_i8g          (const RadArgs*, RadStream);
+int bw_rad_swiglu_clamped_had_quant_i8g (const RadArgs*, RadStream);
+int bw_rad_gate_had_quant_i8g           (const RadArgs*, RadStream);
+int bw_rad_quant_act_i8g                (const RadArgs*, RadStream);
+int bw_rad_quant_act_i8                 (const RadArgs*, RadStream);
 
 /* DFlash2 speculative decoding & selection (bw_dflash.cu) */
 int bw_rad_dflash_conv        (const RadArgs*, RadStream);
@@ -149,16 +151,18 @@ int bw_shape_embed_lookup          (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_gather_rows           (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_cast                  (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_fill                  (const RadParam*, int, int, RadOpdDesc*);
-int bw_shape_rope                  (const RadParam*, int, int, RadOpdDesc*);
-int bw_shape_kv_store              (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_rope                   (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_kv_store               (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_qkv_norm_rope_kv_store (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_attn_paged            (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_gemm_nt               (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_logits_gemm           (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_dequant_w4            (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_had_quant_act_i8g     (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_rmsnorm_had_quant_i8g (const RadParam*, int, int, RadOpdDesc*);
-int bw_shape_gated_had_quant_i8g   (const RadParam*, int, int, RadOpdDesc*);
-int bw_shape_gate_had_quant_i8g    (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gated_had_quant_i8g          (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_swiglu_clamped_had_quant_i8g (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gate_had_quant_i8g           (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_quant_act_i8g         (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_quant_act_i8          (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_dflash_conv           (const RadParam*, int, int, RadOpdDesc*);

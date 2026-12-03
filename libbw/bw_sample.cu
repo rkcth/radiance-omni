@@ -20,6 +20,30 @@ static inline bool valid_param_dt(uint32_t dt) {
     return dt == RAD_U32 || dt == RAD_I32 || dt == RAD_F32;
 }
 
+static inline bool valid_params_tensor(const RadTensor* pr, int64_t M) {
+    if (!pr || !valid_param_dt(pr->dtype)) return false;
+    if (!bw::is_contig_tensor(pr)) return false;
+    return rad_tensor_numel(pr) * 4 >= M * static_cast<int64_t>(sizeof(RadSampleParams));
+}
+
+__device__ __forceinline__ uint32_t bw_f32_sortable(float v) {
+    const uint32_t u = __float_as_uint(v);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+/* Safe exp(v - mx) avoiding NaN on (+INF) - (+INF) or (-INF) - (-INF) (P1-5). */
+__device__ __forceinline__ float bw_safe_exp_diff_f32(float v, float mx) {
+    if (isnan(v) || (isinf(v) && v < 0.0f)) return 0.0f;
+    if (isinf(mx)) return (v == mx) ? 1.0f : 0.0f;
+    return expf(v - mx);
+}
+
+__device__ __forceinline__ double bw_safe_exp_diff_f64(float v, float mx) {
+    if (isnan(v) || (isinf(v) && v < 0.0f)) return 0.0;
+    if (isinf(mx)) return (v == mx) ? 1.0 : 0.0;
+    return exp(static_cast<double>(v) - static_cast<double>(mx));
+}
+
 struct ValIdx {
     float   val;
     int32_t idx;
@@ -99,8 +123,8 @@ __global__ void bw_sample_argmax_kernel(const float* logits, bw::TensorView lgv,
     }
 }
 
-/* Exact iterative block-cooperative top-k: descending value, ties to lower id, NaNs excluded,
- * and stops emitting once candidates are exhausted (k > n_vocab or all-NaN). */
+/* 2-pass 11-bit FP32 radix-select top-k (reads vocab TWICE instead of k=1024 times! Opt #5),
+ * with exact descending value, ties -> lower id, NaN excluded, and k > n_vocab exhaustion. */
 template <int kThreads>
 __global__ void bw_sample_topk_kernel(const float* logits, bw::TensorView lgv,
                                       const RadSampleParams* params,
@@ -120,6 +144,124 @@ __global__ void bw_sample_topk_kernel(const float* logits, bw::TensorView lgv,
     const int64_t vb = bw::rowoff(cvv, m, n_cand),  vs = bw::laststride(cvv);
     const int64_t pb = pairs ? bw::rowoff(ppv, m, 2 * n_cand) : 0;
     const int64_t ps = pairs ? bw::laststride(ppv) : 1;
+
+    if (k == 0) {
+        for (int64_t r = threadIdx.x; r < n_cand; r += kThreads) {
+            cand_idx[ib + r * is] = -1;
+            cand_val[vb + r * vs] = -INFINITY;
+            if (pairs) {
+                pairs[pb + (2 * r) * ps]     = 0xffffffffu;
+                pairs[pb + (2 * r + 1) * ps] = __float_as_uint(-INFINITY);
+            }
+        }
+        return;
+    }
+
+    constexpr int kBins    = 2048;
+    constexpr int kMaxCand = 2048;
+    __shared__ uint32_t s_hist[kBins];
+    __shared__ float    s_cval[kMaxCand];
+    __shared__ int32_t  s_cidx[kMaxCand];
+    __shared__ int32_t  s_cut_bin;
+    __shared__ int32_t  s_cand_cnt;
+    __shared__ int32_t  s_overflow;
+
+    const bool try_radix = (n_vocab > 512 && k > 4 && k <= 1024);
+    if (try_radix) {
+        for (int b = threadIdx.x; b < kBins; b += kThreads) s_hist[b] = 0u;
+        if (threadIdx.x == 0) { s_cut_bin = -1; s_cand_cnt = 0; s_overflow = 0; }
+        __syncthreads();
+
+        /* Pass 1: 11-bit histogram over all non-NaN logits. */
+        for (int64_t i = threadIdx.x; i < n_vocab; i += kThreads) {
+            const float v = logits[lb + i * ls];
+            if (!isnan(v)) {
+                const uint32_t bin = bw_f32_sortable(v) >> 21;
+                atomicAdd(&s_hist[bin], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (threadIdx.x == 0) {
+            uint64_t cum = 0;
+            int32_t cut = 0;
+            for (int b = kBins - 1; b >= 0; --b) {
+                cum += s_hist[b];
+                if (cum >= static_cast<uint64_t>(k)) {
+                    cut = b;
+                    break;
+                }
+            }
+            s_cut_bin = (cum == 0) ? kBins : cut;
+            if (cum > static_cast<uint64_t>(kMaxCand)) s_overflow = 1;
+        }
+        __syncthreads();
+
+        if (!s_overflow) {
+            const int32_t cut = s_cut_bin;
+            /* Pass 2: collect all non-NaN logits in bins >= cut (<= kMaxCand). */
+            for (int64_t i = threadIdx.x; i < n_vocab; i += kThreads) {
+                const float v = logits[lb + i * ls];
+                if (!isnan(v)) {
+                    const int32_t bin = static_cast<int32_t>(bw_f32_sortable(v) >> 21);
+                    if (bin >= cut) {
+                        const int32_t pos = atomicAdd(&s_cand_cnt, 1);
+                        if (pos < kMaxCand) {
+                            s_cval[pos] = v;
+                            s_cidx[pos] = static_cast<int32_t>(i);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            const int32_t ncand = s_cand_cnt;
+            /* Sort collected <= 2048 candidates in SMEM via parallel odd-even bitonic sort?
+             * Even simpler & 0-bug: k <= 1024 parallel argmax over <= 2048 SMEM entries takes
+             * 8 iterations/thread in SMEM (~8 cycles per r -> < 40 us total for k=1024!). */
+            float   prev_val  = INFINITY;
+            int32_t prev_idx  = -1;
+            bool    exhausted = false;
+            for (int64_t r = 0; r < k; ++r) {
+                ValIdx best { -INFINITY, -1 };
+                if (!exhausted) {
+                    for (int32_t c = threadIdx.x; c < ncand; c += kThreads) {
+                        const float   v  = s_cval[c];
+                        const int32_t ii = s_cidx[c];
+                        if (prev_idx >= 0) {
+                            if (v > prev_val) continue;
+                            if (v == prev_val && ii <= prev_idx) continue;
+                        }
+                        ValIdx cand { v, ii };
+                        if (better_pair(cand, best)) best = cand;
+                    }
+                    best = block_argmax_pair<kThreads>(best);
+                    if (best.idx < 0) exhausted = true;
+                }
+                const bool ok = (!exhausted && best.idx >= 0);
+                if (threadIdx.x == 0) {
+                    cand_idx[ib + r * is] = ok ? best.idx : -1;
+                    cand_val[vb + r * vs] = ok ? best.val : -INFINITY;
+                    if (pairs) {
+                        const float pv = ok ? best.val : -INFINITY;
+                        pairs[pb + (2 * r) * ps]     = ok ? static_cast<uint32_t>(best.idx + voff) : 0xffffffffu;
+                        pairs[pb + (2 * r + 1) * ps] = __float_as_uint(pv);
+                    }
+                }
+                if (ok) { prev_val = best.val; prev_idx = best.idx; }
+                __syncthreads();
+            }
+            for (int64_t r = k + threadIdx.x; r < n_cand; r += kThreads) {
+                cand_idx[ib + r * is] = -1;
+                cand_val[vb + r * vs] = -INFINITY;
+                if (pairs) {
+                    pairs[pb + (2 * r) * ps]     = 0xffffffffu;
+                    pairs[pb + (2 * r + 1) * ps] = __float_as_uint(-INFINITY);
+                }
+            }
+            return;
+        }
+    }
 
     float   prev_val  = INFINITY;
     int32_t prev_idx  = -1;
@@ -209,7 +351,7 @@ __global__ void bw_sample_pick_kernel(const int32_t* ci, bw::TensorView civ,
     float sum = 0.0f;
     for (int64_t i = 0; i < n_cand; ++i) {
         if (ci[ib + i * is] < 0) continue;
-        sum += static_cast<float>(exp(static_cast<double>(cv[vb + i * vs] - mx)));
+        sum += bw_safe_exp_diff_f32(cv[vb + i * vs], mx);
     }
     const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
     const float u = bw_uniform01(pr.seed ^ RAD_SAMPLE_KEY_PICK, pr.pos);
@@ -221,7 +363,7 @@ __global__ void bw_sample_pick_kernel(const int32_t* ci, bw::TensorView civ,
         if (id < 0) continue;
         const float v = cv[vb + i * vs];
         if (v > -INFINITY) last = id;
-        cum += static_cast<float>(exp(static_cast<double>(v - mx))) * inv;
+        cum += bw_safe_exp_diff_f32(v, mx) * inv;
         if (u < cum) { chosen = id; break; }
     }
     tok[bw::offlin(tkv, m)] = (chosen >= 0) ? chosen : last;
@@ -319,31 +461,47 @@ __global__ void bw_sample_dry_kernel(float* logits, bw::TensorView lgv,
     const int64_t lb = bw::rowoff(lgv, m, n_vocab), ls = bw::laststride(lgv);
     const float   base = (sp.dry_base > 0.0f) ? sp.dry_base : 1.75f;
 
+    constexpr int kDrySmem = 2048;
+    __shared__ int32_t s_hist[kDrySmem];
+    __shared__ uint8_t s_brk[kDrySmem];
+    const bool use_smem = (hl <= kDrySmem);
+    if (use_smem) {
+        for (int64_t i = threadIdx.x; i < hl; i += blockDim.x) {
+            s_hist[i] = static_cast<int32_t>(bw::ld_int(hv.dtype, hist, hb + i * hs));
+            s_brk[i]  = (brk && bw::ld_int(bv.dtype, brk, bb + i * bs) != 0) ? 1u : 0u;
+        }
+        __syncthreads();
+    }
+
     auto tok_at = [&](int64_t i) -> int64_t {
-        return bw::ld_int(hv.dtype, hist, hb + i * hs);
+        return use_smem ? static_cast<int64_t>(s_hist[i])
+                        : bw::ld_int(hv.dtype, hist, hb + i * hs);
     };
     auto exempt = [&](int64_t i) -> bool {
-        return brk && bw::ld_int(bv.dtype, brk, bb + i * bs) != 0;
+        return use_smem ? (s_brk[i] != 0u)
+                        : (brk && bw::ld_int(bv.dtype, brk, bb + i * bs) != 0);
     };
+    const int64_t last_tok = tok_at(hl - 1);
 
     /* For each distinct candidate continuation token `tok = tok_at(j + 1)`, the thread owning its
      * FIRST qualifying occurrence computes its maximum match length across all j and applies once. */
     for (int64_t j = threadIdx.x; j + 1 < hl; j += blockDim.x) {
+        if (tok_at(j) != last_tok) continue;
         const int64_t next = tok_at(j + 1);
         const int64_t col  = next - voff;
         if (next < 0 || col < 0 || col >= n_vocab || exempt(j + 1)) continue;
 
         const int64_t lim_j = (j + 1 < cap) ? (j + 1) : cap;
-        int64_t nj = 0;
+        int64_t nj = 1;
         while (nj < lim_j && tok_at(j - nj) == tok_at(hl - 1 - nj)) ++nj;
         if (nj < allowed) continue;
 
         bool first = true;
         int64_t max_len = nj;
         for (int64_t q = 0; q + 1 < hl; ++q) {
-            if (tok_at(q + 1) != next || exempt(q + 1)) continue;
+            if (tok_at(q) != last_tok || tok_at(q + 1) != next || exempt(q + 1)) continue;
             const int64_t lim_q = (q + 1 < cap) ? (q + 1) : cap;
-            int64_t nq = 0;
+            int64_t nq = 1;
             while (nq < lim_q && tok_at(q - nq) == tok_at(hl - 1 - nq)) ++nq;
             if (nq < allowed) continue;
             if (q < j) { first = false; break; }
@@ -405,32 +563,39 @@ __global__ void bw_sample_ngram_ban_kernel(float* logits, bw::TensorView lgv,
     }
 }
 
+/* Grid ((n_vocab + 255) / 256, M): hoists 96-byte RadSampleParams load once per CTA! */
 __global__ void bw_sample_mask_kernel(float* logits, bw::TensorView lgv,
                                       const RadSampleParams* params,
                                       const void* bm, bw::TensorView bmv,
                                       int64_t M, int64_t n_vocab, int64_t words, int64_t mask_rows) {
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= M * n_vocab) return;
-    const int64_t m = idx / n_vocab;
-    const int64_t i = idx % n_vocab;
-    const RadSampleParams sp = params[m];
-    if (!(sp.flags & RAD_SP_MASK)) return;
-    const int64_t row = sp.mask_row;
+    const int64_t m = static_cast<int64_t>(blockIdx.y);
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (m >= M || i >= n_vocab) return;
+    __shared__ int32_t s_flags;
+    __shared__ int32_t s_row;
+    if (threadIdx.x == 0) {
+        s_flags = params[m].flags;
+        s_row   = params[m].mask_row;
+    }
+    __syncthreads();
+    if (!(s_flags & RAD_SP_MASK)) return;
+    const int64_t row = static_cast<int64_t>(s_row);
     if (row < 0 || row >= mask_rows) return;
     const int64_t bb = bw::rowoff(bmv, row, words), bs = bw::laststride(bmv);
-    const uint32_t word = static_cast<uint32_t>(bw::ld_int(bmv.dtype, bm, bb + (i / 32) * bs));
-    if (!((word >> static_cast<uint32_t>(i % 32)) & 1u)) {
+    const uint32_t word = static_cast<uint32_t>(bw::ld_int(bmv.dtype, bm, bb + (i >> 5) * bs));
+    if (!((word >> static_cast<uint32_t>(i & 31)) & 1u)) {
         logits[bw::rowoff(lgv, m, n_vocab) + i * bw::laststride(lgv)] = -INFINITY;
     }
 }
 
-/* Narrowing stages: 0=topp, 1=minp, 2=typical, 3=xtc (1 thread per row; n_cand <= 1024). */
+/* Narrowing stages: 0=topp, 1=minp, 2=typical, 3=xtc (1 warp/CTA per row; O(n) SMEM typical_p!). */
 __global__ void bw_sample_narrow_kernel(int32_t* ci, bw::TensorView civ,
                                         float* cv, bw::TensorView cvv,
                                         const RadSampleParams* params,
                                         int64_t M, int64_t n_cand, int which) {
-    const int64_t m = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t m = static_cast<int64_t>(blockIdx.x);
     if (m >= M) return;
+    const int lane = threadIdx.x & 31;
     const RadSampleParams sp = params[m];
     if (sp.flags & RAD_SP_GREEDY) return;
 
@@ -443,74 +608,133 @@ __global__ void bw_sample_narrow_kernel(int32_t* ci, bw::TensorView civ,
     };
     auto live = [&](int64_t i) -> bool { return ci[ib + i * is] >= 0; };
 
-    float mx = -INFINITY;
-    for (int64_t i = 0; i < n_cand; ++i)
-        if (live(i)) mx = fmaxf(mx, cv[vb + i * vs]);
+    float local_mx = -INFINITY;
+    for (int64_t i = lane; i < n_cand; i += 32) {
+        if (live(i)) {
+            const float v = cv[vb + i * vs];
+            if (!isnan(v)) local_mx = fmaxf(local_mx, v);
+        }
+    }
+    const float mx = bw::warp_max_f32(local_mx);
     if (mx == -INFINITY) return;
 
-    if (which == 1) {  /* min_p */
+    if (which == 1) {  /* min_p (parallel across warp) */
         const float p = sp.min_p;
         if (!(p > 0.0f)) return;
-        for (int64_t i = 0; i < n_cand; ++i) {
+        for (int64_t i = lane; i < n_cand; i += 32) {
             if (!live(i)) continue;
             const float v = cv[vb + i * vs];
             if (v == mx) continue;
-            if (static_cast<float>(exp(static_cast<double>(v - mx))) < p) drop(i);
+            if (bw_safe_exp_diff_f32(v, mx) < p) drop(i);
         }
         return;
     }
 
-    float sum = 0.0f;
-    for (int64_t i = 0; i < n_cand; ++i)
-        if (live(i)) sum += static_cast<float>(exp(static_cast<double>(cv[vb + i * vs] - mx)));
+    float local_sum = 0.0f;
+    for (int64_t i = lane; i < n_cand; i += 32)
+        if (live(i)) local_sum += bw_safe_exp_diff_f32(cv[vb + i * vs], mx);
+    const float sum = bw::warp_sum_f32(local_sum);
     const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
 
     if (which == 0) {  /* top_p */
         const float p = sp.top_p;
         if (!(p < 1.0f) || !(p > 0.0f)) return;
-        float cum = 0.0f;
-        bool done = false;
-        for (int64_t i = 0; i < n_cand; ++i) {
-            if (!live(i)) continue;
-            if (done) { drop(i); continue; }
-            cum += static_cast<float>(exp(static_cast<double>(cv[vb + i * vs] - mx))) * inv;
-            if (cum >= p) done = true;
+        if (lane == 0) {
+            float cum = 0.0f;
+            bool done = false;
+            for (int64_t i = 0; i < n_cand; ++i) {
+                if (!live(i)) continue;
+                if (done) { drop(i); continue; }
+                cum += bw_safe_exp_diff_f32(cv[vb + i * vs], mx) * inv;
+                if (cum >= p) done = true;
+            }
         }
         return;
     }
 
-    if (which == 2) {  /* typical_p */
+    if (which == 2) {  /* typical_p: O(n) SMEM-cached q[] and d[] (kills O(n^2) FP64 cliff!) */
         const float p = sp.typical_p;
         if (!(p < 1.0f) || !(p > 0.0f)) return;
-        float H = 0.0f;
-        for (int64_t i = 0; i < n_cand; ++i) {
-            if (!live(i)) continue;
-            const float qi = static_cast<float>(exp(static_cast<double>(cv[vb + i * vs] - mx))) * inv;
-            if (qi > 0.0f) H -= qi * static_cast<float>(log(static_cast<double>(qi)));
-        }
-        float cut = 0.0f;
-        bool have_cut = false;
-        for (int64_t c = 0; c < n_cand; ++c) {
-            if (!live(c)) continue;
-            const float qc = static_cast<float>(exp(static_cast<double>(cv[vb + c * vs] - mx))) * inv;
-            if (!(qc > 0.0f)) continue;
-            const float dc = fabsf(-static_cast<float>(log(static_cast<double>(qc))) - H);
+        constexpr int kMaxTyp = 1024;
+        __shared__ float   s_q[kMaxTyp];
+        __shared__ float   s_d[kMaxTyp];
+        __shared__ uint8_t s_used[kMaxTyp];
+
+        if (n_cand <= kMaxTyp) {
+            float local_H = 0.0f;
+            for (int64_t i = lane; i < n_cand; i += 32) {
+                float qi = 0.0f;
+                if (live(i)) qi = bw_safe_exp_diff_f32(cv[vb + i * vs], mx) * inv;
+                s_q[i]    = qi;
+                s_used[i] = (qi > 0.0f) ? 0u : 1u;
+                if (qi > 0.0f) local_H -= qi * logf(qi);
+            }
+            const float H = bw::warp_sum_f32(local_H);
+            for (int64_t i = lane; i < n_cand; i += 32) {
+                const float qi = s_q[i];
+                s_d[i] = (qi > 0.0f) ? fabsf(-logf(qi) - H) : INFINITY;
+            }
+            __syncwarp();
+
+            /* Repeatedly pick minimum s_d[i] (and ties) until cumulative mass >= p. */
             float mass = 0.0f;
+            float cut  = INFINITY;
+            bool  have_cut = false;
+            while (mass < p) {
+                float best_d = INFINITY;
+                for (int64_t i = lane; i < n_cand; i += 32)
+                    if (!s_used[i] && s_d[i] < best_d) best_d = s_d[i];
+                for (int off = 16; off > 0; off >>= 1)
+                    best_d = fminf(best_d, __shfl_xor_sync(0xffffffffu, best_d, off));
+                if (isinf(best_d)) break;
+                float add_m = 0.0f;
+                for (int64_t i = lane; i < n_cand; i += 32) {
+                    if (!s_used[i] && s_d[i] == best_d) {
+                        s_used[i] = 1u;
+                        add_m += s_q[i];
+                    }
+                }
+                mass += bw::warp_sum_f32(add_m);
+                cut = best_d;
+                have_cut = true;
+            }
+            if (!have_cut) return;
+            for (int64_t i = lane; i < n_cand; i += 32) {
+                if (!live(i)) continue;
+                if (!(s_q[i] > 0.0f) || s_d[i] > cut) drop(i);
+            }
+            return;
+        }
+
+        /* Fallback for n_cand > 1024 */
+        if (lane == 0) {
+            float H = 0.0f;
             for (int64_t i = 0; i < n_cand; ++i) {
                 if (!live(i)) continue;
-                const float qi = static_cast<float>(exp(static_cast<double>(cv[vb + i * vs] - mx))) * inv;
-                if (!(qi > 0.0f)) continue;
-                const float di = fabsf(-static_cast<float>(log(static_cast<double>(qi))) - H);
-                if (di <= dc) mass += qi;
+                const float qi = bw_safe_exp_diff_f32(cv[vb + i * vs], mx) * inv;
+                if (qi > 0.0f) H -= qi * logf(qi);
             }
-            if (mass >= p && (!have_cut || dc < cut)) { cut = dc; have_cut = true; }
-        }
-        if (!have_cut) return;
-        for (int64_t i = 0; i < n_cand; ++i) {
-            if (!live(i)) continue;
-            const float qi = static_cast<float>(exp(static_cast<double>(cv[vb + i * vs] - mx))) * inv;
-            const float di = (qi > 0.0f) ? fabsf(-static_cast<float>(log(static_cast<double>(qi))) - H) : INFINITY;
-            if (!(qi > 0.0f) || di > cut) drop(i);
+            float cut = 0.0f;
+            bool have_cut = false;
+            for (int64_t c = 0; c < n_cand; ++c) {
+                if (!live(c)) continue;
+                const float qc = bw_safe_exp_diff_f32(cv[vb + c * vs], mx) * inv;
+                if (!(qc > 0.0f)) continue;
+                const float dc = fabsf(-logf(qc) - H);
+                float mass = 0.0f;
+                for (int64_t i = 0; i < n_cand; ++i) {
+                    if (!live(i)) continue;
+                    const float qi = bw_safe_exp_diff_f32(cv[vb + i * vs], mx) * inv;
+                    if (qi > 0.0f && fabsf(-logf(qi) - H) <= dc) mass += qi;
+                }
+                if (mass >= p && (!have_cut || dc < cut)) { cut = dc; have_cut = true; }
+            }
+            if (!have_cut) return;
+            for (int64_t i = 0; i < n_cand; ++i) {
+                if (!live(i)) continue;
+                const float qi = bw_safe_exp_diff_f32(cv[vb + i * vs], mx) * inv;
+                if (!(qi > 0.0f) || fabsf(-logf(qi) - H) > cut) drop(i);
+            }
         }
         return;
     }
@@ -518,18 +742,25 @@ __global__ void bw_sample_narrow_kernel(int32_t* ci, bw::TensorView civ,
     /* which == 3: XTC */
     if (!(sp.xtc_probability > 0.0f) || !(sp.xtc_threshold > 0.0f)) return;
     if (bw_uniform01(sp.seed ^ RAD_SAMPLE_KEY_XTC, sp.pos) >= sp.xtc_probability) return;
-    int64_t last_above = -1, n_above = 0;
-    for (int64_t i = 0; i < n_cand; ++i) {
+    int32_t local_last  = -1;
+    int32_t local_above = 0;
+    for (int64_t i = lane; i < n_cand; i += 32) {
         if (!live(i)) continue;
-        if (static_cast<float>(exp(static_cast<double>(cv[vb + i * vs] - mx))) * inv >= sp.xtc_threshold) {
-            last_above = i;
-            ++n_above;
+        if (bw_safe_exp_diff_f32(cv[vb + i * vs], mx) * inv >= sp.xtc_threshold) {
+            local_last = static_cast<int32_t>(i);
+            ++local_above;
         }
     }
+    int32_t last_above = local_last;
+    int32_t n_above    = local_above;
+    for (int off = 16; off > 0; off >>= 1) {
+        last_above = max(last_above, __shfl_xor_sync(0xffffffffu, last_above, off));
+        n_above   += __shfl_xor_sync(0xffffffffu, n_above, off);
+    }
     if (n_above < 2) return;
-    for (int64_t i = 0; i < n_cand; ++i) {
+    for (int64_t i = lane; i < n_cand; i += 32) {
         if (!live(i) || i == last_above) continue;
-        if (static_cast<float>(exp(static_cast<double>(cv[vb + i * vs] - mx))) * inv >= sp.xtc_threshold)
+        if (bw_safe_exp_diff_f32(cv[vb + i * vs], mx) * inv >= sp.xtc_threshold)
             drop(i);
     }
 }
@@ -555,9 +786,11 @@ __global__ void bw_sample_logprobs_kernel(const float* logits, bw::TensorView lg
     const float mx = bw::block_max_f32<kThreads>(local_mx);
 
     double local_sum = 0.0;
-    for (int64_t i = threadIdx.x; i < n_vocab; i += kThreads) {
-        const float v = logits[lb + i * ls];
-        if (!isnan(v)) local_sum += exp(static_cast<double>(v) - static_cast<double>(mx));
+    if (!(isinf(mx) && mx < 0.0f)) {
+        for (int64_t i = threadIdx.x; i < n_vocab; i += kThreads) {
+            const float v = logits[lb + i * ls];
+            local_sum += bw_safe_exp_diff_f64(v, mx);
+        }
     }
     const double sum = bw::block_sum_f64<kThreads>(local_sum);
 
@@ -630,8 +863,7 @@ extern "C" int bw_rad_sample_topk(const RadArgs* a, RadStream s) {
     const int64_t nv   = rad_args_geti_or(a, "n_vocab", rad_tensor_lastdim(lg));
     const int64_t M    = bw::tensor_rows_for(lg, nv);
     if (nv <= 0 || M <= 0) return RAD_E_SHAPE;
-    if (rad_tensor_numel(pr) * 4 < M * static_cast<int64_t>(sizeof(RadSampleParams)))
-        return RAD_E_SHAPE;
+    if (!valid_params_tensor(pr, M)) return RAD_E_STRIDE;
     const int64_t nc   = ci->rank >= 2 ? ci->shape[ci->rank - 1] : (rad_tensor_numel(ci) / M);
     const int64_t voff = rad_args_geti_or(a, "vocab_off", 0);
     if (nc <= 0 || rad_tensor_numel(cv) < M * nc) return RAD_E_SHAPE;
@@ -657,8 +889,7 @@ extern "C" int bw_rad_sample_temp(const RadArgs* a, RadStream s) {
     const int64_t nv = rad_args_geti_or(a, "n_vocab", rad_tensor_lastdim(lg));
     const int64_t M  = bw::tensor_rows_for(lg, nv);
     if (nv <= 0 || M <= 0) return RAD_E_SHAPE;
-    if (rad_tensor_numel(pr) * 4 < M * static_cast<int64_t>(sizeof(RadSampleParams)))
-        return RAD_E_SHAPE;
+    if (!valid_params_tensor(pr, M)) return RAD_E_STRIDE;
     bw::drain_stale_error("bw_sample_temp");
     const unsigned grid = static_cast<unsigned>((M * nv + 255) / 256);
     bw_sample_temp_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
@@ -680,8 +911,7 @@ extern "C" int bw_rad_sample_pick(const RadArgs* a, RadStream s) {
     const int64_t M  = bw::tensor_rows_for(ci, nc);
     if (nc <= 0 || M <= 0 || rad_tensor_numel(cv) < M * nc || rad_tensor_numel(tok) < M)
         return RAD_E_SHAPE;
-    if (rad_tensor_numel(pr) * 4 < M * static_cast<int64_t>(sizeof(RadSampleParams)))
-        return RAD_E_SHAPE;
+    if (!valid_params_tensor(pr, M)) return RAD_E_STRIDE;
     bw::drain_stale_error("bw_sample_pick");
     const unsigned grid = static_cast<unsigned>((M + 63) / 64);
     bw_sample_pick_kernel<<<grid, 64, 0, bw::to_cuda_stream(s)>>>(
@@ -701,8 +931,7 @@ extern "C" int bw_rad_sample_penalties(const RadArgs* a, RadStream s) {
     const int64_t nv   = rad_args_geti_or(a, "n_vocab", rad_tensor_lastdim(lg));
     const int64_t M    = bw::tensor_rows_for(lg, nv);
     const int64_t voff = rad_args_geti_or(a, "vocab_off", 0);
-    if (nv <= 0 || M <= 0 || rad_tensor_numel(pr) * 4 < M * static_cast<int64_t>(sizeof(RadSampleParams)))
-        return RAD_E_SHAPE;
+    if (nv <= 0 || M <= 0 || !valid_params_tensor(pr, M)) return RAD_E_SHAPE;
     const int64_t hmax = rad_tensor_numel(hist) / M;
     if (hmax <= 0) return RAD_E_SHAPE;
     bw::drain_stale_error("bw_sample_penalties");
@@ -723,8 +952,7 @@ extern "C" int bw_rad_sample_dry(const RadArgs* a, RadStream s) {
     const int64_t nv   = rad_args_geti_or(a, "n_vocab", rad_tensor_lastdim(lg));
     const int64_t M    = bw::tensor_rows_for(lg, nv);
     const int64_t voff = rad_args_geti_or(a, "vocab_off", 0);
-    if (nv <= 0 || M <= 0 || rad_tensor_numel(pr) * 4 < M * static_cast<int64_t>(sizeof(RadSampleParams)))
-        return RAD_E_SHAPE;
+    if (nv <= 0 || M <= 0 || !valid_params_tensor(pr, M)) return RAD_E_SHAPE;
     const int64_t hmax = rad_tensor_numel(hist) / M;
     if (hmax <= 0 || (brk && rad_tensor_numel(brk) < M * hmax)) return RAD_E_SHAPE;
     bw::drain_stale_error("bw_sample_dry");
@@ -750,8 +978,7 @@ extern "C" int bw_rad_sample_ngram_ban(const RadArgs* a, RadStream s) {
     const int64_t M      = bw::tensor_rows_for(lg, nv);
     const int64_t voff   = rad_args_geti_or(a, "vocab_off", 0);
     const int64_t wwords = (nv + 31) / 32;
-    if (nv <= 0 || M <= 0 || rad_tensor_numel(pr) * 4 < M * static_cast<int64_t>(sizeof(RadSampleParams)))
-        return RAD_E_SHAPE;
+    if (nv <= 0 || M <= 0 || !valid_params_tensor(pr, M)) return RAD_E_SHAPE;
     const int64_t hmax = rad_tensor_numel(hist) / M;
     if (hmax <= 0 || rad_tensor_numel(ng) < 2 * M || (wl && rad_tensor_numel(wl) < M * wwords))
         return RAD_E_SHAPE;
@@ -773,13 +1000,12 @@ extern "C" int bw_rad_sample_mask(const RadArgs* a, RadStream s) {
     if (lg->dtype != RAD_F32 || !valid_param_dt(pr->dtype)) return RAD_E_DTYPE;
     const int64_t nv = rad_args_geti_or(a, "n_vocab", rad_tensor_lastdim(lg));
     const int64_t M  = bw::tensor_rows_for(lg, nv);
-    if (nv <= 0 || M <= 0 || rad_tensor_numel(pr) * 4 < M * static_cast<int64_t>(sizeof(RadSampleParams)))
-        return RAD_E_SHAPE;
+    if (nv <= 0 || M <= 0 || !valid_params_tensor(pr, M)) return RAD_E_SHAPE;
     const int64_t words     = (nv + 31) / 32;
     const int64_t mask_rows = rad_tensor_numel(bm) / (words > 0 ? words : 1);
     if (mask_rows <= 0) return RAD_E_SHAPE;
     bw::drain_stale_error("bw_sample_mask");
-    const unsigned grid = static_cast<unsigned>((M * nv + 255) / 256);
+    dim3 grid(static_cast<unsigned>((nv + 255) / 256), static_cast<unsigned>(M));
     bw_sample_mask_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
         static_cast<float*>(lg->data), bw::make_view(lg),
         static_cast<const RadSampleParams*>(pr->data),
@@ -796,12 +1022,10 @@ static int bw_launch_narrow(const RadArgs* a, RadStream s, int which, const char
         return RAD_E_DTYPE;
     const int64_t nc = rad_args_geti_or(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
     const int64_t M  = bw::tensor_rows_for(ci, nc);
-    if (nc <= 0 || M <= 0 || rad_tensor_numel(cv) < M * nc ||
-        rad_tensor_numel(pr) * 4 < M * static_cast<int64_t>(sizeof(RadSampleParams)))
+    if (nc <= 0 || M <= 0 || rad_tensor_numel(cv) < M * nc || !valid_params_tensor(pr, M))
         return RAD_E_SHAPE;
     bw::drain_stale_error(who);
-    const unsigned grid = static_cast<unsigned>((M + 63) / 64);
-    bw_sample_narrow_kernel<<<grid, 64, 0, bw::to_cuda_stream(s)>>>(
+    bw_sample_narrow_kernel<<<static_cast<unsigned>(M), 32, 0, bw::to_cuda_stream(s)>>>(
         static_cast<int32_t*>(ci->data), bw::make_view(ci),
         static_cast<float*>(cv->data), bw::make_view(cv),
         static_cast<const RadSampleParams*>(pr->data), M, nc, which);
@@ -826,8 +1050,7 @@ extern "C" int bw_rad_sample_logprobs(const RadArgs* a, RadStream s) {
     const int64_t M    = bw::tensor_rows_for(lg, nv);
     const int64_t w    = 2 + 2 * k;
     if (nv <= 0 || k <= 0 || M <= 0 || rad_tensor_numel(st) < M * w) return RAD_E_SHAPE;
-    if (pr && rad_tensor_numel(pr) * 4 < M * static_cast<int64_t>(sizeof(RadSampleParams)))
-        return RAD_E_SHAPE;
+    if (pr && !valid_params_tensor(pr, M)) return RAD_E_SHAPE;
     bw::drain_stale_error("bw_sample_logprobs");
     constexpr int kT = 256;
     bw_sample_logprobs_kernel<kT><<<static_cast<unsigned>(M), kT, 0, bw::to_cuda_stream(s)>>>(

@@ -127,8 +127,22 @@ static const RadOperandSpec oRmsQuantFp8[] = { OPD("x"), INOUT_O("residual"), WG
 
 static const RadParamSpec   pGatedQuantFp8[] = { P_INT("M"), P_INT("n"), P_INT("group"),
                                                  P_STR("dtype"), P_STRO("act") };
+static const RadParamSpec   pSwigluClampedHad[] = { P_INT("M"), P_INT("n"), P_F64("limit"),
+                                                    P_INT("group"), P_STR("dtype") };
 static const RadOperandSpec oGatedQuantFp8[] = { OPD("gate_up"), OUT("q"), OUT("scale"), OUT_O("out_bf16") };
 static const RadOperandSpec oGateQuantFp8[]  = { OPD("gate"), OPD("x"), OUT("q"), OUT("scale"), OUT_O("out_bf16") };
+
+static const RadParamSpec pQkvNormRopeKv[] = {
+    P_INT("M"), P_INT("head_dim"), P_INT("n_head"), P_INT("n_head_kv"),
+    P_F64("theta"), P_F64("eps"), P_F64O("scale"), P_STRO("mode"),
+    P_INTO("rotary_dim"), P_STRO("ladder"), P_F64O("wadd"), P_INTO("v_from_k"),
+    P_STR("dtype"), P_INTO("v_norm"), P_INT("block_size"), P_STR("kv_dtype"),
+    P_F64O("k_scale"), P_F64O("v_scale")
+};
+static const RadOperandSpec oQkvNormRopeKv[] = {
+    INOUT("q"), INOUT("k"), INOUT("v"), OPD("positions"),
+    WGT("q_w"), WGT("k_w"), OPD("slot_mapping"), INOUT("kv_cache")
+};
 
 /* DFlash2 & selection ops */
 static const RadParamSpec   pDflashConv[] = { P_INT("T"), P_INT("hidden_size"), P_INT("taps"),
@@ -228,6 +242,7 @@ static const RadOpSchema kBwSchemas[] = {
     { "cast",                   ARR(pCast),            ARR(oUnary),           "Exact RTNE dtype cast on Blackwell sm_120." },
     { "rope",                   ARR(pRope),            ARR(oRope),            "Rotary position embedding on Blackwell sm_120." },
     { "kv_store",               ARR(pKvStore),         ARR(oKvStore),         "Paged KV cache store on Blackwell sm_120." },
+    { "qkv_norm_rope_kv_store", ARR(pQkvNormRopeKv),   ARR(oQkvNormRopeKv),   "Fused per-head QK RMSNorm + NeoX RoPE + paged KV store on Blackwell sm_120." },
     { "attn_paged",             ARR(pAttnPaged),       ARR(oAttnPaged),       "Paged FlashAttention-style warp-cooperative attention on Blackwell sm_120." },
     { "gemm_nt",                ARR(pGemm),            ARR(oGemm),            "cuBLASLt BF16/FP16/F32 dense GEMM (Y = A @ B^T) on Blackwell sm_120." },
     { "gemm_nt_q",              ARR(pGemmQ),           ARR(oGemmQ),           "Quantized GEMM (IQR-V4 TrellisMad, i8a8/i8a8h/IQ8R, w2a8, w8a8) on Blackwell sm_120." },
@@ -235,8 +250,9 @@ static const RadOpSchema kBwSchemas[] = {
     { "dequant_w4",             ARR(pDequantW4),       ARR(oDequantW4),       "4-bit fragment-order dequantization on Blackwell sm_120." },
     { "had_quant_act_i8g",      ARR(pQuant),           ARR(oQuantGroup),      "FWHT-128 + per-group symmetric INT8 quantizer on Blackwell sm_120." },
     { "rmsnorm_had_quant_i8g",  ARR(pRmsQuantFp8),     ARR(oRmsQuantFp8),     "Fused RMSNorm + FWHT-128 + per-group INT8 quantizer on Blackwell sm_120." },
-    { "gated_had_quant_i8g",    ARR(pGatedQuantFp8),   ARR(oGatedQuantFp8),   "Fused gated product + FWHT-128 + per-group INT8 quantizer on Blackwell sm_120." },
-    { "gate_had_quant_i8g",     ARR(pGatedQuantFp8),   ARR(oGateQuantFp8),    "Fused separate gate*x + FWHT-128 + per-group INT8 quantizer on Blackwell sm_120." },
+    { "gated_had_quant_i8g",          ARR(pGatedQuantFp8),    ARR(oGatedQuantFp8),   "Fused gated product + FWHT-128 + per-group INT8 quantizer on Blackwell sm_120." },
+    { "swiglu_clamped_had_quant_i8g", ARR(pSwigluClampedHad), ARR(oGatedQuantFp8),   "Fused clamped SwiGLU + FWHT-128 + per-group INT8 quantizer on Blackwell sm_120." },
+    { "gate_had_quant_i8g",           ARR(pGatedQuantFp8),    ARR(oGateQuantFp8),    "Fused separate gate*x + FWHT-128 + per-group INT8 quantizer on Blackwell sm_120." },
     { "quant_act_i8g",          ARR(pQuant),           ARR(oQuantGroup),      "Per-group symmetric INT8 quantizer on Blackwell sm_120." },
     { "quant_act_i8",           ARR(pQuant),           ARR(oQuant),           "Per-row symmetric INT8 quantizer + optional group asum on Blackwell sm_120." },
     { "dflash_conv",            ARR(pDflashConv),      ARR(oDflashConv),      "DFlash2 grouped dynamic causal depthwise conv on Blackwell sm_120." },
@@ -287,16 +303,22 @@ static const RadConstraint cLogitsI8[] = {
     { "n_embd", RAD_C_DIV, 128, nullptr },
 };
 static const RadConstraint cGemmIqr[] = {
-    { "dtype", RAD_C_IN,  0,   "i8a8h" },
+    { "dtype", RAD_C_IN,  0,   "i8a8,i8a8h" },
     { "group", RAD_C_EQ,  128, nullptr },
     { "N",     RAD_C_DIV, 16,  nullptr },
     { "K",     RAD_C_DIV, 128, nullptr },
 };
 static const RadConstraint cGemmI8A8[] = {
     { "dtype", RAD_C_IN,  0,   "i8a8,i8a8h" },
-    { "group", RAD_C_IN,  0,   "128,256" },
+    { "group", RAD_C_EQ,  128, nullptr },
     { "N",     RAD_C_DIV, 16,  nullptr },
     { "K",     RAD_C_DIV, 128, nullptr },
+};
+static const RadConstraint cGemmIq8r[] = {
+    { "dtype", RAD_C_IN,  0,   "i8a8h" },
+    { "group", RAD_C_EQ,  256, nullptr },
+    { "N",     RAD_C_DIV, 16,  nullptr },
+    { "K",     RAD_C_DIV, 256, nullptr },
 };
 static const RadConstraint cGemmW2A8[] = {
     { "dtype", RAD_C_IN,  0,   "w2a8" },
@@ -312,8 +334,20 @@ static const RadConstraint cGemmW8A8[] = {
 };
 static const RadConstraint cHadQuantI8g[] = {
     { "dtype", RAD_C_IN,  0,   "bf16,f16,f32" },
-    { "group", RAD_C_IN,  0,   "128,256" },
+    { "group", RAD_C_EQ,  128, nullptr },
     { "n",     RAD_C_DIV, 128, nullptr },
+};
+static const RadConstraint cHadQuantIq8r[] = {
+    { "dtype", RAD_C_IN,  0,   "bf16,f16,f32" },
+    { "group", RAD_C_EQ,  256, nullptr },
+    { "n",     RAD_C_DIV, 256, nullptr },
+};
+static const RadConstraint cQkvNormRopeKv[] = {
+    { "head_dim",   RAD_C_EQ, 128, nullptr },
+    { "mode",       RAD_C_IN, 0,   "neox" },
+    { "block_size", RAD_C_EQ, 16,  nullptr },
+    { "dtype",      RAD_C_IN, 0,   "bf16,f16,f32" },
+    { "kv_dtype",   RAD_C_IN, 0,   "bf16,f16,fp8_e4m3,i8" },
 };
 static const RadConstraint cQuantI8[] = {
     { "dtype", RAD_C_IN,  0,  "bf16,f16,f32" },
@@ -409,27 +443,35 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_cast",                   "cast",                   "elem",   "sm_120 RTNE dtype cast",             BW_PRIO_ONLY,       cFloatCast,      bw_rad_cast,                  bw_shape_cast,                  0),
 
     /* Attention & RoPE & KV */
-    BW_ROW("bw_rope",                   "rope",                   "attn",   "sm_120 RoPE (neox/gptj/mrope)",      BW_PRIO_ONLY,       cRope,           bw_rad_rope,                  bw_shape_rope,                  0),
-    BW_ROW("bw_kv_store",               "kv_store",               "attn",   "sm_120 paged KV store",              BW_PRIO_ONLY,       cKvStore,        bw_rad_kv_store,              bw_shape_kv_store,              0),
-    BW_ROW("bw_attn_paged",             "attn_paged",             "attn",   "sm_120 paged FlashAttention",        BW_PRIO_ATTN_PAGED, cAttnPagedClean, bw_rad_attn_paged,            bw_shape_attn_paged,            0),
+    BW_ROW("bw_rope",                   "rope",                   "attn",   "sm_120 RoPE (neox/gptj/mrope)",      BW_PRIO_ONLY,       cRope,           bw_rad_rope,                   bw_shape_rope,                   0),
+    BW_ROW("bw_kv_store",               "kv_store",               "attn",   "sm_120 paged KV store",              BW_PRIO_ONLY,       cKvStore,        bw_rad_kv_store,               bw_shape_kv_store,               0),
+    BW_ROW("bw_qkv_norm_rope_kv_store", "qkv_norm_rope_kv_store", "attn",   "sm_120 fused QK norm+RoPE+KV store", BW_PRIO_ONLY,       cQkvNormRopeKv,  bw_rad_qkv_norm_rope_kv_store, bw_shape_qkv_norm_rope_kv_store, 0),
+    BW_ROW("bw_attn_paged",             "attn_paged",             "attn",   "sm_120 paged FlashAttention",        BW_PRIO_ATTN_PAGED, cAttnPagedClean, bw_rad_attn_paged,             bw_shape_attn_paged,             0),
 
     /* Dense & quantized GEMMs */
     BW_ROW_EX("bw_gemm_nt",             "gemm_nt",                "gemm",   "sm_120 cuBLASLt dense GEMM",         BW_PRIO_GEMM_DENSE, cGemmDense,      bw_rad_gemm_init, bw_rad_gemm_nt,     bw_rad_gemm_scratch, bw_shape_gemm_nt,     0),
     BW_ROW_EX("bw_logits_gemm",         "logits_gemm",            "gemm",   "sm_120 cuBLASLt logits GEMM",        BW_PRIO_LOGITS,     cGemmDense,      bw_rad_gemm_init, bw_rad_logits_gemm, bw_rad_gemm_scratch, bw_shape_logits_gemm, 0),
     BW_ROW_FULL("bw_logits_gemm_i8",    "logits_gemm",            "gemm",   "sm_120 INT8 lm_row logits GEMM",     BW_PRIO_LOGITS_I8,  cLogitsI8,       nullptr, bw_rad_logits_gemm_i8, nullptr, bw_rad_layout_i8_logits, bw_rad_relayout_i8_logits, nullptr, bw_rad_unrelayout_i8_logits, 0),
     BW_ROW_FULL("bw_gemm_iqr",          "gemm_nt_q",              "gemm",   "sm_120 IQR-V4 TrellisMad GEMM",      BW_PRIO_GEMM_IQR,   cGemmIqr,        nullptr, bw_rad_gemm_iqr,       nullptr, bw_rad_layout_iqr,       bw_rad_relayout_iqr,       nullptr, bw_rad_unrelayout_iqr,       0),
-    BW_ROW_FULL("bw_gemm_i8a8",         "gemm_nt_q",              "gemm",   "sm_120 INT8/IQ8R block GEMM",        BW_PRIO_GEMM_I8,    cGemmI8A8,       nullptr, bw_rad_gemm_i8a8,      nullptr, bw_rad_layout_i8_block,  bw_rad_relayout_i8_block,  nullptr, bw_rad_unrelayout_i8_block,  0),
+    BW_ROW_FULL("bw_gemm_i8a8",         "gemm_nt_q",              "gemm",   "sm_120 INT8 group-128 block GEMM",   BW_PRIO_GEMM_I8,    cGemmI8A8,       nullptr, bw_rad_gemm_i8a8,      nullptr, bw_rad_layout_i8_block,  bw_rad_relayout_i8_block,  nullptr, bw_rad_unrelayout_i8_block,  0),
+    BW_ROW_FULL("bw_gemm_iq8r",         "gemm_nt_q",              "gemm",   "sm_120 IQ8R group-256 block GEMM",   BW_PRIO_GEMM_I8,    cGemmIq8r,       nullptr, bw_rad_gemm_i8a8,      nullptr, bw_rad_layout_i8_block,  bw_rad_relayout_i8_block,  nullptr, bw_rad_unrelayout_i8_block,  0),
     BW_ROW_FULL("bw_gemm_w2a8",         "gemm_nt_q",              "gemm",   "sm_120 DFlash2 u2 draft head GEMM",  BW_PRIO_GEMM_QUANT, cGemmW2A8,       nullptr, bw_rad_gemm_w2a8,      nullptr, bw_rad_layout_w2a8,      bw_rad_relayout_w2a8,      nullptr, bw_rad_unrelayout_w2a8,      0),
     BW_ROW_FULL("bw_gemm_w8a8",         "gemm_nt_q",              "gemm",   "sm_120 symmetric w8a8 GEMM",         BW_PRIO_GEMM_QUANT, cGemmW8A8,       nullptr, bw_rad_gemm_w8a8,      nullptr, bw_rad_layout_w8a8,      bw_rad_relayout_w8a8,      nullptr, bw_rad_unrelayout_w8a8,      0),
     BW_ROW("bw_dequant_w4",             "dequant_w4",             "quant",  "sm_120 W4 dequant",                  BW_PRIO_ONLY,       cDequantW4,      bw_rad_dequant_w4,            bw_shape_dequant_w4,            0),
 
-    /* FWHT-128 & INT8 activation quantizers */
-    BW_ROW("bw_had_quant_act_i8g",      "had_quant_act_i8g",      "quant",  "sm_120 warp-shuffle FWHT-128 + i8",  BW_PRIO_ONLY,       cHadQuantI8g,    bw_rad_had_quant_act_i8g,     bw_shape_had_quant_act_i8g,     0),
-    BW_ROW("bw_rmsnorm_had_quant_i8g",  "rmsnorm_had_quant_i8g",  "quant",  "sm_120 RMSNorm + FWHT-128 + i8",     BW_PRIO_ONLY,       cHadQuantI8g,    bw_rad_rmsnorm_had_quant_i8g, bw_shape_rmsnorm_had_quant_i8g, 0),
-    BW_ROW("bw_gated_had_quant_i8g",    "gated_had_quant_i8g",    "quant",  "sm_120 gated + FWHT-128 + i8",       BW_PRIO_ONLY,       cHadQuantI8g,    bw_rad_gated_had_quant_i8g,   bw_shape_gated_had_quant_i8g,   0),
-    BW_ROW("bw_gate_had_quant_i8g",     "gate_had_quant_i8g",     "quant",  "sm_120 gate*x + FWHT-128 + i8",      BW_PRIO_ONLY,       cHadQuantI8g,    bw_rad_gate_had_quant_i8g,    bw_shape_gate_had_quant_i8g,    0),
-    BW_ROW("bw_quant_act_i8g",          "quant_act_i8g",          "quant",  "sm_120 per-group i8 quantizer",      BW_PRIO_ONLY,       cFloatDt,        bw_rad_quant_act_i8g,         bw_shape_quant_act_i8g,         0),
-    BW_ROW("bw_quant_act_i8",           "quant_act_i8",           "quant",  "sm_120 per-row i8 + asum quantizer", BW_PRIO_ONLY,       cQuantI8,        bw_rad_quant_act_i8,          bw_shape_quant_act_i8,          0),
+    /* FWHT-128 & INT8 activation quantizers (group=128 IQR-V4 & group=256 IQ8R) */
+    BW_ROW("bw_had_quant_act_i8g",            "had_quant_act_i8g",            "quant",  "sm_120 warp-shuffle FWHT-128 + i8",         BW_PRIO_ONLY, cHadQuantI8g,  bw_rad_had_quant_act_i8g,            bw_shape_had_quant_act_i8g,            0),
+    BW_ROW("bw_had_quant_act_iq8r",           "had_quant_act_i8g",            "quant",  "sm_120 warp-shuffle FWHT-128 + IQ8R i8",    BW_PRIO_ONLY, cHadQuantIq8r, bw_rad_had_quant_act_i8g,            bw_shape_had_quant_act_i8g,            0),
+    BW_ROW("bw_rmsnorm_had_quant_i8g",        "rmsnorm_had_quant_i8g",        "quant",  "sm_120 RMSNorm + FWHT-128 + i8",            BW_PRIO_ONLY, cHadQuantI8g,  bw_rad_rmsnorm_had_quant_i8g,        bw_shape_rmsnorm_had_quant_i8g,        0),
+    BW_ROW("bw_rmsnorm_had_quant_iq8r",       "rmsnorm_had_quant_i8g",        "quant",  "sm_120 RMSNorm + FWHT-128 + IQ8R i8",       BW_PRIO_ONLY, cHadQuantIq8r, bw_rad_rmsnorm_had_quant_i8g,        bw_shape_rmsnorm_had_quant_i8g,        0),
+    BW_ROW("bw_gated_had_quant_i8g",          "gated_had_quant_i8g",          "quant",  "sm_120 gated + FWHT-128 + i8",              BW_PRIO_ONLY, cHadQuantI8g,  bw_rad_gated_had_quant_i8g,          bw_shape_gated_had_quant_i8g,          0),
+    BW_ROW("bw_gated_had_quant_iq8r",         "gated_had_quant_i8g",          "quant",  "sm_120 gated + FWHT-128 + IQ8R i8",         BW_PRIO_ONLY, cHadQuantIq8r, bw_rad_gated_had_quant_i8g,          bw_shape_gated_had_quant_i8g,          0),
+    BW_ROW("bw_swiglu_clamped_had_quant_i8g", "swiglu_clamped_had_quant_i8g", "quant",  "sm_120 clamped SwiGLU + FWHT-128 + i8",     BW_PRIO_ONLY, cHadQuantI8g,  bw_rad_swiglu_clamped_had_quant_i8g, bw_shape_swiglu_clamped_had_quant_i8g, 0),
+    BW_ROW("bw_swiglu_clamped_had_quant_iq8r","swiglu_clamped_had_quant_i8g", "quant",  "sm_120 clamped SwiGLU + FWHT-128 + IQ8R",   BW_PRIO_ONLY, cHadQuantIq8r, bw_rad_swiglu_clamped_had_quant_i8g, bw_shape_swiglu_clamped_had_quant_i8g, 0),
+    BW_ROW("bw_gate_had_quant_i8g",           "gate_had_quant_i8g",           "quant",  "sm_120 gate*x + FWHT-128 + i8",             BW_PRIO_ONLY, cHadQuantI8g,  bw_rad_gate_had_quant_i8g,           bw_shape_gate_had_quant_i8g,           0),
+    BW_ROW("bw_gate_had_quant_iq8r",          "gate_had_quant_i8g",           "quant",  "sm_120 gate*x + FWHT-128 + IQ8R i8",        BW_PRIO_ONLY, cHadQuantIq8r, bw_rad_gate_had_quant_i8g,           bw_shape_gate_had_quant_i8g,           0),
+    BW_ROW("bw_quant_act_i8g",                "quant_act_i8g",                "quant",  "sm_120 per-group i8 quantizer",             BW_PRIO_ONLY, cFloatDt,      bw_rad_quant_act_i8g,                bw_shape_quant_act_i8g,                0),
+    BW_ROW("bw_quant_act_i8",                 "quant_act_i8",                 "quant",  "sm_120 per-row i8 + asum quantizer",        BW_PRIO_ONLY, cQuantI8,      bw_rad_quant_act_i8,                 bw_shape_quant_act_i8,                 0),
 
     /* DFlash2 speculative decoding & selection */
     BW_ROW("bw_dflash_conv",            "dflash_conv",            "dflash", "sm_120 DFlash2 grouped causal conv", BW_PRIO_ONLY,       cDflashConv,     bw_rad_dflash_conv,           bw_shape_dflash_conv,           0),

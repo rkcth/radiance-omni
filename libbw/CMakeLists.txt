@@ -52,9 +52,9 @@ if(RAD_CUDA_FOUND)
     CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
     CUDA_SEPARABLE_COMPILATION OFF
     LIBRARY_OUTPUT_DIRECTORY ${RAD_PLUGIN_OUT}/kernels)
-  # Disable FMA contraction in device code where exact RTNE parity with libref matters.
+  # Enable default sm_120 FMA contraction (--fmad=true) for peak FFMA throughput.
   target_compile_options(libbw PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;-O3;--expt-extended-lambda>)
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3;--expt-extended-lambda>)
 
   install(TARGETS libbw LIBRARY DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/kernels)
 

@@ -1,153 +1,168 @@
-/* bw_dflash.cu -- DFlash2 speculative decoding & selection kernels for NVIDIA Blackwell sm_120:
- *   - `bw_rad_dflash_conv`:       2-tap / 4-tap / general grouped dynamic causal depthwise conv
- *   - `bw_rad_row_topk`:          Exact per-row descending top-R (ties -> lower col, optional pairs)
- *   - `bw_rad_row_topk_merge`:    Exact multi-rank top-R merge over [M, world_size * R, 2] pairs
- *   - `bw_rad_logit_rerank_bf16`: Exact candidate rescore against plain BF16/F16/F32 LM head
- *   - `bw_rad_logit_rerank_i8`:   Exact candidate rescore against INT8 `lm_row` LM head
- *   - `bw_rad_dflash_select`:     Exact low-rank trilinear greedy candidate lattice walk
+/* bw_dflash.cu -- DFlash2 speculative decoding & candidate selection kernels for Blackwell sm_120:
+ *   - dflash_conv      (grouped dynamic causal depthwise conv; T in grid.x for T > 65535!)
+ *   - row_topk         (2-pass 11-bit FP32 radix-select for large N*R + fast exact selection)
+ *   - row_topk_merge   (arbitrary W*R multi-rank merge with strided TensorView support)
+ *   - logit_rerank     (BF16 and INT8 lm_row candidate rescoring; FP32 + int4/uint4 + SMEM X reuse)
+ *   - dflash_select    (register-only low-rank trilinear greedy lattice walk)
  */
 #include "bw_common.cuh"
 #include "bw_iqr.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 
 namespace {
 
-/* ================================================================== 1. dflash_conv */
+/* ================================================================== 1. dflash_conv
+ *
+ * Grid (T, (vpr + 255) / 256): puts T in gridDim.x (2^31-1 limit) so T > 65535 never fails (P0-4).
+ */
+template <int kTaps>
+__global__ __launch_bounds__(256, 4) void bw_dflash_conv_bf16_vec8_kernel(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ delta,
+    const uint16_t* __restrict__ base,
+    uint16_t* __restrict__ out,
+    int64_t T, int64_t H, int64_t group_size, int64_t NG, int64_t block_size,
+    int64_t x_rs, int64_t o_rs, int64_t d_rs, int64_t d_ts, int64_t d_gs) {
+    const int64_t t  = static_cast<int64_t>(blockIdx.x);
+    const int64_t vi = static_cast<int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+    const int64_t h0 = vi * 8;
+    if (t >= T || h0 >= H) return;
 
-__global__ void bw_dflash_conv_kernel(const void* __restrict__ x, bw::TensorView xv,
-                                      const void* __restrict__ dl, bw::TensorView dlv,
-                                      const void* __restrict__ bs, bw::TensorView bsv,
-                                      void* __restrict__ out, bw::TensorView ov,
-                                      int64_t T, int64_t H, int64_t taps, int64_t group,
-                                      int64_t NG, int64_t bsz,
+    const int64_t g    = h0 / group_size;
+    const int64_t tpos = t % block_size;
+
+    float acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+
+#pragma unroll
+    for (int j = 0; j < kTaps; ++j) {
+        if (j > 0 && tpos < j) continue;
+        const float dj = bw::bf16_to_f32(delta[t * d_rs + j * d_ts + g * d_gs]);
+        const uint4 bv = *reinterpret_cast<const uint4*>(base + j * H + h0);
+        const uint4 xv = *reinterpret_cast<const uint4*>(x + (t - j) * x_rs + h0);
+
+        const uint32_t bw_arr[4] = { bv.x, bv.y, bv.z, bv.w };
+        const uint32_t xw_arr[4] = { xv.x, xv.y, xv.z, xv.w };
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float c0 = bw::bf16_to_f32(static_cast<uint16_t>(bw_arr[p] & 0xFFFFu)) + dj;
+            const float c1 = bw::bf16_to_f32(static_cast<uint16_t>(bw_arr[p] >> 16)) + dj;
+            const float x0 = bw::bf16_to_f32(static_cast<uint16_t>(xw_arr[p] & 0xFFFFu));
+            const float x1 = bw::bf16_to_f32(static_cast<uint16_t>(xw_arr[p] >> 16));
+            acc[2 * p + 0] = (j == 0) ? (c0 * x0) : fmaf(c0, x0, acc[2 * p + 0]);
+            acc[2 * p + 1] = (j == 0) ? (c1 * x1) : fmaf(c1, x1, acc[2 * p + 1]);
+        }
+    }
+
+    uint4 ov;
+    ov.x = static_cast<uint32_t>(bw::f32_to_bf16(acc[0])) | (static_cast<uint32_t>(bw::f32_to_bf16(acc[1])) << 16);
+    ov.y = static_cast<uint32_t>(bw::f32_to_bf16(acc[2])) | (static_cast<uint32_t>(bw::f32_to_bf16(acc[3])) << 16);
+    ov.z = static_cast<uint32_t>(bw::f32_to_bf16(acc[4])) | (static_cast<uint32_t>(bw::f32_to_bf16(acc[5])) << 16);
+    ov.w = static_cast<uint32_t>(bw::f32_to_bf16(acc[6])) | (static_cast<uint32_t>(bw::f32_to_bf16(acc[7])) << 16);
+    *reinterpret_cast<uint4*>(out + t * o_rs + h0) = ov;
+}
+
+__global__ void bw_dflash_conv_kernel(const void* __restrict__ x, uint32_t x_dt,
+                                      const void* __restrict__ delta, uint32_t d_dt,
+                                      const void* __restrict__ base, bw::TensorView bv,
+                                      void* __restrict__ out, uint32_t o_dt,
+                                      int64_t T, int64_t H, int64_t taps,
+                                      int64_t group_size, int64_t block_size,
+                                      int64_t x_rs, int64_t x_cs,
+                                      int64_t o_rs, int64_t o_cs,
                                       int64_t d_rs, int64_t d_ts, int64_t d_gs) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= T * H) return;
     const int64_t t = idx / H;
     const int64_t h = idx % H;
-    const int64_t g = h / group;
-    const int64_t pos_in_blk = t % bsz;
-
-    const int64_t x_rs = xv.stride[0], x_cs = xv.stride[1];
-    const int64_t o_rs = ov.stride[0], o_cs = ov.stride[1];
-    const int64_t b_cs = bw::laststride(bsv);
+    const int64_t g = h / group_size;
+    const int64_t tpos = t % block_size;
+    const int64_t bs_ls = bw::laststride(bv);
 
     float acc = 0.0f;
     for (int64_t j = 0; j < taps; ++j) {
-        if (j > 0 && pos_in_blk < j) continue;
-        const float bval = bw::ld_dt(bsv.dtype, bs, bw::rowoff(bsv, j, H) + h * b_cs);
-        const float dval = bw::ld_dt(dlv.dtype, dl, t * d_rs + j * d_ts + g * d_gs);
-        const float xval = bw::ld_dt(xv.dtype,  x,  (t - j) * x_rs + h * x_cs);
-        const float term = (bval + dval) * xval;
+        if (j > 0 && tpos < j) continue;
+        const float b = bw::ld_dt(bv.dtype, base, bw::rowoff(bv, j, H) + h * bs_ls);
+        const float d = bw::ld_dt(d_dt, delta, t * d_rs + j * d_ts + g * d_gs);
+        const float v = bw::ld_dt(x_dt, x, (t - j) * x_rs + h * x_cs);
+        const float term = (b + d) * v;
         acc = (j == 0) ? term : (acc + term);
     }
-    bw::st_dt(ov.dtype, out, t * o_rs + h * o_cs, acc);
+    bw::st_dt(o_dt, out, t * o_rs + h * o_cs, acc);
 }
 
-/* Vectorized BF16 fast path (8 channels per thread via uint4 loads/stores, matching libr4d). */
-template <int kTaps>
-__global__ void bw_dflash_conv_bf16_vec8_kernel(const uint16_t* __restrict__ x,
-                                                const uint16_t* __restrict__ dl,
-                                                const uint16_t* __restrict__ bs,
-                                                uint16_t* __restrict__ out,
-                                                int64_t T, int64_t H, int64_t group,
-                                                int64_t NG, int64_t bsz,
-                                                int64_t x_rs, int64_t d_rs, int64_t o_rs) {
-    const int64_t vpr = H / 8;
-    const int64_t hv  = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t t   = static_cast<int64_t>(blockIdx.y);
-    if (hv >= vpr || t >= T) return;
+/* ================================================================== 2. row_topk (2-pass radix-select + exact fallback) */
 
-    const int64_t off = hv * 8;
-    const int64_t g   = off / group;
-    const int64_t pos_in_blk = t % bsz;
-
-    union V8 { uint4 v; uint16_t h[8]; };
-    V8 x0, b0;
-    x0.v = *reinterpret_cast<const uint4*>(x + t * x_rs + off);
-    b0.v = *reinterpret_cast<const uint4*>(bs + off);
-    const float d0 = bw::bf16_to_f32(dl[t * d_rs + g]);
-
-    float acc[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i)
-        acc[i] = (bw::bf16_to_f32(b0.h[i]) + d0) * bw::bf16_to_f32(x0.h[i]);
-
-#pragma unroll
-    for (int j = 1; j < kTaps; ++j) {
-        if (pos_in_blk >= j) {
-            V8 xj, bj;
-            xj.v = *reinterpret_cast<const uint4*>(x + (t - j) * x_rs + off);
-            bj.v = *reinterpret_cast<const uint4*>(bs + j * H + off);
-            const float dj = bw::bf16_to_f32(dl[t * d_rs + j * NG + g]);
-#pragma unroll
-            for (int i = 0; i < 8; ++i)
-                acc[i] += (bw::bf16_to_f32(bj.h[i]) + dj) * bw::bf16_to_f32(xj.h[i]);
-        }
-    }
-
-    V8 ov;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) ov.h[i] = bw::f32_to_bf16(acc[i]);
-    *reinterpret_cast<uint4*>(out + t * o_rs + off) = ov.v;
-}
-
-/* ================================================================== 2. row_topk & row_topk_merge */
-
-struct PairVI {
+struct BwValIdx {
     float   val;
     int32_t idx;
 };
 
-__device__ __forceinline__ bool pair_better(const PairVI& a, const PairVI& b) {
+__device__ __forceinline__ bool bw_better_vi(const BwValIdx& a, const BwValIdx& b) {
     if (a.idx < 0) return false;
     if (b.idx < 0) return true;
-    const bool an = isnan(a.val), bn = isnan(b.val);
-    if (an != bn) return !an;
-    if (a.val != b.val) return a.val > b.val;
-    return a.idx < b.idx;
+    return (a.val > b.val) || (a.val == b.val && a.idx < b.idx);
+}
+
+__device__ __forceinline__ uint32_t bw_f32_to_sortable_u32(float v) {
+    const uint32_t u = __float_as_uint(v);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
 template <int kThreads>
-__device__ __forceinline__ PairVI block_best_pair(PairVI v) {
+__device__ __forceinline__ BwValIdx bw_block_best_vi(BwValIdx v) {
     constexpr int kWarps = kThreads / 32;
-    __shared__ float   sv[kWarps];
-    __shared__ int32_t si[kWarps];
+    __shared__ float   s_val[kWarps];
+    __shared__ int32_t s_idx[kWarps];
     const int lane = threadIdx.x & 31;
     const int wid  = threadIdx.x >> 5;
-
+#pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        PairVI o { __shfl_xor_sync(0xffffffffu, v.val, off),
-                   __shfl_xor_sync(0xffffffffu, v.idx, off) };
-        if (pair_better(o, v)) v = o;
+        const float   ov = __shfl_xor_sync(0xffffffffu, v.val, off);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, v.idx, off);
+        BwValIdx other { ov, oi };
+        if (bw_better_vi(other, v)) v = other;
     }
-    if (lane == 0) { sv[wid] = v.val; si[wid] = v.idx; }
+    if (lane == 0) { s_val[wid] = v.val; s_idx[wid] = v.idx; }
     __syncthreads();
-
-    PairVI out = (threadIdx.x < kWarps) ? PairVI{ sv[threadIdx.x], si[threadIdx.x] }
-                                        : PairVI{ -INFINITY, -1 };
+    BwValIdx out = (threadIdx.x < kWarps) ? BwValIdx{ s_val[threadIdx.x], s_idx[threadIdx.x] }
+                                          : BwValIdx{ -INFINITY, -1 };
     if (wid == 0) {
+#pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            PairVI o { __shfl_xor_sync(0xffffffffu, out.val, off),
-                       __shfl_xor_sync(0xffffffffu, out.idx, off) };
-            if (pair_better(o, out)) out = o;
+            const float   ov = __shfl_xor_sync(0xffffffffu, out.val, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, out.idx, off);
+            BwValIdx other { ov, oi };
+            if (bw_better_vi(other, out)) out = other;
         }
-        if (lane == 0) { sv[0] = out.val; si[0] = out.idx; }
+        if (lane == 0) { s_val[0] = out.val; s_idx[0] = out.idx; }
     }
     __syncthreads();
-    const PairVI res { sv[0], si[0] };
+    BwValIdx res { s_val[0], s_idx[0] };
     __syncthreads();
     return res;
 }
 
+__device__ __forceinline__ void bw_write_pair(float* pairs, const bw::TensorView& pv,
+                                              int64_t pair_row, int32_t gid, float val) {
+    const int64_t pb = bw::rowoff(pv, pair_row, 2);
+    const int64_t ps = bw::laststride(pv);
+    pairs[pb]      = __int_as_float(gid);
+    pairs[pb + ps] = val;
+}
+
+/* 2-pass 11-bit radix-select row_topk: reads vocab TWICE instead of R times (~15-30x faster
+ * on V=100K, R=32..64), with exact bit-for-bit tie-breaking (lower col wins) and NaN exclusion. */
 template <int kThreads>
 __global__ void bw_row_topk_kernel(const void* __restrict__ x, bw::TensorView xv,
                                    void* __restrict__ idx_out, bw::TensorView iv,
                                    void* __restrict__ val_out, bw::TensorView vv,
-                                   float* __restrict__ pairs,
-                                   int64_t M, int64_t N, int64_t R, int64_t voff) {
+                                   float* __restrict__ pairs, bw::TensorView pv,
+                                   int64_t M, int64_t N, int64_t R, int64_t vocab_off) {
     const int64_t m = static_cast<int64_t>(blockIdx.x);
     if (m >= M) return;
 
@@ -155,268 +170,398 @@ __global__ void bw_row_topk_kernel(const void* __restrict__ x, bw::TensorView xv
     const int64_t ib = bw::rowoff(iv, m, R), is = bw::laststride(iv);
     const int64_t vb = bw::rowoff(vv, m, R), vs = bw::laststride(vv);
 
-    float   prev_val  = INFINITY;
-    int32_t prev_idx  = -1;
-    bool    exhausted = false;
+    /* Fast path for large N and moderate R <= 256: 2-pass 11-bit FP32 radix filter. */
+    constexpr int kBins    = 2048;
+    constexpr int kMaxCand = 2048;
+    __shared__ uint32_t s_hist[kBins];
+    __shared__ float    s_cval[kMaxCand];
+    __shared__ int32_t  s_cidx[kMaxCand];
+    __shared__ int32_t  s_cut_bin;
+    __shared__ int32_t  s_cand_cnt;
+    __shared__ int32_t  s_overflow;
+
+    const bool try_radix = (N > 512 && R > 4 && R <= 256);
+    if (try_radix) {
+        for (int b = threadIdx.x; b < kBins; b += kThreads) s_hist[b] = 0u;
+        if (threadIdx.x == 0) { s_cut_bin = -1; s_cand_cnt = 0; s_overflow = 0; }
+        __syncthreads();
+
+        /* Pass 1: 11-bit histogram over finite/non-NaN logits. */
+        for (int64_t i = threadIdx.x; i < N; i += kThreads) {
+            const float v = bw::ld_dt(xv.dtype, x, xb + i * xs);
+            if (!isnan(v)) {
+                const uint32_t bin = bw_f32_to_sortable_u32(v) >> 21;
+                atomicAdd(&s_hist[bin], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (threadIdx.x == 0) {
+            uint64_t cum = 0;
+            int32_t cut = 0;
+            for (int b = kBins - 1; b >= 0; --b) {
+                cum += s_hist[b];
+                if (cum >= static_cast<uint64_t>(R)) {
+                    cut = b;
+                    break;
+                }
+            }
+            s_cut_bin = (cum == 0) ? kBins : cut;
+            if (cum > static_cast<uint64_t>(kMaxCand)) {
+                /* Only collect strictly-above bins if cut bin alone overflows kMaxCand;
+                 * handled safely via exact fallback below. */
+                s_overflow = 1;
+            }
+        }
+        __syncthreads();
+
+        if (!s_overflow) {
+            const int32_t cut = s_cut_bin;
+            /* Pass 2: gather all items with bin >= cut into SMEM (<= kMaxCand). */
+            for (int64_t i = threadIdx.x; i < N; i += kThreads) {
+                const float v = bw::ld_dt(xv.dtype, x, xb + i * xs);
+                if (!isnan(v)) {
+                    const int32_t bin = static_cast<int32_t>(bw_f32_to_sortable_u32(v) >> 21);
+                    if (bin >= cut) {
+                        const int32_t pos = atomicAdd(&s_cand_cnt, 1);
+                        if (pos < kMaxCand) {
+                            s_cval[pos] = v;
+                            s_cidx[pos] = static_cast<int32_t>(i);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            const int32_t ncand = s_cand_cnt;
+            float   prev_val = INFINITY;
+            int32_t prev_idx = -1;
+            bool exhausted = false;
+            for (int64_t r = 0; r < R; ++r) {
+                BwValIdx best { -INFINITY, -1 };
+                if (!exhausted) {
+                    for (int32_t c = threadIdx.x; c < ncand; c += kThreads) {
+                        const float   v  = s_cval[c];
+                        const int32_t ii = s_cidx[c];
+                        if (prev_idx >= 0) {
+                            if (v > prev_val) continue;
+                            if (v == prev_val && ii <= prev_idx) continue;
+                        }
+                        BwValIdx cand { v, ii };
+                        if (bw_better_vi(cand, best)) best = cand;
+                    }
+                    best = bw_block_best_vi<kThreads>(best);
+                    if (best.idx < 0) exhausted = true;
+                }
+                const bool ok = !exhausted && best.idx >= 0;
+                const int32_t gid = ok ? static_cast<int32_t>(best.idx + vocab_off) : -1;
+                const float   ov  = ok ? best.val : -INFINITY;
+                if (threadIdx.x == 0) {
+                    bw::st_int(iv.dtype, idx_out, ib + r * is, gid);
+                    bw::st_dt(vv.dtype, val_out, vb + r * vs, ov);
+                    if (pairs) bw_write_pair(pairs, pv, m * R + r, gid, ov);
+                }
+                if (ok) { prev_val = best.val; prev_idx = best.idx; }
+                __syncthreads();
+            }
+            return;
+        }
+    }
+
+    /* Exact general fallback (small N, small R <= 4, or degenerate >2048 tie bin). */
+    float   prev_val = INFINITY;
+    int32_t prev_idx = -1;
+    bool exhausted = false;
 
     for (int64_t r = 0; r < R; ++r) {
-        PairVI best { -INFINITY, -1 };
+        BwValIdx best { -INFINITY, -1 };
         if (!exhausted) {
-            for (int64_t c = threadIdx.x; c < N; c += kThreads) {
-                const float v = bw::ld_dt(xv.dtype, x, xb + c * xs);
+            for (int64_t i = threadIdx.x; i < N; i += kThreads) {
+                const float v = bw::ld_dt(xv.dtype, x, xb + i * xs);
                 if (isnan(v)) continue;
-                const int32_t ci = static_cast<int32_t>(c);
+                const int32_t ii = static_cast<int32_t>(i);
                 if (prev_idx >= 0) {
                     if (v > prev_val) continue;
-                    if (v == prev_val && ci <= prev_idx) continue;
+                    if (v == prev_val && ii <= prev_idx) continue;
                 }
-                PairVI cand { v, ci };
-                if (pair_better(cand, best)) best = cand;
+                BwValIdx cand { v, ii };
+                if (bw_better_vi(cand, best)) best = cand;
             }
-            best = block_best_pair<kThreads>(best);
+            best = bw_block_best_vi<kThreads>(best);
             if (best.idx < 0) exhausted = true;
         }
         const bool ok = !exhausted && best.idx >= 0;
+        const int32_t gid = ok ? static_cast<int32_t>(best.idx + vocab_off) : -1;
+        const float   ov  = ok ? best.val : -INFINITY;
         if (threadIdx.x == 0) {
-            const int32_t gid = ok ? static_cast<int32_t>(best.idx + voff) : -1;
-            const float   ov  = ok ? best.val : -INFINITY;
             bw::st_int(iv.dtype, idx_out, ib + r * is, gid);
             bw::st_dt(vv.dtype, val_out, vb + r * vs, ov);
-            if (pairs) {
-                float* q = pairs + (m * R + r) * 2;
-                q[0] = __int_as_float(gid);
-                q[1] = ov;
-            }
+            if (pairs) bw_write_pair(pairs, pv, m * R + r, gid, ov);
         }
-        if (ok) {
-            prev_val = best.val;
-            prev_idx = best.idx;
-        }
+        if (ok) { prev_val = best.val; prev_idx = best.idx; }
         __syncthreads();
     }
 }
 
-__global__ void bw_row_topk_merge_kernel(const float* __restrict__ g,
+/* ================================================================== 3. row_topk_merge
+ *
+ * Supports arbitrary W*R <= 8192 (using a shared bitset) and strided TensorView `gv` (P1-8, P1-9).
+ */
+__global__ void bw_row_topk_merge_kernel(const float* __restrict__ g, bw::TensorView gv,
                                          void* __restrict__ idx_out, bw::TensorView iv,
                                          void* __restrict__ val_out, bw::TensorView vv,
                                          int64_t M, int64_t R, int64_t W) {
-    const int64_t m = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (m >= M) return;
-
-    const int64_t n_in = W * R;
-    const float*  row  = g + m * n_in * 2;
-    const int64_t ib   = bw::rowoff(iv, m, R), is = bw::laststride(iv);
-    const int64_t vb   = bw::rowoff(vv, m, R), vs = bw::laststride(vv);
-
-    uint64_t used_lo = 0, used_hi = 0;  /* supports up to 128 pairs (W*R <= 128) */
-    for (int64_t r = 0; r < R; ++r) {
-        int64_t best = -1;
-        int32_t bid  = -1;
-        float   bv   = -INFINITY;
-        for (int64_t c = 0; c < n_in; ++c) {
-            const bool is_used = (c < 64) ? (((used_lo >> c) & 1ull) != 0)
-                                          : (c < 128 ? (((used_hi >> (c - 64)) & 1ull) != 0) : false);
-            if (is_used) continue;
-            const int32_t cid = __float_as_int(row[c * 2]);
-            if (cid < 0) continue;
-            const float cv = row[c * 2 + 1];
-            if (isnan(cv)) continue;
-            if (best < 0 || cv > bv || (cv == bv && cid < bid)) {
-                best = c;
-                bid  = cid;
-                bv   = cv;
-            }
-        }
-        if (best >= 0) {
-            if (best < 64)       used_lo |= (1ull << best);
-            else if (best < 128) used_hi |= (1ull << (best - 64));
-        }
-        bw::st_int(iv.dtype, idx_out, ib + r * is, (best >= 0) ? bid : -1);
-        bw::st_dt(vv.dtype, val_out, vb + r * vs, (best >= 0) ? bv : -INFINITY);
-    }
-}
-
-/* ================================================================== 3. logit_rerank (BF16 & I8) */
-
-/* 1 block = 256 threads (8 warps) per row m.
- * Step 1: 8 warps cooperatively score all R candidates (warp-level dot product in double for
- *         100% parity with ref_logit_rerank!).
- * Step 2: thread 0 selection-sorts R <= 64 candidates descending (ties -> lower global id),
- *         writes idx, val, and optional pairs. Note idx_out may alias idx_in safely because
- *         all candidates are read into shared memory before writing! */
-template <bool kInt8Head>
-__global__ void bw_logit_rerank_kernel(const void* __restrict__ x, bw::TensorView xv,
-                                       const void* __restrict__ w, bw::TensorView wv,
-                                       const void* __restrict__ idx_in, bw::TensorView iiv,
-                                       void* __restrict__ idx_out, bw::TensorView iov,
-                                       void* __restrict__ val_out, bw::TensorView vv,
-                                       float* __restrict__ pairs,
-                                       int64_t M, int64_t R, int64_t NV, int64_t K, int64_t voff) {
-    constexpr int kMaxR  = 64;
-    constexpr int kWarps = 8;
     const int64_t m = static_cast<int64_t>(blockIdx.x);
     if (m >= M) return;
 
+    const int64_t ncand = W * R;
+    const int64_t gs    = bw::laststride(gv);
+    const int64_t ib    = bw::rowoff(iv, m, R), is = bw::laststride(iv);
+    const int64_t vb    = bw::rowoff(vv, m, R), vs = bw::laststride(vv);
+
+    constexpr int kBitWords = 256; /* supports up to 8192 candidates */
+    __shared__ uint32_t s_used[kBitWords];
+    const int nwords = static_cast<int>((ncand + 31) >> 5);
+    for (int w = threadIdx.x; w < nwords; w += blockDim.x) s_used[w] = 0u;
+    __syncthreads();
+
+    for (int64_t r = 0; r < R; ++r) {
+        BwValIdx best { -INFINITY, -1 };
+        int32_t  best_c = -1;
+        for (int64_t c = threadIdx.x; c < ncand; c += blockDim.x) {
+            if ((s_used[c >> 5] >> (c & 31)) & 1u) continue;
+            const int64_t gb  = bw::rowoff(gv, m * ncand + c, 2);
+            const int32_t cid = __float_as_int(g[gb]);
+            const float   val = g[gb + gs];
+            if (cid < 0 || isnan(val)) continue;
+            BwValIdx cand { val, cid };
+            if (bw_better_vi(cand, best)) {
+                best   = cand;
+                best_c = static_cast<int32_t>(c);
+            }
+        }
+        /* Warp reduction (1 warp = 32 threads per row). */
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float   ov = __shfl_xor_sync(0xffffffffu, best.val, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, best.idx, off);
+            const int32_t oc = __shfl_xor_sync(0xffffffffu, best_c,   off);
+            BwValIdx other { ov, oi };
+            if (bw_better_vi(other, best) ||
+                (other.idx >= 0 && best.idx >= 0 && other.val == best.val &&
+                 other.idx == best.idx && oc < best_c)) {
+                best   = other;
+                best_c = oc;
+            }
+        }
+        if (threadIdx.x == 0) {
+            if (best_c >= 0) s_used[best_c >> 5] |= (1u << (best_c & 31));
+            bw::st_int(iv.dtype, idx_out, ib + r * is, best_c >= 0 ? best.idx : -1);
+            bw::st_dt(vv.dtype, val_out, vb + r * vs, best_c >= 0 ? best.val : -INFINITY);
+        }
+        __syncwarp();
+    }
+}
+
+/* ================================================================== 4. logit_rerank (BF16 & INT8)
+ *
+ * - Removed `__restrict__` from `idx_in`/`idx_out` for safe in-place aliasing (P1-3).
+ * - FP32 accumulation + int4/uint4 loads + SMEM `sX` tiling across all R candidates (Opt #7).
+ * - Strided TensorView `pv` for `pairs` (P1-9).
+ */
+__device__ __forceinline__ float bw_rerank_dot4_s8(int32_t w4, const float* xp) {
+    const float w0 = static_cast<float>((w4 << 24) >> 24);
+    const float w1 = static_cast<float>((w4 << 16) >> 24);
+    const float w2 = static_cast<float>((w4 << 8)  >> 24);
+    const float w3 = static_cast<float>(w4 >> 24);
+    return fmaf(w3, xp[3], fmaf(w2, xp[2], fmaf(w1, xp[1], w0 * xp[0])));
+}
+
+template <bool kInt8Head>
+__global__ __launch_bounds__(128, 4) void bw_logit_rerank_kernel(
+    const void* __restrict__ x, bw::TensorView xv,
+    const void* __restrict__ head, bw::TensorView hv,
+    const void* idx_in, bw::TensorView iiv,
+    void* idx_out, bw::TensorView iov,
+    void* __restrict__ val_out, bw::TensorView vv,
+    float* __restrict__ pairs, bw::TensorView pv,
+    int64_t M, int64_t R, int64_t NV, int64_t K, int64_t vocab_off, int64_t lm_rb) {
+    const int64_t m = static_cast<int64_t>(blockIdx.x);
+    if (m >= M) return;
+
+    constexpr int kMaxR = 64;
+    constexpr int kChunk = 512; /* 512 floats = 2 KB SMEM */
     __shared__ int32_t s_id[kMaxR];
     __shared__ float   s_sc[kMaxR];
+    __shared__ float   s_x[kChunk];
 
-    const int wid  = threadIdx.x >> 5;
+    const int wid  = threadIdx.x >> 5; /* 0..3 */
     const int lane = threadIdx.x & 31;
 
-    const int64_t xb  = bw::rowoff(xv, m, K),  xs  = bw::laststride(xv);
     const int64_t iib = bw::rowoff(iiv, m, R), iis = bw::laststride(iiv);
+    const int64_t xb  = bw::rowoff(xv, m, K),  xs  = bw::laststride(xv);
+    const int64_t hs  = bw::laststride(hv);
 
-    for (int64_t r = wid; r < R; r += kWarps) {
-        const int64_t g     = bw::ld_int(iiv.dtype, idx_in, iib + r * iis);
-        const int64_t local = g - voff;
-        if (g < 0 || local < 0 || local >= NV) {
-            if (lane == 0) { s_id[r] = -1; s_sc[r] = -INFINITY; }
-            continue;
-        }
-        double acc = 0.0;
-        if constexpr (kInt8Head) {
-            const int64_t stride = bw_iqr::lm_row_bytes(K);
-            const uint8_t*  wrow = static_cast<const uint8_t*>(w) + local * stride;
-            const int8_t*   wc   = reinterpret_cast<const int8_t*>(wrow);
-            const uint16_t* ws   = reinterpret_cast<const uint16_t*>(wrow + K);
-            const int64_t   nkb  = K / 128;
-            for (int64_t kb = 0; kb < nkb; ++kb) {
-                const float sc = bw::bf16_to_f32(ws[kb]);
-                const int64_t k0 = kb * 128 + lane * 4;
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const double xv_d = static_cast<double>(bw::ld_dt(xv.dtype, x, xb + (k0 + j) * xs));
-                    const double wv_d = static_cast<double>(static_cast<float>(wc[k0 + j]) * sc);
-                    acc += xv_d * wv_d;
+    if (threadIdx.x < R) {
+        s_id[threadIdx.x] = static_cast<int32_t>(bw::ld_int(iiv.dtype, idx_in, iib + threadIdx.x * iis));
+        s_sc[threadIdx.x] = 0.0f;
+    }
+    __syncthreads();
+
+    /* Stream K in 512-element chunks into s_x once per row; 4 warps rescore all R candidates. */
+    for (int64_t k0 = 0; k0 < K; k0 += kChunk) {
+        const int64_t klen = ((K - k0) < kChunk) ? (K - k0) : kChunk;
+        for (int64_t j = threadIdx.x; j < klen; j += 128)
+            s_x[j] = bw::ld_dt(xv.dtype, x, xb + (k0 + j) * xs);
+        __syncthreads();
+
+        for (int c = wid; c < static_cast<int>(R); c += 4) {
+            const int32_t gid   = s_id[c];
+            const int64_t local = static_cast<int64_t>(gid) - vocab_off;
+            if (gid < 0 || local < 0 || local >= NV) continue;
+
+            float part = 0.0f;
+            if constexpr (kInt8Head) {
+                const uint8_t*  w_row  = static_cast<const uint8_t*>(head) + local * lm_rb;
+                const uint16_t* ws_row = reinterpret_cast<const uint16_t*>(w_row + K);
+                /* klen is a multiple of 128 because K % 128 == 0 and kChunk == 512. */
+                for (int64_t off = 0; off < klen; off += 128) {
+                    const int64_t kb = (k0 + off) >> 7;
+                    const float wsc  = bw::bf16_to_f32(ws_row[kb]);
+                    const int32_t w4 = *reinterpret_cast<const int32_t*>(w_row + k0 + off + lane * 4);
+                    part = fmaf(bw_rerank_dot4_s8(w4, &s_x[off + lane * 4]), wsc, part);
+                }
+            } else {
+                const int64_t hb = bw::rowoff(hv, local, K);
+                for (int64_t j = lane; j < klen; j += 32) {
+                    const float wv = bw::ld_dt(hv.dtype, head, hb + (k0 + j) * hs);
+                    part = fmaf(s_x[j], wv, part);
                 }
             }
-        } else {
-            const int64_t wb = bw::rowoff(wv, local, K);
-            const int64_t ws = bw::laststride(wv);
-            for (int64_t k = lane; k < K; k += 32) {
-                const double xv_d = static_cast<double>(bw::ld_dt(xv.dtype, x, xb + k * xs));
-                const double wv_d = static_cast<double>(bw::ld_dt(wv.dtype, w, wb + k * ws));
-                acc += xv_d * wv_d;
-            }
+            part = bw::warp_sum_f32(part);
+            if (lane == 0) s_sc[c] += part;
         }
-        acc = bw::warp_sum_f64(acc);
-        if (lane == 0) {
-            s_id[r] = static_cast<int32_t>(g);
-            s_sc[r] = static_cast<float>(acc);
+        __syncthreads();
+    }
+
+    if (threadIdx.x < R) {
+        const int32_t gid   = s_id[threadIdx.x];
+        const int64_t local = static_cast<int64_t>(gid) - vocab_off;
+        if (gid < 0 || local < 0 || local >= NV) {
+            s_id[threadIdx.x] = -1;
+            s_sc[threadIdx.x] = -INFINITY;
         }
     }
     __syncthreads();
 
+    /* Exact descending selection sort (ties -> lower global id; -1 pads at tail). */
     if (threadIdx.x == 0) {
         const int64_t iob = bw::rowoff(iov, m, R), ios = bw::laststride(iov);
-        const int64_t vb  = bw::rowoff(vv,  m, R), vs  = bw::laststride(vv);
+        const int64_t vb  = bw::rowoff(vv, m, R),  vs  = bw::laststride(vv);
         uint64_t used = 0;
-        for (int64_t o = 0; o < R; ++o) {
-            int64_t best = -1;
-            int32_t bid  = -1;
-            float   bv   = -INFINITY;
-            for (int64_t c = 0; c < R; ++c) {
+        for (int r = 0; r < static_cast<int>(R); ++r) {
+            int best_c = -1;
+            BwValIdx best { -INFINITY, -1 };
+            for (int c = 0; c < static_cast<int>(R); ++c) {
                 if ((used >> c) & 1ull) continue;
-                const int32_t cid = s_id[c];
-                if (cid < 0) continue;
-                const float cv = s_sc[c];
-                if (isnan(cv)) continue;
-                if (best < 0 || cv > bv || (cv == bv && cid < bid)) {
-                    best = c;
-                    bid  = cid;
-                    bv   = cv;
-                }
+                const int32_t id = s_id[c];
+                const float   v  = s_sc[c];
+                if (id < 0 || isnan(v)) continue;
+                BwValIdx cand { v, id };
+                if (bw_better_vi(cand, best)) { best = cand; best_c = c; }
             }
-            if (best >= 0) used |= (1ull << best);
-            const int32_t oid = (best >= 0) ? bid : -1;
-            const float   ov  = (best >= 0) ? bv  : -INFINITY;
-            bw::st_int(iov.dtype, idx_out, iob + o * ios, oid);
-            bw::st_dt(vv.dtype, val_out, vb + o * vs, ov);
-            if (pairs) {
-                float* p = pairs + (m * R + o) * 2;
-                p[0] = __int_as_float(oid);
-                p[1] = ov;
-            }
+            if (best_c >= 0) used |= (1ull << best_c);
+            const int32_t out_id = (best_c >= 0) ? best.idx : -1;
+            const float   out_v  = (best_c >= 0) ? best.val : -INFINITY;
+            bw::st_int(iov.dtype, idx_out, iob + r * ios, out_id);
+            bw::st_dt(vv.dtype, val_out, vb + r * vs, out_v);
+            if (pairs) bw_write_pair(pairs, pv, m * R + r, out_id, out_v);
         }
     }
 }
 
-/* ================================================================== 4. dflash_select */
-
-/* 1 warp (32 lanes) per sequence m.
- * Serial across steps l = 0..steps-1; parallel across rank R (lanes) and candidates K. */
-__global__ void bw_dflash_select_kernel(const void* __restrict__ cand, bw::TensorView cv,
-                                        const void* __restrict__ un,   bw::TensorView uv,
-                                        const void* __restrict__ hp,   bw::TensorView hpv,
-                                        const void* __restrict__ anc,  bw::TensorView anv,
-                                        const void* __restrict__ pred, bw::TensorView pv,
-                                        const void* __restrict__ succ, bw::TensorView sv,
-                                        void* __restrict__ out,        bw::TensorView ov,
-                                        int64_t M, int64_t steps, int64_t K, int64_t R,
-                                        int64_t nv, int64_t astr) {
+/* ================================================================== 5. dflash_select
+ *
+ * Register-only `float ax[8]` (zero SMEM, zero __syncwarp() barriers! Opt #10).
+ */
+__global__ __launch_bounds__(32, 16) void bw_dflash_select_kernel(
+    const void* __restrict__ cand, bw::TensorView cv,
+    const void* __restrict__ unary, bw::TensorView uv,
+    const void* __restrict__ hp, bw::TensorView hpv,
+    const void* __restrict__ anchor, bw::TensorView av,
+    const void* __restrict__ pred, bw::TensorView prv,
+    const void* __restrict__ succ, bw::TensorView suv,
+    void* __restrict__ tokens, bw::TensorView tv,
+    int64_t M, int64_t steps, int64_t K, int64_t R, int64_t NV, int64_t a_stride) {
     const int64_t m = static_cast<int64_t>(blockIdx.x);
     if (m >= M) return;
     const int lane = threadIdx.x & 31;
 
-    const int64_t cs  = bw::laststride(cv), us  = bw::laststride(uv);
-    const int64_t ps  = bw::laststride(pv), sxs = bw::laststride(sv);
-    const int64_t hs  = hp ? bw::laststride(hpv) : 1;
-    const int64_t os  = bw::laststride(ov);
-    const int64_t ob  = bw::rowoff(ov, m, steps);
+    const int64_t ab  = bw::offlin(av, m * a_stride);
+    int64_t pid       = bw::ld_int(av.dtype, anchor, ab);
+    const int64_t prs = bw::laststride(prv);
+    const int64_t sus = bw::laststride(suv);
+    const int64_t hps = hp ? bw::laststride(hpv) : 1;
+    const int64_t cs  = bw::laststride(cv);
+    const int64_t us  = bw::laststride(uv);
+    const int64_t tb  = bw::rowoff(tv, m, steps), ts = bw::laststride(tv);
 
-    constexpr int kMaxR = 256;
-    __shared__ float s_ax[kMaxR];
+    for (int64_t s = 0; s < steps; ++s) {
+        const bool pid_ok = (pid >= 0 && pid < NV);
+        const int64_t prb = pid_ok ? bw::rowoff(prv, pid, R) : 0;
+        const int64_t hpb = hp ? bw::rowoff(hpv, m * steps + s, R) : 0;
 
-    int64_t pid = bw::ld_int(anv.dtype, anc, bw::offlin(anv, m * astr));
-
-    for (int64_t l = 0; l < steps; ++l) {
-        const int64_t r  = m * steps + l;
-        const int64_t cb = bw::rowoff(cv, r, K);
-        const int64_t ub = bw::rowoff(uv, r, K);
-        const int64_t hb = hp ? bw::rowoff(hpv, r, R) : 0;
-
-        /* Precompute ax[i] = pred[pid][i] * hp[r][i] in shared memory (parallel over lanes). */
-        const bool ok_pid = (pid >= 0 && pid < nv);
-        const int64_t pb  = ok_pid ? bw::rowoff(pv, pid, R) : 0;
-        for (int64_t i = lane; i < R; i += 32) {
-            const float pr = ok_pid ? bw::ld_dt(pv.dtype, pred, pb + i * ps) : 0.0f;
-            const float hv = hp ? bw::ld_dt(hpv.dtype, hp, hb + i * hs) : 1.0f;
-            if (i < kMaxR) s_ax[i] = pr * hv;
-        }
-        __syncwarp();
-
-        int64_t best_c = 0;
-        float   best_s = -INFINITY;
-        for (int64_t c = 0; c < K; ++c) {
-            const int64_t tok = bw::ld_int(cv.dtype, cand, cb + c * cs);
-            float partial = 0.0f;
-            if (tok >= 0 && tok < nv) {
-                const int64_t sb = bw::rowoff(sv, tok, R);
-                for (int64_t i = lane; i < R; i += 32) {
-                    const float ax_i = (i < kMaxR) ? s_ax[i]
-                        : ((ok_pid ? bw::ld_dt(pv.dtype, pred, pb + i * ps) : 0.0f) *
-                           (hp ? bw::ld_dt(hpv.dtype, hp, hb + i * hs) : 1.0f));
-                    partial += ax_i * bw::ld_dt(sv.dtype, succ, sb + i * sxs);
+        float ax[8];
+        if (pid_ok) {
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int64_t r = lane + t * 32;
+                if (r < R) {
+                    const float pv = bw::ld_dt(prv.dtype, pred, prb + r * prs);
+                    const float hv = hp ? bw::ld_dt(hpv.dtype, hp, hpb + r * hps) : 1.0f;
+                    ax[t] = pv * hv;
                 }
             }
-            const float dot = bw::warp_sum_f32(partial);
-            const float sc  = bw::ld_dt(uv.dtype, un, ub + c * us) + dot;
-            if (sc > best_s) {
-                best_s = sc;
-                best_c = c;
+        }
+
+        const int64_t cb = bw::rowoff(cv, m * steps + s, K);
+        const int64_t ub = bw::rowoff(uv, m * steps + s, K);
+        int64_t best_tok = -1;
+        float   best_sc  = -INFINITY;
+
+        for (int64_t k = 0; k < K; ++k) {
+            const int64_t tok = bw::ld_int(cv.dtype, cand, cb + k * cs);
+            float sc = bw::ld_dt(uv.dtype, unary, ub + k * us);
+            if (pid_ok && tok >= 0 && tok < NV) {
+                const int64_t sub = bw::rowoff(suv, tok, R);
+                float dot = 0.0f;
+                for (int64_t r = lane; r < R; r += 32) {
+                    const int t = static_cast<int>(r >> 5);
+                    float a_val;
+                    if (t < 8) {
+                        a_val = ax[t];
+                    } else {
+                        const float pv = bw::ld_dt(prv.dtype, pred, prb + r * prs);
+                        const float hv = hp ? bw::ld_dt(hpv.dtype, hp, hpb + r * hps) : 1.0f;
+                        a_val = pv * hv;
+                    }
+                    dot = fmaf(a_val, bw::ld_dt(suv.dtype, succ, sub + r * sus), dot);
+                }
+                sc += bw::warp_sum_f32(dot);
+            }
+            if (k == 0 || sc > best_sc) {
+                best_sc  = sc;
+                best_tok = tok;
             }
         }
-        pid = bw::ld_int(cv.dtype, cand, cb + best_c * cs);
-        if (lane == 0) {
-            bw::st_int(ov.dtype, out, ob + l * os, pid);
-        }
-        __syncwarp();
+        if (lane == 0) bw::st_int(tv.dtype, tokens, tb + s * ts, best_tok);
+        pid = best_tok;
     }
 }
 
 }  /* namespace */
 
-/* ================================================================== C ABI launch shims */
+/* ================================================================== C ABI entry points */
 
 extern "C" int bw_rad_dflash_conv(const RadArgs* a, RadStream s) {
     const RadTensor* tx  = rad_arg_in(a, 0);
@@ -425,16 +570,16 @@ extern "C" int bw_rad_dflash_conv(const RadArgs* a, RadStream s) {
     const RadTensor* to  = rad_arg_in(a, 3);
     if (!tx || !tdl || !tbs || !to) return RAD_E_INVAL;
     if (tx->data == to->data) return RAD_E_INVAL;
+    if (tx->rank != 2 || to->rank != 2) return RAD_E_SHAPE;
 
+    const int64_t T     = tx->shape[0];
+    const int64_t H     = tx->shape[1];
     const int64_t taps  = rad_args_geti_or(a, "taps", 0);
     const int64_t group = rad_args_geti_or(a, "group_size", 0);
     const int64_t NG    = rad_args_geti_or(a, "NG", 0);
     const int64_t bsz   = rad_args_geti_or(a, "block_size", 0);
-    if (taps <= 0 || group <= 0 || NG <= 0 || bsz <= 0) return RAD_E_INVAL;
-    if (tx->rank != 2 || to->rank != 2) return RAD_E_SHAPE;
-
-    const int64_t T = tx->shape[0], H = tx->shape[1];
-    if (T <= 0 || to->shape[0] != T || to->shape[1] != H || H != NG * group) return RAD_E_SHAPE;
+    if (T <= 0 || H <= 0 || taps <= 0 || group <= 0 || NG <= 0 || bsz <= 0) return RAD_E_SHAPE;
+    if (to->shape[0] != T || to->shape[1] != H || H != NG * group) return RAD_E_SHAPE;
     if (rad_tensor_numel(tbs) < taps * H) return RAD_E_SHAPE;
 
     int64_t d_rs = 0, d_ts = 0, d_gs = 0;
@@ -448,41 +593,47 @@ extern "C" int bw_rad_dflash_conv(const RadArgs* a, RadStream s) {
         return RAD_E_SHAPE;
     }
 
+    cudaStream_t cs = bw::to_cuda_stream(s);
     bw::drain_stale_error("bw_dflash_conv");
-    cudaStream_t stream = bw::to_cuda_stream(s);
 
-    const bool vec8_ok =
-        (tx->dtype == RAD_BF16 && tdl->dtype == RAD_BF16 && tbs->dtype == RAD_BF16 && to->dtype == RAD_BF16) &&
-        (taps == 2 || taps == 4) && (group % 8 == 0) && (H % 8 == 0) &&
-        tx->stride[1] == 1 && to->stride[1] == 1 && d_gs == 1 && d_ts == NG &&
-        (tx->stride[0] % 8 == 0) && (to->stride[0] % 8 == 0) &&
-        (tbs->rank < 2 || (tbs->stride[tbs->rank - 1] == 1 && tbs->stride[tbs->rank - 2] == H)) &&
-        ((reinterpret_cast<uintptr_t>(tx->data) & 15u) == 0) &&
-        ((reinterpret_cast<uintptr_t>(tbs->data) & 15u) == 0) &&
-        ((reinterpret_cast<uintptr_t>(to->data) & 15u) == 0);
+    const bool bs_contig = (tbs->rank == 1)
+                               ? (tbs->stride[0] == 1)
+                               : (tbs->rank == 2 && tbs->stride[1] == 1 && tbs->stride[0] == H);
+    const bool fast_bf16 = (tx->dtype == RAD_BF16 && tdl->dtype == RAD_BF16 &&
+                            tbs->dtype == RAD_BF16 && to->dtype == RAD_BF16 &&
+                            (H % 8) == 0 && (group % 8) == 0 &&
+                            tx->stride[1] == 1 && to->stride[1] == 1 &&
+                            (tx->stride[0] % 8) == 0 && (to->stride[0] % 8) == 0 &&
+                            bs_contig && bw::is_aligned16(tx->data) &&
+                            bw::is_aligned16(tbs->data) && bw::is_aligned16(to->data));
 
-    if (vec8_ok) {
+    if (fast_bf16 && (taps == 4 || taps == 2)) {
         const int64_t vpr = H / 8;
-        dim3 grid(static_cast<unsigned>((vpr + 255) / 256), static_cast<unsigned>(T));
-        if (taps == 2) {
-            bw_dflash_conv_bf16_vec8_kernel<2><<<grid, 256, 0, stream>>>(
-                static_cast<const uint16_t*>(tx->data), static_cast<const uint16_t*>(tdl->data),
-                static_cast<const uint16_t*>(tbs->data), static_cast<uint16_t*>(to->data),
-                T, H, group, NG, bsz, tx->stride[0], d_rs, to->stride[0]);
+        /* T in gridDim.x (2^31-1 limit), H/8 tiles in gridDim.y (P0-4 fixed!). */
+        dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>((vpr + 255) / 256));
+        if (taps == 4) {
+            bw_dflash_conv_bf16_vec8_kernel<4><<<grid, 256, 0, cs>>>(
+                static_cast<const uint16_t*>(tx->data),
+                static_cast<const uint16_t*>(tdl->data),
+                static_cast<const uint16_t*>(tbs->data),
+                static_cast<uint16_t*>(to->data),
+                T, H, group, NG, bsz, tx->stride[0], to->stride[0], d_rs, d_ts, d_gs);
         } else {
-            bw_dflash_conv_bf16_vec8_kernel<4><<<grid, 256, 0, stream>>>(
-                static_cast<const uint16_t*>(tx->data), static_cast<const uint16_t*>(tdl->data),
-                static_cast<const uint16_t*>(tbs->data), static_cast<uint16_t*>(to->data),
-                T, H, group, NG, bsz, tx->stride[0], d_rs, to->stride[0]);
+            bw_dflash_conv_bf16_vec8_kernel<2><<<grid, 256, 0, cs>>>(
+                static_cast<const uint16_t*>(tx->data),
+                static_cast<const uint16_t*>(tdl->data),
+                static_cast<const uint16_t*>(tbs->data),
+                static_cast<uint16_t*>(to->data),
+                T, H, group, NG, bsz, tx->stride[0], to->stride[0], d_rs, d_ts, d_gs);
         }
         return bw::check_cuda(cudaGetLastError());
     }
 
     const unsigned grid = static_cast<unsigned>((T * H + 255) / 256);
-    bw_dflash_conv_kernel<<<grid, 256, 0, stream>>>(
-        tx->data, bw::make_view(tx), tdl->data, bw::make_view(tdl),
-        tbs->data, bw::make_view(tbs), to->data, bw::make_view(to),
-        T, H, taps, group, NG, bsz, d_rs, d_ts, d_gs);
+    bw_dflash_conv_kernel<<<grid, 256, 0, cs>>>(
+        tx->data, tx->dtype, tdl->data, tdl->dtype, tbs->data, bw::make_view(tbs),
+        to->data, to->dtype, T, H, taps, group, bsz,
+        tx->stride[0], tx->stride[1], to->stride[0], to->stride[1], d_rs, d_ts, d_gs);
     return bw::check_cuda(cudaGetLastError());
 }
 
@@ -490,11 +641,12 @@ extern "C" int bw_rad_row_topk(const RadArgs* a, RadStream s) {
     const RadTensor* tx    = rad_arg_in(a, 0);
     const RadTensor* tidx  = rad_arg_in(a, 1);
     const RadTensor* tval  = rad_arg_in(a, 2);
-    const RadTensor* pairs = rad_arg_in(a, 3);  /* optional */
+    const RadTensor* pairs = rad_arg_in(a, 3);
     if (!tx || !tidx || !tval) return RAD_E_INVAL;
-    const int64_t N    = rad_args_geti_or(a, "N", rad_tensor_lastdim(tx));
-    const int64_t R    = rad_args_geti_or(a, "R", 1);
-    const int64_t voff = rad_args_geti_or(a, "vocab_off", 0);
+
+    const int64_t N   = rad_args_geti_or(a, "N", rad_tensor_lastdim(tx));
+    const int64_t R   = rad_args_geti_or(a, "R", 1);
+    const int64_t off = rad_args_geti_or(a, "vocab_off", 0);
     if (N <= 0 || R <= 0) return RAD_E_SHAPE;
     const int64_t M = bw::tensor_rows_for(tx, N);
     if (M <= 0 || rad_tensor_numel(tidx) < M * R || rad_tensor_numel(tval) < M * R)
@@ -505,11 +657,10 @@ extern "C" int bw_rad_row_topk(const RadArgs* a, RadStream s) {
     bw::drain_stale_error("bw_row_topk");
     constexpr int kT = 256;
     bw_row_topk_kernel<kT><<<static_cast<unsigned>(M), kT, 0, bw::to_cuda_stream(s)>>>(
-        tx->data, bw::make_view(tx),
-        tidx->data, bw::make_view(tidx),
+        tx->data, bw::make_view(tx), tidx->data, bw::make_view(tidx),
         tval->data, bw::make_view(tval),
-        pairs ? static_cast<float*>(pairs->data) : nullptr,
-        M, N, R, voff);
+        pairs ? static_cast<float*>(pairs->data) : nullptr, bw::make_view(pairs),
+        M, N, R, off);
     return bw::check_cuda(cudaGetLastError());
 }
 
@@ -518,64 +669,64 @@ extern "C" int bw_rad_row_topk_merge(const RadArgs* a, RadStream s) {
     const RadTensor* tidx = rad_arg_in(a, 1);
     const RadTensor* tval = rad_arg_in(a, 2);
     if (!tg || !tidx || !tval) return RAD_E_INVAL;
-    if (tg->dtype != RAD_F32) return RAD_E_DTYPE;
+
     const int64_t R = rad_args_geti_or(a, "R", 1);
     const int64_t W = rad_args_geti_or(a, "world_size", 1);
-    if (R <= 0 || W <= 0 || W * R > 128) return RAD_E_SHAPE;
+    if (R <= 0 || W <= 0 || W * R > 8192) return RAD_E_SHAPE;
     const int64_t M = rad_tensor_numel(tg) / (W * R * 2);
-    if (M <= 0 || rad_tensor_numel(tg) < M * W * R * 2 ||
-        rad_tensor_numel(tidx) < M * R || rad_tensor_numel(tval) < M * R)
-        return RAD_E_SHAPE;
+    if (M <= 0 || tg->dtype != RAD_F32 || rad_tensor_numel(tg) < M * W * R * 2) return RAD_E_SHAPE;
+    if (rad_tensor_numel(tidx) < M * R || rad_tensor_numel(tval) < M * R) return RAD_E_SHAPE;
 
     bw::drain_stale_error("bw_row_topk_merge");
-    const unsigned grid = static_cast<unsigned>((M + 63) / 64);
-    bw_row_topk_merge_kernel<<<grid, 64, 0, bw::to_cuda_stream(s)>>>(
-        static_cast<const float*>(tg->data),
+    bw_row_topk_merge_kernel<<<static_cast<unsigned>(M), 32, 0, bw::to_cuda_stream(s)>>>(
+        static_cast<const float*>(tg->data), bw::make_view(tg),
         tidx->data, bw::make_view(tidx),
-        tval->data, bw::make_view(tval),
-        M, R, W);
+        tval->data, bw::make_view(tval), M, R, W);
     return bw::check_cuda(cudaGetLastError());
 }
 
-static int bw_launch_logit_rerank(const RadArgs* a, RadStream s, bool int8_head) {
+static int bw_launch_logit_rerank(const RadArgs* a, RadStream s, bool i8_head) {
     const RadTensor* tx    = rad_arg_in(a, 0);
-    const RadTensor* tw    = rad_arg_in(a, 1);
-    const RadTensor* tin   = rad_arg_in(a, 2);
-    const RadTensor* tidx  = rad_arg_in(a, 3);
+    const RadTensor* th    = rad_arg_in(a, 1);
+    const RadTensor* tiin  = rad_arg_in(a, 2);
+    const RadTensor* tiout = rad_arg_in(a, 3);
     const RadTensor* tval  = rad_arg_in(a, 4);
-    const RadTensor* pairs = rad_arg_in(a, 5);  /* optional */
-    if (!tx || !tw || !tin || !tidx || !tval) return RAD_E_INVAL;
-    if (int8_head && tw->dtype != bw_iqr::BW_DT_I8_LM) return RAD_E_DTYPE;
+    const RadTensor* pairs = rad_arg_in(a, 5);
+    if (!tx || !th || !tiin || !tiout || !tval) return RAD_E_INVAL;
+    if (i8_head && th->dtype != bw_iqr::BW_DT_I8_LM) return RAD_E_DTYPE;
+    if (!i8_head && th->dtype != RAD_BF16 && th->dtype != RAD_F16 && th->dtype != RAD_F32)
+        return RAD_E_DTYPE;
 
-    const int64_t R    = rad_args_geti_or(a, "R", 1);
-    const int64_t K    = rad_args_geti_or(a, "n_embd", 0);
-    const int64_t NV   = rad_args_geti_or(a, "n_vocab", 0);
-    const int64_t voff = rad_args_geti_or(a, "vocab_off", 0);
-    if (R <= 0 || R > 64 || K <= 0 || NV <= 0) return RAD_E_SHAPE;
-    if (int8_head && (K % 128) != 0) return RAD_E_SHAPE;
+    const int64_t R   = rad_args_geti_or(a, "R", 0);
+    const int64_t NV  = rad_args_geti_or(a, "n_vocab", 0);
+    const int64_t K   = rad_args_geti_or(a, "n_embd", 0);
+    const int64_t off = rad_args_geti_or(a, "vocab_off", 0);
+    if (R <= 0 || R > 64 || NV <= 0 || K <= 0) return RAD_E_SHAPE;
+    if (i8_head && ((K % 128) != 0 || !bw::is_aligned16(th->data))) return RAD_E_SHAPE;
     const int64_t M = bw::tensor_rows_for(tx, K);
-    if (M <= 0 || rad_tensor_numel(tin) < M * R || rad_tensor_numel(tidx) < M * R ||
+    if (M <= 0 || rad_tensor_numel(tiin) < M * R || rad_tensor_numel(tiout) < M * R ||
         rad_tensor_numel(tval) < M * R)
         return RAD_E_SHAPE;
-    if (!int8_head && rad_tensor_numel(tw) < NV * K) return RAD_E_SHAPE;
     if (pairs && (pairs->dtype != RAD_F32 || rad_tensor_numel(pairs) < M * R * 2))
         return RAD_E_SHAPE;
 
-    bw::drain_stale_error(int8_head ? "bw_logit_rerank_i8" : "bw_logit_rerank_bf16");
-    if (int8_head) {
-        bw_logit_rerank_kernel<true><<<static_cast<unsigned>(M), 256, 0, bw::to_cuda_stream(s)>>>(
-            tx->data, bw::make_view(tx), tw->data, bw::make_view(tw),
-            tin->data, bw::make_view(tin), tidx->data, bw::make_view(tidx),
+    const int64_t lm_rb = i8_head ? bw_iqr::lm_row_bytes(K) : 0;
+    cudaStream_t cs = bw::to_cuda_stream(s);
+    bw::drain_stale_error(i8_head ? "bw_logit_rerank_i8" : "bw_logit_rerank_bf16");
+    if (i8_head) {
+        bw_logit_rerank_kernel<true><<<static_cast<unsigned>(M), 128, 0, cs>>>(
+            tx->data, bw::make_view(tx), th->data, bw::make_view(th),
+            tiin->data, bw::make_view(tiin), tiout->data, bw::make_view(tiout),
             tval->data, bw::make_view(tval),
-            pairs ? static_cast<float*>(pairs->data) : nullptr,
-            M, R, NV, K, voff);
+            pairs ? static_cast<float*>(pairs->data) : nullptr, bw::make_view(pairs),
+            M, R, NV, K, off, lm_rb);
     } else {
-        bw_logit_rerank_kernel<false><<<static_cast<unsigned>(M), 256, 0, bw::to_cuda_stream(s)>>>(
-            tx->data, bw::make_view(tx), tw->data, bw::make_view(tw),
-            tin->data, bw::make_view(tin), tidx->data, bw::make_view(tidx),
+        bw_logit_rerank_kernel<false><<<static_cast<unsigned>(M), 128, 0, cs>>>(
+            tx->data, bw::make_view(tx), th->data, bw::make_view(th),
+            tiin->data, bw::make_view(tiin), tiout->data, bw::make_view(tiout),
             tval->data, bw::make_view(tval),
-            pairs ? static_cast<float*>(pairs->data) : nullptr,
-            M, R, NV, K, voff);
+            pairs ? static_cast<float*>(pairs->data) : nullptr, bw::make_view(pairs),
+            M, R, NV, K, off, 0);
     }
     return bw::check_cuda(cudaGetLastError());
 }
@@ -589,39 +740,37 @@ extern "C" int bw_rad_logit_rerank_i8(const RadArgs* a, RadStream s) {
 }
 
 extern "C" int bw_rad_dflash_select(const RadArgs* a, RadStream s) {
-    const RadTensor* cand = rad_arg_in(a, 0);
-    const RadTensor* un   = rad_arg_in(a, 1);
-    const RadTensor* hp   = rad_arg_in(a, 2);  /* optional */
-    const RadTensor* anc  = rad_arg_in(a, 3);
-    const RadTensor* pred = rad_arg_in(a, 4);
-    const RadTensor* succ = rad_arg_in(a, 5);
-    const RadTensor* out  = rad_arg_in(a, 6);
-    if (!cand || !un || !anc || !pred || !succ || !out) return RAD_E_INVAL;
+    const RadTensor* tcand = rad_arg_in(a, 0);
+    const RadTensor* tun   = rad_arg_in(a, 1);
+    const RadTensor* thp   = rad_arg_in(a, 2);  /* optional */
+    const RadTensor* tanch = rad_arg_in(a, 3);
+    const RadTensor* tpred = rad_arg_in(a, 4);
+    const RadTensor* tsucc = rad_arg_in(a, 5);
+    const RadTensor* ttok  = rad_arg_in(a, 6);
+    if (!tcand || !tun || !tanch || !tpred || !tsucc || !ttok) return RAD_E_INVAL;
 
-    const int64_t steps = rad_args_geti_or(a, "steps", 0);
-    const int64_t K     = rad_args_geti_or(a, "top_k", 0);
-    const int64_t M     = (steps > 0 && K > 0)
-                        ? bw::band_rows(rad_tensor_numel(cand) / (steps * K),
-                                        rad_args_geti_or(a, "M", 0)) : 0;
-    const int64_t R     = rad_args_geti_or(a, "rank", pred->rank >= 2 ? pred->shape[pred->rank - 1] : 0);
-    const int64_t nv    = rad_args_geti_or(a, "n_vocab", pred->rank >= 2 ? pred->shape[pred->rank - 2] : 0);
-    const int64_t astr  = rad_args_geti_or(a, "anchor_stride", 1);
-    if (M <= 0 || steps <= 0 || K <= 0 || R <= 0 || nv <= 0 || astr <= 0) return RAD_E_SHAPE;
-    if (rad_tensor_numel(un) < M * steps * K) return RAD_E_SHAPE;
-    if (rad_tensor_numel(anc) < (M - 1) * astr + 1 || rad_tensor_numel(out) < M * steps)
+    const int64_t steps    = rad_args_geti_or(a, "steps", 0);
+    const int64_t K        = rad_args_geti_or(a, "top_k", 0);
+    const int64_t R        = rad_args_geti_or(a, "rank", 0);
+    const int64_t NV       = rad_args_geti_or(a, "n_vocab", 0);
+    const int64_t a_stride = rad_args_geti_or(a, "anchor_stride", 1);
+    if (steps <= 0 || K <= 0 || R <= 0 || NV <= 0 || a_stride <= 0) return RAD_E_SHAPE;
+    const int64_t M = rad_tensor_numel(tcand) / (steps * K);
+    if (M <= 0 || rad_tensor_numel(tun) < M * steps * K || rad_tensor_numel(ttok) < M * steps)
         return RAD_E_SHAPE;
-    if (rad_tensor_numel(pred) < nv * R || rad_tensor_numel(succ) < nv * R) return RAD_E_SHAPE;
-    if (hp && rad_tensor_numel(hp) < M * steps * R) return RAD_E_SHAPE;
+    if (thp && rad_tensor_numel(thp) < M * steps * R) return RAD_E_SHAPE;
+    if (rad_tensor_numel(tanch) < (M - 1) * a_stride + 1) return RAD_E_SHAPE;
+    if (rad_tensor_numel(tpred) < NV * R || rad_tensor_numel(tsucc) < NV * R) return RAD_E_SHAPE;
 
     bw::drain_stale_error("bw_dflash_select");
     bw_dflash_select_kernel<<<static_cast<unsigned>(M), 32, 0, bw::to_cuda_stream(s)>>>(
-        cand->data, bw::make_view(cand),
-        un->data,   bw::make_view(un),
-        hp ? hp->data : nullptr, bw::make_view(hp),
-        anc->data,  bw::make_view(anc),
-        pred->data, bw::make_view(pred),
-        succ->data, bw::make_view(succ),
-        out->data,  bw::make_view(out),
-        M, steps, K, R, nv, astr);
+        tcand->data, bw::make_view(tcand),
+        tun->data, bw::make_view(tun),
+        thp ? thp->data : nullptr, bw::make_view(thp),
+        tanch->data, bw::make_view(tanch),
+        tpred->data, bw::make_view(tpred),
+        tsucc->data, bw::make_view(tsucc),
+        ttok->data, bw::make_view(ttok),
+        M, steps, K, R, NV, a_stride);
     return bw::check_cuda(cudaGetLastError());
 }

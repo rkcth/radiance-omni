@@ -215,7 +215,7 @@ bool iqr_classify(const RadEncoding* enc, const char* tr, Form* f, int64_t* entr
         const int lrun = log2_exact(tp->block[0]);
         const int lrb  = tp->block[1] > 1 ? log2_exact(tp->block[1]) : 0;
         if (tp->kind != RAD_PLANE_TABLE || tp->dtype != RAD_I8 || tp->extent[1] != 1 || L <= b ||
-            L > (mp ? 16 : 14) || lrun < 4 || lrb < 0 || lrb > lrun)
+            L > (mp ? 16 : 14) || lrun < 4 || lrun > 15 || lrb < 0 || lrb > 7 || lrb > lrun)
             return false;
         f->kind  = mp ? kTrellisMad : kTrellis;
         f->bits  = static_cast<uint32_t>(b);
@@ -321,7 +321,8 @@ int iqr_weight_view(const RadParam* p, int n_p, const RadEncoding* enc, const in
     const char* d = pgets(p, n_p, "dtype");
     const bool rot = d && std::strcmp(d, "i8a8h") == 0;
     if (!iqr_classify(enc, rot ? "fwht128" : "", f, entries) || !built(word(*f))) return RAD_E_DTYPE;
-    if (!iqr_planes_of(enc, sel, pl, n, v) || !v->codes) return RAD_E_SHAPE;
+    if (!iqr_planes_of(enc, sel, pl, n, v) || !v->codes || v->scale || v->scale2 || v->colf)
+        return RAD_E_SHAPE;
     const bool aux = f->kind != kSigned;
     if (aux != (v->aux != nullptr) || (f->kind == kTrellisMad) != (v->mad != nullptr))
         return RAD_E_SHAPE;
@@ -340,7 +341,8 @@ int iqr_scale_view(const RadParam* p, int n_p, const RadEncoding* enc, const int
     const bool rot = d && std::strcmp(d, "i8a8h") == 0;
     int64_t entries = 0;
     if (!iqr_classify(enc, rot ? "fwht128" : "", f, &entries) || !built(word(*f))) return RAD_E_DTYPE;
-    if (!iqr_planes_of(enc, sel, pl, n, v) || !v->scale || v->codes || v->aux) return RAD_E_SHAPE;
+    if (!iqr_planes_of(enc, sel, pl, n, v) || !v->scale || v->codes || v->aux || v->mad)
+        return RAD_E_SHAPE;
     if (f->scale == kRowF32) {
         if (v->scale2 || !dims2(*v->scale, g->N, 1)) return RAD_E_SHAPE;
         if (v->colf && !dims2(*v->colf, 1, g->nkb)) return RAD_E_SHAPE;
@@ -803,7 +805,7 @@ int bw_rad_relayout_iqr(const RadParam* p, int n_p, int operand, const RadEncodi
     if (operand == Q_BSCALE) {
         const int rc = iqr_scale_view(p, n_p, enc, sel, pl, n, &g, &f, &v);
         if (rc != RAD_OK) return rc;
-        if (v.scale2 && !v.scale2->data) return RAD_E_SHAPE;
+        if ((v.scale2 && !v.scale2->data) || (v.colf && !v.colf->data)) return RAD_E_SHAPE;
         return iqr_scale_relayout(f, g, v, static_cast<uint8_t*>(dst), dst_bytes);
     }
     return RAD_E_UNSUPPORTED;
@@ -825,7 +827,7 @@ int bw_rad_unrelayout_iqr(const RadParam* p, int n_p, int operand, const RadEnco
     if (operand == Q_BSCALE) {
         const int rc = iqr_scale_view(p, n_p, enc, sel, pl, n, &g, &f, &v);
         if (rc != RAD_OK) return rc;
-        if (v.scale2 && !v.scale2->data) return RAD_E_SHAPE;
+        if ((v.scale2 && !v.scale2->data) || (v.colf && !v.colf->data)) return RAD_E_SHAPE;
         return iqr_scale_unrelayout(f, g, v, static_cast<const uint8_t*>(src), src_bytes);
     }
     return RAD_E_UNSUPPORTED;
@@ -986,19 +988,19 @@ int bw_rad_relayout_w8a8(const RadParam* p, int n_p, int operand, const RadEncod
         std::memcpy(dst, pl[0].data, static_cast<size_t>(L.bytes));
         return RAD_OK;
     }
-    /* Reorder i8 codes to i8_step_pos order (swap dwords 1 and 2 of every 16-byte chunk). */
-    const uint32_t* s = static_cast<const uint32_t*>(pl[0].data);
-    uint32_t* d       = static_cast<uint32_t*>(dst);
-    const int64_t dw  = K / 4;
+    /* Reorder i8 codes to i8_step_pos order (swap dwords 1 and 2 of every 16-byte chunk)
+     * via memcpy so unaligned host pointers have zero UB. */
+    const uint8_t* s = static_cast<const uint8_t*>(pl[0].data);
+    uint8_t* d       = static_cast<uint8_t*>(dst);
     par_for(N, 512, [&](int64_t lo, int64_t hi) {
         for (int64_t r = lo; r < hi; ++r) {
-            const uint32_t* sr = s + r * dw;
-            uint32_t*       dr = d + r * dw;
-            for (int64_t c = 0; c < dw; c += 4) {
-                dr[c + 0] = sr[c + 0];
-                dr[c + 1] = sr[c + 2];
-                dr[c + 2] = sr[c + 1];
-                dr[c + 3] = sr[c + 3];
+            const uint8_t* sr = s + r * K;
+            uint8_t*       dr = d + r * K;
+            for (int64_t c = 0; c < K; c += 16) {
+                std::memcpy(dr + c + 0,  sr + c + 0,  4);
+                std::memcpy(dr + c + 4,  sr + c + 8,  4);
+                std::memcpy(dr + c + 8,  sr + c + 4,  4);
+                std::memcpy(dr + c + 12, sr + c + 12, 4);
             }
         }
     });
@@ -1017,17 +1019,16 @@ int bw_rad_unrelayout_w8a8(const RadParam* p, int n_p, int operand, const RadEnc
         std::memcpy(pl[0].data, src, static_cast<size_t>(L.bytes));
         return RAD_OK;
     }
-    const uint32_t* s = static_cast<const uint32_t*>(src);
-    uint32_t* d       = static_cast<uint32_t*>(pl[0].data);
-    const int64_t dw  = K / 4;
+    const uint8_t* s = static_cast<const uint8_t*>(src);
+    uint8_t* d       = static_cast<uint8_t*>(pl[0].data);
     for (int64_t r = 0; r < N; ++r) {
-        const uint32_t* sr = s + r * dw;
-        uint32_t*       dr = d + r * dw;
-        for (int64_t c = 0; c < dw; c += 4) {
-            dr[c + 0] = sr[c + 0];
-            dr[c + 1] = sr[c + 2];
-            dr[c + 2] = sr[c + 1];
-            dr[c + 3] = sr[c + 3];
+        const uint8_t* sr = s + r * K;
+        uint8_t*       dr = d + r * K;
+        for (int64_t c = 0; c < K; c += 16) {
+            std::memcpy(dr + c + 0,  sr + c + 0,  4);
+            std::memcpy(dr + c + 4,  sr + c + 8,  4);
+            std::memcpy(dr + c + 8,  sr + c + 4,  4);
+            std::memcpy(dr + c + 12, sr + c + 12, 4);
         }
     }
     return RAD_OK;

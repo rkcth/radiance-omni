@@ -375,3 +375,280 @@ extern "C" int bw_rad_kv_store(const RadArgs* a, RadStream s) {
     }
     return bw::check_cuda(cudaGetLastError());
 }
+
+/* ================================================================== fused qkv_norm_rope_kv_store
+ *
+ * Register-resident 1-warp-per-(row, head) kernel for head_dim == 128 (Ripple-65B & standard
+ * transformers): fuses Q RMSNorm, K RMSNorm, optional weightless V RMSNorm / v_from_k, NeoX RoPE
+ * (or NoPE when rotary_dim == 0), and paged KV store (bf16, f16, fp8_e4m3, or i8) into ONE launch!
+ */
+namespace {
+
+__global__ __launch_bounds__(128, 6) void bw_qkv_norm_rope_kv_store_hd128_kernel(
+    void* q, void* k, void* v,
+    const void* positions, bw::TensorView pos_v,
+    const void* q_w, bw::TensorView qw_v,
+    const void* k_w, bw::TensorView kw_v,
+    const void* slot_mapping, bw::TensorView sm_v,
+    void* kv_cache,
+    int64_t rows, int64_t n_head, int64_t n_head_kv,
+    int64_t rotary_dim, int64_t den, float theta, float rscale,
+    float eps, float wadd, int v_from_k, int v_norm,
+    int64_t q_rs, int64_t q_hs, int64_t q_ds, uint32_t q_dt,
+    int64_t k_rs, int64_t k_hs, int64_t k_ds, uint32_t k_dt,
+    int64_t v_rs, int64_t v_hs, int64_t v_ds, uint32_t v_dt,
+    int64_t block_size, int64_t n_blocks,
+    int64_t sb, int64_t sh, int64_t so, int64_t sd, uint32_t kv_dt,
+    float k_inv_scale, float v_inv_scale) {
+    const int64_t total_h = n_head + n_head_kv;
+    const int64_t wid = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const int lane    = threadIdx.x & 31;
+    if (wid >= rows * total_h) return;
+
+    const int64_t r = wid / total_h;
+    const int64_t h = wid % total_h;
+
+    /* NeoX pairs are in-lane: (i0, i2) = (lane, lane+64) and (i1, i3) = (lane+32, lane+96)! */
+    const int i0 = lane;
+    const int i1 = lane + 32;
+    const int i2 = lane + 64;
+    const int i3 = lane + 96;
+    const int half_rot = static_cast<int>(rotary_dim >> 1);
+
+    auto load_pos = [&]() -> float {
+        const uint32_t dt = pos_v.dtype;
+        const int64_t off = bw::offlin(pos_v, r);
+        const bool is_flt = (dt == RAD_F32 || dt == RAD_BF16 || dt == RAD_F16);
+        const float raw = is_flt ? bw::ld_dt(dt, positions, off)
+                                 : static_cast<float>(bw::ld_int(dt, positions, off));
+        return raw / ((rscale != 0.0f) ? rscale : 1.0f);
+    };
+
+    auto apply_neox = [&](float& a0, float& a1, float& a2, float& a3, float pos_val) {
+        if (half_rot <= 0) return;
+        if (i0 < half_rot) {
+            const float inv = 1.0f / static_cast<float>(
+                pow(static_cast<double>(theta), static_cast<double>(2 * i0) / static_cast<double>(den)));
+            const double ang = static_cast<double>(pos_val * inv);
+            const float cs = static_cast<float>(cos(ang));
+            const float sn = static_cast<float>(sin(ang));
+            const float n0 = a0 * cs - a2 * sn;
+            const float n2 = a0 * sn + a2 * cs;
+            a0 = n0; a2 = n2;
+        }
+        if (i1 < half_rot) {
+            const float inv = 1.0f / static_cast<float>(
+                pow(static_cast<double>(theta), static_cast<double>(2 * i1) / static_cast<double>(den)));
+            const double ang = static_cast<double>(pos_val * inv);
+            const float cs = static_cast<float>(cos(ang));
+            const float sn = static_cast<float>(sin(ang));
+            const float n1 = a1 * cs - a3 * sn;
+            const float n3 = a1 * sn + a3 * cs;
+            a1 = n1; a3 = n3;
+        }
+    };
+
+    if (h < n_head) {
+        /* Q head: RMSNorm + optional NeoX RoPE -> store back to Q. */
+        const int64_t qb  = r * q_rs + h * q_hs;
+        const int64_t qws = bw::laststride(qw_v);
+        float x0 = bw::ld_dt(q_dt, q, qb + i0 * q_ds);
+        float x1 = bw::ld_dt(q_dt, q, qb + i1 * q_ds);
+        float x2 = bw::ld_dt(q_dt, q, qb + i2 * q_ds);
+        float x3 = bw::ld_dt(q_dt, q, qb + i3 * q_ds);
+        const float ss = bw::warp_sum_f32(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3);
+        const float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
+        x0 = bw::round_dt(q_dt, x0 * inv * (bw::ld_dt(qw_v.dtype, q_w, i0 * qws) + wadd));
+        x1 = bw::round_dt(q_dt, x1 * inv * (bw::ld_dt(qw_v.dtype, q_w, i1 * qws) + wadd));
+        x2 = bw::round_dt(q_dt, x2 * inv * (bw::ld_dt(qw_v.dtype, q_w, i2 * qws) + wadd));
+        x3 = bw::round_dt(q_dt, x3 * inv * (bw::ld_dt(qw_v.dtype, q_w, i3 * qws) + wadd));
+        if (half_rot > 0) {
+            const float pv = load_pos();
+            apply_neox(x0, x1, x2, x3, pv);
+        }
+        bw::st_dt(q_dt, q, qb + i0 * q_ds, x0);
+        bw::st_dt(q_dt, q, qb + i1 * q_ds, x1);
+        bw::st_dt(q_dt, q, qb + i2 * q_ds, x2);
+        bw::st_dt(q_dt, q, qb + i3 * q_ds, x3);
+        return;
+    }
+
+    /* KV head: RMSNorm K + optional NeoX RoPE + optional V norm / v_from_k + KV store! */
+    const int64_t kh  = h - n_head;
+    const int64_t kb  = r * k_rs + kh * k_hs;
+    const int64_t vb  = r * v_rs + kh * v_hs;
+    const int64_t kws = bw::laststride(kw_v);
+
+    float k0 = bw::ld_dt(k_dt, k, kb + i0 * k_ds);
+    float k1 = bw::ld_dt(k_dt, k, kb + i1 * k_ds);
+    float k2 = bw::ld_dt(k_dt, k, kb + i2 * k_ds);
+    float k3 = bw::ld_dt(k_dt, k, kb + i3 * k_ds);
+
+    float v0 = v_from_k ? k0 : bw::ld_dt(v_dt, v, vb + i0 * v_ds);
+    float v1 = v_from_k ? k1 : bw::ld_dt(v_dt, v, vb + i1 * v_ds);
+    float v2 = v_from_k ? k2 : bw::ld_dt(v_dt, v, vb + i2 * v_ds);
+    float v3 = v_from_k ? k3 : bw::ld_dt(v_dt, v, vb + i3 * v_ds);
+
+    const float kss = bw::warp_sum_f32(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3);
+    const float kinv = rsqrtf(kss * (1.0f / 128.0f) + eps);
+    k0 = bw::round_dt(k_dt, k0 * kinv * (bw::ld_dt(kw_v.dtype, k_w, i0 * kws) + wadd));
+    k1 = bw::round_dt(k_dt, k1 * kinv * (bw::ld_dt(kw_v.dtype, k_w, i1 * kws) + wadd));
+    k2 = bw::round_dt(k_dt, k2 * kinv * (bw::ld_dt(kw_v.dtype, k_w, i2 * kws) + wadd));
+    k3 = bw::round_dt(k_dt, k3 * kinv * (bw::ld_dt(kw_v.dtype, k_w, i3 * kws) + wadd));
+    if (half_rot > 0) {
+        const float pv = load_pos();
+        apply_neox(k0, k1, k2, k3, pv);
+        k0 = bw::round_dt(k_dt, k0);
+        k1 = bw::round_dt(k_dt, k1);
+        k2 = bw::round_dt(k_dt, k2);
+        k3 = bw::round_dt(k_dt, k3);
+    }
+    bw::st_dt(k_dt, k, kb + i0 * k_ds, k0);
+    bw::st_dt(k_dt, k, kb + i1 * k_ds, k1);
+    bw::st_dt(k_dt, k, kb + i2 * k_ds, k2);
+    bw::st_dt(k_dt, k, kb + i3 * k_ds, k3);
+
+    if (v_norm) {
+        const float vss = bw::warp_sum_f32(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
+        const float vinv = rsqrtf(vss * (1.0f / 128.0f) + eps);
+        v0 = bw::round_dt(v_dt, v0 * vinv);
+        v1 = bw::round_dt(v_dt, v1 * vinv);
+        v2 = bw::round_dt(v_dt, v2 * vinv);
+        v3 = bw::round_dt(v_dt, v3 * vinv);
+    }
+    if (v_norm || v_from_k) {
+        bw::st_dt(v_dt, v, vb + i0 * v_ds, v0);
+        bw::st_dt(v_dt, v, vb + i1 * v_ds, v1);
+        bw::st_dt(v_dt, v, vb + i2 * v_ds, v2);
+        bw::st_dt(v_dt, v, vb + i3 * v_ds, v3);
+    }
+
+    const int64_t slot = bw::ld_int(sm_v.dtype, slot_mapping, bw::offlin(sm_v, r));
+    if (slot < 0) return;
+    const int64_t blk = slot / block_size;
+    if (blk >= n_blocks) return;
+    const int64_t off = slot % block_size;
+
+    if (kv_dt == RAD_I8) {
+        uint8_t* row_ptr = static_cast<uint8_t*>(kv_cache) + blk * sb + kh * sh + off * so;
+        /* K half */
+        float kam = fmaxf(fmaxf(fabsf(k0), fabsf(k1)), fmaxf(fabsf(k2), fabsf(k3)));
+        kam = bw::warp_max_f32(kam);
+        const uint16_t khs = bw::f32_to_f16(fminf(kam / 127.0f, 515.0f));
+        const float ksc = bw::f16_to_f32(khs);
+        int8_t* kc = reinterpret_cast<int8_t*>(row_ptr);
+        auto q8 = [&](float x, float sc) -> int8_t {
+            const float qv = (sc > 0.0f) ? rintf(x / sc) : 0.0f;
+            return static_cast<int8_t>(fminf(fmaxf(qv, -127.0f), 127.0f));
+        };
+        kc[i0] = q8(k0, ksc); kc[i1] = q8(k1, ksc); kc[i2] = q8(k2, ksc); kc[i3] = q8(k3, ksc);
+        /* V half */
+        float vam = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        vam = bw::warp_max_f32(vam);
+        const uint16_t vhs = bw::f32_to_f16(fminf(vam / 127.0f, 515.0f));
+        const float vsc = bw::f16_to_f32(vhs);
+        int8_t* vc = kc + 128;
+        vc[i0] = q8(v0, vsc); vc[i1] = q8(v1, vsc); vc[i2] = q8(v2, vsc); vc[i3] = q8(v3, vsc);
+        if (lane == 0) {
+            row_ptr[256] = static_cast<uint8_t>(khs & 0xFFu);
+            row_ptr[257] = static_cast<uint8_t>(khs >> 8);
+            row_ptr[258] = static_cast<uint8_t>(vhs & 0xFFu);
+            row_ptr[259] = static_cast<uint8_t>(vhs >> 8);
+        }
+    } else {
+        const int64_t dst = blk * sb + kh * sh + off * so;
+        bw::st_dt(kv_dt, kv_cache, dst + i0 * sd, k0 * k_inv_scale);
+        bw::st_dt(kv_dt, kv_cache, dst + i1 * sd, k1 * k_inv_scale);
+        bw::st_dt(kv_dt, kv_cache, dst + i2 * sd, k2 * k_inv_scale);
+        bw::st_dt(kv_dt, kv_cache, dst + i3 * sd, k3 * k_inv_scale);
+        bw::st_dt(kv_dt, kv_cache, dst + (128 + i0) * sd, v0 * v_inv_scale);
+        bw::st_dt(kv_dt, kv_cache, dst + (128 + i1) * sd, v1 * v_inv_scale);
+        bw::st_dt(kv_dt, kv_cache, dst + (128 + i2) * sd, v2 * v_inv_scale);
+        bw::st_dt(kv_dt, kv_cache, dst + (128 + i3) * sd, v3 * v_inv_scale);
+    }
+}
+
+}  /* namespace */
+
+extern "C" int bw_rad_qkv_norm_rope_kv_store(const RadArgs* a, RadStream s) {
+    const RadTensor* q    = rad_arg_in(a, 0);
+    const RadTensor* k    = rad_arg_in(a, 1);
+    const RadTensor* v    = rad_arg_in(a, 2);
+    const RadTensor* pos  = rad_arg_in(a, 3);
+    const RadTensor* qw   = rad_arg_in(a, 4);
+    const RadTensor* kw   = rad_arg_in(a, 5);
+    const RadTensor* smap = rad_arg_in(a, 6);
+    const RadTensor* kv   = rad_arg_in(a, 7);
+    if (!k || !v || !pos || !kw || !smap || !kv) return RAD_E_INVAL;
+
+    const int64_t hd  = rad_args_geti_or(a, "head_dim", 0);
+    const int64_t nh  = rad_args_geti_or(a, "n_head", 0);
+    const int64_t nk  = rad_args_geti_or(a, "n_head_kv", 0);
+    const int64_t bs  = rad_args_geti_or(a, "block_size", 16);
+    const int64_t rot = rad_args_geti_or(a, "rotary_dim", hd);
+    const int v_from_k = static_cast<int>(rad_args_geti_or(a, "v_from_k", 0));
+    const int v_norm   = static_cast<int>(rad_args_geti_or(a, "v_norm", 0));
+    const float theta  = static_cast<float>(rad_args_getf_or(a, "theta", 10000.0));
+    const float eps    = static_cast<float>(rad_args_getf_or(a, "eps", 1e-6));
+    const float rscale = static_cast<float>(rad_args_getf_or(a, "scale", 1.0));
+    const float wadd   = static_cast<float>(rad_args_getf_or(a, "wadd", 0.0));
+    const char* mode_s = rad_args_gets_or(a, "mode", "neox");
+    const char* lad    = rad_args_gets_or(a, "ladder", "rotary");
+    if (hd != 128 || nh < 0 || nk <= 0 || bs <= 0) return RAD_E_SHAPE;
+    if (nh > 0 && (!q || !qw)) return RAD_E_INVAL;
+    if (rot < 0 || rot > hd || (rot & 1)) return RAD_E_SHAPE;
+    if (std::strcmp(mode_s, "neox") != 0) return RAD_E_UNSUPPORTED;
+    int64_t den = rot;
+    if (std::strcmp(lad, "head") == 0) den = hd;
+    else if (std::strcmp(lad, "rotary") != 0) return RAD_E_UNSUPPORTED;
+    if (rot == 0) den = hd;
+
+    const int64_t rows = rad_tensor_numel(smap);
+    if (rows <= 0 || rad_tensor_numel(pos) < rows || rad_tensor_numel(kw) < hd) return RAD_E_SHAPE;
+    if (nh > 0 && (rad_tensor_numel(q) < rows * nh * hd || rad_tensor_numel(qw) < hd))
+        return RAD_E_SHAPE;
+    if (rad_tensor_numel(k) < rows * nk * hd || rad_tensor_numel(v) < rows * nk * hd)
+        return RAD_E_SHAPE;
+
+    const int64_t q_rs = (nh > 0) ? bw::row_stride(q, nh * hd) : 0;
+    const int64_t q_hs = (nh > 0 && q->rank >= 3) ? q->stride[q->rank - 2] : hd;
+    const int64_t q_ds = (nh > 0 && q->rank > 0) ? q->stride[q->rank - 1] : 1;
+    const int64_t k_rs = bw::row_stride(k, nk * hd);
+    const int64_t v_rs = bw::row_stride(v, nk * hd);
+    const int64_t k_hs = (k->rank >= 3) ? k->stride[k->rank - 2] : hd;
+    const int64_t v_hs = (v->rank >= 3) ? v->stride[v->rank - 2] : hd;
+    const int64_t k_ds = (k->rank > 0) ? k->stride[k->rank - 1] : 1;
+    const int64_t v_ds = (v->rank > 0) ? v->stride[v->rank - 1] : 1;
+
+    const int64_t sd = (kv->rank == 4) ? kv->stride[3] : 1;
+    const int64_t so = (kv->rank == 4) ? kv->stride[2] : (kv->dtype == RAD_I8 ? (2 * hd + 4) : (2 * hd));
+    const int64_t sh = (kv->rank == 4) ? kv->stride[1] : bs * so;
+    const int64_t sb = (kv->rank == 4) ? kv->stride[0] : nk * sh;
+    const int64_t blk_el = nk * bs * (kv->dtype == RAD_I8 ? (2 * hd + 4) : (2 * hd));
+    const int64_t n_blocks = (kv->rank == 4) ? kv->shape[0] : (blk_el > 0 ? rad_tensor_numel(kv) / blk_el : 0);
+    if (n_blocks <= 0) return RAD_E_SHAPE;
+
+    float k_inv = 1.0f, v_inv = 1.0f;
+    if (kv->dtype == RAD_F8E4M3) {
+        const float ks = static_cast<float>(rad_args_getf_or(a, "k_scale", 1.0));
+        const float vs = static_cast<float>(rad_args_getf_or(a, "v_scale", 1.0));
+        if (ks > 0.0f) k_inv = 1.0f / ks;
+        if (vs > 0.0f) v_inv = 1.0f / vs;
+    }
+
+    bw::drain_stale_error("bw_qkv_norm_rope_kv_store");
+    const int64_t n_warps = rows * (nh + nk);
+    const unsigned grid = static_cast<unsigned>((n_warps * 32 + 127) / 128);
+    bw_qkv_norm_rope_kv_store_hd128_kernel<<<grid, 128, 0, bw::to_cuda_stream(s)>>>(
+        q ? q->data : nullptr, k->data, v->data,
+        pos->data, bw::make_view(pos),
+        qw ? qw->data : nullptr, bw::make_view(qw),
+        kw->data, bw::make_view(kw),
+        smap->data, bw::make_view(smap), kv->data,
+        rows, nh, nk, rot, den, theta, rscale, eps, wadd, v_from_k, v_norm,
+        q_rs, q_hs, q_ds, q ? q->dtype : static_cast<uint32_t>(RAD_BF16),
+        k_rs, k_hs, k_ds, k->dtype,
+        v_rs, v_hs, v_ds, v->dtype,
+        bs, n_blocks, sb, sh, so, sd, kv->dtype, k_inv, v_inv);
+    return bw::check_cuda(cudaGetLastError());
+}

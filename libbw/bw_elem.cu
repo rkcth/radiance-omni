@@ -414,6 +414,11 @@ extern "C" int bw_rad_cast(const RadArgs* a, RadStream s) {
     return bw::check_cuda(cudaGetLastError());
 }
 
+__global__ void bw_fill_vec16_kernel(uint4* __restrict__ y, int64_t n_vec, uint4 pat) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n_vec) y[i] = pat;
+}
+
 extern "C" int bw_rad_fill(const RadArgs* a, RadStream s) {
     const RadTensor* y = rad_arg_in(a, 0);
     if (!y) return RAD_E_INVAL;
@@ -422,8 +427,40 @@ extern "C" int bw_rad_fill(const RadArgs* a, RadStream s) {
     if (n <= 0 || rows <= 0) return RAD_E_SHAPE;
     const float val = static_cast<float>(rad_args_getf_or(a, "value", 0.0));
     bw::drain_stale_error("bw_fill");
-    const unsigned grid = static_cast<unsigned>((rows * n + 255) / 256);
-    bw_fill_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+    const int64_t total = rows * n;
+    cudaStream_t cs = bw::to_cuda_stream(s);
+    if (bw::is_contig_tensor(y) && bw::is_aligned16(y->data)) {
+        const size_t esz = (y->dtype == RAD_BF16 || y->dtype == RAD_F16) ? 2u
+                         : (y->dtype == RAD_F32  || y->dtype == RAD_I32) ? 4u : 0u;
+        if (esz > 0 && ((static_cast<size_t>(total) * esz) & 15u) == 0u) {
+            uint32_t w = 0u;
+            if (y->dtype == RAD_BF16) {
+                const uint16_t h = rad_f32_to_bf16(val);
+                w = static_cast<uint32_t>(h) | (static_cast<uint32_t>(h) << 16);
+            } else if (y->dtype == RAD_F16) {
+                const uint16_t h = rad_f32_to_f16(val);
+                w = static_cast<uint32_t>(h) | (static_cast<uint32_t>(h) << 16);
+            } else if (y->dtype == RAD_F32) {
+                std::memcpy(&w, &val, 4);
+            } else if (y->dtype == RAD_I32) {
+                int32_t iv = 0;
+                if (!std::isnan(val)) {
+                    const float r = std::nearbyintf(val);
+                    if (r >= 2147483648.0f)       iv = 2147483647;
+                    else if (r <= -2147483648.0f) iv = -2147483647 - 1;
+                    else                          iv = static_cast<int32_t>(r);
+                }
+                std::memcpy(&w, &iv, 4);
+            }
+            const int64_t n_vec = static_cast<int64_t>((static_cast<size_t>(total) * esz) >> 4);
+            const unsigned grid = static_cast<unsigned>((n_vec + 255) / 256);
+            bw_fill_vec16_kernel<<<grid, 256, 0, cs>>>(
+                static_cast<uint4*>(y->data), n_vec, make_uint4(w, w, w, w));
+            return bw::check_cuda(cudaGetLastError());
+        }
+    }
+    const unsigned grid = static_cast<unsigned>((total + 255) / 256);
+    bw_fill_kernel<<<grid, 256, 0, cs>>>(
         y->data, bw::make_view(y), rows, n, val);
     return bw::check_cuda(cudaGetLastError());
 }

@@ -367,14 +367,16 @@ int bw_shape_quant_act_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* 
 
 int bw_shape_quant_act_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
-    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 128);
-    if (M <= 0 || n <= 0 || g <= 0 || (n % 16) != 0 || (n % g) != 0) return RAD_E_UNSUPPORTED;
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 0);
+    if (M <= 0 || n <= 0 || (n % 16) != 0) return RAD_E_UNSUPPORTED;
+    if (g > 0 && (n % g) != 0) return RAD_E_UNSUPPORTED;
     const int64_t mpad = ((M + 15) / 16) * 16;
     OpdList o;
     o.t(D,       { M, n });
     o.t(RAD_I8,  { M, n });
     o.t(RAD_F32, { M, 1 });
-    o.t(RAD_F32, { n / g, mpad });
+    if (g > 0) o.t(RAD_F32, { n / g, mpad });
+    else       o.skip();
     return o.finish(operand, out);
 }
 
@@ -404,6 +406,31 @@ int bw_shape_gated_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpd
     return o.finish(operand, out);
 }
 
+int bw_shape_swiglu_clamped_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    return bw_shape_gated_had_quant_i8g(p, n_p, operand, out);
+}
+
+int bw_shape_qkv_norm_rope_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D   = act_dt(p, n_p);
+    const uint32_t KVD = act_dt(p, n_p, "kv_dtype");
+    const int64_t M = gi(p, n_p, "M", 0), hd = gi(p, n_p, "head_dim", 0);
+    const int64_t nh = gi(p, n_p, "n_head", 0), nk = gi(p, n_p, "n_head_kv", 0);
+    const int64_t bs = gi(p, n_p, "block_size", 16);
+    if (M <= 0 || hd <= 0 || nk <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t nblk = (M + bs - 1) / bs + 1;
+    const int64_t row_el = (KVD == RAD_I8) ? (2 * hd + 4) : (2 * hd);
+    OpdList o;
+    if (nh > 0) o.t(D, { M, nh, hd }); else o.skip();
+    o.t(D,       { M, nk, hd });
+    o.t(D,       { M, nk, hd });
+    o.t(RAD_I32, { M }, RAD_FILL_INDEX, 128, -1);
+    if (nh > 0) o.t(D, { hd }); else o.skip();
+    o.t(D,       { hd });
+    o.t(RAD_I32, { M }, RAD_FILL_INDEX, nblk * bs, -1);
+    o.t(KVD,     { nblk, nk, bs, row_el });
+    return o.finish(operand, out);
+}
+
 int bw_shape_gate_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 128);
@@ -424,7 +451,7 @@ int bw_shape_dflash_conv(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     if (T <= 0 || H <= 0 || taps <= 0 || NG <= 0) return RAD_E_UNSUPPORTED;
     OpdList o;
     o.t(D, { T, H });
-    o.t(D, { T, taps, NG });
+    o.t(D, { T, 2 * taps * NG });
     o.t(D, { taps, H });
     o.t(D, { T, H });
     return o.finish(operand, out);
