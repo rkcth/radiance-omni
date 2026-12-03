@@ -206,6 +206,8 @@ int     bw_rad_moe_gemm_i8a8_mod4         (const RadArgs*, RadStream);
 int     bw_rad_moe_gemm_w4a8              (const RadArgs*, RadStream);
 int     bw_rad_moe_gemm_fp8               (const RadArgs*, RadStream);
 int     bw_rad_moe_gemm_fp8_mod4          (const RadArgs*, RadStream);
+int     bw_rad_moe_gemm_mxfp4a8           (const RadArgs*, RadStream);
+int     bw_rad_moe_gemm_mxfp4a8_mod4      (const RadArgs*, RadStream);
 
 /* Wave B2A: Split-KV FlashDecoding, Tree/Dense Attn, Dense Quant GEMMs, FP8 Quant, PLE, Vision, MLA, QSA */
 int64_t bw_rad_attn_paged_scratch         (const RadArgs*);

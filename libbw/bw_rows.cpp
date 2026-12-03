@@ -844,6 +844,10 @@ static const RadConstraint cMoeGemmFp8[] = {
     { "dtype", RAD_C_IN,  0,   "fp8a8,fp8a8f32" },
     { "K",     RAD_C_DIV, 128, nullptr },
 };
+static const RadConstraint cMoeGemmMxFp4[] = {
+    { "dtype", RAD_C_IN,  0,  "mxfp4a8" },
+    { "K",     RAD_C_DIV, 32, nullptr },
+};
 
 /* Wave B2A constraints */
 static const RadConstraint cGemmFp8A8[] = {
@@ -1058,6 +1062,8 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_moe_gemm_w4a8",                  "moe_gemm_q",                     "moe",  "sm_120 INT4-A8 grouped MoE GEMM",    BW_PRIO_GEMM_QUANT,cMoeGemmW4,    bw_rad_moe_gemm_w4a8,             bw_shape_moe_gemm_q,           0),
     BW_ROW("bw_moe_gemm_fp8",                   "moe_gemm_q",                     "moe",  "sm_120 FP8 grouped MoE GEMM",        BW_PRIO_GEMM_QUANT,cMoeGemmFp8,   bw_rad_moe_gemm_fp8,              bw_shape_moe_gemm_q,           0),
     BW_ROW("bw_moe_gemm_fp8_mod4",              "moe_gemm_q_mod4",                "moe",  "sm_120 FP8 4-class MoE GEMM",        BW_PRIO_GEMM_QUANT,cMoeGemmFp8,   bw_rad_moe_gemm_fp8_mod4,         bw_shape_moe_gemm_q_mod4,      0),
+    BW_ROW("bw_moe_gemm_mxfp4a8",               "moe_gemm_q",                     "moe",  "sm_120 MXFP4 grouped MoE GEMM",      BW_PRIO_GEMM_QUANT,cMoeGemmMxFp4, bw_rad_moe_gemm_mxfp4a8,          bw_shape_moe_gemm_q,           0),
+    BW_ROW("bw_moe_gemm_mxfp4a8_mod4",          "moe_gemm_q_mod4",                "moe",  "sm_120 MXFP4 4-class MoE GEMM",      BW_PRIO_GEMM_QUANT,cMoeGemmMxFp4, bw_rad_moe_gemm_mxfp4a8_mod4,     bw_shape_moe_gemm_q_mod4,      0),
 
     /* Wave B2A: Dense Quantized GEMMs & Linear */
     BW_ROW("bw_gemm_fp8a8",                     "gemm_nt_q",                      "gemm", "sm_120 dense FP8A8 block-scaled GEMM",  BW_PRIO_GEMM_QUANT, cGemmFp8A8,    bw_rad_gemm_fp8a8,                nullptr,                       0),
