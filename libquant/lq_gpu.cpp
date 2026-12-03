@@ -1,5 +1,5 @@
-/* lq_gpu.cpp -- the host-only build's answer to lq_gpu.h: no card path (lq_tcq_gpu.hip is built
- * only where radiance has a device build). */
+/* lq_gpu.cpp -- the host-only build's answer to lq_gpu.h: no card path (lq_tcq_gpu.hip /
+ * lq_tcq_gpu.cu is built only where radiance has a device build). */
 #include "lq_gpu.h"
 
 #ifndef LQ_CARD

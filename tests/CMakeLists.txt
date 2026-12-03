@@ -560,6 +560,15 @@ if(RAD_HIP_FOUND)
       TIMEOUT ${RAD_TEST_TIMEOUT}
       ENVIRONMENT "${RAD_TEST_CARD_ENV}")
   endforeach()
+elseif(RAD_CUDA_FOUND)
+  foreach(n quant_tcq_gpu_test quant_ggml_gpu_test)
+    add_test(NAME ${n}_card COMMAND ${n} -perf_)
+    set_tests_properties(${n}_card PROPERTIES
+      LABELS gpu
+      SKIP_RETURN_CODE 77
+      TIMEOUT ${RAD_TEST_TIMEOUT}
+      ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+  endforeach()
 endif()
 
 # glm_device_test holds the GLM plugin's fused device rows to libr4d's chains byte for byte on a

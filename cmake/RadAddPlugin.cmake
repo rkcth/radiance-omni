@@ -9,10 +9,11 @@
 # What an includer must set first:
 #   radiance::abi      the ABI interface target -- an in-tree ALIAS, or the imported target
 #   RAD_PLUGIN_OUT     the build-tree $RADIANCE_HOME; a plugin lands in ${RAD_PLUGIN_OUT}/<kind>
-#   RAD_HIP_FOUND      whether device sources can be compiled at all
+#   RAD_HIP_FOUND      whether HIP device sources can be compiled at all
+#   RAD_CUDA_FOUND     whether CUDA device sources can be compiled at all
 #   RAD_GPU_TARGETS    the offload architectures this build targets. Any gfx name; a library that
 #                      serves only some of them narrows the list with rad_plugin_gpu_targets()
-#   RAD_HIP_RUNTIME    the amdhip64 library a device plugin links
+#   RAD_HIP_RUNTIME    the amdhip64 library a HIP device plugin links
 # The top-level file sets all five as it detects them. radiance-config.cmake sets them from what the
 # install recorded, so an out-of-tree plugin uses the engine's runtime; its GPU targets default to
 # the engine's and can be overridden with -DRAD_GPU_TARGETS.
@@ -66,7 +67,7 @@ endmacro()
 # scans for it; an installed plugin must use one of the three, or it would never be loaded. Test
 # plugins (never installed, see RAD_PLUGIN_INSTALL) use their own directories.
 function(rad_add_plugin name kind)
-  cmake_parse_arguments(P "" "" "SOURCES;HIP_SOURCES;LIBS;INCLUDES;GPU_TARGETS" ${ARGN})
+  cmake_parse_arguments(P "" "" "SOURCES;HIP_SOURCES;CUDA_SOURCES;LIBS;INCLUDES;GPU_TARGETS" ${ARGN})
   if((NOT DEFINED RAD_PLUGIN_INSTALL OR RAD_PLUGIN_INSTALL) AND
      NOT kind MATCHES "^(kernels|architectures|quantizers)$")
     message(FATAL_ERROR
@@ -107,6 +108,21 @@ function(rad_add_plugin name kind)
     endforeach()
     list(APPEND srcs ${P_HIP_SOURCES})
   endif()
+  if(P_CUDA_SOURCES AND NOT RAD_CUDA_FOUND)
+    message(WARNING
+      "rad_add_plugin(${name}) was given CUDA_SOURCES but this radiance has no CUDA build "
+      "(RAD_CUDA_FOUND is OFF), so they are left out.")
+  endif()
+  if(RAD_CUDA_FOUND AND P_CUDA_SOURCES)
+    get_property(_rad_langs GLOBAL PROPERTY ENABLED_LANGUAGES)
+    if(NOT "CUDA" IN_LIST _rad_langs)
+      message(FATAL_ERROR
+        "rad_add_plugin(${name}) was given CUDA_SOURCES but the CUDA language is not enabled in "
+        "this project. Add `enable_language(CUDA)` after project().")
+    endif()
+    set_source_files_properties(${P_CUDA_SOURCES} PROPERTIES LANGUAGE CUDA)
+    list(APPEND srcs ${P_CUDA_SOURCES})
+  endif()
   add_library(${name} MODULE ${srcs})
   target_link_libraries(${name} PRIVATE radiance::abi ${P_LIBS})
   target_include_directories(${name} PRIVATE ${P_INCLUDES})
@@ -118,6 +134,9 @@ function(rad_add_plugin name kind)
     LIBRARY_OUTPUT_DIRECTORY ${RAD_PLUGIN_OUT}/${kind})
   if(RAD_HIP_FOUND AND P_HIP_SOURCES)
     rad_hipify(${name} ${P_GPU_TARGETS})
+  endif()
+  if(RAD_CUDA_FOUND AND P_CUDA_SOURCES)
+    rad_cudafy(${name})
   endif()
 
   # The install tree has the same shape, under RAD_DEFAULT_HOME (<prefix>/share/radiance).
@@ -188,6 +207,29 @@ function(rad_hipify tgt)
   target_link_options(${tgt} PRIVATE $<$<LINK_LANGUAGE:HIP>:--no-offload-compress>)
   target_link_libraries(${tgt} PRIVATE ${RAD_HIP_RUNTIME})
   rad_hip_repeatable(${tgt})
+endfunction()
+
+# Set a target's CUDA architectures and deterministic device flags. --fmad=false --ftz=false
+# --prec-div=true --prec-sqrt=true mirror rad_hipify's -ffp-contract=off so device quantisers and
+# kernels match host IEEE-754 rounding bit for bit.
+function(rad_cudafy tgt)
+  if(NOT TARGET CUDA::cudart)
+    find_package(CUDAToolkit REQUIRED)
+  endif()
+  set(_rad_cuda_arches "${CMAKE_CUDA_ARCHITECTURES}")
+  if(NOT _rad_cuda_arches)
+    set(_rad_cuda_arches "120;120-virtual")
+  endif()
+  set_target_properties(${tgt} PROPERTIES
+    CUDA_STANDARD 17
+    CUDA_STANDARD_REQUIRED ON
+    CUDA_ARCHITECTURES "${_rad_cuda_arches}"
+    CUDA_SEPARABLE_COMPILATION OFF)
+  target_compile_options(${tgt} PRIVATE
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-O0;-g>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3>
+    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--ftz=false;--prec-div=true;--prec-sqrt=true;-Xcompiler=-ffp-contract=off,-fno-fast-math>)
+  target_link_libraries(${tgt} PRIVATE CUDA::cudart)
 endfunction()
 
 # Narrow RAD_GPU_TARGETS to the architectures one kernel library serves, given as regular

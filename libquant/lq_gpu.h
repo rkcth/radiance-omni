@@ -11,8 +11,8 @@
  * bit for bit, which quant_tcq_gpu_test checks. The scales a dyn=1 block chooses are computed on
  * the host by the host's own code, from the block's columns as the card left them.
  *
- * Only built where radiance has a device build (RAD_HIP_FOUND); elsewhere gpu_set_devices
- * answers RAD_E_UNSUPPORTED and the host loop is the only one.
+ * Only built where radiance has a device build (RAD_HIP_FOUND or RAD_CUDA_FOUND); elsewhere
+ * gpu_set_devices answers RAD_E_UNSUPPORTED and the host loop is the only one.
  */
 #pragma once
 #include "lq_grid.h"

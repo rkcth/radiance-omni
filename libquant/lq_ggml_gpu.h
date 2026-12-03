@@ -1,4 +1,4 @@
-/* lq_ggml_gpu.h -- GGML IQ2_XXS/IQ3_XXS on the card. See lq_ggml_gpu.hip.
+/* lq_ggml_gpu.h -- GGML IQ2_XXS/IQ3_XXS on the card. See lq_ggml_gpu.hip / lq_ggml_gpu.cu.
  *
  * The host quantiser gets blocks back from the card, then unpacks them into planes exactly as the
  * host loop does. The entry points are built only where libquant has a device build; lq_ggml.cpp

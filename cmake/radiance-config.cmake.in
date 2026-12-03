@@ -47,6 +47,10 @@ include("${CMAKE_CURRENT_LIST_DIR}/radianceTargets.cmake")
 # names. The target list is carried over, not re-detected: a plugin built for the wrong gfx target
 # loads and launches, then computes garbage.
 set(RAD_HIP_FOUND    @RAD_HIP_FOUND@)
+set(RAD_CUDA_FOUND   @RAD_CUDA_FOUND@)
+if(RAD_CUDA_FOUND AND NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+  set(CMAKE_CUDA_ARCHITECTURES "@CMAKE_CUDA_ARCHITECTURES@")
+endif()
 if(NOT DEFINED RAD_GPU_TARGETS)
   set(RAD_GPU_TARGETS "@RAD_GPU_TARGETS@")
 endif()

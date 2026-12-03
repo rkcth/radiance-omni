@@ -501,7 +501,7 @@ void usage() {
         "                       once no weight is left out, so a checkpoint larger than the disk\n"
         "                       converts a layer at a time: the first run defers the layers\n"
         "                       whose tensors are not there yet, each later run adds some\n"
-        "      --gpus LIST      the cards (HIP device numbers, comma separated) the quantisers\n"
+        "      --gpus LIST      the cards (HIP/CUDA device numbers, comma separated) the quantisers\n"
         "                       may run on, and large weights then run one per card. A\n"
         "                       quantiser writes the same bytes on a card as on the host; with\n"
         "                       no quantiser plugin that has a device path, refused\n"
@@ -1013,7 +1013,7 @@ int main(int argc, char** argv) {
         }
         if (!taken) {
             RAD_ERR("--gpus: no quantiser plugin loaded here has a device path (a build without "
-                    "ROCm has none)");
+                    "ROCm/CUDA has none)");
             return 2;
         }
     }
@@ -2063,7 +2063,12 @@ int main(int argc, char** argv) {
         if (gpus.empty()) {
             worker();
         } else {
-            const unsigned n = std::max(1u, (unsigned)gpus.size());
+            unsigned per_gpu = 1u;
+            if (const char* env = std::getenv("RAD_CONVERT_LARGE_PER_GPU")) {
+                const long v = std::atol(env);
+                if (v >= 1 && v <= 8) per_gpu = (unsigned)v;
+            }
+            const unsigned n = std::max(1u, (unsigned)gpus.size() * per_gpu);
             std::vector<std::thread> side;
             side.reserve(n > 0 ? n - 1 : 0);
             for (unsigned i = 1; i < n; ++i) side.emplace_back(worker);
