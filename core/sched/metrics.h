@@ -150,6 +150,11 @@ struct SchedMetrics {
     /* Restores from the host tier the pool could not hold whole, even after giving up the VRAM
      * copies of other conversations, counted once per admission (RestoreResult::Cut). */
     int64_t prefix_restore_cuts = 0;
+    /* Non-blocking async host-tier restores: currently parked requests, total async restores
+     * parked, and parked restores cancelled before admission. */
+    int32_t restoring = 0;
+    int64_t prefix_restores_async = 0;
+    int64_t prefix_restores_cancelled = 0;
     /* Tokens of context held only by the cache, i.e. what eviction would free. Excludes blocks
      * shared with a running sequence. Same token axis as the paged groups, so comparable with
      * kv_tokens_used. */

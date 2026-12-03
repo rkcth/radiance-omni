@@ -5827,6 +5827,8 @@ struct TransferCase {
     /* The key cache at 8-token blocks: an entry is one attention block and two key blocks, and
      * the slot, the staging entry and the jobs all go by the entry's blocks. */
     bool mixed = false;
+    /* Issue restore with compute == nullptr and poll restore_state() instead of ordering compute. */
+    bool async_restore = false;
 };
 static void run_transfer(const TransferCase& tc) {
     const int world = tc.world;
@@ -5967,15 +5969,26 @@ static void run_transfer(const TransferCase& tc) {
     std::vector<char> ok(up.size(), 1);
     for (int r = 0; r < world; ++r) {
         std::vector<char> mine;
-        CHECK_OK(x[(size_t)r]->issue_restore(up, compute[(size_t)r], &mine));
+        RadStream wait_s = tc.async_restore ? nullptr : compute[(size_t)r];
+        CHECK_OK(x[(size_t)r]->issue_restore(up, wait_s, &mine));
         for (size_t i = 0; i < ok.size(); ++i) ok[i] = ok[i] && i < mine.size() && mine[i];
     }
     for (char c : ok) CHECK(c);
+    if (tc.async_restore) {
+        for (int r = 0; r < world; ++r) {
+            int st = 0;
+            for (int spin = 0; spin < 20000 && (st = x[(size_t)r]->restore_state()) == 0; ++spin)
+                usleep(100);
+            CHECK_EQ(st, 1);
+            CHECK_EQ(x[(size_t)r]->restore_state(), 1);
+        }
+    }
     x[0]->report_pass(up, ok, 0);
     for (const TierJob& j : up) CHECK_OK(f.pc.rebind(j.key, j.blocks));
     /* The reading step waits on the device, not the host: drain the compute stream as a reader
-     * would. */
-    for (int r = 0; r < world; ++r) CHECK_OK(rad_stream_sync(compute[(size_t)r]));
+     * would. For async_restore, compute was never touched. */
+    if (!tc.async_restore)
+        for (int r = 0; r < world; ++r) CHECK_OK(rad_stream_sync(compute[(size_t)r]));
 
     REQUIRE_EQ(f.pc.lookup(prompt, {}, &hit).n_attn_tokens, 320);
     const std::vector<std::vector<int32_t>> now = hit;
@@ -6001,6 +6014,16 @@ TEST(a_conversation_restored_from_host_is_byte_identical_in_new_blocks) {
 TEST(each_rank_restores_its_own_window_of_a_shared_slot) {
     run_transfer({ 2, /*fragment=*/false });
     run_transfer({ 2, /*fragment=*/true });
+}
+TEST(async_host_tier_restore_without_compute_wait_is_byte_identical) {
+    for (int world : { 1, 2 })
+        for (bool fragment : { false, true }) {
+            TransferCase tc;
+            tc.world = world;
+            tc.fragment = fragment;
+            tc.async_restore = true;
+            run_transfer(tc);
+        }
 }
 /* An entry over groups at different block sizes moves as its blocks: one attention block and two
  * key-cache blocks a slot, each through its own staging window, and every byte comes back. With a

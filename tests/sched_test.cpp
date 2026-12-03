@@ -2143,6 +2143,129 @@ TEST(a_restore_from_a_slot_the_store_gave_back_is_prefilled_again) {
     CHECK_EQ(f.sch.plan().e[0].ckpt_restore, -1);
 }
 
+/* Non-blocking async host-tier KV restore: a parked restoring request does not stall already-
+ * resident decoding requests, and is admitted on the first step after DMA signals completion. */
+TEST(async_host_tier_restore_does_not_block_running_decodes) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+
+    const uint64_t dec = f.submit(32, 16);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ((int)f.sch.find(dec)->state, (int)ReqState::Running);
+
+    const uint64_t warm = f.submit(64, 8);
+    f.pc.pending_restore_ids.insert(warm);
+
+    /* Two decode steps run while `warm` is parked awaiting host-tier DMA. */
+    for (int s = 0; s < 2; ++s) {
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(f.sch.plan().e.size(), 1u);
+        CHECK_EQ(f.sch.plan().e[0].req->id, dec);
+        CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Waiting);
+        const SchedMetrics m = f.sch.metrics();
+        CHECK_EQ(m.restoring, 1);
+        CHECK_EQ(m.prefix_restores_async, 1);
+        f.commit_plain();
+    }
+    CHECK(f.pc.poll_calls >= 2);
+
+    /* DMA signals completion: `warm` admits immediately on the very next step alongside `dec`. */
+    f.pc.complete_async_restore(warm, RestoreResult::Whole);
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), 2u);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Running);
+    const SchedMetrics m = f.sch.metrics();
+    CHECK_EQ(m.restoring, 0);
+    CHECK_EQ(m.prefix_restores_async, 1);
+    f.commit_plain();
+}
+
+/* A parked restoring request does not head-of-line block cold or resident requests behind it. */
+TEST(async_host_tier_restore_does_not_hol_block_resident_requests) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+
+    const uint64_t warm = f.submit(64, 8);
+    const uint64_t cold = f.submit(32, 8);
+    f.pc.pending_restore_ids.insert(warm);
+
+    const RadBatch* b1 = f.sch.step();
+    REQUIRE(b1 != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), 1u);
+    CHECK_EQ(f.sch.plan().e[0].req->id, cold);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Waiting);
+    CHECK_EQ((int)f.sch.find(cold)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    f.commit_plain();
+
+    f.pc.complete_async_restore(warm, RestoreResult::Cut);
+    const RadBatch* b2 = f.sch.step();
+    REQUIRE(b2 != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), 2u);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.metrics().restoring, 0);
+    CHECK_EQ(f.sch.metrics().prefix_restore_cuts, 1);
+    f.commit_plain();
+}
+
+/* Cancelling a request mid-restore cleans up scheduler state, notifies the tier executor, and
+ * never admits the request later. */
+TEST(async_host_tier_restore_cancellation_cleans_up_state_and_metrics) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+
+    const uint64_t warm = f.submit(64, 8);
+    f.pc.pending_restore_ids.insert(warm);
+
+    /* Step 1 parks `warm` on an idle engine without failing idle admission. */
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    CHECK_EQ(f.sch.metrics().prefix_restores_async, 1);
+
+    /* Cancel mid-restore. */
+    f.sch.cancel(warm);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Cancelled);
+    const SchedMetrics m = f.sch.metrics();
+    CHECK_EQ(m.restoring, 0);
+    CHECK_EQ(m.prefix_restores_cancelled, 1);
+    REQUIRE_EQ(f.pc.cancelled_restores.size(), 1u);
+    CHECK_EQ(f.pc.cancelled_restores[0], warm);
+    CHECK(f.sch.step() == nullptr);
+}
+
+/* On an idle engine, waiting for an async host-tier restore does not trigger idle-admission
+ * failure; once DMA completes, the request admits cleanly. */
+TEST(async_host_tier_restore_on_idle_engine_admits_on_completion) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+
+    const uint64_t warm = f.submit(64, 8);
+    f.pc.pending_restore_ids.insert(warm);
+
+    CHECK(f.sch.step() == nullptr);
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    CHECK_EQ(f.sch.metrics().prefix_restores_async, 1);
+
+    f.pc.complete_async_restore(warm, RestoreResult::Whole);
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), 1u);
+    CHECK_EQ(f.sch.plan().e[0].req->id, warm);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.metrics().restoring, 0);
+    f.commit_plain();
+}
+
 TEST(a_hit_that_no_checkpoint_covers_replays_from_zero) {
     Fixture f;
     f.build();

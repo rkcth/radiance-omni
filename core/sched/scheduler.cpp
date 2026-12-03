@@ -459,6 +459,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                             (long long)pool_tokens_);
     }
     n_deferred_ = 0;
+    n_restoring_ = 0;
     closed_ = false;
     closed_status_ = RAD_E_STATE;
 
@@ -954,6 +955,12 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
      * up mid-answer is likely to ask for that prefix again. */
     if (publish) (void)publish_prefix(s);
 
+    if (s.restoring) {
+        s.restoring = false;
+        if (n_restoring_ > 0) --n_restoring_;
+        ++m_.prefix_restores_cancelled;
+        if (cfg_.prefix_cache && pc_) pc_->cancel_restore(s.req->id);
+    }
     if (cfg_.prefix_cache && pc_) pc_->release(*s.req);
     /* The control-vector slot may be written again once no request can reach a step: this one is
      * done with it. A step already issued keeps reading the block, and a write waits for the
@@ -1881,6 +1888,21 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
          * a restore waits one step, once, instead of being cut. */
         const bool whole_only = n_deferred_ > 0 && !s.restore_waited;
         const RestoreResult rr = pc_->restore(r, whole_only);
+        if (rr == RestoreResult::Pending) {
+            if (!s.restoring) {
+                s.restoring = true;
+                ++n_restoring_;
+                ++m_.prefix_restores_async;
+            }
+            admit_next_step_ = true;
+            RAD_DEBUG("admit %llu: waiting for async host-tier KV restore",
+                      (unsigned long long)r.id);
+            return kAdmitWait;
+        }
+        if (s.restoring) {
+            s.restoring = false;
+            if (n_restoring_ > 0) --n_restoring_;
+        }
         if (rr == RestoreResult::Declined) {
             s.restore_waited = true;
             admit_next_step_ = true;
@@ -2343,6 +2365,7 @@ const RadBatch* Scheduler::step() {
     step_decode_tok_ = 0;
     mixed_target_prefill_planned_ = 0;
     mixed_target_prefill_continues_ = false;
+    if (cfg_.prefix_cache && pc_) (void)pc_->poll_restores();
 
     /* A preempted prefill waits for the whole-recompute gate so it cannot loop. That wait is
      * bounded here, for every overdue preempted request, not only the queue head: a head that
@@ -4532,6 +4555,7 @@ SchedMetrics Scheduler::metrics_locked() const {
             if (sl >= 0 && sl < SchedMetrics::MAX_LORA_SLOTS) ++m.loras[sl].running;
         }
     m.queue_depth = (int64_t)waiting_.size();
+    m.restoring = n_restoring_;
     m.preempted_waiting = 0;
     /* Items asked for and not yet encoded, the ones being encoded now among them. */
     m.encode_pending = (int64_t)enc_want_.size() + enc_active_;

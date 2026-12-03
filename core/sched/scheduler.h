@@ -162,6 +162,8 @@ struct SchedReq {
     /* That attempt's restore came back cut (SchedMetrics::prefix_restore_cuts, counted once the
      * admission happens). */
     bool     restore_cut = false;
+    /* Parked while an async host-tier KV restore runs on the transfer stream. */
+    bool     restoring = false;
 
     /* The whole sequence is prompt ++ output; n_computed indexes into it. */
     int64_t  seq_len() const {
@@ -843,6 +845,7 @@ private:
     /* Requests whose release waits on something that still refers to them (a deferred reap or a
      * deferred free). A count, so the sweeps cost nothing on the steps where there are none. */
     int      n_deferred_ = 0;
+    int32_t  n_restoring_ = 0;
     /* Items a waiting request needs encoded, in the order its requests reached the queue's head;
      * each at most once (Item::queued). mu_ held. */
     std::vector<std::shared_ptr<mm::Item>> enc_want_;

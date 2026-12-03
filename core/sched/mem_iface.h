@@ -184,9 +184,10 @@ struct IKVManager {
 
 /* ------------------------------------------------------------------ the prefix cache */
 /* What IPrefixCache::restore did: brought back every entry the tiers hold for the prompt (or there
- * were none), brought back part of them because the pool could not hold the chain, or, asked for
- * the whole chain only, left it on the host. */
-enum class RestoreResult : uint8_t { Whole, Cut, Declined };
+ * were none), brought back part of them because the pool could not hold the chain, left it on the
+ * host when asked for the whole chain only (Declined), or started/observed an async transfer on
+ * the transfer stream so the request should park without stalling compute (Pending). */
+enum class RestoreResult : uint8_t { Whole, Cut, Declined, Pending };
 
 struct IPrefixCache {
     virtual ~IPrefixCache() = default;
@@ -199,6 +200,11 @@ struct IPrefixCache {
         (void)whole_only;
         return RestoreResult::Whole;
     }
+    /* Poll any in-flight async host-tier restores and finalize those whose DMA has landed.
+     * Returns true if any restore transitioned to ready. */
+    virtual bool poll_restores() { return false; }
+    /* Notify the tier executor that a parked request disconnected/cancelled mid-restore. */
+    virtual void cancel_restore(uint64_t req_id) { (void)req_id; }
     /* A step's admissions begin; the last step's lookup results have been consumed. */
     virtual void begin_step() {}
     /* Keep this waiting request's chain in VRAM until release(). Called when admission is refused
@@ -561,8 +567,20 @@ struct PCBinding final : IPrefixCache {
 
     /* Installed by the engine when the idle tiers are on; empty otherwise. */
     std::function<RestoreResult(const Request&, bool whole_only)> restore_fn;
+    std::function<bool()>                                         poll_restores_fn;
+    std::function<void(uint64_t)>                                 cancel_restore_fn;
     RestoreResult restore(const Request& r, bool whole_only) override {
         return restore_fn ? restore_fn(r, whole_only) : RestoreResult::Whole;
+    }
+    bool poll_restores() override {
+        return poll_restores_fn ? poll_restores_fn() : false;
+    }
+    void cancel_restore(uint64_t req_id) override {
+        if (cancel_restore_fn) cancel_restore_fn(req_id);
+    }
+    bool has_restorable(const Request& r, uint64_t salt) const {
+        media_keys(r, &mm_, salt);
+        return !m->restorable_from(r.prompt, mm_).empty();
     }
     /* The entries restore_fn brings back, in chain order: the whole chain if the pool can be made
      * to hold it, otherwise cut (PrefixCache::restorable_from). Room is made as evict() makes it,
