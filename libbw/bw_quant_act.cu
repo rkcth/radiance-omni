@@ -120,7 +120,7 @@ __device__ __forceinline__ void bw_st4_i8(int8_t* q, int64_t qb, int64_t qs, int
 static inline bool is_bf16_vec4_ok(const RadTensor* t, int64_t cols) {
     if (!t || t->dtype != RAD_BF16) return false;
     if ((reinterpret_cast<uintptr_t>(t->data) & 7u) != 0u) return false;
-    if (t->rank == 1) return t->stride[0] == 1;
+    if (t->rank == 1) return t->stride[0] == 1 && (cols & 3) == 0;
     if (t->rank >= 2 && t->stride[t->rank - 1] == 1) {
         for (int i = 0; i < static_cast<int>(t->rank) - 1; ++i)
             if ((t->stride[i] & 3) != 0) return false;

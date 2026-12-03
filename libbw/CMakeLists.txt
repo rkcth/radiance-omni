@@ -52,9 +52,10 @@ if(RAD_CUDA_FOUND)
     CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
     CUDA_SEPARABLE_COMPILATION OFF
     LIBRARY_OUTPUT_DIRECTORY ${RAD_PLUGIN_OUT}/kernels)
-  # Enable default sm_120 FMA contraction (--fmad=true) for peak FFMA throughput.
+  # Preserve Radiance's cross-rank determinism policy (--fmad=false, cf. RadAddPlugin.cmake);
+  # hot GEMM/quant loops use explicit fmaf() where FMA is desired.
   target_compile_options(libbw PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3;--expt-extended-lambda>)
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3;--expt-extended-lambda;--fmad=false>)
 
   install(TARGETS libbw LIBRARY DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/kernels)
 

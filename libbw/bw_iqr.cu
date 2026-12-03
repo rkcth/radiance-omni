@@ -36,15 +36,6 @@ using namespace bw_iqr;
 
 /* ================================================================== safe warp/PTX helpers */
 
-__device__ __forceinline__ int32_t bw_warp_sum_i32(int32_t v) {
-    v += __shfl_xor_sync(0xffffffffu, v, 16);
-    v += __shfl_xor_sync(0xffffffffu, v, 8);
-    v += __shfl_xor_sync(0xffffffffu, v, 4);
-    v += __shfl_xor_sync(0xffffffffu, v, 2);
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
-    return v;
-}
-
 __device__ __forceinline__ float bw_warp_sum_f32(float v) {
     v += __shfl_xor_sync(0xffffffffu, v, 16);
     v += __shfl_xor_sync(0xffffffffu, v, 8);
@@ -54,17 +45,9 @@ __device__ __forceinline__ float bw_warp_sum_f32(float v) {
     return v;
 }
 
-/* Safe 8-lane sub-warp reductions: exact 8-bit active mask prevents warp-sync deadlock when
+/* Safe 8-lane sub-warp reduction: exact 8-bit active mask prevents warp-sync deadlock when
  * trailing lanes in the same warp exit early (e.g., NV % 4 != 0 on Ripple-65B NV=100278). */
 __device__ __forceinline__ float bw_sub8_sum_f32(float v) {
-    const uint32_t mask = 0xFFu << (threadIdx.x & 24);
-    v += __shfl_xor_sync(mask, v, 4);
-    v += __shfl_xor_sync(mask, v, 2);
-    v += __shfl_xor_sync(mask, v, 1);
-    return v;
-}
-
-__device__ __forceinline__ int32_t bw_sub8_sum_i32(int32_t v) {
     const uint32_t mask = 0xFFu << (threadIdx.x & 24);
     v += __shfl_xor_sync(mask, v, 4);
     v += __shfl_xor_sync(mask, v, 2);
@@ -122,47 +105,40 @@ __device__ __constant__ uint32_t kBwU2Lut[256] = {
 
 /* ================================================================== 1. dequant_w4 */
 
-__device__ __forceinline__ uint32_t bw_unswizzle_w4(uint32_t q) {
-    const uint32_t p = (q & 0x0F0F0F0Fu) | ((q & 0xF0F0F0F0u) >> 4);
-    (void)p;
-    return q;
-}
+__device__ __constant__ int kW4Koff[8] = { 0, 8, 1, 9, 2, 10, 3, 11 };
 
-__global__ void bw_dequant_w4_kernel(const uint32_t* wq, const uint32_t* ws,
-                                     void* y, bw::TensorView yv,
+__global__ void bw_dequant_w4_kernel(const uint32_t* Wq, const uint32_t* Ws,
+                                     void* Y, bw::TensorView yv,
                                      int64_t N, int64_t K, int64_t group, int twos) {
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int64_t total_words = (N * K) / 8;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total_words) return;
 
-    const int64_t w_per_row = K / 8;
-    const int64_t row  = idx / w_per_row;
-    const int64_t word = idx % w_per_row;
-    const int64_t k0   = word * 8;
-    const int64_t grp  = k0 / group;
-    const int64_t ngrp = K / group;
+    const int64_t nkb = K / 64;
+    const int64_t ng  = K / group;
 
-    const uint32_t pack = wq[idx];
-    const uint32_t sz   = ws[row * ngrp + grp];
-    const float sc      = bw::f16_to_f32(static_cast<uint16_t>(sz & 0xFFFFu));
-    const float nz      = bw::f16_to_f32(static_cast<uint16_t>(sz >> 16));
-    const float zero    = -nz - 1024.0f;
+    const int s  = static_cast<int>(idx & 3);
+    const int r  = static_cast<int>((idx >> 2) & 15);
+    const int lh = static_cast<int>((idx >> 6) & 1);
+    const int kb = static_cast<int>((idx >> 7) % nkb);
+    const int t  = static_cast<int>((idx >> 7) / nkb);
 
-    const int64_t yb = bw::rowoff(yv, row, K);
+    const int64_t row_n = static_cast<int64_t>(t) * 16 + r;
+    const uint32_t w = Wq[idx];
+    const int64_t kbase = static_cast<int64_t>(kb) * 64 + static_cast<int64_t>(s) * 16 + 4 * lh;
+    const uint32_t sz = Ws[(static_cast<int64_t>(t) * ng + kbase / group) * 16 + r];
+    const float sc   = bw::f16_to_f32(static_cast<uint16_t>(sz & 0xFFFFu));
+    const float nz   = bw::f16_to_f32(static_cast<uint16_t>(sz >> 16));
+    const float zero = -nz - 1024.0f;
+
+    const int64_t yb = bw::rowoff(yv, row_n, K);
     const int64_t ys = bw::laststride(yv);
-
-    static constexpr int kShift[8] = { 0, 16, 4, 20, 8, 24, 12, 28 };
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const uint32_t nib = (pack >> kShift[i]) & 0xFu;
-        float qv;
-        if (twos) {
-            const int32_t sv = static_cast<int32_t>(nib) - ((nib & 8u) ? 16 : 0);
-            qv = static_cast<float>(sv) * sc;
-        } else {
-            qv = (static_cast<float>(nib) - zero) * sc;
-        }
-        bw::st_dt(yv.dtype, y, yb + (k0 + i) * ys, qv);
+        const int nib = static_cast<int>((w >> (4 * i)) & 0xFu);
+        const float q = twos ? static_cast<float>((nib ^ 8) - 8) : static_cast<float>(nib);
+        const int64_t k = kbase + kW4Koff[i];
+        bw::st_dt(yv.dtype, Y, yb + k * ys, (q - (twos ? 0.0f : zero)) * sc);
     }
 }
 
@@ -290,15 +266,15 @@ struct MadLaneBits {
                 const uint32_t hi = (pbit > 0 && wi + 1 < kND) ? d[wi + 1] : 0u;
                 seg[i] = (pbit == 0) ? lo : __funnelshift_r(lo, hi, pbit);
             }
-            const int cb_w  = kCB >> 5;
-            const int cb_sh = kCB & 31;
+            constexpr int cb_w  = kCB >> 5;
+            constexpr int cb_sh = kCB & 31;
             uint32_t carry = cont[e];
-            if (cb_sh == 0) {
-                if (cb_w < kNW) seg[cb_w] = carry;
+            if constexpr (cb_sh == 0) {
+                if constexpr (cb_w < kNW) seg[cb_w] = carry;
             } else {
-                const uint32_t mask_lo = (1u << cb_sh) - 1u;
+                constexpr uint32_t mask_lo = (1u << cb_sh) - 1u;
                 seg[cb_w] = (seg[cb_w] & mask_lo) | (carry << cb_sh);
-                if (cb_w + 1 < kNW) seg[cb_w + 1] = carry >> (32 - cb_sh);
+                if constexpr (cb_w + 1 < kNW) seg[cb_w + 1] = carry >> (32 - cb_sh);
             }
 #pragma unroll
             for (int i = 0; i < kNW; ++i) cw[e][i] = seg[i];
@@ -333,7 +309,7 @@ struct MadLaneBits {
  * Uses inline PTX `dp4a.u32.s32` hash-dot for LRB==0 (no byte-sum __dp4a, no bw_pack4_i8).
  */
 template <int B, int L, uint32_t SC, int LRB, int BM>
-__global__ __launch_bounds__(128, 6) void bw_gemm_iqr_mad_decode_kernel(
+__global__ __launch_bounds__(128, (BM >= 4 ? 2 : 4)) void bw_gemm_iqr_mad_decode_kernel(
     const int8_t* __restrict__ A, bw::TensorView av,
     const void* __restrict__ As, bw::TensorView asv,
     const uint8_t* __restrict__ W,
@@ -348,7 +324,7 @@ __global__ __launch_bounds__(128, 6) void bw_gemm_iqr_mad_decode_kernel(
     if (rt * 16 >= N || m0 >= M) return;
 
     const uint32_t* mp   = reinterpret_cast<const uint32_t*>(W + tail_byte_off);
-    const uint32_t  madA = mp[0];
+    const uint32_t  madA = mp[0] & 0xFFFFFFu;
     const uint32_t  madB = mp[1];
     const float   tscale = (SC == kE4m3Tensor)
                                ? *reinterpret_cast<const float*>(S + align256(N * nkb))
@@ -498,7 +474,7 @@ __global__ __launch_bounds__(128, 4) void bw_gemm_iqr_mad_verify_mma_kernel(
     if (rt * 16 >= N) return;
 
     const uint32_t* mp   = reinterpret_cast<const uint32_t*>(W + tail_byte_off);
-    const uint32_t  madA = mp[0];
+    const uint32_t  madA = mp[0] & 0xFFFFFFu;
     const uint32_t  madB = mp[1];
     const float   tscale = (SC == kE4m3Tensor)
                                ? *reinterpret_cast<const float*>(S + align256(N * nkb))
@@ -510,10 +486,10 @@ __global__ __launch_bounds__(128, 4) void bw_gemm_iqr_mad_verify_mma_kernel(
     const int tid4    = lane & 3;
     const int64_t rp  = ((rt % run_tiles) == 0) ? (rt + run_tiles - 1) : (rt - 1);
 
-    union SmemVerify {
+    union alignas(16) SmemVerify {
         struct {
-            int8_t W[kWarps][16][136];
-            int8_t A[kWarps][16][136];
+            alignas(16) int8_t W[kWarps][16][144];
+            alignas(16) int8_t A[kWarps][16][144];
         } tile;
         float red[kWarps][16][17];
     };
@@ -634,7 +610,7 @@ __global__ __launch_bounds__(128, 4) void bw_gemm_iqr_mad_prefill_mma_kernel(
     if (n_tile0 * 16 >= N || m0 >= M) return;
 
     const uint32_t* mp   = reinterpret_cast<const uint32_t*>(W + tail_byte_off);
-    const uint32_t  madA = mp[0];
+    const uint32_t  madA = mp[0] & 0xFFFFFFu;
     const uint32_t  madB = mp[1];
     const float   tscale = (SC == kE4m3Tensor)
                                ? *reinterpret_cast<const float*>(S + align256(N * nkb))
@@ -651,8 +627,8 @@ __global__ __launch_bounds__(128, 4) void bw_gemm_iqr_mad_prefill_mma_kernel(
                               ? (((my_rt % run_tiles) == 0) ? (my_rt + run_tiles - 1) : (my_rt - 1))
                               : 0;
 
-    __shared__ int8_t sW[64][136];
-    __shared__ int8_t sA[64][136];
+    alignas(16) __shared__ int8_t sW[64][144];
+    alignas(16) __shared__ int8_t sA[64][144];
     __shared__ float  sWsc[64];
 
     const int64_t as_ls = bw::laststride(asv);
@@ -988,7 +964,7 @@ void launch_iqr_mad(const int8_t* A, bw::TensorView av, const void* As, bw::Tens
 /* ================================================================== 3. bw_gemm_i8a8 (g=128 & IQ8R g=256) */
 
 template <int BM, int kHalves>
-__global__ __launch_bounds__(128, 6) void bw_gemm_i8a8_decode_kernel(
+__global__ __launch_bounds__(128, (BM >= 8 ? 4 : 6)) void bw_gemm_i8a8_decode_kernel(
     const int8_t* __restrict__ A, bw::TensorView av,
     const void* __restrict__ As, bw::TensorView asv,
     const int8_t* __restrict__ W,
@@ -1089,8 +1065,8 @@ __global__ __launch_bounds__(128, 4) void bw_gemm_i8a8_mma_kernel(
     const int tid4    = lane & 3;
     const int64_t ng  = K / kGroup;
 
-    __shared__ int8_t sW[64][136];
-    __shared__ int8_t sA[64][136];
+    alignas(16) __shared__ int8_t sW[64][144];
+    alignas(16) __shared__ int8_t sA[64][144];
     __shared__ float  sWsc[64];
 
     const int64_t as_ls = bw::laststride(asv);
@@ -1160,7 +1136,7 @@ __global__ __launch_bounds__(128, 4) void bw_gemm_i8a8_mma_kernel(
                     bw_mma_s8_m16n8k32(g_c[nt][0], g_c[nt][1], g_c[nt][2], g_c[nt][3], a0, a1, a2, a3, b0, b1);
                 }
             }
-            __syncthreads();
+            if (h + 1 < kHalves) __syncthreads();
         }
 
         const float as0 = (m_w0 < M) ? bw::ld_dt(asv.dtype, As, as_r0 + gi * as_ls) : 0.0f;
@@ -1175,6 +1151,7 @@ __global__ __launch_bounds__(128, 4) void bw_gemm_i8a8_mma_kernel(
             acc[nt][2] = fmaf(static_cast<float>(g_c[nt][2]) * as8, ws0, acc[nt][2]);
             acc[nt][3] = fmaf(static_cast<float>(g_c[nt][3]) * as8, ws1, acc[nt][3]);
         }
+        __syncthreads();
     }
 
     const int64_t ys = bw::laststride(yv);
@@ -1198,7 +1175,7 @@ __global__ __launch_bounds__(128, 4) void bw_gemm_i8a8_mma_kernel(
 /* ================================================================== 4. DFlash2 bw_gemm_w2a8 & bw_gemm_w8a8 */
 
 template <int BM>
-__global__ __launch_bounds__(128, 6) void bw_gemm_w2a8_decode_kernel(
+__global__ __launch_bounds__(128, (BM >= 8 ? 4 : 6)) void bw_gemm_w2a8_decode_kernel(
     const int8_t* __restrict__ A, bw::TensorView av,
     const void* __restrict__ As, bw::TensorView asv,
     const uint8_t* __restrict__ W,
@@ -1223,11 +1200,11 @@ __global__ __launch_bounds__(128, 6) void bw_gemm_w2a8_decode_kernel(
 
     for (int64_t gi = 0; gi < ng; ++gi) {
         const int64_t k_off = gi * 128 + sub * 16;
-        const uint8_t* wp   = w_row + (k_off >> 2);
-        const int32_t w0 = static_cast<int32_t>(kBwU2Lut[wp[0]]);
-        const int32_t w1 = static_cast<int32_t>(kBwU2Lut[wp[1]]);
-        const int32_t w2 = static_cast<int32_t>(kBwU2Lut[wp[2]]);
-        const int32_t w3 = static_cast<int32_t>(kBwU2Lut[wp[3]]);
+        const uint32_t wp4  = *reinterpret_cast<const uint32_t*>(w_row + (k_off >> 2));
+        const int32_t w0 = static_cast<int32_t>(kBwU2Lut[wp4 & 0xFFu]);
+        const int32_t w1 = static_cast<int32_t>(kBwU2Lut[(wp4 >> 8) & 0xFFu]);
+        const int32_t w2 = static_cast<int32_t>(kBwU2Lut[(wp4 >> 16) & 0xFFu]);
+        const int32_t w3 = static_cast<int32_t>(kBwU2Lut[wp4 >> 24]);
 
         const uint32_t sz = wsz_row[gi];
         const float wsc   = bw::f16_to_f32(static_cast<uint16_t>(sz & 0xFFFFu));
@@ -1292,8 +1269,8 @@ __global__ __launch_bounds__(128, 4) void bw_gemm_w2a8_mma_kernel(
     const int tid4    = lane & 3;
     const int64_t ng  = K / 128;
 
-    __shared__ int8_t   sW[64][136];
-    __shared__ int8_t   sA[64][136];
+    alignas(16) __shared__ int8_t   sW[64][144];
+    alignas(16) __shared__ int8_t   sA[64][144];
     __shared__ uint32_t sWsz[64];
 
     const int64_t m_w0 = m0 + wid * 16 + groupID;
@@ -1324,11 +1301,11 @@ __global__ __launch_bounds__(128, 4) void bw_gemm_w2a8_mma_kernel(
             const int64_t mg = m0 + rl;
             uint4 wv4 { 0u, 0u, 0u, 0u };
             if (nr < N) {
-                const uint8_t* wp = W + nr * (K / 4) + ((k_base + kl16) >> 2);
-                wv4.x = kBwU2Lut[wp[0]];
-                wv4.y = kBwU2Lut[wp[1]];
-                wv4.z = kBwU2Lut[wp[2]];
-                wv4.w = kBwU2Lut[wp[3]];
+                const uint32_t wp4 = *reinterpret_cast<const uint32_t*>(W + nr * (K / 4) + ((k_base + kl16) >> 2));
+                wv4.x = kBwU2Lut[wp4 & 0xFFu];
+                wv4.y = kBwU2Lut[(wp4 >> 8) & 0xFFu];
+                wv4.z = kBwU2Lut[(wp4 >> 16) & 0xFFu];
+                wv4.w = kBwU2Lut[wp4 >> 24];
             }
             *reinterpret_cast<uint4*>(&sW[rl][kl16]) = wv4;
 
@@ -1398,7 +1375,7 @@ __global__ __launch_bounds__(128, 4) void bw_gemm_w2a8_mma_kernel(
 }
 
 template <int BM>
-__global__ __launch_bounds__(128, 6) void bw_gemm_w8a8_decode_kernel(
+__global__ __launch_bounds__(128, (BM >= 8 ? 4 : 6)) void bw_gemm_w8a8_decode_kernel(
     const int8_t* __restrict__ A, bw::TensorView av,
     const void* __restrict__ As, bw::TensorView asv,
     const int8_t* __restrict__ W,
@@ -1476,8 +1453,8 @@ __global__ __launch_bounds__(128, 4) void bw_gemm_w8a8_mma_kernel(
     const int tid4    = lane & 3;
     const int64_t ng  = K / 128;
 
-    __shared__ int8_t sW[64][136];
-    __shared__ int8_t sA[64][136];
+    alignas(16) __shared__ int8_t sW[64][144];
+    alignas(16) __shared__ int8_t sA[64][144];
     __shared__ float  sWsc[64];
 
     const int64_t m_w0 = m0 + wid * 16 + groupID;
@@ -1587,7 +1564,7 @@ __device__ __forceinline__ float bw_dot4_s8_f32(int32_t w4, const float* xp) {
 }
 
 template <int BM>
-__global__ __launch_bounds__(128, 6) void bw_logits_gemm_i8_kernel(
+__global__ __launch_bounds__(128, (BM >= 8 ? 4 : 6)) void bw_logits_gemm_i8_kernel(
     const void* __restrict__ X, bw::TensorView xv,
     const uint8_t* __restrict__ W,
     void* __restrict__ L, bw::TensorView lv,
@@ -1699,9 +1676,9 @@ extern "C" int bw_rad_dequant_w4(const RadArgs* a, RadStream s) {
 
     const int64_t N     = rad_args_geti_or(a, "N", 0);
     const int64_t K     = rad_args_geti_or(a, "K", 0);
-    const int64_t group = rad_args_geti_or(a, "group", 64);
+    const int64_t group = rad_args_geti_or(a, "group", 128);
     const int twos      = static_cast<int>(rad_args_geti_or(a, "twos", 1));
-    if (N <= 0 || K <= 0 || group <= 0 || (K % 8) != 0 || (K % group) != 0)
+    if (N <= 0 || K <= 0 || group <= 0 || (N % 16) != 0 || (K % 64) != 0 || (K % group) != 0)
         return RAD_E_SHAPE;
     if (rad_tensor_numel(wq) < N * K || rad_tensor_numel(ws) < N * (K / group) ||
         rad_tensor_numel(ty) < N * K)

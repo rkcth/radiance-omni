@@ -27,7 +27,8 @@ static inline bool valid_params_tensor(const RadTensor* pr, int64_t M) {
 }
 
 __device__ __forceinline__ uint32_t bw_f32_sortable(float v) {
-    const uint32_t u = __float_as_uint(v);
+    uint32_t u = __float_as_uint(v);
+    if (u == 0x80000000u) u = 0u; /* canonicalize -0.0f == +0.0f for boundary ties */
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
@@ -162,17 +163,24 @@ __global__ void bw_sample_topk_kernel(const float* logits, bw::TensorView lgv,
     __shared__ uint32_t s_hist[kBins];
     __shared__ float    s_cval[kMaxCand];
     __shared__ int32_t  s_cidx[kMaxCand];
+    __shared__ uint8_t  s_flag[kThreads];
     __shared__ int32_t  s_cut_bin;
+    __shared__ int32_t  s_cut_shift;
+    __shared__ int32_t  s_cut_mode; /* 0: >= cut, 1: need pass1b, 2: > cut + -INF fill */
+    __shared__ uint64_t s_above1;
     __shared__ int32_t  s_cand_cnt;
     __shared__ int32_t  s_overflow;
 
     const bool try_radix = (n_vocab > 512 && k > 4 && k <= 1024);
     if (try_radix) {
         for (int b = threadIdx.x; b < kBins; b += kThreads) s_hist[b] = 0u;
-        if (threadIdx.x == 0) { s_cut_bin = -1; s_cand_cnt = 0; s_overflow = 0; }
+        if (threadIdx.x == 0) {
+            s_cut_bin = -1; s_cut_shift = 21; s_cut_mode = 0; s_above1 = 0;
+            s_cand_cnt = 0; s_overflow = 0;
+        }
         __syncthreads();
 
-        /* Pass 1: 11-bit histogram over all non-NaN logits. */
+        /* Pass 1a: top 11-bit histogram over all non-NaN logits. */
         for (int64_t i = threadIdx.x; i < n_vocab; i += kThreads) {
             const float v = logits[lb + i * ls];
             if (!isnan(v)) {
@@ -185,26 +193,82 @@ __global__ void bw_sample_topk_kernel(const float* logits, bw::TensorView lgv,
         if (threadIdx.x == 0) {
             uint64_t cum = 0;
             int32_t cut = 0;
+            uint64_t above = 0;
             for (int b = kBins - 1; b >= 0; --b) {
-                cum += s_hist[b];
-                if (cum >= static_cast<uint64_t>(k)) {
+                const uint32_t cnt = s_hist[b];
+                if (cum + cnt >= static_cast<uint64_t>(k)) {
+                    above = cum;
+                    cum += cnt;
                     cut = b;
                     break;
                 }
+                cum += cnt;
             }
-            s_cut_bin = (cum == 0) ? kBins : cut;
-            if (cum > static_cast<uint64_t>(kMaxCand)) s_overflow = 1;
+            if (cum == 0) {
+                s_cut_bin = kBins; s_cut_shift = 21; s_cut_mode = 0;
+            } else if (cum <= static_cast<uint64_t>(kMaxCand)) {
+                s_cut_bin = cut; s_cut_shift = 21; s_cut_mode = 0;
+            } else {
+                s_cut_bin = cut; s_above1 = above; s_cut_mode = 1;
+            }
         }
         __syncthreads();
 
-        if (!s_overflow) {
-            const int32_t cut = s_cut_bin;
-            /* Pass 2: collect all non-NaN logits in bins >= cut (<= kMaxCand). */
+        /* Pass 1b: 2nd 11-bit histogram inside the cut bin (22-bit precision -> kills N(0,2) & GBNF cliffs!). */
+        if (s_cut_mode == 1) {
+            const uint32_t cut1 = static_cast<uint32_t>(s_cut_bin);
+            for (int b = threadIdx.x; b < kBins; b += kThreads) s_hist[b] = 0u;
+            __syncthreads();
+
             for (int64_t i = threadIdx.x; i < n_vocab; i += kThreads) {
                 const float v = logits[lb + i * ls];
                 if (!isnan(v)) {
-                    const int32_t bin = static_cast<int32_t>(bw_f32_sortable(v) >> 21);
-                    if (bin >= cut) {
+                    const uint32_t key = bw_f32_sortable(v);
+                    if ((key >> 21) == cut1) {
+                        atomicAdd(&s_hist[(key >> 10) & 2047u], 1u);
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (threadIdx.x == 0) {
+                uint64_t cum = s_above1;
+                int32_t cut2 = 0;
+                for (int b = kBins - 1; b >= 0; --b) {
+                    cum += s_hist[b];
+                    if (cum >= static_cast<uint64_t>(k)) {
+                        cut2 = b;
+                        break;
+                    }
+                }
+                const uint32_t cut22 = (cut1 << 11) | static_cast<uint32_t>(cut2);
+                const uint32_t ninf22 = bw_f32_sortable(-INFINITY) >> 10;
+                if (cum <= static_cast<uint64_t>(kMaxCand)) {
+                    s_cut_bin = static_cast<int32_t>(cut22);
+                    s_cut_shift = 10;
+                    s_cut_mode = 0;
+                } else if (cut22 == ninf22) {
+                    s_cut_bin = static_cast<int32_t>(cut22);
+                    s_cut_shift = 10;
+                    s_cut_mode = 2;
+                } else {
+                    s_overflow = 1;
+                }
+            }
+            __syncthreads();
+        }
+
+        if (!s_overflow) {
+            const uint32_t cut   = static_cast<uint32_t>(s_cut_bin);
+            const int32_t  shift = s_cut_shift;
+            const int32_t  mode  = s_cut_mode;
+            /* Pass 2: collect all non-NaN logits above threshold (<= kMaxCand). */
+            for (int64_t i = threadIdx.x; i < n_vocab; i += kThreads) {
+                const float v = logits[lb + i * ls];
+                if (!isnan(v)) {
+                    const uint32_t bin = bw_f32_sortable(v) >> shift;
+                    const bool keep = (mode == 2) ? (bin > cut) : (bin >= cut);
+                    if (keep) {
                         const int32_t pos = atomicAdd(&s_cand_cnt, 1);
                         if (pos < kMaxCand) {
                             s_cval[pos] = v;
@@ -214,6 +278,27 @@ __global__ void bw_sample_topk_kernel(const float* logits, bw::TensorView lgv,
                 }
             }
             __syncthreads();
+
+            /* GBNF-masked -INFINITY boundary fast fill: append first (k - s_cand_cnt) -INF indices in order. */
+            if (mode == 2) {
+                for (int64_t base = 0; base < n_vocab && s_cand_cnt < static_cast<int32_t>(k); base += kThreads) {
+                    const int64_t i = base + threadIdx.x;
+                    s_flag[threadIdx.x] = (i < n_vocab && logits[lb + i * ls] == -INFINITY) ? 1u : 0u;
+                    __syncthreads();
+                    if (threadIdx.x == 0) {
+                        for (int t = 0; t < kThreads && s_cand_cnt < static_cast<int32_t>(k); ++t) {
+                            if (s_flag[t]) {
+                                const int32_t pos = s_cand_cnt++;
+                                if (pos < kMaxCand) {
+                                    s_cval[pos] = -INFINITY;
+                                    s_cidx[pos] = static_cast<int32_t>(base + t);
+                                }
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
 
             const int32_t ncand = s_cand_cnt;
             /* Sort collected <= 2048 candidates in SMEM via parallel odd-even bitonic sort?
@@ -570,7 +655,7 @@ __global__ void bw_sample_mask_kernel(float* logits, bw::TensorView lgv,
                                       int64_t M, int64_t n_vocab, int64_t words, int64_t mask_rows) {
     const int64_t m = static_cast<int64_t>(blockIdx.y);
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (m >= M || i >= n_vocab) return;
+    if (m >= M) return;
     __shared__ int32_t s_flags;
     __shared__ int32_t s_row;
     if (threadIdx.x == 0) {
@@ -578,6 +663,7 @@ __global__ void bw_sample_mask_kernel(float* logits, bw::TensorView lgv,
         s_row   = params[m].mask_row;
     }
     __syncthreads();
+    if (i >= n_vocab) return;
     if (!(s_flags & RAD_SP_MASK)) return;
     const int64_t row = static_cast<int64_t>(s_row);
     if (row < 0 || row >= mask_rows) return;
@@ -698,7 +784,7 @@ __global__ void bw_sample_narrow_kernel(int32_t* ci, bw::TensorView civ,
                 cut = best_d;
                 have_cut = true;
             }
-            if (!have_cut) return;
+            if (!have_cut || !(mass >= p)) return;
             for (int64_t i = lane; i < n_cand; i += 32) {
                 if (!live(i)) continue;
                 if (!(s_q[i] > 0.0f) || s_d[i] > cut) drop(i);

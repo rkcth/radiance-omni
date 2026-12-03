@@ -109,7 +109,8 @@ __device__ __forceinline__ bool bw_better_vi(const BwValIdx& a, const BwValIdx& 
 }
 
 __device__ __forceinline__ uint32_t bw_f32_to_sortable_u32(float v) {
-    const uint32_t u = __float_as_uint(v);
+    uint32_t u = __float_as_uint(v);
+    if (u == 0x80000000u) u = 0u; /* canonicalize -0.0f == +0.0f for boundary ties */
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
@@ -170,23 +171,30 @@ __global__ void bw_row_topk_kernel(const void* __restrict__ x, bw::TensorView xv
     const int64_t ib = bw::rowoff(iv, m, R), is = bw::laststride(iv);
     const int64_t vb = bw::rowoff(vv, m, R), vs = bw::laststride(vv);
 
-    /* Fast path for large N and moderate R <= 256: 2-pass 11-bit FP32 radix filter. */
+    /* Fast path for large N and moderate R <= 256: 2-level 11-bit FP32 radix filter. */
     constexpr int kBins    = 2048;
     constexpr int kMaxCand = 2048;
     __shared__ uint32_t s_hist[kBins];
     __shared__ float    s_cval[kMaxCand];
     __shared__ int32_t  s_cidx[kMaxCand];
+    __shared__ uint8_t  s_flag[kThreads];
     __shared__ int32_t  s_cut_bin;
+    __shared__ int32_t  s_cut_shift;
+    __shared__ int32_t  s_cut_mode;
+    __shared__ uint64_t s_above1;
     __shared__ int32_t  s_cand_cnt;
     __shared__ int32_t  s_overflow;
 
     const bool try_radix = (N > 512 && R > 4 && R <= 256);
     if (try_radix) {
         for (int b = threadIdx.x; b < kBins; b += kThreads) s_hist[b] = 0u;
-        if (threadIdx.x == 0) { s_cut_bin = -1; s_cand_cnt = 0; s_overflow = 0; }
+        if (threadIdx.x == 0) {
+            s_cut_bin = -1; s_cut_shift = 21; s_cut_mode = 0; s_above1 = 0;
+            s_cand_cnt = 0; s_overflow = 0;
+        }
         __syncthreads();
 
-        /* Pass 1: 11-bit histogram over finite/non-NaN logits. */
+        /* Pass 1a: top 11-bit histogram over non-NaN logits. */
         for (int64_t i = threadIdx.x; i < N; i += kThreads) {
             const float v = bw::ld_dt(xv.dtype, x, xb + i * xs);
             if (!isnan(v)) {
@@ -199,30 +207,82 @@ __global__ void bw_row_topk_kernel(const void* __restrict__ x, bw::TensorView xv
         if (threadIdx.x == 0) {
             uint64_t cum = 0;
             int32_t cut = 0;
+            uint64_t above = 0;
             for (int b = kBins - 1; b >= 0; --b) {
-                cum += s_hist[b];
-                if (cum >= static_cast<uint64_t>(R)) {
+                const uint32_t cnt = s_hist[b];
+                if (cum + cnt >= static_cast<uint64_t>(R)) {
+                    above = cum;
+                    cum += cnt;
                     cut = b;
                     break;
                 }
+                cum += cnt;
             }
-            s_cut_bin = (cum == 0) ? kBins : cut;
-            if (cum > static_cast<uint64_t>(kMaxCand)) {
-                /* Only collect strictly-above bins if cut bin alone overflows kMaxCand;
-                 * handled safely via exact fallback below. */
-                s_overflow = 1;
+            if (cum == 0) {
+                s_cut_bin = kBins; s_cut_shift = 21; s_cut_mode = 0;
+            } else if (cum <= static_cast<uint64_t>(kMaxCand)) {
+                s_cut_bin = cut; s_cut_shift = 21; s_cut_mode = 0;
+            } else {
+                s_cut_bin = cut; s_above1 = above; s_cut_mode = 1;
             }
         }
         __syncthreads();
 
-        if (!s_overflow) {
-            const int32_t cut = s_cut_bin;
-            /* Pass 2: gather all items with bin >= cut into SMEM (<= kMaxCand). */
+        /* Pass 1b: 2nd 11-bit histogram inside the cut bin (22-bit precision). */
+        if (s_cut_mode == 1) {
+            const uint32_t cut1 = static_cast<uint32_t>(s_cut_bin);
+            for (int b = threadIdx.x; b < kBins; b += kThreads) s_hist[b] = 0u;
+            __syncthreads();
+
             for (int64_t i = threadIdx.x; i < N; i += kThreads) {
                 const float v = bw::ld_dt(xv.dtype, x, xb + i * xs);
                 if (!isnan(v)) {
-                    const int32_t bin = static_cast<int32_t>(bw_f32_to_sortable_u32(v) >> 21);
-                    if (bin >= cut) {
+                    const uint32_t key = bw_f32_to_sortable_u32(v);
+                    if ((key >> 21) == cut1) {
+                        atomicAdd(&s_hist[(key >> 10) & 2047u], 1u);
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (threadIdx.x == 0) {
+                uint64_t cum = s_above1;
+                int32_t cut2 = 0;
+                for (int b = kBins - 1; b >= 0; --b) {
+                    cum += s_hist[b];
+                    if (cum >= static_cast<uint64_t>(R)) {
+                        cut2 = b;
+                        break;
+                    }
+                }
+                const uint32_t cut22  = (cut1 << 11) | static_cast<uint32_t>(cut2);
+                const uint32_t ninf22 = bw_f32_to_sortable_u32(-INFINITY) >> 10;
+                if (cum <= static_cast<uint64_t>(kMaxCand)) {
+                    s_cut_bin = static_cast<int32_t>(cut22);
+                    s_cut_shift = 10;
+                    s_cut_mode = 0;
+                } else if (cut22 == ninf22) {
+                    s_cut_bin = static_cast<int32_t>(cut22);
+                    s_cut_shift = 10;
+                    s_cut_mode = 2;
+                } else {
+                    s_overflow = 1;
+                }
+            }
+            __syncthreads();
+        }
+
+        if (!s_overflow) {
+            const uint32_t cut   = static_cast<uint32_t>(s_cut_bin);
+            const int32_t  shift = s_cut_shift;
+            const int32_t  mode  = s_cut_mode;
+            /* Pass 2: gather all items above threshold into SMEM (<= kMaxCand). */
+            for (int64_t i = threadIdx.x; i < N; i += kThreads) {
+                const float v = bw::ld_dt(xv.dtype, x, xb + i * xs);
+                if (!isnan(v)) {
+                    const uint32_t bin = bw_f32_to_sortable_u32(v) >> shift;
+                    const bool keep = (mode == 2) ? (bin > cut) : (bin >= cut);
+                    if (keep) {
                         const int32_t pos = atomicAdd(&s_cand_cnt, 1);
                         if (pos < kMaxCand) {
                             s_cval[pos] = v;
@@ -232,6 +292,26 @@ __global__ void bw_row_topk_kernel(const void* __restrict__ x, bw::TensorView xv
                 }
             }
             __syncthreads();
+
+            if (mode == 2) {
+                for (int64_t base = 0; base < N && s_cand_cnt < static_cast<int32_t>(R); base += kThreads) {
+                    const int64_t i = base + threadIdx.x;
+                    s_flag[threadIdx.x] = (i < N && bw::ld_dt(xv.dtype, x, xb + i * xs) == -INFINITY) ? 1u : 0u;
+                    __syncthreads();
+                    if (threadIdx.x == 0) {
+                        for (int t = 0; t < kThreads && s_cand_cnt < static_cast<int32_t>(R); ++t) {
+                            if (s_flag[t]) {
+                                const int32_t pos = s_cand_cnt++;
+                                if (pos < kMaxCand) {
+                                    s_cval[pos] = -INFINITY;
+                                    s_cidx[pos] = static_cast<int32_t>(base + t);
+                                }
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
 
             const int32_t ncand = s_cand_cnt;
             float   prev_val = INFINITY;

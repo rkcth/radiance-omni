@@ -426,7 +426,7 @@ int bw_shape_qkv_norm_rope_kv_store(const RadParam* p, int n_p, int operand, Rad
     o.t(RAD_I32, { M }, RAD_FILL_INDEX, 128, -1);
     if (nh > 0) o.t(D, { hd }); else o.skip();
     o.t(D,       { hd });
-    o.t(RAD_I32, { M }, RAD_FILL_INDEX, nblk * bs, -1);
+    o.t(RAD_I32, { M }, RAD_FILL_INDEX, nblk * bs, -1, RAD_OPD_F_IDX_UNIQUE);
     o.t(KVD,     { nblk, nk, bs, row_el });
     return o.finish(operand, out);
 }

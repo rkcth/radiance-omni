@@ -342,6 +342,7 @@ extern "C" int bw_rad_kv_store(const RadArgs* a, RadStream s) {
     const int64_t v_ds = (v->rank > 0) ? v->stride[v->rank - 1] : 1;
 
     const int64_t sd = (kv->rank == 4) ? kv->stride[3] : 1;
+    if (kv->dtype == RAD_I8 && sd != 1) return RAD_E_STRIDE;
     const int64_t so = (kv->rank == 4) ? kv->stride[2] : (kv->dtype == RAD_I8 ? (2 * hd + 4) : (2 * hd));
     const int64_t sh = (kv->rank == 4) ? kv->stride[1] : bs * so;
     const int64_t sb = (kv->rank == 4) ? kv->stride[0] : nk * sh;
@@ -402,18 +403,25 @@ __global__ __launch_bounds__(128, 6) void bw_qkv_norm_rope_kv_store_hd128_kernel
     float k_inv_scale, float v_inv_scale) {
     const int64_t total_h = n_head + n_head_kv;
     const int64_t wid = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const int warp_in_cta = threadIdx.x >> 5;
     const int lane    = threadIdx.x & 31;
     if (wid >= rows * total_h) return;
+
+    __shared__ float s_head[4][128];
 
     const int64_t r = wid / total_h;
     const int64_t h = wid % total_h;
 
-    /* NeoX pairs are in-lane: (i0, i2) = (lane, lane+64) and (i1, i3) = (lane+32, lane+96)! */
+    /* NeoX pairs are in-lane for rotary_dim==128 or ladder=="head" (den==128):
+     *   (i0, i2) = (lane, lane+64) and (i1, i3) = (lane+32, lane+96).
+     * For partial ladder=="rotary" (0 < rotary_dim < 128 && den == rotary_dim), stage through
+     * s_head[warp_in_cta][128] (2 KB/CTA) so exact (i, i + half_rot) pairs rotate cleanly! */
     const int i0 = lane;
     const int i1 = lane + 32;
     const int i2 = lane + 64;
     const int i3 = lane + 96;
     const int half_rot = static_cast<int>(rotary_dim >> 1);
+    const bool partial_rot_ladder = (half_rot > 0 && half_rot < 64 && den == rotary_dim);
 
     auto load_pos = [&]() -> float {
         const uint32_t dt = pos_v.dtype;
@@ -426,22 +434,36 @@ __global__ __launch_bounds__(128, 6) void bw_qkv_norm_rope_kv_store_hd128_kernel
 
     auto apply_neox = [&](float& a0, float& a1, float& a2, float& a3, float pos_val) {
         if (half_rot <= 0) return;
+        const float fden = static_cast<float>(den);
+        if (partial_rot_ladder) {
+            float* sh_w = s_head[warp_in_cta];
+            sh_w[i0] = a0; sh_w[i1] = a1; sh_w[i2] = a2; sh_w[i3] = a3;
+            __syncwarp();
+            for (int p = lane; p < half_rot; p += 32) {
+                const float inv = 1.0f / powf(theta, static_cast<float>(2 * p) / fden);
+                float sn, cs;
+                sincosf(pos_val * inv, &sn, &cs);
+                const float xlo = sh_w[p];
+                const float xhi = sh_w[p + half_rot];
+                sh_w[p]            = xlo * cs - xhi * sn;
+                sh_w[p + half_rot] = xlo * sn + xhi * cs;
+            }
+            __syncwarp();
+            a0 = sh_w[i0]; a1 = sh_w[i1]; a2 = sh_w[i2]; a3 = sh_w[i3];
+            return;
+        }
         if (i0 < half_rot) {
-            const float inv = 1.0f / static_cast<float>(
-                pow(static_cast<double>(theta), static_cast<double>(2 * i0) / static_cast<double>(den)));
-            const double ang = static_cast<double>(pos_val * inv);
-            const float cs = static_cast<float>(cos(ang));
-            const float sn = static_cast<float>(sin(ang));
+            const float inv = 1.0f / powf(theta, static_cast<float>(2 * i0) / fden);
+            float sn, cs;
+            sincosf(pos_val * inv, &sn, &cs);
             const float n0 = a0 * cs - a2 * sn;
             const float n2 = a0 * sn + a2 * cs;
             a0 = n0; a2 = n2;
         }
         if (i1 < half_rot) {
-            const float inv = 1.0f / static_cast<float>(
-                pow(static_cast<double>(theta), static_cast<double>(2 * i1) / static_cast<double>(den)));
-            const double ang = static_cast<double>(pos_val * inv);
-            const float cs = static_cast<float>(cos(ang));
-            const float sn = static_cast<float>(sin(ang));
+            const float inv = 1.0f / powf(theta, static_cast<float>(2 * i1) / fden);
+            float sn, cs;
+            sincosf(pos_val * inv, &sn, &cs);
             const float n1 = a1 * cs - a3 * sn;
             const float n3 = a1 * sn + a3 * cs;
             a1 = n1; a3 = n3;
@@ -587,7 +609,8 @@ extern "C" int bw_rad_qkv_norm_rope_kv_store(const RadArgs* a, RadStream s) {
     const int64_t bs  = rad_args_geti_or(a, "block_size", 16);
     const int64_t rot = rad_args_geti_or(a, "rotary_dim", hd);
     const int v_from_k = static_cast<int>(rad_args_geti_or(a, "v_from_k", 0));
-    const int v_norm   = static_cast<int>(rad_args_geti_or(a, "v_norm", 0));
+    const int v_norm   = static_cast<int>(rad_args_geti_or(a, "v_norm", 1));
+    if (v_from_k && !v_norm) return RAD_E_INVAL;
     const float theta  = static_cast<float>(rad_args_getf_or(a, "theta", 10000.0));
     const float eps    = static_cast<float>(rad_args_getf_or(a, "eps", 1e-6));
     const float rscale = static_cast<float>(rad_args_getf_or(a, "scale", 1.0));
@@ -621,6 +644,7 @@ extern "C" int bw_rad_qkv_norm_rope_kv_store(const RadArgs* a, RadStream s) {
     const int64_t v_ds = (v->rank > 0) ? v->stride[v->rank - 1] : 1;
 
     const int64_t sd = (kv->rank == 4) ? kv->stride[3] : 1;
+    if (kv->dtype == RAD_I8 && sd != 1) return RAD_E_STRIDE;
     const int64_t so = (kv->rank == 4) ? kv->stride[2] : (kv->dtype == RAD_I8 ? (2 * hd + 4) : (2 * hd));
     const int64_t sh = (kv->rank == 4) ? kv->stride[1] : bs * so;
     const int64_t sb = (kv->rank == 4) ? kv->stride[0] : nk * sh;
