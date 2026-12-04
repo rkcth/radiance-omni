@@ -383,10 +383,11 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
             cp[ncp++] = RAD_INT("sr_head_offset", sr_hoff);
         }
         const rad_weight cw[] = { w_conv, w_a_log, w_dt_bias, w_out_norm };
-        op_cr = rw(b, rad_decl_op(b, w.o.q8_rot && cr_codes ? "gdn_conv_recurrent_update_had"
-                                                            : "gdn_conv_recurrent_update",
-                                  cp, ncp, cw, 4),
-                   {w.in.x, w.ab}, {w.o.x});
+        const char* cr_name = w.o.q8_rot && cr_codes ? "gdn_conv_recurrent_update_had"
+                                                     : "gdn_conv_recurrent_update";
+        if (rad_op_declared(b, cr_name))
+            op_cr = rw(b, rad_decl_op(b, cr_name, cp, ncp, cw, 4),
+                       {w.in.x, w.ab}, {w.o.x});
         if (op_cr && cr_codes) {
             const rad_buf oq[2] = { w.o.cq(), w.o.cs() };
             RAD_ARCH_TRY(rad_op_writes(b, op_cr, oq, 2));

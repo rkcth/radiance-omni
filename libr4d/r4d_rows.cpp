@@ -5269,6 +5269,32 @@ static const RadConstraint cAttnDecodeGqH256G6Bs4##Tag[] = {                    
 R4D_ROT_CONSTRAINTS(I4r, "i4r")
 R4D_ROT_CONSTRAINTS(I6r, "i6r")
 #undef R4D_ROT_CONSTRAINTS
+/* Eight and four queries per KV head, head_dim 256, paged block 4: Qwen4-35B-A3B's QSA layers
+ * (16 query heads over 2 KV heads -> gqa 8 at TP1/TP2 with q_len <= 8, gqa 4 at TP4 with
+ * q_len <= 16), across bf16, i8, i4r and i6r caches. */
+#define R4D_QSA_BS4_CONSTRAINTS(G, QL, Tag, DT)                                                   \
+static const RadConstraint cAttnPrefillH256G##G##Bs4##Tag[] = {                                   \
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", G), C_EQ("block_size", 4),              \
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", DT),                             \
+};                                                                                                \
+static const RadConstraint cAttnDecodeH256G##G##Bs4##Tag[] = {                                    \
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", G), C_EQ("block_size", 4),              \
+    C_GE("causal", 0), C_LE("q_len", QL), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", DT),          \
+};                                                                                                \
+static const RadConstraint cAttnDecodeGqH256G##G##Bs4##Tag[] = {                                  \
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", G), C_EQ("block_size", 4),              \
+    C_GE("causal", 0), C_LE("q_len", QL), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", DT),          \
+    C_EQ("group", 128), C_IN("act", "sigmoid"),                                                   \
+};
+R4D_QSA_BS4_CONSTRAINTS(8, 8,  Bf16, "bf16")
+R4D_QSA_BS4_CONSTRAINTS(8, 8,  I8,   "i8")
+R4D_QSA_BS4_CONSTRAINTS(8, 8,  I4r,  "i4r")
+R4D_QSA_BS4_CONSTRAINTS(8, 8,  I6r,  "i6r")
+R4D_QSA_BS4_CONSTRAINTS(4, 16, Bf16, "bf16")
+R4D_QSA_BS4_CONSTRAINTS(4, 16, I8,   "i8")
+R4D_QSA_BS4_CONSTRAINTS(4, 16, I4r,  "i4r")
+R4D_QSA_BS4_CONSTRAINTS(4, 16, I6r,  "i6r")
+#undef R4D_QSA_BS4_CONSTRAINTS
 static const RadConstraint cAttnPrefillH256G8I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
@@ -9242,6 +9268,112 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   nullptr, nullptr,
   nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant },
 
+/* Eight and four queries per KV head, head_dim 256, paged block 4: Qwen4-35B-A3B's QSA layers
+ * (gqa 8 at TP1/TP2, gqa 4 at TP4), across bf16, i8, i4r and i6r caches. Placed after every
+ * block_size 16 row so RAD_DERIVED block_size stays 16 when a caller leaves it unspecified. */
+#define R4D_QSA_BS4_BF16_ROWS(G)                                                                  \
+{ "attn_prefill_h256_gqa" #G "_bs4_bf16kv", "attn_paged", "attn",                                 \
+  "paged causal attention, query-tiled (prefill / chunked prefill)",                              \
+  "head_dim 256, " #G " queries per kv head, paged block 4, varlen",                              \
+  "bf16 query, bf16 kv cache, bf16 out",                                                          \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,                                                       \
+  ROW(cAttnPrefillH256G##G##Bs4Bf16), NOTUNE,                                                     \
+  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa##G##_bs4_bf16,                                  \
+  r4d_rad_attn_prefill_h256_gqa##G##_bs4_scratch,                                                 \
+  nullptr, nullptr,                                                                               \
+  r4d_shape_attn_paged, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },                 \
+{ "attn_decode_h256_gqa" #G "_bs4_bf16kv", "attn_paged", "attn",                                  \
+  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",         \
+  "head_dim 256, " #G " queries per kv head, paged block 4, q_len*gqa <= 64, no window",          \
+  "bf16 query, bf16 kv cache, bf16 out, f16 partials",                                            \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,                                                        \
+  ROW(cAttnDecodeH256G##G##Bs4Bf16), ROW(tAttnSplit), nullptr,                                    \
+  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa##G##_bs4_bf16,                                   \
+  r4d_rad_attn_decode_h256_gqa##G##_bs4_scratch,                                                  \
+  nullptr, nullptr,                                                                               \
+  r4d_shape_attn_paged },                                                                         \
+{ "attn_decode_gq_h256_gqa" #G "_bs4_bf16kv", "attn_paged_gate_quant", "attn",                    \
+  "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",      \
+  "attn_decode_h256_gqa" #G "_bs4_bf16kv's geometry; gate_quant_fp8 over the merged rows: "       \
+  "sigmoid only, group 128",                                                                      \
+  "bf16 query, bf16 kv cache, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",      \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,                                                        \
+  ROW(cAttnDecodeGqH256G##G##Bs4Bf16), ROW(tAttnSplit), nullptr,                                  \
+  nullptr, nullptr, r4d_rad_attn_decode_gq_h256_gqa##G##_bs4_bf16,                                \
+  r4d_rad_attn_decode_h256_gqa##G##_bs4_scratch,                                                  \
+  nullptr, nullptr,                                                                               \
+  r4d_shape_attn_paged_gate_quant, nullptr, r4d_fuse_attn_paged_gate_quant },                     \
+{ "attn_decode_ghq_h256_gqa" #G "_bs4_bf16kv", "attn_paged_gate_had_quant", "attn",               \
+  "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the "   \
+  "merge",                                                                                        \
+  "attn_decode_gq_h256_gqa" #G "_bs4_bf16kv's geometry; gate_had_quant_i8g over the merged rows: "\
+  "sigmoid only, group 128",                                                                      \
+  "bf16 query, bf16 kv cache, bf16 gated out, int8 codes of its width-128 Hadamard with an f32 "  \
+  "scale per 128 columns",                                                                        \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,                                                        \
+  ROW(cAttnDecodeGqH256G##G##Bs4Bf16), ROW(tAttnSplit), nullptr,                                  \
+  nullptr, nullptr, r4d_rad_attn_decode_ghq_h256_gqa##G##_bs4_bf16,                               \
+  r4d_rad_attn_decode_h256_gqa##G##_bs4_scratch,                                                  \
+  nullptr, nullptr,                                                                               \
+  nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant },
+
+#define R4D_QSA_BS4_QUANT_ROWS(G, tag, Tag, KVDOC)                                                \
+{ "attn_prefill_h256_gqa" #G "_bs4_" #tag, "attn_paged", "attn",                                  \
+  "paged causal attention, query-tiled (prefill / chunked prefill)",                              \
+  "head_dim 256, " #G " queries per kv head, paged block 4, varlen",                              \
+  "bf16 query, " KVDOC ", bf16 out",                                                              \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,                                                       \
+  ROW(cAttnPrefillH256G##G##Bs4##Tag), NOTUNE,                                                    \
+  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa##G##_bs4_##tag,                                 \
+  r4d_rad_attn_prefill_h256_gqa##G##_bs4_##tag##_scratch,                                         \
+  nullptr, nullptr,                                                                               \
+  nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },                              \
+{ "attn_decode_h256_gqa" #G "_bs4_" #tag, "attn_paged", "attn",                                   \
+  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",         \
+  "head_dim 256, " #G " queries per kv head, paged block 4, q_len*gqa <= 64, no window",          \
+  "bf16 query, " KVDOC ", bf16 out, f16 partials",                                                \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,                                                        \
+  ROW(cAttnDecodeH256G##G##Bs4##Tag), ROW(tAttnSplit), nullptr,                                   \
+  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa##G##_bs4_##tag,                                  \
+  r4d_rad_attn_decode_h256_gqa##G##_bs4_##tag##_scratch,                                          \
+  nullptr, nullptr,                                                                               \
+  nullptr },                                                                                      \
+{ "attn_decode_gq_h256_gqa" #G "_bs4_" #tag, "attn_paged_gate_quant", "attn",                     \
+  "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",      \
+  "attn_decode_h256_gqa" #G "_bs4_" #tag "'s geometry; gate_quant_fp8 over the merged rows: "     \
+  "sigmoid only, group 128",                                                                      \
+  "bf16 query, " KVDOC ", bf16 gated out, E4M3 codes with an f32 scale per 128 columns",          \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,                                                        \
+  ROW(cAttnDecodeGqH256G##G##Bs4##Tag), ROW(tAttnSplit), nullptr,                                 \
+  nullptr, nullptr, r4d_rad_attn_decode_gq_h256_gqa##G##_bs4_##tag,                               \
+  r4d_rad_attn_decode_h256_gqa##G##_bs4_##tag##_scratch,                                          \
+  nullptr, nullptr,                                                                               \
+  nullptr, nullptr, r4d_fuse_attn_paged_gate_quant },                                             \
+{ "attn_decode_ghq_h256_gqa" #G "_bs4_" #tag, "attn_paged_gate_had_quant", "attn",                \
+  "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the "   \
+  "merge",                                                                                        \
+  "attn_decode_gq_h256_gqa" #G "_bs4_" #tag "'s geometry; gate_had_quant_i8g over the merged "    \
+  "rows: sigmoid only, group 128",                                                                \
+  "bf16 query, " KVDOC ", bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale "\
+  "per 128 columns",                                                                              \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,                                                        \
+  ROW(cAttnDecodeGqH256G##G##Bs4##Tag), ROW(tAttnSplit), nullptr,                                 \
+  nullptr, nullptr, r4d_rad_attn_decode_ghq_h256_gqa##G##_bs4_##tag,                              \
+  r4d_rad_attn_decode_h256_gqa##G##_bs4_##tag##_scratch,                                          \
+  nullptr, nullptr,                                                                               \
+  nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant },
+
+R4D_QSA_BS4_BF16_ROWS(8)
+R4D_QSA_BS4_QUANT_ROWS(8, i8,  I8,  "i8 kv cache (int8 K and V, one f16 scale each per token and head)")
+R4D_QSA_BS4_QUANT_ROWS(8, i4r, I4r, "i4r kv cache (4-bit K and V rotated, one f16 scale each per token and head)")
+R4D_QSA_BS4_QUANT_ROWS(8, i6r, I6r, "i6r kv cache (6-bit K and V rotated, one f16 scale each per token and head)")
+R4D_QSA_BS4_BF16_ROWS(4)
+R4D_QSA_BS4_QUANT_ROWS(4, i8,  I8,  "i8 kv cache (int8 K and V, one f16 scale each per token and head)")
+R4D_QSA_BS4_QUANT_ROWS(4, i4r, I4r, "i4r kv cache (4-bit K and V rotated, one f16 scale each per token and head)")
+R4D_QSA_BS4_QUANT_ROWS(4, i6r, I6r, "i6r kv cache (6-bit K and V rotated, one f16 scale each per token and head)")
+#undef R4D_QSA_BS4_BF16_ROWS
+#undef R4D_QSA_BS4_QUANT_ROWS
+
 
 { "attn_prefill_h128_gqa8_bf16kv", "attn_paged", "attn",
   "paged causal attention, query-tiled (prefill / chunked prefill)",
@@ -13002,6 +13134,11 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_decode_h256_gqa6_bs4_bf16kv", "attn_decode_h256_gqa6_bs4_i8",
         "attn_decode_h256_gqa12_i4r", "attn_decode_h256_gqa6_bs4_i4r",
         "attn_decode_h256_gqa12_i6r", "attn_decode_h256_gqa6_bs4_i6r",
+        /* ...and Qwen4-35B-A3B's QSA decode attention at gqa 8 (TP1/TP2) and gqa 4 (TP4) */
+        "attn_decode_h256_gqa8_bs4_bf16kv", "attn_decode_h256_gqa8_bs4_i8",
+        "attn_decode_h256_gqa8_bs4_i4r", "attn_decode_h256_gqa8_bs4_i6r",
+        "attn_decode_h256_gqa4_bs4_bf16kv", "attn_decode_h256_gqa4_bs4_i8",
+        "attn_decode_h256_gqa4_bs4_i4r", "attn_decode_h256_gqa4_bs4_i6r",
         /* ...and the dense layout's decode attention and merge at six query heads a KV head
          * (Qwen3.8-27B), the int8 and bf16 caches */
         "attn_decode_h256_gqa6_i8", "attn_decode_h256_gqa6_bf16kv",

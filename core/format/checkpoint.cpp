@@ -304,6 +304,9 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
         if (out->arch == "inkling2loop") out->arch = "inkling2";
         /* ERNIE-5.5 MoE (`ernie5_5_moe`) strips underscores to `ernie55moe`, served by `ernie55`. */
         if (out->arch == "ernie55moe") out->arch = "ernie55";
+        /* Qwen4 MoE (`qwen4_moe`, e.g. Qwen4-35B-A3B) shares the exact Qwen4 gated-residual,
+         * GDN/QSA, PLE, MTP and vision architecture served by `qwen4exp`. */
+        if (out->arch == "qwen4moe") out->arch = "qwen4exp";
     }
     if (const char* nm = gs("_name_or_path")) out->name = nm;
 
@@ -1244,7 +1247,18 @@ int Checkpoint::open_safetensors(const std::string& path) {
             meta_.set("retrieval.type", role);
         }
     }
-    if (!meta_dir_.empty() && !path_exists(dir_ + "/tokenizer.json")) tok_dir_ = meta_dir_;
+    if (!path_exists(dir_ + "/tokenizer.json")) {
+        if (!meta_dir_.empty()) {
+            tok_dir_ = !path_exists(meta_dir_ + "/tokenizer.json") &&
+                       path_exists(meta_dir_ + "/tokenizer-compat/tokenizer.json")
+                           ? meta_dir_ + "/tokenizer-compat"
+                           : meta_dir_;
+        } else if (path_exists(dir_ + "/tokenizer-compat/tokenizer.json")) {
+            /* Qwen4 ships a Python/tiktoken tokenizer in the checkpoint root and places the
+             * standard HuggingFace tokenizer.json + chat_template.jinja under tokenizer-compat/. */
+            tok_dir_ = dir_ + "/tokenizer-compat";
+        }
+    }
     if (!is_file && !is_index) {
         RAD_TRY(add_companions());
         RAD_TRY(add_torch_files());

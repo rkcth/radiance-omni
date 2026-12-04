@@ -1,0 +1,28 @@
+# qwen4-35b-a3b-iq3r-v4.recipe -- Qwen4-35B-A3B from its bf16 checkpoint (Qwen/Qwen4-35B-A3B)
+# with IQR-V4 3-bit routed experts for maximum KV headroom on 24/32 GiB cards.
+#
+#   rad-convert <Qwen4-35B-A3B checkpoint> \
+#       --recipe data/recipes/qwen4-35b-a3b-iq3r-v4.recipe \
+#       --max-spec 3 -o qwen4-35b-a3b-iq3r-v4.rad
+#
+# Footprint: ~17.5 GiB of GPU-resident weights + 20.5 GiB E4M3 n-gram table (mmap'd on host RAM).
+# Same layout and cross-backend (RDNA4 + Blackwell, TP1/TP2/TP4) compatibility as
+# qwen4-35b-a3b-iq4r-v4.recipe, with 3-bit MAD trellis codes on the routed experts.
+
+blk.*.ffn_gate_up_exps.*.weight      gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+blk.*.ffn_down_exps.*.weight         gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+
+blk.*.attn_qg.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_k.weight                  rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_v.weight                  rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_inz.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_out.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight       rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight          rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+blk.*.ple_ngram.weight               rtn  codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=5.126953125e-3
+
+mtp.draft_head.weight                rtn  codes=u2 zero=u8 group=128 scale=f16

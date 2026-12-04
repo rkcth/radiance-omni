@@ -4817,3 +4817,78 @@ TEST(index_weight_map_matches_subdirectory_shard_paths) {
     CHECK_EQ(std::memcmp(x->data, sub2_x.bytes.data(), sub2_x.bytes.size()), 0);
     CHECK_EQ(std::memcmp(y->data, base_y.bytes.data(), base_y.bytes.size()), 0);
 }
+
+TEST(qwen4_moe_aliases_to_qwen4exp_and_discovers_tokenizer_compat) {
+    const std::string qwen4_cfg = R"({
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 2048,
+            "num_hidden_layers": 40,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "vocab_size": 248320,
+            "max_position_embeddings": 1048576,
+            "hc_count": 4,
+            "hc_lowrank": 256,
+            "full_attention_interval": 4,
+            "ple_layer_ids": [2],
+            "ple_embed_dim": 2048,
+            "ngram_size": 3,
+            "heads_per_ngram": 8,
+            "ngram_vocab_size_base": 10000000,
+            "make_ngram_vocab_size_divisible_by": 512,
+            "split_ngram_parts": 128,
+            "eos_token_id": 248044
+        }
+    })";
+    /* 1. Without root tokenizer.json, falls back to tokenizer-compat/. */
+    {
+        const std::string dir = write_checkpoint({ bf16("x.weight", { 2, 2 }, 1.0f) },
+                                                 qwen4_cfg.c_str());
+        std::filesystem::create_directory(dir + "/tokenizer-compat");
+        write_file(dir + "/tokenizer-compat/tokenizer.json", "{}");
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        CHECK_EQ(ck.meta().arch, std::string("qwen4exp"));
+        CHECK_EQ(ck.tok_dir(), dir + "/tokenizer-compat");
+        CHECK_EQ(ck.meta().m.n_layers, 40);
+        CHECK_EQ(ck.meta().m.n_embd, 2048);
+        CHECK_EQ(ck.meta().m.n_head, 16);
+        CHECK_EQ(ck.meta().m.n_head_kv, 2);
+        CHECK_EQ(ck.meta().m.n_ff, 512);
+        CHECK_EQ(ck.meta().m.n_expert, 256);
+        CHECK_EQ(ck.meta().m.n_expert_used, 8);
+    }
+    /* 2. When root tokenizer.json is present, it wins over tokenizer-compat/. */
+    {
+        const std::string dir = write_checkpoint({ bf16("x.weight", { 2, 2 }, 1.0f) },
+                                                 qwen4_cfg.c_str());
+        write_file(dir + "/tokenizer.json", "{}");
+        std::filesystem::create_directory(dir + "/tokenizer-compat");
+        write_file(dir + "/tokenizer-compat/tokenizer.json", "{}");
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        CHECK_EQ(ck.meta().arch, std::string("qwen4exp"));
+        CHECK_EQ(ck.tok_dir(), dir);
+    }
+    /* 3. With meta_dir_ set, falls back to meta_dir_/tokenizer-compat/ when root is absent. */
+    {
+        const std::string weights = write_checkpoint({ bf16("x.weight", { 2, 2 }, 1.0f) },
+                                                     qwen4_cfg.c_str());
+        const std::string meta = write_checkpoint({ bf16("m.weight", { 2, 2 }, 1.0f) },
+                                                  qwen4_cfg.c_str());
+        std::filesystem::create_directory(meta + "/tokenizer-compat");
+        write_file(meta + "/tokenizer-compat/tokenizer.json", "{}");
+        Checkpoint ck;
+        ck.set_meta_dir(meta);
+        REQUIRE_EQ(ck.open(weights), RAD_OK);
+        CHECK_EQ(ck.meta().arch, std::string("qwen4exp"));
+        CHECK_EQ(ck.tok_dir(), meta + "/tokenizer-compat");
+    }
+}
