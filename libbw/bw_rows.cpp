@@ -726,12 +726,12 @@ static const RadConstraint cLogitRerankI8[] = {
     { "n_embd", RAD_C_DIV, 128, nullptr },
 };
 static const RadConstraint cKvStore[] = {
-    { "block_size", RAD_C_EQ, 16, nullptr },
+    { "block_size", RAD_C_GE, 1,   nullptr },
     { "kv_dtype",   RAD_C_IN,  0, "bf16,f16,fp8_e4m3,i8" },
 };
 static const RadConstraint cAttnPagedClean[] = {
-    { "block_size", RAD_C_EQ, 16, nullptr },
-    { "head_dim",   RAD_C_GE, 32, nullptr },
+    { "block_size", RAD_C_GE, 1,   nullptr },
+    { "head_dim",   RAD_C_GE, 32,  nullptr },
     { "head_dim",   RAD_C_LE, 512, nullptr },
     { "gqa",        RAD_C_GE,  1, nullptr },
     { "gqa",        RAD_C_LE, 16, nullptr },
@@ -871,7 +871,7 @@ static const RadConstraint cNgramIds[] = {
     { "ngram", RAD_C_LE, 8, nullptr },
 };
 static const RadConstraint cAttnPagedTree[] = {
-    { "block_size", RAD_C_EQ, 16,  nullptr },
+    { "block_size", RAD_C_GE, 1,   nullptr },
     { "head_dim",   RAD_C_GE, 32,  nullptr },
     { "head_dim",   RAD_C_LE, 512, nullptr },
     { "gqa",        RAD_C_GE,  1,  nullptr },
