@@ -216,6 +216,7 @@ struct Model {
     bool    arm8 = false;
 
     rad_buf b_hout = 0, b_logits = 0;
+    mutable HcCaptureState cap_state{};
 
     /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h). Declared only when
      * the deployment speculates, since its ~2.5 GiB of weights would otherwise be loaded and never
@@ -1692,7 +1693,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 static bool pipelined(const Model& m, int64_t T) {
     const int64_t R = m.piece_rows;
     if (!m.pipe_on || R <= 0 || T <= R) return false;
-    if (m.moecfg.calib || m.calib.on || dbg_resid_on() || !m.op_embed_ar) return false;
+    if (m.moecfg.calib || m.calib.on || dbg_resid_on() || cvec_capture_on() || !m.op_embed_ar)
+        return false;
     for (const Layer& l : m.layers) {
         if (!(l.full ? l.attn.issues_ar(T) : l.gdn.issues_ar(T))) return false;
         if (!l.mlp.issues_ar(T, R)) return false;
@@ -1931,6 +1933,9 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         l.hc_ffn.write(c, T, 0, T);
         /* The request's control vector, on the stream the write just finished. */
         l.proj.step(c, batch, 0, T);
+        /* Env-gated offline residual capture right AFTER proj and BEFORE CAST route/add (zero cost when unset). */
+        hc_capture_residual(c, batch, (int)li, m.b_h, g.n_embd, m.hccfg.hc, g.dtype, 0, T,
+                            &m.cap_state);
         l.cast_route.step(c, batch, 0, T);
         l.cast_add.step(c, batch, 0, T);
         dbg_resid(c, (int)li, "ffn", g.n_embd, m.b_h, m.a_x.x);
@@ -1999,7 +2004,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
  * weights do not fit device memory (more experts streamed, more n-gram rows faulted from the
  * mapped table). */
 uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
-    if (!c || !batch) return 0;
+    if (!c || !batch || cvec_capture_on()) return 0;
     if (batch->enc) return 1;
     Model& m = g_model[rad_slot(c)];
     /* Which side of the indexer's exactness bound the step is on by the attention group's exact
@@ -2078,7 +2083,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* A pass is about 930 launches, nearly all dependent, and the kernels of its decode heights
      * have chained forms: on two R9700 a full pass under the draft head went from 13.9 to 12.5 ms
      * and the step without the head from 9.98 to 9.17 ms at one sequence. */
-    out->chain_pays = RAD_CHAIN_ALWAYS;
+    out->chain_pays = cvec_capture_on() ? RAD_CHAIN_NONE : RAD_CHAIN_ALWAYS;
     /* A step of one prefill sequence with its checkpoint inside it (RadBatch::ckpt_cut): the delta
      * net runs its recurrence in two pieces and snapshots between them (rad_block_gdn_q.h), and
      * the connection reads cut their pieces at the checkpoint (HyperConn::read_pieces), so the

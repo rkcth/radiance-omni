@@ -3608,6 +3608,24 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         RAD_ERR("serve: start() has not run, or stopped at --debug-graph");
         return RAD_E_STATE;
     }
+    /* Offline residual capture uses process-wide env vars and a single output/span file: enforce
+     * at most one capture engine lifetime per process (neither concurrent nor sequential reuse). */
+    if (const char* cap_env = std::getenv("RADIANCE_CVEC_CAPTURE_FILE"); cap_env && *cap_env) {
+        if (cfg_.kld()) {
+            RAD_ERR("RADIANCE_CVEC_CAPTURE_FILE is incompatible with --kld / scoring mode");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (cfg_.max_seqs != 1) {
+            RAD_ERR("RADIANCE_CVEC_CAPTURE_FILE requires max-num-seqs: 1 (got %lld)",
+                    (long long)cfg_.max_seqs);
+            return RAD_E_INVAL;
+        }
+        static std::atomic<bool> g_capture_engine_used{false};
+        if (g_capture_engine_used.exchange(true, std::memory_order_acq_rel)) {
+            RAD_ERR("RADIANCE_CVEC_CAPTURE_FILE supports at most one capture engine lifetime per process");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
     embedding_ = ranks_[0]->program.pooled_buf != RAD_NULL_HANDLE;
     const bool audio_gen = ranks_[0]->program.is_audio_generator();
     const bool video_gen = ranks_[0]->program.is_video_generator();

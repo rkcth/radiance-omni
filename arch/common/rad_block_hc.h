@@ -33,6 +33,19 @@
 #ifndef RAD_BLOCK_HC_H
 #define RAD_BLOCK_HC_H
 
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
 #include "rad_linear.h"
 
 namespace rad {
@@ -835,6 +848,513 @@ inline void HyperConn::write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) co
                 brow_slice(w.x.x, r0, rows, g.n_embd),
                 brow_slice(w.inj, r0, rows, c.hc),
                 brow_slice(w.h, r0, rows, hn()));
+}
+
+/* ================================================================== env-gated residual capture
+ *
+ * Offline activation capture for HATS/CAST v3 vector extraction directly on served `.rad` models.
+ * Strictly zero overhead when `RADIANCE_CVEC_CAPTURE_FILE` is unset (one cached static bool).
+ * When enabled:
+ *   - Runs post-FFN right BEFORE `cast_route` / `cast_add`, so it works both on Stock (no vector
+ *     loaded) and with active CAST Job A(+B) during Job B/C capture.
+ *   - Supports stream-averaged `[n_embd]` (default, compatible with `build_cvec`) or full
+ *     per-stream `[hc * n_embd]` (`RADIANCE_CVEC_CAPTURE_PER_STREAM=1`).
+ *   - Supports tail pooling (`RADIANCE_CVEC_CAPTURE_TAIL`, default 32) or per-request half-open
+ *     token span `[start_tok, end_tok)` via `RADIANCE_CVEC_CAPTURE_SPAN_FILE` (re-read per pass).
+ *   - Optional `RADIANCE_CVEC_CAPTURE_LAYERS` ("lo-hi,...") restricts captured layers (default >= 1).
+ *   - Optional `RADIANCE_CVEC_CAPTURE_STATS_FILE` appends per-layer per-stream RMS JSONL stats. */
+inline bool cvec_capture_on() {
+    static const bool on = []() -> bool {
+        const char* s = std::getenv("RADIANCE_CVEC_CAPTURE_FILE");
+        return s != nullptr && *s != '\0';
+    }();
+    return on;
+}
+
+inline bool hc_capture_layers_valid(const char* spec) {
+    if (!spec || !*spec) return true;
+    const char* s = spec;
+    while (*s) {
+        if (!std::isdigit((unsigned char) *s)) return false;
+        char* e = nullptr;
+        const long lo = std::strtol(s, &e, 10);
+        if (e == s || lo < 0 || lo > 1000000L) return false;
+        long hi = lo;
+        if (*e == '-') {
+            const char* h = e + 1;
+            if (!std::isdigit((unsigned char) *h)) return false;
+            hi = std::strtol(h, &e, 10);
+            if (e == h || hi < lo || hi > 1000000L) return false;
+        }
+        if (*e == ',') {
+            s = e + 1;
+            if (*s == '\0') return false;
+            continue;
+        }
+        return *e == '\0';
+    }
+    return false;
+}
+
+inline bool hc_capture_layer_matches(int layer, const char* spec) {
+    if (!spec || !*spec) return layer >= 1;
+    if (!hc_capture_layers_valid(spec)) return false;
+    const char* s = spec;
+    while (*s) {
+        char* e = nullptr;
+        const long lo = std::strtol(s, &e, 10);
+        long hi = lo;
+        if (*e == '-') hi = std::strtol(e + 1, &e, 10);
+        if (layer >= (int) lo && layer <= (int) hi) return true;
+        if (*e == ',') { s = e + 1; continue; }
+        break;
+    }
+    return false;
+}
+
+inline bool hc_capture_layer_on(int layer) {
+    static const char* const spec = std::getenv("RADIANCE_CVEC_CAPTURE_LAYERS");
+    return hc_capture_layer_matches(layer, spec);
+}
+
+inline bool hc_capture_parse_span_bytes(const char* data, size_t len,
+                                        int64_t* lo_out, int64_t* hi_out) {
+    if (lo_out) *lo_out = -1;
+    if (hi_out) *hi_out = -1;
+    if (!data || len == 0 || len >= 128u) return false;
+    if (std::memchr(data, '\0', len) != nullptr) return false;
+    char tmp[128];
+    std::memcpy(tmp, data, len);
+    tmp[len] = '\0';
+    const char* p = tmp;
+    while (*p && std::isspace((unsigned char) *p)) ++p;
+    if (!std::isdigit((unsigned char) *p)) return false;
+    errno = 0;
+    char* e1 = nullptr;
+    const long long lo = std::strtoll(p, &e1, 10);
+    if (errno == ERANGE || e1 == p || lo < 0 || !std::isspace((unsigned char) *e1)) return false;
+    p = e1;
+    while (*p && std::isspace((unsigned char) *p)) ++p;
+    if (!std::isdigit((unsigned char) *p)) return false;
+    errno = 0;
+    char* e2 = nullptr;
+    const long long hi = std::strtoll(p, &e2, 10);
+    if (errno == ERANGE || e2 == p || hi <= lo) return false;
+    p = e2;
+    while (*p && std::isspace((unsigned char) *p)) ++p;
+    if (*p != '\0') return false;
+    if (lo_out) *lo_out = (int64_t) lo;
+    if (hi_out) *hi_out = (int64_t) hi;
+    return true;
+}
+
+inline bool hc_capture_parse_span_str(const char* text, int64_t* lo_out, int64_t* hi_out) {
+    if (!text) return false;
+    return hc_capture_parse_span_bytes(text, std::strlen(text), lo_out, hi_out);
+}
+
+/* Pure window computation for residual capture (unit-tested directly in arch_test):
+ * Computes half-open local row slice [local_lo, local_hi) within a prefill chunk covering
+ * sequence positions [pos0, pos0 + rows). Sets *partial_chunk = true if a chunked prefill
+ * or prefix-cache slice splits the requested tail or span so the caller can fail closed
+ * instead of silently emitting partial/mis-weighted records. */
+inline bool hc_capture_compute_window(int64_t pos0, int64_t rows, int64_t tail_max,
+                                      bool has_span, int64_t span_lo, int64_t span_hi,
+                                      int64_t* local_lo, int64_t* local_hi,
+                                      bool* partial_chunk) {
+    if (local_lo) *local_lo = 0;
+    if (local_hi) *local_hi = 0;
+    if (partial_chunk) *partial_chunk = false;
+    if (rows <= 0 || pos0 < 0) return false;
+    if (has_span) {
+        if (span_lo < 0 || span_hi <= span_lo) return false;
+        const int64_t lo = std::max<int64_t>(0, span_lo - pos0);
+        const int64_t hi = std::min<int64_t>(rows, span_hi - pos0);
+        if (lo >= hi) return false;
+        if ((hi - lo) < (span_hi - span_lo)) {
+            if (partial_chunk) *partial_chunk = true;
+            return false;
+        }
+        if (local_lo) *local_lo = lo;
+        if (local_hi) *local_hi = hi;
+        return true;
+    }
+    const int64_t eff_tail = tail_max > 0 ? tail_max : 32;
+    if (pos0 > 0 && rows < eff_tail) {
+        if (partial_chunk) *partial_chunk = true;
+        return false;
+    }
+    const int64_t k_tail = rows < eff_tail ? rows : eff_tail;
+    if (local_lo) *local_lo = rows - k_tail;
+    if (local_hi) *local_hi = rows;
+    return true;
+}
+
+inline void hc_capture_pool_bf16(const uint16_t* raw, int64_t k, int64_t n, int64_t hc,
+                                 bool per_stream,
+                                 std::vector<float>* last_out,
+                                 std::vector<float>* mean_out,
+                                 std::vector<double>* stream_rms_out = nullptr) {
+    if (!raw || k <= 0 || n <= 0 || hc < 1 || !last_out || !mean_out) return;
+    const int64_t out_dim   = per_stream ? (hc * n) : n;
+    const int64_t row_elems = hc * n;
+    std::vector<double> last_acc((size_t) out_dim, 0.0);
+    std::vector<double> mean_acc((size_t) out_dim, 0.0);
+    if (stream_rms_out) stream_rms_out->assign((size_t) hc, 0.0);
+
+    const double inv_hc   = 1.0 / (double) hc;
+    const double inv_k    = 1.0 / (double) k;
+    const double inv_tail = 1.0 / (double) (k * hc);
+    const double inv_n    = 1.0 / (double) n;
+
+    for (int64_t t = 0; t < k; ++t) {
+        const uint16_t* rp = raw + (size_t) t * (size_t) row_elems;
+        const bool is_last = (t == k - 1);
+        for (int64_t s = 0; s < hc; ++s) {
+            const uint16_t* sp = rp + (size_t) s * (size_t) n;
+            const int64_t dst_off = per_stream ? (s * n) : 0;
+            double ss = 0.0;
+            for (int64_t i = 0; i < n; ++i) {
+                const uint32_t u = (uint32_t) sp[(size_t) i] << 16;
+                float f;
+                std::memcpy(&f, &u, sizeof(float));
+                const double fd = (double) f;
+                ss += fd * fd;
+                mean_acc[(size_t) (dst_off + i)] += fd * (per_stream ? inv_k : inv_tail);
+                if (is_last) last_acc[(size_t) (dst_off + i)] += fd * (per_stream ? 1.0 : inv_hc);
+            }
+            if (stream_rms_out) (*stream_rms_out)[(size_t) s] += std::sqrt(ss * inv_n) * inv_k;
+        }
+    }
+
+    last_out->resize((size_t) out_dim);
+    mean_out->resize((size_t) out_dim);
+    for (int64_t i = 0; i < out_dim; ++i) {
+        (*last_out)[(size_t) i] = (float) last_acc[(size_t) i];
+        (*mean_out)[(size_t) i] = (float) mean_acc[(size_t) i];
+    }
+}
+
+struct HcCaptureState {
+    bool has_failed_step = false;
+    int  failed_step     = 0;
+    bool has_meta_step   = false;
+    int  meta_step       = 0;
+    int32_t dma_pos0     = 0;
+    int32_t dma_out0     = 0;
+    int32_t pos0         = 0;
+    int32_t out0         = 0;
+    std::vector<uint16_t> dma_raw;
+};
+
+inline void hc_capture_residual(RadCtx* c_, const RadBatch* batch, int layer,
+                                rad_buf h, int64_t n, int64_t hc, const char* dtype,
+                                int64_t r0, int64_t rows, HcCaptureState* st) {
+    if (!cvec_capture_on()) return;
+    if (!c_ || !batch || !h || !st || n <= 0 || hc < 1 || rows <= 0 || r0 != 0) return;
+    if (batch->draft_pass != 0 || batch->enc != 0) return;
+
+    static const char* const cap_path    = std::getenv("RADIANCE_CVEC_CAPTURE_FILE");
+    static const char* const stats_path  = std::getenv("RADIANCE_CVEC_CAPTURE_STATS_FILE");
+    static const char* const span_path   = std::getenv("RADIANCE_CVEC_CAPTURE_SPAN_FILE");
+    static const char* const layers_spec = std::getenv("RADIANCE_CVEC_CAPTURE_LAYERS");
+    static const bool layers_spec_ok     = hc_capture_layers_valid(layers_spec);
+    static const int64_t tail_max = []() -> int64_t {
+        const char* s = std::getenv("RADIANCE_CVEC_CAPTURE_TAIL");
+        const int64_t v = s ? std::atoll(s) : 32;
+        return v > 0 ? v : 32;
+    }();
+    static const bool per_stream = []() -> bool {
+        const char* s = std::getenv("RADIANCE_CVEC_CAPTURE_PER_STREAM");
+        return s != nullptr && *s != '\0' && std::strcmp(s, "0") != 0;
+    }();
+
+    const int rank = rad_rank(c_);
+    const int world_size = rad_world_size(c_);
+    if (rank == 0) {
+        static std::once_flag banner_once;
+        std::call_once(banner_once, []() {
+            std::fprintf(stderr,
+                         "radiance: cvec capture ACTIVE -> %s (per_stream=%d, tail=%lld, layers=%s, span_file=%s)\n",
+                         cap_path ? cap_path : "", per_stream ? 1 : 0, (long long) tail_max,
+                         (layers_spec && *layers_spec) ? layers_spec : ">=1",
+                         (span_path && *span_path) ? span_path : "none");
+        });
+    }
+
+    static std::mutex cap_mu;
+
+    /* Check if an earlier layer in this step already latched a capture failure on this rank. */
+    if (st->has_failed_step && st->failed_step == batch->step) return;
+
+    /* Deterministic failure: every rank reaches the identical conclusion and calls rad_step_fail
+     * together, preventing TP collective deadlocks and halting writes for remaining layers. */
+    auto fail_all_ranks = [&](const char* msg) {
+        st->has_failed_step = true;
+        st->failed_step = batch->step;
+        rad_step_fail(c_, msg);
+    };
+
+    /* Rank-local buffer, device-sync, or rank-0 file-I/O failure: at TP>1, calling rad_step_fail
+     * on one rank alone would leave peer ranks blocked in the next all-reduce, so abort loudly.
+     * Caller MUST NOT hold cap_mu when calling this helper. */
+    auto fail_local_io = [&](const char* msg) {
+        if (world_size > 1) {
+            std::fprintf(stderr, "radiance: FATAL multi-rank cvec capture error (rank %d/%d): %s\n",
+                         rank, world_size, msg);
+            std::fflush(stderr);
+            std::abort();
+        }
+        fail_all_ranks(msg);
+    };
+
+    /* ALL deterministic batch-safety checks run identically on EVERY rank BEFORE layer filtering
+     * and BEFORE rank != 0, so a nonmatching layer filter can never bypass prefill validation. */
+    if (batch->phase == RAD_PHASE_MIXED ||
+        (batch->phase == RAD_PHASE_PREFILL && batch->n_seq != 1) ||
+        (batch->phase == RAD_PHASE_DECODE && batch->n_seq != 1)) {
+        fail_all_ranks("RADIANCE_CVEC_CAPTURE_FILE requires single-request execution (set max-num-seqs: 1)");
+        return;
+    }
+    if (batch->phase != RAD_PHASE_PREFILL) return;
+    if (!dtype || std::strcmp(dtype, "bf16") != 0) {
+        fail_all_ranks("RADIANCE_CVEC_CAPTURE_FILE supports bf16 residual streams only");
+        return;
+    }
+    if (!layers_spec_ok) {
+        fail_all_ranks("RADIANCE_CVEC_CAPTURE_LAYERS has invalid syntax (expected comma-separated N or LO-HI)");
+        return;
+    }
+
+    /* Enforce strict single-pass unchunked prompt prefill: n_out == 1, pos0 == 0,
+     * out_ids[0] == rows - 1. */
+    if (batch->n_out != 1) {
+        fail_all_ranks("RADIANCE_CVEC_CAPTURE_FILE requires single-pass unchunked prompt prefill (n_out == 1)");
+        return;
+    }
+
+    /* Copy batch->positions[0] and batch->out_ids[0] ONCE per (rank, step) into per-model
+     * HcCaptureState storage (static slot storage in the arch plugin, reset only on a future
+     * declare() after Engine::~Engine() drains streams, so DMA targets never die on the stack). */
+    if (!st->has_meta_step || st->meta_step != batch->step) {
+        st->dma_pos0 = 0;
+        st->dma_out0 = (int32_t) (rows - 1);
+        bool queued_d2h = false;
+        const char* copy_err = nullptr;
+        if (batch->positions) {
+            if (rad_memcpy_async(&st->dma_pos0, batch->positions, sizeof(int32_t), rad_stream(c_)) < 0)
+                copy_err = "RADIANCE_CVEC_CAPTURE_FILE: failed to copy batch->positions[0]";
+            else
+                queued_d2h = true;
+        }
+        if (!copy_err && batch->out_ids) {
+            if (rad_memcpy_async(&st->dma_out0, batch->out_ids, sizeof(int32_t), rad_stream(c_)) < 0)
+                copy_err = "RADIANCE_CVEC_CAPTURE_FILE: failed to copy batch->out_ids[0]";
+            else
+                queued_d2h = true;
+        }
+        if (queued_d2h && rad_stream_sync(rad_stream(c_)) < 0 && !copy_err)
+            copy_err = "RADIANCE_CVEC_CAPTURE_FILE: rad_stream_sync failed reading batch metadata";
+        if (copy_err) {
+            fail_local_io(copy_err);
+            return;
+        }
+        st->pos0 = st->dma_pos0;
+        st->out0 = st->dma_out0;
+        st->has_meta_step = true;
+        st->meta_step = batch->step;
+    }
+    const int32_t pos0 = st->pos0;
+    const int32_t out0 = st->out0;
+
+    if (pos0 != 0) {
+        fail_all_ranks("RADIANCE_CVEC_CAPTURE_FILE requires unchunked prefill starting at pos0 == 0 "
+                       "(disable prefix caching and raise max-num-batched-tokens)");
+        return;
+    }
+    if (batch->out_ids && out0 != (int32_t) (rows - 1)) {
+        fail_all_ranks("RADIANCE_CVEC_CAPTURE_FILE requires out_ids[0] == rows - 1 (prompt-end completion)");
+        return;
+    }
+
+    if (!hc_capture_layer_on(layer)) return;
+
+    void* p = rad_buf_ptr(c_, h);
+    if (!p) {
+        fail_local_io("RADIANCE_CVEC_CAPTURE_FILE: null residual stream pointer");
+        return;
+    }
+
+    /* Snapshot optional span file ONCE per (engine step scope, step) SHARED across all ranks of
+     * the single active capture engine under cap_mu. */
+    bool has_span = false;
+    bool span_err = false;
+    int64_t span_lo = -1, span_hi = -1;
+    if (span_path && *span_path) {
+        struct SpanKey {
+            const void* scope;
+            int step;
+            bool operator==(const SpanKey& o) const { return scope == o.scope && step == o.step; }
+        };
+        struct SpanKeyHash {
+            size_t operator()(const SpanKey& k) const {
+                const size_t h1 = std::hash<const void*>{}(k.scope);
+                const size_t h2 = std::hash<int>{}(k.step);
+                return h1 ^ (h2 + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2));
+            }
+        };
+        struct SpanVal {
+            bool err = true;
+            int64_t lo = -1;
+            int64_t hi = -1;
+            uint64_t seq = 0;
+        };
+        const void* const step_scope =
+            (batch->n_kv_groups > 0 && batch->kv && batch->kv[0].seqused_h)
+                ? (const void*) batch->kv[0].seqused_h
+                : (const void*) c_;
+        const SpanKey sk{ step_scope, batch->step };
+        std::lock_guard<std::mutex> lk(cap_mu);
+        static std::unordered_map<SpanKey, SpanVal, SpanKeyHash> span_cache;
+        static uint64_t span_tick = 0;
+        auto it = span_cache.find(sk);
+        if (it == span_cache.end()) {
+            if (span_cache.size() >= 256u) {
+                const uint64_t cutoff = span_tick > 64u ? (span_tick - 64u) : 0u;
+                for (auto cit = span_cache.begin(); cit != span_cache.end(); ) {
+                    if (cit->second.seq < cutoff) cit = span_cache.erase(cit);
+                    else ++cit;
+                }
+            }
+            SpanVal sv{};
+            sv.seq = ++span_tick;
+            FILE* sfp = std::fopen(span_path, "rb");
+            if (sfp) {
+                char buf[128];
+                const size_t nread = std::fread(buf, 1, sizeof(buf), sfp);
+                const bool at_eof = (std::feof(sfp) != 0);
+                const bool f_err = (std::ferror(sfp) != 0);
+                const bool c_ok = (std::fclose(sfp) == 0);
+                const bool f_ok = !f_err && c_ok;
+                int64_t slo = -1, shi = -1;
+                if (f_ok && at_eof && nread < sizeof(buf) &&
+                    hc_capture_parse_span_bytes(buf, nread, &slo, &shi)) {
+                    sv.err = false;
+                    sv.lo = slo;
+                    sv.hi = shi;
+                }
+            }
+            it = span_cache.emplace(sk, sv).first;
+        }
+        has_span = true;
+        span_err = it->second.err;
+        span_lo = it->second.lo;
+        span_hi = it->second.hi;
+    }
+    if (span_err) {
+        fail_all_ranks("RADIANCE_CVEC_CAPTURE_SPAN_FILE missing, unreadable, or malformed (expected '<lo> <hi>')");
+        return;
+    }
+
+    int64_t local_lo = 0, local_hi = 0;
+    bool partial_chunk = false;
+    if (!hc_capture_compute_window((int64_t) pos0, rows, tail_max, has_span, span_lo, span_hi,
+                                   &local_lo, &local_hi, &partial_chunk)) {
+        fail_all_ranks(has_span
+                           ? "RADIANCE_CVEC_CAPTURE_SPAN_FILE: configured span [lo, hi) is outside prompt [0, rows)"
+                           : "RADIANCE_CVEC_CAPTURE_FILE: invalid capture window");
+        return;
+    }
+
+    const uint64_t uk = (uint64_t) (local_hi - local_lo);
+    const uint64_t uhc = (uint64_t) hc;
+    const uint64_t un = (uint64_t) n;
+    const uint64_t ulo = (uint64_t) local_lo;
+    constexpr uint64_t kMaxSz = std::numeric_limits<size_t>::max();
+    if (un > kMaxSz / uhc) {
+        fail_all_ranks("RADIANCE_CVEC_CAPTURE_FILE: row_elems overflow");
+        return;
+    }
+    const uint64_t urow = uhc * un;
+    if (urow > kMaxSz / 2u || uk > kMaxSz / (2u * urow) || ulo > kMaxSz / (2u * urow)) {
+        fail_all_ranks("RADIANCE_CVEC_CAPTURE_FILE: capture slice byte-size overflow");
+        return;
+    }
+
+    /* Non-zero ranks have completed every deterministic validation identically to rank 0. */
+    if (rank != 0) return;
+
+    const size_t n_elems = (size_t) (uk * urow);
+    const size_t byte_off = (size_t) (ulo * urow * 2u);
+    if (st->dma_raw.size() < n_elems) st->dma_raw.resize(n_elems);
+    uint16_t* const raw_ptr = st->dma_raw.data();
+    const char* src = (const char*) p + byte_off;
+    const int cp_rc = rad_memcpy_async(raw_ptr, src, n_elems * 2u, rad_stream(c_));
+    if (rad_stream_sync(rad_stream(c_)) < 0) {
+        /* Failed stream sync leaves DMA completion uncertain; per Engine::~Engine()'s device-fault
+         * policy, exit immediately rather than unwinding or retaining an unconfirmed buffer. */
+        std::fprintf(stderr,
+                     "radiance: FATAL cvec capture stream sync failure (rank %d/%d): exiting for restart\n",
+                     rank, world_size);
+        std::fflush(stderr);
+        std::abort();
+    }
+    if (cp_rc < 0) {
+        /* Stream fence succeeded above, so no device write to raw_ptr remains pending: release now. */
+        std::vector<uint16_t>{}.swap(st->dma_raw);
+        fail_local_io("RADIANCE_CVEC_CAPTURE_FILE: device-to-host residual copy failed");
+        return;
+    }
+
+    std::vector<float> last_v, mean_v;
+    std::vector<double> stream_rms;
+    hc_capture_pool_bf16(raw_ptr, (int64_t) uk, n, hc, per_stream, &last_v, &mean_v,
+                         (stats_path && *stats_path) ? &stream_rms : nullptr);
+    /* rad_stream_sync succeeded above, so DMA is complete: release buffer immediately so large
+     * capture spans never retain memory in the static plugin slot after a step or teardown. */
+    std::vector<uint16_t>{}.swap(st->dma_raw);
+
+    const int64_t out_dim = (int64_t) last_v.size();
+    const char* io_err = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(cap_mu);
+        if (cap_path && *cap_path) {
+            FILE* fp = std::fopen(cap_path, "ab");
+            if (!fp) {
+                io_err = "RADIANCE_CVEC_CAPTURE_FILE: fopen failed";
+            } else {
+                const int32_t hdr[4] = { (int32_t) layer, (int32_t) out_dim, (int32_t) rows, (int32_t) uk };
+                const bool write_ok =
+                    (std::fwrite(hdr, sizeof(int32_t), 4, fp) == 4u) &&
+                    (std::fwrite(last_v.data(), sizeof(float), (size_t) out_dim, fp) == (size_t) out_dim) &&
+                    (std::fwrite(mean_v.data(), sizeof(float), (size_t) out_dim, fp) == (size_t) out_dim) &&
+                    (std::fflush(fp) == 0);
+                const bool close_ok = (std::fclose(fp) == 0);
+                if (!write_ok || !close_ok)
+                    io_err = "RADIANCE_CVEC_CAPTURE_FILE: short write, flush, or close failure";
+            }
+        }
+        if (!io_err && stats_path && *stats_path && !stream_rms.empty()) {
+            FILE* sfp = std::fopen(stats_path, "ab");
+            if (!sfp) {
+                io_err = "RADIANCE_CVEC_CAPTURE_STATS_FILE: fopen failed";
+            } else {
+                bool ok = (std::fprintf(sfp, "{\"layer\":%d,\"rows\":%lld,\"k\":%lld,\"stream_rms\":[",
+                                        layer, (long long) rows, (long long) uk) >= 0);
+                for (size_t s = 0; ok && s < stream_rms.size(); ++s)
+                    ok = (std::fprintf(sfp, "%s%.6f", s ? "," : "", stream_rms[s]) >= 0);
+                if (ok) ok = (std::fprintf(sfp, "]}\n") >= 0);
+                if (ok) ok = (std::fflush(sfp) == 0);
+                const bool close_ok = (std::fclose(sfp) == 0);
+                if (!ok || !close_ok)
+                    io_err = "RADIANCE_CVEC_CAPTURE_STATS_FILE: write, flush, or close failure";
+            }
+        }
+    }
+    if (io_err) {
+        fail_local_io(io_err);
+        return;
+    }
 }
 
 }  /* namespace arch */

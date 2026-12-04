@@ -682,6 +682,7 @@ struct Model {
     rad_kvgroup kv_full = 0, kv_win = 0;
 
     rad_buf x = 0, valres = 0, post = 0, h_out = 0, logits = 0;
+    mutable HcCaptureState cap_state{};
     ActQ h{}, vin{}, attn{}, ffn{};
     rad_buf q = 0, k = 0, v = 0, gate = 0, gate_up = 0;
 
@@ -1135,7 +1136,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                     (lay.cast_route.op_gate != 0) || (lay.cast_add.op != 0);
         const bool defer_attn_add = can_fold_res;
         const bool defer_mlp_add  = can_fold_res && (l + 1 < g.n_layer) &&
-                                    !is_tap[(size_t)l] && !layer_has_cast;
+                                    !is_tap[(size_t)l] && !layer_has_cast && !cvec_capture_on();
 
         RicursiveAttn::Src as{};
         as.in_norm        = nm.ckpt("%s.input_layernorm.weight", pre);
@@ -1247,6 +1248,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         lay.attn.step(c, batch);
         lay.mlp.step(c, batch);
         lay.proj.step(c, batch, 0, T);
+        hc_capture_residual(c, batch, (int)li, m.x, m.g.n_embd, 1, m.g.dtype, 0, T,
+                            &m.cap_state);
         lay.cast_route.step(c, batch, 0, T);
         lay.cast_add.step(c, batch, 0, T);
 
@@ -1271,7 +1274,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
-    out->chain_pays = RAD_CHAIN_ALWAYS;
+    out->chain_pays = cvec_capture_on() ? RAD_CHAIN_NONE : RAD_CHAIN_ALWAYS;
     out->control_vector_ok = 1;
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
     if (da && std::strstr(da, "DFlash2")) {

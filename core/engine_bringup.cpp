@@ -1541,6 +1541,67 @@ int Engine::declare() {
             cfg_.prefix_cache = false;
         }
     }
+    /* When offline residual capture is enabled (RADIANCE_CVEC_CAPTURE_FILE), reject incompatible
+     * modes at startup (scoring/KLD, multi-sequence concurrency, speculative drafting) and turn
+     * off prefix caching so every captured prompt runs as a complete single-pass prefill from
+     * position 0. Chunked prompts exceeding max-num-batched-tokens still fail closed cleanly at
+     * step time via rad_step_fail rather than hanging in a scheduler retry loop. */
+    if (const char* cap_env = std::getenv("RADIANCE_CVEC_CAPTURE_FILE"); cap_env && *cap_env) {
+        if (cfg_.kld()) {
+            RAD_ERR("RADIANCE_CVEC_CAPTURE_FILE is incompatible with --kld / scoring mode");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (cfg_.max_seqs != 1) {
+            RAD_ERR("RADIANCE_CVEC_CAPTURE_FILE requires max-num-seqs: 1 (got %lld)",
+                    (long long)cfg_.max_seqs);
+            return RAD_E_INVAL;
+        }
+        if (cfg_.n_spec > 0) {
+            RAD_ERR("RADIANCE_CVEC_CAPTURE_FILE requires num-speculative-tokens: 0 (got %d)",
+                    cfg_.n_spec);
+            return RAD_E_INVAL;
+        }
+        if (const char* ls = std::getenv("RADIANCE_CVEC_CAPTURE_LAYERS"); ls && *ls) {
+            bool syntax_ok = true;
+            bool matched_any = false;
+            const char* p = ls;
+            while (*p) {
+                if (!std::isdigit((unsigned char)*p)) { syntax_ok = false; break; }
+                char* e = nullptr;
+                const long lo = std::strtol(p, &e, 10);
+                if (e == p || lo < 0 || lo > 1000000L) { syntax_ok = false; break; }
+                long hi = lo;
+                if (*e == '-') {
+                    const char* h = e + 1;
+                    if (!std::isdigit((unsigned char)*h)) { syntax_ok = false; break; }
+                    hi = std::strtol(h, &e, 10);
+                    if (e == h || hi < lo || hi > 1000000L) { syntax_ok = false; break; }
+                }
+                if (lo <= (long)(meta_.n_layers - 1) && hi >= 0) matched_any = true;
+                if (*e == ',') {
+                    p = e + 1;
+                    if (*p == '\0') { syntax_ok = false; break; }
+                    continue;
+                }
+                if (*e != '\0') syntax_ok = false;
+                break;
+            }
+            if (!syntax_ok) {
+                RAD_ERR("RADIANCE_CVEC_CAPTURE_LAYERS='%s' has invalid syntax", ls);
+                return RAD_E_INVAL;
+            }
+            if (!matched_any) {
+                RAD_ERR("RADIANCE_CVEC_CAPTURE_LAYERS='%s' matches 0 layers of this %lld-layer model",
+                        ls, (long long)meta_.n_layers);
+                return RAD_E_INVAL;
+            }
+        }
+        cfg_.n_spec = 0;
+        cfg_.prefix_cache = false;
+        cfg_.prefix_cache_mib = 0;
+        prefix_off_why_ = "cvec capture: every prompt token must run from position 0";
+        decide("--no-prefix-cache", "prefix caching off", prefix_off_why_);
+    }
     /* An E4M3 cache is one plugin's (RadArchProbe::kv_fp8_ok). A plugin that does not say it
      * serves one would declare a cache no attention kernel reads, so the flag is refused with the
      * cache that serves in its place. */

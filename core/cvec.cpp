@@ -142,6 +142,8 @@ struct PackageJson {
     bool                     condition_threshold_set = false;
     bool                     condition_invert    = false;
     int                      cast_router_layer = -1;
+    int64_t                  cast_gate_layer = -1;
+    bool                     cast_gate_layer_set = false;
     int                      cast_n_routes = 0;
     int                      cast_n_experts = 0;
     int64_t                  cast_think_after = 24;
@@ -370,6 +372,19 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
             }
             if (const auto v = cj->find("router_layer"); v != cj->end() && v->is_number_integer())
                 out->cast_router_layer = v->get<int>();
+            if (const auto v = cj->find("gate_layer"); v != cj->end() && !v->is_null()) {
+                if (!v->is_number_integer()) {
+                    *why = "control vector " + path + ": cast.gate_layer must be an integer";
+                    return RAD_E_INVAL;
+                }
+                const int64_t gl64 = v->get<int64_t>();
+                if (gl64 < 1 || gl64 > 1000000) {
+                    *why = "control vector " + path + ": cast.gate_layer out of range";
+                    return RAD_E_INVAL;
+                }
+                out->cast_gate_layer = gl64;
+                out->cast_gate_layer_set = true;
+            }
             if (const auto v = cj->find("n_routes"); v != cj->end() && v->is_number_integer())
                 out->cast_n_routes = v->get<int>();
             if (const auto v = cj->find("n_experts"); v != cj->end() && v->is_number_integer())
@@ -1305,8 +1320,13 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
     const int64_t hc_max = n_hc > 1 ? n_hc : 1;
 
     /* The hint is optional, but when a file states one it must be this model's architecture: a
-     * direction is a basis vector inferred from that architecture's residual stream. */
-    if (!f.model_hint.empty() && !arch.empty() && f.model_hint != arch)
+     * direction is a basis vector inferred from that architecture's residual stream.
+     * Normalize `qwen4_moe` / `qwen4moe` -> `qwen4exp` to match Checkpoint's arch canonicalization. */
+    auto norm_arch = [](const std::string& a) -> std::string {
+        if (a == "qwen4_moe" || a == "qwen4moe") return "qwen4exp";
+        return a;
+    };
+    if (!f.model_hint.empty() && !arch.empty() && norm_arch(f.model_hint) != norm_arch(arch))
         return fail("control vector " + path + ": the vector is for architecture '" + f.model_hint +
                     "', this container is '" + arch + "' -- a direction from another model's "
                     "residual basis would move hidden states along a meaningless axis");
@@ -1383,10 +1403,20 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         const CvecTensor* t_ood_whiten = t_ood_wh ? t_ood_wh : t_ood_is;
         const CvecTensor* t_gate_w     = f.tensor("gate.w");
         const CvecTensor* t_gate_b     = f.tensor("gate.b");
+        const CvecTensor* t_gate_mu    = f.tensor("gate.mu");
         const CvecTensor* t_ref_w      = f.tensor("refusal.condition.w");
         const CvecTensor* t_ref_mu     = f.tensor("refusal.condition.mu");
         const int K_gates = (int) pj.cast_token_gates.size();
         const int K_top   = pj.has_top_token_gates ? (int) pj.top_token_gates.size() : 0;
+        if (K_gates > 0 && K_top > 0)
+            return fail("control vector " + path +
+                        ": cannot specify both cast.token_gates and top-level token_gates");
+        if (pj.cast_gate_layer_set && K_top > 0)
+            return fail("control vector " + path +
+                        ": cast.gate_layer cannot be combined with top-level token_gates (use token_gates.gate_layer)");
+        if (pj.cast_gate_layer_set && K_gates == 0)
+            return fail("control vector " + path +
+                        ": cast.gate_layer requires cast.token_gates");
         bool has_gate_dirs = false;
         int64_t tgate_dir_first = -1, tgate_dir_last = -1;
         int64_t ref_dir_first = -1, ref_dir_last = -1, ref_dir_w = 0, ref_n_dir = 0;
@@ -1397,6 +1427,11 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                 t.name == "router.ood_whiten" || t.name == "router.ood_inv_std" ||
                 t.name == "gate.w" || t.name == "gate.b")
                 continue;
+            if (t.name == "gate.mu") {
+                if (K_gates <= 0)
+                    return fail("control vector " + path + ": gate.mu requires cast.token_gates");
+                continue;
+            }
             if (t.name == "refusal.condition.w") {
                 const bool w_ok = (t.ne[0] == n_embd) || (hc_max > 1 && t.ne[0] == hc_max * n_embd);
                 if (t.n_dims != 1 || !w_ok || t.rad_dtype != RAD_F32)
@@ -1593,6 +1628,16 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
 
         /* Optional token gates validation (either cast.token_gates or top-level token_gates). */
         int E_total = E;
+        int cast_gl = rl;
+        if (pj.cast_gate_layer_set) {
+            if (pj.cast_gate_layer < 1 || pj.cast_gate_layer >= n_model_layers)
+                return fail("control vector " + path + ": cast.gate_layer out of range");
+            if (pj.cast_gate_layer != rl && pj.cast_gate_layer > 1023)
+                return fail("control vector " + path +
+                            ": cast.gate_layer exceeds 10-bit wire packing limit (1023)");
+            cast_gl = (int) pj.cast_gate_layer;
+        }
+        bool gate_mu_full_stream = false;
         if (K_gates > 0) {
             if (!t_gate_w)
                 return fail("control vector " + path + ": cast.token_gates requires tensor gate.w");
@@ -1605,6 +1650,23 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                 if (t_gate_b->rad_dtype != RAD_F32 || t_gate_b->n_dims != 1 ||
                     t_gate_b->ne[0] != K_gates || !f.tensor_data(*t_gate_b))
                     return fail("control vector " + path + ": gate.b must be F32 [K]");
+            }
+            if (t_gate_mu) {
+                const auto gmu_dt = t_gate_mu->rad_dtype;
+                const bool gmu_1d = (t_gate_mu->n_dims == 1 && t_gate_mu->ne[0] == n_embd);
+                const bool gmu_ps_1d = (hc_max > 1 && t_gate_mu->n_dims == 1 && t_gate_mu->ne[0] == hc_max * n_embd);
+                const bool gmu_ps_2d = (hc_max > 1 && t_gate_mu->n_dims == 2 &&
+                                        t_gate_mu->ne[0] == n_embd && t_gate_mu->ne[1] == hc_max);
+                if ((gmu_dt != RAD_F32 && gmu_dt != RAD_F16) || (!gmu_1d && !gmu_ps_1d && !gmu_ps_2d) ||
+                    !f.tensor_data(*t_gate_mu))
+                    return fail("control vector " + path + ": gate.mu must be F32/F16 [n_embd]" +
+                                (hc_max > 1 ? ", [hc * n_embd], or [n_embd, hc]" : ""));
+                gate_mu_full_stream = gmu_ps_1d || gmu_ps_2d;
+            } else if (cast_gl != rl) {
+                return fail("control vector " + path +
+                            ": cast.gate_layer (" + std::to_string(cast_gl) +
+                            ") != cast.router_layer (" + std::to_string(rl) +
+                            ") requires tensor 'gate.mu' centered at gate_layer");
             }
             if (has_gate_dirs) {
                 if (E + K_gates > kCastMaxExperts)
@@ -1629,6 +1691,9 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             const int default_gl = pj.has_tgate_gate_layer ? pj.tgate_gate_layer : rl;
             if (default_gl < 1 || default_gl >= n_model_layers)
                 return fail("control vector " + path + ": token_gates.gate_layer out of range");
+            if (default_gl != rl && default_gl > 1023)
+                return fail("control vector " + path +
+                            ": token_gates.gate_layer exceeds 10-bit wire packing limit (1023)");
             tg_gate_layer = -1;
             const int def_first = pj.tgate_last >= 0 ? pj.tgate_first : (tgate_dir_first >= 0 ? (int) tgate_dir_first : first);
             const int def_last  = pj.tgate_last >= 0 ? pj.tgate_last  : (tgate_dir_last >= 0  ? (int) tgate_dir_last  : last);
@@ -1639,6 +1704,9 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                 const int gl = sp.has_gate_layer ? sp.gate_layer : default_gl;
                 if (gl < 1 || gl >= n_model_layers)
                     return fail("control vector " + path + ": gate '" + sp.name + "' gate_layer out of range");
+                if (gl != rl && gl > 1023)
+                    return fail("control vector " + path + ": gate '" + sp.name +
+                                "' gate_layer exceeds 10-bit wire packing limit (1023)");
                 if (tg_gate_layer < 0) tg_gate_layer = gl;
                 else if (gl != tg_gate_layer)
                     return fail("control vector " + path + ": all token_gates must share one gate_layer");
@@ -1646,6 +1714,10 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                 const int glast = sp.has_layer_range ? sp.last : def_last;
                 if (gf < 1 || glast < gf || glast >= n_model_layers)
                     return fail("control vector " + path + ": gate '" + sp.name + "' invalid layer_range");
+                if (gl > glast)
+                    return fail("control vector " + path + ": gate '" + sp.name + "' gate_layer (" +
+                                std::to_string(gl) + ") > layer_range last (" +
+                                std::to_string(glast) + "): gate would steer 0 layers");
                 tg_g_first[(size_t) g] = gf;
                 tg_g_last[(size_t) g]  = glast;
                 if (gf < tg_first_min) tg_first_min = gf;
@@ -1801,7 +1873,7 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         out->cast_ood_max_dist = ood_active ? ood_tau : 0.0f;
         out->cast_ood_whiten_mode = ood_whiten_mode;
         out->cast_post_tool_token = pj.cast_post_tool_token;
-        out->cast_gate_layer = (K_top > 0) ? tg_gate_layer : rl;
+        out->cast_gate_layer = (K_top > 0) ? tg_gate_layer : (K_gates > 0 ? cast_gl : rl);
         out->cast_gate_full_stream = (K_top > 0) ? tg_full_stream : false;
         out->cast_gate_per_gate_mu = (K_top > 0);
 
@@ -1837,6 +1909,7 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
 
         /* Expert table: [n_layers, E_total, cast_w] pre-scaled by `scale`, zero outside [first, last]. */
         out->cast_dir_data.assign((size_t)(n_model_layers * E_total * cast_w), 0.0f);
+        int64_t gate_dir_in_range_last = -1;
         for (int64_t l = first; l <= last; ++l) {
             const CvecTensor* t = f.tensor("direction." + std::to_string(l));
             if (!t)
@@ -1857,6 +1930,7 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                     if (!gsrc) return fail("control vector " + path + ": gate.dir." + std::to_string(l) + " outside file");
                     float* gdst = dst + (size_t)(E * cast_w);
                     for (int64_t i = 0; i < K_gates * cast_w; ++i) gdst[i] = gsrc[i] * scale;
+                    if (l > gate_dir_in_range_last) gate_dir_in_range_last = l;
                 }
             }
             out->scales[(size_t)l] = 1.0f;
@@ -2033,6 +2107,17 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                 if (g.expert_idx < -1 || g.expert_idx >= E_total)
                     return fail("control vector " + path + ": token_gates[" + std::to_string(k) +
                                 "] expert_idx out of range");
+                if (g.expert_idx >= 0 && cast_gl > cast_last_eff)
+                    return fail("control vector " + path + ": cast.token_gates[" + std::to_string(k) +
+                                "] gate_layer (" + std::to_string(cast_gl) +
+                                ") > layer_range last (" + std::to_string(cast_last_eff) +
+                                "): gate would steer 0 layers");
+                if (has_gate_dirs && g.expert_idx >= E &&
+                    (gate_dir_in_range_last < 0 || cast_gl > gate_dir_in_range_last))
+                    return fail("control vector " + path + ": cast.token_gates[" + std::to_string(k) +
+                                "] gate_layer (" + std::to_string(cast_gl) +
+                                ") > max active-range gate.dir layer (" +
+                                std::to_string(gate_dir_in_range_last) + "): gate would steer 0 layers");
                 if (gb) g.bias = gb[k];
                 if (!std::isfinite(g.gamma) || g.gamma < 0.0f || g.gamma > 1.0f)
                     return fail("control vector " + path + ": token_gates[" + std::to_string(k) +
@@ -2050,16 +2135,42 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                 for (size_t i = 0; i < gw_f32.size(); ++i) gw_f32[i] = rad_f16_to_f32(src16[i]);
             }
             std::vector<float> gate_mu((size_t) n_embd, 0.0f);
-            if (router_full_stream) {
+            const float* gate_mu_ptr = d_mu;
+            if (t_gate_mu) {
+                const int64_t raw_w = gate_mu_full_stream ? (hc_max * n_embd) : n_embd;
+                std::vector<float> raw_gmu((size_t) raw_w, 0.0f);
+                if (t_gate_mu->rad_dtype == RAD_F32) {
+                    std::memcpy(raw_gmu.data(), f.tensor_data(*t_gate_mu), raw_gmu.size() * sizeof(float));
+                } else {
+                    const uint16_t* src16 = (const uint16_t*) f.tensor_data(*t_gate_mu);
+                    for (size_t i = 0; i < raw_gmu.size(); ++i) raw_gmu[i] = rad_f16_to_f32(src16[i]);
+                }
+                for (float v : raw_gmu) {
+                    if (!std::isfinite(v))
+                        return fail("control vector " + path + ": gate.mu has a non-finite element");
+                }
+                if (gate_mu_full_stream) {
+                    const double inv_hc = 1.0 / (double) hc_max;
+                    for (int64_t j = 0; j < n_embd; ++j) {
+                        double acc = 0.0;
+                        for (int64_t s = 0; s < hc_max; ++s) acc += (double) raw_gmu[(size_t)(s * n_embd + j)];
+                        gate_mu[(size_t) j] = (float) (acc * inv_hc);
+                    }
+                } else {
+                    gate_mu = std::move(raw_gmu);
+                }
+                gate_mu_ptr = gate_mu.data();
+            } else if (router_full_stream) {
                 const double inv_hc = 1.0 / (double) hc_max;
                 for (int64_t j = 0; j < n_embd; ++j) {
                     double acc = 0.0;
                     for (int64_t s = 0; s < hc_max; ++s) acc += (double) d_mu[s * n_embd + j];
                     gate_mu[(size_t) j] = (float) (acc * inv_hc);
                 }
+                gate_mu_ptr = gate_mu.data();
             }
-            cast_pack_gate_table(out->cast_gates, rl, n_embd,
-                                 router_full_stream ? gate_mu.data() : d_mu, gw_f32.data(),
+            cast_pack_gate_table(out->cast_gates, cast_gl, n_embd,
+                                 gate_mu_ptr, gw_f32.data(),
                                  kCastMaxTokenGates, &out->cast_gate_tbl);
         } else if (K_top > 0) {
             out->cast_gates.reserve((size_t) K_top);

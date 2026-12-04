@@ -2988,4 +2988,372 @@ TEST(cast_think_exit_multitoken_bpe_config_auto_resolve_and_force_close) {
     }
 }
 
+/* HATS v3 M0 guards:
+ * 1. Explicit think_exit.pid_gate_index == -1 isolates think_exit from Job B token_gates[0]
+ *    (while preserving backward-compatible default 0 for legacy configs).
+ * 2. gate_layer > layer_range last is rejected fail-closed for both cast.token_gates and
+ *    top-level token_gates (while monitor-only expert_idx == -1 is permitted).
+ * 3. Qwen4-35B-A3B exact single-token <think>=248068 / </think>=248069 force_close(),
+ *    effort=off closed-prompt detection, multi-turn preserve_thinking=true, and qwen4_moe
+ *    model_hint canonicalization to qwen4exp. */
+TEST(hats_v3_p0_guards_and_qwen4_think_exit) {
+    const int64_t D = 8;
+    const int L = 6;
+    auto make_cast_base = [&](const char* hint) {
+        GgufWriter w;
+        w.strs.push_back({ "general.architecture", "controlvector" });
+        if (hint) w.strs.push_back({ "controlvector.model_hint", hint });
+        w.tensors.push_back({ "router.mu", std::vector<float>((size_t) D, 0.0f), 0 });
+        w.tensors.push_back({ "router.w", std::vector<float>((size_t) (2 * D), 0.1f), 2 });
+        for (int l = 1; l <= 4; ++l) {
+            std::vector<float> dirs((size_t) (2 * D), 0.0f);
+            dirs[0] = 1.0f;
+            dirs[(size_t) D + 1] = 1.0f;
+            w.tensors.push_back({ "direction." + std::to_string(l), std::move(dirs), 2 });
+        }
+        return w;
+    };
+
+    /* 1. Explicit pid_gate_index = -1 in HATS v3 manifests ensures Job B token_gates[0] NEVER
+     * hijacks think_exit (while omitted pid_gate_index preserves legacy default 0).
+     * Also verifies gate.mu is packed (not router.mu) when cast.gate_layer != cast.router_layer,
+     * and rejecting cast.gate_layer != cast.router_layer when gate.mu is omitted. */
+    {
+        GgufWriter w_no_gmu = make_cast_base("qwen4_moe");
+        std::vector<float> gw((size_t) D, 0.0f);
+        gw[0] = 1.0f;
+        w_no_gmu.tensors.push_back({ "gate.w", gw, 1 });
+        GgufWriter w = w_no_gmu;
+        w.tensors.push_back({ "gate.mu", std::vector<float>((size_t) D, 0.75f), 0 });
+        const char* kJson = R"({
+            "mode": "cast", "scale": 1.0, "layer_range": [2, 4],
+            "cast": {
+                "router_layer": 2, "gate_layer": 3, "n_routes": 2, "n_experts": 2,
+                "route_names": ["r0", "r1"], "expert_names": ["e0", "e1"],
+                "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+                "token_gates": [{ "expert_idx": 0, "kp": 1.0, "u_max": 1.5, "phase_mask": 8 }],
+                "think_exit": {
+                    "enabled": true,
+                    "pid_gate_index": -1,
+                    "think_open_token": 248068,
+                    "think_close_token": 248069,
+                    "min_think_tokens": 128,
+                    "reserve_output_tokens": 1024,
+                    "ramp_tokens": 64
+                }
+            }
+        })";
+        /* Mismatched gate_layer != router_layer WITHOUT gate.mu MUST fail closed. */
+        auto no_gmu = load(w_no_gmu, D, L, "qwen4-no-gatemu.gguf", kJson, 1);
+        CHECK_EQ(no_gmu.rc, (int) RAD_E_INVAL);
+        CHECK(no_gmu.err.find("gate.mu") != std::string::npos);
+
+        /* model_hint="qwen4_moe" loads cleanly against arch="qwen4exp" with gate.mu. */
+        auto lr = load(w, D, L, "qwen4-pid-default.gguf", kJson, 1);
+        REQUIRE_OK(lr.rc);
+        CHECK_EQ(lr.cv.cast_gate_layer, 3);
+        CHECK_EQ(lr.cv.cast_think_exit.pid_gate_index, -1);
+        /* Verify cast_gate_tbl packs gate.mu (0.75f), NOT router.mu (0.0f). */
+        REQUIRE(lr.cv.cast_gate_tbl.size() >= (size_t) (rad::kCastGateTblHeaderElems + D));
+        for (int64_t j = 0; j < D; ++j)
+            CHECK(std::fabs(lr.cv.cast_gate_tbl[(size_t) (rad::kCastGateTblHeaderElems + j)] - 0.75f) < 1e-6f);
+        /* Even if Job B token_gate[0] fires at u=1.5, think_exit MUST stay 0.0 below reserve! */
+        CHECK_EQ(rad::cast_think_exit_boost(lr.cv.cast_think_exit, true, 500, 1.5f, 1.5f,
+                                            500, 16384), 0.0f);
+    }
+
+    /* 2a. cast.token_gates with gate_layer > layer_range last MUST fail closed (0 steered layers). */
+    {
+        GgufWriter w = make_cast_base("qwen4exp");
+        std::vector<float> gw((size_t) D, 0.0f);
+        gw[0] = 1.0f;
+        w.tensors.push_back({ "gate.w", std::move(gw), 1 });
+        w.tensors.push_back({ "gate.mu", std::vector<float>((size_t) D, 0.25f), 0 });
+        const char* kBadGateLayer = R"({
+            "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+            "cast": {
+                "router_layer": 2, "gate_layer": 4, "n_routes": 2, "n_experts": 2,
+                "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+                "token_gates": [{ "expert_idx": 0, "kp": 1.0, "u_max": 1.5, "phase_mask": 8 }]
+            }
+        })";
+        auto bad = load(w, D, L, "cast-bad-gl.gguf", kBadGateLayer, 1);
+        CHECK_EQ(bad.rc, (int) RAD_E_INVAL);
+        CHECK(bad.err.find("steer 0 layers") != std::string::npos);
+
+        /* Monitor-only gate (expert_idx == -1) is NOT a steering gate and stays allowed. */
+        const char* kMonitorOnly = R"({
+            "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+            "cast": {
+                "router_layer": 2, "gate_layer": 4, "n_routes": 2, "n_experts": 2,
+                "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+                "token_gates": [{ "expert_idx": -1, "kp": 1.0, "u_max": 1.5, "phase_mask": 8 }]
+            }
+        })";
+        auto mon = load(w, D, L, "cast-mon-gl.gguf", kMonitorOnly, 1);
+        REQUIRE_OK(mon.rc);
+        CHECK_EQ(mon.cv.cast_gate_layer, 4);
+
+        /* Boundary & narrowing checks: gl == last accepted (plus bits 53..62 + salt change),
+         * while gl == 0, gl == n_layers, oversized 4294967299, and non-integer "3" are refused! */
+        const char* kEqLast = R"({
+            "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+            "cast": {
+                "router_layer": 2, "gate_layer": 3, "n_routes": 2, "n_experts": 2,
+                "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+                "token_gates": [{ "expert_idx": 0, "kp": 1.0, "u_max": 1.5, "phase_mask": 8 }]
+            }
+        })";
+        const char* kGlRouter = R"({
+            "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+            "cast": {
+                "router_layer": 2, "gate_layer": 2, "n_routes": 2, "n_experts": 2,
+                "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+                "token_gates": [{ "expert_idx": 0, "kp": 1.0, "u_max": 1.5, "phase_mask": 8 }]
+            }
+        })";
+        auto eq_l = load(w, D, L, "cast-gl-eqlast.gguf", kEqLast, 1);
+        auto eq_r = load(w, D, L, "cast-gl-eqrl.gguf", kGlRouter, 1);
+        REQUIRE_OK(eq_l.rc);
+        REQUIRE_OK(eq_r.rc);
+        CHECK_EQ(eq_l.cv.cast_gate_layer, 3);
+        CHECK(eq_l.cv.cast_salt != eq_r.cv.cast_salt);
+        {
+            rad::CastDevice cd{};
+            cd.router = eq_l.cv.cast_router_data.data();
+            cd.dir = eq_l.cv.cast_dir_data.data();
+            cd.rmap = eq_l.cv.cast_rmap.data();
+            int32_t sr_dummy[4] = {};
+            cd.seq_route = sr_dummy;
+            const RadControlVector view = rad::control_vector_view(eq_l.cv, nullptr, &cd);
+            CHECK_EQ((int) (((uint64_t) view.cast_max_slots >> 53) & 0x3FFull), 3);
+        }
+
+        const char* kBadZero = R"({
+            "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+            "cast": {
+                "router_layer": 2, "gate_layer": 0, "n_routes": 2, "n_experts": 2,
+                "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+                "token_gates": [{ "expert_idx": 0, "kp": 1.0, "u_max": 1.5, "phase_mask": 8 }]
+            }
+        })";
+        const char* kBadHigh = R"({
+            "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+            "cast": {
+                "router_layer": 2, "gate_layer": 6, "n_routes": 2, "n_experts": 2,
+                "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+                "token_gates": [{ "expert_idx": 0, "kp": 1.0, "u_max": 1.5, "phase_mask": 8 }]
+            }
+        })";
+        const char* kBadNarrow = R"({
+            "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+            "cast": {
+                "router_layer": 2, "gate_layer": 4294967299, "n_routes": 2, "n_experts": 2,
+                "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+                "token_gates": [{ "expert_idx": 0, "kp": 1.0, "u_max": 1.5, "phase_mask": 8 }]
+            }
+        })";
+        const char* kBadStr = R"({
+            "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+            "cast": {
+                "router_layer": 2, "gate_layer": "3", "n_routes": 2, "n_experts": 2,
+                "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+                "token_gates": [{ "expert_idx": 0, "kp": 1.0, "u_max": 1.5, "phase_mask": 8 }]
+            }
+        })";
+        const char* kBadNoGates = R"({
+            "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+            "cast": {
+                "router_layer": 2, "gate_layer": 3, "n_routes": 2, "n_experts": 2,
+                "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]]
+            }
+        })";
+        CHECK_EQ(load(w, D, L, "cast-gl-zero.gguf", kBadZero, 1).rc, (int) RAD_E_INVAL);
+        CHECK_EQ(load(w, D, L, "cast-gl-high.gguf", kBadHigh, 1).rc, (int) RAD_E_INVAL);
+        CHECK_EQ(load(w, D, L, "cast-gl-narrow.gguf", kBadNarrow, 1).rc, (int) RAD_E_INVAL);
+        CHECK_EQ(load(w, D, L, "cast-gl-str.gguf", kBadStr, 1).rc, (int) RAD_E_INVAL);
+        CHECK_EQ(load(w, D, L, "cast-gl-nogates.gguf", kBadNoGates, 1).rc, (int) RAD_E_INVAL);
+
+        /* Also verify qwen4moe spelling (no underscore) canonicalizes cleanly. */
+        GgufWriter wm = make_cast_base("qwen4moe");
+        wm.tensors.push_back({ "gate.w", std::vector<float>((size_t) D, 1.0f), 1 });
+        wm.tensors.push_back({ "gate.mu", std::vector<float>((size_t) D, 0.25f), 0 });
+        REQUIRE_OK(load(wm, D, L, "qwen4moe-alias.gguf", kEqLast, 1).rc);
+
+        /* Active-range gate.dir coverage: layer_range=[1,3], gate_layer=3, gate.dir at L2 & L5
+         * (L5 lies outside active [1,3], so loaded gate.dir max is L2 < 3) MUST fail closed! */
+        GgufWriter w_gdir = make_cast_base("qwen4exp");
+        w_gdir.tensors.push_back({ "gate.w", std::vector<float>((size_t) D, 1.0f), 1 });
+        w_gdir.tensors.push_back({ "gate.mu", std::vector<float>((size_t) D, 0.25f), 0 });
+        w_gdir.tensors.push_back({ "gate.dir.2", std::vector<float>((size_t) D, 1.0f), 1 });
+        w_gdir.tensors.push_back({ "gate.dir.5", std::vector<float>((size_t) D, 1.0f), 1 });
+        const char* kBadGateDirRange = R"({
+            "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+            "cast": {
+                "router_layer": 2, "gate_layer": 3, "n_routes": 2, "n_experts": 2,
+                "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+                "token_gates": [{ "kp": 1.0, "u_max": 1.5, "phase_mask": 8 }]
+            }
+        })";
+        auto bad_gdir = load(w_gdir, D, L, "cast-bad-gdir-range.gguf", kBadGateDirRange, 1);
+        CHECK_EQ(bad_gdir.rc, (int) RAD_E_INVAL);
+        CHECK(bad_gdir.err.find("steer 0 layers") != std::string::npos);
+
+        /* 10-bit packing limit check: distinct gate_layer > 1023 on a deep synthetic model MUST fail. */
+        GgufWriter w_deep = make_cast_base("qwen4exp");
+        w_deep.tensors.push_back({ "gate.w", std::vector<float>((size_t) D, 1.0f), 1 });
+        w_deep.tensors.push_back({ "gate.mu", std::vector<float>((size_t) D, 0.25f), 0 });
+        const char* kDeepGl = R"({
+            "mode": "cast", "scale": 1.0, "layer_range": [1, 4],
+            "cast": {
+                "router_layer": 2, "gate_layer": 1024, "n_routes": 2, "n_experts": 2,
+                "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+                "token_gates": [{ "expert_idx": -1, "kp": 1.0, "u_max": 1.5, "phase_mask": 8 }]
+            }
+        })";
+        auto deep_bad = load(w_deep, D, 1030, "cast-gl-1024.gguf", kDeepGl, 1);
+        CHECK_EQ(deep_bad.rc, (int) RAD_E_INVAL);
+        CHECK(deep_bad.err.find("10-bit") != std::string::npos);
+    }
+
+    /* 2b. Top-level token_gates with gate_layer > layer_range last, and forbidden combinations
+     * (cast.token_gates + top-level token_gates; cast.gate_layer + top-level token_gates). */
+    {
+        GgufWriter w = make_cast_base("qwen4exp");
+        std::vector<float> mu((size_t) D, 0.0f), c((size_t) D, 0.0f);
+        c[0] = 1.0f;
+        w.tensors.push_back({ "tgate.mu", std::move(mu), 1 });
+        w.tensors.push_back({ "tgate.c", c, 1 });
+        w.tensors.push_back({ "gate.w", c, 1 });
+        for (int l = 1; l <= 3; ++l)
+            w.tensors.push_back({ "tgate.dir." + std::to_string(l), c, 0 });
+        const char* kBadTopGate = R"({
+            "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+            "cast": {
+                "router_layer": 2, "n_routes": 2, "n_experts": 2,
+                "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]]
+            },
+            "token_gates": {
+                "gate_layer": 4,
+                "layer_range": [1, 3],
+                "scale": 1.0,
+                "gates": [{ "name": "reframe", "tau_lo": 0.1, "tau_hi": 0.5, "phase_mask": 2 }]
+            }
+        })";
+        auto bad = load(w, D, L, "top-bad-gl.gguf", kBadTopGate, 1);
+        CHECK_EQ(bad.rc, (int) RAD_E_INVAL);
+        CHECK(bad.err.find("steer 0 layers") != std::string::npos);
+
+        const char* kBothGates = R"({
+            "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+            "cast": {
+                "router_layer": 2, "n_routes": 2, "n_experts": 2,
+                "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+                "token_gates": [{ "expert_idx": 0, "kp": 1.0, "u_max": 1.5, "phase_mask": 8 }]
+            },
+            "token_gates": {
+                "gate_layer": 2,
+                "layer_range": [1, 3],
+                "scale": 1.0,
+                "gates": [{ "name": "reframe", "tau_lo": 0.1, "tau_hi": 0.5, "phase_mask": 2 }]
+            }
+        })";
+        auto both_bad = load(w, D, L, "both-gates-bad.gguf", kBothGates, 1);
+        CHECK_EQ(both_bad.rc, (int) RAD_E_INVAL);
+
+        const char* kCastGlWithTop = R"({
+            "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+            "cast": {
+                "router_layer": 2, "gate_layer": 2, "n_routes": 2, "n_experts": 2,
+                "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]]
+            },
+            "token_gates": {
+                "gate_layer": 2,
+                "layer_range": [1, 3],
+                "scale": 1.0,
+                "gates": [{ "name": "reframe", "tau_lo": 0.1, "tau_hi": 0.5, "phase_mask": 2 }]
+            }
+        })";
+        auto gl_top_bad = load(w, D, L, "cast-gl-with-top.gguf", kCastGlWithTop, 1);
+        CHECK_EQ(gl_top_bad.rc, (int) RAD_E_INVAL);
+    }
+
+    /* 3. Qwen4-35B-A3B exact <think>=248068 / </think>=248069 single-token force_close & multi-turn. */
+    {
+        rad::ReasoningSpan q4;
+        q4.open = 248068;
+        q4.close = 248069;
+        q4.set_open_seq(&q4.open, 1, false);
+        q4.set_close_seq(&q4.close, 1, false);
+
+        /* Single-turn effort=high ends with <|im_start|>assistant\n<think> (248068). */
+        const std::vector<int32_t> p_on = { 248045, 100, 200, 248046, 248045, 77091, 198, 248068 };
+        CHECK(rad::reasoning_prompt_starts_open(p_on, q4));
+        CHECK(!rad::reasoning_prompt_closed_think(p_on, q4));
+
+        /* Effort=off ends with <think></think> ([248068, 248069]). */
+        const std::vector<int32_t> p_off = { 248045, 100, 248046, 248045, 77091, 198, 248068, 248069 };
+        CHECK(rad::reasoning_prompt_closed_think(p_off, q4));
+        CHECK(!rad::reasoning_prompt_starts_open(p_off, q4));
+
+        /* Multi-turn preserve_thinking=true: prior assistant turn had <think>... </think>,
+         * current assistant turn re-opens <think> (248068) at tail. */
+        const std::vector<int32_t> p_mt = {
+            248045, 100, 248046, 248045, 77091, 198, 248068, 55, 66, 248069, 77, 248046,
+            248045, 200, 248046, 248045, 77091, 198, 248068
+        };
+        CHECK(rad::reasoning_prompt_starts_open(p_mt, q4));
+        CHECK(!rad::reasoning_prompt_closed_think(p_mt, q4));
+
+        /* Deterministic force_close at reserve_output_tokens=1536 (max_tokens=16384, ramp=256):
+         * rstart = 16384 - 1536 - 256 = 14592; full progress at gen = 14848! */
+        rad::CastThinkExitConfig cfg;
+        cfg.enabled = true;
+        cfg.pid_gate_index = -1;
+        cfg.think_open_token = 248068;
+        cfg.think_close_token = 248069;
+        cfg.min_think_tokens = 1024;
+        cfg.reserve_output_tokens = 1536;
+        cfg.ramp_tokens = 256;
+        cfg.bias_start = 2.0f;
+        cfg.bias_max = 15.0f;
+        cfg.sanitize();
+        CHECK_EQ(cfg.pid_gate_index, -1);
+
+        std::vector<int32_t> out_before(14591, 42);
+        std::vector<rad::CastThinkExitRowAction> acts;
+        CHECK(!rad::cast_think_exit_plan_rows(cfg, q4, p_mt, out_before, 0, 9.0f, 1.0f, 16384,
+                                              0, 1, nullptr, 0, nullptr, false, &acts));
+        CHECK(acts.empty());
+
+        /* Mid-ramp (gen = 14720 -> progress = 0.5): soft boost only, force == false. */
+        std::vector<int32_t> out_mid(14720, 42);
+        acts.clear();
+        CHECK(rad::cast_think_exit_plan_rows(cfg, q4, p_mt, out_mid, 0, 0.0f, 1.0f, 16384,
+                                             0, 1, nullptr, 0, nullptr, false, &acts));
+        REQUIRE_EQ(acts.size(), 1u);
+        CHECK(!acts[0].force);
+        CHECK_EQ(acts[0].tok, 248069);
+        CHECK(std::fabs(acts[0].boost - 8.5f) < 1e-4f);
+
+        /* Full progress (gen = 14848 -> progress = 1.0): deterministic force_close(248069)! */
+        std::vector<int32_t> out_full(14848, 42);
+        acts.clear();
+        uint64_t ff_mask = 0;
+        CHECK(rad::cast_think_exit_plan_rows(cfg, q4, p_mt, out_full, 0, 0.0f, 1.0f, 16384,
+                                             0, 1, nullptr, 0, nullptr, false, &acts,
+                                             nullptr, &ff_mask));
+        REQUIRE_EQ(acts.size(), 1u);
+        CHECK(acts[0].force);
+        CHECK_EQ(acts[0].tok, 248069);
+        CHECK_EQ(ff_mask, 1ull);
+
+        /* Effort=off prompt NEVER fires think_exit even at gen=14848. */
+        acts.clear();
+        CHECK(!rad::cast_think_exit_plan_rows(cfg, q4, p_off, out_full, 0, 0.0f, 1.0f, 16384,
+                                              0, 1, nullptr, 0, nullptr, false, &acts));
+        CHECK(acts.empty());
+    }
+}
+
 RAD_TEST_MAIN()

@@ -17188,3 +17188,127 @@ TEST(hyv3_bf16_serves_exl3i_experts_by_the_exl3_ops) {
         CHECK_EQ(stderr_of_rc([&] { return hyv3_bf16::declare(&b, &meta, &ctx); }), RAD_E_DTYPE);
     }
 }
+
+TEST(hc_capture_pool_bf16_matches_hc_cast_input_parity) {
+    /* Verify exact BF16->F32 pooling parity (cos >= 0.9999) for hc=4 (Qwen4-35B-A3B layout)
+     * in both stream-averaged [n_embd] and per-stream [hc * n_embd] modes, plus stream RMS. */
+    const int64_t k = 5;
+    const int64_t n = 16;
+    const int64_t hc = 4;
+    std::vector<uint16_t> raw((size_t) (k * hc * n));
+    std::vector<double> ref_last_avg((size_t) n, 0.0), ref_mean_avg((size_t) n, 0.0);
+    std::vector<double> ref_last_ps((size_t) (hc * n), 0.0), ref_mean_ps((size_t) (hc * n), 0.0);
+    std::vector<double> ref_rms((size_t) hc, 0.0);
+    for (int64_t t = 0; t < k; ++t) {
+        for (int64_t s = 0; s < hc; ++s) {
+            double ss = 0.0;
+            for (int64_t i = 0; i < n; ++i) {
+                const float val = (float) ((t + 1) * 0.25 - (s + 1) * 0.5 + (i - 7) * 0.125);
+                uint32_t u = 0;
+                std::memcpy(&u, &val, sizeof(float));
+                const uint16_t bf = (uint16_t) (u >> 16);
+                raw[(size_t) ((t * hc + s) * n + i)] = bf;
+                const uint32_t uq = (uint32_t) bf << 16;
+                float fq = 0.0f;
+                std::memcpy(&fq, &uq, sizeof(float));
+                const double fd = (double) fq;
+                ss += fd * fd;
+                ref_mean_avg[(size_t) i] += fd / (double) (k * hc);
+                ref_mean_ps[(size_t) (s * n + i)] += fd / (double) k;
+                if (t == k - 1) {
+                    ref_last_avg[(size_t) i] += fd / (double) hc;
+                    ref_last_ps[(size_t) (s * n + i)] = fd;
+                }
+            }
+            ref_rms[(size_t) s] += std::sqrt(ss / (double) n) / (double) k;
+        }
+    }
+    auto cosine = [](const std::vector<float>& a, const std::vector<double>& b) {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            dot += (double) a[i] * b[i];
+            na  += (double) a[i] * (double) a[i];
+            nb  += b[i] * b[i];
+        }
+        return dot / (std::sqrt(na) * std::sqrt(nb));
+    };
+
+    std::vector<float> last_avg, mean_avg, last_ps, mean_ps;
+    std::vector<double> rms_out;
+    rad::arch::hc_capture_pool_bf16(raw.data(), k, n, hc, false, &last_avg, &mean_avg, &rms_out);
+    rad::arch::hc_capture_pool_bf16(raw.data(), k, n, hc, true, &last_ps, &mean_ps, nullptr);
+    REQUIRE_EQ(last_avg.size(), (size_t) n);
+    REQUIRE_EQ(last_ps.size(), (size_t) (hc * n));
+    REQUIRE_EQ(rms_out.size(), (size_t) hc);
+    CHECK(cosine(last_avg, ref_last_avg) >= 0.999999);
+    CHECK(cosine(mean_avg, ref_mean_avg) >= 0.999999);
+    CHECK(cosine(last_ps, ref_last_ps) >= 0.999999);
+    CHECK(cosine(mean_ps, ref_mean_ps) >= 0.999999);
+    /* Element-wise exactness catches any scale/1-over-hc/1-over-k factor bug! */
+    for (int64_t i = 0; i < n; ++i) {
+        CHECK_NEAR((double) last_avg[(size_t) i], ref_last_avg[(size_t) i], 1e-5);
+        CHECK_NEAR((double) mean_avg[(size_t) i], ref_mean_avg[(size_t) i], 1e-5);
+    }
+    for (int64_t i = 0; i < hc * n; ++i) {
+        CHECK_NEAR((double) last_ps[(size_t) i], ref_last_ps[(size_t) i], 1e-5);
+        CHECK_NEAR((double) mean_ps[(size_t) i], ref_mean_ps[(size_t) i], 1e-5);
+    }
+    for (int64_t s = 0; s < hc; ++s)
+        CHECK_NEAR(rms_out[(size_t) s], ref_rms[(size_t) s], 1e-6);
+
+    /* Pure window computation & layer-spec parsing tests. */
+    int64_t lo = -1, hi = -1;
+    bool partial = false;
+    /* Single-chunk tail mode */
+    CHECK(rad::arch::hc_capture_compute_window(0, 100, 32, false, 0, 0, &lo, &hi, &partial));
+    CHECK_EQ(lo, 68);
+    CHECK_EQ(hi, 100);
+    CHECK(!partial);
+    /* Chunked tail mode with rows < tail_max fails closed with partial_chunk=true */
+    CHECK(!rad::arch::hc_capture_compute_window(100, 16, 32, false, 0, 0, &lo, &hi, &partial));
+    CHECK(partial);
+    /* Exact span fully inside chunk with pos0 offset */
+    CHECK(rad::arch::hc_capture_compute_window(50, 100, 32, true, 80, 112, &lo, &hi, &partial));
+    CHECK_EQ(lo, 30);
+    CHECK_EQ(hi, 62);
+    CHECK(!partial);
+    /* Partial span straddling chunk boundary fails closed with partial_chunk=true */
+    CHECK(!rad::arch::hc_capture_compute_window(50, 50, 32, true, 80, 112, &lo, &hi, &partial));
+    CHECK(partial);
+    /* Disjoint span skips cleanly without partial_chunk error */
+    CHECK(!rad::arch::hc_capture_compute_window(0, 50, 32, true, 80, 112, &lo, &hi, &partial));
+    CHECK(!partial);
+    /* Layer filter & syntax validation */
+    CHECK(rad::arch::hc_capture_layers_valid(nullptr));
+    CHECK(rad::arch::hc_capture_layers_valid(""));
+    CHECK(rad::arch::hc_capture_layers_valid("11,15-30"));
+    CHECK(!rad::arch::hc_capture_layers_valid("11,15-30 "));
+    CHECK(!rad::arch::hc_capture_layers_valid("30-15"));
+    CHECK(!rad::arch::hc_capture_layers_valid("11,"));
+    CHECK(!rad::arch::hc_capture_layers_valid(",11"));
+    CHECK(!rad::arch::hc_capture_layers_valid("bad-spec"));
+    CHECK(!rad::arch::hc_capture_layer_matches(0, nullptr));
+    CHECK(rad::arch::hc_capture_layer_matches(1, nullptr));
+    CHECK(rad::arch::hc_capture_layer_matches(15, "11,15-30"));
+    CHECK(rad::arch::hc_capture_layer_matches(11, "11,15-30"));
+    CHECK(!rad::arch::hc_capture_layer_matches(12, "11,15-30"));
+    CHECK(!rad::arch::hc_capture_layer_matches(5, "bad-spec"));
+
+    /* Strict span string parsing */
+    int64_t slo = -1, shi = -1;
+    CHECK(rad::arch::hc_capture_parse_span_str("10 25", &slo, &shi));
+    CHECK_EQ(slo, 10);
+    CHECK_EQ(shi, 25);
+    CHECK(rad::arch::hc_capture_parse_span_str("  0\t42\n", &slo, &shi));
+    CHECK_EQ(slo, 0);
+    CHECK_EQ(shi, 42);
+    CHECK(!rad::arch::hc_capture_parse_span_str("", &slo, &shi));
+    CHECK(!rad::arch::hc_capture_parse_span_str("10", &slo, &shi));
+    CHECK(!rad::arch::hc_capture_parse_span_str("10 10", &slo, &shi));
+    CHECK(!rad::arch::hc_capture_parse_span_str("25 10", &slo, &shi));
+    CHECK(!rad::arch::hc_capture_parse_span_str("-1 10", &slo, &shi));
+    CHECK(!rad::arch::hc_capture_parse_span_str("10 25 extra", &slo, &shi));
+    CHECK(!rad::arch::hc_capture_parse_span_str("999999999999999999999999 999999999999999999999999", &slo, &shi));
+    const char nul_span[] = { '1', ' ', '2', '\0', 'g', 'a', 'r', 'b', 'a', 'g', 'e' };
+    CHECK(!rad::arch::hc_capture_parse_span_bytes(nul_span, sizeof(nul_span), &slo, &shi));
+}

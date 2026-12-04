@@ -1045,6 +1045,14 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
      * issue the scatter only when they have some (and the second attention over a run read both
      * ways, n_bidi, only on such a pass). */
     if (b->enc || b->n_mm_rows > 0 || b->n_bidi > 0 || b->vl_mask) return 0;
+    /* Env-gated offline residual capture runs host-side device copies inside arch_step_; disable
+     * pass recording universally (covering ricursive, qwen4exp, and every arch plugin) so a
+     * replayed pass never skips capture. Zero cost when unset. */
+    static const bool cvec_capture = []() -> bool {
+        const char* s = std::getenv("RADIANCE_CVEC_CAPTURE_FILE");
+        return s != nullptr && *s != '\0';
+    }();
+    if (cvec_capture) return 0;
     /* Auxiliary vision planes are consumed only with media rows, excluded above. */
     /* A plugin with no pass-key callback cannot key a launch that splits its KV by the live
      * context, so a prefill or mixed pass of a program holding such a launcher is not recorded.
