@@ -300,6 +300,13 @@ static const RadOperandSpec oHcRead[]  = {
     OPD("h"), WGT("w"), WGT("mix_down"), WGT("mix_up"), WGT_O("inject_w"),
     OUT("x"), OUT_O("inj"), OUT_O("q"), OUT_O("scale"), OUT_O("rq"), OUT_O("rscale")
 };
+static const RadParamSpec   pMtpEnter[] = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_F64("eps"), P_STR("dtype"),
+    P_F64O("wadd"), P_INTO("ngroup"), P_STRO("fc")
+};
+static const RadOperandSpec oMtpEnter[] = {
+    OPD("h"), OPD("e"), WGT("w_h"), WGT("w_e"), WGT("fc_h"), WGT("fc_e"), OUT("x")
+};
 
 static const RadParamSpec   pMhcPre[]        = { P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("iterations"),
                                                  P_F64("eps"), P_F64("hc_eps"), P_INTO("eps_outside"), P_STR("dtype") };
@@ -622,6 +629,7 @@ static const RadOpSchema kBwSchemas[] = {
     { "hc_enter",               ARR(pHcWrite),         ARR(oHcEnter),         "Hyper-connections stream entry on Blackwell sm_120." },
     { "hc_read",                ARR(pHcRead),          ARR(oHcRead),          "Hyper-connections grouped RMSNorm + low-rank gated read on Blackwell sm_120." },
     { "hc_write",               ARR(pHcWrite),         ARR(oHcWrite),         "Hyper-connections gated stream write on Blackwell sm_120." },
+    { "mtp_enter",              ARR(pMtpEnter),        ARR(oMtpEnter),        "MTP head entry (two norms + per-sub-stream fc_h + broadcast fc_e) on Blackwell sm_120." },
     { "mhc_pre",                ARR(pMhcPre),          ARR(oMhcPre),          "Manifold HC pre-projection + Sinkhorn mixing + collapse on Blackwell sm_120." },
     { "mhc_pre_partial",        ARR(pMhcPrePartial),   ARR(oMhcPrePartial),   "Manifold HC column-chunked partial projection on Blackwell sm_120." },
     { "mhc_pre_finish",         ARR(pMhcPreFinish),    ARR(oMhcPreFinish),    "Manifold HC finish from column-chunked partials on Blackwell sm_120." },
@@ -875,6 +883,12 @@ static const RadConstraint cHcRead[] = {
     { "hc",      RAD_C_LE, 16,  nullptr },
     { "lowrank", RAD_C_LE, 512, nullptr },
     { "mix",     RAD_C_IN, 0,   "bf16,f16,f32" },
+};
+static const RadConstraint cMtpEnter[] = {
+    { "dtype", RAD_C_IN, 0,  "bf16,f16,f32" },
+    { "hc",    RAD_C_GE, 2,  nullptr },
+    { "hc",    RAD_C_LE, 16, nullptr },
+    { "fc",    RAD_C_IN, 0,  "bf16,f16,f32" },
 };
 static const RadConstraint cMhc[] = {
     { "dtype", RAD_C_IN, 0, "bf16,f16,f32" },
@@ -1234,6 +1248,7 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_hc_enter",               "hc_enter",               "norm",   "sm_120 HC stream entry",             BW_PRIO_ONLY,       cFloatDt,        bw_rad_hc_enter,              bw_shape_hc_enter,              0),
     BW_ROW_EX("bw_hc_read",             "hc_read",                "norm",   "sm_120 HC grouped-norm gated read",  BW_PRIO_ONLY,       cHcRead,         nullptr, bw_rad_hc_read, bw_rad_hc_read_scratch, bw_shape_hc_read, 0),
     BW_ROW("bw_hc_write",               "hc_write",               "norm",   "sm_120 HC gated stream write",       BW_PRIO_ONLY,       cFloatDt,        bw_rad_hc_write,              bw_shape_hc_write,              0),
+    BW_ROW_EX("bw_mtp_enter",           "mtp_enter",              "norm",   "sm_120 MTP head entry",              BW_PRIO_ONLY,       cMtpEnter,       nullptr, bw_rad_mtp_enter, bw_rad_mtp_enter_scratch, bw_shape_mtp_enter, 0),
     BW_ROW("bw_mhc_pre",                "mhc_pre",                "norm",   "sm_120 mHC Sinkhorn pre",            BW_PRIO_ONLY,       cMhc,            bw_rad_mhc_pre,               bw_shape_mhc_pre,               0),
     BW_ROW("bw_mhc_pre_partial",        "mhc_pre_partial",        "norm",   "sm_120 mHC pre partial",             BW_PRIO_ONLY,       cMhc,            bw_rad_mhc_pre_partial,       bw_shape_mhc_pre_partial,       0),
     BW_ROW("bw_mhc_pre_finish",         "mhc_pre_finish",         "norm",   "sm_120 mHC pre finish",              BW_PRIO_ONLY,       cMhc,            bw_rad_mhc_pre_finish,        bw_shape_mhc_pre_finish,        0),

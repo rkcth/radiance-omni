@@ -1160,7 +1160,7 @@ __global__ __launch_bounds__(128, (BM >= 8 ? 4 : 6)) void bw_gemm_i8a8_decode_ke
     void* __restrict__ Y, bw::TensorView yv,
     int64_t M, int64_t N, int64_t K, bool a_contig) {
     constexpr int64_t kGroup = 128 * kHalves;
-    const int64_t row_n = static_cast<int64_t>(blockIdx.x) * 16 + (threadIdx.x >> 3);
+    const int64_t row_n = static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 3) + (threadIdx.x >> 3);
     const int64_t m0    = static_cast<int64_t>(blockIdx.y) * BM;
     const int sub       = threadIdx.x & 7;
     if (row_n >= N || m0 >= M) return;
@@ -2292,8 +2292,12 @@ extern "C" int bw_rad_gemm_i8a8(const RadArgs* a, RadStream s) {
     auto go = [&](auto bm_tag, auto h_tag) {
         constexpr int BM = decltype(bm_tag)::value;
         constexpr int H  = decltype(h_tag)::value;
-        dim3 grid(static_cast<unsigned>((N + 15) / 16), static_cast<unsigned>((M + BM - 1) / BM));
-        bw_gemm_i8a8_decode_kernel<BM, H><<<grid, 128, 0, cs>>>(
+        /* Saturate all 188 SM120 SMs on low-N projections (N<=2048 -> 4 rows/CTA, N<=4096 -> 8 rows/CTA). */
+        const int rows_per_cta = (N <= 2048 && M <= 8) ? 4 : ((N <= 4096 && M <= 8) ? 8 : 16);
+        const unsigned threads = static_cast<unsigned>(rows_per_cta * 8);
+        dim3 grid(static_cast<unsigned>((N + rows_per_cta - 1) / rows_per_cta),
+                  static_cast<unsigned>((M + BM - 1) / BM));
+        bw_gemm_i8a8_decode_kernel<BM, H><<<grid, threads, 0, cs>>>(
             static_cast<const int8_t*>(A->data), bw::make_view(A),
             As->data, bw::make_view(As),
             static_cast<const int8_t*>(W->data),

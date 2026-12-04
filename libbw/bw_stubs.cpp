@@ -88,6 +88,7 @@ BW_WEAK_STUB(bw_rad_qk_norm_rope)
 BW_WEAK_STUB(bw_rad_hc_enter)
 BW_WEAK_STUB(bw_rad_hc_read)
 BW_WEAK_STUB(bw_rad_hc_write)
+BW_WEAK_STUB(bw_rad_mtp_enter)
 BW_WEAK_STUB(bw_rad_mhc_pre)
 BW_WEAK_STUB(bw_rad_mhc_pre_partial)
 BW_WEAK_STUB(bw_rad_mhc_pre_finish)
@@ -210,6 +211,7 @@ extern "C" __attribute__((weak)) int bw_rad_gemm_init(const RadParam*, int, int,
 extern "C" __attribute__((weak)) int64_t bw_rad_gemm_scratch(const RadArgs*) { return 0; }
 extern "C" __attribute__((weak)) int64_t bw_rad_gemm_iqr_scratch(const RadArgs*) { return 0; }
 extern "C" __attribute__((weak)) int64_t bw_rad_hc_read_scratch(const RadArgs*) { return 0; }
+extern "C" __attribute__((weak)) int64_t bw_rad_mtp_enter_scratch(const RadArgs*) { return 0; }
 extern "C" __attribute__((weak)) int64_t bw_rad_moe_gather_scratch(const RadArgs*) { return 0; }
 extern "C" __attribute__((weak)) int64_t bw_rad_attn_paged_scratch(const RadArgs*) { return 0; }
 extern "C" __attribute__((weak)) int64_t bw_rad_mla_attn_scratch(const RadArgs*) { return 0; }

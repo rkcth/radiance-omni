@@ -626,6 +626,408 @@ __device__ __forceinline__ float bw_gdn_inline_conv(
     return bw::round_dt(cx_dt, bw_gdn_silu(acc));
 }
 
+/* Fast 100% coalesced, ZERO-spill sm_120 decode recurrence for K == 128, V == 128 (non-tree):
+ *   - 512 threads (16 warps) = 128 v-rows x 4 consecutive lanes per v-row (e = tid >> 2, q4 = tid & 3).
+ *   - Each thread holds only 32 floats in registers (`float sr[32]`, ZERO .local spill!).
+ *   - SDT == 0 (FP32 state): 8 x float4 (16B) coalesced loads/stores along K -> 64B/row/iter.
+ *   - SDT == 1 (FP16 state): 4 x uint4  (16B = 8xFP16) coalesced loads/stores along K -> 64B/row/iter.
+ *   - `S k` and `S q` dots close in 2 warp shuffles (`xor 2, xor 1`) with ZERO SMEM and ZERO barriers! */
+template <int SDT>
+__global__ __launch_bounds__(512, 1) void bw_gdn_recurrent_k128v128_coalesced_kernel(
+    const void* q, BwV3 qv, const void* k, BwV3 kv, const void* v, BwV3 vv,
+    const void* cx, uint32_t cx_dt, int64_t cxrow, int64_t cxcol,
+    const void* cw, BwV2 cwv, const void* cb, bw::TensorView cbv,
+    const void* cs, BwV3 csv, int64_t c_state_len,
+    const void* cidx, int64_t cidx_s0, uint32_t cidx_dt, int64_t Hg, int64_t cwidth,
+    const void* av, BwV2 a2, const void* bvt, BwV2 b2,
+    const void* A_log, bw::TensorView alv, const void* dt_bias, bw::TensorView dtv,
+    void* state, BwV4 stv,
+    const void* sidx, BwV2 si, int64_t sw,
+    const void* nacc, bw::TensorView nav,
+    const void* cu, bw::TensorView cuv,
+    const void* z, BwV3 zv, const void* nw, bw::TensorView nwv,
+    void* o, BwV3 ov,
+    void* oq, bw::TensorView oqv, void* osc, bw::TensorView oscv,
+    int64_t n_seq, int64_t Hv, int64_t grp,
+    float scale, float l2eps, float neps, float spthr, int nact, int anchor,
+    int sr_en, uint64_t sr_seed, uint32_t sr_hoff) {
+    const int64_t bid = static_cast<int64_t>(blockIdx.x);
+    const int64_t n   = bid / Hv;
+    const int64_t h   = bid % Hv;
+    if (h >= Hv || n >= n_seq) return;
+
+    const int64_t hk    = h / grp;
+    const int64_t bos   = bw::ld_int(cuv.dtype, cu, bw::offlin(cuv, n));
+    const int64_t q_len = bw::ld_int(cuv.dtype, cu, bw::offlin(cuv, n + 1)) - bos;
+    if (q_len <= 0 && !anchor) return;
+
+    const int64_t na = nacc ? bw::ld_int(nav.dtype, nacc, bw::offlin(nav, n)) : 1;
+    const int64_t rd = (na > 0) ? (na - 1) : 0;
+
+    BwAnchorLayout al(128, 128);
+    if (anchor && (q_len > al.tmax || na > al.tmax || na < 0)) return;
+
+    int64_t c_slot = n, c_off = 0;
+    if (cx && q_len > 0) {
+        c_slot = cidx ? bw::ld_int(cidx_dt, cidx, n * cidx_s0) : n;
+        c_off  = nacc ? (na - 1) : 0;
+        if (c_slot < 0 || c_off < 0 || c_off + cwidth - 1 > c_state_len) return;
+        if (cwidth > 1 && (cwidth - 2) + q_len > c_state_len) return;
+    }
+
+    int64_t col[6] = { 0, 0, 0, 0, 0, 0 };
+    int64_t slot_in = 0;
+    if (anchor) {
+        for (int c = 0; c < 6; ++c) col[c] = bw::ld_int(si.dtype, sidx, at2(si, n, c));
+        for (int c = 0; c < 6; ++c) if (col[c] < 0) return;
+        const int64_t fb0 = at4(stv, col[4], h, 0, 0);
+        const int m = static_cast<int>(bw::ld_dt(stv.dtype, state, fb0 + al.mark) + 0.5f) - 1;
+        const int ac = 3 - ((m >= 0 && m <= 2) ? m : 1);
+        slot_in = col[ac];
+    } else {
+        slot_in = sidx ? bw::ld_int(si.dtype, sidx, at2(si, n, (rd < sw) ? rd : (sw - 1))) : n;
+        if (slot_in < 0) return;
+    }
+
+    const int64_t fb = anchor ? at4(stv, col[4], h, 0, 0) : 0;
+    const int64_t fbs[3] = {
+        anchor ? at4(stv, col[3], h, 0, 0) : 0,
+        fb,
+        anchor ? at4(stv, col[5], h, 0, 0) : 0
+    };
+    const bool dup_f = anchor && (col[3] != col[4] || col[5] != col[4]);
+
+    const int tid = threadIdx.x;       /* 0..511 */
+    const int e   = tid >> 2;          /* 0..127 v-row */
+    const int q4  = tid & 3;           /* 0..3 lane within v-row */
+
+    /* Coalesced 16-byte vector load of S[slot_in, h, e, 0..127] into 32 registers/thread. */
+    float sr[32];
+    const int64_t row_in_off = at4(stv, slot_in, h, e, 0);
+    if constexpr (SDT == 0) {
+        const float* sp = static_cast<const float*>(state) + row_in_off;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const float4 v4 = *reinterpret_cast<const float4*>(sp + g * 16 + q4 * 4);
+            sr[g * 4 + 0] = v4.x;
+            sr[g * 4 + 1] = v4.y;
+            sr[g * 4 + 2] = v4.z;
+            sr[g * 4 + 3] = v4.w;
+        }
+    } else {
+        const uint16_t* sp = static_cast<const uint16_t*>(state) + row_in_off;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint4 u4 = *reinterpret_cast<const uint4*>(sp + g * 32 + q4 * 8);
+            sr[g * 8 + 0] = bw::f16_to_f32(static_cast<uint16_t>(u4.x & 0xFFFFu));
+            sr[g * 8 + 1] = bw::f16_to_f32(static_cast<uint16_t>(u4.x >> 16));
+            sr[g * 8 + 2] = bw::f16_to_f32(static_cast<uint16_t>(u4.y & 0xFFFFu));
+            sr[g * 8 + 3] = bw::f16_to_f32(static_cast<uint16_t>(u4.y >> 16));
+            sr[g * 8 + 4] = bw::f16_to_f32(static_cast<uint16_t>(u4.z & 0xFFFFu));
+            sr[g * 8 + 5] = bw::f16_to_f32(static_cast<uint16_t>(u4.z >> 16));
+            sr[g * 8 + 6] = bw::f16_to_f32(static_cast<uint16_t>(u4.w & 0xFFFFu));
+            sr[g * 8 + 7] = bw::f16_to_f32(static_cast<uint16_t>(u4.w >> 16));
+        }
+    }
+
+    auto store_state_row = [&](int64_t dst_slot, bool do_sr, uint32_t smix) {
+        const int64_t row_out_off = at4(stv, dst_slot, h, e, 0);
+        if constexpr (SDT == 0) {
+            (void)do_sr;
+            (void)smix;
+            float* sp = static_cast<float*>(state) + row_out_off;
+#pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                *reinterpret_cast<float4*>(sp + g * 16 + q4 * 4) =
+                    make_float4(sr[g * 4 + 0], sr[g * 4 + 1], sr[g * 4 + 2], sr[g * 4 + 3]);
+            }
+        } else {
+            uint16_t* sp = static_cast<uint16_t*>(state) + row_out_off;
+            const uint32_t gh = static_cast<uint32_t>(h) + sr_hoff;
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int k0 = g * 32 + q4 * 8;
+                uint16_t h8[8];
+                if (do_sr) {
+                    uint16_t r16[8];
+                    rad_philox_u16x8(sr_seed, smix, gh, static_cast<uint32_t>(e),
+                                     static_cast<uint32_t>(k0 >> 3), r16);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        h8[j] = rad_f32_to_f16_sr(sr[g * 8 + j], r16[j]);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        h8[j] = bw::f32_to_f16(sr[g * 8 + j]);
+                }
+                const uint4 u4 = make_uint4(
+                    static_cast<uint32_t>(h8[0]) | (static_cast<uint32_t>(h8[1]) << 16),
+                    static_cast<uint32_t>(h8[2]) | (static_cast<uint32_t>(h8[3]) << 16),
+                    static_cast<uint32_t>(h8[4]) | (static_cast<uint32_t>(h8[5]) << 16),
+                    static_cast<uint32_t>(h8[6]) | (static_cast<uint32_t>(h8[7]) << 16));
+                *reinterpret_cast<uint4*>(sp + k0) = u4;
+            }
+        }
+    };
+
+    alignas(16) __shared__ float s_qn[128];
+    alignas(16) __shared__ float s_kn[128];
+    __shared__ float s_o[128];
+
+    __syncthreads();
+
+    if (anchor) {
+        for (int64_t t = 0; t < na; ++t) {
+            const int64_t f  = fb + t * al.fstr;
+            const int64_t gi = e >> 5;
+            const float g_f  = bw::ld_dt(stv.dtype, state, f + al.gb + 2 * gi);
+            const float b_f  = bw::ld_dt(stv.dtype, state, f + al.gb + 2 * gi + 1);
+            const float v_f  = bw::ld_dt(stv.dtype, state, f + al.vb + e);
+            const float dec  = expf(g_f);
+            float sk2 = 0.0f;
+            if constexpr (SDT == 0) {
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const int k0 = g * 16 + q4 * 4;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float kd = static_cast<const float*>(state)[f + gi * 128 + k0 + j];
+                        sr[g * 4 + j] *= dec;
+                        sk2 = fmaf(sr[g * 4 + j], kd, sk2);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const int k0 = g * 32 + q4 * 8;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float kd = bw::f16_to_f32(static_cast<const uint16_t*>(state)[f + gi * 128 + k0 + j]);
+                        sr[g * 8 + j] *= dec;
+                        sk2 = fmaf(sr[g * 8 + j], kd, sk2);
+                    }
+                }
+            }
+            sk2 += __shfl_xor_sync(0xFFFFFFFFu, sk2, 2);
+            sk2 += __shfl_xor_sync(0xFFFFFFFFu, sk2, 1);
+            const float uu = b_f * (v_f - sk2);
+            if constexpr (SDT == 0) {
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const int k0 = g * 16 + q4 * 4;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float kd = static_cast<const float*>(state)[f + gi * 128 + k0 + j];
+                        sr[g * 4 + j] = fmaf(uu, kd, sr[g * 4 + j]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const int k0 = g * 32 + q4 * 8;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float kd = bw::f16_to_f32(static_cast<const uint16_t*>(state)[f + gi * 128 + k0 + j]);
+                        sr[g * 8 + j] = fmaf(uu, kd, sr[g * 8 + j]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        const int64_t flast = fb + (na - 1) * al.fstr;
+        const uint32_t smix = (SDT == 1 && sr_en)
+            ? ((na > 0) ? rad_gdn_sr_mix4(bw::ld_dt(stv.dtype, state, flast + al.gb),
+                                          bw::ld_dt(stv.dtype, state, flast + al.gb + 1),
+                                          bw::ld_dt(stv.dtype, state, flast),
+                                          bw::ld_dt(stv.dtype, state, flast + al.vb),
+                                          static_cast<uint32_t>(na))
+                        : rad_gdn_sr_mix4(0.0f, 0.0f, 0.0f, 0.0f, 0u))
+            : 0u;
+        store_state_row(col[2], (SDT == 1 && sr_en != 0), smix);
+        if (tid == 0) {
+            for (int c = 0; c < 3; ++c)
+                bw::st_dt(stv.dtype, state, fbs[c] + al.mark, static_cast<float>(c + 1));
+        }
+        __syncthreads();
+    }
+
+    const float alog   = A_log   ? bw::ld_dt(alv.dtype, A_log, h * bw::laststride(alv)) : 0.0f;
+    const float dtb    = dt_bias ? bw::ld_dt(dtv.dtype, dt_bias, h * bw::laststride(dtv)) : 0.0f;
+    const float neg_eA = -expf(alog);
+    const int64_t nws  = nw ? bw::laststride(nwv) : 1;
+
+    for (int64_t t = 0; t < q_len; ++t) {
+        const int64_t tok = bos + t;
+        const float ra_raw = bw::ld_dt(a2.dtype, av, at2(a2, tok, h));
+        const float rb_raw = bw::ld_dt(b2.dtype, bvt, at2(b2, tok, h));
+        const float gv_t   = neg_eA * bw_gdn_softplus(ra_raw + dtb, spthr);
+        const float bt_t   = bw_gdn_sigmoid(rb_raw);
+
+        float qv_l = 0.0f, kv_l = 0.0f, ve = 0.0f;
+        if (cx) {
+            if (tid < 128) {
+                qv_l = bw_gdn_inline_conv(cx, cx_dt, cxrow, cxcol, cw, cwv, cb, cbv,
+                                          cs, csv, c_slot, c_off, nullptr, bw::TensorView{}, bos, t,
+                                          hk * 128 + tid, cwidth);
+                kv_l = bw_gdn_inline_conv(cx, cx_dt, cxrow, cxcol, cw, cwv, cb, cbv,
+                                          cs, csv, c_slot, c_off, nullptr, bw::TensorView{}, bos, t,
+                                          Hg * 128 + hk * 128 + tid, cwidth);
+            }
+            if (q4 == 0) {
+                ve = bw_gdn_inline_conv(cx, cx_dt, cxrow, cxcol, cw, cwv, cb, cbv,
+                                        cs, csv, c_slot, c_off, nullptr, bw::TensorView{}, bos, t,
+                                        2 * Hg * 128 + h * 128 + e, cwidth);
+            }
+        } else {
+            if (tid < 128) {
+                qv_l = bw::ld_dt(qv.dtype, q, at3(qv, tok, hk, tid));
+                kv_l = bw::ld_dt(kv.dtype, k, at3(kv, tok, hk, tid));
+            }
+            if (q4 == 0) ve = bw::ld_dt(vv.dtype, v, at3(vv, tok, h, e));
+        }
+        ve = __shfl_sync(0xFFFFFFFFu, ve, tid & 28);
+
+        const float sq = bw::block_sum_f32<512>(qv_l * qv_l);
+        const float sk = bw::block_sum_f32<512>(kv_l * kv_l);
+        const float qs = rsqrtf(sq + l2eps) * scale;
+        const float ks = rsqrtf(sk + l2eps);
+        if (tid < 128) {
+            s_qn[tid] = qv_l * qs;
+            s_kn[tid] = kv_l * ks;
+        }
+        __syncthreads();
+
+        if (anchor) {
+            for (int c = 0; c < 3; ++c) {
+                if (c != 1 && !dup_f) continue;
+                const int64_t f = fbs[c] + t * al.fstr;
+                for (int64_t gi = 0; gi < al.groups; ++gi) {
+                    if (tid < 128) bw::st_dt(stv.dtype, state, f + gi * 128 + tid, s_kn[tid]);
+                    if (tid == 0) {
+                        bw::st_dt(stv.dtype, state, f + al.gb + 2 * gi,     gv_t);
+                        bw::st_dt(stv.dtype, state, f + al.gb + 2 * gi + 1, bt_t);
+                    }
+                }
+                if (q4 == 0) bw::st_dt(stv.dtype, state, f + al.vb + e, ve);
+            }
+            __syncthreads();
+        }
+
+        const float dec = expf(gv_t);
+        float sk2 = 0.0f;
+        float oe  = 0.0f;
+        if constexpr (SDT == 0) {
+#pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                const int k0 = g * 16 + q4 * 4;
+                const float4 kn4 = *reinterpret_cast<const float4*>(&s_kn[k0]);
+                sr[g * 4 + 0] *= dec; sk2 = fmaf(sr[g * 4 + 0], kn4.x, sk2);
+                sr[g * 4 + 1] *= dec; sk2 = fmaf(sr[g * 4 + 1], kn4.y, sk2);
+                sr[g * 4 + 2] *= dec; sk2 = fmaf(sr[g * 4 + 2], kn4.z, sk2);
+                sr[g * 4 + 3] *= dec; sk2 = fmaf(sr[g * 4 + 3], kn4.w, sk2);
+            }
+            sk2 += __shfl_xor_sync(0xFFFFFFFFu, sk2, 2);
+            sk2 += __shfl_xor_sync(0xFFFFFFFFu, sk2, 1);
+            const float uu = bt_t * (ve - sk2);
+#pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                const int k0 = g * 16 + q4 * 4;
+                const float4 kn4 = *reinterpret_cast<const float4*>(&s_kn[k0]);
+                const float4 qn4 = *reinterpret_cast<const float4*>(&s_qn[k0]);
+                sr[g * 4 + 0] = fmaf(uu, kn4.x, sr[g * 4 + 0]); oe = fmaf(sr[g * 4 + 0], qn4.x, oe);
+                sr[g * 4 + 1] = fmaf(uu, kn4.y, sr[g * 4 + 1]); oe = fmaf(sr[g * 4 + 1], qn4.y, oe);
+                sr[g * 4 + 2] = fmaf(uu, kn4.z, sr[g * 4 + 2]); oe = fmaf(sr[g * 4 + 2], qn4.z, oe);
+                sr[g * 4 + 3] = fmaf(uu, kn4.w, sr[g * 4 + 3]); oe = fmaf(sr[g * 4 + 3], qn4.w, oe);
+            }
+        } else {
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int k0 = g * 32 + q4 * 8;
+                const float4 kn0 = *reinterpret_cast<const float4*>(&s_kn[k0 + 0]);
+                const float4 kn1 = *reinterpret_cast<const float4*>(&s_kn[k0 + 4]);
+                sr[g * 8 + 0] *= dec; sk2 = fmaf(sr[g * 8 + 0], kn0.x, sk2);
+                sr[g * 8 + 1] *= dec; sk2 = fmaf(sr[g * 8 + 1], kn0.y, sk2);
+                sr[g * 8 + 2] *= dec; sk2 = fmaf(sr[g * 8 + 2], kn0.z, sk2);
+                sr[g * 8 + 3] *= dec; sk2 = fmaf(sr[g * 8 + 3], kn0.w, sk2);
+                sr[g * 8 + 4] *= dec; sk2 = fmaf(sr[g * 8 + 4], kn1.x, sk2);
+                sr[g * 8 + 5] *= dec; sk2 = fmaf(sr[g * 8 + 5], kn1.y, sk2);
+                sr[g * 8 + 6] *= dec; sk2 = fmaf(sr[g * 8 + 6], kn1.z, sk2);
+                sr[g * 8 + 7] *= dec; sk2 = fmaf(sr[g * 8 + 7], kn1.w, sk2);
+            }
+            sk2 += __shfl_xor_sync(0xFFFFFFFFu, sk2, 2);
+            sk2 += __shfl_xor_sync(0xFFFFFFFFu, sk2, 1);
+            const float uu = bt_t * (ve - sk2);
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int k0 = g * 32 + q4 * 8;
+                const float4 kn0 = *reinterpret_cast<const float4*>(&s_kn[k0 + 0]);
+                const float4 kn1 = *reinterpret_cast<const float4*>(&s_kn[k0 + 4]);
+                const float4 qn0 = *reinterpret_cast<const float4*>(&s_qn[k0 + 0]);
+                const float4 qn1 = *reinterpret_cast<const float4*>(&s_qn[k0 + 4]);
+                sr[g * 8 + 0] = fmaf(uu, kn0.x, sr[g * 8 + 0]); oe = fmaf(sr[g * 8 + 0], qn0.x, oe);
+                sr[g * 8 + 1] = fmaf(uu, kn0.y, sr[g * 8 + 1]); oe = fmaf(sr[g * 8 + 1], qn0.y, oe);
+                sr[g * 8 + 2] = fmaf(uu, kn0.z, sr[g * 8 + 2]); oe = fmaf(sr[g * 8 + 2], qn0.z, oe);
+                sr[g * 8 + 3] = fmaf(uu, kn0.w, sr[g * 8 + 3]); oe = fmaf(sr[g * 8 + 3], qn0.w, oe);
+                sr[g * 8 + 4] = fmaf(uu, kn1.x, sr[g * 8 + 4]); oe = fmaf(sr[g * 8 + 4], qn1.x, oe);
+                sr[g * 8 + 5] = fmaf(uu, kn1.y, sr[g * 8 + 5]); oe = fmaf(sr[g * 8 + 5], qn1.y, oe);
+                sr[g * 8 + 6] = fmaf(uu, kn1.z, sr[g * 8 + 6]); oe = fmaf(sr[g * 8 + 6], qn1.z, oe);
+                sr[g * 8 + 7] = fmaf(uu, kn1.w, sr[g * 8 + 7]); oe = fmaf(sr[g * 8 + 7], qn1.w, oe);
+            }
+        }
+        oe += __shfl_xor_sync(0xFFFFFFFFu, oe, 2);
+        oe += __shfl_xor_sync(0xFFFFFFFFu, oe, 1);
+
+        if (!anchor) {
+            const int64_t so = sidx ? bw::ld_int(si.dtype, sidx, at2(si, n, (t < sw) ? t : (sw - 1))) : n;
+            if (so >= 0) {
+                const uint32_t smix = (SDT == 1 && sr_en)
+                    ? rad_gdn_sr_mix(ra_raw, rb_raw, static_cast<uint32_t>(t) + 1u)
+                    : 0u;
+                store_state_row(so, (SDT == 1 && sr_en != 0), smix);
+            }
+        }
+
+        const float sq2 = bw::block_sum_f32<512>(q4 == 0 ? (oe * oe) : 0.0f);
+        const float sc  = rsqrtf(sq2 * (1.0f / 128.0f) + neps);
+        if (q4 == 0) {
+            float rv = oe * sc;
+            if (nw) rv *= bw::ld_dt(nwv.dtype, nw, e * nws);
+            if (z) {
+                const float zz = bw::ld_dt(zv.dtype, z, at3(zv, tok, h, e));
+                rv *= (nact == 1 ? bw_gdn_sigmoid(zz) : bw_gdn_silu(zz));
+            }
+            const float o_stored = bw::round_dt(ov.dtype, rv);
+            bw::st_dt(ov.dtype, o, at3(ov, tok, h, e), rv);
+            s_o[e] = o_stored;
+        }
+        __syncthreads();
+
+        if (oq && osc) {
+            const float qmax = (oqv.dtype == RAD_I8) ? 127.0f : 448.0f;
+            const float am   = bw::block_max_f32<512>(q4 == 0 ? fabsf(s_o[e]) : 0.0f);
+            const float qsc  = (am > 0.0f) ? (am * (1.0f / qmax)) : 1.0f;
+            float qinv = (qsc > 0.0f) ? (1.0f / qsc) : 0.0f;
+            if (!isfinite(qinv)) qinv = 0.0f;
+            if (q4 == 0) {
+                const int64_t qb = bw::rowoff(oqv, tok, Hv * 128), qs_o = bw::laststride(oqv);
+                float c = s_o[e] * qinv;
+                if (c > qmax)  c = qmax;
+                if (c < -qmax) c = -qmax;
+                if (oqv.dtype == RAD_I8) {
+                    const float qv_f = isnan(c) ? 0.0f : rintf(c);
+                    static_cast<int8_t*>(oq)[qb + (h * 128 + e) * qs_o] = static_cast<int8_t>(qv_f);
+                } else {
+                    bw::st_dt(oqv.dtype, oq, qb + (h * 128 + e) * qs_o, c);
+                }
+            }
+            if (tid == 0) {
+                bw::st_dt(oscv.dtype, osc, bw::rowoff(oscv, tok, Hv) + h * bw::laststride(oscv), qsc);
+            }
+        }
+        __syncthreads();
+    }
+}
+
 /* Register-resident sm_120 decode recurrence for K <= 128, V <= 128 (ZERO SCRATCH!):
  *   Templatized on K_FIXED (64, 128, or 0 for runtime K) to eliminate .local DRAM spills!
  *   1D grid over (n_seq * Hv) eliminates gridDim.y == 65535 cap. */
@@ -1447,6 +1849,36 @@ static int bw_gdn_recurrent_impl(const RadArgs* a, const RadTensor* par, RadStre
     BwV2 empty2 {};
     BwV3 empty3 {};
     bw::TensorView emptyv {};
+    const bool fast_k128_v128 =
+        (par == nullptr && K == 128 && V == 128 && stv.s3 == 1 && stv.s2 == 128 &&
+         ((reinterpret_cast<uintptr_t>(state->data) & 15u) == 0) &&
+         ((stv.dtype == RAD_F32 && (stv.s0 & 3) == 0 && (stv.s1 & 3) == 0) ||
+          (stv.dtype == RAD_F16 && (stv.s0 & 7) == 0 && (stv.s1 & 7) == 0)));
+    if (fast_k128_v128) {
+#define BW_GDN_LAUNCH_REC_COAL(SDT_)                                                               \
+        bw_gdn_recurrent_k128v128_coalesced_kernel<SDT_><<<static_cast<unsigned>(n_seq * Hv), 512, \
+                                                           0, bw::to_cuda_stream(s)>>>(            \
+            q->data, mk_v3(q, Hg, K), k->data, mk_v3(k, Hg, K), v->data, mk_v3(v, Hv, V),          \
+            nullptr, RAD_F32, 0, 0, nullptr, empty2, nullptr, emptyv,                              \
+            nullptr, empty3, 0, nullptr, 1, static_cast<uint32_t>(RAD_I32), Hg, 0,                 \
+            av->data, mk_v2(av, Hv), bvt->data, mk_v2(bvt, Hv),                                    \
+            A_log ? A_log->data : nullptr, bw::make_view(A_log),                                   \
+            dt_bias ? dt_bias->data : nullptr, bw::make_view(dt_bias),                             \
+            state->data, stv,                                                                      \
+            sidx ? sidx->data : nullptr, mk_v2(sidx, sw), sw,                                      \
+            nacc ? nacc->data : nullptr, bw::make_view(nacc),                                      \
+            cu->data, bw::make_view(cu),                                                           \
+            z ? z->data : nullptr, mk_v3_rows(z, Hv, V),                                           \
+            nw ? nw->data : nullptr, bw::make_view(nw),                                            \
+            o->data, mk_v3(o, Hv, V),                                                              \
+            oq ? oq->data : nullptr, bw::make_view(oq),                                            \
+            osc ? osc->data : nullptr, bw::make_view(osc),                                         \
+            n_seq, Hv, Hv / Hg, scale, l2eps, neps, spthr, nact, anchor, sr_en, sr_seed, sr_hoff)
+        if (stv.dtype == RAD_F32) { BW_GDN_LAUNCH_REC_COAL(0); }
+        else                      { BW_GDN_LAUNCH_REC_COAL(1); }
+#undef BW_GDN_LAUNCH_REC_COAL
+        return bw::check_cuda(cudaGetLastError());
+    }
 #define BW_GDN_LAUNCH_REC(KF)                                                                      \
     bw_gdn_recurrent_update_fast_kernel<KF><<<static_cast<unsigned>(n_seq * Hv), 128, 0,           \
                                               bw::to_cuda_stream(s)>>>(                            \
@@ -1564,6 +1996,37 @@ static int bw_gdn_conv_rec_impl(const RadArgs* a, const RadTensor* par, RadStrea
 
     bw::drain_stale_error("bw_gdn_conv_recurrent_update");
     BwV3 empty3 {};
+    const bool fast_k128_v128 =
+        (par == nullptr && K == 128 && V == 128 && stv.s3 == 1 && stv.s2 == 128 &&
+         ((reinterpret_cast<uintptr_t>(state->data) & 15u) == 0) &&
+         ((stv.dtype == RAD_F32 && (stv.s0 & 3) == 0 && (stv.s1 & 3) == 0) ||
+          (stv.dtype == RAD_F16 && (stv.s0 & 7) == 0 && (stv.s1 & 7) == 0)));
+    if (fast_k128_v128) {
+#define BW_GDN_LAUNCH_CREC_COAL(SDT_)                                                              \
+        bw_gdn_recurrent_k128v128_coalesced_kernel<SDT_><<<static_cast<unsigned>(n_seq * Hv), 512, \
+                                                           0, bw::to_cuda_stream(s)>>>(            \
+            nullptr, empty3, nullptr, empty3, nullptr, empty3,                                     \
+            cx->data, cx->dtype, cxrow, cxcol,                                                     \
+            cw->data, cwv, cb ? cb->data : nullptr, bw::make_view(cb),                             \
+            cs->data, csv, c_state_len,                                                            \
+            cidx ? cidx->data : nullptr, cidx_s0, cidx_dt, Hg, width,                              \
+            av->data, mk_v2(av, Hv), bvt->data, mk_v2(bvt, Hv),                                    \
+            A_log ? A_log->data : nullptr, bw::make_view(A_log),                                   \
+            dt_bias ? dt_bias->data : nullptr, bw::make_view(dt_bias),                             \
+            state->data, stv,                                                                      \
+            sidx ? sidx->data : nullptr, mk_v2(sidx, sw), sw,                                      \
+            nacc ? nacc->data : nullptr, bw::make_view(nacc),                                      \
+            cu->data, bw::make_view(cu),                                                           \
+            z ? z->data : nullptr, mk_v3_rows(z, Hv, V),                                           \
+            nw ? nw->data : nullptr, bw::make_view(nw),                                            \
+            o->data, mk_v3(o, Hv, V),                                                              \
+            oq ? oq->data : nullptr, bw::make_view(oq),                                            \
+            osc ? osc->data : nullptr, bw::make_view(osc),                                         \
+            n_seq, Hv, Hv / Hg, scale, l2eps, neps, spthr, nact, anchor, sr_en, sr_seed, sr_hoff)
+        if (stv.dtype == RAD_F32) { BW_GDN_LAUNCH_CREC_COAL(0); }
+        else                      { BW_GDN_LAUNCH_CREC_COAL(1); }
+#undef BW_GDN_LAUNCH_CREC_COAL
+    } else {
 #define BW_GDN_LAUNCH_CREC(KF)                                                                     \
     bw_gdn_recurrent_update_fast_kernel<KF><<<static_cast<unsigned>(n_seq * Hv), 128, 0,           \
                                               bw::to_cuda_stream(s)>>>(                            \
@@ -1590,9 +2053,12 @@ static int bw_gdn_conv_rec_impl(const RadArgs* a, const RadTensor* par, RadStrea
     else if (K == 128) { BW_GDN_LAUNCH_CREC(128); }
     else               { BW_GDN_LAUNCH_CREC(0);   }
 #undef BW_GDN_LAUNCH_CREC
+    }
 
     /* Shift conv_state cleanly after all heads finish reading (skip when width <= 1!). */
     if (width > 1) {
+        const int rc_rec = bw::check_cuda(cudaGetLastError());
+        if (rc_rec != RAD_OK) return rc_rec;
         const unsigned grid2 = static_cast<unsigned>((n_seq * conv_dim + 255) / 256);
         bw_gdn_conv_update_kernel<<<grid2, 256, 0, bw::to_cuda_stream(s)>>>(
             cx->data, cx->dtype, cxrow, cxcol, cw->data, cwv,

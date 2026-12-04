@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 #include <cstring>
 
 namespace {
@@ -482,7 +483,222 @@ __global__ void bw_router_sigmoid_group_topk_kernel(const void* lg, bw::TensorVi
     }
 }
 
-/* 1d. Warp-parallel router GEMM + optional shared-expert 1-col gate GEMM. */
+/* 1d. Vectorized uint4 BF16 router GEMM (1x weight read across BM rows, 257+ CTAs across all SMs). */
+template <int BM>
+__global__ __launch_bounds__(128, 8) void bw_router_gemm_bf16_u4_kernel(
+    const uint16_t* __restrict__ A, int64_t a_rs,
+    const uint16_t* __restrict__ B, int64_t b_rs,
+    const uint16_t* __restrict__ GB,
+    void* __restrict__ L, bw::TensorView lv,
+    void* __restrict__ G, bw::TensorView gv,
+    int64_t M, int64_t N_e, int64_t K) {
+    const int64_t n  = static_cast<int64_t>(blockIdx.x);
+    const int64_t m0 = static_cast<int64_t>(blockIdx.y) * BM;
+    const int64_t n_tot = N_e + (GB ? 1 : 0);
+    if (n >= n_tot || m0 >= M) return;
+
+    const int m_live = static_cast<int>((M - m0 < BM) ? (M - m0) : BM);
+    const int64_t k8 = K >> 3;
+    const uint4* bp = (n < N_e) ? reinterpret_cast<const uint4*>(B + n * b_rs)
+                                : reinterpret_cast<const uint4*>(GB);
+
+    float acc[BM];
+#pragma unroll
+    for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+
+    for (int64_t i8 = threadIdx.x; i8 < k8; i8 += 128) {
+        const uint4 bv = bp[i8];
+        const float b0 = bw::bf16_to_f32(static_cast<uint16_t>(bv.x & 0xFFFFu));
+        const float b1 = bw::bf16_to_f32(static_cast<uint16_t>(bv.x >> 16));
+        const float b2 = bw::bf16_to_f32(static_cast<uint16_t>(bv.y & 0xFFFFu));
+        const float b3 = bw::bf16_to_f32(static_cast<uint16_t>(bv.y >> 16));
+        const float b4 = bw::bf16_to_f32(static_cast<uint16_t>(bv.z & 0xFFFFu));
+        const float b5 = bw::bf16_to_f32(static_cast<uint16_t>(bv.z >> 16));
+        const float b6 = bw::bf16_to_f32(static_cast<uint16_t>(bv.w & 0xFFFFu));
+        const float b7 = bw::bf16_to_f32(static_cast<uint16_t>(bv.w >> 16));
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            if (m < m_live) {
+                const uint4 av = reinterpret_cast<const uint4*>(A + (m0 + m) * a_rs)[i8];
+                float s = acc[m];
+                s = fmaf(bw::bf16_to_f32(static_cast<uint16_t>(av.x & 0xFFFFu)), b0, s);
+                s = fmaf(bw::bf16_to_f32(static_cast<uint16_t>(av.x >> 16)),      b1, s);
+                s = fmaf(bw::bf16_to_f32(static_cast<uint16_t>(av.y & 0xFFFFu)), b2, s);
+                s = fmaf(bw::bf16_to_f32(static_cast<uint16_t>(av.y >> 16)),      b3, s);
+                s = fmaf(bw::bf16_to_f32(static_cast<uint16_t>(av.z & 0xFFFFu)), b4, s);
+                s = fmaf(bw::bf16_to_f32(static_cast<uint16_t>(av.z >> 16)),      b5, s);
+                s = fmaf(bw::bf16_to_f32(static_cast<uint16_t>(av.w & 0xFFFFu)), b6, s);
+                s = fmaf(bw::bf16_to_f32(static_cast<uint16_t>(av.w >> 16)),      b7, s);
+                acc[m] = s;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        if (m < m_live) {
+            const float tot = bw::block_sum_f32<128>(acc[m]);
+            if (threadIdx.x == 0) {
+                if (n < N_e) {
+                    bw::st_dt(lv.dtype, L, bw::rowoff(lv, m0 + m, N_e) + n * bw::laststride(lv), tot);
+                } else {
+                    bw::st_dt(gv.dtype, G, bw::rowoff(gv, m0 + m, 1), tot);
+                }
+            }
+        }
+    }
+}
+
+/* 1e. Fused single-CTA register-cached router_topk + 1-pass stable scatter for decode
+ * (M <= 32, ne <= 512, top_k <= 16, T = M * top_k <= 256, nl <= 512).
+ * Eliminates 1 kernel launch, 10x global re-reads of L, and 3-pass kScatterTile=1024 scatter! */
+__global__ __launch_bounds__(256) void bw_router_topk_scatter_fused_small_kernel(
+    const void* __restrict__ lg, bw::TensorView lgv,
+    void* __restrict__ ids, bw::TensorView idv,
+    void* __restrict__ w, bw::TensorView wv,
+    void* __restrict__ sorted, bw::TensorView sv,
+    void* __restrict__ off, bw::TensorView offv,
+    void* __restrict__ cnt, bw::TensorView cntv,
+    int64_t M, int64_t ne, int64_t nl, int64_t top_k, int norm, int64_t base, BwProtect prot) {
+    constexpr int kWarps = 8;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid  = tid >> 5;
+    const int T    = static_cast<int>(M * top_k);
+
+    __shared__ int32_t s_e[256];
+    __shared__ int32_t s_cnt[kMaxRouterExpert];
+    __shared__ int32_t s_off[kMaxRouterExpert];
+    __shared__ int32_t s_wt[2][kWarps];
+
+    const int64_t ls = bw::laststride(lgv);
+    const int64_t is = bw::laststride(idv);
+    const int64_t ws = bw::laststride(wv);
+
+    /* Phase 1: Warp-per-row register-cached softmax + top-k (single global read of L!). */
+    for (int64_t m = wid; m < M; m += kWarps) {
+        const int64_t lb = bw::rowoff(lgv, m, ne);
+        const int64_t ib = bw::rowoff(idv, m, top_k);
+        const int64_t wb = bw::rowoff(wv, m, top_k);
+
+        float lreg[16];
+        float lmax = -INFINITY;
+#pragma unroll
+        for (int t = 0; t < 16; ++t) {
+            const int64_t e = lane + t * 32;
+            if (e < ne) {
+                const float v = bw::ld_dt(lgv.dtype, lg, lb + e * ls);
+                lreg[t] = v;
+                if (v > lmax) lmax = v;
+            } else {
+                lreg[t] = -INFINITY;
+            }
+        }
+        const float mx = bw::warp_max_f32(lmax);
+
+        float lsum = 0.0f;
+#pragma unroll
+        for (int t = 0; t < 16; ++t) {
+            const int64_t e = lane + t * 32;
+            if (e < ne) lsum += expf(lreg[t] - mx);
+        }
+        const float sum = bw::warp_sum_f32(lsum);
+        const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+
+        uint16_t used_mask = 0u;
+        int32_t kept_id = -1;
+        float   kept_sc = 0.0f;
+        float   wsum    = 0.0f;
+        int64_t kept    = 0;
+
+        for (int64_t r = 0; r < top_k; ++r) {
+            float   bv_l = -INFINITY;
+            int32_t bi_l = -1;
+            int     bt_l = -1;
+#pragma unroll
+            for (int t = 0; t < 16; ++t) {
+                const int64_t e = lane + t * 32;
+                if (e < ne && !(used_mask & (1u << t)) && !isnan(lreg[t])) {
+                    if (bi_l < 0 || lreg[t] > bv_l) {
+                        bv_l = lreg[t];
+                        bi_l = static_cast<int32_t>(e);
+                        bt_l = t;
+                    }
+                }
+            }
+            float   bv_g = bv_l;
+            int32_t bi_g = bi_l;
+            warp_argmax(bv_g, bi_g);
+            if (bi_g < 0) break;
+            if (bi_g == bi_l && bt_l >= 0) used_mask |= static_cast<uint16_t>(1u << bt_l);
+            const float p = expf(bv_g - mx) * inv;
+            wsum += p;
+            if (lane == static_cast<int>(r)) {
+                kept_id = bi_g;
+                kept_sc = p;
+            }
+            ++kept;
+        }
+
+        const float mult = (norm && wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
+        if (lane < static_cast<int>(top_k)) {
+            const int32_t id_out = (lane < static_cast<int>(kept)) ? kept_id : -1;
+            const float   w_out  = (lane < static_cast<int>(kept)) ? (kept_sc * mult) : 0.0f;
+            bw::st_int(idv.dtype, ids, ib + lane * is, id_out);
+            bw::st_dt(wv.dtype, w, wb + lane * ws, w_out);
+            const int64_t raw64 = static_cast<int64_t>(id_out) - base;
+            s_e[m * top_k + lane] = (raw64 >= 0 && raw64 < nl)
+                ? bw_sort_place(static_cast<int32_t>(raw64), static_cast<int32_t>(nl), prot)
+                : -1;
+        }
+    }
+
+    for (int e = tid; e < static_cast<int>(nl); e += 256) s_cnt[e] = 0;
+    __syncthreads();
+
+    /* Phase 2: 1-pass exact stable scatter from SMEM s_e[0..T-1] (zero global id reads!). */
+    if (tid < T && s_e[tid] >= 0) atomicAdd(&s_cnt[s_e[tid]], 1);
+    __syncthreads();
+
+    int32_t carry = 0;
+    for (int b = 0, ti = 0; b < static_cast<int>(nl); b += 256, ++ti) {
+        const int e = b + tid;
+        const int32_t v = (e < static_cast<int>(nl)) ? s_cnt[e] : 0;
+        const int32_t x = warp_incl_scan_i32(v, lane);
+        if (lane == 31) s_wt[ti][wid] = x;
+        __syncthreads();
+        int32_t below = 0, tot = 0;
+#pragma unroll
+        for (int k = 0; k < kWarps; ++k) {
+            const int32_t c = s_wt[ti][k];
+            if (k < wid) below += c;
+            tot += c;
+        }
+        if (e < static_cast<int>(nl)) {
+            const int32_t o = carry + below + (x - v);
+            s_off[e] = o;
+            bw::st_int(offv.dtype, off, bw::offlin(offv, e), o);
+            bw::st_int(cntv.dtype, cnt, bw::offlin(cntv, e), v);
+        }
+        carry += tot;
+        __syncthreads();
+    }
+    if (tid == 0) bw::st_int(offv.dtype, off, bw::offlin(offv, nl), carry);
+    if (tid >= carry && tid < T) bw::st_int(sv.dtype, sorted, bw::offlin(sv, tid), -1);
+
+    if (tid < T) {
+        const int32_t pl = s_e[tid];
+        if (pl >= 0) {
+            int32_t rank = 0;
+            for (int j = 0; j < tid; ++j) {
+                if (s_e[j] == pl) ++rank;
+            }
+            bw::st_int(sv.dtype, sorted, bw::offlin(sv, s_off[pl] + rank), static_cast<int64_t>(tid));
+        }
+    }
+}
+
+/* 1f. Warp-parallel router GEMM + optional shared-expert 1-col gate GEMM (generic fallback). */
 __global__ void bw_router_gemm_kernel(const void* A, bw::TensorView av,
                                       const void* B, bw::TensorView bv,
                                       const void* GB, bw::TensorView gbv,
@@ -1219,6 +1435,172 @@ __global__ __launch_bounds__(128) void bw_moe_gemm_iqr_kernel(
             __syncthreads();
         }
         r0 = r1;
+    }
+}
+
+/* Zero-SMEM, zero-barrier decode kernel for moe_gemm_i8a8[_mod4] when T <= 64 (c=1..8):
+ *   - Grid: (n_tiles, T) -> parallelizes across ALL active (slot, n_tile) pairs!
+ *     At M=1, top_k=8 (Qwen4-35B-A3B): launches 512 CTAs (gate_up) / 1024 CTAs (down) instead of
+ *     64/128 CTAs executing 8 experts serially inside a while-loop.
+ *   - Threads: 128 = 16 output rows x 8 lanes/row (4 rows per warp).
+ *   - Each group=128 block is loaded in ONE coalesced 16B (int4) vector load per lane
+ *     (8 lanes x 16B = 128B) + 4x dp4a.s32.s32 + exact 8-lane int32 warp-shuffle reduction
+ *     before float scale multiplication (bit-exact IEEE-754 FMA order per group!). */
+__global__ __launch_bounds__(128, 8) void bw_moe_gemm_i8a8_decode_kernel(
+    const void* __restrict__ A, bw::TensorView av,
+    const void* __restrict__ As, bw::TensorView asv,
+    BwMoeCls c0, BwMoeCls c1, BwMoeCls c2, BwMoeCls c3,
+    uint32_t ws_dt,
+    const void* __restrict__ sorted, bw::TensorView sv,
+    const void* __restrict__ off, bw::TensorView offv,
+    void* __restrict__ Y, bw::TensorView yv, int64_t y_rs,
+    int64_t T, int64_t AR, int64_t N_out, int64_t K_max, int32_t n_expert, int64_t top_k,
+    int64_t parts, int64_t grp, int ncls, int sorted_a, int ag_shift,
+    bool a_contig16, int64_t a_rs) {
+    const int64_t rt_global = static_cast<int64_t>(blockIdx.x);
+    const int64_t i         = static_cast<int64_t>(blockIdx.y);
+    if (i >= T) return;
+
+    const int64_t fy      = N_out / parts;
+    const int64_t f_tiles = (fy + 15) / 16;
+    if (rt_global >= parts * f_tiles) return;
+
+    const int tid      = threadIdx.x;
+    const int r        = tid >> 3;   /* 0..15 output row within tile */
+    const int sub_lane = tid & 7;    /* 0..7 lane along K group (8 x 16B = 128B) */
+
+    const int64_t pp       = (parts > 1) ? (rt_global / f_tiles) : 0;
+    const int64_t lt       = (parts > 1) ? (rt_global % f_tiles) : rt_global;
+    const int64_t y_col0   = pp * fy + lt * 16;
+    const int     y_n_live = static_cast<int>((lt * 16 + 16 <= fy) ? 16 : (fy - lt * 16));
+    const int64_t y_cs     = bw::laststride(yv);
+
+    const int64_t flat = bw::ld_int(sv.dtype, sorted, bw::offlin(sv, i));
+    int32_t e  = -1;
+    int64_t ar = -1;
+    if (flat >= 0) {
+        const int32_t ex  = find_expert(off, offv, n_expert, static_cast<int32_t>(i));
+        const int64_t tok = sorted_a ? i : (flat / top_k);
+        if (ex >= 0 && tok >= 0 && tok < AR) { e = ex; ar = tok; }
+    }
+
+    if (e < 0) {
+        if (sub_lane == 0 && r < y_n_live) {
+            const int64_t off0 = bw::ld_int(offv.dtype, off, bw::offlin(offv, 0));
+            if (i >= off0) bw::st_dt(yv.dtype, Y, i * y_rs + (y_col0 + r) * y_cs, 0.0f);
+        }
+        return;
+    }
+
+    BwMoeCls cls_arr[4] = { c0, c1, c2, c3 };
+    const int q = (ncls == 4) ? (e & 3) : (e & 1);
+    const int64_t ix = (ncls == 4) ? (e >> 2) : (e >> 1);
+    const BwMoeCls& cl = cls_arr[q];
+
+    if (lt * 16 >= cl.fc) {
+        if (sub_lane == 0 && r < y_n_live)
+            bw::st_dt(yv.dtype, Y, i * y_rs + (y_col0 + r) * y_cs, 0.0f);
+        return;
+    }
+
+    const int n_live = static_cast<int>((lt * 16 + 16 <= cl.fc) ? 16 : (cl.fc - lt * 16));
+    if (r >= n_live) {
+        if (sub_lane == 0 && r < y_n_live)
+            bw::st_dt(yv.dtype, Y, i * y_rs + (y_col0 + r) * y_cs, 0.0f);
+        return;
+    }
+
+    const int64_t w_row = pp * cl.fc + lt * 16 + r;
+    const int8_t* Wp    = reinterpret_cast<const int8_t*>(wtab_ptr(cl.w, cl.w_s0, ix));
+    const uint8_t* Sp   = wtab_ptr(cl.s, cl.s_s0, ix);
+    const int64_t Ke    = cl.K;
+    const int64_t nkb   = Ke / grp;
+    const int64_t w_rs  = cl.w_rs;
+    const int64_t s_rs  = cl.s_rs;
+    const int     n_sub = (grp == 256) ? 2 : 1;
+
+    const int64_t n_ag_max = (K_max / grp) >> ag_shift;
+    const int64_t as_r     = bw::rowoff(asv, ar, n_ag_max);
+    const int64_t as_ls    = bw::laststride(asv);
+
+    const bool w_aligned16 = ((w_rs & 15) == 0) && ((reinterpret_cast<uintptr_t>(Wp) & 15u) == 0);
+    const int8_t* W_row_p  = Wp + w_row * w_rs;
+    const int8_t* A_row_p  = a_contig16 ? (reinterpret_cast<const int8_t*>(A) + ar * a_rs) : nullptr;
+
+    const unsigned sub_mask = 0xFFu << ((r & 3) * 8);
+    float acc = 0.0f;
+    if (a_contig16 && w_aligned16) {
+        for (int64_t kb = 0; kb < nkb; ++kb) {
+            int32_t dot = 0;
+            const int64_t kbase = kb * grp + sub_lane * 16;
+            if (n_sub == 1) {
+                const int4 a16 = *reinterpret_cast<const int4*>(A_row_p + kbase);
+                const int4 w16 = *reinterpret_cast<const int4*>(W_row_p + kbase);
+                dot = bw_dp4a_s32(a16.x, w16.x, dot);
+                dot = bw_dp4a_s32(a16.y, w16.y, dot);
+                dot = bw_dp4a_s32(a16.z, w16.z, dot);
+                dot = bw_dp4a_s32(a16.w, w16.w, dot);
+            } else {
+                const int4 a16_0 = *reinterpret_cast<const int4*>(A_row_p + kbase);
+                const int4 w16_0 = *reinterpret_cast<const int4*>(W_row_p + kbase);
+                dot = bw_dp4a_s32(a16_0.x, w16_0.x, dot);
+                dot = bw_dp4a_s32(a16_0.y, w16_0.y, dot);
+                dot = bw_dp4a_s32(a16_0.z, w16_0.z, dot);
+                dot = bw_dp4a_s32(a16_0.w, w16_0.w, dot);
+                const int4 a16_1 = *reinterpret_cast<const int4*>(A_row_p + kbase + 128);
+                const int4 w16_1 = *reinterpret_cast<const int4*>(W_row_p + kbase + 128);
+                dot = bw_dp4a_s32(a16_1.x, w16_1.x, dot);
+                dot = bw_dp4a_s32(a16_1.y, w16_1.y, dot);
+                dot = bw_dp4a_s32(a16_1.z, w16_1.z, dot);
+                dot = bw_dp4a_s32(a16_1.w, w16_1.w, dot);
+            }
+            /* Exact 8-lane subgroup int32 sum (zero __syncthreads, zero SMEM). */
+            dot += __shfl_xor_sync(sub_mask, dot, 4);
+            dot += __shfl_xor_sync(sub_mask, dot, 2);
+            dot += __shfl_xor_sync(sub_mask, dot, 1);
+            if (sub_lane == 0) {
+                const float as_v = bw::ld_dt(asv.dtype, As, as_r + (kb >> ag_shift) * as_ls);
+                const float ws_v = bw::ld_dt(ws_dt, Sp, w_row * s_rs + kb);
+                acc = fmaf(static_cast<float>(dot), as_v * ws_v, acc);
+            }
+        }
+    } else {
+        const bool a_c4 = a_contig16 || (av.rank == 2 && av.shape[1] == K_max && av.stride[1] == 1 &&
+                                         (av.stride[0] & 3) == 0 && (reinterpret_cast<uintptr_t>(A) & 3u) == 0);
+        for (int64_t kb = 0; kb < nkb; ++kb) {
+            int32_t dot = 0;
+            for (int sub = 0; sub < n_sub; ++sub) {
+                const int64_t kbase = kb * grp + static_cast<int64_t>(sub) * 128 + sub_lane * 16;
+#pragma unroll
+                for (int q4 = 0; q4 < 4; ++q4) {
+                    const int64_t kc = kbase + q4 * 4;
+                    const int32_t a4 = moe_load_a4(A, av, ar, K_max, kc, a_c4);
+                    int32_t w4 = 0;
+                    if (((w_rs & 3) == 0) && ((reinterpret_cast<uintptr_t>(Wp) & 3u) == 0)) {
+                        w4 = *reinterpret_cast<const int32_t*>(W_row_p + kc);
+                    } else {
+                        const uint32_t b0 = static_cast<uint8_t>(W_row_p[kc + 0]);
+                        const uint32_t b1 = static_cast<uint8_t>(W_row_p[kc + 1]);
+                        const uint32_t b2 = static_cast<uint8_t>(W_row_p[kc + 2]);
+                        const uint32_t b3 = static_cast<uint8_t>(W_row_p[kc + 3]);
+                        w4 = static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+                    }
+                    dot = bw_dp4a_s32(a4, w4, dot);
+                }
+            }
+            dot += __shfl_xor_sync(sub_mask, dot, 4);
+            dot += __shfl_xor_sync(sub_mask, dot, 2);
+            dot += __shfl_xor_sync(sub_mask, dot, 1);
+            if (sub_lane == 0) {
+                const float as_v = bw::ld_dt(asv.dtype, As, as_r + (kb >> ag_shift) * as_ls);
+                const float ws_v = bw::ld_dt(ws_dt, Sp, w_row * s_rs + kb);
+                acc = fmaf(static_cast<float>(dot), as_v * ws_v, acc);
+            }
+        }
+    }
+
+    if (sub_lane == 0) {
+        bw::st_dt(yv.dtype, Y, i * y_rs + (y_col0 + r) * y_cs, acc);
     }
 }
 
@@ -2179,13 +2561,29 @@ static int bw_moe_gemm_i8a8_impl(const RadArgs* a, int ncls, RadStream s) {
 
     const bool a_contig = (A->rank == 2 && A->shape[1] == K_max && A->stride[1] == 1 &&
                            (A->stride[0] & 3) == 0 && (reinterpret_cast<uintptr_t>(A->data) & 3u) == 0);
+    const bool a_contig16 = (A->rank == 2 && A->shape[1] == K_max && A->stride[1] == 1 &&
+                             (A->stride[0] & 15) == 0 && (reinterpret_cast<uintptr_t>(A->data) & 15u) == 0);
     const int64_t y_rs  = bw::row_stride(Y, N_out);
     const int64_t fy = N_out / parts;
     const int64_t n_tiles = parts * ((fy + 15) / 16);
+
+    bw::drain_stale_error("bw_moe_gemm_i8a8");
+    if (T <= 64 && (grp == 128 || grp == 256) && n_tiles > 0 && n_tiles <= 0x7FFFFFFFLL) {
+        const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(T));
+        bw_moe_gemm_i8a8_decode_kernel<<<grid, 128, 0, bw::to_cuda_stream(s)>>>(
+            A->data, bw::make_view(A), As->data, bw::make_view(As),
+            cls[0], cls[1], cls[2], cls[3], ws_dt,
+            sorted->data, bw::make_view(sorted), off->data, bw::make_view(off),
+            Y->data, bw::make_view(Y), y_rs,
+            T, AR, N_out, K_max, static_cast<int32_t>(n_expert), top_k,
+            parts, grp, ncls, sorted_a, ag_shift,
+            a_contig16, A->rank == 2 ? A->stride[0] : K_max);
+        return bw::check_cuda(cudaGetLastError());
+    }
+
     const int64_t n_blocks = ((T + 15) / 16) * n_tiles;
     if (n_blocks <= 0 || n_blocks > 0x7FFFFFFFLL) return RAD_E_SHAPE;
 
-    bw::drain_stale_error("bw_moe_gemm_i8a8");
     bw_moe_gemm_i8a8_kernel<<<static_cast<unsigned>(n_blocks), 128, 0, bw::to_cuda_stream(s)>>>(
         A->data, bw::make_view(A), As->data, bw::make_view(As),
         cls[0], cls[1], cls[2], cls[3], ws_dt,
@@ -2388,19 +2786,67 @@ extern "C" int bw_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
     const RadTensor *GB = has_gb ? &a->t[2] : nullptr;
     const RadTensor *G  = has_g  ? &a->t[9] : nullptr;
     const int64_t M = rad_tensor_numel(A) / K;
-    if (M <= 0 || rad_tensor_numel(B) < ne * K || rad_tensor_numel(L) < M * ne) return RAD_E_SHAPE;
+    if (M <= 0 || base < 0 || rad_tensor_numel(B) < ne * K || rad_tensor_numel(L) < M * ne)
+        return RAD_E_SHAPE;
     if (GB && (rad_tensor_numel(GB) < K || rad_tensor_numel(G) < M)) return RAD_E_SHAPE;
+    if (rad_tensor_numel(&a->t[4]) < M * k || rad_tensor_numel(&a->t[5]) < M * k ||
+        rad_tensor_numel(&a->t[6]) < M * k || rad_tensor_numel(&a->t[7]) < nl + 1 ||
+        rad_tensor_numel(&a->t[8]) < nl)
+        return RAD_E_SHAPE;
+
+    BwProtect pspec {};
+    const int prc = parse_protect(prot, nl, &pspec);
+    if (prc != RAD_OK) return prc;
 
     bw::drain_stale_error("bw_router_gemm_topk_scatter");
     const int64_t n_tot = ne + (GB ? 1 : 0);
-    const unsigned grid = static_cast<unsigned>((M * n_tot * 32 + 127) / 128);
-    bw_router_gemm_kernel<<<grid, 128, 0, bw::to_cuda_stream(s)>>>(
-        A->data, bw::make_view(A), B->data, bw::make_view(B),
-        GB ? GB->data : nullptr, bw::make_view(GB),
-        L->data, bw::make_view(L), G ? G->data : nullptr, bw::make_view(G),
-        M, ne, K);
+    int64_t a_rs = 0, b_rs = 0, gb_rs = 0;
+    const bool fast_bf16_u4 =
+        (A->dtype == RAD_BF16 && B->dtype == RAD_BF16 && (!GB || GB->dtype == RAD_BF16) &&
+         (K & 7) == 0 && bw::grid_fits_1d(n_tot) && ((M + 7) / 8) <= 65535 &&
+         bw::is_uniform_2d(A, K, &a_rs) && bw::is_uniform_2d(B, K, &b_rs) &&
+         (!GB || bw::is_uniform_2d(GB, K, &gb_rs)) &&
+         (a_rs & 7) == 0 && (b_rs & 7) == 0 &&
+         bw::is_aligned16(A->data) && bw::is_aligned16(B->data) &&
+         (!GB || bw::is_aligned16(GB->data)));
+    if (fast_bf16_u4) {
+        auto launch_gemm = [&](auto bm_tag) {
+            constexpr int BM = decltype(bm_tag)::value;
+            const dim3 g(static_cast<unsigned>(n_tot), static_cast<unsigned>((M + BM - 1) / BM));
+            bw_router_gemm_bf16_u4_kernel<BM><<<g, 128, 0, bw::to_cuda_stream(s)>>>(
+                reinterpret_cast<const uint16_t*>(A->data), a_rs,
+                reinterpret_cast<const uint16_t*>(B->data), b_rs,
+                GB ? reinterpret_cast<const uint16_t*>(GB->data) : nullptr,
+                L->data, bw::make_view(L), G ? G->data : nullptr, bw::make_view(G),
+                M, ne, K);
+        };
+        if (M == 1)      launch_gemm(std::integral_constant<int, 1>{});
+        else if (M <= 2) launch_gemm(std::integral_constant<int, 2>{});
+        else if (M <= 4) launch_gemm(std::integral_constant<int, 4>{});
+        else             launch_gemm(std::integral_constant<int, 8>{});
+    } else {
+        const unsigned grid = static_cast<unsigned>((M * n_tot * 32 + 127) / 128);
+        bw_router_gemm_kernel<<<grid, 128, 0, bw::to_cuda_stream(s)>>>(
+            A->data, bw::make_view(A), B->data, bw::make_view(B),
+            GB ? GB->data : nullptr, bw::make_view(GB),
+            L->data, bw::make_view(L), G ? G->data : nullptr, bw::make_view(G),
+            M, ne, K);
+    }
     const int grc = bw::check_cuda(cudaGetLastError());
     if (grc != RAD_OK) return grc;
+
+    if (M <= 32 && ne <= kMaxRouterExpert && nl <= kMaxRouterExpert && k <= 16 && M * k <= 256 &&
+        (rad_tensor_numel(L) / ne) == M && (rad_tensor_numel(&a->t[4]) / k) == M) {
+        bw_router_topk_scatter_fused_small_kernel<<<1, 256, 0, bw::to_cuda_stream(s)>>>(
+            L->data, bw::make_view(L),
+            a->t[4].data, bw::make_view(&a->t[4]),
+            a->t[5].data, bw::make_view(&a->t[5]),
+            a->t[6].data, bw::make_view(&a->t[6]),
+            a->t[7].data, bw::make_view(&a->t[7]),
+            a->t[8].data, bw::make_view(&a->t[8]),
+            M, ne, nl, k, norm, base, pspec);
+        return bw::check_cuda(cudaGetLastError());
+    }
 
     const int trc = bw_router_topk_impl(L, &a->t[4], &a->t[5], ne, k, norm, s);
     if (trc != RAD_OK) return trc;

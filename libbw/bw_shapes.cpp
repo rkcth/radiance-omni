@@ -914,6 +914,21 @@ int bw_shape_hc_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     return o.finish(operand, out);
 }
 
+int bw_shape_mtp_enter(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    if (M <= 0 || n <= 0 || hc <= 1) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(D, { M, hc * n });
+    o.t(D, { M, n });
+    o.t(RAD_F32, { hc * n });
+    o.t(RAD_F32, { n });
+    o.t(D, { n, n });
+    o.t(D, { n, n });
+    o.t(D, { M, hc * n });
+    return o.finish(operand, out);
+}
+
 static inline int64_t bw_mhc_part_stride(int64_t hc) { return (hc * (hc + 2) + 1 + 3) / 4 * 4; }
 
 int bw_shape_mhc_pre(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
