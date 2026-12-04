@@ -1801,6 +1801,124 @@ void test_sampling(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream_t
                    no_nan ? 0.0 : 1.0, 0.0);
         }
     }
+
+    /* 7g. sample_logit_bias: finite-only sparse additive bias + duplicate pair summation */
+    {
+        const int64_t M = 4, V = 32, E = 6;
+        std::vector<float> hlg_ref(static_cast<size_t>(M * V), 0.0f);
+        hlg_ref[0 * V + 3] = 5.0f;
+        hlg_ref[1 * V + 5] = -std::numeric_limits<float>::infinity();
+        hlg_ref[2 * V + 5] = std::numeric_limits<float>::quiet_NaN();
+        hlg_ref[3 * V + 9] = 1.5f;
+        std::vector<float> hlg_bw = hlg_ref;
+        std::vector<int32_t> pairs = { 0, 5,  1, 5,  2, 5,  3, 9,  3, 9,  -1, 0 };
+        std::vector<float>   vals  = { 8.0f, 100.0f, 100.0f, 4.0f, 3.0f, 50.0f };
+        RadParam p[] = { P_I("M", M), P_I("n_vocab", V) };
+        RadTensor rt[] = { make_2d(hlg_ref.data(), RAD_F32, M, V),
+                           make_2d(pairs.data(), RAD_I32, E, 2),
+                           make_1d(vals.data(), RAD_F32, E) };
+        RadArgs ra { rt, 3, p, 2, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "sample_logit_bias", ra) &&
+                  std::fabs(hlg_ref[0 * V + 5] - 8.0f) < 1e-6f &&
+                  std::isinf(hlg_ref[1 * V + 5]) && hlg_ref[1 * V + 5] < 0.0f &&
+                  std::isnan(hlg_ref[2 * V + 5]) &&
+                  std::fabs(hlg_ref[3 * V + 9] - 8.5f) < 1e-6f;
+        if (g_dry_run) {
+            report("sample_logit_bias(finite+dup)[dry]", "sample_logit_bias", ok, 0.0, 1e-6);
+        } else {
+            DevBuf dlg(hlg_bw.size() * 4), dp(pairs.size() * 4), dv(vals.size() * 4);
+            ok = ok && dlg.upload(hlg_bw.data()) && dp.upload(pairs.data()) && dv.upload(vals.data());
+            RadTensor bt[] = { make_2d(dlg.ptr, RAD_F32, M, V),
+                               make_2d(dp.ptr, RAD_I32, E, 2),
+                               make_1d(dv.ptr, RAD_F32, E) };
+            RadArgs ba { bt, 3, p, 2, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_sample_logit_bias", ba, s) && dlg.download(hlg_bw.data());
+            double err = 0.0;
+            bool special_ok = std::isinf(hlg_bw[1 * V + 5]) && hlg_bw[1 * V + 5] < 0.0f &&
+                              std::isnan(hlg_bw[2 * V + 5]);
+            for (size_t i = 0; i < hlg_ref.size(); ++i) {
+                if (std::isnan(hlg_ref[i]) || std::isinf(hlg_ref[i])) continue;
+                err = std::max(err, std::fabs(static_cast<double>(hlg_ref[i]) - static_cast<double>(hlg_bw[i])));
+            }
+            report("sample_logit_bias(finite+dup)", "sample_logit_bias", ok && special_ok && err <= 1e-6,
+                   special_ok ? err : 99.0, 1e-6);
+        }
+    }
+
+    /* 7h. sample_reject: exact stochastic rejection sampling with scrambled draft shortlist */
+    {
+        const int64_t M = 4, NC = 4;
+        std::vector<int32_t> cidx = {
+            11, 4, 14, 1,
+            11, 4, 14, 1,
+            2,  3, -1, -1,
+            0,  1, -1, -1,
+        };
+        std::vector<float> cval = {
+            1.4f, 1.0f, 0.5f, 0.2f,
+            1.4f, 1.0f, 0.5f, 0.2f,
+            0.0f, 0.0f, -std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+            0.0f, 0.0f, -std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+        };
+        std::vector<RadSampleParams> hpr(static_cast<size_t>(M));
+        for (int64_t m = 0; m < M; ++m) {
+            std::memset(&hpr[static_cast<size_t>(m)], 0, sizeof(RadSampleParams));
+            hpr[static_cast<size_t>(m)].temp = 1.0f;
+            hpr[static_cast<size_t>(m)].seed = 4242ull + static_cast<uint64_t>(m);
+        }
+        std::vector<int32_t> dtok = { 14, 11, 2, -1 };
+        std::vector<float>   dq   = { 0.65f, 0.20f, 0.50f, 0.0f };
+        std::vector<float>   dprob = {
+            0.05f, 0.65f, 0.20f, 0.10f,
+            0.05f, 0.65f, 0.20f, 0.10f,
+            0.50f, 0.50f, 0.00f, 0.00f,
+            0.00f, 0.00f, 0.00f, 0.00f,
+        };
+        std::vector<int32_t> didx = {
+            1, 14, 11, 4,
+            1, 14, 11, 4,
+            2,  3, -1, -1,
+            -1, -1, -1, -1,
+        };
+        std::vector<int32_t> htok_ref(static_cast<size_t>(M), -9), htok_bw(static_cast<size_t>(M), -9);
+        RadParam p[] = { P_I("M", M), P_I("n_cand", NC) };
+        RadTensor rt[] = {
+            make_2d(cidx.data(), RAD_I32, M, NC),
+            make_2d(cval.data(), RAD_F32, M, NC),
+            make_sample_params_tensor(hpr.data(), M),
+            make_1d(dtok.data(), RAD_I32, M),
+            make_1d(dq.data(), RAD_F32, M),
+            make_2d(dprob.data(), RAD_F32, M, NC),
+            make_2d(didx.data(), RAD_I32, M, NC),
+            make_1d(htok_ref.data(), RAD_I32, M),
+        };
+        RadArgs ra { rt, 8, p, 2, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "sample_reject", ra);
+        for (int64_t m = 0; m < M; ++m) ok = ok && htok_ref[static_cast<size_t>(m)] >= 0;
+        if (g_dry_run) {
+            report("sample_reject(4_rows)[dry]", "sample_reject", ok, 0.0, 0.0);
+        } else {
+            DevBuf dci(cidx.size() * 4), dcv(cval.size() * 4), dpr(hpr.size() * sizeof(RadSampleParams)),
+                   ddt(dtok.size() * 4), ddq(dq.size() * 4), ddp(dprob.size() * 4), ddi(didx.size() * 4),
+                   dtk(htok_bw.size() * 4);
+            ok = ok && dci.upload(cidx.data()) && dcv.upload(cval.data()) && dpr.upload(hpr.data()) &&
+                 ddt.upload(dtok.data()) && ddq.upload(dq.data()) && ddp.upload(dprob.data()) && ddi.upload(didx.data());
+            RadTensor bt[] = {
+                make_2d(dci.ptr, RAD_I32, M, NC),
+                make_2d(dcv.ptr, RAD_F32, M, NC),
+                make_sample_params_tensor(dpr.ptr, M),
+                make_1d(ddt.ptr, RAD_I32, M),
+                make_1d(ddq.ptr, RAD_F32, M),
+                make_2d(ddp.ptr, RAD_F32, M, NC),
+                make_2d(ddi.ptr, RAD_I32, M, NC),
+                make_1d(dtk.ptr, RAD_I32, M),
+            };
+            RadArgs ba { bt, 8, p, 2, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_sample_reject", ba, s) && dtk.download(htok_bw.data());
+            const bool exact = (htok_ref == htok_bw);
+            report("sample_reject(4_rows)", "sample_reject", ok && exact, exact ? 0.0 : 1.0, 0.0);
+        }
+    }
 }
 
 /* ================================================================== 7.5 Activation Quantizers & FWHT-128 */
@@ -8094,6 +8212,60 @@ void test_lora_ops(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream_t
     report("bw_lora_expand_mm", "lora_expand_mm", okEmm && base_ymm_ok && errEmm <= 1.0, errEmm, 1.0);
 }
 
+/* ================================================================== 15. Multi-GPU Collectives */
+void test_collectives(const LoadedPlugin& bw, const LoadedPlugin& /*ref*/, cudaStream_t /*s*/) {
+    /* Validate catalogue metadata, opd_shape descriptors, init/fini/launch symbols, and
+     * ar_rmsnorm unfused equivalence chains across all registered collective rows (single-GPU
+     * selftest cannot launch 2/3/4/8-rank peer rings; numeric parity is verified by bw_ar_test). */
+    int n_ar = 0, n_ar_rms = 0;
+    bool ar_ok = true, ar_rms_ok = true;
+    for (int i = 0; i < bw.kernel_count(); ++i) {
+        const RadKernelInfo* k = bw.kernel_at(i);
+        if (!k || !k->family || std::strcmp(k->family, "ar") != 0) continue;
+        if (!k->init || !k->fini || !k->launch || !k->opd_shape) {
+            if (std::strcmp(k->op, "all_reduce") == 0) ar_ok = false;
+            else ar_rms_ok = false;
+            continue;
+        }
+        g_tested_kernels.insert(k->name);
+        if (std::strcmp(k->op, "all_reduce") == 0) {
+            ++n_ar;
+            RadParam p[] = { P_I("world_size", 2), P_I("numel", 256), P_S("dtype", "bf16"), P_I("exact", 1) };
+            for (int opd = 0; opd < 2; ++opd) {
+                RadOpdDesc d {};
+                if (k->opd_shape(p, 4, opd, &d) != RAD_OK || d.dtype != RAD_BF16 || d.shape[0] != 256)
+                    ar_ok = false;
+            }
+        } else if (std::strcmp(k->op, "ar_rmsnorm") == 0) {
+            ++n_ar_rms;
+            RadParam p[] = { P_I("M", 4), P_I("n", 256), P_F("eps", 1e-6),
+                             P_I("world_size", 2), P_S("dtype", "bf16"), P_I("wire", 0) };
+            for (int opd = 0; opd < 4; ++opd) {
+                RadOpdDesc d {};
+                if (k->opd_shape(p, 6, opd, &d) != RAD_OK) ar_rms_ok = false;
+            }
+            if (!k->replaces) {
+                ar_rms_ok = false;
+            } else {
+                RadFuseStep fs {};
+                /* Without residual (present mask 0b1101): 2 steps (all_reduce, rmsnorm). */
+                if (k->replaces(p, 6, 0xDu, 0, &fs) != RAD_OK || std::strcmp(fs.op, "all_reduce") != 0) ar_rms_ok = false;
+                if (k->replaces(p, 6, 0xDu, 1, &fs) != RAD_OK || std::strcmp(fs.op, "rmsnorm") != 0)    ar_rms_ok = false;
+                if (k->replaces(p, 6, 0xDu, 2, &fs) != RAD_E_NOTFOUND)                                 ar_rms_ok = false;
+                /* With residual (present mask 0b1111): 3 steps (all_reduce, add, rmsnorm). */
+                if (k->replaces(p, 6, 0xFu, 1, &fs) != RAD_OK || std::strcmp(fs.op, "add") != 0)       ar_rms_ok = false;
+                if (k->replaces(p, 6, 0xFu, 2, &fs) != RAD_OK || std::strcmp(fs.op, "rmsnorm") != 0)   ar_rms_ok = false;
+                /* Non-zero wire must be rejected. */
+                RadParam p6[] = { P_I("M", 4), P_I("n", 256), P_F("eps", 1e-6),
+                                  P_I("world_size", 2), P_S("dtype", "bf16"), P_I("wire", 6) };
+                if (k->replaces(p6, 6, 0xDu, 0, &fs) != RAD_E_UNSUPPORTED)                             ar_rms_ok = false;
+            }
+        }
+    }
+    report("bw_all_reduce(12_rows_catalogue)", "all_reduce", ar_ok && n_ar == 12, (ar_ok && n_ar == 12) ? 0.0 : 1.0, 0.0);
+    report("bw_ar_rmsnorm(8_rows_fuse)",      "ar_rmsnorm", ar_rms_ok && n_ar_rms == 8, (ar_rms_ok && n_ar_rms == 8) ? 0.0 : 1.0, 0.0);
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -8204,6 +8376,7 @@ int main(int argc, char** argv) {
     test_wave_b2a_mla_qsa(bw, ref, s);
     test_wave_b2b_ops(bw, ref, s);
     test_lora_ops(bw, ref, s);
+    test_collectives(bw, ref, s);
     test_cuda_event_error_hygiene(bw, s);
     test_cuda_vmm_live(s);
     test_cuda_graph_capture_live(bw, s);
