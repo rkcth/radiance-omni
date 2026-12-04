@@ -13324,4 +13324,63 @@ TEST(cache_aware_window_promotes_prefix_skippable_vlm_and_skips_parked_middle_wa
         f.commit_plain(7);
         (void)holder;
     }
+
+    /* Part C: Bypassed prefix-skippable VLM waiter (not in enc_cache_, cache_generation() == 0)
+     * MUST be charged cache_skips so max_skips=1 pins it to FIFO front on the next step. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/24, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        f.cfg.cache_aware_max_skips = 1;
+        f.prog.encoder.modalities = RAD_MM_IMAGE;
+        f.prog.encoder.n_embd = 4;
+        f.prog.encoder.patch_dim = 4;
+        f.prog.encoder.merge = 1;
+        f.prog.encoder.max_patches = 1024;
+        CHECK_OK(f.start());
+
+        f.pc.seed(96);
+        const uint64_t holder = f.submit(192, 16);
+        f.pc.attn = 0;
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        CHECK_OK(f.sch.set_max_in_flight(2));
+
+        auto img = make_unencoded_image(32, 4, 0xC003);
+        auto v0_req = f.request(112, 4);
+        v0_req->media = std::make_shared<mm::PromptMedia>();
+        attach_image_run(*v0_req->media, img, 8, 32); /* [8, 40), covered by hit=64 */
+        const uint64_t v0_vlm = v0_req->id;
+        CHECK_OK(f.sch.add(std::move(v0_req)));
+        const uint64_t t1_warmer = f.submit(112, 1);
+
+        f.pc.probe_fn = [&](const Request& r) -> int32_t {
+            if (r.id == v0_vlm) return 64;
+            return 96;
+        };
+        f.pc.attn = 96;
+        f.pc.lin  = 96;
+        f.pc.src  = 1;
+
+        /* Step 1: t1_warmer (hit=96) jumps v0_vlm (hit=64), charging v0_vlm 1 skip (== max_skips). */
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(t1_warmer)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(v0_vlm)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.sch.metrics().cache_aware_reorders, 1);
+        f.commit_plain(7); /* t1_warmer finishes (max_tokens=1), freeing slot 2 */
+
+        /* Step 2: another deeper t2_warmer arrives, but v0_vlm hit max_skips=1 -> pinned FIFO front! */
+        const uint64_t t2_warmer = f.submit(112, 4);
+        f.pc.attn = 64;
+        f.pc.lin  = 64;
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(v0_vlm)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(t2_warmer)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.sch.metrics().encode_prefix_skipped, 1);
+        f.commit_plain(7);
+        (void)holder;
+    }
 }
