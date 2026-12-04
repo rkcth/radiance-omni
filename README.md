@@ -48,6 +48,7 @@ Browse the full **Radiance Omni** model & control-vector collection on Hugging F
 | Category | Model / Bundle | Hugging Face Repository |
 |---|---|---|
 | **Control Vectors** | Qwen3.8-Flash-Next & Qwen3.8-27B CAST v3+ (also bundled in [`control-vectors/`](control-vectors/)) | [`rkcth/Radiance-Control-Vectors`](https://huggingface.co/rkcth/Radiance-Control-Vectors) |
+| **Multimodal MoE (Qwen4)** | Qwen4-35B-A3B (QSA sparse attention, PLE n-gram table, vision, MTP) — `IQ8R` / `IQ4R-v4` / `IQ3R-v4` | [`IQ8R`](https://huggingface.co/rkcth/Qwen4-35B-A3B-Radiance-IQ8R) · [`IQ4R-v4`](https://huggingface.co/rkcth/Qwen4-35B-A3B-Radiance-IQ4R-v4) · [`IQ3R-v4`](https://huggingface.co/rkcth/Qwen4-35B-A3B-Radiance-IQ3R-v4) |
 | **Text / MoE LLM** | Swift-1.5 Qwen3.8-Flash-Next (AutoRound) | [`rkcth/Swift-1.5-Qwen3.8-Flash-Next-AutoRound-Radiance`](https://huggingface.co/rkcth/Swift-1.5-Qwen3.8-Flash-Next-AutoRound-Radiance) |
 | **Multimodal MoE** | Huihui Gemma-4 26B-A4B-it Abliterated (INT8) | [`rkcth/Huihui-Gemma-4-26B-A4B-it-Abliterated-Radiance-INT8`](https://huggingface.co/rkcth/Huihui-Gemma-4-26B-A4B-it-Abliterated-Radiance-INT8) |
 | **Multimodal Dense** | Huihui Gemma-4 31B-it Abliterated (W4A8) | [`rkcth/Huihui-Gemma-4-31B-it-Abliterated-Radiance-W4A8`](https://huggingface.co/rkcth/Huihui-Gemma-4-31B-it-Abliterated-Radiance-W4A8) |
@@ -57,7 +58,7 @@ Browse the full **Radiance Omni** model & control-vector collection on Hugging F
 | **Image Edit** | Krea 2 Raw Edit (IQ8R) | [`rkcth/Krea-2-Raw-Radiance-Edit-IQ8R`](https://huggingface.co/rkcth/Krea-2-Raw-Radiance-Edit-IQ8R) |
 | **Image Generation** | Qwen-Image 2.1 Uncensored (IQ8R) | [`rkcth/Radiance-IQ8R-from-Qwen-Image-2.1-Uncensored`](https://huggingface.co/rkcth/Radiance-IQ8R-from-Qwen-Image-2.1-Uncensored) |
 
-Full architecture support details (Qwen3.5/3.6/3.8, Gemma 3 & 4, Ricursive Ripple-65B, GLM-5.3, DeepSeek-V4.1, ERNIE-5.5, Nemotron, Inkling 2, Muse Glimmer, MiniCPM5, Spark X2.6, LFM2/3, embeddings, rerankers, ASR, TTS, image, video, and 3D) live in [`docs/ARCHITECTURES.md`](docs/ARCHITECTURES.md).
+Full architecture support details (Qwen4-35B-A3B, Qwen3.5/3.6/3.8, Gemma 3 & 4, Ricursive Ripple-65B, GLM-5.3, DeepSeek-V4.1, ERNIE-5.5, Nemotron, Inkling 2, Muse Glimmer, MiniCPM5, Spark X2.6, LFM2/3, embeddings, rerankers, ASR, TTS, image, video, and 3D) live in [`docs/ARCHITECTURES.md`](docs/ARCHITECTURES.md).
 
 ---
 
@@ -67,6 +68,7 @@ Every tier below leaves explicit headroom for KV cache, scratch arenas, and mult
 
 | Model / Quant | Recipe / Package | Est. Weights | All Valid `(VRAM + System RAM)` Configurations |
 |---|---|---:|---|
+| **Qwen4-35B-A3B** (`IQ8R` / `IQ4R-v4` / `IQ3R-v4`) | [`qwen4-35b-a3b-i8.recipe`](data/recipes/qwen4-35b-a3b-i8.recipe) · [`iq4r-v4`](data/recipes/qwen4-35b-a3b-iq4r-v4.recipe) · [`iq3r-v4`](data/recipes/qwen4-35b-a3b-iq3r-v4.recipe) | ~17.5–37 GiB (+19.1 GiB PLE) | • **24–32 GB VRAM + 48 GB System RAM** (`IQ3R-v4` / `IQ4R-v4`, TP=1, host-RAM PLE)<br>• **2× 32 GB VRAM (64 GB) + 48 GB System RAM** (`IQ8R`, TP=2 — verified `232.7 tok/s` prose / `306.9 tok/s` JSON / `781.6 tok/s` c=8 on `2× R9700`)<br>• **96 GB VRAM (RTX PRO 6000) + 48 GB System RAM** (full VRAM, TP=1)<br>• **64 GB+ Unified Memory** (Strix Halo) |
 | **Qwen3.8-27B** (`IQ3R-S-V4`) | [`q38-27b-iq3r-s-v4.recipe`](data/recipes/q38-27b-iq3r-s-v4.recipe) | ~11.5 GiB | • **16 GB VRAM + 24 GB System RAM** (full VRAM, TP=1 — RTX 5070 Ti / RX 9070 XT)<br>• **24 GB+ Unified Memory** |
 | **Qwen3.8-27B** (`IQ4R-V4`) | [`q38-27b-iq4r-v4.recipe`](data/recipes/q38-27b-iq4r-v4.recipe) | ~14.5 GiB | • **24 GB VRAM + 32 GB System RAM** (full VRAM, TP=1)<br>• **32 GB VRAM + 32 GB System RAM** (full VRAM, extended KV)<br>• **32 GB+ Unified Memory** |
 | **Qwen3.8-27B** (`IQ6R-V4`) | [`q38-27b-iq6r-v4.recipe`](data/recipes/q38-27b-iq6r-v4.recipe) | ~21.0 GiB | • **32 GB VRAM + 32 GB System RAM** (full VRAM, TP=1 — R9700 / RTX 5090)<br>• **32 GB+ Unified Memory** |
