@@ -692,11 +692,14 @@ endif()
 # arch_test and nemotronh_test read libref's vocabulary from $RADIANCE_HOME/kernels to check that
 # each architecture declares on it, and glm5next_test the loaded libraries' op schemas, so libref is
 # built before them.
-foreach(t arch_test breeze_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test)
+foreach(t arch_test breeze_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test bw_attn_tc_test bw_lora_test)
   if(TARGET libref AND TARGET ${t})
     add_dependencies(${t} libref)
   endif()
 endforeach()
+if(TARGET bw_lora_test)
+  target_compile_options(bw_lora_test PRIVATE -ffp-contract=off)
+endif()
 # glm5next_test also loads plugin/glm's glm.so when it is configured, for its schemas and its
 # machine check.
 if(TARGET glm AND TARGET glm5next_test)

@@ -66,12 +66,15 @@ int bw_rad_cast           (const RadArgs*, RadStream);
 int bw_rad_fill           (const RadArgs*, RadStream);
 
 /* RoPE & KV store (bw_rope_kv.cu) */
-int bw_rad_rope                   (const RadArgs*, RadStream);
-int bw_rad_ds41_rope_rows         (const RadArgs*, RadStream);
-int bw_rad_rope_table             (const RadArgs*, RadStream);
-int bw_rad_qk_norm_rope           (const RadArgs*, RadStream);
-int bw_rad_kv_store               (const RadArgs*, RadStream);
-int bw_rad_qkv_norm_rope_kv_store (const RadArgs*, RadStream);
+int bw_rad_rope                       (const RadArgs*, RadStream);
+int bw_rad_ds41_rope_rows             (const RadArgs*, RadStream);
+int bw_rad_rope_table                 (const RadArgs*, RadStream);
+int bw_rad_qk_norm_rope               (const RadArgs*, RadStream);
+int bw_rad_kv_store                   (const RadArgs*, RadStream);
+int bw_rad_qkv_norm_rope              (const RadArgs*, RadStream);
+int bw_rad_qkv_norm_rope_kv_store     (const RadArgs*, RadStream);
+int bw_rad_qk_norm_rope_gate          (const RadArgs*, RadStream);
+int bw_rad_qk_norm_rope_gate_kv_store (const RadArgs*, RadStream);
 
 /* Paged attention (bw_attn.cu) */
 int bw_rad_attn_paged (const RadArgs*, RadStream);
@@ -274,6 +277,11 @@ int     bw_rad_ar_rmsnorm                 (const RadArgs*, RadStream);
 int64_t bw_rad_mla_attn_scratch           (const RadArgs*);
 int64_t bw_rad_mla_attn_sparse_scratch    (const RadArgs*);
 
+/* Multi-LoRA (bw_lora.cu) */
+int     bw_rad_lora_shrink                (const RadArgs*, RadStream);
+int     bw_rad_lora_expand                (const RadArgs*, RadStream);
+int     bw_rad_lora_expand_mm             (const RadArgs*, RadStream);
+
 /* ================================================================== operand shape hooks */
 int bw_shape_rmsnorm               (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_rmsnorm_add           (const RadParam*, int, int, RadOpdDesc*);
@@ -293,8 +301,11 @@ int bw_shape_cast                  (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_fill                  (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_rope                   (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_ds41_rope_rows         (const RadParam*, int, int, RadOpdDesc*);
-int bw_shape_kv_store               (const RadParam*, int, int, RadOpdDesc*);
-int bw_shape_qkv_norm_rope_kv_store (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_kv_store                   (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_qkv_norm_rope              (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_qkv_norm_rope_kv_store     (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_qk_norm_rope_gate          (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_qk_norm_rope_gate_kv_store (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_attn_paged            (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_gemm_nt               (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_logits_gemm           (const RadParam*, int, int, RadOpdDesc*);
@@ -406,6 +417,9 @@ int bw_shape_index_candidates      (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_index_topk            (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_entry_store           (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_token_map             (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_lora_shrink           (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_lora_expand           (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_lora_expand_mm        (const RadParam*, int, int, RadOpdDesc*);
 
 /* Collective shape & fusion hooks */
 int bw_shape_all_reduce            (const RadParam*, int, int, RadOpdDesc*);
