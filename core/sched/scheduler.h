@@ -896,6 +896,10 @@ private:
     bool media_ready(SchedReq& s, int64_t n_computed = 0);
     /* True when any unencoded item of `s` is already sitting in the encoder queue. */
     bool media_waiting_queued(const SchedReq& s) const;
+    /* Side-effect-free readiness check for cache-aware admission: true when every item of `r` is
+     * either already encoded, covered by `hit` (after bidirectional media rewind), or resident in
+     * `enc_cache_`. Never mutates items, cache LRU, or stats. */
+    bool media_ready_for_hit(const Request& r, int32_t hit) const;
     /* True when `r.media` carries at least one unencoded item whose laid-out span can be covered
      * by a prefix hit (ends before the prompt's final logit token). */
     static bool media_has_skippable_span(const Request& r);
@@ -1138,6 +1142,7 @@ private:
         uint32_t orig_idx = 0;
     };
     std::vector<CacheWindowEntry> cache_win_;
+    std::vector<size_t>           cache_win_pos_;
     std::vector<int64_t>          cache_live_used_;
     std::vector<int32_t>          admitted_slots_;
     /* A step's prefill entries while step() moves its decode entries first; reserved at init,

@@ -13180,3 +13180,148 @@ TEST(reset_prefix_cache_clears_bound_encoder_cache) {
     CHECK_EQ(cache.stats().entries, (int64_t)0);
     CHECK_EQ(cache.stats().used_bytes, (size_t)0);
 }
+
+/* ================================================================== cross-branch integration */
+TEST(overdue_preempted_restoring_does_not_preempt_decoders_or_block_peers) {
+    /* Small pool: 20 blocks (320 tokens) so a 160-token overdue preempted request A (earlier
+     * arrival -> ahead_of(A, V)) and a 160-token decoder V cannot both fit at once without
+     * A's prefix hit. While A is parked on an async host-tier restore (s.restoring == true), V
+     * must admit without head-of-line blocking and keep decoding with zero forced preemptions. */
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+            /*windowed=*/false, /*linear=*/false);
+    f.cfg.preempt_wait_ms = 0;   /* overdue immediately once preempted */
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(160, 8);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.preempt_until([] { return false; }), 1);
+    REQUIRE_EQ((int)f.sch.find(a)->state, (int)ReqState::Preempted);
+
+    /* Step once so overdue preempted A starts an async host-tier restore and parks (restoring=1). */
+    f.pc.pending_restore_ids.insert(a);
+    CHECK(f.sch.step() == nullptr);
+    REQUIRE_EQ(f.sch.metrics().restoring, 1);
+
+    /* Submit younger 160-token decoder V behind overdue restoring A: A must NOT head-of-line
+     * block V, and V must admit immediately. */
+    const uint64_t v = f.submit(160, 16);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(v)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Preempted);
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    f.commit_plain();
+
+    /* Step again while V is actively decoding and overdue A (ahead_of(A, V)) is still restoring
+     * with no lookup credit yet: zero forced preemptions, V keeps decoding! */
+    const RadBatch* s2 = f.sch.step();
+    REQUIRE(s2 != nullptr);
+    CHECK_EQ((int)f.sch.find(v)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.metrics().preempt_forced, (int64_t)0);
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    f.commit_plain();
+
+    /* Completing A's async restore clears restoring metric immediately on the next step. */
+    f.pc.complete_async_restore(a);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.metrics().restoring, 0);
+    f.commit_plain();
+}
+
+TEST(cache_aware_window_promotes_prefix_skippable_vlm_and_skips_parked_middle_waiter) {
+    /* Part A: Warm multi-turn VLM request with unencoded image covered by prefix cache is
+     * promoted ahead of a cold text request above threshold, and skips encoding the image. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/24, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 3;
+        f.cfg.prefix_cache = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        f.cfg.cache_aware_max_skips = 3;
+        f.prog.encoder.modalities = RAD_MM_IMAGE;
+        f.prog.encoder.n_embd = 4;
+        f.prog.encoder.patch_dim = 4;
+        f.prog.encoder.merge = 1;
+        f.prog.encoder.max_patches = 1024;
+        CHECK_OK(f.start());
+
+        /* Occupy 18/24 blocks = 75% KV util (>= 70% threshold): 6 cached + 12 live holder. */
+        f.pc.seed(96);
+        const uint64_t holder = f.submit(192, 16);
+        f.pc.attn = 0;
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        CHECK_OK(f.sch.set_max_in_flight(2));
+
+        const uint64_t t0_cold = f.submit(80, 4);
+        auto img = make_unencoded_image(32, 4, 0xA001);
+        auto v1_req = f.request(112, 4);
+        v1_req->media = std::make_shared<mm::PromptMedia>();
+        attach_image_run(*v1_req->media, img, 8, 32); /* [8, 40), fully covered by 96-tok hit */
+        const uint64_t v1_warm = v1_req->id;
+        CHECK_OK(f.sch.add(std::move(v1_req)));
+
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == v1_warm ? 96 : 0; };
+        f.pc.attn = 96;
+        f.pc.lin  = 96;
+        f.pc.src  = 1;
+
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(v1_warm)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(t0_cold)->state, (int)ReqState::Waiting);
+        CHECK(!f.sch.encodes_pending());
+        CHECK_EQ(f.sch.metrics().encode_prefix_skipped, 1);
+        CHECK_EQ(f.sch.metrics().cache_aware_reorders, 1);
+        f.commit_plain(7);
+        (void)holder;
+    }
+
+    /* Part B: Unready cold VLM waiter in the middle of [T0_cold, V1_cold_unencoded, T2_warm]
+     * does NOT truncate the cache-aware window: T2_warm is still promoted ahead of T0_cold. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/24, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 3;
+        f.cfg.prefix_cache = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        f.cfg.cache_aware_max_skips = 3;
+        f.prog.encoder.modalities = RAD_MM_IMAGE;
+        f.prog.encoder.n_embd = 4;
+        f.prog.encoder.patch_dim = 4;
+        f.prog.encoder.merge = 1;
+        f.prog.encoder.max_patches = 1024;
+        CHECK_OK(f.start());
+
+        f.pc.seed(96);
+        const uint64_t holder = f.submit(192, 16);
+        f.pc.attn = 0;
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        CHECK_OK(f.sch.set_max_in_flight(2));
+
+        const uint64_t t0_cold = f.submit(80, 4);
+        auto img_cold = make_unencoded_image(32, 4, 0xB002);
+        auto v1_req = f.request(112, 4);
+        v1_req->media = std::make_shared<mm::PromptMedia>();
+        attach_image_run(*v1_req->media, img_cold, 8, 32);
+        const uint64_t v1_cold = v1_req->id;
+        CHECK_OK(f.sch.add(std::move(v1_req)));
+        const uint64_t t2_warm = f.submit(112, 4);
+
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == t2_warm ? 96 : 0; };
+        f.pc.attn = 96;
+        f.pc.lin  = 96;
+        f.pc.src  = 1;
+
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(t2_warm)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(t0_cold)->state, (int)ReqState::Waiting);
+        CHECK_EQ((int)f.sch.find(v1_cold)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.sch.metrics().cache_aware_reorders, 1);
+        f.commit_plain(7);
+        (void)holder;
+    }
+}

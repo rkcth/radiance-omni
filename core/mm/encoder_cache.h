@@ -101,6 +101,10 @@ public:
     /* Drop all cached entries without resetting cumulative hit/miss/eviction counters. */
     void clear();
 
+    /* Side-effect-free existence check: returns true iff `key` has a valid cached payload without
+     * mutating LRU order or hit/miss statistics. */
+    bool contains(const EncoderCacheKey& key) const;
+
     /* Look up `key`. On hit, populates `dst->embd` and `dst->aux_embd` with exact copies of the
      * cached bf16 buffers, promotes the entry to MRU, and returns true. Does not mutate
      * `dst->encoded` or `dst->pixels`; callers decide when to mark the item encoded. When

@@ -514,6 +514,7 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
     xflex_restore_.clear();
     (void)xflex_settle();
     if (cfg_.prefix_cache) (void)sched_.reset_prefix_cache();
+    else enc_cache_.clear();
     const auto t2 = clk::now();
     const int rc = page_out();
     got->quiet_s = secs(t0, t1);
@@ -2455,24 +2456,33 @@ void Engine::issue_cast_route_readback() {
         const RadStream cst = ranks_[0]->ctx.stream();
         const int64_t rbytes = kCastMaxSeqSlots * (int64_t)sizeof(int32_t);
         const int64_t obytes = kCastMaxSeqSlots * (int64_t)sizeof(float);
+        /* When d2h_stream_ borrows mover.transfer_stream() and TierExec has a host-tier restore
+         * or copy-out in flight on that same stream, issue the tiny (~1 KiB) CAST route D2H
+         * asynchronously on the compute stream instead so CAST readback never queues behind a
+         * multi-GB host-tier transfer and stalls active decode steps. */
+        const bool transfer_busy = !d2h_stream_owned_ && ranks_[0]->tierx.enabled() && pump_ &&
+            (!pump_->copy.empty() || pump_->restore_active.load(std::memory_order_acquire));
+        const RadStream copy_stream = transfer_busy ? cst : d2h_stream_;
         bool d2h_queued = false;
-        bool ok = (rad_event_record(cast_d2h_ready_, cst) >= 0 &&
-                   rad_event_wait(d2h_stream_, cast_d2h_ready_) >= 0);
+        bool ok = transfer_busy
+            ? true
+            : (rad_event_record(cast_d2h_ready_, cst) >= 0 &&
+               rad_event_wait(d2h_stream_, cast_d2h_ready_) >= 0);
         if (ok) {
             d2h_queued = true;
-            ok = (rad_memcpy_async(cast_routes_h_, cast_devs_[0].seq_route, rbytes, d2h_stream_) >= 0 &&
+            ok = (rad_memcpy_async(cast_routes_h_, cast_devs_[0].seq_route, rbytes, copy_stream) >= 0 &&
                   (!has_ood ||
-                   rad_memcpy_async(cast_ood_h_, cast_devs_[0].ood_dist, obytes, d2h_stream_) >= 0) &&
-                  rad_event_record(cast_d2h_done_, d2h_stream_) >= 0);
+                   rad_memcpy_async(cast_ood_h_, cast_devs_[0].ood_dist, obytes, copy_stream) >= 0) &&
+                  rad_event_record(cast_d2h_done_, copy_stream) >= 0);
         }
         if (ok) {
             cast_route_pending_ = std::move(route_events);
             cast_route_has_ood_ = has_ood;
-            cast_route_on_d2h_  = true;
+            cast_route_on_d2h_  = !transfer_busy;
             return;
         }
-        /* Partial async enqueue failed: drain d2h_stream_ so no untracked DMA remains in flight. */
-        if (d2h_queued) (void)rad_stream_sync(d2h_stream_);
+        /* Partial async enqueue failed: drain copy_stream so no untracked DMA remains in flight. */
+        if (d2h_queued) (void)rad_stream_sync(copy_stream);
     }
 
     /* Fallback when dedicated d2h_stream_ is unavailable: synchronous readback on compute stream. */
@@ -2495,9 +2505,8 @@ void Engine::finish_cast_route_readback() {
     cast_route_pending_.clear();
     const bool has_ood = cast_route_has_ood_;
     cast_route_has_ood_ = false;
-    const bool on_d2h = cast_route_on_d2h_;
     cast_route_on_d2h_ = false;
-    if (!on_d2h || !cast_d2h_done_ || !cast_routes_h_) return;
+    if (!cast_d2h_done_ || !cast_routes_h_) return;
     if (ranks_.empty() || !ranks_[0] || rad_dev_set(ranks_[0]->device) < 0) return;
     const int ev_st = rad_event_sync(cast_d2h_done_);
     if (ev_st < 0) {
@@ -3727,7 +3736,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
          * every rank's DMA completion event signals. */
         b->restore_fn = [this, b](const Request& req, bool whole_only) -> RestoreResult {
             if (!pump_) return RestoreResult::Whole;
-            const uint64_t salt = cvec_salt_for(req.sp.use_control_vector);
+            const uint64_t salt = (req.sp.use_control_vector || req.use_cast)
+                                      ? (req.cvec_salt ? req.cvec_salt : b->salt_id)
+                                      : 0;
             TierPump& P = *pump_;
             auto done_it = P.restore_done.find(req.id);
             if (done_it != P.restore_done.end()) {

@@ -199,6 +199,17 @@ void EncoderCache::clear() {
     used_bytes_ = 0;
 }
 
+bool EncoderCache::contains(const EncoderCacheKey& key) const {
+    if (!key.valid_key()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (max_bytes_ == 0) return false;
+    auto it = map_.find(key);
+    if (it == map_.end()) return false;
+    const std::shared_ptr<const Payload>& p = it->second->payload;
+    return p && (int64_t)p->embd.size() == key.expected_embd_elems &&
+           (int32_t)p->aux_embd.size() == key.n_aux;
+}
+
 bool EncoderCache::lookup(const EncoderCacheKey& key, Item* dst, bool count_miss) {
     if (!dst || !key.valid_key()) return false;
     std::shared_ptr<const Payload> hit;
