@@ -1121,6 +1121,68 @@ void test_attn_paged(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream
             report("attn_paged(i8,rank4,noncausal)", "attn_paged", ok && ratio <= 1.0, ratio, 1.0);
         }
     }
+
+    /* Case 4: QSA 4-token page (block_size=4, head_dim=256, gqa=8, bf16 KV) -- Qwen4-35B-A3B. */
+    {
+        const int64_t n_seq = 2, q_len = 4, kv_heads = 2, gqa = 8, q_heads = kv_heads * gqa;
+        const int64_t hd = 256, bs = 4, ctx = 13, n_blk_seq = (ctx + bs - 1) / bs, n_blocks = n_seq * n_blk_seq;
+        std::vector<uint16_t> hk(n_seq * ctx * kv_heads * hd), hv(hk.size());
+        for (auto& v : hk) v = rad_f32_to_bf16(rand_f32(1.5f));
+        for (auto& v : hv) v = rad_f32_to_bf16(rand_f32(1.5f));
+        std::vector<int32_t> hslots(n_seq * ctx);
+        for (int s0 = 0; s0 < n_seq; ++s0)
+            for (int t = 0; t < ctx; ++t) hslots[s0 * ctx + t] = s0 * n_blk_seq * bs + t;
+        std::vector<uint16_t> hkv_ref(n_blocks * kv_heads * bs * 2 * hd, 0);
+        RadParam pkv[] = { P_I("M", n_seq * ctx), P_I("head_dim", hd), P_I("n_head_kv", kv_heads),
+                           P_I("block_size", bs), P_S("kv_dtype", "bf16") };
+        RadTensor rtkv[] = { make_3d(hk.data(), RAD_BF16, n_seq * ctx, kv_heads, hd),
+                             make_3d(hv.data(), RAD_BF16, n_seq * ctx, kv_heads, hd),
+                             make_1d(hslots.data(), RAD_I32, n_seq * ctx),
+                             make_4d(hkv_ref.data(), RAD_BF16, n_blocks, kv_heads, bs, 2 * hd) };
+        RadArgs rakv { rtkv, 4, pkv, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "kv_store", rakv);
+
+        std::vector<uint16_t> hq(n_seq * q_len * q_heads * hd), ho_ref(hq.size()), ho_bw(hq.size());
+        for (auto& v : hq) v = rad_f32_to_bf16(rand_f32(1.5f));
+        std::vector<int32_t> hbt(n_seq * n_blk_seq);
+        for (int i = 0; i < (int)hbt.size(); ++i) hbt[i] = i;
+        std::vector<int32_t> hsu = { (int32_t)ctx, (int32_t)ctx };
+        RadParam pa[] = { P_I("q_len", q_len), P_I("head_dim", hd), P_I("gqa", gqa), P_I("block_size", bs),
+                          P_I("causal", 1), P_I("window", 0), P_S("q_dtype", "bf16"), P_S("kv_dtype", "bf16") };
+        RadTensor rt[] = { make_4d(hq.data(), RAD_BF16, n_seq, q_len, q_heads, hd),
+                           make_4d(hkv_ref.data(), RAD_BF16, n_blocks, kv_heads, bs, 2 * hd),
+                           make_2d(hbt.data(), RAD_I32, n_seq, n_blk_seq),
+                           make_1d(hsu.data(), RAD_I32, n_seq),
+                           empty, empty, empty,
+                           make_4d(ho_ref.data(), RAD_BF16, n_seq, q_len, q_heads, hd) };
+        RadArgs ra { rt, 8, pa, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        ok = ok && launch_ref_ok(ref, "attn_paged", ra);
+        if (g_dry_run) {
+            report("attn_paged(qsa,h256,gqa8,bs4,bf16)[dry]", "attn_paged", ok, 0.0, 1.0);
+        } else {
+            std::vector<uint16_t> hkv_zero(hkv_ref.size(), 0);
+            DevBuf dk(hk.size() * 2), dv(hv.size() * 2), dslots(hslots.size() * 4), dkv(hkv_ref.size() * 2);
+            DevBuf dq(hq.size() * 2), dbt(hbt.size() * 4), dsu(hsu.size() * 4), dout(ho_bw.size() * 2);
+            ok = ok && dk.upload(hk.data()) && dv.upload(hv.data()) && dslots.upload(hslots.data()) &&
+                 dkv.upload(hkv_zero.data()) && dq.upload(hq.data()) && dbt.upload(hbt.data()) && dsu.upload(hsu.data());
+            RadTensor btkv[] = { make_3d(dk.ptr, RAD_BF16, n_seq * ctx, kv_heads, hd),
+                                 make_3d(dv.ptr, RAD_BF16, n_seq * ctx, kv_heads, hd),
+                                 make_1d(dslots.ptr, RAD_I32, n_seq * ctx),
+                                 make_4d(dkv.ptr, RAD_BF16, n_blocks, kv_heads, bs, 2 * hd) };
+            RadArgs bakv { btkv, 4, pkv, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_kv_store", bakv, s);
+            RadTensor bt[] = { make_4d(dq.ptr, RAD_BF16, n_seq, q_len, q_heads, hd),
+                               make_4d(dkv.ptr, RAD_BF16, n_blocks, kv_heads, bs, 2 * hd),
+                               make_2d(dbt.ptr, RAD_I32, n_seq, n_blk_seq),
+                               make_1d(dsu.ptr, RAD_I32, n_seq),
+                               empty, empty, empty,
+                               make_4d(dout.ptr, RAD_BF16, n_seq, q_len, q_heads, hd) };
+            RadArgs ba { bt, 8, pa, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_attn_paged", ba, s) && dout.download(ho_bw.data());
+            const double ratio = bf16_ulp_check(ho_ref, ho_bw, 2.0, 2e-3);
+            report("attn_paged(qsa,h256,gqa8,bs4,bf16)", "attn_paged", ok && ratio <= 1.0, ratio, 1.0);
+        }
+    }
 }
 
 /* ================================================================== 5. GEMM & Logits (cuBLASLt verified!) */
