@@ -1479,7 +1479,7 @@ int bw_shape_gate_quant_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc*
     o.t(D, { M, n });
     o.t(RAD_F8E4M3, { M, n });
     o.t(RAD_F32, { M, (n + g - 1) / g });
-    o.skip();
+    o.t(D, { M, n });
     return o.finish(operand, out);
 }
 
@@ -1545,7 +1545,7 @@ int bw_shape_gemm_nt_q_gated(const RadParam* p, int n_p, int operand, RadOpdDesc
     const char* q = gs(p, n_p, "dtype");
     const bool a8 = q && std::strcmp(q, "fp8a8") == 0;
     const bool mx = q && std::strcmp(q, "mxfp4a8") == 0;
-    if ((!a8 && !mx) || M <= 0 || N <= 0 || K <= 0 || group <= 0 || (N & 1))
+    if ((!a8 && !mx) || M <= 0 || N <= 0 || K <= 0 || group <= 0 || (N & 1) || (mx && (K % 32) != 0))
         return RAD_E_UNSUPPORTED;
     const int64_t n  = N / 2;
     const int64_t kb = (K + group - 1) / group;
@@ -1563,7 +1563,7 @@ int bw_shape_gemm_nt_q_gated(const RadParam* p, int n_p, int operand, RadOpdDesc
     }
     o.t(RAD_F8E4M3, { M, n });
     o.t(RAD_F32, { M, ng });
-    o.skip();
+    o.t(RAD_BF16, { M, n });
     return o.finish(operand, out);
 }
 

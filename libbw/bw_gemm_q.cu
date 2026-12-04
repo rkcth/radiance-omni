@@ -662,8 +662,10 @@ extern "C" int bw_rad_gemm_fp8a8(const RadArgs* a, RadStream s) {
         return RAD_E_UNSUPPORTED;
     if (A->dtype != RAD_F8E4M3 || B->dtype != RAD_F8E4M3 || !bw::is_float_dt(Y->dtype))
         return RAD_E_DTYPE;
-    if (as_ && !bw::is_float_dt(as_->dtype) && as_->dtype != RAD_E8M0) return RAD_E_DTYPE;
-    if (bs_ && !bw::is_float_dt(bs_->dtype) && bs_->dtype != RAD_E8M0) return RAD_E_DTYPE;
+    if (as_ && !bw::is_float_dt(as_->dtype) && as_->dtype != RAD_E8M0 && as_->dtype != RAD_F8E4M3)
+        return RAD_E_DTYPE;
+    if (bs_ && !bw::is_float_dt(bs_->dtype) && bs_->dtype != RAD_E8M0 && bs_->dtype != RAD_F8E4M3)
+        return RAD_E_DTYPE;
 
     const int64_t K = rad_args_geti_or(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
     const int64_t N = rad_args_geti_or(a, "N", B->rank >= 2 ? B->shape[B->rank - 2] : 0);
@@ -691,7 +693,7 @@ extern "C" int bw_rad_gemm_fp8a8(const RadArgs* a, RadStream s) {
     if (M >= 8 && acs == 1 && bcs == 1 && g_step >= 16 && (g_step % 16) == 0) {
         const int64_t ntm = (M + 31) / 32;
         const int64_t ntn = (N + 31) / 32;
-        if (ntm * ntn <= 0 || ntm * ntn > 0x7FFFFFFFLL) return RAD_E_SHAPE;
+        if (!bw::grid_fits_1d(ntm * ntn)) return RAD_E_SHAPE;
         bw_gemm_fp8a8_mma_kernel<<<static_cast<unsigned>(ntm * ntn), 128, 0, cs>>>(
             static_cast<const uint8_t*>(A->data), ars,
             static_cast<const uint8_t*>(B->data), brs,
@@ -699,6 +701,7 @@ extern "C" int bw_rad_gemm_fp8a8(const RadArgs* a, RadStream s) {
     } else if (M > 4 && acs == 1 && bcs == 1 && coarse_a) {
         const int64_t ntm = (M + 15) / 16;
         const int64_t ntn = (N + 15) / 16;
+        if (!bw::grid_fits_1d(ntm * ntn)) return RAD_E_SHAPE;
         dim3 block(16, 16);
         bw_gemm_fp8a8_tiled_kernel<<<static_cast<unsigned>(ntm * ntn), block, 0, cs>>>(
             static_cast<const uint8_t*>(A->data), ars,
@@ -707,8 +710,9 @@ extern "C" int bw_rad_gemm_fp8a8(const RadArgs* a, RadStream s) {
     } else {
         constexpr int kThreads = 256;
         const int64_t warps = M * N;
-        const unsigned grid = static_cast<unsigned>((warps * 32 + kThreads - 1) / kThreads);
-        bw_gemm_fp8a8_warp_kernel<<<grid, kThreads, 0, cs>>>(
+        const int64_t g1d = (warps * 32 + kThreads - 1) / kThreads;
+        if (!bw::grid_fits_1d(g1d)) return RAD_E_SHAPE;
+        bw_gemm_fp8a8_warp_kernel<<<static_cast<unsigned>(g1d), kThreads, 0, cs>>>(
             static_cast<const uint8_t*>(A->data), ars, acs,
             static_cast<const uint8_t*>(B->data), brs, bcs,
             SA, SB, Y->data, bw::make_view(Y), M, N, K);
@@ -729,8 +733,10 @@ extern "C" int bw_rad_gemm_w4a8(const RadArgs* a, RadStream s) {
         return RAD_E_UNSUPPORTED;
     if (B->dtype != RAD_I4 || !bw::is_float_dt(Y->dtype)) return RAD_E_DTYPE;
     if (A->dtype != RAD_I8 && A->dtype != RAD_F8E4M3) return RAD_E_DTYPE;
-    if (as_ && !bw::is_float_dt(as_->dtype) && as_->dtype != RAD_E8M0) return RAD_E_DTYPE;
-    if (bs_ && !bw::is_float_dt(bs_->dtype) && bs_->dtype != RAD_E8M0) return RAD_E_DTYPE;
+    if (as_ && !bw::is_float_dt(as_->dtype) && as_->dtype != RAD_E8M0 && as_->dtype != RAD_F8E4M3)
+        return RAD_E_DTYPE;
+    if (bs_ && !bw::is_float_dt(bs_->dtype) && bs_->dtype != RAD_E8M0 && bs_->dtype != RAD_F8E4M3)
+        return RAD_E_DTYPE;
 
     const int64_t K = rad_args_geti_or(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
     const int64_t N = rad_args_geti_or(a, "N", B->rank >= 2 ? B->shape[B->rank - 2] : 0);
@@ -758,6 +764,7 @@ extern "C" int bw_rad_gemm_w4a8(const RadArgs* a, RadStream s) {
     if (A->dtype == RAD_I8 && M >= 8 && coarse_a && (sg % 32) == 0 && (K % 32) == 0) {
         const int64_t ntm = (M + 31) / 32;
         const int64_t ntn = (N + 31) / 32;
+        if (!bw::grid_fits_1d(ntm * ntn)) return RAD_E_SHAPE;
         bw_gemm_w4a8_i8_mma_kernel<<<static_cast<unsigned>(ntm * ntn), 128, 0, cs>>>(
             static_cast<const int8_t*>(A->data), ars,
             static_cast<const uint8_t*>(B->data), b_row_bytes,
@@ -765,16 +772,18 @@ extern "C" int bw_rad_gemm_w4a8(const RadArgs* a, RadStream s) {
     } else if (A->dtype == RAD_I8) {
         constexpr int kThreads = 256;
         const int64_t warps = M * N;
-        const unsigned grid = static_cast<unsigned>((warps * 32 + kThreads - 1) / kThreads);
-        bw_gemm_w4a8_i8_dp4a_kernel<<<grid, kThreads, 0, cs>>>(
+        const int64_t g1d = (warps * 32 + kThreads - 1) / kThreads;
+        if (!bw::grid_fits_1d(g1d)) return RAD_E_SHAPE;
+        bw_gemm_w4a8_i8_dp4a_kernel<<<static_cast<unsigned>(g1d), kThreads, 0, cs>>>(
             static_cast<const int8_t*>(A->data), ars,
             static_cast<const uint8_t*>(B->data), b_row_bytes,
             SA, SB, Y->data, bw::make_view(Y), M, N, K);
     } else {
         constexpr int kThreads = 256;
         const int64_t warps = M * N;
-        const unsigned grid = static_cast<unsigned>((warps * 32 + kThreads - 1) / kThreads);
-        bw_gemm_w4a8_generic_kernel<<<grid, kThreads, 0, cs>>>(
+        const int64_t g1d = (warps * 32 + kThreads - 1) / kThreads;
+        if (!bw::grid_fits_1d(g1d)) return RAD_E_SHAPE;
+        bw_gemm_w4a8_generic_kernel<<<static_cast<unsigned>(g1d), kThreads, 0, cs>>>(
             A->data, A->dtype, ars, acs,
             static_cast<const uint8_t*>(B->data), b_row_bytes,
             SA, SB, Y->data, bw::make_view(Y), M, N, K);

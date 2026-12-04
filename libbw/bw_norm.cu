@@ -582,6 +582,7 @@ static int bw_launch_rmsnorm_quant_i8(const RadArgs* a, RadStream s, bool groupe
     cfg.has_ob     = ob  ? 1u : 0u;
 
     bw::drain_stale_error(grouped ? "bw_rmsnorm_quant_i8g" : "bw_rmsnorm_quant_i8");
+    if (!bw::grid_fits_1d(rows)) return RAD_E_SHAPE;
     constexpr int kT = 256;
     cudaStream_t cs = bw::to_cuda_stream(s);
     if (grouped) {
@@ -596,7 +597,8 @@ static int bw_launch_rmsnorm_quant_i8(const RadArgs* a, RadStream s, bool groupe
             ob ? ob->data : nullptr, bw::make_view(ob),
             cfg);
     } else {
-        const uint32_t use_smem = (n <= 24576) ? 1u : 0u;
+        /* Cap dynamic SMEM at 48,128 B (n <= 24064) so dynamic + 64 B static stays < 48 KiB default. */
+        const uint32_t use_smem = (n <= 24064) ? 1u : 0u;
         const size_t smem = use_smem ? static_cast<size_t>(n) * sizeof(uint16_t) : 0u;
         bw_rmsnorm_quant_i8_kernel<kT><<<static_cast<unsigned>(rows), kT, smem, cs>>>(
             x->data, bw::make_view(x),

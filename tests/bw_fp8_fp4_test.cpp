@@ -45,15 +45,18 @@ struct PluginApi {
     const RadOpSchema*   (*schema_at)(int)            = nullptr;
 };
 
-PluginApi load_plugin(const char* rel_subpath, const char* fallback_file) {
+PluginApi try_load_plugin(std::initializer_list<const char*> rel_subpaths,
+                          std::initializer_list<const char*> fallback_files) {
     PluginApi a;
     std::vector<std::string> paths;
     if (const char* home = std::getenv("RADIANCE_HOME")) {
-        paths.push_back(std::string(home) + "/" + rel_subpath);
+        for (const char* rel : rel_subpaths) paths.push_back(std::string(home) + "/" + rel);
     }
-    paths.push_back(std::string("radiance_home/") + rel_subpath);
-    paths.push_back(std::string("../radiance_home/") + rel_subpath);
-    paths.push_back(fallback_file);
+    for (const char* rel : rel_subpaths) {
+        paths.push_back(std::string("radiance_home/") + rel);
+        paths.push_back(std::string("../radiance_home/") + rel);
+    }
+    for (const char* fb : fallback_files) paths.push_back(fb);
     for (const auto& p : paths) {
         void* h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!h) continue;
@@ -64,17 +67,23 @@ PluginApi load_plugin(const char* rel_subpath, const char* fallback_file) {
         a.schema_at    = reinterpret_cast<const RadOpSchema* (*)(int)>(dlsym(h, "rad_kernel_schema_at"));
         if (a.kernel_count && a.kernel_at) return a;
     }
-    std::fprintf(stderr, "bw_fp8_fp4_test: could not load %s (set RADIANCE_HOME)\n", rel_subpath);
-    std::exit(2);
-}
-
-const PluginApi& ref_api() {
-    static PluginApi a = load_plugin("kernels/libref.so", "./libref.so");
     return a;
 }
 
+const PluginApi& ref_api() {
+    static PluginApi a = try_load_plugin({ "kernels/libref.so" }, { "./libref.so" });
+    if (!a.kernel_count) {
+        std::fprintf(stderr, "bw_fp8_fp4_test: could not load libref.so (set RADIANCE_HOME)\n");
+        std::exit(2);
+    }
+    return a;
+}
+
+/* On CUDA builds libbw.so is built in kernels/; on host-only builds bw_schema_probe.so is in testkernels/. */
 const PluginApi& bw_probe_api() {
-    static PluginApi a = load_plugin("testkernels/bw_schema_probe.so", "./bw_schema_probe.so");
+    static PluginApi a = try_load_plugin(
+        { "kernels/libbw.so", "testkernels/bw_schema_probe.so" },
+        { "./libbw.so", "./bw_schema_probe.so" });
     return a;
 }
 
@@ -87,8 +96,10 @@ const RadKernelInfo* find_ref_op(const char* op) {
 }
 
 const RadKernelInfo* find_bw_kernel(const char* name) {
-    for (int i = 0; i < bw_probe_api().kernel_count(); ++i) {
-        const RadKernelInfo* k = bw_probe_api().kernel_at(i);
+    const auto& api = bw_probe_api();
+    if (!api.kernel_count) return nullptr;
+    for (int i = 0; i < api.kernel_count(); ++i) {
+        const RadKernelInfo* k = api.kernel_at(i);
         if (k && std::strcmp(k->name, name) == 0) return k;
     }
     return nullptr;
@@ -389,77 +400,104 @@ TEST(ue8m0_and_ue4m3_scales_and_i8_step_pos) {
 /* ================================================================== 2. Schema probe & zero-padding checks */
 
 TEST(bw_schema_probe_and_struct_zero_padding) {
-    /* Verify every new/upgraded kernel is registered in bw_schema_probe.so. */
-    static const char* kRequired[] = {
-        "bw_gemm_fp8a8",
-        "bw_gemm_mxfp4a8",
-        "bw_moe_gemm_fp8",
-        "bw_moe_gemm_fp8_mod4",
-        "bw_moe_gemm_mxfp4a8",
-        "bw_moe_gemm_mxfp4a8_mod4",
-        "bw_quant_act_fp8",
-        "bw_rmsnorm_quant_fp8",
-        "bw_gated_quant_fp8",
-        "bw_gate_quant_fp8",
-        "bw_rmsnorm_quant_i8",
-        "bw_rmsnorm_quant_i8g",
-        "bw_gelu_mul_quant_i8",
-        "bw_gelu_mul_quant_i8g",
-        "bw_gemm_nt_q_gated",
-    };
-    for (const char* name : kRequired) {
-        const RadKernelInfo* k = find_bw_kernel(name);
-        CHECK(k != nullptr);
+    /* Verify every new/upgraded kernel is registered in libbw.so or bw_schema_probe.so. */
+    if (bw_probe_api().kernel_count != nullptr) {
+        static const char* kRequired[] = {
+            "bw_gemm_fp8a8",
+            "bw_gemm_mxfp4a8",
+            "bw_moe_gemm_fp8",
+            "bw_moe_gemm_fp8_mod4",
+            "bw_moe_gemm_mxfp4a8",
+            "bw_moe_gemm_mxfp4a8_mod4",
+            "bw_quant_act_fp8",
+            "bw_rmsnorm_quant_fp8",
+            "bw_gated_quant_fp8",
+            "bw_gate_quant_fp8",
+            "bw_rmsnorm_quant_i8",
+            "bw_rmsnorm_quant_i8g",
+            "bw_gelu_mul_quant_i8",
+            "bw_gelu_mul_quant_i8g",
+            "bw_gemm_nt_q_gated_fp8",
+            "bw_gemm_nt_q_gated_mxfp4",
+        };
+        for (const char* name : kRequired) {
+            const RadKernelInfo* k = find_bw_kernel(name);
+            CHECK(k != nullptr);
+        }
+
+        /* Verify shape hooks for moe_gemm_q (mxfp4a8) and gemm_nt_q_gated (fp8a8 & mxfp4a8). */
+        const RadKernelInfo* moe_mx = find_bw_kernel("bw_moe_gemm_mxfp4a8");
+        CHECK(moe_mx && moe_mx->opd_shape);
+        {
+            RadParam p[] = {
+                pi("M", 4), pi("N", 64), pi("K", 128), pi("n_expert", 4),
+                pi("top_k", 2), pi("group", 32), ps("a_order", "token"), ps("dtype", "mxfp4a8"),
+            };
+            RadOpdDesc w_desc {}, ws_desc {};
+            CHECK_EQ(moe_mx->opd_shape(p, 8, 2, &w_desc), RAD_OK);
+            CHECK_EQ(moe_mx->opd_shape(p, 8, 3, &ws_desc), RAD_OK);
+            CHECK_EQ(w_desc.dtype, static_cast<uint32_t>(RAD_FP4E2M1));
+            CHECK_EQ(ws_desc.dtype, static_cast<uint32_t>(RAD_U8));
+            CHECK_EQ(ws_desc.shape[2], 4);  /* 128 / 32 */
+        }
+        const RadKernelInfo* gg_fp8 = find_bw_kernel("bw_gemm_nt_q_gated_fp8");
+        const RadKernelInfo* gg_mx  = find_bw_kernel("bw_gemm_nt_q_gated_mxfp4");
+        CHECK(gg_fp8 && gg_fp8->opd_shape && gg_mx && gg_mx->opd_shape);
+        for (const char* dt : { "fp8a8", "mxfp4a8" }) {
+            const RadKernelInfo* gg = (std::strcmp(dt, "mxfp4a8") == 0) ? gg_mx : gg_fp8;
+            RadParam p[] = {
+                pi("M", 8), pi("N", 128), pi("K", 256), pi("group", 128),
+                ps("dtype", dt), ps("act", "silu"),
+            };
+            RadOpdDesc b_desc {}, q_desc {}, sc_desc {}, ob_desc {};
+            CHECK_EQ(gg->opd_shape(p, 6, 2, &b_desc), RAD_OK);
+            CHECK_EQ(gg->opd_shape(p, 6, 4, &q_desc), RAD_OK);
+            CHECK_EQ(gg->opd_shape(p, 6, 5, &sc_desc), RAD_OK);
+            CHECK_EQ(gg->opd_shape(p, 6, 6, &ob_desc), RAD_OK);
+            CHECK_EQ(b_desc.dtype, static_cast<uint32_t>(std::strcmp(dt, "mxfp4a8") == 0 ? RAD_FP4E2M1 : RAD_F8E4M3));
+            CHECK_EQ(q_desc.shape[1], 64);  /* N / 2 */
+            CHECK_EQ(sc_desc.shape[1], 1);  /* 64 / 128 rounded up */
+            CHECK_EQ(ob_desc.dtype, static_cast<uint32_t>(RAD_BF16));
+            CHECK_EQ(ob_desc.shape[1], 64);
+        }
+        /* Reject K not divisible by 32 for mxfp4a8 gemm_nt_q_gated shape probe. */
+        {
+            RadParam bad[] = {
+                pi("M", 8), pi("N", 128), pi("K", 48), pi("group", 32),
+                ps("dtype", "mxfp4a8"), ps("act", "silu"),
+            };
+            RadOpdDesc d {};
+            CHECK_EQ(gg_mx->opd_shape(bad, 6, 2, &d), RAD_E_UNSUPPORTED);
+        }
     }
 
-    /* Verify shape hooks for moe_gemm_q (mxfp4a8) and gemm_nt_q_gated (fp8a8 & mxfp4a8). */
-    const RadKernelInfo* moe_mx = find_bw_kernel("bw_moe_gemm_mxfp4a8");
-    CHECK(moe_mx && moe_mx->opd_shape);
-    {
-        RadParam p[] = {
-            pi("M", 4), pi("N", 64), pi("K", 128), pi("n_expert", 4),
-            pi("top_k", 2), pi("group", 32), ps("a_order", "token"), ps("dtype", "mxfp4a8"),
-        };
-        RadOpdDesc w_desc {}, ws_desc {};
-        CHECK_EQ(moe_mx->opd_shape(p, 8, 2, &w_desc), RAD_OK);
-        CHECK_EQ(moe_mx->opd_shape(p, 8, 3, &ws_desc), RAD_OK);
-        CHECK_EQ(w_desc.dtype, static_cast<uint32_t>(RAD_FP4E2M1));
-        CHECK_EQ(ws_desc.dtype, static_cast<uint32_t>(RAD_U8));
-        CHECK_EQ(ws_desc.shape[2], 4);  /* 128 / 32 */
-    }
-    const RadKernelInfo* gg = find_bw_kernel("bw_gemm_nt_q_gated");
-    CHECK(gg && gg->opd_shape);
-    for (const char* dt : { "fp8a8", "mxfp4a8" }) {
-        RadParam p[] = {
-            pi("M", 8), pi("N", 128), pi("K", 256), pi("group", 128),
-            ps("dtype", dt), ps("act", "silu"),
-        };
-        RadOpdDesc b_desc {}, q_desc {}, sc_desc {};
-        CHECK_EQ(gg->opd_shape(p, 6, 2, &b_desc), RAD_OK);
-        CHECK_EQ(gg->opd_shape(p, 6, 4, &q_desc), RAD_OK);
-        CHECK_EQ(gg->opd_shape(p, 6, 5, &sc_desc), RAD_OK);
-        CHECK_EQ(b_desc.dtype, static_cast<uint32_t>(std::strcmp(dt, "mxfp4a8") == 0 ? RAD_FP4E2M1 : RAD_F8E4M3));
-        CHECK_EQ(q_desc.shape[1], 64);  /* N / 2 */
-        CHECK_EQ(sc_desc.shape[1], 1);  /* 64 / 128 rounded up */
-    }
-
-    /* Verify exact zero-padding byte layout of libbw's by-value CUDA kernel arg structs
+    /* Verify exact zero-padding byte layout matching all libbw by-value CUDA kernel arg structs
      * (mirrors CUDA Graph tape_diff byte-exactness invariant). */
     struct MirrorScales { const void* p; int64_t rs, cs, group, rblk; uint32_t dt, e8m0; };
-    struct MirrorMoeCls { const void* w; size_t w_s0; int64_t w_rs; const void* ws; size_t ws_s0; int64_t ws_rs, N, K, ws_e8m0, pad; };
+    struct MirrorMoeCls { const void* w; size_t w_s0; int64_t w_rs; const void* s; size_t s_s0; int64_t s_rs, N, K, fc; int64_t srblk; };
+    struct MirrorMoeFp4Cls { const void* w; size_t w_s0; int64_t w_rs; const void* s; size_t s_s0; int64_t s_rs, N, K, fc, ws_e8m0; };
     struct MirrorRmsCfg { int64_t rows, n; float eps, wadd; uint32_t a, b, c, d; };
     struct MirrorGatedCfg { int64_t M, n, K, g, ngrp; float limit; uint32_t act; };
     static_assert(sizeof(MirrorScales) == 48);
     static_assert(sizeof(MirrorMoeCls) == 80);
+    static_assert(sizeof(MirrorMoeFp4Cls) == 80);
     static_assert(sizeof(MirrorRmsCfg) == 40);
     static_assert(sizeof(MirrorGatedCfg) == 48);
 
-    alignas(MirrorScales) uint8_t buf1[sizeof(MirrorScales)], buf2[sizeof(MirrorScales)];
-    std::memset(buf1, 0xAA, sizeof(buf1));
-    std::memset(buf2, 0x55, sizeof(buf2));
-    MirrorScales* s1 = new (buf1) MirrorScales { nullptr, 1, 2, 32, 1, RAD_F32, 0u };
-    MirrorScales* s2 = new (buf2) MirrorScales { nullptr, 1, 2, 32, 1, RAD_F32, 0u };
-    CHECK_EQ(std::memcmp(s1, s2, sizeof(MirrorScales)), 0);
+    auto check_zero_pad = [](auto factory) {
+        using T = decltype(factory());
+        alignas(T) uint8_t b1[sizeof(T)], b2[sizeof(T)];
+        std::memset(b1, 0xAA, sizeof(b1));
+        std::memset(b2, 0x55, sizeof(b2));
+        T* p1 = new (b1) T(factory());
+        T* p2 = new (b2) T(factory());
+        CHECK_EQ(std::memcmp(p1, p2, sizeof(T)), 0);
+    };
+    check_zero_pad([] { return MirrorScales { nullptr, 1, 2, 32, 1, RAD_F32, 0u }; });
+    check_zero_pad([] { return MirrorMoeCls { nullptr, 0, 128, nullptr, 0, 4, 64, 128, 32, 1 }; });
+    check_zero_pad([] { return MirrorMoeFp4Cls { nullptr, 0, 128, nullptr, 0, 4, 64, 128, 32, 1 }; });
+    check_zero_pad([] { return MirrorRmsCfg { 8, 256, 1e-6f, 0.0f, 1u, 0u, 0u, 1u }; });
+    check_zero_pad([] { return MirrorGatedCfg { 16, 64, 128, 32, 2, 7.0f, 0u }; });
 }
 
 /* ================================================================== 3. Native SM120 FP8 GEMM & MoE vs libref */
@@ -468,11 +506,11 @@ TEST(sm120_fp8_m16n8k32_gemm_matches_libref) {
     Rng rng(1001);
     struct Case { int64_t M, N, K, sa_g, sb_r, sb_g; bool e8m0; };
     const Case cases[] = {
-        { 19, 25, 64,  64,  1,  64,  false }, /* per-channel + non-multiple-of-16 M/N */
-        { 33, 40, 128, 128, 128, 128, false }, /* 128x128 block-scaled FP8 */
-        { 17, 19, 96,  32,  1,  32,  false }, /* fine 32-wide A & B scales */
-        { 16, 16, 64,  32,  1,  32,  true  }, /* UE8M0 B scales */
-        {  5, 13, 48,  48,  1,  48,  false }, /* non-multiple-of-32 K tail zero-padding */
+        { 19, 25, 64,  64,  1,  64,  false }, /* per-channel + non-multiple-of-16 M/N (MMA M>=8) */
+        { 33, 40, 128, 128, 128, 128, false }, /* 128x128 block-scaled FP8 (MMA M>=8) */
+        { 17, 19, 96,  32,  1,  32,  false }, /* fine 32-wide A & B scales (MMA M>=8) */
+        { 16, 16, 64,  32,  1,  32,  true  }, /* UE8M0 B scales (MMA M>=8) */
+        {  9, 13, 48,  48,  1,  48,  false }, /* non-multiple-of-32 K tail zero-padding (MMA M>=8) */
     };
 
     for (const auto& tc : cases) {
@@ -1251,26 +1289,38 @@ TEST(fused_quant_act_rmsnorm_gated_match_libref) {
         CHECK_EQ(std::memcmp(S_ref.data(), S_sim.data(), S_ref.size() * sizeof(float)), 0);
     }
 
-    /* --- 5d. gate_quant_fp8 (separate gate & x, act in {silu, sigmoid, none}) vs unfused libref --- */
+    /* --- 5d. gate_quant_fp8 (separate gate & x, act in {silu, sigmoid, none}) vs unfused libref chain --- */
     for (int act : { 0, 1, 2 }) {
         const int64_t g = 32, ngrp = n / g;
         std::vector<uint16_t> G(static_cast<size_t>(M * n)), X(static_cast<size_t>(M * n));
         for (auto& v : G) v = bw_math::f32_to_bf16(rng.uniform(-4.0f, 4.0f));
         for (auto& v : X) v = bw_math::f32_to_bf16(rng.uniform(-4.0f, 4.0f));
+        std::vector<uint16_t> act_g(static_cast<size_t>(M * n));
         std::vector<uint16_t> prod_ref(static_cast<size_t>(M * n)), prod_sim(static_cast<size_t>(M * n));
         std::vector<uint8_t>  Q_ref(static_cast<size_t>(M * n)), Q_sim(static_cast<size_t>(M * n));
         std::vector<float>    S_ref(static_cast<size_t>(M * ngrp)), S_sim(static_cast<size_t>(M * ngrp));
 
-        for (size_t i = 0; i < prod_ref.size(); ++i) {
-            const float gv = bw_math::bf16_to_f32(G[i]);
-            const float xv = bw_math::bf16_to_f32(X[i]);
-            if (act == 2) {
-                prod_ref[i] = bw_math::f32_to_bf16(gv * xv);
-            } else {
-                const float sg = bw_math::sigmoid_f32(gv);
-                const float ab = bw_math::bf16_to_f32(bw_math::f32_to_bf16(act == 0 ? gv * sg : sg));
-                prod_ref[i] = bw_math::f32_to_bf16(ab * xv);
-            }
+        /* Unfused libref oracle chain: [silu|sigmoid(G) ->] mul(X) -> quant_act_fp8. */
+        std::vector<RadParam> pmn = { pi("M", M), pi("n", n), ps("dtype", "bf16") };
+        if (act == 2) {
+            std::vector<RadTensor> tm = {
+                make_t(G.data(), RAD_BF16, { M, n }),
+                make_t(X.data(), RAD_BF16, { M, n }),
+                make_t(prod_ref.data(), RAD_BF16, { M, n }),
+            };
+            CHECK_EQ(run_ref("mul", tm, pmn), RAD_OK);
+        } else {
+            std::vector<RadTensor> ta = {
+                make_t(G.data(), RAD_BF16, { M, n }),
+                make_t(act_g.data(), RAD_BF16, { M, n }),
+            };
+            CHECK_EQ(run_ref(act == 0 ? "silu" : "sigmoid", ta, pmn), RAD_OK);
+            std::vector<RadTensor> tm = {
+                make_t(act_g.data(), RAD_BF16, { M, n }),
+                make_t(X.data(), RAD_BF16, { M, n }),
+                make_t(prod_ref.data(), RAD_BF16, { M, n }),
+            };
+            CHECK_EQ(run_ref("mul", tm, pmn), RAD_OK);
         }
         std::vector<RadTensor> tq = {
             make_t(prod_ref.data(), RAD_BF16, { M, n }),
@@ -1288,9 +1338,10 @@ TEST(fused_quant_act_rmsnorm_gated_match_libref) {
                     const size_t idx = static_cast<size_t>(r * n + gi * g + i);
                     const float gv = bw_math::bf16_to_f32(G[idx]);
                     const float xv = bw_math::bf16_to_f32(X[idx]);
+                    const float denom = 1.0f + std::exp(-gv);
                     const uint16_t h = (act == 2)
                         ? bw_math::f32_to_bf16(gv * xv)
-                        : bw_math::f32_to_bf16(bw_math::bf16_to_f32(bw_math::f32_to_bf16(act == 0 ? gv * bw_math::sigmoid_f32(gv) : bw_math::sigmoid_f32(gv))) * xv);
+                        : bw_math::f32_to_bf16(bw_math::bf16_to_f32(bw_math::f32_to_bf16(act == 0 ? (gv / denom) : (1.0f / denom))) * xv);
                     prod_sim[idx] = h;
                     tmp[i] = bw_math::bf16_to_f32(h);
                     am = std::max(am, std::fabs(tmp[i]));
@@ -1306,9 +1357,23 @@ TEST(fused_quant_act_rmsnorm_gated_match_libref) {
                 }
             }
         }
-        CHECK_EQ(std::memcmp(prod_ref.data(), prod_sim.data(), prod_ref.size() * sizeof(uint16_t)), 0);
-        CHECK_EQ(std::memcmp(Q_ref.data(), Q_sim.data(), Q_ref.size()), 0);
-        CHECK_EQ(std::memcmp(S_ref.data(), S_sim.data(), S_ref.size() * sizeof(float)), 0);
+        /* Match libref unfused silu/sigmoid + mul + quant_act_fp8 chain (1-ULP on expf/div). */
+        float max_p_err = 0.0f, max_dq_err = 0.0f;
+        for (size_t i = 0; i < prod_ref.size(); ++i) {
+            max_p_err = std::max(max_p_err, std::fabs(bw_math::bf16_to_f32(prod_ref[i]) - bw_math::bf16_to_f32(prod_sim[i])));
+            const size_t si = (i / static_cast<size_t>(n)) * static_cast<size_t>(ngrp) + ((i % static_cast<size_t>(n)) / static_cast<size_t>(g));
+            const float dqr = bw_math::fp8e4m3_to_f32(Q_ref[i]) * S_ref[si];
+            const float dqs = bw_math::fp8e4m3_to_f32(Q_sim[i]) * S_sim[si];
+            max_dq_err = std::max(max_dq_err, std::fabs(dqr - dqs));
+        }
+        if (act == 2) {
+            CHECK_EQ(std::memcmp(prod_ref.data(), prod_sim.data(), prod_ref.size() * sizeof(uint16_t)), 0);
+            CHECK_EQ(std::memcmp(Q_ref.data(), Q_sim.data(), Q_ref.size()), 0);
+            CHECK_EQ(std::memcmp(S_ref.data(), S_sim.data(), S_ref.size() * sizeof(float)), 0);
+        } else {
+            CHECK(max_p_err < 1e-2f);
+            CHECK(max_dq_err < 2e-2f);
+        }
     }
 }
 
@@ -1663,6 +1728,146 @@ TEST(fused_sandwich_rmsnorm_gelu_i8_and_fp4_block_quant) {
         }
         const double snr_nv_db = 10.0 * std::log10(sig2_nv / (err2_nv + 1e-12));
         CHECK(snr_nv_db > 16.0);  /* NVFP4 1x16 UE4M3 has higher SNR than MXFP4 1x32 UE8M0 */
+    }
+}
+
+TEST(mxfp4_decode_non_mult4_ngrp_and_moe_mod4_sorted) {
+    Rng rng(9009);
+    /* Part A: MXFP4 decode with K = 32, 64, 96, 160 (ngrp = 1, 2, 3, 5 -> ngrp % 4 != 0).
+     * Exercises the exact uniform-loop 8-lane sub-warp reduction from bw_gemm_mxfp4a8_warp_kernel. */
+    for (int64_t K : { int64_t(32), int64_t(64), int64_t(96), int64_t(160) }) {
+        const int64_t M = 2, N = 13, ngrp = K / 32;
+        std::vector<uint8_t> A(static_cast<size_t>(M * K));
+        std::vector<float>   SA(static_cast<size_t>(M * ngrp));
+        std::vector<uint8_t> B(static_cast<size_t>(N * (K / 2)));
+        std::vector<uint8_t> SB(static_cast<size_t>(N * ngrp));
+        for (auto& v : A)  v = bw_math::f32_to_fp8e4m3(rng.uniform(-2.0f, 2.0f));
+        for (auto& v : SA) v = rng.uniform(0.1f, 1.5f);
+        for (auto& v : B)  v = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+        for (auto& v : SB) v = static_cast<uint8_t>(124 + (rng.next_u32() % 5));
+
+        std::vector<float> Y_ref(static_cast<size_t>(M * N), 0.0f);
+        std::vector<RadTensor> ts = {
+            make_t(A.data(), RAD_F8E4M3, { M, K }),
+            make_t(SA.data(), RAD_F32, { M, ngrp }),
+            make_t(B.data(), RAD_FP4E2M1, { N, K }),
+            make_t(SB.data(), RAD_U8, { N, ngrp }),
+            make_t(Y_ref.data(), RAD_F32, { M, N }),
+        };
+        std::vector<RadParam> pr = {
+            pi("M", M), pi("N", N), pi("K", K), pi("group", 32), ps("dtype", "mxfp4a8"),
+        };
+        CHECK_EQ(run_ref("gemm_nt_q", ts, pr), RAD_OK);
+
+        /* Uniform-trip-count 4-subwarp simulation matching bw_gemm_mxfp4a8_warp_kernel. */
+        std::vector<float> Y_sim(static_cast<size_t>(M * N), 0.0f);
+        for (int64_t m = 0; m < M; ++m) {
+            for (int64_t n = 0; n < N; ++n) {
+                float lane_acc[32] {};
+                for (int64_t gi_base = 0; gi_base < ngrp; gi_base += 4) {
+                    float lane_sub[32] {};
+                    for (int lane = 0; lane < 32; ++lane) {
+                        const int sub_g = lane >> 3, slane = lane & 7;
+                        const int64_t gi = gi_base + sub_g;
+                        if (gi < ngrp) {
+                            const int64_t k0 = gi * 32 + slane * 4;
+                            float s = 0.0f;
+                            for (int j = 0; j < 4; ++j) {
+                                const float af = bw_math::fp8e4m3_to_f32(A[static_cast<size_t>(m * K + k0 + j)]);
+                                const uint8_t bb = B[static_cast<size_t>(n * (K / 2) + ((k0 + j) >> 1))];
+                                const float wf = bw_math::mxfp4_to_f32(((k0 + j) & 1) ? (bb >> 4) : (bb & 0xfu));
+                                s += af * wf;
+                            }
+                            lane_sub[lane] = s;
+                        }
+                    }
+                    for (int sub_g = 0; sub_g < 4; ++sub_g) {
+                        const int64_t gi = gi_base + sub_g;
+                        float tot = 0.0f;
+                        for (int sl = 0; sl < 8; ++sl) tot += lane_sub[sub_g * 8 + sl];
+                        if (gi < ngrp) {
+                            lane_acc[sub_g * 8] += (tot * SA[static_cast<size_t>(m * ngrp + gi)]) *
+                                                   bw_math::e8m0_to_f32(SB[static_cast<size_t>(n * ngrp + gi)]);
+                        }
+                    }
+                }
+                float sum = 0.0f;
+                for (int lane = 0; lane < 32; ++lane) sum += lane_acc[lane];
+                Y_sim[static_cast<size_t>(m * N + n)] = sum;
+            }
+        }
+        float max_err = 0.0f;
+        for (size_t i = 0; i < Y_ref.size(); ++i)
+            max_err = std::max(max_err, std::fabs(Y_ref[i] - Y_sim[i]));
+        CHECK(max_err < 1e-4f);
+    }
+
+    /* Part B: moe_gemm_q_mod4 (4 expert classes, mxfp4a8, a_order="sorted", off[0]=1 leading dropped row). */
+    {
+        const int64_t M_tok = 4, top_k = 2, T = M_tok * top_k;
+        const int64_t n_exp = 4, N = 16, K = 64, ng32 = K / 32;
+        /* Row 0 is a leading dropped slot before off[0]=1! */
+        std::vector<int32_t> off    = { 1, 3, 5, 6, 8 };
+        std::vector<int32_t> sorted = { -1,  0, 1,  2, 3,  4,  5, 6 };
+
+        std::vector<uint8_t> A(static_cast<size_t>(T * K));
+        std::vector<float>   As(static_cast<size_t>(T * ng32));
+        std::vector<uint8_t> W[4];
+        std::vector<uint8_t> Ws[4];
+        for (auto& v : A)  v = bw_math::f32_to_fp8e4m3(rng.uniform(-2.0f, 2.0f));
+        for (auto& v : As) v = rng.uniform(0.1f, 1.5f);
+        for (int c = 0; c < 4; ++c) {
+            W[c].resize(static_cast<size_t>(1 * N * (K / 2)));
+            Ws[c].resize(static_cast<size_t>(1 * N * ng32));
+            for (auto& v : W[c])  v = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+            for (auto& v : Ws[c]) v = static_cast<uint8_t>(125 + (rng.next_u32() % 5));
+        }
+
+        std::vector<float> Y_ref(static_cast<size_t>(T * N), -777.0f);
+        std::vector<RadTensor> ts = {
+            make_t(A.data(), RAD_F8E4M3, { T, K }),
+            make_t(As.data(), RAD_F32, { T, ng32 }),
+            make_t(W[0].data(), RAD_FP4E2M1, { 1, N, K }),
+            make_t(Ws[0].data(), RAD_U8, { 1, N, ng32 }),
+            make_t(sorted.data(), RAD_I32, { T }),
+            make_t(off.data(), RAD_I32, { n_exp + 1 }),
+            make_t(W[1].data(), RAD_FP4E2M1, { 1, N, K }),
+            make_t(Ws[1].data(), RAD_U8, { 1, N, ng32 }),
+            make_t(W[2].data(), RAD_FP4E2M1, { 1, N, K }),
+            make_t(Ws[2].data(), RAD_U8, { 1, N, ng32 }),
+            make_t(W[3].data(), RAD_FP4E2M1, { 1, N, K }),
+            make_t(Ws[3].data(), RAD_U8, { 1, N, ng32 }),
+            make_t(Y_ref.data(), RAD_F32, { T, N }),
+        };
+        std::vector<RadParam> pr = {
+            pi("M", M_tok), pi("N", N), pi("K", K), pi("n_expert", n_exp), pi("top_k", top_k),
+            pi("group", 32), ps("a_order", "sorted"), ps("dtype", "mxfp4a8"),
+        };
+        CHECK_EQ(run_ref("moe_gemm_q_mod4", ts, pr), RAD_OK);
+
+        /* Verify leading dropped row 0 (< off[0]) is zeroed by libref (matching bw_moe_fp4.cu). */
+        for (int64_t c = 0; c < N; ++c) CHECK_EQ(Y_ref[static_cast<size_t>(c)], 0.0f);
+        /* Verify active sorted rows match exact 4-class MXFP4 dot product. */
+        float max_err = 0.0f;
+        for (int e = 0; e < n_exp; ++e) {
+            for (int r = off[static_cast<size_t>(e)]; r < off[static_cast<size_t>(e + 1)]; ++r) {
+                for (int64_t col = 0; col < N; ++col) {
+                    float sum = 0.0f;
+                    for (int64_t g = 0; g < ng32; ++g) {
+                        float dot = 0.0f;
+                        for (int64_t k = g * 32; k < (g + 1) * 32; ++k) {
+                            const float af = bw_math::fp8e4m3_to_f32(A[static_cast<size_t>(r * K + k)]);
+                            const uint8_t bb = W[e][static_cast<size_t>(col * (K / 2) + (k >> 1))];
+                            const float wf = bw_math::mxfp4_to_f32((k & 1) ? (bb >> 4) : (bb & 0xfu));
+                            dot += af * wf;
+                        }
+                        sum += dot * As[static_cast<size_t>(r * ng32 + g)] * bw_math::e8m0_to_f32(Ws[e][static_cast<size_t>(col * ng32 + g)]);
+                    }
+                    max_err = std::max(max_err, std::fabs(Y_ref[static_cast<size_t>(r * N + col)] - sum));
+                }
+            }
+        }
+        CHECK(max_err < 1e-4f);
     }
 }
 

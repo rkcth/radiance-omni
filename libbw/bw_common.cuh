@@ -42,6 +42,11 @@ static inline cudaStream_t to_cuda_stream(RadStream s) {
     return reinterpret_cast<cudaStream_t>(s);
 }
 
+/* Guard 1D CUDA grid extents against 32-bit unsigned truncation and hardware limits. */
+static inline bool grid_fits_1d(int64_t g) {
+    return g > 0 && g <= 0x7FFFFFFFLL;
+}
+
 /* ================================================================== exact RTNE conversions */
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t h) {

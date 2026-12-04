@@ -78,10 +78,12 @@ __device__ __forceinline__ float bw_warp_max_f32(float v) {
     return v;
 }
 
-/* 8-lane sub-warp max reduction (4 independent g=32 groups per 32-lane warp). */
+/* 8-lane sub-warp max reduction (4 independent g=32 groups per 32-lane warp).
+ * Uses the exact 8-lane active mask so partially-exited sibling sub-warps never cause ITS UB. */
 __device__ __forceinline__ float bw_subwarp8_max_f32(float v) {
+    const uint32_t mask = 0xFFu << (threadIdx.x & 24);
     for (int off = 4; off > 0; off >>= 1) {
-        const float o = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        const float o = __shfl_xor_sync(mask, v, off);
         if (o > v) v = o;
     }
     return v;
@@ -89,11 +91,10 @@ __device__ __forceinline__ float bw_subwarp8_max_f32(float v) {
 
 __device__ __forceinline__ uint8_t bw_q8_code_byte(uint32_t qdt, float c) {
     if (qdt == RAD_I8) {
-        const float r = isnan(c) ? 0.0f : rintf(c);
-        int iv = static_cast<int>(r);
-        if (iv > 127)  iv = 127;
-        if (iv < -127) iv = -127;
-        return static_cast<uint8_t>(static_cast<int8_t>(iv));
+        float cl = isnan(c) ? 0.0f : c;
+        if (cl > 127.0f)  cl = 127.0f;
+        if (cl < -127.0f) cl = -127.0f;
+        return static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(rintf(cl))));
     }
     float cl = c;
     if (cl > 448.0f)  cl = 448.0f;
@@ -811,14 +812,14 @@ __global__ void bw_gated_quant_fp8_block_kernel(const void* gu, bw::TensorView g
 
 /* ================================================================== 4. gate_quant_fp8 */
 
-/* Match libr4d/r4d_fused_quant.hip: act==2 ("none") multiplies raw gate*x -> bf16;
+/* Match libr4d/r4d_fused_quant.hip:390: act==2 ("none") multiplies raw gate*x -> bf16;
  * act==0 ("silu") and act==1 ("sigmoid") narrow activation(gate) to bf16 before multiplying x. */
 __device__ __forceinline__ float bw_gate_act_mul_bf16(float gt, float xv, int act) {
     if (act == 2) {
         return bw::bf16_to_f32(bw::f32_to_bf16(gt * xv));
     }
-    const float sg = bw_sigmoid_f(gt);
-    const float ab = bw::bf16_to_f32(bw::f32_to_bf16(act == 0 ? gt * sg : sg));
+    const float denom = 1.0f + expf(-gt);
+    const float ab = bw::bf16_to_f32(bw::f32_to_bf16(act == 0 ? (gt / denom) : (1.0f / denom)));
     return bw::bf16_to_f32(bw::f32_to_bf16(ab * xv));
 }
 
@@ -1071,11 +1072,10 @@ __global__ void bw_gelu_mul_quant_i8_kernel(const void* gu, bw::TensorView guv,
             if (ob) bw::st_dt(obv.dtype, ob, obb + i * obs, bw::bf16_to_f32(ybuf[i]));
             const int64_t src_idx = bw_math::i8_step_pos(i);
             const float yf = bw::bf16_to_f32(ybuf[src_idx]);
-            const float rf = isnan(yf * inv) ? 0.0f : rintf(yf * inv);
-            int iv = static_cast<int>(rf);
-            if (iv > 127)  iv = 127;
-            if (iv < -128) iv = -128;
-            static_cast<int8_t*>(q)[qb + i * qs] = static_cast<int8_t>(iv);
+            float cl = isnan(yf * inv) ? 0.0f : (yf * inv);
+            if (cl > 127.0f)  cl = 127.0f;
+            if (cl < -128.0f) cl = -128.0f;
+            static_cast<int8_t*>(q)[qb + i * qs] = static_cast<int8_t>(static_cast<int>(rintf(cl)));
         }
     } else {
         for (int64_t i = threadIdx.x; i < n; i += kQuantThreads) {
@@ -1083,11 +1083,10 @@ __global__ void bw_gelu_mul_quant_i8_kernel(const void* gu, bw::TensorView guv,
             const float gt = bw::ld_dt(guv.dtype, gu, gb + src_idx * gs);
             const float up = bw::ld_dt(guv.dtype, gu, gb + (n + src_idx) * gs);
             const float yf = bw::bf16_to_f32(bw::f32_to_bf16(bw_math::gelu_tanh_f32(gt) * up));
-            const float rf = isnan(yf * inv) ? 0.0f : rintf(yf * inv);
-            int iv = static_cast<int>(rf);
-            if (iv > 127)  iv = 127;
-            if (iv < -128) iv = -128;
-            static_cast<int8_t*>(q)[qb + i * qs] = static_cast<int8_t>(iv);
+            float cl = isnan(yf * inv) ? 0.0f : (yf * inv);
+            if (cl > 127.0f)  cl = 127.0f;
+            if (cl < -128.0f) cl = -128.0f;
+            static_cast<int8_t*>(q)[qb + i * qs] = static_cast<int8_t>(static_cast<int>(rintf(cl)));
         }
         if (ob) {
             __syncthreads();
@@ -1207,8 +1206,12 @@ __device__ __forceinline__ float bw_gated_dot_row(
             }
         }
     } else if (adt == RAD_F8E4M3 && bdt == RAD_F8E4M3 && acs == 1 && bcs == 1 && (K & 3) == 0 &&
+               ((reinterpret_cast<uintptr_t>(A) & 3u) == 0u) &&
+               ((reinterpret_cast<uintptr_t>(B) & 3u) == 0u) &&
+               ((ars & 3) == 0) && ((brs & 3) == 0) &&
                SA.group > 0 && SB.group > 0 &&
-               ((SA.group % 4) == 0) && ((SB.group % 4) == 0)) {
+               ((SA.group % 4) == 0) && ((SB.group % 4) == 0) &&
+               (((SA.group >= SB.group) ? (SA.group % SB.group) : (SB.group % SA.group)) == 0)) {
         const uint8_t* arow = static_cast<const uint8_t*>(A) + m * ars;
         const uint8_t* brow = static_cast<const uint8_t*>(B) + row_b * brs;
         const int64_t g = (SA.group < SB.group) ? SA.group : SB.group;
@@ -1229,7 +1232,10 @@ __device__ __forceinline__ float bw_gated_dot_row(
         }
     } else {
         for (int64_t k = lane; k < K; k += 32) {
-            const float av = bw::ld_dt(adt, A, m * ars + k * acs) * SA.at(m, k);
+            const float a_el = (adt == RAD_FP4E2M1)
+                ? bw::mxfp4_to_f32(((static_cast<const uint8_t*>(A)[m * (ars >> 1) + (k >> 1)]) >> ((k & 1) * 4)) & 0xfu)
+                : bw::ld_dt(adt, A, m * ars + k * acs);
+            const float av = a_el * SA.at(m, k);
             const float bv = bw::ld_dt(bdt, B, row_b * brs + k * bcs) * SB.at(row_b, k);
             acc = fmaf(av, bv, acc);
         }
@@ -1251,8 +1257,8 @@ __global__ __launch_bounds__(128) void bw_gemm_nt_q_gated_mma_kernel(
     void* __restrict__ sc_out, bw::TensorView sv,
     void* __restrict__ ob, bw::TensorView obv,
     BwGemmGatedCfg cfg) {
-    const int64_t m0 = static_cast<int64_t>(blockIdx.y) * 16;
-    const int64_t gi = static_cast<int64_t>(blockIdx.x);
+    const int64_t m0 = static_cast<int64_t>(blockIdx.x) * 16;
+    const int64_t gi = static_cast<int64_t>(blockIdx.y);
     if (m0 >= cfg.M || gi >= cfg.ngrp) return;
 
     const int tid  = threadIdx.x;
@@ -1265,7 +1271,6 @@ __global__ __launch_bounds__(128) void bw_gemm_nt_q_gated_mma_kernel(
     const int64_t k1_grp = (k0_grp + cfg.g < cfg.n) ? (k0_grp + cfg.g) : cfg.n;
     const int64_t len    = k1_grp - k0_grp;
     const int64_t n_sub  = (len + 15) / 16;  /* number of 16-col sub-tiles in this group (<= 8) */
-    const int64_t bk     = (SB.group > 0 && SB.group <= 64) ? SB.group : 32;  /* 32 for MXFP4/FP8 */
     const int64_t n_kb   = cfg.K / 32;
 
     __shared__ uint32_t sA[16][12];           /* 16 rows x 32 E4M3 bytes (+ pad) */
@@ -1365,7 +1370,6 @@ __global__ __launch_bounds__(128) void bw_gemm_nt_q_gated_mma_kernel(
             }
             __syncthreads();
         }
-        (void)bk;
 
         if (active_w) {
 #pragma unroll
@@ -1589,20 +1593,20 @@ extern "C" int bw_rad_quant_act_fp8(const RadArgs* a, RadStream s) {
     bw::drain_stale_error("bw_quant_act_fp8");
     cudaStream_t cs = bw::to_cuda_stream(s);
     if (g == 32) {
-        const int64_t total_threads = rows * ngrp * 8;
-        const unsigned grid = static_cast<unsigned>((total_threads + kQuantThreads - 1) / kQuantThreads);
-        bw_quant_act_fp8_g32_kernel<<<grid, kQuantThreads, 0, cs>>>(
+        const int64_t g1d = (rows * ngrp * 8 + kQuantThreads - 1) / kQuantThreads;
+        if (!bw::grid_fits_1d(g1d)) return RAD_E_SHAPE;
+        bw_quant_act_fp8_g32_kernel<<<static_cast<unsigned>(g1d), kQuantThreads, 0, cs>>>(
             x->data, bw::make_view(x), q->data, bw::make_view(q),
             sc->data, bw::make_view(sc), rows, n, ngrp, ue8m0);
     } else if (g <= kWarpMaxGrp) {
-        const int64_t warps = rows * ngrp;
-        const unsigned grid = static_cast<unsigned>((warps * 32 + kQuantThreads - 1) / kQuantThreads);
-        bw_quant_act_fp8_warp_kernel<<<grid, kQuantThreads, 0, cs>>>(
+        const int64_t g1d = (rows * ngrp * 32 + kQuantThreads - 1) / kQuantThreads;
+        if (!bw::grid_fits_1d(g1d)) return RAD_E_SHAPE;
+        bw_quant_act_fp8_warp_kernel<<<static_cast<unsigned>(g1d), kQuantThreads, 0, cs>>>(
             x->data, bw::make_view(x), q->data, bw::make_view(q),
             sc->data, bw::make_view(sc), rows, n, g, ngrp, ue8m0);
     } else {
-        const unsigned grid = static_cast<unsigned>(rows * ngrp);
-        bw_quant_act_fp8_block_kernel<<<grid, kQuantThreads, 0, cs>>>(
+        if (!bw::grid_fits_1d(rows * ngrp)) return RAD_E_SHAPE;
+        bw_quant_act_fp8_block_kernel<<<static_cast<unsigned>(rows * ngrp), kQuantThreads, 0, cs>>>(
             x->data, bw::make_view(x), q->data, bw::make_view(q),
             sc->data, bw::make_view(sc), rows, n, g, ngrp, ue8m0);
     }
@@ -1641,6 +1645,7 @@ extern "C" int bw_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream s) {
     const float wadd = static_cast<float>(rad_args_getf_or(a, "wadd", 0.0));
 
     bw::drain_stale_error("bw_rmsnorm_quant_fp8");
+    if (!bw::grid_fits_1d(rows)) return RAD_E_SHAPE;
     const unsigned grid = static_cast<unsigned>(rows);
     bw_rmsnorm_quant_fp8_kernel<<<grid, kQuantThreads, 0, bw::to_cuda_stream(s)>>>(
         x->data, bw::make_view(x),
@@ -1710,22 +1715,22 @@ extern "C" int bw_rad_gated_quant_fp8(const RadArgs* a, RadStream s) {
     bw::drain_stale_error("bw_gated_quant_fp8");
     cudaStream_t cs = bw::to_cuda_stream(s);
     if (g == 32) {
-        const int64_t total_threads = rows * ngrp * 8;
-        const unsigned grid = static_cast<unsigned>((total_threads + kQuantThreads - 1) / kQuantThreads);
-        bw_gated_quant_fp8_g32_kernel<<<grid, kQuantThreads, 0, cs>>>(
+        const int64_t g1d = (rows * ngrp * 8 + kQuantThreads - 1) / kQuantThreads;
+        if (!bw::grid_fits_1d(g1d)) return RAD_E_SHAPE;
+        bw_gated_quant_fp8_g32_kernel<<<static_cast<unsigned>(g1d), kQuantThreads, 0, cs>>>(
             gu->data, bw::make_view(gu), q->data, bw::make_view(q),
             sc->data, bw::make_view(sc), ob ? ob->data : nullptr, bw::make_view(ob),
             rows, n, ngrp, act);
     } else if (g <= kWarpMaxGrp) {
-        const int64_t warps = rows * ngrp;
-        const unsigned grid = static_cast<unsigned>((warps * 32 + kQuantThreads - 1) / kQuantThreads);
-        bw_gated_quant_fp8_warp_kernel<<<grid, kQuantThreads, 0, cs>>>(
+        const int64_t g1d = (rows * ngrp * 32 + kQuantThreads - 1) / kQuantThreads;
+        if (!bw::grid_fits_1d(g1d)) return RAD_E_SHAPE;
+        bw_gated_quant_fp8_warp_kernel<<<static_cast<unsigned>(g1d), kQuantThreads, 0, cs>>>(
             gu->data, bw::make_view(gu), q->data, bw::make_view(q),
             sc->data, bw::make_view(sc), ob ? ob->data : nullptr, bw::make_view(ob),
             rows, n, g, ngrp, act);
     } else {
-        const unsigned grid = static_cast<unsigned>(rows * ngrp);
-        bw_gated_quant_fp8_block_kernel<<<grid, kQuantThreads, 0, cs>>>(
+        if (!bw::grid_fits_1d(rows * ngrp)) return RAD_E_SHAPE;
+        bw_gated_quant_fp8_block_kernel<<<static_cast<unsigned>(rows * ngrp), kQuantThreads, 0, cs>>>(
             gu->data, bw::make_view(gu), q->data, bw::make_view(q),
             sc->data, bw::make_view(sc), ob ? ob->data : nullptr, bw::make_view(ob),
             rows, n, g, ngrp, act);
@@ -1769,24 +1774,24 @@ extern "C" int bw_rad_gate_quant_fp8(const RadArgs* a, RadStream s) {
     bw::drain_stale_error("bw_gate_quant_fp8");
     cudaStream_t cs = bw::to_cuda_stream(s);
     if (g == 32) {
-        const int64_t total_threads = rows * ngrp * 8;
-        const unsigned grid = static_cast<unsigned>((total_threads + kQuantThreads - 1) / kQuantThreads);
-        bw_gate_quant_fp8_g32_kernel<<<grid, kQuantThreads, 0, cs>>>(
+        const int64_t g1d = (rows * ngrp * 8 + kQuantThreads - 1) / kQuantThreads;
+        if (!bw::grid_fits_1d(g1d)) return RAD_E_SHAPE;
+        bw_gate_quant_fp8_g32_kernel<<<static_cast<unsigned>(g1d), kQuantThreads, 0, cs>>>(
             gate->data, bw::make_view(gate), x->data, bw::make_view(x),
             q->data, bw::make_view(q), sc->data, bw::make_view(sc),
             ob ? ob->data : nullptr, bw::make_view(ob),
             rows, n, ngrp, act);
     } else if (g <= kWarpMaxGrp) {
-        const int64_t warps = rows * ngrp;
-        const unsigned grid = static_cast<unsigned>((warps * 32 + kQuantThreads - 1) / kQuantThreads);
-        bw_gate_quant_fp8_warp_kernel<<<grid, kQuantThreads, 0, cs>>>(
+        const int64_t g1d = (rows * ngrp * 32 + kQuantThreads - 1) / kQuantThreads;
+        if (!bw::grid_fits_1d(g1d)) return RAD_E_SHAPE;
+        bw_gate_quant_fp8_warp_kernel<<<static_cast<unsigned>(g1d), kQuantThreads, 0, cs>>>(
             gate->data, bw::make_view(gate), x->data, bw::make_view(x),
             q->data, bw::make_view(q), sc->data, bw::make_view(sc),
             ob ? ob->data : nullptr, bw::make_view(ob),
             rows, n, g, ngrp, act);
     } else {
-        const unsigned grid = static_cast<unsigned>(rows * ngrp);
-        bw_gate_quant_fp8_block_kernel<<<grid, kQuantThreads, 0, cs>>>(
+        if (!bw::grid_fits_1d(rows * ngrp)) return RAD_E_SHAPE;
+        bw_gate_quant_fp8_block_kernel<<<static_cast<unsigned>(rows * ngrp), kQuantThreads, 0, cs>>>(
             gate->data, bw::make_view(gate), x->data, bw::make_view(x),
             q->data, bw::make_view(q), sc->data, bw::make_view(sc),
             ob ? ob->data : nullptr, bw::make_view(ob),
@@ -1817,14 +1822,16 @@ static int bw_launch_gelu_mul_quant_i8(const RadArgs* a, RadStream s, bool group
     bw::drain_stale_error(grouped ? "bw_gelu_mul_quant_i8g" : "bw_gelu_mul_quant_i8");
     cudaStream_t cs = bw::to_cuda_stream(s);
     if (grouped) {
-        const int64_t warps = rows * ngrp;
-        const unsigned grid = static_cast<unsigned>((warps * 32 + kQuantThreads - 1) / kQuantThreads);
-        bw_gelu_mul_quant_i8g_kernel<<<grid, kQuantThreads, 0, cs>>>(
+        const int64_t g1d = (rows * ngrp * 32 + kQuantThreads - 1) / kQuantThreads;
+        if (!bw::grid_fits_1d(g1d)) return RAD_E_SHAPE;
+        bw_gelu_mul_quant_i8g_kernel<<<static_cast<unsigned>(g1d), kQuantThreads, 0, cs>>>(
             gu->data, bw::make_view(gu), q->data, bw::make_view(q),
             sc->data, bw::make_view(sc), ob ? ob->data : nullptr, bw::make_view(ob),
             rows, n, ngrp);
     } else {
-        const uint32_t use_smem = (n <= 24576) ? 1u : 0u;
+        if (!bw::grid_fits_1d(rows)) return RAD_E_SHAPE;
+        /* Cap dynamic SMEM at 48,128 B (n <= 24064) so dynamic + 32 B static stays < 48 KiB default. */
+        const uint32_t use_smem = (n <= 24064) ? 1u : 0u;
         const size_t smem = use_smem ? static_cast<size_t>(n) * sizeof(uint16_t) : 0u;
         bw_gelu_mul_quant_i8_kernel<<<static_cast<unsigned>(rows), kQuantThreads, smem, cs>>>(
             gu->data, bw::make_view(gu), q->data, bw::make_view(q),
@@ -1882,6 +1889,10 @@ extern "C" int bw_rad_gemm_nt_q_gated(const RadArgs* a, RadStream s) {
     if (K <= 0 || N <= 0 || (N & 1)) return RAD_E_SHAPE;
     if (b_mx && (K % 16) != 0) return RAD_E_SHAPE;
     if (b_mx && !rad_tensor_is_contiguous(B)) return RAD_E_STRIDE;
+    if (A->dtype == RAD_FP4E2M1) {
+        if ((K & 1) != 0) return RAD_E_SHAPE;
+        if (!rad_tensor_is_contiguous(A)) return RAD_E_STRIDE;
+    }
 
     const int64_t n = N / 2;
     const int64_t M = bw::tensor_rows_for(q, n);
@@ -1900,6 +1911,7 @@ extern "C" int bw_rad_gemm_nt_q_gated(const RadArgs* a, RadStream s) {
     const int64_t acs = (A->rank >= 1) ? A->stride[A->rank - 1] : 1;
     const int64_t brs = bw_gated_mat_row_stride(B, K);
     const int64_t bcs = (B->rank >= 1) ? B->stride[B->rank - 1] : 1;
+    if (A->dtype == RAD_FP4E2M1 && (ars & 1) != 0) return RAD_E_STRIDE;
 
     BwGemmGatedCfg cfg {};
     cfg.M     = M;
@@ -1913,13 +1925,15 @@ extern "C" int bw_rad_gemm_nt_q_gated(const RadArgs* a, RadStream s) {
     bw::drain_stale_error("bw_gemm_nt_q_gated");
     cudaStream_t cs = bw::to_cuda_stream(s);
 
+    const int64_t m_tiles = (M + 15) / 16;
     const bool mma_ok = (M > 2) && (g <= 128) && ((K % 32) == 0) &&
                         (A->dtype == RAD_F8E4M3) && (acs == 1) && (b_mx || bcs == 1) &&
                         (SA.group >= 32 && (SA.group % 32) == 0) &&
-                        (SB.group >= 32 && (SB.group % 32) == 0);
+                        (SB.group >= 32 && (SB.group % 32) == 0) &&
+                        bw::grid_fits_1d(m_tiles) && (ngrp <= 65535);
     if (mma_ok) {
         const int64_t b_row_bytes = b_mx ? (K >> 1) : brs;
-        const dim3 grid(static_cast<unsigned>(ngrp), static_cast<unsigned>((M + 15) / 16));
+        const dim3 grid(static_cast<unsigned>(m_tiles), static_cast<unsigned>(ngrp));
         bw_gemm_nt_q_gated_mma_kernel<<<grid, 128, 0, cs>>>(
             static_cast<const uint8_t*>(A->data), ars,
             static_cast<const uint8_t*>(B->data), B->dtype, b_row_bytes,
@@ -1929,10 +1943,10 @@ extern "C" int bw_rad_gemm_nt_q_gated(const RadArgs* a, RadStream s) {
             ob ? ob->data : nullptr, bw::make_view(ob),
             cfg);
     } else {
+        if (!bw::grid_fits_1d(M * ngrp)) return RAD_E_SHAPE;
         const uint32_t use_smem = (g <= 16384) ? 1u : 0u;
         const size_t smem = use_smem ? static_cast<size_t>(g) * sizeof(uint16_t) : 0u;
-        const unsigned grid = static_cast<unsigned>(M * ngrp);
-        bw_gemm_nt_q_gated_decode_kernel<<<grid, kQuantThreads, smem, cs>>>(
+        bw_gemm_nt_q_gated_decode_kernel<<<static_cast<unsigned>(M * ngrp), kQuantThreads, smem, cs>>>(
             A->data, A->dtype, ars, acs,
             B->data, B->dtype, brs, bcs,
             SA, SB,

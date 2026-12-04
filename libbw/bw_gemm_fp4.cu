@@ -48,7 +48,10 @@ __device__ __forceinline__ void bw_fp4_mma_m16n8k32_e4m3(
 #endif
 }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+/* Optional sm_120a block-scaled MXFP4 MMA (enabled when compiled with sm_120a +
+ * -DRAD_BW_ENABLE_SM120A_MXF4=1). Default sm_120;120-virtual builds execute the bit-exact
+ * E2M1->E4M3 m16n8k32.e4m3 Tensor Core path below with identical FP32 accumulation. */
+#if defined(RAD_BW_ENABLE_SM120A_MXF4) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
 __device__ __forceinline__ void bw_mma_m16n8k64_mxf4_ue8m0(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -56,25 +59,6 @@ __device__ __forceinline__ void bw_mma_m16n8k64_mxf4_ue8m0(
     uint32_t scale_a, uint32_t scale_b) {
     asm volatile(
         "mma.sync.aligned.m16n8k64.row.col.kind::mxf4.block_scale.scale_vec::2X.f32.e2m1.e2m1.f32.ue8m0 "
-        "{%0, %1, %2, %3}, "
-        "{%4, %5, %6, %7}, "
-        "{%8, %9}, "
-        "{%0, %1, %2, %3}, "
-        "%10, {0, 0}, "
-        "%11, {0, 0};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
-          "r"(b0), "r"(b1),
-          "r"(scale_a), "r"(scale_b));
-}
-
-__device__ __forceinline__ void bw_mma_m16n8k64_nvf4_ue4m3(
-    float& d0, float& d1, float& d2, float& d3,
-    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-    uint32_t b0, uint32_t b1,
-    uint32_t scale_a, uint32_t scale_b) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
         "{%0, %1, %2, %3}, "
         "{%4, %5, %6, %7}, "
         "{%8, %9}, "
@@ -237,28 +221,34 @@ __global__ __launch_bounds__(256) void bw_gemm_mxfp4a8_warp_kernel(
         const uint8_t* ar = static_cast<const uint8_t*>(A) + m * ars + ak0;
         const int sub_g = lane >> 3;   /* 0..3: 4 groups per warp step */
         const int slane = lane & 7;    /* 0..7: 4 elements per lane = 32 elements/group */
+        const uint32_t sub_mask = 0xFFu << (lane & 24);
         float acc = 0.0f;
-        for (int64_t gi = sub_g; gi < ngrp; gi += 4) {
-            const int64_t k0 = gi * 32 + slane * 4;
-            const uint8_t* ap = ar + k0;
-            uint32_t a4;
-            if ((reinterpret_cast<uintptr_t>(ap) & 3u) == 0u) {
-                a4 = *reinterpret_cast<const uint32_t*>(ap);
-            } else {
-                a4 = static_cast<uint32_t>(ap[0]) | (static_cast<uint32_t>(ap[1]) << 8)
-                   | (static_cast<uint32_t>(ap[2]) << 16) | (static_cast<uint32_t>(ap[3]) << 24);
+        /* Uniform loop count across all 32 lanes so every warp shuffle is deadlock-free. */
+        for (int64_t gi_base = 0; gi_base < ngrp; gi_base += 4) {
+            const int64_t gi = gi_base + sub_g;
+            float sub = 0.0f;
+            if (gi < ngrp) {
+                const int64_t k0 = gi * 32 + slane * 4;
+                const uint8_t* ap = ar + k0;
+                uint32_t a4;
+                if ((reinterpret_cast<uintptr_t>(ap) & 3u) == 0u) {
+                    a4 = *reinterpret_cast<const uint32_t*>(ap);
+                } else {
+                    a4 = static_cast<uint32_t>(ap[0]) | (static_cast<uint32_t>(ap[1]) << 8)
+                       | (static_cast<uint32_t>(ap[2]) << 16) | (static_cast<uint32_t>(ap[3]) << 24);
+                }
+                const uint8_t* bp = br + (k0 >> 1);
+                const uint16_t b2 = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
+                const uint32_t w4 = bw_math::mxfp4x4_to_e4m3x4(b2);
+                float af0, af1, af2, af3, wf0, wf1, wf2, wf3;
+                bw_fp4_e4m3x4_to_f32x4(a4, af0, af1, af2, af3);
+                bw_fp4_e4m3x4_to_f32x4(w4, wf0, wf1, wf2, wf3);
+                sub = fmaf(af0, wf0, fmaf(af1, wf1, fmaf(af2, wf2, af3 * wf3)));
             }
-            const uint8_t* bp = br + (k0 >> 1);
-            const uint16_t b2 = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
-            const uint32_t w4 = bw_math::mxfp4x4_to_e4m3x4(b2);
-            float af0, af1, af2, af3, wf0, wf1, wf2, wf3;
-            bw_fp4_e4m3x4_to_f32x4(a4, af0, af1, af2, af3);
-            bw_fp4_e4m3x4_to_f32x4(w4, wf0, wf1, wf2, wf3);
-            float sub = fmaf(af0, wf0, fmaf(af1, wf1, fmaf(af2, wf2, af3 * wf3)));
-            sub += __shfl_xor_sync(0xFFFFFFFFu, sub, 4);
-            sub += __shfl_xor_sync(0xFFFFFFFFu, sub, 2);
-            sub += __shfl_xor_sync(0xFFFFFFFFu, sub, 1);
-            if (slane == 0) {
+            sub += __shfl_xor_sync(sub_mask, sub, 4);
+            sub += __shfl_xor_sync(sub_mask, sub, 2);
+            sub += __shfl_xor_sync(sub_mask, sub, 1);
+            if (slane == 0 && gi < ngrp) {
                 const float sa = SA.p ? SA.grp(m, sk0 + (SA.group > 0 ? ((gi * 32) / SA.group) : 0)) : 1.0f;
                 const float sb = SB.grp(n, gi);
                 acc += (sub * sa) * sb;
@@ -497,136 +487,130 @@ __global__ __launch_bounds__(128) void bw_gemm_fp4_w4a4_mma_kernel(
 
     float acc[2][4] = { { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } };
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
-    /* Native sm_120a block-scaled m16n8k64: 8 packed uint32_t (= 64 E2M1 nibbles) per row. */
-    constexpr int S_STRIDE = 12;
-    __shared__ uint32_t sA[BM][S_STRIDE];
-    __shared__ uint32_t sB[BN][S_STRIDE];
-    constexpr int kBlk = kNvfp4 ? 16 : 32;
-    constexpr int kSubPer64 = 64 / kBlk;
-
-    for (int64_t k0 = 0; k0 < K; k0 += 64) {
+#if defined(RAD_BW_ENABLE_SM120A_MXF4) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    if constexpr (!kNvfp4) {
+        /* Hardware sm_120a block-scaled MXFP4 MMA: K = 64 E2M1 nibbles (32 bytes) per step. */
+        constexpr int S_STRIDE = 12;
+        __shared__ uint32_t sA[BM][S_STRIDE];
+        __shared__ uint32_t sB[BN][S_STRIDE];
+        for (int64_t k0 = 0; k0 < K; k0 += 64) {
 #pragma unroll
-        for (int it = 0; it < 2; ++it) {
-            const int idx = tid + it * 128;
-            const int row = idx >> 3;
-            const int dw  = idx & 7;  /* 0..7 -> 4 bytes = 8 E2M1 nibbles */
-            uint32_t va = 0u, vb = 0u;
-            if (m0 + row < M) {
-                const uint8_t* ap = A + (m0 + row) * a_row_bytes + ak0_bytes + (k0 >> 1) + dw * 4;
-                va = static_cast<uint32_t>(ap[0]) | (static_cast<uint32_t>(ap[1]) << 8)
-                   | (static_cast<uint32_t>(ap[2]) << 16) | (static_cast<uint32_t>(ap[3]) << 24);
-            }
-            if (n0 + row < n_end) {
-                const uint8_t* bp = B + (n0 + row) * b_row_bytes + (k0 >> 1) + dw * 4;
-                vb = static_cast<uint32_t>(bp[0]) | (static_cast<uint32_t>(bp[1]) << 8)
-                   | (static_cast<uint32_t>(bp[2]) << 16) | (static_cast<uint32_t>(bp[3]) << 24);
-            }
-            sA[row][dw] = va;
-            sB[row][dw] = vb;
-        }
-        __syncthreads();
-
-        const uint32_t a0 = sA[wm + grp][tg];
-        const uint32_t a1 = sA[wm + grp + 8][tg];
-        const uint32_t a2 = sA[wm + grp][tg + 4];
-        const uint32_t a3 = sA[wm + grp + 8][tg + 4];
-
-        const int64_t g0 = k0 / kBlk;
-        const int64_t sfa_row = m0 + wm + grp + ((tg == 1) ? 8 : 0);
-        uint32_t scale_a = 0u;
-        if (tg < 2 && sfa_row < M) {
-#pragma unroll
-            for (int sb = 0; sb < kSubPer64; ++sb) {
-                scale_a |= static_cast<uint32_t>(SA.grp_u8(sfa_row, sk0 + g0 + sb)) << (sb * 8);
-            }
-        }
-#pragma unroll
-        for (int nh = 0; nh < 2; ++nh) {
-            const uint32_t b0 = sB[wn + nh * 8 + grp][tg];
-            const uint32_t b1 = sB[wn + nh * 8 + grp][tg + 4];
-            const int64_t sfb_row = n0 + wn + nh * 8 + grp;
-            uint32_t scale_b = 0u;
-            if (tg == 0 && sfb_row < n_end) {
-#pragma unroll
-                for (int sb = 0; sb < kSubPer64; ++sb) {
-                    scale_b |= static_cast<uint32_t>(SB.grp_u8(sfb_row, g0 + sb)) << (sb * 8);
+            for (int it = 0; it < 2; ++it) {
+                const int idx = tid + it * 128;
+                const int row = idx >> 3;
+                const int dw  = idx & 7;  /* 0..7 -> 4 bytes = 8 E2M1 nibbles */
+                uint32_t va = 0u, vb = 0u;
+                if (m0 + row < M) {
+                    const uint8_t* ap = A + (m0 + row) * a_row_bytes + ak0_bytes + (k0 >> 1) + dw * 4;
+                    va = static_cast<uint32_t>(ap[0]) | (static_cast<uint32_t>(ap[1]) << 8)
+                       | (static_cast<uint32_t>(ap[2]) << 16) | (static_cast<uint32_t>(ap[3]) << 24);
                 }
+                if (n0 + row < n_end) {
+                    const uint8_t* bp = B + (n0 + row) * b_row_bytes + (k0 >> 1) + dw * 4;
+                    vb = static_cast<uint32_t>(bp[0]) | (static_cast<uint32_t>(bp[1]) << 8)
+                       | (static_cast<uint32_t>(bp[2]) << 16) | (static_cast<uint32_t>(bp[3]) << 24);
+                }
+                sA[row][dw] = va;
+                sB[row][dw] = vb;
             }
-            if constexpr (kNvfp4) {
-                bw_mma_m16n8k64_nvf4_ue4m3(acc[nh][0], acc[nh][1], acc[nh][2], acc[nh][3],
-                                           a0, a1, a2, a3, b0, b1, scale_a, scale_b);
-            } else {
+            __syncthreads();
+
+            const uint32_t a0 = sA[wm + grp][tg];
+            const uint32_t a1 = sA[wm + grp + 8][tg];
+            const uint32_t a2 = sA[wm + grp][tg + 4];
+            const uint32_t a3 = sA[wm + grp + 8][tg + 4];
+
+            const int64_t g0 = k0 / 32;
+            const int64_t sfa_row = m0 + wm + grp + ((tg == 1) ? 8 : 0);
+            uint32_t scale_a = 0u;
+            if (tg < 2 && sfa_row < M) {
+                const uint8_t s0 = SA.p ? SA.grp_u8(sfa_row, sk0 + g0 + 0) : 127u;
+                const uint8_t s1 = SA.p ? SA.grp_u8(sfa_row, sk0 + g0 + 1) : 127u;
+                scale_a = static_cast<uint32_t>(s0) | (static_cast<uint32_t>(s1) << 8);
+            }
+#pragma unroll
+            for (int nh = 0; nh < 2; ++nh) {
+                const uint32_t b0 = sB[wn + nh * 8 + grp][tg];
+                const uint32_t b1 = sB[wn + nh * 8 + grp][tg + 4];
+                const int64_t sfb_row = n0 + wn + nh * 8 + grp;
+                uint32_t scale_b = 0u;
+                if (tg == 0 && sfb_row < n_end) {
+                    const uint8_t s0 = SB.p ? SB.grp_u8(sfb_row, g0 + 0) : 127u;
+                    const uint8_t s1 = SB.p ? SB.grp_u8(sfb_row, g0 + 1) : 127u;
+                    scale_b = static_cast<uint32_t>(s0) | (static_cast<uint32_t>(s1) << 8);
+                }
                 bw_mma_m16n8k64_mxf4_ue8m0(acc[nh][0], acc[nh][1], acc[nh][2], acc[nh][3],
                                            a0, a1, a2, a3, b0, b1, scale_a, scale_b);
             }
+            __syncthreads();
         }
-        __syncthreads();
-    }
-#else
-    /* Forward-compatible sm_120 path: exact E2M1 -> E4M3 unpack + native m16n8k32.e4m3 MMA. */
-    constexpr int kBlk = kNvfp4 ? 16 : 32;
-    constexpr int S_STRIDE = 12;
-    __shared__ uint32_t sA[BM][S_STRIDE];
-    __shared__ uint32_t sB[BN][S_STRIDE];
-    const int64_t ngrp = K / kBlk;
-
-    for (int64_t gi = 0; gi < ngrp; ++gi) {
-        const int64_t k0 = gi * kBlk;
-#pragma unroll
-        for (int it = 0; it < 2; ++it) {
-            const int idx = tid + it * 128;
-            const int row = idx >> 3;
-            const int dw  = idx & 7;  /* 0..7 -> 4 elements */
-            uint32_t va = 0u, vb = 0u;
-            if (dw * 4 < kBlk) {
-                if (m0 + row < M) {
-                    const uint8_t* ap = A + (m0 + row) * a_row_bytes + ak0_bytes + (k0 >> 1) + dw * 2;
-                    const uint16_t a2 = static_cast<uint16_t>(ap[0]) | (static_cast<uint16_t>(ap[1]) << 8);
-                    va = bw_math::mxfp4x4_to_e4m3x4(a2);
-                }
-                if (n0 + row < n_end) {
-                    const uint8_t* bp = B + (n0 + row) * b_row_bytes + (k0 >> 1) + dw * 2;
-                    const uint16_t b2 = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
-                    vb = bw_math::mxfp4x4_to_e4m3x4(b2);
-                }
-            }
-            sA[row][dw] = va;
-            sB[row][dw] = vb;
-        }
-        __syncthreads();
-
-        float sub[2][4] = { { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } };
-        const uint32_t a0 = sA[wm + grp][tg];
-        const uint32_t a1 = sA[wm + grp + 8][tg];
-        const uint32_t a2 = sA[wm + grp][tg + 4];
-        const uint32_t a3 = sA[wm + grp + 8][tg + 4];
-#pragma unroll
-        for (int nh = 0; nh < 2; ++nh) {
-            const uint32_t b0 = sB[wn + nh * 8 + grp][tg];
-            const uint32_t b1 = sB[wn + nh * 8 + grp][tg + 4];
-            bw_fp4_mma_m16n8k32_e4m3(sub[nh][0], sub[nh][1], sub[nh][2], sub[nh][3],
-                                     a0, a1, a2, a3, b0, b1);
-        }
-        __syncthreads();
-
-        const int64_t rm0 = m0 + wm + grp;
-        const int64_t rm1 = rm0 + 8;
-        const float sa0 = (rm0 < M) ? SA.grp(rm0, sk0 + gi) : 0.0f;
-        const float sa1 = (rm1 < M) ? SA.grp(rm1, sk0 + gi) : 0.0f;
-#pragma unroll
-        for (int nh = 0; nh < 2; ++nh) {
-            const int64_t cn0 = n0 + wn + nh * 8 + tg * 2;
-            const int64_t cn1 = cn0 + 1;
-            const float sb0 = (cn0 < n_end) ? SB.grp(cn0, gi) : 0.0f;
-            const float sb1 = (cn1 < n_end) ? SB.grp(cn1, gi) : 0.0f;
-            acc[nh][0] += (sub[nh][0] * sa0) * sb0;
-            acc[nh][1] += (sub[nh][1] * sa0) * sb1;
-            acc[nh][2] += (sub[nh][2] * sa1) * sb0;
-            acc[nh][3] += (sub[nh][3] * sa1) * sb1;
-        }
-    }
+    } else
 #endif
+    {
+        /* Standard sm_120 portable Tensor Core path: exact E2M1 -> E4M3 unpack + m16n8k32.e4m3 MMA.
+         * Supports both MXFP4 (1x32 UE8M0) and signed-E4M3 (1x16) scales with exact libref parity. */
+        constexpr int kBlk = kNvfp4 ? 16 : 32;
+        constexpr int S_STRIDE = 12;
+        __shared__ uint32_t sA[BM][S_STRIDE];
+        __shared__ uint32_t sB[BN][S_STRIDE];
+        const int64_t ngrp = K / kBlk;
+
+        for (int64_t gi = 0; gi < ngrp; ++gi) {
+            const int64_t k0 = gi * kBlk;
+#pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int idx = tid + it * 128;
+                const int row = idx >> 3;
+                const int dw  = idx & 7;  /* 0..7 -> 4 elements */
+                uint32_t va = 0u, vb = 0u;
+                if (dw * 4 < kBlk) {
+                    if (m0 + row < M) {
+                        const uint8_t* ap = A + (m0 + row) * a_row_bytes + ak0_bytes + (k0 >> 1) + dw * 2;
+                        const uint16_t a2 = static_cast<uint16_t>(ap[0]) | (static_cast<uint16_t>(ap[1]) << 8);
+                        va = bw_math::mxfp4x4_to_e4m3x4(a2);
+                    }
+                    if (n0 + row < n_end) {
+                        const uint8_t* bp = B + (n0 + row) * b_row_bytes + (k0 >> 1) + dw * 2;
+                        const uint16_t b2 = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
+                        vb = bw_math::mxfp4x4_to_e4m3x4(b2);
+                    }
+                }
+                sA[row][dw] = va;
+                sB[row][dw] = vb;
+            }
+            __syncthreads();
+
+            float sub[2][4] = { { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } };
+            const uint32_t a0 = sA[wm + grp][tg];
+            const uint32_t a1 = sA[wm + grp + 8][tg];
+            const uint32_t a2 = sA[wm + grp][tg + 4];
+            const uint32_t a3 = sA[wm + grp + 8][tg + 4];
+#pragma unroll
+            for (int nh = 0; nh < 2; ++nh) {
+                const uint32_t b0 = sB[wn + nh * 8 + grp][tg];
+                const uint32_t b1 = sB[wn + nh * 8 + grp][tg + 4];
+                bw_fp4_mma_m16n8k32_e4m3(sub[nh][0], sub[nh][1], sub[nh][2], sub[nh][3],
+                                         a0, a1, a2, a3, b0, b1);
+            }
+            __syncthreads();
+
+            const int64_t rm0 = m0 + wm + grp;
+            const int64_t rm1 = rm0 + 8;
+            const float sa0 = (rm0 < M) ? SA.grp(rm0, sk0 + gi) : 0.0f;
+            const float sa1 = (rm1 < M) ? SA.grp(rm1, sk0 + gi) : 0.0f;
+#pragma unroll
+            for (int nh = 0; nh < 2; ++nh) {
+                const int64_t cn0 = n0 + wn + nh * 8 + tg * 2;
+                const int64_t cn1 = cn0 + 1;
+                const float sb0 = (cn0 < n_end) ? SB.grp(cn0, gi) : 0.0f;
+                const float sb1 = (cn1 < n_end) ? SB.grp(cn1, gi) : 0.0f;
+                acc[nh][0] += (sub[nh][0] * sa0) * sb0;
+                acc[nh][1] += (sub[nh][1] * sa0) * sb1;
+                acc[nh][2] += (sub[nh][2] * sa1) * sb0;
+                acc[nh][3] += (sub[nh][3] * sa1) * sb1;
+            }
+        }
+    }
 
     const int64_t rm0 = m0 + wm + grp;
     const int64_t rm1 = rm0 + 8;
@@ -708,9 +692,10 @@ extern "C" int bw_rad_gemm_mxfp4a8(const RadArgs* a, RadStream s) {
         SA.cs    = as_->stride[as_->rank - 1];
         SA.rblk  = (srows >= M) ? 1 : bw_fp4_grid_block(M, srows);
         SA.group = bw_fp4_grid_block(K, sa_part);
-        SA.e8m0  = ((as_->dtype == RAD_E8M0) || (a_fp4 && as_->dtype == RAD_U8)) ? 1u : 0u;
+        /* Match libref/ref_gemm.cpp:507,515: only RAD_E8M0 decodes as E8M0 for A scales. */
+        SA.e8m0  = (as_->dtype == RAD_E8M0) ? 1u : 0u;
     } else {
-        SA = make_fp4_scales(as_, M, K, a_fp4);
+        SA = make_fp4_scales(as_, M, K, false);
     }
     const BwFp4Scales SB = make_fp4_scales(bs_, N, K, true);
     const int64_t gp = rad_args_geti_or(a, "group", 0);
@@ -719,6 +704,7 @@ extern "C" int bw_rad_gemm_mxfp4a8(const RadArgs* a, RadStream s) {
 
     const int64_t ars = bw_fp4_mat_row_stride(A, acols);
     const int64_t acs = (A->rank >= 2) ? A->stride[A->rank - 1] : 1;
+    if (a_fp4 && (ars & 1) != 0) return RAD_E_STRIDE;
     const int64_t b_row_bytes = K / 2;
 
     bw::drain_stale_error("bw_gemm_mxfp4a8");
@@ -726,16 +712,16 @@ extern "C" int bw_rad_gemm_mxfp4a8(const RadArgs* a, RadStream s) {
     const int64_t sg_mx = (SB.group > 0) ? SB.group : 32;
     const bool coarse_a = (!SA.p || SA.group >= K || (SA.group >= sg_mx && (SA.group % sg_mx) == 0));
 
-    /* 1. Native W4A4 block-scaled FP4 x FP4 Tensor Core MMA (MXFP4 1x32 UE8M0 or NVFP4 1x16 E4M3). */
+    /* 1. Native W4A4 block-scaled FP4 x FP4 Tensor Core MMA (MXFP4 1x32 UE8M0 or 1x16 E4M3). */
     const bool mxfp4_w4a4_ok = a_fp4 && (K % 64) == 0 && SB.group == 32 && SB.e8m0 != 0u &&
-                               SA.group == 32 && (!SA.p || SA.e8m0 != 0u);
+                               ((!SA.p) || (SA.group == 32 && SA.e8m0 != 0u));
     const bool nvfp4_w4a4_ok = a_fp4 && (K % 64) == 0 && SB.group == 16 &&
                                (!SB.p || SB.dt == RAD_F8E4M3) &&
-                               SA.group == 16 && (!SA.p || SA.dt == RAD_F8E4M3);
+                               ((!SA.p) || (SA.group == 16 && SA.dt == RAD_F8E4M3));
     if (M >= 8 && (mxfp4_w4a4_ok || nvfp4_w4a4_ok)) {
         const int64_t bounds[4] = { 0, e1, e2, N };
         const int64_t ntm = (M + 31) / 32;
-        const int64_t a_row_bytes = acols / 2;
+        const int64_t a_row_bytes = ars / 2;
         for (int p = 0; p < parts; ++p) {
             const int64_t nb = bounds[p];
             const int64_t ne = (p == parts - 1) ? N : bounds[p + 1];
@@ -803,8 +789,9 @@ extern "C" int bw_rad_gemm_mxfp4a8(const RadArgs* a, RadStream s) {
     /* 4. Vectorized decode GEMV / arbitrary stride & fine-scale fallback. */
     constexpr int kThreads = 256;
     const int64_t warps = M * N;
-    const unsigned grid = static_cast<unsigned>((warps * 32 + kThreads - 1) / kThreads);
-    bw_gemm_mxfp4a8_warp_kernel<<<grid, kThreads, 0, cs>>>(
+    const int64_t g1d = (warps * 32 + kThreads - 1) / kThreads;
+    if (!bw::grid_fits_1d(g1d)) return RAD_E_SHAPE;
+    bw_gemm_mxfp4a8_warp_kernel<<<static_cast<unsigned>(g1d), kThreads, 0, cs>>>(
         A->data, A->dtype, ars, acs,
         static_cast<const uint8_t*>(B->data), b_row_bytes,
         SA, SB, Y->data, bw::make_view(Y), M, N, K, e1, e2, sa_part);

@@ -1653,12 +1653,11 @@ __global__ __launch_bounds__(128) void bw_moe_gemm_fp8_kernel(
     const int64_t y_cs  = bw::laststride(yv);
     const int64_t as_ls = As ? bw::laststride(asv) : 1;
     const int64_t n_as  = (K_max / grp) >> ag_shift;
-    const int64_t off0  = bw::ld_int(offv.dtype, off, bw::offlin(offv, 0));
 
     for (int idx = tid; idx < m_live * y_n_live; idx += 128) {
         const int r = idx / y_n_live;
         const int c = idx % y_n_live;
-        if (s_exp[r] < 0 && (i0 + r) >= off0)
+        if (s_exp[r] < 0)
             bw::st_dt(yv.dtype, Y, (i0 + r) * y_rs + (y_col0 + c) * y_cs, 0.0f);
     }
 
