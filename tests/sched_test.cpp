@@ -13383,4 +13383,57 @@ TEST(cache_aware_window_promotes_prefix_skippable_vlm_and_skips_parked_middle_wa
         f.commit_plain(7);
         (void)holder;
     }
+
+    /* Part D: Rising-hit 3-element window [O(0), E(64), Y(96)] -> [Y, E, O] on pure-attention
+     * with prefill_room_gate: Y admits, middle entry E (orig_idx == k == 1, yet ahead of O!)
+     * adopts its 64-tok prefix and hits room_wait_. E MUST be classified as promoted and released
+     * (n_computed == 0, no KV sequence, pc_->release called) so O is never blocked/failed. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024,
+                /*windowed=*/false, /*linear=*/false);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        f.cfg.cache_aware_max_skips = 3;
+        CHECK_OK(f.start());
+
+        /* 6 cached blocks (96 tok) + 9 holder blocks (128 tok + 1 decode = 9 blk) = 15/20 = 75%. */
+        f.pc.seed(96);
+        const uint64_t holder = f.submit(128, 16);
+        f.pc.attn = 0;
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+
+        /* Queue [O(cold, 96 tok), E(mid-hit=64, 176 tok -> needs 8 fresh blks, won't fit beside
+         * holder+Y), Y(high-hit=96, 96 tok -> needs 3 fresh blks, fits!)].
+         * Window sorts to [Y (orig=2, k=0), E (orig=1, k=1), O (orig=0, k=2)]. */
+        const uint64_t o_old = f.submit(96, 4);
+        const uint64_t e_mid = f.submit(176, 4);
+        const uint64_t y_top = f.submit(96, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t {
+            if (r.id == y_top) return 96;
+            if (r.id == e_mid) return 64;
+            return 0;
+        };
+        /* lookup() returns 96 for y_top (admits), 64 for e_mid (adopts, then fails room gate). */
+        f.pc.attn = 64;
+
+        const size_t rel_before = f.pc.releases.size();
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(y_top)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(e_mid)->state, (int)ReqState::Waiting);
+        CHECK_EQ((int)f.sch.find(o_old)->state, (int)ReqState::Waiting);
+        /* Critical invariant: E's tentative pure-attention adoption and hold MUST be released! */
+        CHECK_EQ(f.sch.find(e_mid)->n_computed, 0);
+        CHECK(!f.kv.has_sequence(e_mid));
+        bool released_e = false;
+        for (size_t i = rel_before; i < f.pc.releases.size(); ++i)
+            if (f.pc.releases[i] == e_mid) released_e = true;
+        CHECK(released_e);
+        f.commit_plain(7);
+        (void)holder;
+    }
 }

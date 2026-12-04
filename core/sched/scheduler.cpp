@@ -3302,13 +3302,20 @@ const RadBatch* Scheduler::step() {
         admitted_slots_.clear();
         size_t at = 0;
         bool reclaimed_idle_states = false;
-        /* True iff `sl` was actually promoted forward by the cache-aware window (moved ahead of
-         * an earlier ready peer in `cache_win_`). Unmoved skipped middle waiters, demoted front
-         * waiters, and post-window/preempted requests return false and are never torn down. */
+        /* True iff `sl` sits ahead of an earlier ready peer in `cache_win_` (some later entry
+         * `cache_win_[j]` with `j > k` has `orig_idx < cache_win_[k].orig_idx`, which is both
+         * necessary and sufficient for `sl` to move behind an older peer when FIFO order is
+         * restored). Unmoved skipped middle waiters, demoted front waiters, and post-window or
+         * preempted requests return false and are never torn down. */
         auto is_promoted = [&](int32_t sl) -> bool {
             if (!cache_win_active) return false;
-            for (size_t k = 0; k < cache_win_.size(); ++k)
-                if (cache_win_[k].slot == sl) return cache_win_[k].orig_idx > k;
+            for (size_t k = 0; k < cache_win_.size(); ++k) {
+                if (cache_win_[k].slot != sl) continue;
+                const uint32_t oi = cache_win_[k].orig_idx;
+                for (size_t j = k + 1; j < cache_win_.size(); ++j)
+                    if (cache_win_[j].orig_idx < oi) return true;
+                return false;
+            }
             return false;
         };
         auto release_promoted_attempt = [&](SchedReq& ps) {
@@ -3533,22 +3540,17 @@ const RadBatch* Scheduler::step() {
             waiting_.resize(w);
         }
         if (cache_win_active) {
-            /* Charge each bypassed still-waiting ready same-priority peer (verified eligible in
-             * `cache_win_` when the window was built, immune to mid-step `cache_generation()`
-             * bumps and avoiding per-pair EncoderCache lock/lookups) one skip so no request can
-             * starve behind continuous warm arrivals, then restore canonical FIFO order. */
-            auto in_cache_win = [&](int32_t sl) -> bool {
-                for (const CacheWindowEntry& ce : cache_win_)
-                    if (ce.slot == sl) return true;
-                return false;
-            };
+            /* Charge each bypassed still-waiting ready same-priority peer in `cache_win_` one skip
+             * so no request can starve behind continuous warm arrivals, then restore canonical
+             * FIFO order. Iterating `cache_win_` directly is O(|admitted| * W), immune to mid-step
+             * `cache_generation()` bumps, and avoids per-pair EncoderCache lock/lookups; any
+             * admitted or closed entry fails the `ReqState::Waiting` check. */
             for (int32_t adm_slot : admitted_slots_) {
                 const SchedReq& adm = *reqs_[(size_t)adm_slot];
                 if (!adm.req) continue;
                 bool jumped = false;
-                for (int32_t w_slot : waiting_) {
-                    if (!in_cache_win(w_slot)) continue;
-                    SchedReq& ws = *reqs_[(size_t)w_slot];
+                for (const CacheWindowEntry& ce : cache_win_) {
+                    SchedReq& ws = *reqs_[(size_t)ce.slot];
                     if (!ws.req || ws.req->state != ReqState::Waiting || ws.req->n_computed != 0 ||
                         ws.restoring || media_waiting_queued(ws))
                         continue;
