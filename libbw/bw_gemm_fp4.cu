@@ -5,12 +5,11 @@
  *     (`mxfp4a8`, per-128 or per-32 F32/BF16/F16/E8M0 scales) or INT8 / BF16 / F16 / F32 activations,
  *     including ParoQuant 2-part and 3-part fused projections (`pb1`, `pb2`) and ignored `b_ref`.
  *   - W4A4 block-scaled FP4 x FP4 (`A->dtype == RAD_FP4E2M1 && B->dtype == RAD_FP4E2M1`):
- *       * MXFP4 (1x32 UE8M0 scales): native sm_120a `mma.sync.aligned.kind::mxf4.block_scale`
- *         (`m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0`) with bit-exact E2M1->E4M3 `m16n8k32`
- *         Tensor Core execution on forward-compatible `sm_120` targets.
- *       * NVFP4 (1x16 E4M3 scales): native sm_120a `mma.sync.aligned.kind::mxf4nvf4.block_scale`
- *         (`m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3`) with exact E2M1->E4M3 `m16n8k32`
- *         execution on forward-compatible `sm_120` targets.
+ *       * MXFP4 (1x32 UE8M0 scales): opt-in sm_120a `mma.sync.aligned.m16n8k64.row.col.kind::mxf4.block_scale`
+ *         (`scale_vec::2X.f32.e2m1.e2m1.f32.ue8m0`, guarded by `RAD_BW_ENABLE_SM120A_MXF4`) with
+ *         bit-exact E2M1->E4M3 `m16n8k32` Tensor Core execution on `sm_120` targets.
+ *       * NVFP4 (1x16 signed `RAD_F8E4M3` scales): exact E2M1->E4M3 `m16n8k32` Tensor Core
+ *         execution with signed FP8 scale decode matching `libref`.
  *
  * Every by-value kernel argument struct is explicitly zero-padded with static_assert for
  * CUDA Graph `tape_diff` byte-exactness.
@@ -459,11 +458,11 @@ __global__ __launch_bounds__(128) void bw_gemm_mxfp4a8_mma_kernel(
 
 /* Block-scaled W4A4 FP4 x FP4 GEMM kernel: BM=32, BN=32, BK=64 (4 warps, 128 threads).
  *   - kNvfp4 == false: MXFP4 (1x32 UE8M0 block scales)
- *   - kNvfp4 == true:  NVFP4 (1x16 E4M3/UE4M3 block scales)
- * On sm_120a (`__CUDA_ARCH_FEAT_SM120_ALL`), executes native hardware block-scaled
- * `mma.sync.aligned.kind::mxf4[nvf4].block_scale...m16n8k64.row.col.f32.e2m1.e2m1.f32.{ue8m0,ue4m3}`.
- * On generic `sm_120`, unpacks E2M1 -> bit-exact E4M3 and runs native `m16n8k32.e4m3` with exact
- * FP32 block-scale accumulation. */
+ *   - kNvfp4 == true:  NVFP4 (1x16 signed RAD_F8E4M3 block scales)
+ * For MXFP4 on sm_120a when `RAD_BW_ENABLE_SM120A_MXF4` is defined, executes native hardware
+ * `mma.sync.aligned.m16n8k64.row.col.kind::mxf4.block_scale.scale_vec::2X.f32.e2m1.e2m1.f32.ue8m0`.
+ * Otherwise (including all signed-E4M3 NVFP4), unpacks E2M1 -> bit-exact E4M3 and runs native
+ * `m16n8k32.e4m3` with exact FP32 block-scale accumulation. */
 template <bool kNvfp4>
 __global__ __launch_bounds__(128) void bw_gemm_fp4_w4a4_mma_kernel(
     const uint8_t* __restrict__ A, int64_t a_row_bytes,

@@ -474,8 +474,8 @@ TEST(bw_schema_probe_and_struct_zero_padding) {
     /* Verify exact zero-padding byte layout matching all libbw by-value CUDA kernel arg structs
      * (mirrors CUDA Graph tape_diff byte-exactness invariant). */
     struct MirrorScales { const void* p; int64_t rs, cs, group, rblk; uint32_t dt, e8m0; };
-    struct MirrorMoeCls { const void* w; size_t w_s0; int64_t w_rs; const void* s; size_t s_s0; int64_t s_rs, N, K, fc; int64_t srblk; };
-    struct MirrorMoeFp4Cls { const void* w; size_t w_s0; int64_t w_rs; const void* s; size_t s_s0; int64_t s_rs, N, K, fc, ws_e8m0; };
+    struct MirrorMoeCls { const void* w; const void* s; size_t w_s0, s_s0; int64_t N, K, fc, w_rs, s_rs, s_rblk; };
+    struct MirrorMoeFp4Cls { const void* w; const void* s; size_t w_s0, s_s0; int64_t N, K, fc, w_rs, s_rs, ws_e8m0; };
     struct MirrorRmsCfg { int64_t rows, n; float eps, wadd; uint32_t a, b, c, d; };
     struct MirrorGatedCfg { int64_t M, n, K, g, ngrp; float limit; uint32_t act; };
     static_assert(sizeof(MirrorScales) == 48);
@@ -494,8 +494,8 @@ TEST(bw_schema_probe_and_struct_zero_padding) {
         CHECK_EQ(std::memcmp(p1, p2, sizeof(T)), 0);
     };
     check_zero_pad([] { return MirrorScales { nullptr, 1, 2, 32, 1, RAD_F32, 0u }; });
-    check_zero_pad([] { return MirrorMoeCls { nullptr, 0, 128, nullptr, 0, 4, 64, 128, 32, 1 }; });
-    check_zero_pad([] { return MirrorMoeFp4Cls { nullptr, 0, 128, nullptr, 0, 4, 64, 128, 32, 1 }; });
+    check_zero_pad([] { return MirrorMoeCls { nullptr, nullptr, 0, 0, 64, 128, 32, 128, 4, 1 }; });
+    check_zero_pad([] { return MirrorMoeFp4Cls { nullptr, nullptr, 0, 0, 64, 128, 32, 128, 4, 1 }; });
     check_zero_pad([] { return MirrorRmsCfg { 8, 256, 1e-6f, 0.0f, 1u, 0u, 0u, 1u }; });
     check_zero_pad([] { return MirrorGatedCfg { 16, 64, 128, 32, 2, 7.0f, 0u }; });
 }
@@ -1807,8 +1807,9 @@ TEST(mxfp4_decode_non_mult4_ngrp_and_moe_mod4_sorted) {
         const int64_t M_tok = 4, top_k = 2, T = M_tok * top_k;
         const int64_t n_exp = 4, N = 16, K = 64, ng32 = K / 32;
         /* Row 0 is a leading dropped slot before off[0]=1! */
-        std::vector<int32_t> off    = { 1, 3, 5, 6, 8 };
-        std::vector<int32_t> sorted = { -1,  0, 1,  2, 3,  4,  5, 6 };
+        /* off = {0, 2, 4, 5, 7}: tail row 7 is dropped (>= off[4] = 7). */
+        std::vector<int32_t> off    = { 0, 2, 4, 5, 7 };
+        std::vector<int32_t> sorted = { 0, 1,  2, 3,  4,  5, 6,  -1 };
 
         std::vector<uint8_t> A(static_cast<size_t>(T * K));
         std::vector<float>   As(static_cast<size_t>(T * ng32));
@@ -1845,8 +1846,8 @@ TEST(mxfp4_decode_non_mult4_ngrp_and_moe_mod4_sorted) {
         };
         CHECK_EQ(run_ref("moe_gemm_q_mod4", ts, pr), RAD_OK);
 
-        /* Verify leading dropped row 0 (< off[0]) is zeroed by libref (matching bw_moe_fp4.cu). */
-        for (int64_t c = 0; c < N; ++c) CHECK_EQ(Y_ref[static_cast<size_t>(c)], 0.0f);
+        /* Verify trailing dropped row 7 (>= off[4]) is zeroed by libref (matching bw_moe_fp4.cu). */
+        for (int64_t c = 0; c < N; ++c) CHECK_EQ(Y_ref[static_cast<size_t>(7 * N + c)], 0.0f);
         /* Verify active sorted rows match exact 4-class MXFP4 dot product. */
         float max_err = 0.0f;
         for (int e = 0; e < n_exp; ++e) {

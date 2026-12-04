@@ -157,17 +157,6 @@ BW_HD float ue8m0_ceil(float raw) {
     return u32_to_f32(e);
 }
 
-/* Convert a positive power-of-two or arbitrary float to its ceiling UE8M0 code (1..254). */
-BW_HD uint8_t f32_to_ue8m0_ceil_code(float raw) {
-    if (!(raw > 0.0f)) return 127u; /* 2^0 = 1.0 for zero/NaN */
-    if (raw < 1.17549435e-38f) raw = 1.17549435e-38f;
-    const uint32_t bits = f32_to_u32(raw);
-    uint32_t exp = (bits >> 23) & 0xffu;
-    if ((bits & 0x7fffffu) != 0u && exp < 254u) ++exp;
-    if (exp > 254u) exp = 254u;
-    return static_cast<uint8_t>(exp);
-}
-
 /* NVFP4 unsigned E4M3 scale factor (sign bit 0, bias 7, finite values in [0, 448]). */
 BW_HD float ue4m3_to_f32(uint8_t b) {
     return fp8e4m3_to_f32(static_cast<uint8_t>(b & 0x7fu));

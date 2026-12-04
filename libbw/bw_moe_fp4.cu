@@ -131,15 +131,10 @@ __device__ __forceinline__ int32_t fp4_find_expert(const void* off, const bw::Te
     return (row_i >= s0 && row_i < s1) ? lo : -1;
 }
 
-__device__ __forceinline__ int64_t fp4_a_row_bytes(const bw::TensorView& av, int64_t K) {
-    const int64_t rs = (av.rank >= 2) ? av.stride[av.rank - 2] : K;
-    return rs >> 1;
-}
-
 __device__ __forceinline__ uint32_t fp4_load_a_e4m3x4(
-    const void* A, const bw::TensorView& av, int64_t row, int64_t K, int64_t k_col, bool a_contig) {
+    const void* A, const bw::TensorView& av, int64_t row, int64_t a_row_bytes, int64_t K, int64_t k_col, bool a_contig) {
     if (av.dtype == RAD_FP4E2M1) {
-        const uint8_t* p = static_cast<const uint8_t*>(A) + row * fp4_a_row_bytes(av, K) + (k_col >> 1);
+        const uint8_t* p = static_cast<const uint8_t*>(A) + row * a_row_bytes + (k_col >> 1);
         const uint16_t b2 = static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
         return bw_math::mxfp4x4_to_e4m3x4(b2);
     }
@@ -165,7 +160,8 @@ __device__ __forceinline__ float fp4_load_ws(const uint8_t* Sp, uint32_t ws_dt, 
 
 /* Run-aware grouped MXFP4 MoE GEMM kernel (4 warps / 128 threads per 16 sorted rows x 16 cols). */
 __global__ __launch_bounds__(128) void bw_moe_gemm_mxfp4_kernel(
-    const void* A, bw::TensorView av, const void* As, bw::TensorView asv,
+    const void* A, bw::TensorView av, int64_t a_row_bytes,
+    const void* As, bw::TensorView asv, int64_t as_cols,
     BwMoeFp4Cls c0, BwMoeFp4Cls c1, BwMoeFp4Cls c2, BwMoeFp4Cls c3,
     uint32_t ws_dt,
     const void* sorted, bw::TensorView sv,
@@ -224,12 +220,15 @@ __global__ __launch_bounds__(128) void bw_moe_gemm_mxfp4_kernel(
 
     const int64_t y_cs  = bw::laststride(yv);
     const int64_t as_ls = As ? bw::laststride(asv) : 1;
-    const int64_t n_as  = (a_group > 0) ? ((K_max + a_group - 1) / a_group) : 1;
+    const int64_t n_as  = (as_cols > 0) ? as_cols : 1;
+    const int64_t off0  = bw::ld_int(offv.dtype, off, bw::offlin(offv, 0));
 
+    /* Zero dropped rows ONLY at or after off[0] so protected-expert slices (off[0] > 0)
+     * never overwrite rows owned by regular experts. */
     for (int idx = tid; idx < m_live * y_n_live; idx += 128) {
         const int r = idx / y_n_live;
         const int c = idx % y_n_live;
-        if (s_exp[r] < 0)
+        if (s_exp[r] < 0 && (i0 + r) >= off0)
             bw::st_dt(yv.dtype, Y, (i0 + r) * y_rs + (y_col0 + c) * y_cs, 0.0f);
     }
 
@@ -284,12 +283,12 @@ __global__ __launch_bounds__(128) void bw_moe_gemm_mxfp4_kernel(
 
             for (int64_t g32 = static_cast<int64_t>(wid) * 4 + sub_g; g32 < ng32; g32 += kWarps * 4) {
                 const int64_t k_col = g32 * 32 + slane * 4;
-                const uint32_t a4_0 = fp4_load_a_e4m3x4(A, av, ar0, K_max, k_col, a_contig);
+                const uint32_t a4_0 = fp4_load_a_e4m3x4(A, av, ar0, a_row_bytes, K_max, k_col, a_contig);
                 float af0, af1, af2, af3;
                 bw_moe_fp4_e4m3x4_to_f32x4(a4_0, af0, af1, af2, af3);
                 float bf0 = 0.0f, bf1 = 0.0f, bf2 = 0.0f, bf3 = 0.0f;
                 if (rlen > 1) {
-                    const uint32_t a4_1 = fp4_load_a_e4m3x4(A, av, ar1, K_max, k_col, a_contig);
+                    const uint32_t a4_1 = fp4_load_a_e4m3x4(A, av, ar1, a_row_bytes, K_max, k_col, a_contig);
                     bw_moe_fp4_e4m3x4_to_f32x4(a4_1, bf0, bf1, bf2, bf3);
                 }
                 const int64_t as_g = (a_group > 0) ? ((g32 * 32) / a_group) : 0;
@@ -350,7 +349,7 @@ __global__ __launch_bounds__(128) void bw_moe_gemm_mxfp4_kernel(
             if (av.dtype == RAD_FP4E2M1 && a_group == 32 && (Ke % 64) == 0 &&
                 (!As || asv.dtype == RAD_E8M0) && cl.ws_e8m0 != 0) {
                 const int64_t ng64 = Ke / 64;
-                const int64_t a_rb = fp4_a_row_bytes(av, K_max);
+                const int64_t a_rb = a_row_bytes;
                 for (int64_t g64 = wid; g64 < ng64; g64 += kWarps) {
                     const int64_t k0 = g64 * 64;
                     const int64_t g32 = g64 * 2;
@@ -421,7 +420,7 @@ __global__ __launch_bounds__(128) void bw_moe_gemm_mxfp4_kernel(
                         w4 = bw_math::mxfp4x4_to_e4m3x4(b2);
                     }
                     if (row < rlen) {
-                        a4 = fp4_load_a_e4m3x4(A, av, s_arow[r0 + row], K_max, k0 + dw * 4, a_contig);
+                        a4 = fp4_load_a_e4m3x4(A, av, s_arow[r0 + row], a_row_bytes, K_max, k0 + dw * 4, a_contig);
                     }
                     *reinterpret_cast<uint32_t*>(&sm.tile.W[wid][row][dw * 4]) = w4;
                     *reinterpret_cast<uint32_t*>(&sm.tile.A[wid][row][dw * 4]) = a4;
@@ -498,7 +497,7 @@ __global__ __launch_bounds__(128) void bw_moe_gemm_mxfp4_kernel(
                         const int64_t kk = k0 + k;
                         float af;
                         if (av.dtype == RAD_FP4E2M1) {
-                            const uint8_t ab_u = static_cast<const uint8_t*>(A)[ar * fp4_a_row_bytes(av, K_max) + (kk >> 1)];
+                            const uint8_t ab_u = static_cast<const uint8_t*>(A)[ar * a_row_bytes + (kk >> 1)];
                             af = bw::mxfp4_to_f32((kk & 1) ? static_cast<uint8_t>(ab_u >> 4) : static_cast<uint8_t>(ab_u & 0xFu));
                         } else {
                             af = bw::ld_dt(av.dtype, A, ab + kk * as_s);
@@ -631,15 +630,17 @@ static int bw_moe_gemm_mxfp4_impl(const RadArgs* a, int ncls, RadStream s) {
     if (T <= 0 || M <= 0 || rad_tensor_numel(A) < AR * K_max ||
         rad_tensor_numel(sorted) < T || rad_tensor_numel(off) < n_expert + 1)
         return RAD_E_SHAPE;
+    const int64_t a_rs = bw::row_stride(A, K_max);
     if (A->dtype == RAD_FP4E2M1) {
         if (!rad_tensor_is_contiguous(A)) return RAD_E_STRIDE;
-        if (A->rank >= 2 && (A->stride[A->rank - 2] & 1) != 0) return RAD_E_STRIDE;
+        if ((a_rs & 1) != 0) return RAD_E_STRIDE;
     }
+    const int64_t a_row_bytes = a_rs >> 1;
 
     /* Infer activation scale group size from As->shape (matching libref/ref_moe.cpp:529-533). */
     int64_t a_group = K_max;
+    int64_t as_cols = 1;
     if (As) {
-        int64_t as_cols = 0;
         if (As->rank >= 2) {
             if (As->shape[As->rank - 2] < AR) return RAD_E_SHAPE;
             as_cols = As->shape[As->rank - 1];
@@ -667,7 +668,8 @@ static int bw_moe_gemm_mxfp4_impl(const RadArgs* a, int ncls, RadStream s) {
     /* Match libref/ref_moe.cpp:529: only RAD_E8M0 decodes as E8M0 for A scales (never RAD_U8). */
     bw::drain_stale_error("bw_moe_gemm_mxfp4a8");
     bw_moe_gemm_mxfp4_kernel<<<static_cast<unsigned>(n_blocks), 128, 0, bw::to_cuda_stream(s)>>>(
-        A->data, bw::make_view(A), As ? As->data : nullptr, bw::make_view(As),
+        A->data, bw::make_view(A), a_row_bytes,
+        As ? As->data : nullptr, bw::make_view(As), as_cols,
         cls[0], cls[1], cls[2], cls[3], ws_dt,
         sorted->data, bw::make_view(sorted), off->data, bw::make_view(off),
         Y->data, bw::make_view(Y), y_rs,

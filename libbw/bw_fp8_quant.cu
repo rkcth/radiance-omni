@@ -1888,6 +1888,7 @@ extern "C" int bw_rad_gemm_nt_q_gated(const RadArgs* a, RadStream s) {
     const int64_t N = rad_args_geti_or(a, "N", B->rank >= 2 ? B->shape[B->rank - 2] : 0);
     if (K <= 0 || N <= 0 || (N & 1)) return RAD_E_SHAPE;
     if (b_mx && (K % 16) != 0) return RAD_E_SHAPE;
+    if (b_mx && B->rank >= 2 && B->shape[B->rank - 1] != K) return RAD_E_SHAPE;
     if (b_mx && !rad_tensor_is_contiguous(B)) return RAD_E_STRIDE;
     if (A->dtype == RAD_FP4E2M1) {
         if ((K & 1) != 0) return RAD_E_SHAPE;
