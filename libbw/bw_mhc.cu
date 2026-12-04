@@ -294,6 +294,280 @@ __global__ void bw_hc_read_kernel(const void* h, bw::TensorView hv,
     }
 }
 
+/* ================================================================== 2b. Fast multi-CTA coalesced BF16 hc_read
+ *
+ * Eliminates the 1-CTA-at-M=1 bottleneck and 512B-strided uncoalesced `up` loads for Qwen4-35B-A3B
+ * (`hc=4, n=2048, hn=8192, lr=256`):
+ *   - Kernel 1 (norm): grid (hc, rows), 256 threads, coalesced uint4 BF16 -> N_buf[rows, hn]
+ *   - Kernel 2 (down+inj): grid (lr + hc, rows), 128 threads/output, coalesced uint4 -> d_buf[rows, lr] + inj
+ *   - Kernel 3 (up+mix): grid ((n+3)/4, rows), 4 warps/CTA (1 warp/element), 100% coalesced uint4 along lr -> x
+ *   - Kernel 4 (optional quant/rot): grid (max(ngrp_q, ngrp_rq), rows), 256 threads/group -> (q,s,rq,rs)
+ * 100% CUDA Graph safe via `RadArgs::scratch` (0 dynamic allocations).
+ */
+constexpr int64_t kHcReadMaxScratchBytes = 16LL * 1024 * 1024;  /* 16 MiB cap */
+
+static inline int64_t hc_read_align256(int64_t b) {
+    return (b + 255) & ~static_cast<int64_t>(255);
+}
+
+__device__ __forceinline__ float bw_dot8_bf16_u4(uint4 a, uint4 b, float acc) {
+    acc = fmaf(bw::bf16_to_f32(static_cast<uint16_t>(a.x & 0xFFFFu)),
+               bw::bf16_to_f32(static_cast<uint16_t>(b.x & 0xFFFFu)), acc);
+    acc = fmaf(bw::bf16_to_f32(static_cast<uint16_t>(a.x >> 16)),
+               bw::bf16_to_f32(static_cast<uint16_t>(b.x >> 16)), acc);
+    acc = fmaf(bw::bf16_to_f32(static_cast<uint16_t>(a.y & 0xFFFFu)),
+               bw::bf16_to_f32(static_cast<uint16_t>(b.y & 0xFFFFu)), acc);
+    acc = fmaf(bw::bf16_to_f32(static_cast<uint16_t>(a.y >> 16)),
+               bw::bf16_to_f32(static_cast<uint16_t>(b.y >> 16)), acc);
+    acc = fmaf(bw::bf16_to_f32(static_cast<uint16_t>(a.z & 0xFFFFu)),
+               bw::bf16_to_f32(static_cast<uint16_t>(b.z & 0xFFFFu)), acc);
+    acc = fmaf(bw::bf16_to_f32(static_cast<uint16_t>(a.z >> 16)),
+               bw::bf16_to_f32(static_cast<uint16_t>(b.z >> 16)), acc);
+    acc = fmaf(bw::bf16_to_f32(static_cast<uint16_t>(a.w & 0xFFFFu)),
+               bw::bf16_to_f32(static_cast<uint16_t>(b.w & 0xFFFFu)), acc);
+    acc = fmaf(bw::bf16_to_f32(static_cast<uint16_t>(a.w >> 16)),
+               bw::bf16_to_f32(static_cast<uint16_t>(b.w >> 16)), acc);
+    return acc;
+}
+
+__global__ void bw_hc_read_norm_bf16_kernel(const uint16_t* __restrict__ h,
+                                            const void* __restrict__ w, uint32_t w_dt,
+                                            uint16_t* __restrict__ n_buf,
+                                            int64_t rows, int64_t n, int64_t hc,
+                                            float eps, float wadd) {
+    const int64_t c = static_cast<int64_t>(blockIdx.x);
+    const int64_t r = static_cast<int64_t>(blockIdx.y);
+    if (c >= hc || r >= rows) return;
+
+    const int64_t hn   = hc * n;
+    const int64_t n8   = n >> 3;
+    const uint4*  hp   = reinterpret_cast<const uint4*>(h + r * hn + c * n);
+    uint4*        np   = reinterpret_cast<uint4*>(n_buf + r * hn + c * n);
+
+    double ss = 0.0;
+    for (int64_t i8 = threadIdx.x; i8 < n8; i8 += 256) {
+        const uint4 v = hp[i8];
+        const double f0 = static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(v.x & 0xFFFFu)));
+        const double f1 = static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(v.x >> 16)));
+        const double f2 = static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(v.y & 0xFFFFu)));
+        const double f3 = static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(v.y >> 16)));
+        const double f4 = static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(v.z & 0xFFFFu)));
+        const double f5 = static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(v.z >> 16)));
+        const double f6 = static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(v.w & 0xFFFFu)));
+        const double f7 = static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(v.w >> 16)));
+        ss += f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3 + f4 * f4 + f5 * f5 + f6 * f6 + f7 * f7;
+    }
+    ss = bw::block_sum_f64<256>(ss);
+    const float sc = rsqrtf(static_cast<float>(ss / static_cast<double>(n)) + eps);
+
+    if (w_dt == RAD_BF16) {
+        const uint4* wp = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(w) + c * n);
+        auto norm2 = [&](uint32_t hu, uint32_t wu) -> uint32_t {
+            const float h0 = bw::bf16_to_f32(static_cast<uint16_t>(hu & 0xFFFFu));
+            const float h1 = bw::bf16_to_f32(static_cast<uint16_t>(hu >> 16));
+            const float w0 = bw::bf16_to_f32(static_cast<uint16_t>(wu & 0xFFFFu)) + wadd;
+            const float w1 = bw::bf16_to_f32(static_cast<uint16_t>(wu >> 16)) + wadd;
+            return static_cast<uint32_t>(bw::f32_to_bf16(h0 * sc * w0)) |
+                   (static_cast<uint32_t>(bw::f32_to_bf16(h1 * sc * w1)) << 16);
+        };
+        for (int64_t i8 = threadIdx.x; i8 < n8; i8 += 256) {
+            const uint4 hv = hp[i8];
+            const uint4 wv = wp[i8];
+            np[i8] = make_uint4(norm2(hv.x, wv.x), norm2(hv.y, wv.y),
+                                norm2(hv.z, wv.z), norm2(hv.w, wv.w));
+        }
+    } else {
+        const float4* wp = reinterpret_cast<const float4*>(static_cast<const float*>(w) + c * n);
+        auto norm2f = [&](uint32_t hu, float w0, float w1) -> uint32_t {
+            const float h0 = bw::bf16_to_f32(static_cast<uint16_t>(hu & 0xFFFFu));
+            const float h1 = bw::bf16_to_f32(static_cast<uint16_t>(hu >> 16));
+            return static_cast<uint32_t>(bw::f32_to_bf16(h0 * sc * (w0 + wadd))) |
+                   (static_cast<uint32_t>(bw::f32_to_bf16(h1 * sc * (w1 + wadd))) << 16);
+        };
+        for (int64_t i8 = threadIdx.x; i8 < n8; i8 += 256) {
+            const uint4  hv  = hp[i8];
+            const float4 wf0 = wp[i8 * 2 + 0];
+            const float4 wf1 = wp[i8 * 2 + 1];
+            np[i8] = make_uint4(norm2f(hv.x, wf0.x, wf0.y), norm2f(hv.y, wf0.z, wf0.w),
+                                norm2f(hv.z, wf1.x, wf1.y), norm2f(hv.w, wf1.z, wf1.w));
+        }
+    }
+}
+
+__global__ void bw_hc_read_down_inj_bf16_kernel(const uint16_t* __restrict__ n_buf,
+                                                const uint16_t* __restrict__ down,
+                                                const uint16_t* __restrict__ injw,
+                                                float* __restrict__ d_buf,
+                                                void* __restrict__ inj, bw::TensorView iv,
+                                                int64_t rows, int64_t hn, int64_t hc, int64_t lr) {
+    const int64_t j = static_cast<int64_t>(blockIdx.x);
+    const int64_t r = static_cast<int64_t>(blockIdx.y);
+    const int64_t total_out = lr + ((injw && inj) ? hc : 0);
+    if (j >= total_out || r >= rows) return;
+
+    const int64_t hn8 = hn >> 3;
+    const uint4*  np  = reinterpret_cast<const uint4*>(n_buf + r * hn);
+    const uint4*  wp  = (j < lr)
+                            ? reinterpret_cast<const uint4*>(down + j * hn)
+                            : reinterpret_cast<const uint4*>(injw + (j - lr) * hn);
+
+    float acc = 0.0f;
+    for (int64_t i8 = threadIdx.x; i8 < hn8; i8 += 128) {
+        acc = bw_dot8_bf16_u4(np[i8], wp[i8], acc);
+    }
+    acc = bw::block_sum_f32<128>(acc);
+
+    if (threadIdx.x == 0) {
+        const float inv_hc = 1.0f / static_cast<float>(hc);
+        if (j < lr) {
+            d_buf[r * lr + j] = bw::round_dt(RAD_BF16, bw_mhc_silu(acc * inv_hc));
+        } else {
+            const int64_t c = j - lr;
+            bw::st_dt(iv.dtype, inj, bw::rowoff(iv, r, hc) + c * bw::laststride(iv),
+                      2.0f * bw_mhc_sigmoid(acc * inv_hc));
+        }
+    }
+}
+
+__global__ void bw_hc_read_up_mix_bf16_kernel(const uint16_t* __restrict__ n_buf,
+                                              const float* __restrict__ d_buf,
+                                              const uint16_t* __restrict__ up,
+                                              uint16_t* __restrict__ x,
+                                              int64_t rows, int64_t n, int64_t hc, int64_t lr) {
+    const int64_t r = static_cast<int64_t>(blockIdx.y);
+    const int wid   = threadIdx.x >> 5;
+    const int lane  = threadIdx.x & 31;
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * 4 + wid;
+    if (r >= rows || i >= n) return;
+
+    const int64_t hn  = hc * n;
+    const int64_t lr8 = lr >> 3;  /* lr <= 512 => lr8 <= 64 => <= 2 chunks per lane! */
+    const float4* dr4 = reinterpret_cast<const float4*>(d_buf + r * lr);
+
+    /* Cache this lane's `d` elements directly in registers ONCE (0 SMEM, 0 bank conflicts, 0 syncs!). */
+    const bool has0 = (lane < lr8);
+    const bool has1 = (lane + 32 < lr8);
+    float4 d0a { 0.0f, 0.0f, 0.0f, 0.0f }, d0b { 0.0f, 0.0f, 0.0f, 0.0f };
+    float4 d1a { 0.0f, 0.0f, 0.0f, 0.0f }, d1b { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (has0) {
+        d0a = dr4[lane * 2 + 0];
+        d0b = dr4[lane * 2 + 1];
+    }
+    if (has1) {
+        d1a = dr4[(lane + 32) * 2 + 0];
+        d1b = dr4[(lane + 32) * 2 + 1];
+    }
+
+    auto dot8_reg = [](float4 da, float4 db, uint4 uv, float gv) -> float {
+        gv = fmaf(da.x, bw::bf16_to_f32(static_cast<uint16_t>(uv.x & 0xFFFFu)), gv);
+        gv = fmaf(da.y, bw::bf16_to_f32(static_cast<uint16_t>(uv.x >> 16)),      gv);
+        gv = fmaf(da.z, bw::bf16_to_f32(static_cast<uint16_t>(uv.y & 0xFFFFu)), gv);
+        gv = fmaf(da.w, bw::bf16_to_f32(static_cast<uint16_t>(uv.y >> 16)),      gv);
+        gv = fmaf(db.x, bw::bf16_to_f32(static_cast<uint16_t>(uv.z & 0xFFFFu)), gv);
+        gv = fmaf(db.y, bw::bf16_to_f32(static_cast<uint16_t>(uv.z >> 16)),      gv);
+        gv = fmaf(db.z, bw::bf16_to_f32(static_cast<uint16_t>(uv.w & 0xFFFFu)), gv);
+        gv = fmaf(db.w, bw::bf16_to_f32(static_cast<uint16_t>(uv.w >> 16)),      gv);
+        return gv;
+    };
+
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    float acc = 0.0f;
+
+    for (int64_t c = 0; c < hc; ++c) {
+        const int64_t row = c * n + i;
+        const uint4* up_row = reinterpret_cast<const uint4*>(up + row * lr);
+        float gv = 0.0f;
+        if (has0) gv = dot8_reg(d0a, d0b, up_row[lane], gv);
+        if (has1) gv = dot8_reg(d1a, d1b, up_row[lane + 32], gv);
+        gv = bw::warp_sum_f32(gv);
+        if (lane == 0) {
+            const float g_r = bw::round_dt(RAD_BF16, bw_mhc_sigmoid(gv));
+            acc = fmaf(g_r, bw::bf16_to_f32(n_buf[r * hn + row]), acc);
+        }
+    }
+    if (lane == 0) {
+        x[r * n + i] = bw::f32_to_bf16(acc * inv_hc);
+    }
+}
+
+__global__ void bw_hc_read_quant_kernel(const void* x, bw::TensorView xv,
+                                        void* q, bw::TensorView qv,
+                                        void* sc_out, bw::TensorView sv,
+                                        void* rq, bw::TensorView rqv,
+                                        void* rsc_out, bw::TensorView rsv,
+                                        int64_t rows, int64_t n, int64_t g, int64_t rg) {
+    const int64_t gi = static_cast<int64_t>(blockIdx.x);
+    const int64_t r  = static_cast<int64_t>(blockIdx.y);
+    if (r >= rows) return;
+
+    __shared__ float s_buf[256];
+    __shared__ float s_qred[2];
+
+    const int64_t xb = bw::rowoff(xv, r, n), xs = bw::laststride(xv);
+
+    if (q && sc_out && g > 0) {
+        const int64_t ngrp = (n + g - 1) / g;
+        if (gi < ngrp) {
+            const int64_t qb = bw::rowoff(qv, r, n), qs = bw::laststride(qv);
+            const int64_t sb = bw::rowoff(sv, r, ngrp), ss = bw::laststride(sv);
+            const float qmax = (qv.dtype == RAD_I8) ? 127.0f : 448.0f;
+            const int64_t k0  = gi * g;
+            const int64_t len = (k0 + g < n) ? g : (n - k0);
+            if (len <= 256) {
+                for (int i = threadIdx.x; i < static_cast<int>(len); i += 256)
+                    s_buf[i] = bw::ld_dt(xv.dtype, x, xb + (k0 + i) * xs);
+                __syncthreads();
+                const float sc = bw_q8_quant_store<256>(s_buf, static_cast<int>(len), qmax,
+                                                        q, qv.dtype, qb, qs, k0, s_qred);
+                if (threadIdx.x == 0) bw::st_dt(sv.dtype, sc_out, sb + gi * ss, sc);
+                __syncthreads();
+            } else {
+                float am = 0.0f;
+                for (int64_t i = threadIdx.x; i < len; i += 256) {
+                    const float v = fabsf(bw::ld_dt(xv.dtype, x, xb + (k0 + i) * xs));
+                    if (v > am) am = v;
+                }
+                const float mx  = bw::block_max_f32<256>(am);
+                const float sc  = (mx > 0.0f) ? (mx * (1.0f / qmax)) : 1.0f;
+                float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                if (!isfinite(inv)) inv = 0.0f;
+                for (int64_t i = threadIdx.x; i < len; i += 256) {
+                    const float v = bw::ld_dt(xv.dtype, x, xb + (k0 + i) * xs);
+                    float c = v * inv;
+                    if (c > qmax)  c = qmax;
+                    if (c < -qmax) c = -qmax;
+                    if (qv.dtype == RAD_I8) {
+                        const float qv_f = isnan(c) ? 0.0f : rintf(c);
+                        static_cast<int8_t*>(q)[qb + (k0 + i) * qs] = static_cast<int8_t>(qv_f);
+                    } else {
+                        bw::st_dt(qv.dtype, q, qb + (k0 + i) * qs, c);
+                    }
+                }
+                if (threadIdx.x == 0) bw::st_dt(sv.dtype, sc_out, sb + gi * ss, sc);
+                __syncthreads();
+            }
+        }
+    }
+
+    if (rq && rsc_out && rg > 0 && rg <= 256) {
+        const int64_t rgrp = n / rg;
+        if (gi < rgrp) {
+            const int64_t rqb = bw::rowoff(rqv, r, n), rqs = bw::laststride(rqv);
+            const int64_t rsb = bw::rowoff(rsv, r, rgrp), rss = bw::laststride(rsv);
+            const float qmax = (rqv.dtype == RAD_I8) ? 127.0f : 448.0f;
+            const int64_t k0 = gi * rg;
+            for (int i = threadIdx.x; i < static_cast<int>(rg); i += 256)
+                s_buf[i] = bw::ld_dt(xv.dtype, x, xb + (k0 + i) * xs);
+            __syncthreads();
+            bw_mhc_fwht_smem(s_buf, static_cast<int>(rg));
+            const float sc = bw_q8_quant_store<256>(s_buf, static_cast<int>(rg), qmax,
+                                                    rq, rqv.dtype, rqb, rqs, k0, s_qred);
+            if (threadIdx.x == 0) bw::st_dt(rsv.dtype, rsc_out, rsb + gi * rss, sc);
+            __syncthreads();
+        }
+    }
+}
+
 /* ================================================================== 3. mHC kernels */
 
 __device__ void bw_mhc_sinkhorn_finish(const float* coeff,
@@ -713,6 +987,26 @@ extern "C" int bw_rad_hc_write(const RadArgs* a, RadStream s) {
     return bw::check_cuda(cudaGetLastError());
 }
 
+extern "C" int64_t bw_rad_hc_read_scratch(const RadArgs* a) {
+    if (!a) return 0;
+    const int64_t n  = rad_args_geti_or(a, "n", 0);
+    const int64_t hc = rad_args_geti_or(a, "hc", 0);
+    const int64_t lr = rad_args_geti_or(a, "lowrank", 0);
+    if (n <= 0 || hc <= 1 || hc > 16 || lr <= 0 || lr > 512) return 0;
+    if ((n & 7) != 0 || (lr & 7) != 0) return 0;
+
+    int64_t m_cap = rad_args_geti_or(a, "M", 128);
+    if (m_cap <= 0) m_cap = 128;
+    const int64_t hn = hc * n;
+    const int64_t per_row = hn * 2 + lr * 4;
+    if (per_row <= 0) return 0;
+    int64_t max_rows = (kHcReadMaxScratchBytes - 512) / per_row;
+    if (max_rows < 1) return 0;
+    const int64_t rows = (m_cap < max_rows) ? m_cap : max_rows;
+    const int64_t need = hc_read_align256(rows * hn * 2) + hc_read_align256(rows * lr * 4);
+    return (need <= kHcReadMaxScratchBytes) ? need : 0;
+}
+
 extern "C" int bw_rad_hc_read(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 6) return RAD_E_INVAL;
     const RadTensor* h    = rad_arg_in(a, 0);
@@ -772,13 +1066,70 @@ extern "C" int bw_rad_hc_read(const RadArgs* a, RadStream s) {
             return RAD_E_SHAPE;
     }
 
+    bw::drain_stale_error("bw_hc_read");
+    cudaStream_t cs = bw::to_cuda_stream(s);
+
+    const int64_t sc_n_bytes = hc_read_align256(rows * hn * 2);
+    const int64_t sc_d_bytes = hc_read_align256(rows * lr * 4);
+    const int64_t sc_need    = sc_n_bytes + sc_d_bytes;
+    const bool fast_bf16_ok  =
+        a->scratch && a->scratch_bytes >= sc_need && bw::is_aligned16(a->scratch) &&
+        rows > 0 && rows <= 65535 && lr > 0 && lr <= 512 &&
+        (!rq || (rg > 0 && rg <= 256 && (rg & (rg - 1)) == 0 && (n % rg) == 0)) &&
+        h->dtype == RAD_BF16 && (w->dtype == RAD_BF16 || w->dtype == RAD_F32) &&
+        down->dtype == RAD_BF16 && up->dtype == RAD_BF16 && x->dtype == RAD_BF16 &&
+        (!injw || injw->dtype == RAD_BF16) &&
+        bw::is_contig_tensor(h) && bw::is_contig_tensor(w) &&
+        bw::is_contig_tensor(down) && bw::is_contig_tensor(up) && bw::is_contig_tensor(x) &&
+        (!injw || bw::is_contig_tensor(injw)) &&
+        bw::is_aligned16(h->data) && bw::is_aligned16(w->data) &&
+        bw::is_aligned16(down->data) && bw::is_aligned16(up->data) &&
+        (!injw || bw::is_aligned16(injw->data)) &&
+        (n & 7) == 0 && (lr & 7) == 0;
+
+    if (fast_bf16_ok) {
+        uint16_t* n_buf = static_cast<uint16_t*>(a->scratch);
+        float*    d_buf = reinterpret_cast<float*>(static_cast<uint8_t*>(a->scratch) + sc_n_bytes);
+        const dim3 g_norm(static_cast<unsigned>(hc), static_cast<unsigned>(rows));
+        bw_hc_read_norm_bf16_kernel<<<g_norm, 256, 0, cs>>>(
+            static_cast<const uint16_t*>(h->data), w->data, w->dtype,
+            n_buf, rows, n, hc, eps, wadd);
+
+        const int64_t out_cnt = lr + ((injw && inj) ? hc : 0);
+        const dim3 g_down(static_cast<unsigned>(out_cnt), static_cast<unsigned>(rows));
+        bw_hc_read_down_inj_bf16_kernel<<<g_down, 128, 0, cs>>>(
+            n_buf, static_cast<const uint16_t*>(down->data),
+            injw ? static_cast<const uint16_t*>(injw->data) : nullptr,
+            d_buf, inj ? inj->data : nullptr, bw::make_view(inj),
+            rows, hn, hc, lr);
+
+        const dim3 g_up(static_cast<unsigned>((n + 3) / 4), static_cast<unsigned>(rows));
+        bw_hc_read_up_mix_bf16_kernel<<<g_up, 128, 0, cs>>>(
+            n_buf, d_buf, static_cast<const uint16_t*>(up->data),
+            static_cast<uint16_t*>(x->data), rows, n, hc, lr);
+
+        const int64_t ngrp_q  = (q && sc && g > 0) ? ((n + g - 1) / g) : 0;
+        const int64_t ngrp_rq = (rq && rsc && rg > 0) ? (n / rg) : 0;
+        const int64_t ngrp_mx = (ngrp_q > ngrp_rq) ? ngrp_q : ngrp_rq;
+        if (ngrp_mx > 0) {
+            const dim3 g_q(static_cast<unsigned>(ngrp_mx), static_cast<unsigned>(rows));
+            bw_hc_read_quant_kernel<<<g_q, 256, 0, cs>>>(
+                x->data, bw::make_view(x),
+                q ? q->data : nullptr, bw::make_view(q),
+                sc ? sc->data : nullptr, bw::make_view(sc),
+                rq ? rq->data : nullptr, bw::make_view(rq),
+                rsc ? rsc->data : nullptr, bw::make_view(rsc),
+                rows, n, g, rg);
+        }
+        return bw::check_cuda(cudaGetLastError());
+    }
+
     const size_t elem_b = (h->dtype == RAD_F32) ? 4u : 2u;
     const size_t n_bytes = static_cast<size_t>(hn) * elem_b;
     const int cache_n_smem = (n_bytes <= 32768u) ? 1 : 0;
     const size_t dyn_smem  = cache_n_smem ? n_bytes : 0u;
 
-    bw::drain_stale_error("bw_hc_read");
-    bw_hc_read_kernel<256><<<static_cast<unsigned>(rows), 256, dyn_smem, bw::to_cuda_stream(s)>>>(
+    bw_hc_read_kernel<256><<<static_cast<unsigned>(rows), 256, dyn_smem, cs>>>(
         h->data, bw::make_view(h), w->data, bw::make_view(w),
         down->data, bw::make_view(down), up->data, bw::make_view(up),
         injw ? injw->data : nullptr, bw::make_view(injw),

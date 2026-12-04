@@ -92,12 +92,13 @@ void     bw_mla_lt_cache_clear (void);
 void     bw_gemm_shutdown      (void);
 
 /* Quantized GEMM & dequant (bw_iqr.cu) */
-int bw_rad_dequant_w4     (const RadArgs*, RadStream);
-int bw_rad_gemm_iqr       (const RadArgs*, RadStream);
-int bw_rad_gemm_i8a8      (const RadArgs*, RadStream);
-int bw_rad_gemm_w2a8      (const RadArgs*, RadStream);
-int bw_rad_gemm_w8a8      (const RadArgs*, RadStream);
-int bw_rad_logits_gemm_i8 (const RadArgs*, RadStream);
+int     bw_rad_dequant_w4       (const RadArgs*, RadStream);
+int64_t bw_rad_gemm_iqr_scratch (const RadArgs*);
+int     bw_rad_gemm_iqr         (const RadArgs*, RadStream);
+int     bw_rad_gemm_i8a8        (const RadArgs*, RadStream);
+int     bw_rad_gemm_w2a8        (const RadArgs*, RadStream);
+int     bw_rad_gemm_w8a8        (const RadArgs*, RadStream);
+int     bw_rad_logits_gemm_i8   (const RadArgs*, RadStream);
 
 /* Host weight layout / relayout / unrelayout hooks (bw_iqr_layout.cpp) */
 int bw_rad_layout_iqr           (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
@@ -169,8 +170,9 @@ int bw_rad_hc_cast_add        (const RadArgs*, RadStream);
 int bw_rad_hc_token_gate_eval (const RadArgs*, RadStream);
 
 /* Hyper-Connections (hc=4) & mHC (bw_mhc.cu) */
-int bw_rad_hc_enter        (const RadArgs*, RadStream);
-int bw_rad_hc_read         (const RadArgs*, RadStream);
+int     bw_rad_hc_enter        (const RadArgs*, RadStream);
+int64_t bw_rad_hc_read_scratch (const RadArgs*);
+int     bw_rad_hc_read         (const RadArgs*, RadStream);
 int bw_rad_hc_write        (const RadArgs*, RadStream);
 int bw_rad_mhc_pre         (const RadArgs*, RadStream);
 int bw_rad_mhc_pre_partial (const RadArgs*, RadStream);

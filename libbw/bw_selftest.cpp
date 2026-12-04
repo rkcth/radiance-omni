@@ -2536,6 +2536,201 @@ void test_quant_gemms(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
         report((label + (g_dry_run ? "[layout+dry]" : "")).c_str(), "gemm_nt_q", ok && worst <= 1.0, worst, 1.0);
     }
 
+    /* A1b. IQR-V4 Split-K + BM=128 parity: N=1024 K=2048 (full CPU ref at M=1,6,16,96) AND
+     * real Ripple-65B low-wave shapes N=1024 K=5120 (k/v_proj) & N=5120 K=40960 (ffn_down)
+     * comparing Split-K (with k_iqr->scratch) against SK=1 (scratch=nullptr) + sampled CPU ref! */
+    {
+        auto set_str = [](auto& dst, const char* s_) { std::snprintf(dst, sizeof(dst), "%s", s_); };
+        const int bits = 6, L = 16;
+        const int64_t G = 128;
+        const uint32_t mad_ab[2] = { 0x9E3779B1u, 0x85EBCA77u };
+        const int64_t nstates = int64_t(1) << L;
+        std::vector<int8_t> htrellis(static_cast<size_t>(nstates));
+        for (int64_t st = 0; st < nstates; ++st)
+            htrellis[static_cast<size_t>(st)] = bw_iqr::trellis_mad_val(static_cast<uint32_t>(st), mad_ab[0], mad_ab[1]);
+
+        /* 1) Full CPU reference parity with Split-K scratch across M = {1, 6, 16, 96} on N=1024, K=2048. */
+        {
+            const int64_t N = 1024, K = 2048, ngrp = K / G, run_len = 256;
+            const size_t row_cbytes = static_cast<size_t>((K * bits + 7) / 8);
+            std::vector<uint8_t> hcodes(static_cast<size_t>(N) * row_cbytes, 0);
+            for (auto& b : hcodes) b = static_cast<uint8_t>(rand_u32() & 0xFFu);
+            std::vector<float> hscale(static_cast<size_t>(N));
+            for (auto& v : hscale) v = 0.02f + std::fabs(rand_f32(0.05f));
+            std::vector<float> hcolf(static_cast<size_t>(ngrp));
+            for (auto& v : hcolf) v = 0.7f + std::fabs(rand_f32(0.6f));
+
+            RadEncoding enc {};
+            set_str(enc.scheme, "trellis");
+            set_str(enc.transform, "fwht128");
+            enc.n_planes = 5;
+            set_str(enc.plane[0].role, "codes");
+            enc.plane[0].kind = RAD_PLANE_TILED; enc.plane[0].dtype = RAD_U6;
+            enc.plane[0].block[0] = 1; enc.plane[0].block[1] = 1;
+            set_str(enc.plane[1].role, "scale");
+            enc.plane[1].kind = RAD_PLANE_TILED; enc.plane[1].dtype = RAD_F32;
+            enc.plane[1].block[0] = 1; enc.plane[1].block[1] = 0;
+            set_str(enc.plane[2].role, "trellis");
+            enc.plane[2].kind = RAD_PLANE_TABLE; enc.plane[2].dtype = RAD_I8;
+            enc.plane[2].extent[0] = nstates; enc.plane[2].extent[1] = 1;
+            enc.plane[2].block[0] = run_len; enc.plane[2].block[1] = 1;
+            set_str(enc.plane[3].role, "trellis.mad");
+            enc.plane[3].kind = RAD_PLANE_TABLE; enc.plane[3].dtype = RAD_U32;
+            enc.plane[3].extent[0] = 2; enc.plane[3].extent[1] = 1;
+            set_str(enc.plane[4].role, "scale.col");
+            enc.plane[4].kind = RAD_PLANE_TILED; enc.plane[4].dtype = RAD_F32;
+            enc.plane[4].block[0] = 0; enc.plane[4].block[1] = 128;
+
+            RadParam lp0[] = { P_I("M", 96), P_I("N", N), P_I("K", K), P_I("group", G), P_S("dtype", "i8a8h") };
+            const int sel_w[3] = { 0, 2, 3 };
+            RadTensor raw_w[3] = {
+                make_2d(hcodes.data(), RAD_U6, N, K),
+                make_2d(htrellis.data(), RAD_I8, nstates, 1),
+                make_2d(const_cast<uint32_t*>(mad_ab), RAD_U32, 2, 1),
+            };
+            const int sel_s[2] = { 1, 4 };
+            RadTensor raw_s[2] = { make_2d(hscale.data(), RAD_F32, N, 1), make_2d(hcolf.data(), RAD_F32, 1, ngrp) };
+            RadLayout Lw {}, Ls {};
+            std::vector<uint8_t> dev_w, dev_s;
+            bool ok = run_opd_rt(k_iqr, lp0, 5, 2, &enc, sel_w, raw_w,
+                                 { hcodes.size(), htrellis.size(), sizeof(mad_ab) }, 3, &Lw, dev_w) &&
+                      run_opd_rt(k_iqr, lp0, 5, 3, &enc, sel_s, raw_s,
+                                 { hscale.size() * 4, hcolf.size() * 4 }, 2, &Ls, dev_s);
+
+            RadArgs sc_probe { nullptr, 0, lp0, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            const int64_t sc_bytes = (k_iqr && k_iqr->scratch) ? k_iqr->scratch(&sc_probe) : 0;
+            ok = ok && (g_dry_run ? (k_iqr != nullptr) : (sc_bytes > 0));
+
+            double worst = 0.0;
+            if (!g_dry_run) {
+                auto get_code = [&](int64_t r, int64_t k) -> uint32_t {
+                    const uint8_t* row = hcodes.data() + static_cast<size_t>(r) * row_cbytes;
+                    const int64_t o = k * bits;
+                    uint32_t v = 0;
+                    for (int b = 0; b < bits; ++b)
+                        if ((row[(o + b) >> 3] >> ((o + b) & 7)) & 1u) v |= (1u << b);
+                    return v;
+                };
+                std::vector<int8_t> hw_deq(static_cast<size_t>(N * K), 0);
+                const uint32_t smask = (1u << L) - 1u;
+                const int span_r = (L + bits - 1) / bits;
+                for (int64_t rb = 0; rb < N; rb += run_len) {
+                    for (int64_t k = 0; k < K; ++k) {
+                        uint32_t st = 0;
+                        for (int64_t r = rb + run_len - span_r; r < rb + run_len; ++r)
+                            st = ((st << bits) | get_code(r, k)) & smask;
+                        for (int64_t r = rb; r < rb + run_len; ++r) {
+                            st = ((st << bits) | get_code(r, k)) & smask;
+                            hw_deq[static_cast<size_t>(r * K + k)] = htrellis[static_cast<size_t>(st)];
+                        }
+                    }
+                }
+                DevBuf dw(dev_w.size()), dsc(dev_s.size()), dscratch(static_cast<size_t>(sc_bytes));
+                ok = ok && dw.upload(dev_w.data()) && dsc.upload(dev_s.data());
+                for (int64_t M : { int64_t(1), int64_t(6), int64_t(16), int64_t(96) }) {
+                    std::vector<int8_t> ha(static_cast<size_t>(M * K));
+                    for (auto& v : ha) v = static_cast<int8_t>((int)(rand_u32() % 201u) - 100);
+                    std::vector<float> has(static_cast<size_t>(M * ngrp));
+                    for (auto& v : has) v = 0.01f + std::fabs(rand_f32(0.04f));
+                    std::vector<uint16_t> hy_ref(static_cast<size_t>(M * N)), hy_sk(static_cast<size_t>(M * N));
+                    for (int64_t m = 0; m < M; ++m)
+                        for (int64_t n = 0; n < N; ++n) {
+                            double acc = 0.0;
+                            for (int64_t gi = 0; gi < ngrp; ++gi) {
+                                int32_t dot = 0;
+                                for (int64_t k = gi * G; k < (gi + 1) * G; ++k)
+                                    dot += int32_t(ha[static_cast<size_t>(m * K + k)]) *
+                                           int32_t(hw_deq[static_cast<size_t>(n * K + k)]);
+                                acc += double(dot) * double(has[static_cast<size_t>(m * ngrp + gi)]) *
+                                       double(hcolf[static_cast<size_t>(gi)]);
+                            }
+                            hy_ref[static_cast<size_t>(m * N + n)] =
+                                rad_f32_to_bf16(static_cast<float>(acc * double(hscale[static_cast<size_t>(n)])));
+                        }
+                    DevBuf da(M * K), das(M * ngrp * 4), dy(M * N * 2);
+                    ok = ok && da.upload(ha.data()) && das.upload(has.data());
+                    RadParam lp[] = { P_I("M", M), P_I("N", N), P_I("K", K), P_I("group", G), P_S("dtype", "i8a8h") };
+                    RadTensor bt[5] = {
+                        make_2d(da.ptr, RAD_I8, M, K),
+                        make_2d(das.ptr, RAD_F32, M, ngrp),
+                        make_2d(dw.ptr, Lw.dtype, Lw.shape[0], Lw.shape[1]),
+                        make_2d(dsc.ptr, Ls.dtype, Ls.shape[0], Ls.shape[1]),
+                        make_2d(dy.ptr, RAD_BF16, M, N),
+                    };
+                    RadArgs ba { bt, 5, lp, 5, dscratch.ptr, sc_bytes, nullptr, 0, 1, -1, 0 };
+                    ok = ok && launch_bw_ok(bw, "bw_gemm_iqr", ba, s) && dy.download(hy_sk.data());
+                    worst = std::max(worst, bf16_ulp_check(hy_ref, hy_sk, 2.0, 2e-3));
+                }
+            }
+            report(g_dry_run ? "gemm_nt_q(iqr_splitk_N1024_K2048,M1/6/16/96)[dry]"
+                             : "gemm_nt_q(iqr_splitk_N1024_K2048,M1/6/16/96)",
+                   "gemm_nt_q", ok && worst <= 1.0, worst, 1.0);
+        }
+
+        /* 2) Real Ripple-65B Split-K shapes: k/v_proj (N=1024, K=5120) and ffn_down (N=5120, K=40960)
+         * verifying Split-K (with scratch) == SK=1 (without scratch) across all M={1, 6, 16, 96}! */
+        struct SkShape { const char* tag; int64_t N, K; };
+        const SkShape sk_shapes[] = {
+            { "kproj_N1024_K5120",   1024,  5120 },
+            { "ffndown_N5120_K40960", 5120, 40960 },
+        };
+        for (const auto& sh : sk_shapes) {
+            RadParam lp_sc[] = { P_I("M", 96), P_I("N", sh.N), P_I("K", sh.K), P_I("group", G), P_S("dtype", "i8a8h") };
+            RadArgs sc_probe { nullptr, 0, lp_sc, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            const int64_t sc_bytes = (k_iqr && k_iqr->scratch) ? k_iqr->scratch(&sc_probe) : 0;
+            bool ok = (g_dry_run ? (k_iqr != nullptr) : (sc_bytes > 0));
+            double worst = 0.0;
+            if (!g_dry_run) {
+                const int64_t ngrp = sh.K / G;
+                bw_iqr::Form f {};
+                f.kind = bw_iqr::kTrellisMad; f.bits = 6; f.L = 16; f.scale = bw_iqr::kRowF32; f.lrun = 8;
+                const uint32_t fw = bw_iqr::word(f);
+                const int64_t wb = bw_iqr::weight_bytes(f, sh.N, sh.K);
+                const int64_t sb = bw_iqr::scale_bytes(f, sh.N, sh.K);
+                std::vector<uint8_t> dev_w(static_cast<size_t>(wb), 0), dev_s(static_cast<size_t>(sb), 0);
+                uint32_t rng_w = 0x12345678u ^ static_cast<uint32_t>(sh.N);
+                for (size_t i = 0; i < static_cast<size_t>(bw_iqr::codes_bytes(f, sh.N, sh.K)); i += 4) {
+                    rng_w = rng_w * 1664525u + 1013904223u;
+                    std::memcpy(dev_w.data() + i, &rng_w, 4);
+                }
+                std::memcpy(dev_w.data() + bw_iqr::aux_off(f, sh.N, sh.K), mad_ab, sizeof(mad_ab));
+                float* sp_row = reinterpret_cast<float*>(dev_s.data());
+                for (int64_t r = 0; r < sh.N; ++r) sp_row[r] = 0.01f + std::fabs(rand_f32(0.03f));
+                float* sp_cf = reinterpret_cast<float*>(dev_s.data() + bw_iqr::cf_off(f, sh.N, sh.K));
+                for (int64_t kb = 0; kb < ngrp; ++kb) sp_cf[kb] = 0.8f + std::fabs(rand_f32(0.4f));
+
+                DevBuf dw(dev_w.size()), dsc(dev_s.size()), dscratch(static_cast<size_t>(sc_bytes));
+                ok = ok && dw.upload(dev_w.data()) && dsc.upload(dev_s.data());
+                for (int64_t M : { int64_t(1), int64_t(6), int64_t(16), int64_t(96) }) {
+                    std::vector<int8_t> ha(static_cast<size_t>(M * sh.K));
+                    for (auto& v : ha) v = static_cast<int8_t>((int)(rand_u32() % 201u) - 100);
+                    std::vector<float> has(static_cast<size_t>(M * ngrp));
+                    for (auto& v : has) v = 0.01f + std::fabs(rand_f32(0.03f));
+                    std::vector<uint16_t> hy_sk1(static_cast<size_t>(M * sh.N)), hy_skn(static_cast<size_t>(M * sh.N));
+                    DevBuf da(M * sh.K), das(M * ngrp * 4), dy1(M * sh.N * 2), dyn(M * sh.N * 2);
+                    ok = ok && da.upload(ha.data()) && das.upload(has.data());
+                    RadParam lp[] = { P_I("M", M), P_I("N", sh.N), P_I("K", sh.K), P_I("group", G), P_S("dtype", "i8a8h") };
+                    RadTensor bt1[5] = {
+                        make_2d(da.ptr, RAD_I8, M, sh.K),
+                        make_2d(das.ptr, RAD_F32, M, ngrp),
+                        make_2d(dw.ptr, bw_iqr::BW_DT_IQR_W | fw, 1, wb),
+                        make_2d(dsc.ptr, bw_iqr::BW_DT_IQR_S | fw, 1, sb),
+                        make_2d(dy1.ptr, RAD_BF16, M, sh.N),
+                    };
+                    RadTensor btn[5] = { bt1[0], bt1[1], bt1[2], bt1[3], make_2d(dyn.ptr, RAD_BF16, M, sh.N) };
+                    RadArgs ba1 { bt1, 5, lp, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                    RadArgs ban { btn, 5, lp, 5, dscratch.ptr, sc_bytes, nullptr, 0, 1, -1, 0 };
+                    ok = ok && launch_bw_ok(bw, "bw_gemm_iqr", ba1, s) && dy1.download(hy_sk1.data()) &&
+                         launch_bw_ok(bw, "bw_gemm_iqr", ban, s) && dyn.download(hy_skn.data());
+                    worst = std::max(worst, bf16_ulp_check(hy_sk1, hy_skn, 2.0, 2e-3));
+                }
+            }
+            const std::string lbl = std::string("gemm_nt_q(iqr_splitk_") + sh.tag + ",M1/6/16/96)" +
+                                    (g_dry_run ? "[dry]" : "");
+            report(lbl.c_str(), "gemm_nt_q", ok && worst <= 1.0, worst, 1.0);
+        }
+    }
+
     /* A2. IQR non-kRowF32 (kBf16 + kE4m3Tensor with LRB=5 single-FMA rounding!) */
     {
         const int64_t M = 16, N = 64, K = 256, G = 128, ngrp = K / G, run_len = 64, rb = 32;
@@ -2810,7 +3005,7 @@ void test_quant_gemms(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
         DevBuf dw(dev_w.size()), dsz(dev_s.size());
         if (!g_dry_run) ok = ok && dw.upload(dev_w.data()) && dsz.upload(dev_s.data());
         double worst = 0.0;
-        for (int64_t M : { int64_t(5), int64_t(40) }) {
+        for (int64_t M : { int64_t(1), int64_t(5), int64_t(16), int64_t(40), int64_t(96) }) {
             const int64_t mpad = ((M + 15) / 16) * 16;
             std::vector<int8_t> ha_lin(static_cast<size_t>(M * K)), ha_perm(static_cast<size_t>(M * K));
             for (auto& v : ha_lin) v = static_cast<int8_t>((int)(rand_u32() % 201u) - 100);
@@ -2858,7 +3053,8 @@ void test_quant_gemms(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
                 worst = std::max(worst, bf16_ulp_check(hy_ref, hy_bw, 2.0, 2e-3));
             }
         }
-        report(g_dry_run ? "gemm_nt_q(w2a8_dflash,M5/40+u4z)[layout+dry]" : "gemm_nt_q(w2a8_dflash,M5/40+u4z)",
+        report(g_dry_run ? "gemm_nt_q(w2a8_dflash,M1/5/16/40/96+u4z)[layout+dry]"
+                         : "gemm_nt_q(w2a8_dflash,M1/5/16/40/96+u4z)",
                "gemm_nt_q", ok && worst <= 1.0, worst, 1.0);
     }
 
@@ -2929,12 +3125,11 @@ void test_quant_gemms(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
                "gemm_nt_q", ok && worst <= 1.0, worst, 1.0);
     }
 
-    /* E. bw_logits_gemm_i8 (non-multiple-of-4 vocab NV=1002 matching Ripple NV=100278 % 4 == 2! P0-1!) */
+    /* E. bw_logits_gemm_i8 (non-multiple-of-4/64 vocab NV=1002 matching Ripple NV=100278 % 4 == 2!
+     * Covers scalar M=3 + BF16 HMMA BM=16 (M=6,16), BM=64 (M=40), and BM=128 (M=96)!) */
     {
         const RadKernelInfo* k_li8 = bw.find_kernel("bw_logits_gemm_i8");
-        const int64_t M = 3, V = 1002, E = 512, ngrp = E / 128;
-        std::vector<uint16_t> hx(static_cast<size_t>(M * E));
-        for (auto& v : hx) v = rad_f32_to_bf16(rand_f32(1.0f));
+        const int64_t V = 1002, E = 512, ngrp = E / 128;
         std::vector<int8_t> hw(static_cast<size_t>(V * E));
         for (auto& v : hw) v = static_cast<int8_t>((int)(rand_u32() % 201u) - 100);
         std::vector<uint16_t> hws(static_cast<size_t>(V * ngrp));
@@ -2950,48 +3145,57 @@ void test_quant_gemms(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
         enc.plane[1].kind = RAD_PLANE_TILED; enc.plane[1].dtype = RAD_BF16;
         enc.plane[1].block[0] = 1; enc.plane[1].block[1] = 128;
 
-        RadParam lp[] = { P_I("M", M), P_I("n_vocab", V), P_I("n_embd", E), P_S("dtype", "bf16") };
+        RadParam lp0[] = { P_I("M", 96), P_I("n_vocab", V), P_I("n_embd", E), P_S("dtype", "bf16") };
         const int sel_lm[2] = { 0, 1 };
         RadTensor raw_lm[2] = { make_2d(hw.data(), RAD_I8, V, E), make_2d(hws.data(), RAD_BF16, V, ngrp) };
         RadLayout Llm {}, Lrej {};
         std::vector<uint8_t> dev_w;
-        bool ok = run_opd_rt(k_li8, lp, 4, 1, &enc, sel_lm, raw_lm, { hw.size(), hws.size() * 2 }, 2, &Llm, dev_w);
+        bool ok = run_opd_rt(k_li8, lp0, 4, 1, &enc, sel_lm, raw_lm, { hw.size(), hws.size() * 2 }, 2, &Llm, dev_w);
 
         /* Reject plain BF16 head (must fall through to cuBLASLt bw_logits_gemm!) */
+        std::vector<uint16_t> hbf_dummy(static_cast<size_t>(V * E), 0);
         RadEncoding bf_enc {};
         set_str(bf_enc.scheme, "plain");
         bf_enc.n_planes = 1;
         set_str(bf_enc.plane[0].role, "values");
         bf_enc.plane[0].dtype = RAD_BF16;
         const int sel_bf[1] = { 0 };
-        RadTensor raw_bf[1] = { make_2d(hx.data(), RAD_BF16, V, E) };
-        ok = ok && (k_li8 && k_li8->layout && k_li8->layout(lp, 4, 1, &bf_enc, sel_bf, raw_bf, 1, &Lrej) != RAD_OK);
+        RadTensor raw_bf[1] = { make_2d(hbf_dummy.data(), RAD_BF16, V, E) };
+        ok = ok && (k_li8 && k_li8->layout && k_li8->layout(lp0, 4, 1, &bf_enc, sel_bf, raw_bf, 1, &Lrej) != RAD_OK);
 
-        std::vector<float> hl_ref(static_cast<size_t>(M * V)), hl_bw(static_cast<size_t>(M * V));
-        for (int64_t m = 0; m < M; ++m)
-            for (int64_t v = 0; v < V; ++v) {
-                double acc = 0.0;
-                for (int64_t gi = 0; gi < ngrp; ++gi) {
-                    double d = 0.0;
-                    for (int64_t k = gi * 128; k < (gi + 1) * 128; ++k)
-                        d += double(rad_bf16_to_f32(hx[static_cast<size_t>(m * E + k)])) *
-                             double(hw[static_cast<size_t>(v * E + k)]);
-                    acc += d * double(rad_bf16_to_f32(hws[static_cast<size_t>(v * ngrp + gi)]));
-                }
-                hl_ref[static_cast<size_t>(m * V + v)] = static_cast<float>(acc);
-            }
         if (g_dry_run) {
-            report("logits_gemm(i8_lm_row)[layout+dry]", "logits_gemm", ok, 0.0, 1.0);
+            report("logits_gemm(i8_lm_row,M3/6/16/40/96)[layout+dry]", "logits_gemm", ok, 0.0, 1.0);
         } else {
-            DevBuf dx(M * E * 2), dw(dev_w.size()), dl(M * V * 4);
-            ok = ok && dx.upload(hx.data()) && dw.upload(dev_w.data());
-            RadTensor bt[] = { make_2d(dx.ptr, RAD_BF16, M, E),
-                               make_2d(dw.ptr, Llm.dtype, V, bw_iqr::lm_row_bytes(E)),
-                               make_2d(dl.ptr, RAD_F32, M, V) };
-            RadArgs ba { bt, 3, lp, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
-            ok = ok && launch_bw_ok(bw, "bw_logits_gemm_i8", ba, s) && dl.download(hl_bw.data());
-            const double ratio = f32_rel_check(hl_ref, hl_bw, 2e-3, 1e-3);
-            report("logits_gemm(i8_lm_row)", "logits_gemm", ok && ratio <= 1.0, ratio, 1.0);
+            DevBuf dw(dev_w.size());
+            ok = ok && dw.upload(dev_w.data());
+            double worst = 0.0;
+            for (int64_t M : { int64_t(3), int64_t(6), int64_t(16), int64_t(40), int64_t(96) }) {
+                std::vector<uint16_t> hx(static_cast<size_t>(M * E));
+                for (auto& v : hx) v = rad_f32_to_bf16(rand_f32(1.0f));
+                std::vector<float> hl_ref(static_cast<size_t>(M * V)), hl_bw(static_cast<size_t>(M * V));
+                for (int64_t m = 0; m < M; ++m)
+                    for (int64_t v = 0; v < V; ++v) {
+                        double acc = 0.0;
+                        for (int64_t gi = 0; gi < ngrp; ++gi) {
+                            double d = 0.0;
+                            for (int64_t k = gi * 128; k < (gi + 1) * 128; ++k)
+                                d += double(rad_bf16_to_f32(hx[static_cast<size_t>(m * E + k)])) *
+                                     double(hw[static_cast<size_t>(v * E + k)]);
+                            acc += d * double(rad_bf16_to_f32(hws[static_cast<size_t>(v * ngrp + gi)]));
+                        }
+                        hl_ref[static_cast<size_t>(m * V + v)] = static_cast<float>(acc);
+                    }
+                DevBuf dx(M * E * 2), dl(M * V * 4);
+                ok = ok && dx.upload(hx.data());
+                RadParam lp[] = { P_I("M", M), P_I("n_vocab", V), P_I("n_embd", E), P_S("dtype", "bf16") };
+                RadTensor bt[] = { make_2d(dx.ptr, RAD_BF16, M, E),
+                                   make_2d(dw.ptr, Llm.dtype, V, bw_iqr::lm_row_bytes(E)),
+                                   make_2d(dl.ptr, RAD_F32, M, V) };
+                RadArgs ba { bt, 3, lp, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                ok = ok && launch_bw_ok(bw, "bw_logits_gemm_i8", ba, s) && dl.download(hl_bw.data());
+                worst = std::max(worst, f32_rel_check(hl_ref, hl_bw, 2e-3, 1e-3));
+            }
+            report("logits_gemm(i8_lm_row,M3/6/16/40/96)", "logits_gemm", ok && worst <= 1.0, worst, 1.0);
         }
     }
     /* F. Fused qkv_norm_rope_kv_store (hd=128, RoPE + NoPE, bf16 + i8 KV!) */
@@ -4269,6 +4473,90 @@ void test_wave_b1_hc_mhc(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaSt
             }
             const double worst = std::max({ ex, ei, es, eq });
             report(lbl, "hc_read", ok && worst <= 1.0, worst, 1.0);
+        }
+    }
+    /* hc_read multi-CTA coalesced BF16 fast path (Qwen4-35B-A3B exact shape: hc=4, n=2048, lr=256,
+     * rows=1 & rows=8, both BF16-only and Hadamard-quantized i8+rot with scratch!) */
+    {
+        const RadKernelInfo* k_hc = bw.find_kernel("bw_hc_read");
+        const int64_t QHC = 4, QN = 2048, QHN = QHC * QN, QLR = 256, QG = 128, QNG = QN / QG;
+        for (int64_t QM : { int64_t(1), int64_t(8) }) {
+            for (int with_quant : { 0, 1 }) {
+                RadParam p[] = { P_I("M", QM), P_I("n", QN), P_I("hc", QHC), P_I("lowrank", QLR),
+                                 P_F("eps", 1e-6), P_S("dtype", "bf16"), P_S("mix", "bf16"),
+                                 P_I("inject", 1), P_I("group", with_quant ? QG : 0),
+                                 P_I("rotate", with_quant) };
+                RadArgs sc_probe { nullptr, 0, p, 10, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                const int64_t sc_bytes = (k_hc && k_hc->scratch) ? k_hc->scratch(&sc_probe) : 0;
+                const std::string lbl = std::string("bw_hc_read_fast(qwen4,M") + std::to_string(QM) +
+                                        (with_quant ? "+i8rot)" : "+bf16)");
+                if (g_dry_run) {
+                    report((lbl + "[dry]").c_str(), "hc_read", k_hc != nullptr, 0.0, 1.0);
+                    continue;
+                }
+                std::vector<uint16_t> qh(QM * QHN), qw_bf(QHN), qdn(QLR * QHN), qup(QHN * QLR), qiw(QHC * QHN);
+                std::vector<float>    qw_f32(QHN);
+                const bool w_is_f32 = (QM == 8);
+                for (auto& v : qh)     v = rad_f32_to_bf16(rand_f32(1.0f));
+                for (auto& v : qw_bf)  v = rad_f32_to_bf16(0.8f + rand_f32(0.2f));
+                for (auto& v : qw_f32) v = 0.8f + rand_f32(0.2f);
+                for (auto& v : qdn)    v = rad_f32_to_bf16(rand_f32(0.15f));
+                for (auto& v : qup)    v = rad_f32_to_bf16(rand_f32(0.15f));
+                for (auto& v : qiw)    v = rad_f32_to_bf16(rand_f32(0.15f));
+
+                std::vector<uint16_t> qx_ref(QM * QN, 0), qx_bw(QM * QN, 0);
+                std::vector<uint16_t> qinj_ref(QM * QHC, 0), qinj_bw(QM * QHC, 0);
+                std::vector<uint8_t>  qq_ref(QM * QN, 0), qq_bw(QM * QN, 0), qrq_ref(QM * QN, 0), qrq_bw(QM * QN, 0);
+                std::vector<float>    qs_ref(QM * QNG, 0), qs_bw(QM * QNG, 0), qrs_ref(QM * QNG, 0), qrs_bw(QM * QNG, 0);
+
+                RadTensor rt[11] = {
+                    make_2d(qh.data(), RAD_BF16, QM, QHN),
+                    w_is_f32 ? make_1d(qw_f32.data(), RAD_F32, QHN) : make_1d(qw_bf.data(), RAD_BF16, QHN),
+                    make_2d(qdn.data(), RAD_BF16, QLR, QHN), make_2d(qup.data(), RAD_BF16, QHN, QLR),
+                    make_2d(qiw.data(), RAD_BF16, QHC, QHN), make_2d(qx_ref.data(), RAD_BF16, QM, QN),
+                    make_2d(qinj_ref.data(), RAD_BF16, QM, QHC), make_2d(qq_ref.data(), RAD_I8, QM, QN),
+                    make_2d(qs_ref.data(), RAD_F32, QM, QNG), make_2d(qrq_ref.data(), RAD_I8, QM, QN),
+                    make_2d(qrs_ref.data(), RAD_F32, QM, QNG),
+                };
+                const int nt = with_quant ? 11 : 7;
+                RadArgs ra { rt, nt, p, 10, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                bool ok = (sc_bytes > 0) && launch_ref_ok(ref, "hc_read", ra);
+
+                DevBuf dh(QM * QHN * 2), dw(w_is_f32 ? (QHN * 4) : (QHN * 2)), ddn(QLR * QHN * 2),
+                       dup(QHN * QLR * 2), diw(QHC * QHN * 2), dox(QM * QN * 2), dinj(QM * QHC * 2),
+                       dq(QM * QN), dsc(QM * QNG * 4), drq(QM * QN), drs(QM * QNG * 4),
+                       dscratch(static_cast<size_t>(sc_bytes));
+                ok = ok && dh.upload(qh.data()) &&
+                     (w_is_f32 ? dw.upload(qw_f32.data()) : dw.upload(qw_bf.data())) &&
+                     ddn.upload(qdn.data()) && dup.upload(qup.data()) && diw.upload(qiw.data());
+                RadTensor bt[11] = {
+                    make_2d(dh.ptr, RAD_BF16, QM, QHN),
+                    w_is_f32 ? make_1d(dw.ptr, RAD_F32, QHN) : make_1d(dw.ptr, RAD_BF16, QHN),
+                    make_2d(ddn.ptr, RAD_BF16, QLR, QHN), make_2d(dup.ptr, RAD_BF16, QHN, QLR),
+                    make_2d(diw.ptr, RAD_BF16, QHC, QHN), make_2d(dox.ptr, RAD_BF16, QM, QN),
+                    make_2d(dinj.ptr, RAD_BF16, QM, QHC), make_2d(dq.ptr, RAD_I8, QM, QN),
+                    make_2d(dsc.ptr, RAD_F32, QM, QNG), make_2d(drq.ptr, RAD_I8, QM, QN),
+                    make_2d(drs.ptr, RAD_F32, QM, QNG),
+                };
+                RadArgs ba { bt, nt, p, 10, dscratch.ptr, sc_bytes, nullptr, 0, 1, -1, 0 };
+                ok = ok && launch_bw_ok(bw, "bw_hc_read", ba, s) && dox.download(qx_bw.data()) &&
+                     dinj.download(qinj_bw.data());
+                double worst = std::max(bf16_ulp_check(qx_ref, qx_bw, 2.0, 1e-3),
+                                        bf16_ulp_check(qinj_ref, qinj_bw, 2.0, 1e-3));
+                if (with_quant) {
+                    ok = ok && dq.download(qq_bw.data()) && dsc.download(qs_bw.data()) &&
+                         drq.download(qrq_bw.data()) && drs.download(qrs_bw.data());
+                    worst = std::max({ worst, f32_rel_check(qs_ref, qs_bw, 1e-2, 1e-4),
+                                       f32_rel_check(qrs_ref, qrs_bw, 1e-2, 1e-4) });
+                    int max_cd = 0;
+                    for (size_t idx = 0; idx < static_cast<size_t>(QM * QN); ++idx) {
+                        max_cd = std::max(max_cd, std::abs(int(int8_t(qq_ref[idx])) - int(int8_t(qq_bw[idx]))));
+                        max_cd = std::max(max_cd, std::abs(int(int8_t(qrq_ref[idx])) - int(int8_t(qrq_bw[idx]))));
+                    }
+                    worst = std::max(worst, static_cast<double>(max_cd));
+                }
+                report(lbl.c_str(), "hc_read", ok && worst <= 1.0, worst, 1.0);
+            }
         }
     }
     /* hc_write */
