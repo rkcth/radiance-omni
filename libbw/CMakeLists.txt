@@ -75,7 +75,7 @@ if(RAD_CUDA_FOUND)
 
   # Parity selftest comparing libbw directly against libref on live Blackwell hardware.
   add_executable(bw_selftest bw_selftest.cpp)
-  target_link_libraries(bw_selftest PRIVATE radiance::abi CUDA::cudart ${CMAKE_DL_LIBS})
+  target_link_libraries(bw_selftest PRIVATE radiance::abi CUDA::cudart Threads::Threads ${CMAKE_DL_LIBS})
   target_compile_definitions(bw_selftest PRIVATE RAD_HAVE_CUDA=1)
   target_include_directories(bw_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   set_target_properties(bw_selftest PROPERTIES
@@ -101,7 +101,7 @@ else()
     # Also build bw_selftest in CPU-only mode so `--cpu-dry-run` validates every libref call,
     # buffer size, and expected-value assertion locally without a GPU.
     add_executable(bw_selftest bw_selftest.cpp)
-    target_link_libraries(bw_selftest PRIVATE radiance::abi ${CMAKE_DL_LIBS})
+    target_link_libraries(bw_selftest PRIVATE radiance::abi Threads::Threads ${CMAKE_DL_LIBS})
     target_include_directories(bw_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     set_target_properties(bw_selftest PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
