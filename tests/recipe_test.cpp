@@ -907,4 +907,80 @@ TEST(the_glm53_iqr_v4_recipe_decides_the_model_it_was_written_for) {
         kept(n);
 }
 
+/* Pin the three shipped Qwen4-35B-A3B recipes (iq4r-v4, iq3r-v4, i8) to the canonical weight names
+ * declared by qwen4exp_fp8: 40 trunk layers (3:1 GDN + QSA, PLE at L1) + MTP at L40, 256 routed
+ * experts, BF16 hyper-connection mixers, exact PLE fixed scale 5.126953125e-3 (bf16 0x3ba8), and
+ * unmodified vision tower / routers / indexers / norms. */
+TEST(the_qwen4_35b_a3b_recipes_decide_the_model_they_were_written_for) {
+    const std::string dir = std::string(__FILE__).substr(
+                                0, std::string(__FILE__).find_last_of('/')) + "/../data/recipes";
+    auto load = [&](const char* file, Recipe* r) {
+        std::ifstream in(dir + "/" + file);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::string why;
+        return in.good() && r->add_text(text, file, &why) == RAD_OK;
+    };
+
+    const struct {
+        const char* file;
+        const char* gate_up;
+        const char* down;
+    } cases[] = {
+        { "qwen4-35b-a3b-iq4r-v4.recipe",
+          "gptq:block=1x*,codes=u4,scale=f32,tcq=16,tcq_code=mad,tcq_gain=1.12,tcq_rows=128,transform=fwht128",
+          "gptq:block=1x*,codes=u4,scale=f32,tcq=16,tcq_code=mad,tcq_gain=1.12,tcq_rows=256,transform=fwht128" },
+        { "qwen4-35b-a3b-iq3r-v4.recipe",
+          "gptq:block=1x*,codes=u3,scale=f32,tcq=16,tcq_code=mad,tcq_gain=1.08,tcq_rows=128,transform=fwht128",
+          "gptq:block=1x*,codes=u3,scale=f32,tcq=16,tcq_code=mad,tcq_gain=1.08,tcq_rows=256,transform=fwht128" },
+        { "qwen4-35b-a3b-i8.recipe",
+          "rtn:clamp=sym,codes=i8,group=128,rule=search,scale=bf16,transform=fwht128",
+          "rtn:clamp=sym,codes=i8,group=128,rule=search,scale=bf16,transform=fwht128" },
+    };
+    const std::string trunk_i8 =
+        "rtn:clamp=sym,codes=i8,group=128,rule=search,scale=bf16,transform=fwht128";
+    const std::string lm_i8 =
+        "rtn:clamp=sym,codes=i8,group=128,rule=search,scale=bf16";
+    const std::string ple_fp8 =
+        "rtn:block=*x*,codes=fp8_e4m3,rule=fixed,scale=bf16,scale_value=5.126953125e-3";
+    const std::string draft_u2 =
+        "rtn:codes=u2,group=128,scale=f16,zero=u8";
+
+    for (const auto& tc : cases) {
+        Recipe r;
+        REQUIRE(load(tc.file, &r));
+        auto expect = [&](const std::string& name, const std::string& wanted) {
+            const RecipeRule* m = r.match(name);
+            const std::string actual = m ? m->quantizer + ":" + m->options_text() : "<no rule>";
+            CHECK_EQ(std::string(tc.file) + " " + name + ": " + actual,
+                     std::string(tc.file) + " " + name + ": " + wanted);
+        };
+        auto kept = [&](const std::string& name) { expect(name, "<no rule>"); };
+
+        for (int l : { 0, 1, 3, 39, 40 }) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            expect(b + "ffn_gate_up_exps.0.weight", tc.gate_up);
+            expect(b + "ffn_gate_up_exps.255.weight", tc.gate_up);
+            expect(b + "ffn_down_exps.0.weight", tc.down);
+            expect(b + "ffn_down_exps.255.weight", tc.down);
+            for (const char* n : { "attn_qg.weight", "attn_k.weight", "attn_v.weight",
+                                   "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                                   "ffn_gate_up_shexp.weight", "ffn_down_shexp.weight" })
+                expect(b + n, trunk_i8);
+            for (const char* n : { "attn_hc_down.weight", "attn_hc_up.weight",
+                                   "ffn_hc_down.weight", "ffn_hc_up.weight",
+                                   "ffn_gate_inp.weight", "ffn_gate_shexp.weight",
+                                   "qsa_qk.weight", "ssm_ab.weight", "ssm_conv1d.weight" })
+                kept(b + n);
+        }
+        expect("blk.1.ple_ngram.weight", ple_fp8);
+        expect("output.weight", lm_i8);
+        expect("mtp.draft_head.weight", draft_u2);
+        for (const char* n : { "token_embd.weight", "output_hc_down.weight", "output_hc_up.weight",
+                               "mtp.fc_hidden.weight", "mtp.fc_embedding.weight",
+                               "blk.1.ple_key.weight", "blk.1.ple_value.weight",
+                               "v.blk.0.qkv.weight", "v.blk.0.proj.weight" })
+            kept(n);
+    }
+}
+
 RAD_TEST_MAIN()

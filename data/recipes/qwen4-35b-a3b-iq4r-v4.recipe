@@ -1,0 +1,44 @@
+# qwen4-35b-a3b-iq4r-v4.recipe -- Qwen4-35B-A3B from its bf16 checkpoint (Qwen/Qwen4-35B-A3B)
+# with IQR-V4 4-bit routed experts, rotated int8 trunk linears, bf16 hyper-connection mixers,
+# int8 lm_head, and E4M3 per-layer n-gram table.
+#
+#   rad-convert <Qwen4-35B-A3B checkpoint> \
+#       --recipe data/recipes/qwen4-35b-a3b-iq4r-v4.recipe \
+#       --max-spec 3 -o qwen4-35b-a3b-iq4r-v4.rad
+#
+# Footprint: ~21.5 GiB of GPU-resident weights (fits a single 24/32 GiB card with the 20.5 GiB
+# n-gram table mmap'd on host RAM, or all ~42 GiB in VRAM on 96 GiB cards with wide KV headroom).
+#
+#   - Routed experts (layers 0..39 and MTP layer 40): u4 codes into the computed MAD trellis
+#     (tcq=16 tcq_code=mad), each 128 of K rotated by fwht128, one f32 scale per row. tcq_rows=128
+#     on gate_up divides every per-part width at TP1 (512), TP2 (256) and TP4 (128). Served
+#     natively by moe_gemm_iqr on both RDNA4 (libr4d) and Blackwell (libbw).
+#   - Trunk linears and shared experts: rotated int8 (group=128, bf16 scale, fwht128), sharing
+#     the rotated int8 codes emitted by hc_read with the routed experts.
+#   - Hyper-connection mixing matrices: kept bf16 (~0.68 GiB total across 40 layers + mixer + MTP)
+#     so one container runs natively on both RDNA4 and Blackwell without re-quantising.
+#   - lm_head: int8 unrotated with a bf16 scale per (row, 128) (logits_gemm_i8).
+#   - PLE n-gram table (160,003,584 x 128): E4M3 with one fixed bf16 scale 5.126953125e-3 (bf16
+#     0x3ba8, the value shipped in Qwen/Qwen4-35B-A3B-FP8's ngram_embedding.weight_scale), halving
+#     the table from 40.96 GB to 20.48 GB.
+#   - MTP draft head: 2-bit copy of lm_head for fast serial speculative rounds.
+#   - Everything else (embed_tokens, routers, QSA indexers, GDN a/b/conv1d, norms, PLE key/value
+#     projections and conv1d, vision tower) stays as stored in the checkpoint.
+
+blk.*.ffn_gate_up_exps.*.weight      gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12
+blk.*.ffn_down_exps.*.weight         gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12
+
+blk.*.attn_qg.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_k.weight                  rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_v.weight                  rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_inz.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_out.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight       rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight          rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+blk.*.ple_ngram.weight               rtn  codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=5.126953125e-3
+
+mtp.draft_head.weight                rtn  codes=u2 zero=u8 group=128 scale=f16
