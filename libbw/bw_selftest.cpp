@@ -4588,8 +4588,10 @@ void test_wave_b1_hc_mhc(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaSt
                 RadArgs ba { bt, nt, p, 10, dscratch.ptr, sc_bytes, nullptr, 0, 1, -1, 0 };
                 ok = ok && launch_bw_ok(bw, "bw_hc_read", ba, s) && dox.download(qx_bw.data()) &&
                      dinj.download(qinj_bw.data());
-                double worst = std::max(bf16_ulp_check(qx_ref, qx_bw, 2.0, 1e-3),
-                                        bf16_ulp_check(qinj_ref, qinj_bw, 2.0, 1e-3));
+                /* Double-BF16-rounded gate (bf16(silu(down)) -> bf16(sigmoid(up)) * N / 4):
+                 * a 1-ULP tie-flip on one of 256 down elements can shift x by (1/1024)*|N| <= 2e-3. */
+                double worst = std::max(bf16_ulp_check(qx_ref, qx_bw, 2.0, 2e-3),
+                                        bf16_ulp_check(qinj_ref, qinj_bw, 2.0, 2e-3));
                 if (with_quant) {
                     ok = ok && dq.download(qq_bw.data()) && dsc.download(qs_bw.data()) &&
                          drq.download(qrq_bw.data()) && drs.download(qrs_bw.data());
