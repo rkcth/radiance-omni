@@ -28,6 +28,7 @@ set(BW_CUDA_SRCS
   bw_attn.cu
   bw_gemm.cu
   bw_gemm_q.cu
+  bw_gemm_fp4.cu
   bw_iqr.cu
   bw_quant_act.cu
   bw_fp8_quant.cu
@@ -37,6 +38,7 @@ set(BW_CUDA_SRCS
   bw_mhc.cu
   bw_gdn.cu
   bw_moe.cu
+  bw_moe_fp4.cu
   bw_ple_vision.cu
   bw_mla_qsa.cu
   bw_sparse_kv.cu
