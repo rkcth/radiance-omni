@@ -82,7 +82,8 @@ inline int64_t grid_block(int64_t ext, int64_t blocks) {
  * scalar warp-per-rank path (F16, F32, or unaligned group < K). */
 inline bool use_shrink_mma(int adt, int64_t K, int64_t group, bool has_scale) {
     if (adt == kF16 || adt == kF32) return false;
-    if (adt != kBF16 && has_scale) {
+    if (adt == kBF16) return !has_scale;
+    if (has_scale) {
         if (group <= 0) return false;
         if ((group % kShStep) != 0 && group < K) return false;
     }

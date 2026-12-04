@@ -1010,7 +1010,9 @@ void test_attn_paged(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream
                                make_3d(dout.ptr, RAD_BF16, rows, q_heads, hd) };
             RadArgs ba { bt, 8, p, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
             ok = ok && launch_bw_ok(bw, "bw_attn_paged", ba, s) && dout.download(ho_bw.data());
-            const double ratio = bf16_ulp_check(ho_ref, ho_bw, 2.0, 2e-3);
+            /* q_len=2 * gqa=10 = 20 >= 16 routes to the SM120 Tensor-Core BF16-P path
+             * (4 ULP / 8e-3 floor matches BF16 P quantization on peaky 3.0-amp inputs). */
+            const double ratio = bf16_ulp_check(ho_ref, ho_bw, 4.0, 8e-3);
             report("attn_paged(peaky,h128,win=8)", "attn_paged", ok && ratio <= 1.0, ratio, 1.0);
         }
     }
@@ -2995,7 +2997,7 @@ void test_quant_gemms(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
         }
     }
 
-    /* H. Fused qk_norm_rope_gate & qk_norm_rope_gate_kv_store (hd=128, rot=64, bf16+i8 KV) */
+    /* H. Fused qk_norm_rope_gate & qk_norm_rope_gate_kv_store (hd=128, rot=64, bf16 KV) */
     for (int do_store : { 0, 1 }) {
         const int64_t M = 4, HD = 128, NH = 4, NK = 2, ROT = 64, BS = 16, NBLK = 4;
         const int64_t cs_rows = 32;
@@ -7519,7 +7521,10 @@ void test_lora_ops(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream_t
     std::vector<uint16_t> hA(M * K), hLa(S * R * K), hLb(S * N * R);
     std::vector<uint16_t> hY0(M * N), hY_r(M * N), hY_b(M * N);
     std::vector<uint16_t> hYmm_r(M * N), hYmm_b(M * N);
-    std::vector<float> hT_r(M * R, 0.0f), hT_b(M * R, 0.0f);
+    const uint32_t kTSentinelBits = 0x7fc01234u;
+    float kTSentinel = 0.0f;
+    std::memcpy(&kTSentinel, &kTSentinelBits, 4);
+    std::vector<float> hT_r(M * R, kTSentinel), hT_b(M * R, kTSentinel);
     std::vector<float> hScale(S * N, 0.0f);
     std::vector<int32_t> hSlot = { -1, 0, 1, -1, 2, 0, 1, 2 };
 
@@ -7527,6 +7532,11 @@ void test_lora_ops(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream_t
     for (auto& v : hLa) v = rad_f32_to_bf16(rand_f32(0.25f));
     for (auto& v : hLb) v = rad_f32_to_bf16(rand_f32(0.25f));
     for (auto& v : hY0) v = rad_f32_to_bf16(rand_f32(1.0f));
+    /* Seed base rows (m=0, m=3) of Y with -0.0 (0x8000) to assert bit-exact immutability. */
+    for (int64_t n = 0; n < N; ++n) {
+        hY0[0 * N + n] = 0x8000u;
+        hY0[3 * N + n] = 0x8000u;
+    }
     for (int64_t sl = 0; sl < S; ++sl) {
         for (int64_t n = 0; n < N; ++n) {
             hScale[sl * N + n] = (n < (sl + 1) * 16) ? (0.125f * static_cast<float>(sl + 1)) : 0.0f;
@@ -7577,7 +7587,7 @@ void test_lora_ops(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream_t
 
     DevBuf dA(hA.size() * 2), dSlot(hSlot.size() * 4), dLa(hLa.size() * 2), dT(hT_b.size() * 4),
            dLb(hLb.size() * 2), dScale(hScale.size() * 4), dY(hY0.size() * 2);
-    okS = okS && dA.upload(hA.data()) && dSlot.upload(hSlot.data()) && dLa.upload(hLa.data()) && dT.ok;
+    okS = okS && dA.upload(hA.data()) && dSlot.upload(hSlot.data()) && dLa.upload(hLa.data()) && dT.upload(hT_b.data());
     RadTensor btS[] = {
         make_2d(dA.ptr, RAD_BF16, M, K),
         null_t,
@@ -7588,11 +7598,29 @@ void test_lora_ops(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream_t
     RadArgs baS { btS, 5, pS, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
     okS = okS && launch_bw_ok(bw, "bw_lora_shrink", baS, s) && dT.download(hT_b.data());
     double max_t_err = 0.0;
-    for (int64_t i = 0; i < M * R; ++i) {
-        const double d = std::fabs(static_cast<double>(hT_r[i]) - static_cast<double>(hT_b[i]));
-        if (d > max_t_err) max_t_err = d;
+    bool base_t_ok = true;
+    bool active_t_ok = true;
+    for (int64_t m = 0; m < M; ++m) {
+        const bool is_base = (hSlot[m] < 0 || hSlot[m] >= S);
+        for (int64_t j = 0; j < R; ++j) {
+            const int64_t idx = m * R + j;
+            if (is_base) {
+                uint32_t rb = 0, bb = 0;
+                std::memcpy(&rb, &hT_r[idx], 4);
+                std::memcpy(&bb, &hT_b[idx], 4);
+                if (rb != kTSentinelBits || bb != kTSentinelBits) base_t_ok = false;
+            } else {
+                if (!std::isfinite(hT_r[idx]) || !std::isfinite(hT_b[idx])) {
+                    active_t_ok = false;
+                } else {
+                    const double d = std::fabs(static_cast<double>(hT_r[idx]) - static_cast<double>(hT_b[idx]));
+                    if (d > max_t_err) max_t_err = d;
+                }
+            }
+        }
     }
-    report("bw_lora_shrink", "lora_shrink", okS && max_t_err <= 2e-3, max_t_err, 2e-3);
+    report("bw_lora_shrink", "lora_shrink", okS && base_t_ok && active_t_ok && max_t_err <= 2e-3,
+           (base_t_ok && active_t_ok) ? max_t_err : 99.0, 2e-3);
 
     okE = okE && dT.upload(hT_r.data()) && dLb.upload(hLb.data()) && dScale.upload(hScale.data()) && dY.upload(hY0.data());
     RadTensor btE[] = {
@@ -7604,13 +7632,21 @@ void test_lora_ops(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream_t
     };
     RadArgs baE { btE, 5, pE, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
     okE = okE && launch_bw_ok(bw, "bw_lora_expand", baE, s) && dY.download(hY_b.data());
-    const double errE = bf16_ulp_check(hY_r, hY_b, 2.0, 5e-3);
-    report("bw_lora_expand", "lora_expand", okE && errE <= 1.0, errE, 1.0);
+    bool base_y_ok = true;
+    for (int64_t n = 0; n < N; ++n) {
+        if (hY_b[0 * N + n] != 0x8000u || hY_b[3 * N + n] != 0x8000u) base_y_ok = false;
+    }
+    const double errE = base_y_ok ? bf16_ulp_check(hY_r, hY_b, 2.0, 5e-3) : 99.0;
+    report("bw_lora_expand", "lora_expand", okE && base_y_ok && errE <= 1.0, errE, 1.0);
 
     okEmm = okEmm && dY.upload(hY0.data());
     okEmm = okEmm && launch_bw_ok(bw, "bw_lora_expand_mm", baE, s) && dY.download(hYmm_b.data());
-    const double errEmm = bf16_ulp_check(hYmm_r, hYmm_b, 2.0, 5e-3);
-    report("bw_lora_expand_mm", "lora_expand_mm", okEmm && errEmm <= 1.0, errEmm, 1.0);
+    bool base_ymm_ok = true;
+    for (int64_t n = 0; n < N; ++n) {
+        if (hYmm_b[0 * N + n] != 0x8000u || hYmm_b[3 * N + n] != 0x8000u) base_ymm_ok = false;
+    }
+    const double errEmm = base_ymm_ok ? bf16_ulp_check(hYmm_r, hYmm_b, 2.0, 5e-3) : 99.0;
+    report("bw_lora_expand_mm", "lora_expand_mm", okEmm && base_ymm_ok && errEmm <= 1.0, errEmm, 1.0);
 }
 
 }  /* namespace */

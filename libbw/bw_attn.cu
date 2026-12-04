@@ -116,6 +116,8 @@ __device__ __forceinline__ void bw_mma_m16n8k16_bf16(
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
           "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__)
+#error "bw_mma_m16n8k16_bf16 requires sm_80 or newer"
 #else
     (void)d0; (void)d1; (void)d2; (void)d3;
     (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
@@ -225,11 +227,12 @@ __device__ __forceinline__ QueryBounds bw_compute_query_bounds(
         }
     }
     if (k_lo < 0)       k_lo = 0;
+    if (k_hi < 0)       k_hi = 0;
     if (k_hi > max_ctx) k_hi = max_ctx;
     if (k_lo > k_hi)    k_lo = k_hi;
 
     qb.seq   = seq;
-    qb.k_lo  = k_lo;
+    qb.k_lo  = (ctx_len > 0) ? k_lo : 0;
     qb.k_hi  = (ctx_len > 0) ? k_hi : 0;
     qb.base  = base;
     qb.tmask = tmask;
@@ -724,9 +727,7 @@ __global__ void bw_attn_paged_combine_kernel(const float* __restrict__ scratch,
  *     loop with masked accumulate on boundary warps.
  */
 __device__ __forceinline__ uint32_t bw_ld_u32_pair(const uint16_t* p) {
-    uint32_t v = 0;
-    std::memcpy(&v, p, sizeof(uint32_t));
-    return v;
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 16);
 }
 
 template <int HD_PAD, bool BS16>
@@ -748,6 +749,7 @@ __global__ __launch_bounds__(128) void bw_attn_paged_tc_kernel(
     __shared__ float    s_ksc[BN];
     __shared__ float    s_vsc[BN];
     __shared__ int      s_valid_k[BN];
+    __shared__ int      s_v_nf[4];
 
     __shared__ int64_t  s_row[BM];
     __shared__ int64_t  s_qh[BM];
@@ -930,7 +932,11 @@ __global__ __launch_bounds__(128) void bw_attn_paged_tc_kernel(
         const int      tr1  = s_tree[r1];
 
         for (int64_t k_tile = tile_klo; k_tile < tile_khi; k_tile += BN) {
-            /* Cooperative K/V tile gather through block_table (4 warps x 8 slots = BN=32). */
+            /* Cooperative K/V tile gather through block_table (4 warps x 8 slots = BN=32).
+             * Also track if any V element (or I8 V scale) in the tile is non-finite (Inf/NaN):
+             * 0 * NaN/Inf in MMA would poison masked rows, so non-finite tiles use an exact
+             * masked scalar P @ V accumulation matching libref/ref_attn.cpp. */
+            bool warp_v_nf = false;
             for (int n = wid; n < BN; n += 4) {
                 const int64_t k_pos = k_tile + n;
                 int32_t phys_blk = -1;
@@ -957,6 +963,7 @@ __global__ __launch_bounds__(128) void bw_attn_paged_tc_kernel(
                                                 ? kv16[kv_row + static_cast<int64_t>(d) * cfg.kv_sd] : 0u;
                             const uint16_t vv_b = (d < cfg.head_dim)
                                                 ? kv16[kv_row + (cfg.head_dim + d) * cfg.kv_sd] : 0u;
+                            if ((vv_b & 0x7f80u) == 0x7f80u) warp_v_nf = true;
                             sK[n][d] = kv_b;
                             sV_T[d][n] = vv_b;
                         }
@@ -968,6 +975,7 @@ __global__ __launch_bounds__(128) void bw_attn_paged_tc_kernel(
                                                 ? bw_e4m3_to_bf16(kv8[kv_row + static_cast<int64_t>(d) * cfg.kv_sd]) : 0u;
                             const uint16_t vv_b = (d < cfg.head_dim)
                                                 ? bw_e4m3_to_bf16(kv8[kv_row + (cfg.head_dim + d) * cfg.kv_sd]) : 0u;
+                            if ((vv_b & 0x7f80u) == 0x7f80u) warp_v_nf = true;
                             sK[n][d] = kv_b;
                             sV_T[d][n] = vv_b;
                         }
@@ -975,7 +983,9 @@ __global__ __launch_bounds__(128) void bw_attn_paged_tc_kernel(
                         const uint8_t* rp = static_cast<const uint8_t*>(kv) + kv_row;
                         if (lane == 0) {
                             s_ksc[n] = bw_load_i8_slot_scale(rp, cfg.head_dim, 0);
-                            s_vsc[n] = bw_load_i8_slot_scale(rp, cfg.head_dim, 1);
+                            const float vs = bw_load_i8_slot_scale(rp, cfg.head_dim, 1);
+                            s_vsc[n] = vs;
+                            if (!isfinite(vs)) warp_v_nf = true;
                         }
                         const int8_t* kp = reinterpret_cast<const int8_t*>(rp);
                         const int8_t* vp = kp + cfg.head_dim;
@@ -994,7 +1004,10 @@ __global__ __launch_bounds__(128) void bw_attn_paged_tc_kernel(
                     }
                 }
             }
+            const int any_v_nf = (__ballot_sync(0xffffffffu, warp_v_nf) != 0u) ? 1 : 0;
+            if (lane == 0) s_v_nf[wid] = any_v_nf;
             __syncthreads();
+            const bool tile_v_nonfinite = ((s_v_nf[0] | s_v_nf[1] | s_v_nf[2] | s_v_nf[3]) != 0);
 
             if (warp_active) {
                 /* 3a. S = Q @ K^T via mma.sync.m16n8k16.row.col.f32.bf16.bf16.f32 (4 N-tiles of 8). */
@@ -1059,15 +1072,15 @@ __global__ __launch_bounds__(128) void bw_attn_paged_tc_kernel(
                     { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f }
                 };
 
+                float m_new0 = m_max0, alpha0 = 1.0f, l_tile0 = 0.0f;
                 if (upd0) {
-                    const float m_new0 = bw_nan_fmaxf(m_max0, m_tile0);
-                    const float alpha0 = (m_max0 == -INFINITY) ? 0.0f : expf(m_max0 - m_new0);
+                    m_new0 = bw_nan_fmaxf(m_max0, m_tile0);
+                    alpha0 = (m_max0 == -INFINITY) ? 0.0f : expf(m_max0 - m_new0);
 #pragma unroll
                     for (int db = 0; db < D_BLKS; ++db) {
                         o_acc[db][0] *= alpha0;
                         o_acc[db][1] *= alpha0;
                     }
-                    float l_tile0 = 0.0f;
 #pragma unroll
                     for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll
@@ -1080,21 +1093,17 @@ __global__ __launch_bounds__(128) void bw_attn_paged_tc_kernel(
                             }
                         }
                     }
-                    l_tile0 += __shfl_xor_sync(0xffffffffu, l_tile0, 1);
-                    l_tile0 += __shfl_xor_sync(0xffffffffu, l_tile0, 2);
-                    l_sum0 = l_sum0 * alpha0 + l_tile0;
-                    m_max0 = m_new0;
                 }
 
+                float m_new1 = m_max1, alpha1 = 1.0f, l_tile1 = 0.0f;
                 if (upd1) {
-                    const float m_new1 = bw_nan_fmaxf(m_max1, m_tile1);
-                    const float alpha1 = (m_max1 == -INFINITY) ? 0.0f : expf(m_max1 - m_new1);
+                    m_new1 = bw_nan_fmaxf(m_max1, m_tile1);
+                    alpha1 = (m_max1 == -INFINITY) ? 0.0f : expf(m_max1 - m_new1);
 #pragma unroll
                     for (int db = 0; db < D_BLKS; ++db) {
                         o_acc[db][2] *= alpha1;
                         o_acc[db][3] *= alpha1;
                     }
-                    float l_tile1 = 0.0f;
 #pragma unroll
                     for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll
@@ -1107,42 +1116,92 @@ __global__ __launch_bounds__(128) void bw_attn_paged_tc_kernel(
                             }
                         }
                     }
-                    l_tile1 += __shfl_xor_sync(0xffffffffu, l_tile1, 1);
-                    l_tile1 += __shfl_xor_sync(0xffffffffu, l_tile1, 2);
+                }
+
+                /* Warp-uniform quad reductions: every lane in an active warp executes shfl.sync. */
+                l_tile0 += __shfl_xor_sync(0xffffffffu, l_tile0, 1);
+                l_tile0 += __shfl_xor_sync(0xffffffffu, l_tile0, 2);
+                l_tile1 += __shfl_xor_sync(0xffffffffu, l_tile1, 1);
+                l_tile1 += __shfl_xor_sync(0xffffffffu, l_tile1, 2);
+                if (upd0) {
+                    l_sum0 = l_sum0 * alpha0 + l_tile0;
+                    m_max0 = m_new0;
+                }
+                if (upd1) {
                     l_sum1 = l_sum1 * alpha1 + l_tile1;
                     m_max1 = m_new1;
                 }
 
                 /* 3d. O += P @ V via mma.sync.m16n8k16.row.col.f32.bf16.bf16.f32 (2 K-steps of 16).
-                 *     Zero SMEM/shuffle needed: P's (nt=2*ks, 2*ks+1) registers already match MMA A! */
+                 *     Zero SMEM/shuffle needed: P's (nt=2*ks, 2*ks+1) registers already match MMA A!
+                 *     If any V in the tile is non-finite (Inf/NaN), fall back to exact masked scalar
+                 *     accumulation so masked keys never multiply 0 * NaN/Inf into visible rows. */
                 const bool all_both_upd = (__all_sync(0xffffffffu, upd0 && upd1) != 0);
                 const bool any_upd      = (__ballot_sync(0xffffffffu, upd0 || upd1) != 0u);
                 if (any_upd) {
+                    if (!tile_v_nonfinite) {
 #pragma unroll
-                    for (int ks = 0; ks < 2; ++ks) {
-                        const uint32_t pa0 = bw_pack_bf16x2(p_v[ks * 2 + 0][0], p_v[ks * 2 + 0][1]);
-                        const uint32_t pa1 = bw_pack_bf16x2(p_v[ks * 2 + 0][2], p_v[ks * 2 + 0][3]);
-                        const uint32_t pa2 = bw_pack_bf16x2(p_v[ks * 2 + 1][0], p_v[ks * 2 + 1][1]);
-                        const uint32_t pa3 = bw_pack_bf16x2(p_v[ks * 2 + 1][2], p_v[ks * 2 + 1][3]);
-                        const int v_koff = ks * 16;
-                        if (all_both_upd) {
+                        for (int ks = 0; ks < 2; ++ks) {
+                            const uint32_t pa0 = bw_pack_bf16x2(p_v[ks * 2 + 0][0], p_v[ks * 2 + 0][1]);
+                            const uint32_t pa1 = bw_pack_bf16x2(p_v[ks * 2 + 0][2], p_v[ks * 2 + 0][3]);
+                            const uint32_t pa2 = bw_pack_bf16x2(p_v[ks * 2 + 1][0], p_v[ks * 2 + 1][1]);
+                            const uint32_t pa3 = bw_pack_bf16x2(p_v[ks * 2 + 1][2], p_v[ks * 2 + 1][3]);
+                            const int v_koff = ks * 16;
+                            if (all_both_upd) {
 #pragma unroll
-                            for (int db = 0; db < D_BLKS; ++db) {
-                                const uint32_t vb0 = bw_ld_u32_pair(&sV_T[db * 8 + grp][v_koff + tg * 2]);
-                                const uint32_t vb1 = bw_ld_u32_pair(&sV_T[db * 8 + grp][v_koff + tg * 2 + 8]);
-                                bw_mma_m16n8k16_bf16(o_acc[db][0], o_acc[db][1], o_acc[db][2], o_acc[db][3],
-                                                     pa0, pa1, pa2, pa3, vb0, vb1);
+                                for (int db = 0; db < D_BLKS; ++db) {
+                                    const uint32_t vb0 = bw_ld_u32_pair(&sV_T[db * 8 + grp][v_koff + tg * 2]);
+                                    const uint32_t vb1 = bw_ld_u32_pair(&sV_T[db * 8 + grp][v_koff + tg * 2 + 8]);
+                                    bw_mma_m16n8k16_bf16(o_acc[db][0], o_acc[db][1], o_acc[db][2], o_acc[db][3],
+                                                         pa0, pa1, pa2, pa3, vb0, vb1);
+                                }
+                            } else {
+                                /* Partially masked or multi-sequence warp: isolate inactive rows. */
+#pragma unroll
+                                for (int db = 0; db < D_BLKS; ++db) {
+                                    const uint32_t vb0 = bw_ld_u32_pair(&sV_T[db * 8 + grp][v_koff + tg * 2]);
+                                    const uint32_t vb1 = bw_ld_u32_pair(&sV_T[db * 8 + grp][v_koff + tg * 2 + 8]);
+                                    float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+                                    bw_mma_m16n8k16_bf16(t0, t1, t2, t3, pa0, pa1, pa2, pa3, vb0, vb1);
+                                    if (upd0) { o_acc[db][0] += t0; o_acc[db][1] += t1; }
+                                    if (upd1) { o_acc[db][2] += t2; o_acc[db][3] += t3; }
+                                }
                             }
-                        } else {
-                            /* Partially masked or multi-sequence warp: isolate inactive rows from V NaNs. */
+                        }
+                    } else {
+                        const int quad_base = grp * 4;
 #pragma unroll
-                            for (int db = 0; db < D_BLKS; ++db) {
-                                const uint32_t vb0 = bw_ld_u32_pair(&sV_T[db * 8 + grp][v_koff + tg * 2]);
-                                const uint32_t vb1 = bw_ld_u32_pair(&sV_T[db * 8 + grp][v_koff + tg * 2 + 8]);
-                                float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
-                                bw_mma_m16n8k16_bf16(t0, t1, t2, t3, pa0, pa1, pa2, pa3, vb0, vb1);
-                                if (upd0) { o_acc[db][0] += t0; o_acc[db][1] += t1; }
-                                if (upd1) { o_acc[db][2] += t2; o_acc[db][3] += t3; }
+                        for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+                            for (int src_tg = 0; src_tg < 4; ++src_tg) {
+                                const int src_lane = quad_base + src_tg;
+#pragma unroll
+                                for (int c = 0; c < 2; ++c) {
+                                    const int col = nt * 8 + src_tg * 2 + c;
+                                    const float pv0 = __shfl_sync(0xffffffffu, p_v[nt][c], src_lane);
+                                    const float sv0 = __shfl_sync(0xffffffffu, s_acc[nt][c], src_lane);
+                                    const float pv1 = __shfl_sync(0xffffffffu, p_v[nt][2 + c], src_lane);
+                                    const float sv1 = __shfl_sync(0xffffffffu, s_acc[nt][2 + c], src_lane);
+                                    const bool act0 = upd0 && (sv0 != -INFINITY || isnan(sv0));
+                                    const bool act1 = upd1 && (sv1 != -INFINITY || isnan(sv1));
+                                    if (act0 || act1) {
+#pragma unroll
+                                        for (int db = 0; db < D_BLKS; ++db) {
+                                            const int d0 = db * 8 + tg * 2;
+                                            const int d1 = d0 + 1;
+                                            const float v0 = bw::bf16_to_f32(sV_T[d0][col]);
+                                            const float v1 = bw::bf16_to_f32(sV_T[d1][col]);
+                                            if (act0) {
+                                                o_acc[db][0] += pv0 * v0;
+                                                o_acc[db][1] += pv0 * v1;
+                                            }
+                                            if (act1) {
+                                                o_acc[db][2] += pv1 * v0;
+                                                o_acc[db][3] += pv1 * v1;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

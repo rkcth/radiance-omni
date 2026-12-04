@@ -397,6 +397,7 @@ namespace {
 
 struct QkvNormRopeCfg {
     int64_t rows;
+    int64_t smap_len;
     int64_t head_dim;
     int64_t n_head;
     int64_t n_head_kv;
@@ -426,7 +427,7 @@ struct QkvNormRopeCfg {
     int     pad_tail;
     float   rope_inv[256];
 };
-static_assert(sizeof(QkvNormRopeCfg) == 21 * sizeof(int64_t) + 4 * sizeof(bw::TensorView) +
+static_assert(sizeof(QkvNormRopeCfg) == 22 * sizeof(int64_t) + 4 * sizeof(bw::TensorView) +
               (12 + 256) * sizeof(int),
               "QkvNormRopeCfg must have no implicit padding");
 
@@ -570,6 +571,7 @@ __global__ __launch_bounds__(128) void bw_qkv_norm_rope_kernel(
     }
 
     if constexpr (DO_STORE) {
+        if (r >= cfg.smap_len) return;
         const int64_t slot = bw::ld_int(cfg.sm_v.dtype, slot_mapping, bw::offlin(cfg.sm_v, r));
         if (slot < 0) return;
         const int64_t blk = slot / cfg.block_size;
@@ -640,7 +642,7 @@ struct QkNormRopeGateCfg {
     int64_t n_head_kv;
     int64_t rot;
     int64_t cs_rows;
-    int64_t qg_rs, qg_ds;
+    int64_t qg_rs, qg_hs, qg_ds;
     int64_t k_rs, k_hs, k_ds;
     int64_t cs_rs, cs_ds;
     int64_t qo_rs, qo_hs, qo_ds;
@@ -669,7 +671,7 @@ struct QkNormRopeGateCfg {
     int     has_gate_out;
     int     pad_tail;
 };
-static_assert(sizeof(QkNormRopeGateCfg) == 31 * sizeof(int64_t) + 4 * sizeof(bw::TensorView) +
+static_assert(sizeof(QkNormRopeGateCfg) == 32 * sizeof(int64_t) + 4 * sizeof(bw::TensorView) +
               14 * sizeof(int),
               "QkNormRopeGateCfg must have no implicit padding");
 
@@ -713,7 +715,7 @@ __global__ __launch_bounds__(128) void bw_qk_norm_rope_gate_kernel(
     };
 
     if (h < cfg.n_head) {
-        const int64_t in_base = r * cfg.qg_rs + h * (2 * cfg.head_dim) * cfg.qg_ds;
+        const int64_t in_base = r * cfg.qg_rs + h * cfg.qg_hs;
         const int64_t qws = bw::laststride(cfg.qw_v);
         float x_reg[HD_ITERS];
         float ss = 0.0f;
@@ -892,6 +894,8 @@ int bw_qkv_norm_rope_impl(const RadArgs* a, RadStream s, bool do_store) {
     if (hd < 2 || hd > 512 || (hd & 1) || nh < 0 || nk <= 0 || bs <= 0) return RAD_E_SHAPE;
     if (!bw::is_float_dt(k->dtype) || !bw::is_float_dt(v->dtype) || !bw::is_float_dt(kw->dtype))
         return RAD_E_DTYPE;
+    if (!bw::is_int_dt(pos->dtype) && !bw::is_float_dt(pos->dtype)) return RAD_E_DTYPE;
+    if (do_store && !bw::is_int_dt(smap->dtype)) return RAD_E_DTYPE;
     if (do_store && !bw::is_float_dt(kv->dtype) && kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_I8)
         return RAD_E_DTYPE;
     if (nh > 0 && (!q || !qw)) return RAD_E_INVAL;
@@ -905,8 +909,10 @@ int bw_qkv_norm_rope_impl(const RadArgs* a, RadStream s, bool do_store) {
     else if (std::strcmp(lad, "rotary") != 0) return RAD_E_UNSUPPORTED;
     if (rot == 0) den = hd;
 
-    const int64_t rows = do_store ? rad_tensor_numel(smap) : rad_tensor_numel(pos);
-    if (rows <= 0 || rad_tensor_numel(pos) < rows || rad_tensor_numel(kw) < hd) return RAD_E_SHAPE;
+    const int64_t rows = rad_tensor_numel(pos);
+    const int64_t smap_len = do_store ? rad_tensor_numel(smap) : 0;
+    if (rows <= 0 || rad_tensor_numel(kw) < hd) return RAD_E_SHAPE;
+    if (do_store && smap_len <= 0) return RAD_E_SHAPE;
     if (nh > 0 && (rad_tensor_numel(q) < rows * nh * hd || rad_tensor_numel(qw) < hd))
         return RAD_E_SHAPE;
     if (rad_tensor_numel(k) < rows * nk * hd || rad_tensor_numel(v) < rows * nk * hd)
@@ -915,20 +921,21 @@ int bw_qkv_norm_rope_impl(const RadArgs* a, RadStream s, bool do_store) {
     QkvNormRopeCfg cfg;
     std::memset(&cfg, 0, sizeof cfg);
     cfg.rows       = rows;
+    cfg.smap_len   = smap_len;
     cfg.head_dim   = hd;
     cfg.n_head     = nh;
     cfg.n_head_kv  = nk;
     cfg.rotary_dim = rot;
     cfg.den        = den;
     cfg.q_rs = (nh > 0) ? bw::row_stride(q, nh * hd) : 0;
-    cfg.q_hs = (nh > 0 && q->rank >= 3) ? q->stride[q->rank - 2] : hd;
     cfg.q_ds = (nh > 0 && q->rank > 0) ? q->stride[q->rank - 1] : 1;
+    cfg.q_hs = (nh > 0 && q->rank >= 3) ? q->stride[q->rank - 2] : (hd * cfg.q_ds);
     cfg.k_rs = bw::row_stride(k, nk * hd);
-    cfg.k_hs = (k->rank >= 3) ? k->stride[k->rank - 2] : hd;
     cfg.k_ds = (k->rank > 0) ? k->stride[k->rank - 1] : 1;
+    cfg.k_hs = (k->rank >= 3) ? k->stride[k->rank - 2] : (hd * cfg.k_ds);
     cfg.v_rs = bw::row_stride(v, nk * hd);
-    cfg.v_hs = (v->rank >= 3) ? v->stride[v->rank - 2] : hd;
     cfg.v_ds = (v->rank > 0) ? v->stride[v->rank - 1] : 1;
+    cfg.v_hs = (v->rank >= 3) ? v->stride[v->rank - 2] : (hd * cfg.v_ds);
     cfg.pos_v = bw::make_view(pos);
     cfg.qw_v  = bw::make_view(qw);
     cfg.kw_v  = bw::make_view(kw);
@@ -1059,20 +1066,21 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store) {
     cfg.cs_rows   = cs_rows;
     cfg.qg_rs     = (nh > 0) ? bw::row_stride(qg, nh * 2 * hd) : 0;
     cfg.qg_ds     = (nh > 0 && qg->rank > 0) ? qg->stride[qg->rank - 1] : 1;
+    cfg.qg_hs     = (nh > 0 && qg->rank >= 3) ? qg->stride[qg->rank - 2] : (2 * hd * cfg.qg_ds);
     cfg.k_rs      = bw::row_stride(k, nk * hd);
-    cfg.k_hs      = (k->rank >= 3) ? k->stride[k->rank - 2] : hd;
     cfg.k_ds      = (k->rank > 0) ? k->stride[k->rank - 1] : 1;
+    cfg.k_hs      = (k->rank >= 3) ? k->stride[k->rank - 2] : (hd * cfg.k_ds);
     cfg.cs_rs     = bw::row_stride(cs_t, rot);
     cfg.cs_ds     = (cs_t->rank > 0) ? cs_t->stride[cs_t->rank - 1] : 1;
     cfg.qo_rs     = (nh > 0) ? bw::row_stride(qo, nh * hd) : 0;
-    cfg.qo_hs     = (nh > 0 && qo->rank >= 3) ? qo->stride[qo->rank - 2] : hd;
     cfg.qo_ds     = (nh > 0 && qo->rank > 0) ? qo->stride[qo->rank - 1] : 1;
+    cfg.qo_hs     = (nh > 0 && qo->rank >= 3) ? qo->stride[qo->rank - 2] : (hd * cfg.qo_ds);
     cfg.ko_rs     = bw::row_stride(ko, nk * hd);
-    cfg.ko_hs     = (ko->rank >= 3) ? ko->stride[ko->rank - 2] : hd;
     cfg.ko_ds     = (ko->rank > 0) ? ko->stride[ko->rank - 1] : 1;
+    cfg.ko_hs     = (ko->rank >= 3) ? ko->stride[ko->rank - 2] : (hd * cfg.ko_ds);
     cfg.go_rs     = (go && nh > 0) ? bw::row_stride(go, nh * hd) : 0;
-    cfg.go_hs     = (go && nh > 0 && go->rank >= 3) ? go->stride[go->rank - 2] : hd;
     cfg.go_ds     = (go && nh > 0 && go->rank > 0) ? go->stride[go->rank - 1] : 1;
+    cfg.go_hs     = (go && nh > 0 && go->rank >= 3) ? go->stride[go->rank - 2] : (hd * cfg.go_ds);
     cfg.pos_v     = bw::make_view(pos);
     cfg.qw_v      = bw::make_view(qw);
     cfg.kw_v      = bw::make_view(kw);
@@ -1104,8 +1112,8 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store) {
         const int64_t n_blocks = (kv->rank == 4) ? kv->shape[0] : (blk_el > 0 ? rad_tensor_numel(kv) / blk_el : 0);
         if (n_blocks <= 0) return RAD_E_SHAPE;
         cfg.v_rs       = bw::row_stride(v, nk * hd);
-        cfg.v_hs       = (v->rank >= 3) ? v->stride[v->rank - 2] : hd;
         cfg.v_ds       = (v->rank > 0) ? v->stride[v->rank - 1] : 1;
+        cfg.v_hs       = (v->rank >= 3) ? v->stride[v->rank - 2] : (hd * cfg.v_ds);
         cfg.v_dt       = v->dtype;
         cfg.block_size = bs;
         cfg.n_blocks   = n_blocks;

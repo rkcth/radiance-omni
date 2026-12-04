@@ -118,9 +118,7 @@ __device__ __forceinline__ void bw_add_y(void* y, int64_t off, float d) {
 }
 
 __device__ __forceinline__ uint32_t bw_ld_u32_pair(const uint16_t* p) {
-    uint32_t v = 0;
-    std::memcpy(&v, p, sizeof(uint32_t));
-    return v;
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 16);
 }
 
 __device__ __forceinline__ void bw_lora_mma_m16n8k16_bf16(
@@ -137,6 +135,8 @@ __device__ __forceinline__ void bw_lora_mma_m16n8k16_bf16(
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
           "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__)
+#error "bw_lora_mma_m16n8k16_bf16 requires sm_80 or newer"
 #else
     (void)d0; (void)d1; (void)d2; (void)d3;
     (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;

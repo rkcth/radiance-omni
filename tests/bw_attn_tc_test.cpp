@@ -264,11 +264,12 @@ HostQueryBounds host_query_bounds(int64_t row, const TcSimInput& in) {
         }
     }
     if (k_lo < 0)       k_lo = 0;
+    if (k_hi < 0)       k_hi = 0;
     if (k_hi > max_ctx) k_hi = max_ctx;
     if (k_lo > k_hi)    k_lo = k_hi;
 
     qb.seq   = seq;
-    qb.k_lo  = k_lo;
+    qb.k_lo  = (ctx_len > 0) ? k_lo : 0;
     qb.k_hi  = (ctx_len > 0) ? k_hi : 0;
     qb.base  = base;
     qb.tmask = tmask;
@@ -283,8 +284,8 @@ void run_tc_sim(const TcSimInput& in) {
     const int HD_PAD  = bw_attn::tc_hd_bucket(in.head_dim);
     const int K_TILES = HD_PAD / 16;
     const int D_BLKS  = HD_PAD / 8;
-    const int SK_STRIDE = (HD_PAD / 2) + 4;
-    const int SV_STRIDE = (BN / 2) + 4;
+    const int SK_HSTRIDE = HD_PAD + 8;
+    const int SV_HSTRIDE = BN + 8;
 
     const int64_t kv_row_el = (in.kv_dt == RAD_I8) ? (2 * in.head_dim + 4) : (2 * in.head_dim);
     const int64_t kv_so = kv_row_el;
@@ -377,10 +378,11 @@ void run_tc_sim(const TcSimInput& in) {
             }
         }
 
-        std::vector<uint32_t> sK(static_cast<size_t>(BN * SK_STRIDE), 0u);
-        std::vector<uint32_t> sV_T(static_cast<size_t>(HD_PAD * SV_STRIDE), 0u);
-        uint16_t* sK_u16 = reinterpret_cast<uint16_t*>(sK.data());
-        uint16_t* sV_u16 = reinterpret_cast<uint16_t*>(sV_T.data());
+        auto pack_pair = [](const uint16_t* p) -> uint32_t {
+            return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 16);
+        };
+        std::vector<uint16_t> sK(static_cast<size_t>(BN * SK_HSTRIDE), 0u);
+        std::vector<uint16_t> sV_T(static_cast<size_t>(HD_PAD * SV_HSTRIDE), 0u);
         float s_ksc[BN], s_vsc[BN];
         int s_valid_k[BN];
 
@@ -401,6 +403,7 @@ void run_tc_sim(const TcSimInput& in) {
             for (int64_t k_tile = tile_klo; k_tile < tile_khi; k_tile += BN) {
                 std::fill(sK.begin(), sK.end(), 0u);
                 std::fill(sV_T.begin(), sV_T.end(), 0u);
+                bool tile_v_nonfinite = false;
                 for (int n = 0; n < BN; ++n) {
                     const int64_t k_pos = k_tile + n;
                     int32_t phys_blk = -1;
@@ -418,15 +421,19 @@ void run_tc_sim(const TcSimInput& in) {
                         s_ksc[n] = 1.0f; s_vsc[n] = 1.0f;
                         const uint16_t* p16 = static_cast<const uint16_t*>(in.kv) + kv_row;
                         for (int d = 0; d < in.head_dim; ++d) {
-                            sK_u16[n * (SK_STRIDE * 2) + d] = p16[d];
-                            sV_u16[d * (SV_STRIDE * 2) + n] = p16[in.head_dim + d];
+                            const uint16_t vv_b = p16[in.head_dim + d];
+                            if ((vv_b & 0x7f80u) == 0x7f80u) tile_v_nonfinite = true;
+                            sK[static_cast<size_t>(n * SK_HSTRIDE + d)] = p16[d];
+                            sV_T[static_cast<size_t>(d * SV_HSTRIDE + n)] = vv_b;
                         }
                     } else if (in.kv_dt == RAD_F8E4M3) {
                         s_ksc[n] = 1.0f; s_vsc[n] = 1.0f;
                         const uint8_t* p8 = static_cast<const uint8_t*>(in.kv) + kv_row;
                         for (int d = 0; d < in.head_dim; ++d) {
-                            sK_u16[n * (SK_STRIDE * 2) + d] = sim_e4m3_to_bf16(p8[d]);
-                            sV_u16[d * (SV_STRIDE * 2) + n] = sim_e4m3_to_bf16(p8[in.head_dim + d]);
+                            const uint16_t vv_b = sim_e4m3_to_bf16(p8[in.head_dim + d]);
+                            if ((vv_b & 0x7f80u) == 0x7f80u) tile_v_nonfinite = true;
+                            sK[static_cast<size_t>(n * SK_HSTRIDE + d)] = sim_e4m3_to_bf16(p8[d]);
+                            sV_T[static_cast<size_t>(d * SV_HSTRIDE + n)] = vv_b;
                         }
                     } else { /* RAD_I8 */
                         const uint8_t* rp = static_cast<const uint8_t*>(in.kv) + kv_row;
@@ -436,11 +443,12 @@ void run_tc_sim(const TcSimInput& in) {
                                        (static_cast<uint16_t>(rp[2 * in.head_dim + 3]) << 8);
                         s_ksc[n] = rad_f16_to_f32(khs);
                         s_vsc[n] = rad_f16_to_f32(vhs);
+                        if (!std::isfinite(s_vsc[n])) tile_v_nonfinite = true;
                         const int8_t* kp = reinterpret_cast<const int8_t*>(rp);
                         const int8_t* vp = kp + in.head_dim;
                         for (int d = 0; d < in.head_dim; ++d) {
-                            sK_u16[n * (SK_STRIDE * 2) + d] = sim_i8_to_bf16(kp[d]);
-                            sV_u16[d * (SV_STRIDE * 2) + n] = sim_i8_to_bf16(vp[d]);
+                            sK[static_cast<size_t>(n * SK_HSTRIDE + d)] = sim_i8_to_bf16(kp[d]);
+                            sV_T[static_cast<size_t>(d * SV_HSTRIDE + n)] = sim_i8_to_bf16(vp[d]);
                         }
                     }
                 }
@@ -467,8 +475,8 @@ void run_tc_sim(const TcSimInput& in) {
                             uint32_t bf[32][2];
                             for (int l = 0; l < 32; ++l) {
                                 const int grp = l >> 2, tg = l & 3;
-                                bf[l][0] = sK[(nt * 8 + grp) * SK_STRIDE + kt * 8 + tg];
-                                bf[l][1] = sK[(nt * 8 + grp) * SK_STRIDE + kt * 8 + tg + 4];
+                                bf[l][0] = pack_pair(&sK[static_cast<size_t>((nt * 8 + grp) * SK_HSTRIDE + kt * 16 + tg * 2)]);
+                                bf[l][1] = pack_pair(&sK[static_cast<size_t>((nt * 8 + grp) * SK_HSTRIDE + kt * 16 + tg * 2 + 8)]);
                             }
                             sim_warp_mma_m16n8k16_bf16(s_acc[nt], af, bf);
                         }
@@ -577,40 +585,77 @@ void run_tc_sim(const TcSimInput& in) {
                     }
 
                     if (any_upd) {
-                        for (int ks = 0; ks < 2; ++ks) {
-                            uint32_t pa[32][4];
-                            for (int l = 0; l < 32; ++l) {
-                                pa[l][0] = sim_pack_bf16x2(p_v[ks * 2 + 0][l][0], p_v[ks * 2 + 0][l][1]);
-                                pa[l][1] = sim_pack_bf16x2(p_v[ks * 2 + 0][l][2], p_v[ks * 2 + 0][l][3]);
-                                pa[l][2] = sim_pack_bf16x2(p_v[ks * 2 + 1][l][0], p_v[ks * 2 + 1][l][1]);
-                                pa[l][3] = sim_pack_bf16x2(p_v[ks * 2 + 1][l][2], p_v[ks * 2 + 1][l][3]);
-                            }
-                            for (int db = 0; db < D_BLKS; ++db) {
-                                uint32_t vb[32][2];
+                        if (!tile_v_nonfinite) {
+                            for (int ks = 0; ks < 2; ++ks) {
+                                uint32_t pa[32][4];
                                 for (int l = 0; l < 32; ++l) {
-                                    const int grp = l >> 2, tg = l & 3;
-                                    vb[l][0] = sV_T[(db * 8 + grp) * SV_STRIDE + ks * 8 + tg];
-                                    vb[l][1] = sV_T[(db * 8 + grp) * SV_STRIDE + ks * 8 + tg + 4];
+                                    pa[l][0] = sim_pack_bf16x2(p_v[ks * 2 + 0][l][0], p_v[ks * 2 + 0][l][1]);
+                                    pa[l][1] = sim_pack_bf16x2(p_v[ks * 2 + 0][l][2], p_v[ks * 2 + 0][l][3]);
+                                    pa[l][2] = sim_pack_bf16x2(p_v[ks * 2 + 1][l][0], p_v[ks * 2 + 1][l][1]);
+                                    pa[l][3] = sim_pack_bf16x2(p_v[ks * 2 + 1][l][2], p_v[ks * 2 + 1][l][3]);
                                 }
-                                float d_tmp[32][4] = {};
-                                if (all_both_upd) {
-                                    for (int l = 0; l < 32; ++l)
-                                        for (int j = 0; j < 4; ++j)
-                                            d_tmp[l][j] = o_acc[w][(db * 32 + l) * 4 + j];
-                                    sim_warp_mma_m16n8k16_bf16(d_tmp, pa, vb);
-                                    for (int l = 0; l < 32; ++l)
-                                        for (int j = 0; j < 4; ++j)
-                                            o_acc[w][(db * 32 + l) * 4 + j] = d_tmp[l][j];
-                                } else {
-                                    sim_warp_mma_m16n8k16_bf16(d_tmp, pa, vb);
+                                for (int db = 0; db < D_BLKS; ++db) {
+                                    uint32_t vb[32][2];
                                     for (int l = 0; l < 32; ++l) {
-                                        if (upd0[l]) {
-                                            o_acc[w][(db * 32 + l) * 4 + 0] += d_tmp[l][0];
-                                            o_acc[w][(db * 32 + l) * 4 + 1] += d_tmp[l][1];
+                                        const int grp = l >> 2, tg = l & 3;
+                                        vb[l][0] = pack_pair(&sV_T[static_cast<size_t>((db * 8 + grp) * SV_HSTRIDE + ks * 16 + tg * 2)]);
+                                        vb[l][1] = pack_pair(&sV_T[static_cast<size_t>((db * 8 + grp) * SV_HSTRIDE + ks * 16 + tg * 2 + 8)]);
+                                    }
+                                    float d_tmp[32][4] = {};
+                                    if (all_both_upd) {
+                                        for (int l = 0; l < 32; ++l)
+                                            for (int j = 0; j < 4; ++j)
+                                                d_tmp[l][j] = o_acc[w][(db * 32 + l) * 4 + j];
+                                        sim_warp_mma_m16n8k16_bf16(d_tmp, pa, vb);
+                                        for (int l = 0; l < 32; ++l)
+                                            for (int j = 0; j < 4; ++j)
+                                                o_acc[w][(db * 32 + l) * 4 + j] = d_tmp[l][j];
+                                    } else {
+                                        sim_warp_mma_m16n8k16_bf16(d_tmp, pa, vb);
+                                        for (int l = 0; l < 32; ++l) {
+                                            if (upd0[l]) {
+                                                o_acc[w][(db * 32 + l) * 4 + 0] += d_tmp[l][0];
+                                                o_acc[w][(db * 32 + l) * 4 + 1] += d_tmp[l][1];
+                                            }
+                                            if (upd1[l]) {
+                                                o_acc[w][(db * 32 + l) * 4 + 2] += d_tmp[l][2];
+                                                o_acc[w][(db * 32 + l) * 4 + 3] += d_tmp[l][3];
+                                            }
                                         }
-                                        if (upd1[l]) {
-                                            o_acc[w][(db * 32 + l) * 4 + 2] += d_tmp[l][2];
-                                            o_acc[w][(db * 32 + l) * 4 + 3] += d_tmp[l][3];
+                                    }
+                                }
+                            }
+                        } else {
+                            for (int l = 0; l < 32; ++l) {
+                                const int grp = l >> 2, tg = l & 3;
+                                const int quad_base = grp * 4;
+                                for (int nt = 0; nt < 4; ++nt) {
+                                    for (int src_tg = 0; src_tg < 4; ++src_tg) {
+                                        const int src_l = quad_base + src_tg;
+                                        for (int c = 0; c < 2; ++c) {
+                                            const int col = nt * 8 + src_tg * 2 + c;
+                                            const float pv0 = p_v[nt][src_l][c];
+                                            const float sv0 = s_acc[nt][src_l][c];
+                                            const float pv1 = p_v[nt][src_l][2 + c];
+                                            const float sv1 = s_acc[nt][src_l][2 + c];
+                                            const bool act0 = upd0[l] && (sv0 != -INFINITY || std::isnan(sv0));
+                                            const bool act1 = upd1[l] && (sv1 != -INFINITY || std::isnan(sv1));
+                                            if (act0 || act1) {
+                                                for (int db = 0; db < D_BLKS; ++db) {
+                                                    const int d0 = db * 8 + tg * 2;
+                                                    const int d1 = d0 + 1;
+                                                    const float v0 = rad_bf16_to_f32(sV_T[static_cast<size_t>(d0 * SV_HSTRIDE + col)]);
+                                                    const float v1 = rad_bf16_to_f32(sV_T[static_cast<size_t>(d1 * SV_HSTRIDE + col)]);
+                                                    if (act0) {
+                                                        o_acc[w][(db * 32 + l) * 4 + 0] += pv0 * v0;
+                                                        o_acc[w][(db * 32 + l) * 4 + 1] += pv0 * v1;
+                                                    }
+                                                    if (act1) {
+                                                        o_acc[w][(db * 32 + l) * 4 + 2] += pv1 * v0;
+                                                        o_acc[w][(db * 32 + l) * 4 + 3] += pv1 * v1;
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -676,8 +721,7 @@ double max_abs_diff_bf16(const std::vector<uint16_t>& a, const std::vector<uint1
     for (size_t i = 0; i < a.size(); ++i) {
         const float fa = rad_bf16_to_f32(a[i]);
         const float fb = rad_bf16_to_f32(b[i]);
-        if (std::isnan(fa) && std::isnan(fb)) continue;
-        if (std::isnan(fa) || std::isnan(fb)) return 1e9;
+        if (!std::isfinite(fa) || !std::isfinite(fb)) return 1e9;
         mx = std::max(mx, static_cast<double>(std::fabs(fa - fb)));
     }
     return mx;
@@ -1028,6 +1072,71 @@ TEST(tc_paged_tree_verify_sinks_and_ragged_mixed_isolation_vs_libref) {
                 CHECK_EQ(out_tc[idx], out_clean[idx]);
             }
         }
+    }
+
+    /* 4. Intra-tile masked-V non-finite (NaN/+Inf) isolation:
+     *    Inject NaN into causal-future key V[10] and +Inf into causal-future key V[12]
+     *    inside the SAME 32-key tile of a single sequence, and verify earlier causal rows
+     *    (0..9) remain 100% finite and match libref! */
+    {
+        const int64_t q_len = 16, gqa_i = 2, kv_h = 1, q_h = gqa_i * kv_h;
+        const int64_t hd_i = 64, bs_i = 16, mb_i = 2, nblk_i = 2;
+        const float sc_i = 1.0f / std::sqrt(static_cast<float>(hd_i));
+        std::vector<uint16_t> q_i(static_cast<size_t>(q_len * q_h * hd_i));
+        std::vector<uint16_t> kv_i(static_cast<size_t>(nblk_i * kv_h * bs_i * 2 * hd_i));
+        for (auto& v : q_i) v = rad_f32_to_bf16(rand_f32(0.75f));
+        for (auto& v : kv_i) v = rad_f32_to_bf16(rand_f32(0.75f));
+        /* Poison V of key positions 10 (qNaN) and 12 (+Inf) in block 0! */
+        kv_i[static_cast<size_t>(10 * 2 * hd_i + hd_i + 3)] = 0x7fc0u;
+        kv_i[static_cast<size_t>(12 * 2 * hd_i + hd_i + 7)] = 0x7f80u;
+        std::vector<int32_t> bt_i = { 0, 1 };
+        std::vector<int32_t> sq_i = { static_cast<int32_t>(q_len) };
+        std::vector<uint16_t> o_ref_i(static_cast<size_t>(q_len * q_h * hd_i), 0);
+        std::vector<uint16_t> o_tc_i(static_cast<size_t>(q_len * q_h * hd_i), 0);
+
+        RadParam pi[] = { P_I("q_len", q_len), P_I("head_dim", hd_i), P_I("gqa", gqa_i),
+                          P_I("block_size", bs_i), P_I("causal", 1), P_I("window", 0),
+                          P_S("q_dtype", "bf16"), P_S("kv_dtype", "bf16"), P_F("scale", sc_i) };
+        RadTensor ti[] = {
+            make_3d(q_i.data(), RAD_BF16, q_len, q_h, hd_i),
+            make_4d(kv_i.data(), RAD_BF16, nblk_i, kv_h, bs_i, 2 * hd_i),
+            make_2d(bt_i.data(), RAD_I32, 1, mb_i),
+            make_1d(sq_i.data(), RAD_I32, 1),
+            make_absent(), make_absent(), make_absent(),
+            make_3d(o_ref_i.data(), RAD_BF16, q_len, q_h, hd_i)
+        };
+        RadArgs ai { ti, 8, pi, 9, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        CHECK_EQ(ref.paged(&ai, nullptr), RAD_OK);
+
+        TcSimInput sim_i {};
+        sim_i.rows = q_len; sim_i.n_seq = 1; sim_i.q_heads = q_h; sim_i.kv_heads = kv_h;
+        sim_i.gqa = gqa_i; sim_i.head_dim = hd_i; sim_i.block_size = bs_i; sim_i.max_blocks = mb_i;
+        sim_i.kv_blocks = nblk_i; sim_i.causal = 1; sim_i.window = 0; sim_i.scale = sc_i;
+        sim_i.kv_dt = RAD_BF16; sim_i.q_bf16 = q_i.data(); sim_i.kv = kv_i.data();
+        sim_i.bt = bt_i.data(); sim_i.seqused = sq_i.data(); sim_i.out_bf16 = o_tc_i.data();
+        run_tc_sim(sim_i);
+
+        double max_fin_err = 0.0;
+        for (int64_t r = 0; r < 10; ++r) {
+            for (int64_t j = 0; j < q_h * hd_i; ++j) {
+                const size_t idx = static_cast<size_t>(r * q_h * hd_i + j);
+                const float rf = rad_bf16_to_f32(o_ref_i[idx]);
+                const float tf = rad_bf16_to_f32(o_tc_i[idx]);
+                CHECK(std::isfinite(rf));
+                CHECK(std::isfinite(tf));
+                max_fin_err = std::max(max_fin_err, std::fabs(static_cast<double>(rf - tf)));
+            }
+        }
+        /* Rows >= 10 can see V[10]=NaN so dim 3 must propagate NaN matching libref! */
+        for (int64_t r = 10; r < q_len; ++r) {
+            for (int64_t h = 0; h < q_h; ++h) {
+                const size_t idx = static_cast<size_t>((r * q_h + h) * hd_i + 3);
+                CHECK(std::isnan(rad_bf16_to_f32(o_ref_i[idx])));
+                CHECK(std::isnan(rad_bf16_to_f32(o_tc_i[idx])));
+            }
+        }
+        std::fprintf(stderr, "    %-32s max_abs=%.4e\n", "intratile_masked_v_nan_inf", max_fin_err);
+        CHECK(max_fin_err <= 8e-3);
     }
 }
 

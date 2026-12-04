@@ -484,6 +484,7 @@ TEST(lora_routing_and_code_conversions) {
     CHECK_EQ(bw_lora::z_fan(512, 4, 64, 16), 1);
     CHECK(bw_lora::z_fan(2, 4, 16, 16) == 4);
     CHECK(bw_lora::use_shrink_mma(bw_lora::kBF16, 1024, 1024, false));
+    CHECK(!bw_lora::use_shrink_mma(bw_lora::kBF16, 1024, 128, true));
     CHECK(bw_lora::use_shrink_mma(bw_lora::kE4M3, 1024, 128, true));
     CHECK(!bw_lora::use_shrink_mma(bw_lora::kE4M3, 1024, 48, true));
     CHECK(!bw_lora::use_shrink_mma(bw_lora::kF16, 1024, 1024, false));
@@ -598,6 +599,8 @@ TEST(lora_shrink_parity_and_m_invariance_vs_libref) {
                     CHECK_EQ(f32_bits(t_bw[idx]), kSentinelBits);
                     CHECK_EQ(f32_bits(t_ref[idx]), kSentinelBits);
                 } else {
+                    CHECK(std::isfinite(t_ref[idx]));
+                    CHECK(std::isfinite(t_bw[idx]));
                     const double err = std::fabs(static_cast<double>(t_bw[idx]) - static_cast<double>(t_ref[idx]));
                     max_err = std::max(max_err, err);
                 }
@@ -731,7 +734,11 @@ TEST(lora_expand_and_expand_mm_parity_zero_scale_and_base_neg_zero_vs_libref) {
                             if (tc.ydt == bw_lora::kF16)  return rad_f16_to_f32(reinterpret_cast<const uint16_t*>(buf.data())[idx]);
                             return reinterpret_cast<const float*>(buf.data())[idx];
                         };
-                        max_err = std::max(max_err, std::fabs(static_cast<double>(rd(y_bw)) - static_cast<double>(rd(y_ref))));
+                        const float b_v = rd(y_bw);
+                        const float r_v = rd(y_ref);
+                        CHECK(std::isfinite(b_v));
+                        CHECK(std::isfinite(r_v));
+                        max_err = std::max(max_err, std::fabs(static_cast<double>(b_v) - static_cast<double>(r_v)));
                     }
                 }
             }
