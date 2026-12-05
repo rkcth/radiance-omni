@@ -4,6 +4,12 @@
  */
 #include "engine_priv.h"
 #include "place/expert_memory.h"
+#include "place/expert_residency.h"
+#include "format/omni.h"
+#include "format/rope_override.h"
+#include "format/tunecache.h"
+#include "util/persist_fs.h"
+#include "util/simd.h"
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
 #include "gen/video_driver.h"
@@ -3586,6 +3592,408 @@ bool Engine::flush_copies() {
     return landed;
 }
 
+/* ============================================================================
+ * OMNI-ONLY — DO NOT UPSTREAM
+ * Origin: hardened write-on-close persistence inspired by StillDeadcode/radiance#797
+ *         (Tangenius), plus radiance-omni hot-expert VRAM residency persistence.
+ * ============================================================================ */
+/* ------------------------------------------------------------------ write-on-close persistence */
+/* Hardened --prefix-cache-save (inspired by StillDeadcode/radiance PR #797 by Tangenius) and
+ * --expert-residency-save: zero serving-time disk writes, complete identity fingerprinting,
+ * atomic tmp + fsync + rename + parent-dir fsync on graceful shutdown ONLY. */
+
+static std::string build_and_plugins_fingerprint(const LoadedPlugins& plugins) {
+    std::string id = fmt("radiance %s; machine %s; host %d", RAD_VERSION,
+                         rad_machine_key().c_str(), (int)device_is_host());
+    const std::string exe_fp = persist::proc_self_exe_fingerprint();
+    if (!exe_fp.empty()) id += "; exe " + exe_fp;
+    id += fmt("; arch_plugin %s@%s id %s quant %s; libs %s",
+              plugins.arch_plugin.c_str(), plugins.arch_version.c_str(),
+              plugins.arch_id.c_str(), plugins.arch_quant.c_str(),
+              plugins.libraries().c_str());
+    if (plugins.registry) {
+        std::vector<std::string> pfps;
+        pfps.reserve(plugins.registry->plugins().size());
+        for (const Plugin& p : plugins.registry->plugins()) {
+            const std::string fp = persist::file_stat_fingerprint(p.path.c_str());
+            pfps.push_back(p.name + "@" + p.version + "=" + (fp.empty() ? p.path : fp));
+        }
+        std::sort(pfps.begin(), pfps.end());
+        for (const std::string& s : pfps) id += "; so " + s;
+    }
+    return id;
+}
+
+std::string Engine::prefix_file_identity() const {
+    if (!file_ || ranks_.empty()) return std::string();
+    const std::string model_fp = persist::file_stat_fingerprint(file_->path());
+    if (model_fp.empty()) return std::string();
+
+    std::string id = build_and_plugins_fingerprint(plugins_);
+    id += "; model " + model_fp;
+    if (omni_) id += "; omni " + omni_->directory_sha256_hex();
+
+    if (side_) {
+        const std::string side_fp = persist::file_stat_fingerprint(side_->path());
+        id += "; sidecar " + (side_fp.empty() ? std::string(side_->path()) : side_fp);
+    } else {
+        id += "; sidecar none";
+    }
+
+    const char* gdn_anchor = std::getenv("RADIANCE_GDN_ANCHOR");
+    const char* gdn_sr     = std::getenv("RADIANCE_GDN_SR");
+    id += fmt("; meta %s %s; det %d max_ctx %lld; tp %d wire %d min_kb %lld; kv %s state %s "
+              "gdn_anchor %s gdn_sr %s; interval %lld",
+              meta_.name ? meta_.name : "", meta_.quant ? meta_.quant : "",
+              (int)cfg_.deterministic, (long long)cfg_.max_ctx,
+              cfg_.tp, cfg_.tp_wire_exact, (long long)cfg_.tp_wire_min_kb,
+              cfg_.kv_cache_dtype.c_str(), cfg_.state_cache_dtype.c_str(),
+              (gdn_anchor && gdn_anchor[0]) ? gdn_anchor : "off",
+              (gdn_sr && gdn_sr[0]) ? gdn_sr : "default",
+              (long long)geo_.checkpoint_interval);
+
+    /* Rotary / YaRN identity: both CLI override string and effective post-override KV keys. */
+    id += "; rope_cli " + (cfg_.rope_scaling.empty() ? std::string("container") : cfg_.rope_scaling);
+    id += "; rope_eff " + rope_identity(meta_kv_k_, meta_kv_v_);
+
+    /* Control vector / HATS / CAST identity:
+     *   - Single-vector salt (`cvec_salt_`) hashes all weights, scales, router, gates, and auto-refusal.
+     *   - Under `cvec_slots_`, each request carries its own content-derived `req.cvec_salt` hashed into
+     *     every BlockHash. `cvec_default_` is runtime-mutable and already partitioned by BlockHash salt,
+     *     so it is intentionally excluded. Float CAST parameters use exact IEEE-754 hex bits. */
+    id += fmt("; cvec loaded=%d slotted=%d cast=%d salt=%016llx",
+              (int)cvec_.loaded(), (int)(cvec_slots_ != nullptr), (int)cvec_.has_cast(),
+              (unsigned long long)cvec_salt_);
+    if (cvec_.has_cast()) {
+        uint32_t boost_bits = 0;
+        std::memcpy(&boost_bits, &cast_cfg_.prefill_out_boost, sizeof boost_bits);
+        id += fmt("; cast ta=%lld rs=%lld re=%lld boost=%08x sk=%d rr=%d ptr=%d ptt=%d st=%d cf=%d",
+                  (long long)cast_cfg_.think_after, (long long)cast_cfg_.think_ramp_start,
+                  (long long)cast_cfg_.think_ramp_end, (unsigned)boost_bits,
+                  (int)cast_cfg_.prefill_suffix_k, (int)cast_cfg_.reroute_on_think_close,
+                  (int)cast_cfg_.per_token_route, (int)cast_cfg_.post_tool_token,
+                  (int)cast_cfg_.suppress_steer_on_tools, (int)cast_cfg_.suspend_in_code_fences);
+    }
+
+    /* Per-rank resolved KV group declarations (exact resolved dtype, geometry, SR bits) AND
+     * KVGroupPlan layouts for EVERY rank (handles uneven TP head splits and auto dtypes cleanly). */
+    id += fmt("; ranks %zu entry_bytes %lld ck_bytes %lld",
+              ranks_.size(), (long long)ranks_[0]->tiers.entry_bytes(),
+              (long long)(ck_store_.enabled() ? ck_store_.slot_bytes() : 0));
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        id += fmt("; r%d", ranks_[ri]->index);
+        for (const KVGroupInfo& g : ranks_[ri]->program.kv_groups) {
+            id += fmt("|g:%s:%d:%u:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%zu:%d:%d:%d:%d",
+                      g.name.c_str(), g.decl.kind, (unsigned)g.decl.dtype,
+                      (long long)g.decl.window, (long long)g.decl.n_head_kv,
+                      (long long)g.decl.head_dim, (long long)g.decl.state_dim[0],
+                      (long long)g.decl.state_dim[1], (long long)g.decl.conv_width,
+                      (long long)g.block_size, (long long)g.bytes_per_block, g.layers.size(),
+                      (int)g.zero, (int)g.dense_read, (int)g.replicated, (int)g.drafter);
+        }
+        for (const KVGroupPlan& p : ranks_[ri]->kv.plans()) {
+            id += fmt("|p:%s:%d:%lld:%lld:%lld:%lld:%lld:%lld:%d:%lld:%d:%d",
+                      p.name.c_str(), p.kind, (long long)p.n_layers, (long long)p.block_size,
+                      (long long)p.bytes_per_block, (long long)p.bytes_per_state,
+                      (long long)p.conv_slots, (long long)p.window_blocks,
+                      (int)p.runtime_win, (long long)p.runtime_tokens,
+                      (int)p.win_snap, (int)p.drafter);
+        }
+    }
+    return id;
+}
+
+static void note_prefix_file(const char* did, const std::string& path,
+                             const PrefixCache::FileStats& st, int64_t block, uint64_t t0) {
+    RAD_INFO("prefix cache: %s %lld entries (%lld tokens), %lld snapshot(s) and %lld session(s), "
+             "%s in %.2f s (%s)", did, (long long)st.entries, (long long)(st.entries * block),
+             (long long)st.snapshots, (long long)st.sessions, humanb(st.bytes).c_str(),
+             (double)(rad_mono_ns() - t0) * 1e-9, path.c_str());
+}
+
+void Engine::prefix_file_load() {
+    cached_prefix_identity_.clear();
+    prefix_file_loaded_ = false;
+    if (cfg_.prefix_cache_save.empty() || ranks_.empty()) return;
+    if (cfg_.deterministic) {
+        RAD_INFO("prefix cache: --prefix-cache-save skipped under --deterministic");
+        return;
+    }
+    if (!ranks_[0]->tiers.host_on()) {
+        RAD_WARN("prefix cache: --prefix-cache-save needs a host tier (--prefix-cache-mib); "
+                 "nothing will be loaded or saved");
+        return;
+    }
+    /* Capture immutable startup identity once (prevents rolling-update TOCTOU at shutdown). */
+    cached_prefix_identity_ = prefix_file_identity();
+    if (cached_prefix_identity_.empty()) {
+        RAD_WARN("prefix cache: --prefix-cache-save needs a .rad/.omni container to fingerprint "
+                 "the model; it is off for %s", cfg_.model.c_str());
+        return;
+    }
+    const uint64_t t0 = rad_mono_ns();
+    PrefixCache::FileStats st;
+    const auto lk = sched_.hold();   /* a session release from an HTTP thread waits */
+    const int rc = ranks_[0]->prefix.load(cfg_.prefix_cache_save, cached_prefix_identity_,
+                                          &ck_store_, &st, cfg_.prefix_cache_save_keep);
+    if (rc == RAD_E_NOTFOUND) {
+        RAD_INFO("prefix cache: no %s to load, starting cold", cfg_.prefix_cache_save.c_str());
+    } else if (rc == RAD_OK) {
+        prefix_file_loaded_ = true;
+        note_prefix_file(cfg_.prefix_cache_save_keep ? "loaded (kept)" : "loaded",
+                         cfg_.prefix_cache_save, st, ranks_[0]->prefix.block_size(), t0);
+    } else if (rc == RAD_E_FORMAT) {
+        /* If the target is a symlink, foreign-owned, or non-RADPCS02 user file, disable shutdown
+         * save immediately so hitting Ctrl-C never clobbers an unrelated file. */
+        if (!persist::verify_overwrite_safe(cfg_.prefix_cache_save, "RADPCS02", 8)) {
+            RAD_WARN("prefix cache: %s is not a valid owned RADPCS02 file; disabling save on "
+                     "shutdown for this path", cfg_.prefix_cache_save.c_str());
+            cached_prefix_identity_.clear();
+        }
+    } else {
+        RAD_WARN("prefix cache: reading %s failed (%s), starting cold",
+                 cfg_.prefix_cache_save.c_str(), rad_strerror(rc));
+        if (!persist::verify_overwrite_safe(cfg_.prefix_cache_save, "RADPCS02", 8))
+            cached_prefix_identity_.clear();
+    }
+}
+
+/* After the step loop and every rank thread have stopped: drain any in-flight P1.1 async restore
+ * first (binding each rank's device explicitly), then land both already-in-flight and queued host
+ * writebacks so the last served turns are included in the write-on-close snapshot. */
+void Engine::prefix_file_save() {
+    if (cfg_.prefix_cache_save.empty() || ranks_.empty() || cfg_.deterministic) return;
+    const std::string& id = cached_prefix_identity_;
+    if (id.empty()) return;
+    const uint64_t t0 = rad_mono_ns();
+    if (rad_dev_set(ranks_[0]->device) < 0) {
+        RAD_WARN("prefix cache: cannot bind rank 0 device at shutdown; skipping save");
+        return;
+    }
+    const auto lk = sched_.hold();
+
+    /* Drain any in-flight P1.1 async host->VRAM restore before touching transfer streams or
+     * reading host arena slots. */
+    if (pump_ && pump_->restore_active.load(std::memory_order_acquire)) {
+        TierPump& P = *pump_;
+        for (size_t i = 0; i < ranks_.size(); ++i) {
+            if (i < P.restore.rank_st.size() && P.restore.rank_st[i] == 0 &&
+                ranks_[i]->tierx.enabled()) {
+                if (rad_dev_set(ranks_[i]->device) < 0)
+                    P.restore.rank_st[i] = RAD_E_DEVICE;
+                else
+                    P.restore.rank_st[i] = ranks_[i]->tierx.wait_restore();
+            }
+        }
+        if (ranks_.size() > 1 && rad_dev_set(ranks_[0]->device) < 0) return;
+        (void)poll_restore_locked();
+    }
+
+    /* Land both any already-in-flight P.copy batch and every queued writeback (up to 64 batches
+     * per flush_copies() call). */
+    while ((pump_ && !pump_->copy.empty()) || ranks_[0]->tiers.writeback_waiting()) {
+        if (!flush_copies()) break;
+    }
+
+    PrefixCache::FileStats st;
+    /* When startup did not load a matching file (cold start or cross-model mismatch) and nothing
+     * was cached during this run, skip writing a 0-entry file so an existing snapshot belonging to
+     * another model is never clobbered on a quick Ctrl-C. */
+    const int rc = ranks_[0]->prefix.save(cfg_.prefix_cache_save, id, &ck_store_, &st,
+                                          /*skip_if_empty=*/!prefix_file_loaded_);
+    if (rc == RAD_OK && st.skipped_empty)
+        RAD_INFO("prefix cache: host tier is empty after cold start; skipping save (%s)",
+                 cfg_.prefix_cache_save.c_str());
+    else if (rc == RAD_OK)
+        note_prefix_file("saved", cfg_.prefix_cache_save, st, ranks_[0]->prefix.block_size(), t0);
+    else if (rc == RAD_E_UNSUPPORTED)
+        RAD_WARN("prefix cache: --prefix-cache-save without a host tier (--prefix-cache-mib) "
+                 "saves nothing");
+}
+
+/* ---- --expert-residency-save (write-on-close hot-expert VRAM residency) ---- */
+std::string Engine::expert_residency_identity() const {
+    if (ranks_.empty()) return std::string();
+    std::string id = "expert_residency";
+    if (file_) {
+        const std::string mfp = persist::file_stat_fingerprint(file_->path());
+        id += "; model " + (mfp.empty() ? std::string(file_->path()) : mfp);
+        if (omni_) id += "; omni " + omni_->directory_sha256_hex();
+    } else {
+        id += "; ckpt " + persist::path_or_canonical(cfg_.model.c_str());
+    }
+    if (side_) {
+        const std::string sfp = persist::file_stat_fingerprint(side_->path());
+        id += "; sidecar " + (sfp.empty() ? std::string(side_->path()) : sfp);
+    } else {
+        id += "; sidecar none";
+    }
+    id += fmt("; meta %s %s L=%d E=%d arch=%s/%s; tp=%d split=%s draft_exp=%s ranks=%zu",
+              meta_.name ? meta_.name : "", meta_.quant ? meta_.quant : "",
+              (int)meta_.n_layers, (int)meta_.n_expert,
+              plugins_.arch_id.c_str(), plugins_.arch_quant.c_str(),
+              cfg_.tp, cfg_.expert_split.empty() ? "even" : cfg_.expert_split.c_str(),
+              cfg_.draft_expert_placement.c_str(), ranks_.size());
+
+    /* Per-rank declared routed TRUNK expert topology (excluding mtp.* draft-head experts,
+     * matching collect_expert_residency() and Planner::build_units()): computed strictly from
+     * r->program so it is identical at Engine::plan() (load) and at Engine::serve() shutdown. */
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        const Program& prog = ranks_[ri]->program;
+        std::vector<std::pair<int32_t, int32_t>> routed;
+        for (size_t w = 1; w < prog.weights.size(); ++w) {
+            const WeightInfo& wi = prog.weights[w];
+            if (wi.decl.access == RAD_ACCESS_CONDITIONAL &&
+                wi.decl.group.layer >= 0 && wi.decl.group.expert >= 0 &&
+                wi.name.rfind("mtp.", 0) != 0) {
+                routed.emplace_back(wi.decl.group.layer, wi.decl.group.expert);
+            }
+        }
+        std::sort(routed.begin(), routed.end());
+        routed.erase(std::unique(routed.begin(), routed.end()), routed.end());
+        uint32_t topo_crc = 0u;
+        if (!routed.empty()) {
+            std::vector<int32_t> flat;
+            flat.reserve(routed.size() * 2);
+            for (const auto& le : routed) {
+                flat.push_back(le.first);
+                flat.push_back(le.second);
+            }
+            topo_crc = simd::crc32c(0u, flat.data(), flat.size() * sizeof(int32_t));
+        }
+        id += fmt("; r%d=%zu:%08x", ranks_[ri]->index, routed.size(), (unsigned)topo_crc);
+    }
+    return id;
+}
+
+void Engine::expert_residency_load() {
+    warm_residency_.clear();
+    cached_expert_identity_.clear();
+    if (cfg_.expert_residency_save.empty() || ranks_.empty()) return;
+    if (cfg_.deterministic) {
+        RAD_INFO("expert residency: --expert-residency-save skipped under --deterministic");
+        return;
+    }
+    if (cfg_.kld() || cfg_.calib() || cfg_.diagnose_mode()) return;
+
+    /* Capture immutable startup identity once (prevents rolling-update TOCTOU at shutdown). */
+    cached_expert_identity_ = expert_residency_identity();
+    if (cached_expert_identity_.empty()) return;
+
+    const uint64_t t0 = rad_mono_ns();
+    ExpertResidencySnapshot snap;
+    ExpertResidencyStats st;
+    const int rc = expert_residency_load_file(cfg_.expert_residency_save, cached_expert_identity_,
+                                              &snap, &st);
+    if (rc == RAD_E_NOTFOUND) {
+        RAD_INFO("expert residency: no %s to load, starting cold",
+                 cfg_.expert_residency_save.c_str());
+        return;
+    }
+    if (rc != RAD_OK) {
+        if (rc == RAD_E_FORMAT) {
+            if (!persist::verify_overwrite_safe(cfg_.expert_residency_save, "RADEXR01", 8)) {
+                RAD_WARN("expert residency: %s is not a valid owned RADEXR01 file; disabling "
+                         "save on shutdown for this path", cfg_.expert_residency_save.c_str());
+                cached_expert_identity_.clear();
+            }
+        } else {
+            RAD_WARN("expert residency: reading %s failed (%s), starting cold",
+                     cfg_.expert_residency_save.c_str(), rad_strerror(rc));
+            if (!persist::verify_overwrite_safe(cfg_.expert_residency_save, "RADEXR01", 8))
+                cached_expert_identity_.clear();
+        }
+        return;
+    }
+
+    warm_residency_.resize(ranks_.size());
+    int64_t applied_ranks = 0, applied_entries = 0;
+    for (RankResidencyTable& rt : snap.ranks) {
+        for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+            if (ranks_[ri]->index == rt.rank) {
+                applied_entries += (int64_t)rt.entries.size();
+                warm_residency_[ri] = std::move(rt.entries);
+                ++applied_ranks;
+                break;
+            }
+        }
+    }
+    if (applied_entries > 0) {
+        RAD_INFO("expert residency: loaded %lld hot expert rank(s) (%lld/%lld previously resident) "
+                 "across %lld rank(s), %s in %.2f ms (%s)",
+                 (long long)applied_entries, (long long)st.resident_routed,
+                 (long long)st.total_routed, (long long)applied_ranks,
+                 humanb(st.bytes).c_str(), (double)(rad_mono_ns() - t0) * 1e-6,
+                 cfg_.expert_residency_save.c_str());
+    }
+}
+
+void Engine::expert_residency_save() {
+    if (cfg_.expert_residency_save.empty() || ranks_.empty()) return;
+    if (cfg_.deterministic) {
+        RAD_INFO("expert residency: skipped save under --deterministic");
+        return;
+    }
+
+    bool any_expert_tiered = false;
+    uint64_t total_dispatches = 0;
+    std::vector<const Plan*> plans;
+    std::vector<const HeatEngine*> heats;
+    plans.reserve(ranks_.size());
+    heats.reserve(ranks_.size());
+    for (const auto& r : ranks_) {
+        if (r->plan.strategy == Strategy::ExpertTiered) any_expert_tiered = true;
+        if (r->heat.enabled()) total_dispatches += r->heat.stats().dispatches;
+        plans.push_back(&r->plan);
+        heats.push_back(&r->heat);
+    }
+
+    if (!any_expert_tiered) {
+        RAD_INFO("expert residency: placement is not expert_tiered; skipping save (%s)",
+                 cfg_.expert_residency_save.c_str());
+        return;
+    }
+
+    bool all_resident = false;
+    const ExpertResidencySnapshot snap = collect_expert_residency(plans, heats, cfg_.tp,
+                                                                  &all_resident);
+    int64_t total_routed = 0;
+    for (const RankResidencyTable& rt : snap.ranks) total_routed += rt.total_routed;
+    if (all_resident) {
+        if (total_routed == 0)
+            RAD_INFO("expert residency: model has no routed trunk experts; skipping save (%s)",
+                     cfg_.expert_residency_save.c_str());
+        else
+            RAD_INFO("expert residency: all %lld routed experts already fit in VRAM (100%% "
+                     "resident); skipping save (%s)", (long long)total_routed,
+                     cfg_.expert_residency_save.c_str());
+        return;
+    }
+    /* Always skip saving when 0 routing dispatches occurred so a zero-request restart never
+     * overwrites or degrades an intact warm snapshot already on disk. */
+    if (total_dispatches == 0) {
+        RAD_INFO("expert residency: no routing dispatches observed; skipping save (%s)",
+                 cfg_.expert_residency_save.c_str());
+        return;
+    }
+
+    const std::string& id = cached_expert_identity_;
+    if (id.empty()) return;
+    const uint64_t t0 = rad_mono_ns();
+    ExpertResidencyStats st;
+    const int rc = expert_residency_save_file(cfg_.expert_residency_save, id, snap, &st);
+    if (rc == RAD_OK && !st.skipped_all_resident) {
+        RAD_INFO("expert residency: saved %lld/%lld resident experts (%lld ranked entries) across "
+                 "%lld rank(s), %s in %.2f ms (%s)",
+                 (long long)st.resident_routed, (long long)st.total_routed,
+                 (long long)st.entries, (long long)st.ranks, humanb(st.bytes).c_str(),
+                 (double)(rad_mono_ns() - t0) * 1e-6, cfg_.expert_residency_save.c_str());
+    } else if (rc < 0 && rc != RAD_E_FORMAT) {
+        RAD_WARN("expert residency: saving %s failed (%s)",
+                 cfg_.expert_residency_save.c_str(), rad_strerror(rc));
+    }
+}
+
 /* Drop the sampler's per-request state for requests that reached a terminal state. The server
  * drains their text through the sink and calls reap(), which releases the Request; only the HTTP
  * thread knows when it has stopped writing. */
@@ -3967,6 +4375,10 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
 
     if (const int xs = xstats_open(); xs < 0) return xs;
 
+    /* Before the step loop, so no request is admitted against a half-loaded prefix cache. */
+    const bool serving = !cfg_.kld() && !cfg_.calib() && !cfg_.diagnose_mode();
+    if (serving) prefix_file_load();
+
     barrier_ = std::make_unique<RankBarrier>(cfg_.tp + 1);
     stopping_.store(false, std::memory_order_release);
     step_status_.store(RAD_OK, std::memory_order_release);
@@ -4018,6 +4430,11 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     xstats_close();
     /* A step-loop error takes precedence over the transport's status. */
     const int ls = loop_status_.load(std::memory_order_acquire);
+    /* Write-on-close persistence runs ONLY on a clean shutdown (zero serving-time disk writes). */
+    if (serving && ls >= 0 && s >= 0) {
+        prefix_file_save();
+        expert_residency_save();
+    }
     return ls < 0 ? ls : s;
 }
 

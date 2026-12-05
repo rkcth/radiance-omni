@@ -817,4 +817,57 @@ void RAD_SIMD_FN(level_bits_f32)(const float* v, size_t n, float lv, float band,
 
 }  /* extern "C" */
 
+/* ---------------------------------------------------------------- crc32c */
+#if !(RAD_SIMD_LEVEL >= 1 && defined(__SSE4_2__))
+namespace {
+struct Crc32cTable {
+    uint32_t t[256];
+    constexpr Crc32cTable() : t() {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int b = 0; b < 8; ++b)
+                c = (c & 1u) ? (0x82f63b78u ^ (c >> 1)) : (c >> 1);
+            t[i] = c;
+        }
+    }
+};
+constexpr Crc32cTable kCrc32c{};
+}  /* namespace */
+#endif
+
+extern "C" uint32_t RAD_SIMD_FN(crc32c)(uint32_t init, const void* data, size_t n) {
+    if (!data || n == 0) return init;
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint32_t crc = ~init;
+#if RAD_SIMD_LEVEL >= 1 && defined(__SSE4_2__)
+#if defined(__x86_64__) || defined(_M_X64)
+    uint64_t c64 = crc;
+    while (n >= 8) {
+        uint64_t w;
+        std::memcpy(&w, p, 8);
+        c64 = _mm_crc32_u64(c64, w);
+        p += 8;
+        n -= 8;
+    }
+    crc = (uint32_t)c64;
+#else
+    while (n >= 4) {
+        uint32_t w;
+        std::memcpy(&w, p, 4);
+        crc = _mm_crc32_u32(crc, w);
+        p += 4;
+        n -= 4;
+    }
+#endif
+    while (n > 0) {
+        crc = _mm_crc32_u8(crc, *p++);
+        --n;
+    }
+#else
+    for (size_t i = 0; i < n; ++i)
+        crc = kCrc32c.t[(crc ^ p[i]) & 0xffu] ^ (crc >> 8);
+#endif
+    return ~crc;
+}
+
 #endif  /* RAD_SIMD_LEVEL */

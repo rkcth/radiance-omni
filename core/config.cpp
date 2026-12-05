@@ -17,6 +17,7 @@
 #include "place/planner.h"
 
 #include "util/json.h"
+#include "util/persist_fs.h"
 
 #include <algorithm>
 #include <cctype>
@@ -173,6 +174,15 @@ static const Flag g_flags[] = {
     { "--prefix-cache-ttl",   "S",      "seconds a cached conversation no request uses is kept, in VRAM\n"
     "                                    or host memory (default 3600). 0 keeps it until the memory\n"
     "                                    is wanted" },
+    { "--prefix-cache-save",  "FILE",   "write-on-close persistence for the prefix cache across a\n"
+    "                                    graceful restart: on SIGTERM/SIGINT/unload, atomically write\n"
+    "                                    the host tier and checkpoint slots to FILE; at start, verify\n"
+    "                                    and load it if model, build, config and KV layout match, then\n"
+    "                                    unlink it (unless --prefix-cache-save-keep). Zero serving-time\n"
+    "                                    disk writes. Needs --prefix-cache-mib" },
+    { "--prefix-cache-save-keep", nullptr, "keep the verified --prefix-cache-save FILE on disk after\n"
+    "                                    loading instead of unlinking it, so a post-restart crash does\n"
+    "                                    not lose the warm cache (overwritten on next clean stop)" },
 
     { "--lora",               "ADAPTER", "NAME=PATH: serve a LoRA adapter beside the base model\n"
     "                                    (repeatable). A text model takes a PEFT directory and\n"
@@ -571,6 +581,11 @@ static const Flag g_flags[] = {
     { "--expert-pin-top",     "F",      "pin the hottest fraction F of the routed experts (0 < F <= 1) by\n"
     "                                    --expert-profile's share: heat never demotes them, so the decode-hot\n"
     "                                    set stays resident while the rest streams. 0 is off" },
+    { "--expert-residency-save", "FILE", "write-on-close persistence for hot-expert VRAM residency under\n"
+    "                                    expert_tiered (<100% resident): on graceful stop, atomically\n"
+    "                                    save the ordered hot (layer, expert) set to FILE (auto-skipped\n"
+    "                                    when 100% of experts fit in VRAM); at start, pre-populate those\n"
+    "                                    exact hot experts into VRAM. Zero serving-time disk writes" },
     { "--draft-expert-placement", "PLACEMENT", "where a draft head's (MTP/DSpark) routed experts live.\n"
     "                                    `host` pins them in the host pool before any strategy runs, read in\n"
     "                                    place like a pooled expert: the drafter's experts fit beside a trunk\n"
@@ -1025,6 +1040,8 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--weights-disk-tier"))     { c->weights_disk_tier = true; }
         else if (S("--prefix-cache-mib"))      { if (!num(0, INT32_MAX, &c->prefix_cache_mib)) return RAD_E_INVAL; }
         else if (S("--prefix-cache-ttl"))      { if (!num(0, INT32_MAX, &c->prefix_cache_ttl)) return RAD_E_INVAL; }
+        else if (S("--prefix-cache-save"))     { if (!(v = need(i))) return RAD_E_INVAL; c->prefix_cache_save = v; }
+        else if (S("--prefix-cache-save-keep")) c->prefix_cache_save_keep = true;
         else if (S("--lora")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             const char* eq = std::strchr(v, '=');
@@ -1657,6 +1674,7 @@ int config_parse(int argc, char** argv, Config* c) {
             }
             c->expert_pin_top = (float)d;
         }
+        else if (S("--expert-residency-save")) { if (!(v = need(i))) return RAD_E_INVAL; c->expert_residency_save = v; }
         else if (S("--draft-expert-placement")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             if (std::strcmp(v, "auto") != 0 && std::strcmp(v, "host") != 0) {
@@ -1742,6 +1760,46 @@ int config_parse(int argc, char** argv, Config* c) {
     if (c->calib() && c->calib_dir.empty()) {
         RAD_ERR("--calib-corpus records into --calib-dir; give one");
         return RAD_E_INVAL;
+    }
+    /* Write-on-close persistence path hygiene: reject directory paths and colliding save targets
+     * (canonicalized so `./x` vs `x` and collisions with model/sidecar/profile are caught). */
+    if (!c->prefix_cache_save.empty() && persist::is_directory_like_path(c->prefix_cache_save)) {
+        RAD_ERR("--prefix-cache-save '%s' must be a file path, not a directory",
+                c->prefix_cache_save.c_str());
+        return RAD_E_INVAL;
+    }
+    if (!c->expert_residency_save.empty() &&
+        persist::is_directory_like_path(c->expert_residency_save)) {
+        RAD_ERR("--expert-residency-save '%s' must be a file path, not a directory",
+                c->expert_residency_save.c_str());
+        return RAD_E_INVAL;
+    }
+    const std::string pcs_canon = persist::canonical_target_path(c->prefix_cache_save);
+    const std::string exr_canon = persist::canonical_target_path(c->expert_residency_save);
+    if (!pcs_canon.empty() && pcs_canon == exr_canon) {
+        RAD_ERR("--prefix-cache-save and --expert-residency-save must name distinct files (both "
+                "resolve to '%s')", pcs_canon.c_str());
+        return RAD_E_INVAL;
+    }
+    auto check_save_collision = [&](const char* flag, const std::string& canon,
+                                    const char* other_flag, const std::string& other_path) {
+        if (canon.empty() || other_path.empty()) return true;
+        if (canon == persist::canonical_target_path(other_path)) {
+            RAD_ERR("%s must not overwrite %s ('%s')", flag, other_flag, canon.c_str());
+            return false;
+        }
+        return true;
+    };
+    if (!check_save_collision("--prefix-cache-save", pcs_canon, "--model", c->model) ||
+        !check_save_collision("--prefix-cache-save", pcs_canon, "--weight-sidecar", c->weight_sidecar) ||
+        !check_save_collision("--prefix-cache-save", pcs_canon, "--expert-profile", c->expert_profile) ||
+        !check_save_collision("--expert-residency-save", exr_canon, "--model", c->model) ||
+        !check_save_collision("--expert-residency-save", exr_canon, "--weight-sidecar", c->weight_sidecar) ||
+        !check_save_collision("--expert-residency-save", exr_canon, "--expert-profile", c->expert_profile)) {
+        return RAD_E_INVAL;
+    }
+    if (c->prefix_cache_save_keep && c->prefix_cache_save.empty()) {
+        RAD_WARN("--prefix-cache-save-keep has no effect without --prefix-cache-save");
     }
     if (c->control_vector_slots > 0 && c->control_vector == "disabled") {
         if (c->control_vector_given) {
@@ -2075,6 +2133,8 @@ const ShowRow kShow[] = {
           return c.prefix_cache_mib ? num(c.prefix_cache_mib) : std::string("0 (off)"); } },
     { "--prefix-cache-ttl",   [](const Config& c) {
           return c.prefix_cache_ttl ? num(c.prefix_cache_ttl) + " s" : std::string("0 (never)"); } },
+    { "--prefix-cache-save",  [](const Config& c) { return or_none(c.prefix_cache_save, "off"); } },
+    { "--prefix-cache-save-keep", [](const Config& c) { return onoff(c.prefix_cache_save_keep); } },
     { "--lora",               [](const Config& c) {
           std::string o;
           for (const auto& [n, p] : c.lora.adapters) o += (o.empty() ? "" : ", ") + n + "=" + p;
@@ -2275,6 +2335,7 @@ const ShowRow kShow[] = {
     { "--weight-sidecar",     [](const Config& c) { return or_none(c.weight_sidecar, "none"); } },
     { "--expert-profile",     [](const Config& c) { return or_none(c.expert_profile, "off"); } },
     { "--expert-pin-top",     [](const Config& c) { return fmt("%.4g", c.expert_pin_top); } },
+    { "--expert-residency-save", [](const Config& c) { return or_none(c.expert_residency_save, "off"); } },
     { "--draft-expert-placement", [](const Config& c) { return c.draft_expert_placement; } },
     { "--live",               [](const Config& c) { return onoff(c.live_view); } },
     { "-v",                   [](const Config& c) { return onoff(c.given.count("-v") > 0); } },

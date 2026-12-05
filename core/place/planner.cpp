@@ -436,6 +436,26 @@ void Planner::build_units(const Program& prog, Plan* p) {
             if (it != share.end()) mu.profile_share = it->second;
         }
     }
+
+    /* Warm start from --expert-residency-save: pre-populates the exact hot experts that were
+     * resident in VRAM at the previous graceful shutdown, ignoring out-of-range or duplicate ids. */
+    if (in_.warm_residency && in_.n_warm_residency > 0) {
+        std::map<std::pair<int32_t, int32_t>, int32_t> warm_order;
+        int32_t rank_idx = 0;
+        for (int64_t i = 0; i < in_.n_warm_residency; ++i) {
+            const WarmExpertEntry& we = in_.warm_residency[i];
+            if (we.layer < 0 || we.expert < 0) continue;
+            if (warm_order.emplace(std::make_pair(we.layer, we.expert), rank_idx).second)
+                ++rank_idx;
+        }
+        for (MoveUnit& mu : p->units) {
+            if (mu.access != RAD_ACCESS_CONDITIONAL || mu.layer < 0 || mu.expert < 0 ||
+                mu.draft_head)
+                continue;
+            auto it = warm_order.find(std::make_pair(mu.layer, mu.expert));
+            if (it != warm_order.end()) mu.warm_rank = it->second;
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ slab classes */
@@ -485,6 +505,14 @@ void Planner::rank_units(Plan* p, std::vector<int32_t>* order) const {
          * anything the profile could rank -- so they take the pool first, before heat or the
          * share order gets a vote. */
         if (ua.draft_head != ub.draft_head) return ua.draft_head > ub.draft_head;
+        /* --expert-pin-top takes precedence over transient warm residency so operator-pinned
+         * profile experts are never crowded out when VRAM shrinks across restarts. */
+        if (ua.pin_candidate != ub.pin_candidate) return ua.pin_candidate > ub.pin_candidate;
+        if (ua.pin_candidate && ua.profile_share != ub.profile_share)
+            return ua.profile_share > ub.profile_share;
+        const bool wa = ua.warm_rank >= 0, wb = ub.warm_rank >= 0;
+        if (wa != wb) return wa > wb;
+        if (wa && ua.warm_rank != ub.warm_rank) return ua.warm_rank < ub.warm_rank;
         if (ua.profile_share != ub.profile_share) return ua.profile_share > ub.profile_share;
         /* Expert-major tie-break, which is the whole policy without a profile (every share is
          * 0.0). Layer-major would fill layer 0, then layer 1, and leave the layers past the
@@ -733,7 +761,9 @@ int Planner::assign_expert_tiered(Plan* p) {
                 ++k.residents;
                 mu.tier = Tier::VRAM;
                 mu.site = Site::Device;
-                mu.reason = "resident: ranked by the container's profile";
+                mu.reason = mu.warm_rank >= 0
+                                ? "resident: restored from warm residency snapshot"
+                                : "resident: ranked by the container's profile";
                 /* Only movable units are touched by heat; under Config::deterministic none are,
                  * so this resident set holds for the whole run. */
                 mu.movable = p->dynamic;
@@ -1149,20 +1179,34 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
  * after the strategy, which has already put the hot set in VRAM; a hot unit the strategy had to
  * leave on the host stays there and is counted, since pinning it would need VRAM the card does
  * not have. */
-void Planner::pin_hot(const Config& cfg, Plan* p) const {
-    if (cfg.expert_pin_top <= 0.0f) return;
+namespace {
+
+/* Shared --expert-pin-top threshold computation used both pre-assignment (for pin_candidate
+ * ranking ahead of warm_rank) and post-assignment (in pin_hot) so they can never drift. */
+bool compute_pin_top_threshold(const Config& cfg, const Plan& p, float* threshold_out,
+                               int64_t* profile_units_out) {
+    if (cfg.expert_pin_top <= 0.0f) return false;
     std::vector<float> shares;
-    for (const MoveUnit& mu : p->units)
+    for (const MoveUnit& mu : p.units)
         if (mu.expert >= 0 && mu.tier != Tier::Mapped) shares.push_back(mu.profile_share);
-    if (shares.empty()) return;
+    if (shares.empty()) return false;
     std::sort(shares.begin(), shares.end());
-    /* The cut sits after the coldest (1 - F) of the plane, so the hottest F are pinned. */
     const double keep = (double)cfg.expert_pin_top * (double)shares.size();
     const size_t hot = keep <= 0.0 ? 0 : std::min(shares.size(), (size_t)std::ceil(keep));
-    const float threshold = hot == 0 ? shares.back() + 1.0f
-                                     : (hot < shares.size() ? shares[shares.size() - hot - 1] : -1.0f);
+    *threshold_out = hot == 0 ? shares.back() + 1.0f
+                              : (hot < shares.size() ? shares[shares.size() - hot - 1] : -1.0f);
+    if (profile_units_out) *profile_units_out = (int64_t)shares.size();
+    return true;
+}
+
+}  /* namespace */
+
+void Planner::pin_hot(const Config& cfg, Plan* p) const {
+    float threshold = 0.0f;
+    int64_t n_shares = 0;
+    if (!compute_pin_top_threshold(cfg, *p, &threshold, &n_shares)) return;
     p->pin_threshold = threshold;
-    p->profile_units = (int64_t)shares.size();
+    p->profile_units = n_shares;
     int64_t pinned = 0, left = 0;
     for (MoveUnit& mu : p->units) {
         if (mu.expert < 0 || mu.tier == Tier::Mapped || mu.host_forced) continue;
@@ -1175,7 +1219,7 @@ void Planner::pin_hot(const Config& cfg, Plan* p) const {
     p->pinned_units = pinned;
     RAD_INFO("placement: --expert-pin-top %.4g pins %lld of %lld routed experts resident (share "
              "above %.4g); %lld of the hot set had no VRAM slot and stay where the strategy put "
-             "them", (double)cfg.expert_pin_top, (long long)pinned, (long long)shares.size(),
+             "them", (double)cfg.expert_pin_top, (long long)pinned, (long long)n_shares,
              (double)threshold, (long long)left);
 }
 
@@ -1244,6 +1288,19 @@ int Planner::plan(Plan* out) {
             out->host_budget -= need;
             out->file_stage_reserve = need;
             out->file_windows = windows;
+        }
+    }
+
+    /* Pre-mark --expert-pin-top candidates strictly by profile_share (sharing pin_hot()'s exact
+     * threshold helper, after pin_mapped and pin_draft_experts have run) so rank_units() gives
+     * operator-pinned profile experts strict priority over transient --expert-residency-save. */
+    {
+        float threshold = 0.0f;
+        if (compute_pin_top_threshold(cfg, *out, &threshold, nullptr)) {
+            for (MoveUnit& mu : out->units) {
+                if (mu.expert < 0 || mu.tier == Tier::Mapped || mu.host_forced) continue;
+                if (mu.profile_share > threshold) mu.pin_candidate = true;
+            }
         }
     }
 

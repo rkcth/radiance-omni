@@ -12,11 +12,14 @@
 #include "mem/pools.h"
 #include "mem/vram_budget.h"
 #include "place/heat.h"
+#include "place/expert_residency.h"
 #include "place/mover.h"
 #include "place/stager.h"
 #include "place/planner.h"
+#include "util/simd.h"
 
 #include <dirent.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -4910,6 +4913,391 @@ TEST(file_stage_reserve_budgets_zero_region_and_vram_floor_for_non_routed) {
     dense.layer_unit_max = widest;
     dense.routed = false;
     CHECK_EQ(file_stage_vram(dense), 0);
+}
+
+/* ================================================================== --expert-residency-save */
+
+TEST(expert_residency_save_and_warm_restore_prepopulates_hot_experts) {
+    const std::string path = "/tmp/rad_exr_warm_test_" + std::to_string(::getpid());
+    ::unlink(path.c_str());
+    ::unlink((path + ".tmp").c_str());
+
+    /* 16 experts of 1 MiB each; 8 MiB VRAM budget fits < 100% (leaves several off-device). */
+    HeatFixture hf(/*n_expert=*/16, /*vram_mib=*/8);
+    HeatEngine h;
+    HeatParams hp;
+    hp.warmup_dispatches = 0;
+    CHECK_OK(h.init(hf.plan, hp));
+    REQUIRE(h.enabled());
+
+    int cold_vram = 0;
+    for (int32_t e = 0; e < 16; ++e) {
+        const int32_t u = hf.unit_of_expert(e);
+        REQUIRE(u >= 0);
+        if (hf.plan.units[(size_t)u].tier == Tier::VRAM) ++cold_vram;
+    }
+    REQUIRE(cold_vram > 0 && cold_vram < 16);
+
+    /* Drive heat onto high-numbered experts (15, 13, 11) which started cold off VRAM, and apply
+     * heat's proposed swaps so they become VRAM-resident. */
+    const int32_t hot_ids[]    = { 15, 13, 11 };
+    const int32_t hot_counts[] = { 60, 40, 20 };
+    for (int step = 0; step < 12; ++step) {
+        h.observe_ids(0, hot_ids, hot_counts, 3);
+        std::vector<Swap> sw;
+        CHECK_OK(h.step(&sw));
+        for (const Swap& s : sw) {
+            h.set_tier(s.promote, Tier::VRAM);
+            h.set_tier(s.demote, Tier::HostPinned);
+            h.set_busy(s.promote, false);
+            h.set_busy(s.demote, false);
+        }
+    }
+    CHECK_EQ(h.tier(hf.unit_of_expert(15)), Tier::VRAM);
+    CHECK_EQ(h.tier(hf.unit_of_expert(13)), Tier::VRAM);
+    CHECK_EQ(h.tier(hf.unit_of_expert(11)), Tier::VRAM);
+
+    /* Collect and verify descending hotness order. */
+    bool all_res = true;
+    const std::vector<const Plan*> plans = { &hf.plan };
+    const std::vector<const HeatEngine*> heats = { &h };
+    const ExpertResidencySnapshot snap = collect_expert_residency(plans, heats, /*tp_world=*/1,
+                                                                  &all_res);
+    CHECK(!all_res);
+    REQUIRE_EQ(snap.ranks.size(), 1u);
+    CHECK_EQ(snap.ranks[0].total_routed, 16);
+    CHECK_EQ(snap.ranks[0].resident_routed, cold_vram);
+    REQUIRE(snap.ranks[0].entries.size() >= 3u);
+    CHECK_EQ(snap.ranks[0].entries[0].expert, 15);
+    CHECK_EQ(snap.ranks[0].entries[1].expert, 13);
+    CHECK_EQ(snap.ranks[0].entries[2].expert, 11);
+
+    /* Save atomically to disk and verify compact size + no leftover .tmp. */
+    const std::string fp = "model=/qwen4.rad|1234|1.0;tp=1;r0=16:deadbeef";
+    ExpertResidencyStats st;
+    CHECK_OK(expert_residency_save_file(path, fp, snap, &st));
+    CHECK(!st.skipped_all_resident);
+    CHECK_EQ(st.total_routed, 16ll);
+    CHECK_EQ(st.resident_routed, (int64_t)cold_vram);
+    CHECK(st.bytes > 0 && st.bytes < 4096);
+    CHECK(::access(path.c_str(), F_OK) == 0);
+    CHECK(::access((path + ".tmp").c_str(), F_OK) != 0);
+
+    /* Load into fresh snapshot (file stays intact for crash resilience). */
+    ExpertResidencySnapshot loaded;
+    ExpertResidencyStats lst;
+    CHECK_OK(expert_residency_load_file(path, fp, &loaded, &lst));
+    CHECK(::access(path.c_str(), F_OK) == 0);
+    REQUIRE_EQ(loaded.ranks.size(), 1u);
+    CHECK_EQ(loaded.ranks[0].entries.size(), snap.ranks[0].entries.size());
+    CHECK_EQ(loaded.ranks[0].entries[0].expert, 15);
+    CHECK_EQ(loaded.ranks[0].entries[1].expert, 13);
+    CHECK_EQ(loaded.ranks[0].entries[2].expert, 11);
+
+    /* Plan fresh restart with loaded warm residency: experts 15, 13, 11 MUST land straight in VRAM! */
+    PlannerInput in{};
+    in.program = &hf.f.prog;
+    in.config = &hf.cfg;
+    in.rank = 0;
+    in.world_size = 1;
+    in.warm_residency = loaded.ranks[0].entries.data();
+    in.n_warm_residency = (int64_t)loaded.ranks[0].entries.size();
+    Plan warm_plan;
+    CHECK_OK(Planner(in).plan(&warm_plan));
+
+    auto warm_tier = [&](int32_t e) -> Tier {
+        for (const MoveUnit& mu : warm_plan.units)
+            if (mu.expert == e) return mu.tier;
+        return Tier::SSD;
+    };
+    CHECK_EQ(warm_tier(15), Tier::VRAM);
+    CHECK_EQ(warm_tier(13), Tier::VRAM);
+    CHECK_EQ(warm_tier(11), Tier::VRAM);
+
+    ::unlink(path.c_str());
+}
+
+TEST(expert_residency_auto_skips_when_100_percent_resident) {
+    const std::string path = "/tmp/rad_exr_full_test_" + std::to_string(::getpid());
+    ::unlink(path.c_str());
+
+    /* 8 experts of 1 MiB each with 32 MiB VRAM budget -> 100% resident in VRAM. */
+    HeatFixture hf(/*n_expert=*/8, /*vram_mib=*/32);
+    HeatEngine h;
+    CHECK_OK(h.init(hf.plan, HeatParams{}));
+
+    bool all_res = false;
+    const std::vector<const Plan*> plans = { &hf.plan };
+    const std::vector<const HeatEngine*> heats = { &h };
+    const ExpertResidencySnapshot snap = collect_expert_residency(plans, heats, 1, &all_res);
+    CHECK(all_res);
+    REQUIRE_EQ(snap.ranks.size(), 1u);
+    CHECK_EQ(snap.ranks[0].resident_routed, snap.ranks[0].total_routed);
+
+    ExpertResidencyStats st;
+    CHECK_OK(expert_residency_save_file(path, "fp-full", snap, &st));
+    CHECK(st.skipped_all_resident);
+    CHECK_EQ(st.bytes, 0ll);
+    CHECK(::access(path.c_str(), F_OK) != 0);          /* zero disk writes when 100% resident! */
+
+    /* KV-loan protection (P1-6): if static Plan fits < 100% (e.g. 6/16), even if a temporary KV
+     * loan expanded live HeatEngine residency to 16/16 (100%), we MUST STILL save so the next
+     * restart (before any KV loan) places the hottest experts into the static VRAM slots! */
+    {
+        HeatFixture lf(/*n_expert=*/16, /*vram_mib=*/8);
+        HeatEngine lh;
+        CHECK_OK(lh.init(lf.plan, HeatParams{}));
+        REQUIRE(lh.enabled());
+        /* Simulate KV loan temporarily promoting all remaining off-device experts to VRAM. */
+        for (int32_t e = 0; e < 16; ++e) {
+            const int32_t u = lf.unit_of_expert(e);
+            REQUIRE(u >= 0);
+            lh.set_tier(u, Tier::VRAM);
+        }
+        const int32_t ids[] = { 15, 14 };
+        const int32_t cnt[] = { 50, 30 };
+        lh.observe_ids(0, ids, cnt, 2);
+
+        bool loan_all_res = true;
+        const ExpertResidencySnapshot lsnap = collect_expert_residency(
+            { &lf.plan }, { &lh }, 1, &loan_all_res);
+        CHECK(!loan_all_res);                          /* static plan < 100%, so MUST NOT skip! */
+        CHECK(lsnap.ranks[0].plan_resident_routed < 16);
+        CHECK_EQ(lsnap.ranks[0].resident_routed, 16);
+        ExpertResidencyStats lst;
+        CHECK_OK(expert_residency_save_file(path, "fp-loan", lsnap, &lst));
+        CHECK(!lst.skipped_all_resident);
+        CHECK(::access(path.c_str(), F_OK) == 0);
+        ::unlink(path.c_str());
+    }
+}
+
+TEST(expert_residency_multi_rank_out_of_range_and_pin_top_isolation) {
+    const std::string path = "/tmp/rad_exr_tp2_test_" + std::to_string(::getpid());
+    ::unlink(path.c_str());
+
+    /* TP2 multi-rank snapshot with distinct per-rank hot lists. */
+    ExpertResidencySnapshot snap;
+    snap.tp_world = 2;
+    for (int r = 0; r < 2; ++r) {
+        RankResidencyTable rt;
+        rt.rank = r;
+        rt.total_routed = 16;
+        rt.resident_routed = 4;
+        rt.entries = {
+            { 0, 14 - r, 25.0f },
+            { 0, 12 - r, 18.0f },
+            { 0, 10 - r, 11.0f },
+            { 0,  8 - r,  6.0f },
+        };
+        snap.ranks.push_back(std::move(rt));
+    }
+    const std::string fp = "model=/tp2.rad;tp=2";
+    ExpertResidencyStats st;
+    CHECK_OK(expert_residency_save_file(path, fp, snap, &st));
+    CHECK(!st.skipped_all_resident);
+    CHECK_EQ(st.ranks, 2ll);
+    CHECK_EQ(st.resident_routed, 8ll);
+
+    ExpertResidencySnapshot loaded;
+    CHECK_OK(expert_residency_load_file(path, fp, &loaded, &st));
+    REQUIRE_EQ(loaded.ranks.size(), 2u);
+    CHECK_EQ(loaded.ranks[0].entries[0].expert, 14);
+    CHECK_EQ(loaded.ranks[1].entries[0].expert, 13);
+
+    /* Out-of-range, negative, and duplicate (layer, expert) entries must be ignored gracefully
+     * without crashing, while valid entries still land in VRAM and profile_share stays untouched. */
+    HeatFixture hf(/*n_expert=*/16, /*vram_mib=*/8);
+    std::vector<RadFileProfile> prof;
+    for (int32_t e = 0; e < 16; ++e) prof.push_back(RadFileProfile{ 0, e, (float)(16 - e) });
+    const std::vector<WarmExpertEntry> noisy = {
+        { -1, 0, 99.0f },
+        { 0, -5, 99.0f },
+        { 999, 0, 99.0f },
+        { 0, 999, 99.0f },
+        { 0, 14, 50.0f },
+        { 0, 14, 10.0f },                              /* duplicate */
+        { 0, 12, 40.0f },
+    };
+    PlannerInput in{};
+    in.program = &hf.f.prog;
+    in.config = &hf.cfg;
+    in.rank = 0;
+    in.world_size = 1;
+    in.profile = prof.data();
+    in.n_profile = (int64_t)prof.size();
+    in.warm_residency = noisy.data();
+    in.n_warm_residency = (int64_t)noisy.size();
+    Plan p;
+    CHECK_OK(Planner(in).plan(&p));
+    for (const MoveUnit& mu : p.units) {
+        if (mu.expert == 14 || mu.expert == 12) CHECK_EQ(mu.tier, Tier::VRAM);
+        if (mu.expert >= 0 && mu.expert < 16)
+            CHECK_EQ(mu.profile_share, (float)(16 - mu.expert)); /* untouched for --expert-pin-top */
+    }
+
+    /* --expert-pin-top priority over warm_residency (P1-7): profile pins top 25% (experts 0..3)
+     * strictly ahead of transient warm_residency (experts 15..10), while remaining VRAM slots go
+     * to the hottest warm experts (15, 14, ...). */
+    {
+        HeatFixture pf(/*n_expert=*/16, /*vram_mib=*/8);
+        pf.cfg.expert_pin_top = 0.25f;                 /* top 4 of 16 -> experts 0, 1, 2, 3 */
+        const std::vector<WarmExpertEntry> warm = {
+            { 0, 15, 90.0f }, { 0, 14, 80.0f }, { 0, 13, 70.0f },
+            { 0, 12, 60.0f }, { 0, 11, 50.0f }, { 0, 10, 40.0f },
+        };
+        PlannerInput pin{};
+        pin.program = &pf.f.prog;
+        pin.config = &pf.cfg;
+        pin.rank = 0;
+        pin.world_size = 1;
+        pin.profile = prof.data();
+        pin.n_profile = (int64_t)prof.size();
+        pin.warm_residency = warm.data();
+        pin.n_warm_residency = (int64_t)warm.size();
+        Plan pp;
+        CHECK_OK(Planner(pin).plan(&pp));
+        for (const MoveUnit& mu : pp.units) {
+            if (mu.expert >= 0 && mu.expert < 4) {
+                CHECK_EQ(mu.tier, Tier::VRAM);
+                CHECK(mu.pinned);
+            }
+            if (mu.expert == 15) {
+                CHECK_EQ(mu.tier, Tier::VRAM);
+                CHECK(!mu.pinned);
+            }
+        }
+    }
+    ::unlink(path.c_str());
+}
+
+TEST(expert_residency_rejects_mismatch_corrupt_truncated_oom_and_unsafe_files) {
+    const std::string path = "/tmp/rad_exr_adv_test_" + std::to_string(::getpid());
+    const std::string link_path = path + ".lnk";
+    ::unlink(path.c_str());
+    ::unlink(link_path.c_str());
+
+    ExpertResidencySnapshot snap;
+    snap.tp_world = 1;
+    RankResidencyTable rt;
+    rt.rank = 0;
+    rt.total_routed = 16;
+    rt.resident_routed = 4;
+    rt.entries = { { 0, 15, 10.0f }, { 0, 14, 9.0f }, { 0, 13, 8.0f }, { 0, 12, 7.0f } };
+    snap.ranks.push_back(rt);
+
+    const std::string fp = "fp-good-v1";
+    CHECK_OK(expert_residency_save_file(path, fp, snap));
+
+    /* Missing file -> RAD_E_NOTFOUND. */
+    ExpertResidencySnapshot out;
+    CHECK_EQ(expert_residency_load_file(path + ".missing", fp, &out), RAD_E_NOTFOUND);
+
+    /* Fingerprint mismatch -> RAD_E_FORMAT, output empty, file preserved. */
+    CHECK_EQ(expert_residency_load_file(path, "fp-other-model", &out), RAD_E_FORMAT);
+    CHECK(out.ranks.empty());
+    CHECK(::access(path.c_str(), F_OK) == 0);
+
+    std::vector<uint8_t> good;
+    {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        REQUIRE(f != nullptr);
+        std::fseek(f, 0, SEEK_END);
+        const long sz = std::ftell(f);
+        REQUIRE(sz > 64);
+        std::fseek(f, 0, SEEK_SET);
+        good.resize((size_t)sz);
+        REQUIRE_EQ(std::fread(good.data(), 1, good.size(), f), good.size());
+        std::fclose(f);
+    }
+    auto write_buf = [&](const std::vector<uint8_t>& b) {
+        ::unlink(path.c_str());
+        FILE* f = std::fopen(path.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        if (!b.empty()) REQUIRE_EQ(std::fwrite(b.data(), 1, b.size(), f), b.size());
+        std::fclose(f);
+        CHECK_EQ(::chmod(path.c_str(), 0600), 0);
+    };
+
+    /* Bit flip in payload -> RAD_E_FORMAT. */
+    {
+        auto b = good;
+        b[b.size() - 28] ^= 0x04u;
+        write_buf(b);
+        CHECK_EQ(expert_residency_load_file(path, fp, &out), RAD_E_FORMAT);
+        CHECK(out.ranks.empty());
+    }
+    /* Truncated file & trailing garbage byte -> RAD_E_FORMAT. */
+    {
+        auto b = good;
+        b.resize(good.size() - 10);
+        write_buf(b);
+        CHECK_EQ(expert_residency_load_file(path, fp, &out), RAD_E_FORMAT);
+
+        auto b2 = good;
+        b2.push_back(0x99u);
+        write_buf(b2);
+        CHECK_EQ(expert_residency_load_file(path, fp, &out), RAD_E_FORMAT);
+    }
+    /* Crafted OOM rank_count = 500 with valid recomputed header_crc32c -> rejected before alloc. */
+    {
+        auto b = good;
+        uint32_t fp_len = 0;
+        std::memcpy(&fp_len, b.data() + 24, 4);
+        const size_t hdr_crc_off = 28 + 32 + fp_len;
+        const uint32_t huge_ranks = 500u;
+        std::memcpy(b.data() + 20, &huge_ranks, 4);
+        const uint32_t new_crc = simd::crc32c(0u, b.data(), hdr_crc_off);
+        std::memcpy(b.data() + hdr_crc_off, &new_crc, 4);
+        write_buf(b);
+        CHECK_EQ(expert_residency_load_file(path, fp, &out), RAD_E_FORMAT);
+        CHECK(out.ranks.empty());
+    }
+    /* Crafted OOM entry_count = 1<<20 in rank 0 -> rejected before vector::reserve(). */
+    {
+        auto b = good;
+        uint32_t fp_len = 0;
+        std::memcpy(&fp_len, b.data() + 24, 4);
+        const size_t rank0_off = 28 + 32 + fp_len + 4;
+        const uint32_t huge_ent = 1u << 20;
+        std::memcpy(b.data() + rank0_off + 12, &huge_ent, 4);
+        write_buf(b);
+        CHECK_EQ(expert_residency_load_file(path, fp, &out), RAD_E_FORMAT);
+        CHECK(out.ranks.empty());
+    }
+    /* Unsafe permissions (0666), symlink, & FIFO -> RAD_E_FORMAT immediately without deleting. */
+    {
+        write_buf(good);
+        CHECK_EQ(::chmod(path.c_str(), 0666), 0);
+        CHECK_EQ(expert_residency_load_file(path, fp, &out), RAD_E_FORMAT);
+        CHECK_EQ(::chmod(path.c_str(), 0600), 0);
+        CHECK_EQ(::symlink(path.c_str(), link_path.c_str()), 0);
+        CHECK_EQ(expert_residency_load_file(link_path, fp, &out), RAD_E_FORMAT);
+        ::unlink(link_path.c_str());
+
+        const std::string fifo_path = path + ".fifo";
+        ::unlink(fifo_path.c_str());
+        CHECK_EQ(::mkfifo(fifo_path.c_str(), 0600), 0);
+        CHECK_EQ(expert_residency_load_file(fifo_path, fp, &out), RAD_E_FORMAT);
+        ::unlink(fifo_path.c_str());
+
+        /* save() MUST refuse to overwrite an unrelated user file (non-RADEXR01 magic). */
+        const std::string user_file = path + ".user";
+        FILE* uf = std::fopen(user_file.c_str(), "wb");
+        REQUIRE(uf != nullptr);
+        std::fwrite("user weights file", 1, 17, uf);
+        std::fclose(uf);
+        CHECK_EQ(::chmod(user_file.c_str(), 0600), 0);
+        CHECK_EQ(expert_residency_save_file(user_file, fp, snap), RAD_E_FORMAT);
+        char verify[32] = {};
+        uf = std::fopen(user_file.c_str(), "rb");
+        REQUIRE(uf != nullptr);
+        CHECK_EQ(std::fread(verify, 1, sizeof verify, uf), 17u);
+        std::fclose(uf);
+        CHECK_EQ(std::string(verify, 17), "user weights file");
+        ::unlink(user_file.c_str());
+    }
+    ::unlink(path.c_str());
 }
 
 RAD_TEST_MAIN()

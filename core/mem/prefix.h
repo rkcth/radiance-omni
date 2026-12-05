@@ -449,6 +449,33 @@ public:
      * session table (no tiers attached). */
     int release_session(const std::string& label, uint64_t id, int64_t keep_tokens,
                         SessionRelease* out);
+    /* ============================================================================
+     * OMNI-ONLY — DO NOT UPSTREAM
+     * Origin: hardened write-on-close persistence inspired by StillDeadcode/radiance#797
+     *         (Tangenius), re-engineered & hardened for radiance-omni.
+     * ============================================================================ */
+    /* ---------------- across a restart (--prefix-cache-save) ----------------
+     *
+     * Write-on-close persistence for the host tier and linear-state checkpoint store (inspired by
+     * StillDeadcode/radiance PR #797 by Tangenius, hardened with v2 framed headers, SHA-256
+     * identity verification, pre-allocation bounds checks, HW-accelerated CRC32C, parent-dir
+     * fsync, safe post-verification unlink, and optional --prefix-cache-save-keep).
+     *
+     * Nothing touches the file while serving. save() writes once on graceful shutdown; load()
+     * validates ownership, header CRC32C, full identity fingerprint, file-size bounds, and payload
+     * CRC32C before accepting the snapshot. When `keep_file` is false (default), a verified
+     * owned regular file is unlinked only AFTER load succeeds (or after format rejection); when
+     * `keep_file` is true (--prefix-cache-save-keep), the file stays on disk so a post-restart
+     * crash does not lose the warm cache. */
+    struct FileStats {
+        int64_t entries = 0, snapshots = 0, sessions = 0, bytes = 0;
+        bool    skipped_empty = false;
+    };
+    int save(const std::string& path, const std::string& identity, const HostArena* ck_store,
+             FileStats* out, bool skip_if_empty = false) const;
+    int load(const std::string& path, const std::string& identity, HostArena* ck_store,
+             FileStats* out, bool keep_file = false);
+
     /* ---------------- linear checkpoints ---------------- */
     /* The next position strictly after `pos` at which the scheduler must split a chunk so that a
      * checkpoint lands on a boundary (spec §7.1, §7.3). */

@@ -141,5 +141,10 @@ void stripe_acc_u64x8(uint64_t acc[8], const uint8_t* p, size_t stripes);
 void level_bits_f32(const float* v, size_t n, float lv, float band, uint64_t* gt, uint64_t* lt,
                     uint64_t* nan, uint64_t* near);
 
+/* Incremental Castagnoli CRC32C (polynomial 0x82F63B78, iSCSI / NVMe / SSE4.2).
+ * Callers start with init = 0 and chain chunks: crc = crc32c(crc, buf, len).
+ * Check vector: crc32c(0, "123456789", 9) == 0xE3069283u. Exact across all SIMD levels. */
+uint32_t crc32c(uint32_t init, const void* p, size_t n);
+
 }  /* namespace simd */
 }  /* namespace rad */
