@@ -1687,7 +1687,14 @@ int GbnfGrammar::accept_token(int32_t token) {
     return accept_token_piece(token, piece);
 }
 
-int GbnfGrammar::accept_str(const std::string& piece) {
+int GbnfGrammar::accept_str(const std::string& piece, bool quiet) {
+    if (awaiting_trigger_) {
+        if (quiet)
+            RAD_DEBUG("gbnf: accept_str is unsupported while a lazy grammar awaits its trigger");
+        else
+            RAD_ERR("gbnf: accept_str is unsupported while a lazy grammar awaits its trigger");
+        return RAD_E_UNSUPPORTED;
+    }
     const auto decoded = decode_utf8(piece, partial_utf8_);
     if (decoded.second.n_remain < 0) {
         stacks_.clear();
@@ -1704,7 +1711,10 @@ int GbnfGrammar::accept_str(const std::string& piece) {
             for (const auto& s : stacks_) accept_chr(prog_->rules, s, *it, next, next_set);
             stacks_ = std::move(next);
             if (stacks_.empty()) {
-                RAD_ERR("gbnf: the string \"%s\" is not admitted by the grammar", piece.c_str());
+                if (quiet)
+                    RAD_DEBUG("gbnf: the string \"%s\" is not admitted by the grammar", piece.c_str());
+                else
+                    RAD_ERR("gbnf: the string \"%s\" is not admitted by the grammar", piece.c_str());
                 return RAD_E_STATE;
             }
         }
@@ -1716,6 +1726,28 @@ int GbnfGrammar::accept_str(const std::string& piece) {
         RAD_ERR("gbnf: out of memory accepting the string \"%s\"", piece.c_str());
         stacks_.clear();
         return RAD_E_NOMEM;
+    }
+    if (decoded.second.n_remain > 0) {
+        bool partial_ok = false;
+        for (const auto& s : stacks_) {
+            if (s.empty()) continue;
+            const GbnfElement* top = s.back();
+            if ((top->type == GRE_CHAR || top->type == GRE_CHAR_NOT || top->type == GRE_CHAR_ANY) &&
+                gbnf::match_partial_char(top, decoded.second)) {
+                partial_ok = true;
+                break;
+            }
+        }
+        if (!partial_ok) {
+            stacks_.clear();
+            if (quiet)
+                RAD_DEBUG("gbnf: the string \"%s\" ends in an inadmissible partial UTF-8 sequence",
+                          piece.c_str());
+            else
+                RAD_ERR("gbnf: the string \"%s\" ends in an inadmissible partial UTF-8 sequence",
+                        piece.c_str());
+            return RAD_E_STATE;
+        }
     }
     partial_utf8_ = decoded.second;
     return RAD_OK;

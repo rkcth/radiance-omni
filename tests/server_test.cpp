@@ -9145,30 +9145,45 @@ TEST(oai_chat_guided_fields_work_with_real_chat_template_bridge) {
         ApiError err;
         REQUIRE_EQ(parse_chat_request(body, tdeps, f.limits(), &req, &err), RAD_OK);
         CHECK(!req.sp.grammar.empty());
-        /* Wrapped grammar MUST carry generation_prompt as grammar_prefix (not cleared!). */
-        CHECK(req.sp.grammar_prefix.find("<think>") != std::string::npos);
+        /* Prompt opens `<think>`, so the grammar is `<think>`-deferred (empty prefix, active after
+         * `</think>` with zero mask work during thinking). */
+        CHECK(req.sp.grammar_defer_think);
+        CHECK(req.sp.grammar_prefix.empty());
+        CHECK(req.sp.reasoning.starts_open);
+        CHECK(req.sp.reasoning.has_close_seq());
         REQUIRE(req.sp.grammar_program != nullptr);
 
         GrammarSpec spec;
-        spec.kind    = GrammarKind::Gbnf;
-        spec.text    = req.sp.grammar;
-        spec.prefix  = req.sp.grammar_prefix;
-        spec.program = req.sp.grammar_program;
+        spec.kind        = GrammarKind::Gbnf;
+        spec.text        = req.sp.grammar;
+        spec.prefix      = req.sp.grammar_prefix;
+        spec.program     = req.sp.grammar_program;
+        spec.defer_think = req.sp.grammar_defer_think;
+        spec.think_span.close       = 4;
+        spec.think_span.starts_open = true;
+        spec.think_span.set_close_seq(&spec.think_span.close, 1);
         std::unique_ptr<GrammarBackend> gb;
         std::string gerr;
         REQUIRE_EQ(grammar_create(spec, tvv, &gb, &gerr), RAD_OK);
+        CHECK(!gb->constrains());
+        const uint64_t walked_before_think = gb->masks_walked();
 
         auto feed_reply = [&](GrammarBackend& g, const std::string& thought, const std::string& ans) -> bool {
-            for (unsigned char ch : thought)
+            for (unsigned char ch : thought) {
+                if (g.constrains()) return false;
                 if (g.accept_token(4 + (int32_t)ch) < 0) return false;
+            }
             if (g.accept_token(4 + (int32_t)'\n') < 0) return false;
+            if (g.constrains()) return false;
             if (g.accept_token(4) < 0) return false; /* </think> */
+            if (!g.constrains()) return false;
             if (g.accept_token(4 + (int32_t)'\n') < 0) return false;
             for (unsigned char ch : ans)
                 if (g.accept_token(4 + (int32_t)ch) < 0) return false;
             return g.complete();
         };
         CHECK(feed_reply(*gb, "considering options", "yes"));
+        CHECK_EQ(gb->masks_walked(), walked_before_think); /* 0 mask walks on accept_token path */
 
         std::unique_ptr<GrammarBackend> gb_bad;
         REQUIRE_EQ(grammar_create(spec, tvv, &gb_bad, &gerr), RAD_OK);
@@ -9244,8 +9259,12 @@ TEST(oai_chat_guided_fields_work_with_real_chat_template_bridge) {
         })");
         REQUIRE_EQ(tr_cont.status, 200);
         REQUIRE(f_ttc.sched.seen.size() >= before_cont + 3u);
+        const Request& cont_branch = f_ttc.sched.seen[before_cont];
         const Request& cont_refine = f_ttc.sched.seen.back();
-        CHECK(cont_refine.sp.grammar_prefix.find("<think>") != std::string::npos);
+        CHECK(!cont_branch.sp.grammar_defer_think); /* continue_final_message stays eager */
+        CHECK(cont_refine.sp.grammar_defer_think);  /* fresh refine turn uses deferred think */
+        CHECK(cont_refine.sp.grammar_prefix.empty());
+        CHECK(cont_refine.sp.reasoning.starts_open);
         CHECK(cont_refine.sp.grammar.find("user-grammar-user-grammar-") == std::string::npos);
 
         /* Empty generation_prompt with framed ChatFormat (like Inkling-2 message_open +
@@ -9554,6 +9573,290 @@ TEST(cast_guard1_oai_request_tool_and_schema_suppression) {
         REQUIRE_EQ(f2.sched.seen.size(), 2u);
         CHECK(!f2.sched.seen[1].cast_suppress_steer);
         CHECK_EQ(f2.sched.seen[1].cast_continued_text, std::string("```python\n"));
+    }
+}
+
+TEST(oai_reasoner_deferred_grammar_chat_and_fallback) {
+    /* Qwen-style thinking template: enable_thinking=true leaves prompt inside `<think>\n`,
+     * enable_thinking=false closes `<think>\n\n</think>\n\n` in the prompt. */
+    const std::string qwen_think_tmpl =
+        "{%- for m in messages -%}"
+        "<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}"
+        "<|im_start|>assistant\n"
+        "{%- if enable_thinking is defined and not enable_thinking -%}"
+        "<think>\n\n</think>\n\n"
+        "{%- else -%}"
+        "<think>\n"
+        "{%- endif -%}"
+        "{%- endif -%}";
+
+    VocabBuild vb;
+    vb.tokens = { "<unk>", "<|im_end|>", "<|im_start|>", "<think>", "</think>" };
+    vb.types  = { RAD_TT_UNKNOWN, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL };
+    for (int c = 1; c < 128; ++c) {
+        vb.tokens.push_back(std::string(1, (char)c));
+        vb.types.push_back(RAD_TT_NORMAL);
+    }
+    vb.bos = -1;
+    vb.eos = 1;
+    vb.chat_template = qwen_think_tmpl;
+    Vocab vocab;
+    REQUIRE_EQ(vocab.load(std::move(vb)), RAD_OK);
+
+    SimpleVocab vv;
+    vv.add("<unk>");
+    vv.add("<|im_end|>", /*eog=*/true);
+    vv.add("<|im_start|>");
+    vv.add("<think>");
+    vv.add("</think>");
+    for (int c = 1; c < 128; ++c) vv.add(std::string(1, (char)c));
+
+    /* Minimal tokenizer matching `vv` (single-token `<think>`=3, `</think>`=4, ASCII bytes 4+c). */
+    struct SingleThinkTok : ITokenizer {
+        int32_t eos() const override { return 1; }
+        int32_t bos() const override { return -1; }
+        std::vector<int32_t> encode(const std::string& text, bool, bool) const override {
+            std::vector<int32_t> out;
+            for (size_t i = 0; i < text.size();) {
+                if (text.compare(i, 7, "<think>") == 0)  { out.push_back(3); i += 7; continue; }
+                if (text.compare(i, 8, "</think>") == 0) { out.push_back(4); i += 8; continue; }
+                out.push_back(4 + (int32_t)(unsigned char)text[i]);
+                ++i;
+            }
+            return out;
+        }
+        std::string decode(const std::vector<int32_t>& ids) const override {
+            std::string s;
+            for (int32_t id : ids) {
+                if (id == 3) s += "<think>";
+                else if (id == 4) s += "</think>";
+                else if (id > 4 && id < 4 + 128) s.push_back((char)(id - 4));
+            }
+            return s;
+        }
+        std::string token_bytes(int32_t id) const override { return decode({ id }); }
+        std::string reply_bytes(int32_t id) const override { return id <= 4 ? "" : decode({ id }); }
+        VocabInfo vocab_info() const override {
+            VocabInfo i;
+            i.n_tokens = 4 + 127;
+            i.bos = -1;
+            i.eos = 1;
+            i.add_bos = false;
+            return i;
+        }
+        std::unique_ptr<IDetokenizer> detokenizer(const std::vector<std::string>&,
+                                                  const std::vector<std::string>&) const override {
+            return std::unique_ptr<IDetokenizer>(new FakeDetok());
+        }
+    };
+
+    Fixture f;
+    server::ChatTemplateBridge chat;
+    REQUIRE_EQ(chat.init(vocab), RAD_OK);
+    server::GrammarBridge gram(&vv);
+    SingleThinkTok stok;
+
+    OaiDeps deps = f.odeps();
+    deps.chat    = &chat;
+    deps.grammar = &gram;
+    deps.tok     = &stok;
+
+    /* 1. Single-token </think> with response_format: json_schema + P1.3 GBNF LRU cache reuse. */
+    gbnf_cache_clear(&vv);
+    const std::string rf_body = R"({
+        "model":"test-model",
+        "messages":[{"role":"user","content":"Return JSON"}],
+        "response_format":{"type":"json_schema","json_schema":{
+            "name":"ans","schema":{"type":"object","properties":{"v":{"type":"integer"}},"required":["v"]}
+        }}
+    })";
+    OaiRequest r1, r2;
+    ApiError err;
+    REQUIRE_EQ(parse_chat_request(rf_body, deps, f.limits(), &r1, &err), RAD_OK);
+    CHECK(r1.sp.grammar_defer_think);
+    CHECK(r1.sp.grammar_prefix.empty());
+    CHECK_EQ(r1.sp.reasoning.close, 4);
+    CHECK(r1.sp.reasoning.starts_open);
+    REQUIRE(r1.sp.grammar_program != nullptr);
+    const uint64_t misses1 = gbnf_cache_stats(&vv).misses;
+
+    /* Second request with same schema hits the P1.3 GBNF LRU cache (0 new misses, same program). */
+    REQUIRE_EQ(parse_chat_request(rf_body, deps, f.limits(), &r2, &err), RAD_OK);
+    CHECK(r2.sp.grammar_defer_think);
+    CHECK(r2.sp.grammar_program.get() == r1.sp.grammar_program.get());
+    CHECK_EQ(gbnf_cache_stats(&vv).misses, misses1);
+
+    /* Verify zero mask walks during thinking and exact post-</think> parity (plain + fenced JSON). */
+    for (const std::string& good_ans : { std::string(R"({"v":7})"),
+                                         std::string("\n\n" R"({"v":7})"),
+                                         std::string("\n```json\n{\"v\":7}\n```") }) {
+        GrammarSpec sp;
+        sp.kind        = GrammarKind::Gbnf;
+        sp.text        = r1.sp.grammar;
+        sp.program     = r1.sp.grammar_program;
+        sp.defer_think = r1.sp.grammar_defer_think;
+        sp.think_span  = r1.sp.reasoning;
+        std::unique_ptr<GrammarBackend> gb;
+        std::string gerr;
+        REQUIRE_EQ(grammar_create(sp, vv, &gb, &gerr), RAD_OK);
+        const uint64_t w0 = gb->masks_walked();
+        CHECK(!gb->constrains());
+        for (int32_t t : stok.encode("long arbitrary thought {not json}\n", false, true)) {
+            CHECK(!gb->constrains());
+            REQUIRE_EQ(gb->accept_token(t), RAD_OK);
+        }
+        CHECK_EQ(gb->masks_walked(), w0);
+        REQUIRE_EQ(gb->accept_token(4), RAD_OK); /* </think> */
+        CHECK(gb->constrains());
+        for (int32_t t : stok.encode(good_ans, false, true))
+            REQUIRE_EQ(gb->accept_token(t), RAD_OK);
+        CHECK(gb->complete());
+    }
+
+    /* 2. response_format: json_object, guided_json, guided_grammar, structured_outputs all defer. */
+    for (const char* body : {
+             R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}})",
+             R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],"guided_json":{"type":"object"}})",
+             R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],"guided_grammar":"root ::= \"ok\""})",
+             R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],"structured_outputs":{"json_object":true}})" }) {
+        OaiRequest rx;
+        REQUIRE_EQ(parse_chat_request(body, deps, f.limits(), &rx, &err), RAD_OK);
+        CHECK(rx.sp.grammar_defer_think);
+        CHECK(rx.sp.grammar_prefix.empty());
+        CHECK(rx.sp.reasoning.starts_open);
+    }
+
+    /* 3. Multi-token BPE </think> (FakeTokenizer encodes "</think>" into 8 byte tokens):
+     *    deferral stays active with close == -1, close_len == 8, has_close_seq() == true. */
+    {
+        OaiDeps mt_deps = deps;
+        mt_deps.tok     = &f.tok; /* FakeTokenizer: 1 token per ASCII byte */
+        OaiRequest rmt;
+        REQUIRE_EQ(parse_chat_request(rf_body, mt_deps, f.limits(), &rmt, &err), RAD_OK);
+        CHECK(rmt.sp.grammar_defer_think);
+        CHECK_EQ(rmt.sp.reasoning.close, -1);
+        CHECK_EQ((int)rmt.sp.reasoning.close_len, 8);
+        CHECK(rmt.sp.reasoning.has_close_seq());
+        CHECK(rmt.sp.reasoning.starts_open);
+    }
+
+    /* 4. enable_thinking: false (prompt already closed <think>\n\n</think>\n\n) ->
+     *    immediate activation at token 0, ZERO deferral! */
+    {
+        const std::string nothink_body = R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"Return JSON"}],
+            "enable_thinking":false,
+            "response_format":{"type":"json_object"}
+        })";
+        OaiRequest rnt;
+        REQUIRE_EQ(parse_chat_request(nothink_body, deps, f.limits(), &rnt, &err), RAD_OK);
+        CHECK(!rnt.sp.grammar_defer_think);
+        CHECK(!rnt.sp.reasoning.starts_open);
+        GrammarSpec sp;
+        sp.kind    = GrammarKind::Gbnf;
+        sp.text    = rnt.sp.grammar;
+        sp.prefix  = rnt.sp.grammar_prefix;
+        sp.program = rnt.sp.grammar_program;
+        std::unique_ptr<GrammarBackend> gb;
+        std::string gerr;
+        REQUIRE_EQ(grammar_create(sp, vv, &gb, &gerr), RAD_OK);
+        CHECK(gb->constrains()); /* immediately active at token 0! */
+    }
+
+    /* 5. Fallback when think_close cannot be tokenized into a valid ReasoningSpan (>16 tokens):
+     *    oai.cpp re-renders with allow_defer_think = false and serves an eager grammar safely. */
+    {
+        Fixture f_fb;
+        f_fb.tmpl.think_open         = "<think>";
+        f_fb.tmpl.think_close        = "01234567890123456789"; /* 20 byte tokens > kReasoningMaxSeq(16) */
+        f_fb.tmpl.think_starts_open  = true;
+        f_fb.tmpl.reports_generation_prompt = true;
+        /* Simulate a template that honours allow_defer_think via FakeChatTemplate override. */
+        struct DeferFakeChat : FakeChatTemplate {
+            mutable int calls = 0;
+            int apply(const json& messages, const json& tools, const ChatRenderOptions& opt,
+                      ChatRender* out, std::string* why) const override {
+                ++calls;
+                const int st = FakeChatTemplate::apply(messages, tools, opt, out, why);
+                if (st < 0) return st;
+                out->grammar_defer_think = opt.allow_defer_think && !out->grammar.empty();
+                return RAD_OK;
+            }
+        } dfc;
+        dfc.think_open        = "<think>";
+        dfc.think_close       = "01234567890123456789";
+        dfc.think_starts_open = true;
+        dfc.reports_generation_prompt = true;
+
+        OaiDeps fb_deps = f_fb.odeps();
+        fb_deps.chat    = &dfc;
+        OaiRequest rfb;
+        REQUIRE_EQ(parse_chat_request(
+            R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}})",
+            fb_deps, f_fb.limits(), &rfb, &err), RAD_OK);
+        CHECK_EQ(dfc.calls, 2); /* re-rendered once with allow_defer_think = false */
+        CHECK(!dfc.last_opt.allow_defer_think);
+        CHECK(!rfb.sp.grammar_defer_think);
+        CHECK(!rfb.sp.reasoning.has_close_seq());
+    }
+
+    /* 6. Default ChatRenderOptions::allow_defer_think is false (safe opt-in default for all
+     *    direct apply() callers) and eager-vs-deferred post-</think> language parity holds
+     *    exactly (eager accepts gp + thought + </think> + s iff deferred accepts s). */
+    {
+        ChatRenderOptions default_opt;
+        CHECK(!default_opt.allow_defer_think);
+        default_opt.json_schema = R"({"type":"object","properties":{"v":{"type":"integer"}},"required":["v"]})";
+        ChatRender eager_render;
+        std::string rwhy;
+        const json msgs = json::array({ json{ { "role", "user" }, { "content", "Return JSON" } } });
+        REQUIRE_EQ(chat.apply(msgs, json::array(), default_opt, &eager_render, &rwhy), RAD_OK);
+        CHECK(!eager_render.grammar_defer_think);
+
+        ChatRenderOptions defer_opt = default_opt;
+        defer_opt.allow_defer_think = true;
+        ChatRender defer_render;
+        REQUIRE_EQ(chat.apply(msgs, json::array(), defer_opt, &defer_render, &rwhy), RAD_OK);
+        CHECK(defer_render.grammar_defer_think);
+
+        auto admits_eager = [&](const std::string& tail) -> bool {
+            GrammarSpec s;
+            s.kind   = GrammarKind::Gbnf;
+            s.text   = eager_render.grammar;
+            s.prefix = eager_render.generation_prompt;
+            std::unique_ptr<GrammarBackend> g;
+            std::string ge;
+            if (grammar_create(s, vv, &g, &ge) < 0) return false;
+            for (int32_t t : stok.encode("some reasoning\n</think>" + tail, false, true))
+                if (g->accept_token(t) < 0) return false;
+            return g->complete();
+        };
+        auto admits_defer = [&](const std::string& tail) -> bool {
+            GrammarSpec s;
+            s.kind        = GrammarKind::Gbnf;
+            s.text        = defer_render.grammar;
+            s.defer_think = true;
+            s.think_span  = r1.sp.reasoning;
+            std::unique_ptr<GrammarBackend> g;
+            std::string ge;
+            if (grammar_create(s, vv, &g, &ge) < 0) return false;
+            for (int32_t t : stok.encode("some reasoning\n</think>" + tail, false, true))
+                if (g->accept_token(t) < 0) return false;
+            return g->complete();
+        };
+        for (const std::string& tail : {
+                 std::string(R"({"v":1})"),
+                 std::string("\n" R"({"v":2})"),
+                 std::string("\n\n" R"({"v":3})"),
+                 std::string("\n```json\n{\"v\":4}\n```"),
+                 std::string("\n{\"v\":\"bad\"}"),
+                 std::string("\nnot json"),
+                 std::string("") }) {
+            CHECK_EQ(admits_defer(tail), admits_eager(tail));
+        }
     }
 }
 

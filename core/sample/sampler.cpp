@@ -667,7 +667,8 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
     return RAD_OK;
 }
 
-int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::string* err) {
+int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::string* err,
+                           const std::vector<int32_t>* prompt) {
     SeqState st;
 
     if (!sp.grammar.empty()) {
@@ -680,14 +681,32 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
         spec.text = sp.grammar;
         spec.root = "root";
         spec.lazy = sp.grammar_lazy;
-        /* Only an eager grammar replays the generation prompt prefix: its root describes the
-         * whole assistant turn, which opens with text already in the prompt. A lazy grammar's
-         * root starts at its trigger (e.g. `<tool_call>`) and would fail on that prefix. */
-        spec.prefix = sp.grammar_lazy ? std::string() : sp.grammar_prefix;
+        /* Only an eager non-deferred grammar replays the generation prompt prefix: its root
+         * describes the whole assistant turn, which opens with text already in the prompt. A lazy
+         * grammar's root starts at its trigger (e.g. `<tool_call>`), and an active `<think>`-
+         * deferred grammar's root starts immediately after `</think>`. */
         spec.program = sp.grammar_program;
+        if (sp.grammar_defer_think && !sp.grammar_lazy) {
+            ReasoningSpan eff_span = sp.reasoning;
+            bool start_active = !eff_span.has_close_seq();
+            if (!start_active && prompt && !prompt->empty()) {
+                if (reasoning_prompt_closed_think(*prompt, eff_span)) {
+                    start_active = true;
+                } else if (!eff_span.starts_open &&
+                           reasoning_prompt_starts_open(*prompt, eff_span)) {
+                    eff_span.starts_open = true;
+                }
+            }
+            if (!eff_span.starts_open) start_active = true;
+            spec.defer_think        = !start_active;
+            spec.think_start_active = start_active;
+            spec.think_span         = eff_span;
+        }
+        spec.prefix = (sp.grammar_lazy || spec.defer_think) ? std::string() : sp.grammar_prefix;
         RAD_TRY(resolve_triggers(*vocab_, sp.grammar_triggers, &spec.trigger_words,
                                  &spec.trigger_tokens, err));
         RAD_TRY(grammar_create(spec, *vocab_, &st.grammar, err));
+        st.grammar_deferred = (st.grammar && st.grammar->deferring_think());
     }
 
     /* Breakers are optional; DRY runs without them, as llama.cpp's does. They only cap how far
@@ -1084,6 +1103,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             }
 
             if (gr && !dead && !row_dead && gr->constrains()) {
+                if (!gr->deferring_think()) ++grammar_mask_fills_;
                 uint32_t* dst = mask_stage_ + row * mask_words_;
                 int s;
                 /* Mask cost, reported at Debug per 256 masks (mean and worst). It runs on the
@@ -1149,7 +1169,18 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                     }
                 }
             }
+            /* Capture row-level deferred state BEFORE rolling back tree-speculative push_state(),
+             * so rows past `</think>` in a speculative window do NOT inherit the committed dormant
+             * state (which would wrongly suppress EOG or allow late force_close). */
+            const bool defer_think_row = gr && !dead && !row_dead && gr->deferring_think();
             if (pushed) RAD_TRY(gr->rollback());   /* back to the committed state for the next row */
+
+            /* While a `<think>`-deferred grammar waits inside `<think>`, suppress EOG tokens in
+             * O(1) (without calling `fill_mask()`), matching eager grammar's guarantee that
+             * constrained requests (`json_schema`, `tool_choice=required`) cannot terminate
+             * prematurely with empty content inside `<think>`. */
+            if (defer_think_row && !eog_ids_.empty())
+                suppress_unless_empty(p, row, eog_ids_);
 
             /* Apply request-level suppressions BEFORE force_close so force_close checks the
              * combined grammar+suppression mask and can never produce an all-`-inf` row. */
@@ -1173,10 +1204,12 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 }
             }
 
+            const bool defer_still_thinking = !(st && st->grammar_deferred) || defer_think_row;
             bool row_forced = false;
-            if (budget && think.inside() && think.body >= sp.thinking_budget)
+            if (budget && think.inside() && think.body >= sp.thinking_budget &&
+                defer_still_thinking)
                 row_forced = force_close(p, row, sp.reasoning.close);
-            if (!forced_rows.empty()) {
+            if (!forced_rows.empty() && defer_still_thinking) {
                 for (const ForcedRow& fr : forced_rows) {
                     if (fr.row == (int32_t)row && fr.tok >= 0 && fr.tok < cfg_.n_vocab) {
                         if (force_close(p, row, fr.tok)) {

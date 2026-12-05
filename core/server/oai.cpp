@@ -2833,9 +2833,12 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     }
 
     /* The caller's constraint goes into the render, which merges it with the format's tool-call
-     * syntax into one grammar: a raw GBNF as `grammar`, a `response_format` as its schema. */
-    opt.grammar     = out->sp.grammar;
-    opt.json_schema = schema_json;
+     * syntax into one grammar: a raw GBNF as `grammar`, a `response_format` as its schema.
+     * Opt in to `<think>`-deferred reasoner grammar generation here; the fallback below verifies
+     * that `think_close` tokenized into a valid open `ReasoningSpan` before keeping deferral. */
+    opt.grammar           = out->sp.grammar;
+    opt.json_schema       = schema_json;
+    opt.allow_defer_think = true;
 
     RAD_TRY(parse_thinking(b, lim, &opt, err));
     /* Propagate effective reasoning_effort onto OaiRequest so Engine::stage_think_exit_rows
@@ -2879,11 +2882,15 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
      * it is lazy, so the reply is free prose until a call starts. Dropping `grammar_lazy` would
      * force every reply to be a tool call. A caller-supplied raw GBNF (from `grammar`,
      * `guided_choice`, `guided_regex`, `guided_grammar`, or `structured_outputs`) constrains only
-     * the assistant reply, so `grammar_prefix` must remain empty for it. */
-    out->sp.grammar          = render.grammar;
-    out->sp.grammar_lazy     = render.grammar_lazy;
-    out->sp.grammar_triggers = render.grammar_triggers;
-    out->sp.grammar_prefix   = render.grammar_raw ? std::string() : render.generation_prompt;
+     * the assistant reply, so `grammar_prefix` must remain empty for it. A `<think>`-deferred
+     * grammar begins immediately after `</think>`, so `grammar_prefix` is empty for it as well. */
+    out->sp.grammar             = render.grammar;
+    out->sp.grammar_lazy        = render.grammar_lazy;
+    out->sp.grammar_defer_think = render.grammar_defer_think;
+    out->sp.grammar_triggers    = render.grammar_triggers;
+    out->sp.grammar_prefix      = (render.grammar_raw || render.grammar_defer_think)
+                                      ? std::string()
+                                      : render.generation_prompt;
     out->ttc_raw_grammar     = opt.grammar;
     out->ttc_json_schema     = opt.json_schema;
     out->ttc_reasoning_format = opt.reasoning_format;
@@ -2892,6 +2899,30 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     out->preserved_tokens    = render.preserved_tokens;
     out->parse_tools         = out->tools_present && render.parser != nullptr;
     RAD_TRY(parse_thinking_budget(b, d, lim, render, &out->sp, err));
+    /* Safety fallback: if the template emitted a `<think>`-deferred post-`</think>` grammar but
+     * the closing marker could not be tokenized into a valid open `ReasoningSpan` (e.g., >16
+     * tokens or null tokenizer), re-render without deferral so we get the eager whole-reply
+     * grammar instead of activating a post-`</think>` grammar prematurely at token 0. */
+    if (out->sp.grammar_defer_think &&
+        !(out->sp.reasoning.has_close_seq() && out->sp.reasoning.starts_open)) {
+        opt.allow_defer_think = false;
+        ChatRender eager;
+        std::string ewhy;
+        const int ers = d.chat->apply(messages, tools, opt, &eager, &ewhy);
+        if (ers < 0) {
+            *err = template_refusal(opt, lim, ers, ewhy);
+            return ers;
+        }
+        render = std::move(eager);
+        out->sp.grammar             = render.grammar;
+        out->sp.grammar_lazy        = render.grammar_lazy;
+        out->sp.grammar_defer_think = false;
+        out->sp.grammar_triggers    = render.grammar_triggers;
+        out->sp.grammar_prefix      = render.grammar_raw ? std::string() : render.generation_prompt;
+        out->reply_parser           = render.parser;
+        out->preserved_tokens       = render.preserved_tokens;
+        out->parse_tools            = out->tools_present && render.parser != nullptr;
+    }
     {
         bool has_tool_history = false;
         for (const auto& m : messages) {

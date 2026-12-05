@@ -1698,7 +1698,7 @@ int Engine::step_loop() {
                 for (auto& rk : ranks_) {
                     if (rk->sampler.has_request(rq->id)) continue;
                     std::string err;
-                    if (rk->sampler.begin_request(rq->id, rq->sp, &err) < 0) {
+                    if (rk->sampler.begin_request(rq->id, rq->sp, &err, &rq->prompt) < 0) {
                         RAD_ERR("sampler: request %llu could not be started: %s; cancelling it",
                                 (unsigned long long)rq->id, err.c_str());
                         failed = true;
