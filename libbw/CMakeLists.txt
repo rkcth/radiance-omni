@@ -58,7 +58,7 @@ if(RAD_CUDA_FOUND)
   add_library(libbw MODULE ${BW_HOST_SRCS} ${BW_CUDA_SRCS})
   target_link_libraries(libbw PRIVATE radiance::abi CUDA::cudart CUDA::cublasLt)
   target_compile_definitions(libbw PRIVATE RAD_HAVE_CUDA=1)
-  target_include_directories(libbw PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(libbw PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/spechub)
   set_target_properties(libbw PROPERTIES
     PREFIX ""
     OUTPUT_NAME "libbw"
@@ -81,7 +81,7 @@ if(RAD_CUDA_FOUND)
   add_executable(bw_selftest bw_selftest.cpp)
   target_link_libraries(bw_selftest PRIVATE radiance::abi CUDA::cudart Threads::Threads ${CMAKE_DL_LIBS})
   target_compile_definitions(bw_selftest PRIVATE RAD_HAVE_CUDA=1)
-  target_include_directories(bw_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(bw_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/spechub)
   set_target_properties(bw_selftest PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
   add_dependencies(bw_selftest libbw)
@@ -95,18 +95,18 @@ else()
   if(RAD_BUILD_TESTS)
     add_library(bw_schema_probe MODULE ${BW_HOST_SRCS} bw_stubs.cpp)
     target_link_libraries(bw_schema_probe PRIVATE radiance::abi)
-    target_include_directories(bw_schema_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    file(MAKE_DIRECTORY ${RAD_PLUGIN_OUT}/testkernels)
+    target_include_directories(bw_schema_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/spechub)
+    file(MAKE_DIRECTORY ${RAD_PLUGIN_OUT}/testkernels/bwprobe)
     set_target_properties(bw_schema_probe PROPERTIES
       PREFIX ""
       OUTPUT_NAME "bw_schema_probe"
-      LIBRARY_OUTPUT_DIRECTORY ${RAD_PLUGIN_OUT}/testkernels)
+      LIBRARY_OUTPUT_DIRECTORY ${RAD_PLUGIN_OUT}/testkernels/bwprobe)
 
     # Also build bw_selftest in CPU-only mode so `--cpu-dry-run` validates every libref call,
     # buffer size, and expected-value assertion locally without a GPU.
     add_executable(bw_selftest bw_selftest.cpp)
     target_link_libraries(bw_selftest PRIVATE radiance::abi Threads::Threads ${CMAKE_DL_LIBS})
-    target_include_directories(bw_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_include_directories(bw_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/spechub)
     set_target_properties(bw_selftest PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
     add_dependencies(bw_selftest bw_schema_probe libref)

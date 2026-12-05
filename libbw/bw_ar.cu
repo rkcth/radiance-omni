@@ -1048,8 +1048,6 @@ int ar_rmsnorm_init_impl(const RadParam* p, int n_p, int rank, int world, int ho
     const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
     if (ws_param != world) return RAD_E_SHAPE;
     if (world != 2 && world != 3 && world != 4 && world != 8) return RAD_E_SHAPE;
-    const long long wire = pgeti_hi(p, n_p, "wire", 0);
-    if (wire != 0) return RAD_E_UNSUPPORTED;
     const long long M = pgeti_hi(p, n_p, "M", 0);
     const long long K = pgeti_hi(p, n_p, "n", 0);
     if (M <= 0 || K <= 0 || (K % 8) != 0 || M > LLONG_MAX / K) return RAD_E_SHAPE;
@@ -1179,9 +1177,6 @@ int bw_rad_ar_rmsnorm(const RadArgs* a, RadStream s) {
     if (res && (res->stride[1] != 1 || res->stride[0] < K)) return RAD_E_STRIDE;
     if (res && res->data == x->data) return RAD_E_INVAL;
     if (res && y->data == res->data && y->stride[0] != res->stride[0]) return RAD_E_STRIDE;
-
-    const int64_t wire = rad_args_geti_or(a, "wire", 0);
-    if (wire != 0) return RAD_E_UNSUPPORTED;
 
     const float eps  = static_cast<float>(rad_args_getf_or(a, "eps", 1e-6));
     const float wadd = static_cast<float>(rad_args_getf_or(a, "wadd", 0.0));

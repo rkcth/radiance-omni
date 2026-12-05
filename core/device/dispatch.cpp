@@ -1042,6 +1042,19 @@ int rad_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spit
     if (dst == src && dpitch == spitch) return RAD_OK;
     return dev()->memcpy_2d_async(dst, dpitch, src, spitch, width, height, s);
 }
+int rad_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* src,
+                            int64_t spitch, int src_dtype, int64_t n, int64_t height, RadStream s) {
+    if (n == 0 || height == 0) return RAD_OK;
+    if (n < 0 || height < 0) return RAD_E_INVAL;
+    if (dst_dtype == src_dtype) {
+        const int64_t width = rad_dtype_bytes((uint32_t)src_dtype, n);
+        if (width <= 0) return RAD_E_UNSUPPORTED;
+        return rad_memcpy_2d_async(dst, dpitch, src, spitch, width, height, s);
+    }
+    if (const auto f = dev()->memcpy_2d_cvt_async)
+        return f(dst, dpitch, dst_dtype, src, spitch, src_dtype, n, height, s);
+    return RAD_E_UNSUPPORTED;
+}
 int rad_memset_async(void* dst, int value, int64_t bytes, RadStream s) {
     return dev()->memset_async(dst, value, bytes, s);
 }

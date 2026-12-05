@@ -79,7 +79,7 @@ int rad_reference_ops(const Program& p, std::vector<std::string>* out) {
     int n = 0;
     for (size_t i = 1; i < p.ops.size(); ++i) {
         const OpInfo& oi = p.ops[i];
-        if (oi.lora_declined) continue;   /* never handed out, so never issued (rad_builder.cpp) */
+        if (oi.lora_declined || oi.optional_declined) continue;   /* never handed out, so never issued (rad_builder.cpp) */
         bool real = false;
         for (const Band& b : oi.bands)
             for (int d = 0; d < RAD_N_DOMAINS && !real; ++d)
@@ -169,47 +169,55 @@ static int pick_arch(Registry& r, const std::string& home, const std::string& ar
     for (const Plugin& p : r.plugins()) {
         if (p.kind == RAD_PLUGIN_KERNEL) {
             out->kernels.push_back({ p.name, p.version });
-        } else if (p.kind == RAD_PLUGIN_ARCH && !arch_id.empty() && p.arch_id == arch_id &&
-                   p.arch_quant == quant) {
-            out->arch_plugin  = p.name;
-            out->arch_version = p.version;
-            out->arch_id      = p.arch_id;
-            out->arch_quant   = p.arch_quant;
+        } else if (p.kind == RAD_PLUGIN_ARCH && !arch_id.empty()) {
+            for (const Plugin::ArchClaim& c : p.arch_claims) {
+                if (c.arch_id == arch_id && c.quant == quant) {
+                    out->arch_plugin  = p.name;
+                    out->arch_version = p.version;
+                    out->arch_id      = c.arch_id;
+                    out->arch_quant   = c.quant;
+                }
+            }
         }
     }
 
-    /* An imported quantisation is served by the family's quantised plugin (startup.h). A plugin
-     * that declines imports (rad_arch_serves_imports) is left out of the family here: neither
-     * counted as a second quantised plugin nor picked as the only one. Block-scaled fp8 reads
-     * stock weight by weight, so a family with no plugin claiming it is served the same way: the
-     * plugin declares each weight at the encoding it finds (Qwen3.8-Flash-Next-FP8: fp8 routed
-     * experts beside bf16 linears, served by qwen4exp_fp8). */
+    /* An imported quantisation is served by the family's quantised plugin (startup.h). A claim
+     * that declines imports (RAD_ARCH_CLAIM_NO_IMPORTS / rad_arch_serves_imports) is left out of
+     * the family here: neither counted as a second quantised claim nor picked as the only one.
+     * Block-scaled fp8 reads stock weight by weight, so a family with no plugin claiming it is
+     * served the same way: the plugin declares each weight at the encoding it finds
+     * (Qwen3.8-Flash-Next-FP8: fp8 routed experts beside bf16 linears, served by qwen4exp_fp8). */
     const bool stock = quant == "fp8_e4m3";
     if ((imported || stock) && !arch_id.empty() && out->arch_plugin.empty()) {
-        std::vector<const Plugin*> fam, quantised;
-        for (const Plugin& p : r.plugins())
-            if (p.kind == RAD_PLUGIN_ARCH && p.arch_id == arch_id && p.arch_serves_imports) {
-                fam.push_back(&p);
-                if (!p.arch_quant.empty()) quantised.push_back(&p);
+        struct Cand { const Plugin* p; const Plugin::ArchClaim* c; };
+        std::vector<Cand> fam, quantised;
+        for (const Plugin& p : r.plugins()) {
+            if (p.kind != RAD_PLUGIN_ARCH) continue;
+            for (const Plugin::ArchClaim& c : p.arch_claims) {
+                if (c.arch_id == arch_id && c.serves_imports) {
+                    fam.push_back({ &p, &c });
+                    if (!c.quant.empty()) quantised.push_back({ &p, &c });
+                }
             }
-        const Plugin* pick = quantised.size() == 1 ? quantised[0]
-                           : quantised.empty() && fam.size() == 1 ? fam[0] : nullptr;
+        }
+        const Cand* pick = quantised.size() == 1 ? &quantised[0]
+                         : quantised.empty() && fam.size() == 1 ? &fam[0] : nullptr;
         if (!pick && quantised.size() > 1) {
             std::string names;
-            for (const Plugin* p : quantised) names += (names.empty() ? "" : ", ") + p->arch_quant;
+            for (const Cand& x : quantised) names += (names.empty() ? "" : ", ") + x.c->quant;
             RAD_ERR("'%s' is quantised by %s and imported weight by weight, and '%s' has more than "
                     "one quantised plugin (%s) to serve it; none is chosen for it",
                     arch_id.c_str(), quant.c_str(), arch_id.c_str(), names.c_str());
             return RAD_E_NOTFOUND;
         }
         if (pick) {
-            out->arch_plugin  = pick->name;
-            out->arch_version = pick->version;
-            out->arch_id      = pick->arch_id;
-            out->arch_quant   = pick->arch_quant;
+            out->arch_plugin  = pick->p->name;
+            out->arch_version = pick->p->version;
+            out->arch_id      = pick->c->arch_id;
+            out->arch_quant   = pick->c->quant;
             RAD_INFO("quantisation '%s' is read weight by weight; '%s' serves it as %s",
-                     quant.c_str(), pick->name.c_str(),
-                     pick->arch_quant.empty() ? "(unquantised)" : pick->arch_quant.c_str());
+                     quant.c_str(), pick->p->name.c_str(),
+                     pick->c->quant.empty() ? "(unquantised)" : pick->c->quant.c_str());
         }
     }
 
@@ -225,10 +233,12 @@ static int pick_arch(Registry& r, const std::string& home, const std::string& ar
         std::string have, same;
         for (const Plugin& p : r.plugins()) {
             if (p.kind != RAD_PLUGIN_ARCH) continue;
-            const std::string q = p.arch_quant.empty() ? "(unquantised)" : p.arch_quant;
-            if (!have.empty()) have += ", ";
-            have += p.arch_id + " @ " + q;
-            if (p.arch_id == arch_id) { if (!same.empty()) same += ", "; same += q; }
+            for (const Plugin::ArchClaim& c : p.arch_claims) {
+                const std::string q = c.quant.empty() ? "(unquantised)" : c.quant;
+                if (!have.empty()) have += ", ";
+                have += c.arch_id + " @ " + q;
+                if (c.arch_id == arch_id) { if (!same.empty()) same += ", "; same += q; }
+            }
         }
         if (!same.empty())
             RAD_ERR("no architecture plugin claims '%s' at quantisation '%s'. '%s' is served at: "
@@ -247,7 +257,7 @@ static int pick_arch(Registry& r, const std::string& home, const std::string& ar
 
 int rad_tools_load_plugins(const std::string& home, const std::vector<std::string>& hierarchy,
                            const std::string& arch_id, const std::string& quant,
-                           LoadedPlugins* out, bool imported) {
+                           LoadedPlugins* out, bool imported, bool load_tune) {
     if (!out) return RAD_E_INVAL;
     *out = LoadedPlugins{};
 
@@ -296,11 +306,15 @@ int rad_tools_load_plugins(const std::string& home, const std::vector<std::strin
 
     /* The tuning cache, once the kernel set is known. A missing file leaves every shape on its
      * plugin's first variant. Logged when it has rows; --debug-graph shows the per-shape
-     * source. */
-    const std::string tune = rad_home_file(home, TuneCache::rel_path(rad_machine_key()));
-    const std::string tune_home = tune.substr(0, tune.size() - TuneCache::rel_path(rad_machine_key()).size() - 1);
-    const int n_tuned = r.load_tune(tune_home);
-    if (n_tuned > 0) RAD_INFO("tune cache: %d row(s) from %s", n_tuned, tune.c_str());
+     * source. GPU engines pass load_tune=false and load the per-card cache once their device is
+     * bound, avoiding a spurious card-0 cache log on heterogeneous fleets. */
+    if (load_tune) {
+        const std::string rel = TuneCache::rel_path(rad_machine_key());
+        const std::string tune = rad_home_file(home, rel);
+        const std::string tune_home = tune.substr(0, tune.size() - rel.size() - 1);
+        const int n_tuned = r.load_tune(tune_home);
+        if (n_tuned > 0) RAD_INFO("tune cache: %d row(s) from %s", n_tuned, tune.c_str());
+    }
 
     return pick_arch(r, home, arch_id, quant, out, imported);
 }

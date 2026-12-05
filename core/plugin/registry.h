@@ -75,19 +75,28 @@ struct Plugin {
 
     int n_kernels = 0;
     int n_schemas = 0;
-    /* A kernel library whose fat binaries hold no code object the card runs: its device rows were
-     * left out at load (loader.cpp, commit_), and only its host rows are selectable. */
+    /* The device backend's fat-binary registrations brought in by this plugin's dlopen:
+     * [code_from, code_to). Consulted per engine against its own code_device_ rather than
+     * dropping device rows once at load, so one process can serve engines on cards of different
+     * architectures. */
+    size_t      code_from = 0;
+    size_t      code_to   = 0;
+    /* Set when set_no_device_code(true) left this plugin's device rows out at load (host backend). */
     bool device_code_absent = false;
     /* A kernel library that declared itself a reference implementation (RadPluginReferenceFn). */
     bool reference = false;
 
-    /* Architecture plugins are loaded and identified here; the build component drives them. The
-     * registry only guarantees that no two plugins claim the same (architecture id, quantisation)
-     * pair (§2.4): qwen35_bf16 and qwen35_fp8 both answer "qwen35" at two weight formats.
-     * `arch_quant` is "" for a plugin that serves an unquantised container, including one that
-     * predates the export. */
-    std::string arch_id;
-    std::string arch_quant;
+    /* Architecture plugins are loaded and identified here; the build component drives them. A
+     * plugin may claim one or more (architecture id, quantisation) pairs (§2.4); the registry
+     * guarantees that no two claims share the same pair. `quant` is "" for an unquantised
+     * container, and `serves_imports` false keeps that claim out of imported-checkpoint fallback
+     * (startup.h). */
+    struct ArchClaim {
+        std::string arch_id;
+        std::string quant;
+        bool        serves_imports = true;
+    };
+    std::vector<ArchClaim> arch_claims;
     int  (*arch_declare)(RadBuilder*, const RadModelMeta*, const RadBuildCtx*) = nullptr;
     void (*arch_step)(RadCtx*, const RadBatch*) = nullptr;
     uint64_t (*arch_pass_key)(RadCtx*, const RadBatch*, const int32_t*) = nullptr;
@@ -103,9 +112,6 @@ struct Plugin {
     int64_t (*arch_text_prepare)(int, const char*, char*, int64_t) = nullptr;
     /* Required of a video generator (rad_builder.h); null for every other plugin. */
     int64_t (*arch_video_positions)(int, const RadVideoGeom*, float*, int64_t) = nullptr;
-    /* Optional (rad_builder.h, rad_arch_serves_imports); absent is true. False keeps the plugin
-     * out of the pick for an imported checkpoint (startup.h). */
-    bool arch_serves_imports = true;
     /* Optional (rad_builder.h, rad_arch_multi_instance); absent is false: the plugin backs one
      * engine at a time (rad_engine_claim). */
     bool arch_multi_instance = false;
@@ -196,15 +202,32 @@ public:
      * the set is complete: load_dir calls it, a caller assembling a set by hand calls it last. */
     int check_complete();
 
-    /* The device a kernel library's device code is checked against at load: the first card the
-     * caller will run on. Default 0; the engine sets it after choosing its cards, before loading. */
-    void set_code_device(int device) { set_->code_device = device; }
+    /* The device a kernel library's device code is checked against for THIS registry: the first
+     * card the engine runs on. Default -1 (no per-device filtering, for tools and tests that do
+     * not target a card). Each engine sets it on its own shared Registry before declare/selection,
+     * so engines on cards of different architectures share one loaded plugin set without dropping
+     * another architecture's device kernels. */
+    void set_code_device(int device);
+    int  code_device() const { return code_device_; }
+    /* Whether plugin `plugin_idx` (index in plugins()) has device code runnable on this registry's
+     * code_device_. True when code_device_ < 0 or the plugin registered no fat binaries. */
+    bool plugin_runs_on_device(int plugin_idx) const;
+    /* Whether `r` can execute on this registry's code_device_. Always true for host rows; for
+     * device rows, false when set_no_device_code is set or the row's plugin lacks runnable code
+     * for code_device_. */
+    bool row_runs_on_device(const KernelRow& r) const;
+
+    /* Testing seam: overrides rad::dev_code_runs when set, so per-engine device-code filtering
+     * can be verified deterministically without heterogeneous GPUs. */
+    using DeviceCodeProbe = std::function<bool(const Plugin&, int device, std::string* why)>;
+    void set_device_code_probe(DeviceCodeProbe fn);
 
     /* Set by the engine when serving on the host backend, where no GPU code object runs: device
      * rows are left out at load and every op takes its host kernel. Only the engine sets it; tools
      * that select without serving (rad-convert's recipe check, rad-kbench, constraint tests) see
      * every row, as on the serving machine. */
     void set_no_device_code(bool v) { set_->no_device_code = v; }
+    bool no_device_code() const { return set_->no_device_code; }
     /* Measured facts about the ranks' devices, for constraints on "device." keys (rad_types.h).
      * Set before the first selection by whoever chose the devices; without a fact, a kernel
      * constrained on it is not selected. */
@@ -253,7 +276,7 @@ public:
      *
      * Returns the number of rows loaded, or a negative status. */
     int  load_tune(const std::string& radiance_home, const std::string& machine = std::string());
-    const TuneCache& tune() const { return set_->tune; }
+    const TuneCache& tune() const { return has_own_tune_ ? own_tune_ : set_->tune; }
 
     /* ---------------------------------------------------------- selection (§2.1) */
     /* The first plugin in hierarchy order with any matching row supplies the kernel; within that
@@ -318,6 +341,13 @@ public:
      * parameter, so a collective's ranks rendezvous only with their own engine's; unset (-1), as
      * for the tools, no parameter is added. */
     void set_tp_group(long long g) { tp_group_ = g; }
+    /* Whether this registry's engine serves bounded all-reduce scratch, from the model's own answer
+     * (RadArchProbe::ar_slots_bounded, resolved in engine_bringup). init_instance adds it to every
+     * kernel's init parameters as `ar_windowed`. That parameter is a model's half of the decision and
+     * only that: the other half belongs to the row, which opts in by naming an init that sizes a
+     * bounded slot. Unset - the default, and what the tools get - adds no parameter, so every kernel
+     * is served what it was before the option existed. */
+    void set_ar_windowed(int on) { ar_windowed_ = on; }
     void fini_instances();
     size_t n_instances() const;
 
@@ -338,6 +368,8 @@ private:
          * [code_from, code_to) is the device code it brought in. */
         size_t               code_from = 0, code_to = 0;
         bool                 reference = false;   /* RadPluginReferenceFn answered nonzero */
+        bool                 generic = false;     /* RadPluginGenericFn answered nonzero */
+        bool                 uses_generic = false;/* RadPluginUsesGenericFn answered nonzero */
     };
 
     struct SchemaEntry {
@@ -356,26 +388,36 @@ private:
 
     /* What loading produced: shared by every registry made with share(). */
     struct Set {
-        int                      code_device = 0;
         bool                     no_device_code = false;
         TuneCache                tune;
         std::vector<Plugin>      plugins;
+        std::unordered_map<std::string, size_t> plugin_idx;
         std::deque<KernelRow>    rows;          /* deque: KernelRow* handed out must stay valid */
         std::deque<QuantRow>     quants;
         std::unordered_map<std::string, std::vector<const KernelRow*>> by_op;
         std::unordered_map<std::string, SchemaEntry> schemas;
         std::vector<std::string> load_errors;
+        DeviceCodeProbe          code_probe;
     };
     explicit Registry(std::shared_ptr<Set> set) : set_(std::move(set)) {}
     std::shared_ptr<Set> set_;
 
-    Geometry device_facts_;
+    int       code_device_ = -1;
+    bool      has_own_tune_ = false;
+    TuneCache own_tune_;
+    std::vector<int8_t> plugin_runs_;
+    bool      device_filter_active_ = false;
+    std::unordered_map<std::string, std::vector<const KernelRow*>> by_op_filtered_;
+    Geometry  device_facts_;
     long long tp_group_ = -1;
+    int       ar_windowed_ = 0;   /* the model asked; see set_ar_windowed */
 
     int  stage_(const std::string& path, Staged* out);
     int  commit_(Staged& s, int order);
     void unstage_(Staged& s);
     void index_rows_();
+    bool probe_plugin_device_(const Plugin& p, int device, std::string* why) const;
+    void rebuild_device_filter_(bool log_absent);
     void record_(const std::string& op, int domain, const Geometry& g, const SelectionTrace& t);
     void err_(const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 

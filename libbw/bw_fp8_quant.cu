@@ -1740,6 +1740,7 @@ extern "C" int bw_rad_gated_quant_fp8(const RadArgs* a, RadStream s) {
 
 extern "C" int bw_rad_gate_quant_fp8(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 4) return RAD_E_INVAL;
+    if (rad_args_geti_or(a, "x_groups", 1) != 1) return RAD_E_UNSUPPORTED;
     const RadTensor* gate = rad_arg_in(a, 0);
     const RadTensor* x    = rad_arg_in(a, 1);
     const RadTensor* q    = rad_arg_in(a, 2);

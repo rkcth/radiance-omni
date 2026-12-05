@@ -132,6 +132,11 @@ static const RadOperandSpec oRmsQuantFp8[] = { OPD("x"), INOUT_O("residual"), WG
 
 static const RadParamSpec   pGatedQuantFp8[] = { P_INT("M"), P_INT("n"), P_INT("group"),
                                                  P_STR("dtype"), P_STRO("act") };
+static const RadParamSpec   pGatedHadQuantI8g[] = { P_INT("M"), P_INT("n"), P_INT("group"),
+                                                    P_STR("dtype"), P_STRO("act"),
+                                                    P_F64O("gate_cap"), P_F64O("up_cap") };
+static const RadParamSpec   pGateQuant[] = { P_INT("M"), P_INT("n"), P_INT("group"),
+                                             P_STR("dtype"), P_STRO("act"), P_INTO("x_groups") };
 static const RadParamSpec   pSwigluClampedHad[] = { P_INT("M"), P_INT("n"), P_F64("limit"),
                                                     P_INT("group"), P_STR("dtype") };
 static const RadOperandSpec oGatedQuantFp8[] = { OPD("gate_up"), OUT("q"), OUT("scale"), OUT_O("out_bf16") };
@@ -422,14 +427,16 @@ static const RadParamSpec   pMoeGemm[]             = { P_INT("M"), P_INT("N"), P
 static const RadOperandSpec oMoeGemm[]             = { OPD("a"), WTAB("w"), OPD("sorted_tok"), OPD("expert_offset"), OUT("y") };
 static const RadParamSpec   pMoeGemmQ[]            = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"),
                                                        P_INT("top_k"), P_INT("group"), P_STR("a_order"), P_STR("dtype"),
-                                                       P_INTO("N_odd"), P_INTO("K_odd"), P_INTO("parts"), P_INTO("a_group") };
+                                                       P_INTO("N_odd"), P_INTO("K_odd"), P_INTO("parts"), P_INTO("a_group"),
+                                                       P_INTO("dot_wide") };
 static const RadOperandSpec oMoeGemmQ[]            = { OPD("a"), OPD_O("a_scale"), WTAB("w"), WTAB("w_scale"),
                                                        OPD("sorted_tok"), OPD("expert_offset"),
                                                        WTAB("w_odd"), WTAB("w_odd_scale"), OUT("y"), OPD_O("split") };
 static const RadParamSpec   pMoeGemmQMod4[]        = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"),
                                                        P_INT("top_k"), P_INT("group"), P_STR("a_order"), P_STR("dtype"),
                                                        P_INTO("N_1"), P_INTO("K_1"), P_INTO("N_2"), P_INTO("K_2"),
-                                                       P_INTO("N_3"), P_INTO("K_3"), P_INTO("parts"), P_INTO("a_group") };
+                                                       P_INTO("N_3"), P_INTO("K_3"), P_INTO("parts"), P_INTO("a_group"),
+                                                       P_INTO("dot_wide") };
 static const RadOperandSpec oMoeGemmQMod4[]        = { OPD("a"), OPD_O("a_scale"), WTAB("w"), WTAB("w_scale"),
                                                        OPD("sorted_tok"), OPD("expert_offset"),
                                                        WTAB("w_1"), WTAB("w_1_scale"), WTAB("w_2"), WTAB("w_2_scale"),
@@ -539,7 +546,7 @@ static const RadOperandSpec oAllReduce[] = { INOUT("x"), OUT_O("y") };
 
 static const RadParamSpec   pArRmsNorm[] = {
     P_INT("M"), P_INT("n"), P_F64("eps"), P_INT("world_size"), P_STR("dtype"),
-    P_F64O("wadd"), P_INTO("wire"),
+    P_F64O("wadd"),
 };
 static const RadOperandSpec oArRmsNorm[] = { INOUT("x"), INOUT_O("residual"), WGT("w"), OUT("y") };
 
@@ -547,7 +554,7 @@ static const RadOperandSpec oArRmsNorm[] = { INOUT("x"), INOUT_O("residual"), WG
 static const RadParamSpec   pLoraShrink[] = { P_INT("M"), P_INT("K"), P_INT("R"), P_INT("S"),
                                               P_INTO("group"), P_STR("dtype") };
 static const RadOperandSpec oLoraShrink[] = { OPD("a"), OPD_O("a_scale"), OPD("slot"),
-                                              OPD("lora_a"), OUT("t") };
+                                              OPD("lora_a"), OUT("t"), OPD_O("r_scale") };
 static const RadParamSpec   pLoraExpand[] = { P_INT("M"), P_INT("N"), P_INT("R"), P_INT("S"),
                                               P_STR("dtype") };
 static const RadOperandSpec oLoraExpand[] = { OPD("t"), OPD("slot"), OPD("lora_b"), OPD("scale"),
@@ -608,9 +615,9 @@ static const RadOpSchema kBwSchemas[] = {
     { "dequant_w4",             ARR(pDequantW4),       ARR(oDequantW4),       "4-bit fragment-order dequantization on Blackwell sm_120." },
     { "had_quant_act_i8g",      ARR(pQuant),           ARR(oQuantGroup),      "FWHT-128 + per-group symmetric INT8 quantizer on Blackwell sm_120." },
     { "rmsnorm_had_quant_i8g",  ARR(pRmsQuantFp8),     ARR(oRmsQuantFp8),     "Fused RMSNorm + FWHT-128 + per-group INT8 quantizer on Blackwell sm_120." },
-    { "gated_had_quant_i8g",          ARR(pGatedQuantFp8),    ARR(oGatedQuantFp8),   "Fused gated product + FWHT-128 + per-group INT8 quantizer on Blackwell sm_120." },
+    { "gated_had_quant_i8g",          ARR(pGatedHadQuantI8g), ARR(oGatedQuantFp8),   "Fused gated product + FWHT-128 + per-group INT8 quantizer on Blackwell sm_120." },
     { "swiglu_clamped_had_quant_i8g", ARR(pSwigluClampedHad), ARR(oGatedQuantFp8),   "Fused clamped SwiGLU + FWHT-128 + per-group INT8 quantizer on Blackwell sm_120." },
-    { "gate_had_quant_i8g",           ARR(pGatedQuantFp8),    ARR(oGateQuantFp8),    "Fused separate gate*x + FWHT-128 + per-group INT8 quantizer on Blackwell sm_120." },
+    { "gate_had_quant_i8g",           ARR(pGateQuant),        ARR(oGateQuantFp8),    "Fused separate gate*x + FWHT-128 + per-group INT8 quantizer on Blackwell sm_120." },
     { "quant_act_i8g",          ARR(pQuant),           ARR(oQuantGroup),      "Per-group symmetric INT8 quantizer on Blackwell sm_120." },
     { "quant_act_i8",           ARR(pQuant),           ARR(oQuant),           "Per-row symmetric INT8 quantizer + optional group asum on Blackwell sm_120." },
     { "dflash_conv",            ARR(pDflashConv),      ARR(oDflashConv),      "DFlash2 grouped dynamic causal depthwise conv on Blackwell sm_120." },
@@ -695,7 +702,7 @@ static const RadOpSchema kBwSchemas[] = {
     { "quant_act_fp8",                  ARR(pQuantFp8),           ARR(oQuantFp8),           "Group-scaled FP8 E4M3 activation quantizer on Blackwell sm_120." },
     { "rmsnorm_quant_fp8",              ARR(pRmsQuantFp8),        ARR(oRmsQuantFp8),        "Fused residual-add + RMSNorm + FP8/I8 quantizer on Blackwell sm_120." },
     { "gated_quant_fp8",                ARR(pGatedQuantFp8),      ARR(oGatedQuantFp8),      "Fused gated activation + FP8/I8 quantizer on Blackwell sm_120." },
-    { "gate_quant_fp8",                 ARR(pGatedQuantFp8),      ARR(oGateQuantFp8),       "Fused separate gate*x + FP8/I8 quantizer on Blackwell sm_120." },
+    { "gate_quant_fp8",                 ARR(pGateQuant),          ARR(oGateQuantFp8),       "Fused separate gate*x + FP8/I8 quantizer on Blackwell sm_120." },
     { "rmsnorm_quant_i8",               ARR(pRmsQuantI8),         ARR(oRmsQuantI8),         "Fused sandwich post-norm + residual + RMSNorm + per-row INT8 quantizer on Blackwell sm_120." },
     { "rmsnorm_quant_i8g",              ARR(pRmsQuantI8),         ARR(oRmsQuantI8),         "Fused sandwich post-norm + residual + RMSNorm + per-128 INT8 quantizer on Blackwell sm_120." },
     { "gelu_mul_quant_i8",              ARR(pMnD),                ARR(oGatedQuantFp8),      "Fused GeGLU + per-row INT8 quantizer on Blackwell sm_120." },
@@ -1090,6 +1097,7 @@ static const RadConstraint cMlaProject[] = {
 static const RadConstraint cMlaAttn[] = {
     { "latent_dim", RAD_C_LE, 2048, nullptr },
     { "dtype",      RAD_C_IN, 0,    "bf16,f16,f32" },
+    { "kv_dtype",   RAD_C_IN, 0,    "bf16,f16,f32,fp8_e4m3,i8" },
 };
 static const RadConstraint cMlaAttnSparse[] = {
     { "latent_dim", RAD_C_LE, 2048, nullptr },
@@ -1154,7 +1162,6 @@ BW_AR_TWOSHOT_CONSTRAINTS(cArTsExact8Host, 8, 0);
         { "n",          RAD_C_DIV, 8,     nullptr },                             \
         { "dtype",      RAD_C_IN,  0,     "bf16" },                              \
         { "world_size", RAD_C_EQ,  (ws_), nullptr },                             \
-        { "wire",       RAD_C_EQ,  0,     nullptr },                             \
         { RAD_FACT_P2P, RAD_C_EQ,  (p2p_), nullptr },                            \
     }
 

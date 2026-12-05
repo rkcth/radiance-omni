@@ -64,6 +64,11 @@ const char* rad_meta_gets(const RadModelMeta* m, const char* key, const char* df
  *     [HD, 2HD)          V's int8 codes
  *     [2HD, 2HD + 2)     K's scale (the head's absmax / 127)
  *     [2HD + 2, 2HD + 4) V's scale (absmax / 127)
+ *   RAD_I4R, HD + 4 bytes: K's and V's codes as 4-bit nibbles in the signed-Hadamard basis
+ *     (abi/rad_kv_i4r.h), then their two f16 scales.
+ *   RAD_I6R, 1.5 HD + 4 bytes: the same layout at 6-bit codes -- the low nibbles where i4r's
+ *     codes are, a plane of the high two bits after them -- then the two f16 scales.
+ *   An attention over either takes its query and returns its output in the model's basis.
  *   The plugin declares HD; the core adds the scales' bytes (rad_kv_row_elems). */
 
 /*   RAD_I4R, HD + 4 bytes: K and V rotated (y = H D x / sqrt(HD)) and quantised to 4-bit codes
@@ -339,6 +344,8 @@ typedef struct RadBuildCtx {
      *
      * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
     int64_t  kv_host_tokens;
+    int      trunk_shard;   /* --shard-trunk resolved: shard replicated FFN across ranks */
+    int      attn_shard;    /* --shard-attn resolved: shard attention heads across attn_world */
 } RadBuildCtx;
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */
@@ -569,6 +576,16 @@ typedef struct RadKVGroupDecl {
      * rad_kv_block_size() after declaring the attention op that consumes this group. */
 } RadKVGroupDecl;
 
+/* The row of one token in one head of a paged group, in elements of its dtype. A paged group may
+ * name its row explicitly in `state_dim[0]` (e.g. a rotated latent row whose byte layout differs
+ * from the dtype's default formula); 0 keeps rad_kv_row_elems(). RAD_KV_LINEAR never takes this
+ * path: there state_dim is the state's geometry. Additive; prebuilt plugins leave it zero. */
+static inline int64_t rad_kv_group_row_elems(const RadKVGroupDecl* d) {
+    if (!d) return 0;
+    if (d->kind != RAD_KV_LINEAR && d->state_dim[0] > 0) return d->state_dim[0];
+    return rad_kv_row_elems(d->dtype, d->head_dim);
+}
+
 /* `rad_kvgroup` is in rad_types.h with the other handles -- RadBufDecl above carries one. */
 rad_kvgroup rad_decl_kv_group(RadBuilder* b, const char* name, const RadKVGroupDecl* d);
 /* Valid only after the op that reads this group has been declared. 0 before that. */
@@ -588,10 +605,13 @@ int rad_bind_layer_kv(RadBuilder* b, int layer, rad_kvgroup g);
 rad_op rad_decl_op(RadBuilder* b, const char* op,
                    const RadParam* params, int n_params,
                    const rad_weight* weights, int n_weights);
-/* Optional op probe+declare: succeeds only if every band resolves on the active backend's domain
- * (device on GPU backends, host on --device host). When declined, returns RAD_NULL_HANDLE with
- * no entry recorded in Program::ops or Program::misses (zero device_holes() failure and zero
- * unintended host pinning). Additive export. */
+/* Optional fusion probe: identical to rad_decl_op when every band resolves cleanly on the active
+ * backend's domain (device on GPU backends, host on --device host), and otherwise returns
+ * RAD_NULL_HANDLE without recording fatal device holes or host-pinning GPU ops so the caller can
+ * emit its unfused fallback. Additive export. */
+rad_op rad_decl_op_optional(RadBuilder* b, const char* op,
+                            const RadParam* params, int n_params,
+                            const rad_weight* weights, int n_weights);
 rad_op rad_decl_op_opt(RadBuilder* b, const char* op,
                        const RadParam* params, int n_params,
                        const rad_weight* weights, int n_weights);
@@ -608,7 +628,7 @@ rad_op rad_decl_op_opt(RadBuilder* b, const char* op,
                           (int)(sizeof((const rad_weight[]){ __VA_ARGS__ }) / sizeof(rad_weight))
 #define RAD_NOWEIGHTS     ((const rad_weight*)0), 0
 #define RAD_OP(b, op, ...)     rad_decl_op((b), (op), __VA_ARGS__)
-#define RAD_OP_OPT(b, op, ...) rad_decl_op_opt((b), (op), __VA_ARGS__)
+#define RAD_OP_OPT(b, op, ...) rad_decl_op_optional((b), (op), __VA_ARGS__)
 
 /* An op's buffer operands. rad_decl_op names only weights, which placement moves; the buffer
  * planner needs liveness, i.e. which ops read and write which buffers. A transient with no
@@ -668,6 +688,12 @@ int rad_weight_shard_span(RadBuilder* b, rad_weight w, int64_t lo, int64_t hi);
 int rad_weight_shard_span_parts(RadBuilder* b, rad_weight w, const int64_t* lo, const int64_t* hi,
                                 const int64_t* total, int n);
 
+/* Zero-copy view of an already-declared whole single-part weight `base`, covering `d->shape[0]`
+ * rows starting at `row_off`. Shares `base`'s memory with no duplicate allocation; finish_layouts()
+ * verifies matching stored format and contiguous row-slice alignment. Additive export. */
+rad_weight rad_weight_alias(RadBuilder* b, rad_weight base, const char* name,
+                            const RadWeightDecl* d, int64_t row_off);
+
 /* A whole weight read with its rows in another order: declared row i is the container's row
  * `order[i]` (element `order[i]` of a vector). `order` is a permutation of [0, n), n the declared
  * dim 0 (a vector's length). The loader copies the rows, so such a weight is never served from the
@@ -705,6 +731,12 @@ int rad_kv_group_zero(RadBuilder* b, rad_kvgroup g);
  * Additive export. */
 int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g);
 
+/* Record the logical head range [head_off, head_off + n_head_kv) out of `n_head_all` global
+ * heads that this rank owns for KV/recurrent group `g`. Used by heterogeneous TP handoff slicing
+ * (arbitrary M -> N and uneven remainder_place splits) so each rank's true logical offset is
+ * known without assuming monotonic even sharding. Additive export. */
+int rad_kv_group_head_span(RadBuilder* b, rad_kvgroup g, int64_t head_off, int64_t n_head_all);
+
 /* The group is read over its whole history every decode step (an indexer's block keys), so it
  * cannot stream. While a sibling group streams, its carve holds every sequence's full context
  * rather than the split's share, as the sibling's host mirror holds --max-num-seqs sequences.
@@ -731,7 +763,7 @@ int rad_op_declared(RadBuilder* b, const char* op);
  * that knows both sides, and rad-convert reads the map from it (spec §2.4). */
 enum { RAD_MAP_COPY = 0, RAD_MAP_CONCAT = 1, RAD_MAP_WNORM = 2, RAD_MAP_ROWS = 3,
        RAD_MAP_TRANSPOSE = 4, RAD_MAP_EMA = 5, RAD_MAP_TAP = 6, RAD_MAP_COLS = 7,
-       RAD_MAP_MUL = 8 };
+       RAD_MAP_MUL = 8, RAD_MAP_PAD = 9 };
 
 typedef struct RadNameMap {
     const char* declared;        /* the name given to rad_decl_weight */
@@ -977,6 +1009,13 @@ int rad_route_table(RadBuilder* b, rad_buf table);
  * one before it -- a weight read issued on lane 0 right after its GEMM -- asks this, so it follows
  * that decision. Additive export; RAD_ABI_VERSION does not move. */
 int rad_chain_on(void);
+
+/* Whether this engine was asked for a deterministic plan (--deterministic). Set for the
+ * declaring threads before the plugin builds the graph, so a kernel that has two accumulation
+ * orders can take the one that matches a one-token step. 0 outside an engine and in every test
+ * that does not ask. Additive export; RAD_ABI_VERSION does not move. */
+void rad_deterministic_set(int on);
+int rad_deterministic_on(void);
 
 /* A block drafter that also serves a shorter block: the plugin declared its query pass at `block`
  * rows a sequence as well as at RadDrafterDecl::block, with the same anchor convention, so the
@@ -1234,6 +1273,10 @@ typedef struct RadGeneratorDecl {
      * shift/(train_steps + shift - 1), so the last sigma is the same for every step count.
      * Read only by the linspace path: ignored with `n_sigmas`, `sigma_grid` and a fixed `sigmas`. */
     double      sigma_lower;
+
+    /* ---- appended for dual-resolution conditioning + edit drop prefix (ABI 48) */
+    int64_t     vit_ref_area;
+    const char* drop_prefix_edit;
 } RadGeneratorDecl;
 
 /* RadGeneratorDecl::beta_schedule: betas linear in sqrt(beta) (Stable Diffusion's
@@ -1754,6 +1797,19 @@ int rad_declare_shape_generator(RadBuilder* b, const RadShapeGenDecl* d);
 void rad_note(RadBuilder* b, const char* fmt, ...);
 
 /* ================================================================== the arch plugin exports */
+enum {
+    RAD_ARCH_CLAIM_NO_IMPORTS = 1u << 0,
+};
+
+typedef struct RadArchClaim {
+    const char* arch_id;   /* non-empty, e.g. "bailinghybrid", "qwen35", "qwen35moe" */
+    const char* quant;     /* "" or NULL for unquantised; e.g. "fp8_e4m3", "gguf_ftype_15" */
+    uint32_t    flags;     /* RAD_ARCH_CLAIM_* */
+    uint32_t    pad;       /* 0 */
+} RadArchClaim;
+
+const RadArchClaim* rad_arch_claims(int* n_out);
+
 const char* rad_arch_id(void);
 
 /* The quantisation this plugin serves: the second half of the key that selects it.
@@ -1906,6 +1962,21 @@ typedef struct RadArchProbe {
      * rather than ending the chunk there and running the rows past it as a step of their own.
      * Zero keeps that step. */
     int32_t ckpt_snap_ok;
+
+    /* --shard-trunk / --shard-attn trade reported by plugin; zero means unsupported. */
+    int32_t trunk_shard_ok;
+    int64_t shard_bytes;
+    int64_t shard_ar_bytes;
+    int32_t shard_ar_hops;
+    int32_t attn_shard_ok;
+    int64_t attn_shard_bytes;
+    int64_t attn_shard_ar_bytes;
+    int32_t attn_shard_ar_hops;
+    int32_t attn_shard_groups;
+
+    /* Nonzero when this model asks for its all-reduce rows to be served through a bounded scratch
+     * slot by default. */
+    int32_t ar_slots_bounded;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);
@@ -1967,8 +2038,9 @@ enum {
 };
 
 enum {
-    RAD_CHAT_ARGS_TAGGED = 0,  /* each argument in its own tags: arg_prefix .. arg_value_suffix */
-    RAD_CHAT_ARGS_OBJECT = 1   /* one object after the name, in JSON or the object_* dialect */
+    RAD_CHAT_ARGS_TAGGED  = 0, /* each argument in its own tags: arg_prefix .. arg_value_suffix */
+    RAD_CHAT_ARGS_OBJECT  = 1, /* one object after the name, in JSON or the object_* dialect */
+    RAD_CHAT_ARGS_HARMONY = 2  /* OpenAI Harmony channels (analysis/commentary/final + functions.*) */
 };
 
 typedef struct RadChatFormat {

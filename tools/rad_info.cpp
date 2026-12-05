@@ -9,8 +9,6 @@
  */
 #include "iface.h"
 #include "format/encoding.h"
-#include "format/hats.h"
-#include "format/omni.h"
 #include "format/recipe.h"
 
 #include <algorithm>
@@ -27,9 +25,9 @@ namespace {
 
 void usage() {
     std::printf(
-        "rad-info -- print what a .rad, .omni, or .hats container holds\n"
+        "rad-info -- print what a .rad container holds\n"
         "\n"
-        "usage: rad-info [options] <model.rad|model-v1.omni|profile-v1.hats>\n"
+        "usage: rad-info [options] <model.rad>\n"
         "       rad-info --plugins [--home DIRS]\n"
         "\n"
         "  -v, --verbose      list every tensor, not just the per-unit summary\n"
@@ -398,8 +396,12 @@ int print_plugins(const std::string& home) {
                        p.reference ? ", a reference implementation" : "",
                        p.device_code_absent ? ", no device code for this card" : "");
         } else if (p.kind == RAD_PLUGIN_ARCH) {
-            what = fmt("architecture  %s @ %s", p.arch_id.c_str(),
-                       p.arch_quant.empty() ? "(unquantised)" : p.arch_quant.c_str());
+            std::string claims;
+            for (const Plugin::ArchClaim& c : p.arch_claims) {
+                if (!claims.empty()) claims += ", ";
+                claims += c.arch_id + " @ " + (c.quant.empty() ? "(unquantised)" : c.quant);
+            }
+            what = "architecture  " + claims;
         } else {
             std::string names;
             for (const auto& q : reg.quantizers())
@@ -433,7 +435,7 @@ int print_unreferenced(const RadFile& f, int64_t min_bytes) {
     add(h.enc_off,   h.enc_count * sizeof(RadEncoding));
     add(h.vocab_off, h.vocab_bytes);
     add(h.prof_off,  h.prof_count * sizeof(RadFileProfile));
-    add(h.reserved[RAD_HDR_AUX_VOCAB_OFF], h.reserved[RAD_HDR_AUX_VOCAB_BYTES]);
+    add(h.aux_vocab_off, h.aux_vocab_bytes);
     for (int64_t i = 0; i < f.entry_count(); ++i) {
         const RadFileEntry& e = f.entry(i);
         for (uint32_t k = 0; k < e.n_planes; ++k) {
@@ -483,93 +485,6 @@ int print_planes(const RadFile& f, const std::string& glob) {
     return 0;
 }
 
-int print_hats_info(const std::string& path, bool verbose) {
-    HatsFile hf;
-    std::string err;
-    if (hf.open(path, /*verify_sha256=*/true, /*check_finite=*/true, &err) != RAD_OK) {
-        std::fprintf(stderr, "rad-info: %s\n", err.c_str());
-        return 1;
-    }
-    const HatsHeader& h = hf.header();
-    const Json& m = hf.manifest();
-    std::printf("%s\n", path.c_str());
-    std::printf("  format           HATS v%u.%u, %s, SHA-256 verified\n",
-                h.format_major, h.format_minor, humanb((int64_t)h.total_size).c_str());
-    std::printf("  artifact_version v%u%s\n", h.artifact_version,
-                hf.artifact_semver().empty() ? "" : (" (" + hf.artifact_semver() + ")").c_str());
-    std::printf("  content_sha256   %s\n", hf.sha256_hex().c_str());
-    std::printf("  flags            0x%08x\n", h.flags);
-    if (m.contains("mode") && m["mode"].is_string())
-        std::printf("  mode             %s\n", m["mode"].get<std::string>().c_str());
-    if (m.contains("model_hint") && m["model_hint"].is_string())
-        std::printf("  model_hint       %s\n", m["model_hint"].get<std::string>().c_str());
-    if (m.contains("layer_range") && m["layer_range"].is_array() && m["layer_range"].size() == 2)
-        std::printf("  layer_range      [%lld, %lld]\n",
-                    (long long)m["layer_range"][0].get<int64_t>(),
-                    (long long)m["layer_range"][1].get<int64_t>());
-    if (m.contains("cast") && m["cast"].is_object()) {
-        const auto& c = m["cast"];
-        std::printf("  cast             routes=%lld  experts=%lld  router_layer=%lld\n",
-                    (long long)c.value("n_routes", 0),
-                    (long long)c.value("n_experts", 0),
-                    (long long)c.value("router_layer", -1));
-    }
-    if (m.contains("auto_refusal") && m["auto_refusal"].is_object() &&
-        m["auto_refusal"].value("enabled", false)) {
-        const auto& ar = m["auto_refusal"];
-        std::printf("  auto_refusal     enabled (cond_layer=%d, tau=%.3f, scale=%.2f, layers=%d..%d)\n",
-                    ar.value("condition_layer", -1), ar.value("threshold", 0.0),
-                    ar.value("scale", 1.0), ar.value("first_layer", -1), ar.value("last_layer", -1));
-    }
-    std::printf("  tensors          %u\n", h.tensor_count);
-    if (verbose) {
-        std::printf("\n  tensor                               dtype  shape              offset       bytes\n");
-        for (const auto& t : hf.tensors()) {
-            std::string sh;
-            for (uint16_t d = 0; d < t.ndim; ++d) {
-                if (d) sh += 'x';
-                sh += std::to_string(t.shape[d]);
-            }
-            std::printf("  %-36s %-6s %-18s @%-11llu %s\n",
-                        t.name.c_str(), hats_dtype_name(t.dtype), sh.c_str(),
-                        (unsigned long long)t.data_offset, humanb((int64_t)t.byte_size).c_str());
-        }
-    }
-    return 0;
-}
-
-void print_omni_summary(const OmniFile& of) {
-    const OmniHeader& h = of.header();
-    std::printf("%s\n", of.path().c_str());
-    std::printf("  format           OMNI v%u.%u, %s, Merkle-verified\n",
-                h.format_major, h.format_minor, humanb((int64_t)of.file_size()).c_str());
-    std::printf("  artifact_version v%u%s\n", of.artifact_version(),
-                of.artifact_semver().empty() ? "" : (" (" + of.artifact_semver() + ")").c_str());
-    std::printf("  section_align    %u bytes\n", h.section_align);
-    std::printf("  directory_sha256 %s\n", of.directory_sha256_hex().c_str());
-
-    std::printf("\n  omni sections (%zu)\n", of.sections().size());
-    std::printf("  type       name                     ver  gen  flags       offset        bytes\n");
-    for (const auto& s : of.sections()) {
-        std::printf("  %-10s %-24s v%-3u g%-3llu 0x%04x %11llu %12s%s\n",
-                    omni_section_type_name(s.section_type), s.name.c_str(),
-                    s.section_artifact_version, (unsigned long long)s.generation,
-                    s.flags, (unsigned long long)s.offset,
-                    humanb((int64_t)s.size).c_str(),
-                    s.is_default() ? "  [default]" : "");
-    }
-
-    if (!of.hardware_profiles().empty()) {
-        std::printf("\n  hardware profiles (%zu)\n", of.hardware_profiles().size());
-        std::printf("  profile                  min_vram   min_ram   mode                 context\n");
-        for (const auto& hp : of.hardware_profiles()) {
-            std::printf("  %-24s %6.1f GB %6.1f GB  %-20s %lld\n",
-                        hp.name.c_str(), hp.min_vram_gb, hp.min_system_ram_gb,
-                        hp.mode.c_str(), (long long)hp.recommended_context);
-        }
-    }
-}
-
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -610,34 +525,9 @@ int main(int argc, char** argv) {
     if (plugins) return print_plugins(home);
     if (path.empty()) { usage(); return 2; }
 
-    if (hats_file_is_magic(path)) return print_hats_info(path, verbose);
-
     RadFile f;
-    if (omni_file_is_magic(path)) {
-        OmniFile of;
-        std::string err;
-        if (of.open(path, /*verify_all_sections=*/false, &err) != RAD_OK) {
-            std::fprintf(stderr, "rad-info: %s\n", err.c_str());
-            return 1;
-        }
-        if (!only_recipe && unref_min < 0 && planes_glob.empty() && !only_meta && !only_vocab)
-            print_omni_summary(of);
-        const OmniSectionInfo* ws = of.weights_section();
-        if (!ws || !ws->is_rad_container()) {
-            if (only_recipe || unref_min >= 0 || !planes_glob.empty() || only_meta || only_vocab) {
-                std::fprintf(stderr, "rad-info: %s has no embedded RAD WEIGHTS section\n", path.c_str());
-                return 1;
-            }
-            return 0;
-        }
-        if (f.open_slice(path.c_str(), (int64_t)ws->offset, (int64_t)ws->size) < 0) return 1;
-        if (!only_recipe && unref_min < 0 && planes_glob.empty() && !only_meta && !only_vocab)
-            std::printf("\n--- embedded WEIGHTS RAD container (@%llu, %s) ---\n",
-                        (unsigned long long)ws->offset, humanb((int64_t)ws->size).c_str());
-    } else {
-        int s = f.open(path.c_str());
-        if (s < 0) return 1;
-    }
+    int s = f.open(path.c_str());
+    if (s < 0) return 1;
 
     if (only_recipe) {
         const char* r = f.str(f.header().recipe);

@@ -36,11 +36,13 @@ struct ShrinkArgs {
     int64_t         la_s0, la_s1, la_s2;
     float*          t;
     int64_t         t_rs, t_cs;
+    const float*    rs;
+    int64_t         rs_rs, rs_cs;
     int64_t         M;
     int             K, group, R, S;
     int             jt, Z;
 };
-static_assert(sizeof(ShrinkArgs) == 5 * sizeof(void*) + 11 * sizeof(int64_t) + 6 * sizeof(int),
+static_assert(sizeof(ShrinkArgs) == 6 * sizeof(void*) + 13 * sizeof(int64_t) + 6 * sizeof(int),
               "ShrinkArgs must have no implicit padding");
 
 struct ExpandArgs {
@@ -168,7 +170,10 @@ __global__ __launch_bounds__(256) void bw_lora_shrink_scalar_kernel(ShrinkArgs A
             acc = acc + x * bw::bf16_to_f32(arow[static_cast<int64_t>(k) * A.la_s2]);
         }
         acc = bw::warp_sum_f32(acc);
-        if (lane == 0) A.t[m * A.t_rs + static_cast<int64_t>(j) * A.t_cs] = acc;
+        if (lane == 0) {
+            if (A.rs) acc *= A.rs[static_cast<int64_t>(s) * A.rs_rs + static_cast<int64_t>(j) * A.rs_cs];
+            A.t[m * A.t_rs + static_cast<int64_t>(j) * A.t_cs] = acc;
+        }
     }
 }
 
@@ -318,6 +323,7 @@ __global__ __launch_bounds__(128) void bw_lora_shrink_mma_kernel(ShrinkArgs A) {
             v = v + sh_red[1][r][c];
             v = v + sh_red[2][r][c];
             v = v + sh_red[3][r][c];
+            if (A.rs) v *= A.rs[static_cast<int64_t>(s) * A.rs_rs + static_cast<int64_t>(j0 + c) * A.rs_cs];
             A.t[(m0 + r) * A.t_rs + static_cast<int64_t>(j0 + c) * A.t_cs] = v;
         }
         __syncthreads();
@@ -614,8 +620,10 @@ static int parse_shrink_args(const RadArgs* a, ShrinkArgs* out, int* adt_out) {
     const RadTensor* SL = rad_arg_in(a, 2);
     const RadTensor* LA = rad_arg_in(a, 3);
     const RadTensor* T  = rad_arg_in(a, 4);
+    const RadTensor* RS = (a->n_t > 5) ? rad_arg_in(a, 5) : nullptr;
     if (!X || !SL || !LA || !T) return RAD_E_INVAL;
     if (XS && XS->dtype == RAD_DT_INVALID) XS = nullptr;
+    if (RS && RS->dtype == RAD_DT_INVALID) RS = nullptr;
 
     const int64_t K = rad_args_geti_or(a, "K", 0);
     const int64_t R = rad_args_geti_or(a, "R", 0);
@@ -644,11 +652,20 @@ static int parse_shrink_args(const RadArgs* a, ShrinkArgs* out, int* adt_out) {
     if (!as_rows(X, K, &xr, &x_rs, &x_cs) || xr < M) return RAD_E_SHAPE;
     if (!as_vec(SL, &sr, &sl_st) || sr < M) return RAD_E_SHAPE;
     if (rad_tensor_numel(LA) < S * R * K) return RAD_E_SHAPE;
+    if (RS) {
+        if (RS->dtype != RAD_F32) return RAD_E_DTYPE;
+        if (rad_tensor_numel(RS) < S * R) return RAD_E_SHAPE;
+    }
     if (M > 0x7fffffff) return RAD_E_SHAPE;
 
     ShrinkArgs P;
     std::memset(&P, 0, sizeof P);
     P.a = X->data; P.a_rs = x_rs; P.a_cs = x_cs;
+    if (RS) {
+        P.rs    = static_cast<const float*>(RS->data);
+        P.rs_rs = (RS->rank >= 2) ? RS->stride[RS->rank - 2] : R;
+        P.rs_cs = (RS->rank >= 2) ? RS->stride[RS->rank - 1] : 1;
+    }
     if (XS) {
         if (XS->dtype != RAD_F32) return RAD_E_DTYPE;
         int64_t groups = 0;

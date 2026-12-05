@@ -2150,9 +2150,7 @@ int bw_fuse_ar_rmsnorm(const RadParam* p, int n_p, uint64_t present, int step,
     const int64_t M     = gi(p, n_p, "M", 0);
     const int64_t n     = gi(p, n_p, "n", 0);
     const int64_t world = gi(p, n_p, "world_size", 0);
-    const int64_t wire  = gi(p, n_p, "wire", 0);
     if (M <= 0 || n <= 0 || world <= 0 || M > INT64_MAX / n) return RAD_E_UNSUPPORTED;
-    if (wire != 0) return RAD_E_UNSUPPORTED;
 
     auto find_param = [&](const char* key) -> const RadParam* {
         for (int i = 0; i < n_p; ++i) {
@@ -2233,6 +2231,7 @@ int bw_shape_lora_shrink(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     o.t_idx({ M }, M > 1 ? (S + 1) : S, -1, 0);
     o.t(RAD_BF16, { S, R, K });
     o.t(RAD_F32,  { M, R });
+    o.skip(); /* optional r_scale [S, R] f32 */
     return o.finish(operand, out);
 }
 

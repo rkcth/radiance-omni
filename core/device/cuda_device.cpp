@@ -25,6 +25,7 @@
 #if defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA
 
 #include "cuda_tape.h"
+#include "cvt.h"
 #include "../rad_internal.h"
 
 #include <cuda.h>
@@ -139,6 +140,17 @@ int d_props(int device, RadDeviceProps* out) {
     out->lds_bytes       = static_cast<int64_t>(p.sharedMemPerBlock);
     out->is_host_backend = 0;
     out->unified         = d_integrated(device);
+
+    /* Rated device memory bandwidth (B/s) for ABI 48 --shard-trunk/--shard-attn heuristics. */
+    int mem_clk_khz = 0, bus_bits = 0;
+    if (cudaDeviceGetAttribute(&mem_clk_khz, cudaDevAttrMemoryClockRate, device) == cudaSuccess &&
+        cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, device) == cudaSuccess &&
+        mem_clk_khz > 0 && bus_bits > 0) {
+        out->mem_bw_bytes_per_s = 2LL * static_cast<int64_t>(mem_clk_khz) * 1000LL *
+                                  static_cast<int64_t>(bus_bits / 8);
+    } else {
+        (void)cudaGetLastError();
+    }
 
     /* Dynamically query live free/total VRAM via cudaMemGetInfo so 16 GB consumer cards
      * (RTX 5070 Ti) and 96 GB workstation cards (RTX PRO 6000) both receive exact budgets.
@@ -679,6 +691,52 @@ int d_memcpy_list_async(const RadCopySeg* segs, int n, unsigned /*flags*/, RadSt
         CUDA_TRY(cudaMemcpyAsync(segs[i].dst, segs[i].src,
                                  static_cast<size_t>(segs[i].bytes), cudaMemcpyDefault, cs));
     }
+    return RAD_OK;
+}
+
+int d_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* src,
+                          int64_t spitch, int src_dtype, int64_t n, int64_t height, RadStream s) {
+    if (n == 0 || height == 0) return RAD_OK;
+    if (n < 0 || height < 0 || !dst || !src) return RAD_E_INVAL;
+    if (!rad_cvt::pair_ok(dst_dtype, src_dtype)) return RAD_E_UNSUPPORTED;
+    const int64_t sb = rad_dtype_bytes((uint32_t)src_dtype, n);
+    const int64_t db = rad_dtype_bytes((uint32_t)dst_dtype, n);
+    if (sb <= 0 || db <= 0 || spitch < sb || dpitch < db) return RAD_E_INVAL;
+    const cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
+    if (cuda_tape_is_capturing_stream(cs)) {
+        const int unc = cuda_tape_note_uncapturable(
+            cs, "rad_memcpy_2d_cvt_async during CUDA stream capture");
+        if (unc != RAD_OK) return unc;
+    }
+    std::vector<uint8_t> hsrc((size_t)(sb * height));
+    std::vector<uint8_t> hdst((size_t)(db * height));
+    CUDA_TRY(cudaMemcpy2DAsync(hsrc.data(), (size_t)sb, src, (size_t)spitch,
+                               (size_t)sb, (size_t)height, cudaMemcpyDefault, cs));
+    CUDA_TRY(cudaStreamSynchronize(cs));
+    for (int64_t r = 0; r < height; ++r) {
+        const uint8_t* sp = hsrc.data() + r * sb;
+        uint8_t*       dp = hdst.data() + r * db;
+        if (src_dtype == RAD_F32 && dst_dtype == RAD_BF16) {
+            const float* a = reinterpret_cast<const float*>(sp);
+            uint16_t*    b = reinterpret_cast<uint16_t*>(dp);
+            for (int64_t i = 0; i < n; ++i) b[i] = rad_cvt::f32_to_bf16(a[i]);
+        } else if (src_dtype == RAD_F32 && dst_dtype == RAD_F16) {
+            const float* a = reinterpret_cast<const float*>(sp);
+            uint16_t*    b = reinterpret_cast<uint16_t*>(dp);
+            for (int64_t i = 0; i < n; ++i) b[i] = rad_cvt::f32_to_f16_sat(a[i]);
+        } else if (src_dtype == RAD_BF16 && dst_dtype == RAD_F32) {
+            const uint16_t* a = reinterpret_cast<const uint16_t*>(sp);
+            float*          b = reinterpret_cast<float*>(dp);
+            for (int64_t i = 0; i < n; ++i) b[i] = rad_cvt::bf16_to_f32(a[i]);
+        } else {
+            const uint16_t* a = reinterpret_cast<const uint16_t*>(sp);
+            float*          b = reinterpret_cast<float*>(dp);
+            for (int64_t i = 0; i < n; ++i) b[i] = rad_cvt::f16_to_f32(a[i]);
+        }
+    }
+    CUDA_TRY(cudaMemcpy2DAsync(dst, (size_t)dpitch, hdst.data(), (size_t)db,
+                               (size_t)db, (size_t)height, cudaMemcpyDefault, cs));
+    CUDA_TRY(cudaStreamSynchronize(cs));
     return RAD_OK;
 }
 
@@ -1658,6 +1716,7 @@ const DeviceBackend g_cuda = {
     .runtime_version     = d_runtime_version,
     .dma_lane            = d_dma_lane,
     .vmem_commit_units   = d_vmem_commit_units,
+    .memcpy_2d_cvt_async = d_memcpy_2d_cvt_async,
     .tape_set_stream     = d_tape_set_stream,
     .tape_cut            = d_tape_cut,
 };

@@ -653,6 +653,9 @@ static int bw_launch_gated_had_quant(const RadArgs* a, RadStream s, int act, flo
 }
 
 extern "C" int bw_rad_gated_had_quant_i8g(const RadArgs* a, RadStream s) {
+    const double gcap = rad_args_getf_or(a, "gate_cap", 0.0);
+    const double ucap = rad_args_getf_or(a, "up_cap", 0.0);
+    if (gcap != 0.0 || ucap != 0.0) return RAD_E_UNSUPPORTED;
     const int act = parse_gate_act(a, 0);
     if (act < 0) return RAD_E_UNSUPPORTED;
     return bw_launch_gated_had_quant(a, s, act, 0.0f, "bw_gated_had_quant_i8g");
@@ -665,6 +668,7 @@ extern "C" int bw_rad_swiglu_clamped_had_quant_i8g(const RadArgs* a, RadStream s
 }
 
 extern "C" int bw_rad_gate_had_quant_i8g(const RadArgs* a, RadStream s) {
+    if (rad_args_geti_or(a, "x_groups", 1) != 1) return RAD_E_UNSUPPORTED;
     const RadTensor* tg  = rad_arg_in(a, 0);
     const RadTensor* tx  = rad_arg_in(a, 1);
     const RadTensor* tq  = rad_arg_in(a, 2);

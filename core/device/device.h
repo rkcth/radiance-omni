@@ -71,6 +71,10 @@ struct RadCopyRange {
 extern "C" int rad_memcpy_ranges_async(void* dst, const void* src, int64_t prefix,
                                        const RadCopyRange* ranges, int n, RadStream s);
 
+extern "C" int rad_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* src,
+                                       int64_t spitch, int src_dtype, int64_t n, int64_t height,
+                                       RadStream s);
+
 /* One copy of a list: `bytes` from `src` to `dst`, both absolute addresses. */
 struct RadCopySeg {
     const void* src;
@@ -414,6 +418,10 @@ struct DeviceBackend {
      * packet. Null on a backend that keeps none. */
     void    (*stream_counts)(int device, int* open, int* idle);
     int     (*stream_trim)(int device, int keep);
+    /* ---- rad_memcpy_2d_cvt_async. Null on a backend that cannot convert on a copy. */
+    int     (*memcpy_2d_cvt_async)(void* dst, int64_t dpitch, int dst_dtype, const void* src,
+                                   int64_t spitch, int src_dtype, int64_t n, int64_t height,
+                                   RadStream s);
     /* ---- optional stream-capture hooks for graph-based tape backends (e.g. CUDA Graphs).
      * `tape_set_stream` names the primary compute stream (and optional second lane) for the
      * upcoming or active recording. `tape_cut` closes the current capture stretch at a host-work
@@ -824,6 +832,8 @@ int64_t dev_page_live_bytes(int owner, int device = -1);
 int64_t dev_page_host_bytes();
 /* Frees host copies of mapped sealed chunks (a file copy stays). The host bytes freed. */
 int64_t dev_page_drop_copies(int owner);
+/* Drops idle pinned staging and pageable scratch buffers cached by paging.cpp. */
+int64_t dev_page_trim_scratch();
 /* Writes every host copy without a file copy to the disk tier; `gate` as HostCopy::spill. */
 int64_t dev_page_spill(int owner, const std::string& dir, const std::function<int()>& gate = {});
 /* Frees host copies that have a file copy. The host bytes freed. */

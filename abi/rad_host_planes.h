@@ -1,32 +1,20 @@
-/* ref_planes.h -- libref's reading of a weight operand joined over several planes
- * (abi/rad_planes.h), and the layout hooks that ask for that form.
- *
- * A weight declared over several planes of one stored tensor reaches a kernel as one operand: an
- * fp8 or int8 lm head's codes and scale, Flash-Next's E4M3 mixing rows with their f32 group
- * scales, a zero-point grid's scale and zero. On the host it is stored joined: a header naming each
- * plane, then the planes as the container holds them. A launch recognises the form by its header
- * and reads the planes by role, so the bytes are the canonical ones and nothing is decoded at
- * load.
- *
- * The hooks join only a selection of several planes; one plane is stored as it is (rad_planes.h
- * declines it), so a row with these hooks still reads the plain forms a tool describes (the
- * logical f32 head rad-kbench and the op oracle hand over). They refuse with RAD_E_DTYPE a joined
- * selection the op does not compute, which keeps the row from being selected for it.
- *
- * libavx/avx_planes.h states the same rules for libavx; the two must accept the same encodings,
- * since a selector may resolve either library for a band.
- */
-#ifndef REF_PLANES_H
-#define REF_PLANES_H
+/* rad_host_planes.h -- shared host-side joined-plane reading & layout hooks for libref and libavx.
+ * Both plugins link only abi/, so keeping the joined-plane rules here guarantees identical layout
+ * acceptance and decoding across both CPU libraries. */
+#ifndef RAD_HOST_PLANES_H
+#define RAD_HOST_PLANES_H
 
-#include "ref_common.h"
+#include "rad_abi.h"
 #include "rad_planes.h"
+#include "rad_plugin.h"
 
-namespace ref {
+#include <cstdint>
+#include <cstring>
+
+namespace rad_host_planes {
 
 /* ================================================================== reading at launch */
 
-/* One plane of a joined operand, as its entry describes it. */
 struct JPlane {
     const uint8_t* p = nullptr;
     uint32_t dt = 0;
@@ -45,7 +33,6 @@ static inline bool is_joined(const RadTensor* t) {
     return t && t->data && rad_planes_header(t->data) != nullptr;
 }
 
-/* The plane of `t`'s joined form with this role; false when there is none. */
 static inline JPlane jplane(const RadTensor* t, const char* role) {
     JPlane v;
     const RadPlanesEntry* e = nullptr;
@@ -67,17 +54,15 @@ static inline bool float_scale_dt(uint32_t dt) {
     return dt == RAD_BF16 || dt == RAD_F16 || dt == RAD_F32;
 }
 
-/* Codes with one scale over [rows, cols], read element by element as the core's affine decoder
- * gives it: the code times the scale covering it, one f32 rounding. An E4M3 lm head with a bf16
- * scale per 128x128 block, an int8 one per (row, 128 of K), E4M3 rows with an f32 scale per group
- * of their own. */
+/* Codes with one scale over [rows, cols]; element (r, c) is code(r, c) * scale covering it, one
+ * f32 rounding, as the core's affine decoder gives it. */
 struct ScaledRows {
     JPlane codes, scale;
     float at(int64_t r, int64_t c) const { return codes.at(r, c) * scale.cover(r, c); }
+    int64_t span(int64_t cols) const { return scale.bc > 0 ? scale.bc : cols; }
+    float scale_at(int64_t r, int64_t c) const { return scale.cover(r, c); }
 };
 
-/* RAD_OK and the view, RAD_E_DTYPE for a joined form other than codes and a scale, RAD_E_SHAPE
- * for planes that do not cover [rows, cols]. */
 static inline int scaled_rows(const RadTensor* t, int64_t rows, int64_t cols, ScaledRows* v) {
     const RadPlanesHeader* h = t && t->data ? rad_planes_header(t->data) : nullptr;
     if (!h) return RAD_E_INVAL;
@@ -94,17 +79,8 @@ static inline int scaled_rows(const RadTensor* t, int64_t rows, int64_t cols, Sc
     return RAD_OK;
 }
 
-/* ================================================================== the zero-point grids
- *
- * gemm_nt_q's asymmetric grids (docs/OPS.md): unsigned codes read as (code - zero) * scale, an f16
- * scale and an integer zero per (row, `group` of K), joined in `b_scale` from the weight's "scale"
- * and "zero" planes; `b` is the codes plane. The activation side is one of three:
- *
- *   ZP_I8_ROW    quant_act_i8's codes in the step order, an f32 scale a row and the code sums
- *                `a_sum` the zero is removed with (w2a8, w4a8_asym)
- *   ZP_I8_GROUP  row-major int8 codes with an f32 scale per (row, 128 of K), as givens_dense_quant
- *                writes them (w4a8i8_asym, w5a8i8)
- *   ZP_F16       a 16-bit activation, givens_rotate's (w4a16_asym, w5a16) */
+/* ================================================================== the zero-point grids */
+
 enum ZpAct { ZP_I8_ROW = 0, ZP_I8_GROUP = 1, ZP_F16 = 2 };
 
 struct ZpGrid {
@@ -115,8 +91,8 @@ struct ZpGrid {
 
 static inline const ZpGrid* zp_grid(const char* dtype) {
     static const ZpGrid kGrids[] = {
-        { "w2a8", RAD_U2, ZP_I8_ROW },        { "w4a8_asym", RAD_U4, ZP_I8_ROW },
-        { "w4a16_asym", RAD_U4, ZP_F16 },     { "w5a16", RAD_U5, ZP_F16 },
+        { "w2a8", RAD_U2, ZP_I8_ROW },          { "w4a8_asym", RAD_U4, ZP_I8_ROW },
+        { "w4a16_asym", RAD_U4, ZP_F16 },       { "w5a16", RAD_U5, ZP_F16 },
         { "w4a8i8_asym", RAD_U4, ZP_I8_GROUP }, { "w5a8i8", RAD_U5, ZP_I8_GROUP },
     };
     if (!dtype) return nullptr;
@@ -125,15 +101,12 @@ static inline const ZpGrid* zp_grid(const char* dtype) {
     return nullptr;
 }
 
-/* An unsigned integer zero point a code is compared against: the same width as the codes or
- * wider, never signed. */
 static inline bool zero_dt(uint32_t dt) {
     return dt == RAD_U8 || dt == RAD_U2 || dt == RAD_U4 || dt == RAD_U5;
 }
 
 /* ================================================================== the layout hooks */
 
-/* The encoding's planes `sel` names, in order: one role per name. */
 static inline bool sel_roles(const RadEncoding* enc, const int* sel, int n, const char* r0,
                              const char* r1) {
     if (!enc || !sel || n != 2) return false;
@@ -143,7 +116,6 @@ static inline bool sel_roles(const RadEncoding* enc, const int* sel, int n, cons
            std::strncmp(enc->plane[sel[1]].role, r1, RAD_ENC_STR) == 0;
 }
 
-/* Whether `enc` and its selection are codes and one scale, untransformed: what ScaledRows reads. */
 static inline bool enc_scaled_rows(const RadEncoding* enc, const int* sel, int n) {
     if (!rad_enc_is(enc, "affine") || enc->transform[0] || enc->n_planes != 2) return false;
     if (!sel_roles(enc, sel, n, "codes", "scale")) return false;
@@ -154,9 +126,6 @@ static inline bool enc_scaled_rows(const RadEncoding* enc, const int* sel, int n
            float_scale_dt(s.dtype);
 }
 
-/* The joined form for a weight operand that takes codes and one scale (`rows_opd` and `rows_opd2`
- * are the operands that may be one, -1 for none). Every other operand, and a single plane, is
- * stored as it is. */
 static inline int layout_scaled(int operand, int rows_opd, int rows_opd2, const RadEncoding* enc,
                                 const int* sel, const RadTensor* planes, int n, RadLayout* out) {
     if (n < 2 || (operand != rows_opd && operand != rows_opd2)) return RAD_E_UNSUPPORTED;
@@ -164,34 +133,24 @@ static inline int layout_scaled(int operand, int rows_opd, int rows_opd2, const 
     return rad_planes_layout(enc, sel, planes, n, out);
 }
 
-/* logits_gemm and logit_rerank: the head is operand 1 of both. */
-static inline int ref_layout_head(const RadParam*, int, int operand, const RadEncoding* enc,
-                                  const int* sel, const RadTensor* planes, int n, RadLayout* out) {
+static inline int host_layout_head(const RadParam*, int, int operand, const RadEncoding* enc,
+                                   const int* sel, const RadTensor* planes, int n, RadLayout* out) {
     return layout_scaled(operand, 1, -1, enc, sel, planes, n, out);
 }
 
-/* hc_read: mix_down and mix_up (operands 2 and 3). */
-static inline int ref_layout_hc(const RadParam*, int, int operand, const RadEncoding* enc,
-                                const int* sel, const RadTensor* planes, int n, RadLayout* out) {
+static inline int host_layout_hc(const RadParam*, int, int operand, const RadEncoding* enc,
+                                 const int* sel, const RadTensor* planes, int n, RadLayout* out) {
     return layout_scaled(operand, 2, 3, enc, sel, planes, n, out);
 }
 
-/* mtp_enter: fc_h and fc_e (operands 4 and 5). */
-static inline int ref_layout_mtp(const RadParam*, int, int operand, const RadEncoding* enc,
-                                 const int* sel, const RadTensor* planes, int n, RadLayout* out) {
+static inline int host_layout_mtp(const RadParam*, int, int operand, const RadEncoding* enc,
+                                  const int* sel, const RadTensor* planes, int n, RadLayout* out) {
     return layout_scaled(operand, 4, 5, enc, sel, planes, n, out);
 }
 
-/* gemm_nt_q: `b_scale` (operand 3) as the scale and zero of the zero-point grid `dtype` names,
- * one each per (row, `group` of K), over codes of that grid's width. The codes (operand 2) are one
- * plane and stored as they are. A "givens" transform is the activation's (givens_rotate,
- * givens_dense_quant), so the planes are read the same way under it.
- *
- * A symmetric int8 grid's scale in two levels is joined the same way: an unsigned integer "scale"
- * per (row, `group` of K) under a float "scale.1" a row (IQ8R), whose product is the scale. */
-static inline int ref_layout_gemm_q(const RadParam* p, int n_p, int operand,
-                                    const RadEncoding* enc, const int* sel,
-                                    const RadTensor* planes, int n, RadLayout* out) {
+static inline int host_layout_gemm_q(const RadParam* p, int n_p, int operand,
+                                     const RadEncoding* enc, const int* sel,
+                                     const RadTensor* planes, int n, RadLayout* out) {
     if (n < 2 || operand != 3) return RAD_E_UNSUPPORTED;
     const ZpGrid* zg = zp_grid(rad_param_gets(p, n_p, "dtype", nullptr));
     const long long group = rad_param_geti(p, n_p, "group", 0);
@@ -225,28 +184,55 @@ static inline int ref_layout_gemm_q(const RadParam* p, int n_p, int operand,
     return rad_planes_layout(enc, sel, planes, n, out);
 }
 
-/* RadRelayoutFn and RadUnrelayoutFn for any of the layout hooks above: the hook decides whether
- * the planes are joined, and the copies are rad_planes.h's. */
 template <RadLayoutFn L>
-static int ref_relayout_planes(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
-                               const int* sel, const RadTensor* planes, int n, void* dst,
-                               int64_t dst_bytes) {
+static int host_relayout_planes(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                const int* sel, const RadTensor* planes, int n, void* dst,
+                                int64_t dst_bytes) {
     RadLayout lay{};
-    const int st = L(p, n_p, operand, enc, sel, planes, n, &lay);
-    if (st != RAD_OK) return st;
+    const int rc = L(p, n_p, operand, enc, sel, planes, n, &lay);
+    if (rc != RAD_OK) return rc;
     return rad_planes_relayout(enc, sel, planes, n, dst, dst_bytes);
 }
 
 template <RadLayoutFn L>
-static int ref_unrelayout_planes(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
-                                 const int* sel, const void* src, int64_t src_bytes,
-                                 const RadTensor* planes, int n) {
+static int host_unrelayout_planes(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                  const int* sel, const void* src, int64_t src_bytes,
+                                  const RadTensor* planes, int n) {
     RadLayout lay{};
-    const int st = L(p, n_p, operand, enc, sel, planes, n, &lay);
-    if (st != RAD_OK) return st;
+    const int rc = L(p, n_p, operand, enc, sel, planes, n, &lay);
+    if (rc != RAD_OK) return rc;
     return rad_planes_unrelayout(enc, sel, src, src_bytes, planes, n);
 }
 
-}  /* namespace ref */
+/* Codebook MoE experts' layout hooks, parameterised by whether m2xfp4 is accepted (libref: true,
+ * libavx: false). */
+template <bool AllowM2xfp4>
+static int host_moe_cb_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                              const int* sel, const RadTensor* planes, int n_planes,
+                              RadLayout* out) {
+    if (n_planes <= 1) return RAD_E_UNSUPPORTED;
+    const int rc = rad_moe_cb_check(p, n_p, operand, enc, sel, n_planes, AllowM2xfp4 ? 1 : 0);
+    return rc < 0 ? rc : rad_planes_layout(enc, sel, planes, n_planes, out);
+}
 
-#endif /* REF_PLANES_H */
+template <bool AllowM2xfp4>
+static int host_moe_cb_relayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                const int* sel, const RadTensor* planes, int n_planes, void* dst,
+                                int64_t dst_bytes) {
+    if (n_planes <= 1) return RAD_E_UNSUPPORTED;
+    const int rc = rad_moe_cb_check(p, n_p, operand, enc, sel, n_planes, AllowM2xfp4 ? 1 : 0);
+    return rc < 0 ? rc : rad_planes_relayout(enc, sel, planes, n_planes, dst, dst_bytes);
+}
+
+template <bool AllowM2xfp4>
+static int host_moe_cb_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                  const int* sel, const void* src, int64_t src_bytes,
+                                  const RadTensor* planes, int n_planes) {
+    if (n_planes <= 1) return RAD_E_UNSUPPORTED;
+    const int rc = rad_moe_cb_check(p, n_p, operand, enc, sel, n_planes, AllowM2xfp4 ? 1 : 0);
+    return rc < 0 ? rc : rad_planes_unrelayout(enc, sel, src, src_bytes, planes, n_planes);
+}
+
+}  /* namespace rad_host_planes */
+
+#endif  /* RAD_HOST_PLANES_H */

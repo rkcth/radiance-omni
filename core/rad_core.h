@@ -185,6 +185,14 @@ struct WeightInfo {
     /* rad_weight_row_order: declared row i is the entry's row row_order[i]; empty is stored
      * order. */
     std::vector<int32_t> row_order;
+    /* rad_weight_alias: logical zero-copy slice of `alias_of` at `alias_row_off` along dim 0.
+     * finish_layouts() verifies layout compatibility and sets `alias_byte_off`. */
+    rad_weight     alias_of = 0;
+    int64_t        alias_row_off = 0;
+    int64_t        alias_byte_off = 0;
+    /* Set by decl_weight when RADIANCE_HC_QUANT_E4M3=1 relaxed BF16->E4M3; finish_layouts()
+     * requires a relayout hook to convert it (never leaving silent BF16 bytes under E4M3). */
+    bool           hc_quant_e4m3 = false;
 
     /* The view's source (RadWeightDecl::source and ::planes, spec §4.3). `enc` is the source's
      * encoding as the model holds it, or plain in the declared dtype when nothing is behind the
@@ -251,6 +259,12 @@ inline void weight_planes(const WeightInfo& w, RadTensor* t) {
     }
 }
 
+/* Container byte size of selected plane `k` (0 <= k < w.n_sel) when held whole. */
+inline int64_t weight_plane_bytes(const WeightInfo& w, int k) {
+    if (k < 0 || k >= w.n_sel || w.sel[k] < 0 || w.sel[k] >= RAD_ENC_MAX_PLANES) return 0;
+    return w.sel_rows[k] * rad_enc_row_bytes(w.enc.plane[w.sel[k]].dtype, w.sel_cols[k]);
+}
+
 /* Whether the bytes can be read where they lie in the container (the file tier's O_DIRECT stage,
  * the mapped tier's pointer): only when they are the selected plane unchanged and this rank holds
  * all of it. A relayout is not in the file, and a column shard is not one contiguous range. */
@@ -298,6 +312,14 @@ struct OpInfo {
      * follow): recorded unresolved and never handed to the plugin, so it is never issued and the
      * reference-kernel gate does not count it. */
     bool                  lora_declined = false;
+    /* Declined at declare because an optional op probe (rad_decl_op_optional / RAD_OP_OPT) did not
+     * resolve cleanly on the active device: recorded unresolved and never handed to the plugin, so
+     * it is never issued and the reference-kernel gate does not count it. */
+    bool                  optional_declined = false;
+    /* Any declared buffer read or written by this op lives in RAD_DOMAIN_DEVICE (the card's
+     * arena). On a GPU, a RAD_DOMAIN_HOST kernel cannot dereference device pointers, so the
+     * planner must not place this op's weights on Site::Host. */
+    bool                  device_bufs = false;
 };
 
 struct KVGroupInfo {
@@ -312,6 +334,10 @@ struct KVGroupInfo {
      * it cannot stream and must hold every sequence's context while a sibling streams. */
     bool            dense_read = false;
     bool            replicated = false; /* rad_kv_group_replicated: the same bytes on every rank */
+    /* rad_kv_group_head_span: this rank's logical head offset inside `n_head_all` global heads
+     * (-1 when not declared by an older arch plugin; falls back to monotonic prefix-sum). */
+    int64_t         head_off = -1;
+    int64_t         n_head_all = -1;
     /* Bound only at meta.n_layers and above: the drafter's own cache, which no trunk layer reads.
      * Set at declare (Builder::finish_kv_groups). */
     bool            drafter = false;
@@ -347,7 +373,7 @@ struct LoraIssueSite {
  * [S, N] f32, persistent buffers, so the arena plan (and with it the KV budget) holds them. */
 struct LoraPool {
     std::string weight;
-    rad_buf     a = 0, b = 0, scale = 0;
+    rad_buf     a = 0, b = 0, scale = 0, r_scale = 0;
     int64_t     R = 0, K = 0, N = 0, S = 0;
 };
 /* The f32 intermediate t = A.x of one rank capacity R, one per lane (lane 1 runs beside lane 0). */
@@ -463,7 +489,7 @@ public:
     RadGeneratorDecl generator{};
     struct GenStrings {
         std::string name, tmpl_text, tmpl_edit, tmpl_image, tmpl_image_sep, drop_prefix,
-                    tmpl_transparent, default_negative;
+                    drop_prefix_edit, tmpl_transparent, default_negative;
         bool        has_default_negative = false;
         std::vector<double> sigmas;
     } gen_str;
@@ -593,12 +619,28 @@ inline const RadKernelInfo* weight_layout_kernel(const Program& prog, const Weig
 
 /* Whether the file tier can serve `w` by relayouting it on every read, as the loader does once
  * for a resident weight: whole planes (no shard at a world above one, so each plane is one range
- * of the container), not widened, and a kernel that relayouts. */
+ * of the container), not widened/narrowed/reordered, and a kernel that relayouts. */
 inline bool weight_file_relaid(const Program& prog, const WeightInfo& w, int world_size) {
-    if (w.identity || w.widen) return false;
+    if (w.identity || w.widen || w.narrow || !w.row_order.empty()) return false;
     if (w.decl.shard != RAD_SHARD_NONE && world_size > 1) return false;
+    if (w.n_sel <= 0 || w.n_sel > RAD_ENC_MAX_PLANES) return false;
     const RadKernelInfo* ki = weight_layout_kernel(prog, w);
     return ki && ki->relayout;
+}
+
+/* Where prefix-cache KV went when the cache gave it up, and why (PrefixCache::Stats::drop,
+ * radiance:kv_dropped_tokens_total). kDropVram and kDropHost lose the KV; kDropToHost only moves
+ * it off the card. */
+enum DropFrom : int { kDropVram = 0, kDropToHost, kDropHost, kDropFroms };
+enum DropWhy  : int { kDropPressure = 0, kDropReserve, kDropTtl, kDropRelease, kDropDead,
+                      kDropReset, kDropWhys };
+inline const char* drop_from_name(int f) {
+    static const char* const n[] = { "vram", "vram_to_host", "host" };
+    return f >= 0 && f < kDropFroms ? n[f] : "?";
+}
+inline const char* drop_why_name(int w) {
+    static const char* const n[] = { "pressure", "reserve", "ttl", "release", "dead", "reset" };
+    return w >= 0 && w < kDropWhys ? n[w] : "?";
 }
 
 /* ================================================================== requests */
@@ -1043,6 +1085,8 @@ struct SampleForcedRow {
  * submission; the engine writes `logits` in the same order, from the row before the sampler
  * touches it, before the sink finishes. Read only after a successful finish. Shared so the result
  * outlives a caller that left mid-step. */
+struct KVParcel;   /* core/mem/parcel.h */
+
 struct TokenScores {
     std::vector<int32_t> tokens;
     std::vector<float>   logits;
@@ -1191,6 +1235,10 @@ struct Request {
 
     std::string          finish_reason;
     void*                sink = nullptr;      /* the server's per-request stream sink */
+
+    /* Disaggregated prefill (docs/DISAGG.md): KV handoff parcels. */
+    std::shared_ptr<KVParcel> parcel_out;
+    std::shared_ptr<KVParcel> parcel_in;
 };
 
 /* ================================================================== engine config */
@@ -1230,6 +1278,8 @@ struct Config {
     std::vector<std::string> kernel_hierarchy;   /* ordered; first wins */
 
     int   tp = 1;
+    int   shard_trunk = 0;            /* --shard-trunk auto|on|off: 0 auto, 1 on, -1 off */
+    int   shard_attn = 0;             /* --shard-attn auto|on|off: 0 auto, 1 on, -1 off */
     /* The tensor-parallel wire, a deployment choice. 1 is the exact bf16 all-reduce. 0 accepts a
      * lossy wire: at two ranks libr4d sends a Walsh-Hadamard-rotated 6-bit payload (6 bits per
      * element plus a bf16 scale per 64) instead of 16 bits per element, 2.4x fewer bytes over
@@ -1287,6 +1337,12 @@ struct Config {
      * before the scheduler evicts cache blocks and preempts a lower-priority running request to
      * make room for it. 0 = fall back on the next step; default 5000 ms. */
     int64_t preempt_wait_ms = 5000;
+    /* --sched-policy: the order admission takes waiting requests in, within one request
+     * priority. Latency (the default) is arrival order. Throughput takes the request with the
+     * least prefill to do first. */
+    enum class SchedPolicy : uint8_t { Latency, Throughput };
+    SchedPolicy sched_policy = SchedPolicy::Latency;
+    int64_t     sched_max_wait_ms = 120000;
     /* --cache-aware-window / --cache-aware-threshold / --cache-aware-max-skips:
      * Under high KV pool utilisation (>= threshold), reorder up to the first N same-priority,
      * non-preempted waiting requests by deepest prefix-cache hit first so warm turns adopt cached
@@ -1354,6 +1410,9 @@ struct Config {
      * exact prefetch, a routed expert a routed layer at a time). Off by default because disk
      * paces the step, so an accidental spill makes the server orders of magnitude slower. */
     bool    weights_disk_tier = false;
+    /* Copyless-resident experts: every movable expert keeps a host copy (a pool slot) for life,
+     * seeded from the slab at load if resident, so a demotion is a copyless drop -- no D2H. */
+    bool    copyless_residents = false;
 
     std::string placement = "auto";    /* all_vram | layer_offload | expert_tiered | auto */
     /* --embedding-placement and --ngram-placement as given (see TablePlacement), and their
@@ -1473,6 +1532,13 @@ struct Config {
      * trades host RAM for retained checkpoints. -1 is `auto`, resolved by the engine when the
      * store is opened (checkpoint_slots_auto in core/mem/prefix.h). */
     int64_t checkpoint_slots = -1;
+    /* --checkpoint-dir DIR: back checkpoint slots with a named sparse file radiance-ckpt-PID-N.bin
+     * in DIR instead of holding every slot in pinned host RAM. */
+    std::string checkpoint_dir;
+    /* --checkpoint-io direct|buffered: I/O mode for --checkpoint-dir. */
+    std::string checkpoint_io = "direct";
+    /* --checkpoint-dtype f32|bf16|f16: stored precision for f32 recurrent state snapshots (default f32). */
+    std::string checkpoint_dtype = "f32";
     bool    prefix_cache = true;
     /* Engine-internal, not a flag: plan a checkpoint stage on the card (KVManager::ckpt_stage).
      * The engine sets it at startup where the plugin can cut a step at a tail snapshot and
@@ -1512,6 +1578,16 @@ struct Config {
     /* Seconds an unused conversation is kept in any tier (VRAM, host memory, its snapshots). 0
      * keeps everything until the memory is needed. */
     int64_t prefix_cache_ttl = 3600;
+    /* A file the host tier and the snapshot store are written to at a graceful stop and read back
+     * from (then unlinked) at the next start, so a restart keeps the cache. Empty is off. */
+    std::string prefix_cache_save;
+
+    /* Disaggregated prefill (docs/DISAGG.md): two engines of one model on disjoint cards. */
+    int64_t     handoff_pool_mib = 0;
+    int64_t     handoff_p2p_mib = 0;
+    std::string prefill_model;
+    int64_t     handoff_min_tokens = 1024;
+    bool        handoff_mixed_quant = false;
 
     /* The cache always lends; there is no flag. It keeps the blocks in use plus a derived buffer
      * and lends the rest to the expert plane at addresses it already owns (core/mem/kv.h). The
@@ -1682,6 +1758,9 @@ struct Config {
     std::string diagnose_corpus;        /* --diagnose-corpus FILE; empty is the built-in one */
     std::string diagnose_baseline;      /* --diagnose-baseline FILE: an earlier diagnose.json to compare outputs with */
     bool diagnose_mode() const { return !diagnose.empty(); }
+    /* --autodiagnose: run automated correctness checks on short forward passes and exit (#812). */
+    bool autodiagnose = false;
+    bool autodiagnose_mode() const { return autodiagnose; }
 
     /* --mm-max-patches: the most patches one encoder pass carries, which bounds the largest image
      * (one image is one pass) and sizes the encoder's activations. -1 is `auto`: the default below

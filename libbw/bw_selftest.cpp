@@ -9871,10 +9871,10 @@ void test_collectives(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
             ++n_ar_rms;
             bool row_ok = true;
             RadParam p[] = { P_I("M", 4), P_I("n", 256), P_F("eps", 1e-6),
-                             P_I("world_size", world), P_S("dtype", "bf16"), P_I("wire", 0) };
+                             P_I("world_size", world), P_S("dtype", "bf16") };
             for (int opd = 0; opd < 4; ++opd) {
                 RadOpdDesc d {};
-                if (k->opd_shape(p, 6, opd, &d) != RAD_OK) { row_ok = false; continue; }
+                if (k->opd_shape(p, 5, opd, &d) != RAD_OK) { row_ok = false; continue; }
                 if (opd == 2) {
                     if (d.dtype != RAD_F32 || d.rank != 1 || d.shape[0] != 256) row_ok = false;
                 } else {
@@ -9886,38 +9886,33 @@ void test_collectives(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
             } else {
                 RadFuseStep fs {};
                 /* Without residual (present mask 0b1101): 2 steps (all_reduce, rmsnorm). */
-                if (k->replaces(p, 6, 0xDu, 0, &fs) != RAD_OK || std::strcmp(fs.op, "all_reduce") != 0 ||
+                if (k->replaces(p, 5, 0xDu, 0, &fs) != RAD_OK || std::strcmp(fs.op, "all_reduce") != 0 ||
                     fs.n_from != 2 || fs.from[0] != 0 || fs.from[1] != RAD_FUSE_NONE ||
                     !check_fp_i(fs, "world_size", world) || !check_fp_i(fs, "numel", 1024) ||
                     !check_fp_i(fs, "exact", 1) || !check_fp_s(fs, "dtype", "bf16"))
                     row_ok = false;
-                if (k->replaces(p, 6, 0xDu, 1, &fs) != RAD_OK || std::strcmp(fs.op, "rmsnorm") != 0 ||
+                if (k->replaces(p, 5, 0xDu, 1, &fs) != RAD_OK || std::strcmp(fs.op, "rmsnorm") != 0 ||
                     fs.n_from != 3 || fs.from[0] != 0 || fs.from[1] != 2 || fs.from[2] != 3 ||
                     !check_fp_i(fs, "M", 4) || !check_fp_i(fs, "n", 256) ||
                     !check_fp_f(fs, "eps", 1e-6) || !check_fp_s(fs, "dtype", "bf16"))
                     row_ok = false;
-                if (k->replaces(p, 6, 0xDu, 2, &fs) != RAD_E_NOTFOUND)
+                if (k->replaces(p, 5, 0xDu, 2, &fs) != RAD_E_NOTFOUND)
                     row_ok = false;
                 /* With residual (present mask 0b1111): 3 steps (all_reduce, add, rmsnorm). */
-                if (k->replaces(p, 6, 0xFu, 0, &fs) != RAD_OK || std::strcmp(fs.op, "all_reduce") != 0 ||
+                if (k->replaces(p, 5, 0xFu, 0, &fs) != RAD_OK || std::strcmp(fs.op, "all_reduce") != 0 ||
                     fs.n_from != 2 || fs.from[0] != 0 || fs.from[1] != RAD_FUSE_NONE ||
                     !check_fp_i(fs, "world_size", world) || !check_fp_i(fs, "numel", 1024))
                     row_ok = false;
-                if (k->replaces(p, 6, 0xFu, 1, &fs) != RAD_OK || std::strcmp(fs.op, "add") != 0 ||
+                if (k->replaces(p, 5, 0xFu, 1, &fs) != RAD_OK || std::strcmp(fs.op, "add") != 0 ||
                     fs.n_from != 3 || fs.from[0] != 0 || fs.from[1] != 1 || fs.from[2] != 1 ||
                     !check_fp_i(fs, "M", 4) || !check_fp_i(fs, "n", 256) || !check_fp_s(fs, "dtype", "bf16"))
                     row_ok = false;
-                if (k->replaces(p, 6, 0xFu, 2, &fs) != RAD_OK || std::strcmp(fs.op, "rmsnorm") != 0 ||
+                if (k->replaces(p, 5, 0xFu, 2, &fs) != RAD_OK || std::strcmp(fs.op, "rmsnorm") != 0 ||
                     fs.n_from != 3 || fs.from[0] != 1 || fs.from[1] != 2 || fs.from[2] != 3 ||
                     !check_fp_i(fs, "M", 4) || !check_fp_i(fs, "n", 256) ||
                     !check_fp_f(fs, "eps", 1e-6) || !check_fp_s(fs, "dtype", "bf16"))
                     row_ok = false;
-                if (k->replaces(p, 6, 0xFu, 3, &fs) != RAD_E_NOTFOUND)
-                    row_ok = false;
-                /* Non-zero wire must be rejected. */
-                RadParam p6[] = { P_I("M", 4), P_I("n", 256), P_F("eps", 1e-6),
-                                  P_I("world_size", world), P_S("dtype", "bf16"), P_I("wire", 6) };
-                if (k->replaces(p6, 6, 0xDu, 0, &fs) != RAD_E_UNSUPPORTED)
+                if (k->replaces(p, 5, 0xFu, 3, &fs) != RAD_E_NOTFOUND)
                     row_ok = false;
             }
 
@@ -9954,19 +9949,16 @@ void test_collectives(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
                 /* Non-blocking negative-path guards (all fail before rv_barrier). */
                 k->fini(nullptr);
                 void* bad_inst = reinterpret_cast<void*>(0x1);
-                RadParam p_bad_wire[] = { P_I("M", kM), P_I("n", kN), P_F("eps", 1e-6),
-                                          P_I("world_size", world), P_S("dtype", "bf16"), P_I("wire", 6) };
-                if (k->init(p_bad_wire, 6, 0, world, &bad_inst) != RAD_E_UNSUPPORTED || bad_inst != nullptr) row_ok = false;
                 RadParam p_bad_ws[] = { P_I("M", kM), P_I("n", kN), P_F("eps", 1e-6),
-                                        P_I("world_size", world + 1), P_S("dtype", "bf16"), P_I("wire", 0) };
-                if (k->init(p_bad_ws, 6, 0, world, &bad_inst) != RAD_E_SHAPE || bad_inst != nullptr) row_ok = false;
-                RadArgs a_null { nullptr, 0, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                                        P_I("world_size", world + 1), P_S("dtype", "bf16") };
+                if (k->init(p_bad_ws, 5, 0, world, &bad_inst) != RAD_E_SHAPE || bad_inst != nullptr) row_ok = false;
+                RadArgs a_null { nullptr, 0, p, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
                 if (k->launch(&a_null, nullptr) != RAD_E_STATE) row_ok = false;
 
                 /* Live multi-rank single-GPU loopback (M=1, n=32 => 1 CTA/rank, max 8 CTAs). */
                 const int64_t group = ++next_group;
                 RadParam pi[] = { P_I("M", kM), P_I("n", kN), P_F("eps", 1e-6),
-                                  P_I("world_size", world), P_S("dtype", "bf16"), P_I("wire", 0),
+                                  P_I("world_size", world), P_S("dtype", "bf16"),
                                   P_I("tp_group", group) };
                 std::vector<void*> insts(static_cast<size_t>(world), nullptr);
                 std::vector<int>   rcs(static_cast<size_t>(world), RAD_E_STATE);
@@ -9975,7 +9967,7 @@ void test_collectives(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
                 for (int r = 0; r < world; ++r) {
                     ths.emplace_back([&, r]() {
                         if (cudaSetDevice(0) != cudaSuccess) { rcs[static_cast<size_t>(r)] = RAD_E_DEVICE; return; }
-                        rcs[static_cast<size_t>(r)] = k->init(pi, 7, r, world, &insts[static_cast<size_t>(r)]);
+                        rcs[static_cast<size_t>(r)] = k->init(pi, 6, r, world, &insts[static_cast<size_t>(r)]);
                     });
                 }
                 for (auto& t : ths) t.join();

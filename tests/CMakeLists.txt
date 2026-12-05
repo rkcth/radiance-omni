@@ -1136,7 +1136,7 @@ endif()
 if(TARGET libbw)
   list(APPEND RAD_OPSDOC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/libbw.so)
 elseif(TARGET bw_schema_probe)
-  list(APPEND RAD_OPSDOC_PLUGINS ${RAD_PLUGIN_OUT}/testkernels/bw_schema_probe.so)
+  list(APPEND RAD_OPSDOC_PLUGINS ${RAD_PLUGIN_OUT}/testkernels/bwprobe/bw_schema_probe.so)
 endif()
 add_test(NAME ops_doc
          COMMAND ${CMAKE_SOURCE_DIR}/tools/ops_doc_check.sh
@@ -1158,7 +1158,7 @@ foreach(p libref libavx libr4d libr3d libhalo libbw glm spechub lora_plain exl3i
   endif()
 endforeach()
 if(TARGET bw_schema_probe)
-  list(APPEND RAD_SCHEMA_SYNC_PLUGINS ${RAD_PLUGIN_OUT}/testkernels/bw_schema_probe.so)
+  list(APPEND RAD_SCHEMA_SYNC_PLUGINS ${RAD_PLUGIN_OUT}/testkernels/bwprobe/bw_schema_probe.so)
 endif()
 add_test(NAME kernel_schema_sync
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/kernel_schema_sync.sh $<TARGET_FILE:rad-schemas>

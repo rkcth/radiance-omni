@@ -82,7 +82,7 @@ const PluginApi& ref_api() {
 /* On CUDA builds libbw.so is built in kernels/; on host-only builds bw_schema_probe.so is in testkernels/. */
 const PluginApi& bw_probe_api() {
     static PluginApi a = try_load_plugin(
-        { "kernels/libbw.so", "testkernels/bw_schema_probe.so" },
+        { "kernels/libbw.so", "testkernels/bwprobe/bw_schema_probe.so", "testkernels/bw_schema_probe.so" },
         { "./libbw.so", "./bw_schema_probe.so" });
     return a;
 }
