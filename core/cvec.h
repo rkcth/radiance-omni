@@ -306,6 +306,8 @@ struct ControlVector {
     int32_t                  cast_prefill_suffix_k = 0;
     bool                     cast_reroute_on_think_close = false;
     bool                     cast_per_token_route = false;
+    bool                     cast_suppress_steer_on_tools = false; /* opt-in Guard 1: bypass CAST steer on tools/schemas (keeps force_close & auto_refusal) */
+    bool                     cast_suspend_in_code_fences = false;  /* opt-in Guard 2: suspend OUTPUT steering inside markdown code fences & <tool_call> */
     float                    cast_min_margin = 0.0f;
     float                    cast_soft_margin = 0.0f;
     float                    cast_top2_min_score = 0.0f;
@@ -446,6 +448,12 @@ inline bool cast_think_exit_apply_logit(float* row_logits, int64_t n_vocab_local
     row_logits[loc] += boost;
     return true;
 }
+
+struct CastFenceVocab;
+
+/* Pre-scan a loaded Vocab once at startup to build the compact Guard-2 table flagging tokens
+ * containing newlines, backticks, pure leading whitespace, or <tool_call> / </tool_call> markers. */
+std::shared_ptr<CastFenceVocab> cast_build_fence_vocab(const std::shared_ptr<const Vocab>& vocab);
 
 /* Auto-resolve `<think>` / `</think>` token sequences from a loaded Vocab (supporting both
  * single special token IDs and multi-token BPE/SPM sequences up to `kCastThinkMaxSeq`).

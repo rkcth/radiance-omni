@@ -658,6 +658,8 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.sp = r.sp;
             rq.sp.use_control_vector = manual_on;
             rq.use_cast = use_cast;
+            rq.cast_suppress_steer = r.cast_suppress_steer || !r.sp.grammar.empty();
+            if (!r.continued.empty()) rq.cast_continued_text = r.continued;
             rq.cvec_offset = cvec.offset;
             uint64_t combined_salt = cvec.salt;
             if (cvec2.hold) combined_salt = control_vector_combine_salt(combined_salt, cvec2.salt);
@@ -1913,6 +1915,7 @@ int Server::ttc_start_judge(const OaiRequest& r, TtcMode mode,
     judge_req->sp.grammar_lazy = false;
     judge_req->sp.grammar_triggers.clear();
     judge_req->sp.grammar_prefix.clear();
+    judge_req->cast_suppress_steer = !judge_req->sp.grammar.empty();
 
     std::string rendered;
     if (deps_.chat) {
@@ -2025,6 +2028,7 @@ int Server::ttc_start_patch(const OaiRequest& r, std::string_view route_name,
     patch_req->sp.grammar_lazy = false;
     patch_req->sp.grammar_triggers.clear();
     patch_req->sp.grammar_prefix.clear();
+    patch_req->cast_suppress_steer = true;
 
     std::string rendered;
     if (deps_.chat) {
@@ -2203,6 +2207,7 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
         budget = std::min<int64_t>(budget, room);
     }
     refine_req->max_tokens = (int32_t) budget;
+    refine_req->cast_suppress_steer = r.cast_suppress_steer || !refine_req->sp.grammar.empty();
     refine_req->prompts.push_back(std::move(pi));
 
     return submit_all(*refine_req, refine_gens, err);
@@ -3371,16 +3376,22 @@ HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
                          r.ttc_user_prompt, sm, in_flight_.load(std::memory_order_relaxed));
     }
 
+    const bool guard1_suppresses_route =
+        (r.cast_suppress_steer || !r.sp.grammar.empty()) &&
+        (deps_.control_vector.cast_suppress_steer_on_tools &&
+         deps_.control_vector.cast_suppress_steer_on_tools());
     if (tr.active()) {
-        if (tr.route_coupled) {
+        if (tr.route_coupled && !guard1_suppresses_route) {
             if (auto no = admit(1, req.peer, r.shape, "n")) return *no;
             log_admitted(r);
             return ttc_route_coupled_completion(req, r, tr, eff_max_ttc_seqs);
         }
-        if (auto no = admit(tr.effective_n, req.peer, r.shape, "ttc.n")) return *no;
-        log_admitted(r);
-        return r.stream ? ttc_streaming_completion(req, r, tr)
-                        : ttc_blocking_completion(req, r, tr);
+        if (!tr.route_coupled) {
+            if (auto no = admit(tr.effective_n, req.peer, r.shape, "ttc.n")) return *no;
+            log_admitted(r);
+            return r.stream ? ttc_streaming_completion(req, r, tr)
+                            : ttc_blocking_completion(req, r, tr);
+        }
     }
 
     if (auto no = admit(r.n_choices(), req.peer, r.shape, r.prompts.size() > 1 ? "prompt" : "n"))
@@ -3549,6 +3560,8 @@ HttpResponse Server::handle_infill(const HttpRequest& req) {
     OaiRequest r;
     if (parse_completion_request(b.dump(), odeps_, lim_, &r, &err, /*native=*/true) < 0)
         return error_response(err, req.peer);
+    /* FIM /infill is always code completion -> suppress CAST prose steering via Guard 1. */
+    r.cast_suppress_steer = true;
     r.shape = ApiShape::LlamaNative;
     return serve(req, r);
 }

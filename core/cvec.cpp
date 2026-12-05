@@ -5,6 +5,7 @@
 #include "rad_plugin.h"
 
 #include "format/hats.h"
+#include "sched/batch.h"
 #include "text/gguf.h"
 #include "text/tokenizer.h"
 
@@ -153,6 +154,8 @@ struct PackageJson {
     int32_t                  cast_prefill_suffix_k = 0;
     bool                     cast_reroute_on_think_close = false;
     bool                     cast_per_token_route = false;
+    bool                     cast_suppress_steer_on_tools = false;
+    bool                     cast_suspend_in_code_fences = false;
     float                    cast_min_margin = 0.0f;
     float                    cast_soft_margin = 0.0f;
     float                    cast_top2_min_score = 0.0f;
@@ -413,6 +416,20 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                 out->cast_reroute_on_think_close = v->get<bool>();
             if (const auto v = cj->find("per_token_route"); v != cj->end() && v->is_boolean())
                 out->cast_per_token_route = v->get<bool>();
+            if (const auto v = cj->find("suppress_steer_on_tools"); v != cj->end()) {
+                if (!v->is_boolean()) {
+                    *why = "control vector " + path + ": cast.suppress_steer_on_tools must be a boolean";
+                    return RAD_E_INVAL;
+                }
+                out->cast_suppress_steer_on_tools = v->get<bool>();
+            }
+            if (const auto v = cj->find("suspend_in_code_fences"); v != cj->end()) {
+                if (!v->is_boolean()) {
+                    *why = "control vector " + path + ": cast.suspend_in_code_fences must be a boolean";
+                    return RAD_E_INVAL;
+                }
+                out->cast_suspend_in_code_fences = v->get<bool>();
+            }
             if (const auto v = cj->find("min_margin"); v != cj->end() && v->is_number())
                 out->cast_min_margin = (float) v->get<double>();
             if (const auto v = cj->find("soft_margin"); v != cj->end() && v->is_number())
@@ -1860,6 +1877,8 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         out->cast_prefill_suffix_k = pj.cast_prefill_suffix_k;
         out->cast_reroute_on_think_close = pj.cast_reroute_on_think_close;
         out->cast_per_token_route = pj.cast_per_token_route;
+        out->cast_suppress_steer_on_tools = pj.cast_suppress_steer_on_tools;
+        out->cast_suspend_in_code_fences = pj.cast_suspend_in_code_fences;
         out->cast_min_margin = pj.cast_min_margin;
         out->cast_soft_margin = std::isfinite(pj.cast_soft_margin) ? std::max(0.0f, pj.cast_soft_margin) : 0.0f;
         out->cast_top2_min_score = std::isfinite(pj.cast_top2_min_score) ? std::max(0.0f, pj.cast_top2_min_score) : 0.0f;
@@ -2309,10 +2328,23 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             if (out->cast_gate_layer >= 1 && out->cast_gate_layer != out->cast_router_layer)
                 ch = fnv(&out->cast_gate_layer, sizeof(out->cast_gate_layer), ch);
         }
-        if (out->cast_post_tool_token >= 0)
+        if (out->cast_post_tool_token >= 0) {
             ch = fnv(&out->cast_post_tool_token, sizeof(out->cast_post_tool_token), ch);
+            if (out->cast_suppress_steer_on_tools) {
+                RAD_WARN("control vector %s: cast.post_tool_token (%d) is configured while "
+                         "cast.suppress_steer_on_tools is true (Guard 1 suppresses CAST routing on "
+                         "tool-history turns); set cast.suppress_steer_on_tools=false to enable "
+                         "post_tool_token rerouting",
+                         path.c_str(), out->cast_post_tool_token);
+            }
+        }
         if (out->cast_prefill_suffix_k > 0)
             ch = fnv(&out->cast_prefill_suffix_k, sizeof(out->cast_prefill_suffix_k), ch);
+        if (out->cast_suppress_steer_on_tools || out->cast_suspend_in_code_fences) {
+            const uint8_t gf = (out->cast_suppress_steer_on_tools ? 1 : 0) |
+                               (out->cast_suspend_in_code_fences ? 2 : 0);
+            ch = fnv(&gf, sizeof(gf), ch);
+        }
         /* Server-side router-coupled TTC branch counts: touches zero KV/hidden state, so it
          * deliberately leaves cast_salt (prefix-cache identity) unchanged. */
         out->cast_ttc_route_n = pj.cast_ttc_route_n;
@@ -4030,6 +4062,38 @@ bool cast_resolve_think_sequences(const std::shared_ptr<const Vocab>& vocab,
         for (int32_t t : ol_alt) out_span->add_open_last_alt(t);
     }
     return out_span->has_close_seq();
+}
+
+std::shared_ptr<CastFenceVocab> cast_build_fence_vocab(const std::shared_ptr<const Vocab>& vocab) {
+    if (!vocab || !vocab->ready() || vocab->n_tokens() <= 0) return nullptr;
+    Tokenizer tok;
+    const bool tok_ok = (tok.init(vocab) == RAD_OK);
+
+    /* Resolve single-token special/control `<tool_call>` / `</tool_call>` IDs when present;
+     * models without single-token IDs leave the vector empty so CastFenceVocab activates exact
+     * decoded byte-stream matching across arbitrary BPE splits and boundary merges (`>\n`, `\n</`). */
+    auto resolve_single_tag = [&](const std::string& tag) -> std::vector<int32_t> {
+        const int32_t single = vocab->find(tag);
+        if (single >= 0) {
+            if (!tok_ok || vocab->type(single) == RAD_TT_CONTROL) return { single };
+            std::vector<int32_t> chk;
+            if (tok.encode(tag, chk, false, true) == RAD_OK && chk.size() == 1 && chk[0] == single)
+                return { single };
+        }
+        return {};
+    };
+
+    std::vector<int32_t> open_seq  = resolve_single_tag("<tool_call>");
+    std::vector<int32_t> close_seq = resolve_single_tag("</tool_call>");
+    return CastFenceVocab::build(
+        vocab->n_tokens(),
+        [&](int32_t id) -> std::string {
+            if (vocab->type(id) == RAD_TT_CONTROL) return {};
+            if (tok_ok) return tok.piece(id, false);
+            return vocab->text(id);
+        },
+        std::move(open_seq),
+        std::move(close_seq));
 }
 
 }  /* namespace rad */

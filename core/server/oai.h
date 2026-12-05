@@ -168,6 +168,9 @@ struct OaiRequest {
     std::string peer;             /* the handler sets it from the transport; "" in-process */
     int64_t     t_received_ns = -1;   /* HttpRequest::t_received_ns, for timings' ttft and total */
     bool parse_tools = false;
+    /* Deterministic Guard 1: tools, tool-role history, or caller grammar/JSON-schema active ->
+     * suppress CAST style routing/steering while keeping force_close & auto_refusal active. */
+    bool cast_suppress_steer = false;
     /* The reply parser this request's render produced. Per request, not per server: it binds the
      * model's format to the tools this call sent, so concurrent requests may need different
      * parsers. */

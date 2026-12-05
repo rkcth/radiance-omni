@@ -23,6 +23,8 @@
 #include "rad_core.h"
 #include "cvec.h"
 #include "sched/derive.h"
+#include "sched/mem_iface.h"
+#include "text/tokenizer.h"
 
 #include "../arch/common/rad_arch.h"
 
@@ -3250,6 +3252,440 @@ TEST(cast_geodesic_cos_antiparallel_and_branches) {
         };
         check_legacy(ka_ref);
         if (ka_avx) check_legacy(ka_avx);
+    }
+}
+
+TEST(cast_guards_tool_bypass_and_code_fence_suspension) {
+    using namespace rad;
+    const int d_cast_i = derive_index("cast_on_rows");
+    const int d_cond_i = derive_index("projection_on_rows_cond");
+    CHECK(d_cast_i >= 0);
+    CHECK(d_cond_i >= 0);
+    const DeriveRow* d_cast = derive_row(d_cast_i);
+    const DeriveRow* d_cond = derive_row(d_cond_i);
+
+    /* Synthetic vocab covering prose, newlines, backticks, tildes, split fences, nested 4-bt
+     * fences, leading spaces (including >=5-space BPE tokens), blockquote/list prefixes, empty
+     * control tokens, and single-token + multi-token BPE-glued <tool_call> markers. */
+    const std::vector<std::string> pieces = {
+        "hello",          /* 0: plain prose */
+        "\n",             /* 1: newline */
+        "```python\n",    /* 2: opening 3-bt fence + info + nl */
+        "x = 1\n",        /* 3: code line */
+        "```\n",          /* 4: closing 3-bt fence + nl */
+        "``",             /* 5: split 2-bt */
+        "`python\n",      /* 6: split 1-bt + info + nl */
+        "`\n",            /* 7: split 1-bt + nl */
+        "  ",             /* 8: 2 leading spaces */
+        "`inline`",       /* 9: inline 1-bt */
+        "``inline``",     /* 10: inline 2-bt */
+        "mid ``` text",   /* 11: mid-line triple-bt (not at line start) */
+        "````markdown\n", /* 12: outer 4-bt fence */
+        "````\n",         /* 13: closing 4-bt fence */
+        "<tool_call>",    /* 14: special single-token open */
+        "</tool_call>",   /* 15: special single-token close */
+        "<",              /* 16: multi-token tool open [0] */
+        "tool_call",      /* 17: multi-token tool open [1] */
+        ">",              /* 18: multi-token tool open [2] */
+        "</",             /* 19: multi-token tool close [0] */
+        "<think>",        /* 20 */
+        "</think>",       /* 21 */
+        "```",            /* 22: bare 3-bt without trailing nl */
+        "   ",            /* 23: 3 trailing spaces */
+        "``` `",          /* 24: closing-cand invalidated by space + backtick */
+        "        ",       /* 25: 8 spaces (>=5-space BPE token) */
+        "",               /* 26: empty-piece control/unknown token */
+        "```foo``` bar\n",/* 27: CommonMark §4.5 backtick in info string -> inline code, NOT fence */
+        ">\n",            /* 28: BPE-glued closing angle + newline */
+        "\n</",           /* 29: BPE-glued newline + </ */
+        "> ",             /* 30: blockquote prefix */
+        "- ",             /* 31: bullet list prefix */
+        "10",             /* 32: split ordered list digits */
+        ". ",             /* 33: split ordered list delim + space */
+        "~~~python\n",    /* 34: tilde opening fence */
+        "~~~\n",          /* 35: tilde closing fence */
+        "\r",             /* 36: lone CR line ending */
+        "`<tool_call>` ", /* 37: inline backtick mention of <tool_call> */
+        "call>tail",      /* 38: BPE-glued tool_call suffix + trailing text */
+        "<tool_",         /* 39: BPE prefix of <tool_call> */
+        "`",              /* 40: single bare backtick */
+        "    ",           /* 41: 4 spaces */
+    };
+    auto fvocab = CastFenceVocab::build(
+        (int32_t) pieces.size(),
+        [&](int32_t id) { return (id == 14 || id == 15) ? std::string{} : pieces[(size_t) id]; },
+        { 14 }, { 15 });
+
+    auto eval_cast = [&](const Request& req, const CastRuntimeConfig& cfg,
+                         const std::vector<int32_t>& positions,
+                         const int32_t* draft = nullptr, int32_t n_draft = 0,
+                         const int32_t* draft_par = nullptr,
+                         bool spec_is_tree = false, bool dev = false) -> std::vector<int32_t> {
+        StepPlan plan{};
+        plan.spec_is_tree = spec_is_tree;
+        StepEntry e{};
+        e.req = &req;
+        e.card = 2;
+        e.n_tokens = (int32_t) positions.size();
+        e.n_spec = n_draft;
+        e.draft = draft;
+        e.n_draft = n_draft;
+        e.draft_parent = draft_par;
+        e.dev = dev;
+        plan.e.push_back(e);
+        std::vector<int32_t> cu = { 0, (int32_t) positions.size() };
+        DeriveInput in{};
+        in.plan = &plan;
+        in.n_seq = 1;
+        in.n_tok = (int64_t) positions.size();
+        in.positions = positions.data();
+        in.cu_seqlens = cu.data();
+        in.cast_cfg = &cfg;
+        std::vector<int32_t> out(positions.size(), -1);
+        int64_t n_out = 0;
+        CHECK_OK(d_cast->fn(in, out.data(), (int64_t) out.size(), &n_out));
+        CHECK_EQ(n_out, (int64_t) positions.size());
+        return out;
+    };
+
+    CastRuntimeConfig cfg_default{};
+    CHECK(!cfg_default.suppress_steer_on_tools);
+    CHECK(!cfg_default.suspend_in_code_fences);
+
+    CastRuntimeConfig cfg{};
+    cfg.fence_vocab = fvocab;
+    cfg.suppress_steer_on_tools = true;
+    cfg.suspend_in_code_fences = true;
+
+    /* 1. Guard 1: tool/schema suppression zeroes ALL CAST phases while keeping use_cast=true,
+     *    auto_refusal (`projection_on_rows_cond`), and force_close (`cast_think_exit_step`) active! */
+    {
+        Request req{};
+        req.use_cast = true;
+        req.cast_suppress_steer = true;
+        req.sp.use_control_vector = true;
+        req.cvec_cond_slot = 0;
+        req.prompt = { 0, 0, 0, 20 };
+        req.output = { 0, 21, 0 };
+        auto out = eval_cast(req, cfg, { 3, 6 });
+        CHECK_EQ(out[0], 0);
+        CHECK_EQ(out[1], 0);
+
+        /* auto_refusal conditional projection STILL fires on the suppressed request! */
+        StepPlan plan{};
+        StepEntry e{};
+        e.req = &req; e.card = 2; e.n_tokens = 2;
+        plan.e.push_back(e);
+        std::vector<int32_t> pos = { 3, 6 }, cu = { 0, 2 };
+        DeriveInput in{};
+        in.plan = &plan; in.n_seq = 1; in.n_tok = 2;
+        in.positions = pos.data(); in.cu_seqlens = cu.data();
+        std::vector<int32_t> cond_out(6 * 2, 0);
+        int64_t cn = 0;
+        CHECK_OK(d_cond->fn(in, cond_out.data(), (int64_t) cond_out.size(), &cn));
+        CHECK(cond_out[3 * 2 + 0] != 0); /* auto_refusal cond slot 0 active on prefill-last */
+        CHECK(cond_out[3 * 2 + 1] != 0); /* auto_refusal cond slot 0 active on decode */
+
+        /* Opt-out toggle (`suppress_steer_on_tools = false`) re-enables CAST phases cleanly. */
+        CastRuntimeConfig cfg_off = cfg;
+        cfg_off.suppress_steer_on_tools = false;
+        auto out_off = eval_cast(req, cfg_off, { 6 });
+        CHECK_EQ(out_off[0] & 0xF, 4);
+
+        /* Prefix-cache salt isolation via media_keys(): direct Request callers with cvec_salt=0
+         * isolate Guard-1 turns from steered turns when suppress_steer_on_tools=true, and share
+         * identical KV hashes (zero over-salting) when suppress_steer_on_tools=false! */
+        Request req_steered = req;
+        req_steered.cast_suppress_steer = false;
+        req_steered.cvec_salt = 0;
+        req.cvec_salt = 0;
+        const uint64_t deploy_salt = 0x123456789abcdef1ull;
+        std::vector<MMContentKey> k_steer, k_supp_on, k_supp_off;
+        media_keys(req_steered, &k_steer, deploy_salt, /*cast_suppress_steer_on_tools=*/true);
+        media_keys(req,         &k_supp_on, deploy_salt, /*cast_suppress_steer_on_tools=*/true);
+        media_keys(req,         &k_supp_off, deploy_salt, /*cast_suppress_steer_on_tools=*/false);
+        REQUIRE_EQ(k_steer.size(), 1u);
+        REQUIRE_EQ(k_supp_on.size(), 1u);
+        REQUIRE_EQ(k_supp_off.size(), 1u);
+        CHECK(k_steer[0].hash != k_supp_on[0].hash);
+        CHECK_EQ(k_steer[0].hash, k_supp_off[0].hash);
+    }
+
+    /* 2. Guard 2: prose -> fence -> code -> close -> prose, exact-0 word when suspended,
+     *    CommonMark §4.5, >=5 spaces, empty tokens, nested containers, tildes, lone CR,
+     *    <tool_call> isolation, and multi-token BPE-glued <tool_call> matching. */
+    {
+        Request req{};
+        req.use_cast = true;
+        req.prompt = { 0, 20, 21 }; /* thinking closed in prompt -> OUTPUT phase */
+        auto word_after = [&](std::vector<int32_t> out_toks, const CastRuntimeConfig& c) -> int32_t {
+            req.output = std::move(out_toks);
+            const int32_t last_pos = (int32_t)(req.prompt.size() + req.output.size() - 1);
+            return eval_cast(req, c, { last_pos })[0];
+        };
+        auto phase_after = [&](std::vector<int32_t> out_toks, const CastRuntimeConfig& c) -> int32_t {
+            return word_after(std::move(out_toks), c) & 0xF;
+        };
+
+        /* Plain prose & inline/mid-line backticks stay in OUTPUT (phase 4). */
+        CHECK_EQ(phase_after({ 0 }, cfg), 4);
+        CHECK_EQ(phase_after({ 0, 9, 10, 11 }, cfg), 4);
+
+        /* Opening 3-bt fence suspends to EXACT 0 (no card upper bits!); code stays 0; close resumes 4. */
+        CHECK_EQ(word_after({ 0, 1, 2 }, cfg), 0);
+        CHECK_EQ(word_after({ 0, 1, 2, 3 }, cfg), 0);
+        CHECK_EQ(word_after({ 0, 1, 2, 3, 22 }, cfg), 0);       /* bare ``` without \n stays suspended */
+        CHECK_EQ(phase_after({ 0, 1, 2, 3, 4 }, cfg), 4);       /* ```\n closes and resumes OUTPUT */
+
+        /* CommonMark §4.5: backtick in opening info string ("```foo``` bar\n") cancels fence! */
+        CHECK_EQ(phase_after({ 0, 1, 27, 0 }, cfg), 4);
+        CHECK_EQ(word_after({ 0, 1, 27, 2, 3 }, cfg), 0);       /* next real fence still opens cleanly */
+        CHECK_EQ(phase_after({ 0, 1, 27, 2, 3, 4, 0 }, cfg), 4);
+
+        /* >=5 trailing spaces ("        ") on closing fence line still closes fence cleanly! */
+        CHECK_EQ(phase_after({ 0, 1, 2, 3, 22, 25, 1, 0 }, cfg), 4);
+        /* 8-space indented fence inside nested list opens AND closes cleanly! */
+        CHECK_EQ(word_after({ 0, 1, 25, 2, 3 }, cfg), 0);
+        CHECK_EQ(phase_after({ 0, 1, 25, 2, 3, 25, 4, 0 }, cfg), 4);
+
+        /* Blockquote ("> ```python") and list-nested ("- ```python", "10. ```python") fences. */
+        CHECK_EQ(word_after({ 0, 1, 30, 2, 30, 3 }, cfg), 0);
+        CHECK_EQ(phase_after({ 0, 1, 30, 2, 30, 3, 30, 4, 0 }, cfg), 4);
+        CHECK_EQ(word_after({ 0, 1, 31, 2, 8, 3 }, cfg), 0);
+        CHECK_EQ(phase_after({ 0, 1, 31, 2, 8, 3, 8, 4, 0 }, cfg), 4);
+        CHECK_EQ(word_after({ 0, 1, 32, 33, 2, 3 }, cfg), 0);
+        CHECK_EQ(word_after({ 0, 1, 32, 33, 2, 3, 25, 4 }, cfg), 0);       /* 8 spaces (col 8 > 4+3) must NOT close */
+        CHECK_EQ(phase_after({ 0, 1, 32, 33, 2, 3, 41, 4, 0 }, cfg), 4);   /* 4 spaces (col 4 <= 4+3) closes cleanly */
+
+        /* CommonMark §4.5 closer depth/indent guard: indented docstring fence (8 spaces) and
+         * blockquote fence ("> ```") inside a 0-indent outer fence must NOT prematurely close it! */
+        CHECK_EQ(word_after({ 2, 3, 25, 2, 25, 3, 25, 4, 3 }, cfg), 0);          /* still inside outer ```python */
+        CHECK_EQ(phase_after({ 2, 3, 25, 2, 25, 3, 25, 4, 3, 4, 0 }, cfg), 4);   /* real outer ``` closes cleanly */
+        CHECK_EQ(word_after({ 2, 30, 4, 3 }, cfg), 0);                           /* "> ```\n" must NOT close bq=0 fence */
+        CHECK_EQ(phase_after({ 2, 30, 4, 3, 4, 0 }, cfg), 4);                    /* real outer ``` closes cleanly */
+
+        /* Tilde fences ("~~~python\n" ... "~~~\n") and lone CR ("\r") line endings. */
+        CHECK_EQ(word_after({ 0, 1, 34, 3 }, cfg), 0);
+        CHECK_EQ(phase_after({ 0, 1, 34, 3, 4 }, cfg), 0);      /* ``` does NOT close ~~~ fence */
+        CHECK_EQ(phase_after({ 0, 1, 34, 3, 35, 0 }, cfg), 4);
+        CHECK_EQ(phase_after({ 0, 36, 2, 3, 22, 36, 0 }, cfg), 4); /* lone CR opens & closes */
+
+        /* Empty-piece control tokens (id=26) at line start & after closing ``` do NOT corrupt state. */
+        CHECK_EQ(word_after({ 0, 1, 26, 2, 3 }, cfg), 0);
+        CHECK_EQ(phase_after({ 0, 1, 2, 3, 22, 26, 1, 0 }, cfg), 4);
+
+        /* Split-token opening ("``" + "`python\n") and split-token closing ("``" + "`\n"). */
+        CHECK_EQ(phase_after({ 0, 1, 5 }, cfg), 4);
+        CHECK_EQ(word_after({ 0, 1, 5, 6 }, cfg), 0);
+        CHECK_EQ(word_after({ 0, 1, 5, 6, 3, 5 }, cfg), 0);
+        CHECK_EQ(phase_after({ 0, 1, 5, 6, 3, 5, 7 }, cfg), 4);
+
+        /* Closing candidate invalidated by space + backtick ("``` `" + "\n") must NOT close fence! */
+        CHECK_EQ(word_after({ 0, 1, 2, 3, 24, 1 }, cfg), 0);
+
+        /* Nested 4-backtick outer fence containing inner 3-backtick block. */
+        CHECK_EQ(word_after({ 12, 2, 3, 4 }, cfg), 0);
+        CHECK_EQ(phase_after({ 12, 2, 3, 4, 13 }, cfg), 4);
+
+        /* Single-token <tool_call>...</tool_call> isolation from code fences & inline code spans! */
+        CHECK_EQ(word_after({ 0, 14, 0 }, cfg), 0);
+        CHECK_EQ(phase_after({ 0, 14, 0, 15, 0 }, cfg), 4);
+        /* Inline backtick mention `` `<tool_call>` `` (mid-line & line-start) must NOT latch! */
+        CHECK_EQ(phase_after({ 0, 40, 14, 40, 0 }, cfg), 4);
+        CHECK_EQ(phase_after({ 40, 14, 40, 1, 0 }, cfg), 4);
+        /* Quoting <tool_call> inside a code block must NOT latch in_tool_xml past fence close! */
+        CHECK_EQ(phase_after({ 0, 1, 2, 14, 1, 4, 0 }, cfg), 4);
+        /* Unclosed ```python\n inside <tool_call> payload must NOT latch in_code_fence past </tool_call>! */
+        CHECK_EQ(phase_after({ 0, 14, 1, 2, 3, 15, 1, 0 }, cfg), 4);
+
+        /* Multi-token BPE <tool_call>...</tool_call> with boundary-glued `>\n`, `\n</`, `call>tail`,
+         * plus inline backtick mention `` `<tool_call>` `` that must NOT latch! */
+        auto fvocab_mt = CastFenceVocab::build(
+            (int32_t) pieces.size(),
+            [&](int32_t id) { return pieces[(size_t) id]; });
+        CastRuntimeConfig cfg_mt = cfg;
+        cfg_mt.fence_vocab = fvocab_mt;
+        CHECK_EQ(word_after({ 0, 16, 17, 28, 0 }, cfg_mt), 0);                     /* < + tool_call + >\n */
+        CHECK_EQ(phase_after({ 0, 16, 17, 28, 2, 29, 17, 28, 0 }, cfg_mt), 4);     /* payload with ``` + \n</ + tool_call + >\n */
+        CHECK_EQ(word_after({ 0, 39, 38, 0 }, cfg_mt), 0);                         /* <tool_ + call>tail */
+        CHECK_EQ(phase_after({ 0, 37, 0 }, cfg_mt), 4);                            /* `<tool_call>` inline -> NOT latched */
+
+        /* Opt-out toggle (`suspend_in_code_fences = false`) keeps phase 4 inside fence. */
+        CastRuntimeConfig cfg_nofence = cfg;
+        cfg_nofence.suspend_in_code_fences = false;
+        CHECK_EQ(phase_after({ 0, 1, 2, 3 }, cfg_nofence), 4);
+    }
+
+    /* 3. P0-2 regression: ReasoningCount::Lead -> Done on direct non-thinking code / <tool_call>
+     *    responses must NOT skip r->output[0..oi] and must NOT fire just_closed_think (phase 6)! */
+    {
+        CastRuntimeConfig cfg_rr = cfg;
+        cfg_rr.reroute_on_think_close = true;
+        cfg_rr.default_reasoning.open = 20;
+        cfg_rr.default_reasoning.close = 21;
+        cfg_rr.default_reasoning.set_open_seq(&cfg_rr.default_reasoning.open, 1);
+        cfg_rr.default_reasoning.set_close_seq(&cfg_rr.default_reasoning.close, 1);
+        cfg_rr.default_reasoning.starts_open = false;
+
+        Request req{};
+        req.use_cast = true;
+        req.prompt = { 0, 0 }; /* prompt has NO <think> and NO </think> -> starts in Lead! */
+        req.output = { 2 };    /* token 0 is "```python\n" -> Lead -> Done at oi = 0! */
+        auto o0 = eval_cast(req, cfg_rr, { 2 });
+        CHECK_EQ(o0[0], 0);    /* suspended immediately, NOT phase 6 and NOT phase 4! */
+        req.output = { 2, 3 };
+        CHECK_EQ(eval_cast(req, cfg_rr, { 3 })[0], 0);
+        req.output = { 2, 3, 4, 0 };
+        CHECK_EQ(eval_cast(req, cfg_rr, { 5 })[0] & 0xF, 4); /* closes cleanly, NOT inverted! */
+
+        /* Multi-token open_seq partial prefix ("<") failing at oi=1 ("tool_call"): output[0] preserved! */
+        CastRuntimeConfig cfg_mt = cfg_rr;
+        cfg_mt.fence_vocab = CastFenceVocab::build(
+            (int32_t) pieces.size(), [&](int32_t id) { return pieces[(size_t) id]; });
+        const int32_t mt_open[3]  = { 16, 20, 18 };
+        const int32_t mt_close[3] = { 19, 21, 18 };
+        cfg_mt.default_reasoning.open = -1;
+        cfg_mt.default_reasoning.close = -1;
+        cfg_mt.default_reasoning.set_open_seq(mt_open, 3);
+        cfg_mt.default_reasoning.set_close_seq(mt_close, 3);
+        req.output = { 16, 17, 18, 0 }; /* "<", "tool_call", ">", "hello" */
+        CHECK_EQ(eval_cast(req, cfg_mt, { 5 })[0], 0);
+    }
+
+    /* 4. Assistant prefill (`cast_continued_text`) ending inside an open code fence. */
+    {
+        Request req{};
+        req.use_cast = true;
+        req.prompt = { 0, 20, 21 };
+        req.cast_continued_text = "Here is the code:\n```python\ndef f():\n";
+        /* Prefill-last downgrades phase 5 -> 1 (route-only, no OUTPUT steer into open code fence). */
+        CHECK_EQ(eval_cast(req, cfg, { 2 })[0] & 0xF, 1);
+        req.output = { 3 };
+        CHECK_EQ(eval_cast(req, cfg, { 3 })[0], 0);
+        req.output = { 3, 4, 0 };
+        CHECK_EQ(eval_cast(req, cfg, { 5 })[0] & 0xF, 4); /* closing ``` resumes OUTPUT! */
+
+        /* Assistant prefill ending inside open <tool_call> against single-token fvocab ({14}, {15})! */
+        req.cast_continued_text = "<tool_call>\n{\"name\":\"f\"";
+        req.output.clear();
+        CHECK_EQ(eval_cast(req, cfg, { 2 })[0] & 0xF, 1); /* prefill-last downgrades 5 -> 1 */
+        req.output = { 0 };
+        CHECK_EQ(eval_cast(req, cfg, { 3 })[0], 0);       /* decode payload suspended */
+        req.output = { 0, 15, 0 };
+        CHECK_EQ(eval_cast(req, cfg, { 5 })[0] & 0xF, 4); /* single-token </tool_call> resumes OUTPUT! */
+    }
+
+    /* 5. Guard 2 Speculative Decode, P0-1 (`e.dev == true`), replay + anchor + draft indexing,
+     *    and tree draft (`spec_is_tree = true`) with out-of-range parent fallback! */
+    {
+        Request req{};
+        req.use_cast = true;
+        req.prompt = { 0, 20, 21 };
+        req.output = { 0, 1 }; /* committed ends on '\n' (in prose, phase 4) */
+        /* Chain draft: ["```python\n", "x = 1\n", "```\n", "hello"] */
+        const int32_t chain_d[4] = { 2, 3, 4, 0 };
+        auto res = eval_cast(req, cfg, { 4, 5, 6, 7, 8 }, chain_d, 4, nullptr, false, false);
+        CHECK_EQ(res[0] & 0xF, 4);
+        CHECK_EQ(res[1], 0);
+        CHECK_EQ(res[2], 0);
+        CHECK_EQ(res[3] & 0xF, 4);
+        CHECK_EQ(res[4] & 0xF, 4);
+
+        /* P0-1: device-ahead step (`e.dev == true`) MUST ignore stale `e.draft` / `e.draft_parent`! */
+        const int32_t stale_par[4] = { 99, 99, 99, 99 };
+        auto res_dev = eval_cast(req, cfg, { 5, 6, 7 }, chain_d, 4, stale_par, true, /*dev=*/true);
+        CHECK_EQ(res_dev[0] & 0xF, 4); /* uses committed_fence (prose), NOT stale chain_d[0]="```python\n"! */
+        CHECK_EQ(res_dev[1] & 0xF, 4);
+        CHECK_EQ(res_dev[2] & 0xF, 4);
+
+        /* Replay + anchor + draft in ONE StepEntry: d_idx must index from first pos > committed_last! */
+        req.output = { 0, 1, 2, 3, 4, 0, 1 }; /* committed_last = 3 + 7 - 1 = 9 (prose after fence) */
+        /* Replay pos 5 ("```python\n" -> 0), pos 6 ("x = 1\n" -> 0), pos 7 ("```\n" -> 4),
+         * anchor pos 9 (prose -> 4), draft[0]="```python\n" (pos 10 -> 0), draft[1]="x = 1\n" (pos 11 -> 0). */
+        auto res_rep = eval_cast(req, cfg, { 5, 6, 7, 9, 10, 11 }, chain_d, 2, nullptr, false, false);
+        CHECK_EQ(res_rep[0], 0);
+        CHECK_EQ(res_rep[1], 0);
+        CHECK_EQ(res_rep[2] & 0xF, 4);
+        CHECK_EQ(res_rep[3] & 0xF, 4);
+        CHECK_EQ(res_rep[4], 0);
+        CHECK_EQ(res_rep[5], 0);
+
+        /* Simulate speculative REJECTION / ROLLBACK: only root committed, next step has prose "hello". */
+        req.output = { 0, 1, 0 };
+        auto res_rewind = eval_cast(req, cfg, { 5 });
+        CHECK_EQ(res_rewind[0] & 0xF, 4);
+
+        /* Tree draft (`spec_is_tree = true`) from committed '\n' (pos 4):
+         *   node 0 (draft[0]="```python\n", parent=0 -> pos 5): suspended (0)
+         *   node 1 (draft[1]="hello",       parent=0 -> pos 5): sibling in prose (4)!
+         *   node 2 (draft[2]="x = 1\n",     parent=1 -> pos 6, child of draft[0]): suspended (0)
+         *   node 3 (draft[3]="hello",       parent=2 -> pos 6, child of draft[1]): prose (4)! */
+        req.output = { 0, 1 };
+        const int32_t tree_d[4]   = { 2, 0, 3, 0 };
+        const int32_t tree_par[4] = { 0, 0, 1, 2 };
+        auto res_tree = eval_cast(req, cfg, { 4, 5, 5, 6, 6 }, tree_d, 4, tree_par, /*spec_is_tree=*/true);
+        CHECK_EQ(res_tree[0] & 0xF, 4);
+        CHECK_EQ(res_tree[1], 0);
+        CHECK_EQ(res_tree[2] & 0xF, 4);
+        CHECK_EQ(res_tree[3], 0);
+        CHECK_EQ(res_tree[4] & 0xF, 4);
+
+        /* Out-of-range tree parent falls back to chain parent (`cur - 1`), matching batch.cpp:1101. */
+        const int32_t bad_par[2] = { 0, 99 }; /* draft[1] out-of-range -> chain parent = draft[0] ("```python\n") */
+        const int32_t bad_d[2]   = { 2, 3 };
+        auto res_fb = eval_cast(req, cfg, { 4, 5, 6 }, bad_d, 2, bad_par, /*spec_is_tree=*/true);
+        CHECK_EQ(res_fb[0] & 0xF, 4);
+        CHECK_EQ(res_fb[1], 0);
+        CHECK_EQ(res_fb[2], 0);
+    }
+
+    /* 6. P1-1: cast_build_fence_vocab uses tok.piece(id, false) so Metaspace + Fuse+Strip
+     *    tokenizers preserve leading spaces (do NOT strip "▁" to "" or "▁```" to "```")! */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_UNIGRAM;
+        vb.tokens = { "<unk>", "\xe2\x96\x81", "\xe2\x96\x81```", "\xe2\x96\x81\xe2\x96\x81\xe2\x96\x81\xe2\x96\x81", "hello" };
+        vb.scores = { 0.0f, -1.0f, -1.0f, -1.0f, -1.0f };
+        vb.types  = { RAD_TT_UNKNOWN, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL };
+        vb.unk    = 0;
+        VocabStep s_meta{};
+        s_meta.kind = RAD_DEC_METASPACE;
+        s_meta.arg0 = "\xe2\x96\x81";
+        s_meta.iarg = 1; /* prepend_scheme = always */
+        VocabStep s_fuse{};
+        s_fuse.kind = RAD_DEC_FUSE;
+        VocabStep s_strip{};
+        s_strip.kind = RAD_DEC_STRIP;
+        s_strip.arg0 = " ";
+        s_strip.iarg = 1; /* start = 1, stop = 0 */
+        vb.steps = { s_meta, s_fuse, s_strip };
+        auto voc = std::make_shared<Vocab>();
+        CHECK_OK(voc->load(std::move(vb)));
+        auto fv = cast_build_fence_vocab(voc);
+        REQUIRE(fv != nullptr);
+        CHECK_EQ(std::string(fv->piece(1)), std::string(" "));
+        CHECK_EQ(std::string(fv->piece(2)), std::string(" ```"));
+        CHECK_EQ(std::string(fv->piece(3)), std::string("    "));
+        CHECK((fv->flags[0] & CastFenceVocab::kEmpty) != 0);
+        CHECK((fv->flags[1] & CastFenceVocab::kLinePrefix) != 0);
+    }
+
+    /* 7. Differential equivalence: feed_token() fast path == char-by-char feed_char() on mixed stream. */
+    {
+        auto fvocab_diff = CastFenceVocab::build(
+            (int32_t) pieces.size(), [&](int32_t id) { return pieces[(size_t) id]; });
+        const std::vector<int32_t> stream = {
+            0, 1, 26, 27, 0, 1, 30, 2, 3, 30, 22, 25, 1, 0, 37, 1,
+            31, 34, 3, 25, 35, 0, 16, 17, 28, 2, 3, 29, 17, 28, 0, 36, 5, 6, 3, 5, 7, 0
+        };
+        CastFenceState st_tok{}, st_chr{};
+        for (int32_t id : stream) {
+            st_tok.feed_token(id, *fvocab_diff);
+            st_chr.feed_text(pieces[(size_t) id], true, true);
+            CHECK_EQ(st_tok.suspended(), st_chr.suspended());
+            CHECK_EQ(st_tok.in_code_fence, st_chr.in_code_fence);
+            CHECK_EQ(st_tok.in_tool_xml, st_chr.in_tool_xml);
+        }
     }
 }
 

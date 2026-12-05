@@ -261,7 +261,9 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
     for (int64_t i = 0; i < in.n_seq; ++i) {
         const StepEntry& e = in.plan->e[(size_t) i];
         const Request* r = e.req;
-        if (!r || !r->use_cast || e.card < 0 || e.card >= 256) continue;
+        if (!r || !r->use_cast || (r->cast_suppress_steer && cfg.suppress_steer_on_tools) ||
+            e.card < 0 || e.card >= 256)
+            continue;
         const int64_t prompt_len = (int64_t) r->prompt.size();
         if (prompt_len <= 0) continue;
 
@@ -278,18 +280,31 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
         int64_t think_body = 0;
         bool in_think = false;
         bool just_closed_think = false;
+        size_t output_start = 0;
         ReasoningSpan rspan = effective_cast_reasoning(r, cfg);
         if (rspan.has_close_seq() && !reasoning_prompt_closed_think(r->prompt, rspan)) {
             if (!rspan.starts_open && reasoning_prompt_starts_open(r->prompt, rspan))
                 rspan.starts_open = true;
             ReasoningCount rc;
             rc.start(rspan);
+            size_t lead_frame_end = 0;
             for (size_t oi = 0; oi < r->output.size(); ++oi) {
                 const auto prev_st = rc.st;
+                const uint8_t prev_om = rc.open_matched;
                 rc.push(rspan, r->output[oi]);
+                if (prev_st == ReasoningCount::Lead && prev_om == 0 &&
+                    rspan.frame >= 0 && r->output[oi] == rspan.frame) {
+                    lead_frame_end = oi + 1;
+                }
                 if (rc.st == ReasoningCount::Done) {
-                    if (prev_st != ReasoningCount::Done && oi + 1 == r->output.size())
-                        just_closed_think = true;
+                    if (prev_st == ReasoningCount::Think) {
+                        output_start = oi + 1;
+                        if (oi + 1 == r->output.size()) just_closed_think = true;
+                    } else {
+                        /* Lead -> Done: reply never entered <think>; preserve r->output[lead_frame_end..]
+                         * so direct code fences / <tool_call> at token 0 are never skipped! */
+                        output_start = lead_frame_end;
+                    }
                     break;
                 }
             }
@@ -301,8 +316,44 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                 think_body = 0;
             }
         }
+        /* Guard 2: token-level markdown code-fence & <tool_call> OUTPUT steering suspension.
+         * Recomputed from committed `r->output[output_start..end)` on every step (no speculative
+         * rollback state desync; non-tree steps are exact and device-ahead / tree steps fall back
+         * safely to committed state). */
+        const bool use_fence_guard =
+            !in_think && cfg.suspend_in_code_fences &&
+            cfg.fence_vocab && !cfg.fence_vocab->flags.empty();
+        CastFenceState initial_fence{};
+        CastFenceState committed_fence{};
+        CastFenceState chain_fence{};
+        CastFenceState replay_fence{};
+        size_t replay_fed = output_start;
+        int32_t chain_fed = 0;
+        if (use_fence_guard) {
+            if (!r->cast_continued_text.empty()) {
+                /* Raw decoded prefill text always scans text `<tool_call>`/`</tool_call>` too,
+                 * even on single-token-tool models (Qwen) where token IDs are not present here. */
+                initial_fence.feed_text(r->cast_continued_text);
+            }
+            committed_fence = initial_fence;
+            for (size_t oi = output_start; oi < r->output.size(); ++oi)
+                committed_fence.feed_token(r->output[oi], *cfg.fence_vocab);
+            chain_fence = committed_fence;
+            replay_fence = initial_fence;
+        }
+        /* Never dereference host `e.draft` / `e.draft_parent` on device-ahead pipelined steps
+         * (`e.dev == true`) or prefill entries (`e.is_prefill`): host draft buffers still hold
+         * step T's stale/uninitialized proposals before step T commits! */
+        const bool use_host_draft = !e.dev && !e.is_prefill;
+        const int32_t* draft_toks = use_host_draft ? (e.draft ? e.draft : r->draft) : nullptr;
+        const int32_t  raw_dlen   = use_host_draft ? (e.draft ? e.n_draft : r->n_draft) : 0;
+        const int32_t  draft_len  = (e.n_spec > 0) ? std::min(raw_dlen, e.n_spec) : 0;
+        const int32_t* draft_par  = (use_host_draft && in.plan->spec_is_tree)
+                                        ? (e.draft ? e.draft_parent : r->draft_parent)
+                                        : nullptr;
         const int64_t committed_last = prompt_len + (int64_t) r->output.size() - 1;
         const int64_t b = in.cu_seqlens[i], end = in.cu_seqlens[i + 1];
+        int64_t first_draft_k = -1;
         const int64_t suffix_start = (cfg.prefill_suffix_k > 0)
             ? std::max<int64_t>(0, prompt_len - (int64_t) cfg.prefill_suffix_k)
             : prompt_len;
@@ -312,6 +363,7 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                 if (in.positions[k] == prompt_len - 1) { step_has_prefill_last = true; break; }
             }
         }
+        const bool prefill_fence_suspended = use_fence_guard && initial_fence.suspended();
         for (int64_t k = b; k < end && k < in.n_tok; ++k) {
             const int64_t pos = in.positions[k];
             int32_t phase = 0;
@@ -319,6 +371,7 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
             if (pos < prompt_len - 1) {
                 if (cfg.prefill_suffix_k <= 0 || !step_has_prefill_last || pos < suffix_start)
                     continue;
+                if (!in_think && prefill_fence_suspended) continue;
                 /* Uncached prefill suffix token in the chunk that routes at `prompt_len - 1`:
                  * steered ONLY post-router (layers >= router_layer) via phase 8 (OUTPUT) or
                  * phase 9 (THINK_EARLY), skipping shared prefix tokens `< prompt_len - K`. */
@@ -328,10 +381,13 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                         std::llround((double) cfg.prefill_out_boost * 128.0), 1, 1023);
                 }
             } else if (pos == prompt_len - 1) {
-                /* When thinking is OFF (!in_think), this prefill-last token predicts decode token 0
-                 * (OUTPUT), so use phase 5 to route at router_layer AND steer OUTPUT on layers >= router_layer. */
-                phase = in_think ? 1 : 5;
-                if (!in_think && std::fabs(cfg.prefill_out_boost - 1.0f) > 1e-4f) {
+                /* When thinking is OFF (!in_think) and assistant prefill did not end inside an open
+                 * code/tool fence, prefill-last predicts decode token 0 (OUTPUT), so use phase 5 to
+                 * route at router_layer AND steer OUTPUT on layers >= router_layer. Otherwise use
+                 * phase 1 (route-only, no OUTPUT steer). */
+                const bool steer_prefill_last = !in_think && !prefill_fence_suspended;
+                phase = steer_prefill_last ? 5 : 1;
+                if (steer_prefill_last && std::fabs(cfg.prefill_out_boost - 1.0f) > 1e-4f) {
                     scale_q8 = (int32_t) std::clamp<long long>(
                         std::llround((double) cfg.prefill_out_boost * 128.0), 1, 1023);
                 }
@@ -340,13 +396,66 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                         CastRouteEvent{ e.card, r->id, r->sink != nullptr });
                 }
             } else if (!in_think) {
+                bool fence_suspended = false;
+                if (use_fence_guard) {
+                    if (pos == committed_last) {
+                        fence_suspended = committed_fence.suspended();
+                    } else if (pos < committed_last) {
+                        /* Replayed committed output token (e.g., hybrid checkpoint replay):
+                         * advance incremental replay_fence cursor in O(L) total across the step. */
+                        const size_t upto = (size_t) std::max<int64_t>(0, pos - prompt_len);
+                        const size_t lim_oi = std::min(upto + 1, r->output.size());
+                        if (lim_oi < replay_fed) {
+                            replay_fence = initial_fence;
+                            replay_fed = output_start;
+                        }
+                        while (replay_fed < lim_oi) {
+                            replay_fence.feed_token(r->output[replay_fed], *cfg.fence_vocab);
+                            ++replay_fed;
+                        }
+                        fence_suspended = replay_fence.suspended();
+                    } else if (draft_toks && draft_len > 0) {
+                        if (first_draft_k < 0) first_draft_k = k;
+                        const int32_t d_idx = (int32_t)(k - first_draft_k);
+                        if (d_idx >= 0 && d_idx < draft_len) {
+                            if (!draft_par) {
+                                while (chain_fed <= d_idx) {
+                                    chain_fence.feed_token(draft_toks[chain_fed], *cfg.fence_vocab);
+                                    ++chain_fed;
+                                }
+                                fence_suspended = chain_fence.suspended();
+                            } else {
+                                /* Tree draft: walk parent chain back to root (0 = committed anchor),
+                                 * matching batch.cpp / cvec.h out-of-range fallback to chain parent. */
+                                int32_t anc[RAD_SCHED_MAX_SPEC];
+                                int na = 0;
+                                int32_t cur = d_idx;
+                                while (cur >= 0 && cur < draft_len && na < RAD_SCHED_MAX_SPEC) {
+                                    anc[na++] = cur;
+                                    int32_t p = draft_par[cur];
+                                    if (p < 0 || p >= cur + 1) p = cur;
+                                    if (p == 0) break;
+                                    cur = p - 1;
+                                }
+                                CastFenceState tree_fence = committed_fence;
+                                for (int ai = na - 1; ai >= 0; --ai)
+                                    tree_fence.feed_token(draft_toks[anc[ai]], *cfg.fence_vocab);
+                                fence_suspended = tree_fence.suspended();
+                            }
+                        } else {
+                            fence_suspended = committed_fence.suspended();
+                        }
+                    } else {
+                        fence_suspended = committed_fence.suspended();
+                    }
+                }
                 if (cfg.reroute_on_think_close && just_closed_think && pos == committed_last) {
                     phase = 6;
                     if (trace && in.cast_route_events) {
                         in.cast_route_events->push_back(CastRouteEvent{ e.card, r->id, false });
                     }
                 } else {
-                    phase = dec_base_phase;  /* 4 = OUTPUT */
+                    phase = fence_suspended ? 0 : dec_base_phase;  /* 0 = suspended inside code/tool block; 4 = OUTPUT */
                 }
             } else {
                 const int64_t extra = std::max<int64_t>(0, pos - committed_last);
@@ -366,8 +475,9 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                     phase = (tb < cfg.think_after) ? 2 : 3;
                 }
             }
-            const int32_t pt_bit = (cfg.per_token_route && phase != 0) ? 0x10 : 0;
-            const int32_t tl_bit = (phase != 0) ? post_tool_bit : 0;
+            if (phase == 0) continue; /* Leave exact 0 in out[k] for suspended / inactive rows */
+            const int32_t pt_bit = cfg.per_token_route ? 0x10 : 0;
+            const int32_t tl_bit = post_tool_bit;
             out[k] = ((scale_q8 & 0x3FF) << 20) | ((e.card & 0xFFF) << 8) | tl_bit | pt_bit | (phase & 0xF);
         }
     }

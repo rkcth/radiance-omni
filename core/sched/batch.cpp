@@ -1160,7 +1160,10 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
                     if (e.req->cvec_cond_slot3 >= 0) cvec_rows |= 16;
                 }
             }
-            if (e.req->use_cast) cvec_rows |= 8;
+            if (e.req->use_cast &&
+                !(e.req->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools)) {
+                cvec_rows |= 8;
+            }
         }
         /* Rotary position of each row at its own position (draft-head rows rotate at the index
          * they write, not the token they embed). Three planes of n_tok. */

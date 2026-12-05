@@ -9394,4 +9394,167 @@ TEST(oai_stop_token_ids_flushes_detokenizer_held_tail_bytes) {
     }
 }
 
+TEST(cast_guard1_oai_request_tool_and_schema_suppression) {
+    Fixture f;
+    ApiError e;
+
+    /* Plain chat -> Guard 1 does NOT suppress CAST steering. */
+    {
+        OaiRequest r;
+        CHECK_OK(parse_chat_request(R"json({"messages":[{"role":"user","content":"Write a poem"}]})json",
+                                    f.odeps(), f.limits(), &r, &e));
+        CHECK(!r.cast_suppress_steer);
+    }
+    /* Tools array present -> Guard 1 suppresses CAST steering. */
+    {
+        OaiRequest r;
+        CHECK_OK(parse_chat_request(
+            R"json({"messages":[{"role":"user","content":"Check file"}],
+                "tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]})json",
+            f.odeps(), f.limits(), &r, &e));
+        CHECK(r.tools_present);
+        CHECK(r.cast_suppress_steer);
+    }
+    /* Tool-role message in conversation history (even without tools[] on this turn) -> Guard 1 suppresses. */
+    {
+        OaiRequest r;
+        CHECK_OK(parse_chat_request(
+            R"json({"messages":[
+                {"role":"user","content":"Read foo.py"},
+                {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"foo.py\"}"}}]},
+                {"role":"tool","tool_call_id":"c1","content":"print(1)"},
+                {"role":"user","content":"Summarize what you saw"}]})json",
+            f.odeps(), f.limits(), &r, &e));
+        CHECK(!r.tools_present);
+        CHECK(r.cast_suppress_steer);
+    }
+    /* JSON schema response_format -> Guard 1 suppresses CAST steering. */
+    {
+        OaiRequest r;
+        CHECK_OK(parse_chat_request(
+            R"json({"messages":[{"role":"user","content":"Write a German poem as JSON"}],
+                "response_format":{"type":"json_schema","json_schema":{"name":"p","schema":{"type":"object"}}}})json",
+            f.odeps(), f.limits(), &r, &e));
+        CHECK(r.cast_suppress_steer);
+    }
+    /* Raw GBNF grammar -> Guard 1 suppresses CAST steering. */
+    {
+        OaiRequest r;
+        CHECK_OK(parse_chat_request(
+            R"json({"messages":[{"role":"user","content":"Pick yes or no"}],
+                "grammar":"root ::= \"yes\" | \"no\""})json",
+            f.odeps(), f.limits(), &r, &e));
+        CHECK(r.cast_suppress_steer);
+    }
+    /* response_format: json_object -> Guard 1 suppresses CAST steering. */
+    {
+        OaiRequest r;
+        CHECK_OK(parse_chat_request(
+            R"json({"messages":[{"role":"user","content":"Return JSON"}],
+                "response_format":{"type":"json_object"}})json",
+            f.odeps(), f.limits(), &r, &e));
+        CHECK(r.cast_suppress_steer);
+    }
+    /* Legacy function role / function_call history -> Guard 1 suppresses CAST steering. */
+    {
+        OaiRequest r;
+        CHECK_OK(parse_chat_request(
+            R"json({"messages":[
+                {"role":"user","content":"Check weather"},
+                {"role":"assistant","content":null,"function_call":{"name":"weather","arguments":"{}"}},
+                {"role":"function","name":"weather","content":"sunny"},
+                {"role":"user","content":"Summarize"}]})json",
+            f.odeps(), f.limits(), &r, &e));
+        CHECK(r.cast_suppress_steer);
+    }
+    /* /v1/completions: plain -> false; grammar -> true. */
+    {
+        OaiRequest r1, r2;
+        CHECK_OK(parse_completion_request(R"json({"prompt":"Once upon a time"})json",
+                                          f.odeps(), f.limits(), &r1, &e));
+        CHECK(!r1.cast_suppress_steer);
+        CHECK_OK(parse_completion_request(
+            R"json({"prompt":"Answer:","grammar":"root ::= \"ok\""})json",
+            f.odeps(), f.limits(), &r2, &e));
+        CHECK(r2.cast_suppress_steer);
+    }
+    /* /v1/responses: function_call_output history & text.format json_object -> Guard 1 suppresses. */
+    {
+        std::string chat;
+        CHECK_OK(responses_to_chat(
+            R"json({"input":[
+                {"type":"message","role":"user","content":"Read a.py"},
+                {"type":"function_call","call_id":"c1","name":"read_file","arguments":"{}"},
+                {"type":"function_call_output","call_id":"c1","output":"ok"}],
+                "text":{"format":{"type":"json_object"}}})json",
+            f.limits(), &chat, nullptr, &e));
+        OaiRequest r;
+        CHECK_OK(parse_chat_request(chat, f.odeps(), f.limits(), &r, &e));
+        CHECK(r.cast_suppress_steer);
+    }
+    /* /v1/messages (Anthropic): tool_use/tool_result history -> Guard 1 suppresses. */
+    {
+        std::string chat;
+        CHECK_OK(anthropic_to_chat(
+            R"json({"model":"test-model","max_tokens":16,"messages":[
+                {"role":"user","content":"Read a.py"},
+                {"role":"assistant","content":[{"type":"tool_use","id":"u1","name":"read","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"u1","content":"ok"}]}]})json",
+            f.limits(), &chat, nullptr, &e));
+        OaiRequest r;
+        CHECK_OK(parse_chat_request(chat, f.odeps(), f.limits(), &r, &e));
+        CHECK(r.cast_suppress_steer);
+    }
+    /* End-to-end Server::submit_all with CAST + embedded auto_refusal + route-coupled TTC:
+     * Guard-1 suppressed requests keep use_cast=true (force_close) AND auto_refusal
+     * (use_control_vector=true, cvec_cond_slot=0), propagate cast_continued_text, and bypass
+     * route-coupled TTC cleanly without hanging on a suppressed CastRouteEvent! */
+    {
+        Fixture f2(Fixture::Tweak{ [](ServerOptions& o, Deps& d) {
+            o.max_seqs = 4;
+            o.default_max_tokens = 32;
+            o.ttc.mode = TtcMode::Auto;
+            o.ttc.route_n = { 1, 3 };
+            o.ttc.route_names = { "neutral", "reason" };
+            d.control_vector.available        = [] { return true; };
+            d.control_vector.get_default      = [] { return true; };
+            d.control_vector.has_cast         = [] { return true; };
+            d.control_vector.has_auto_refusal = [] { return true; };
+            d.control_vector.has_cond_proj    = [] { return true; };
+            d.control_vector.cast_suppress_steer_on_tools = [] { return true; };
+            d.control_vector.cast_salt        = [] { return 0xabcdef0123456789ull; };
+        } });
+        f2.sched.cast_route = -2; /* no route event emitted on suppressed turn */
+        f2.sched.reply = R"({"ok":true})";
+
+        const HttpResponse r_json = f2.post("/v1/chat/completions", R"json({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"Return json"}],
+            "response_format":{"type":"json_object"}
+        })json");
+        CHECK_EQ(r_json.status, 200);
+        REQUIRE_EQ(f2.sched.seen.size(), 1u);
+        const Request& rq0 = f2.sched.seen[0];
+        CHECK(rq0.use_cast);                 /* Stage-2 force_close stays active! */
+        CHECK(rq0.cast_suppress_steer);      /* Guard 1 suppresses CAST steering */
+        CHECK(rq0.sp.use_control_vector);    /* auto_refusal stays active! */
+        CHECK_EQ(rq0.cvec_cond_slot, 0);     /* auto_refusal cond slot 0 wired! */
+
+        /* Assistant prefill (`continue_final_message`) propagates `cast_continued_text` onto Request. */
+        f2.sched.cast_route = 0;
+        f2.sched.reply = "x = 1\n```\nDone.";
+        const HttpResponse r_cont = f2.post("/v1/chat/completions", R"json({
+            "model":"test-model",
+            "messages":[
+                {"role":"user","content":"Code:"},
+                {"role":"assistant","content":"```python\n"}],
+            "continue_final_message":true
+        })json");
+        CHECK_EQ(r_cont.status, 200);
+        REQUIRE_EQ(f2.sched.seen.size(), 2u);
+        CHECK(!f2.sched.seen[1].cast_suppress_steer);
+        CHECK_EQ(f2.sched.seen[1].cast_continued_text, std::string("```python\n"));
+    }
+}
+
 RAD_TEST_MAIN()

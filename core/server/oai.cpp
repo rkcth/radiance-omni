@@ -2892,6 +2892,27 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     out->preserved_tokens    = render.preserved_tokens;
     out->parse_tools         = out->tools_present && render.parser != nullptr;
     RAD_TRY(parse_thinking_budget(b, d, lim, render, &out->sp, err));
+    {
+        bool has_tool_history = false;
+        for (const auto& m : messages) {
+            if (!m.is_object()) continue;
+            const std::string role = str_or(m, "role");
+            if (role == "tool" || role == "function") { has_tool_history = true; break; }
+            const auto tcit = m.find("tool_calls");
+            if (tcit != m.end() && tcit->is_array() && !tcit->empty()) {
+                has_tool_history = true;
+                break;
+            }
+            const auto fcit = m.find("function_call");
+            if (fcit != m.end() && fcit->is_object() && !fcit->empty()) {
+                has_tool_history = true;
+                break;
+            }
+        }
+        out->cast_suppress_steer =
+            out->tools_present || has_tool_history || !out->sp.grammar.empty() ||
+            !opt.grammar.empty() || !opt.json_schema.empty();
+    }
 
     /* The format's end-of-turn markers join the caller's stop strings; both end generation with
      * `finish_reason: "stop"` (sink.cpp). n_client_stops records where the caller's end. */
@@ -3120,6 +3141,7 @@ int parse_completion_request(const std::string& body, const OaiDeps& d, const Oa
         if (p.tokens.size() > longest) longest = p.tokens.size();
     }
     RAD_TRY(clamp_max_tokens(longest, lim, "prompt", out, err));
+    out->cast_suppress_steer = !out->sp.grammar.empty();
     return RAD_OK;
 }
 

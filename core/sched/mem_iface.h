@@ -513,11 +513,14 @@ struct KVBinding final : IKVManager {
     bool checkpoint_held(int32_t slot) const override { return m->checkpoint_held(slot); }
 };
 
+inline constexpr uint64_t kCastSuppressSalt = 0x544f4f4c53555050ull;
+
 /* Content keys for a request's media runs. Placeholder ids are identical for every picture, so
  * the prefix cache also hashes each run's item content key (core/mm, over the processed patches)
  * and segment: the same picture at the same place hits, two pictures never alias. */
 inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
-                       uint64_t control_vector_salt = 0) {
+                       uint64_t control_vector_salt = 0,
+                       bool cast_suppress_steer_on_tools = false) {
     out->clear();
     /* The runtime LoRA adapter is part of every block's key: KV written under an adapter is not
      * the base's. It enters the chain as one span over the whole sequence, keyed by the adapter's
@@ -539,10 +542,17 @@ inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
      * place of the deployment's. */
     if (r.cvec_salt != 0) control_vector_salt = r.cvec_salt;
     if (control_vector_salt != 0 && (r.sp.use_control_vector || r.use_cast)) {
+        uint64_t eff_salt = control_vector_salt;
+        /* Separate KV prefix-cache identity for Guard-1 tool/schema-suppressed turns so unsteered
+         * prefill KV blocks never alias steered CAST prefill KV blocks (applies uniformly to both
+         * Server and direct Engine/Scheduler callers, and only when Guard 1 is enabled). */
+        if (r.use_cast && r.cast_suppress_steer && cast_suppress_steer_on_tools) {
+            eff_salt = ((eff_salt ^ kCastSuppressSalt) * 0x9e3779b97f4a7c15ull) | 1ull;
+        }
         MMContentKey k;
         k.tok_begin = 0;
         k.tok_end = INT32_MAX;
-        k.hash = control_vector_salt ^ 0x43455643ull;   /* "CVEC" */
+        k.hash = eff_salt ^ 0x43455643ull;   /* "CVEC" */
         out->push_back(k);
     }
     if (!r.media) return;
@@ -567,18 +577,19 @@ struct PCBinding final : IPrefixCache {
      * the cache stores hidden states' consequences. Per request, not per cache: two sequences of one
      * step may differ. */
     uint64_t salt_id = 0;
+    bool     cast_suppress_steer_on_tools = false;
     /* Scratch for a request's media keys, reused so a text request's lookup allocates nothing. */
     mutable std::vector<MMContentKey> mm_;
     explicit PCBinding(PC* p) : m(p) {}
 
     CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* out,
                     const HitCap* cap) const override {
-        media_keys(r, &mm_, salt_id);
+        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools);
         /* r.id: the admission takes its conversation's snapshots over. */
         return m->lookup(r.prompt, mm_, out, cap, r.id);
     }
     int32_t probe_hit(const Request& r) const override {
-        media_keys(r, &mm_, salt_id);
+        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools);
         return m->probe_hit_tokens(r.prompt, mm_);
     }
     uint64_t cache_generation() const override { return m->cache_generation(); }
@@ -598,7 +609,7 @@ struct PCBinding final : IPrefixCache {
     }
     void set_preserve_tail_attn(bool on) override { m->set_preserve_tail_attn(on); }
     bool has_restorable(const Request& r, uint64_t salt) const {
-        media_keys(r, &mm_, salt);
+        media_keys(r, &mm_, salt, cast_suppress_steer_on_tools);
         return m->has_off_device_prefix(r.prompt, mm_);
     }
     /* The entries restore_fn brings back, in chain order: the whole chain if the pool can be made
@@ -611,7 +622,7 @@ struct PCBinding final : IPrefixCache {
     std::vector<BlockHash> restore_plan(const Request& r, uint64_t salt, bool whole_only = false,
                                         RestoreResult* res = nullptr) {
         if (res) *res = RestoreResult::Whole;
-        media_keys(r, &mm_, salt);
+        media_keys(r, &mm_, salt, cast_suppress_steer_on_tools);
         std::vector<BlockHash> want = m->restorable_from(r.prompt, mm_);
         const int64_t need = (int64_t)want.size() - m->restore_room();
         if (need <= 0) return want;
@@ -631,7 +642,7 @@ struct PCBinding final : IPrefixCache {
     }
     void begin_step() override { m->begin_step(); }
     void hold(const Request& r) override {
-        media_keys(r, &mm_, salt_id);
+        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools);
         m->hold(r.id, r.prompt, mm_);
     }
     void release(const Request& r) override { m->release(r.id); }
@@ -649,7 +660,7 @@ struct PCBinding final : IPrefixCache {
         if (n_tokens > (int64_t)toks.size()) n_tokens = (int64_t)toks.size();
         /* r.id is the session, the same id reserve_checkpoint keys its snapshots by.
          * The slot rides along so the session row knows which adapter answered last. */
-        media_keys(r, &mm_, salt_id);
+        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools);
         return m->insert(r.id, toks, mm_, blocks, n_tokens, r.session_label, r.lora_slot);
     }
     /* Installed by the engine when the idle tiers are on: lands every pending host copy now and
@@ -719,7 +730,7 @@ private:
     /* The chain reserve_checkpoint and commit_checkpoint both key on; shared so they cannot
      * drift apart. */
     BlockHash prefix_hash(const Request& r, int64_t pos) const {
-        media_keys(r, &mm_, salt_id);
+        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools);
         const int64_t bs = m->block_size();
         BlockHash h{};
         if (bs <= 0) return h;

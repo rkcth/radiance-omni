@@ -1044,6 +1044,7 @@ private:
     float*                         cast_pid_scores_h_ = nullptr; /* pinned [kCastPerTokCap * kCastMaxTokenGates] */
     float*                         cast_pid_state_h_  = nullptr; /* pinned [kCastMaxSeqSlots * kCastMaxTokenGates * 2] */
     std::vector<float>             cast_pid_last_u_;             /* host [kCastMaxSeqSlots * kCastMaxTokenGates] committed u */
+    std::array<uint64_t, kCastMaxSeqSlots> cast_pid_card_seq_{}; /* seq id that owns each card's PID state */
     int64_t                        cast_pid_copied_rows_ = 0;
     int  cast_pid_probe_issue(const RadBatch* b);
     int  cast_pid_commit_step(const StepPlan& plan, const StepOut& so,

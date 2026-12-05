@@ -1283,6 +1283,8 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.cast_prefill_suffix_k  = cv.cast_prefill_suffix_k;
             table.cast_reroute_on_think_close = cv.cast_reroute_on_think_close;
             table.cast_per_token_route = cv.cast_per_token_route;
+            table.cast_suppress_steer_on_tools = cv.cast_suppress_steer_on_tools;
+            table.cast_suspend_in_code_fences  = cv.cast_suspend_in_code_fences;
             table.cast_min_margin   = cv.cast_min_margin;
             table.cast_soft_margin  = cv.cast_soft_margin;
             table.cast_top2_min_score = cv.cast_top2_min_score;
@@ -1926,6 +1928,11 @@ int Engine::declare() {
             cfg.prefill_suffix_k = cvec_.cast_prefill_suffix_k;
             cfg.reroute_on_think_close = cvec_.cast_reroute_on_think_close;
             cfg.per_token_route = cvec_.cast_per_token_route;
+            cfg.suppress_steer_on_tools = cvec_.cast_suppress_steer_on_tools;
+            cfg.suspend_in_code_fences = cvec_.cast_suspend_in_code_fences;
+            if (cfg.suspend_in_code_fences && vocab_) {
+                cfg.fence_vocab = cast_build_fence_vocab(vocab_);
+            }
             cfg.post_tool_token = cvec_.cast_post_tool_token;
             cfg.report_route_to_sink =
                 !cfg_.ttc.route_n.empty() || cvec_.has_cast_ttc_route_n();

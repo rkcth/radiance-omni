@@ -1482,8 +1482,18 @@ int Engine::issue_ahead(const RadBatch** out) {
     *out = nullptr;
     if (!pipelining_) return RAD_OK;
     /* Commit-only CAST PID token gates and Stage-2 </think> exit read committed state after
-     * sched_.commit(res), so the next step waits for commit rather than issuing ahead. */
+     * sched_.commit(res). Opt-in Guard-2 fence tracking only skips issue-ahead on non-tree steps
+     * that actually carry an active, unsuppressed CAST sequence (leaving non-CAST, Guard-1 tool
+     * traffic, and legacy bundles at full pipelining). */
     if (cvec_.has_cast_gates() || cvec_.has_think_exit()) return RAD_OK;
+    if (!tree_ && cvec_.has_cast() && cast_cfg_.suspend_in_code_fences) {
+        for (const StepEntry& e : sched_.plan().e) {
+            if (e.req && e.req->use_cast &&
+                !(e.req->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools)) {
+                return RAD_OK;
+            }
+        }
+    }
     /* A flex release or a quiet window waits for a step boundary with nothing in flight. */
     if (flex_pending_.load(std::memory_order_acquire) || quiet_pending_.load(std::memory_order_acquire))
         return RAD_OK;
@@ -2182,9 +2192,10 @@ int Engine::cast_pid_commit_step(const StepPlan& plan, const StepOut& so,
             const int card = e.card;
             float* card_st = cast_pid_state_h_ + (size_t)(card * kCastMaxTokenGates * 2);
             float* card_u  = cast_pid_last_u_.data() + (size_t)(card * kCastMaxTokenGates);
-            if (e.is_prefill && e.ctx_len == 0) {
+            if ((e.is_prefill && e.ctx_len == 0) || cast_pid_card_seq_[(size_t) card] != e.seq) {
                 std::memset(card_st, 0, (size_t)(kCastMaxTokenGates * 2) * sizeof(float));
                 std::memset(card_u,  0, (size_t)(kCastMaxTokenGates) * sizeof(float));
+                cast_pid_card_seq_[(size_t) card] = e.seq;
                 dirty = true;
             }
             const int avail = (int) std::min<int64_t>(n_tok, cast_pid_copied_rows_ - row_base);
@@ -2204,6 +2215,7 @@ int Engine::cast_pid_commit_step(const StepPlan& plan, const StepOut& so,
             if (i < so.eos.size() && so.eos[i] && !(e.req && e.req->ignore_eos)) {
                 std::memset(card_st, 0, (size_t)(kCastMaxTokenGates * 2) * sizeof(float));
                 std::memset(card_u,  0, (size_t)(kCastMaxTokenGates) * sizeof(float));
+                cast_pid_card_seq_[(size_t) card] = 0;
                 dirty = true;
             }
         }
@@ -2261,8 +2273,11 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
                 ? cvec_.cast_gates[(size_t) cfg.pid_gate_index].u_max
                 : 1.0f;
         float pid_u = 0.0f;
-        if (cfg.pid_gate_index >= 0 && e.card >= 0 && e.card < kCastMaxSeqSlots &&
-            !cast_pid_last_u_.empty()) {
+        const bool guard1_suppressed =
+            r->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools;
+        if (!guard1_suppressed && cfg.pid_gate_index >= 0 && e.card >= 0 &&
+            e.card < kCastMaxSeqSlots && !cast_pid_last_u_.empty() &&
+            cast_pid_card_seq_[(size_t) e.card] == e.seq) {
             const size_t u_idx = (size_t)(e.card * kCastMaxTokenGates + cfg.pid_gate_index);
             if (u_idx < cast_pid_last_u_.size()) pid_u = cast_pid_last_u_[u_idx];
         }
@@ -3737,7 +3752,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
      * that runs with the projection on never adopts a block or a linear-state snapshot produced
      * without it, or the other way round. Zero with no vector loaded, and then every chain hashes
      * exactly as it did before the feature existed. */
-    static_cast<PCBinding<PrefixCache>*>(pc_iface_.get())->salt_id = cvec_salt_;
+    auto* pc_bind = static_cast<PCBinding<PrefixCache>*>(pc_iface_.get());
+    pc_bind->salt_id = cvec_salt_;
+    pc_bind->cast_suppress_steer_on_tools = cast_cfg_.suppress_steer_on_tools;
     /* The restore path, installed only when the tiers are on. The scheduler calls it before the
      * admission lookup without knowing about tiers, so it is a callable rather than an include in
      * core/sched.
@@ -4696,6 +4713,9 @@ int Engine::run_server() {
         d.control_vector.has_cond_proj = [this] { return !cvec_slotted() && cvec_.has_condition(); };
         d.control_vector.has_cast    = [this] { return cvec_.has_cast(); };
         d.control_vector.has_auto_refusal = [this] { return cvec_.has_auto_refusal(); };
+        d.control_vector.cast_suppress_steer_on_tools = [this] {
+            return cast_cfg_.suppress_steer_on_tools;
+        };
         d.control_vector.cast_salt   = [this] { return cvec_.cast_salt; };
         d.control_vector.json        = [this] { return cvec_json(); };
         if (cvec_slotted()) {

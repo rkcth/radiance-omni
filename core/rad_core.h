@@ -1081,6 +1081,14 @@ struct Request {
      * manual overrides like ["refusal", "prose-spare", "custom"] never trigger CAST, while
      * ["refusal", "auto"] composes both. */
     bool                 use_cast = false;
+    /* Deterministic Guard 1: when tools, tool-role history, or a grammar/JSON schema is active,
+     * suppress CAST routing & style steering (d_cast_on_rows emits 0) while keeping
+     * `use_cast = true` so Stage-2 force_close (`stage_think_exit_rows`) and global `auto_refusal`
+     * remain 100% active. */
+    bool                 cast_suppress_steer = false;
+    /* Optional assistant-prefill text (`continue_final_message`) so Guard 2 initializes its
+     * markdown code-fence / <tool_call> state to match any open fence in the prefilled prefix. */
+    std::string          cast_continued_text;
     /* Effective reasoning effort (e.g. "low", "medium", "high", "xhigh") for per-effort
      * Stage-2 zero-KV </think> exit resolution (empty => base think_exit). */
     std::string          reasoning_effort;
