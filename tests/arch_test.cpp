@@ -10902,21 +10902,40 @@ TEST(qwen35_fp8_steps_lint_clean_with_a_dflash2_drafter) {
     lint_qwen35_fp8_family(qwen35_fp8::declare, qwen35_fp8::step, mk.meta(), 7, true, 8);
 }
 
-/* Qwen3.8's DFlash2 drafter has head_dim 128, outside every qkv_norm_rope_kv_store a library serves
- * (libr4d's: 256 to 512), and an op declared for a shape that resolves to no device kernel refuses
- * startup whether or not it is issued. So the block declares no prologue fold for it, and each pass
- * keeps its norm, rope and kv_store chain; the residual adds, which add_rmsnorm serves at n_embd,
- * still fold, two a layer. */
+/* Qwen3.8's DFlash2 drafter has head_dim 128, which libr4d/libhalo/libbw serve for bf16/i8 KV via
+ * RAD_OP_OPT (2 layers x query + context = 4 folds) and fall back cleanly when refused or for fp8
+ * KV outside the served span; the residual adds, which add_rmsnorm serves at n_embd, still fold,
+ * two a layer. */
 TEST(qwen35_fp8_dflash2_head_128_drafter_declares_no_prologue_fold) {
     MetaKV mk = with_dflash2(q35fp8_meta());
-    RadBuilder b;
-    RadBuildCtx ctx = spec_ctx(0, 1, 7);
-    REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
-    int folds_128 = 0;
-    for (const auto& o : b.ops)
-        if (o.op == "qkv_norm_rope_kv_store" && pint(&o, "head_dim") == 128) ++folds_128;
-    CHECK_EQ(folds_128, 0);
-    CHECK_EQ(count_op(b, "add_rmsnorm"), 2 * 2);
+    auto count_folds_128 = [](const RadBuilder& b) {
+        int n = 0;
+        for (const auto& o : b.ops)
+            if (o.op == "qkv_norm_rope_kv_store" && pint(&o, "head_dim") == 128) ++n;
+        return n;
+    };
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_folds_128(b), 4);
+        CHECK_EQ(count_op(b, "add_rmsnorm"), 2 * 2);
+    }
+    {
+        RadBuilder b;
+        b.refuse.insert("qkv_norm_rope_kv_store");
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_folds_128(b), 0);
+        CHECK_EQ(count_op(b, "add_rmsnorm"), 2 * 2);
+    }
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        ctx.kv_dtype = RAD_F8E4M3;
+        REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_folds_128(b), 0);
+    }
 }
 
 /* qwen35_bf16 declares the same drafter for a bf16 container converted with --draft-model, beside
@@ -14587,13 +14606,13 @@ struct ArchCases {
             nullptr, 3, { "ar_rmsnorm_quant_fp8" }, 0x91408682a38a1754ull);
         add("qwen35_fp8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return qwen35_fp8::declare(b, q35df.meta(), &c); },
-            qwen35_fp8::step, 7, {}, 0x60d33ded99aa451eull);
+            qwen35_fp8::step, 7, {}, 0xf635dff76cc2fd82ull);
         add("qwen35_w8a8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            qwen35_w8a8::step, 7, {}, 0x570d3bc8fc15f701ull);
+            qwen35_w8a8::step, 7, {}, 0x9794eef0653ee1ebull);
         add("qwen35_w8a8 + DFlash2, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0x6c5267846652829full);
+            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0xefa5200a89565935ull);
         add("qwen35moe_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35moe_fp8::declare(b, q35moe.meta(), &c); },
             qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);
