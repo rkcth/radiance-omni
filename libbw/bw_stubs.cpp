@@ -184,6 +184,10 @@ BW_WEAK_STUB(bw_rad_ar_rmsnorm)
 BW_WEAK_STUB(bw_rad_lora_shrink)
 BW_WEAK_STUB(bw_rad_lora_expand)
 BW_WEAK_STUB(bw_rad_lora_expand_mm)
+BW_WEAK_STUB(bw_rad_mtp_couple_propose)
+BW_WEAK_STUB(bw_rad_mtp_couple_verify)
+BW_WEAK_STUB(bw_rad_dflash_couple_propose)
+BW_WEAK_STUB(bw_rad_mtp_trav_verify)
 
 extern "C" __attribute__((weak)) int bw_rad_ar_init(const RadParam*, int, int, int, void** state) {
     if (state) *state = nullptr;

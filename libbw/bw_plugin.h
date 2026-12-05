@@ -295,6 +295,12 @@ int     bw_rad_lora_shrink                (const RadArgs*, RadStream);
 int     bw_rad_lora_expand                (const RadArgs*, RadStream);
 int     bw_rad_lora_expand_mm             (const RadArgs*, RadStream);
 
+/* Speculative maximal-coupling kernels (bw_spechub.cu) */
+int     bw_rad_mtp_couple_propose         (const RadArgs*, RadStream);
+int     bw_rad_mtp_couple_verify          (const RadArgs*, RadStream);
+int     bw_rad_dflash_couple_propose      (const RadArgs*, RadStream);
+int     bw_rad_mtp_trav_verify            (const RadArgs*, RadStream);
+
 /* ================================================================== operand shape hooks */
 int bw_shape_rmsnorm               (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_rmsnorm_add           (const RadParam*, int, int, RadOpdDesc*);
@@ -445,6 +451,12 @@ int bw_shape_lora_expand_mm        (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_all_reduce            (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_ar_rmsnorm            (const RadParam*, int, int, RadOpdDesc*);
 int bw_fuse_ar_rmsnorm             (const RadParam*, int, uint64_t, int, RadFuseStep*);
+
+/* Speculative maximal-coupling shape hooks */
+int bw_shape_mtp_couple_propose    (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_mtp_couple_verify     (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_dflash_couple_propose (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_mtp_trav_verify       (const RadParam*, int, int, RadOpdDesc*);
 
 #ifdef __cplusplus
 }

@@ -44,6 +44,7 @@ set(BW_CUDA_SRCS
   bw_sparse_kv.cu
   bw_ar.cu
   bw_lora.cu
+  bw_spechub.cu
 )
 
 if(RAD_CUDA_FOUND)
@@ -70,6 +71,9 @@ if(RAD_CUDA_FOUND)
   # hot GEMM/quant loops use explicit fmaf() where FMA is desired.
   target_compile_options(libbw PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3;--expt-extended-lambda;--fmad=false;--ftz=false;--prec-div=true;--prec-sqrt=true>)
+  # Pin strict IEEE FP64/FP32 non-contraction explicitly on bw_spechub.cu (bit-exact traversal).
+  set_source_files_properties(bw_spechub.cu PROPERTIES
+    COMPILE_OPTIONS "--fmad=false;--ftz=false;--prec-div=true;--prec-sqrt=true")
 
   install(TARGETS libbw LIBRARY DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/kernels)
 

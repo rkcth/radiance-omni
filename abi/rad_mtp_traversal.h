@@ -87,7 +87,7 @@
 
 /* A host build with FMA enabled must not contract the exponential's products into its sums: the
  * device does not (-ffp-contract=off), and the masses have to be the same bits. */
-#if defined(__GNUC__) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__)
 #define RAD_TRAV_STRICT __attribute__((optimize("fp-contract=off")))
 #else
 #define RAD_TRAV_STRICT

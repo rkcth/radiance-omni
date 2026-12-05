@@ -481,6 +481,10 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     }
     dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, dc.steps()});
 
+    if (ctx->draft_coupling) {
+        RAD_ARCH_TRY(Dflash2::declare_coupling(b, nm, dg, dc, &dw, /*note_coupled=*/true));
+    }
+
     RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, "draft",
                               nm.ckpt("lm_head.weight"), dw));
     m.have_df = true;

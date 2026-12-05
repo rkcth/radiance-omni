@@ -17,6 +17,10 @@
 #include "rad_abi.h"
 #include "rad_plugin.h"
 #include "rad_sample.h"
+#include "rad_spechub.h"
+#include "rad_mtp_rrs.h"
+#include "rad_mtp_block.h"
+#include "rad_mtp_traversal.h"
 #include "bw_iqr.h"
 
 #if defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA
@@ -5773,6 +5777,7 @@ void test_wave_b1_gdn(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
             }
             report(gc.lbl, op, ok && worst <= 1.0, worst, 1.0);
         }
+
         /* 11f-k128-ext. Cover ALL remaining <SDT, ANCHOR, HAS_CONV> no-spill GDN instantiations:
          *   - <0,1,0> anchor_f32 + dup_f + act="sigmoid" + RAD_I8 oq/osc
          *   - <0,1,1> conv_anchor_f32 + cb + RAD_I8 oq/osc
@@ -10046,6 +10051,522 @@ void test_collectives(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
            "ar_rmsnorm", ar_rms_ok && n_ar_rms == 8, (ar_rms_ok && n_ar_rms == 8) ? 0.0 : 1.0, 0.0);
 }
 
+/* ================================================================== Speculative coupling (bw_spechub) */
+void test_spechub_ops(const LoadedPlugin& bw, cudaStream_t s) {
+    const uint32_t saved_rng = g_rng;
+    g_rng = 0xC001C0DEu;
+    const RadTensor empty {};
+
+    /* 1. mtp_couple_propose: mixed mode=1 valid, mode=0 greedy, card mismatch -> status=-1 */
+    {
+        const int64_t M = 6, vocab = 248320, rounds = 4, round = 3;
+        std::vector<int32_t> hidx0(static_cast<size_t>(M * 8));
+        std::vector<float>   hval(static_cast<size_t>(M * 8));
+        std::vector<int32_t> hcard(static_cast<size_t>(M));
+        std::vector<uint32_t> hdraw(static_cast<size_t>(M * RAD_MTP_COUPLE_DRAW_WORDS), 0);
+        for (int64_t r = 0; r < M; ++r) {
+            hcard[static_cast<size_t>(r)] = static_cast<int32_t>(r);
+            for (int k = 0; k < 8; ++k) {
+                hidx0[static_cast<size_t>(r * 8 + k)] = static_cast<int32_t>((r * 37 + k * 911 + 17) % vocab);
+                hval[static_cast<size_t>(r * 8 + k)]  = 3.0f - 0.35f * static_cast<float>(k) + rand_f32(0.1f);
+            }
+            RadMtpCoupleDraw d {};
+            d.seed = 0x123456789ABCDEF0ull + static_cast<uint64_t>(r * 13);
+            d.base = static_cast<uint64_t>(100 + r);
+            d.seq  = static_cast<uint32_t>(r + 1);
+            d.card = (r == 4) ? static_cast<int32_t>(r + 99) : static_cast<int32_t>(r);
+            d.mode = (r == 2) ? 0 : 1;
+            std::memcpy(hdraw.data() + static_cast<size_t>(r * RAD_MTP_COUPLE_DRAW_WORDS), &d, sizeof(d));
+        }
+
+        /* Host oracle via abi/rad_spechub.h */
+        std::vector<int32_t>  hidx_r = hidx0, hidx_b = hidx0;
+        std::vector<uint32_t> hst_r(static_cast<size_t>(rounds * M * RAD_MTP_COUPLE_STATE_WORDS), 0);
+        std::vector<uint32_t> hst_b(hst_r.size(), 0);
+        for (int64_t r = 0; r < M; ++r) {
+            RadMtpCoupleState st {};
+            std::memcpy(&st.draw, hdraw.data() + static_cast<size_t>(r * RAD_MTP_COUPLE_DRAW_WORDS), sizeof(st.draw));
+            int32_t* row_idx = hidx_r.data() + static_cast<size_t>(r * 8);
+            st.round = static_cast<int>(round);
+            st.x     = row_idx[0];
+            for (int i = 0; i < 8; ++i) st.ids[i] = -1;
+            if (st.draw.mode == 1) {
+                st.status = -1;
+                if (st.draw.card == hcard[static_cast<size_t>(r)] &&
+                    rad_mtp_couple_build_q(row_idx, hval.data() + static_cast<size_t>(r * 8), vocab, &st)) {
+                    const double u = rad_spechub_uniform(st.draw.seed, st.draw.base,
+                                                         RAD_MTP_COUPLE_KEY_DRAFT + static_cast<uint64_t>(round));
+                    st.x      = st.ids[rad_mtp_couple_pick(st, u)];
+                    st.status = 1;
+                    row_idx[0] = st.x;
+                } else {
+                    st.count = 0;
+                    for (int i = 0; i < 8; ++i) { st.ids[i] = -1; st.q[i] = 0.0; }
+                }
+            }
+            const size_t off = static_cast<size_t>(((round - 1) * M + r) * RAD_MTP_COUPLE_STATE_WORDS);
+            std::memcpy(hst_r.data() + off, &st, sizeof(st));
+        }
+
+        if (g_dry_run) {
+            report("bw_mtp_couple_propose(M6+mixed)", "mtp_couple_propose",
+                   bw.find_kernel("bw_mtp_couple_propose") != nullptr, 0.0, 1e-13);
+        } else {
+            DevBuf didx(hidx_b.size() * 4), dval(hval.size() * 4), dcard(hcard.size() * 4),
+                   ddraw(hdraw.size() * 4), dst(hst_b.size() * 4);
+            bool ok = didx.upload(hidx_b.data()) && dval.upload(hval.data()) &&
+                      dcard.upload(hcard.data()) && ddraw.upload(hdraw.data()) && dst.upload(hst_b.data());
+            RadParam p[] = { P_I("M", M), P_I("n_vocab", vocab), P_I("round", round), P_I("max_rounds", rounds) };
+            RadTensor bt[] = {
+                make_2d(didx.ptr, RAD_I32, M, 8),
+                make_2d(dval.ptr, RAD_F32, M, 8),
+                make_1d(dcard.ptr, RAD_I32, M),
+                make_2d(ddraw.ptr, RAD_U32, M, RAD_MTP_COUPLE_DRAW_WORDS),
+                make_3d(dst.ptr, RAD_U32, rounds, M, RAD_MTP_COUPLE_STATE_WORDS),
+            };
+            RadArgs ba { bt, 5, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_mtp_couple_propose", ba, s) &&
+                 didx.download(hidx_b.data()) && dst.download(hst_b.data());
+            double max_q_err = 0.0;
+            bool exact = ok && (hidx_r == hidx_b);
+            for (int64_t r = 0; r < M && exact; ++r) {
+                const size_t off = static_cast<size_t>(((round - 1) * M + r) * RAD_MTP_COUPLE_STATE_WORDS);
+                RadMtpCoupleState sr {}, sb {};
+                std::memcpy(&sr, hst_r.data() + off, sizeof(sr));
+                std::memcpy(&sb, hst_b.data() + off, sizeof(sb));
+                if (sr.status != sb.status || sr.round != sb.round || sr.count != sb.count || sr.x != sb.x)
+                    exact = false;
+                for (int i = 0; i < 8; ++i) {
+                    if (sr.ids[i] != sb.ids[i]) exact = false;
+                    max_q_err = std::max(max_q_err, std::fabs(sr.q[i] - sb.q[i]));
+                }
+            }
+            report("bw_mtp_couple_propose(M6+mixed)", "mtp_couple_propose",
+                   exact && max_q_err <= 1e-13, max_q_err, 1e-13);
+        }
+    }
+
+    /* 2. mtp_couple_verify: row-wise, RRS (nkids=3), Rheo (scheme=2), Block Verify (blk=4),
+     *    tested at n_cand in {64, 1024 (production 8-pass CTA!), 1100 (wide serial + rank2 token)} */
+    {
+        const int64_t nc_list[3] = { 64, 1024, 1100 };
+        const char*   lbl_list[3] = {
+            "bw_mtp_couple_verify(nc64+rrs+rheo+blk4)",
+            "bw_mtp_couple_verify(nc1024_prod+blk4)",
+            "bw_mtp_couple_verify(wide_nc1100+rank2)",
+        };
+        for (int pass = 0; pass < 3; ++pass) {
+            const int64_t M = 8;
+            const int64_t nc = nc_list[pass];
+            const int64_t vocab = 248320;
+            const char* lbl = lbl_list[pass];
+            std::vector<int32_t>  hidx(static_cast<size_t>(M * nc), -1);
+            std::vector<float>    hval(static_cast<size_t>(M * nc), -std::numeric_limits<float>::infinity());
+            std::vector<uint32_t> hpar(static_cast<size_t>(M * 24), 0);
+            std::vector<uint32_t> hst(static_cast<size_t>(M * RAD_MTP_COUPLE_STATE_WORDS), 0);
+            std::vector<int32_t>  htok_r(static_cast<size_t>(M), 777), htok_b(static_cast<size_t>(M), 777);
+
+            for (int64_t r = 0; r < M; ++r) {
+                const int live_n = (pass == 0) ? 24 : 48;
+                for (int j = 0; j < live_n; ++j) {
+                    /* Spread live slots across ALL 128-wide CTA passes (and into [1024, 1100) on pass 2)! */
+                    const int slot = (pass == 0) ? (j * 2 + (j & 1))
+                                                 : ((pass == 1) ? (j * 21 + (j & 3)) : (j * 23 + (j & 3)));
+                    if (slot < nc) {
+                        hidx[static_cast<size_t>(r * nc + slot)] = static_cast<int32_t>(100 + j * 13 + (r * 7));
+                        hval[static_cast<size_t>(r * nc + slot)] = 4.0f - 0.12f * static_cast<float>(j) + rand_f32(0.05f);
+                    }
+                }
+                const bool in_blk = (r >= 4 && r < 8);
+                RadSampleParams sp {};
+                sp.seed  = in_blk ? 0xBEEF42ull : (0xAAAA0000ull + static_cast<uint64_t>(r));
+                sp.pos   = in_blk ? static_cast<uint64_t>(50 + (r - 4)) : static_cast<uint64_t>(10 + r);
+                sp.flags = (r == 3) ? RAD_SP_GREEDY : 0u;
+                std::memcpy(hpar.data() + static_cast<size_t>(r * 24), &sp, sizeof(sp));
+
+                RadMtpCoupleState st {};
+                st.draw.seed = sp.seed;
+                st.draw.base = 10;
+                st.draw.seq  = in_blk ? 99u : static_cast<uint32_t>(r + 1);
+                st.draw.card = 0;
+                st.draw.mode = 1;
+                st.pos    = sp.pos;
+                st.round  = in_blk ? static_cast<int>(r - 4 + 1) : 1;
+                st.status = 1;
+                st.blk    = in_blk ? 4 : 0;
+                st.nkids  = (r == 1) ? 3 : ((r == 2) ? 2 : 0);
+                st.scheme = (r == 2) ? 2 : 0;
+                int32_t qids[8];
+                float   qval[8];
+                for (int k = 0; k < 8; ++k) {
+                    qids[k] = static_cast<int32_t>(100 + k * 13 + (r * 7));
+                    qval[k] = 3.5f - 0.3f * static_cast<float>(k);
+                }
+                rad_mtp_couple_build_q(qids, qval, vocab, &st);
+                st.x = st.ids[0];
+                std::memcpy(hst.data() + static_cast<size_t>(r * RAD_MTP_COUPLE_STATE_WORDS), &st, sizeof(st));
+            }
+
+            /* Host oracle */
+            for (int64_t r = 0; r < M; ++r) {
+                RadMtpCoupleState st {};
+                RadSampleParams   sp {};
+                std::memcpy(&st, hst.data() + static_cast<size_t>(r * RAD_MTP_COUPLE_STATE_WORDS), sizeof(st));
+                std::memcpy(&sp, hpar.data() + static_cast<size_t>(r * 24), sizeof(sp));
+                if (st.status != 1 || (sp.flags & RAD_SP_GREEDY) || st.draw.seed != sp.seed ||
+                    st.pos != sp.pos || !rad_mtp_couple_state_valid(st, vocab))
+                    continue;
+                if (st.blk >= 1) {
+                    if (st.round != 1 || r + st.blk > M) continue;
+                    RadMtpCoupleState bst[RAD_MTP_BLOCK_MAX];
+                    RadBlockRow       brows[RAD_MTP_BLOCK_MAX];
+                    for (int i = 0; i < st.blk; ++i) {
+                        std::memcpy(&bst[i], hst.data() + static_cast<size_t>((r + i) * RAD_MTP_COUPLE_STATE_WORDS), sizeof(st));
+                        brows[i] = RadBlockRow { hidx.data() + static_cast<size_t>((r + i) * nc),
+                                                 hval.data() + static_cast<size_t>((r + i) * nc), nc, 0, 0.0f };
+                        rad_mtp_block_scan(&brows[i], vocab);
+                    }
+                    int tau = 0; int32_t y = -1;
+                    if (rad_mtp_block_decide(bst, brows, st.blk, sp.seed, sp.pos, &tau, &y)) {
+                        for (int i = 0; i < tau; ++i) htok_r[static_cast<size_t>(r + i)] = bst[i].x;
+                        if (tau < st.blk) htok_r[static_cast<size_t>(r + tau)] = y;
+                    }
+                    continue;
+                }
+                int32_t out = -1;
+                if (st.scheme != 0) {
+                    if (rad_mtp_rrs_decide_rheo(st, hidx.data() + static_cast<size_t>(r * nc),
+                                                hval.data() + static_cast<size_t>(r * nc), nc, vocab,
+                                                sp.seed, sp.pos, &out))
+                        htok_r[static_cast<size_t>(r)] = out;
+                } else if (st.nkids >= 2) {
+                    if (rad_mtp_rrs_decide(st, hidx.data() + static_cast<size_t>(r * nc),
+                                           hval.data() + static_cast<size_t>(r * nc), nc, vocab,
+                                           sp.seed, sp.pos, &out))
+                        htok_r[static_cast<size_t>(r)] = out;
+                } else {
+                    if (rad_mtp_couple_decide(st, hidx.data() + static_cast<size_t>(r * nc),
+                                              hval.data() + static_cast<size_t>(r * nc), nc, vocab,
+                                              rad_spechub_uniform(sp.seed, sp.pos, RAD_SAMPLE_KEY_ACCEPT),
+                                              rad_spechub_uniform(sp.seed, sp.pos, RAD_SAMPLE_KEY_RESID), &out))
+                        htok_r[static_cast<size_t>(r)] = out;
+                }
+            }
+
+            if (g_dry_run) {
+                report(lbl, "mtp_couple_verify", bw.find_kernel("bw_mtp_couple_verify") != nullptr, 0.0, 0.0);
+                continue;
+            }
+            DevBuf didx(hidx.size() * 4), dval(hval.size() * 4), dpar(hpar.size() * 4),
+                   dst(hst.size() * 4), dtok(htok_b.size() * 4);
+            bool ok = didx.upload(hidx.data()) && dval.upload(hval.data()) && dpar.upload(hpar.data()) &&
+                      dst.upload(hst.data()) && dtok.upload(htok_b.data());
+            RadParam p[] = { P_I("M", M), P_I("n_cand", nc), P_I("n_vocab", vocab) };
+            RadTensor bt[] = {
+                make_2d(didx.ptr, RAD_I32, M, nc),
+                make_2d(dval.ptr, RAD_F32, M, nc),
+                make_2d(dpar.ptr, RAD_U32, M, 24),
+                make_2d(dst.ptr, RAD_U32, M, RAD_MTP_COUPLE_STATE_WORDS),
+                (pass == 2) ? make_2d(dtok.ptr, RAD_I32, M, 1) : make_1d(dtok.ptr, RAD_I32, M),
+            };
+            RadArgs ba { bt, 5, p, 3, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_mtp_couple_verify", ba, s) && dtok.download(htok_b.data());
+            int diffs = 0;
+            for (int64_t r = 0; r < M; ++r)
+                if (htok_r[static_cast<size_t>(r)] != htok_b[static_cast<size_t>(r)]) ++diffs;
+            report(lbl, "mtp_couple_verify", ok && diffs == 0, static_cast<double>(diffs), 0.0);
+        }
+    }
+
+    /* 3. dflash_couple_propose: DF2 d=3 (K=16, R=256 uint4 hp & nohp) + (K=32, R=128 scalar path) + negative reject */
+    {
+        struct DfCase { int64_t K, R; bool with_hp; const char* lbl; };
+        const DfCase df_cases[] = {
+            { 16, 256, true,  "bw_dflash_couple_propose(d3_K16_R256_hp)" },
+            { 16, 256, false, "bw_dflash_couple_propose(d3_K16_R256_nohp)" },
+            { 32, 128, true,  "bw_dflash_couple_propose(d3_K32_R128_scalar)" },
+        };
+        const int64_t M = 4, steps = 3, vocab = 512, astr = 4, rounds = 3;
+        const double q_temp = 0.6;
+        for (const auto& dc : df_cases) {
+            const int64_t K = dc.K, R = dc.R;
+            std::vector<int32_t>  hcand(static_cast<size_t>(M * steps * K));
+            std::vector<float>    hunary(static_cast<size_t>(M * steps * K));
+            std::vector<uint16_t> hhp(static_cast<size_t>(M * steps * R));
+            std::vector<int32_t>  hanchor(static_cast<size_t>(M * astr), 0);
+            std::vector<uint16_t> hpred(static_cast<size_t>(vocab * R));
+            std::vector<uint16_t> hsucc(static_cast<size_t>(vocab * R));
+            std::vector<int32_t>  hcard(static_cast<size_t>(M));
+            std::vector<uint32_t> hdraw(static_cast<size_t>(M * RAD_MTP_COUPLE_DRAW_WORDS), 0);
+            for (int64_t row = 0; row < M * steps; ++row) {
+                for (int64_t k = 0; k < K; ++k) {
+                    hcand[static_cast<size_t>(row * K + k)]  = static_cast<int32_t>((row * 29 + k * 19 + 5) % vocab);
+                    hunary[static_cast<size_t>(row * K + k)] = 2.5f - 0.08f * static_cast<float>(k) + rand_f32(0.08f);
+                }
+                for (int64_t r = 0; r < R; ++r)
+                    hhp[static_cast<size_t>(row * R + r)] = rad_f32_to_bf16(0.5f + rand_f32(0.3f));
+            }
+            for (auto& v : hpred) v = rad_f32_to_bf16(rand_f32(0.15f));
+            for (auto& v : hsucc) v = rad_f32_to_bf16(rand_f32(0.15f));
+            for (int64_t i = 0; i < M; ++i) {
+                hanchor[static_cast<size_t>(i * astr)] = static_cast<int32_t>((i * 73 + 11) % vocab);
+                hcard[static_cast<size_t>(i)]          = static_cast<int32_t>(i);
+                RadMtpCoupleDraw d {};
+                d.seed = 0xCAFE0000ull + static_cast<uint64_t>(i * 101);
+                d.base = static_cast<uint64_t>(200 + i);
+                d.seq  = static_cast<uint32_t>(i + 1);
+                d.card = (i == 3) ? 99 : static_cast<int32_t>(i);
+                d.mode = (i == 2) ? 0 : 1;
+                std::memcpy(hdraw.data() + static_cast<size_t>(i * RAD_MTP_COUPLE_DRAW_WORDS), &d, sizeof(d));
+            }
+            std::vector<int32_t>  htok_r(static_cast<size_t>(M * steps), 42), htok_b(static_cast<size_t>(M * steps), 42);
+            std::vector<uint32_t> hst_r(static_cast<size_t>(rounds * M * RAD_MTP_COUPLE_STATE_WORDS), 0);
+            std::vector<uint32_t> hst_b(hst_r.size(), 0);
+            for (int64_t si = 0; si < M; ++si) {
+                RadMtpCoupleDraw d {};
+                std::memcpy(&d, hdraw.data() + static_cast<size_t>(si * RAD_MTP_COUPLE_DRAW_WORDS), sizeof(d));
+                rad_dflash_couple_walk(
+                    hcand.data() + static_cast<size_t>(si * steps * K),
+                    hunary.data() + static_cast<size_t>(si * steps * K), K, K,
+                    dc.with_hp ? (hhp.data() + static_cast<size_t>(si * steps * R)) : nullptr, R,
+                    hanchor[static_cast<size_t>(si * astr)], hpred.data(), hsucc.data(),
+                    static_cast<int>(K), R, vocab, steps, static_cast<float>(q_temp),
+                    d, d.card == hcard[static_cast<size_t>(si)],
+                    htok_r.data() + static_cast<size_t>(si * steps),
+                    hst_r.data() + static_cast<size_t>(si * RAD_MTP_COUPLE_STATE_WORDS),
+                    M * RAD_MTP_COUPLE_STATE_WORDS);
+            }
+            if (g_dry_run) {
+                report(dc.lbl, "dflash_couple_propose",
+                       bw.find_kernel("bw_dflash_couple_propose") != nullptr, 0.0, 1e-13);
+                continue;
+            }
+            DevBuf dcand(hcand.size() * 4), dun(hunary.size() * 4), dhp(hhp.size() * 2),
+                   danc(hanchor.size() * 4), dpred(hpred.size() * 2), dsucc(hsucc.size() * 2),
+                   dcard(hcard.size() * 4), ddraw(hdraw.size() * 4), dtok(htok_b.size() * 4),
+                   dst(hst_b.size() * 4);
+            bool ok = dcand.upload(hcand.data()) && dun.upload(hunary.data()) && dhp.upload(hhp.data()) &&
+                      danc.upload(hanchor.data()) && dpred.upload(hpred.data()) && dsucc.upload(hsucc.data()) &&
+                      dcard.upload(hcard.data()) && ddraw.upload(hdraw.data()) && dtok.upload(htok_b.data()) &&
+                      dst.upload(hst_b.data());
+            RadParam p[] = {
+                P_I("M", M), P_I("steps", steps), P_I("top_k", K), P_I("rank", R),
+                P_I("n_vocab", vocab), P_I("anchor_stride", astr), P_I("max_rounds", rounds),
+                P_F("q_temp", q_temp),
+            };
+            RadTensor bt[] = {
+                make_2d(dcand.ptr, RAD_I32, M * steps, K),
+                make_2d(dun.ptr, RAD_F32, M * steps, K),
+                dc.with_hp ? make_2d(dhp.ptr, RAD_BF16, M * steps, R) : empty,
+                make_1d(danc.ptr, RAD_I32, M * astr),
+                make_2d(dpred.ptr, RAD_BF16, vocab, R),
+                make_2d(dsucc.ptr, RAD_BF16, vocab, R),
+                make_1d(dcard.ptr, RAD_I32, M),
+                make_2d(ddraw.ptr, RAD_U32, M, RAD_MTP_COUPLE_DRAW_WORDS),
+                make_2d(dtok.ptr, RAD_I32, M, steps),
+                make_3d(dst.ptr, RAD_U32, rounds, M, RAD_MTP_COUPLE_STATE_WORDS),
+            };
+            RadArgs ba { bt, 10, p, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_dflash_couple_propose", ba, s) &&
+                 dtok.download(htok_b.data()) && dst.download(hst_b.data());
+            bool exact = ok && (htok_r == htok_b);
+            double max_q_err = 0.0;
+            for (int64_t l = 0; l < steps && exact; ++l) {
+                for (int64_t si = 0; si < M && exact; ++si) {
+                    const size_t off = static_cast<size_t>((l * M + si) * RAD_MTP_COUPLE_STATE_WORDS);
+                    RadMtpCoupleState sr {}, sb {};
+                    std::memcpy(&sr, hst_r.data() + off, sizeof(sr));
+                    std::memcpy(&sb, hst_b.data() + off, sizeof(sb));
+                    if (sr.status != sb.status || sr.round != sb.round || sr.count != sb.count || sr.x != sb.x)
+                        exact = false;
+                    for (int i = 0; i < 8; ++i) {
+                        if (sr.ids[i] != sb.ids[i]) exact = false;
+                        max_q_err = std::max(max_q_err, std::fabs(sr.q[i] - sb.q[i]));
+                    }
+                }
+            }
+            /* Negative test on first case: aliasing tokens==cand must return RAD_E_INVAL. */
+            if (dc.K == 16 && dc.with_hp) {
+                const RadKernelInfo* ki = bw.find_kernel("bw_dflash_couple_propose");
+                RadTensor bt_alias[10];
+                for (int i = 0; i < 10; ++i) bt_alias[i] = bt[i];
+                bt_alias[8] = make_2d(dcand.ptr, RAD_I32, M, steps);
+                RadArgs ba_alias { bt_alias, 10, p, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                if (!ki || ki->launch(&ba_alias, s) != RAD_E_INVAL) exact = false;
+            }
+            report(dc.lbl, "dflash_couple_propose", exact && max_q_err <= 1e-13, max_q_err, 1e-13);
+        }
+    }
+
+    /* 4. mtp_trav_verify: 100% BIT-EXACT at n_cand in {128, 1024 (production full-batch!), 2048 (multi-batch)}
+     *    covering 4-row chain, 4-row branching tree + Rheo + greedy/ineligible, AND 40-row (>32) request! */
+    {
+        const int64_t nc_list[3] = { 128, 1024, 2048 };
+        const char*   lbl_list[3] = {
+            "bw_mtp_trav_verify(nc128+rheo+greedy)",
+            "bw_mtp_trav_verify(nc1024_prod+n40)",
+            "bw_mtp_trav_verify(nc2048_multibatch)",
+        };
+        struct HostTravView {
+            const int32_t* idx; const float* val; const uint32_t* par; const uint32_t* st;
+            const int32_t* topo; int64_t root, n, nc, vocab_;
+            const RadMtpCoupleState* state(int v) const {
+                const int64_t r = root + v;
+                const auto* s = reinterpret_cast<const RadMtpCoupleState*>(st + r * RAD_MTP_COUPLE_STATE_WORDS);
+                const auto* p = reinterpret_cast<const RadSampleParams*>(par + r * 24);
+                const bool ok = s->status == 1 && !(p->flags & RAD_SP_GREEDY) && s->draw.seed == p->seed &&
+                                s->pos == p->pos && rad_mtp_couple_state_valid(*s, vocab_);
+                return ok ? s : nullptr;
+            }
+            bool cand(int v, const int32_t** ids, const float** vals, int64_t* n_c) const {
+                *ids  = idx + (root + v) * nc;
+                *vals = val + (root + v) * nc;
+                *n_c  = nc;
+                return true;
+            }
+            int child(int v, int32_t tok) const {
+                for (int64_t u = v + 1; u < n; ++u) {
+                    const int32_t* t = topo + (root + u) * 2;
+                    if (t[0] == static_cast<int32_t>(root + v) && t[1] == tok) return static_cast<int>(u);
+                }
+                return -1;
+            }
+            int64_t vocab() const { return vocab_; }
+        };
+
+        for (int pass = 0; pass < 3; ++pass) {
+            /* pass 1 tests a 40-row (>32) request in addition to the 8-row chain+tree! */
+            const int64_t M = (pass == 1) ? 48 : 8;
+            const int64_t nc = nc_list[pass];
+            const int64_t vocab = 248320;
+            const char* lbl = lbl_list[pass];
+            std::vector<int32_t>  hidx(static_cast<size_t>(M * nc), -1);
+            std::vector<float>    hval(static_cast<size_t>(M * nc), -std::numeric_limits<float>::infinity());
+            std::vector<uint32_t> hpar(static_cast<size_t>(M * 24), 0);
+            std::vector<uint32_t> hst(static_cast<size_t>(M * RAD_MTP_COUPLE_STATE_WORDS), 0);
+            std::vector<int32_t>  htopo(static_cast<size_t>(M * 2), -1);
+            std::vector<int32_t>  htok_r(static_cast<size_t>(M), 555), htok_b(static_cast<size_t>(M), 555);
+
+            for (int64_t r = 0; r < M; ++r) {
+                int64_t req_id = (r < 4) ? 0 : ((r < 8) ? 1 : 2);
+                int64_t root   = (req_id == 0) ? 0 : ((req_id == 1) ? 4 : 8);
+                int64_t local  = r - root;
+                int32_t parent = -1;
+                if (req_id == 0) {
+                    const int32_t p0[4] = { -1, 0, 1, 2 };
+                    parent = p0[local];
+                } else if (req_id == 1) {
+                    const int32_t p1[4] = { -1, 4, 4, 5 };
+                    parent = p1[local];
+                } else {
+                    /* 40-row request (>32 rows): depth-bounded wide tree (root 8, children 9..15, etc.) */
+                    parent = (local == 0) ? -1 : static_cast<int32_t>(root + ((local - 1) / 3));
+                }
+
+                RadSampleParams sp {};
+                sp.seed  = 0x1122334455667788ull + static_cast<uint64_t>(req_id) * 0x1010101ull;
+                sp.pos   = static_cast<uint64_t>(1000 + local);
+                /* Mark row 7 as greedy/ineligible leaf inside tree 1! */
+                sp.flags = (r == 7) ? RAD_SP_GREEDY : 0u;
+                std::memcpy(hpar.data() + static_cast<size_t>(r * 24), &sp, sizeof(sp));
+
+                int32_t qids[8];
+                float   qval[8];
+                for (int k = 0; k < 8; ++k) {
+                    qids[k] = static_cast<int32_t>(500 + (r % 16) * 31 + k * 7);
+                    qval[k] = 3.2f - 0.35f * static_cast<float>(k);
+                }
+                RadMtpCoupleState st {};
+                st.draw.seed = sp.seed;
+                st.draw.base = 77;
+                st.draw.seq  = static_cast<uint32_t>(req_id + 1);
+                st.draw.card = 0;
+                st.draw.mode = 1;
+                st.pos    = sp.pos;
+                st.round  = static_cast<int>((local % 8) + 1);
+                st.status = 1;
+                rad_mtp_couple_build_q(qids, qval, vocab, &st);
+                st.x = st.ids[0];
+                if (r == 4) { st.nkids = 2; st.scheme = 2; } /* RheoSampling node! */
+                else if (req_id == 2 && local < 12) st.nkids = 3;
+                std::memcpy(hst.data() + static_cast<size_t>(r * RAD_MTP_COUPLE_STATE_WORDS), &st, sizeof(st));
+
+                /* Populate live candidates across multiple 256-slot batches (incl. high-mass off-support!) */
+                const int live_n = (nc >= 1024) ? 64 : 40;
+                const int stride = (nc >= 2048) ? 29 : ((nc >= 1024) ? 15 : 3);
+                for (int j = 0; j < live_n; ++j) {
+                    const int slot = j * stride;
+                    if (slot < nc) {
+                        const int32_t tok_id = (j < 8) ? qids[j] : static_cast<int32_t>(10000 + (r % 16) * 100 + j);
+                        hidx[static_cast<size_t>(r * nc + slot)] = tok_id;
+                        hval[static_cast<size_t>(r * nc + slot)] = (j == 20) ? 3.85f : (3.0f - 0.08f * static_cast<float>(j));
+                    }
+                }
+
+                htopo[static_cast<size_t>(r * 2 + 0)] = parent;
+                if (parent < 0) {
+                    htopo[static_cast<size_t>(r * 2 + 1)] = 0;
+                } else {
+                    RadMtpCoupleState pst {};
+                    std::memcpy(&pst, hst.data() + static_cast<size_t>(parent * RAD_MTP_COUPLE_STATE_WORDS), sizeof(pst));
+                    int child_slot = 0;
+                    if (r == 6) child_slot = 1;
+                    else if (req_id == 2) child_slot = static_cast<int>((local - 1) % 3);
+                    htopo[static_cast<size_t>(r * 2 + 1)] = pst.ids[child_slot];
+                }
+            }
+
+            std::vector<std::pair<int64_t, int64_t>> reqs = { {0, 4}, {4, 4} };
+            if (pass == 1) reqs.push_back({8, 40});
+            for (auto [root, rlen] : reqs) {
+                const HostTravView tv { hidx.data(), hval.data(), hpar.data(), hst.data(),
+                                        htopo.data(), root, rlen, nc, vocab };
+                const auto* p0 = reinterpret_cast<const RadSampleParams*>(hpar.data() + root * 24);
+                RadMtpTravOut o {};
+                if (rad_mtp_trav_walk(tv, 0, p0->seed, p0->pos, &o)) {
+                    for (int i = 0; i + 1 < o.n; ++i)
+                        htok_r[static_cast<size_t>(root + o.node[i])] =
+                            htopo[static_cast<size_t>((root + o.node[i + 1]) * 2 + 1)];
+                    if (o.has_y) htok_r[static_cast<size_t>(root + o.node[o.n - 1])] = o.y;
+                }
+            }
+
+            if (g_dry_run) {
+                report(lbl, "mtp_trav_verify", bw.find_kernel("bw_mtp_trav_verify") != nullptr, 0.0, 0.0);
+                continue;
+            }
+            DevBuf didx(hidx.size() * 4), dval(hval.size() * 4), dpar(hpar.size() * 4),
+                   dst(hst.size() * 4), dtok(htok_b.size() * 4), dtopo(htopo.size() * 4);
+            bool ok = didx.upload(hidx.data()) && dval.upload(hval.data()) && dpar.upload(hpar.data()) &&
+                      dst.upload(hst.data()) && dtok.upload(htok_b.data()) && dtopo.upload(htopo.data());
+            RadParam p[] = { P_I("M", M), P_I("n_cand", nc), P_I("n_vocab", vocab) };
+            RadTensor bt[] = {
+                make_2d(didx.ptr, RAD_I32, M, nc),
+                make_2d(dval.ptr, RAD_F32, M, nc),
+                make_2d(dpar.ptr, RAD_U32, M, 24),
+                make_2d(dst.ptr, RAD_U32, M, RAD_MTP_COUPLE_STATE_WORDS),
+                make_1d(dtok.ptr, RAD_I32, M),
+                make_2d(dtopo.ptr, RAD_I32, M, 2),
+            };
+            RadArgs ba { bt, 6, p, 3, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_mtp_trav_verify", ba, s) && dtok.download(htok_b.data());
+            /* Negative test on pass 0: aliasing token onto topo (full valid shapes) must return RAD_E_INVAL. */
+            if (pass == 0) {
+                const RadKernelInfo* ki = bw.find_kernel("bw_mtp_trav_verify");
+                RadTensor bt_alias[6] = { bt[0], bt[1], bt[2], bt[3], make_1d(dtopo.ptr, RAD_I32, M), bt[5] };
+                RadArgs ba_alias { bt_alias, 6, p, 3, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                if (!ki || ki->launch(&ba_alias, s) != RAD_E_INVAL) ok = false;
+            }
+            int diffs = 0;
+            for (int64_t r = 0; r < M; ++r)
+                if (htok_r[static_cast<size_t>(r)] != htok_b[static_cast<size_t>(r)]) ++diffs;
+            report(lbl, "mtp_trav_verify", ok && diffs == 0, static_cast<double>(diffs), 0.0);
+        }
+    }
+
+    g_rng = saved_rng;
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -10157,6 +10678,7 @@ int main(int argc, char** argv) {
     test_wave_b2b_ops(bw, ref, s);
     test_lora_ops(bw, ref, s);
     test_collectives(bw, ref, s);
+    test_spechub_ops(bw, s);
     test_cuda_event_error_hygiene(bw, s);
     test_cuda_vmm_live(s);
     test_cuda_graph_capture_live(bw, s);

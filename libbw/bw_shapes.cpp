@@ -7,7 +7,9 @@
 #include "rad_builder.h"
 #include "rad_kv_fp8.h"
 #include "rad_sample.h"
+#include "rad_spechub.h"
 
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
@@ -2250,6 +2252,122 @@ int bw_shape_lora_expand(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
 
 int bw_shape_lora_expand_mm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     return bw_shape_lora_expand(p, n_p, operand, out);
+}
+
+int bw_shape_mtp_couple_propose(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (!out || operand < 0 || operand >= 5) return RAD_E_INVAL;
+    const int64_t M      = gi(p, n_p, "M", 0);
+    const int64_t vocab  = rad_param_geti(p, n_p, "n_vocab", 0);
+    const int64_t round  = rad_param_geti(p, n_p, "round", 0);
+    const int64_t rounds = rad_param_geti(p, n_p, "max_rounds", 0);
+    if (M < 1 || M > INT32_MAX || vocab < 1 || vocab > INT32_MAX) return RAD_E_UNSUPPORTED;
+    if (rounds < 1 || rounds > RAD_MTP_COUPLE_MAX_ROUNDS || round < 1 || round > rounds)
+        return RAD_E_UNSUPPORTED;
+    RadOpdDesc d {};
+    d.idx_const = -1;
+    d.dtype     = RAD_I32;
+    d.rank      = 2;
+    d.shape[0]  = M;
+    d.shape[1]  = 8;
+    if (operand == 0) { d.fill = RAD_FILL_INDEX; d.idx_max = static_cast<int32_t>(vocab); }
+    if (operand == 1) { d.dtype = RAD_F32; }
+    if (operand == 2) { d.rank = 1; d.fill = RAD_FILL_INDEX; d.idx_max = static_cast<int32_t>(M); }
+    if (operand == 3) { d.dtype = RAD_U32; d.shape[1] = RAD_MTP_COUPLE_DRAW_WORDS; }
+    if (operand == 4) {
+        d.dtype    = RAD_U32;
+        d.rank     = 3;
+        d.shape[0] = rounds;
+        d.shape[1] = M;
+        d.shape[2] = RAD_MTP_COUPLE_STATE_WORDS;
+    }
+    *out = d;
+    return RAD_OK;
+}
+
+int bw_shape_mtp_couple_verify(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (!out || operand < 0 || operand >= 5) return RAD_E_INVAL;
+    const int64_t M     = gi(p, n_p, "M", 0);
+    const int64_t vocab = rad_param_geti(p, n_p, "n_vocab", 0);
+    const int64_t nc    = rad_param_geti(p, n_p, "n_cand", 0);
+    if (M < 1 || M > INT32_MAX || vocab < 1 || vocab > INT32_MAX || nc < 1 || nc > INT32_MAX)
+        return RAD_E_UNSUPPORTED;
+    RadOpdDesc d {};
+    d.idx_const = -1;
+    d.dtype     = RAD_I32;
+    d.rank      = 2;
+    d.shape[0]  = M;
+    d.shape[1]  = nc;
+    if (operand == 1) d.dtype = RAD_F32;
+    if (operand == 2 || operand == 3) {
+        d.dtype    = RAD_U32;
+        d.shape[1] = (operand == 2) ? 24 : RAD_MTP_COUPLE_STATE_WORDS;
+    }
+    if (operand == 4) d.rank = 1;
+    *out = d;
+    return RAD_OK;
+}
+
+int bw_shape_dflash_couple_propose(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (!out || operand < 0 || operand >= 10) return RAD_E_INVAL;
+    const int64_t M      = gi(p, n_p, "M", 0);
+    const int64_t steps  = rad_param_geti(p, n_p, "steps", 0);
+    const int64_t K      = rad_param_geti(p, n_p, "top_k", 0);
+    const int64_t R      = rad_param_geti(p, n_p, "rank", 0);
+    const int64_t v      = rad_param_geti(p, n_p, "n_vocab", 0);
+    const int64_t astr   = rad_param_geti(p, n_p, "anchor_stride", 1);
+    const int64_t rounds = rad_param_geti(p, n_p, "max_rounds", 0);
+    if (M < 1 || M > INT32_MAX || v < 1 || v > INT32_MAX || astr < 1 || astr > INT32_MAX) return RAD_E_UNSUPPORTED;
+    if (rounds < 1 || rounds > RAD_MTP_COUPLE_MAX_ROUNDS || steps < 1 || steps > rounds)
+        return RAD_E_UNSUPPORTED;
+    if (K < 1 || K > RAD_DFLASH_COUPLE_MAX_K) return RAD_E_UNSUPPORTED;
+    if (R < RAD_DFLASH_EDGE_PARTS || R > RAD_DFLASH_COUPLE_MAX_R || (R % RAD_DFLASH_EDGE_PARTS) != 0)
+        return RAD_E_UNSUPPORTED;
+    if (M > INT32_MAX / steps || M > INT64_MAX / astr) return RAD_E_UNSUPPORTED;
+    RadOpdDesc d {};
+    d.idx_const = -1;
+    d.rank      = 2;
+    switch (operand) {
+        case 0: d.dtype = RAD_I32; d.shape[0] = M * steps; d.shape[1] = K;
+                d.fill = RAD_FILL_INDEX; d.idx_max = v; break;
+        case 1: d.dtype = RAD_F32; d.shape[0] = M * steps; d.shape[1] = K; break;
+        case 2: d.dtype = RAD_BF16; d.shape[0] = M * steps; d.shape[1] = R; break;
+        case 3: d.dtype = RAD_I32; d.rank = 1; d.shape[0] = M * astr;
+                d.fill = RAD_FILL_INDEX; d.idx_max = v; break;
+        case 4:
+        case 5: d.dtype = RAD_BF16; d.shape[0] = v; d.shape[1] = R; break;
+        case 6: d.dtype = RAD_I32; d.rank = 1; d.shape[0] = M;
+                d.fill = RAD_FILL_INDEX; d.idx_max = M; break;
+        case 7: d.dtype = RAD_U32; d.shape[0] = M; d.shape[1] = RAD_MTP_COUPLE_DRAW_WORDS; break;
+        case 8: d.dtype = RAD_I32; d.shape[0] = M; d.shape[1] = steps;
+                d.fill = RAD_FILL_INDEX; d.idx_max = v; break;
+        default:
+            d.dtype    = RAD_U32;
+            d.rank     = 3;
+            d.shape[0] = rounds;
+            d.shape[1] = M;
+            d.shape[2] = RAD_MTP_COUPLE_STATE_WORDS;
+            break;
+    }
+    *out = d;
+    return RAD_OK;
+}
+
+int bw_shape_mtp_trav_verify(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (!out || operand < 0 || operand >= 6) return RAD_E_INVAL;
+    if (operand < 5) return bw_shape_mtp_couple_verify(p, n_p, operand, out);
+    const int64_t M     = gi(p, n_p, "M", 0);
+    const int64_t vocab = rad_param_geti(p, n_p, "n_vocab", 0);
+    const int64_t nc    = rad_param_geti(p, n_p, "n_cand", 0);
+    if (M < 1 || M > INT32_MAX || vocab < 1 || vocab > INT32_MAX || nc < 1 || nc > INT32_MAX)
+        return RAD_E_UNSUPPORTED;
+    RadOpdDesc d {};
+    d.idx_const = -1;
+    d.dtype     = RAD_I32;
+    d.rank      = 2;
+    d.shape[0]  = M;
+    d.shape[1]  = 2;
+    *out = d;
+    return RAD_OK;
 }
 
 }  /* extern "C" */

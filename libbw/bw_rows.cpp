@@ -5,6 +5,7 @@
  * tools/ops_doc_check.sh with 0 disagreements).
  */
 #include "bw_plugin.h"
+#include "rad_spechub.h"
 #include "bw_ar_logic.h"
 
 #include <cstring>
@@ -552,6 +553,31 @@ static const RadParamSpec   pLoraExpand[] = { P_INT("M"), P_INT("N"), P_INT("R")
 static const RadOperandSpec oLoraExpand[] = { OPD("t"), OPD("slot"), OPD("lora_b"), OPD("scale"),
                                               INOUT("y") };
 
+/* Speculative maximal-coupling schemas (exact match to plugin/spechub/spechub.cpp & docs/OPS.md) */
+static const RadParamSpec   pSpecPropose[] = {
+    P_INT("M"), P_INT("n_vocab"), P_INT("round"), P_INT("max_rounds"),
+};
+static const RadOperandSpec oSpecPropose[] = {
+    INOUT("idx"), OPD("val"), OPD("seq_ids"), OPD("draw"), INOUT("state"),
+};
+static const RadParamSpec   pSpecVerify[] = {
+    P_INT("M"), P_INT("n_cand"), P_INT("n_vocab"),
+};
+static const RadOperandSpec oSpecVerify[] = {
+    OPD("cand_idx"), OPD("cand_val"), OPD("params"), OPD("state"), INOUT("token"),
+};
+static const RadOperandSpec oSpecTrav[] = {
+    OPD("cand_idx"), OPD("cand_val"), OPD("params"), OPD("state"), INOUT("token"), OPD("topo"),
+};
+static const RadParamSpec   pSpecDflash[] = {
+    P_INT("M"), P_INT("steps"), P_INT("top_k"), P_INT("rank"), P_INT("n_vocab"),
+    P_INT("anchor_stride"), P_INT("max_rounds"), P_F64O("q_temp"),
+};
+static const RadOperandSpec oSpecDflash[] = {
+    OPD("cand"), OPD("unary"), OPD_O("hp"), OPD("anchor"), WGT("pred"), WGT("succ"),
+    OPD("seq_ids"), OPD("draw"), INOUT("tokens"), INOUT("state"),
+};
+
 static const RadOpSchema kBwSchemas[] = {
     { "rmsnorm",                ARR(pRmsnorm),         ARR(oRmsnorm),         "RMSNorm on Blackwell sm_120." },
     { "rmsnorm_add",            ARR(pRmsnormAdd),      ARR(oRmsnormAdd),      "Fused residual add + RMSNorm on Blackwell sm_120." },
@@ -720,6 +746,11 @@ static const RadOpSchema kBwSchemas[] = {
     { "lora_shrink",                    ARR(pLoraShrink),         ARR(oLoraShrink),         "Per-row multi-adapter LoRA shrink (t = x @ lora_a[slot]^T) on Blackwell sm_120." },
     { "lora_expand",                    ARR(pLoraExpand),         ARR(oLoraExpand),         "Per-row multi-adapter LoRA expand (y += scale * t @ lora_b[slot]^T) on Blackwell sm_120." },
     { "lora_expand_mm",                 ARR(pLoraExpand),         ARR(oLoraExpand),         "SM120 Tensor-Core BF16-t multi-adapter LoRA expand on Blackwell sm_120." },
+    /* Speculative maximal-coupling ops (Track C1) */
+    { "mtp_couple_propose",             ARR(pSpecPropose),        ARR(oSpecPropose),        "Linear MTP coupled proposal (FP64 T1 softmax top-8) on Blackwell sm_120." },
+    { "mtp_couple_verify",              ARR(pSpecVerify),         ARR(oSpecVerify),         "Maximal coupling / RRS / block verification on Blackwell sm_120." },
+    { "dflash_couple_propose",          ARR(pSpecDflash),         ARR(oSpecDflash),         "DFlash2 coupled candidate lattice walk on Blackwell sm_120." },
+    { "mtp_trav_verify",                ARR(pSpecVerify),         ARR(oSpecTrav),           "Traversal Verification (fixed-point integer masses, FP64 walk) on Blackwell sm_120." },
 };
 
 /* ================================================================== constraint sets */
@@ -869,6 +900,21 @@ static const RadConstraint cRope[] = {
 };
 static const RadConstraint cNone[] = {
     { "M", RAD_C_GE, 1, nullptr },
+};
+static const RadConstraint cSpecPropose[] = {
+    { "M",          RAD_C_GE, 1, nullptr },
+    { "max_rounds", RAD_C_LE, RAD_MTP_COUPLE_MAX_ROUNDS, nullptr },
+};
+static const RadConstraint cSpecVerify[] = {
+    { "M",      RAD_C_GE, 1, nullptr },
+    { "n_cand", RAD_C_GE, 1, nullptr },
+};
+static const RadConstraint cSpecDflash[] = {
+    { "M",          RAD_C_GE,  1, nullptr },
+    { "max_rounds", RAD_C_LE,  RAD_MTP_COUPLE_MAX_ROUNDS, nullptr },
+    { "top_k",      RAD_C_LE,  RAD_DFLASH_COUPLE_MAX_K, nullptr },
+    { "rank",       RAD_C_LE,  RAD_DFLASH_COUPLE_MAX_R, nullptr },
+    { "rank",       RAD_C_DIV, RAD_DFLASH_EDGE_PARTS, nullptr },
 };
 static const RadConstraint cQkNormRope[] = {
     { "M",        RAD_C_GE, 1, nullptr },
@@ -1379,6 +1425,12 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_lora_shrink",                    "lora_shrink",                    "gemm", "sm_120 multi-LoRA shrink (MMA+scalar)", BW_PRIO_ONLY,       cLoraShrink,   bw_rad_lora_shrink,               bw_shape_lora_shrink,          0),
     BW_ROW("bw_lora_expand",                    "lora_expand",                    "gemm", "sm_120 multi-LoRA tiled FP32 expand",   BW_PRIO_ONLY,       cLoraExpand,   bw_rad_lora_expand,               bw_shape_lora_expand,          0),
     BW_ROW("bw_lora_expand_mm",                 "lora_expand_mm",                 "gemm", "sm_120 multi-LoRA MMA expand",          BW_PRIO_ONLY,       cLoraExpand,   bw_rad_lora_expand_mm,            bw_shape_lora_expand_mm,       0),
+
+    /* Speculative maximal-coupling kernels (bw_spechub.cu) */
+    BW_ROW("bw_mtp_couple_propose",             "mtp_couple_propose",             "draft","sm_120 coupled MTP propose (FP64)",     BW_PRIO_ONLY,       cSpecPropose,  bw_rad_mtp_couple_propose,        bw_shape_mtp_couple_propose,   0),
+    BW_ROW("bw_mtp_couple_verify",              "mtp_couple_verify",              "draft","sm_120 coupled/RRS/block verify",       BW_PRIO_ONLY,       cSpecVerify,   bw_rad_mtp_couple_verify,         bw_shape_mtp_couple_verify,    0),
+    BW_ROW("bw_dflash_couple_propose",          "dflash_couple_propose",          "draft","sm_120 DFlash2 coupled walk (FP64)",    BW_PRIO_ONLY,       cSpecDflash,   bw_rad_dflash_couple_propose,     bw_shape_dflash_couple_propose,0),
+    BW_ROW("bw_mtp_trav_verify",                "mtp_trav_verify",                "draft","sm_120 Traversal Verification",         BW_PRIO_ONLY,       cSpecVerify,   bw_rad_mtp_trav_verify,           bw_shape_mtp_trav_verify,      0),
 };
 
 extern "C" {
