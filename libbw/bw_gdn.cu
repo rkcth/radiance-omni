@@ -19,6 +19,11 @@ namespace {
 
 static constexpr int kConvHistMax = 16;
 
+struct BwV1 {
+    int64_t  s0;
+    uint32_t dtype;
+    uint32_t pad;
+};
 struct BwV2 {
     int64_t  s0, s1;
     uint32_t dtype;
@@ -34,9 +39,61 @@ struct BwV4 {
     uint32_t dtype;
     uint32_t pad;
 };
+static_assert(sizeof(BwV1) == sizeof(int64_t) + 2 * sizeof(uint32_t), "BwV1 must have no padding");
 static_assert(sizeof(BwV2) == 2 * sizeof(int64_t) + 2 * sizeof(uint32_t), "BwV2 must have no padding");
 static_assert(sizeof(BwV3) == 3 * sizeof(int64_t) + 2 * sizeof(uint32_t), "BwV3 must have no padding");
 static_assert(sizeof(BwV4) == 4 * sizeof(int64_t) + 2 * sizeof(uint32_t), "BwV4 must have no padding");
+
+static inline bool gdn_is_f3(uint32_t dt) {
+    return dt == RAD_BF16 || dt == RAD_F16 || dt == RAD_F32;
+}
+static inline bool gdn_is_i2(uint32_t dt) {
+    return dt == RAD_I32 || dt == RAD_I64;
+}
+static inline BwV1 mk_v1_last(const RadTensor* t) {
+    if (!t) return BwV1{ 1, RAD_F32, 0u };
+    return BwV1{ (t->rank > 0) ? t->stride[t->rank - 1] : 1, t->dtype, 0u };
+}
+static inline bool mk_v1_lin(const RadTensor* t, BwV1* out) {
+    if (!t) { *out = BwV1{ 1, RAD_I32, 0u }; return true; }
+    if (t->rank == 0) return false;
+    if (t->rank == 1) { *out = BwV1{ t->stride[0], t->dtype, 0u }; return true; }
+    if (bw::is_contig_tensor(t)) { *out = BwV1{ 1, t->dtype, 0u }; return true; }
+    return false;
+}
+static inline bool mk_v2_rows(const RadTensor* t, int64_t cols, BwV2* out) {
+    if (!t) { *out = BwV2{ 0, 1, RAD_I8, 0u }; return true; }
+    if (t->rank == 2 && t->shape[1] == cols) {
+        *out = BwV2{ t->stride[0], t->stride[1], t->dtype, 0u };
+        return true;
+    }
+    int64_t ld = 0;
+    if (bw::is_uniform_2d(t, cols, &ld)) {
+        *out = BwV2{ ld, 1, t->dtype, 0u };
+        return true;
+    }
+    return false;
+}
+
+__device__ __forceinline__ float gdn_ld_f3(uint32_t dt, const void* p, int64_t idx) {
+    if (dt == RAD_BF16) return bw::bf16_to_f32(static_cast<const uint16_t*>(p)[idx]);
+    if (dt == RAD_F32)  return static_cast<const float*>(p)[idx];
+    return bw::f16_to_f32(static_cast<const uint16_t*>(p)[idx]);
+}
+__device__ __forceinline__ void gdn_st_f3(uint32_t dt, void* p, int64_t idx, float v) {
+    if (dt == RAD_BF16)     static_cast<uint16_t*>(p)[idx] = bw::f32_to_bf16(v);
+    else if (dt == RAD_F32) static_cast<float*>(p)[idx]    = v;
+    else                    static_cast<uint16_t*>(p)[idx] = bw::f32_to_f16(v);
+}
+__device__ __forceinline__ float gdn_round_f3(uint32_t dt, float v) {
+    if (dt == RAD_BF16) return bw::bf16_to_f32(bw::f32_to_bf16(v));
+    if (dt == RAD_F16)  return bw::f16_to_f32(bw::f32_to_f16(v));
+    return v;
+}
+__device__ __forceinline__ int64_t gdn_ld_i2(uint32_t dt, const void* p, int64_t idx) {
+    if (dt == RAD_I32) return static_cast<int64_t>(static_cast<const int32_t*>(p)[idx]);
+    return static_cast<const int64_t*>(p)[idx];
+}
 
 static inline BwV2 mk_v2(const RadTensor* t, int64_t d1) {
     if (!t) return BwV2{ 0, 1, RAD_F32, 0u };
@@ -109,15 +166,18 @@ __device__ __forceinline__ int64_t bw_tree_parent(const void* par, const bw::Ten
 struct BwAnchorLayout {
     static constexpr int64_t kTmax = 16;
     int64_t groups, fstr, vb, gb, tmax, mark;
-    __host__ __device__ BwAnchorLayout(int64_t K, int64_t V) {
-        groups = (V + 31) / 32;
-        fstr   = groups * K + V + 2 * groups;
-        vb     = groups * K;
-        gb     = groups * K + V;
-        const int64_t cap = (V * K - 1) / fstr;
-        tmax   = (cap < kTmax) ? cap : kTmax;
-        mark   = tmax * fstr;
-    }
+    constexpr __host__ __device__ BwAnchorLayout(int64_t K, int64_t V)
+        : groups((V + 31) / 32),
+          fstr(((V + 31) / 32) * K + V + 2 * ((V + 31) / 32)),
+          vb(((V + 31) / 32) * K),
+          gb(((V + 31) / 32) * K + V),
+          tmax((((V * K - 1) / (((V + 31) / 32) * K + V + 2 * ((V + 31) / 32))) < kTmax)
+                   ? ((V * K - 1) / (((V + 31) / 32) * K + V + 2 * ((V + 31) / 32)))
+                   : kTmax),
+          mark((((((V * K - 1) / (((V + 31) / 32) * K + V + 2 * ((V + 31) / 32))) < kTmax)
+                     ? ((V * K - 1) / (((V + 31) / 32) * K + V + 2 * ((V + 31) / 32)))
+                     : kTmax)) *
+               (((V + 31) / 32) * K + V + 2 * ((V + 31) / 32))) {}
 };
 
 /* ================================================================== 1. gdn_conv_prep */
@@ -626,107 +686,180 @@ __device__ __forceinline__ float bw_gdn_inline_conv(
     return bw::round_dt(cx_dt, bw_gdn_silu(acc));
 }
 
+/* Chain-only inline causal depthwise conv (no tree, no stack tap[], no TensorView). */
+__device__ __forceinline__ float bw_gdn_inline_conv_chain(
+    const void* cx, uint32_t cx_dt, int64_t cxrow, int64_t cxcol,
+    const void* cw, const BwV2& cwv, const void* cb, const BwV1& cb1,
+    const void* cs, const BwV3& csv, int64_t c_slot, int64_t c_off,
+    int64_t bos, int64_t t, int64_t c, int64_t width) {
+    float acc = cb ? gdn_ld_f3(cb1.dtype, cb, c * cb1.s0) : 0.0f;
+    for (int64_t j = 0; j < width; ++j) {
+        const int64_t src = t - (width - 1) + j;
+        const float val = (src >= 0)
+            ? gdn_ld_f3(cx_dt, cx, (bos + src) * cxrow + c * cxcol)
+            : gdn_ld_f3(csv.dtype, cs, at3(csv, c_slot, c, c_off + src + width - 1));
+        acc = fmaf(val, gdn_ld_f3(cwv.dtype, cw, at2(cwv, c, j)), acc);
+    }
+    return gdn_round_f3(cx_dt, bw_gdn_silu(acc));
+}
+
+struct GdnHeadMeta {
+    int64_t bos, q_len, na, c_slot, c_off, slot_in;
+    int64_t col2, fbs[3];
+    float   neg_eA, dtb;
+    int     valid, dup_f;
+};
+
 /* Fast 100% coalesced, ZERO-spill sm_120 decode recurrence for K == 128, V == 128 (non-tree):
  *   - 512 threads (16 warps) = 128 v-rows x 4 consecutive lanes per v-row (e = tid >> 2, q4 = tid & 3).
- *   - Each thread holds only 32 floats in registers (`float sr[32]`, ZERO .local spill!).
+ *   - Compile-time specialized on <SDT, ANCHOR, HAS_CONV> with compact BwV1/BwV2 views (no 136B
+ *     TensorView params), uniform head metadata in SMEM, coalesced SMEM anchor-key staging, and
+ *     fused warp/block reductions -> ZERO stack/local spills (STACK:0, LOCAL:0) at <= 128 regs!
  *   - SDT == 0 (FP32 state): 8 x float4 (16B) coalesced loads/stores along K -> 64B/row/iter.
  *   - SDT == 1 (FP16 state): 4 x uint4  (16B = 8xFP16) coalesced loads/stores along K -> 64B/row/iter.
  *   - `S k` and `S q` dots close in 2 warp shuffles (`xor 2, xor 1`) with ZERO SMEM and ZERO barriers! */
-template <int SDT>
+template <int SDT, int ANCHOR, int HAS_CONV>
 __global__ __launch_bounds__(512, 1) void bw_gdn_recurrent_k128v128_coalesced_kernel(
     const void* q, BwV3 qv, const void* k, BwV3 kv, const void* v, BwV3 vv,
     const void* cx, uint32_t cx_dt, int64_t cxrow, int64_t cxcol,
-    const void* cw, BwV2 cwv, const void* cb, bw::TensorView cbv,
+    const void* cw, BwV2 cwv, const void* cb, BwV1 cb1,
     const void* cs, BwV3 csv, int64_t c_state_len,
     const void* cidx, int64_t cidx_s0, uint32_t cidx_dt, int64_t Hg, int64_t cwidth,
     const void* av, BwV2 a2, const void* bvt, BwV2 b2,
-    const void* A_log, bw::TensorView alv, const void* dt_bias, bw::TensorView dtv,
+    const void* A_log, BwV1 al1, const void* dt_bias, BwV1 dt1,
     void* state, BwV4 stv,
     const void* sidx, BwV2 si, int64_t sw,
-    const void* nacc, bw::TensorView nav,
-    const void* cu, bw::TensorView cuv,
-    const void* z, BwV3 zv, const void* nw, bw::TensorView nwv,
+    const void* nacc, BwV1 na1,
+    const void* cu, BwV1 cu1,
+    const void* z, BwV3 zv, const void* nw, BwV1 nw1,
     void* o, BwV3 ov,
-    void* oq, bw::TensorView oqv, void* osc, bw::TensorView oscv,
+    void* oq, BwV2 oq2, void* osc, BwV2 osc2,
     int64_t n_seq, int64_t Hv, int64_t grp,
-    float scale, float l2eps, float neps, float spthr, int nact, int anchor,
+    float scale, float l2eps, float neps, float spthr, int nact,
     int sr_en, uint64_t sr_seed, uint32_t sr_hoff) {
     const int64_t bid = static_cast<int64_t>(blockIdx.x);
     const int64_t n   = bid / Hv;
     const int64_t h   = bid % Hv;
     if (h >= Hv || n >= n_seq) return;
 
-    const int64_t hk    = h / grp;
-    const int64_t bos   = bw::ld_int(cuv.dtype, cu, bw::offlin(cuv, n));
-    const int64_t q_len = bw::ld_int(cuv.dtype, cu, bw::offlin(cuv, n + 1)) - bos;
-    if (q_len <= 0 && !anchor) return;
-
-    const int64_t na = nacc ? bw::ld_int(nav.dtype, nacc, bw::offlin(nav, n)) : 1;
-    const int64_t rd = (na > 0) ? (na - 1) : 0;
-
-    BwAnchorLayout al(128, 128);
-    if (anchor && (q_len > al.tmax || na > al.tmax || na < 0)) return;
-
-    int64_t c_slot = n, c_off = 0;
-    if (cx && q_len > 0) {
-        c_slot = cidx ? bw::ld_int(cidx_dt, cidx, n * cidx_s0) : n;
-        c_off  = nacc ? (na - 1) : 0;
-        if (c_slot < 0 || c_off < 0 || c_off + cwidth - 1 > c_state_len) return;
-        if (cwidth > 1 && (cwidth - 2) + q_len > c_state_len) return;
-    }
-
-    int64_t col[6] = { 0, 0, 0, 0, 0, 0 };
-    int64_t slot_in = 0;
-    if (anchor) {
-        for (int c = 0; c < 6; ++c) col[c] = bw::ld_int(si.dtype, sidx, at2(si, n, c));
-        for (int c = 0; c < 6; ++c) if (col[c] < 0) return;
-        const int64_t fb0 = at4(stv, col[4], h, 0, 0);
-        const int m = static_cast<int>(bw::ld_dt(stv.dtype, state, fb0 + al.mark) + 0.5f) - 1;
-        const int ac = 3 - ((m >= 0 && m <= 2) ? m : 1);
-        slot_in = col[ac];
-    } else {
-        slot_in = sidx ? bw::ld_int(si.dtype, sidx, at2(si, n, (rd < sw) ? rd : (sw - 1))) : n;
-        if (slot_in < 0) return;
-    }
-
-    const int64_t fb = anchor ? at4(stv, col[4], h, 0, 0) : 0;
-    const int64_t fbs[3] = {
-        anchor ? at4(stv, col[3], h, 0, 0) : 0,
-        fb,
-        anchor ? at4(stv, col[5], h, 0, 0) : 0
-    };
-    const bool dup_f = anchor && (col[3] != col[4] || col[5] != col[4]);
-
     const int tid = threadIdx.x;       /* 0..511 */
     const int e   = tid >> 2;          /* 0..127 v-row */
     const int q4  = tid & 3;           /* 0..3 lane within v-row */
 
+    __shared__ GdnHeadMeta s_m;
+    alignas(16) __shared__ float s_qn[128];
+    alignas(16) __shared__ float s_kn[128];
+    alignas(16) __shared__ float s_kgrp[ANCHOR ? 4 : 1][128];
+    __shared__ float s_o[128];
+    __shared__ float s_red[16];
+
+    constexpr BwAnchorLayout kAl128(128, 128);
+    static_assert(kAl128.groups == 4 && kAl128.fstr == 648 && kAl128.vb == 512 &&
+                  kAl128.gb == 640 && kAl128.tmax == 16 && kAl128.mark == 16 * 648,
+                  "BwAnchorLayout(128, 128) invariant");
+
+    if (tid == 0) {
+        GdnHeadMeta m {};
+        m.valid = 0;
+        /* Overlap A_log and dt_bias global loads with cu/nacc/sidx latency. */
+        const float alog    = A_log   ? gdn_ld_f3(al1.dtype, A_log, h * al1.s0) : 0.0f;
+        const float dtb     = dt_bias ? gdn_ld_f3(dt1.dtype, dt_bias, h * dt1.s0) : 0.0f;
+        const int64_t bos   = gdn_ld_i2(cu1.dtype, cu, n * cu1.s0);
+        const int64_t q_len = gdn_ld_i2(cu1.dtype, cu, (n + 1) * cu1.s0) - bos;
+        const int64_t na    = nacc ? gdn_ld_i2(na1.dtype, nacc, n * na1.s0) : 1;
+        const int64_t rd    = (na > 0) ? (na - 1) : 0;
+        bool ok = (q_len > 0 || ANCHOR != 0);
+        if constexpr (ANCHOR != 0) {
+            if (q_len > kAl128.tmax || na > kAl128.tmax || na < 0) ok = false;
+        }
+        int64_t c_slot = n, c_off = 0;
+        if constexpr (HAS_CONV != 0) {
+            if (ok && q_len > 0) {
+                c_slot = cidx ? gdn_ld_i2(cidx_dt, cidx, n * cidx_s0) : n;
+                c_off  = nacc ? (na - 1) : 0;
+                if (c_slot < 0 || c_off < 0 || c_off + cwidth - 1 > c_state_len) ok = false;
+                if (cwidth > 1 && (cwidth - 2) + q_len > c_state_len) ok = false;
+            }
+        }
+        int64_t slot_in = 0, col2 = 0, fb3 = 0, fb4 = 0, fb5 = 0;
+        int dup_f = 0;
+        if (ok) {
+            if constexpr (ANCHOR != 0) {
+                const int64_t c0 = gdn_ld_i2(si.dtype, sidx, at2(si, n, 0));
+                const int64_t c1 = gdn_ld_i2(si.dtype, sidx, at2(si, n, 1));
+                const int64_t c2 = gdn_ld_i2(si.dtype, sidx, at2(si, n, 2));
+                const int64_t c3 = gdn_ld_i2(si.dtype, sidx, at2(si, n, 3));
+                const int64_t c4 = gdn_ld_i2(si.dtype, sidx, at2(si, n, 4));
+                const int64_t c5 = gdn_ld_i2(si.dtype, sidx, at2(si, n, 5));
+                if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0 || c4 < 0 || c5 < 0) {
+                    ok = false;
+                } else {
+                    fb3 = at4(stv, c3, h, 0, 0);
+                    fb4 = at4(stv, c4, h, 0, 0);
+                    fb5 = at4(stv, c5, h, 0, 0);
+                    const float mkv = (SDT == 0)
+                        ? static_cast<const float*>(state)[fb4 + kAl128.mark]
+                        : bw::f16_to_f32(static_cast<const uint16_t*>(state)[fb4 + kAl128.mark]);
+                    const int mk = static_cast<int>(mkv + 0.5f) - 1;
+                    const int ac = 3 - ((mk >= 0 && mk <= 2) ? mk : 1);
+                    slot_in = (ac == 1) ? c1 : ((ac == 2) ? c2 : c3);
+                    col2 = c2;
+                    dup_f = (c3 != c4 || c5 != c4) ? 1 : 0;
+                }
+            } else {
+                slot_in = sidx ? gdn_ld_i2(si.dtype, sidx, at2(si, n, (rd < sw) ? rd : (sw - 1))) : n;
+                if (slot_in < 0) ok = false;
+            }
+        }
+        if (ok) {
+            m.bos     = bos;
+            m.q_len   = q_len;
+            m.na      = na;
+            m.c_slot  = c_slot;
+            m.c_off   = c_off;
+            m.slot_in = slot_in;
+            m.col2    = col2;
+            m.fbs[0]  = fb3;
+            m.fbs[1]  = fb4;
+            m.fbs[2]  = fb5;
+            m.neg_eA  = -expf(alog);
+            m.dtb     = dtb;
+            m.dup_f   = dup_f;
+            m.valid   = 1;
+        }
+        s_m = m;
+    }
+    __syncthreads();
+    if (!s_m.valid) return;
+
     /* Coalesced 16-byte vector load of S[slot_in, h, e, 0..127] into 32 registers/thread. */
     float sr[32];
-    const int64_t row_in_off = at4(stv, slot_in, h, e, 0);
-    if constexpr (SDT == 0) {
-        const float* sp = static_cast<const float*>(state) + row_in_off;
+    {
+        const int64_t row_in_off = at4(stv, s_m.slot_in, h, e, 0);
+        if constexpr (SDT == 0) {
+            const float* sp = static_cast<const float*>(state) + row_in_off;
 #pragma unroll
-        for (int g = 0; g < 8; ++g) {
-            const float4 v4 = *reinterpret_cast<const float4*>(sp + g * 16 + q4 * 4);
-            sr[g * 4 + 0] = v4.x;
-            sr[g * 4 + 1] = v4.y;
-            sr[g * 4 + 2] = v4.z;
-            sr[g * 4 + 3] = v4.w;
-        }
-    } else {
-        const uint16_t* sp = static_cast<const uint16_t*>(state) + row_in_off;
+            for (int g = 0; g < 8; ++g) {
+                const float4 v4 = *reinterpret_cast<const float4*>(sp + g * 16 + q4 * 4);
+                sr[g * 4 + 0] = v4.x;
+                sr[g * 4 + 1] = v4.y;
+                sr[g * 4 + 2] = v4.z;
+                sr[g * 4 + 3] = v4.w;
+            }
+        } else {
+            const uint16_t* sp = static_cast<const uint16_t*>(state) + row_in_off;
 #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const uint4 u4 = *reinterpret_cast<const uint4*>(sp + g * 32 + q4 * 8);
-            sr[g * 8 + 0] = bw::f16_to_f32(static_cast<uint16_t>(u4.x & 0xFFFFu));
-            sr[g * 8 + 1] = bw::f16_to_f32(static_cast<uint16_t>(u4.x >> 16));
-            sr[g * 8 + 2] = bw::f16_to_f32(static_cast<uint16_t>(u4.y & 0xFFFFu));
-            sr[g * 8 + 3] = bw::f16_to_f32(static_cast<uint16_t>(u4.y >> 16));
-            sr[g * 8 + 4] = bw::f16_to_f32(static_cast<uint16_t>(u4.z & 0xFFFFu));
-            sr[g * 8 + 5] = bw::f16_to_f32(static_cast<uint16_t>(u4.z >> 16));
-            sr[g * 8 + 6] = bw::f16_to_f32(static_cast<uint16_t>(u4.w & 0xFFFFu));
-            sr[g * 8 + 7] = bw::f16_to_f32(static_cast<uint16_t>(u4.w >> 16));
+            for (int g = 0; g < 4; ++g) {
+                const uint4 u4 = *reinterpret_cast<const uint4*>(sp + g * 32 + q4 * 8);
+                sr[g * 8 + 0] = bw::f16_to_f32(static_cast<uint16_t>(u4.x & 0xFFFFu));
+                sr[g * 8 + 1] = bw::f16_to_f32(static_cast<uint16_t>(u4.x >> 16));
+                sr[g * 8 + 2] = bw::f16_to_f32(static_cast<uint16_t>(u4.y & 0xFFFFu));
+                sr[g * 8 + 3] = bw::f16_to_f32(static_cast<uint16_t>(u4.y >> 16));
+                sr[g * 8 + 4] = bw::f16_to_f32(static_cast<uint16_t>(u4.z & 0xFFFFu));
+                sr[g * 8 + 5] = bw::f16_to_f32(static_cast<uint16_t>(u4.z >> 16));
+                sr[g * 8 + 6] = bw::f16_to_f32(static_cast<uint16_t>(u4.w & 0xFFFFu));
+                sr[g * 8 + 7] = bw::f16_to_f32(static_cast<uint16_t>(u4.w >> 16));
+            }
         }
     }
 
@@ -770,145 +903,216 @@ __global__ __launch_bounds__(512, 1) void bw_gdn_recurrent_k128v128_coalesced_ke
         }
     };
 
-    alignas(16) __shared__ float s_qn[128];
-    alignas(16) __shared__ float s_kn[128];
-    __shared__ float s_o[128];
-
+    /* Ensure all warps finish reading S[slot_in, ...] before any anchor mark/state write
+     * (fixes WAR race when na == 0 and slot_in == c3 == fbs[0]). */
     __syncthreads();
 
-    if (anchor) {
+    constexpr int64_t kFstr = kAl128.fstr;
+    constexpr int64_t kVb   = kAl128.vb;
+    constexpr int64_t kGb   = kAl128.gb;
+    constexpr int64_t kMark = kAl128.mark;
+
+    if constexpr (ANCHOR != 0) {
+        const int64_t fb = s_m.fbs[1];
+        const int64_t na = s_m.na;
+        const int gi = e >> 5;
         for (int64_t t = 0; t < na; ++t) {
-            const int64_t f  = fb + t * al.fstr;
-            const int64_t gi = e >> 5;
-            const float g_f  = bw::ld_dt(stv.dtype, state, f + al.gb + 2 * gi);
-            const float b_f  = bw::ld_dt(stv.dtype, state, f + al.gb + 2 * gi + 1);
-            const float v_f  = bw::ld_dt(stv.dtype, state, f + al.vb + e);
-            const float dec  = expf(g_f);
+            const int64_t f = fb + t * kFstr;
+            /* Coalesced load of all 4 groups x 128 K elements into SMEM (1 load/thread). */
+            {
+                const int g_ld = tid >> 7;
+                const int d_ld = tid & 127;
+                if constexpr (SDT == 0) {
+                    s_kgrp[g_ld][d_ld] = static_cast<const float*>(state)[f + g_ld * 128 + d_ld];
+                } else {
+                    s_kgrp[g_ld][d_ld] = bw::f16_to_f32(static_cast<const uint16_t*>(state)[f + g_ld * 128 + d_ld]);
+                }
+            }
+            __syncthreads();
+            const float g_f = (SDT == 0)
+                ? static_cast<const float*>(state)[f + kGb + 2 * gi]
+                : bw::f16_to_f32(static_cast<const uint16_t*>(state)[f + kGb + 2 * gi]);
+            const float b_f = (SDT == 0)
+                ? static_cast<const float*>(state)[f + kGb + 2 * gi + 1]
+                : bw::f16_to_f32(static_cast<const uint16_t*>(state)[f + kGb + 2 * gi + 1]);
+            const float v_f = (SDT == 0)
+                ? static_cast<const float*>(state)[f + kVb + e]
+                : bw::f16_to_f32(static_cast<const uint16_t*>(state)[f + kVb + e]);
+            const float dec = expf(g_f);
             float sk2 = 0.0f;
             if constexpr (SDT == 0) {
 #pragma unroll
                 for (int g = 0; g < 8; ++g) {
                     const int k0 = g * 16 + q4 * 4;
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const float kd = static_cast<const float*>(state)[f + gi * 128 + k0 + j];
-                        sr[g * 4 + j] *= dec;
-                        sk2 = fmaf(sr[g * 4 + j], kd, sk2);
-                    }
+                    const float4 kn4 = *reinterpret_cast<const float4*>(&s_kgrp[gi][k0]);
+                    sr[g * 4 + 0] *= dec; sk2 = fmaf(sr[g * 4 + 0], kn4.x, sk2);
+                    sr[g * 4 + 1] *= dec; sk2 = fmaf(sr[g * 4 + 1], kn4.y, sk2);
+                    sr[g * 4 + 2] *= dec; sk2 = fmaf(sr[g * 4 + 2], kn4.z, sk2);
+                    sr[g * 4 + 3] *= dec; sk2 = fmaf(sr[g * 4 + 3], kn4.w, sk2);
                 }
-            } else {
-#pragma unroll
-                for (int g = 0; g < 4; ++g) {
-                    const int k0 = g * 32 + q4 * 8;
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const float kd = bw::f16_to_f32(static_cast<const uint16_t*>(state)[f + gi * 128 + k0 + j]);
-                        sr[g * 8 + j] *= dec;
-                        sk2 = fmaf(sr[g * 8 + j], kd, sk2);
-                    }
-                }
-            }
-            sk2 += __shfl_xor_sync(0xFFFFFFFFu, sk2, 2);
-            sk2 += __shfl_xor_sync(0xFFFFFFFFu, sk2, 1);
-            const float uu = b_f * (v_f - sk2);
-            if constexpr (SDT == 0) {
+                sk2 += __shfl_xor_sync(0xFFFFFFFFu, sk2, 2);
+                sk2 += __shfl_xor_sync(0xFFFFFFFFu, sk2, 1);
+                const float uu = b_f * (v_f - sk2);
 #pragma unroll
                 for (int g = 0; g < 8; ++g) {
                     const int k0 = g * 16 + q4 * 4;
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const float kd = static_cast<const float*>(state)[f + gi * 128 + k0 + j];
-                        sr[g * 4 + j] = fmaf(uu, kd, sr[g * 4 + j]);
-                    }
+                    const float4 kn4 = *reinterpret_cast<const float4*>(&s_kgrp[gi][k0]);
+                    sr[g * 4 + 0] = fmaf(uu, kn4.x, sr[g * 4 + 0]);
+                    sr[g * 4 + 1] = fmaf(uu, kn4.y, sr[g * 4 + 1]);
+                    sr[g * 4 + 2] = fmaf(uu, kn4.z, sr[g * 4 + 2]);
+                    sr[g * 4 + 3] = fmaf(uu, kn4.w, sr[g * 4 + 3]);
                 }
             } else {
 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
                     const int k0 = g * 32 + q4 * 8;
+                    const float4 kn0 = *reinterpret_cast<const float4*>(&s_kgrp[gi][k0 + 0]);
+                    const float4 kn1 = *reinterpret_cast<const float4*>(&s_kgrp[gi][k0 + 4]);
+                    sr[g * 8 + 0] *= dec; sk2 = fmaf(sr[g * 8 + 0], kn0.x, sk2);
+                    sr[g * 8 + 1] *= dec; sk2 = fmaf(sr[g * 8 + 1], kn0.y, sk2);
+                    sr[g * 8 + 2] *= dec; sk2 = fmaf(sr[g * 8 + 2], kn0.z, sk2);
+                    sr[g * 8 + 3] *= dec; sk2 = fmaf(sr[g * 8 + 3], kn0.w, sk2);
+                    sr[g * 8 + 4] *= dec; sk2 = fmaf(sr[g * 8 + 4], kn1.x, sk2);
+                    sr[g * 8 + 5] *= dec; sk2 = fmaf(sr[g * 8 + 5], kn1.y, sk2);
+                    sr[g * 8 + 6] *= dec; sk2 = fmaf(sr[g * 8 + 6], kn1.z, sk2);
+                    sr[g * 8 + 7] *= dec; sk2 = fmaf(sr[g * 8 + 7], kn1.w, sk2);
+                }
+                sk2 += __shfl_xor_sync(0xFFFFFFFFu, sk2, 2);
+                sk2 += __shfl_xor_sync(0xFFFFFFFFu, sk2, 1);
+                const float uu = b_f * (v_f - sk2);
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const float kd = bw::f16_to_f32(static_cast<const uint16_t*>(state)[f + gi * 128 + k0 + j]);
-                        sr[g * 8 + j] = fmaf(uu, kd, sr[g * 8 + j]);
-                    }
+                for (int g = 0; g < 4; ++g) {
+                    const int k0 = g * 32 + q4 * 8;
+                    const float4 kn0 = *reinterpret_cast<const float4*>(&s_kgrp[gi][k0 + 0]);
+                    const float4 kn1 = *reinterpret_cast<const float4*>(&s_kgrp[gi][k0 + 4]);
+                    sr[g * 8 + 0] = fmaf(uu, kn0.x, sr[g * 8 + 0]);
+                    sr[g * 8 + 1] = fmaf(uu, kn0.y, sr[g * 8 + 1]);
+                    sr[g * 8 + 2] = fmaf(uu, kn0.z, sr[g * 8 + 2]);
+                    sr[g * 8 + 3] = fmaf(uu, kn0.w, sr[g * 8 + 3]);
+                    sr[g * 8 + 4] = fmaf(uu, kn1.x, sr[g * 8 + 4]);
+                    sr[g * 8 + 5] = fmaf(uu, kn1.y, sr[g * 8 + 5]);
+                    sr[g * 8 + 6] = fmaf(uu, kn1.z, sr[g * 8 + 6]);
+                    sr[g * 8 + 7] = fmaf(uu, kn1.w, sr[g * 8 + 7]);
                 }
             }
             __syncthreads();
         }
-        const int64_t flast = fb + (na - 1) * al.fstr;
-        const uint32_t smix = (SDT == 1 && sr_en)
-            ? ((na > 0) ? rad_gdn_sr_mix4(bw::ld_dt(stv.dtype, state, flast + al.gb),
-                                          bw::ld_dt(stv.dtype, state, flast + al.gb + 1),
-                                          bw::ld_dt(stv.dtype, state, flast),
-                                          bw::ld_dt(stv.dtype, state, flast + al.vb),
-                                          static_cast<uint32_t>(na))
-                        : rad_gdn_sr_mix4(0.0f, 0.0f, 0.0f, 0.0f, 0u))
-            : 0u;
-        store_state_row(col[2], (SDT == 1 && sr_en != 0), smix);
+        uint32_t smix = 0u;
+        if constexpr (SDT == 1) {
+            if (sr_en) {
+                if (na > 0) {
+                    const int64_t flast = fb + (na - 1) * kFstr;
+                    const uint16_t* st16 = static_cast<const uint16_t*>(state);
+                    smix = rad_gdn_sr_mix4(bw::f16_to_f32(st16[flast + kGb]),
+                                           bw::f16_to_f32(st16[flast + kGb + 1]),
+                                           bw::f16_to_f32(st16[flast]),
+                                           bw::f16_to_f32(st16[flast + kVb]),
+                                           static_cast<uint32_t>(na));
+                } else {
+                    smix = rad_gdn_sr_mix4(0.0f, 0.0f, 0.0f, 0.0f, 0u);
+                }
+            }
+        }
+        store_state_row(s_m.col2, (SDT == 1 && sr_en != 0), smix);
         if (tid == 0) {
-            for (int c = 0; c < 3; ++c)
-                bw::st_dt(stv.dtype, state, fbs[c] + al.mark, static_cast<float>(c + 1));
+#pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                if constexpr (SDT == 0)
+                    static_cast<float*>(state)[s_m.fbs[c] + kMark] = static_cast<float>(c + 1);
+                else
+                    static_cast<uint16_t*>(state)[s_m.fbs[c] + kMark] = bw::f32_to_f16(static_cast<float>(c + 1));
+            }
         }
         __syncthreads();
     }
 
-    const float alog   = A_log   ? bw::ld_dt(alv.dtype, A_log, h * bw::laststride(alv)) : 0.0f;
-    const float dtb    = dt_bias ? bw::ld_dt(dtv.dtype, dt_bias, h * bw::laststride(dtv)) : 0.0f;
-    const float neg_eA = -expf(alog);
-    const int64_t nws  = nw ? bw::laststride(nwv) : 1;
+    const int64_t hk    = h / grp;
+    const int64_t bos   = s_m.bos;
+    const int64_t q_len = s_m.q_len;
+    const float neg_eA  = s_m.neg_eA;
+    const float dtb     = s_m.dtb;
 
     for (int64_t t = 0; t < q_len; ++t) {
         const int64_t tok = bos + t;
-        const float ra_raw = bw::ld_dt(a2.dtype, av, at2(a2, tok, h));
-        const float rb_raw = bw::ld_dt(b2.dtype, bvt, at2(b2, tok, h));
+        const float ra_raw = gdn_ld_f3(a2.dtype, av, at2(a2, tok, h));
+        const float rb_raw = gdn_ld_f3(b2.dtype, bvt, at2(b2, tok, h));
         const float gv_t   = neg_eA * bw_gdn_softplus(ra_raw + dtb, spthr);
         const float bt_t   = bw_gdn_sigmoid(rb_raw);
 
         float qv_l = 0.0f, kv_l = 0.0f, ve = 0.0f;
-        if (cx) {
+        if constexpr (HAS_CONV != 0) {
+            const int64_t c_slot = s_m.c_slot;
+            const int64_t c_off  = s_m.c_off;
             if (tid < 128) {
-                qv_l = bw_gdn_inline_conv(cx, cx_dt, cxrow, cxcol, cw, cwv, cb, cbv,
-                                          cs, csv, c_slot, c_off, nullptr, bw::TensorView{}, bos, t,
-                                          hk * 128 + tid, cwidth);
-                kv_l = bw_gdn_inline_conv(cx, cx_dt, cxrow, cxcol, cw, cwv, cb, cbv,
-                                          cs, csv, c_slot, c_off, nullptr, bw::TensorView{}, bos, t,
-                                          Hg * 128 + hk * 128 + tid, cwidth);
+                qv_l = bw_gdn_inline_conv_chain(cx, cx_dt, cxrow, cxcol, cw, cwv, cb, cb1,
+                                                cs, csv, c_slot, c_off, bos, t,
+                                                hk * 128 + tid, cwidth);
+                kv_l = bw_gdn_inline_conv_chain(cx, cx_dt, cxrow, cxcol, cw, cwv, cb, cb1,
+                                                cs, csv, c_slot, c_off, bos, t,
+                                                Hg * 128 + hk * 128 + tid, cwidth);
             }
             if (q4 == 0) {
-                ve = bw_gdn_inline_conv(cx, cx_dt, cxrow, cxcol, cw, cwv, cb, cbv,
-                                        cs, csv, c_slot, c_off, nullptr, bw::TensorView{}, bos, t,
-                                        2 * Hg * 128 + h * 128 + e, cwidth);
+                ve = bw_gdn_inline_conv_chain(cx, cx_dt, cxrow, cxcol, cw, cwv, cb, cb1,
+                                              cs, csv, c_slot, c_off, bos, t,
+                                              2 * Hg * 128 + h * 128 + e, cwidth);
             }
         } else {
             if (tid < 128) {
-                qv_l = bw::ld_dt(qv.dtype, q, at3(qv, tok, hk, tid));
-                kv_l = bw::ld_dt(kv.dtype, k, at3(kv, tok, hk, tid));
+                qv_l = gdn_ld_f3(qv.dtype, q, at3(qv, tok, hk, tid));
+                kv_l = gdn_ld_f3(kv.dtype, k, at3(kv, tok, hk, tid));
             }
-            if (q4 == 0) ve = bw::ld_dt(vv.dtype, v, at3(vv, tok, h, e));
+            if (q4 == 0) ve = gdn_ld_f3(vv.dtype, v, at3(vv, tok, h, e));
         }
         ve = __shfl_sync(0xFFFFFFFFu, ve, tid & 28);
 
-        const float sq = bw::block_sum_f32<512>(qv_l * qv_l);
-        const float sk = bw::block_sum_f32<512>(kv_l * kv_l);
-        const float qs = rsqrtf(sq + l2eps) * scale;
-        const float ks = rsqrtf(sk + l2eps);
+        /* Fused 4-warp sq + sk L2 norm (only warps 0..3 hold q/k -> 2 barriers instead of 6). */
         if (tid < 128) {
-            s_qn[tid] = qv_l * qs;
-            s_kn[tid] = kv_l * ks;
+            const float wsq = bw::warp_sum_f32(qv_l * qv_l);
+            const float wsk = bw::warp_sum_f32(kv_l * kv_l);
+            if ((tid & 31) == 0) {
+                s_red[tid >> 5]       = wsq;
+                s_red[4 + (tid >> 5)] = wsk;
+            }
+        }
+        __syncthreads();
+        if (tid < 128) {
+            /* Match block_sum_f32<512> butterfly order ((p0+p2)+(p1+p3)) for bit-identical parity. */
+            const float sq = (s_red[0] + s_red[2]) + (s_red[1] + s_red[3]);
+            const float sk = (s_red[4] + s_red[6]) + (s_red[5] + s_red[7]);
+            s_qn[tid] = qv_l * (rsqrtf(sq + l2eps) * scale);
+            s_kn[tid] = kv_l * rsqrtf(sk + l2eps);
         }
         __syncthreads();
 
-        if (anchor) {
+        if constexpr (ANCHOR != 0) {
+            const int dup_f = s_m.dup_f;
             for (int c = 0; c < 3; ++c) {
                 if (c != 1 && !dup_f) continue;
-                const int64_t f = fbs[c] + t * al.fstr;
-                for (int64_t gi = 0; gi < al.groups; ++gi) {
-                    if (tid < 128) bw::st_dt(stv.dtype, state, f + gi * 128 + tid, s_kn[tid]);
-                    if (tid == 0) {
-                        bw::st_dt(stv.dtype, state, f + al.gb + 2 * gi,     gv_t);
-                        bw::st_dt(stv.dtype, state, f + al.gb + 2 * gi + 1, bt_t);
+                const int64_t f = s_m.fbs[c] + t * kFstr;
+                /* Write 4 groups x 128 K elements in parallel across all 512 threads! */
+                {
+                    const int g_st = tid >> 7;
+                    const int d_st = tid & 127;
+                    if constexpr (SDT == 0)
+                        static_cast<float*>(state)[f + g_st * 128 + d_st] = s_kn[d_st];
+                    else
+                        static_cast<uint16_t*>(state)[f + g_st * 128 + d_st] = bw::f32_to_f16(s_kn[d_st]);
+                }
+                if (tid < 4) {
+                    if constexpr (SDT == 0) {
+                        static_cast<float*>(state)[f + kGb + 2 * tid]     = gv_t;
+                        static_cast<float*>(state)[f + kGb + 2 * tid + 1] = bt_t;
+                    } else {
+                        static_cast<uint16_t*>(state)[f + kGb + 2 * tid]     = bw::f32_to_f16(gv_t);
+                        static_cast<uint16_t*>(state)[f + kGb + 2 * tid + 1] = bw::f32_to_f16(bt_t);
                     }
                 }
-                if (q4 == 0) bw::st_dt(stv.dtype, state, f + al.vb + e, ve);
+                if (q4 == 0) {
+                    if constexpr (SDT == 0)
+                        static_cast<float*>(state)[f + kVb + e] = ve;
+                    else
+                        static_cast<uint16_t*>(state)[f + kVb + e] = bw::f32_to_f16(ve);
+                }
             }
             __syncthreads();
         }
@@ -977,8 +1181,8 @@ __global__ __launch_bounds__(512, 1) void bw_gdn_recurrent_k128v128_coalesced_ke
         oe += __shfl_xor_sync(0xFFFFFFFFu, oe, 2);
         oe += __shfl_xor_sync(0xFFFFFFFFu, oe, 1);
 
-        if (!anchor) {
-            const int64_t so = sidx ? bw::ld_int(si.dtype, sidx, at2(si, n, (t < sw) ? t : (sw - 1))) : n;
+        if constexpr (ANCHOR == 0) {
+            const int64_t so = sidx ? gdn_ld_i2(si.dtype, sidx, at2(si, n, (t < sw) ? t : (sw - 1))) : n;
             if (so >= 0) {
                 const uint32_t smix = (SDT == 1 && sr_en)
                     ? rad_gdn_sr_mix(ra_raw, rb_raw, static_cast<uint32_t>(t) + 1u)
@@ -987,44 +1191,62 @@ __global__ __launch_bounds__(512, 1) void bw_gdn_recurrent_k128v128_coalesced_ke
             }
         }
 
-        const float sq2 = bw::block_sum_f32<512>(q4 == 0 ? (oe * oe) : 0.0f);
-        const float sc  = rsqrtf(sq2 * (1.0f / 128.0f) + neps);
+        /* 1-barrier block RMSNorm across 16 warps (replaces 3-barrier block_sum_f32<512>). */
+        {
+            const float wsq2 = bw::warp_sum_f32((q4 == 0) ? (oe * oe) : 0.0f);
+            if ((tid & 31) == 0) s_red[tid >> 5] = wsq2;
+        }
+        __syncthreads();
         if (q4 == 0) {
+            /* Match block_sum_f32<512> fixed 16-warp butterfly order for bit-identical parity. */
+            const float sq2 =
+                (((s_red[0] + s_red[8])  + (s_red[4] + s_red[12])) +
+                 ((s_red[2] + s_red[10]) + (s_red[6] + s_red[14]))) +
+                (((s_red[1] + s_red[9])  + (s_red[5] + s_red[13])) +
+                 ((s_red[3] + s_red[11]) + (s_red[7] + s_red[15])));
+            const float sc = rsqrtf(sq2 * (1.0f / 128.0f) + neps);
             float rv = oe * sc;
-            if (nw) rv *= bw::ld_dt(nwv.dtype, nw, e * nws);
+            if (nw) rv *= gdn_ld_f3(nw1.dtype, nw, e * nw1.s0);
             if (z) {
-                const float zz = bw::ld_dt(zv.dtype, z, at3(zv, tok, h, e));
+                const float zz = gdn_ld_f3(zv.dtype, z, at3(zv, tok, h, e));
                 rv *= (nact == 1 ? bw_gdn_sigmoid(zz) : bw_gdn_silu(zz));
             }
-            const float o_stored = bw::round_dt(ov.dtype, rv);
-            bw::st_dt(ov.dtype, o, at3(ov, tok, h, e), rv);
+            const float o_stored = gdn_round_f3(ov.dtype, rv);
+            gdn_st_f3(ov.dtype, o, at3(ov, tok, h, e), rv);
             s_o[e] = o_stored;
         }
         __syncthreads();
 
         if (oq && osc) {
-            const float qmax = (oqv.dtype == RAD_I8) ? 127.0f : 448.0f;
-            const float am   = bw::block_max_f32<512>(q4 == 0 ? fabsf(s_o[e]) : 0.0f);
-            const float qsc  = (am > 0.0f) ? (am * (1.0f / qmax)) : 1.0f;
-            float qinv = (qsc > 0.0f) ? (1.0f / qsc) : 0.0f;
-            if (!isfinite(qinv)) qinv = 0.0f;
+            const float qmax = (oq2.dtype == RAD_I8) ? 127.0f : 448.0f;
+            {
+                const float wam = bw::warp_max_f32((q4 == 0) ? fabsf(s_o[e]) : 0.0f);
+                if ((tid & 31) == 0) s_red[tid >> 5] = wam;
+            }
+            __syncthreads();
             if (q4 == 0) {
-                const int64_t qb = bw::rowoff(oqv, tok, Hv * 128), qs_o = bw::laststride(oqv);
+                float am = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 16; ++w) am = fmaxf(am, s_red[w]);
+                const float qsc  = (am > 0.0f) ? (am * (1.0f / qmax)) : 1.0f;
+                float qinv = (qsc > 0.0f) ? (1.0f / qsc) : 0.0f;
+                if (!isfinite(qinv)) qinv = 0.0f;
+                const int64_t qb = tok * oq2.s0;
                 float c = s_o[e] * qinv;
                 if (c > qmax)  c = qmax;
                 if (c < -qmax) c = -qmax;
-                if (oqv.dtype == RAD_I8) {
+                if (oq2.dtype == RAD_I8) {
                     const float qv_f = isnan(c) ? 0.0f : rintf(c);
-                    static_cast<int8_t*>(oq)[qb + (h * 128 + e) * qs_o] = static_cast<int8_t>(qv_f);
+                    static_cast<int8_t*>(oq)[qb + (h * 128 + e) * oq2.s1] = static_cast<int8_t>(qv_f);
                 } else {
-                    bw::st_dt(oqv.dtype, oq, qb + (h * 128 + e) * qs_o, c);
+                    static_cast<uint8_t*>(oq)[qb + (h * 128 + e) * oq2.s1] = bw::f32_to_fp8e4m3(c);
+                }
+                if (e == 0) {
+                    gdn_st_f3(osc2.dtype, osc, tok * osc2.s0 + h * osc2.s1, qsc);
                 }
             }
-            if (tid == 0) {
-                bw::st_dt(oscv.dtype, osc, bw::rowoff(oscv, tok, Hv) + h * bw::laststride(oscv), qsc);
-            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 }
 
@@ -1846,36 +2068,56 @@ static int bw_gdn_recurrent_impl(const RadArgs* a, const RadTensor* par, RadStre
     const uint32_t sr_hoff = static_cast<uint32_t>(rad_args_geti_or(a, "sr_head_offset", 0));
 
     bw::drain_stale_error("bw_gdn_recurrent_update");
+    BwV1 empty1 { 1, RAD_F32, 0u };
     BwV2 empty2 {};
     BwV3 empty3 {};
     bw::TensorView emptyv {};
+    BwV1 cu1 {}, na1 {};
+    BwV2 oq2 {}, osc2 {};
     const bool fast_k128_v128 =
         (par == nullptr && K == 128 && V == 128 && stv.s3 == 1 && stv.s2 == 128 &&
          ((reinterpret_cast<uintptr_t>(state->data) & 15u) == 0) &&
          ((stv.dtype == RAD_F32 && (stv.s0 & 3) == 0 && (stv.s1 & 3) == 0) ||
-          (stv.dtype == RAD_F16 && (stv.s0 & 7) == 0 && (stv.s1 & 7) == 0)));
+          (stv.dtype == RAD_F16 && (stv.s0 & 7) == 0 && (stv.s1 & 7) == 0)) &&
+         gdn_is_f3(q->dtype) && gdn_is_f3(k->dtype) && gdn_is_f3(v->dtype) &&
+         gdn_is_f3(av->dtype) && gdn_is_f3(bvt->dtype) && gdn_is_f3(o->dtype) &&
+         (!A_log || gdn_is_f3(A_log->dtype)) && (!dt_bias || gdn_is_f3(dt_bias->dtype)) &&
+         (!z || gdn_is_f3(z->dtype)) && (!nw || gdn_is_f3(nw->dtype)) &&
+         (!oq || oq->dtype == RAD_I8 || oq->dtype == RAD_F8E4M3) &&
+         (!osc || gdn_is_f3(osc->dtype)) &&
+         gdn_is_i2(cu->dtype) && (!sidx || gdn_is_i2(sidx->dtype)) &&
+         (!nacc || (gdn_is_i2(nacc->dtype) && rad_tensor_numel(nacc) >= n_seq)) &&
+         (!oq || rad_tensor_numel(oq) >= Tk * Hv * 128) &&
+         (!osc || rad_tensor_numel(osc) >= Tk * Hv) &&
+         mk_v1_lin(cu, &cu1) && mk_v1_lin(nacc, &na1) &&
+         mk_v2_rows(oq, Hv * 128, &oq2) && mk_v2_rows(osc, Hv, &osc2));
     if (fast_k128_v128) {
-#define BW_GDN_LAUNCH_REC_COAL(SDT_)                                                               \
-        bw_gdn_recurrent_k128v128_coalesced_kernel<SDT_><<<static_cast<unsigned>(n_seq * Hv), 512, \
-                                                           0, bw::to_cuda_stream(s)>>>(            \
+#define BW_GDN_LAUNCH_REC_COAL(SDT_, ANC_)                                                         \
+        bw_gdn_recurrent_k128v128_coalesced_kernel<SDT_, ANC_, 0>                                  \
+            <<<static_cast<unsigned>(n_seq * Hv), 512, 0, bw::to_cuda_stream(s)>>>(                \
             q->data, mk_v3(q, Hg, K), k->data, mk_v3(k, Hg, K), v->data, mk_v3(v, Hv, V),          \
-            nullptr, RAD_F32, 0, 0, nullptr, empty2, nullptr, emptyv,                              \
+            nullptr, RAD_F32, 0, 0, nullptr, empty2, nullptr, empty1,                              \
             nullptr, empty3, 0, nullptr, 1, static_cast<uint32_t>(RAD_I32), Hg, 0,                 \
             av->data, mk_v2(av, Hv), bvt->data, mk_v2(bvt, Hv),                                    \
-            A_log ? A_log->data : nullptr, bw::make_view(A_log),                                   \
-            dt_bias ? dt_bias->data : nullptr, bw::make_view(dt_bias),                             \
+            A_log ? A_log->data : nullptr, mk_v1_last(A_log),                                      \
+            dt_bias ? dt_bias->data : nullptr, mk_v1_last(dt_bias),                                \
             state->data, stv,                                                                      \
             sidx ? sidx->data : nullptr, mk_v2(sidx, sw), sw,                                      \
-            nacc ? nacc->data : nullptr, bw::make_view(nacc),                                      \
-            cu->data, bw::make_view(cu),                                                           \
+            nacc ? nacc->data : nullptr, na1,                                                      \
+            cu->data, cu1,                                                                         \
             z ? z->data : nullptr, mk_v3_rows(z, Hv, V),                                           \
-            nw ? nw->data : nullptr, bw::make_view(nw),                                            \
+            nw ? nw->data : nullptr, mk_v1_last(nw),                                               \
             o->data, mk_v3(o, Hv, V),                                                              \
-            oq ? oq->data : nullptr, bw::make_view(oq),                                            \
-            osc ? osc->data : nullptr, bw::make_view(osc),                                         \
-            n_seq, Hv, Hv / Hg, scale, l2eps, neps, spthr, nact, anchor, sr_en, sr_seed, sr_hoff)
-        if (stv.dtype == RAD_F32) { BW_GDN_LAUNCH_REC_COAL(0); }
-        else                      { BW_GDN_LAUNCH_REC_COAL(1); }
+            oq ? oq->data : nullptr, oq2,                                                          \
+            osc ? osc->data : nullptr, osc2,                                                       \
+            n_seq, Hv, Hv / Hg, scale, l2eps, neps, spthr, nact, sr_en, sr_seed, sr_hoff)
+        if (stv.dtype == RAD_F32) {
+            if (anchor) { BW_GDN_LAUNCH_REC_COAL(0, 1); }
+            else        { BW_GDN_LAUNCH_REC_COAL(0, 0); }
+        } else {
+            if (anchor) { BW_GDN_LAUNCH_REC_COAL(1, 1); }
+            else        { BW_GDN_LAUNCH_REC_COAL(1, 0); }
+        }
 #undef BW_GDN_LAUNCH_REC_COAL
         return bw::check_cuda(cudaGetLastError());
     }
@@ -1996,35 +2238,56 @@ static int bw_gdn_conv_rec_impl(const RadArgs* a, const RadTensor* par, RadStrea
 
     bw::drain_stale_error("bw_gdn_conv_recurrent_update");
     BwV3 empty3 {};
+    BwV1 cu1 {}, na1 {};
+    BwV2 oq2 {}, osc2 {};
     const bool fast_k128_v128 =
         (par == nullptr && K == 128 && V == 128 && stv.s3 == 1 && stv.s2 == 128 &&
          ((reinterpret_cast<uintptr_t>(state->data) & 15u) == 0) &&
          ((stv.dtype == RAD_F32 && (stv.s0 & 3) == 0 && (stv.s1 & 3) == 0) ||
-          (stv.dtype == RAD_F16 && (stv.s0 & 7) == 0 && (stv.s1 & 7) == 0)));
+          (stv.dtype == RAD_F16 && (stv.s0 & 7) == 0 && (stv.s1 & 7) == 0)) &&
+         gdn_is_f3(cx->dtype) && gdn_is_f3(cw->dtype) && gdn_is_f3(cs->dtype) &&
+         (!cb || gdn_is_f3(cb->dtype)) &&
+         gdn_is_f3(av->dtype) && gdn_is_f3(bvt->dtype) && gdn_is_f3(o->dtype) &&
+         (!A_log || gdn_is_f3(A_log->dtype)) && (!dt_bias || gdn_is_f3(dt_bias->dtype)) &&
+         (!z || gdn_is_f3(z->dtype)) && (!nw || gdn_is_f3(nw->dtype)) &&
+         (!oq || oq->dtype == RAD_I8 || oq->dtype == RAD_F8E4M3) &&
+         (!osc || gdn_is_f3(osc->dtype)) &&
+         gdn_is_i2(cu->dtype) && (!sidx || gdn_is_i2(sidx->dtype)) &&
+         (!nacc || (gdn_is_i2(nacc->dtype) && rad_tensor_numel(nacc) >= n_seq)) &&
+         (!cidx || (gdn_is_i2(cidx->dtype) && rad_tensor_numel(cidx) >= n_seq)) &&
+         (!oq || rad_tensor_numel(oq) >= T * Hv * 128) &&
+         (!osc || rad_tensor_numel(osc) >= T * Hv) &&
+         mk_v1_lin(cu, &cu1) && mk_v1_lin(nacc, &na1) &&
+         mk_v2_rows(oq, Hv * 128, &oq2) && mk_v2_rows(osc, Hv, &osc2));
     if (fast_k128_v128) {
-#define BW_GDN_LAUNCH_CREC_COAL(SDT_)                                                              \
-        bw_gdn_recurrent_k128v128_coalesced_kernel<SDT_><<<static_cast<unsigned>(n_seq * Hv), 512, \
-                                                           0, bw::to_cuda_stream(s)>>>(            \
+#define BW_GDN_LAUNCH_CREC_COAL(SDT_, ANC_)                                                        \
+        bw_gdn_recurrent_k128v128_coalesced_kernel<SDT_, ANC_, 1>                                  \
+            <<<static_cast<unsigned>(n_seq * Hv), 512, 0, bw::to_cuda_stream(s)>>>(                \
             nullptr, empty3, nullptr, empty3, nullptr, empty3,                                     \
             cx->data, cx->dtype, cxrow, cxcol,                                                     \
-            cw->data, cwv, cb ? cb->data : nullptr, bw::make_view(cb),                             \
+            cw->data, cwv, cb ? cb->data : nullptr, mk_v1_last(cb),                                \
             cs->data, csv, c_state_len,                                                            \
             cidx ? cidx->data : nullptr, cidx_s0, cidx_dt, Hg, width,                              \
             av->data, mk_v2(av, Hv), bvt->data, mk_v2(bvt, Hv),                                    \
-            A_log ? A_log->data : nullptr, bw::make_view(A_log),                                   \
-            dt_bias ? dt_bias->data : nullptr, bw::make_view(dt_bias),                             \
+            A_log ? A_log->data : nullptr, mk_v1_last(A_log),                                      \
+            dt_bias ? dt_bias->data : nullptr, mk_v1_last(dt_bias),                                \
             state->data, stv,                                                                      \
             sidx ? sidx->data : nullptr, mk_v2(sidx, sw), sw,                                      \
-            nacc ? nacc->data : nullptr, bw::make_view(nacc),                                      \
-            cu->data, bw::make_view(cu),                                                           \
+            nacc ? nacc->data : nullptr, na1,                                                      \
+            cu->data, cu1,                                                                         \
             z ? z->data : nullptr, mk_v3_rows(z, Hv, V),                                           \
-            nw ? nw->data : nullptr, bw::make_view(nw),                                            \
+            nw ? nw->data : nullptr, mk_v1_last(nw),                                               \
             o->data, mk_v3(o, Hv, V),                                                              \
-            oq ? oq->data : nullptr, bw::make_view(oq),                                            \
-            osc ? osc->data : nullptr, bw::make_view(osc),                                         \
-            n_seq, Hv, Hv / Hg, scale, l2eps, neps, spthr, nact, anchor, sr_en, sr_seed, sr_hoff)
-        if (stv.dtype == RAD_F32) { BW_GDN_LAUNCH_CREC_COAL(0); }
-        else                      { BW_GDN_LAUNCH_CREC_COAL(1); }
+            oq ? oq->data : nullptr, oq2,                                                          \
+            osc ? osc->data : nullptr, osc2,                                                       \
+            n_seq, Hv, Hv / Hg, scale, l2eps, neps, spthr, nact, sr_en, sr_seed, sr_hoff)
+        if (stv.dtype == RAD_F32) {
+            if (anchor) { BW_GDN_LAUNCH_CREC_COAL(0, 1); }
+            else        { BW_GDN_LAUNCH_CREC_COAL(0, 0); }
+        } else {
+            if (anchor) { BW_GDN_LAUNCH_CREC_COAL(1, 1); }
+            else        { BW_GDN_LAUNCH_CREC_COAL(1, 0); }
+        }
 #undef BW_GDN_LAUNCH_CREC_COAL
     } else {
 #define BW_GDN_LAUNCH_CREC(KF)                                                                     \

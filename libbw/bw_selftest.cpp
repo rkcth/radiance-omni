@@ -5773,6 +5773,233 @@ void test_wave_b1_gdn(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
             }
             report(gc.lbl, op, ok && worst <= 1.0, worst, 1.0);
         }
+        /* 11f-k128-ext. Cover ALL remaining <SDT, ANCHOR, HAS_CONV> no-spill GDN instantiations:
+         *   - <0,1,0> anchor_f32 + dup_f + act="sigmoid" + RAD_I8 oq/osc
+         *   - <0,1,1> conv_anchor_f32 + cb + RAD_I8 oq/osc
+         *   - <0,0,1> conv_pc_f32 + cb
+         *   - <1,1,1> conv_anchor_f16_sr + dup_f + act="sigmoid" + RAD_I8 oq/osc */
+        {
+            const uint32_t saved_rng_gdn = g_rng;
+            g_rng = 0x6D2B79F5u;
+            std::vector<uint16_t> hcb128(cdim128);
+            for (auto& v : hcb128) v = rad_f32_to_bf16(rand_f32(0.25f));
+            struct ExtGdnCase {
+                bool is_conv, is_anchor, is_f16, with_oq;
+                const char* lbl;
+            };
+            const ExtGdnCase ext_cases[] = {
+                { false, true,  false, true,  "bw_gdn_k128v128(anchor_f32+dupf+sig+i8oq)" },
+                { true,  true,  false, true,  "bw_gdn_conv_k128v128(anchor_f32+cb+i8oq)" },
+                { true,  false, false, false, "bw_gdn_conv_k128v128(pc_f32+cb)" },
+                { true,  true,  true,  true,  "bw_gdn_conv_k128v128(anchor_f16sr+dupf+i8oq)" },
+            };
+            for (const auto& ec : ext_cases) {
+                const bool is_conv   = ec.is_conv;
+                const bool is_anchor = ec.is_anchor;
+                const bool is_f16    = ec.is_f16;
+                const char* op  = is_conv ? "gdn_conv_recurrent_update" : "gdn_recurrent_update";
+                const char* kn  = is_conv ? "bw_gdn_conv_recurrent_update" : "bw_gdn_recurrent_update";
+                const char* lbl = ec.lbl;
+                const int64_t nslot = is_anchor ? (S2 * 5) : (S2 * ql);
+                const int64_t si_cols = is_anchor ? 6 : ql;
+                std::vector<int32_t> hsidx_s0(static_cast<size_t>(S2 * si_cols), 0);
+                std::vector<int32_t> hsidx_s1(static_cast<size_t>(S2 * si_cols), 0);
+                if (is_anchor) {
+                    for (int64_t sn = 0; sn < S2; ++sn) {
+                        /* Step 0: col[0..2] = state slot (5*sn+0), col[3..5] = distinct factor slots -> dup_f=1 */
+                        hsidx_s0[sn * 6 + 0] = static_cast<int32_t>(5 * sn + 0);
+                        hsidx_s0[sn * 6 + 1] = static_cast<int32_t>(5 * sn + 0);
+                        hsidx_s0[sn * 6 + 2] = static_cast<int32_t>(5 * sn + 0);
+                        hsidx_s0[sn * 6 + 3] = static_cast<int32_t>(5 * sn + 1);
+                        hsidx_s0[sn * 6 + 4] = static_cast<int32_t>(5 * sn + 2);
+                        hsidx_s0[sn * 6 + 5] = static_cast<int32_t>(5 * sn + 3);
+                        /* Step 1: seq 0 shifts -1 (c4=5*sn+1 has mark=1 -> mk=0 -> ac=3 -> slot_in=c3=5*sn+0 == fbs[0],
+                         *         exercising the exact WAR barrier path when na==0);
+                         *         seq 1 shifts +1 (c4=5*sn+3 has mark=3 -> mk=2 -> ac=1 -> slot_in=c1=5*sn+0). */
+                        if (sn == 0) {
+                            hsidx_s1[sn * 6 + 0] = static_cast<int32_t>(5 * sn + 4);
+                            hsidx_s1[sn * 6 + 1] = static_cast<int32_t>(5 * sn + 4);
+                            hsidx_s1[sn * 6 + 2] = static_cast<int32_t>(5 * sn + 4);
+                            hsidx_s1[sn * 6 + 3] = static_cast<int32_t>(5 * sn + 0);
+                            hsidx_s1[sn * 6 + 4] = static_cast<int32_t>(5 * sn + 1);
+                            hsidx_s1[sn * 6 + 5] = static_cast<int32_t>(5 * sn + 2);
+                        } else {
+                            hsidx_s1[sn * 6 + 0] = static_cast<int32_t>(5 * sn + 0);
+                            hsidx_s1[sn * 6 + 1] = static_cast<int32_t>(5 * sn + 0);
+                            hsidx_s1[sn * 6 + 2] = static_cast<int32_t>(5 * sn + 4);
+                            hsidx_s1[sn * 6 + 3] = static_cast<int32_t>(5 * sn + 2);
+                            hsidx_s1[sn * 6 + 4] = static_cast<int32_t>(5 * sn + 3);
+                            hsidx_s1[sn * 6 + 5] = static_cast<int32_t>(5 * sn + 3);
+                        }
+                    }
+                } else {
+                    for (int64_t i = 0; i < S2 * ql; ++i) hsidx_s0[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+                    hsidx_s1 = hsidx_s0;
+                }
+                const size_t st_n = static_cast<size_t>(nslot * Hv4 * V128 * K128);
+                std::vector<float>    hst_r(is_f16 ? 0 : st_n, 0.0f), hst_b;
+                std::vector<uint16_t> hst16_r(is_f16 ? st_n : 0, 0),  hst16_b;
+                if (is_f16) {
+                    for (int64_t sn = 0; sn < S2; ++sn) {
+                        for (int64_t j = 0; j < Hv4 * V128 * K128; ++j)
+                            hst16_r[static_cast<size_t>((5 * sn) * Hv4 * V128 * K128 + j)] = rad_f32_to_f16(rand_f32(0.08f));
+                    }
+                    hst16_b = hst16_r;
+                } else {
+                    for (int64_t sl_i = 0; sl_i < nslot; ++sl_i) {
+                        if (is_anchor && (sl_i % 5 != 0)) continue;
+                        for (int64_t j = 0; j < Hv4 * V128 * K128; ++j)
+                            hst_r[static_cast<size_t>(sl_i * Hv4 * V128 * K128 + j)] = rand_f32(0.08f);
+                    }
+                    hst_b = hst_r;
+                }
+                std::vector<uint16_t> hcs_r = hcs128_0, hcs_b = hcs128_0;
+                std::vector<uint16_t> ho_r(M2 * Hv4 * V128, 0), ho_b(M2 * Hv4 * V128, 0);
+                std::vector<int8_t>   hoq_r(M2 * Hv4 * V128, 0), hoq_b(M2 * Hv4 * V128, 0);
+                std::vector<float>    hosc_r(M2 * Hv4, 0.0f), hosc_b(M2 * Hv4, 0.0f);
+                const char* sf = is_anchor ? "anchor" : "per_candidate";
+                RadParam p_plain[] = { P_I("q_len", ql), P_I("head_k", K128), P_I("head_v", V128), P_I("n_head_v", Hv4),
+                                       P_F("scale", 0.0883883476), P_F("eps", 1e-6), P_S("act", "sigmoid"),
+                                       P_S("state_form", sf), P_I("stochastic_round", is_f16 ? 1 : 0) };
+                RadParam p_conv[]  = { P_I("q_len", ql), P_I("head_k", K128), P_I("head_v", V128), P_I("conv_width", W),
+                                       P_I("n_head_v", Hv4), P_F("scale", 0.0883883476), P_F("eps", 1e-6),
+                                       P_S("act", "sigmoid"), P_S("state_form", sf), P_I("stochastic_round", is_f16 ? 1 : 0) };
+                RadParam* pp = is_conv ? p_conv : p_plain;
+                const int np = is_conv ? 10 : 9;
+                const uint32_t sdt = is_f16 ? RAD_F16 : RAD_F32;
+                void* st_r_ptr = is_f16 ? static_cast<void*>(hst16_r.data()) : static_cast<void*>(hst_r.data());
+                void* st_b_ptr = is_f16 ? static_cast<void*>(hst16_b.data()) : static_cast<void*>(hst_b.data());
+                const int nsteps = is_anchor ? 2 : 1;
+                std::vector<int32_t> hna_c1 = { 1, 1 }, hna_c2 = { 1, 2 };
+                std::vector<int32_t> hna_a1_s = { 0, 1 }, hna_a2_s = { 0, 2 };
+                bool ok = true;
+                for (int step = 0; step < nsteps; ++step) {
+                    auto& hna_cur = is_anchor ? (is_conv ? ((step == 0) ? hna_c1 : hna_c2)
+                                                         : ((step == 0) ? hna_a1_s : hna_a2_s))
+                                              : hna_pc;
+                    auto& hsidx_cur = (step == 0) ? hsidx_s0 : hsidx_s1;
+                    RadTensor oq_t  = ec.with_oq ? make_2d(hoq_r.data(), RAD_I8, M2, Hv4 * V128) : empty;
+                    RadTensor osc_t = ec.with_oq ? make_2d(hosc_r.data(), RAD_F32, M2, Hv4) : empty;
+                    if (is_conv) {
+                        RadTensor rt[] = { make_2d(hx128.data(), RAD_BF16, M2, cdim128), make_2d(hcw128.data(), RAD_BF16, cdim128, W),
+                                           make_1d(hcb128.data(), RAD_BF16, cdim128), make_3d(hcs_r.data(), RAD_BF16, S2, cdim128, sl),
+                                           make_1d(hcidx2.data(), RAD_I32, S2), make_2d(ha128.data(), RAD_BF16, M2, Hv4),
+                                           make_2d(hb128.data(), RAD_BF16, M2, Hv4), make_1d(hAl128.data(), RAD_F32, Hv4),
+                                           make_1d(hdt128.data(), RAD_F32, Hv4), make_4d(st_r_ptr, sdt, nslot, Hv4, V128, K128),
+                                           make_2d(hsidx_cur.data(), RAD_I32, S2, si_cols), make_1d(hna_cur.data(), RAD_I32, S2),
+                                           make_1d(hcu2.data(), RAD_I32, S2 + 1), make_3d(hz128.data(), RAD_BF16, M2, Hv4, V128),
+                                           make_1d(hnw128.data(), RAD_F32, V128), make_3d(ho_r.data(), RAD_BF16, M2, Hv4, V128),
+                                           oq_t, osc_t };
+                        RadArgs ra { rt, 18, pp, np, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                        ok = ok && launch_ref_ok(ref, op, ra);
+                    } else {
+                        RadTensor rt[] = { make_3d(hq128.data(), RAD_BF16, M2, Hk2, K128), make_3d(hk128.data(), RAD_BF16, M2, Hk2, K128),
+                                           make_3d(hv128.data(), RAD_BF16, M2, Hv4, V128), make_2d(ha128.data(), RAD_BF16, M2, Hv4),
+                                           make_2d(hb128.data(), RAD_BF16, M2, Hv4), make_1d(hAl128.data(), RAD_F32, Hv4),
+                                           make_1d(hdt128.data(), RAD_F32, Hv4), make_4d(st_r_ptr, sdt, nslot, Hv4, V128, K128),
+                                           make_2d(hsidx_cur.data(), RAD_I32, S2, si_cols), make_1d(hna_cur.data(), RAD_I32, S2),
+                                           make_1d(hcu2.data(), RAD_I32, S2 + 1), make_3d(hz128.data(), RAD_BF16, M2, Hv4, V128),
+                                           make_1d(hnw128.data(), RAD_F32, V128), make_3d(ho_r.data(), RAD_BF16, M2, Hv4, V128),
+                                           oq_t, osc_t };
+                        RadArgs ra { rt, 16, pp, np, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                        ok = ok && launch_ref_ok(ref, op, ra);
+                    }
+                }
+                if (g_dry_run) {
+                    report(lbl, op, ok && (bw.find_kernel(kn) != nullptr), 0.0, 1.0);
+                    continue;
+                }
+                const size_t st_bytes = st_n * (is_f16 ? 2 : 4);
+                DevBuf dq(hq128.size() * 2), dk(hk128.size() * 2), dv(hv128.size() * 2),
+                       dx(hx128.size() * 2), dcw(hcw128.size() * 2), dcb(hcb128.size() * 2),
+                       dcs(hcs_b.size() * 2), dci(S2 * 4),
+                       da(ha128.size() * 2), db(hb128.size() * 2), dAl(Hv4 * 4), ddt(Hv4 * 4),
+                       dst(st_bytes), dsi(hsidx_s0.size() * 4), dna(S2 * 4), dcu((S2 + 1) * 4),
+                       dz(hz128.size() * 2), dnw(V128 * 4), do_(ho_b.size() * 2),
+                       doq(hoq_b.size()), dosc(hosc_b.size() * 4);
+                ok = ok && dq.upload(hq128.data()) && dk.upload(hk128.data()) && dv.upload(hv128.data()) &&
+                     dx.upload(hx128.data()) && dcw.upload(hcw128.data()) && dcb.upload(hcb128.data()) &&
+                     dcs.upload(hcs_b.data()) && dci.upload(hcidx2.data()) &&
+                     da.upload(ha128.data()) && db.upload(hb128.data()) && dAl.upload(hAl128.data()) &&
+                     ddt.upload(hdt128.data()) && dst.upload(st_b_ptr) &&
+                     dcu.upload(hcu2.data()) && dz.upload(hz128.data()) && dnw.upload(hnw128.data());
+                for (int step = 0; step < nsteps; ++step) {
+                    auto& hna_cur = is_anchor ? (is_conv ? ((step == 0) ? hna_c1 : hna_c2)
+                                                         : ((step == 0) ? hna_a1_s : hna_a2_s))
+                                              : hna_pc;
+                    auto& hsidx_cur = (step == 0) ? hsidx_s0 : hsidx_s1;
+                    ok = ok && dna.upload(hna_cur.data()) && dsi.upload(hsidx_cur.data());
+                    RadTensor oq_t  = ec.with_oq ? make_2d(doq.ptr, RAD_I8, M2, Hv4 * V128) : empty;
+                    RadTensor osc_t = ec.with_oq ? make_2d(dosc.ptr, RAD_F32, M2, Hv4) : empty;
+                    if (is_conv) {
+                        RadTensor bt[] = { make_2d(dx.ptr, RAD_BF16, M2, cdim128), make_2d(dcw.ptr, RAD_BF16, cdim128, W),
+                                           make_1d(dcb.ptr, RAD_BF16, cdim128), make_3d(dcs.ptr, RAD_BF16, S2, cdim128, sl),
+                                           make_1d(dci.ptr, RAD_I32, S2), make_2d(da.ptr, RAD_BF16, M2, Hv4),
+                                           make_2d(db.ptr, RAD_BF16, M2, Hv4), make_1d(dAl.ptr, RAD_F32, Hv4),
+                                           make_1d(ddt.ptr, RAD_F32, Hv4), make_4d(dst.ptr, sdt, nslot, Hv4, V128, K128),
+                                           make_2d(dsi.ptr, RAD_I32, S2, si_cols), make_1d(dna.ptr, RAD_I32, S2),
+                                           make_1d(dcu.ptr, RAD_I32, S2 + 1), make_3d(dz.ptr, RAD_BF16, M2, Hv4, V128),
+                                           make_1d(dnw.ptr, RAD_F32, V128), make_3d(do_.ptr, RAD_BF16, M2, Hv4, V128),
+                                           oq_t, osc_t };
+                        RadArgs ba { bt, 18, pp, np, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                        ok = ok && launch_bw_ok(bw, kn, ba, s);
+                    } else {
+                        RadTensor bt[] = { make_3d(dq.ptr, RAD_BF16, M2, Hk2, K128), make_3d(dk.ptr, RAD_BF16, M2, Hk2, K128),
+                                           make_3d(dv.ptr, RAD_BF16, M2, Hv4, V128), make_2d(da.ptr, RAD_BF16, M2, Hv4),
+                                           make_2d(db.ptr, RAD_BF16, M2, Hv4), make_1d(dAl.ptr, RAD_F32, Hv4),
+                                           make_1d(ddt.ptr, RAD_F32, Hv4), make_4d(dst.ptr, sdt, nslot, Hv4, V128, K128),
+                                           make_2d(dsi.ptr, RAD_I32, S2, si_cols), make_1d(dna.ptr, RAD_I32, S2),
+                                           make_1d(dcu.ptr, RAD_I32, S2 + 1), make_3d(dz.ptr, RAD_BF16, M2, Hv4, V128),
+                                           make_1d(dnw.ptr, RAD_F32, V128), make_3d(do_.ptr, RAD_BF16, M2, Hv4, V128),
+                                           oq_t, osc_t };
+                        RadArgs ba { bt, 16, pp, np, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                        ok = ok && launch_bw_ok(bw, kn, ba, s);
+                    }
+                }
+                ok = ok && do_.download(ho_b.data()) && dst.download(st_b_ptr);
+                if (is_conv) ok = ok && dcs.download(hcs_b.data());
+                double worst = bf16_ulp_check(ho_r, ho_b, 3.0, 2e-3);
+                worst = std::max(worst, is_f16 ? f16_state_err(hst16_r, hst16_b)
+                                               : max_abs_diff_f32(hst_r, hst_b) * 1e3);
+                if (is_conv) worst = std::max(worst, bf16_ulp_check(hcs_r, hcs_b, 1.0, 1e-4));
+                if (ec.with_oq) {
+                    /* NOTE: libref/ref_gdn.cpp hardcodes qmax=448.0f even for RAD_I8 o_q, whereas
+                     * both libbw and libr4d correctly use qmax=127.0f for RAD_I8. Since ho_b is
+                     * already verified against libref (ho_r) above and the kernel quantizes its
+                     * stored BF16 output s_o (== ho_b), check exact int8 and bit-identical osc
+                     * directly against ho_b using the kernel's exact float arithmetic. */
+                    ok = ok && doq.download(hoq_b.data()) && dosc.download(hosc_b.data());
+                    int oq_mismatches = 0;
+                    for (int64_t r = 0; r < M2; ++r) {
+                        for (int64_t h = 0; h < Hv4; ++h) {
+                            float am = 0.0f;
+                            for (int64_t e = 0; e < V128; ++e) {
+                                const float ov = rad_bf16_to_f32(ho_b[static_cast<size_t>((r * Hv4 + h) * V128 + e)]);
+                                am = std::max(am, std::fabs(ov));
+                            }
+                            const float qsc = (am > 0.0f) ? (am * (1.0f / 127.0f)) : 1.0f;
+                            float qinv = (qsc > 0.0f) ? (1.0f / qsc) : 0.0f;
+                            if (!std::isfinite(qinv)) qinv = 0.0f;
+                            uint32_t exp_sc_bits = 0, got_sc_bits = 0;
+                            std::memcpy(&exp_sc_bits, &qsc, 4);
+                            std::memcpy(&got_sc_bits, &hosc_b[static_cast<size_t>(r * Hv4 + h)], 4);
+                            if (exp_sc_bits != got_sc_bits) ++oq_mismatches;
+                            for (int64_t e = 0; e < V128; ++e) {
+                                const size_t idx = static_cast<size_t>((r * Hv4 + h) * V128 + e);
+                                float c = rad_bf16_to_f32(ho_b[idx]) * qinv;
+                                if (c > 127.0f)  c = 127.0f;
+                                if (c < -127.0f) c = -127.0f;
+                                const int8_t exp_q = static_cast<int8_t>(std::isnan(c) ? 0.0f : std::rintf(c));
+                                if (hoq_b[idx] != exp_q) ++oq_mismatches;
+                            }
+                        }
+                    }
+                    if (oq_mismatches > 0) worst = std::max(worst, 1.0 + static_cast<double>(oq_mismatches));
+                }
+                report(lbl, op, ok && worst <= 1.0, worst, 1.0);
+            }
+            g_rng = saved_rng_gdn;
+        }
     }
 
     /* 11g. gdn_gated_rmsnorm */
