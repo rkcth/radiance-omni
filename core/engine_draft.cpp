@@ -126,6 +126,7 @@ int Engine::step_state_init() {
             RAD_INFO("MTP coupled LIVE: %d linear round(s), x~Q from the draft shortlist, "
                      "maximal coupling at the verify; fixed-seed tokens are NOT preserved",
                      drafter_.depth);
+        if (cfg_.spec_online_estimator) spec_pend_.assign((size_t)n_slot, SpecPend{});
     }
 
     /* --draft-depth adaptive: the rule, the per-round readback of the chain's states and one host
@@ -281,6 +282,7 @@ void Engine::step_state_fini() {
     for (RadEvent& e : depth_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
     if (depth_log_) std::fclose(depth_log_);
     depth_log_ = nullptr;
+    spec_pend_.clear();
     if (step_end_) rad_event_destroy(step_end_);
     step_end_ = nullptr;
     if (tok_end_) rad_event_destroy(tok_end_);
@@ -739,6 +741,9 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
 
     /* --draft-depth adaptive: every row starts a chain; a greedy row (no draw) has no law. */
     const bool adepth = depth_cfg_.on && n > 0;
+    const bool use_spec_est = adepth && depth_cfg_.load && cfg_.spec_online_estimator;
+    SpecOnlineParams spec_est_snap{};
+    if (use_spec_est) spec_est_snap = sched_.spec_estimator_snapshot();
     depth_load_step_ = false;
     if (adepth) {
         depth_seen_ = 0;
@@ -765,7 +770,8 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
             if (need >= 1) RAD_TRY(depth_observe_upto(need, n, so));
             bool any = false;
             if (depth_load_step_)
-                any = draft_depth_go_load(depth_cfg_, depth_row_.data(), n, rd, depth_other_rows_);
+                any = draft_depth_go_load(depth_cfg_, depth_row_.data(), n, rd, depth_other_rows_,
+                                          use_spec_est ? &spec_est_snap : nullptr);
             else
                 for (int i = 0; i < n; ++i)
                     any = draft_depth_go(depth_cfg_, &depth_row_[(size_t)i], rd) || any;
@@ -848,7 +854,8 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
     if (adepth && depth_load_step_ && depth_cfg_.late && serial_done_ >= 2) {
         const int upto = std::max(depth_seen_, serial_done_ - std::max(0, depth_cfg_.late_lag));
         if (upto > depth_seen_) RAD_TRY(depth_observe_upto(upto, n, so));
-        draft_depth_select(depth_cfg_, depth_row_.data(), n, serial_done_, depth_other_rows_);
+        draft_depth_select(depth_cfg_, depth_row_.data(), n, serial_done_, depth_other_rows_,
+                           use_spec_est ? &spec_est_snap : nullptr);
     }
     if (adepth) {
         DepthStats& ds = depth_stats_;
@@ -935,6 +942,23 @@ int Engine::finish_serial_drafter(const StepOut& so) {
             ++depth_stats_.acc_n[e.n_spec];
         }
     }
+    /* --spec-online-estimator (Arm B): settle verified coupled chains into the online q_max
+     * estimator using strictly the actual verified depth e.n_spec (unbiased under Arm A trim). */
+    if (cfg_.spec_online_estimator && mtp_couple_ && !spec_pend_.empty()) {
+        for (size_t i = 0; i < plan.e.size(); ++i) {
+            const StepEntry& e = plan.e[i];
+            if (so.first_row[i] < 0 || e.n_spec <= 0 || e.n_spec > (int)RAD_MTP_COUPLE_MAX_ROUNDS ||
+                e.ngram || e.suffix || e.card < 0 || (size_t)e.card >= spec_pend_.size() ||
+                (size_t)e.card >= couple_by_card_.size())
+                continue;
+            const RadMtpCoupleDraw& d = couple_by_card_[(size_t)e.card];
+            if (d.seq != e.seq || d.mode != 1) continue;
+            const SpecPend& sp = spec_pend_[(size_t)e.card];
+            if (sp.valid && sp.seq == e.seq && e.n_spec <= sp.n_q)
+                sched_.observe_spec_chain(e.seq, sp.qmax, sp.n_q, e.n_spec, std::max(0, so.accepted[i]));
+        }
+        for (SpecPend& sp : spec_pend_) sp.valid = false;
+    }
     sched_.serial_end(serial_done_);
     for (DepthPend& pd : depth_pend_) pd.depth = 0;     /* settled above, or never verified */
     if (serial_done_ <= 0 || serial_rows_ <= 0) return RAD_OK;
@@ -977,6 +1001,26 @@ int Engine::finish_serial_drafter(const StepOut& so) {
                     pd.n_s = r;
                 }
                 if (pd.n_s < row_nodes) pd.depth = 0;   /* a round with no law: not counted */
+            }
+        }
+        if (cfg_.spec_online_estimator && rc == RAD_OK && mtp_couple_ && couple_readback_ &&
+            row_nodes >= 1 && couple_draw_stage_[(size_t)i].mode == 1) {
+            const int32_t card = serial_row_[(size_t)i].card;
+            if (card >= 0 && (size_t)card < spec_pend_.size()) {
+                SpecPend& sp = spec_pend_[(size_t)card];
+                sp.seq = seq;
+                sp.n_q = 0;
+                sp.valid = false;
+                const int ran = std::min(done, (int)std::min<int64_t>(RAD_MTP_COUPLE_MAX_ROUNDS, couple_planes_));
+                for (int r = 1; r <= ran; ++r) {
+                    const RadMtpCoupleState& cs = couple_readback_[(int64_t)(r - 1) * couple_rows_ + i];
+                    if (std::memcmp(&cs.draw, &couple_draw_stage_[(size_t)i], sizeof cs.draw)) break;
+                    const double st = draft_depth_stat(cs, r, DRAFT_DEPTH_TOP);
+                    if (st < 0.0) break;
+                    sp.qmax[r - 1] = (float)st;
+                    sp.n_q = r;
+                }
+                if (sp.n_q >= 1) sp.valid = true;
             }
         }
         if (mtp_couple_)
@@ -1246,10 +1290,42 @@ int Engine::finish_block_drafter(const StepOut& so) {
                         "sequence %llu and the host %d ending in %d; the query pass ran from the "
                         "card's", drafter_.name, S.acc, S.tok[0], (unsigned long long)e.seq,
                         so.accepted[i], so.token[i]);
-                sched_.block_end();
+                if (cfg_.spec_online_estimator && mtp_couple_ && !spec_pend_.empty()) {
+        const StepPlan& plan = sched_.plan();
+        for (size_t i = 0; i < plan.e.size(); ++i) {
+            const StepEntry& e = plan.e[i];
+            if (so.first_row[i] < 0 || e.n_spec <= 0 || e.n_spec > (int)RAD_MTP_COUPLE_MAX_ROUNDS ||
+                e.ngram || e.suffix || e.card < 0 || (size_t)e.card >= spec_pend_.size() ||
+                (size_t)e.card >= couple_by_card_.size())
+                continue;
+            const RadMtpCoupleDraw& d = couple_by_card_[(size_t)e.card];
+            if (d.seq != e.seq || d.mode != 1) continue;
+            const SpecPend& sp = spec_pend_[(size_t)e.card];
+            if (sp.valid && sp.seq == e.seq && e.n_spec <= sp.n_q)
+                sched_.observe_spec_chain(e.seq, sp.qmax, sp.n_q, e.n_spec, std::max(0, so.accepted[i]));
+        }
+        for (SpecPend& sp : spec_pend_) sp.valid = false;
+    }
+    sched_.block_end();
                 return RAD_E_STATE;
             }
         }
+    }
+    if (cfg_.spec_online_estimator && mtp_couple_ && !spec_pend_.empty()) {
+        const StepPlan& plan = sched_.plan();
+        for (size_t i = 0; i < plan.e.size(); ++i) {
+            const StepEntry& e = plan.e[i];
+            if (so.first_row[i] < 0 || e.n_spec <= 0 || e.n_spec > (int)RAD_MTP_COUPLE_MAX_ROUNDS ||
+                e.ngram || e.suffix || e.card < 0 || (size_t)e.card >= spec_pend_.size() ||
+                (size_t)e.card >= couple_by_card_.size())
+                continue;
+            const RadMtpCoupleDraw& d = couple_by_card_[(size_t)e.card];
+            if (d.seq != e.seq || d.mode != 1) continue;
+            const SpecPend& sp = spec_pend_[(size_t)e.card];
+            if (sp.valid && sp.seq == e.seq && e.n_spec <= sp.n_q)
+                sched_.observe_spec_chain(e.seq, sp.qmax, sp.n_q, e.n_spec, std::max(0, so.accepted[i]));
+        }
+        for (SpecPend& sp : spec_pend_) sp.valid = false;
     }
     sched_.block_end();
     if (block_rows_ <= 0) return RAD_OK;
@@ -1281,6 +1357,26 @@ int Engine::finish_block_drafter(const StepOut& so) {
         const uint64_t seq = block_row_[(size_t)i].seq;
         const StepSlot& S = slots_host_[block_row_[(size_t)i].card];
         const int rc = sched_.set_draft(seq, d, steps, tree_ ? S.par : nullptr);
+        if (cfg_.spec_online_estimator && rc == RAD_OK && mtp_couple_ && couple_readback_ &&
+            steps >= 1 && couple_draw_stage_[(size_t)i].mode == 1) {
+            const int32_t card = block_row_[(size_t)i].card;
+            if (card >= 0 && (size_t)card < spec_pend_.size()) {
+                SpecPend& sp = spec_pend_[(size_t)card];
+                sp.seq = seq;
+                sp.n_q = 0;
+                sp.valid = false;
+                const int ran = std::min(steps, (int)std::min<int64_t>(RAD_MTP_COUPLE_MAX_ROUNDS, couple_planes_));
+                for (int r = 1; r <= ran; ++r) {
+                    const RadMtpCoupleState& cs = couple_readback_[(int64_t)(r - 1) * couple_rows_ + i];
+                    if (std::memcmp(&cs.draw, &couple_draw_stage_[(size_t)i], sizeof cs.draw)) break;
+                    const double st = draft_depth_stat(cs, r, DRAFT_DEPTH_TOP);
+                    if (st < 0.0) break;
+                    sp.qmax[r - 1] = (float)st;
+                    sp.n_q = r;
+                }
+                if (sp.n_q >= 1) sp.valid = true;
+            }
+        }
         if (mtp_couple_)
             RAD_TRY(bind_couple(seq, i, steps, rc == RAD_OK, block_row_[(size_t)i].card));
     }

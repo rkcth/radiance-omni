@@ -201,6 +201,11 @@ struct SchedMetrics {
     /* --draft-max-lanes: steps whose block drafter was gated off because more than K sequences
      * decoded (Scheduler::block_begin). */
     int64_t draft_gated_steps = 0;
+    /* --spec-verify-budget: steps where the per-card verify-token budget trimmed draft slots,
+     * total draft slots trimmed, and steps stepped all the way down to pure decode (k = 0). */
+    int64_t spec_budget_trimmed_steps = 0;
+    int64_t spec_budget_trimmed_drafts = 0;
+    int64_t spec_budget_zero_steps = 0;
     /* --draft-min-accept: sequence-steps a block drafter did not propose for a sequence whose
      * acceptance was below the threshold (probes excluded). */
     int64_t draft_acc_gated_steps = 0;

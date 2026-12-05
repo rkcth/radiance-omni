@@ -5,6 +5,7 @@
 
 #include "mm/encoder_cache.h"
 #include "mm/processor.h"
+#include "sched/draft_depth.h"
 #include "sched/mtp_couple_bind.h"
 #include "sched/scheduler.h"
 #include "sched/advance_impl.h"
@@ -13495,4 +13496,494 @@ TEST(a_media_staging_failure_fails_only_the_bad_request_and_logs_it) {
     CHECK_EQ((int)f.sch.find(good)->state, (int)ReqState::Running);
     f.commit_plain(7);
     CHECK_EQ(f.sch.find(good)->output.size(), 2u);
+}
+
+/* ================================================================== P2.5 A3: Arm A + Arm B tests */
+
+TEST(spec_budget_off_preserves_exact_stock_behavior) {
+    auto run = [](bool explicit_off, int64_t* out_tok, std::vector<int32_t>* out_specs) {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256);
+        f.cfg.n_spec = 5;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.depth = 5;
+        f.prog.drafter.block = 6;
+        if (explicit_off) {
+            f.cfg.spec_verify_budget = 0;
+            f.cfg.spec_online_estimator = false;
+        }
+        CHECK_OK(f.start());
+        std::vector<uint64_t> ids;
+        for (int i = 0; i < 6; ++i) ids.push_back(f.submit(8, 32));
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(11);
+        const int32_t d[5] = { 1, 2, 3, 4, 5 };
+        for (uint64_t id : ids) CHECK_EQ(f.sch.set_draft(id, d, 5), RAD_OK);
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        out_specs->clear();
+        for (const StepEntry& e : f.sch.plan().e) out_specs->push_back(e.n_spec);
+        CHECK_EQ(f.sch.metrics().spec_budget_trimmed_steps, 0L);
+        CHECK_EQ(f.sch.metrics().spec_budget_trimmed_drafts, 0L);
+        CHECK_EQ(f.sch.metrics().spec_budget_zero_steps, 0L);
+        *out_tok = b->n_tok;
+    };
+    int64_t stock_tok = 0, off_tok = 0;
+    std::vector<int32_t> stock_specs, off_specs;
+    run(false, &stock_tok, &stock_specs);
+    run(true, &off_tok, &off_specs);
+    CHECK_EQ(stock_tok, off_tok);
+    CHECK_EQ(stock_tok, (int64_t)(6 * (1 + 5)));
+    CHECK(stock_specs == off_specs);
+}
+
+TEST(spec_budget_arm_a_enforces_cap_across_concurrencies_and_falls_back_to_pure_decode) {
+    /* Direct allocator invariants across c = 1, 4, 8, 16, 32 and budgets 16, 24, 32. */
+    const int cs[] = { 1, 4, 8, 16, 32 };
+    const int budgets[] = { 16, 24, 32 };
+    for (int B : budgets) {
+        for (int c : cs) {
+            std::vector<SpecBudgetSeq> seqs((size_t)c);
+            for (int i = 0; i < c; ++i) {
+                seqs[(size_t)i].want = 7;
+                seqs[(size_t)i].fallback_alpha = 0.2 + 0.7 * ((double)i / (double)std::max(1, c - 1));
+                seqs[(size_t)i].remaining_tokens = 128;
+            }
+            std::vector<int> k((size_t)c, -1);
+            const int tot_d = spec_budget_allocate(B, seqs.data(), c, k.data());
+            int sum_k = 0;
+            for (int i = 0; i < c; ++i) {
+                CHECK(k[(size_t)i] >= 0 && k[(size_t)i] <= seqs[(size_t)i].want);
+                sum_k += k[(size_t)i];
+            }
+            CHECK_EQ(sum_k, tot_d);
+            if (B >= c) {
+                CHECK(c + sum_k <= B);
+                CHECK_EQ(sum_k, std::min(c * 7, B - c));
+            } else {
+                CHECK_EQ(sum_k, 0);
+            }
+            /* Higher acceptance sequence never receives fewer drafts than a lower acceptance peer
+             * when starve_steps and remaining_tokens are equal. */
+            if (c >= 2) CHECK(k[(size_t)(c - 1)] >= k[0]);
+        }
+    }
+
+    /* Live Scheduler::step() verification across c = 1, 4, 8, 16, 32 with budget = 24. */
+    const int32_t drafts7[7] = { 10, 11, 12, 13, 14, 15, 16 };
+    for (int c : cs) {
+        Fixture f;
+        f.build(/*blocks=*/8192, /*states=*/64, /*max_tok=*/512);
+        f.cfg.max_seqs = 64;
+        f.cfg.n_spec = 7;
+        f.cfg.spec_verify_budget = 24;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.depth = 7;
+        f.prog.drafter.block = 8;
+        CHECK_OK(f.start());
+
+        std::vector<uint64_t> ids;
+        for (int i = 0; i < c; ++i) ids.push_back(f.submit(4, 64));
+        /* Prefill all c prompts into decode. */
+        while (true) {
+            bool all_dec = true;
+            for (uint64_t id : ids)
+                if (f.sch.find(id)->output.empty()) all_dec = false;
+            if (all_dec) break;
+            REQUIRE(f.sch.step() != nullptr);
+            f.commit_plain(9);
+        }
+
+        for (uint64_t id : ids) CHECK_EQ(f.sch.set_draft(id, drafts7, 7), RAD_OK);
+        /* Zero heap allocations on the budgeted decode step path. */
+        g_allocs = 0;
+        g_counting = true;
+        const RadBatch* b = f.sch.step();
+        g_counting = false;
+        CHECK_EQ(g_allocs, 0L);
+        REQUIRE(b != nullptr);
+        CHECK_EQ(b->n_seq, (int64_t)c);
+
+        int64_t verify_rows = 0;
+        for (const StepEntry& e : f.sch.plan().e) {
+            CHECK(!e.is_prefill);
+            verify_rows += 1 + e.n_spec;
+        }
+        CHECK_EQ(verify_rows, b->n_tok);
+        if (c < 24) {
+            CHECK(verify_rows <= 24);
+            CHECK_EQ(verify_rows, (int64_t)std::min(c * 8, 24));
+        } else {
+            /* High concurrency (c=32 > budget=24): pure decode k=0, never drops a sequence. */
+            CHECK_EQ(verify_rows, (int64_t)c);
+            for (const StepEntry& e : f.sch.plan().e) CHECK_EQ(e.n_spec, 0);
+            CHECK(f.sch.metrics().spec_budget_zero_steps >= 1);
+        }
+        /* Drafter block_begin skips query pass when c >= budget, while keeping context pass. */
+        std::vector<Scheduler::BlockRow> brow((size_t)c);
+        const int nb = f.sch.block_begin(8, 7, 0, 0, brow.data(), c, /*on_card=*/true);
+        if (c >= 24) CHECK_EQ(nb, 0);
+        else         CHECK_EQ(nb, c);
+        f.sch.block_end();
+        f.commit_plain(9);
+    }
+}
+
+TEST(spec_budget_arm_a_prioritizes_acceptance_and_remaining_without_starvation) {
+    /* Near-completion priority tie-break when acceptance is equal. */
+    SpecBudgetSeq tie[2];
+    tie[0].want = 4; tie[0].fallback_alpha = 0.6; tie[0].remaining_tokens = 200;
+    tie[1].want = 4; tie[1].fallback_alpha = 0.6; tie[1].remaining_tokens = 4;
+    int tk[2] = {};
+    CHECK_EQ(spec_budget_allocate(/*budget=*/3, tie, 2, tk), 1);
+    CHECK_EQ(tk[0], 0);
+    CHECK_EQ(tk[1], 1);
+
+    /* Zero starvation: low-acceptance seq vs high-acceptance seq under tight budget (c=2, B=3).
+     * Even with huge acceptance gap (0.95 vs 0.05), the low-acceptance sequence MUST receive a
+     * probe slot within <= kStarveForce + 1 steps. */
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/128);
+    f.cfg.n_spec = 4;
+    f.cfg.spec_verify_budget = 3;   /* c=2 -> exactly 1 draft slot per step! */
+    f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+    f.prog.drafter.depth = 4;
+    CHECK_OK(f.start());
+
+    const uint64_t hi = f.submit(4, 100);
+    const uint64_t lo = f.submit(4, 100);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(5);
+
+    const int32_t d4[4] = { 1, 2, 3, 4 };
+    int hi_draft_steps = 0, lo_draft_steps = 0;
+    int max_lo_gap = 0, cur_lo_gap = 0;
+    for (int step = 0; step < 30; ++step) {
+        CHECK_EQ(f.sch.set_draft(hi, d4, 4), RAD_OK);
+        CHECK_EQ(f.sch.set_draft(lo, d4, 4), RAD_OK);
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(b->n_tok, (int64_t)3);   /* strictly <= budget 3 every single step */
+        const StepPlan& pl = f.sch.plan();
+        std::vector<int32_t> acc(pl.e.size(), 0), tok(pl.e.size(), 7);
+        std::vector<uint8_t> eos(pl.e.size(), 0);
+        for (size_t i = 0; i < pl.e.size(); ++i) {
+            if (pl.e[i].seq == hi) {
+                if (pl.e[i].n_spec > 0) { ++hi_draft_steps; acc[i] = pl.e[i].n_spec; }
+            } else if (pl.e[i].seq == lo) {
+                if (pl.e[i].n_spec > 0) {
+                    ++lo_draft_steps;
+                    acc[i] = 0;   /* consistently rejects */
+                    cur_lo_gap = 0;
+                } else {
+                    ++cur_lo_gap;
+                    if (cur_lo_gap > max_lo_gap) max_lo_gap = cur_lo_gap;
+                }
+            }
+        }
+        Scheduler::StepResult r;
+        r.n_seq = (int)pl.e.size();
+        r.n_accepted = acc.data();
+        r.token = tok.data();
+        r.eos = eos.data();
+        CHECK_OK(f.sch.commit(r));
+    }
+    CHECK(hi_draft_steps > lo_draft_steps);
+    CHECK(lo_draft_steps >= 2);
+    CHECK(max_lo_gap <= (int)SpecBudgetPolicy::kStarveForce);
+}
+
+TEST(spec_budget_arm_a_pipelined_step_next_and_serial_begin_cap_cleanly) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256);
+    f.cfg.n_spec = 6;
+    f.cfg.spec_verify_budget = 10;   /* c=4 -> d_budget = 6 total drafts across 4 seqs */
+    f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+    f.prog.drafter.depth = 6;
+    CHECK_OK(f.start());
+
+    std::vector<uint64_t> ids;
+    for (int i = 0; i < 4; ++i) {
+        const uint64_t id = f.submit(4, 40);
+        f.sch.find(id)->speculation_fixed = true;
+        ids.push_back(id);
+    }
+    REQUIRE(f.sch.step() != nullptr);
+
+    /* serial_begin caps rounds <= d_budget (6). */
+    int rounds = 6;
+    Scheduler::SerialRow srows[8];
+    const int ns = f.sch.serial_begin(&rounds, srows, 8);
+    CHECK_EQ(ns, 4);
+    CHECK_EQ(rounds, 6);
+
+    /* issue_ahead expects 6 drafts per row -> step_next trims to sum(1+k_i) <= 10. */
+    for (int i = 0; i < ns; ++i) f.sch.expect_draft(srows[i].seq, 6);
+    const RadBatch* nb = f.sch.step_next();
+    REQUIRE(nb != nullptr);
+    CHECK_EQ(nb->n_tok, (int64_t)10);
+
+    /* Commit current step, then publish raw 6-token proposals via set_draft: must clamp to
+     * step_next's budgeted counts without RAD_E_STATE! */
+    f.commit_plain(7);
+    f.sch.serial_end(6);
+    const int32_t d6[6] = { 1, 2, 3, 4, 5, 6 };
+    for (int i = 0; i < ns; ++i) CHECK_EQ(f.sch.set_draft(srows[i].seq, d6, 6), RAD_OK);
+    f.sch.promote_next();
+    int64_t sum_rows = 0;
+    for (const StepEntry& e : f.sch.plan().e) {
+        sum_rows += 1 + e.n_spec;
+        CHECK_EQ(e.req->n_draft, e.n_spec);
+    }
+    CHECK_EQ(sum_rows, (int64_t)10);
+    f.commit_plain(8);
+
+    /* High concurrency (c >= budget): serial_begin skips drafting completely (0 drafting rows). */
+    Fixture f0;
+    f0.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256);
+    f0.cfg.n_spec = 6;
+    f0.cfg.spec_verify_budget = 4;   /* c=4 -> d_budget = 0 */
+    f0.prog.drafter.kind = RAD_DRAFT_SERIAL;
+    f0.prog.drafter.depth = 6;
+    CHECK_OK(f0.start());
+    for (int i = 0; i < 4; ++i) f0.submit(4, 40);
+    REQUIRE(f0.sch.step() != nullptr);
+    int r0 = 6;
+    Scheduler::SerialRow sr0[8];
+    CHECK_EQ(f0.sch.serial_begin(&r0, sr0, 8), 0);
+    f0.sch.serial_end(0);
+    f0.commit_plain(7);
+}
+
+TEST(spec_online_estimator_arm_b_invariants_monotonicity_nan_safety_and_convergence) {
+    SpecOnlineEstimator est;
+    /* 1. Cold-start prior: p_mle == q_max, LCB strictly conservative (p_lcb <= p_mle), finite. */
+    const SpecOnlineParams& p0 = est.params();
+    for (double q : { 0.05, 0.25, 0.5, 0.75, 0.95 }) {
+        const double pm = p0.predict_cond_mle(1, q);
+        const double pl = p0.predict_cond(1, q);
+        CHECK(std::isfinite(pm) && std::isfinite(pl));
+        CHECK_NEAR(pm, q, 1e-4);
+        CHECK(pl <= pm + 1e-12);
+        CHECK(pl > 0.0 && pl < 1.0);
+    }
+
+    /* 2. NaN / +Inf / -Inf / negative / >1.0 / OOB index safety (never corrupts or crashes). */
+    const float bad_q[4] = {
+        std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity(),
+        -0.5f,
+        1.5f,
+    };
+    est.observe_chain(4, 2, bad_q, 4);
+    CHECK_EQ(est.observations(), 0L);
+    CHECK_EQ(est.chains(), 0L);
+    CHECK(std::isfinite(est.params().predict_cond(-3, std::numeric_limits<double>::quiet_NaN())));
+    CHECK(std::isfinite(est.params().predict_cond(99, std::numeric_limits<double>::infinity())));
+    CHECK(std::isfinite(est.params().predict_cond(0, -std::numeric_limits<double>::infinity())));
+    CHECK(std::isfinite(est.params().predict_marginal(32, bad_q, 4)));
+    const int safe_k = est.params().recommend_depth(32, bad_q, 4);
+    CHECK(safe_k >= 0 && safe_k <= 32);
+
+    /* 3. Right-censoring: chain depth=5, accepted=1 evaluates ONLY positions 1 (acc) & 2 (rej). */
+    const float q5[5] = { 0.9f, 0.8f, 0.7f, 0.6f, 0.5f };
+    est.observe_chain(5, 1, q5, 5);
+    CHECK_EQ(est.observations(), 2L);
+    CHECK_EQ(est.chains(), 1L);
+
+    /* 4. Strict q_max monotonicity & prefix-closed marginal monotonicity even under adversarial
+     * anti-correlated noise (slope must clamp >= 0, LCB must stay non-decreasing in q_max). */
+    SpecOnlineEstimator adv;
+    for (int i = 0; i < 64; ++i) {
+        const float hi_q[2] = { 0.95f, 0.95f };
+        const float lo_q[2] = { 0.10f, 0.10f };
+        adv.observe_chain(2, 0, hi_q, 2);   /* reject high q_max */
+        adv.observe_chain(2, 2, lo_q, 2);   /* accept low q_max */
+    }
+    adv.refit();
+    CHECK(adv.params().slope >= 0.0);
+    for (int pos = 1; pos <= SpecOnlineParams::kMaxPos; ++pos) {
+        double prev = -1.0;
+        for (int g = 0; g <= 20; ++g) {
+            const double q = 0.01 + 0.98 * ((double)g / 20.0);
+            const double c = adv.params().predict_cond(pos, q);
+            CHECK(std::isfinite(c));
+            CHECK(c >= prev - 1e-12);
+            prev = c;
+        }
+    }
+
+    /* 5. High-accept vs low-accept adaptation & convergence on synthetic logistic regimes. */
+    uint64_t rng = 0x123456789abcdef0ull;
+    auto urand = [&]() {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        return (double)(rng >> 11) / 9007199254740992.0;
+    };
+
+    /* High-accept regime (e.g., T=0 code/JSON: true p_k = sigmoid(1.2 * logit(q_max) + 1.5)). */
+    SpecOnlineEstimator hi_est;
+    for (int t = 0; t < 200; ++t) {
+        float q[5];
+        int acc = 0;
+        bool alive = true;
+        for (int r = 0; r < 5; ++r) {
+            q[r] = (float)(0.55 + 0.40 * urand());
+            if (alive) {
+                const double p_true = spec_detail::safe_sigmoid(1.2 * spec_detail::safe_logit(q[r]) + 1.5);
+                if (urand() < p_true) ++acc;
+                else alive = false;
+            }
+        }
+        hi_est.observe_chain(5, acc, q, 5);
+    }
+    hi_est.refit();
+    CHECK(hi_est.refits() > 0);
+    const double hi_pred_mle = hi_est.params().predict_cond_mle(1, 0.75);
+    const double hi_pred_lcb = hi_est.params().predict_cond(1, 0.75);
+    const double hi_true_75  = spec_detail::safe_sigmoid(1.2 * spec_detail::safe_logit(0.75) + 1.5);
+    CHECK(std::fabs(hi_pred_mle - hi_true_75) < 0.08);
+    CHECK(hi_pred_lcb <= hi_pred_mle + 1e-12);
+    CHECK(hi_pred_mle - hi_pred_lcb < 0.10);   /* LCB tightened after 200 chains */
+    const float q_hi_probe[5] = { 0.85f, 0.85f, 0.85f, 0.85f, 0.85f };
+    CHECK(hi_est.params().recommend_depth(5, q_hi_probe, 5) >= 4);
+
+    /* Low-accept regime (hard prose: true p_k = sigmoid(0.8 * logit(q_max) - 2.6)). */
+    SpecOnlineEstimator lo_est;
+    for (int t = 0; t < 200; ++t) {
+        float q[5];
+        int acc = 0;
+        bool alive = true;
+        for (int r = 0; r < 5; ++r) {
+            q[r] = (float)(0.20 + 0.50 * urand());
+            if (alive) {
+                const double p_true = spec_detail::safe_sigmoid(0.8 * spec_detail::safe_logit(q[r]) - 2.6);
+                if (urand() < p_true) ++acc;
+                else alive = false;
+            }
+        }
+        lo_est.observe_chain(5, acc, q, 5);
+    }
+    lo_est.refit();
+    const float q_lo_probe[5] = { 0.40f, 0.40f, 0.40f, 0.40f, 0.40f };
+    CHECK_EQ(lo_est.params().recommend_depth(5, q_lo_probe, 5), 0);
+
+    /* Marginal monotonicity check. */
+    double m_prev = 1.0;
+    for (int d = 1; d <= 5; ++d) {
+        const double md = hi_est.params().predict_marginal(d, q_hi_probe, 5);
+        CHECK(md <= m_prev + 1e-12);
+        CHECK(md >= 0.0);
+        m_prev = md;
+    }
+
+    /* Integration with draft_depth_go_load & draft_depth_select (est != nullptr). */
+    DraftDepthCfg dcfg;
+    dcfg.on = true; dcfg.max = 4; dcfg.min = 1; dcfg.lag = 1; dcfg.load = true; dcfg.late = true;
+    dcfg.load_min = 1;
+    draft_depth_load_defaults(&dcfg);
+    DraftDepthRow rows[2];
+    draft_depth_begin(dcfg, &rows[0], false);
+    draft_depth_begin(dcfg, &rows[1], false);
+    draft_depth_observe(&rows[0], 1, 0.96);
+    draft_depth_observe(&rows[1], 1, 0.10);
+    CHECK(draft_depth_go_load(dcfg, rows, 2, 2, 0, &hi_est.params()));
+    draft_depth_observe(&rows[0], 2, 0.95);
+    draft_depth_observe(&rows[1], 2, 0.10);
+    draft_depth_select(dcfg, rows, 2, 2, 0, &hi_est.params());
+    CHECK(rows[0].depth >= rows[1].depth);
+}
+
+TEST(spec_budget_and_online_estimator_ab_composition_invariants) {
+    /* Compare all 4 isolated arms: 0 (baseline), A (budget=20), B (estimator), A+B (both) on an
+     * 8-sequence heterogeneous batch: 4 high-q_max JSON sequences + 4 low-q_max hard-prose seqs. */
+    struct Outcome {
+        int64_t total_rows = 0;
+        int     hi_drafts  = 0;
+        int     lo_drafts  = 0;
+    };
+    auto run_arm = [](int budget, bool online_est, Outcome* out) {
+        *out = Outcome{};
+        Fixture f;
+        f.build(/*blocks=*/8192, /*states=*/64, /*max_tok=*/512);
+        f.cfg.n_spec = 6;
+        f.cfg.spec_verify_budget = budget;
+        f.cfg.spec_online_estimator = online_est;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.depth = 6;
+        f.prog.drafter.block = 7;
+        CHECK_OK(f.start());
+
+        std::vector<uint64_t> hi_ids, lo_ids;
+        for (int i = 0; i < 4; ++i) hi_ids.push_back(f.submit(4, 128));
+        for (int i = 0; i < 4; ++i) lo_ids.push_back(f.submit(4, 128));
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(5);
+
+        /* Train online estimator (when enabled) + per-sequence acceptance history cleanly. */
+        const float q_hi[6] = { 0.96f, 0.95f, 0.94f, 0.93f, 0.92f, 0.91f };
+        const float q_lo[6] = { 0.08f, 0.08f, 0.08f, 0.08f, 0.08f, 0.08f };
+        for (int t = 0; t < 24; ++t) {
+            for (uint64_t id : hi_ids) f.sch.observe_spec_chain(id, q_hi, 6, 6, 6);
+            for (uint64_t id : lo_ids) f.sch.observe_spec_chain(id, q_lo, 6, 6, 0);
+        }
+        /* Warm per-sequence EWMA via 4 verified steps. */
+        const int32_t d6[6] = { 1, 2, 3, 4, 5, 6 };
+        for (int s = 0; s < 4; ++s) {
+            for (uint64_t id : hi_ids) CHECK_EQ(f.sch.set_draft(id, d6, 6), RAD_OK);
+            for (uint64_t id : lo_ids) CHECK_EQ(f.sch.set_draft(id, d6, 6), RAD_OK);
+            REQUIRE(f.sch.step() != nullptr);
+            const StepPlan& pl = f.sch.plan();
+            std::vector<int32_t> acc(pl.e.size(), 0), tok(pl.e.size(), 7);
+            std::vector<uint8_t> eos(pl.e.size(), 0);
+            for (size_t i = 0; i < pl.e.size(); ++i) {
+                const bool is_hi = std::find(hi_ids.begin(), hi_ids.end(), pl.e[i].seq) != hi_ids.end();
+                acc[i] = is_hi ? pl.e[i].n_spec : 0;
+            }
+            Scheduler::StepResult r;
+            r.n_seq = (int)pl.e.size();
+            r.n_accepted = acc.data();
+            r.token = tok.data();
+            r.eos = eos.data();
+            CHECK_OK(f.sch.commit(r));
+        }
+
+        /* Measured step! */
+        for (uint64_t id : hi_ids) CHECK_EQ(f.sch.set_draft(id, d6, 6), RAD_OK);
+        for (uint64_t id : lo_ids) CHECK_EQ(f.sch.set_draft(id, d6, 6), RAD_OK);
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        out->total_rows = b->n_tok;
+        for (const StepEntry& e : f.sch.plan().e) {
+            const bool is_hi = std::find(hi_ids.begin(), hi_ids.end(), e.seq) != hi_ids.end();
+            if (is_hi) out->hi_drafts += e.n_spec;
+            else       out->lo_drafts += e.n_spec;
+        }
+        f.commit_plain(9);
+    };
+
+    Outcome arm0, armA, armB, armAB;
+    run_arm(0, false, &arm0);
+    run_arm(20, false, &armA);
+    run_arm(0, true, &armB);
+    run_arm(20, true, &armAB);
+
+    /* Arm 0 (stock): all 8 seqs draft full 6 -> 8 * 7 = 56 rows. */
+    CHECK_EQ(arm0.total_rows, (int64_t)56);
+    CHECK_EQ(arm0.hi_drafts, 24);
+    CHECK_EQ(arm0.lo_drafts, 24);
+
+    /* Arm A alone: strictly capped at <= 20 rows, prioritizes high-acceptance sequences. */
+    CHECK(armA.total_rows <= 20);
+    CHECK(armA.hi_drafts > armA.lo_drafts);
+
+    /* Arm B alone: prunes low-q_max sequences to 0 while keeping high-q_max sequences deep. */
+    CHECK_EQ(armB.lo_drafts, 0);
+    CHECK(armB.hi_drafts >= 16);
+    CHECK(armB.total_rows < arm0.total_rows);
+
+    /* Arm A+B composition: strictly <= budget 20, zero drafts wasted on low-q_max sequences,
+     * and devotes the full 12-draft budget to high-q_max sequences! */
+    CHECK(armAB.total_rows <= 20);
+    CHECK_EQ(armAB.lo_drafts, 0);
+    CHECK_EQ(armAB.hi_drafts, 12);
 }

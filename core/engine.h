@@ -819,6 +819,15 @@ private:
         float    s[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     };
     std::vector<DepthPend> depth_pend_;
+    /* --spec-online-estimator (Arm B): pending coupled q_max (strictly DRAFT_DEPTH_TOP) per card
+     * slot between draft readback and the next verify commit (shared by serial and block drafters). */
+    struct SpecPend {
+        uint64_t seq = 0;
+        int32_t  n_q = 0;
+        bool     valid = false;
+        float    qmax[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
+    };
+    std::vector<SpecPend> spec_pend_;
     /* The step before this one, for the rule's rate and prices: when its passes ended, and whether
      * it was a pure decode step of how many drafting rows. */
     std::chrono::steady_clock::time_point depth_note_t_{};

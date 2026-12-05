@@ -693,6 +693,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--draft-depth-load-tok-ms", { "0.23,0.36,0.43,0.51" } },
         { "--draft-depth-load-row-ms", { "1.2,0.8" } }, { "--draft-depth-load-round-ms", { "0.5" } },
         { "--draft-depth-load-jump-ms", { "1.3,1.4,2.3,0" } },
+        { "--spec-verify-budget", { "32" } },
+        { "--spec-online-estimator", { "on" } },
         { "--host", { "127.0.0.1" } }, { "--port", { "8001" } }, { "--api-key", { "k" } },
         { "--api-key-env", { "RAD_KEY_ENV_INVENTORY" } },
         { "--allow-host", { "box" } },
@@ -1328,6 +1330,64 @@ TEST(the_draft_suffix_flags_default_off_and_parse) {
     CHECK_NEAR(c.draft_suffix_min_score, 0.45, 1e-6);
     CHECK_EQ(parse({ "--draft-suffix", "off" }, &c), RAD_OK);
     CHECK(!c.draft_suffix);
+}
+
+TEST(spec_verify_budget_and_online_estimator_default_off_and_parse_cli_and_env) {
+    const char* old_b = getenv("RADIANCE_SPEC_VERIFY_BUDGET");
+    const char* old_e = getenv("RADIANCE_SPEC_ONLINE_EST");
+    const std::string save_b = old_b ? old_b : "";
+    const std::string save_e = old_e ? old_e : "";
+    unsetenv("RADIANCE_SPEC_VERIFY_BUDGET");
+    unsetenv("RADIANCE_SPEC_ONLINE_EST");
+
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.spec_verify_budget, 0);
+    CHECK(!d.spec_online_estimator);
+
+    Config a;
+    CHECK_EQ(parse({ "--spec-verify-budget", "32", "--spec-online-estimator", "on" }, &a), RAD_OK);
+    CHECK_EQ(a.spec_verify_budget, 32);
+    CHECK(a.spec_online_estimator);
+
+    CHECK_EQ(parse_fresh({ "--spec-verify-budget", "0", "--spec-online-estimator", "off" }), RAD_OK);
+    for (const char* bad : { "-1", "4097", "abc", "" })
+        CHECK_EQ(parse_fresh({ "--spec-verify-budget", bad }), RAD_E_INVAL);
+    for (const char* bad : { "auto", "1", "true", "" })
+        CHECK_EQ(parse_fresh({ "--spec-online-estimator", bad }), RAD_E_INVAL);
+
+    /* Env fallbacks apply when CLI omits the flag; CLI wins over env; empty env is unset. */
+    setenv("RADIANCE_SPEC_VERIFY_BUDGET", "48", 1);
+    setenv("RADIANCE_SPEC_ONLINE_EST", "1", 1);
+    Config env_c;
+    CHECK_EQ(parse({}, &env_c), RAD_OK);
+    CHECK_EQ(env_c.spec_verify_budget, 48);
+    CHECK(env_c.spec_online_estimator);
+    CHECK_EQ(env_c.given["--spec-verify-budget"], std::string("environment (RADIANCE_SPEC_VERIFY_BUDGET)"));
+    CHECK_EQ(env_c.given["--spec-online-estimator"], std::string("environment (RADIANCE_SPEC_ONLINE_EST)"));
+
+    Config cli_win;
+    CHECK_EQ(parse({ "--spec-verify-budget", "16", "--spec-online-estimator", "off" }, &cli_win), RAD_OK);
+    CHECK_EQ(cli_win.spec_verify_budget, 16);
+    CHECK(!cli_win.spec_online_estimator);
+
+    setenv("RADIANCE_SPEC_VERIFY_BUDGET", "", 1);
+    setenv("RADIANCE_SPEC_ONLINE_EST", "", 1);
+    Config empty_env;
+    CHECK_EQ(parse({}, &empty_env), RAD_OK);
+    CHECK_EQ(empty_env.spec_verify_budget, 0);
+    CHECK(!empty_env.spec_online_estimator);
+
+    setenv("RADIANCE_SPEC_VERIFY_BUDGET", "99999", 1);
+    CHECK_EQ(parse_fresh({}), RAD_E_INVAL);
+    unsetenv("RADIANCE_SPEC_VERIFY_BUDGET");
+    setenv("RADIANCE_SPEC_ONLINE_EST", "maybe", 1);
+    CHECK_EQ(parse_fresh({}), RAD_E_INVAL);
+
+    if (old_b) setenv("RADIANCE_SPEC_VERIFY_BUDGET", save_b.c_str(), 1);
+    else       unsetenv("RADIANCE_SPEC_VERIFY_BUDGET");
+    if (old_e) setenv("RADIANCE_SPEC_ONLINE_EST", save_e.c_str(), 1);
+    else       unsetenv("RADIANCE_SPEC_ONLINE_EST");
     for (const char* bad : { "yes", "1", "" }) CHECK_EQ(parse_fresh({ "--draft-suffix", bad }), RAD_E_INVAL);
     for (const char* bad : { "0", "13", "x", "" }) CHECK_EQ(parse_fresh({ "--draft-suffix-min-match", bad }), RAD_E_INVAL);
     for (const char* bad : { "0", "33", "x", "" }) CHECK_EQ(parse_fresh({ "--draft-suffix-max", bad }), RAD_E_INVAL);

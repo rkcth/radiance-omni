@@ -380,6 +380,12 @@ static const Flag g_flags[] = {
     { "--draft-suffix-min-score", "D",  "cut the suffix chain where its path score (the product of the\n"
                                         "follower frequencies along it, SuffixDecoding's D) falls under D\n"
                                         "(default 0.3)" },
+    { "--spec-verify-budget", "N",      "per-card total decode verify-row budget sum(1 + k_i) <= N\n"
+                                        "(0 = off, default; env RADIANCE_SPEC_VERIFY_BUDGET). Steps\n"
+                                        "draft depth down to 0 (pure decode) at high concurrency" },
+    { "--spec-online-estimator", "MODE", "off (default) | on -- lossless online penalized-MLE q_max\n"
+                                        "acceptance estimator with conservative LCB for per-sequence\n"
+                                        "draft depth selection (env RADIANCE_SPEC_ONLINE_EST)" },
     { "--draft-model",        "PATH",   "NOT IMPLEMENTED -- merge the drafter at convert time" },
 
     { "--host",               "ADDR",   "listen address" },
@@ -1344,6 +1350,16 @@ int config_parse(int argc, char** argv, Config* c) {
             }
             c->draft_suffix_min_score = (float)d;
         }
+        else if (S("--spec-verify-budget")) { if (!num(0, 4096, &c->spec_verify_budget)) return RAD_E_INVAL; }
+        else if (S("--spec-online-estimator")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if      (!std::strcmp(v, "off")) c->spec_online_estimator = false;
+            else if (!std::strcmp(v, "on"))  c->spec_online_estimator = true;
+            else {
+                RAD_ERR("--spec-online-estimator takes off or on, not '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
         else if (S("--draft-model")) {
             /* Refused, not ignored: separate draft models are not supported (spec §10), and the
              * drafter comes from the container (rad-convert --draft-model merges one in; an MTP
@@ -1690,6 +1706,29 @@ int config_parse(int argc, char** argv, Config* c) {
         if (e && *e) {
             c->kernel_hierarchy = rad_split_kernel_list(e);
             c->given["--kernels"] = "environment (RADIANCE_KERNELS)";
+        }
+    }
+    if (!c->given.count("--spec-verify-budget")) {
+        const char* e = getenv("RADIANCE_SPEC_VERIFY_BUDGET");
+        if (e && *e) {
+            int64_t bv = 0;
+            if (!parse_int("RADIANCE_SPEC_VERIFY_BUDGET", e, 0, 4096, &bv)) return RAD_E_INVAL;
+            c->spec_verify_budget = (int)bv;
+            c->given["--spec-verify-budget"] = "environment (RADIANCE_SPEC_VERIFY_BUDGET)";
+        }
+    }
+    if (!c->given.count("--spec-online-estimator")) {
+        const char* e = getenv("RADIANCE_SPEC_ONLINE_EST");
+        if (e && *e) {
+            if (!std::strcmp(e, "1") || !std::strcmp(e, "on") || !std::strcmp(e, "true")) {
+                c->spec_online_estimator = true;
+            } else if (!std::strcmp(e, "0") || !std::strcmp(e, "off") || !std::strcmp(e, "false")) {
+                c->spec_online_estimator = false;
+            } else {
+                RAD_ERR("RADIANCE_SPEC_ONLINE_EST takes 0|1|off|on|false|true, not '%s'", e);
+                return RAD_E_INVAL;
+            }
+            c->given["--spec-online-estimator"] = "environment (RADIANCE_SPEC_ONLINE_EST)";
         }
     }
     /* No built-in default, deliberately: a named library would be wrong on other cards and would
@@ -2155,6 +2194,9 @@ const ShowRow kShow[] = {
     { "--draft-suffix-min-match", [](const Config& c) { return num(c.draft_suffix_min_match); } },
     { "--draft-suffix-max",   [](const Config& c) { return num(c.draft_suffix_max); } },
     { "--draft-suffix-min-score", [](const Config& c) { return fnum(c.draft_suffix_min_score); } },
+    { "--spec-verify-budget", [](const Config& c) {
+          return c.spec_verify_budget > 0 ? num(c.spec_verify_budget) : std::string("off"); } },
+    { "--spec-online-estimator", [](const Config& c) { return onoff(c.spec_online_estimator); } },
     { "--draft-model",        [](const Config&) { return std::string("not implemented (the container's own drafter)"); } },
     { "--host",               [](const Config& c) { return c.host; } },
     { "--port",               [](const Config& c) { return num(c.port); } },
