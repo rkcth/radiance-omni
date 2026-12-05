@@ -63,7 +63,7 @@ std::string json_dump(const json& j);
 
 /* ================================================================== a parsed request */
 
-enum class Endpoint { Chat, Completion, Embedding, Rerank };
+enum class Endpoint { Chat, Completion, Embedding, Rerank, Classify };
 
 /* The API a chat request came in through, which decides the shape of its answer. Every shape is
  * parsed into the same chat request (Anthropic's is translated first, anthropic_to_chat) and
@@ -191,6 +191,8 @@ struct OaiRequest {
     std::vector<json> rerank_documents;
     int64_t top_n = 0;
     bool return_documents = true;
+    /* /classify: vLLM's `use_activation`; false answers the logits the model's pooled row holds. */
+    bool use_activation = true;
 
     /* `images_config`: which of the checkpoint's picture modes a request's pictures get, and the
      * sizes it states (Unlimited-OCR's gundam and base modes). 0 keeps the processor's choice
@@ -342,10 +344,14 @@ void map_reasoning_effort(const OaiLimits& lim, ChatRenderOptions* opt);
  * answers. */
 std::vector<std::string> probe_off_efforts(const IChatTemplate& chat);
 
-/* An off word ("none" or "minimal") onto a render: the template's own level when it takes the
- * word, enable_thinking = false otherwise. A `reasoning_effort` already in the kwargs is kept
- * unless `replace`. Shared with `radiance diagnose`, which renders the deployment's default
- * without a server. */
+inline bool is_off_effort(const std::string& word) {
+    return word == "none" || word == "minimal" || word == "off";
+}
+
+/* An off word ("none", "minimal", or "off") onto a render: the template's own level when it takes
+ * the word ("off" follows "none"), enable_thinking = false otherwise. A `reasoning_effort` already
+ * in the kwargs is kept unless `replace`. Shared with `radiance diagnose`, which renders the
+ * deployment's default without a server. */
 void apply_off_effort(const std::vector<std::string>& template_off, const std::string& word,
                       bool replace, ChatRenderOptions* opt);
 
@@ -392,7 +398,8 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
  * nothing would be left on either side. */
 int64_t chat_history_end(const ITokenizer& tok, const std::string& rendered,
                          const std::string& generation_prompt, const std::vector<int32_t>& tokens,
-                         int64_t lead);
+                         int64_t lead,
+                         const std::vector<std::pair<size_t, size_t>>* input_spans = nullptr);
 /* `native` is llama-server's /completion: `return_tokens`, and a prompt array of strings and
  * token ids mixed as one prompt, as llama-server reads it. */
 int parse_completion_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
@@ -413,7 +420,8 @@ int decode_media_url(const std::string& url, const std::string& field,
  * part's processed token run; `media` is consumed in order. */
 int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
                         std::vector<std::pair<MediaKind, std::vector<uint8_t>>>& media,
-                        const MediaOpts& opts, PromptInput* out, ApiError* err);
+                        const MediaOpts& opts, PromptInput* out, ApiError* err,
+                        const std::vector<std::pair<size_t, size_t>>* input_spans = nullptr);
 /* Startup policy for a model-owned embedding formatter: never silently ignore an override. */
 int check_embedding_template(const IEmbedder* embed, bool overridden, std::string* why);
 /* Embeddings: fills `out->prompts` with one entry per input. */
@@ -422,6 +430,10 @@ int parse_embeddings_request(const std::string& body, const OaiDeps& d, const Oa
 bool is_reranker(const IEmbedder* embed);
 int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
                          OaiRequest* out, ApiError* err);
+bool is_classifier(const IEmbedder* embed);
+int parse_classify_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
+                           OaiRequest* out, ApiError* err);
+void classify_probs(const IEmbedder* embed, bool use_activation, std::vector<float>* v);
 
 /* ================================================================== responses */
 
@@ -514,6 +526,8 @@ std::string embeddings_body(const OaiRequest& r, const std::vector<std::vector<f
                             const UsageOut& u);
 std::string rerank_body(const OaiRequest& r, const std::vector<std::vector<float>>& scores,
                         const UsageOut& u);
+std::string classify_body(const OaiRequest& r, const IEmbedder* embed,
+                          const std::vector<std::vector<float>>& probs, const UsageOut& u);
 /* One model entry: what /v1/models lists and /v1/models/:id returns. */
 struct ModelCard {
     std::string id;
@@ -802,6 +816,20 @@ std::string replace_all(std::string s, const std::string& from, const std::strin
 
 /* Round a probability/score to four decimal places for JSON API responses. */
 inline double round4_dec(double v) { return std::round(v * 10000.0) / 10000.0; }
+
+/* Reject any key of `b` not in `allowed`, populating `*err` with a 400 naming `route`. */
+inline bool vet_known_fields(const json& b, std::initializer_list<const char*> allowed,
+                             const std::string& route, ApiError* err) {
+    for (auto it = b.begin(); it != b.end(); ++it) {
+        bool known = false;
+        for (const char* k : allowed) known = known || it.key() == k;
+        if (!known) {
+            *err = err_bad(it.key(), "'" + it.key() + "' is not a field of " + route);
+            return false;
+        }
+    }
+    return true;
+}
 
 }  /* namespace server */
 }  /* namespace rad */

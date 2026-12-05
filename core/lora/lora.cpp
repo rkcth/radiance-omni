@@ -1,12 +1,15 @@
 /* lora.cpp -- see lora.h. Pure host code: nothing here reaches a device. */
 #include "lora.h"
-#include "lora_priv.h"
 
+#include "../format/safetensors.h"
 #include "../format/share.h"
+#include "rad_internal.h"
+#include "rad_plugin.h"
 
 #include "util/json.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <functional>
@@ -16,6 +19,8 @@
 #include <map>
 #include <regex>
 #include <sstream>
+#include <string_view>
+#include <thread>
 #include <unordered_map>
 
 namespace rad {
@@ -24,6 +29,11 @@ namespace lora {
 namespace {
 
 using ojson = Json;
+
+int fail(std::string* err, int code, const std::string& m) {
+    if (err) *err = m;
+    return code;
+}
 
 std::vector<std::string> split_dots(const std::string& s) {
     std::vector<std::string> v;
@@ -193,6 +203,28 @@ rad_weight b_weight(const OpInfo& op) {
     return op.weights.empty() ? 0 : op.weights[0];
 }
 
+bool read_file(const std::string& path, std::string* out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    *out = ss.str();
+    return true;
+}
+
+std::string shape_str(const std::vector<int64_t>& s) {
+    std::string r = "[";
+    for (size_t i = 0; i < s.size(); ++i) r += (i ? ", " : "") + std::to_string(s[i]);
+    return r + "]";
+}
+
+float elem_f32(const StTensor& t, int64_t i) {
+    switch (t.dtype) {
+        case RAD_BF16: { uint16_t v; std::memcpy(&v, t.data + 2 * i, 2); return rad_bf16_to_f32(v); }
+        case RAD_F16:  { uint16_t v; std::memcpy(&v, t.data + 2 * i, 2); return rad_f16_to_f32(v); }
+        default:       { float v; std::memcpy(&v, t.data + 4 * i, 4); return v; }
+    }
+}
 /* bf16 RNE of one element; a bf16 source is copied as is. */
 uint16_t elem_bf16(const StTensor& t, int64_t i) {
     if (t.dtype == RAD_BF16) { uint16_t v; std::memcpy(&v, t.data + 2 * i, 2); return v; }
@@ -289,7 +321,8 @@ void compositions(int P, int n, std::vector<std::vector<std::pair<int, int>>>* o
 constexpr int64_t kLoraTransformWidth = 128;
 
 /* These paths read row-major, unnormalised H128(x) codes plus their scales. The INT8 scale
- * group may cover two transforms. The asymmetric U4 path shares the same input basis. */
+ * group may cover two transforms. Both INT8 (`RAD_I8`) and narrower IQR (`trellis`/`affine`)
+ * `i8a8h` weights—as well as asymmetric U4—share the same `H128(x)` activation input basis. */
 bool accepts_fwht128_input(const Program& prog, const OpInfo& op, const WeightInfo& w) {
     if (!gen_scope(prog) || op.op != "gemm_nt_q" || !w.enc_known ||
         w.enc.n_planes == 0 ||
@@ -298,7 +331,9 @@ bool accepts_fwht128_input(const Program& prog, const OpInfo& op, const WeightIn
     const char* dtype = op.base.get_s("dtype");
     long long group = 0;
     if (!dtype || !op.base.get_i("group", &group)) return false;
-    if (std::strcmp(dtype, "i8a8h") == 0 && w.enc.plane[0].dtype == RAD_I8)
+    if (std::strcmp(dtype, "i8a8h") == 0 &&
+        (w.enc.plane[0].dtype == RAD_I8 || rad_enc_is(&w.enc, "trellis") ||
+         rad_enc_is(&w.enc, "affine")))
         return group == kLoraTransformWidth || group == 2 * kLoraTransformWidth;
     if (std::strcmp(dtype, "w4a8i8_asym") != 0 || group != kLoraTransformWidth ||
         w.enc.plane[0].dtype != RAD_U4 || !rad_enc_is(&w.enc, "affine") || w.enc.n_planes != 3)
@@ -939,12 +974,22 @@ int load_adapter(const std::string& dir, const std::vector<Site>& sites, int max
     std::sort(order.begin(), order.end(),
               [](const StTensor* a, const StTensor* b) { return a->name < b->name; });
 
-    static const std::regex key_re(R"(^(.*)\.lora_([AB])\.(weight|default\.weight)$)");
+    auto parse_lora_key = [](std::string_view k, std::string_view* mod, char* ab) -> bool {
+        if (k.ends_with(".default.weight")) k.remove_suffix(15);
+        else if (k.ends_with(".weight"))    k.remove_suffix(7);
+        else return false;
+        if (k.ends_with(".lora_A"))      { *ab = 'A'; k.remove_suffix(7); }
+        else if (k.ends_with(".lora_B")) { *ab = 'B'; k.remove_suffix(7); }
+        else return false;
+        *mod = k;
+        return true;
+    };
     std::map<std::string, AdModule> mods;
     for (const StTensor* t : order) {
         const std::string& k = t->name;
-        std::smatch m;
-        if (!std::regex_match(k, m, key_re)) {
+        std::string_view mod_sv;
+        char ab = 0;
+        if (!parse_lora_key(k, &mod_sv, &ab)) {
             std::string why = "is not a linear LoRA A/B tensor";
             if (k.find("lora_embedding_") != std::string::npos) why = "is an embedding LoRA tensor";
             else if (k.ends_with(".bias")) why = "is a trained bias";
@@ -953,15 +998,15 @@ int load_adapter(const std::string& dir, const std::vector<Site>& sites, int max
             return fail(err, RAD_E_UNSUPPORTED, st_path + ": tensor " + k + " " + why +
                                                     "; only linear LoRA A/B pairs are served");
         }
-        std::string mod = m[1].str();
+        std::string mod(mod_sv);
         const size_t at = mod.find("base_model.model.");   /* the first one, as rad-export strips it */
         if (at != std::string::npos) mod.erase(at, 17);
         AdModule& am = mods[mod];
         am.name = mod;
-        const StTensor*& slot = m[2].str() == "A" ? am.A : am.B;
+        const StTensor*& slot = ab == 'A' ? am.A : am.B;
         if (slot)
             return fail(err, RAD_E_FORMAT, st_path + ": module " + mod + " has two lora_" +
-                                               m[2].str() + " tensors");
+                                               std::string(1, ab) + " tensors");
         slot = t;
     }
     if (mods.empty()) return fail(err, RAD_E_FORMAT, st_path + ": no LoRA tensors");
@@ -1097,16 +1142,17 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
         info->modules.push_back(mi);
     }
 
-    /* ---- pack, pool by pool */
+    /* ---- pack, pool by pool (parallel across independent pools) */
     packed->resize((size_t)n_pools);
-    for (int32_t p = 0; p < n_pools; ++p) {
+    auto pack_pool = [&](int32_t p, std::string* perr) -> int {
         PackedSite& out = (*packed)[(size_t)p];
         out.pool = p;
-        if (!rep[(size_t)p]) continue;
+        if (!rep[(size_t)p]) return RAD_OK;
         const Site& s = *rep[(size_t)p];
         out.a.assign((size_t)(s.R * s.K_r), 0);
         out.b.assign((size_t)(s.N_r * s.R), 0);
         out.scale.assign((size_t)s.N_r, 0.0f);
+        out.r_scale.assign((size_t)s.R, 0.0f);
         const size_t n = s.sources.size();
         std::vector<const AdModule*> am(n, nullptr);
         bool any = false;
@@ -1114,7 +1160,7 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             auto it = placed.find({ p, (int32_t)i });
             if (it != placed.end()) { am[i] = it->second; any = true; }
         }
-        if (!any) continue;
+        if (!any) return RAD_OK;
         out.empty = false;
         const int P = (int)s.part_total.size();
 
@@ -1124,7 +1170,7 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             const StTensor& A = *am[i]->A;
             const int64_t kc = A.shape[1];
             if (s.K_full > 0 ? kc != s.K_full : kc < s.k_lo + s.K_r)
-                return fail(err, RAD_E_SHAPE,
+                return fail(perr, RAD_E_SHAPE,
                             fmt("module %s: lora_A is %s; site '%s' expects [%lld, %s%lld]",
                                 am[i]->name.c_str(), shape_str(A.shape).c_str(), s.weight.c_str(),
                                 (long long)am[i]->rank, s.K_full > 0 ? "" : ">= ",
@@ -1150,7 +1196,7 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             }
             if (T[0] > 0) {
                 if (unknown == 0 && known != T[0])
-                    return fail(err, RAD_E_SHAPE, fmt("weight '%s': its sources' lora_B rows sum to "
+                    return fail(perr, RAD_E_SHAPE, fmt("weight '%s': its sources' lora_B rows sum to "
                                                       "%lld and the weight has %lld rows",
                                                       s.weight.c_str(), (long long)known,
                                                       (long long)T[0]));
@@ -1159,7 +1205,7 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             }
             std::vector<bool> want(n);
             for (size_t i = 0; i < n; ++i) want[i] = am[i] != nullptr;
-            const int st = segments_within(s, rows, want, &parts, err);
+            const int st = segments_within(s, rows, want, &parts, perr);
             if (st < 0) return st;
         } else {
             std::vector<std::vector<std::pair<int, int>>> all;
@@ -1195,14 +1241,14 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
                 for (size_t i = 0; i < n; ++i)
                     if (am[i]) got += fmt("%s%s %lld rows", got.empty() ? "" : ", ",
                                           am[i]->name.c_str(), (long long)am[i]->B->shape[0]);
-                return fail(err, RAD_E_SHAPE,
+                return fail(perr, RAD_E_SHAPE,
                             fmt("weight '%s': %zu ways to lay its %zu sources over its %d row parts "
                                 "fit the adapter (%s); exactly one must", s.weight.c_str(),
                                 ok.size(), n, P, got.c_str()));
             }
             runs = ok[0].first;
             T = ok[0].second;
-            const int st = segments_runs(s, runs, T, &parts, err);
+            const int st = segments_runs(s, runs, T, &parts, perr);
             if (st < 0) return st;
         }
 
@@ -1217,7 +1263,7 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             }
             const int64_t b = am[i]->B->shape[0];
             if (all_known ? b != sum : false)
-                return fail(err, RAD_E_SHAPE, fmt("module %s: lora_B is %s; site '%s' expects "
+                return fail(perr, RAD_E_SHAPE, fmt("module %s: lora_B is %s; site '%s' expects "
                                                   "[%lld, %lld]", am[i]->name.c_str(),
                                                   shape_str(am[i]->B->shape).c_str(),
                                                   s.weight.c_str(), (long long)sum,
@@ -1228,7 +1274,7 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             while (i < n && s.sources[i].module != sp.module) ++i;
             if (i == n || !am[i]) continue;
             if (sp.src_hi > am[i]->B->shape[0])
-                return fail(err, RAD_E_SHAPE, fmt("module %s: lora_B is %s; this rank reads its rows "
+                return fail(perr, RAD_E_SHAPE, fmt("module %s: lora_B is %s; this rank reads its rows "
                                                   "[%lld, %lld)", am[i]->name.c_str(),
                                                   shape_str(am[i]->B->shape).c_str(),
                                                   (long long)sp.src_lo, (long long)sp.src_hi));
@@ -1243,6 +1289,20 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             if (am[i]) used += am[i]->rank;
         }
         out.r_used = compact ? used : s.R;
+        out.r_scale.assign((size_t)s.R, 1.0f);
+        bool has_rank_adapter = false;
+        for (size_t i = 0; i < n; ++i)
+            if (am[i] && am[i]->rank_adapter && !am[i]->rank_adapter->empty()) { has_rank_adapter = true; break; }
+        if (has_rank_adapter) {
+            out.rank_adapter.assign((size_t)s.R, (int16_t)-1);
+            for (size_t i = 0; i < n; ++i) {
+                if (!am[i] || !am[i]->rank_adapter) continue;
+                const int64_t r = am[i]->rank;
+                const int64_t t0 = off[i];
+                for (int64_t j = 0; j < r && (size_t)j < am[i]->rank_adapter->size(); ++j)
+                    if (t0 + j < s.R) out.rank_adapter[(size_t)(t0 + j)] = (*am[i]->rank_adapter)[(size_t)j];
+            }
+        }
         for (size_t i = 0; i < n; ++i) {
             if (!am[i]) continue;
             const StTensor& A = *am[i]->A;
@@ -1265,14 +1325,79 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             for (int64_t row = sp.src_lo; row < sp.src_hi; ++row) {
                 const int64_t yr = sp.y_col + (row - sp.src_lo);
                 if (yr < 0 || yr >= s.N_r)
-                    return fail(err, RAD_E_STATE, fmt("weight '%s': a part lands outside y", s.weight.c_str()));
+                    return fail(perr, RAD_E_STATE, fmt("weight '%s': a part lands outside y", s.weight.c_str()));
                 for (int64_t j = 0; j < r; ++j)
                     out.b[(size_t)(yr * s.R + off[i] + j)] = elem_bf16(B, row * r + j);
                 out.scale[(size_t)yr] = am[i]->scale;
             }
         }
+        return RAD_OK;
+    };
+
+    std::vector<int> codes((size_t)n_pools, RAD_OK);
+    std::vector<std::string> errs((size_t)n_pools);
+    std::atomic<int32_t> next{ 0 };
+    std::atomic<int32_t> first_err{ n_pools };
+    auto worker = [&]() {
+        for (;;) {
+            const int32_t p = next.fetch_add(1, std::memory_order_relaxed);
+            if (p >= n_pools || p >= first_err.load(std::memory_order_relaxed)) return;
+            const int st = pack_pool(p, &errs[(size_t)p]);
+            if (st < 0) {
+                codes[(size_t)p] = st;
+                int32_t cur = first_err.load(std::memory_order_relaxed);
+                while (p < cur && !first_err.compare_exchange_weak(cur, p, std::memory_order_relaxed)) {}
+                return;
+            }
+        }
+    };
+    const unsigned hw = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> th;
+    for (unsigned t = 1; t < hw && t < (size_t)n_pools; ++t) th.emplace_back(worker);
+    worker();
+    for (std::thread& t : th) t.join();
+    for (int32_t p = 0; p < n_pools; ++p) {
+        if (codes[(size_t)p] < 0) return fail(err, codes[(size_t)p], errs[(size_t)p]);
     }
     return RAD_OK;
+}
+
+void fill_r_scale(const std::vector<int16_t>& rank_adapter, const std::vector<double>& weights,
+                  std::vector<float>* out) {
+    out->resize(rank_adapter.size());
+    for (size_t j = 0; j < rank_adapter.size(); ++j) {
+        const int16_t ai = rank_adapter[j];
+        (*out)[j] = (ai >= 0 && (size_t)ai < weights.size()) ? (float)weights[(size_t)ai] : 0.0f;
+    }
+}
+
+bool match_slot_adapters(const std::vector<std::pair<std::string, uint64_t>>& slot_adapters,
+                         const std::vector<std::pair<std::string, uint64_t>>& req_adapters,
+                         const std::vector<double>& req_weights,
+                         std::vector<double>* out_weights, bool* exact) {
+    if (req_adapters.empty() || req_adapters.size() != req_weights.size())
+        return false;
+    std::vector<double> mapped(slot_adapters.size(), 0.0);
+    std::vector<uint8_t> seen(slot_adapters.size(), 0);
+    size_t unique_matched = 0;
+    for (size_t i = 0; i < req_adapters.size(); ++i) {
+        bool found = false;
+        for (size_t j = 0; j < slot_adapters.size(); ++j) {
+            if (slot_adapters[j] == req_adapters[i]) {
+                mapped[j] += req_weights[i];
+                if (!seen[j]) {
+                    seen[j] = 1;
+                    ++unique_matched;
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    if (out_weights) *out_weights = std::move(mapped);
+    if (exact) *exact = (unique_matched == slot_adapters.size());
+    return true;
 }
 
 std::map<std::string, std::string> generator_placement_issues(

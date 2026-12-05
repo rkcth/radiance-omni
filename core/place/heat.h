@@ -38,11 +38,9 @@
 namespace rad {
 
 struct HeatParams {
-    /* Applied to a layer's whole plane each time its histogram is credited. Every layer is
-     * credited once a step, so planes decay in lockstep and heats stay comparable across layers,
-     * which the global ranking needs. 0.95 is a half-life of about 14 steps. In replay at 64 swaps
-     * a step, hit rate is flat from 0.8 to 0.95 and falls above it (77.1% at 0.98, 74.2% at 0.99):
-     * a longer memory ranks experts the conversation has moved past above the current ones. */
+    /* Omni defensive default: keep (0.95, 1.25, floor=0) until empirically verified against
+     * upstream v2.6.0 (0.985, 1.50, floor=0.80) via RADIANCE_HEAT_V26=1 (or =2 for hybrid
+     * (0.95, 1.25, floor=0.80)); !warm() and min_gain=1.50 are accepted unconditionally. */
     float decay = 0.95f;
 
     /* Promote only when the candidate beats the victim by this ratio, so the two ends of the
@@ -50,15 +48,13 @@ struct HeatParams {
     float hysteresis = 1.25f;
 
     /* The additive half of the guard, in activations. It stops a swap against a zero-heat victim,
-     * where any ratio passes; right after warmup that is most of the resident set.
-     *
-     * Do not raise it to save link traffic: traffic is U-shaped in this threshold. A declined
-     * promotion comes back as a miss, streamed over the same link, so past the minimum a tighter
-     * bar loses hit rate and saves no bytes. A swap costs its promotion: the link is near full
-     * duplex (R9700: 28.5 GB/s up and 25.0 down at once, 28.8 up alone), so a demotion rides the
-     * idle direction while a promotion shares the upstream with every miss. At the default budget,
-     * lower values replay within 0.2 points of hit rate and promote a fifth more. */
-    float min_gain = 1.5f;
+     * where any ratio passes; see the U-shaped traffic note: raising this past ~1.5 delays warm
+     * promotions and turns async swaps into synchronous streamed misses on decode. */
+    float min_gain = 1.50f;
+
+    /* Per-layer minimum residency floor as a fraction of the class's mean resident units per
+     * active layer (`layer_floor_frac < 1.0`). Controlled via RADIANCE_HEAT_V26 for A/B testing. */
+    float layer_floor_frac = 0.0f;
 
     /* Swaps step() may propose per slab class each step, after every layer is credited. The value
      * and its reason are at RAD_PLACE_MOVES_PER_STEP, which also sizes the free slots a swap lands
@@ -345,6 +341,18 @@ private:
      * would strip low-numbered layers first. Ties take the victim from the layer holding the most
      * and promote into the layer holding the fewest. */
     std::vector<int32_t> res_count_;
+    /* Per (class, layer) movable residents and class totals for `layer_floor_frac`. */
+    std::vector<int32_t> cls_layer_res_;
+    std::vector<int32_t> cls_total_res_;
+    std::vector<int32_t> cls_active_layers_;
+    bool layer_can_demote(int32_t c, int32_t l) const {
+        if (c < 0 || l < 0 || l >= n_layer_ || params_.layer_floor_frac <= 0.0f) return true;
+        const int32_t active = cls_active_layers_[(size_t)c];
+        if (active < 2) return true;
+        const int32_t floor = (int32_t)((float)cls_total_res_[(size_t)c] *
+                                        params_.layer_floor_frac / (float)active);
+        return cls_layer_res_[(size_t)c * (size_t)n_layer_ + (size_t)l] > floor;
+    }
     /* A swap stays inside one slab class: each half uses a slot of its own class, so a pair across
      * classes would drain one class's spare slots into the other's until promotions starve. A rank
      * has one expert class when every expert is the same size, two when it holds an uneven slice

@@ -99,6 +99,7 @@ struct IKVManager {
     /* How many blocks a paged group can still hand out, including those lent to the expert slab
      * and recallable on demand. */
     virtual int64_t available_blocks(int32_t group) const = 0;
+    virtual int64_t cache_only_blocks(int32_t group) const { (void)group; return INT64_MAX / 4; }
 
     virtual const std::vector<int32_t>& block_table(uint64_t seq, int32_t group) const = 0;
     virtual int32_t state_slot(uint64_t seq, int32_t group) const = 0;
@@ -227,6 +228,12 @@ struct IPrefixCache {
      * null, ends the hit early (HitCap, core/mem/prefix.h). */
     virtual CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* blocks_out,
                             const HitCap* cap) const = 0;
+    /* For ordering the waiting queue (--sched-policy throughput): the hit a lookup would find now,
+     * and in *off_device how many tokens past it the idle tiers would bring back. */
+    virtual CacheHit probe(const Request& r, int64_t* off_device) const {
+        *off_device = 0;
+        return lookup(r, nullptr, nullptr);
+    }
     /* Side-effect-free probe returning reusable prefix tokens for cache-aware admission window
      * ordering. Must not touch LRU order, stats, or checkpoint ownership. */
     virtual int32_t  probe_hit(const Request& r) const { (void)r; return 0; }
@@ -265,6 +272,10 @@ struct IPrefixCache {
         }
         return dropped;
     }
+    /* Release only VRAM-resident entries' KV blocks, preserving host-tiered entries and their
+     * reachable checkpoints when an idle host tier is active (used by Engine::park). */
+    virtual int64_t drop_vram() { return reset(); }
+    virtual int64_t entry_count() const { return 0; }
 
     /* Entries evicted, cumulative. Once the pool fills past the scheduler's reserve (a quarter of
      * it), the cache evicts prefixes about to be reused; this count rises before the hit rate
@@ -281,6 +292,10 @@ struct IPrefixCache {
     /* Entries and snapshots a client released on purpose (release_session). */
     virtual int64_t released() const { return 0; }
     virtual int64_t ckpt_released() const { return 0; }
+    virtual void retire_ckpt_slot(int32_t) {}
+    virtual int64_t dropped(int from, int why) const { (void)from; (void)why; return 0; }
+    virtual int64_t entry_tokens() const { return 0; }
+    virtual int64_t ckpt_dead() const { return 0; }
 
     /* Forget one stored conversation now, by the client's label or the engine's session id
      * (PrefixCache::release_session). RAD_E_UNSUPPORTED from a cache without a session table. */
@@ -480,6 +495,7 @@ struct KVBinding final : IKVManager {
     int64_t state_index_width(int32_t g) const override { return m->state_index_width(g); }
     int64_t free_blocks(int32_t g) const override   { return m->free_blocks(g); }
     int64_t available_blocks(int32_t g) const override { return m->available_blocks(g); }
+    int64_t cache_only_blocks(int32_t g) const override { return m->cache_only_blocks(g); }
     int64_t total_blocks(int32_t g) const override  { return m->total_blocks(g); }
     int64_t held_blocks(int32_t g) const override   { return m->held_blocks(g); }
     int64_t held_top_blocks(int32_t g) const override { return m->held_top_blocks(g); }
@@ -588,6 +604,14 @@ struct PCBinding final : IPrefixCache {
         /* r.id: the admission takes its conversation's snapshots over. */
         return m->lookup(r.prompt, mm_, out, cap, r.id);
     }
+    CacheHit probe(const Request& r, int64_t* off_device) const override {
+        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools);
+        /* Session 0: a probe takes no conversation's snapshots over. */
+        const CacheHit h = m->lookup(r.prompt, mm_, nullptr, nullptr, 0);
+        *off_device = restore_fn
+            ? (int64_t)m->restorable_from(r.prompt, mm_).size() * m->block_size() : 0;
+        return h;
+    }
     int32_t probe_hit(const Request& r) const override {
         media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools);
         return m->probe_hit_tokens(r.prompt, mm_);
@@ -641,6 +665,7 @@ struct PCBinding final : IPrefixCache {
         return want;
     }
     void begin_step() override { m->begin_step(); }
+    void retire_ckpt_slot(int32_t slot) override { m->retire_ckpt_slot(slot); }
     void hold(const Request& r) override {
         media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools);
         m->hold(r.id, r.prompt, mm_);
@@ -694,6 +719,8 @@ struct PCBinding final : IPrefixCache {
         m->clear();
         return n;
     }
+    int64_t drop_vram() override { return m->drop_vram(); }
+    int64_t entry_count() const override { return m->size(); }
     int64_t evictions() const override { return m->stats().evictions; }
     int64_t ckpt_evictions() const override { return m->stats().ckpt_evictions; }
     CkptCounts ckpt_counts() const override {
@@ -704,6 +731,12 @@ struct PCBinding final : IPrefixCache {
     int64_t ckpt_expired() const override { return m->stats().ckpt_expired; }
     int64_t released() const override { return m->stats().released; }
     int64_t ckpt_released() const override { return m->stats().ckpt_released; }
+    int64_t dropped(int from, int why) const override {
+        return from >= 0 && from < kDropFroms && why >= 0 && why < kDropWhys
+            ? m->stats().drop[from][why] : 0;
+    }
+    int64_t entry_tokens() const override { return m->block_size(); }
+    int64_t ckpt_dead() const override { return m->stats().ckpt_dead; }
     int release_session(const std::string& label, uint64_t id, int64_t keep_tokens,
                         SessionRelease* out) override {
         return m->release_session(label, id, keep_tokens, out);

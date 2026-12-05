@@ -51,6 +51,8 @@ namespace server {
 inline SchedMetrics bridge_metrics(const rad::SchedMetrics& m) {
     SchedMetrics o;
     o.waiting = m.queue_depth;
+    o.aged_waiting = m.aged_waiting;
+    o.oldest_wait_ms = m.oldest_wait_ms;
     o.running = m.running;
     o.preempted = m.preempted_waiting;
 
@@ -119,6 +121,11 @@ inline SchedMetrics bridge_metrics(const rad::SchedMetrics& m) {
     o.prefix_ckpt_expired = m.prefix_ckpt_expired;
     o.prefix_released = m.prefix_released;
     o.prefix_ckpt_released = m.prefix_ckpt_released;
+    o.prefix_ckpt_dead = m.prefix_ckpt_dead;
+    for (int f = 0; f < kDropFroms; ++f)
+        for (int w = 0; w < kDropWhys; ++w)
+            o.kv_dropped[f][w] = m.kv_dropped[f][w];
+    o.preempted_tokens = m.preempted_tokens;
 
     o.prefill_tps = m.prefill_tps;
     o.decode_tps = m.decode_tps;
@@ -406,6 +413,18 @@ public:
         if (st < 0) {
             /* The caller answers 400 on an empty result. A partial tokenisation would silently
              * serve a different prompt. */
+            RAD_WARN("server: tokenise failed: %s", rad_strerror(st));
+            out.clear();
+        }
+        return out;
+    }
+
+    std::vector<int32_t> encode_no_special_spans(
+        const std::string& text, bool add_special,
+        const std::vector<std::pair<size_t, size_t>>& no_special_spans) const override {
+        std::vector<int32_t> out;
+        int st = tok_.encode_no_special_spans(text, out, add_special, no_special_spans);
+        if (st < 0) {
             RAD_WARN("server: tokenise failed: %s", rad_strerror(st));
             out.clear();
         }
@@ -702,6 +721,7 @@ public:
         }
 
         out->prompt            = std::move(p.prompt);
+        out->input_spans       = std::move(p.input_spans);
         out->additional_stops  = std::move(p.additional_stops);
         out->generation_prompt = p.generation_prompt;
         out->preserved_tokens  = declared_ ? chat_format_markers(f) : p.preserved_tokens;

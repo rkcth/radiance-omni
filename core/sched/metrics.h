@@ -27,6 +27,11 @@ struct SchedMetrics {
     /* --preempt-wait-ms fallback: waits that ended by evicting cache blocks and forcing a running
      * victim, not just by the pool freeing itself. */
     int64_t preempt_forced = 0;
+    /* --sched-policy throughput, as of the last step: waiting requests aged (past
+     * --sched-max-wait-ms, or an overdue preempted prefill), and how long the longest-waiting
+     * request has waited (its arrival or its last preemption), in ms. */
+    int64_t aged_waiting = 0;
+    int64_t oldest_wait_ms = 0;
     int64_t steps = 0;
 
     /* Steps by shape. `steps_mixed` counts steps carrying both a prefill chunk and decode rows.
@@ -162,6 +167,12 @@ struct SchedMetrics {
     /* Restores from the host tier the pool could not hold whole, even after giving up the VRAM
      * copies of other conversations, counted once per admission (RestoreResult::Cut). */
     int64_t prefix_restore_cuts = 0;
+    /* Tokens of KV given up, by DropFrom and DropWhy (radiance:kv_dropped_tokens_total), and
+     * tokens a running sequence lost to preemption by recompute (what it published stays). */
+    int64_t kv_dropped[kDropFroms][kDropWhys] = {};
+    int64_t preempted_tokens = 0;
+    /* Snapshots PrefixCache::sweep_dead gave up: past a block the cache lost. */
+    int64_t prefix_ckpt_dead = 0;
     /* Non-blocking async host-tier restores: currently parked requests, total async restores
      * parked, and parked restores cancelled before admission. */
     int32_t restoring = 0;

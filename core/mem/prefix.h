@@ -336,6 +336,12 @@ public:
     int64_t unshared_tokens() const;
     /* Forget every entry, in VRAM or off it, and give back whatever the tiers held for them. */
     void    clear();
+    /* Retire any cached checkpoint entry holding `slot` (e.g. after a disk write/read I/O error). */
+    void    retire_ckpt_slot(int32_t slot);
+    /* Release every VRAM-resident entry's KV blocks (used before Engine::park discards elastic
+     * VRAM). With an active, demotable host tier, entries whose host copy has landed move to
+     * off-device status and stay restorable; VRAM-only entries are forgotten. */
+    int64_t drop_vram();
     /* Diagnostic: the LRU order, oldest first. */
     std::vector<BlockHash> lru_order() const;
     /* Diagnostic: clean entries drop_clean() is waiting to recheck, each listed once. */
@@ -377,6 +383,20 @@ public:
      * slot. The restore's raw reservations (KVManager::reserve_block) become cache-held
      * references. */
     int rebind(const BlockHash& key, const std::vector<int32_t>& blocks);
+
+    /* ---------------- a handoff's parcel (core/mem/parcel.h, docs/DISAGG.md) ---------------- */
+    void absent(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                int64_t n_entries, std::vector<int64_t>* out) const;
+    int64_t import_entries(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                           const std::vector<int64_t>& at,
+                           const std::vector<std::vector<int32_t>>& blocks);
+    int64_t evict_for(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                      int64_t n_entries);
+    bool has_checkpoint(const BlockHash& prefix) const;
+    int64_t probe(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                  int64_t upto, int64_t* held) const;
+    BlockHash prefix_key(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                         int64_t pos) const;
 
 
     /* ---------------- the linear half of an idle session ----------------
@@ -449,6 +469,14 @@ public:
      * session table (no tiers attached). */
     int release_session(const std::string& label, uint64_t id, int64_t keep_tokens,
                         SessionRelease* out);
+    /* ---------------- across a restart (--prefix-cache-save) ---------------- */
+    struct FileStats {
+        int64_t entries = 0, snapshots = 0, sessions = 0, bytes = 0;
+    };
+    int save(const std::string& path, const std::string& identity, const HostArena* ck_store,
+             FileStats* out) const;
+    int load(const std::string& path, const std::string& identity, HostArena* ck_store,
+             FileStats* out);
     /* ---------------- linear checkpoints ---------------- */
     /* The next position strictly after `pos` at which the scheduler must split a chunk so that a
      * checkpoint lands on a boundary (spec §7.1, §7.3). */
@@ -496,6 +524,10 @@ public:
         /* Entries and snapshots sweep_dead gave up: cached KV past the deepest snapshot a lookup
          * can still reach, and snapshots past a block the cache lost. Nothing could hit them. */
         int64_t dead = 0, ckpt_dead = 0;
+        /* Every entry the cache gave up, by where it was and why, for one drop counter
+         * (radiance:kv_dropped_tokens_total): kDropVram and kDropHost lose the KV, kDropToHost
+         * only moves it off the card. In entries; an entry is block_size() tokens. */
+        int64_t drop[kDropFroms][kDropWhys] = {};
     };
     const Stats& stats() const { return stats_; }
 

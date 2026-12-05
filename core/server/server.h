@@ -13,6 +13,8 @@
  * KV blocks immediately.
  */
 #pragma once
+#include "mem/parcel.h"
+
 #include <functional>
 #include "cvec.h"
 #include "http.h"
@@ -67,6 +69,17 @@ struct Deps {
      * whose every request would fail. Absent, the device never counts as stuck. */
     std::function<int64_t()> stuck_ms;
 
+    struct PrefixCacheSaveResult {
+        std::string path;
+        int64_t     entries   = 0;
+        int64_t     tokens    = 0;
+        int64_t     snapshots = 0;
+        int64_t     sessions  = 0;
+        int64_t     bytes     = 0;
+    };
+    std::function<int(const std::string& path, PrefixCacheSaveResult* out, std::string* why)>
+        save_prefix_cache;
+
     /* The control vector (core/cvec.h), as the server sees it: whether the engine found one for
      * this container, the runtime default for requests that name no choice, and the switch the
      * admin endpoint flips. Absent (the function members null) means the feature does not exist on
@@ -100,6 +113,17 @@ struct Deps {
         std::function<int(const std::string&, std::string*)> remove;
     };
     ControlVectorSwitch control_vector;
+
+    struct Handoff {
+        std::string prefill_model;
+        std::function<bool(const std::vector<int32_t>& prompt, int64_t* from, int64_t* to)> range;
+        std::function<ParcelLayout()> layout;
+        std::function<std::shared_ptr<KVParcel>(int64_t from, int64_t to,
+                                                const ParcelLayout& want)> take;
+        std::function<int64_t(const std::vector<int32_t>& prompt)> probe_prefix;
+        std::function<HandoffCounters()> stats;
+    };
+    Handoff handoff;
 };
 
 struct ServerOptions {
@@ -267,6 +291,7 @@ public:
 
     /* Every endpoint. Tests drive this directly: same handlers, no socket. */
     const Router& router() const { return router_; }
+    const Deps& deps() const { return deps_; }
 
     int  run();            /* binds, serves, blocks. RAD_OK or negative. */
 
@@ -347,7 +372,9 @@ private:
     HttpResponse handle_infill(const HttpRequest& req);
     HttpResponse handle_embeddings(const HttpRequest& req);
     HttpResponse handle_rerank(const HttpRequest& req);
-    HttpResponse serve_pooled(const HttpRequest& req, bool rerank);
+    HttpResponse handle_classify(const HttpRequest& req);
+    enum class Pooled { Embed, Rerank, Classify };
+    HttpResponse serve_pooled(const HttpRequest& req, Pooled kind);
     HttpResponse handle_systemone(const HttpRequest& req);
     HttpResponse handle_clef(const HttpRequest& req);
     HttpResponse handle_laya(const HttpRequest& req);
@@ -452,6 +479,7 @@ private:
     static void video_caps(json& caps, const IVideoGen* gen);
     HttpResponse handle_reset_prefix_cache(const HttpRequest& req);
     HttpResponse handle_max_in_flight(const HttpRequest& req);
+    HttpResponse handle_prefix_cache_save(const HttpRequest& req);
 
     /* ------------------------------------------------------------------ dashboard.cpp */
     HttpResponse handle_dashboard(const HttpRequest& req);
@@ -481,15 +509,33 @@ private:
      * More places than the queue has can never be admitted, so that is a 400 under `field` (the
      * request field that multiplied them) naming the bound, not a 429 retried forever. Sweeps the
      * graveyard first. */
+    std::shared_ptr<KVParcel> handoff_prefill(const OaiRequest& r, size_t p,
+                                              const std::function<bool()>* gone);
+    int64_t handoff_inflight() const { return handoff_inflight_.load(std::memory_order_acquire); }
+    std::atomic<uint64_t> handoff_rr_{0};
+    std::atomic<int64_t>  handoff_inflight_{0};
+    std::mutex            handoff_pick_mu_;
     std::optional<HttpResponse> admit(int64_t n, const std::string& peer,
                                       ApiShape shape = ApiShape::OpenAI, const char* field = "n");
     void  release(int64_t n);
+    /* RAII guard for admitted queue places; call release() to hand ownership off to a streaming
+     * response or background worker. */
+    struct AdmissionGuard {
+        Server* s = nullptr;
+        int64_t n = 1;
+        explicit AdmissionGuard(Server* srv, int64_t places = 1) : s(srv), n(places) {}
+        ~AdmissionGuard() { if (s) s->release(n); }
+        AdmissionGuard(const AdmissionGuard&) = delete;
+        AdmissionGuard& operator=(const AdmissionGuard&) = delete;
+        void release() { s = nullptr; }
+    };
     void  sweep_abandoned();
     /* Wait, bounded, for the scheduler to finish everything it was told to cancel. */
     void  drain_graveyard(int timeout_ms);
 
     /* Turn a parsed request into `n_choices` submitted engine requests. */
-    int   submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err);
+    int   submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
+                     const std::function<bool()>* gone = nullptr);
     void  cancel_all(std::vector<Generation>& gens, bool count_disconnect);
     /* While `gens` run: once the client has left (499) or the server is stopping, every
      * generation is cancelled and retired, `n` queue places are released, and the answer is

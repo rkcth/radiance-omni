@@ -197,8 +197,10 @@ int chat_format_check(const ChatFormat& f, std::string* why) {
         return no("reasoning_close is only whitespace");
     if ((uint32_t)f.reasoning_in_prompt > (uint32_t)ChatThink::Never)
         return no("reasoning_in_prompt is not a RAD_CHAT_THINK_* value");
-    if ((uint32_t)f.args_form > (uint32_t)ChatArgs::Object)
+    if ((uint32_t)f.args_form > (uint32_t)ChatArgs::Harmony)
         return no("args_form is not a RAD_CHAT_ARGS_* value");
+    if (f.harmony())
+        return RAD_OK;
     /* A block that opens later in the reply is found by its opener, in content. */
     if (f.reasoning_anywhere && (!f.has_reasoning() || trim_ws(f.reasoning_open).empty()))
         return no("reasoning_anywhere needs a reasoning block with an opener");
@@ -546,6 +548,10 @@ int chat_format_from_template(const std::string& jinja, const std::string& bos,
 
 std::string chat_format_describe(const ChatFormat& f) {
     std::string s = f.name + ":";
+    if (f.harmony()) {
+        s += " harmony channels (analysis, commentary, final; functions.* JSON tool calls)";
+        return s;
+    }
     if (f.has_reasoning())
         s += " reasoning " + show(f.reasoning_open) + ".." + show(f.reasoning_close) +
              (f.reasoning_anywhere ? " anywhere" : "");
@@ -593,6 +599,11 @@ std::string chat_format_describe(const ChatFormat& f) {
 }
 
 std::vector<std::string> chat_format_markers(const ChatFormat& f) {
+    if (f.harmony()) {
+        /* Preserve the channel and message framing tokens so the Harmony parser sees them.
+         * Intentionally omit `<|call|>` and `<|return|>` so they remain EOG stop tokens. */
+        return { "<|start|>", "<|channel|>", "<|constrain|>", "<|message|>", "<|end|>" };
+    }
     std::vector<std::string> out;
     for (const std::string* s : { &f.reasoning_open, &f.reasoning_close, &f.content_open,
                                   &f.section_open,
@@ -900,7 +911,8 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                           : "a tool call is required, but there are no tools this format can call";
         return RAD_E_INVAL;
     }
-    if (!has_rf && !has_raw && !(has_tools && !f.triggers.empty())) return RAD_OK;
+    if (!has_rf && !has_raw && !(has_tools && !f.triggers.empty()) && !(f.harmony() && req.require_call))
+        return RAD_OK;
 
     /* Prefix every GBNF rule identifier in a caller-supplied grammar so it can be embedded under
      * this format's `whole_reply()` root (generation prompt + reasoning block + message envelope)
@@ -957,6 +969,117 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
         }
         return dst;
     };
+
+    if (f.harmony()) {
+        if (!has_rf && !has_raw && !req.require_call) return RAD_OK;
+        if (req.require_call) {
+            bool any_match = false;
+            for (const auto& tool : tools) {
+                if (!chat_function_tool(tool)) continue;
+                const auto& fn = tool.at("function");
+                if (!fn.contains("name") || !fn.at("name").is_string()) continue;
+                const std::string name = fn.at("name").get<std::string>();
+                if (!req.only_tool.empty() && name != req.only_tool) continue;
+                any_match = true;
+                break;
+            }
+            if (!any_match) {
+                if (why) *why = req.only_tool.empty()
+                    ? "a tool call is required, but no callable function tools were provided"
+                    : "tool_choice named '" + req.only_tool + "', which is not among the request's tools";
+                return RAD_E_INVAL;
+            }
+        }
+        try {
+            out->text = build_grammar([&](const common_grammar_builder& b) {
+                for (const auto& tool : tools) {
+                    if (!chat_function_tool(tool)) continue;
+                    const auto& fn = tool.at("function");
+                    auto schema = fn.contains("parameters") ? fn.at("parameters") : ojson::object();
+                    b.resolve_refs(schema);
+                }
+                if (has_rf) {
+                    auto schema = *req.json_schema;
+                    b.resolve_refs(schema);
+                }
+                if (has_rf || req.require_call) add_json_rules(b);
+                G until_end = leaf(until_pattern({ "<|end|>" }));
+                G analysis = seq({ lit("<|channel|>analysis<|message|>"), until_end, lit("<|end|>"),
+                                   lit("<|start|>assistant") });
+                /* Respect generation_prompt when it already opened an analysis/final channel,
+                 * and extract_reasoning when reasoning extraction is disabled. */
+                const size_t last_start = req.generation_prompt.rfind("<|start|>");
+                const std::string_view gp_tail = last_start == std::string::npos
+                    ? std::string_view(req.generation_prompt)
+                    : std::string_view(req.generation_prompt).substr(last_start);
+                const bool gp_has_msg = gp_tail.find("<|message|>") != std::string_view::npos;
+                const size_t gp_ana = gp_tail.rfind("<|channel|>analysis");
+                const size_t gp_fin = gp_tail.rfind("<|channel|>final");
+                const bool gp_in_analysis = gp_has_msg && gp_ana != std::string_view::npos &&
+                                            (gp_fin == std::string_view::npos || gp_ana > gp_fin);
+                const bool gp_in_final = gp_has_msg && !gp_in_analysis;
+                G prefix = req.extract_reasoning ? rep(analysis, 0, -1) : eps();
+                if (gp_in_analysis) {
+                    G close_open = seq({ until_end, lit("<|end|>"), lit("<|start|>assistant") });
+                    prefix = req.extract_reasoning ? seq({ close_open, rep(analysis, 0, -1) }) : close_open;
+                }
+                /* Allow optional space before `<|constrain|>json` (canonical GPT-OSS often omits
+                 * the space: `to=functions.foo<|constrain|>json<|message|>`). */
+                G constraint = opt(alt({
+                    seq({ opt(lit(" ")), lit("<|constrain|>"), lit("json") }),
+                    lit(" json")
+                }));
+                if (has_rf) {
+                    b.add_rule("response-format",
+                               b.add_schema("response-format-schema", *req.json_schema));
+                    if (gp_in_final) {
+                        b.add_rule("root", render(rule_ref("response-format")));
+                    } else {
+                        G final_rf = seq({ lit("<|channel|>final"), constraint, lit("<|message|>"),
+                                           rule_ref("response-format") });
+                        b.add_rule("root", render(seq({ prefix, final_rf })));
+                    }
+                    return;
+                }
+                if (has_raw) {
+                    if (gp_in_final) {
+                        b.add_rule("root", render(rule_ref("user-grammar-root")));
+                    } else {
+                        G final_raw = seq({ lit("<|channel|>final"), constraint, lit("<|message|>"),
+                                            rule_ref("user-grammar-root") });
+                        b.add_rule("root", render(seq({ prefix, final_raw })));
+                    }
+                    return;
+                }
+                std::vector<G> choices;
+                G chan = seq({ lit("<|channel|>"), alt({ lit("commentary"), lit("analysis") }) });
+                for (const auto& tool : tools) {
+                    if (!chat_function_tool(tool)) continue;
+                    const auto& fn = tool.at("function");
+                    const std::string name = fn.at("name");
+                    if (!req.only_tool.empty() && name != req.only_tool) continue;
+                    auto params = fn.contains("parameters") ? fn.at("parameters") : ojson::object();
+                    const std::string sch = b.add_schema("tool-" + name + "-schema", params);
+                    G fn_to = lit(" to=functions." + name);
+                    G hdr_role = seq({ fn_to, chan, constraint, lit("<|message|>") });
+                    G hdr_chan = seq({ chan, fn_to, constraint, lit("<|message|>") });
+                    G call = seq({ alt({ hdr_role, hdr_chan }), leaf(sch) });
+                    choices.push_back(rule_ref(b.add_rule("tool-" + name, render(call))));
+                }
+                b.add_rule("root", render(seq({ prefix, alt(std::move(choices)) })));
+            });
+        } catch (const std::exception& e) {
+            if (why) *why = std::string("the request's schema cannot be constrained: ") + e.what();
+            return RAD_E_INVAL;
+        }
+        if (has_raw) {
+            if (!out->text.empty() && out->text.back() != '\n') out->text.push_back('\n');
+            out->text += prefix_gbnf_rules(*req.raw_grammar, "user-grammar-");
+            if (!out->text.empty() && out->text.back() != '\n') out->text.push_back('\n');
+        }
+        out->lazy = false;
+        return RAD_OK;
+    }
 
     const std::string opener = f.call_open.empty() ? f.name_prefix : f.call_open;
     std::vector<std::string> breaks;

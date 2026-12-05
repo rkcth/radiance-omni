@@ -1687,8 +1687,8 @@ TEST(a_template_that_does_not_parse_is_a_value_and_not_a_throw) {
  * does not throw out of load(). */
 TEST(a_template_that_cannot_render_is_refused_at_load_and_not_thrown) {
     ChatTemplate t;
-    CHECK(t.load("{%- for m in messages -%}{{- dict(m, x=1).content -}}{%- endfor -%}", "", "") ==
-          RAD_E_FORMAT);
+    CHECK(t.load("{%- for m in messages -%}{{- no_such_function(m, x=1).content -}}{%- endfor -%}",
+                 "", "") == RAD_E_FORMAT);
     CHECK(!t.ready());
 }
 

@@ -257,6 +257,16 @@ public:
     int             slot()       const { return slot_; }
     /* Whether repeated passes are recorded and played back (prepare() says when they are not). */
     bool            records_passes() const { return tape_on_; }
+    /* Programmatic op-oracle / op-repeat control (used by --autodiagnose). Must be called while
+     * no step is in flight; disables tape playback while active and restores it on stop. */
+    struct OracleStats {
+        int64_t checked        = 0;
+        int64_t differed       = 0;
+        int64_t skipped_nohost = 0;
+        int64_t unchecked      = 0;
+    };
+    void        oracle_configure(const char* spec, bool repeat, int64_t budget, double tol = 2e-2);
+    OracleStats oracle_stop();
     /* Whether the pass being issued is being recorded. */
     bool            recording()  const { return rec_ != nullptr; }
     /* A KV stage call while recording: a host step that re-runs at every play, because its DMA
@@ -629,6 +639,7 @@ private:
         LinkTraffic traffic;      /* what the recording added to the kernel library's count */
         bool     touch_pending[2] = {};
         bool     scratch_open[2] = {};
+        bool     lane1_used = false;
         int64_t  plays = 0;
         uint64_t used = 0;
         int32_t  dispatches = 0, unordered = 0;   /* its kernels, and those haz_mark left unordered */
@@ -732,6 +743,7 @@ private:
      * compares. `oracle_` is null otherwise, so the hot path pays one not-taken branch. */
     struct OracleState;
     OracleState* oracle_ = nullptr;
+    bool  oracle_tape_saved_ = false;
     void  oracle_open();
     void  oracle_close();
     bool  oracle_arm(rad_op h) const;
@@ -830,6 +842,7 @@ private:
     /* An op was issued on lane 1 since lane 1 was last joined into lane 0; lane 0 joins it before
      * an op outside the second lane's window (Ctx::issue_body). */
     bool      lane1_pending_ = false;
+    bool      lane1_used_    = false;   /* any op issued on lane 1 since the last lane_join(1, 0) */
     /* The last device op on each lane that touched host-domain memory. A host op runs at issue on
      * this thread and must be ordered behind every earlier device op that touched the host arena;
      * on each lane those complete no later than the last one. So a device op with a host-domain

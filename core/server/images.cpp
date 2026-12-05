@@ -22,6 +22,7 @@
  */
 #include "server.h"
 #include "loras.h"
+#include "media_req.h"
 #include "oai.h"
 
 #include "gen/gen.h"
@@ -75,30 +76,14 @@ struct ImgReq {
 json form_value(const std::string& key, const std::string& v) {
     static const char* ints[] = { "n", "seed", "num_inference_steps", "partial_images",
                                   "output_compression", "width", "height" };
-    for (const char* k : ints)
-        if (key == k) {
-            char* e = nullptr;
-            const long long x = std::strtoll(v.c_str(), &e, 10);
-            if (e && *e == 0 && !v.empty()) return json(x);
-            return json(v);
-        }
-    if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost") {
-        char* e = nullptr;
-        const double x = std::strtod(v.c_str(), &e);
-        if (e && *e == 0 && !v.empty()) return json(x);
-        return json(v);
-    }
-    if (key == "stream" || key == "rebalance") {
-        if (v == "true" || v == "1") return json(true);
-        if (v == "false" || v == "0") return json(false);
-    }
-    /* `loras` as JSON text, or one adapter's name. Bounded like a request body: a form field
-     * under the body cap can be brackets alone, and the deep tree's teardown would take the
-     * process with it. Over-deep or over-budget reads as plain text, as a discarded parse did. */
-    if ((key == "loras" || key == "lora" || key == "outfill") && !v.empty() && (v[0] == '[' || v[0] == '{')) {
-        bool over = false, deep = false;
-        json j = parse_json_bounded(v, 0, &over, &deep);
-        if (!j.is_discarded() && !over && !deep) return j;
+    for (const char* k : ints) if (key == k) return form_to_int(v);
+    if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost")
+        return form_to_double(v);
+    if (key == "stream" || key == "rebalance") return form_to_bool(v);
+    if ((key == "loras" || key == "lora" || key == "outfill") && !v.empty() &&
+        (v[0] == '[' || v[0] == '{')) {
+        json j;
+        if (parse_form_json(v, &j)) return j;
     }
     return json(v);
 }
@@ -188,19 +173,6 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             return error_response(err, req.peer);
         /* An edit's pictures as JSON: `images: [{image_url: "data:..."}]` and `mask: {image_url}`
          * (the newer API form), or `image` as one data URL or a list. */
-        auto url_of = [](const json& v, std::string* u) {
-            if (v.is_string()) { *u = v.get<std::string>(); return true; }
-            if (v.is_object() && v.contains("image_url") && v["image_url"].is_string()) {
-                *u = v["image_url"].get<std::string>();
-                return true;
-            }
-            if (v.is_object() && v.contains("image_url") && v["image_url"].is_object() &&
-                v["image_url"].contains("url") && v["image_url"]["url"].is_string()) {
-                *u = v["image_url"]["url"].get<std::string>();
-                return true;
-            }
-            return false;
-        };
         for (const char* key : { "images", "image" }) {
             if (!body.contains(key)) continue;
             const json v = body[key];
@@ -210,7 +182,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             else list.push_back(v);
             for (const json& e : list) {
                 std::string u;
-                if (!url_of(e, &u))
+                if (!extract_image_url(e, &u))
                     return error_response(err_bad(key, "a picture is a data: URL, or an object "
                                                        "with an image_url"), req.peer);
                 std::vector<uint8_t> bytes;
@@ -221,7 +193,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         }
         if (body.contains("mask")) {
             std::string u;
-            if (!url_of(body["mask"], &u))
+            if (!extract_image_url(body["mask"], &u))
                 return error_response(err_bad("mask", "the mask is a data: URL, or an object with "
                                                       "an image_url"), req.peer);
             body.erase("mask");
@@ -235,27 +207,14 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     /* ---- the fields */
     ImgReq r;
     r.edit = edit;
-    static const char* kKnown[] = {
-        "prompt", "model", "n", "size", "quality", "background", "output_format",
-        "output_compression", "response_format", "stream", "partial_images", "moderation",
-        "style", "user", "input_fidelity", "seed", "negative_prompt", "true_cfg_scale",
-        "guidance_scale",
-        "num_inference_steps", "width", "height", "loras", "lora", "sampler", "scheduler",
-        "rebalance", "ref_boost", "outfill",
-    };
-    for (auto it = body.begin(); it != body.end(); ++it) {
-        bool known = false;
-        for (const char* k : kKnown) known = known || it.key() == k;
-        if (!known)
-            return error_response(err_bad(it.key(), "'" + it.key() + "' is not a field of " +
-                                                        std::string(ep)), req.peer);
-    }
-    auto str = [&](const char* k, std::string* out) -> int {
-        if (!body.contains(k) || body[k].is_null()) return 0;
-        if (!body[k].is_string()) return -1;
-        *out = body[k].get<std::string>();
-        return 1;
-    };
+    if (ApiError verr; !vet_known_fields(body, {
+            "prompt", "model", "n", "size", "quality", "background", "output_format",
+            "output_compression", "response_format", "stream", "partial_images", "moderation",
+            "style", "user", "input_fidelity", "seed", "negative_prompt", "true_cfg_scale",
+            "guidance_scale", "num_inference_steps", "width", "height", "loras", "lora",
+            "sampler", "scheduler", "rebalance", "ref_boost", "outfill" }, ep, &verr))
+        return error_response(verr, req.peer);
+    auto str = [&](const char* k, std::string* out) -> int { return opt_media_str(body, k, out); };
     auto num = [&](const char* k, int64_t lo, int64_t hi, int64_t* out) -> int {
         if (!body.contains(k) || body[k].is_null()) return 0;
         if (!body[k].is_number_integer()) return -1;
@@ -468,10 +427,16 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                                       &why) < 0)
                 return error_response(err_bad("image", "picture " + std::to_string(i + 1) +
                                                            ": " + why), req.peer);
+            if (f.w <= 0 || f.h <= 0 ||
+                (!info.refs_encoder_only &&
+                 (double)std::max(f.w, f.h) / (double)std::min(f.w, f.h) > 200.0))
+                return error_response(err_bad("image", "picture " + std::to_string(i + 1) +
+                                                           ": aspect ratio exceeds 200:1"),
+                                      req.peer);
             r.images.push_back(std::move(f));
         }
         if (have_mask) {
-            if (info.refs_fit_output)
+            if (info.refs_fit_output || info.vit_ref_area > 0)
                 return error_response(err_unsupported("mask", "masks are not supported for instruction edits"), req.peer);
             std::string why;
             if (mm::decode_image_rgba(mask_bytes.data(), mask_bytes.size(), kMaxSourcePixels,
@@ -679,6 +644,12 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             mm::resize_bilinear_rgba(f, std::max(1, (int32_t)std::lround(f.w * scale)),
                                     std::max(1, (int32_t)std::lround(f.h * scale)), &ground);
             mm::composite_white(ground, &rgb);
+        } else if (info.vit_ref_area > 0) {
+            int32_t vw = 0, vh = 0;
+            dims_for((double)info.vit_ref_area, (double)f.w / (double)f.h, mult, &vw, &vh);
+            mm::FrameRGBA vrs;
+            mm::resize_lanczos_rgba(f, vw, vh, &vrs);
+            mm::composite_white(vrs, &rgb);
         } else {
             mm::composite_white(info.refs_fit_output ? f : rs, &rgb);
         }
@@ -768,7 +739,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             out->media = std::move(pm);
         }
         /* The fixed turn the generator drops; the prompt must start with it. */
-        const auto drop = deps_.tok->encode(info.drop_prefix, false, true);
+        const std::string& dp = (edit && !outfill.w && !info.drop_prefix_edit.empty())
+                                    ? info.drop_prefix_edit
+                                    : info.drop_prefix;
+        const auto drop = deps_.tok->encode(dp, false, true);
         if (drop.size() > out->tokens.size() ||
             !std::equal(drop.begin(), drop.end(), out->tokens.begin())) {
             /* The model's own templates disagree; nothing the request did. */
@@ -827,8 +801,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     }
 
     if (auto no = admit(1, req.peer)) return *no;
-    auto release_admission = [this](Server*) { release(1); };
-    std::unique_ptr<Server, decltype(release_admission)> admission(this, release_admission);
+    AdmissionGuard admission(this);
 
     /* ---- the adapters' slot, held until the request is done */
     std::string lora_note;
@@ -920,7 +893,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             s = mm::encode_image(px.data(), im.w, im.h, 4, fmt, comp, &file, why);
         }
         if (s < 0) return s;
-        *b64 = base64_encode(file.data(), file.size());
+        *b64 = encode_b64_output(file);
         return RAD_OK;
     };
     const std::string bg_out = flatten ? "opaque" : "transparent";
@@ -939,6 +912,21 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         return u;
     };
     const int64_t created = (int64_t)std::time(nullptr);
+
+    auto log_stages = [ticket, edit, w = r.w, h = r.h, n = r.n, steps = r.steps > 0 ? r.steps : (int)info.default_steps]() {
+        if (ticket->t_submit_ns > 0 && ticket->t_cond_ns >= ticket->t_submit_ns &&
+            ticket->t_denoised_ns >= ticket->t_cond_ns &&
+            ticket->t_done_ns >= ticket->t_denoised_ns) {
+            auto sec = [](int64_t a, int64_t b) { return (double)(b - a) / 1e9; };
+            RAD_INFO("images: %s %dx%d n=%d steps=%d completed %.3f s: COND %.3f s, "
+                     "DENOISE %.3f s, DECODE %.3f s",
+                     edit ? "edit" : "generation", w, h, n, steps,
+                     sec(ticket->t_submit_ns, ticket->t_done_ns),
+                     sec(ticket->t_submit_ns, ticket->t_cond_ns),
+                     sec(ticket->t_cond_ns, ticket->t_denoised_ns),
+                     sec(ticket->t_denoised_ns, ticket->t_done_ns));
+        }
+    };
 
     if (!r.stream) {
         std::vector<gen::Image> done;
@@ -996,21 +984,20 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         out["quality"] = r.quality;
         out["size"] = size_s;
         out["usage"] = usage();
+        log_stages();
         metrics_.observe_http(200);
         return HttpResponse::json_body(200, json_dump(out));
     }
 
     /* ---- streamed: partial images as previews arrive, one completed event per image */
     HttpResponse res;
-    res.status = 200;
-    res.content_type = "text/event-stream";
-    res.set_header("Cache-Control", "no-cache");
+    init_sse_response(&res);
     const std::string kind = edit ? "image_edit" : "image_generation";
     auto finished = std::make_shared<bool>(false);
     auto released = std::make_shared<bool>(false);
     const std::string quality = r.quality;
-    res.next = [this, ticket, kind, encode, created, size_s, bg_out, fmt, quality, usage, finished,
-                released](std::string& chunk) mutable -> bool {
+    res.next = [this, ticket, kind, encode, created, size_s, bg_out, fmt, quality, usage, log_stages,
+                finished, released](std::string& chunk) mutable -> bool {
         if (*finished) return false;
         gen::Image im;
         bool to = false;
@@ -1032,21 +1019,17 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                 if (im.preview) ev["partial_image_index"] = im.preview_no;
                 else { ev["usage"] = usage(); ev["seed"] = im.seed; }
             }
-            chunk = "event: " + ev["type"].get<std::string>() + "\ndata: " + json_dump(ev) + "\n\n";
+            chunk = sse_typed_event(ev);
             return true;
         }
         if (to) { chunk.clear(); return !stopping_.load(); }
         *finished = true;
         if (!*released) { *released = true; release(1); }
         if (ticket->status() < 0) {
-            json ev;
-            ev["type"] = "error";
-            ev["error"] = json{ { "message", ticket->why() },
-                                { "type", ticket->status() == RAD_E_INVAL ? "invalid_request_error"
-                                                                          : "server_error" } };
-            chunk = "event: error\ndata: " + json_dump(ev) + "\n\n";
+            chunk = sse_error_event("error", ticket->status(), ticket->why());
             return true;
         }
+        log_stages();
         chunk.clear();
         return false;
     };

@@ -180,6 +180,21 @@ struct SchedReq {
     int32_t  attn_cached = 0;
     uint64_t attn_cached_mask = 0;
 
+    /* --sched-policy throughput: waiting queue sort keys (Scheduler::score_waiting). */
+    int64_t  cost = 0;
+    int64_t  scored_us = 0;
+    uint8_t  aged = 0;
+    int64_t  wait_since_us() const { return preempted_us > 0 ? preempted_us : arrived_us; }
+
+    /* Disaggregated prefill copy-out state (docs/DISAGG.md). `export_copy_refs` counts active
+     * in-flight GPU reads (gather / snapshot save) against this sequence's blocks and state slots
+     * (reference-counted so overlapping streaming chunks and final snapshots never clear early). */
+    bool     exporting = false;
+    int      export_copy_refs = 0;
+    uint32_t export_gen = 0;
+    int64_t  export_cursor = -1;
+    bool     export_busy() const { return export_copy_refs > 0; }
+
     /* The whole sequence is prompt ++ output; n_computed indexes into it. */
     int64_t  seq_len() const {
         return (int64_t)req->prompt.size() + (int64_t)req->output.size();
@@ -268,6 +283,24 @@ public:
      * because cancel() appends from HTTP threads; swapping the same vectors keeps both
      * capacities, so steady state allocates nothing. */
     void     take_completed(std::vector<uint64_t>* out);
+
+    /* ---------------- disaggregated prefill: the copy out (docs/DISAGG.md) ---------------- */
+    struct ExportDue {
+        uint64_t id = 0;
+        uint32_t gen = 0;
+        std::shared_ptr<KVParcel> parcel;
+        int64_t  from_entry = 0;
+        int64_t  to_entry = 0;
+        bool     is_final = true;
+    };
+    void take_exports(std::vector<ExportDue>* out);
+    bool export_live_locked(uint64_t id, uint32_t gen, bool is_final = true) const;
+    bool begin_export_locked(uint64_t id, uint32_t gen, bool is_final = true);
+    void finish_export(uint64_t id, uint32_t gen, int status, bool fenced = true,
+                       bool is_final = true);
+    int  exporting() const { return n_exporting_.load(std::memory_order_acquire); }
+    int  exports_pending() const { return n_export_due_.load(std::memory_order_acquire); }
+    int64_t draft_refill() const { return draft_refill_; }
     int      reap(uint64_t id);
 
     /* ---------------------------------------------------------- the step record (--diagnose)
@@ -390,6 +423,7 @@ public:
      * cache. Takes the step lock because the step path inserts into the map (live sequences hold
      * their own block references). See IScheduler::reset_prefix_cache. */
     int64_t  reset_prefix_cache();
+    int64_t  drop_vram_prefix_cache();
     /* Least recently used entries leave VRAM until `enough()` (called under the step lock) holds
      * or the whole cache has gone; an entry with a host copy stays restorable as long as that
      * gives enough room. Returns how many went.
@@ -541,6 +575,7 @@ public:
     void skip_ckpt_commit(uint64_t seq, int64_t pos);
     /* The same, from inside locked(). */
     void skip_ckpt_commit_locked(uint64_t seq, int64_t pos);
+    void retire_ckpt_slot(int32_t slot);
     /* Consumes the mark for (seq, pos), if any. Every entry of a step's checkpoint consumes its
      * mark in commit (running or not), so none outlives the step that made it. */
     bool take_ckpt_skip(uint64_t seq, int64_t pos);
@@ -869,6 +904,17 @@ private:
     std::vector<int32_t> running_;
     std::vector<int32_t> waiting_;
     std::vector<uint64_t> completed_;
+    std::vector<ExportDue> exports_;
+    std::atomic<int> n_exporting_{0};
+    std::atomic<int> n_export_due_{0};
+    void export_end(SchedReq& s);
+    struct DoneStat {
+        int64_t closed_us = 0;
+        ReqStat stat;
+    };
+    static constexpr int64_t kRecentDoneUs  = 5000000;
+    static constexpr size_t  kRecentDoneCap = 128;
+    mutable std::deque<DoneStat> recent_done_;
     /* StepResult's counts for the step being committed: the ids whose prompt it completed, and the
      * requests it ended. Reset at every commit. */
     std::vector<uint64_t> last_prefill_ids_;
@@ -1064,6 +1110,10 @@ private:
 
     /* ordering */
     bool ahead_of(int32_t a, int32_t b) const;
+    bool waits_ahead_of(int32_t a, int32_t b) const;
+    bool throughput() const { return cfg_.sched_policy == Config::SchedPolicy::Throughput; }
+    void score_waiting();
+    void unscore(SchedReq& s) const;
     void queue_insert(std::vector<int32_t>& q, int32_t slot);
     static void queue_erase(std::vector<int32_t>& q, int32_t slot);
 
@@ -1098,7 +1148,8 @@ private:
     const Request* serial_req(const SerialSeq& m) const;
     /* Both snapshots resolve the same way; the two wrappers exist because the row types differ. */
     const Request* live_req(int32_t slot, uint64_t id) const;
-    bool preempt_back();                                      /* true: the victim published its prefix */
+    enum class PreemptResult : uint8_t { Skipped, Preempted, PreemptedPublished };
+    PreemptResult preempt_back();
     bool publish_prefix(SchedReq& s);
     /* A preempted request waits until the pool can hold its WHOLE remaining recompute, the rest
      * of every running prefill, and one block of headroom per runner. Admitting it against only
@@ -1112,6 +1163,8 @@ private:
     /* A fresh prefill: the whole prompt plus one decode position fits in every FULL paged group,
      * with one block past that for every running sequence. WINDOW/RING recycle. */
     bool fresh_prefill_can_fit(const SchedReq& s) const;
+    bool prefill_room(const SchedReq& s, bool count_cache) const;
+    bool fresh_prefill_could_fit(const SchedReq& s) const;
     bool preempt_wait_overdue(const SchedReq& s) const;
     /* Give blocks back from the prefix cache until the pool has headroom again. */
     void trim_prefix_cache();

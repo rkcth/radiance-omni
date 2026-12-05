@@ -384,38 +384,102 @@ static std::string bad_arguments(const ojson& messages) {
  * block of its own (an empty side none) and the marker gets `<header>MARKER<|end_message|>`, whose
  * <|content_image|> the processor's run supplies (llama.cpp's inkling_split_media, the same cut).
  * The marker's spelling is the server's RAD_MEDIA_MARKER. Returns whether anything moved. */
-static bool split_inkling_media(std::string* prompt) {
+static bool split_inkling_media(std::string* prompt,
+                                std::vector<std::pair<size_t, size_t>>* spans = nullptr) {
     static const std::string kText = "<|content_text|>", kEnd = "<|end_message|>",
                              kHead = "<|message_", kMarker = "<__media__>";
+    auto in_spans = [&](size_t b, size_t e) -> bool {
+        if (!spans || spans->empty()) return false;
+        auto it = std::lower_bound(spans->begin(), spans->end(), b,
+                                   [](const std::pair<size_t, size_t>& s, size_t p) {
+                                       return s.second <= p;
+                                   });
+        return it != spans->end() && it->first < e;
+    };
+    auto find_outside = [&](const std::string& needle, size_t from) -> size_t {
+        for (size_t p = from; ; ) {
+            const size_t at = prompt->find(needle, p);
+            if (at == std::string::npos) return std::string::npos;
+            if (!in_spans(at, at + needle.size())) return at;
+            p = at + 1;
+        }
+    };
+    auto rfind_outside = [&](const std::string& needle, size_t from) -> size_t {
+        size_t p = from;
+        for (;;) {
+            const size_t at = prompt->rfind(needle, p);
+            if (at == std::string::npos) return std::string::npos;
+            if (!in_spans(at, at + needle.size())) return at;
+            if (at == 0) return std::string::npos;
+            p = at - 1;
+        }
+    };
     bool moved = false;
     size_t pos = 0;
     for (;;) {
         const size_t m = prompt->find(kMarker, pos);
         if (m == std::string::npos) break;
-        const size_t t = prompt->rfind(kText, m);
-        const size_t e = prompt->find(kEnd, m);
-        const size_t h = t == std::string::npos ? t : prompt->rfind(kHead, t);
-        const size_t prev_end = prompt->rfind(kEnd, m);
-        /* Only a marker inside one text block: its header, its text opener, no close between. */
+        const size_t t = rfind_outside(kText, m);
+        const size_t e = find_outside(kEnd, m);
+        const size_t h = t == std::string::npos ? t : rfind_outside(kHead, t);
+        const size_t prev_end = rfind_outside(kEnd, m);
+        const size_t head_end = h == std::string::npos ? std::string::npos : find_outside(kEnd, h);
+        /* Only a template marker inside one text block: its header, its text opener, no close
+         * between. All structural tags must lie outside caller-supplied `spans`. */
         if (t == std::string::npos || e == std::string::npos || h == std::string::npos ||
             (prev_end != std::string::npos && prev_end > h) ||
-            prompt->find(kEnd, h) < t) {
+            (head_end != std::string::npos && head_end < t)) {
             pos = m + kMarker.size();
             continue;
         }
+        const size_t body_off = t + kText.size();
+        const size_t old_end = e + kEnd.size();
         const std::string header = prompt->substr(h, t - h);
-        const std::string body = prompt->substr(t + kText.size(), e - t - kText.size());
         std::string out;
-        size_t b = 0;
+        struct PieceMap { size_t old_b, old_e, new_b; };
+        std::vector<PieceMap> pmap;
+        size_t b = body_off;
         for (;;) {
-            const size_t k = body.find(kMarker, b);
-            const std::string text = body.substr(b, k == std::string::npos ? std::string::npos : k - b);
-            if (!text.empty()) out += header + kText + text + kEnd;
-            if (k == std::string::npos) break;
+            size_t k = prompt->find(kMarker, b);
+            if (k == std::string::npos || k >= e) k = e;
+            if (k > b) {
+                out += header + kText;
+                const size_t new_b = h + out.size();
+                out.append(*prompt, b, k - b);
+                pmap.push_back({ b, k, new_b });
+                out += kEnd;
+            }
+            if (k >= e) break;
             out += header + kMarker + kEnd;
             b = k + kMarker.size();
         }
-        prompt->replace(h, e + kEnd.size() - h, out);
+        prompt->replace(h, old_end - h, out);
+        if (spans && !spans->empty()) {
+            const std::ptrdiff_t delta = (std::ptrdiff_t)out.size() - (std::ptrdiff_t)(old_end - h);
+            std::vector<std::pair<size_t, size_t>> next;
+            next.reserve(spans->size() + pmap.size());
+            for (const auto& s : *spans) {
+                if (s.second <= h) {
+                    next.push_back(s);
+                } else if (s.first >= old_end) {
+                    next.emplace_back((size_t)((std::ptrdiff_t)s.first + delta),
+                                      (size_t)((std::ptrdiff_t)s.second + delta));
+                } else {
+                    if (s.first < h) next.emplace_back(s.first, h);
+                    for (const PieceMap& pm : pmap) {
+                        const size_t lo = std::max(s.first, pm.old_b);
+                        const size_t hi = std::min(s.second, pm.old_e);
+                        if (lo < hi)
+                            next.emplace_back(pm.new_b + (lo - pm.old_b),
+                                              pm.new_b + (hi - pm.old_b));
+                    }
+                    if (s.second > old_end)
+                        next.emplace_back((size_t)((std::ptrdiff_t)old_end + delta),
+                                          (size_t)((std::ptrdiff_t)s.second + delta));
+                }
+            }
+            *spans = std::move(next);
+        }
         pos = h + out.size();
         moved = true;
     }
@@ -522,9 +586,10 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
     }
 
     out->prompt            = std::move(p.prompt);
+    out->input_spans       = std::move(p.input_spans);
     if (impl_->src.find("<|message_user|>") != std::string::npos &&
         impl_->src.find("<|content_image|>") != std::string::npos)
-        split_inkling_media(&out->prompt);
+        split_inkling_media(&out->prompt, &out->input_spans);
     out->generation_prompt = std::move(p.generation_prompt);
     out->grammar           = std::move(p.grammar);
     out->grammar_lazy      = p.grammar_lazy;

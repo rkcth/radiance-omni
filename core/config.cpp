@@ -58,6 +58,10 @@ static const Flag g_flags[] = {
                                         "lossy wire: rotated 6-bit at 2 ranks, tiered int8 at 3\n"
                                         "and 4, none at 8" },
     { "--tp-wire-min-kb",     "N",      "smallest all-reduce, in KiB, the lossy wire is used for" },
+    { "--shard-trunk",        "MODE",   "auto (default) | on | off -- shard replicated shared expert\n"
+                                        "across ranks (auto weighs bytes saved vs collectives; off when drafting)" },
+    { "--shard-attn",         "MODE",   "auto (default) | on | off -- shard attention heads across\n"
+                                        "attn_world (auto weighs bytes saved vs collectives; off when drafting)" },
     { "--tp-attn-split",      "MODE",   "heads (default) | rows -- how a prefill-sized step's\n"
                                         "attention splits over the ranks: rows gives each rank all\n"
                                         "heads of its rows, a faster prefill for the projections at\n"
@@ -89,6 +93,12 @@ static const Flag g_flags[] = {
                                         "recompute gate before reclaiming cache blocks and\n"
                                         "preempting the lowest-priority running request; 0\n"
                                         "(default 5000) falls back on the next step" },
+    { "--sched-policy",       "MODE",   "latency (default): waiting requests are admitted in arrival\n"
+                                        "order; throughput: the one with the least prefill left after\n"
+                                        "its prefix-cache hit first, so cached sessions keep decoding.\n"
+                                        "Request priority still comes first in both" },
+    { "--sched-max-wait-ms",  "N",      "throughput: a request waiting this long goes ahead of\n"
+                                        "every request of its priority (default 120000)" },
     { "--cache-aware-window", "N",      "reorder up to the first N same-priority waiting requests by\n"
                                         "deepest prefix-cache hit when KV pool utilisation reaches\n"
                                         "--cache-aware-threshold; 0 (default) is off" },
@@ -173,6 +183,28 @@ static const Flag g_flags[] = {
     { "--prefix-cache-ttl",   "S",      "seconds a cached conversation no request uses is kept, in VRAM\n"
     "                                    or host memory (default 3600). 0 keeps it until the memory\n"
     "                                    is wanted" },
+    { "--prefix-cache-save",  "FILE",   "keep the prefix cache across a graceful restart: on SIGTERM\n"
+    "                                    or an unload, write the host tier and the checkpoint slots\n"
+    "                                    to FILE; at start, load it if the model, build and KV\n"
+    "                                    layout match, then delete it. Nothing is written while\n"
+    "                                    serving. Needs --prefix-cache-mib" },
+    { "--prefill-model",      "NAME",   "disaggregated prefill: prompts of this model are computed by\n"
+    "                                    the model NAME (the same container on other cards) and\n"
+    "                                    generated from here, so a long prompt never holds up\n"
+    "                                    the sequences decoding. Needs --prefix-cache-mib here\n"
+    "                                    and there, and --handoff-pool-mib there" },
+    { "--handoff-pool-mib",   "N",      "disaggregated prefill, the prefill end: N MiB of pinned host\n"
+    "                                    memory for computed prompts on their way to the model\n"
+    "                                    that generates from them. 0 is off" },
+    { "--handoff-p2p-mib",    "N",      "disaggregated prefill, the decode end: N MiB per decode card\n"
+    "                                    of VRAM staging for direct GPU-to-GPU P2P KV handoff\n"
+    "                                    (posted writes from prefill into decode VRAM). 0 is off" },
+    { "--handoff-min-tokens", "N",      "disaggregated prefill: the shortest prefix handed over\n"
+    "                                    (default 1024); a shorter prompt is computed where it\n"
+    "                                    is generated" },
+    { "--handoff-mixed-quant", nullptr, "disaggregated quantization: allow --prefill-model to serve\n"
+    "                                    a different container of the same architecture, vocabulary\n"
+    "                                    and KV/state layout (default off)" },
 
     { "--lora",               "ADAPTER", "NAME=PATH: serve a LoRA adapter beside the base model\n"
     "                                    (repeatable). A text model takes a PEFT directory and\n"
@@ -213,6 +245,10 @@ static const Flag g_flags[] = {
     "                                    already order-independent and needs no pinning; note that\n"
     "                                    this does NOT make the engine bit-reproducible across\n"
     "                                    batch positions -- see spec §19" },
+    { "--copyless-residents", nullptr,  "keep a host copy of every movable expert for life (seeded\n"
+    "                                    at load), so a demotion is a copyless drop with no device-\n"
+    "                                    to-host traffic. The host pool must hold the whole expert\n"
+    "                                    plane. Off by default (classic overflow pool)" },
     { "--checkpoint-interval","N",      "linear-attention state checkpoint interval, in tokens" },
     { "--prefill-span",       "N",      "checkpoint intervals one step may carry of a prefill alone\n"
     "                                    in its step, from the prompt's second interval on (default\n"
@@ -250,6 +286,18 @@ static const Flag g_flags[] = {
     "                                    --checkpoint-policy keeps for a --max-model-len session, plus\n"
     "                                    one, for each of --max-num-seqs, within an eighth of host\n"
     "                                    memory. N fixes the total; 0 keeps none" },
+    { "--checkpoint-dtype",   "T",      "f32 (default) | bf16 | f16 -- the precision a snapshot\n"
+    "                                    stores an f32 recurrent state in. bf16 and f16 about\n"
+    "                                    halve a slot, so the same memory holds about twice the\n"
+    "                                    snapshots; a resume then rounds the state once. The live\n"
+    "                                    state is not narrowed" },
+    { "--checkpoint-dir",     "DIR",    "back checkpoint slots with a named sparse file\n"
+    "                                    radiance-ckpt-PID-N.bin in DIR instead of holding every\n"
+    "                                    slot in pinned host RAM. Only a 2-slot pinned staging ring\n"
+    "                                    uses host RAM; empty (default) keeps all slots in pinned\n"
+    "                                    host RAM" },
+    { "--checkpoint-io",      "MODE",   "I/O mode for --checkpoint-dir: direct (default, O_DIRECT)\n"
+    "                                    or buffered (Linux page cache)" },
     { "--no-prefix-cache",    nullptr,  "disable prefix caching" },
     { "--checkpoint-draft-window", nullptr, "keep a block drafter's own sliding-window KV in the checkpoint\n"
     "                                    slots of a model with linear state (no effect elsewhere), so\n"
@@ -536,6 +584,8 @@ static const Flag g_flags[] = {
     "                                    prose, json, file_edit and summarization prompts" },
     { "--diagnose-baseline",  "FILE",   "an earlier diagnose.json of the same workload: compare every request's\n"
     "                                    tokens with it and fail the run on any difference (parity)" },
+    { "--autodiagnose",       nullptr,  "run automated correctness checks (greedy determinism, op-repeat, op-oracle\n"
+    "                                    against libref, prefix-cache consistency) and exit" },
 
     { "--debug-graph",        nullptr,  "print the entire declared graph and exit-quality detail" },
     { "--debug-selection",    nullptr,  "print the selection table" },
@@ -790,6 +840,20 @@ int config_parse(int argc, char** argv, Config* c) {
             else { RAD_ERR("--p2p takes auto, on or off, not '%s'", v); return RAD_E_INVAL; }
         }
         else if (S("--tp-wire-min-kb"))        { if (!num(0, INT64_MAX, &c->tp_wire_min_kb)) return RAD_E_INVAL; }
+        else if (S("--shard-trunk")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if      (!std::strcmp(v, "auto")) c->shard_trunk = 0;
+            else if (!std::strcmp(v, "on"))   c->shard_trunk = 1;
+            else if (!std::strcmp(v, "off"))  c->shard_trunk = -1;
+            else { RAD_ERR("--shard-trunk takes auto, on or off, not '%s'", v); return RAD_E_INVAL; }
+        }
+        else if (S("--shard-attn")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if      (!std::strcmp(v, "auto")) c->shard_attn = 0;
+            else if (!std::strcmp(v, "on"))   c->shard_attn = 1;
+            else if (!std::strcmp(v, "off"))  c->shard_attn = -1;
+            else { RAD_ERR("--shard-attn takes auto, on or off, not '%s'", v); return RAD_E_INVAL; }
+        }
         else if (S("--max-num-batched-tokens")){ if (!num(1, INT64_MAX, &c->max_tok)) return RAD_E_INVAL; }
         else if (S("--busy-prefill-chunk")) {
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -822,6 +886,13 @@ int config_parse(int argc, char** argv, Config* c) {
             else { RAD_ERR("--prefill-room-gate takes on or off -- got '%s'", v); return RAD_E_INVAL; }
         }
         else if (S("--preempt-wait-ms"))       { if (!num(0, INT64_MAX, &c->preempt_wait_ms)) return RAD_E_INVAL; }
+        else if (S("--sched-policy")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if      (!std::strcmp(v, "latency"))    c->sched_policy = Config::SchedPolicy::Latency;
+            else if (!std::strcmp(v, "throughput")) c->sched_policy = Config::SchedPolicy::Throughput;
+            else { RAD_ERR("--sched-policy takes latency or throughput -- got '%s'", v); return RAD_E_INVAL; }
+        }
+        else if (S("--sched-max-wait-ms"))     { if (!num(1, INT64_MAX, &c->sched_max_wait_ms)) return RAD_E_INVAL; }
         else if (S("--cache-aware-window"))    { if (!num(0, 256, &c->cache_aware_window)) return RAD_E_INVAL; }
         else if (S("--cache-aware-threshold")) {
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -1025,6 +1096,12 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--weights-disk-tier"))     { c->weights_disk_tier = true; }
         else if (S("--prefix-cache-mib"))      { if (!num(0, INT32_MAX, &c->prefix_cache_mib)) return RAD_E_INVAL; }
         else if (S("--prefix-cache-ttl"))      { if (!num(0, INT32_MAX, &c->prefix_cache_ttl)) return RAD_E_INVAL; }
+        else if (S("--prefix-cache-save"))     { if (!(v = need(i))) return RAD_E_INVAL; c->prefix_cache_save = v; }
+        else if (S("--prefill-model"))         { if (!(v = need(i))) return RAD_E_INVAL; c->prefill_model = v; }
+        else if (S("--handoff-pool-mib"))      { if (!num(0, INT32_MAX, &c->handoff_pool_mib)) return RAD_E_INVAL; }
+        else if (S("--handoff-p2p-mib"))       { if (!num(0, INT32_MAX, &c->handoff_p2p_mib)) return RAD_E_INVAL; }
+        else if (S("--handoff-min-tokens"))    { if (!num(1, INT32_MAX, &c->handoff_min_tokens)) return RAD_E_INVAL; }
+        else if (S("--handoff-mixed-quant"))   c->handoff_mixed_quant = true;
         else if (S("--lora")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             const char* eq = std::strchr(v, '=');
@@ -1104,6 +1181,7 @@ int config_parse(int argc, char** argv, Config* c) {
             c->control_vector_variant = v;
         }
         else if (S("--deterministic"))         c->deterministic = true;
+        else if (S("--copyless-residents"))    c->copyless_residents = true;
         else if (S("--checkpoint-interval"))   { if (!num(0, INT64_MAX, &c->checkpoint_interval)) return RAD_E_INVAL; }
         else if (S("--prefill-span"))          { if (!num(1, INT32_MAX, &c->prefill_span)) return RAD_E_INVAL; }
         else if (S("--prefill-span-pass")) {
@@ -1148,6 +1226,23 @@ int config_parse(int argc, char** argv, Config* c) {
             } else if (!parse_int(a.c_str(), v, 0, INT64_MAX, &c->checkpoint_slots)) {
                 return RAD_E_INVAL;
             }
+        }
+        else if (S("--checkpoint-dtype")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (std::strcmp(v, "f32") && std::strcmp(v, "bf16") && std::strcmp(v, "f16")) {
+                RAD_ERR("--checkpoint-dtype takes f32, bf16 or f16, not '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->checkpoint_dtype = v;
+        }
+        else if (S("--checkpoint-dir"))        { if (!(v = need(i))) return RAD_E_INVAL; c->checkpoint_dir = v; }
+        else if (S("--checkpoint-io")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (std::strcmp(v, "direct") && std::strcmp(v, "buffered")) {
+                RAD_ERR("--checkpoint-io takes direct or buffered, not '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->checkpoint_io = v;
         }
         else if (S("--no-prefix-cache"))       c->prefix_cache = false;
         else if (S("--checkpoint-draft-window")) c->checkpoint_draft_window = true;
@@ -1634,6 +1729,7 @@ int config_parse(int argc, char** argv, Config* c) {
         }
         else if (S("--diagnose-corpus"))       { if (!(v = need(i))) return RAD_E_INVAL; c->diagnose_corpus = v; }
         else if (S("--diagnose-baseline"))     { if (!(v = need(i))) return RAD_E_INVAL; c->diagnose_baseline = v; }
+        else if (S("--autodiagnose"))          c->autodiagnose = true;
         else if (S("--kld-lora"))              { if (!(v = need(i))) return RAD_E_INVAL; c->kld_lora = v; }
         else if (S("--kld-lora-sources"))      { if (!(v = need(i))) return RAD_E_INVAL; c->kld_lora_sources = v; }
         else if (S("--debug-graph"))           { c->debug_graph = true; c->debug_selection = true; }
@@ -1795,9 +1891,14 @@ int config_parse(int argc, char** argv, Config* c) {
                 "--diagnose DIR as well");
         return RAD_E_INVAL;
     }
-    if (c->diagnose_mode() && (c->kld() || c->calib() || c->debug_graph)) {
-        RAD_ERR("--diagnose runs its own workload; it cannot be combined with --kld-record, --kld-ref, "
-                "--calib-corpus or --debug-graph");
+    if (c->diagnose_mode() && (c->kld() || c->calib() || c->debug_graph || c->autodiagnose_mode())) {
+        RAD_ERR("--diagnose runs its own workload; it cannot be combined with --autodiagnose, "
+                "--kld-record, --kld-ref, --calib-corpus or --debug-graph");
+        return RAD_E_INVAL;
+    }
+    if (c->autodiagnose_mode() && (c->kld() || c->calib() || c->debug_graph)) {
+        RAD_ERR("--autodiagnose runs its own checks; it cannot be combined with --kld-record, "
+                "--kld-ref, --calib-corpus or --debug-graph");
         return RAD_E_INVAL;
     }
 
@@ -1988,6 +2089,8 @@ const ShowRow kShow[] = {
     { "--tp-attn-split",      [](const Config& c) { return std::string(c.tp_attn_rows ? "rows" : "heads"); } },
     { "--weight-prefetch",    [](const Config& c) { return onoff(c.weight_prefetch); } },
     { "--tp-wire-min-kb",     [](const Config& c) { return num(c.tp_wire_min_kb); } },
+    { "--shard-trunk",        [](const Config& c) { return std::string(c.shard_trunk > 0 ? "on" : c.shard_trunk < 0 ? "off" : "auto"); } },
+    { "--shard-attn",         [](const Config& c) { return std::string(c.shard_attn > 0 ? "on" : c.shard_attn < 0 ? "off" : "auto"); } },
     { "--p2p",                [](const Config& c) {
           return std::string(c.p2p == RAD_P2P_ON ? "on" : c.p2p == RAD_P2P_OFF ? "off" : "auto"); } },
     { "--max-num-batched-tokens", [](const Config& c) { return num(c.max_tok); } },
@@ -2003,6 +2106,10 @@ const ShowRow kShow[] = {
     { "--prefill-room-gate", [](const Config& c) {
           return c.prefill_room_gate ? std::string("on") : std::string("off"); } },
     { "--preempt-wait-ms",    [](const Config& c) { return num(c.preempt_wait_ms); } },
+    { "--sched-policy",       [](const Config& c) {
+          return c.sched_policy == Config::SchedPolicy::Throughput ? std::string("throughput")
+                                                                   : std::string("latency"); } },
+    { "--sched-max-wait-ms",  [](const Config& c) { return num(c.sched_max_wait_ms); } },
     { "--cache-aware-window", [](const Config& c) {
           return c.cache_aware_window > 0 ? num(c.cache_aware_window) : std::string("0 (off)"); } },
     { "--cache-aware-threshold", [](const Config& c) { return fnum(c.cache_aware_threshold); } },
@@ -2075,6 +2182,14 @@ const ShowRow kShow[] = {
           return c.prefix_cache_mib ? num(c.prefix_cache_mib) : std::string("0 (off)"); } },
     { "--prefix-cache-ttl",   [](const Config& c) {
           return c.prefix_cache_ttl ? num(c.prefix_cache_ttl) + " s" : std::string("0 (never)"); } },
+    { "--prefix-cache-save",  [](const Config& c) { return or_none(c.prefix_cache_save, "off"); } },
+    { "--prefill-model",      [](const Config& c) { return or_none(c.prefill_model, "(none)"); } },
+    { "--handoff-pool-mib",   [](const Config& c) {
+          return c.handoff_pool_mib ? num(c.handoff_pool_mib) : std::string("0 (off)"); } },
+    { "--handoff-p2p-mib",    [](const Config& c) {
+          return c.handoff_p2p_mib ? num(c.handoff_p2p_mib) : std::string("0 (off)"); } },
+    { "--handoff-min-tokens", [](const Config& c) { return num(c.handoff_min_tokens); } },
+    { "--handoff-mixed-quant", [](const Config& c) { return onoff(c.handoff_mixed_quant); } },
     { "--lora",               [](const Config& c) {
           std::string o;
           for (const auto& [n, p] : c.lora.adapters) o += (o.empty() ? "" : ", ") + n + "=" + p;
@@ -2097,6 +2212,7 @@ const ShowRow kShow[] = {
           return c.control_vector_slots > 0 ? num(c.control_vector_slots)
                                             : std::string("0 (one vector, found at startup)"); } },
     { "--deterministic",      [](const Config& c) { return onoff(c.deterministic); } },
+    { "--copyless-residents", [](const Config& c) { return onoff(c.copyless_residents); } },
     { "--checkpoint-interval", [](const Config& c) { return num(c.checkpoint_interval); } },
     { "--prefill-span",       [](const Config& c) { return num(c.prefill_span); } },
     { "--prefill-span-pass",  [](const Config& c) { return std::string(c.prefill_span_step ? "step" : "piece"); } },
@@ -2106,6 +2222,9 @@ const ShowRow kShow[] = {
           return c.prefill_span_min < 0 ? std::string("auto") : num(c.prefill_span_min); } },
     { "--checkpoint-slots",   [](const Config& c) {
           return c.checkpoint_slots < 0 ? std::string("auto") : num(c.checkpoint_slots); } },
+    { "--checkpoint-dtype",   [](const Config& c) { return c.checkpoint_dtype; } },
+    { "--checkpoint-dir",     [](const Config& c) { return or_none(c.checkpoint_dir, "none: pinned host RAM"); } },
+    { "--checkpoint-io",      [](const Config& c) { return c.checkpoint_io; } },
     { "--no-prefix-cache",    [](const Config& c) {
           return std::string(c.prefix_cache ? "not given: prefix caching on" : "prefix caching off"); } },
     { "--checkpoint-draft-window", [](const Config& c) { return onoff(c.checkpoint_draft_window); } },
@@ -2263,6 +2382,7 @@ const ShowRow kShow[] = {
           return s; } },
     { "--diagnose-corpus",    [](const Config& c) { return or_none(c.diagnose_corpus, "the built-in set"); } },
     { "--diagnose-baseline",  [](const Config& c) { return or_none(c.diagnose_baseline, "none"); } },
+    { "--autodiagnose",       [](const Config& c) { return onoff(c.autodiagnose); } },
     { "--debug-graph",        [](const Config& c) { return onoff(c.debug_graph); } },
     { "--debug-selection",    [](const Config& c) { return onoff(c.debug_selection); } },
     { "--debug-placement",    [](const Config& c) { return onoff(c.debug_placement); } },

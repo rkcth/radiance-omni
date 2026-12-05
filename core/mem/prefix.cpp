@@ -310,11 +310,13 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
         probe_hs_.reserve((size_t)std::max<int64_t>(1024, want_blocks));
     }
     report_ = fmt("prefix cache: %zu paged group(s) in %lld-token entries; checkpoints "
-                  "every %lld tokens (%lld slots of %s a rank, pinned host memory), retention "
-                  "'%s'\n",
+                  "every %lld tokens (%lld slots of %s a rank%s%s, pinned host memory), "
+                  "retention '%s'\n",
                   groups_.size(), (long long)block_size_,
                   (long long)(has_linear_ ? interval_ : 0),
                   (long long)kv->checkpoint_slots(), humanb(kv->checkpoint_bytes()).c_str(),
+                  kv->checkpoint_dtype() ? ", f32 state as " : "",
+                  kv->checkpoint_dtype() ? rad_dtype_name(kv->checkpoint_dtype()) : "",
                   policy_->name());
     report_ += split;
     report_ += skipped;
@@ -370,7 +372,8 @@ PrefixCache::deepest_ckpt(const std::vector<BlockHash>& hs, int64_t limit) const
         auto it = ck_by_prefix_.find(hs[(size_t)(pos / block_size_ - 1)]);
         if (it == ck_by_prefix_.end()) continue;
         const Ckpt& c = it->second;
-        if (c.valid && c.slot >= 0 && c.pos == pos) return it;
+        if (c.valid && c.slot >= 0 && c.pos == pos && (!kv_ || kv_->checkpoint_held(c.slot)))
+            return it;
     }
     return ck_by_prefix_.end();
 }
@@ -725,6 +728,7 @@ void PrefixCache::drop_offdevice(const BlockHash& key) {
     map_.erase(it);
     ++gen_;
     ++stats_.evictions;
+    ++stats_.drop[kDropHost][kDropPressure];
     /* A snapshot under the same key stays: no lookup reaches it past the missing block, and
      * retention or expiry retires it via retire_ckpt. It cannot be retired here because the tiers
      * call this holding their lock; sweep_dead retires it at the next step. */
@@ -778,7 +782,7 @@ int64_t PrefixCache::sweep_dead() {
             const int64_t tip_pos = static_cast<int64_t>(chain.size()) * block_size_;
             auto ck = ck_by_prefix_.find(chain.back());
             if (ck != ck_by_prefix_.end() && ck->second.valid && ck->second.slot >= 0 &&
-                ck->second.pos == tip_pos)
+                ck->second.pos == tip_pos && (!kv_ || kv_->checkpoint_held(ck->second.slot)))
                 return;
             if (preserve_tail_attn_ && deepest_ckpt(chain, tip_pos) != ck_by_prefix_.end())
                 return;
@@ -789,7 +793,8 @@ int64_t PrefixCache::sweep_dead() {
             if (!ck_by_prefix_.empty()) {
                 auto ck = ck_by_prefix_.find(chain[i]);
                 if (ck != ck_by_prefix_.end() && ck->second.valid && ck->second.slot >= 0 &&
-                    ck->second.pos == static_cast<int64_t>(i + 1) * block_size_)
+                    ck->second.pos == static_cast<int64_t>(i + 1) * block_size_ &&
+                    (!kv_ || kv_->checkpoint_held(ck->second.slot)))
                     resume = static_cast<int64_t>(i + 1);
             }
         }
@@ -865,6 +870,7 @@ int64_t PrefixCache::sweep_dead() {
                 continue;
             }
             Entry& e = it->second;
+            ++stats_.drop[e.in_lru ? kDropVram : kDropHost][kDropDead];
             if (e.in_lru) {
                 lru_.erase(e.lru);
                 e.in_lru = false;
@@ -910,6 +916,7 @@ int64_t PrefixCache::sweep_dead() {
                     break;
                 }
                 if (oit != owners.end() && oit->second > 0) break;
+                ++stats_.drop[e.in_lru ? kDropVram : kDropHost][kDropDead];
                 if (e.in_lru) {
                     lru_.erase(e.lru);
                     e.in_lru = false;
@@ -967,6 +974,129 @@ int PrefixCache::rebind(const BlockHash& key, const std::vector<int32_t>& blocks
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ a handoff's parcel */
+
+void PrefixCache::absent(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                         int64_t n_entries, std::vector<int64_t>* out) const {
+    out->clear();
+    if (!enabled_ || block_size_ <= 0) return;
+    n_entries = std::min(n_entries, (int64_t)tokens.size() / block_size_);
+    if (n_entries <= 0) return;
+    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_entries);
+    for (int64_t b = 0; b < n_entries; ++b)
+        if (map_.find(hs[(size_t)b]) == map_.end()) out->push_back(b);
+}
+
+int64_t PrefixCache::import_entries(const std::vector<int32_t>& tokens,
+                                    const std::vector<MMContentKey>& mm,
+                                    const std::vector<int64_t>& at,
+                                    const std::vector<std::vector<int32_t>>& blocks) {
+    auto give_back = [&](const std::vector<int32_t>& ids) {
+        if (!kv_) return;
+        for (size_t k = 0; k < entry_groups_.size() && k < ids.size(); ++k)
+            if (ids[k] >= 0) kv_->release_block(entry_groups_[k], ids[k]);
+    };
+    auto give_back_all = [&]() {
+        for (const auto& ids : blocks) give_back(ids);
+    };
+    if (!enabled_ || block_size_ <= 0 || at.empty() || at.size() != blocks.size()) {
+        give_back_all();
+        return 0;
+    }
+    int64_t max_b = -1;
+    for (int64_t b : at) {
+        if (b < 0) { give_back_all(); return 0; }
+        if (b > max_b) max_b = b;
+    }
+    const int64_t max_entries = (int64_t)tokens.size() / block_size_;
+    if (max_b >= max_entries) {
+        give_back_all();
+        return 0;
+    }
+    const int64_t n_chain = max_b + 1;
+    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_chain);
+    const uint64_t now = rad_mono_ns();
+    int64_t took = 0;
+    std::vector<Entry*> made;
+    made.reserve(at.size());
+    for (size_t i = 0; i < at.size(); ++i) {
+        const int64_t b = at[i];
+        const std::vector<int32_t>& ids = blocks[i];
+        if (ids.empty()) continue;                      /* a job the transfer did not finish */
+        bool whole = b >= 0 && b < n_chain && ids.size() == entry_groups_.size();
+        for (size_t k = 0; whole && k < ids.size(); ++k) whole = ids[k] >= 0;
+        if (!whole || map_.find(hs[(size_t)b]) != map_.end()) { give_back(ids); continue; }
+        Entry e;
+        e.blocks = ids;
+        /* The reservation's reference becomes the cache's, as in rebind(). */
+        for (size_t k = 0; k < entry_groups_.size(); ++k)
+            kv_->cache_reserved_block(entry_groups_[k], ids[k]);
+        e.tokens.assign(tokens.begin() + b * block_size_, tokens.begin() + (b + 1) * block_size_);
+        e.used_ns = now;
+        lru_.push_back(hs[(size_t)b]);
+        e.lru = std::prev(lru_.end());
+        e.in_lru = true;
+        auto ins = map_.emplace(hs[(size_t)b], std::move(e));
+        made.push_back(&ins.first->second);
+        if (b > 0) {
+            auto p = map_.find(hs[(size_t)b - 1]);
+            if (p != map_.end() && p->second.n_children < 255) ++p->second.n_children;
+        }
+        ++took;
+    }
+    /* Deepest first, as a publish leaves a chain: its first block ends most recent. */
+    for (size_t i = made.size(); i-- > 0;) touch(*made[i], now);
+    if (took > 0) ++gen_;
+    return took;
+}
+
+int64_t PrefixCache::probe(const std::vector<int32_t>& tokens,
+                           const std::vector<MMContentKey>& mm, int64_t upto,
+                           int64_t* held) const {
+    if (held) *held = 0;
+    if (!enabled_ || block_size_ <= 0 || tokens.empty()) return 0;
+    /* One token is always computed, as in lookup. */
+    const int64_t n_full = std::min(upto, (int64_t)tokens.size() - 1) / block_size_;
+    if (n_full <= 0) return 0;
+    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    int64_t m = 0;
+    for (; m < n_full; ++m) {
+        auto it = map_.find(hs[(size_t)m]);
+        if (it == map_.end() || !same_tokens(it->second, tokens.data() + m * block_size_)) break;
+    }
+    if (held) *held = m * block_size_;
+    if (!has_linear_) return m * block_size_;
+    const auto best = deepest_ckpt(hs, m * block_size_);
+    return best == ck_by_prefix_.end() ? 0 : best->second.pos;
+}
+
+int64_t PrefixCache::evict_for(const std::vector<int32_t>& tokens,
+                               const std::vector<MMContentKey>& mm, int64_t n_entries) {
+    if (!enabled_ || n_entries <= 0 || block_size_ <= 0) return 0;
+    const std::vector<BlockHash> hs = chain_all(tokens, mm, (int64_t)tokens.size() / block_size_);
+    const uint64_t now = rad_mono_ns();
+    /* Deepest first, as a lookup leaves a chain: its first block ends most recent. */
+    for (size_t b = hs.size(); b-- > 0;) touch(hs[b], now);
+    return evict_lru(n_entries);
+}
+
+bool PrefixCache::has_checkpoint(const BlockHash& prefix) const {
+    auto it = ck_by_prefix_.find(prefix);
+    return it != ck_by_prefix_.end() && it->second.valid && it->second.slot >= 0 &&
+           (!kv_ || kv_->checkpoint_held(it->second.slot));
+}
+
+BlockHash PrefixCache::prefix_key(const std::vector<int32_t>& tokens,
+                                  const std::vector<MMContentKey>& mm, int64_t pos) const {
+    BlockHash h{};
+    if (block_size_ <= 0 || pos <= 0) return h;
+    const int64_t n = std::min(pos, (int64_t)tokens.size()) / block_size_;
+    for (int64_t b = 0; b < n; ++b)
+        h = chain_block_hash(h, tokens.data() + b * block_size_, (int32_t)block_size_,
+                             mm.data(), (int32_t)mm.size(), b * block_size_);
+    return h;
+}
+
 bool PrefixCache::shared_with_live(const Entry& e) const {
     for (size_t k = 0; k < entry_groups_.size() && k < e.blocks.size(); ++k)
         if (kv_->block_refcount(entry_groups_[k], e.blocks[k]) > 1) return true;
@@ -1009,6 +1139,7 @@ int64_t PrefixCache::evict_lru(int64_t n) {
             if (tiers_->droppable(h)) {
                 tiers_->drop_commit(h);
                 ++stats_.drops;
+                ++stats_.drop[kDropToHost][kDropPressure];
                 ++done;
                 continue;
             }
@@ -1017,6 +1148,7 @@ int64_t PrefixCache::evict_lru(int64_t n) {
         map_.erase(it);
         ++done;
         ++stats_.evictions;
+        ++stats_.drop[kDropVram][kDropPressure];
         dead_pending_ = true;
     }
     if (done > 0) ++gen_;
@@ -1055,10 +1187,12 @@ int64_t PrefixCache::trim_sparing(int64_t n_entries,
         if (keep && demotable_) {
             tiers_->drop_commit(h);
             ++stats_.drops;
+            ++stats_.drop[kDropToHost][kDropReserve];
         } else {
             if (tiers_) tiers_->forget(h);
             map_.erase(m);
             ++stats_.evictions;
+            ++stats_.drop[kDropVram][kDropReserve];
             dead_pending_ = true;
         }
         ++done;
@@ -1099,6 +1233,7 @@ int64_t PrefixCache::drop_clean(int64_t loan_goal) {
         lru_.erase(e.lru);
         e.in_lru = false;
         ++stats_.drops;
+        ++stats_.drop[kDropToHost][kDropReserve];
         tiers_->drop_commit(h);
         ++n;
     }
@@ -1148,6 +1283,7 @@ int64_t PrefixCache::drop_stragglers(int64_t loan_goal, bool recheck) {
         tiers_->forget(h);
         map_.erase(m);
         ++stats_.evictions;
+        ++stats_.drop[kDropVram][kDropReserve];
         dead_pending_ = true;
         ++n;
     }
@@ -1168,6 +1304,7 @@ void PrefixCache::clear() {
         if (kv.second.in_lru) release_blocks(kv.second);
         if (tiers_) tiers_->forget(kv.first);
         ++stats_.evictions;
+        ++stats_.drop[kv.second.in_lru ? kDropVram : kDropHost][kDropReset];
     }
     map_.clear();
     lru_.clear();
@@ -1187,6 +1324,52 @@ void PrefixCache::clear() {
         ++stats_.ckpt_evictions;
         unindex_ckpt(sess, h);
     }
+}
+
+int64_t PrefixCache::drop_vram() {
+    if (!tiers_ || !tiers_->host_on() || !demotable_) {
+        const int64_t n = size();
+        clear();
+        return n;
+    }
+    int64_t dropped = 0;
+    for (const BlockHash& h : lru_) {
+        auto it = map_.find(h);
+        if (it == map_.end()) continue;
+        Entry& e = it->second;
+        e.in_lru = false;
+        e.drop_wait = false;
+        release_blocks(e);
+        if (tiers_->droppable(h)) {
+            tiers_->drop_commit(h);
+            ++stats_.drops;
+            ++stats_.drop[kDropToHost][kDropReset];
+        } else {
+            tiers_->forget(h);
+            map_.erase(it);
+            ++stats_.evictions;
+            ++stats_.drop[kDropVram][kDropReset];
+            dead_pending_ = true;
+        }
+        ++dropped;
+    }
+    lru_.clear();
+    drop_wait_.clear();
+    if (dropped > 0) ++gen_;
+    if (dead_pending_) (void)sweep_dead();
+    std::vector<std::pair<uint64_t, BlockHash>> orphaned;
+    for (const auto& kvp : ck_by_prefix_) {
+        if (map_.count(kvp.first) || handed(kvp.first) || reserved(kvp.first)) continue;
+        orphaned.emplace_back(kvp.second.session, kvp.first);
+    }
+    for (const auto& [sess, h] : orphaned) {
+        auto it = ck_by_prefix_.find(h);
+        if (it == ck_by_prefix_.end()) continue;
+        retire_ckpt(it);
+        ++stats_.ckpt_evictions;
+        unindex_ckpt(sess, h);
+    }
+    return dropped;
 }
 
 std::vector<BlockHash> PrefixCache::lru_order() const {
@@ -1372,6 +1555,19 @@ void PrefixCache::retire_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>
     ++gen_;
 }
 
+void PrefixCache::retire_ckpt_slot(int32_t slot) {
+    if (slot < 0) return;
+    for (auto it = ck_by_prefix_.begin(); it != ck_by_prefix_.end(); ) {
+        if (it->second.slot == slot) {
+            auto cur = it++;
+            unindex_ckpt(cur->second.session, cur->first);
+            retire_ckpt(cur);
+        } else {
+            ++it;
+        }
+    }
+}
+
 bool PrefixCache::is_tip(const Ckpt& c) const {
     auto s = ck_by_session_.find(c.session);
     if (s == ck_by_session_.end()) return false;
@@ -1467,6 +1663,7 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
         /* The host copy goes with it: an expired entry is not demoted. */
         if (tiers_) tiers_->forget(h);
         map_.erase(it);
+        ++stats_.drop[kDropVram][kDropTtl];
         ++n;
     }
 
@@ -1479,6 +1676,7 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
             auto it = map_.find(h);
             if (it == map_.end() || it->second.in_lru) continue;
             map_.erase(it);
+            ++stats_.drop[kDropHost][kDropTtl];
             ++n;
         }
     }
@@ -1554,6 +1752,7 @@ int PrefixCache::release_session(const std::string& label, uint64_t id, int64_t 
                     if (live_upto == 0) live_upto = b + 1;
                     continue;
                 }
+                ++stats_.drop[e.in_lru ? kDropVram : kDropHost][kDropRelease];
                 if (e.in_lru) {
                     lru_.erase(e.lru);
                     e.in_lru = false;

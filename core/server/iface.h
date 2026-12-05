@@ -39,6 +39,8 @@ using json = Json;
  */
 struct SchedMetrics {
     int64_t waiting = 0;
+    int64_t aged_waiting = 0;
+    int64_t oldest_wait_ms = 0;
     int64_t running = 0;
     int64_t preempted = 0;
     double  kv_util = 0.0;            /* 0..1 of the paged KV pool */
@@ -87,6 +89,9 @@ struct SchedMetrics {
     /* Removed by --prefix-cache-ttl, cumulative. Not evictions: nothing wanted the memory. */
     int64_t prefix_expired = 0, prefix_ckpt_expired = 0;
     int64_t prefix_released = 0, prefix_ckpt_released = 0;
+    int64_t prefix_ckpt_dead = 0;
+    int64_t kv_dropped[kDropFroms][kDropWhys] = {};
+    int64_t preempted_tokens = 0;
     /* Decoupled prefix caching (spec §7.3). `prefix_hit_rate` is the attention hit rate, as in
      * vLLM. The linear side hits at a different granularity (whole checkpoints, not blocks), so
      * it is reported separately, with token counts and checkpoints written. */
@@ -384,6 +389,12 @@ public:
      * Text that must reach the model as characters is encoded with false. */
     virtual std::vector<int32_t> encode(const std::string& text, bool add_special,
                                         bool parse_special) const = 0;
+    virtual std::vector<int32_t> encode_no_special_spans(
+        const std::string& text, bool add_special,
+        const std::vector<std::pair<size_t, size_t>>& no_special_spans) const {
+        (void)no_special_spans;
+        return encode(text, add_special, /*parse_special=*/true);
+    }
     virtual std::string          decode(const std::vector<int32_t>& toks) const = 0;
     virtual int32_t              eos() const = 0;
     virtual int32_t              bos() const = 0;
@@ -453,6 +464,7 @@ struct ChatRenderOptions {
  * strings. Dropping them yields tool calls no client can read. */
 struct ChatRender {
     std::string prompt;
+    std::vector<std::pair<size_t, size_t>> input_spans;
 
     std::string grammar;                     /* the template's, merged with the caller's */
     bool        grammar_lazy = false;
@@ -746,9 +758,9 @@ struct SpeechFormat {
  * reads the pictures back off its ticket. */
 struct ImageGenInfo {
     std::string name, tmpl_text, tmpl_edit, tmpl_image, tmpl_image_sep, drop_prefix,
-                tmpl_transparent;
+                drop_prefix_edit, tmpl_transparent;
     int64_t latent_scale = 16, size_multiple = 32, pixel_channels = 4, max_tokens = 0;
-    int64_t max_refs = 0, ref_area = 0, default_width = 0, default_height = 0;
+    int64_t max_refs = 0, ref_area = 0, vit_ref_area = 0, default_width = 0, default_height = 0;
     int64_t default_steps = 0, max_lanes = 1, max_cond_tokens = 0;
     /* The model samples on a schedule of its own and takes no step count (a distilled model). */
     bool    fixed_schedule = false;

@@ -21,6 +21,7 @@
  */
 #pragma once
 #include "rad_core.h"
+#include "gen/ticket.h"
 #include "mm/processor.h"
 
 #include <atomic>
@@ -63,37 +64,14 @@ struct Image {
     uint64_t             seed = 0;
 };
 
-/* The channel back to the caller: images as they finish, then the end. The driver thread writes,
- * the caller reads; a mutex suffices for a handful of megabyte images per request. `cancel` is set
- * by the caller and read by the driver at its next pass. */
-class Ticket {
+/* The channel back to the caller: images as they finish, then the end. */
+class Ticket : public TicketChannel<Image> {
 public:
-    /* driver side */
-    void push(Image&& im);
-    void finish(int status, const std::string& why = std::string());
-
-    /* caller side: the next image, or false once the request has ended and every image was taken.
-     * Waits at most `ms` milliseconds; `*timed_out` marks a false that was a timeout, not the end. */
-    bool next(Image* out, int ms, bool* timed_out);
-    bool finished() const;
-    int  status() const;
-    std::string why() const;
-
-    std::atomic<bool> cancel{false};
-
     /* Usage for the response: conditioning tokens, latent rows made, and per-phase times.
      * Written by the driver before finish(). */
     int64_t in_tokens = 0, out_tokens = 0;
     int64_t t_submit_ns = 0, t_cond_ns = 0, t_first_step_ns = 0, t_denoised_ns = 0, t_done_ns = 0;
     int32_t steps = 0;
-
-private:
-    mutable std::mutex      mu_;
-    std::condition_variable cv_;
-    std::deque<Image>       q_;
-    bool                    done_ = false;
-    int                     status_ = RAD_OK;
-    std::string             why_;
 };
 
 struct Request {
@@ -201,6 +179,7 @@ void grid_rope_f(double hw_scale, float l, int32_t h, int32_t w, float* planes, 
 struct StagedMedia {
     int64_t n_patch = 0, n_seg = 0, n_rows = 0;
     int32_t max_seg = 0;
+    std::vector<int32_t> seg_h, seg_w;
 };
 StagedMedia stage_media(const mm::PromptMedia& pm, int64_t patch_dim, uint16_t* pixels,
                         int32_t* coords, int32_t* cu, int32_t* rows);

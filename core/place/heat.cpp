@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 namespace rad {
 
@@ -16,6 +18,17 @@ constexpr int32_t kBlock = 64;
 
 int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     params_ = params;
+    if (const char* env = std::getenv("RADIANCE_HEAT_V26")) {
+        if (std::strcmp(env, "1") == 0) {
+            params_.decay = 0.985f;
+            params_.hysteresis = 1.50f;
+            params_.layer_floor_frac = 0.80f;
+        } else if (std::strcmp(env, "2") == 0) {
+            params_.decay = 0.95f;
+            params_.hysteresis = 1.25f;
+            params_.layer_floor_frac = 0.80f;
+        }
+    }
     stats_ = HeatCounters{};
 
     const size_t n = plan.units.size();
@@ -55,6 +68,10 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     n_layer_ = 0;
     for (const MoveUnit& mu : plan.units) n_layer_ = std::max(n_layer_, mu.layer + 1);
     res_count_.assign((size_t)n_layer_, 0);
+    cls_layer_res_.assign((size_t)n_cls_ * (size_t)n_layer_, 0);
+    cls_total_res_.assign((size_t)n_cls_, 0);
+    cls_active_layers_.assign((size_t)n_cls_, 0);
+    std::vector<uint8_t> cls_has_layer((size_t)n_cls_ * (size_t)n_layer_, 0u);
 
     /* Each layer's units by expert id, and each slot's other movable units in plan order (slot
      * n_layer_ holds those with no layer). If two units name one (layer, expert), the later one
@@ -75,6 +92,14 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         if (mu.layer < 0) {
             if (mu.movable) other[(size_t)n_layer_].push_back((int32_t)u);
             continue;
+        }
+        if (cls_[u] >= 0) {
+            const size_t idx = (size_t)cls_[u] * (size_t)n_layer_ + (size_t)mu.layer;
+            cls_has_layer[idx] = 1u;
+            if (mu.tier == Tier::VRAM) {
+                ++cls_layer_res_[idx];
+                ++cls_total_res_[(size_t)cls_[u]];
+            }
         }
         if (mu.tier == Tier::VRAM) ++res_count_[(size_t)mu.layer];
         if (mu.expert >= 0) {
@@ -108,6 +133,12 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         while (unit_at_.size() % (size_t)to) place(-1);
     }
     slot_lo_[(size_t)n_layer_ + 1] = (int32_t)unit_at_.size();
+    for (int32_t c = 0; c < n_cls_; ++c) {
+        int32_t active = 0;
+        for (int32_t l = 0; l < n_layer_; ++l)
+            if (cls_has_layer[(size_t)c * (size_t)n_layer_ + (size_t)l]) ++active;
+        cls_active_layers_[(size_t)c] = active;
+    }
     for (size_t u = 0; u < n; ++u)
         if (pos_[u] < 0) place((int32_t)u);
 
@@ -148,11 +179,12 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     }
     enabled_ = true;
     RAD_INFO("heat engine: %lld movable units, %d move%s a step, "
-             "decay %.3f hysteresis %.2f min-gain %.2f credit cap %.0f admit-heat %.1f",
+             "decay %.3f hysteresis %.2f min-gain %.2f layer-floor %.2f credit cap %.0f admit-heat %.1f",
              (long long)movable, params_.moves_per_step,
              params_.moves_per_step == 1 ? "" : "s",
              (double)params_.decay, (double)params_.hysteresis, (double)params_.min_gain,
-             (double)params_.credit_cap, (double)params_.admit_heat);
+             (double)params_.layer_floor_frac, (double)params_.credit_cap,
+             (double)params_.admit_heat);
     return RAD_OK;
 }
 
@@ -265,6 +297,15 @@ void HeatEngine::set_tier(int32_t unit, Tier t) {
     if (l >= 0) {
         if (was == Tier::VRAM && t != Tier::VRAM) --res_count_[(size_t)l];
         else if (was != Tier::VRAM && t == Tier::VRAM) ++res_count_[(size_t)l];
+        const int32_t c = cls_[(size_t)unit];
+        if (c >= 0 && was != t && (was == Tier::VRAM || t == Tier::VRAM)) {
+            const int32_t delta = t == Tier::VRAM ? 1 : -1;
+            cls_layer_res_[(size_t)c * (size_t)n_layer_ + (size_t)l] += delta;
+            cls_total_res_[(size_t)c] += delta;
+            /* Changing a class's total shifts the per-layer floor across all layers. */
+            if (params_.layer_floor_frac > 0.0f && cls_active_layers_[(size_t)c] >= 2)
+                std::fill(end_ok_.begin(), end_ok_.end(), 0u);
+        }
     }
     tier_[(size_t)unit] = t;
     tier_pub_.set((size_t)unit, (uint8_t)t);
@@ -325,6 +366,8 @@ void HeatEngine::end_rebuild(size_t slot) {
         if (!r) continue;
         const float h = heat_[(size_t)p];
         if (r == 2) {
+            const int32_t u = unit_at_[(size_t)p];
+            if (u >= 0 && !layer_can_demote(cls_[(size_t)u], layer_of_[(size_t)u])) continue;
             if (n_on++ == 0 || h < cold) { cold = h; n_cold = 1; }
             else if (h == cold) ++n_cold;
         } else {
@@ -364,6 +407,7 @@ bool HeatEngine::pick(Swap* out) const {
         if (tier_[i] == Tier::VRAM) {
             /* A pinned resident never leaves the card, whatever its heat. */
             if (pinned_[i]) continue;
+            if (!layer_can_demote(cls_[i], l)) continue;
             /* Colder wins; on a tie, take from the layer holding the most resident units. */
             if (cold[c] < 0 || h < cold_h[c] || (h == cold_h[c] && rc > cold_res[c])) {
                 cold[c] = (int32_t)i; cold_h[c] = h; cold_res[c] = rc;
@@ -436,6 +480,7 @@ int HeatEngine::step(std::vector<Swap>* out) {
     if (!out) return RAD_E_INVAL;
     out->clear();
     if (!enabled_) return RAD_OK;
+    if (!warm()) { ++stats_.refused; return RAD_OK; }
     const int k = params_.moves_per_step;
     if (k <= 0) return RAD_OK;
 
@@ -534,8 +579,12 @@ int HeatEngine::step(std::vector<Swap>* out) {
                 const int32_t l = layer_of_[(size_t)u];
                 const int32_t c = cls_[(size_t)u];
                 const Ranked r{ hp[b + j], l >= 0 ? res_count_[(size_t)l] : 0, u };
-                if (pass[j] & 2) keep_best(cold + c * k, &n_cold[c], k, r, colder);
-                else             keep_best(hot + c * k, &n_hot[c], k, r, hotter);
+                if (pass[j] & 2) {
+                    if (!layer_can_demote(c, l)) continue;
+                    keep_best(cold + c * k, &n_cold[c], k, r, colder);
+                } else {
+                    keep_best(hot + c * k, &n_hot[c], k, r, hotter);
+                }
             }
         }
     }
