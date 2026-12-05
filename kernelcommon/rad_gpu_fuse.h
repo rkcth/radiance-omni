@@ -15,6 +15,8 @@
 #define RAD_FUSE_GEN_ONLY 0
 #endif
 
+#include <cfloat>
+#include <cmath>
 #include <cstring>
 #include <initializer_list>
 
@@ -36,6 +38,17 @@ int64_t pi(const RadParam* p, int n_p, const char* k, int64_t dflt = 0) {
         if (!p[i].key || std::strcmp(p[i].key, k) != 0) continue;
         if (p[i].kind == RAD_P_INT)   return (int64_t)p[i].ival;
         if (p[i].kind == RAD_P_RANGE) return (int64_t)p[i].ihi;
+        return dflt;
+    }
+    return dflt;
+}
+
+double pf(const RadParam* p, int n_p, const char* k, double dflt = 0.0) {
+    if (!p || !k) return dflt;
+    for (int i = 0; i < n_p; ++i) {
+        if (!p[i].key || std::strcmp(p[i].key, k) != 0) continue;
+        if (p[i].kind == RAD_P_F64) return p[i].dval;
+        if (p[i].kind == RAD_P_INT) return (double)p[i].ival;
         return dflt;
     }
     return dflt;
@@ -541,13 +554,41 @@ extern "C" int RAD_FUSE_FN(fuse_gemm_nt_q_gated)(const RadParam* p, int n_p, uin
 #if RAD_FUSE_IS_R4D
     if (pi(p, n_p, "group", RAD_FUSE_SYM(I8_GROUP)) != RAD_FUSE_SYM(I8_GROUP)) return RAD_E_UNSUPPORTED;
     if (!dt || std::strcmp(dt, "i8a8h")) return RAD_E_UNSUPPORTED;
+    if (!act_is(p, n_p, "silu", "silu")) return RAD_E_UNSUPPORTED;
+    const double lim = pf(p, n_p, "limit", 0.0);
+    if (!std::isfinite(lim) || lim < 0.0 || lim > (double)FLT_MAX) return RAD_E_INVAL;
+    if (lim > 0.0) {
+        const int16_t mid = RAD_FUSE_HAS(present, 6) ? (int16_t)6 : RAD_FUSE_TMP(1);
+        switch (step) {
+        case 0: {
+            Step s(out, "gemm_nt_q");
+            s.mirror(p, n_p, "M").mirror(p, n_p, "N").mirror(p, n_p, "K")
+             .mirror(p, n_p, "group").mirror(p, n_p, "dtype");
+            return s.wire({ 0, 1, 2, 3, RAD_FUSE_TMP(0), RAD_FUSE_NONE, RAD_FUSE_NONE });
+        }
+        case 1: {
+            Step s(out, "swiglu_clamped");
+            s.mirror(p, n_p, "M").pint("n", (long long)(N / 2)).mirror(p, n_p, "limit")
+             .pstr("dtype", "bf16");
+            return s.wire({ RAD_FUSE_TMP(0), mid });
+        }
+        case 2: {
+            Step s(out, "had_quant_act_i8g");
+            s.mirror(p, n_p, "M").pint("n", (long long)(N / 2)).mirror(p, n_p, "group")
+             .pstr("dtype", "bf16");
+            return s.wire({ mid, 4, 5 });
+        }
+        default:
+            return RAD_E_NOTFOUND;
+        }
+    }
 #else
     if (pi(p, n_p, "group", RAD_FUSE_SYM(FP8_BLOCK)) != RAD_FUSE_SYM(FP8_BLOCK)) return RAD_E_UNSUPPORTED;
     if (!dt || std::strcmp(dt, "fp8a8")) return RAD_E_UNSUPPORTED;
     /* Required on this op, unlike on the quantiser, because only silu is compiled; an optional
      * parameter would let the row resolve for a gate it cannot serve. */
-#endif
     if (!act_is(p, n_p, "silu", "silu")) return RAD_E_UNSUPPORTED;
+#endif
 
     switch (step) {
     case 0: {
@@ -567,12 +608,41 @@ extern "C" int RAD_FUSE_FN(fuse_gemm_nt_q_gated)(const RadParam* p, int n_p, uin
 #endif
         s.mirror(p, n_p, "M").pint("n", (long long)(N / 2)).mirror(p, n_p, "group")
          .pstr("dtype", "bf16").mirror(p, n_p, "act");
-        return s.wire({ RAD_FUSE_TMP(0), 4, 5, 6 });   /* gate_up, q, scale, out_bf16 */
+        return s.wire({ RAD_FUSE_TMP(0), 4, 5, opt_opd(present, 6) });   /* gate_up, q, scale, out_bf16? */
     }
     default:
         return RAD_E_NOTFOUND;
     }
 }
+
+#if RAD_FUSE_IS_R4D
+extern "C" int RAD_FUSE_FN(fuse_lerp_sigmoid_had_quant_i8g)(const RadParam* p, int n_p,
+                                                             uint64_t present, int step,
+                                                             RadFuseStep* out) {
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", RAD_FUSE_SYM(I8_GROUP));
+    if (M <= 0 || n <= 0 || (g != RAD_FUSE_SYM(I8_GROUP) && g != RAD_FUSE_SYM(I8_GROUP_WIDE)) ||
+        (n % g) != 0)
+        return RAD_E_UNSUPPORTED;
+    const int16_t mid = RAD_FUSE_HAS(present, 5) ? (int16_t)5 : RAD_FUSE_TMP(0);
+    switch (step) {
+    case 0: {
+        Step s(out, "lerp_sigmoid");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "dtype");
+        return s.wire({ 0, 1, 2, mid });
+    }
+    case 1: {
+        Step s(out, "had_quant_act_i8g");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").pint("group", (long long)g)
+         .mirror(p, n_p, "dtype");
+        return s.wire({ mid, 3, 4 });
+    }
+    default:
+        return RAD_E_NOTFOUND;
+    }
+}
+#endif
 
 #if RAD_FUSE_IS_R4D
 /* ==========================================================================================
@@ -676,7 +746,8 @@ extern "C" int RAD_FUSE_FN(fuse_gdn_conv_recurrent_update)(const RadParam* p, in
          .mirror_opt(p, n_p, "n_head_v").mirror_opt(p, n_p, "scale").mirror_opt(p, n_p, "eps")
          .mirror_opt(p, n_p, "l2_eps").mirror_opt(p, n_p, "softplus_thr")
          .mirror_opt(p, n_p, "act").mirror_opt(p, n_p, "state_fp16")
-         .mirror_opt(p, n_p, "state_form");
+         .mirror_opt(p, n_p, "state_form").mirror_opt(p, n_p, "stochastic_round")
+         .mirror_opt(p, n_p, "sr_seed").mirror_opt(p, n_p, "sr_head_offset");
         /* q, k, v, a, b, A_log, dt_bias, state, state_idx, num_accepted, cu, z, norm_w, o, o_q,
          * o_scale */
         return s.wire({ RAD_FUSE_TMP(0), RAD_FUSE_TMP(1), RAD_FUSE_TMP(2), 5, 6, 7, 8, 9, 10, 11,
@@ -996,7 +1067,9 @@ extern "C" int RAD_FUSE_FN(fuse_ar_rmsnorm)(const RadParam* p, int n_p, uint64_t
     if (!out) return RAD_E_INVAL;
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
     const int64_t world = pi(p, n_p, "world_size");
+    const int64_t wire = pi(p, n_p, "wire", 0);
     if (M <= 0 || n <= 0 || world <= 0) return RAD_E_UNSUPPORTED;
+    if (wire != 0 && wire != 6) return RAD_E_UNSUPPORTED;
     const bool has_res = RAD_FUSE_HAS(present, 1) != 0;
     /* Without a residual there is no `add`. */
     const int s = (step >= 1 && !has_res) ? step + 1 : step;
@@ -1005,7 +1078,8 @@ extern "C" int RAD_FUSE_FN(fuse_ar_rmsnorm)(const RadParam* p, int n_p, uint64_t
     case 0: {
         Step st(out, "all_reduce");
         st.mirror(p, n_p, "world_size").pint("numel", (long long)(M * n))
-          .mirror(p, n_p, "dtype").pint("exact", 1);
+          .mirror(p, n_p, "dtype").pint("exact", wire == 0 ? 1 : 0);
+        if (wire != 0) st.pint("min_bytes", 0);
         return st.wire({ 0, RAD_FUSE_NONE });       /* x (inout), y */
     }
     case 1: {
@@ -1018,6 +1092,43 @@ extern "C" int RAD_FUSE_FN(fuse_ar_rmsnorm)(const RadParam* p, int n_p, uint64_t
         st.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "eps")
           .mirror(p, n_p, "dtype").mirror_opt(p, n_p, "wadd");
         return st.wire({ has_res ? (int16_t)1 : (int16_t)0, 2, 3 });   /* x, w, y */
+    }
+    default:
+        return RAD_E_NOTFOUND;
+    }
+}
+
+extern "C" int RAD_FUSE_FN(fuse_ar_rmsnorm_post_had_quant_i8g)(const RadParam* p, int n_p,
+                                                                uint64_t present, int step,
+                                                                RadFuseStep* out) {
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
+    const int64_t world = pi(p, n_p, "world_size");
+    const int64_t wire = pi(p, n_p, "wire", 0);
+    const int64_t g = pi(p, n_p, "group", RAD_FUSE_SYM(I8_GROUP));
+    if (M <= 0 || n <= 0 || world != 2 || (wire != 0 && wire != 6) ||
+        (g != RAD_FUSE_SYM(I8_GROUP) && g != RAD_FUSE_SYM(I8_GROUP_WIDE)) || (n % g) != 0)
+        return RAD_E_UNSUPPORTED;
+
+    switch (step) {
+    case 0: {
+        Step s(out, "all_reduce");
+        s.mirror(p, n_p, "world_size").pint("numel", (long long)(M * n))
+         .mirror(p, n_p, "dtype").pint("exact", wire == 0 ? 1 : 0);
+        if (wire != 0) s.pint("min_bytes", 0);
+        return s.wire({ 0, RAD_FUSE_NONE });
+    }
+    case 1: {
+        Step s(out, "rmsnorm");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "eps")
+         .mirror(p, n_p, "dtype").mirror_opt(p, n_p, "wadd");
+        return s.wire({ 0, 6, RAD_FUSE_TMP(0) });
+    }
+    case 2: {
+        Step s(out, "rmsnorm_had_quant_i8g");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "eps")
+         .mirror(p, n_p, "group").mirror(p, n_p, "dtype").mirror_opt(p, n_p, "wadd");
+        return s.wire({ RAD_FUSE_TMP(0), 1, 2, 3, 4, opt_opd(present, 5) });
     }
     default:
         return RAD_E_NOTFOUND;

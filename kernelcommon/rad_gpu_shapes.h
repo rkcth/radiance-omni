@@ -489,7 +489,20 @@ extern "C" int RAD_SHAPES_FN(shape_hc_write)(const RadParam* p, int n_p, int ope
  * per-row switch. The switch is an index domain: 0 or 1. */
 extern "C" int RAD_SHAPES_FN(shape_hc_project)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t cs = pi(p, n_p, "cond_slots");
     const uint32_t D = dt_act(p, n_p, "dtype");
+    if (cs > 0) {
+        const int64_t cstride = ((16 + 2 * n + 15) & ~15ll);
+        const RadOpdDesc l[] = {
+            opd(D, M, hc * n),                                  /* h, in place */
+            opd((uint32_t) RAD_F32, n),                         /* v */
+            opd_idx(M, 1, 1, 0),                                /* on: 0 or 1 */
+            opd_idx(M, 1, 1, 0),                                /* cond_on */
+            opd((uint32_t) RAD_F32, cs * cstride),              /* cond_tbl */
+            opd((uint32_t) RAD_F32, 2 * 256 * cs),              /* cond_state */
+        };
+        RAD_SHAPE_PICK(l);
+    }
     const RadOpdDesc l[] = {
         opd(D, M, hc * n),                                  /* h, in place */
         opd((uint32_t) RAD_F32, n),                         /* v */
@@ -497,6 +510,97 @@ extern "C" int RAD_SHAPES_FN(shape_hc_project)(const RadParam* p, int n_p, int o
     };
     RAD_SHAPE_PICK(l);
 }
+
+#if RAD_SHAPES_IS_R4D
+extern "C" int RAD_SHAPES_FN(shape_hc_cast_route)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t R = pi(p, n_p, "n_routes"), S = pi(p, n_p, "max_slots");
+    const int64_t ood_r = pi(p, n_p, "ood_rank", 0);
+    const int64_t ood_w = pi(p, n_p, "ood_whiten_mode", 0);
+    const int64_t rfs   = pi(p, n_p, "router_full_stream", 0);
+    const int64_t rw    = (rfs != 0 && hc > 1) ? (hc * n) : n;
+    const int64_t ood_extra = (ood_r > 0 || ood_w > 0)
+        ? (1 + ood_r * rw + (ood_w > 0 ? rw : 0)) : 0;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n),
+        opd((uint32_t) RAD_F32, (1 + R) * rw + 2 * R + ood_extra),
+        opd_idx(M, 1, 1, 0),
+        opd((uint32_t) RAD_I32, S),
+        opd_none(),
+        opd_none(),
+    };
+    RAD_SHAPE_PICK(l);
+}
+
+extern "C" int RAD_SHAPES_FN(shape_hc_cast_add)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t R = pi(p, n_p, "n_routes"), E = pi(p, n_p, "n_experts"), S = pi(p, n_p, "max_slots");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n),
+        opd((uint32_t) RAD_F32, E * n),
+        opd((uint32_t) RAD_I32, R * 3),
+        opd((uint32_t) RAD_I32, S),
+        opd_idx(M, 1, 1, 0),
+        opd_none(),
+        opd_none(),
+        opd_none(),
+    };
+    RAD_SHAPE_PICK(l);
+}
+
+extern "C" int RAD_SHAPES_FN(shape_hc_token_gate_eval)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t K = pi(p, n_p, "n_gates"), S = pi(p, n_p, "max_slots");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n),
+        opd((uint32_t) RAD_F32, 80 + (1 + K) * n),
+        opd_idx(M, 1, 1, 0),
+        opd((uint32_t) RAD_F32, S * K * 2),
+        opd((uint32_t) RAD_F32, M, K),
+        opd((uint32_t) RAD_F32, M, K),
+    };
+    RAD_SHAPE_PICK(l);
+}
+
+extern "C" int RAD_SHAPES_FN(shape_lerp_sigmoid_had_quant_i8g)(const RadParam* p, int n_p, int operand,
+                                                               RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", RAD_SHAPES_SYM(I8_GROUP));
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    if (g != RAD_SHAPES_SYM(I8_GROUP) && g != RAD_SHAPES_SYM(I8_GROUP_WIDE))
+        return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, n),
+        opd(D, M, n),
+        opd((uint32_t) RAD_F32, 1),
+        opd((uint32_t) RAD_I8, M, n),
+        opd((uint32_t) RAD_F32, M, (n + g - 1) / g),
+        opd(D, M, n),
+    };
+    RAD_SHAPE_PICK(l);
+}
+
+extern "C" int RAD_SHAPES_FN(shape_ar_rmsnorm_post_had_quant_i8g)(const RadParam* p, int n_p, int operand,
+                                                                  RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", RAD_SHAPES_SYM(I8_GROUP));
+    if (g != RAD_SHAPES_SYM(I8_GROUP) && g != RAD_SHAPES_SYM(I8_GROUP_WIDE))
+        return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t) RAD_BF16, M, n),
+        opd((uint32_t) RAD_BF16, M, n),
+        opd((uint32_t) RAD_F32,  n),
+        opd((uint32_t) RAD_I8, M, n),
+        opd((uint32_t) RAD_F32, M, (n + g - 1) / g),
+        opd((uint32_t) RAD_BF16, M, n),
+        opd((uint32_t) RAD_F32,  n),
+    };
+    RAD_SHAPE_PICK(l);
+}
+#endif
 
 /* hc_write's operands with the all-reduce in front; `y` is also the message. */
 extern "C" int RAD_SHAPES_FN(shape_ar_hc_write)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

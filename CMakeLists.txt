@@ -342,6 +342,9 @@ add_subdirectory(libref)
 # libquant: the built-in quantisers, the third plugin kind (spec §4.5). Host C++, built everywhere:
 # rad-convert drives it and the oracle decodes through it.
 add_subdirectory(libquant)
+if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libgeneric/CMakeLists.txt)
+  add_subdirectory(libgeneric)
+endif()
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libr4d/CMakeLists.txt)
   add_subdirectory(libr4d)
 endif()

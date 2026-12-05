@@ -50,7 +50,7 @@ extern "C" int r4d_attn_decode_h128_gqa8w_bf16kv(const R4DArgs* a, hipStream_t s
 template <int KVP, int XOPT = 0>
 static int prefill_launch_h128_gqa8w(const R4DArgs* a, hipStream_t s) {
     if (a->head_dim != B_HEAD_DIM || a->block_size != B_BLOCK_SIZE) return -1;
-    if (a->kv_heads <= 0 || a->q_heads != a->kv_heads * B_GQA) return -2;
+    if (a->q_heads / a->kv_heads != B_GQA) return -2;
     constexpr int BQ = (P_NWARPS * 16) / B_GQA;
     dim3 grid((a->q_len + BQ - 1) / BQ, a->kv_heads, a->num_seqs);
     hipLaunchKernelGGL((r4d_attn_prefill_kernel<P_NWARPS, P_TILE, B_HEAD_DIM, B_GQA,

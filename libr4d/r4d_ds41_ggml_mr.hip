@@ -37,9 +37,6 @@
  *    times: 1 to 4 stages in flight, more when MT x R makes a stage's arithmetic short), then applies the 32
  *    values to all MT rows (2 LDS float4 a group a row, 8 R mul + 8 R add). Weight loads stay in flight across
  *    the slabs' barriers.
- *  - r4d_ds41_ggml_mr64.hip compiles the same kernels wave64 (bench pin only): the per-lane code is the same, the
- *    question is whether the dual ALUs run a wave64 mul / add in one pass (wave32 gets about a quarter of its
- *    VALU slots paired as VOPD).
  *  - The weight words are the bytes Gg<T>::load reads, in fewer, wider loads (mr_load: 8-byte loads at 2-byte
  *    alignment, as the stock IQ load_w forms do), so the dequantised values are the same.
  *
@@ -210,9 +207,11 @@ __device__ __forceinline__ float mr_reduce(const float (&a)[H]) {
 template <int MT, int R>
 constexpr int mr_pd() { return MT * R >= 24 ? 1 : (MT * R >= 8 ? 2 : 4); }
 
-template <int T, int H, int R, int MT, typename OT>
+/* CH `r4dchain`: the chained form (r4d_chain.h); no block returns before its add. */
+template <int T, int H, int R, int MT, typename OT, class CH = R4dUnchained>
 __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
     using Q = Gg<T>;
+    if (CH::on) r4d_chain_wait();
     static_assert(H == 1 || H == 2 || H == 4 || H == 8, "row slots a wave");
     constexpr int LPR = 32 / H, VPS = 32 * LPR, PD = mr_pd<MT, R>();
 #ifdef R4D_EMU_HOST   /* tests/r4d_emu: the launch's dynamic LDS (no extern __shared__ on the host) */
@@ -326,6 +325,7 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
             if (i == 0 && m < mc && n < A.N) gg_put((OT*)A.y + (long long)(m0 + m) * A.y_ld + n, v);
         }
     }
+    if (CH::on) r4d_chain_done();
 }
 
 /* ------------------------------------------------------------------ forms
@@ -347,17 +347,23 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
     return n;
 }
 
-template <int T, typename OT>
+template <int T, typename OT, class CH = R4dUnchained>
 int mr_launch_t(RadStream s, int H, int R, int MT, const GgMrArgs& A, dim3 grid, unsigned thr, unsigned lds) {
 #define MR_CASE(h, r, mt)                                                                                  \
-    if (H == h && R == r && MT == mt) return R4D_EMIT(s, (gg_mr_kernel<T, h, r, mt, OT>), grid, dim3(thr), lds, A);
+    if (H == h && R == r && MT == mt) return R4D_EMIT(s, (gg_mr_kernel<T, h, r, mt, OT, CH>), grid, dim3(thr), lds, A);
     MR_FORMS(MR_CASE)
 #undef MR_CASE
     return R4D_GG_MR_DECLINE;
 }
 
+/* `chain`: the chained forms (r4d_chain.h). The emulator holds the plain forms only. */
 int mr_launch(RadStream s, int ty, bool f32out, int H, int R, int MT, const GgMrArgs& A, dim3 grid, unsigned thr,
-              unsigned lds) {
+              unsigned lds, [[maybe_unused]] bool chain = false) {
+#ifdef R4D_EMU_HOST
+#define MR_T(T, OT) mr_launch_t<T, OT>(s, H, R, MT, A, grid, thr, lds)
+#else
+#define MR_T(T, OT) (chain ? mr_launch_t<T, OT, r4dchain>(s, H, R, MT, A, grid, thr, lds)                            : mr_launch_t<T, OT>(s, H, R, MT, A, grid, thr, lds))
+#endif
 #ifdef R4D_EMU_HOST   /* tests/r4d_emu: f32 outputs at every type (a sharper order check than bf16's) */
     if (f32out) {
         switch (ty) {
@@ -368,13 +374,14 @@ int mr_launch(RadStream s, int ty, bool f32out, int H, int R, int MT, const GgMr
         }
     }
 #endif
-    if (f32out) return ty == GG_Q6_K ? mr_launch_t<GG_Q6_K, float>(s, H, R, MT, A, grid, thr, lds) : R4D_GG_MR_DECLINE;
+    if (f32out) return ty == GG_Q6_K ? MR_T(GG_Q6_K, float) : R4D_GG_MR_DECLINE;
     switch (ty) {
-    case GG_Q5_K: return mr_launch_t<GG_Q5_K, uint16_t>(s, H, R, MT, A, grid, thr, lds);
-    case GG_Q6_K: return mr_launch_t<GG_Q6_K, uint16_t>(s, H, R, MT, A, grid, thr, lds);
-    case GG_Q8_0: return mr_launch_t<GG_Q8_0, uint16_t>(s, H, R, MT, A, grid, thr, lds);
+    case GG_Q5_K: return MR_T(GG_Q5_K, uint16_t);
+    case GG_Q6_K: return MR_T(GG_Q6_K, uint16_t);
+    case GG_Q8_0: return MR_T(GG_Q8_0, uint16_t);
     default: return R4D_GG_MR_DECLINE;
     }
+#undef MR_T
 }
 
 [[maybe_unused]] int mr_cu_count() {
@@ -393,18 +400,16 @@ int mr_launch(RadStream s, int ty, bool f32out, int H, int R, int MT, const GgMr
 #endif
 }
 
-#ifndef R4D_GG_MR_W64
 /* ------------------------------------------------------------------ the switch, the pin, the rule */
 /* The multi-row form runs at the measured table's shapes (r4d_ds41_gg_mr_forms.h) and declines to the stock
  * kernel everywhere else. Every form has the stock kernel's per-output arithmetic, so the bytes are the same
  * whichever runs. r4d_gg_mr_set(0) (r4d_selftest's stock reference) runs the stock kernel throughout. */
 int g_mr_on = 1;                          /* the table's forms; r4d_gg_mr_set(0) the stock kernel */
 int g_mr_pin_h = 0, g_mr_pin_r = 0, g_mr_pin_mt = 0, g_mr_pin_wn = 0;   /* 0: no pin; h -1: the rule, forced */
-int g_mr_pin_w64 = 0;                     /* the wave64 unit's kernels (r4d_ds41_ggml_mr64.hip) */
 char g_mr_last[160];                      /* the last launch's form, for the bench's lines */
 
 struct MrForm {
-    int H, R, MT, WN, SS, gx, gy, w64;
+    int H, R, MT, WN, SS, gx, gy;
     unsigned lds;
 };
 
@@ -434,7 +439,7 @@ bool mr_tab(const R4dGgMrCall& c, int* H, int* R, int* cap, int* WN) {
 }
 
 bool mr_pick(const R4dGgMrCall& c, MrForm* f) {
-    int H = 4, R = c.N >= 4096 ? 2 : 1, cap = 0, WN = 0, w64 = 0;
+    int H = 4, R = c.N >= 4096 ? 2 : 1, cap = 0, WN = 0;
     /* The switch (no pin): the table's form, or decline to the stock kernel. A pin, and the bench's forced rule
      * (h -1), keep their own form. */
     if (g_mr_pin_h == 0 && !mr_tab(c, &H, &R, &cap, &WN)) return false;
@@ -443,7 +448,6 @@ bool mr_pick(const R4dGgMrCall& c, MrForm* f) {
         R = g_mr_pin_r > 0 ? g_mr_pin_r : 1;
         cap = g_mr_pin_mt;
         WN = g_mr_pin_wn;
-        w64 = g_mr_pin_w64;
     }
     int mts[16];
     const int nmt = mr_mts(H, R, mts);
@@ -459,14 +463,12 @@ bool mr_pick(const R4dGgMrCall& c, MrForm* f) {
     if (sb > kMrLdsMax) return false;
     const int gy = (c.M + MT - 1) / MT;
     const long long rw = (long long)H * R, nwv = (c.N + rw - 1) / rw;
-    const int wmin = w64 ? 2 : 1;
     if (WN <= 0) {
         const long long want = 2LL * mr_cu_count();
         WN = 8;
-        while (WN > wmin && ((nwv + WN - 1) / WN) * gy < want) WN >>= 1;
+        while (WN > 1 && ((nwv + WN - 1) / WN) * gy < want) WN >>= 1;
     }
     if (WN != 1 && WN != 2 && WN != 4 && WN != 8) return false;
-    if (WN < wmin) return false;
     const long long gx = (nwv + WN - 1) / WN;
     if (gx > 0x7fffffffLL || gy > 65535) return false;
     const int Q = c.ty == GG_Q8_0 ? 32 : 256, UPB = c.ty == GG_Q8_0 ? 1 : 8;
@@ -477,18 +479,12 @@ bool mr_pick(const R4dGgMrCall& c, MrForm* f) {
     if (SS < 1) SS = 1;
     if (SS >= NS) SS = NS;                    /* one slab */
     if (SS * sb > 65536) return false;
-    f->H = H; f->R = R; f->MT = MT; f->WN = WN; f->SS = (int)SS; f->gx = (int)gx; f->gy = gy; f->w64 = w64;
+    f->H = H; f->R = R; f->MT = MT; f->WN = WN; f->SS = (int)SS; f->gx = (int)gx; f->gy = gy;
     f->lds = (unsigned)(SS * sb);
     return true;
 }
 
 }  // namespace
-
-#ifndef R4D_EMU_HOST
-/* r4d_ds41_ggml_mr64.hip: the same kernels compiled wave64 (two of this unit's 32-lane waves a hardware wave) */
-int r4d_gg_mr_launch_w64(RadStream s, int ty, bool f32out, int H, int R, int MT, const void* args, unsigned gx,
-                         unsigned gy, unsigned thr, unsigned lds);
-#endif
 
 int r4d_gg_mr_on() { return g_mr_pin_h != 0 ? 1 : g_mr_on; }
 
@@ -508,43 +504,26 @@ int r4d_gg_mr_gemm(RadStream s, const R4dGgMrCall& c) {
     A.NS = (A.UK + 32 / f.H - 1) / (32 / f.H);
     A.SS = f.SS;
     A.x_al = c.x_al;
-    std::snprintf(g_mr_last, sizeof g_mr_last, "H%d R%d MT%d WN%d SS%d grid %dx%d lds %u%s", f.H, f.R, f.MT, f.WN,
-                  f.SS, f.gx, f.gy, f.lds, f.w64 ? " w64" : "");
-#ifndef R4D_EMU_HOST
-    if (f.w64)
-        return r4d_gg_mr_launch_w64(s, c.ty, c.f32out, f.H, f.R, f.MT, &A, (unsigned)f.gx, (unsigned)f.gy, 32u * f.WN,
-                                    f.lds);
-#endif
-    return mr_launch(s, c.ty, c.f32out, f.H, f.R, f.MT, A, dim3((unsigned)f.gx, (unsigned)f.gy), 32u * f.WN, f.lds);
+    std::snprintf(g_mr_last, sizeof g_mr_last, "H%d R%d MT%d WN%d SS%d grid %dx%d lds %u", f.H, f.R, f.MT, f.WN,
+                  f.SS, f.gx, f.gy, f.lds);
+    return mr_launch(s, c.ty, c.f32out, f.H, f.R, f.MT, A, dim3((unsigned)f.gx, (unsigned)f.gy), 32u * f.WN, f.lds,
+                     c.chain);
 }
 
 /* r4d_gg_mr_pin (bench / test hook, r4d_selftest --mrcheck / --perfmr): h 0 clears the pin (r4d_gg_mr_set
  * decides: the table's shapes unless it was set to 0), -1 forces the rule, 1 / 2 / 4 pins H with R rows a lane (1 or 2), MT cap `mt` (0: the
- * pair's largest) and WN waves a block (0: the rule's). r4d_gg_mr_pin_w64(1): a pinned form runs the wave64
- * unit's kernels (the same source, so the same bits; on the emulator the wave32 ones). */
+ * pair's largest) and WN waves a block (0: the rule's). */
 extern "C" void r4d_gg_mr_pin(int h, int r, int mt, int wn) {
     g_mr_pin_h = (h == -1 || h == 1 || h == 2 || h == 4 || h == 8) ? h : 0;
     g_mr_pin_r = r;
     g_mr_pin_mt = mt;
     g_mr_pin_wn = wn;
 }
-extern "C" void r4d_gg_mr_pin_w64(int on) { g_mr_pin_w64 = on ? 1 : 0; }
 
 /* The last launch's form ("H4 R2 MT8 WN8 SS4 grid 256x1 lds 32768"), for the bench's lines. */
 extern "C" const char* r4d_gg_mr_last() { return g_mr_last; }
 
-#else  /* R4D_GG_MR_W64: r4d_ds41_ggml_mr64.hip, compiled -mwavefrontsize64 */
-
-}  // namespace
-
-int r4d_gg_mr_launch_w64(RadStream s, int ty, bool f32out, int H, int R, int MT, const void* args, unsigned gx,
-                         unsigned gy, unsigned thr, unsigned lds) {
-    return mr_launch(s, ty, f32out, H, R, MT, *(const GgMrArgs*)args, dim3(gx, gy), thr, lds);
-}
-
-#endif  /* R4D_GG_MR_W64 */
-
-#if defined(R4D_EMU_HOST) && !defined(R4D_GG_MR_W64)
+#if defined(R4D_EMU_HOST)
 /* tests/r4d_emu (ds41mr): the stock decode band's launch as gg_gemm issues it (gg_xbuf's staging, rows a wave
  * `rpw`), from this unit's copy of gg_gemv_kernel -- the same source as the plugin's. The grid is capped at 256
  * where gg_gemm launches a block per row group; the rows are independent, so the bits are the same. */

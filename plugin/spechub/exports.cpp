@@ -11,6 +11,7 @@
  *
  * The ops are declared only under --draft-coupling on; the plugin never reads the flag.
  */
+#include <cstdlib>
 #include "spechub.h"
 #include "rad_abi_layout.h"
 
@@ -46,6 +47,19 @@ extern "C" int rad_kernel_reference(int i) {
 #else
     (void)i;
     return 1;
+#endif
+}
+
+extern "C" int rad_kernel_chain(int i) {
+#ifdef RAD_SPECHUB_WITH_DEVICE
+    static const bool chain_on = [] {
+        const char* e = std::getenv("RADIANCE_SPECHUB_CHAIN");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    return (chain_on && i >= 0 && i < RAD_SPECHUB_N_OPS) ? 2 : 0;
+#else
+    (void)i;
+    return 0;
 #endif
 }
 

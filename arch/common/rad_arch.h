@@ -88,6 +88,31 @@ inline bool dbg_resid_on() {
     return on;
 }
 
+/* True when RADIANCE_DUMP_BUF explicitly asks for `name` (exact or trailing `.scope`, optional
+ * `:rows` stripped). Used by declare() to promote a handful of probe-target buffers to
+ * RAD_BUF_PERSIST only during dump capture (0 B overhead otherwise). Dynamic getenv so unit
+ * tests can toggle RADIANCE_DUMP_BUF without restart. */
+inline bool probe_buf_wants(const char* name) {
+    const char* names = std::getenv("RADIANCE_DUMP_BUF");
+    if (!names || !*names || !name || !*name) return false;
+    const std::string target(name);
+    for (const char* s = names; *s; ) {
+        const char* e = s;
+        while (*e && *e != ',') ++e;
+        std::string want(s, (size_t)(e - s));
+        s = *e ? e + 1 : e;
+        if (const size_t colon = want.find(':'); colon != std::string::npos) {
+            want.resize(colon);
+        }
+        if (want.empty() || target.size() < want.size()) continue;
+        if (target.compare(target.size() - want.size(), want.size(), want) == 0 &&
+            (target.size() == want.size() || target[target.size() - want.size() - 1] == '.')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* True the first time any rank thread reaches (layer, site), so a probe prints each once. */
 inline bool dbg_first(int layer, const char* site) {
     static std::mutex mu;
@@ -183,15 +208,21 @@ inline long long calib_target() {
  * calibration from a killed one, and for a per-expert file (CalibExperts) a barely-routed expert
  * from an exercised one: libquant reads a per-expert file only when it holds several times K
  * rows. `domain` is what the tap summed; a reader quantising in another domain converts the file
- * itself (libquant's calib_sum). */
+ * itself (libquant's calib_sum).
+ *
+ * The file is staged as `<path>.tmp` and renamed into place, so a file that exists is a file
+ * that is whole: a run killed mid-dump leaves a stray `.tmp` and no truncated Gram. Readers
+ * open the exact name (libquant's gram_path), so a staging file is invisible to them; a `.tmp`
+ * left in a calib directory is a tap that died, say so at once rather than convert against it. */
 inline bool calib_write_host_to(const char* dir, const float* h, int64_t k, long long rows,
                                  const char* what, uint32_t domain, int rank) {
     if (!dir || !*dir || !h || k <= 0) return false;
-    char path[512];
+    char path[512], stage[512];
     std::snprintf(path, sizeof path, "%s/gram.r%d.%s.bin", dir, rank, what);
-    FILE* f = std::fopen(path, "wb");
+    std::snprintf(stage, sizeof stage, "%s.tmp", path);
+    FILE* f = std::fopen(stage, "wb");
     if (!f) {
-        std::fprintf(stderr, "radiance: calibration cannot write %s\n", path);
+        std::fprintf(stderr, "radiance: calibration cannot write %s\n", stage);
         return false;
     }
     char hdr[32] = {};
@@ -206,8 +237,13 @@ inline bool calib_write_host_to(const char* dir, const float* h, int64_t k, long
     const bool okw = std::fwrite(hdr, 1, sizeof hdr, f) == sizeof hdr &&
                      std::fwrite(h, 4, n, f) == n;
     std::fclose(f);
-    if (!okw) std::fprintf(stderr, "radiance: calibration write to %s was short\n", path);
-    return okw;
+    if (!okw || std::rename(stage, path) != 0) {
+        std::remove(stage);
+        std::fprintf(stderr, "radiance: calibration write to %s %s\n", path,
+                     okw ? "could not be placed" : "was short");
+        return false;
+    }
+    return true;
 }
 
 inline bool calib_write_host(const float* h, int64_t k, long long rows, const char* what,
@@ -445,6 +481,15 @@ inline rad_weight decl_w(RadBuilder* b, const char* name, uint32_t dtype,
                     (int)row_parts.size());
 }
 
+/* Row-sliced zero-copy alias of `base` (rad_weight_alias), inheriting source/encoding while taking
+ * its own shard mode and row count at `row_off` along dim 0. */
+inline rad_weight decl_w_alias(RadBuilder* b, rad_weight base, const char* name, uint32_t dtype,
+                               std::initializer_list<int64_t> shape, int access, int shard,
+                               RadWeightGroup group, int64_t row_off) {
+    RadWeightDecl d = weight_decl(dtype, shape, access, shard, group, nullptr, 0);
+    return rad_weight_alias(b, base, name, &d, row_off);
+}
+
 /* A view: `planes` of the logical weight `source` (null: the weight named `name`), declared at
  * what they select: one plane's own dtype and extents, or for several planes the codes dtype and
  * the logical extents (RadWeightDecl::source, spec §4.3). A block-fp8 linear is one stored weight
@@ -597,6 +642,29 @@ inline rad_weight wcopy(RadBuilder* b, const char* dn, const char* src, uint32_t
                         std::initializer_list<int64_t> shape, int access, int group) {
     if (map_copy(b, dn, src) < 0) return 0;
     return decl_w(b, dn, dtype, shape, access, RAD_SHARD_NONE, grp_layer(group));
+}
+
+/* A plain checkpoint tensor zero-padded at the tail of `dim` up to `target` elements. */
+inline int map_pad(RadBuilder* b, const char* declared, const char* src, int dim, int64_t target) {
+    RadNameMap m = map_base(declared, RAD_MAP_PAD);
+    m.n_src       = 1;
+    m.src[0]      = src;
+    m.concat_dim  = dim;
+    m.src_rows[0] = target;
+    return rad_decl_name_map(b, &m);
+}
+
+/* A plain checkpoint tensor with an alternative source (first present wins), zero-padded at the
+ * tail of `dim` up to `target` elements. */
+inline int map_pad_alt(RadBuilder* b, const char* declared, const char* a, const char* c,
+                       int dim, int64_t target) {
+    RadNameMap m = map_base(declared, RAD_MAP_PAD);
+    m.n_src       = 2;
+    m.src[0]      = a;
+    m.src[1]      = c;
+    m.concat_dim  = dim;
+    m.src_rows[0] = target;
+    return rad_decl_name_map(b, &m);
 }
 
 /* A copy with an alternative source; the first one the container holds wins. Expresses a tied
@@ -889,6 +957,8 @@ struct Geom {
     /* 1 = exact all-reduce, 0 = a lossy wire is accepted. Passed to every `all_reduce` this
      * library emits; RadBuildCtx describes the trade-off. */
     int     wire_exact = 1;
+    int     trunk_shard = 0; /* RadBuildCtx::trunk_shard */
+    int     attn_shard = 0;  /* RadBuildCtx::attn_shard */
     /* Messages below this many bytes use the exact all-reduce even with a lossy wire. Passed as
      * `all_reduce`'s `min_bytes`; 0 leaves the default to the kernel plugin. */
     int64_t wire_min_bytes = 0;
@@ -1078,8 +1148,8 @@ static inline uint32_t rad_kv_cache_dtype(const RadBuildCtx* c, uint32_t dflt) {
     if (c && (c->kv_dtype == RAD_I4R || c->kv_dtype == RAD_I6R)) {
         const int six = c->kv_dtype == RAD_I6R;
         fprintf(stderr, "radiance: --kv-cache-dtype %s: this model's attention has no rotated "
-                        "int%d cache (it is Qwen3.8-Flash-Next's, qwen4exp_fp8); i8 is the 8-bit cache "
-                        "every paged attention serves\n", six ? "i6r" : "i4r", six ? 6 : 4);
+                        "int%d cache; i8 is the 8-bit cache every paged attention serves\n",
+                six ? "i6r" : "i4r", six ? 6 : 4);
         return RAD_DT_INVALID;
     }
     return (c && c->kv_dtype != RAD_DT_INVALID) ? (uint32_t)c->kv_dtype : dflt;
@@ -1360,6 +1430,8 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
     g.rank      = c->rank;
     g.world     = c->world_size ? c->world_size : 1;
     g.wire_exact= c->tp_wire_lossy ? 0 : 1;
+    g.trunk_shard = c->trunk_shard;
+    g.attn_shard  = c->attn_shard;
     g.wire_min_bytes = c->tp_wire_min_bytes;
     g.eps       = m->rms_eps;
     g.theta     = m->rope_theta;
@@ -1910,9 +1982,10 @@ inline const char* drafter_layer_prefix(const RadModelMeta* meta) {
 /* `kv_repl_ok`: the drafter block reads its k and v at Geom::kv_off (rad_block_dflash2.h does), so
  * fewer KV heads than ranks are replicated as geom_from replicates the target's: world a multiple
  * of the head count, one KV head a rank, `kv_off` its first row in the unsharded k/v projection.
- * Otherwise such a world is refused, as before. */
+ * `repl_layers`: replicate the drafter's transformer layers across ranks (full head/kv/ffn counts
+ * per rank, no per-layer all-reduce) while keeping embed and lm_head sharded. */
 inline int drafter_geom(Geom& dg, const Geom& target, const RadModelMeta* meta, const char* what,
-                        bool kv_repl_ok = false) {
+                        bool kv_repl_ok = false, bool repl_layers = false) {
     dg = target;
     const char* pre = drafter_layer_prefix(meta);
     char key[160];
@@ -1939,18 +2012,24 @@ inline int drafter_geom(Geom& dg, const Geom& target, const RadModelMeta* meta, 
         return RAD_E_INVAL;
     }
     RAD_ARCH_TRY(yarn_from(dg, meta, pre, dg.head_dim));
-    RAD_ARCH_TRY(divide_or_fail(dg.n_head_all, dg.world, "draft num_attention_heads",
-                                &dg.n_head));
     /* The target's kv_off is the target's; the drafter's is set here or zero. */
     dg.kv_off = 0;
-    if (kv_repl_ok && dg.world > dg.n_head_kv_all && dg.world % dg.n_head_kv_all == 0) {
-        dg.n_head_kv = 1;   /* world / n_head_kv_all ranks share each KV head */
-        dg.kv_off    = (dg.rank / (dg.world / dg.n_head_kv_all)) * dg.head_dim;
+    if (repl_layers) {
+        dg.n_head    = dg.n_head_all;
+        dg.n_head_kv = dg.n_head_kv_all;
+        dg.n_ff      = dg.n_ff_all;
     } else {
-        RAD_ARCH_TRY(divide_or_fail(dg.n_head_kv_all, dg.world, "draft num_key_value_heads",
-                                    &dg.n_head_kv));
+        RAD_ARCH_TRY(divide_or_fail(dg.n_head_all, dg.world, "draft num_attention_heads",
+                                    &dg.n_head));
+        if (kv_repl_ok && dg.world > dg.n_head_kv_all && dg.world % dg.n_head_kv_all == 0) {
+            dg.n_head_kv = 1;   /* world / n_head_kv_all ranks share each KV head */
+            dg.kv_off    = (dg.rank / (dg.world / dg.n_head_kv_all)) * dg.head_dim;
+        } else {
+            RAD_ARCH_TRY(divide_or_fail(dg.n_head_kv_all, dg.world, "draft num_key_value_heads",
+                                        &dg.n_head_kv));
+        }
+        RAD_ARCH_TRY(divide_or_fail(dg.n_ff_all, dg.world, "draft intermediate_size", &dg.n_ff));
     }
-    RAD_ARCH_TRY(divide_or_fail(dg.n_ff_all,      dg.world, "draft intermediate_size",   &dg.n_ff));
     const long long dvocab = rad_meta_geti(meta, k("vocab_size"), dg.n_vocab_all);
     if (dvocab != dg.n_vocab_all) {
         fprintf(stderr, "radiance: the %s drafter claims a %lld-token vocabulary and the target "
@@ -1964,12 +2043,14 @@ inline int drafter_geom(Geom& dg, const Geom& target, const RadModelMeta* meta, 
 /* The drafter's own KV group, bound to its layers from `base_layer`: it differs from the trunk's
  * in layer count and head geometry. A `window` > 0 makes it RAD_KV_WINDOW, which recycles blocks
  * below the window. Its dtype is --kv-cache-dtype, like every attention cache, and is written to
- * dg.kv_dtype. */
+ * dg.kv_dtype. Under a rotated trunk (i4r / i6r) the drafter keeps the int8 cache: the rotated
+ * rows are at the trunk's geometry only, and the drafter's few layers hold little of the pool. */
 inline int drafter_kv_group(RadBuilder* b, Names& nm, const RadBuildCtx* ctx, Geom& dg,
                             int64_t window, int base_layer, rad_kvgroup* out) {
     RadKVGroupDecl d{};
     d.kind      = window > 0 ? RAD_KV_WINDOW : RAD_KV_FULL;
-    d.dtype     = rad_kv_cache_dtype(ctx, RAD_BF16);
+    d.dtype     = (ctx && (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R))
+                      ? (uint32_t)RAD_I8 : rad_kv_cache_dtype(ctx, RAD_BF16);
     d.window    = window;
     d.n_head_kv = dg.n_head_kv;
     d.head_dim  = dg.head_dim;
@@ -2004,6 +2085,34 @@ inline int drafter_kv_group(RadBuilder* b, Names& nm, const RadBuildCtx* ctx, Ge
         static const RadPluginInfo info = { RAD_PLUGIN_ARCH, #NS, VERSION, DESC, "" };         \
         return &info;                                                                          \
     }
+
+/* Multi-claim form (RAD_ABI_VERSION >= 47): one .so serving several (arch_id, quant) keys.
+ * Pass RadArchClaim initialisers as variadic arguments, e.g.:
+ *   RAD_ARCH_PLUGIN_CLAIMS(my_arch, "1.0", "desc",
+ *       {"myarch", "", 0, 0},
+ *       {"myarch", "gguf_ftype_15", RAD_ARCH_CLAIM_NO_IMPORTS, 0})
+ * RAD_ARCH_PLUGIN_CLAIMS_NAMED takes an explicit plugin name string when the dispatch namespace
+ * differs from the plugin name (e.g. qwen35_dispatch -> "qwen35_fp8"). */
+#define RAD_ARCH_PLUGIN_CLAIMS_NAMED(NS, NAME, VERSION, DESC, ...)                             \
+    extern "C" const RadArchClaim* rad_arch_claims(int* n_out) {                               \
+        static const RadArchClaim kClaims[] = { __VA_ARGS__ };                                 \
+        if (n_out) *n_out = (int)(sizeof(kClaims) / sizeof(kClaims[0]));                       \
+        return kClaims;                                                                        \
+    }                                                                                          \
+    extern "C" int rad_arch_declare(RadBuilder* b, const RadModelMeta* m,                      \
+                                    const RadBuildCtx* c) { return NS::declare(b, m, c); }     \
+    extern "C" void rad_arch_step(struct RadCtx* c, const struct RadBatch* batch) {            \
+        NS::step(c, batch);                                                                    \
+    }                                                                                          \
+    extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }               \
+    extern "C" uint64_t rad_plugin_abi_layout(void) { return rad_abi_layout(); }               \
+    extern "C" const RadPluginInfo* rad_plugin_info(void) {                                    \
+        static const RadPluginInfo info = { RAD_PLUGIN_ARCH, NAME, VERSION, DESC, "" };        \
+        return &info;                                                                          \
+    }
+
+#define RAD_ARCH_PLUGIN_CLAIMS(NS, VERSION, DESC, ...)                                         \
+    RAD_ARCH_PLUGIN_CLAIMS_NAMED(NS, #NS, VERSION, DESC, __VA_ARGS__)
 
 /* Optional pre-declare probe. Without it every RadArchProbe field stays zero. Kept out of
  * RAD_ARCH_PLUGIN so adding a RadArchProbe field never breaks an existing plugin's build. */

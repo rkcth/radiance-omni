@@ -37,6 +37,7 @@
  */
 #include "r4d.h"
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_plugin.h"
@@ -46,13 +47,74 @@
 #include <cstring>
 #include <type_traits>
 
-#include "r4d_ggml_tables.h"
-
 namespace {
 
 /* ================================================================== tables (ggml-common.h) */
 __constant__ __attribute__((aligned(16))) uint64_t kGgIq2xxsGrid[256] = {
-    R4D_IQ2XXS_GRID_INIT
+    0x0808080808080808ull, 0x080808080808082bull, 0x0808080808081919ull, 0x0808080808082b08ull,
+    0x0808080808082b2bull, 0x0808080808190819ull, 0x0808080808191908ull, 0x08080808082b0808ull,
+    0x08080808082b082bull, 0x08080808082b2b08ull, 0x08080808082b2b2bull, 0x0808080819080819ull,
+    0x0808080819081908ull, 0x0808080819190808ull, 0x0808080819192b08ull, 0x08080808192b0819ull,
+    0x08080808192b1908ull, 0x080808082b080808ull, 0x080808082b08082bull, 0x080808082b082b2bull,
+    0x080808082b2b082bull, 0x0808081908080819ull, 0x0808081908081908ull, 0x0808081908190808ull,
+    0x0808081908191919ull, 0x0808081919080808ull, 0x080808192b081908ull, 0x080808192b192b08ull,
+    0x0808082b08080808ull, 0x0808082b0808082bull, 0x0808082b082b082bull, 0x0808082b2b08082bull,
+    0x0808190808080819ull, 0x0808190808081908ull, 0x0808190808190808ull, 0x08081908082b0819ull,
+    0x08081908082b1908ull, 0x0808190819080808ull, 0x080819081908082bull, 0x0808190819082b08ull,
+    0x08081908192b0808ull, 0x080819082b080819ull, 0x080819082b081908ull, 0x080819082b190808ull,
+    0x080819082b2b1908ull, 0x0808191908080808ull, 0x080819190808082bull, 0x0808191908082b08ull,
+    0x08081919082b0808ull, 0x080819191908192bull, 0x08081919192b2b19ull, 0x080819192b080808ull,
+    0x080819192b190819ull, 0x0808192b08082b19ull, 0x0808192b08190808ull, 0x0808192b19080808ull,
+    0x0808192b2b081908ull, 0x0808192b2b2b1908ull, 0x08082b0808080808ull, 0x08082b0808081919ull,
+    0x08082b0808082b08ull, 0x08082b0808191908ull, 0x08082b08082b2b08ull, 0x08082b0819080819ull,
+    0x08082b0819081908ull, 0x08082b0819190808ull, 0x08082b081919082bull, 0x08082b082b082b08ull,
+    0x08082b1908081908ull, 0x08082b1919080808ull, 0x08082b2b0808082bull, 0x08082b2b08191908ull,
+    0x0819080808080819ull, 0x0819080808081908ull, 0x0819080808190808ull, 0x08190808082b0819ull,
+    0x0819080819080808ull, 0x08190808192b0808ull, 0x081908082b081908ull, 0x081908082b190808ull,
+    0x081908082b191919ull, 0x0819081908080808ull, 0x0819081908082b08ull, 0x08190819082b0808ull,
+    0x0819081919190808ull, 0x0819081919192b2bull, 0x081908192b080808ull, 0x0819082b082b1908ull,
+    0x0819082b19081919ull, 0x0819190808080808ull, 0x0819190808082b08ull, 0x08191908082b0808ull,
+    0x08191908082b1919ull, 0x0819190819082b19ull, 0x081919082b080808ull, 0x0819191908192b08ull,
+    0x08191919192b082bull, 0x0819192b08080808ull, 0x0819192b0819192bull, 0x08192b0808080819ull,
+    0x08192b0808081908ull, 0x08192b0808190808ull, 0x08192b0819080808ull, 0x08192b082b080819ull,
+    0x08192b1908080808ull, 0x08192b1908081919ull, 0x08192b192b2b0808ull, 0x08192b2b19190819ull,
+    0x082b080808080808ull, 0x082b08080808082bull, 0x082b080808082b2bull, 0x082b080819081908ull,
+    0x082b0808192b0819ull, 0x082b08082b080808ull, 0x082b08082b08082bull, 0x082b0819082b2b19ull,
+    0x082b081919082b08ull, 0x082b082b08080808ull, 0x082b082b0808082bull, 0x082b190808080819ull,
+    0x082b190808081908ull, 0x082b190808190808ull, 0x082b190819080808ull, 0x082b19081919192bull,
+    0x082b191908080808ull, 0x082b191919080819ull, 0x082b1919192b1908ull, 0x082b192b2b190808ull,
+    0x082b2b0808082b08ull, 0x082b2b08082b0808ull, 0x082b2b082b191908ull, 0x082b2b2b19081908ull,
+    0x1908080808080819ull, 0x1908080808081908ull, 0x1908080808190808ull, 0x1908080808192b08ull,
+    0x19080808082b0819ull, 0x19080808082b1908ull, 0x1908080819080808ull, 0x1908080819082b08ull,
+    0x190808081919192bull, 0x19080808192b0808ull, 0x190808082b080819ull, 0x190808082b081908ull,
+    0x190808082b190808ull, 0x1908081908080808ull, 0x19080819082b0808ull, 0x19080819192b0819ull,
+    0x190808192b080808ull, 0x190808192b081919ull, 0x1908082b08080819ull, 0x1908082b08190808ull,
+    0x1908082b19082b08ull, 0x1908082b1919192bull, 0x1908082b192b2b08ull, 0x1908190808080808ull,
+    0x1908190808082b08ull, 0x19081908082b0808ull, 0x190819082b080808ull, 0x190819082b192b19ull,
+    0x190819190819082bull, 0x19081919082b1908ull, 0x1908192b08080808ull, 0x19082b0808080819ull,
+    0x19082b0808081908ull, 0x19082b0808190808ull, 0x19082b0819080808ull, 0x19082b0819081919ull,
+    0x19082b1908080808ull, 0x19082b1919192b08ull, 0x19082b19192b0819ull, 0x19082b192b08082bull,
+    0x19082b2b19081919ull, 0x19082b2b2b190808ull, 0x1919080808080808ull, 0x1919080808082b08ull,
+    0x1919080808190819ull, 0x1919080808192b19ull, 0x19190808082b0808ull, 0x191908082b080808ull,
+    0x191908082b082b08ull, 0x1919081908081908ull, 0x191908191908082bull, 0x191908192b2b1908ull,
+    0x1919082b2b190819ull, 0x191919082b190808ull, 0x191919082b19082bull, 0x1919191908082b2bull,
+    0x1919192b08080819ull, 0x1919192b19191908ull, 0x19192b0808080808ull, 0x19192b0808190819ull,
+    0x19192b0808192b19ull, 0x19192b08192b1908ull, 0x19192b1919080808ull, 0x19192b2b08082b08ull,
+    0x192b080808081908ull, 0x192b080808190808ull, 0x192b080819080808ull, 0x192b0808192b2b08ull,
+    0x192b081908080808ull, 0x192b081919191919ull, 0x192b082b08192b08ull, 0x192b082b192b0808ull,
+    0x192b190808080808ull, 0x192b190808081919ull, 0x192b191908190808ull, 0x192b19190819082bull,
+    0x192b19192b081908ull, 0x192b2b081908082bull, 0x2b08080808080808ull, 0x2b0808080808082bull,
+    0x2b08080808082b2bull, 0x2b08080819080819ull, 0x2b0808082b08082bull, 0x2b08081908081908ull,
+    0x2b08081908192b08ull, 0x2b08081919080808ull, 0x2b08082b08190819ull, 0x2b08190808080819ull,
+    0x2b08190808081908ull, 0x2b08190808190808ull, 0x2b08190808191919ull, 0x2b08190819080808ull,
+    0x2b081908192b0808ull, 0x2b08191908080808ull, 0x2b0819191908192bull, 0x2b0819192b191908ull,
+    0x2b08192b08082b19ull, 0x2b08192b19080808ull, 0x2b08192b192b0808ull, 0x2b082b080808082bull,
+    0x2b082b1908081908ull, 0x2b082b2b08190819ull, 0x2b19080808081908ull, 0x2b19080808190808ull,
+    0x2b190808082b1908ull, 0x2b19080819080808ull, 0x2b1908082b2b0819ull, 0x2b1908190819192bull,
+    0x2b1908192b080808ull, 0x2b19082b19081919ull, 0x2b19190808080808ull, 0x2b191908082b082bull,
+    0x2b19190819081908ull, 0x2b19191919190819ull, 0x2b192b082b080819ull, 0x2b192b19082b0808ull,
+    0x2b2b08080808082bull, 0x2b2b080819190808ull, 0x2b2b08082b081919ull, 0x2b2b081908082b19ull,
+    0x2b2b082b08080808ull, 0x2b2b190808192b08ull, 0x2b2b2b0819190808ull, 0x2b2b2b1908081908ull,
 };
 
 __constant__ __attribute__((aligned(16))) uint32_t kGgIq3xxsGrid[256] = {
@@ -1079,9 +1141,11 @@ __device__ __forceinline__ void gg_row(const GgGemvArgs& A, const uint8_t* wb, c
     }
 }
 
-template <int T, int RPW, bool MOE, typename OT>
+/* CH `r4dchain`: the chained form (r4d_chain.h); no block returns before its add. */
+template <int T, int RPW, bool MOE, typename OT, class CH = R4dUnchained>
 __global__ __launch_bounds__(kGgThreads) void gg_gemv_kernel(GgGemvArgs A) {
     using Q = Gg<T>;
+    if (CH::on) r4d_chain_wait();
 #ifdef R4D_EMU_HOST   /* tests/r4d_emu: the launch's dynamic LDS (no extern __shared__ on the host) */
     uint8_t* const gg_smem = (uint8_t*)emu_dyn_lds();
 #else
@@ -1186,6 +1250,7 @@ __global__ __launch_bounds__(kGgThreads) void gg_gemv_kernel(GgGemvArgs A) {
             }
         }
     }
+    if (CH::on) r4d_chain_done();
 }
 
 /* r4d_ds41_ggml_mr.hip (the decode band's multi-row form) includes this file up to here with
@@ -2092,10 +2157,12 @@ __device__ __forceinline__ void md_stage(const GgMdArgs& A, float* xs, const int
     }
 }
 
-template <int T, int RPW, int UF, int NW, int XMX, bool DOT = false>
+/* CH `r4dchain`: the chained form (r4d_chain.h); a block without segments adds where it returns. */
+template <int T, int RPW, int UF, int NW, int XMX, bool DOT = false, class CH = R4dUnchained>
 __global__ __launch_bounds__(NW * 32) void gg_md_kernel(GgMdArgs A) {
     using Q = Gg<T>;
     constexpr int NT = NW * 32;
+    if (CH::on) r4d_chain_wait();
     extern __shared__ __attribute__((aligned(16))) uint8_t gg_smem[];
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int ne = A.n_expert, TT = A.T;
@@ -2190,7 +2257,10 @@ __global__ __launch_bounds__(NW * 32) void gg_md_kernel(GgMdArgs A) {
             A.y[(long long)s_dr[r] * A.y_ld + (q - (long long)r * A.N)] = 0;
         }
     }
-    if (ns == 0) return;
+    if (ns == 0) {                                       /* block-uniform */
+        if (CH::on) r4d_chain_done();
+        return;
+    }
     const int TPS = (A.N + RPW - 1) / RPW;               /* tasks a segment */
     const long long W = (long long)ns * TPS, GW = (long long)gridDim.x * NW;
     const long long gb = (long long)blockIdx.x * NW;
@@ -2295,6 +2365,7 @@ __global__ __launch_bounds__(NW * 32) void gg_md_kernel(GgMdArgs A) {
         }
         s = s2;
     }
+    if (CH::on) r4d_chain_done();
 }
 
 /* ================================================================== tiled (prefill) */
@@ -3315,12 +3386,13 @@ __global__ __launch_bounds__(256) void gg_wm_kernel(GgTiledArgs A) {
 }
 
 /* ================================================================== embed_lookup */
-template <int T>
+template <int T, class CH>
 __global__ __launch_bounds__(kGgThreads) void gg_embed_kernel(const int32_t* tok, const uint8_t* w,
                                                               long long w_ld, uint16_t* x,
                                                               long long x_ld, int M, int E, int V,
                                                               long long voff, float mult) {
     using Q = Gg<T>;
+    if (CH::on) r4d_chain_wait();
     extern __shared__ __attribute__((aligned(16))) uint8_t gg_smem[];
     gg_load_table<T>(gg_smem);
     __syncthreads();
@@ -3348,6 +3420,7 @@ __global__ __launch_bounds__(kGgThreads) void gg_embed_kernel(const int32_t* tok
             });
         }
     }
+    if (CH::on) r4d_chain_done();
 }
 
 /* ================================================================== host side */
@@ -3397,22 +3470,22 @@ long long gg_xbuf(int xm, long long K, int* xlm, int* xr, int* kc) {
 bool gg_inner1(const RadTensor* t) { return t->rank < 2 || t->shape[t->rank - 1] == 1 || t->stride[t->rank - 1] == 1; }
 bool gg_al16(const void* p, long long ld) { return ((uintptr_t)p & 15u) == 0 && ld % 8 == 0; }
 
-template <int T>
+template <int T, class CH>
 int gg_launch_gemv_t(RadStream s, int rpw, bool moe, bool f32out, const GgGemvArgs& A, unsigned grid,
                      unsigned lds) {
     if (moe) {
         if (rpw == 2 && T != GG_F32)
-            return R4D_EMIT(s, (gg_gemv_kernel<T, (T == GG_F32 ? 1 : 2), true, uint16_t>), dim3(grid), dim3(kGgThreads), lds, A);
-        return R4D_EMIT(s, (gg_gemv_kernel<T, 1, true, uint16_t>), dim3(grid), dim3(kGgThreads), lds, A);
+            return R4D_EMIT(s, (gg_gemv_kernel<T, (T == GG_F32 ? 1 : 2), true, uint16_t, CH>), dim3(grid), dim3(kGgThreads), lds, A);
+        return R4D_EMIT(s, (gg_gemv_kernel<T, 1, true, uint16_t, CH>), dim3(grid), dim3(kGgThreads), lds, A);
     }
     if (f32out) {
         if (rpw == 2 && T != GG_F32)
-            return R4D_EMIT(s, (gg_gemv_kernel<T, (T == GG_F32 ? 1 : 2), false, float>), dim3(grid), dim3(kGgThreads), lds, A);
-        return R4D_EMIT(s, (gg_gemv_kernel<T, 1, false, float>), dim3(grid), dim3(kGgThreads), lds, A);
+            return R4D_EMIT(s, (gg_gemv_kernel<T, (T == GG_F32 ? 1 : 2), false, float, CH>), dim3(grid), dim3(kGgThreads), lds, A);
+        return R4D_EMIT(s, (gg_gemv_kernel<T, 1, false, float, CH>), dim3(grid), dim3(kGgThreads), lds, A);
     }
     if (rpw == 2 && T != GG_F32)
-        return R4D_EMIT(s, (gg_gemv_kernel<T, (T == GG_F32 ? 1 : 2), false, uint16_t>), dim3(grid), dim3(kGgThreads), lds, A);
-    return R4D_EMIT(s, (gg_gemv_kernel<T, 1, false, uint16_t>), dim3(grid), dim3(kGgThreads), lds, A);
+        return R4D_EMIT(s, (gg_gemv_kernel<T, (T == GG_F32 ? 1 : 2), false, uint16_t, CH>), dim3(grid), dim3(kGgThreads), lds, A);
+    return R4D_EMIT(s, (gg_gemv_kernel<T, 1, false, uint16_t, CH>), dim3(grid), dim3(kGgThreads), lds, A);
 }
 
 template <int T>
@@ -3428,9 +3501,11 @@ int gg_launch_tiled_t(RadStream s, int bm, bool moe, bool f32out, const GgTiledA
     return R4D_EMIT(s, (gg_tiled_kernel<T, 128, false, uint16_t>), grid, dim3(kGgThreads), lds, A);
 }
 
+/* `chain` here and in the launches below: the chained forms (r4d_chain.h). */
 int gg_launch_gemv(RadStream s, int ty, int rpw, bool moe, bool f32out, const GgGemvArgs& A,
-                   unsigned grid, unsigned lds) {
-#define GG_CALL_GEMV(T) gg_launch_gemv_t<T>(s, rpw, moe, f32out, A, grid, lds)
+                   unsigned grid, unsigned lds, bool chain) {
+#define GG_CALL_GEMV(T) (chain ? gg_launch_gemv_t<T, r4dchain>(s, rpw, moe, f32out, A, grid, lds) \
+                               : gg_launch_gemv_t<T, R4dUnchained>(s, rpw, moe, f32out, A, grid, lds))
     switch (ty) {
     case GG_Q8_0: return GG_CALL_GEMV(GG_Q8_0);
     case GG_Q5_K: return GG_CALL_GEMV(GG_Q5_K);
@@ -3448,12 +3523,12 @@ int gg_launch_gemv(RadStream s, int ty, int rpw, bool moe, bool f32out, const Gg
 /* The decode kernel's shape a type: the I-quants' three-word units keep every unit of a lane's
  * rows in flight (RPW x UF units: 8 x 3 for a row of up to 96 units, the down projection's 72;
  * 4 x 5 up to 160, gate_up's), the multi-word types two rows of two, the float form one. */
-template <int T, int NW>
+template <int T, int NW, class CH>
 int gg_launch_md_t(RadStream s, int UK, int xmx, const GgMdArgs& A, unsigned grid, unsigned lds) {
     const dim3 g(grid), b(NW * 32);
 #define GG_MD_X(R, F)                                                                              \
-    (xmx == 1 ? R4D_EMIT(s, (gg_md_kernel<T, R, F, NW, 1>), g, b, lds, A)                           \
-              : R4D_EMIT(s, (gg_md_kernel<T, R, F, NW, kMdXM>), g, b, lds, A))
+    (xmx == 1 ? R4D_EMIT(s, (gg_md_kernel<T, R, F, NW, 1, false, CH>), g, b, lds, A)                \
+              : R4D_EMIT(s, (gg_md_kernel<T, R, F, NW, kMdXM, false, CH>), g, b, lds, A))
     if constexpr (T == GG_IQ1_S || T == GG_IQ2_XXS) {
         if (UK <= 96) return GG_MD_X(4, 3);
         if (UK <= 160) return GG_MD_X(4, 5);
@@ -3468,10 +3543,10 @@ int gg_launch_md_t(RadStream s, int UK, int xmx, const GgMdArgs& A, unsigned gri
 
 /* The dot path (16 waves a block, a row a segment): RPW 4 x UF 3 up to 96 units (down), 2 x 5 up to
  * 160 (gate_up). */
-template <int T>
+template <int T, class CH>
 int gg_launch_mdd_t(RadStream s, int UK, int xmx, const GgMdArgs& A, unsigned grid, unsigned lds) {
     const dim3 g(grid), b(16 * 32);
-#define GG_MDD_X(R, F) R4D_EMIT(s, (gg_md_kernel<T, R, F, 16, 1, true>), g, b, lds, A)
+#define GG_MDD_X(R, F) R4D_EMIT(s, (gg_md_kernel<T, R, F, 16, 1, true, CH>), g, b, lds, A)
     (void)xmx;
     if (UK <= 96) return GG_MDD_X(4, 3);
     if (UK <= 160) return GG_MDD_X(2, 5);
@@ -3479,15 +3554,21 @@ int gg_launch_mdd_t(RadStream s, int UK, int xmx, const GgMdArgs& A, unsigned gr
 #undef GG_MDD_X
 }
 
-int gg_launch_mdd(RadStream s, int ty, int UK, int xmx, const GgMdArgs& A, unsigned grid, unsigned lds) {
-    if (ty == GG_IQ1_S) return gg_launch_mdd_t<GG_IQ1_S>(s, UK, xmx, A, grid, lds);
-    if (ty == GG_IQ2_XXS) return gg_launch_mdd_t<GG_IQ2_XXS>(s, UK, xmx, A, grid, lds);
+int gg_launch_mdd(RadStream s, int ty, int UK, int xmx, const GgMdArgs& A, unsigned grid, unsigned lds,
+                  bool chain) {
+#define GG_CALL_MDD(T) (chain ? gg_launch_mdd_t<T, r4dchain>(s, UK, xmx, A, grid, lds) \
+                              : gg_launch_mdd_t<T, R4dUnchained>(s, UK, xmx, A, grid, lds))
+    if (ty == GG_IQ1_S) return GG_CALL_MDD(GG_IQ1_S);
+    if (ty == GG_IQ2_XXS) return GG_CALL_MDD(GG_IQ2_XXS);
     return R4D_NO(RAD_E_DTYPE);
+#undef GG_CALL_MDD
 }
 
 /* 16 waves a block. */
-int gg_launch_md(RadStream s, int ty, int UK, int xmx, const GgMdArgs& A, unsigned grid, unsigned lds) {
-#define GG_CALL_MD(T) gg_launch_md_t<T, 16>(s, UK, xmx, A, grid, lds)
+int gg_launch_md(RadStream s, int ty, int UK, int xmx, const GgMdArgs& A, unsigned grid, unsigned lds,
+                 bool chain) {
+#define GG_CALL_MD(T) (chain ? gg_launch_md_t<T, 16, r4dchain>(s, UK, xmx, A, grid, lds) \
+                             : gg_launch_md_t<T, 16, R4dUnchained>(s, UK, xmx, A, grid, lds))
     switch (ty) {
     case GG_Q8_0: return GG_CALL_MD(GG_Q8_0);
     case GG_Q5_K: return GG_CALL_MD(GG_Q5_K);
@@ -3563,11 +3644,12 @@ int gg_launch_wm(RadStream s, int ty, bool moe, bool f32out, const GgTiledArgs& 
 }
 
 int gg_launch_embed(RadStream s, int ty, const int32_t* tok, const uint8_t* w, long long w_ld,
-                    uint16_t* x, long long x_ld, int M, int E, int V, long long voff, float mult) {
+                    uint16_t* x, long long x_ld, int M, int E, int V, long long voff, float mult, bool chain) {
     const unsigned grid = (unsigned)(M < 4096 ? M : 4096);
     const unsigned lds = (unsigned)gg_r16(gg_tab_bytes(ty));
-#define GG_CALL_EMBED(T) \
-    R4D_EMIT(s, gg_embed_kernel<T>, dim3(grid), dim3(kGgThreads), lds, tok, w, w_ld, x, x_ld, M, E, V, voff, mult)
+#define GG_EMBED_X(T, CH) \
+    R4D_EMIT(s, (gg_embed_kernel<T, CH>), dim3(grid), dim3(kGgThreads), lds, tok, w, w_ld, x, x_ld, M, E, V, voff, mult)
+#define GG_CALL_EMBED(T) (chain ? GG_EMBED_X(T, r4dchain) : GG_EMBED_X(T, R4dUnchained))
     switch (ty) {
     case GG_Q8_0: return GG_CALL_EMBED(GG_Q8_0);
     case GG_Q5_K: return GG_CALL_EMBED(GG_Q5_K);
@@ -3580,6 +3662,7 @@ int gg_launch_embed(RadStream s, int ty, const int32_t* tok, const uint8_t* w, l
     default: return R4D_NO(RAD_E_DTYPE);
     }
 #undef GG_CALL_EMBED
+#undef GG_EMBED_X
 }
 
 /* The weight operand of a linear: native blocks (u8, [N, K] declared or [N, row bytes]) or the
@@ -3606,11 +3689,12 @@ int gg_weight2(const RadTensor* w, const GgType* gt, long long N, long long K, i
 
 /* r4d_ggml_wmma.hip: the decode band over IQ2_XXS and Q8_0 with the bf16 WMMA; 1 = not served. */
 extern "C" int r4d_ggml_wmma_gemm(int iq2, const void* w, long long w_ld, const void* x, long long x_ld,
-                                  void* y, long long y_ld, int f32out, int M, int N, int K, RadStream s);
+                                  void* y, long long y_ld, int f32out, int M, int N, int K, RadStream s,
+                                  int chain);
 extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long long w_ld, long long w_es,
                                  const void* x, long long x_ld, const int32_t* sorted, const int32_t* off,
                                  int T, int ne, int top_k, int a_sorted, int AR, void* y, long long y_ld,
-                                 int N, int K, RadStream s);
+                                 int N, int K, RadStream s, int chain);
 
 /* gemm_nt_ggml and logits_gemm_ggml: y[M, N] = x[M, K] . w[N, K]^T. */
 int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool logits, bool gemv) {
@@ -3634,6 +3718,8 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
     const long long x_ld = M > 1 ? x->stride[0] : K, y_ld = M > 1 ? y->stride[0] : N;
     const int x_al = gg_al16(x->data, x_ld) ? 1 : 0;
     const long long tb = gg_r16(gg_tab_bytes(ty));
+    /* The row's `chain` parameter (RadKernelChainFn): the decode band's kernels in their chained forms. */
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
     /* Every pass of up to kGgDecodeRows rows runs the decode kernel, whichever row (gemv or tiled)
      * the engine picked: a row's outputs are then the same bits whatever else is in the pass
      * (decode, a speculative verify pass and a short prefill agree); the tiled kernel sums in
@@ -3643,7 +3729,7 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
      * products, a sum order that depends on K alone, so a row keeps its bits at every M here). */
     if (M <= kGgDecodeRows && x_al && (ty == GG_IQ2_XXS || ty == GG_Q8_0)) {
         const int wr = r4d_ggml_wmma_gemm(ty == GG_IQ2_XXS, w->data, w_ld, x->data, x_ld, y->data, y_ld,
-                                          logits ? 1 : 0, (int)M, (int)N, (int)K, s);
+                                          logits ? 1 : 0, (int)M, (int)N, (int)K, s, chain ? 1 : 0);
         if (wr != 1) return wr;
     }
     if (M <= kGgDecodeRows) {
@@ -3652,7 +3738,7 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
          * same bits. */
         if (r4d_gg_mr_on()) {
             const R4dGgMrCall c{ ty, logits, (const uint16_t*)x->data, x_ld, x_al, (const uint8_t*)w->data, w_ld,
-                                 y->data, y_ld, (int)M, (int)N, (int)K };
+                                 y->data, y_ld, (int)M, (int)N, (int)K, chain };
             const int mr = r4d_gg_mr_gemm(s, c);
             if (mr != R4D_GG_MR_DECLINE) return mr;
         }
@@ -3672,7 +3758,7 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
         /* A block per row group, not capped: a decode pass over more blocks is faster than one capped at 256
          * blocks, and a cap of 64 is clearly slower. The rows are independent, so the bits do not change. */
         const unsigned grid = (unsigned)nrg;
-        return gg_launch_gemv(s, ty, rpw, false, logits, A, grid, (unsigned)lds);
+        return gg_launch_gemv(s, ty, rpw, false, logits, A, grid, (unsigned)lds, chain);
     }
     GgTiledArgs A{};
     A.x = (const uint16_t*)x->data; A.x_ld = x_ld;
@@ -3741,6 +3827,8 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     const long long tb = gg_r16(gg_tab_bytes(ty));
     const long long tokens = a_sorted ? (T + top_k - 1) / top_k : AR;
     const long long L = ne < T ? ne : T;       /* experts that can have rows */
+    /* The row's `chain` parameter (RadKernelChainFn): the decode band's kernels in their chained forms. */
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(tokens);
     /* The decode kernel (gg_md_kernel) when the routing fits its lists and a row fits LDS (64 KiB). */
     /* The I-quants' dot path: bf16 rows, each with its unit sums for IQ1_S. */
     /* Every pass whose sorted rows fit the decode kernels' lists takes them, whichever row (gemv or
@@ -3752,7 +3840,8 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
         const int wr = r4d_ggml_wmma_moe(table ? nullptr : W->data, table ? (const void* const*)W->data : nullptr,
                                          w_ld, w_es, A_->data, x_ld, (const int32_t*)so->data,
                                          (const int32_t*)of->data, (int)T, (int)ne, (int)top_k,
-                                         a_sorted ? 1 : 0, (int)AR, Y->data, y_ld, (int)N, (int)K, s);
+                                         a_sorted ? 1 : 0, (int)AR, Y->data, y_ld, (int)N, (int)K, s,
+                                         chain ? 1 : 0);
         if (wr != 1) return wr;
     }
     if (T <= kMdMaxT && (ty == GG_IQ1_S || ty == GG_IQ2_XXS)) {
@@ -3794,7 +3883,7 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
              * either). A verify or prefill pass has the rows to use the second block and keeps it; one block a
              * CU slows it. */
             const long long gq = (long long)gg_cu_count() * (tokens <= 1 ? 1 : bpc);
-            return gg_launch_mdd(s, ty, (int)(K / 32), xmx, A, (unsigned)gq, lds);
+            return gg_launch_mdd(s, ty, (int)(K / 32), xmx, A, (unsigned)gq, lds, chain);
         }
     }
     if (T <= kMdMaxT) {
@@ -3844,7 +3933,7 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
             const int UK = (int)(K / gt->qk * (gt->qk == 256 ? 8 : 1));
             const int ukf = ty == GG_F32 ? (int)(K / 32) : UK;
             const int xmx = bf ? kMdXM : 1;
-            return gg_launch_md(s, ty, ukf, xmx, A, grid, lds);
+            return gg_launch_md(s, ty, ukf, xmx, A, grid, lds, chain);
         }
     }
     if (gemv && tokens <= 16) {
@@ -3875,7 +3964,7 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
         const long long lds = A.x_off + xbuf * 4;
         const long long items = L * ipe;
         const unsigned grid = (unsigned)(items < 256 ? items : 256);
-        return gg_launch_gemv(s, ty, rpw, true, false, A, grid, (unsigned)lds);
+        return gg_launch_gemv(s, ty, rpw, true, false, A, grid, (unsigned)lds, chain);
     }
     GgTiledArgs A{};
     A.x = (const uint16_t*)A_->data; A.x_ld = x_ld;
@@ -3953,7 +4042,8 @@ extern "C" int r4d_rad_embed_lookup_ggml(const RadArgs* a, RadStream s) {
     if (M <= 0 || M > 0x7fffffffLL || r4d_numel(tok) < M) return R4D_NO(RAD_E_SHAPE);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
     return gg_launch_embed(s, ty, (const int32_t*)tok->data, (const uint8_t*)w->data, w_ld,
-                           (uint16_t*)x->data, x_ld, (int)M, (int)E, (int)V, voff, mult);
+                           (uint16_t*)x->data, x_ld, (int)M, (int)E, (int)V, voff, mult,
+                           r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M));
 }
 
 #endif  /* R4D_GG_BLOCKS_ONLY */

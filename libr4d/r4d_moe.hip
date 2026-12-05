@@ -2548,16 +2548,26 @@ static int moe_scatter_body(const RadArgs* a, RadStream s, const RadTensor* inv)
     int32_t* ip = inv ? (int32_t*)inv->data : nullptr;
 
     if (T <= (long long)kScatterSmall) {
-        if (ip)
-            hipLaunchKernelGGL(scatter_small_kernel<true>, dim3(1), dim3(kScatWaves * kWave), 0,
-                               (hipStream_t)s, idp, sp, op, cp, (uint32_t)T, (uint32_t)n_expert,
-                               (int32_t)base, prot, ip);
-        else
-            hipLaunchKernelGGL(scatter_small_kernel<false>, dim3(1), dim3(kScatWaves * kWave), 0,
-                               (hipStream_t)s, idp, sp, op, cp, (uint32_t)T, (uint32_t)n_expert,
-                               (int32_t)base, prot, ip);
-        R4D_MOE_CHK();
-        return RAD_OK;
+        const long long M =
+            r4d_geti_or(a, "M", ids->rank >= 2 ? (long long)ids->shape[0] : T);
+        const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+        if (ip) {
+            if (chain)
+                return R4D_EMIT(s, (scatter_small_kernel<true, r4dchain>), dim3(1),
+                                dim3(kScatWaves * kWave), 0, idp, sp, op, cp, (uint32_t)T,
+                                (uint32_t)n_expert, (int32_t)base, prot, ip);
+            return R4D_EMIT(s, (scatter_small_kernel<true, R4dUnchained>), dim3(1),
+                            dim3(kScatWaves * kWave), 0, idp, sp, op, cp, (uint32_t)T,
+                            (uint32_t)n_expert, (int32_t)base, prot, ip);
+        } else {
+            if (chain)
+                return R4D_EMIT(s, (scatter_small_kernel<false, r4dchain>), dim3(1),
+                                dim3(kScatWaves * kWave), 0, idp, sp, op, cp, (uint32_t)T,
+                                (uint32_t)n_expert, (int32_t)base, prot, ip);
+            return R4D_EMIT(s, (scatter_small_kernel<false, R4dUnchained>), dim3(1),
+                            dim3(kScatWaves * kWave), 0, idp, sp, op, cp, (uint32_t)T,
+                            (uint32_t)n_expert, (int32_t)base, prot, ip);
+        }
     }
 
     const long long n_tile = (T + kScatterTile - 1) / kScatterTile;
