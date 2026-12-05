@@ -3707,6 +3707,7 @@ const RadBatch* Scheduler::step(int* status) {
         }
         plan_.reset();
         step_open_ = false;
+        if (closed_offender) wake();
         if (!lost_restore && fault.status < 0 && !closed_offender && status)
             *status = fault.status;
         return nullptr;

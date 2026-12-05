@@ -58,8 +58,9 @@ For a calibration-free rotated-int8 export (54.19 GiB with vision and PLE table)
 
 ```sh
 build/bin/rad-convert "$CHECKPOINT" --reuse qwen4-35b-a3b-iq8r.rad \
+    --recipe data/recipes/qwen4-35b-a3b-df2.recipe \
     --recipe data/recipes/qwen4-35b-a3b-iq8r.recipe \
-    --draft-model /srv/models/hf/RadixArk/Qwen4-35B-A3B-Dflash2 \
+    --draft-model "$DFLASH2_DIR" \
     -o qwen4-35b-a3b-iq8r-df2.rad
 ```
 

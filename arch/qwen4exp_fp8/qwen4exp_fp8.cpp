@@ -2272,7 +2272,8 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
      * request crosses the bound. `sel` is 2 within the bound and 0 past it or where it is
      * unknown, which is where the blocks fall back to the rounded bound the core keys. */
     uint64_t sel = 0;
-    if (used_max_h && batch->kv && m.kv_full && m.qsacfg.budget > 0 && m.qsacfg.ratio > 0)
+    if (!(batch->draft_pass != 0 && m.have_df) &&
+        used_max_h && batch->kv && m.kv_full && m.qsacfg.budget > 0 && m.qsacfg.ratio > 0)
         for (int i = 0; i < batch->n_kv_groups; ++i)
             if (batch->kv[i].group == m.kv_full) {
                 if (used_max_h[i] > 0 &&
