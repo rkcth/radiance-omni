@@ -17312,3 +17312,104 @@ TEST(hc_capture_pool_bf16_matches_hc_cast_input_parity) {
     const char nul_span[] = { '1', ' ', '2', '\0', 'g', 'a', 'r', 'b', 'a', 'g', 'e' };
     CHECK(!rad::arch::hc_capture_parse_span_bytes(nul_span, sizeof(nul_span), &slo, &shi));
 }
+
+TEST(qwen4exp_dflash2_probe_declare_and_guards) {
+    auto make_meta = [](const char* taps, const char* block_sz = "8",
+                        std::vector<const char*>* ks = nullptr,
+                        std::vector<const char*>* vs = nullptr) {
+        RadModelMeta base = qwen4exp_meta();
+        ks->assign(base.kv_key, base.kv_key + base.n_kv);
+        vs->assign(base.kv_val, base.kv_val + base.n_kv);
+        auto add = [&](const char* k, const char* v) { ks->push_back(k); vs->push_back(v); };
+        add("draft.architectures", "DFlash2DraftModel");
+        add("draft.num_hidden_layers", "5");
+        add("draft.hidden_size", "2560");
+        add("draft.num_attention_heads", "16");
+        add("draft.num_key_value_heads", "2");
+        add("draft.head_dim", "128");
+        add("draft.intermediate_size", "6144");
+        add("draft.vocab_size", "248320");
+        add("draft.rms_norm_eps", "1e-6");
+        add("draft.rope_theta", "10000000");
+        add("draft.is_causal", "0");
+        add("draft.use_sliding_window", "1");
+        add("draft.dflash_config.swa_window_size", "2048");
+        add("draft.dflash_config.block_size", block_sz);
+        add("draft.dflash_config.target_layer_ids", taps);
+        add("draft.dflash_config.selector_rank", "64");
+        add("draft.dflash_config.selector_top_k", "16");
+        add("draft.dflash_config.mask_token_id", "248070");
+        base.n_kv   = (int)ks->size();
+        base.kv_key = ks->data();
+        base.kv_val = vs->data();
+        return base;
+    };
+
+    std::vector<const char*> ks, vs;
+    RadModelMeta meta = make_meta("0 2 4 6", "8", &ks, &vs);
+
+    /* 1. probe() reports DFlash2's fixed block depth (block_size - 1 = 7). */
+    RadArchProbe pr{};
+    REQUIRE_EQ(qwen4exp_fp8::probe(&meta, &pr), RAD_OK);
+    CHECK_EQ(pr.draft_depth, 7);
+    CHECK_EQ(pr.draft_depth_fixed, 1);
+
+    /* 2. declare() at max_spec=7 builds DFlash2 block drafter and replaces MTP. */
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 64; ctx.max_seqs = 2; ctx.max_spec = 7; ctx.max_ctx = 4096;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK_EQ(b.drafter_name, std::string("dflash2"));
+        CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_BLOCK);
+        CHECK_EQ(b.drafter.depth, 7);
+        CHECK_EQ((int)b.drafter.block, 8);
+        CHECK_EQ(b.drafter.mask_token, 248070);
+        CHECK_EQ(b.drafter.window, 2048);
+        CHECK(count_op(b, "pool_rows") >= 1);
+        CHECK(count_op(b, "dflash_select") >= 1);
+        bool has_mtp_w = false;
+        for (const auto& w : b.weights)
+            if (w.name.find("mtp.") != std::string::npos) has_mtp_w = true;
+        CHECK(!has_mtp_w);
+    }
+
+    /* 3. --spec-ngram (draft_head_off=1) leaves both DFlash2 and MTP undeclared. */
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 64; ctx.max_seqs = 2; ctx.max_spec = 7; ctx.max_ctx = 4096;
+        ctx.draft_head_off = 1;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK(b.drafter_name.empty());
+        CHECK_EQ(count_op(b, "dflash_select"), 0);
+    }
+
+    /* 4. Non-power-of-two block (max_spec=4 -> block=5) fails with RAD_E_UNSUPPORTED. */
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 64; ctx.max_seqs = 2; ctx.max_spec = 4; ctx.max_ctx = 4096;
+        CHECK_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_E_UNSUPPORTED);
+    }
+
+    /* 5. Final-layer tap (n_layers - 1 = 7) fails closed with RAD_E_INVAL. */
+    {
+        std::vector<const char*> ks2, vs2;
+        RadModelMeta bad_tap = make_meta("0 2 4 7", "8", &ks2, &vs2);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 64; ctx.max_seqs = 2; ctx.max_spec = 7; ctx.max_ctx = 4096;
+        CHECK_EQ(qwen4exp_fp8::declare(&b, &bad_tap, &ctx), RAD_E_INVAL);
+    }
+
+    /* 6. Empty target_layer_ids fails closed with RAD_E_INVAL. */
+    {
+        std::vector<const char*> ks3, vs3;
+        RadModelMeta empty_tap = make_meta("", "8", &ks3, &vs3);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 64; ctx.max_seqs = 2; ctx.max_spec = 7; ctx.max_ctx = 4096;
+        CHECK_EQ(qwen4exp_fp8::declare(&b, &empty_tap, &ctx), RAD_E_INVAL);
+    }
+}
