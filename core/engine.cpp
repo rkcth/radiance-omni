@@ -1596,8 +1596,10 @@ int Engine::step_loop() {
         /* Read before the step looks for work, so a request added after it found none still wakes
          * the idle wait below. */
         const uint64_t woke = issued ? 0 : sched_.wake_seq();
+        int step_st = RAD_OK;
         if (issued) sched_.promote_next();
-        else        b = sched_.step();
+        else        b = sched_.step(&step_st);
+        if (step_st < 0) return fail_loop(step_st);
         if (memory_fence_status() < 0) return fail_loop(memory_fence_status());
         if (!b) {
             /* Idle: back off in small steps instead of spinning; the first wait is short so a new

@@ -13437,3 +13437,62 @@ TEST(cache_aware_window_promotes_prefix_skippable_vlm_and_skips_parked_middle_wa
         (void)holder;
     }
 }
+
+/* A single-request batch staging fault must fail only the offending request ("batch_build_failed")
+ * without inflating step counters, release its KV blocks, and let healthy requests keep stepping. */
+TEST(a_media_staging_failure_fails_only_the_bad_request_and_logs_it) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/64);
+    f.prog.encoder.modalities = RAD_MM_IMAGE;
+    f.prog.encoder.n_embd = 4;
+    f.prog.encoder.patch_dim = 4;
+    f.prog.encoder.merge = 1;
+    f.prog.encoder.max_patches = 128;
+    CHECK_OK(f.start());
+
+    /* One healthy request already decoding. */
+    const uint64_t good = f.submit(16, 4);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(7);
+    CHECK_EQ(f.sch.find(good)->output.size(), 1u);
+
+    const int64_t pf0 = f.sch.metrics().steps_prefill;
+    const int64_t mx0 = f.sch.metrics().steps_mixed;
+    const int64_t dc0 = f.sch.metrics().steps_decode;
+
+    /* A second request whose encoded media item has 4 rows while its rope run spans 10. */
+    auto item = std::make_shared<mm::Item>();
+    item->n_seg = 1;
+    item->seg_rows = 4;
+    item->encoded = true;
+    item->embd.resize(4 * 4, 0);
+    auto req = f.request(24, 4);
+    req->media = std::make_shared<mm::PromptMedia>();
+    req->media->items.push_back(mm::Placed{ item, 4 });
+    mm::RopeLayout::Run run;
+    run.tok = 4; run.n = 10; run.w = 10; run.base = 4; run.item = 0;
+    req->media->rope.runs.push_back(run);
+    const uint64_t bad = f.add(std::move(req));
+
+    int st = RAD_OK;
+    const RadBatch* b1 = nullptr;
+    const std::string log = stderr_of([&] { b1 = f.sch.step(&st); });
+    CHECK(b1 == nullptr);
+    CHECK_EQ(st, RAD_OK);
+    CHECK_EQ((int)f.sch.find(bad)->state, (int)ReqState::Failed);
+    CHECK_EQ(f.sch.find(bad)->finish_reason, std::string("batch_build_failed"));
+    CHECK(!f.kv.has_sequence(bad));
+    CHECK_EQ(f.sch.metrics().steps_prefill, pf0);
+    CHECK_EQ(f.sch.metrics().steps_mixed, mx0);
+    CHECK_EQ(f.sch.metrics().steps_decode, dc0);
+    CHECK(has(log, "row range"));
+
+    /* The healthy request keeps stepping on the next pass. */
+    const RadBatch* b2 = f.sch.step(&st);
+    CHECK_EQ(st, RAD_OK);
+    REQUIRE(b2 != nullptr);
+    CHECK_EQ(b2->n_seq, (int64_t)1);
+    CHECK_EQ((int)f.sch.find(good)->state, (int)ReqState::Running);
+    f.commit_plain(7);
+    CHECK_EQ(f.sch.find(good)->output.size(), 2u);
+}

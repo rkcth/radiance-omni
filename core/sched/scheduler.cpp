@@ -2809,7 +2809,8 @@ bool Scheduler::preempt_wait_overdue(const SchedReq& s) const {
 }
 
 /* ------------------------------------------------------------------ the step */
-const RadBatch* Scheduler::step() {
+const RadBatch* Scheduler::step(int* status) {
+    if (status) *status = RAD_OK;
     std::lock_guard<std::mutex> lk(mu_);
     /* A cycle opens here, so its head depth is chosen here (scheduler.h, draft_cycle). */
     draft_cycle();
@@ -3639,33 +3640,6 @@ const RadBatch* Scheduler::step() {
             if (e.is_prefill && !e.produces_token) mixed_target_prefill_continues_ = true;
     }
 
-    /* Step-shape counters. `steps_mixed` / `steps` shows how often a step carries both kinds of
-     * row. `decode_rows_unspeculated` counts every decode row that took no draft, whatever the
-     * reason (depth 0, an ineligible request, nothing to propose). */
-    switch (plan_.phase) {
-        case RAD_PHASE_PREFILL: ++m_.steps_prefill; break;
-        case RAD_PHASE_MIXED:   ++m_.steps_mixed;   break;
-        default:                ++m_.steps_decode;  break;
-    }
-    if (cfg_.prefill_interleave != 0) {
-        /* Armed only while a prompt continues past this step: after a last chunk nothing is left
-         * to interleave, and holding would only keep the next request out. Nor after a chunk cut
-         * at a chat prompt's history end (plan_chunk): what is left is the generation prompt and
-         * under a quantum of history, a last chunk in all but name, which runs in the next step. */
-        bool continues = false;
-        for (const StepEntry& e : plan_.e) {
-            if (!e.is_prefill || e.produces_token) continue;
-            if (e.req && e.req->history_end > 0 && e.req->output.empty() &&
-                (int64_t)e.ctx_len + e.n_tokens == e.req->history_end / geo_.quantum * geo_.quantum)
-                continue;
-            continues = true;
-        }
-        if (any_pf) interleave_left_ = any_decoding && continues ? interleave_steps() : 0;
-        else if (interleave_left_ > 0) --interleave_left_;
-        if (held_prefill_ > 0) ++m_.steps_held;
-    }
-    for (const StepEntry& e : plan_.e)
-        if (!e.is_prefill && e.n_spec == 0) ++m_.decode_rows_unspeculated;
     plan_.n_seq_decode = n_dec;
     plan_.n_tok_decode = 0;
     for (int64_t i = 0; i < n_dec; ++i) plan_.n_tok_decode += plan_.e[(size_t)i].n_tokens;
@@ -3699,18 +3673,30 @@ const RadBatch* Scheduler::step() {
     }
 
     step_start_ = std::chrono::steady_clock::now();
-    const RadBatch* b = lost_restore ? nullptr : builder_.build(plan_, *kv_, step_);
+    BatchBuilder::BuildFault fault;
+    const RadBatch* b = lost_restore ? nullptr : builder_.build(plan_, *kv_, step_, &fault);
     if (!b) {
         /* Staging failed. Nothing was computed, so nothing is committed and n_computed did not
-         * advance: the next step re-schedules the same chunks on the KV already allocated. The
-         * step is not left open, or the engine would deadlock waiting for its commit.
+         * advance. If the failure belongs to one request (fault.seq != 0), close only that
+         * request with an error so its blocks are released and the remaining requests keep
+         * stepping on the next pass. Otherwise, propagate the step-wide or device error status
+         * to the caller so the step loop does not mistake a failed build for idle.
          *
          * A restore cannot be re-scheduled: the entry consumed its checkpoint slot, and the next
          * step would run on as if the recurrent state were in place. Such a request gives its
          * hit back and returns to the queue for a fresh lookup. */
+        bool closed_offender = false;
         for (StepEntry& e : plan_.e) {
             SchedReq& s = *reqs_[(size_t)e.slot];
             s.entry = -1;
+            if (!lost_restore && fault.status < 0 && fault.seq != 0 &&
+                e.seq == fault.seq && s.req) {
+                close_request(s, ReqState::Failed, "batch_build_failed",
+                              /*defer_free=*/false, /*publish=*/false,
+                              fault.status, fault.why ? fault.why : "step batch build failed");
+                closed_offender = true;
+                continue;
+            }
             if (e.ckpt_restore < 0 || !s.req) continue;
             undo_hit(s);
             drop_card(s);
@@ -3721,8 +3707,39 @@ const RadBatch* Scheduler::step() {
         }
         plan_.reset();
         step_open_ = false;
+        if (!lost_restore && fault.status < 0 && !closed_offender && status)
+            *status = fault.status;
         return nullptr;
     }
+
+    /* Step-shape counters, updated only once the batch exists so failed builds never inflate
+     * them. `steps_mixed` / `steps` shows how often a step carries both kinds of row.
+     * `decode_rows_unspeculated` counts every decode row that took no draft, whatever the reason
+     * (depth 0, an ineligible request, nothing to propose). */
+    switch (plan_.phase) {
+        case RAD_PHASE_PREFILL: ++m_.steps_prefill; break;
+        case RAD_PHASE_MIXED:   ++m_.steps_mixed;   break;
+        default:                ++m_.steps_decode;  break;
+    }
+    if (cfg_.prefill_interleave != 0) {
+        /* Armed only while a prompt continues past this step: after a last chunk nothing is left
+         * to interleave, and holding would only keep the next request out. Nor after a chunk cut
+         * at a chat prompt's history end (plan_chunk): what is left is the generation prompt and
+         * under a quantum of history, a last chunk in all but name, which runs in the next step. */
+        bool continues = false;
+        for (const StepEntry& e : plan_.e) {
+            if (!e.is_prefill || e.produces_token) continue;
+            if (e.req && e.req->history_end > 0 && e.req->output.empty() &&
+                (int64_t)e.ctx_len + e.n_tokens == e.req->history_end / geo_.quantum * geo_.quantum)
+                continue;
+            continues = true;
+        }
+        if (any_pf) interleave_left_ = any_decoding && continues ? interleave_steps() : 0;
+        else if (interleave_left_ > 0) --interleave_left_;
+        if (held_prefill_ > 0) ++m_.steps_held;
+    }
+    for (const StepEntry& e : plan_.e)
+        if (!e.is_prefill && e.n_spec == 0) ++m_.decode_rows_unspeculated;
     ++step_;
     step_open_ = true;
     open_start_ns_.store(step_start_.time_since_epoch().count(), std::memory_order_relaxed);

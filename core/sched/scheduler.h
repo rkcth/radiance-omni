@@ -412,8 +412,10 @@ public:
                              SessionRelease* out);
 
     /* ---------------------------------------------------------- the step path */
-    /* One decision, one batch. Null when there is nothing to run, which is not an error. */
-    const RadBatch* step();
+    /* One decision, one batch. Null when there is nothing to run, which is not an error;
+     * when `status` is given, a step-wide or device build failure writes its error code there
+     * (a per-request build failure closes the offending request and leaves *status RAD_OK). */
+    const RadBatch* step(int* status = nullptr);
 
     /* ---------------------------------------------------- the next step, before this one commits
      *

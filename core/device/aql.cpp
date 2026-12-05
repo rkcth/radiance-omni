@@ -445,7 +445,9 @@ bool init_devices() {
                      "difference where the slot allows it",
                      i, bus);
         }
-        if (g_force_host_kargs.load(std::memory_order_acquire) && !g.dev[(size_t)i].host_kargs) {
+        const char* fhk = std::getenv("RADIANCE_AQL_HOST_KARGS");
+        if ((g_force_host_kargs.load(std::memory_order_acquire) || (fhk && fhk[0] == '1')) &&
+            !g.dev[(size_t)i].host_kargs) {
             g.dev[(size_t)i].host_kargs = true;
             RAD_INFO("device: card %d (%s) keeps kernel arguments in pinned host memory, as a "
                      "test asked", i, bus);
@@ -638,6 +640,11 @@ struct Stream {
      * adds 1 to (in the slot after the argument ring), the blocks of chained kernels issued so
      * far, and whether the last packet on the queue was a chained kernel. */
     uint64_t*       chain_ctr = nullptr;
+    /* Whether launches on this queue may chain. A chained kernel's blocks add to the counter that
+     * follows the argument ring, and a chained prologue waiting on an earlier packet spins on it;
+     * with the ring in pinned host memory every one of those adds and spins crosses the link, so
+     * chaining is off there (RADIANCE_AQL_HOST_CHAIN=1 forces it back on). */
+    bool            chain_ok = false;
     uint64_t        chain_issued = 0;
     /* The blocks issued before the last packet that depends on what precedes it: what a chained
      * kernel played beside that packet (an overlap) waits for, since it reads nothing issued
@@ -1437,7 +1444,7 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     p->completion_signal.handle = 0;
     constexpr uint16_t setup = 3u << HSA_KERNEL_DISPATCH_PACKET_SETUP_DIMENSIONS;
     /* A chained kernel (RadKernelChainFn, named r4dchain*): its record in the slot's tail. */
-    const bool chain = k->chained && rad_dev_chain_enabled() && s->chain_ctr &&
+    const bool chain = k->chained && rad_dev_chain_enabled() && s->chain_ctr && s->chain_ok &&
                        n <= RAD_CHAIN_KARG_OFF;
     if (k->chained) chain_record(s, slot, chain, s->chain_issued);
     const bool bare = chain && chain_bare(s);
@@ -1574,7 +1581,7 @@ struct PlayRun {
          * the tape's copy is shared by every play, and the next step's play may be written while
          * this one runs. */
         const bool chain = r.chain && tape && rad_dev_chain_enabled() && s->chain_ctr &&
-                           r.karg_len <= RAD_CHAIN_KARG_OFF;
+                           s->chain_ok && r.karg_len <= RAD_CHAIN_KARG_OFF;
         /* Cap consecutive unordered packets at kMaxUnorderedRun so reserve() / tape_idle() can
          * prove every earlier packet (including r4d_chain_done's read of R4dChainRec) has
          * completed before its slot is overwritten or its tape freed. */
@@ -1956,6 +1963,10 @@ int a_stream_create(RadStream* out, int high_priority) {
     s->hdp = d.host_kargs ? nullptr : d.hdp_flush;
     s->chain_ctr = reinterpret_cast<uint64_t*>(s->karg + (size_t)(s->mask + 1) * kKargSlot);
     *reinterpret_cast<volatile uint64_t*>(s->chain_ctr) = 0;
+    {
+        const char* hc = std::getenv("RADIANCE_AQL_HOST_CHAIN");
+        s->chain_ok = !d.host_kargs || (hc && hc[0] == '1');
+    }
     host_writes_out(s.get());
     void* bb = nullptr;
     if (hsa_amd_memory_pool_allocate(G().host_fine, kBounceBytes, 0, &bb) != HSA_STATUS_SUCCESS ||
