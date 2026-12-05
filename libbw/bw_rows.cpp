@@ -1201,7 +1201,7 @@ static const RadKernelInfo kBwKernels[] = {
     /* DFlash2 speculative decoding & selection */
     BW_ROW("bw_dflash_conv",            "dflash_conv",            "dflash", "sm_120 DFlash2 grouped causal conv", BW_PRIO_ONLY,       cDflashConv,     bw_rad_dflash_conv,           bw_shape_dflash_conv,           0),
     BW_ROW("bw_dflash_select",          "dflash_select",          "dflash", "sm_120 DFlash2 lattice selector",    BW_PRIO_ONLY,       cDflashSelect,   bw_rad_dflash_select,         bw_shape_dflash_select,         0),
-    BW_ROW("bw_row_topk",               "row_topk",               "select", "sm_120 exact per-row top-R",         BW_PRIO_ONLY,       cRowTopk,        bw_rad_row_topk,              bw_shape_row_topk,              0),
+    BW_ROW_EX("bw_row_topk",            "row_topk",               "select", "sm_120 exact per-row top-R",         BW_PRIO_ONLY,       cRowTopk,        nullptr, bw_rad_row_topk, bw_rad_row_topk_scratch, bw_shape_row_topk, 0),
     BW_ROW("bw_row_topk_merge",         "row_topk_merge",         "select", "sm_120 multi-rank top-R merge",      BW_PRIO_ONLY,       cRowTopkMerge,   bw_rad_row_topk_merge,        bw_shape_row_topk_merge,        0),
     BW_ROW_FULL("bw_logit_rerank_i8",   "logit_rerank",           "select", "sm_120 INT8 head candidate rerank",  BW_PRIO_RERANK_I8,  cLogitRerankI8,  nullptr, bw_rad_logit_rerank_i8, nullptr, bw_rad_layout_i8_logits, bw_rad_relayout_i8_logits, nullptr, bw_rad_unrelayout_i8_logits, 0),
     BW_ROW("bw_logit_rerank_bf16",      "logit_rerank",           "select", "sm_120 BF16 head candidate rerank",  BW_PRIO_ONLY,       cLogitRerank,    bw_rad_logit_rerank_bf16,     nullptr,                        0),

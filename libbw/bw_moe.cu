@@ -1438,14 +1438,488 @@ __global__ __launch_bounds__(128) void bw_moe_gemm_iqr_kernel(
     }
 }
 
-/* Zero-SMEM, zero-barrier decode kernel for moe_gemm_i8a8[_mod4] when T <= 64 (c=1..8):
- *   - Grid: (n_tiles, T) -> parallelizes across ALL active (slot, n_tile) pairs!
- *     At M=1, top_k=8 (Qwen4-35B-A3B): launches 512 CTAs (gate_up) / 1024 CTAs (down) instead of
- *     64/128 CTAs executing 8 experts serially inside a while-loop.
- *   - Threads: 128 = 16 output rows x 8 lanes/row (4 rows per warp).
- *   - Each group=128 block is loaded in ONE coalesced 16B (int4) vector load per lane
- *     (8 lanes x 16B = 128B) + 4x dp4a.s32.s32 + exact 8-lane int32 warp-shuffle reduction
- *     before float scale multiplication (bit-exact IEEE-754 FMA order per group!). */
+struct BwMoeSharedCls {
+    const int8_t*  Wp;
+    const uint8_t* Sp;
+    int64_t        Ke;
+    int64_t        w_rs;
+    int64_t        s_rs;
+    int64_t        fc;
+};
+
+__device__ __forceinline__ BwMoeCls bw_select_moe_cls(
+    const BwMoeCls& c0, const BwMoeCls& c1, const BwMoeCls& c2, const BwMoeCls& c3,
+    int ncls, int q) {
+    if (ncls == 4) {
+        if (q == 0) return c0;
+        if (q == 1) return c1;
+        if (q == 2) return c2;
+        return c3;
+    }
+    return (q == 0) ? c0 : c1;
+}
+
+__device__ __forceinline__ float bw_moe_ld_ws(uint32_t ws_dt, const uint8_t* Sp, int64_t idx) {
+    if (ws_dt == RAD_BF16) {
+        return bw::bf16_to_f32(reinterpret_cast<const uint16_t*>(Sp)[idx]);
+    }
+    return bw::ld_dt(ws_dt, Sp, idx);
+}
+
+/* Inner run-grouped compute + store helper: reads expert weights ONCE across up to RCAP consecutive
+ * tokens sharing the same expert, with 1 or 2 output rows per 8-lane sub-warp (TN_ROWS in {1,2}),
+ * 16B int4 coalesced loads, 4x dp4a, and overlapped scale loads. */
+template <int TN_ROWS, int RCAP>
+__device__ __forceinline__ void bw_moe_i8a8_run_compute_and_store(
+    const void* __restrict__ A, const bw::TensorView& av,
+    const float* __restrict__ As_f32, int64_t as_ls,
+    const int8_t* __restrict__ Wp, const uint8_t* __restrict__ Sp,
+    uint32_t ws_dt, int64_t w_rs, int64_t s_rs,
+    int64_t w_row0, int64_t w_row1, bool has_r2,
+    int64_t nkb, int64_t grp, int n_sub, int ag_shift,
+    int64_t K_max, bool a_contig16, bool w_aligned16, int64_t a_rs,
+    const int32_t* s_arow, const int64_t* s_as_r, int rlen,
+    int sub_lane, unsigned sub_mask,
+    void* __restrict__ Y, const bw::TensorView& yv, int64_t y_rs, int64_t y_cs,
+    int64_t rs, int64_t y_col0, int r) {
+    constexpr int kR2 = (TN_ROWS == 2) ? RCAP : 1;
+    float acc0[RCAP];
+    [[maybe_unused]] float acc1[kR2];
+#pragma unroll
+    for (int m = 0; m < RCAP; ++m) {
+        acc0[m] = 0.0f;
+        if constexpr (TN_ROWS == 2) acc1[m] = 0.0f;
+    }
+
+    int32_t ar_reg[RCAP];
+#pragma unroll
+    for (int m = 0; m < RCAP; ++m) {
+        ar_reg[m] = (m < rlen) ? s_arow[m] : -1;
+    }
+
+    const int8_t* W_row0_p = Wp + w_row0 * w_rs;
+    [[maybe_unused]] const int8_t* W_row1_p = (TN_ROWS == 2 && has_r2) ? (Wp + w_row1 * w_rs) : W_row0_p;
+
+    if (a_contig16 && w_aligned16) {
+        const int8_t* A_base = reinterpret_cast<const int8_t*>(A);
+        for (int64_t kb = 0; kb < nkb; ++kb) {
+            const float ws0 = (sub_lane == 0) ? bw_moe_ld_ws(ws_dt, Sp, w_row0 * s_rs + kb) : 0.0f;
+            [[maybe_unused]] float ws1 = 0.0f;
+            if constexpr (TN_ROWS == 2) {
+                if (has_r2 && sub_lane == 0) ws1 = bw_moe_ld_ws(ws_dt, Sp, w_row1 * s_rs + kb);
+            }
+            int32_t d0[RCAP];
+            [[maybe_unused]] int32_t d1[kR2];
+#pragma unroll
+            for (int m = 0; m < RCAP; ++m) {
+                d0[m] = 0;
+                if constexpr (TN_ROWS == 2) d1[m] = 0;
+            }
+
+            if (n_sub == 1) {
+                const int64_t kbase = kb * grp + sub_lane * 16;
+                const int4 w16a = *reinterpret_cast<const int4*>(W_row0_p + kbase);
+                [[maybe_unused]] int4 w16b {};
+                if constexpr (TN_ROWS == 2) {
+                    if (has_r2) w16b = *reinterpret_cast<const int4*>(W_row1_p + kbase);
+                }
+#pragma unroll
+                for (int m = 0; m < RCAP; ++m) {
+                    if (ar_reg[m] >= 0) {
+                        const int4 a16 = *reinterpret_cast<const int4*>(
+                            A_base + static_cast<int64_t>(ar_reg[m]) * a_rs + kbase);
+                        d0[m] = bw_dp4a_s32(a16.x, w16a.x, d0[m]);
+                        d0[m] = bw_dp4a_s32(a16.y, w16a.y, d0[m]);
+                        d0[m] = bw_dp4a_s32(a16.z, w16a.z, d0[m]);
+                        d0[m] = bw_dp4a_s32(a16.w, w16a.w, d0[m]);
+                        if constexpr (TN_ROWS == 2) {
+                            if (has_r2) {
+                                d1[m] = bw_dp4a_s32(a16.x, w16b.x, d1[m]);
+                                d1[m] = bw_dp4a_s32(a16.y, w16b.y, d1[m]);
+                                d1[m] = bw_dp4a_s32(a16.z, w16b.z, d1[m]);
+                                d1[m] = bw_dp4a_s32(a16.w, w16b.w, d1[m]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int64_t kbase = kb * grp + static_cast<int64_t>(sub) * 128 + sub_lane * 16;
+                    const int4 w16a = *reinterpret_cast<const int4*>(W_row0_p + kbase);
+                    [[maybe_unused]] int4 w16b {};
+                    if constexpr (TN_ROWS == 2) {
+                        if (has_r2) w16b = *reinterpret_cast<const int4*>(W_row1_p + kbase);
+                    }
+#pragma unroll
+                    for (int m = 0; m < RCAP; ++m) {
+                        if (ar_reg[m] >= 0) {
+                            const int4 a16 = *reinterpret_cast<const int4*>(
+                                A_base + static_cast<int64_t>(ar_reg[m]) * a_rs + kbase);
+                            d0[m] = bw_dp4a_s32(a16.x, w16a.x, d0[m]);
+                            d0[m] = bw_dp4a_s32(a16.y, w16a.y, d0[m]);
+                            d0[m] = bw_dp4a_s32(a16.z, w16a.z, d0[m]);
+                            d0[m] = bw_dp4a_s32(a16.w, w16a.w, d0[m]);
+                            if constexpr (TN_ROWS == 2) {
+                                if (has_r2) {
+                                    d1[m] = bw_dp4a_s32(a16.x, w16b.x, d1[m]);
+                                    d1[m] = bw_dp4a_s32(a16.y, w16b.y, d1[m]);
+                                    d1[m] = bw_dp4a_s32(a16.z, w16b.z, d1[m]);
+                                    d1[m] = bw_dp4a_s32(a16.w, w16b.w, d1[m]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            const int64_t as_kb = (kb >> ag_shift) * as_ls;
+#pragma unroll
+            for (int m = 0; m < RCAP; ++m) {
+                if (ar_reg[m] >= 0) {
+                    d0[m] += __shfl_xor_sync(sub_mask, d0[m], 4);
+                    d0[m] += __shfl_xor_sync(sub_mask, d0[m], 2);
+                    d0[m] += __shfl_xor_sync(sub_mask, d0[m], 1);
+                    if constexpr (TN_ROWS == 2) {
+                        if (has_r2) {
+                            d1[m] += __shfl_xor_sync(sub_mask, d1[m], 4);
+                            d1[m] += __shfl_xor_sync(sub_mask, d1[m], 2);
+                            d1[m] += __shfl_xor_sync(sub_mask, d1[m], 1);
+                        }
+                    }
+                    if (sub_lane == 0) {
+                        const float as_v = As_f32[s_as_r[m] + as_kb];
+                        acc0[m] = fmaf(static_cast<float>(d0[m]), as_v * ws0, acc0[m]);
+                        if constexpr (TN_ROWS == 2) {
+                            if (has_r2) acc1[m] = fmaf(static_cast<float>(d1[m]), as_v * ws1, acc1[m]);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        const bool a_c4 = (av.rank == 2 && av.shape[1] == K_max && av.stride[1] == 1 &&
+                           (av.stride[0] & 3) == 0 && (reinterpret_cast<uintptr_t>(A) & 3u) == 0);
+        const bool w_a4 = ((w_rs & 3) == 0) && ((reinterpret_cast<uintptr_t>(Wp) & 3u) == 0);
+        const int8_t* A_base = reinterpret_cast<const int8_t*>(A);
+        auto ld_w4 = [&](const int8_t* wp, int64_t kc) -> int32_t {
+            if (w_a4) return *reinterpret_cast<const int32_t*>(wp + kc);
+            const uint32_t b0 = static_cast<uint8_t>(wp[kc + 0]);
+            const uint32_t b1 = static_cast<uint8_t>(wp[kc + 1]);
+            const uint32_t b2 = static_cast<uint8_t>(wp[kc + 2]);
+            const uint32_t b3 = static_cast<uint8_t>(wp[kc + 3]);
+            return static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        };
+        for (int64_t kb = 0; kb < nkb; ++kb) {
+            const float ws0 = (sub_lane == 0) ? bw_moe_ld_ws(ws_dt, Sp, w_row0 * s_rs + kb) : 0.0f;
+            [[maybe_unused]] float ws1 = 0.0f;
+            if constexpr (TN_ROWS == 2) {
+                if (has_r2 && sub_lane == 0) ws1 = bw_moe_ld_ws(ws_dt, Sp, w_row1 * s_rs + kb);
+            }
+            int32_t d0[RCAP];
+            [[maybe_unused]] int32_t d1[kR2];
+#pragma unroll
+            for (int m = 0; m < RCAP; ++m) {
+                d0[m] = 0;
+                if constexpr (TN_ROWS == 2) d1[m] = 0;
+            }
+            for (int sub = 0; sub < n_sub; ++sub) {
+                const int64_t kbase = kb * grp + static_cast<int64_t>(sub) * 128 + sub_lane * 16;
+#pragma unroll
+                for (int q4 = 0; q4 < 4; ++q4) {
+                    const int64_t kc = kbase + q4 * 4;
+                    const int32_t w4a = ld_w4(W_row0_p, kc);
+                    [[maybe_unused]] int32_t w4b = 0;
+                    if constexpr (TN_ROWS == 2) {
+                        if (has_r2) w4b = ld_w4(W_row1_p, kc);
+                    }
+#pragma unroll
+                    for (int m = 0; m < RCAP; ++m) {
+                        if (ar_reg[m] >= 0) {
+                            const int64_t ar64 = static_cast<int64_t>(ar_reg[m]);
+                            const int32_t a4 = a_contig16
+                                ? *reinterpret_cast<const int32_t*>(A_base + ar64 * a_rs + kc)
+                                : moe_load_a4(A, av, ar64, K_max, kc, a_c4);
+                            d0[m] = bw_dp4a_s32(a4, w4a, d0[m]);
+                            if constexpr (TN_ROWS == 2) {
+                                if (has_r2) d1[m] = bw_dp4a_s32(a4, w4b, d1[m]);
+                            }
+                        }
+                    }
+                }
+            }
+            const int64_t as_kb = (kb >> ag_shift) * as_ls;
+#pragma unroll
+            for (int m = 0; m < RCAP; ++m) {
+                if (ar_reg[m] >= 0) {
+                    d0[m] += __shfl_xor_sync(sub_mask, d0[m], 4);
+                    d0[m] += __shfl_xor_sync(sub_mask, d0[m], 2);
+                    d0[m] += __shfl_xor_sync(sub_mask, d0[m], 1);
+                    if constexpr (TN_ROWS == 2) {
+                        if (has_r2) {
+                            d1[m] += __shfl_xor_sync(sub_mask, d1[m], 4);
+                            d1[m] += __shfl_xor_sync(sub_mask, d1[m], 2);
+                            d1[m] += __shfl_xor_sync(sub_mask, d1[m], 1);
+                        }
+                    }
+                    if (sub_lane == 0) {
+                        const float as_v = As_f32[s_as_r[m] + as_kb];
+                        acc0[m] = fmaf(static_cast<float>(d0[m]), as_v * ws0, acc0[m]);
+                        if constexpr (TN_ROWS == 2) {
+                            if (has_r2) acc1[m] = fmaf(static_cast<float>(d1[m]), as_v * ws1, acc1[m]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (sub_lane == 0) {
+#pragma unroll
+        for (int m = 0; m < RCAP; ++m) {
+            if (m < rlen) {
+                const float v0 = (ar_reg[m] >= 0) ? acc0[m] : 0.0f;
+                bw::st_dt(yv.dtype, Y, (rs + m) * y_rs + (y_col0 + r) * y_cs, v0);
+                if constexpr (TN_ROWS == 2) {
+                    if (has_r2) {
+                        const float v1 = (ar_reg[m] >= 0) ? acc1[m] : 0.0f;
+                        bw::st_dt(yv.dtype, Y, (rs + m) * y_rs + (y_col0 + r + 16) * y_cs, v1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* Run-grouped, zero-spill decode kernel for moe_gemm_i8a8[_mod4] (T <= 256, n_expert <= 512):
+ *   - Precondition: `off[0..n_expert]` is a monotonic prefix sum produced by moe_scatter
+ *     (matching find_expert's precondition).
+ *   - Groups consecutive slots hitting the same expert into run-tiles of height <= kBM (8),
+ *     reading each active expert's weights ONCE across up to 8 tokens!
+ *   - Parallel 128-thread prefix scan over off[0..n_expert] replaces 128x redundant binary
+ *     searches; selected expert descriptor lives in 48B __shared__ (eliminating 224B/thread
+ *     cls_arr[4] local-memory spill!).
+ *   - TN_ROWS=1 (16 rows/CTA) for fy < 1024 (gate_up), TN_ROWS=2 (32 rows/CTA, 2-row ILP
+ *     reusing loaded activations across 2 weight rows) for fy >= 1024 (down). */
+template <int TN_ROWS>
+__global__ __launch_bounds__(128, 4) void bw_moe_gemm_i8a8_run_decode_kernel(
+    const void* __restrict__ A, bw::TensorView av,
+    const void* __restrict__ As, bw::TensorView asv,
+    BwMoeCls c0, BwMoeCls c1, BwMoeCls c2, BwMoeCls c3,
+    uint32_t ws_dt,
+    const void* __restrict__ sorted, bw::TensorView sv,
+    const void* __restrict__ off, bw::TensorView offv,
+    void* __restrict__ Y, bw::TensorView yv, int64_t y_rs,
+    int64_t T, int64_t AR, int64_t N_out, int64_t K_max, int32_t n_expert, int64_t top_k,
+    int64_t parts, int64_t grp, int ncls, int sorted_a, int ag_shift,
+    bool a_contig16, int64_t a_rs, bool off_i32_contig) {
+    constexpr int kBM  = 8;
+    constexpr int kTN  = 16 * TN_ROWS;
+    constexpr int kNpt = 4; /* 128 * 4 = 512 >= n_expert */
+
+    const int64_t rt_global = static_cast<int64_t>(blockIdx.x);
+    const int64_t fy        = N_out / parts;
+    const int64_t f_tiles   = (fy + kTN - 1) / kTN;
+    if (rt_global >= parts * f_tiles) return;
+
+    const int tid      = threadIdx.x;
+    const int wid      = tid >> 5;
+    const int lane     = tid & 31;
+    const int r        = tid >> 3; /* 0..15 sub-warp index */
+    const int sub_lane = tid & 7;  /* 0..7 lane along 128B K group */
+
+    const int64_t pp       = (parts > 1) ? (rt_global / f_tiles) : 0;
+    const int64_t lt       = (parts > 1) ? (rt_global % f_tiles) : rt_global;
+    const int64_t y_col0   = pp * fy + lt * kTN;
+    const int     y_n_live = static_cast<int>((lt * kTN + kTN <= fy) ? kTN : (fy - lt * kTN));
+    const int64_t y_cs     = bw::laststride(yv);
+
+    auto ld_off_clamped = [&](int32_t idx) -> int32_t {
+        const int64_t raw = off_i32_contig
+            ? static_cast<int64_t>(static_cast<const int32_t*>(off)[idx])
+            : bw::ld_int(offv.dtype, off, bw::offlin(offv, idx));
+        if (raw <= 0) return 0;
+        if (raw >= T) return static_cast<int32_t>(T);
+        return static_cast<int32_t>(raw);
+    };
+
+    /* Dedicated trailing block zeroes rows past off[n_expert] (dropped/protected slots). */
+    if (blockIdx.y == gridDim.y - 1) {
+        const int32_t off0 = ld_off_clamped(0);
+        const int32_t offN = ld_off_clamped(n_expert);
+        const int32_t live_end = (offN > off0) ? offN : off0;
+        if (live_end < static_cast<int32_t>(T)) {
+            const int64_t n_rows = T - static_cast<int64_t>(live_end);
+            for (int64_t idx = tid; idx < n_rows * y_n_live; idx += 128) {
+                const int64_t rr = static_cast<int64_t>(live_end) + (idx / y_n_live);
+                const int64_t cc = idx % y_n_live;
+                bw::st_dt(yv.dtype, Y, rr * y_rs + (y_col0 + cc) * y_cs, 0.0f);
+            }
+        }
+        return;
+    }
+
+    /* Parallel 128-thread scan of off[0..n_expert] to map blockIdx.y -> (expert, rs, rlen). */
+    int32_t ov[kNpt + 1];
+#pragma unroll
+    for (int k = 0; k <= kNpt; ++k) {
+        const int32_t x = tid * kNpt + k;
+        ov[k] = (x <= n_expert) ? ld_off_clamped(x) : static_cast<int32_t>(T);
+    }
+    int32_t nt[kNpt];
+    int32_t cnt = 0;
+#pragma unroll
+    for (int k = 0; k < kNpt; ++k) {
+        const int32_t e_idx = tid * kNpt + k;
+        const int32_t len   = (e_idx < n_expert && ov[k + 1] > ov[k]) ? (ov[k + 1] - ov[k]) : 0;
+        nt[k] = (len > 0) ? ((len + kBM - 1) / kBM) : 0;
+        cnt += nt[k];
+    }
+
+    __shared__ int32_t        s_warp_tot[4];
+    __shared__ int32_t        s_e;
+    __shared__ int32_t        s_run0;
+    __shared__ int32_t        s_rlen;
+    __shared__ int32_t        s_arow[kBM];
+    __shared__ int64_t        s_as_r[kBM];
+    __shared__ BwMoeSharedCls s_cl;
+
+    const int32_t inc = warp_incl_scan_i32(cnt, lane);
+    if (lane == 31) s_warp_tot[wid] = inc;
+    __syncthreads();
+
+    int32_t before = inc - cnt;
+    int32_t total_tiles = 0;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const int32_t wt = s_warp_tot[w];
+        if (w < wid) before += wt;
+        total_tiles += wt;
+    }
+
+    const int32_t j = static_cast<int32_t>(blockIdx.y);
+    if (j >= total_tiles) return; /* block-uniform early exit */
+
+    if (j >= before && j < before + cnt) {
+        int32_t rem = j - before;
+#pragma unroll
+        for (int k = 0; k < kNpt; ++k) {
+            if (rem < nt[k]) {
+                const int32_t rs_f = ov[k] + rem * kBM;
+                const int32_t re_f = (rs_f + kBM < ov[k + 1]) ? (rs_f + kBM) : ov[k + 1];
+                s_e    = tid * kNpt + k;
+                s_run0 = rs_f;
+                s_rlen = re_f - rs_f;
+                break;
+            }
+            rem -= nt[k];
+        }
+    }
+    __syncthreads();
+
+    const int32_t e    = s_e;
+    const int64_t rs   = static_cast<int64_t>(s_run0);
+    const int     rlen = s_rlen;
+    const int64_t n_ag_max = (K_max / grp) >> ag_shift;
+
+    if (tid == 0) {
+        const int q      = (ncls == 4) ? (e & 3) : (e & 1);
+        const int64_t ix = (ncls == 4) ? (e >> 2) : (e >> 1);
+        const BwMoeCls cl = bw_select_moe_cls(c0, c1, c2, c3, ncls, q);
+        s_cl.Wp   = reinterpret_cast<const int8_t*>(wtab_ptr(cl.w, cl.w_s0, ix));
+        s_cl.Sp   = wtab_ptr(cl.s, cl.s_s0, ix);
+        s_cl.Ke   = cl.K;
+        s_cl.w_rs = cl.w_rs;
+        s_cl.s_rs = cl.s_rs;
+        s_cl.fc   = cl.fc;
+    }
+    if (tid < rlen) {
+        const int64_t row_i = rs + tid;
+        const int64_t flat  = bw::ld_int(sv.dtype, sorted, bw::offlin(sv, row_i));
+        int32_t ar = -1;
+        if (flat >= 0) {
+            const int64_t tok = sorted_a ? row_i : (flat / top_k);
+            if (tok >= 0 && tok < AR) ar = static_cast<int32_t>(tok);
+        }
+        s_arow[tid] = ar;
+        s_as_r[tid] = (ar >= 0) ? bw::rowoff(asv, static_cast<int64_t>(ar), n_ag_max) : 0;
+    }
+    __syncthreads();
+
+    const int64_t cl_fc = s_cl.fc;
+    if (lt * kTN >= cl_fc) {
+        for (int idx = tid; idx < rlen * y_n_live; idx += 128) {
+            const int m = idx / y_n_live;
+            const int c = idx % y_n_live;
+            bw::st_dt(yv.dtype, Y, (rs + m) * y_rs + (y_col0 + c) * y_cs, 0.0f);
+        }
+        return;
+    }
+
+    const int n_live = static_cast<int>((lt * kTN + kTN <= cl_fc) ? kTN : (cl_fc - lt * kTN));
+    if (r >= n_live) {
+        if (sub_lane == 0) {
+            for (int m = 0; m < rlen; ++m) {
+                if (r < y_n_live)
+                    bw::st_dt(yv.dtype, Y, (rs + m) * y_rs + (y_col0 + r) * y_cs, 0.0f);
+                if constexpr (TN_ROWS == 2) {
+                    if (r + 16 < y_n_live)
+                        bw::st_dt(yv.dtype, Y, (rs + m) * y_rs + (y_col0 + r + 16) * y_cs, 0.0f);
+                }
+            }
+        }
+        return;
+    }
+
+    const bool has_r2 = (TN_ROWS == 2) ? (r + 16 < n_live) : false;
+    if constexpr (TN_ROWS == 2) {
+        if (!has_r2 && (r + 16 < y_n_live) && sub_lane == 0) {
+            for (int m = 0; m < rlen; ++m) {
+                bw::st_dt(yv.dtype, Y, (rs + m) * y_rs + (y_col0 + r + 16) * y_cs, 0.0f);
+            }
+        }
+    }
+
+    const int8_t*  Wp   = s_cl.Wp;
+    const uint8_t* Sp   = s_cl.Sp;
+    const int64_t  nkb  = s_cl.Ke / grp;
+    const int64_t  w_rs = s_cl.w_rs;
+    const int64_t  s_rs = s_cl.s_rs;
+    const int      n_sub = (grp == 256) ? 2 : 1;
+    const bool     w_aligned16 = ((w_rs & 15) == 0) && ((reinterpret_cast<uintptr_t>(Wp) & 15u) == 0);
+    const int64_t  w_row0 = pp * cl_fc + lt * kTN + r;
+    const int64_t  w_row1 = (TN_ROWS == 2 && has_r2) ? (w_row0 + 16) : w_row0;
+    const float*   As_f32 = static_cast<const float*>(As);
+    const int64_t  as_ls  = bw::laststride(asv);
+    const unsigned sub_mask = 0xFFu << ((r & 3) * 8);
+
+    if (rlen == 1) {
+        bw_moe_i8a8_run_compute_and_store<TN_ROWS, 1>(
+            A, av, As_f32, as_ls, Wp, Sp, ws_dt, w_rs, s_rs,
+            w_row0, w_row1, has_r2, nkb, grp, n_sub, ag_shift,
+            K_max, a_contig16, w_aligned16, a_rs, s_arow, s_as_r, rlen,
+            sub_lane, sub_mask, Y, yv, y_rs, y_cs, rs, y_col0, r);
+    } else if (rlen == 2) {
+        bw_moe_i8a8_run_compute_and_store<TN_ROWS, 2>(
+            A, av, As_f32, as_ls, Wp, Sp, ws_dt, w_rs, s_rs,
+            w_row0, w_row1, has_r2, nkb, grp, n_sub, ag_shift,
+            K_max, a_contig16, w_aligned16, a_rs, s_arow, s_as_r, rlen,
+            sub_lane, sub_mask, Y, yv, y_rs, y_cs, rs, y_col0, r);
+    } else if (rlen <= 4) {
+        bw_moe_i8a8_run_compute_and_store<TN_ROWS, 4>(
+            A, av, As_f32, as_ls, Wp, Sp, ws_dt, w_rs, s_rs,
+            w_row0, w_row1, has_r2, nkb, grp, n_sub, ag_shift,
+            K_max, a_contig16, w_aligned16, a_rs, s_arow, s_as_r, rlen,
+            sub_lane, sub_mask, Y, yv, y_rs, y_cs, rs, y_col0, r);
+    } else {
+        bw_moe_i8a8_run_compute_and_store<TN_ROWS, 8>(
+            A, av, As_f32, as_ls, Wp, Sp, ws_dt, w_rs, s_rs,
+            w_row0, w_row1, has_r2, nkb, grp, n_sub, ag_shift,
+            K_max, a_contig16, w_aligned16, a_rs, s_arow, s_as_r, rlen,
+            sub_lane, sub_mask, Y, yv, y_rs, y_cs, rs, y_col0, r);
+    }
+}
+
+/* Fallback per-slot zero-spill decode kernel for moe_gemm_i8a8[_mod4] when n_expert > 512, T <= 64. */
 __global__ __launch_bounds__(128, 8) void bw_moe_gemm_i8a8_decode_kernel(
     const void* __restrict__ A, bw::TensorView av,
     const void* __restrict__ As, bw::TensorView asv,
@@ -1475,14 +1949,36 @@ __global__ __launch_bounds__(128, 8) void bw_moe_gemm_i8a8_decode_kernel(
     const int     y_n_live = static_cast<int>((lt * 16 + 16 <= fy) ? 16 : (fy - lt * 16));
     const int64_t y_cs     = bw::laststride(yv);
 
-    const int64_t flat = bw::ld_int(sv.dtype, sorted, bw::offlin(sv, i));
-    int32_t e  = -1;
-    int64_t ar = -1;
-    if (flat >= 0) {
-        const int32_t ex  = find_expert(off, offv, n_expert, static_cast<int32_t>(i));
-        const int64_t tok = sorted_a ? i : (flat / top_k);
-        if (ex >= 0 && tok >= 0 && tok < AR) { e = ex; ar = tok; }
+    __shared__ int32_t        s_e;
+    __shared__ int64_t        s_ar;
+    __shared__ BwMoeSharedCls s_cl;
+    if (tid == 0) {
+        const int64_t flat = bw::ld_int(sv.dtype, sorted, bw::offlin(sv, i));
+        int32_t ex_out = -1;
+        int64_t ar_out = -1;
+        if (flat >= 0) {
+            const int32_t ex  = find_expert(off, offv, n_expert, static_cast<int32_t>(i));
+            const int64_t tok = sorted_a ? i : (flat / top_k);
+            if (ex >= 0 && tok >= 0 && tok < AR) { ex_out = ex; ar_out = tok; }
+        }
+        s_e  = ex_out;
+        s_ar = ar_out;
+        if (ex_out >= 0) {
+            const int q      = (ncls == 4) ? (ex_out & 3) : (ex_out & 1);
+            const int64_t ix = (ncls == 4) ? (ex_out >> 2) : (ex_out >> 1);
+            const BwMoeCls cl = bw_select_moe_cls(c0, c1, c2, c3, ncls, q);
+            s_cl.Wp   = reinterpret_cast<const int8_t*>(wtab_ptr(cl.w, cl.w_s0, ix));
+            s_cl.Sp   = wtab_ptr(cl.s, cl.s_s0, ix);
+            s_cl.Ke   = cl.K;
+            s_cl.w_rs = cl.w_rs;
+            s_cl.s_rs = cl.s_rs;
+            s_cl.fc   = cl.fc;
+        }
     }
+    __syncthreads();
+
+    const int32_t e  = s_e;
+    const int64_t ar = s_ar;
 
     if (e < 0) {
         if (sub_lane == 0 && r < y_n_live) {
@@ -1492,32 +1988,28 @@ __global__ __launch_bounds__(128, 8) void bw_moe_gemm_i8a8_decode_kernel(
         return;
     }
 
-    BwMoeCls cls_arr[4] = { c0, c1, c2, c3 };
-    const int q = (ncls == 4) ? (e & 3) : (e & 1);
-    const int64_t ix = (ncls == 4) ? (e >> 2) : (e >> 1);
-    const BwMoeCls& cl = cls_arr[q];
-
-    if (lt * 16 >= cl.fc) {
+    const int64_t cl_fc = s_cl.fc;
+    if (lt * 16 >= cl_fc) {
         if (sub_lane == 0 && r < y_n_live)
             bw::st_dt(yv.dtype, Y, i * y_rs + (y_col0 + r) * y_cs, 0.0f);
         return;
     }
 
-    const int n_live = static_cast<int>((lt * 16 + 16 <= cl.fc) ? 16 : (cl.fc - lt * 16));
+    const int n_live = static_cast<int>((lt * 16 + 16 <= cl_fc) ? 16 : (cl_fc - lt * 16));
     if (r >= n_live) {
         if (sub_lane == 0 && r < y_n_live)
             bw::st_dt(yv.dtype, Y, i * y_rs + (y_col0 + r) * y_cs, 0.0f);
         return;
     }
 
-    const int64_t w_row = pp * cl.fc + lt * 16 + r;
-    const int8_t* Wp    = reinterpret_cast<const int8_t*>(wtab_ptr(cl.w, cl.w_s0, ix));
-    const uint8_t* Sp   = wtab_ptr(cl.s, cl.s_s0, ix);
-    const int64_t Ke    = cl.K;
-    const int64_t nkb   = Ke / grp;
-    const int64_t w_rs  = cl.w_rs;
-    const int64_t s_rs  = cl.s_rs;
-    const int     n_sub = (grp == 256) ? 2 : 1;
+    const int64_t  w_row = pp * cl_fc + lt * 16 + r;
+    const int8_t*  Wp    = s_cl.Wp;
+    const uint8_t* Sp    = s_cl.Sp;
+    const int64_t  Ke    = s_cl.Ke;
+    const int64_t  nkb   = Ke / grp;
+    const int64_t  w_rs  = s_cl.w_rs;
+    const int64_t  s_rs  = s_cl.s_rs;
+    const int      n_sub = (grp == 256) ? 2 : 1;
 
     const int64_t n_ag_max = (K_max / grp) >> ag_shift;
     const int64_t as_r     = bw::rowoff(asv, ar, n_ag_max);
@@ -1565,8 +2057,8 @@ __global__ __launch_bounds__(128, 8) void bw_moe_gemm_i8a8_decode_kernel(
             }
         }
     } else {
-        const bool a_c4 = a_contig16 || (av.rank == 2 && av.shape[1] == K_max && av.stride[1] == 1 &&
-                                         (av.stride[0] & 3) == 0 && (reinterpret_cast<uintptr_t>(A) & 3u) == 0);
+        const bool a_c4 = (av.rank == 2 && av.shape[1] == K_max && av.stride[1] == 1 &&
+                           (av.stride[0] & 3) == 0 && (reinterpret_cast<uintptr_t>(A) & 3u) == 0);
         for (int64_t kb = 0; kb < nkb; ++kb) {
             int32_t dot = 0;
             for (int sub = 0; sub < n_sub; ++sub) {
@@ -1574,7 +2066,9 @@ __global__ __launch_bounds__(128, 8) void bw_moe_gemm_i8a8_decode_kernel(
 #pragma unroll
                 for (int q4 = 0; q4 < 4; ++q4) {
                     const int64_t kc = kbase + q4 * 4;
-                    const int32_t a4 = moe_load_a4(A, av, ar, K_max, kc, a_c4);
+                    const int32_t a4 = a_contig16
+                        ? *reinterpret_cast<const int32_t*>(A_row_p + kc)
+                        : moe_load_a4(A, av, ar, K_max, kc, a_c4);
                     int32_t w4 = 0;
                     if (((w_rs & 3) == 0) && ((reinterpret_cast<uintptr_t>(Wp) & 3u) == 0)) {
                         w4 = *reinterpret_cast<const int32_t*>(W_row_p + kc);
@@ -2559,15 +3053,51 @@ static int bw_moe_gemm_i8a8_impl(const RadArgs* a, int ncls, RadStream s) {
         rad_tensor_numel(sorted) < T || rad_tensor_numel(off) < n_expert + 1)
         return RAD_E_SHAPE;
 
+    int64_t a_unif_ld = K_max;
+    const bool a_unif = bw::is_uniform_2d(A, K_max, &a_unif_ld);
     const bool a_contig = (A->rank == 2 && A->shape[1] == K_max && A->stride[1] == 1 &&
                            (A->stride[0] & 3) == 0 && (reinterpret_cast<uintptr_t>(A->data) & 3u) == 0);
-    const bool a_contig16 = (A->rank == 2 && A->shape[1] == K_max && A->stride[1] == 1 &&
-                             (A->stride[0] & 15) == 0 && (reinterpret_cast<uintptr_t>(A->data) & 15u) == 0);
+    const bool a_contig16 = a_unif && ((a_unif_ld & 15) == 0) &&
+                            ((reinterpret_cast<uintptr_t>(A->data) & 15u) == 0);
+    const bool off_i32_contig = (off->dtype == RAD_I32 && off->rank == 1 && off->stride[0] == 1);
     const int64_t y_rs  = bw::row_stride(Y, N_out);
     const int64_t fy = N_out / parts;
     const int64_t n_tiles = parts * ((fy + 15) / 16);
 
     bw::drain_stale_error("bw_moe_gemm_i8a8");
+    if (T <= 256 && n_expert <= kMaxRouterExpert && (grp == 128 || grp == 256)) {
+        constexpr int64_t kBM = 8;
+        const int64_t max_run_tiles = std::min<int64_t>(T, n_expert + (T - 1) / kBM);
+        const int64_t grid_y = max_run_tiles + 1; /* +1 trailing zeroing block */
+        if (fy >= 1024) {
+            const int64_t n_tiles32 = parts * ((fy + 31) / 32);
+            if (n_tiles32 > 0 && n_tiles32 <= 0x7FFFFFFFLL && grid_y <= 65535) {
+                const dim3 grid(static_cast<unsigned>(n_tiles32), static_cast<unsigned>(grid_y));
+                bw_moe_gemm_i8a8_run_decode_kernel<2><<<grid, 128, 0, bw::to_cuda_stream(s)>>>(
+                    A->data, bw::make_view(A), As->data, bw::make_view(As),
+                    cls[0], cls[1], cls[2], cls[3], ws_dt,
+                    sorted->data, bw::make_view(sorted), off->data, bw::make_view(off),
+                    Y->data, bw::make_view(Y), y_rs,
+                    T, AR, N_out, K_max, static_cast<int32_t>(n_expert), top_k,
+                    parts, grp, ncls, sorted_a, ag_shift,
+                    a_contig16, a_unif_ld, off_i32_contig);
+                return bw::check_cuda(cudaGetLastError());
+            }
+        } else {
+            if (n_tiles > 0 && n_tiles <= 0x7FFFFFFFLL && grid_y <= 65535) {
+                const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(grid_y));
+                bw_moe_gemm_i8a8_run_decode_kernel<1><<<grid, 128, 0, bw::to_cuda_stream(s)>>>(
+                    A->data, bw::make_view(A), As->data, bw::make_view(As),
+                    cls[0], cls[1], cls[2], cls[3], ws_dt,
+                    sorted->data, bw::make_view(sorted), off->data, bw::make_view(off),
+                    Y->data, bw::make_view(Y), y_rs,
+                    T, AR, N_out, K_max, static_cast<int32_t>(n_expert), top_k,
+                    parts, grp, ncls, sorted_a, ag_shift,
+                    a_contig16, a_unif_ld, off_i32_contig);
+                return bw::check_cuda(cudaGetLastError());
+            }
+        }
+    }
     if (T <= 64 && (grp == 128 || grp == 256) && n_tiles > 0 && n_tiles <= 0x7FFFFFFFLL) {
         const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(T));
         bw_moe_gemm_i8a8_decode_kernel<<<grid, 128, 0, bw::to_cuda_stream(s)>>>(
@@ -2577,7 +3107,7 @@ static int bw_moe_gemm_i8a8_impl(const RadArgs* a, int ncls, RadStream s) {
             Y->data, bw::make_view(Y), y_rs,
             T, AR, N_out, K_max, static_cast<int32_t>(n_expert), top_k,
             parts, grp, ncls, sorted_a, ag_shift,
-            a_contig16, A->rank == 2 ? A->stride[0] : K_max);
+            a_contig16, a_unif_ld);
         return bw::check_cuda(cudaGetLastError());
     }
 

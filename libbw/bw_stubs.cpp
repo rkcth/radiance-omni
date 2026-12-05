@@ -212,6 +212,7 @@ extern "C" __attribute__((weak)) int64_t bw_rad_gemm_scratch(const RadArgs*) { r
 extern "C" __attribute__((weak)) int64_t bw_rad_gemm_iqr_scratch(const RadArgs*) { return 0; }
 extern "C" __attribute__((weak)) int64_t bw_rad_hc_read_scratch(const RadArgs*) { return 0; }
 extern "C" __attribute__((weak)) int64_t bw_rad_mtp_enter_scratch(const RadArgs*) { return 0; }
+extern "C" __attribute__((weak)) int64_t bw_rad_row_topk_scratch(const RadArgs*) { return 0; }
 extern "C" __attribute__((weak)) int64_t bw_rad_moe_gather_scratch(const RadArgs*) { return 0; }
 extern "C" __attribute__((weak)) int64_t bw_rad_attn_paged_scratch(const RadArgs*) { return 0; }
 extern "C" __attribute__((weak)) int64_t bw_rad_mla_attn_scratch(const RadArgs*) { return 0; }

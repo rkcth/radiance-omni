@@ -3729,6 +3729,173 @@ void test_dflash(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream_t s
         }
     }
 
+    /* B3-B5: preserve global g_rng across new tests so downstream test seeds stay deterministic. */
+    {
+        const uint32_t saved_rng_b35 = g_rng;
+        g_rng = 0x5A17C0DEu;
+
+    /* B3. row_topk 2-stage multi-CTA BF16 (N=16384, R=8) with ties, single-lane clustering,
+     * NaNs, -INF, vocab_off, and pairs bit-exactness. */
+    {
+        const int64_t M = 3, N = 16384, R = 8, voff = 4096;
+        std::vector<uint16_t> hx(M * N);
+        for (int64_t i = 0; i < M * N; ++i)
+            hx[static_cast<size_t>(i)] = rad_f32_to_bf16(rand_f32(4.0f));
+        /* Row 0: col 0 finite + exact cross-chunk ties + NaN + -INF */
+        hx[0 * N + 0]     = rad_f32_to_bf16(1.0f);
+        hx[0 * N + 17]    = rad_f32_to_bf16(9.5f);
+        hx[0 * N + 8199]  = rad_f32_to_bf16(9.5f);
+        hx[0 * N + 16380] = rad_f32_to_bf16(9.5f);
+        hx[0 * N + 500]   = 0x7FC0u; /* BF16 NaN -> excluded */
+        hx[0 * N + 1234]  = 0xFF80u; /* BF16 -INF */
+        /* Row 1: all top-8 clustered inside lane 0's single uint4 load of chunk 0 (cols 0..7)! */
+        for (int64_t k = 0; k < 8; ++k)
+            hx[1 * N + k] = rad_f32_to_bf16(20.0f - static_cast<float>(k) * 0.25f);
+        /* Row 2: fewer than R non-NaN elements (checked directly against exact expected output
+         * because libref topk_next does not skip NaN at col 0). */
+        for (int64_t j = 0; j < N; ++j) hx[2 * N + j] = 0x7FC0u;
+        hx[2 * N + 42]   = rad_f32_to_bf16(-3.0f);
+        hx[2 * N + 9001] = 0xFF80u; /* BF16 -INF */
+        std::vector<int32_t>  hi_ref(M * R), hi_bw(M * R);
+        std::vector<float>    hv_ref(M * R), hv_bw(M * R);
+        std::vector<uint32_t> hp_ref(M * 2 * R), hp_bw(M * 2 * R);
+        /* Run libref on rows 0..1 (finite col 0), and check row 2 directly against exact expected. */
+        RadParam p2[] = { P_I("M", 2), P_I("N", N), P_I("R", R), P_I("vocab_off", voff), P_S("dtype", "bf16") };
+        RadTensor rt2[] = { make_2d(hx.data(), RAD_BF16, 2, N), make_2d(hi_ref.data(), RAD_I32, 2, R),
+                            make_2d(hv_ref.data(), RAD_F32, 2, R), make_3d(hp_ref.data(), RAD_F32, 2, R, 2) };
+        RadArgs ra2 { rt2, 4, p2, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "row_topk", ra2);
+        RadParam p[] = { P_I("M", M), P_I("N", N), P_I("R", R), P_I("vocab_off", voff), P_S("dtype", "bf16") };
+        RadTensor rt[] = { make_2d(hx.data(), RAD_BF16, M, N), make_2d(hi_ref.data(), RAD_I32, M, R),
+                           make_2d(hv_ref.data(), RAD_F32, M, R), make_3d(hp_ref.data(), RAD_F32, M, R, 2) };
+        RadArgs ra { rt, 4, p, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        const RadKernelInfo* ktk = bw.find_kernel("bw_row_topk");
+        const int64_t sc_b = (ktk && ktk->scratch) ? ktk->scratch(&ra) : 0;
+        if (g_dry_run) {
+            report("row_topk(2stage_bf16,N=16384,R=8)[dry]", "row_topk", ok && (ktk != nullptr), 0.0, 0.0);
+        } else {
+            DevBuf dx(M * N * 2), di(M * R * 4), dv(M * R * 4), dp(M * 2 * R * 4),
+                   dsc(static_cast<size_t>(sc_b > 0 ? sc_b : 64));
+            ok = ok && (sc_b > 0) && dx.upload(hx.data());
+            RadTensor bt[] = { make_2d(dx.ptr, RAD_BF16, M, N), make_2d(di.ptr, RAD_I32, M, R),
+                               make_2d(dv.ptr, RAD_F32, M, R), make_3d(dp.ptr, RAD_F32, M, R, 2) };
+            RadArgs ba { bt, 4, p, 5, dsc.ptr, sc_b, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_row_topk", ba, s) &&
+                 di.download(hi_bw.data()) && dv.download(hv_bw.data()) && dp.download(hp_bw.data());
+            /* Populate exact expected row 2 into *_ref so one uniform bit-exact check covers all 3 rows! */
+            const int32_t exp_i[8] = { static_cast<int32_t>(voff + 42), static_cast<int32_t>(voff + 9001),
+                                       -1, -1, -1, -1, -1, -1 };
+            const float   exp_v[8] = { -3.0f, -INFINITY, -INFINITY, -INFINITY,
+                                       -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+            for (int64_t r = 0; r < R; ++r) {
+                hi_ref[2 * R + r] = exp_i[r];
+                hv_ref[2 * R + r] = exp_v[r];
+                uint32_t id_bits = 0, val_bits = 0;
+                std::memcpy(&id_bits, &exp_i[r], 4);
+                std::memcpy(&val_bits, &exp_v[r], 4);
+                hp_ref[(2 * R + r) * 2 + 0] = id_bits;
+                hp_ref[(2 * R + r) * 2 + 1] = val_bits;
+            }
+            const bool eq = (hi_ref == hi_bw) &&
+                            (std::memcmp(hv_ref.data(), hv_bw.data(), hv_ref.size() * 4) == 0) &&
+                            (hp_ref == hp_bw);
+            report("row_topk(2stage_bf16,N=16384,R=8)", "row_topk", ok && eq, eq ? 0.0 : 1.0, 0.0);
+        }
+    }
+
+    /* B4. row_topk 2-stage multi-CTA F32 (M=1, odd N=16387 tail, R=16, -0.0f/+0.0f bit-exactness) */
+    {
+        const int64_t M = 1, N = 16387, R = 16, voff = 0;
+        std::vector<float> hx(M * N, -10.0f);
+        for (int64_t i = 0; i < N; ++i) hx[static_cast<size_t>(i)] = -5.0f - std::fabs(rand_f32(3.0f));
+        hx[5]     = -0.0f;
+        hx[9]     = +0.0f;
+        hx[16385] = +0.0f; /* in scalar tail past v1<<2! */
+        hx[16386] = 1.25f; /* last element in scalar tail! */
+        std::vector<int32_t>  hi_ref(M * R), hi_bw(M * R);
+        std::vector<float>    hv_ref(M * R), hv_bw(M * R);
+        std::vector<uint32_t> hp_ref(M * 2 * R), hp_bw(M * 2 * R);
+        RadParam p[] = { P_I("M", M), P_I("N", N), P_I("R", R), P_I("vocab_off", voff), P_S("dtype", "f32") };
+        RadTensor rt[] = { make_2d(hx.data(), RAD_F32, M, N), make_2d(hi_ref.data(), RAD_I32, M, R),
+                           make_2d(hv_ref.data(), RAD_F32, M, R), make_3d(hp_ref.data(), RAD_F32, M, R, 2) };
+        RadArgs ra { rt, 4, p, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "row_topk", ra);
+        const RadKernelInfo* ktk = bw.find_kernel("bw_row_topk");
+        const int64_t sc_b = (ktk && ktk->scratch) ? ktk->scratch(&ra) : 0;
+        if (g_dry_run) {
+            report("row_topk(2stage_f32,N=16387,R=16)[dry]", "row_topk", ok && (ktk != nullptr), 0.0, 0.0);
+        } else {
+            DevBuf dx(M * N * 4), di(M * R * 4), dv(M * R * 4), dp(M * 2 * R * 4),
+                   dsc(static_cast<size_t>(sc_b > 0 ? sc_b : 64));
+            ok = ok && (sc_b > 0) && dx.upload(hx.data());
+            RadTensor bt[] = { make_2d(dx.ptr, RAD_F32, M, N), make_2d(di.ptr, RAD_I32, M, R),
+                               make_2d(dv.ptr, RAD_F32, M, R), make_3d(dp.ptr, RAD_F32, M, R, 2) };
+            RadArgs ba { bt, 4, p, 5, dsc.ptr, sc_b, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_row_topk", ba, s) &&
+                 di.download(hi_bw.data()) && dv.download(hv_bw.data()) && dp.download(hp_bw.data());
+            const bool eq = (hi_ref == hi_bw) &&
+                            (std::memcmp(hv_ref.data(), hv_bw.data(), hv_ref.size() * 4) == 0) &&
+                            (hp_ref == hp_bw);
+            report("row_topk(2stage_f32,N=16387,R=16)", "row_topk", ok && eq, eq ? 0.0 : 1.0, 0.0);
+        }
+    }
+
+    /* B5. row_topk 2-stage BF16 PT=32 (M=4 padded 16B row stride x_ld=16392 for odd N=16389 tail,
+     * R=24, +INF, and real regime-breakpoint M=5->4 scratch monotonicity at N=65536 + f16==0)! */
+    {
+        const int64_t M = 4, N = 16389, x_ld = (N + 7) & ~7LL, R = 24, voff = 0;
+        /* Poison trailing stride padding [N..x_ld) with +INF to catch any hypothetical OOB read! */
+        std::vector<uint16_t> hx(M * x_ld, 0x7F80u);
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t j = 0; j < N; ++j)
+                hx[static_cast<size_t>(m * x_ld + j)] = rad_f32_to_bf16(rand_f32(3.0f));
+        hx[0 * x_ld + 16388] = 0x7F80u; /* +INF in odd BF16 scalar tail! */
+        hx[1 * x_ld + 0]     = 0x7F80u;
+        hx[1 * x_ld + 8192]  = 0x7F80u; /* +INF tie across chunks */
+        std::vector<int32_t>  hi_ref(M * R), hi_bw(M * R);
+        std::vector<float>    hv_ref(M * R), hv_bw(M * R);
+        std::vector<uint32_t> hp_ref(M * 2 * R), hp_bw(M * 2 * R);
+        RadParam p[] = { P_I("M", M), P_I("N", N), P_I("R", R), P_I("vocab_off", voff), P_S("dtype", "bf16") };
+        RadTensor tx_ref = make_2d(hx.data(), RAD_BF16, M, N); tx_ref.stride[0] = x_ld;
+        RadTensor rt[] = { tx_ref, make_2d(hi_ref.data(), RAD_I32, M, R),
+                           make_2d(hv_ref.data(), RAD_F32, M, R), make_3d(hp_ref.data(), RAD_F32, M, R, 2) };
+        RadArgs ra { rt, 4, p, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "row_topk", ra);
+        /* Verify n_t==0 scratch monotonicity across M=5->4 regime boundary at N=65536 (nch=128 vs 256)
+         * AND dtype="f16" returns 0! */
+        RadParam p_plan5[] = { P_I("M", 5), P_I("N", 65536), P_I("R", R), P_I("vocab_off", voff), P_S("dtype", "bf16") };
+        RadArgs ra_plan5 { nullptr, 0, p_plan5, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        RadParam p_plan4[] = { P_I("M", 4), P_I("N", 65536), P_I("R", R), P_I("vocab_off", voff), P_S("dtype", "bf16") };
+        RadArgs ra_plan4 { nullptr, 0, p_plan4, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        RadParam p_f16[]   = { P_I("M", 4), P_I("N", 65536), P_I("R", R), P_I("vocab_off", voff), P_S("dtype", "f16") };
+        RadArgs ra_f16 { nullptr, 0, p_f16, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        const RadKernelInfo* ktk = bw.find_kernel("bw_row_topk");
+        const int64_t sc_run   = (ktk && ktk->scratch) ? ktk->scratch(&ra) : 0;
+        const int64_t sc_plan5 = (ktk && ktk->scratch) ? ktk->scratch(&ra_plan5) : 0;
+        const int64_t sc_plan4 = (ktk && ktk->scratch) ? ktk->scratch(&ra_plan4) : 0;
+        const int64_t sc_f16   = (ktk && ktk->scratch) ? ktk->scratch(&ra_f16) : 0;
+        if (g_dry_run) {
+            report("row_topk(2stage_bf16,N=16389,R=24,PT32)[dry]", "row_topk", ok && (ktk != nullptr), 0.0, 0.0);
+        } else {
+            DevBuf dx(M * x_ld * 2), di(M * R * 4), dv(M * R * 4), dp(M * 2 * R * 4),
+                   dsc(static_cast<size_t>(sc_run > 0 ? sc_run : 64));
+            ok = ok && (sc_run > 0) && (sc_plan5 >= sc_plan4) && (sc_plan4 == 4 * 256 * R * 8) && (sc_f16 == 0) &&
+                 dx.upload(hx.data());
+            RadTensor tx_bw = make_2d(dx.ptr, RAD_BF16, M, N); tx_bw.stride[0] = x_ld;
+            RadTensor bt[] = { tx_bw, make_2d(di.ptr, RAD_I32, M, R),
+                               make_2d(dv.ptr, RAD_F32, M, R), make_3d(dp.ptr, RAD_F32, M, R, 2) };
+            RadArgs ba { bt, 4, p, 5, dsc.ptr, sc_run, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_row_topk", ba, s) &&
+                 di.download(hi_bw.data()) && dv.download(hv_bw.data()) && dp.download(hp_bw.data());
+            const bool eq = (hi_ref == hi_bw) &&
+                            (std::memcmp(hv_ref.data(), hv_bw.data(), hv_ref.size() * 4) == 0) &&
+                            (hp_ref == hp_bw);
+            report("row_topk(2stage_bf16,N=16389,R=24,PT32)", "row_topk", ok && eq, eq ? 0.0 : 1.0, 0.0);
+        }
+    }
+        g_rng = saved_rng_b35;
+    }
+
     /* C. row_topk_merge (W=4 ranks + holes) */
     {
         const int64_t M = 3, R = 6, W = 4;
@@ -6185,7 +6352,7 @@ void test_wave_b1_moe(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
         }
     }
 
-    /* i8a8 large-T (T=80 > 64): exercises bw_moe_gemm_i8a8_kernel IMMA path alongside T<=64 decode! */
+    /* i8a8 medium-T (T=80 <= 256): exercises bw_moe_gemm_i8a8_run_decode_kernel<1> (RCAP=8)! */
     {
         const int64_t ML = 10, KL_top = 8, TL = ML * KL_top, EL = 16, NL = 64, KL = 256, nkbL = KL / 128, ceL = EL / 2;
         std::vector<int32_t> loff(EL + 1, 0), lst(TL, 0);
@@ -6211,7 +6378,7 @@ void test_wave_b1_moe(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
         RadArgs raL { rtL, 10, pL, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
         bool okL = launch_ref_ok(ref, "moe_gemm_q", raL);
         if (g_dry_run) {
-            report("bw_moe_gemm_i8a8(T80_imma)", "moe_gemm_q", okL && (bw.find_kernel("bw_moe_gemm_i8a8") != nullptr), 0.0, 1.0);
+            report("bw_moe_gemm_i8a8(T80_run_TN1)", "moe_gemm_q", okL && (bw.find_kernel("bw_moe_gemm_i8a8") != nullptr), 0.0, 1.0);
         } else {
             DevBuf da(hAL.size()), das(hAsL.size() * 4), dw0(w0L.size()), ds0(s0L.size() * 2),
                    dw1(w1L.size()), ds1(s1L.size() * 2), dst(TL * 4), doff((EL + 1) * 4), dy(hy_bw.size() * 2);
@@ -6226,8 +6393,216 @@ void test_wave_b1_moe(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
             RadArgs baL { btL, 10, pL, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
             okL = okL && launch_bw_ok(bw, "bw_moe_gemm_i8a8", baL, s) && dy.download(hy_bw.data());
             const double err = bf16_ulp_check(hy_ref, hy_bw, 2.0, 2e-3);
-            report("bw_moe_gemm_i8a8(T80_imma)", "moe_gemm_q", okL && err <= 1.0, err, 1.0);
+            report("bw_moe_gemm_i8a8(T80_run_TN1)", "moe_gemm_q", okL && err <= 1.0, err, 1.0);
         }
+    }
+
+    /* Preserve global g_rng across new i8a8 run-decode tests so downstream test seeds stay deterministic. */
+    {
+        const uint32_t saved_rng_moe = g_rng;
+        g_rng = 0x9E3779B9u;
+
+    /* i8a8 run-grouped decode TN_ROWS=2 (fy=1040 >= 1024, partial last tile 1040%32==16,
+     * sorted order, multi-tile run rlen=10 > kBM=8, off[0]>0 prefix preserved, dropped & trailing zeroed)! */
+    {
+        const int64_t MR = 4, KR_top = 8, TR = MR * KR_top, ER = 8, NR = 1040, KR = 256;
+        const int64_t nkbR = KR / 128, ceR = ER / 2;
+        std::vector<int32_t> roff(ER + 1, 2); /* off[0]=2 -> rows 0..1 untouched! */
+        const int32_t counts[8] = { 1, 0, 2, 4, 10, 3, 5, 1 }; /* sum=26 -> off[8]=28, rows 28..31 zeroed! */
+        for (int64_t e = 0; e < ER; ++e) roff[e + 1] = roff[e] + counts[e];
+        std::vector<int32_t> rst(TR, -1);
+        for (int64_t i = 2; i < 28; ++i) rst[i] = static_cast<int32_t>((i * 7) % TR);
+        rst[12] = -1; /* dropped slot inside an active run (rlen=10) */
+        std::vector<int8_t>   hAR(TR * KR), w0R(ceR * NR * KR), w1R(ceR * NR * KR);
+        std::vector<float>    hAsR(TR * nkbR);
+        std::vector<uint16_t> s0R(ceR * NR * nkbR), s1R(ceR * NR * nkbR);
+        for (auto& v : hAR)  v = static_cast<int8_t>(static_cast<int>(rand_f32(40.0f)));
+        for (auto& v : w0R)  v = static_cast<int8_t>(static_cast<int>(rand_f32(40.0f)));
+        for (auto& v : w1R)  v = static_cast<int8_t>(static_cast<int>(rand_f32(40.0f)));
+        for (auto& v : hAsR) v = 0.01f + std::fabs(rand_f32(0.02f));
+        for (auto& v : s0R)  v = rad_f32_to_bf16(0.01f + std::fabs(rand_f32(0.02f)));
+        for (auto& v : s1R)  v = rad_f32_to_bf16(0.01f + std::fabs(rand_f32(0.02f)));
+        const uint16_t sentinel = rad_f32_to_bf16(7.5f);
+        std::vector<uint16_t> hy_ref(TR * NR, sentinel), hy_bw(TR * NR, sentinel);
+        RadParam pR[] = { P_I("M", MR), P_I("N", NR), P_I("K", KR), P_I("n_expert", ER),
+                          P_I("top_k", KR_top), P_I("group", 128), P_S("a_order", "sorted"), P_S("dtype", "i8a8") };
+        RadTensor rtR[] = { make_2d(hAR.data(), RAD_I8, TR, KR), make_2d(hAsR.data(), RAD_F32, TR, nkbR),
+                            make_3d(w0R.data(), RAD_I8, ceR, NR, KR), make_3d(s0R.data(), RAD_BF16, ceR, NR, nkbR),
+                            make_1d(rst.data(), RAD_I32, TR), make_1d(roff.data(), RAD_I32, ER + 1),
+                            make_3d(w1R.data(), RAD_I8, ceR, NR, KR), make_3d(s1R.data(), RAD_BF16, ceR, NR, nkbR),
+                            make_2d(hy_ref.data(), RAD_BF16, TR, NR), empty };
+        RadArgs raR { rtR, 10, pR, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool okR = launch_ref_ok(ref, "moe_gemm_q", raR);
+        /* libref zeroes rows < off[0] unconditionally; restore sentinel on [0, off[0]) to match libbw contract! */
+        std::fill(hy_ref.begin(), hy_ref.begin() + 2 * NR, sentinel);
+        if (g_dry_run) {
+            report("bw_moe_gemm_i8a8(run_TN2+rlen10+off0)", "moe_gemm_q", okR && (bw.find_kernel("bw_moe_gemm_i8a8") != nullptr), 0.0, 1.0);
+        } else {
+            DevBuf da(hAR.size()), das(hAsR.size() * 4), dw0(w0R.size()), ds0(s0R.size() * 2),
+                   dw1(w1R.size()), ds1(s1R.size() * 2), dst(TR * 4), doff((ER + 1) * 4), dy(hy_bw.size() * 2);
+            okR = okR && da.upload(hAR.data()) && das.upload(hAsR.data()) && dw0.upload(w0R.data()) &&
+                  ds0.upload(s0R.data()) && dw1.upload(w1R.data()) && ds1.upload(s1R.data()) &&
+                  dst.upload(rst.data()) && doff.upload(roff.data()) && dy.upload(hy_bw.data());
+            RadTensor btR[] = { make_2d(da.ptr, RAD_I8, TR, KR), make_2d(das.ptr, RAD_F32, TR, nkbR),
+                                make_3d(dw0.ptr, RAD_I8, ceR, NR, KR), make_3d(ds0.ptr, RAD_BF16, ceR, NR, nkbR),
+                                make_1d(dst.ptr, RAD_I32, TR), make_1d(doff.ptr, RAD_I32, ER + 1),
+                                make_3d(dw1.ptr, RAD_I8, ceR, NR, KR), make_3d(ds1.ptr, RAD_BF16, ceR, NR, nkbR),
+                                make_2d(dy.ptr, RAD_BF16, TR, NR), empty };
+            RadArgs baR { btR, 10, pR, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            okR = okR && launch_bw_ok(bw, "bw_moe_gemm_i8a8", baR, s) && dy.download(hy_bw.data());
+            bool prefix_ok = true;
+            for (int64_t idx = 0; idx < 2 * NR; ++idx) if (hy_bw[idx] != sentinel) prefix_ok = false;
+            bool zero_ok = true;
+            for (int64_t idx = 12 * NR; idx < 13 * NR; ++idx) if (hy_bw[idx] != 0) zero_ok = false;
+            for (int64_t idx = 28 * NR; idx < TR * NR; ++idx) if (hy_bw[idx] != 0) zero_ok = false;
+            const double err = bf16_ulp_check(hy_ref, hy_bw, 2.0, 2e-3);
+            report("bw_moe_gemm_i8a8(run_TN2+rlen10+off0)", "moe_gemm_q", okR && prefix_ok && zero_ok && err <= 1.0, err, 1.0);
+        }
+    }
+
+    /* i8a8 run-decode edge cases: unaligned W (+4B/+1B), non-contig A, F32 weight scales, ag_shift=1, N_odd != N */
+    {
+        const int64_t ME = 2, KE_top = 4, TE = ME * KE_top, EE = 4, NE0 = 48, NE1 = 32, KE = 256;
+        const int64_t nkbE = KE / 128, nagE = KE / 256, ceE = EE / 2;
+        std::vector<int32_t> eoff = { 0, 2, 5, 6, 8 };
+        std::vector<int32_t> est  = { 0, 4, 1, 5, 2, 3, 6, 7 };
+        const int64_t a_stride = KE + 1; /* non-4B-aligned stride -> exercises !a_c4 + !w_a4 byte-wise paths! */
+        std::vector<int8_t> hAE(ME * a_stride, 0), w0E(ceE * NE0 * KE + 4, 0), w1E(ceE * NE1 * KE + 1, 0);
+        std::vector<float>  hAsE(ME * nagE), s0E(ceE * NE0 * nkbE), s1E(ceE * NE1 * nkbE);
+        for (auto& v : hAE)  v = static_cast<int8_t>(static_cast<int>(rand_f32(30.0f)));
+        for (auto& v : w0E)  v = static_cast<int8_t>(static_cast<int>(rand_f32(30.0f)));
+        for (auto& v : w1E)  v = static_cast<int8_t>(static_cast<int>(rand_f32(30.0f)));
+        for (auto& v : hAsE) v = 0.01f + std::fabs(rand_f32(0.02f));
+        for (auto& v : s0E)  v = 0.01f + std::fabs(rand_f32(0.02f));
+        for (auto& v : s1E)  v = 0.01f + std::fabs(rand_f32(0.02f));
+        std::vector<uint16_t> hy_ref(TE * NE0, 0), hy_bw(TE * NE0, 0);
+        RadParam pE[] = { P_I("M", ME), P_I("N", NE0), P_I("K", KE), P_I("N_odd", NE1), P_I("K_odd", KE),
+                          P_I("n_expert", EE), P_I("top_k", KE_top), P_I("group", 128), P_I("a_group", 256),
+                          P_S("a_order", "token"), P_S("dtype", "i8a8") };
+        RadTensor tA_ref = make_2d(hAE.data(), RAD_I8, ME, KE); tA_ref.stride[0] = a_stride;
+        RadTensor rtE[] = { tA_ref, make_2d(hAsE.data(), RAD_F32, ME, nagE),
+                            make_3d(w0E.data() + 4, RAD_I8, ceE, NE0, KE), make_3d(s0E.data(), RAD_F32, ceE, NE0, nkbE),
+                            make_1d(est.data(), RAD_I32, TE), make_1d(eoff.data(), RAD_I32, EE + 1),
+                            make_3d(w1E.data() + 1, RAD_I8, ceE, NE1, KE), make_3d(s1E.data(), RAD_F32, ceE, NE1, nkbE),
+                            make_2d(hy_ref.data(), RAD_BF16, TE, NE0), empty };
+        RadArgs raE { rtE, 10, pE, 11, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool okE = launch_ref_ok(ref, "moe_gemm_q", raE);
+        if (g_dry_run) {
+            report("bw_moe_gemm_i8a8(run_unaligned+f32s+ag256+Nodd)", "moe_gemm_q", okE && (bw.find_kernel("bw_moe_gemm_i8a8") != nullptr), 0.0, 1.0);
+        } else {
+            DevBuf da(hAE.size()), das(hAsE.size() * 4), dw0(w0E.size()), ds0(s0E.size() * 4),
+                   dw1(w1E.size()), ds1(s1E.size() * 4), dst(TE * 4), doff((EE + 1) * 4), dy(hy_bw.size() * 2);
+            okE = okE && da.upload(hAE.data()) && das.upload(hAsE.data()) && dw0.upload(w0E.data()) &&
+                  ds0.upload(s0E.data()) && dw1.upload(w1E.data()) && ds1.upload(s1E.data()) &&
+                  dst.upload(est.data()) && doff.upload(eoff.data());
+            RadTensor tA_bw = make_2d(da.ptr, RAD_I8, ME, KE); tA_bw.stride[0] = a_stride;
+            RadTensor btE[] = { tA_bw, make_2d(das.ptr, RAD_F32, ME, nagE),
+                                make_3d(static_cast<int8_t*>(dw0.ptr) + 4, RAD_I8, ceE, NE0, KE),
+                                make_3d(ds0.ptr, RAD_F32, ceE, NE0, nkbE),
+                                make_1d(dst.ptr, RAD_I32, TE), make_1d(doff.ptr, RAD_I32, EE + 1),
+                                make_3d(static_cast<int8_t*>(dw1.ptr) + 1, RAD_I8, ceE, NE1, KE),
+                                make_3d(ds1.ptr, RAD_F32, ceE, NE1, nkbE),
+                                make_2d(dy.ptr, RAD_BF16, TE, NE0), empty };
+            RadArgs baE { btE, 10, pE, 11, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            okE = okE && launch_bw_ok(bw, "bw_moe_gemm_i8a8", baE, s) && dy.download(hy_bw.data());
+            const double err = bf16_ulp_check(hy_ref, hy_bw, 2.0, 2e-3);
+            report("bw_moe_gemm_i8a8(run_unaligned+f32s+ag256+Nodd)", "moe_gemm_q", okE && err <= 1.0, err, 1.0);
+        }
+    }
+
+    /* i8a8 large-E fallback (n_expert=520 > 512, T=8 <= 64): exercises bw_moe_gemm_i8a8_decode_kernel! */
+    {
+        const int64_t MB = 1, KB_top = 8, TB = 8, EB = 520, NB = 32, KB = 128, nkbB = 1, ceB = EB / 2;
+        std::vector<int32_t> boff(EB + 1, 0), bst(TB, 0);
+        for (int64_t e = 0; e < EB; ++e) {
+            const int32_t c = (e == 0 || e == 1 || e == 100 || e == 257 || e == 300 || e == 401 || e == 518 || e == 519) ? 1 : 0;
+            boff[e + 1] = boff[e] + c;
+        }
+        for (int64_t i = 0; i < TB; ++i) bst[i] = static_cast<int32_t>(i);
+        std::vector<int8_t>   hAB(MB * KB), w0B(ceB * NB * KB), w1B(ceB * NB * KB);
+        std::vector<float>    hAsB(MB * nkbB);
+        std::vector<uint16_t> s0B(ceB * NB * nkbB), s1B(ceB * NB * nkbB);
+        for (auto& v : hAB)  v = static_cast<int8_t>(static_cast<int>(rand_f32(30.0f)));
+        for (auto& v : w0B)  v = static_cast<int8_t>(static_cast<int>(rand_f32(30.0f)));
+        for (auto& v : w1B)  v = static_cast<int8_t>(static_cast<int>(rand_f32(30.0f)));
+        for (auto& v : hAsB) v = 0.02f;
+        for (auto& v : s0B)  v = rad_f32_to_bf16(0.02f);
+        for (auto& v : s1B)  v = rad_f32_to_bf16(0.02f);
+        std::vector<uint16_t> hy_ref(TB * NB, 0), hy_bw(TB * NB, 0);
+        RadParam pB[] = { P_I("M", MB), P_I("N", NB), P_I("K", KB), P_I("n_expert", EB),
+                          P_I("top_k", KB_top), P_I("group", 128), P_S("a_order", "token"), P_S("dtype", "i8a8") };
+        RadTensor rtB[] = { make_2d(hAB.data(), RAD_I8, MB, KB), make_2d(hAsB.data(), RAD_F32, MB, nkbB),
+                            make_3d(w0B.data(), RAD_I8, ceB, NB, KB), make_3d(s0B.data(), RAD_BF16, ceB, NB, nkbB),
+                            make_1d(bst.data(), RAD_I32, TB), make_1d(boff.data(), RAD_I32, EB + 1),
+                            make_3d(w1B.data(), RAD_I8, ceB, NB, KB), make_3d(s1B.data(), RAD_BF16, ceB, NB, nkbB),
+                            make_2d(hy_ref.data(), RAD_BF16, TB, NB), empty };
+        RadArgs raB { rtB, 10, pB, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool okB = launch_ref_ok(ref, "moe_gemm_q", raB);
+        if (g_dry_run) {
+            report("bw_moe_gemm_i8a8(E520_decode_fallback)", "moe_gemm_q", okB && (bw.find_kernel("bw_moe_gemm_i8a8") != nullptr), 0.0, 1.0);
+        } else {
+            DevBuf da(hAB.size()), das(hAsB.size() * 4), dw0(w0B.size()), ds0(s0B.size() * 2),
+                   dw1(w1B.size()), ds1(s1B.size() * 2), dst(TB * 4), doff((EB + 1) * 4), dy(hy_bw.size() * 2);
+            okB = okB && da.upload(hAB.data()) && das.upload(hAsB.data()) && dw0.upload(w0B.data()) &&
+                  ds0.upload(s0B.data()) && dw1.upload(w1B.data()) && ds1.upload(s1B.data()) &&
+                  dst.upload(bst.data()) && doff.upload(boff.data());
+            RadTensor btB[] = { make_2d(da.ptr, RAD_I8, MB, KB), make_2d(das.ptr, RAD_F32, MB, nkbB),
+                                make_3d(dw0.ptr, RAD_I8, ceB, NB, KB), make_3d(ds0.ptr, RAD_BF16, ceB, NB, nkbB),
+                                make_1d(dst.ptr, RAD_I32, TB), make_1d(doff.ptr, RAD_I32, EB + 1),
+                                make_3d(dw1.ptr, RAD_I8, ceB, NB, KB), make_3d(ds1.ptr, RAD_BF16, ceB, NB, nkbB),
+                                make_2d(dy.ptr, RAD_BF16, TB, NB), empty };
+            RadArgs baB { btB, 10, pB, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            okB = okB && launch_bw_ok(bw, "bw_moe_gemm_i8a8", baB, s) && dy.download(hy_bw.data());
+            const double err = bf16_ulp_check(hy_ref, hy_bw, 2.0, 2e-3);
+            report("bw_moe_gemm_i8a8(E520_decode_fallback)", "moe_gemm_q", okB && err <= 1.0, err, 1.0);
+        }
+    }
+
+    /* i8a8 prefill-T (T=288 > 256): exercises bw_moe_gemm_i8a8_kernel IMMA path! */
+    {
+        const int64_t MP = 36, KP_top = 8, TP = MP * KP_top, EP = 16, NP = 64, KP = 256, nkbP = KP / 128, ceP = EP / 2;
+        std::vector<int32_t> poff(EP + 1, 0), pst(TP, 0);
+        for (int64_t e = 0; e < EP; ++e) poff[e + 1] = poff[e] + static_cast<int32_t>(TP / EP);
+        for (int64_t i = 0; i < TP; ++i) pst[i] = static_cast<int32_t>((i * 13) % TP);
+        std::vector<int8_t>   hAP(MP * KP), w0P(ceP * NP * KP), w1P(ceP * NP * KP);
+        std::vector<float>    hAsP(MP * nkbP);
+        std::vector<uint16_t> s0P(ceP * NP * nkbP), s1P(ceP * NP * nkbP);
+        for (auto& v : hAP)  v = static_cast<int8_t>(static_cast<int>(rand_f32(40.0f)));
+        for (auto& v : w0P)  v = static_cast<int8_t>(static_cast<int>(rand_f32(40.0f)));
+        for (auto& v : w1P)  v = static_cast<int8_t>(static_cast<int>(rand_f32(40.0f)));
+        for (auto& v : hAsP) v = 0.01f + std::fabs(rand_f32(0.02f));
+        for (auto& v : s0P)  v = rad_f32_to_bf16(0.01f + std::fabs(rand_f32(0.02f)));
+        for (auto& v : s1P)  v = rad_f32_to_bf16(0.01f + std::fabs(rand_f32(0.02f)));
+        std::vector<uint16_t> hy_ref(TP * NP, 0), hy_bw(TP * NP, 0);
+        RadParam pP[] = { P_I("M", MP), P_I("N", NP), P_I("K", KP), P_I("n_expert", EP),
+                          P_I("top_k", KP_top), P_I("group", 128), P_S("a_order", "token"), P_S("dtype", "i8a8") };
+        RadTensor rtP[] = { make_2d(hAP.data(), RAD_I8, MP, KP), make_2d(hAsP.data(), RAD_F32, MP, nkbP),
+                            make_3d(w0P.data(), RAD_I8, ceP, NP, KP), make_3d(s0P.data(), RAD_BF16, ceP, NP, nkbP),
+                            make_1d(pst.data(), RAD_I32, TP), make_1d(poff.data(), RAD_I32, EP + 1),
+                            make_3d(w1P.data(), RAD_I8, ceP, NP, KP), make_3d(s1P.data(), RAD_BF16, ceP, NP, nkbP),
+                            make_2d(hy_ref.data(), RAD_BF16, TP, NP), empty };
+        RadArgs raP { rtP, 10, pP, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool okP = launch_ref_ok(ref, "moe_gemm_q", raP);
+        if (g_dry_run) {
+            report("bw_moe_gemm_i8a8(T288_imma)", "moe_gemm_q", okP && (bw.find_kernel("bw_moe_gemm_i8a8") != nullptr), 0.0, 1.0);
+        } else {
+            DevBuf da(hAP.size()), das(hAsP.size() * 4), dw0(w0P.size()), ds0(s0P.size() * 2),
+                   dw1(w1P.size()), ds1(s1P.size() * 2), dst(TP * 4), doff((EP + 1) * 4), dy(hy_bw.size() * 2);
+            okP = okP && da.upload(hAP.data()) && das.upload(hAsP.data()) && dw0.upload(w0P.data()) &&
+                  ds0.upload(s0P.data()) && dw1.upload(w1P.data()) && ds1.upload(s1P.data()) &&
+                  dst.upload(pst.data()) && doff.upload(poff.data());
+            RadTensor btP[] = { make_2d(da.ptr, RAD_I8, MP, KP), make_2d(das.ptr, RAD_F32, MP, nkbP),
+                                make_3d(dw0.ptr, RAD_I8, ceP, NP, KP), make_3d(ds0.ptr, RAD_BF16, ceP, NP, nkbP),
+                                make_1d(dst.ptr, RAD_I32, TP), make_1d(doff.ptr, RAD_I32, EP + 1),
+                                make_3d(dw1.ptr, RAD_I8, ceP, NP, KP), make_3d(ds1.ptr, RAD_BF16, ceP, NP, nkbP),
+                                make_2d(dy.ptr, RAD_BF16, TP, NP), empty };
+            RadArgs baP { btP, 10, pP, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            okP = okP && launch_bw_ok(bw, "bw_moe_gemm_i8a8", baP, s) && dy.download(hy_bw.data());
+            const double err = bf16_ulp_check(hy_ref, hy_bw, 2.0, 2e-3);
+            report("bw_moe_gemm_i8a8(T288_imma)", "moe_gemm_q", okP && err <= 1.0, err, 1.0);
+        }
+    }
+        g_rng = saved_rng_moe;
     }
 
     /* w4a8 (2-class, RAD_I4 weights + RAD_BF16 scales + RAD_I8 activations) */

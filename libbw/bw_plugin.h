@@ -139,9 +139,10 @@ int bw_rad_quant_act_i8g                (const RadArgs*, RadStream);
 int bw_rad_quant_act_i8                 (const RadArgs*, RadStream);
 
 /* DFlash2 speculative decoding & selection (bw_dflash.cu) */
-int bw_rad_dflash_conv        (const RadArgs*, RadStream);
-int bw_rad_row_topk           (const RadArgs*, RadStream);
-int bw_rad_row_topk_merge     (const RadArgs*, RadStream);
+int     bw_rad_dflash_conv        (const RadArgs*, RadStream);
+int     bw_rad_row_topk           (const RadArgs*, RadStream);
+int64_t bw_rad_row_topk_scratch   (const RadArgs*);
+int     bw_rad_row_topk_merge     (const RadArgs*, RadStream);
 int bw_rad_logit_rerank_bf16  (const RadArgs*, RadStream);
 int bw_rad_logit_rerank_i8    (const RadArgs*, RadStream);
 int bw_rad_dflash_select      (const RadArgs*, RadStream);

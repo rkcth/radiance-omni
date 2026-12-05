@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 namespace {
 
@@ -108,10 +109,220 @@ __device__ __forceinline__ bool bw_better_vi(const BwValIdx& a, const BwValIdx& 
     return (a.val > b.val) || (a.val == b.val && a.idx < b.idx);
 }
 
+__device__ __forceinline__ void bw_write_pair(float* pairs, const bw::TensorView& pv,
+                                              int64_t pair_row, int32_t gid, float val) {
+    const int64_t pb = bw::rowoff(pv, pair_row, 2);
+    const int64_t ps = bw::laststride(pv);
+    pairs[pb]      = __int_as_float(gid);
+    pairs[pb + ps] = val;
+}
+
 __device__ __forceinline__ uint32_t bw_f32_to_sortable_u32(float v) {
     uint32_t u = __float_as_uint(v);
     if (u == 0x80000000u) u = 0u; /* canonicalize -0.0f == +0.0f for boundary ties */
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+/* Packed 64-bit descending top-k key:
+ *   - High 32 bits: sortable IEEE-754 float (>= 0x007FFFFF for -INF, never 0 for non-NaN)
+ *   - Low  32 bits: ~col_idx (lower column wins ties)
+ *   - Key 0ull is the reserved empty sentinel (NaNs map to 0ull and are skipped). */
+__device__ __forceinline__ uint64_t bw_topk_make_key(float v, uint32_t col) {
+    if (isnan(v)) return 0ull;
+    const uint32_t u = bw_f32_to_sortable_u32(v);
+    return (static_cast<uint64_t>(u) << 32) | static_cast<uint64_t>(0xFFFFFFFFu - col);
+}
+
+__device__ __forceinline__ uint32_t bw_topk_key_idx(uint64_t w) {
+    return 0xFFFFFFFFu - static_cast<uint32_t>(w & 0xFFFFFFFFull);
+}
+
+template <int PT>
+__device__ __forceinline__ void bw_topk_insert(uint64_t t[PT], uint64_t k) {
+    if (k > t[PT - 1]) {
+        uint64_t c = k;
+#pragma unroll
+        for (int q = 0; q < PT; ++q) {
+            const uint64_t hi = (t[q] > c) ? t[q] : c;
+            c = (t[q] > c) ? c : t[q];
+            t[q] = hi;
+        }
+    }
+}
+
+template <int PT>
+__device__ __forceinline__ uint64_t bw_topk_warp_round(uint64_t t[PT]) {
+    unsigned long long m = static_cast<unsigned long long>(t[0]);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const unsigned long long p = __shfl_xor_sync(0xFFFFFFFFu, m, off);
+        if (p > m) m = p;
+    }
+    const uint64_t win = static_cast<uint64_t>(m);
+    if (win != 0ull && t[0] == win) {
+#pragma unroll
+        for (int q = 0; q < PT - 1; ++q) t[q] = t[q + 1];
+        t[PT - 1] = 0ull;
+    }
+    return win;
+}
+
+/* 2-stage multi-CTA register top-k (100% exact when PT >= R and RC == R):
+ *   - Stage 1: kWPB=4 independent warps per CTA (128 threads, 0 barriers, 0 SMEM).
+ *     Each warp scans its chunk with 4x-unrolled 16B coalesced loads (uint4 BF16 / float4 F32)
+ *     and emits its exact top-R keys to scratch.
+ *   - Stage 2: 1 warp per row scans nch * R survivors and writes bit-exact idx/val/pairs
+ *     (reading original x[col] for the final R winners to preserve exact -0.0f bits). */
+constexpr int kRowTopkWpb    = 4;
+constexpr int kRowTopkUnroll = 4;
+
+template <int PT, bool IS_BF16>
+__global__ __launch_bounds__(32 * kRowTopkWpb) void bw_row_topk_stage1_kernel(
+    const void* __restrict__ x, int64_t x_ld,
+    uint64_t* __restrict__ partial,
+    int64_t M, int64_t N, int64_t R, int64_t nch, int64_t ch_w) {
+    const int64_t m = static_cast<int64_t>(blockIdx.y);
+    const int64_t c = static_cast<int64_t>(blockIdx.x) * kRowTopkWpb + (threadIdx.x >> 5);
+    if (m >= M || c >= nch) return;
+
+    const int lane = threadIdx.x & 31;
+    const int64_t c0 = c * ch_w;
+    const int64_t c1 = (c0 + ch_w < N) ? (c0 + ch_w) : N;
+
+    uint64_t t[PT];
+#pragma unroll
+    for (int q = 0; q < PT; ++q) t[q] = 0ull;
+
+    if (c0 < c1) {
+        if constexpr (IS_BF16) {
+            const uint16_t* row = static_cast<const uint16_t*>(x) + m * x_ld;
+            const int64_t v0 = c0 >> 3;
+            const int64_t v1 = c1 >> 3;
+            const int64_t step = 32 * kRowTopkUnroll;
+            int64_t v = v0 + lane;
+            for (; v + (kRowTopkUnroll - 1) * 32 < v1; v += step) {
+                uint4 p[kRowTopkUnroll];
+#pragma unroll
+                for (int u = 0; u < kRowTopkUnroll; ++u) {
+                    p[u] = *reinterpret_cast<const uint4*>(row + (v + u * 32) * 8);
+                }
+#pragma unroll
+                for (int u = 0; u < kRowTopkUnroll; ++u) {
+                    const uint32_t base = static_cast<uint32_t>((v + u * 32) * 8);
+                    const uint32_t w0 = p[u].x, w1 = p[u].y, w2 = p[u].z, w3 = p[u].w;
+                    bw_topk_insert<PT>(t, bw_topk_make_key(bw::bf16_to_f32(static_cast<uint16_t>(w0 & 0xFFFFu)), base + 0u));
+                    bw_topk_insert<PT>(t, bw_topk_make_key(bw::bf16_to_f32(static_cast<uint16_t>(w0 >> 16)),      base + 1u));
+                    bw_topk_insert<PT>(t, bw_topk_make_key(bw::bf16_to_f32(static_cast<uint16_t>(w1 & 0xFFFFu)), base + 2u));
+                    bw_topk_insert<PT>(t, bw_topk_make_key(bw::bf16_to_f32(static_cast<uint16_t>(w1 >> 16)),      base + 3u));
+                    bw_topk_insert<PT>(t, bw_topk_make_key(bw::bf16_to_f32(static_cast<uint16_t>(w2 & 0xFFFFu)), base + 4u));
+                    bw_topk_insert<PT>(t, bw_topk_make_key(bw::bf16_to_f32(static_cast<uint16_t>(w2 >> 16)),      base + 5u));
+                    bw_topk_insert<PT>(t, bw_topk_make_key(bw::bf16_to_f32(static_cast<uint16_t>(w3 & 0xFFFFu)), base + 6u));
+                    bw_topk_insert<PT>(t, bw_topk_make_key(bw::bf16_to_f32(static_cast<uint16_t>(w3 >> 16)),      base + 7u));
+                }
+            }
+            for (; v < v1; v += 32) {
+                const uint4 p = *reinterpret_cast<const uint4*>(row + v * 8);
+                const uint32_t base = static_cast<uint32_t>(v * 8);
+                bw_topk_insert<PT>(t, bw_topk_make_key(bw::bf16_to_f32(static_cast<uint16_t>(p.x & 0xFFFFu)), base + 0u));
+                bw_topk_insert<PT>(t, bw_topk_make_key(bw::bf16_to_f32(static_cast<uint16_t>(p.x >> 16)),      base + 1u));
+                bw_topk_insert<PT>(t, bw_topk_make_key(bw::bf16_to_f32(static_cast<uint16_t>(p.y & 0xFFFFu)), base + 2u));
+                bw_topk_insert<PT>(t, bw_topk_make_key(bw::bf16_to_f32(static_cast<uint16_t>(p.y >> 16)),      base + 3u));
+                bw_topk_insert<PT>(t, bw_topk_make_key(bw::bf16_to_f32(static_cast<uint16_t>(p.z & 0xFFFFu)), base + 4u));
+                bw_topk_insert<PT>(t, bw_topk_make_key(bw::bf16_to_f32(static_cast<uint16_t>(p.z >> 16)),      base + 5u));
+                bw_topk_insert<PT>(t, bw_topk_make_key(bw::bf16_to_f32(static_cast<uint16_t>(p.w & 0xFFFFu)), base + 6u));
+                bw_topk_insert<PT>(t, bw_topk_make_key(bw::bf16_to_f32(static_cast<uint16_t>(p.w >> 16)),      base + 7u));
+            }
+            for (int64_t i = (v1 << 3) + lane; i < c1; i += 32) {
+                bw_topk_insert<PT>(t, bw_topk_make_key(bw::bf16_to_f32(row[i]), static_cast<uint32_t>(i)));
+            }
+        } else {
+            const float* row = static_cast<const float*>(x) + m * x_ld;
+            const int64_t v0 = c0 >> 2;
+            const int64_t v1 = c1 >> 2;
+            const int64_t step = 32 * kRowTopkUnroll;
+            int64_t v = v0 + lane;
+            for (; v + (kRowTopkUnroll - 1) * 32 < v1; v += step) {
+                float4 p[kRowTopkUnroll];
+#pragma unroll
+                for (int u = 0; u < kRowTopkUnroll; ++u) {
+                    p[u] = *reinterpret_cast<const float4*>(row + (v + u * 32) * 4);
+                }
+#pragma unroll
+                for (int u = 0; u < kRowTopkUnroll; ++u) {
+                    const uint32_t base = static_cast<uint32_t>((v + u * 32) * 4);
+                    bw_topk_insert<PT>(t, bw_topk_make_key(p[u].x, base + 0u));
+                    bw_topk_insert<PT>(t, bw_topk_make_key(p[u].y, base + 1u));
+                    bw_topk_insert<PT>(t, bw_topk_make_key(p[u].z, base + 2u));
+                    bw_topk_insert<PT>(t, bw_topk_make_key(p[u].w, base + 3u));
+                }
+            }
+            for (; v < v1; v += 32) {
+                const float4 p = *reinterpret_cast<const float4*>(row + v * 4);
+                const uint32_t base = static_cast<uint32_t>(v * 4);
+                bw_topk_insert<PT>(t, bw_topk_make_key(p.x, base + 0u));
+                bw_topk_insert<PT>(t, bw_topk_make_key(p.y, base + 1u));
+                bw_topk_insert<PT>(t, bw_topk_make_key(p.z, base + 2u));
+                bw_topk_insert<PT>(t, bw_topk_make_key(p.w, base + 3u));
+            }
+            for (int64_t i = (v1 << 2) + lane; i < c1; i += 32) {
+                bw_topk_insert<PT>(t, bw_topk_make_key(row[i], static_cast<uint32_t>(i)));
+            }
+        }
+    }
+
+    uint64_t* out = partial + (m * nch + c) * R;
+    for (int64_t r = 0; r < R; ++r) {
+        const uint64_t w = bw_topk_warp_round<PT>(t);
+        if (lane == 0) out[r] = w;
+    }
+}
+
+template <int PT>
+__global__ __launch_bounds__(32) void bw_row_topk_stage2_kernel(
+    const uint64_t* __restrict__ partial,
+    const void* __restrict__ x, bw::TensorView xv,
+    void* __restrict__ idx_out, bw::TensorView iv,
+    void* __restrict__ val_out, bw::TensorView vv,
+    float* __restrict__ pairs, bw::TensorView pv,
+    int64_t M, int64_t N, int64_t R, int64_t n_cand, int64_t vocab_off) {
+    const int64_t m = static_cast<int64_t>(blockIdx.x);
+    if (m >= M) return;
+    const int lane = threadIdx.x;
+
+    uint64_t t[PT];
+#pragma unroll
+    for (int q = 0; q < PT; ++q) t[q] = 0ull;
+
+    const uint64_t* p = partial + m * n_cand;
+    int64_t i = lane;
+    for (; i + (kRowTopkUnroll - 1) * 32 < n_cand; i += 32 * kRowTopkUnroll) {
+        uint64_t k[kRowTopkUnroll];
+#pragma unroll
+        for (int u = 0; u < kRowTopkUnroll; ++u) k[u] = p[i + u * 32];
+#pragma unroll
+        for (int u = 0; u < kRowTopkUnroll; ++u) bw_topk_insert<PT>(t, k[u]);
+    }
+    for (; i < n_cand; i += 32) bw_topk_insert<PT>(t, p[i]);
+
+    const int64_t xb = bw::rowoff(xv, m, N), xs = bw::laststride(xv);
+    const int64_t ib = bw::rowoff(iv, m, R), is = bw::laststride(iv);
+    const int64_t vb = bw::rowoff(vv, m, R), vs = bw::laststride(vv);
+
+    for (int64_t r = 0; r < R; ++r) {
+        const uint64_t w = bw_topk_warp_round<PT>(t);
+        if (lane == 0) {
+            int64_t gid64 = -1;
+            float   ov    = -INFINITY;
+            if (w != 0ull) {
+                const uint32_t col = bw_topk_key_idx(w);
+                gid64 = static_cast<int64_t>(col) + vocab_off;
+                ov    = bw::ld_dt(xv.dtype, x, xb + static_cast<int64_t>(col) * xs);
+            }
+            bw::st_int(iv.dtype, idx_out, ib + r * is, gid64);
+            bw::st_dt(vv.dtype, val_out, vb + r * vs, ov);
+            if (pairs) bw_write_pair(pairs, pv, m * R + r, static_cast<int32_t>(gid64), ov);
+        }
+    }
 }
 
 template <int kThreads>
@@ -146,14 +357,6 @@ __device__ __forceinline__ BwValIdx bw_block_best_vi(BwValIdx v) {
     BwValIdx res { s_val[0], s_idx[0] };
     __syncthreads();
     return res;
-}
-
-__device__ __forceinline__ void bw_write_pair(float* pairs, const bw::TensorView& pv,
-                                              int64_t pair_row, int32_t gid, float val) {
-    const int64_t pb = bw::rowoff(pv, pair_row, 2);
-    const int64_t ps = bw::laststride(pv);
-    pairs[pb]      = __int_as_float(gid);
-    pairs[pb + ps] = val;
 }
 
 /* 2-pass 11-bit radix-select row_topk: reads vocab TWICE instead of R times (~15-30x faster
@@ -717,6 +920,39 @@ extern "C" int bw_rad_dflash_conv(const RadArgs* a, RadStream s) {
     return bw::check_cuda(cudaGetLastError());
 }
 
+static inline int64_t bw_row_topk_nch(int64_t M, int64_t N) {
+    int64_t nch = (M <= 4) ? 256 : ((M <= 16) ? 128 : ((M <= 64) ? 64 : 32));
+    int64_t max_ch = N / 256;
+    if (max_ch < 1) max_ch = 1;
+    if (nch > max_ch) nch = max_ch;
+    return nch;
+}
+
+extern "C" int64_t bw_rad_row_topk_scratch(const RadArgs* a) {
+    if (!a) return 0;
+    const RadTensor* tx = (a->n_t > 0) ? rad_arg_in(a, 0) : nullptr;
+    if (tx && tx->dtype != RAD_BF16 && tx->dtype != RAD_F32) return 0;
+    const char* dt = rad_args_gets_or(a, "dtype", nullptr);
+    if (dt && std::strcmp(dt, "bf16") != 0 && std::strcmp(dt, "f32") != 0) return 0;
+    const int64_t N = rad_args_geti_or(a, "N", tx ? rad_tensor_lastdim(tx) : 0);
+    const int64_t R = rad_args_geti_or(a, "R", 1);
+    if (N < 4096 || N > 0x7FFFFFFFLL || R < 1 || R > 32) return 0;
+    int64_t m_cap = rad_args_geti_or(a, "M", tx ? bw::tensor_rows_for(tx, N) : 64);
+    if (m_cap <= 0) m_cap = 64;
+    if (m_cap > 256) m_cap = 256;
+    /* Upper-bound across all regime breakpoints <= m_cap so smaller M never exceeds planned scratch. */
+    const int64_t probes[4] = { m_cap, (m_cap < 4 ? m_cap : 4), (m_cap < 16 ? m_cap : 16), (m_cap < 64 ? m_cap : 64) };
+    int64_t max_slots = 0;
+    for (int i = 0; i < 4; ++i) {
+        const int64_t pm = probes[i];
+        if (pm > 0) {
+            const int64_t slots = pm * bw_row_topk_nch(pm, N);
+            if (slots > max_slots) max_slots = slots;
+        }
+    }
+    return max_slots * R * static_cast<int64_t>(sizeof(uint64_t));
+}
+
 extern "C" int bw_rad_row_topk(const RadArgs* a, RadStream s) {
     const RadTensor* tx    = rad_arg_in(a, 0);
     const RadTensor* tidx  = rad_arg_in(a, 1);
@@ -735,8 +971,56 @@ extern "C" int bw_rad_row_topk(const RadArgs* a, RadStream s) {
         return RAD_E_SHAPE;
 
     bw::drain_stale_error("bw_row_topk");
+    cudaStream_t cs = bw::to_cuda_stream(s);
+
+    /* Fast 2-stage multi-CTA register top-k for wide vocabularies (N >= 4096, R <= 32, M <= 256). */
+    int64_t x_ld = 0;
+    const bool is_bf16 = (tx->dtype == RAD_BF16);
+    const bool is_f32  = (tx->dtype == RAD_F32);
+    const int64_t elem_b = is_bf16 ? 2 : (is_f32 ? 4 : 0);
+    if ((is_bf16 || is_f32) && N >= 4096 && N <= 0x7FFFFFFFLL && R >= 1 && R <= 32 &&
+        M >= 1 && M <= 256 && a->scratch && ((reinterpret_cast<uintptr_t>(a->scratch) & 7u) == 0) &&
+        bw::is_uniform_2d(tx, N, &x_ld) &&
+        ((reinterpret_cast<uintptr_t>(tx->data) & 15u) == 0) &&
+        (M == 1 || (((x_ld * elem_b) & 15) == 0))) {
+        int64_t nch = bw_row_topk_nch(M, N);
+        const int64_t max_nch_by_scratch = a->scratch_bytes / (M * R * static_cast<int64_t>(sizeof(uint64_t)));
+        if (max_nch_by_scratch < nch) nch = max_nch_by_scratch;
+        if (nch >= 2) {
+            int64_t ch_w = ((N + nch - 1) / nch + 7) & ~7LL;
+            if (ch_w < 8) ch_w = 8;
+            const int64_t eff_nch = (N + ch_w - 1) / ch_w;
+            uint64_t* partial = static_cast<uint64_t*>(a->scratch);
+            const dim3 g1(static_cast<unsigned>((eff_nch + kRowTopkWpb - 1) / kRowTopkWpb),
+                          static_cast<unsigned>(M));
+            int rc1 = RAD_OK;
+            auto launch_2stage = [&](auto pt_tag) {
+                constexpr int PT = decltype(pt_tag)::value;
+                if (is_bf16) {
+                    bw_row_topk_stage1_kernel<PT, true><<<g1, 32 * kRowTopkWpb, 0, cs>>>(
+                        tx->data, x_ld, partial, M, N, R, eff_nch, ch_w);
+                } else {
+                    bw_row_topk_stage1_kernel<PT, false><<<g1, 32 * kRowTopkWpb, 0, cs>>>(
+                        tx->data, x_ld, partial, M, N, R, eff_nch, ch_w);
+                }
+                rc1 = bw::check_cuda(cudaGetLastError());
+                if (rc1 != RAD_OK) return;
+                bw_row_topk_stage2_kernel<PT><<<static_cast<unsigned>(M), 32, 0, cs>>>(
+                    partial, tx->data, bw::make_view(tx), tidx->data, bw::make_view(tidx),
+                    tval->data, bw::make_view(tval),
+                    pairs ? static_cast<float*>(pairs->data) : nullptr, bw::make_view(pairs),
+                    M, N, R, eff_nch * R, off);
+            };
+            if (R <= 8)       launch_2stage(std::integral_constant<int, 8>{});
+            else if (R <= 16) launch_2stage(std::integral_constant<int, 16>{});
+            else              launch_2stage(std::integral_constant<int, 32>{});
+            if (rc1 != RAD_OK) return rc1;
+            return bw::check_cuda(cudaGetLastError());
+        }
+    }
+
     constexpr int kT = 256;
-    bw_row_topk_kernel<kT><<<static_cast<unsigned>(M), kT, 0, bw::to_cuda_stream(s)>>>(
+    bw_row_topk_kernel<kT><<<static_cast<unsigned>(M), kT, 0, cs>>>(
         tx->data, bw::make_view(tx), tidx->data, bw::make_view(tidx),
         tval->data, bw::make_view(tval),
         pairs ? static_cast<float*>(pairs->data) : nullptr, bw::make_view(pairs),
