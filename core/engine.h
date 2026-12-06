@@ -1111,13 +1111,8 @@ private:
     std::shared_ptr<const CastFenceVocab>                  mguard_fence_vocab_;
     std::unordered_map<uint64_t, MguardSeqEntry>           mguard_states_;
     std::vector<MguardStepSeq>                             mguard_step_seqs_;
-    /* Rank-0 -> all-ranks TP gate decision broadcast (used only when mguard_.loaded() && tp > 1). */
-    std::mutex                                             mguard_tp_mu_;
-    std::condition_variable                                mguard_tp_cv_;
-    uint64_t                                               mguard_tp_want_epoch_ = 0;
-    uint64_t                                               mguard_tp_ready_epoch_ = 0;
-    int                                                    mguard_shared_status_ = RAD_OK;
-    int64_t                                                mguard_shared_n_active_ = 0;
+    /* Rank-0 -> all-ranks TP gate decision rendezvous (used only when mguard_.loaded() && tp > 1). */
+    MguardTpRendezvous                                     mguard_tp_;
     std::vector<uint8_t>                                   mguard_shared_row_active_;
     std::vector<int32_t>                                   mguard_shared_row_group_;
     std::vector<float>                                     mguard_shared_row_gate_;

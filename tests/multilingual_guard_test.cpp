@@ -1145,6 +1145,181 @@ TEST(vocab_parallel_two_rank_probe_raw_topk_and_cross_shard_margin_flip) {
     for (int r = 0; r < 2; ++r) rh[r].ctx.shutdown();
 }
 
+TEST(tp_rendezvous_all_abort_and_active_paths_never_deadlock) {
+    MguardTpRendezvous tp;
+    constexpr size_t W = 4;
+
+    /* 1. Active happy path: all 4 ranks arrive and enter collective together. */
+    {
+        tp.begin_step(W);
+        const uint64_t ep = tp.want_epoch();
+        std::atomic<int> entered{0};
+        std::thread th[W];
+        int res[W]{};
+        for (size_t r = 0; r < W; ++r) {
+            th[r] = std::thread([&, r] {
+                auto dec = (r == 0) ? tp.publish_rank0(ep, RAD_OK, 2)
+                                    : tp.wait_follower(ep);
+                if (dec.aborted || dec.status < 0) { res[r] = dec.status; return; }
+                if (dec.n_active == 0) { res[r] = RAD_OK; return; }
+                const int rc = tp.wait_all_before_collective();
+                if (rc < 0) { res[r] = rc; return; }
+                entered.fetch_add(1, std::memory_order_relaxed);
+                res[r] = RAD_OK;
+            });
+        }
+        for (size_t r = 0; r < W; ++r) th[r].join();
+        CHECK_EQ(entered.load(), (int)W);
+        for (size_t r = 0; r < W; ++r) CHECK_EQ(res[r], RAD_OK);
+    }
+
+    /* 2. Follower aborts BEFORE rank 0 publishes active: 0 ranks enter collective. */
+    {
+        tp.begin_step(W);
+        const uint64_t ep = tp.want_epoch();
+        std::atomic<int> entered{0};
+        std::atomic<bool> f1_aborted{false};
+        std::thread th[W];
+        int res[W]{};
+        for (size_t r = 0; r < W; ++r) {
+            th[r] = std::thread([&, r] {
+                if (r == 1) {
+                    tp.abort(RAD_E_DEVICE);
+                    f1_aborted.store(true, std::memory_order_release);
+                    res[r] = RAD_E_DEVICE;
+                    return;
+                }
+                if (r == 0) {
+                    while (!f1_aborted.load(std::memory_order_acquire)) std::this_thread::yield();
+                }
+                auto dec = (r == 0) ? tp.publish_rank0(ep, RAD_OK, 3)
+                                    : tp.wait_follower(ep);
+                if (dec.aborted || dec.status < 0) { res[r] = dec.status; return; }
+                if (dec.n_active == 0) { res[r] = RAD_OK; return; }
+                const int rc = tp.wait_all_before_collective();
+                if (rc < 0) { res[r] = rc; return; }
+                entered.fetch_add(1, std::memory_order_relaxed);
+                res[r] = RAD_OK;
+            });
+        }
+        for (size_t r = 0; r < W; ++r) th[r].join();
+        CHECK_EQ(entered.load(), 0);
+        for (size_t r = 0; r < W; ++r) CHECK_EQ(res[r], RAD_E_DEVICE);
+    }
+
+    /* 3. Follower aborts AFTER rank 0 publishes active (rank 0 waiting at pre-collective gate). */
+    {
+        tp.begin_step(W);
+        const uint64_t ep = tp.want_epoch();
+        std::atomic<int> entered{0};
+        std::atomic<bool> r0_published{false};
+        std::thread th[W];
+        int res[W]{};
+        for (size_t r = 0; r < W; ++r) {
+            th[r] = std::thread([&, r] {
+                if (r == 3) {
+                    while (!r0_published.load(std::memory_order_acquire)) std::this_thread::yield();
+                    tp.abort(RAD_E_NOMEM);
+                    res[r] = RAD_E_NOMEM;
+                    return;
+                }
+                MguardTpRendezvous::Decision dec{};
+                if (r == 0) {
+                    dec = tp.publish_rank0(ep, RAD_OK, 2);
+                    r0_published.store(true, std::memory_order_release);
+                } else {
+                    dec = tp.wait_follower(ep);
+                }
+                if (dec.aborted || dec.status < 0) { res[r] = dec.status; return; }
+                if (dec.n_active == 0) { res[r] = RAD_OK; return; }
+                const int rc = tp.wait_all_before_collective();
+                if (rc < 0) { res[r] = rc; return; }
+                entered.fetch_add(1, std::memory_order_relaxed);
+                res[r] = RAD_OK;
+            });
+        }
+        for (size_t r = 0; r < W; ++r) th[r].join();
+        CHECK_EQ(entered.load(), 0);
+        for (size_t r = 0; r < W; ++r) CHECK_EQ(res[r], RAD_E_NOMEM);
+    }
+
+    /* 4. Rank 0 fails (abort or negative publish): all followers wake and skip collective. */
+    {
+        tp.begin_step(W);
+        const uint64_t ep = tp.want_epoch();
+        std::atomic<int> entered{0};
+        std::thread th[W];
+        int res[W]{};
+        for (size_t r = 0; r < W; ++r) {
+            th[r] = std::thread([&, r] {
+                if (r == 0) {
+                    tp.abort(RAD_E_STATE);
+                    res[r] = RAD_E_STATE;
+                    return;
+                }
+                auto dec = tp.wait_follower(ep);
+                if (dec.aborted || dec.status < 0) { res[r] = dec.status; return; }
+                if (dec.n_active == 0) { res[r] = RAD_OK; return; }
+                const int rc = tp.wait_all_before_collective();
+                if (rc < 0) { res[r] = rc; return; }
+                entered.fetch_add(1, std::memory_order_relaxed);
+                res[r] = RAD_OK;
+            });
+        }
+        for (size_t r = 0; r < W; ++r) th[r].join();
+        CHECK_EQ(entered.load(), 0);
+        for (size_t r = 0; r < W; ++r) CHECK_EQ(res[r], RAD_E_STATE);
+    }
+
+    /* 5. Inactive fast path (n_active == 0): rank 0 returns immediately without waiting for
+     *    a follower that hasn't arrived yet (zero extra sync on EN / code / zh-CN steps). */
+    {
+        tp.begin_step(W);
+        const uint64_t ep = tp.want_epoch();
+        auto dec0 = tp.publish_rank0(ep, RAD_OK, 0);
+        CHECK(!dec0.aborted);
+        CHECK_EQ(dec0.status, RAD_OK);
+        CHECK_EQ(dec0.n_active, 0);
+        /* Followers arriving later also get immediate inactive OK without blocking. */
+        for (size_t r = 1; r < W; ++r) {
+            auto dec = tp.wait_follower(ep);
+            CHECK(!dec.aborted);
+            CHECK_EQ(dec.status, RAD_OK);
+            CHECK_EQ(dec.n_active, 0);
+        }
+    }
+}
+
+TEST(extreme_subnormal_logit_scale_never_corrupts_top1_flips) {
+    const auto bytes = SyntheticFixture::build_bytes();
+    MultilingualGuard g;
+    CHECK_EQ(g.load_memory(bytes.data(), bytes.size(), "syn"), RAD_OK);
+    const MultilingualGuardConfig cfg = g.header_config();
+
+    MultilingualGuardState st;
+    const int32_t ids[4]  = { 0 /*Hanzi*/, 16 /*Korean*/, 56 /*Neutral*/, 1 };
+    float         vals[4] = { 10.0f, 9.0f, 5.0f, 4.0f };
+    /* 1e-38f causes eff_scale * pen[j] to overflow to -Inf -> delta must be dropped cleanly
+     * without polluting after or top1_flips. */
+    const int32_t n_mod = g.apply_to_candidates(cfg, st, /*k_act=*/0, /*g=*/1.0f,
+                                                ids, vals, 4, /*logit_scale=*/1e-38f);
+    CHECK_EQ(n_mod, 0);
+    CHECK_EQ(st.top1_flips, 0u);
+    CHECK_EQ(vals[0], 10.0f);
+    CHECK_EQ(vals[1], 9.0f);
+
+    std::vector<int32_t> pairs;
+    std::vector<float>   bvals;
+    const int32_t n_sp = g.compute_sparse_biases(cfg, st, /*k_act=*/0, /*g=*/1.0f,
+                                                 ids, vals, 4, /*row=*/0,
+                                                 0, SyntheticFixture::V,
+                                                 &pairs, &bvals, /*logit_scale=*/1e-38f);
+    CHECK_EQ(n_sp, 0);
+    CHECK(pairs.empty());
+    CHECK(bvals.empty());
+    CHECK_EQ(st.top1_flips, 0u);
+}
+
 } /* namespace */
 } /* namespace rad */
 

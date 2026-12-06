@@ -260,9 +260,21 @@ int Engine::step_state_init() {
         }
     }
     if (mguard_.loaded() && !ranks_.empty()) {
+        bool probe_ok = true;
+        for (const auto& rk : ranks_) {
+            if (!rk->sampler.has_mguard_probe() || rk->sampler.mguard_k() <= 0) {
+                probe_ok = false;
+                break;
+            }
+        }
         if (ranks_[0]->program.logits_hidden_buf == RAD_NULL_HANDLE) {
             RAD_WARN("multilingual guard: architecture plugin declared no pre-lm_head hidden "
                      "buffer; disabling guard so issue-ahead pipelining stays active");
+            mguard_.clear();
+            mguard_fence_vocab_.reset();
+        } else if (!probe_ok) {
+            RAD_WARN("multilingual guard: sampler top-K probe op unavailable on one or more ranks; "
+                     "disabling guard so issue-ahead pipelining stays active");
             mguard_.clear();
             mguard_fence_vocab_.reset();
         } else {

@@ -33,8 +33,10 @@
  */
 #pragma once
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -253,6 +255,114 @@ private:
     std::vector<float>      class_lut_;          /* [n_classes, n_groups] f32 (<= 0.0f) */
     uint8_t                 class_is_script_[kMultilingualGuardMaxClasses]{};
     uint8_t                 class_is_non_ascii_[kMultilingualGuardMaxClasses]{};
+};
+
+/* Multi-rank TP rendezvous for the multilingual guard.
+ *
+ * Ensures that under vocab-parallel TP (world_size > 1), every rank reaches an
+ * identical enter/skip/abort decision before calling Sampler::probe_raw_topk()
+ * (which invokes a cross-rank op_allgather_ followed by a synchronous stream sync):
+ *  - Inactive fast path (n_active == 0): rank 0 publishes and returns immediately
+ *    without waiting for followers.
+ *  - Active path (n_active > 0): every rank waits until all `world_size` ranks
+ *    have arrived cleanly (or any rank aborts) before entering probe_raw_topk().
+ *  - Any rank failure on any path (run_step, issue_scored_rows, build_step,
+ *    !mine, pre-existing step_status_ < 0) calls abort(err), waking all ranks
+ *    so none can ever deadlock inside a collective.
+ */
+class MguardTpRendezvous {
+public:
+    struct Decision {
+        int     status   = 0;
+        int64_t n_active = 0;
+        bool    aborted  = false;
+    };
+
+    /* Called once per step on the scheduler thread while all rank threads are parked. */
+    void begin_step(size_t world_size) {
+        std::lock_guard<std::mutex> lk(mu_);
+        world_size_  = world_size > 0 ? world_size : 1;
+        arrived_     = 0;
+        aborted_     = false;
+        status_      = 0;
+        n_active_    = 0;
+        ++want_epoch_;
+    }
+
+    uint64_t want_epoch() const { return want_epoch_; }
+
+    /* Callable by ANY rank on failure before reaching publish/wait. Preserves first error. */
+    void abort(int err) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (world_size_ <= 1) return;
+            if (status_ >= 0) status_ = (err < 0) ? err : -1;
+            n_active_    = 0;
+            aborted_     = true;
+            ready_epoch_ = want_epoch_;
+        }
+        cv_.notify_all();
+    }
+
+    /* Called by rank 0 (from RAII PublishGuard) after b_hout readback & gating.
+     * Returns the authoritative decision snapshot taken under the lock. */
+    Decision publish_rank0(uint64_t epoch, int status, int64_t n_active) {
+        Decision out{};
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (world_size_ <= 1) {
+                return Decision{ status, (status >= 0) ? n_active : 0, status < 0 };
+            }
+            ++arrived_;
+            if (!aborted_) {
+                status_   = status;
+                n_active_ = (status >= 0) ? n_active : 0;
+                if (status < 0) aborted_ = true;
+            }
+            ready_epoch_ = epoch;
+            out.status   = status_;
+            out.n_active = n_active_;
+            out.aborted  = aborted_;
+        }
+        cv_.notify_all();
+        return out;
+    }
+
+    /* Called by follower ranks (rank >= 1) to register arrival and wait for rank 0's decision. */
+    Decision wait_follower(uint64_t epoch) {
+        std::unique_lock<std::mutex> lk(mu_);
+        ++arrived_;
+        if (arrived_ >= world_size_) cv_.notify_all();
+        cv_.wait(lk, [this, epoch] {
+            return ready_epoch_ >= epoch || aborted_;
+        });
+        return Decision{ status_, n_active_, aborted_ };
+    }
+
+    /* Called by ALL ranks ONLY when Decision.n_active > 0 and !Decision.aborted,
+     * right before entering a cross-rank collective (Sampler::probe_raw_topk).
+     * Guarantees every rank arrived cleanly before any rank enters the collective,
+     * or returns the first error if any rank aborted. */
+    int wait_all_before_collective() {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (world_size_ <= 1) return 0;
+        cv_.wait(lk, [this] {
+            return arrived_ >= world_size_ || aborted_;
+        });
+        if (aborted_ || status_ < 0) return (status_ < 0) ? status_ : -1;
+        return 0;
+    }
+
+private:
+    std::mutex              mu_;
+    std::condition_variable cv_;
+    size_t                  world_size_  = 1;
+    size_t                  arrived_     = 0;
+    bool                    aborted_     = false;
+    uint64_t                want_epoch_  = 0;
+    uint64_t                ready_epoch_ = 0;
+    int                     status_      = 0;
+    int64_t                 n_active_    = 0;
 };
 
 } /* namespace rad */

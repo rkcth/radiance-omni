@@ -936,13 +936,14 @@ int32_t MultilingualGuard::compute_sparse_biases(const MultilingualGuardConfig& 
     int32_t top1_after = items[0].id;
     float   best_after = -INFINITY;
     for (int32_t j = 0; j < m; ++j) {
-        const float delta = (pen[j] < 0.0f) ? (eff_scale * pen[j]) : 0.0f;
-        const float after = items[j].val + delta;
+        const float raw_delta = (pen[j] < 0.0f) ? (eff_scale * pen[j]) : 0.0f;
+        const float delta     = std::isfinite(raw_delta) ? raw_delta : 0.0f;
+        const float after     = items[j].val + delta;
         if (j == 0 || after > best_after || (after == best_after && items[j].id < top1_after)) {
             best_after = after;
             top1_after = items[j].id;
         }
-        if (delta < 0.0f && std::isfinite(delta)) {
+        if (delta < 0.0f) {
             ++n_mod;
             if (out_pairs && out_vals &&
                 (int64_t)items[j].id >= vocab_lo && (int64_t)items[j].id < vocab_hi) {
@@ -987,13 +988,14 @@ int32_t MultilingualGuard::apply_to_candidates(const MultilingualGuardConfig& cf
     int32_t top1_after = items[0].id;
     float   best_after = -INFINITY;
     for (int32_t j = 0; j < m; ++j) {
-        const float delta = (pen[j] < 0.0f) ? (eff_scale * pen[j]) : 0.0f;
-        const float after = items[j].val + delta;
+        const float raw_delta = (pen[j] < 0.0f) ? (eff_scale * pen[j]) : 0.0f;
+        const float delta     = std::isfinite(raw_delta) ? raw_delta : 0.0f;
+        const float after     = items[j].val + delta;
         if (j == 0 || after > best_after || (after == best_after && items[j].id < top1_after)) {
             best_after = after;
             top1_after = items[j].id;
         }
-        if (delta < 0.0f && std::isfinite(delta)) {
+        if (delta < 0.0f) {
             cand_logits[items[j].idx] = after;
             ++n_mod;
         }
