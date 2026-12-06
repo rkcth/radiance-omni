@@ -1308,15 +1308,20 @@ void refresh_post_declare_defaults(const Config& cfg,
         }
     }
 
-    /* 3. grammar-jump-forward: reflect actual post-declare activation after bringup/fallback. */
+    /* 3. grammar-jump-forward: reflect actual post-declare activation after bringup/fallback.
+     * Note: bringup mutates cfg_.grammar_jump_forward = false when disabling it, while the
+     * pre-bringup entry recorded e->value == "on" whenever the user requested it. Check
+     * `was_requested` before overwriting e->value so bringup-disabled opt-ins report
+     * BaseDefault ("inactive after declare") rather than LegacyOptinIgnored. */
     if (ResolvedDefault* e = find_mut("grammar-jump-forward")) {
         const bool given = has_user_flag(cfg, "--grammar-jump-forward");
+        const bool was_requested = (e->value == "on") || cfg.grammar_jump_forward;
         e->value = grammar_jump_active ? "on" : "off";
         if (grammar_jump_active) {
             e->source            = DefaultSource::UserOverride;
             e->reason            = "explicit opt-in (lossless token-level grammar-as-drafter jump-forward)";
             e->changed_from_base = true;
-        } else if (given && cfg.grammar_jump_forward) {
+        } else if (was_requested) {
             e->source            = DefaultSource::BaseDefault;
             e->reason            = "inactive after declare (disabled for current model/execution mode)";
             e->changed_from_base = false;

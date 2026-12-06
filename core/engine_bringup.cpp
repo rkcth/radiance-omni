@@ -2977,6 +2977,26 @@ int Engine::declare() {
             softshield_.clear();
         }
     }
+    /* TP loop-breaker logit-bias availability check (mirrors Engine::step_state_init): run here
+     * right after declare so startup logs and /server_info["resolved_defaults"] agree with live
+     * runtime state if any TP rank lacks sample_logit_bias. */
+    if (loop_breaker_mode_ != LoopBreakerMode::Off && ranks_.size() > 1) {
+        bool all_bias_ok = true;
+        for (const auto& rk : ranks_) {
+            if (!rk->sampler.has_logit_bias()) {
+                all_bias_ok = false;
+                break;
+            }
+        }
+        if (!all_bias_ok) {
+            RAD_WARN("loop breaker: sample_logit_bias op unavailable on one or more TP ranks; "
+                     "disabling --loop-breaker to avoid mid-step host sync under TP");
+            loop_breaker_mode_ = LoopBreakerMode::Off;
+            loop_breaker_cfg_.mode = LoopBreakerMode::Off;
+            loop_breaker_cfg_.c2_exit_enabled = false;
+            loop_breaker_vocab_.reset();
+        }
+    }
 #ifdef RAD_OMNI_ONLY
     /* Synchronize post-declare Bucket D reflection (softshield tap binding / .hats manifest,
      * loop-breaker vocab gating, and grammar-jump-forward bringup/fallback resolution) before

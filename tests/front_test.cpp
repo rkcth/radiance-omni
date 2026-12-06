@@ -11,6 +11,7 @@
 #include "server_fakes.h"
 #include "cpp-httplib/httplib.h"
 
+#include "fleet/fleet.h"
 #include "server/front.h"
 
 #include <condition_variable>
@@ -986,6 +987,27 @@ TEST(front_sessions_cache_never_bypasses_readonly_remote_guard) {
     pc_save.peer = "192.168.1.50:50122";
     pc_save.headers["Host"] = "192.168.1.10:8000";
     CHECK_EQ(front.forward(std::move(pc_save)).status, 403);
+}
+
+TEST(history_readonly_redaction_strips_softshield_and_mguard_paths) {
+    const std::string raw =
+        R"({"live":{"control_vector":{"available":true,"file":"/srv/secret/cv.hats",)"
+        R"("cognitive_softshield":{"path":"/srv/secret/ss.bin","layer":26}},)"
+        R"("multilingual_guard":{"enabled":true,"path":"/srv/secret/mg.bin"}},)"
+        R"("requests":[{"id":1,"session_id":"sess-secret"}]})";
+    const std::string clean = rad::fleet::sanitize_history_body_readonly(raw, /*is_fleet=*/false);
+    CHECK(clean.find("/srv/secret") == std::string::npos);
+    CHECK(clean.find("sess-secret") == std::string::npos);
+    const json j = json::parse(clean);
+    REQUIRE(j.contains("live"));
+    CHECK(!j["live"]["control_vector"].contains("file"));
+    REQUIRE(j["live"]["control_vector"].contains("cognitive_softshield"));
+    CHECK(!j["live"]["control_vector"]["cognitive_softshield"].contains("path"));
+    CHECK_EQ(j["live"]["control_vector"]["cognitive_softshield"].value("layer", 0), 26);
+    REQUIRE(j["live"].contains("multilingual_guard"));
+    CHECK(!j["live"]["multilingual_guard"].contains("path"));
+    CHECK_EQ(j["live"]["multilingual_guard"].value("enabled", false), true);
+    CHECK(!j["requests"][0].contains("session_id"));
 }
 
 RAD_TEST_MAIN()

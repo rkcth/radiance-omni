@@ -328,6 +328,15 @@ struct WaitClock {
     ~WaitClock() { if (mine) t.store(0); }
 };
 
+void sanitize_fleet_status_readonly(json& st) {
+    if (!st.is_object()) return;
+    if (st.contains("host") && st["host"].is_object()) st["host"].erase("disk_tier");
+    if (st.contains("models") && st["models"].is_array()) {
+        for (json& m : st["models"])
+            if (m.is_object()) m.erase("error");
+    }
+}
+
 }  // namespace
 
 std::string unsupported(const FleetConfig& fc) {
@@ -338,6 +347,39 @@ std::string unsupported(const FleetConfig& fc) {
         if (m.park.vram != ParkSpec::Vram::None) add("models." + m.name + ".park.vram");
     }
     return out;
+}
+
+std::string sanitize_history_body_readonly(const std::string& body, bool is_fleet) {
+    json j = json::parse(body, nullptr, false);
+    if (!j.is_object()) return body;
+    bool changed = false;
+    if (j.contains("live") && j["live"].is_object()) {
+        if (is_fleet) {
+            sanitize_fleet_status_readonly(j["live"]);
+            changed = true;
+        } else {
+            if (j["live"].contains("control_vector") && j["live"]["control_vector"].is_object()) {
+                j["live"]["control_vector"].erase("file");
+                if (j["live"]["control_vector"].contains("cognitive_softshield") &&
+                    j["live"]["control_vector"]["cognitive_softshield"].is_object())
+                    j["live"]["control_vector"]["cognitive_softshield"].erase("path");
+                changed = true;
+            }
+            if (j["live"].contains("multilingual_guard") && j["live"]["multilingual_guard"].is_object()) {
+                j["live"]["multilingual_guard"].erase("path");
+                changed = true;
+            }
+        }
+    }
+    if (!is_fleet && j.contains("requests") && j["requests"].is_array()) {
+        for (json& r : j["requests"]) {
+            if (r.is_object() && r.contains("session_id")) {
+                r.erase("session_id");
+                changed = true;
+            }
+        }
+    }
+    return changed ? j.dump() : body;
 }
 
 namespace {
@@ -3209,41 +3251,6 @@ bool Fleet::readonly_operator_ok(const server::HttpRequest& q) const {
     return server::local_operator_readonly(q, op_.host, op_.allow_hosts,
                                            op_.dashboard_readonly_remote);
 }
-
-namespace {
-void sanitize_fleet_status_readonly(json& st) {
-    if (!st.is_object()) return;
-    if (st.contains("host") && st["host"].is_object()) st["host"].erase("disk_tier");
-    if (st.contains("models") && st["models"].is_array()) {
-        for (json& m : st["models"])
-            if (m.is_object()) m.erase("error");
-    }
-}
-
-std::string sanitize_history_body_readonly(const std::string& body, bool is_fleet) {
-    json j = json::parse(body, nullptr, false);
-    if (!j.is_object()) return body;
-    bool changed = false;
-    if (j.contains("live") && j["live"].is_object()) {
-        if (is_fleet) {
-            sanitize_fleet_status_readonly(j["live"]);
-            changed = true;
-        } else if (j["live"].contains("control_vector") && j["live"]["control_vector"].is_object()) {
-            j["live"]["control_vector"].erase("file");
-            changed = true;
-        }
-    }
-    if (!is_fleet && j.contains("requests") && j["requests"].is_array()) {
-        for (json& r : j["requests"]) {
-            if (r.is_object() && r.contains("session_id")) {
-                r.erase("session_id");
-                changed = true;
-            }
-        }
-    }
-    return changed ? j.dump() : body;
-}
-}  // namespace
 
 void Fleet::add_routes() {
     /* The fleet's own routes. Mutating routes stay strictly behind operator_ok (loopback + no

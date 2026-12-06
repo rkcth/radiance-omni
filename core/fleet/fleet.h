@@ -27,4 +27,9 @@ int run(FleetConfig& fc);
  * "". A file setting them is refused rather than half-honoured. */
 std::string unsupported(const FleetConfig& fc);
 
+/* Strip host filesystem paths and per-session identifiers from cached /history JSON before serving
+ * non-admin read-only remote dashboard callers (including live.control_vector.cognitive_softshield.path
+ * and live.multilingual_guard.path). */
+std::string sanitize_history_body_readonly(const std::string& body, bool is_fleet);
+
 }  // namespace rad::fleet

@@ -1236,7 +1236,9 @@ TEST(phase4e_lossless_and_bucket_d_optin_reflection) {
         REQUIRE(rd.find("cognitive-softshield") != nullptr);
         CHECK_EQ(rd.find("cognitive-softshield")->value, std::string("off"));
 
-        /* Simulate .hats manifest activating softshield while bringup disables grammar-jump & loop-breaker */
+        /* Simulate live bringup mutating cfg.grammar_jump_forward = false while .hats manifest
+         * activates softshield and bringup disables loop-breaker. */
+        cfg.grammar_jump_forward = false;
         omni::refresh_post_declare_defaults(cfg, /*softshield_active=*/true,
                                             /*softshield_from_hats=*/true,
                                             /*loop_breaker_mode=*/"off",
@@ -1249,6 +1251,7 @@ TEST(phase4e_lossless_and_bucket_d_optin_reflection) {
         REQUIRE(rd.find("grammar-jump-forward") != nullptr);
         CHECK_EQ(rd.find("grammar-jump-forward")->value, std::string("off"));
         CHECK_EQ(rd.find("grammar-jump-forward")->source, omni::DefaultSource::BaseDefault);
+        CHECK(rd.find("grammar-jump-forward")->reason.find("inactive after declare") != std::string::npos);
     }
 }
 

@@ -9772,15 +9772,33 @@ TEST(dashboard_readonly_remote_enforces_route_isolation_and_blocks_all_mutations
         }
         /* Filesystem paths are stripped from telemetry responses for read-only remote callers. */
         {
-            const json st = json::parse(send(*f, "GET", "/stats", "192.168.1.50:50122").body);
+            const std::string st_body = send(*f, "GET", "/stats", "192.168.1.50:50122").body;
+            CHECK(st_body.find("/srv/secret") == std::string::npos);
+            const json st = json::parse(st_body);
             CHECK(st.contains("control_vector"));
             CHECK(!st["control_vector"].contains("file"));
+            REQUIRE(st["control_vector"].contains("cognitive_softshield"));
+            CHECK(!st["control_vector"]["cognitive_softshield"].contains("path"));
+            CHECK_EQ(st["control_vector"]["cognitive_softshield"].value("layer", 0), 26);
 
-            const json info = json::parse(send(*f, "GET", "/server_info", "192.168.1.50:50122").body);
+            const std::string info_body = send(*f, "GET", "/server_info", "192.168.1.50:50122").body;
+            CHECK(info_body.find("/srv/secret") == std::string::npos);
+            const json info = json::parse(info_body);
             CHECK_EQ(info["engine"].value("container", ""), std::string("test.rad"));
             CHECK(!info["engine"].contains("checkpoint_dir"));
             CHECK(!info["engine"]["expert_stats"].contains("file"));
             CHECK(!info["engine"]["control_vector"].contains("file"));
+            REQUIRE(info["engine"]["control_vector"].contains("cognitive_softshield"));
+            CHECK(!info["engine"]["control_vector"]["cognitive_softshield"].contains("path"));
+            CHECK_EQ(info["engine"]["control_vector"]["cognitive_softshield"].value("layer", 0), 26);
+            REQUIRE(info["engine"].contains("multilingual_guard"));
+            CHECK(!info["engine"]["multilingual_guard"].contains("path"));
+            CHECK_EQ(info["engine"]["multilingual_guard"].value("enabled", false), true);
+
+            /* Admin loopback caller retains full diagnostic paths. */
+            const json adm_info = json::parse(send(*f, "GET", "/server_info", "127.0.0.1:50122", "localhost:8000").body);
+            CHECK_EQ(adm_info["engine"]["control_vector"]["cognitive_softshield"].value("path", ""), std::string("/srv/secret/ss.bin"));
+            CHECK_EQ(adm_info["engine"]["multilingual_guard"].value("path", ""), std::string("/srv/secret/mg.bin"));
 
             const json models = json::parse(send(*f, "GET", "/v1/models", "192.168.1.50:50122").body);
             CHECK(!models["data"][0].contains("root") || models["data"][0]["root"].get<std::string>().empty());
