@@ -525,8 +525,14 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
             if (!has_admin_access(req)) {
                 if (e.contains("expert_stats") && e["expert_stats"].is_object())
                     e["expert_stats"].erase("file");
-                if (e.contains("control_vector") && e["control_vector"].is_object())
+                if (e.contains("control_vector") && e["control_vector"].is_object()) {
                     e["control_vector"].erase("file");
+                    if (e["control_vector"].contains("cognitive_softshield") &&
+                        e["control_vector"]["cognitive_softshield"].is_object())
+                        e["control_vector"]["cognitive_softshield"].erase("path");
+                }
+                if (e.contains("multilingual_guard") && e["multilingual_guard"].is_object())
+                    e["multilingual_guard"].erase("path");
                 e.erase("checkpoint_dir");
                 if (auto it = e.find("container"); it != e.end() && it->is_string()) {
                     const std::string p = it->get<std::string>();

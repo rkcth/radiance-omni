@@ -751,13 +751,15 @@ struct HcCastRoute {
     rad_buf      h = 0;
     int64_t      n = 0, hc = 0, n_routes = 0, max_slots = 0, rtbl_elems = 0;
     int64_t      ood_rank = 0, gate_tbl_elems = 0;
-    /* Opt-in --cognitive-softshield target-layer residual tap (rank 0 only; null when OFF). */
+    /* Opt-in --cognitive-softshield target-layer residual tap (has_tap is set symmetrically on
+     * every TP rank so wflush()/pipelined() stay rank-identical; tap_dev is non-null on rank 0). */
+    bool     has_tap       = false;
     void*    tap_dev       = nullptr;
     int64_t* tap_rt        = nullptr;
     int64_t  tap_max_rows  = 0;
     int64_t  tap_row_bytes = 0;
 
-    bool steered() const { return op != 0 || op_gate != 0 || tap_dev != nullptr; }
+    bool steered() const { return op != 0 || op_gate != 0 || has_tap || tap_dev != nullptr; }
 
     static rad_buf declare_mask(RadBuilder* b, const char* name, const Geom& g,
                                 const RadControlVector* cv) {
@@ -811,8 +813,7 @@ struct HcCastRoute {
         uint8_t* seq_bytes = (uint8_t*) seq_route;
         ood_dist   = ood_active ? (float*)(seq_bytes + HC_CAST_OOD_OFF_BYTES) : nullptr;
 
-        if (do_tap && tap_desc.tap_dev && tap_desc.rt && tap_desc.max_rows > 0 &&
-            tap_desc.n_embd == n &&
+        if (do_tap && tap_desc.max_rows > 0 && tap_desc.n_embd == n &&
             ((int64_t) tap_desc.d_model == n || (hc > 1 && (int64_t) tap_desc.d_model == hc * n))) {
             int32_t dt = -1;
             int64_t eb = 0;
@@ -821,16 +822,19 @@ struct HcCastRoute {
             else if (g.dtype && std::strcmp(g.dtype, "f32") == 0)  { dt = RAD_F32;  eb = 4; }
             const int64_t rbytes = hc * n * eb;
             if (dt >= 0 && rbytes > 0 && rbytes <= tap_desc.max_row_bytes) {
-                tap_dev       = tap_desc.tap_dev;
-                tap_rt        = tap_desc.rt;
-                tap_max_rows  = tap_desc.max_rows;
-                tap_row_bytes = rbytes;
-                tap_rt[HC_SOFTSHIELD_TAP_RT_BOUND]     = 1;
-                tap_rt[HC_SOFTSHIELD_TAP_RT_DTYPE]     = (int64_t) dt;
-                tap_rt[HC_SOFTSHIELD_TAP_RT_HC]        = hc;
-                tap_rt[HC_SOFTSHIELD_TAP_RT_N_EMBD]    = n;
-                tap_rt[HC_SOFTSHIELD_TAP_RT_ROW_BYTES] = rbytes;
-                tap_rt[HC_SOFTSHIELD_TAP_RT_COPY_ERR]  = 0;
+                has_tap = true;
+                if (tap_desc.tap_dev && tap_desc.rt) {
+                    tap_dev       = tap_desc.tap_dev;
+                    tap_rt        = tap_desc.rt;
+                    tap_max_rows  = tap_desc.max_rows;
+                    tap_row_bytes = rbytes;
+                    tap_rt[HC_SOFTSHIELD_TAP_RT_BOUND]     = 1;
+                    tap_rt[HC_SOFTSHIELD_TAP_RT_DTYPE]     = (int64_t) dt;
+                    tap_rt[HC_SOFTSHIELD_TAP_RT_HC]        = hc;
+                    tap_rt[HC_SOFTSHIELD_TAP_RT_N_EMBD]    = n;
+                    tap_rt[HC_SOFTSHIELD_TAP_RT_ROW_BYTES] = rbytes;
+                    tap_rt[HC_SOFTSHIELD_TAP_RT_COPY_ERR]  = 0;
+                }
             }
         }
 

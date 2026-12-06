@@ -3654,4 +3654,34 @@ TEST(recorded_pass_coalesces_clean_table_refreshes_and_replays_routing) {
     if (f.ctx.records_passes()) CHECK(f.ctx.pass_counts().played >= 2);
 }
 
+TEST(batch_out_ids_identity_query_and_pass_key_guard_non_identity_modes) {
+    Ctx c;
+    RadBatch b{};
+    b.phase = RAD_PHASE_DECODE;
+    b.n_tok = 4;
+    b.n_out = 4;
+
+    /* Default off -> 0 */
+    CHECK_EQ(c.batch_out_ids_identity(&b), 0);
+    const uint64_t k0 = c.pass_key(&b);
+
+    /* Enabled on valid decode identity batch -> 1, and pass_key changes */
+    c.set_out_ids_identity(1);
+    CHECK_EQ(c.batch_out_ids_identity(&b), 1);
+    const uint64_t k1 = c.pass_key(&b);
+    CHECK(k1 != 0 && k0 != 0 && k1 != k0);
+
+    /* Defensively returns 0 on draft / enc / gen / score_only / partial n_out */
+    RadBatch bd = b; bd.draft_pass = 1;  CHECK_EQ(c.batch_out_ids_identity(&bd), 0);
+    RadBatch be = b; be.enc = 1;         CHECK_EQ(c.batch_out_ids_identity(&be), 0);
+    RadBatch bg = b; bg.gen = 1;         CHECK_EQ(c.batch_out_ids_identity(&bg), 0);
+    RadBatch bs = b; bs.score_only = 1;  CHECK_EQ(c.batch_out_ids_identity(&bs), 0);
+    RadBatch bp = b; bp.n_out = 2;       CHECK_EQ(c.batch_out_ids_identity(&bp), 0);
+
+    /* Explicitly cleared (e.g. when --multilingual-guard / logits_hidden_buf is active) -> 0 */
+    c.set_out_ids_identity(0);
+    CHECK_EQ(c.batch_out_ids_identity(&b), 0);
+    CHECK_EQ(c.pass_key(&b), k0);
+}
+
 RAD_TEST_MAIN_HOST_KARGS()

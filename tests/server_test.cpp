@@ -9707,7 +9707,7 @@ TEST(dashboard_readonly_remote_enforces_route_isolation_and_blocks_all_mutations
             o.model_path = "/srv/secret/models/test.rad";
             o.api_key = api_key;
             o.dashboard_readonly_remote = ro_remote;
-            o.engine_info = R"({"container":"/srv/secret/models/test.rad","checkpoint_dir":"/srv/secret/ckpt","expert_stats":{"interval":10,"file":"/srv/secret/xstats.bin"},"control_vector":{"available":true,"file":"/srv/secret/cv.gguf"}})";
+            o.engine_info = R"({"container":"/srv/secret/models/test.rad","checkpoint_dir":"/srv/secret/ckpt","expert_stats":{"interval":10,"file":"/srv/secret/xstats.bin"},"control_vector":{"available":true,"file":"/srv/secret/cv.gguf","cognitive_softshield":{"path":"/srv/secret/ss.bin","layer":26}},"multilingual_guard":{"enabled":true,"path":"/srv/secret/mg.bin"}})";
             o.graph_json = [] { return std::string(R"({"order":[]})"); };
             o.diagnostics_json = [] { return std::string(R"({"findings":[]})"); };
             o.lora_load = [](const std::string&, const std::string&, std::string*) { return RAD_OK; };
@@ -9721,7 +9721,7 @@ TEST(dashboard_readonly_remote_enforces_route_isolation_and_blocks_all_mutations
             d.control_vector.get_default = [] { return false; };
             d.control_vector.set_default = [](bool) {};
             d.control_vector.json = [] {
-                return std::string(R"({"available":true,"default":false,"file":"/srv/secret/cv.gguf"})");
+                return std::string(R"({"available":true,"default":false,"file":"/srv/secret/cv.gguf","cognitive_softshield":{"path":"/srv/secret/ss.bin","layer":26}})");
             };
             d.control_vector.list = [] { return std::string(R"({"slots":[]})"); };
             d.control_vector.upload_path = [](const std::string&, const std::string&, const CvecTune&, std::string*) { return RAD_OK; };

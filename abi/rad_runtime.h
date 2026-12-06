@@ -977,9 +977,10 @@ int rad_ckpt_snap(RadCtx* c, rad_kvgroup group, int layer);
 /* ================================================================== run-phase queries */
 const RadBatch* rad_batch(RadCtx* c);
 /* Host-side exact identity check for RadBatch::out_ids: 1 when n_out == n_tok > 0, !score_only,
- * not a KLD scoring step, not a draft/encoder/generator pass, and out_ids[i] == i for every i in
- * [0, n_out). 0 on every other step. Additive run-phase query; RAD_ABI_VERSION and
- * rad_abi_layout() do not move (sizeof(RadBatch) stays 544 bytes). */
+ * not a KLD scoring step, not a draft/encoder/generator pass, no post-step hidden-row consumer
+ * (such as --multilingual-guard / Program::logits_hidden_buf) requires gathered rows in b_hout,
+ * and out_ids[i] == i for every i in [0, n_out). 0 on every other step. Additive run-phase query;
+ * RAD_ABI_VERSION and rad_abi_layout() do not move (sizeof(RadBatch) stays 544 bytes). */
 int             rad_batch_out_ids_identity(RadCtx* c);
 /* The position of model layer `layer` among `group`'s bound layers, or -1 when this rank has no
  * pool for it or the group does not hold the layer: the lookup a RAD_KV operand makes, and the

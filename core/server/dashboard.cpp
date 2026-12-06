@@ -569,8 +569,12 @@ HttpResponse Server::handle_stats(const HttpRequest& req) {
     if (deps_.control_vector.json) {
         try {
             json cv = json::parse(deps_.control_vector.json());
-            /* Strip filesystem path for non-admin read-only remote callers. */
-            if (!has_admin_access(req) && cv.is_object()) cv.erase("file");
+            /* Strip filesystem paths for non-admin read-only remote callers. */
+            if (!has_admin_access(req) && cv.is_object()) {
+                cv.erase("file");
+                if (cv.contains("cognitive_softshield") && cv["cognitive_softshield"].is_object())
+                    cv["cognitive_softshield"].erase("path");
+            }
             o["control_vector"] = std::move(cv);
         } catch (const std::exception&) {
             /* A malformed snapshot is not worth failing /stats over; the field is omitted. */
