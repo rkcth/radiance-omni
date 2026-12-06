@@ -7388,10 +7388,12 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
         if (!std::strcmp(e, "1") || !std::strcmp(e, "scalar") || !std::strcmp(e, "asis")) return 1;
         return 2;
     }();
-    static const bool hcg_wr_on = [] {
+    static const int hcg_wr_env = [] {
         const char* e = std::getenv("RADIANCE_HC_WREAD_FORMG");
-        return !(e && e[0] == '0' && !e[1]);
+        if (!e || !e[0]) return -1; /* auto: E4M3 rows<=8, BF16 Form S-WR (rows>8) only */
+        return (e[0] == '0' && !e[1]) ? 0 : 1;
     }();
+    const bool hcg_wr_on = hcg_wr_env != 0;
     static const int hc_ta24_env = [] {
         const char* e = std::getenv("RADIANCE_HC_TA24");
         if (!e || !e[0]) return -1;
@@ -7422,12 +7424,15 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
                            && (((uintptr_t)ubuf & 15u) == 0u);
     /* Chained WMMA Form G-WR / Form S-WR + Kernel B3-WR: keeps tensor-core throughput AND
      * eliminates the separate hc_write launch via ubuf hstash. Supports E4M3 (n=2048, lr=256,
-     * rows=1..8) and lossless BF16 (n=2048/2560, lr=256/320, rows=1..16). Opt-out via
-     * RADIANCE_HC_WREAD_FORMG=0 to A/B against scalar hc_read_fused_kernel / hc_read_aw_kernel. */
+     * rows=1..8) and lossless BF16 (n=2048/2560, lr=256/320). On live R9700 TP=1, BF16 Form S-WR
+     * (rows 9..16) wins +4.7%..+14% while rows<=8 runs faster via hot-L2 chained hc_write_kernel
+     * + Form G WMMA; default BF16 WR to hcs_wr_ok (rows>8) unless RADIANCE_HC_WREAD_FORMG=1 forces
+     * Form G-WR for rows<=8, or =0 falls back to scalar hc_read_fused_kernel / hc_read_aw_kernel. */
+    const bool bf16_wr_rows = hcs_wr_ok
+                              || (hcg_wr_env == 1 && rows >= 1 && rows <= kFusedMaxRows);
     const bool hcg_wr_ok = injp != nullptr && hcg_wr_on && hcg_on && hcg_shape
                            && (f8 ? (n == 8LL * kThreads && lr == 256 && rows >= 1 && rows <= kFusedMaxRows)
-                                  : ((lr == 256 || lr == 320) &&
-                                     ((rows >= 1 && rows <= kFusedMaxRows) || hcs_wr_ok)))
+                                  : ((lr == 256 || lr == 320) && bf16_wr_rows))
                            && injw && inj && inj->data != injp->data && x->data != h->data
                            && g_hc_decode_form == 0 && (hrow % 2) == 0 && (xrow % 2) == 0
                            && (((uintptr_t)h->data & 3u) == 0u)
@@ -7441,7 +7446,10 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
     float* hcg_part = nullptr;
     const long hcg_rg = hcs ? 16 : rows <= 8 ? rows : 8;     /* rows a group of kernel A' */
     const long hcg_gy = (rows + hcg_rg - 1) / hcg_rg;
-    if (hcg_on && hcg_shape && (!injp || hcg_wr_ok || (f8 && (n != 8LL * kThreads || rows > kFusedMaxRows)))
+    if (hcg_on && hcg_shape
+        && (!injp || hcg_wr_ok
+            || (f8 && (n != 8LL * kThreads || rows > kFusedMaxRows))
+            || (!f8 && hcg_wr_on))
         && lr % kHcGTile == 0 && lr <= 2L * kThreads
         && (hcg_nt + 1) * hcg_gy <= (long)kHcGTilesMax
         && rows >= 1 && rows <= hcg_max && injw && inj && g_hc_decode_form == 0
