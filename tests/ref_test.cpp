@@ -2589,6 +2589,8 @@ TEST(op_vocabulary) {
         "lerp_sigmoid",
         /* CAST sequence-latched steering & soft-ramp token gates. */
         "hc_cast_route", "hc_cast_add", "hc_token_gate_eval",
+        /* Q4DFly2DraftModel (DFly2-KV) drafter ops. */
+        "attn_paged_lse", "dfly2_init_block", "dfly2_intra_merge", "dfly2_block_gated_attn",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -2604,12 +2606,14 @@ TEST(op_vocabulary) {
     CHECK_EQ(kern("attn_paged_rel")->n_constraints, 1);
     CHECK_EQ(kern("attn_paged_sink")->n_constraints, 1);
     CHECK(std::strcmp(kern("attn_paged_sink")->constraints[0].key, "block_size") == 0);
+    CHECK_EQ(kern("attn_paged_lse")->n_constraints, 1);
+    CHECK(std::strcmp(kern("attn_paged_lse")->constraints[0].key, "block_size") == 0);
     CHECK_EQ(kern("kv_store")->n_constraints, 1);
     CHECK_EQ(kern("gemm_nt")->n_constraints, 0);
     CHECK_EQ(kern("gdn_chunk_scan")->n_constraints, 0);
     int constrained = 0;
     for (int i = 0; i < api().kernel_count(); ++i) constrained += api().kernel_at(i)->n_constraints > 0;
-    CHECK_EQ(constrained, 7);   /* the 6 paged-block rows + gemm_nt_q_gated (fp8a8) */
+    CHECK_EQ(constrained, 8);   /* the 7 paged-block rows + gemm_nt_q_gated (fp8a8) */
 }
 
 TEST(rope_offset_and_inverse_rotate_subband_and_recover_input) {
@@ -13874,6 +13878,16 @@ std::vector<Geo> geometries() {
                                          .i("block_size", 4).i("causal", 1).i("window", 0)
                                          .s("q_dtype", "f32").s("kv_dtype", "f32").i("n_head", 4)
                                          .i("ctx", 9).i("d_rel", 4).i("extent", 8)),
+        G("attn_paged_lse", "q_len", 3, a.i("q_len", R).i("head_dim", 8).i("gqa", 2)
+                                         .i("block_size", 4).i("causal", 0).i("window", 0)
+                                         .s("q_dtype", "f32").s("kv_dtype", "f32").i("n_head", 4)
+                                         .i("ctx", 9)),
+        G("dfly2_init_block", "M", 2, a.i("M", R).i("block", 4).i("n", 8).s("dtype", "f32")),
+        G("dfly2_intra_merge", "M", 4, a.i("M", R).i("block", 4).i("n_head", 4).i("n_head_kv", 2)
+                                        .i("head_dim", 8).i("causal", 0).s("dtype", "f32")),
+        G("dfly2_block_gated_attn", "M", 2, a.i("M", R).i("slot", 2).i("max_slots", 8)
+                                             .i("n_head", 4).i("n_head_kv", 2).i("head_dim", 8)
+                                             .s("dtype", "f32")),
         G("attn_dense", "M", 6, a.i("M", R).i("head_dim", 8).i("gqa", 2).i("causal", 1)
                                 .s("dtype", "f32").i("n_head", 4)),
         /* One-row segments, so M is also the segment count (n_seq, the description's hint for

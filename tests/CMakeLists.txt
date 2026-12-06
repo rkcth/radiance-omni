@@ -722,6 +722,10 @@ if(TARGET kbench_mutant_test AND TARGET rad-kbench AND TARGET libref)
   endif()
 endif()
 
+if(TARGET dfly2_test)
+  set_target_properties(dfly2_test PROPERTIES ENABLE_EXPORTS ON)
+endif()
+
 # ================================================================== the device selftest
 #
 # r4d_selftest is the only check of libr4d's fusion claims: rows declaring a fused kernel

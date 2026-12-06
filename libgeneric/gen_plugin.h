@@ -441,6 +441,10 @@ int gen_rad_unrelayout_iqr_logits(const RadParam*, int, int, const RadEncoding*,
 
 int gen_rad_rmsnorm_quant_i8(const RadArgs* a, RadStream s);
 int gen_rad_rmsnorm_quant_i8g(const RadArgs* a, RadStream s);
+int gen_rad_gather_rows_i32(const RadArgs* a, RadStream s);
+int gen_rad_dfly2_init_block(const RadArgs* a, RadStream s);
+int gen_rad_dfly2_intra_merge(const RadArgs* a, RadStream s);
+int gen_rad_dfly2_block_gated_attn(const RadArgs* a, RadStream s);
 
 #ifdef __cplusplus
 }

@@ -1453,6 +1453,16 @@ static int ref_attn_paged_shape_impl(const RadParam* p, int n_p, int operand, Ra
 SHAPE_FN(attn_paged) { return ref_attn_paged_shape_impl(p, n_p, operand, out, "attn_paged"); }
 SHAPE_ALIAS(attn_paged_anchor_window, attn_paged)
 
+SHAPE_FN(attn_paged_lse) {
+    if (operand < 8) return ref_attn_paged_shape(p, n_p, operand, out);
+    if (operand != 8 || !out) return RAD_E_SHAPE;
+    const int64_t M = G("q_len"), gqa = GD("gqa", 1);
+    const int64_t nh = GD("n_head", gqa);
+    const int64_t S = n_seq_of(p, n_p);
+    if (M <= 0 || nh <= 0 || S <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().skip(8).f32({ S * M, nh }).finish("attn_paged_lse", operand, out);
+}
+
 /* attn_paged's operands and its tree's parents, each row an ordinary causal one (-2): a drawn
  * plane would name parents that are not a tree. */
 SHAPE_FN(attn_paged_tree) {
@@ -3734,4 +3744,37 @@ SHAPE_FN(router_scored_topk_vl) {
     const uint32_t D = act_dt(p, n_p);
     return Opd().t(D, { M, ne }).f32({ ne }).f32({ ne }).i32({ M })
         .idx({ M, k }, ne).t(D, { M, k }).finish("router_scored_topk_vl", operand, out);
+}
+
+SHAPE_FN(dfly2_init_block) {
+    const int64_t M = G("M"), block = G("block"), n = G("n");
+    if (M < 1 || block < 1 || block > 64 || n < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, n }).t(D, { M, n }).t(D, { n }).t(D, { n }).t(D, { M * block, n })
+        .finish("dfly2_init_block", operand, out);
+}
+
+SHAPE_FN(dfly2_intra_merge) {
+    const int64_t M = G("M"), block = G("block"), nh = G("n_head"), kvh = G("n_head_kv"),
+                  hd = G("head_dim");
+    if (M < 1 || block < 1 || block > 64 || (M % block) != 0 || nh < 1 || kvh < 1 ||
+        (nh % kvh) != 0 || hd < 1 || hd > 2048)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, nh * hd }).t(D, { M, kvh * hd }).t(D, { M, kvh * hd })
+        .t(D, { M, nh * hd }).f32({ M, nh }).t(D, { M, nh * hd }).t(D, { M, nh * hd })
+        .finish("dfly2_intra_merge", operand, out);
+}
+
+SHAPE_FN(dfly2_block_gated_attn) {
+    const int64_t M = G("M"), slot = G("slot"), ms = G("max_slots"), nh = G("n_head"),
+                  kvh = G("n_head_kv"), hd = G("head_dim");
+    if (M < 1 || ms < 1 || ms > 64 || slot < 0 || slot >= ms || nh < 1 || kvh < 1 ||
+        (nh % kvh) != 0 || hd < 1 || hd > 2048)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, nh * hd }).t(D, { (slot + 1) * M, kvh * hd })
+        .t(D, { (slot + 1) * M, kvh * hd }).t(D, { M, nh * hd }).t(D, { M, nh })
+        .f32({ nh, ms }).f32({ nh }).f32({ nh, ms }).t(D, { M, nh * hd })
+        .finish("dfly2_block_gated_attn", operand, out);
 }

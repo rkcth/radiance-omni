@@ -275,7 +275,7 @@ template <int HEAD_DIM, int KVP, int XOPT = 0>
  * combine (attn_paged_gate_quant; R4DGateQuant in r4d_attn_decode_h256_gqa6.hip). `XOPT` adds
  * option bits to the attention kernel's (O_KVI8: the int8 cache). */
 static int g8_decode_launch(const R4DArgs* a, RadStream stream,
-                            const R4DGateQuant* gq = nullptr) {
+                            const R4DGateQuant* gq = nullptr, float* lse_out = nullptr) {
     int emit_rc = RAD_OK;
     /* The rotated int4 cache's merge un-rotates each row (O_I4R, r4d_kv_i4r.h). */
     constexpr int ROT = (XOPT & O_I4R) ? 1 : 0;
@@ -375,6 +375,23 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
         }
 #undef G8_GQ_VEC
 #undef G8_GQ_GEN
+    } else if (lse_out) {
+        if (splits <= 64 && jobs3 >= G8_D_VECMIN) {
+            const int blocks = (jobs3 + G8_D_JPB - 1) / G8_D_JPB;
+            if (G8_D_OPT & 32)
+                emit_rc = R4D_EMIT(stream, (r4d_attn_splitkv_combine_vec_lse_kernel<HEAD_DIM, 4, 1, G8_D_JPB, 0, ROT>),
+                                   dim3(blocks), dim3(32 * G8_D_JPB), 0, *a, splits, G8_D_TILE, lse_out);
+            else
+                emit_rc = R4D_EMIT(stream, (r4d_attn_splitkv_combine_vec_lse_kernel<HEAD_DIM, 4, 0, G8_D_JPB, 0, ROT>),
+                                   dim3(blocks), dim3(32 * G8_D_JPB), 0, *a, splits, G8_D_TILE, lse_out);
+        } else {
+            if (G8_D_OPT & 32)
+                emit_rc = R4D_EMIT(stream, (r4d_attn_splitkv_combine_lse_kernel<HEAD_DIM, 4, 1, 0, ROT>),
+                                   dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), *a, splits, G8_D_TILE, lse_out);
+            else
+                emit_rc = R4D_EMIT(stream, (r4d_attn_splitkv_combine_lse_kernel<HEAD_DIM, 4, 0, 0, ROT>),
+                                   dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), *a, splits, G8_D_TILE, lse_out);
+        }
     } else if (splits <= 64 && jobs3 >= G8_D_VECMIN) {
         const int blocks = (jobs3 + G8_D_JPB - 1) / G8_D_JPB;
 #define G8_VEC(K_, PF, ...)                                                                    \
@@ -733,4 +750,47 @@ G8_I8_ENTRIES(i4r, 260, O_KVI4R)
 G8_I8_ENTRIES(i6r, 388, O_KVI6R)
 #endif
 #undef G8_I8_ENTRIES
+
+#if G8_BLOCK_SIZE == 4 && (R4D_ATTN_GQA == 8 || R4D_ATTN_GQA == 4)
+static int g8_lse_ptr(const RadArgs* a, const R4DArgs& r, float** out) {
+    if (!a || a->n_t < 9) return R4D_NO(RAD_E_INVAL);
+    const RadTensor* lse = r4d_opt(a, 8);
+    if (!lse) return R4D_NO(RAD_E_INVAL);
+    if (lse->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+    const long long rows = (long long)r4d_q_total(r) * r.q_heads;
+    if (r4d_numel(lse) < rows) return R4D_NO(RAD_E_SHAPE);
+    if ((lse->rank >= 1 && lse->stride[lse->rank - 1] != 1) ||
+        (lse->rank >= 2 && lse->stride[lse->rank - 2] != r.q_heads))
+        return R4D_NO(RAD_E_STRIDE);
+    *out = (float*)r4d_addr(lse);
+    return RAD_OK;
+}
+extern "C" int GQ_SYM(r4d_rad_attn_decode_lse_h256_gqa, _bf16)(const RadArgs* a, RadStream stream) {
+    R4DArgs r;
+    const int rc = g8_decode_common(a, &r, 256);
+    if (rc != RAD_OK) return rc;
+    r.chain = 0;
+    float* lse = nullptr;
+    const int lc = g8_lse_ptr(a, r, &lse);
+    if (lc != RAD_OK) return lc;
+    return g8_decode_launch<256, 1>(&r, stream, nullptr, lse);
+}
+#define G8_LSE_ENTRY(TAG, ROWB, XOPT)                                                              \
+extern "C" int GQ_SYM(r4d_rad_attn_decode_lse_h256_gqa, _##TAG)(const RadArgs* a,                  \
+                                                                RadStream stream) {                \
+    R4DArgs r;                                                                                     \
+    const int rc = g8_decode_common(a, &r, 256, ROWB);                                             \
+    if (rc != RAD_OK) return rc;                                                                   \
+    r.chain = 0;                                                                                   \
+    r.i4r_rot = ((XOPT) & O_I4R) ? rad_kv_i4r_rot_mask() : 0;                                      \
+    float* lse = nullptr;                                                                          \
+    const int lc = g8_lse_ptr(a, r, &lse);                                                         \
+    if (lc != RAD_OK) return lc;                                                                   \
+    return g8_decode_launch<256, 0, (XOPT)>(&r, stream, nullptr, lse);                             \
+}
+G8_LSE_ENTRY(i8,  516, O_KVI8)
+G8_LSE_ENTRY(i4r, 260, O_KVI4R)
+G8_LSE_ENTRY(i6r, 388, O_KVI6R)
+#undef G8_LSE_ENTRY
+#endif
 #endif

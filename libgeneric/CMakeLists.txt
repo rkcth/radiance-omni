@@ -34,6 +34,7 @@ set(GEN_SRC
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_dflash_select_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_dflash_tree_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_dflash_conv_t2_g16_bf16.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_dfly2.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_qsa_work_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_qsa_block_key_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_quant_act_i8.hip
