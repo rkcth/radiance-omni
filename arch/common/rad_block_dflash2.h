@@ -317,6 +317,8 @@ struct Dflash2 {
     rad_op op_cfc = 0, op_cnorm = 0, op_cnorm_q = 0, op_crope = 0, op_cstore = 0;
     rad_op op_cgath = 0;   /* the split fc's all-gather */
     rad_op op_ck[MAX_LAYERS] = {}, op_cv[MAX_LAYERS] = {}, op_cknorm[MAX_LAYERS] = {};
+    /* Context K+V combined K-parallel int8 GEMM (gemm_nt_q_multi, M <= 16), RAD_OP_OPT. */
+    rad_op op_ckv_multi[MAX_LAYERS] = {};
     /* The k norm, the k rotary and the cache store as one launch a layer (qkv_norm_rope_kv_store
      * with n_head 0 and v_norm 0), issued in place of those three where it resolves. */
     rad_op op_cqkr[MAX_LAYERS] = {};
@@ -333,6 +335,8 @@ struct Dflash2 {
     rad_op op_anorm[MAX_LAYERS] = {}, op_fnorm[MAX_LAYERS] = {};
     rad_op op_acoef[MAX_LAYERS] = {}, op_fcoef[MAX_LAYERS] = {};
     rad_op op_qp[MAX_LAYERS] = {}, op_kp[MAX_LAYERS] = {}, op_vp[MAX_LAYERS] = {};
+    /* Query Q+K+V combined K-parallel int8 GEMM (gemm_nt_q_multi, M <= 16), RAD_OP_OPT. */
+    rad_op op_qkv_multi[MAX_LAYERS] = {};
     rad_op op_op[MAX_LAYERS] = {};
     rad_op op_qn[MAX_LAYERS] = {}, op_kn[MAX_LAYERS] = {};
     /* The q and k norms, both rotaries and the cache store as one launch a layer
@@ -947,6 +951,28 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
          * and residency class. */
         op_ck[i] = w_k[i].gemm(b, crows, kvd, g.n_embd, {w.cq, w.cs}, {w.ck});
         op_cv[i] = w_v[i].gemm(b, crows, kvd, g.n_embd, {w.cq, w.cs}, {w.cv});
+        {
+            const char* em = std::getenv("RADIANCE_GEMM_MULTI");
+            const bool multi_on = !(em && em[0] == '0' && !em[1]);
+            auto plain_i8h = [](const DenseQ& d) {
+                return d.w8h && !d.mx && !d.iqr && d.g8 == RAD_SCALE_GROUP && d.w_rb <= 1;
+            };
+            if (multi_on && cfg.act_i8 && qgr == RAD_SCALE_GROUP &&
+                (g.n_embd % RAD_SCALE_GROUP) == 0 && (kvd % 16) == 0 &&
+                plain_i8h(w_k[i]) && plain_i8h(w_v[i]) &&
+                rad_op_declared(b, "gemm_nt_q_multi")) {
+                const int64_t m_hi = crows < 16 ? crows : 16;
+                const rad_op o_m = RAD_OP_OPT(
+                    b, "gemm_nt_q_multi",
+                    RAD_PARAMS(RAD_RANGE("M", 1, m_hi), RAD_INT("K", g.n_embd),
+                               RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "i8a8h"),
+                               RAD_INT("N0", kvd), RAD_INT("N1", kvd),
+                               RAD_INT("src0", 0), RAD_INT("src1", 0)),
+                    RAD_WEIGHTS(w_k[i].w, w_k[i].s, w_v[i].w, w_v[i].s));
+                if (o_m && rad_op_resolved(b, o_m))
+                    op_ckv_multi[i] = rw(b, o_m, {w.cq, w.cs}, {w.ck, w.cv});
+            }
+        }
         op_cknorm[i] = rw(b, RAD_OP(b, "rmsnorm",
                              RAD_PARAMS(RAD_RANGE("M", 1, crows * g.n_head_kv),
                                         RAD_INT("n", g.head_dim), RAD_F64("eps", g.eps),
@@ -1053,6 +1079,28 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         op_qp[i] = w_q[i].gemm(b, qrows, qd, g.n_embd, {w.h2q, w.h2s}, {w.q});
         op_kp[i] = w_k[i].gemm(b, qrows, kvd, g.n_embd, {w.h2q, w.h2s}, {w.k});
         op_vp[i] = w_v[i].gemm(b, qrows, kvd, g.n_embd, {w.h2q, w.h2s}, {w.v});
+        {
+            const char* em = std::getenv("RADIANCE_GEMM_MULTI");
+            const bool multi_on = !(em && em[0] == '0' && !em[1]);
+            auto plain_i8h = [](const DenseQ& d) {
+                return d.w8h && !d.mx && !d.iqr && d.g8 == RAD_SCALE_GROUP && d.w_rb <= 1;
+            };
+            if (multi_on && cfg.act_i8 && qgr == RAD_SCALE_GROUP &&
+                (g.n_embd % RAD_SCALE_GROUP) == 0 && (qd % 16) == 0 && (kvd % 16) == 0 &&
+                plain_i8h(w_q[i]) && plain_i8h(w_k[i]) && plain_i8h(w_v[i]) &&
+                rad_op_declared(b, "gemm_nt_q_multi")) {
+                const int64_t m_hi = qrows < 16 ? qrows : 16;
+                const rad_op o_m = RAD_OP_OPT(
+                    b, "gemm_nt_q_multi",
+                    RAD_PARAMS(RAD_RANGE("M", 1, m_hi), RAD_INT("K", g.n_embd),
+                               RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "i8a8h"),
+                               RAD_INT("N0", qd), RAD_INT("N1", kvd), RAD_INT("N2", kvd),
+                               RAD_INT("src0", 0), RAD_INT("src1", 0), RAD_INT("src2", 0)),
+                    RAD_WEIGHTS(w_q[i].w, w_q[i].s, w_k[i].w, w_k[i].s, w_v[i].w, w_v[i].s));
+                if (o_m && rad_op_resolved(b, o_m))
+                    op_qkv_multi[i] = rw(b, o_m, {w.h2q, w.h2s}, {w.q, w.k, w.v});
+            }
+        }
         op_qn[i] = rw(b, RAD_OP(b, "rmsnorm",
                          RAD_PARAMS(RAD_RANGE("M", 1, qrows * g.n_head), RAD_INT("n", g.head_dim),
                                     RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd_qk),
@@ -1558,10 +1606,20 @@ inline void Dflash2::context(RadCtx* c, const RadBatch* batch) const {
         const rad_kvgroup lkv = layer_kv(i);
         const RadKVGroupBatch* lkvb = (lkv == kv) ? kvb : kv_batch(batch, lkv);
         const int32_t* lslot = lkvb ? lkvb->slot_mapping : nullptr;
-        RAD_ISSUE_N(c, op_ck[i], T, brows(w.cq, T), brows(w.cs, T),
-                    RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.ck, T), RAD_NONE, w_k[i].bref());
-        RAD_ISSUE_N(c, op_cv[i], T, brows(w.cq, T), brows(w.cs, T),
-                    RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.cv, T), RAD_NONE, w_v[i].bref());
+        if (op_ckv_multi[i] && T <= 16 && !batch->lora_slot) {
+            RAD_ISSUE_N(c, op_ckv_multi[i], T,
+                        brows(w.cq, T), brows(w.cs, T),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        RAD_W(w_k[i].w), RAD_W(w_k[i].s),
+                        RAD_W(w_v[i].w), RAD_W(w_v[i].s),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        brows(w.ck, T), brows(w.cv, T), RAD_NONE, RAD_NONE, RAD_NONE);
+        } else {
+            RAD_ISSUE_N(c, op_ck[i], T, brows(w.cq, T), brows(w.cs, T),
+                        RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.ck, T), RAD_NONE, w_k[i].bref());
+            RAD_ISSUE_N(c, op_cv[i], T, brows(w.cq, T), brows(w.cs, T),
+                        RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.cv, T), RAD_NONE, w_v[i].bref());
+        }
         if (op_cqkr[i]) {
             RAD_ISSUE_N(c, op_cqkr[i], T, brows(w.ck, T), brows(w.ck, T), brows(w.cv, T),
                         praw(batch->positions, RAD_I32, T), RAD_W(w_kn[i]), RAD_W(w_kn[i]),
@@ -1630,12 +1688,23 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
                     wrow_slice(w_acb[i], 0, 1, cfg.taps * g.n_embd), brows(w.h2, T));
 
         RAD_ISSUE_N(c, op_qh2, T, brows(w.h2, T), brows(w.h2q, T), brows(w.h2s, T));
-        RAD_ISSUE_N(c, op_qp[i], T, brows(w.h2q, T), brows(w.h2s, T),
-                    RAD_W(w_q[i].w), RAD_W(w_q[i].s), brows(w.q, T), RAD_NONE, w_q[i].bref());
-        RAD_ISSUE_N(c, op_kp[i], T, brows(w.h2q, T), brows(w.h2s, T),
-                    RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.k, T), RAD_NONE, w_k[i].bref());
-        RAD_ISSUE_N(c, op_vp[i], T, brows(w.h2q, T), brows(w.h2s, T),
-                    RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.v, T), RAD_NONE, w_v[i].bref());
+        if (op_qkv_multi[i] && T <= 16 && !batch->lora_slot) {
+            RAD_ISSUE_N(c, op_qkv_multi[i], T,
+                        brows(w.h2q, T), brows(w.h2s, T),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        RAD_W(w_q[i].w), RAD_W(w_q[i].s),
+                        RAD_W(w_k[i].w), RAD_W(w_k[i].s),
+                        RAD_W(w_v[i].w), RAD_W(w_v[i].s),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        brows(w.q, T), brows(w.k, T), brows(w.v, T), RAD_NONE, RAD_NONE);
+        } else {
+            RAD_ISSUE_N(c, op_qp[i], T, brows(w.h2q, T), brows(w.h2s, T),
+                        RAD_W(w_q[i].w), RAD_W(w_q[i].s), brows(w.q, T), RAD_NONE, w_q[i].bref());
+            RAD_ISSUE_N(c, op_kp[i], T, brows(w.h2q, T), brows(w.h2s, T),
+                        RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.k, T), RAD_NONE, w_k[i].bref());
+            RAD_ISSUE_N(c, op_vp[i], T, brows(w.h2q, T), brows(w.h2s, T),
+                        RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.v, T), RAD_NONE, w_v[i].bref());
+        }
         prefetch_beside(c, op_pfo[i], pfo_w[i], T);
         const rad_kvgroup lkv = layer_kv(i);
         const RadKVGroupBatch* lkvb = (lkv == kv) ? kvb : kv_batch(batch, lkv);
