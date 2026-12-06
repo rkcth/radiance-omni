@@ -208,6 +208,8 @@ static const Flag g_flags[] = {
     "                                    requests run with the control vector on; the model's\n"
     "                                    own name keeps --control-vector's default. Needs\n"
     "                                    --control-vector off or on" },
+    { "--multilingual-guard", "PATH",   "opt-in HATS v3 Zero-KL Gated Rank-2 Margin multilingual\n"
+    "                                    vocab guard binary (.bin). Off by default (0% overhead)" },
     { "--deterministic",      nullptr,  "pin placement to the plan the loader made, so the resident\n"
     "                                    set cannot change under the heat engine. The sampler is\n"
     "                                    already order-independent and needs no pinning; note that\n"
@@ -1102,6 +1104,14 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
             c->control_vector_variant = v;
+        }
+        else if (S("--multilingual-guard")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (!*v) {
+                RAD_ERR("--multilingual-guard takes a non-empty file path");
+                return RAD_E_INVAL;
+            }
+            c->multilingual_guard = v;
         }
         else if (S("--deterministic"))         c->deterministic = true;
         else if (S("--checkpoint-interval"))   { if (!num(0, INT64_MAX, &c->checkpoint_interval)) return RAD_E_INVAL; }
@@ -2096,6 +2106,8 @@ const ShowRow kShow[] = {
     { "--control-vector-slots", [](const Config& c) {
           return c.control_vector_slots > 0 ? num(c.control_vector_slots)
                                             : std::string("0 (one vector, found at startup)"); } },
+    { "--multilingual-guard", [](const Config& c) {
+          return or_none(c.multilingual_guard, "off"); } },
     { "--deterministic",      [](const Config& c) { return onoff(c.deterministic); } },
     { "--checkpoint-interval", [](const Config& c) { return num(c.checkpoint_interval); } },
     { "--prefill-span",       [](const Config& c) { return num(c.prefill_span); } },

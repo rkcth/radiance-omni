@@ -259,6 +259,48 @@ int Engine::step_state_init() {
             if (oh) rad_dev_free(oh, RAD_MEM_HOST_PINNED);
         }
     }
+    if (mguard_.loaded()) {
+        for (auto& rk : ranks_) {
+            if (rad_dev_set(rk->device) < 0) continue;
+            if (rk->program.logits_hidden_buf == RAD_NULL_HANDLE) continue;
+            const BufferInfo& bi = rk->program.buffers[rk->program.logits_hidden_buf];
+            const int64_t elem_b = (bi.decl.dtype == RAD_F32) ? 4 : 2;
+            const int64_t rows   = std::max<int64_t>(bi.decl.shape[0], 1);
+            const int64_t bytes  = rows * (int64_t)mguard_.d_model() * elem_b;
+            rk->mguard_h_stage = rad_dev_alloc(bytes, RAD_MEM_HOST_PINNED);
+            if (!rk->mguard_h_stage) {
+                RAD_ERR("multilingual guard: rank %d could not pin %s for hidden readback",
+                        rk->index, humanb(bytes).c_str());
+                return RAD_E_NOMEM;
+            }
+            rk->mguard_h_cap_bytes = bytes;
+            RadEvent er = nullptr, ed = nullptr;
+            if (rad_event_create_local(&er) >= 0 && rad_event_create(&ed) >= 0) {
+                rk->mguard_h_ready = er;
+                rk->mguard_h_done  = ed;
+            } else {
+                if (er) rad_event_destroy(er);
+                if (ed) rad_event_destroy(ed);
+            }
+            /* Pre-reserve per-rank scratch so steady-state decode allocates nothing. */
+            const size_t n_rows_cap = (size_t)rows;
+            const size_t k_cap = (size_t)std::clamp(mguard_cfg_.top_k, 1, kMultilingualGuardMaxTopK);
+            rk->mguard_row_active.reserve(n_rows_cap);
+            rk->mguard_row_group.reserve(n_rows_cap);
+            rk->mguard_row_gate.reserve(n_rows_cap);
+            rk->mguard_cand_ids.reserve(n_rows_cap * k_cap);
+            rk->mguard_cand_vals.reserve(n_rows_cap * k_cap);
+            rk->mguard_bias_pairs.reserve(n_rows_cap * k_cap * 2);
+            rk->mguard_bias_vals.reserve(n_rows_cap * k_cap);
+            if (rk->index == 0)
+                rk->mguard_step_scores.reserve(n_rows_cap * (size_t)mguard_.n_groups());
+        }
+        if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+        if (!ranks_.empty() && ranks_[0]->program.logits_hidden_buf == RAD_NULL_HANDLE) {
+            RAD_WARN("multilingual guard: architecture plugin declared no pre-lm_head hidden "
+                     "buffer; guard will remain inactive on this model");
+        }
+    }
     return RAD_OK;
 }
 
@@ -269,6 +311,13 @@ void Engine::step_state_fini() {
         if (rk->eog) rad_dev_free(rk->eog, RAD_MEM_DEVICE);
         rk->step_slots = nullptr;
         rk->eog = nullptr;
+        if (rk->mguard_h_ready) { rad_event_destroy(rk->mguard_h_ready); rk->mguard_h_ready = nullptr; }
+        if (rk->mguard_h_done)  { rad_event_destroy(rk->mguard_h_done);  rk->mguard_h_done  = nullptr; }
+        if (rk->mguard_h_stage) {
+            rad_dev_free(rk->mguard_h_stage, RAD_MEM_HOST_PINNED);
+            rk->mguard_h_stage = nullptr;
+            rk->mguard_h_cap_bytes = 0;
+        }
     }
     if (slots_host_) rad_dev_free(slots_host_, RAD_MEM_HOST_PINNED);
     slots_host_ = nullptr;

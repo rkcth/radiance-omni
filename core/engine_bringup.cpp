@@ -2074,6 +2074,43 @@ int Engine::declare() {
         cvec_default_.store(false);
     }
 
+    /* Opt-in HATS v3 Zero-KL Gated Rank-2 Margin Multilingual Vocab Guard (--multilingual-guard).
+     * Loaded before rad_tools_declare so declare_sampler enables Builder::set_keep_logits_hidden
+     * and allocates dedicated top-K/logit-bias staging only when enabled (0% overhead when off). */
+    if (!cfg_.multilingual_guard.empty()) {
+        std::string mg_why;
+        const int mg_st = mguard_.load(cfg_.multilingual_guard, &mg_why);
+        if (mg_st < 0) {
+            RAD_ERR("--multilingual-guard: %s", mg_why.c_str());
+            return mg_st;
+        }
+        if ((int64_t)mguard_.d_model() != meta_.n_embd ||
+            (int64_t)mguard_.n_vocab() != meta_.n_vocab) {
+            RAD_ERR("--multilingual-guard '%s': dimension mismatch (artifact d_model=%d n_vocab=%d, "
+                    "model n_embd=%lld n_vocab=%lld)",
+                    cfg_.multilingual_guard.c_str(), mguard_.d_model(), mguard_.n_vocab(),
+                    (long long)meta_.n_embd, (long long)meta_.n_vocab);
+            mguard_.clear();
+            return RAD_E_INVAL;
+        }
+        mguard_cfg_ = MultilingualGuardConfig{};
+        if (cast_cfg_.fence_vocab) {
+            mguard_fence_vocab_ = cast_cfg_.fence_vocab;
+        } else if (vocab_) {
+            mguard_fence_vocab_ = cast_build_fence_vocab(vocab_);
+        }
+        RAD_INFO("multilingual guard: %s (%s, K=%d groups, D=%d, V=%d, U=%d classes; "
+                 "tau_on=%.2f tau_off=%.2f width=%.2f ema=%.2f margin=[%.1f,%.1f] p_nat=%.2f top_k=%d)",
+                 cfg_.multilingual_guard.c_str(), humanb((int64_t)mguard_.file_bytes()).c_str(),
+                 mguard_.n_groups(), mguard_.d_model(), mguard_.n_vocab(), mguard_.n_classes(),
+                 (double)mguard_cfg_.tau_on, (double)mguard_cfg_.tau_off,
+                 (double)mguard_cfg_.scale_width, (double)mguard_cfg_.ema_alpha,
+                 (double)mguard_cfg_.margin_lo, (double)mguard_cfg_.margin_hi,
+                 (double)mguard_cfg_.native_prob_min, mguard_cfg_.top_k);
+        decide("multilingual guard", cfg_.multilingual_guard,
+               "opt-in --multilingual-guard (Zero-KL Gated Rank-2 Margin Vocab Guard)");
+    }
+
     /* --expert-profile, read before the declare: the planner ranks residency by it, and a plugin
      * may derive its expert-parallel split from it (rad_expert_profile), which every rank must
      * see alike. */

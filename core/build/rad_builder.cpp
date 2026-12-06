@@ -2746,6 +2746,40 @@ void Builder::finish_buffer_liveness() {
                 last[h] = (int32_t)o;
             }
 
+    /* Opt-in --multilingual-guard: discover the trunk's final pre-lm_head hidden buffer before
+     * liveness assignment so its arena slot is never aliased before Sampler::run. Zero impact
+     * when keep_logits_hidden_ is false (the default). */
+    prog_.logits_hidden_buf = RAD_NULL_HANDLE;
+    if (keep_logits_hidden_ && prog_.logits_buf != RAD_NULL_HANDLE &&
+        (size_t)prog_.logits_buf < nb) {
+        rad_buf hbuf = RAD_NULL_HANDLE;
+        if (prog_.score_hidden != RAD_NULL_HANDLE && (size_t)prog_.score_hidden < nb) {
+            hbuf = prog_.score_hidden;
+        } else {
+            const RadBufDecl& ld = prog_.buffers[prog_.logits_buf].decl;
+            const int64_t logit_rows = ld.rank >= 2 ? ld.shape[0] : -1;
+            for (size_t o = 1; o < prog_.ops.size() && o < op_bufs_.size(); ++o) {
+                bool writes_logits = false;
+                for (rad_buf w : op_bufs_[o].writes) {
+                    if (w == prog_.logits_buf) { writes_logits = true; break; }
+                }
+                if (!writes_logits) continue;
+                for (rad_buf r : op_bufs_[o].reads) {
+                    if (r == RAD_NULL_HANDLE || (size_t)r >= nb) continue;
+                    const RadBufDecl& rd = prog_.buffers[r].decl;
+                    if (rd.rank == 2 && rd.shape[1] == prog_.meta.n_embd &&
+                        (logit_rows <= 0 || rd.shape[0] >= logit_rows) &&
+                        (rd.dtype == RAD_BF16 || rd.dtype == RAD_F32 || rd.dtype == RAD_F16)) {
+                        hbuf = r;
+                        break;
+                    }
+                }
+                if (hbuf != RAD_NULL_HANDLE) break;
+            }
+        }
+        prog_.logits_hidden_buf = hbuf;
+    }
+
     for (size_t i = 1; i < nb; ++i) {
         BufferInfo& b = prog_.buffers[i];
         /* Live at every op: PERSIST and DERIVED (set explicitly so the plan and the dump read one
@@ -2773,7 +2807,9 @@ void Builder::finish_buffer_liveness() {
          * life to the last op. The lm_head is at the end of the graph, so this costs almost no
          * sharing; the undeclared-use guard in core/runtime/issue.cpp enforces it. The pooled
          * output likewise: the engine reads it after the last op. */
-        if ((rad_buf)i == prog_.logits_buf || (rad_buf)i == prog_.pooled_buf) b.last_use = last_op;
+        if ((rad_buf)i == prog_.logits_buf || (rad_buf)i == prog_.pooled_buf ||
+            (keep_logits_hidden_ && (rad_buf)i == prog_.logits_hidden_buf))
+            b.last_use = last_op;
         /* The engine reads an encoder's auxiliary outputs (DeepStack taps, written by early
          * blocks) after the complete pass, so they cannot share later encoder scratch. The main
          * output is not extended: its last declared use is the encoder's final op and it is read

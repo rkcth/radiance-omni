@@ -31,6 +31,7 @@
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
 #include "sched/draft_depth.h"       /* --draft-depth adaptive: the stop rule */
+#include "sample/multilingual_guard.h"
 #include "sample/vocab_view.h"
 #include "runtime/rank_barrier.h"
 #include "format/omni.h"
@@ -1076,6 +1077,32 @@ private:
     int  issue_think_exit_rows(Rank& r);
     void think_exit_commit_step(const StepPlan& plan, const StepOut& so,
                                 const Scheduler::StepResult& res);
+
+    /* Opt-in HATS v3 Zero-KL Gated Rank-2 Margin Multilingual Vocab Guard
+     * (`--multilingual-guard <path>`, default OFF = 0% overhead).
+     * Per-step snapshots are staged on the scheduler thread before releasing ranks so rank
+     * threads share zero mutable state; persistent EMA/hysteresis state advances strictly on
+     * committed tokens in `multilingual_guard_commit_step` (rejected drafts never pollute EMA). */
+    struct MguardStepSeq {
+        uint64_t               seq              = 0;
+        size_t                 plan_idx         = 0;
+        int32_t                first_row        = -1;
+        int32_t                n_pos            = 0;
+        bool                   is_tree          = false;
+        bool                   guard1_suspended = false;
+        uint8_t                row_guard2[RAD_SCHED_MAX_SPEC + 1]{};
+        int32_t                draft_parent[RAD_SCHED_MAX_SPEC]{};
+        MultilingualGuardState committed_state{};
+    };
+    MultilingualGuard                                      mguard_;
+    MultilingualGuardConfig                                mguard_cfg_{};
+    std::shared_ptr<const CastFenceVocab>                  mguard_fence_vocab_;
+    std::unordered_map<uint64_t, MultilingualGuardState>   mguard_states_;
+    std::vector<MguardStepSeq>                             mguard_step_seqs_;
+    void stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& so);
+    int  issue_multilingual_guard(Rank& r, const RadBatch* b);
+    void multilingual_guard_commit_step(const StepPlan& plan, const StepOut& so,
+                                        const Scheduler::StepResult& res);
     /* Async D2H stream and pinned staging for CAST seq_route/ood_dist readback (avoids mid-step
      * rad_stream_sync on compute stream; synced right before sched_.commit). Borrows rank 0's
      * mover transfer stream when present to avoid opening a 4th hardware queue on RDNA4, and is

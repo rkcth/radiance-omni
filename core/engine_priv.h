@@ -92,6 +92,22 @@ struct Engine::Rank {
      * rank's shard; avoids stack-buffer async DMA UAF and pageable stream drains). */
     float*    think_exit_h = nullptr;
     int64_t   think_exit_cap = 0;
+    /* Opt-in --multilingual-guard per-rank staging & scratch (zero allocations when OFF).
+     * Reuses `mover.transfer_stream()` on GPU via `mguard_h_ready`/`mguard_h_done` event chain
+     * (same <=3 hardware queue policy as CAST). */
+    void*     mguard_h_stage     = nullptr;
+    int64_t   mguard_h_cap_bytes = 0;
+    RadEvent  mguard_h_ready     = nullptr;
+    RadEvent  mguard_h_done      = nullptr;
+    std::vector<uint8_t> mguard_row_active;
+    std::vector<int32_t> mguard_row_group;
+    std::vector<float>   mguard_row_gate;
+    std::vector<int32_t> mguard_cand_ids;
+    std::vector<float>   mguard_cand_vals;
+    std::vector<int32_t> mguard_bias_pairs;
+    std::vector<float>   mguard_bias_vals;
+    std::vector<float>   mguard_step_scores; /* rank 0 only: [n_rows, K] for commit-only EMA */
+    int64_t   mguard_step_rows   = 0;
     rad_buf   tok_buf = 0;      /* where the chain writes the sampled ids */
     /* The card's step state (sched/advance.h): one StepSlot per scheduler slot, and the sorted
      * end-of-generation ids acceptance stops at. Every rank keeps its own and computes the same
