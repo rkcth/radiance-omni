@@ -4223,6 +4223,12 @@ ROW_DEV_NOTUNE("hc_read_e4m3", "hc_read", "norm",
     "bf16 stream, E4M3 mixing matrices with f32 scales in each row (128-column groups for mix_down, a quarter row for mix_up), f32 gain, bf16 out, E4M3 + f32 scale for the twin",
     R4D_PRIO_ONLY, cHcReadE4m3, r4d_rad_hc_read, r4d_rad_hc_read_scratch, r4d_rad_layout_hc_e4m3, r4d_rad_relayout_hc_e4m3, r4d_shape_hc_read, r4d_rad_unrelayout_hc_e4m3),
 
+ROW_DEV_NOTUNE("hc_write_read_bf16", "hc_write_read", "norm",
+    "the previous connection's hc_write folded into hc_read_bf16's first launch: one launch fewer and one h round trip fewer per connection at TP=1 decode",
+    "as hc_read_bf16",
+    "as hc_read_bf16, plus bf16 inj_prev",
+    R4D_PRIO_ONLY, cHcRead, r4d_rad_hc_write_read, r4d_rad_hc_read_scratch, nullptr, nullptr, r4d_shape_hc_write_read),
+
 ROW_DEV_NOTUNE("hc_write_read_e4m3", "hc_write_read", "norm",
     "the previous connection's hc_write folded into hc_read_e4m3's first launch: one launch fewer a connection at decode",
     "any M; n a multiple of 512 and at most 7552; hc 2..4; lowrank a multiple of 64 up to 512; group 0 or 128",
@@ -5529,11 +5535,16 @@ extern "C" int rad_kernel_chain(int i) {
     }
     /* Opt-out toggles for BF16 HyperConn chaining: RADIANCE_BF16_HC_CHAIN=0 or
      * RADIANCE_BF16_HC_MODE=0|off reproduces stock unchained behavior for 3-way A/B. */
-    if (!std::strcmp(k->name, "hc_read_bf16") || !std::strcmp(k->name, "hc_write_bf16")) {
+    if (!std::strcmp(k->name, "hc_read_bf16") || !std::strcmp(k->name, "hc_write_bf16") ||
+        !std::strcmp(k->name, "hc_write_read_bf16")) {
         const char* c = std::getenv("RADIANCE_BF16_HC_CHAIN");
         if (c && c[0] == '0' && !c[1]) return 0;
         const char* m = std::getenv("RADIANCE_BF16_HC_MODE");
         if (m && (!std::strcmp(m, "0") || !std::strcmp(m, "off"))) return 0;
+        if (!std::strcmp(k->name, "hc_write_read_bf16")) {
+            const char* ew = std::getenv("RADIANCE_HC_WREAD_CHAIN");
+            if (ew && ew[0] == '0' && !ew[1]) return 0;
+        }
         return 2;
     }
     /* Opt-out toggle for hc_write_read_e4m3 chaining (RADIANCE_HC_WREAD_CHAIN=0 reproduces

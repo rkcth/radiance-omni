@@ -2328,7 +2328,8 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         l.mlp.step(c, batch);
         wdefer(l.hc_ffn);
         /* The request's control vector / CAST / offline capture, on the stream the write just finished. */
-        if (l.proj.steered() || l.cast_route.steered() || l.cast_add.steered() || cvec_capture_on())
+        if (batch->control_vector != 0 || l.proj.steered() || l.cast_route.steered() ||
+            l.cast_add.steered() || cvec_capture_on())
             wflush();
         l.proj.step(c, batch, 0, T);
         hc_capture_residual(c, batch, (int)li, m.b_h, g.n_embd, m.hccfg.hc, g.dtype, 0, T,
