@@ -954,4 +954,115 @@ TEST(real_sampler_build_step_and_libref_run_parity_with_logprobs) {
     }
 }
 
+/* 7. Bringup guards: embedding/retrieval metadata, generator probe, cvec capture, KLD/calib,
+ *    --draft-verify block, explicit --num-speculative-tokens 0 vs auto, and active drafter cap. */
+TEST(bringup_guards_embedding_generator_block_verify_and_spec_window) {
+    auto make_meta = [](const char* arch, const char* k1 = nullptr, const char* v1 = nullptr,
+                        const char* k2 = nullptr, const char* v2 = nullptr,
+                        std::vector<const char*>* ks = nullptr,
+                        std::vector<const char*>* vs = nullptr) {
+        RadModelMeta m{};
+        m.arch_id = arch;
+        if (ks && vs) {
+            ks->clear(); vs->clear();
+            if (k1) { ks->push_back(k1); vs->push_back(v1); }
+            if (k2) { ks->push_back(k2); vs->push_back(v2); }
+            m.n_kv = (int)ks->size();
+            m.kv_key = ks->empty() ? nullptr : ks->data();
+            m.kv_val = vs->empty() ? nullptr : vs->data();
+        }
+        return m;
+    };
+
+    std::vector<const char*> ks, vs;
+    RadArchProbe pb{};
+
+    /* 7a. Causal LLM metadata is NOT embedding; standalone auto window succeeds. */
+    {
+        RadModelMeta m = make_meta("qwen3", "is_causal", "true", nullptr, nullptr, &ks, &vs);
+        CHECK(!is_embedding_model_meta(m));
+        Config c;
+        c.grammar_jump_forward = true;
+        c.n_spec = 0;
+        c.given["--num-speculative-tokens"] = "command line";
+        std::string why;
+        REQUIRE_EQ(resolve_grammar_jump_bringup(&c, m, pb, /*n_spec_was_auto=*/true, false, &why), RAD_OK);
+        CHECK(c.grammar_jump_forward);
+        CHECK(c.grammar_jump_only);
+        CHECK_EQ(c.n_spec, 7);
+    }
+
+    /* 7b. Explicit --num-speculative-tokens 0 is refused cleanly. */
+    {
+        RadModelMeta m = make_meta("qwen3", nullptr, nullptr, nullptr, nullptr, &ks, &vs);
+        Config c;
+        c.grammar_jump_forward = true;
+        c.n_spec = 0;
+        c.given["--num-speculative-tokens"] = "command line";
+        CHECK_EQ(resolve_grammar_jump_bringup(&c, m, pb, /*n_spec_was_auto=*/false, false), RAD_E_INVAL);
+    }
+
+    /* 7c. All 5 embedding/retrieval patterns disable grammar jump-forward cleanly (n_spec stays 0). */
+    const struct { const char* arch; const char* k1; const char* v1; } embed_cases[] = {
+        { "qwen3",           "retrieval.type",        "embedding" },
+        { "qwen3",           "retrieval.type",        "rerank"    },
+        { "mistral3",        "text_config.is_causal", "false"     },
+        { "embeddinggemma2", nullptr,                 nullptr     },
+        { "laya",            nullptr,                 nullptr     },
+        { "nomicbert",       nullptr,                 nullptr     },
+    };
+    for (const auto& ec : embed_cases) {
+        RadModelMeta m = make_meta(ec.arch, ec.k1, ec.v1, nullptr, nullptr, &ks, &vs);
+        CHECK(is_embedding_model_meta(m));
+        Config c;
+        c.grammar_jump_forward = true;
+        c.n_spec = 0;
+        REQUIRE_EQ(resolve_grammar_jump_bringup(&c, m, pb, /*n_spec_was_auto=*/true, false), RAD_OK);
+        CHECK(!c.grammar_jump_forward);
+        CHECK(!c.grammar_jump_only);
+        CHECK_EQ(c.n_spec, 0);
+    }
+
+    /* 7d. Generator (pb.gen_rows > 0), cvec capture, KLD, and calibration disable cleanly. */
+    {
+        RadModelMeta m = make_meta("flux", nullptr, nullptr, nullptr, nullptr, &ks, &vs);
+        RadArchProbe gpb{}; gpb.gen_rows = 4096;
+        Config c; c.grammar_jump_forward = true; c.n_spec = 0;
+        REQUIRE_EQ(resolve_grammar_jump_bringup(&c, m, gpb, true, false), RAD_OK);
+        CHECK(!c.grammar_jump_forward);
+        CHECK_EQ(c.n_spec, 0);
+    }
+    {
+        RadModelMeta m = make_meta("qwen3", nullptr, nullptr, nullptr, nullptr, &ks, &vs);
+        Config c; c.grammar_jump_forward = true; c.n_spec = 0;
+        REQUIRE_EQ(resolve_grammar_jump_bringup(&c, m, pb, true, /*cvec_capture=*/true), RAD_OK);
+        CHECK(!c.grammar_jump_forward);
+        CHECK_EQ(c.n_spec, 0);
+    }
+    {
+        RadModelMeta m = make_meta("qwen3", nullptr, nullptr, nullptr, nullptr, &ks, &vs);
+        Config c; c.grammar_jump_forward = true; c.n_spec = 0; c.kld_corpus = "x"; c.kld_record = "y";
+        REQUIRE_EQ(resolve_grammar_jump_bringup(&c, m, pb, true, false), RAD_OK);
+        CHECK(!c.grammar_jump_forward);
+        CHECK_EQ(c.n_spec, 0);
+    }
+
+    /* 7e. --draft-verify block is refused with RAD_E_UNSUPPORTED. */
+    {
+        RadModelMeta m = make_meta("qwen3", nullptr, nullptr, nullptr, nullptr, &ks, &vs);
+        Config c; c.grammar_jump_forward = true; c.n_spec = 4; c.draft_verify_block = true;
+        CHECK_EQ(resolve_grammar_jump_bringup(&c, m, pb, false, false), RAD_E_UNSUPPORTED);
+    }
+
+    /* 7f. Existing drafter (n_spec = 4) keeps n_spec unchanged and grammar_jump_only = false. */
+    {
+        RadModelMeta m = make_meta("qwen3", nullptr, nullptr, nullptr, nullptr, &ks, &vs);
+        Config c; c.grammar_jump_forward = true; c.n_spec = 4; c.grammar_jump_max = 12;
+        REQUIRE_EQ(resolve_grammar_jump_bringup(&c, m, pb, false, false), RAD_OK);
+        CHECK(c.grammar_jump_forward);
+        CHECK(!c.grammar_jump_only);
+        CHECK_EQ(c.n_spec, 4);
+    }
+}
+
 RAD_TEST_MAIN()

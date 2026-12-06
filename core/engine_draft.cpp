@@ -665,7 +665,7 @@ void Engine::depth_step_note(const RadBatch* b, const StepOut& so) {
     bool pure = b->phase == RAD_PHASE_DECODE;
     int tokens = 0;
     for (size_t i = 0; i < plan.e.size(); ++i) {
-        if (plan.e[i].is_prefill) pure = false;
+        if (plan.e[i].is_prefill || plan.e[i].grammar_jump) pure = false;
         if (i < so.first_row.size() && so.first_row[i] >= 0)
             tokens += 1 + std::max(0, i < so.accepted.size() ? so.accepted[i] : 0);
     }

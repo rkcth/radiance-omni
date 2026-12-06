@@ -232,20 +232,14 @@ public:
     /* Whether allows_speculation's answer can no longer change. It changes only when a grammar
      * whose backend cannot rewind starts to constrain (on a commit). */
     bool speculation_fixed(uint64_t req_id) const;
-    /* True iff `req_id` currently has an actively constraining grammar (false when no grammar is
-     * attached, while `<think>`-deferred, or while a lazy grammar awaits its trigger). */
-    bool grammar_active(uint64_t req_id) const;
-    /* True iff `r` currently has at least one forced grammar token ready to jump (fast 1-step
-     * check; zero snapshot cost when allowed_count != 1, and warms the mask cache). */
-    bool has_forced_token(const Request& r) {
-        int32_t tok = -1;
-        return peek_forced_tokens(r, 1, &tok) > 0;
-    }
     /* Lossless token-level GBNF forced-token lookahead for `--grammar-jump-forward`. Peeks up to
      * `max_steps` consecutive forced tokens from `r`'s active grammar state without mutating live
      * state, respecting `max_tokens`, `stop_token_ids`, `suppress_tokens`, `stop` strings,
      * `thinking_budget`, and `ngram_ban`. Returns 0..max_steps tokens written to `out_ids`. */
     int peek_forced_tokens(const Request& r, int max_steps, int32_t* out_ids);
+    /* Release staged buffers and declared handles so a failed/retried Engine::declare() can
+     * re-declare cleanly without leaking pinned staging memory. */
+    void reset_declared();
     /* --draft-coupling: bind the per-round states of the linear draft just published, `n` of
      * them (0 clears). Each must name this request, the round it belongs to, and a `draw.mode` the
      * row actually ran. RAD_E_NOTFOUND for a request already ended here. */

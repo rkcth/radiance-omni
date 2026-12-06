@@ -569,6 +569,22 @@ void Sampler::stage_free() {
     mask_stage_   = nullptr;
 }
 
+void Sampler::reset_declared() {
+    stage_free();
+    declared_ = false;
+    reject_ = false;
+    couple_ = false;
+    trav_ = false;
+    mguard_ = false;
+    mguard_k_ = 0;
+    buf_params_ = buf_params_late_ = buf_hist_ = buf_brk_ = 0;
+    buf_ngram_ = buf_ngram_wl_ = buf_mask_ = buf_bias_idx_ = buf_bias_val_ = 0;
+    buf_mguard_bias_idx_ = buf_mguard_bias_val_ = 0;
+    buf_rej_q_ = buf_rej_tok_ = buf_rej_idx_ = buf_rej_probs_ = 0;
+    buf_couple_ = buf_trav_ = buf_cand_i_ = buf_cand_v_ = 0;
+    op_reject_ = 0;
+}
+
 Sampler::~Sampler() { stage_free(); }
 
 /* ================================================================== admission */
@@ -818,12 +834,6 @@ bool Sampler::allows_speculation(uint64_t req_id) const {
 bool Sampler::speculation_fixed(uint64_t req_id) const {
     auto it = seqs_.find(req_id);
     return it != seqs_.end() && (!it->second.grammar || it->second.grammar->can_speculate());
-}
-
-bool Sampler::grammar_active(uint64_t req_id) const {
-    auto it = seqs_.find(req_id);
-    if (it == seqs_.end() || !it->second.grammar) return false;
-    return !it->second.grammar->deferring_think() && it->second.grammar->constrains();
 }
 
 int Sampler::peek_forced_tokens(const Request& r, int max_steps, int32_t* out_ids) {

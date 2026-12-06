@@ -1476,6 +1476,66 @@ ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, in
     return { on ? 1 : 0, why };
 }
 
+bool is_embedding_model_meta(const RadModelMeta& meta) {
+    const char* rtype = rad_meta_gets(&meta, "retrieval.type", "");
+    if (rtype && (!std::strcmp(rtype, "embedding") || !std::strcmp(rtype, "rerank")))
+        return true;
+    auto is_false = [](const char* s) {
+        return s && (!std::strcmp(s, "false") || !std::strcmp(s, "False") || !std::strcmp(s, "0"));
+    };
+    if (is_false(rad_meta_gets(&meta, "is_causal", nullptr)) ||
+        is_false(rad_meta_gets(&meta, "text_config.is_causal", nullptr)))
+        return true;
+    const char* arch = meta.arch_id ? meta.arch_id : "";
+    return !std::strcmp(arch, "embeddinggemma2") ||
+           !std::strcmp(arch, "laya") ||
+           !std::strcmp(arch, "nomicbert");
+}
+
+int resolve_grammar_jump_bringup(Config* cfg, const RadModelMeta& meta,
+                                 const RadArchProbe& pb, bool n_spec_was_auto,
+                                 bool cvec_capture, std::string* reason_out) {
+    if (!cfg) return RAD_E_INVAL;
+    cfg->grammar_jump_only = false;
+    if (!cfg->grammar_jump_forward) return RAD_OK;
+
+    const bool embed_meta = is_embedding_model_meta(meta);
+    if (cfg->kld() || cfg->calib() || embed_meta || pb.gen_rows > 0 || cvec_capture) {
+        const char* mode = embed_meta ? "embedding" : pb.gen_rows > 0 ? "generator"
+                         : cvec_capture ? "cvec capture" : cfg->kld() ? "KLD" : "calibration";
+        RAD_INFO("grammar jump-forward: off -- not used in %s mode", mode);
+        if (reason_out) *reason_out = fmt("not used in %s mode", mode);
+        cfg->grammar_jump_forward = false;
+        return RAD_OK;
+    }
+    if (cfg->draft_verify_block) {
+        RAD_ERR("--grammar-jump-forward on cannot be combined with --draft-verify block "
+                "(a grammar-jump chain is uncoupled; use --draft-verify token | traversal)");
+        if (reason_out) *reason_out = "incompatible with --draft-verify block";
+        return RAD_E_UNSUPPORTED;
+    }
+    if (cfg->n_spec <= 0) {
+        if (cfg->given.count("--num-speculative-tokens") && !n_spec_was_auto) {
+            RAD_ERR("--grammar-jump-forward on requires a speculative verify window > 0; "
+                    "omit --num-speculative-tokens 0");
+            if (reason_out) *reason_out = "explicit --num-speculative-tokens 0";
+            return RAD_E_INVAL;
+        }
+        const int win = std::clamp(cfg->grammar_jump_max, 1, 31);
+        cfg->n_spec = win;
+        cfg->grammar_jump_only = true;
+        RAD_INFO("grammar jump-forward: on -- lossless token-level GBNF forced-token lookahead "
+                 "(up to %d token(s), standalone verify window %d)", cfg->grammar_jump_max, win);
+        if (reason_out) *reason_out = "--grammar-jump-forward on (standalone verify window)";
+        return RAD_OK;
+    }
+    const int eff = std::min(cfg->grammar_jump_max, cfg->n_spec);
+    RAD_INFO("grammar jump-forward: on -- lossless token-level GBNF forced-token lookahead "
+             "(up to %d token(s), capped to verify window %d)", cfg->grammar_jump_max, eff);
+    if (reason_out) *reason_out = "--grammar-jump-forward on";
+    return RAD_OK;
+}
+
 int Engine::declare() {
     /* An architecture that declares no streamed ops cannot stream, so with --kv-resident set on one
      * the flag is turned off here, with the decision named, before anything is planned for it. */
@@ -1918,33 +1978,10 @@ int Engine::declare() {
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
         const char* cap_env = std::getenv("RADIANCE_CVEC_CAPTURE_FILE");
         const bool  cvec_capture = cap_env && *cap_env;
-        if (cfg_.kld() || cfg_.calib() || embedding_ || pb.gen_rows > 0 || cvec_capture) {
-            RAD_INFO("grammar jump-forward: off -- not used in %s mode",
-                     embedding_ ? "embedding" : pb.gen_rows > 0 ? "generator"
-                     : cvec_capture ? "cvec capture" : cfg_.kld() ? "KLD" : "calibration");
-            cfg_.grammar_jump_forward = false;
-        } else if (cfg_.draft_verify_block) {
-            RAD_ERR("--grammar-jump-forward on cannot be combined with --draft-verify block "
-                    "(a grammar-jump chain is uncoupled; use --draft-verify token | traversal)");
-            return RAD_E_UNSUPPORTED;
-        } else if (cfg_.n_spec <= 0) {
-            if (cfg_.given.count("--num-speculative-tokens") && !n_spec_was_auto) {
-                RAD_ERR("--grammar-jump-forward on requires a speculative verify window > 0; "
-                        "omit --num-speculative-tokens 0");
-                return RAD_E_INVAL;
-            }
-            const int win = std::clamp(cfg_.grammar_jump_max, 1, 31);
-            cfg_.n_spec = win;
-            cfg_.grammar_jump_only = true;
-            RAD_INFO("grammar jump-forward: on -- lossless token-level GBNF forced-token lookahead "
-                     "(up to %d token(s), standalone verify window %d)", cfg_.grammar_jump_max, win);
-            decide("grammar jump-forward", "on", "--grammar-jump-forward on (standalone verify window)");
-        } else {
-            const int eff = std::min(cfg_.grammar_jump_max, cfg_.n_spec);
-            RAD_INFO("grammar jump-forward: on -- lossless token-level GBNF forced-token lookahead "
-                     "(up to %d token(s), capped to verify window %d)", cfg_.grammar_jump_max, eff);
-            decide("grammar jump-forward", "on", "--grammar-jump-forward on");
-        }
+        std::string why;
+        RAD_TRY(resolve_grammar_jump_bringup(&cfg_, meta_, pb, n_spec_was_auto, cvec_capture, &why));
+        if (cfg_.grammar_jump_forward && !why.empty())
+            decide("grammar jump-forward", "on", why.c_str());
     }
     /* The audio encoder's pass: the plugin's longest clip, when the model file carries an audio
      * encoder (`radiance.encoder` names one) and the deployment is not text-only. */
@@ -2322,70 +2359,107 @@ int Engine::declare() {
      * a serial loop times out. Registry::select() and init_instance() share a mutex for this. Each
      * thread binds its device first, because the current device is thread-local and the init
      * allocates on it. */
-    std::vector<int>         st(ranks_.size(), RAD_OK);
-    std::vector<std::thread> th;
-    th.reserve(ranks_.size());
-    for (auto& rp : ranks_) {
-        Rank* r = rp.get();
-        th.emplace_back([this, r, &st] {
-            EngineScope es(owner_, cfg_.served_model_name.c_str());
-            rad_deterministic_set(cfg_.deterministic ? 1 : 0);
-            const int ri = r->index;
-            LogRank lr(ri);
-            if (rad_dev_set(r->device) < 0) {
-                RAD_ERR("rank %d: could not bind device %d to declare on", ri, r->device);
-                st[(size_t)ri] = RAD_E_DEVICE;
-                return;
-            }
-            /* This rank's copy of the control vector's directions, on the device the thread has
-             * just bound. Uploaded outside the program's arena: it is not a weight (it is not in
-             * the container) and not an activation (it lives for the deployment). */
-            if (cvec_.loaded()) {
-                const float* d = control_vector_upload(cvec_, ri);
-                if (!d) {
+    std::vector<int> st(ranks_.size(), RAD_OK);
+    auto run_declare_pass = [&](bool upload_cvec) {
+        std::fill(st.begin(), st.end(), RAD_OK);
+        std::vector<std::thread> th;
+        th.reserve(ranks_.size());
+        for (auto& rp : ranks_) {
+            Rank* r = rp.get();
+            th.emplace_back([this, r, &st, upload_cvec] {
+                EngineScope es(owner_, cfg_.served_model_name.c_str());
+                rad_deterministic_set(cfg_.deterministic ? 1 : 0);
+                const int ri = r->index;
+                LogRank lr(ri);
+                if (rad_dev_set(r->device) < 0) {
+                    RAD_ERR("rank %d: could not bind device %d to declare on", ri, r->device);
                     st[(size_t)ri] = RAD_E_DEVICE;
                     return;
                 }
-                if (cvec_.has_cast()) {
-                    if (!control_vector_upload_cast(cvec_, ri, &cast_devs_[(size_t)ri])) {
-                        rad_dev_free((void*) d, RAD_MEM_DEVICE);
+                /* This rank's copy of the control vector's directions, on the device the thread has
+                 * just bound. Uploaded outside the program's arena: it is not a weight (it is not
+                 * in the container) and not an activation (it lives for the deployment). */
+                if (upload_cvec && cvec_.loaded()) {
+                    const float* d = control_vector_upload(cvec_, ri);
+                    if (!d) {
                         st[(size_t)ri] = RAD_E_DEVICE;
                         return;
                     }
+                    if (cvec_.has_cast()) {
+                        if (!control_vector_upload_cast(cvec_, ri, &cast_devs_[(size_t)ri])) {
+                            rad_dev_free((void*) d, RAD_MEM_DEVICE);
+                            st[(size_t)ri] = RAD_E_DEVICE;
+                            return;
+                        }
+                    }
+                    cvec_views_[(size_t)ri] = control_vector_view(
+                        cvec_, d, cvec_.has_cast() ? &cast_devs_[(size_t)ri] : nullptr);
                 }
-                cvec_views_[(size_t)ri] = control_vector_view(
-                    cvec_, d, cvec_.has_cast() ? &cast_devs_[(size_t)ri] : nullptr);
-            }
-            const RadBuildCtx bc = build_ctx(ri, cfg_.max_tok);
-            LoraDeclare ld;
-            ld.cfg = &cfg_.lora;
-            ld.targets = lora_targets_;
-            ld.sites_out = &r->lora_sites;
-            st[(size_t)ri] = rad_tools_declare(plugins_, meta_, bc, &r->program,
-                                               [this, ri](RadBuilder* bb, int64_t lw) {
-                                                   return declare_sampler(ri, bb, lw);
-                                               },
-                                               nullptr, sources(), true,
-                                               cfg_.lora.enabled() ? &ld : nullptr,
-                                               &expert_profile_);
-        });
-    }
-    /* A message is a step's bf16 residual rows, so the floor is a row count: a decode step has
-     * sequences x (1 + speculative depth) rows. */
-    if (cfg_.tp > 1 && !cfg_.tp_wire_exact) {
-        const int64_t row_bytes = meta_.n_embd > 0 ? meta_.n_embd * 2 : 1;
-        const int64_t exact_rows = (cfg_.tp_wire_min_kb * 1024 + row_bytes - 1) / row_bytes - 1;
-        RAD_WARN("tp wire: LOSSY (--tp-wire wht6) at %lld KiB a message and above. A cross-rank "
-                 "all-reduce of that size carries a quantised payload instead of bf16 (libr4d's "
-                 "is Walsh-Hadamard-rotated 6-bit at two ranks and tiered int8 at three and "
-                 "four), so this process does not compute the same function the exact wire does. "
-                 "Steps of at most %lld rows are exact: single-sequence decode, and a "
-                 "decode step until sequences x (1 + speculative depth) passes that; prefill and "
-                 "a busy decode step are lossy. --tp-wire-min-kb moves the floor.",
-                 (long long)cfg_.tp_wire_min_kb, (long long)exact_rows);
-    }
+                const RadBuildCtx bc = build_ctx(ri, cfg_.max_tok);
+                LoraDeclare ld;
+                ld.cfg = &cfg_.lora;
+                ld.targets = lora_targets_;
+                ld.sites_out = &r->lora_sites;
+                st[(size_t)ri] = rad_tools_declare(plugins_, meta_, bc, &r->program,
+                                                   [this, ri](RadBuilder* bb, int64_t lw) {
+                                                       return declare_sampler(ri, bb, lw);
+                                                   },
+                                                   nullptr, sources(), true,
+                                                   cfg_.lora.enabled() ? &ld : nullptr,
+                                                   &expert_profile_);
+            });
+        }
+        /* A message is a step's bf16 residual rows, so the floor is a row count: a decode step has
+         * sequences x (1 + speculative depth) rows. */
+        if (upload_cvec && cfg_.tp > 1 && !cfg_.tp_wire_exact) {
+            const int64_t row_bytes = meta_.n_embd > 0 ? meta_.n_embd * 2 : 1;
+            const int64_t exact_rows = (cfg_.tp_wire_min_kb * 1024 + row_bytes - 1) / row_bytes - 1;
+            RAD_WARN("tp wire: LOSSY (--tp-wire wht6) at %lld KiB a message and above. A cross-rank "
+                     "all-reduce of that size carries a quantised payload instead of bf16 (libr4d's "
+                     "is Walsh-Hadamard-rotated 6-bit at two ranks and tiered int8 at three and "
+                     "four), so this process does not compute the same function the exact wire does. "
+                     "Steps of at most %lld rows are exact: single-sequence decode, and a "
+                     "decode step until sequences x (1 + speculative depth) passes that; prefill and "
+                     "a busy decode step are lossy. --tp-wire-min-kb moves the floor.",
+                     (long long)cfg_.tp_wire_min_kb, (long long)exact_rows);
+        }
+        for (auto& t : th) t.join();
+    };
+    run_declare_pass(true);
 
-    for (auto& t : th) t.join();
+    /* Post-declare safety net for standalone grammar-jump verify windows: if a third-party or
+     * future embedding/pass-driven plugin declared `pooled_buf` / pass-driven mode, or an arch
+     * plugin refused `max_spec > 0` with `RAD_E_UNSUPPORTED`, fall back cleanly to `max_spec = 0`
+     * without aborting startup (skipping redundant cvec device uploads on the retry). */
+    if (cfg_.grammar_jump_only) {
+        bool is_pooled = false;
+        bool is_pass_driven = false;
+        bool arch_refused = false;
+        for (size_t i = 0; i < ranks_.size(); ++i) {
+            if (st[i] == RAD_E_UNSUPPORTED) arch_refused = true;
+            if (st[i] == RAD_OK && ranks_[i]->program.pooled_buf != RAD_NULL_HANDLE)
+                is_pooled = true;
+            if (st[i] == RAD_OK && ranks_[i]->program.is_pass_driven())
+                is_pass_driven = true;
+        }
+        if (is_pooled || is_pass_driven || arch_refused) {
+            const char* why_off = is_pooled ? "not used in embedding mode"
+                                : is_pass_driven ? "not used in generator mode"
+                                : "architecture does not support standalone verify window";
+            RAD_INFO("grammar jump-forward: off -- %s; re-declaring with max_spec = 0", why_off);
+            decide("grammar jump-forward", "off", why_off);
+            cfg_.grammar_jump_forward = false;
+            cfg_.grammar_jump_only = false;
+            cfg_.n_spec = 0;
+            for (auto& rp : ranks_) {
+                rp->program = Program{};
+                rp->lora_sites.clear();
+                rp->tok_buf = 0;
+                rp->sampler.reset_declared();
+            }
+            run_declare_pass(false);
+        }
+    }
 
     /* Declare always completes and reports the full miss list (spec §1 step 4), after the join and
      * in rank order so lists do not interleave. Printed once when all ranks agree (the normal

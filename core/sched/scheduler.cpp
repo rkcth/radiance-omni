@@ -1064,8 +1064,6 @@ void Scheduler::resolve_decode_draft_locked(SchedReq& s, Request& r, int depth) 
                 ngram = false;
             }
         }
-    } else if (s.n_draft == 0 && cfg_.grammar_jump_only) {
-        s.n_draft = 0;
     } else if (hybrid_on() && draft_.head_runs()) {
         /* The hybrid (scheduler.h): the head proposed; a long lookup match takes the
          * window instead, the whole of it. */
@@ -5261,18 +5259,6 @@ int Scheduler::commit(StepResult& res) {
         } else {
             s.suffix_hot = false;
         }
-        /* --grammar-jump-forward: does the committed grammar state now have a forced token ready?
-         * Evaluated under mu_ after `r.output` is updated and grammar `accept_token` has run, so
-         * `step_next_locked()` holds pipelining ONLY when a forced jump is actually ready. */
-        if (cfg_.grammar_jump_forward && grammar_jump_fn_ && e.produces_token &&
-            r.state == ReqState::Running && !r.sp.grammar.empty() && r.may_speculate &&
-            !kv_->has_runtime_window(r.id)) {
-            int32_t tok = -1;
-            s.grammar_jump_hot = grammar_jump_fn_(r, 1, &tok) > 0;
-        } else {
-            s.grammar_jump_hot = false;
-        }
-
         /* A request the next step carries finishes now but keeps its blocks, which that step
          * writes; its commit finds the request not running and returns them. */
         const bool carried = next_open_ && s.entry_next >= 0;
@@ -5281,6 +5267,21 @@ int Scheduler::commit(StepResult& res) {
             (int64_t)r.output.size() <= (int64_t)r.sp.min_tokens && r.sp.grammar.empty())
             eos = false;
         if (stop_tok_hit) eos = true;
+
+        /* --grammar-jump-forward: does the committed grammar state now have a forced token ready?
+         * Evaluated under mu_ after `r.output` is updated and grammar `accept_token` has run, so
+         * `step_next_locked()` holds pipelining ONLY when a forced jump is actually ready. Skip
+         * the 1-step peek on terminal commits (EOS, stop token, overflow, logprob error, or
+         * max_tokens reached). */
+        if (cfg_.grammar_jump_forward && grammar_jump_fn_ && e.produces_token &&
+            r.state == ReqState::Running && !eos && !overflowed && !lp_failed &&
+            (int64_t)r.output.size() < r.max_tokens && !r.sp.grammar.empty() && r.may_speculate &&
+            !kv_->has_runtime_window(r.id)) {
+            int32_t tok = -1;
+            s.grammar_jump_hot = grammar_jump_fn_(r, 1, &tok) > 0;
+        } else {
+            s.grammar_jump_hot = false;
+        }
 
         /* Finish. emit() already stops at max_tokens, so the resize below is a backstop: a >=
          * test that can only be == is easy to break quietly later. */

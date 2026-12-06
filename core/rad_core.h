@@ -2042,4 +2042,17 @@ struct ConfigFlag {
 };
 /* The table in order; *n is its length. */
 const ConfigFlag* config_flags(size_t* n);
+
+/* Pre-declare metadata heuristic for embedding / retrieval models (used before `rad_tools_declare`
+ * populates `Program::pooled_buf`, so standalone speculative windows are never declared for
+ * bidirectional / retrieval models). */
+bool is_embedding_model_meta(const RadModelMeta& meta);
+
+/* Pre-declare bringup resolution for `--grammar-jump-forward`: disables in non-generative modes
+ * (KLD, calibration, embedding/retrieval, generator, cvec capture), refuses `--draft-verify block`
+ * and explicit `--num-speculative-tokens 0`, and sizes a standalone verify window when no drafter
+ * is active (`grammar_jump_only = true`). Returns RAD_OK or a negative error code. */
+int resolve_grammar_jump_bringup(Config* cfg, const RadModelMeta& meta,
+                                 const RadArchProbe& pb, bool n_spec_was_auto,
+                                 bool cvec_capture, std::string* reason_out = nullptr);
 }
