@@ -117,6 +117,8 @@ set(R4D_UNITS
   # launches behind one entry point: the mix depends on every column of the low-rank waist, so it
   # needs a grid-wide barrier.
   "r4d_hc_bf16|"
+  "r4d_dflash_conv_fused|"
+  "r4d_qsa_work_pool_tail_bf16|"
   "r4d_dsa|"
   "r4d_mla|"
   "r4d_hca|"

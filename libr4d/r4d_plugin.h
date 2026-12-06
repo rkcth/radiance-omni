@@ -1042,6 +1042,13 @@ int r4d_fuse_attn_paged_gate_had_quant(const RadParam*, int, uint64_t, int, RadF
 int r4d_rad_attn_umt5(const RadArgs*, RadStream);
 int r4d_rad_attn_dense_ref_h128(const RadArgs*, RadStream);
 
+int r4d_rad_dflash_conv_had_quant_i8g(const RadArgs*, RadStream);
+int r4d_rad_dflash_conv_add_rmsnorm  (const RadArgs*, RadStream);
+int r4d_rad_qsa_work_bkey_tail       (const RadArgs*, RadStream);
+int r4d_shape_dflash_conv_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_dflash_conv_add_rmsnorm  (const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_qsa_work_bkey_tail       (const RadParam*, int, int, RadOpdDesc*);
+
 /* DeepSeek-V4.1's ops and the GEMMs over llama.cpp's native blocks: launches (r4d_ds41_<group>.hip)
  * and shapes (r4d_ds41_<group>_shapes.inc). */
 #include "r4d_ds41_elem.h"

@@ -389,6 +389,12 @@ typedef struct RadBatch {
      * Count is zero without such an encoder; pointers are null without media rows. */
     int32_t        n_mm_aux;
     const void*    mm_aux[RAD_ENCODER_MAX_AUX];
+    /* ---- appended under ABI 48 (exact identity out_ids flag) ----
+     * Host-side: 1 when n_out == n_tok > 0, !score_only, not a KLD scoring step, and
+     * out_ids[i] == i for every i in [0, n_out). 0 on every other step. Appended past the old
+     * 544-byte end (matching RadArchProbe/RadBuildCtx appends under ABI 48); the layout
+     * fingerprint moves with it so plugins must be rebuilt against these headers. */
+    int32_t        out_ids_identity;
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:

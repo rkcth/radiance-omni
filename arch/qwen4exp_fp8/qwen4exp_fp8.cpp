@@ -232,7 +232,9 @@ struct Model {
      * with an int8 row. */
     bool    arm8 = false;
 
-    rad_buf b_hout = 0, b_logits = 0;
+    rad_buf b_h_out = 0, b_hout = 0, b_logits = 0;
+    rad_op  op_gather_h = 0;
+    int64_t sparse_tail_max = 0;
     mutable HcCaptureState cap_state{};
 
     /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h). Declared only when
@@ -323,6 +325,14 @@ static bool hc_wread_on() {
     const char* e2 = getenv("RADIANCE_HC_WREAD");
     if (e2 && e2[0] == '0' && !e2[1]) return false;
     return true;
+}
+
+/* Hardened tail_identity gather_rows bypass + sparse output_hc / skip_mixer prefill bypass.
+ * Default ON (1); RADIANCE_TAIL_IDENTITY=0 reverts to full output_hc + gather_rows for A/B. */
+constexpr int64_t kSparseTailMaxRows = 256;
+static bool tail_identity_on() {
+    const char* e = getenv("RADIANCE_TAIL_IDENTITY");
+    return !(e && e[0] == '0' && !e[1]);
 }
 
 static Model g_model[MAX_SLOTS];
@@ -1735,6 +1745,24 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* Each routed layer predicts the next one's experts at its router input (MoeQ::xp_next). */
     for (size_t l = 0; l + 1 < m.layers.size(); ++l) m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;
 
+    /* ---- Sparse prefill gather of wide stream before output_hc.
+     * DFlash2 taps are validated strictly < g.n_layer - 1 above, so no tap reads output_hc.
+     * Capped at kSparseTailMaxRows so KLD mode's max_tok + max_seqs max_logit_rows does not
+     * inflate VRAM; uses RAD_OP_OPT so any backend with an n-bound falls back cleanly. */
+    if (g.max_logit_rows > 0 && rad_op_declared(b, "gather_rows")) {
+        const int64_t cap = std::min<int64_t>(g.max_logit_rows, kSparseTailMaxRows);
+        const rad_op cand = RAD_OP_OPT(b, "gather_rows",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, cap),
+                                                  RAD_INT("n", HN), RAD_STR("dtype", g.dtype)),
+                                       RAD_NOWEIGHTS);
+        if (cand && rad_op_resolved(b, cand)) {
+            m.sparse_tail_max = cap;
+            m.b_h_out = decl_b(b, nm.f("hc_out_gather"), g.act_dtype, {cap, HN});
+            if (!m.b_h_out) return RAD_E_INVAL;
+            m.op_gather_h = rw(b, cand, {m.b_h}, {m.b_h_out});
+        }
+    }
+
     /* ---- the 97th connection: no write half, no fp8 copy. It produces the bf16 hidden state the
      * lm_head reads; its `hc_norm` takes the place of a final norm (the checkpoint has no
      * `model.language_model.norm.weight`). */
@@ -1755,6 +1783,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                : nm.ckpt("model.language_model.hyper_connection_mixer."
                                          "input_mix_weight_up.weight");
         RAD_ARCH_TRY(m.mixer.declare(b, nm, g, nm.f("output_hc"), mc, mixw, mixs));
+        if (m.op_gather_h && m.mixer.op_read) {
+            RAD_ARCH_TRY(rad_op_reads (b, m.mixer.op_read, &m.b_h_out, 1));
+            RAD_ARCH_TRY(rad_op_writes(b, m.mixer.op_read, &m.b_hout, 1));
+        }
     }
 
     /* ---- the issue order of a decode step's small launches (AttnGatedQ::kv_first_rows,
@@ -1808,7 +1840,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                    RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
                                    RAD_STR("dtype", g.dtype)),
                         RAD_WEIGHTS(m.w_lm_head)),
-                    {m.b_hout}, {m.b_logits});
+                    {m.b_hout, m.a_x.x}, {m.b_logits});
     if (!m.op_embed || !m.op_gather || !m.op_logits) return RAD_E_INVAL;
 
     /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h).
@@ -2328,7 +2360,9 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         l.mlp.step(c, batch);
         wdefer(l.hc_ffn);
         /* The request's control vector / CAST / offline capture, on the stream the write just finished. */
-        if (l.proj.steered() || l.cast_route.steered() || l.cast_add.steered() || cvec_capture_on())
+        if (cvec_capture_on() ||
+            (batch->control_vector != 0 &&
+             (l.proj.steered() || l.cast_route.steered() || l.cast_add.steered())))
             wflush();
         l.proj.step(c, batch, 0, T);
         hc_capture_residual(c, batch, (int)li, m.b_h, g.n_embd, m.hccfg.hc, g.dtype, 0, T,
@@ -2391,14 +2425,47 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (pipelined(m, T)) step_pipelined(c, batch, m, pcu);
     else                 step_serial(c, batch, m, pcu);
 
-    m.mixer.read_pieces(c, T);
+    const bool tail_opt    = tail_identity_on();
+    const bool skip_mixer  = tail_opt && batch->n_out == 0;
+    const bool sparse_tail = tail_opt && m.op_gather_h &&
+                             batch->n_out > 0 && batch->n_out < T &&
+                             batch->n_out <= m.sparse_tail_max;
+    const bool tail_ident  = tail_opt && batch->out_ids_identity != 0 &&
+                             batch->n_out == T && !batch->score_only;
+
+    rad_buf logits_in = m.b_hout;
+    if (sparse_tail) {
+        const int64_t HN = m.hccfg.hc * g.n_embd;
+        RAD_ISSUE_N(c, m.op_gather_h, batch->n_out,
+                    brows(m.b_h, T), praw(batch->out_ids, RAD_I32, batch->n_out),
+                    brows(m.b_h_out, batch->n_out));
+        const int64_t piece  = m.mixer.c.read_rows;
+        const int64_t step_n = (piece > 0 && batch->n_out > piece) ? piece : batch->n_out;
+        for (int64_t r0 = 0; r0 < batch->n_out; r0 += step_n) {
+            const int64_t rn = std::min(step_n, batch->n_out - r0);
+            RAD_ISSUE_N(c, m.mixer.op_read, rn,
+                        brow_slice(m.b_h_out, r0, rn, HN),
+                        RAD_W(m.mixer.w_norm), RAD_W(m.mixer.w_down), RAD_W(m.mixer.w_up),
+                        RAD_NONE,
+                        brow_slice(m.b_hout, r0, rn, g.n_embd),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE);
+        }
+    } else if (!skip_mixer) {
+        m.mixer.read_pieces(c, T);
+        if (batch->n_out > 0) {
+            if (tail_ident) {
+                logits_in = m.a_x.x;
+            } else {
+                RAD_ISSUE_N(c, m.op_gather, batch->n_out,
+                            brows(m.a_x.x, T), praw(batch->out_ids, RAD_I32, batch->n_out),
+                            brows(m.b_hout, batch->n_out));
+            }
+        }
+    }
 
     if (batch->n_out > 0) {
-        RAD_ISSUE_N(c, m.op_gather, batch->n_out,
-                    brows(m.a_x.x, T), praw(batch->out_ids, RAD_I32, batch->n_out),
-                    brows(m.b_hout, batch->n_out));
         RAD_ISSUE_N(c, m.op_logits, batch->n_out,
-                    brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
+                    brows(logits_in, batch->n_out), RAD_W(m.w_lm_head),
                     brows(m.b_logits, batch->n_out));
     }
 }

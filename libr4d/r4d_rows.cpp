@@ -1444,6 +1444,24 @@ static const RadConstraint cHcReadE4m3[] = {
 static const RadConstraint cHcPlain[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cDflashConvHadQuantI8g[] = {
+    C_DIV("hidden_size", 128), C_GE("hidden_size", 128),
+    C_DIV("taps", 2), C_GE("taps", 2), C_LE("taps", 4),
+    C_DIV("group_size", 4), C_GE("group_size", 4), C_LE("group_size", 128),
+    C_DIV("group", 128), C_GE("group", 128), C_LE("group", 256),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDflashConvAddRmsNorm[] = {
+    C_DIV("hidden_size", 32), C_GE("hidden_size", 32),
+    C_DIV("taps", 2), C_GE("taps", 2), C_LE("taps", 4),
+    C_GE("group_size", 1), C_LE("group_size", 256),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cQsaWorkBkeyTail[] = {
+    C_DIV("n", 128), C_GE("n", 128), C_LE("n", 256),
+    C_GE("ratio", 4), C_LE("ratio", 4),
+    C_IN("dtype", "bf16"),
+};
 /* GLM's split projection only: eight 2048-column chunks of a 4 x 4096 residual. */
 /* Mamba-2 at a 128-wide state (four registers a lane) and heads in rows of 16 (four waves of four
  * rows): Nemotron-H's 64. */
@@ -4223,11 +4241,35 @@ ROW_DEV_NOTUNE("hc_read_e4m3", "hc_read", "norm",
     "bf16 stream, E4M3 mixing matrices with f32 scales in each row (128-column groups for mix_down, a quarter row for mix_up), f32 gain, bf16 out, E4M3 + f32 scale for the twin",
     R4D_PRIO_ONLY, cHcReadE4m3, r4d_rad_hc_read, r4d_rad_hc_read_scratch, r4d_rad_layout_hc_e4m3, r4d_rad_relayout_hc_e4m3, r4d_shape_hc_read, r4d_rad_unrelayout_hc_e4m3),
 
+ROW_DEV_NOTUNE("hc_write_read_bf16", "hc_write_read", "norm",
+    "the previous connection's hc_write folded into hc_read_bf16's first launch: one launch fewer and one h round trip fewer per connection at TP=1 decode",
+    "as hc_read_bf16",
+    "as hc_read_bf16, plus bf16 inj_prev",
+    R4D_PRIO_ONLY, cHcRead, r4d_rad_hc_write_read, r4d_rad_hc_read_scratch, nullptr, nullptr, r4d_shape_hc_write_read),
+
 ROW_DEV_NOTUNE("hc_write_read_e4m3", "hc_write_read", "norm",
     "the previous connection's hc_write folded into hc_read_e4m3's first launch: one launch fewer a connection at decode",
     "any M; n a multiple of 512 and at most 7552; hc 2..4; lowrank a multiple of 64 up to 512; group 0 or 128",
     "as hc_read_e4m3, plus bf16 inj_prev",
     R4D_PRIO_ONLY, cHcReadE4m3, r4d_rad_hc_write_read, r4d_rad_hc_read_scratch, r4d_rad_layout_hc_e4m3, r4d_rad_relayout_hc_e4m3, r4d_shape_hc_write_read, r4d_rad_unrelayout_hc_e4m3),
+
+ROW_DEV_NOTUNE("dflash_conv_had_quant_i8g_bf16", "dflash_conv_had_quant_i8g", "dflash",
+    "Fused DFlash2 prepare dynamic conv (BF16 rounded) + 128-wide FWHT + symmetric int8 activation quantization",
+    "hidden_size multiple of 128, taps 2 or 4, pow2 group_size 4..128, quant group 128 or 256",
+    "bf16 x/delta/base in, int8 codes and f32 per-group scales out",
+    R4D_PRIO_ONLY, cDflashConvHadQuantI8g, r4d_rad_dflash_conv_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_dflash_conv_had_quant_i8g),
+
+ROW_DEV_NOTUNE("dflash_conv_add_rmsnorm_bf16", "dflash_conv_add_rmsnorm", "dflash",
+    "Fused DFlash2 finish dynamic conv (BF16 rounded) + in-place residual add + RMSNorm (vectorized uint2/float4 default)",
+    "hidden_size multiple of 32, taps 2 or 4, pow2 group_size 1..256; src, x, y disjoint",
+    "bf16 src/delta/base/x/y, f32 or bf16 w",
+    R4D_PRIO_ONLY, cDflashConvAddRmsNorm, r4d_rad_dflash_conv_add_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_dflash_conv_add_rmsnorm),
+
+ROW_DEV_NOTUNE("qsa_work_bkey_tail_bf16", "qsa_work_bkey_tail", "attn",
+    "Fused Qwen4 QSA indexer key side: work list, mean/RMSNorm/RoPE block key, and bounded tail store",
+    "n 128 or 256, ratio 4, even rotary_dim <= n, mode neox/mrope/imrope, optional YaRN",
+    "bf16 raw keys and tail state, f32/bf16 k_norm gain, i32 tables, bf16 block-key cache",
+    R4D_PRIO_ONLY, cQsaWorkBkeyTail, r4d_rad_qsa_work_bkey_tail, nullptr, nullptr, nullptr, r4d_shape_qsa_work_bkey_tail),
 
 
 /* ---------------------------------------------------------------------------- all-reduce ----
@@ -5527,6 +5569,22 @@ extern "C" int rad_kernel_chain(int i) {
         for (const char* p = skip; (p = std::strstr(p, k->name)) != nullptr; p += n)
             if ((p == skip || p[-1] == ',') && (p[n] == ',' || p[n] == '\0')) return 0;
     }
+    /* Opt-out toggles for BF16 HyperConn chaining: RADIANCE_BF16_HC_MODE=0|off disables
+     * BF16 HC chaining, BF16 WMMA, and BF16 hc_write_read (reproducing stock unchained BF16 HC
+     * behavior for 3-way A/B; note hc_write_bf16 is also shared with E4M3-mix models, so leave
+     * RADIANCE_BF16_HC_MODE unset when running E4M3-mix models). */
+    if (!std::strcmp(k->name, "hc_read_bf16") || !std::strcmp(k->name, "hc_write_bf16") ||
+        !std::strcmp(k->name, "hc_write_read_bf16")) {
+        const char* c = std::getenv("RADIANCE_BF16_HC_CHAIN");
+        if (c && c[0] == '0' && !c[1]) return 0;
+        const char* m = std::getenv("RADIANCE_BF16_HC_MODE");
+        if (m && (!std::strcmp(m, "0") || !std::strcmp(m, "off"))) return 0;
+        if (!std::strcmp(k->name, "hc_write_read_bf16")) {
+            const char* ew = std::getenv("RADIANCE_HC_WREAD_CHAIN");
+            if (ew && ew[0] == '0' && !ew[1]) return 0;
+        }
+        return 2;
+    }
     /* Opt-out toggle for hc_write_read_e4m3 chaining (RADIANCE_HC_WREAD_CHAIN=0 reproduces
      * upstream v2.6.0 unchained behavior for 3-way A/B). */
     if (!std::strcmp(k->name, "hc_write_read_e4m3")) {
@@ -5571,7 +5629,8 @@ extern "C" int rad_kernel_chain(int i) {
          * them), the activation quantiser, the norms, the conv projection, the opening
          * convolution and the verify-height reductions */
                 "gemm_fp8a8_nt_m16", "gemm_i8a8_nt_m16", "quant_act_fp8", "quant_act_fp8_g32", "rmsnorm_bf16",
-                "add_rmsnorm_bf16",
+                "add_rmsnorm_bf16", "dflash_conv_had_quant_i8g_bf16", "dflash_conv_add_rmsnorm_bf16",
+                "qsa_work_bkey_tail_bf16",
         /* several int8 linears in one K-parallel launch (gemm_nt_q_multi) */
         "gemm_i8a8_multi_m16",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,

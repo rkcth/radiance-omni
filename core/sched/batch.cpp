@@ -1467,6 +1467,17 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         score_only = scored == n_out;
     }
 
+    /* Exact host-side identity check for out_ids (RadBatch::out_ids_identity): catches
+     * hidden_row >= 0 reordered rows, KLD extra rows, score_only, and partial prefill tails. */
+    int32_t out_ids_identity = 0;
+    if (n_out == n_tok && n_out > 0 && !score_only && !cfg_.kld()) {
+        bool id = true;
+        for (int64_t i = 0; i < n_out; ++i) {
+            if (s.h_out[i] != (int32_t)i) { id = false; break; }
+        }
+        out_ids_identity = id ? 1 : 0;
+    }
+
     /* ---------------------------------------------------------- the batch, one per rank */
     for (size_t r = 0; r < ranks_.size(); ++r) {
         void* const base = s.dev[r];
@@ -1484,6 +1495,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.n_out = n_out;
         B.out_ids = n_out ? on_rank(base, b0, s.d_out) : nullptr;
         B.score_only = score_only;
+        B.out_ids_identity = out_ids_identity;
         B.n_draft_out = n_dout;
         B.draft_out_ids = n_dout ? on_rank(base, b0, s.d_dout) : nullptr;
         B.q_lens = on_rank(base, b0, s.d_q);

@@ -431,11 +431,17 @@ inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
  * (libbw, libhalo, libr3d, etc.) fall back cleanly to separate hc_write + hc_read with zero
  * device_holes() misses. Controlled by RADIANCE_HC_WREAD=0 (or RADIANCE_HC_WRITE_READ=0) for A/B. */
 inline int HyperConn::declare_wread(RadBuilder* b, rad_buf inj_prev_, int64_t rows) {
-    if (!c.inject || !mix_e4m3 || !inj_prev_ || inj_prev_ == w.inj || rows < 1) return RAD_OK;
+    if (!c.inject || !inj_prev_ || inj_prev_ == w.inj || rows < 1) return RAD_OK;
     const char* ew = std::getenv("RADIANCE_HC_WREAD");
     if (ew && ew[0] == '0' && !ew[1]) return RAD_OK;
     const char* ew2 = std::getenv("RADIANCE_HC_WRITE_READ");
     if (ew2 && ew2[0] == '0' && !ew2[1]) return RAD_OK;
+    if (!mix_e4m3) {
+        const char* ebf = std::getenv("RADIANCE_BF16_HC_WREAD");
+        if (ebf && ebf[0] == '0' && !ebf[1]) return RAD_OK;
+        const char* em = std::getenv("RADIANCE_BF16_HC_MODE");
+        if (em && (!std::strcmp(em, "0") || !std::strcmp(em, "off"))) return RAD_OK;
+    }
     if (!rad_op_declared(b, "hc_write_read")) return RAD_OK;
     if (rows > g.max_tok) rows = g.max_tok;
     if (c.read_rows > 0 && rows > c.read_rows) rows = c.read_rows;
@@ -447,7 +453,7 @@ inline int HyperConn::declare_wread(RadBuilder* b, rad_buf inj_prev_, int64_t ro
                                               RAD_F64("wadd", g.wadd), RAD_INT("inject", 1),
                                               RAD_INT("group", c.quant ? RAD_SCALE_GROUP : 0),
                                               RAD_INT("rotate", (c.rotate || xrot) ? 1 : 0),
-                                              RAD_STR("mix", "e4m3")),
+                                              RAD_STR("mix", mix_e4m3 ? "e4m3" : "bf16")),
                                    wts, 4);
     if (!cand || !rad_op_resolved(b, cand)) return RAD_OK;
     op_wread = cand;

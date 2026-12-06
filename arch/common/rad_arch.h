@@ -1753,6 +1753,16 @@ inline rad_op decl_rotary(RadBuilder* b, const Geom& g, const char* name,
     p.push_back(RAD_F64("yarn_magnitude", g.yarn.magnitude));
     return rad_decl_op(b, name, p.data(), (int)p.size(), weights, nw);
 }
+inline rad_op decl_rotary_opt(RadBuilder* b, const Geom& g, const char* name,
+                              const RadParam* params, int n, const rad_weight* weights, int nw) {
+    if (g.yarn.factor == 0.0f) return rad_decl_op_opt(b, name, params, n, weights, nw);
+    std::vector<RadParam> p(params, params + n);
+    p.push_back(RAD_F64("yarn_factor", g.yarn.factor));
+    p.push_back(RAD_F64("yarn_low", g.yarn.low));
+    p.push_back(RAD_F64("yarn_high", g.yarn.high));
+    p.push_back(RAD_F64("yarn_magnitude", g.yarn.magnitude));
+    return rad_decl_op_opt(b, name, p.data(), (int)p.size(), weights, nw);
+}
 
 /* Reads a model's rotary scaling into `g.rope_scale` and `g.yarn`. Every architecture calls it
  * after geom_from, for the target ("") and for a drafter with its own config ("draft."). Only the

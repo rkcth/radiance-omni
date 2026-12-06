@@ -122,6 +122,10 @@ struct AttnGatedQ {
     /* The input was normed and quantised by the caller; this block declares no norm. */
     bool       ext_in = false;
     LinearQ  qg{}, kp{}, vp{}, o{};
+    /* QG+K+V combined K-parallel int8 GEMM (gemm_nt_q_multi, M <= 16) when all three share plain
+     * i8a8/i8a8h weights and activation pair; declared with RAD_OP_OPT so non-RDNA4 libraries
+     * fall back cleanly with 0 device_holes(). Controlled by RADIANCE_GEMM_MULTI (default 1). */
+    rad_op     op_qkv_multi = 0;
     /* Set by the architecture after declare: a `prefetch` of the out projection's leading bytes
      * (decl_prefetch, rad_arch.h), issued behind the q, k and v projections on decode steps
      * (prefetch_beside). 0 where none is declared. */
@@ -453,6 +457,38 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     RAD_ARCH_TRY(vp.declare(b, nm, g, nm.f("blk.%d.attn_v", l), kv_dim, g.n_embd,
                             RAD_SHARD_ROW, grp_layer(l), { src.v }, w.h, w.v,
                             0, {}, kv_span_lo, kv_span_hi));
+    {
+        const char* em = std::getenv("RADIANCE_GEMM_MULTI");
+        const bool multi_on = !(em && em[0] == '0' && !em[1]);
+        if (multi_on && w.h.q8 && w.h.s8 && w.h.g8 == RAD_SCALE_GROUP &&
+            qg.i8 && kp.i8 && vp.i8 &&
+            !qg.bf16 && !kp.bf16 && !vp.bf16 &&
+            !qg.iqr && !kp.iqr && !vp.iqr &&
+            !qg.op_q && !kp.op_q && !vp.op_q &&
+            !qg.row_i8 && !kp.row_i8 && !vp.row_i8 &&
+            qg.w_rb_val <= 1 && kp.w_rb_val <= 1 && vp.w_rb_val <= 1 &&
+            qg.a_full_k == 0 && kp.a_full_k == 0 && vp.a_full_k == 0 &&
+            qg.i8_rot == kp.i8_rot && qg.i8_rot == vp.i8_rot &&
+            qg.w_group == RAD_SCALE_GROUP && kp.w_group == RAD_SCALE_GROUP &&
+            vp.w_group == RAD_SCALE_GROUP &&
+            std::strcmp(qg.qdt_name, kp.qdt_name) == 0 &&
+            std::strcmp(qg.qdt_name, vp.qdt_name) == 0 &&
+            (!std::strcmp(qg.qdt_name, "i8a8") || !std::strcmp(qg.qdt_name, "i8a8h")) &&
+            (g.n_embd % RAD_SCALE_GROUP) == 0 &&
+            (qg_dim % 16) == 0 && (kv_dim % 16) == 0 &&
+            rad_op_declared(b, "gemm_nt_q_multi")) {
+            const int64_t m_hi = g.max_tok < 16 ? g.max_tok : 16;
+            const rad_op o_m = RAD_OP_OPT(
+                b, "gemm_nt_q_multi",
+                RAD_PARAMS(RAD_RANGE("M", 1, m_hi), RAD_INT("K", g.n_embd),
+                           RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", qg.qdt_name),
+                           RAD_INT("N0", qg_dim), RAD_INT("N1", kv_dim), RAD_INT("N2", kv_dim),
+                           RAD_INT("src0", 0), RAD_INT("src1", 0), RAD_INT("src2", 0)),
+                RAD_WEIGHTS(qg.w, qg.ws, kp.w, kp.ws, vp.w, vp.ws));
+            if (o_m && rad_op_resolved(b, o_m))
+                op_qkv_multi = rw(b, o_m, { w.h.q8, w.h.s8 }, { w.qg, w.k, w.v });
+        }
+    }
 
     /* The fused prologue (qk norms + rope + q|gate split) is a probe; the four unfused ops below
      * are declared either way and run when it does not resolve. Its schema takes a precomputed
@@ -883,6 +919,16 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE(c, qg.op, brows(w.h.x, T), RAD_W(qg.w), brows(w.qg, T));
         RAD_ISSUE(c, kp.op, brows(w.h.x, T), RAD_W(kp.w), brows(w.k,  T));
         RAD_ISSUE(c, vp.op, brows(w.h.x, T), RAD_W(vp.w), brows(w.v,  T));
+    } else if (op_qkv_multi && T <= 16 && !batch->lora_slot) {
+        RAD_ISSUE_N(c, op_qkv_multi, T,
+                    brows(w.h.q8, T), brows(w.h.s8, T),
+                    RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                    RAD_W(qg.w), RAD_W(qg.ws),
+                    RAD_W(kp.w), RAD_W(kp.ws),
+                    RAD_W(vp.w), RAD_W(vp.ws),
+                    RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                    brows(w.qg, T), brows(w.k, T), brows(w.v, T),
+                    RAD_NONE, RAD_NONE);
     } else if (T <= kv_first_rows && batch->phase == RAD_PHASE_DECODE) {
         kp.step(c, w.h, w.k,  T);
         vp.step(c, w.h, w.v,  T);
