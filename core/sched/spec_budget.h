@@ -36,8 +36,9 @@ namespace rad {
 
 namespace spec_detail {
 
+/* NaN maps to lo; +Inf clamps to hi and -Inf clamps to lo so monotonicity holds on [-Inf, +Inf]. */
 inline double safe_clamp(double v, double lo, double hi) {
-    if (!std::isfinite(v)) return lo;
+    if (std::isnan(v)) return lo;
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
@@ -53,7 +54,7 @@ inline double safe_logit(double p, double eps = 1e-4) {
 }
 
 inline double safe_sigmoid(double x) {
-    if (!std::isfinite(x)) return 0.5;
+    if (std::isnan(x)) return 0.5;
     if (x >= 0.0) {
         const double e = std::exp(-x);
         return 1.0 / (1.0 + e);
@@ -75,28 +76,31 @@ inline double safe_log1pexp(double x) {
 /* Trivially copyable parameter snapshot used on the decision path (frozen between steps so
  * concurrent readers and step-level decisions see immutable parameters). */
 struct SpecOnlineParams {
-    static constexpr int    kMaxPos       = 8;      /* RAD_MTP_COUPLE_MAX_ROUNDS */
-    static constexpr double kProbEps      = 1e-4;
-    static constexpr double kDefaultSlope = 1.0;
-    static constexpr double kDefaultPriorQ = 0.75;
-    static constexpr double kLambdaW      = 2.0;    /* L2 ridge precision on slope around 1.0 */
-    static constexpr double kLambdaB      = 2.0;    /* L2 ridge precision on intercepts around 0.0 */
-    static constexpr double kDefaultLcbZ  = 0.5;    /* conservative lower confidence bound multiplier */
-    static constexpr double kDefaultRowCost = 0.12; /* default marginal verify-row cost ratio */
-    static constexpr double kMinSlope     = 0.0;
-    static constexpr double kMaxSlope     = 8.0;
-    static constexpr double kMinIntercept = -8.0;
-    static constexpr double kMaxIntercept = 8.0;
+    static constexpr int    kMaxPos         = 8;      /* RAD_MTP_COUPLE_MAX_ROUNDS */
+    static constexpr double kProbEps        = 1e-4;
+    static constexpr double kDefaultSlope   = 1.0;
+    static constexpr double kDefaultPriorQ  = 0.75;
+    static constexpr double kLambdaW        = 2.0;    /* L2 ridge precision on slope around 1.0 */
+    static constexpr double kLambdaB        = 2.0;    /* L2 ridge precision on intercepts around 0.0 */
+    static constexpr double kDefaultLcbZ    = 0.5;    /* conservative lower confidence bound multiplier */
+    static constexpr double kDefaultRowCost = 0.12;   /* default marginal verify-row cost ratio */
+    static constexpr double kMinSlope       = 0.0;
+    static constexpr double kMaxSlope       = 8.0;
+    static constexpr double kMinIntercept   = -8.0;
+    static constexpr double kMaxIntercept   = 8.0;
+    /* Periodic probe interval (steps) when Arm B prunes a sequence to k = 0 so neither a single
+     * sequence nor the server can ever latch permanently at k = 0 after a low-acceptance spell. */
+    static constexpr uint32_t kEstProbeEvery = 16;
 
     double  slope = kDefaultSlope;
     double  intercept[kMaxPos] = {};
     /* Exact arrowhead-Hessian inverse diagnostics for O(1) conservative LCB:
-     *   S     = H_00 - sum_k H_0k^2 / H_kk  >= kLambdaW > 0
-     *   D_k   = H_kk                         >= kLambdaB > 0
-     *   c_k   = H_0k / H_kk
+     *   S       = H_00 - sum_k H_0k^2 / H_kk  >= kLambdaW > 0
+     *   D_k     = H_kk                         >= kLambdaB > 0
+     *   c_k     = H_0k / H_kk
      *   se_b[k] = 1 / sqrt(D_k)
      */
-    double  sqrt_S = 1.4142135623730951;             /* sqrt(kLambdaW) */
+    double  sqrt_S = 1.4142135623730951;              /* sqrt(kLambdaW) */
     double  center[kMaxPos] = {};
     double  se_b[kMaxPos] = {
         0.7071067811865475, 0.7071067811865475, 0.7071067811865475, 0.7071067811865475,
@@ -132,6 +136,11 @@ struct SpecOnlineParams {
             ? spec_detail::safe_logit(q_max, kProbEps)
             : logit_q_ewma[clamp_pos_idx(pos_1based)];
         return predict_cond_mle_z(pos_1based, z, seq_bias);
+    }
+
+    /* Global baseline conditional acceptance at position 1 using the online mean q_max. */
+    double global_baseline_prob() const {
+        return predict_cond_mle_z(1, logit_q_ewma[0], 0.0);
     }
 
     /* Conservative LCB conditional acceptance probability, strictly monotone non-decreasing in z:
@@ -217,17 +226,32 @@ struct SpecOnlineParams {
 };
 
 /* Stateful online estimator holding a fixed-size sliding ring buffer of censored (pos, z, y)
- * observations and fitting SpecOnlineParams via penalized-MLE Newton-Raphson with backtracking
- * line search and O(K) exact arrowhead Schur complement inversion. */
+ * observations and fitting SpecOnlineParams via active-set box-constrained penalized-MLE
+ * Newton-Raphson with backtracking line search and O(K) exact arrowhead Schur complement inversion. */
 class SpecOnlineEstimator {
 public:
     static constexpr int    kMaxPos       = SpecOnlineParams::kMaxPos;
     static constexpr int    kRingCap      = 512;
     static constexpr int    kRefitEvery   = 16;     /* chains between automatic Newton refits */
-    static constexpr int    kMaxNewton    = 6;
+    static constexpr int    kMaxNewton    = 10;
     static constexpr int    kMaxBacktrack = 8;
     static constexpr double kRecencyDecay = 0.995;  /* exponential recency decay per observation */
     static constexpr double kQEwmaAlpha   = 0.05;
+
+    struct Obs {
+        float   z = 0.0f;
+        uint8_t pos = 0;
+        uint8_t accepted = 0;
+    };
+
+    /* POD snapshot of the ring buffer + starting parameters so Scheduler can execute Newton refits
+     * completely outside Scheduler::mu_ with zero heap allocation and zero mutex contention. */
+    struct FitSnapshot {
+        SpecOnlineParams params{};
+        Obs ring[kRingCap] = {};
+        int ring_head = 0;
+        int ring_size = 0;
+    };
 
     SpecOnlineEstimator() { reset(); }
 
@@ -241,12 +265,15 @@ public:
     }
 
     /* Record one committed verified chain.
-     *   depth:    number of drafted tokens that were actually verified (> 0)
-     *   accepted: number of drafted tokens accepted in [0, depth]
-     *   q_max:    per-round top-1 probability max_x Q_r(x) for r = 1 .. n_q
-     *   n_q:      length of q_max
+     *   depth:      number of drafted tokens that were actually verified (> 0)
+     *   accepted:   number of drafted tokens accepted in [0, depth]
+     *   q_max:      per-round top-1 probability max_x Q_r(x) for r = 1 .. n_q
+     *   n_q:        length of q_max
+     *   auto_refit: if true, runs refit() inline every kRefitEvery chains; if false, caller
+     *               checks refit_due() and runs refit_from_snapshot() outside its lock.
      * Right-censored: only positions 1 .. min(depth, accepted + 1) were evaluated by the verify. */
-    void observe_chain(int depth, int accepted, const float* q_max, int n_q) {
+    void observe_chain(int depth, int accepted, const float* q_max, int n_q,
+                       bool auto_refit = true) {
         if (depth <= 0 || accepted < 0 || !q_max || n_q <= 0) return;
         if (accepted > depth) accepted = depth;
         const int eval_n = std::min({ depth, n_q, accepted + 1, kMaxPos });
@@ -270,33 +297,62 @@ public:
         }
         if (!added_any) return;
         ++params_.n_chains;
-        if (++chains_since_refit_ >= kRefitEvery) {
+        ++chains_since_refit_;
+        if (auto_refit && chains_since_refit_ >= kRefitEvery) {
             refit();
             chains_since_refit_ = 0;
         }
     }
 
-    /* Run damped Newton-Raphson on the L2-penalized logistic negative log-likelihood over the
-     * sliding ring buffer and update params_ (with exact arrowhead inverse Hessian for LCB). */
-    void refit() {
-        if (ring_size_ <= 0) return;
+    bool refit_due() const { return chains_since_refit_ >= kRefitEvery && ring_size_ > 0; }
+
+    /* Copy ring state into `out` (under lock) and clear the pending refit counter. */
+    void take_fit_snapshot(FitSnapshot* out) {
+        if (!out) return;
+        out->params = params_;
+        out->ring_head = ring_head_;
+        out->ring_size = ring_size_;
+        for (int i = 0; i < ring_size_; ++i) out->ring[i] = ring_[i];
+        chains_since_refit_ = 0;
+    }
+
+    /* Commit fitted parameters produced outside the lock without clobbering newer counters/EWMA. */
+    void apply_fit_result(const SpecOnlineParams& fitted) {
+        params_.slope  = fitted.slope;
+        params_.sqrt_S = fitted.sqrt_S;
+        for (int k = 0; k < kMaxPos; ++k) {
+            params_.intercept[k] = fitted.intercept[k];
+            params_.center[k]    = fitted.center[k];
+            params_.se_b[k]      = fitted.se_b[k];
+        }
+        ++params_.n_refits;
+    }
+
+    /* Pure active-set box-constrained Newton-Raphson solver operating on a FitSnapshot (can run
+     * completely outside any scheduler mutex). Returns true if valid parameters were fitted. */
+    static bool refit_snapshot(const FitSnapshot& snap, SpecOnlineParams* out) {
+        if (!out || snap.ring_size <= 0) return false;
+        const int ring_size = snap.ring_size > kRingCap ? kRingCap : snap.ring_size;
+        const int ring_head = ((snap.ring_head % kRingCap) + kRingCap) % kRingCap;
         const double lw = SpecOnlineParams::kLambdaW;
         const double lb = SpecOnlineParams::kLambdaB;
         const double w0 = SpecOnlineParams::kDefaultSlope;
 
-        double w = spec_detail::safe_clamp(params_.slope, SpecOnlineParams::kMinSlope, SpecOnlineParams::kMaxSlope);
+        double w = spec_detail::safe_clamp(snap.params.slope,
+                                           SpecOnlineParams::kMinSlope,
+                                           SpecOnlineParams::kMaxSlope);
         double b[kMaxPos];
         for (int k = 0; k < kMaxPos; ++k)
-            b[k] = spec_detail::safe_clamp(params_.intercept[k],
+            b[k] = spec_detail::safe_clamp(snap.params.intercept[k],
                                            SpecOnlineParams::kMinIntercept,
                                            SpecOnlineParams::kMaxIntercept);
 
-        /* Precompute recency weights for ring entries in chronological order (oldest -> newest). */
+        /* Precompute recency weights for ring entries (newest -> weight 1.0). */
         double wt[kRingCap];
-        const int oldest = (ring_head_ - ring_size_ + kRingCap) % kRingCap;
+        const int oldest = (ring_head - ring_size + kRingCap) % kRingCap;
         double cur_w = 1.0;
-        for (int age = 0; age < ring_size_; ++age) {
-            const int idx = (ring_head_ - 1 - age + kRingCap) % kRingCap;
+        for (int age = 0; age < ring_size; ++age) {
+            const int idx = (ring_head - 1 - age + kRingCap) % kRingCap;
             wt[idx] = cur_w;
             cur_w *= kRecencyDecay;
         }
@@ -304,9 +360,9 @@ public:
         auto eval_nll = [&](double tw, const double* tb) -> double {
             double loss = 0.5 * lw * (tw - w0) * (tw - w0);
             for (int k = 0; k < kMaxPos; ++k) loss += 0.5 * lb * tb[k] * tb[k];
-            for (int j = 0; j < ring_size_; ++j) {
+            for (int j = 0; j < ring_size; ++j) {
                 const int idx = (oldest + j) % kRingCap;
-                const Obs& o = ring_[idx];
+                const Obs& o = snap.ring[idx];
                 const double eta = tw * (double)o.z + tb[o.pos];
                 loss += wt[idx] * (spec_detail::safe_log1pexp(eta) - (double)o.accepted * eta);
             }
@@ -314,7 +370,7 @@ public:
         };
 
         double loss = eval_nll(w, b);
-        if (!std::isfinite(loss)) return;
+        if (!std::isfinite(loss)) return false;
 
         for (int it = 0; it < kMaxNewton; ++it) {
             double g0 = lw * (w - w0);
@@ -327,9 +383,9 @@ public:
                 H0k[k] = 0.0;
                 Hkk[k] = lb;
             }
-            for (int j = 0; j < ring_size_; ++j) {
+            for (int j = 0; j < ring_size; ++j) {
                 const int idx = (oldest + j) % kRingCap;
-                const Obs& o = ring_[idx];
+                const Obs& o = snap.ring[idx];
                 const double z = (double)o.z;
                 const double p = spec_detail::safe_sigmoid(w * z + b[o.pos]);
                 const double r = wt[idx] * (p - (double)o.accepted);
@@ -340,31 +396,54 @@ public:
                 H0k[o.pos] += v * z;
                 Hkk[o.pos] += v;
             }
-            /* Solve arrowhead SPD system H * d = g via exact O(K) Schur complement. */
-            double S = H00;
-            double rhs0 = g0;
-            bool ok = true;
+
+            /* Active-set reduced-Hessian solve: pin variables at a box boundary whose negative
+             * gradient points outward so their constrained zero step never pollutes free coords. */
+            const bool pin_w = (w <= SpecOnlineParams::kMinSlope + 1e-12 && g0 > 0.0) ||
+                               (w >= SpecOnlineParams::kMaxSlope - 1e-12 && g0 < 0.0);
+            bool pin_b[kMaxPos];
             for (int k = 0; k < kMaxPos; ++k) {
-                if (!(Hkk[k] > 1e-12)) { ok = false; break; }
-                const double u_over_d = H0k[k] / Hkk[k];
-                S    -= u_over_d * H0k[k];
-                rhs0 -= u_over_d * gk[k];
+                pin_b[k] = (b[k] <= SpecOnlineParams::kMinIntercept + 1e-12 && gk[k] > 0.0) ||
+                           (b[k] >= SpecOnlineParams::kMaxIntercept - 1e-12 && gk[k] < 0.0);
             }
-            if (!ok || !(S > 1e-12)) break;
-            const double d0 = rhs0 / S;
-            double dk[kMaxPos];
-            double grad_dot_d = g0 * d0;
+
+            double d0 = 0.0;
+            double dk[kMaxPos] = {};
+            if (pin_w) {
+                for (int k = 0; k < kMaxPos; ++k) {
+                    if (pin_b[k]) continue;
+                    if (!(Hkk[k] > 1e-12)) return false;
+                    dk[k] = gk[k] / Hkk[k];
+                }
+            } else {
+                double S_free = H00;
+                double rhs0   = g0;
+                bool ok = true;
+                for (int k = 0; k < kMaxPos; ++k) {
+                    if (pin_b[k]) continue;
+                    if (!(Hkk[k] > 1e-12)) { ok = false; break; }
+                    const double u_over_d = H0k[k] / Hkk[k];
+                    S_free -= u_over_d * H0k[k];
+                    rhs0   -= u_over_d * gk[k];
+                }
+                if (!ok || !(S_free > 1e-12)) break;
+                d0 = rhs0 / S_free;
+                for (int k = 0; k < kMaxPos; ++k)
+                    dk[k] = pin_b[k] ? 0.0 : (gk[k] - H0k[k] * d0) / Hkk[k];
+            }
+
             double max_step = std::fabs(d0);
+            double free_grad_dot = (pin_w ? 0.0 : g0 * d0);
             for (int k = 0; k < kMaxPos; ++k) {
-                dk[k] = (gk[k] - H0k[k] * d0) / Hkk[k];
-                grad_dot_d += gk[k] * dk[k];
+                if (pin_b[k]) continue;
+                free_grad_dot += gk[k] * dk[k];
                 const double a = std::fabs(dk[k]);
                 if (a > max_step) max_step = a;
             }
-            if (!std::isfinite(grad_dot_d) || grad_dot_d <= 0.0) break;
+            if (!std::isfinite(free_grad_dot) || free_grad_dot <= 0.0) break;
             if (max_step < 1e-6) break;
 
-            /* Armijo backtracking line search along the box-projected Newton step. */
+            /* Armijo backtracking along the box-projected active-set Newton step. */
             double step = 1.0;
             bool accepted_step = false;
             for (int bt = 0; bt < kMaxBacktrack; ++bt) {
@@ -394,14 +473,14 @@ public:
             if (!accepted_step) break;
         }
 
-        /* Recompute exact arrowhead Hessian at final (w, b) for LCB covariance diagnostics. */
+        /* Recompute exact arrowhead Hessian at final (w, b) for conservative LCB covariance. */
         double H00 = lw;
         double H0k[kMaxPos] = {};
         double Hkk[kMaxPos];
         for (int k = 0; k < kMaxPos; ++k) Hkk[k] = lb;
-        for (int j = 0; j < ring_size_; ++j) {
+        for (int j = 0; j < ring_size; ++j) {
             const int idx = (oldest + j) % kRingCap;
-            const Obs& o = ring_[idx];
+            const Obs& o = snap.ring[idx];
             const double z = (double)o.z;
             const double p = spec_detail::safe_sigmoid(w * z + b[o.pos]);
             const double v = wt[idx] * p * (1.0 - p);
@@ -411,23 +490,33 @@ public:
         }
         double S = H00;
         for (int k = 0; k < kMaxPos; ++k) {
-            if (!(Hkk[k] > 1e-12)) return;
+            if (!(Hkk[k] > 1e-12)) return false;
             S -= (H0k[k] * H0k[k]) / Hkk[k];
         }
-        if (!(S > 1e-12) || !std::isfinite(S) || !std::isfinite(w)) return;
+        if (!(S > 1e-12) || !std::isfinite(S) || !std::isfinite(w)) return false;
         for (int k = 0; k < kMaxPos; ++k)
-            if (!std::isfinite(b[k])) return;
+            if (!std::isfinite(b[k])) return false;
 
-        params_.slope  = spec_detail::safe_clamp(w, SpecOnlineParams::kMinSlope, SpecOnlineParams::kMaxSlope);
-        params_.sqrt_S = std::sqrt(S);
+        *out = snap.params;
+        out->slope  = spec_detail::safe_clamp(w, SpecOnlineParams::kMinSlope, SpecOnlineParams::kMaxSlope);
+        out->sqrt_S = std::sqrt(S);
         for (int k = 0; k < kMaxPos; ++k) {
-            params_.intercept[k] = spec_detail::safe_clamp(b[k],
-                                                           SpecOnlineParams::kMinIntercept,
-                                                           SpecOnlineParams::kMaxIntercept);
-            params_.center[k] = H0k[k] / Hkk[k];
-            params_.se_b[k]   = 1.0 / std::sqrt(Hkk[k]);
+            out->intercept[k] = spec_detail::safe_clamp(b[k],
+                                                        SpecOnlineParams::kMinIntercept,
+                                                        SpecOnlineParams::kMaxIntercept);
+            out->center[k] = H0k[k] / Hkk[k];
+            out->se_b[k]   = 1.0 / std::sqrt(Hkk[k]);
         }
-        ++params_.n_refits;
+        return true;
+    }
+
+    /* Convenience inline refit for single-threaded callers and tests. */
+    void refit() {
+        if (ring_size_ <= 0) return;
+        FitSnapshot snap;
+        take_fit_snapshot(&snap);
+        SpecOnlineParams fitted;
+        if (refit_snapshot(snap, &fitted)) apply_fit_result(fitted);
     }
 
     const SpecOnlineParams& params() const { return params_; }
@@ -435,24 +524,21 @@ public:
     int64_t observations() const { return params_.n_obs; }
     int64_t refits() const { return params_.n_refits; }
 
-    /* Compute a shrunk per-sequence logit bias from its censored EWMA acceptance counts relative
-     * to a neutral 0.5 baseline, bounded in [-2.0, +2.0] and zero when unmeasured. */
-    static double seq_logit_bias(double acc_num, double acc_den) {
-        if (!std::isfinite(acc_num) || !std::isfinite(acc_den) || acc_den <= 1e-6) return 0.0;
+    /* Compute a shrunk per-sequence logit residual relative to the global estimator baseline
+     * `p_ref` (avoiding double-counting global acceptance shifts), bounded in [-1.5, +1.5] and
+     * zero until at least 2.0 censored trials have been observed for this sequence. */
+    static double seq_logit_bias(double acc_num, double acc_den, double p_ref = 0.5) {
+        if (!std::isfinite(acc_num) || !std::isfinite(acc_den) || acc_den < 2.0) return 0.0;
         const double num = acc_num < 0.0 ? 0.0 : (acc_num > acc_den ? acc_den : acc_num);
-        /* Beta(2, 2) shrinkage prior centered at 0.5 -> logit 0.0. */
-        const double prior = 4.0;
-        const double p_shrunk = (num + 0.5 * prior) / (acc_den + prior);
-        const double bias = spec_detail::safe_logit(p_shrunk, 0.05);
-        return spec_detail::safe_clamp(bias, -2.0, 2.0);
+        const double pref = spec_detail::safe_clamp(p_ref, 0.05, 0.95);
+        constexpr double kPrior = 6.0;
+        const double p_shrunk = (num + pref * kPrior) / (acc_den + kPrior);
+        const double bias = spec_detail::safe_logit(p_shrunk, 0.05) -
+                            spec_detail::safe_logit(pref, 0.05);
+        return spec_detail::safe_clamp(bias, -1.5, 1.5);
     }
 
 private:
-    struct Obs {
-        float   z = 0.0f;
-        uint8_t pos = 0;
-        uint8_t accepted = 0;
-    };
     SpecOnlineParams params_{};
     Obs     ring_[kRingCap] = {};
     int     ring_head_ = 0;
@@ -516,7 +602,8 @@ inline double spec_budget_slot_score(const SpecBudgetSeq& s, int r_1based) {
  *   - Therefore sum_i (1 + out_k[i]) <= verify_budget whenever verify_budget >= n_seq, and every
  *     sequence gracefully steps down to out_k[i] = 0 (pure decode) whenever verify_budget <= n_seq.
  *   - Always 0 <= out_k[i] <= max(0, seqs[i].want).
- *   - Zero heap allocations. Returns total allocated draft slots sum_i out_k[i]. */
+ *   - O(n_seq + d_budget * log(n_seq)) via stack binary max-heap (zero heap allocations).
+ *   - Returns total allocated draft slots sum_i out_k[i]. */
 inline int spec_budget_allocate(int verify_budget, const SpecBudgetSeq* seqs, int n_seq, int* out_k) {
     if (!out_k || n_seq <= 0) return 0;
     if (!seqs) {
@@ -525,30 +612,91 @@ inline int spec_budget_allocate(int verify_budget, const SpecBudgetSeq* seqs, in
     }
     /* Disabled (verify_budget <= 0): pass through every sequence's want unchanged. */
     if (verify_budget <= 0) {
-        int tot = 0;
+        int64_t tot = 0;
         for (int i = 0; i < n_seq; ++i) {
             const int w = seqs[i].want > 0 ? seqs[i].want : 0;
             out_k[i] = w;
             tot += w;
         }
-        return tot;
+        return tot > (int64_t)std::numeric_limits<int>::max()
+            ? std::numeric_limits<int>::max() : (int)tot;
     }
     const int d_budget = verify_budget - n_seq;
     if (d_budget <= 0) {
         for (int i = 0; i < n_seq; ++i) out_k[i] = 0;
         return 0;
     }
-    int total_want = 0;
+    int64_t total_want = 0;
     for (int i = 0; i < n_seq; ++i) {
         const int w = seqs[i].want > 0 ? seqs[i].want : 0;
         total_want += w;
     }
-    if (total_want <= d_budget) {
+    if (total_want <= (int64_t)d_budget) {
         for (int i = 0; i < n_seq; ++i) out_k[i] = seqs[i].want > 0 ? seqs[i].want : 0;
-        return total_want;
+        return (int)total_want;
     }
 
     for (int i = 0; i < n_seq; ++i) out_k[i] = 0;
+
+    auto better = [&](int a, double sa, int b, double sb) -> bool {
+        if (sa > sb + 1e-12) return true;
+        if (sb > sa + 1e-12) return false;
+        if (seqs[a].starve_steps != seqs[b].starve_steps)
+            return seqs[a].starve_steps > seqs[b].starve_steps;
+        if (seqs[a].remaining_tokens != seqs[b].remaining_tokens)
+            return seqs[a].remaining_tokens < seqs[b].remaining_tokens;
+        return a < b;
+    };
+
+    /* Fast O(n_seq + d_budget * log(n_seq)) stack binary max-heap for up to 256 sequences. */
+    constexpr int kHeapCap = 256;
+    if (n_seq <= kHeapCap) {
+        int    heap_idx[kHeapCap];
+        double heap_sc[kHeapCap];
+        int    hsz = 0;
+        for (int i = 0; i < n_seq; ++i) {
+            if (seqs[i].want > 0) {
+                heap_idx[hsz] = i;
+                heap_sc[hsz]  = spec_budget_slot_score(seqs[i], 1);
+                ++hsz;
+            }
+        }
+        auto sift_down = [&](int p) {
+            while (true) {
+                const int l = 2 * p + 1;
+                const int r = l + 1;
+                int top = p;
+                if (l < hsz && better(heap_idx[l], heap_sc[l], heap_idx[top], heap_sc[top])) top = l;
+                if (r < hsz && better(heap_idx[r], heap_sc[r], heap_idx[top], heap_sc[top])) top = r;
+                if (top == p) break;
+                std::swap(heap_idx[p], heap_idx[top]);
+                std::swap(heap_sc[p], heap_sc[top]);
+                p = top;
+            }
+        };
+        for (int p = hsz / 2 - 1; p >= 0; --p) sift_down(p);
+
+        int allocated = 0;
+        while (allocated < d_budget && hsz > 0) {
+            const int best = heap_idx[0];
+            ++out_k[best];
+            ++allocated;
+            if (out_k[best] < seqs[best].want) {
+                heap_sc[0] = spec_budget_slot_score(seqs[best], out_k[best] + 1);
+                sift_down(0);
+            } else {
+                --hsz;
+                if (hsz > 0) {
+                    heap_idx[0] = heap_idx[hsz];
+                    heap_sc[0]  = heap_sc[hsz];
+                    sift_down(0);
+                }
+            }
+        }
+        return allocated;
+    }
+
+    /* Fallback for unusually large n_seq > 256 (still zero heap allocation). */
     int allocated = 0;
     while (allocated < d_budget) {
         int    best = -1;
@@ -557,11 +705,7 @@ inline int spec_budget_allocate(int verify_budget, const SpecBudgetSeq* seqs, in
             const int w = seqs[i].want > 0 ? seqs[i].want : 0;
             if (out_k[i] >= w) continue;
             const double sc = spec_budget_slot_score(seqs[i], out_k[i] + 1);
-            if (best < 0 || sc > best_score + 1e-12 ||
-                (std::fabs(sc - best_score) <= 1e-12 &&
-                 (seqs[i].starve_steps > seqs[best].starve_steps ||
-                  (seqs[i].starve_steps == seqs[best].starve_steps &&
-                   seqs[i].remaining_tokens < seqs[best].remaining_tokens)))) {
+            if (best < 0 || better(i, sc, best, best_score)) {
                 best = i;
                 best_score = sc;
             }

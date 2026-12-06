@@ -1977,6 +1977,14 @@ int config_parse(int argc, char** argv, Config* c) {
                 "law Q, which only a coupled draft carries");
         return RAD_E_INVAL;
     }
+    if (c->spec_online_estimator) {
+        if (c->given.count("--draft-coupling") && !c->draft_coupling) {
+            RAD_ERR("--spec-online-estimator on requires --draft-coupling on (q_max comes from "
+                    "coupled draft states); --draft-coupling off contradicts it");
+            return RAD_E_INVAL;
+        }
+        c->draft_coupling = true;
+    }
     /* --host-pool-mib is what the model pins for its weights in all; Config::host_pool_mib is a
      * rank's share of it, whichever of the two options came first. */
     if (pool_all) c->host_pool_mib /= std::max(c->tp, 1);

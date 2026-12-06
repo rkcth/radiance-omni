@@ -13987,3 +13987,250 @@ TEST(spec_budget_and_online_estimator_ab_composition_invariants) {
     CHECK_EQ(armAB.lo_drafts, 0);
     CHECK_EQ(armAB.hi_drafts, 12);
 }
+
+TEST(spec_online_estimator_active_set_newton_reaches_exact_kkt_optimum_at_w_zero) {
+    /* Neon R1 P1 #1 regression test: 100 obs of (q_max=0.90, y=0) at position 0 pushes unconstrained
+     * slope negative, hitting box boundary w = 0. Active-set reduced-Hessian Newton must converge
+     * b_0 to the exact constrained optimum (|g_b0| < 1e-4, p_mle < 0.08), never stalling at -1.64. */
+    SpecOnlineEstimator est;
+    const float q90[1] = { 0.90f };
+    for (int i = 0; i < 100; ++i) est.observe_chain(1, 0, q90, 1, /*auto_refit=*/false);
+    g_allocs = 0;
+    g_counting = true;
+    est.refit();
+    g_counting = false;
+    CHECK_EQ(g_allocs, 0L);
+
+    const SpecOnlineParams& p = est.params();
+    CHECK_NEAR(p.slope, 0.0, 1e-9);
+    const double p0_mle = p.predict_cond_mle(1, 0.90);
+    CHECK(p0_mle < 0.08);
+    /* Verify KKT stationarity at b_0 directly: g_b0 = lambda_b * b_0 + sum wt_i * (sigmoid(b_0) - 0) == 0. */
+    double wsum = 0.0, cur = 1.0;
+    for (int i = 0; i < 100; ++i) { wsum += cur; cur *= SpecOnlineEstimator::kRecencyDecay; }
+    const double gb0 = SpecOnlineParams::kLambdaB * p.intercept[0] +
+                       wsum * spec_detail::safe_sigmoid(p.intercept[0]);
+    CHECK(std::fabs(gb0) < 1e-4);
+
+    /* Verify safe_clamp(+Inf) preserves monotonicity on predict_cond_z(+Inf) >= predict_cond_z(5.0). */
+    CHECK(p.predict_cond_z(1, std::numeric_limits<double>::infinity()) >=
+          p.predict_cond_z(1, 5.0) - 1e-12);
+
+    /* Verify seq_logit_bias does NOT double-count global acceptance shift: when a sequence matches
+     * the global baseline (e.g. 0.85), its residual bias is ~0.0. */
+    CHECK(std::fabs(SpecOnlineEstimator::seq_logit_bias(8.5, 10.0, 0.85)) < 1e-6);
+    CHECK(std::fabs(SpecOnlineEstimator::seq_logit_bias(1.5, 10.0, 0.15)) < 1e-6);
+}
+
+TEST(spec_online_estimator_never_latches_at_zero_per_seq_or_server_wide) {
+    /* Neon R1 P0 #1 & Fable R1 P1-2 regression test:
+     * 1. Train estimator on 200 low-accept chains so global recommend_depth(7, nullptr, 0) == 0.
+     * 2. Verify a brand-new sequence gets a cold-start 1-draft probe (no server-wide latch-off!)
+     *    and recovers immediately to full depth upon observing high q_max.
+     * 3. Verify an existing sequence pruned to k = 0 skips drafter compute during its skip window
+     *    and probes k = 1 after kEstProbeEvery steps to recover when text turns high-q_max. */
+    Fixture f;
+    f.build(/*blocks=*/8192, /*states=*/64, /*max_tok=*/256);
+    f.cfg.n_spec = 6;
+    f.cfg.spec_online_estimator = true;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 6;
+    f.prog.drafter.block = 7;
+    CHECK_OK(f.start());
+
+    const uint64_t s1 = f.submit(4, 200);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(5);
+
+    /* Push global estimator into deep low-acceptance regime. */
+    const float q_lo[6] = { 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f };
+    for (int i = 0; i < 200; ++i)
+        f.sch.observe_spec_chain(s1, q_lo, 6, 6, 0, /*defer_refit=*/(i + 1 < 200));
+    f.sch.refresh_spec_estimator();
+    CHECK_EQ(f.sch.spec_estimator_snapshot().recommend_depth(6, nullptr, 0), 0);
+
+    /* s1 gets pruned to k = 0 on next step; during skip window, block_begin skips query pass (0)! */
+    const int32_t d6[6] = { 1, 2, 3, 4, 5, 6 };
+    CHECK_EQ(f.sch.set_draft(s1, d6, 6), RAD_OK);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e[0].n_spec, 0);
+    Scheduler::BlockRow brow[4];
+    CHECK_EQ(f.sch.block_begin(7, 6, 0, 0, brow, 4, /*on_card=*/true), 0);
+    f.sch.block_end();
+    f.commit_plain(6);
+
+    /* Advance kEstProbeEvery - 1 more skipped steps with distinct non-repeating tokens (so prompt
+     * lookup does not trigger): block_begin stays 0 until probe is due. */
+    for (uint32_t st = 1; st < SpecOnlineParams::kEstProbeEvery; ++st) {
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.plan().e[0].n_spec, 0);
+        const int nb = f.sch.block_begin(7, 6, 0, 0, brow, 4, /*on_card=*/true);
+        if (st + 1 < SpecOnlineParams::kEstProbeEvery) CHECK_EQ(nb, 0);
+        else                                           CHECK_EQ(nb, 1);   /* probe wakes drafter! */
+        f.sch.block_end();
+        f.commit_plain(100 + (int32_t)st);
+    }
+    /* Probe step verifies k = 1! */
+    CHECK_EQ(f.sch.set_draft(s1, d6, 6), RAD_OK);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e[0].n_spec, 1);
+    f.commit_plain(200);
+
+    /* Server-wide recovery: submit a brand-new sequence s2 while global average still predicts 0. */
+    const uint64_t s2 = f.submit(4, 100);
+    REQUIRE(f.sch.step() != nullptr);   /* prefill s2 beside decode s1 */
+    f.commit_plain(201);
+    CHECK_EQ(f.sch.set_draft(s2, d6, 6), RAD_OK);
+    REQUIRE(f.sch.step() != nullptr);
+    int s2_spec = -1;
+    for (const StepEntry& e : f.sch.plan().e) if (e.seq == s2) s2_spec = e.n_spec;
+    CHECK_EQ(s2_spec, 1);   /* cold-start 1-draft probe breaks server-wide latch-off! */
+    f.commit_plain(202);
+}
+
+TEST(spec_budget_and_estimator_preserve_lookup_suffix_and_uncoupled_passthrough) {
+    /* Fable R1 P1-1 & Neon R1 P1 #2/#4 regression test:
+     * 1. Prompt-lookup-only deployment (no draft head, --num-speculative-tokens 4) with abundant
+     *    --spec-verify-budget 4096 MUST NOT zero out prompt-lookup drafts! */
+    {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256);
+        f.cfg.n_spec = 4;
+        f.cfg.spec_verify_budget = 4096;
+        CHECK_OK(f.start());
+        auto req = f.request(20, 32);
+        req->prompt = { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 101, 102,
+                        10, 20, 30, 40, 50, 60, 70, 80 };
+        const uint64_t id = f.add(std::move(req));
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(90);   /* 9-token match (>= kLongMatch) -> lookup proposes 100, 101, 102 */
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK(f.sch.plan().e[0].n_spec > 0);
+        CHECK_EQ(f.sch.metrics().spec_budget_trimmed_steps, 0L);
+        f.commit_plain(40);
+        (void)id;
+    }
+
+    /* 2. --draft-suffix with abundant budget MUST NOT silently truncate suffix chains to head depth. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256);
+        f.cfg.n_spec = 7;
+        f.cfg.n_spec_head = 3;
+        f.cfg.draft_suffix = true;
+        f.cfg.draft_suffix_min_match = 3;
+        f.cfg.draft_suffix_max = 7;
+        f.cfg.spec_verify_budget = 64;
+        f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+        f.prog.drafter.depth = 3;
+        CHECK_OK(f.start());
+        auto req = f.request(12, 32);
+        req->prompt = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2 };
+        const uint64_t id = f.add(std::move(req));
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(3);    /* sequence now ends with 1, 2, 3 -> suffix proposes 4, 5, 6, 7, 8, 9, 10 */
+        const int32_t d3[3] = { 99, 98, 97 };
+        CHECK_EQ(f.sch.set_draft(id, d3, 3), RAD_OK);
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK(f.sch.plan().e[0].suffix);
+        CHECK(f.sch.plan().e[0].n_spec > 3);   /* NOT truncated to head's 3! */
+        CHECK_EQ(f.sch.metrics().spec_budget_trimmed_steps, 0L);
+        f.commit_plain(4);
+    }
+
+    /* 3. Uncoupled / cold-start (0 observed q_max chains): --spec-online-estimator on passes
+     *    through drafts untouched until coupled q_max data arrives. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256);
+        f.cfg.n_spec = 6;
+        f.cfg.spec_online_estimator = true;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.depth = 6;
+        f.prog.drafter.block = 7;
+        CHECK_OK(f.start());
+        const uint64_t id = f.submit(4, 32);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(5);
+        const int32_t d6[6] = { 1, 2, 3, 4, 5, 6 };
+        CHECK_EQ(f.sch.set_draft(id, d6, 6), RAD_OK);
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.plan().e[0].n_spec, 6);
+        f.commit_plain(5);
+    }
+
+    /* 4. Zero-alloc check on step_next(), observe_spec_chain(), and refresh_spec_estimator() plus
+     *    non-conflict with --draft-depth adaptive --draft-depth-load on. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256);
+        f.cfg.n_spec = 5;
+        f.cfg.draft_coupling = true;
+        f.cfg.draft_depth_adaptive = true;
+        f.cfg.draft_depth_load = true;
+        f.cfg.spec_verify_budget = 16;
+        f.cfg.spec_online_estimator = true;
+        f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+        f.prog.drafter.depth = 5;
+        CHECK_OK(f.start());
+
+        const uint64_t id = f.submit(4, 64);
+        f.sch.find(id)->speculation_fixed = true;
+        REQUIRE(f.sch.step() != nullptr);
+        /* Warm up one step_next() so plan_next_.e reaches steady-state capacity, then assert 0 allocs. */
+        f.sch.expect_draft(id, 4);
+        REQUIRE(f.sch.step_next() != nullptr);
+        f.commit_plain(7);
+        const int32_t d4[4] = { 1, 2, 3, 4 };
+        CHECK_EQ(f.sch.set_draft(id, d4, 4), RAD_OK);
+        f.sch.promote_next();
+
+        const float q_lo[5] = { 0.15f, 0.15f, 0.15f, 0.15f, 0.15f };
+        g_allocs = 0;
+        g_counting = true;
+        for (int i = 0; i < 16; ++i)
+            f.sch.observe_spec_chain(id, q_lo, 5, 5, 0, /*defer_refit=*/true);
+        f.sch.refresh_spec_estimator();
+        /* Engine's live draft_depth_select chose 4 for this step; step_next must NOT overwrite it
+         * with stale previous-step q_max (budget 16 >= 5 so full 4 survives). */
+        f.sch.expect_draft(id, 4);
+        const RadBatch* nb = f.sch.step_next();
+        g_counting = false;
+        CHECK_EQ(g_allocs, 0L);
+        REQUIRE(nb != nullptr);
+        CHECK_EQ(nb->n_tok, (int64_t)5);
+        f.commit_plain(8);
+        CHECK_EQ(f.sch.set_draft(id, d4, 4), RAD_OK);
+        f.sch.promote_next();
+        CHECK_EQ(f.sch.plan().e[0].n_spec, 4);
+        f.commit_plain(9);
+    }
+
+    /* 5. Exact spec_budget_zero_steps counting (no double count on block drafter, counted on serial). */
+    {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256);
+        f.cfg.n_spec = 5;
+        f.cfg.spec_verify_budget = 4;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.depth = 5;
+        f.prog.drafter.block = 6;
+        CHECK_OK(f.start());
+        std::vector<uint64_t> ids;
+        for (int i = 0; i < 4; ++i) ids.push_back(f.submit(4, 32));
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(5);
+        const int32_t d5[5] = { 1, 2, 3, 4, 5 };
+        for (uint64_t id : ids) CHECK_EQ(f.sch.set_draft(id, d5, 5), RAD_OK);
+        REQUIRE(f.sch.step() != nullptr);
+        Scheduler::BlockRow brow[4];
+        CHECK_EQ(f.sch.block_begin(6, 5, 0, 0, brow, 4, /*on_card=*/true), 0);
+        f.sch.block_end();
+        CHECK_EQ(f.sch.metrics().spec_budget_zero_steps, 1L);   /* exactly 1, NOT double-counted! */
+        f.commit_plain(5);
+        /* Next steady-state step (no pending drafts): still counted cleanly as 1 more zero step. */
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.metrics().spec_budget_zero_steps, 2L);
+        f.commit_plain(5);
+    }
+}

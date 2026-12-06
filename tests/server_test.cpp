@@ -2652,6 +2652,9 @@ TEST(metrics_is_valid_prometheus_text_with_vllm_names) {
     f.sched.m.draft_acceptance = 0.61;
     f.sched.m.draft_reach_declined_steps = 9;
     f.sched.m.draft_gated_steps = 4;
+    f.sched.m.spec_budget_trimmed_steps = 11;
+    f.sched.m.spec_budget_trimmed_drafts = 37;
+    f.sched.m.spec_budget_zero_steps = 2;
     f.sched.m.draft_acc_gated_steps = 6;
     f.sched.m.draft_refill_tokens = 512;
     f.sched.m.window_seed_failures = 3;
@@ -2712,6 +2715,9 @@ TEST(metrics_is_valid_prometheus_text_with_vllm_names) {
     CHECK_EQ(d.type["radiance:draft_spec_off_sequences"], std::string("gauge"));
     CHECK_NEAR(find_one("radiance:draft_reach_declined_steps_total{"), 9.0, 1e-9);
     CHECK_NEAR(find_one("radiance:draft_gated_steps_total{"), 4.0, 1e-9);
+    CHECK_NEAR(find_one("radiance:spec_budget_trimmed_steps_total{"), 11.0, 1e-9);
+    CHECK_NEAR(find_one("radiance:spec_budget_trimmed_drafts_total{"), 37.0, 1e-9);
+    CHECK_NEAR(find_one("radiance:spec_budget_zero_steps_total{"), 2.0, 1e-9);
     CHECK_NEAR(find_one("radiance:draft_acc_gated_steps_total{"), 6.0, 1e-9);
     CHECK_EQ(d.type["radiance:prefix_window_seed_failures_total"], std::string("counter"));
     CHECK_EQ(d.type["radiance:draft_window_stale_ckpt_total"], std::string("counter"));

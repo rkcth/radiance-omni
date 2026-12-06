@@ -828,6 +828,8 @@ private:
         float    qmax[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     };
     std::vector<SpecPend> spec_pend_;
+    void settle_spec_pend(const StepOut& so);
+    void record_spec_pend(uint64_t seq, int32_t card, int row_idx, int ran_rounds);
     /* The step before this one, for the rule's rate and prices: when its passes ended, and whether
      * it was a pure decode step of how many drafting rows. */
     std::chrono::steady_clock::time_point depth_note_t_{};
