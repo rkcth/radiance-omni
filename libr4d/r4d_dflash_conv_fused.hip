@@ -247,7 +247,7 @@ __device__ __forceinline__ void dflash_conv_add_rmsnorm_body(
             if (pos_in_blk >= (uint32_t)tap) {
                 const float bt = bf16_to_f32(base[(size_t)tap * H + i]);
                 const float dt = bf16_to_f32(drow[(size_t)tap * NG + g]);
-                const float xs = bf16_to_f32(srow[(size_t)i - (size_t)tap * s_ld]);
+                const float xs = bf16_to_f32((srow - (size_t)tap * s_ld)[i]);
                 acc += (bt + dt) * xs;
             }
         }
@@ -357,7 +357,7 @@ extern "C" int r4d_rad_dflash_conv_had_quant_i8g(const RadArgs* a, RadStream str
     const uint32_t gshift    = (uint32_t)__builtin_ctz((unsigned)cgrp);
     const uint32_t blockmask = (uint32_t)(bsz - 1);
     const uint32_t rows      = r4d_cliff_rows((uint32_t)T, 1u, kQWaves);
-    const bool chain         = r4d_geti_or(a, "chain", 0) != 0 && T <= 128;
+    const bool chain         = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(T);
 
 #define R4D_DFCQ_EMIT(TAPS_, SUB_, CH_)                                                         \
     R4D_EMIT(stream, (dflash_conv_had_quant_i8g_kernel<TAPS_, SUB_, CH_>),                      \
@@ -399,10 +399,6 @@ extern "C" int r4d_rad_dflash_conv_add_rmsnorm(const RadArgs* a, RadStream strea
     if (src->rank != 2 || d->rank < 2 || x->rank != 2 || y->rank != 2) return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(bs) || !r4d_contig(w)) return R4D_NO(RAD_E_STRIDE);
 
-    /* src, x, and y must be disjoint because tap > 0 reads src[t - tap] across concurrent blocks. */
-    if (src->data == y->data || src->data == x->data || x->data == y->data)
-        return R4D_NO(RAD_E_INVAL);
-
     const long long T = src->shape[0];
     const long long H = src->shape[1];
     if (T <= 0 || T > 65535 || H <= 0 || H > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
@@ -428,6 +424,22 @@ extern "C" int r4d_rad_dflash_conv_add_rmsnorm(const RadArgs* a, RadStream strea
     const long long xp = r4d_row_pitch(x),   yp = r4d_row_pitch(y);
     if (sp < H || dp < taps * NG || xp < H || yp < H) return R4D_NO(RAD_E_STRIDE);
 
+    /* src, x, and y must be byte-range disjoint because tap > 0 reads src[t - tap] across
+     * concurrent workgroups while x and y are written in place. */
+    auto ranges_overlap = [](const void* a_ptr, long long a_bytes,
+                             const void* b_ptr, long long b_bytes) -> bool {
+        const uintptr_t a0 = (uintptr_t)a_ptr, a1 = a0 + (uintptr_t)a_bytes;
+        const uintptr_t b0 = (uintptr_t)b_ptr, b1 = b0 + (uintptr_t)b_bytes;
+        return a0 < b1 && b0 < a1;
+    };
+    const long long s_bytes = ((T - 1) * sp + H) * 2LL;
+    const long long x_bytes = ((T - 1) * xp + H) * 2LL;
+    const long long y_bytes = ((T - 1) * yp + H) * 2LL;
+    if (ranges_overlap(src->data, s_bytes, y->data, y_bytes) ||
+        ranges_overlap(src->data, s_bytes, x->data, x_bytes) ||
+        ranges_overlap(x->data,   x_bytes, y->data, y_bytes))
+        return R4D_NO(RAD_E_INVAL);
+
     const float eps  = (float)r4d_getf(a, "eps", 1e-6);
     const float wadd = (float)r4d_getf(a, "wadd", 0.0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
@@ -447,9 +459,8 @@ extern "C" int r4d_rad_dflash_conv_add_rmsnorm(const RadArgs* a, RadStream strea
 
     const uint32_t gshift    = (uint32_t)__builtin_ctz((unsigned)cgrp);
     const uint32_t blockmask = (uint32_t)(bsz - 1);
-    int thr                  = r4d_act_threads((int)T, (int)H);
-    if (use_vec && thr == 1024 && H <= 2048) thr = 512;
-    const bool chain         = r4d_geti_or(a, "chain", 0) != 0 && T <= 128;
+    /* Fixed 256-thread block keeps the RMSNorm reduction order batch-size invariant (r4d_common.h). */
+    const bool chain         = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(T);
 
 #define R4D_DFCAN_EMIT(TAPS_, WF_, THR_, VEC_, CH_)                                             \
     R4D_EMIT(stream, (dflash_conv_add_rmsnorm_kernel<TAPS_, WF_, THR_, VEC_, CH_>),             \
@@ -463,10 +474,7 @@ extern "C" int r4d_rad_dflash_conv_add_rmsnorm(const RadArgs* a, RadStream strea
            : R4D_DFCAN_EMIT(TAPS_, WF_, THR_, VEC_, R4dUnchained))
 #define R4D_DFCAN_VEC(TAPS_, WF_, THR_)                                                         \
     (use_vec ? R4D_DFCAN_CH(TAPS_, WF_, THR_, true) : R4D_DFCAN_CH(TAPS_, WF_, THR_, false))
-#define R4D_DFCAN_THR(TAPS_, WF_)                                                               \
-    (thr == 1024 ? R4D_DFCAN_VEC(TAPS_, WF_, 1024u)                                             \
-     : thr == 512 ? R4D_DFCAN_VEC(TAPS_, WF_, 512u)                                             \
-                  : R4D_DFCAN_VEC(TAPS_, WF_, 256u))
+#define R4D_DFCAN_THR(TAPS_, WF_) R4D_DFCAN_VEC(TAPS_, WF_, 256u)
 #define R4D_DFCAN_WF(TAPS_)                                                                     \
     (wf32 ? R4D_DFCAN_THR(TAPS_, true) : R4D_DFCAN_THR(TAPS_, false))
 

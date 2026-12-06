@@ -6817,7 +6817,7 @@ extern "C" int r4d_rad_hc_write(const RadArgs* a, RadStream stream) {
     const long long irow = r4d_rows_pitch(inj, hc, &irows);
     if (yrow < 0 || irow < 0 || yrows < rows || irows < rows) return R4D_NO(RAD_E_STRIDE);
 
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows);
     const unsigned blocks = (unsigned)((n + kThreads - 1) / kThreads);
     if (chain)
         return R4D_EMIT(stream, hc_write_kernel<r4dchain>, dim3(blocks, (unsigned)rows), dim3(kThreads), 0,
@@ -7242,9 +7242,6 @@ extern "C" int64_t r4d_rad_hc_read_scratch(const RadArgs* a) {
  * null for a plain read. */
 static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
     int emit_rc = RAD_OK;
-    /* The chained forms (r4d_chain.h): the fused grid of a small decode step, and the tiled
-     * read's two launches to kNdFuseRows rows. */
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     const RadTensor* h    = r4d_opt(a, HCR_H);
     const RadTensor* w    = r4d_opt(a, HCR_W);
     const RadTensor* down = r4d_opt(a, HCR_DOWN);
@@ -7284,6 +7281,9 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
     long long rows = 0, n = 0, hc = 0, hrow = 0;
     const int rc = hc_common(a, h, &rows, &n, &hc, &hrow);
     if (rc != RAD_OK) return rc;
+    /* Chained forms are strictly gated to small decode/verify steps (r4d_chain_rows_ok: rows <= 32)
+     * so prefill launches never spin or contend on the chain counter. */
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows);
     const long long HN = n * hc;
     if (HN > kHcLdsMaxHN) return R4D_NO(RAD_E_SHAPE);
     /* A workgroup owns 128 channels and their scale group, so n must be whole groups. */
@@ -7470,6 +7470,7 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
         const long long ipb_ = (kUpRows % hc) == 0 ? kUpRows / hc : 0;
         const long long rg_  = hc_up_rg(rows, lr);
         aw = !tiled && !hcg && !pre_shape && g_hc_decode_form == 0
+             && (f8 || bf16_hc_mode != 0)
              && inj && inj->data != injp->data && x->data != h->data
              && ipb_ > 0 && (kUpTB % ipb_) == 0 && (n % ipb_) == 0
              && ((rows + rg_ - 1) / rg_) * (n / kUpTB) <= (long long)kMaxMixCtr

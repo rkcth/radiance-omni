@@ -1446,14 +1446,14 @@ static const RadConstraint cHcPlain[] = {
 };
 static const RadConstraint cDflashConvHadQuantI8g[] = {
     C_DIV("hidden_size", 128), C_GE("hidden_size", 128),
-    C_GE("taps", 2), C_LE("taps", 4),
+    C_DIV("taps", 2), C_GE("taps", 2), C_LE("taps", 4),
     C_DIV("group_size", 4), C_GE("group_size", 4), C_LE("group_size", 128),
     C_DIV("group", 128), C_GE("group", 128), C_LE("group", 256),
     C_IN("dtype", "bf16"),
 };
 static const RadConstraint cDflashConvAddRmsNorm[] = {
     C_DIV("hidden_size", 32), C_GE("hidden_size", 32),
-    C_GE("taps", 2), C_LE("taps", 4),
+    C_DIV("taps", 2), C_GE("taps", 2), C_LE("taps", 4),
     C_GE("group_size", 1), C_LE("group_size", 256),
     C_IN("dtype", "bf16"),
 };
@@ -5569,8 +5569,10 @@ extern "C" int rad_kernel_chain(int i) {
         for (const char* p = skip; (p = std::strstr(p, k->name)) != nullptr; p += n)
             if ((p == skip || p[-1] == ',') && (p[n] == ',' || p[n] == '\0')) return 0;
     }
-    /* Opt-out toggles for BF16 HyperConn chaining: RADIANCE_BF16_HC_CHAIN=0 or
-     * RADIANCE_BF16_HC_MODE=0|off reproduces stock unchained behavior for 3-way A/B. */
+    /* Opt-out toggles for BF16 HyperConn chaining: RADIANCE_BF16_HC_MODE=0|off disables
+     * BF16 HC chaining, BF16 WMMA, and BF16 hc_write_read (reproducing stock unchained BF16 HC
+     * behavior for 3-way A/B; note hc_write_bf16 is also shared with E4M3-mix models, so leave
+     * RADIANCE_BF16_HC_MODE unset when running E4M3-mix models). */
     if (!std::strcmp(k->name, "hc_read_bf16") || !std::strcmp(k->name, "hc_write_bf16") ||
         !std::strcmp(k->name, "hc_write_read_bf16")) {
         const char* c = std::getenv("RADIANCE_BF16_HC_CHAIN");

@@ -235,7 +235,6 @@ struct Model {
     rad_buf b_h_out = 0, b_hout = 0, b_logits = 0;
     rad_op  op_gather_h = 0;
     int64_t sparse_tail_max = 0;
-    bool    has_tail_tap = false;
     mutable HcCaptureState cap_state{};
 
     /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h). Declared only when
@@ -1324,7 +1323,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             m.tap_layer[t], (long long)(g.n_layer - 1));
                     return RAD_E_INVAL;
                 }
-                if (m.tap_layer[t] + 1 == (int)g.n_layer) m.has_tail_tap = true;
             }
             m.b_dfsrc = decl_b(b, nm.f("dflash_src"), g.act_dtype,
                                {T, (int64_t)m.n_taps * g.n_embd});
@@ -1747,10 +1745,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* Each routed layer predicts the next one's experts at its router input (MoeQ::xp_next). */
     for (size_t l = 0; l + 1 < m.layers.size(); ++l) m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;
 
-    /* ---- Sparse prefill gather of wide stream before output_hc (when no tail tap).
+    /* ---- Sparse prefill gather of wide stream before output_hc.
+     * DFlash2 taps are validated strictly < g.n_layer - 1 above, so no tap reads output_hc.
      * Capped at kSparseTailMaxRows so KLD mode's max_tok + max_seqs max_logit_rows does not
      * inflate VRAM; uses RAD_OP_OPT so any backend with an n-bound falls back cleanly. */
-    if (!m.has_tail_tap && g.max_logit_rows > 0 && rad_op_declared(b, "gather_rows")) {
+    if (g.max_logit_rows > 0 && rad_op_declared(b, "gather_rows")) {
         const int64_t cap = std::min<int64_t>(g.max_logit_rows, kSparseTailMaxRows);
         const rad_op cand = RAD_OP_OPT(b, "gather_rows",
                                        RAD_PARAMS(RAD_RANGE("M", 1, cap),
@@ -2361,8 +2360,9 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         l.mlp.step(c, batch);
         wdefer(l.hc_ffn);
         /* The request's control vector / CAST / offline capture, on the stream the write just finished. */
-        if (batch->control_vector != 0 || l.proj.steered() || l.cast_route.steered() ||
-            l.cast_add.steered() || cvec_capture_on())
+        if (cvec_capture_on() ||
+            (batch->control_vector != 0 &&
+             (l.proj.steered() || l.cast_route.steered() || l.cast_add.steered())))
             wflush();
         l.proj.step(c, batch, 0, T);
         hc_capture_residual(c, batch, (int)li, m.b_h, g.n_embd, m.hccfg.hc, g.dtype, 0, T,
@@ -2426,8 +2426,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
     else                 step_serial(c, batch, m, pcu);
 
     const bool tail_opt    = tail_identity_on();
-    const bool skip_mixer  = tail_opt && batch->n_out == 0 && !m.has_tail_tap;
-    const bool sparse_tail = tail_opt && !m.has_tail_tap && m.op_gather_h &&
+    const bool skip_mixer  = tail_opt && batch->n_out == 0;
+    const bool sparse_tail = tail_opt && m.op_gather_h &&
                              batch->n_out > 0 && batch->n_out < T &&
                              batch->n_out <= m.sparse_tail_max;
     const bool tail_ident  = tail_opt && batch->out_ids_identity != 0 &&

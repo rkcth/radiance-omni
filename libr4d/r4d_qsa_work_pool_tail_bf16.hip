@@ -92,7 +92,7 @@ __device__ __forceinline__ void qsa_work_bkey_tail_body(QBT_PARAMS) {
         const int sl = sidx[(size_t)s * sidx_ld];
         if (sl < 0 || sl >= slots) continue;
         const int pt = pos[t];
-        if (pt < p0) continue;
+        if (pt < p0 || pt > p1) continue;
         const size_t src_off = (size_t)t * k_ld;
         const size_t dst_off = (size_t)sl * s_slot + (size_t)(pt % ring) * s_row;
         state[dst_off + c] = k[src_off + c];
@@ -130,10 +130,11 @@ __device__ __forceinline__ void qsa_work_bkey_tail_body(QBT_PARAMS) {
             for (int b = lo; b <= hi; ++b) {
                 const int w = run + (b - lo);
                 if (w < g0) continue;
-                if (w >= g0 + GPW) break;
+                if (w >= g0 + GPW || w >= W) break;
                 const int g = w - g0;
                 const int first = b * kRatio;
-                const int sl = sidx[(size_t)i * sidx_ld];
+                const int sl_raw = sidx[(size_t)i * sidx_ld];
+                const int sl = (sl_raw >= 0 && sl_raw < slots) ? sl_raw : -1;
                 pw[g] = sl < 0 ? -1 : bt[(size_t)i * bt_ld + b];
                 any |= (pw[g] >= 0 && pw[g] < pages && cache != nullptr);
                 gs[g] = sl;
@@ -278,8 +279,8 @@ extern "C" int r4d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream stream) {
         return R4D_NO(RAD_E_SHAPE);
 
     const float eps    = (float)r4d_getf(a, "eps", 1e-6);
-    const float wadd   = (float)r4d_getf(a, "wadd", 0.0);
-    const float theta  = (float)r4d_getf(a, "theta", 0.0);
+    const float wadd   = (float)r4d_getf(a, "wadd", 1.0);
+    const float theta  = (float)r4d_getf(a, "theta", 10000.0);
     const float rscale = (float)r4d_getf(a, "scale", 1.0);
     if (!(eps > 0.0f) || !std::isfinite(eps) || !std::isfinite(wadd) ||
         !(theta > 1.0f) || !std::isfinite(theta) || !std::isfinite(rscale) || rscale < 0.0f)
@@ -288,6 +289,7 @@ extern "C" int r4d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream stream) {
 
     const RadYarn yarn = rad_yarn_args(a);
     if (!rad_yarn_valid(yarn)) return R4D_NO(RAD_E_INVAL);
+    if (yarn.factor != 0.0f && rdiv != 1.0f) return R4D_NO(RAD_E_INVAL);
 
     const char* mode = r4d_gets(a, "mode");
     int mode_id = 0;
@@ -367,7 +369,7 @@ extern "C" int r4d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream stream) {
     const bool wide  = W >= kWideMinW;
     const int  gpw   = wide ? kWideGroups : 1;
     const unsigned grid = (unsigned)((W + gpw - 1) / gpw);
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && T <= 64;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(T);
 
 #define R4D_QBT_EMIT(N_, G_, WF_, CH_)                                                          \
     R4D_EMIT(stream, (qsa_work_bkey_tail_kernel<N_, G_, WF_, CH_>), dim3(grid), dim3(N_), 0,    \

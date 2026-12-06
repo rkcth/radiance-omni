@@ -439,6 +439,8 @@ inline int HyperConn::declare_wread(RadBuilder* b, rad_buf inj_prev_, int64_t ro
     if (!mix_e4m3) {
         const char* ebf = std::getenv("RADIANCE_BF16_HC_WREAD");
         if (ebf && ebf[0] == '0' && !ebf[1]) return RAD_OK;
+        const char* em = std::getenv("RADIANCE_BF16_HC_MODE");
+        if (em && (!std::strcmp(em, "0") || !std::strcmp(em, "off"))) return RAD_OK;
     }
     if (!rad_op_declared(b, "hc_write_read")) return RAD_OK;
     if (rows > g.max_tok) rows = g.max_tok;
