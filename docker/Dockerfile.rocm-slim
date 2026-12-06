@@ -81,18 +81,20 @@ WORKDIR /src
 COPY . .
 
 ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1151"
-# Each hipcc device-kernel TU takes ~2-3 GB of RAM; cap JOBS on 16 GB CI runners.
-ARG JOBS=3
+ARG JOBS=4
+ARG RUN_TESTS=1
 
 RUN --mount=type=cache,id=radiance-rocm-ccache,target=/ccache \
     echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
     export CCACHE_DIR=/ccache CCACHE_MAXSIZE=4G CCACHE_DEPEND=1; \
     ccache -z > /dev/null \
  && cmake -S . -B /build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_INSTALL_PREFIX=/opt/radiance \
       -DRAD_WITH_HIP=ON \
       -DRAD_WITH_CUDA=OFF \
       -DRAD_WITH_FFMPEG=ON \
+      -DRAD_BUILD_TESTS=$([ "${RUN_TESTS}" = "1" ] && echo ON || echo OFF) \
       "-DRAD_GPU_TARGETS=${GPU_TARGETS}" \
       -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ \
       -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \

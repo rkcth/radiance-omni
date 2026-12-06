@@ -51,7 +51,7 @@ jobs:
   build-rocm:
     name: Build & Push AMD ROCm (slim)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 240
     if: >-
       github.event_name != 'workflow_dispatch' ||
       inputs.targets == 'both' ||
@@ -147,7 +147,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           build-args: |
             GPU_TARGETS=${{ steps.meta.outputs.gpu_targets }}
-            JOBS=3
+            JOBS=4
             RUN_TESTS=${{ steps.meta.outputs.run_tests }}
             TEST_JOBS=2
             TEST_CPU_BUDGET_SCALE=10
@@ -169,7 +169,7 @@ jobs:
   build-blackwell:
     name: Build & Push NVIDIA Blackwell (sm_120)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 240
     if: >-
       github.event_name != 'workflow_dispatch' ||
       inputs.targets == 'both' ||
