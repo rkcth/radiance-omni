@@ -5,7 +5,8 @@
 # well as local builds.
 #
 # Supports both workstation/server RTX PRO 6000 (96 GB, GB202) and consumer RTX 5070 Ti /
-# RTX 5090 (GB203/GB202) via CMAKE_CUDA_ARCHITECTURES="120;120-virtual".
+# RTX 5090 (GB203/GB202) via CMAKE_CUDA_ARCHITECTURES="120" (CMake emits both native
+# sm_120 SASS and forward-compatible compute_120 PTX in one pass).
 #
 #   docker buildx build -f docker/Dockerfile.blackwell -t radiance-omni:blackwell .
 #   docker run --rm --gpus all -v /srv/models:/models:ro radiance-omni:blackwell --help
@@ -65,7 +66,8 @@ ENV CC=gcc-14 CXX=g++-14 PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig
 WORKDIR /src
 COPY . .
 
-ARG CUDA_ARCHITECTURES="120;120-virtual"
+ARG CUDA_ARCHITECTURES="120"
+ARG CUDA_JOBS=2
 ARG JOBS=4
 
 RUN --mount=type=cache,id=radiance-cuda-ccache,target=/ccache \
@@ -73,7 +75,7 @@ RUN --mount=type=cache,id=radiance-cuda-ccache,target=/ccache \
     export CCACHE_DIR=/ccache CCACHE_MAXSIZE=4G CCACHE_DEPEND=1; \
     ccache -z > /dev/null \
  && cmake -S . -B /build -G Ninja \
-      -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_INSTALL_PREFIX=/opt/radiance \
       -DCMAKE_C_COMPILER=gcc-14 \
       -DCMAKE_CXX_COMPILER=g++-14 \
@@ -86,6 +88,7 @@ RUN --mount=type=cache,id=radiance-cuda-ccache,target=/ccache \
       -DCMAKE_C_COMPILER_LAUNCHER=ccache \
       -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
       -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+ && cmake --build /build --target libbw -j"${CUDA_JOBS}" \
  && cmake --build /build ${JOBS:+-j${JOBS}} \
  && ccache -s \
  && DESTDIR=/stage cmake --install /build \
@@ -113,7 +116,7 @@ RUN set -e; \
 
 # ---------------------------------------------------------------------------------------- runtime
 FROM docker.io/nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION} AS runtime
-ARG CUDA_ARCHITECTURES="120;120-virtual"
+ARG CUDA_ARCHITECTURES="120"
 ARG CUDA_VERSION=12.8.1
 ARG VERSION=dev
 ARG REVISION=unknown

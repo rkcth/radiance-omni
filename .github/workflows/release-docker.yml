@@ -27,9 +27,9 @@ on:
         type: string
         default: 'gfx1201;gfx12-generic;gfx11-generic;gfx1151'
       cuda_architectures:
-        description: 'NVIDIA Blackwell CMAKE_CUDA_ARCHITECTURES (semicolon-separated)'
+        description: 'NVIDIA Blackwell CMAKE_CUDA_ARCHITECTURES (120 emits sm_120 SASS + compute_120 PTX)'
         type: string
-        default: '120;120-virtual'
+        default: '120'
       run_tests:
         description: 'Run host ctest suite during image build'
         type: boolean
@@ -40,7 +40,7 @@ permissions:
   packages: write
 
 concurrency:
-  group: release-docker-${{ github.ref }}
+  group: release-docker-${{ github.ref }}-${{ inputs.targets || 'all' }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
@@ -67,12 +67,16 @@ jobs:
           android: true
           dotnet: true
           haskell: true
-          large-packages: true
+          large-packages: false
           docker-images: true
           swap-storage: false
 
-      - name: Show available disk and memory
+      - name: Configure swap safety net and show runner resources
         run: |
+          sudo fallocate -l 8G /mnt/ci-swapfile
+          sudo chmod 600 /mnt/ci-swapfile
+          sudo mkswap /mnt/ci-swapfile
+          sudo swapon /mnt/ci-swapfile
           df -h
           free -h
           nproc
@@ -181,12 +185,16 @@ jobs:
           android: true
           dotnet: true
           haskell: true
-          large-packages: true
+          large-packages: false
           docker-images: true
           swap-storage: false
 
-      - name: Show available disk and memory
+      - name: Configure swap safety net and show runner resources
         run: |
+          sudo fallocate -l 8G /mnt/ci-swapfile
+          sudo chmod 600 /mnt/ci-swapfile
+          sudo mkswap /mnt/ci-swapfile
+          sudo swapon /mnt/ci-swapfile
           df -h
           free -h
           nproc
@@ -215,7 +223,7 @@ jobs:
           fi
           CUDA_ARCHES="${{ inputs.cuda_architectures }}"
           if [[ -z "${CUDA_ARCHES}" ]]; then
-            CUDA_ARCHES="120;120-virtual"
+            CUDA_ARCHES="120"
           fi
           VERSION="${RAW_TAG#v}"
           TAGS="${IMAGE_LOWER}:blackwell-${RAW_TAG}"
@@ -257,6 +265,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           build-args: |
             CUDA_ARCHITECTURES=${{ steps.meta.outputs.cuda_architectures }}
+            CUDA_JOBS=2
             JOBS=4
             RUN_TESTS=${{ steps.meta.outputs.run_tests }}
             TEST_JOBS=2
