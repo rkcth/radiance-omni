@@ -35,6 +35,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace rad;
@@ -515,7 +516,7 @@ TEST(qwen4_serial_mtp_auto_policy_and_overrides) {
         CHECK_EQ(c4.draft_suffix_max, 8);
 
         /* Other drafting/speculation knobs MUST ALSO block Qwen4 serial MTP auto-mutation */
-        for (const auto& flags : std::vector<std::initializer_list<const char*>>{
+        for (const auto& [k, v] : std::vector<std::pair<const char*, const char*>>{
                  { "--spec-online-estimator", "on" },
                  { "--draft-hybrid", "on" },
                  { "--spec-verify-budget", "32" },
@@ -523,7 +524,7 @@ TEST(qwen4_serial_mtp_auto_policy_and_overrides) {
                  { "--dspark-walk", "on" },
              }) {
             Config cx;
-            REQUIRE_EQ(parse_cli(flags, &cx), RAD_OK);
+            REQUIRE_EQ(parse_cli({ k, v }, &cx), RAD_OK);
             omni::ResolvedDefaults rdx;
             omni::resolve_auto_defaults(mtp_ctx, &cx, &rdx, empty_env);
             CHECK_EQ(cx.n_spec, -1);
