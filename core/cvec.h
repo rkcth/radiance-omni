@@ -308,6 +308,7 @@ struct ControlVector {
     bool                     cast_per_token_route = false;
     bool                     cast_suppress_steer_on_tools = false; /* opt-in Guard 1: bypass CAST steer on tools/schemas (keeps force_close & auto_refusal) */
     bool                     cast_suspend_in_code_fences = false;  /* opt-in Guard 2: suspend OUTPUT steering inside markdown code fences & <tool_call> */
+    std::string              cast_cognitive_softshield_path;       /* optional .hats manifest path to Q4CS0001 soft-shield binary */
     float                    cast_min_margin = 0.0f;
     float                    cast_soft_margin = 0.0f;
     float                    cast_top2_min_score = 0.0f;

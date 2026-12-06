@@ -364,6 +364,35 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
             }
         }
         const bool prefill_fence_suspended = use_fence_guard && initial_fence.suspended();
+        /* Opt-in Cognitive Soft-Shield factor s in [0, 1] for this sequence (0 when OFF or
+         * unobserved). Composes strictly conservatively with Guard 1 & Guard 2 on OUTPUT rows. */
+        float softshield_s = 0.0f;
+        if (!in_think && cfg.softshield_by_card && cfg.softshield_card_seq &&
+            e.card >= 0 && e.card < 256 &&
+            cfg.softshield_card_seq[e.card] == e.seq) {
+            const float raw_s = cfg.softshield_by_card[e.card];
+            if (std::isfinite(raw_s) && raw_s > 0.0f)
+                softshield_s = std::min(raw_s, 1.0f);
+        }
+        auto apply_softshield_scale = [&](int32_t* ph, int32_t* sq) {
+            if (softshield_s <= 0.0f || *ph == 0) return;
+            /* Full suppression (s >= 1 - 0.5/128): zero out OUTPUT steering, while preserving
+             * prefill-last route latching by downgrading phase 5 -> phase 1. */
+            if (softshield_s >= 1.0f - (0.5f / 128.0f)) {
+                *ph = (*ph == 5) ? 1 : 0;
+                *sq = 0;
+                return;
+            }
+            const float base_sc = (*sq > 0) ? ((float)(*sq) / 128.0f) : 1.0f;
+            const float eff_sc  = base_sc * (1.0f - softshield_s);
+            const long long q   = std::llround((double) eff_sc * 128.0);
+            if (q <= 0) {
+                *ph = (*ph == 5) ? 1 : 0;
+                *sq = 0;
+            } else {
+                *sq = (int32_t) std::clamp<long long>(q, 1, 1023);
+            }
+        };
         for (int64_t k = b; k < end && k < in.n_tok; ++k) {
             const int64_t pos = in.positions[k];
             int32_t phase = 0;
@@ -380,6 +409,7 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                     scale_q8 = (int32_t) std::clamp<long long>(
                         std::llround((double) cfg.prefill_out_boost * 128.0), 1, 1023);
                 }
+                if (!in_think) apply_softshield_scale(&phase, &scale_q8);
             } else if (pos == prompt_len - 1) {
                 /* When thinking is OFF (!in_think) and assistant prefill did not end inside an open
                  * code/tool fence, prefill-last predicts decode token 0 (OUTPUT), so use phase 5 to
@@ -391,6 +421,7 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                     scale_q8 = (int32_t) std::clamp<long long>(
                         std::llround((double) cfg.prefill_out_boost * 128.0), 1, 1023);
                 }
+                if (steer_prefill_last) apply_softshield_scale(&phase, &scale_q8);
                 if ((trace || cfg.report_route_to_sink) && in.cast_route_events) {
                     in.cast_route_events->push_back(
                         CastRouteEvent{ e.card, r->id, r->sink != nullptr });
@@ -456,6 +487,7 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                     }
                 } else {
                     phase = fence_suspended ? 0 : dec_base_phase;  /* 0 = suspended inside code/tool block; 4 = OUTPUT */
+                    if (phase == 4) apply_softshield_scale(&phase, &scale_q8);
                 }
             } else {
                 const int64_t extra = std::max<int64_t>(0, pos - committed_last);

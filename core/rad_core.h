@@ -1408,6 +1408,11 @@ struct Config {
      * else, and a gateway can allow or refuse the name. Needs --control-vector off or on. */
     std::string control_vector_variant;
 
+    /* --cognitive-softshield PATH: opt-in Phase 5 Step 2 Cognitive-State On-Policy Soft-Shield
+     * binary (`Q4CS0001`, e.g. qwen4_cognitive_softshield_v1.bin). Empty (default) disables the
+     * probe completely with 0% overhead and 100% bit-identical stock/v1.hats execution. */
+    std::string cognitive_softshield;
+
     /* --max-ttc-seqs N: lightweight decode slot pool ceiling decoupled from --max-num-seqs so
      * parallel KV-shared TTC branches do not multiply prompt KV cache reservations. 0 = auto
      * (2 * max_seqs when TTC is enabled, else max_seqs). */

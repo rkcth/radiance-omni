@@ -704,6 +704,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--control-vector", { "off" } },
         { "--control-vector-slots", { "4" } },
         { "--control-vector-variant", { "uncensored", "--control-vector", "off" } },
+        { "--cognitive-softshield", { "/tmp/qwen4_cognitive_softshield_v1.bin" } },
         { "--generation-config", { "/g.json" } }, { "--override-chat-template", { "/t.jinja" } },
         { "--temp", { "0.7" } }, { "--top-k", { "40" } }, { "--top-p", { "0.9" } },
         { "--min-p", { "0.05" } }, { "--reasoning-effort", { "low" } },
@@ -2029,6 +2030,18 @@ TEST(cross_flag_contradictions_for_cvec_lora_calib_and_empty_api_key_env) {
     Config c;
     CHECK_EQ(parse({ "--api-key-env", "RAD_TEST_EMPTY_API_KEY" }, &c), RAD_E_INVAL);
     unsetenv("RAD_TEST_EMPTY_API_KEY");
+}
+
+TEST(cognitive_softshield_flag_is_opt_in_and_rejects_empty_path) {
+    Config c;
+    CHECK_EQ(parse({}, &c), RAD_OK);
+    CHECK(c.cognitive_softshield.empty());
+
+    CHECK_EQ(parse({ "--cognitive-softshield", "/path/to/softshield.bin" }, &c), RAD_OK);
+    CHECK_EQ(c.cognitive_softshield, std::string("/path/to/softshield.bin"));
+
+    CHECK_EQ(parse_fresh({ "--cognitive-softshield" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--cognitive-softshield", "" }), RAD_E_INVAL);
 }
 
 RAD_TEST_MAIN()

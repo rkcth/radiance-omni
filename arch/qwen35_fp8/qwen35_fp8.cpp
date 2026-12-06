@@ -1106,6 +1106,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     return true;
                 if (m.b_cast_on && (ctx->cvec->cast_flags & 1u)) {
                     if (ly == ctx->cvec->cast_router_layer) return true;
+                    if (ly == hc_cast_softshield_layer(ctx->cvec)) return true;
                     if (ly >= ctx->cvec->cast_first && ly <= ctx->cvec->cast_last) return true;
                 }
                 return false;

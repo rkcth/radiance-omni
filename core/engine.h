@@ -21,6 +21,7 @@
 #include "rad_core.h"
 #include "rad_spechub.h"   /* RadMtpCoupleDraw/State: the coupled MTP wire rows */
 #include "cvec.h"
+#include "cvec_softshield.h"
 #include <map>
 #include <set>
 #include "build/startup.h"
@@ -1075,6 +1076,44 @@ private:
     void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
     int  issue_think_exit_rows(Rank& r);
     void think_exit_commit_step(const StepPlan& plan, const StepOut& so,
+                                const Scheduler::StepResult& res);
+    /* Opt-in Phase 5 Step 2 Cognitive-State On-Policy Soft-Shield + EMA + Hysteresis
+     * (`--cognitive-softshield <path>` or `.hats` `cast.cognitive_softshield`; default OFF = 0%
+     * overhead). Rank 0 taps `layer_idx` (e.g. L26 or L15) via an async D2D copy into
+     * `softshield_tap_dev_` inside `HcCastRoute::step`, copies decode rows D2H before `mark_step_end`,
+     * and commits per-sequence EMA + hysteresis strictly on accepted OUTPUT tokens after `step_end_`.
+     * Resulting shield factors feed `d_cast_on_rows` on the scheduler thread, so all TP ranks see
+     * identical suppression with zero extra collectives. */
+    struct SoftShieldStepEntry {
+        size_t         plan_idx            = 0;
+        uint64_t       seq                 = 0;
+        int32_t        card                = -1;
+        int64_t        row_base            = 0;
+        int64_t        n_tok               = 0;
+        int32_t        n_spec              = 0;
+        bool           ignore_eos          = false;
+        bool           has_reasoning       = false;
+        bool           empty_output_before = false;
+        ReasoningSpan  span{};
+        ReasoningCount base_rc{};
+        int            n_draft             = 0;
+        int32_t        draft[RAD_SCHED_MAX_SPEC]{};
+    };
+    CognitiveSoftShield                            softshield_;
+    void*                                          softshield_tap_dev_      = nullptr;
+    void*                                          softshield_tap_h_        = nullptr;
+    int64_t                                        softshield_tap_max_rows_ = 0;
+    int64_t                                        softshield_copied_rows_  = 0;
+    SoftShieldTapRuntime                           softshield_tap_rt_{};
+    std::vector<std::vector<float>>                softshield_scales_host_;
+    std::array<float, kCastMaxSeqSlots>            softshield_card_factor_{};
+    std::array<uint64_t, kCastMaxSeqSlots>         softshield_card_seq_{};
+    std::array<CognitiveSoftShieldState, kCastMaxSeqSlots> softshield_states_{};
+    std::array<bool, kCastMaxSeqSlots>             softshield_was_in_think_{};
+    std::vector<SoftShieldStepEntry>               softshield_step_snap_;
+    void stage_softshield_step(const StepPlan& plan);
+    int  softshield_probe_issue(const RadBatch* b);
+    void softshield_commit_step(const StepPlan& plan, const StepOut& so,
                                 const Scheduler::StepResult& res);
     /* Async D2H stream and pinned staging for CAST seq_route/ood_dist readback (avoids mid-step
      * rad_stream_sync on compute stream; synced right before sched_.commit). Borrows rank 0's
