@@ -1753,7 +1753,8 @@ int Engine::declare() {
     {
         rad::omni::AutoPolicyContext actx{};
         actx.tp = cfg_.tp > 0 ? cfg_.tp : 1;
-        actx.p2p_ok = p2p_measured_ >= 0 ? (p2p_measured_ == 1) : (cfg_.p2p != RAD_P2P_OFF);
+        actx.p2p_ok = (actx.tp > 1) &&
+                      (p2p_measured_ >= 0 ? (p2p_measured_ == 1) : (cfg_.p2p != RAD_P2P_OFF));
         const char* be_name = device_backend_name();
         actx.device_backend = (be_name && *be_name) ? be_name : "unknown";
         const std::vector<int> cards = rank_devices();
@@ -1787,7 +1788,37 @@ int Engine::declare() {
         };
         actx.has_hc_wread_kernel = has_device_op("hc_write_read");
         actx.has_spechub_device  = has_device_op("mtp_couple_propose");
-        actx.has_moe_iqr_kernel  = has_device_op("moe_gemm_q", "moe_gemm_iqr");
+
+        /* moe-iqr-rtb2 applies ONLY when both the moe_gemm_iqr kernel is loaded AND the model
+         * actually has routed MoE experts encoded as rotated fwht128 IQR trellis weights. */
+        if (meta_.n_expert > 0 && has_device_op("moe_gemm_q", "moe_gemm_iqr")) {
+            auto enc_is_moe_iqr = [](const RadEncoding& enc) -> bool {
+                return rad_enc_is(&enc, "trellis") &&
+                       std::strncmp(enc.transform, "fwht128", RAD_ENC_STR) == 0 &&
+                       rad_enc_plane(&enc, "scale") != nullptr;
+            };
+            const RadFile* src_rf = (side_ && side_->group_count() > 0) ? side_.get() : file_.get();
+            if (src_rf && src_rf->group_count() > 0) {
+                for (int32_t l = 0; l < meta_.n_layers && !actx.has_moe_iqr_kernel; ++l) {
+                    const RadFile::ExpertGroup* eg = src_rf->group_for_layer(l);
+                    if (!eg || eg->n_expert <= 0 || eg->n_slot <= 0) continue;
+                    const int32_t probe_n = std::min<int32_t>(eg->n_expert, 16);
+                    for (int32_t ex = 0; ex < probe_n; ++ex) {
+                        const RadFileEntry& ent = src_rf->expert_entry(*eg, ex, 0);
+                        const RadEncoding* ep = &src_rf->encoding(ent);
+                        if (side_ && src_rf != side_.get()) {
+                            if (const RadFileEntry* se = side_->find(src_rf->str(ent.name)))
+                                ep = &side_->encoding(*se);
+                        }
+                        if (enc_is_moe_iqr(*ep)) {
+                            actx.has_moe_iqr_kernel = true;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
 
         actx.model_arch = meta_.arch_id ? meta_.arch_id : "";
         actx.is_omni_container = (omni_ != nullptr);
@@ -1802,12 +1833,15 @@ int Engine::declare() {
                 dkvh = rad_meta_geti(&meta_, "draft.text_config.num_key_value_heads", 0);
             actx.dflash2_kv_heads = (int)dkvh;
 
-            /* DFlash2 fused gated_had_quant_i8g fires only for rotated-int8 DFlash2 weights
-             * when a loaded device library provides gated_had_quant_i8g. */
+            /* DFlash2 fused gated_had_quant_i8g fires for ANY rotated-int8 / IQR / trellis
+             * W8hForm encoding (affine or trellis + fwht* + scale plane) when gated_had_quant_i8g
+             * is registered on the device. Matches Dflash2::probe_i8 / linear_is_w8h semantics. */
             if (has_device_op("gated_had_quant_i8g")) {
                 auto enc_is_w8h = [](const RadEncoding& enc) -> bool {
-                    return enc.n_planes >= 1 && enc.plane[0].dtype == RAD_I8 &&
-                           std::strncmp(enc.transform, "fwht", 4) == 0;
+                    const bool scheme_ok = rad_enc_is(&enc, "affine") || rad_enc_is(&enc, "trellis");
+                    const bool rot_ok    = std::strncmp(enc.transform, "fwht", 4) == 0;
+                    return scheme_ok && rot_ok && enc.n_planes >= 2 &&
+                           rad_enc_plane(&enc, "scale") != nullptr;
                 };
                 for (const char* fc_name : { "dflash.fc.weight", "draft.fc.weight" }) {
                     if (side_) {
@@ -1839,20 +1873,20 @@ int Engine::declare() {
                     if (const RadFileEntry* e = side_->find(wname)) {
                         const RadEncoding& enc = side_->encoding(*e);
                         if (enc.n_planes > 0) actx.hc_dtype = classify_dt(enc.plane[0].dtype);
-                        if (actx.hc_dtype != rad::omni::HcDtype::Unknown) break;
+                        break;  /* sidecar shadows base container even if dtype is unrecognized */
                     }
                 }
                 if (file_) {
                     if (const RadFileEntry* e = file_->find(wname)) {
                         const RadEncoding& enc = file_->encoding(*e);
                         if (enc.n_planes > 0) actx.hc_dtype = classify_dt(enc.plane[0].dtype);
-                        if (actx.hc_dtype != rad::omni::HcDtype::Unknown) break;
+                        break;
                     }
                 }
                 if (ckpt_) {
                     if (const SrcTensor* t = ckpt_->find(wname)) {
                         actx.hc_dtype = classify_dt(t->rad_dtype);
-                        if (actx.hc_dtype != rad::omni::HcDtype::Unknown) break;
+                        break;
                     }
                 }
             }

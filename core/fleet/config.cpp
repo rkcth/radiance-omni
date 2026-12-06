@@ -1131,14 +1131,15 @@ std::string yaml_from_args(int argc, char** argv) {
         }
         const std::string key = a.substr(2);
 #ifdef RAD_OMNI_ONLY
-        if (key == "no-omni-defaults") {
-            const std::string fval = "false";
-            put(model, "omni-defaults", &fval);
-            continue;
-        }
-        if (key == "no-defer-think-grammar") {
-            const std::string fval = "false";
-            put(model, "defer-think-grammar", &fval);
+        if (key == "no-omni-defaults" || key == "no-defer-think-grammar") {
+            const std::string canon = (key == "no-omni-defaults") ? "omni-defaults" : "defer-think-grammar";
+            bool exists = false;
+            for (Kv& e : model)
+                if (e.key == canon) { e.vals = { "false" }; e.sw = false; exists = true; break; }
+            if (!exists) {
+                const std::string fval = "false";
+                put(model, canon, &fval);
+            }
             continue;
         }
 #endif
