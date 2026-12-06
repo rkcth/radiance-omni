@@ -8162,6 +8162,10 @@ int Engine::run_server() {
                                      moved.c_str());
     }
     o.engine_info = engine_info();
+#ifdef RAD_OMNI_ONLY
+    o.defer_think_grammar    = cfg_.defer_think_grammar;
+    o.resolved_defaults_json = resolved_defaults_.to_json();
+#endif
     /* Per request, since OpInfo::issued changes once the run phase runs
      * (ServerOptions::graph_json). */
     o.graph_json  = [this] { return dump_graph_json(ranks_[0]->program, reg_.get()); };

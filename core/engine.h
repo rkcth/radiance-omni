@@ -47,6 +47,9 @@
 #include "fleet/broker.h"
 #include "place/expert_restore.h"
 #include "place/planner.h"
+#ifdef RAD_OMNI_ONLY
+#include "config/omni_auto_defaults.h"
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -403,6 +406,10 @@ private:
     std::vector<std::thread>           rank_threads_;
 
     Config cfg_;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: resolved Wave-1 Smart Auto-Defaults & advisories. */
+    rad::omni::ResolvedDefaults resolved_defaults_;
+#endif
     /* The VRAM split each rank actually takes, filled by Engine::plan. Equal to cfg_ on every
      * rank whose cache costs as much per token as the dearest rank's. A cheaper rank (an
      * attention-zero rank) gets a KV pool sized for the common token count and the difference in

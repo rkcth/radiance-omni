@@ -807,6 +807,10 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--cache-aware-max-skips", { "4" } },
         { "--grammar-jump-forward", { "on" } },
         { "--grammar-jump-max", { "12" } },
+#ifdef RAD_OMNI_ONLY
+        { "--omni-defaults", { "false" } },
+        { "--defer-think-grammar", { "false" } },
+#endif
     };
     return v;
 }

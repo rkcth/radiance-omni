@@ -307,6 +307,11 @@ struct OaiLimits {
     /* --strict-api: reject unrecognized request JSON keys with HTTP 400 instead of ignoring them
      * and reporting them in X-Radiance-Ignored-Fields. Default false for cross-client compatibility. */
     bool        strict_api = false;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: <think>-deferred reasoner grammar toggle
+     * (--no-defer-think-grammar / defer-think-grammar: false opts out). */
+    bool        defer_think_grammar = true;
+#endif
 };
 
 /* Format unrecognized request field names into a sanitized, bounded comma-separated value

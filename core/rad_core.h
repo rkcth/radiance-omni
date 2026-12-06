@@ -2035,6 +2035,17 @@ struct Config {
      * line" or the supplying environment variable. Absent means default or resolved at startup;
      * the startup report (core/diag/diag.h) prints this beside every value. */
     std::map<std::string, std::string> given;
+
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
+     * Radiance Omni Wave-1 Smart Auto-Defaults & Opt-Out Switches (core/config/omni_auto_defaults.h).
+     *   omni_defaults:        global kill-switch (--no-omni-defaults / omni-defaults: false /
+     *                         RADIANCE_OMNI_DEFAULTS=0) disabling Omni auto-policy mutations.
+     *   defer_think_grammar:  <think>-deferred reasoner grammar (--no-defer-think-grammar /
+     *                         defer-think-grammar: false; bare --defer-think-grammar accepted). */
+    bool omni_defaults       = true;
+    bool defer_think_grammar = true;
+#endif
 };
 
 }  /* namespace rad */

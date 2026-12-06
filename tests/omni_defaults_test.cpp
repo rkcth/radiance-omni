@@ -1,0 +1,1137 @@
+/* omni_defaults_test.cpp -- Unit tests for Radiance Omni Wave-1 Smart Auto-Defaults.
+ *
+ * OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
+ * Pure CPU tests (zero GPU touch) covering:
+ *   - 4-tier precedence (opt-out / user-override > legacy-optin-ignored > auto-policy > base-default)
+ *   - Global kill-switches (--no-omni-defaults, --omni-defaults false, YAML omni-defaults: false,
+ *     RADIANCE_OMNI_DEFAULTS=0) & conflicting CLI flag rejection
+ *   - YAML defaults: vs models.<id>: merge precedence, kReplaced refusal, and yaml_from_args()
+ *   - <think>-deferred reasoner grammar opt-out, bare legacy flag, & parse_chat_request wiring
+ *   - Qwen4 serial MTP auto-policy (--num-speculative-tokens auto, strict user-override protection,
+ *     DFlash2, deterministic/KLD/calib/tree_pays/cvec-capture)
+ *   - Exact consumer-matched env reflection (DF2_ACT_Q, SPECHUB_CHAIN, HC_TA24, HC_WREAD+WRITE_READ,
+ *     DF2_REPL, AQL_CHAIN, TIER_THROTTLE, HC_QUANT_E4M3) & backend/model gating
+ *   - HyperConn .rad/.omni probe weight name coverage (blk.0.attn_hc_down.weight) & HcDtype tri-state
+ *   - .omni embedded HATS with --control-vector-slots interaction
+ *   - Strict No-Lossy-Defaults verification (T1..T8 stay strictly safe/opt-in)
+ *   - Post-VRAM-budget read-only KV advisory threshold (< 32K AND < max_ctx, non-mutating)
+ *   - Startup log block [omni-defaults] and /server_info["resolved_defaults"] JSON + zero path leak
+ *   - Clean stock behavior when compiled with -DRAD_OMNI_ONLY=OFF
+ */
+#include "rad_test.h"
+
+#include "rad_core.h"
+#include "fleet/config.h"
+#include "server/oai.h"
+#include "server/server.h"
+#include "util/json.h"
+
+#ifdef RAD_OMNI_ONLY
+#include "config/omni_auto_defaults.h"
+#endif
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace rad;
+using json = rad::Json;
+
+namespace {
+
+int parse_cli(std::initializer_list<const char*> flags, Config* c) {
+    std::vector<std::string> args{ "--model", "/srv/secret/models/qwen4-test.rad" };
+    args.insert(args.end(), flags.begin(), flags.end());
+    Argv a(std::move(args));
+    return config_parse(a.argc(), a.argv.data(), c);
+}
+
+struct EnvGuard {
+    std::string name;
+    bool had = false;
+    std::string old_val;
+
+    explicit EnvGuard(const char* k) : name(k) {
+        if (const char* v = std::getenv(k)) {
+            had = true;
+            old_val = v;
+        }
+    }
+    void set(const char* v) { setenv(name.c_str(), v, 1); }
+    void unset() { unsetenv(name.c_str()); }
+    ~EnvGuard() {
+        if (had) setenv(name.c_str(), old_val.c_str(), 1);
+        else     unsetenv(name.c_str());
+    }
+};
+
+struct StubDetok : server::IDetokenizer {
+    std::string push(int32_t) override { return "x"; }
+    std::string flush() override { return ""; }
+};
+
+struct StubTok : server::ITokenizer {
+    std::vector<int32_t> encode(const std::string& text, bool, bool) const override {
+        return text.empty() ? std::vector<int32_t>{} : std::vector<int32_t>{ 3, 4 };
+    }
+    std::string decode(const std::vector<int32_t>&) const override { return "x"; }
+    int32_t     eos() const override { return 2; }
+    int32_t     bos() const override { return 1; }
+    std::unique_ptr<server::IDetokenizer> detokenizer(
+        const std::vector<std::string>&,
+        const std::vector<std::string>&) const override {
+        return std::make_unique<StubDetok>();
+    }
+};
+
+struct RecordingChat : server::IChatTemplate {
+    mutable bool saw_allow_defer_think = false;
+    mutable int  apply_calls = 0;
+    int apply(const json&, const json&, const server::ChatRenderOptions& opt,
+              server::ChatRender* out, std::string*) const override {
+        ++apply_calls;
+        saw_allow_defer_think = opt.allow_defer_think;
+        out->prompt = "<|user|>hi<|assistant|><think>\n";
+        out->generation_prompt = "<think>\n";
+        out->grammar = "root ::= \"ok\"";
+        out->grammar_defer_think = opt.allow_defer_think;
+        out->think_starts_open = true;
+        out->think_close = "</think>";
+        return RAD_OK;
+    }
+    bool supports_tools() const override { return false; }
+    bool supports_reasoning() const override { return true; }
+};
+
+struct StubSched : server::IScheduler {
+    uint64_t             submit(Request&&) override { return 1; }
+    void                 cancel(uint64_t) override {}
+    server::SchedMetrics metrics() const override { return {}; }
+};
+
+}  /* namespace */
+
+#ifdef RAD_OMNI_ONLY
+
+namespace {
+
+omni::EnvLookup map_env(const std::map<std::string, std::string>& m) {
+    return [m](const char* k) -> const char* {
+        if (!k) return nullptr;
+        auto it = m.find(k);
+        return it == m.end() ? nullptr : it->second.c_str();
+    };
+}
+
+omni::AutoPolicyContext make_qwen4_mtp_ctx() {
+    omni::AutoPolicyContext ctx;
+    ctx.gpu_arch             = "gfx1201";
+    ctx.device_backend       = "aql";
+    ctx.n_cards              = 2;
+    ctx.min_card_vram_bytes  = 32LL * 1024 * 1024 * 1024;
+    ctx.host_mem_avail_bytes = 112LL * 1024 * 1024 * 1024;
+    ctx.tp                   = 2;
+    ctx.p2p_ok               = true;
+    ctx.model_arch           = "qwen4exp";
+    ctx.container_kind       = "rad";
+    ctx.has_dflash2          = false;
+    ctx.has_hc               = true;
+    ctx.hc_dtype             = omni::HcDtype::Bf16;
+    ctx.has_hc_wread_kernel  = true;
+    ctx.has_spechub_device   = true;
+    ctx.has_moe_iqr_kernel   = true;
+    ctx.probe.draft_depth       = 3;
+    ctx.probe.draft_depth_fixed = 0;
+    ctx.probe.chain_pays        = RAD_CHAIN_ALWAYS;
+    ctx.probe.control_vector_ok = 1;
+    return ctx;
+}
+
+omni::AutoPolicyContext make_qwen4_df2_ctx() {
+    omni::AutoPolicyContext ctx = make_qwen4_mtp_ctx();
+    ctx.has_dflash2             = true;
+    ctx.has_dflash2_act_i8      = true;
+    ctx.dflash2_kv_heads        = 2;
+    ctx.probe.draft_depth       = 7;
+    ctx.probe.draft_depth_fixed = 1;
+    return ctx;
+}
+
+}  /* namespace */
+
+/* 1. CLI, YAML, rad-yaml (yaml_from_args), and ENV global kill-switch & defer-think flags. */
+TEST(cli_yaml_rad_yaml_and_env_kill_switches) {
+    EnvGuard eg("RADIANCE_OMNI_DEFAULTS");
+    eg.unset();
+
+    /* Default ON */
+    {
+        Config c;
+        CHECK_EQ(parse_cli({}, &c), RAD_OK);
+        CHECK(c.omni_defaults);
+        CHECK(c.defer_think_grammar);
+    }
+    /* --no-omni-defaults & --omni-defaults false */
+    {
+        Config c1, c2;
+        CHECK_EQ(parse_cli({ "--no-omni-defaults" }, &c1), RAD_OK);
+        CHECK(!c1.omni_defaults);
+        CHECK_EQ(parse_cli({ "--omni-defaults", "false" }, &c2), RAD_OK);
+        CHECK(!c2.omni_defaults);
+    }
+    /* Contradictory CLI flag pairs refused */
+    {
+        Config c1, c2;
+        CHECK_EQ(parse_cli({ "--omni-defaults", "true", "--no-omni-defaults" }, &c1), RAD_E_INVAL);
+        CHECK_EQ(parse_cli({ "--defer-think-grammar", "true", "--no-defer-think-grammar" }, &c2), RAD_E_INVAL);
+    }
+    /* RADIANCE_OMNI_DEFAULTS=0 and explicit CLI override */
+    {
+        eg.set("0");
+        Config c;
+        CHECK_EQ(parse_cli({}, &c), RAD_OK);
+        CHECK(!c.omni_defaults);
+        CHECK_EQ(c.given["--omni-defaults"], std::string("environment (RADIANCE_OMNI_DEFAULTS)"));
+
+        Config c2;
+        CHECK_EQ(parse_cli({ "--omni-defaults", "true" }, &c2), RAD_OK);
+        CHECK(c2.omni_defaults);
+        CHECK_EQ(c2.given["--omni-defaults"], std::string("command line"));
+    }
+    /* Invalid RADIANCE_OMNI_DEFAULTS refused */
+    {
+        eg.set("maybe");
+        Config c;
+        CHECK_EQ(parse_cli({}, &c), RAD_E_INVAL);
+        eg.unset();
+    }
+    /* --no-defer-think-grammar, --defer-think-grammar false, and bare --defer-think-grammar */
+    {
+        Config c1, c2, c3, c4, c5;
+        CHECK_EQ(parse_cli({ "--no-defer-think-grammar" }, &c1), RAD_OK);
+        CHECK(!c1.defer_think_grammar);
+
+        CHECK_EQ(parse_cli({ "--defer-think-grammar", "false" }, &c2), RAD_OK);
+        CHECK(!c2.defer_think_grammar);
+
+        /* Bare legacy opt-in at end of argv */
+        CHECK_EQ(parse_cli({ "--defer-think-grammar" }, &c3), RAD_OK);
+        CHECK(c3.defer_think_grammar);
+
+        /* Bare legacy opt-in followed by another flag */
+        CHECK_EQ(parse_cli({ "--defer-think-grammar", "--tp", "2" }, &c4), RAD_OK);
+        CHECK(c4.defer_think_grammar);
+        CHECK_EQ(c4.tp, 2);
+
+        /* Invalid value refused */
+        CHECK_EQ(parse_cli({ "--defer-think-grammar", "bogus" }, &c5), RAD_E_INVAL);
+    }
+    /* fleet::yaml_from_args (rad-yaml) with bare --defer-think-grammar & --no-* aliases */
+    {
+        Argv a1({ "rad-yaml", "--model", "/m/q4.rad", "--defer-think-grammar" });
+        const std::string y1 = fleet::yaml_from_args(a1.argc(), a1.argv.data());
+        CHECK(y1.find("defer-think-grammar: \"true\"") != std::string::npos);
+        fleet::FleetConfig fc1;
+        REQUIRE_EQ(fleet::parse(y1, "y1.yaml", &fc1), RAD_OK);
+        REQUIRE_EQ(fc1.models.size(), (size_t)1);
+        CHECK(fc1.models[0].cfg.defer_think_grammar);
+
+        Argv a2({ "rad-yaml", "--model", "/m/q4.rad", "--defer-think-grammar", "--tp", "2" });
+        const std::string y2 = fleet::yaml_from_args(a2.argc(), a2.argv.data());
+        CHECK(y2.find("defer-think-grammar: \"true\"") != std::string::npos);
+        CHECK(y2.find("tp: 2") != std::string::npos);
+        fleet::FleetConfig fc2;
+        REQUIRE_EQ(fleet::parse(y2, "y2.yaml", &fc2), RAD_OK);
+        REQUIRE_EQ(fc2.models.size(), (size_t)1);
+        CHECK(fc2.models[0].cfg.defer_think_grammar);
+        CHECK_EQ(fc2.models[0].cfg.tp, 2);
+
+        Argv a3({ "rad-yaml", "--model", "/m/q4.rad", "--no-omni-defaults", "--no-defer-think-grammar" });
+        const std::string y3 = fleet::yaml_from_args(a3.argc(), a3.argv.data());
+        fleet::FleetConfig fc3;
+        REQUIRE_EQ(fleet::parse(y3, "y3.yaml", &fc3), RAD_OK);
+        REQUIRE_EQ(fc3.models.size(), (size_t)1);
+        CHECK(!fc3.models[0].cfg.omni_defaults);
+        CHECK(!fc3.models[0].cfg.defer_think_grammar);
+
+        /* Repeated --no-omni-defaults / --no-defer-think-grammar deduplicate cleanly (no YAML list) */
+        Argv a4({ "rad-yaml", "--model", "/m/q4.rad", "--no-omni-defaults", "--no-omni-defaults",
+                  "--no-defer-think-grammar", "--no-defer-think-grammar" });
+        const std::string y4 = fleet::yaml_from_args(a4.argc(), a4.argv.data());
+        fleet::FleetConfig fc4;
+        REQUIRE_EQ(fleet::parse(y4, "y4.yaml", &fc4), RAD_OK);
+        REQUIRE_EQ(fc4.models.size(), (size_t)1);
+        CHECK(!fc4.models[0].cfg.omni_defaults);
+        CHECK(!fc4.models[0].cfg.defer_think_grammar);
+
+        /* Symmetric contradictory flags in yaml_from_args() BOTH fail fleet::parse() */
+        Argv a5({ "rad-yaml", "--model", "/m/q4.rad", "--omni-defaults", "true", "--no-omni-defaults" });
+        fleet::FleetConfig fc5;
+        CHECK_EQ(fleet::parse(fleet::yaml_from_args(a5.argc(), a5.argv.data()), "y5.yaml", &fc5), RAD_E_INVAL);
+
+        Argv a6({ "rad-yaml", "--model", "/m/q4.rad", "--no-omni-defaults", "--omni-defaults", "true" });
+        fleet::FleetConfig fc6;
+        CHECK_EQ(fleet::parse(fleet::yaml_from_args(a6.argc(), a6.argv.data()), "y6.yaml", &fc6), RAD_E_INVAL);
+    }
+    /* YAML defaults: vs models.<id>: override precedence + refusal of no-* aliases in YAML */
+    {
+        const std::string y =
+            "defaults:\n"
+            "  omni-defaults: true\n"
+            "  defer-think-grammar: false\n"
+            "models:\n"
+            "  stock:\n"
+            "    model: /srv/secret/models/q4.rad\n"
+            "    omni-defaults: false\n"
+            "    defer-think-grammar: true\n";
+        fleet::FleetConfig fc;
+        REQUIRE_EQ(fleet::parse(y, "test.yaml", &fc), RAD_OK);
+        REQUIRE_EQ(fc.models.size(), (size_t)1);
+        CHECK(!fc.models[0].cfg.omni_defaults);
+        CHECK(fc.models[0].cfg.defer_think_grammar);
+
+        /* no-omni-defaults & no-defer-think-grammar are refused in YAML (kReplaced) */
+        const std::string y_bad1 =
+            "models:\n"
+            "  q4:\n"
+            "    model: /m/q4.rad\n"
+            "    no-omni-defaults: true\n";
+        fleet::FleetConfig fc_bad1;
+        CHECK_EQ(fleet::parse(y_bad1, "bad1.yaml", &fc_bad1), RAD_E_INVAL);
+
+        const std::string y_bad2 =
+            "models:\n"
+            "  q4:\n"
+            "    model: /m/q4.rad\n"
+            "    no-defer-think-grammar: true\n";
+        fleet::FleetConfig fc_bad2;
+        CHECK_EQ(fleet::parse(y_bad2, "bad2.yaml", &fc_bad2), RAD_E_INVAL);
+    }
+}
+
+/* 2. defer-think-grammar precedence & end-to-end wiring into parse_chat_request (oai.cpp). */
+TEST(defer_think_grammar_precedence_and_oai_wiring) {
+    EnvGuard eg("RADIANCE_OMNI_DEFAULTS");
+    eg.unset();
+    const auto ctx = make_qwen4_df2_ctx();
+    const auto empty_env = map_env({});
+
+    /* Default ON -> default-on */
+    {
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK(c.defer_think_grammar);
+        const auto* e = rd.find("defer-think-grammar");
+        REQUIRE(e != nullptr);
+        CHECK_EQ(e->value, std::string("on"));
+        CHECK_EQ(e->base_value, std::string("on"));
+        CHECK_EQ(e->source, omni::DefaultSource::DefaultOn);
+    }
+    /* Explicit --no-defer-think-grammar -> opt-out */
+    {
+        Config c;
+        REQUIRE_EQ(parse_cli({ "--no-defer-think-grammar" }, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK(!c.defer_think_grammar);
+        const auto* e = rd.find("defer-think-grammar");
+        REQUIRE(e != nullptr);
+        CHECK_EQ(e->value, std::string("off"));
+        CHECK_EQ(e->source, omni::DefaultSource::OptOut);
+    }
+    /* Bare --defer-think-grammar -> legacy-optin-ignored */
+    {
+        Config c;
+        REQUIRE_EQ(parse_cli({ "--defer-think-grammar" }, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK(c.defer_think_grammar);
+        const auto* e = rd.find("defer-think-grammar");
+        REQUIRE(e != nullptr);
+        CHECK_EQ(e->value, std::string("on"));
+        CHECK_EQ(e->source, omni::DefaultSource::LegacyOptinIgnored);
+    }
+    /* --no-omni-defaults keeps defer-think-grammar at base-default ON (consistent with RAD_OMNI_ONLY=OFF) */
+    {
+        Config c;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK(rd.master_disabled);
+        CHECK(c.defer_think_grammar);
+        const auto* e = rd.find("defer-think-grammar");
+        REQUIRE(e != nullptr);
+        CHECK_EQ(e->value, std::string("on"));
+        CHECK_EQ(e->source, omni::DefaultSource::BaseDefault);
+
+        /* Master disabled JSON check */
+        const json rj = json::parse(rd.to_json());
+        CHECK_EQ(rj.value("omni_policy_active", true), false);
+
+        /* Explicit --no-defer-think-grammar still opts out when --no-omni-defaults is set */
+        Config c2;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults", "--no-defer-think-grammar" }, &c2), RAD_OK);
+        omni::ResolvedDefaults rd2;
+        omni::resolve_auto_defaults(ctx, &c2, &rd2, empty_env);
+        CHECK(!c2.defer_think_grammar);
+        const auto* e2 = rd2.find("defer-think-grammar");
+        REQUIRE(e2 != nullptr);
+        CHECK_EQ(e2->value, std::string("off"));
+        CHECK_EQ(e2->source, omni::DefaultSource::OptOut);
+    }
+    /* End-to-end parse_chat_request check: OaiLimits::defer_think_grammar controls allow_defer_think */
+    {
+        StubTok tok;
+        RecordingChat chat;
+        server::OaiDeps d;
+        d.tok = &tok;
+        d.chat = &chat;
+
+        const std::string body =
+            R"({"model":"q4","messages":[{"role":"user","content":"hi"}],)"
+            R"("response_format":{"type":"json_object"}})";
+
+        server::OaiLimits lim_on;
+        lim_on.model_id = "q4";
+        lim_on.max_ctx = 4096;
+        lim_on.defer_think_grammar = true;
+        server::OaiRequest req_on;
+        server::ApiError err;
+        REQUIRE_EQ(server::parse_chat_request(body, d, lim_on, &req_on, &err), RAD_OK);
+        CHECK(chat.saw_allow_defer_think);
+        CHECK(req_on.sp.grammar_defer_think);
+
+        server::OaiLimits lim_off = lim_on;
+        lim_off.defer_think_grammar = false;
+        server::OaiRequest req_off;
+        REQUIRE_EQ(server::parse_chat_request(body, d, lim_off, &req_off, &err), RAD_OK);
+        CHECK(!chat.saw_allow_defer_think);
+        CHECK(!req_off.sp.grammar_defer_think);
+    }
+}
+
+/* 3. Qwen4 Serial MTP auto-policy (strict user-override protection, auto, DFlash2, modes). */
+TEST(qwen4_serial_mtp_auto_policy_and_overrides) {
+    EnvGuard eg("RADIANCE_OMNI_DEFAULTS");
+    eg.unset();
+    const auto mtp_ctx = make_qwen4_mtp_ctx();
+    const auto df2_ctx = make_qwen4_df2_ctx();
+    const auto empty_env = map_env({});
+
+    /* Default Qwen4 serial MTP -> auto d=2, draft-suffix=on, draft-suffix-max=6 */
+    {
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(mtp_ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.n_spec, 2);
+        CHECK(c.draft_suffix);
+        CHECK_EQ(c.draft_suffix_max, 6);
+        CHECK_EQ(rd.effective_n_spec, 2);
+        REQUIRE(rd.find("num-speculative-tokens") != nullptr);
+        REQUIRE(rd.find("draft-suffix") != nullptr);
+        REQUIRE(rd.find("draft-suffix-max") != nullptr);
+        CHECK_EQ(rd.find("num-speculative-tokens")->source, omni::DefaultSource::AutoModel);
+        CHECK_EQ(rd.find("draft-suffix")->source, omni::DefaultSource::AutoModel);
+        CHECK_EQ(rd.find("draft-suffix-max")->source, omni::DefaultSource::AutoModel);
+        /* Startup model line reflects effective depth d=2 (not stale probe d=3) */
+        CHECK(rd.format_startup_block().find("drafter=serial-MTP d=2") != std::string::npos);
+    }
+    /* Explicit --num-speculative-tokens auto MUST still let Qwen4 serial MTP auto-policy fire */
+    {
+        Config c;
+        REQUIRE_EQ(parse_cli({ "--num-speculative-tokens", "auto" }, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(mtp_ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.n_spec, 2);
+        CHECK(c.draft_suffix);
+        CHECK_EQ(c.draft_suffix_max, 6);
+        REQUIRE(rd.find("num-speculative-tokens") != nullptr);
+        CHECK_EQ(rd.find("num-speculative-tokens")->source, omni::DefaultSource::AutoModel);
+    }
+    /* --no-omni-defaults suppresses Qwen4 serial MTP auto-policy */
+    {
+        Config c;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(mtp_ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.n_spec, -1);
+        CHECK(!c.draft_suffix);
+        CHECK_EQ(c.draft_suffix_max, 7);
+        REQUIRE(rd.find("num-speculative-tokens") != nullptr);
+        REQUIRE(rd.find("draft-suffix") != nullptr);
+        REQUIRE(rd.find("draft-suffix-max") != nullptr);
+        CHECK_EQ(rd.find("num-speculative-tokens")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd.find("draft-suffix")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd.find("draft-suffix-max")->source, omni::DefaultSource::OptOut);
+    }
+    /* Strict user-override protection: ANY explicit drafting knob prevents mutating other fields */
+    {
+        /* --num-speculative-tokens 3 alone */
+        Config c1;
+        REQUIRE_EQ(parse_cli({ "--num-speculative-tokens", "3" }, &c1), RAD_OK);
+        omni::ResolvedDefaults rd1;
+        omni::resolve_auto_defaults(mtp_ctx, &c1, &rd1, empty_env);
+        CHECK_EQ(c1.n_spec, 3);
+        CHECK(!c1.draft_suffix);
+        CHECK_EQ(c1.draft_suffix_max, 7);
+        REQUIRE(rd1.find("num-speculative-tokens") != nullptr);
+        REQUIRE(rd1.find("draft-suffix") != nullptr);
+        CHECK_EQ(rd1.find("num-speculative-tokens")->source, omni::DefaultSource::UserOverride);
+        CHECK_EQ(rd1.find("draft-suffix")->source, omni::DefaultSource::BaseDefault);
+
+        /* --draft-suffix on alone MUST NOT silently change depth from 3 to 2 or max from 7 to 6 */
+        Config c2;
+        REQUIRE_EQ(parse_cli({ "--draft-suffix", "on" }, &c2), RAD_OK);
+        omni::ResolvedDefaults rd2;
+        omni::resolve_auto_defaults(mtp_ctx, &c2, &rd2, empty_env);
+        CHECK_EQ(c2.n_spec, -1);
+        CHECK(c2.draft_suffix);
+        CHECK_EQ(c2.draft_suffix_max, 7);
+        REQUIRE(rd2.find("draft-suffix") != nullptr);
+        CHECK_EQ(rd2.find("draft-suffix")->source, omni::DefaultSource::UserOverride);
+
+        /* --num-speculative-tokens 3 --draft-suffix on MUST NOT silently change max from 7 to 6 */
+        Config c3;
+        REQUIRE_EQ(parse_cli({ "--num-speculative-tokens", "3", "--draft-suffix", "on" }, &c3), RAD_OK);
+        omni::ResolvedDefaults rd3;
+        omni::resolve_auto_defaults(mtp_ctx, &c3, &rd3, empty_env);
+        CHECK_EQ(c3.n_spec, 3);
+        CHECK(c3.draft_suffix);
+        CHECK_EQ(c3.draft_suffix_max, 7);
+
+        /* --draft-suffix-max 8 alone MUST NOT silently enable draft-suffix */
+        Config c4;
+        REQUIRE_EQ(parse_cli({ "--draft-suffix-max", "8" }, &c4), RAD_OK);
+        omni::ResolvedDefaults rd4;
+        omni::resolve_auto_defaults(mtp_ctx, &c4, &rd4, empty_env);
+        CHECK_EQ(c4.n_spec, -1);
+        CHECK(!c4.draft_suffix);
+        CHECK_EQ(c4.draft_suffix_max, 8);
+
+        /* Other drafting/speculation knobs MUST ALSO block Qwen4 serial MTP auto-mutation */
+        for (const auto& flags : std::vector<std::initializer_list<const char*>>{
+                 { "--spec-online-estimator", "on" },
+                 { "--draft-hybrid", "on" },
+                 { "--spec-verify-budget", "32" },
+                 { "--draft-depth-max", "4" },
+                 { "--dspark-walk", "on" },
+             }) {
+            Config cx;
+            REQUIRE_EQ(parse_cli(flags, &cx), RAD_OK);
+            omni::ResolvedDefaults rdx;
+            omni::resolve_auto_defaults(mtp_ctx, &cx, &rdx, empty_env);
+            CHECK_EQ(cx.n_spec, -1);
+            CHECK(!cx.draft_suffix);
+            CHECK_EQ(cx.draft_suffix_max, 7);
+        }
+
+        /* Placement-only --draft-expert-placement host DOES still allow Qwen4 serial MTP auto-policy */
+        Config c_place;
+        REQUIRE_EQ(parse_cli({ "--draft-expert-placement", "host" }, &c_place), RAD_OK);
+        omni::ResolvedDefaults rd_place;
+        omni::resolve_auto_defaults(mtp_ctx, &c_place, &rd_place, empty_env);
+        CHECK_EQ(c_place.n_spec, 2);
+        CHECK(c_place.draft_suffix);
+        CHECK_EQ(c_place.draft_suffix_max, 6);
+    }
+    /* Explicit --num-speculative-tokens 0 and --draft-suffix off -> opt-out */
+    {
+        Config c0;
+        REQUIRE_EQ(parse_cli({ "--num-speculative-tokens", "0" }, &c0), RAD_OK);
+        omni::ResolvedDefaults rd0;
+        omni::resolve_auto_defaults(mtp_ctx, &c0, &rd0, empty_env);
+        CHECK_EQ(c0.n_spec, 0);
+        CHECK(!c0.draft_suffix);
+        REQUIRE(rd0.find("num-speculative-tokens") != nullptr);
+        CHECK_EQ(rd0.find("num-speculative-tokens")->source, omni::DefaultSource::OptOut);
+
+        Config cs;
+        REQUIRE_EQ(parse_cli({ "--draft-suffix", "off" }, &cs), RAD_OK);
+        omni::ResolvedDefaults rds;
+        omni::resolve_auto_defaults(mtp_ctx, &cs, &rds, empty_env);
+        CHECK_EQ(cs.n_spec, -1);
+        CHECK(!cs.draft_suffix);
+        REQUIRE(rds.find("draft-suffix") != nullptr);
+        CHECK_EQ(rds.find("draft-suffix")->source, omni::DefaultSource::OptOut);
+    }
+    /* Exact legacy bundle --num-speculative-tokens 2 --draft-suffix on --draft-suffix-max 6 -> legacy-optin-ignored */
+    {
+        Config c;
+        REQUIRE_EQ(parse_cli({ "--num-speculative-tokens", "2", "--draft-suffix", "on",
+                               "--draft-suffix-max", "6" }, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(mtp_ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.n_spec, 2);
+        CHECK(c.draft_suffix);
+        CHECK_EQ(c.draft_suffix_max, 6);
+        REQUIRE(rd.find("num-speculative-tokens") != nullptr);
+        REQUIRE(rd.find("draft-suffix") != nullptr);
+        REQUIRE(rd.find("draft-suffix-max") != nullptr);
+        CHECK_EQ(rd.find("num-speculative-tokens")->source, omni::DefaultSource::LegacyOptinIgnored);
+        CHECK_EQ(rd.find("draft-suffix")->source, omni::DefaultSource::LegacyOptinIgnored);
+        CHECK_EQ(rd.find("draft-suffix-max")->source, omni::DefaultSource::LegacyOptinIgnored);
+    }
+    /* With DFlash2: Qwen4 serial MTP rule MUST NOT fire; Wave-2 DFlash2 rules stay base-default */
+    {
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(df2_ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.n_spec, -1);
+        CHECK(!c.draft_suffix);
+        CHECK(!c.draft_depth_adaptive);
+        CHECK_EQ(c.spec_verify_budget, 0);
+        CHECK(rd.find("draft-suffix") == nullptr);
+        REQUIRE(rd.find("draft-depth") != nullptr);
+        REQUIRE(rd.find("spec-verify-budget") != nullptr);
+        CHECK_EQ(rd.find("draft-depth")->value, std::string("fixed"));
+        CHECK_EQ(rd.find("draft-depth")->source, omni::DefaultSource::BaseDefault);
+        CHECK_EQ(rd.find("spec-verify-budget")->value, std::string("0"));
+    }
+    /* Deterministic, KLD, calib, tree_pays, and cvec-capture (n_spec == 0) MUST NOT fire */
+    {
+        Config c_det;
+        REQUIRE_EQ(parse_cli({ "--deterministic" }, &c_det), RAD_OK);
+        omni::ResolvedDefaults rd_det;
+        omni::resolve_auto_defaults(mtp_ctx, &c_det, &rd_det, empty_env);
+        CHECK_EQ(c_det.n_spec, -1);
+        CHECK(!c_det.draft_suffix);
+
+        Config c_kld;
+        REQUIRE_EQ(parse_cli({ "--kld-record", "/tmp/ref", "--kld-corpus", "/tmp/c.jsonl",
+                               "--num-speculative-tokens", "auto" }, &c_kld), RAD_OK);
+        omni::ResolvedDefaults rd_kld;
+        omni::resolve_auto_defaults(mtp_ctx, &c_kld, &rd_kld, empty_env);
+        CHECK(!c_kld.draft_suffix);
+        CHECK_EQ(rd_kld.effective_n_spec, 0);
+        REQUIRE(rd_kld.find("num-speculative-tokens") != nullptr);
+        CHECK_EQ(rd_kld.find("num-speculative-tokens")->value, std::string("0"));
+        CHECK_EQ(rd_kld.find("num-speculative-tokens")->source, omni::DefaultSource::BaseDefault);
+
+        /* --no-omni-defaults --deterministic reports BaseDefault (not OptOut) for draft-suffix */
+        Config c_nodet;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults", "--deterministic" }, &c_nodet), RAD_OK);
+        omni::ResolvedDefaults rd_nodet;
+        omni::resolve_auto_defaults(mtp_ctx, &c_nodet, &rd_nodet, empty_env);
+        REQUIRE(rd_nodet.find("draft-suffix") != nullptr);
+        CHECK_EQ(rd_nodet.find("draft-suffix")->source, omni::DefaultSource::BaseDefault);
+
+        Config c_cal;
+        REQUIRE_EQ(parse_cli({ "--calib-corpus", "/tmp/c.jsonl", "--calib-dir", "/tmp/d" }, &c_cal), RAD_OK);
+        omni::ResolvedDefaults rd_cal;
+        omni::resolve_auto_defaults(mtp_ctx, &c_cal, &rd_cal, empty_env);
+        CHECK(!c_cal.draft_suffix);
+
+        auto tree_ctx = mtp_ctx;
+        tree_ctx.probe.tree_pays = 1;
+        Config c_tree;
+        REQUIRE_EQ(parse_cli({}, &c_tree), RAD_OK);
+        omni::ResolvedDefaults rd_tree;
+        omni::resolve_auto_defaults(tree_ctx, &c_tree, &rd_tree, empty_env);
+        CHECK_EQ(c_tree.n_spec, -1);
+        CHECK(!c_tree.draft_suffix);
+
+        Config c_cap;
+        REQUIRE_EQ(parse_cli({}, &c_cap), RAD_OK);
+        c_cap.n_spec = 0;  /* simulates cvec capture / generator pre-pass forcing n_spec=0 */
+        omni::ResolvedDefaults rd_cap;
+        omni::resolve_auto_defaults(mtp_ctx, &c_cap, &rd_cap, empty_env);
+        CHECK_EQ(c_cap.n_spec, 0);
+        CHECK(!c_cap.draft_suffix);
+    }
+}
+
+/* 4. Exact consumer-matched env reflection, HC probe names, backend gating, & No-Lossy-Defaults. */
+TEST(lossless_env_reflection_hw_gates_and_no_lossy_defaults) {
+    EnvGuard eg("RADIANCE_OMNI_DEFAULTS");
+    eg.unset();
+    const auto df2_ctx = make_qwen4_df2_ctx();
+
+    /* Verify .rad/.omni canonical HC weight probe name is first */
+    {
+        const auto& names = omni::hc_probe_weight_names();
+        REQUIRE(!names.empty());
+        CHECK_EQ(std::string(names[0]), std::string("blk.0.attn_hc_down.weight"));
+    }
+
+    /* Default unset env on BF16-HC RDNA4 DFlash2: lossless wins ON, hc-ta24=off,
+     * hc-wread ABSENT, and spechub-chain ABSENT unless --draft-coupling on! */
+    {
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(df2_ctx, &c, &rd, map_env({}));
+
+        REQUIRE(rd.find("df2-act-q") != nullptr);
+        CHECK_EQ(rd.find("df2-act-q")->value, std::string("on"));
+        CHECK_EQ(rd.find("df2-act-q")->source, omni::DefaultSource::DefaultOn);
+        /* spechub-chain requires --draft-coupling on -> absent by default */
+        CHECK(rd.find("spechub-chain") == nullptr);
+        REQUIRE(rd.find("aql-chain") != nullptr);
+        CHECK_EQ(rd.find("aql-chain")->value, std::string("on"));
+        CHECK_EQ(rd.find("aql-chain")->source, omni::DefaultSource::AutoHw);
+        REQUIRE(rd.find("hc-ta24") != nullptr);
+        CHECK_EQ(rd.find("hc-ta24")->value, std::string("off"));
+        CHECK_EQ(rd.find("hc-ta24")->source, omni::DefaultSource::AutoModel);
+        /* hc-wread does NOT run on BF16 HC without RADIANCE_HC_QUANT_E4M3=1 */
+        CHECK(rd.find("hc-wread") == nullptr);
+        REQUIRE(rd.find("df2-repl") != nullptr);
+        CHECK_EQ(rd.find("df2-repl")->value, std::string("off"));
+        CHECK_EQ(rd.find("df2-repl")->source, omni::DefaultSource::AutoHw);
+
+        /* Strict No-Lossy-Defaults guardrails */
+        REQUIRE(rd.find("kv-cache-dtype") != nullptr);
+        CHECK_EQ(rd.find("kv-cache-dtype")->value, std::string("bf16"));
+        REQUIRE(rd.find("state-cache-dtype") != nullptr);
+        CHECK_EQ(rd.find("state-cache-dtype")->value, std::string("f32"));
+        REQUIRE(rd.find("hc-quant-e4m3") != nullptr);
+        CHECK_EQ(rd.find("hc-quant-e4m3")->value, std::string("off"));
+        REQUIRE(rd.find("tp-wire") != nullptr);
+        CHECK_EQ(rd.find("tp-wire")->value, std::string("exact"));
+        REQUIRE(rd.find("multilingual-guard") != nullptr);
+        CHECK_EQ(rd.find("multilingual-guard")->value, std::string("off"));
+        REQUIRE(rd.find("spec-online-estimator") != nullptr);
+        CHECK_EQ(rd.find("spec-online-estimator")->value, std::string("off"));
+        REQUIRE(rd.find("draft-depth-load") != nullptr);
+        CHECK_EQ(rd.find("draft-depth-load")->value, std::string("off"));
+    }
+
+    /* spechub-chain active ONLY with --draft-coupling on + active speculation + AQL chaining */
+    {
+        Config c_coup;
+        REQUIRE_EQ(parse_cli({ "--draft-coupling", "on" }, &c_coup), RAD_OK);
+        omni::ResolvedDefaults rd_coup;
+        omni::resolve_auto_defaults(df2_ctx, &c_coup, &rd_coup, map_env({}));
+        REQUIRE(rd_coup.find("spechub-chain") != nullptr);
+        CHECK_EQ(rd_coup.find("spechub-chain")->value, std::string("on"));
+        CHECK_EQ(rd_coup.find("spechub-chain")->source, omni::DefaultSource::DefaultOn);
+
+        /* Inactive when AQL chaining is disabled */
+        omni::ResolvedDefaults rd_nochain;
+        omni::resolve_auto_defaults(df2_ctx, &c_coup, &rd_nochain, map_env({
+            { "RADIANCE_AQL_CHAIN", "0" },
+        }));
+        CHECK(rd_nochain.find("spechub-chain") == nullptr);
+
+        /* Inactive when speculation is disabled (--num-speculative-tokens 0) or ngram overrides */
+        Config c_nospec;
+        REQUIRE_EQ(parse_cli({ "--draft-coupling", "on", "--num-speculative-tokens", "0" }, &c_nospec), RAD_OK);
+        omni::ResolvedDefaults rd_nospec;
+        omni::resolve_auto_defaults(df2_ctx, &c_nospec, &rd_nospec, map_env({}));
+        CHECK(rd_nospec.find("spechub-chain") == nullptr);
+        CHECK(rd_nospec.find("df2-act-q") == nullptr);
+        CHECK(rd_nospec.find("df2-repl") == nullptr);
+
+        Config c_ngram;
+        REQUIRE_EQ(parse_cli({ "--spec-ngram", "4" }, &c_ngram), RAD_OK);
+        omni::ResolvedDefaults rd_ngram;
+        omni::resolve_auto_defaults(df2_ctx, &c_ngram, &rd_ngram, map_env({}));
+        CHECK(rd_ngram.find("df2-act-q") == nullptr);
+        CHECK(rd_ngram.find("df2-repl") == nullptr);
+
+        /* Inactive on a drafterless model even if --draft-coupling on --num-speculative-tokens 2 */
+        auto nodraft_ctx = df2_ctx;
+        nodraft_ctx.has_dflash2       = false;
+        nodraft_ctx.probe.draft_depth = 0;
+        Config c_nodraft;
+        REQUIRE_EQ(parse_cli({ "--draft-coupling", "on", "--num-speculative-tokens", "2" }, &c_nodraft), RAD_OK);
+        omni::ResolvedDefaults rd_nodraft;
+        omni::resolve_auto_defaults(nodraft_ctx, &c_nodraft, &rd_nodraft, map_env({}));
+        CHECK(rd_nodraft.find("spechub-chain") == nullptr);
+    }
+
+    /* Exact kernel env parsing parity for non-"0"/"1" values & logical-AND WREAD+WRITE_READ */
+    {
+        Config c;
+        REQUIRE_EQ(parse_cli({ "--draft-coupling", "on" }, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        const auto env = map_env({
+            { "RADIANCE_DF2_ACT_Q", "off" },       /* kernel checks exact "0" -> stays ON */
+            { "RADIANCE_SPECHUB_CHAIN", "false" }, /* kernel checks exact "0" -> stays ON */
+            { "RADIANCE_TIER_THROTTLE", "on" },    /* atoi("on") == 0 -> OFF! */
+            { "RADIANCE_HC_TA24", "off" },         /* non-"0" non-empty forces ON! */
+            { "RADIANCE_HC_QUANT_E4M3", "true" },  /* kernel checks exact "1" -> stays OFF */
+            { "RADIANCE_DF2_REPL", "true" },       /* kernel checks exact "1" -> stays OFF */
+        });
+        omni::resolve_auto_defaults(df2_ctx, &c, &rd, env);
+
+        REQUIRE(rd.find("df2-act-q") != nullptr);
+        CHECK_EQ(rd.find("df2-act-q")->value, std::string("on"));
+        REQUIRE(rd.find("spechub-chain") != nullptr);
+        CHECK_EQ(rd.find("spechub-chain")->value, std::string("on"));
+        REQUIRE(rd.find("tier-throttle") != nullptr);
+        CHECK_EQ(rd.find("tier-throttle")->value, std::string("off"));
+        CHECK_EQ(rd.find("tier-throttle")->source, omni::DefaultSource::OptOut);
+        REQUIRE(rd.find("hc-ta24") != nullptr);
+        CHECK_EQ(rd.find("hc-ta24")->value, std::string("on"));
+        CHECK_EQ(rd.find("hc-ta24")->source, omni::DefaultSource::UserOverride);
+        REQUIRE(rd.find("hc-quant-e4m3") != nullptr);
+        CHECK_EQ(rd.find("hc-quant-e4m3")->value, std::string("off"));
+        REQUIRE(rd.find("df2-repl") != nullptr);
+        CHECK_EQ(rd.find("df2-repl")->value, std::string("off"));
+
+        /* Empty string "" on RADIANCE_TIER_THROTTLE -> atoi("") == 0 -> OFF */
+        omni::ResolvedDefaults rd_empty;
+        omni::resolve_auto_defaults(df2_ctx, &c, &rd_empty, map_env({ { "RADIANCE_TIER_THROTTLE", "" } }));
+        REQUIRE(rd_empty.find("tier-throttle") != nullptr);
+        CHECK_EQ(rd_empty.find("tier-throttle")->value, std::string("off"));
+
+        /* E4M3 HC: hc-wread IS active on TP=1 (non-AR path), and RADIANCE_HC_WREAD=1 +
+         * RADIANCE_HC_WRITE_READ=0 disables it; PREEMPTED by ar_hc_write at TP=2 and exact TP=4! */
+        auto e4m3_tp1 = df2_ctx;
+        e4m3_tp1.tp       = 1;
+        e4m3_tp1.hc_dtype = omni::HcDtype::E4m3;
+        omni::ResolvedDefaults rd_e4m3_on;
+        omni::resolve_auto_defaults(e4m3_tp1, &c, &rd_e4m3_on, map_env({}));
+        REQUIRE(rd_e4m3_on.find("hc-wread") != nullptr);
+        CHECK_EQ(rd_e4m3_on.find("hc-wread")->value, std::string("on"));
+        CHECK_EQ(rd_e4m3_on.find("hc-wread")->source, omni::DefaultSource::DefaultOn);
+
+        omni::ResolvedDefaults rd_e4m3_off;
+        omni::resolve_auto_defaults(e4m3_tp1, &c, &rd_e4m3_off, map_env({
+            { "RADIANCE_HC_WREAD", "1" },
+            { "RADIANCE_HC_WRITE_READ", "0" },
+        }));
+        REQUIRE(rd_e4m3_off.find("hc-wread") != nullptr);
+        CHECK_EQ(rd_e4m3_off.find("hc-wread")->value, std::string("off"));
+        CHECK_EQ(rd_e4m3_off.find("hc-wread")->source, omni::DefaultSource::OptOut);
+
+        /* TP=2: ar_hc_write unconditionally preempts hc_write_read (absent unset, off if env set) */
+        auto e4m3_tp2 = e4m3_tp1;
+        e4m3_tp2.tp = 2;
+        omni::ResolvedDefaults rd_tp2_unset, rd_tp2_env;
+        omni::resolve_auto_defaults(e4m3_tp2, &c, &rd_tp2_unset, map_env({}));
+        CHECK(rd_tp2_unset.find("hc-wread") == nullptr);
+        omni::resolve_auto_defaults(e4m3_tp2, &c, &rd_tp2_env, map_env({ { "RADIANCE_HC_WREAD", "1" } }));
+        REQUIRE(rd_tp2_env.find("hc-wread") != nullptr);
+        CHECK_EQ(rd_tp2_env.find("hc-wread")->value, std::string("off"));
+        CHECK_EQ(rd_tp2_env.find("hc-wread")->base_value, std::string("off"));
+
+        /* TP=4 exact: ar_hc_write_4rank preempts hc_write_read; TP=4 wht6 does NOT preempt */
+        auto e4m3_tp4 = e4m3_tp1;
+        e4m3_tp4.tp = 4;
+        omni::ResolvedDefaults rd_tp4_exact;
+        omni::resolve_auto_defaults(e4m3_tp4, &c, &rd_tp4_exact, map_env({}));
+        CHECK(rd_tp4_exact.find("hc-wread") == nullptr);
+        Config c_wht6;
+        REQUIRE_EQ(parse_cli({ "--tp-wire", "wht6" }, &c_wht6), RAD_OK);
+        omni::ResolvedDefaults rd_tp4_wht6;
+        omni::resolve_auto_defaults(e4m3_tp4, &c_wht6, &rd_tp4_wht6, map_env({}));
+        REQUIRE(rd_tp4_wht6.find("hc-wread") != nullptr);
+        CHECK_EQ(rd_tp4_wht6.find("hc-wread")->value, std::string("on"));
+
+        /* Calibration mode disables wfuse even on TP=1 E4M3 HC */
+        Config c_cal;
+        REQUIRE_EQ(parse_cli({ "--calib-corpus", "/tmp/c.jsonl", "--calib-dir", "/tmp/d" }, &c_cal), RAD_OK);
+        omni::ResolvedDefaults rd_tp1_cal;
+        omni::resolve_auto_defaults(e4m3_tp1, &c_cal, &rd_tp1_cal, map_env({}));
+        CHECK(rd_tp1_cal.find("hc-wread") == nullptr);
+
+        /* HcDtype::Unknown -> never falsely classified as E4M3 or BF16 */
+        auto unk_ctx = df2_ctx;
+        unk_ctx.hc_dtype = omni::HcDtype::Unknown;
+        omni::ResolvedDefaults rd_unk;
+        omni::resolve_auto_defaults(unk_ctx, &c, &rd_unk, map_env({}));
+        CHECK(rd_unk.find("hc-ta24") == nullptr);
+        CHECK(rd_unk.find("hc-wread") == nullptr);
+        CHECK(rd_unk.format_startup_block().find("e4m3-hc") == std::string::npos);
+    }
+
+    /* Non-AQL backend ("hip" or "cuda") does NOT falsely claim AQL/RDNA4/spechub features ON */
+    {
+        auto cuda_ctx = make_qwen4_df2_ctx();
+        cuda_ctx.gpu_arch           = "sm_120";
+        cuda_ctx.device_backend     = "cuda";
+        cuda_ctx.has_dflash2_act_i8 = false;
+        cuda_ctx.has_hc_wread_kernel = false;
+        cuda_ctx.has_spechub_device = false;
+        cuda_ctx.has_moe_iqr_kernel = false;
+
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(cuda_ctx, &c, &rd, map_env({}));
+        REQUIRE(rd.find("aql-chain") != nullptr);
+        CHECK_EQ(rd.find("aql-chain")->value, std::string("off"));
+        CHECK(rd.find("aql-host-epoch") == nullptr);
+        CHECK(rd.find("spechub-chain") == nullptr);
+        CHECK(rd.find("moe-iqr-rtb2") == nullptr);
+        CHECK(rd.find("df2-act-q") == nullptr);
+        CHECK(rd.find("hc-ta24") == nullptr);
+        CHECK(rd.find("hc-wread") == nullptr);
+
+        /* Exported env vars on ineligible hardware/backend/model MUST NEVER report "on"! */
+        auto inelig = cuda_ctx;
+        inelig.tp                  = 1;
+        inelig.p2p_ok              = true;  /* TP=1 MUST force p2p_ok=false! */
+        inelig.has_dflash2         = false;
+        inelig.has_hc              = false;
+        inelig.hc_dtype            = omni::HcDtype::Unknown;
+        omni::ResolvedDefaults rd_env;
+        omni::resolve_auto_defaults(inelig, &c, &rd_env, map_env({
+            { "RADIANCE_AQL_HOST_EPOCH", "1" },
+            { "RADIANCE_SPECHUB_CHAIN", "1" },
+            { "RADIANCE_MOE_IQR_RTB2", "1" },
+            { "RADIANCE_DF2_ACT_Q", "1" },
+            { "RADIANCE_DF2_REPL", "1" },
+            { "RADIANCE_HC_TA24", "1" },
+            { "RADIANCE_HC_QUANT_E4M3", "1" },
+        }));
+        CHECK(!rd_env.ctx.p2p_ok);
+        CHECK(rd_env.format_startup_block().find("P2P=off") != std::string::npos);
+        for (const char* k : { "aql-host-epoch", "spechub-chain", "moe-iqr-rtb2",
+                               "df2-act-q", "df2-repl", "hc-ta24", "hc-quant-e4m3" }) {
+            REQUIRE(rd_env.find(k) != nullptr);
+            CHECK_EQ(rd_env.find(k)->value, std::string("off"));
+            CHECK_EQ(rd_env.find(k)->base_value, std::string("off"));
+        }
+
+        /* Dense / non-IQR MoE on RDNA4+AQL: moe-iqr-rtb2 stays absent (or off if env set) */
+        auto non_iqr = df2_ctx;
+        non_iqr.has_moe_iqr_kernel = false;
+        omni::ResolvedDefaults rd_noiqr;
+        omni::resolve_auto_defaults(non_iqr, &c, &rd_noiqr, map_env({}));
+        CHECK(rd_noiqr.find("moe-iqr-rtb2") == nullptr);
+    }
+
+    /* .omni container with embedded default HATS & --control-vector-slots interaction */
+    {
+        auto omni_ctx = make_qwen4_df2_ctx();
+        omni_ctx.is_omni_container     = true;
+        omni_ctx.container_kind        = "omni";
+        omni_ctx.omni_has_default_hats = true;
+
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(omni_ctx, &c, &rd, map_env({}));
+        REQUIRE(rd.find("control-vector") != nullptr);
+        CHECK_EQ(rd.find("control-vector")->value, std::string("on"));
+        CHECK_EQ(rd.find("control-vector")->source, omni::DefaultSource::AutoModel);
+
+        /* --control-vector-slots 4 sets control_vector="off" without control_vector_given:
+         * resolver must agree with engine_bringup and report off [user-override]! */
+        Config c_slots;
+        REQUIRE_EQ(parse_cli({ "--control-vector-slots", "4" }, &c_slots), RAD_OK);
+        omni::ResolvedDefaults rd_slots;
+        omni::resolve_auto_defaults(omni_ctx, &c_slots, &rd_slots, map_env({}));
+        REQUIRE(rd_slots.find("control-vector") != nullptr);
+        CHECK_EQ(rd_slots.find("control-vector")->value, std::string("off"));
+        CHECK_EQ(rd_slots.find("control-vector")->source, omni::DefaultSource::UserOverride);
+        CHECK(!rd_slots.find("control-vector")->changed_from_base);
+
+        Config c_off;
+        REQUIRE_EQ(parse_cli({ "--control-vector", "disabled" }, &c_off), RAD_OK);
+        omni::ResolvedDefaults rd_off;
+        omni::resolve_auto_defaults(omni_ctx, &c_off, &rd_off, map_env({}));
+        REQUIRE(rd_off.find("control-vector") != nullptr);
+        CHECK_EQ(rd_off.find("control-vector")->value, std::string("disabled"));
+        CHECK_EQ(rd_off.find("control-vector")->source, omni::DefaultSource::OptOut);
+    }
+}
+
+/* 5. Post-vram_budget_resolve read-only VRAM advisory threshold (< 32K AND < max_ctx). */
+TEST(vram_advisory_threshold_and_readonly_non_mutation) {
+    EnvGuard eg("RADIANCE_OMNI_DEFAULTS");
+    eg.unset();
+    const auto ctx = make_qwen4_df2_ctx();
+
+    /* Shortfall: 16384 < 32768 AND < 131072 -> advisory emitted, kv_cache_dtype stays bf16 */
+    {
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, map_env({}));
+        CHECK(omni::evaluate_kv_vram_advisory(c, 16384, 131072, &rd));
+        CHECK_EQ(c.kv_cache_dtype, std::string("bf16"));  /* strictly non-mutating! */
+        REQUIRE_EQ(rd.advisories.size(), (size_t)1);
+        CHECK_EQ(rd.advisories[0].key, std::string("kv-cache-dtype"));
+        CHECK(rd.advisories[0].message.find("--kv-cache-dtype i8") != std::string::npos);
+
+        /* Second call is idempotent (no duplicate advisory) */
+        CHECK(!omni::evaluate_kv_vram_advisory(c, 16384, 131072, &rd));
+        CHECK_EQ(rd.advisories.size(), (size_t)1);
+
+        const std::string block = rd.format_startup_block();
+        CHECK(block.find("[omni-defaults]   ADVISORY : kv-cache-dtype:") != std::string::npos);
+    }
+    /* No shortfall: full max_ctx already fits (e.g. max-model-len 8192 or 16384) -> NO advisory! */
+    {
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, map_env({}));
+        CHECK(!omni::evaluate_kv_vram_advisory(c, 8192, 8192, &rd));
+        CHECK(!omni::evaluate_kv_vram_advisory(c, 16384, 8192, &rd));
+        CHECK(!omni::evaluate_kv_vram_advisory(c, 16384, 16384, &rd));
+        CHECK(rd.advisories.empty());
+    }
+    /* Boundary: 32767 < 131072 fires; 32768 does NOT fire */
+    {
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd1, rd2;
+        omni::resolve_auto_defaults(ctx, &c, &rd1, map_env({}));
+        omni::resolve_auto_defaults(ctx, &c, &rd2, map_env({}));
+        CHECK(omni::evaluate_kv_vram_advisory(c, 32767, 131072, &rd1));
+        CHECK(!omni::evaluate_kv_vram_advisory(c, 32768, 131072, &rd2));
+        CHECK(rd2.advisories.empty());
+    }
+    /* Already on i8 KV or --no-omni-defaults -> no advisory */
+    {
+        Config c;
+        REQUIRE_EQ(parse_cli({ "--kv-cache-dtype", "i8" }, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, map_env({}));
+        CHECK(!omni::evaluate_kv_vram_advisory(c, 16384, 131072, &rd));
+        CHECK(rd.advisories.empty());
+
+        Config c_off;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &c_off), RAD_OK);
+        omni::ResolvedDefaults rd_off;
+        omni::resolve_auto_defaults(ctx, &c_off, &rd_off, map_env({}));
+        CHECK(!omni::evaluate_kv_vram_advisory(c_off, 16384, 131072, &rd_off));
+        CHECK(rd_off.advisories.empty());
+    }
+}
+
+/* 6. /server_info["resolved_defaults"] JSON schema & zero host filesystem path leak. */
+TEST(server_info_resolved_defaults_json_and_zero_path_leak) {
+    EnvGuard eg("RADIANCE_OMNI_DEFAULTS");
+    eg.unset();
+
+    Config c;
+    REQUIRE_EQ(parse_cli({
+        "--multilingual-guard", "/srv/secret/guards/qwen4_guard.bin",
+        "--checkpoint-dir", "/srv/secret/ckpts",
+        "--expert-stats", "/srv/secret/xstats.json",
+    }, &c), RAD_OK);
+
+    auto ctx = make_qwen4_mtp_ctx();
+    ctx.container_kind = "/srv/secret/models/qwen4-test.rad";
+
+    omni::ResolvedDefaults rd;
+    omni::resolve_auto_defaults(ctx, &c, &rd, map_env({}));
+    CHECK(omni::evaluate_kv_vram_advisory(c, 20480, 131072, &rd));
+
+    const std::string rd_json_str = rd.to_json();
+    for (const char* forbidden : { "/srv/", "/secret/", "/guards/", "/ckpts", "xstats.json",
+                                   "qwen4_guard.bin", "qwen4-test.rad" }) {
+        CHECK(rd_json_str.find(forbidden) == std::string::npos);
+        CHECK(rd.format_startup_block().find(forbidden) == std::string::npos);
+    }
+
+    StubSched sched;
+    StubTok tok;
+    server::Deps d;
+    d.sched = &sched;
+    d.tok   = &tok;
+
+    server::ServerOptions o;
+    o.model_id                  = "qwen4-mtp";
+    o.model_path                = "/srv/secret/models/qwen4-test.rad";
+    o.dashboard_readonly_remote = true;
+    o.engine_info               = R"({"container":"/srv/secret/models/qwen4-test.rad","checkpoint_dir":"/srv/secret/ckpts"})";
+    o.resolved_defaults_json    = rd_json_str;
+
+    server::Server srv(d, o);
+    server::HttpRequest q;
+    q.method   = "GET";
+    q.path     = "/server_info";
+    q.raw_peer = "192.168.1.50:51234";
+    q.peer     = "192.168.1.50:51234";
+    q.headers["Host"] = "192.168.1.10:8000";
+
+    const server::HttpResponse resp = srv.router().dispatch(q);
+    REQUIRE_EQ(resp.status, 200);
+    CHECK(resp.body.find("/srv/secret") == std::string::npos);
+
+    const json body = json::parse(resp.body);
+    REQUIRE(body.contains("resolved_defaults"));
+    const json& rj = body["resolved_defaults"];
+    CHECK_EQ(rj.value("omni_policy_active", false), true);
+    CHECK_EQ(rj.value("master_opt_out", ""), std::string("--no-omni-defaults"));
+    REQUIRE(rj.contains("context"));
+    CHECK_EQ(rj["context"].value("gpu_arch", ""), std::string("gfx1201"));
+    CHECK_EQ(rj["context"].value("model_arch", ""), std::string("qwen4exp"));
+    CHECK_EQ(rj["context"].value("container_kind", ""), std::string("unknown"));
+
+    REQUIRE(rj.contains("settings"));
+    const json& s = rj["settings"];
+    REQUIRE(s.contains("defer-think-grammar"));
+    CHECK_EQ(s["defer-think-grammar"].value("value", ""), std::string("on"));
+    CHECK_EQ(s["defer-think-grammar"].value("source", ""), std::string("default-on"));
+    CHECK_EQ(s["defer-think-grammar"].value("opt_out", ""), std::string("--no-defer-think-grammar"));
+
+    REQUIRE(s.contains("draft-suffix"));
+    CHECK_EQ(s["draft-suffix"].value("value", ""), std::string("on"));
+    CHECK_EQ(s["draft-suffix"].value("source", ""), std::string("auto-model"));
+
+    REQUIRE(s.contains("multilingual-guard"));
+    CHECK_EQ(s["multilingual-guard"].value("value", ""), std::string("on"));
+    CHECK_EQ(s["multilingual-guard"].value("source", ""), std::string("user-override"));
+
+    REQUIRE(rj.contains("advisories"));
+    REQUIRE_EQ(rj["advisories"].size(), (size_t)1);
+    CHECK_EQ(rj["advisories"][0].value("key", ""), std::string("kv-cache-dtype"));
+}
+
+#else  /* !RAD_OMNI_ONLY: verify 100% stock upstream build cleanliness */
+
+TEST(stock_build_without_rad_omni_only_keeps_upstream_defaults) {
+    Config c;
+    CHECK_EQ(parse_cli({}, &c), RAD_OK);
+    CHECK_EQ(c.n_spec, -1);
+    CHECK(!c.draft_suffix);
+    CHECK_EQ(c.draft_suffix_max, 7);
+    CHECK_EQ(c.kv_cache_dtype, std::string("bf16"));
+    CHECK_EQ(c.state_cache_dtype, std::string("f32"));
+
+    /* All Omni-only flags are absent when compiled with -DRAD_OMNI_ONLY=OFF */
+    Config c2, c3, c4, c5;
+    CHECK_EQ(parse_cli({ "--no-omni-defaults" }, &c2), RAD_E_INVAL);
+    CHECK_EQ(parse_cli({ "--omni-defaults", "false" }, &c3), RAD_E_INVAL);
+    CHECK_EQ(parse_cli({ "--no-defer-think-grammar" }, &c4), RAD_E_INVAL);
+    CHECK_EQ(parse_cli({ "--defer-think-grammar", "false" }, &c5), RAD_E_INVAL);
+
+    /* /server_info omits resolved_defaults in stock build */
+    StubSched sched;
+    StubTok tok;
+    server::Deps d;
+    d.sched = &sched;
+    d.tok   = &tok;
+    server::ServerOptions o;
+    o.model_id = "stock";
+    server::Server srv(d, o);
+    const server::HttpResponse resp = srv.router().call("GET", "/server_info");
+    REQUIRE_EQ(resp.status, 200);
+    const json body = json::parse(resp.body);
+    CHECK(!body.contains("resolved_defaults"));
+
+    /* Stock pre-commit deferral behavior matches --no-omni-defaults (base ON) */
+    RecordingChat chat;
+    server::OaiDeps od;
+    od.tok  = &tok;
+    od.chat = &chat;
+    server::OaiLimits lim;
+    lim.model_id = "stock";
+    lim.max_ctx  = 4096;
+    server::OaiRequest req;
+    server::ApiError err;
+    const std::string rbody =
+        R"({"model":"stock","messages":[{"role":"user","content":"hi"}],)"
+        R"("response_format":{"type":"json_object"}})";
+    REQUIRE_EQ(server::parse_chat_request(rbody, od, lim, &req, &err), RAD_OK);
+    CHECK(chat.saw_allow_defer_think);
+    CHECK(req.sp.grammar_defer_think);
+}
+
+#endif  /* RAD_OMNI_ONLY */
+
+RAD_TEST_MAIN()

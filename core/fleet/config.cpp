@@ -57,6 +57,11 @@ const Replaced kReplaced[] = {
     { "help",              "run radiance --help for the key reference" },
     { "v",                 "set server.log: debug" },
     { "vv",                "set server.log: trace" },
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: YAML uses canonical boolean keys to avoid defaults/models alias conflicts */
+    { "no-omni-defaults",       "set omni-defaults: false" },
+    { "no-defer-think-grammar", "set defer-think-grammar: false" },
+#endif
 };
 
 /* Flags given more than once on a command line; a YAML sequence repeats them. */
@@ -1125,10 +1130,34 @@ std::string yaml_from_args(int argc, char** argv) {
             continue;
         }
         const std::string key = a.substr(2);
+#ifdef RAD_OMNI_ONLY
+        if (key == "no-omni-defaults" || key == "no-defer-think-grammar") {
+            const std::string canon = (key == "no-omni-defaults") ? "omni-defaults" : "defer-think-grammar";
+            bool already_false = false;
+            for (const Kv& e : model)
+                if (e.key == canon && e.vals.size() == 1 && e.vals[0] == "false") {
+                    already_false = true;
+                    break;
+                }
+            if (!already_false) {
+                const std::string fval = "false";
+                put(model, canon, &fval);
+            }
+            continue;
+        }
+#endif
         std::string v;
         if (t->second->arg) {
-            if (i + 1 >= argc) break;
-            v = argv[++i];
+#ifdef RAD_OMNI_ONLY
+            if (key == "defer-think-grammar" &&
+                (i + 1 >= argc || (argv[i + 1] && argv[i + 1][0] == '-'))) {
+                v = "true";
+            } else
+#endif
+            {
+                if (i + 1 >= argc) break;
+                v = argv[++i];
+            }
         }
         if (key == "served-model-name") { name = v; continue; }
         std::vector<Kv>& to = in(kServerKeys, key) ? server : in(kMemoryFlagKeys, key) ? memory : model;

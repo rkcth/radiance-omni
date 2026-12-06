@@ -1807,6 +1807,167 @@ int Engine::declare() {
             RAD_INFO("recurrent state cache: f16 (--state-cache-dtype), half the state memory; lossy, "
                      "the generated text differs from f32");
     }
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Radiance Omni Wave-1 Smart Auto-Defaults resolution.
+     * Runs once after hardware/metadata/arch_probe_ are known and strictly before drafting,
+     * chaining, .omni HATS auto-activation, and rank declare(). */
+    {
+        rad::omni::AutoPolicyContext actx{};
+        actx.tp = cfg_.tp > 0 ? cfg_.tp : 1;
+        actx.p2p_ok = (actx.tp > 1) &&
+                      (p2p_measured_ >= 0 ? (p2p_measured_ == 1) : (cfg_.p2p != RAD_P2P_OFF));
+        const char* be_name = device_backend_name();
+        actx.device_backend = (be_name && *be_name) ? be_name : "unknown";
+        const std::vector<int> cards = rank_devices();
+        actx.n_cards = (int)cards.size();
+        int64_t min_vram = 0;
+        for (int dev : cards) {
+            RadDeviceProps dp{};
+            if (rad_dev_props(dev, &dp) < 0) continue;
+            if (actx.gpu_arch.empty()) {
+                actx.gpu_arch = dp.arch[0] ? dp.arch : (dp.is_host_backend ? "host" : "unknown");
+            }
+            if (dp.vram_bytes > 0 && (min_vram == 0 || dp.vram_bytes < min_vram))
+                min_vram = dp.vram_bytes;
+        }
+        actx.min_card_vram_bytes = min_vram;
+        const int64_t host_avail = meminfo_bytes("MemAvailable");
+        actx.host_mem_avail_bytes = host_avail > 0 ? host_avail : 0;
+
+        auto has_device_op = [&](const char* op_name, const char* row_substr = nullptr) -> bool {
+            if (!reg_) return false;
+            const auto* rows = reg_->rows_for(op_name);
+            if (!rows) return false;
+            for (const KernelRow* r : *rows) {
+                if (!r || !r->info) continue;
+                if (r->info->domain != RAD_DOMAIN_DEVICE || !reg_->row_runs_on_device(*r)) continue;
+                if (row_substr && (!r->info->name || std::strstr(r->info->name, row_substr) == nullptr))
+                    continue;
+                return true;
+            }
+            return false;
+        };
+        actx.has_hc_wread_kernel = has_device_op("hc_write_read");
+        actx.has_spechub_device  = has_device_op("mtp_couple_propose");
+
+        /* moe-iqr-rtb2 applies ONLY when both the moe_gemm_iqr kernel is loaded AND the model
+         * actually has routed MoE experts encoded as rotated fwht128 IQR trellis weights. */
+        if (meta_.n_expert > 0 && has_device_op("moe_gemm_q", "moe_gemm_iqr")) {
+            auto enc_is_moe_iqr = [](const RadEncoding& enc) -> bool {
+                return rad_enc_is(&enc, "trellis") &&
+                       std::strncmp(enc.transform, "fwht128", RAD_ENC_STR) == 0 &&
+                       rad_enc_plane(&enc, "scale") != nullptr;
+            };
+            const RadFile* src_rf = (side_ && side_->group_count() > 0) ? side_.get() : file_.get();
+            if (src_rf && src_rf->group_count() > 0) {
+                for (int32_t l = 0; l < meta_.n_layers && !actx.has_moe_iqr_kernel; ++l) {
+                    const RadFile::ExpertGroup* eg = src_rf->group_for_layer(l);
+                    if (!eg || eg->n_expert <= 0 || eg->n_slot <= 0) continue;
+                    const int32_t probe_n = std::min<int32_t>(eg->n_expert, 16);
+                    for (int32_t ex = 0; ex < probe_n; ++ex) {
+                        const RadFileEntry& ent = src_rf->expert_entry(*eg, ex, 0);
+                        const RadEncoding* ep = &src_rf->encoding(ent);
+                        if (side_ && src_rf != side_.get()) {
+                            if (const RadFileEntry* se = side_->find(src_rf->str(ent.name)))
+                                ep = &side_->encoding(*se);
+                        }
+                        if (enc_is_moe_iqr(*ep)) {
+                            actx.has_moe_iqr_kernel = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        actx.model_arch = meta_.arch_id ? meta_.arch_id : "";
+        actx.is_omni_container = (omni_ != nullptr);
+        actx.omni_has_default_hats = (omni_ && omni_->default_hats_section() != nullptr);
+        actx.container_kind = omni_ ? "omni" : (file_ ? "rad" : (ckpt_ ? "checkpoint" : "unknown"));
+
+        const char* da = rad_meta_gets(&meta_, "draft.architectures", "");
+        actx.has_dflash2 = (da && std::strstr(da, "DFlash2") != nullptr);
+        if (actx.has_dflash2) {
+            int64_t dkvh = rad_meta_geti(&meta_, "draft.num_key_value_heads", 0);
+            if (dkvh <= 0)
+                dkvh = rad_meta_geti(&meta_, "draft.text_config.num_key_value_heads", 0);
+            actx.dflash2_kv_heads = (int)dkvh;
+
+            /* DFlash2 fused gated_had_quant_i8g fires for ANY rotated-int8 / IQR / trellis
+             * W8hForm encoding (affine or trellis + fwht* + scale plane) when gated_had_quant_i8g
+             * is registered on the device. Matches Dflash2::probe_i8 / linear_is_w8h semantics. */
+            if (has_device_op("gated_had_quant_i8g")) {
+                auto enc_is_w8h = [](const RadEncoding& enc) -> bool {
+                    const bool scheme_ok = rad_enc_is(&enc, "affine") || rad_enc_is(&enc, "trellis");
+                    const bool rot_ok    = std::strncmp(enc.transform, "fwht", 4) == 0;
+                    return scheme_ok && rot_ok && enc.n_planes >= 2 &&
+                           rad_enc_plane(&enc, "scale") != nullptr &&
+                           rad_enc_plane(&enc, "zero") == nullptr;
+                };
+                for (const char* fc_name : { "dflash.fc.weight", "draft.fc.weight" }) {
+                    if (side_) {
+                        if (const RadFileEntry* e = side_->find(fc_name)) {
+                            actx.has_dflash2_act_i8 = enc_is_w8h(side_->encoding(*e));
+                            break;
+                        }
+                    }
+                    if (file_) {
+                        if (const RadFileEntry* e = file_->find(fc_name)) {
+                            actx.has_dflash2_act_i8 = enc_is_w8h(file_->encoding(*e));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        actx.has_hc = (model_hc_streams(meta_) > 1);
+        actx.hc_dtype = rad::omni::HcDtype::Unknown;
+        if (actx.has_hc) {
+            auto classify_dt = [](uint32_t dt) -> rad::omni::HcDtype {
+                if (dt == RAD_BF16)   return rad::omni::HcDtype::Bf16;
+                if (dt == RAD_F8E4M3) return rad::omni::HcDtype::E4m3;
+                return rad::omni::HcDtype::Unknown;
+            };
+            for (const char* wname : rad::omni::hc_probe_weight_names()) {
+                if (side_) {
+                    if (const RadFileEntry* e = side_->find(wname)) {
+                        const RadEncoding& enc = side_->encoding(*e);
+                        if (enc.n_planes > 0) actx.hc_dtype = classify_dt(enc.plane[0].dtype);
+                        break;  /* sidecar shadows base container even if dtype is unrecognized */
+                    }
+                }
+                if (file_) {
+                    if (const RadFileEntry* e = file_->find(wname)) {
+                        const RadEncoding& enc = file_->encoding(*e);
+                        if (enc.n_planes > 0) actx.hc_dtype = classify_dt(enc.plane[0].dtype);
+                        break;
+                    }
+                }
+                if (ckpt_) {
+                    if (const SrcTensor* t = ckpt_->find(wname)) {
+                        actx.hc_dtype = classify_dt(t->rad_dtype);
+                        break;
+                    }
+                }
+            }
+        }
+
+        actx.probe = arch_probe_;
+        rad::omni::resolve_auto_defaults(actx, &cfg_, &resolved_defaults_);
+
+        for (const rad::omni::ResolvedDefault& entry : resolved_defaults_.entries) {
+            if (!entry.changed_from_base) continue;
+            if (entry.source == rad::omni::DefaultSource::AutoModel ||
+                entry.source == rad::omni::DefaultSource::AutoHw ||
+                entry.source == rad::omni::DefaultSource::DefaultOn) {
+                decide("--" + entry.key, entry.value,
+                       std::string("omni-auto [") + rad::omni::default_source_name(entry.source) +
+                       "]: " + entry.reason);
+            }
+        }
+    }
+#endif
     /* Resolved here, not at argument parsing: the plugin states its drafter's depth, and it is
      * selected only once the container is open. Every consumer of `n_spec` (buffer sizing, kernel
      * bands, the scheduler's window) runs after this. rad_arch_probe is the core's only source of
@@ -1965,7 +2126,9 @@ int Engine::declare() {
                  "history when its last %d token(s) recur (path score >= %.2f); the head drafts %d "
                  "round(s), the verify window is %d", cfg_.draft_suffix_max, cfg_.draft_suffix_min_match,
                  (double)cfg_.draft_suffix_min_score, cfg_.n_spec_head, window);
-        decide("draft suffix", "on", "--draft-suffix on");
+        const auto gsuf = cfg_.given.find("--draft-suffix");
+        decide("draft suffix", "on",
+               gsuf != cfg_.given.end() ? gsuf->second : std::string("--draft-suffix on"));
     }
     /* --grammar-jump-forward: lossless token-level GBNF forced-token jump-forward. When a
      * container carries no draft head (`n_spec == 0`) and the user did not explicitly pin
@@ -2067,7 +2230,11 @@ int Engine::declare() {
     /* When serving an .omni container with an embedded default HATS section and no explicit
      * --control-vector CLI override, auto-enable the embedded HATS bundle cleanly. */
     const OmniSectionInfo* omni_def_hats = omni_ ? omni_->default_hats_section() : nullptr;
-    if (omni_def_hats && cfg_.control_vector == "disabled" && !cfg_.control_vector_given) {
+    if (omni_def_hats && cfg_.control_vector == "disabled" && !cfg_.control_vector_given
+#ifdef RAD_OMNI_ONLY
+        && cfg_.omni_defaults
+#endif
+    ) {
         RadArchProbe pb{};
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
         if (pb.control_vector_ok) {
@@ -6267,6 +6434,13 @@ int Engine::configure_kv() {
                      "given the card first and the cache one full-length sequence.");
         if (cfg_.debug_placement) fputs(r->kv.report().c_str(), stderr);
     }
+#ifdef RAD_OMNI_ONLY
+    /* Post-vram_budget_resolve / configure_kv READ-ONLY VRAM advisory (NEVER mutates kv_cache_dtype). */
+    if (least > 0 && least != KVManager::kUnboundedTokens) {
+        const int64_t eff_max_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train;
+        (void)rad::omni::evaluate_kv_vram_advisory(cfg_, least, eff_max_ctx, &resolved_defaults_);
+    }
+#endif
 
     /* ---------------- the linear-state snapshot store ---------------- */
     /* Pinned host memory, not VRAM: no kernel reads a snapshot; it is copied out after the step
@@ -7287,6 +7461,12 @@ int Engine::start() {
     bringup.unlock();
     RAD_TRY(load_weights());
     RAD_TRY(configure_kv());
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: emit concise, readable startup summary of resolved defaults
+     * and any read-only VRAM advisories once per engine bringup. */
+    for (const std::string& line : resolved_defaults_.format_startup_lines())
+        RAD_INFO("%s", line.c_str());
+#endif
 
     bool stage_logged = false;
     for (auto& r : ranks_) {

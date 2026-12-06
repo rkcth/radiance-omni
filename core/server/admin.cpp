@@ -552,6 +552,18 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
         }
         o["loop_breaker"] = std::move(lbj);
     }
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: resolved Smart Auto-Defaults transparency object.
+     * Contains only canonical setting keys, scalar values, source enums, and flag hints --
+     * strictly zero host filesystem paths or secrets, safe for both admin and read-only callers. */
+    if (!opt_.resolved_defaults_json.empty()) {
+        json rd = json::parse(opt_.resolved_defaults_json, nullptr, false);
+        if (rd.is_discarded() || !rd.is_object())
+            RAD_WARN("server: resolved_defaults_json is not a JSON object; /server_info omits it");
+        else
+            o["resolved_defaults"] = std::move(rd);
+    }
+#endif
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, json_dump(o));
 }
