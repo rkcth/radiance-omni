@@ -43,6 +43,7 @@
 #include <cstdlib>
 
 #include "rad_spechub.h"
+#include "spec_budget.h"
 
 namespace rad {
 
@@ -250,7 +251,8 @@ inline double draft_depth_load_cost(const DraftDepthCfg& c, int n, int R) {
  * ended. Returns whether the round runs, with each row's answer in depth / done as draft_depth_go
  * leaves them (and in `rule`, which the late choice does not move). A row with no law, and the
  * rounds that always run, keep the stop rule's answers and make the round run. */
-inline bool draft_depth_go_load(const DraftDepthCfg& c, DraftDepthRow* r, int n, int j, int other_rows = 0) {
+inline bool draft_depth_go_load(const DraftDepthCfg& c, DraftDepthRow* r, int n, int j,
+                                int other_rows = 0, const SpecOnlineParams* est = nullptr) {
     const int nn = draft_depth_seqs(n);
     const double lam = c.load_lam[nn];
     const int lmin = c.min > c.load_min ? c.min : c.load_min;
@@ -259,6 +261,7 @@ inline bool draft_depth_go_load(const DraftDepthCfg& c, DraftDepthRow* r, int n,
     double p[kMaxRows];
     bool   want[kMaxRows];
     int    R = other_rows < 0 ? 0 : other_rows, forced = 0;
+    const int need = draft_depth_need(c, j);
     for (int i = 0; i < n && i < kMaxRows; ++i) {
         want[i] = false;
         R += 1 + (r[i].depth < 1 ? 1 : r[i].depth);
@@ -267,8 +270,16 @@ inline bool draft_depth_go_load(const DraftDepthCfg& c, DraftDepthRow* r, int n,
         /* A round the rule has read nothing for (round 2, decided one round behind) runs as under
          * the stop rule: with no law to weigh, the prices alone would turn all drafting on or off
          * for the whole step, and a calibration that is a little off must not be able to do that. */
-        else if (j <= lmin || draft_depth_need(c, j) <= 0) want[i] = true;
-        else { p[i] = draft_depth_cal(c, j, r[i].conf, c.lag > 0 ? 0 : 1); cand[n_cand++] = i; }
+        else if (j <= lmin || need <= 0) want[i] = true;
+        else {
+            if (est) {
+                const int m = r[i].seen < need ? r[i].seen : need;
+                p[i] = est->predict_marginal(j, r[i].s, m);
+            } else {
+                p[i] = draft_depth_cal(c, j, r[i].conf, c.lag > 0 ? 0 : 1);
+            }
+            cand[n_cand++] = i;
+        }
         forced += want[i];
     }
     /* the candidates by falling p (stable: the earlier row first), then the best prefix */
@@ -303,7 +314,8 @@ inline bool draft_depth_go_load(const DraftDepthCfg& c, DraftDepthRow* r, int n,
  * still in at j - 1 by the best prefix of their p under the cost model, with no round's price.
  * A row with no law keeps the depth the rule gave it (at most `rounds`).
  * Leaves each row's answer in depth / done. */
-inline void draft_depth_select(const DraftDepthCfg& c, DraftDepthRow* r, int n, int rounds, int other_rows = 0) {
+inline void draft_depth_select(const DraftDepthCfg& c, DraftDepthRow* r, int n, int rounds,
+                               int other_rows = 0, const SpecOnlineParams* est = nullptr) {
     const int nn = draft_depth_seqs(n);
     const double lam = c.load_lam[nn];
     const int lmin = c.min > c.load_min ? c.min : c.load_min;
@@ -327,7 +339,9 @@ inline void draft_depth_select(const DraftDepthCfg& c, DraftDepthRow* r, int n, 
             if (r[i].done || r[i].depth != j - 1) continue;
             /* the confidence read: conf(min(j, seen)), never a round past j */
             const int m = r[i].seen < j ? r[i].seen : j;
-            p[i] = j <= lmin ? 2.0 : draft_depth_cal(c, j, draft_depth_conf(r[i], m), m - (j - 2));
+            if (j <= lmin) p[i] = 2.0;
+            else if (est)  p[i] = est->predict_marginal(j, r[i].s, m);
+            else           p[i] = draft_depth_cal(c, j, draft_depth_conf(r[i], m), m - (j - 2));
             cand[n_cand++] = i;
         }
         for (int a = 1; a < n_cand; ++a) {

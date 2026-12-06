@@ -17,6 +17,7 @@
 #include "lookup.h"
 #include "metrics.h"
 #include "ngram.h"
+#include "spec_budget.h"
 #include "suffix.h"
 #include "diag/diagnose.h"
 
@@ -89,6 +90,18 @@ struct SchedReq {
     int64_t  probe_at = 0;
     int64_t  probe_gap = 128;    /* generated tokens to the next probe; doubles on a failed one */
     bool     probing = false;    /* a probe block was proposed and its verify is not yet committed */
+    /* --spec-verify-budget / --spec-online-estimator (spec_budget.h): censored EWMA acceptance
+     * counts, bounded anti-starvation counter, per-step planned cap/want, and last observed
+     * draft q_max values. Describes the text, so reset on admission (add_locked), not preemption. */
+    double   spec_acc_num = 0.0;
+    double   spec_acc_den = 0.0;
+    uint32_t spec_budget_starve = 0;
+    uint32_t spec_est_skip = 0;
+    int32_t  spec_step_cap = -1;
+    int32_t  spec_step_want = 0;
+    bool     spec_est_pruned = false;
+    float    spec_last_qmax[SpecOnlineParams::kMaxPos] = {};
+    int32_t  spec_last_qmax_n = 0;
 
     /* Clears all drafter state for the sequence in this slot, on admission and on preemption.
      * Slots are recycled, so anything not reset here leaks into an unrelated sequence: a stale
@@ -104,6 +117,9 @@ struct SchedReq {
         draft_filled = 0;
         draft_lo     = 0;
         draft_hi     = 0;
+        spec_step_cap     = -1;
+        spec_step_want    = 0;
+        spec_est_pruned   = false;
     }
 
     /* The adaptive draft window's estimate (--draft-window adaptive, draft.h). Not reset by
@@ -385,6 +401,13 @@ public:
      * (draft_cap): the controller's depth, or what the adaptive policy gives the sequence. */
     /* `parents`: a tree drafter's (rad_drafter_tree), node j + 1's parent node, null for a chain. */
     int      set_draft(uint64_t id, const int32_t* tokens, int n, const int32_t* parents = nullptr);
+    /* --spec-online-estimator (Arm B, spec_budget.h): record one committed coupled verify chain's
+     * ancestor q_max values (strictly DRAFT_DEPTH_TOP, independent of sampled tokens) and read a
+     * thread-safe immutable parameter snapshot for step-level decisions. */
+    void             observe_spec_chain(uint64_t seq, const float* q_max, int n_q, int depth,
+                                        int accepted, bool defer_refit = false);
+    void             refresh_spec_estimator();
+    SpecOnlineParams spec_estimator_snapshot() const;
 
     /* ---------------------------------------------------------- media the encoder owes
      * A request carrying media is admitted only once every item is encoded; until then it keeps
@@ -1206,6 +1229,29 @@ private:
 
     /* The conv rolling window, width-1 + num_spec + 1 entries (spec §10). */
     int32_t conv_window() const;
+
+    /* Arm A (--spec-verify-budget) + Arm B (--spec-online-estimator) state & pre-reserved scratch
+     * buffers (zero heap allocation on the step path). spec_est_ is guarded by mu_; off-lock
+     * Newton refits are serialized by spec_fit_mu_ using spec_fit_snap_ outside mu_. */
+    SpecOnlineEstimator             spec_est_;
+    mutable std::mutex              spec_fit_mu_;
+    SpecOnlineEstimator::FitSnapshot spec_fit_snap_{};
+    std::vector<int32_t>            spec_slots_;
+    std::vector<SpecBudgetSeq>      spec_cands_;
+    std::vector<int>                spec_alloc_;
+    std::vector<uint8_t>            spec_pruned_;
+    std::vector<double>             spec_marg_;
+    void    resolve_decode_draft_locked(SchedReq& s, Request& r, int depth);
+    int     peek_decode_draft_want_locked(SchedReq& s, const Request& r, int depth,
+                                          int64_t* peek_gate_rows, double* peek_gate_tokens,
+                                          bool* out_is_head);
+    bool    spec_est_wants_any_draft_locked(int max_depth) const;
+    int     spec_est_recommend_for_seq_locked(const SchedReq& s, int raw_want,
+                                              double* marg, bool* out_pruned) const;
+    void    plan_spec_budget_step_locked(int depth, int32_t span_slot);
+    void    commit_spec_budget_starve_locked(const StepPlan& p);
+    static double  seq_spec_alpha(const SchedReq& s);
+    static int64_t seq_remaining_tokens(const Request& r);
 };
 
 }  /* namespace rad */

@@ -1742,6 +1742,17 @@ struct Config {
     /* The head's own rounds when --draft-suffix raised `n_spec` (the verify window) past them; 0 =
      * `n_spec` (set by the engine, not a flag). */
     int         n_spec_head = 0;
+    /* --spec-verify-budget N (RADIANCE_SPEC_VERIFY_BUDGET; core/sched/spec_budget.h): Arm A
+     * per-card verify-token cap. Caps total decode verify rows sum_i (1 + k_i) <= N across
+     * concurrent decoding sequences, gracefully stepping k_i down to 0 (pure decode, never worse
+     * than spec-off) when concurrency >= N while prioritizing higher-acceptance / near-completion
+     * sequences with bounded anti-starvation aging. 0 (default) disables the cap (stock behavior). */
+    int         spec_verify_budget = 0;
+    /* --spec-online-estimator off|on (RADIANCE_SPEC_ONLINE_EST; core/sched/spec_budget.h): Arm B
+     * strictly lossless penalized-MLE online q_max acceptance estimator with conservative lower
+     * confidence bound. Recommends per-sequence optimal draft depth k_i in [0..max_spec] and feeds
+     * calibrated marginal probabilities to Arm A and --draft-depth-load. Off by default. */
+    bool        spec_online_estimator = false;
 
     /* ---------------- KL DIVERGENCE AGAINST A REFERENCE (core/kld.h) ----------------
      *

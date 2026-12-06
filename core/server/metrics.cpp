@@ -206,6 +206,9 @@ void Metrics::sample(const SchedMetrics& m) {
     c_window_seed_failures_.advance_to(m.window_seed_failures);
     c_draft_window_stale_ckpts_.advance_to(m.draft_window_stale_ckpts);
     c_draft_gated_steps_.advance_to(m.draft_gated_steps);
+    c_spec_budget_trimmed_steps_.advance_to(m.spec_budget_trimmed_steps);
+    c_spec_budget_trimmed_drafts_.advance_to(m.spec_budget_trimmed_drafts);
+    c_spec_budget_zero_steps_.advance_to(m.spec_budget_zero_steps);
     c_draft_acc_gated_steps_.advance_to(m.draft_acc_gated_steps);
     c_draft_reach_declined_steps_.advance_to(m.draft_reach_declined_steps);
     g_draft_spec_off_seqs_.set((double)m.draft_spec_off_seqs);
@@ -504,6 +507,15 @@ std::string Metrics::render() const {
     w.counter("radiance:draft_gated_steps_total",
               "Steps the block drafter did not draft because more sequences decoded than --draft-max-lanes.",
               L, c_draft_gated_steps_.get());
+    w.counter("radiance:spec_budget_trimmed_steps_total",
+              "Decode steps where --spec-verify-budget trimmed draft slots to stay within the verify-token cap.",
+              L, c_spec_budget_trimmed_steps_.get());
+    w.counter("radiance:spec_budget_trimmed_drafts_total",
+              "Total speculative draft slots trimmed by --spec-verify-budget.",
+              L, c_spec_budget_trimmed_drafts_.get());
+    w.counter("radiance:spec_budget_zero_steps_total",
+              "Decode steps stepped down to pure decode (k = 0) by --spec-verify-budget.",
+              L, c_spec_budget_zero_steps_.get());
     w.counter("radiance:draft_acc_gated_steps_total",
               "Sequence-steps the block drafter did not propose for a sequence whose acceptance fell below --draft-min-accept.",
               L, c_draft_acc_gated_steps_.get());

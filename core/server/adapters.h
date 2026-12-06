@@ -136,6 +136,9 @@ inline SchedMetrics bridge_metrics(const rad::SchedMetrics& m) {
     o.window_seed_failures = m.window_seed_failures;
     o.draft_window_stale_ckpts = m.draft_window_stale_ckpts;
     o.draft_gated_steps = m.draft_gated_steps;
+    o.spec_budget_trimmed_steps = m.spec_budget_trimmed_steps;
+    o.spec_budget_trimmed_drafts = m.spec_budget_trimmed_drafts;
+    o.spec_budget_zero_steps = m.spec_budget_zero_steps;
     o.draft_acc_gated_steps = m.draft_acc_gated_steps;
     o.draft_reach_declined_steps = m.draft_reach_declined_steps;
     o.draft_spec_off_seqs = m.draft_spec_off_seqs;
