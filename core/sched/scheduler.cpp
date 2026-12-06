@@ -714,7 +714,6 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.spec_est_skip = 0;
     s.spec_step_cap = -1;
     s.spec_step_want = 0;
-    s.spec_pre_resolved = false;
     s.spec_est_pruned = false;
     s.spec_last_qmax_n = 0;
     /* A new request's text, so a new estimate. */
@@ -856,7 +855,12 @@ void Scheduler::observe_spec_chain(uint64_t seq, const float* q_max, int n_q, in
                 s.spec_last_qmax[r] = q;
                 valid = r + 1;
             }
-            if (valid > 0) s.spec_last_qmax_n = valid;
+            if (valid > 0) {
+                s.spec_last_qmax_n = valid;
+                /* A fresh live verify just settled: cancel any premature skip window (e.g., from
+                 * 1-step pipelined issue_ahead lag) so the next step evaluates this fresh q_max. */
+                s.spec_est_skip = 0;
+            }
         }
     }
     if (need_refit) refresh_spec_estimator();
@@ -968,6 +972,77 @@ void Scheduler::resolve_decode_draft_locked(SchedReq& s, Request& r, int depth) 
     if (ctx_limit_ > 0 && s.n_draft > spare) s.n_draft = spare > 0 ? (int32_t)spare : 0;
 }
 
+static TokenSeq history_of(const Request& r);
+
+int Scheduler::peek_decode_draft_want_locked(SchedReq& s, const Request& r, int depth,
+                                             int64_t* peek_gate_rows, double* peek_gate_tokens,
+                                             bool* out_is_head) {
+    /* Side-effect-free mirror of resolve_decode_draft_locked for Arm A/B pre-planning: never
+     * mutates s.draft, s.n_draft, lookup_ metrics, gate_rows_/gate_tokens_, or hybrid counters. */
+    const int cap = draft_.adaptive() ? draft_cap(s) : depth;
+    const bool can_spec = r.may_speculate && !kv_->has_runtime_window(r.id);
+    int n = s.n_draft;
+    bool ngram = false;
+    bool suffix = false;
+    int32_t buf[RAD_SCHED_MAX_SPEC];
+    if (cfg_.draft_suffix && can_spec) {
+        const int np = suffix_propose(s, buf);
+        if (np > 0) {
+            n = np;
+            suffix = true;
+        }
+    }
+    if (suffix) {
+        ngram = true;
+    } else if (!can_spec) {
+        n = 0;
+    } else if (n == 0) {
+        const int d = lookup_adapt_ ? cap : draft_.step_window();
+        int match = -1;
+        if (!debug_oracle_.empty()) {
+            const TokenSeq seq = history_of(r);
+            if (d > 0 && seq.size() >= 2) {
+                const int d_clamped = std::min(d, (int)RAD_SCHED_MAX_SPEC);
+                const int64_t avail = (int64_t)debug_oracle_.size() - seq.nb;
+                n = avail > 0 ? (int)std::min<int64_t>(d_clamped, avail) : 0;
+            }
+        } else {
+            const int d_clamped = std::min(d, (int)RAD_SCHED_MAX_SPEC);
+            const TokenSeq seq = history_of(r);
+            if (d_clamped > 0 && seq.size() >= 2) {
+                if (s.ngram_ix.owner() != r.id) s.ngram_ix.reset(r.id);
+                n = s.ngram_ix.propose(seq, cfg_.spec_ngram_min, cfg_.spec_ngram_max,
+                                       d_clamped, buf, &match, LookupGate::kLongMatch);
+            }
+        }
+        ngram = n > 0;
+        if (ngram && lookup_gate_on_ && match >= 0 && peek_gate_rows && peek_gate_tokens) {
+            const double gain = lookup_.expect(s.look, LookupGate::class_of(match), n);
+            if (lookup_.pays(gain, n, *peek_gate_rows, *peek_gate_tokens)) {
+                *peek_gate_rows += n;
+                *peek_gate_tokens += gain;
+            } else {
+                n = 0;
+                ngram = false;
+            }
+        }
+    } else if (hybrid_on() && draft_.head_runs()) {
+        int match = 0;
+        const int k = lookup_into(s, draft_.next_depth(), buf, &match, hybrid_match_);
+        if (k > 0 && match >= hybrid_match_) {
+            n = k;
+            ngram = true;
+        }
+    }
+    if (!ngram && n > cap) n = cap;
+    const int64_t spare = ctx_limit_ - 1 - (int64_t)r.n_computed;
+    if (ctx_limit_ > 0 && n > spare) n = spare > 0 ? (int32_t)spare : 0;
+    if (n < 0) n = 0;
+    if (n > RAD_SCHED_MAX_SPEC) n = RAD_SCHED_MAX_SPEC;
+    if (out_is_head) *out_is_head = (n > 0 && !ngram && !suffix);
+    return n;
+}
+
 int Scheduler::spec_est_recommend_for_seq_locked(const SchedReq& s, int raw_want,
                                                  double* marg, bool* out_pruned) const {
     if (out_pruned) *out_pruned = false;
@@ -1017,17 +1092,18 @@ void Scheduler::plan_spec_budget_step_locked(int depth, int32_t span_slot) {
     spec_slots_.clear();
     spec_cands_.clear();
     const size_t cap_seqs = spec_alloc_.size();
-    /* When --draft-depth adaptive --draft-depth-load is on, Engine already used spec_est_ live on
-     * current-step Q_1..Q_j inside draft_depth_go_load/select; do not re-truncate with stale q_max. */
-    const bool est_selects = cfg_.spec_online_estimator &&
-                             !(cfg_.draft_depth_adaptive && cfg_.draft_depth_load) &&
-                             spec_est_.chains() > 0;
-    const bool est_scores  = cfg_.spec_online_estimator && spec_est_.chains() > 0;
+    /* When --draft-depth adaptive is on, Engine already chooses live current-step depth from
+     * Q_1..Q_j; do not overwrite it with previous-step q_max. Also wait for >= 1 fitted Newton
+     * refit before pruning so cold-start uncalibrated priors never stall draft collection. */
+    const bool est_ready   = cfg_.spec_online_estimator && spec_est_.refits() > 0;
+    const bool est_selects = est_ready && !cfg_.draft_depth_adaptive;
+    const bool est_scores  = est_ready;
+    int64_t peek_gate_rows = gate_rows_;
+    double  peek_gate_tokens = gate_tokens_;
     for (int32_t slot : running_) {
         SchedReq& s = *reqs_[(size_t)slot];
         s.spec_step_cap     = -1;
         s.spec_step_want    = 0;
-        s.spec_pre_resolved = false;
         s.spec_est_pruned   = false;
         if (!s.req) continue;
         if (span_slot >= 0 && slot != span_slot) continue;
@@ -1037,12 +1113,11 @@ void Scheduler::plan_spec_budget_step_locked(int depth, int32_t span_slot) {
         if (prefill) continue;
         if (spec_slots_.size() >= cap_seqs) break;
 
-        /* Resolve exact candidate proposal (head, suffix, n-gram, hybrid, lookup gate) once so
-         * Arm A and Arm B see true draft lengths with zero mismatch or wasted budget. */
-        resolve_decode_draft_locked(s, r, depth);
-        s.spec_pre_resolved = true;
-        const int raw_want = std::min<int>(std::max<int>(0, s.n_draft), RAD_SCHED_MAX_SPEC);
-        const bool is_head_prop = raw_want > 0 && !s.draft_ngram && !s.draft_suffix;
+        /* Side-effect-free peek of candidate proposal length (head, suffix, n-gram, hybrid,
+         * lookup gate) so unscheduled decode sequences are never mutated in mixed steps. */
+        bool is_head_prop = false;
+        const int raw_want = peek_decode_draft_want_locked(
+            s, r, depth, &peek_gate_rows, &peek_gate_tokens, &is_head_prop);
 
         const size_t idx = spec_slots_.size();
         spec_slots_.push_back(slot);
@@ -1088,25 +1163,34 @@ void Scheduler::commit_spec_budget_starve_locked(const StepPlan& p) {
     if (cfg_.spec_verify_budget <= 0 && !cfg_.spec_online_estimator) return;
     int64_t total_want = 0, total_alloc = 0, trimmed = 0;
     int64_t n_dec = 0, n_dec_spec_elig = 0, total_emitted_spec = 0;
+    const bool est_selects = cfg_.spec_online_estimator && !cfg_.draft_depth_adaptive &&
+                             spec_est_.refits() > 0;
     for (const StepEntry& e : p.e) {
         if (e.is_prefill || e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
         SchedReq& s = *reqs_[(size_t)e.slot];
         ++n_dec;
         total_emitted_spec += e.n_spec;
-        if (s.req && s.req->may_speculate && !kv_->has_runtime_window(s.req->id))
-            ++n_dec_spec_elig;
+        const bool elig = s.req && s.req->may_speculate && !kv_->has_runtime_window(s.req->id);
+        if (elig) ++n_dec_spec_elig;
         if (e.n_spec > 0) {
             s.spec_budget_starve = 0;
             s.spec_est_skip      = 0;
         } else {
-            if (cfg_.spec_verify_budget > 0 && s.spec_step_want > 0 && s.spec_step_cap == 0) {
+            const bool arm_a_zeroed = (cfg_.spec_verify_budget > 0 && s.spec_step_want > 0 &&
+                                       s.spec_step_cap == 0);
+            if (arm_a_zeroed) {
                 if (s.spec_budget_starve < UINT32_MAX) ++s.spec_budget_starve;
             } else {
                 s.spec_budget_starve = 0;
             }
-            if (cfg_.spec_online_estimator && (s.spec_est_pruned || s.spec_est_skip > 0)) {
+            /* Advance Arm B skip window whenever Arm B pruned this step OR the drafter bypassed
+             * drafting because Arm B predicted k = 0 (ensuring periodic probes fire reliably in
+             * both pipelined and non-pipelined modes, without erasing a fresh high-q_max probe). */
+            const bool est_bypassed = est_selects && elig && !arm_a_zeroed &&
+                                      (s.spec_est_pruned || s.spec_est_skip > 0 ||
+                                       spec_est_recommend_for_seq_locked(s, 1, nullptr, nullptr) == 0);
+            if (est_bypassed) {
                 if (s.spec_est_skip < UINT32_MAX) ++s.spec_est_skip;
-                /* Expire previous-token q_max after a skipped step so recovery does not read stale q_max. */
                 s.spec_last_qmax_n = 0;
             }
         }
@@ -1118,7 +1202,6 @@ void Scheduler::commit_spec_budget_starve_locked(const StepPlan& p) {
         s.spec_step_cap     = -1;
         s.spec_step_want    = 0;
         s.spec_est_pruned   = false;
-        s.spec_pre_resolved = false;
     }
     if (cfg_.spec_verify_budget > 0) {
         if (trimmed > 0) {
@@ -3444,12 +3527,17 @@ const RadBatch* Scheduler::step(int* status) {
              * its acceptance of the head's drafts pays for. That estimate says nothing about the
              * n-gram fallback, so the fallback is held to the step's window, as deep as the head
              * drafts this step and no deeper. */
-            if (!s.spec_pre_resolved)
-                resolve_decode_draft_locked(s, r, depth);
-            s.spec_pre_resolved = false;
+            resolve_decode_draft_locked(s, r, depth);
             if (s.spec_step_cap >= 0 && s.n_draft > s.spec_step_cap) s.n_draft = s.spec_step_cap;
             want = 1 + s.n_draft;
-            if (want > budget) want = 0;
+            if (want > budget) {
+                want = 0;
+                if (s.draft_ngram) {
+                    s.n_draft      = 0;
+                    s.draft_ngram  = false;
+                    s.draft_suffix = false;
+                }
+            }
         }
         if (want <= 0) break;   /* the budget is spent; the rest of running_ waits a step */
 
@@ -3550,23 +3638,6 @@ const RadBatch* Scheduler::step(int* status) {
         if (!prefill && s.n_draft > plan_.n_spec) plan_.n_spec = s.n_draft;
         budget -= want;
         ++i;
-    }
-    /* Clear pre-resolved state for any running decode sequence that was not scheduled this step
-     * (e.g., max_tok exhaustion) so lookup proposals do not leak as stale head drafts next step. */
-    if (cfg_.spec_verify_budget > 0 || cfg_.spec_online_estimator) {
-        for (int32_t slot : running_) {
-            SchedReq& s = *reqs_[(size_t)slot];
-            if (!s.spec_pre_resolved) continue;
-            s.spec_pre_resolved = false;
-            s.spec_step_cap     = -1;
-            s.spec_step_want    = 0;
-            s.spec_est_pruned   = false;
-            if (s.draft_ngram) {
-                s.n_draft      = 0;
-                s.draft_ngram  = false;
-                s.draft_suffix = false;
-            }
-        }
     }
 
     /* ---------------------------------------------------------- admission */
@@ -4353,10 +4424,9 @@ const RadBatch* Scheduler::step_next_locked() {
     plan_next_.reset();
     plan_next_.spec_is_tree = tree_;
     const bool use_spec_budget = cfg_.spec_verify_budget > 0 || cfg_.spec_online_estimator;
-    const bool est_selects_next = cfg_.spec_online_estimator &&
-                                  !(cfg_.draft_depth_adaptive && cfg_.draft_depth_load) &&
-                                  spec_est_.chains() > 0;
-    const bool est_scores_next  = cfg_.spec_online_estimator && spec_est_.chains() > 0;
+    const bool est_ready_next   = cfg_.spec_online_estimator && spec_est_.refits() > 0;
+    const bool est_selects_next = est_ready_next && !cfg_.draft_depth_adaptive;
+    const bool est_scores_next  = est_ready_next;
     if (use_spec_budget) {
         spec_slots_.clear();
         spec_cands_.clear();
@@ -5058,7 +5128,7 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
     /* Arm B (--spec-online-estimator without --draft-depth adaptive): skip serial draft passes
      * whenever every eligible sequence is currently pruned to k = 0 (between periodic probes). */
     if (may_draft && cfg_.spec_online_estimator && !cfg_.draft_depth_adaptive &&
-        spec_est_.chains() > 0) {
+        spec_est_.refits() > 0) {
         int max_rec = 0;
         for (const StepEntry& e : plan_.e) {
             if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
@@ -5339,10 +5409,11 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
             may_draft = false;
         }
     }
-    /* Arm B (--spec-online-estimator): skip the block query pass whenever every eligible sequence
-     * is currently pruned to k = 0 (between periodic probes); context pass still runs. */
-    if (may_draft && cfg_.spec_online_estimator && spec_est_.chains() > 0 &&
-        !spec_est_wants_any_draft_locked(depth)) {
+    /* Arm B (--spec-online-estimator without --draft-depth adaptive): skip the block query pass
+     * whenever every eligible sequence is currently pruned to k = 0 (between periodic probes);
+     * context pass still runs. */
+    if (may_draft && cfg_.spec_online_estimator && !cfg_.draft_depth_adaptive &&
+        spec_est_.refits() > 0 && !spec_est_wants_any_draft_locked(depth)) {
         may_draft = false;
     }
     /* --draft-max-lanes: above K decoding sequences the drafter sits this step out, which is the

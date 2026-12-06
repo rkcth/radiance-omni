@@ -99,7 +99,6 @@ struct SchedReq {
     uint32_t spec_est_skip = 0;
     int32_t  spec_step_cap = -1;
     int32_t  spec_step_want = 0;
-    bool     spec_pre_resolved = false;
     bool     spec_est_pruned = false;
     float    spec_last_qmax[SpecOnlineParams::kMaxPos] = {};
     int32_t  spec_last_qmax_n = 0;
@@ -120,7 +119,6 @@ struct SchedReq {
         draft_hi     = 0;
         spec_step_cap     = -1;
         spec_step_want    = 0;
-        spec_pre_resolved = false;
         spec_est_pruned   = false;
     }
 
@@ -1191,6 +1189,9 @@ private:
     std::vector<uint8_t>            spec_pruned_;
     std::vector<double>             spec_marg_;
     void    resolve_decode_draft_locked(SchedReq& s, Request& r, int depth);
+    int     peek_decode_draft_want_locked(SchedReq& s, const Request& r, int depth,
+                                          int64_t* peek_gate_rows, double* peek_gate_tokens,
+                                          bool* out_is_head);
     bool    spec_est_wants_any_draft_locked(int max_depth) const;
     int     spec_est_recommend_for_seq_locked(const SchedReq& s, int raw_want,
                                               double* marg, bool* out_pruned) const;

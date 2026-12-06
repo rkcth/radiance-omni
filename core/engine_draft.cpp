@@ -741,9 +741,13 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
 
     /* --draft-depth adaptive: every row starts a chain; a greedy row (no draw) has no law. */
     const bool adepth = depth_cfg_.on && n > 0;
-    const bool use_spec_est = adepth && depth_cfg_.load && cfg_.spec_online_estimator;
     SpecOnlineParams spec_est_snap{};
-    if (use_spec_est) spec_est_snap = sched_.spec_estimator_snapshot();
+    bool use_spec_est = false;
+    if (adepth && depth_cfg_.load && cfg_.spec_online_estimator) {
+        spec_est_snap = sched_.spec_estimator_snapshot();
+        /* Keep calibrated draft_depth_cal tables until at least one penalized-MLE refit completes. */
+        use_spec_est = spec_est_snap.n_refits > 0;
+    }
     depth_load_step_ = false;
     if (adepth) {
         depth_seen_ = 0;

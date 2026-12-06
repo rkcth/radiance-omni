@@ -14234,3 +14234,300 @@ TEST(spec_budget_and_estimator_preserve_lookup_suffix_and_uncoupled_passthrough)
         f.commit_plain(5);
     }
 }
+
+TEST(spec_online_estimator_pipelined_and_nonpipelined_multi_probe_and_qmax_recovery) {
+    /* Neon R2 P0 #1 (pipelined mode) + P1 #1 (pipelined probe q_max recovery) + P0 #1 (non-pipelined
+     * multi-probe recovery):
+     * 1. Homogeneous pipelined loop (step_next + promote_next + serial_begin) in a low-acceptance
+     *    regime MUST NOT latch at k = 0 when serial_begin returns 0 (raw_want == 0): probe #1 and
+     *    probe #2 must both fire, and when a probe settles with high q_max AFTER step_next(), the
+     *    next step must read that fresh q_max and immediately recover to deep k! */
+    {
+        Fixture f;
+        f.build(/*blocks=*/8192, /*states=*/64, /*max_tok=*/256);
+        f.cfg.n_spec = 5;
+        f.cfg.spec_online_estimator = true;
+        f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+        f.prog.drafter.depth = 5;
+        CHECK_OK(f.start());
+
+        const uint64_t s1 = f.submit(4, 256);
+        f.sch.find(s1)->speculation_fixed = true;
+        REQUIRE(f.sch.step() != nullptr);
+
+        /* Train estimator into a deep low-acceptance regime with n_refits >= 1. */
+        const float q_lo[5] = { 0.20f, 0.20f, 0.20f, 0.20f, 0.20f };
+        for (int i = 0; i < 64; ++i)
+            f.sch.observe_spec_chain(s1, q_lo, 5, 5, 0, /*defer_refit=*/(i + 1 < 64));
+        f.sch.refresh_spec_estimator();
+        REQUIRE(f.sch.spec_estimator_snapshot().n_refits >= 1);
+
+        const int32_t d5[5] = { 1, 2, 3, 4, 5 };
+        int probes_seen = 0;
+        int32_t tok_id = 300;
+        /* Simulate exact Engine pipelined loop: serial_begin -> expect_draft -> step_next ->
+         * commit -> serial_end -> set_draft -> settle_spec_pend(observe_spec_chain) -> promote_next. */
+        for (int step = 0; step < 45 && probes_seen < 2; ++step) {
+            const int cur_spec = f.sch.plan().e[0].n_spec;
+            if (cur_spec > 0) {
+                CHECK_EQ(cur_spec, 1);   /* probe depth is 1 */
+                ++probes_seen;
+            }
+            int rounds = 5;
+            Scheduler::SerialRow srows[4];
+            const int ns = f.sch.serial_begin(&rounds, srows, 4);
+            if (ns > 0) {
+                for (int i = 0; i < ns; ++i) f.sch.expect_draft(srows[i].seq, rounds);
+            }
+            const RadBatch* nb = f.sch.step_next();
+            REQUIRE(nb != nullptr);
+            f.commit_plain(++tok_id);
+            f.sch.serial_end(ns > 0 ? rounds : 0);
+            if (ns > 0) {
+                for (int i = 0; i < ns; ++i) CHECK_EQ(f.sch.set_draft(srows[i].seq, d5, rounds), RAD_OK);
+            }
+            /* Settle previous step's verified probe AFTER step_next() (exact 1-step pipeline lag). */
+            if (cur_spec > 0) {
+                f.sch.observe_spec_chain(s1, q_lo, cur_spec, cur_spec, 0);
+            }
+            f.sch.promote_next();
+        }
+        CHECK_EQ(probes_seen, 2);
+        f.commit_plain(++tok_id);
+    }
+
+    /* 2. Heterogeneous pipelined batch (Neon R2 P1 #1): s2 stays high-acceptance so drafting runs
+     *    every step; s1 is pruned, gets probe step P (n_spec = 1), step_next() runs BEFORE probe P
+     *    settles (advancing s1's skip window), then probe P settles with high q_max = 0.99. Step
+     *    P+1 MUST read that fresh q_max = 0.99 (never discarded unread!) and restore s1 to k >= 3. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/8192, /*states=*/64, /*max_tok=*/256);
+        f.cfg.n_spec = 5;
+        f.cfg.spec_online_estimator = true;
+        f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+        f.prog.drafter.depth = 5;
+        CHECK_OK(f.start());
+
+        const uint64_t s1 = f.submit(4, 256);
+        const uint64_t s2 = f.submit(4, 256);
+        f.sch.find(s1)->speculation_fixed = true;
+        f.sch.find(s2)->speculation_fixed = true;
+        REQUIRE(f.sch.step() != nullptr);
+
+        /* Train estimator with strong positive slope: q=0.98 accepts, q=0.10 rejects. */
+        const float q_hi[5] = { 0.98f, 0.98f, 0.98f, 0.98f, 0.98f };
+        const float q_lo[5] = { 0.10f, 0.10f, 0.10f, 0.10f, 0.10f };
+        for (int i = 0; i < 32; ++i) {
+            f.sch.observe_spec_chain(s2, q_hi, 5, 5, 5, /*defer_refit=*/true);
+            f.sch.observe_spec_chain(s1, q_lo, 5, 5, 0, /*defer_refit=*/true);
+        }
+        f.sch.refresh_spec_estimator();
+        REQUIRE(f.sch.spec_estimator_snapshot().n_refits >= 1);
+
+        const int32_t d5[5] = { 1, 2, 3, 4, 5 };
+        bool probe_fired = false;
+        int recovered_depth = 0;
+        int32_t tok_id = 500;
+        for (int step = 0; step < 30; ++step) {
+            int s1_cur = 0;
+            for (const StepEntry& e : f.sch.plan().e)
+                if (e.seq == s1) s1_cur = e.n_spec;
+            if (probe_fired && s1_cur >= 3) {
+                recovered_depth = s1_cur;
+                break;
+            }
+            int rounds = 5;
+            Scheduler::SerialRow srows[4];
+            const int ns = f.sch.serial_begin(&rounds, srows, 4);
+            CHECK_EQ(ns, 2);   /* s2 keeps drafting active */
+            for (int i = 0; i < ns; ++i) f.sch.expect_draft(srows[i].seq, rounds);
+            const RadBatch* nb = f.sch.step_next();
+            REQUIRE(nb != nullptr);
+            f.commit_plain(++tok_id);
+            f.sch.serial_end(rounds);
+            for (int i = 0; i < ns; ++i) CHECK_EQ(f.sch.set_draft(srows[i].seq, d5, rounds), RAD_OK);
+            /* Probe P settles with high q_max = 0.98 AFTER step_next() already ran for P+1! */
+            if (s1_cur > 0 && !probe_fired) {
+                probe_fired = true;
+                f.sch.observe_spec_chain(s1, q_hi, 5, s1_cur, s1_cur);
+            }
+            f.sch.promote_next();
+        }
+        CHECK(probe_fired);
+        CHECK(recovered_depth >= 3);
+        f.commit_plain(++tok_id);
+    }
+
+    /* 3. Non-pipelined mode (Neon R2 P0 #1 Scenario B): after probe #1 fires on step P, serial_begin
+     *    runs before settle_spec_pend (returning 0 so raw_want == 0 on step P+1). If probe #1 still
+     *    had low q_max, probe #2 MUST still fire after kEstProbeEvery steps! */
+    {
+        Fixture f;
+        f.build(/*blocks=*/8192, /*states=*/64, /*max_tok=*/256);
+        f.cfg.n_spec = 5;
+        f.cfg.spec_online_estimator = true;
+        f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+        f.prog.drafter.depth = 5;
+        CHECK_OK(f.start());
+
+        const uint64_t s1 = f.submit(4, 256);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(10);
+
+        const float q_lo[5] = { 0.20f, 0.20f, 0.20f, 0.20f, 0.20f };
+        for (int i = 0; i < 64; ++i)
+            f.sch.observe_spec_chain(s1, q_lo, 5, 5, 0, /*defer_refit=*/(i + 1 < 64));
+        f.sch.refresh_spec_estimator();
+
+        const int32_t d5[5] = { 1, 2, 3, 4, 5 };
+        CHECK_EQ(f.sch.set_draft(s1, d5, 5), RAD_OK);
+        int probes_seen = 0;
+        int32_t tok_id = 700;
+        for (int step = 0; step < 45 && probes_seen < 2; ++step) {
+            REQUIRE(f.sch.step() != nullptr);
+            const int cur_spec = f.sch.plan().e[0].n_spec;
+            if (cur_spec > 0) {
+                CHECK_EQ(cur_spec, 1);
+                ++probes_seen;
+            }
+            int rounds = 5;
+            Scheduler::SerialRow srows[4];
+            const int ns = f.sch.serial_begin(&rounds, srows, 4);
+            f.commit_plain(++tok_id);
+            f.sch.serial_end(ns > 0 ? rounds : 0);
+            if (ns > 0) {
+                CHECK_EQ(f.sch.set_draft(s1, d5, rounds), RAD_OK);
+            }
+            if (cur_spec > 0) {
+                f.sch.observe_spec_chain(s1, q_lo, cur_spec, cur_spec, 0);
+            }
+        }
+        CHECK_EQ(probes_seen, 2);
+    }
+}
+
+TEST(spec_online_estimator_cold_start_refit_gate_mixed_step_and_adaptive_consistency) {
+    /* 1. Neon R2 P1 #2: after 1..15 coupled chains (n_chains > 0, n_refits == 0) with flat
+     *    q_max = 0.22 (where uncalibrated prior would predict k = 0), Arm B MUST pass drafts
+     *    through untouched until at least 1 Newton refit completes. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256);
+        f.cfg.n_spec = 5;
+        f.cfg.spec_online_estimator = true;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.depth = 5;
+        f.prog.drafter.block = 6;
+        CHECK_OK(f.start());
+
+        const uint64_t id = f.submit(4, 64);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(5);
+
+        const float q_flat[5] = { 0.22f, 0.22f, 0.22f, 0.22f, 0.22f };
+        for (int i = 0; i < 10; ++i)
+            f.sch.observe_spec_chain(id, q_flat, 5, 5, 3, /*defer_refit=*/false);
+        const SpecOnlineParams snap = f.sch.spec_estimator_snapshot();
+        CHECK_EQ(snap.n_chains, 10L);
+        CHECK_EQ(snap.n_refits, 0L);
+
+        const int32_t d5[5] = { 1, 2, 3, 4, 5 };
+        CHECK_EQ(f.sch.set_draft(id, d5, 5), RAD_OK);
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.plan().e[0].n_spec, 5);   /* NOT pruned while n_refits == 0! */
+        Scheduler::BlockRow brow[4];
+        CHECK_EQ(f.sch.block_begin(6, 5, 0, 0, brow, 4, /*on_card=*/true), 1);
+        f.sch.block_end();
+        f.commit_plain(6);
+    }
+
+    /* 2. Neon R2 P2 #1: mixed step where a prefill chunk consumes max_tok ahead of a running decode
+     *    sequence with a pending head draft and a matching suffix/lookup pattern. Under Arm A/B,
+     *    peek_decode_draft_want_locked must NOT mutate lookup metrics or clobber the unscheduled
+     *    decode sequence's pending head draft. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/128);
+        f.cfg.n_spec = 4;
+        f.cfg.busy_prefill_chunk = 0;
+        f.cfg.spec_verify_budget = 32;
+        f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+        f.prog.drafter.depth = 4;
+        CHECK_OK(f.start());
+
+        /* Put dec into decode state with a recurring pattern and lower priority (0). */
+        auto dec_req = f.request(15, 32);
+        dec_req->priority = 0;
+        dec_req->prompt = { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 101, 102, 10, 20, 30 };
+        const uint64_t dec = f.add(std::move(dec_req));
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(40);   /* dec is now decoding */
+
+        /* Admit a higher-priority (1) 200-token prefill beside dec: dec takes 1 tok (127 left),
+         * pf admits and takes 64 tok (136 left), sorting ahead of dec in running_. */
+        auto pf_req = f.request(200, 8);
+        pf_req->priority = 1;
+        const uint64_t pf = f.add(std::move(pf_req));
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(50);
+
+        /* Set a pending head draft on dec. Next step: pf (136 tok left, ahead of dec) takes all
+         * 128 tokens of max_tok so dec is NOT scheduled this step. dec's head draft must survive! */
+        const int32_t d3[3] = { 77, 78, 79 };
+        CHECK_EQ(f.sch.set_draft(dec, d3, 3), RAD_OK);
+        const RadBatch* b_pf = f.sch.step();
+        REQUIRE(b_pf != nullptr);
+        CHECK_EQ(f.sch.plan().e.size(), (size_t)1);
+        CHECK_EQ(f.sch.plan().e[0].seq, pf);
+        CHECK_EQ(f.sch.metrics().lookup_proposals, 0L);
+        f.commit_plain(60);
+
+        /* Next step: pf finishes its last 8 tokens, dec is scheduled and verifies its intact 3-token
+         * head draft (NOT clobbered or turned into ngram)! */
+        REQUIRE(f.sch.step() != nullptr);
+        int dec_spec = -1;
+        bool dec_ngram = true;
+        for (const StepEntry& e : f.sch.plan().e) {
+            if (e.seq == dec) { dec_spec = e.n_spec; dec_ngram = e.ngram; }
+        }
+        CHECK_EQ(dec_spec, 3);
+        CHECK(!dec_ngram);
+        f.commit_plain(70);
+    }
+
+    /* 3. Neon R2 P2 #2: --draft-depth adaptive (WITHOUT --draft-depth-load) + --spec-online-estimator on
+     *    must NOT overwrite live adaptive depth or bypass block_begin/serial_begin. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256);
+        f.cfg.n_spec = 5;
+        f.cfg.draft_depth_adaptive = true;
+        f.cfg.draft_depth_load = false;
+        f.cfg.spec_online_estimator = true;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.depth = 5;
+        f.prog.drafter.block = 6;
+        CHECK_OK(f.start());
+
+        const uint64_t id = f.submit(4, 64);
+        f.sch.find(id)->speculation_fixed = true;
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(5);
+
+        const float q_lo[5] = { 0.15f, 0.15f, 0.15f, 0.15f, 0.15f };
+        for (int i = 0; i < 32; ++i)
+            f.sch.observe_spec_chain(id, q_lo, 5, 5, 0, /*defer_refit=*/(i + 1 < 32));
+        f.sch.refresh_spec_estimator();
+        REQUIRE(f.sch.spec_estimator_snapshot().n_refits >= 1);
+
+        const int32_t d4[4] = { 1, 2, 3, 4 };
+        CHECK_EQ(f.sch.set_draft(id, d4, 4), RAD_OK);
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.plan().e[0].n_spec, 4);   /* NOT overwritten by stale q_max */
+        Scheduler::BlockRow brow[4];
+        CHECK_EQ(f.sch.block_begin(6, 5, 0, 0, brow, 4, /*on_card=*/true), 1);
+        f.sch.block_end();
+        f.commit_plain(6);
+    }
+}
