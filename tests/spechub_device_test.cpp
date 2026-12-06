@@ -171,8 +171,9 @@ TEST(the_verify_kernels_ask_for_little_scratch) {
         CHECK(k.private_size <= 256u);
         fprintf(stderr, "  couple_verify private segment %u bytes\n", (unsigned)k.private_size);
     }
-    CHECK_EQ(seen, 1);
-    CHECK_EQ(seen_trav, 1);
+    /* Both unchained (R4dUnchained) and chained (r4dchain) variants are compiled into spechub.so. */
+    CHECK_EQ(seen, 2);
+    CHECK_EQ(seen_trav, 2);
 }
 
 TEST(the_device_verify_row_agrees_with_the_host_row) {
