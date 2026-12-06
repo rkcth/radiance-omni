@@ -47,17 +47,23 @@ static constexpr int32_t kMultilingualGuardMaxTopK     = 256;
 static constexpr size_t  kMultilingualGuardHeaderBytes = 64;
 
 /* Runtime hyperparameters for the Zero-KL Gated Rank-2 Margin Guard.
- * Defaults follow the calibrated HATS v3 operating point (`MULTILINGUAL_GUARD_AB_REPORT.md`):
- *   tau_on = 0.42f, tau_off = 0.22f, scale_width = 0.25f, ema_alpha = 0.50f,
- *   margin_lo = 2.5f, margin_hi = 3.5f, native_prob_min = 0.05f, top_k = 64. */
+ * Default struct values match the report's recommended HATS v3 operating point
+ * (`tau_on = 0.42f, tau_off = 0.22f, scale_width = 0.25f, ema_alpha = 0.35f,
+ *   margin_lo = 2.5f, margin_hi = 3.5f, native_prob_min = 0.0f, top_k = 64`).
+ * In `Engine::declare()`, the artifact binary header (`MultilingualGuard::header_config()`)
+ * is the single source of truth for the 6 calibrated thresholds (`tau_on`, `tau_off`,
+ * `scale_width`, `margin_lo`, `margin_hi`, `ema_alpha`).
+ * `native_prob_min` defaults to `0.0f` (pure `[margin_lo, margin_hi]` ramp matching `guard_core.py`
+ * and `MULTILINGUAL_GUARD_AB_REPORT.md`); set > 0.0f only when explicitly opting into top-K
+ * native probability cluster activation. */
 struct MultilingualGuardConfig {
     float   tau_on                 = 0.42f;
     float   tau_off                = 0.22f;
     float   scale_width            = 0.25f;
-    float   ema_alpha              = 0.50f;
+    float   ema_alpha              = 0.35f;
     float   margin_lo              = 2.5f;
     float   margin_hi              = 3.5f;
-    float   native_prob_min        = 0.05f;
+    float   native_prob_min        = 0.0f;
     float   switch_hysteresis      = 0.10f;
     int32_t top_k                  = 64;
     bool    enable_code_tool_guard = true;
@@ -245,7 +251,6 @@ private:
     std::vector<float>      a_proj_;             /* [n_groups, d_model] f32 */
     std::vector<uint8_t>    token_class_;        /* [n_vocab] u8 (< n_classes) */
     std::vector<float>      class_lut_;          /* [n_classes, n_groups] f32 (<= 0.0f) */
-    float                   class_min_[kMultilingualGuardMaxClasses]{};
     uint8_t                 class_is_script_[kMultilingualGuardMaxClasses]{};
     uint8_t                 class_is_non_ascii_[kMultilingualGuardMaxClasses]{};
 };

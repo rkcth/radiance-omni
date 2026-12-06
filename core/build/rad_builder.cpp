@@ -2752,12 +2752,19 @@ void Builder::finish_buffer_liveness() {
     prog_.logits_hidden_buf = RAD_NULL_HANDLE;
     if (keep_logits_hidden_ && prog_.logits_buf != RAD_NULL_HANDLE &&
         (size_t)prog_.logits_buf < nb) {
+        const RadBufDecl& ld = prog_.buffers[prog_.logits_buf].decl;
+        const int64_t logit_rows = ld.rank >= 2 ? ld.shape[0] : -1;
+        auto is_valid_hidden = [&](rad_buf r) -> bool {
+            if (r == RAD_NULL_HANDLE || (size_t)r >= nb) return false;
+            const RadBufDecl& rd = prog_.buffers[r].decl;
+            return rd.rank == 2 && rd.shape[1] == prog_.meta.n_embd &&
+                   (logit_rows <= 0 || rd.shape[0] == logit_rows) &&
+                   (rd.dtype == RAD_BF16 || rd.dtype == RAD_F32 || rd.dtype == RAD_F16);
+        };
         rad_buf hbuf = RAD_NULL_HANDLE;
-        if (prog_.score_hidden != RAD_NULL_HANDLE && (size_t)prog_.score_hidden < nb) {
+        if (is_valid_hidden(prog_.score_hidden)) {
             hbuf = prog_.score_hidden;
         } else {
-            const RadBufDecl& ld = prog_.buffers[prog_.logits_buf].decl;
-            const int64_t logit_rows = ld.rank >= 2 ? ld.shape[0] : -1;
             for (size_t o = 1; o < prog_.ops.size() && o < op_bufs_.size(); ++o) {
                 bool writes_logits = false;
                 for (rad_buf w : op_bufs_[o].writes) {
@@ -2765,11 +2772,7 @@ void Builder::finish_buffer_liveness() {
                 }
                 if (!writes_logits) continue;
                 for (rad_buf r : op_bufs_[o].reads) {
-                    if (r == RAD_NULL_HANDLE || (size_t)r >= nb) continue;
-                    const RadBufDecl& rd = prog_.buffers[r].decl;
-                    if (rd.rank == 2 && rd.shape[1] == prog_.meta.n_embd &&
-                        (logit_rows <= 0 || rd.shape[0] >= logit_rows) &&
-                        (rd.dtype == RAD_BF16 || rd.dtype == RAD_F32 || rd.dtype == RAD_F16)) {
+                    if (is_valid_hidden(r)) {
                         hbuf = r;
                         break;
                     }
@@ -2797,6 +2800,8 @@ void Builder::finish_buffer_liveness() {
         if (concurrent_bufs_.count((rad_buf)i)) {
             b.first_def = std::min(first[i], lane1_w0_);
             b.last_use  = std::max(last[i], lane1_w1_);
+            if (keep_logits_hidden_ && (rad_buf)i == prog_.logits_hidden_buf)
+                b.last_use = last_op;
             continue;
         }
         b.first_def = first[i];

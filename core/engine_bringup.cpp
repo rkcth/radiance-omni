@@ -2093,14 +2093,15 @@ int Engine::declare() {
             mguard_.clear();
             return RAD_E_INVAL;
         }
-        mguard_cfg_ = MultilingualGuardConfig{};
+        /* Single source of truth: honor the validated hyperparameters stored in the .bin header. */
+        mguard_cfg_ = mguard_.header_config();
         if (cast_cfg_.fence_vocab) {
             mguard_fence_vocab_ = cast_cfg_.fence_vocab;
         } else if (vocab_) {
             mguard_fence_vocab_ = cast_build_fence_vocab(vocab_);
         }
         RAD_INFO("multilingual guard: %s (%s, K=%d groups, D=%d, V=%d, U=%d classes; "
-                 "tau_on=%.2f tau_off=%.2f width=%.2f ema=%.2f margin=[%.1f,%.1f] p_nat=%.2f top_k=%d)",
+                 "header tau_on=%.2f tau_off=%.2f width=%.2f ema=%.2f margin=[%.1f,%.1f] p_nat=%.2f top_k=%d)",
                  cfg_.multilingual_guard.c_str(), humanb((int64_t)mguard_.file_bytes()).c_str(),
                  mguard_.n_groups(), mguard_.d_model(), mguard_.n_vocab(), mguard_.n_classes(),
                  (double)mguard_cfg_.tau_on, (double)mguard_cfg_.tau_off,

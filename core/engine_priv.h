@@ -93,15 +93,10 @@ struct Engine::Rank {
     float*    think_exit_h = nullptr;
     int64_t   think_exit_cap = 0;
     /* Opt-in --multilingual-guard per-rank staging & scratch (zero allocations when OFF).
-     * Reuses `mover.transfer_stream()` on GPU via `mguard_h_ready`/`mguard_h_done` event chain
-     * (same <=3 hardware queue policy as CAST). */
+     * `mguard_h_stage` and `mguard_step_scores` are allocated on rank 0 only (rank 0 is the
+     * single TP authority for hidden-state readback and EMA/hysteresis gating). */
     void*     mguard_h_stage     = nullptr;
     int64_t   mguard_h_cap_bytes = 0;
-    RadEvent  mguard_h_ready     = nullptr;
-    RadEvent  mguard_h_done      = nullptr;
-    std::vector<uint8_t> mguard_row_active;
-    std::vector<int32_t> mguard_row_group;
-    std::vector<float>   mguard_row_gate;
     std::vector<int32_t> mguard_cand_ids;
     std::vector<float>   mguard_cand_vals;
     std::vector<int32_t> mguard_bias_pairs;

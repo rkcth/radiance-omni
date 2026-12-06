@@ -1427,6 +1427,8 @@ void Engine::rank_loop(int index) {
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());
                 step_status_.store(s, std::memory_order_release);
+                if (index == 0 && b->draft_pass == 0 && mguard_.loaded() && !mguard_step_seqs_.empty())
+                    abort_multilingual_guard_tp(s);
             } else if (b->n_out > 0 && what != kIssueModel) {
                 /* Wait for the scheduler's sampler staging, which runs while the device executes
                  * the forward pass enqueued above, so the wait is hidden behind device work. */
@@ -1442,8 +1444,11 @@ void Engine::rank_loop(int index) {
                     /* The scored rows first: the sampler may rewrite a row in place. */
                     if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
                     /* Opt-in HATS v3 Zero-KL Gated Rank-2 Margin Multilingual Guard (0 overhead when off). */
-                    if (s >= 0 && b->draft_pass == 0 && mguard_.loaded())
+                    if (s >= 0 && b->draft_pass == 0 && mguard_.loaded() && !score_only_)
                         s = issue_multilingual_guard(r, b);
+                    else if (s < 0 && index == 0 && b->draft_pass == 0 && mguard_.loaded() &&
+                             !mguard_step_seqs_.empty())
+                        abort_multilingual_guard_tp(s);
                     /* Stage-2 zero-KV </think> sampler logit bias (empty when disabled -> 0 overhead). */
                     if (s >= 0 && b->draft_pass == 0 && !think_exit_rows_.empty())
                         s = issue_think_exit_rows(r);
@@ -1452,6 +1457,9 @@ void Engine::rank_loop(int index) {
                         RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
                         step_status_.store(s, std::memory_order_release);
                     }
+                } else if (index == 0 && b->draft_pass == 0 && mguard_.loaded() &&
+                           !mguard_step_seqs_.empty()) {
+                    abort_multilingual_guard_tp(bst);
                 }
             }
             /* Behind the pass, once a step: see tiering_dispatch. */
@@ -2641,7 +2649,7 @@ int Engine::issue_think_exit_rows(Rank& r) {
 
 void Engine::stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& so) {
     mguard_step_seqs_.clear();
-    if (!mguard_.loaded() || so.n_rows <= 0) return;
+    if (!mguard_.loaded() || so.n_rows <= 0 || score_only_) return;
 
     mguard_step_seqs_.reserve(plan.e.size());
     for (size_t i = 0; i < plan.e.size(); ++i) {
@@ -2651,10 +2659,67 @@ void Engine::stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& 
         if (!r) continue;
 
         auto [it, inserted] = mguard_states_.try_emplace(e.seq);
+        MguardSeqEntry& entry = it->second;
         if (inserted) {
-            it->second.reset();
+            entry.state.reset();
+            entry.fence = CastFenceState{};
+            entry.think = ReasoningCount{};
+            entry.fence_seen = 0;
+            entry.fence_init = false;
+            entry.has_think = false;
+            entry.was_in_think = false;
             if (mguard_cfg_.enable_prompt_relax && !r->prompt.empty()) {
-                it->second.init_prompt_relax(mguard_, r->prompt.data(), r->prompt.size());
+                entry.state.init_prompt_relax(mguard_, r->prompt.data(), r->prompt.size());
+            }
+        }
+
+        /* O(1) amortized incremental Guard-2 fence + <think> boundary tracking over committed
+         * `r->output[entry.fence_seen .. end)` so an unclosed fence inside `<think>` never
+         * permanently suspends the answer after `</think>`. */
+        const bool use_fence = mguard_cfg_.enable_code_tool_guard && mguard_fence_vocab_ &&
+                               !mguard_fence_vocab_->flags.empty();
+        if (use_fence) {
+            ReasoningSpan rspan = r->sp.reasoning;
+            if (rspan.has_close_seq() && !rspan.starts_open &&
+                reasoning_prompt_starts_open(r->prompt, rspan))
+                rspan.starts_open = true;
+            if (!entry.fence_init) {
+                entry.fence_init = true;
+                if (!r->cast_continued_text.empty())
+                    entry.fence.feed_text(r->cast_continued_text);
+                if (rspan.has_close_seq() && !reasoning_prompt_closed_think(r->prompt, rspan)) {
+                    entry.think.start(rspan);
+                    entry.has_think = true;
+                    entry.was_in_think = entry.think.inside();
+                }
+            }
+            if (entry.fence_seen > r->output.size()) {
+                /* Defensive reset if output ever shrank (e.g. preempted/recomputed). */
+                entry.fence = CastFenceState{};
+                if (!r->cast_continued_text.empty())
+                    entry.fence.feed_text(r->cast_continued_text);
+                entry.fence_seen = 0;
+                if (entry.has_think) {
+                    entry.think = ReasoningCount{};
+                    entry.think.start(rspan);
+                    entry.was_in_think = entry.think.inside();
+                }
+            }
+            for (; entry.fence_seen < r->output.size(); ++entry.fence_seen) {
+                const int32_t tok = r->output[entry.fence_seen];
+                if (entry.has_think) {
+                    const bool prev_in = entry.was_in_think;
+                    entry.think.push(rspan, tok);
+                    const bool now_in = entry.think.inside();
+                    entry.was_in_think = now_in;
+                    if (prev_in && !now_in) {
+                        /* Leaving </think>: reset fence state cleanly for the answer. */
+                        entry.fence = CastFenceState{};
+                        continue;
+                    }
+                    if (now_in) continue;
+                }
+                entry.fence.feed_token(tok, *mguard_fence_vocab_);
             }
         }
 
@@ -2669,7 +2734,7 @@ void Engine::stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& 
         ms.guard1_suspended = r->cast_suppress_steer ||
                               !r->sp.grammar.empty() ||
                               r->sp.grammar_program != nullptr;
-        ms.committed_state  = it->second;
+        ms.committed_state  = entry.state;
 
         const bool use_host_draft = !e.dev && !e.is_prefill;
         const int32_t* draft_toks = use_host_draft ? (e.draft ? e.draft : r->draft) : nullptr;
@@ -2684,154 +2749,212 @@ void Engine::stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& 
                                      : d;
         }
 
-        /* Guard 2: CommonMark code-fence & <tool_call> suspension over committed output + drafts. */
-        if (mguard_cfg_.enable_code_tool_guard && mguard_fence_vocab_ &&
-            !mguard_fence_vocab_->flags.empty()) {
-            CastFenceState fence[RAD_SCHED_MAX_SPEC + 1]{};
-            if (!r->cast_continued_text.empty()) fence[0].feed_text(r->cast_continued_text);
-            for (int32_t tok : r->output) fence[0].feed_token(tok, *mguard_fence_vocab_);
-            ms.row_guard2[0] = fence[0].suspended() ? 1u : 0u;
-            for (int32_t j = 1; j < ms.n_pos; ++j) {
-                const int32_t d = j - 1;
-                const int32_t p = ms.is_tree ? ms.draft_parent[d] : d;
-                fence[j] = (p >= 0 && p < j) ? fence[p] : fence[0];
-                if (draft_toks && d < draft_len)
-                    fence[j].feed_token(draft_toks[d], *mguard_fence_vocab_);
-                ms.row_guard2[j] = fence[j].suspended() ? 1u : 0u;
+        /* Propagate committed incremental fence state across speculative draft rows. */
+        if (use_fence) {
+            if (entry.was_in_think) {
+                for (int32_t j = 0; j < ms.n_pos; ++j) ms.row_guard2[j] = 0u;
+            } else {
+                CastFenceState fence[RAD_SCHED_MAX_SPEC + 1];
+                fence[0] = entry.fence;
+                ms.row_guard2[0] = fence[0].suspended() ? 1u : 0u;
+                for (int32_t j = 1; j < ms.n_pos; ++j) {
+                    const int32_t d = j - 1;
+                    const int32_t p = ms.is_tree ? ms.draft_parent[d] : d;
+                    fence[j] = (p >= 0 && p < j) ? fence[p] : fence[0];
+                    if (draft_toks && d < draft_len)
+                        fence[j].feed_token(draft_toks[d], *mguard_fence_vocab_);
+                    ms.row_guard2[j] = fence[j].suspended() ? 1u : 0u;
+                }
             }
         }
 
         mguard_step_seqs_.push_back(ms);
     }
+
+    if (!mguard_step_seqs_.empty()) {
+        ++mguard_tp_want_epoch_;
+    }
+}
+
+void Engine::abort_multilingual_guard_tp(int err) {
+    if (ranks_.size() <= 1) return;
+    {
+        std::lock_guard<std::mutex> lk(mguard_tp_mu_);
+        mguard_shared_status_   = err < 0 ? err : RAD_E_STATE;
+        mguard_shared_n_active_ = 0;
+        mguard_tp_ready_epoch_  = mguard_tp_want_epoch_;
+    }
+    mguard_tp_cv_.notify_all();
 }
 
 /* Issue the opt-in Zero-KL Gated Rank-2 Margin Multilingual Guard ahead of Sampler::run.
  *
- * Readback policy:
- *  - Reuses `r.mover.transfer_stream()` on GPU via `mguard_h_ready`/`mguard_h_done` when idle
- *    (keeping RDNA4 at <= 3 hardware queues, matching CAST's policy in engine_draft.cpp).
- *  - Falls back to `r.ctx.stream()` on CPU (no-op sync) or when host-tier transfers saturate
- *    `mover.transfer_stream()`.
- *  - Inactive fast path (EN / Code / JSON / zh-CN / Guard 1 / Guard 2): returns immediately
- *    after projecting `b_hout` (4 KiB/row) with ZERO candidate readback and ZERO logit writes. */
+ * TP & readback policy:
+ *  - Rank 0 is the single authority for `b_hout` readback (directly on `r.ctx.stream()` so it
+ *    never stalls behind Mover/PrefillStager transfers on `mover.transfer_stream()`), `A_proj`
+ *    projection, and EMA/hysteresis gating.
+ *  - Under TP (`world_size > 1`), rank 0 broadcasts `(status, n_active, row_active[],
+ *    row_group[], row_gate[])` via `mguard_tp_cv_` before any rank enters `probe_raw_topk`,
+ *    eliminating redundant D2H/GEMV on ranks 1..tp-1 and preventing collective deadlocks or
+ *    cross-shard divergence (including under `--tp-wire wht6` or single-rank errors).
+ *  - Inactive fast path (EN / Code / JSON / zh-CN / Guard 1 / Guard 2): every rank returns
+ *    immediately with ZERO candidate readback and ZERO logit writes. */
 int Engine::issue_multilingual_guard(Rank& r, const RadBatch* /*b*/) {
-    r.mguard_step_rows = 0;
+    if (r.index == 0) r.mguard_step_rows = 0;
     if (!mguard_.loaded() || mguard_step_seqs_.empty()) return RAD_OK;
-    if (r.program.logits_hidden_buf == RAD_NULL_HANDLE ||
-        (size_t)r.program.logits_hidden_buf >= r.program.buffers.size())
-        return RAD_OK;
 
     const int64_t n_rows = r.sampler.staged_rows();
     if (n_rows <= 0) return RAD_OK;
 
-    const BufferInfo& bi = r.program.buffers[r.program.logits_hidden_buf];
-    if (bi.decl.rank != 2 || bi.decl.shape[1] != (int64_t)mguard_.d_model() ||
-        n_rows > bi.decl.shape[0])
-        return RAD_OK;
+    const bool multi_rank = ranks_.size() > 1;
+    const uint64_t want_epoch = mguard_tp_want_epoch_;
 
-    const uint32_t dtype = bi.decl.dtype;
-    if (dtype != RAD_BF16 && dtype != RAD_F32 && dtype != RAD_F16) return RAD_OK;
-    const int64_t elem_b     = (dtype == RAD_F32) ? 4 : 2;
-    const int64_t row_bytes  = (int64_t)mguard_.d_model() * elem_b;
-    const int64_t copy_bytes = n_rows * row_bytes;
-
-    const void* h_ptr = r.ctx.buf_ptr(r.program.logits_hidden_buf);
-    if (!h_ptr) return RAD_E_STATE;
-
-    if (copy_bytes > r.mguard_h_cap_bytes || !r.mguard_h_stage) {
-        void* nb = rad_dev_alloc(copy_bytes, RAD_MEM_HOST_PINNED);
-        if (!nb) return RAD_E_NOMEM;
-        if (r.mguard_h_stage) {
-            (void)rad_stream_sync(r.ctx.stream());
-            rad_dev_free(r.mguard_h_stage, RAD_MEM_HOST_PINNED);
-        }
-        r.mguard_h_stage     = nb;
-        r.mguard_h_cap_bytes = copy_bytes;
-    }
-
-    const RadStream cst = r.ctx.stream();
-    const RadStream ts  = r.mover.transfer_stream();
-    const bool transfer_busy = r.tierx.enabled() && pump_ &&
-        (!pump_->copy.empty() || pump_->restore_active.load(std::memory_order_acquire));
-    if (ts && !transfer_busy && r.mguard_h_ready && r.mguard_h_done) {
-        RAD_TRY(rad_event_record(r.mguard_h_ready, cst));
-        RAD_TRY(rad_event_wait(ts, r.mguard_h_ready));
-        RAD_TRY(rad_memcpy_async(r.mguard_h_stage, h_ptr, copy_bytes, ts));
-        RAD_TRY(rad_event_record(r.mguard_h_done, ts));
-        RAD_TRY(rad_event_sync(r.mguard_h_done));
-    } else {
-        RAD_TRY(rad_memcpy_async(r.mguard_h_stage, h_ptr, copy_bytes, cst));
-        RAD_TRY(rad_stream_sync(cst));
-    }
-
-    const int32_t K = mguard_.n_groups();
-    r.mguard_row_active.assign((size_t)n_rows, 0u);
-    r.mguard_row_group.assign((size_t)n_rows, -1);
-    r.mguard_row_gate.assign((size_t)n_rows, 0.0f);
     if (r.index == 0) {
+        int     status   = RAD_OK;
+        int64_t n_active = 0;
+        /* RAII publisher: guarantees follower ranks ALWAYS wake even on early error return. */
+        struct PublishGuard {
+            Engine* eng;
+            bool    multi;
+            uint64_t epoch;
+            int*     st;
+            int64_t* nact;
+            ~PublishGuard() {
+                if (!multi) {
+                    eng->mguard_shared_status_   = *st;
+                    eng->mguard_shared_n_active_ = (*st >= 0) ? *nact : 0;
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(eng->mguard_tp_mu_);
+                    eng->mguard_shared_status_   = *st;
+                    eng->mguard_shared_n_active_ = (*st >= 0) ? *nact : 0;
+                    eng->mguard_tp_ready_epoch_  = epoch;
+                }
+                eng->mguard_tp_cv_.notify_all();
+            }
+        } pub{ this, multi_rank, want_epoch, &status, &n_active };
+
+        if (r.program.logits_hidden_buf == RAD_NULL_HANDLE ||
+            (size_t)r.program.logits_hidden_buf >= r.program.buffers.size())
+            return RAD_OK;
+
+        const BufferInfo& bi = r.program.buffers[r.program.logits_hidden_buf];
+        if (bi.decl.rank != 2 || bi.decl.shape[1] != (int64_t)mguard_.d_model() ||
+            n_rows > bi.decl.shape[0])
+            return RAD_OK;
+
+        const uint32_t dtype = bi.decl.dtype;
+        if (dtype != RAD_BF16 && dtype != RAD_F32 && dtype != RAD_F16) return RAD_OK;
+        const int64_t elem_b     = (dtype == RAD_F32) ? 4 : 2;
+        const int64_t row_bytes  = (int64_t)mguard_.d_model() * elem_b;
+        const int64_t copy_bytes = n_rows * row_bytes;
+
+        const void* h_ptr = r.ctx.buf_ptr(r.program.logits_hidden_buf);
+        if (!h_ptr) { status = RAD_E_STATE; return status; }
+
+        const RadStream cst = r.ctx.stream();
+        if (copy_bytes > r.mguard_h_cap_bytes || !r.mguard_h_stage) {
+            void* nb = rad_dev_alloc(copy_bytes, RAD_MEM_HOST_PINNED);
+            if (!nb) { status = RAD_E_NOMEM; return status; }
+            if (r.mguard_h_stage) {
+                (void)rad_stream_sync(cst);
+                rad_dev_free(r.mguard_h_stage, RAD_MEM_HOST_PINNED);
+            }
+            r.mguard_h_stage     = nb;
+            r.mguard_h_cap_bytes = copy_bytes;
+        }
+
+        status = rad_memcpy_async(r.mguard_h_stage, h_ptr, copy_bytes, cst);
+        if (status < 0) return status;
+        status = rad_stream_sync(cst);
+        if (status < 0) return status;
+
+        const int32_t K = mguard_.n_groups();
+        mguard_shared_row_active_.assign((size_t)n_rows, 0u);
+        mguard_shared_row_group_.assign((size_t)n_rows, -1);
+        mguard_shared_row_gate_.assign((size_t)n_rows, 0.0f);
         r.mguard_step_scores.assign((size_t)n_rows * (size_t)K, std::nanf(""));
         r.mguard_step_rows = n_rows;
-    }
 
-    int64_t n_active = 0;
-    const uint8_t* h_base = static_cast<const uint8_t*>(r.mguard_h_stage);
-    MultilingualGuardState row_states[RAD_SCHED_MAX_SPEC + 1];
+        const uint8_t* h_base = static_cast<const uint8_t*>(r.mguard_h_stage);
+        MultilingualGuardState row_states[RAD_SCHED_MAX_SPEC + 1];
 
-    for (const MguardStepSeq& ms : mguard_step_seqs_) {
-        for (int32_t j = 0; j < ms.n_pos; ++j) {
-            const int32_t row = ms.first_row + j;
-            if (row < 0 || row >= n_rows) continue;
+        for (const MguardStepSeq& ms : mguard_step_seqs_) {
+            for (int32_t j = 0; j < ms.n_pos; ++j) {
+                const int32_t row = ms.first_row + j;
+                if (row < 0 || row >= n_rows) continue;
 
-            float scores[kMultilingualGuardMaxGroups];
-            bool  finite = false;
-            const uint8_t* rp = h_base + (size_t)row * (size_t)row_bytes;
-            if (dtype == RAD_BF16) {
-                finite = mguard_.project_scores_bf16(reinterpret_cast<const uint16_t*>(rp), scores);
-            } else if (dtype == RAD_F32) {
-                finite = mguard_.project_scores(reinterpret_cast<const float*>(rp), scores);
-            } else {
-                finite = mguard_.project_scores_f16(reinterpret_cast<const uint16_t*>(rp), scores);
+                float scores[kMultilingualGuardMaxGroups];
+                bool  finite = false;
+                const uint8_t* rp = h_base + (size_t)row * (size_t)row_bytes;
+                if (dtype == RAD_BF16) {
+                    finite = mguard_.project_scores_bf16(
+                        reinterpret_cast<const uint16_t*>(rp), scores);
+                } else if (dtype == RAD_F32) {
+                    finite = mguard_.project_scores(
+                        reinterpret_cast<const float*>(rp), scores);
+                } else {
+                    finite = mguard_.project_scores_f16(
+                        reinterpret_cast<const uint16_t*>(rp), scores);
+                }
+
+                if (finite) {
+                    std::memcpy(r.mguard_step_scores.data() + (size_t)row * (size_t)K,
+                                scores, (size_t)K * sizeof(float));
+                }
+
+                if (j == 0) {
+                    row_states[0] = ms.committed_state;
+                } else {
+                    const int32_t d = j - 1;
+                    const int32_t p = ms.is_tree ? ms.draft_parent[d] : d;
+                    row_states[j] = (p >= 0 && p < j) ? row_states[p] : row_states[0];
+                }
+                row_states[j].set_schema_suspended(ms.guard1_suspended);
+                row_states[j].set_external_suspended(ms.row_guard2[j] != 0);
+
+                int32_t k_act = -1;
+                float   g     = 0.0f;
+                if (finite) {
+                    mguard_.step_gate_scores(mguard_cfg_, row_states[j], scores, &k_act, &g);
+                }
+                if (k_act >= 0 && g > 0.0f) {
+                    mguard_shared_row_active_[(size_t)row] = 1u;
+                    mguard_shared_row_group_[(size_t)row]  = k_act;
+                    mguard_shared_row_gate_[(size_t)row]   = g;
+                    ++n_active;
+                }
             }
-
-            if (r.index == 0 && finite) {
-                std::memcpy(r.mguard_step_scores.data() + (size_t)row * (size_t)K,
-                            scores, (size_t)K * sizeof(float));
-            }
-
-            if (j == 0) {
-                row_states[0] = ms.committed_state;
-            } else {
-                const int32_t d = j - 1;
-                const int32_t p = ms.is_tree ? ms.draft_parent[d] : d;
-                row_states[j] = (p >= 0 && p < j) ? row_states[p] : row_states[0];
-            }
-            row_states[j].set_schema_suspended(ms.guard1_suspended);
-            row_states[j].set_external_suspended(ms.row_guard2[j] != 0);
-
-            int32_t k_act = -1;
-            float   g     = 0.0f;
-            if (finite) {
-                mguard_.step_gate_scores(mguard_cfg_, row_states[j], scores, &k_act, &g);
-            }
-            if (k_act >= 0 && g > 0.0f) {
-                r.mguard_row_active[(size_t)row] = 1u;
-                r.mguard_row_group[(size_t)row]  = k_act;
-                r.mguard_row_gate[(size_t)row]   = g;
-                ++n_active;
-            }
+        }
+    } else {
+        /* Follower ranks wait for rank 0's authoritative gating decision before any collective. */
+        std::unique_lock<std::mutex> lk(mguard_tp_mu_);
+        mguard_tp_cv_.wait(lk, [this, want_epoch] {
+            return mguard_tp_ready_epoch_ >= want_epoch ||
+                   step_status_.load(std::memory_order_acquire) < 0;
+        });
+        if (mguard_tp_ready_epoch_ < want_epoch) {
+            const int st = step_status_.load(std::memory_order_acquire);
+            return st < 0 ? st : RAD_E_STATE;
         }
     }
 
-    /* Zero-touch fast path for EN / Code / JSON / zh-CN / Guard 1 / Guard 2 steps. */
-    if (n_active == 0) return RAD_OK;
+    if (mguard_shared_status_ < 0) return mguard_shared_status_;
 
-    const int32_t k = std::clamp(mguard_cfg_.top_k, 1, kMultilingualGuardMaxTopK);
+    /* Zero-touch fast path for EN / Code / JSON / zh-CN / Guard 1 / Guard 2 steps. */
+    if (mguard_shared_n_active_ == 0) return RAD_OK;
+
     if (!r.sampler.has_mguard_probe()) return RAD_OK;
+    const int32_t k = (int32_t)std::min<int64_t>(
+        std::clamp(mguard_cfg_.top_k, 1, kMultilingualGuardMaxTopK),
+        r.sampler.mguard_k());
+    if (k <= 0) return RAD_OK;
 
     r.mguard_cand_ids.assign((size_t)n_rows * (size_t)k, -1);
     r.mguard_cand_vals.assign((size_t)n_rows * (size_t)k, -INFINITY);
     RAD_TRY(r.sampler.probe_raw_topk(&r.ctx, r.program.logits_buf, n_rows,
-                                     r.mguard_row_active.data(), k,
+                                     mguard_shared_row_active_.data(), k,
                                      r.mguard_cand_ids.data(), r.mguard_cand_vals.data()));
 
     const SamplerConfig& scfg = r.sampler.config();
@@ -2843,11 +2966,11 @@ int Engine::issue_multilingual_guard(Rank& r, const RadBatch* /*b*/) {
     for (const MguardStepSeq& ms : mguard_step_seqs_) {
         for (int32_t j = 0; j < ms.n_pos; ++j) {
             const int32_t row = ms.first_row + j;
-            if (row < 0 || row >= n_rows || !r.mguard_row_active[(size_t)row]) continue;
+            if (row < 0 || row >= n_rows || !mguard_shared_row_active_[(size_t)row]) continue;
             MultilingualGuardState scratch_st = ms.committed_state;
             mguard_.compute_sparse_biases(
                 mguard_cfg_, scratch_st,
-                r.mguard_row_group[(size_t)row], r.mguard_row_gate[(size_t)row],
+                mguard_shared_row_group_[(size_t)row], mguard_shared_row_gate_[(size_t)row],
                 r.mguard_cand_ids.data() + (size_t)row * (size_t)k,
                 r.mguard_cand_vals.data() + (size_t)row * (size_t)k,
                 k, row, voff, voff + width,
@@ -2865,6 +2988,7 @@ int Engine::issue_multilingual_guard(Rank& r, const RadBatch* /*b*/) {
     }
 
     /* Fallback when sample_logit_bias op is unavailable: finite-only pinned host RMW. */
+    const RadStream cst = r.ctx.stream();
     char* const logits = static_cast<char*>(r.ctx.buf_ptr(r.program.logits_buf));
     if (!logits || width <= 0) return RAD_E_STATE;
     if (n_entries > r.think_exit_cap) {
@@ -2934,7 +3058,7 @@ void Engine::multilingual_guard_commit_step(const StepPlan& plan, const StepOut&
             if (next_r >= 0 && next_r < ms.n_pos) committed_ridx[n_comm++] = next_r;
         }
 
-        MultilingualGuardState& st = it->second;
+        MultilingualGuardState& st = it->second.state;
         for (int32_t c = 0; c < n_comm; ++c) {
             const int32_t ridx = committed_ridx[c];
             const int32_t row  = ms.first_row + ridx;
@@ -3918,7 +4042,7 @@ void Engine::drain_completed() {
     sched_.take_completed(&done_);
     for (uint64_t id : done_) {
         think_exit_force_pos_.erase(id);
-        mguard_states_.erase(id);
+        if (!mguard_states_.empty()) mguard_states_.erase(id);
         for (auto& rk : ranks_) rk->sampler.end_request(id);
     }
 }

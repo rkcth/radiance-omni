@@ -7,14 +7,17 @@
 #include "runtime/ctx.h"
 #include "sample/multilingual_guard.h"
 #include "sample/sampler.h"
+#include "util/simd.h"
 
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <new>
 #include <sys/stat.h>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -36,15 +39,31 @@ struct NoAllocScope {
 
 } /* anonymous namespace */
 
-__attribute__((noinline)) void* operator new(std::size_t n) {
+/* Complete ASan-safe global operator new/delete replacement set (matching tests/sched_test.cpp). */
+#if defined(__GNUC__) && !defined(__clang__)
+#  pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
+
+void* operator new(std::size_t n) {
     if (g_track_alloc.load(std::memory_order_acquire) > 0)
         g_alloc_count.fetch_add(1, std::memory_order_relaxed);
-    void* p = std::malloc(n == 0 ? 1 : n);
+    void* p = std::malloc(n ? n : 1);
     if (!p) throw std::bad_alloc();
     return p;
 }
-__attribute__((noinline)) void operator delete(void* p) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void* operator new[](std::size_t n) { return operator new(n); }
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+    if (g_track_alloc.load(std::memory_order_acquire) > 0)
+        g_alloc_count.fetch_add(1, std::memory_order_relaxed);
+    return std::malloc(n ? n : 1);
+}
+void* operator new[](std::size_t n, const std::nothrow_t& t) noexcept { return operator new(n, t); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 namespace rad {
 namespace {
@@ -60,6 +79,24 @@ inline uint16_t f32_to_bf16_bits(float f) {
     const uint32_t lsb = (u >> 16) & 1u;
     u += 0x7FFFu + lsb;
     return (uint16_t)(u >> 16);
+}
+
+inline uint16_t f32_to_f16_bits(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    const uint16_t sign = (uint16_t)((u >> 16) & 0x8000u);
+    const int32_t  exp  = (int32_t)((u >> 23) & 0xFFu) - 127;
+    const uint32_t mant = u & 0x007FFFFFu;
+    if (exp == 128) return (uint16_t)(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+    if (exp > 15)   return (uint16_t)(sign | 0x7C00u);
+    if (exp >= -14) {
+        return (uint16_t)(sign | ((uint16_t)(exp + 15) << 10) | (uint16_t)(mant >> 13));
+    }
+    if (exp >= -24) {
+        const uint32_t m = (mant | 0x00800000u) >> (uint32_t)(-14 - exp + 13);
+        return (uint16_t)(sign | (uint16_t)m);
+    }
+    return sign;
 }
 
 inline void write_u16_le(std::vector<uint8_t>& out, uint16_t v) {
@@ -98,7 +135,7 @@ struct SyntheticFixture {
     static std::vector<uint8_t> build_bytes(uint32_t version = 1, uint32_t flags = 0,
                                             float tau_on = 0.42f, float tau_off = 0.22f,
                                             float scale_width = 0.25f, float margin_lo = 2.5f,
-                                            float margin_hi = 3.5f, float ema_alpha = 0.50f) {
+                                            float margin_hi = 3.5f, float ema_alpha = 0.35f) {
         std::vector<uint8_t> buf;
         buf.reserve(64 + K * D * 2 + V + U * K * 2);
         const char magic[8] = { 'Q', '4', 'M', 'G', '0', '0', '0', '1' };
@@ -151,17 +188,59 @@ struct SyntheticFixture {
         }
         return buf;
     }
+
+    static std::vector<uint8_t> build_custom_shape(uint32_t K_c, uint32_t D_c) {
+        std::vector<uint8_t> buf;
+        const uint32_t V_c = 16, U_c = 2;
+        const char magic[8] = { 'Q', '4', 'M', 'G', '0', '0', '0', '1' };
+        buf.insert(buf.end(), magic, magic + 8);
+        write_u32_le(buf, 1);
+        write_u32_le(buf, K_c);
+        write_u32_le(buf, D_c);
+        write_u32_le(buf, V_c);
+        write_u32_le(buf, U_c);
+        write_u32_le(buf, 0);
+        write_f32_le(buf, 0.42f);
+        write_f32_le(buf, 0.22f);
+        write_f32_le(buf, 0.25f);
+        write_f32_le(buf, 2.5f);
+        write_f32_le(buf, 3.5f);
+        write_f32_le(buf, 0.35f);
+        for (int i = 0; i < 8; ++i) buf.push_back(0);
+        for (uint32_t k = 0; k < K_c; ++k) {
+            for (uint32_t d = 0; d < D_c; ++d) {
+                const float v = ((float)((k * 17u + d * 13u) % 29u) - 14.0f) * 0.0625f;
+                write_u16_le(buf, f32_to_bf16_bits(v));
+            }
+        }
+        for (uint32_t t = 0; t < V_c; ++t) buf.push_back((uint8_t)(t & 1u));
+        for (uint32_t c = 0; c < U_c; ++c) {
+            for (uint32_t k = 0; k < K_c; ++k) {
+                write_u16_le(buf, f32_to_bf16_bits(c == 0 ? -4.0f : 0.0f));
+            }
+        }
+        return buf;
+    }
 };
 
 static bool file_exists(const char* p) {
     struct stat st{};
-    return ::stat(p, &st) == 0 && S_ISREG(st.st_mode);
+    return p && *p && ::stat(p, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-/* ------------------------------------------------------------------ 1. Validation & Security */
+static bool write_file_bytes(const std::string& path, const std::vector<uint8_t>& data) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const size_t nw = data.empty() ? 0 : std::fwrite(data.data(), 1, data.size(), f);
+    std::fclose(f);
+    return nw == data.size();
+}
+
+/* ------------------------------------------------------------------ 1. Validation & Disk Load */
 
 TEST(binary_loader_rejects_corrupted_truncated_and_nan_artifacts) {
-    const std::vector<uint8_t> good = SyntheticFixture::build_bytes();
+    const std::vector<uint8_t> good =
+        SyntheticFixture::build_bytes(1, 0, 0.43f, 0.21f, 0.27f, 2.4f, 3.6f, 0.37f);
     MultilingualGuard g;
     std::string why;
     CHECK_EQ(g.load_memory(good.data(), good.size(), "good", &why), RAD_OK);
@@ -174,38 +253,67 @@ TEST(binary_loader_rejects_corrupted_truncated_and_nan_artifacts) {
     CHECK(g.is_true_native_class(1));
     CHECK(g.is_non_ascii_script_class(0));
 
-    /* Bad magic */
+    /* Verify header_config() preserves all 6 calibrated header hyperparameters verbatim. */
+    const MultilingualGuardConfig hcfg = g.header_config();
+    CHECK_NEAR(hcfg.tau_on,      0.43f, 1e-6f);
+    CHECK_NEAR(hcfg.tau_off,     0.21f, 1e-6f);
+    CHECK_NEAR(hcfg.scale_width, 0.27f, 1e-6f);
+    CHECK_NEAR(hcfg.margin_lo,   2.4f,  1e-6f);
+    CHECK_NEAR(hcfg.margin_hi,   3.6f,  1e-6f);
+    CHECK_NEAR(hcfg.ema_alpha,   0.37f, 1e-6f);
+    CHECK_EQ(hcfg.native_prob_min, 0.0f); /* Default OFF (matches proven guard_core.py) */
+
+    /* Self-contained disk load() test using radtest::tmpdir(). */
+    {
+        const std::string dir = radtest::tmpdir();
+        const std::string ok_path = radtest::tmp_path("mguard_valid.bin");
+        const std::string tr_path = radtest::tmp_path("mguard_trunc.bin");
+        CHECK(write_file_bytes(ok_path, good));
+        auto trunc = good;
+        trunc.pop_back();
+        CHECK(write_file_bytes(tr_path, trunc));
+
+        MultilingualGuard gd;
+        CHECK_EQ(gd.load(ok_path, &why), RAD_OK);
+        CHECK(gd.loaded());
+        CHECK_EQ(gd.file_bytes(), good.size());
+        CHECK_NEAR(gd.header_config().tau_on, 0.43f, 1e-6f);
+
+        CHECK_EQ(gd.load(tr_path, &why), (int)RAD_E_FORMAT);
+        CHECK(!gd.loaded());
+        CHECK_EQ(gd.load(dir, &why), (int)RAD_E_INVAL);
+        CHECK_EQ(gd.load(dir + "/missing.bin", &why), (int)RAD_E_IO);
+    }
+
+    /* Bad magic, version, flags, non-zero pad bytes */
     {
         auto b = good;
         b[0] = 'X';
         CHECK_EQ(g.load_memory(b.data(), b.size(), "bad_magic", &why), (int)RAD_E_FORMAT);
         CHECK(!g.loaded());
     }
-    /* Bad version */
     {
         auto b = SyntheticFixture::build_bytes(/*version=*/2);
         CHECK_EQ(g.load_memory(b.data(), b.size(), "bad_ver", &why), (int)RAD_E_FORMAT);
     }
-    /* Non-zero flags */
     {
         auto b = SyntheticFixture::build_bytes(/*version=*/1, /*flags=*/1);
         CHECK_EQ(g.load_memory(b.data(), b.size(), "bad_flags", &why), (int)RAD_E_FORMAT);
     }
-    /* Truncated header */
     {
-        CHECK_EQ(g.load_memory(good.data(), 32, "trunc_hdr", &why), (int)RAD_E_FORMAT);
+        auto b = good;
+        b[60] = 0x01; /* non-zero reserved pad byte */
+        CHECK_EQ(g.load_memory(b.data(), b.size(), "bad_pad", &why), (int)RAD_E_FORMAT);
     }
-    /* Truncated payload (-1 byte) */
-    {
-        CHECK_EQ(g.load_memory(good.data(), good.size() - 1, "trunc_pay", &why), (int)RAD_E_FORMAT);
-    }
-    /* Trailing garbage (+1 byte) */
+    /* Truncated header, truncated payload, trailing garbage */
+    CHECK_EQ(g.load_memory(good.data(), 32, "trunc_hdr", &why), (int)RAD_E_FORMAT);
+    CHECK_EQ(g.load_memory(good.data(), good.size() - 1, "trunc_pay", &why), (int)RAD_E_FORMAT);
     {
         auto b = good;
         b.push_back(0);
         CHECK_EQ(g.load_memory(b.data(), b.size(), "extra_byte", &why), (int)RAD_E_FORMAT);
     }
-    /* Invalid header floats (NaN, tau_on < tau_off, scale_width <= 0) */
+    /* Invalid header floats */
     {
         auto b = SyntheticFixture::build_bytes(1, 0, std::nanf(""), 0.22f, 0.25f);
         CHECK_EQ(g.load_memory(b.data(), b.size(), "nan_hdr", &why), (int)RAD_E_FORMAT);
@@ -257,18 +365,88 @@ TEST(binary_loader_rejects_corrupted_truncated_and_nan_artifacts) {
         b[lut_off + 1] = (uint8_t)(pos >> 8);
         CHECK_EQ(g.load_memory(b.data(), b.size(), "pos_lut", &why), (int)RAD_E_FORMAT);
     }
-    /* Non-existent file & directory rejected */
-    CHECK_EQ(g.load("/nonexistent/path/qwen4_multilingual_guard_v1.bin", &why), (int)RAD_E_IO);
-    CHECK_EQ(g.load("/tmp", &why), (int)RAD_E_INVAL);
 }
 
-/* ------------------------------------------------------------------ 2. Inactive & Non-Inversion */
+/* ------------------------------------------------------------------ 2. F16 & Cross-ISA Parity */
+
+TEST(projection_f16_and_cross_isa_simd_levels_agree_on_non_aligned_shapes) {
+    /* Non-multiple-of-4 K=7 and non-multiple-of-16 D=23 exercises every SIMD & tail loop. */
+    const auto bytes = SyntheticFixture::build_custom_shape(7, 23);
+    MultilingualGuard g;
+    CHECK_EQ(g.load_memory(bytes.data(), bytes.size(), "non_aligned"), RAD_OK);
+
+    /* Include normals, negative zero, and subnormal values in F16. */
+    std::vector<float>    h_f32(23, 0.0f);
+    std::vector<uint16_t> h_f16(23, 0);
+    std::vector<uint16_t> h_bf16(23, 0);
+    for (int d = 0; d < 23; ++d) {
+        if (d == 0) {
+            h_f16[d] = 0x8000u; /* -0.0f */
+            h_f32[d] = -0.0f;
+        } else if (d == 1) {
+            h_f16[d] = 0x0001u; /* smallest positive F16 subnormal: 2^-24 */
+            h_f32[d] = std::ldexp(1.0f, -24);
+        } else if (d == 2) {
+            h_f16[d] = 0x800Au; /* negative F16 subnormal: -10 * 2^-24 */
+            h_f32[d] = -std::ldexp(10.0f, -24);
+        } else {
+            const float v = ((float)((d * 7) % 15) - 7.0f) * 0.125f;
+            h_f16[d] = f32_to_f16_bits(v);
+            h_f32[d] = v;
+        }
+        h_bf16[d] = f32_to_bf16_bits(h_f32[d]);
+    }
+
+    /* Reference scalar projection. */
+    const int orig_lvl = simd::level();
+    simd::force_level(simd::kScalar);
+    float ref_f32[kMultilingualGuardMaxGroups]{};
+    float ref_f16[kMultilingualGuardMaxGroups]{};
+    CHECK(g.project_scores(h_f32.data(), ref_f32));
+    CHECK(g.project_scores_f16(h_f16.data(), ref_f16));
+    for (int k = 0; k < 7; ++k) {
+        CHECK_NEAR(ref_f16[k], ref_f32[k], 1e-5f);
+    }
+
+    /* Non-finite F16 (NaN / Inf) fails closed cleanly. */
+    {
+        auto h_nan = h_f16;
+        h_nan[3] = 0x7E00u; /* F16 qNaN */
+        float sc[kMultilingualGuardMaxGroups]{};
+        CHECK(!g.project_scores_f16(h_nan.data(), sc));
+    }
+    {
+        auto h_inf = h_f16;
+        h_inf[3] = 0x7C00u; /* F16 +Inf */
+        float sc[kMultilingualGuardMaxGroups]{};
+        CHECK(!g.project_scores_f16(h_inf.data(), sc));
+    }
+
+    /* Force every supported SIMD level (kScalar, kAvx2, kAvx512) and verify parity. */
+    for (int lvl : { (int)simd::kScalar, (int)simd::kAvx2, (int)simd::kAvx512 }) {
+        simd::force_level(lvl);
+        float sc_f32[kMultilingualGuardMaxGroups]{};
+        float sc_bf16[kMultilingualGuardMaxGroups]{};
+        float sc_f16[kMultilingualGuardMaxGroups]{};
+        CHECK(g.project_scores(h_f32.data(), sc_f32));
+        CHECK(g.project_scores_bf16(h_bf16.data(), sc_bf16));
+        CHECK(g.project_scores_f16(h_f16.data(), sc_f16));
+        for (int k = 0; k < 7; ++k) {
+            CHECK_NEAR(sc_f32[k], ref_f32[k], 1e-5f);
+            CHECK_NEAR(sc_f16[k], ref_f32[k], 1e-5f);
+            CHECK_NEAR(sc_bf16[k], ref_f32[k], 1e-3f);
+        }
+    }
+    simd::force_level(orig_lvl);
+}
+
+/* ------------------------------------------------------------------ 3. Inactive & Non-Inversion */
 
 TEST(inactive_negative_projection_and_guard1_guard2_produce_exact_zero_delta) {
     const auto bytes = SyntheticFixture::build_bytes();
     MultilingualGuard g;
     CHECK_EQ(g.load_memory(bytes.data(), bytes.size(), "syn"), RAD_OK);
-    const MultilingualGuardConfig cfg{};
+    const MultilingualGuardConfig cfg = g.header_config();
 
     std::vector<float> base_logits(SyntheticFixture::V, 0.0f);
     base_logits[0]  = 10.0f; /* Hanzi */
@@ -325,7 +503,6 @@ TEST(inactive_negative_projection_and_guard1_guard2_produce_exact_zero_delta) {
         MultilingualGuardState st;
         const float h_ko[8] = { 1.0f, 0.0f, 0.0f, 0, 0, 0, 0, 0 };
 
-        /* Open ``` across two chunks: "`" + "``python\n" */
         st.observe_generated_text("Here is code:\n`");
         CHECK(!st.in_code_fence);
         st.observe_generated_text("``python\nx = 1\n");
@@ -334,12 +511,10 @@ TEST(inactive_negative_projection_and_guard1_guard2_produce_exact_zero_delta) {
         CHECK_EQ(g.apply_to_logits(cfg, st, logits.data(), (int64_t)logits.size(), h_ko), 0);
         CHECK(logits == base_logits);
 
-        /* Close fence -> guard resumes cleanly! */
         st.observe_generated_text("```\nDone.");
         CHECK(!st.in_code_fence);
         CHECK(g.apply_to_logits(cfg, st, logits.data(), (int64_t)logits.size(), h_ko) > 0);
 
-        /* Open <tool_call> across split tokens -> auto-zeros! */
         st.observe_generated_text("<tool_");
         CHECK(!st.in_tool_call);
         st.observe_generated_text("call>{\"name\":\"f\"}");
@@ -348,21 +523,20 @@ TEST(inactive_negative_projection_and_guard1_guard2_produce_exact_zero_delta) {
         CHECK_EQ(g.apply_to_logits(cfg, st, logits.data(), (int64_t)logits.size(), h_ko), 0);
         CHECK(logits == base_logits);
 
-        /* Close </tool_call> -> resumes! */
         st.observe_generated_text("</tool_call>");
         CHECK(!st.in_tool_call);
         CHECK(g.apply_to_logits(cfg, st, logits.data(), (int64_t)logits.size(), h_ko) > 0);
     }
 }
 
-/* ------------------------------------------------------------------ 3. Rank-2 Margin Tie-Breaker */
+/* ------------------------------------------------------------------ 4. Rank-2 Margin & Sharding */
 
 TEST(rank2_true_native_margin_suppresses_leaks_and_preserves_intentional_translations) {
     const auto bytes = SyntheticFixture::build_bytes();
     MultilingualGuard g;
     CHECK_EQ(g.load_memory(bytes.data(), bytes.size(), "syn"), RAD_OK);
-    const MultilingualGuardConfig cfg{};
-    const float h_ko[8] = { 1.0f, 0.0f, 0.0f, 0, 0, 0, 0, 0 }; /* saturates g = 1.0 for group 0 (ko) */
+    const MultilingualGuardConfig cfg = g.header_config(); /* native_prob_min == 0.0f by default */
+    const float h_ko[8] = { 1.0f, 0.0f, 0.0f, 0, 0, 0, 0, 0 };
 
     /* (a) Leaking Hanzi top-1 (10.0) with competitive Korean rank-2 (8.5, gap = 1.5 <= 2.5):
      * MUST suppress Hanzi by -4.8125 so Korean token 16 wins! */
@@ -375,28 +549,34 @@ TEST(rank2_true_native_margin_suppresses_leaks_and_preserves_intentional_transla
         const int32_t mod = g.apply_to_logits(cfg, st, logits.data(), (int64_t)logits.size(), h_ko);
         CHECK(mod >= 1);
         CHECK_NEAR(logits[0], 10.0f - 4.8125f, 1e-4f);
-        CHECK_EQ(logits[16], 8.5f);  /* Korean untouched */
-        CHECK_EQ(logits[56], 9.5f);  /* Neutral untouched */
+        CHECK_EQ(logits[16], 8.5f);
+        CHECK_EQ(logits[56], 9.5f);
         CHECK_EQ(st.top1_flips, (uint64_t)1);
     }
 
-    /* (b) Intentional Hanzi translation: Hanzi top-1 (12.0), best Korean token at 7.0
-     * (gap = 5.0 >= 3.5, P_native = 0.0067 < 0.05) -> MUST ABSTAIN (exact 0 delta)! */
+    /* (b) Intentional Hanzi translation: Hanzi top-1 (10.0) vs cluster of 4 Korean tokens at 6.0
+     * (gap = 4.0 >= margin_hi=3.5). With default native_prob_min=0.0f -> MUST ABSTAIN! */
     {
         MultilingualGuardState st;
-        std::vector<float> logits(SyntheticFixture::V, -20.0f);
-        logits[0]  = 12.0f; /* Intentional Hanzi */
-        logits[16] = 7.0f;  /* Distant Korean */
-        logits[56] = 11.5f; /* Neutral punct close to top-1 MUST NOT count as true-native! */
-        const auto ref = logits;
-        const int32_t mod = g.apply_to_logits(cfg, st, logits.data(), (int64_t)logits.size(), h_ko);
-        CHECK_EQ(mod, 0);
-        CHECK(logits == ref);
+        const int32_t ids[6]  = { 0, 16, 17, 18, 19, 56 };
+        float         vals[6] = { 10.0f, 6.0f, 6.0f, 6.0f, 6.0f, 9.5f };
+        CHECK_EQ(g.apply_to_candidates(cfg, st, 0, 1.0f, ids, vals, 6), 0);
+        CHECK_EQ(vals[0], 10.0f);
         CHECK_EQ(st.steps_margin_abstained, (uint64_t)1);
     }
 
-    /* (c) Intentional foreign token with ONLY neutral punctuation in top-K (zero true-native
-     * tokens) -> MUST ABSTAIN (exact 0 delta)! */
+    /* (c) Opt-in native_prob_min=0.05f triggers when cluster probability mass >= 5%. */
+    {
+        MultilingualGuardConfig prob_cfg = cfg;
+        prob_cfg.native_prob_min = 0.05f;
+        MultilingualGuardState st;
+        const int32_t ids[5]  = { 0, 16, 17, 18, 19 };
+        float         vals[5] = { 10.0f, 6.4f, 6.4f, 6.4f, 6.4f }; /* P_native ~= 0.098 >= 0.05 */
+        CHECK_EQ(g.apply_to_candidates(prob_cfg, st, 0, 1.0f, ids, vals, 5), 1);
+        CHECK_NEAR(vals[0], 10.0f - 4.8125f, 1e-4f);
+    }
+
+    /* (d) Intentional foreign token with ONLY neutral punctuation in top-K -> MUST ABSTAIN! */
     {
         MultilingualGuardState st;
         const int32_t ids[3]  = { 0, 56, 57 };
@@ -406,30 +586,47 @@ TEST(rank2_true_native_margin_suppresses_leaks_and_preserves_intentional_transla
         CHECK_EQ(st.steps_margin_abstained, (uint64_t)1);
     }
 
-    /* (d) Smooth taper in (margin_lo=2.5, margin_hi=3.5) when P_native < 0.05:
-     * gap = 3.0 -> w_margin = 0.5, unless P_native >= 0.05; test with native_prob_min=0 to
-     * verify exact linear taper, then test P_native >= 0.05 cluster activation! */
+    /* (e) Smooth linear taper in (margin_lo=2.5, margin_hi=3.5) and logit_scale != 1.0f! */
     {
-        MultilingualGuardConfig taper_cfg = cfg;
-        taper_cfg.native_prob_min = 0.0f;
         MultilingualGuardState st;
         const int32_t ids[2]  = { 0, 16 };
-        float         vals[2] = { 10.0f, 7.0f }; /* gap = 3.0 -> w = 0.5 */
-        CHECK_EQ(g.apply_to_candidates(taper_cfg, st, 0, 1.0f, ids, vals, 2), 1);
-        CHECK_NEAR(vals[0], 10.0f - 0.5f * 4.8125f, 1e-4f);
-        CHECK_EQ(vals[1], 7.0f);
-    }
-    {
-        /* Cluster of 4 competitive Korean tokens at 10.0 - 3.6 = 6.4 -> gap=3.6 >= 3.5,
-         * but combined P_native = 4*exp(-3.6)/(1 + 4*exp(-3.6)) ~= 0.098 >= 0.05 -> fires! */
-        MultilingualGuardState st;
-        const int32_t ids[5]  = { 0, 16, 17, 18, 19 };
-        float         vals[5] = { 10.0f, 6.4f, 6.4f, 6.4f, 6.4f };
-        CHECK_EQ(g.apply_to_candidates(cfg, st, 0, 1.0f, ids, vals, 5), 1);
-        CHECK_NEAR(vals[0], 10.0f - 4.8125f, 1e-4f);
+        /* Scaled logits at temp = 0.5 (raw_z = val * 0.5): raw 10.0 vs 7.0 -> gap = 3.0 -> w = 0.5.
+         * Delta in scaled space = (0.5 * -4.8125) / 0.5 = -4.8125! */
+        float vals[2] = { 20.0f, 14.0f };
+        CHECK_EQ(g.apply_to_candidates(cfg, st, 0, 1.0f, ids, vals, 2, /*logit_scale=*/0.5f), 1);
+        CHECK_NEAR(vals[0], 20.0f - 4.8125f, 1e-4f);
+        CHECK_EQ(vals[1], 14.0f);
+
+        /* At temp = 2.0 (raw_z = val * 2.0): raw 10.0 vs 8.0 -> gap = 2.0 <= 2.5 -> w = 1.0.
+         * Delta in scaled space = -4.8125 / 2.0 = -2.40625! */
+        float vals2[2] = { 5.0f, 4.0f };
+        CHECK_EQ(g.apply_to_candidates(cfg, st, 0, 1.0f, ids, vals2, 2, /*logit_scale=*/2.0f), 1);
+        CHECK_NEAR(vals2[0], 5.0f - 4.8125f / 2.0f, 1e-4f);
     }
 
-    /* (e) Prompt-script relaxation: prompt in Korean (3 tokens) quoting 1 Russian token relaxes
+    /* (f) Vocab-sharded compute_sparse_biases: global top-K has Hanzi 0 (shard 0), Korean 16
+     * (shard 0), and Japanese 34 (shard 1). Each shard receives ONLY its own local columns! */
+    {
+        const int32_t ids[3]  = { 0, 16, 34 };
+        const float   vals[3] = { 10.0f, 8.5f, 8.0f }; /* gap = 1.5 <= 2.5 -> both 0 & 34 penalized */
+        MultilingualGuardState st0, st1;
+        std::vector<int32_t> p0, p1;
+        std::vector<float>   v0, v1;
+        /* Rank 0 owns [0, 32), Rank 1 owns [32, 64). */
+        CHECK_EQ(g.compute_sparse_biases(cfg, st0, 0, 1.0f, ids, vals, 3, /*row=*/1,
+                                         0, 32, &p0, &v0), 2);
+        CHECK_EQ(g.compute_sparse_biases(cfg, st1, 0, 1.0f, ids, vals, 3, /*row=*/1,
+                                         32, 64, &p1, &v1), 2);
+        CHECK_EQ(v0.size(), (size_t)1);
+        CHECK_EQ(p0[0], 1);  CHECK_EQ(p0[1], 0); /* local col 0 on shard 0 */
+        CHECK_NEAR(v0[0], -4.8125f, 1e-4f);
+
+        CHECK_EQ(v1.size(), (size_t)1);
+        CHECK_EQ(p1[0], 1);  CHECK_EQ(p1[1], 2); /* global 34 - vocab_off 32 = local col 2 */
+        CHECK_NEAR(v1[0], -4.8125f, 1e-4f);
+    }
+
+    /* (g) Prompt-script relaxation: prompt in Korean (3 tokens) quoting 1 Russian token relaxes
      * Russian class 3 while still suppressing unquoted Hanzi class 0! */
     {
         MultilingualGuardConfig pr_cfg = cfg;
@@ -437,26 +634,26 @@ TEST(rank2_true_native_margin_suppresses_leaks_and_preserves_intentional_transla
         MultilingualGuardState st;
         const int32_t prompt[4] = { 16, 17, 18, 48 }; /* 3x ko (cls 1), 1x ru (cls 3) */
         st.init_prompt_relax(g, prompt, 4);
-        CHECK(!st.is_prompt_relaxed(1)); /* dominant ko not relaxed */
-        CHECK(st.is_prompt_relaxed(3));  /* minority quoted ru relaxed */
-        CHECK(!st.is_prompt_relaxed(0)); /* unquoted Hanzi NOT relaxed */
+        CHECK(!st.is_prompt_relaxed(1));
+        CHECK(st.is_prompt_relaxed(3));
+        CHECK(!st.is_prompt_relaxed(0));
 
         const int32_t ids[3]  = { 16, 48, 0 };
         float         vals[3] = { 10.0f, 9.0f, 8.5f };
         CHECK_EQ(g.apply_to_candidates(pr_cfg, st, 0, 1.0f, ids, vals, 3), 1);
-        CHECK_EQ(vals[0], 10.0f);                 /* Korean untouched */
-        CHECK_EQ(vals[1], 9.0f);                  /* Prompt-quoted Russian relaxed! */
-        CHECK_NEAR(vals[2], 8.5f - 4.8125f, 1e-4f); /* Unquoted Hanzi still damped! */
+        CHECK_EQ(vals[0], 10.0f);
+        CHECK_EQ(vals[1], 9.0f);
+        CHECK_NEAR(vals[2], 8.5f - 4.8125f, 1e-4f);
     }
 }
 
-/* ------------------------------------------------------------------ 4. Hysteresis & Zero-Alloc */
+/* ------------------------------------------------------------------ 5. Hysteresis & Zero-Alloc */
 
 TEST(hysteresis_latch_switch_and_zero_hotpath_allocations) {
-    const auto bytes = SyntheticFixture::build_bytes();
+    const auto bytes = SyntheticFixture::build_bytes(1, 0, 0.42f, 0.22f, 0.25f, 2.5f, 3.5f, 0.50f);
     MultilingualGuard g;
     CHECK_EQ(g.load_memory(bytes.data(), bytes.size(), "syn"), RAD_OK);
-    const MultilingualGuardConfig cfg{}; /* tau_on=0.42, tau_off=0.22, width=0.25, ema=0.50 */
+    const MultilingualGuardConfig cfg = g.header_config(); /* tau_on=0.42, tau_off=0.22, width=0.25, ema=0.50 */
 
     MultilingualGuardState st;
     int32_t k_act = -1;
@@ -472,17 +669,29 @@ TEST(hysteresis_latch_switch_and_zero_hotpath_allocations) {
     const float h2[8] = { 0.65f, 0, 0, 0, 0, 0, 0, 0 };
     g.step_gate(cfg, st, h2, &k_act, &gate);
     CHECK_EQ(k_act, 0);
-    CHECK_NEAR(gate, 1.0f, 1e-5f); /* (0.50 - 0.22)/0.25 = 1.12 -> clamped to 1.0 */
+    CHECK_NEAR(gate, 1.0f, 1e-5f);
 
-    /* Step 3: dip to 0.14 -> EMA = 0.5*0.50 + 0.5*0.14 = 0.32 >= tau_off (0.22) -> stays latched! */
-    const float h3[8] = { 0.14f, 0, 0, 0, 0, 0, 0, 0 };
-    g.step_gate(cfg, st, h3, &k_act, &gate);
+    /* Step 3 (switch_hysteresis block): challenger group 1 reaches EMA=0.55 vs cur=0.50 (margin
+     * 0.05 <= switch_hysteresis=0.10) -> MUST STAY on group 0! */
+    const float h_weak_ch[8] = { 0.50f, 1.10f, 0, 0, 0, 0, 0, 0 };
+    g.step_gate(cfg, st, h_weak_ch, &k_act, &gate);
     CHECK_EQ(k_act, 0);
-    CHECK_NEAR(gate, (0.32f - 0.22f) / 0.25f, 1e-4f);
 
-    /* Step 4: drop below tau_off: 0.5*0.32 + 0.5*0.0 = 0.16 < 0.22 -> unlatches! */
-    const float h4[8] = { 0.0f, 0, 0, 0, 0, 0, 0, 0 };
-    g.step_gate(cfg, st, h4, &k_act, &gate);
+    /* Step 4 (switch_hysteresis switch): challenger group 1 reaches EMA=0.775 vs cur=0.45
+     * (margin 0.325 > 0.10 and >= tau_on) -> MUST SWITCH to group 1! */
+    const float h_strong_ch[8] = { 0.40f, 1.00f, 0, 0, 0, 0, 0, 0 };
+    g.step_gate(cfg, st, h_strong_ch, &k_act, &gate);
+    CHECK_EQ(k_act, 1);
+    CHECK_NEAR(gate, 1.0f, 1e-5f);
+
+    /* Step 5: dip group 1 to 0.3875 >= tau_off (0.22) -> stays latched on group 1! */
+    const float h_dip[8] = { 0.0f, 0.0f, 0, 0, 0, 0, 0, 0 };
+    g.step_gate(cfg, st, h_dip, &k_act, &gate);
+    CHECK_EQ(k_act, 1);
+    CHECK_NEAR(gate, (0.3875f - 0.22f) / 0.25f, 1e-4f);
+
+    /* Step 6: drop group 1 to 0.19375 < tau_off (0.22) -> unlatches! */
+    g.step_gate(cfg, st, h_dip, &k_act, &gate);
     CHECK_EQ(k_act, -1);
     CHECK_EQ(gate, 0.0f);
 
@@ -497,7 +706,11 @@ TEST(hysteresis_latch_switch_and_zero_hotpath_allocations) {
     const int32_t cids[2] = { 0, 16 };
     float         cvals[2] = { 10.0f, 9.0f };
     uint16_t      h_bf16[8];
-    for (int i = 0; i < 8; ++i) h_bf16[i] = f32_to_bf16_bits(h2[i]);
+    uint16_t      h_f16[8];
+    for (int i = 0; i < 8; ++i) {
+        h_bf16[i] = f32_to_bf16_bits(h2[i]);
+        h_f16[i]  = f32_to_f16_bits(h2[i]);
+    }
 
     {
         NoAllocScope guard_alloc;
@@ -508,7 +721,9 @@ TEST(hysteresis_latch_switch_and_zero_hotpath_allocations) {
             cvals[1] = 9.0f;
             pairs.clear();
             vals.clear();
+            float scores[kMultilingualGuardMaxGroups];
             st.observe_generated_text("hello");
+            g.project_scores_f16(h_f16, scores);
             g.step_gate(cfg, st, h2, &k_act, &gate);
             g.step_gate_bf16(cfg, st, h_bf16, &k_act, &gate);
             g.apply_to_logits(cfg, st, logits.data(), (int64_t)logits.size(), h2);
@@ -519,12 +734,14 @@ TEST(hysteresis_latch_switch_and_zero_hotpath_allocations) {
     }
 }
 
-/* ------------------------------------------------------------------ 5. Real Qwen4 Artifact */
+/* ------------------------------------------------------------------ 6. Real Qwen4 Artifact */
 
 TEST(real_qwen4_multilingual_guard_v1_artifact_loads_and_executes_fast) {
-    const char* path =
-        "/srv/ai/radiance-tests/inkling-official-586-development/qwen4_hats_v3/multilingual_guard/"
-        "qwen4_multilingual_guard_v1.bin";
+    const char* env_path = std::getenv("RAD_TEST_MGUARD_BIN");
+    const char* path = (env_path && *env_path)
+        ? env_path
+        : "/srv/ai/radiance-tests/inkling-official-586-development/qwen4_hats_v3/multilingual_guard/"
+          "qwen4_multilingual_guard_v1.bin";
     if (!file_exists(path)) {
         RAD_INFO("skipping real artifact check (not present at %s)", path);
         return;
@@ -541,8 +758,7 @@ TEST(real_qwen4_multilingual_guard_v1_artifact_loads_and_executes_fast) {
     CHECK_EQ(g.n_classes(), 41);
     CHECK_EQ(g.file_bytes(), (size_t)369546);
 
-    /* Verify BF16 and F32 projections agree identically on a BF16-quantized vector aligned with
-     * group 15 (ko), scaled so exact dot(A[15], h) ~= 0.85f. */
+    /* Verify BF16 and F32 projections agree on a vector aligned with group 15 (ko). */
     double norm2 = 0.0;
     for (int32_t d = 0; d < g.d_model(); ++d) {
         const double a = (double)g.a_proj()[15u * (size_t)g.d_model() + (size_t)d];
@@ -553,7 +769,7 @@ TEST(real_qwen4_multilingual_guard_v1_artifact_loads_and_executes_fast) {
     std::vector<uint16_t> h_bf16((size_t)g.d_model());
     std::vector<float>    h_f32((size_t)g.d_model());
     for (int32_t d = 0; d < g.d_model(); ++d) {
-        const float v = g.a_proj()[15u * (size_t)g.d_model() + (size_t)d] * scale; /* group 15 = ko */
+        const float v = g.a_proj()[15u * (size_t)g.d_model() + (size_t)d] * scale;
         h_bf16[(size_t)d] = f32_to_bf16_bits(v);
         uint32_t bits = (uint32_t)h_bf16[(size_t)d] << 16;
         std::memcpy(&h_f32[(size_t)d], &bits, 4);
@@ -567,9 +783,8 @@ TEST(real_qwen4_multilingual_guard_v1_artifact_loads_and_executes_fast) {
     }
     CHECK(s_f32[15] > 0.5f);
 
-    /* Verify zero allocations + latency on real 29x2048 artifact (BF16 projection + gate). */
-    MultilingualGuardConfig cfg{};
-    MultilingualGuardState  st;
+    const MultilingualGuardConfig cfg = g.header_config();
+    MultilingualGuardState st;
     int32_t k_act = -1;
     float   gate  = 0.0f;
     const auto t0 = std::chrono::steady_clock::now();
@@ -587,23 +802,25 @@ TEST(real_qwen4_multilingual_guard_v1_artifact_loads_and_executes_fast) {
     RAD_INFO("qwen4_multilingual_guard_v1.bin: step_gate_bf16 avg = %.2f us/step (K=29, D=2048)", us);
 }
 
-/* ------------------------------------------------------------------ 6. Builder & Sampler E2E */
+/* ------------------------------------------------------------------ 7. Builder & Sampler E2E */
 
-TEST(builder_keep_logits_hidden_is_opt_in_and_extends_liveness_only_when_enabled) {
+TEST(builder_keep_logits_hidden_is_opt_in_and_plan_level_consistent) {
     Registry reg;
     if (reg.load_plugin(home() + "/kernels/libref.so", 0) < 0)
         ARTIFACT_MISSING(home() + "/kernels/libref.so");
 
-    auto run_build = [&](bool keep_hidden) {
+    auto run_build = [&](bool keep_hidden, const Program* ref, int64_t max_tok) {
         RadModelMeta meta{};
         meta.arch_id = "mg_builder_test";
         meta.name    = "mg_builder_test";
         meta.n_vocab = SyntheticFixture::V;
         meta.n_embd  = SyntheticFixture::D;
         RadBuildCtx bc{};
-        bc.rank = 0; bc.world_size = 1; bc.max_seqs = 2; bc.max_tok = 4; bc.max_ctx = 64;
+        bc.rank = 0; bc.world_size = 1; bc.max_seqs = 2; bc.max_tok = max_tok; bc.max_ctx = 64;
+        bc.shape_probe = (ref != nullptr) ? 1 : 0;
         bc.scope = "";
         Builder b(reg, meta, bc);
+        if (ref) b.set_reference(ref);
         b.set_keep_logits_hidden(keep_hidden);
 
         RadBufDecl hd{};
@@ -636,7 +853,6 @@ TEST(builder_keep_logits_hidden_is_opt_in_and_extends_liveness_only_when_enabled
         CHECK_EQ(rad_op_reads(&b, op_lg, &b_hout, 1), RAD_OK);
         CHECK_EQ(rad_op_writes(&b, op_lg, &b_logits, 1), RAD_OK);
 
-        /* Declare sampler ops after op_lg so last_op > op_lg. */
         SamplerConfig sc{};
         sc.n_vocab = SyntheticFixture::V;
         sc.n_vocab_local = SyntheticFixture::V;
@@ -651,22 +867,28 @@ TEST(builder_keep_logits_hidden_is_opt_in_and_extends_liveness_only_when_enabled
         return std::make_pair(std::move(b.program()), b_hout);
     };
 
-    auto [prog_off, hout_off] = run_build(false);
+    auto [prog_off, hout_off] = run_build(false, nullptr, 4);
     CHECK_EQ(prog_off.logits_hidden_buf, (rad_buf)RAD_NULL_HANDLE);
     const int32_t last_op_off = (int32_t)prog_off.ops.size() - 1;
     CHECK(prog_off.buffers[hout_off].last_use < last_op_off);
 
-    auto [prog_on, hout_on] = run_build(true);
+    auto [prog_on, hout_on] = run_build(true, nullptr, 4);
     CHECK_EQ(prog_on.logits_hidden_buf, hout_on);
     const int32_t last_op_on = (int32_t)prog_on.ops.size() - 1;
     CHECK_EQ(prog_on.buffers[hout_on].last_use, last_op_on);
+
+    /* Verify sizing probe (plan_level / set_reference) matches buffer list and liveness. */
+    auto [prog_probe, hout_probe] = run_build(true, &prog_on, 2);
+    CHECK_EQ(prog_probe.buffers.size(), prog_on.buffers.size());
+    CHECK_EQ(prog_probe.logits_hidden_buf, hout_probe);
+    CHECK_EQ(prog_probe.buffers[hout_probe].last_use, (int32_t)prog_probe.ops.size() - 1);
 }
 
 TEST(sampler_probe_raw_topk_and_mguard_logit_bias_flip_leaking_hanzi_on_libref) {
     const auto bytes = SyntheticFixture::build_bytes();
     MultilingualGuard g;
     CHECK_EQ(g.load_memory(bytes.data(), bytes.size(), "syn"), RAD_OK);
-    const MultilingualGuardConfig mcfg{};
+    const MultilingualGuardConfig mcfg = g.header_config();
 
     Registry reg;
     if (reg.load_plugin(home() + "/kernels/libref.so", 0) < 0)
@@ -705,15 +927,16 @@ TEST(sampler_probe_raw_topk_and_mguard_logit_bias_flip_leaking_hanzi_on_libref) 
     sc.max_seqs = 2;
     sc.max_tok = 4;
     sc.max_hist = 64;
-    sc.max_candidates = 32;
+    sc.max_candidates = 12; /* deliberately smaller than top_k=64 to test mguard_k() clamping! */
     sc.multilingual_guard = true;
-    sc.multilingual_guard_top_k = 16;
+    sc.multilingual_guard_top_k = 64;
 
     Sampler smp;
     CHECK_EQ(smp.declare(&b, sc), RAD_OK);
     CHECK_EQ(b.finish(), RAD_OK);
     CHECK(smp.has_mguard_probe());
     CHECK(smp.has_mguard_logit_bias());
+    CHECK_EQ(smp.mguard_k(), (int64_t)12);
 
     Program prog = std::move(b.program());
     Ctx ctx;
@@ -724,7 +947,6 @@ TEST(sampler_probe_raw_topk_and_mguard_logit_bias_flip_leaking_hanzi_on_libref) 
     for (size_t i = 1; i < prog.ops.size(); ++i)
         CHECK_EQ(ctx.set_op_domain((rad_op)i, RAD_DOMAIN_HOST), RAD_OK);
 
-    /* Build 2 greedy requests: row 0 = Korean with Hanzi leak; row 1 = inactive EN. */
     Request r0, r1;
     r0.id = 1; r0.sp.temp = 0.0f;
     r1.id = 2; r1.sp.temp = 0.0f;
@@ -737,17 +959,16 @@ TEST(sampler_probe_raw_topk_and_mguard_logit_bias_flip_leaking_hanzi_on_libref) 
     float* lp = static_cast<float*>(ctx.buf_ptr(b_logits));
     CHECK(lp != nullptr);
     for (int i = 0; i < 2 * (int)SyntheticFixture::V; ++i) lp[i] = -10.0f;
-    /* Row 0: Hanzi token 0 = 10.0 (leak), Korean token 16 = 8.5 (true native) */
     lp[0]  = 10.0f;
     lp[16] = 8.5f;
-    /* Row 1: Hanzi token 0 = 10.0, Korean token 16 = 8.5 (inactive -> untouched!) */
     lp[SyntheticFixture::V + 0]  = 10.0f;
     lp[SyntheticFixture::V + 16] = 8.5f;
 
+    const int32_t k = (int32_t)smp.mguard_k();
     const uint8_t active[2] = { 1, 0 };
-    std::vector<int32_t> cids(2 * 16, -1);
-    std::vector<float>   cvals(2 * 16, -INFINITY);
-    CHECK_EQ(smp.probe_raw_topk(&ctx, b_logits, 2, active, 16, cids.data(), cvals.data()), RAD_OK);
+    std::vector<int32_t> cids((size_t)(2 * k), -1);
+    std::vector<float>   cvals((size_t)(2 * k), -INFINITY);
+    CHECK_EQ(smp.probe_raw_topk(&ctx, b_logits, 2, active, k, cids.data(), cvals.data()), RAD_OK);
     CHECK_EQ(cids[0], 0);
     CHECK_EQ(cids[1], 16);
 
@@ -755,7 +976,7 @@ TEST(sampler_probe_raw_topk_and_mguard_logit_bias_flip_leaking_hanzi_on_libref) 
     std::vector<int32_t> pairs;
     std::vector<float>   vals;
     CHECK(g.compute_sparse_biases(mcfg, st0, /*k_act=*/0, /*g=*/1.0f,
-                                  cids.data(), cvals.data(), 16, /*row=*/0,
+                                  cids.data(), cvals.data(), k, /*row=*/0,
                                   0, SyntheticFixture::V, &pairs, &vals) >= 1);
     CHECK_EQ(smp.apply_mguard_logit_bias(&ctx, b_logits, 2, pairs.data(), vals.data(),
                                          (int64_t)vals.size()),
@@ -770,6 +991,158 @@ TEST(sampler_probe_raw_topk_and_mguard_logit_bias_flip_leaking_hanzi_on_libref) 
     CHECK_EQ(toks[1], 0);  /* Row 1 untouched (inactive -> kept 0)! */
 
     ctx.shutdown();
+}
+
+TEST(vocab_parallel_two_rank_probe_raw_topk_and_cross_shard_margin_flip) {
+    const auto bytes = SyntheticFixture::build_bytes();
+    MultilingualGuard g;
+    CHECK_EQ(g.load_memory(bytes.data(), bytes.size(), "syn"), RAD_OK);
+    const MultilingualGuardConfig mcfg = g.header_config();
+
+    Registry reg;
+    if (reg.load_plugin(home() + "/kernels/libref.so", 0) < 0)
+        ARTIFACT_MISSING(home() + "/kernels/libref.so");
+
+    /* Rank 0 owns [0, 32) (Hanzi 0..15, Korean 16..31).
+     * Rank 1 owns [32, 64) (Japanese 32..47, Russian 48..55, Neutral 56..63).
+     * Row 0 is active Japanese (group 1): leaking Hanzi 0 (on Rank 0, logit 10.0) competes with
+     * true-native Japanese 32 (on Rank 1, logit 8.5 -> cross-shard gap = 1.5 <= 2.5!).
+     * Row 1 is inactive (identical logits -> must stay at 0!). */
+    struct RankHarness {
+        Program prog;
+        Sampler smp;
+        Ctx     ctx;
+        rad_buf b_logits = 0;
+        rad_buf b_tok    = 0;
+        int     st       = RAD_OK;
+        int32_t tok0     = -1;
+        int32_t tok1     = -1;
+    };
+    RankHarness rh[2];
+
+    /* Declare concurrently so ref_collective_init rendezvous across both ranks succeeds. */
+    std::thread decl_th[2];
+    for (int r = 0; r < 2; ++r) {
+        decl_th[r] = std::thread([&, r] {
+            RadModelMeta meta{};
+            meta.arch_id = "mguard_vp_test";
+            meta.name    = "mguard_vp_test";
+            meta.n_vocab = SyntheticFixture::V;
+            meta.n_embd  = SyntheticFixture::D;
+            RadBuildCtx bc{};
+            bc.rank = r; bc.world_size = 2; bc.max_tok = 4; bc.max_seqs = 2; bc.max_ctx = 64;
+            bc.scope = "";
+            Builder b(reg, meta, bc);
+            RadBufDecl ld{};
+            ld.dtype = RAD_F32; ld.rank = 2; ld.shape[0] = 2; ld.shape[1] = 32;
+            ld.kind = RAD_BUF_PERSIST; ld.domain = RAD_DOMAIN_DEVICE;
+            rh[r].b_logits = rad_decl_buffer(&b, "logits", &ld);
+            if (!rh[r].b_logits || rad_declare_logits(&b, rh[r].b_logits) < 0) {
+                rh[r].st = RAD_E_STATE; return;
+            }
+            RadBufDecl td{};
+            td.dtype = RAD_I32; td.rank = 2; td.shape[0] = 2; td.shape[1] = 1;
+            td.kind = RAD_BUF_PERSIST; td.domain = RAD_DOMAIN_DEVICE;
+            rh[r].b_tok = rad_decl_buffer(&b, "tokens", &td);
+            SamplerConfig sc{};
+            sc.n_vocab = SyntheticFixture::V;
+            sc.n_vocab_local = 32;
+            sc.vocab_off = r * 32;
+            sc.rank = r;
+            sc.world_size = 2;
+            sc.max_seqs = 2;
+            sc.max_tok = 4;
+            sc.max_hist = 64;
+            sc.max_candidates = 16;
+            sc.multilingual_guard = true;
+            sc.multilingual_guard_top_k = 16;
+            rh[r].st = rh[r].smp.declare(&b, sc);
+            if (rh[r].st < 0) return;
+            rh[r].st = b.finish();
+            if (rh[r].st < 0) return;
+            rh[r].prog = std::move(b.program());
+        });
+    }
+    for (int r = 0; r < 2; ++r) decl_th[r].join();
+    REQUIRE_EQ(rh[0].st, RAD_OK);
+    REQUIRE_EQ(rh[1].st, RAD_OK);
+    CHECK(rh[0].smp.has_mguard_probe());
+    CHECK(rh[1].smp.has_mguard_probe());
+
+    for (int r = 0; r < 2; ++r) {
+        CtxDesc cd{};
+        cd.program = &rh[r].prog;
+        cd.rank = r;
+        cd.world_size = 2;
+        cd.record_passes = false;
+        REQUIRE_EQ(rh[r].ctx.init(cd), RAD_OK);
+        for (size_t i = 1; i < rh[r].prog.ops.size(); ++i)
+            REQUIRE_EQ(rh[r].ctx.set_op_domain((rad_op)i, RAD_DOMAIN_HOST), RAD_OK);
+
+        Request q0, q1;
+        q0.id = 1; q0.sp.temp = 0.0f;
+        q1.id = 2; q1.sp.temp = 0.0f;
+        std::string err;
+        REQUIRE_EQ(rh[r].smp.begin_request(q0.id, q0.sp, &err), RAD_OK);
+        REQUIRE_EQ(rh[r].smp.begin_request(q1.id, q1.sp, &err), RAD_OK);
+        std::vector<Request*> reqs = { &q0, &q1 };
+        REQUIRE_EQ(rh[r].smp.build_step(reqs, 1), RAD_OK);
+
+        float* lp = static_cast<float*>(rh[r].ctx.buf_ptr(rh[r].b_logits));
+        for (int i = 0; i < 2 * 32; ++i) lp[i] = -10.0f;
+        if (r == 0) {
+            lp[0]      = 10.0f; /* row 0: Hanzi 0 (leak) */
+            lp[32 + 0] = 10.0f; /* row 1: Hanzi 0 (inactive) */
+        } else {
+            lp[0]      = 8.5f;  /* row 0: global 32 (Japanese native rank-2!) */
+            lp[32 + 0] = 8.5f;  /* row 1: global 32 (inactive) */
+        }
+    }
+
+    std::thread run_th[2];
+    for (int r = 0; r < 2; ++r) {
+        run_th[r] = std::thread([&, r] {
+            const uint8_t active[2] = { 1, 0 };
+            const int32_t k = (int32_t)rh[r].smp.mguard_k();
+            std::vector<int32_t> cids((size_t)(2 * k), -1);
+            std::vector<float>   cvals((size_t)(2 * k), -INFINITY);
+            int st = rh[r].smp.probe_raw_topk(&rh[r].ctx, rh[r].b_logits, 2, active, k,
+                                              cids.data(), cvals.data());
+            if (st < 0) { rh[r].st = st; return; }
+
+            MultilingualGuardState mst;
+            std::vector<int32_t> pairs;
+            std::vector<float>   vals;
+            const int64_t voff = (int64_t)r * 32;
+            g.compute_sparse_biases(mcfg, mst, /*k_act=*/1 /*ja*/, /*g=*/1.0f,
+                                    cids.data(), cvals.data(), k, /*row=*/0,
+                                    voff, voff + 32, &pairs, &vals);
+            if (!vals.empty()) {
+                st = rh[r].smp.apply_mguard_logit_bias(&rh[r].ctx, rh[r].b_logits, 2,
+                                                       pairs.data(), vals.data(),
+                                                       (int64_t)vals.size());
+                if (st < 0) { rh[r].st = st; return; }
+            }
+            st = rh[r].smp.run(&rh[r].ctx, rh[r].b_logits, rh[r].b_tok);
+            if (st < 0) { rh[r].st = st; return; }
+            st = rad_stream_sync(rh[r].ctx.stream());
+            rh[r].st = st;
+            if (st >= 0) {
+                const int32_t* t = static_cast<const int32_t*>(rh[r].ctx.buf_ptr(rh[r].b_tok));
+                rh[r].tok0 = t[0];
+                rh[r].tok1 = t[1];
+            }
+        });
+    }
+    for (int r = 0; r < 2; ++r) run_th[r].join();
+    CHECK_EQ(rh[0].st, RAD_OK);
+    CHECK_EQ(rh[1].st, RAD_OK);
+    CHECK_EQ(rh[0].tok0, 32); /* Cross-shard flip: Hanzi 0 (Rank 0) -> Japanese 32 (Rank 1)! */
+    CHECK_EQ(rh[1].tok0, 32);
+    CHECK_EQ(rh[0].tok1, 0);  /* Inactive row 1 untouched on both ranks! */
+    CHECK_EQ(rh[1].tok1, 0);
+
+    for (int r = 0; r < 2; ++r) rh[r].ctx.shutdown();
 }
 
 } /* namespace */

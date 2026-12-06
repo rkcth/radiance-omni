@@ -1080,9 +1080,21 @@ private:
 
     /* Opt-in HATS v3 Zero-KL Gated Rank-2 Margin Multilingual Vocab Guard
      * (`--multilingual-guard <path>`, default OFF = 0% overhead).
-     * Per-step snapshots are staged on the scheduler thread before releasing ranks so rank
-     * threads share zero mutable state; persistent EMA/hysteresis state advances strictly on
-     * committed tokens in `multilingual_guard_commit_step` (rejected drafts never pollute EMA). */
+     * Per-step snapshots are staged on the scheduler thread before releasing ranks; under TP
+     * (`world_size > 1`), rank 0 is the single authority for `b_hout` readback, projection, and
+     * gating, broadcasting `(status, n_active, row_active[], row_group[], row_gate[])` before
+     * any rank enters `probe_raw_topk` so collectives never deadlock or diverge across shards.
+     * Persistent EMA/hysteresis and incremental Guard-2 fence state advance strictly on
+     * committed tokens in `multilingual_guard_commit_step`. */
+    struct MguardSeqEntry {
+        MultilingualGuardState state{};
+        CastFenceState         fence{};
+        ReasoningCount         think{};
+        size_t                 fence_seen  = 0;
+        bool                   fence_init  = false;
+        bool                   has_think   = false;
+        bool                   was_in_think = false;
+    };
     struct MguardStepSeq {
         uint64_t               seq              = 0;
         size_t                 plan_idx         = 0;
@@ -1097,9 +1109,20 @@ private:
     MultilingualGuard                                      mguard_;
     MultilingualGuardConfig                                mguard_cfg_{};
     std::shared_ptr<const CastFenceVocab>                  mguard_fence_vocab_;
-    std::unordered_map<uint64_t, MultilingualGuardState>   mguard_states_;
+    std::unordered_map<uint64_t, MguardSeqEntry>           mguard_states_;
     std::vector<MguardStepSeq>                             mguard_step_seqs_;
+    /* Rank-0 -> all-ranks TP gate decision broadcast (used only when mguard_.loaded() && tp > 1). */
+    std::mutex                                             mguard_tp_mu_;
+    std::condition_variable                                mguard_tp_cv_;
+    uint64_t                                               mguard_tp_want_epoch_ = 0;
+    uint64_t                                               mguard_tp_ready_epoch_ = 0;
+    int                                                    mguard_shared_status_ = RAD_OK;
+    int64_t                                                mguard_shared_n_active_ = 0;
+    std::vector<uint8_t>                                   mguard_shared_row_active_;
+    std::vector<int32_t>                                   mguard_shared_row_group_;
+    std::vector<float>                                     mguard_shared_row_gate_;
     void stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& so);
+    void abort_multilingual_guard_tp(int err);
     int  issue_multilingual_guard(Rank& r, const RadBatch* b);
     void multilingual_guard_commit_step(const StepPlan& plan, const StepOut& so,
                                         const Scheduler::StepResult& res);

@@ -9,10 +9,13 @@
 #include "../util/simd.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #endif
@@ -214,7 +217,8 @@ struct CandItem {
     float   val; /* raw or scaled logit */
 };
 
-/* Returns true if `a` is WORSE than `b` (for min-heap root = worst kept candidate). */
+/* Returns true if `a` is BETTER than `b` (min-heap root keeps the worst candidate so it can be
+ * evicted whenever a better candidate arrives). */
 inline bool cand_better(const CandItem& a, const CandItem& b) {
     if (a.val != b.val) return a.val > b.val;
     return a.id < b.id;
@@ -550,7 +554,6 @@ void MultilingualGuard::clear() {
     a_proj_.clear();
     token_class_.clear();
     class_lut_.clear();
-    std::memset(class_min_, 0, sizeof(class_min_));
     std::memset(class_is_script_, 0, sizeof(class_is_script_));
     std::memset(class_is_non_ascii_, 0, sizeof(class_is_non_ascii_));
 }
@@ -562,39 +565,56 @@ int MultilingualGuard::load(const std::string& path, std::string* why) {
         return RAD_E_INVAL;
     }
 
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) {
+    /* Open non-blocking with O_CLOEXEC first so a FIFO/named pipe never blocks before fstat. */
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
         if (why) *why = "could not open multilingual guard file: " + path;
         return RAD_E_IO;
     }
     struct stat st{};
-    if (::fstat(fileno(f), &st) != 0) {
-        std::fclose(f);
+    if (::fstat(fd, &st) != 0) {
+        ::close(fd);
         if (why) *why = "could not stat multilingual guard file: " + path;
         return RAD_E_IO;
     }
     if (!S_ISREG(st.st_mode)) {
-        std::fclose(f);
+        ::close(fd);
         if (why) *why = "multilingual guard path is not a regular file: " + path;
         return RAD_E_INVAL;
     }
     if (st.st_size < (off_t)kMultilingualGuardHeaderBytes) {
-        std::fclose(f);
+        ::close(fd);
         if (why) *why = "multilingual guard file is truncated (< 64-byte header): " + path;
         return RAD_E_FORMAT;
     }
     if ((uint64_t)st.st_size > (uint64_t)kMaxFileBytes) {
-        std::fclose(f);
+        ::close(fd);
         if (why) *why = "multilingual guard file exceeds 64 MiB safety cap: " + path;
         return RAD_E_FORMAT;
     }
+
     const size_t fsz = (size_t)st.st_size;
     std::vector<uint8_t> buf(fsz);
-    const size_t nread = std::fread(buf.data(), 1, fsz, f);
-    const int    extra = std::fgetc(f);
-    std::fclose(f);
-    if (nread != fsz || extra != EOF) {
-        if (why) *why = "short or concurrent read on multilingual guard file: " + path;
+    size_t got = 0;
+    while (got < fsz) {
+        const ssize_t n = ::read(fd, buf.data() + got, fsz - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            if (why) *why = "read error on multilingual guard file: " + path;
+            return RAD_E_IO;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    uint8_t extra_byte = 0;
+    ssize_t extra = 0;
+    do {
+        extra = ::read(fd, &extra_byte, 1);
+    } while (extra < 0 && errno == EINTR);
+    ::close(fd);
+    if (got != fsz || extra != 0) {
+        if (why) *why = "short, growing, or failed read on multilingual guard file: " + path;
         return RAD_E_IO;
     }
     return load_memory(buf.data(), buf.size(), path, why);
@@ -645,6 +665,10 @@ int MultilingualGuard::load_memory(const void* data, size_t size,
     hcfg.margin_lo   = read_f32_le(p + 44);
     hcfg.margin_hi   = read_f32_le(p + 48);
     hcfg.ema_alpha   = read_f32_le(p + 52);
+    for (int i = 56; i < 64; ++i) {
+        if (p[i] != 0)
+            return fail(RAD_E_FORMAT, "non-zero reserved header padding bytes");
+    }
     std::string cfg_why;
     if (!hcfg.valid(&cfg_why))
         return fail(RAD_E_FORMAT, "invalid header params: " + cfg_why);
@@ -685,7 +709,6 @@ int MultilingualGuard::load_memory(const void* data, size_t size,
 
     /* Decode & validate class_lut [U, K] bf16 -> f32 (reject NaN/Inf and > 0.0f). */
     std::vector<float> lut_f32((size_t)lut_elems);
-    float   cmin[kMultilingualGuardMaxClasses]{};
     uint8_t cis[kMultilingualGuardMaxClasses]{};
     uint8_t cna[kMultilingualGuardMaxClasses]{};
     for (uint32_t c = 0; c < U; ++c) {
@@ -700,7 +723,6 @@ int MultilingualGuard::load_memory(const void* data, size_t size,
             lut_f32[idx] = v;
             if (v < mn) mn = v;
         }
-        cmin[c] = mn;
         cis[c]  = (mn < 0.0f)   ? 1u : 0u;
         cna[c]  = (mn <= -3.5f) ? 1u : 0u;
     }
@@ -717,7 +739,6 @@ int MultilingualGuard::load_memory(const void* data, size_t size,
     a_proj_      = std::move(a_f32);
     token_class_ = std::move(tc);
     class_lut_   = std::move(lut_f32);
-    std::memcpy(class_min_, cmin, sizeof(cmin));
     std::memcpy(class_is_script_, cis, sizeof(cis));
     std::memcpy(class_is_non_ascii_, cna, sizeof(cna));
     return RAD_OK;
@@ -820,6 +841,7 @@ void MultilingualGuard::step_gate_scores(const MultilingualGuardConfig& cfg,
         }
     }
 
+    if (state.active_group >= K) state.active_group = -1;
     if (state.active_group < 0) {
         if (v_best >= cfg.tau_on) state.active_group = k_best;
     } else {
@@ -853,7 +875,7 @@ void MultilingualGuard::step_gate(const MultilingualGuardConfig& cfg,
                                   float* out_scores) const {
     if (out_group) *out_group = -1;
     if (out_gate)  *out_gate  = 0.0f;
-    if (!loaded_ || !h) return;
+    if (!loaded_ || !h || !cfg.valid()) return;
     float scores[kMultilingualGuardMaxGroups];
     const bool finite = project_scores(h, scores);
     if (out_scores) std::memcpy(out_scores, scores, (size_t)n_groups_ * sizeof(float));
@@ -872,7 +894,7 @@ void MultilingualGuard::step_gate_bf16(const MultilingualGuardConfig& cfg,
                                        float* out_scores) const {
     if (out_group) *out_group = -1;
     if (out_gate)  *out_gate  = 0.0f;
-    if (!loaded_ || !h_bf16) return;
+    if (!loaded_ || !h_bf16 || !cfg.valid()) return;
     float scores[kMultilingualGuardMaxGroups];
     const bool finite = project_scores_bf16(h_bf16, scores);
     if (out_scores) std::memcpy(out_scores, scores, (size_t)n_groups_ * sizeof(float));
@@ -893,7 +915,8 @@ int32_t MultilingualGuard::compute_sparse_biases(const MultilingualGuardConfig& 
                                                  std::vector<int32_t>* out_pairs,
                                                  std::vector<float>* out_vals,
                                                  float logit_scale) const {
-    if (!loaded_ || !cand_ids || !cand_logits || n_cand <= 0 || k_act < 0 || !(g > 0.0f))
+    if (!loaded_ || !cand_ids || !cand_logits || n_cand <= 0 || k_act < 0 || !(g > 0.0f) ||
+        !cfg.valid())
         return 0;
 
     const int32_t k = std::clamp(cfg.top_k, 1, kMultilingualGuardMaxTopK);
@@ -943,7 +966,8 @@ int32_t MultilingualGuard::apply_to_candidates(const MultilingualGuardConfig& cf
                                                float* cand_logits,
                                                int32_t n_cand,
                                                float logit_scale) const {
-    if (!loaded_ || !cand_ids || !cand_logits || n_cand <= 0 || k_act < 0 || !(g > 0.0f))
+    if (!loaded_ || !cand_ids || !cand_logits || n_cand <= 0 || k_act < 0 || !(g > 0.0f) ||
+        !cfg.valid())
         return 0;
 
     const int32_t k = std::clamp(cfg.top_k, 1, kMultilingualGuardMaxTopK);

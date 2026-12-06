@@ -291,6 +291,7 @@ public:
                buf_mguard_bias_idx_ != RAD_NULL_HANDLE && buf_mguard_bias_val_ != RAD_NULL_HANDLE &&
                mguard_bias_idx_stage_ != nullptr && mguard_bias_val_stage_ != nullptr;
     }
+    int64_t mguard_k() const { return mguard_k_; }
     int64_t mguard_bias_cap() const { return mguard_bias_cap_; }
     /* Probe global raw top-`k` `(token_id, raw_logit)` pairs for rows with `row_active[m] != 0`
      * ahead of `Sampler::run`, reusing the already-declared `sample_topk` (+ allgather/merge

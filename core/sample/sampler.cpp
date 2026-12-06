@@ -502,9 +502,13 @@ int Sampler::stage_alloc() {
                       cfg_.max_candidates * ((int64_t)sizeof(int32_t) + (int64_t)sizeof(float)))
             : 0;
         const int64_t bias_bytes = rows * (2 * (int64_t)sizeof(int32_t) + (int64_t)sizeof(float));
+        const int64_t mg_bytes = mguard_
+            ? (rows * (int64_t)sizeof(DeviceSampleParams) +
+               rows * mguard_k_ * (3 * (int64_t)sizeof(int32_t) + 2 * (int64_t)sizeof(float)))
+            : 0;
         RAD_ERR("sampler: could not pin %s of staging",
                 humanb(rows * (3 * (int64_t)sizeof(DeviceSampleParams) + cfg_.max_hist * 5 +
-                               mask_words_ * 8 + 8) + bias_bytes + rej_bytes).c_str());
+                               mask_words_ * 8 + 8) + bias_bytes + rej_bytes + mg_bytes).c_str());
         stage_free();
         return RAD_E_NOMEM;
     }
