@@ -945,16 +945,14 @@ int Builder::op_declared(const char* op) const {
     if (reg_.no_device_code()) {
         const auto* rows = reg_.rows_for(op);
         if (!rows || rows->empty()) return 0;
-        if (!ref_) {
-            bool has_host = false;
-            for (const KernelRow* r : *rows) {
-                if (r->info && r->info->domain == RAD_DOMAIN_HOST && !r->reference) {
-                    has_host = true;
-                    break;
-                }
+        bool has_host = false;
+        for (const KernelRow* r : *rows) {
+            if (r->info && r->info->domain == RAD_DOMAIN_HOST && !r->reference) {
+                has_host = true;
+                break;
             }
-            if (!has_host) return 0;
         }
+        if (!has_host) return 0;
     } else if (reg_.code_device() >= 0) {
         const auto* rows = reg_.rows_for(op);
         if (!rows || rows->empty()) return 0;

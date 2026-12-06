@@ -910,7 +910,7 @@ int Engine::finish_serial_drafter(const StepOut& so) {
             if (so.first_row[i] < 0) continue;
             const StepSlot& S = slots_host_[e.card];   /* in range: the builder refuses others */
             const bool stop_cut = i < so.stop_cut.size() && so.stop_cut[i] != 0;
-            if (stop_cut ? (so.accepted[i] > S.acc) : (S.acc != so.accepted[i] || S.tok[0] != so.token[i])) {
+            if (stop_cut ? (so.accepted[i] >= S.acc) : (S.acc != so.accepted[i] || S.tok[0] != so.token[i])) {
                 RAD_ERR("drafter '%s': the card accepted %d draft(s) ending in token %d for "
                         "sequence %llu and the host %d ending in %d; the draft passes ran from "
                         "the card's", drafter_.name, S.acc, S.tok[0],
@@ -1303,7 +1303,7 @@ int Engine::finish_block_drafter(const StepOut& so) {
             if (so.first_row[i] < 0) continue;
             const StepSlot& S = slots_host_[e.card];   /* in range: the builder refuses others */
             const bool stop_cut = i < so.stop_cut.size() && so.stop_cut[i] != 0;
-            if (stop_cut ? (so.accepted[i] > S.acc) : (S.acc != so.accepted[i] || S.tok[0] != so.token[i])) {
+            if (stop_cut ? (so.accepted[i] >= S.acc) : (S.acc != so.accepted[i] || S.tok[0] != so.token[i])) {
                 RAD_ERR("drafter '%s': the card accepted %d draft(s) ending in token %d for "
                         "sequence %llu and the host %d ending in %d; the query pass ran from the "
                         "card's", drafter_.name, S.acc, S.tok[0], (unsigned long long)e.seq,

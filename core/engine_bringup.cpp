@@ -2085,6 +2085,14 @@ int Engine::declare() {
                         cfg_.max_ttc_seqs = cfg_.max_seqs * 2;
                 }
             }
+            if (const char* cap = std::getenv("RADIANCE_CVEC_CAPTURE_FILE"); cap && *cap) {
+                if (cfg_.effective_slot_seqs() != 1) {
+                    RAD_ERR("RADIANCE_CVEC_CAPTURE_FILE requires --max-num-seqs 1 with TTC "
+                            "disabled (got effective slot_seqs=%d after CAST TTC promotion)",
+                            cfg_.effective_slot_seqs());
+                    return RAD_E_INVAL;
+                }
+            }
             /* Auto-resolve `<think>` / `</think>` token sequences (single-token special IDs or
              * multi-token BPE sequences like Ripple-65B's `</` + `think` + `>`) for CAST phase
              * tracking and Stage-2 think_exit. */

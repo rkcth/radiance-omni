@@ -779,6 +779,7 @@ static inline uint8_t hc_f32_to_e4m3fn(float x) {
 }
 
 static inline float hc_e4m3fn_to_f32(uint8_t c) {
+    if ((c & 0x7Fu) == 0u) return 0.0f;
     const float sign = (c & 0x80u) ? -1.0f : 1.0f;
     const uint32_t e = (c >> 3) & 0x0Fu;
     const uint32_t m = c & 0x07u;
@@ -790,6 +791,7 @@ static inline float hc_e4m3fn_to_f32(uint8_t c) {
 static inline uint16_t hc_f32_to_bf16(float x) {
     uint32_t u;
     std::memcpy(&u, &x, sizeof u);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
     const uint32_t rounding_bias = 0x7FFFu + ((u >> 16) & 1u);
     return (uint16_t)((u + rounding_bias) >> 16);
 }
