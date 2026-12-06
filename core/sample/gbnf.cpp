@@ -1836,4 +1836,96 @@ int GbnfGrammar::fill_mask(uint32_t* bitmask, int64_t n_words) const {
     return RAD_OK;
 }
 
+int GbnfGrammar::peek_forced_tokens(int max_steps, int32_t* out_ids,
+                                    uint32_t* scratch, int64_t scratch_words,
+                                    const int32_t* stop_ids, int n_stop,
+                                    const int32_t* suppress_ids, int n_suppress) {
+    /* Hard safety ceilings so speculative lookahead never stalls the scheduler thread. */
+    static constexpr int      kHardMaxSteps = 31;
+    static constexpr uint64_t kMaxPeekWalks = 16;
+
+    if (max_steps <= 0 || !out_ids || !vocab_ || awaiting_trigger_ || stacks_.empty()) return 0;
+    if (max_steps > kHardMaxSteps) max_steps = kHardMaxSteps;
+
+    const int64_t n_tok = vocab_->n_tokens();
+    if (n_tok <= 0) return 0;
+    const int64_t n_words = bitmask_words(n_tok);
+    /* Preserve caller's padded word width when passing scratch to fill_mask() so padded-vocab
+     * models (e.g. LM head 151936 vs vocab 151669) share the exact same GbnfStateView cache key
+     * with Sampler::build_step() — zero duplicate mask_compute() walks and full LRU capacity. */
+    const bool    use_scratch = (scratch != nullptr && scratch_words >= n_words);
+    const int64_t fill_words  = use_scratch ? scratch_words : n_words;
+
+    try {
+        uint32_t* buf = nullptr;
+        if (use_scratch) {
+            buf = scratch;
+        } else {
+            if ((int64_t)jump_mask_.size() < n_words) jump_mask_.resize((size_t)n_words);
+            buf = jump_mask_.data();
+        }
+
+        const uint32_t tail_mask =
+            (n_tok & 31) ? ((1u << (uint32_t)(n_tok & 31)) - 1u) : 0xFFFFFFFFu;
+
+        auto find_sole_allowed = [&]() -> int32_t {
+            int32_t sole = -1;
+            for (int64_t w = 0; w < n_words; ++w) {
+                uint32_t word = buf[w];
+                if (w == n_words - 1) word &= tail_mask;
+                if (!word) continue;
+                /* Exit on the very first word with >= 2 admissible tokens (fast O(1) for prose/open
+                 * JSON string values). */
+                if (sole >= 0 || (word & (word - 1u)) != 0u) return -1;
+                sole = (int32_t)((w << 5) + __builtin_ctz(word));
+            }
+            if (sole < 0 || sole >= n_tok) return -1;
+            /* Never jump across EOG (bonus slot emits EOG cleanly with zero wasted rows). */
+            if (vocab_->is_eog(sole)) return -1;
+            /* Never jump across per-request stop tokens or explicitly suppressed tokens. */
+            if (stop_ids && n_stop > 0) {
+                for (int i = 0; i < n_stop; ++i)
+                    if (stop_ids[i] == sole) return -1;
+            }
+            if (suppress_ids && n_suppress > 0) {
+                for (int i = 0; i < n_suppress; ++i)
+                    if (suppress_ids[i] == sole) return -1;
+            }
+            return sole;
+        };
+
+        /* Fast path for step 0: check current state before touching push_state()/rollback(). If
+         * allowed_count != 1 (e.g. open string/enum/prose), zero snapshot work is performed and
+         * prog_'s mask cache is already warmed under `fill_words` for Sampler::build_step(). */
+        const uint64_t walks0 = masks_walked();
+        if (fill_mask(buf, fill_words) < 0) return 0;
+        int32_t tok = find_sole_allowed();
+        if (tok < 0) return 0;
+
+        /* Push live state ONCE and guarantee exact restoration on every exit path (including OOM). */
+        struct RollbackGuard {
+            GbnfGrammar* g;
+            ~RollbackGuard() { (void)g->rollback(); }
+        };
+        push_state();
+        RollbackGuard guard{ this };
+
+        int count = 0;
+        for (;;) {
+            /* Verify the token actually advances the grammar cleanly before committing it to out_ids. */
+            if (accept_token(tok) < 0) break;
+            out_ids[count++] = tok;
+            if (count >= max_steps) break;
+            if (awaiting_trigger_ || stacks_.empty()) break;
+            if (masks_walked() - walks0 >= kMaxPeekWalks) break;
+            if (fill_mask(buf, fill_words) < 0) break;
+            tok = find_sole_allowed();
+            if (tok < 0) break;
+        }
+        return count;
+    } catch (const std::bad_alloc&) {
+        return 0;
+    }
+}
+
 }  /* namespace rad */

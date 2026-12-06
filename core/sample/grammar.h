@@ -114,6 +114,26 @@ public:
     /* Push the current state. Nestable; `rollback` pops the most recent. */
     virtual int push_state() { return RAD_E_UNSUPPORTED; }
     virtual int rollback()   { return RAD_E_UNSUPPORTED; }
+
+    /* Lossless token-level forced-token lookahead (Grammar-as-Drafter Jump-Forward, concept
+     * credited to SGLang CompressedFSM / xgrammar / Outlines; exact token-mask re-derivation).
+     *
+     * Peeks up to `max_steps` consecutive forced tokens from the current grammar state WITHOUT
+     * mutating the live grammar state on return. A token is forced iff the grammar is actively
+     * constraining (`constrains() && !deferring_think()`), `fill_mask()` admits strictly ONE
+     * token (`popcount == 1`), that token is not EOG, not in `stop_ids[0..n_stop)` or
+     * `suppress_ids[0..n_suppress)`, and advancing a speculative snapshot over it succeeds.
+     *
+     * `scratch` is an optional caller-owned reusable bitmask buffer (`scratch_words` words) so
+     * steady-state lookahead allocates nothing. Returns 0..max_steps tokens written to `out_ids`. */
+    virtual int peek_forced_tokens(int max_steps, int32_t* out_ids,
+                                   uint32_t* scratch = nullptr, int64_t scratch_words = 0,
+                                   const int32_t* stop_ids = nullptr, int n_stop = 0,
+                                   const int32_t* suppress_ids = nullptr, int n_suppress = 0) {
+        (void)max_steps; (void)out_ids; (void)scratch; (void)scratch_words;
+        (void)stop_ids; (void)n_stop; (void)suppress_ids; (void)n_suppress;
+        return 0;
+    }
 };
 
 /* Words a mask needs for a vocabulary of this size. */

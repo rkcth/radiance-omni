@@ -225,6 +225,8 @@ void Metrics::sample(const SchedMetrics& m) {
     c_suffix_rows_.advance_to(m.suffix_rows);
     c_suffix_accepted_.advance_to(m.suffix_accepted);
     c_suffix_held_ahead_.advance_to(m.suffix_held_ahead);
+    c_grammar_jump_steps_.advance_to(m.grammar_jump_steps);
+    c_grammar_jump_tokens_.advance_to(m.grammar_jump_tokens);
     c_draft_zero_cycles_.advance_to(m.draft_zero_cycles);
     c_draft_probe_cycles_.advance_to(m.draft_probe_cycles);
     c_draft_zero_moves_.advance_to(m.draft_zero_moves);
@@ -552,6 +554,12 @@ std::string Metrics::render() const {
     w.counter("radiance:suffix_held_ahead_total",
               "Decode steps not issued ahead of the previous commit because the sequence's "
               "history ended in a recurring pattern (--draft-suffix).", L, c_suffix_held_ahead_.get());
+    w.counter("radiance:grammar_jump_steps_total",
+              "Decode steps that proposed lossless GBNF forced-token jump-forward drafts "
+              "(--grammar-jump-forward).", L, c_grammar_jump_steps_.get());
+    w.counter("radiance:grammar_jump_tokens_total",
+              "Total lossless GBNF forced-token jump-forward draft tokens accepted via "
+              "speculative verification (--grammar-jump-forward).", L, c_grammar_jump_tokens_.get());
     /* Depth 0 and the hybrid (--draft-depth0 / --draft-hybrid), once either acted. */
     if (c_draft_zero_cycles_.get() > 0 || c_draft_probe_cycles_.get() > 0 ||
         c_draft_zero_moves_.get() > 0) {

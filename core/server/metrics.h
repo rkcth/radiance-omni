@@ -208,6 +208,7 @@ private:
     Gauge   g_draft_spec_off_seqs_;
     Counter c_lookup_proposals_, c_lookup_held_, c_lookup_held_drafts_, c_lookup_held_hits_;
     Counter c_suffix_steps_, c_suffix_rows_, c_suffix_accepted_, c_suffix_held_ahead_;
+    Counter c_grammar_jump_steps_, c_grammar_jump_tokens_;
     /* Depth 0 and the hybrid; rendered only once any is nonzero, so a deployment without them
      * renders none of these series. */
     Counter c_draft_zero_cycles_, c_draft_probe_cycles_, c_draft_zero_moves_;

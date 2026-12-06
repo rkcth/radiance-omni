@@ -264,6 +264,10 @@ struct SchedMetrics {
     int64_t suffix_rows = 0;
     int64_t suffix_accepted = 0;
     int64_t suffix_held_ahead = 0;
+    /* --grammar-jump-forward: decode steps that proposed lossless GBNF forced-token jump drafts
+     * and total grammar-forced jump tokens accepted via exact speculative verification. */
+    int64_t grammar_jump_steps = 0;
+    int64_t grammar_jump_tokens = 0;
 };
 
 

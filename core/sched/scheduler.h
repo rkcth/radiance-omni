@@ -112,6 +112,9 @@ struct SchedReq {
         n_draft      = 0;
         draft_next   = 0;
         draft_suffix = false;
+        draft_grammar_jump = false;
+        grammar_jump_hot = false;
+        grammar_jump_cache_n = -1;
         suffix_hot   = false;
         conv_cursor  = 0;
         draft_filled = 0;
@@ -132,6 +135,16 @@ struct SchedReq {
      * recurring pattern, which keeps the next step from being issued ahead (it is built after the
      * commit, where the lookup can run). */
     bool        draft_suffix = false;
+    bool        draft_grammar_jump = false;
+    /* --grammar-jump-forward: whether the committed grammar state after the last commit has at
+     * least one forced token ready to jump (`popcount(mask) == 1`), mirroring `suffix_hot`. Keeps
+     * `step_next()` pipelining active during prose, `<think>`, and open JSON strings. */
+    bool        grammar_jump_hot = false;
+    /* Per-step cache populated by `plan_spec_budget_step_locked()` so Arm A/B pre-planning and
+     * `resolve_decode_draft_locked()` never invoke `grammar_jump_fn_()` twice for the same slot.
+     * -1 = empty; >= 0 = cached forced-token count (tokens in `grammar_jump_cache[0..n-1]`). */
+    int32_t     grammar_jump_cache[RAD_SCHED_MAX_SPEC] = {};
+    int32_t     grammar_jump_cache_n = -1;
     bool        suffix_hot = false;
     SuffixIndex suffix_ix;
     /* Prompt lookup's index over prompt ++ output (ngram.h), built at the sequence's first lookup
@@ -403,6 +416,14 @@ public:
      * (draft_cap): the controller's depth, or what the adaptive policy gives the sequence. */
     /* `parents`: a tree drafter's (rad_drafter_tree), node j + 1's parent node, null for a chain. */
     int      set_draft(uint64_t id, const int32_t* tokens, int n, const int32_t* parents = nullptr);
+    /* Optional lossless GBNF forced-token lookahead callback (`--grammar-jump-forward`). Invoked
+     * on the scheduler thread during decode step planning for requests with an active grammar;
+     * must not mutate live grammar state. Returns 0..max_steps forced token IDs in `out_ids`. */
+    using GrammarJumpFn = std::function<int(const Request& r, int max_steps, int32_t* out_ids)>;
+    void     set_grammar_jump_fn(GrammarJumpFn fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        grammar_jump_fn_ = std::move(fn);
+    }
     /* --spec-online-estimator (Arm B, spec_budget.h): record one committed coupled verify chain's
      * ancestor q_max values (strictly DRAFT_DEPTH_TOP, independent of sampled tokens) and read a
      * thread-safe immutable parameter snapshot for step-level decisions. */
@@ -1246,7 +1267,9 @@ private:
     void    resolve_decode_draft_locked(SchedReq& s, Request& r, int depth);
     int     peek_decode_draft_want_locked(SchedReq& s, const Request& r, int depth,
                                           int64_t* peek_gate_rows, double* peek_gate_tokens,
-                                          bool* out_is_head);
+                                          bool* out_is_head,
+                                          bool* out_is_grammar_jump = nullptr);
+    GrammarJumpFn                   grammar_jump_fn_;
     bool    spec_est_wants_any_draft_locked(int max_depth) const;
     int     spec_est_recommend_for_seq_locked(const SchedReq& s, int raw_want,
                                               double* marg, bool* out_pruned) const;

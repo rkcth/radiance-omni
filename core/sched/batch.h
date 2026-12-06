@@ -587,6 +587,10 @@ struct StepEntry {
      * sequence's own history, verified with no coupled row (Request::draft_suffix). Implies
      * `ngram`. */
     bool    suffix = false;
+    /* The drafts are lossless GBNF forced-token jump-forward tokens (--grammar-jump-forward):
+     * every token is the unique admissible token under the active grammar mask, verified as a
+     * chain with no coupled state (Request::draft_grammar_jump). */
+    bool    grammar_jump = false;
     /* Device row: the card overwrites its tokens, positions, rollback count and slots from the
      * StepSlot before the pass runs (advance.h); `ctx_len` is then only an upper bound for the
      * host-side ceilings. dev_tok/dev_out/dev_aux are advance.h's row descriptor: the verify

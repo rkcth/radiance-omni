@@ -461,6 +461,11 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
     srv["max_stop_bytes"]     = opt_.max_stop_bytes;
     srv["uptime_s"]           = unix_now() - started_at_;
     srv["in_flight"]          = in_flight_.load(std::memory_order_relaxed);
+    if (deps_.sched) {
+        const SchedMetrics sm = deps_.sched->metrics();
+        srv["grammar_jump_steps_total"]  = sm.grammar_jump_steps;
+        srv["grammar_jump_tokens_total"] = sm.grammar_jump_tokens;
+    }
 
     json caps = capabilities();
 

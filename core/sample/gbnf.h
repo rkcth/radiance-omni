@@ -241,6 +241,13 @@ public:
     void push_state();
     int  rollback();
 
+    /* Non-mutating token-level forced-token lookahead (see GrammarBackend::peek_forced_tokens).
+     * Returns 0..max_steps consecutive forced non-EOG token IDs without altering the live state. */
+    int peek_forced_tokens(int max_steps, int32_t* out_ids,
+                           uint32_t* scratch = nullptr, int64_t scratch_words = 0,
+                           const int32_t* stop_ids = nullptr, int n_stop = 0,
+                           const int32_t* suppress_ids = nullptr, int n_suppress = 0);
+
 private:
     /* A token that may still hold the start of a trigger word: its id and the stream offset of its
      * first byte. It ends where the next one starts, or at the scan's current offset. */
@@ -302,6 +309,8 @@ private:
     std::vector<uint32_t>          cps_;
     std::vector<const GbnfStack*>  current_;
     GbnfStacks                     spare_;
+    /* Reusable bitmask scratch for peek_forced_tokens() when caller does not supply one. */
+    std::vector<uint32_t>          jump_mask_;
 };
 
 /* Compile a grammar on the calling thread into the program every GbnfGrammar::create for the

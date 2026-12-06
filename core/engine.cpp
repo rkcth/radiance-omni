@@ -1739,7 +1739,8 @@ int Engine::step_loop() {
     /* Not in KL mode: its scored rows are copied out of the logits buffer after collection, and a
      * pass issued ahead would overwrite them. */
     pipelining_ = !cfg_.kld() && !cfg_.calib() && !embedding_ &&
-                  (serial_drafting() || block_drafting() || cfg_.n_spec <= 0);
+                  (serial_drafting() || block_drafting() || cfg_.n_spec <= 0 ||
+                   cfg_.grammar_jump_only);
     early_ids_ = !cfg_.kld() && !embedding_;
     /* A tree's acceptance moves K and V on the card behind the step issued ahead. The KL mode
      * drafts nothing and an embedding model declares no drafter, so no server reaches this today;
@@ -5931,6 +5932,12 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         enc_cache_.set_max_bytes(enc_cache_bytes);
         sched_.set_encoder_cache(enc_cache_bytes > 0 ? &enc_cache_ : nullptr);
         if (cvec_.has_cast()) sched_.set_cast_config(cast_cfg_);
+        if (cfg_.grammar_jump_forward) {
+            sched_.set_grammar_jump_fn([this](const Request& r, int max_steps, int32_t* out_ids) -> int {
+                if (ranks_.empty() || !ranks_[0]) return 0;
+                return ranks_[0]->sampler.peek_forced_tokens(r, max_steps, out_ids);
+            });
+        }
     }
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
      * (--busy-prefill-chunk) stays at or above it; below it every routed layer reads its pooled
@@ -7451,6 +7458,9 @@ std::string Engine::engine_info() const {
         sp["kind"]    = drafter_.kind == RAD_DRAFT_BLOCK ? "block" : "serial";
         sp["depth"]   = drafter_.depth;
     }
+    sp["grammar_jump_forward"] = cfg_.grammar_jump_forward;
+    if (cfg_.grammar_jump_forward)
+        sp["grammar_jump_max"] = cfg_.grammar_jump_max;
     e["speculation"] = std::move(sp);
     /* --expert-stats: where the counts are, for a client that reads them. */
     if (xstats_) e["expert_stats"] = { { "file", xstats_->path() }, { "interval_s", 30 } };
