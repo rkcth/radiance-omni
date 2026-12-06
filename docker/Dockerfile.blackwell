@@ -1,0 +1,161 @@
+# syntax=docker/dockerfile:1
+#
+# NVIDIA Blackwell (sm_120) CUDA container build for radiance-omni, designed for CPU-only
+# free GitHub Actions runners (nvcc compiles sm_120 SASS + forward PTX without a GPU) as
+# well as local builds.
+#
+# Supports both workstation/server RTX PRO 6000 (96 GB, GB202) and consumer RTX 5070 Ti /
+# RTX 5090 (GB203/GB202) via CMAKE_CUDA_ARCHITECTURES="120;120-virtual".
+#
+#   docker buildx build -f docker/Dockerfile.blackwell -t radiance-omni:blackwell .
+#   docker run --rm --gpus all -v /srv/models:/models:ro radiance-omni:blackwell --help
+
+ARG CUDA_VERSION=12.8.1
+ARG UBUNTU_VERSION=24.04
+ARG FFMPEG_VERSION=8.1.3
+ARG FFMPEG_SHA256=7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3
+
+# ----------------------------------------------------------------------------------------- ffmpeg
+FROM docker.io/ubuntu:${UBUNTU_VERSION} AS ffmpeg
+ARG FFMPEG_VERSION
+ARG FFMPEG_SHA256
+ARG JOBS=
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential nasm pkg-config ca-certificates curl xz-utils zlib1g-dev libdav1d-dev \
+      libwebp-dev libopenh264-dev \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /tmp
+RUN echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
+    curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o ffmpeg.tar.xz \
+ && echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum -c - \
+ && tar -xJf ffmpeg.tar.xz && cd "ffmpeg-${FFMPEG_VERSION}" \
+ && ./configure --prefix=/opt/ffmpeg --enable-shared --disable-static --disable-debug \
+      --disable-programs --disable-doc --disable-network --disable-autodetect --disable-everything \
+      --disable-avdevice --disable-avfilter --enable-swresample \
+      --enable-zlib --enable-libdav1d --enable-libwebp \
+      --enable-demuxer=mov,matroska,avi,mpegts,flv,ogg,gif,apng,image2pipe,image_png_pipe,image_jpeg_pipe,image_jpegls_pipe,image_jpegxl_pipe,image_webp_pipe,image_bmp_pipe,image_tiff_pipe,image_qoi_pipe,image_pgm_pipe,image_ppm_pipe,image_pbm_pipe,image_pam_pipe,image_gif_pipe,wav,w64,mp3,flac,aac,aiff \
+      --enable-decoder=h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg1video,mpeg2video,mjpeg,jpegls,png,apng,gif,webp,bmp,tiff,qoi,pgm,ppm,pbm,pam,pgmyuv,theora,vp3,flv,h263,pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_alaw,pcm_mulaw,mp3float,mp2float,flac,vorbis,opus,aac \
+      --enable-encoder=png,mjpeg,libwebp,libopenh264,aac --enable-muxer=mp4 --enable-libopenh264 \
+      --enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,mjpeg,png,gif,bmp,webp,vp3,qoi,pnm,h263,jpegxl,mpegaudio,flac,aac,vorbis,opus \
+ && make -j"${JOBS:-$(nproc)}" \
+ && make install \
+ && mkdir -p /opt/ffmpeg/share/doc/ffmpeg \
+ && cp LICENSE.md COPYING.LGPLv2.1 /opt/ffmpeg/share/doc/ffmpeg/ \
+ && sed -n 's/^#define FFMPEG_CONFIGURATION "\(.*\)"$/\1/p' config.h \
+      > /opt/ffmpeg/share/doc/ffmpeg/CONFIGURATION \
+ && echo "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz, sha256 ${FFMPEG_SHA256}" \
+      > /opt/ffmpeg/share/doc/ffmpeg/SOURCE \
+ && rm -rf /tmp/ffmpeg.tar.xz "/tmp/ffmpeg-${FFMPEG_VERSION}"
+
+# ------------------------------------------------------------------------------------------ build
+FROM docker.io/nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS build
+
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      cmake ninja-build pkg-config g++-14 gawk libdav1d7 libwebp7 libopenh264-7 \
+      libopenblas-dev ccache \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
+RUN echo /opt/ffmpeg/lib > /etc/ld.so.conf.d/ffmpeg.conf && ldconfig
+
+ENV CC=gcc-14 CXX=g++-14 PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig
+
+WORKDIR /src
+COPY . .
+
+ARG CUDA_ARCHITECTURES="120;120-virtual"
+ARG JOBS=4
+
+RUN --mount=type=cache,id=radiance-cuda-ccache,target=/ccache \
+    echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
+    export CCACHE_DIR=/ccache CCACHE_MAXSIZE=4G CCACHE_DEPEND=1; \
+    ccache -z > /dev/null \
+ && cmake -S . -B /build -G Ninja \
+      -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DCMAKE_INSTALL_PREFIX=/opt/radiance \
+      -DCMAKE_C_COMPILER=gcc-14 \
+      -DCMAKE_CXX_COMPILER=g++-14 \
+      -DCMAKE_CUDA_HOST_COMPILER=g++-14 \
+      -DRAD_WITH_HIP=OFF \
+      -DRAD_WITH_CUDA=ON \
+      -DRAD_WITH_FFMPEG=ON \
+      -DRAD_BUILD_TESTS=ON \
+      "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHITECTURES}" \
+      -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+      -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+      -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+ && cmake --build /build ${JOBS:+-j${JOBS}} \
+ && ccache -s \
+ && DESTDIR=/stage cmake --install /build \
+ && mkdir -p /stage/opt/radiance/share/radiance/recipes \
+ && cp data/recipes/*.recipe /stage/opt/radiance/share/radiance/recipes/ \
+ && elves=$(find /stage/opt/radiance -type f -exec sh -c 'head -c4 "$1" | grep -q ELF' _ {} \; -print) \
+ && strip --strip-unneeded $elves
+
+# ------------------------------------------------------------------------------------------- test
+FROM build AS test
+ARG RUN_TESTS=1
+ARG TEST_JOBS=2
+ARG TEST_CPU_BUDGET_SCALE=10
+ARG TEST_EXCLUDE=
+RUN set -e; \
+    echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
+    /build/bin/bw_selftest --catalogue-only /build/radiance_home/kernels/libbw.so; \
+    /build/bin/bw_selftest --cpu-dry-run /build/radiance_home/kernels/libbw.so /build/radiance_home/kernels/libref.so; \
+    if [ "${RUN_TESTS}" = "1" ]; then \
+      RAD_TEST_CPU_BUDGET_SCALE="${TEST_CPU_BUDGET_SCALE}" \
+      ctest --test-dir /build -LE 'gpu|oot|parity|perf' ${TEST_EXCLUDE:+-E "${TEST_EXCLUDE}"} \
+        -j"${TEST_JOBS}" --output-on-failure; \
+    fi; \
+    touch /build/host-tests-passed
+
+# ---------------------------------------------------------------------------------------- runtime
+FROM docker.io/nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION} AS runtime
+ARG CUDA_ARCHITECTURES="120;120-virtual"
+ARG CUDA_VERSION=12.8.1
+ARG VERSION=dev
+ARG REVISION=unknown
+
+LABEL org.opencontainers.image.title="radiance-omni" \
+      org.opencontainers.image.description="LLM inference engine for NVIDIA Blackwell (sm_120) GPUs (radiance-omni)" \
+      org.opencontainers.image.source="https://github.com/rkcth/radiance-omni" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      radiance.cuda-architectures="${CUDA_ARCHITECTURES}" \
+      radiance.cuda-version="${CUDA_VERSION}"
+
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      libstdc++6 libgomp1 libdav1d7 libwebp7 libopenh264-7 libopenblas0-pthread \
+      curl jq ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /opt/ffmpeg/lib /usr/share/doc/ffmpeg /data
+
+COPY --from=build /stage/opt/radiance /opt/radiance
+COPY --from=ffmpeg /opt/ffmpeg/lib/ /opt/ffmpeg/lib/
+COPY --from=ffmpeg /opt/ffmpeg/share/doc/ffmpeg/ /usr/share/doc/ffmpeg/
+COPY --from=test /build/host-tests-passed /opt/radiance/share/radiance/.host-tests-passed
+
+RUN set -e; \
+    echo /opt/ffmpeg/lib > /etc/ld.so.conf.d/ffmpeg.conf; \
+    ldconfig; \
+    for f in $(find /opt/radiance -type f -exec sh -c 'head -c4 "$1" | grep -q ELF' _ {} \; -print); do \
+      out=$(ldd "$f" 2>&1) || { echo "$f: $out" >&2; exit 1; }; \
+      if echo "$out" | grep -q 'not found'; then echo "$f: $out" >&2; exit 1; fi; \
+    done; \
+    /opt/radiance/bin/radiance --help > /dev/null; \
+    /opt/radiance/bin/bw_selftest --catalogue-only /opt/radiance/share/radiance/kernels/libbw.so > /dev/null; \
+    /usr/bin/curl --version > /dev/null; \
+    /usr/bin/jq --version > /dev/null
+
+ENV PATH=/opt/radiance/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+WORKDIR /data
+EXPOSE 8000
+ENTRYPOINT ["radiance"]
+CMD ["--help"]
