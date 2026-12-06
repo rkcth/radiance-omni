@@ -932,4 +932,47 @@ TEST(dp_prefill_virtual_pool_routes_by_prefix_hit_least_busy_and_failover) {
     CHECK(front.activity("pre1").uses >= 2);
 }
 
+TEST(front_sessions_cache_never_bypasses_readonly_remote_guard) {
+    TransportOptions to;
+    to.host = "0.0.0.0";
+    to.dashboard_readonly_remote = true;
+    Front front(to, 0);
+    Fixture m(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
+        o.model_id = "m";
+        o.dashboard_readonly_remote = true;
+    } });
+    front.add("m", {}, 100, false);
+    front.attach("m", {}, m.srv.get());
+
+    auto req = [](const char* peer, const char* host, const char* origin = nullptr,
+                  const char* sfs = nullptr) {
+        HttpRequest q;
+        q.method = "GET";
+        q.path = "/sessions";
+        q.query["model"] = "m";
+        q.raw_peer = peer;
+        q.peer = peer;
+        if (host) q.headers["Host"] = host;
+        if (origin) q.headers["Origin"] = origin;
+        if (sfs) q.headers["Sec-Fetch-Site"] = sfs;
+        return q;
+    };
+
+    /* Prime the 5-second /sessions cache from loopback. */
+    CHECK_EQ(front.forward(req("127.0.0.1:50122", "localhost:8000")).status, 200);
+    /* Private LAN gets 200 (cache hit allowed for readonly operator). */
+    CHECK_EQ(front.forward(req("192.168.1.50:50122", "192.168.1.10:8000")).status, 200);
+    /* Public IP, DNS-rebinding Host, and cross-origin/cross-site private LAN MUST NOT receive
+     * the cached 200 (immediate 403). */
+    CHECK_EQ(front.forward(req("8.8.8.8:50122", "192.168.1.10:8000")).status, 403);
+    CHECK_EQ(front.forward(req("192.168.1.50:50122", "evil.test:8000", nullptr, "same-origin")).status, 403);
+    CHECK_EQ(front.forward(req("192.168.1.50:50122", "192.168.1.10:8000", "https://evil.example")).status, 403);
+    CHECK_EQ(front.forward(req("192.168.1.50:50122", "192.168.1.10:8000", nullptr, "cross-site")).status, 403);
+    /* Cold model still returns 403 (not 409 model_not_open) to unauthorized remote callers. */
+    front.add("cold-m", {}, 100, false);
+    HttpRequest cold = req("8.8.8.8:50122", "192.168.1.10:8000");
+    cold.query["model"] = "cold-m";
+    CHECK_EQ(front.forward(std::move(cold)).status, 403);
+}
+
 RAD_TEST_MAIN()

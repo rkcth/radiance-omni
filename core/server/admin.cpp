@@ -336,8 +336,7 @@ HttpResponse Server::handle_props(const HttpRequest& req) {
     /* A path on this machine: it travels the way /v1/models' `root` does -- keyless it belongs
      * to the operator alone, with a key it rides with the key. The compatibility shape keeps
      * the field; a stranger sees it empty, which is also what a --model stdin read is. */
-    o["model_path"] = (!opt_.api_key.empty() || local_operator(req)) ? opt_.model_path
-                                                                     : std::string();
+    o["model_path"] = has_admin_access(req) ? opt_.model_path : std::string();
     o["modalities"]  = std::move(modal);
     o["endpoint_slots"]   = false;
     o["endpoint_props"]   = false;
@@ -345,7 +344,7 @@ HttpResponse Server::handle_props(const HttpRequest& req) {
     /* The template's source text is the container's own bytes, gated like model_path above;
      * a keyless stranger has no reader for it anyway. The capability flags stay -- a client
      * needs them to build a request, and they name no path and quote no source. */
-    o["chat_template"]      = (deps_.chat && (!opt_.api_key.empty() || local_operator(req)))
+    o["chat_template"]      = (deps_.chat && has_admin_access(req))
                                   ? deps_.chat->source()
                                   : std::string();
     o["chat_template_caps"] = json::parse(deps_.chat ? deps_.chat->caps() : std::string("{}"),
@@ -444,6 +443,7 @@ json Server::capabilities() const {
  * containers or placement (ServerOptions::engine_info). `endpoints` is the router's own table, so
  * it cannot go stale. */
 HttpResponse Server::handle_server_info(const HttpRequest& req) {
+    if (!has_readonly_access(req)) return forbidden_readonly(req);
     json srv;
     srv["model"]              = opt_.model_id;
     srv["version"]            = opt_.version;
@@ -513,13 +513,22 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
         if (e.is_discarded() || !e.is_object())
             RAD_WARN("server: engine_info is not a JSON object; /server_info omits it");
         else {
-            /* One member names a file on this machine -- expert_stats.file, the xstats output,
-             * the same path the model card strips for strangers (server.cpp). /server_info
-             * answers keyless by the dashboard-data posture, but a filesystem path is not
-             * dashboard data: a stranger gets the interval, never the path. */
-            if (opt_.api_key.empty() && !local_operator(req) && e.contains("expert_stats") &&
-                e["expert_stats"].is_object())
-                e["expert_stats"].erase("file");
+            /* Strip filesystem paths for non-admin callers (including read-only remote dashboard
+             * clients): never expose host directory paths, xstats file paths, checkpoint dirs, or
+             * control vector file paths. Keep only the container filename so the dashboard label
+             * stays informative without leaking host layout. */
+            if (!has_admin_access(req)) {
+                if (e.contains("expert_stats") && e["expert_stats"].is_object())
+                    e["expert_stats"].erase("file");
+                if (e.contains("control_vector") && e["control_vector"].is_object())
+                    e["control_vector"].erase("file");
+                e.erase("checkpoint_dir");
+                if (auto it = e.find("container"); it != e.end() && it->is_string()) {
+                    const std::string p = it->get<std::string>();
+                    const size_t slash = p.find_last_of("/\\");
+                    if (slash != std::string::npos) e["container"] = p.substr(slash + 1);
+                }
+            }
             o["engine"] = std::move(e);
         }
     }
@@ -537,7 +546,7 @@ HttpResponse Server::handle_diagnostics(const HttpRequest& req) {
         return error_response(err_not_implemented(
             "the server was not given a diagnostics provider; this build has no engine attached"),
                 req.peer);
-    if (opt_.api_key.empty() && !local_operator(req)) {
+    if (!has_admin_access(req)) {
         /* A cross-origin browser is not a loopback client even when the victim's own machine
          * serves this port, and under rebinding or a localhost proxy the socket alone says
          * loopback for anyone: the Host is what still names who the client asked. */
@@ -561,12 +570,11 @@ HttpResponse Server::handle_reset_prefix_cache(const HttpRequest& req) {
 
     /* Wiping every client's cached prefix is an operator act: keyless, it belongs to the
      * machine, not to whichever browser or page can reach the port. */
-    if (opt_.api_key.empty() && !local_operator(req))
-        return error_response(
-            err_forbidden("without --api-key, /reset_prefix_cache runs only from a loopback "
-                          "client naming this machine; start the server with --api-key to run "
-                          "it from elsewhere"),
-            req.peer);
+    if (!has_admin_access(req))
+        return forbidden_admin(req,
+                               "without --api-key, /reset_prefix_cache runs only from a loopback "
+                               "client naming this machine; start the server with --api-key to run "
+                               "it from elsewhere");
 
     const int64_t n = deps_.sched->reset_prefix_cache();
     if (n < 0)
@@ -583,12 +591,11 @@ HttpResponse Server::handle_reset_prefix_cache(const HttpRequest& req) {
 HttpResponse Server::handle_max_in_flight(const HttpRequest& req) {
     if (!deps_.sched)
         return error_response(err_not_implemented("the server has no engine attached"), req.peer);
-    if (opt_.api_key.empty() && !local_operator(req))
-        return error_response(
-            err_forbidden("without --api-key, /admin/max-in-flight runs only from a loopback "
-                          "client naming this machine; start the server with --api-key to run "
-                          "it from elsewhere"),
-            req.peer);
+    if (!has_admin_access(req))
+        return forbidden_admin(req,
+                               "without --api-key, /admin/max-in-flight runs only from a loopback "
+                               "client naming this machine; start the server with --api-key to run "
+                               "it from elsewhere");
 
     bool over = false, deep = false;
     const json body = parse_json_bounded(req.body, 0, &over, &deep);
@@ -630,12 +637,11 @@ HttpResponse Server::handle_prefix_cache_save(const HttpRequest& req) {
     if (!deps_.save_prefix_cache)
         return error_response(
             err_not_implemented("this server does not support saving the prefix cache"), req.peer);
-    if (opt_.api_key.empty() && !local_operator(req))
-        return error_response(
-            err_forbidden("without --api-key, /admin/prefix-cache/save runs only from a loopback "
-                          "client naming this machine; start the server with --api-key to run "
-                          "it from elsewhere"),
-            req.peer);
+    if (!has_admin_access(req))
+        return forbidden_admin(req,
+                               "without --api-key, /admin/prefix-cache/save runs only from a "
+                               "loopback client naming this machine; start the server with "
+                               "--api-key to run it from elsewhere");
 
     /* Security: never accept a client-supplied filesystem path (prevents arbitrary file
      * overwrite/creation via HTTP). Always write strictly to the server-configured

@@ -381,6 +381,11 @@ TEST(scheduler_cards_and_groups) {
     CHECK_EQ(yload("scheduler: {warm-up: false}\nmodels:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
     CHECK(!fc.warm_up);
     CHECK(refused("scheduler: {warm-up: soon}\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK_EQ(yload("server: {dashboard-readonly-remote: false}\nmodels:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK(!fc.models[0].cfg.dashboard_readonly_remote);
+    CHECK_EQ(yload("server: {dashboard-readonly-remote: true}\nmodels:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK(fc.models[0].cfg.dashboard_readonly_remote);
+    CHECK(refused("models:\n  a: {model: /m/a.rad, dashboard-readonly-remote: true}\n"));
 }
 
 /* ------------------------------------------------------------------ merged */

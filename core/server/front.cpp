@@ -249,9 +249,24 @@ void Front::install_routes(const Router& model_router) {
     }
     for (const auto& [p, fn] : own)
         router_.get(p, [this, fn = fn](const HttpRequest& q) { return (this->*fn)(q); });
-    /* The page itself, from here: it names no model, and asking one for it would wake that one. */
-    router_.get("/", [](const HttpRequest&) { return dashboard_page(); });
-    router_.get("/dashboard", [](const HttpRequest&) { return dashboard_page(); });
+    /* The page itself, from here: it names no model, and asking one for it would wake that one.
+     * On a keyed server the static HTML shell holds no data and prompts for the API key; keyless,
+     * the page follows the read-only observability guard. */
+    auto page = [this](const HttpRequest& q) -> HttpResponse {
+        if (topts_.api_key.empty() && !caller_is_readonly_operator(q)) {
+            return refuse(q.path, 403, "permission_error",
+                          topts_.dashboard_readonly_remote
+                              ? "read-only remote dashboard requires a direct private/local LAN "
+                                "peer with GET/HEAD and no cross-origin or cross-site headers, or "
+                                "loopback / --api-key"
+                              : "without --api-key, the dashboard answers only a loopback client "
+                                "naming this machine; start with --api-key or "
+                                "--dashboard-readonly-remote for private LAN read-only access");
+        }
+        return dashboard_page();
+    };
+    router_.get("/", page);
+    router_.get("/dashboard", page);
     for (const std::string& path : model_router.socket_routes())
         router_.socket(path, [this](const HttpRequest& q, WsConn& c) { forward_socket(q, c); });
 }
@@ -764,6 +779,16 @@ static bool control_vector_change(const HttpRequest& q) {
  * at registration in server.cpp) rather than re-listing it: one source, and the match is the
  * router's -- so slash forms and the DELETE /sessions/:label shape decide exactly as the handler
  * is reached, and a route cannot be guarded in one place and not the other. */
+bool Front::caller_is_readonly_operator(const HttpRequest& q) const {
+    if (readonly_operator_rule_) return readonly_operator_rule_(q);
+    if (!topts_.api_key.empty()) {
+        if (q.authenticated || q.raw_peer.empty()) return true;
+        if (!topts_.dashboard_readonly_remote) return false;
+    }
+    return server::local_operator_readonly(q, topts_.host, topts_.local_hosts,
+                                           topts_.dashboard_readonly_remote);
+}
+
 bool Front::guarded_route(const HttpRequest& q) const {
     return router_.guarded(q.method, q.path);
 }
@@ -901,6 +926,22 @@ HttpResponse Front::forward(HttpRequest q) {
      * keep one that nobody asks anything of from going idle. */
     const bool cvec_change = control_vector_change(q);
     const bool pc_save = q.method == "POST" && path_canonical(q.path) == "/admin/prefix-cache/save";
+    /* Reject unauthorized dashboard telemetry reads immediately before touching model state
+     * or serving cached /sessions entries. */
+    if (dashboard_read(q)) {
+        const std::string p = path_canonical(q.path);
+        const bool ro_route = p == "/stats" || p == "/sessions" || p == "/graph" || p == "/server_info";
+        if (ro_route && !caller_is_readonly_operator(q)) {
+            return refuse(q.path, 403, "permission_error",
+                          topts_.dashboard_readonly_remote
+                              ? "read-only remote dashboard requires a direct private/local LAN "
+                                "peer with GET/HEAD and no cross-origin or cross-site headers, or "
+                                "loopback / --api-key"
+                              : "without --api-key, dashboard and metrics routes answer only a "
+                                "loopback client naming this machine; start with --api-key or "
+                                "--dashboard-readonly-remote for private LAN read-only access");
+        }
+    }
     if (dashboard_read(q) || validation || cvec_change || pc_save) {
         Entry* r = nullptr;
         bool via_virtual = false;
@@ -925,10 +966,14 @@ HttpResponse Front::forward(HttpRequest q) {
             if (r && r->server) hold = lease_quiet(r);
         }
         if (hold) {
-            const bool sessions = q.path == "/sessions";
+            const bool sessions = path_canonical(q.path) == "/sessions";
+            const bool full_op = caller_is_operator(q);
             const std::string name = r->name;
             const uint64_t now = rad_mono_ns();
-            if (sessions) {
+            /* Only full operators share the unredacted /sessions cache (which carries client
+             * session labels); read-only remote callers bypass it so handle_sessions redacts
+             * labels per request without leaking or polluting the cache. */
+            if (sessions && full_op) {
                 std::lock_guard<std::mutex> lk(sessions_mu_);
                 const auto it = sessions_read_.find(name);
                 if (it != sessions_read_.end() && now - it->second.first < kSessionsKeepNs) {
@@ -945,7 +990,7 @@ HttpResponse Front::forward(HttpRequest q) {
              * that came through a virtual id arrives as the member. */
             if (!validation || via_virtual) serve_as(&q, model, r->name, via_virtual);
             HttpResponse resp = r->server->router().dispatch(std::move(q));
-            if (sessions && resp.status == 200) {
+            if (sessions && full_op && resp.status == 200) {
                 std::lock_guard<std::mutex> lk(sessions_mu_);
                 sessions_read_[name] = { now, resp.body };
             }
@@ -1163,7 +1208,10 @@ HttpResponse Front::models(const HttpRequest& q) {
         json extra = json::object();
         if (describe_) {
             const json j = json::parse(describe_(row.name), nullptr, false);
-            if (j.is_object()) extra = j;
+            if (j.is_object()) {
+                extra = j;
+                if (!caller_is_operator(q)) extra.erase("error");
+            }
         }
         std::vector<json> cards;
         if (row.hold) {
@@ -1279,6 +1327,16 @@ HttpResponse Front::health(const HttpRequest& q) {
 }
 
 HttpResponse Front::metrics(const HttpRequest& q) {
+    if (!caller_is_readonly_operator(q)) {
+        return refuse(q.path, 403, "permission_error",
+                      topts_.dashboard_readonly_remote
+                          ? "read-only remote dashboard requires a direct private/local LAN peer "
+                            "with GET/HEAD and no cross-origin or cross-site headers, or loopback "
+                            "/ --api-key"
+                          : "without --api-key, /metrics answers only a loopback client naming "
+                            "this machine; start with --api-key or --dashboard-readonly-remote "
+                            "for private LAN read-only access");
+    }
     std::vector<std::string> texts;
     std::string type;
     for (auto& [e, hold] : hold_open()) {

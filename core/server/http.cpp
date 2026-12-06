@@ -65,6 +65,141 @@ bool HttpRequest::peer_is_loopback() const {
     return IN6_IS_ADDR_V4MAPPED(&v6) && v6.s6_addr[12] == 127;
 }
 
+namespace {
+bool is_private_or_loopback_v4(uint32_t ip) {
+    /* 127.0.0.0/8 loopback, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 (RFC 1918),
+     * 100.64.0.0/10 (RFC 6598 CGNAT / Tailscale), 169.254.0.0/16 (RFC 3927 link-local). */
+    return (ip & 0xFF000000u) == 0x7F000000u ||
+           (ip & 0xFF000000u) == 0x0A000000u ||
+           (ip & 0xFFF00000u) == 0xAC100000u ||
+           (ip & 0xFFFF0000u) == 0xC0A80000u ||
+           (ip & 0xFFC00000u) == 0x64400000u ||
+           (ip & 0xFFFF0000u) == 0xA9FE0000u;
+}
+
+/* Parse a bare numeric IP (optional %zone for IPv6 link-local) and report whether it is valid
+ * and whether it belongs to a private or loopback range. */
+bool parse_and_classify_private(const std::string& addr, bool* valid_out) {
+    *valid_out = false;
+    if (addr.empty()) return false;
+    in_addr v4{};
+    if (inet_pton(AF_INET, addr.c_str(), &v4) == 1) {
+        *valid_out = true;
+        return is_private_or_loopback_v4(ntohl(v4.s_addr));
+    }
+    std::string v6s = addr;
+    bool has_zone = false;
+    const size_t pct = v6s.find('%');
+    if (pct != std::string::npos) {
+        if (pct == 0 || pct + 1 >= v6s.size()) return false;
+        v6s = v6s.substr(0, pct);
+        has_zone = true;
+    }
+    in6_addr v6{};
+    if (inet_pton(AF_INET6, v6s.c_str(), &v6) != 1) return false;
+    *valid_out = true;
+    const bool link_local = v6.s6_addr[0] == 0xFEu && (v6.s6_addr[1] & 0xC0u) == 0x80u;
+    if (has_zone) return link_local;
+    if (IN6_IS_ADDR_LOOPBACK(&v6)) return true;
+    if (IN6_IS_ADDR_V4MAPPED(&v6)) {
+        const uint32_t ip = ((uint32_t)v6.s6_addr[12] << 24) |
+                            ((uint32_t)v6.s6_addr[13] << 16) |
+                            ((uint32_t)v6.s6_addr[14] << 8)  |
+                            (uint32_t)v6.s6_addr[15];
+        return is_private_or_loopback_v4(ip);
+    }
+    /* IPv6 ULA fc00::/7 (RFC 4193) and link-local fe80::/10 (RFC 4291). */
+    return (v6.s6_addr[0] & 0xFEu) == 0xFCu || link_local;
+}
+
+bool is_port_digits(const std::string& s) {
+    if (s.empty() || s.size() > 5) return false;
+    unsigned val = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        val = val * 10u + (unsigned)(c - '0');
+    }
+    return val <= 65535u;
+}
+
+/* Format a socket peer as "addr:port", bracketing IPv6 addresses so the port separator is
+ * never ambiguous with an IPv6 hextet (e.g. "[::1]:1234" vs bare "::1:1234"). */
+std::string format_peer_addr(const std::string& addr, int port) {
+    if (addr.find(':') != std::string::npos && (addr.empty() || addr.front() != '['))
+        return "[" + addr + "]:" + std::to_string(port);
+    return addr + ":" + std::to_string(port);
+}
+
+/* Host header guard for the --dashboard-readonly-remote LAN branch: defeats DNS rebinding
+ * (where an attacker's domain like evil.test resolves to a LAN or loopback IP so the victim's
+ * browser sends same-origin GETs) and localhost reverse proxies carrying a public Host. */
+bool host_is_private_or_allowed(const HttpRequest& req, const std::string& bind_host,
+                                const std::vector<std::string>& local_hosts) {
+    if (req.host_is_loopback()) return true;
+    const std::string host = req.host_authority();
+    if (host.empty()) return req.raw_peer.empty();
+    /* Allow numeric private/local IP literals (IPv4 RFC-1918/CGNAT/link-local, IPv6 ULA/LL). */
+    bool valid_ip = false;
+    if (parse_and_classify_private(host, &valid_ip)) return true;
+    if (valid_ip) return false;  /* numeric public IP literal */
+    /* Allow mDNS (*.local, RFC 6762) and RFC 8375 (*.home.arpa), which cannot be rebound on
+     * public DNS. Reject bare ".local" / ".home.arpa". */
+    if ((host.size() > 6 && host.ends_with(".local")) ||
+        (host.size() > 10 && host.ends_with(".home.arpa")))
+        return true;
+    /* Allow explicitly pinned --allow-host names. */
+    for (const std::string& a : local_hosts) {
+        if (ascii_lower(a) == host) return true;
+    }
+    /* Allow concrete --host bind name/address. */
+    std::string bind = ascii_lower(bind_host);
+    if (!bind.empty() && bind.front() == '[' && bind.back() == ']')
+        bind = bind.substr(1, bind.size() - 2);
+    if (!bind.empty() && bind != "0.0.0.0" && bind != "::" && bind != "*")
+        return bind == host;
+    return false;
+}
+}  // namespace
+
+bool HttpRequest::peer_is_private_or_loopback() const {
+    /* Strictly read the kernel socket peer, never X-Forwarded-For / attributed peer. */
+    if (raw_peer.empty()) return true;
+    if (raw_peer.front() == '[') {
+        const size_t close = raw_peer.find(']');
+        if (close == std::string::npos) return false;
+        if (close + 1 < raw_peer.size()) {
+            if (raw_peer[close + 1] != ':' || !is_port_digits(raw_peer.substr(close + 2)))
+                return false;
+        }
+        bool valid = false;
+        return parse_and_classify_private(raw_peer.substr(1, close - 1), &valid);
+    }
+    const size_t first_colon = raw_peer.find(':');
+    const size_t last_colon = raw_peer.rfind(':');
+    if (first_colon == std::string::npos) {
+        /* Bare IPv4 address (no port). */
+        bool valid = false;
+        return parse_and_classify_private(raw_peer, &valid);
+    }
+    if (first_colon == last_colon) {
+        /* IPv4 with :port (exactly one colon). */
+        if (!is_port_digits(raw_peer.substr(last_colon + 1))) return false;
+        bool valid = false;
+        return parse_and_classify_private(raw_peer.substr(0, last_colon), &valid);
+    }
+    /* Multiple colons (unbracketed IPv6): parse the full string FIRST so bare IPv6 addresses
+     * like "::1:1234" are classified as themselves (not misparsed by stripping ":1234" into
+     * "::1"). Only if the whole string is not a valid IPv6 address (e.g. legacy unbracketed
+     * "::ffff:192.168.1.50:50122" or "fd00::1:50122") do we strip a trailing numeric :port. */
+    bool valid = false;
+    const bool priv = parse_and_classify_private(raw_peer, &valid);
+    if (valid) return priv;
+    if (is_port_digits(raw_peer.substr(last_colon + 1))) {
+        return parse_and_classify_private(raw_peer.substr(0, last_colon), &valid);
+    }
+    return false;
+}
+
 /* The parsed form of one "--trusted-proxy CIDR": network, prefix length, family. */
 namespace {
 struct Cidr {
@@ -563,6 +698,16 @@ bool HttpRequest::is_cross_origin() const {
     return ascii_lower(auth) != ascii_lower(header("Host"));
 }
 
+bool HttpRequest::is_cross_site_fetch() const {
+    const std::string raw = header("Sec-Fetch-Site");
+    if (raw.empty()) return false;
+    const size_t b = raw.find_first_not_of(" \t");
+    if (b == std::string::npos) return false;
+    const size_t e = raw.find_last_not_of(" \t");
+    const std::string s = ascii_lower(raw.substr(b, e - b + 1));
+    return !(s == "same-origin" || s == "same-site" || s == "none");
+}
+
 std::string HttpRequest::host_authority() const {
     std::string h = ascii_lower(header("Host"));
     if (h.empty()) return h;
@@ -613,6 +758,32 @@ bool local_operator(const HttpRequest& req, const std::string& bind_host,
     if (!bind.empty() && bind != "0.0.0.0" && bind != "::" && bind != "*")
         return bind == host;
     return false;
+}
+
+bool local_operator_readonly(const HttpRequest& req, const std::string& bind_host,
+                             const std::vector<std::string>& local_hosts,
+                             bool dashboard_readonly_remote) {
+    /* Reject cross-origin and cross-site fetches unconditionally so a malicious website in a
+     * user's browser cannot scrape LAN dashboard telemetry. */
+    if (req.is_cross_origin() || req.is_cross_site_fetch()) return false;
+    {
+        const std::string raw_origin = req.header("Origin");
+        const size_t b = raw_origin.find_first_not_of(" \t");
+        if (b != std::string::npos) {
+            const size_t e = raw_origin.find_last_not_of(" \t");
+            if (ascii_lower(raw_origin.substr(b, e - b + 1)) == "null") return false;
+        }
+    }
+    if (local_operator(req, bind_host, local_hosts)) return true;
+    if (!dashboard_readonly_remote) return false;
+    if (req.method != "GET" && req.method != "HEAD") return false;
+    /* Never trust X-Forwarded-For or Forwarded for keyless remote access: reject on ANY
+     * case-insensitive presence (even empty or multi-header), admitting only direct LAN peers. */
+    if (req.has_header("X-Forwarded-For") || req.has_header("Forwarded"))
+        return false;
+    /* Verify Host against DNS rebinding and localhost reverse proxies. */
+    if (!host_is_private_or_allowed(req, bind_host, local_hosts)) return false;
+    return req.peer_is_private_or_loopback();
 }
 
 /* The API key a browser's socket carries. A browser cannot set a header on a WebSocket, so
@@ -698,13 +869,16 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
 
     const std::string api_key = o.api_key;
     const bool cors = o.cors;
+    const std::string bind_host = o.host;
+    const std::vector<std::string> local_hosts = o.local_hosts;
+    const bool ro_remote = o.dashboard_readonly_remote;
     const std::vector<std::string> trusted = o.trusted_proxies;
     /* The two addresses every bridged request carries: the socket as the kernel saw it, and
      * the caller the vouched chain names. Only the first is ever read for authority. The
      * attributed name arrives in a header, so it is sanitized where it is made — `peer` is
      * log-facing text by construction, and a guard must never meet it anyway. */
     auto fill_peers = [trusted](HttpRequest& req, const httplib::Request& hreq) {
-        req.raw_peer = hreq.remote_addr + ":" + std::to_string(hreq.remote_port);
+        req.raw_peer = format_peer_addr(hreq.remote_addr, hreq.remote_port);
         req.peer = log_sanitize(attributed_client(hreq.remote_addr,
                                                   hreq.get_header_value("X-Forwarded-For"),
                                                   trusted))
@@ -741,8 +915,9 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     };
 
     /* What a request must pass before its body is read, so a refused one never has it buffered. */
-    auto gate = [api_key, cors, key_ok, who](const httplib::Request& hreq,
-                                             httplib::Response& hres) -> bool {
+    auto gate = [api_key, cors, key_ok, who, bind_host, local_hosts,
+                 ro_remote](const httplib::Request& hreq,
+                            httplib::Response& hres) -> bool {
         if (cors) {
             hres.set_header("Access-Control-Allow-Origin", "*");
             hres.set_header("Access-Control-Allow-Headers", kCorsHeaders);
@@ -763,6 +938,27 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         const bool exempt = (reads && (probe || p == "/ping")) || (p == "/ping" && m == "POST");
         if (!api_key.empty() && !exempt) {
             if (!key_ok(hreq)) {
+                /* Opt-in --dashboard-readonly-remote: allow direct private-LAN GET/HEAD reads
+                 * to strictly safe, non-waking dashboard/telemetry routes without an API key,
+                 * while keeping all mutating /admin, inference, model-waking (/load, /version),
+                 * and /diagnostics routes behind the key. */
+                const bool ro_path =
+                    p == "/metrics" || p == "/stats" || p == "/history" || p == "/graph" ||
+                    p == "/sessions" || p == "/server_info" || p == "/admin/fleet" ||
+                    p == "/v1/models" || p == "/models";
+                if (ro_remote && reads && ro_path &&
+                    !hreq.has_header("X-Forwarded-For") && !hreq.has_header("Forwarded")) {
+                    HttpRequest probe_req;
+                    probe_req.method = m;
+                    probe_req.path = p;
+                    probe_req.raw_peer = format_peer_addr(hreq.remote_addr, hreq.remote_port);
+                    for (const char* hk : {"Host", "Origin", "Sec-Fetch-Site"}) {
+                        if (hreq.has_header(hk))
+                            probe_req.headers[hk] = hreq.get_header_value(hk);
+                    }
+                    if (local_operator_readonly(probe_req, bind_host, local_hosts, true))
+                        return true;
+                }
                 /* Logged in Server::error_response's format; the gate answers before the router. */
                 RAD_INFO("req refused from %s -> 401 authentication_error: invalid api key",
                          who(hreq).c_str());
@@ -996,7 +1192,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
          * which reader you ask. Refuse the whole request rather than pick a reader.
          * (Duplicated Content-Length is httplib's own rejection, in read_headers.) The lookup
          * is case-insensitive, so `Authorization` beside `authorization` counts as two. */
-        for (const char* h : {"Host", "Authorization", "X-Api-Key", "Origin"}) {
+        for (const char* h : {"Host", "Authorization", "X-Api-Key", "Origin", "Sec-Fetch-Site"}) {
             if (q.get_header_value_count(h) > 1) {
                 RAD_INFO("req refused from %s -> 400 invalid_request_error: duplicate %s header",
                          who(q).c_str(), h);
@@ -1059,6 +1255,11 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     impl_->port.store(port);
     RAD_INFO("server: listening on http://%s:%d (%d threads, up to %zu)", o.host.c_str(), port,
              nt, most);
+    if (o.dashboard_readonly_remote) {
+        RAD_INFO("server: --dashboard-readonly-remote enabled: read-only dashboard/metrics "
+                 "routes are accessible from private LAN peers without an API key; "
+                 "all mutating /admin/* endpoints remain locked to loopback or --api-key");
+    }
     return svr.listen_after_bind() ? RAD_OK : RAD_E_IO;
 }
 

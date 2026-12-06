@@ -261,6 +261,10 @@ struct ServerOptions {
     /* Extra Host authorities the keyless "loopback only" guards accept (--allow-host): names an
      * operator reaches the box by that the loopback IP check cannot know. Case-insensitive. */
     std::vector<std::string> local_hosts;
+    /* --dashboard-readonly-remote: opt-in read-only keyless dashboard and metrics access for
+     * private/local LAN peers (default false). Mutating /admin routes stay strictly locked
+     * to loopback (local_operator) or --api-key. */
+    bool        dashboard_readonly_remote = false;
     /* --trusted-proxy: CIDRs whose sockets may name the client behind them via X-Forwarded-For.
      * Attribution for the log; no guard reads it. See TransportOptions::trusted_proxies. */
     std::vector<std::string> trusted_proxies;
@@ -325,6 +329,10 @@ public:
     /* The identity the keyless "loopback only" guards accept: loopback socket, no foreign
      * Origin, and a Host that names this box (server::local_operator, http.cpp). */
     bool local_operator(const HttpRequest& req) const;
+    /* Read-only observability identity: local_operator(req), or (when --dashboard-readonly-remote
+     * is enabled) a direct private/local LAN GET/HEAD with no cross-origin/cross-site headers.
+     * NEVER used for mutating admin endpoints or sensitive host diagnostics. */
+    bool local_operator_readonly(const HttpRequest& req) const;
     void stop();
     /* stop() without the transport: for a server behind a Front (front.h), which owns the socket.
      * Ends video and shape jobs and drains finished generations. */
@@ -499,6 +507,10 @@ private:
 
     HttpResponse error_response(const ApiError& e, const std::string& peer,
                                 ApiShape shape = ApiShape::OpenAI);
+    bool         has_admin_access(const HttpRequest& req) const;
+    bool         has_readonly_access(const HttpRequest& req) const;
+    HttpResponse forbidden_admin(const HttpRequest& req, const char* default_msg);
+    HttpResponse forbidden_readonly(const HttpRequest& req);
     /* The 499 answer for a request whose client hung up, counted in the HTTP metrics. */
     HttpResponse client_closed();
     /* Request log: one info line at admission and one from record() at the end (who asked what,

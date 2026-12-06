@@ -58,6 +58,8 @@ struct HttpRequest {
     std::function<bool()> closed;
 
     std::string header(const std::string& k, const std::string& def = "") const;
+    /* Case-insensitive header presence check (CiLess), true even when the header value is empty. */
+    bool        has_header(const std::string& k) const { return headers.find(k) != headers.end(); }
     std::string param(const std::string& k, const std::string& def = "") const;
     /* The first form part named `k` (a field or a file), or null. */
     const FormPart* part(const std::string& k) const;
@@ -66,11 +68,19 @@ struct HttpRequest {
      * in-process request). Reads the socket, never the attributed peer: a proxy an operator
      * vouched for can name any caller it likes; that changes the log line, not the guard. */
     bool        peer_is_loopback() const;
+    /* True when raw_peer is loopback or a private/local LAN address: 127.0.0.0/8, 10.0.0.0/8,
+     * 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 (CGNAT/Tailscale), 169.254.0.0/16,
+     * IPv4-mapped IPv6 (::ffff:...) unwrapped and checked identically, ::1, fc00::/7 (ULA),
+     * fe80::/10 (link-local), or absent (in-process). Reads ONLY raw_peer, never X-Forwarded-For. */
+    bool        peer_is_private_or_loopback() const;
     /* True when the request comes from a browser on another origin: an `Origin` header whose
      * authority differs from `Host`. Scripts send no Origin, so this never fires for curl or an
      * SDK. Through a proxy that rewrites Host, every browser reads as cross-origin -- which is
      * exactly the case the "loopback-only" guards must not wave through. */
     bool        is_cross_origin() const;
+    /* True when the request carries a cross-site Fetch Metadata header (`Sec-Fetch-Site:
+     * cross-site`, or any value other than same-origin / same-site / none). Absent -> false. */
+    bool        is_cross_site_fetch() const;
     /* The Host header's authority, lowercased with the port stripped; "" when there is no Host.
      * The name a browser believes it is talking to — under DNS rebinding the attacker's own, and
      * through a proxy the public one, neither of which the peer's address shows. */
@@ -97,6 +107,14 @@ bool ip_in_cidr(const std::string& addr, const std::string& cidr);
  * answers loopback callers keyless reads this, the fleet's front included. */
 bool local_operator(const HttpRequest& req, const std::string& bind_host,
                     const std::vector<std::string>& local_hosts);
+
+/* Read-only observability identity: true when `local_operator(...)` holds, OR when
+ * `dashboard_readonly_remote` is enabled, the method is strictly GET or HEAD, `raw_peer` is a
+ * private/local LAN address (never X-Forwarded-For), and the request is neither cross-origin nor
+ * cross-site. NEVER used for mutating admin endpoints or host diagnostics. */
+bool local_operator_readonly(const HttpRequest& req, const std::string& bind_host,
+                             const std::vector<std::string>& local_hosts,
+                             bool dashboard_readonly_remote);
 
 /* The caller a proxy chain vouches for. `raw_addr` is the socket peer (no port), `xff` the
  * request's X-Forwarded-For value ("" when there is none), `trusted` the vouched CIDRs.
@@ -260,6 +278,11 @@ struct TransportOptions {
     size_t      max_inflight_body_bytes = 0;
     std::string api_key;                  /* "" disables the check */
     bool        cors = true;
+    /* Extra Host authorities accepted by local_operator() (--allow-host). */
+    std::vector<std::string> local_hosts;
+    /* --dashboard-readonly-remote: opt-in keyless read-only dashboard/metrics access for private
+     * LAN peers (default false). Mutating /admin routes remain locked to loopback or --api-key. */
+    bool        dashboard_readonly_remote = false;
     /* --trusted-proxy, repeatable: CIDRs whose sockets may vouch for their caller through
      * X-Forwarded-For. Empty: no socket vouches for anything and peer always equals raw_peer.
      * Attribution rewrites the logged caller, never an authority -- see HttpRequest::peer. */
