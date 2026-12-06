@@ -40,6 +40,9 @@ Server::Server(const Deps& d, const ServerOptions& o)
     lim_.max_stops = opt_.max_stops;
     lim_.max_stop_bytes = opt_.max_stop_bytes;
     lim_.strict_api = opt_.strict_api;
+#ifdef RAD_OMNI_ONLY
+    lim_.defer_think_grammar = opt_.defer_think_grammar;
+#endif
     lim_.control_vector_names = (bool)deps_.control_vector.acquire;
     lim_.allow_image = opt_.allow_image;
     lim_.allow_video = opt_.allow_video;
@@ -2360,7 +2363,11 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
         opt.add_generation_prompt = true;
         opt.enable_thinking       = r.ttc_enable_thinking;
         opt.reasoning_format      = r.ttc_reasoning_format;
+#ifdef RAD_OMNI_ONLY
+        opt.allow_defer_think     = lim_.defer_think_grammar && refine_req->sp.reasoning.has_close_seq();
+#else
         opt.allow_defer_think     = refine_req->sp.reasoning.has_close_seq();
+#endif
         if (has_orig_constraint) {
             opt.grammar     = r.ttc_raw_grammar;
             opt.json_schema = r.ttc_json_schema;

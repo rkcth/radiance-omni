@@ -26,12 +26,19 @@ set(RAD_WITH_FFMPEG "AUTO" CACHE STRING
     "ON | OFF | AUTO -- decode image, video and audio parts with libavformat/libavcodec/libswscale/libswresample")
 set_property(CACHE RAD_WITH_FFMPEG PROPERTY STRINGS ON OFF AUTO)
 option(RAD_BUILD_TESTS "Build the test suite"                            ON)
+option(RAD_OMNI_ONLY   "Enable radiance-omni-only features (OMNI-ONLY -- DO NOT UPSTREAM)" ON)
 option(RAD_ENABLE_KV_ROLLBACK_TEST_HOOK "Compile the test-only device KV rollback observer" OFF)
 option(RAD_ASAN        "Build host code with AddressSanitizer and UBSan"  OFF)
 option(RAD_TSAN        "Build host code with ThreadSanitizer"             OFF)
 # LLVM 24's VOPD pairing is not repeatable unless patched (docker/llvm-vopd-pairing.patch); when
 # OFF, pairing is disabled on LLVM 24. See rad_hip_repeatable in cmake/RadAddPlugin.cmake.
 option(RAD_HIP_VOPD_REPEATABLE "The HIP compiler's VOPD pairing is repeatable (the image's LLVM 24 is)" OFF)
+
+if(RAD_OMNI_ONLY)
+  # OMNI-ONLY — DO NOT UPSTREAM: exposes Radiance Omni smart auto-defaults and opt-out switches.
+  # Setting -DRAD_OMNI_ONLY=OFF builds 100% stock upstream behavior without modifying abi/.
+  add_compile_definitions(RAD_OMNI_ONLY=1)
+endif()
 
 # ---------------------------------------------------------------- HIP detection
 # RAD_GPU_TARGETS lists the offload architectures device kernels are compiled for. Which cards the

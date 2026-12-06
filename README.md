@@ -39,6 +39,9 @@ Its HTTP and WebSocket API serves OpenAI-compatible (`/v1/chat/completions`, `/v
 7. **RDNA4 `r4dchain` Hang Guard**
    - Fixes the HDP-vs-`write_index` race, enforces slot reuse margin, and uses relaxed polling on all-reduce barriers for rock-solid long-running RDNA4 chained execution.
 
+8. **Lossless Smart Auto-Defaults & Opt-Out Switches ([`docs/OMNI_DEFAULTS.md`](docs/OMNI_DEFAULTS.md))** *(OMNI-ONLY)*
+   - Automatically enables verified 100%-lossless wins (`<think>`-deferred grammar, Qwen4 serial MTP `d=2 + suffix max=6`, fused DFlash2/HC/AQL/spechub paths) while keeping all lossy/behavioral trade-offs strictly opt-in, logging a scannable `[omni-defaults]` block at startup, exposing path-free `/server_info["resolved_defaults"]`, and supporting per-knob or global `--no-omni-defaults` / `RADIANCE_OMNI_DEFAULTS=0` opt-out.
+
 ---
 
 ## Models & Control Vectors (`rkcth` Collection)
@@ -202,6 +205,7 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 |---|---|
 | [`control-vectors/README.md`](control-vectors/README.md) | Bundled CAST v3+ control vectors, quickstart, and `fleet.yaml` examples |
 | [`docs/GUIDE.md`](docs/GUIDE.md) | Configuration keys, memory/TP/context/speculation/TTC tuning, HTTP & WS API reference |
+| [`docs/OMNI_DEFAULTS.md`](docs/OMNI_DEFAULTS.md) | Radiance Omni lossless Smart Auto-Defaults, opt-out switches, and `/server_info` schema *(OMNI-ONLY)* |
 | [`docs/MULTIMODEL.md`](docs/MULTIMODEL.md) | Multi-model fleet serving, parking/eviction, pools, hot reload |
 | [`docs/DOCKER.md`](docs/DOCKER.md) | Docker images, compose files, `docker run` flags, custom builds |
 | [`docs/PREPARING_YOUR_RIG.md`](docs/PREPARING_YOUR_RIG.md) | Bare-metal setup guide for multi-GPU Linux hosts |

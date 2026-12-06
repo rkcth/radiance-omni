@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -2007,6 +2008,22 @@ struct Config {
      * line" or the supplying environment variable. Absent means default or resolved at startup;
      * the startup report (core/diag/diag.h) prints this beside every value. */
     std::map<std::string, std::string> given;
+
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
+     * Radiance Omni Wave-1 Smart Auto-Defaults & Opt-Out Switches (core/config/omni_auto_defaults.h).
+     *   omni_defaults:        global kill-switch (--no-omni-defaults / omni-defaults: false /
+     *                         RADIANCE_OMNI_DEFAULTS=0) restoring 100% stock upstream defaults.
+     *   defer_think_grammar:  <think>-deferred reasoner grammar (--no-defer-think-grammar /
+     *                         defer-think-grammar: false; legacy --defer-think-grammar accepted).
+     *   opt_outs:             canonical keys explicitly opted out by the user (Tier 1: opt-out).
+     *   legacy_optins:        canonical keys explicitly passed as a legacy opt-in matching the
+     *                         active default (Tier 2: legacy-optin-ignored). */
+    bool                  omni_defaults       = true;
+    bool                  defer_think_grammar = true;
+    std::set<std::string> opt_outs;
+    std::set<std::string> legacy_optins;
+#endif
 };
 
 }  /* namespace rad */

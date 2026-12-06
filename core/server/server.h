@@ -220,6 +220,14 @@ struct ServerOptions {
      * container or placement plan, and an opaque blob need not grow with every new engine fact. */
     std::string version = RAD_VERSION;
     std::string engine_info;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM:
+     * defer_think_grammar:    wired from Config::defer_think_grammar to OaiLimits (--no-defer-think-grammar).
+     * resolved_defaults_json: pre-rendered JSON object for /server_info["resolved_defaults"]
+     *                         (strictly zero host filesystem paths or secrets). */
+    bool        defer_think_grammar = true;
+    std::string resolved_defaults_json;
+#endif
     /* The declared compute graph as JSON, for the Model view. A provider called per request, not
      * a string rendered once: the dump includes `OpInfo::issued`, which a pre-first-step snapshot
      * would report as false for every op, hiding dead declarations.

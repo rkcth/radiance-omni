@@ -2860,7 +2860,11 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
      * that `think_close` tokenized into a valid open `ReasoningSpan` before keeping deferral. */
     opt.grammar           = out->sp.grammar;
     opt.json_schema       = schema_json;
+#ifdef RAD_OMNI_ONLY
+    opt.allow_defer_think = lim.defer_think_grammar;
+#else
     opt.allow_defer_think = true;
+#endif
 
     RAD_TRY(parse_thinking(b, lim, &opt, err));
     /* Propagate effective reasoning_effort onto OaiRequest so Engine::stage_think_exit_rows

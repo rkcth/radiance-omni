@@ -1746,6 +1746,98 @@ int Engine::declare() {
             RAD_INFO("recurrent state cache: f16 (--state-cache-dtype), half the state memory; lossy, "
                      "the generated text differs from f32");
     }
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Radiance Omni Wave-1 Smart Auto-Defaults resolution.
+     * Runs once after hardware/metadata/arch_probe_ are known and strictly before drafting,
+     * chaining, .omni HATS auto-activation, and rank declare(). */
+    {
+        rad::omni::AutoPolicyContext actx{};
+        actx.tp = cfg_.tp > 0 ? cfg_.tp : 1;
+        actx.p2p_ok = p2p_measured_ >= 0 ? (p2p_measured_ == 1) : (cfg_.p2p != RAD_P2P_OFF);
+        const std::vector<int> cards = rank_devices();
+        int64_t min_vram = 0;
+        for (int dev : cards) {
+            RadDeviceProps dp{};
+            if (rad_dev_props(dev, &dp) < 0) continue;
+            if (actx.gpu_arch.empty()) {
+                actx.gpu_arch = dp.arch[0] ? dp.arch : (dp.is_host_backend ? "host" : "unknown");
+                if (dp.is_host_backend)                      actx.device_backend = "host";
+                else if (actx.gpu_arch.rfind("gfx", 0) == 0) actx.device_backend = "aql";
+                else if (actx.gpu_arch.rfind("sm_", 0) == 0) actx.device_backend = "cuda";
+                else                                         actx.device_backend = "unknown";
+            }
+            if (dp.vram_bytes > 0 && (min_vram == 0 || dp.vram_bytes < min_vram))
+                min_vram = dp.vram_bytes;
+        }
+        actx.min_card_vram_bytes = min_vram;
+        const int64_t host_avail = meminfo_bytes("MemAvailable");
+        actx.host_mem_avail_bytes = host_avail > 0 ? host_avail : 0;
+
+        actx.model_arch = meta_.arch_id ? meta_.arch_id : "";
+        actx.is_omni_container = (omni_ != nullptr);
+        actx.omni_has_default_hats = (omni_ && omni_->default_hats_section() != nullptr);
+        actx.container_kind = omni_ ? "omni" : (file_ ? "rad" : (ckpt_ ? "checkpoint" : "unknown"));
+
+        const char* da = rad_meta_gets(&meta_, "draft.architectures", "");
+        actx.has_dflash2 = (da && std::strstr(da, "DFlash2") != nullptr);
+        if (actx.has_dflash2) {
+            int64_t dkvh = rad_meta_geti(&meta_, "draft.num_key_value_heads", 0);
+            if (dkvh <= 0)
+                dkvh = rad_meta_geti(&meta_, "draft.text_config.num_key_value_heads", 0);
+            actx.dflash2_kv_heads = (int)dkvh;
+        }
+
+        actx.has_hc = (model_hc_streams(meta_) > 1);
+        if (actx.has_hc) {
+            static const char* const kHcProbeNames[] = {
+                "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+                "model.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+                "blk.0.hc_attn_down.weight",
+            };
+            bool found_hc_dt = false;
+            for (const char* wname : kHcProbeNames) {
+                if (side_) {
+                    if (const RadFileEntry* e = side_->find(wname)) {
+                        const RadEncoding& enc = side_->encoding(*e);
+                        actx.has_bf16_hc = (enc.n_planes > 0 && enc.plane[0].dtype == RAD_BF16);
+                        found_hc_dt = true;
+                        break;
+                    }
+                }
+                if (file_) {
+                    if (const RadFileEntry* e = file_->find(wname)) {
+                        const RadEncoding& enc = file_->encoding(*e);
+                        actx.has_bf16_hc = (enc.n_planes > 0 && enc.plane[0].dtype == RAD_BF16);
+                        found_hc_dt = true;
+                        break;
+                    }
+                }
+                if (ckpt_) {
+                    if (const SrcTensor* t = ckpt_->find(wname)) {
+                        actx.has_bf16_hc = (t->rad_dtype == RAD_BF16);
+                        found_hc_dt = true;
+                        break;
+                    }
+                }
+            }
+            if (!found_hc_dt) actx.has_bf16_hc = false;
+        }
+
+        actx.probe = arch_probe_;
+        rad::omni::resolve_auto_defaults(actx, &cfg_, &resolved_defaults_);
+
+        for (const rad::omni::ResolvedDefault& entry : resolved_defaults_.entries) {
+            if (!entry.changed_from_base) continue;
+            if (entry.source == rad::omni::DefaultSource::AutoModel ||
+                entry.source == rad::omni::DefaultSource::AutoHw ||
+                entry.source == rad::omni::DefaultSource::DefaultOn) {
+                decide("--" + entry.key, entry.value,
+                       std::string("omni-auto [") + rad::omni::default_source_name(entry.source) +
+                       "]: " + entry.reason);
+            }
+        }
+    }
+#endif
     /* Resolved here, not at argument parsing: the plugin states its drafter's depth, and it is
      * selected only once the container is open. Every consumer of `n_spec` (buffer sizing, kernel
      * bands, the scheduler's window) runs after this. rad_arch_probe is the core's only source of
@@ -1988,7 +2080,11 @@ int Engine::declare() {
     /* When serving an .omni container with an embedded default HATS section and no explicit
      * --control-vector CLI override, auto-enable the embedded HATS bundle cleanly. */
     const OmniSectionInfo* omni_def_hats = omni_ ? omni_->default_hats_section() : nullptr;
-    if (omni_def_hats && cfg_.control_vector == "disabled" && !cfg_.control_vector_given) {
+    if (omni_def_hats && cfg_.control_vector == "disabled" && !cfg_.control_vector_given
+#ifdef RAD_OMNI_ONLY
+        && cfg_.omni_defaults
+#endif
+    ) {
         RadArchProbe pb{};
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
         if (pb.control_vector_ok) {
@@ -5880,6 +5976,13 @@ int Engine::configure_kv() {
                      "given the card first and the cache one full-length sequence.");
         if (cfg_.debug_placement) fputs(r->kv.report().c_str(), stderr);
     }
+#ifdef RAD_OMNI_ONLY
+    /* Post-vram_budget_resolve / configure_kv READ-ONLY VRAM advisory (NEVER mutates kv_cache_dtype). */
+    if (least > 0 && least != KVManager::kUnboundedTokens) {
+        const int64_t eff_max_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train;
+        (void)rad::omni::evaluate_kv_vram_advisory(cfg_, least, eff_max_ctx, &resolved_defaults_);
+    }
+#endif
 
     /* ---------------- the linear-state snapshot store ---------------- */
     /* Pinned host memory, not VRAM: no kernel reads a snapshot; it is copied out after the step
@@ -6900,6 +7003,12 @@ int Engine::start() {
     bringup.unlock();
     RAD_TRY(load_weights());
     RAD_TRY(configure_kv());
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: emit concise, readable startup summary of resolved defaults
+     * and any read-only VRAM advisories once per engine bringup. */
+    for (const std::string& line : resolved_defaults_.format_startup_lines())
+        RAD_INFO("%s", line.c_str());
+#endif
 
     bool stage_logged = false;
     for (auto& r : ranks_) {

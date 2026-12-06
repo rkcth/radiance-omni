@@ -649,6 +649,18 @@ static const Flag g_flags[] = {
     "                                    room on the card. `auto` (the default) leaves them to the strategy" },
     { "--live",               nullptr,  "the live view: cards, throughput, draft acceptance, the expert plane.\n"
     "                                    Redirected it prints one greppable key=value line instead" },
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Radiance Omni Smart Auto-Defaults & Opt-Out Switches */
+    { "--omni-defaults",      "BOOL",   "true (default) | false -- enable Radiance Omni lossless Smart Auto-Defaults\n"
+    "                                    (OMNI-ONLY; --no-omni-defaults or RADIANCE_OMNI_DEFAULTS=0 disables)" },
+    { "--no-omni-defaults",   nullptr,  "disable all Radiance Omni Smart Auto-Defaults and restore stock upstream\n"
+    "                                    defaults (equivalent to --omni-defaults false / RADIANCE_OMNI_DEFAULTS=0)" },
+    { "--defer-think-grammar", "BOOL",  "true (default) | false -- defer GBNF grammar mask walks until after </think>\n"
+    "                                    on reasoning models (OMNI-ONLY; bare --defer-think-grammar accepted as\n"
+    "                                    legacy opt-in; --no-defer-think-grammar disables)" },
+    { "--no-defer-think-grammar", nullptr, "disable <think>-deferred reasoner grammar and run eager whole-reply GBNF\n"
+    "                                    masking from token 0 (equivalent to --defer-think-grammar false)" },
+#endif
     { "-v",                   nullptr,  "verbose" },
     { "-vv",                  nullptr,  "very verbose" },
     { "--help",               nullptr,  "this" },
@@ -1805,6 +1817,57 @@ int config_parse(int argc, char** argv, Config* c) {
             c->draft_expert_placement_given = true;
         }
         else if (S("--live"))                  c->live_view = true;
+#ifdef RAD_OMNI_ONLY
+        else if (S("--omni-defaults")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if (lo == "true" || lo == "on" || lo == "1" || lo == "yes") {
+                c->omni_defaults = true;
+                c->opt_outs.erase("omni-defaults");
+                c->legacy_optins.insert("omni-defaults");
+            } else if (lo == "false" || lo == "off" || lo == "0" || lo == "no") {
+                c->omni_defaults = false;
+                c->legacy_optins.erase("omni-defaults");
+                c->opt_outs.insert("omni-defaults");
+            } else {
+                RAD_ERR("--omni-defaults takes true/false or on/off -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--no-omni-defaults")) {
+            c->omni_defaults = false;
+            c->legacy_optins.erase("omni-defaults");
+            c->opt_outs.insert("omni-defaults");
+        }
+        else if (S("--defer-think-grammar")) {
+            bool on = true;
+            if (i + 1 < argc && argv[i + 1] && argv[i + 1][0] != '-') {
+                v = argv[++i];
+                std::string lo = v;
+                for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+                if      (lo == "true" || lo == "on" || lo == "1" || lo == "yes")  on = true;
+                else if (lo == "false" || lo == "off" || lo == "0" || lo == "no") on = false;
+                else {
+                    RAD_ERR("--defer-think-grammar takes true/false or on/off -- got '%s'", v);
+                    return RAD_E_INVAL;
+                }
+            }
+            c->defer_think_grammar = on;
+            if (on) {
+                c->opt_outs.erase("defer-think-grammar");
+                c->legacy_optins.insert("defer-think-grammar");
+            } else {
+                c->legacy_optins.erase("defer-think-grammar");
+                c->opt_outs.insert("defer-think-grammar");
+            }
+        }
+        else if (S("--no-defer-think-grammar")) {
+            c->defer_think_grammar = false;
+            c->legacy_optins.erase("defer-think-grammar");
+            c->opt_outs.insert("defer-think-grammar");
+        }
+#endif
         else {
             RAD_ERR("unknown option '%s'", a.c_str());
             return RAD_E_INVAL;
@@ -1853,6 +1916,28 @@ int config_parse(int argc, char** argv, Config* c) {
             c->given["--spec-online-estimator"] = "environment (RADIANCE_SPEC_ONLINE_EST)";
         }
     }
+#ifdef RAD_OMNI_ONLY
+    if (!c->given.count("--omni-defaults") && !c->given.count("--no-omni-defaults")) {
+        const char* e = getenv("RADIANCE_OMNI_DEFAULTS");
+        if (e && *e) {
+            std::string lo = e;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if (lo == "1" || lo == "on" || lo == "true" || lo == "yes") {
+                c->omni_defaults = true;
+                c->opt_outs.erase("omni-defaults");
+                c->legacy_optins.insert("omni-defaults");
+            } else if (lo == "0" || lo == "off" || lo == "false" || lo == "no") {
+                c->omni_defaults = false;
+                c->legacy_optins.erase("omni-defaults");
+                c->opt_outs.insert("omni-defaults");
+            } else {
+                RAD_ERR("RADIANCE_OMNI_DEFAULTS takes 0|1|off|on|false|true, not '%s'", e);
+                return RAD_E_INVAL;
+            }
+            c->given["--omni-defaults"] = "environment (RADIANCE_OMNI_DEFAULTS)";
+        }
+    }
+#endif
     /* No built-in default, deliberately: a named library would be wrong on other cards and would
      * rank the installed one behind the reference implementation. An empty hierarchy loads every
      * library found, ordered with the reference last (core/plugin/loader.cpp). A list loads only
@@ -2518,6 +2603,12 @@ const ShowRow kShow[] = {
     { "--expert-residency-save", [](const Config& c) { return or_none(c.expert_residency_save, "off"); } },
     { "--draft-expert-placement", [](const Config& c) { return c.draft_expert_placement; } },
     { "--live",               [](const Config& c) { return onoff(c.live_view); } },
+#ifdef RAD_OMNI_ONLY
+    { "--omni-defaults",      [](const Config& c) { return onoff(c.omni_defaults); } },
+    { "--no-omni-defaults",   [](const Config& c) { return onoff(!c.omni_defaults); } },
+    { "--defer-think-grammar", [](const Config& c) { return onoff(c.defer_think_grammar); } },
+    { "--no-defer-think-grammar", [](const Config& c) { return onoff(!c.defer_think_grammar); } },
+#endif
     { "-v",                   [](const Config& c) { return onoff(c.given.count("-v") > 0); } },
     { "-vv",                  [](const Config& c) { return onoff(c.given.count("-vv") > 0); } },
 };
