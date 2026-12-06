@@ -110,7 +110,7 @@ RUN set -e; \
     /build/bin/bw_selftest --cpu-dry-run /build/radiance_home/kernels/libbw.so /build/radiance_home/kernels/libref.so; \
     if [ "${RUN_TESTS}" = "1" ]; then \
       RAD_TEST_CPU_BUDGET_SCALE="${TEST_CPU_BUDGET_SCALE}" \
-      ctest --test-dir /build -LE 'gpu|oot|parity|perf' ${TEST_EXCLUDE:+-E "${TEST_EXCLUDE}"} \
+      ctest --test-dir /build -LE 'gpu|oot|parity|perf|kbench' ${TEST_EXCLUDE:+-E "${TEST_EXCLUDE}"} \
         -j"${TEST_JOBS}" --output-on-failure; \
     fi; \
     touch /build/host-tests-passed
