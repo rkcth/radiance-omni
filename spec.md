@@ -1161,6 +1161,20 @@ never) leaves whichever tier holds it. A hit or a publish stamps every block of 
 conversation expires from its tip inwards and a shared system prompt lives as long as any user of
 it. A snapshot expires with the entry it is keyed by.
 
+**Graceful-restart persistence (write-on-close only).** With `--prefix-cache-save FILE` (default
+off), once the step loop and rank threads stop cleanly (SIGTERM, SIGINT, or unload), any in-flight
+restores and waiting host copies land and the host tier's entries, valid snapshots, and session
+rows are written atomically to `FILE.tmp`, fsynced, renamed to `FILE`, and parent-directory
+fsynced. On the next start before the first step, `FILE` is verified (ownership, framed header
+CRC32C, full model/build/config/KV-layout SHA-256 fingerprint, pre-allocation file-size bounds,
+and hardware-accelerated CRC32C payload checksum) and loaded; unless `--prefix-cache-save-keep`
+is set, the verified file is unlinked only after load finishes. Separately, under `expert_tiered`
+with fewer than 100% of routed experts resident in VRAM, `--expert-residency-save FILE` (default
+off) saves a small versioned, fingerprinted, CRC32C-checked hot-expert residency list on clean
+shutdown (auto-skipping whenever 100% of experts fit in VRAM) and pre-populates those exact hot
+experts into VRAM before initial placement on the next start. Neither flag performs any
+serving-time disk writes.
+
 **The pool is layer-major.** A logical block is `n_layers` fragments of a few hundred bytes, so
 moving blocks one at a time would be all dispatch cost. Within a layer blocks are dense rows, so
 packing a set is `gather_rows` and restoring is `scatter_rows` (`docs/OPS.md`): one launch per

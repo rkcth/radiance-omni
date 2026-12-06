@@ -14,6 +14,8 @@
 #include "mem/prefix.h"
 #include "mem/vram_budget.h"
 #include "mem/kvtier.h"
+#include "util/persist_fs.h"
+#include "util/simd.h"
 #include "device/device.h"
 #include "plugin/registry.h"
 #include "runtime/tierexec.h"
@@ -33,6 +35,7 @@
 #include <numeric>
 #include <set>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace rad;
@@ -9772,4 +9775,434 @@ TEST(sweep_dead_preserves_tail_attention_and_skips_in_flight_promotion) {
         CHECK(x.f.pc.has_off_device_prefix(prompt, {}));
         CHECK(!x.t.doomed(ch[1]));
     }
+}
+
+/* ================================================================== write-on-close persistence */
+
+TEST(simd_crc32c_matches_castagnoli_vector_and_all_simd_levels) {
+    const char* vec = "123456789";
+    const int saved = simd::level();
+    const int top = simd::detect_level();
+
+    std::vector<uint8_t> buf(4099);
+    for (size_t i = 0; i < buf.size(); ++i) buf[i] = (uint8_t)((i * 131u + 17u) & 0xffu);
+
+    simd::force_level(simd::kScalar);
+    CHECK_EQ(simd::crc32c(0u, vec, 9), 0xe3069283u);
+    const uint32_t ref_full = simd::crc32c(0u, buf.data(), buf.size());
+    /* Incremental chunking must match single-shot exactly across unaligned boundaries. */
+    uint32_t inc = 0u;
+    size_t off = 0;
+    const size_t steps[] = { 1, 3, 7, 8, 15, 64, 127, 513, 1024 };
+    for (size_t k = 0; off < buf.size(); ++k) {
+        const size_t take = std::min(steps[k % (sizeof(steps) / sizeof(steps[0]))], buf.size() - off);
+        inc = simd::crc32c(inc, buf.data() + off, take);
+        off += take;
+    }
+    CHECK_EQ(inc, ref_full);
+
+    for (int lvl = 0; lvl <= top; ++lvl) {
+        simd::force_level(lvl);
+        CHECK_EQ(simd::crc32c(0u, vec, 9), 0xe3069283u);
+        CHECK_EQ(simd::crc32c(0u, buf.data(), buf.size()), ref_full);
+        CHECK_EQ(simd::crc32c(0u, buf.data() + 3, buf.size() - 5),
+                 [&]() {
+                     simd::force_level(simd::kScalar);
+                     const uint32_t s = simd::crc32c(0u, buf.data() + 3, buf.size() - 5);
+                     simd::force_level(lvl);
+                     return s;
+                 }());
+    }
+    simd::force_level(saved);
+}
+
+static bool pcs_all_bytes(const void* p, int64_t n, unsigned char v) {
+    const unsigned char* b = static_cast<const unsigned char*>(p);
+    for (int64_t i = 0; i < n; ++i) if (b[i] != v) return false;
+    return true;
+}
+
+TEST(prefix_cache_save_load_roundtrip_keep_and_identity_guards) {
+    const std::string path = "/tmp/rad_pcs_v2_test_" + std::to_string(::getpid());
+    ::unlink(path.c_str());
+    ::unlink((path + ".tmp").c_str());
+
+    TierFixture x;
+    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    const auto a = tok_run(32000, 320);                /* 20 blocks */
+    publish_hybrid(x, 1, a, { 320 });
+    auto next = a;
+    next.push_back(7);
+    x.f.kv.free_sequence(1);
+    CHECK_EQ(copy_now(x.t).size(), 20u);
+    for (int32_t s = 0; s < x.t.arena().capacity(); ++s)
+        std::memset(x.t.arena().at(s), 0xab, (size_t)x.t.arena().slot_bytes());
+    for (int32_t s = 0; s < x.f.ck.capacity(); ++s)
+        std::memset(x.f.ck.at(s), 0xcd, (size_t)x.f.ck.slot_bytes());
+
+    const std::string base_id =
+        "radiance 2.5.0; model /m.rad|100|1.0; sidecar none; tp 2 wire 1; kv i8 state f16sr; "
+        "rope_cli yarn:4:32768; cvec loaded=1 salt=0123456789abcdef";
+
+    /* 1. Save + load with keep_file = false (single-use unlink AFTER verified load). */
+    PrefixCache::FileStats st;
+    CHECK_OK(x.f.pc.save(path, base_id, &x.f.ck, &st));
+    CHECK_EQ(st.entries, 20ll);
+    CHECK_EQ(st.snapshots, 1ll);
+    CHECK_EQ(st.sessions, 1ll);
+    CHECK(st.bytes > 0);
+    CHECK(::access((path + ".tmp").c_str(), F_OK) != 0);
+    CHECK(::access(path.c_str(), F_OK) == 0);
+
+    TierFixture y;
+    CHECK_OK(y.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    CHECK_OK(y.f.pc.load(path, base_id, &y.f.ck, &st, /*keep_file=*/false));
+    CHECK(::access(path.c_str(), F_OK) != 0);          /* unlinked after successful load */
+    CHECK_EQ(st.entries, 20ll);
+    CHECK_EQ(st.snapshots, 1ll);
+    CHECK_EQ(st.sessions, 1ll);
+    CHECK_EQ(y.f.pc.size(), 20ll);
+    CHECK_EQ(y.f.pc.resident(), 0ll);                  /* host only, zero VRAM taken */
+    CHECK_EQ(y.f.kv.pool_bytes_used(G_FULL), 0ll);
+    CHECK_EQ(y.f.pc.restorable_from(next, {}).size(), 20u);
+    CHECK_EQ(y.t.arena().used_slots(), 20ll);
+    for (int32_t s = 0; s < 20; ++s)
+        CHECK(pcs_all_bytes(y.t.arena().at(s), y.t.arena().slot_bytes(), 0xab));
+    CHECK_EQ(y.f.ck.used_slots(), 1ll);
+    CHECK(pcs_all_bytes(y.f.ck.at(0), y.f.ck.slot_bytes(), 0xcd));
+    const auto rows = y.t.sessions();
+    REQUIRE_EQ(rows.size(), 1u);
+    CHECK_EQ(rows[0].n_tokens, 320ll);
+    CHECK_EQ(rows[0].resume_tokens, 320ll);
+    CHECK(rows[0].id != 1ull);
+    CHECK((rows[0].id & (1ull << 63)) != 0ull);
+    CHECK_EQ(y.f.pc.sweep_dead(), 0);                  /* O(N) sweep_dead finds intact chain sound */
+
+    /* 2. --prefix-cache-save-keep (keep_file = true): survives simulated post-restart crash. */
+    CHECK_OK(x.f.pc.save(path, base_id, &x.f.ck, &st));
+    for (int restart = 0; restart < 2; ++restart) {
+        TierFixture k;
+        CHECK_OK(k.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+        CHECK_OK(k.f.pc.load(path, base_id, &k.f.ck, &st, /*keep_file=*/true));
+        CHECK(::access(path.c_str(), F_OK) == 0);      /* kept intact on disk */
+        CHECK_EQ(st.entries, 20ll);
+        CHECK_EQ(st.snapshots, 1ll);
+        CHECK_EQ(k.f.pc.restorable_from(next, {}).size(), 20u);
+    }
+
+    /* 3. Identity mismatch rejection across YaRN, CAST salt, sidecar, GDN SR, TP wire, build.
+     * Even with keep_file = false, an identity mismatch (another model's valid cache) MUST NOT
+     * unlink the file! */
+    const char* bad_ids[] = {
+        "radiance 2.5.0; model /m.rad|100|1.0; sidecar none; tp 2 wire 1; kv i8 state f16sr; "
+        "rope_cli yarn:2:32768; cvec loaded=1 salt=0123456789abcdef",  /* YaRN changed */
+        "radiance 2.5.0; model /m.rad|100|1.0; sidecar none; tp 2 wire 1; kv i8 state f16sr; "
+        "rope_cli yarn:4:32768; cvec loaded=1 salt=fedcba9876543210",  /* CAST salt changed */
+        "radiance 2.5.0; model /m.rad|100|1.0; sidecar /s.rad; tp 2 wire 1; kv i8 state f16sr; "
+        "rope_cli yarn:4:32768; cvec loaded=1 salt=0123456789abcdef",  /* sidecar changed */
+        "radiance 2.5.0; model /m.rad|100|1.0; sidecar none; tp 2 wire 1; kv i8 state f16; "
+        "rope_cli yarn:4:32768; cvec loaded=1 salt=0123456789abcdef",  /* GDN SR f16sr -> f16 */
+        "radiance 2.5.0; model /m.rad|100|1.0; sidecar none; tp 2 wire 0; kv i8 state f16sr; "
+        "rope_cli yarn:4:32768; cvec loaded=1 salt=0123456789abcdef",  /* tp-wire changed */
+    };
+    for (const char* bad_id : bad_ids) {
+        TierFixture m;
+        CHECK_OK(m.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+        CHECK_EQ(m.f.pc.load(path, bad_id, &m.f.ck, &st, /*keep_file=*/false), RAD_E_FORMAT);
+        CHECK(::access(path.c_str(), F_OK) == 0);      /* NEVER unlinks another model's cache */
+        CHECK_EQ(m.f.pc.size(), 0ll);
+        CHECK_EQ(m.t.arena().used_slots(), 0ll);
+        CHECK_EQ(m.f.ck.used_slots(), 0ll);
+        CHECK_EQ(m.f.pc.stats().evictions, 0ll);
+    }
+
+    /* 4. Unrelated user file (non-RADPCS02 magic) MUST NEVER be deleted on load OR overwritten on
+     * save (Round-2 P0-1)! And empty save with skip_if_empty=true must leave an existing file
+     * untouched (Round-2 P1-1). */
+    {
+        const std::string user_file = path + ".user";
+        FILE* uf = std::fopen(user_file.c_str(), "wb");
+        REQUIRE(uf != nullptr);
+        std::fwrite("important user data", 1, 19, uf);
+        std::fclose(uf);
+        CHECK_EQ(::chmod(user_file.c_str(), 0600), 0);
+        TierFixture u;
+        CHECK_OK(u.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+        CHECK_EQ(u.f.pc.load(user_file, base_id, &u.f.ck, &st, /*keep_file=*/false), RAD_E_FORMAT);
+        CHECK(::access(user_file.c_str(), F_OK) == 0); /* untouched on load! */
+        /* save() MUST also refuse to clobber a non-RADPCS02 file! */
+        CHECK_EQ(x.f.pc.save(user_file, base_id, &x.f.ck, &st), RAD_E_FORMAT);
+        /* Verify original bytes are completely intact. */
+        char verify[32] = {};
+        uf = std::fopen(user_file.c_str(), "rb");
+        REQUIRE(uf != nullptr);
+        CHECK_EQ(std::fread(verify, 1, sizeof verify, uf), 19u);
+        std::fclose(uf);
+        CHECK_EQ(std::string(verify, 19), "important user data");
+        ::unlink(user_file.c_str());
+
+        /* Empty save with skip_if_empty=true preserves an existing mismatched RADPCS02 file. */
+        TierFixture empty_fx;
+        CHECK_OK(empty_fx.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+        CHECK_OK(empty_fx.f.pc.save(path, "other-model-id", &empty_fx.f.ck, &st,
+                                    /*skip_if_empty=*/true));
+        CHECK(st.skipped_empty);
+        /* Original Model A cache at `path` still loads cleanly! */
+        TierFixture check_a;
+        CHECK_OK(check_a.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+        CHECK_OK(check_a.f.pc.load(path, base_id, &check_a.f.ck, &st, /*keep_file=*/true));
+        CHECK_EQ(st.entries, 20ll);
+    }
+
+    /* 5. Multi-restart (2nd+ consecutive save/load) session ID collision defense (P1-1):
+     * Session 1 saved on Stop 0 -> restored on Start 1 as kRestoredId|1 -> new Session 1 arrives
+     * on Run 1 -> Stop 1 saves BOTH -> Start 2 MUST recover BOTH sessions & BOTH checkpoints! */
+    {
+        TierFixture r1;
+        CHECK_OK(r1.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+        CHECK_OK(r1.f.pc.load(path, base_id, &r1.f.ck, &st, /*keep_file=*/false));
+        const auto b = tok_run(39000, 160);            /* 10 blocks, brand new session id = 1 */
+        publish_hybrid(r1, 1, b, { 160 });
+        r1.f.kv.free_sequence(1);
+        CHECK_EQ(copy_now(r1.t).size(), 10u);
+
+        CHECK_OK(r1.f.pc.save(path, base_id, &r1.f.ck, &st));
+        CHECK_EQ(st.sessions, 2ll);
+        CHECK_EQ(st.snapshots, 2ll);
+        CHECK_EQ(st.entries, 30ll);
+
+        TierFixture r2;
+        CHECK_OK(r2.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+        CHECK_OK(r2.f.pc.load(path, base_id, &r2.f.ck, &st, /*keep_file=*/false));
+        CHECK_EQ(st.sessions, 2ll);
+        CHECK_EQ(st.snapshots, 2ll);
+        CHECK_EQ(st.entries, 30ll);
+        const auto r2_rows = r2.t.sessions();
+        REQUIRE_EQ(r2_rows.size(), 2u);
+        CHECK(r2_rows[0].id != r2_rows[1].id);         /* strictly distinct restored IDs */
+        auto b_next = b;
+        b_next.push_back(9);
+        CHECK_EQ(r2.f.pc.restorable_from(next, {}).size(), 20u);
+        CHECK_EQ(r2.f.pc.restorable_from(b_next, {}).size(), 10u);
+        CHECK_EQ(r2.f.pc.sweep_dead(), 0);
+    }
+    ::unlink(path.c_str());
+}
+
+TEST(prefix_cache_save_defends_against_corrupt_truncated_trailing_and_oom_headers) {
+    const std::string path = "/tmp/rad_pcs_adv_test_" + std::to_string(::getpid());
+    const std::string link_path = path + ".lnk";
+    ::unlink(path.c_str());
+    ::unlink(link_path.c_str());
+
+    TierFixture x;
+    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    const auto a = tok_run(34000, 128);                /* 8 blocks */
+    publish_hybrid(x, 1, a, { 128 });
+    x.f.kv.free_sequence(1);
+    CHECK_EQ(copy_now(x.t).size(), 8u);
+
+    const std::string id = "adv-id-1";
+    PrefixCache::FileStats st;
+    CHECK_OK(x.f.pc.save(path, id, &x.f.ck, &st));
+    REQUIRE_EQ(st.entries, 8ll);
+
+    /* Read valid file bytes into memory so we can craft exact adversarial mutations. */
+    std::vector<uint8_t> good;
+    {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        REQUIRE(f != nullptr);
+        std::fseek(f, 0, SEEK_END);
+        const long sz = std::ftell(f);
+        REQUIRE(sz > 64);
+        std::fseek(f, 0, SEEK_SET);
+        good.resize((size_t)sz);
+        REQUIRE_EQ(std::fread(good.data(), 1, good.size(), f), good.size());
+        std::fclose(f);
+    }
+    auto write_buf = [&](const std::vector<uint8_t>& b) {
+        ::unlink(path.c_str());
+        FILE* f = std::fopen(path.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        if (!b.empty()) REQUIRE_EQ(std::fwrite(b.data(), 1, b.size(), f), b.size());
+        std::fclose(f);
+        CHECK_EQ(::chmod(path.c_str(), 0600), 0);
+    };
+    auto assert_rejected_clean = [&](bool keep) {
+        TierFixture z;
+        CHECK_OK(z.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+        CHECK_EQ(z.f.pc.load(path, id, &z.f.ck, &st, keep), RAD_E_FORMAT);
+        CHECK_EQ(z.f.pc.size(), 0ll);
+        CHECK_EQ(z.t.arena().used_slots(), 0ll);
+        CHECK_EQ(z.f.ck.used_slots(), 0ll);
+        CHECK_EQ(z.t.sessions().size(), 0u);
+        CHECK_EQ(z.f.pc.stats().evictions, 0ll);
+        CHECK_EQ(z.f.pc.stats().ckpt_evictions, 0ll);
+    };
+
+    /* 1. Single bit flip in payload (near EOF, inside session chain): CRC32C catches & rolls back. */
+    {
+        auto b = good;
+        b[b.size() - 32] ^= 0x01u;
+        write_buf(b);
+        assert_rejected_clean(/*keep=*/false);
+        CHECK(::access(path.c_str(), F_OK) != 0);
+    }
+
+    /* 2. Truncated file (half payload, and truncated trailer). */
+    {
+        auto b = good;
+        b.resize(good.size() / 2);
+        write_buf(b);
+        assert_rejected_clean(/*keep=*/true);
+
+        auto b2 = good;
+        b2.resize(good.size() - 5);
+        write_buf(b2);
+        assert_rejected_clean(/*keep=*/true);
+    }
+
+    /* 3. Trailing garbage byte appended past trailer (exact EOF guard). */
+    {
+        auto b = good;
+        b.push_back(0x42u);
+        write_buf(b);
+        assert_rejected_clean(/*keep=*/true);
+    }
+
+    /* 4. Crafted OOM header: huge n_entries = 1<<40 with VALID recomputed header_crc32c.
+     * Must be rejected immediately by pre-allocation file-size bounds check (zero OOM). */
+    {
+        auto b = good;
+        uint32_t id_len = 0;
+        std::memcpy(&id_len, b.data() + 16, 4);
+        const size_t n_ent_off = 20 + 32 + id_len;
+        const size_t hdr_crc_off = n_ent_off + 24;
+        REQUIRE(hdr_crc_off + 4 < b.size());
+        const uint64_t huge = 1ull << 40;
+        std::memcpy(b.data() + n_ent_off, &huge, 8);
+        const uint32_t new_hdr_crc = simd::crc32c(0u, b.data(), hdr_crc_off);
+        std::memcpy(b.data() + hdr_crc_off, &new_hdr_crc, 4);
+        write_buf(b);
+        assert_rejected_clean(/*keep=*/true);
+    }
+
+    /* 5. Crafted OOM session row: huge n_chain = 1<<30 inside the session record (would allocate
+     * 32 GiB without our pre-allocation payload_remaining() bound). */
+    {
+        auto b = good;
+        /* Session chain is at the very end of the payload: 8 blocks * sizeof(BlockHash) = 128 B
+         * right before the 20-byte trailer, preceded immediately by u64 n_chain (8 B). */
+        const size_t chain_bytes = 8u * sizeof(BlockHash);
+        const size_t n_chain_off = b.size() - 20u - chain_bytes - 8u;
+        uint64_t orig_n_chain = 0;
+        std::memcpy(&orig_n_chain, b.data() + n_chain_off, 8);
+        REQUIRE_EQ(orig_n_chain, 8ull);
+        const uint64_t huge_chain = 1ull << 30;
+        std::memcpy(b.data() + n_chain_off, &huge_chain, 8);
+        write_buf(b);
+        assert_rejected_clean(/*keep=*/true);
+    }
+
+    /* 6. Ownership / mode / symlink / FIFO defenses: refused immediately WITHOUT unlinking. */
+    {
+        write_buf(good);
+        CHECK_EQ(::chmod(path.c_str(), 0666), 0);
+        TierFixture z;
+        CHECK_OK(z.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+        CHECK_EQ(z.f.pc.load(path, id, &z.f.ck, &st, /*keep_file=*/false), RAD_E_FORMAT);
+        CHECK(::access(path.c_str(), F_OK) == 0);      /* never unlinks unsafe-mode file */
+
+        CHECK_EQ(::chmod(path.c_str(), 0600), 0);
+        CHECK_EQ(::symlink(path.c_str(), link_path.c_str()), 0);
+        CHECK_EQ(z.f.pc.load(link_path, id, &z.f.ck, &st, /*keep_file=*/false), RAD_E_FORMAT);
+        struct stat lst{};
+        CHECK_EQ(::lstat(link_path.c_str(), &lst), 0); /* symlink itself untouched */
+        ::unlink(link_path.c_str());
+
+        const std::string fifo_path = path + ".fifo";
+        ::unlink(fifo_path.c_str());
+        CHECK_EQ(::mkfifo(fifo_path.c_str(), 0600), 0);
+        /* O_NONBLOCK ensures load() never hangs on a FIFO and rejects it cleanly. */
+        CHECK_EQ(z.f.pc.load(fifo_path, id, &z.f.ck, &st, /*keep_file=*/false), RAD_E_FORMAT);
+        CHECK_EQ(::lstat(fifo_path.c_str(), &lst), 0); /* FIFO untouched */
+        ::unlink(fifo_path.c_str());
+    }
+
+    ::unlink(path.c_str());
+}
+
+TEST(prefix_cache_save_smaller_host_tier_loads_hottest_and_sweeps_cleanly) {
+    const std::string path = "/tmp/rad_pcs_small_test_" + std::to_string(::getpid());
+    ::unlink(path.c_str());
+
+    TierFixture x;
+    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    const auto a = tok_run(36000, 160);                /* 10 blocks */
+    const auto b = tok_run(37000, 160);                /* 10 blocks, newer */
+    publish_hybrid(x, 1, a, { 160 });
+    x.f.kv.free_sequence(1);
+    publish_hybrid(x, 2, b, { 160 });
+    x.f.kv.free_sequence(2);
+    CHECK_EQ(copy_now(x.t).size(), 20u);
+
+    PrefixCache::FileStats st;
+    CHECK_OK(x.f.pc.save(path, "small-id", &x.f.ck, &st));
+    CHECK_EQ(st.entries, 20ll);
+
+    /* Reload into a smaller host tier (only 12 slots): newer conversation `b` (10 blocks) fits
+     * completely; older conversation `a` loses its tail and sweep_dead() cleanly reclaims it. */
+    TierFixture y;
+    CHECK_OK(y.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    CHECK_OK(y.t.configure(tier_config(12 * 1024, 1024)));
+    y.f.pc.set_tiers(&y.t);
+    CHECK_OK(y.f.pc.load(path, "small-id", &y.f.ck, &st, /*keep_file=*/false));
+    auto b_next = b;
+    b_next.push_back(7);
+    CHECK_EQ(st.entries, 12ll);
+    CHECK_EQ(y.f.pc.restorable_from(b_next, {}).size(), 10u);
+    CHECK(y.f.pc.sweep_dead() >= 2);
+    CHECK_EQ(y.f.pc.sweep_dead(), 0);                  /* converges in one pass, zero spin */
+    CHECK_EQ(y.f.pc.restorable_from(b_next, {}).size(), 10u);
+}
+
+TEST(persist_sweep_stale_tmp_removes_abandoned_and_spares_active_locked_writer) {
+    const std::string base = "/tmp/rad_sweep_test_" + std::to_string(::getpid());
+    const std::string stale1 = base + ".tmp.AbCdEf";
+    const std::string active = base + ".tmp.123456";
+    const std::string other  = base + ".tmp.toolong7";
+    ::unlink(stale1.c_str());
+    ::unlink(active.c_str());
+    ::unlink(other.c_str());
+
+    /* 1. Abandoned temp file (closed, unlocked) -> must be swept. */
+    {
+        FILE* f = std::fopen(stale1.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        std::fwrite("abandoned", 1, 9, f);
+        std::fclose(f);
+        CHECK_EQ(::chmod(stale1.c_str(), 0600), 0);
+    }
+    /* 2. Unrelated filename (suffix != 6 chars) -> must be spared. */
+    {
+        FILE* f = std::fopen(other.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        std::fwrite("other", 1, 5, f);
+        std::fclose(f);
+    }
+    /* 3. Actively locked temp file (another writer holding LOCK_EX) -> must be spared. */
+    const int active_fd = ::open(active.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    REQUIRE(active_fd >= 0);
+    CHECK_EQ(::flock(active_fd, LOCK_EX | LOCK_NB), 0);
+
+    CHECK_EQ(persist::sweep_stale_tmp_files(base, "test"), 1);
+    CHECK(::access(stale1.c_str(), F_OK) != 0);        /* swept! */
+    CHECK(::access(active.c_str(), F_OK) == 0);        /* active writer spared! */
+    CHECK(::access(other.c_str(), F_OK) == 0);         /* unrelated name spared! */
+
+    /* Once the active writer exits (closes fd), the next sweep reclaims it cleanly. */
+    ::close(active_fd);
+    CHECK_EQ(persist::sweep_stale_tmp_files(base, "test"), 1);
+    CHECK(::access(active.c_str(), F_OK) != 0);
+    ::unlink(other.c_str());
 }

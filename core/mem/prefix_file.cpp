@@ -1,27 +1,38 @@
-/* prefix_file.cpp -- the prefix cache across a restart (--prefix-cache-save); see prefix.h.
+/* ============================================================================
+ * OMNI-ONLY — DO NOT UPSTREAM
+ * Origin: hardened write-on-close persistence inspired by StillDeadcode/radiance#797
+ *         (Tangenius), re-engineered & hardened for radiance-omni.
+ * ============================================================================
  *
- * Layout, native byte order (the identity names the build, so a file never crosses machines it
- * could be misread on):
+ * prefix_file.cpp -- hardened write-on-close prefix cache persistence (--prefix-cache-save).
  *
- *   u32 identity length, identity bytes (the caller's, plus the slot and block sizes),
- *   u64 entries, u64 snapshots, u64 sessions,
- *   entries:   hash, u64 age ns, i64 depth, u8 children, i32 tokens[block], slot bytes
- *   snapshots: hash, u64 session, i64 pos, u64 age ns, slot bytes
- *   sessions:  u64 id, i64 tokens, u64 first-seen age, u64 last-used age, u32 label length,
- *              label, u64 chain length, hashes
- *   u64 checksum of everything after the identity.
- *
- * Entries are written most valuable first (recent, then shallow), so a smaller host tier at load
- * keeps what it would have kept anyway and skips the rest. */
+ * Reference / Attribution:
+ *   Inspired by StillDeadcode/radiance PR #797 (Tangenius), hardened for radiance-omni with:
+ *   - Versioned framed header (magic RADPCS02, version 2, header CRC32C, SHA-256 identity digest)
+ *   - Strict pre-allocation file-size & integer-overflow bounds checks (zero OOM crash vectors)
+ *   - Hardware-accelerated Castagnoli CRC32C (rad::simd::crc32c) + exact EOF / payload-length check
+ *   - Atomic mkostemp write + fsync(fd) + rename + parent-directory fsync (preserving errno)
+ *   - Safe startup load: NEVER deletes non-RADPCS02 or other-model files; inode-checked unlink
+ *     only after verified load (or same-identity payload corruption) when --prefix-cache-save-keep
+ *     is OFF
+ *   - Dense unique restored session ID remapping across 2nd+ consecutive warm restarts
+ *   - O(1) 64 KiB streaming skip buffer (no peak-RAM spike on large GDN checkpoint slots)
+ *   - Zero serving-time disk I/O and zero overhead when OFF. */
 #include "mem/kvtier.h"
 #include "mem/prefix.h"
 
+#include "format/crypto_hash.h"
 #include "rad_internal.h"
+#include "util/persist_fs.h"
+#include "util/simd.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 
 #include <fcntl.h>
@@ -30,129 +41,307 @@
 
 namespace rad {
 
+static_assert(std::is_trivially_copyable_v<BlockHash>,
+              "BlockHash must remain trivially copyable for binary prefix persistence");
+static_assert(sizeof(int32_t) == 4 && sizeof(int64_t) == 8 && sizeof(uint64_t) == 8,
+              "Fixed-width integer assumptions for binary prefix persistence");
+
 namespace {
 
+constexpr char     kPcsMagic[8]        = { 'R', 'A', 'D', 'P', 'C', 'S', '0', '2' };
+constexpr char     kPcsTrailerMagic[8] = { 'R', 'A', 'D', 'E', 'N', 'D', '0', '2' };
+constexpr uint32_t kPcsVersion         = 2u;
+constexpr uint32_t kMaxIdLen           = 1u << 20;   /* 1 MiB max canonical identity string */
+constexpr uint32_t kMaxLabelLen        = 1u << 20;   /* 1 MiB max session label */
+constexpr uint64_t kMaxChainLen        = 1ull << 24; /* 16M blocks (~64M-256M tokens) */
+constexpr uint64_t kTrailerBytes       = sizeof(uint32_t) + sizeof(uint64_t) + sizeof(kPcsTrailerMagic);
+constexpr size_t   kSkipChunkBytes     = 64u << 10;  /* 64 KiB O(1) skip buffer */
+
 /* Restored sessions get ids no request of this process takes: request ids count up from one, so
- * the top bit keeps them apart and leaves each saved id distinct. */
+ * the top bit keeps them apart. save() remaps all saved session ids to dense unique restored ids
+ * (kRestoredId + 1, + 2, ...) so 2nd+ consecutive warm restarts never collide. */
 constexpr uint64_t kRestoredId = 1ull << 63;
 
-/* Not FNV-1a (the core's fnv() copies hash a byte at a time, ~8x slower on tens of GiB): FNV's
- * constants over 64-bit words with a shift to mix the high bits down. It guards against a short or
- * damaged file, not an adversary. Writer and reader call it with the same record boundaries. */
-uint64_t sum64(uint64_t h, const void* p, size_t n) {
-    const unsigned char* b = static_cast<const unsigned char*>(p);
-    for (; n >= 8; n -= 8, b += 8) {
-        uint64_t w;
-        std::memcpy(&w, b, 8);
-        h = (h ^ w) * 0x100000001b3ull;
-        h ^= h >> 29;
-    }
-    for (; n; --n, ++b) h = (h ^ *b) * 0x100000001b3ull;
-    return h;
-}
-
 struct Out {
-    FILE* f = nullptr;
-    uint64_t sum = 0xcbf29ce484222325ull;
-    bool ok = true;
-    void raw(const void* p, size_t n) {
-        if (ok && n && std::fwrite(p, 1, n, f) != n) ok = false;
+    FILE*    f = nullptr;
+    uint32_t crc = 0u;
+    uint64_t hashed_bytes = 0;
+    int      err = 0;
+    bool     ok = true;
+
+    void reset_crc() {
+        crc = 0u;
+        hashed_bytes = 0;
     }
-    void put(const void* p, size_t n) { sum = sum64(sum, p, n); raw(p, n); }
+    void raw(const void* p, size_t n) {
+        if (!ok || n == 0) return;
+        if (std::fwrite(p, 1, n, f) != n) {
+            err = errno ? errno : EIO;
+            ok = false;
+        }
+    }
+    void put(const void* p, size_t n) {
+        if (ok && n) {
+            crc = simd::crc32c(crc, p, n);
+            hashed_bytes += (uint64_t)n;
+            raw(p, n);
+        }
+    }
+    template <class T> void raw_val(const T& v) { raw(&v, sizeof v); }
     template <class T> void val(const T& v) { put(&v, sizeof v); }
 };
 
 struct In {
-    FILE* f = nullptr;
-    uint64_t sum = 0xcbf29ce484222325ull;
-    bool ok = true;
+    FILE*    f = nullptr;
+    uint32_t crc = 0u;
+    uint64_t hashed_bytes = 0;
+    uint64_t pos = 0;
+    uint64_t file_size = 0;
+    bool     ok = true;
+
+    void reset_crc() {
+        crc = 0u;
+        hashed_bytes = 0;
+    }
+    uint64_t remaining() const {
+        return (ok && pos <= file_size) ? (file_size - pos) : 0;
+    }
+    uint64_t payload_remaining() const {
+        const uint64_t rem = remaining();
+        return rem >= kTrailerBytes ? (rem - kTrailerBytes) : 0;
+    }
     bool raw(void* p, size_t n) {
-        if (ok && n && std::fread(p, 1, n, f) != n) ok = false;
-        return ok;
+        if (!ok) return false;
+        if (n > remaining()) { ok = false; return false; }
+        if (n && std::fread(p, 1, n, f) != n) { ok = false; return false; }
+        pos += (uint64_t)n;
+        return true;
     }
     bool get(void* p, size_t n) {
         if (!raw(p, n)) return false;
-        sum = sum64(sum, p, n);
+        if (n) {
+            crc = simd::crc32c(crc, p, n);
+            hashed_bytes += (uint64_t)n;
+        }
         return true;
     }
+    /* Stream `n` skipped bytes through CRC32C in O(1) memory (64 KiB fixed chunk buffer). */
+    bool skip_crc(uint64_t n, std::vector<char>& scratch) {
+        if (n > payload_remaining()) { ok = false; return false; }
+        if (scratch.empty()) scratch.resize(kSkipChunkBytes);
+        while (n > 0) {
+            const size_t chunk = (size_t)std::min<uint64_t>(n, scratch.size());
+            if (!get(scratch.data(), chunk)) return false;
+            n -= chunk;
+        }
+        return true;
+    }
+    template <class T> bool raw_val(T* v) { return raw(v, sizeof *v); }
     template <class T> bool val(T* v) { return get(v, sizeof *v); }
 };
 
 uint64_t age_of(uint64_t now, uint64_t t) { return now > t ? now - t : 0; }
 /* After a host reboot the monotonic clock can be younger than an entry: such entries all land on
  * the clock's start, still ordered by depth on the host list. */
-uint64_t stamp_of(uint64_t now, uint64_t age) { return now - std::min(age, now - 1); }
+uint64_t stamp_of(uint64_t now, uint64_t age) { return now > 1 ? now - std::min(age, now - 1) : 1; }
 
 int64_t slot_bytes_of(const HostArena* a) { return a && a->enabled() ? a->slot_bytes() : 0; }
 
 /* The caller's identity plus what this file's records are cut to. */
 std::string file_id(const std::string& identity, int64_t slot, int64_t ck, int64_t block) {
-    return identity + fmt("; slot %lld, snapshot %lld, block %lld", (long long)slot, (long long)ck,
-                          (long long)block);
+    const uint32_t endian = 0x01020304u;
+    const uint8_t first_byte = *reinterpret_cast<const uint8_t*>(&endian);
+    return identity + fmt("; pcs_v%u; ptr %zu; le %u; slot %lld, snapshot %lld, block %lld",
+                          (unsigned)kPcsVersion, sizeof(void*), (unsigned)(first_byte == 4),
+                          (long long)slot, (long long)ck, (long long)block);
 }
 
-}  // namespace
+struct BlockPairHash {
+    size_t operator()(const std::pair<BlockHash, BlockHash>& p) const noexcept {
+        const size_t h1 = BlockHashHash{}(p.first);
+        const size_t h2 = BlockHashHash{}(p.second);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2));
+    }
+};
 
-int PrefixCache::save(const std::string& path, const std::string& identity,
-                      const HostArena* ck_store, FileStats* out) const {
-    *out = FileStats{};
+}  /* namespace */
+
+PrefixCache::StagedSave::~StagedSave() {
+    if (file) {
+        std::fclose(file);
+        file = nullptr;
+        if (!tmp_path.empty()) (void)::unlink(tmp_path.c_str());
+    }
+}
+
+PrefixCache::StagedSave::StagedSave(StagedSave&& o) noexcept
+    : path(std::move(o.path)),
+      tmp_path(std::move(o.tmp_path)),
+      file(o.file),
+      stats(o.stats),
+      skipped_empty(o.skipped_empty) {
+    o.file = nullptr;
+    o.tmp_path.clear();
+    o.skipped_empty = false;
+}
+
+PrefixCache::StagedSave& PrefixCache::StagedSave::operator=(StagedSave&& o) noexcept {
+    if (this == &o) return *this;
+    if (file) {
+        std::fclose(file);
+        file = nullptr;
+        if (!tmp_path.empty()) (void)::unlink(tmp_path.c_str());
+    }
+    path          = std::move(o.path);
+    tmp_path      = std::move(o.tmp_path);
+    file          = o.file;
+    stats         = o.stats;
+    skipped_empty = o.skipped_empty;
+    o.file = nullptr;
+    o.tmp_path.clear();
+    o.skipped_empty = false;
+    return *this;
+}
+
+int PrefixCache::save_stage(const std::string& path, const std::string& identity,
+                            const HostArena* ck_store, StagedSave* staged,
+                            bool skip_if_empty) const {
+    if (!staged) return RAD_E_INVAL;
+    *staged = StagedSave{};
+    if (persist::is_directory_like_path(path) || identity.empty()) return RAD_E_INVAL;
     if (!enabled_ || !tiers_ || !tiers_->host_on() || !demotable_) return RAD_E_UNSUPPORTED;
+
     IdleTiers& T = *tiers_;
     std::lock_guard lk(T.mu_);
+    const int64_t slot_bytes = T.arena_.slot_bytes();
+    if (slot_bytes <= 0 || block_size_ <= 0) return RAD_E_INVAL;
+
     const uint64_t now = rad_mono_ns();
 
-    /* Rows, minus the adapter ones: an adapter's load uid is in every block's key, and the next
-     * process loads it under a new one. Their blocks and snapshots stay out with them. */
-    struct Row { uint64_t id; const IdleTiers::Session* s; };
-    std::vector<Row> rows;
+    /* Rows, minus adapter ones (an adapter's load uid is in every block's key and changes on next
+     * start) and minus any row exceeding format limits. */
+    struct Row { uint64_t orig_id; uint64_t remapped_id; const IdleTiers::Session* s; };
+    std::vector<Row> cand_rows;
     std::unordered_set<BlockHash, BlockHashHash> want;
+    int64_t skipped_lora_rows = 0;
     for (const auto& [id, s] : T.sessions_) {
-        if (s.last_lora_slot >= 0 || s.chain.empty()) continue;
-        rows.push_back({ id, &s });
+        if (s.chain.empty()) continue;
+        if (s.last_lora_slot >= 0) { ++skipped_lora_rows; continue; }
+        if (s.label.size() > kMaxLabelLen || s.chain.size() > kMaxChainLen) continue;
+        cand_rows.push_back({ id, 0, &s });
         want.insert(s.chain.begin(), s.chain.end());
     }
 
     struct Ent { const BlockHash* key; const Entry* e; const IdleTiers::Rec* r; };
     std::vector<Ent> ents;
+    ents.reserve(want.size());
+    std::unordered_set<BlockHash, BlockHashHash> saved_blocks;
+    saved_blocks.reserve(want.size());
     for (const BlockHash& h : want) {
         auto e = map_.find(h);
         auto r = T.recs_.find(h);
         if (e == map_.end() || r == T.recs_.end()) continue;
         const IdleTiers::Rec& rec = r->second;
         if (rec.host_slot < 0 || rec.pending || rec.doomed) continue;
+        if ((int64_t)e->second.tokens.size() != block_size_) continue;
         ents.push_back({ &e->first, &e->second, &rec });
+        saved_blocks.insert(h);
     }
     std::sort(ents.begin(), ents.end(), [](const Ent& a, const Ent& b) {
         return a.e->used_ns != b.e->used_ns ? a.e->used_ns > b.e->used_ns : a.r->depth < b.r->depth;
     });
 
+    /* Keep only session rows whose root block is actually emitted in `saved_blocks`, and assign
+     * dense unique restored IDs (kRestoredId | 1, 2, ...) so 2nd+ restarts never collide. */
+    std::unordered_map<uint64_t, uint64_t> sid_remap;
+    uint64_t next_sid = 1;
+    auto remap_sid = [&](uint64_t orig) -> uint64_t {
+        auto it = sid_remap.find(orig);
+        if (it != sid_remap.end()) return it->second;
+        const uint64_t fresh = kRestoredId | next_sid++;
+        sid_remap.emplace(orig, fresh);
+        return fresh;
+    };
+    std::vector<Row> rows;
+    rows.reserve(cand_rows.size());
+    for (Row& cr : cand_rows) {
+        if (!saved_blocks.count(cr.s->chain[0])) continue;
+        cr.remapped_id = remap_sid(cr.orig_id);
+        rows.push_back(cr);
+    }
+
+    int64_t orphan_host = 0;
+    for (const auto& [h, rec] : T.recs_)
+        if (rec.host_slot >= 0 && !rec.pending && !rec.doomed && !saved_blocks.count(h))
+            ++orphan_host;
+    if (orphan_host > 0 || skipped_lora_rows > 0)
+        RAD_DEBUG("prefix cache save: skipping %lld orphaned host entries and %lld LoRA session(s)",
+                  (long long)orphan_host, (long long)skipped_lora_rows);
+
+    /* Only emit checkpoints whose block is actually emitted in `ents`. */
     std::vector<const Ckpt*> cks;
     const int64_t ck_bytes = slot_bytes_of(ck_store);
-    if (ck_bytes > 0)
+    if (ck_bytes > 0) {
         for (const auto& [h, c] : ck_by_prefix_)
-            if (c.valid && c.slot >= 0 && want.count(h)) cks.push_back(&c);
+            if (c.valid && c.slot >= 0 && saved_blocks.count(h)) cks.push_back(&c);
+    }
 
-    const std::string tmp = path + ".tmp";
+    if (skip_if_empty && ents.empty()) {
+        staged->skipped_empty = true;
+        staged->stats.skipped_empty = true;
+        return RAD_OK;
+    }
+
+    /* Fail fast BEFORE creating any temp file or doing I/O: never overwrite a symlink, directory,
+     * foreign-owned file, or non-RADPCS02 user file (e.g. a model file passed by CLI typo). */
+    if (!persist::verify_overwrite_safe(path, kPcsMagic, sizeof kPcsMagic)) {
+        RAD_WARN("prefix cache: refusing to overwrite %s (not a missing path or owned RADPCS02 file)",
+                 path.c_str());
+        return RAD_E_FORMAT;
+    }
+
+    const std::string id = file_id(identity, slot_bytes, ck_bytes, block_size_);
+    if (id.size() > kMaxIdLen) {
+        RAD_WARN("prefix cache: identity string too large (%zu B > %u B); not saving",
+                 id.size(), (unsigned)kMaxIdLen);
+        return RAD_E_INVAL;
+    }
+    const std::array<uint8_t, 32> id_hash = sha256_bytes(id.data(), id.size());
+
+    std::string tmp;
+    int open_errno = 0;
+    const int fd = persist::open_atomic_tmp(path, &tmp, &open_errno);
     Out o;
-    /* Owner-only and new: the file holds every saved conversation's token ids. A .tmp left by a
-     * crash is removed first; one that cannot be (another user's) fails the exclusive create. */
-    std::remove(tmp.c_str());
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     o.f = fd >= 0 ? ::fdopen(fd, "wb") : nullptr;
-    if (!o.f && fd >= 0) ::close(fd);
     if (!o.f) {
-        RAD_WARN("prefix cache: cannot write %s: %s", tmp.c_str(), std::strerror(errno));
+        const int e = fd >= 0 ? errno : open_errno;
+        if (fd >= 0) {
+            ::close(fd);
+            (void)::unlink(tmp.c_str());
+        }
+        RAD_WARN("prefix cache: cannot create temp file for %s: %s", path.c_str(), std::strerror(e));
         return RAD_E_IO;
     }
-    std::setvbuf(o.f, nullptr, _IOFBF, 1 << 20);   /* records are a few small fields and a slot */
-    const int64_t slot_bytes = T.arena_.slot_bytes();
-    const std::string id = file_id(identity, slot_bytes, ck_bytes, block_size_);
+    std::setvbuf(o.f, nullptr, _IOFBF, 1 << 20);
+
+    /* ---- header (covered by header_crc32c) ---- */
+    o.reset_crc();
+    o.put(kPcsMagic, sizeof kPcsMagic);
+    o.val(kPcsVersion);
+    const uint32_t flags = 0u;
+    o.val(flags);
     const uint32_t id_len = (uint32_t)id.size();
-    o.raw(&id_len, sizeof id_len);
-    o.raw(id.data(), id.size());
+    o.val(id_len);
+    o.put(id_hash.data(), id_hash.size());
+    o.put(id.data(), id.size());
     o.val((uint64_t)ents.size());
     o.val((uint64_t)cks.size());
     o.val((uint64_t)rows.size());
+    const uint32_t header_crc = o.crc;
+    o.raw_val(header_crc);
+
+    /* ---- payload (covered by payload_crc32c & payload_bytes) ---- */
+    o.reset_crc();
     for (const Ent& x : ents) {
         o.val(*x.key);
         o.val(age_of(now, x.e->used_ns));
@@ -163,14 +352,14 @@ int PrefixCache::save(const std::string& path, const std::string& identity,
     }
     for (const Ckpt* c : cks) {
         o.val(c->prefix);
-        o.val(kRestoredId | c->session);
+        o.val(remap_sid(c->session));
         o.val(c->pos);
         o.val(age_of(now, c->used_ns));
         o.put(ck_store->at(c->slot), (size_t)ck_bytes);
     }
     for (const Row& r : rows) {
         const IdleTiers::Session& s = *r.s;
-        o.val(kRestoredId | r.id);
+        o.val(r.remapped_id);
         o.val(s.n_tokens);
         o.val(age_of(now, s.first_seen_ns));
         o.val(age_of(now, s.last_used_ns));
@@ -179,68 +368,220 @@ int PrefixCache::save(const std::string& path, const std::string& identity,
         o.val((uint64_t)s.chain.size());
         o.put(s.chain.data(), s.chain.size() * sizeof(BlockHash));
     }
-    const uint64_t sum = o.sum;
-    o.raw(&sum, sizeof sum);
 
-    /* Written whole or not at all: a crash mid-write leaves only the .tmp, which is never read. */
-    bool ok = o.ok && std::fflush(o.f) == 0 && ::fsync(::fileno(o.f)) == 0;
-    out->bytes = (int64_t)std::ftell(o.f);
-    ok = std::fclose(o.f) == 0 && ok;
-    if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
-        RAD_WARN("prefix cache: writing %s failed: %s", path.c_str(), std::strerror(errno));
-        std::remove(tmp.c_str());
+    /* ---- trailer ---- */
+    const uint32_t payload_crc   = o.crc;
+    const uint64_t payload_bytes = o.hashed_bytes;
+    o.raw_val(payload_crc);
+    o.raw_val(payload_bytes);
+    o.raw(kPcsTrailerMagic, sizeof kPcsTrailerMagic);
+
+    if (!o.ok) {
+        const int fail_errno = o.err ? o.err : EIO;
+        std::fclose(o.f);
+        (void)::unlink(tmp.c_str());
+        RAD_WARN("prefix cache: writing %s failed: %s", path.c_str(), std::strerror(fail_errno));
         return RAD_E_IO;
     }
-    out->entries = (int64_t)ents.size();
-    out->snapshots = (int64_t)cks.size();
-    out->sessions = (int64_t)rows.size();
+
+    staged->path            = path;
+    staged->tmp_path        = std::move(tmp);
+    staged->file            = o.f;
+    staged->stats.entries   = (int64_t)ents.size();
+    staged->stats.snapshots = (int64_t)cks.size();
+    staged->stats.sessions  = (int64_t)rows.size();
+    staged->stats.bytes     = 0;
+    staged->stats.skipped_empty = false;
+    staged->skipped_empty   = false;
     return RAD_OK;
 }
 
+int PrefixCache::commit_staged(StagedSave* staged, FileStats* out) {
+    if (out) *out = FileStats{};
+    if (!staged) return RAD_E_INVAL;
+    if (staged->skipped_empty) {
+        if (out) *out = staged->stats;
+        return RAD_OK;
+    }
+    if (!staged->file || staged->path.empty() || staged->tmp_path.empty()) return RAD_E_INVAL;
+
+    std::FILE* f = staged->file;
+    staged->file = nullptr;
+    const std::string path = staged->path;
+    const std::string tmp  = staged->tmp_path;
+    staged->tmp_path.clear();
+
+    /* Flush + fsync + close + rename outside T.mu_ and sched_.hold(), preserving the very first
+     * errno on failure. The exclusive flock acquired by open_atomic_tmp stays held until fclose. */
+    int fail_errno = 0;
+    bool ok = true;
+    if (std::fflush(f) != 0) {
+        fail_errno = errno ? errno : EIO;
+        ok = false;
+    }
+    if (ok && ::fsync(::fileno(f)) != 0) {
+        fail_errno = errno ? errno : EIO;
+        ok = false;
+    }
+    const off_t written = ok ? ::ftello(f) : -1;
+    if (ok && written < 0) {
+        fail_errno = errno ? errno : EIO;
+        ok = false;
+    }
+    if (std::fclose(f) != 0 && ok) {
+        fail_errno = errno ? errno : EIO;
+        ok = false;
+    }
+    /* Re-verify destination immediately before rename() to narrow TOCTOU. */
+    if (ok && !persist::verify_overwrite_safe(path, kPcsMagic, sizeof kPcsMagic)) {
+        RAD_WARN("prefix cache: refusing to overwrite %s (destination changed to non-RADPCS02/unsafe file)",
+                 path.c_str());
+        (void)::unlink(tmp.c_str());
+        return RAD_E_FORMAT;
+    }
+    if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0) {
+        if (ok) fail_errno = errno ? errno : EIO;
+        RAD_WARN("prefix cache: writing %s failed: %s", path.c_str(),
+                 std::strerror(fail_errno ? fail_errno : EIO));
+        (void)::unlink(tmp.c_str());
+        return RAD_E_IO;
+    }
+    (void)persist::fsync_parent_dir(path, "prefix cache");
+    /* Reclaim any stale `.tmp.XXXXXX` files left by earlier interrupted shutdowns (lock-free). */
+    (void)persist::sweep_stale_tmp_files(path, "prefix cache");
+
+    staged->stats.bytes = (int64_t)written;
+    if (out) *out = staged->stats;
+    return RAD_OK;
+}
+
+int PrefixCache::save(const std::string& path, const std::string& identity,
+                      const HostArena* ck_store, FileStats* out, bool skip_if_empty) const {
+    if (out) *out = FileStats{};
+    StagedSave staged;
+    const int rc = save_stage(path, identity, ck_store, &staged, skip_if_empty);
+    if (rc < 0) return rc;
+    return commit_staged(&staged, out);
+}
+
 int PrefixCache::load(const std::string& path, const std::string& identity, HostArena* ck_store,
-                      FileStats* out) {
-    *out = FileStats{};
+                      FileStats* out, bool keep_file) {
+    if (out) *out = FileStats{};
+    if (path.empty() || identity.empty()) return RAD_E_INVAL;
+
+    /* Reclaim any abandoned `.tmp.XXXXXX` files left by an earlier SIGKILL/OOM mid-write. */
+    (void)persist::sweep_stale_tmp_files(path, "prefix cache");
+
+    struct stat st{};
+    int open_err = RAD_OK;
+    const int fd = persist::open_owned_readonly(path, &st, &open_err);
+    if (fd == -1) return open_err;
+    if (fd == -2) {
+        RAD_WARN("prefix cache: %s is not used (not a regular file owned and writable only by "
+                 "this server's user); starting cold", path.c_str());
+        return RAD_E_FORMAT;
+    }
+
     In in;
-    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return errno == ENOENT ? RAD_E_NOTFOUND : RAD_E_IO;
     in.f = ::fdopen(fd, "rb");
-    if (!in.f) { ::close(fd); return RAD_E_IO; }
-    struct Closer { FILE* f; ~Closer() { std::fclose(f); } } closer{ in.f };
-    auto cold = [&](const char* why) {
+    if (!in.f) {
+        ::close(fd);
+        return RAD_E_IO;
+    }
+    in.file_size = st.st_size > 0 ? (uint64_t)st.st_size : 0;
+    std::setvbuf(in.f, nullptr, _IOFBF, 1 << 20);
+    struct Closer { FILE* f; ~Closer() { if (f) std::fclose(f); } } closer{ in.f };
+
+    /* Safe unlink policy:
+     *   - NEVER unlink files with unrecognized magic or mismatched model/build/config identity
+     *     (a CLI typo pointing at a model/config/other-model cache must NEVER destroy it!).
+     *   - Only unlink (when !keep_file) using inode verification AFTER either:
+     *     (a) full verified load succeeds, or
+     *     (b) payload/bounds corruption is detected AFTER both magic AND this exact identity's
+     *         SHA-256 + string matched. */
+    auto finish_unlink = [&]() {
+        if (keep_file) return;
+        persist::unlink_if_same_inode(path, st, "prefix cache");
+    };
+    auto cold = [&](const char* why, bool unlink_if_not_keep) {
         RAD_WARN("prefix cache: %s is not used (%s); starting cold", path.c_str(), why);
+        if (unlink_if_not_keep) finish_unlink();
         return RAD_E_FORMAT;
     };
-    /* Its bytes are served as KV: only a file this server's user wrote and nobody else can
-     * change is read. The checksum catches damage, not a forger. Validate ownership/mode and
-     * host tier availability BEFORE unlinking so we never destroy a foreign or unusable file. */
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
-        (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)
-        return cold("not a regular file owned and writable only by this server's user");
+
     if (!enabled_ || !tiers_ || !tiers_->host_on() || !demotable_)
-        return cold("this server has no host tier to load it into");
-    /* Used once after validation passes. */
-    std::remove(path.c_str());
+        return cold("this server has no host tier to load it into", /*unlink=*/false);
 
     IdleTiers& T = *tiers_;
     const int64_t slot_bytes = T.arena_.slot_bytes();
-    const int64_t ck_bytes = slot_bytes_of(ck_store);
-    const std::string want_id = file_id(identity, slot_bytes, ck_bytes, block_size_);
-    uint32_t id_len = 0;
-    std::string id;
-    if (in.raw(&id_len, sizeof id_len) && id_len == want_id.size()) {
-        id.resize(id_len);
-        in.raw(id.data(), id_len);
-    }
-    if (!in.ok || id != want_id) return cold("written by another model, build or KV layout");
-    uint64_t n_ent = 0, n_ck = 0, n_rows = 0;
-    if (!in.val(&n_ent) || !in.val(&n_ck) || !in.val(&n_rows)) return cold("short file");
-    if (n_ck > 0 && (!ck_store || ck_bytes <= 0))
-        return cold("file contains checkpoints but this server has no host checkpoint store");
+    const int64_t ck_bytes   = slot_bytes_of(ck_store);
+    if (slot_bytes <= 0 || block_size_ <= 0)
+        return cold("invalid host-tier geometry", /*unlink=*/false);
 
+    /* ---- 1. Read and verify framed header BEFORE any allocation (NEVER unlinks on mismatch) ---- */
+    in.reset_crc();
+    char magic[8] = {};
+    uint32_t version = 0, flags = 0, id_len = 0;
+    std::array<uint8_t, 32> file_id_hash{};
+    if (!in.get(magic, sizeof magic) || std::memcmp(magic, kPcsMagic, sizeof magic) != 0)
+        return cold("unrecognized header magic (wrong format or non-prefix-cache file)", /*unlink=*/false);
+    if (!in.val(&version) || version != kPcsVersion)
+        return cold("unsupported format version", /*unlink=*/false);
+    if (!in.val(&flags) || flags != 0u)
+        return cold("unsupported header flags", /*unlink=*/false);
+    if (!in.val(&id_len) || id_len == 0 || id_len > kMaxIdLen || id_len > in.payload_remaining())
+        return cold("invalid identity length", /*unlink=*/false);
+    if (!in.get(file_id_hash.data(), file_id_hash.size()))
+        return cold("short file in header digest", /*unlink=*/false);
+
+    std::string id;
+    id.resize(id_len);
+    if (!in.get(id.data(), id_len))
+        return cold("short file in identity", /*unlink=*/false);
+
+    uint64_t n_ent = 0, n_ck = 0, n_rows = 0;
+    if (!in.val(&n_ent) || !in.val(&n_ck) || !in.val(&n_rows))
+        return cold("short file in header counts", /*unlink=*/false);
+
+    const uint32_t computed_hdr_crc = in.crc;
+    uint32_t file_hdr_crc = 0;
+    if (!in.raw_val(&file_hdr_crc) || file_hdr_crc != computed_hdr_crc)
+        return cold("corrupt header checksum", /*unlink=*/false);
+
+    const std::string want_id = file_id(identity, slot_bytes, ck_bytes, block_size_);
+    const std::array<uint8_t, 32> want_hash = sha256_bytes(want_id.data(), want_id.size());
+    if (file_id_hash != want_hash || id != want_id)
+        return cold("written by another model, build, config, or KV layout", /*unlink=*/false);
+
+    /* ---- 2. Strict pre-allocation file-size & overflow bounds check (identity now matched) ---- */
+    const uint64_t ent_rec_bytes = (uint64_t)sizeof(BlockHash) + sizeof(uint64_t) +
+                                   sizeof(int64_t) + sizeof(uint8_t) +
+                                   (uint64_t)block_size_ * sizeof(int32_t) + (uint64_t)slot_bytes;
+    const uint64_t ck_rec_bytes  = ck_bytes > 0
+                                       ? ((uint64_t)sizeof(BlockHash) + sizeof(uint64_t) +
+                                          sizeof(int64_t) + sizeof(uint64_t) + (uint64_t)ck_bytes)
+                                       : 0ull;
+    const uint64_t row_min_bytes = (uint64_t)sizeof(uint64_t) + sizeof(int64_t) +
+                                   sizeof(uint64_t) + sizeof(uint64_t) + sizeof(uint32_t) +
+                                   sizeof(uint64_t);
+
+    if (in.remaining() < kTrailerBytes)
+        return cold("truncated file (missing trailer)", /*unlink=*/true);
+    const uint64_t avail_payload = in.payload_remaining();
+    uint64_t min_ent = 0, min_ck = 0, min_rows = 0;
+    if (!persist::checked_mul_le(n_ent, ent_rec_bytes, avail_payload, &min_ent) ||
+        !persist::checked_mul_le(n_ck, ck_rec_bytes, avail_payload - min_ent, &min_ck) ||
+        !persist::checked_mul_le(n_rows, row_min_bytes, avail_payload - min_ent - min_ck, &min_rows))
+        return cold("header record counts exceed file size", /*unlink=*/true);
+
+    /* ---- 3. Stream payload into cache while computing CRC32C ---- */
+    const Stats saved_stats = stats_;
+    FileStats loaded{};
     const uint64_t now = rad_mono_ns();
-    std::vector<char> skip((size_t)std::max(slot_bytes, ck_bytes));
+    std::vector<char> skip_scratch;
     std::vector<int32_t> toks((size_t)block_size_);
+
+    in.reset_crc();
     {
         std::lock_guard lk(T.mu_);
         for (uint64_t i = 0; i < n_ent && in.ok; ++i) {
@@ -248,20 +589,29 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
             uint64_t age = 0;
             int64_t depth = 0;
             uint8_t children = 0;
-            in.val(&h); in.val(&age); in.val(&depth); in.val(&children);
+            in.val(&h);
+            in.val(&age);
+            in.val(&depth);
+            in.val(&children);
             in.get(toks.data(), toks.size() * sizeof(int32_t));
-            /* Most valuable first: once the arena is full the rest is read past. */
-            const int32_t slot = in.ok && !map_.count(h) ? T.arena_.alloc() : -1;
-            void* dst = slot >= 0 ? T.arena_.at(slot) : skip.data();
-            if (!in.get(dst, (size_t)slot_bytes)) {
-                if (slot >= 0) T.arena_.free(slot);
-                break;
+            if (depth < 0) { in.ok = false; break; }
+            /* Most valuable first: once the arena is full the rest is skipped in O(1) memory. */
+            const int32_t slot = (in.ok && !map_.count(h)) ? T.arena_.alloc() : -1;
+            if (slot >= 0) {
+                if (!in.get(T.arena_.at(slot), (size_t)slot_bytes)) {
+                    T.arena_.free(slot);
+                    break;
+                }
+            } else {
+                if (!in.skip_crc((uint64_t)slot_bytes, skip_scratch)) break;
+                continue;
             }
-            if (slot < 0) continue;
             const uint64_t used = stamp_of(now, age);
             Entry e;
             e.tokens = toks;
-            e.n_children = children;
+            /* Recomputed from actually-loaded session chains below so skipped/omitted children
+             * never leave phantom n_children counts. */
+            e.n_children = 0;
             e.used_ns = used;
             map_.emplace(h, std::move(e));
             IdleTiers::Rec& r = T.recs_[h];
@@ -270,30 +620,35 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
             r.used_ns = used;
             r.depth = depth;
             T.relist(h, r);
-            ++out->entries;
+            ++loaded.entries;
         }
     }
 
     for (uint64_t i = 0; i < n_ck && in.ok; ++i) {
-        Ckpt c;
+        Ckpt c{};
         uint64_t age = 0;
-        in.val(&c.prefix); in.val(&c.session); in.val(&c.pos); in.val(&age);
+        in.val(&c.prefix);
+        in.val(&c.session);
+        in.val(&c.pos);
+        in.val(&age);
+        if (!in.ok) break;
+        /* Ensure restored session ids stay in the restored namespace and never collide with live
+         * request ids. */
+        c.session |= kRestoredId;
         int32_t slot = -1;
-        const bool fits = in.ok && ck_store && ck_bytes > 0 &&
-                          !ck_by_prefix_.count(c.prefix) && c.pos > 0 &&
-                          c.pos % block_size_ == 0;
+        /* Only restore checkpoints whose prefix block actually loaded into `map_`. */
+        const bool fits = kv_ && ck_store && map_.count(c.prefix) &&
+                          !ck_by_prefix_.count(c.prefix) && c.pos > 0 && c.pos % block_size_ == 0;
         if (fits && kv_->alloc_checkpoint(&slot) < 0) slot = -1;
-        void* dst = (slot >= 0 && ck_store) ? ck_store->at(slot) : skip.data();
-        if (slot >= 0 && !dst) {
-            kv_->free_checkpoint(slot);
-            slot = -1;
-            dst = skip.data();
+        if (slot >= 0) {
+            if (!in.get(ck_store->at(slot), (size_t)ck_bytes)) {
+                kv_->free_checkpoint(slot);
+                break;
+            }
+        } else {
+            if (!in.skip_crc((uint64_t)ck_bytes, skip_scratch)) break;
+            continue;
         }
-        if (!in.get(dst, (size_t)ck_bytes)) {
-            if (slot >= 0) kv_->free_checkpoint(slot);
-            break;
-        }
-        if (slot < 0) continue;
         c.slot = slot;
         c.valid = true;
         c.used = c.made = ++clock_;
@@ -302,57 +657,85 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
         ++ck_positions_[c.pos];
         ck_by_session_[c.session].push_back(c.prefix);
         T.note_snapshot(c.prefix, slot, c.pos);
-        ++out->snapshots;
+        ++loaded.snapshots;
     }
 
     {
         std::lock_guard lk(T.mu_);
+        std::unordered_set<std::pair<BlockHash, BlockHash>, BlockPairHash> seen_edges;
         for (uint64_t i = 0; i < n_rows && in.ok; ++i) {
             uint64_t sid = 0, first = 0, last = 0, n_chain = 0;
             IdleTiers::Session s;
+            s.last_lora_slot = -1;
             uint32_t label_len = 0;
-            in.val(&sid); in.val(&s.n_tokens); in.val(&first); in.val(&last); in.val(&label_len);
-            if (!in.ok || label_len > (1u << 20)) { in.ok = false; break; }
+            in.val(&sid);
+            in.val(&s.n_tokens);
+            in.val(&first);
+            in.val(&last);
+            in.val(&label_len);
+            if (!in.ok || s.n_tokens < 0 || label_len > kMaxLabelLen ||
+                label_len > in.payload_remaining()) {
+                in.ok = false;
+                break;
+            }
             s.label.resize(label_len);
-            in.get(s.label.data(), label_len);
-            in.val(&n_chain);
-            const long cur_pos = std::ftell(in.f);
-            const uint64_t rem_bytes =
-                (cur_pos >= 0 && (int64_t)st.st_size >= (int64_t)cur_pos)
-                    ? (uint64_t)((int64_t)st.st_size - (int64_t)cur_pos)
-                    : 0ull;
-            if (!in.ok || n_chain > (uint64_t)(1u << 20) ||
-                n_chain > rem_bytes / sizeof(BlockHash)) {
+            if (!in.get(s.label.data(), label_len)) break;
+            if (!in.val(&n_chain)) break;
+            uint64_t chain_bytes = 0;
+            if (n_chain > kMaxChainLen ||
+                !persist::checked_mul_le(n_chain, sizeof(BlockHash), in.payload_remaining(),
+                                         &chain_bytes)) {
                 in.ok = false;
                 break;
             }
             s.chain.resize((size_t)n_chain);
-            in.get(s.chain.data(), s.chain.size() * sizeof(BlockHash));
-            if (!in.ok || s.chain.empty() || T.sessions_.count(sid)) continue;
+            if (!in.get(s.chain.data(), (size_t)chain_bytes)) break;
+            sid |= kRestoredId;
+            if (s.chain.empty() || !map_.count(s.chain[0]) || T.sessions_.count(sid)) continue;
             s.first_seen_ns = stamp_of(now, first);
-            s.last_used_ns = stamp_of(now, last);
+            s.last_used_ns  = stamp_of(now, last);
+            /* Recompute exact parent->child branch counts across actually-loaded blocks. */
+            for (size_t j = 0; j + 1 < s.chain.size(); ++j) {
+                auto pit = map_.find(s.chain[j]);
+                if (pit == map_.end() || !map_.count(s.chain[j + 1])) continue;
+                if (seen_edges.emplace(s.chain[j], s.chain[j + 1]).second &&
+                    pit->second.n_children < 255)
+                    ++pit->second.n_children;
+            }
             T.roots_[s.chain[0]].push_back(sid);
             T.sessions_.emplace(sid, std::move(s));
-            ++out->sessions;
+            ++loaded.sessions;
         }
     }
 
-    uint64_t sum = 0;
-    const uint64_t want = in.sum;
-    if (!in.ok || !in.raw(&sum, sizeof sum) || sum != want) {
+    /* ---- 4. Verify payload CRC32C, exact payload length, trailer magic, and true EOF ---- */
+    const uint32_t computed_crc   = in.crc;
+    const uint64_t computed_bytes = in.hashed_bytes;
+    uint32_t file_crc = 0;
+    uint64_t file_payload_bytes = 0;
+    char trailer_magic[8] = {};
+    const bool trailer_ok = in.ok && in.raw_val(&file_crc) && in.raw_val(&file_payload_bytes) &&
+                            in.raw(trailer_magic, sizeof trailer_magic) &&
+                            std::memcmp(trailer_magic, kPcsTrailerMagic, sizeof trailer_magic) == 0 &&
+                            file_crc == computed_crc && file_payload_bytes == computed_bytes &&
+                            in.remaining() == 0 && std::fgetc(in.f) == EOF && std::feof(in.f);
+    if (!trailer_ok) {
         clear();
+        stats_ = saved_stats;
         {
             std::lock_guard lk(T.mu_);
             T.sessions_.clear();
             T.roots_.clear();
         }
-        *out = FileStats{};
-        return cold("short file or bad checksum");
+        return cold("short file, trailing bytes, or bad CRC32C checksum", /*unlink=*/true);
     }
-    out->bytes = (int64_t)std::ftell(in.f);
+
+    loaded.bytes = (int64_t)in.pos;
+    if (out) *out = loaded;
     /* Rows whose chain lost a block that was not saved (no host copy) are cut at the next step. */
     dead_pending_ = true;
-    ++gen_;
+    /* Unlink only AFTER full verification succeeded (and only when keep_file == false). */
+    finish_unlink();
     return RAD_OK;
 }
 

@@ -74,6 +74,8 @@ struct MoveUnit {
     int32_t last_use_op = -1;
     int     access = RAD_ACCESS_PER_TOKEN;   /* the group's strongest access class */
     float   profile_share = 0.0f;            /* the container's popularity profile, or 0 */
+    int32_t warm_rank = -1;                  /* --expert-residency-save order (0 = hottest), -1 = none */
+    bool    pin_candidate = false;           /* --expert-pin-top: selected by profile_share ahead of warm_rank */
 
     Tier    tier = Tier::VRAM;
     Site    site = Site::Device;
@@ -282,6 +284,14 @@ public:
     std::string report(const Program& p) const;
 };
 
+/* One warm-restart expert residency entry (--expert-residency-save): rank-local (layer, expert)
+ * and its decayed LFU heat score at shutdown, ordered hottest resident first. */
+struct WarmExpertEntry {
+    int32_t layer = -1;
+    int32_t expert = -1;
+    float   heat = 0.0f;
+};
+
 /* ------------------------------------------------------------------ the planner */
 struct PlannerInput {
     const Program* program = nullptr;
@@ -304,6 +314,11 @@ struct PlannerInput {
      * (weight_file_relaid), so such a unit may go there too, not only one stored as it is read.
      * The engine's mover does; a caller whose mover has no relayout leaves it false. */
     bool                  file_relayout = false;
+    /* Optional warm-restart hot-expert list (--expert-residency-save), in rank-local (layer, expert)
+     * indices, ordered hottest VRAM-resident first. Takes precedence over profile_share for initial
+     * VRAM placement without altering profile_share (so --expert-pin-top stays profile-driven). */
+    const WarmExpertEntry* warm_residency = nullptr;
+    int64_t                n_warm_residency = 0;
 };
 
 /* Whether a host-only unit stays in the container's mapping. On a card, always: a host kernel

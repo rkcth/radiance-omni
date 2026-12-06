@@ -43,6 +43,7 @@
 #include "lora/slots.h"
 #include "fleet/broker.h"
 #include "place/expert_restore.h"
+#include "place/planner.h"
 
 #include <atomic>
 #include <chrono>
@@ -570,6 +571,14 @@ private:
      * activation profile. */
     std::vector<RadFileProfile> expert_profile_;
     int expert_profile_load();
+    /* --expert-residency-save: per-rank hot-expert VRAM residency restored before Planner::plan()
+     * and saved once on graceful shutdown when < 100% of routed experts fit statically in VRAM.
+     * `cached_expert_identity_` is captured once at startup to prevent rolling-upgrade TOCTOU. */
+    std::vector<std::vector<WarmExpertEntry>> warm_residency_;
+    std::string cached_expert_identity_;
+    std::string expert_residency_identity() const;
+    void expert_residency_load();
+    void expert_residency_save();
     /* `prof` (model-wide expert ids) as rank `prog`'s own expert indices, through the container's
      * directory; entries for experts the rank does not hold are dropped. RAD_E_NOTFOUND when the
      * directory numbers no expert unit of the program (a checkpoint served directly). */
@@ -1074,6 +1083,12 @@ private:
     /* Issue and land every waiting host copy now. Called under the scheduler's lock by an
      * eviction that would otherwise erase what the copies cover. True when any landed. */
     bool flush_copies();
+    /* --prefix-cache-save: complete identity fingerprint captured once at startup (preventing
+     * rolling-upgrade TOCTOU), startup load before step loop, graceful-shutdown save, and locked
+     * on-demand admin save (serialized by prefix_save_mu_; fsync/rename run outside sched_.hold()). */
+    std::string cached_prefix_identity_;
+    bool        prefix_file_loaded_ = false;
+    std::mutex  prefix_save_mu_;
     std::string prefix_file_identity() const;
     void prefix_file_load();
     void prefix_file_save();

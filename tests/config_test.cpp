@@ -351,6 +351,25 @@ TEST(the_sizes_and_counts_reach_the_fields_they_name) {
     CHECK_EQ(c.host_pool_mib, 6144ll);   /* a rank's share of the 12288 at --tp 2 */
     CHECK_EQ(c.prefix_cache_mib, 4096ll);
     CHECK_EQ(c.prefix_cache_ttl, 600ll);
+    CHECK(c.prefix_cache_save.empty());
+    CHECK(!c.prefix_cache_save_keep);
+    CHECK(c.expert_residency_save.empty());
+
+    Config p;
+    CHECK_EQ(parse({ "--prefix-cache-save", "/tmp/kv.pcs", "--prefix-cache-save-keep",
+                     "--expert-residency-save", "/tmp/exp.exr" }, &p), RAD_OK);
+    CHECK_EQ(p.prefix_cache_save, "/tmp/kv.pcs");
+    CHECK(p.prefix_cache_save_keep);
+    CHECK_EQ(p.expert_residency_save, "/tmp/exp.exr");
+
+    Config bad_dir1, bad_dir2, bad_same, bad_dot, bad_model;
+    CHECK_EQ(parse({ "--prefix-cache-save", "/tmp/dir/" }, &bad_dir1), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--expert-residency-save", "/tmp/dir/" }, &bad_dir2), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--prefix-cache-save", "/tmp/same", "--expert-residency-save", "/tmp/same" },
+                   &bad_same), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--prefix-cache-save", ".." }, &bad_dot), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--model", "/tmp/m.rad", "--prefix-cache-save", "/tmp/m.rad" },
+                   &bad_model), RAD_E_INVAL);
     CHECK_EQ(c.checkpoint_interval, 2048ll);
     CHECK_EQ(c.checkpoint_slots, 8ll);
     CHECK_EQ(c.tp_wire_min_kb, 64ll);
@@ -681,7 +700,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
-        { "--prefix-cache-save", { "/c.pcs" } },
+        { "--prefix-cache-save", { "/c.pcs" } }, { "--prefix-cache-save-keep", {} },
         { "--prefill-model", { "pre" } },
         { "--handoff-pool-mib", { "512" } }, { "--handoff-p2p-mib", { "512" } },
         { "--handoff-min-tokens", { "2048" } },
@@ -750,6 +769,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--max-source-pixels", { "1000000" } },
         { "--expert-stats", { "/s/experts.json" } },
         { "--expert-profile", { "/p.json" } }, { "--expert-pin-top", { "0.2" } },
+        { "--expert-residency-save", { "/e.exr" } },
         { "--expert-split", { "104,88,104,88" } }, { "--weight-sidecar", { "/s.rad" } },
         { "--draft-expert-placement", { "host" } },
         { "--kld-record", { "/r", "--kld-corpus", "/c.jsonl" } }, { "--kld-ref", { "/r" } },

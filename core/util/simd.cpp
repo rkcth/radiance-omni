@@ -27,7 +27,8 @@ extern "C" {
     size_t  rad_simd_b64_decode_run##sfx(const uint8_t*, size_t, uint8_t*);                      \
     void    rad_simd_stripe_acc_u64x8##sfx(uint64_t*, const uint8_t*, size_t);                 \
     void    rad_simd_level_bits_f32##sfx(const float*, size_t, float, float, uint64_t*, uint64_t*, \
-                                         uint64_t*, uint64_t*)
+                                         uint64_t*, uint64_t*);                                 \
+    uint32_t rad_simd_crc32c##sfx(uint32_t, const void*, size_t)
 RAD_SIMD_DECLS(_sc);
 #ifdef RAD_SIMD_HAVE_X86_LEVELS
 RAD_SIMD_DECLS(_s4);
@@ -58,6 +59,7 @@ struct Table {
     void    (*stripe_acc_u64x8)(uint64_t*, const uint8_t*, size_t);
     void    (*level_bits_f32)(const float*, size_t, float, float, uint64_t*, uint64_t*, uint64_t*,
                               uint64_t*);
+    uint32_t (*crc32c)(uint32_t, const void*, size_t);
 };
 
 #define RAD_SIMD_TABLE(sfx)                                                                     \
@@ -65,7 +67,8 @@ struct Table {
       rad_simd_first_non_ascii##sfx, rad_simd_first_json_special##sfx,                         \
       rad_simd_bitstream_shr##sfx, rad_simd_bitmap_marks##sfx, rad_simd_or3_u8##sfx,          \
       rad_simd_or_adjacent_u8##sfx, rad_simd_madd_i32_i64##sfx, rad_simd_b64_encode_run##sfx, \
-      rad_simd_b64_decode_run##sfx, rad_simd_stripe_acc_u64x8##sfx, rad_simd_level_bits_f32##sfx }
+      rad_simd_b64_decode_run##sfx, rad_simd_stripe_acc_u64x8##sfx, rad_simd_level_bits_f32##sfx, \
+      rad_simd_crc32c##sfx }
 
 const Table kTables[kLevels] = {
     RAD_SIMD_TABLE(_sc),
@@ -178,6 +181,10 @@ void    stripe_acc_u64x8(uint64_t acc[8], const uint8_t* p, size_t stripes) {
 void    level_bits_f32(const float* v, size_t n, float lv, float band, uint64_t* gt, uint64_t* lt,
                        uint64_t* nan, uint64_t* near) {
     live().level_bits_f32(v, n, lv, band, gt, lt, nan, near);
+}
+
+uint32_t crc32c(uint32_t init, const void* p, size_t n) {
+    return live().crc32c(init, p, n);
 }
 
 }  /* namespace simd */

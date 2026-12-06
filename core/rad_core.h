@@ -1590,9 +1590,14 @@ struct Config {
     /* Seconds an unused conversation is kept in any tier (VRAM, host memory, its snapshots). 0
      * keeps everything until the memory is needed. */
     int64_t prefix_cache_ttl = 3600;
-    /* A file the host tier and the snapshot store are written to at a graceful stop and read back
-     * from (then unlinked) at the next start, so a restart keeps the cache. Empty is off. */
+    /* --prefix-cache-save FILE: write-on-close persistence for the host tier and checkpoint store.
+     * Written once on graceful shutdown (atomic tmp+fsync+rename+dir-fsync), verified and loaded
+     * before the first step on the next start. Empty is off. Zero serving-time disk I/O. */
     std::string prefix_cache_save;
+    /* --prefix-cache-save-keep: keep the verified --prefix-cache-save file on disk after startup
+     * load instead of unlinking it (avoids losing a warm cache if the server crashes shortly after
+     * restart; overwritten atomically on the next clean stop). Default off. */
+    bool        prefix_cache_save_keep = false;
 
     /* Disaggregated prefill (docs/DISAGG.md): two engines of one model on disjoint cards. */
     int64_t     handoff_pool_mib = 0;
@@ -1946,6 +1951,11 @@ struct Config {
     /* --expert-pin-top F: pin the hottest F of the routed experts (0 < F <= 1) by the profile's
      * share, keeping them resident: heat never demotes them. 0 is off. */
     float   expert_pin_top = 0.0f;
+    /* --expert-residency-save FILE: write-on-close persistence for hot-expert VRAM residency under
+     * expert_tiered when < 100% of routed experts fit in VRAM. Written once on graceful shutdown
+     * (~20-60 KB; auto-skipped when 100% resident), reloaded before planning on next start so hot
+     * experts pre-populate VRAM instead of starting cold. Empty is off. Zero serving-time I/O. */
+    std::string expert_residency_save;
     /* --draft-expert-placement auto|host. `host` pins a draft head's (MTP/DSpark) routed experts
      * in the host pool before any strategy runs, read in place like a pooled expert, so they fit
      * beside a trunk that already fills the card. `auto` (the default) leaves them to the

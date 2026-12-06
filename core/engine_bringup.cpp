@@ -3213,6 +3213,10 @@ int Engine::plan() {
         }
     }
 
+    /* Load --expert-residency-save (if configured) once before per-rank planning so each rank's
+     * Planner pre-populates its exact hot VRAM experts instead of starting cold. */
+    expert_residency_load();
+
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         auto& r = ranks_[ri];
         /* This rank's own split: cfg_ field for field unless the block above re-split it. */
@@ -3264,6 +3268,10 @@ int Engine::plan() {
                 in.n_profile = (int64_t)local_profile.size();
             }
         }
+        if (ri < warm_residency_.size() && !warm_residency_[ri].empty()) {
+            in.warm_residency   = warm_residency_[ri].data();
+            in.n_warm_residency = (int64_t)warm_residency_[ri].size();
+        }
         in.container = file_ != nullptr;
         in.file_relayout = file_ != nullptr;
         in.host_backend = device_is_host();
@@ -3299,6 +3307,8 @@ int Engine::plan() {
                      "holds no weights; its %lld MiB stay allocated, as configured", r->index,
                      (long long)rc.host_pool_mib);
     }
+    warm_residency_.clear();
+    warm_residency_.shrink_to_fit();
     return RAD_OK;
 }
 

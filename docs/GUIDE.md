@@ -135,6 +135,8 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `draft-coupling` | `false` | Enable `plugin/spechub` maximal-coupling verification |
 | `spec-ngram` / `spec-ngram-max` | `0` | Prompt-lookup n-gram drafting |
 | `prefix-cache-mib` | auto | Host RAM budget for evicted prefix-cache blocks & checkpoints |
+| `prefix-cache-save` | off | Write-on-close snapshot of host KV tier & checkpoints on graceful stop, verified and reloaded at next start (zero serving-time SSD writes) |
+| `prefix-cache-save-keep` | `false` | Keep verified `prefix-cache-save` file on disk after startup load instead of unlinking it (protects against post-restart crash) |
 | `checkpoint-interval` | `2048` | Token interval between linear-attention state checkpoints |
 | `kv-resident` / `kv-host-tokens` | off | Host-authoritative KV streaming bounds ([`docs/KV-STREAMING.md`](KV-STREAMING.md)) |
 | `rope-scaling` | container | Runtime YaRN override: `yarn:FACTOR[:ORIG]` ([`docs/YARN.md`](YARN.md)) |
@@ -144,6 +146,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `control-vector` | off | Steering vector file(s) (`project`, `add`, or `cast` auto-router); up to 3 stacked manual slots |
 | `weight-sidecar` | none | Sidecar `.rad` overriding selected weights (`rad-sidecar`) |
 | `expert-profile` / `expert-pin-top` | none | Pin hottest decode experts resident in VRAM |
+| `expert-residency-save` | off | Write-on-close hot-expert VRAM residency snapshot for `expert_tiered` (<100% resident; auto-skipped at 100% resident, zero serving-time disk writes) |
 | `expert-split` | even | Uneven per-rank expert counts for asymmetric PCIe links |
 | `temp`, `top-p`, `top-k`, `min-p` | model | Default sampler parameters |
 | `debug-graph`, `debug-selection`, `debug-placement` | `false` | Print resolved graph/kernels/placement and exit |
