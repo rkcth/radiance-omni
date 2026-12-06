@@ -99,7 +99,7 @@ struct HybridSimFixture {
 
     int build(bool with_linear = true, int64_t ckpt_slots = 32, int64_t ckpt_interval = 4096,
               int64_t max_tok = 2048, int64_t max_seqs = 16, int64_t max_ctx = 16384,
-              int64_t kv_mib = 32) {
+              int64_t kv_mib = 32, bool prefix_exact = false) {
         g_gdn_ki = RadKernelInfo{};
         g_gdn_ki.name = "gdn_fake";
         g_gdn_ki.op = "gdn_chunked";
@@ -117,7 +117,7 @@ struct HybridSimFixture {
         cfg.checkpoint_interval = ckpt_interval;
         cfg.checkpoint_slots = with_linear ? ckpt_slots : 0;
         cfg.prefix_cache = true;
-        cfg.prefix_exact = false;
+        cfg.prefix_exact = prefix_exact;
         cfg.n_spec = 0;
         cfg.prefill_span = 1;
         cfg.prefill_interleave = 0;
@@ -693,6 +693,198 @@ TEST(default_off_matches_baseline_bit_exact) {
     CHECK_EQ(f.sch.metrics().lpm_sibling_reorders, 0);
     CHECK_EQ(f.sch.metrics().msg_boundary_ckpts_placed, 0);
     CHECK_EQ(f.sch.metrics().msg_boundary_ckpt_hits, 0);
+}
+
+/* ------------------------------------------------------------------ R1 audit regression tests */
+
+TEST(lpm_sibling_deep_queue_bounded_work_and_probe_budget) {
+    HybridSimFixture f;
+    f.cfg.lpm_sibling_window = 16;
+    f.cfg.cache_aware_max_skips = 8;
+    REQUIRE_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/16, /*ckpt_interval=*/4096,
+                       /*max_tok=*/2048, /*max_seqs=*/32, /*max_ctx=*/8192, /*kv_mib=*/64));
+
+    /* Queue 128 siblings sharing a 2048-token prefix (>> lpm_sibling_window = 16).
+     * Leader takes 1 chunk of 2048 (with checkpoint at 2048), then publishes mid-prefill.
+     * Verify per-step probes never exceed kMaxNewProbesPerStep (32) and no cold duplicate
+     * sibling admits while the leader is prefilling the shared prefix. */
+    const std::vector<int32_t> shared = make_span(2048, 303);
+    constexpr int kN = 128;
+    std::vector<uint64_t> ids;
+    ids.reserve(kN);
+    for (int i = 0; i < kN; ++i)
+        ids.push_back(f.submit(concat(shared, make_span(128, 4000 + i)), /*max_tokens=*/1));
+
+    int64_t prev_probes = 0;
+    int64_t max_probes_per_step = 0;
+    int steps = 0;
+    while (steps < 2048) {
+        const RadBatch* b = f.sch.step();
+        if (!b) break;
+        const int64_t cur_probes = f.sch.metrics().cache_aware_probes;
+        const int64_t delta_probes = cur_probes - prev_probes;
+        if (delta_probes > max_probes_per_step) max_probes_per_step = delta_probes;
+        prev_probes = cur_probes;
+        /* Step 1: only leader admits for the shared 2048 prefix (zero duplicate cold siblings). */
+        if (steps == 0) {
+            CHECK_EQ(f.sch.plan().e.size(), 1u);
+            CHECK_EQ(f.sch.plan().e[0].seq, ids[0]);
+            CHECK_EQ(f.sch.plan().e[0].n_tokens, 2048);
+        }
+        const int n = (int)f.sch.plan().e.size();
+        std::vector<int32_t> acc((size_t)n, 0);
+        std::vector<int32_t> tok((size_t)n, 42);
+        std::vector<uint8_t> eos((size_t)n, 0);
+        for (int i = 0; i < n; ++i) {
+            if (f.sch.plan().e[(size_t)i].produces_token) eos[(size_t)i] = 1;
+        }
+        Scheduler::StepResult sr{ n, acc.data(), tok.data(), eos.data(), 0, 0, nullptr, nullptr, nullptr };
+        REQUIRE_OK(f.sch.commit(sr));
+        ++steps;
+    }
+    CHECK(max_probes_per_step <= 32);
+    /* Every sibling after the leader must hit the 2048-token prefix cache! */
+    int64_t total_cached = 0;
+    for (int i = 1; i < kN; ++i) {
+        const Request* r = f.sch.find(ids[(size_t)i]);
+        REQUIRE(r != nullptr);
+        CHECK_EQ(r->n_cached, 2048);
+        total_cached += r->n_cached;
+    }
+    CHECK_EQ(total_cached, (int64_t)(kN - 1) * 2048);
+}
+
+TEST(lpm_sibling_hybrid_multi_depth_deliverability_and_publish_max) {
+    /* Case A: R0 & R1 share 1536, R0 & R2 share 1024 (NO checkpoint at 1024).
+     * R0 arms checkpoint_at = 1536; R2 must NOT futilely defer for an uncheckpointed 1024,
+     * while R1 defers and hits 1536 cleanly. */
+    {
+        HybridSimFixture f;
+        f.cfg.lpm_sibling_window = 16;
+        REQUIRE_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/16, /*ckpt_interval=*/4096,
+                           /*max_tok=*/1024, /*max_seqs=*/8, /*max_ctx=*/8192, /*kv_mib=*/32));
+        const std::vector<int32_t> p1024 = make_span(1024, 501);
+        const std::vector<int32_t> p512  = make_span(512, 502);
+        const uint64_t id0 = f.submit(concat(concat(p1024, p512), make_span(128, 1)), 1);
+        const uint64_t id1 = f.submit(concat(concat(p1024, p512), make_span(128, 2)), 1);
+        const uint64_t id2 = f.submit(concat(p1024, make_span(256, 3)), 1);
+
+        /* Step 1: R0 takes 512 (budget 1024, share_step or full) — wait: budget is 1024 so R0
+         * takes 1024 on Step 1 (not yet at 1536). On Step 2, R0 takes 512 (1024..1536, ckpt 1536),
+         * leaving 512 budget: R1 defers for 1536 while R2 MUST NOT defer for uncheckpointed 1024
+         * and admits immediately in Step 2! */
+        REQUIRE(f.sch.step() != nullptr);
+        {
+            const int n = (int)f.sch.plan().e.size();
+            std::vector<int32_t> acc((size_t)n, 0), tok((size_t)n, 42);
+            std::vector<uint8_t> eos((size_t)n, 0);
+            Scheduler::StepResult sr{ n, acc.data(), tok.data(), eos.data(), 0, 0, nullptr, nullptr, nullptr };
+            REQUIRE_OK(f.sch.commit(sr));
+        }
+        REQUIRE(f.sch.step() != nullptr);
+        bool saw_r0 = false, saw_r1 = false, saw_r2 = false;
+        for (const StepEntry& e : f.sch.plan().e) {
+            if (e.seq == id0) saw_r0 = true;
+            if (e.seq == id1) saw_r1 = true;
+            if (e.seq == id2) saw_r2 = true;
+        }
+        CHECK(saw_r0);
+        CHECK(!saw_r1);   /* R1 defers while R0 finishes checkpoint 1536 */
+        CHECK(saw_r2);    /* R2 does NOT futilely defer for uncheckpointed 1024 */
+        {
+            const int n = (int)f.sch.plan().e.size();
+            std::vector<int32_t> acc((size_t)n, 0), tok((size_t)n, 42);
+            std::vector<uint8_t> eos((size_t)n, 0);
+            for (int i = 0; i < n; ++i)
+                if (f.sch.plan().e[(size_t)i].produces_token) eos[(size_t)i] = 1;
+            Scheduler::StepResult sr{ n, acc.data(), tok.data(), eos.data(), 0, 0, nullptr, nullptr, nullptr };
+            REQUIRE_OK(f.sch.commit(sr));
+        }
+        f.drain();
+        CHECK_EQ(f.sch.find(id1)->n_cached, 1536);
+    }
+
+    /* Case B: R0 has msg-boundary checkpoint at 1024 AND checkpoint_at = 1536; max_tok = 512 so
+     * Step 3 consumes full budget (can_admit == false on Step 3!). Verify R2 hits 1024 AND
+     * R1 STILL hits 1536 (proving lpm_publish_max preserved 1536 after 1024 published!). */
+    {
+        HybridSimFixture f;
+        f.cfg.lpm_sibling_window = 16;
+        f.cfg.msg_boundary_ckpt = true;
+        REQUIRE_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/16, /*ckpt_interval=*/4096,
+                           /*max_tok=*/512, /*max_seqs=*/8, /*max_ctx=*/8192, /*kv_mib=*/32));
+        const std::vector<int32_t> p1024 = make_span(1024, 601);
+        const std::vector<int32_t> p512  = make_span(512, 602);
+        const uint64_t id0 = f.submit(concat(concat(p1024, p512), make_span(512, 1)), 1, { 1024 });
+        const uint64_t id1 = f.submit(concat(concat(p1024, p512), make_span(512, 2)), 1, { 1024 });
+        const uint64_t id2 = f.submit(concat(p1024, make_span(512, 3)), 1, { 1024 });
+        (void)id0;
+        f.drain();
+        CHECK_EQ(f.sch.find(id2)->n_cached, 1024);
+        CHECK_EQ(f.sch.find(id1)->n_cached, 1536);
+    }
+}
+
+TEST(lpm_sibling_leader_preemption_failover) {
+    HybridSimFixture f;
+    f.cfg.lpm_sibling_window = 16;
+    REQUIRE_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/16, /*ckpt_interval=*/4096,
+                       /*max_tok=*/512, /*max_seqs=*/8, /*max_ctx=*/8192, /*kv_mib=*/32));
+    const std::vector<int32_t> shared = make_span(1536, 701);
+    const uint64_t id0 = f.submit(concat(shared, make_span(128, 1)), 1);
+    const uint64_t id1 = f.submit(concat(shared, make_span(128, 2)), 1);
+
+    /* Step 1: R0 starts prefilling 0..512 (armed with checkpoint_at = 1536). */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), 1u);
+    CHECK_EQ(f.sch.plan().e[0].seq, id0);
+    {
+        int32_t acc[1] = { 0 }, tok[1] = { 42 };
+        uint8_t eos[1] = { 0 };
+        Scheduler::StepResult sr{ 1, acc, tok, eos, 0, 0, nullptr, nullptr, nullptr };
+        REQUIRE_OK(f.sch.commit(sr));
+    }
+    /* Force preemption of R0 mid-prefill via preempt_until: its LPM-armed checkpoint_at must
+     * clear cleanly and both R0 and R1 must complete without deadlock. */
+    const int n_pre = f.sch.preempt_until([&]() { return false; });
+    CHECK_EQ(n_pre, 1);
+    CHECK_EQ(f.sch.find(id0)->checkpoint_at, 0);
+    f.drain();
+    CHECK_EQ(f.sch.find(id0)->state, ReqState::Finished);
+    CHECK_EQ(f.sch.find(id1)->state, ReqState::Finished);
+}
+
+TEST(lpm_sibling_exact_mode_non_checkpoint_grid_alignment) {
+    HybridSimFixture f;
+    f.cfg.lpm_sibling_window = 16;
+    REQUIRE_OK(f.build(/*with_linear=*/false, /*ckpt_slots=*/0, /*ckpt_interval=*/0,
+                       /*max_tok=*/1024, /*max_seqs=*/8, /*max_ctx=*/8192, /*kv_mib=*/32,
+                       /*prefix_exact=*/true));
+    /* Sub-grid shared prefix (256 < grid 1024): under --prefix-resume exact, non-checkpoint reuse
+     * floors to grid=1024 (0 tokens). Both 320-token prompts fit in Step 1 (640 <= 1024), so LPM
+     * must NOT defer or count a reorder. */
+    const std::vector<int32_t> short_sh = make_span(256, 801);
+    f.submit(concat(short_sh, make_span(64, 1)), 1);
+    f.submit(concat(short_sh, make_span(64, 2)), 1);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), 2u);
+    {
+        int32_t acc[2] = { 0, 0 }, tok[2] = { 42, 42 };
+        uint8_t eos[2] = { 1, 1 };
+        Scheduler::StepResult sr{ 2, acc, tok, eos, 0, 0, nullptr, nullptr, nullptr };
+        REQUIRE_OK(f.sch.commit(sr));
+    }
+    f.drain();
+    CHECK_EQ(f.sch.metrics().lpm_sibling_reorders, 0);
+
+    /* Grid-aligned shared prefix (1024 == grid): leader is armed for mid-prefill publish at 1024
+     * and sibling immediately hits n_cached == 1024 on the next step. */
+    const std::vector<int32_t> grid_sh = make_span(1024, 802);
+    const uint64_t g0 = f.submit(concat(grid_sh, make_span(128, 3)), 1);
+    const uint64_t g1 = f.submit(concat(grid_sh, make_span(128, 4)), 1);
+    (void)g0;
+    f.drain();
+    CHECK_EQ(f.sch.find(g1)->n_cached, 1024);
 }
 
 RAD_TEST_MAIN()

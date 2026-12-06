@@ -2186,6 +2186,7 @@ TEST(lpm_sibling_window_and_msg_boundary_ckpt_flags_parse_and_default_off) {
 
     Config bad;
     CHECK_EQ(parse({ "--lpm-sibling-window", "-1" }, &bad), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--lpm-sibling-window", "1" }, &bad), RAD_E_INVAL);
     CHECK_EQ(parse({ "--lpm-sibling-window", "257" }, &bad), RAD_E_INVAL);
     CHECK_EQ(parse({ "--msg-boundary-ckpt", "maybe" }, &bad), RAD_E_INVAL);
 }

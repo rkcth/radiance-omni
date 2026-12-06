@@ -934,7 +934,15 @@ int config_parse(int argc, char** argv, Config* c) {
             c->cache_aware_threshold = d;
         }
         else if (S("--cache-aware-max-skips")) { if (!num(1, 1024, &c->cache_aware_max_skips)) return RAD_E_INVAL; }
-        else if (S("--lpm-sibling-window"))    { if (!num(0, 256, &c->lpm_sibling_window)) return RAD_E_INVAL; }
+        else if (S("--lpm-sibling-window"))    {
+            int64_t w = 0;
+            if (!num(0, 256, &w)) return RAD_E_INVAL;
+            if (w == 1) {
+                RAD_ERR("--lpm-sibling-window must be 0 (off) or in [2, 256], not 1");
+                return RAD_E_INVAL;
+            }
+            c->lpm_sibling_window = w;
+        }
         else if (S("--max-num-seqs"))          { if (!num(1, INT64_MAX, &c->max_seqs)) return RAD_E_INVAL; }
         else if (S("--max-ttc-seqs"))          { if (!num(0, 256, &c->max_ttc_seqs)) return RAD_E_INVAL; }
         else if (S("--ttc-default-mode"))      {
@@ -2247,7 +2255,7 @@ const ShowRow kShow[] = {
     { "--cache-aware-threshold", [](const Config& c) { return fnum(c.cache_aware_threshold); } },
     { "--cache-aware-max-skips", [](const Config& c) { return num(c.cache_aware_max_skips); } },
     { "--lpm-sibling-window", [](const Config& c) {
-          return c.lpm_sibling_window > 0 ? num(c.lpm_sibling_window) : std::string("0 (off)"); } },
+          return c.lpm_sibling_window > 1 ? num(c.lpm_sibling_window) : std::string("0 (off)"); } },
     { "--long-prefill-token-threshold", [](const Config& c) {
           return c.long_prefill_token_threshold > 0 ? num(c.long_prefill_token_threshold)
                                                     : std::string("0 (off)"); } },

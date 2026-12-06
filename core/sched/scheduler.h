@@ -190,15 +190,21 @@ struct SchedReq {
     uint64_t probe_gen        = 0;
     int32_t  probe_hit_cached = 0;
     /* --lpm-sibling-window & --msg-boundary-ckpt state: lazy aligned head-block hash for O(1)
-     * mismatch rejection, mid-prefill publication target for an active sibling leader, bounded
-     * deferral counter, and whether this admission resumed from a message-boundary checkpoint. */
-    uint64_t lpm_head_hash    = 0;
-    int32_t  lpm_head_align   = 0;
-    int64_t  lpm_publish_at   = 0;
-    int64_t  lpm_published_at = 0;
-    int32_t  lpm_defer_steps  = 0;
-    bool     lpm_deferred     = false;
-    bool     hit_msg_boundary = false;
+     * mismatch rejection, mid-prefill publication targets for an active sibling leader, bounded
+     * deferral counter + per-step guard, O(1) cached leader match across steps, and whether this
+     * admission resumed from a message-boundary checkpoint. */
+    uint64_t lpm_head_hash        = 0;
+    int32_t  lpm_head_align       = 0;
+    int64_t  lpm_publish_at       = 0;
+    int64_t  lpm_publish_max      = 0;
+    int64_t  lpm_published_at     = 0;
+    int32_t  lpm_defer_steps      = 0;
+    uint64_t lpm_defer_step       = 0;
+    uint64_t lpm_cached_leader_id = 0;
+    int64_t  lpm_cached_shared    = 0;
+    bool     lpm_deferred         = false;
+    bool     lpm_armed_ckpt       = false;
+    bool     hit_msg_boundary     = false;
     /* Parked while an async host-tier KV restore runs on the transfer stream. */
     bool     restoring = false;
     /* Preserved full-attention prefix KV boundary (tokens) adopted past the linear checkpoint
@@ -1213,12 +1219,22 @@ private:
         bool    lpm_mode = false;
         bool    active() const { return end > start; }
     };
-    CacheWindowResult apply_cache_aware_window();
+    CacheWindowResult apply_cache_aware_window(size_t* step_new_probes);
     /* --lpm-sibling-window helpers (all zero-allocation on step path). */
+    static constexpr size_t kMaxNewProbesPerStep = 32;
+    struct LpmLeaderInfo {
+        int32_t slot          = -1;
+        int64_t publish_at    = 0;
+        bool    just_admitted = false;
+    };
+    bool     lpm_sibling_eligible() const;
     int64_t  lpm_prefix_align() const;
     int64_t  lpm_min_shared(int64_t align) const;
+    int32_t  lpm_effective_hit(const Request& r, int32_t raw_hit) const;
     uint64_t lpm_head_hash_of(SchedReq& s, int64_t align) const;
     int64_t  sibling_shared_prefix(SchedReq& a, SchedReq& b, int64_t align) const;
+    bool     pos_is_guaranteed_ckpt(const Request& r, int64_t pos) const;
+    bool     leader_can_deliver_locked(const LpmLeaderInfo& li, int64_t shared) const;
     /* --msg-boundary-ckpt helpers. */
     int64_t  msg_boundary_min_stride() const;
     bool     is_msg_boundary_pos(const Request& r, int64_t pos) const;
@@ -1242,11 +1258,6 @@ private:
         uint32_t orig_idx     = 0;
         int32_t  group_id     = -1;
         bool     is_leader    = false;
-    };
-    struct LpmLeaderInfo {
-        int32_t slot          = -1;
-        int64_t publish_at    = 0;
-        bool    just_admitted = false;
     };
     std::vector<CacheWindowEntry> cache_win_;
     std::vector<size_t>           cache_win_pos_;

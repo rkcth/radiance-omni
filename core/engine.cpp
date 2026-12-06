@@ -7552,7 +7552,8 @@ int Engine::run_server() {
     o.default_reasoning_effort = cfg_.reasoning_effort;
     o.reasoning_effort_map = cfg_.reasoning_effort_map;
     o.default_thinking_budget = cfg_.thinking_token_budget;
-    o.msg_boundary_ckpt = cfg_.msg_boundary_ckpt;
+    o.msg_boundary_ckpt = cfg_.msg_boundary_ckpt && cfg_.prefix_cache && geo_.checkpoints() &&
+                          !geo_.exact && !geo_.window_ckpt;
     if (!gen_) {
         /* The four sampler defaults a file can state: the served value and, per field, its
          * source. A generator samples by its own rules and serves no text requests. */

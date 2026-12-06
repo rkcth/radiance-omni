@@ -2598,6 +2598,36 @@ void chat_msg_boundary_hints(const OaiDeps& d, const json& messages, const json&
     sub_opt.quiet = true;
     sub_opt.allow_defer_think = false;
 
+    auto clamp_outside_input_span = [&](size_t lcp) -> size_t {
+        if (!input_spans) return lcp;
+        for (const auto& sp : *input_spans) {
+            if (sp.first < lcp && lcp < sp.second) return sp.first;
+        }
+        return lcp;
+    };
+    /* Sentinel-diff fallback: append a sentinel message with two distinct 1-byte contents
+     * ("A" vs "B") so common_prefix_bytes(sub_a, sub_b) pinpoints the exact byte offset where the
+     * template inserts the sentinel message's content, independent of tool schemas, multi-span
+     * messages, or <think>-stripping templates. */
+    auto add_sentinel_boundary = [&](const json& base_msgs, const json& sentinel_template) {
+        json msgs_a = base_msgs;
+        json msgs_b = base_msgs;
+        json sa = sentinel_template;
+        json sb = sentinel_template;
+        sa["content"] = "A";
+        sb["content"] = "B";
+        msgs_a.push_back(std::move(sa));
+        msgs_b.push_back(std::move(sb));
+        ChatRender ra, rb;
+        std::string wa, wb;
+        if (d.chat->apply(msgs_a, tools, sub_opt, &ra, &wa) != RAD_OK || ra.prompt.empty()) return;
+        if (d.chat->apply(msgs_b, tools, sub_opt, &rb, &wb) != RAD_OK || rb.prompt.empty()) return;
+        const size_t split = common_prefix_bytes(ra.prompt, rb.prompt);
+        const size_t match = common_prefix_bytes(rendered, ra.prompt);
+        const size_t lcp = clamp_outside_input_span(std::min(split, match));
+        if (lcp > 0 && lcp < rendered.size()) add_verified_bytes(lcp);
+    };
+
     /* Hint 1: end of leading system/developer message block (+ tool definitions). */
     size_t sys_n = 0;
     while (sys_n < messages.size() && messages[sys_n].is_object()) {
@@ -2615,18 +2645,8 @@ void chat_msg_boundary_hints(const OaiDeps& d, const json& messages, const json&
             rendered.starts_with(sub.prompt)) {
             add_verified_bytes(sub.prompt.size());
         } else {
-            /* Fallback for templates that require a user message after system: append an empty
-             * sentinel user message and take the exact common byte prefix before user content. */
-            sys_msgs.push_back(json{{"role", "user"}, {"content", ""}});
-            sub = ChatRender{};
-            why.clear();
-            if (d.chat->apply(sys_msgs, tools, sub_opt, &sub, &why) == RAD_OK &&
-                !sub.prompt.empty()) {
-                size_t lcp = common_prefix_bytes(rendered, sub.prompt);
-                if (input_spans && input_spans->size() > sys_n && lcp > (*input_spans)[sys_n].first)
-                    lcp = (*input_spans)[sys_n].first;
-                if (lcp > 0 && lcp < rendered.size()) add_verified_bytes(lcp);
-            }
+            /* Fallback for templates that require a user message after system. */
+            add_sentinel_boundary(sys_msgs, json{{"role", "user"}});
         }
     }
 
@@ -2644,26 +2664,15 @@ void chat_msg_boundary_hints(const OaiDeps& d, const json& messages, const json&
             add_verified_bytes(sub.prompt.size());
         } else if (messages.back().is_object()) {
             /* Fallback for templates (e.g., Qwen3/Qwen4) that strip historical <think> blocks
-             * only when another user/tool message follows an assistant turn: append an empty
-             * sentinel copy of the final message so historical rendering matches identically. */
+             * only when another user/tool message follows an assistant turn. */
             json sentinel = json::object();
             const std::string last_role = str_or(messages.back(), "role");
             sentinel["role"] = last_role.empty() ? "user" : last_role;
-            sentinel["content"] = "";
             if (messages.back().contains("tool_call_id") && messages.back()["tool_call_id"].is_string())
                 sentinel["tool_call_id"] = messages.back()["tool_call_id"];
             if (messages.back().contains("name") && messages.back()["name"].is_string())
                 sentinel["name"] = messages.back()["name"];
-            prev_msgs.push_back(std::move(sentinel));
-            sub = ChatRender{};
-            why.clear();
-            if (d.chat->apply(prev_msgs, tools, sub_opt, &sub, &why) == RAD_OK &&
-                !sub.prompt.empty()) {
-                size_t lcp = common_prefix_bytes(rendered, sub.prompt);
-                if (input_spans && !input_spans->empty() && lcp > input_spans->back().first)
-                    lcp = input_spans->back().first;
-                if (lcp > 0 && lcp < rendered.size()) add_verified_bytes(lcp);
-            }
+            add_sentinel_boundary(prev_msgs, sentinel);
         }
     }
 }
