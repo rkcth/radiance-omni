@@ -158,6 +158,14 @@ int     halo_rad_attn_prefill_h128_gqa2w_bf16 (const RadArgs*, RadStream);
 int     halo_rad_attn_decode_h128_gqa2w_fp8   (const RadArgs*, RadStream);
 int     halo_rad_attn_decode_h128_gqa2w_bf16  (const RadArgs*, RadStream);
 int64_t halo_rad_attn_decode_h128_gqa2w_scratch(const RadArgs*);
+/* A DFlash2 drafter's sliding window (halo_attn_paged_h128_gqa8w.hip): head_dim 128, 8 queries
+ * per KV head, paged block 16, window >= 1; the bf16 and int8 caches. */
+int     halo_rad_attn_prefill_h128_gqa8w_bf16(const RadArgs*, RadStream);
+int     halo_rad_attn_prefill_h128_gqa8w_i8  (const RadArgs*, RadStream);
+int     halo_rad_attn_decode_h128_gqa8w_bf16 (const RadArgs*, RadStream);
+int64_t halo_rad_attn_decode_h128_gqa8w_scratch(const RadArgs*);
+int     halo_rad_attn_decode_h128_gqa8w_i8   (const RadArgs*, RadStream);
+int64_t halo_rad_attn_decode_h128_gqa8w_i8_scratch(const RadArgs*);
 /* attn_paged_qrow on the split-KV decode kernel: the h256/gqa2 decode with q at its own pitch, and
  * head_dim 128 at gqa 8 as the gqa-4 kernel with two query groups a kv head (HaloArgs::kv_rep). */
 int     halo_rad_attn_qrow_decode_h256_gqa2_fp8   (const RadArgs*, RadStream);
@@ -189,6 +197,7 @@ int     halo_rad_attn_window_h512_gqa4_bf16(const RadArgs*, RadStream);
 int     halo_rad_attn_window_h512_gqa4_fp8 (const RadArgs*, RadStream);
 int     halo_rad_attn_window_h512_gqa8_bf16(const RadArgs*, RadStream);
 int     halo_rad_attn_window_h512_gqa8_fp8 (const RadArgs*, RadStream);
+int64_t halo_rad_attn_window_h64_scratch(const RadArgs*);
 int64_t halo_rad_attn_window_h128_scratch(const RadArgs*);
 int64_t halo_rad_attn_window_h256_scratch(const RadArgs*);
 int64_t halo_rad_attn_window_h512_scratch(const RadArgs*);
@@ -231,6 +240,8 @@ int     halo_rad_attn_window_h128_gqa16_bf16(const RadArgs*, RadStream);
 int     halo_rad_attn_window_h128_gqa16_i8(const RadArgs*, RadStream);
 int     halo_rad_attn_window_h512_gqa16_bf16(const RadArgs*, RadStream);
 int     halo_rad_attn_window_h512_gqa16_i8(const RadArgs*, RadStream);
+int     halo_rad_attn_window_sink_h64_gqa8_bf16(const RadArgs*, RadStream);
+int     halo_rad_attn_window_sink_h64_gqa8_i8(const RadArgs*, RadStream);
 int     halo_rad_attn_window_sink_h128_gqa8_bf16(const RadArgs*, RadStream);
 int     halo_rad_attn_window_sink_h128_gqa8_i8(const RadArgs*, RadStream);
 int     halo_rad_attn_window_sink_h128_gqa16_bf16(const RadArgs*, RadStream);
@@ -478,6 +489,21 @@ int     halo_rad_attn_prefill_h128_gqa8_bf16(const RadArgs*, RadStream);
 int     halo_rad_attn_decode_h128_gqa8_fp8  (const RadArgs*, RadStream);
 int     halo_rad_attn_decode_h128_gqa8_bf16 (const RadArgs*, RadStream);
 int64_t halo_rad_attn_decode_h128_gqa8_scratch(const RadArgs*);
+/* Eight queries per KV head, head_dim 256, paged block 4 (Qwen4-35B-A3B's QSA layers at one or
+ * two ranks): the gqa8 body under the `_bs4` tag (halo_attn_paged_h256_gqa8_bs4.hip), the bf16
+ * and int8 caches, plain and with the gate and quantiser in the merge. */
+int     halo_rad_attn_prefill_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int64_t halo_rad_attn_prefill_h256_gqa8_bs4_scratch(const RadArgs*);
+int     halo_rad_attn_decode_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int     halo_rad_attn_decode_gq_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int     halo_rad_attn_decode_ghq_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int64_t halo_rad_attn_decode_h256_gqa8_bs4_scratch(const RadArgs*);
+int     halo_rad_attn_prefill_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int64_t halo_rad_attn_prefill_h256_gqa8_bs4_i8_scratch(const RadArgs*);
+int     halo_rad_attn_decode_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int     halo_rad_attn_decode_gq_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int     halo_rad_attn_decode_ghq_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int64_t halo_rad_attn_decode_h256_gqa8_bs4_i8_scratch(const RadArgs*);
 /* ONE query a KV head, head_dim 128 -- plain MHA, the Unlimited-OCR decoder (10 over 10). Both
  * legs from the generic body instantiated at ratio 1 (halo_attn_paged_h128_gqa1.hip). */
 int     halo_rad_attn_prefill_h128_gqa1_fp8 (const RadArgs*, RadStream);
@@ -564,9 +590,9 @@ int halo_rad_dflash_tree(const RadArgs*, RadStream);
 /* -- the gated residual (halo_hc_bf16.hip) -- */
 int     halo_rad_hc_enter       (const RadArgs*, RadStream);
 int     halo_rad_hc_project     (const RadArgs*, RadStream);
-int     halo_rad_hc_cast_route       (const RadArgs*, RadStream);
-int     halo_rad_hc_cast_add         (const RadArgs*, RadStream);
-int     halo_rad_hc_token_gate_eval  (const RadArgs*, RadStream);
+int     halo_rad_hc_cast_route  (const RadArgs*, RadStream);
+int     halo_rad_hc_cast_add    (const RadArgs*, RadStream);
+int     halo_rad_hc_token_gate_eval(const RadArgs*, RadStream);
 int halo_rad_mhc_pre(const RadArgs*, RadStream);
 int halo_rad_mhc_pre_partial(const RadArgs*, RadStream);
 int halo_rad_mhc_pre_finish(const RadArgs*, RadStream);
@@ -1032,7 +1058,6 @@ int halo_rad_sample_dry       (const RadArgs*, RadStream);
 int halo_rad_sample_ngram_ban(const RadArgs*, RadStream);
 int halo_rad_sample_temp      (const RadArgs*, RadStream);
 int halo_rad_sample_mask      (const RadArgs*, RadStream);
-int halo_rad_sample_logit_bias(const RadArgs*, RadStream);
 int halo_rad_sample_topk      (const RadArgs*, RadStream);
 int halo_rad_sample_argmax    (const RadArgs*, RadStream);
 int halo_rad_sample_logprobs  (const RadArgs*, RadStream);
@@ -1041,7 +1066,6 @@ int halo_rad_sample_minp      (const RadArgs*, RadStream);
 int halo_rad_sample_typical   (const RadArgs*, RadStream);
 int halo_rad_sample_xtc       (const RadArgs*, RadStream);
 int halo_rad_sample_pick      (const RadArgs*, RadStream);
-int halo_rad_sample_reject    (const RadArgs*, RadStream);
 int halo_rad_sample_merge_topk(const RadArgs*, RadStream);
 
 /* -- operand descriptions (halo_shapes.cpp, pure host) --
@@ -1075,9 +1099,9 @@ int halo_shape_mtp_enter      (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_hc_read        (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_hc_write       (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_hc_project     (const RadParam*, int, int operand, RadOpdDesc*);
-int halo_shape_hc_cast_route       (const RadParam*, int, int operand, RadOpdDesc*);
-int halo_shape_hc_cast_add         (const RadParam*, int, int operand, RadOpdDesc*);
-int halo_shape_hc_token_gate_eval  (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_hc_cast_route  (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_hc_cast_add    (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_hc_token_gate_eval(const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_binary         (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_mul_weight     (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_scatter_rows_bf16(const RadParam*, int, int operand, RadOpdDesc*);
@@ -1096,13 +1120,11 @@ int halo_shape_sample_penalties (const RadParam*, int, int operand, RadOpdDesc*)
 int halo_shape_sample_dry       (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_sample_temp      (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_sample_mask      (const RadParam*, int, int operand, RadOpdDesc*);
-int halo_shape_sample_logit_bias(const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_sample_topk      (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_sample_argmax    (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_sample_logprobs  (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_sample_narrow    (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_sample_pick      (const RadParam*, int, int operand, RadOpdDesc*);
-int halo_shape_sample_reject    (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_sample_chain     (const RadParam*, int, int operand, RadOpdDesc*);
 
 int halo_shape_attn_paged        (const RadParam*, int, int operand, RadOpdDesc*);

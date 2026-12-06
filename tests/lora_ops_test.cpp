@@ -15,59 +15,55 @@
  */
 #include "rad_test.h"
 #include "rad_abi.h"
+#include "plugin_loader.h"
 #include "r4d_emu/lora_cases.h"
 
 #include <cstdlib>
-#include <dlfcn.h>
 #include <string>
 #include <vector>
 
 namespace {
 
 struct Lib {
-    void* h = nullptr;
+    KernelPlugin plug;
     lora_cases::LaunchFn shrink = nullptr, expand = nullptr;
     int (*isa_force)(int) = nullptr;
     const char* (*isa_name)(int) = nullptr;
-};
 
-Lib open_lib(const char* so) {
-    Lib L;
-    std::vector<std::string> paths;
-    if (const char* home = std::getenv("RADIANCE_HOME"))
-        paths.push_back(std::string(home) + "/kernels/" + so);
-    paths.push_back(std::string("radiance_home/kernels/") + so);
-    paths.push_back(std::string("build/radiance_home/kernels/") + so);
-    for (auto& p : paths) {
-        L.h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (L.h) break;
+    void open(const char* so) {
+        std::vector<std::string> paths;
+        if (const char* home = std::getenv("RADIANCE_HOME"))
+            paths.push_back(std::string(home) + "/kernels/" + so);
+        paths.push_back(std::string("radiance_home/kernels/") + so);
+        paths.push_back(std::string("build/radiance_home/kernels/") + so);
+        for (auto& p : paths)
+            if (plug.open(p.c_str(), false)) break;
+        if (!plug.handle) return;
+        /* As the loader does: libavx builds its fp8 decode table here, and a launch before it reads
+         * every scalar-path fp8 code as 0. */
+        auto open_fn = plug.sym<int (*)(void)>("rad_plugin_open");
+        if (open_fn && open_fn() < 0) return;
+        isa_force = plug.sym<int (*)(int)>("avx_isa_force");
+        isa_name = plug.sym<const char* (*)(int)>("avx_isa_name");
+        if (const auto* k = plug.find_if([](const RadKernelInfo* r) {
+                return r->op && !std::strcmp(r->op, "lora_shrink");
+            }))
+            shrink = k->launch;
+        if (const auto* k = plug.find_if([](const RadKernelInfo* r) {
+                return r->op && !std::strcmp(r->op, "lora_expand");
+            }))
+            expand = k->launch;
     }
-    if (!L.h) return L;
-    /* As the loader does: libavx builds its fp8 decode table here, and a launch before it reads
-     * every scalar-path fp8 code as 0. */
-    auto open = (int (*)(void))dlsym(L.h, "rad_plugin_open");
-    if (open && open() < 0) return L;
-    auto cnt = (int (*)(void))dlsym(L.h, "rad_kernel_count");
-    auto at = (const RadKernelInfo* (*)(int))dlsym(L.h, "rad_kernel_at");
-    L.isa_force = (int (*)(int))dlsym(L.h, "avx_isa_force");
-    L.isa_name = (const char* (*)(int))dlsym(L.h, "avx_isa_name");
-    if (!cnt || !at) return L;
-    for (int i = 0; i < cnt(); ++i) {
-        const RadKernelInfo* k = at(i);
-        if (!k || !k->op) continue;
-        if (!std::strcmp(k->op, "lora_shrink")) L.shrink = k->launch;
-        if (!std::strcmp(k->op, "lora_expand")) L.expand = k->launch;
-    }
-    return L;
-}
+};
 
 }  /* namespace */
 
 TEST(lora_libref_and_libavx_over_the_matrix) {
-    const Lib ref = open_lib("libref.so");
+    Lib ref, avx;
+    ref.open("libref.so");
     REQUIRE(ref.shrink != nullptr);
     REQUIRE(ref.expand != nullptr);
-    const Lib avx = open_lib("libavx.so");
+    avx.open("libavx.so");
     REQUIRE(avx.shrink != nullptr);
     REQUIRE(avx.expand != nullptr);
     /* Every ISA level the machine executes; a level the CPU lacks is clamped by avx_isa_force and
@@ -89,6 +85,75 @@ TEST(lora_libref_and_libavx_over_the_matrix) {
         CHECK_EQ(T.fails, 0);
     }
     if (avx.isa_force) avx.isa_force(3);           /* back to the highest the machine allows */
+}
+
+TEST(lora_shrink_r_scale_optional_and_per_rank) {
+    Lib ref, avx;
+    ref.open("libref.so");
+    avx.open("libavx.so");
+    REQUIRE(ref.shrink != nullptr);
+    REQUIRE(avx.shrink != nullptr);
+
+    constexpr int64_t M = 10, K = 32, R = 8, S = 2;
+    std::vector<uint16_t> x((size_t)(M * K));
+    std::vector<uint16_t> la((size_t)(S * R * K));
+    std::vector<int32_t> sl = { 0, -1, 1, 0, 1, -5, 0, 1, 0, 1 };
+    std::vector<float> rs = {
+        0.5f, 0.0f, -1.25f, 2.0f, 1.0f, 0.25f, 0.0f, -0.5f,   /* slot 0 */
+        -0.75f, 1.5f, 0.0f, 0.0f, 0.3f, 0.9f, -1.0f, 0.0f     /* slot 1 */
+    };
+    for (size_t i = 0; i < x.size(); ++i)  x[i]  = rad_f32_to_bf16(0.1f * (float)((int)(i % 13) - 6));
+    for (size_t i = 0; i < la.size(); ++i) la[i] = rad_f32_to_bf16(0.08f * (float)((int)(i % 11) - 5));
+
+    auto run_one = [&](lora_cases::LaunchFn fn, bool pass_6, bool valid_rs, std::vector<float>* out) {
+        out->assign((size_t)(M * R), -999.0f);
+        RadParam ps[5] = {
+            RAD_INT("M", M), RAD_INT("K", K), RAD_INT("R", R), RAD_INT("S", S), RAD_STR("dtype", "bf16")
+        };
+        RadTensor ts[6]{};
+        ts[0].data = x.data(); ts[0].dtype = RAD_BF16; ts[0].rank = 2;
+        ts[0].shape[0] = M; ts[0].shape[1] = K; ts[0].stride[0] = K; ts[0].stride[1] = 1;
+        ts[1].dtype = RAD_DT_INVALID;   /* absent a_scale */
+        ts[2].data = sl.data(); ts[2].dtype = RAD_I32; ts[2].rank = 1;
+        ts[2].shape[0] = M; ts[2].stride[0] = 1;
+        ts[3].data = la.data(); ts[3].dtype = RAD_BF16; ts[3].rank = 3;
+        ts[3].shape[0] = S; ts[3].shape[1] = R; ts[3].shape[2] = K;
+        ts[3].stride[0] = R * K; ts[3].stride[1] = K; ts[3].stride[2] = 1;
+        ts[4].data = out->data(); ts[4].dtype = RAD_F32; ts[4].rank = 2;
+        ts[4].shape[0] = M; ts[4].shape[1] = R; ts[4].stride[0] = R; ts[4].stride[1] = 1;
+        if (valid_rs) {
+            ts[5].data = rs.data(); ts[5].dtype = RAD_F32; ts[5].rank = 2;
+            ts[5].shape[0] = S; ts[5].shape[1] = R; ts[5].stride[0] = R; ts[5].stride[1] = 1;
+        } else {
+            ts[5].dtype = RAD_DT_INVALID;
+        }
+        RadArgs a{};
+        a.p = ps; a.n_p = 5; a.t = ts; a.n_t = pass_6 ? 6 : 5;
+        REQUIRE_EQ(fn(&a, nullptr), RAD_OK);
+    };
+
+    for (auto fn : { ref.shrink, avx.shrink }) {
+        std::vector<float> t5, t6_null, t6_scaled;
+        run_one(fn, false, false, &t5);
+        run_one(fn, true,  false, &t6_null);
+        run_one(fn, true,  true,  &t6_scaled);
+        /* 5-operand call and 6-operand call with absent r_scale must be bit-identical. */
+        CHECK(t5 == t6_null);
+        for (int64_t m = 0; m < M; ++m) {
+            const int32_t s = sl[(size_t)m];
+            for (int64_t j = 0; j < R; ++j) {
+                const size_t idx = (size_t)(m * R + j);
+                if (s < 0 || s >= S) {
+                    CHECK_EQ(t6_scaled[idx], -999.0f);  /* base row untouched */
+                } else if (rs[(size_t)(s * R + j)] == 0.0f) {
+                    CHECK_EQ(t6_scaled[idx], 0.0f);     /* exact zero */
+                } else {
+                    const float expected = t5[idx] * rs[(size_t)(s * R + j)];
+                    CHECK_NEAR(t6_scaled[idx], expected, 1e-5f);
+                }
+            }
+        }
+    }
 }
 
 RAD_TEST_MAIN()

@@ -112,19 +112,11 @@
 #include <cstdlib>
 #include "rad_arch.h"
 #include "rad_linear.h"
+#include "rad_block_dflash_common.h"
 #include "rad_spechub.h"   /* RAD_MTP_COUPLE_*: the coupling wire (--draft-coupling) */
 
 namespace rad {
 namespace arch {
-
-/* brow_slice() for a weight. The conv base kernel is one [2, taps, n_embd] tensor holding the
- * prepare and finish tap sets; the op takes one side at a time. */
-inline RadOperand wrow_slice(rad_weight h, int64_t first, int64_t n, int64_t pitch) {
-    RadOperand o = RAD_W(h);
-    o.offset = first * pitch;
-    o.rows   = n;
-    return o;
-}
 
 struct Dflash2 {
     enum { MAX_LAYERS = 8 };
@@ -1786,6 +1778,294 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
                     RAD_W(w_succ), praw(batch->seq_ids, RAD_I32, batch->n_seq),
                     brows(w.couple_draws, batch->n_seq), brows(w.tokens, batch->n_seq),
                     RAD_B(w.couple_state));
+}
+
+struct Dflash2MetaOpts {
+    const char* tag          = "DFlash2";
+    const char* log_prefix   = "radiance";
+    const char* ck_head      = "lm_head.weight";
+    int         base_layer   = 0;
+    int         n_taps       = 0;
+    int64_t     prefetch     = 0;
+    int64_t     trained_blk  = 0;        /* > 0 overrides draft.dflash_config.block_size */
+    rad_buf     src_buf      = 0;
+    rad_weight  tok_embd     = 0;
+    rad_weight  head_w       = 0;        /* non-zero enables logit_rerank probe on output.weight */
+    bool        rerank_bf16  = false;    /* also allow RAD_BF16 output.weight for logit_rerank */
+    bool        kv_repl_ok   = false;
+    bool        check_embd   = false;    /* verify draft.hidden_size == target.n_embd */
+    bool        speculators  = false;    /* vLLM speculators key layout (draft.* before draft.dflash_config.*) */
+    bool        short_block  = false;
+    bool        short_half_on_tree16 = false;
+    bool        probe_i8     = true;     /* call Dflash2::probe_i8; false forces F8E4M3/128 */
+    bool        allow_escale = false;    /* accept non-1.0 input_embedding_scale */
+    bool        allow_logits = false;    /* accept non-default output_multiplier / final_logit_softcapping */
+    bool        allow_couple = false;    /* wire --draft-coupling buffers when ctx->draft_coupling */
+    bool*       tree         = nullptr;  /* in/out: requested tree mode, updated to df->cfg.tree */
+    int (*on_wire)(RadBuilder*, const Geom&, int64_t qr, int64_t sr,
+                   Dflash2&, Dflash2::Wire&, void*) = nullptr;
+    void*       on_wire_ctx  = nullptr;
+};
+
+inline long long dflash2_meta_geti(const RadModelMeta* meta, const char* key,
+                                   long long dflt, bool speculators) {
+    return dflash_meta_geti(meta, key, dflt, speculators);
+}
+
+inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMeta* meta,
+                                     const RadBuildCtx* ctx, const Geom& target,
+                                     const Dflash2MetaOpts& o, Dflash2* df, Dflash2::Wire* dw_out,
+                                     rad_kvgroup* kv_out) {
+    if (!b || !meta || !ctx || !df || !dw_out || !kv_out) return RAD_E_INVAL;
+    Geom dg{};
+    RAD_ARCH_TRY(drafter_geom(dg, target, meta, o.tag, o.kv_repl_ok));
+
+    const char* lp = o.speculators ? drafter_layer_prefix(meta) : "draft.";
+    char key[160];
+    if (o.check_embd) {
+        std::snprintf(key, sizeof key, "%shidden_size", lp);
+        const int64_t want = rad_meta_geti(meta, key,
+                                           rad_meta_geti(meta, "draft.dflash_config.hidden_size", dg.n_embd));
+        if (want != dg.n_embd) {
+            fprintf(stderr, "%s: the DFlash2 drafter is %lld wide and the trunk %lld; they do not match\n",
+                    o.log_prefix, (long long)want, (long long)dg.n_embd);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+    if (o.speculators) {
+        std::snprintf(key, sizeof key, "%shidden_act", lp);
+        const char* act = rad_meta_gets(meta, key, "silu");
+        if (std::strcmp(act, "silu")) {
+            fprintf(stderr, "%s: the DFlash2 drafter's MLP uses %s; the block's is silu\n",
+                    o.log_prefix, act);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (dflash2_meta_geti(meta, "sample_from_anchor", 0, true)) {
+            fprintf(stderr, "%s: this DFlash2 drafter samples from its anchor row; the block's "
+                            "anchor predicts nothing\n", o.log_prefix);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+
+    Dflash2::Config dc{};
+    dc.short_block = o.short_block ? 1 : 0;
+    dc.prefetch    = o.prefetch;
+    dc.n_taps      = o.n_taps;
+    dc.block       = ctx->max_spec + 1;
+    const long long trained = o.trained_blk > 0
+        ? o.trained_blk : rad_meta_geti(meta, "draft.dflash_config.block_size", 0);
+    if (o.tree && *o.tree && trained > 1) {
+        dc.block      = trained;
+        dc.tree_nodes = ctx->max_spec;
+    }
+    dc.taps     = dflash2_meta_geti(meta, "conv_kernel_size", 2, o.speculators);
+    dc.group    = dflash2_meta_geti(meta, "conv_group_size", 16, o.speculators);
+    dc.sel_rank = dflash2_meta_geti(meta, "selector_rank", 0, o.speculators);
+    dc.sel_topk = dflash2_meta_geti(meta, "selector_top_k", 0, o.speculators);
+    if (dc.sel_rank <= 0 || dc.sel_topk <= 0) {
+        fprintf(stderr, "%s: the DFlash2 drafter states no selector geometry (rank %lld, top_k %lld)\n",
+                o.log_prefix, (long long)dc.sel_rank, (long long)dc.sel_topk);
+        return RAD_E_INVAL;
+    }
+
+    if (o.speculators) {
+        std::snprintf(key, sizeof key, "%slayer_types", lp);
+        std::vector<int> sliding;
+        if (const char* lt = rad_meta_gets(meta, key, nullptr))
+            RAD_ARCH_TRY(parse_layer_kinds(o.tag, lt, {"sliding_attention"},
+                                           "full_attention", &sliding));
+        const bool any_full = std::find(sliding.begin(), sliding.end(), 0) != sliding.end();
+        const bool any_slide = std::find(sliding.begin(), sliding.end(), 1) != sliding.end();
+        if (any_full && any_slide) {
+            fprintf(stderr, "%s: the DFlash2 drafter mixes sliding and full layers; the block "
+                            "takes one attention width for all of them\n", o.log_prefix);
+            return RAD_E_UNSUPPORTED;
+        }
+        std::snprintf(key, sizeof key, "%ssliding_window", lp);
+        const long long win = rad_meta_geti(meta, key, 0);
+        std::snprintf(key, sizeof key, "%suse_sliding_window", lp);
+        if (any_slide || rad_meta_geti(meta, key, 0))
+            dc.window = dflash2_meta_geti(meta, "swa_window_size", win, true);
+        const long long nc = rad_meta_geti(meta, "draft.sliding_window_non_causal", -1);
+        dc.causal = nc >= 0 ? (nc ? 0 : 1) : (rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0);
+    } else {
+        dc.causal = rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0;
+        if (rad_meta_geti(meta, "draft.use_sliding_window", 0) ||
+            rad_meta_geti(meta, "draft.dflash_config.use_swa", 0))
+            dc.window = rad_meta_geti(meta, "draft.dflash_config.swa_window_size",
+                                      rad_meta_geti(meta, "draft.sliding_window", 0));
+    }
+
+    if (dc.block < 2 || (dc.block & (dc.block - 1))) {
+        fprintf(stderr, "%s: DFlash2's convolution masks the block position with block_size - 1, "
+                        "so the query block has to be a power of two (%d draft tokens -> %lld, "
+                        "trained at %lld)\n",
+                o.log_prefix, ctx->max_spec, (long long)dc.block, trained);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (trained > 0 && trained != dc.block)
+        rad_note(b, "DFlash2 was trained at block_size %lld (%lld draft tokens) and runs at %lld; "
+                    "it accepts less away from its trained block length",
+                 trained, trained - 1, (long long)dc.block);
+
+    const double escale = rad_meta_getf(meta, "draft.dflash_config.input_embedding_scale", 1.0);
+    const double omul   = rad_meta_getf(meta, "draft.dflash_config.output_multiplier", 1.0);
+    const double scap   = rad_meta_getf(meta, "draft.dflash_config.final_logit_softcapping", 0.0);
+    if ((!o.allow_escale && escale != 1.0) || (!o.allow_logits && (omul != 1.0 || scap != 0.0))) {
+        fprintf(stderr, "%s: this DFlash2 checkpoint scales its input embedding by %g and its "
+                        "draft logits by %g, and soft-caps them at %g, which is not enabled here\n",
+                o.log_prefix, escale, omul, scap);
+        return RAD_E_UNSUPPORTED;
+    }
+    dc.escale = escale;
+    if (o.allow_logits) {
+        dc.omul = omul;
+        dc.scap = scap;
+    }
+
+    RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, o.base_layer, kv_out));
+
+    const int64_t qd  = dg.n_head * dg.head_dim;
+    const int64_t kvd = dg.n_head_kv * dg.head_dim;
+    int64_t qr = dg.max_seqs * dc.block;
+    if (qr > dg.max_tok) qr = dg.max_tok;
+    const int64_t sr   = dg.max_seqs * dc.steps();
+    const int64_t spad = ((sr + 15) / 16) * 16;
+
+    Dflash2::Wire& dw = *dw_out;
+    dw.src     = o.src_buf;
+    dw.c       = decl_b(b, nm.f("df_c"),       dg.act_dtype, {dg.max_tok, dg.n_embd});
+    dw.ck      = decl_b(b, nm.f("df_ck"),      dg.act_dtype, {dg.max_tok, kvd});
+    dw.cv      = decl_b(b, nm.f("df_cv"),      dg.act_dtype, {dg.max_tok, kvd});
+    dw.x       = decl_b(b, nm.f("df_x"),       dg.act_dtype, {qr, dg.n_embd});
+    dw.h       = decl_b(b, nm.f("df_h"),       dg.act_dtype, {qr, dg.n_embd});
+    dw.h2      = decl_b(b, nm.f("df_h2"),      dg.act_dtype, {qr, dg.n_embd});
+    dw.coef    = decl_b(b, nm.f("df_coef"),    dg.act_dtype, {qr, dc.coef_dim(dg.n_embd)});
+    dw.q       = decl_b(b, nm.f("df_q"),       dg.act_dtype, {qr, qd});
+    dw.k       = decl_b(b, nm.f("df_k"),       dg.act_dtype, {qr, kvd});
+    dw.v       = decl_b(b, nm.f("df_v"),       dg.act_dtype, {qr, kvd});
+    dw.attn    = decl_b(b, nm.f("df_attn"),    dg.act_dtype, {qr, qd});
+    dw.gate_up = decl_b(b, nm.f("df_gate_up"), dg.act_dtype, {qr, 2 * dg.n_ff});
+    dw.ffn     = decl_b(b, nm.f("df_ffn"),     dg.act_dtype, {qr, dg.n_ff});
+    if (o.probe_i8) {
+        RAD_ARCH_TRY(Dflash2::probe_i8(b, nm, "draft", &dc.act_i8, &dc.act_g8));
+        dc.fc_mapped = true;
+    }
+    const uint32_t dqt = dc.act_i8 ? RAD_I8 : RAD_F8E4M3;
+    const int64_t  dqg = dc.act_i8 ? dc.act_g8 : (int64_t)RAD_SCALE_GROUP;
+    if (dc.act_i8 && ((dc.n_taps * dg.n_embd) % dqg || dg.n_embd % dqg || qd % dqg ||
+                      dg.n_ff % dqg)) {
+        fprintf(stderr, "radiance: a rotated int8 drafter takes widths in whole %lld-column scale "
+                        "groups; this one is n_embd %lld, q %lld, n_ff %lld\n", (long long)dqg,
+                (long long)dg.n_embd, (long long)qd, (long long)dg.n_ff);
+        return RAD_E_INVAL;
+    }
+    dflash_decl_act_pair(b, nm, "df_srcq", "df_srcs", dqt, dqg, dg.max_tok,
+                         dc.n_taps * dg.n_embd, &dw.srcq, &dw.srcs);
+    dflash_decl_act_pair(b, nm, "df_cq",   "df_cs",   dqt, dqg, dg.max_tok, dg.n_embd,
+                         &dw.cq,   &dw.cs);
+    dflash_decl_act_pair(b, nm, "df_h2q",  "df_h2s",  dqt, dqg, qr, dg.n_embd, &dw.h2q, &dw.h2s);
+    dflash_decl_act_pair(b, nm, "df_atq",  "df_ats",  dqt, dqg, qr, qd,        &dw.atq, &dw.ats);
+    dflash_decl_act_pair(b, nm, "df_ffq",  "df_ffs",  dqt, dqg, qr, dg.n_ff,   &dw.ffq, &dw.ffs);
+    dw.sel_h   = decl_b(b, nm.f("df_selh"), dg.act_dtype, {sr, dg.n_embd});
+    dw.hp      = decl_b(b, nm.f("df_hp"),   dg.act_dtype, {sr, dc.sel_rank});
+    dw.dq      = decl_b(b, nm.f("df_dq"),   RAD_I8,  {sr, dg.n_embd});
+    dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
+    dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
+    dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
+
+    if (o.head_w) {
+        const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
+        const bool ok_dt = hd == RAD_F8E4M3 || hd == RAD_I8 || (o.rerank_bf16 && hd == RAD_BF16);
+        if (ok_dt && (Dflash2::head_sharded(dg) || dg.world <= 1)) {
+            df->w_lm  = o.head_w;
+            df->top_w = Dflash2::kRerankR;
+        }
+    }
+    if (o.on_wire) RAD_ARCH_TRY(o.on_wire(b, dg, qr, sr, *df, dw, o.on_wire_ctx));
+
+    const int64_t tw = df->w_lm ? df->top_w : dc.sel_topk;
+    dw.cand  = decl_b(b, nm.f("df_cand"),  RAD_I32, {sr, tw});
+    dw.unary = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, tw});
+    if (Dflash2::head_sharded(dg)) {
+        dw.dpair = decl_b(b, nm.f("df_dpair"), RAD_F32, {sr, tw, 2});
+        dw.dgath = decl_b(b, nm.f("df_dgath"), RAD_F32, {sr, (int64_t)dg.world * tw, 2});
+    }
+    const int64_t nodes = dc.tree_nodes > 0 ? dc.tree_nodes : dc.steps();
+    dw.tokens = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, nodes});
+    if (o.tree && *o.tree) {
+        dc.tree      = true;
+        dc.tree_temp = 1.25;
+        dw.parents   = decl_b(b, nm.f("dflash_parents"), RAD_I32, {dg.max_seqs, nodes});
+        if (o.short_half_on_tree16 && dc.block >= 16 && (dc.block & (dc.block - 1)) == 0) {
+            dc.short_block = 1;
+            dc.short_rows  = dc.block / 2;
+        }
+    }
+
+    if (o.allow_couple && ctx->draft_coupling) {
+        if (dc.steps() > RAD_MTP_COUPLE_MAX_ROUNDS || dc.sel_topk > RAD_DFLASH_COUPLE_MAX_K ||
+            dc.sel_rank % RAD_DFLASH_EDGE_PARTS || dc.sel_rank > RAD_DFLASH_COUPLE_MAX_R) {
+            rad_note(b, "--draft-coupling on: DFlash2's coupled walk takes at most %d drafts, %d "
+                        "candidates and a selector rank that is a multiple of %d up to %d",
+                     RAD_MTP_COUPLE_MAX_ROUNDS, RAD_DFLASH_COUPLE_MAX_K, RAD_DFLASH_EDGE_PARTS,
+                     RAD_DFLASH_COUPLE_MAX_R);
+            return RAD_E_UNSUPPORTED;
+        }
+        dc.q_temp = 0.6;
+        dw.couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
+                                 {dg.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS}, RAD_BUF_PERSIST);
+        dw.couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
+                                 {dc.steps(), dg.max_seqs, RAD_MTP_COUPLE_STATE_WORDS},
+                                 RAD_BUF_PERSIST);
+        if (!dw.couple_draws || !dw.couple_state) return RAD_E_INVAL;
+        rad_note(b, "DFlash2 coupled: the walk samples x~Q (FP64 softmax of its edge scores / %g "
+                    "over the best eight candidates) at each of %lld positions, and the sampler "
+                    "couples the target's own draw to it; fixed-seed tokens are NOT preserved",
+                 dc.q_temp, (long long)dc.steps());
+    }
+
+    RAD_ARCH_TRY(df->declare(b, nm, dg, dc, o.base_layer, *kv_out, o.tok_embd, "draft",
+                             nm.ckpt("%s", o.ck_head), dw));
+    if (o.tree) {
+        *o.tree = df->cfg.tree;
+        if (!*o.tree && nodes != dc.steps()) {
+            fprintf(stderr, "%s: a DFlash2 tree of %lld nodes needs dflash_tree, which no library "
+                            "serves here; the block's chain is %lld\n",
+                    o.log_prefix, (long long)nodes, (long long)dc.steps());
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+
+    RAD_ARCH_TRY(dflash_decl_drafter(b, "dflash2", ctx->max_spec, dc.block, dw.tokens, nodes,
+                                     dc.window,
+                                     (int32_t)dflash2_meta_geti(meta, "mask_token_id", -1,
+                                                                o.speculators),
+                                     o.log_prefix));
+    if (o.tree && *o.tree) {
+        RAD_ARCH_TRY(rad_drafter_tree(b, dw.parents));
+        if (df->block_lo > 0) {
+            RAD_ARCH_TRY(rad_drafter_short_block(b, df->block_lo));
+            rad_note(b, "DFlash2 drafter: a short block of %lld rows, a tree of %lld nodes over it",
+                     (long long)df->block_lo, (long long)df->sel_lo_nodes);
+        }
+        rad_note(b, "DFlash2 drafter: a tree of %lld nodes a step (softmax temperature %.3g) over "
+                    "the lattice of its %lld-row block, verified in %lld rows", (long long)nodes,
+                 dc.tree_temp, (long long)dc.block, (long long)nodes + 1);
+    } else if (df->block_lo > 0) {
+        RAD_ARCH_TRY(rad_drafter_short_block(b, df->block_lo));
+    }
+
+    rad_note(b, "DFlash2 drafter: %lld layers at absolute %d..%d, %lld heads / %lld kv x %lld, "
+                "ffn %lld, %s attention with a %lld-token window, %d trunk tap(s); one forward "
+                "proposes %lld tokens through the candidate selector",
+             (long long)dg.n_layer, o.base_layer, o.base_layer + (int)dg.n_layer - 1,
+             (long long)dg.n_head, (long long)dg.n_head_kv, (long long)dg.head_dim,
+             (long long)dg.n_ff, dc.causal ? "causal" : "non-causal", (long long)dc.window,
+             o.n_taps, (long long)dc.steps());
+    if (dc.omul != 1.0 || dc.scap > 0.0)
+        rad_note(b, "DFlash2 logits: output_multiplier %g, softcap %g", dc.omul, dc.scap);
+    return RAD_OK;
 }
 
 }  /* namespace arch */

@@ -495,6 +495,7 @@ SHAPE_FN(hc_project) {
     Opd o;
     o.t(D, { M, hc * n }).f32({ n }).i32({ M });
     if (cs > 0) o.i32({ M }).f32({ cs * cstride }).f32({ 2 * 256 * cs });
+    else        o.skip().skip().skip();
     return o.finish("hc_project", operand, out);
 }
 

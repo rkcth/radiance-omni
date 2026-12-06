@@ -28,11 +28,14 @@ struct Ds41Meta {
     std::vector<const char*> kp, vp;
     RadModelMeta meta{};
     /* `vision_cfg`: the config's vision_config stated, as in a container converted without the
-     * tower's weights. */
-    explicit Ds41Meta(int r, bool vision_cfg = false) {
-        const std::string ratios = "0," + std::to_string(r) + "," + std::to_string(r);
+     * tower's weights. `dspark`: one DSpark stage (blk.3) proposing blocks of 3, fed from layers
+     * 1 and 2. `n_layer`: layers at ratios 0, r, r, ... (the decode-switch tests take 4). */
+    explicit Ds41Meta(int r, bool vision_cfg = false, bool dspark = false, int n_layer = 3) {
+        std::string ratios = "0";
+        for (int l = 1; l < n_layer; ++l) ratios += "," + std::to_string(r);
+        const std::string layers = std::to_string(n_layer);
         const std::pair<const char*, const char*> kv[] = {
-            { "deepseek41.block_count", "3" },
+            { "deepseek41.block_count", layers.c_str() },
             { "deepseek41.embedding_length", "256" },
             { "deepseek41.attention.head_count", "4" },
             { "deepseek41.attention.key_length", "512" },
@@ -57,9 +60,19 @@ struct Ds41Meta {
         };
         for (const auto& e : kv) { k.push_back(e.first); v.push_back(e.second); }
         if (vision_cfg) { k.push_back("vision_config.hidden_size"); v.push_back("1152"); }
+        if (dspark) {
+            const std::pair<const char*, const char*> dk[] = {
+                { "deepseek41.nextn_predict_layers", "1" },
+                { "deepseek41.dspark.block_size", "3" },
+                { "deepseek41.dspark.noise_token_id", "5" },
+                { "deepseek41.dspark.target_layers", "1,2" },
+                { "deepseek41.dspark.markov_rank", "32" },
+            };
+            for (const auto& e : dk) { k.push_back(e.first); v.push_back(e.second); }
+        }
         for (size_t i = 0; i < k.size(); ++i) { kp.push_back(k[i].c_str()); vp.push_back(v[i].c_str()); }
         meta.arch_id = "deepseek41";
-        meta.n_layers = 3;
+        meta.n_layers = n_layer;
         meta.n_embd = 256;
         meta.n_head = 4;
         meta.n_head_kv = 1;
@@ -92,6 +105,41 @@ RadBuildCtx ds41_ctx(int kv_dtype, int rank, int world) {
     c.max_spec = 0;
     c.kv_dtype = kv_dtype;
     return c;
+}
+
+/* Ops of a sizing declare at `R` tokens that differ from the real declare's: another op at the same
+ * index, or a fixed parameter that moved (a capacity -- qsa_work's work -- may only be no larger),
+ * as the core checks them. Each is printed. */
+int ops_differing(const RadBuilder& full, const RadBuilder& small, int64_t R) {
+    if (small.ops.size() != full.ops.size()) {
+        fprintf(stderr, "    R %lld: %zu ops, real %zu\n", (long long)R, small.ops.size(), full.ops.size());
+        return 1;
+    }
+    int differ = 0;
+    for (size_t i = 0; i < full.ops.size(); ++i) {
+        if (small.ops[i].op != full.ops[i].op) {
+            fprintf(stderr, "    R %lld: op %zu is '%s', real '%s'\n", (long long)R, i, small.ops[i].op.c_str(),
+                    full.ops[i].op.c_str());
+            ++differ;
+            continue;
+        }
+        if (small.ops[i].p.size() != full.ops[i].p.size()) {
+            ++differ;
+            continue;
+        }
+        for (size_t k = 0; k < full.ops[i].p.size(); ++k) {
+            const RecParam& a = full.ops[i].p[k];
+            const RecParam& b = small.ops[i].p[k];
+            if (a.kind == RAD_P_RANGE) continue;
+            if (full.ops[i].op == "qsa_work" && a.key == "work" && b.ival <= a.ival) continue;
+            if (a.ival != b.ival || a.sval != b.sval || a.dval != b.dval) {
+                fprintf(stderr, "    R %lld: op %zu '%s' param '%s': %lld real, %lld small\n", (long long)R, i,
+                        full.ops[i].op.c_str(), a.key.c_str(), a.ival, b.ival);
+                ++differ;
+            }
+        }
+    }
+    return differ;
 }
 
 }  // namespace
@@ -197,6 +245,35 @@ TEST(ds41_text_only_serving_declares_no_image_span_router_bias) {
     }
 }
 
+/* The file stager reads a routed layer's file-tier experts by the layer's routing counts, copied
+ * back at its first expert op from the buffer the last route report named. It takes them only from
+ * a RAD_BUF_PERSIST buffer, whose address is the same in every pass (Ctx::route_counts_device), and
+ * reads every layer whole otherwise: all of a rank's on-disk experts, every decode step. The trunk's
+ * counts are declared persistent, at one rank and at three. */
+TEST(ds41_routing_counts_are_persistent_so_the_file_stager_reads_only_what_routes) {
+    for (int world : { 1, 3 }) {
+        Ds41Meta dm(2);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, world - 1, world);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        int n = 0;
+        for (const auto& buf : b.bufs) {
+            const std::string& s = buf.name;
+            const std::string tail = "expert_counts";
+            if (s.size() < tail.size() || s.compare(s.size() - tail.size(), tail.size(), tail) != 0)
+                continue;
+            CHECK_EQ(buf.d.kind, (int)RAD_BUF_PERSIST);
+            ++n;
+        }
+        CHECK(n >= 1);
+    }
+}
+
 /* Only bf16 and fp8 caches are served; the probe says fp8 is one. */
 TEST(ds41_kv_cache_dtypes_other_than_bf16_and_fp8_are_refused) {
     Ds41Meta dm(2);
@@ -215,4 +292,433 @@ TEST(ds41_kv_cache_dtypes_other_than_bf16_and_fp8_are_refused) {
     CHECK_EQ(pb.kv_fp8_ok, 1);
 }
 
+/* The engine's arena levels declare again at a smaller max_tok (RadBuildCtx::shape_probe): the
+ * plugin offers it (probe), a sizing declare leaves the real declare's model in place (the step
+ * reads it), names the same buffers with the same widths and no more rows, and keeps the
+ * compressor's work rows (comp_stage, comp_page, comp_bpos and the compressed rows the step issues
+ * at the real m.work) at their full height. */
+TEST(ds41_sizing_declares_keep_the_real_model_and_the_work_rows) {
+    {
+        Ds41Meta dm(2);
+        RadArchProbe pb{};
+        REQUIRE_EQ(deepseek41::probe(&dm.meta, &pb), RAD_OK);
+        CHECK_EQ(pb.shape_probe_ok, 1);
+    }
+    for (int world : { 1, 3 }) {
+        Ds41Meta dm(2);
+        const int rank = world - 1;
+        RadBuildCtx c = ds41_ctx(RAD_BF16, rank, world);
+        c.max_tok = 512;
+        RadBuilder full;
+        full.kv_block = 2;
+        ds41_encs(full);
+        REQUIRE_EQ(deepseek41::declare(&full, &dm.meta, &c), RAD_OK);
+        const deepseek41::Model* real = deepseek41::models[rank].get();
+        REQUIRE(real != nullptr);
+        const int64_t work = real->work;
+        CHECK_EQ(work, (int64_t)(512 + 2));
+        for (int64_t R : { 64, 256 }) {
+            RadBuildCtx q = c;
+            q.max_tok = R;
+            q.shape_probe = 1;
+            RadBuilder small;
+            small.kv_block = 2;
+            ds41_encs(small);
+            REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &q), RAD_OK);
+            CHECK(deepseek41::models[rank].get() == real);
+            CHECK_EQ(real->work, work);
+            CHECK_EQ(real->g.max_tok, (int64_t)512);
+            REQUIRE_EQ(small.bufs.size(), full.bufs.size());
+            int smaller = 0;
+            for (size_t i = 0; i < full.bufs.size(); ++i) {
+                const RecBuf& a = full.bufs[i];
+                const RecBuf& b = small.bufs[i];
+                CHECK_EQ(a.name, b.name);
+                CHECK_EQ(a.d.rank, b.d.rank);
+                CHECK_EQ(a.d.kind, b.d.kind);
+                for (uint32_t d = 1; d < a.d.rank; ++d) CHECK_EQ(b.d.shape[d], a.d.shape[d]);
+                if (a.d.rank > 0) {
+                    CHECK(b.d.shape[0] <= a.d.shape[0]);
+                    smaller += b.d.shape[0] < a.d.shape[0];
+                }
+                for (const char* w : { "comp_stage", "comp_page", "comp_bpos", "comp_pooled", "comp_latent",
+                                       "comp_latent_normed", "index_k", "index_k_normed" })
+                    if (a.name.find(w) != std::string::npos && a.name.size() - a.name.find(w) == std::strlen(w))
+                        CHECK_EQ(b.d.shape[0], a.d.shape[0]);
+            }
+            CHECK(smaller > 0);
+        }
+        /* the step still runs on the real model after the sizing declares */
+        auto k = kit(full, { 1, 1 }, { 30 });
+        auto passes = run_passes(full, deepseek41::step, { k.get() }, rank, world);
+        CHECK(steps_ok(passes));
+    }
+}
+
+/* The core compares a sizing declare's ops with the real declare's: the same op at every index, and
+ * the same fixed parameters (a capacity -- qsa_work's work -- may only be no larger). At a deep
+ * context the indexer scores a step in several runs, one index_score op each; a smaller max_tok must
+ * name the same runs. */
+TEST(ds41_sizing_declares_name_the_real_graph_at_a_deep_context) {
+    Ds41Meta dm(2);
+    const int world = 1, rank = 0;
+    RadBuildCtx c = ds41_ctx(RAD_BF16, rank, world);
+    c.max_tok = 1024;
+    c.max_ctx = 524288;   /* 262145 compressed rows: 256-row index runs, four a 1024-token step */
+    RadBuilder full;
+    full.kv_block = 2;
+    ds41_encs(full);
+    REQUIRE_EQ(deepseek41::declare(&full, &dm.meta, &c), RAD_OK);
+    CHECK(deepseek41::models[rank]->iparts > 1);
+    for (int64_t R : { 256, 512 }) {
+        RadBuildCtx q = c;
+        q.max_tok = R;
+        q.shape_probe = 1;
+        RadBuilder small;
+        small.kv_block = 2;
+        ds41_encs(small);
+        REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &q), RAD_OK);
+        CHECK_EQ(ops_differing(full, small, R), 0);
+        REQUIRE_EQ(small.bufs.size(), full.bufs.size());
+        for (size_t i = 0; i < full.bufs.size(); ++i) {
+            for (uint32_t d = 1; d < full.bufs[i].d.rank; ++d)
+                CHECK_EQ(small.bufs[i].d.shape[d], full.bufs[i].d.shape[d]);
+            if (full.bufs[i].d.rank > 0) CHECK(small.bufs[i].d.shape[0] <= full.bufs[i].d.shape[0]);
+        }
+    }
+}
+
+/* With the DSpark drafter on, sizing declares are taken too. The query pass's planes (block rows a
+ * drafting sequence, Q of them) keep the real height at every level the core asks for (none is
+ * below max_seqs * (1 + depth) rows, so none is below Q); the context pass's planes follow the
+ * step's rows like the trunk's; and the graph is the real one. */
+TEST(ds41_sizing_declares_with_the_drafter_keep_its_query_planes) {
+    for (int world : { 1, 3 }) {
+        Ds41Meta dm(2, false, true);
+        const int rank = world - 1;
+        RadBuildCtx c = ds41_ctx(RAD_BF16, rank, world);
+        /* Q = 32 x 3 = 96 query rows. The levels are the ones the core asks for here: from
+         * max_seqs * (1 + depth) = 128 rows rounded up to a power of two, at least 256, then x4
+         * below max_tok (Engine::probe_arena_levels); a level below Q never comes. */
+        c.max_tok = 2048;
+        c.max_seqs = 32;
+        c.max_spec = 3;
+        RadBuilder full;
+        full.kv_block = 2;
+        ds41_encs(full);
+        REQUIRE_EQ(deepseek41::declare(&full, &dm.meta, &c), RAD_OK);
+        const deepseek41::Model* real = deepseek41::models[rank].get();
+        REQUIRE(real != nullptr);
+        REQUIRE(real->dsp.on);
+        CHECK_EQ(real->dsp.Q, (int64_t)96);
+        for (int64_t R : { 256, 1024 }) {
+            RadBuildCtx q = c;
+            q.max_tok = R;
+            q.shape_probe = 1;
+            RadBuilder small;
+            small.kv_block = 2;
+            ds41_encs(small);
+            REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &q), RAD_OK);
+            CHECK(deepseek41::models[rank].get() == real);
+            REQUIRE(deepseek41::probe_model != nullptr);
+            CHECK(deepseek41::probe_model->dsp.on);
+            CHECK_EQ(deepseek41::probe_model->dsp.Q, real->dsp.Q);
+            CHECK_EQ(ops_differing(full, small, R), 0);
+            REQUIRE_EQ(small.bufs.size(), full.bufs.size());
+            int query = 0, context = 0;
+            for (size_t i = 0; i < full.bufs.size(); ++i) {
+                const RecBuf& a = full.bufs[i];
+                const RecBuf& b = small.bufs[i];
+                CHECK_EQ(a.name, b.name);
+                for (uint32_t d = 1; d < a.d.rank; ++d) CHECK_EQ(b.d.shape[d], a.d.shape[d]);
+                if (a.d.rank == 0 || a.name.find("dspark_") == std::string::npos) continue;
+                bool ctx_rows = false;
+                for (const char* w : { "dspark_src", "dspark_main", "dspark_main_normed", "dspark_ctx_kv",
+                                       "dspark_ctx_kv_normed" })
+                    ctx_rows = ctx_rows || (a.name.size() >= std::strlen(w) &&
+                                            a.name.compare(a.name.size() - std::strlen(w), std::strlen(w), w) == 0);
+                if (ctx_rows) {
+                    CHECK_EQ(b.d.shape[0], (int64_t)R);
+                    ++context;
+                } else {
+                    CHECK_EQ(b.d.shape[0], a.d.shape[0]);
+                    ++query;
+                }
+            }
+            CHECK(query > 0);
+            CHECK(context > 0);
+        }
+    }
+}
+
 RAD_TEST_MAIN()
+
+/* ==================================================================== opt-in decode switches */
+namespace {
+
+/* A declare of the 4-layer model (kv and index source at layer 1) on `rank` of `world`, and a decode
+ * and a prefill step over it. */
+struct StepRun {
+    RadBuilder b;
+    int rc = RAD_OK;
+    std::unique_ptr<Kit> dec, pre;
+    std::vector<std::unique_ptr<RadCtx>> steps;
+    StepRun(int rank, int world) {
+        Ds41Meta dm(2, false, false, 4);
+        b.kv_block = 2;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, rank, world);
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+        if (rc != RAD_OK) { std::fprintf(stderr, "%s", err.c_str()); return; }
+        dec = kit(b, { 1, 1 }, {});
+        pre = kit(b, {}, { 8 }, 0);
+        steps = run_passes(b, deepseek41::step, { dec.get(), pre.get() }, rank, world);
+    }
+    uint64_t hash() const { return graph_hash(b) ^ issue_hash(b, steps, { dec.get(), pre.get() }); }
+    /* The step lint's findings with every number dropped: the stock step already has some under
+     * the recording builder, so a switch is held to adding no new kind. */
+    std::set<std::string> lint() const {
+        std::set<std::string> out;
+        for (std::string f : lint_step(b, view(steps))) {
+            f.erase(std::remove_if(f.begin(), f.end(), [](char ch) { return ch >= '0' && ch <= '9'; }), f.end());
+            out.insert(f);
+        }
+        return out;
+    }
+};
+/* Findings in `got` that `stock` does not have, printed; their count. */
+size_t new_lint(const std::set<std::string>& got, const std::set<std::string>& stock) {
+    size_t n = 0;
+    for (const auto& f : got)
+        if (!stock.count(f) && ++n <= 12) std::fprintf(stderr, "    new lint: %s\n", f.c_str());
+    return n;
+}
+
+}  // namespace
+
+/* RADIANCE_DS41_AR_PCN3, the fused all-reduce + post + collapse at three ranks. Unset or not 1,
+ * every world declares and issues the stock program, and at 1 every world but three still does. At
+ * 1 on three ranks the fused op is declared on the layers a four-rank declare has it on, on every
+ * rank (a collective: the attention-zero rank launches it too); the layer before each hands it its
+ * MoE all-reduce on every step inside the fused row cap, so such a step issues one launch a fused
+ * layer fewer (two on the attention-zero rank, whose post and collapse it also is), and a wider
+ * prefill issues the stock ops. Every layer's attention all-reduce goes the same way into the
+ * ffn side's post + collapse + norm, on every rank: one more launch a layer fewer. */
+TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
+    struct Pcn3Env {
+        explicit Pcn3Env(const char* v) {
+            if (v) setenv("RADIANCE_DS41_AR_PCN3", v, 1);
+            else unsetenv("RADIANCE_DS41_AR_PCN3");
+        }
+        ~Pcn3Env() { unsetenv("RADIANCE_DS41_AR_PCN3"); }
+    };
+    const std::string fused = "ar_mhc_post_collapse_rmsnorm", plain = "mhc_post_collapse_rmsnorm";
+
+    /* four ranks: where the fused op is declared, and that the variable changes nothing there */
+    bool tp4[4] = {};
+    uint64_t hash4[2] = {};
+    for (int on = 0; on < 2; ++on) {
+        Pcn3Env env(on ? "1" : nullptr);
+        Ds41Meta dm(2, false, false, 4);
+        MetaKV mk(dm.meta);   /* an even count of whole experts a rank */
+        mk.set("deepseek41.expert_count", "16");
+        mk.m.n_expert = 16;
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 4);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, mk.meta(), &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        hash4[on] = graph_hash(b);
+        const auto& m = *deepseek41::models[0];
+        for (int l = 0; l < 4; ++l) {
+            tp4[l] = m.layers[(size_t)l].ar_pcn_a != 0;
+            CHECK_EQ(m.layers[(size_t)l].moe.ar_out_rows, (int64_t)0);
+        }
+    }
+    CHECK_EQ(hash4[0], hash4[1]);
+    CHECK(!tp4[0] && tp4[1] && tp4[2] && tp4[3]);
+
+    for (int world : { 1, 3 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            uint64_t stock = 0;
+            std::vector<std::string> stock_dec, stock_wide;
+            int stock_ar = 0;
+            {
+                Pcn3Env env(nullptr);
+                StepRun s(rank, world);
+                REQUIRE_EQ(s.rc, RAD_OK);
+                stock = s.hash();
+                stock_dec = issued_ops(s.b, *s.steps[0]);
+                stock_ar = count_issued(stock_dec, "all_reduce");
+                CHECK_EQ(count_op(s.b, fused), 0);
+                auto wide = kit(s.b, {}, { 40 }, 0);
+                const auto ws = run_passes(s.b, deepseek41::step, { wide.get() }, rank, world);
+                CHECK(steps_ok(ws));
+                stock_wide = issued_ops(s.b, *ws[0]);
+            }
+            {
+                Pcn3Env env("0");
+                StepRun s(rank, world);
+                REQUIRE_EQ(s.rc, RAD_OK);
+                CHECK_EQ(s.hash(), stock);
+            }
+            Pcn3Env env("1");
+            StepRun s(rank, world);
+            REQUIRE_EQ(s.rc, RAD_OK);
+            CHECK(steps_ok(s.steps));
+            if (world != 3) { CHECK_EQ(s.hash(), stock); continue; }
+            CHECK(s.hash() != stock);
+            const auto& m = *deepseek41::models[rank];
+            int n_fused = 0, n_f = 0;
+            for (int l = 0; l < 4; ++l) {
+                const bool has = m.layers[(size_t)l].ar_pcn_a != 0;
+                CHECK_EQ(has, tp4[l]);
+                n_fused += has;
+                CHECK(m.layers[(size_t)l].ar_pcn_f != 0);
+                n_f += m.layers[(size_t)l].ar_pcn_f != 0;
+                const bool hands = l + 1 < 4 && tp4[l + 1];
+                CHECK_EQ(m.layers[(size_t)l].moe.ar_out, hands);
+                CHECK_EQ(m.layers[(size_t)l].moe.ar_out_rows,
+                         (int64_t)(hands ? deepseek41::kArPcnMaxRows : 0));
+            }
+            /* the decode step and the 8-row prefill: inside the cap */
+            for (const auto& c : s.steps) {
+                const auto got = issued_ops(s.b, *c);
+                CHECK_EQ(count_issued(got, fused), n_fused + n_f);
+                if (c == s.steps[0]) {
+                    CHECK_EQ(count_issued(got, "all_reduce"), stock_ar - n_fused - n_f);
+                    /* pcn_a's plain form goes with ar_pcn_a (the attention-zero rank has none:
+                     * its post and collapse go), pcn_f's with ar_pcn_f on every rank */
+                    CHECK_EQ(count_issued(got, plain),
+                             count_issued(stock_dec, plain) - (m.zero ? 0 : n_fused) - n_f);
+                    for (const char* gone : { "mhc_post", "mhc_collapse" })
+                        CHECK_EQ(count_issued(got, gone),
+                                 count_issued(stock_dec, gone) - (m.zero ? n_fused : 0));
+                    CHECK_EQ(got.size(),
+                             stock_dec.size() - (size_t)(m.zero ? 2 : 1) * n_fused - (size_t)n_f);
+                }
+            }
+            /* 40 rows: past the cap, so the MoE block reduces and the plain op runs, as stock */
+            auto wide = kit(s.b, {}, { 40 }, 0);
+            const auto ws = run_passes(s.b, deepseek41::step, { wide.get() }, rank, world);
+            CHECK(steps_ok(ws));
+            CHECK(issued_ops(s.b, *ws[0]) == stock_wide);
+        }
+    }
+}
+
+/* RADIANCE_DS41_STEP_TRIM is a bit a trim, each off by default: unset or 0, every rank of one and
+ * of three declares and issues the stock program. Bit 4 fills the shared arm's ones plane once a
+ * step, so a step issues a fill a layer fewer and one more. Bit 2 declares the routing table, a
+ * persistent [layers, experts] i32 buffer the routers write by row, and issues what stock does.
+ * Bit 1 issues stock's ops in another order: each layer's ffn mix (and the shared gate_up ahead
+ * of it) before the router's selection, on a step inside the row bound; a wider prefill keeps
+ * stock's order. No bit adds a kind of lint finding, alone or together. */
+TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
+    struct TrimEnv {
+        explicit TrimEnv(const char* v) {
+            if (v) setenv("RADIANCE_DS41_STEP_TRIM", v, 1);
+            else unsetenv("RADIANCE_DS41_STEP_TRIM");
+        }
+        ~TrimEnv() { unsetenv("RADIANCE_DS41_STEP_TRIM"); }
+    };
+    const std::string select = "router_scored_topk", mix = "mhc_mix";
+    const auto no_fill = [](std::vector<std::string> v) {
+        v.erase(std::remove(v.begin(), v.end(), std::string("fill")), v.end());
+        return v;
+    };
+    /* what is issued right before each selection */
+    const auto before_select = [&](const std::vector<std::string>& v) {
+        std::vector<std::string> out;
+        for (size_t i = 1; i < v.size(); ++i)
+            if (v[i] == select) out.push_back(v[i - 1]);
+        return out;
+    };
+    for (int world : { 1, 3 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            uint64_t stock = 0;
+            size_t stock_routed = 0;
+            std::vector<std::string> stock_dec, stock_wide;
+            std::set<std::string> stock_lint;
+            {
+                TrimEnv env(nullptr);
+                StepRun s(rank, world);
+                REQUIRE_EQ(s.rc, RAD_OK);
+                stock = s.hash();
+                stock_lint = s.lint();
+                stock_dec = issued_ops(s.b, *s.steps[0]);
+                stock_routed = s.steps[0]->routed_layers.size();
+                CHECK_EQ(stock_routed, (size_t)4);
+                CHECK_EQ(s.b.route_table, (rad_buf)0);
+                CHECK_EQ(count_issued(before_select(stock_dec), mix), 0);
+                auto wide = kit(s.b, {}, { 40 }, 0);
+                const auto ws = run_passes(s.b, deepseek41::step, { wide.get() }, rank, world);
+                CHECK(steps_ok(ws));
+                stock_wide = issued_ops(s.b, *ws[0]);
+            }
+            {
+                TrimEnv env("0");
+                StepRun s(rank, world);
+                REQUIRE_EQ(s.rc, RAD_OK);
+                CHECK_EQ(s.hash(), stock);
+            }
+            for (int bits : { 1, 2, 4, 7 }) {
+                TrimEnv env(std::to_string(bits).c_str());
+                StepRun s(rank, world);
+                REQUIRE_EQ(s.rc, RAD_OK);
+                CHECK(steps_ok(s.steps));
+                CHECK(s.hash() != stock);
+                CHECK_EQ(new_lint(s.lint(), stock_lint), (size_t)0);
+                const auto& m = *deepseek41::models[rank];
+                REQUIRE(m.g.n_ff > 0);   /* every rank of this model holds shared width */
+                const auto got = issued_ops(s.b, *s.steps[0]);
+                auto wide = kit(s.b, {}, { 40 }, 0);
+                const auto ws = run_passes(s.b, deepseek41::step, { wide.get() }, rank, world);
+                CHECK(steps_ok(ws));
+                const auto got_wide = issued_ops(s.b, *ws[0]);
+
+                /* bit 4: four layers' fills become one */
+                const int fewer = (bits & 4) ? 4 - 1 : 0;
+                CHECK_EQ((m.shared_one != 0), (bits & 4) != 0);
+                CHECK_EQ(count_issued(got, "fill"), count_issued(stock_dec, "fill") - fewer);
+                CHECK_EQ(got.size(), stock_dec.size() - (size_t)fewer);
+                CHECK_EQ(got_wide.size(), stock_wide.size() - (size_t)fewer);
+
+                /* bit 2: the table, and every layer still reports */
+                CHECK_EQ(s.b.route_table != 0, (bits & 2) != 0);
+                CHECK_EQ(m.mw.ecnt_pitch, (int64_t)((bits & 2) ? 12 : 0));
+                if (bits & 2) {
+                    CHECK_EQ(s.b.route_table, m.mw.ecnt);
+                    const RadBufDecl& d = s.b.bufs[s.b.route_table - 1].d;
+                    CHECK_EQ((int)d.kind, (int)RAD_BUF_PERSIST);
+                    CHECK_EQ(d.dtype, (uint32_t)RAD_I32);
+                    CHECK_EQ(d.rank, (uint32_t)2);
+                    CHECK_EQ(d.shape[0], (int64_t)4);
+                    CHECK_EQ(d.shape[1], (int64_t)12);
+                }
+                CHECK_EQ(s.steps[0]->routed_layers.size(), stock_routed);
+
+                /* bit 1: stock's ops, the mix ahead of each selection; not on the wide step */
+                CHECK(no_fill(got_wide) == no_fill(stock_wide));
+                for (int l = 0; l < 4; ++l)
+                    CHECK_EQ(m.layers[(size_t)l].moe.sh_router_rows,
+                             (int64_t)((bits & 1) ? deepseek41::kArPcnMaxRows : 0));
+                if (!(bits & 1)) {
+                    CHECK(no_fill(got) == no_fill(stock_dec));
+                } else {
+                    auto a = no_fill(got), e = no_fill(stock_dec);
+                    CHECK(a != e);
+                    std::sort(a.begin(), a.end());
+                    std::sort(e.begin(), e.end());
+                    CHECK(a == e);
+                    const auto prev = before_select(got);
+                    CHECK_EQ(prev.size(), (size_t)4);
+                    CHECK_EQ(count_issued(prev, mix), 4);
+                }
+            }
+        }
+    }
+}

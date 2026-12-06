@@ -511,7 +511,6 @@ extern "C" int RAD_SHAPES_FN(shape_hc_project)(const RadParam* p, int n_p, int o
     RAD_SHAPE_PICK(l);
 }
 
-#if RAD_SHAPES_IS_R4D
 extern "C" int RAD_SHAPES_FN(shape_hc_cast_route)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
     const int64_t R = pi(p, n_p, "n_routes"), S = pi(p, n_p, "max_slots");
@@ -565,6 +564,7 @@ extern "C" int RAD_SHAPES_FN(shape_hc_token_gate_eval)(const RadParam* p, int n_
     RAD_SHAPE_PICK(l);
 }
 
+#if RAD_SHAPES_IS_R4D
 extern "C" int RAD_SHAPES_FN(shape_lerp_sigmoid_had_quant_i8g)(const RadParam* p, int n_p, int operand,
                                                                RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");

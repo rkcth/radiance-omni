@@ -48,6 +48,10 @@ void usage() {
         "                     launch overhead and clock ramp would otherwise dominate.\n"
         "      --max-tok N    the max_tok declare is run at (default 8192)\n"
         "      --max-seqs N   the max_seqs declare is run at (default 256)\n"
+        "      --max-ctx N    the max_ctx declare is run at (default the container's\n"
+        "                     n_ctx_train, else its model_max_length). A container with\n"
+        "                     neither declares at 0, which windowed-decode scratch refuses;\n"
+        "                     pass the served --max-model-len there.\n"
         "      --tp N         tensor-parallel width to declare at (default 1). The shapes a\n"
         "                     sharded deployment runs are not the shapes tp=1 runs.\n"
         "      --kv-cache-dtype T  bf16 (default) or i8 -- attention bands are gated on it.\n"
@@ -329,12 +333,38 @@ double time_point(const KernelRow& row, std::vector<Rank>& rs, const Geometry& g
 
 }  /* namespace */
 
+/* The tune declare's max context: --max-ctx wins, else the container's
+ * n_ctx_train, else a free-form key some converters write instead (e.g.
+ * text_config.model_max_length), else 0. Zero is handed to the declare
+ * untouched but flagged: several kernel libraries refuse to size a windowed
+ * decode's scratch without a context bound, so the run would measure other
+ * bands than the served engine selects -- the engine itself always has a
+ * real context (--max-model-len or the container's), so only the tuner is
+ * affected. */
+static long long tune_max_ctx(const RadModelMeta& meta, long long override_ctx,
+                              bool* fell_back, bool* unknown) {
+    *fell_back = *unknown = false;
+    if (override_ctx > 0) return override_ctx;
+    if (meta.n_ctx_train > 0) return meta.n_ctx_train;
+    *fell_back = true;
+    long long ctx = 0;
+    static const char* keys[] = {
+        "text_config.model_max_length", "model_max_length",
+        "text_config.max_position_embeddings", "max_position_embeddings",
+    };
+    for (const char* k : keys)
+        if ((ctx = rad_meta_geti(&meta, k, 0)) > 0) return ctx;
+    *unknown = true;
+    return 0;
+}
+
 int main(int argc, char** argv) {
     std::string model, home = rad_home(), op_filter, machine;
     std::vector<std::string> hierarchy = rad_hierarchy_from_env();
     int      reps = 5, iters = 32;
     int64_t  max_tok = 8192;
     int64_t  max_seqs = 256;
+    int64_t  max_ctx = 0;               /* 0 = the container's own training context */
     int      tp = 1, spec = -1;          /* -1 = the container's own drafter depth */
     int      kv_dtype = RAD_DT_INVALID;  /* RAD_I8 = the engine's --kv-cache-dtype i8 */
     int      wire_lossy = 0;             /* the engine's --tp-wire wht6 */
@@ -357,6 +387,7 @@ int main(int argc, char** argv) {
         else if (a == "--iters")   iters = (int)num("--iters", 1, INT32_MAX);
         else if (a == "--max-tok") max_tok = num("--max-tok", 1, INT64_MAX);
         else if (a == "--max-seqs") max_seqs = num("--max-seqs", 1, INT64_MAX);
+        else if (a == "--max-ctx") max_ctx = num("--max-ctx", 0, INT64_MAX);
         else if (a == "--tp")      tp   = (int)num("--tp", 1, INT32_MAX);
         else if (a == "--kv-cache-dtype") {
             const char* v = next("--kv-cache-dtype");
@@ -394,6 +425,11 @@ int main(int argc, char** argv) {
     LoadedPlugins plugins;
     if (rad_tools_load_plugins(home, hierarchy, f.str(f.header().arch_id),
                                f.str(f.header().quant), &plugins) < 0) return 1;
+    {
+        RadDeviceProps dp0{};
+        if (rad_dev_props(0, &dp0) >= 0 && !dp0.is_host_backend)
+            rad_tools_registry().set_code_device(0);
+    }
 
     const ContainerMeta cm(f);
     const RadModelMeta& meta = cm.meta;
@@ -413,7 +449,24 @@ int main(int argc, char** argv) {
      * pay and a drafter decodes speculatively): the verify's tree rows and the wider block are
      * then the graph that is tuned. */
     ctx.draft_tree = ctx.max_spec > 0 && probe.tree_pays != 0;
-    ctx.max_seqs = max_seqs; ctx.max_ctx = meta.n_ctx_train; ctx.scope = "";
+    /* The tuner declares at the deployment's context: --max-ctx wins, else the
+     * container's own. A container that carries none is flagged below -- at 0
+     * some kernel libraries refuse to size a windowed decode's scratch, so the
+     * bands measured would not be the bands the served engine selects. */
+    bool ctx_fell_back = false, ctx_unknown = false;
+    ctx.max_seqs = max_seqs;
+    ctx.max_ctx  = tune_max_ctx(meta, max_ctx, &ctx_fell_back, &ctx_unknown);
+    ctx.scope = "";
+    if (ctx_unknown)
+        std::fprintf(stderr, "rad-tune: the container carries no training context "
+                             "(n_ctx_train) and no model_max_length; declaring at "
+                             "max_ctx=0. Windowed-decode scratch refuses to size at 0, "
+                             "so some bands will fail the declare; pass --max-ctx N to "
+                             "declare at the served --max-model-len.\n");
+    else if (ctx_fell_back)
+        std::fprintf(stderr, "rad-tune: no n_ctx_train in the container; declaring at "
+                             "max_ctx=%lld from the config's model_max_length\n",
+                     (long long)ctx.max_ctx);
 
     /* Peer access, measured before selection, as Engine does: collectives constrain device.p2p
      * (abi/rad_types.h), and with the fact unset neither the peer-to-peer row nor its host-memory
@@ -567,8 +620,20 @@ int main(int argc, char** argv) {
          * destinations, in-range block tables) and candidates are timed on realistic work. */
         std::vector<KfOperand> kop(sh.size());
         for (size_t k = 0; k < sh.size(); ++k) {
-            kop[k].role = k < (size_t)schema->n_operands ? schema->operands[k].role : RAD_OPD_IN;
-            kf_apply_shape(kop[k], sh[k]);
+            KfOperand& d = kop[k];
+            d.role       = k < (size_t)schema->n_operands ? schema->operands[k].role : RAD_OPD_IN;
+            d.dtype      = sh[k].dtype;
+            d.shape      = sh[k].shape;
+            d.absent     = sh[k].absent;
+            d.fill       = sh[k].fill;
+            d.is_index   = sh[k].is_index;
+            d.idx_unique = sh[k].idx_unique;
+            d.idx_cu     = sh[k].idx_cu;
+            d.idx_prefix = sh[k].idx_prefix;
+            d.idx_history = sh[k].idx_history;
+            d.idx_max    = sh[k].idx_max;
+            d.idx_const  = sh[k].idx_const;
+            d.fill_chunk = sh[k].fill_chunk;
         }
         const int64_t vocab_rows = kf_vocab_rows(kop);
 

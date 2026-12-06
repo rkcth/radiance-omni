@@ -192,7 +192,6 @@ int kf_draw_table(const KfOperand& d, size_t k, std::vector<uint8_t>* out, std::
 
 /* One entry of a weight table: the table's encoding and selection over its shape without the
  * leading expert dimension, as a weight operand. */
-KfOperand kf_table_entry(const KfOperand& d);
 
 /* Entry e's planes as kf_draw_table draws them. */
 void kf_draw_entry_planes(const KfOperand& d, size_t k, int64_t e,
@@ -237,22 +236,5 @@ void kf_reduce(const float* v, int64_t n, uint64_t seed, double* sumsq, int64_t*
  * and its index. Summed in double, block by block in block order, so the result is independent of
  * thread count. */
 void kf_sketch(const float* v, int64_t n, uint64_t seed, std::vector<double>* out);
-
-/* Copy OpdShape fields onto a KfOperand descriptor (shared by rad-kbench and rad-tune). */
-template <class Shape>
-inline void kf_apply_shape(KfOperand& d, const Shape& s) {
-    d.dtype       = s.dtype;
-    d.shape       = s.shape;
-    d.absent      = s.absent;
-    d.fill        = s.fill;
-    d.is_index    = s.is_index;
-    d.idx_unique  = s.idx_unique;
-    d.idx_cu      = s.idx_cu;
-    d.idx_prefix  = s.idx_prefix;
-    d.idx_history = s.idx_history;
-    d.idx_max     = s.idx_max;
-    d.idx_const   = s.idx_const;
-    d.fill_chunk  = s.fill_chunk;
-}
 
 }  /* namespace rad */

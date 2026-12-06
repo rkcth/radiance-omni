@@ -1295,7 +1295,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * deployment speculates. Declared here, ahead of every layer's ops, as qwen35_fp8 does:
      * declaration order is the planner's liveness, and `dflash_src` must outlive the whole trunk
      * step up to the drafter's context pass, which reads it. */
-    if (ctx->max_spec > 0) {
+    if (ctx->max_spec > 0 && !ctx->draft_head_off) {
         const char* da = rad_meta_gets(meta, "draft.architectures", "");
         if (da && std::strstr(da, "DFlash2")) {
             m.n_taps = parse_layer_ids(

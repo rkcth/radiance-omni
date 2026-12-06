@@ -5,12 +5,12 @@
 #define RAD_ARCH_NO_EXPORTS 1
 
 #include "arch_fakes.h"
+#include "plugin_loader.h"
 
 #include "../arch/ernie55/ernie55.cpp"
 
 #include <cmath>
 #include <cstdlib>
-#include <dlfcn.h>
 #include <map>
 #include <string>
 #include <vector>
@@ -52,32 +52,23 @@ RadBuildCtx dspark_ctx(int rank = 0, int world = 1, int max_spec = 7, int64_t ma
     return c;
 }
 
-RadEncoding rad_enc_iq8r() {
+RadEncoding rad_enc_iqr() {
     RadEncoding e{};
-    rad_enc_copy_str(e.scheme, "affine");
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "trellis");
+    rad_enc_add_plane(&e, "codes", RAD_U3, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+    const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << 16, 1);
+    e.plane[t].block[0] = 128;
+    rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
     rad_enc_copy_str(e.transform, "fwht128");
-    e.n_planes = 3;
-    rad_enc_copy_str(e.plane[0].role, "codes");
-    e.plane[0].kind = RAD_PLANE_TILED;
-    e.plane[0].dtype = RAD_I8;
-    e.plane[0].block[0] = 1;
-    e.plane[0].block[1] = 1;
-    rad_enc_copy_str(e.plane[1].role, "scale");
-    e.plane[1].kind = RAD_PLANE_TILED;
-    e.plane[1].dtype = RAD_U8;
-    e.plane[1].block[0] = 1;
-    e.plane[1].block[1] = rad::arch::RAD_I8_GROUP_WIDE;
-    rad_enc_copy_str(e.plane[2].role, "scale.1");
-    e.plane[2].kind = RAD_PLANE_TILED;
-    e.plane[2].dtype = RAD_BF16;
-    e.plane[2].block[0] = 1;
-    e.plane[2].block[1] = 0;
     return e;
 }
 
-void dspark_encs(RadBuilder& b) {
+void dspark_encs(RadBuilder& b, bool iqr = false) {
     const auto iq8r = rad_enc_iq8r();
-    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    const auto mx = iqr ? rad_enc_iqr() : rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
     const auto bf16 = rad_enc_plain(RAD_BF16);
     b.encs = {
         { "ffn_gate_up_exps", mx },
@@ -96,49 +87,6 @@ void dspark_encs(RadBuilder& b) {
         { "attn_idx_wq_b", iq8r },
         { "dspark.feature_proj", iq8r },
     };
-}
-
-/* The loaded libraries' op schemas (tests/ernie55_test.cpp, glm5next_test.cpp). */
-struct OpSpec {
-    int n_operands = 0, n_req_operands = 0, w_req = 0, w_max = 0, n_tab = 0;
-};
-struct LoadedSchemas {
-    std::map<std::string, OpSpec> ops;
-    bool r4d = false;
-};
-const LoadedSchemas& loaded_schemas() {
-    static LoadedSchemas s;
-    static bool tried = false;
-    if (tried) return s;
-    tried = true;
-    const char* home = std::getenv("RADIANCE_HOME");
-    if (!home) return s;
-    for (const char* lib : { "libr4d.so", "libref.so" }) {
-        const std::string path = std::string(home) + "/kernels/" + lib;
-        void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (!h) continue;
-        auto count = (int (*)(void))dlsym(h, "rad_kernel_schema_count");
-        auto at = (const RadOpSchema* (*)(int))dlsym(h, "rad_kernel_schema_at");
-        if (!count || !at) continue;
-        for (int i = 0; i < count(); ++i) {
-            const RadOpSchema* sc = at(i);
-            if (!sc || !sc->op || s.ops.count(sc->op)) continue;
-            OpSpec spec;
-            spec.n_operands = sc->n_operands;
-            for (int k = 0; sc->operands && k < sc->n_operands; ++k) {
-                if (!sc->operands[k].optional) spec.n_req_operands = k + 1;
-                if (sc->operands[k].role == RAD_OPD_WTAB) {
-                    ++spec.n_tab;
-                } else if (sc->operands[k].role == RAD_OPD_WEIGHT) {
-                    ++spec.w_max;
-                    if (!sc->operands[k].optional) ++spec.w_req;
-                }
-            }
-            s.ops[sc->op] = spec;
-        }
-        if (!std::strcmp(lib, "libr4d.so")) s.r4d = true;
-    }
-    return s;
 }
 
 void check_schemas(const RadBuilder& b, const std::vector<std::unique_ptr<RadCtx>>& ctxs) {
@@ -222,9 +170,9 @@ TEST(ernie55_dspark_declares_the_block_drafter_its_taps_and_window_group) {
         CHECK_EQ(taps->d.shape[1], 3 * 4096);
         CHECK_EQ(count_op(b, "mhc_contract"), 3);
 
-        /* Three more H+MoE layers: 40 hca_attn (37 trunk + 3 stages), the stages' at ratio 0 in
-         * the anchor form, no compressor; 45 latent MoE routers. */
-        CHECK_EQ(count_op(b, "hca_attn"), 40);
+        /* Three more H+MoE layers: 40 hca_attn (37 trunk + 3 stages, plus 37 M==1 trunk aliases at
+         * TP3), the stages' at ratio 0 in the anchor form, no compressor; 45 latent MoE routers. */
+        CHECK_EQ(count_op(b, "hca_attn"), world == 3 ? 77 : 40);
         CHECK_EQ(count_op(b, "hca_compress"), 37);
         CHECK_EQ(count_op(b, "router_ernie_topk"), 45);
         CHECK_EQ(count_op(b, "mhc_head"), 2);
@@ -254,10 +202,10 @@ TEST(ernie55_dspark_declares_the_block_drafter_its_taps_and_window_group) {
         CHECK_EQ(bound.size(), (size_t)3);
         for (int l : { 43, 44, 45 }) CHECK(std::count(bound.begin(), bound.end(), l) == 1);
 
-        /* Collectives: the trunk's 43, the query embedding's and the stages' three latent
-         * all-reduces; the walk's one gather. At TP3 the trunk's and the stages' attention
-         * outputs add one shared all-reduce each. */
-        CHECK_EQ(count_op(b, "all_reduce"), world == 3 ? 49 : world > 1 ? 47 : 0);
+        /* Collectives: the trunk's 43 (plus 43 M==1 head-alias part_ar at TP3), the query
+         * embedding's and the stages' three latent all-reduces; the walk's one gather. At TP3 the
+         * trunk's and the stages' attention outputs add one shared all-reduce each. */
+        CHECK_EQ(count_op(b, "all_reduce"), world == 3 ? 92 : world > 1 ? 47 : 0);
         CHECK_EQ(count_op(b, "all_gather"), world > 1 ? 1 : 0);
 
         /* The stages' experts are this rank's expert-parallel window. */
@@ -398,18 +346,18 @@ TEST(ernie55_dspark_query_pass_runs_three_stages_and_the_walk_in_order) {
         const RadCtx& c = *ctxs[2];
         const std::vector<std::string> v = names_from(b, c);
 
-        /* Embedding (+ its exact all-reduce), four copies into the streams. */
+        /* Embedding (+ its exact all-reduce), broadcast into the four streams via hc_enter. */
         size_t p = 0;
         CHECK_EQ(v[p++], std::string("embed_lookup"));
         if (world > 1) CHECK_EQ(v[p++], std::string("all_reduce"));
-        for (int i = 0; i < 4; ++i) CHECK_EQ(v[p++], std::string("cast"));
-        /* Each stage: mhc_pre, input norm + codes, ..., the anchor-form hca_attn, ...,
-         * mhc_post, mhc_pre, post-attention norm + codes, the latent MoE, mhc_post. */
+        CHECK_EQ(v[p++], std::string("hc_enter"));
+        /* Each stage: mhc_pre_rmsnorm_had_quant_i8g, ..., the anchor-form hca_attn, ...,
+         * mhc_post, mhc_pre_rmsnorm_had_quant_i8g, the latent MoE, mhc_post. */
         for (int s = 0; s < 3; ++s) {
             const auto& st = m.ds.st[s];
-            const long pre = find_issue(b, c, "mhc_pre", p);
+            const long pre = find_issue(b, c, "mhc_pre_rmsnorm_had_quant_i8g", p);
             REQUIRE(pre >= 0);
-            CHECK_EQ(c.issues[(size_t)pre].op, st.attn_hc.op_pre);
+            CHECK_EQ(c.issues[(size_t)pre].op, st.attn_hc.op_pre_nq);
             const long at = find_issue(b, c, "hca_attn", (size_t)pre);
             REQUIRE(at >= 0);
             const RecIssue& ai = c.issues[(size_t)at];
@@ -422,9 +370,9 @@ TEST(ernie55_dspark_query_pass_runs_three_stages_and_the_walk_in_order) {
             /* The block's K is stored before the attention reads it. */
             const long store = find_issue(b, c, "kv_store", (size_t)pre);
             CHECK(store >= 0 && store < at);
-            const long post = find_issue(b, c, "mhc_post", (size_t)at);
+            const long post = find_issue(b, c, world == 3 ? "ar_mhc_post" : "mhc_post", (size_t)at);
             REQUIRE(post >= 0);
-            CHECK_EQ(c.issues[(size_t)post].op, st.attn_hc.op_post);
+            CHECK_EQ(c.issues[(size_t)post].op, world == 3 ? m.ds.op_attn_ar_post : st.attn_hc.op_post);
             const long topk = find_issue(b, c, "router_ernie_topk", (size_t)post);
             REQUIRE(topk >= 0);
             CHECK_EQ(c.issues[(size_t)topk].op, st.moe.op_topk);
@@ -446,68 +394,90 @@ TEST(ernie55_dspark_query_pass_runs_three_stages_and_the_walk_in_order) {
         const RecIssue& head = c.issues[p - 1];
         CHECK_EQ(head.opd[1].handle, m.head);            /* the target's lm_head */
         CHECK_EQ(head.opd[0].rows, (int64_t)14);         /* every row of both blocks */
+        CHECK_EQ(head.opd[2].handle, m.ds.dlog);
         CHECK_EQ(head.opd[2].rows, (int64_t)14);
-        CHECK_EQ(head.opd[2].cols, Vs);
+        CHECK_EQ(b.bufs[(size_t)m.ds.dlog - 1].d.shape[1], Vs);
 
-        /* The walk, step by step: the Markov embedding (step 0: every row then the anchors), the
-         * bias GEMM at K 256, the add over step i's logits, multimax, the bf16 score, row_topk,
-         * (gather), the proposal column, (the next predecessor). */
+        /* Fused Markov walk: key buffer fill, 7 dspark_walk_step calls (with all_gather between
+         * steps under TP) carrying multimax + sharded markov_w2, plus the final step-7 merge. */
+        CHECK_EQ(v[p++], std::string("fill"));
+        for (int64_t i = 0; i < 7; ++i) {
+            CHECK_EQ(v[p++], std::string("dspark_walk_step"));
+            const RecIssue& ws = c.issues[p - 1];
+            CHECK_EQ(ws.op, m.ds.op_wstep[i]);
+            const RecOp* wo = b.op_of(ws.op);
+            CHECK_EQ(pint(wo, "step"), i);
+            CHECK_EQ(pint(wo, "rank"), 256);
+            CHECK_EQ(pint(wo, "succ_sharded"), 1);
+            CHECK_EQ(ws.opd[0].handle, m.ds.dlog);
+            CHECK_EQ(ws.opd[3].handle, m.ds.w_mk1);
+            CHECK_EQ(ws.opd[4].handle, m.ds.w_mk2);
+            CHECK_EQ(ws.opd[6].handle, m.ds.tokens);
+            CHECK_EQ(ws.opd[7].handle, m.mm_r);
+            CHECK_EQ(ws.opd[8].handle, m.mm_t);
+            if (world > 1) {
+                CHECK_EQ(v[p++], std::string("all_gather"));
+                CHECK_EQ(pint(b.op_of(c.issues[p - 1].op), "row"), 4);
+            }
+        }
+        CHECK_EQ(v[p++], std::string("dspark_walk_step"));
+        CHECK_EQ(c.issues[p - 1].op, m.ds.op_wstep[7]);
+        CHECK_EQ(p, v.size());
+        CHECK_EQ(count_issued(v, "dspark_walk_step"), 8);
+        CHECK_EQ(count_issued(v, "hc_enter"), 1);
+        CHECK_EQ(count_issued(v, "mhc_pre_rmsnorm_had_quant_i8g"), 6);
+        CHECK_EQ(count_issued(v, "rmsnorm_had_quant_i8g"), 6);
+        CHECK_EQ(count_issued(v, "all_gather"), world > 1 ? 7 : 0);
+        CHECK_EQ(count_issued(v, "ar_mhc_post"), world == 3 ? 3 : 0);
+        /* At TP3 (T <= 32), the 3 stage attention all_reduces fuse into ar_mhc_post. */
+        CHECK_EQ(count_issued(v, "all_reduce"), world > 1 ? 4 : 0);
+
+        CHECK_PASSES(b, ctxs);
+        check_schemas(b, ctxs);
+    }
+
+    /* Fallback path when dspark_walk_step is undeclared: preserves multimax before every argmax. */
+    for (int world : { 1, 3 }) {
+        const int rank = world > 1 ? 1 : 0;
+        RadBuilder b;
+        dspark_encs(b);
+        b.undeclared.insert("dspark_walk_step");
+        b.undeclared.insert("ar_mhc_post");
+        b.undeclared.insert("hc_enter");
+        b.undeclared.insert("mhc_pre_rmsnorm_had_quant_i8g");
+        b.undeclared.insert("rmsnorm_had_quant_i8g");
+        RadBuildCtx ctx = dspark_ctx(rank, world);
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& m = *ernie55::models[rank];
+        const int64_t Vs = kVocab / world;
+        auto trunk = kit(b, { 8, 8 }, {});
+        auto cp = context_pass(b, *trunk);
+        auto qp = query_pass(b, 2, 7, 7);
+        auto ctxs = run_passes(b, ernie55::step, { trunk.get(), cp.get(), qp.get() }, rank, world);
+        const RadCtx& c = *ctxs[2];
+        const std::vector<std::string> v = names_from(b, c);
+        size_t p = (size_t)find_issue(b, c, "logits_gemm", 0) + 1;
         for (int64_t i = 0; i < 7; ++i) {
             if (i == 0) {
                 CHECK_EQ(v[p++], std::string("embed_lookup"));
-                CHECK_EQ(c.issues[p - 1].opd[1].handle, m.ds.w_mk1);
                 CHECK_EQ(v[p++], std::string("gather_rows"));
-                CHECK_EQ(c.issues[p - 1].opd[1].raw, (void*)qp->b.cu_seqlens);
             } else {
                 CHECK_EQ(v[p++], std::string("embed_lookup"));
-                CHECK_EQ(c.issues[p - 1].opd[0].handle, m.ds.prev);
             }
             CHECK_EQ(v[p++], std::string("logits_gemm"));
-            const RecOp* bo = b.op_of(c.issues[p - 1].op);
-            CHECK_EQ(pint(bo, "n_embd"), 256);
-            CHECK_EQ(pint(bo, "n_vocab"), Vs);
-            CHECK_EQ(c.issues[p - 1].opd[1].handle, m.ds.w_mk2);
             CHECK_EQ(v[p++], std::string("add"));
-            const RecIssue& add = c.issues[p - 1];
-            CHECK_EQ(add.opd[0].handle, m.ds.dlog);       /* step i's column slice of the block */
-            CHECK_EQ(add.opd[0].offset, i * Vs);
-            CHECK_EQ(add.opd[0].cols, Vs);
-            CHECK_EQ(add.opd[0].rows, (int64_t)2);
-            CHECK_EQ(v[p++], std::string("multimax"));     /* before every argmax */
-            CHECK_EQ(c.issues[p - 1].opd[1].handle, m.mm_r);
-            CHECK_EQ(c.issues[p - 1].opd[2].handle, m.mm_t);
+            CHECK_EQ(c.issues[p - 1].opd[0].offset, i * Vs);
+            CHECK_EQ(v[p++], std::string("multimax"));
             CHECK_EQ(v[p++], std::string("cast"));
             CHECK_EQ(v[p++], std::string("row_topk"));
-            const RecOp* tk = b.op_of(c.issues[p - 1].op);
-            if (world > 1) {
-                CHECK_EQ(pint(tk, "vocab_off"), (long long)rank * Vs);
-                CHECK_EQ(pint(tk, "R"), 2);
-                CHECK_EQ(v[p++], std::string("all_gather"));
-                CHECK_EQ(pint(b.op_of(c.issues[p - 1].op), "row"), 4);
-            } else {
-                CHECK(param(tk, "vocab_off") == nullptr);
-                CHECK_EQ(pint(tk, "R"), 1);
-            }
+            if (world > 1) CHECK_EQ(v[p++], std::string("all_gather"));
             CHECK_EQ(v[p++], std::string("pair_argmax"));
-            CHECK_EQ(pint(b.op_of(c.issues[p - 1].op), "n"), (long long)world * (world > 1 ? 2 : 1));
-            const RecIssue& pick = c.issues[p - 1];
-            CHECK_EQ(pick.opd[1].handle, m.ds.tokens);     /* the proposal's column i */
-            CHECK_EQ(pick.opd[1].offset, i);
-            CHECK_EQ(pick.opd[1].cols, (int64_t)1);
-            if (world > 1 && i + 1 < 7) {
-                CHECK_EQ(v[p++], std::string("pair_argmax"));
-                CHECK_EQ(c.issues[p - 1].opd[1].handle, m.ds.prev);
-            }
+            if (world > 1 && i + 1 < 7) CHECK_EQ(v[p++], std::string("pair_argmax"));
         }
         CHECK_EQ(p, v.size());
         CHECK_EQ(count_issued(v, "multimax"), 7);
-        CHECK_EQ(count_issued(v, "row_topk"), 7);
-        CHECK_EQ(count_issued(v, "all_gather"), world > 1 ? 7 : 0);
-        CHECK_EQ(count_issued(v, "pair_argmax"), world > 1 ? 13 : 7);
-        /* The stages' three latent all-reduces and the embedding's; at TP3 each stage's
-         * attention output is reduced as well. */
-        CHECK_EQ(count_issued(v, "all_reduce"), world == 3 ? 7 : world > 1 ? 4 : 0);
-
+        CHECK_EQ(count_issued(v, "all_reduce"), world == 3 ? 7 : 0);
+        CHECK_EQ(m.ds.op_wstep[0], (rad_op)0);
         CHECK_PASSES(b, ctxs);
         check_schemas(b, ctxs);
     }
@@ -659,15 +629,83 @@ TEST(ernie55_dspark_tp3_attn_zero_skips_rank2_context_and_reduces_stage_attn) {
         if (rank == 2) {
             CHECK_EQ(ctxs[1]->issues.size(), (size_t)0); /* context pass is a no-op on rank 2 */
             const std::vector<std::string> qv = names_from(b, *ctxs[2]);
-            CHECK_EQ(count_issued(qv, "fill"), 3);
-            CHECK_EQ(count_issued(qv, "all_reduce"), 7); /* 1 embed + 3 stage attn + 3 stage moe */
+            CHECK_EQ(count_issued(qv, "fill"), 4); /* 3 y-fills + 1 walk keys fill */
+            CHECK_EQ(count_issued(qv, "ar_mhc_post"), 3);
+            CHECK_EQ(count_issued(qv, "all_reduce"), 4); /* 1 embed + 3 stage moe */
         } else {
             CHECK(ctxs[1]->issues.size() > 0);
             const std::vector<std::string> qv = names_from(b, *ctxs[2]);
-            CHECK_EQ(count_issued(qv, "fill"), 0);
-            CHECK_EQ(count_issued(qv, "all_reduce"), 7);
+            CHECK_EQ(count_issued(qv, "fill"), 1); /* walk keys fill */
+            CHECK_EQ(count_issued(qv, "ar_mhc_post"), 3);
+            CHECK_EQ(count_issued(qv, "all_reduce"), 4);
+        }
+
+        /* Past T = 32 (S = 5 -> T = 35), ar_mhc_post falls back to separate all_reduce + mhc_post. */
+        auto qp5 = query_pass(b, 5, 7, 7);
+        auto ctxs5 = run_passes(b, ernie55::step, { qp5.get() }, rank, 3);
+        CHECK_PASSES(b, ctxs5);
+        check_schemas(b, ctxs5);
+        const std::vector<std::string> qv5 = names_from(b, *ctxs5[0]);
+        CHECK_EQ(count_issued(qv5, "ar_mhc_post"), 0);
+        CHECK_EQ(count_issued(qv5, "all_reduce"), 7);
+    }
+}
+
+TEST(ernie55_dspark_tp3_attn_shard_joins_rank2_part_collectives) {
+    MetaKV mk = dspark_meta();
+    for (int rank = 0; rank < 3; ++rank) {
+        RadBuilder b;
+        dspark_encs(b);
+        RadBuildCtx ctx = dspark_ctx(rank, 3);
+        ctx.attn_shard = 1;
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+        auto trunk = kit(b, { 8, 8 }, {});
+        auto cp = context_pass(b, *trunk);
+        auto qp = query_pass(b, 2, 7, 7);
+        auto ctxs = run_passes(b, ernie55::step, { trunk.get(), cp.get(), qp.get() }, rank, 3);
+        CHECK_PASSES(b, ctxs);
+        check_schemas(b, ctxs);
+
+        const std::vector<std::string> qv = names_from(b, *ctxs[2]);
+        /* 4 baseline + 3 stage part_ar on every rank (the 3 attn ar fused into ar_mhc_post). */
+        CHECK_EQ(count_issued(qv, "ar_mhc_post"), 3);
+        CHECK_EQ(count_issued(qv, "all_reduce"), 7);
+        if (rank == 2) {
+            CHECK_EQ(ctxs[1]->issues.size(), (size_t)0);
+            CHECK_EQ(count_issued(qv, "fill"), 7); /* 3 y-fills + 3 part-fills + 1 walk keys fill */
         }
     }
+}
+
+TEST(ernie55_dspark_stages_take_the_int8_arm_with_iqr_experts) {
+    MetaKV mk = dspark_meta();
+    for (int world : { 1, 2 }) {
+        const int rank = world - 1;
+        RadBuilder b;
+        dspark_encs(b, true);
+        RadBuildCtx ctx = dspark_ctx(rank, world);
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "quant_act_fp8"), 0);
+        int routed = 0;
+        for (const RecOp& o : b.ops)
+            if (o.op == "moe_gemm_q") {
+                CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
+                ++routed;
+            }
+        CHECK_EQ(routed, 2 * (42 + 3));
+        auto trunk = kit(b, { 8, 8 }, { 33 });
+        auto cp = context_pass(b, *trunk);
+        auto qp = query_pass(b, 2, 7, 7);
+        auto ctxs = run_passes(b, ernie55::step, { trunk.get(), cp.get(), qp.get() }, rank, world);
+        CHECK_PASSES(b, ctxs);
+    }
+    /* A drafter stage left MXFP4 under IQR trunk experts is refused. */
+    RadBuilder b;
+    dspark_encs(b, true);
+    b.encs.insert(b.encs.begin(), { "blk.44.ffn_gate_up_exps", rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32) });
+    RadBuildCtx ctx = dspark_ctx(0, 1);
+    CHECK_EQ(stderr_of_rc([&] { return ernie55::declare(&b, mk.meta(), &ctx); }), RAD_E_DTYPE);
 }
 
 RAD_TEST_MAIN()

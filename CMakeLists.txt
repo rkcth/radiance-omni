@@ -364,6 +364,14 @@ endif()
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libhalo/CMakeLists.txt)
   add_subdirectory(libhalo)
 endif()
+# libv20: Vega 20 / MI60 (gfx906, wave64) kernel library, built only when RAD_GPU_TARGETS names gfx906.
+if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libv20/CMakeLists.txt)
+  add_subdirectory(libv20)
+endif()
+# libcdna: the AMD CDNA (gfx908, Instinct MI100) Wave64 kernel library.
+if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libcdna/CMakeLists.txt)
+  add_subdirectory(libcdna)
+endif()
 # libbw: NVIDIA Blackwell (sm_120) CUDA kernel plugin (RTX PRO 6000 96 GB & RTX 5070 Ti 16 GB).
 # On CUDA builds produces radiance_home/kernels/libbw.so + bw_selftest; on CPU test builds
 # produces testkernels/bw_schema_probe.so so schema sync is verified on every host.
