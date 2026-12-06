@@ -2807,6 +2807,7 @@ TEST(qsa_below_the_exact_bound_the_indexer_issues_no_query_score_or_select) {
             if (o->op == "qsa_work") ++s.work;
             else if (o->op == "qsa_block_key") ++s.bkey;
             else if (o->op == "qsa_tail_store") ++s.tail;
+            else if (o->op == "qsa_work_bkey_tail") { ++s.work; ++s.bkey; ++s.tail; }
             else if (o->op == "qsa_score") ++s.score;
             else if (o->op == "qsa_select") ++s.select;
             else if (o->op == "attn_paged" || o->op == "attn_paged_gate_quant") {
@@ -2959,14 +2960,24 @@ TEST(a_flash_next_decode_step_orders_its_small_launches) {
             CHECK(pos(*is, l.attn.vp.op) < pos(*is, l.attn.qg.op));
             /* The keys behind the attention's projections, in their own order, and all of them
              * in front of the write that ends the block. */
-            CHECK(pos(*is, l.qsa.op_work) > pos(*is, l.attn.qg.op));
-            CHECK(pos(*is, l.qsa.op_bkey) > pos(*is, l.qsa.op_work));
-            CHECK(pos(*is, l.qsa.op_tail) > pos(*is, l.qsa.op_bkey));
-            CHECK(pos(*is, l.qsa.op_tail) < pos(*is, wr));
+            if (l.qsa.op_wpt) {
+                CHECK(pos(*is, l.qsa.op_wpt) > pos(*is, l.attn.qg.op));
+                CHECK(pos(*is, l.qsa.op_wpt) < pos(*is, wr));
+            } else {
+                CHECK(pos(*is, l.qsa.op_work) > pos(*is, l.attn.qg.op));
+                CHECK(pos(*is, l.qsa.op_bkey) > pos(*is, l.qsa.op_work));
+                CHECK(pos(*is, l.qsa.op_tail) > pos(*is, l.qsa.op_bkey));
+                CHECK(pos(*is, l.qsa.op_tail) < pos(*is, wr));
+            }
         }
         /* A prompt step: the indexer in front of the attention, q|gate in front of k and v. */
-        CHECK(pos(ip, l.qsa.op_tail) > pos(ip, l.qsa.op_work));
-        CHECK(pos(ip, l.qsa.op_tail) < pos(ip, l.attn.qg.op));
+        if (l.qsa.op_wpt) {
+            CHECK(pos(ip, l.qsa.op_tail) > pos(ip, l.qsa.op_wpt));
+            CHECK(pos(ip, l.qsa.op_tail) < pos(ip, l.attn.qg.op));
+        } else {
+            CHECK(pos(ip, l.qsa.op_tail) > pos(ip, l.qsa.op_work));
+            CHECK(pos(ip, l.qsa.op_tail) < pos(ip, l.attn.qg.op));
+        }
         CHECK(pos(ip, l.attn.qg.op) < pos(ip, l.attn.kp.op));
         CHECK(pos(ip, l.attn.kp.op) < pos(ip, l.attn.vp.op));
     }
@@ -2980,8 +2991,13 @@ TEST(a_flash_next_decode_step_orders_its_small_launches) {
         const auto is = run(*k);
         for (const auto& l : m.layers) {
             if (!l.full) continue;
-            CHECK(pos(is, l.qsa.op_work) >= 0);
-            CHECK(pos(is, l.qsa.op_tail) < pos(is, l.attn.kp.op));
+            if (l.qsa.op_wpt) {
+                CHECK(pos(is, l.qsa.op_wpt) >= 0);
+                CHECK(pos(is, l.qsa.op_wpt) < pos(is, l.attn.kp.op));
+            } else {
+                CHECK(pos(is, l.qsa.op_work) >= 0);
+                CHECK(pos(is, l.qsa.op_tail) < pos(is, l.attn.kp.op));
+            }
         }
     }
 }
@@ -3016,7 +3032,7 @@ TEST(qsa_reads_the_exact_host_bound_and_keys_its_side_of_the_exact_bound) {
             const RecOp* o = b.op_of(i.op);
             if (!o) continue;
             if (o->op == "qsa_score") ++s.score;
-            else if (o->op == "qsa_work") ++s.work;
+            else if (o->op == "qsa_work" || o->op == "qsa_work_bkey_tail") ++s.work;
             else if (o->op == "qsa_select") {
                 ++s.select;
                 if (!s.first_sel) s.first_sel = at;
@@ -3862,7 +3878,9 @@ TEST(a_sizing_declare_leaves_the_step_state_alone_and_shrinks_only_rows) {
                     /* Capacities in libr4d's schema (RAD_PROLE_CAPACITY) may shrink: qsa_work
                      * launches as wide as its `page` operand regardless of `work`, and
                      * attn_paged_gate_quant by its block table's rows regardless of `max_seqs`. */
-                    const bool cap = (full.ops[i].op == "qsa_work" && a.key == "work") ||
+                    const bool cap = ((full.ops[i].op == "qsa_work" ||
+                                       full.ops[i].op == "qsa_work_bkey_tail") &&
+                                      a.key == "work") ||
                                      (full.ops[i].op == "attn_paged_gate_quant" &&
                                       a.key == "max_seqs");
                     if (cap && q.ival <= a.ival) continue;
@@ -4923,7 +4941,9 @@ TEST(a_sizing_declare_with_a_vision_tower_is_the_same_graph) {
                     const RecParam& a = full.ops[i].p[k];
                     const RecParam& q = small.ops[i].p[k];
                     if (a.kind == RAD_P_RANGE) continue;
-                    const bool cap = (full.ops[i].op == "qsa_work" && a.key == "work") ||
+                    const bool cap = ((full.ops[i].op == "qsa_work" ||
+                                       full.ops[i].op == "qsa_work_bkey_tail") &&
+                                      a.key == "work") ||
                                      (full.ops[i].op == "attn_paged_gate_quant" &&
                                       a.key == "max_seqs");
                     if (cap && q.ival <= a.ival) continue;
@@ -13039,6 +13059,11 @@ TEST(flashnext_qsa_tail_is_per_layer_state) {
                 CHECK_EQ(o.handle, tail);
                 layers.insert(o.offset);
             }
+    for (const RecIssue* i : issues_of(b, *v[0], "qsa_work_bkey_tail"))
+        if (i->opd.size() > 3 && i->opd[3].kind == RAD_OPK_KV) {
+            CHECK_EQ(i->opd[3].handle, tail);
+            layers.insert(i->opd[3].offset);
+        }
     CHECK(layers == (std::set<int64_t>{ 3, 7 }));
 }
 
@@ -18218,5 +18243,97 @@ TEST(qwen4exp_tail_identity_and_sparse_output_hc) {
         REQUIRE(mx != nullptr);
         CHECK_EQ(mx->n, (int64_t)32);
         unsetenv("RADIANCE_TAIL_IDENTITY");
+    }
+}
+
+/* Guarded qsa_work_bkey_tail: fuses decode/verify QSA key-side to 1 launch, appends op_tail when
+ * max_q > ring - ratio + 1, falls back to stock 3-op path on ckpt_cut (preserving rad_ckpt_snap),
+ * tree verify (spec_parent), and RADIANCE_QSA_FUSED_TAIL=0, and records 0 undeclared ops on
+ * backends without qsa_work_bkey_tail. */
+TEST(qwen4exp_qsa_work_bkey_tail_ckpt_cut_and_toggle) {
+    RadModelMeta meta = qwen4exp_meta();
+    RadBuilder b;
+    declare_qwen4exp(b, meta, 0, 1, 64, 4, 3, 4096);
+    const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+    size_t full = 0;
+    for (const auto& l : m.layers) {
+        if (!l.full) continue;
+        ++full;
+        REQUIRE(l.qsa.op_wpt != 0);
+    }
+    REQUIRE(full > 0);
+
+    auto cnt = [&](const RadCtx& ctx, const char* op) {
+        size_t n = 0;
+        for (const auto& is : ctx.issues)
+            if (const RecOp* o = b.op_of(is.op); o && o->op == op) ++n;
+        return n;
+    };
+
+    /* 1. Decode/verify within alias-free bound (T=4 <= ring-ratio+1=4): 1 op_wpt per layer. */
+    {
+        unsetenv("RADIANCE_QSA_FUSED_TAIL");
+        auto k = kit(b, { 4 }, {});
+        RadCtx ctx = step_qwen4exp(b, &k->b);
+        CHECK_EQ(cnt(ctx, "qsa_work_bkey_tail"), full);
+        CHECK_EQ(cnt(ctx, "qsa_work"), (size_t)0);
+        CHECK_EQ(cnt(ctx, "qsa_block_key"), (size_t)0);
+        CHECK_EQ(cnt(ctx, "qsa_tail_store"), (size_t)0);
+    }
+
+    /* 2. Prefill above alias-free bound (T=32 > 4): op_wpt + op_tail per layer. */
+    {
+        auto k = kit(b, {}, { 32 });
+        RadCtx ctx = step_qwen4exp(b, &k->b);
+        CHECK_EQ(cnt(ctx, "qsa_work_bkey_tail"), full);
+        CHECK_EQ(cnt(ctx, "qsa_tail_store"), full);
+        CHECK_EQ(cnt(ctx, "qsa_work"), (size_t)0);
+    }
+
+    /* 3. Mid-step ckpt_cut: MUST fall back to stock 3-op path with 2x op_tail + rad_ckpt_snap. */
+    {
+        auto k = kit(b, {}, { 32 });
+        int32_t ckcu[3] = { 0, 16, 32 };
+        k->b.ckpt_cut = 16;
+        k->b.ckpt_cu  = ckcu;
+        RadCtx ctx = step_qwen4exp(b, &k->b);
+        CHECK_EQ(cnt(ctx, "qsa_work_bkey_tail"), (size_t)0);
+        CHECK_EQ(cnt(ctx, "qsa_work"), full);
+        CHECK_EQ(cnt(ctx, "qsa_block_key"), full);
+        CHECK_EQ(cnt(ctx, "qsa_tail_store"), 2 * full);
+    }
+
+    /* 4. Tree verify (spec_parent != nullptr): falls back to stock 3-op path. */
+    {
+        auto k = kit(b, { 4 }, {});
+        int32_t sp[4] = { -1, 0, 0, 1 };
+        k->b.spec_parent = sp;
+        RadCtx ctx = step_qwen4exp(b, &k->b);
+        CHECK_EQ(cnt(ctx, "qsa_work_bkey_tail"), (size_t)0);
+        CHECK_EQ(cnt(ctx, "qsa_work"), full);
+        CHECK_EQ(cnt(ctx, "qsa_block_key"), full);
+        CHECK_EQ(cnt(ctx, "qsa_tail_store"), full);
+    }
+
+    /* 5. RADIANCE_QSA_FUSED_TAIL=0 reverts cleanly to stock 3-op path. */
+    {
+        setenv("RADIANCE_QSA_FUSED_TAIL", "0", 1);
+        auto k = kit(b, { 4 }, {});
+        RadCtx ctx = step_qwen4exp(b, &k->b);
+        CHECK_EQ(cnt(ctx, "qsa_work_bkey_tail"), (size_t)0);
+        CHECK_EQ(cnt(ctx, "qsa_work"), full);
+        CHECK_EQ(cnt(ctx, "qsa_block_key"), full);
+        CHECK_EQ(cnt(ctx, "qsa_tail_store"), full);
+        unsetenv("RADIANCE_QSA_FUSED_TAIL");
+    }
+
+    /* 6. Backend without qsa_work_bkey_tail declares cleanly with 0 asked_undeclared. */
+    {
+        RadBuilder b2;
+        b2.undeclared.insert("qsa_work_bkey_tail");
+        declare_qwen4exp(b2, meta, 0, 1, 64, 4, 3, 4096);
+        CHECK(b2.asked_undeclared.empty());
+        for (const auto& l : qwen4exp_fp8::g_model[0].layers)
+            if (l.full) CHECK_EQ(l.qsa.op_wpt, (rad_op)0);
     }
 }

@@ -129,4 +129,37 @@ extern "C" int r4d_shape_dflash_conv_add_rmsnorm(const RadParam* p, int n_p, int
     };
     R4D_PICK(list);
 }
+extern "C" int r4d_shape_qsa_work_bkey_tail(const RadParam* p, int n_p, int operand,
+                                            RadOpdDesc* out) {
+    const int64_t M     = pi(p, n_p, "M"),
+                  n     = pi(p, n_p, "n"),
+                  ratio = pi(p, n_p, "ratio", 4),
+                  ring  = pi(p, n_p, "ring"),
+                  seqs  = pi(p, n_p, "seqs", 1);
+    int64_t       work  = pi(p, n_p, "work", 0);
+    if (M <= 0 || n <= 0 || ratio <= 0 || ring < ratio || seqs <= 0) return RAD_E_UNSUPPORTED;
+    if (work <= 0) work = (M + ratio - 1) / ratio + seqs;
+    const int64_t blocks = work > 0 ? work : 1;
+    const char* mode = nullptr;
+    for (int i = 0; i < n_p; ++i)
+        if (p[i].kind == RAD_P_STR && p[i].key && std::strcmp(p[i].key, "mode") == 0) {
+            mode = p[i].sval; break;
+        }
+    const bool mc = mode && (std::strcmp(mode, "mrope") == 0 || std::strcmp(mode, "imrope") == 0);
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_BF16, M, n),
+        opd_idx(M, 0, M),
+        opd_idx(seqs + 1, 0, M + 1, -1, RAD_OPD_F_IDX_CU),
+        opd((uint32_t)RAD_BF16, seqs, 1, ring, n),
+        opd_idx(seqs, 1, seqs),
+        opd_idx(seqs, blocks, blocks),
+        opd((uint32_t)RAD_F32, n),
+        mc ? opd_idx(3, M, M) : opd_none(),
+        opd_idx(work, 0, blocks),
+        mc ? opd_idx(work, 3, M) : opd_idx(work, 0, M),
+        opd_idx(seqs, 0, blocks + 1),
+        opd((uint32_t)RAD_BF16, blocks, n),
+    };
+    R4D_PICK(list);
+}
 #undef R4D_PICK

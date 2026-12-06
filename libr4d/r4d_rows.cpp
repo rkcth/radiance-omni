@@ -1457,6 +1457,11 @@ static const RadConstraint cDflashConvAddRmsNorm[] = {
     C_GE("group_size", 1), C_LE("group_size", 256),
     C_IN("dtype", "bf16"),
 };
+static const RadConstraint cQsaWorkBkeyTail[] = {
+    C_DIV("n", 128), C_GE("n", 128), C_LE("n", 256),
+    C_GE("ratio", 4), C_LE("ratio", 4),
+    C_IN("dtype", "bf16"),
+};
 /* GLM's split projection only: eight 2048-column chunks of a 4 x 4096 residual. */
 /* Mamba-2 at a 128-wide state (four registers a lane) and heads in rows of 16 (four waves of four
  * rows): Nemotron-H's 64. */
@@ -4260,6 +4265,12 @@ ROW_DEV_NOTUNE("dflash_conv_add_rmsnorm_bf16", "dflash_conv_add_rmsnorm", "dflas
     "bf16 src/delta/base/x/y, f32 or bf16 w",
     R4D_PRIO_ONLY, cDflashConvAddRmsNorm, r4d_rad_dflash_conv_add_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_dflash_conv_add_rmsnorm),
 
+ROW_DEV_NOTUNE("qsa_work_bkey_tail_bf16", "qsa_work_bkey_tail", "attn",
+    "Fused Qwen4 QSA indexer key side: work list, mean/RMSNorm/RoPE block key, and bounded tail store",
+    "n 128 or 256, ratio 4, even rotary_dim <= n, mode neox/mrope/imrope, optional YaRN",
+    "bf16 raw keys and tail state, f32/bf16 k_norm gain, i32 tables, bf16 block-key cache",
+    R4D_PRIO_ONLY, cQsaWorkBkeyTail, r4d_rad_qsa_work_bkey_tail, nullptr, nullptr, nullptr, r4d_shape_qsa_work_bkey_tail),
+
 
 /* ---------------------------------------------------------------------------- all-reduce ----
  * The two-shot rows outrank the one-shots (see the all-reduce constraints above). */
@@ -5617,6 +5628,7 @@ extern "C" int rad_kernel_chain(int i) {
          * convolution and the verify-height reductions */
                 "gemm_fp8a8_nt_m16", "gemm_i8a8_nt_m16", "quant_act_fp8", "quant_act_fp8_g32", "rmsnorm_bf16",
                 "add_rmsnorm_bf16", "dflash_conv_had_quant_i8g_bf16", "dflash_conv_add_rmsnorm_bf16",
+                "qsa_work_bkey_tail_bf16",
         /* several int8 linears in one K-parallel launch (gemm_nt_q_multi) */
         "gemm_i8a8_multi_m16",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,
