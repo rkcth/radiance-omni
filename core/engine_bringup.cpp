@@ -1754,17 +1754,16 @@ int Engine::declare() {
         rad::omni::AutoPolicyContext actx{};
         actx.tp = cfg_.tp > 0 ? cfg_.tp : 1;
         actx.p2p_ok = p2p_measured_ >= 0 ? (p2p_measured_ == 1) : (cfg_.p2p != RAD_P2P_OFF);
+        const char* be_name = device_backend_name();
+        actx.device_backend = (be_name && *be_name) ? be_name : "unknown";
         const std::vector<int> cards = rank_devices();
+        actx.n_cards = (int)cards.size();
         int64_t min_vram = 0;
         for (int dev : cards) {
             RadDeviceProps dp{};
             if (rad_dev_props(dev, &dp) < 0) continue;
             if (actx.gpu_arch.empty()) {
                 actx.gpu_arch = dp.arch[0] ? dp.arch : (dp.is_host_backend ? "host" : "unknown");
-                if (dp.is_host_backend)                      actx.device_backend = "host";
-                else if (actx.gpu_arch.rfind("gfx", 0) == 0) actx.device_backend = "aql";
-                else if (actx.gpu_arch.rfind("sm_", 0) == 0) actx.device_backend = "cuda";
-                else                                         actx.device_backend = "unknown";
             }
             if (dp.vram_bytes > 0 && (min_vram == 0 || dp.vram_bytes < min_vram))
                 min_vram = dp.vram_bytes;
@@ -1772,6 +1771,23 @@ int Engine::declare() {
         actx.min_card_vram_bytes = min_vram;
         const int64_t host_avail = meminfo_bytes("MemAvailable");
         actx.host_mem_avail_bytes = host_avail > 0 ? host_avail : 0;
+
+        auto has_device_op = [&](const char* op_name, const char* row_substr = nullptr) -> bool {
+            if (!reg_) return false;
+            const auto* rows = reg_->rows_for(op_name);
+            if (!rows) return false;
+            for (const KernelRow* r : *rows) {
+                if (!r || !r->info) continue;
+                if (r->info->domain != RAD_DOMAIN_DEVICE || !reg_->row_runs_on_device(*r)) continue;
+                if (row_substr && (!r->info->name || std::strstr(r->info->name, row_substr) == nullptr))
+                    continue;
+                return true;
+            }
+            return false;
+        };
+        actx.has_hc_wread_kernel = has_device_op("hc_write_read");
+        actx.has_spechub_device  = has_device_op("mtp_couple_propose");
+        actx.has_moe_iqr_kernel  = has_device_op("moe_gemm_q", "moe_gemm_iqr");
 
         actx.model_arch = meta_.arch_id ? meta_.arch_id : "";
         actx.is_omni_container = (omni_ != nullptr);
@@ -1785,42 +1801,61 @@ int Engine::declare() {
             if (dkvh <= 0)
                 dkvh = rad_meta_geti(&meta_, "draft.text_config.num_key_value_heads", 0);
             actx.dflash2_kv_heads = (int)dkvh;
+
+            /* DFlash2 fused gated_had_quant_i8g fires only for rotated-int8 DFlash2 weights
+             * when a loaded device library provides gated_had_quant_i8g. */
+            if (has_device_op("gated_had_quant_i8g")) {
+                auto enc_is_w8h = [](const RadEncoding& enc) -> bool {
+                    return enc.n_planes >= 1 && enc.plane[0].dtype == RAD_I8 &&
+                           std::strncmp(enc.transform, "fwht", 4) == 0;
+                };
+                for (const char* fc_name : { "dflash.fc.weight", "draft.fc.weight" }) {
+                    if (side_) {
+                        if (const RadFileEntry* e = side_->find(fc_name)) {
+                            actx.has_dflash2_act_i8 = enc_is_w8h(side_->encoding(*e));
+                            break;
+                        }
+                    }
+                    if (file_) {
+                        if (const RadFileEntry* e = file_->find(fc_name)) {
+                            actx.has_dflash2_act_i8 = enc_is_w8h(file_->encoding(*e));
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
         actx.has_hc = (model_hc_streams(meta_) > 1);
+        actx.hc_dtype = rad::omni::HcDtype::Unknown;
         if (actx.has_hc) {
-            static const char* const kHcProbeNames[] = {
-                "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
-                "model.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
-                "blk.0.hc_attn_down.weight",
+            auto classify_dt = [](uint32_t dt) -> rad::omni::HcDtype {
+                if (dt == RAD_BF16)   return rad::omni::HcDtype::Bf16;
+                if (dt == RAD_F8E4M3) return rad::omni::HcDtype::E4m3;
+                return rad::omni::HcDtype::Unknown;
             };
-            bool found_hc_dt = false;
-            for (const char* wname : kHcProbeNames) {
+            for (const char* wname : rad::omni::hc_probe_weight_names()) {
                 if (side_) {
                     if (const RadFileEntry* e = side_->find(wname)) {
                         const RadEncoding& enc = side_->encoding(*e);
-                        actx.has_bf16_hc = (enc.n_planes > 0 && enc.plane[0].dtype == RAD_BF16);
-                        found_hc_dt = true;
-                        break;
+                        if (enc.n_planes > 0) actx.hc_dtype = classify_dt(enc.plane[0].dtype);
+                        if (actx.hc_dtype != rad::omni::HcDtype::Unknown) break;
                     }
                 }
                 if (file_) {
                     if (const RadFileEntry* e = file_->find(wname)) {
                         const RadEncoding& enc = file_->encoding(*e);
-                        actx.has_bf16_hc = (enc.n_planes > 0 && enc.plane[0].dtype == RAD_BF16);
-                        found_hc_dt = true;
-                        break;
+                        if (enc.n_planes > 0) actx.hc_dtype = classify_dt(enc.plane[0].dtype);
+                        if (actx.hc_dtype != rad::omni::HcDtype::Unknown) break;
                     }
                 }
                 if (ckpt_) {
                     if (const SrcTensor* t = ckpt_->find(wname)) {
-                        actx.has_bf16_hc = (t->rad_dtype == RAD_BF16);
-                        found_hc_dt = true;
-                        break;
+                        actx.hc_dtype = classify_dt(t->rad_dtype);
+                        if (actx.hc_dtype != rad::omni::HcDtype::Unknown) break;
                     }
                 }
             }
-            if (!found_hc_dt) actx.has_bf16_hc = false;
         }
 
         actx.probe = arch_probe_;
@@ -1995,7 +2030,9 @@ int Engine::declare() {
                  "history when its last %d token(s) recur (path score >= %.2f); the head drafts %d "
                  "round(s), the verify window is %d", cfg_.draft_suffix_max, cfg_.draft_suffix_min_match,
                  (double)cfg_.draft_suffix_min_score, cfg_.n_spec_head, window);
-        decide("draft suffix", "on", "--draft-suffix on");
+        const auto gsuf = cfg_.given.find("--draft-suffix");
+        decide("draft suffix", "on",
+               gsuf != cfg_.given.end() ? gsuf->second : std::string("--draft-suffix on"));
     }
     /* The audio encoder's pass: the plugin's longest clip, when the model file carries an audio
      * encoder (`radiance.encoder` names one) and the deployment is not text-only. */

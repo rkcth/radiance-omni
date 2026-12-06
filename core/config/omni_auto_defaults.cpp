@@ -35,24 +35,35 @@ const char* default_source_name(DefaultSource s) {
     return "base-default";
 }
 
+const std::vector<const char*>& hc_probe_weight_names() {
+    /* Canonical .rad/.omni names written by HyperConn::declare() first, followed by
+     * direct HuggingFace safetensors and GGUF checkpoint names. */
+    static const std::vector<const char*> kNames = {
+        "blk.0.attn_hc_down.weight",
+        "blk.0.ffn_hc_down.weight",
+        "output_hc_down.weight",
+        "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+        "model.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+        "blk.0.hc_attn_down.weight",
+    };
+    return kNames;
+}
+
 namespace {
 
-/* Lookup an environment variable via test callback or std::getenv. */
-const char* get_env(const EnvLookup& env_fn, const char* name) {
+/* Raw environment lookup preserving nullptr (unset) vs "" (empty string), matching std::getenv. */
+const char* get_env_raw(const EnvLookup& env_fn, const char* name) {
     if (!name || !*name) return nullptr;
-    const char* v = env_fn ? env_fn(name) : std::getenv(name);
-    return (v && *v) ? v : nullptr;
+    return env_fn ? env_fn(name) : std::getenv(name);
 }
 
-/* Parse standard 0/1/off/on/false/true env var toggle. Returns -1 when unset or unrecognized. */
-int parse_env_tri(const char* v) {
-    if (!v || !*v) return -1;
-    std::string s(v);
-    for (char& ch : s) ch = (char)std::tolower((unsigned char)ch);
-    if (s == "1" || s == "on" || s == "true" || s == "yes") return 1;
-    if (s == "0" || s == "off" || s == "false" || s == "no") return 0;
-    return -1;
-}
+/* Exact consumer predicates matching kernel/runtime C++ code line-for-line:
+ *   - Default-ON =0 toggles (dispatch.cpp, aql.cpp, ctx.cpp, spechub/exports.cpp,
+ *     r4d_moe_iqr.hip, rad_block_dflash2.h, rad_block_hc.h): disabled ONLY on exact "0".
+ *   - Default-OFF =1 toggles (qwen4exp_fp8.cpp RADIANCE_DF2_REPL, rad_block_hc.h
+ *     RADIANCE_HC_QUANT_E4M3): enabled ONLY on exact "1". */
+bool env_is_exact_zero(const char* e) { return e && e[0] == '0' && !e[1]; }
+bool env_is_exact_one(const char* e)  { return e && e[0] == '1' && !e[1]; }
 
 /* Distinguish an explicit operator-supplied option from provenance tags written by Omni itself. */
 bool has_user_flag(const Config& cfg, const char* flag) {
@@ -61,11 +72,13 @@ bool has_user_flag(const Config& cfg, const char* flag) {
     return it->second.rfind("omni-auto", 0) != 0;
 }
 
-/* Sanitize short identifier strings in context so no path separator ever enters /server_info. */
+/* Sanitize short identifier strings in context so no path separator or control byte ever enters
+ * /server_info or logs. */
 std::string safe_label(const std::string& raw, const char* fallback) {
     if (raw.empty()) return fallback;
-    if (raw.find('/') != std::string::npos || raw.find('\\') != std::string::npos)
-        return fallback;
+    for (unsigned char ch : raw) {
+        if (ch == '/' || ch == '\\' || ch < 0x20 || ch >= 0x7f) return fallback;
+    }
     return raw;
 }
 
@@ -80,17 +93,15 @@ bool is_rdna4_arch(const std::string& gpu_arch) {
     return gpu_arch.rfind("gfx12", 0) == 0;
 }
 
-std::string drafter_label(const AutoPolicyContext& ctx, const Config& cfg) {
+std::string drafter_label(const AutoPolicyContext& ctx, int effective_n_spec) {
     if (ctx.has_dflash2) {
-        const int d = cfg.n_spec > 0 ? cfg.n_spec
-                                     : (ctx.probe.draft_depth > 0 ? ctx.probe.draft_depth : 0);
-        return d > 0 ? ("DFlash2 d=" + std::to_string(d)) : "DFlash2";
+        return effective_n_spec > 0 ? ("DFlash2 d=" + std::to_string(effective_n_spec)) : "DFlash2";
     }
     if (ctx.probe.draft_depth > 0) {
-        const int d = cfg.n_spec > 0 ? cfg.n_spec : ctx.probe.draft_depth;
+        if (effective_n_spec <= 0) return "off";
         if (ctx.probe.draft_depth_fixed)
-            return "block d=" + std::to_string(d);
-        return "serial-MTP d=" + std::to_string(d);
+            return "block d=" + std::to_string(effective_n_spec);
+        return "serial-MTP d=" + std::to_string(effective_n_spec);
     }
     return "none";
 }
@@ -102,44 +113,25 @@ std::string drafter_kind_only(const AutoPolicyContext& ctx) {
     return "none";
 }
 
-/* Declarative descriptor for read-only Bucket A kernel/runtime env defaults that already default
- * ON in core/kernels. Reflecting them accurately in resolved_defaults keeps logs and /server_info
- * 100% consistent without ever overriding an explicit user env var. */
-struct EnvDefaultSpec {
-    const char* key;
-    const char* env_var;
-    const char* alt_env_var;  /* optional secondary env var (e.g. RADIANCE_HC_WRITE_READ) */
-    const char* opt_out_hint;
-    const char* reason;
-};
-
-constexpr EnvDefaultSpec kCoreLosslessEnvDefaults[] = {
-    { "spechub-chain",  "RADIANCE_SPECHUB_CHAIN",  nullptr, "RADIANCE_SPECHUB_CHAIN=0",
-      "chained spechub coupling/verify ops (bit-exact)" },
-    { "ctx-coalesce",   "RADIANCE_CTX_COALESCE",   nullptr, "RADIANCE_CTX_COALESCE=0",
-      "coalesced Ctx::play_pass replay (-7 us/step, bit-exact)" },
-    { "tier-throttle",  "RADIANCE_TIER_THROTTLE",  nullptr, "RADIANCE_TIER_THROTTLE=0",
-      "every-2-step steady-decode heat balance (-13..-15 us/step, bit-exact)" },
-};
-
-void record_env_default_on(const EnvDefaultSpec& spec,
-                           const EnvLookup& env_fn,
-                           ResolvedDefaults* out) {
-    const char* raw = get_env(env_fn, spec.env_var);
-    if (!raw && spec.alt_env_var) raw = get_env(env_fn, spec.alt_env_var);
-    const int tri = parse_env_tri(raw);
-
+/* Record a default-ON kernel/runtime env toggle whose real consumer checks exact "0" to disable. */
+void record_exact_zero_default_on(const char* key,
+                                  const char* env_var,
+                                  const char* opt_out_hint,
+                                  const char* reason,
+                                  const EnvLookup& env_fn,
+                                  ResolvedDefaults* out) {
+    const char* raw = get_env_raw(env_fn, env_var);
     ResolvedDefault e;
-    e.key          = spec.key;
+    e.key          = key;
     e.base_value   = "on";
-    e.opt_out_hint = spec.opt_out_hint;
-    e.reason       = spec.reason;
-    if (tri == 0) {
+    e.opt_out_hint = opt_out_hint;
+    e.reason       = reason;
+    if (env_is_exact_zero(raw)) {
         e.value             = "off";
         e.source            = DefaultSource::OptOut;
         e.changed_from_base = true;
-        e.reason            = std::string("disabled via ") + spec.opt_out_hint;
-    } else if (tri == 1) {
+        e.reason            = std::string("disabled via ") + opt_out_hint;
+    } else if (env_is_exact_one(raw)) {
         e.value             = "on";
         e.source            = DefaultSource::LegacyOptinIgnored;
         e.changed_from_base = false;
@@ -151,7 +143,11 @@ void record_env_default_on(const EnvDefaultSpec& spec,
     out->entries.push_back(std::move(e));
 }
 
-/* ---- Wave-1 Rule: <think>-deferred reasoner grammar (Bucket A1) ---- */
+/* ---- Wave-1 Rule: <think>-deferred reasoner grammar (Bucket A1) ----
+ * Note: Pre-policy base behavior (and -DRAD_OMNI_ONLY=OFF) already has <think>-deferred grammar
+ * enabled by default; formalizing it here adds explicit opt-out (--no-defer-think-grammar /
+ * YAML defer-think-grammar: false) and keeps --no-omni-defaults 100% consistent with
+ * -DRAD_OMNI_ONLY=OFF. */
 void resolve_defer_think_grammar(bool master_disabled, Config* cfg, ResolvedDefaults* out) {
     const bool user_no  = has_user_flag(*cfg, "--no-defer-think-grammar");
     const bool user_pos = has_user_flag(*cfg, "--defer-think-grammar");
@@ -159,47 +155,44 @@ void resolve_defer_think_grammar(bool master_disabled, Config* cfg, ResolvedDefa
 
     ResolvedDefault e;
     e.key          = "defer-think-grammar";
-    e.base_value   = "off";
+    e.base_value   = "on";
     e.opt_out_hint = "--no-defer-think-grammar";
 
     if (user_any && !cfg->defer_think_grammar) {
         e.value             = "off";
         e.source            = DefaultSource::OptOut;
         e.reason            = "explicitly disabled by user (--no-defer-think-grammar / defer-think-grammar: false)";
-        e.changed_from_base = false;
-    } else if (user_any && cfg->defer_think_grammar) {
-        e.value = "on";
-        if (!master_disabled) {
-            e.source = DefaultSource::LegacyOptinIgnored;
-            e.reason = "already default ON in Omni (-87% GBNF mask walks during <think>, 0 KL drift)";
-        } else {
-            e.source = DefaultSource::UserOverride;
-            e.reason = "explicitly enabled by user while --no-omni-defaults is active";
-        }
         e.changed_from_base = true;
+    } else if (user_any && cfg->defer_think_grammar) {
+        e.value             = "on";
+        e.source            = DefaultSource::LegacyOptinIgnored;
+        e.reason            = "already default ON (-87% GBNF mask walks during <think>, 0 KL drift)";
+        e.changed_from_base = false;
     } else if (master_disabled) {
-        cfg->defer_think_grammar = false;
-        e.value                  = "off";
-        e.source                 = DefaultSource::OptOut;
-        e.reason                 = "reverted to stock eager grammar via --no-omni-defaults";
+        cfg->defer_think_grammar = true;
+        e.value                  = "on";
+        e.source                 = DefaultSource::BaseDefault;
+        e.reason                 = "base default ON (matches -DRAD_OMNI_ONLY=OFF; use --no-defer-think-grammar to disable)";
         e.changed_from_base      = false;
     } else {
         cfg->defer_think_grammar = true;
         e.value                  = "on";
         e.source                 = DefaultSource::DefaultOn;
         e.reason                 = "-87% GBNF mask walks during <think>, 0 KL drift, 6/6 bit-exact";
-        e.changed_from_base      = true;
+        e.changed_from_base      = false;
     }
     out->entries.push_back(std::move(e));
 }
 
 /* ---- Wave-1 Rule: Qwen4 Serial MTP optimal operating point (Bucket B3) ----
- * Fires ONLY when:
- *   - !master_disabled
- *   - model_arch == "qwen4exp"
- *   - serial MTP drafter present (!has_dflash2 && probe.draft_depth > 0 && !probe.draft_depth_fixed)
- *   - non-deterministic, non-KLD, non-calib, compatible verify/window modes
- *   - user did NOT explicitly configure drafting (or explicitly opted out of suffix / speculation). */
+ * Empirical basis (DRAFTING_FLAGS_ISOLATED_AB_R9700.md, isolated 0/A/B/A+B on Qwen4-35B-A3B
+ * serial MTP): d=2 + draft-suffix on + draft-suffix-max=6 unanimously beats standalone d=3
+ * across c=1/2/4/8 and T=0.0/T=0.6 (+10.4%/+13.0% c=1, +7.9%/+8.4% c=8, +39.6% file_edit)
+ * with 8/8 bit-exact greedy parity (max=6 avoids M=8 tile tie-break).
+ *
+ * Strict user-override rule: fires ONLY when user did NOT pass any explicit drafting
+ * configuration (--num-speculative-tokens auto is treated as unset, NOT an override).
+ * If user explicitly configured any drafting knob, ZERO drafting fields are mutated! */
 void resolve_qwen4_serial_mtp(const AutoPolicyContext& ctx,
                               bool master_disabled,
                               Config* cfg,
@@ -212,10 +205,14 @@ void resolve_qwen4_serial_mtp(const AutoPolicyContext& ctx,
     if (!is_qwen4_serial_mtp) return;
 
     const std::string base_nspec = std::to_string(ctx.probe.draft_depth);
-    const bool user_nspec      = has_user_flag(*cfg, "--num-speculative-tokens");
-    const bool user_suffix     = has_user_flag(*cfg, "--draft-suffix");
-    const bool user_suffix_max = has_user_flag(*cfg, "--draft-suffix-max");
+    const bool user_nspec_flag     = has_user_flag(*cfg, "--num-speculative-tokens");
+    /* --num-speculative-tokens auto sets n_spec = -1 and must NOT block auto-policy. */
+    const bool user_nspec_explicit = user_nspec_flag && cfg->n_spec >= 0;
+    const bool user_suffix         = has_user_flag(*cfg, "--draft-suffix");
+    const bool user_suffix_max     = has_user_flag(*cfg, "--draft-suffix-max");
     const bool user_draft_other =
+        has_user_flag(*cfg, "--draft-suffix-min-match") ||
+        has_user_flag(*cfg, "--draft-suffix-min-score") ||
         has_user_flag(*cfg, "--draft-depth") ||
         has_user_flag(*cfg, "--draft-window") ||
         has_user_flag(*cfg, "--draft-verify") ||
@@ -226,16 +223,20 @@ void resolve_qwen4_serial_mtp(const AutoPolicyContext& ctx,
         cfg->deterministic || cfg->kld() || cfg->calib() ||
         cfg->spec_ngram > 0 || cfg->draft_verify_block ||
         cfg->draft_window != DraftWindow::Fixed ||
-        (!user_nspec && cfg->n_spec == 0);
+        ctx.probe.tree_pays != 0 ||
+        (!user_nspec_flag && cfg->n_spec == 0);
 
-    const bool user_opted_out_spec = user_nspec && cfg->n_spec == 0;
-    const bool user_opted_out_suffix = user_suffix && !cfg->draft_suffix;
-    /* Respect explicit manual drafting config (e.g. --num-speculative-tokens 3 alone). */
-    const bool user_manual_draft =
-        user_draft_other || user_opted_out_spec || user_opted_out_suffix ||
-        (user_nspec && !user_suffix);
+    const bool user_exact_legacy_bundle =
+        !user_draft_other &&
+        user_nspec_explicit && cfg->n_spec == 2 &&
+        user_suffix && cfg->draft_suffix &&
+        user_suffix_max && cfg->draft_suffix_max == 6;
 
-    const bool auto_eligible = !master_disabled && !mode_blocks_suffix && !user_manual_draft;
+    const bool user_configured_drafting =
+        user_draft_other || user_nspec_explicit || user_suffix || user_suffix_max;
+
+    const bool policy_active = !master_disabled && !mode_blocks_suffix;
+    const bool auto_apply    = policy_active && !user_configured_drafting;
 
     /* 1. num-speculative-tokens */
     {
@@ -243,12 +244,12 @@ void resolve_qwen4_serial_mtp(const AutoPolicyContext& ctx,
         e.key          = "num-speculative-tokens";
         e.base_value   = base_nspec;
         e.opt_out_hint = "--num-speculative-tokens " + base_nspec;
-        if (user_nspec) {
-            e.value = cfg->n_spec < 0 ? base_nspec : std::to_string(cfg->n_spec);
+        if (user_nspec_explicit) {
+            e.value = std::to_string(cfg->n_spec);
             if (cfg->n_spec == 0) {
                 e.source = DefaultSource::OptOut;
                 e.reason = "speculation explicitly disabled by user";
-            } else if (auto_eligible && cfg->n_spec == 2) {
+            } else if (policy_active && user_exact_legacy_bundle) {
                 e.source = DefaultSource::LegacyOptinIgnored;
                 e.reason = "matches Qwen4 serial MTP optimal point (d=2 + suffix max=6)";
             } else {
@@ -256,7 +257,7 @@ void resolve_qwen4_serial_mtp(const AutoPolicyContext& ctx,
                 e.reason = "explicit user drafting depth";
             }
             e.changed_from_base = (e.value != e.base_value);
-        } else if (auto_eligible) {
+        } else if (auto_apply) {
             cfg->n_spec = 2;
             cfg->given["--num-speculative-tokens"] = "omni-auto (qwen4 serial MTP)";
             e.value             = "2";
@@ -268,7 +269,9 @@ void resolve_qwen4_serial_mtp(const AutoPolicyContext& ctx,
             e.source            = master_disabled ? DefaultSource::OptOut : DefaultSource::BaseDefault;
             e.reason            = master_disabled
                                       ? "reverted to drafter operating point via --no-omni-defaults"
-                                      : "drafter operating point";
+                                      : (user_configured_drafting
+                                             ? "kept at drafter operating point (user configured drafting explicitly)"
+                                             : "drafter operating point");
             e.changed_from_base = false;
         }
         out->entries.push_back(std::move(e));
@@ -280,20 +283,21 @@ void resolve_qwen4_serial_mtp(const AutoPolicyContext& ctx,
         e.key          = "draft-suffix";
         e.base_value   = "off";
         e.opt_out_hint = "--draft-suffix off";
-        if (user_opted_out_suffix) {
+        if (user_suffix && !cfg->draft_suffix) {
             e.value             = "off";
             e.source            = DefaultSource::OptOut;
             e.reason            = "explicitly disabled by user (--draft-suffix off)";
             e.changed_from_base = false;
         } else if (user_suffix && cfg->draft_suffix) {
             e.value             = "on";
-            e.source            = auto_eligible ? DefaultSource::LegacyOptinIgnored
-                                                : DefaultSource::UserOverride;
-            e.reason            = auto_eligible
-                                      ? "already enabled by Qwen4 serial MTP policy (+39.6% file_edit, bit-exact)"
+            e.source            = (policy_active && user_exact_legacy_bundle)
+                                      ? DefaultSource::LegacyOptinIgnored
+                                      : DefaultSource::UserOverride;
+            e.reason            = (policy_active && user_exact_legacy_bundle)
+                                      ? "matches Qwen4 serial MTP policy (+39.6% file_edit, bit-exact)"
                                       : "explicitly enabled by user";
             e.changed_from_base = true;
-        } else if (auto_eligible) {
+        } else if (auto_apply) {
             cfg->draft_suffix = true;
             cfg->given["--draft-suffix"] = "omni-auto (qwen4 serial MTP)";
             e.value             = "on";
@@ -305,8 +309,9 @@ void resolve_qwen4_serial_mtp(const AutoPolicyContext& ctx,
             e.source            = master_disabled ? DefaultSource::OptOut : DefaultSource::BaseDefault;
             e.reason            = master_disabled
                                       ? "disabled via --no-omni-defaults"
-                                      : (user_manual_draft ? "kept off because user configured drafting explicitly"
-                                                           : "inactive for current execution mode");
+                                      : (user_configured_drafting
+                                             ? "kept off because user configured drafting explicitly"
+                                             : "inactive for current execution mode");
             e.changed_from_base = false;
         }
         out->entries.push_back(std::move(e));
@@ -320,7 +325,7 @@ void resolve_qwen4_serial_mtp(const AutoPolicyContext& ctx,
         e.opt_out_hint = "--draft-suffix-max 7";
         if (user_suffix_max) {
             e.value = std::to_string(cfg->draft_suffix_max);
-            if (auto_eligible && cfg->draft_suffix_max == 6) {
+            if (policy_active && user_exact_legacy_bundle) {
                 e.source = DefaultSource::LegacyOptinIgnored;
                 e.reason = "matches Qwen4 serial MTP policy (max=6 avoids M=8 tile tie-break)";
             } else {
@@ -328,7 +333,7 @@ void resolve_qwen4_serial_mtp(const AutoPolicyContext& ctx,
                 e.reason = "explicit user suffix length";
             }
             e.changed_from_base = (e.value != e.base_value);
-        } else if (auto_eligible) {
+        } else if (auto_apply) {
             cfg->draft_suffix_max = 6;
             cfg->given["--draft-suffix-max"] = "omni-auto (qwen4 serial MTP)";
             e.value             = "6";
@@ -402,91 +407,139 @@ void resolve_dflash2_wave2_placeholder(const AutoPolicyContext& ctx,
     }
 }
 
-/* ---- Lossless Hardware / Kernel Env Defaults & Auto-Gates (Read-Only Reflection) ---- */
+/* ---- Lossless Hardware / Kernel Env Defaults & Auto-Gates (Read-Only Reflection) ----
+ * Every env check below mirrors its real kernel/runtime consumer 1:1 (exact "0", exact "1",
+ * atoi != 0, logical-AND for WREAD + WRITE_READ) and gates emission on actual backend/model
+ * applicability so no feature is ever reported ON where it cannot execute. */
 void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
                                     const Config& cfg,
                                     const EnvLookup& env_fn,
                                     ResolvedDefaults* out) {
-    /* 1. AQL Chained Launches (Bucket A9) */
+    const int eff_spec = cfg.n_spec >= 0 ? cfg.n_spec
+                                         : (ctx.probe.draft_depth > 0 ? ctx.probe.draft_depth : 0);
+    const bool backend_is_aql = (ctx.device_backend == "aql");
+    const bool is_rdna4       = is_rdna4_arch(ctx.gpu_arch);
+
+    /* 1. AQL Chained Launches (core/device/dispatch.cpp:1006: exact "0" disables) */
+    bool aql_chain_active = false;
     {
-        const int tri = parse_env_tri(get_env(env_fn, "RADIANCE_AQL_CHAIN"));
-        const int eff_spec = cfg.n_spec >= 0 ? cfg.n_spec
-                                             : (ctx.probe.draft_depth > 0 ? ctx.probe.draft_depth : 0);
+        const char* raw = get_env_raw(env_fn, "RADIANCE_AQL_CHAIN");
+        const bool env_off = env_is_exact_zero(raw);
         const bool pays = (ctx.probe.chain_pays == RAD_CHAIN_ALWAYS) ||
                           (eff_spec > 0 && ctx.probe.chain_pays != RAD_CHAIN_NONE);
-        const bool backend_chains = (ctx.device_backend == "aql");
 
         ResolvedDefault e;
         e.key          = "aql-chain";
-        e.base_value   = (pays && backend_chains) ? "on" : "off";
+        e.base_value   = (pays && backend_is_aql) ? "on" : "off";
         e.opt_out_hint = "RADIANCE_AQL_CHAIN=0";
-        if (tri == 0) {
+        if (env_off) {
             e.value             = "off";
             e.source            = DefaultSource::OptOut;
             e.reason            = "disabled via RADIANCE_AQL_CHAIN=0";
             e.changed_from_base = (e.base_value != "off");
-        } else if (pays && backend_chains) {
+        } else if (pays && backend_is_aql) {
+            aql_chain_active    = true;
             e.value             = "on";
-            e.source            = (tri == 1) ? DefaultSource::LegacyOptinIgnored : DefaultSource::AutoHw;
+            e.source            = env_is_exact_one(raw) ? DefaultSource::LegacyOptinIgnored
+                                                        : DefaultSource::AutoHw;
             e.reason            = "AQL chained launches where architecture plugin measured a gain";
             e.changed_from_base = false;
         } else {
             e.value             = "off";
             e.source            = DefaultSource::BaseDefault;
-            e.reason            = backend_chains ? "model plugin did not mark chain_pays active"
+            e.reason            = backend_is_aql ? "model plugin did not mark chain_pays active"
                                                  : "device backend does not use AQL chaining";
             e.changed_from_base = false;
         }
         out->entries.push_back(std::move(e));
     }
 
-    /* 2. AQL Host Epoch (when on AQL backend or explicitly set) */
-    if (ctx.device_backend == "aql" || get_env(env_fn, "RADIANCE_AQL_HOST_EPOCH") != nullptr) {
-        constexpr EnvDefaultSpec kHostEpoch = {
-            "aql-host-epoch", "RADIANCE_AQL_HOST_EPOCH", nullptr,
-            "RADIANCE_AQL_HOST_EPOCH=0",
-            "skips redundant host epoch bump on AQL queues (-10..-16 us/step, bit-exact)"
-        };
-        record_env_default_on(kHostEpoch, env_fn, out);
+    /* 2. AQL Host Epoch (core/device/aql.cpp:1752: exact "0" disables; AQL backend only) */
+    if (backend_is_aql || get_env_raw(env_fn, "RADIANCE_AQL_HOST_EPOCH") != nullptr) {
+        record_exact_zero_default_on(
+            "aql-host-epoch", "RADIANCE_AQL_HOST_EPOCH", "RADIANCE_AQL_HOST_EPOCH=0",
+            "skips redundant host epoch bump on AQL queues (-10..-16 us/step, bit-exact)",
+            env_fn, out);
     }
 
-    /* 3. Core always-on lossless runtime toggles */
-    for (const EnvDefaultSpec& spec : kCoreLosslessEnvDefaults)
-        record_env_default_on(spec, env_fn, out);
+    /* 3. Coalesced Ctx::play_pass (core/runtime/ctx.cpp:1388: exact "0" disables; all backends) */
+    record_exact_zero_default_on(
+        "ctx-coalesce", "RADIANCE_CTX_COALESCE", "RADIANCE_CTX_COALESCE=0",
+        "coalesced Ctx::play_pass replay (-7 us/step, bit-exact)",
+        env_fn, out);
 
-    /* 4. RDNA4 2-tile IQR MoE decode (on gfx12* or when env explicitly set) */
-    if (is_rdna4_arch(ctx.gpu_arch) || get_env(env_fn, "RADIANCE_MOE_IQR_RTB2") != nullptr) {
-        constexpr EnvDefaultSpec kRtb2 = {
-            "moe-iqr-rtb2", "RADIANCE_MOE_IQR_RTB2", nullptr,
-            "RADIANCE_MOE_IQR_RTB2=0",
-            "2-tile moe_iqr decode on RDNA4 (-15 us/step, bit-exact)"
-        };
-        record_env_default_on(kRtb2, env_fn, out);
+    /* 4. Steady-decode tier throttle (core/engine.cpp:1425: !e || std::atoi(e) != 0) */
+    {
+        const char* raw = get_env_raw(env_fn, "RADIANCE_TIER_THROTTLE");
+        const bool on = (!raw || std::atoi(raw) != 0);
+        ResolvedDefault e;
+        e.key          = "tier-throttle";
+        e.base_value   = "on";
+        e.opt_out_hint = "RADIANCE_TIER_THROTTLE=0";
+        if (!on) {
+            e.value             = "off";
+            e.source            = DefaultSource::OptOut;
+            e.changed_from_base = true;
+            e.reason            = "disabled via RADIANCE_TIER_THROTTLE (atoi == 0)";
+        } else if (raw != nullptr) {
+            e.value             = "on";
+            e.source            = DefaultSource::LegacyOptinIgnored;
+            e.changed_from_base = false;
+            e.reason            = "every-2-step steady-decode heat balance (-13..-15 us/step, bit-exact)";
+        } else {
+            e.value             = "on";
+            e.source            = DefaultSource::DefaultOn;
+            e.changed_from_base = false;
+            e.reason            = "every-2-step steady-decode heat balance (-13..-15 us/step, bit-exact)";
+        }
+        out->entries.push_back(std::move(e));
     }
 
-    /* 5. DFlash2 fused activation quant (RADIANCE_DF2_ACT_Q=1) */
-    if (ctx.has_dflash2 || get_env(env_fn, "RADIANCE_DF2_ACT_Q") != nullptr) {
-        constexpr EnvDefaultSpec kDf2ActQ = {
-            "df2-act-q", "RADIANCE_DF2_ACT_Q", nullptr,
-            "RADIANCE_DF2_ACT_Q=0",
-            "fused gated_had_quant_i8g in DFlash2 (-32..-40 us/step, 0 B VRAM, bit-exact)"
-        };
-        record_env_default_on(kDf2ActQ, env_fn, out);
+    /* 5. Chained spechub kernels (plugin/spechub/exports.cpp:56: exact "0" disables; active only
+     * on AQL chaining + device spechub plugin + speculative/coupled decoding) */
+    if ((backend_is_aql && aql_chain_active && ctx.has_spechub_device &&
+         (cfg.draft_coupling || eff_spec > 0)) ||
+        get_env_raw(env_fn, "RADIANCE_SPECHUB_CHAIN") != nullptr) {
+        record_exact_zero_default_on(
+            "spechub-chain", "RADIANCE_SPECHUB_CHAIN", "RADIANCE_SPECHUB_CHAIN=0",
+            "chained spechub coupling/verify ops on AQL (bit-exact)",
+            env_fn, out);
     }
 
-    /* 6. DFlash2 layer replication topology gate (RADIANCE_DF2_REPL=0 on TP<=2) */
-    if ((ctx.has_dflash2 && ctx.tp > 1) || get_env(env_fn, "RADIANCE_DF2_REPL") != nullptr) {
-        const int tri = parse_env_tri(get_env(env_fn, "RADIANCE_DF2_REPL"));
+    /* 6. RDNA4 2-tile IQR MoE decode (libr4d/r4d_moe_iqr.hip:845: exact "0" disables) */
+    if ((is_rdna4 && backend_is_aql && ctx.has_moe_iqr_kernel) ||
+        get_env_raw(env_fn, "RADIANCE_MOE_IQR_RTB2") != nullptr) {
+        record_exact_zero_default_on(
+            "moe-iqr-rtb2", "RADIANCE_MOE_IQR_RTB2", "RADIANCE_MOE_IQR_RTB2=0",
+            "2-tile moe_iqr decode on RDNA4 where IQR MoE runs (-15 us/step, bit-exact)",
+            env_fn, out);
+    }
+
+    /* 7. DFlash2 fused activation quant (arch/common/rad_block_dflash2.h:1027: exact "0" disables;
+     * gated on rotated-int8 DFlash2 + gated_had_quant_i8g kernel availability) */
+    if ((ctx.has_dflash2 && ctx.has_dflash2_act_i8) ||
+        get_env_raw(env_fn, "RADIANCE_DF2_ACT_Q") != nullptr) {
+        record_exact_zero_default_on(
+            "df2-act-q", "RADIANCE_DF2_ACT_Q", "RADIANCE_DF2_ACT_Q=0",
+            "fused gated_had_quant_i8g in rotated-int8 DFlash2 (-32..-40 us/step, 0 B VRAM, bit-exact)",
+            env_fn, out);
+    }
+
+    /* 8. DFlash2 layer replication topology gate (arch/qwen4exp_fp8/qwen4exp_fp8.cpp:394:
+     * exact "1" enables; read ONLY by qwen4exp_fp8 when TP > 1) */
+    if ((ctx.has_dflash2 && ctx.model_arch == "qwen4exp" && ctx.tp > 1) ||
+        get_env_raw(env_fn, "RADIANCE_DF2_REPL") != nullptr) {
+        const char* raw = get_env_raw(env_fn, "RADIANCE_DF2_REPL");
         ResolvedDefault e;
         e.key          = "df2-repl";
         e.base_value   = "off";
         e.opt_out_hint = "RADIANCE_DF2_REPL=1";
-        if (tri == 1) {
+        if (env_is_exact_one(raw)) {
             e.value             = "on";
             e.source            = DefaultSource::UserOverride;
             e.reason            = "explicitly enabled via RADIANCE_DF2_REPL=1 (replicates DFlash2 layers across TP)";
             e.changed_from_base = true;
-        } else if (tri == 0) {
+        } else if (env_is_exact_zero(raw)) {
             e.value             = "off";
             e.source            = DefaultSource::LegacyOptinIgnored;
             e.reason            = "matches sharded DFlash2 default on TP<=2 (-1.6% step, -110 MiB/card vs replicated)";
@@ -502,30 +555,42 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
         out->entries.push_back(std::move(e));
     }
 
-    /* 7. HyperConn gates (when model has multi-stream HC or env explicitly set) */
-    const int hc_quant_tri = parse_env_tri(get_env(env_fn, "RADIANCE_HC_QUANT_E4M3"));
-    const bool hc_quant_on = (hc_quant_tri == 1);
-    if (ctx.has_hc || get_env(env_fn, "RADIANCE_HC_TA24") != nullptr) {
-        const int ta24_tri = parse_env_tri(get_env(env_fn, "RADIANCE_HC_TA24"));
-        const bool eff_bf16_hc = ctx.has_bf16_hc && !hc_quant_on;
-        const bool auto_ta24 = !eff_bf16_hc;
+    /* 9. HyperConn gates (HC_TA24 & HC_WREAD)
+     * RADIANCE_HC_QUANT_E4M3 (rad_block_hc.h:286) enables ONLY on exact "1". */
+    const bool hc_quant_on = env_is_exact_one(get_env_raw(env_fn, "RADIANCE_HC_QUANT_E4M3"));
+    const bool eff_e4m3_hc = (ctx.hc_dtype == HcDtype::E4m3) ||
+                             (ctx.hc_dtype == HcDtype::Bf16 && hc_quant_on);
+    const bool eff_bf16_hc = (ctx.hc_dtype == HcDtype::Bf16) && !hc_quant_on;
 
+    /* RADIANCE_HC_TA24 (libr4d/r4d_hc_bf16.hip:7250):
+     *   if (!e || !e[0]) -> auto (f8 ? 1 : 0);
+     *   else             -> (e[0] == '0' && !e[1]) ? 0 : 1; */
+    const char* ta24_raw = get_env_raw(env_fn, "RADIANCE_HC_TA24");
+    const bool ta24_env_set = (ta24_raw && ta24_raw[0] != '\0');
+    if ((ctx.has_hc && ctx.hc_dtype != HcDtype::Unknown && is_rdna4 && backend_is_aql) ||
+        ta24_env_set) {
+        const bool auto_ta24 = eff_e4m3_hc;
         ResolvedDefault e;
         e.key          = "hc-ta24";
         e.base_value   = auto_ta24 ? "on" : "off";
         e.opt_out_hint = auto_ta24 ? "RADIANCE_HC_TA24=0" : "RADIANCE_HC_TA24=1";
-        if (ta24_tri == 0) {
-            e.value             = "off";
-            e.source            = auto_ta24 ? DefaultSource::OptOut : DefaultSource::LegacyOptinIgnored;
-            e.reason            = auto_ta24 ? "disabled via RADIANCE_HC_TA24=0"
-                                            : "matches BF16 HC auto-gate (ta=16 avoids -0.78% c=1 regression)";
-            e.changed_from_base = auto_ta24;
-        } else if (ta24_tri == 1) {
-            e.value             = "on";
-            e.source            = auto_ta24 ? DefaultSource::LegacyOptinIgnored : DefaultSource::UserOverride;
-            e.reason            = auto_ta24 ? "matches E4M3 HC auto-gate (ta=24)"
-                                            : "forced ta=24 on BF16 HC via RADIANCE_HC_TA24=1";
-            e.changed_from_base = !auto_ta24;
+        if (ta24_env_set) {
+            const bool forced_on = !env_is_exact_zero(ta24_raw);
+            if (!forced_on) {
+                e.value             = "off";
+                e.source            = auto_ta24 ? DefaultSource::OptOut
+                                                : DefaultSource::LegacyOptinIgnored;
+                e.reason            = auto_ta24 ? "disabled via RADIANCE_HC_TA24=0"
+                                                : "matches BF16 HC auto-gate (ta=16 avoids -0.78% c=1 regression)";
+                e.changed_from_base = auto_ta24;
+            } else {
+                e.value             = "on";
+                e.source            = auto_ta24 ? DefaultSource::LegacyOptinIgnored
+                                                : DefaultSource::UserOverride;
+                e.reason            = auto_ta24 ? "matches E4M3 HC auto-gate (ta=24)"
+                                                : "forced ta=24 on BF16 HC via RADIANCE_HC_TA24";
+                e.changed_from_base = !auto_ta24;
+            }
         } else {
             e.value             = auto_ta24 ? "on" : "off";
             e.source            = DefaultSource::AutoModel;
@@ -537,23 +602,56 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
         out->entries.push_back(std::move(e));
     }
 
-    if (ctx.has_hc || get_env(env_fn, "RADIANCE_HC_WREAD") != nullptr ||
-        get_env(env_fn, "RADIANCE_HC_WRITE_READ") != nullptr) {
-        constexpr EnvDefaultSpec kHcWread = {
-            "hc-wread", "RADIANCE_HC_WREAD", "RADIANCE_HC_WRITE_READ",
-            "RADIANCE_HC_WREAD=0",
-            "fused hc_write+hc_read with CAST/HATS wflush() safety (bit-exact)"
-        };
-        record_env_default_on(kHcWread, env_fn, out);
+    /* RADIANCE_HC_WREAD / RADIANCE_HC_WRITE_READ (arch/common/rad_block_hc.h:434-438):
+     * Runs ONLY when mix_e4m3 is active AND hc_write_read kernel is available; disabled if
+     * EITHER RADIANCE_HC_WREAD=="0" OR RADIANCE_HC_WRITE_READ=="0" (logical AND). */
+    const char* wr1 = get_env_raw(env_fn, "RADIANCE_HC_WREAD");
+    const char* wr2 = get_env_raw(env_fn, "RADIANCE_HC_WRITE_READ");
+    const bool wr_env_set = (wr1 && wr1[0] != '\0') || (wr2 && wr2[0] != '\0');
+    const bool wr_eligible = ctx.has_hc && eff_e4m3_hc && ctx.has_hc_wread_kernel &&
+                             is_rdna4 && backend_is_aql;
+    if (wr_eligible || wr_env_set) {
+        const bool wr_env_off = env_is_exact_zero(wr1) || env_is_exact_zero(wr2);
+        const bool wr_env_one = env_is_exact_one(wr1) || env_is_exact_one(wr2);
+        ResolvedDefault e;
+        e.key          = "hc-wread";
+        e.base_value   = wr_eligible ? "on" : "off";
+        e.opt_out_hint = "RADIANCE_HC_WREAD=0";
+        if (!wr_eligible) {
+            e.value             = "off";
+            e.source            = wr_env_off ? DefaultSource::LegacyOptinIgnored
+                                             : DefaultSource::BaseDefault;
+            e.reason            = "inactive (requires E4M3 HC mixing weights and RDNA4 hc_write_read kernel)";
+            e.changed_from_base = false;
+        } else if (wr_env_off) {
+            e.value             = "off";
+            e.source            = DefaultSource::OptOut;
+            e.reason            = "disabled via RADIANCE_HC_WREAD=0 / RADIANCE_HC_WRITE_READ=0";
+            e.changed_from_base = true;
+        } else if (wr_env_one) {
+            e.value             = "on";
+            e.source            = DefaultSource::LegacyOptinIgnored;
+            e.reason            = "fused E4M3 hc_write+hc_read with CAST/HATS wflush() safety (bit-exact)";
+            e.changed_from_base = false;
+        } else {
+            e.value             = "on";
+            e.source            = DefaultSource::DefaultOn;
+            e.reason            = "fused E4M3 hc_write+hc_read with CAST/HATS wflush() safety (bit-exact)";
+            e.changed_from_base = false;
+        }
+        out->entries.push_back(std::move(e));
     }
 
-    /* 8. .omni embedded default HATS profile (Bucket B8) */
+    /* 10. .omni embedded default HATS profile (Bucket B8)
+     * Mirrors engine_bringup.cpp:2083: only activates when cfg.control_vector == "disabled" and
+     * !cfg.control_vector_given (note: --control-vector-slots N sets control_vector = "off"). */
     if (ctx.is_omni_container && ctx.omni_has_default_hats && ctx.probe.control_vector_ok) {
         ResolvedDefault e;
         e.key          = "control-vector";
         e.base_value   = "disabled";
         e.opt_out_hint = "--control-vector disabled";
-        if (cfg.control_vector_given || has_user_flag(cfg, "--control-vector")) {
+        const bool user_cv = cfg.control_vector_given || has_user_flag(cfg, "--control-vector");
+        if (user_cv) {
             e.value = cfg.control_vector;
             if (cfg.control_vector == "disabled" || cfg.control_vector == "off") {
                 e.source = DefaultSource::OptOut;
@@ -566,6 +664,12 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
                 e.reason = "explicit user --control-vector setting";
             }
             e.changed_from_base = (e.value != e.base_value);
+        } else if (cfg.control_vector != "disabled") {
+            /* e.g. --control-vector-slots N sets control_vector = "off" in config_parse(). */
+            e.value             = cfg.control_vector;
+            e.source            = DefaultSource::UserOverride;
+            e.reason            = "set via --control-vector-slots (does not auto-enable default HATS)";
+            e.changed_from_base = false;
         } else if (out->master_disabled) {
             e.value             = "disabled";
             e.source            = DefaultSource::OptOut;
@@ -636,20 +740,20 @@ void resolve_lossy_and_optin_guardrails(const AutoPolicyContext& ctx,
         out->entries.push_back(std::move(e));
     }
 
-    /* 3. hc-quant-e4m3: strictly opt-in (+4.19% True-BF16 KL; T5) */
-    const int hcq_tri = parse_env_tri(get_env(env_fn, "RADIANCE_HC_QUANT_E4M3"));
-    if (ctx.has_hc || hcq_tri >= 0) {
+    /* 3. hc-quant-e4m3: strictly opt-in (+4.19% True-BF16 KL; T5; exact "1" enables) */
+    const char* hcq_raw = get_env_raw(env_fn, "RADIANCE_HC_QUANT_E4M3");
+    if (ctx.has_hc || (hcq_raw && hcq_raw[0] != '\0')) {
         ResolvedDefault e;
         e.key            = "hc-quant-e4m3";
         e.base_value     = "off";
         e.opt_out_hint   = "RADIANCE_HC_QUANT_E4M3=1";
         e.is_lossy_guard = true;
-        if (hcq_tri == 1) {
+        if (env_is_exact_one(hcq_raw)) {
             e.value             = "on";
             e.source            = DefaultSource::UserOverride;
             e.reason            = "explicit opt-in lossy E4M3 HC (+4.19% True-BF16 KL)";
             e.changed_from_base = true;
-        } else if (hcq_tri == 0) {
+        } else if (env_is_exact_zero(hcq_raw)) {
             e.value             = "off";
             e.source            = DefaultSource::LegacyOptinIgnored;
             e.reason            = "matches strictly-off lossless default";
@@ -767,13 +871,14 @@ void resolve_auto_defaults(const AutoPolicyContext& ctx,
                            const EnvLookup& env_fn) {
     if (!cfg || !out) return;
     *out = ResolvedDefaults{};
-    out->master_disabled = !cfg->omni_defaults;
-    out->ctx             = ctx;
+    out->master_disabled    = !cfg->omni_defaults;
+    out->ctx                = ctx;
     out->ctx.gpu_arch       = safe_label(ctx.gpu_arch, "unknown");
     out->ctx.device_backend = safe_label(ctx.device_backend, "unknown");
     out->ctx.model_arch     = safe_label(ctx.model_arch, "unknown");
     out->ctx.container_kind = safe_container_kind(ctx);
     if (out->ctx.tp < 1) out->ctx.tp = 1;
+    if (out->ctx.n_cards <= 0) out->ctx.n_cards = out->ctx.tp;
 
     /* Wave-1 rules (strictly proven lossless wins & deterministic hardware/model gates). */
     resolve_defer_think_grammar(out->master_disabled, cfg, out);
@@ -781,6 +886,10 @@ void resolve_auto_defaults(const AutoPolicyContext& ctx,
     resolve_dflash2_wave2_placeholder(out->ctx, *cfg, out);
     resolve_kernel_and_hw_defaults(out->ctx, *cfg, env_fn, out);
     resolve_lossy_and_optin_guardrails(out->ctx, *cfg, env_fn, out);
+
+    out->effective_n_spec = cfg->n_spec >= 0
+                                ? cfg->n_spec
+                                : (out->ctx.probe.draft_depth > 0 ? out->ctx.probe.draft_depth : 0);
 }
 
 bool evaluate_kv_vram_advisory(const Config& cfg,
@@ -792,13 +901,15 @@ bool evaluate_kv_vram_advisory(const Config& cfg,
     if (cfg.kv_cache_dtype != "bf16") return false;
     if (resolved_kv_tokens <= 0) return false;
     if (resolved_kv_tokens >= kKvAdvisoryTokenThreshold) return false;
+    /* Never nudge toward lossy i8 when lossless bf16 already fits the full max context! */
+    if (effective_max_ctx > 0 && resolved_kv_tokens >= effective_max_ctx) return false;
 
     /* Avoid duplicate advisory if called more than once. */
     for (const PolicyAdvisory& a : rd->advisories)
         if (a.key == "kv-cache-dtype") return false;
 
     char buf[384];
-    if (effective_max_ctx > 0 && resolved_kv_tokens < effective_max_ctx) {
+    if (effective_max_ctx > 0) {
         std::snprintf(buf, sizeof buf,
                       "lossless bf16 KV fits %lld tokens (< %lld threshold and < %lld max-model-len); "
                       "pass --kv-cache-dtype i8 for ~2x capacity (slightly lossy; never auto-enabled)",
@@ -835,12 +946,13 @@ std::vector<std::string> ResolvedDefaults::format_startup_lines() const {
     /* Hardware line */
     {
         char hw[256];
+        const int cards = ctx.n_cards > 0 ? ctx.n_cards : ctx.tp;
         const double vram_gib = (double)ctx.min_card_vram_bytes / (1024.0 * 1024.0 * 1024.0);
         const double host_gib = (double)ctx.host_mem_avail_bytes / (1024.0 * 1024.0 * 1024.0);
         if (ctx.min_card_vram_bytes > 0) {
             std::snprintf(hw, sizeof hw,
                           "[omni-defaults]   hardware : %s x%d (%.2f GiB/card, TP=%d, P2P=%s, host_avail=%.1f GiB)",
-                          ctx.gpu_arch.c_str(), ctx.tp, vram_gib, ctx.tp,
+                          ctx.gpu_arch.c_str(), cards, vram_gib, ctx.tp,
                           ctx.p2p_ok ? "on" : "off", host_gib);
         } else {
             std::snprintf(hw, sizeof hw,
@@ -852,10 +964,12 @@ std::vector<std::string> ResolvedDefaults::format_startup_lines() const {
 
     /* Model line */
     {
-        Config dummy;
-        const std::string drf = drafter_label(ctx, dummy);
+        const std::string drf = drafter_label(ctx, effective_n_spec);
         std::string hc_tag;
-        if (ctx.has_hc) hc_tag = ctx.has_bf16_hc ? ", bf16-hc" : ", e4m3-hc";
+        if (ctx.has_hc) {
+            if (ctx.hc_dtype == HcDtype::Bf16)      hc_tag = ", bf16-hc";
+            else if (ctx.hc_dtype == HcDtype::E4m3) hc_tag = ", e4m3-hc";
+        }
         std::string hats_tag;
         if (ctx.is_omni_container && ctx.omni_has_default_hats) hats_tag = ", embedded-hats";
         lines.push_back("[omni-defaults]   model    : " + ctx.model_arch +
@@ -962,7 +1076,7 @@ std::string ResolvedDefaults::to_json() const {
     }
     root["advisories"] = std::move(advs);
 
-    return root.dump();
+    return root.dump(-1, ' ', false, Json::error_handler_t::replace);
 }
 
 }  /* namespace rad::omni */

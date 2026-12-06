@@ -1822,23 +1822,15 @@ int config_parse(int argc, char** argv, Config* c) {
             if (!(v = need(i))) return RAD_E_INVAL;
             std::string lo = v;
             for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
-            if (lo == "true" || lo == "on" || lo == "1" || lo == "yes") {
-                c->omni_defaults = true;
-                c->opt_outs.erase("omni-defaults");
-                c->legacy_optins.insert("omni-defaults");
-            } else if (lo == "false" || lo == "off" || lo == "0" || lo == "no") {
-                c->omni_defaults = false;
-                c->legacy_optins.erase("omni-defaults");
-                c->opt_outs.insert("omni-defaults");
-            } else {
+            if      (lo == "true" || lo == "on" || lo == "1" || lo == "yes")  c->omni_defaults = true;
+            else if (lo == "false" || lo == "off" || lo == "0" || lo == "no") c->omni_defaults = false;
+            else {
                 RAD_ERR("--omni-defaults takes true/false or on/off -- got '%s'", v);
                 return RAD_E_INVAL;
             }
         }
         else if (S("--no-omni-defaults")) {
             c->omni_defaults = false;
-            c->legacy_optins.erase("omni-defaults");
-            c->opt_outs.insert("omni-defaults");
         }
         else if (S("--defer-think-grammar")) {
             bool on = true;
@@ -1854,18 +1846,9 @@ int config_parse(int argc, char** argv, Config* c) {
                 }
             }
             c->defer_think_grammar = on;
-            if (on) {
-                c->opt_outs.erase("defer-think-grammar");
-                c->legacy_optins.insert("defer-think-grammar");
-            } else {
-                c->legacy_optins.erase("defer-think-grammar");
-                c->opt_outs.insert("defer-think-grammar");
-            }
         }
         else if (S("--no-defer-think-grammar")) {
             c->defer_think_grammar = false;
-            c->legacy_optins.erase("defer-think-grammar");
-            c->opt_outs.insert("defer-think-grammar");
         }
 #endif
         else {
@@ -1917,21 +1900,23 @@ int config_parse(int argc, char** argv, Config* c) {
         }
     }
 #ifdef RAD_OMNI_ONLY
+    if (c->given.count("--omni-defaults") && c->given.count("--no-omni-defaults")) {
+        RAD_ERR("give one of --omni-defaults and --no-omni-defaults, not both");
+        return RAD_E_INVAL;
+    }
+    if (c->given.count("--defer-think-grammar") && c->given.count("--no-defer-think-grammar")) {
+        RAD_ERR("give one of --defer-think-grammar and --no-defer-think-grammar, not both");
+        return RAD_E_INVAL;
+    }
     if (!c->given.count("--omni-defaults") && !c->given.count("--no-omni-defaults")) {
         const char* e = getenv("RADIANCE_OMNI_DEFAULTS");
         if (e && *e) {
             std::string lo = e;
             for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
-            if (lo == "1" || lo == "on" || lo == "true" || lo == "yes") {
-                c->omni_defaults = true;
-                c->opt_outs.erase("omni-defaults");
-                c->legacy_optins.insert("omni-defaults");
-            } else if (lo == "0" || lo == "off" || lo == "false" || lo == "no") {
-                c->omni_defaults = false;
-                c->legacy_optins.erase("omni-defaults");
-                c->opt_outs.insert("omni-defaults");
-            } else {
-                RAD_ERR("RADIANCE_OMNI_DEFAULTS takes 0|1|off|on|false|true, not '%s'", e);
+            if      (lo == "1" || lo == "on" || lo == "true" || lo == "yes")  c->omni_defaults = true;
+            else if (lo == "0" || lo == "off" || lo == "false" || lo == "no") c->omni_defaults = false;
+            else {
+                RAD_ERR("RADIANCE_OMNI_DEFAULTS takes 0|1|off|on|false|true|no|yes, not '%s'", e);
                 return RAD_E_INVAL;
             }
             c->given["--omni-defaults"] = "environment (RADIANCE_OMNI_DEFAULTS)";

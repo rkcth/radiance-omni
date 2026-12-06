@@ -42,6 +42,17 @@ enum class DefaultSource : uint8_t {
 
 const char* default_source_name(DefaultSource s);
 
+/* Detected storage dtype of layer-0 HyperConn mixing weights (never guessed when unknown). */
+enum class HcDtype : uint8_t {
+    Unknown = 0,
+    Bf16    = 1,
+    E4m3    = 2,
+};
+
+/* Ordered list of container/checkpoint tensor names probed to detect HyperConn mixing dtype
+ * (.rad/.omni canonical names first, then HF safetensors and GGUF names). */
+const std::vector<const char*>& hc_probe_weight_names();
+
 /* One resolved policy entry for startup logs and /server_info["resolved_defaults"].
  * All fields hold only canonical key names, scalar values, enum labels, and flag hints --
  * NEVER host filesystem paths or secrets. */
@@ -60,7 +71,8 @@ struct ResolvedDefault {
  * drafting / chaining / placement resolution. Contains zero filesystem paths. */
 struct AutoPolicyContext {
     std::string  gpu_arch;             /* e.g. "gfx1201", "sm_120", "host" */
-    std::string  device_backend;       /* "aql", "cuda", "host" */
+    std::string  device_backend;       /* from rad::device_backend_name(): "aql", "cuda", "hip", "host" */
+    int          n_cards              = 0; /* actual rank device count (0 => fallback to tp) */
     int64_t      min_card_vram_bytes  = 0;
     int64_t      host_mem_avail_bytes = 0;
     int          tp                   = 1;
@@ -71,9 +83,13 @@ struct AutoPolicyContext {
     bool         is_omni_container     = false;
     bool         omni_has_default_hats = false;
     bool         has_dflash2           = false;
+    bool         has_dflash2_act_i8    = false; /* rotated-int8 DFlash2 + gated_had_quant_i8g kernel available */
     int          dflash2_kv_heads      = 0;
-    bool         has_hc                = false;  /* model uses multi-stream HyperConn (n_hc > 1) */
-    bool         has_bf16_hc           = false;  /* HC mixing matrices stored as BF16 (not E4M3) */
+    bool         has_hc                = false; /* model uses multi-stream HyperConn (n_hc > 1) */
+    HcDtype      hc_dtype              = HcDtype::Unknown;
+    bool         has_hc_wread_kernel   = false; /* loaded kernel library registers hc_write_read */
+    bool         has_spechub_device    = false; /* loaded kernel library registers device spechub rows */
+    bool         has_moe_iqr_kernel    = false; /* loaded kernel library registers moe_iqr */
     RadArchProbe probe{};
 };
 
@@ -84,7 +100,8 @@ struct PolicyAdvisory {
 };
 
 struct ResolvedDefaults {
-    bool                         master_disabled = false;
+    bool                         master_disabled  = false;
+    int                          effective_n_spec = 0;
     AutoPolicyContext            ctx{};
     std::vector<ResolvedDefault> entries;
     std::vector<PolicyAdvisory>  advisories;
@@ -110,8 +127,9 @@ void resolve_auto_defaults(const AutoPolicyContext& ctx,
 
 /* Post-vram_budget_resolve / configure_kv READ-ONLY advisory check.
  * NEVER mutates `cfg` or switches kv-cache-dtype away from lossless bf16!
- * Appends a PolicyAdvisory to `rd->advisories` and returns true when lossless bf16 KV fits
- * fewer than kKvAdvisoryTokenThreshold (32768) tokens. */
+ * Appends a PolicyAdvisory to `rd->advisories` and returns true only when lossless bf16 KV
+ * fits fewer than kKvAdvisoryTokenThreshold (32768) tokens AND has a real shortfall relative
+ * to effective_max_ctx (when effective_max_ctx > 0). */
 bool evaluate_kv_vram_advisory(const Config& cfg,
                                int64_t resolved_kv_tokens,
                                int64_t effective_max_ctx,
