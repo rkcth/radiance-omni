@@ -78,6 +78,9 @@ struct PromptInput {
     /* Where the rendered chat history ends in `tokens`, before the template's generation prompt
      * (Request::history_end); 0 when unknown or not a chat prompt. */
     int64_t              history_end = 0;
+    /* Optional chat message-boundary token offsets (--msg-boundary-ckpt), strictly bounded. */
+    int64_t              msg_boundary_hints[Request::kMaxMsgBoundaryHints] = {};
+    int32_t              n_msg_boundary_hints = 0;
 };
 
 /* Per-request native C++ TTC overrides (JSON `"ttc"` and/or `X-TTC-*` HTTP headers). */
@@ -307,6 +310,9 @@ struct OaiLimits {
     /* --strict-api: reject unrecognized request JSON keys with HTTP 400 instead of ignoring them
      * and reporting them in X-Radiance-Ignored-Fields. Default false for cross-client compatibility. */
     bool        strict_api = false;
+    /* --msg-boundary-ckpt: extract bounded chat message-boundary token offsets on /v1/chat/completions
+     * for hybrid linear-state checkpoint placement. Default false. */
+    bool        msg_boundary_ckpt = false;
 };
 
 /* Format unrecognized request field names into a sanitized, bounded comma-separated value
@@ -400,6 +406,15 @@ int64_t chat_history_end(const ITokenizer& tok, const std::string& rendered,
                          const std::string& generation_prompt, const std::vector<int32_t>& tokens,
                          int64_t lead,
                          const std::vector<std::pair<size_t, size_t>>* input_spans = nullptr);
+/* Extract up to 2 verified message-boundary token offsets (end of leading system/developer block
+ * and penultimate turn boundary before the final message) for --msg-boundary-ckpt. */
+void chat_msg_boundary_hints(const OaiDeps& d, const json& messages, const json& tools,
+                             const ChatRenderOptions& opt, const std::string& rendered,
+                             const std::vector<int32_t>& tokens, int64_t lead,
+                             int64_t history_end,
+                             const std::vector<std::pair<size_t, size_t>>* input_spans,
+                             int64_t out_hints[Request::kMaxMsgBoundaryHints],
+                             int32_t* out_n);
 /* `native` is llama-server's /completion: `return_tokens`, and a prompt array of strings and
  * token ids mixed as one prompt, as llama-server reads it. */
 int parse_completion_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,

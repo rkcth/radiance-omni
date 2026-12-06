@@ -189,6 +189,16 @@ struct SchedReq {
     /* Memoized prefix probe result for the last observed IPrefixCache::cache_generation(). */
     uint64_t probe_gen        = 0;
     int32_t  probe_hit_cached = 0;
+    /* --lpm-sibling-window & --msg-boundary-ckpt state: lazy aligned head-block hash for O(1)
+     * mismatch rejection, mid-prefill publication target for an active sibling leader, bounded
+     * deferral counter, and whether this admission resumed from a message-boundary checkpoint. */
+    uint64_t lpm_head_hash    = 0;
+    int32_t  lpm_head_align   = 0;
+    int64_t  lpm_publish_at   = 0;
+    int64_t  lpm_published_at = 0;
+    int32_t  lpm_defer_steps  = 0;
+    bool     lpm_deferred     = false;
+    bool     hit_msg_boundary = false;
     /* Parked while an async host-tier KV restore runs on the transfer stream. */
     bool     restoring = false;
     /* Preserved full-attention prefix KV boundary (tokens) adopted past the linear checkpoint
@@ -1173,7 +1183,7 @@ private:
     const Request* live_req(int32_t slot, uint64_t id) const;
     enum class PreemptResult : uint8_t { Skipped, Preempted, PreemptedPublished };
     PreemptResult preempt_back();
-    bool publish_prefix(SchedReq& s);
+    bool publish_prefix(SchedReq& s, int64_t max_tokens = -1);
     /* A preempted request waits until the pool can hold its WHOLE remaining recompute, the rest
      * of every running prefill, and one block of headroom per runner. Admitting it against only
      * the next token steals the blocks a running prefill still needs and preempt_back() resets
@@ -1200,9 +1210,18 @@ private:
         size_t  start = 0;
         size_t  end   = 0;
         int32_t orig_front_slot = -1;
+        bool    lpm_mode = false;
         bool    active() const { return end > start; }
     };
     CacheWindowResult apply_cache_aware_window();
+    /* --lpm-sibling-window helpers (all zero-allocation on step path). */
+    int64_t  lpm_prefix_align() const;
+    int64_t  lpm_min_shared(int64_t align) const;
+    uint64_t lpm_head_hash_of(SchedReq& s, int64_t align) const;
+    int64_t  sibling_shared_prefix(SchedReq& a, SchedReq& b, int64_t align) const;
+    /* --msg-boundary-ckpt helpers. */
+    int64_t  msg_boundary_min_stride() const;
+    bool     is_msg_boundary_pos(const Request& r, int64_t pos) const;
     /* RAD_OK, or a negative status when the request cannot be admitted now, nor anything behind
      * it. `reserve`: tokens of the step to leave for the requests queued behind this one
      * (--busy-prefill-chunk; busy_cap); 0 plans the chunk on the whole budget. */
@@ -1213,14 +1232,25 @@ private:
     static constexpr int kAdmitWait = 1;
     /* The queue positions one step's admission took, kept to reuse the allocation. */
     std::vector<size_t> took_;
-    /* Pre-reserved scratch for --cache-aware-window so the step path allocates nothing. */
+    /* Pre-reserved scratch for --cache-aware-window / --lpm-sibling-window so the step path
+     * allocates nothing. */
     struct CacheWindowEntry {
-        int32_t  slot     = -1;
-        int32_t  hit      = 0;
-        uint32_t orig_idx = 0;
+        int32_t  slot         = -1;
+        int32_t  hit          = 0;
+        int64_t  sibling_gain = 0;
+        int64_t  sibling_pos  = 0;
+        uint32_t orig_idx     = 0;
+        int32_t  group_id     = -1;
+        bool     is_leader    = false;
+    };
+    struct LpmLeaderInfo {
+        int32_t slot          = -1;
+        int64_t publish_at    = 0;
+        bool    just_admitted = false;
     };
     std::vector<CacheWindowEntry> cache_win_;
     std::vector<size_t>           cache_win_pos_;
+    std::vector<LpmLeaderInfo>    lpm_leaders_;
     std::vector<int64_t>          cache_live_used_;
     std::vector<int32_t>          admitted_slots_;
     /* A step's prefill entries while step() moves its decode entries first; reserved at init,

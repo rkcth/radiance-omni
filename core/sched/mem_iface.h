@@ -321,6 +321,11 @@ struct IPrefixCache {
     /* The reserved state is now in its slot. Reservation happens at planning, before the step
      * computes the state, so lookup does not offer the slot until this is called. */
     virtual void commit_checkpoint(const Request& r, int64_t pos) = 0;
+    /* Same as commit_checkpoint(), additionally marking the checkpoint as placed at a chat
+     * message boundary (--msg-boundary-ckpt). */
+    virtual void commit_checkpoint_boundary(const Request& r, int64_t pos) {
+        commit_checkpoint(r, pos);
+    }
 };
 
 /* ------------------------------------------------------------------ block geometry */
@@ -753,7 +758,10 @@ struct PCBinding final : IPrefixCache {
     }
 
     void commit_checkpoint(const Request& r, int64_t pos) override {
-        m->commit_checkpoint(prefix_hash(r, pos));
+        m->commit_checkpoint(prefix_hash(r, pos), false);
+    }
+    void commit_checkpoint_boundary(const Request& r, int64_t pos) override {
+        m->commit_checkpoint(prefix_hash(r, pos), true);
     }
 
 private:

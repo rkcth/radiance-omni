@@ -6839,6 +6839,8 @@ std::string Engine::engine_info() const {
     e["vision_tower_placement"] = { { "asked", table_placement_name(cfg_.tower_placement) },
                                     { "resolved", table_placement_name(cfg_.tower_resolved) } };
     e["prefix_cache"]           = cfg_.prefix_cache;
+    e["lpm_sibling_window"]     = cfg_.lpm_sibling_window;
+    e["msg_boundary_ckpt"]      = cfg_.msg_boundary_ckpt;
     e["control_vector"]         = Json::parse(cvec_json());
     if (mguard_.loaded()) {
         Json mg;
@@ -7550,6 +7552,7 @@ int Engine::run_server() {
     o.default_reasoning_effort = cfg_.reasoning_effort;
     o.reasoning_effort_map = cfg_.reasoning_effort_map;
     o.default_thinking_budget = cfg_.thinking_token_budget;
+    o.msg_boundary_ckpt = cfg_.msg_boundary_ckpt;
     if (!gen_) {
         /* The four sampler defaults a file can state: the served value and, per field, its
          * source. A generator samples by its own rules and serves no text requests. */

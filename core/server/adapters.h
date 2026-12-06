@@ -139,6 +139,9 @@ inline SchedMetrics bridge_metrics(const rad::SchedMetrics& m) {
     o.spec_budget_trimmed_steps = m.spec_budget_trimmed_steps;
     o.spec_budget_trimmed_drafts = m.spec_budget_trimmed_drafts;
     o.spec_budget_zero_steps = m.spec_budget_zero_steps;
+    o.lpm_sibling_reorders = m.lpm_sibling_reorders;
+    o.msg_boundary_ckpts_placed = m.msg_boundary_ckpts_placed;
+    o.msg_boundary_ckpt_hits = m.msg_boundary_ckpt_hits;
     o.draft_acc_gated_steps = m.draft_acc_gated_steps;
     o.draft_reach_declined_steps = m.draft_reach_declined_steps;
     o.draft_spec_off_seqs = m.draft_spec_off_seqs;

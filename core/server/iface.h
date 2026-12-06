@@ -122,6 +122,9 @@ struct SchedMetrics {
     int64_t spec_budget_trimmed_steps = 0;
     int64_t spec_budget_trimmed_drafts = 0;
     int64_t spec_budget_zero_steps = 0;
+    int64_t lpm_sibling_reorders = 0;
+    int64_t msg_boundary_ckpts_placed = 0;
+    int64_t msg_boundary_ckpt_hits = 0;
     int64_t draft_acc_gated_steps = 0;   /* sequence-steps skipped under --draft-min-accept */
     int64_t draft_reach_declined_steps = 0;   /* sequence-steps declined for a prefix-hit hole */
     int64_t draft_spec_off_seqs = 0;          /* gauge: running sequences stopped by --draft-min-accept */

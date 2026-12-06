@@ -6271,6 +6271,69 @@ TEST(a_history_end_needs_the_historys_own_tokens_in_front) {
     CHECK_EQ(end_of("<g>", "<g>"), (int64_t)0);        /* no history before it */
 }
 
+TEST(chat_msg_boundary_hints_extracts_system_and_penultimate_turn_and_exports_counters) {
+    Fixture f;
+    f.tmpl.reports_generation_prompt = true;
+    const std::string body =
+        R"({"messages":[{"role":"system","content":"sys-rules"},)"
+        R"({"role":"user","content":"turn1"},)"
+        R"({"role":"assistant","content":"reply1"},)"
+        R"({"role":"user","content":"turn2"}]})";
+
+    /* Default OFF: zero hints emitted. */
+    {
+        OaiRequest r;
+        ApiError e;
+        OaiLimits lim = f.limits();
+        CHECK(!lim.msg_boundary_ckpt);
+        REQUIRE_EQ(parse_chat_request(body, f.odeps(), lim, &r, &e), RAD_OK);
+        CHECK_EQ(r.prompts[0].n_msg_boundary_hints, 0);
+    }
+
+    /* Enabled: emits exact verified token offsets for system block end and penultimate turn end. */
+    {
+        OaiRequest r;
+        ApiError e;
+        OaiLimits lim = f.limits();
+        lim.msg_boundary_ckpt = true;
+        REQUIRE_EQ(parse_chat_request(body, f.odeps(), lim, &r, &e), RAD_OK);
+        const int64_t exp_sys = (int64_t)byte_ids("<system>sys-rules").size();
+        const int64_t exp_prev =
+            (int64_t)byte_ids("<system>sys-rules<user>turn1<assistant>reply1").size();
+        REQUIRE_EQ(r.prompts[0].n_msg_boundary_hints, 2);
+        CHECK_EQ(r.prompts[0].msg_boundary_hints[0], exp_sys);
+        CHECK_EQ(r.prompts[0].msg_boundary_hints[1], exp_prev);
+        CHECK(r.prompts[0].msg_boundary_hints[1] < r.prompts[0].history_end);
+    }
+
+    /* End-to-end through Server: hints reach Request and Prometheus + /server_info expose
+     * all three Track A4/A5 counters. */
+    {
+        Fixture fs(Fixture::Tweak{ [](ServerOptions& o, Deps&) { o.msg_boundary_ckpt = true; } });
+        fs.tmpl.reports_generation_prompt = true;
+        HttpResponse res = fs.post("/v1/chat/completions", body);
+        CHECK_EQ(res.status, 200);
+        REQUIRE(!fs.sched.seen.empty());
+        CHECK_EQ(fs.sched.seen.back().n_msg_boundary_hints, 2);
+
+        fs.sched.m.lpm_sibling_reorders = 7;
+        fs.sched.m.msg_boundary_ckpts_placed = 5;
+        fs.sched.m.msg_boundary_ckpt_hits = 3;
+
+        const std::string prom = fs.srv->router().call("GET", "/metrics").body;
+        CHECK(has(prom, "radiance:lpm_sibling_reorders_total"));
+        CHECK(has(prom, "radiance:msg_boundary_ckpts_placed_total"));
+        CHECK(has(prom, "radiance:msg_boundary_ckpt_hits_total"));
+
+        const json info = json::parse(fs.srv->router().call("GET", "/server_info").body);
+        REQUIRE(info["server"].contains("prefix_cache_counters"));
+        const json& pcc = info["server"]["prefix_cache_counters"];
+        CHECK_EQ(pcc["lpm_sibling_reorders_total"].get<int64_t>(), 7);
+        CHECK_EQ(pcc["msg_boundary_ckpts_placed_total"].get<int64_t>(), 5);
+        CHECK_EQ(pcc["msg_boundary_ckpt_hits_total"].get<int64_t>(), 3);
+    }
+}
+
 /* ================================================================== infill's layout */
 
 /* /infill's prompt is llama-server's repository-level layout, token for token:

@@ -802,6 +802,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--cache-aware-window", { "8" } },
         { "--cache-aware-threshold", { "0.75" } },
         { "--cache-aware-max-skips", { "4" } },
+        { "--lpm-sibling-window", { "16" } },
+        { "--msg-boundary-ckpt", { "on" } },
     };
     return v;
 }
@@ -2164,6 +2166,28 @@ TEST(cross_flag_contradictions_for_cvec_lora_calib_and_empty_api_key_env) {
     Config c;
     CHECK_EQ(parse({ "--api-key-env", "RAD_TEST_EMPTY_API_KEY" }, &c), RAD_E_INVAL);
     unsetenv("RAD_TEST_EMPTY_API_KEY");
+}
+
+TEST(lpm_sibling_window_and_msg_boundary_ckpt_flags_parse_and_default_off) {
+    Config def;
+    CHECK_EQ(parse({}, &def), RAD_OK);
+    CHECK_EQ(def.lpm_sibling_window, 0);
+    CHECK(!def.msg_boundary_ckpt);
+
+    Config on;
+    CHECK_EQ(parse({ "--lpm-sibling-window", "16", "--msg-boundary-ckpt", "on" }, &on), RAD_OK);
+    CHECK_EQ(on.lpm_sibling_window, 16);
+    CHECK(on.msg_boundary_ckpt);
+
+    Config off;
+    CHECK_EQ(parse({ "--lpm-sibling-window", "0", "--msg-boundary-ckpt", "off" }, &off), RAD_OK);
+    CHECK_EQ(off.lpm_sibling_window, 0);
+    CHECK(!off.msg_boundary_ckpt);
+
+    Config bad;
+    CHECK_EQ(parse({ "--lpm-sibling-window", "-1" }, &bad), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--lpm-sibling-window", "257" }, &bad), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--msg-boundary-ckpt", "maybe" }, &bad), RAD_E_INVAL);
 }
 
 RAD_TEST_MAIN()
