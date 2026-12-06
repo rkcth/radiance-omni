@@ -2808,13 +2808,14 @@ void Engine::abort_multilingual_guard_tp(int err) {
  *  - Rank 0 is the single authority for `b_hout` readback (directly on `r.ctx.stream()` so it
  *    never stalls behind Mover/PrefillStager transfers on `mover.transfer_stream()`), `A_proj`
  *    projection, and EMA/hysteresis gating.
- *  - Under TP (`world_size > 1`), `mguard_tp_` broadcasts rank 0's decision and enforces an
- *    all-rank arrival/abort rendezvous right before `probe_raw_topk()` (which invokes a
- *    synchronous cross-rank `op_allgather_`), preventing collective deadlocks or cross-shard
- *    divergence on any rank failure (`bind_thread`, `!mine`, `run_step`, `issue_scored_rows`,
- *    `build_step`).
+ *  - Under TP (`world_size > 1`), rank 0 waits at `mguard_tp_.wait_followers_before_sync()`
+ *    BEFORE calling `rad_stream_sync(cst)` so that if any follower failed `!mine`, `run_step()`,
+ *    `build_step()`, `issue_scored_rows()`, or `pre_st < 0`, rank 0 aborts cleanly instead of
+ *    hanging in a GPU forward-pass `all_reduce`. On healthy steps, follower CPU enqueue completes
+ *    behind the GPU forward pass, and rank 0 then broadcasts the authoritative decision to all
+ *    followers so every rank skips or enters `probe_raw_topk()` in lockstep.
  *  - Inactive fast path (EN / Code / JSON / zh-CN / Guard 1 / Guard 2): every rank returns
- *    immediately with ZERO extra rendezvous wait, ZERO candidate readback, and ZERO logit writes. */
+ *    immediately with ZERO candidate readback and ZERO logit writes. */
 int Engine::issue_multilingual_guard(Rank& r, const RadBatch* /*b*/) {
     if (r.index == 0) r.mguard_step_rows = 0;
     if (!mguard_.loaded() || mguard_step_seqs_.empty()) return RAD_OK;
@@ -2829,116 +2830,132 @@ int Engine::issue_multilingual_guard(Rank& r, const RadBatch* /*b*/) {
     if (n_rows <= 0) return RAD_OK;
 
     const bool multi_rank = ranks_.size() > 1;
-    const uint64_t want_epoch = mguard_tp_.want_epoch();
+    const uint64_t want_epoch = multi_rank ? mguard_tp_.want_epoch() : 0;
     MguardTpRendezvous::Decision dec{};
 
     if (r.index == 0) {
         int     status   = RAD_OK;
         int64_t n_active = 0;
-        /* RAII publisher: guarantees follower ranks ALWAYS wake even on early error return. */
+        /* RAII publisher: guarantees follower ranks ALWAYS wake even on early exit. */
         struct PublishGuard {
             Engine*                       eng;
+            bool                          multi;
             uint64_t                      epoch;
             int*                          st;
             int64_t*                      nact;
             MguardTpRendezvous::Decision* out;
             ~PublishGuard() {
+                if (!multi) {
+                    out->status   = *st;
+                    out->n_active = (*st >= 0) ? *nact : 0;
+                    out->aborted  = (*st < 0);
+                    return;
+                }
                 *out = eng->mguard_tp_.publish_rank0(epoch, *st, *nact);
             }
-        } pub{ this, want_epoch, &status, &n_active, &dec };
+        } pub{ this, multi_rank, want_epoch, &status, &n_active, &dec };
 
-        if (r.program.logits_hidden_buf == RAD_NULL_HANDLE ||
-            (size_t)r.program.logits_hidden_buf >= r.program.buffers.size())
-            return RAD_OK;
-
-        const BufferInfo& bi = r.program.buffers[r.program.logits_hidden_buf];
-        if (bi.decl.rank != 2 || bi.decl.shape[1] != (int64_t)mguard_.d_model() ||
-            n_rows > bi.decl.shape[0])
-            return RAD_OK;
-
-        const uint32_t dtype = bi.decl.dtype;
-        if (dtype != RAD_BF16 && dtype != RAD_F32 && dtype != RAD_F16) return RAD_OK;
-        const int64_t elem_b     = (dtype == RAD_F32) ? 4 : 2;
-        const int64_t row_bytes  = (int64_t)mguard_.d_model() * elem_b;
-        const int64_t copy_bytes = n_rows * row_bytes;
-
-        const void* h_ptr = r.ctx.buf_ptr(r.program.logits_hidden_buf);
-        if (!h_ptr) { status = RAD_E_STATE; return status; }
-
-        const RadStream cst = r.ctx.stream();
-        if (copy_bytes > r.mguard_h_cap_bytes || !r.mguard_h_stage) {
-            void* nb = rad_dev_alloc(copy_bytes, RAD_MEM_HOST_PINNED);
-            if (!nb) { status = RAD_E_NOMEM; return status; }
-            if (r.mguard_h_stage) {
-                (void)rad_stream_sync(cst);
-                rad_dev_free(r.mguard_h_stage, RAD_MEM_HOST_PINNED);
+        do {
+            /* Under TP, confirm every follower arrived past !mine / run_step / build_cv /
+             * issue_scored_rows / pre_st BEFORE blocking on rad_stream_sync(cst). */
+            if (multi_rank) {
+                status = mguard_tp_.wait_followers_before_sync();
+                if (status < 0) break;
             }
-            r.mguard_h_stage     = nb;
-            r.mguard_h_cap_bytes = copy_bytes;
-        }
 
-        status = rad_memcpy_async(r.mguard_h_stage, h_ptr, copy_bytes, cst);
-        if (status < 0) return status;
-        status = rad_stream_sync(cst);
-        if (status < 0) return status;
+            if (r.program.logits_hidden_buf == RAD_NULL_HANDLE ||
+                (size_t)r.program.logits_hidden_buf >= r.program.buffers.size())
+                break;
 
-        const int32_t K = mguard_.n_groups();
-        mguard_shared_row_active_.assign((size_t)n_rows, 0u);
-        mguard_shared_row_group_.assign((size_t)n_rows, -1);
-        mguard_shared_row_gate_.assign((size_t)n_rows, 0.0f);
-        r.mguard_step_scores.assign((size_t)n_rows * (size_t)K, std::nanf(""));
-        r.mguard_step_rows = n_rows;
+            const BufferInfo& bi = r.program.buffers[r.program.logits_hidden_buf];
+            if (bi.decl.rank != 2 || bi.decl.shape[1] != (int64_t)mguard_.d_model() ||
+                n_rows > bi.decl.shape[0])
+                break;
 
-        const uint8_t* h_base = static_cast<const uint8_t*>(r.mguard_h_stage);
-        MultilingualGuardState row_states[RAD_SCHED_MAX_SPEC + 1];
+            const uint32_t dtype = bi.decl.dtype;
+            if (dtype != RAD_BF16 && dtype != RAD_F32 && dtype != RAD_F16) break;
+            const int64_t elem_b     = (dtype == RAD_F32) ? 4 : 2;
+            const int64_t row_bytes  = (int64_t)mguard_.d_model() * elem_b;
+            const int64_t copy_bytes = n_rows * row_bytes;
 
-        for (const MguardStepSeq& ms : mguard_step_seqs_) {
-            for (int32_t j = 0; j < ms.n_pos; ++j) {
-                const int32_t row = ms.first_row + j;
-                if (row < 0 || row >= n_rows) continue;
+            const void* h_ptr = r.ctx.buf_ptr(r.program.logits_hidden_buf);
+            if (!h_ptr) { status = RAD_E_STATE; break; }
 
-                float scores[kMultilingualGuardMaxGroups];
-                bool  finite = false;
-                const uint8_t* rp = h_base + (size_t)row * (size_t)row_bytes;
-                if (dtype == RAD_BF16) {
-                    finite = mguard_.project_scores_bf16(
-                        reinterpret_cast<const uint16_t*>(rp), scores);
-                } else if (dtype == RAD_F32) {
-                    finite = mguard_.project_scores(
-                        reinterpret_cast<const float*>(rp), scores);
-                } else {
-                    finite = mguard_.project_scores_f16(
-                        reinterpret_cast<const uint16_t*>(rp), scores);
+            const RadStream cst = r.ctx.stream();
+            if (copy_bytes > r.mguard_h_cap_bytes || !r.mguard_h_stage) {
+                void* nb = rad_dev_alloc(copy_bytes, RAD_MEM_HOST_PINNED);
+                if (!nb) { status = RAD_E_NOMEM; break; }
+                if (r.mguard_h_stage) {
+                    (void)rad_stream_sync(cst);
+                    rad_dev_free(r.mguard_h_stage, RAD_MEM_HOST_PINNED);
                 }
+                r.mguard_h_stage     = nb;
+                r.mguard_h_cap_bytes = copy_bytes;
+            }
 
-                if (finite) {
-                    std::memcpy(r.mguard_step_scores.data() + (size_t)row * (size_t)K,
-                                scores, (size_t)K * sizeof(float));
-                }
+            status = rad_memcpy_async(r.mguard_h_stage, h_ptr, copy_bytes, cst);
+            if (status < 0) break;
+            status = rad_stream_sync(cst);
+            if (status < 0) break;
 
-                if (j == 0) {
-                    row_states[0] = ms.committed_state;
-                } else {
-                    const int32_t d = j - 1;
-                    const int32_t p = ms.is_tree ? ms.draft_parent[d] : d;
-                    row_states[j] = (p >= 0 && p < j) ? row_states[p] : row_states[0];
-                }
-                row_states[j].set_schema_suspended(ms.guard1_suspended);
-                row_states[j].set_external_suspended(ms.row_guard2[j] != 0);
+            const int32_t K = mguard_.n_groups();
+            mguard_shared_row_active_.assign((size_t)n_rows, 0u);
+            mguard_shared_row_group_.assign((size_t)n_rows, -1);
+            mguard_shared_row_gate_.assign((size_t)n_rows, 0.0f);
+            r.mguard_step_scores.assign((size_t)n_rows * (size_t)K, std::nanf(""));
+            r.mguard_step_rows = n_rows;
 
-                int32_t k_act = -1;
-                float   g     = 0.0f;
-                if (finite) {
-                    mguard_.step_gate_scores(mguard_cfg_, row_states[j], scores, &k_act, &g);
-                }
-                if (k_act >= 0 && g > 0.0f) {
-                    mguard_shared_row_active_[(size_t)row] = 1u;
-                    mguard_shared_row_group_[(size_t)row]  = k_act;
-                    mguard_shared_row_gate_[(size_t)row]   = g;
-                    ++n_active;
+            const uint8_t* h_base = static_cast<const uint8_t*>(r.mguard_h_stage);
+            MultilingualGuardState row_states[RAD_SCHED_MAX_SPEC + 1];
+
+            for (const MguardStepSeq& ms : mguard_step_seqs_) {
+                for (int32_t j = 0; j < ms.n_pos; ++j) {
+                    const int32_t row = ms.first_row + j;
+                    if (row < 0 || row >= n_rows) continue;
+
+                    float scores[kMultilingualGuardMaxGroups];
+                    bool  finite = false;
+                    const uint8_t* rp = h_base + (size_t)row * (size_t)row_bytes;
+                    if (dtype == RAD_BF16) {
+                        finite = mguard_.project_scores_bf16(
+                            reinterpret_cast<const uint16_t*>(rp), scores);
+                    } else if (dtype == RAD_F32) {
+                        finite = mguard_.project_scores(
+                            reinterpret_cast<const float*>(rp), scores);
+                    } else {
+                        finite = mguard_.project_scores_f16(
+                            reinterpret_cast<const uint16_t*>(rp), scores);
+                    }
+
+                    if (finite) {
+                        std::memcpy(r.mguard_step_scores.data() + (size_t)row * (size_t)K,
+                                    scores, (size_t)K * sizeof(float));
+                    }
+
+                    if (j == 0) {
+                        row_states[0] = ms.committed_state;
+                    } else {
+                        const int32_t d = j - 1;
+                        const int32_t p = ms.is_tree ? ms.draft_parent[d] : d;
+                        row_states[j] = (p >= 0 && p < j) ? row_states[p] : row_states[0];
+                    }
+                    row_states[j].set_schema_suspended(ms.guard1_suspended);
+                    row_states[j].set_external_suspended(ms.row_guard2[j] != 0);
+
+                    int32_t k_act = -1;
+                    float   g     = 0.0f;
+                    if (finite) {
+                        mguard_.step_gate_scores(mguard_cfg_, row_states[j], scores, &k_act, &g);
+                    }
+                    if (k_act >= 0 && g > 0.0f) {
+                        mguard_shared_row_active_[(size_t)row] = 1u;
+                        mguard_shared_row_group_[(size_t)row]  = k_act;
+                        mguard_shared_row_gate_[(size_t)row]   = g;
+                        ++n_active;
+                    }
                 }
             }
-        }
+        } while (false);
     } else {
         /* Follower ranks register arrival and wait for rank 0's authoritative gating decision. */
         dec = mguard_tp_.wait_follower(want_epoch);
@@ -2947,15 +2964,8 @@ int Engine::issue_multilingual_guard(Rank& r, const RadBatch* /*b*/) {
     if (dec.aborted || dec.status < 0) return dec.status < 0 ? dec.status : RAD_E_STATE;
 
     /* Zero-touch fast path for EN / Code / JSON / zh-CN / Guard 1 / Guard 2 steps.
-     * Returns immediately without waiting for other ranks or entering any collective. */
+     * Returns immediately with zero candidate readback and zero logit writes. */
     if (dec.n_active == 0) return RAD_OK;
-
-    /* Before entering the synchronous cross-rank op_allgather_ in probe_raw_topk(), confirm
-     * every rank has arrived cleanly (no asymmetric follower failure or pre-existing error). */
-    if (multi_rank) {
-        const int rerr = mguard_tp_.wait_all_before_collective();
-        if (rerr < 0) return rerr;
-    }
 
     if (!r.sampler.has_mguard_probe()) return RAD_OK;
     const int32_t k = (int32_t)std::min<int64_t>(

@@ -260,15 +260,20 @@ private:
 /* Multi-rank TP rendezvous for the multilingual guard.
  *
  * Ensures that under vocab-parallel TP (world_size > 1), every rank reaches an
- * identical enter/skip/abort decision before calling Sampler::probe_raw_topk()
- * (which invokes a cross-rank op_allgather_ followed by a synchronous stream sync):
- *  - Inactive fast path (n_active == 0): rank 0 publishes and returns immediately
- *    without waiting for followers.
- *  - Active path (n_active > 0): every rank waits until all `world_size` ranks
- *    have arrived cleanly (or any rank aborts) before entering probe_raw_topk().
- *  - Any rank failure on any path (run_step, issue_scored_rows, build_step,
- *    !mine, pre-existing step_status_ < 0) calls abort(err), waking all ranks
- *    so none can ever deadlock inside a collective.
+ * identical enter/skip/abort decision BEFORE rank 0 blocks on `rad_stream_sync(cst)`
+ * for `b_hout` readback AND before any rank enters `Sampler::probe_raw_topk()`
+ * (which invokes a cross-rank `op_allgather_` followed by a synchronous stream sync):
+ *  - Pre-sync gate (`wait_followers_before_sync`): rank 0 waits for all `world_size`
+ *    ranks to pass `!mine`, `run_step()`, `build_cv`, `issue_scored_rows()`, and
+ *    `pre_st` (or abort) BEFORE calling `rad_stream_sync(cst)`. This prevents rank 0
+ *    from hanging in a GPU forward-pass `all_reduce` if a follower fails mid-enqueue,
+ *    and is hidden behind GPU forward-pass execution on healthy steps.
+ *  - Inactive fast path (`n_active == 0`): once rank 0 publishes `n_active == 0`,
+ *    all ranks return immediately with zero candidate readback and zero logit writes.
+ *  - Active path (`n_active > 0`): all ranks already confirmed arrival before rank 0's
+ *    sync, so every rank enters `probe_raw_topk()` in lockstep.
+ *  - Any rank failure on any path calls `abort(err)`, waking rank 0 (pre-sync) and
+ *    all waiting followers immediately so no rank can ever deadlock.
  */
 class MguardTpRendezvous {
 public:
@@ -289,9 +294,13 @@ public:
         ++want_epoch_;
     }
 
-    uint64_t want_epoch() const { return want_epoch_; }
+    uint64_t want_epoch() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return want_epoch_;
+    }
 
-    /* Callable by ANY rank on failure before reaching publish/wait. Preserves first error. */
+    /* Callable by ANY rank on failure before reaching wait_followers_before_sync/wait_follower.
+     * Preserves the first negative error code. */
     void abort(int err) {
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -304,7 +313,21 @@ public:
         cv_.notify_all();
     }
 
-    /* Called by rank 0 (from RAII PublishGuard) after b_hout readback & gating.
+    /* Called by rank 0 BEFORE any `rad_stream_sync(cst)` / D2H readback under TP.
+     * Registers rank 0's arrival and waits until all `world_size` ranks have arrived
+     * cleanly (meaning all followers enqueued their forward pass) or any rank aborted. */
+    int wait_followers_before_sync() {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (world_size_ <= 1) return 0;
+        ++arrived_;
+        cv_.wait(lk, [this] {
+            return arrived_ >= world_size_ || aborted_;
+        });
+        if (aborted_ || status_ < 0) return (status_ < 0) ? status_ : -1;
+        return 0;
+    }
+
+    /* Called by rank 0 (from RAII PublishGuard) after b_hout readback & gating (or early abort).
      * Returns the authoritative decision snapshot taken under the lock. */
     Decision publish_rank0(uint64_t epoch, int status, int64_t n_active) {
         Decision out{};
@@ -313,7 +336,6 @@ public:
             if (world_size_ <= 1) {
                 return Decision{ status, (status >= 0) ? n_active : 0, status < 0 };
             }
-            ++arrived_;
             if (!aborted_) {
                 status_   = status;
                 n_active_ = (status >= 0) ? n_active : 0;
@@ -328,7 +350,8 @@ public:
         return out;
     }
 
-    /* Called by follower ranks (rank >= 1) to register arrival and wait for rank 0's decision. */
+    /* Called by follower ranks (rank >= 1) to register arrival (waking rank 0's pre-sync
+     * gate once all followers arrive) and wait for rank 0's authoritative decision. */
     Decision wait_follower(uint64_t epoch) {
         std::unique_lock<std::mutex> lk(mu_);
         ++arrived_;
@@ -339,22 +362,8 @@ public:
         return Decision{ status_, n_active_, aborted_ };
     }
 
-    /* Called by ALL ranks ONLY when Decision.n_active > 0 and !Decision.aborted,
-     * right before entering a cross-rank collective (Sampler::probe_raw_topk).
-     * Guarantees every rank arrived cleanly before any rank enters the collective,
-     * or returns the first error if any rank aborted. */
-    int wait_all_before_collective() {
-        std::unique_lock<std::mutex> lk(mu_);
-        if (world_size_ <= 1) return 0;
-        cv_.wait(lk, [this] {
-            return arrived_ >= world_size_ || aborted_;
-        });
-        if (aborted_ || status_ < 0) return (status_ < 0) ? status_ : -1;
-        return 0;
-    }
-
 private:
-    std::mutex              mu_;
+    mutable std::mutex      mu_;
     std::condition_variable cv_;
     size_t                  world_size_  = 1;
     size_t                  arrived_     = 0;
