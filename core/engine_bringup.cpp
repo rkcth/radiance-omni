@@ -2841,6 +2841,7 @@ int Engine::declare() {
                 reg_->fini_instances();
                 reg_->clear_selections();
             }
+            softshield_tap_rt_.fill(0);
             run_declare_pass(false);
         }
     }
@@ -2976,6 +2977,20 @@ int Engine::declare() {
             softshield_.clear();
         }
     }
+#ifdef RAD_OMNI_ONLY
+    /* Synchronize post-declare Bucket D reflection (softshield tap binding / .hats manifest,
+     * loop-breaker vocab gating, and grammar-jump-forward bringup/fallback resolution) before
+     * startup log emission and /server_info serialization. */
+    {
+        const bool ss_active =
+            softshield_.loaded() && softshield_tap_rt_[kSoftShieldTapRtBound] != 0;
+        const bool ss_from_hats = ss_active && cfg_.cognitive_softshield.empty();
+        rad::omni::refresh_post_declare_defaults(
+            cfg_, ss_active, ss_from_hats,
+            loop_breaker_mode_name(loop_breaker_mode_),
+            cfg_.grammar_jump_forward, &resolved_defaults_);
+    }
+#endif
     RAD_INFO("declare: %zu ops, %zu weights, %zu buffers, %zu KV groups",
              ranks_[0]->program.ops.size() - 1, ranks_[0]->program.weights.size() - 1,
              ranks_[0]->program.buffers.size() - 1, ranks_[0]->program.kv_groups.size());

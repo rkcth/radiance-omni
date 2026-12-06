@@ -138,6 +138,19 @@ bool evaluate_kv_vram_advisory(const Config& cfg,
                                int64_t effective_max_ctx,
                                ResolvedDefaults* rd);
 
+/* Post-declare reflection refresh: synchronizes opt-in Bucket D entries whose effective runtime
+ * activation is finalized during Engine::declare() (after resolve_auto_defaults):
+ *   - cognitive-softshield (loaded from CLI or .hats manifest and bound to layer tap)
+ *   - loop-breaker (disabled if no tokenizer vocabulary is available)
+ *   - grammar-jump-forward (disabled by bring-up or post-declare fallback)
+ * Never records host filesystem paths. */
+void refresh_post_declare_defaults(const Config& cfg,
+                                   bool softshield_active,
+                                   bool softshield_from_hats,
+                                   const std::string& loop_breaker_mode,
+                                   bool grammar_jump_active,
+                                   ResolvedDefaults* rd);
+
 }  /* namespace rad::omni */
 
 #endif  /* RAD_OMNI_ONLY */

@@ -716,7 +716,11 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
 
     /* 10. Phase 4e Lossless BF16-HC WMMA & Graph Fusions (RDNA4 + AQL / qwen4exp)
      * All 6 verified 0.000000 True-BF16 KL drift, 0 VGPR spills, +14.6..+21.4% c=1 on 2x R9700. */
-    /* 10a. RADIANCE_BF16_HC_MODE (libr4d/r4d_hc_bf16.hip:7385: unset->wmma, 0|off->off, 1|scalar|asis->scalar) */
+    /* 10a. RADIANCE_BF16_HC_MODE (libr4d/r4d_hc_bf16.hip:7380-7390):
+     * unset/empty -> wmma (unless RADIANCE_HC_G=0 disables WMMA Form G/S -> scalar),
+     * 0|off -> off, 1|scalar|asis -> scalar. */
+    const char* hc_g_raw = get_env_raw(env_fn, "RADIANCE_HC_G");
+    const bool hc_g_off = env_is_exact_zero(hc_g_raw);
     const char* bf16_mode_raw = get_env_raw(env_fn, "RADIANCE_BF16_HC_MODE");
     const bool bf16_mode_env_set = (bf16_mode_raw && bf16_mode_raw[0] != '\0');
     const bool bf16_mode_is_off =
@@ -747,6 +751,11 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
             e.source            = DefaultSource::UserOverride;
             e.reason            = "forced scalar BF16-HC path via RADIANCE_BF16_HC_MODE=scalar";
             e.changed_from_base = true;
+        } else if (hc_g_off) {
+            e.value             = "scalar";
+            e.source            = DefaultSource::UserOverride;
+            e.reason            = "RADIANCE_HC_G=0 disables BF16 WMMA Form G/S (falls back to scalar BF16-HC)";
+            e.changed_from_base = true;
         } else if (bf16_mode_env_set) {
             e.value             = "wmma";
             e.source            = DefaultSource::LegacyOptinIgnored;
@@ -761,12 +770,21 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
         out->entries.push_back(std::move(e));
     }
 
-    /* 10b. RADIANCE_BF16_HC_WREAD (arch/common/rad_block_hc.h:442 + libr4d/r4d_hc_bf16.hip:7429):
-     * Fuses BF16 hc_write+hc_read via Form S-WR (rows > 8) on non-AR paths (e.g. TP=1), while
-     * rows <= 8 uses hot-L2 chained hc_write_kernel + Form G WMMA. Disabled if RADIANCE_HC_WREAD=0,
-     * RADIANCE_HC_WRITE_READ=0, RADIANCE_BF16_HC_WREAD=0, or RADIANCE_BF16_HC_MODE=0|off. */
+    /* 10b. RADIANCE_BF16_HC_WREAD + RADIANCE_HC_WREAD_FORMG (rad_block_hc.h:442, r4d_hc_bf16.hip:7391-7452):
+     * Mirrors kernel routing 1:1:
+     *   - RADIANCE_HC_WREAD=0 | RADIANCE_HC_WRITE_READ=0 | RADIANCE_BF16_HC_WREAD=0 |
+     *     RADIANCE_BF16_HC_MODE=0|off -> "off" (declare_wread skipped)
+     *   - RADIANCE_HC_WREAD_FORMG=0 | RADIANCE_BF16_HC_MODE=scalar | RADIANCE_HC_G=0 ->
+     *     "scalar-rows<=8" (no WMMA write-read; rows<=8 scalar hc_read_aw_kernel, rows>=9 unfused)
+     *   - RADIANCE_HC_WREAD_FORMG=<non-0> -> "rows 1..16" (WMMA Form G-WR + Form S-WR)
+     *   - default (auto) -> "rows>8" (WMMA Form S-WR for rows 9..16; rows<=8 uses hot-L2 chained
+     *     hc_write_kernel + Form G WMMA) */
     const char* bf16_wr_raw = get_env_raw(env_fn, "RADIANCE_BF16_HC_WREAD");
+    const char* formg_raw   = get_env_raw(env_fn, "RADIANCE_HC_WREAD_FORMG");
     const bool bf16_wr_env_set = (bf16_wr_raw && bf16_wr_raw[0] != '\0');
+    const bool formg_env_set   = (formg_raw && formg_raw[0] != '\0');
+    const bool formg_off       = formg_env_set && env_is_exact_zero(formg_raw);
+    const bool formg_forced_on = formg_env_set && !formg_off;
     const bool bf16_wr_eligible = bf16_hc_eligible && ctx.has_hc_wread_kernel &&
                                   !ar_preempts_wread && !cfg.calib();
     if (bf16_wr_eligible || bf16_wr_env_set) {
@@ -789,6 +807,16 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
             e.value             = "off";
             e.source            = DefaultSource::OptOut;
             e.reason            = "disabled via RADIANCE_BF16_HC_WREAD=0 / RADIANCE_HC_WREAD=0 / RADIANCE_BF16_HC_MODE=off";
+            e.changed_from_base = true;
+        } else if (bf16_mode_is_scalar || hc_g_off || formg_off) {
+            e.value             = "scalar-rows<=8";
+            e.source            = DefaultSource::UserOverride;
+            e.reason            = "WMMA write-read disabled (RADIANCE_HC_WREAD_FORMG=0 / scalar mode / RADIANCE_HC_G=0); rows<=8 scalar hc_read_aw_kernel, rows>=9 unfused";
+            e.changed_from_base = true;
+        } else if (formg_forced_on) {
+            e.value             = "rows 1..16";
+            e.source            = DefaultSource::UserOverride;
+            e.reason            = "BF16 Form G-WR + Form S-WR forced for rows 1..16 via RADIANCE_HC_WREAD_FORMG";
             e.changed_from_base = true;
         } else if (bf16_wr_one) {
             e.value             = "rows>8";
@@ -1119,7 +1147,8 @@ void resolve_lossy_and_optin_guardrails(const AutoPolicyContext& ctx,
         out->entries.push_back(std::move(e));
     }
 
-    /* 9. grammar-jump-forward: strictly opt-in (--grammar-jump-forward on|off). */
+    /* 9. grammar-jump-forward: strictly opt-in lossless drafter (--grammar-jump-forward on|off).
+     * Keep is_lossy_guard=false so it never prints on the startup "lossy :" line. */
     {
         const bool given = has_user_flag(cfg, "--grammar-jump-forward");
         ResolvedDefault e;
@@ -1127,7 +1156,7 @@ void resolve_lossy_and_optin_guardrails(const AutoPolicyContext& ctx,
         e.base_value     = "off";
         e.value          = cfg.grammar_jump_forward ? "on" : "off";
         e.opt_out_hint   = "--grammar-jump-forward off";
-        e.is_lossy_guard = true;
+        e.is_lossy_guard = false;
         if (cfg.grammar_jump_forward) {
             e.source            = DefaultSource::UserOverride;
             e.reason            = "explicit opt-in (lossless token-level grammar-as-drafter jump-forward)";
@@ -1210,6 +1239,97 @@ bool evaluate_kv_vram_advisory(const Config& cfg,
     }
     rd->advisories.push_back({ "kv-cache-dtype", std::string(buf) });
     return true;
+}
+
+void refresh_post_declare_defaults(const Config& cfg,
+                                   bool softshield_active,
+                                   bool softshield_from_hats,
+                                   const std::string& loop_breaker_mode,
+                                   bool grammar_jump_active,
+                                   ResolvedDefaults* rd) {
+    if (!rd) return;
+    auto find_mut = [&](const char* key) -> ResolvedDefault* {
+        for (ResolvedDefault& e : rd->entries)
+            if (e.key == key) return &e;
+        return nullptr;
+    };
+
+    /* 1. cognitive-softshield: reflect actual bound runtime state (CLI or .hats manifest). */
+    if (ResolvedDefault* e = find_mut("cognitive-softshield")) {
+        const bool explicit_off =
+            (cfg.cognitive_softshield == "off" || cfg.cognitive_softshield == "none");
+        if (softshield_active) {
+            e->value             = "on";
+            e->source            = softshield_from_hats ? DefaultSource::AutoModel
+                                                        : DefaultSource::UserOverride;
+            e->reason            = softshield_from_hats
+                                       ? "active via .hats manifest cast.cognitive_softshield (tap bound)"
+                                       : "explicit opt-in (on-policy HATS soft-shield probe bound)";
+            e->changed_from_base = true;
+        } else if (explicit_off) {
+            e->value             = "off";
+            e->source            = DefaultSource::OptOut;
+            e->reason            = "explicitly disabled via --cognitive-softshield off";
+            e->changed_from_base = false;
+        } else if (!cfg.cognitive_softshield.empty()) {
+            e->value             = "off";
+            e->source            = DefaultSource::BaseDefault;
+            e->reason            = "inactive after declare (no active CAST vector or unbound layer tap)";
+            e->changed_from_base = false;
+        } else {
+            e->value             = "off";
+            e->source            = DefaultSource::BaseDefault;
+            e->reason            = "strictly opt-in (behavioral steering shield; 0% overhead when off)";
+            e->changed_from_base = false;
+        }
+    }
+
+    /* 2. loop-breaker: reflect actual live mode (may be disabled if tokenizer vocab is absent). */
+    if (ResolvedDefault* e = find_mut("loop-breaker")) {
+        const std::string live = loop_breaker_mode.empty() ? "off" : loop_breaker_mode;
+        const bool given = has_user_flag(cfg, "--loop-breaker");
+        e->value = live;
+        if (live != "off") {
+            e->source            = DefaultSource::UserOverride;
+            e->reason            = "explicit opt-in (pure-CPU <think>-scoped C1+C2 loop-breaker)";
+            e->changed_from_base = true;
+        } else if (given && cfg.loop_breaker != "off") {
+            e->source            = DefaultSource::BaseDefault;
+            e->reason            = "inactive after bringup (no tokenizer vocabulary available)";
+            e->changed_from_base = false;
+        } else if (given) {
+            e->source            = DefaultSource::LegacyOptinIgnored;
+            e->reason            = "matches safe off default";
+            e->changed_from_base = false;
+        } else {
+            e->source            = DefaultSource::BaseDefault;
+            e->reason            = "strictly opt-in (modifies logits during detected <think> loops; 0% overhead when off)";
+            e->changed_from_base = false;
+        }
+    }
+
+    /* 3. grammar-jump-forward: reflect actual post-declare activation after bringup/fallback. */
+    if (ResolvedDefault* e = find_mut("grammar-jump-forward")) {
+        const bool given = has_user_flag(cfg, "--grammar-jump-forward");
+        e->value = grammar_jump_active ? "on" : "off";
+        if (grammar_jump_active) {
+            e->source            = DefaultSource::UserOverride;
+            e->reason            = "explicit opt-in (lossless token-level grammar-as-drafter jump-forward)";
+            e->changed_from_base = true;
+        } else if (given && cfg.grammar_jump_forward) {
+            e->source            = DefaultSource::BaseDefault;
+            e->reason            = "inactive after declare (disabled for current model/execution mode)";
+            e->changed_from_base = false;
+        } else if (given) {
+            e->source            = DefaultSource::LegacyOptinIgnored;
+            e->reason            = "matches safe off default";
+            e->changed_from_base = false;
+        } else {
+            e->source            = DefaultSource::BaseDefault;
+            e->reason            = "strictly opt-in (grammar-as-drafter jump-forward; 0% overhead when off)";
+            e->changed_from_base = false;
+        }
+    }
 }
 
 const ResolvedDefault* ResolvedDefaults::find(const std::string& key) const {

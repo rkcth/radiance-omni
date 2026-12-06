@@ -1154,25 +1154,101 @@ TEST(phase4e_lossless_and_bucket_d_optin_reflection) {
             { "RADIANCE_QSA_FUSED_TAIL", "0" },
         }));
 
+        REQUIRE(rd.find("bf16-hc-mode") != nullptr);
         CHECK_EQ(rd.find("bf16-hc-mode")->value, std::string("scalar"));
         CHECK_EQ(rd.find("bf16-hc-mode")->source, omni::DefaultSource::UserOverride);
         CHECK(rd.find("bf16-hc-wread") == nullptr);
+        REQUIRE(rd.find("gemm-multi") != nullptr);
         CHECK_EQ(rd.find("gemm-multi")->value, std::string("off"));
         CHECK_EQ(rd.find("gemm-multi")->source, omni::DefaultSource::OptOut);
+        REQUIRE(rd.find("dflash-conv-fused") != nullptr);
         CHECK_EQ(rd.find("dflash-conv-fused")->value, std::string("off"));
+        REQUIRE(rd.find("tail-identity") != nullptr);
         CHECK_EQ(rd.find("tail-identity")->value, std::string("off"));
+        REQUIRE(rd.find("qsa-fused-tail") != nullptr);
         CHECK_EQ(rd.find("qsa-fused-tail")->value, std::string("off"));
 
+        REQUIRE(rd.find("cognitive-softshield") != nullptr);
         CHECK_EQ(rd.find("cognitive-softshield")->value, std::string("on"));
         CHECK_EQ(rd.find("cognitive-softshield")->source, omni::DefaultSource::UserOverride);
+        REQUIRE(rd.find("loop-breaker") != nullptr);
         CHECK_EQ(rd.find("loop-breaker")->value, std::string("c1"));
         CHECK_EQ(rd.find("loop-breaker")->source, omni::DefaultSource::UserOverride);
+        REQUIRE(rd.find("grammar-jump-forward") != nullptr);
         CHECK_EQ(rd.find("grammar-jump-forward")->value, std::string("on"));
         CHECK_EQ(rd.find("grammar-jump-forward")->source, omni::DefaultSource::UserOverride);
+        CHECK(!rd.find("grammar-jump-forward")->is_lossy_guard);
+
+        /* grammar-jump-forward is lossless: never printed on the startup "lossy :" line */
+        for (const std::string& line : rd.format_startup_lines()) {
+            if (line.find("lossy    :") != std::string::npos)
+                CHECK(line.find("grammar-jump-forward") == std::string::npos);
+        }
 
         const std::string j = rd.to_json();
         CHECK(j.find("/srv/secret") == std::string::npos);
         CHECK(j.find("qwen4_softshield.bin") == std::string::npos);
+    }
+
+    /* 3. TP=1 BF16-HC: exact consumer reflection of RADIANCE_HC_WREAD_FORMG=0|1,
+     *    RADIANCE_BF16_HC_MODE=scalar, and RADIANCE_HC_G=0. */
+    {
+        Config cfg;
+        CHECK_EQ(parse_cli({}, &cfg), RAD_OK);
+        omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
+        ctx.tp = 1; ctx.n_cards = 1; ctx.p2p_ok = false;
+        ctx.hc_dtype = omni::HcDtype::Bf16;
+        ctx.has_hc_wread_kernel = true;
+
+        omni::ResolvedDefaults rd_fg1;
+        omni::resolve_auto_defaults(ctx, &cfg, &rd_fg1, map_env({ { "RADIANCE_HC_WREAD_FORMG", "1" } }));
+        REQUIRE(rd_fg1.find("bf16-hc-wread") != nullptr);
+        CHECK_EQ(rd_fg1.find("bf16-hc-wread")->value, std::string("rows 1..16"));
+        CHECK_EQ(rd_fg1.find("bf16-hc-wread")->source, omni::DefaultSource::UserOverride);
+
+        omni::ResolvedDefaults rd_fg0;
+        omni::resolve_auto_defaults(ctx, &cfg, &rd_fg0, map_env({ { "RADIANCE_HC_WREAD_FORMG", "0" } }));
+        REQUIRE(rd_fg0.find("bf16-hc-wread") != nullptr);
+        CHECK_EQ(rd_fg0.find("bf16-hc-wread")->value, std::string("scalar-rows<=8"));
+        CHECK_EQ(rd_fg0.find("bf16-hc-wread")->source, omni::DefaultSource::UserOverride);
+
+        omni::ResolvedDefaults rd_sc;
+        omni::resolve_auto_defaults(ctx, &cfg, &rd_sc, map_env({ { "RADIANCE_BF16_HC_MODE", "scalar" } }));
+        REQUIRE(rd_sc.find("bf16-hc-wread") != nullptr);
+        CHECK_EQ(rd_sc.find("bf16-hc-wread")->value, std::string("scalar-rows<=8"));
+        CHECK_EQ(rd_sc.find("bf16-hc-wread")->source, omni::DefaultSource::UserOverride);
+
+        omni::ResolvedDefaults rd_nog;
+        omni::resolve_auto_defaults(ctx, &cfg, &rd_nog, map_env({ { "RADIANCE_HC_G", "0" } }));
+        REQUIRE(rd_nog.find("bf16-hc-mode") != nullptr);
+        CHECK_EQ(rd_nog.find("bf16-hc-mode")->value, std::string("scalar"));
+        REQUIRE(rd_nog.find("bf16-hc-wread") != nullptr);
+        CHECK_EQ(rd_nog.find("bf16-hc-wread")->value, std::string("scalar-rows<=8"));
+    }
+
+    /* 4. Post-declare refresh synchronizes .hats softshield activation and bringup fallbacks. */
+    {
+        Config cfg;
+        CHECK_EQ(parse_cli({ "--grammar-jump-forward", "on", "--loop-breaker", "on" }, &cfg), RAD_OK);
+        omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &cfg, &rd, map_env({}));
+        REQUIRE(rd.find("cognitive-softshield") != nullptr);
+        CHECK_EQ(rd.find("cognitive-softshield")->value, std::string("off"));
+
+        /* Simulate .hats manifest activating softshield while bringup disables grammar-jump & loop-breaker */
+        omni::refresh_post_declare_defaults(cfg, /*softshield_active=*/true,
+                                            /*softshield_from_hats=*/true,
+                                            /*loop_breaker_mode=*/"off",
+                                            /*grammar_jump_active=*/false, &rd);
+        CHECK_EQ(rd.find("cognitive-softshield")->value, std::string("on"));
+        CHECK_EQ(rd.find("cognitive-softshield")->source, omni::DefaultSource::AutoModel);
+        REQUIRE(rd.find("loop-breaker") != nullptr);
+        CHECK_EQ(rd.find("loop-breaker")->value, std::string("off"));
+        CHECK_EQ(rd.find("loop-breaker")->source, omni::DefaultSource::BaseDefault);
+        REQUIRE(rd.find("grammar-jump-forward") != nullptr);
+        CHECK_EQ(rd.find("grammar-jump-forward")->value, std::string("off"));
+        CHECK_EQ(rd.find("grammar-jump-forward")->source, omni::DefaultSource::BaseDefault);
     }
 }
 
