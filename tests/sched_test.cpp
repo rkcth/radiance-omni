@@ -14754,8 +14754,9 @@ TEST(spec_online_estimator_supports_full_15_round_dflash2_depth) {
     for (int c = 0; c < 32; ++c) {
         est.observe_chain(/*depth=*/15, /*accepted=*/10, q_all_high, 15, /*auto_refit=*/false);
     }
-    CHECK(est.refit());
+    est.refit();
     const SpecOnlineParams& p = est.params();
+    CHECK(p.n_refits >= 1);
     CHECK(p.intercept[10] < p.intercept[7]);
     const int k_drop = p.recommend_depth(15, q_drop_after_8, 15, SpecOnlineParams::kDefaultRowCost);
     CHECK(k_drop <= 8);
