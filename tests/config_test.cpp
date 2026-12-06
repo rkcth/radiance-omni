@@ -802,6 +802,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--cache-aware-window", { "8" } },
         { "--cache-aware-threshold", { "0.75" } },
         { "--cache-aware-max-skips", { "4" } },
+        { "--grammar-jump-forward", { "on" } },
+        { "--grammar-jump-max", { "12" } },
     };
     return v;
 }
@@ -2164,6 +2166,50 @@ TEST(cross_flag_contradictions_for_cvec_lora_calib_and_empty_api_key_env) {
     Config c;
     CHECK_EQ(parse({ "--api-key-env", "RAD_TEST_EMPTY_API_KEY" }, &c), RAD_E_INVAL);
     unsetenv("RAD_TEST_EMPTY_API_KEY");
+}
+
+TEST(grammar_jump_forward_flags_and_env) {
+    unsetenv("RADIANCE_GRAMMAR_JUMP_FORWARD");
+    {
+        Config d;
+        CHECK_EQ(parse({}, &d), RAD_OK);
+        CHECK(!d.grammar_jump_forward);
+        CHECK_EQ(d.grammar_jump_max, 16);
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--grammar-jump-forward", "on", "--grammar-jump-max", "12" }, &c), RAD_OK);
+        CHECK(c.grammar_jump_forward);
+        CHECK_EQ(c.grammar_jump_max, 12);
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--grammar-jump-forward", "off" }, &c), RAD_OK);
+        CHECK(!c.grammar_jump_forward);
+    }
+    /* Invalid modes and out-of-range caps are rejected. */
+    CHECK_EQ(parse_fresh({ "--grammar-jump-forward", "maybe" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--grammar-jump-max", "0" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--grammar-jump-max", "33" }), RAD_E_INVAL);
+
+    /* Env RADIANCE_GRAMMAR_JUMP_FORWARD=on enables it; explicit CLI off overrides env. */
+    setenv("RADIANCE_GRAMMAR_JUMP_FORWARD", "on", 1);
+    {
+        Config e;
+        CHECK_EQ(parse({}, &e), RAD_OK);
+        CHECK(e.grammar_jump_forward);
+    }
+    {
+        Config o;
+        CHECK_EQ(parse({ "--grammar-jump-forward", "off" }, &o), RAD_OK);
+        CHECK(!o.grammar_jump_forward);
+    }
+    setenv("RADIANCE_GRAMMAR_JUMP_FORWARD", "bogus", 1);
+    {
+        Config bad;
+        CHECK_EQ(parse({}, &bad), RAD_E_INVAL);
+    }
+    unsetenv("RADIANCE_GRAMMAR_JUMP_FORWARD");
 }
 
 RAD_TEST_MAIN()

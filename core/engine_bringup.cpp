@@ -1147,7 +1147,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.max_seqs   = slot_seqs;
     bc.max_ctx    = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
     bc.max_spec   = cfg_.n_spec;
-    bc.draft_head_off = cfg_.spec_ngram > 0 ? 1 : 0;
+    bc.draft_head_off = (cfg_.spec_ngram > 0 || cfg_.grammar_jump_only) ? 1 : 0;
     bc.expert_split = cfg_.expert_split.empty() ? nullptr : cfg_.expert_split.c_str();
     bc.dspark_walk = cfg_.dspark_walk ? 1 : 0;
     bc.draft_tree = draft_tree_ ? 1 : 0;
@@ -1905,6 +1905,37 @@ int Engine::declare() {
                  (double)cfg_.draft_suffix_min_score, cfg_.n_spec_head, window);
         decide("draft suffix", "on", "--draft-suffix on");
     }
+    /* --grammar-jump-forward: lossless token-level GBNF forced-token jump-forward. When a
+     * container carries no draft head (`n_spec == 0`) and the user did not explicitly pin
+     * `--num-speculative-tokens 0`, size a standalone verify window of `grammar_jump_max` rows
+     * with `grammar_jump_only = true` so unconstrained requests stay plain 1-token decode. When a
+     * drafter (DFlash2 / MTP / prompt lookup / suffix) is already active, keep `n_spec` unchanged
+     * so `declare_drafter`'s `depth == max_spec` invariant holds and cap jumps to `n_spec`. */
+    cfg_.grammar_jump_only = false;
+    if (cfg_.grammar_jump_forward) {
+        if (cfg_.kld() || cfg_.calib() || embedding_) {
+            RAD_INFO("grammar jump-forward: off -- not used in %s mode",
+                     embedding_ ? "embedding" : cfg_.kld() ? "KLD" : "calibration");
+            cfg_.grammar_jump_forward = false;
+        } else if (cfg_.n_spec <= 0) {
+            if (cfg_.given.count("--num-speculative-tokens")) {
+                RAD_ERR("--grammar-jump-forward on requires a speculative verify window > 0; "
+                        "omit --num-speculative-tokens 0");
+                return RAD_E_INVAL;
+            }
+            const int win = std::clamp(cfg_.grammar_jump_max, 1, (int)RAD_SCHED_MAX_SPEC);
+            cfg_.n_spec = win;
+            cfg_.grammar_jump_only = true;
+            RAD_INFO("grammar jump-forward: on -- lossless token-level GBNF forced-token lookahead "
+                     "(up to %d token(s), standalone verify window %d)", cfg_.grammar_jump_max, win);
+            decide("grammar jump-forward", "on", "--grammar-jump-forward on (standalone verify window)");
+        } else {
+            const int eff = std::min(cfg_.grammar_jump_max, cfg_.n_spec);
+            RAD_INFO("grammar jump-forward: on -- lossless token-level GBNF forced-token lookahead "
+                     "(up to %d token(s), capped to verify window %d)", cfg_.grammar_jump_max, eff);
+            decide("grammar jump-forward", "on", "--grammar-jump-forward on");
+        }
+    }
     /* The audio encoder's pass: the plugin's longest clip, when the model file carries an audio
      * encoder (`radiance.encoder` names one) and the deployment is not text-only. */
     if (cfg_.mm_audio_frames < 0) {
@@ -2518,6 +2549,9 @@ int Engine::declare() {
                  arch_probe_.draft_depth > 0
                  ? "the container's draft head is left out: not declared, loaded or placed"
                  : "this container declares no draft head");
+    } else if (cfg_.n_spec > 0 && cfg_.grammar_jump_only) {
+        RAD_INFO("speculation: grammar jump-forward only (--grammar-jump-forward on, max %d forced "
+                 "token(s)) -- this container declares no draft head", cfg_.n_spec);
     } else if (cfg_.n_spec > 0) {
         RAD_INFO("speculation: prompt lookup only -- this container declares no draft head");
     }

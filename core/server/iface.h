@@ -137,6 +137,10 @@ struct SchedMetrics {
     int64_t suffix_rows = 0;
     int64_t suffix_accepted = 0;
     int64_t suffix_held_ahead = 0;
+    /* --grammar-jump-forward: decode steps proposing forced grammar jump drafts and total
+     * forced grammar jump tokens accepted via exact speculative verification. */
+    int64_t grammar_jump_steps = 0;
+    int64_t grammar_jump_tokens = 0;
     /* Depth 0 and the hybrid (draft.h, scheduler.h; --draft-depth0 / --draft-hybrid),
      * zero while off: cycles planned at D = 0, probe cycles, moves between 0 and drafting; proposals
      * the hybrid took from the lookup and left to the head, and steps it kept from issuing ahead. */

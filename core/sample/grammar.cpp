@@ -671,6 +671,14 @@ public:
     bool can_speculate() const override { return true; }
     int  push_state() override { g_->push_state(); return RAD_OK; }
     int  rollback() override   { return g_->rollback(); }
+    int  peek_forced_tokens(int max_steps, int32_t* out_ids,
+                            uint32_t* scratch = nullptr, int64_t scratch_words = 0,
+                            const int32_t* stop_ids = nullptr, int n_stop = 0,
+                            const int32_t* suppress_ids = nullptr,
+                            int n_suppress = 0) override {
+        return g_->peek_forced_tokens(max_steps, out_ids, scratch, scratch_words,
+                                      stop_ids, n_stop, suppress_ids, n_suppress);
+    }
 
 private:
     std::unique_ptr<GbnfGrammar> g_;
@@ -944,6 +952,18 @@ public:
         rc_     = s.rc;
         scan_   = s.scan;
         return st;
+    }
+
+    int peek_forced_tokens(int max_steps, int32_t* out_ids,
+                           uint32_t* scratch = nullptr, int64_t scratch_words = 0,
+                           const int32_t* stop_ids = nullptr, int n_stop = 0,
+                           const int32_t* suppress_ids = nullptr,
+                           int n_suppress = 0) override {
+        /* Strictly zero jumps while deferred inside `<think>...</think>`. Once `</think>` closes
+         * (`active_ == true`), delegate immediately to `inner_` with zero latency. */
+        if (!active_) return 0;
+        return inner_->peek_forced_tokens(max_steps, out_ids, scratch, scratch_words,
+                                          stop_ids, n_stop, suppress_ids, n_suppress);
     }
 
 private:

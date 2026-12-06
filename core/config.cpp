@@ -441,6 +441,11 @@ static const Flag g_flags[] = {
     { "--spec-online-estimator", "MODE", "off (default) | on -- lossless online penalized-MLE q_max\n"
                                         "acceptance estimator with conservative LCB for per-sequence\n"
                                         "draft depth selection (env RADIANCE_SPEC_ONLINE_EST)" },
+    { "--grammar-jump-forward", "MODE", "off (default) | on -- lossless token-level GBNF forced-token\n"
+                                        "jump-forward via speculative verification (100% BPE-exact;\n"
+                                        "env RADIANCE_GRAMMAR_JUMP_FORWARD)" },
+    { "--grammar-jump-max",   "N",      "maximum consecutive forced grammar tokens proposed per verify\n"
+                                        "step under --grammar-jump-forward (1..32, default 16)" },
     { "--draft-model",        "PATH",   "NOT IMPLEMENTED -- merge the drafter at convert time" },
 
     { "--host",               "ADDR",   "listen address" },
@@ -1479,6 +1484,16 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
         }
+        else if (S("--grammar-jump-forward")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if      (!std::strcmp(v, "off")) c->grammar_jump_forward = false;
+            else if (!std::strcmp(v, "on"))  c->grammar_jump_forward = true;
+            else {
+                RAD_ERR("--grammar-jump-forward takes off or on, not '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--grammar-jump-max")) { if (!num(1, 32, &c->grammar_jump_max)) return RAD_E_INVAL; }
         else if (S("--draft-model")) {
             /* Refused, not ignored: separate draft models are not supported (spec §10), and the
              * drafter comes from the container (rad-convert --draft-model merges one in; an MTP
@@ -1851,6 +1866,20 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
             c->given["--spec-online-estimator"] = "environment (RADIANCE_SPEC_ONLINE_EST)";
+        }
+    }
+    if (!c->given.count("--grammar-jump-forward")) {
+        const char* e = getenv("RADIANCE_GRAMMAR_JUMP_FORWARD");
+        if (e && *e) {
+            if (!std::strcmp(e, "1") || !std::strcmp(e, "on") || !std::strcmp(e, "true")) {
+                c->grammar_jump_forward = true;
+            } else if (!std::strcmp(e, "0") || !std::strcmp(e, "off") || !std::strcmp(e, "false")) {
+                c->grammar_jump_forward = false;
+            } else {
+                RAD_ERR("RADIANCE_GRAMMAR_JUMP_FORWARD takes 0|1|off|on|false|true, not '%s'", e);
+                return RAD_E_INVAL;
+            }
+            c->given["--grammar-jump-forward"] = "environment (RADIANCE_GRAMMAR_JUMP_FORWARD)";
         }
     }
     /* No built-in default, deliberately: a named library would be wrong on other cards and would
@@ -2393,6 +2422,8 @@ const ShowRow kShow[] = {
     { "--spec-verify-budget", [](const Config& c) {
           return c.spec_verify_budget > 0 ? num(c.spec_verify_budget) : std::string("off"); } },
     { "--spec-online-estimator", [](const Config& c) { return onoff(c.spec_online_estimator); } },
+    { "--grammar-jump-forward",  [](const Config& c) { return onoff(c.grammar_jump_forward); } },
+    { "--grammar-jump-max",      [](const Config& c) { return num(c.grammar_jump_max); } },
     { "--draft-model",        [](const Config&) { return std::string("not implemented (the container's own drafter)"); } },
     { "--host",               [](const Config& c) { return c.host; } },
     { "--port",               [](const Config& c) { return num(c.port); } },

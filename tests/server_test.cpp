@@ -2655,6 +2655,8 @@ TEST(metrics_is_valid_prometheus_text_with_vllm_names) {
     f.sched.m.spec_budget_trimmed_steps = 11;
     f.sched.m.spec_budget_trimmed_drafts = 37;
     f.sched.m.spec_budget_zero_steps = 2;
+    f.sched.m.grammar_jump_steps = 14;
+    f.sched.m.grammar_jump_tokens = 89;
     f.sched.m.draft_acc_gated_steps = 6;
     f.sched.m.draft_refill_tokens = 512;
     f.sched.m.window_seed_failures = 3;
@@ -2718,6 +2720,15 @@ TEST(metrics_is_valid_prometheus_text_with_vllm_names) {
     CHECK_NEAR(find_one("radiance:spec_budget_trimmed_steps_total{"), 11.0, 1e-9);
     CHECK_NEAR(find_one("radiance:spec_budget_trimmed_drafts_total{"), 37.0, 1e-9);
     CHECK_NEAR(find_one("radiance:spec_budget_zero_steps_total{"), 2.0, 1e-9);
+    CHECK_EQ(d.type["radiance:grammar_jump_steps_total"], std::string("counter"));
+    CHECK_EQ(d.type["radiance:grammar_jump_tokens_total"], std::string("counter"));
+    CHECK_NEAR(find_one("radiance:grammar_jump_steps_total{"), 14.0, 1e-9);
+    CHECK_NEAR(find_one("radiance:grammar_jump_tokens_total{"), 89.0, 1e-9);
+    {
+        const json info = json::parse(f.get("/server_info").body);
+        CHECK_EQ(info["server"]["grammar_jump_steps_total"].get<int64_t>(), 14L);
+        CHECK_EQ(info["server"]["grammar_jump_tokens_total"].get<int64_t>(), 89L);
+    }
     CHECK_NEAR(find_one("radiance:draft_acc_gated_steps_total{"), 6.0, 1e-9);
     CHECK_EQ(d.type["radiance:prefix_window_seed_failures_total"], std::string("counter"));
     CHECK_EQ(d.type["radiance:draft_window_stale_ckpt_total"], std::string("counter"));

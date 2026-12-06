@@ -232,6 +232,14 @@ public:
     /* Whether allows_speculation's answer can no longer change. It changes only when a grammar
      * whose backend cannot rewind starts to constrain (on a commit). */
     bool speculation_fixed(uint64_t req_id) const;
+    /* True iff `req_id` currently has an actively constraining grammar (false when no grammar is
+     * attached, while `<think>`-deferred, or while a lazy grammar awaits its trigger). */
+    bool grammar_active(uint64_t req_id) const;
+    /* Lossless token-level GBNF forced-token lookahead for `--grammar-jump-forward`. Peeks up to
+     * `max_steps` consecutive forced tokens from `r`'s active grammar state without mutating live
+     * state, respecting `max_tokens`, `stop_token_ids`, `suppress_tokens`, `stop` strings,
+     * `thinking_budget`, and `ngram_ban`. Returns 0..max_steps tokens written to `out_ids`. */
+    int peek_forced_tokens(const Request& r, int max_steps, int32_t* out_ids);
     /* --draft-coupling: bind the per-round states of the linear draft just published, `n` of
      * them (0 clears). Each must name this request, the round it belongs to, and a `draw.mode` the
      * row actually ran. RAD_E_NOTFOUND for a request already ended here. */

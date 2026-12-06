@@ -1880,6 +1880,7 @@ int Engine::step_loop() {
                     continue;
                 }
                 rq->speculation_fixed = ranks_[0]->sampler.speculation_fixed(rq->id);
+                rq->grammar_active    = ranks_[0]->sampler.grammar_active(rq->id);
             }
             if (t_on) phase_mark(PH_BEGIN);
             for (auto& rk : ranks_) {
@@ -3982,7 +3983,8 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
         const StepEntry& e = plan.e[i];
         if (!e.req) continue;
         Request* r = const_cast<Request*>(e.req);
-        r->may_speculate = ranks_[0]->sampler.allows_speculation(r->id);
+        r->may_speculate  = ranks_[0]->sampler.allows_speculation(r->id);
+        r->grammar_active = ranks_[0]->sampler.grammar_active(r->id);
     }
     return RAD_OK;
 }
@@ -5424,6 +5426,12 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         enc_cache_.set_max_bytes(enc_cache_bytes);
         sched_.set_encoder_cache(enc_cache_bytes > 0 ? &enc_cache_ : nullptr);
         if (cvec_.has_cast()) sched_.set_cast_config(cast_cfg_);
+        if (cfg_.grammar_jump_forward) {
+            sched_.set_grammar_jump_fn([this](const Request& r, int max_steps, int32_t* out_ids) -> int {
+                if (ranks_.empty() || !ranks_[0]) return 0;
+                return ranks_[0]->sampler.peek_forced_tokens(r, max_steps, out_ids);
+            });
+        }
     }
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
      * (--busy-prefill-chunk) stays at or above it; below it every routed layer reads its pooled
@@ -6910,6 +6918,9 @@ std::string Engine::engine_info() const {
         sp["kind"]    = drafter_.kind == RAD_DRAFT_BLOCK ? "block" : "serial";
         sp["depth"]   = drafter_.depth;
     }
+    sp["grammar_jump_forward"] = cfg_.grammar_jump_forward;
+    if (cfg_.grammar_jump_forward)
+        sp["grammar_jump_max"] = cfg_.grammar_jump_max;
     e["speculation"] = std::move(sp);
     /* --expert-stats: where the counts are, for a client that reads them. */
     if (xstats_) e["expert_stats"] = { { "file", xstats_->path() }, { "interval_s", 30 } };

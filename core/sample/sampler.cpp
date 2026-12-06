@@ -820,6 +820,107 @@ bool Sampler::speculation_fixed(uint64_t req_id) const {
     return it != seqs_.end() && (!it->second.grammar || it->second.grammar->can_speculate());
 }
 
+bool Sampler::grammar_active(uint64_t req_id) const {
+    auto it = seqs_.find(req_id);
+    if (it == seqs_.end() || !it->second.grammar) return false;
+    return !it->second.grammar->deferring_think() && it->second.grammar->constrains();
+}
+
+int Sampler::peek_forced_tokens(const Request& r, int max_steps, int32_t* out_ids) {
+    if (!vocab_ || max_steps <= 0 || !out_ids) return 0;
+    auto it = seqs_.find(r.id);
+    if (it == seqs_.end() || !it->second.grammar) return 0;
+    SeqState& st = it->second;
+    GrammarBackend* gr = st.grammar.get();
+    /* Never jump while deferred inside `<think>...</think>`, while lazy-untriggered, or when
+     * the backend cannot safely snapshot/rollback. */
+    if (gr->deferring_think() || !gr->constrains() || !gr->can_speculate()) return 0;
+
+    const SamplingParams& sp = r.sp;
+    /* N-gram ban can mask out a grammar-allowed token; skip jump so every jumped token is 100%
+     * forced under the combined mask. */
+    if (ngram_ban_on(sp)) return 0;
+
+    /* Respect max_tokens: a verify step with k drafts emits up to k + 1 tokens (k drafts + 1
+     * bonus), so never propose more than remaining - 1 drafts (zero wasted rows past max_tokens). */
+    const int64_t n_out = (int64_t)r.output.size();
+    if (r.max_tokens > 0) {
+        const int64_t rem = r.max_tokens - n_out;
+        if (rem <= 1) return 0;
+        if ((int64_t)max_steps > rem - 1) max_steps = (int)(rem - 1);
+    }
+
+    /* If an eager grammar runs alongside an active thinking budget while inside `<think>`, skip
+     * jumping so we never collide with `force_close()`. */
+    if (sp.thinking_budget >= 0 && sp.reasoning.known()) {
+        ReasoningCount think = st.think;
+        size_t seen = st.think_seen;
+        if (seen > (size_t)n_out) {
+            think.start(sp.reasoning);
+            seen = 0;
+        }
+        for (; seen < (size_t)n_out; ++seen) think.push(sp.reasoning, r.output[seen]);
+        if (think.inside()) return 0;
+    }
+
+    const int32_t* stop_ptr = sp.stop_token_ids.empty() ? nullptr : sp.stop_token_ids.data();
+    const int      n_stop   = (int)sp.stop_token_ids.size();
+    const int32_t* sup_ptr  = sp.suppress_tokens.empty() ? nullptr : sp.suppress_tokens.data();
+    const int      n_sup    = (int)sp.suppress_tokens.size();
+
+    uint32_t* scratch = mask_full_.empty() ? nullptr : mask_full_.data();
+    const int64_t scratch_words = (int64_t)mask_full_.size();
+    int n = gr->peek_forced_tokens(max_steps, out_ids, scratch, scratch_words,
+                                   stop_ptr, n_stop, sup_ptr, n_sup);
+    if (n <= 0) return 0;
+
+    /* Never jump across text-level stop strings (`Request::stop`). Truncate strictly before any
+     * forced token that would complete a stop string so that token is emitted cleanly as the
+     * bonus (or plain) token without wasting rows past the stop boundary. */
+    if (!r.stop.empty()) {
+        size_t max_stop_len = 0;
+        for (const std::string& s : r.stop)
+            if (s.size() > max_stop_len) max_stop_len = s.size();
+        if (max_stop_len > 0) {
+            const int32_t n_tok = vocab_->n_tokens();
+            std::string tail;
+            if (max_stop_len > 1 && !r.output.empty()) {
+                const size_t need = max_stop_len - 1;
+                size_t start_idx = r.output.size();
+                size_t bytes = 0;
+                while (start_idx > 0 && bytes < need) {
+                    const int32_t tid = r.output[start_idx - 1];
+                    if (tid < 0 || tid >= n_tok) break;
+                    bytes += vocab_->token_piece(tid).size();
+                    --start_idx;
+                }
+                tail.reserve(bytes + 64);
+                for (size_t j = start_idx; j < r.output.size(); ++j) {
+                    const int32_t tid = r.output[j];
+                    if (tid >= 0 && tid < n_tok) tail += vocab_->token_piece(tid);
+                }
+                if (tail.size() > need) tail.erase(0, tail.size() - need);
+            }
+            auto has_stop = [&](const std::string& text) -> bool {
+                for (const std::string& s : r.stop)
+                    if (!s.empty() && text.find(s) != std::string::npos) return true;
+                return false;
+            };
+            if (has_stop(tail)) return 0;
+            for (int i = 0; i < n; ++i) {
+                const int32_t tid = out_ids[i];
+                if (tid < 0 || tid >= n_tok) { n = i; break; }
+                tail += vocab_->token_piece(tid);
+                if (has_stop(tail)) { n = i; break; }
+                if (max_stop_len == 1) tail.clear();
+                else if (tail.size() > max_stop_len - 1)
+                    tail.erase(0, tail.size() - (max_stop_len - 1));
+            }
+        }
+    }
+    return n;
+}
+
 /* ================================================================== the step path */
 
 /* Every state must name this request and its own round: one from another request or round would
@@ -1009,10 +1110,11 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             if (couple_) {
                 couple_stage_[row] = RadMtpCoupleState{};
                 const auto sit = seqs_.find(r->id);
-                /* A suffix chain (Request::draft_suffix) was not drawn from the head's law: no row of
-                 * it binds a state, so each is the target's plain draw. */
+                /* A suffix chain (Request::draft_suffix) or grammar-forced jump chain
+                 * (Request::draft_grammar_jump) was not drawn from the head's law: no row of it
+                 * binds a coupled state, so each is the target's plain draw. */
                 if (sit != seqs_.end() && !sp.greedy() && r->draft && !r->draft_suffix &&
-                    k + 1 < n_pos && k < sit->second.couple_n) {
+                    !r->draft_grammar_jump && k + 1 < n_pos && k < sit->second.couple_n) {
                     const RadMtpCoupleState& c = sit->second.couple[k];
                     /* Same request and seed, this row's round, position and proposed token
                      * (rad_mtp_couple_binds); anything else is a stale state from another step. */

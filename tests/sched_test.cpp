@@ -14762,3 +14762,214 @@ TEST(spec_online_estimator_supports_full_15_round_dflash2_depth) {
     CHECK(k_drop <= 8);
     CHECK(k_drop >= 6);
 }
+
+TEST(grammar_jump_forward_scheduler_priority_budget_preempt_and_pipelining) {
+    /* 1. Standalone grammar_jump_only mode: constrained request jumps forced tokens while
+     *    unconstrained sibling stays at n_spec == 0 (no unintended prompt-lookup n-gram drafts),
+     *    and metrics count grammar_jump_steps / grammar_jump_tokens accurately. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256);
+        f.cfg.n_spec = 8;
+        f.cfg.grammar_jump_forward = true;
+        f.cfg.grammar_jump_max = 8;
+        f.cfg.grammar_jump_only = true;
+        CHECK_OK(f.start());
+
+        f.sch.set_grammar_jump_fn([](const Request& r, int max_steps, int32_t* out) -> int {
+            if (r.sp.grammar.empty()) return 0;
+            const int n = std::min(max_steps, 4);
+            for (int i = 0; i < n; ++i) out[i] = 500 + i;
+            return n;
+        });
+
+        /* Constrained request + unconstrained request with repeating prompt (would trigger ngram
+         * if grammar_jump_only were not guarding draft_ngram!). */
+        const uint64_t s_gram = f.submit(6, 32);
+        f.sch.find(s_gram)->sp.grammar = "root ::= \"{\\\"ok\\\":true}\"";
+        f.sch.find(s_gram)->grammar_active = true;
+
+        const uint64_t s_free = f.submit(12, 32);
+        {
+            Request* rf = f.sch.find(s_free);
+            rf->prompt = { 10, 11, 12, 13, 14, 15, 10, 11, 12, 13, 14, 15 };
+        }
+
+        /* Prefill step: n_spec == 0 for both. */
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.plan().e.size(), (size_t)2);
+        CHECK_EQ(f.sch.plan().e[0].n_spec, 0);
+        CHECK_EQ(f.sch.plan().e[1].n_spec, 0);
+        f.commit_plain(10);
+
+        /* Decode step: constrained request gets 4 grammar-jump tokens; unconstrained gets 0! */
+        REQUIRE(f.sch.step() != nullptr);
+        const StepPlan& p = f.sch.plan();
+        REQUIRE_EQ(p.e.size(), (size_t)2);
+        for (const StepEntry& e : p.e) {
+            if (e.seq == s_gram) {
+                CHECK_EQ(e.n_spec, 4);
+                CHECK(e.grammar_jump);
+                CHECK(e.req->draft_grammar_jump);
+                CHECK_EQ(e.draft[0], 500);
+                CHECK_EQ(e.draft[3], 503);
+            } else {
+                CHECK_EQ(e.n_spec, 0);
+                CHECK(!e.grammar_jump);
+                CHECK(!e.req->draft_grammar_jump);
+            }
+        }
+        /* Commit all 4 forced tokens accepted for s_gram and 0 for s_free. */
+        int32_t acc[2] = { 0, 0 };
+        int32_t tok[2] = { 600, 601 };
+        uint8_t eos[2] = { 0, 0 };
+        for (size_t i = 0; i < p.e.size(); ++i)
+            if (p.e[i].seq == s_gram) acc[i] = 4;
+        Scheduler::StepResult res{};
+        res.n_seq = 2; res.n_accepted = acc; res.token = tok; res.eos = eos;
+        CHECK_OK(f.sch.commit(res));
+
+        const SchedMetrics m = f.sch.metrics();
+        CHECK_EQ(m.grammar_jump_steps, 1L);
+        CHECK_EQ(m.grammar_jump_tokens, 4L);
+        CHECK(!f.sch.find(s_gram)->draft_grammar_jump);
+    }
+
+    /* 2. Priority over device drafter (set_draft) + --spec-verify-budget (Arm A) prioritization
+     *    + step_next() pipelining hold (holds when grammar_active, pipelines when deferred/free). */
+    {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256);
+        f.cfg.n_spec = 5;
+        f.cfg.grammar_jump_forward = true;
+        f.cfg.grammar_jump_max = 5;
+        f.cfg.spec_verify_budget = 6;  /* 2 decode seqs -> 2 base rows + 4 verify slots! */
+        f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+        f.prog.drafter.depth = 5;
+        CHECK_OK(f.start());
+
+        bool emit_forced = false;
+        f.sch.set_grammar_jump_fn([&](const Request& r, int max_steps, int32_t* out) -> int {
+            if (!emit_forced || r.sp.grammar.empty()) return 0;
+            const int n = std::min(max_steps, 4);
+            for (int i = 0; i < n; ++i) out[i] = 800 + i;
+            return n;
+        });
+
+        const uint64_t s_gram = f.submit(4, 32);
+        f.sch.find(s_gram)->sp.grammar = "root ::= \"abcd\"";
+        f.sch.find(s_gram)->speculation_fixed = true;
+        f.sch.find(s_gram)->grammar_active = false;  /* starts <think>-deferred! */
+
+        const uint64_t s_head = f.submit(4, 32);
+        f.sch.find(s_head)->speculation_fixed = true;
+
+        /* Prefill both. */
+        REQUIRE(f.sch.step() != nullptr);
+        /* While s_gram is <think>-deferred (grammar_active == false), step_next() MUST pipeline! */
+        f.sch.expect_draft(s_gram, 2);
+        f.sch.expect_draft(s_head, 2);
+        REQUIRE(f.sch.step_next() != nullptr);
+        f.commit_plain(20);
+        const int32_t hd[5] = { 70, 71, 72, 73, 74 };
+        CHECK_OK(f.sch.set_draft(s_gram, hd, 2));
+        CHECK_OK(f.sch.set_draft(s_head, hd, 2));
+        f.sch.promote_next();
+
+        /* Now </think> closes -> grammar_active = true! step_next() MUST hold pipelining! */
+        f.sch.find(s_gram)->grammar_active = true;
+        f.sch.expect_draft(s_gram, 2);
+        f.sch.expect_draft(s_head, 2);
+        CHECK(f.sch.step_next() == nullptr);
+        f.commit_plain(21);
+
+        /* Both get device-drafter proposals of length 5; emit_forced=true gives s_gram 4 forced
+         * tokens (marginal = 1.0) vs s_head's guessed drafts (alpha = 0.5). Budget=6 leaves 4
+         * draft slots: Arm A MUST award all 4 slots to s_gram's 100%-certain forced jump and
+         * keep total verify rows sum(1 + k_i) == 6 <= budget! */
+        CHECK_OK(f.sch.set_draft(s_gram, hd, 5));
+        CHECK_OK(f.sch.set_draft(s_head, hd, 5));
+        emit_forced = true;
+
+        REQUIRE(f.sch.step() != nullptr);
+        const StepPlan& p = f.sch.plan();
+        int64_t total_rows = 0;
+        for (const StepEntry& e : p.e) {
+            total_rows += 1 + e.n_spec;
+            if (e.seq == s_gram) {
+                CHECK(e.grammar_jump);
+                CHECK_EQ(e.n_spec, 4);
+                CHECK_EQ(e.draft[0], 800);
+            } else {
+                CHECK(!e.grammar_jump);
+                CHECK_EQ(e.n_spec, 0);
+            }
+        }
+        CHECK(total_rows <= f.cfg.spec_verify_budget);
+        f.commit_plain(22);
+
+        /* When GrammarJumpFn returns 0 (ambiguous grammar state), device drafter takes over! */
+        emit_forced = false;
+        CHECK_OK(f.sch.set_draft(s_gram, hd, 5));
+        CHECK_OK(f.sch.set_draft(s_head, hd, 5));
+        REQUIRE(f.sch.step() != nullptr);
+        for (const StepEntry& e : f.sch.plan().e) {
+            CHECK(!e.grammar_jump);
+            if (e.seq == s_gram && e.n_spec > 0) CHECK_EQ(e.draft[0], 70);
+        }
+        f.commit_plain(23);
+    }
+
+    /* 3. Preemption rollback & KV headroom trimming: tiny KV pool forces grammar-jump trim first,
+     *    and preemption cleanly resets draft_grammar_jump so recompute prefill runs with n_spec=0. */
+    {
+        Fixture f;
+        /* Tight paged pool: 4 blocks * 16 tokens = 64 tokens total. */
+        f.build(/*blocks=*/4, /*states=*/8, /*max_tok=*/128);
+        f.cfg.n_spec = 8;
+        f.cfg.grammar_jump_forward = true;
+        f.cfg.grammar_jump_max = 8;
+        f.cfg.grammar_jump_only = true;
+        f.cfg.prefix_cache = false;
+        CHECK_OK(f.start());
+
+        f.sch.set_grammar_jump_fn([](const Request& r, int max_steps, int32_t* out) -> int {
+            if (r.sp.grammar.empty()) return 0;
+            const int n = std::min(max_steps, 8);
+            for (int i = 0; i < n; ++i) out[i] = 900 + i;
+            return n;
+        });
+
+        /* Request 1 uses 3 blocks (47 tokens); Request 2 uses 1 block (15 tokens) -> 0 free blocks! */
+        (void)f.submit(47, 32);
+        const uint64_t s2 = f.submit(15, 32);
+        f.sch.find(s2)->sp.grammar = "root ::= \"abcdefgh\"";
+        f.sch.find(s2)->grammar_active = true;
+
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(30);
+
+        /* Step 2: s1 needs token 48 (fits in block 3); s2 at 15 tokens + 1 decode fits in block 1
+         * (16 tokens), while 1 + 8 drafts would need a 2nd block (unavailable). KV headroom trim
+         * MUST shrink s2's jump to 0 WITHOUT preempting s2! */
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.metrics().preemptions, 0L);
+        for (const StepEntry& e : f.sch.plan().e) {
+            if (e.seq == s2) {
+                CHECK_EQ(e.n_spec, 0);
+                CHECK(!e.grammar_jump);
+            }
+        }
+        f.commit_plain(31);
+
+        /* Step 3: s1 now at 48 tokens needs block 4 -> preempts s2! Verify clean reset. */
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK(f.sch.metrics().preemptions >= 1L);
+        Request* r2 = f.sch.find(s2);
+        REQUIRE(r2 != nullptr);
+        CHECK_EQ(r2->n_draft, 0);
+        CHECK(!r2->draft_grammar_jump);
+        f.commit_plain(32);
+    }
+}
+

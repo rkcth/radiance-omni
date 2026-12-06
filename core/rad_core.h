@@ -1196,6 +1196,14 @@ struct Request {
      * sequence's own history, not drawn from the head's law. The coupled sampler binds no state to
      * its rows, whatever stale states the head's own draft for the same positions left. */
     bool                 draft_suffix = false;
+    /* The draft is a lossless GBNF forced-token jump-forward chain (--grammar-jump-forward):
+     * every token is the unique admissible token under the active grammar mask (post-mask
+     * probability 1.0), not drawn from any head drafter's law, so coupled verify skips its rows. */
+    bool                 draft_grammar_jump = false;
+    /* True while this request has an actively constraining grammar attached (false when no grammar,
+     * lazy-untriggered, or `<think>`-deferred). Updated by Engine after begin_request/accept_token
+     * so `step_next()` only holds pipelining when forced-token jumps can trigger. */
+    bool                 grammar_active = false;
     int32_t              n_accepted = 0;      /* from the previous verify */
 
     /* Whether this request may be speculated on. Written by the engine after every step, read by
@@ -1761,6 +1769,17 @@ struct Config {
      * confidence bound. Recommends per-sequence optimal draft depth k_i in [0..max_spec] and feeds
      * calibrated marginal probabilities to Arm A and --draft-depth-load. Off by default. */
     bool        spec_online_estimator = false;
+    /* --grammar-jump-forward off|on (RADIANCE_GRAMMAR_JUMP_FORWARD): lossless token-level GBNF
+     * forced-token jump-forward. When an active (non-deferred) grammar mask admits strictly one
+     * non-EOG token (`popcount == 1`), peeks up to `grammar_jump_max` consecutive forced tokens
+     * and submits them as host-proposed drafts through the exact speculative verify pipeline
+     * (100% BPE-exact, exact KV/GDN state and logprobs). Off by default until live A/B verified. */
+    bool        grammar_jump_forward = false;
+    int         grammar_jump_max = 16;
+    /* Internal: set at bringup when `n_spec` was raised from 0 solely to provide verify slots for
+     * `--grammar-jump-forward` on a container without a draft head (so unconstrained requests do
+     * not accidentally enable prompt-lookup `draft_ngram`). */
+    bool        grammar_jump_only = false;
 
     /* ---------------- KL DIVERGENCE AGAINST A REFERENCE (core/kld.h) ----------------
      *

@@ -146,6 +146,7 @@ inline SchedMetrics bridge_metrics(const rad::SchedMetrics& m) {
     o.lookup_held_drafts = m.lookup_held_drafts; o.lookup_held_hits = m.lookup_held_hits;
     o.suffix_steps = m.suffix_steps;             o.suffix_rows = m.suffix_rows;
     o.suffix_accepted = m.suffix_accepted;       o.suffix_held_ahead = m.suffix_held_ahead;
+    o.grammar_jump_steps = m.grammar_jump_steps; o.grammar_jump_tokens = m.grammar_jump_tokens;
     o.draft_zero_cycles = m.draft_zero_cycles;   o.draft_probe_cycles = m.draft_probe_cycles;
     o.draft_zero_moves = m.draft_zero_moves;
     o.hybrid_lookup = m.hybrid_lookup;           o.hybrid_head = m.hybrid_head;
