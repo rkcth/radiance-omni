@@ -10127,7 +10127,10 @@ TEST(gemma4_31b_dflash2_folds_each_residual_add_into_the_next_norm) {
     for (int off = 0; off < 2; ++off) {
         RadBuilder b;
         g431df2_encs(b, true);
-        if (off) b.refuse.insert("add_rmsnorm");
+        if (off) {
+            b.refuse.insert("add_rmsnorm");
+            b.refuse.insert("dflash_conv_add_rmsnorm");
+        }
         RadBuildCtx ctx = build_ctx(0, 4);
         ctx.max_tok = 2048;
         ctx.max_spec = 7;
@@ -10136,7 +10139,8 @@ TEST(gemma4_31b_dflash2_folds_each_residual_add_into_the_next_norm) {
         const auto v = run_passes(b, gemma4_bf16::step, { qry.get() }, 0, 4);
         REQUIRE(steps_ok(v));
         const std::vector<std::string> ops = issued_ops(b, *v[0]);
-        CHECK_EQ(count_issued(ops, "add_rmsnorm"), off ? 0 : 2 * L);
+        CHECK_EQ(count_issued(ops, "add_rmsnorm") + count_issued(ops, "dflash_conv_add_rmsnorm"),
+                 off ? 0 : 2 * L);
         CHECK_EQ(count_issued(ops, "add"), off ? 2 * L : 0);
         CHECK_EQ(count_issued(ops, "rmsnorm"), off ? 2 * L + 1 : 1);
     }
@@ -10178,7 +10182,7 @@ TEST(gemma4_31b_dflash2_query_pass_prefetches_beside_its_all_reduces) {
                 CHECK_EQ(c.issues[i].lane, pf_lane);
                 size_t g = i;   /* the GEMM before this read (and any read issued with it) */
                 while (g > 0 && ops[g - 1] == "prefetch") --g;
-                CHECK(g > 0 && ops[g - 1] == "gemm_nt_q" &&
+                CHECK(g > 0 && (ops[g - 1] == "gemm_nt_q" || ops[g - 1] == "gemm_nt_q_multi") &&
                       ordered(c, g - 1, i));
                 CHECK(i + 1 < ops.size() &&
                       (ops[i + 1] == "all_reduce" || ops[i + 1] == "qkv_norm_rope_kv_store" ||
@@ -14586,22 +14590,22 @@ struct ArchCases {
             nullptr, 3, { "ar_rmsnorm_quant_fp8" }, 0x91408682a38a1754ull);
         add("qwen35_fp8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return qwen35_fp8::declare(b, q35df.meta(), &c); },
-            qwen35_fp8::step, 7, {}, 0xf635dff76cc2fd82ull);
+            qwen35_fp8::step, 7, {}, 0x82d39f5d719881aeull);
         add("qwen35_w8a8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            qwen35_w8a8::step, 7, {}, 0x1b947d44167b9e63ull);
+            qwen35_w8a8::step, 7, {}, 0x7186e626bf336bfdull);
         add("qwen35_w8a8 + DFlash2, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0x657614fb6022b163ull);
+            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0xd7fde6ba5361e179ull);
         add("qwen35moe_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35moe_fp8::declare(b, q35moe.meta(), &c); },
             qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);
         add("qwen4exp_fp8", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 1); return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x5e4aa781dd0a8265ull);
+            qwen4exp_fp8::step, 3, {}, 0xd386649b73a44919ull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, { "ar_hc_write" }, 0x4c0ee9dc540c7a66ull);
+            nullptr, 3, { "ar_hc_write" }, 0xa2ba494cde2b9ba4ull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
@@ -14613,7 +14617,7 @@ struct ArchCases {
                 auto c = q4_ctx(0, 1);
                 c.kv_dtype = RAD_BF16;
                 return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x5e4aa781dd0a8265ull);
+            qwen4exp_fp8::step, 3, {}, 0xd386649b73a44919ull);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
             lfm2_bf16::step, 0, {}, 0x5bce917918dbd478ull);
@@ -15836,11 +15840,11 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * front of q|gate, the indexer's keys behind the attention's launches and, at the verify,
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
-        { "qwen4exp_fp8", 1, 0, 0x881ba494c03cf58cull, 0xb168a4c58f8d8de4ull },
-        { "qwen4exp_fp8", 2, 0, 0xbffe09779e2ef4bdull, 0xd6a934ef994f1d61ull },
-        { "qwen4exp_fp8", 2, 1, 0xf46b5a266ae4adc4ull, 0x5c2748da0ce70561ull },
-        { "qwen4exp_fp8", 4, 0, 0x99d61a3674d165d9ull, 0xb73c5153743fe511ull },
-        { "qwen4exp_fp8", 4, 3, 0x3406b7110ef6eec3ull, 0xd20c858b21e7bfa3ull },
+        { "qwen4exp_fp8", 1, 0, 0x7586d37b22aa8d16ull, 0x9a74905caff32b84ull },
+        { "qwen4exp_fp8", 2, 0, 0xfb48e9af97c8529cull, 0x83b7e1c5de088cadull },
+        { "qwen4exp_fp8", 2, 1, 0x968946a023f2b1b7ull, 0xe2ab0ed21c9c67bbull },
+        { "qwen4exp_fp8", 4, 0, 0xd670a1ab9036ed16ull, 0x29d9fc779805db19ull },
+        { "qwen4exp_fp8", 4, 3, 0x22507c0383fa5f40ull, 0x1c8de33326f08ab1ull },
         { "qwen35_fp8", 1, 0, 0x0f08ba5027cba71aull, 0xa7ec3cf6252cd441ull },
         { "qwen35_fp8", 2, 1, 0xe7780f241685a18bull, 0xdd5d65ef158c4136ull },
         { "qwen35moe_fp8", 1, 0, 0xb1e6173bd121dc2aull, 0x2b5989b2a6dbc7dfull },

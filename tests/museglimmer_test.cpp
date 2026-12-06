@@ -1851,7 +1851,8 @@ TEST(muse_dflash2_serves_a_rotated_iqr_drafter) {
      * query gate_up + silu + had_quant_act_i8g into IQR gemm_nt_q_gated. */
     CHECK_EQ(count_issued(issued_ops(b, *v[1]), "had_quant_act_i8g"), 1);
     CHECK_EQ(count_issued(issued_ops(b, *v[1]), "rmsnorm_had_quant_i8g"), 1);
-    CHECK_EQ(count_issued(issued_ops(b, *v[2]), "had_quant_act_i8g"), 6);
+    CHECK_EQ(count_issued(issued_ops(b, *v[2]), "had_quant_act_i8g"), 2);
+    CHECK_EQ(count_issued(issued_ops(b, *v[2]), "dflash_conv_had_quant_i8g"), 4);
     CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gemm_nt_q_gated"), 2);
     CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gemm_nt_q"), 10);
 

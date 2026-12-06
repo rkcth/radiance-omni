@@ -1377,7 +1377,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                                        RAD_STR("dtype", g.dtype)),
                                             RAD_WEIGHTS(base_w));
                 return h && rad_op_resolved(b, h)
-                    ? rw(b, h, {w.h, w.h2, w.coef}, {w.h2q, w.h2s})
+                    ? rw(b, h, {w.h, w.coef}, {w.h2q, w.h2s})
                     : (rad_op)0;
             };
             bool all_q = true;
@@ -1470,15 +1470,27 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                     const int i = (int)l;
                     if (l > 0 && rad_op_reads(b, op_acoef[i], &w.h2, 1) < 0) return RAD_E_INVAL;
                     if (rad_op_reads(b, op_fcoef[i], &w.h2, 1) < 0) return RAD_E_INVAL;
-                    if (rad_op_reads(b, op_aconv[i], &w.h2, 1) < 0) return RAD_E_INVAL;
-                    if (rad_op_writes(b, op_aconv[i], &w.h, 1) < 0) return RAD_E_INVAL;
+                    if (l > 0) {
+                        if (rad_op_reads(b, op_aconv[i], &w.h2, 1) < 0) return RAD_E_INVAL;
+                        if (rad_op_writes(b, op_aconv[i], &w.h, 1) < 0) return RAD_E_INVAL;
+                        if (op_aconv_q[i] && rad_op_reads(b, op_aconv_q[i], &w.h2, 1) < 0)
+                            return RAD_E_INVAL;
+                    }
                     if (rad_op_reads(b, op_fconv[i], &w.h2, 1) < 0) return RAD_E_INVAL;
                     if (rad_op_writes(b, op_fconv[i], &w.h, 1) < 0) return RAD_E_INVAL;
+                    if (op_fconv_q[i] && rad_op_reads(b, op_fconv_q[i], &w.h2, 1) < 0)
+                        return RAD_E_INVAL;
                     if (block_lo) {
-                        if (rad_op_reads(b, op_aconv_lo[i], &w.h2, 1) < 0) return RAD_E_INVAL;
-                        if (rad_op_writes(b, op_aconv_lo[i], &w.h, 1) < 0) return RAD_E_INVAL;
+                        if (l > 0) {
+                            if (rad_op_reads(b, op_aconv_lo[i], &w.h2, 1) < 0) return RAD_E_INVAL;
+                            if (rad_op_writes(b, op_aconv_lo[i], &w.h, 1) < 0) return RAD_E_INVAL;
+                            if (op_aconv_q_lo[i] && rad_op_reads(b, op_aconv_q_lo[i], &w.h2, 1) < 0)
+                                return RAD_E_INVAL;
+                        }
                         if (rad_op_reads(b, op_fconv_lo[i], &w.h2, 1) < 0) return RAD_E_INVAL;
                         if (rad_op_writes(b, op_fconv_lo[i], &w.h, 1) < 0) return RAD_E_INVAL;
+                        if (op_fconv_q_lo[i] && rad_op_reads(b, op_fconv_q_lo[i], &w.h2, 1) < 0)
+                            return RAD_E_INVAL;
                     }
                 }
             }
