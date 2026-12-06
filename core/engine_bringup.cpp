@@ -2088,8 +2088,8 @@ int Engine::declare() {
             if (const char* cap = std::getenv("RADIANCE_CVEC_CAPTURE_FILE"); cap && *cap) {
                 if (cfg_.effective_slot_seqs() != 1) {
                     RAD_ERR("RADIANCE_CVEC_CAPTURE_FILE requires --max-num-seqs 1 with TTC "
-                            "disabled (got effective slot_seqs=%d after CAST TTC promotion)",
-                            cfg_.effective_slot_seqs());
+                            "disabled (got effective slot_seqs=%lld after CAST TTC promotion)",
+                            (long long)cfg_.effective_slot_seqs());
                     return RAD_E_INVAL;
                 }
             }

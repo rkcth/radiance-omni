@@ -120,7 +120,7 @@ extern "C" int gen_rad_dflash_conv(const RadArgs* a, RadStream s) {
     if (bsz & (bsz - 1)) return GEN_NO(RAD_E_INVAL);
     if (dpitch != 2LL * taps * NG) return GEN_NO(RAD_E_STRIDE);
     long long d_inner = 1;
-    for (int i = 1; i < d->rank; ++i) d_inner *= d->shape[i];
+    for (uint32_t i = 1; i < d->rank; ++i) d_inner *= d->shape[i];
     if (gen_numel(bs) < (long long)taps * H || d->shape[0] < T ||
         d_inner < (long long)taps * NG)
         return GEN_NO(RAD_E_SHAPE);
