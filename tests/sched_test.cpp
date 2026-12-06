@@ -14530,4 +14530,80 @@ TEST(spec_online_estimator_cold_start_refit_gate_mixed_step_and_adaptive_consist
         f.sch.block_end();
         f.commit_plain(6);
     }
+
+    /* 4. Neon R3 P1 #1: homogeneous serial drafter (depth=5) after a low-q_max spell (q_max=0.20
+     *    with occasional accepted=1 so logit_q_ewma[1] == -1.39) transitioning to high-q_max=0.98
+     *    MUST NOT permanently latch at k = 1 when probe #1 only observes n_q = 1! Also verify that
+     *    flushing ring_ with k = 1 high-q_max chains refreshes logit_q_ewma[1..7] for new seqs. */
+    {
+        /* 4a. Direct estimator test: low-q_max spell at r=0..1, then k=1 high-q_max flush. */
+        SpecOnlineEstimator est;
+        const float q_lo[2] = { 0.20f, 0.20f };
+        for (int i = 0; i < 64; ++i)
+            est.observe_chain(2, (i % 4 == 0) ? 1 : 0, q_lo, 2, /*auto_refit=*/false);
+        est.refit();
+        CHECK(est.params().logit_q_ewma[1] < -1.0);
+
+        /* Single k=1 probe with q_max[0]=0.98 must carry forward z to r>=2 and jump above k=1! */
+        const float q_hi1[1] = { 0.98f };
+        CHECK(est.params().recommend_depth(5, q_hi1, 1) >= 4);
+
+        /* After flushing ring_ with k=1 chains (never observing r>=1), logit_q_ewma[1..7] must
+         * refresh from the active ring window (never stay frozen at -1.39) so n_q=0 recovers! */
+        for (int i = 0; i < SpecOnlineEstimator::kRingCap + 16; ++i)
+            est.observe_chain(1, 1, q_hi1, 1, /*auto_refit=*/false);
+        est.refit();
+        CHECK(est.params().logit_q_ewma[1] > 3.0);
+        CHECK(est.params().recommend_depth(5, nullptr, 0) >= 4);
+
+        /* 4b. Full pipelined serial-drafter Scheduler recovery test passing strictly n_q = cur_spec. */
+        Fixture f;
+        f.build(/*blocks=*/8192, /*states=*/64, /*max_tok=*/256);
+        f.cfg.n_spec = 5;
+        f.cfg.spec_online_estimator = true;
+        f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+        f.prog.drafter.depth = 5;
+        CHECK_OK(f.start());
+
+        const uint64_t s1 = f.submit(4, 256);
+        f.sch.find(s1)->speculation_fixed = true;
+        REQUIRE(f.sch.step() != nullptr);
+
+        /* Low-q_max spell pushing logit_q_ewma[0..1] to -1.39 and pruning to k = 0. */
+        for (int i = 0; i < 64; ++i)
+            f.sch.observe_spec_chain(s1, q_lo, 2, 2, (i % 4 == 0) ? 1 : 0,
+                                     /*defer_refit=*/(i + 1 < 64));
+        f.sch.refresh_spec_estimator();
+        REQUIRE(f.sch.spec_estimator_snapshot().n_refits >= 1);
+
+        const int32_t d5[5] = { 1, 2, 3, 4, 5 };
+        const float q_hi5[5] = { 0.98f, 0.98f, 0.98f, 0.98f, 0.98f };
+        int max_spec_seen = 0;
+        int32_t tok_id = 900;
+        for (int step = 0; step < 30; ++step) {
+            const int cur_spec = f.sch.plan().e[0].n_spec;
+            if (cur_spec > max_spec_seen) max_spec_seen = cur_spec;
+            if (max_spec_seen >= 4) break;
+            int rounds = 5;
+            Scheduler::SerialRow srows[4];
+            const int ns = f.sch.serial_begin(&rounds, srows, 4);
+            if (ns > 0) {
+                for (int i = 0; i < ns; ++i) f.sch.expect_draft(srows[i].seq, rounds);
+            }
+            const RadBatch* nb = f.sch.step_next();
+            REQUIRE(nb != nullptr);
+            f.commit_plain(++tok_id);
+            f.sch.serial_end(ns > 0 ? rounds : 0);
+            if (ns > 0) {
+                for (int i = 0; i < ns; ++i) CHECK_EQ(f.sch.set_draft(srows[i].seq, d5, rounds), RAD_OK);
+            }
+            /* Strictly realistic serial-drafter settle: only cur_spec q_max entries exist! */
+            if (cur_spec > 0) {
+                f.sch.observe_spec_chain(s1, q_hi5, cur_spec, cur_spec, cur_spec);
+            }
+            f.sch.promote_next();
+        }
+        CHECK(max_spec_seen >= 4);
+        f.commit_plain(++tok_id);
+    }
 }

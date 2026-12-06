@@ -174,18 +174,25 @@ struct SpecOnlineParams {
     }
 
     /* Marginal acceptance probability P(accept through depth_1based) = prod_{r=1..depth} c_r.
-     * Uses q_max[r-1] when r <= n_q and q_max[r-1] is finite in [0, 1], else online logit_q_ewma.
-     * Strictly non-increasing in depth_1based (prefix-closed). */
+     * Uses q_max[r-1] when r <= n_q and q_max[r-1] is finite in [0, 1]; for r > n_q, carries
+     * forward this sequence's last valid observed logit(q_max) (preventing stale global EWMA
+     * at deeper positions from latching depth at k = 1), falling back to online logit_q_ewma
+     * only when no valid q_max was supplied. Strictly non-increasing in depth_1based. */
     double predict_marginal(int depth_1based, const float* q_max, int n_q,
                             double seq_bias = 0.0) const {
         if (depth_1based <= 0) return 1.0;
         double prod = 1.0;
+        bool   has_last_z = false;
+        double last_z = 0.0;
         for (int r = 1; r <= depth_1based; ++r) {
-            double z = logit_q_ewma[clamp_pos_idx(r)];
+            double z = has_last_z ? last_z : logit_q_ewma[clamp_pos_idx(r)];
             if (q_max && r <= n_q) {
                 const double q = (double)q_max[r - 1];
-                if (std::isfinite(q) && q >= 0.0 && q <= 1.0)
+                if (std::isfinite(q) && q >= 0.0 && q <= 1.0) {
                     z = spec_detail::safe_logit(q, kProbEps);
+                    last_z = z;
+                    has_last_z = true;
+                }
             }
             prod *= predict_cond_z(r, z, seq_bias);
         }
@@ -205,12 +212,17 @@ struct SpecOnlineParams {
         double expected = 1.0;
         double best_rate = 1.0;   /* k = 0: E(0) / C(0) = 1.0 / 1.0 */
         int    best_k = 0;
+        bool   has_last_z = false;
+        double last_z = 0.0;
         for (int r = 1; r <= max_spec; ++r) {
-            double z = logit_q_ewma[clamp_pos_idx(r)];
+            double z = has_last_z ? last_z : logit_q_ewma[clamp_pos_idx(r)];
             if (q_max && r <= n_q) {
                 const double q = (double)q_max[r - 1];
-                if (std::isfinite(q) && q >= 0.0 && q <= 1.0)
+                if (std::isfinite(q) && q >= 0.0 && q <= 1.0) {
                     z = spec_detail::safe_logit(q, kProbEps);
+                    last_z = z;
+                    has_last_z = true;
+                }
             }
             prod *= predict_cond_z(r, z, seq_bias);
             if (out_marginal) out_marginal[r - 1] = prod;
@@ -321,9 +333,10 @@ public:
         params_.slope  = fitted.slope;
         params_.sqrt_S = fitted.sqrt_S;
         for (int k = 0; k < kMaxPos; ++k) {
-            params_.intercept[k] = fitted.intercept[k];
-            params_.center[k]    = fitted.center[k];
-            params_.se_b[k]      = fitted.se_b[k];
+            params_.intercept[k]    = fitted.intercept[k];
+            params_.center[k]       = fitted.center[k];
+            params_.se_b[k]         = fitted.se_b[k];
+            params_.logit_q_ewma[k] = fitted.logit_q_ewma[k];
         }
         ++params_.n_refits;
     }
@@ -473,10 +486,14 @@ public:
             if (!accepted_step) break;
         }
 
-        /* Recompute exact arrowhead Hessian at final (w, b) for conservative LCB covariance. */
+        /* Recompute exact arrowhead Hessian at final (w, b) for conservative LCB covariance, and
+         * refresh active-ring recency-weighted logit(q_max) means so unobserved deeper positions
+         * never stay frozen at stale pre-regime-shift values after ring_ flushes. */
         double H00 = lw;
         double H0k[kMaxPos] = {};
         double Hkk[kMaxPos];
+        double z_num[kMaxPos] = {};
+        double z_den[kMaxPos] = {};
         for (int k = 0; k < kMaxPos; ++k) Hkk[k] = lb;
         for (int j = 0; j < ring_size; ++j) {
             const int idx = (oldest + j) % kRingCap;
@@ -487,6 +504,8 @@ public:
             H00        += v * z * z;
             H0k[o.pos] += v * z;
             Hkk[o.pos] += v;
+            z_num[o.pos] += wt[idx] * z;
+            z_den[o.pos] += wt[idx];
         }
         double S = H00;
         for (int k = 0; k < kMaxPos; ++k) {
@@ -500,12 +519,25 @@ public:
         *out = snap.params;
         out->slope  = spec_detail::safe_clamp(w, SpecOnlineParams::kMinSlope, SpecOnlineParams::kMaxSlope);
         out->sqrt_S = std::sqrt(S);
+        double first_active_z = 0.0;
+        bool have_any_z = false;
+        for (int k = 0; k < kMaxPos; ++k) {
+            if (z_den[k] > 0.0) {
+                first_active_z = spec_detail::safe_clamp(z_num[k] / z_den[k], -12.0, 12.0);
+                have_any_z = true;
+                break;
+            }
+        }
+        double carry_z = have_any_z ? first_active_z : 0.0;
         for (int k = 0; k < kMaxPos; ++k) {
             out->intercept[k] = spec_detail::safe_clamp(b[k],
                                                         SpecOnlineParams::kMinIntercept,
                                                         SpecOnlineParams::kMaxIntercept);
             out->center[k] = H0k[k] / Hkk[k];
             out->se_b[k]   = 1.0 / std::sqrt(Hkk[k]);
+            if (z_den[k] > 0.0)
+                carry_z = spec_detail::safe_clamp(z_num[k] / z_den[k], -12.0, 12.0);
+            out->logit_q_ewma[k] = carry_z;
         }
         return true;
     }
@@ -639,8 +671,7 @@ inline int spec_budget_allocate(int verify_budget, const SpecBudgetSeq* seqs, in
     for (int i = 0; i < n_seq; ++i) out_k[i] = 0;
 
     auto better = [&](int a, double sa, int b, double sb) -> bool {
-        if (sa > sb + 1e-12) return true;
-        if (sb > sa + 1e-12) return false;
+        if (sa != sb) return sa > sb;
         if (seqs[a].starve_steps != seqs[b].starve_steps)
             return seqs[a].starve_steps > seqs[b].starve_steps;
         if (seqs[a].remaining_tokens != seqs[b].remaining_tokens)
