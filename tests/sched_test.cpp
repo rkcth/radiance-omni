@@ -15032,5 +15032,53 @@ TEST(grammar_jump_forward_scheduler_priority_budget_preempt_and_pipelining) {
         CHECK(!r2->draft_grammar_jump);
         f.commit_plain(32);
     }
+
+    /* 5. Unlimited request (max_tokens == 0): grammar_jump_hot MUST still hold pipelining when
+     *    forced tokens are ready and resume pipelining when grammar is open (not forced). */
+    {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256);
+        f.cfg.n_spec = 7;
+        f.cfg.grammar_jump_forward = true;
+        f.cfg.grammar_jump_max = 7;
+        f.cfg.grammar_jump_only = true;
+        CHECK_OK(f.start());
+
+        bool forced = true;
+        f.sch.set_grammar_jump_fn([&](const Request& r, int max_steps, int32_t* out) -> int {
+            if (r.sp.grammar.empty() || !forced) return 0;
+            const int n = std::min(max_steps, 3);
+            for (int i = 0; i < n; ++i) out[i] = 600 + i;
+            return n;
+        });
+
+        /* max_tokens == 0 means unlimited (Request::max_tokens default). */
+        const uint64_t s = f.submit(4, /*max_tokens=*/0);
+        f.sch.find(s)->sp.grammar = "root ::= \"abc\"";
+        f.sch.find(s)->speculation_fixed = true;
+
+        /* Prefill commit while forced=true -> grammar_jump_hot becomes true -> next step holds
+         * pipelining so the forced jump fires on the following step. */
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(10);
+
+        REQUIRE(f.sch.step() != nullptr);
+        REQUIRE_EQ(f.sch.plan().e.size(), (size_t)1);
+        CHECK(f.sch.plan().e[0].grammar_jump);
+        CHECK_EQ(f.sch.plan().e[0].n_spec, 3);
+        /* While hot, step_next() MUST return nullptr (holds pipelining). */
+        CHECK(f.sch.step_next() == nullptr);
+        forced = false;
+        f.commit_plain(11);
+
+        /* Now open (forced=false): grammar_jump_hot is false, so step_next() pipelines freely! */
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK(!f.sch.plan().e[0].grammar_jump);
+        CHECK_EQ(f.sch.plan().e[0].n_spec, 0);
+        CHECK(f.sch.step_next() != nullptr);
+        f.commit_plain(12);
+        f.sch.promote_next();
+        f.commit_plain(13);
+    }
 }
 

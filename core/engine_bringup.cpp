@@ -1980,8 +1980,8 @@ int Engine::declare() {
         const bool  cvec_capture = cap_env && *cap_env;
         std::string why;
         RAD_TRY(resolve_grammar_jump_bringup(&cfg_, meta_, pb, n_spec_was_auto, cvec_capture, &why));
-        if (cfg_.grammar_jump_forward && !why.empty())
-            decide("grammar jump-forward", "on", why.c_str());
+        if (!why.empty())
+            decide("grammar jump-forward", cfg_.grammar_jump_forward ? "on" : "off", why.c_str());
     }
     /* The audio encoder's pass: the plugin's longest clip, when the model file carries an audio
      * encoder (`radiance.encoder` names one) and the deployment is not text-only. */
@@ -2432,17 +2432,19 @@ int Engine::declare() {
      * plugin refused `max_spec > 0` with `RAD_E_UNSUPPORTED`, fall back cleanly to `max_spec = 0`
      * without aborting startup (skipping redundant cvec device uploads on the retry). */
     if (cfg_.grammar_jump_only) {
+        bool fatal_err = false;
         bool is_pooled = false;
         bool is_pass_driven = false;
         bool arch_refused = false;
         for (size_t i = 0; i < ranks_.size(); ++i) {
+            if (st[i] < 0 && st[i] != RAD_E_UNSUPPORTED) fatal_err = true;
             if (st[i] == RAD_E_UNSUPPORTED) arch_refused = true;
             if (st[i] == RAD_OK && ranks_[i]->program.pooled_buf != RAD_NULL_HANDLE)
                 is_pooled = true;
             if (st[i] == RAD_OK && ranks_[i]->program.is_pass_driven())
                 is_pass_driven = true;
         }
-        if (is_pooled || is_pass_driven || arch_refused) {
+        if (!fatal_err && (is_pooled || is_pass_driven || arch_refused)) {
             const char* why_off = is_pooled ? "not used in embedding mode"
                                 : is_pass_driven ? "not used in generator mode"
                                 : "architecture does not support standalone verify window";
@@ -2456,6 +2458,10 @@ int Engine::declare() {
                 rp->lora_sites.clear();
                 rp->tok_buf = 0;
                 rp->sampler.reset_declared();
+            }
+            if (reg_) {
+                reg_->fini_instances();
+                reg_->clear_selections();
             }
             run_declare_pass(false);
         }

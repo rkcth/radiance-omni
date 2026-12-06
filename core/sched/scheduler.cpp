@@ -1167,8 +1167,6 @@ int Scheduler::peek_decode_draft_want_locked(SchedReq& s, const Request& r, int 
                 ngram = false;
             }
         }
-    } else if (n == 0 && cfg_.grammar_jump_only) {
-        n = 0;
     } else if (hybrid_on() && draft_.head_runs()) {
         int match = 0;
         const int k = lookup_into(s, draft_.next_depth(), buf, &match, hybrid_match_);
@@ -5268,21 +5266,6 @@ int Scheduler::commit(StepResult& res) {
             eos = false;
         if (stop_tok_hit) eos = true;
 
-        /* --grammar-jump-forward: does the committed grammar state now have a forced token ready?
-         * Evaluated under mu_ after `r.output` is updated and grammar `accept_token` has run, so
-         * `step_next_locked()` holds pipelining ONLY when a forced jump is actually ready. Skip
-         * the 1-step peek on terminal commits (EOS, stop token, overflow, logprob error, or
-         * max_tokens reached). */
-        if (cfg_.grammar_jump_forward && grammar_jump_fn_ && e.produces_token &&
-            r.state == ReqState::Running && !eos && !overflowed && !lp_failed &&
-            (int64_t)r.output.size() < r.max_tokens && !r.sp.grammar.empty() && r.may_speculate &&
-            !kv_->has_runtime_window(r.id)) {
-            int32_t tok = -1;
-            s.grammar_jump_hot = grammar_jump_fn_(r, 1, &tok) > 0;
-        } else {
-            s.grammar_jump_hot = false;
-        }
-
         /* Finish. emit() already stops at max_tokens, so the resize below is a backstop: a >=
          * test that can only be == is easy to break quietly later. */
         if (overflowed) {
@@ -5347,6 +5330,20 @@ int Scheduler::commit(StepResult& res) {
             close_request(s, ReqState::Finished, "length", carried);
         } else if (eos) {
             close_request(s, ReqState::Finished, "stop", carried);
+        }
+        /* --grammar-jump-forward: does the committed grammar state now have a forced token ready?
+         * Evaluated under mu_ after `r.output` is updated, grammar `accept_token` has run, and
+         * all terminal Finish transitions above have settled `r.state`, so `step_next_locked()`
+         * holds pipelining ONLY when a forced jump is actually ready. Handles `max_tokens <= 0`
+         * (unlimited) and skips the 1-step peek when <= 1 token remains before `max_tokens`. */
+        if (cfg_.grammar_jump_forward && grammar_jump_fn_ && e.produces_token &&
+            r.state == ReqState::Running && !s.exporting &&
+            (r.max_tokens <= 0 || (int64_t)r.output.size() + 1 < r.max_tokens) &&
+            !r.sp.grammar.empty() && r.may_speculate && !kv_->has_runtime_window(r.id)) {
+            int32_t tok = -1;
+            s.grammar_jump_hot = grammar_jump_fn_(r, 1, &tok) > 0;
+        } else {
+            s.grammar_jump_hot = false;
         }
         /* -v: a request ended with a step issued ahead behind it, which ends_every_request did not
          * predict. */

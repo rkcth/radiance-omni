@@ -1002,10 +1002,11 @@ TEST(bringup_guards_embedding_generator_block_verify_and_spec_window) {
         CHECK_EQ(resolve_grammar_jump_bringup(&c, m, pb, /*n_spec_was_auto=*/false, false), RAD_E_INVAL);
     }
 
-    /* 7c. All 5 embedding/retrieval patterns disable grammar jump-forward cleanly (n_spec stays 0). */
+    /* 7c. All embedding/retrieval patterns disable grammar jump-forward cleanly (n_spec stays 0). */
     const struct { const char* arch; const char* k1; const char* v1; } embed_cases[] = {
         { "qwen3",           "retrieval.type",        "embedding" },
         { "qwen3",           "retrieval.type",        "rerank"    },
+        { "mistral3",        "is_causal",             "false"     },
         { "mistral3",        "text_config.is_causal", "false"     },
         { "embeddinggemma2", nullptr,                 nullptr     },
         { "laya",            nullptr,                 nullptr     },
@@ -1017,10 +1018,12 @@ TEST(bringup_guards_embedding_generator_block_verify_and_spec_window) {
         Config c;
         c.grammar_jump_forward = true;
         c.n_spec = 0;
-        REQUIRE_EQ(resolve_grammar_jump_bringup(&c, m, pb, /*n_spec_was_auto=*/true, false), RAD_OK);
+        std::string why;
+        REQUIRE_EQ(resolve_grammar_jump_bringup(&c, m, pb, /*n_spec_was_auto=*/true, false, &why), RAD_OK);
         CHECK(!c.grammar_jump_forward);
         CHECK(!c.grammar_jump_only);
         CHECK_EQ(c.n_spec, 0);
+        CHECK(!why.empty());
     }
 
     /* 7d. Generator (pb.gen_rows > 0), cvec capture, KLD, and calibration disable cleanly. */
@@ -1046,6 +1049,13 @@ TEST(bringup_guards_embedding_generator_block_verify_and_spec_window) {
         CHECK(!c.grammar_jump_forward);
         CHECK_EQ(c.n_spec, 0);
     }
+    {
+        RadModelMeta m = make_meta("qwen3", nullptr, nullptr, nullptr, nullptr, &ks, &vs);
+        Config c; c.grammar_jump_forward = true; c.n_spec = 0; c.calib_corpus = "x"; c.calib_dir = "y";
+        REQUIRE_EQ(resolve_grammar_jump_bringup(&c, m, pb, true, false), RAD_OK);
+        CHECK(!c.grammar_jump_forward);
+        CHECK_EQ(c.n_spec, 0);
+    }
 
     /* 7e. --draft-verify block is refused with RAD_E_UNSUPPORTED. */
     {
@@ -1062,6 +1072,38 @@ TEST(bringup_guards_embedding_generator_block_verify_and_spec_window) {
         CHECK(c.grammar_jump_forward);
         CHECK(!c.grammar_jump_only);
         CHECK_EQ(c.n_spec, 4);
+    }
+
+    /* 7g. Sampler::reset_declared() clears all declared handles/staging cleanly for retry declare. */
+    if (const char* home_env = std::getenv("RADIANCE_HOME"); home_env && *home_env) {
+        Registry reg;
+        if (reg.load_plugin(std::string(home_env) + "/kernels/libref.so", 0) >= 0) {
+            Sampler smp;
+            auto do_decl = [&](int max_spec) -> int {
+                RadModelMeta meta{};
+                meta.arch_id = "gjump_reset"; meta.name = "gjump_reset"; meta.n_vocab = 64;
+                RadBuildCtx bc{};
+                bc.rank = 0; bc.world_size = 1; bc.max_seqs = 1;
+                bc.max_tok = max_spec + 1; bc.max_ctx = 64; bc.max_spec = max_spec; bc.scope = "";
+                Builder b(reg, meta, bc);
+                SamplerConfig sc{};
+                sc.n_vocab = 64; sc.n_vocab_local = 64;
+                sc.max_seqs = 1; sc.max_spec = max_spec; sc.max_hist = 16; sc.max_candidates = 16;
+                int st = smp.declare(&b, sc);
+                if (st < 0) return st;
+                return b.finish();
+            };
+            REQUIRE_EQ(do_decl(7), RAD_OK);
+            CHECK(smp.has_logprobs());
+            smp.reset_declared();
+            CHECK(!smp.has_logprobs());
+            CHECK_EQ(smp.staged_couple_op(), RAD_NULL_HANDLE);
+            reg.fini_instances();
+            reg.clear_selections();
+            REQUIRE_EQ(do_decl(0), RAD_OK);
+            CHECK(smp.has_logprobs());
+            reg.fini_instances();
+        }
     }
 }
 

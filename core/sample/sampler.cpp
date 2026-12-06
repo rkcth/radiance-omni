@@ -571,18 +571,41 @@ void Sampler::stage_free() {
 
 void Sampler::reset_declared() {
     stage_free();
+    cfg_ = SamplerConfig{};
     declared_ = false;
     reject_ = false;
     couple_ = false;
     trav_ = false;
     mguard_ = false;
     mguard_k_ = 0;
-    buf_params_ = buf_params_late_ = buf_hist_ = buf_brk_ = 0;
-    buf_ngram_ = buf_ngram_wl_ = buf_mask_ = buf_bias_idx_ = buf_bias_val_ = 0;
-    buf_mguard_bias_idx_ = buf_mguard_bias_val_ = 0;
-    buf_rej_q_ = buf_rej_tok_ = buf_rej_idx_ = buf_rej_probs_ = 0;
-    buf_couple_ = buf_trav_ = buf_cand_i_ = buf_cand_v_ = 0;
-    op_reject_ = 0;
+    mask_words_ = 0;
+    mask_full_.clear();
+    n_seq_ = 0;
+    any_late_ = false;
+    greedy_ready_ = false;
+    any_brk_ = false;
+    any_ngram_ = false;
+    any_ngram_wl_ = false;
+    any_couple_ = false;
+    any_reject_ = false;
+    any_reject_probs_ = false;
+    any_reject_idx_ = false;
+    couple_build_ = CoupleBuild{};
+    couple_issued_step_ = -1;
+    lp_rows_.clear();
+    lp_lo_ = 0;
+    lp_hi_ = 0;
+    op_penalties_ = op_dry_ = op_ngram_ban_ = op_temp_ = op_temp_late_ = RAD_NULL_HANDLE;
+    op_mask_ = op_logit_bias_ = op_topk_ = op_topp_ = op_minp_ = RAD_NULL_HANDLE;
+    op_typical_ = op_xtc_ = op_pick_ = op_reject_ = op_argmax_ = RAD_NULL_HANDLE;
+    op_allgather_ = op_merge_ = op_couple_ = op_trav_ = RAD_NULL_HANDLE;
+    op_logprobs_ = op_lp_gather_ = RAD_NULL_HANDLE;
+    buf_params_ = buf_params_late_ = buf_hist_ = buf_brk_ = RAD_NULL_HANDLE;
+    buf_ngram_ = buf_ngram_wl_ = buf_mask_ = buf_bias_idx_ = buf_bias_val_ = RAD_NULL_HANDLE;
+    buf_mguard_bias_idx_ = buf_mguard_bias_val_ = RAD_NULL_HANDLE;
+    buf_rej_q_ = buf_rej_tok_ = buf_rej_idx_ = buf_rej_probs_ = RAD_NULL_HANDLE;
+    buf_couple_ = buf_trav_ = buf_cand_i_ = buf_cand_v_ = RAD_NULL_HANDLE;
+    buf_gather_ = buf_pairs_ = buf_lp_ = buf_lp_g_ = RAD_NULL_HANDLE;
 }
 
 Sampler::~Sampler() { stage_free(); }
