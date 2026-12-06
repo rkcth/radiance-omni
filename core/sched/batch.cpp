@@ -259,6 +259,7 @@ int BatchBuilder::alloc_set(Set& s, const std::vector<KVGroupInfo>& groups) {
         o.seqs.clear();
         o.seqs.reserve((size_t)max_seqs_);   /* a build fills it without allocating */
         o.has_seqs = false;
+        o.out_ids_identity = false;
     }
     pitch_.assign(s.groups.size(), 1);
     bt_mirror_.assign(s.groups.size(), BtMirror{});
@@ -1467,16 +1468,18 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         score_only = scored == n_out;
     }
 
-    /* Exact host-side identity check for out_ids (RadBatch::out_ids_identity): catches
-     * hidden_row >= 0 reordered rows, KLD extra rows, score_only, and partial prefill tails. */
-    int32_t out_ids_identity = 0;
-    if (n_out == n_tok && n_out > 0 && !score_only && !cfg_.kld()) {
+    /* Exact host-side identity check for out_ids (rad_batch_out_ids_identity): catches
+     * hidden_row >= 0 reordered rows, KLD extra rows, score_only, draft passes, and partial
+     * prefill tails, without modifying RadBatch's ABI-48 struct layout (544 bytes). */
+    bool out_ids_identity = false;
+    if (plan.draft_pass == 0 && n_out == n_tok && n_out > 0 && !score_only && !cfg_.kld()) {
         bool id = true;
         for (int64_t i = 0; i < n_out; ++i) {
             if (s.h_out[i] != (int32_t)i) { id = false; break; }
         }
-        out_ids_identity = id ? 1 : 0;
+        out_ids_identity = id;
     }
+    o.out_ids_identity = out_ids_identity;
 
     /* ---------------------------------------------------------- the batch, one per rank */
     for (size_t r = 0; r < ranks_.size(); ++r) {
@@ -1495,7 +1498,6 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.n_out = n_out;
         B.out_ids = n_out ? on_rank(base, b0, s.d_out) : nullptr;
         B.score_only = score_only;
-        B.out_ids_identity = out_ids_identity;
         B.n_draft_out = n_dout;
         B.draft_out_ids = n_dout ? on_rank(base, b0, s.d_dout) : nullptr;
         B.q_lens = on_rank(base, b0, s.d_q);
@@ -1588,6 +1590,14 @@ const std::vector<uint64_t>* BatchBuilder::step_seqs(const RadBatch* b) const {
         for (const RadBatch& rb : o.batch)
             if (&rb == b) return o.has_seqs ? &o.seqs : nullptr;
     return nullptr;
+}
+
+bool BatchBuilder::out_ids_identity(const RadBatch* b) const {
+    if (!b) return false;
+    for (const Out& o : out_)
+        for (const RadBatch& rb : o.batch)
+            if (&rb == b) return o.out_ids_identity;
+    return false;
 }
 
 const RadBatch* BatchBuilder::batch_for(int rank) const {
@@ -1694,6 +1704,7 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
     Out& o = out_[out_next_];
     /* An encoder pass runs no sequence's KV. */
     o.has_seqs = false;
+    o.out_ids_identity = false;
     o.seqs.clear();
     for (size_t r = 0; r < ranks_.size(); ++r) {
         RadBatch& B = o.batch[r];

@@ -2430,7 +2430,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const bool sparse_tail = tail_opt && m.op_gather_h &&
                              batch->n_out > 0 && batch->n_out < T &&
                              batch->n_out <= m.sparse_tail_max;
-    const bool tail_ident  = tail_opt && batch->out_ids_identity != 0 &&
+    const bool tail_ident  = tail_opt && rad_batch_out_ids_identity(c) != 0 &&
                              batch->n_out == T && !batch->score_only;
 
     rad_buf logits_in = m.b_hout;

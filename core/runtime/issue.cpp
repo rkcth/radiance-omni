@@ -1579,6 +1579,11 @@ int rad_step_fail(RadCtx* c, const char* what) {
 }
 
 const RadBatch* rad_batch(RadCtx* c)      { return c ? static_cast<rad::Ctx*>(c)->batch() : nullptr; }
+int rad_batch_out_ids_identity(RadCtx* c) {
+    if (!c) return 0;
+    const auto* ctx = static_cast<const rad::Ctx*>(c);
+    return ctx->batch_out_ids_identity(ctx->batch());
+}
 
 int64_t rad::Ctx::kv_layer_index(rad_kvgroup g, int layer) const {
     if (g >= kv_.size() || !kv_[g].base || layer < 0) return -1;

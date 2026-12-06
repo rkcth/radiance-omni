@@ -182,6 +182,7 @@ struct StageRec {
 struct RadCtx {
     RadBuilder*     b     = nullptr;
     const RadBatch* batch = nullptr;
+    int             out_ids_identity = 0;
     int             rank  = 0;
     int             world = 1;
     int             slot_base = 0;   /* the engine's RadBuildCtx::slot_base: slot_base + rank is its
@@ -679,6 +680,13 @@ extern "C" int rad_step_fail(RadCtx* c, const char* what) {
     return RAD_E_SHAPE;
 }
 extern "C" const RadBatch* rad_batch(RadCtx* c)      { return c->batch; }
+extern "C" int rad_batch_out_ids_identity(RadCtx* c) {
+    if (!c || !c->out_ids_identity || !c->batch) return 0;
+    const RadBatch* b = c->batch;
+    if (b->draft_pass != 0 || b->enc != 0 || b->gen != 0 || b->score_only != 0) return 0;
+    if (b->n_out <= 0 || b->n_out != b->n_tok) return 0;
+    return 1;
+}
 extern "C" int             rad_rank(RadCtx* c)       { return c->rank; }
 /* slot_base + rank, the engine's own rad_slot: a second engine in this process addresses its
  * Model slot. Every other test leaves slot_base zero, so its slot is its rank. */

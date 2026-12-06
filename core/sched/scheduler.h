@@ -258,6 +258,8 @@ public:
     const RadBatch* batch_for(int rank) const { return builder_.batch_for(rank); }
     /* See BatchBuilder::step_seqs. */
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const { return builder_.step_seqs(b); }
+    /* See BatchBuilder::out_ids_identity. */
+    bool out_ids_identity(const RadBatch* b) const { return builder_.out_ids_identity(b); }
     /* The advance's view of that build on one rank; see BatchBuilder::advance_args. Also carries
      * the serial head's shape, which only the draft passes' modes read. */
     AdvanceArgs advance_args(int rank) const {

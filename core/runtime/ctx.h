@@ -250,6 +250,14 @@ public:
     /* The runtime LoRA slot every row of the generator passes that follow runs with, -1 for none
      * (Ctx::issue_lora). Set by the pass loop before it releases the rank for a pass. */
     void set_gen_lora_slot(int32_t s) { gen_lora_slot_ = s; }
+    /* Exact host-side identity flag for the upcoming step's out_ids (rad_batch_out_ids_identity). */
+    void set_out_ids_identity(int32_t v) { out_ids_identity_ = v ? 1 : 0; }
+    int32_t batch_out_ids_identity(const RadBatch* b) const {
+        if (!out_ids_identity_ || !b) return 0;
+        if (b->draft_pass != 0 || b->enc != 0 || b->gen != 0 || b->score_only != 0) return 0;
+        if (b->n_out <= 0 || b->n_out != b->n_tok) return 0;
+        return 1;
+    }
 
     /* ---------------------------------------------------------- run-phase queries */
     const RadBatch* batch()      const { return batch_; }
@@ -885,6 +893,7 @@ private:
     Arena host_arena_;   /* only if the program declares RAD_DOMAIN_HOST buffers */
 
     const RadBatch* batch_ = nullptr;
+    int32_t         out_ids_identity_ = 0;
 
     /* Per-issue tensor storage, bound into every IssuePlan::args.t at prepare. One array, because
      * issues do not nest. */

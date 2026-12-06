@@ -1963,10 +1963,11 @@ void declare_qwen4exp(RadBuilder& b, const RadModelMeta& meta, int rank = 0, int
 }
 
 RadCtx step_qwen4exp(RadBuilder& b, const RadBatch* batch, int rank = 0, int world = 1,
-                     bool check_ok = false) {
+                     bool check_ok = false, int out_ids_identity = 0) {
     RadCtx ctx{};
     ctx.b = &b;
     ctx.batch = batch;
+    ctx.out_ids_identity = out_ids_identity;
     ctx.rank = rank;
     ctx.world = world;
     qwen4exp_fp8::step(&ctx, batch);
@@ -18169,8 +18170,7 @@ TEST(qwen4exp_tail_identity_and_sparse_output_hc) {
         unsetenv("RADIANCE_TAIL_IDENTITY");
         auto k = kit(b, { 4 }, {});
         k->b.n_out = 4;
-        k->b.out_ids_identity = 1;
-        RadCtx ctx = step_qwen4exp(b, &k->b);
+        RadCtx ctx = step_qwen4exp(b, &k->b, 0, 1, false, 1);
         CHECK_EQ(count_issued(ctx, m.mixer.op_read), 1);
         CHECK_EQ(count_issued(ctx, m.op_gather_h), 0);
         CHECK_EQ(count_issued(ctx, m.op_gather), 0);
@@ -18184,8 +18184,7 @@ TEST(qwen4exp_tail_identity_and_sparse_output_hc) {
     {
         auto k = kit(b, { 4 }, {});
         k->b.n_out = 4;
-        k->b.out_ids_identity = 0;
-        RadCtx ctx = step_qwen4exp(b, &k->b);
+        RadCtx ctx = step_qwen4exp(b, &k->b, 0, 1, false, 0);
         CHECK_EQ(count_issued(ctx, m.mixer.op_read), 1);
         CHECK_EQ(count_issued(ctx, m.op_gather_h), 0);
         CHECK_EQ(count_issued(ctx, m.op_gather), 1);
@@ -18198,8 +18197,7 @@ TEST(qwen4exp_tail_identity_and_sparse_output_hc) {
     {
         auto k = kit(b, {}, { 32 });
         k->b.n_out = 0;
-        k->b.out_ids_identity = 0;
-        RadCtx ctx = step_qwen4exp(b, &k->b);
+        RadCtx ctx = step_qwen4exp(b, &k->b, 0, 1, false, 0);
         CHECK_EQ(count_issued(ctx, m.mixer.op_read), 0);
         CHECK_EQ(count_issued(ctx, m.op_gather_h), 0);
         CHECK_EQ(count_issued(ctx, m.op_gather), 0);
@@ -18211,8 +18209,7 @@ TEST(qwen4exp_tail_identity_and_sparse_output_hc) {
     {
         auto k = kit(b, {}, { 32 });
         k->b.n_out = 2;
-        k->b.out_ids_identity = 0;
-        RadCtx ctx = step_qwen4exp(b, &k->b);
+        RadCtx ctx = step_qwen4exp(b, &k->b, 0, 1, false, 0);
         CHECK_EQ(count_issued(ctx, m.op_gather_h), 1);
         CHECK_EQ(count_issued(ctx, m.op_gather), 0);
         const RecIssue* mx = last_issue(ctx, m.mixer.op_read);
@@ -18229,18 +18226,18 @@ TEST(qwen4exp_tail_identity_and_sparse_output_hc) {
     {
         setenv("RADIANCE_TAIL_IDENTITY", "0", 1);
         auto k1 = kit(b, { 4 }, {});
-        k1->b.n_out = 4; k1->b.out_ids_identity = 1;
-        RadCtx c1 = step_qwen4exp(b, &k1->b);
+        k1->b.n_out = 4;
+        RadCtx c1 = step_qwen4exp(b, &k1->b, 0, 1, false, 1);
         CHECK_EQ(count_issued(c1, m.op_gather), 1);
 
         auto k0 = kit(b, {}, { 32 });
-        k0->b.n_out = 0; k0->b.out_ids_identity = 0;
-        RadCtx c0 = step_qwen4exp(b, &k0->b);
+        k0->b.n_out = 0;
+        RadCtx c0 = step_qwen4exp(b, &k0->b, 0, 1, false, 0);
         CHECK_EQ(count_issued(c0, m.mixer.op_read), 1);
 
         auto ks = kit(b, {}, { 32 });
-        ks->b.n_out = 2; ks->b.out_ids_identity = 0;
-        RadCtx cs = step_qwen4exp(b, &ks->b);
+        ks->b.n_out = 2;
+        RadCtx cs = step_qwen4exp(b, &ks->b, 0, 1, false, 0);
         CHECK_EQ(count_issued(cs, m.op_gather_h), 0);
         CHECK_EQ(count_issued(cs, m.op_gather), 1);
         const RecIssue* mx = last_issue(cs, m.mixer.op_read);

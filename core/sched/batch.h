@@ -713,6 +713,8 @@ public:
      * order; null for another batch (an encoder pass). What a streamed group's prefill stage
      * copies is read from their tables (kvstream/stage.h, "Volume"). */
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const;
+    /* Exact host-side identity flag for `b`'s out_ids (rad_batch_out_ids_identity). */
+    bool out_ids_identity(const RadBatch* b) const;
 
     /* Longest sequence a batch can describe, in tokens, as sized into the block-table rows at
      * init. A position at or past it cannot be addressed. */
@@ -850,6 +852,7 @@ private:
         /* The build's sequences in row order (step_seqs); none for an encoder pass. */
         std::vector<uint64_t>                     seqs;
         bool                                      has_seqs = false;
+        bool                                      out_ids_identity = false;
     };
 
     struct Derived {
