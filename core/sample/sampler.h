@@ -141,6 +141,9 @@ struct SamplerConfig {
      * the opt-in Zero-KL Gated Rank-2 Margin multilingual guard. Off by default (zero allocs). */
     bool    multilingual_guard       = false;
     int32_t multilingual_guard_top_k = 64;
+    /* Opt-in --loop-breaker: sparse logit-bias capacity multiplier per row (default 1 = stock
+     * unchanged; >1 expands `buf_bias_*` up to 16384 entries so loop-breaker runs zero-sync). */
+    int64_t logit_bias_per_row       = 1;
 };
 
 /* ================================================================== the driver */

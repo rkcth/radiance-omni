@@ -124,6 +124,9 @@ struct Deps {
         std::function<HandoffCounters()> stats;
     };
     Handoff handoff;
+
+    /* Opt-in Zero-VRAM Pure-CPU Loop-Breaker telemetry (`--loop-breaker off|on|c1`). */
+    std::function<LoopBreakerCounters()> loop_breaker_stats;
 };
 
 struct ServerOptions {

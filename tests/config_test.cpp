@@ -747,6 +747,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--control-vector-slots", { "4" } },
         { "--control-vector-variant", { "uncensored", "--control-vector", "off" } },
         { "--multilingual-guard", { "/g/qwen4_multilingual_guard_v1.bin" } },
+        { "--loop-breaker", { "on" } },
+        { "--loop-breaker-c2-exit", {} },
         { "--generation-config", { "/g.json" } }, { "--override-chat-template", { "/t.jinja" } },
         { "--temp", { "0.7" } }, { "--top-k", { "40" } }, { "--top-p", { "0.9" } },
         { "--min-p", { "0.05" } }, { "--reasoning-effort", { "low" } },
@@ -1015,6 +1017,47 @@ TEST(multilingual_guard_flag_is_opt_in_and_rejects_empty_path) {
         const std::string log = stderr_of([&] { st = parse({ "--multilingual-guard" }, &c); });
         CHECK_EQ(st, (int)RAD_E_INVAL);
         CHECK(has(log, "--multilingual-guard"));
+    }
+}
+
+TEST(loop_breaker_flags_are_opt_in_and_validate_mode) {
+    {
+        Config c;
+        CHECK_EQ(parse({}, &c), RAD_OK);
+        CHECK_EQ(c.loop_breaker, std::string("off"));
+        CHECK(!c.loop_breaker_c2_exit);
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--loop-breaker", "on" }, &c), RAD_OK);
+        CHECK_EQ(c.loop_breaker, std::string("on"));
+        CHECK(!c.loop_breaker_c2_exit);
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--loop-breaker", "c1" }, &c), RAD_OK);
+        CHECK_EQ(c.loop_breaker, std::string("c1"));
+        CHECK(!c.loop_breaker_c2_exit);
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--loop-breaker", "on", "--loop-breaker-c2-exit" }, &c), RAD_OK);
+        CHECK_EQ(c.loop_breaker, std::string("on"));
+        CHECK(c.loop_breaker_c2_exit);
+    }
+    {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--loop-breaker", "bogus" }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--loop-breaker"));
+    }
+    {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--loop-breaker" }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--loop-breaker"));
     }
 }
 

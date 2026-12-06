@@ -93,6 +93,17 @@ struct Engine::Rank {
      * rank's shard; avoids stack-buffer async DMA UAF and pageable stream drains). */
     float*    think_exit_h = nullptr;
     int64_t   think_exit_cap = 0;
+    /* Reusable per-rank scratch for unified think_exit + loop_breaker sparse logit-bias upload
+     * (avoids per-step heap allocations on every rank thread). */
+    struct ShardBias {
+        int32_t row   = 0;
+        int32_t col   = 0;
+        int32_t tok   = -1;
+        float   delta = 0.0f;
+    };
+    std::vector<ShardBias> logit_bias_scratch;
+    std::vector<int32_t>   logit_bias_pairs;
+    std::vector<float>     logit_bias_vals;
     /* Opt-in --multilingual-guard per-rank staging & scratch (zero allocations when OFF).
      * `mguard_h_stage` and `mguard_step_scores` are allocated on rank 0 only (rank 0 is the
      * single TP authority for hidden-state readback and EMA/hysteresis gating). */
