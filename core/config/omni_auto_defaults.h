@@ -4,7 +4,12 @@
  * Never include this file or its hooks in upstream StillDeadcode/radiance PRs.
  *
  * Strictly enforces:
- *   1. No Lossy Defaults (AGENTS.md §2): never auto-enables lossy quant/cache/wire modes.
+ *   1. Verified-Only Per-Model KV Policy (Wave-2): kv-cache-dtype="i8" is ONLY promoted
+ *      when empirically verified via True-BF16 KLD + long-context NIAH (e.g. qwen4exp).
+ *      KV-sensitive models (e.g. Inkling-2) are explicitly pinned lossless "bf16",
+ *      untested models default safely to "bf16", and deterministic/KLD/calib/capture
+ *      modes NEVER auto-switch KV cache or auto-enable drafting. All unverified lossy
+ *      tweaks (hc-quant-e4m3, tp-wire=wht6, state-cache-dtype=f16sr) stay strictly opt-in OFF.
  *   2. Deterministic, zero-inference policy from (GPU arch, VRAM, TP, Model, RadArchProbe).
  *   3. Clean 4-tier precedence:
  *        Explicit User Opt-Out / Override (opt-out | user-override)
@@ -17,6 +22,8 @@
 
 #ifdef RAD_OMNI_ONLY
 
+#include "config/omni_model_profiles.h"
+#include "gen_config.h"
 #include "rad_core.h"
 #include "rad_builder.h"   /* RadArchProbe */
 
@@ -32,8 +39,8 @@ constexpr int64_t kKvAdvisoryTokenThreshold = 32768;
 
 enum class DefaultSource : uint8_t {
     BaseDefault        = 0,  /* "base-default"         -- stock base default */
-    DefaultOn          = 1,  /* "default-on"           -- Wave-1 proven lossless default ON */
-    AutoModel          = 2,  /* "auto-model"           -- model arch / drafter / .omni container */
+    DefaultOn          = 1,  /* "default-on"           -- proven lossless default ON */
+    AutoModel          = 2,  /* "auto-model"           -- verified model profile / drafter / .omni container */
     AutoHw             = 3,  /* "auto-hw"              -- GPU arch / VRAM / TP / P2P topology */
     UserOverride       = 4,  /* "user-override"        -- explicit CLI / YAML / env override */
     OptOut             = 5,  /* "opt-out"              -- explicit --no-* / =false / =off / =0 */
@@ -67,6 +74,20 @@ struct ResolvedDefault {
     bool          is_lossy_guard    = false;
 };
 
+/* Resolved Wave-2 per-model profile summary for startup logs and /server_info["resolved_defaults"].
+ * Populated strictly from static compiled profile metadata (zero host paths or secrets). */
+struct ResolvedModelProfile {
+    bool                  matched        = false;
+    std::string           profile_id     = "generic";
+    std::string           display_name   = "Generic (untested)";
+    KvTestStatus          kv_test_status = KvTestStatus::UntestedSafeBf16;
+    std::string           kv_cache_dtype = "bf16";
+    std::string           kv_evidence;
+    ModelSamplingDefaults recommended_sampling{};
+    std::string           sampling_evidence;
+    SamplingParams        effective_sampling{};
+};
+
 /* Read-only hardware, topology, and model snapshot gathered in Engine::declare() before
  * drafting / chaining / placement resolution. Contains zero filesystem paths. */
 struct AutoPolicyContext {
@@ -78,7 +99,8 @@ struct AutoPolicyContext {
     int          tp                   = 1;
     bool         p2p_ok               = false;
 
-    std::string  model_arch;           /* meta.arch_id, e.g. "qwen4exp", "qwen35", "deepseek41" */
+    std::string  model_arch;           /* meta.arch_id, e.g. "qwen4exp", "inkling2", "gemma4" */
+    std::string  model_name;           /* meta.name (non-path fallback only; never logged/serialized) */
     std::string  container_kind;       /* "rad", "omni", "checkpoint", "unknown" (never a path) */
     bool         is_omni_container     = false;
     bool         omni_has_default_hats = false;
@@ -92,11 +114,19 @@ struct AutoPolicyContext {
     bool         has_dflash_conv_fused = false; /* loaded kernel library registers dflash_conv_had_quant_i8g/add_rmsnorm */
     bool         has_qsa_fused_tail    = false; /* loaded kernel library registers qsa_work_bkey_tail */
     bool         has_spechub_device    = false; /* loaded kernel library registers device spechub rows */
+    bool         has_dflash_couple_ops = false; /* loaded kernel library registers dflash_couple_propose + mtp_couple_verify */
+    bool         has_mlguard_gpu_ops   = false; /* loaded kernel library registers sample_mguard_gate + sample_mguard_apply */
     bool         has_moe_iqr_kernel    = false; /* loaded kernel library registers moe_iqr */
+
+    /* File/container sampling metadata snapshot (read-only; origin is a canonical safe label
+     * in {"", "generation-config", "sidecar", "container", "checkpoint"}, NEVER a path). */
+    GenSampling  file_sampling{};
+    std::string  file_sampling_origin;
+
     RadArchProbe probe{};
 };
 
-/* Non-destructive advisory (e.g., VRAM-pressure hint for opt-in i8 KV -- NEVER auto-applied). */
+/* Non-destructive advisory (e.g., VRAM-pressure hint for opt-in i8 KV on untested models). */
 struct PolicyAdvisory {
     std::string key;
     std::string message;
@@ -106,6 +136,7 @@ struct ResolvedDefaults {
     bool                         master_disabled  = false;
     int                          effective_n_spec = 0;
     AutoPolicyContext            ctx{};
+    ResolvedModelProfile         model_profile{};
     std::vector<ResolvedDefault> entries;
     std::vector<PolicyAdvisory>  advisories;
 
@@ -120,8 +151,8 @@ struct ResolvedDefaults {
  * Null falls back to std::getenv. */
 using EnvLookup = std::function<const char*(const char*)>;
 
-/* Wave-1 deterministic resolver: mutates unset fields of `cfg` per Tier 1..4 precedence
- * (when !master_disabled), records provenance in `cfg->given`, and fills `out`.
+/* Wave-1 + Wave-2 deterministic resolver: mutates unset fields of `cfg` per Tier 1..4
+ * precedence (when !master_disabled), records provenance in `cfg->given`, and fills `out`.
  * Pure CPU function -- safe to call with synthetic AutoPolicyContext in unit tests. */
 void resolve_auto_defaults(const AutoPolicyContext& ctx,
                            Config* cfg,
@@ -129,10 +160,14 @@ void resolve_auto_defaults(const AutoPolicyContext& ctx,
                            const EnvLookup& env_fn = nullptr);
 
 /* Post-vram_budget_resolve / configure_kv READ-ONLY advisory check.
- * NEVER mutates `cfg` or switches kv-cache-dtype away from lossless bf16!
- * Appends a PolicyAdvisory to `rd->advisories` and returns true only when lossless bf16 KV
- * fits fewer than kKvAdvisoryTokenThreshold (32768) tokens AND has a real shortfall relative
- * to effective_max_ctx (when effective_max_ctx > 0). */
+ * NEVER mutates `cfg`!
+ * Appends a PolicyAdvisory to `rd->advisories` and returns true only when:
+ *   - !rd->master_disabled
+ *   - cfg.kv_cache_dtype == "bf16" (never emits a redundant i8 advisory if i8 is already active!)
+ *   - rd->model_profile.kv_test_status != KvTestStatus::PinnedBf16Sensitive (never nudges i8
+ *     on empirically KV-sensitive models like Inkling-2!)
+ *   - lossless bf16 KV fits fewer than kKvAdvisoryTokenThreshold (32768) tokens AND has a
+ *     real shortfall relative to effective_max_ctx (when effective_max_ctx > 0). */
 bool evaluate_kv_vram_advisory(const Config& cfg,
                                int64_t resolved_kv_tokens,
                                int64_t effective_max_ctx,

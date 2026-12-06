@@ -7510,6 +7510,25 @@ SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool containe
 
     SamplingParams sp = g.onto(SamplingParams{});
 
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Wave-2 per-model recommended sampling defaults (Tier 3:
+     * API Request > Explicit Server Config / File / Container > Omni Model Profile > Base). */
+    bool omni_profile_used = false;
+    const rad::omni::ModelDefaultProfile* omni_prof = rad::omni::match_model_profile(
+        meta.arch_id ? meta.arch_id : "", meta.name ? meta.name : "");
+    if (cfg.omni_defaults && omni_prof && omni_prof->sampling.any()) {
+        sp = rad::omni::resolve_profile_sampling(omni_prof, /*omni_policy_active=*/true,
+                                                 g, cfg, &omni_profile_used);
+        if (omni_profile_used && src.empty()) {
+            if (omni_prof->sampling.temperature && g.temp < 0.0f) g.temp = *omni_prof->sampling.temperature;
+            if (omni_prof->sampling.top_p && g.top_p < 0.0f)      g.top_p = *omni_prof->sampling.top_p;
+            if (omni_prof->sampling.top_k && g.top_k < 0)         g.top_k = *omni_prof->sampling.top_k;
+            if (omni_prof->sampling.min_p && g.min_p < 0.0f)      g.min_p = *omni_prof->sampling.min_p;
+            src = "omni model profile '" + omni_prof->profile_id + "'";
+        }
+    }
+#endif
+
     std::string over;
     if (cfg.sample_temp  >= 0.0f) { sp.temp  = cfg.sample_temp;  over += " --temp"; }
     if (cfg.sample_top_p >= 0.0f) { sp.top_p = cfg.sample_top_p; over += " --top-p"; }
