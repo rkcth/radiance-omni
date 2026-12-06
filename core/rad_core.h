@@ -1056,6 +1056,7 @@ struct SamplingParams {
      * disabled (`!reasoning.starts_open` and prompt tail did not open `<think>`), activates
      * immediately at token 0 with zero deferral. */
     bool                        grammar_defer_think = false;
+    std::vector<std::string>    grammar_defer_think_breaks;
     std::vector<GrammarTrigger> grammar_triggers;
 
     /* Text the grammar has already seen: a chat template's grammar describes the whole assistant

@@ -2909,10 +2909,11 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
      * `guided_choice`, `guided_regex`, `guided_grammar`, or `structured_outputs`) constrains only
      * the assistant reply, so `grammar_prefix` must remain empty for it. A `<think>`-deferred
      * grammar begins immediately after `</think>`, so `grammar_prefix` is empty for it as well. */
-    out->sp.grammar             = render.grammar;
-    out->sp.grammar_lazy        = render.grammar_lazy;
-    out->sp.grammar_defer_think = render.grammar_defer_think;
-    out->sp.grammar_triggers    = render.grammar_triggers;
+    out->sp.grammar                    = render.grammar;
+    out->sp.grammar_lazy               = render.grammar_lazy;
+    out->sp.grammar_defer_think        = render.grammar_defer_think;
+    out->sp.grammar_defer_think_breaks = render.grammar_defer_think_breaks;
+    out->sp.grammar_triggers           = render.grammar_triggers;
     out->sp.grammar_prefix      = (render.grammar_raw || render.grammar_defer_think)
                                       ? std::string()
                                       : render.generation_prompt;
@@ -2942,6 +2943,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         out->sp.grammar             = render.grammar;
         out->sp.grammar_lazy        = render.grammar_lazy;
         out->sp.grammar_defer_think = false;
+        out->sp.grammar_defer_think_breaks.clear();
         out->sp.grammar_triggers    = render.grammar_triggers;
         out->sp.grammar_prefix      = render.grammar_raw ? std::string() : render.generation_prompt;
         out->reply_parser           = render.parser;

@@ -669,8 +669,21 @@ public:
     /* The state is a stack set and a carried UTF-8 partial, both copyable, so a rewind is a copy
      * whose cost does not depend on how far the window went. */
     bool can_speculate() const override { return true; }
-    int  push_state() override { g_->push_state(); return RAD_OK; }
+    int  push_state() override {
+        try {
+            g_->push_state();
+            return RAD_OK;
+        } catch (const std::bad_alloc&) {
+            return RAD_E_NOMEM;
+        }
+    }
     int  rollback() override   { return g_->rollback(); }
+
+    bool can_clone() const override { return g_ != nullptr; }
+    std::unique_ptr<GrammarBackend> clone() const override {
+        if (!g_) return nullptr;
+        return std::make_unique<GbnfBackend>(g_->clone());
+    }
 
 private:
     std::unique_ptr<GbnfGrammar> g_;
@@ -760,12 +773,180 @@ std::shared_ptr<const CloseTailIndex> get_close_tail_index(const VocabView* voca
     return idx;
 }
 
+/* Exact reset-on-mismatch UTF-8 codepoint trie matching `chatfmt.cpp::until_pattern({close_core,
+ * breaks...})`. Unlike Aho-Corasick (`WordScanner`), `until_pattern` has NO failure transitions:
+ * any mismatching codepoint `cp` from a non-root trie state `node > 0` consumes `prefix + cp`
+ * atomically and resets directly to root `0` (so `<<tool_call>\n`, `</t<tool_call>\n`, and
+ * `<tool_call><tool_call>\n` swallow the second `<` identically to eager `reasoning_expr`). */
+class UntilTrieScanner {
+public:
+    enum class HitKind : uint8_t { None = 0, Break = 1, Close = 2 };
+
+    struct State {
+        uint32_t    node = 0;
+        uint64_t    off  = 0;
+        PartialUtf8 partial{};
+    };
+
+    struct Hit {
+        HitKind  kind  = HitKind::None;
+        uint64_t start = WordScanner::npos;
+    };
+
+    bool build(const std::string& close_core, const std::vector<std::string>& breaks) {
+        nodes_.clear();
+        nodes_.emplace_back();
+        max_len_ = 0;
+        auto add_word = [&](const std::string& w, HitKind k) -> bool {
+            if (w.empty()) return false;
+            uint32_t cur = 0;
+            uint32_t bytes = 0;
+            size_t i = 0;
+            while (i < w.size()) {
+                const uint8_t b = (uint8_t)w[i];
+                uint32_t cp = b;
+                size_t n = 1;
+                if (b < 0x80u)                       { cp = b; n = 1; }
+                else if (b >= 0xC2u && b <= 0xDFu)   { cp = b & 0x1Fu; n = 2; }
+                else if (b >= 0xE0u && b <= 0xEFu)   { cp = b & 0x0Fu; n = 3; }
+                else if (b >= 0xF0u && b <= 0xF4u)   { cp = b & 0x07u; n = 4; }
+                else return false;
+                if (i + n > w.size()) return false;
+                for (size_t j = 1; j < n; ++j) {
+                    const uint8_t cb = (uint8_t)w[i + j];
+                    if ((cb & 0xC0u) != 0x80u) return false;
+                    cp = (cp << 6) | (cb & 0x3Fu);
+                    if (!utf8_step_ok(cp, (int)(n - 1 - j))) return false;
+                }
+                i += n;
+                bytes += (uint32_t)n;
+                uint32_t next = 0;
+                for (const auto& kv : nodes_[cur].kids) {
+                    if (kv.first == cp) { next = kv.second; break; }
+                }
+                if (next == 0) {
+                    next = (uint32_t)nodes_.size();
+                    nodes_.emplace_back();
+                    nodes_[next].depth_bytes = bytes;
+                    nodes_[cur].kids.emplace_back(cp, next);
+                }
+                cur = next;
+            }
+            if (nodes_[cur].kind != HitKind::None) return false;
+            nodes_[cur].kind = k;
+            if (bytes > max_len_) max_len_ = bytes;
+            return true;
+        };
+        if (!close_core.empty() && !add_word(close_core, HitKind::Close)) return false;
+        for (const std::string& b : breaks) {
+            if (!add_word(b, HitKind::Break)) return false;
+        }
+        /* Reject overlapping prefix delimiters so every match is unambiguous. */
+        for (const Node& nd : nodes_) {
+            if (nd.kind != HitKind::None && !nd.kids.empty()) return false;
+        }
+        return max_len_ > 0;
+    }
+
+    uint32_t max_len() const { return max_len_; }
+
+    Hit feed(State& st, const char* p, size_t n) const {
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t b = (uint8_t)p[i];
+            ++st.off;
+            uint32_t cp = 0;
+            if (st.partial.n_remain > 0) {
+                if ((b & 0xC0u) == 0x80u) {
+                    const uint32_t next_val = (st.partial.value << 6) | (b & 0x3Fu);
+                    const int next_rem = st.partial.n_remain - 1;
+                    if (!utf8_step_ok(next_val, next_rem)) {
+                        st.partial = PartialUtf8{};
+                        st.node = 0;
+                        continue;
+                    }
+                    if (next_rem > 0) {
+                        st.partial.value    = next_val;
+                        st.partial.n_remain = next_rem;
+                        continue;
+                    }
+                    cp = next_val;
+                    st.partial = PartialUtf8{};
+                } else {
+                    st.partial = PartialUtf8{};
+                    st.node = 0;
+                    if (b < 0x80u) {
+                        cp = b;
+                    } else if (b >= 0xC2u && b <= 0xDFu) {
+                        st.partial = PartialUtf8{ b & 0x1Fu, 1 };
+                        continue;
+                    } else if (b >= 0xE0u && b <= 0xEFu) {
+                        st.partial = PartialUtf8{ b & 0x0Fu, 2 };
+                        continue;
+                    } else if (b >= 0xF0u && b <= 0xF4u) {
+                        st.partial = PartialUtf8{ b & 0x07u, 3 };
+                        continue;
+                    } else {
+                        continue;
+                    }
+                }
+            } else {
+                if (b < 0x80u) {
+                    cp = b;
+                } else if (b >= 0xC2u && b <= 0xDFu) {
+                    st.partial = PartialUtf8{ b & 0x1Fu, 1 };
+                    continue;
+                } else if (b >= 0xE0u && b <= 0xEFu) {
+                    st.partial = PartialUtf8{ b & 0x0Fu, 2 };
+                    continue;
+                } else if (b >= 0xF0u && b <= 0xF4u) {
+                    st.partial = PartialUtf8{ b & 0x07u, 3 };
+                    continue;
+                } else {
+                    st.node = 0;
+                    continue;
+                }
+            }
+            uint32_t next = 0;
+            for (const auto& kv : nodes_[st.node].kids) {
+                if (kv.first == cp) { next = kv.second; break; }
+            }
+            if (next != 0) {
+                st.node = next;
+                const HitKind hk = nodes_[st.node].kind;
+                if (hk != HitKind::None) {
+                    return Hit{ hk, st.off - (uint64_t)nodes_[st.node].depth_bytes };
+                }
+            } else {
+                /* Exact `until_pattern` reset-on-mismatch: consume `prefix + cp` and reset to 0. */
+                st.node = 0;
+            }
+        }
+        return Hit{};
+    }
+
+private:
+    /* Mirror `gbnf.cpp::utf8_step_ok`: rejects overlong 3/4-byte forms, surrogates, >U+10FFFF. */
+    static bool utf8_step_ok(uint32_t value, int n_remain_after) {
+        if (n_remain_after == 2) return value >= 0x10u && value <= 0x10Fu;
+        if (n_remain_after == 1) return value >= 0x20u && (value < 0x360u || value > 0x37Fu);
+        return true;
+    }
+
+    struct Node {
+        std::vector<std::pair<uint32_t, uint32_t>> kids;
+        uint32_t depth_bytes = 0;
+        HitKind  kind        = HitKind::None;
+    };
+    std::vector<Node> nodes_;
+    uint32_t          max_len_ = 0;
+};
+
 /* Lossless <think>-deferred reasoner grammar wrapper (design credited to SGLang
  * `sgl-project/sglang`, `reasoner_grammar_backend.py`; clean-room C++ implementation for
  * Radiance Omni).
  *
  * While inside `<think>...</think>`, `deferring_think()` is true (causing `Sampler::build_step()`
- * to suppress EOG in O(1)) and `fill_mask()` performs zero GBNF walks.
+ * to suppress EOG in O(1) whenever `!complete()`) and `fill_mask()` performs zero GBNF walks.
  * - Single-token (`close_len == 1`, dedicated special `</think>`): matches strictly on
  *   `ReasoningCount` (`token == span_.close`); `constrains()` is always false during `<think>`
  *   so literal `</think>` prose never triggers prematurely.
@@ -773,11 +954,24 @@ std::shared_ptr<const CloseTailIndex> get_close_tail_index(const VocabView* voca
  *   cached per-`(vocab, close_str)` `CloseTailIndex` to ban every vocabulary token whose glued
  *   post-`</think>` tail is rejected by `inner_` for the current DFA state `scan_.s` (in O(1),
  *   zero GBNF walks), while replaying any accepted glued tail into `inner_->accept_str()` on
- *   activation with full lazy-push speculative `rollback()` safety. */
+ *   activation with full lazy-push speculative `rollback()` safety.
+ * - Optional `breaks` (e.g. `<tool_call>\n` under `tool_choice: "required"`): mirrors eager
+ *   `reasoning_expr`'s exact two-branch semantics (`Branch U` unclosed break via `UntilTrieScanner`
+ *   matching `until_pattern({close_core, breaks...})` + `Branch C` closed `</think>` into
+ *   `tool-call`). While inside `<think>`, `inner_` stays pristine at root with zero GBNF mask
+ *   walks; ONLY if a break marker actually matches before `</think>` does it lazily clone
+ *   `inner_` into `break_inner_` to track `Branch U` in parallel with `Branch C` (lifting EOG
+ *   suppression as soon as `break_inner_->complete()`, discarding `break_inner_` cleanly if the
+ *   break was mere prose inside `<think>`, and even preserving exact dual-branch union if
+ *   `</think>` appears inside an unclosed tool argument string).
+ * - Thread-safety precondition: each `DeferredThinkGrammar` instance is owned and driven
+ *   single-threaded by the scheduler/sampler for one request (`fill_mask()` may transiently probe
+ *   `mutable break_inner_` via `push_state()`/`accept_token()`/`rollback()`). */
 class DeferredThinkGrammar final : public GrammarBackend {
 public:
     DeferredThinkGrammar(std::unique_ptr<GrammarBackend> inner, const ReasoningSpan& span,
-                         int64_t n_vocab, bool start_active, const VocabView* vocab)
+                         int64_t n_vocab, bool start_active, const VocabView* vocab,
+                         std::vector<std::string> breaks = {})
         : inner_(std::move(inner)), span_(span), vocab_(vocab), n_vocab_(n_vocab) {
         if (vocab_) {
             n_vocab_ = (n_vocab_ > 0) ? std::min<int64_t>(n_vocab_, vocab_->n_tokens())
@@ -785,10 +979,11 @@ public:
         }
         const int clen = span_.effective_close_len();
         /* Start active immediately if deferral is disabled, cannot close, inner is lazy
-         * (`!constrains()`), or a multi-token close lacks the vocabulary needed for exact
-         * byte-stream / glued-tail handling. */
+         * (`!constrains()`), a multi-token close lacks the vocabulary needed for exact
+         * byte-stream / glued-tail handling, or reasoning breaks lack vocab/speculate/clone. */
         if (start_active || !span_.has_close_seq() || !span_.starts_open || !inner_->constrains() ||
-            (clen > 1 && !vocab_)) {
+            (clen > 1 && !vocab_) ||
+            (!breaks.empty() && (!vocab_ || !inner_->can_speculate() || !inner_->can_clone()))) {
             active_ = true;
             rc_.st = ReasoningCount::Done;
             return;
@@ -796,24 +991,43 @@ public:
         active_ = false;
         rc_.start(span_);
 
-        /* Single-token special `</think>` closes strictly on `ReasoningCount` (`span_.close`). */
-        if (clen <= 1) return;
-
-        /* Multi-token BPE `</think>`: build exact per-DFA-state glued-tail ban lists. */
         std::string close_str;
-        for (int i = 0; i < clen; ++i) {
-            const int32_t tid = span_.effective_close_tok(i);
-            if (tid < 0 || tid >= vocab_->n_tokens()) {
+        if (vocab_ && (clen > 1 || !breaks.empty())) {
+            for (int i = 0; i < clen; ++i) {
+                const int32_t tid = span_.effective_close_tok(i);
+                if (tid < 0 || tid >= vocab_->n_tokens()) {
+                    active_ = true;
+                    rc_.st = ReasoningCount::Done;
+                    return;
+                }
+                close_str += vocab_->token_piece(tid);
+            }
+        }
+
+        if (!breaks.empty()) {
+            if (close_str.empty()) {
                 active_ = true;
                 rc_.st = ReasoningCount::Done;
                 return;
             }
-            close_str += vocab_->token_piece(tid);
+            auto bsc = std::make_shared<UntilTrieScanner>();
+            if (!bsc->build(close_str, breaks)) {
+                active_ = true;
+                rc_.st = ReasoningCount::Done;
+                return;
+            }
+            break_scanner_ = std::move(bsc);
         }
+
+        /* Single-token special `</think>` closes strictly on `ReasoningCount` (`span_.close`). */
+        if (clen <= 1) return;
+
+        /* Multi-token BPE `</think>`: build exact per-DFA-state glued-tail ban lists. */
         index_ = get_close_tail_index(vocab_, close_str);
         if (!index_) {
             active_ = true;
             rc_.st = ReasoningCount::Done;
+            break_scanner_.reset();
             return;
         }
         if (!index_->unique_tails.empty()) {
@@ -822,6 +1036,7 @@ public:
                 active_ = true;
                 rc_.st = ReasoningCount::Done;
                 index_.reset();
+                break_scanner_.reset();
                 return;
             }
             std::vector<uint8_t> tail_banned(index_->unique_tails.size(), 0);
@@ -844,130 +1059,427 @@ public:
     }
 
     int accept_token(int32_t token) override {
-        if (token < 0 || (n_vocab_ > 0 && token >= n_vocab_)) return RAD_E_INVAL;
-        if (!active_) {
-            rc_.push(span_, token);
-            bool matched = false;
-            std::string tail;
-            if (index_ && vocab_) {
-                if (token >= vocab_->n_tokens()) return RAD_E_INVAL;
-                const std::string& piece = vocab_->token_piece(token);
-                const uint64_t piece_start = scan_.off;
-                const uint64_t start = index_->scanner->feed(scan_, piece.data(), piece.size());
-                if (start != WordScanner::npos) {
-                    matched = true;
-                    const uint64_t match_end = start + (uint64_t)index_->scanner->max_len();
-                    const size_t   tail_off  =
-                        match_end > piece_start ? (size_t)(match_end - piece_start) : 0;
-                    if (tail_off < piece.size()) tail = piece.substr(tail_off);
-                }
-            } else {
-                matched = (rc_.st == ReasoningCount::Done);
-            }
-            if (!matched) return RAD_OK;
-            active_ = true;
-            rc_.st = ReasoningCount::Done;
-            if (!tail.empty()) {
-                if (!saved_.empty() && !saved_.back().inner_pushed) {
-                    const int ps = inner_->push_state();
-                    if (ps < 0) return ps;
-                    saved_.back().inner_pushed = true;
-                }
-                return inner_->accept_str(tail, /*quiet=*/!saved_.empty());
-            }
-            return RAD_OK;
+        if (fatal_status_ < 0) return fatal_status_;
+        if (token < 0 || (n_vocab_ > 0 && token >= n_vocab_) ||
+            (vocab_ && token >= vocab_->n_tokens())) {
+            return RAD_E_INVAL;
         }
-        if (!saved_.empty() && !saved_.back().inner_pushed) {
-            const int ps = inner_->push_state();
-            if (ps < 0) return ps;
-            saved_.back().inner_pushed = true;
+        /* EOG acceptance is strictly read-only whenever we manage dormant/dual/dead state
+         * (never mutating or killing an incomplete sibling branch). Active single-branch calls
+         * delegate straight to `inner_->accept_token()` so direct `make_deferred_think_grammar()`
+         * fallbacks wrapping an untriggered lazy backend keep `inner_`'s exact EOG semantics. */
+        if (vocab_ && vocab_->is_eog(token) &&
+            (!active_ || break_active_alive_ || !inner_alive_)) {
+            return complete() ? RAD_OK : RAD_E_STATE;
         }
-        return inner_->accept_token(token);
+
+        try {
+            if (!active_) {
+                rc_.push(span_, token);
+
+                bool        close_matched = false;
+                uint64_t    close_start   = WordScanner::npos;
+                std::string close_tail;
+                if (index_ && vocab_) {
+                    const std::string& piece = vocab_->token_piece(token);
+                    const uint64_t piece_start = scan_.off;
+                    const uint64_t start = index_->scanner->feed(scan_, piece.data(), piece.size());
+                    if (start != WordScanner::npos) {
+                        close_matched = true;
+                        close_start   = start;
+                        const uint64_t match_end = start + (uint64_t)index_->scanner->max_len();
+                        const size_t   tail_off  =
+                            match_end > piece_start ? (size_t)(match_end - piece_start) : 0;
+                        if (tail_off < piece.size()) close_tail = piece.substr(tail_off);
+                    }
+                } else {
+                    close_matched = (rc_.st == ReasoningCount::Done);
+                }
+
+                /* Track direct reasoning-break branch (`Branch U`) via exact reset-on-mismatch
+                 * `UntilTrieScanner`, keeping `inner_` pristine at root until `</think>`. */
+                if (break_scanner_ && vocab_) {
+                    const std::string& piece = vocab_->token_piece(token);
+                    if (break_state_ == BreakState::Watching) {
+                        const uint64_t piece_start = break_scan_.off;
+                        const UntilTrieScanner::Hit hit =
+                            break_scanner_->feed(break_scan_, piece.data(), piece.size());
+                        if (hit.kind == UntilTrieScanner::HitKind::Close) {
+                            /* `close_core` matched in `until_pattern({close_core, breaks...})`
+                             * before any break -> `Branch U` cannot enter `tool-call`. */
+                            break_state_ = BreakState::Dead;
+                            break_tail_.clear();
+                            break_tail_off_ = break_scan_.off;
+                        } else if (hit.kind == UntilTrieScanner::HitKind::Break &&
+                                   (!close_matched || (index_ && hit.start < close_start))) {
+                            const uint64_t bstart = hit.start;
+                            std::string replay;
+                            if (bstart < piece_start) {
+                                if (bstart >= break_tail_off_) {
+                                    const size_t off = (size_t)(bstart - break_tail_off_);
+                                    if (off < break_tail_.size()) replay.append(break_tail_, off);
+                                }
+                                replay.append(piece);
+                            } else {
+                                const size_t off = (size_t)(bstart - piece_start);
+                                if (off < piece.size()) replay.append(piece, off);
+                            }
+                            break_tail_.clear();
+                            break_tail_off_ = break_scan_.off;
+                            break_inner_ = inner_->clone();
+                            if (!break_inner_) return fail_fatal(RAD_E_NOMEM);
+                            const int bst = break_inner_->accept_str(replay, /*quiet=*/true);
+                            if (bst == RAD_OK) {
+                                break_state_ = BreakState::Alive;
+                            } else if (is_fatal_status(bst)) {
+                                break_inner_.reset(); /* Watching => null at all prior snapshots */
+                                return fail_fatal(bst);
+                            } else {
+                                break_state_ = BreakState::Dead;
+                                break_inner_.reset(); /* Watching => null at all prior snapshots */
+                            }
+                        } else if (!close_matched) {
+                            const size_t keep = break_scanner_->max_len() > 1
+                                                    ? (size_t)(break_scanner_->max_len() - 1)
+                                                    : 0;
+                            if (keep > 0) {
+                                break_tail_.append(piece);
+                                if (break_tail_.size() > keep) {
+                                    break_tail_.erase(0, break_tail_.size() - keep);
+                                }
+                                break_tail_off_ = break_scan_.off - (uint64_t)break_tail_.size();
+                            }
+                        }
+                    } else if (break_state_ == BreakState::Alive) {
+                        const int bp = ensure_break_pushed();
+                        if (bp < 0) return fail_fatal(bp);
+                        const int bst = break_inner_->accept_token(token);
+                        if (is_fatal_status(bst)) return fail_fatal(bst);
+                        if (bst < 0) {
+                            break_state_ = BreakState::Dead;
+                            if (saved_.empty()) break_inner_.reset();
+                        }
+                    }
+                }
+
+                if (!close_matched) return RAD_OK;
+
+                active_             = true;
+                rc_.st              = ReasoningCount::Done;
+                break_active_alive_ = (break_state_ == BreakState::Alive && break_inner_ != nullptr);
+                inner_alive_        = true;
+                if (!close_tail.empty()) {
+                    const int ip = ensure_inner_pushed();
+                    if (ip < 0) return fail_fatal(ip);
+                    const int ist = inner_->accept_str(
+                        close_tail, /*quiet=*/!saved_.empty() || break_active_alive_);
+                    if (is_fatal_status(ist)) return fail_fatal(ist);
+                    if (ist < 0) {
+                        inner_alive_ = false;
+                        if (break_active_alive_) return RAD_OK;
+                        return ist;
+                    }
+                }
+                return RAD_OK;
+            }
+
+            if (!break_active_alive_) {
+                if (!inner_alive_) return RAD_E_STATE;
+                const int ip = ensure_inner_pushed();
+                if (ip < 0) return fail_fatal(ip);
+                const int ist = inner_->accept_token(token);
+                if (is_fatal_status(ist)) return fail_fatal(ist);
+                return ist;
+            }
+
+            bool ran_inner = false, ran_break = false;
+            int ist = RAD_E_STATE, bst = RAD_E_STATE;
+            if (inner_alive_) {
+                ran_inner = true;
+                const int ip = ensure_inner_pushed();
+                if (ip < 0) return fail_fatal(ip);
+                ist = inner_->accept_token(token);
+                if (is_fatal_status(ist)) return fail_fatal(ist);
+                if (ist < 0) inner_alive_ = false;
+            }
+            if (break_active_alive_) {
+                ran_break = true;
+                const int bp = ensure_break_pushed();
+                if (bp < 0) return fail_fatal(bp);
+                bst = break_inner_->accept_token(token);
+                if (is_fatal_status(bst)) return fail_fatal(bst);
+                if (bst < 0) {
+                    break_active_alive_ = false;
+                    if (saved_.empty()) break_inner_.reset();
+                }
+            }
+            if (inner_alive_ || break_active_alive_) return RAD_OK;
+            if (ran_inner) return ist;
+            if (ran_break) return bst;
+            return RAD_E_STATE;
+        } catch (const std::bad_alloc&) {
+            return fail_fatal(RAD_E_NOMEM);
+        }
     }
 
     int accept_str(const std::string& s, bool quiet = false) override {
+        if (fatal_status_ < 0) return fatal_status_;
         if (!active_) return RAD_E_UNSUPPORTED;
-        if (!saved_.empty() && !saved_.back().inner_pushed) {
-            const int ps = inner_->push_state();
-            if (ps < 0) return ps;
-            saved_.back().inner_pushed = true;
+        try {
+            if (!break_active_alive_) {
+                if (!inner_alive_) return RAD_E_STATE;
+                const int ip = ensure_inner_pushed();
+                if (ip < 0) return fail_fatal(ip);
+                const int ist = inner_->accept_str(s, quiet);
+                if (is_fatal_status(ist)) return fail_fatal(ist);
+                return ist;
+            }
+            /* When both branches are live, either branch may legitimately reject valid dual-alive
+             * text, so pass `quiet = true` unless only a single branch remains alive. */
+            const bool dual = inner_alive_ && break_active_alive_;
+            bool ran_inner = false, ran_break = false;
+            int ist = RAD_E_STATE, bst = RAD_E_STATE;
+            if (inner_alive_) {
+                ran_inner = true;
+                const int ip = ensure_inner_pushed();
+                if (ip < 0) return fail_fatal(ip);
+                ist = inner_->accept_str(s, dual ? true : quiet);
+                if (is_fatal_status(ist)) return fail_fatal(ist);
+                if (ist < 0) inner_alive_ = false;
+            }
+            if (break_active_alive_) {
+                ran_break = true;
+                const int bp = ensure_break_pushed();
+                if (bp < 0) return fail_fatal(bp);
+                bst = break_inner_->accept_str(s, dual ? true : quiet);
+                if (is_fatal_status(bst)) return fail_fatal(bst);
+                if (bst < 0) {
+                    break_active_alive_ = false;
+                    if (saved_.empty()) break_inner_.reset();
+                }
+            }
+            if (inner_alive_ || break_active_alive_) return RAD_OK;
+            if (ran_inner) return ist;
+            if (ran_break) return bst;
+            return RAD_E_STATE;
+        } catch (const std::bad_alloc&) {
+            return fail_fatal(RAD_E_NOMEM);
         }
-        return inner_->accept_str(s, quiet);
     }
 
     int fill_mask(uint32_t* bitmask, int64_t n_words) const override {
-        if (!active_) {
-            if (!bitmask) return RAD_E_INVAL;
-            if (n_words < 0 || (n_vocab_ > 0 && n_words < bitmask_words(n_vocab_)))
-                return RAD_E_SHAPE;
-            if (n_vocab_ > 0) {
-                const int64_t used = bitmask_words(n_vocab_);
-                std::fill(bitmask, bitmask + used, 0xFFFFFFFFu);
-                if (const int rem = (int)(n_vocab_ & 31))
-                    bitmask[used - 1] = (1u << rem) - 1u;
-                if (n_words > used) std::fill(bitmask + used, bitmask + n_words, 0u);
-            } else if (n_words > 0) {
-                std::fill(bitmask, bitmask + n_words, 0xFFFFFFFFu);
-            }
-            if (banning_glued_tail()) {
-                for (int32_t id : banned_by_state_[scan_.s]) {
-                    if (id >= 0 && (n_vocab_ <= 0 || id < n_vocab_) && (id >> 5) < n_words)
-                        bitmask[id >> 5] &= ~(1u << (uint32_t)(id & 31));
+        if (fatal_status_ < 0) return fatal_status_;
+        try {
+            if (!active_) {
+                if (!bitmask) return RAD_E_INVAL;
+                if (n_words < 0 || (n_vocab_ > 0 && n_words < bitmask_words(n_vocab_)))
+                    return RAD_E_SHAPE;
+                if (n_vocab_ > 0) {
+                    const int64_t used = bitmask_words(n_vocab_);
+                    std::fill(bitmask, bitmask + used, 0xFFFFFFFFu);
+                    if (const int rem = (int)(n_vocab_ & 31))
+                        bitmask[used - 1] = (1u << rem) - 1u;
+                    if (n_words > used) std::fill(bitmask + used, bitmask + n_words, 0u);
+                } else if (n_words > 0) {
+                    std::fill(bitmask, bitmask + n_words, 0xFFFFFFFFu);
                 }
+                if (banning_glued_tail()) {
+                    const bool probe_break = (break_state_ == BreakState::Alive && break_inner_ &&
+                                              break_inner_->can_speculate());
+                    for (int32_t id : banned_by_state_[scan_.s]) {
+                        if (id < 0 || (n_vocab_ > 0 && id >= n_vocab_) || (id >> 5) >= n_words)
+                            continue;
+                        if (probe_break) {
+                            const int ps = break_inner_->push_state();
+                            if (is_fatal_status(ps)) return ps;
+                            if (ps == RAD_OK) {
+                                struct RollbackGuard {
+                                    GrammarBackend* g;
+                                    ~RollbackGuard() { (void)g->rollback(); }
+                                } rg{ break_inner_.get() };
+                                const int ast = break_inner_->accept_token(id);
+                                if (is_fatal_status(ast)) return ast;
+                                if (ast == RAD_OK) continue;
+                            }
+                        }
+                        bitmask[id >> 5] &= ~(1u << (uint32_t)(id & 31));
+                    }
+                }
+                return RAD_OK;
             }
-            return RAD_OK;
+            if (!break_active_alive_) {
+                if (!inner_alive_) return RAD_E_STATE;
+                return inner_->fill_mask(bitmask, n_words);
+            }
+            if (!inner_alive_) return break_inner_->fill_mask(bitmask, n_words);
+            if (!bitmask) return RAD_E_INVAL;
+            if (n_words < 0) return RAD_E_SHAPE;
+            const int is = inner_->fill_mask(bitmask, n_words);
+            if (is_fatal_status(is)) return is;
+            std::vector<uint32_t> tmp((size_t)n_words, 0u);
+            const int bs = break_inner_->fill_mask(tmp.data(), n_words);
+            if (is_fatal_status(bs)) return bs;
+            if (is >= 0 && bs >= 0) {
+                for (int64_t w = 0; w < n_words; ++w) bitmask[w] |= tmp[(size_t)w];
+                return RAD_OK;
+            }
+            if (is >= 0) return RAD_OK;
+            if (bs >= 0) {
+                std::memcpy(bitmask, tmp.data(), (size_t)n_words * sizeof(uint32_t));
+                return RAD_OK;
+            }
+            return RAD_E_STATE;
+        } catch (const std::bad_alloc&) {
+            return RAD_E_NOMEM;
         }
-        return inner_->fill_mask(bitmask, n_words);
     }
 
-    bool     complete() const override { return active_ && inner_->complete(); }
-    bool     constrains() const override {
-        return active_ ? inner_->constrains() : banning_glued_tail();
+    bool complete() const override {
+        if (fatal_status_ < 0) return false;
+        if (active_) {
+            return (inner_alive_ && inner_->complete()) ||
+                   (break_active_alive_ && break_inner_ && break_inner_->complete());
+        }
+        return break_state_ == BreakState::Alive && break_inner_ && break_inner_->complete();
     }
-    bool     deferring_think() const override { return !active_; }
+    bool constrains() const override {
+        if (fatal_status_ < 0) return true;
+        if (active_) {
+            /* Dead active grammar MUST keep `constrains() == true` so `Sampler::build_step()`
+             * calls `fill_mask()`, receives `RAD_E_STATE`, and fails the request cleanly rather
+             * than letting generation continue unconstrained. */
+            if (!inner_alive_ && !break_active_alive_) return true;
+            return (inner_alive_ && inner_->constrains()) ||
+                   (break_active_alive_ && break_inner_ && break_inner_->constrains());
+        }
+        return banning_glued_tail();
+    }
+    bool     deferring_think() const override { return fatal_status_ >= 0 && !active_; }
+    /* `break_inner_` is a clone of `inner_` sharing the same `GbnfProgram` counter, so
+     * `inner_->masks_walked()` already reflects any walks performed by either branch. */
     uint64_t masks_walked() const override { return inner_->masks_walked(); }
     bool     can_speculate() const override { return inner_->can_speculate(); }
 
     int push_state() override {
         if (!inner_->can_speculate()) return RAD_E_UNSUPPORTED;
-        saved_.push_back(Snapshot{ active_, rc_, scan_, false });
-        return RAD_OK;
+        try {
+            saved_.push_back(Snapshot{ fatal_status_, active_, inner_alive_, break_active_alive_,
+                                       rc_, scan_, break_scan_, break_tail_, break_tail_off_,
+                                       break_state_, /*had_break_inner=*/break_inner_ != nullptr,
+                                       /*inner_pushed=*/false, /*break_pushed=*/false });
+            return RAD_OK;
+        } catch (const std::bad_alloc&) {
+            return RAD_E_NOMEM;
+        }
     }
 
     int rollback() override {
         if (saved_.empty()) return RAD_E_STATE;
-        const Snapshot s = saved_.back();
+        Snapshot s = std::move(saved_.back());
         saved_.pop_back();
         int st = RAD_OK;
         if (s.inner_pushed) st = inner_->rollback();
-        active_ = s.active;
-        rc_     = s.rc;
-        scan_   = s.scan;
+        if (s.break_pushed) {
+            const int bst = break_inner_->rollback();
+            if (st == RAD_OK) st = bst;
+        } else if (!s.had_break_inner) {
+            break_inner_.reset();
+        }
+        fatal_status_       = s.fatal_status;
+        active_             = s.active;
+        inner_alive_        = s.inner_alive;
+        break_active_alive_ = s.break_active_alive;
+        rc_                 = s.rc;
+        scan_               = s.scan;
+        break_scan_         = s.break_scan;
+        break_tail_         = std::move(s.break_tail);
+        break_tail_off_     = s.break_tail_off;
+        break_state_        = s.break_state;
+        /* If we unwound to committed state and the break branch is dead/idle, free its handle. */
+        if (saved_.empty() &&
+            ((!active_ && break_state_ != BreakState::Alive) ||
+             (active_ && !break_active_alive_))) {
+            break_inner_.reset();
+        }
         return st;
     }
 
 private:
+    enum class BreakState : uint8_t { Watching = 0, Alive = 1, Dead = 2 };
+
+    static bool is_fatal_status(int st) { return st < 0 && st != RAD_E_STATE; }
+
+    /* Poison the wrapper on fatal accept errors (`RAD_E_FULL`, `RAD_E_NOMEM`, etc.) so the next
+     * `Sampler::build_step()` sees `constrains() == true` and fails the request cleanly rather
+     * than continuing with a desynchronized or half-union mask (re-wound cleanly by `rollback()`
+     * when hit on a speculative draft branch). */
+    int fail_fatal(int st) {
+        fatal_status_       = st;
+        active_             = true;
+        inner_alive_        = false;
+        break_active_alive_ = false;
+        break_state_        = BreakState::Dead;
+        if (saved_.empty()) break_inner_.reset();
+        return st;
+    }
+
+    int ensure_inner_pushed() {
+        if (!saved_.empty() && !saved_.back().inner_pushed) {
+            const int ps = inner_->push_state();
+            if (ps < 0) return ps;
+            saved_.back().inner_pushed = true;
+        }
+        return RAD_OK;
+    }
+
+    int ensure_break_pushed() {
+        if (!saved_.empty() && saved_.back().had_break_inner && !saved_.back().break_pushed) {
+            const int ps = break_inner_->push_state();
+            if (ps < 0) return ps;
+            saved_.back().break_pushed = true;
+        }
+        return RAD_OK;
+    }
+
     bool banning_glued_tail() const {
         return !active_ && scan_.s < banned_by_state_.size() && !banned_by_state_[scan_.s].empty();
     }
 
     struct Snapshot {
-        bool               active       = false;
-        ReasoningCount     rc{};
-        WordScanner::State scan{};
-        bool               inner_pushed = false;
+        int                     fatal_status       = RAD_OK;
+        bool                    active             = false;
+        bool                    inner_alive        = true;
+        bool                    break_active_alive = false;
+        ReasoningCount          rc{};
+        WordScanner::State      scan{};
+        UntilTrieScanner::State break_scan{};
+        std::string             break_tail;
+        uint64_t                break_tail_off     = 0;
+        BreakState              break_state        = BreakState::Watching;
+        bool                    had_break_inner    = false;
+        bool                    inner_pushed       = false;
+        bool                    break_pushed       = false;
     };
 
-    std::unique_ptr<GrammarBackend>       inner_;
-    ReasoningSpan                         span_;
-    const VocabView*                      vocab_   = nullptr;
-    int64_t                               n_vocab_ = 0;
-    ReasoningCount                        rc_{};
-    std::shared_ptr<const CloseTailIndex> index_;
-    WordScanner::State                    scan_{};
-    std::vector<std::vector<int32_t>>     banned_by_state_;
-    bool                                  active_  = false;
-    std::vector<Snapshot>                 saved_;
+    std::unique_ptr<GrammarBackend>          inner_;
+    mutable std::unique_ptr<GrammarBackend>  break_inner_; /* single-threaded per-request owner */
+    ReasoningSpan                            span_;
+    const VocabView*                         vocab_              = nullptr;
+    int64_t                                  n_vocab_            = 0;
+    ReasoningCount                           rc_{};
+    std::shared_ptr<const CloseTailIndex>    index_;
+    WordScanner::State                       scan_{};
+    std::vector<std::vector<int32_t>>        banned_by_state_;
+    std::shared_ptr<const UntilTrieScanner>  break_scanner_;
+    UntilTrieScanner::State                  break_scan_{};
+    std::string                              break_tail_;
+    uint64_t                                 break_tail_off_     = 0;
+    BreakState                               break_state_        = BreakState::Watching;
+    int                                      fatal_status_       = RAD_OK;
+    bool                                     active_             = false;
+    bool                                     inner_alive_        = true;
+    bool                                     break_active_alive_ = false;
+    std::vector<Snapshot>                    saved_;
 };
 
 int gbnf_ctor(const GrammarSpec& spec, const VocabView& vocab,
@@ -1014,7 +1526,7 @@ int gbnf_ctor(const GrammarSpec& spec, const VocabView& vocab,
         spec.think_span.has_close_seq() && spec.think_span.starts_open) {
         backend = std::make_unique<DeferredThinkGrammar>(std::move(backend), spec.think_span,
                                                          vocab.n_tokens(), /*start_active=*/false,
-                                                         &vocab);
+                                                         &vocab, spec.think_breaks);
     }
     *out = std::move(backend);
     return RAD_OK;
@@ -1024,10 +1536,11 @@ int gbnf_ctor(const GrammarSpec& spec, const VocabView& vocab,
 
 std::unique_ptr<GrammarBackend> make_deferred_think_grammar(
     std::unique_ptr<GrammarBackend> inner, const ReasoningSpan& span,
-    int64_t n_vocab, bool start_active, const VocabView* vocab) {
+    int64_t n_vocab, bool start_active, const VocabView* vocab,
+    std::vector<std::string> breaks) {
     if (!inner) return nullptr;
     return std::make_unique<DeferredThinkGrammar>(std::move(inner), span, n_vocab, start_active,
-                                                  vocab);
+                                                  vocab, std::move(breaks));
 }
 
 int grammar_create(const GrammarSpec& spec, const VocabView& vocab,

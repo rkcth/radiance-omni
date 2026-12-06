@@ -58,9 +58,14 @@ struct GrammarSpec {
      * closing sequence completes, then activates immediately on the very next token without
      * recompiling. If `think_start_active` is true, `!think_span.has_close_seq()`, or
      * `!think_span.starts_open`, the grammar activates immediately at token 0 with zero deferral. */
-    bool          defer_think        = false;
-    bool          think_start_active = false;
-    ReasoningSpan think_span{};
+    bool                     defer_think        = false;
+    bool                     think_start_active = false;
+    ReasoningSpan            think_span{};
+    /* Optional reasoning-break openers (e.g. `<tool_call>\n`) that may exit an unclosed `<think>`
+     * block directly into the required tool-call grammar. Tracked on a lazy cloned branch while
+     * keeping the post-`</think>` inner grammar pristine so deferred masks stay bit-identical to
+     * eager `reasoning_expr` with zero GBNF mask walks during `<think>`. */
+    std::vector<std::string> think_breaks;
 };
 
 class GrammarBackend {
@@ -114,6 +119,12 @@ public:
     /* Push the current state. Nestable; `rollback` pops the most recent. */
     virtual int push_state() { return RAD_E_UNSUPPORTED; }
     virtual int rollback()   { return RAD_E_UNSUPPORTED; }
+
+    /* Optional deep copy of the backend state (sharing immutable compiled programs), used by
+     * `DeferredThinkGrammar` to track a direct reasoning-break branch independently of the
+     * pristine post-`</think>` inner state. */
+    virtual bool can_clone() const { return false; }
+    virtual std::unique_ptr<GrammarBackend> clone() const { return nullptr; }
 };
 
 /* Words a mask needs for a vocabulary of this size. */
@@ -153,6 +164,7 @@ int grammar_create(const GrammarSpec& spec, const VocabView& vocab,
  * returned `GrammarBackend`. */
 std::unique_ptr<GrammarBackend> make_deferred_think_grammar(
     std::unique_ptr<GrammarBackend> inner, const ReasoningSpan& span,
-    int64_t n_vocab, bool start_active = false, const VocabView* vocab = nullptr);
+    int64_t n_vocab, bool start_active = false, const VocabView* vocab = nullptr,
+    std::vector<std::string> breaks = {});
 
 }  /* namespace rad */
