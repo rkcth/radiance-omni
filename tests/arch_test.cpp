@@ -18110,3 +18110,113 @@ TEST(qwen4exp_dflash2_probe_declare_and_guards) {
         CHECK_EQ(qwen4exp_fp8::declare(&b, &empty_tap, &ctx), RAD_E_INVAL);
     }
 }
+
+/* Hardened tail_identity gather_rows bypass + sparse output_hc / skip_mixer prefill bypass on
+ * qwen4exp: verifies exact op issuance for n_out == T (identity vs non-identity), n_out == 0
+ * (skip_mixer), 0 < n_out < T (sparse_tail), and RADIANCE_TAIL_IDENTITY=0 fallback. */
+TEST(qwen4exp_tail_identity_and_sparse_output_hc) {
+    RadModelMeta meta = qwen4exp_meta();
+    RadBuilder b;
+    declare_qwen4exp(b, meta, 0, 1, 64, 4, 3, 4096);
+    const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+    REQUIRE(m.op_gather_h != 0);
+    REQUIRE(m.b_h_out != 0);
+    REQUIRE(m.mixer.op_read != 0);
+
+    auto count_issued = [](const RadCtx& ctx, rad_op op) {
+        int n = 0;
+        for (const auto& is : ctx.issues) if (is.op == op) ++n;
+        return n;
+    };
+    auto last_issue = [](const RadCtx& ctx, rad_op op) -> const RecIssue* {
+        for (size_t i = ctx.issues.size(); i-- > 0;)
+            if (ctx.issues[i].op == op) return &ctx.issues[i];
+        return nullptr;
+    };
+
+    /* 1. Decode identity (n_out == T == 4, out_ids_identity == 1): op_gather skipped, op_logits
+     *    reads m.a_x.x directly. */
+    {
+        unsetenv("RADIANCE_TAIL_IDENTITY");
+        auto k = kit(b, { 4 }, {});
+        k->b.n_out = 4;
+        k->b.out_ids_identity = 1;
+        RadCtx ctx = step_qwen4exp(b, &k->b);
+        CHECK_EQ(count_issued(ctx, m.mixer.op_read), 1);
+        CHECK_EQ(count_issued(ctx, m.op_gather_h), 0);
+        CHECK_EQ(count_issued(ctx, m.op_gather), 0);
+        const RecIssue* lg = last_issue(ctx, m.op_logits);
+        REQUIRE(lg != nullptr);
+        CHECK_EQ(lg->opd[0].handle, m.a_x.x);
+    }
+
+    /* 2. Non-identity (n_out == T == 4, out_ids_identity == 0): op_gather runs, op_logits reads
+     *    m.b_hout. */
+    {
+        auto k = kit(b, { 4 }, {});
+        k->b.n_out = 4;
+        k->b.out_ids_identity = 0;
+        RadCtx ctx = step_qwen4exp(b, &k->b);
+        CHECK_EQ(count_issued(ctx, m.mixer.op_read), 1);
+        CHECK_EQ(count_issued(ctx, m.op_gather_h), 0);
+        CHECK_EQ(count_issued(ctx, m.op_gather), 1);
+        const RecIssue* lg = last_issue(ctx, m.op_logits);
+        REQUIRE(lg != nullptr);
+        CHECK_EQ(lg->opd[0].handle, m.b_hout);
+    }
+
+    /* 3. Mid-prefill chunk (n_out == 0): output_hc (mixer.op_read), gather, logits all skipped. */
+    {
+        auto k = kit(b, {}, { 32 });
+        k->b.n_out = 0;
+        k->b.out_ids_identity = 0;
+        RadCtx ctx = step_qwen4exp(b, &k->b);
+        CHECK_EQ(count_issued(ctx, m.mixer.op_read), 0);
+        CHECK_EQ(count_issued(ctx, m.op_gather_h), 0);
+        CHECK_EQ(count_issued(ctx, m.op_gather), 0);
+        CHECK_EQ(count_issued(ctx, m.op_logits), 0);
+    }
+
+    /* 4. Prefill tail (T == 32, n_out == 2): pre-gather wide stream via op_gather_h(2), then
+     *    output_hc (mixer.op_read) on 2 rows only from m.b_h_out -> m.b_hout, skip op_gather. */
+    {
+        auto k = kit(b, {}, { 32 });
+        k->b.n_out = 2;
+        k->b.out_ids_identity = 0;
+        RadCtx ctx = step_qwen4exp(b, &k->b);
+        CHECK_EQ(count_issued(ctx, m.op_gather_h), 1);
+        CHECK_EQ(count_issued(ctx, m.op_gather), 0);
+        const RecIssue* mx = last_issue(ctx, m.mixer.op_read);
+        REQUIRE(mx != nullptr);
+        CHECK_EQ(mx->n, (int64_t)2);
+        CHECK_EQ(mx->opd[0].handle, m.b_h_out);
+        CHECK_EQ(mx->opd[5].handle, m.b_hout);
+        const RecIssue* lg = last_issue(ctx, m.op_logits);
+        REQUIRE(lg != nullptr);
+        CHECK_EQ(lg->opd[0].handle, m.b_hout);
+    }
+
+    /* 5. RADIANCE_TAIL_IDENTITY=0 reverts all three paths to stock behavior. */
+    {
+        setenv("RADIANCE_TAIL_IDENTITY", "0", 1);
+        auto k1 = kit(b, { 4 }, {});
+        k1->b.n_out = 4; k1->b.out_ids_identity = 1;
+        RadCtx c1 = step_qwen4exp(b, &k1->b);
+        CHECK_EQ(count_issued(c1, m.op_gather), 1);
+
+        auto k0 = kit(b, {}, { 32 });
+        k0->b.n_out = 0; k0->b.out_ids_identity = 0;
+        RadCtx c0 = step_qwen4exp(b, &k0->b);
+        CHECK_EQ(count_issued(c0, m.mixer.op_read), 1);
+
+        auto ks = kit(b, {}, { 32 });
+        ks->b.n_out = 2; ks->b.out_ids_identity = 0;
+        RadCtx cs = step_qwen4exp(b, &ks->b);
+        CHECK_EQ(count_issued(cs, m.op_gather_h), 0);
+        CHECK_EQ(count_issued(cs, m.op_gather), 1);
+        const RecIssue* mx = last_issue(cs, m.mixer.op_read);
+        REQUIRE(mx != nullptr);
+        CHECK_EQ(mx->n, (int64_t)32);
+        unsetenv("RADIANCE_TAIL_IDENTITY");
+    }
+}

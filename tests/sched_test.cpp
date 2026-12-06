@@ -13496,3 +13496,110 @@ TEST(a_media_staging_failure_fails_only_the_bad_request_and_logs_it) {
     f.commit_plain(7);
     CHECK_EQ(f.sch.find(good)->output.size(), 2u);
 }
+
+/* RadBatch::out_ids_identity is 1 only when n_out == n_tok > 0, !score_only, !kld, and every
+ * out_ids[i] == i. Catches n_out == 0, partial prefill n_out < n_tok, KLD mode, and non-identity
+ * hidden_row >= 0 entries. */
+TEST(batch_out_ids_identity_checks_exact_mapping_and_excludes_kld_and_hidden_row) {
+    /* 1. Normal scheduler flow: mid-prefill (n_out == 0) -> 0, final prefill (n_out < T) -> 0,
+     *    decode (n_out == T == 1, out_ids[0] == 0) -> 1. */
+    {
+        Fixture f;
+        f.build(4096, 64, 128, 4096);
+        CHECK_OK(f.start());
+        f.submit(200, 4);
+        /* First prefill chunk: 128 tokens, 0 outputs. */
+        const RadBatch* b0 = f.sch.step();
+        REQUIRE(b0 != nullptr);
+        CHECK_EQ(b0->n_tok, (int64_t)128);
+        CHECK_EQ(b0->n_out, (int64_t)0);
+        CHECK_EQ(b0->out_ids_identity, 0);
+        f.commit_plain();
+        /* Second prefill chunk: 72 tokens, 1 output at row 71. */
+        const RadBatch* b1 = f.sch.step();
+        REQUIRE(b1 != nullptr);
+        CHECK_EQ(b1->n_tok, (int64_t)72);
+        CHECK_EQ(b1->n_out, (int64_t)1);
+        CHECK_EQ(b1->out_ids_identity, 0);
+        f.commit_plain(7);
+        /* Decode step: 1 token, 1 output at row 0 -> identity. */
+        const RadBatch* b2 = f.sch.step();
+        REQUIRE(b2 != nullptr);
+        CHECK_EQ(b2->n_tok, (int64_t)1);
+        CHECK_EQ(b2->n_out, (int64_t)1);
+        CHECK_EQ(b2->out_ids[0], 0);
+        CHECK_EQ(b2->out_ids_identity, 1);
+        f.commit_plain(8);
+    }
+
+    /* 2. KLD mode: even when n_out == n_tok and out_ids == [0..n_out), out_ids_identity stays 0. */
+    {
+        Fixture f;
+        f.build(4096, 64, 128, 4096);
+        f.cfg.kld_record = "/nonexistent";
+        CHECK_OK(f.start());
+        f.submit(1, 4);
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(b->n_tok, (int64_t)1);
+        CHECK_EQ(b->n_out, (int64_t)1);
+        CHECK_EQ(b->out_ids[0], 0);
+        CHECK_EQ(b->out_ids_identity, 0);
+        f.commit_plain(7);
+    }
+
+    /* 3. Direct BatchBuilder with hidden_row >= 0: non-identity offset -> 0, identity -> 1. */
+    {
+        Fixture f;
+        f.build(4096, 64, 64, 4096);
+        ChunkGeometry geo;
+        CHECK_OK(chunk_geometry_resolve(f.prog, f.cfg, &geo));
+        KVGeom kvg = KVGeom::of(f.prog.kv_groups);
+        for (size_t i = 0; i < kvg.g.size(); ++i) {
+            const int64_t w = f.kv.state_index_width((int32_t)i);
+            if (w > 0) kvg.g[i].sidx_width = w;
+        }
+        BatchBuilder bb;
+        std::vector<BatchBuilder::RankIO> rio;
+        rio.push_back({ 0, nullptr, &f.prog });
+        CHECK_OK(bb.init(f.prog, f.cfg, geo, kvg, rio));
+        CHECK_OK(f.kv.add_sequence(1));
+        CHECK_OK(f.kv.ensure(1, 32));
+
+        /* Non-identity hidden_row = 2, hidden_n = 2 with n_tok = 2 -> out_ids = {2, 3} -> 0. */
+        {
+            StepPlan p;
+            p.reset();
+            p.phase = RAD_PHASE_DECODE;
+            StepEntry e;
+            e.seq = 1; e.card = 0; e.n_tokens = 2; e.ctx_len = 10;
+            e.hidden_row = 2; e.hidden_n = 2; e.produces_token = true;
+            p.e.push_back(e);
+            p.n_tok = 2;
+            const RadBatch* b = bb.build(p, f.kv, 0);
+            REQUIRE(b != nullptr);
+            CHECK_EQ(b->n_out, (int64_t)2);
+            CHECK_EQ(b->out_ids[0], 2);
+            CHECK_EQ(b->out_ids[1], 3);
+            CHECK_EQ(b->out_ids_identity, 0);
+        }
+        /* Identity hidden_row = 0, hidden_n = 2 with n_tok = 2 -> out_ids = {0, 1} -> 1. */
+        {
+            StepPlan p;
+            p.reset();
+            p.phase = RAD_PHASE_DECODE;
+            StepEntry e;
+            e.seq = 1; e.card = 0; e.n_tokens = 2; e.ctx_len = 12;
+            e.hidden_row = 0; e.hidden_n = 2; e.produces_token = true;
+            p.e.push_back(e);
+            p.n_tok = 2;
+            const RadBatch* b = bb.build(p, f.kv, 1);
+            REQUIRE(b != nullptr);
+            CHECK_EQ(b->n_out, (int64_t)2);
+            CHECK_EQ(b->out_ids[0], 0);
+            CHECK_EQ(b->out_ids[1], 1);
+            CHECK_EQ(b->out_ids_identity, 1);
+        }
+        bb.fini();
+    }
+}
