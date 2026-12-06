@@ -37,11 +37,13 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -674,6 +676,63 @@ enum {
     HC_CAST_GTBL_OFF_BYTES   = HC_CAST_GU_OFF_BYTES + HC_CAST_GU_BYTES,
 };
 
+/* Zero-ABI-change host tap descriptor for opt-in --cognitive-softshield (mirrors
+ * SoftShieldTapDesc / kSoftShieldTapRt* in core/cvec_softshield.h). Active ONLY when bit 63
+ * of `cv->cast_max_slots` is set and magic matches `HC_SOFTSHIELD_TAP_MAGIC`.
+ * Runtime handshake uses a plain `int64_t[HC_SOFTSHIELD_TAP_RT_ELEMS]` array accessed uniformly
+ * as `int64_t` across core and arch plugins (zero strict-aliasing UB even under LTO). */
+inline constexpr uint32_t HC_SOFTSHIELD_TAP_MAGIC = 0x53534854u; /* "THSS" */
+
+enum {
+    HC_SOFTSHIELD_TAP_RT_BOUND     = 0,
+    HC_SOFTSHIELD_TAP_RT_DTYPE     = 1,
+    HC_SOFTSHIELD_TAP_RT_HC        = 2,
+    HC_SOFTSHIELD_TAP_RT_N_EMBD    = 3,
+    HC_SOFTSHIELD_TAP_RT_ROW_BYTES = 4,
+    HC_SOFTSHIELD_TAP_RT_COPY_ERR  = 5,
+    HC_SOFTSHIELD_TAP_RT_ELEMS     = 6,
+};
+
+struct HcSoftShieldTapDesc {
+    uint32_t magic;
+    int32_t  layer_idx;
+    int32_t  max_rows;
+    int32_t  d_model;
+    int64_t  n_embd;
+    int64_t  max_row_bytes;
+    void*    tap_dev;
+    int64_t* rt;
+};
+static_assert(std::is_trivial<HcSoftShieldTapDesc>::value &&
+              std::is_standard_layout<HcSoftShieldTapDesc>::value,
+              "HcSoftShieldTapDesc must be trivial standard-layout POD");
+static_assert(sizeof(void*) != 8 || sizeof(HcSoftShieldTapDesc) == 48,
+              "HcSoftShieldTapDesc layout mismatch on 64-bit");
+static_assert(offsetof(HcSoftShieldTapDesc, magic)         == 0);
+static_assert(offsetof(HcSoftShieldTapDesc, layer_idx)     == 4);
+static_assert(offsetof(HcSoftShieldTapDesc, max_rows)      == 8);
+static_assert(offsetof(HcSoftShieldTapDesc, d_model)       == 12);
+static_assert(offsetof(HcSoftShieldTapDesc, n_embd)        == 16);
+static_assert(offsetof(HcSoftShieldTapDesc, max_row_bytes) == 24);
+static_assert(offsetof(HcSoftShieldTapDesc, tap_dev)       == 32);
+static_assert(sizeof(void*) != 8 || offsetof(HcSoftShieldTapDesc, rt) == 40);
+
+inline bool hc_cast_read_softshield_tap(const RadControlVector* cv, HcSoftShieldTapDesc* out) {
+    if (!cv || !out || !cv->scales || cv->n_layers <= 0) return false;
+    if ((((uint64_t) cv->cast_max_slots) & (1ull << 63)) == 0ull) return false;
+    HcSoftShieldTapDesc desc{};
+    std::memcpy(&desc, cv->scales + (size_t) cv->n_layers, sizeof(desc));
+    if (desc.magic != HC_SOFTSHIELD_TAP_MAGIC || desc.layer_idx < 1 || desc.layer_idx >= cv->n_layers)
+        return false;
+    *out = desc;
+    return true;
+}
+
+inline int64_t hc_cast_softshield_layer(const RadControlVector* cv) {
+    HcSoftShieldTapDesc desc{};
+    return hc_cast_read_softshield_tap(cv, &desc) ? (int64_t) desc.layer_idx : -1;
+}
+
 /* Sequence-latched CAST router: runs ONCE per step at `cv->cast_router_layer` (e.g. L24) on rows
  * with `(on[r] & 0xF) == 1` (last prefill token) and latches `seq_route[slot]` on GPU. When
  * CAST v3+ PID gates are enabled (bit 28), also issues `hc_token_gate_eval` (strictly read-only
@@ -692,8 +751,13 @@ struct HcCastRoute {
     rad_buf      h = 0;
     int64_t      n = 0, hc = 0, n_routes = 0, max_slots = 0, rtbl_elems = 0;
     int64_t      ood_rank = 0, gate_tbl_elems = 0;
+    /* Opt-in --cognitive-softshield target-layer residual tap (rank 0 only; null when OFF). */
+    void*    tap_dev       = nullptr;
+    int64_t* tap_rt        = nullptr;
+    int64_t  tap_max_rows  = 0;
+    int64_t  tap_row_bytes = 0;
 
-    bool steered() const { return op != 0 || op_gate != 0; }
+    bool steered() const { return op != 0 || op_gate != 0 || tap_dev != nullptr; }
 
     static rad_buf declare_mask(RadBuilder* b, const char* name, const Geom& g,
                                 const RadControlVector* cv) {
@@ -719,7 +783,10 @@ struct HcCastRoute {
         const int64_t gate_layer     = gate_layer_enc > 0 ? gate_layer_enc : cv->cast_router_layer;
         const bool do_route = (layer == cv->cast_router_layer);
         const bool do_gate  = has_gates && (layer == gate_layer);
-        if (!do_route && !do_gate) return RAD_OK;
+        HcSoftShieldTapDesc tap_desc{};
+        const bool do_tap = hc_cast_read_softshield_tap(cv, &tap_desc) &&
+                            (layer == (int64_t) tap_desc.layer_idx);
+        if (!do_route && !do_gate && !do_tap) return RAD_OK;
         n          = g.n_embd;
         hc         = hc_streams;
         n_routes   = cv->cast_n_routes;
@@ -743,6 +810,29 @@ struct HcCastRoute {
         h          = stream;
         uint8_t* seq_bytes = (uint8_t*) seq_route;
         ood_dist   = ood_active ? (float*)(seq_bytes + HC_CAST_OOD_OFF_BYTES) : nullptr;
+
+        if (do_tap && tap_desc.tap_dev && tap_desc.rt && tap_desc.max_rows > 0 &&
+            tap_desc.n_embd == n &&
+            ((int64_t) tap_desc.d_model == n || (hc > 1 && (int64_t) tap_desc.d_model == hc * n))) {
+            int32_t dt = -1;
+            int64_t eb = 0;
+            if (g.dtype && std::strcmp(g.dtype, "bf16") == 0)      { dt = RAD_BF16; eb = 2; }
+            else if (g.dtype && std::strcmp(g.dtype, "f16") == 0)  { dt = RAD_F16;  eb = 2; }
+            else if (g.dtype && std::strcmp(g.dtype, "f32") == 0)  { dt = RAD_F32;  eb = 4; }
+            const int64_t rbytes = hc * n * eb;
+            if (dt >= 0 && rbytes > 0 && rbytes <= tap_desc.max_row_bytes) {
+                tap_dev       = tap_desc.tap_dev;
+                tap_rt        = tap_desc.rt;
+                tap_max_rows  = tap_desc.max_rows;
+                tap_row_bytes = rbytes;
+                tap_rt[HC_SOFTSHIELD_TAP_RT_BOUND]     = 1;
+                tap_rt[HC_SOFTSHIELD_TAP_RT_DTYPE]     = (int64_t) dt;
+                tap_rt[HC_SOFTSHIELD_TAP_RT_HC]        = hc;
+                tap_rt[HC_SOFTSHIELD_TAP_RT_N_EMBD]    = n;
+                tap_rt[HC_SOFTSHIELD_TAP_RT_ROW_BYTES] = rbytes;
+                tap_rt[HC_SOFTSHIELD_TAP_RT_COPY_ERR]  = 0;
+            }
+        }
 
         if (do_route) {
             const double soft_margin    = (double) ((cv->cast_flags >> 16) & 0xFFFu) * 0.001;
@@ -788,7 +878,34 @@ struct HcCastRoute {
     }
 
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
-        if ((!op && !op_gate) || !batch || !(batch->control_vector & 8)) return;
+        if ((!op && !op_gate && !tap_dev) || !batch || !(batch->control_vector & 8)) return;
+        /* Opt-in --cognitive-softshield async D2D residual tap on rank 0 BEFORE cast_add (zero
+         * mid-step sync, 100% graph-recordable, never calls rad_step_fail on one rank alone). */
+        if (tap_dev && batch->draft_pass == 0 && batch->enc == 0 &&
+            batch->phase != RAD_PHASE_PREFILL && r0 >= 0 && r0 < tap_max_rows) {
+            const int64_t cap_rows =
+                (batch->phase == RAD_PHASE_MIXED && batch->n_tok_decode >= 0)
+                    ? (batch->n_tok_decode < tap_max_rows ? batch->n_tok_decode : tap_max_rows)
+                    : tap_max_rows;
+            if (r0 < cap_rows) {
+                const int64_t avail = cap_rows - r0;
+                const int64_t copy_rows = rows < avail ? rows : avail;
+                if (copy_rows > 0) {
+                    const void* h_ptr = rad_buf_ptr(c_, h);
+                    if (!h_ptr) {
+                        if (tap_rt) tap_rt[HC_SOFTSHIELD_TAP_RT_COPY_ERR] = 1;
+                    } else {
+                        const char* src = (const char*) h_ptr + r0 * tap_row_bytes;
+                        char*       dst = (char*) tap_dev + r0 * tap_row_bytes;
+                        if (rad_memcpy_async(dst, src, copy_rows * tap_row_bytes,
+                                             rad_stream(c_)) < 0) {
+                            if (tap_rt) tap_rt[HC_SOFTSHIELD_TAP_RT_COPY_ERR] = 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (!op && !op_gate) return;
         const int32_t* mask = (const int32_t*) rad_buf_ptr(c_, on);
         if (op) {
             const int64_t tok_avail = max_slots - 256 - r0;

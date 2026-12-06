@@ -1133,7 +1133,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.cast_add.declare(b, nm.f("blk.%lld.cast_add", (long long)l), g, l,
                                           ctx->cvec, m.b_cast_on, m.x, 1));
         const bool layer_has_cast = lay.proj.steered() || (lay.cast_route.op != 0) ||
-                                    (lay.cast_route.op_gate != 0) || (lay.cast_add.op != 0);
+                                    (lay.cast_route.op_gate != 0) || (lay.cast_add.op != 0) ||
+                                    (hc_cast_softshield_layer(ctx->cvec) == l);
         const bool defer_attn_add = can_fold_res;
         const bool defer_mlp_add  = can_fold_res && (l + 1 < g.n_layer) &&
                                     !is_tap[(size_t)l] && !layer_has_cast && !cvec_capture_on();

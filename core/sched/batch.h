@@ -515,6 +515,10 @@ struct CastRuntimeConfig {
     bool    suppress_steer_on_tools = false; /* opt-in Guard 1: bypass CAST steer when Request::cast_suppress_steer */
     bool    suspend_in_code_fences  = false; /* opt-in Guard 2: suspend OUTPUT steering inside code fences / <tool_call> */
     std::shared_ptr<const CastFenceVocab> fence_vocab;
+    /* Opt-in --cognitive-softshield committed per-card shield factors [0, 1] & owning seq ids
+     * (non-owning pointers into Engine's fixed arrays; null when OFF => 0% overhead). */
+    const float*    softshield_by_card  = nullptr;
+    const uint64_t* softshield_card_seq = nullptr;
     ReasoningSpan explicit_reasoning{};     /* explicit bundle-level <think>/<\/think> override (beats req span) */
     ReasoningSpan default_reasoning{};      /* auto-resolved <think>/<\/think> fallback for multi-token BPE models */
 

@@ -247,6 +247,9 @@ static const Flag g_flags[] = {
     "                                    --control-vector off or on" },
     { "--multilingual-guard", "PATH",   "opt-in HATS v3 Zero-KL Gated Rank-2 Margin multilingual\n"
     "                                    vocab guard binary (.bin). Off by default (0% overhead)" },
+    { "--cognitive-softshield", "PATH", "opt-in HATS v2 on-policy cognitive-state 4-head soft-shield\n"
+    "                                    binary (.bin, Q4CS0001) with EMA + hysteresis, or 'off'\n"
+    "                                    to override a .hats manifest. Off by default (0% overhead)" },
     { "--deterministic",      nullptr,  "pin placement to the plan the loader made, so the resident\n"
     "                                    set cannot change under the heat engine. The sampler is\n"
     "                                    already order-independent and needs no pinning; note that\n"
@@ -1209,6 +1212,14 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
             c->multilingual_guard = v;
+        }
+        else if (S("--cognitive-softshield")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (!*v) {
+                RAD_ERR("--cognitive-softshield takes a non-empty file path");
+                return RAD_E_INVAL;
+            }
+            c->cognitive_softshield = v;
         }
         else if (S("--deterministic"))         c->deterministic = true;
         else if (S("--copyless-residents"))    c->copyless_residents = true;
@@ -2327,6 +2338,8 @@ const ShowRow kShow[] = {
                                             : std::string("0 (one vector, found at startup)"); } },
     { "--multilingual-guard", [](const Config& c) {
           return or_none(c.multilingual_guard, "off"); } },
+    { "--cognitive-softshield", [](const Config& c) {
+          return or_none(c.cognitive_softshield, "off"); } },
     { "--deterministic",      [](const Config& c) { return onoff(c.deterministic); } },
     { "--copyless-residents", [](const Config& c) { return onoff(c.copyless_residents); } },
     { "--checkpoint-interval", [](const Config& c) { return num(c.checkpoint_interval); } },

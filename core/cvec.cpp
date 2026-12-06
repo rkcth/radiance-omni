@@ -156,6 +156,7 @@ struct PackageJson {
     bool                     cast_per_token_route = false;
     bool                     cast_suppress_steer_on_tools = false;
     bool                     cast_suspend_in_code_fences = false;
+    std::string              cast_cognitive_softshield_path;
     float                    cast_min_margin = 0.0f;
     float                    cast_soft_margin = 0.0f;
     float                    cast_top2_min_score = 0.0f;
@@ -429,6 +430,13 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                     return RAD_E_INVAL;
                 }
                 out->cast_suspend_in_code_fences = v->get<bool>();
+            }
+            if (const auto v = cj->find("cognitive_softshield"); v != cj->end() && !v->is_null()) {
+                if (!v->is_string() || v->get<std::string>().empty()) {
+                    *why = "control vector " + path + ": cast.cognitive_softshield must be a non-empty string path";
+                    return RAD_E_INVAL;
+                }
+                out->cast_cognitive_softshield_path = v->get<std::string>();
             }
             if (const auto v = cj->find("min_margin"); v != cj->end() && v->is_number())
                 out->cast_min_margin = (float) v->get<double>();
@@ -1879,6 +1887,7 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         out->cast_per_token_route = pj.cast_per_token_route;
         out->cast_suppress_steer_on_tools = pj.cast_suppress_steer_on_tools;
         out->cast_suspend_in_code_fences = pj.cast_suspend_in_code_fences;
+        out->cast_cognitive_softshield_path = pj.cast_cognitive_softshield_path;
         out->cast_min_margin = pj.cast_min_margin;
         out->cast_soft_margin = std::isfinite(pj.cast_soft_margin) ? std::max(0.0f, pj.cast_soft_margin) : 0.0f;
         out->cast_top2_min_score = std::isfinite(pj.cast_top2_min_score) ? std::max(0.0f, pj.cast_top2_min_score) : 0.0f;

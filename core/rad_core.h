@@ -1495,6 +1495,10 @@ struct Config {
      * guard binary (e.g. qwen4_multilingual_guard_v1.bin). Empty (default) disables the guard
      * completely with 0% overhead and 100% bit-identical stock execution. */
     std::string multilingual_guard;
+    /* --cognitive-softshield PATH: opt-in Phase 5 Step 2 Cognitive-State On-Policy Soft-Shield
+     * binary (`Q4CS0001`, e.g. qwen4_cognitive_softshield_v1.bin). Empty (default) disables the
+     * probe completely with 0% overhead and 100% bit-identical stock/v1.hats execution. */
+    std::string cognitive_softshield;
 
     /* --max-ttc-seqs N: lightweight decode slot pool ceiling decoupled from --max-num-seqs so
      * parallel KV-shared TTC branches do not multiply prompt KV cache reservations. 0 = auto

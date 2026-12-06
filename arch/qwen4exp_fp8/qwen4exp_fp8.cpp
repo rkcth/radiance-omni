@@ -2096,7 +2096,7 @@ static bool pipelined(const Model& m, int64_t T) {
     if (m.moecfg.calib || m.calib.on || dbg_resid_on() || cvec_capture_on() || !m.op_embed_ar)
         return false;
     for (const Layer& l : m.layers) {
-        if (l.cast_route.op_gate || l.cast_route.op) return false;
+        if (l.cast_route.steered()) return false;
         if (!(l.full ? l.attn.issues_ar(T) : l.gdn.issues_ar(T))) return false;
         if (!l.mlp.issues_ar(T, R)) return false;
     }
