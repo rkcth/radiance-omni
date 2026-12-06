@@ -445,7 +445,7 @@ static const Flag g_flags[] = {
                                         "jump-forward via speculative verification (100% BPE-exact;\n"
                                         "env RADIANCE_GRAMMAR_JUMP_FORWARD)" },
     { "--grammar-jump-max",   "N",      "maximum consecutive forced grammar tokens proposed per verify\n"
-                                        "step under --grammar-jump-forward (1..32, default 16)" },
+                                        "step under --grammar-jump-forward (1..31, default 7)" },
     { "--draft-model",        "PATH",   "NOT IMPLEMENTED -- merge the drafter at convert time" },
 
     { "--host",               "ADDR",   "listen address" },
@@ -1493,7 +1493,7 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
         }
-        else if (S("--grammar-jump-max")) { if (!num(1, 32, &c->grammar_jump_max)) return RAD_E_INVAL; }
+        else if (S("--grammar-jump-max")) { if (!num(1, 31, &c->grammar_jump_max)) return RAD_E_INVAL; }
         else if (S("--draft-model")) {
             /* Refused, not ignored: separate draft models are not supported (spec §10), and the
              * drafter comes from the container (rad-convert --draft-model merges one in; an MTP

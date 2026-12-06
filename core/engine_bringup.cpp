@@ -1750,6 +1750,7 @@ int Engine::declare() {
      * selected only once the container is open. Every consumer of `n_spec` (buffer sizing, kernel
      * bands, the scheduler's window) runs after this. rad_arch_probe is the core's only source of
      * drafter configuration. */
+    const bool n_spec_was_auto = cfg_.n_spec < 0;
     if (cfg_.n_spec < 0) {
         RadArchProbe pb{};
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
@@ -1913,17 +1914,26 @@ int Engine::declare() {
      * so `declare_drafter`'s `depth == max_spec` invariant holds and cap jumps to `n_spec`. */
     cfg_.grammar_jump_only = false;
     if (cfg_.grammar_jump_forward) {
-        if (cfg_.kld() || cfg_.calib() || embedding_) {
+        RadArchProbe pb{};
+        (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
+        const char* cap_env = std::getenv("RADIANCE_CVEC_CAPTURE_FILE");
+        const bool  cvec_capture = cap_env && *cap_env;
+        if (cfg_.kld() || cfg_.calib() || embedding_ || pb.gen_rows > 0 || cvec_capture) {
             RAD_INFO("grammar jump-forward: off -- not used in %s mode",
-                     embedding_ ? "embedding" : cfg_.kld() ? "KLD" : "calibration");
+                     embedding_ ? "embedding" : pb.gen_rows > 0 ? "generator"
+                     : cvec_capture ? "cvec capture" : cfg_.kld() ? "KLD" : "calibration");
             cfg_.grammar_jump_forward = false;
+        } else if (cfg_.draft_verify_block) {
+            RAD_ERR("--grammar-jump-forward on cannot be combined with --draft-verify block "
+                    "(a grammar-jump chain is uncoupled; use --draft-verify token | traversal)");
+            return RAD_E_UNSUPPORTED;
         } else if (cfg_.n_spec <= 0) {
-            if (cfg_.given.count("--num-speculative-tokens")) {
+            if (cfg_.given.count("--num-speculative-tokens") && !n_spec_was_auto) {
                 RAD_ERR("--grammar-jump-forward on requires a speculative verify window > 0; "
                         "omit --num-speculative-tokens 0");
                 return RAD_E_INVAL;
             }
-            const int win = std::clamp(cfg_.grammar_jump_max, 1, (int)RAD_SCHED_MAX_SPEC);
+            const int win = std::clamp(cfg_.grammar_jump_max, 1, 31);
             cfg_.n_spec = win;
             cfg_.grammar_jump_only = true;
             RAD_INFO("grammar jump-forward: on -- lossless token-level GBNF forced-token lookahead "

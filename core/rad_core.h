@@ -1200,10 +1200,6 @@ struct Request {
      * every token is the unique admissible token under the active grammar mask (post-mask
      * probability 1.0), not drawn from any head drafter's law, so coupled verify skips its rows. */
     bool                 draft_grammar_jump = false;
-    /* True while this request has an actively constraining grammar attached (false when no grammar,
-     * lazy-untriggered, or `<think>`-deferred). Updated by Engine after begin_request/accept_token
-     * so `step_next()` only holds pipelining when forced-token jumps can trigger. */
-    bool                 grammar_active = false;
     int32_t              n_accepted = 0;      /* from the previous verify */
 
     /* Whether this request may be speculated on. Written by the engine after every step, read by
@@ -1775,7 +1771,7 @@ struct Config {
      * and submits them as host-proposed drafts through the exact speculative verify pipeline
      * (100% BPE-exact, exact KV/GDN state and logprobs). Off by default until live A/B verified. */
     bool        grammar_jump_forward = false;
-    int         grammar_jump_max = 16;
+    int         grammar_jump_max = 7;
     /* Internal: set at bringup when `n_spec` was raised from 0 solely to provide verify slots for
      * `--grammar-jump-forward` on a container without a draft head (so unconstrained requests do
      * not accidentally enable prompt-lookup `draft_ngram`). */

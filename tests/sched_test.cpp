@@ -14787,7 +14787,6 @@ TEST(grammar_jump_forward_scheduler_priority_budget_preempt_and_pipelining) {
          * if grammar_jump_only were not guarding draft_ngram!). */
         const uint64_t s_gram = f.submit(6, 32);
         f.sch.find(s_gram)->sp.grammar = "root ::= \"{\\\"ok\\\":true}\"";
-        f.sch.find(s_gram)->grammar_active = true;
 
         const uint64_t s_free = f.submit(12, 32);
         {
@@ -14832,11 +14831,14 @@ TEST(grammar_jump_forward_scheduler_priority_budget_preempt_and_pipelining) {
         const SchedMetrics m = f.sch.metrics();
         CHECK_EQ(m.grammar_jump_steps, 1L);
         CHECK_EQ(m.grammar_jump_tokens, 4L);
+        /* Exported drafter acceptance ratio stays clean (unpolluted by forced jumps). */
+        CHECK_EQ(m.draft_acceptance, 0.0f);
         CHECK(!f.sch.find(s_gram)->draft_grammar_jump);
     }
 
     /* 2. Priority over device drafter (set_draft) + --spec-verify-budget (Arm A) prioritization
-     *    + step_next() pipelining hold (holds when grammar_active, pipelines when deferred/free). */
+     *    + single-call peek caching (zero duplicate grammar_jump_fn_ calls per step) + selective
+     *    step_next() pipelining hold (pipelines when allowed_count > 1, holds ONLY when hot!). */
     {
         Fixture f;
         f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256);
@@ -14849,7 +14851,9 @@ TEST(grammar_jump_forward_scheduler_priority_budget_preempt_and_pipelining) {
         CHECK_OK(f.start());
 
         bool emit_forced = false;
+        int  fn_calls = 0;
         f.sch.set_grammar_jump_fn([&](const Request& r, int max_steps, int32_t* out) -> int {
+            ++fn_calls;
             if (!emit_forced || r.sp.grammar.empty()) return 0;
             const int n = std::min(max_steps, 4);
             for (int i = 0; i < n; ++i) out[i] = 800 + i;
@@ -14859,14 +14863,12 @@ TEST(grammar_jump_forward_scheduler_priority_budget_preempt_and_pipelining) {
         const uint64_t s_gram = f.submit(4, 32);
         f.sch.find(s_gram)->sp.grammar = "root ::= \"abcd\"";
         f.sch.find(s_gram)->speculation_fixed = true;
-        f.sch.find(s_gram)->grammar_active = false;  /* starts <think>-deferred! */
 
         const uint64_t s_head = f.submit(4, 32);
         f.sch.find(s_head)->speculation_fixed = true;
 
-        /* Prefill both. */
+        /* Prefill both with emit_forced=false (open string / deferred): step_next() MUST pipeline! */
         REQUIRE(f.sch.step() != nullptr);
-        /* While s_gram is <think>-deferred (grammar_active == false), step_next() MUST pipeline! */
         f.sch.expect_draft(s_gram, 2);
         f.sch.expect_draft(s_head, 2);
         REQUIRE(f.sch.step_next() != nullptr);
@@ -14876,22 +14878,18 @@ TEST(grammar_jump_forward_scheduler_priority_budget_preempt_and_pipelining) {
         CHECK_OK(f.sch.set_draft(s_head, hd, 2));
         f.sch.promote_next();
 
-        /* Now </think> closes -> grammar_active = true! step_next() MUST hold pipelining! */
-        f.sch.find(s_gram)->grammar_active = true;
-        f.sch.expect_draft(s_gram, 2);
-        f.sch.expect_draft(s_head, 2);
-        CHECK(f.sch.step_next() == nullptr);
+        /* Commit with emit_forced=true -> commit() sets s.grammar_jump_hot = true! */
+        emit_forced = true;
         f.commit_plain(21);
 
-        /* Both get device-drafter proposals of length 5; emit_forced=true gives s_gram 4 forced
-         * tokens (marginal = 1.0) vs s_head's guessed drafts (alpha = 0.5). Budget=6 leaves 4
-         * draft slots: Arm A MUST award all 4 slots to s_gram's 100%-certain forced jump and
-         * keep total verify rows sum(1 + k_i) == 6 <= budget! */
+        /* Now s_gram is hot (forced tokens ready): verify step() uses Arm A with ZERO duplicate
+         * grammar_jump_fn_ calls (1 call during plan_spec_budget_step_locked, reused in step!). */
         CHECK_OK(f.sch.set_draft(s_gram, hd, 5));
         CHECK_OK(f.sch.set_draft(s_head, hd, 5));
-        emit_forced = true;
-
+        fn_calls = 0;
         REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(fn_calls, 1);
+
         const StepPlan& p = f.sch.plan();
         int64_t total_rows = 0;
         for (const StepEntry& e : p.e) {
@@ -14906,10 +14904,15 @@ TEST(grammar_jump_forward_scheduler_priority_budget_preempt_and_pipelining) {
             }
         }
         CHECK(total_rows <= f.cfg.spec_verify_budget);
-        f.commit_plain(22);
+        /* Because s.grammar_jump_hot is still true, step_next() MUST hold pipelining! */
+        f.sch.expect_draft(s_gram, 2);
+        f.sch.expect_draft(s_head, 2);
+        CHECK(f.sch.step_next() == nullptr);
 
-        /* When GrammarJumpFn returns 0 (ambiguous grammar state), device drafter takes over! */
+        /* Switch back to open-string state (emit_forced=false): commit clears grammar_jump_hot,
+         * device drafter takes over, and step_next() resumes pipelining! */
         emit_forced = false;
+        f.commit_plain(22);
         CHECK_OK(f.sch.set_draft(s_gram, hd, 5));
         CHECK_OK(f.sch.set_draft(s_head, hd, 5));
         REQUIRE(f.sch.step() != nullptr);
@@ -14917,10 +14920,69 @@ TEST(grammar_jump_forward_scheduler_priority_budget_preempt_and_pipelining) {
             CHECK(!e.grammar_jump);
             if (e.seq == s_gram && e.n_spec > 0) CHECK_EQ(e.draft[0], 70);
         }
+        f.sch.expect_draft(s_gram, 2);
+        f.sch.expect_draft(s_head, 2);
+        REQUIRE(f.sch.step_next() != nullptr);
         f.commit_plain(23);
+        CHECK_OK(f.sch.set_draft(s_gram, hd, 2));
+        CHECK_OK(f.sch.set_draft(s_head, hd, 2));
+        f.sch.promote_next();
+        f.commit_plain(24);
     }
 
-    /* 3. Preemption rollback & KV headroom trimming: tiny KV pool forces grammar-jump trim first,
+    /* 3. Block drafter + adaptive window + depth0 isolation: grammar jumps MUST NOT pollute
+     *    adaptive cost/acceptance estimates or tree parents! */
+    {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256);
+        f.cfg.n_spec = 5;
+        f.cfg.draft_window = DraftWindow::Adaptive;
+        f.cfg.draft_depth0 = true;
+        f.cfg.grammar_jump_forward = true;
+        f.cfg.grammar_jump_max = 5;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.depth = 5;
+        f.prog.drafter_tree = true;
+        CHECK_OK(f.start());
+
+        f.sch.set_grammar_jump_fn([](const Request& r, int max_steps, int32_t* out) -> int {
+            if (r.sp.grammar.empty()) return 0;
+            const int n = std::min(max_steps, 3);
+            for (int i = 0; i < n; ++i) out[i] = 750 + i;
+            return n;
+        });
+
+        const uint64_t s1 = f.submit(4, 32);
+        f.sch.find(s1)->sp.grammar = "root ::= \"xyz\"";
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(40);
+        f.sch.step_finished();
+
+        /* Supply a tree proposal for s1; grammar jump overrides it with a chain (draft_parent==null). */
+        const int32_t td[5] = { 1, 2, 3, 4, 5 };
+        const int32_t tp[5] = { 0, 0, 1, 1, 2 };
+        CHECK_OK(f.sch.set_draft(s1, td, 5, tp));
+        REQUIRE(f.sch.step() != nullptr);
+        REQUIRE_EQ(f.sch.plan().e.size(), (size_t)1);
+        CHECK(f.sch.plan().e[0].grammar_jump);
+        CHECK(f.sch.plan().e[0].draft_parent == nullptr);
+        CHECK_EQ(f.sch.plan().e[0].n_spec, 3);
+        int32_t acc[1] = { 3 };
+        int32_t tok[1] = { 41 };
+        uint8_t eos[1] = { 0 };
+        Scheduler::StepResult res{};
+        res.n_seq = 1; res.n_accepted = acc; res.token = tok; res.eos = eos;
+        CHECK_OK(f.sch.commit(res));
+        f.sch.step_finished();
+
+        /* Adaptive cost/acceptance estimator must NOT have absorbed the grammar-jump step! */
+        CHECK_EQ(f.sch.metrics().draft_tokens, 3L);
+        CHECK_EQ(f.sch.metrics().grammar_jump_steps, 1L);
+        CHECK_EQ(f.sch.metrics().grammar_jump_tokens, 3L);
+        CHECK_EQ(f.sch.metrics().draft_acceptance, 0.0f);
+    }
+
+    /* 4. Preemption rollback & KV headroom trimming: tiny KV pool forces grammar-jump trim first,
      *    and preemption cleanly resets draft_grammar_jump so recompute prefill runs with n_spec=0. */
     {
         Fixture f;
@@ -14944,7 +15006,6 @@ TEST(grammar_jump_forward_scheduler_priority_budget_preempt_and_pipelining) {
         (void)f.submit(47, 32);
         const uint64_t s2 = f.submit(15, 32);
         f.sch.find(s2)->sp.grammar = "root ::= \"abcdefgh\"";
-        f.sch.find(s2)->grammar_active = true;
 
         REQUIRE(f.sch.step() != nullptr);
         f.commit_plain(30);

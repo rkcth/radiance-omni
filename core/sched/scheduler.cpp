@@ -465,7 +465,10 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         if (cfg.n_spec <= 0)
             RAD_WARN("--draft-window adaptive: this deployment does not speculate "
                      "(--num-speculative-tokens %d), so there is no window to adapt", cfg.n_spec);
-        else if ((dd.kind != RAD_DRAFT_SERIAL && dd.kind != RAD_DRAFT_BLOCK) || dd.depth <= 0) {
+        else if (cfg.grammar_jump_only) {
+            RAD_INFO("--draft-window adaptive: ignored in grammar-jump-only mode (forced tokens "
+                     "do not use an adaptive speculative head)");
+        } else if ((dd.kind != RAD_DRAFT_SERIAL && dd.kind != RAD_DRAFT_BLOCK) || dd.depth <= 0) {
             dp.adapt = true;
             lookup_adapt_ = true;
             RAD_INFO("--draft-window adaptive with prompt lookup only: each sequence verifies its "
@@ -1006,7 +1009,15 @@ void Scheduler::resolve_decode_draft_locked(SchedReq& s, Request& r, int depth) 
         }
         if (max_jump > 0) {
             int32_t buf[RAD_SCHED_MAX_SPEC];
-            const int ng = grammar_jump_fn_(r, max_jump, buf);
+            int ng = 0;
+            if (s.grammar_jump_cache_n >= 0) {
+                /* Reuse the proposal already peeked during `plan_spec_budget_step_locked()` so
+                 * `grammar_jump_fn_()` never runs twice for the same sequence in one step. */
+                ng = std::min<int>(s.grammar_jump_cache_n, max_jump);
+                if (ng > 0) std::copy(s.grammar_jump_cache, s.grammar_jump_cache + ng, buf);
+            } else {
+                ng = grammar_jump_fn_(r, max_jump, buf);
+            }
             if (ng > 0) {
                 const int take = std::min(ng, max_jump);
                 std::copy(buf, buf + take, s.draft);
@@ -1016,6 +1027,7 @@ void Scheduler::resolve_decode_draft_locked(SchedReq& s, Request& r, int depth) 
             }
         }
     }
+    s.grammar_jump_cache_n = -1;
     if (!gjump && cfg_.draft_suffix && can_spec) {
         int32_t buf[RAD_SCHED_MAX_SPEC];
         const int np = suffix_propose(s, buf);
@@ -1094,6 +1106,7 @@ int Scheduler::peek_decode_draft_want_locked(SchedReq& s, const Request& r, int 
     bool suffix = false;
     bool gjump = false;
     int32_t buf[RAD_SCHED_MAX_SPEC];
+    s.grammar_jump_cache_n = -1;
     if (cfg_.grammar_jump_forward && grammar_jump_fn_ && !r.sp.grammar.empty() && can_spec) {
         int max_jump = std::min({ cfg_.grammar_jump_max, cfg_.n_spec, (int)RAD_SCHED_MAX_SPEC });
         if (r.max_tokens > 0) {
@@ -1102,10 +1115,15 @@ int Scheduler::peek_decode_draft_want_locked(SchedReq& s, const Request& r, int 
         }
         if (max_jump > 0) {
             const int ng = grammar_jump_fn_(r, max_jump, buf);
-            if (ng > 0) {
-                n = std::min(ng, max_jump);
+            const int take = ng > 0 ? std::min(ng, max_jump) : 0;
+            s.grammar_jump_cache_n = take;
+            if (take > 0) {
+                std::copy(buf, buf + take, s.grammar_jump_cache);
+                n = take;
                 gjump = true;
             }
+        } else {
+            s.grammar_jump_cache_n = 0;
         }
     }
     if (!gjump && cfg_.draft_suffix && can_spec) {
@@ -3779,6 +3797,9 @@ const RadBatch* Scheduler::step(int* status) {
         gate_tokens_ = (double)gate_rows_;
     }
 
+    /* Clear any stale per-step grammar-jump peek cache from a prior step. */
+    for (int32_t slot : running_) reqs_[(size_t)slot]->grammar_jump_cache_n = -1;
+
     /* Arm A (--spec-verify-budget) & Arm B (--spec-online-estimator): compute per-sequence decode
      * draft caps before the planning loop so total decode verify rows sum(1 + k_i) <= budget. */
     if (cfg_.spec_verify_budget > 0 || cfg_.spec_online_estimator)
@@ -3852,11 +3873,10 @@ const RadBatch* Scheduler::step(int* status) {
             }
             if (want > budget) {
                 want = 0;
-                if (s.draft_ngram || s.draft_grammar_jump) {
-                    s.n_draft            = 0;
-                    s.draft_ngram        = false;
-                    s.draft_suffix       = false;
-                    s.draft_grammar_jump = false;
+                if (s.draft_ngram) {
+                    s.n_draft      = 0;
+                    s.draft_ngram  = false;
+                    s.draft_suffix = false;
                 }
             }
         }
@@ -4792,7 +4812,7 @@ const RadBatch* Scheduler::step_next_locked() {
             const Request& r = *s.req;
             if (!e.produces_token || !r.speculation_fixed) return nullptr;
             if (cfg_.draft_suffix && s.suffix_hot) { ++m_.suffix_held_ahead; return nullptr; }
-            if (cfg_.grammar_jump_forward && !r.sp.grammar.empty() && r.grammar_active) return nullptr;
+            if (cfg_.grammar_jump_forward && s.grammar_jump_hot) return nullptr;
             if (r.token_scores && r.max_tokens > 0 &&
                 (int64_t)r.output.size() + 1 >= r.max_tokens) return nullptr;
             if (spec_slots_.size() >= cap_seqs) return nullptr;
@@ -4844,10 +4864,10 @@ const RadBatch* Scheduler::step_next_locked() {
          * is likely to continue it; its next step is built after the commit, where the lookup can
          * read the committed end (a step issued ahead is made on the card from the head's drafts). */
         if (cfg_.draft_suffix && s.suffix_hot) { ++m_.suffix_held_ahead; return nullptr; }
-        /* --grammar-jump-forward: hold 1-step pipelining while an actively constraining grammar is
-         * running so forced-token jumps can inspect the committed grammar state before building the
-         * next decode step. Non-grammar and `<think>`-deferred requests keep full pipelining. */
-        if (cfg_.grammar_jump_forward && !r.sp.grammar.empty() && r.grammar_active) return nullptr;
+        /* --grammar-jump-forward: hold 1-step pipelining ONLY when a forced-token jump is ready
+         * (`s.grammar_jump_hot`, analogous to `s.suffix_hot`). Non-grammar, `<think>`-deferred,
+         * and open-string/enum (`allowed_count > 1`) requests keep full 1-step GPU pipelining. */
+        if (cfg_.grammar_jump_forward && s.grammar_jump_hot) return nullptr;
         if (r.parcel_out) return nullptr;
         /* A SCORED row (Request::token_scores, a /v1/systemone question) that the step in flight
          * brings to max_tokens gets no step issued ahead: it would run a whole forward pass for a
@@ -5149,10 +5169,12 @@ int Scheduler::commit(StepResult& res) {
             step_decode_tok_ += 1 + a;
 
             if (e.n_spec > 0) {
-                draft_.observe(e.n_spec, a);
+                /* Keep exported draft acceptance unpolluted by 100%-forced grammar jump tokens
+                 * (grammar jump telemetry is reported separately via grammar_jump_steps/tokens). */
+                if (!e.grammar_jump) draft_.observe(e.n_spec, a);
                 /* Arm A/B censored per-sequence conditional acceptance EWMA (invariant to k). */
                 if ((cfg_.spec_verify_budget > 0 || cfg_.spec_online_estimator) &&
-                    ((!e.ngram && !e.suffix && !e.grammar_jump) || !draft_head_)) {
+                    !e.grammar_jump && ((!e.ngram && !e.suffix) || !draft_head_)) {
                     constexpr double kSpecAccGamma = 0.85;
                     const double trials = (double)std::min<int32_t>(a + 1, e.n_spec);
                     s.spec_acc_num = kSpecAccGamma * s.spec_acc_num + (double)a;
@@ -5162,7 +5184,7 @@ int Scheduler::commit(StepResult& res) {
                  * drafted: a prompt-lookup or grammar-jump proposal is accepted on different text
                  * by a different rule. A move takes effect at the next draft; this step's drafter
                  * already ran. */
-                if (draft_.adaptive() && ((!e.ngram && !e.grammar_jump) || lookup_adapt_)) {
+                if (draft_.adaptive() && !e.grammar_jump && (!e.ngram || lookup_adapt_)) {
                     const int was = s.adapt.depth;
                     const int now = draft_.adapt_observe(s.adapt, e.n_spec, a);
                     if (now != was && was > 0 && (int)log_level() >= (int)Log::Debug) {
@@ -5238,6 +5260,17 @@ int Scheduler::commit(StepResult& res) {
             s.suffix_hot = r.may_speculate && suffix_propose(s, buf) > 0;
         } else {
             s.suffix_hot = false;
+        }
+        /* --grammar-jump-forward: does the committed grammar state now have a forced token ready?
+         * Evaluated under mu_ after `r.output` is updated and grammar `accept_token` has run, so
+         * `step_next_locked()` holds pipelining ONLY when a forced jump is actually ready. */
+        if (cfg_.grammar_jump_forward && grammar_jump_fn_ && e.produces_token &&
+            r.state == ReqState::Running && !r.sp.grammar.empty() && r.may_speculate &&
+            !kv_->has_runtime_window(r.id)) {
+            int32_t tok = -1;
+            s.grammar_jump_hot = grammar_jump_fn_(r, 1, &tok) > 0;
+        } else {
+            s.grammar_jump_hot = false;
         }
 
         /* A request the next step carries finishes now but keeps its blocks, which that step
@@ -5439,12 +5472,14 @@ void Scheduler::step_finished() {
         const bool zero = draft_.depth0();
         int64_t rows = 0;
         int n_rows = 0;
+        bool any_gjump = false;
         for (const StepEntry& e : plan_.e) {
             rows += e.is_prefill ? 0 : e.n_tokens;
             n_rows += (e.produces_token && !e.is_prefill) ? 1 : 0;
+            if (e.grammar_jump) any_gjump = true;
         }
         if (plan_.n_spec > 0 && (head || !zero)) {
-            if (rows > 0)
+            if (rows > 0 && !any_gjump)
                 draft_.step_time((int)rows, wall * 1e3, n_rows, (double)step_decode_tok_);
         } else if (plan_.n_spec == 0 && !head && zero && n_rows > 0) {
             draft_.plain_time(n_rows, wall * 1e3);

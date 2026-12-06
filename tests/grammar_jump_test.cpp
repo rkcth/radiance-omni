@@ -18,6 +18,9 @@
 #include "rad_test.h"
 
 #include "rad_core.h"
+#include "build/rad_build.h"
+#include "plugin/registry.h"
+#include "runtime/ctx.h"
 #include "sample/accept.h"
 #include "sample/gbnf.h"
 #include "sample/grammar.h"
@@ -29,6 +32,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -724,6 +728,229 @@ TEST(edge_cases_eog_max_tokens_stop_strings_defer_and_dead_state) {
         std::string s;
         for (int i = 0; i < n; ++i) s += mv.token_piece(out[i]);
         CHECK_EQ(s, std::string("\"status\":\"ok\"}"));
+    }
+}
+
+/* 5. Padded-vocab mask-cache key sharing: when LM head n_vocab > vocab.n_tokens() (e.g., Qwen
+ *    151936 vs 151669), peek_forced_tokens() must pass caller's padded scratch_words to fill_mask()
+ *    so subsequent Sampler::build_step() calls hit the exact same GbnfProgram mask cache entry
+ *    with ZERO duplicate mask_compute() walks! */
+TEST(padded_vocab_mask_cache_sharing) {
+    AsciiVocabFixture f;
+    const std::string gbnf =
+        "root ::= \"{\\\"k\\\":\\\"\" [a-z]{3} \"\\\"}\"\n";
+    GrammarSpec spec;
+    spec.kind = GrammarKind::Gbnf;
+    spec.text = gbnf;
+    std::unique_ptr<GrammarBackend> g;
+    std::string err;
+    REQUIRE_EQ(grammar_create(spec, f.vocab, &g, &err), RAD_OK);
+
+    const int64_t raw_words    = grammar_mask_words(f.vocab.n_tokens());
+    const int64_t padded_words = raw_words + 8;   /* simulates padded LM head (e.g. +256 cols) */
+    std::vector<uint32_t> scratch((size_t)padded_words, 0u);
+    std::vector<uint32_t> mask_b((size_t)padded_words, 0u);
+
+    /* Advance into open string `[a-z]{3}` where allowed_count == 26 > 1. */
+    for (char c : std::string("{\"k\":\""))
+        REQUIRE_EQ(g->accept_token(f.ch_tok[(int)c]), RAD_OK);
+
+    /* Peek at open state warms cache under padded_words; subsequent fill_mask(padded_words) MUST
+     * be a 100% cache hit (masks_walked unchanged!). */
+    int32_t out[8];
+    CHECK_EQ(g->peek_forced_tokens(7, out, scratch.data(), padded_words), 0);
+    const uint64_t w_after_peek = g->masks_walked();
+    REQUIRE_EQ(g->fill_mask(mask_b.data(), padded_words), RAD_OK);
+    CHECK_EQ(g->masks_walked(), w_after_peek);
+
+    /* Now advance past [a-z]{3} into forced tail '"}' and verify peek warms ALL forced states
+     * under padded_words so build_step hits cache for every verified row! */
+    for (char c : std::string("abc"))
+        REQUIRE_EQ(g->accept_token(f.ch_tok[(int)c]), RAD_OK);
+    CHECK_EQ(g->peek_forced_tokens(7, out, scratch.data(), padded_words), 2);
+    const uint64_t w_after_forced = g->masks_walked();
+    REQUIRE_EQ(g->fill_mask(mask_b.data(), padded_words), RAD_OK);
+    CHECK_EQ(g->masks_walked(), w_after_forced);
+    REQUIRE_EQ(g->accept_token(out[0]), RAD_OK);
+    REQUIRE_EQ(g->fill_mask(mask_b.data(), padded_words), RAD_OK);
+    CHECK_EQ(g->masks_walked(), w_after_forced);
+}
+
+/* 6. Real Sampler::build_step() + Sampler::run() (libref) + Sampler::logprobs_for() + accept_greedy()
+ *    end-to-end parity test with a PADDED vocabulary (n_vocab > vocab.n_tokens()), at BOTH T=0.0
+ *    and T=0.6 with logprobs enabled! */
+namespace {
+struct RealChain {
+    Registry reg;
+    Program  prog;
+    Ctx      ctx;
+    Sampler  sampler;
+    rad_buf  logits = RAD_NULL_HANDLE;
+    rad_buf  tokens = RAD_NULL_HANDLE;
+    int64_t  nv = 0;
+    int      st = RAD_OK;
+    int64_t  step_no = 0;
+    bool     ok = false;
+
+    static inline RealChain* cur = nullptr;
+    static void trampoline(RadCtx* c, const RadBatch*) {
+        if (cur) cur->st = cur->sampler.run(c, cur->logits, cur->tokens);
+    }
+
+    RealChain(const char* home, int64_t n_vocab, int mspec, const VocabView* vocab) : nv(n_vocab) {
+        if (reg.load_plugin(std::string(home) + "/kernels/libref.so", 0) < 0) return;
+        RadModelMeta meta{};
+        meta.arch_id = "gjump_chain";
+        meta.name    = "gjump_chain";
+        meta.n_vocab = n_vocab;
+        RadBuildCtx bc{};
+        bc.rank = 0; bc.world_size = 1;
+        bc.max_seqs = 1; bc.max_tok = mspec + 1; bc.max_ctx = 128; bc.max_spec = mspec;
+        bc.scope = "";
+        Builder b(reg, meta, bc);
+        RadBufDecl d{};
+        d.dtype = RAD_F32; d.rank = 2; d.shape[0] = mspec + 1; d.shape[1] = n_vocab;
+        d.kind = RAD_BUF_PERSIST; d.domain = RAD_DOMAIN_DEVICE;
+        logits = rad_decl_buffer(&b, "logits", &d);
+        d.dtype = RAD_I32; d.shape[1] = 1;
+        tokens = rad_decl_buffer(&b, "tokens", &d);
+        SamplerConfig sc;
+        sc.n_vocab = n_vocab; sc.n_vocab_local = n_vocab;
+        sc.max_seqs = 1; sc.max_spec = mspec; sc.max_hist = 64; sc.max_candidates = 64;
+        if (sampler.declare(&b, sc) < 0) return;
+        if (b.finish() < 0) return;
+        prog = std::move(b.program());
+        sampler.attach_vocab(vocab);
+        CtxDesc cd;
+        cd.program = &prog; cd.arch_step = &RealChain::trampoline; cd.record_passes = false;
+        if (ctx.init(cd) < 0) return;
+        for (size_t i = 1; i < prog.ops.size(); ++i)
+            if (ctx.set_op_domain((rad_op)i, RAD_DOMAIN_HOST) < 0) return;
+        ok = true;
+    }
+};
+}  // namespace
+
+TEST(real_sampler_build_step_and_libref_run_parity_with_logprobs) {
+    AsciiVocabFixture f;
+    const char* home_env = std::getenv("RADIANCE_HOME");
+    if (!home_env || !*home_env) return;
+
+    const int64_t nv_padded = f.vocab.n_tokens() + 32;   /* padded LM head */
+    const int     max_spec  = 7;
+
+    const std::string gbnf =
+        "root ::= \"{\\\"fn\\\":\\\"lookup\\\",\\\"arg\\\":\" [a-z]{3} \"}\"\n";
+
+    for (float temp : { 0.0f, 0.6f }) {
+        auto run_real = [&](bool jump_on, std::vector<int32_t>* out_toks,
+                            std::vector<float>* out_lps, int* out_steps, int* out_jumped) {
+            RealChain ch(home_env, nv_padded, max_spec, &f.vocab);
+            REQUIRE(ch.ok);
+
+            Request r;
+            r.id = 900;
+            r.prompt = { f.ch_tok['a'], f.ch_tok['b'] };
+            r.max_tokens = 64;
+            r.sp.temp = temp;
+            r.sp.top_k = temp > 0.0f ? 32 : 0;
+            r.sp.top_p = temp > 0.0f ? 0.9f : 1.0f;
+            r.sp.rep_penalty = 1.05f;
+            r.sp.penalty_last_n = 16;
+            r.sp.seed = 4242ull;
+            r.sp.n_probs = 3;
+            r.sp.grammar = gbnf;
+
+            std::string err;
+            REQUIRE_EQ(ch.sampler.begin_request(r.id, r.sp, &err, &r.prompt), RAD_OK);
+            *out_steps = 0;
+            *out_jumped = 0;
+
+            for (int step = 0; step < 64; ++step) {
+                int32_t drafts[8] = {};
+                int nd = (jump_on && !r.output.empty())
+                             ? ch.sampler.peek_forced_tokens(r, max_spec, drafts) : 0;
+                r.n_draft = nd;
+                r.draft = nd > 0 ? drafts : nullptr;
+                r.draft_grammar_jump = nd > 0;
+
+                std::vector<Request*> reqs = { &r };
+                REQUIRE_EQ(ch.sampler.build_step(reqs, ch.step_no++), RAD_OK);
+                int64_t n_rows = 0;
+                ch.sampler.staged_params(&n_rows);
+                REQUIRE_EQ(n_rows, (int64_t)(nd + 1));
+
+                /* Fill raw target logits for rows 0..nd using the exact prefix at each row. */
+                std::vector<float> lg((size_t)(n_rows * nv_padded), 0.0f);
+                std::vector<int32_t> prefix = r.prompt;
+                prefix.insert(prefix.end(), r.output.begin(), r.output.end());
+                std::vector<float> row_lg;
+                for (int k = 0; k <= nd; ++k) {
+                    if (k > 0) prefix.push_back(drafts[k - 1]);
+                    synth_logits(prefix, nv_padded, 0xCAFEull, &row_lg);
+                    /* Keep padded tail logits strictly finite to catch any mask leakage. */
+                    std::memcpy(lg.data() + (size_t)k * (size_t)nv_padded,
+                                row_lg.data(), (size_t)nv_padded * sizeof(float));
+                }
+                std::memcpy(ch.ctx.buf_ptr(ch.logits), lg.data(), lg.size() * sizeof(float));
+
+                RadBatch batch{};
+                batch.phase = RAD_PHASE_DECODE;
+                batch.n_tok = n_rows;
+                batch.n_seq = n_rows;
+                RealChain::cur = &ch;
+                ch.st = RAD_OK;
+                REQUIRE_EQ(ch.ctx.run_step(&batch), RAD_OK);
+                RealChain::cur = nullptr;
+                REQUIRE_EQ(ch.st, RAD_OK);
+                rad_stream_sync(ch.ctx.stream());
+                ++(*out_steps);
+
+                const int32_t* picks = (const int32_t*)ch.ctx.buf_ptr(ch.tokens);
+                int32_t emitted[16] = {};
+                int32_t acc = 0;
+                if (nd > 0) {
+                    REQUIRE_EQ(accept_greedy(drafts, nd, picks, emitted, &acc), RAD_OK);
+                    CHECK_EQ(acc, nd);
+                    *out_jumped += acc;
+                } else {
+                    emitted[0] = picks[0];
+                    acc = 0;
+                }
+
+                bool done = false;
+                for (int32_t j = 0; j <= acc; ++j) {
+                    TokenLogprobs tlp{};
+                    REQUIRE_EQ(ch.sampler.logprobs_for(j, emitted[j], &tlp), RAD_OK);
+                    out_lps->push_back(tlp.logprob);
+                    out_toks->push_back(emitted[j]);
+                    r.output.push_back(emitted[j]);
+                    REQUIRE_EQ(ch.sampler.accept_token(r.id, emitted[j]), RAD_OK);
+                    if (f.vocab.is_eog(emitted[j])) { done = true; break; }
+                }
+                r.n_draft = 0; r.draft = nullptr; r.draft_grammar_jump = false;
+                if (done) break;
+            }
+            ch.sampler.end_request(r.id);
+        };
+
+        std::vector<int32_t> toks_off, toks_on;
+        std::vector<float>   lps_off, lps_on;
+        int steps_off = 0, steps_on = 0, jumped_off = 0, jumped_on = 0;
+        run_real(false, &toks_off, &lps_off, &steps_off, &jumped_off);
+        run_real(true,  &toks_on,  &lps_on,  &steps_on,  &jumped_on);
+
+        CHECK_EQ(toks_on.size(), toks_off.size());
+        CHECK(toks_on == toks_off);
+        REQUIRE_EQ(lps_on.size(), lps_off.size());
+        for (size_t i = 0; i < lps_off.size(); ++i)
+            CHECK_NEAR(lps_on[i], lps_off[i], 1e-6);
+        CHECK_EQ(jumped_off, 0);
+        CHECK(jumped_on >= 18);
+        CHECK(steps_on < steps_off / 2);
+        std::printf("  [real_sampler_libref T=%.1f] tokens=%zu steps_off=%d steps_on=%d (%.2fx) jumped=%d logprobs_exact=1\n",
+                    temp, toks_off.size(), steps_off, steps_on,
+                    (double)steps_off / (double)std::max(1, steps_on), jumped_on);
     }
 }
 

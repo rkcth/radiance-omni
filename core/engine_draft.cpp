@@ -969,8 +969,8 @@ void Engine::settle_spec_pend(const StepOut& so) {
     for (size_t i = 0; i < plan.e.size(); ++i) {
         const StepEntry& e = plan.e[i];
         if (so.first_row[i] < 0 || e.n_spec <= 0 || e.n_spec > (int)RAD_MTP_COUPLE_MAX_ROUNDS ||
-            e.ngram || e.suffix || e.card < 0 || (size_t)e.card >= spec_pend_.size() ||
-            (size_t)e.card >= couple_by_card_.size())
+            e.ngram || e.suffix || e.grammar_jump || e.card < 0 ||
+            (size_t)e.card >= spec_pend_.size() || (size_t)e.card >= couple_by_card_.size())
             continue;
         const RadMtpCoupleDraw& d = couple_by_card_[(size_t)e.card];
         if (d.seq != e.seq || d.mode != 1) continue;
@@ -1037,7 +1037,8 @@ int Engine::finish_serial_drafter(const StepOut& so) {
         for (size_t i = 0; i < plan.e.size(); ++i) {
             const StepEntry& e = plan.e[i];
             if (so.first_row[i] < 0 || e.n_spec <= 0 || e.n_spec > (int)RAD_MTP_COUPLE_MAX_ROUNDS ||
-                e.suffix || e.card < 0 || (size_t)e.card >= couple_by_card_.size())
+                e.ngram || e.suffix || e.grammar_jump || e.card < 0 ||
+                (size_t)e.card >= couple_by_card_.size())
                 continue;
             const RadMtpCoupleDraw& d = couple_by_card_[(size_t)e.card];
             if (d.seq != e.seq || d.mode != 1) continue;

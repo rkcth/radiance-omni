@@ -113,6 +113,8 @@ struct SchedReq {
         draft_next   = 0;
         draft_suffix = false;
         draft_grammar_jump = false;
+        grammar_jump_hot = false;
+        grammar_jump_cache_n = -1;
         suffix_hot   = false;
         conv_cursor  = 0;
         draft_filled = 0;
@@ -134,6 +136,15 @@ struct SchedReq {
      * commit, where the lookup can run). */
     bool        draft_suffix = false;
     bool        draft_grammar_jump = false;
+    /* --grammar-jump-forward: whether the committed grammar state after the last commit has at
+     * least one forced token ready to jump (`popcount(mask) == 1`), mirroring `suffix_hot`. Keeps
+     * `step_next()` pipelining active during prose, `<think>`, and open JSON strings. */
+    bool        grammar_jump_hot = false;
+    /* Per-step cache populated by `plan_spec_budget_step_locked()` so Arm A/B pre-planning and
+     * `resolve_decode_draft_locked()` never invoke `grammar_jump_fn_()` twice for the same slot.
+     * -1 = empty; >= 0 = cached forced-token count (tokens in `grammar_jump_cache[0..n-1]`). */
+    int32_t     grammar_jump_cache[RAD_SCHED_MAX_SPEC] = {};
+    int32_t     grammar_jump_cache_n = -1;
     bool        suffix_hot = false;
     SuffixIndex suffix_ix;
     /* Prompt lookup's index over prompt ++ output (ngram.h), built at the sequence's first lookup

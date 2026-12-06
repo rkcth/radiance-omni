@@ -1715,7 +1715,8 @@ int Engine::step_loop() {
     /* Not in KL mode: its scored rows are copied out of the logits buffer after collection, and a
      * pass issued ahead would overwrite them. */
     pipelining_ = !cfg_.kld() && !cfg_.calib() && !embedding_ &&
-                  (serial_drafting() || block_drafting() || cfg_.n_spec <= 0);
+                  (serial_drafting() || block_drafting() || cfg_.n_spec <= 0 ||
+                   cfg_.grammar_jump_only);
     early_ids_ = !cfg_.kld() && !embedding_;
     /* A tree's acceptance moves K and V on the card behind the step issued ahead. The KL mode
      * drafts nothing and an embedding model declares no drafter, so no server reaches this today;
@@ -1880,7 +1881,6 @@ int Engine::step_loop() {
                     continue;
                 }
                 rq->speculation_fixed = ranks_[0]->sampler.speculation_fixed(rq->id);
-                rq->grammar_active    = ranks_[0]->sampler.grammar_active(rq->id);
             }
             if (t_on) phase_mark(PH_BEGIN);
             for (auto& rk : ranks_) {
@@ -3983,8 +3983,7 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
         const StepEntry& e = plan.e[i];
         if (!e.req) continue;
         Request* r = const_cast<Request*>(e.req);
-        r->may_speculate  = ranks_[0]->sampler.allows_speculation(r->id);
-        r->grammar_active = ranks_[0]->sampler.grammar_active(r->id);
+        r->may_speculate = ranks_[0]->sampler.allows_speculation(r->id);
     }
     return RAD_OK;
 }

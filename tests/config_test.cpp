@@ -2174,7 +2174,7 @@ TEST(grammar_jump_forward_flags_and_env) {
         Config d;
         CHECK_EQ(parse({}, &d), RAD_OK);
         CHECK(!d.grammar_jump_forward);
-        CHECK_EQ(d.grammar_jump_max, 16);
+        CHECK_EQ(d.grammar_jump_max, 7);
     }
     {
         Config c;
@@ -2190,7 +2190,7 @@ TEST(grammar_jump_forward_flags_and_env) {
     /* Invalid modes and out-of-range caps are rejected. */
     CHECK_EQ(parse_fresh({ "--grammar-jump-forward", "maybe" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--grammar-jump-max", "0" }), RAD_E_INVAL);
-    CHECK_EQ(parse_fresh({ "--grammar-jump-max", "33" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--grammar-jump-max", "32" }), RAD_E_INVAL);
 
     /* Env RADIANCE_GRAMMAR_JUMP_FORWARD=on enables it; explicit CLI off overrides env. */
     setenv("RADIANCE_GRAMMAR_JUMP_FORWARD", "on", 1);

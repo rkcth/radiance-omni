@@ -235,6 +235,12 @@ public:
     /* True iff `req_id` currently has an actively constraining grammar (false when no grammar is
      * attached, while `<think>`-deferred, or while a lazy grammar awaits its trigger). */
     bool grammar_active(uint64_t req_id) const;
+    /* True iff `r` currently has at least one forced grammar token ready to jump (fast 1-step
+     * check; zero snapshot cost when allowed_count != 1, and warms the mask cache). */
+    bool has_forced_token(const Request& r) {
+        int32_t tok = -1;
+        return peek_forced_tokens(r, 1, &tok) > 0;
+    }
     /* Lossless token-level GBNF forced-token lookahead for `--grammar-jump-forward`. Peeks up to
      * `max_steps` consecutive forced tokens from `r`'s active grammar state without mutating live
      * state, respecting `max_tokens`, `stop_token_ids`, `suppress_tokens`, `stop` strings,
