@@ -372,7 +372,7 @@ static int kv_groups(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
      * RadBuildCtx::state_dtype). The live state is rounded at every token, unlike the checkpoint
      * snapshots' --checkpoint-dtype: halving it halves the state traffic and changes the text. */
     d.kind = RAD_KV_LINEAR;
-    d.dtype = ctx && ctx->state_dtype == RAD_F16 ? RAD_F16 : RAD_F32;
+    d.dtype = ctx && rad_state_dtype_base(ctx->state_dtype) == RAD_F16 ? RAD_F16 : RAD_F32;
     m.state_dtype = d.dtype;
     if (d.dtype == RAD_F16) rad_note(b, "KDA state cache f16 (--state-cache-dtype f16)");
     d.n_head_kv = GlmTp::heads(g.world);

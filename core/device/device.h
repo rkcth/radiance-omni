@@ -71,6 +71,10 @@ struct RadCopyRange {
 extern "C" int rad_memcpy_ranges_async(void* dst, const void* src, int64_t prefix,
                                        const RadCopyRange* ranges, int n, RadStream s);
 
+/* 2D copy with on-the-fly dtype conversion (f32 <-> bf16/f16, RTNE with f16 saturation).
+ * Copies `height` rows of `n` elements from `src` (byte pitch `spitch`, `src_dtype`) to `dst`
+ * (byte pitch `dpitch`, `dst_dtype`) on stream `s`. When `dst_dtype == src_dtype`, delegates to
+ * `rad_memcpy_2d_async`. AQL executes on-GPU; CUDA stages through host memory (blocking `s`). */
 extern "C" int rad_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* src,
                                        int64_t spitch, int src_dtype, int64_t n, int64_t height,
                                        RadStream s);
@@ -872,8 +876,6 @@ const DeviceBackend* aql_backend_if_present(void);
  * host memory, the placement a card whose PCI BAR is smaller than its VRAM gets, so that path runs
  * on any card. Takes effect only before the backend starts; RAD_E_STATE after. */
 int     aql_force_host_kargs(void);
-/* Bytes copied to or from pageable host memory so far; each such copy is a host wait. */
-int64_t aql_pageable_bytes(void);
 /* Fat binaries registered so far, counted whichever backend runs: the registration hooks are this
  * build's exported symbols and see every dlopen'ed plugin's device code, card or not. Serves as
  * the host backend's code_mark in a HIP build. */

@@ -235,6 +235,8 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
     if (!in.ok || id != want_id) return cold("written by another model, build or KV layout");
     uint64_t n_ent = 0, n_ck = 0, n_rows = 0;
     if (!in.val(&n_ent) || !in.val(&n_ck) || !in.val(&n_rows)) return cold("short file");
+    if (n_ck > 0 && (!ck_store || ck_bytes <= 0))
+        return cold("file contains checkpoints but this server has no host checkpoint store");
 
     const uint64_t now = rad_mono_ns();
     std::vector<char> skip((size_t)std::max(slot_bytes, ck_bytes));
@@ -272,8 +274,6 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
         }
     }
 
-    if (n_ck > 0 && (!ck_store || ck_bytes <= 0))
-        return cold("file contains checkpoints but this server has no host checkpoint store");
     for (uint64_t i = 0; i < n_ck && in.ok; ++i) {
         Ckpt c;
         uint64_t age = 0;

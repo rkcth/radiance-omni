@@ -893,11 +893,12 @@ struct HcCastAdd {
         const RadOperand tok_op = (tok_avail > 0)
             ? praw(seq_route + 256 + r0, RAD_I32, tok_avail)
             : praw(seq_route, RAD_I32, 0);
-        const bool pass_gates = (n_gates > 0 && gate_u && gate_tbl && r0 + rows <= HC_CAST_PER_TOK_CAP);
-        const RadOperand gu_op = pass_gates
-            ? praw(gate_u + r0 * HC_CAST_MAX_GATES, RAD_F32, rows * HC_CAST_MAX_GATES)
+        const int64_t g_rows = (n_gates > 0 && gate_u && gate_tbl && r0 < HC_CAST_PER_TOK_CAP)
+            ? std::min(rows, (int64_t)HC_CAST_PER_TOK_CAP - r0) : 0;
+        const RadOperand gu_op = (g_rows > 0)
+            ? praw(gate_u + r0 * HC_CAST_MAX_GATES, RAD_F32, g_rows * HC_CAST_MAX_GATES)
             : RAD_NONE;
-        const RadOperand gt_op = pass_gates
+        const RadOperand gt_op = (g_rows > 0)
             ? praw(gate_tbl, RAD_F32, HC_CAST_GATE_HDR_ELEMS)
             : RAD_NONE;
         RAD_ISSUE_N(c_, op, rows,
@@ -1240,8 +1241,10 @@ inline void hc_capture_residual(RadCtx* c_, const RadBatch* batch, int layer,
             else
                 queued_d2h = true;
         }
-        if (queued_d2h && rad_stream_sync(rad_stream(c_)) < 0 && !copy_err)
-            copy_err = "RADIANCE_CVEC_CAPTURE_FILE: rad_stream_sync failed reading batch metadata";
+        if (queued_d2h) {
+            if (rad_stream_sync(rad_stream(c_)) < 0 && !copy_err)
+                copy_err = "RADIANCE_CVEC_CAPTURE_FILE: rad_stream_sync failed reading batch metadata";
+        }
         if (copy_err) {
             fail_local_io(copy_err);
             return;

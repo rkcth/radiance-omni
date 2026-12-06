@@ -518,6 +518,9 @@ TEST(a_history_pass_keeps_the_hosts_rows_and_repeats_the_last_committed_one) {
     s.row(0, true, 0, 5, 0, 1, 0, 6, /*aux=*/2);
     s.w[Slab::TOK + 0] = 41; s.w[Slab::TOK + 1] = 42;
     s.w[Slab::OUT + 0] = 20;
+    /* Host pre-stages slot_mapping for the `aux` host-known lead rows (ADV_HIST preserves them
+     * so shared CoW prefix -1 masks are not clobbered). */
+    s.slot(0, 0) = 100; s.slot(0, 1) = 101;
     s.st[1].head = 103; s.st[1].acc = 1;
     s.src[6] = 7001; s.src[7] = 7002; s.src[8] = 7003;
     s.run();
@@ -580,6 +583,7 @@ TEST(a_history_pass_right_after_a_tiny_prompt_stores_every_row_at_a_real_positio
                 Slab s(ADV_HIST, /*n_groups=*/1, /*block=*/4);
                 const int n = aux + 1 + n_spec, head = base + aux + acc;
                 s.row(0, true, 0, n, 0, /*card=*/2, 0, 0, aux);
+                for (int j = 0; j < aux; ++j) s.slot(0, j) = base + j;
                 s.st[2].head = head; s.st[2].acc = acc;
                 s.run();
                 const int32_t used = s.used(0, 0);

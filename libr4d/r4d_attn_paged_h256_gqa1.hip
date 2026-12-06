@@ -137,8 +137,9 @@ extern "C" int r4d_rad_attn_partial_merge(const RadArgs* a, RadStream stream) {
     const auto& run = a->t[0], &blk = a->t[1];
     const long band = r4d_geti_or(a, "M", 0), h = r4d_geti_or(a, "heads", 0),
                d = r4d_geti_or(a, "head_dim", 0);
-    if (h < 1 || h > 64 || d != 256) return RAD_E_SHAPE;
+    if (h < 1 || h > 64 || d != 256 || run.rank < 1 || blk.rank < 1) return RAD_E_SHAPE;
     const long row_elems = h * (d + 2);
+    if (run.rank == 1 && (r4d_numel(&run) % row_elems) != 0) return RAD_E_SHAPE;
     const long M = (run.rank == 1) ? (long)(r4d_numel(&run) / row_elems) : run.shape[0];
     if (run.dtype != RAD_F32 || blk.dtype != RAD_F32) return RAD_E_DTYPE;
     if (!run.data || !blk.data) return RAD_E_INVAL;

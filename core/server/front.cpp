@@ -920,6 +920,7 @@ HttpResponse Front::forward(HttpRequest q) {
                                   "' is " + state_name(r->state) +
                                   (cvec_change ? "; a re-tune or deletion does not bring it back "
                                                  "(an upload does)"
+                                   : pc_save   ? "; a prefix-cache save does not bring it back"
                                                : "; this read does not bring it back"));
             if (r && r->server) hold = lease_quiet(r);
         }

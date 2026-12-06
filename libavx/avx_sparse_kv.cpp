@@ -567,6 +567,7 @@ AVX_KERNEL(token_map) {
 AVX_KERNEL(stream_gate_add) {
     if (!rad_args_have(a, 5)) return RAD_E_INVAL;
     const RadTensor &h = a->t[0], &k = a->t[1], &v = a->t[2], &w = a->t[3], &out = a->t[4];
+    const RadTensor* mask = (a->n_t > 5 && a->t[5].data) ? &a->t[5] : nullptr;
     const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0);
     const float eps = p_f32(a, "eps", -1.0f), ge = p_f32(a, "gate_eps", -1.0f);
     if (n < 1 || hc < 1 || hc > 16 || !(eps >= 0) || !(ge >= 0) || h.rank != 2 || h.shape[0] < 1 ||
@@ -574,10 +575,18 @@ AVX_KERNEL(stream_gate_add) {
         v.rank != 2 || v.shape[0] != h.shape[0] || v.shape[1] != n || numel(&w) != hc * n ||
         w.dtype != RAD_F32 || out.rank != 2 || out.shape[0] != h.shape[0] || out.shape[1] != hc * n)
         return RAD_E_SHAPE;
+    if (mask && numel(mask) < h.shape[0]) return RAD_E_SHAPE;
     const int64_t M = h.shape[0], width = hc * n;
     const bool wdense = laststride(&w) == 1;
     AVX_PARALLEL_FOR_IF(M * width >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
+        if (mask && ldi(mask, offlin(mask, m)) != 0) {
+            const int64_t hb = rowoff(&h, m, width), ob = rowoff(&out, m, width);
+            const int64_t hs = laststride(&h), os = laststride(&out);
+            for (int64_t i = 0; i < width; ++i)
+                stt(&out, ob + i * os, ldt(&h, hb + i * hs));
+            continue;
+        }
         float* buf = scratch_f32((size_t)(4 * width + n + 16));
         float* hv = buf;
         float* kv = hv + width;

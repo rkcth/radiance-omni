@@ -1163,7 +1163,7 @@ __global__ __launch_bounds__(128) void bw_moe_gemm_iqr_kernel(
     const void* off, bw::TensorView offv,
     void* Y, bw::TensorView yv, int64_t y_rs,
     int64_t T, int64_t AR, int64_t N_out, int64_t K_max, int32_t n_expert, int64_t top_k,
-    int64_t parts, int64_t rp, int ncls, int sorted_a, int ag_shift, bool a_contig) {
+    int64_t parts, int64_t rp, int ncls, int sorted_a, int ag_shift, bool a_contig, bool dot_wide) {
     constexpr int kWarps = 4;
     constexpr Form F{ kTrellisMad, static_cast<uint32_t>(B), 0, static_cast<uint32_t>(L), 0, kRowF32, 0, 0 };
     constexpr int64_t kUb = unit_bytes(F);
@@ -1267,7 +1267,7 @@ __global__ __launch_bounds__(128) void bw_moe_gemm_iqr_kernel(
 
         bw_iqr_dev::MadLaneBits<B, L, 0> mb;
 
-        if (rlen <= 2) {
+        if (!dot_wide && rlen <= 2) {
             /* Decode fast path: dp4a.u32.s32 hash-dot algebra (ZERO SMEM transpose!). */
             float acc[16][2];
 #pragma unroll
@@ -2108,7 +2108,7 @@ __global__ __launch_bounds__(128) void bw_moe_gemm_i8a8_kernel(
     const void* off, bw::TensorView offv,
     void* Y, bw::TensorView yv, int64_t y_rs,
     int64_t T, int64_t AR, int64_t N_out, int64_t K_max, int32_t n_expert, int64_t top_k,
-    int64_t parts, int64_t grp, int ncls, int sorted_a, int ag_shift, bool a_contig) {
+    int64_t parts, int64_t grp, int ncls, int sorted_a, int ag_shift, bool a_contig, bool dot_wide) {
     constexpr int kWarps = 4;
 
     const int64_t fy      = N_out / parts;
@@ -2205,7 +2205,7 @@ __global__ __launch_bounds__(128) void bw_moe_gemm_i8a8_kernel(
                               (reinterpret_cast<uintptr_t>(Wp) & 3u) == 0);
         const int n_sub = (grp == 256) ? 2 : 1;
 
-        if (fast_ok && rlen <= 2) {
+        if (!dot_wide && fast_ok && rlen <= 2) {
             /* Decode fast path (grp == 128 or IQ8R grp == 256): dp4a.s32.s32, ZERO SMEM transpose! */
             float acc[16][2];
 #pragma unroll
@@ -2476,7 +2476,7 @@ __global__ __launch_bounds__(128) void bw_moe_gemm_fp8_kernel(
     const void* off, bw::TensorView offv,
     void* Y, bw::TensorView yv, int64_t y_rs,
     int64_t T, int64_t AR, int64_t N_out, int64_t K_max, int32_t n_expert, int64_t top_k,
-    int64_t parts, int64_t grp, int ncls, int sorted_a, int ag_shift, bool a_contig) {
+    int64_t parts, int64_t grp, int ncls, int sorted_a, int ag_shift, bool a_contig, bool dot_wide) {
     constexpr int kWarps = 4;
 
     const int64_t fy        = N_out / parts;
@@ -2576,7 +2576,7 @@ __global__ __launch_bounds__(128) void bw_moe_gemm_fp8_kernel(
         const int sub_k     = (grp == 256) ? 128 : static_cast<int>(grp);
         const int n_sub     = (grp == 256) ? 2 : 1;
 
-        if (fast_ok && rlen <= 2) {
+        if (!dot_wide && fast_ok && rlen <= 2) {
             /* Decode fast path (rlen <= 2): vectorized 4-byte E4M3 loads, 4-warp K-split. */
             float acc[16][2];
 #pragma unroll
@@ -2962,6 +2962,7 @@ static int bw_moe_gemm_iqr_impl(const RadArgs* a, int ncls, RadStream s) {
     const int64_t n_blocks = ((T + 15) / 16) * (N_out / 16);
     if (n_blocks <= 0 || n_blocks > 0x7FFFFFFFLL) return RAD_E_SHAPE;
 
+    const bool dot_wide = rad_args_geti_or(a, "dot_wide", 0) != 0;
     bw::drain_stale_error("bw_moe_gemm_iqr");
     bool launched = false;
 #define BW_MOE_IQR_CASE(b_, l_)                                                                   \
@@ -2973,7 +2974,7 @@ static int bw_moe_gemm_iqr_impl(const RadArgs* a, int ncls, RadStream s) {
             sorted->data, bw::make_view(sorted), off->data, bw::make_view(off),                   \
             Y->data, bw::make_view(Y), y_rs,                                                      \
             T, AR, N_out, K_max, static_cast<int32_t>(n_expert), top_k,                           \
-            parts, rp, ncls, sorted_a, ag_shift, a_contig);                                       \
+            parts, rp, ncls, sorted_a, ag_shift, a_contig, dot_wide);                             \
         launched = true;                                                                          \
     }
     BW_MOE_IQR_CASE(2, 16)
@@ -3064,8 +3065,9 @@ static int bw_moe_gemm_i8a8_impl(const RadArgs* a, int ncls, RadStream s) {
     const int64_t fy = N_out / parts;
     const int64_t n_tiles = parts * ((fy + 15) / 16);
 
+    const bool dot_wide = rad_args_geti_or(a, "dot_wide", 0) != 0;
     bw::drain_stale_error("bw_moe_gemm_i8a8");
-    if (T <= 256 && n_expert <= kMaxRouterExpert && (grp == 128 || grp == 256)) {
+    if (!dot_wide && T <= 256 && n_expert <= kMaxRouterExpert && (grp == 128 || grp == 256)) {
         constexpr int64_t kBM = 8;
         const int64_t max_run_tiles = std::min<int64_t>(T, n_expert + (T - 1) / kBM);
         const int64_t grid_y = max_run_tiles + 1; /* +1 trailing zeroing block */
@@ -3098,7 +3100,7 @@ static int bw_moe_gemm_i8a8_impl(const RadArgs* a, int ncls, RadStream s) {
             }
         }
     }
-    if (T <= 64 && (grp == 128 || grp == 256) && n_tiles > 0 && n_tiles <= 0x7FFFFFFFLL) {
+    if (!dot_wide && T <= 64 && (grp == 128 || grp == 256) && n_tiles > 0 && n_tiles <= 0x7FFFFFFFLL) {
         const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(T));
         bw_moe_gemm_i8a8_decode_kernel<<<grid, 128, 0, bw::to_cuda_stream(s)>>>(
             A->data, bw::make_view(A), As->data, bw::make_view(As),
@@ -3120,7 +3122,7 @@ static int bw_moe_gemm_i8a8_impl(const RadArgs* a, int ncls, RadStream s) {
         sorted->data, bw::make_view(sorted), off->data, bw::make_view(off),
         Y->data, bw::make_view(Y), y_rs,
         T, AR, N_out, K_max, static_cast<int32_t>(n_expert), top_k,
-        parts, grp, ncls, sorted_a, ag_shift, a_contig);
+        parts, grp, ncls, sorted_a, ag_shift, a_contig, dot_wide);
     return bw::check_cuda(cudaGetLastError());
 }
 
@@ -3208,6 +3210,7 @@ static int bw_moe_gemm_fp8_impl(const RadArgs* a, int ncls, RadStream s) {
     const int64_t n_tiles  = parts * ((fy + 15) / 16);
     const int64_t n_blocks = ((T + 15) / 16) * n_tiles;
     if (n_blocks <= 0 || n_blocks > 0x7FFFFFFFLL) return RAD_E_SHAPE;
+    const bool dot_wide = rad_args_geti_or(a, "dot_wide", 0) != 0;
     bw::drain_stale_error("bw_moe_gemm_fp8");
     bw_moe_gemm_fp8_kernel<<<static_cast<unsigned>(n_blocks), 128, 0, bw::to_cuda_stream(s)>>>(
         A->data, bw::make_view(A), As ? As->data : nullptr, bw::make_view(As),
@@ -3215,7 +3218,7 @@ static int bw_moe_gemm_fp8_impl(const RadArgs* a, int ncls, RadStream s) {
         sorted->data, bw::make_view(sorted), off->data, bw::make_view(off),
         Y->data, bw::make_view(Y), y_rs,
         T, AR, N_out, K_max, static_cast<int32_t>(n_expert), top_k,
-        parts, grp, ncls, sorted_a, ag_shift, a_contig);
+        parts, grp, ncls, sorted_a, ag_shift, a_contig, dot_wide);
     return bw::check_cuda(cudaGetLastError());
 }
 

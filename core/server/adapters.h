@@ -715,8 +715,9 @@ public:
          * in the reply is prose to this request. */
         const bool calls = opt.tool_choice != "none" && tools.is_array() && !tools.empty();
         const bool doc = !opt.json_schema.empty();
-        if (calls && !opt.grammar.empty()) {
-            if (why) *why = "tools cannot be combined with a custom grammar";
+        if ((calls || doc) && !opt.grammar.empty()) {
+            if (why) *why = calls ? "tools cannot be combined with a custom grammar"
+                                  : "response_format json_schema cannot be combined with a custom grammar";
             return RAD_E_INVAL;
         }
 
@@ -798,7 +799,7 @@ public:
              * `generation_prompt` is not replayed onto a reply-only grammar. */
             const bool need_wrap =
                 (f.has_reasoning() && opt.reasoning_format != "none") ||
-                !f.message_open.empty() || !f.content_open.empty();
+                f.harmony() || !f.message_open.empty() || !f.content_open.empty();
             if (need_wrap) {
                 ChatGrammarRequest gq;
                 gq.raw_grammar       = &opt.grammar;

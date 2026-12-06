@@ -99,21 +99,21 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         { "clef", "fp8_e4m3" }, { "clef", "w8a8_fwht128" }, { "embeddinggemma2", "" }, { "ernie55", "" },
         { "fishomni", "bsgemm-moe" }, { "flint", "" }, { "flux3", "" }, { "flux3distilled", "" },
         { "deepseek41", "" }, { "gemma3", "" }, { "gemma4", "" },
-        { "gemma4", "compressed-tensors" }, { "glm5next", "" }, { "gptoss", "" },
+        { "gemma4", "compressed-tensors" }, { "gemma4", "exl3" }, { "glm5next", "" }, { "gptoss", "" },
         { "hunyuan3d2", "" }, { "hyv3", "" }, { "hyv3", "fp8" }, { "hyv3", "gguf_ftype_15" },
         { "inkling2", "" }, { "laya", "" }, { "lfm2", "" }, { "lfm3", "" }, { "llama", "" }, { "mistral3", "" },
         { "llama", "fp8_e4m3" }, { "nemotronh", "" }, { "nomicbert", "" }, { "qwen3", "" },
-        { "qwen3", "w8a8_ffn_fwht128" }, { "qwen35", "" },
+        { "qwen3", "w8a8_ffn_fwht128" }, { "qwen35", "" }, { "qwen35", "exl3" },
         { "museglimmer", "" },
         { "museglimmer", "compressed-tensors" },
         { "qwen35", "fp8_e4m3" }, { "qwen35", "w8a8_fwht128" },
-        { "qwen35moe", "fp8_e4m3" }, { "qwen35moe", "w8a8_fwht128" },
+        { "qwen35moe", "exl3" }, { "qwen35moe", "fp8_e4m3" }, { "qwen35moe", "w8a8_fwht128" },
         { "qwen3asr", "" }, { "krea2", "" }, { "ltx2", "" }, { "minimaxh3", "" },
         { "minimaxmusic3", "" }, { "mossimage", "" }, { "qwen3vl", "" }, { "qwen4exp", "" },
         { "qwen4exp", "gguf_ftype_15" },
         { "qwenimage21", "" }, { "qwenimageeditplus", "" },
         { "spark25", "" }, { "spark25", "w8a8_fwht128" }, { "sdxl", "" },
-        { "raon1mini", "" }, { "unlimitedocr", "" }, { "wan", "" } };
+        { "raon1mini", "" }, { "ricursive", "" }, { "unlimitedocr", "" }, { "wan", "" } };
     std::set<std::pair<std::string, std::string>> got;
     for (const auto& [k, name] : keys) got.insert(k);
     if (got != want)

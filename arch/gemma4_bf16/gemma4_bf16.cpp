@@ -546,16 +546,15 @@ int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre) {
     const bool qnr_hd_ok = cls.head_dim == 128 || cls.head_dim == 256 || cls.head_dim == 512;
     if (!g.rope_mc && g.yarn.factor == 0.0f && std::strcmp(g.dtype, "bf16") == 0 && qnr_hd_ok &&
         rad_op_declared(b, "q_norm_rope")) {
-        op_qnr_only = rw(b, RAD_OP_OPT(b, "q_norm_rope",
+        const rad_op cand = RAD_OP_OPT(b, "q_norm_rope",
                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", cls.head_dim),
                                       RAD_INT("n_head", cls.n_head), RAD_F64("theta", cls.theta),
                                       RAD_F64("eps", g.eps), RAD_F64("scale", cls.scale),
                                       RAD_STR("mode", "neox"), RAD_INT("rotary_dim", cls.n_rot),
                                       RAD_STR("ladder", cls.head_ladder ? "head" : "rotary"),
                                       RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype)),
-                           RAD_WEIGHTS(w_qn)),
-                         {w.q}, {w.q});
-        if (op_qnr_only && !rad_op_resolved(b, op_qnr_only)) op_qnr_only = 0;
+                           RAD_WEIGHTS(w_qn));
+        if (cand && rad_op_resolved(b, cand)) op_qnr_only = rw(b, cand, {w.q}, {w.q});
     }
     op_attn = rw(b, RAD_OP(b, "attn_paged",
                      RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),

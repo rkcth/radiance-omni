@@ -652,9 +652,19 @@ static int parse_shrink_args(const RadArgs* a, ShrinkArgs* out, int* adt_out) {
     if (!as_rows(X, K, &xr, &x_rs, &x_cs) || xr < M) return RAD_E_SHAPE;
     if (!as_vec(SL, &sr, &sl_st) || sr < M) return RAD_E_SHAPE;
     if (rad_tensor_numel(LA) < S * R * K) return RAD_E_SHAPE;
+    int64_t rs_rs = R, rs_cs = 1;
     if (RS) {
+        if (!RS->data) return RAD_E_INVAL;
         if (RS->dtype != RAD_F32) return RAD_E_DTYPE;
-        if (rad_tensor_numel(RS) < S * R) return RAD_E_SHAPE;
+        if (RS->rank >= 2) {
+            int64_t rs_rows = 0;
+            if (!as_rows(RS, R, &rs_rows, &rs_rs, &rs_cs) || rs_rows < S) return RAD_E_SHAPE;
+        } else if (RS->rank == 1) {
+            if (RS->stride[0] != 1) return RAD_E_STRIDE;
+            if (RS->shape[0] < S * R) return RAD_E_SHAPE;
+        } else {
+            return RAD_E_SHAPE;
+        }
     }
     if (M > 0x7fffffff) return RAD_E_SHAPE;
 
@@ -663,8 +673,8 @@ static int parse_shrink_args(const RadArgs* a, ShrinkArgs* out, int* adt_out) {
     P.a = X->data; P.a_rs = x_rs; P.a_cs = x_cs;
     if (RS) {
         P.rs    = static_cast<const float*>(RS->data);
-        P.rs_rs = (RS->rank >= 2) ? RS->stride[RS->rank - 2] : R;
-        P.rs_cs = (RS->rank >= 2) ? RS->stride[RS->rank - 1] : 1;
+        P.rs_rs = rs_rs;
+        P.rs_cs = rs_cs;
     }
     if (XS) {
         if (XS->dtype != RAD_F32) return RAD_E_DTYPE;

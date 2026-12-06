@@ -1622,6 +1622,13 @@ struct PlayRun {
                 /* An overlap waits for the blocks before the packet it runs beside, and adds its
                  * own, so the next dependent chained kernel waits for it too. */
                 chain_record(s, slot, true, dependent ? s->chain_issued : s->chain_frontier);
+            } else if (r.karg_len <= RAD_CHAIN_KARG_OFF) {
+                /* Chaining disabled at play time for a recorded r4dchain* kernel: copy args into
+                 * the queue's own slot and stamp an explicit disabled R4dChainRec so the kernel
+                 * never reads uninitialized tail memory past t->karg. */
+                std::memcpy(slot, tape->karg_host.data() + r.karg_off, r.karg_len);
+                p->kernarg_address = slot;
+                chain_record(s, slot, false, 0);
             }
         }
         bool asked = false;
@@ -1913,7 +1920,6 @@ void set_profiling_enabled(bool on) {
     std::lock_guard<std::mutex> lk(G().streams_mu);
     for (Stream* s : G().streams) {
         if (!s || !s->q) continue;
-        std::lock_guard<Stream> qlk(*s);
         if (s->profiler != en) {
             hsa_amd_profiling_set_profiler_enabled(s->q, en ? 1 : 0);
             s->profiler = en;
@@ -2537,6 +2543,7 @@ RadTape a_tape_end(int keep) {
             return nullptr;
         }
         std::memcpy(ka, t->karg_host.data(), t->karg_host.size());
+        std::memset(static_cast<char*>(ka) + t->karg_host.size(), 0, kKargSlot);
         _mm_sfence();
         /* ka may recycle recently freed VRAM still hot in GPU L2; flush HDP with non-posted PCIe
          * read and bump host_epoch so the first play invalidates L2 before any plain kernel reads t->karg. */

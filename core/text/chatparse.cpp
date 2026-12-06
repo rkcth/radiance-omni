@@ -4156,7 +4156,9 @@ ReplyHeld ReplyStream::held() const {
     h.space = m.content.held_space() + m.think_pend.size() + m.hcall_ws.size();
     h.structure = m.att.size() + m.name.size() + m.vheld.size() + m.val.held_container() +
                   m.jhi.size() + m.hhdr.size() +
-                  (m.fr == ReplyStream::Impl::Fr::EnvHead || m.fr == ReplyStream::Impl::Fr::EnvTail
+                  (m.fr == ReplyStream::Impl::Fr::EnvHead ||
+                   m.fr == ReplyStream::Impl::Fr::EnvTail ||
+                   m.fr == ReplyStream::Impl::Fr::EnvRev
                        ? m.fh.size() : 0);
     return h;
 }

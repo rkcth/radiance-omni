@@ -27,6 +27,8 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
             params_.decay = 0.95f;
             params_.hysteresis = 1.25f;
             params_.layer_floor_frac = 0.80f;
+        } else if (std::strcmp(env, "0") != 0 && env[0] != '\0') {
+            RAD_WARN("heat: ignoring unknown RADIANCE_HEAT_V26='%s' (expected 0, 1, or 2)", env);
         }
     }
     stats_ = HeatCounters{};

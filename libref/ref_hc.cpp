@@ -307,6 +307,9 @@ int ref_hc_project(const RadArgs* a, RadStream) {
     int32_t*      cact_p = nullptr;
     float*        csc_p  = nullptr;
     if (has_cond) {
+        if (cond_tbl->dtype != RAD_F32 ||
+            (cond_state->dtype != RAD_F32 && cond_state->dtype != RAD_I32 && cond_state->dtype != RAD_U32))
+            return RAD_E_DTYPE;
         if (numel(cond_on) < rows || numel(cond_tbl) < cond_slots * cond_stride ||
             numel(cond_state) < 2ll * 256 * cond_slots)
             return RAD_E_SHAPE;
@@ -410,17 +413,28 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
     const int64_t ood_rank     = p_int(a, "ood_rank", 0);
     const int64_t ood_whiten   = p_int(a, "ood_whiten_mode", 0);
     const int64_t router_full  = p_int(a, "router_full_stream", 0);
-    if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16 || ood_rank < 0 || ood_rank > 128 ||
-        ood_whiten < 0 || ood_whiten > 2)
+    if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16 || max_slots <= 0 ||
+        ood_rank < 0 || ood_rank > 128 || ood_whiten < 0 || ood_whiten > 2)
         return RAD_E_SHAPE;
+    if (rtbl->dtype != RAD_F32 || seq->dtype != RAD_I32) return RAD_E_DTYPE;
     const int64_t hn = hc * n;
     const bool full_stream = (router_full != 0) && (hc > 1);
     const int64_t rw = full_stream ? hn : n;
     const int64_t rows = rows_of(h, hn);
-    if (rows <= 0 || numel(on) < rows) return RAD_E_SHAPE;
+    const int64_t ood_need = (ood_rank > 0 || ood_whiten > 0)
+                                 ? (1 + ood_rank * rw + (ood_whiten > 0 ? rw : 0))
+                                 : 0;
+    const int64_t rtbl_need = (ood_rank > 0 || ood_whiten > 0)
+        ? ((1 + n_routes) * rw + 2 * n_routes + ood_need)
+        : (top2_min_score > 0.0f && n_routes >= 2)
+            ? ((1 + n_routes) * rw + 2 * n_routes)
+            : ((1 + n_routes) * rw + n_routes);
+    if (rows <= 0 || numel(on) < rows || numel(seq) < max_slots || numel(rtbl) < rtbl_need)
+        return RAD_E_SHAPE;
     const float* rt = (const float*)rtbl->data;
     int32_t* sr = (int32_t*)seq->data;
     const RadTensor* tok = (a->n_t > 4 && a->t[4].data) ? &a->t[4] : nullptr;
+    if (tok && tok->dtype != RAD_I32) return RAD_E_DTYPE;
     int32_t* tr = nullptr;
     int64_t tok_cap = 0;
     if (tok) {
@@ -431,6 +445,7 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
         tok_cap = max_slots - 256;
     }
     const RadTensor* ood_t = (a->n_t > 5 && a->t[5].data) ? &a->t[5] : nullptr;
+    if (ood_t && ood_t->dtype != RAD_F32) return RAD_E_DTYPE;
     float* ood_out = ood_t ? (float*)ood_t->data : nullptr;
     const int64_t ood_cap = ood_t ? numel(ood_t) : 0;
     for (int64_t r = 0; r < rows; ++r) {
@@ -697,10 +712,13 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
     const float   target_proj = p_f32(a, "target_proj", 0.0f);
     const int64_t layer_idx   = p_int(a, "layer_idx", 0);
     const int64_t n_gates     = p_int(a, "n_gates", 0);
-    if (n <= 0 || hc < 1) return RAD_E_SHAPE;
+    if (n <= 0 || hc < 1 || n_routes <= 0 || n_experts <= 0 || max_slots <= 0 || n_gates < 0)
+        return RAD_E_SHAPE;
+    if (dir->dtype != RAD_F32 || rmap->dtype != RAD_I32 || seq->dtype != RAD_I32) return RAD_E_DTYPE;
     const int64_t hn = hc * n;
     const int64_t rows = rows_of(h, hn);
-    if (rows <= 0 || numel(on) < rows) return RAD_E_SHAPE;
+    if (rows <= 0 || numel(on) < rows || numel(seq) < max_slots || numel(rmap) < n_routes * 3)
+        return RAD_E_SHAPE;
     const int64_t dir_nel = numel(dir);
     const bool per_stream = (hc > 1 && dir_nel == n_experts * hc * n);
     if (!per_stream && dir_nel < n_experts * n) return RAD_E_SHAPE;
@@ -712,6 +730,7 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
     const int64_t rm_nel = numel(rmap);
     const int32_t* sr = (const int32_t*)seq->data;
     const RadTensor* tok = (a->n_t > 5 && a->t[5].data) ? &a->t[5] : nullptr;
+    if (tok && tok->dtype != RAD_I32) return RAD_E_DTYPE;
     const int32_t* tr = nullptr;
     int64_t tok_cap = 0;
     if (tok) {
@@ -723,6 +742,10 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
     }
     const RadTensor* gu_t = (a->n_t > 6 && a->t[6].data) ? &a->t[6] : nullptr;
     const RadTensor* gt_t = (a->n_t > 7 && a->t[7].data) ? &a->t[7] : nullptr;
+    if (n_gates > 0 && gu_t && gt_t) {
+        if (gu_t->dtype != RAD_F32 || gt_t->dtype != RAD_F32) return RAD_E_DTYPE;
+        if (numel(gt_t) < 80 || numel(gu_t) < rows * n_gates) return RAD_E_SHAPE;
+    }
     const float* gate_u   = (n_gates > 0 && gu_t && gt_t) ? (const float*)gu_t->data : nullptr;
     const float* gate_tbl = (n_gates > 0 && gu_t && gt_t) ? (const float*)gt_t->data : nullptr;
     const int active_gates = gate_tbl ? std::min<int>((int)n_gates, std::min<int>((int)gate_tbl[0], 4)) : 0;
@@ -832,8 +855,12 @@ int ref_hc_token_gate_eval(const RadArgs* a, RadStream) {
     if (n <= 0 || hc < 1 || n_gates < 1 || n_gates > 4 || max_slots < 1) return RAD_E_SHAPE;
     const int64_t hn = hc * n;
     const int64_t rows = rows_of(h, hn);
+    if (gtbl->dtype != RAD_F32 || gstate->dtype != RAD_F32 ||
+        rscores->dtype != RAD_F32 || ru->dtype != RAD_F32)
+        return RAD_E_DTYPE;
     if (rows <= 0 || numel(on) < rows || numel(rscores) < rows * n_gates ||
-        numel(ru) < rows * n_gates)
+        numel(ru) < rows * n_gates || numel(gtbl) < 80 ||
+        numel(gstate) < max_slots * n_gates * 2)
         return RAD_E_SHAPE;
     const float* tbl = (const float*)gtbl->data;
     const float* st_in = (const float*)gstate->data;  /* STRICTLY READ-ONLY! */
@@ -844,6 +871,8 @@ int ref_hc_token_gate_eval(const RadArgs* a, RadStream) {
     const bool per_gate_mu = (tbl_flags & 1) != 0;
     const bool gate_full   = ((tbl_flags & 2) != 0) && (hc > 1);
     const int64_t gw = gate_full ? hn : n;
+    const int64_t gtbl_need = 80 + (per_gate_mu ? (n_gates * gw) : gw) + n_gates * gw;
+    if (active_k > 0 && numel(gtbl) < gtbl_need) return RAD_E_SHAPE;
     const float* mu_base = tbl + 80;
     const float* W_base  = tbl + 80 + (per_gate_mu ? (n_gates * gw) : gw);
 

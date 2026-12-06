@@ -732,15 +732,22 @@ std::shared_ptr<KVParcel> ParcelPool::take(int64_t first_token, int64_t n_tokens
 std::shared_ptr<KVParcel> ParcelPool::take_p2p(const ParcelLayout& want, int64_t first_token,
                                                int64_t n_tokens) {
     if (!want.p2p_arena || !want.p2p_arena->enabled()) return nullptr;
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(mu_);
     int64_t n = 0;
     bool snap = false;
     if (!validate_take_locked(first_token, n_tokens, &n, &snap)) return nullptr;
-    if (snap && snaps_.full()) return nullptr;
+    int32_t snap_slot = -1;
+    if (snap) {
+        snap_slot = snaps_.alloc();
+        if (snap_slot < 0) return nullptr;
+    }
 
     const bool streaming = want.p2p_stream_sink && want.p2p_arena->capacity_slots() >= 2;
     std::vector<int32_t> p2p_slots;
-    if (!streaming && n > 0 && !want.p2p_arena->alloc_runs(n, &p2p_slots)) return nullptr;
+    if (!streaming && n > 0 && !want.p2p_arena->alloc_runs(n, &p2p_slots)) {
+        if (snap_slot >= 0) snaps_.free(snap_slot);
+        return nullptr;
+    }
 
     auto p = std::make_shared<KVParcel>();
     p->layout = layout_;
@@ -754,14 +761,7 @@ std::shared_ptr<KVParcel> ParcelPool::take_p2p(const ParcelLayout& want, int64_t
     p->n_tokens = n_tokens;
     p->tail_first_entry = first_token / layout_.block_tokens;
     p->slots = std::move(p2p_slots);
-    if (snap) {
-        p->snap_slot = snaps_.alloc();
-        if (p->snap_slot < 0) {
-            p->p2p_arena->free_slots(p->slots);
-            p->slots.clear();
-            return nullptr;
-        }
-    }
+    p->snap_slot = snap_slot;
     commit_take_locked(p);
     return p;
 }

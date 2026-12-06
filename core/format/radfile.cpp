@@ -144,7 +144,14 @@ void RadFile::drop_blob_cache() const {
 /* Advisory, with no madvise: the load reads with pread and never maps these pages. The one region
  * read through the mapping (a Tier::Mapped table) is never passed here. */
 void RadFile::drop_range(int64_t off, int64_t bytes) const {
-    if (fd_ < 0 || bytes <= 0) return;
+    if (fd_ < 0 || bytes <= 0 || off >= size_) return;
+    if (off < 0) {
+        if (bytes <= -off) return;
+        bytes += off;
+        off = 0;
+    }
+    if (bytes > size_ - off) bytes = size_ - off;
+    if (bytes <= 0) return;
     ::posix_fadvise(fd_, (off_t)(file_offset_ + off), (off_t)bytes, POSIX_FADV_DONTNEED);
 }
 
@@ -155,8 +162,11 @@ int RadFile::open(const char* path) {
 int RadFile::open_slice(const char* path, int64_t file_offset, int64_t slice_size) {
     close();
     if (!path || !*path) return RAD_E_INVAL;
-    if (file_offset < 0 || (file_offset % 4096) != 0) {
-        RAD_ERR("%s: slice offset %lld is not 4096-byte aligned", path, (long long)file_offset);
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    const int64_t page_size = (ps > 0) ? (int64_t)ps : 4096;
+    if (file_offset < 0 || (file_offset % page_size) != 0) {
+        RAD_ERR("%s: slice offset %lld is not %lld-byte page aligned", path,
+                (long long)file_offset, (long long)page_size);
         return RAD_E_INVAL;
     }
     path_ = path;
@@ -176,8 +186,8 @@ int RadFile::open_slice(const char* path, int64_t file_offset, int64_t slice_siz
     const int64_t avail = fsize - file_offset;
     size_ = (slice_size < 0) ? avail : slice_size;
     if (size_ > avail) {
-        RAD_ERR("%s: slice [%lld, %lld) exceeds file size %lld", path,
-                (long long)file_offset, (long long)(file_offset + size_), (long long)fsize);
+        RAD_ERR("%s: slice size %lld at offset %lld exceeds available %lld (file size %lld)", path,
+                (long long)size_, (long long)file_offset, (long long)avail, (long long)fsize);
         close();
         return RAD_E_FORMAT;
     }

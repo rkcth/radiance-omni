@@ -600,9 +600,9 @@ private:
      * and compared on the next, and only then played. Every kAuditPlays plays the tape is compared against a fresh
      * issue. A difference means the key misses a dependency; the step fails, naming the first
      * differing dispatch. */
-    enum TapeKind : uint8_t { kTapePlay = 0, kTapeTable = 1, kTapeHost = 2, kTapeRoute = 3,
-                              kTapeXp = 4, kTapeXpMark = 5, kTapeXpStep = 6,
-                              kTapeKvStage = 7, kTapeKvStageAfter = 8 };
+    enum TapeKind : uint8_t { kTapePlay = 0, kTapeTable = 1, kTapeHost = 2,
+                              kTapeXp = 3, kTapeXpMark = 4, kTapeXpStep = 5,
+                              kTapeKvStage = 6, kTapeKvStageAfter = 7 };
     /* A prefetch call (Ctx::xp_predict), run again where the pass made it. */
     struct TapeXp {
         RadPrefetchNext next{};

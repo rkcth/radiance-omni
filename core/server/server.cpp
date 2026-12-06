@@ -3795,6 +3795,9 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
         return error_response(err_not_implemented("/rerank requires a reranking model"), req.peer);
     if (!rerank && is_reranker(deps_.embed))
         return error_response(err_not_implemented("this is a reranker; use /rerank"), req.peer);
+    if (!classify && !rerank && is_classifier(deps_.embed))
+        return error_response(err_not_implemented("this is a sequence classifier; use /classify"),
+                              req.peer);
     if (!deps_.embed)
         return error_response(err_not_implemented(
             opt_.image_model ? "/v1/embeddings requires an embedding model; this one makes images"

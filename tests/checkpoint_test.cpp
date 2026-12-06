@@ -10,7 +10,6 @@
 #include "gguf_writer.h"
 #include "format/checkpoint.h"
 #include "format/encoding.h"
-#include "format/ggml_planes.h"
 #include "../libquant/lq_ggml_planes.h"
 #include "../libquant/lq_ggml_dequant.h"
 #include "rad_plugin.h"
@@ -2333,8 +2332,8 @@ void ref_dequant_iq2_xxs(const uint8_t* blocks, float* y, int64_t k) {
             const uint8_t* aux8 = (const uint8_t*)aux32;
             const float db = d * (0.5f + (float)(aux32[1] >> 28)) * 0.25f;
             for (int l = 0; l < 4; ++l) {
-                const uint8_t* grid = (const uint8_t*)(ggml_planes::kIq2xxsGrid + aux8[l]);
-                const uint8_t signs = ggml_planes::kSignsIq2xs[(aux32[1] >> (7 * l)) & 127];
+                const uint8_t* grid = (const uint8_t*)(lq::ggml::iq2xxs_grid + aux8[l]);
+                const uint8_t signs = lq::ggml::ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127];
                 for (int j = 0; j < 8; ++j)
                     y[j] = db * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
                 y += 8;
@@ -4766,12 +4765,17 @@ TEST(add_lora_is_order_independent_and_supports_comfyui_suffixes) {
         std::vector<std::string> merged;
         REQUIRE_EQ(ck.add_lora(lora_path, 1.0, &merged), RAD_OK);
         CHECK_EQ(merged.size(), 1u);
-        const SrcTensor* w = ck.find("blk.0.attn_q.weight");
-        REQUIRE(w != nullptr);
-        CHECK_NEAR(rad_load_f32(w->data, RAD_BF16, 0), 4.0f, 1e-3f);
-        CHECK_NEAR(rad_load_f32(w->data, RAD_BF16, 1), 0.0f, 1e-3f);
-        CHECK_NEAR(rad_load_f32(w->data, RAD_BF16, 2), 0.0f, 1e-3f);
-        CHECK_NEAR(rad_load_f32(w->data, RAD_BF16, 3), 4.0f, 1e-3f);
+        Program prog;
+        prog.name_map.push_back(map("q", RAD_MAP_COPY, { "blk.0.attn_q.weight" }));
+        CkptWeight cw;
+        std::string why;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "q", false, &cw, &why), RAD_OK);
+        std::vector<float> vals(4, 0.0f);
+        REQUIRE_EQ(ckpt_rows_f32(cw, 0, 2, vals.data(), &why), RAD_OK);
+        CHECK_NEAR(vals[0], 4.0f, 1e-3f);
+        CHECK_NEAR(vals[1], 0.0f, 1e-3f);
+        CHECK_NEAR(vals[2], 0.0f, 1e-3f);
+        CHECK_NEAR(vals[3], 4.0f, 1e-3f);
     }
 
     /* Case 2: ComfyUI suffixes (.lora_down.weight / .lora_up.weight) with .alpha first. */
@@ -4789,11 +4793,16 @@ TEST(add_lora_is_order_independent_and_supports_comfyui_suffixes) {
         std::vector<std::string> merged;
         REQUIRE_EQ(ck.add_lora(lora_path, 1.0, &merged), RAD_OK);
         CHECK_EQ(merged.size(), 1u);
-        const SrcTensor* w = ck.find("blk.0.attn_q.weight");
-        REQUIRE(w != nullptr);
+        Program prog;
+        prog.name_map.push_back(map("q", RAD_MAP_COPY, { "blk.0.attn_q.weight" }));
+        CkptWeight cw;
+        std::string why;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "q", false, &cw, &why), RAD_OK);
+        std::vector<float> vals(4, 0.0f);
+        REQUIRE_EQ(ckpt_rows_f32(cw, 0, 2, vals.data(), &why), RAD_OK);
         /* Base 1.0 + (6/2) * 1.0 = 4.0 on diagonal. */
-        CHECK_NEAR(rad_load_f32(w->data, RAD_BF16, 0), 4.0f, 1e-3f);
-        CHECK_NEAR(rad_load_f32(w->data, RAD_BF16, 3), 4.0f, 1e-3f);
+        CHECK_NEAR(vals[0], 4.0f, 1e-3f);
+        CHECK_NEAR(vals[3], 4.0f, 1e-3f);
     }
 }
 

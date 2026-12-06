@@ -383,6 +383,9 @@ public:
      * slot. The restore's raw reservations (KVManager::reserve_block) become cache-held
      * references. */
     int rebind(const BlockHash& key, const std::vector<int32_t>& blocks);
+    /* If `key` is currently resident in VRAM (`in_lru`), copy its live block ids into `out` and
+     * return true (used to resync IdleTiers when an async restore loses a race to a republish). */
+    bool resident_blocks(const BlockHash& key, std::vector<int32_t>* out) const;
 
     /* ---------------- a handoff's parcel (core/mem/parcel.h, docs/DISAGG.md) ---------------- */
     void absent(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,

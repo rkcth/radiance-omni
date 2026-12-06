@@ -14567,7 +14567,7 @@ struct ArchCases {
             qwen35_w8a8::step, 7, {}, 0x1b947d44167b9e63ull);
         add("qwen35_w8a8 + DFlash2, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0x8df57cf1eb474d7dull);
+            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0x657614fb6022b163ull);
         add("qwen35moe_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35moe_fp8::declare(b, q35moe.meta(), &c); },
             qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);

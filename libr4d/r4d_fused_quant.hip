@@ -537,7 +537,7 @@ __device__ __forceinline__ unsigned int arq_load_acq(const unsigned int* p) {
 template <bool WF32, bool RES, uint32_t THR, int WIRE, bool POST = false, bool HI8 = false,
           bool PAD = false, uint32_t SUB = 1, class CH = R4dUnchained, bool QZ = true>
 __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
-    uint16_t* x, uint16_t* __restrict__ res, const void* __restrict__ w,
+    uint16_t* x, uint16_t* res, const void* __restrict__ w,
     const void* __restrict__ wp,
     uint16_t* y, uint8_t* __restrict__ q, float* __restrict__ s,
     int4* peer_base, const int4* my_base, unsigned int* peer_flags, unsigned int* my_flags,
@@ -795,8 +795,8 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     for (int row = r0; row < r1; ++row) {
         uint16_t* xr = x + (size_t)row * n;
         const uint16_t* __restrict__ pr = P + (size_t)row * n;
-        uint16_t* __restrict__ rr = RES ? res + (size_t)row * r_ld : nullptr;
-        const uint16_t* __restrict__ nr = RES ? rr : xr;
+        uint16_t* rr = RES ? res + (size_t)row * r_ld : nullptr;
+        const uint16_t* nr = RES ? rr : xr;
 
         (void)pr;
         float ss = 0.0f;
@@ -1490,7 +1490,7 @@ extern "C" int r4d_rad_lerp_sigmoid_had_quant_i8g(const RadArgs* a, RadStream st
         ts->dtype != RAD_F32 || (ty && ty->dtype != RAD_BF16))
         return R4D_NO(RAD_E_DTYPE);
     if (tw->dtype != RAD_F32 && tw->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
-    if (r4d_numel(tw) < 1) return R4D_NO(RAD_E_SHAPE);
+    if (r4d_numel(tw) != 1) return R4D_NO(RAD_E_SHAPE);
     if (ta->rank != 2 || tb->rank != 2 || tq->rank != 2 || ts->rank != 2) return R4D_NO(RAD_E_SHAPE);
     if (ty && ty->rank != 2) return R4D_NO(RAD_E_SHAPE);
 

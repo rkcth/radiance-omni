@@ -421,7 +421,7 @@ bool Ctx::oracle_unrelayout(rad_op h, const IssuePlan& hip, const IssuePlan& dip
             return false;
         }
         if (!o.tab[i] && hk && !w.widen && !w.narrow) {
-            RadTensor pt[RAD_ENC_MAX_PLANES];
+            RadTensor pt[RAD_ENC_MAX_PLANES] = {};
             weight_planes(w, pt);
             RadLayout hl{};
             const int hst = hk->layout ? hk->layout(hip.args.p, hip.args.n_p, i, &w.enc, w.sel,
@@ -505,7 +505,7 @@ bool Ctx::oracle_unrelayout(rad_op h, const IssuePlan& hip, const IssuePlan& dip
         const int64_t ent_bytes = o.tab[i] ? o.ent[i] : (int64_t)src.size();
         const int64_t ent_n = n / n_ent;
         std::vector<std::vector<uint8_t>> pl((size_t)w.n_sel);
-        RadTensor pt[RAD_ENC_MAX_PLANES];
+        RadTensor pt[RAD_ENC_MAX_PLANES] = {};
         weight_planes(w, pt);
         int rc = RAD_OK;
         std::string why;

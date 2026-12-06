@@ -319,9 +319,9 @@ struct Model {
 constexpr int64_t kHcWreadRows = 16;
 static bool hc_wread_on() {
     const char* e = getenv("RADIANCE_HC_WRITE_READ");
-    if (e && e[0] == '0') return false;
+    if (e && e[0] == '0' && !e[1]) return false;
     const char* e2 = getenv("RADIANCE_HC_WREAD");
-    if (e2 && e2[0] == '0') return false;
+    if (e2 && e2[0] == '0' && !e2[1]) return false;
     return true;
 }
 
@@ -2064,6 +2064,7 @@ static bool pipelined(const Model& m, int64_t T) {
     if (m.moecfg.calib || m.calib.on || dbg_resid_on() || cvec_capture_on() || !m.op_embed_ar)
         return false;
     for (const Layer& l : m.layers) {
+        if (l.cast_route.op_gate || l.cast_route.op) return false;
         if (!(l.full ? l.attn.issues_ar(T) : l.gdn.issues_ar(T))) return false;
         if (!l.mlp.issues_ar(T, R)) return false;
     }

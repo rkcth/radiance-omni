@@ -109,7 +109,7 @@ static int ref_check_dtypes(const char* op, const RadArgs* a) {
       scr, nullptr, nullptr, fn##_shape }
 
 static const RadConstraint cGemmQGatedFp8[] = {
-    { "dtype", RAD_C_IN, 0, "fp8a8" },
+    { "dtype", RAD_C_IN, 0, "fp8a8,mxfp4a8" },
 };
 
 #define SIMPLE(nm, opname, fam, what, dts, fn)                                                   \

@@ -1312,6 +1312,8 @@ void Scheduler::finish_export(uint64_t id, uint32_t gen, int status, bool fenced
     SchedReq& s = *reqs_[(size_t)it->second];
     if (!s.req) return;
     if (!export_live_locked(id, gen, is_final)) {
+        if (status < 0 && !is_final && s.req->parcel_out)
+            s.req->parcel_out->stream_failed.store(true, std::memory_order_release);
         if (fenced && s.export_copy_refs > 0) {
             --s.export_copy_refs;
             if (!s.export_busy()) {
@@ -1322,13 +1324,14 @@ void Scheduler::finish_export(uint64_t id, uint32_t gen, int status, bool fenced
         return;
     }
     if (fenced && s.export_copy_refs > 0) --s.export_copy_refs;
+    const bool defer = !fenced || in_step(s) || block_holds(id) || s.export_busy();
     if (!is_final) {
         if (status < 0) {
             if (s.req->parcel_out) {
                 s.req->parcel_out->stream_failed.store(true, std::memory_order_release);
                 s.req->parcel_out->state.store(status, std::memory_order_release);
             }
-            close_request(s, ReqState::Failed, "handoff", /*defer_free=*/!fenced || s.export_busy(),
+            close_request(s, ReqState::Failed, "handoff", /*defer_free=*/defer,
                           /*publish=*/true, status,
                           "a streamed prefill chunk could not be copied out for the handoff");
             wake();
@@ -1337,10 +1340,10 @@ void Scheduler::finish_export(uint64_t id, uint32_t gen, int status, bool fenced
     }
     if (status >= 0) {
         s.req->parcel_out->state.store(KVParcel::Ready, std::memory_order_release);
-        close_request(s, ReqState::Finished, "handoff", /*defer_free=*/!fenced || s.export_busy());
+        close_request(s, ReqState::Finished, "handoff", /*defer_free=*/defer);
     } else {
         s.req->parcel_out->state.store(status, std::memory_order_release);
-        close_request(s, ReqState::Failed, "handoff", /*defer_free=*/!fenced || s.export_busy(),
+        close_request(s, ReqState::Failed, "handoff", /*defer_free=*/defer,
                       /*publish=*/true, status, "the prefix could not be copied out for the handoff");
     }
     wake();
@@ -3687,14 +3690,17 @@ const RadBatch* Scheduler::step(int* status) {
                  * warm request was promoted ahead of the FIFO front and does not fit, fall back
                  * to FIFO in the same step so an older waiter that does fit is never stalled. */
                 if (room_wait_) {
-                    if (is_promoted(slot)) {
+                    if (is_promoted(slot) && !s.restoring) {
+                        s.restore_waited = prev_restore_waited;
                         release_promoted_attempt(s);
                         if (restore_fifo_fallback()) continue;
                     }
                     break;
                 }
-                if (is_promoted(slot))
+                if (is_promoted(slot) && !s.restoring) {
+                    s.restore_waited = prev_restore_waited;
                     release_promoted_attempt(s);
+                }
                 ++at;
                 continue;
             }
@@ -3745,7 +3751,6 @@ const RadBatch* Scheduler::step(int* status) {
                  * adoption / hold before moving it behind older waiters, and if nothing was
                  * admitted yet, fall back to canonical FIFO order in the same step. */
                 if (is_promoted(slot)) {
-                    s.restore_waited = prev_restore_waited;
                     release_promoted_attempt(s);
                     if (restore_fifo_fallback()) continue;
                 }
@@ -4490,7 +4495,8 @@ int Scheduler::commit(StepResult& res) {
                 (void)take_ckpt_skip(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
             /* Unless the drafter's snapshot still names it, or the next step carries it: the
              * sweep below, or that step's commit, releases it once nothing does. */
-            if (s.pending_free && !block_holds(r.id) && !(next_open_ && s.entry_next >= 0)) {
+            if (s.pending_free && !block_holds(r.id) && !s.export_busy() &&
+                !(next_open_ && s.entry_next >= 0)) {
                 free_kv(s);
                 s.pending_free = false;
                 --n_deferred_;

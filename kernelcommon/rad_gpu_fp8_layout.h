@@ -778,6 +778,22 @@ static inline uint8_t hc_f32_to_e4m3fn(float x) {
     return (uint8_t)(sign | (uint8_t)((exp_e << 3) | m3));
 }
 
+static inline float hc_e4m3fn_to_f32(uint8_t c) {
+    const float sign = (c & 0x80u) ? -1.0f : 1.0f;
+    const uint32_t e = (c >> 3) & 0x0Fu;
+    const uint32_t m = c & 0x07u;
+    if (e == 0u) return sign * ((float)m * (1.0f / 512.0f));
+    if (e == 15u && m == 7u) return 0.0f;
+    return sign * std::ldexp(1.0f + (float)m * 0.125f, (int)e - 7);
+}
+
+static inline uint16_t hc_f32_to_bf16(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, sizeof u);
+    const uint32_t rounding_bias = 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)((u + rounding_bias) >> 16);
+}
+
 int hcrows_enc_layout(const HGeom& g, const char* tag, const RadEncoding* enc, const int* sel,
                       const RadTensor* pl, int n, RadLayout* out) {
     if (!out || !pl) return RAD_E_INVAL;
@@ -798,17 +814,18 @@ int hcrows_enc_layout(const HGeom& g, const char* tag, const RadEncoding* enc, c
     return RAD_OK;
 }
 
-int hcrows_relayout(const HGeom& g, const RadTensor* pl, void* dst, int64_t dst_bytes) {
+int hcrows_relayout(const HGeom& g, const RadTensor* pl, int n, void* dst, int64_t dst_bytes) {
     const long long stride = RAD_FP8L_FN(hc8)::row_bytes(g.K, g.G), ng = g.K / g.G;
-    if (dst_bytes != g.rows * stride || !pl[0].data) return RAD_E_SHAPE;
+    if (!dst || !pl || n < 1 || stride <= 0 || g.rows <= 0 || g.rows > INT64_MAX / stride ||
+        dst_bytes != g.rows * stride || !pl[0].data) return RAD_E_SHAPE;
     uint8_t* d = (uint8_t*)dst;
     if (pl[0].dtype == RAD_BF16) {
         const uint16_t* src = (const uint16_t*)pl[0].data;
         const long long used = g.K + 4 * ng;
+        constexpr float kScaleFloor = 1.17549435e-38f; /* FLT_MIN: keeps 1/scale finite & non-subnormal */
         for (long long r = 0; r < g.rows; ++r) {
             const uint16_t* srow = src + r * g.K;
             uint8_t* row = d + r * stride;
-            float* sc = (float*)(row + g.K);
             for (long long gi = 0; gi < ng; ++gi) {
                 const long long base = gi * g.G;
                 float amax = 0.0f;
@@ -818,9 +835,10 @@ int hcrows_relayout(const HGeom& g, const RadTensor* pl, void* dst, int64_t dst_
                     const float v = std::fabs(raw);
                     if (v > amax) amax = v;
                 }
-                const float scale = (amax > 0.0f) ? (amax / 448.0f) : 1.0f;
+                const float raw_sc = amax / 448.0f;
+                const float scale = (amax > 0.0f) ? (raw_sc > kScaleFloor ? raw_sc : kScaleFloor) : 1.0f;
                 const float inv = 1.0f / scale;
-                sc[gi] = scale;
+                std::memcpy(row + g.K + 4 * gi, &scale, sizeof(float));
                 for (long long j = 0; j < g.G; ++j)
                     row[base + j] = hc_f32_to_e4m3fn(hc_bf16_to_f32(srow[base + j]) * inv);
             }
@@ -828,7 +846,7 @@ int hcrows_relayout(const HGeom& g, const RadTensor* pl, void* dst, int64_t dst_
         }
         return RAD_OK;
     }
-    if (!pl[1].data) return RAD_E_SHAPE;
+    if (n < 2 || !pl[1].data) return RAD_E_SHAPE;
     const uint8_t* codes = (const uint8_t*)pl[0].data;
     const float* sc = (const float*)pl[1].data;
 #if RAD_FP8L_IS_R4D
@@ -851,10 +869,27 @@ int hcrows_relayout(const HGeom& g, const RadTensor* pl, void* dst, int64_t dst_
     return RAD_OK;
 }
 
-int hcrows_unrelayout(const HGeom& g, const void* src, int64_t src_bytes, const RadTensor* pl) {
+int hcrows_unrelayout(const HGeom& g, const void* src, int64_t src_bytes, const RadTensor* pl, int n) {
     const long long stride = RAD_FP8L_FN(hc8)::row_bytes(g.K, g.G), ng = g.K / g.G;
-    if (src_bytes != g.rows * stride || !pl[0].data || !pl[1].data) return RAD_E_SHAPE;
+    if (!src || !pl || n < 1 || stride <= 0 || g.rows <= 0 || g.rows > INT64_MAX / stride ||
+        src_bytes != g.rows * stride || !pl[0].data) return RAD_E_SHAPE;
     const uint8_t* s = (const uint8_t*)src;
+    if (n == 1 && pl[0].dtype == RAD_BF16) {
+        uint16_t* dst = (uint16_t*)pl[0].data;
+        for (long long r = 0; r < g.rows; ++r) {
+            const uint8_t* srow = s + r * stride;
+            uint16_t* drow = dst + r * g.K;
+            for (long long gi = 0; gi < ng; ++gi) {
+                float scale = 0.0f;
+                std::memcpy(&scale, srow + g.K + 4 * gi, sizeof(float));
+                const long long base = gi * g.G;
+                for (long long j = 0; j < g.G; ++j)
+                    drow[base + j] = hc_f32_to_bf16(hc_e4m3fn_to_f32(srow[base + j]) * scale);
+            }
+        }
+        return RAD_OK;
+    }
+    if (n < 2 || !pl[1].data) return RAD_E_SHAPE;
     for (long long r = 0; r < g.rows; ++r) {
         std::memcpy((uint8_t*)pl[0].data + r * g.K, s + r * stride, (size_t)g.K);
         std::memcpy((float*)pl[1].data + r * ng, s + r * stride + g.K, (size_t)(4 * ng));
@@ -887,7 +922,7 @@ extern "C" int RAD_FP8L_FN(rad_relayout_hc_e4m3)(const RadParam* p, int n_p, int
     RadLayout L;
     int rc = hgeom(p, n_p, operand, &g);
     if (rc == RAD_OK) rc = hcrows_enc_layout(g, hc_tag(operand), enc, sel, pl, n, &L);
-    return rc != RAD_OK ? rc : hcrows_relayout(g, pl, dst, dst_bytes);
+    return rc != RAD_OK ? rc : hcrows_relayout(g, pl, n, dst, dst_bytes);
 }
 
 extern "C" int RAD_FP8L_FN(rad_unrelayout_hc_e4m3)(const RadParam* p, int n_p, int operand,
@@ -897,7 +932,7 @@ extern "C" int RAD_FP8L_FN(rad_unrelayout_hc_e4m3)(const RadParam* p, int n_p, i
     RadLayout L;
     int rc = hgeom(p, n_p, operand, &g);
     if (rc == RAD_OK) rc = hcrows_enc_layout(g, hc_tag(operand), enc, sel, pl, n, &L);
-    return rc != RAD_OK ? rc : hcrows_unrelayout(g, src, src_bytes, pl);
+    return rc != RAD_OK ? rc : hcrows_unrelayout(g, src, src_bytes, pl, n);
 }
 
 extern "C" int RAD_FP8L_FN(rad_layout_mtp_e4m3)(const RadParam* p, int n_p, int operand,
@@ -916,7 +951,7 @@ extern "C" int RAD_FP8L_FN(rad_relayout_mtp_e4m3)(const RadParam* p, int n_p, in
     RadLayout L;
     int rc = mgeom(p, n_p, operand, &g);
     if (rc == RAD_OK) rc = hcrows_enc_layout(g, "r4d.mtp.e4m3.g128", enc, sel, pl, n, &L);
-    return rc != RAD_OK ? rc : hcrows_relayout(g, pl, dst, dst_bytes);
+    return rc != RAD_OK ? rc : hcrows_relayout(g, pl, n, dst, dst_bytes);
 }
 
 extern "C" int RAD_FP8L_FN(rad_unrelayout_mtp_e4m3)(const RadParam* p, int n_p, int operand,
@@ -927,7 +962,7 @@ extern "C" int RAD_FP8L_FN(rad_unrelayout_mtp_e4m3)(const RadParam* p, int n_p, 
     RadLayout L;
     int rc = mgeom(p, n_p, operand, &g);
     if (rc == RAD_OK) rc = hcrows_enc_layout(g, "r4d.mtp.e4m3.g128", enc, sel, pl, n, &L);
-    return rc != RAD_OK ? rc : hcrows_unrelayout(g, src, src_bytes, pl);
+    return rc != RAD_OK ? rc : hcrows_unrelayout(g, src, src_bytes, pl, n);
 }
 
 /* ================================================================= embed_lookup_q's table

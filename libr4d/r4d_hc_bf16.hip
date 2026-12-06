@@ -1074,7 +1074,7 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
                         long dir_e_stride, long dir_s_stride, long rmap_nel,
                         int n_routes, int n_experts, int max_slots, int tok_cap,
                         int post_router, int inject_mode, float target_proj,
-                        int layer_idx, int n_gates) {
+                        int layer_idx, int n_gates, int gu_cap) {
     const long r = blockIdx.y;
     if (r >= rows) return;
     const int32_t flag = on[r];
@@ -1144,7 +1144,7 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
         }
     }
 
-    if (n_gates > 0 && gate_u && gate_tbl && phase != 0) {
+    if (n_gates > 0 && gate_u && gate_tbl && (int)r < gu_cap && phase != 0) {
         const int active_k = min(n_gates, min((int)gate_tbl[0], 4));
         const bool per_gate_mu = ((int)gate_tbl[2] & 1) != 0;
         const int s_cnt = (dir_s_stride > 0) ? hc : 1;
@@ -1183,6 +1183,7 @@ void hc_token_gate_score_kernel(const unsigned short* __restrict__ h,
                                 long rows, long n, int hc, long hrow, int n_gates) {
     const long r = blockIdx.x;
     if (r >= rows) return;
+    if (threadIdx.x < (unsigned)n_gates) row_u[r * n_gates + threadIdx.x] = 0.0f;
     const int active_k = min(n_gates, min((int)gate_tbl[0], 4));
     const int32_t flag = on[r];
     const int ph = flag & 0xF;
@@ -6723,6 +6724,10 @@ extern "C" int r4d_rad_hc_project(const RadArgs* a, RadStream stream) {
         cond_state && cond_state->data && cond_slots > 0) {
         R4D_DT(cond_on, RAD_I32); R4D_DT(cond_tbl, RAD_F32); R4D_DT(cond_state, RAD_F32);
         const long cond_stride = (long)((16 + 2 * n + 15) & ~15ll);
+        if (rad_tensor_numel(cond_on) < rows ||
+            rad_tensor_numel(cond_tbl) < (long long)cond_slots * cond_stride ||
+            rad_tensor_numel(cond_state) < 2LL * 256 * cond_slots)
+            return R4D_NO(RAD_E_SHAPE);
         const int prc = R4D_EMIT(stream, hc_cond_probe_kernel, dim3((unsigned)rows), dim3(kThreads), 0,
                                  (const unsigned short*)h->data, (const int32_t*)cond_on->data,
                                  (const float*)cond_tbl->data, (float*)cond_state->data,
@@ -6762,19 +6767,35 @@ extern "C" int r4d_rad_hc_cast_route(const RadArgs* a, RadStream stream) {
     (void)r4d_geti(a, "ood_rank", &ood_rank);
     (void)r4d_geti(a, "ood_whiten_mode", &ood_whiten);
     (void)r4d_geti(a, "router_full_stream", &router_full);
-    if (ood_whiten < 0 || ood_whiten > 2) return R4D_NO(RAD_E_SHAPE);
+    if (n_routes < 1 || max_slots < 1 || ood_rank < 0 || ood_whiten < 0 || ood_whiten > 2)
+        return R4D_NO(RAD_E_SHAPE);
+    if (rad_tensor_numel(on) < rows || rad_tensor_numel(seq) < max_slots)
+        return R4D_NO(RAD_E_SHAPE);
     const float min_margin     = (float)r4d_getf(a, "min_margin", 0.0);
     const float soft_margin    = (float)r4d_getf(a, "soft_margin", 0.0);
     const float top2_min_score = (float)r4d_getf(a, "top2_min_score", 0.0);
+    const long long rw = (router_full != 0 && hc > 1) ? (hc * n) : n;
+    const long long ood_extra = (ood_rank > 0 || ood_whiten > 0)
+        ? (1 + ood_rank * rw + (ood_whiten > 0 ? rw : 0)) : 0;
+    const long long rtbl_need = (ood_rank > 0 || ood_whiten > 0)
+        ? ((1 + n_routes) * rw + 2 * n_routes + ood_extra)
+        : (top2_min_score > 0.0f && n_routes >= 2)
+            ? ((1 + n_routes) * rw + 2 * n_routes)
+            : ((1 + n_routes) * rw + n_routes);
+    if (rad_tensor_numel(rtbl) < rtbl_need)
+        return R4D_NO(RAD_E_SHAPE);
     int32_t* tok_ptr = nullptr;
     int tok_cap = 0;
+    int seq_slots = (int)max_slots;
     if (tok) {
         R4D_DT(tok, RAD_I32);
         tok_ptr = (int32_t*)tok->data;
-        tok_cap = (tok->rank >= 1 && tok->shape[0] > 0) ? (int)tok->shape[0] : 0;
+        tok_cap = (int)rad_tensor_numel(tok);
+        if (seq_slots > 256) seq_slots = 256;
     } else if (max_slots > 256) {
         tok_ptr = (int32_t*)seq->data + 256;
         tok_cap = (int)(max_slots - 256);
+        seq_slots = 256;
     }
     float* ood_ptr = nullptr;
     int ood_cap = 0;
@@ -6787,7 +6808,7 @@ extern "C" int r4d_rad_hc_cast_route(const RadArgs* a, RadStream stream) {
                     (const unsigned short*)h->data, (const float*)rtbl->data,
                     (const int32_t*)on->data, (int32_t*)seq->data, tok_ptr, ood_ptr,
                     (long)rows, (long)n, (int)hc, (long)hrow,
-                    (int)n_routes, (int)max_slots, tok_cap, ood_cap, (int)ood_rank,
+                    (int)n_routes, seq_slots, tok_cap, ood_cap, (int)ood_rank,
                     (int)ood_whiten, (int)(router_full != 0),
                     min_margin, soft_margin, top2_min_score);
 }
@@ -6818,23 +6839,36 @@ extern "C" int r4d_rad_hc_cast_add(const RadArgs* a, RadStream stream) {
     (void)r4d_geti(a, "inject_mode", &inject_mode);
     (void)r4d_geti(a, "layer_idx", &layer_idx);
     (void)r4d_geti(a, "n_gates", &n_gates);
+    if (n_routes < 1 || n_experts < 1 || max_slots < 1 || n_gates < 0 || n_gates > 4)
+        return R4D_NO(RAD_E_SHAPE);
+    if (rad_tensor_numel(on) < rows || rad_tensor_numel(seq) < max_slots ||
+        rad_tensor_numel(rmap) < n_routes * 3)
+        return R4D_NO(RAD_E_SHAPE);
     const float target_proj = (float)r4d_getf(a, "target_proj", 0.0);
     const int32_t* tok_ptr = nullptr;
     int tok_cap = 0;
+    int seq_slots = (int)max_slots;
     if (tok) {
         R4D_DT(tok, RAD_I32);
         tok_ptr = (const int32_t*)tok->data;
-        tok_cap = (tok->rank >= 1 && tok->shape[0] > 0) ? (int)tok->shape[0] : 0;
+        tok_cap = (int)rad_tensor_numel(tok);
+        if (seq_slots > 256) seq_slots = 256;
     } else if (max_slots > 256) {
         tok_ptr = (const int32_t*)seq->data + 256;
         tok_cap = (int)(max_slots - 256);
+        seq_slots = 256;
     }
     const float* gu_ptr = nullptr;
     const float* gt_ptr = nullptr;
+    int gu_cap = 0;
     if (n_gates > 0 && gu && gtbl) {
         R4D_DT(gu, RAD_F32); R4D_DT(gtbl, RAD_F32);
-        gu_ptr = (const float*)gu->data;
-        gt_ptr = (const float*)gtbl->data;
+        if (rad_tensor_numel(gtbl) < 80) return R4D_NO(RAD_E_SHAPE);
+        gu_cap = (int)(rad_tensor_numel(gu) / n_gates);
+        if (gu_cap > 0) {
+            gu_ptr = (const float*)gu->data;
+            gt_ptr = (const float*)gtbl->data;
+        }
     }
     const long long dir_nel = rad_tensor_numel(dir);
     const bool per_stream = (hc > 1 && dir_nel == n_experts * hc * n);
@@ -6847,8 +6881,8 @@ extern "C" int r4d_rad_hc_cast_add(const RadArgs* a, RadStream stream) {
                     (const int32_t*)rmap->data, (const int32_t*)seq->data, tok_ptr,
                     (const int32_t*)on->data, gu_ptr, gt_ptr,
                     (long)rows, (long)n, (int)hc, (long)hrow, dir_e_stride, dir_s_stride, rmap_nel,
-                    (int)n_routes, (int)n_experts, (int)max_slots, tok_cap, (int)post_router,
-                    (int)inject_mode, target_proj, (int)layer_idx, (int)n_gates);
+                    (int)n_routes, (int)n_experts, seq_slots, tok_cap, (int)post_router,
+                    (int)inject_mode, target_proj, (int)layer_idx, (int)n_gates, gu_cap);
 }
 
 enum { HCTG_H = 0, HCTG_GTBL, HCTG_ON, HCTG_STATE, HCTG_SCORES, HCTG_U };
@@ -6870,6 +6904,10 @@ extern "C" int r4d_rad_hc_token_gate_eval(const RadArgs* a, RadStream stream) {
     (void)r4d_geti(a, "n_gates", &n_gates);
     (void)r4d_geti(a, "max_slots", &max_slots);
     if (n_gates < 1 || n_gates > 4 || max_slots < 1 || max_slots > 256) return R4D_NO(RAD_E_SHAPE);
+    if (rad_tensor_numel(on) < rows || rad_tensor_numel(gtbl) < 80 + (1 + n_gates) * n ||
+        rad_tensor_numel(gstate) < max_slots * n_gates * 2 ||
+        rad_tensor_numel(rscores) < rows * n_gates || rad_tensor_numel(ru) < rows * n_gates)
+        return R4D_NO(RAD_E_SHAPE);
     const int rc1 = R4D_EMIT(stream, hc_token_gate_score_kernel, dim3((unsigned)rows), dim3(kThreads), 0,
                              (const unsigned short*)h->data, (const float*)gtbl->data,
                              (const int32_t*)on->data, (float*)rscores->data, (float*)ru->data,
@@ -7209,10 +7247,12 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
         const char* e = std::getenv("RADIANCE_HC_WREAD_FORMG");
         return !(e && e[0] == '0' && !e[1]);
     }();
-    static const bool hc_ta24_on = [] {
+    static const int hc_ta24_env = [] {
         const char* e = std::getenv("RADIANCE_HC_TA24");
-        return !(e && e[0] == '0' && !e[1]);
+        if (!e || !e[0]) return -1;
+        return (e[0] == '0' && !e[1]) ? 0 : 1;
     }();
+    const bool hc_ta24_on = hc_ta24_env >= 0 ? (hc_ta24_env != 0) : f8;
     const bool fuses = f8 && hc == 4 && (n == 10LL * kThreads || n == 8LL * kThreads);
     /* Validate injp early so Form G-WR can decide before hcg_ctr setup. */
     long long iprow = 0;
@@ -7229,7 +7269,8 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
                            && n == 8LL * kThreads && lr == 256 && rows >= 1 && rows <= kFusedMaxRows
                            && injw && inj && inj->data != injp->data && x->data != h->data
                            && g_hc_decode_form == 0 && (hrow % 2) == 0 && (xrow % 2) == 0
-                           && (((uintptr_t)h->data & 3u) == 0u) && ubytes >= rows * HN * 2;
+                           && (((uintptr_t)h->data & 3u) == 0u)
+                           && (((uintptr_t)x->data & 3u) == 0u) && ubytes >= rows * HN * 2;
     /* Decode forms G (one to eight rows) and S (9..16) at n=2560 or n=2048 with the inject gains:
      * kernel A' as (tile, stream) blocks, its partials after `fixed` and its tile counters behind the
      * fused form's, then kernel B3. They take these rows from the fused grid and the tiled read. */
@@ -7256,7 +7297,8 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
     const bool hcg = hcg_ctr != nullptr;
     /* Kernel B3 for forms G and S at lr 320 or 256, a single row group; else the up-mix. */
     const bool hcw = hcg && (lr == 320 || lr == 256) && rows <= 16 && (rows <= 8 || hcs) && (n % 128) == 0
-                     && (hrow % 2) == 0 && (xrow % 2) == 0;
+                     && (hrow % 2) == 0 && (xrow % 2) == 0
+                     && (((uintptr_t)h->data & 3u) == 0u) && (((uintptr_t)x->data & 3u) == 0u);
     const bool hcg_wr = hcg_wr_ok && hcg && hcw;
     const bool tiled  = can_tile && !hcg && rows >= (fuses ? kFusedMaxRows + 1 : kDecMinRows);
     /* hc_write_read: the write rides Form G-WR + B3-WR (hcg_wr), or kernel A's E4M3 form
@@ -7426,8 +7468,9 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
      * 18.6 us) is a sharp optimum: ta 5 (65 blocks) is +50%, ta 3 (108) +76%, while ta 11-24 sit
      * within 1.7 us of each other. Performance is not smooth in block count, so leave ta at 4. */
     while (ta > 4 && ((lr + ta - 1) / ta) * rows < 2 * want_wg()) ta >>= 1;
-    /* At 4..8 verify rows with lr <= 256 on 64-CU gfx1201, ta=16 spawns (16+1)*4=68 blocks,
-     * spilling 4 blocks into a 2nd wave. ta=24 spawns (11+1)*4=48..96 blocks cleanly. */
+    /* Live 2x R9700 empirical A/B: on BF16 HC containers (!f8), ta=24 drops 68->48 blocks on
+     * 64 CUs and regresses c=1 by -0.72%..-0.78% (+55-61 us/step). hc_ta24_on defaults OFF for
+     * !f8 (explicit opt-in via RADIANCE_HC_TA24=1) and ON for f8 (opt-out via =0). */
     if (hc_ta24_on && rows >= 4 && lr <= 256 && ta == 16) ta = 24;
 
     /* The preloaded prologue at the shapes it is instantiated for (hc 4, n 2560 -> PER 10,

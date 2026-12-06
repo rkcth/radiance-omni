@@ -2231,7 +2231,7 @@ int bw_shape_lora_shrink(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     o.t_idx({ M }, M > 1 ? (S + 1) : S, -1, 0);
     o.t(RAD_BF16, { S, R, K });
     o.t(RAD_F32,  { M, R });
-    o.skip(); /* optional r_scale [S, R] f32 */
+    o.t(RAD_F32,  { S, R }); /* optional r_scale [S, R] f32 */
     return o.finish(operand, out);
 }
 

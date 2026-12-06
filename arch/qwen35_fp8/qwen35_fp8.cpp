@@ -1213,12 +1213,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         LayerFold f = layer_fold(g, l, m.n_main, m.tap_layer, m.n_taps, m.op_embed_ar != 0);
         if ((m.b_proj_on || m.b_cast_on) && ctx->cvec) {
             auto layer_steered = [&](int64_t ly) {
-                if (ly <= 0 || ly >= ctx->cvec->n_layers) return false;
-                if (m.b_proj_on && ctx->cvec->scales && ctx->cvec->scales[(size_t)ly] != 0.0f)
+                if (ly < 0 || ly >= m.n_main) return false;
+                if (m.b_proj_on && ly > 0 && ly < ctx->cvec->n_layers &&
+                    ctx->cvec->scales && ctx->cvec->scales[(size_t)ly] != 0.0f)
                     return true;
                 if (m.b_cast_on && (ctx->cvec->cast_flags & 1u)) {
                     if (ly == ctx->cvec->cast_router_layer) return true;
                     if (ly >= ctx->cvec->cast_first && ly <= ctx->cvec->cast_last) return true;
+                    if (ctx->cvec->cast_flags & (1u << 28)) {
+                        const int64_t gate_layer_enc =
+                            (int64_t)(((uint64_t)ctx->cvec->cast_max_slots >> 53) & 0x3FFull);
+                        const int64_t gate_layer =
+                            gate_layer_enc > 0 ? gate_layer_enc : ctx->cvec->cast_router_layer;
+                        if (ly == gate_layer) return true;
+                    }
                 }
                 return false;
             };

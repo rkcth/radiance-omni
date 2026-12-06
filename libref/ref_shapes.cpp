@@ -503,11 +503,13 @@ SHAPE_FN(hc_cast_route) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M  = G("M"), n = G("n");
     const int64_t hc = GD("hc", 1), R = GD("n_routes", 1), S = GD("max_slots", 256);
-    const int64_t ood_r = G("ood_rank"), rfs = G("router_full_stream");
+    const int64_t ood_r = G("ood_rank"), ood_w = G("ood_whiten_mode"), rfs = G("router_full_stream");
+    if (R <= 0 || ood_r < 0 || ood_w < 0) return RAD_E_UNSUPPORTED;
     const int64_t rw = (rfs != 0 && hc > 1) ? (hc * n) : n;
+    const int64_t ood_extra = (ood_r > 0 || ood_w > 0) ? (1 + ood_r * rw + (ood_w > 0 ? rw : 0)) : 0;
     Opd o;
     o.t(D, { M, hc * n })
-     .f32({ (1 + R) * rw + 2 * R + (ood_r > 0 ? (1 + ood_r * rw) : 0) })
+     .f32({ (1 + R) * rw + 2 * R + ood_extra })
      .i32({ M }).i32({ S });
     o.skip();
     o.skip();

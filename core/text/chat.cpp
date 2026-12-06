@@ -388,20 +388,21 @@ static bool split_inkling_media(std::string* prompt,
                                 std::vector<std::pair<size_t, size_t>>* spans = nullptr) {
     static const std::string kText = "<|content_text|>", kEnd = "<|end_message|>",
                              kHead = "<|message_", kMarker = "<__media__>";
-    auto in_spans = [&](size_t b, size_t e) -> bool {
-        if (!spans || spans->empty()) return false;
+    auto overlapping_span = [&](size_t b, size_t e) -> const std::pair<size_t, size_t>* {
+        if (!spans || spans->empty()) return nullptr;
         auto it = std::lower_bound(spans->begin(), spans->end(), b,
                                    [](const std::pair<size_t, size_t>& s, size_t p) {
                                        return s.second <= p;
                                    });
-        return it != spans->end() && it->first < e;
+        return (it != spans->end() && it->first < e) ? &(*it) : nullptr;
     };
     auto find_outside = [&](const std::string& needle, size_t from) -> size_t {
         for (size_t p = from; ; ) {
             const size_t at = prompt->find(needle, p);
             if (at == std::string::npos) return std::string::npos;
-            if (!in_spans(at, at + needle.size())) return at;
-            p = at + 1;
+            const auto* sp = overlapping_span(at, at + needle.size());
+            if (!sp) return at;
+            p = std::max(at + 1, sp->second);
         }
     };
     auto rfind_outside = [&](const std::string& needle, size_t from) -> size_t {
@@ -409,9 +410,11 @@ static bool split_inkling_media(std::string* prompt,
         for (;;) {
             const size_t at = prompt->rfind(needle, p);
             if (at == std::string::npos) return std::string::npos;
-            if (!in_spans(at, at + needle.size())) return at;
-            if (at == 0) return std::string::npos;
-            p = at - 1;
+            const auto* sp = overlapping_span(at, at + needle.size());
+            if (!sp) return at;
+            const size_t next = (sp->first < at) ? sp->first : at;
+            if (next == 0) return std::string::npos;
+            p = next - 1;
         }
     };
     bool moved = false;

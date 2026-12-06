@@ -1053,6 +1053,8 @@ int ar_rmsnorm_init_impl(const RadParam* p, int n_p, int rank, int world, int ho
     if (M <= 0 || K <= 0 || (K % 8) != 0 || M > LLONG_MAX / K) return RAD_E_SHAPE;
     const int dt = parse_dtype_code(pgets(p, n_p, "dtype"));
     if (dt != 0) return RAD_E_DTYPE;
+    const long long wire = pgeti_hi(p, n_p, "wire", 0);
+    if (wire != 0) return RAD_E_UNSUPPORTED;
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
     BwArInst* in = nullptr;
     const int rc = acquire_inst(CacheKey{ group, rank, world, 0 /* bf16 */, static_cast<int64_t>(M * K), host }, &in);
@@ -1148,6 +1150,7 @@ int bw_rad_all_reduce_twoshot(const RadArgs* a, RadStream s) {
 int bw_rad_ar_rmsnorm(const RadArgs* a, RadStream s) {
     const auto* in = static_cast<const BwArInst*>(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
+    if (rad_args_geti_or(a, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
     if (in->dtype != 0) return RAD_E_DTYPE;
 
     const RadTensor* x   = rad_arg_in(a, 0);

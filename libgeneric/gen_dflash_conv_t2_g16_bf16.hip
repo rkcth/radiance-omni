@@ -63,19 +63,23 @@ static int dflash_conv_launch(const void* x, const void* delta, const void* base
   const int vpr = H / DFC_VEC;
   dim3 grid((vpr + DFC_THREADS - 1) / DFC_THREADS, T), blk(DFC_THREADS);
   if (taps == 4) {
-    hipLaunchKernelGGL((chain && T <= 64 ? r4dchain_dflash_conv<4, 16>
-                                         : gen_dflash_conv_kernel<4, 16>),
-                       grid, blk, 0, (hipStream_t)stream,
-                       (const gen_u16*)x, (const gen_u16*)delta, (const gen_u16*)base,
-                       (gen_u16*)out, H, dpitch, NG, vpr, block_size - 1);
-  } else {
-    hipLaunchKernelGGL((chain && T <= 64 ? r4dchain_dflash_conv<2, 16>
-                                         : gen_dflash_conv_kernel<2, 16>),
-                       grid, blk, 0, (hipStream_t)stream,
-                       (const gen_u16*)x, (const gen_u16*)delta, (const gen_u16*)base,
-                       (gen_u16*)out, H, dpitch, NG, vpr, block_size - 1);
+    if (chain && T <= 64) {
+      return gen_emit(stream, r4dchain_dflash_conv<4, 16>, grid, blk, 0u,
+                      (const gen_u16*)x, (const gen_u16*)delta, (const gen_u16*)base,
+                      (gen_u16*)out, H, dpitch, NG, vpr, block_size - 1);
+    }
+    return gen_emit(stream, gen_dflash_conv_kernel<4, 16>, grid, blk, 0u,
+                    (const gen_u16*)x, (const gen_u16*)delta, (const gen_u16*)base,
+                    (gen_u16*)out, H, dpitch, NG, vpr, block_size - 1);
   }
-  return (int)hipGetLastError();
+  if (chain && T <= 64) {
+    return gen_emit(stream, r4dchain_dflash_conv<2, 16>, grid, blk, 0u,
+                    (const gen_u16*)x, (const gen_u16*)delta, (const gen_u16*)base,
+                    (gen_u16*)out, H, dpitch, NG, vpr, block_size - 1);
+  }
+  return gen_emit(stream, gen_dflash_conv_kernel<2, 16>, grid, blk, 0u,
+                  (const gen_u16*)x, (const gen_u16*)delta, (const gen_u16*)base,
+                  (gen_u16*)out, H, dpitch, NG, vpr, block_size - 1);
 }
 
 // ============================================================== the plugin ABI entry points
@@ -90,6 +94,7 @@ extern "C" int gen_rad_dflash_conv(const RadArgs* a, RadStream s) {
     const RadTensor* bs = gen_opt(a, DC_BASE);
     const RadTensor* o  = gen_opt(a, DC_OUT);
     if (!x || !d || !bs || !o) return GEN_NO(RAD_E_INVAL);
+    GEN_DT(x, RAD_BF16); GEN_DT(d, RAD_BF16); GEN_DT(bs, RAD_BF16); GEN_DT(o, RAD_BF16);
     if (x->rank != 2 || o->rank != 2 || d->rank < 2) return GEN_NO(RAD_E_SHAPE);
     if (!gen_contig(x) || !gen_contig(o) || !gen_contig(bs)) return GEN_NO(RAD_E_STRIDE);
 
@@ -98,7 +103,7 @@ extern "C" int gen_rad_dflash_conv(const RadArgs* a, RadStream s) {
 
     const long long T = x->shape[0];
     const long long H = x->shape[1];
-    if (o->shape[0] != T || o->shape[1] != H) return GEN_NO(RAD_E_SHAPE);
+    if (T < 0 || H <= 0 || o->shape[0] != T || o->shape[1] != H) return GEN_NO(RAD_E_SHAPE);
 
     /* delta is a slice of the [T, 2, taps, NG] projection: its row pitch (from stride[0]) is
      * 2*taps*NG, not the slice width. */
@@ -109,14 +114,18 @@ extern "C" int gen_rad_dflash_conv(const RadArgs* a, RadStream s) {
     const int group = (int)gen_geti_or(a, "group_size", 16);
     const int NG    = (int)gen_geti_or(a, "NG", 0);
     const int bsz   = (int)gen_geti_or(a, "block_size", 0);
-    if (NG <= 0 || bsz <= 0) return GEN_NO(RAD_E_INVAL);
+    if (NG <= 0 || bsz <= 0 || (taps != 2 && taps != 4) || group != 16) return GEN_NO(RAD_E_INVAL);
     /* The kernel masks with block_size-1, so block_size must be a power of two; a row constraint
      * cannot express that, so it is checked here. */
     if (bsz & (bsz - 1)) return GEN_NO(RAD_E_INVAL);
     if (dpitch != 2LL * taps * NG) return GEN_NO(RAD_E_STRIDE);
+    if (gen_numel(bs) < (long long)taps * H || d->shape[0] < T ||
+        (T > 0 && gen_numel(d) < (T - 1) * dpitch + (long long)taps * NG))
+        return GEN_NO(RAD_E_SHAPE);
 
-    return GEN_RAW(dflash_conv_launch(x->data, d->data, bs->data, o->data, (int)T,
+    const int rc = dflash_conv_launch(x->data, d->data, bs->data, o->data, (int)T,
                                       (int)H, (int)dpitch, NG, taps, group, bsz, s,
-                                      gen_geti_or(a, "chain", 0) != 0));
+                                      gen_geti_or(a, "chain", 0) != 0);
+    return rc == RAD_OK ? RAD_OK : GEN_NO(rc < 0 ? rc : RAD_E_DEVICE);
 }
 

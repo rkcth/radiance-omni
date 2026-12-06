@@ -241,8 +241,10 @@ int Engine::step_state_init() {
             rad_dev_alloc(kCastMaxSeqSlots * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
         float* oh = static_cast<float*>(
             rad_dev_alloc(kCastMaxSeqSlots * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED));
-        if (!ds && rh && oh && rad_stream_create(&ds, 0) >= 0)
-            owned = true;
+        if (!ds && rh && oh) {
+            if (rad_stream_create(&ds, 0) >= 0) owned = true;
+            else ds = nullptr;
+        }
         if (rh && oh && ds &&
             rad_event_create_local(&er) >= 0 && rad_event_create(&ed) >= 0) {
             d2h_stream_       = ds;
@@ -286,6 +288,8 @@ void Engine::step_state_fini() {
     if (tok_end_) rad_event_destroy(tok_end_);
     tok_end_ = nullptr;
     if (!ranks_.empty() && ranks_[0]) (void)rad_dev_set(ranks_[0]->device);
+    if (!cast_route_pending_.empty() && cast_d2h_done_)
+        (void)rad_event_sync(cast_d2h_done_);
     if (d2h_stream_) {
         (void)rad_stream_sync(d2h_stream_);
         if (d2h_stream_owned_) rad_stream_destroy(d2h_stream_);
@@ -905,7 +909,8 @@ int Engine::finish_serial_drafter(const StepOut& so) {
             const StepEntry& e = plan.e[i];
             if (so.first_row[i] < 0) continue;
             const StepSlot& S = slots_host_[e.card];   /* in range: the builder refuses others */
-            if (S.acc != so.accepted[i] || S.tok[0] != so.token[i]) {
+            const bool stop_cut = i < so.stop_cut.size() && so.stop_cut[i] != 0;
+            if (stop_cut ? (so.accepted[i] > S.acc) : (S.acc != so.accepted[i] || S.tok[0] != so.token[i])) {
                 RAD_ERR("drafter '%s': the card accepted %d draft(s) ending in token %d for "
                         "sequence %llu and the host %d ending in %d; the draft passes ran from "
                         "the card's", drafter_.name, S.acc, S.tok[0],
@@ -1297,7 +1302,8 @@ int Engine::finish_block_drafter(const StepOut& so) {
             const StepEntry& e = plan.e[i];
             if (so.first_row[i] < 0) continue;
             const StepSlot& S = slots_host_[e.card];   /* in range: the builder refuses others */
-            if (S.acc != so.accepted[i] || S.tok[0] != so.token[i]) {
+            const bool stop_cut = i < so.stop_cut.size() && so.stop_cut[i] != 0;
+            if (stop_cut ? (so.accepted[i] > S.acc) : (S.acc != so.accepted[i] || S.tok[0] != so.token[i])) {
                 RAD_ERR("drafter '%s': the card accepted %d draft(s) ending in token %d for "
                         "sequence %llu and the host %d ending in %d; the query pass ran from the "
                         "card's", drafter_.name, S.acc, S.tok[0], (unsigned long long)e.seq,

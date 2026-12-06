@@ -293,7 +293,7 @@ __global__ __launch_bounds__(256, 4) void bw_rmsnorm_had_quant_i8g_kernel(
  *                                                                       & gate_had_quant_i8g */
 
 /* Unified kernel for packed [gate|up] (`x_sep == nullptr`) and separate (`x_sep != nullptr`).
- * act: 0=silu, 1=sigmoid, 2=none, 3=swiglu_clamped(limit). */
+ * act: 0=silu, 1=sigmoid, 2=none, 3=swiglu_clamped(limit), 4=situ(gcap, ucap). */
 template <int kHalves>
 __global__ __launch_bounds__(128, 6) void bw_gate_had_quant_i8g_kernel(
     const void* __restrict__ ga, bw::TensorView gav,
@@ -301,8 +301,8 @@ __global__ __launch_bounds__(128, 6) void bw_gate_had_quant_i8g_kernel(
     int8_t* __restrict__ q, bw::TensorView qv,
     void* __restrict__ s, bw::TensorView sv,
     void* __restrict__ ob, bw::TensorView obv,
-    int64_t rows, int64_t n, int act, float limit, uint32_t act_dt,
-    bool ga_vec4, bool x_vec4, bool ob_vec4, bool q_vec4) {
+    int64_t rows, int64_t n, int act, float limit, float gcap, float ucap, int64_t x_groups,
+    uint32_t act_dt, bool ga_vec4, bool x_vec4, bool ob_vec4, bool q_vec4) {
     constexpr int64_t kGroup = 128 * kHalves;
     const int64_t ngrp = n / kGroup;
     const int64_t wid  = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
@@ -311,8 +311,10 @@ __global__ __launch_bounds__(128, 6) void bw_gate_had_quant_i8g_kernel(
 
     const int64_t r   = wid / ngrp;
     const int64_t gi  = wid % ngrp;
+    const int64_t xk  = (x_groups > 1) ? (n / x_groups) : n;
     const int64_t gb  = bw::rowoff(gav, r, x_sep ? n : 2 * n), gs = bw::laststride(gav);
-    const int64_t xb  = x_sep ? bw::rowoff(xv, r, n) : 0, xs = x_sep ? bw::laststride(xv) : 1;
+    const int64_t xb  = (x_sep && x_groups <= 1) ? bw::rowoff(xv, r, n) : 0;
+    const int64_t xs  = x_sep ? bw::laststride(xv) : 1;
     const int64_t qb  = bw::rowoff(qv, r, n), qs = bw::laststride(qv);
     const int64_t obb = ob ? bw::rowoff(obv, r, n) : 0, obs = ob ? bw::laststride(obv) : 1;
 
@@ -324,8 +326,18 @@ __global__ __launch_bounds__(128, 6) void bw_gate_had_quant_i8g_kernel(
         const int64_t c0 = gi * kGroup + h * 128 + lane * 4;
         float g4[4], u4[4];
         bw_ld4_bf16_or_dt(ga, gav, gb, gs, c0, ga_vec4, g4);
-        if (x_sep) bw_ld4_bf16_or_dt(x_sep, xv, xb, xs, c0, x_vec4, u4);
-        else       bw_ld4_bf16_or_dt(ga, gav, gb, gs, n + c0, ga_vec4, u4);
+        if (x_sep) {
+            if (x_groups > 1) {
+                const int64_t xg  = c0 / xk;
+                const int64_t xc0 = c0 - xg * xk;
+                const int64_t xbg = bw::rowoff(xv, xg * rows + r, xk);
+                bw_ld4_bf16_or_dt(x_sep, xv, xbg, xs, xc0, x_vec4, u4);
+            } else {
+                bw_ld4_bf16_or_dt(x_sep, xv, xb, xs, c0, x_vec4, u4);
+            }
+        } else {
+            bw_ld4_bf16_or_dt(ga, gav, gb, gs, n + c0, ga_vec4, u4);
+        }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             float g = g4[j], u = u4[j], prod;
@@ -338,6 +350,10 @@ __global__ __launch_bounds__(128, 6) void bw_gate_had_quant_i8g_kernel(
                 if (u > limit)  u = limit;
                 if (u < -limit) u = -limit;
                 prod = bw_silu_f(g) * u;
+            } else if (act == 4) {
+                const float ga_c = (gcap > 0.0f) ? (gcap * tanhf(g / gcap)) : g;
+                const float up_c = (ucap > 0.0f) ? (ucap * tanhf(u / ucap)) : u;
+                prod = (ga_c * bw_sigmoid_f(g)) * up_c;
             } else {
                 prod = g * u;
             }
@@ -509,6 +525,7 @@ int parse_gate_act(const RadArgs* a, int dflt) {
     if (std::strcmp(act_s, "silu") == 0)    return 0;
     if (std::strcmp(act_s, "sigmoid") == 0) return 1;
     if (std::strcmp(act_s, "none") == 0)    return 2;
+    if (std::strcmp(act_s, "situ") == 0)    return 4;
     return -1;
 }
 
@@ -607,7 +624,7 @@ extern "C" int bw_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
 }
 
 static int bw_launch_gated_had_quant(const RadArgs* a, RadStream s, int act, float limit,
-                                     const char* tag) {
+                                     float gcap, float ucap, const char* tag) {
     const RadTensor* tgu = rad_arg_in(a, 0);
     const RadTensor* tq  = rad_arg_in(a, 1);
     const RadTensor* ts  = rad_arg_in(a, 2);
@@ -640,35 +657,36 @@ static int bw_launch_gated_had_quant(const RadArgs* a, RadStream s, int act, flo
             static_cast<int8_t*>(tq->data), bw::make_view(tq),
             ts->data, bw::make_view(ts),
             tob ? tob->data : nullptr, bw::make_view(tob),
-            rows, n, act, limit, act_dt, ga_vec4, false, ob_vec4, q_vec4);
+            rows, n, act, limit, gcap, ucap, 1, act_dt, ga_vec4, false, ob_vec4, q_vec4);
     } else {
         bw_gate_had_quant_i8g_kernel<1><<<grid, 128, 0, cs>>>(
             tgu->data, bw::make_view(tgu), nullptr, bw::TensorView{},
             static_cast<int8_t*>(tq->data), bw::make_view(tq),
             ts->data, bw::make_view(ts),
             tob ? tob->data : nullptr, bw::make_view(tob),
-            rows, n, act, limit, act_dt, ga_vec4, false, ob_vec4, q_vec4);
+            rows, n, act, limit, gcap, ucap, 1, act_dt, ga_vec4, false, ob_vec4, q_vec4);
     }
     return bw::check_cuda(cudaGetLastError());
 }
 
 extern "C" int bw_rad_gated_had_quant_i8g(const RadArgs* a, RadStream s) {
-    const double gcap = rad_args_getf_or(a, "gate_cap", 0.0);
-    const double ucap = rad_args_getf_or(a, "up_cap", 0.0);
-    if (gcap != 0.0 || ucap != 0.0) return RAD_E_UNSUPPORTED;
+    const float gcap = static_cast<float>(rad_args_getf_or(a, "gate_cap", 0.0));
+    const float ucap = static_cast<float>(rad_args_getf_or(a, "up_cap", 0.0));
+    if (!(gcap >= 0.0f) || !(ucap >= 0.0f) || !std::isfinite(gcap) || !std::isfinite(ucap))
+        return RAD_E_INVAL;
     const int act = parse_gate_act(a, 0);
     if (act < 0) return RAD_E_UNSUPPORTED;
-    return bw_launch_gated_had_quant(a, s, act, 0.0f, "bw_gated_had_quant_i8g");
+    if (act != 4 && (gcap != 0.0f || ucap != 0.0f)) return RAD_E_UNSUPPORTED;
+    return bw_launch_gated_had_quant(a, s, act, 0.0f, gcap, ucap, "bw_gated_had_quant_i8g");
 }
 
 extern "C" int bw_rad_swiglu_clamped_had_quant_i8g(const RadArgs* a, RadStream s) {
     const float limit = static_cast<float>(rad_args_getf_or(a, "limit", 7.0));
     if (!std::isfinite(limit) || limit <= 0.0f) return RAD_E_INVAL;
-    return bw_launch_gated_had_quant(a, s, 3, limit, "bw_swiglu_clamped_had_quant_i8g");
+    return bw_launch_gated_had_quant(a, s, 3, limit, 0.0f, 0.0f, "bw_swiglu_clamped_had_quant_i8g");
 }
 
 extern "C" int bw_rad_gate_had_quant_i8g(const RadArgs* a, RadStream s) {
-    if (rad_args_geti_or(a, "x_groups", 1) != 1) return RAD_E_UNSUPPORTED;
     const RadTensor* tg  = rad_arg_in(a, 0);
     const RadTensor* tx  = rad_arg_in(a, 1);
     const RadTensor* tq  = rad_arg_in(a, 2);
@@ -679,20 +697,28 @@ extern "C" int bw_rad_gate_had_quant_i8g(const RadArgs* a, RadStream s) {
 
     const int64_t n = rad_args_geti_or(a, "n", rad_tensor_lastdim(tx));
     const int64_t g = rad_args_geti_or(a, "group", 128);
-    if (n <= 0 || (g != 128 && g != 256) || (n % g) != 0) return RAD_E_SHAPE;
-    const int64_t rows = bw::tensor_rows_for(tx, n);
+    const int64_t x_groups = rad_args_geti_or(a, "x_groups", 1);
+    if (n <= 0 || (g != 128 && g != 256) || (n % g) != 0 || x_groups < 1 || (n % x_groups) != 0)
+        return RAD_E_SHAPE;
+    const int64_t xk = n / x_groups;
+    if (x_groups > 1 && (xk % g) != 0) return RAD_E_SHAPE;
+    const int64_t x_nel = rad_tensor_numel(tx);
+    if ((x_nel % n) != 0) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
     const int64_t ngrp = n / g;
     if (rows <= 0 || rad_tensor_numel(tg) < rows * n || rad_tensor_numel(tq) < rows * n ||
         rad_tensor_numel(ts) < rows * ngrp)
         return RAD_E_SHAPE;
+    if (x_groups > 1 && (tx->rank != 2 || tx->shape[0] != x_groups * rows || tx->shape[1] != xk))
+        return RAD_E_SHAPE;
     if (tob && rad_tensor_numel(tob) < rows * n) return RAD_E_SHAPE;
 
     const int act = parse_gate_act(a, 0);
-    if (act < 0) return RAD_E_UNSUPPORTED;
+    if (act < 0 || act == 4) return RAD_E_UNSUPPORTED;
     const uint32_t act_dt = parse_act_dt(rad_args_gets_or(a, "dtype", "bf16"));
 
     const bool ga_vec4 = is_bf16_vec4_ok(tg, n);
-    const bool x_vec4  = is_bf16_vec4_ok(tx, n);
+    const bool x_vec4  = is_bf16_vec4_ok(tx, xk);
     const bool ob_vec4 = tob ? is_bf16_vec4_ok(tob, n) : false;
     const bool q_vec4  = is_i8_vec4_ok(tq, n);
 
@@ -707,14 +733,14 @@ extern "C" int bw_rad_gate_had_quant_i8g(const RadArgs* a, RadStream s) {
             static_cast<int8_t*>(tq->data), bw::make_view(tq),
             ts->data, bw::make_view(ts),
             tob ? tob->data : nullptr, bw::make_view(tob),
-            rows, n, act, 0.0f, act_dt, ga_vec4, x_vec4, ob_vec4, q_vec4);
+            rows, n, act, 0.0f, 0.0f, 0.0f, x_groups, act_dt, ga_vec4, x_vec4, ob_vec4, q_vec4);
     } else {
         bw_gate_had_quant_i8g_kernel<1><<<grid, 128, 0, cs>>>(
             tg->data, bw::make_view(tg), tx->data, bw::make_view(tx),
             static_cast<int8_t*>(tq->data), bw::make_view(tq),
             ts->data, bw::make_view(ts),
             tob ? tob->data : nullptr, bw::make_view(tob),
-            rows, n, act, 0.0f, act_dt, ga_vec4, x_vec4, ob_vec4, q_vec4);
+            rows, n, act, 0.0f, 0.0f, 0.0f, x_groups, act_dt, ga_vec4, x_vec4, ob_vec4, q_vec4);
     }
     return bw::check_cuda(cudaGetLastError());
 }

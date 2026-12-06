@@ -4164,12 +4164,12 @@ struct TwoLayers {
     Fixture f;
     Plan plan;
     HeatEngine h;
-    int build(int res0, int res1) {
+    int build(int res0, int res1, HeatParams hp = HeatParams{}) {
         build_moe_grid(f, 2, 8, 1 * MiB);
         Config c = make_config("expert_tiered", 12, 64);
         PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
         RAD_TRY(Planner(in).plan(&plan));
-        RAD_TRY(h.init(plan, HeatParams{}));
+        RAD_TRY(h.init(plan, hp));
         /* Residency as asked: the first `res` experts of each layer. */
         for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) {
             const MoveUnit& mu = plan.units[(size_t)u];
@@ -5529,6 +5529,9 @@ TEST(layer_stager_rolls_back_earlier_units_on_partial_start_failure) {
     sc.stride = align_up(kUnitBytes, RAD_ALIGN_UNIT);
     sc.n_stage = 2;
     p.classes.push_back(sc);
+    SlabClass sc2 = sc;
+    sc2.name = "dense2";
+    p.classes.push_back(sc2);
 
     auto add_unit = [&](rad_weight w, int32_t layer, uint32_t access, Tier tier, Site site,
                         int32_t klass, int32_t op) {
@@ -5550,7 +5553,7 @@ TEST(layer_stager_rolls_back_earlier_units_on_partial_start_failure) {
     };
     add_unit(emb, -1, RAD_ACCESS_VOCAB, Tier::VRAM, Site::Device, -1, 0);
     add_unit(w0, 0, RAD_ACCESS_PER_TOKEN, Tier::HostPinned, Site::DeviceStaged, 0, 1);
-    add_unit(w1, 0, RAD_ACCESS_PER_TOKEN, Tier::VRAM, Site::DeviceStaged, 0, 2);
+    add_unit(w1, 0, RAD_ACCESS_PER_TOKEN, Tier::VRAM, Site::DeviceStaged, 1, 2);
 
     Mover m;
     MoverConfig mc;
@@ -5678,7 +5681,9 @@ TEST(heat_layer_floor_protects_thin_layer_from_demotion) {
      * Even if layer 1 holds the coldest expert (0 vs layer 0's 2.0), the victim comes from layer 0
      * rather than stripping layer 1 further. */
     TwoLayers t;
-    REQUIRE_EQ(t.build(6, 2), RAD_OK);
+    HeatParams hp{};
+    hp.layer_floor_frac = 0.80f;
+    REQUIRE_EQ(t.build(6, 2, hp), RAD_OK);
     for (int e = 0; e < 6; ++e) t.heat(0, e, 2.0f);
     t.heat(1, 7, 10.0f);
     Swap s;

@@ -117,7 +117,12 @@ def _read_str_f(f) -> str:
     return _read_exact(f, length).decode("utf-8")
 
 
-def _read_gguf_val_f(f, vtype: int):
+def _read_gguf_val_f(f, vtype: int, depth: int = 0, budget=None):
+    if budget is None:
+        budget = [1 << 22]
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise ValueError("GGUF metadata exceeds total parsed item budget")
     fmt_map = {
         0: ("<B", 1), 1: ("<b", 1), 2: ("<H", 2), 3: ("<h", 2),
         4: ("<I", 4), 5: ("<i", 4), 6: ("<f", 4), 7: ("<?", 1),
@@ -129,10 +134,12 @@ def _read_gguf_val_f(f, vtype: int):
     if vtype == 8:
         return _read_str_f(f)
     if vtype == 9:
+        if depth >= 4:
+            raise ValueError("GGUF array nesting depth exceeds limit (4)")
         et, cnt = struct.unpack("<IQ", _read_exact(f, 12))
         if cnt > (1 << 20):
             raise ValueError(f"GGUF array length out of bounds: {cnt}")
-        return [_read_gguf_val_f(f, et) for _ in range(cnt)]
+        return [_read_gguf_val_f(f, et, depth + 1, budget) for _ in range(cnt)]
     raise ValueError(f"unsupported GGUF value type {vtype}")
 
 
@@ -145,10 +152,11 @@ def read_odp_gguf_header(path: str):
         if n_kv > (1 << 20) or n_tensors > (1 << 20):
             raise ValueError(f"{path}: GGUF header counts out of bounds (n_kv={n_kv}, n_tensors={n_tensors})")
         kv = {}
+        budget = [1 << 22]
         for _ in range(n_kv):
             k = _read_str_f(f)
             vt = struct.unpack("<I", _read_exact(f, 4))[0]
-            kv[k] = _read_gguf_val_f(f, vt)
+            kv[k] = _read_gguf_val_f(f, vt, 0, budget)
         tensors = []
         for _ in range(n_tensors):
             name = _read_str_f(f)
@@ -159,9 +167,12 @@ def read_odp_gguf_header(path: str):
             ttype, toff = struct.unpack("<IQ", _read_exact(f, 12))
             tensors.append({"name": name, "dims": dims, "type": ttype, "offset": toff})
         off = f.tell()
-    align = int(kv.get("general.alignment", 32))
-    if align < 1 or (align & (align - 1)) != 0:
-        raise ValueError(f"{path}: GGUF general.alignment must be a positive power of 2, got {align}")
+    raw_align = kv.get("general.alignment", 32)
+    if isinstance(raw_align, bool) or not isinstance(raw_align, int):
+        raise ValueError(f"{path}: GGUF general.alignment must be an integer, got {raw_align!r}")
+    align = raw_align
+    if align < 1 or align > (1 << 20) or (align & (align - 1)) != 0:
+        raise ValueError(f"{path}: GGUF general.alignment must be a power of 2 in [1, 1<<20], got {align}")
     data_base = (off + align - 1) // align * align
     return kv, tensors, data_base
 
@@ -366,8 +377,15 @@ def convert(base_dir: str, odp_dir: str, dst_dir: str, variant: str, n_shards: i
                             f"on layer {l} (K must be a positive multiple of {QK_NVFP4})"
                         )
                     nbytes = (n_dim * (k_dim // QK_NVFP4)) * BLOCK_NVFP4_BYTES
-                    f.seek(data_base + int(t["offset"]))
-                    raw = np.frombuffer(f.read(nbytes), dtype=np.uint8)
+                    file_size = os.fstat(f.fileno()).st_size
+                    toff = int(t["offset"])
+                    if toff < 0 or data_base + toff + nbytes > file_size:
+                        raise SystemExit(
+                            f"odp_prefiller.py: tensor {tname} on layer {l} range "
+                            f"[{data_base + toff}, {data_base + toff + nbytes}) exceeds file size {file_size}"
+                        )
+                    f.seek(data_base + toff)
+                    raw = np.frombuffer(_read_exact(f, nbytes), dtype=np.uint8)
                     gscale = float(kv.get(f"odp.scale.{proj}", 1.0))
                     w_f32 = dequantize_nvfp4(raw, (n_dim, k_dim), gscale)
                     if kind == 0:

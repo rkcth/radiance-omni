@@ -20,7 +20,8 @@
 #include <arch/rad_block_gemma4_unified.h>
 #include <arch/rad_block_gemma4_vision.h>
 #include <arch/rad_gemma4_chat.h>
-#include <arch/rad_gemma4_dflash.h>
+#include <arch/rad_gemma4_common.h>
+#include <arch/rad_block_dflash1.h>
 #include <arch/rad_block_dflash2.h>
 #include "exl3_dense_op.h"   /* plugin/qwen35_exl3: the dense EXL3 projection helpers */
 #include "exl3i_moe_abi.h"   /* plugin/exl3import: the routed-expert ops' contract (moe_exl3_*) */
@@ -2785,11 +2786,11 @@ struct Model {
     /* z-lab's DFlash drafter (arch/common/rad_gemma4_dflash.h), declared only when the container
      * carries one and the deployment speculates: the trunk layers it taps, the [max_tok, taps x
      * n_embd] plane the taps fill, the block and its own KV group. */
-    enum { MAX_TAPS = gemma4::Dflash1::MAX_TAPS };
+    enum { MAX_TAPS = rad::arch::Dflash1::MAX_TAPS };
     int             n_taps = 0;
     int             tap_layer[MAX_TAPS] = {};
     rad_buf         b_dfsrc = 0;
-    gemma4::Dflash1 df{};
+    rad::arch::Dflash1 df{};
     rad_kvgroup     kv_draft = 0;
     bool            have_df = false;
     /* Or a DFlash2 drafter (arch/common/rad_block_dflash2.h): RedHatAI's speculators-format one
@@ -2869,8 +2870,8 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     /* A tree (m.tree, asked before the trunk) is `max_spec` nodes grown over the lattice of the
      * block the drafter was trained at, whatever its width: the block is the trained one and
      * --num-speculative-tokens counts nodes. */
-    if (m.tree && gemma4::dflash_block(meta) > 1) {
-        dc.block      = gemma4::dflash_block(meta);
+    if (m.tree && rad::arch::dflash_block(meta) > 1) {
+        dc.block      = rad::arch::dflash_block(meta);
         dc.tree_nodes = ctx->max_spec;
     }
     dc.taps     = df2_geti(meta, "conv_kernel_size", 2);
@@ -2910,7 +2911,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
     /* The query block must be a power of two (the convolution masks a row's position with
      * block_size - 1), and the depth the probe named is the trained one. */
-    const long long trained = gemma4::dflash_block(meta);
+    const long long trained = rad::arch::dflash_block(meta);
     if (dc.block < 2 || (dc.block & (dc.block - 1))) {
         fprintf(stderr, "radiance: gemma4: DFlash2's convolution masks the block position with "
                         "block_size - 1, so the query block must be a power of two; %d draft "
@@ -3273,9 +3274,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * serve speculates. The plane is declared here and written by an op declared inside each layer
      * it taps, because the buffer planner's liveness is declaration order (the tap below). */
     {
-        const int n = gemma4::dflash_kind(meta) == 2
+        const int n = rad::arch::dflash_kind(meta) == 2
             ? gemma4::dflash2_taps(meta, ctx, g.n_layer, m.tap_layer, Model::MAX_TAPS)
-            : gemma4::Dflash1::taps(meta, ctx, g.n_layer, m.tap_layer, Model::MAX_TAPS);
+            : rad::arch::Dflash1::taps(meta, ctx, g.n_layer, m.tap_layer, Model::MAX_TAPS);
         if (n < 0) return n;
         m.n_taps = n;
         if (n > 0)
@@ -3480,7 +3481,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * from this plugin's probe; rad_drafter_tree): asked of every layer's attention here, before
      * the drafter, and used only if every layer has it. Not where a layer reads another layer's
      * cache (KV sharing, Gemma 4 E2B/E4B): untested there. */
-    const bool tree_want = ctx->max_spec > 0 && m.n_taps > 0 && gemma4::dflash_kind(meta) == 2 &&
+    const bool tree_want = ctx->max_spec > 0 && m.n_taps > 0 && rad::arch::dflash_kind(meta) == 2 &&
                            kv_shared == 0 && ctx->draft_tree != 0;
     bool tree_all = tree_want;
 
@@ -3796,17 +3797,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         rad_note(b, "DFlash2 tree: no library serves tree attention for every layer here "
                     "(attn_paged_qrow_tree / attn_paged_tree); the drafter proposes a chain");
     m.tree = tree_all;
-    if (m.n_taps > 0 && gemma4::dflash_kind(meta) == 2) {
+    if (m.n_taps > 0 && rad::arch::dflash_kind(meta) == 2) {
         RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m));
     } else if (m.n_taps > 0) {
-        gemma4::Dflash1::Trunk t{};
+        rad::arch::Dflash1::Trunk t{};
         t.n_taps     = m.n_taps;
         t.escale     = gemma4::embed_scale(g.n_embd);
         t.src        = m.b_dfsrc;
         t.w_tok      = m.w_tok;
         t.tok_src    = nm.ckpt("model.language_model.embed_tokens.weight");
         t.base_layer = (int)m.n_main;
-        RAD_ARCH_TRY(gemma4::Dflash1::declare_drafter(b, meta, ctx, nm, g, t, &m.df, &m.kv_draft));
+        RAD_ARCH_TRY(rad::arch::Dflash1::declare_drafter(b, meta, ctx, nm, g, t, &m.df, &m.kv_draft));
         m.have_df = true;
     }
 
@@ -3818,9 +3819,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         int64_t head_groups = 0;
         if (has_assistant(meta))
             head_groups = meta_text_geti(meta, "num_hidden_layers", 0, "draft.") + 1;
-        else if (gemma4::dflash_kind(meta) == 1)
+        else if (rad::arch::dflash_kind(meta) == 1)
             head_groups = rad_meta_geti(meta, "draft.num_hidden_layers", 0);
-        else if (gemma4::dflash_kind(meta) == 2) {
+        else if (rad::arch::dflash_kind(meta) == 2) {
             char k[160];
             std::snprintf(k, sizeof k, "%snum_hidden_layers", drafter_layer_prefix(meta));
             head_groups = rad_meta_geti(meta, k, 0);

@@ -4468,6 +4468,7 @@ int Checkpoint::bailingmoe3_layouts() {
         s.owned     = std::move(v);
         s.data      = s.owned.data();
         s.bytes     = (int64_t)(s.owned.size() * sizeof(float));
+        owned_bytes_ += (size_t)s.bytes;
         index_.emplace(s.name, tensors_.size());
         tensors_.push_back(std::move(s));
         return RAD_OK;
@@ -4678,6 +4679,7 @@ int Checkpoint::qwen4exp_layouts() {
             s.owned_i64 = v;
             s.data      = s.owned_i64.data();
             s.bytes     = (int64_t)(s.owned_i64.size() * sizeof(int64_t));
+            owned_bytes_ += (size_t)s.bytes;
             index_.emplace(s.name, tensors_.size());
             tensors_.push_back(std::move(s));
         };
@@ -4703,6 +4705,7 @@ int Checkpoint::qwen4exp_layouts() {
         s.owned     = std::move(v);
         s.data      = s.owned.data();
         s.bytes     = (int64_t)(s.owned.size() * sizeof(float));
+        owned_bytes_ += (size_t)s.bytes;
         index_.emplace(s.name, tensors_.size());
         tensors_.push_back(std::move(s));
     };

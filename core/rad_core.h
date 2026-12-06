@@ -780,27 +780,39 @@ struct ReasoningSpan {
         close_len = 0;
         for (int i = 0; i < kReasoningMaxSeq; ++i) close_seq[i] = 0;
         clear_close_alts();
-        if (!seq || len <= 0) return;
+        if (!seq || len <= 0) {
+            if (update_single) close = -1;
+            return;
+        }
         const int n = len <= kReasoningMaxSeq ? len : kReasoningMaxSeq;
         for (int i = 0; i < n; ++i) {
-            if (seq[i] < 0) return;
+            if (seq[i] < 0) {
+                if (update_single) close = -1;
+                return;
+            }
             close_seq[i] = seq[i];
         }
         close_len = (uint8_t)n;
-        if (update_single && n == 1 && close < 0) close = seq[0];
+        if (update_single) close = (n == 1) ? seq[0] : -1;
     }
     void set_open_seq(const int32_t* seq, int len, bool update_single = true) {
         open_len = 0;
         for (int i = 0; i < kReasoningMaxSeq; ++i) open_seq[i] = 0;
         clear_open_alts();
-        if (!seq || len <= 0) return;
+        if (!seq || len <= 0) {
+            if (update_single) open = -1;
+            return;
+        }
         const int n = len <= kReasoningMaxSeq ? len : kReasoningMaxSeq;
         for (int i = 0; i < n; ++i) {
-            if (seq[i] < 0) return;
+            if (seq[i] < 0) {
+                if (update_single) open = -1;
+                return;
+            }
             open_seq[i] = seq[i];
         }
         open_len = (uint8_t)n;
-        if (update_single && n == 1 && open < 0) open = seq[0];
+        if (update_single) open = (n == 1) ? seq[0] : -1;
     }
     void copy_close_from(const ReasoningSpan& src, bool update_single = true) {
         const int cl = src.effective_close_len();
@@ -850,8 +862,8 @@ struct ReasoningCount {
                 /* the header before the opener */
             } else if (olen > 0 && s.matches_open_pos((int)open_matched, tok)) {
                 ++open_matched;
-                ++tokens;
                 if ((int)open_matched >= olen) {
+                    tokens += (int64_t)olen;
                     st = Think;
                     open_matched = 0;
                 }

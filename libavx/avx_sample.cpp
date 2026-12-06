@@ -605,7 +605,7 @@ AVX_KERNEL(sample_logit_bias) {
     const RadTensor *lg = &a->t[0], *en = &a->t[1], *vl = &a->t[2];
     if (en->dtype != RAD_I32) return RAD_E_DTYPE;
     const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
+    if (n_vocab <= 0 || (numel(lg) % n_vocab) != 0) return RAD_E_SHAPE;
     const int64_t M = numel(lg) / n_vocab;
     if (M <= 0) return RAD_E_SHAPE;
     if (en->rank != 2 || en->shape[1] != 2) return RAD_E_SHAPE;

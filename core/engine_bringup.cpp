@@ -41,6 +41,7 @@
 
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
@@ -1420,11 +1421,9 @@ static int64_t measure_mem_bw(int device) {
     RadStream s = 0;
     int64_t bw = 0;
     if (src && dst && rad_stream_create(&s, 0) >= 0) {
-        rad_memcpy_async(dst, src, bytes, s);       /* fault the pages in before timing them */
-        if (rad_stream_sync(s) >= 0) {
+        if (rad_memcpy_async(dst, src, bytes, s) >= 0 && rad_stream_sync(s) >= 0) {
             const auto t0 = std::chrono::steady_clock::now();
-            rad_memcpy_async(dst, src, bytes, s);
-            if (rad_stream_sync(s) >= 0) {
+            if (rad_memcpy_async(dst, src, bytes, s) >= 0 && rad_stream_sync(s) >= 0) {
                 const auto t1 = std::chrono::steady_clock::now();
                 const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
                 if (ns > 0.0) bw = (int64_t)(2.0 * (double)bytes * 1e9 / ns);
@@ -1644,9 +1643,9 @@ int Engine::declare() {
             RAD_ERR("RADIANCE_CVEC_CAPTURE_FILE is incompatible with --kld / scoring mode");
             return RAD_E_UNSUPPORTED;
         }
-        if (cfg_.max_seqs != 1) {
-            RAD_ERR("RADIANCE_CVEC_CAPTURE_FILE requires max-num-seqs: 1 (got %lld)",
-                    (long long)cfg_.max_seqs);
+        if (cfg_.max_seqs != 1 || cfg_.effective_slot_seqs() != 1) {
+            RAD_ERR("RADIANCE_CVEC_CAPTURE_FILE requires max-num-seqs: 1 (got max_seqs=%lld, effective_slot_seqs=%lld)",
+                    (long long)cfg_.max_seqs, (long long)cfg_.effective_slot_seqs());
             return RAD_E_INVAL;
         }
         if (cfg_.n_spec > 0) {
@@ -2070,6 +2069,22 @@ int Engine::declare() {
             cfg.post_tool_token = cvec_.cast_post_tool_token;
             cfg.report_route_to_sink =
                 !cfg_.ttc.route_n.empty() || cvec_.has_cast_ttc_route_n();
+            /* Promote CAST route-coupled TTC defaults BEFORE build_ctx() / declare_sampler() /
+             * sched_.init() so effective_slot_seqs() and effective_max_ttc_seqs() agree across
+             * bringup, scheduler, and server. */
+            if (cfg_.ttc.route_names.empty()) cfg_.ttc.route_names = cvec_.cast_route_names;
+            if (cfg_.ttc.route_mode.empty() && cvec_.has_cast_ttc_route_mode())
+                cfg_.ttc.route_mode = cvec_.cast_ttc_route_mode;
+            if (cfg_.ttc.route_n.empty() && cvec_.has_cast_ttc_route_n()) {
+                cfg_.ttc.route_n = cvec_.cast_ttc_route_n;
+                bool any_gt1 = false;
+                for (int rn : cfg_.ttc.route_n) if (rn > 1) any_gt1 = true;
+                if (any_gt1) {
+                    if (cfg_.ttc.mode == TtcMode::Off) cfg_.ttc.mode = TtcMode::Auto;
+                    if (cfg_.max_ttc_seqs <= 0 && cfg_.effective_max_ttc_seqs() <= cfg_.max_seqs)
+                        cfg_.max_ttc_seqs = cfg_.max_seqs * 2;
+                }
+            }
             /* Auto-resolve `<think>` / `</think>` token sequences (single-token special IDs or
              * multi-token BPE sequences like Ripple-65B's `</` + `think` + `>`) for CAST phase
              * tracking and Stage-2 think_exit. */
@@ -6105,13 +6120,31 @@ int Engine::configure_kv() {
                     }
                     mix_s(cfg_.kv_cache_dtype);
                     mix_s(cfg_.state_cache_dtype);
-                    /* P0 fix: mix checkpoint_dtype & resolved --rope-scaling override into sig/base_sig
-                     * so mismatched checkpoint precisions or RoPE overrides never hand off corrupt state. */
+                    /* P0 fix: mix checkpoint_dtype, resolved trunk/draft RoPE overrides, and any
+                     * --weight-sidecar into sig/base_sig so mismatched checkpoint precisions,
+                     * RoPE overrides, or weight sidecars never hand off corrupt state. */
                     mix_s(cfg_.checkpoint_dtype);
-                    const RopeResolved rope = rope_resolve(meta_kv_k_, meta_kv_v_, cfg_.rope_scaling.c_str());
+                    const RopeResolved rope = rope_resolve(meta_kv_k_, meta_kv_v_, "");
                     mix_s(rope.type);
                     mix_d(rope.factor);
                     mix_d(rope.orig);
+                    const RopeResolved drope = rope_resolve(meta_kv_k_, meta_kv_v_, "draft.");
+                    mix_s(drope.type);
+                    mix_d(drope.factor);
+                    mix_d(drope.orig);
+                    mix_s(cfg_.rope_scaling);
+                    if (side_) {
+                        struct stat sst{};
+                        char sreal[PATH_MAX];
+                        if (::realpath(side_->path(), sreal) && ::stat(sreal, &sst) == 0) {
+                            mix_s(sreal);
+                            mix_i((int64_t)sst.st_size);
+                            mix_i((int64_t)sst.st_mtim.tv_sec);
+                            mix_i((int64_t)sst.st_mtim.tv_nsec);
+                        } else {
+                            mix_s(side_->path());
+                        }
+                    }
                     uint64_t base_sig = sig;
                     auto mix_bi = [&](int64_t v) { mix_into(base_sig, &v, sizeof v); };
                     mix_bi(tc.block_tokens);

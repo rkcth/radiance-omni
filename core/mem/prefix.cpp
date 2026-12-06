@@ -974,6 +974,13 @@ int PrefixCache::rebind(const BlockHash& key, const std::vector<int32_t>& blocks
     return RAD_OK;
 }
 
+bool PrefixCache::resident_blocks(const BlockHash& key, std::vector<int32_t>* out) const {
+    auto it = map_.find(key);
+    if (it == map_.end() || !it->second.in_lru) return false;
+    if (out) *out = it->second.blocks;
+    return true;
+}
+
 /* ------------------------------------------------------------------ a handoff's parcel */
 
 void PrefixCache::absent(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,

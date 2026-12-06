@@ -546,7 +546,7 @@ static const RadOperandSpec oAllReduce[] = { INOUT("x"), OUT_O("y") };
 
 static const RadParamSpec   pArRmsNorm[] = {
     P_INT("M"), P_INT("n"), P_F64("eps"), P_INT("world_size"), P_STR("dtype"),
-    P_F64O("wadd"),
+    P_F64O("wadd"), P_INTO("wire"),
 };
 static const RadOperandSpec oArRmsNorm[] = { INOUT("x"), INOUT_O("residual"), WGT("w"), OUT("y") };
 
@@ -1097,7 +1097,6 @@ static const RadConstraint cMlaProject[] = {
 static const RadConstraint cMlaAttn[] = {
     { "latent_dim", RAD_C_LE, 2048, nullptr },
     { "dtype",      RAD_C_IN, 0,    "bf16,f16,f32" },
-    { "kv_dtype",   RAD_C_IN, 0,    "bf16,f16,f32,fp8_e4m3,i8" },
 };
 static const RadConstraint cMlaAttnSparse[] = {
     { "latent_dim", RAD_C_LE, 2048, nullptr },

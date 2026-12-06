@@ -940,6 +940,8 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 }
             } else if (c == '[') {
                 dst.push_back(src[i++]);
+                if (i < n && src[i] == '^') dst.push_back(src[i++]);
+                if (i < n && src[i] == ']') dst.push_back(src[i++]);
                 while (i < n) {
                     const char cc = src[i++];
                     dst.push_back(cc);

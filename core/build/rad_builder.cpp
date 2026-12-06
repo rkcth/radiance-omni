@@ -319,8 +319,9 @@ rad_weight Builder::weight_alias(rad_weight base, const char* name, const RadWei
     w.enc_known = bw.enc_known;
     w.n_sel     = bw.n_sel;
     for (int k = 0; k < w.n_sel; ++k) w.sel[k] = bw.sel[k];
-    w.widen     = bw.widen;
-    w.narrow    = bw.narrow;
+    w.widen         = bw.widen;
+    w.narrow        = bw.narrow;
+    w.hc_quant_e4m3 = bw.hc_quant_e4m3;
     int64_t vr = 0, vc = 0;
     rad_enc_view(d->rank, d->shape, &vr, &vc);
     for (int k = 0; k < w.n_sel; ++k) {
@@ -904,8 +905,8 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
     bool resolved = !oi.optional_declined;
     for (const Band& b : oi.bands)
         if (!b.dom[RAD_DOMAIN_DEVICE] && !b.dom[RAD_DOMAIN_HOST]) resolved = false;
-    if (optional && resolved && !ref_ && !reg_.no_device_code()) {
-        const bool gpu_active = !device_is_host() || reg_.code_device() >= 0;
+    if (optional && resolved && !ref_) {
+        const bool gpu_active = !reg_.no_device_code() && (!device_is_host() || reg_.code_device() >= 0);
         for (const Band& b : oi.bands) {
             const bool dev_real = b.dom[RAD_DOMAIN_DEVICE] && b.dom[RAD_DOMAIN_DEVICE].row &&
                                   !b.dom[RAD_DOMAIN_DEVICE].row->reference;
@@ -941,19 +942,30 @@ int Builder::op_declared(const char* op) const {
     /* In a heterogeneous fleet process, another architecture's kernel plugin may register a
      * fused-op schema even though none of its device rows can run on this engine's card. Only
      * report an op as declared when at least one row survives this registry's device filter. */
-    if (reg_.code_device() >= 0) {
+    if (reg_.no_device_code()) {
         const auto* rows = reg_.rows_for(op);
         if (!rows || rows->empty()) return 0;
-        if (!reg_.no_device_code()) {
-            bool has_dev = false;
+        if (!ref_) {
+            bool has_host = false;
             for (const KernelRow* r : *rows) {
-                if (r->info && r->info->domain == RAD_DOMAIN_DEVICE && !r->reference) {
-                    has_dev = true;
+                if (r->info && r->info->domain == RAD_DOMAIN_HOST && !r->reference) {
+                    has_host = true;
                     break;
                 }
             }
-            if (!has_dev) return 0;
+            if (!has_host) return 0;
         }
+    } else if (reg_.code_device() >= 0) {
+        const auto* rows = reg_.rows_for(op);
+        if (!rows || rows->empty()) return 0;
+        bool has_dev = false;
+        for (const KernelRow* r : *rows) {
+            if (r->info && r->info->domain == RAD_DOMAIN_DEVICE && !r->reference) {
+                has_dev = true;
+                break;
+            }
+        }
+        if (!has_dev) return 0;
     }
     return 1;
 }
@@ -1097,6 +1109,10 @@ int Builder::weight_row_order(rad_weight h, const int32_t* order, int64_t n) {
     /* A view of the whole matrix (IQ8R codes, or its scale planes) is the entry's rows too:
      * the loader applies the order to every selected plane. A shard or stacked parts would be a
      * different cut. */
+    if (w.alias_of != 0) {
+        err(RAD_E_INVAL, "weight '%s': cannot apply a row order to an alias weight", w.name.c_str());
+        return RAD_E_INVAL;
+    }
     if (d.shard != RAD_SHARD_NONE || d.n_row_parts > 1) {
         err(RAD_E_INVAL, "weight '%s': a row order is for a whole weight "
                          "(RAD_SHARD_NONE, no stacked parts)", w.name.c_str());
@@ -2662,7 +2678,9 @@ void Builder::finish_layouts() {
      * silently remain BF16 under an E4M3 declaration on backends without an E4M3 HC relayout. */
     for (size_t h = 1; h < prog_.weights.size(); ++h) {
         const WeightInfo& w = prog_.weights[h];
-        if (w.hc_quant_e4m3 && w.identity) {
+        if (w.hc_quant_e4m3 &&
+            (w.identity || w.stored_dtype != RAD_F8E4M3 ||
+             !weight_file_relaid(prog_, w, prog_.ctx.world_size))) {
             err(RAD_E_DTYPE, "weight '%s' requested RADIANCE_HC_QUANT_E4M3 BF16->E4M3 conversion, "
                              "but no resolved kernel supplied a relayout hook for this backend",
                 w.name.c_str());
@@ -2719,7 +2737,8 @@ void Builder::finish_layouts() {
             continue;
         }
         w.alias_byte_off = w.alias_row_off * (base.stored_bytes / b0);
-        if (w.alias_byte_off + w.stored_bytes > base.stored_bytes) {
+        if (w.alias_byte_off < 0 || w.alias_byte_off > base.stored_bytes ||
+            w.stored_bytes < 0 || w.stored_bytes > base.stored_bytes - w.alias_byte_off) {
             err(RAD_E_SHAPE, "weight '%s' alias byte span [%lld, +%lld) exceeds base '%s' (%lld)",
                 w.name.c_str(), (long long)w.alias_byte_off, (long long)w.stored_bytes,
                 base.name.c_str(), (long long)base.stored_bytes);

@@ -19,6 +19,11 @@ namespace rad {
 
 /* ------------------------------------------------------------------ the file tier */
 int FileTier::open(const std::string& path, int64_t base_offset) {
+    if (base_offset < 0 || (base_offset % DirectFile::alignment()) != 0) {
+        RAD_ERR("file tier: base_offset %lld must be non-negative and %lld-byte aligned",
+                (long long)base_offset, (long long)DirectFile::alignment());
+        return RAD_E_INVAL;
+    }
     /* No RAD_DIO_ALLOW_BUFFERED: a silent buffered fallback would make the tier a page-cache pump
      * that is several times slower, evicts the container's own mapped pages and does not show in
      * a profile. A tier pointed at tmpfs gets an error instead. */
@@ -36,14 +41,21 @@ int FileTier::open(const std::string& path, int64_t base_offset) {
 int FileTier::read(uint64_t offset, int64_t bytes, void* dst, int64_t dst_cap) {
     if (!f_.is_open()) return RAD_E_STATE;
     if (!dst || bytes <= 0) return RAD_E_INVAL;
+    if (offset > (uint64_t)INT64_MAX || base_offset_ > INT64_MAX - (int64_t)offset)
+        return RAD_E_INVAL;
     const int64_t phys_off = base_offset_ + (int64_t)offset;
+    if (size_ >= 0 && (phys_off > size_ || bytes > size_ - phys_off)) {
+        RAD_ERR("file tier: read of %lld bytes at offset %lld exceeds file size %lld",
+                (long long)bytes, (long long)phys_off, (long long)size_);
+        return RAD_E_FORMAT;
+    }
     /* The extent rounded up to the alignment: the unit stride already covers it, and reading
      * one extra block is cheaper than a branch on the step path -- unless the rounding crosses
      * the container's end: the final unit's bytes can end at an unaligned EOF, and pread_exact
      * calls that short read an error. Clamp to the file, which sends the tail through read_at's
      * bounce path (it tolerates an EOF short read) instead of the exact fast path. */
     int64_t want = direct_align(bytes);
-    if (size_ >= 0 && phys_off + want > size_) want = size_ - phys_off;
+    if (size_ >= 0 && want > size_ - phys_off) want = size_ - phys_off;
     if (want > dst_cap) {
         RAD_ERR("file tier: a %s read needs a %s aligned buffer, the staging slot is %s",
                 humanb(bytes).c_str(), humanb(want).c_str(), humanb(dst_cap).c_str());

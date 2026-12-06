@@ -636,7 +636,7 @@ ROW_DEV_NOTUNE("quant_act_i8", "quant_act_i8", "quant",
 
 ROW_DEV_NOTUNE("dflash_conv_t2_g16_bf16", "dflash_conv", "dflash",
     "DFlash2 grouped dynamic depthwise conv: coefficient add, both taps and block-position mask",
-    "taps 2, group_size 16, hidden_size divisible by 128, block_size power of two",
+    "taps 2 or 4, group_size 16, hidden_size divisible by 128, block_size power of two",
     "bf16 x / delta / base / out, fp32 accumulate",
     GEN_PRIO_ONLY, cDflashConv, gen_rad_dflash_conv, nullptr, nullptr, nullptr, gen_shape_dflash_conv, nullptr),
 

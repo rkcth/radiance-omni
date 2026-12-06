@@ -3502,23 +3502,47 @@ int Fleet::run() {
             if (!e.cfg.checkpoint_dir.empty()) sweep_dirs.insert(e.cfg.checkpoint_dir);
         for (const std::string& dir : sweep_dirs) {
             std::error_code ec;
-            for (const auto& f : fs::directory_iterator(dir, ec)) {
+            auto it = fs::directory_iterator(dir, ec);
+            auto end = fs::directory_iterator();
+            for (; !ec && it != end; it.increment(ec)) {
                 std::error_code tec;
-                if (!f.is_regular_file(tec) || tec) continue;
-                const std::string n = f.path().filename().string();
+                if (it->is_symlink(tec) || tec) continue;
+                if (!it->is_regular_file(tec) || tec) continue;
+                const std::string n = it->path().filename().string();
+                auto parse_sweep_pid = [](const std::string& s, const char* prefix, long long* out_pid) -> bool {
+                    const size_t plen = std::strlen(prefix);
+                    static constexpr const char kSuf[] = ".bin";
+                    const size_t slen = sizeof(kSuf) - 1;
+                    if (s.size() <= plen + slen + 2) return false;
+                    if (s.compare(0, plen, prefix) != 0) return false;
+                    if (s.compare(s.size() - slen, slen, kSuf) != 0) return false;
+                    size_t i = plen;
+                    const size_t end_i = s.size() - slen;
+                    if (i >= end_i || s[i] < '1' || s[i] > '9') return false;
+                    unsigned long long pid_u = 0;
+                    while (i < end_i && s[i] >= '0' && s[i] <= '9') {
+                        pid_u = pid_u * 10u + (unsigned)(s[i] - '0');
+                        if (pid_u > (unsigned long long)INT_MAX) return false;
+                        ++i;
+                    }
+                    if (i >= end_i || s[i] != '-') return false;
+                    ++i;
+                    if (i >= end_i || s[i] < '0' || s[i] > '9') return false;
+                    while (i < end_i && s[i] >= '0' && s[i] <= '9') ++i;
+                    if (i != end_i) return false;
+                    *out_pid = (long long)pid_u;
+                    return true;
+                };
                 long long pid = 0;
-                unsigned long long seq = 0;
-                int end_pos = 0;
                 const bool match =
-                    (std::sscanf(n.c_str(), "radiance-park-%lld-%llu.bin%n", &pid, &seq, &end_pos) == 2 &&
-                     end_pos == (int)n.size()) ||
-                    (std::sscanf(n.c_str(), "radiance-vmem-%lld-%llu.bin%n", &pid, &seq, &end_pos) == 2 &&
-                     end_pos == (int)n.size()) ||
-                    (std::sscanf(n.c_str(), "radiance-ckpt-%lld-%llu.bin%n", &pid, &seq, &end_pos) == 2 &&
-                     end_pos == (int)n.size());
+                    parse_sweep_pid(n, "radiance-park-", &pid) ||
+                    parse_sweep_pid(n, "radiance-vmem-", &pid) ||
+                    parse_sweep_pid(n, "radiance-ckpt-", &pid);
                 if (match && pid > 0 && pid <= (long long)INT_MAX &&
-                    kill((pid_t)pid, 0) != 0 && errno == ESRCH)
-                    fs::remove(f.path(), ec);
+                    kill((pid_t)pid, 0) != 0 && errno == ESRCH) {
+                    std::error_code rec;
+                    fs::remove(it->path(), rec);
+                }
             }
         }
     }

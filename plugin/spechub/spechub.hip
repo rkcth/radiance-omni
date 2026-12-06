@@ -558,7 +558,11 @@ __device__ void dflash_couple_body(
         if (tid < 8 && tid < sn) wq[tid] = w[tid] / ssum;
         __syncthreads();
         /* The state is built in LDS: a private struct indexed by a runtime count lives in scratch,
-         * and every access to it is a memory round trip. */
+         * and every access to it is a memory round trip. Zero all words first so any struct padding
+         * bytes stay deterministic when streamed out as uint32_t words. */
+        if (tid < (int)RAD_MTP_COUPLE_STATE_WORDS)
+            reinterpret_cast<uint32_t*>(&sst)[tid] = 0u;
+        __syncthreads();
         if (tid == 0) {
             RadMtpCoupleState& s = sst;
             s.draw = d;

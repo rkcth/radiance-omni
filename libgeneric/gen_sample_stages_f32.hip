@@ -208,7 +208,7 @@ __global__ __launch_bounds__(kThreads) void logit_bias_kernel(
             }
         }
     }
-    if (changed) *dst = v;
+    if (changed && isfinite(v)) *dst = v;
 }
 
 // ---------------------------------------------------------------------------- sample_penalties

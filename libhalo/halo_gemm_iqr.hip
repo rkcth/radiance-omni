@@ -517,21 +517,29 @@ int gated_launch(const RadArgs* a, RadStream stream) {
     RadArgs g = *a;
     g.t = t;
     g.n_t = 5;
-    int rc = iqr_launch(&g, stream);
-    if (rc != RAD_OK) return rc;
     const double lim = halo_getf(a, "limit", 0.0);
     const float lim_f = (float)lim;
     if (!std::isfinite(lim) || !std::isfinite(lim_f) || lim < 0.0) return HALO_NO(RAD_E_INVAL);
+    const char* act_s = halo_gets(a, "act");
+    const long long grp = halo_geti_or(a, "group", 128);
     if (lim > 0.0) {
+        if (act_s && *act_s && std::strcmp(act_s, "silu") != 0)
+            return HALO_NO(RAD_E_UNSUPPORTED);
+        if ((grp != 128 && grp != 256) || ((N / 2) % grp) != 0)
+            return HALO_NO(RAD_E_SHAPE);
         if (q->dtype != RAD_I8 || sc->dtype != RAD_F32) return HALO_NO(RAD_E_DTYPE);
-        long long mid_stride = N;
         if (yb) {
             if (yb->dtype != RAD_BF16) return HALO_NO(RAD_E_DTYPE);
-            mid_stride = halo_row_pitch(yb);
+            const long long mid_stride_chk = halo_row_pitch(yb);
             if (yb->rank != 2 || yb->shape[0] != M || yb->shape[1] != N / 2 ||
-                mid_stride < N / 2)
+                mid_stride_chk < N / 2)
                 return HALO_NO(RAD_E_SHAPE);
         }
+    }
+    int rc = iqr_launch(&g, stream);
+    if (rc != RAD_OK) return rc;
+    if (lim > 0.0) {
+        const long long mid_stride = yb ? halo_row_pitch(yb) : N;
         RadTensor mid{};
         mid.data = yb ? yb->data : a->scratch;
         mid.dtype = RAD_BF16;
@@ -555,7 +563,7 @@ int gated_launch(const RadArgs* a, RadStream stream) {
         if (rc != RAD_OK) return rc;
         RadParam qp[2] = {};
         qp[0].key = "n";     qp[0].kind = RAD_P_INT; qp[0].ival = N / 2;
-        qp[1].key = "group"; qp[1].kind = RAD_P_INT; qp[1].ival = 128;
+        qp[1].key = "group"; qp[1].kind = RAD_P_INT; qp[1].ival = grp;
         RadTensor qt[3] = { mid, *q, *sc };
         RadArgs hq = *a;
         hq.t = qt;

@@ -1004,7 +1004,7 @@ void rad_dev_chain_infer(int pays) {
 static int chain_mode() {
     static const bool env_off = [] {
         const char* e = std::getenv("RADIANCE_AQL_CHAIN");
-        return e && *e == '0';
+        return e && e[0] == '0' && !e[1];
     }();
     if (env_off) return 0;
     thread_local uint64_t seen = 0;
@@ -1044,15 +1044,22 @@ int rad_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spit
 }
 int rad_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* src,
                             int64_t spitch, int src_dtype, int64_t n, int64_t height, RadStream s) {
-    if (n == 0 || height == 0) return RAD_OK;
-    if (n < 0 || height < 0) return RAD_E_INVAL;
+    if (n < 0 || height < 0) {
+        rad::device_set_error("rad_memcpy_2d_cvt_async: negative extent");
+        return RAD_E_INVAL;
+    }
     if (dst_dtype == src_dtype) {
-        const int64_t width = rad_dtype_bytes((uint32_t)src_dtype, n);
-        if (width <= 0) return RAD_E_UNSUPPORTED;
+        const int64_t width = n > 0 ? rad_dtype_bytes((uint32_t)src_dtype, n) : 0;
+        if (n > 0 && width <= 0) {
+            rad::device_set_error("rad_memcpy_2d_cvt_async: unknown dtype %d", src_dtype);
+            return RAD_E_INVAL;
+        }
         return rad_memcpy_2d_async(dst, dpitch, src, spitch, width, height, s);
     }
     if (const auto f = dev()->memcpy_2d_cvt_async)
         return f(dst, dpitch, dst_dtype, src, spitch, src_dtype, n, height, s);
+    rad::device_set_error("rad_memcpy_2d_cvt_async: converting 2D copy unsupported on backend '%s'",
+                          rad::device_backend_name());
     return RAD_E_UNSUPPORTED;
 }
 int rad_memset_async(void* dst, int value, int64_t bytes, RadStream s) {

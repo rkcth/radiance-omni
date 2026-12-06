@@ -989,6 +989,9 @@ int ref_rmsnorm_kv_store(const RadArgs* a, RadStream) {
     if (!a->t[0].data || !a->t[1].data || !a->t[2].data || !a->t[3].data || !a->t[4].data)
         return RAD_E_INVAL;
 
+    const RadTensor& y = a->t[2];
+    if (y.rank != 2 || y.stride[1] != 1 || y.stride[0] < n) return RAD_E_STRIDE;
+
     const RadParam np[] = { RAD_INT("M", M), RAD_INT("n", n),
                             RAD_F64("eps", p_f32(a, "eps", 1e-6f)),
                             RAD_F64("wadd", p_f32(a, "wadd", 0.0f)),
@@ -1004,8 +1007,6 @@ int ref_rmsnorm_kv_store(const RadArgs* a, RadStream) {
     const int rc = ref_rmsnorm(&na, nullptr);
     if (rc < 0) return rc;
 
-    const RadTensor& y = a->t[2];
-    if (y.rank != 2 || y.stride[1] != 1) return RAD_E_STRIDE;
     RadTensor k = y, v = y;
     k.rank = v.rank = 2;
     k.shape[0] = v.shape[0] = M;

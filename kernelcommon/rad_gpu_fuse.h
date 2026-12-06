@@ -551,12 +551,12 @@ extern "C" int RAD_FUSE_FN(fuse_gemm_nt_q_gated)(const RadParam* p, int n_p, uin
     const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
     const char* dt = RAD_FUSE_FN(pgets)(p, n_p, "dtype");
     if (M <= 0 || N <= 0 || K <= 0 || N % 2) return RAD_E_UNSUPPORTED;
+    const double lim = pf(p, n_p, "limit", 0.0);
+    if (!std::isfinite(lim) || lim < 0.0 || lim > (double)FLT_MAX) return RAD_E_INVAL;
 #if RAD_FUSE_IS_R4D
     if (pi(p, n_p, "group", RAD_FUSE_SYM(I8_GROUP)) != RAD_FUSE_SYM(I8_GROUP)) return RAD_E_UNSUPPORTED;
     if (!dt || std::strcmp(dt, "i8a8h")) return RAD_E_UNSUPPORTED;
     if (!act_is(p, n_p, "silu", "silu")) return RAD_E_UNSUPPORTED;
-    const double lim = pf(p, n_p, "limit", 0.0);
-    if (!std::isfinite(lim) || lim < 0.0 || lim > (double)FLT_MAX) return RAD_E_INVAL;
     if (lim > 0.0) {
         const int16_t mid = RAD_FUSE_HAS(present, 6) ? (int16_t)6 : RAD_FUSE_TMP(1);
         switch (step) {
@@ -583,6 +583,7 @@ extern "C" int RAD_FUSE_FN(fuse_gemm_nt_q_gated)(const RadParam* p, int n_p, uin
         }
     }
 #else
+    if (lim > 0.0) return RAD_E_UNSUPPORTED;
     if (pi(p, n_p, "group", RAD_FUSE_SYM(FP8_BLOCK)) != RAD_FUSE_SYM(FP8_BLOCK)) return RAD_E_UNSUPPORTED;
     if (!dt || std::strcmp(dt, "fp8a8")) return RAD_E_UNSUPPORTED;
     /* Required on this op, unlike on the quantiser, because only silu is compiled; an optional

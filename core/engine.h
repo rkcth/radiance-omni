@@ -605,6 +605,7 @@ private:
         std::vector<int32_t>  token;      /* [n_seq] */
         std::vector<int32_t>  accepted;   /* [n_seq] */
         std::vector<uint8_t>  eos;        /* [n_seq] */
+        std::vector<uint8_t>  stop_cut;   /* [n_seq] 1 iff truncated at per-request stop_token_ids */
         /* [n_rows] each sampled row's logprobs, for the rows of requests that asked for them;
          * empty on a step with none. */
         std::vector<TokenLogprobs> lp;

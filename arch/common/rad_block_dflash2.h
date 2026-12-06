@@ -109,7 +109,9 @@
 #ifndef RAD_BLOCK_DFLASH2_H
 #define RAD_BLOCK_DFLASH2_H
 
+#include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include "rad_arch.h"
 #include "rad_linear.h"
 #include "rad_block_dflash_common.h"
@@ -1023,7 +1025,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     if (cfg.act_i8 && !std::strcmp(g.dtype, "bf16") && (qgr == 128 || qgr == 256) &&
         (g.n_ff % qgr) == 0 && rad_op_declared(b, "gated_had_quant_i8g")) {
         const char* env_actq = std::getenv("RADIANCE_DF2_ACT_Q");
-        const bool  actq_on  = !(env_actq && env_actq[0] == '0');
+        const bool  actq_on  = !(env_actq && env_actq[0] == '0' && !env_actq[1]);
         if (actq_on) {
             const rad_op h = RAD_OP_OPT(b, "gated_had_quant_i8g",
                                         RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_ff),
@@ -1388,7 +1390,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
          * `row_topk_merge` reads them. */
         op_dgather = rw(b, RAD_OP(b, "all_gather",
                            RAD_PARAMS(RAD_INT("world_size", g.world),
-                                      RAD_INT("numel", srows * top_w * 2),
+                                      RAD_RANGE("numel", top_w * 2, srows * top_w * 2),
                                       RAD_STR("dtype", "f32"),
                                       RAD_INT("row", top_w * 2)),
                            RAD_NOWEIGHTS),
@@ -1418,14 +1420,16 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         cfg.tree = false;
     }
     if (cfg.tree) {
-        op_sel = RAD_OP(b, "dflash_tree",
-                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs), RAD_INT("steps", cfg.steps()),
-                              RAD_INT("top_k", cfg.sel_topk), RAD_INT("rank", cfg.sel_rank),
-                              RAD_INT("n_vocab", g.n_vocab_all),
-                              RAD_INT("anchor_stride", cfg.block),
-                              RAD_INT("nodes", cfg.nodes()), RAD_F64("temp", cfg.tree_temp),
-                              RAD_STR("dtype", g.dtype)),
-                   RAD_WEIGHTS(w_pred, w_succ));
+        if (rad_op_declared(b, "dflash_tree")) {
+            op_sel = RAD_OP_OPT(b, "dflash_tree",
+                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs), RAD_INT("steps", cfg.steps()),
+                                  RAD_INT("top_k", cfg.sel_topk), RAD_INT("rank", cfg.sel_rank),
+                                  RAD_INT("n_vocab", g.n_vocab_all),
+                                  RAD_INT("anchor_stride", cfg.block),
+                                  RAD_INT("nodes", cfg.nodes()), RAD_F64("temp", cfg.tree_temp),
+                                  RAD_STR("dtype", g.dtype)),
+                       RAD_WEIGHTS(w_pred, w_succ));
+        }
         if (op_sel && rad_op_resolved(b, op_sel)) {
             rw(b, op_sel, {w.cand, w.unary, w.hp}, {w.tokens, w.parents});
         } else {
@@ -1447,14 +1451,16 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
          * not the full pass's prefix): as many nodes as the block drafts, or the tree's own count
          * where that is fewer. */
         sel_lo_nodes = std::min<int64_t>(cfg.nodes(), block_lo - 1);
-        op_sel_lo = RAD_OP(b, "dflash_tree",
-                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs), RAD_INT("steps", block_lo - 1),
-                                 RAD_INT("top_k", cfg.sel_topk), RAD_INT("rank", cfg.sel_rank),
-                                 RAD_INT("n_vocab", g.n_vocab_all),
-                                 RAD_INT("anchor_stride", block_lo),
-                                 RAD_INT("nodes", sel_lo_nodes), RAD_F64("temp", cfg.tree_temp),
-                                 RAD_STR("dtype", g.dtype)),
-                      RAD_WEIGHTS(w_pred, w_succ));
+        if (rad_op_declared(b, "dflash_tree")) {
+            op_sel_lo = RAD_OP_OPT(b, "dflash_tree",
+                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs), RAD_INT("steps", block_lo - 1),
+                                     RAD_INT("top_k", cfg.sel_topk), RAD_INT("rank", cfg.sel_rank),
+                                     RAD_INT("n_vocab", g.n_vocab_all),
+                                     RAD_INT("anchor_stride", block_lo),
+                                     RAD_INT("nodes", sel_lo_nodes), RAD_F64("temp", cfg.tree_temp),
+                                     RAD_STR("dtype", g.dtype)),
+                          RAD_WEIGHTS(w_pred, w_succ));
+        }
         if (op_sel_lo && rad_op_resolved(b, op_sel_lo)) {
             rw(b, op_sel_lo, {w.cand, w.unary, w.hp}, {w.tokens, w.parents});
         } else {
@@ -1744,7 +1750,7 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
         else if (op_drerank)
             RAD_ISSUE_N(c, op_drerank, S, brows(w.sel_h, S), RAD_W(w_lm), brows(w.cand, S),
                         brows(w.cand, S), brows(w.unary, S), brows(w.dpair, S));
-        RAD_ISSUE(c, op_dgather, brows(w.dpair, S), brows(w.dgath, S));
+        RAD_ISSUE_N(c, op_dgather, S * top_w * 2, brows(w.dpair, S), brows(w.dgath, S));
         RAD_ISSUE_N(c, op_dmerge, S, brows(w.dgath, S), brows(w.cand, S), brows(w.unary, S));
     } else {
         RAD_ISSUE_N(c, op_dtopk, S, brows(w.dlog, S), brows(w.cand, S), brows(w.unary, S),

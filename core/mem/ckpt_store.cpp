@@ -51,16 +51,40 @@ void sweep_stale_ckpt_files(const char* dir) {
     namespace fs = std::filesystem;
     std::error_code ec;
     const long long self_pid = (long long)::getpid();
-    for (const auto& f : fs::directory_iterator(dir, ec)) {
+    for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator();
+         it.increment(ec)) {
+        const auto& f = *it;
         std::error_code tec;
-        if (!f.is_regular_file(tec) || tec) continue;
+        if (f.is_symlink(tec) || tec || !f.is_regular_file(tec) || tec) continue;
         const std::string n = f.path().filename().string();
-        long long pid = 0;
-        unsigned long long seq = 0;
-        int end_pos = 0;
-        if (std::sscanf(n.c_str(), "radiance-ckpt-%lld-%llu.bin%n", &pid, &seq, &end_pos) != 2 ||
-            end_pos != (int)n.size() || pid <= 0 || pid > (long long)INT_MAX)
+        static constexpr const char kPref[] = "radiance-ckpt-";
+        static constexpr size_t kPrefLen = sizeof(kPref) - 1;
+        static constexpr const char kSuf[] = ".bin";
+        static constexpr size_t kSufLen = sizeof(kSuf) - 1;
+        if (n.size() <= kPrefLen + kSufLen + 2 ||
+            n.compare(0, kPrefLen, kPref) != 0 ||
+            n.compare(n.size() - kSufLen, kSufLen, kSuf) != 0)
             continue;
+        const size_t dash = n.find('-', kPrefLen);
+        if (dash == std::string::npos || dash == kPrefLen || dash + 1 >= n.size() - kSufLen)
+            continue;
+        auto parse_u64 = [&](size_t lo, size_t hi, uint64_t* out) {
+            uint64_t v = 0;
+            for (size_t i = lo; i < hi; ++i) {
+                const unsigned char ch = (unsigned char)n[i];
+                if (ch < '0' || ch > '9') return false;
+                if (v > (UINT64_MAX - (uint64_t)(ch - '0')) / 10u) return false;
+                v = v * 10u + (uint64_t)(ch - '0');
+            }
+            *out = v;
+            return lo < hi;
+        };
+        uint64_t pid_u = 0, seq_u = 0;
+        if (!parse_u64(kPrefLen, dash, &pid_u) ||
+            !parse_u64(dash + 1, n.size() - kSufLen, &seq_u) ||
+            pid_u == 0 || pid_u > (uint64_t)INT_MAX)
+            continue;
+        const long long pid = (long long)pid_u;
         if (pid == self_pid) {
             const std::string key = ckpt_path_key(f.path().string());
             std::lock_guard<std::mutex> lk(g_open_ckpt_mu);

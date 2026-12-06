@@ -2197,6 +2197,15 @@ int Engine::step_loop() {
             so.early = false;
         }
         if (so.n_rows > 0 || embedding_) import_hold_.clear();
+        /* Non-final chunked prefill (so.n_rows == 0) skipped collect_step() event sync, so fence
+         * rank 0's compute stream before reading cast_pid_scores_h_ / mutating cast_pid_state_h_. */
+        if (cast_pid_copied_rows_ > 0 && so.n_rows == 0 && !embedding_ && !ranks_.empty() && ranks_[0]) {
+            if (rad_dev_set(ranks_[0]->device) < 0 || rad_stream_sync(ranks_[0]->ctx.stream()) < 0) {
+                RAD_ERR("step %d: waiting for CAST PID probe on chunked prefill: %s",
+                        b->step, rad_dev_last_error());
+                return fail_loop(RAD_E_DEVICE);
+            }
+        }
         st = cast_pid_commit_step(plan, so, res);
         if (st < 0) return fail_loop(st);
         /* The step has drained, so its counters are readable. A chunk that produced no row did not
@@ -2306,8 +2315,6 @@ int Engine::stream_probe_issue(const RadBatch* b) {
     const size_t n = (size_t)b->n_kv_groups;
     if (stream_ctl_n_ < n) {
         if (stream_ctl_p_) rad_dev_free(stream_ctl_p_, RAD_MEM_HOST_PINNED);
-    if (cast_pid_scores_h_) { rad_dev_free(cast_pid_scores_h_, RAD_MEM_HOST_PINNED); cast_pid_scores_h_ = nullptr; }
-    if (cast_pid_state_h_)  { rad_dev_free(cast_pid_state_h_,  RAD_MEM_HOST_PINNED); cast_pid_state_h_  = nullptr; }
         stream_ctl_p_ = static_cast<int32_t*>(
             rad_dev_alloc((int64_t)n * 16 * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
         stream_ctl_n_ = stream_ctl_p_ ? n : 0;
@@ -2397,13 +2404,33 @@ int Engine::cast_pid_commit_step(const StepPlan& plan, const StepOut& so,
             }
             const int avail = (int) std::min<int64_t>(n_tok, cast_pid_copied_rows_ - row_base);
             int n_commit = avail;
+            const float* scores_row = cast_pid_scores_h_ + (size_t)(row_base * kCastMaxTokenGates);
+            float tree_scores[(RAD_SCHED_MAX_SPEC + 1) * kCastMaxTokenGates];
             if (!e.is_prefill) {
                 int32_t acc = (i < so.accepted.size()) ? so.accepted[i] : 0;
                 if (acc < 0) acc = 0;
                 if (acc > e.n_spec) acc = e.n_spec;
-                n_commit = std::min(1 + acc, avail);
+                if (plan.spec_is_tree && !so.path.empty() && acc > 0 && avail > 0) {
+                    /* Under tree speculation, accepted tokens live at {0, path[0], ..., path[acc-1]}. */
+                    int gathered = 0;
+                    std::memcpy(tree_scores, scores_row, (size_t)kCastMaxTokenGates * sizeof(float));
+                    gathered = 1;
+                    for (int32_t t = 0; t < acc && gathered <= RAD_SCHED_MAX_SPEC; ++t) {
+                        const size_t pi = i * RAD_SCHED_MAX_SPEC + (size_t)t;
+                        if (pi >= so.path.size()) break;
+                        const int32_t idx = so.path[pi];
+                        if (idx < 0 || idx >= avail) break;
+                        std::memcpy(tree_scores + (size_t)gathered * kCastMaxTokenGates,
+                                    scores_row + (size_t)idx * kCastMaxTokenGates,
+                                    (size_t)kCastMaxTokenGates * sizeof(float));
+                        ++gathered;
+                    }
+                    scores_row = tree_scores;
+                    n_commit = gathered;
+                } else {
+                    n_commit = std::min(1 + acc, avail);
+                }
             }
-            const float* scores_row = cast_pid_scores_h_ + (size_t)(row_base * kCastMaxTokenGates);
             if (cast_pid_commit_rows(cvec_.cast_gates, kCastMaxTokenGates, card, kCastMaxSeqSlots,
                                      scores_row, n_commit, cast_pid_state_h_,
                                      cast_pid_last_u_.data()) > 0) {
@@ -2674,9 +2701,13 @@ void Engine::issue_cast_route_readback() {
          * or copy-out in flight on that same stream, issue the tiny (~1 KiB) CAST route D2H
          * asynchronously on the compute stream instead so CAST readback never queues behind a
          * multi-GB host-tier transfer and stalls active decode steps. */
-        const bool transfer_busy = !d2h_stream_owned_ && ranks_[0]->tierx.enabled() && pump_ &&
-            (!pump_->copy.empty() || pump_->restore_active.load(std::memory_order_acquire));
+        const bool transfer_busy = !d2h_stream_owned_ &&
+            (export_inflight_.load(std::memory_order_acquire) > 0 ||
+             (ranks_[0]->tierx.enabled() && pump_ &&
+              (!pump_->copy.empty() || pump_->restore_active.load(std::memory_order_acquire))));
         const RadStream copy_stream = transfer_busy ? cst : d2h_stream_;
+        std::unique_lock<std::mutex> tierx_lk(tierx_mu_, std::defer_lock);
+        if (!transfer_busy && !d2h_stream_owned_) tierx_lk.lock();
         bool d2h_queued = false;
         bool ok = transfer_busy
             ? true
@@ -3333,6 +3364,7 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
     so.token.assign(plan.e.size(), 0);
     so.accepted.assign(plan.e.size(), 0);
     so.eos.assign(plan.e.size(), 0);
+    so.stop_cut.assign(plan.e.size(), 0);
     so.lp.clear();
     so.path.clear();
     if (so.n_rows <= 0) return RAD_OK;
@@ -3412,7 +3444,11 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
             for (int32_t k = 0; k < acc; ++k) {
                 const bool eog = vocab_ && vocab_->is_eog(out[k]);
                 const bool stop_hit = out_before + k >= min_toks && is_stop_id(out[k]);
-                if (eog || stop_hit) { acc = k; break; }
+                if (eog || stop_hit) {
+                    if (!eog && stop_hit) so.stop_cut[i] = 1;
+                    acc = k;
+                    break;
+                }
             }
 
             so.accepted[i] = acc;
@@ -3660,6 +3696,8 @@ bool Engine::poll_restore_locked() {
         PrefixCache& pc = lead.prefix;
         const std::vector<int32_t>& cg = pc.entry_groups();
         held_keys.reserve(R.jobs.size());
+        bool streams_drained = false;
+        bool drain_failed = false;
         for (size_t i = 0; i < R.jobs.size(); ++i) {
             TierJob& j = R.jobs[i];
             if (!final_ok[i]) { final_res = RestoreResult::Cut; continue; }
@@ -3668,17 +3706,33 @@ bool Engine::poll_restore_locked() {
                 held_keys.push_back(j.key);
             } else if (rb == RAD_E_STATE) {
                 /* Key was republished in VRAM by another sequence while the restore was in flight:
-                 * release our redundant reservations and keep the live reborn tier record intact. */
-                if (drain_tier_streams() < 0) { final_res = RestoreResult::Cut; break; }
-                for (size_t k = 0; k < cg.size() && k < j.blocks.size(); ++k)
-                    if (j.blocks[k] >= 0) lead.kv.release_block(cg[k], j.blocks[k]);
+                 * release our redundant reservations and re-point IdleTiers at the live resident
+                 * blocks so report_pass()'s j.blocks assignment cannot point at freed blocks. */
+                if (!streams_drained && !drain_failed) {
+                    if (drain_tier_streams() < 0) { drain_failed = true; final_res = RestoreResult::Cut; }
+                    else streams_drained = true;
+                }
+                if (streams_drained) {
+                    for (size_t k = 0; k < cg.size() && k < j.blocks.size(); ++k)
+                        if (j.blocks[k] >= 0) lead.kv.release_block(cg[k], j.blocks[k]);
+                }
+                std::vector<int32_t> live_blocks;
+                if (pc.resident_blocks(j.key, &live_blocks))
+                    lead.tiers.rebound(j.key, live_blocks, now, 0);
+                else
+                    lead.tiers.forget(j.key);
                 held_keys.push_back(j.key);
             } else {
                 /* No entry to land in: release the reserved blocks and forget the tier record,
                  * which would otherwise release them later from under their next owner. */
-                if (drain_tier_streams() < 0) { final_res = RestoreResult::Cut; break; }
-                for (size_t k = 0; k < cg.size() && k < j.blocks.size(); ++k)
-                    if (j.blocks[k] >= 0) lead.kv.release_block(cg[k], j.blocks[k]);
+                if (!streams_drained && !drain_failed) {
+                    if (drain_tier_streams() < 0) { drain_failed = true; final_res = RestoreResult::Cut; }
+                    else streams_drained = true;
+                }
+                if (streams_drained) {
+                    for (size_t k = 0; k < cg.size() && k < j.blocks.size(); ++k)
+                        if (j.blocks[k] >= 0) lead.kv.release_block(cg[k], j.blocks[k]);
+                }
                 lead.tiers.forget(j.key);
             }
         }
@@ -3785,12 +3839,16 @@ void Engine::tier_tick() {
                         snap_err = RAD_E_STATE;
                     } else {
                         int32_t ps = -1;
-                        if (d.parcel->is_p2p() && d.parcel->p2p_arena &&
+                        const bool exact = parcel_layout_.geom_matches(d.parcel->p2p_target_layout);
+                        /* checkpoint_save_to_p2p_sliced() does not narrow checkpoint dtypes; when
+                         * geometry differs and checkpoint_dtype is narrowed, skip P2P snap alloc
+                         * so we fall back cleanly to the converting host checkpoint_save_to() path. */
+                        const bool p2p_snap_ok = exact || lead.kv.checkpoint_dtype() == 0;
+                        if (p2p_snap_ok && d.parcel->is_p2p() && d.parcel->p2p_arena &&
                             d.parcel->p2p_arena->snaps_enabled())
                             ps = d.parcel->p2p_arena->alloc_snap();
                         if (ps >= 0) {
                             d.parcel->p2p_snap_slot.store(ps, std::memory_order_release);
-                            const bool exact = parcel_layout_.geom_matches(d.parcel->p2p_target_layout);
                             for (size_t ri = 0; ri < ranks_.size(); ++ri) {
                                 auto& rk = ranks_[ri];
                                 if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
@@ -4000,17 +4058,35 @@ std::string Engine::prefix_file_identity() const {
     std::string id = fmt("radiance %s; model %s %lld bytes, changed %lld.%09lld", RAD_VERSION, real,
                          (long long)st.st_size, (long long)st.st_mtim.tv_sec,
                          (long long)st.st_mtim.tv_nsec);
-    /* P0 fix: include checkpoint_dtype and rope_scaling so restarts with different checkpoint
-     * precision or RoPE override never load incompatible snapshots/KV. */
+    /* P0 fix: include weight-sidecar, checkpoint_dtype, rope_scaling, and per-rank KV/window/conv
+     * layout so restarts with different sidecars, precisions, or overrides never load stale state. */
+    if (side_) {
+        struct stat sst{};
+        char sreal[PATH_MAX];
+        if (::realpath(side_->path(), sreal) && ::stat(sreal, &sst) == 0) {
+            id += fmt("; sidecar %s %lld bytes, changed %lld.%09lld", sreal,
+                      (long long)sst.st_size, (long long)sst.st_mtim.tv_sec,
+                      (long long)sst.st_mtim.tv_nsec);
+        } else {
+            id += fmt("; sidecar %s", side_->path());
+        }
+    }
     id += fmt("; %s %s; tp %d; kv %s, state %s, ckpt %s, rope %s; interval %lld",
               meta_.name ? meta_.name : "", meta_.quant ? meta_.quant : "", cfg_.tp,
               cfg_.kv_cache_dtype.c_str(), cfg_.state_cache_dtype.c_str(),
               cfg_.checkpoint_dtype.c_str(), cfg_.rope_scaling.c_str(),
               (long long)geo_.checkpoint_interval);
-    for (const KVGroupPlan& p : ranks_[0]->kv.plans())
-        id += fmt("; %s kind %d block %lld bytes %lld state %lld layers %lld", p.name.c_str(),
-                  p.kind, (long long)p.block_size, (long long)p.bytes_per_block,
-                  (long long)p.bytes_per_state, (long long)p.n_layers);
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        if (!ranks_[ri]) continue;
+        for (const KVGroupPlan& p : ranks_[ri]->kv.plans())
+            id += fmt("; r%zu %s kind %d dt %u ckdt %u block %lld bytes %lld state %lld layers %lld "
+                      "conv %lld win %lld wsnap %d rep %d",
+                      ri, p.name.c_str(), p.kind, (unsigned)p.dtype, (unsigned)p.ck_dtype,
+                      (long long)p.block_size, (long long)p.bytes_per_block,
+                      (long long)p.bytes_per_state, (long long)p.n_layers,
+                      (long long)p.conv_slots, (long long)p.window_blocks,
+                      p.win_snap ? 1 : 0, p.replicated ? 1 : 0);
+    }
     return id;
 }
 
@@ -4083,13 +4159,17 @@ int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std
         if (why) *why = "prefix cache save requires a .rad container to identify the model";
         return RAD_E_UNSUPPORTED;
     }
-    drain_p2p_snaps();
     const uint64_t t0 = rad_mono_ns();
     PrefixCache::FileStats st;
     int rc = RAD_OK;
     int64_t block = 0;
     {
         const auto lk = sched_.hold();
+        /* Fence every pending P2P snapshot inside the same scheduler lock that saves the cache,
+         * never erasing a slot before its D2H event lands so the step thread cannot restore an
+         * unfenced snapshot mid-flight. */
+        while (!p2p_snap_pending_.empty())
+            fence_p2p_snap_locked(p2p_snap_pending_.begin()->first);
         block = ranks_[0]->prefix.block_size();
         rc = ranks_[0]->prefix.save(target, id, ck_store_.mem_arena(), &st);
     }
@@ -4159,9 +4239,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             RAD_ERR("RADIANCE_CVEC_CAPTURE_FILE is incompatible with --kld / scoring mode");
             return RAD_E_UNSUPPORTED;
         }
-        if (cfg_.max_seqs != 1) {
-            RAD_ERR("RADIANCE_CVEC_CAPTURE_FILE requires max-num-seqs: 1 (got %lld)",
-                    (long long)cfg_.max_seqs);
+        if (cfg_.max_seqs != 1 || cfg_.effective_slot_seqs() != 1) {
+            RAD_ERR("RADIANCE_CVEC_CAPTURE_FILE requires max-num-seqs: 1 (got max_seqs=%lld, effective_slot_seqs=%lld)",
+                    (long long)cfg_.max_seqs, (long long)cfg_.effective_slot_seqs());
             return RAD_E_INVAL;
         }
         static std::atomic<bool> g_capture_engine_used{false};
@@ -4301,7 +4381,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         b->restore_fn = [this, b](const Request& req, bool whole_only) -> RestoreResult {
             if (req.parcel_in) handoff_import(req);
             if (!pump_) return RestoreResult::Whole;
-            const uint64_t salt = (req.sp.use_control_vector || req.use_cast)
+            const bool cast_eff = req.use_cast &&
+                                  !(req.cast_suppress_steer && b->cast_suppress_steer_on_tools);
+            const uint64_t salt = (req.sp.use_control_vector || cast_eff)
                                       ? (req.cvec_salt ? req.cvec_salt : b->salt_id)
                                       : 0;
             TierPump& P = *pump_;

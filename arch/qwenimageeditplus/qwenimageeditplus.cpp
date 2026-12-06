@@ -314,9 +314,12 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m, const R
     if (sec.size() != 3) sec = meta_list(meta, "rope_scaling.mrope_section");
     if (sec.size() != 3) sec = meta_list(meta, "rope_parameters.mrope_section");
     char sec_buf[48];
-    if (sec.size() == 3)
+    if (sec.size() == 3) {
+        for (double v : sec)
+            if (!std::isfinite(v) || v < 0.0 || v > 4096.0 || std::floor(v) != v)
+                return RAD_E_INVAL;
         std::snprintf(sec_buf, sizeof sec_buf, "%d %d %d", (int)sec[0], (int)sec[1], (int)sec[2]);
-    else
+    } else
         std::snprintf(sec_buf, sizeof sec_buf, "16 24 24");
     m.te_rope_sections = sec_buf;
 
@@ -463,7 +466,7 @@ static int declare_reference_encoder(RadBuilder* b, const RadModelMeta* meta, Mo
         return RAD_E_UNSUPPORTED;
     }
     for (double mv : mult)
-        if (!(mv > 0.0 && mv <= 64.0)) return RAD_E_INVAL;
+        if (!std::isfinite(mv) || mv < 1.0 || mv > 64.0 || std::floor(mv) != mv) return RAD_E_INVAL;
 
     m.b_enc_cu  = decl_b(b, nm.f("venc.cu"), RAD_I32, { 2 });
     m.op_enc_cu = dit_cu_repeat(b, 4, m.b_enc_cu);
@@ -498,7 +501,9 @@ static int declare_reference_encoder(RadBuilder* b, const RadModelMeta* meta, Mo
     const auto sd   = meta_list(meta, "vae.latents_std");
     if ((int64_t)mean.size() != Z || (int64_t)sd.size() != Z) return RAD_E_SHAPE;
     for (int64_t i = 0; i < Z; ++i) {
-        if (!std::isfinite(mean[i]) || !(sd[i] > 0) || !std::isfinite(sd[i])) return RAD_E_INVAL;
+        if (!std::isfinite(mean[i]) || !(sd[i] > 0.0) || !std::isfinite(sd[i]) ||
+            !std::isfinite(1.0 / sd[i]))
+            return RAD_E_INVAL;
         m.enc_mean += (i ? " " : "") + std::to_string(mean[i]);
         m.enc_std  += (i ? " " : "") + std::to_string(sd[i]);
     }
@@ -545,6 +550,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m, const 
     Geom gq_ms = g;
     gq_ms.max_tok = MS;
     m.t_ch = rad_meta_geti(meta, "transformer.timestep_channels", 256);
+    if (m.t_ch < 2 || m.t_ch > 4096 || (m.t_ch % 2) != 0) return RAD_E_INVAL;
     m.b_tp      = decl_b(b, nm.f("dit.tp"), RAD_BF16, { MS, m.t_ch });
     m.b_te1     = decl_b(b, nm.f("dit.te1"), RAD_BF16, { MS, D });
     m.b_te1s    = decl_b(b, nm.f("dit.te1s"), RAD_BF16, { MS, D });
@@ -627,10 +633,17 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m, const 
 
     const std::vector<double> ax = meta_list(meta, "transformer.axes_dims_rope");
     char sec_buf[48];
-    if (ax.size() == 3 && (int64_t)(ax[0] + ax[1] + ax[2]) == hd)
-        std::snprintf(sec_buf, sizeof sec_buf, "%d %d %d",
-                      (int)ax[0] / 2, (int)ax[1] / 2, (int)ax[2] / 2);
-    else
+    if (ax.size() == 3) {
+        for (double v : ax)
+            if (!std::isfinite(v) || v < 0.0 || v > 4096.0 || std::floor(v) != v ||
+                ((int64_t)v % 2) != 0)
+                return RAD_E_INVAL;
+        if ((int64_t)ax[0] + (int64_t)ax[1] + (int64_t)ax[2] == hd)
+            std::snprintf(sec_buf, sizeof sec_buf, "%d %d %d",
+                          (int)ax[0] / 2, (int)ax[1] / 2, (int)ax[2] / 2);
+        else
+            std::snprintf(sec_buf, sizeof sec_buf, "8 28 28");
+    } else
         std::snprintf(sec_buf, sizeof sec_buf, "8 28 28");
     m.dit_sections = sec_buf;
 
@@ -911,10 +924,15 @@ static int declare_decoder(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         std::fprintf(stderr, "radiance: qwenimageeditplus: decoder requires Wan 2.1 16ch VAE\n");
         return RAD_E_INVAL;
     }
-    for (double mv : mult)
-        if (!(mv > 0.0 && mv <= 64.0)) return RAD_E_INVAL;
-    for (double sv : sd)
-        if (!(sv != 0.0 && std::isfinite(sv))) return RAD_E_INVAL;
+    for (size_t i = 0; i < mult.size(); ++i) {
+        const double mv = mult[i];
+        if (!std::isfinite(mv) || mv < 1.0 || mv > 64.0 || std::floor(mv) != mv) return RAD_E_INVAL;
+        if (i > 0 && ((base * (int64_t)mv) % 2) != 0) return RAD_E_INVAL;
+    }
+    for (int64_t i = 0; i < zd; ++i)
+        if (!std::isfinite(mean[(size_t)i]) || !(sd[(size_t)i] > 0.0) ||
+            !std::isfinite(sd[(size_t)i]) || !std::isfinite(1.0 / sd[(size_t)i]))
+            return RAD_E_INVAL;
 
     for (int64_t k = 0; k < 4 * zd; ++k) {
         char t[64];

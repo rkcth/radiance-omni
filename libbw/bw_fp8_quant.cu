@@ -829,7 +829,7 @@ __global__ void bw_gate_quant_fp8_g32_kernel(const void* gate, bw::TensorView gv
                                              void* sc_out, bw::TensorView sv,
                                              void* ob, bw::TensorView obv,
                                              int64_t rows, int64_t n, int64_t ngrp,
-                                             int act) {
+                                             int act, int64_t x_groups) {
     const int64_t tid_g = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int64_t sub   = tid_g >> 3;
     const int     sl    = static_cast<int>(tid_g & 7);
@@ -838,8 +838,9 @@ __global__ void bw_gate_quant_fp8_g32_kernel(const void* gate, bw::TensorView gv
     const int64_t r   = sub / ngrp;
     const int64_t gi  = sub % ngrp;
     const int64_t c0  = gi * 32 + static_cast<int64_t>(sl) * 4;
+    const int64_t xk  = (x_groups > 1) ? (n / x_groups) : n;
     const int64_t gb  = bw::rowoff(gv, r, n), gs = bw::laststride(gv);
-    const int64_t xb  = bw::rowoff(xv, r, n), xs = bw::laststride(xv);
+    const int64_t xb  = (x_groups > 1) ? 0 : bw::rowoff(xv, r, n), xs = bw::laststride(xv);
     const int64_t qb  = bw::rowoff(qv, r, n), qs = bw::laststride(qv);
     const int64_t obb = ob ? bw::rowoff(obv, r, n) : 0;
     const int64_t obs = ob ? bw::laststride(obv)   : 1;
@@ -852,7 +853,10 @@ __global__ void bw_gate_quant_fp8_g32_kernel(const void* gate, bw::TensorView gv
         const int64_t c = c0 + j;
         if (c < n) {
             const float gt  = bw::ld_dt(gv.dtype, gate, gb + c * gs);
-            const float xv_ = bw::ld_dt(xv.dtype, x,    xb + c * xs);
+            const int64_t xoff = (x_groups > 1)
+                ? (bw::rowoff(xv, (c / xk) * rows + r, xk) + (c % xk) * xs)
+                : (xb + c * xs);
+            const float xv_ = bw::ld_dt(xv.dtype, x, xoff);
             const float val = bw_gate_act_mul_bf16(gt, xv_, act);
             reg[j] = val;
             const float av = fabsf(val);
@@ -898,7 +902,7 @@ __global__ void bw_gate_quant_fp8_warp_kernel(const void* gate, bw::TensorView g
                                               void* sc_out, bw::TensorView sv,
                                               void* ob, bw::TensorView obv,
                                               int64_t rows, int64_t n, int64_t g, int64_t ngrp,
-                                              int act) {
+                                              int act, int64_t x_groups) {
     const int64_t wid  = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
     const int     lane = threadIdx.x & 31;
     if (wid >= rows * ngrp) return;
@@ -908,8 +912,9 @@ __global__ void bw_gate_quant_fp8_warp_kernel(const void* gate, bw::TensorView g
     const int64_t k0  = gi * g;
     const int64_t k1  = (k0 + g < n) ? (k0 + g) : n;
     const int64_t len = k1 - k0;
+    const int64_t xk  = (x_groups > 1) ? (n / x_groups) : n;
     const int64_t gb  = bw::rowoff(gv, r, n), gs = bw::laststride(gv);
-    const int64_t xb  = bw::rowoff(xv, r, n), xs = bw::laststride(xv);
+    const int64_t xb  = (x_groups > 1) ? 0 : bw::rowoff(xv, r, n), xs = bw::laststride(xv);
     const int64_t qb  = bw::rowoff(qv, r, n), qs = bw::laststride(qv);
     const int64_t obb = ob ? bw::rowoff(obv, r, n) : 0;
     const int64_t obs = ob ? bw::laststride(obv)   : 1;
@@ -924,7 +929,10 @@ __global__ void bw_gate_quant_fp8_warp_kernel(const void* gate, bw::TensorView g
         for (int j = 0; j < 4; ++j) {
             const int64_t c = c0 + j;
             const float gt  = bw::ld_dt(gv.dtype, gate, gb + c * gs);
-            const float xv_ = bw::ld_dt(xv.dtype, x,    xb + c * xs);
+            const int64_t xoff = (x_groups > 1)
+                ? (bw::rowoff(xv, (c / xk) * rows + r, xk) + (c % xk) * xs)
+                : (xb + c * xs);
+            const float xv_ = bw::ld_dt(xv.dtype, x, xoff);
             const float val = bw_gate_act_mul_bf16(gt, xv_, act);
             reg[j] = val;
             const float av = fabsf(val);
@@ -953,7 +961,10 @@ __global__ void bw_gate_quant_fp8_warp_kernel(const void* gate, bw::TensorView g
         if (i < len) {
             const int64_t c = k0 + i;
             const float gt  = bw::ld_dt(gv.dtype, gate, gb + c * gs);
-            const float xv_ = bw::ld_dt(xv.dtype, x,    xb + c * xs);
+            const int64_t xoff = (x_groups > 1)
+                ? (bw::rowoff(xv, (c / xk) * rows + r, xk) + (c % xk) * xs)
+                : (xb + c * xs);
+            const float xv_ = bw::ld_dt(xv.dtype, x, xoff);
             const float val = bw_gate_act_mul_bf16(gt, xv_, act);
             reg[it] = val;
             const float av = fabsf(val);
@@ -989,7 +1000,7 @@ __global__ void bw_gate_quant_fp8_block_kernel(const void* gate, bw::TensorView 
                                                void* sc_out, bw::TensorView sv,
                                                void* ob, bw::TensorView obv,
                                                int64_t rows, int64_t n, int64_t g, int64_t ngrp,
-                                               int act) {
+                                               int act, int64_t x_groups) {
     const int64_t blk = static_cast<int64_t>(blockIdx.x);
     const int64_t r   = blk / ngrp;
     const int64_t gi  = blk % ngrp;
@@ -998,8 +1009,9 @@ __global__ void bw_gate_quant_fp8_block_kernel(const void* gate, bw::TensorView 
     const int64_t k0  = gi * g;
     const int64_t k1  = (k0 + g < n) ? (k0 + g) : n;
     const int64_t len = k1 - k0;
+    const int64_t xk  = (x_groups > 1) ? (n / x_groups) : n;
     const int64_t gb  = bw::rowoff(gv, r, n), gs = bw::laststride(gv);
-    const int64_t xb  = bw::rowoff(xv, r, n), xs = bw::laststride(xv);
+    const int64_t xb  = (x_groups > 1) ? 0 : bw::rowoff(xv, r, n), xs = bw::laststride(xv);
     const int64_t qb  = bw::rowoff(qv, r, n), qs = bw::laststride(qv);
     const int64_t obb = ob ? bw::rowoff(obv, r, n) : 0;
     const int64_t obs = ob ? bw::laststride(obv)   : 1;
@@ -1009,7 +1021,10 @@ __global__ void bw_gate_quant_fp8_block_kernel(const void* gate, bw::TensorView 
     for (int64_t i = threadIdx.x; i < len; i += kQuantThreads) {
         const int64_t c = k0 + i;
         const float gt  = bw::ld_dt(gv.dtype, gate, gb + c * gs);
-        const float xv_ = bw::ld_dt(xv.dtype, x,    xb + c * xs);
+        const int64_t xoff = (x_groups > 1)
+            ? (bw::rowoff(xv, (c / xk) * rows + r, xk) + (c % xk) * xs)
+            : (xb + c * xs);
+        const float xv_ = bw::ld_dt(xv.dtype, x, xoff);
         const float val = bw_gate_act_mul_bf16(gt, xv_, act);
         const float av  = fabsf(val);
         if (av > am) am = av;
@@ -1021,7 +1036,10 @@ __global__ void bw_gate_quant_fp8_block_kernel(const void* gate, bw::TensorView 
     for (int64_t i = threadIdx.x; i < len; i += kQuantThreads) {
         const int64_t c = k0 + i;
         const float gt  = bw::ld_dt(gv.dtype, gate, gb + c * gs);
-        const float xv_ = bw::ld_dt(xv.dtype, x,    xb + c * xs);
+        const int64_t xoff = (x_groups > 1)
+            ? (bw::rowoff(xv, (c / xk) * rows + r, xk) + (c % xk) * xs)
+            : (xb + c * xs);
+        const float xv_ = bw::ld_dt(xv.dtype, x, xoff);
         const float val = bw_gate_act_mul_bf16(gt, xv_, act);
         if (ob) bw::st_dt(obv.dtype, ob, obb + c * obs, val);
         float cv = val * inv;
@@ -1740,7 +1758,6 @@ extern "C" int bw_rad_gated_quant_fp8(const RadArgs* a, RadStream s) {
 
 extern "C" int bw_rad_gate_quant_fp8(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 4) return RAD_E_INVAL;
-    if (rad_args_geti_or(a, "x_groups", 1) != 1) return RAD_E_UNSUPPORTED;
     const RadTensor* gate = rad_arg_in(a, 0);
     const RadTensor* x    = rad_arg_in(a, 1);
     const RadTensor* q    = rad_arg_in(a, 2);
@@ -1761,14 +1778,21 @@ extern "C" int bw_rad_gate_quant_fp8(const RadArgs* a, RadStream s) {
     else return RAD_E_UNSUPPORTED;
 
     const int64_t n = rad_args_geti_or(a, "n", 0);
-    if (n <= 0) return RAD_E_SHAPE;
-    const int64_t rows = rad_tensor_numel(x) / n;
+    const int64_t x_groups = rad_args_geti_or(a, "x_groups", 1);
+    if (n <= 0 || x_groups < 1 || (n % x_groups) != 0) return RAD_E_SHAPE;
+    const int64_t xk = n / x_groups;
+    const int64_t x_nel = rad_tensor_numel(x);
+    if ((x_nel % n) != 0) return RAD_E_SHAPE;
+    const int64_t rows = x_nel / n;
     if (rows <= 0 || rad_tensor_numel(gate) < rows * n || rad_tensor_numel(q) < rows * n)
+        return RAD_E_SHAPE;
+    if (x_groups > 1 && (x->rank != 2 || x->shape[0] != x_groups * rows || x->shape[1] != xk))
         return RAD_E_SHAPE;
     if (ob && rad_tensor_numel(ob) < rows * n) return RAD_E_SHAPE;
 
     int64_t g = rad_args_geti_or(a, "group", 0);
     if (g <= 0 || g > n) g = n;
+    if (x_groups > 1 && (xk % g) != 0) return RAD_E_SHAPE;
     const int64_t ngrp = (n + g - 1) / g;
     if (rad_tensor_numel(sc) < rows * ngrp) return RAD_E_SHAPE;
 
@@ -1781,7 +1805,7 @@ extern "C" int bw_rad_gate_quant_fp8(const RadArgs* a, RadStream s) {
             gate->data, bw::make_view(gate), x->data, bw::make_view(x),
             q->data, bw::make_view(q), sc->data, bw::make_view(sc),
             ob ? ob->data : nullptr, bw::make_view(ob),
-            rows, n, ngrp, act);
+            rows, n, ngrp, act, x_groups);
     } else if (g <= kWarpMaxGrp) {
         const int64_t g1d = (rows * ngrp * 32 + kQuantThreads - 1) / kQuantThreads;
         if (!bw::grid_fits_1d(g1d)) return RAD_E_SHAPE;
@@ -1789,14 +1813,14 @@ extern "C" int bw_rad_gate_quant_fp8(const RadArgs* a, RadStream s) {
             gate->data, bw::make_view(gate), x->data, bw::make_view(x),
             q->data, bw::make_view(q), sc->data, bw::make_view(sc),
             ob ? ob->data : nullptr, bw::make_view(ob),
-            rows, n, g, ngrp, act);
+            rows, n, g, ngrp, act, x_groups);
     } else {
         if (!bw::grid_fits_1d(rows * ngrp)) return RAD_E_SHAPE;
         bw_gate_quant_fp8_block_kernel<<<static_cast<unsigned>(rows * ngrp), kQuantThreads, 0, cs>>>(
             gate->data, bw::make_view(gate), x->data, bw::make_view(x),
             q->data, bw::make_view(q), sc->data, bw::make_view(sc),
             ob ? ob->data : nullptr, bw::make_view(ob),
-            rows, n, g, ngrp, act);
+            rows, n, g, ngrp, act, x_groups);
     }
     return bw::check_cuda(cudaGetLastError());
 }

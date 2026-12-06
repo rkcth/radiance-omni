@@ -2793,4 +2793,26 @@ TEST(decl_op_opt_never_records_device_holes_and_kv_group_row_elems_null_safe) {
     CHECK(b.program().device_holes(/*host_only=*/true).empty());
 }
 
+TEST(no_device_code_mode_rejects_ref_only_optional_and_declared_ops) {
+    Registry reg;
+    REQUIRE_EQ(reg.load_dir(home() + "/kernels", { "libref" }), RAD_OK);
+    reg.set_no_device_code(true);
+
+    RadModelMeta meta = make_meta();
+    RadBuildCtx ctx = make_ctx();
+    Builder b(reg, meta, ctx);
+
+    /* With only libref loaded and --device host (no_device_code), reference-only rows
+     * must not report as declared or resolve optional ops. */
+    CHECK(!b.op_declared("rmsnorm"));
+    const rad_weight w = decl_w(b, "w.norm", 1, 128);
+    const RadParam ps[] = {
+        RAD_RANGE("M", 1, 8), RAD_INT("n", 128), RAD_F64("eps", 1e-6),
+        RAD_F64("wadd", 0.0), RAD_STR("dtype", "bf16"),
+    };
+    const rad_op opt_h = b.decl_op("rmsnorm", ps, 5, &w, 1, /*optional=*/true);
+    CHECK_EQ(opt_h, RAD_NULL_HANDLE);
+    CHECK(b.program().misses.empty());
+}
+
 RAD_TEST_MAIN()

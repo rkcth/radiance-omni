@@ -679,12 +679,23 @@ int LayerStager::init(const Program& prog, const Plan& plan, Mover* mover) {
                     RAD_ERR("layer stager: dense layer %d has multiple staged units in slab class %d",
                             L.layer, klass);
                     layers_.clear();
+                    first_of_.clear();
+                    last_of_.clear();
                     return RAD_E_UNSUPPORTED;
                 }
                 seen_classes.push_back(klass);
+            }
+        }
+    }
+    for (const Layer& L : layers_) {
+        for (int32_t u : L.units) {
+            const int32_t klass = plan.units[(size_t)u].slab_class;
+            if (klass >= 0) {
                 const int rc = mover->reserve_layer_stage(klass);
                 if (rc < 0) {
                     layers_.clear();
+                    first_of_.clear();
+                    last_of_.clear();
                     return rc;
                 }
             }
@@ -695,6 +706,8 @@ int LayerStager::init(const Program& prog, const Plan& plan, Mover* mover) {
         if ((!done_[b] && rad_event_create_local(&done_[b]) < 0) ||
             (!free_[b] && rad_event_create_local(&free_[b]) < 0)) {
             layers_.clear();
+            first_of_.clear();
+            last_of_.clear();
             return RAD_E_DEVICE;
         }
     mover_ = mover;
