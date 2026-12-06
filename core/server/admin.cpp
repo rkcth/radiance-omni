@@ -676,6 +676,14 @@ HttpResponse Server::handle_prefix_cache_save(const HttpRequest& req) {
             err_bad("path", why.empty() ? "no path given and --prefix-cache-save is not configured"
                                         : why),
             req.peer);
+    if (rc == RAD_E_FORMAT) {
+        ApiError e;
+        e.status  = 409;
+        e.type    = "conflict_error";
+        e.param   = "path";
+        e.message = why.empty() ? "refusing to overwrite unsafe or non-RADPCS02 target" : why;
+        return error_response(e, req.peer);
+    }
     if (rc < 0)
         return error_response(
             err_internal(why.empty() ? "saving the prefix cache failed" : why), req.peer);

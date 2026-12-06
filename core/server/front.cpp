@@ -942,6 +942,12 @@ HttpResponse Front::forward(HttpRequest q) {
                                 "--dashboard-readonly-remote for private LAN read-only access");
         }
     }
+    if (pc_save && !caller_is_operator(q)) {
+        return refuse(q.path, 403, "permission_error",
+                      "without --api-key, /admin/prefix-cache/save runs only from a loopback "
+                      "client naming this machine; start the server with --api-key to run it "
+                      "from elsewhere");
+    }
     if (dashboard_read(q) || validation || cvec_change || pc_save) {
         Entry* r = nullptr;
         bool via_virtual = false;

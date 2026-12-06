@@ -4183,7 +4183,9 @@ static void note_prefix_file(const char* did, const std::string& path,
 
 void Engine::prefix_file_load() {
     cached_prefix_identity_.clear();
-    prefix_file_loaded_ = false;
+    cached_prefix_ck_bytes_ = 0;
+    prefix_file_loaded_     = false;
+    prefix_target_unsafe_   = false;
     if (cfg_.prefix_cache_save.empty() || ranks_.empty()) return;
     if (cfg_.deterministic) {
         RAD_INFO("prefix cache: --prefix-cache-save skipped under --deterministic");
@@ -4194,13 +4196,16 @@ void Engine::prefix_file_load() {
                  "nothing will be loaded or saved");
         return;
     }
-    /* Capture immutable startup identity once (prevents rolling-update TOCTOU at shutdown). */
+    /* Capture immutable startup identity and checkpoint slot size once (prevents rolling-update
+     * TOCTOU and Fleet release_host_spare() ck_store_.close() identity drift at shutdown). */
     cached_prefix_identity_ = prefix_file_identity();
     if (cached_prefix_identity_.empty()) {
         RAD_WARN("prefix cache: --prefix-cache-save needs a .rad/.omni container to fingerprint "
                  "the model; it is off for %s", cfg_.model.c_str());
         return;
     }
+    const HostArena* ck_arena = ck_store_.mem_arena();
+    cached_prefix_ck_bytes_ = (ck_arena && ck_arena->enabled()) ? ck_arena->slot_bytes() : 0;
     const uint64_t t0 = rad_mono_ns();
     PrefixCache::FileStats st;
     const auto lk = sched_.hold();   /* a session release from an HTTP thread waits */
@@ -4219,18 +4224,22 @@ void Engine::prefix_file_load() {
             RAD_WARN("prefix cache: %s is not a valid owned RADPCS02 file; disabling save on "
                      "shutdown for this path", cfg_.prefix_cache_save.c_str());
             cached_prefix_identity_.clear();
+            prefix_target_unsafe_ = true;
         }
     } else {
         RAD_WARN("prefix cache: reading %s failed (%s), starting cold",
                  cfg_.prefix_cache_save.c_str(), rad_strerror(rc));
-        if (!persist::verify_overwrite_safe(cfg_.prefix_cache_save, "RADPCS02", 8))
+        if (!persist::verify_overwrite_safe(cfg_.prefix_cache_save, "RADPCS02", 8)) {
             cached_prefix_identity_.clear();
+            prefix_target_unsafe_ = true;
+        }
     }
 }
 
-/* After the step loop and every rank thread have stopped: drain any in-flight P1.1 async restore
- * first (binding each rank's device explicitly), then land both already-in-flight and queued host
- * writebacks so the last served turns are included in the write-on-close snapshot. */
+/* After the step loop and every rank thread have stopped and drain_streams() has synced every
+ * rank's compute/checkpoint stream: drain any in-flight P1.1 async restore first (binding each
+ * rank's device explicitly), then land both already-in-flight and queued host writebacks so the
+ * last served turns are included in the write-on-close snapshot. */
 void Engine::prefix_file_save() {
     if (cfg_.prefix_cache_save.empty() || ranks_.empty() || cfg_.deterministic) return;
     const std::string& id = cached_prefix_identity_;
@@ -4276,9 +4285,12 @@ void Engine::prefix_file_save() {
         block = ranks_[0]->prefix.block_size();
         /* When startup did not load a matching file (cold start or cross-model mismatch) and nothing
          * was cached during this run, skip writing a 0-entry file so an existing snapshot belonging
-         * to another model is never clobbered on a quick Ctrl-C. */
+         * to another model is never clobbered on a quick Ctrl-C. Pass cached_prefix_ck_bytes_ so
+         * a parked model whose empty ck_store_ was released by Fleet::release_spares() still
+         * writes an identity matching the next startup. */
         rc = ranks_[0]->prefix.save_stage(cfg_.prefix_cache_save, id, ck_store_.mem_arena(),
-                                          &staged, /*skip_if_empty=*/!prefix_file_loaded_);
+                                          &staged, /*skip_if_empty=*/!prefix_file_loaded_,
+                                          cached_prefix_ck_bytes_);
     }
 
     PrefixCache::FileStats st;
@@ -4295,9 +4307,10 @@ void Engine::prefix_file_save() {
 
 /* On-demand save from an HTTP thread (POST /admin/prefix-cache/save).
  * Security (P0): clients may NOT choose an arbitrary filesystem path; always writes strictly to
- * the operator-configured --prefix-cache-save target, fences async P2P snapshots under
- * sched_.hold(), and releases sched_.hold() BEFORE fflush/fsync/rename/parent-dir-fsync so the
- * scheduler step loop is never stalled on synchronous disk barriers. */
+ * the operator-configured --prefix-cache-save target, fences async P2P snapshots and per-rank
+ * compute streams (checkpoint D2H copies) under sched_.hold() before staging, and releases
+ * sched_.hold() and T.mu_ BEFORE fflush/fsync/rename/fclose/parent-dir-fsync/stale-tmp sweep so
+ * synchronous disk barriers never run under the scheduler lock. */
 int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std::string* why) {
     if (!path.empty()) {
         if (why) *why = "client-supplied path is not permitted; configure --prefix-cache-save at startup";
@@ -4322,12 +4335,12 @@ int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std
     }
     const std::string& id = cached_prefix_identity_;
     if (id.empty()) {
-        if (!file_) {
-            if (why) *why = "prefix cache save requires a .rad/.omni container to fingerprint the model";
-            return RAD_E_UNSUPPORTED;
+        if (prefix_target_unsafe_) {
+            if (why) *why = "prefix cache save disabled: target is not a valid owned RADPCS02 file";
+            return RAD_E_FORMAT;
         }
-        if (why) *why = "prefix cache save disabled: target is not a valid owned RADPCS02 file";
-        return RAD_E_FORMAT;
+        if (why) *why = "prefix cache save requires a stat-able .rad/.omni container to fingerprint the model";
+        return RAD_E_UNSUPPORTED;
     }
 
     std::lock_guard<std::mutex> save_lk(prefix_save_mu_);
@@ -4342,11 +4355,35 @@ int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std
          * unfenced snapshot mid-flight. */
         while (!p2p_snap_pending_.empty())
             fence_p2p_snap_locked(p2p_snap_pending_.begin()->first);
+
+        /* Fence every rank's compute stream before reading ck_store_.mem_arena() so async D2H
+         * checkpoint copies from save_checkpoints() (non-final prefill chunks, TP > 1 follower
+         * shards, and early block-drafter commits) have landed before CRC32C staging. */
+        const HostArena* ck_arena = ck_store_.mem_arena();
+        if (ck_arena && ck_arena->enabled()) {
+            const int prev_dev = dev_current();
+            bool switched = false;
+            for (const auto& rk : ranks_) {
+                if (!rk) continue;
+                RadStream strm = rk->ctx.stream();
+                if (!strm) continue;
+                if (rk->device >= 0) {
+                    if (rad_dev_set(rk->device) < 0) { rc = RAD_E_DEVICE; break; }
+                    switched = true;
+                }
+                const int src = rad_stream_sync(strm);
+                if (src < 0) { rc = src; break; }
+            }
+            if (switched && prev_dev >= 0) (void)rad_dev_set(prev_dev);
+        }
+
         block = ranks_[0]->prefix.block_size();
-        rc = ranks_[0]->prefix.save_stage(target, id, ck_store_.mem_arena(), &staged,
-                                          /*skip_if_empty=*/false);
+        if (rc == RAD_OK) {
+            rc = ranks_[0]->prefix.save_stage(target, id, ck_arena, &staged,
+                                              /*skip_if_empty=*/false, cached_prefix_ck_bytes_);
+        }
     }
-    /* sched_.hold() and T.mu_ are now released: fflush + fsync + fclose + rename + dir fsync
+    /* sched_.hold() and T.mu_ are now released: fflush + fsync + rename + fclose + dir fsync
      * execute completely outside the scheduler lock. */
     PrefixCache::FileStats st;
     if (rc == RAD_OK) rc = PrefixCache::commit_staged(&staged, &st);
@@ -4358,6 +4395,9 @@ int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std
         if (why) *why = fmt("writing %s failed (%s)", target.c_str(), rad_strerror(rc));
         return rc;
     }
+    /* Now that this process owns a RADPCS02 snapshot on disk, a subsequent /reset_prefix_cache
+     * or TTL expiry followed by clean shutdown must overwrite it rather than skipping on empty. */
+    prefix_file_loaded_ = true;
     note_prefix_file("saved", target, st, block, t0);
     if (out) {
         out->path      = target;
@@ -4996,10 +5036,16 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     xstats_close();
     /* A step-loop error takes precedence over the transport's status. */
     const int ls = loop_status_.load(std::memory_order_acquire);
-    /* Write-on-close persistence runs ONLY on a clean shutdown (zero serving-time disk writes). */
+    /* Write-on-close persistence runs ONLY on a clean shutdown (zero serving-time disk writes).
+     * Drain every rank's compute/checkpoint/P2P streams BEFORE prefix_file_save() so no in-flight
+     * async D2H checkpoint write can be serialized into RADPCS02. */
     if (serving && ls >= 0 && s >= 0) {
-        drain_p2p_snaps();
-        prefix_file_save();
+        if (drain_streams() >= 0) {
+            prefix_file_save();
+        } else {
+            RAD_WARN("prefix cache: device stream drain failed at shutdown; skipping save to "
+                     "avoid persisting torn checkpoints");
+        }
         expert_residency_save();
     }
     return ls < 0 ? ls : s;

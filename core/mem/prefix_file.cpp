@@ -205,7 +205,7 @@ PrefixCache::StagedSave& PrefixCache::StagedSave::operator=(StagedSave&& o) noex
 
 int PrefixCache::save_stage(const std::string& path, const std::string& identity,
                             const HostArena* ck_store, StagedSave* staged,
-                            bool skip_if_empty) const {
+                            bool skip_if_empty, int64_t identity_ck_bytes) const {
     if (!staged) return RAD_E_INVAL;
     *staged = StagedSave{};
     if (persist::is_directory_like_path(path) || identity.empty()) return RAD_E_INVAL;
@@ -300,7 +300,8 @@ int PrefixCache::save_stage(const std::string& path, const std::string& identity
         return RAD_E_FORMAT;
     }
 
-    const std::string id = file_id(identity, slot_bytes, ck_bytes, block_size_);
+    const int64_t id_ck_bytes = identity_ck_bytes >= 0 ? identity_ck_bytes : ck_bytes;
+    const std::string id = file_id(identity, slot_bytes, id_ck_bytes, block_size_);
     if (id.size() > kMaxIdLen) {
         RAD_WARN("prefix cache: identity string too large (%zu B > %u B); not saving",
                  id.size(), (unsigned)kMaxIdLen);
@@ -411,8 +412,10 @@ int PrefixCache::commit_staged(StagedSave* staged, FileStats* out) {
     const std::string tmp  = staged->tmp_path;
     staged->tmp_path.clear();
 
-    /* Flush + fsync + close + rename outside T.mu_ and sched_.hold(), preserving the very first
-     * errno on failure. The exclusive flock acquired by open_atomic_tmp stays held until fclose. */
+    /* Flush + fsync + verify + rename + close outside T.mu_ and sched_.hold(), preserving the
+     * very first errno on failure. Renaming BEFORE fclose keeps the exclusive flock acquired by
+     * open_atomic_tmp active across the atomic rename so no concurrent stale-tmp sweep can delete
+     * the temp file in between. */
     int fail_errno = 0;
     bool ok = true;
     if (std::fflush(f) != 0) {
@@ -428,14 +431,11 @@ int PrefixCache::commit_staged(StagedSave* staged, FileStats* out) {
         fail_errno = errno ? errno : EIO;
         ok = false;
     }
-    if (std::fclose(f) != 0 && ok) {
-        fail_errno = errno ? errno : EIO;
-        ok = false;
-    }
-    /* Re-verify destination immediately before rename() to narrow TOCTOU. */
+    /* Re-verify destination immediately before rename() to narrow TOCTOU (while flock is held). */
     if (ok && !persist::verify_overwrite_safe(path, kPcsMagic, sizeof kPcsMagic)) {
         RAD_WARN("prefix cache: refusing to overwrite %s (destination changed to non-RADPCS02/unsafe file)",
                  path.c_str());
+        std::fclose(f);
         (void)::unlink(tmp.c_str());
         return RAD_E_FORMAT;
     }
@@ -443,8 +443,13 @@ int PrefixCache::commit_staged(StagedSave* staged, FileStats* out) {
         if (ok) fail_errno = errno ? errno : EIO;
         RAD_WARN("prefix cache: writing %s failed: %s", path.c_str(),
                  std::strerror(fail_errno ? fail_errno : EIO));
+        std::fclose(f);
         (void)::unlink(tmp.c_str());
         return RAD_E_IO;
+    }
+    if (std::fclose(f) != 0) {
+        RAD_WARN("prefix cache: closing committed file %s failed: %s", path.c_str(),
+                 std::strerror(errno));
     }
     (void)persist::fsync_parent_dir(path, "prefix cache");
     /* Reclaim any stale `.tmp.XXXXXX` files left by earlier interrupted shutdowns (lock-free). */
@@ -456,10 +461,11 @@ int PrefixCache::commit_staged(StagedSave* staged, FileStats* out) {
 }
 
 int PrefixCache::save(const std::string& path, const std::string& identity,
-                      const HostArena* ck_store, FileStats* out, bool skip_if_empty) const {
+                      const HostArena* ck_store, FileStats* out, bool skip_if_empty,
+                      int64_t identity_ck_bytes) const {
     if (out) *out = FileStats{};
     StagedSave staged;
-    const int rc = save_stage(path, identity, ck_store, &staged, skip_if_empty);
+    const int rc = save_stage(path, identity, ck_store, &staged, skip_if_empty, identity_ck_bytes);
     if (rc < 0) return rc;
     return commit_staged(&staged, out);
 }

@@ -1095,10 +1095,13 @@ private:
      * eviction that would otherwise erase what the copies cover. True when any landed. */
     bool flush_copies();
     /* --prefix-cache-save: complete identity fingerprint captured once at startup (preventing
-     * rolling-upgrade TOCTOU), startup load before step loop, graceful-shutdown save, and locked
+     * rolling-upgrade TOCTOU), startup checkpoint slot size (preserved across Fleet
+     * release_host_spare), startup load before step loop, graceful-shutdown save, and locked
      * on-demand admin save (serialized by prefix_save_mu_; fsync/rename run outside sched_.hold()). */
     std::string cached_prefix_identity_;
-    bool        prefix_file_loaded_ = false;
+    int64_t     cached_prefix_ck_bytes_ = 0;
+    bool        prefix_file_loaded_     = false;
+    bool        prefix_target_unsafe_   = false;
     std::mutex  prefix_save_mu_;
     std::string prefix_file_identity() const;
     void prefix_file_load();

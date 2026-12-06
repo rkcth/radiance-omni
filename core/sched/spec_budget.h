@@ -27,14 +27,25 @@
  */
 #pragma once
 
+#include "rad_spechub.h"
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 namespace rad {
 
 namespace spec_detail {
+
+template <size_t N>
+constexpr std::array<double, N> filled_array(double v) {
+    std::array<double, N> a{};
+    for (size_t i = 0; i < N; ++i) a[i] = v;
+    return a;
+}
 
 /* NaN maps to lo; +Inf clamps to hi and -Inf clamps to lo so monotonicity holds on [-Inf, +Inf]. */
 inline double safe_clamp(double v, double lo, double hi) {
@@ -76,7 +87,8 @@ inline double safe_log1pexp(double x) {
 /* Trivially copyable parameter snapshot used on the decision path (frozen between steps so
  * concurrent readers and step-level decisions see immutable parameters). */
 struct SpecOnlineParams {
-    static constexpr int    kMaxPos         = 8;      /* RAD_MTP_COUPLE_MAX_ROUNDS */
+    static constexpr int    kMaxPos         = (int)RAD_MTP_COUPLE_MAX_ROUNDS;
+    static_assert(kMaxPos >= 1 && kMaxPos <= 255, "Obs::pos is uint8_t");
     static constexpr double kProbEps        = 1e-4;
     static constexpr double kDefaultSlope   = 1.0;
     static constexpr double kDefaultPriorQ  = 0.75;
@@ -93,7 +105,7 @@ struct SpecOnlineParams {
     static constexpr uint32_t kEstProbeEvery = 16;
 
     double  slope = kDefaultSlope;
-    double  intercept[kMaxPos] = {};
+    std::array<double, (size_t)kMaxPos> intercept = {};
     /* Exact arrowhead-Hessian inverse diagnostics for O(1) conservative LCB:
      *   S       = H_00 - sum_k H_0k^2 / H_kk  >= kLambdaW > 0
      *   D_k     = H_kk                         >= kLambdaB > 0
@@ -101,16 +113,12 @@ struct SpecOnlineParams {
      *   se_b[k] = 1 / sqrt(D_k)
      */
     double  sqrt_S = 1.4142135623730951;              /* sqrt(kLambdaW) */
-    double  center[kMaxPos] = {};
-    double  se_b[kMaxPos] = {
-        0.7071067811865475, 0.7071067811865475, 0.7071067811865475, 0.7071067811865475,
-        0.7071067811865475, 0.7071067811865475, 0.7071067811865475, 0.7071067811865475,
-    };
+    std::array<double, (size_t)kMaxPos> center = {};
+    std::array<double, (size_t)kMaxPos> se_b =
+        spec_detail::filled_array<(size_t)kMaxPos>(0.7071067811865475);
     /* Smoothed online mean logit(q_max) per position for unobserved future rounds. */
-    double  logit_q_ewma[kMaxPos] = {
-        1.0986122886681098, 1.0986122886681098, 1.0986122886681098, 1.0986122886681098,
-        1.0986122886681098, 1.0986122886681098, 1.0986122886681098, 1.0986122886681098,
-    };
+    std::array<double, (size_t)kMaxPos> logit_q_ewma =
+        spec_detail::filled_array<(size_t)kMaxPos>(1.0986122886681098);
     double  lcb_z = kDefaultLcbZ;
     int64_t n_chains = 0;
     int64_t n_obs    = 0;
@@ -236,6 +244,9 @@ struct SpecOnlineParams {
         return best_k;
     }
 };
+
+static_assert(std::is_trivially_copyable_v<SpecOnlineParams>,
+              "SpecOnlineParams must remain trivially copyable for lock-free step snapshots");
 
 /* Stateful online estimator holding a fixed-size sliding ring buffer of censored (pos, z, y)
  * observations and fitting SpecOnlineParams via active-set box-constrained penalized-MLE

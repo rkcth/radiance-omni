@@ -10254,4 +10254,25 @@ TEST(prefix_cache_staged_save_commit_and_raii_cleanup) {
     CHECK_EQ(lst.snapshots, 1ll);
     CHECK_EQ(lst.sessions, 1ll);
     CHECK(::access(path.c_str(), F_OK) != 0);
+
+    /* 3. Parked Fleet release_host_spare() scenario: ck_store is closed (nullptr) while host KV
+     * tier still holds warm blocks. Passing startup identity_ck_bytes keeps the RADPCS02 header
+     * identity matching the next startup's open CheckpointStore. */
+    const int64_t startup_ck_bytes = x.f.ck.mem_arena()->slot_bytes();
+    CHECK(startup_ck_bytes > 0);
+    PrefixCache::StagedSave parked;
+    CHECK_OK(x.f.pc.save_stage(path, "staged-id", /*ck_store=*/nullptr, &parked,
+                               /*skip_if_empty=*/false, startup_ck_bytes));
+    CHECK_OK(PrefixCache::commit_staged(&parked, &st));
+    CHECK_EQ(st.entries, 10ll);
+    CHECK_EQ(st.snapshots, 0ll);
+    CHECK_EQ(st.sessions, 1ll);
+
+    TierFixture z;
+    CHECK_OK(z.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    CHECK_OK(z.f.pc.load(path, "staged-id", z.f.ck.mem_arena(), &lst, /*keep_file=*/false));
+    CHECK_EQ(lst.entries, 10ll);
+    CHECK_EQ(lst.snapshots, 0ll);
+    CHECK_EQ(lst.sessions, 1ll);
+    CHECK(::access(path.c_str(), F_OK) != 0);
 }

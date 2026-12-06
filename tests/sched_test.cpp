@@ -14736,3 +14736,28 @@ TEST(spec_online_estimator_cold_start_refit_gate_mixed_step_and_adaptive_consist
         f.commit_plain(++tok_id);
     }
 }
+
+TEST(spec_online_estimator_supports_full_15_round_dflash2_depth) {
+    static_assert(SpecOnlineParams::kMaxPos == (int)RAD_MTP_COUPLE_MAX_ROUNDS);
+    CHECK(SpecOnlineParams::kMaxPos >= 15);
+
+    SpecOnlineEstimator est;
+    float q_all_high[SpecOnlineParams::kMaxPos];
+    float q_drop_after_8[SpecOnlineParams::kMaxPos];
+    for (int i = 0; i < SpecOnlineParams::kMaxPos; ++i) {
+        q_all_high[i] = 0.92f;
+        q_drop_after_8[i] = (i < 8) ? 0.92f : 0.15f;
+    }
+
+    /* Feed 32 chains where rounds 1..10 accept at q=0.92 and round 11 rejects even at q=0.92,
+     * proving positions 9..15 are observed and calibrated independently of position 8. */
+    for (int c = 0; c < 32; ++c) {
+        est.observe_chain(/*depth=*/15, /*accepted=*/10, q_all_high, 15, /*auto_refit=*/false);
+    }
+    CHECK(est.refit());
+    const SpecOnlineParams& p = est.params();
+    CHECK(p.intercept[10] < p.intercept[7]);
+    const int k_drop = p.recommend_depth(15, q_drop_after_8, 15, SpecOnlineParams::kDefaultRowCost);
+    CHECK(k_drop <= 8);
+    CHECK(k_drop >= 6);
+}

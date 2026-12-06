@@ -968,11 +968,21 @@ TEST(front_sessions_cache_never_bypasses_readonly_remote_guard) {
     CHECK_EQ(front.forward(req("192.168.1.50:50122", "evil.test:8000", nullptr, "same-origin")).status, 403);
     CHECK_EQ(front.forward(req("192.168.1.50:50122", "192.168.1.10:8000", "https://evil.example")).status, 403);
     CHECK_EQ(front.forward(req("192.168.1.50:50122", "192.168.1.10:8000", nullptr, "cross-site")).status, 403);
-    /* Cold model still returns 403 (not 409 model_not_open) to unauthorized remote callers. */
+    /* Cold model still returns 403 (not 409 model_not_open) to unauthorized remote callers,
+     * including private LAN callers hitting mutating POST /admin/prefix-cache/save. */
     front.add("cold-m", {}, 100, false);
     HttpRequest cold = req("8.8.8.8:50122", "192.168.1.10:8000");
     cold.query["model"] = "cold-m";
     CHECK_EQ(front.forward(std::move(cold)).status, 403);
+
+    HttpRequest pc_save;
+    pc_save.method = "POST";
+    pc_save.path = "/admin/prefix-cache/save";
+    pc_save.body = R"({"model":"cold-m"})";
+    pc_save.raw_peer = "192.168.1.50:50122";
+    pc_save.peer = "192.168.1.50:50122";
+    pc_save.headers["Host"] = "192.168.1.10:8000";
+    CHECK_EQ(front.forward(std::move(pc_save)).status, 403);
 }
 
 RAD_TEST_MAIN()

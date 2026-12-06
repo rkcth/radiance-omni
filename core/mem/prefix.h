@@ -513,10 +513,11 @@ public:
         StagedSave& operator=(StagedSave&& o) noexcept;
     };
     int save_stage(const std::string& path, const std::string& identity, const HostArena* ck_store,
-                   StagedSave* staged, bool skip_if_empty = false) const;
+                   StagedSave* staged, bool skip_if_empty = false,
+                   int64_t identity_ck_bytes = -1) const;
     static int commit_staged(StagedSave* staged, FileStats* out);
     int save(const std::string& path, const std::string& identity, const HostArena* ck_store,
-             FileStats* out, bool skip_if_empty = false) const;
+             FileStats* out, bool skip_if_empty = false, int64_t identity_ck_bytes = -1) const;
     int load(const std::string& path, const std::string& identity, HostArena* ck_store,
              FileStats* out, bool keep_file = false);
 
