@@ -1091,6 +1091,7 @@ private:
         int64_t        row_base            = 0;
         int64_t        n_tok               = 0;
         int32_t        n_spec              = 0;
+        bool           is_prefill_reset    = false;
         bool           ignore_eos          = false;
         bool           has_reasoning       = false;
         bool           empty_output_before = false;
@@ -1104,7 +1105,8 @@ private:
     void*                                          softshield_tap_h_        = nullptr;
     int64_t                                        softshield_tap_max_rows_ = 0;
     int64_t                                        softshield_copied_rows_  = 0;
-    SoftShieldTapRuntime                           softshield_tap_rt_{};
+    bool                                           softshield_cap_warned_   = false;
+    std::array<int64_t, kSoftShieldTapRtElems>     softshield_tap_rt_{};
     std::vector<std::vector<float>>                softshield_scales_host_;
     std::array<float, kCastMaxSeqSlots>            softshield_card_factor_{};
     std::array<uint64_t, kCastMaxSeqSlots>         softshield_card_seq_{};

@@ -1022,10 +1022,11 @@ Engine::~Engine() {
         }
         if ((size_t) r->index < cast_devs_.size() && cast_devs_[(size_t) r->index].base)
             control_vector_free_cast(&cast_devs_[(size_t) r->index]);
-        if (r->index == 0 && softshield_tap_dev_) {
-            rad_dev_free(softshield_tap_dev_, RAD_MEM_DEVICE);
-            softshield_tap_dev_ = nullptr;
-        }
+    }
+    if (softshield_tap_dev_ && !ranks_.empty() && ranks_[0] &&
+        rad_dev_set(ranks_[0]->device) >= 0) {
+        rad_dev_free(softshield_tap_dev_, RAD_MEM_DEVICE);
+        softshield_tap_dev_ = nullptr;
     }
     cvec_views_.clear();
     cast_devs_.clear();
@@ -1491,8 +1492,16 @@ int Engine::issue_ahead(const RadBatch** out) {
      * sched_.commit(res). Opt-in Guard-2 fence tracking only skips issue-ahead on non-tree steps
      * that actually carry an active, unsuppressed CAST sequence (leaving non-CAST, Guard-1 tool
      * traffic, and legacy bundles at full pipelining). */
-    if (cvec_.has_cast_gates() || cvec_.has_think_exit() ||
-        (softshield_.loaded() && softshield_tap_rt_.bound)) return RAD_OK;
+    if (cvec_.has_cast_gates() || cvec_.has_think_exit()) return RAD_OK;
+    if (softshield_.loaded() && softshield_tap_rt_[kSoftShieldTapRtBound] != 0) {
+        if (softshield_copied_rows_ > 0) return RAD_OK;
+        for (const StepEntry& e : sched_.plan().e) {
+            if (e.req && e.req->use_cast &&
+                !(e.req->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools)) {
+                return RAD_OK;
+            }
+        }
+    }
     if (!tree_ && cvec_.has_cast() && cast_cfg_.suspend_in_code_fences) {
         for (const StepEntry& e : sched_.plan().e) {
             if (e.req && e.req->use_cast &&
@@ -2253,55 +2262,69 @@ int Engine::cast_pid_commit_step(const StepPlan& plan, const StepOut& so,
  * Zero overhead and zero heap allocations when OFF (or on the hot path when ON). */
 void Engine::stage_softshield_step(const StepPlan& plan) {
     softshield_step_snap_.clear();
-    if (!softshield_.loaded() || !softshield_tap_rt_.bound) return;
+    if (!softshield_.loaded() || softshield_tap_rt_[kSoftShieldTapRtBound] == 0) return;
     int64_t row_base = 0;
     for (size_t i = 0; i < plan.e.size(); ++i) {
         const StepEntry& e = plan.e[i];
         const int64_t n_tok = std::max<int64_t>(0, e.n_tokens);
-        if (!e.is_prefill && e.req && e.req->use_cast &&
-            !(e.req->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools) &&
-            e.card >= 0 && e.card < kCastMaxSeqSlots && n_tok > 0) {
-            SoftShieldStepEntry sn{};
-            sn.plan_idx   = i;
-            sn.seq        = e.seq;
-            sn.card       = e.card;
-            sn.row_base   = row_base;
-            sn.n_tok      = n_tok;
-            sn.n_spec     = e.n_spec;
-            sn.ignore_eos = e.req->ignore_eos;
-
-            ReasoningSpan rspan = e.req->sp.reasoning;
-            if (cast_cfg_.explicit_reasoning.has_close_seq()) {
-                rspan.copy_close_from(cast_cfg_.explicit_reasoning, /*update_single=*/true);
-            } else if (!rspan.has_close_seq() && cast_cfg_.default_reasoning.has_close_seq()) {
-                rspan.copy_close_from(cast_cfg_.default_reasoning, /*update_single=*/true);
-            }
-            if (cast_cfg_.explicit_reasoning.effective_open_len() > 0) {
-                rspan.copy_open_from(cast_cfg_.explicit_reasoning, /*update_single=*/true);
-            } else if (rspan.effective_open_len() <= 0 &&
-                       cast_cfg_.default_reasoning.effective_open_len() > 0) {
-                rspan.copy_open_from(cast_cfg_.default_reasoning, /*update_single=*/true);
-            }
-            sn.has_reasoning =
-                rspan.has_close_seq() && !reasoning_prompt_closed_think(e.req->prompt, rspan);
-            if (sn.has_reasoning) {
-                if (!rspan.starts_open && reasoning_prompt_starts_open(e.req->prompt, rspan))
-                    rspan.starts_open = true;
-                sn.span = rspan;
-                sn.base_rc.start(rspan);
-                for (int32_t tok : e.req->output) sn.base_rc.push(rspan, tok);
-                sn.empty_output_before = e.req->output.empty();
-            }
-            if (!e.dev && e.n_spec > 0) {
-                const int32_t* dtok = e.draft ? e.draft : e.req->draft;
-                const int32_t  dlen = e.draft ? e.n_draft : e.req->n_draft;
-                if (dtok && dlen > 0) {
-                    const int nd = std::min<int>({ dlen, e.n_spec, RAD_SCHED_MAX_SPEC });
-                    sn.n_draft = nd;
-                    std::memcpy(sn.draft, dtok, (size_t) nd * sizeof(int32_t));
+        if (e.req && e.req->use_cast && e.card >= 0 && e.card < kCastMaxSeqSlots && n_tok > 0) {
+            if (e.is_prefill) {
+                /* Fresh admission or KV preemption re-prefill from ctx_len==0: schedule a clean
+                 * per-card reset so stale pre-preemption shield state can never survive. */
+                if (e.ctx_len == 0) {
+                    SoftShieldStepEntry sn{};
+                    sn.plan_idx         = i;
+                    sn.seq              = e.seq;
+                    sn.card             = e.card;
+                    sn.is_prefill_reset = true;
+                    softshield_step_snap_.push_back(sn);
                 }
+            } else if (!(e.req->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools)) {
+                SoftShieldStepEntry sn{};
+                sn.plan_idx   = i;
+                sn.seq        = e.seq;
+                sn.card       = e.card;
+                sn.row_base   = row_base;
+                sn.n_tok      = n_tok;
+                sn.n_spec     = e.n_spec;
+                sn.ignore_eos = e.req->ignore_eos;
+
+                ReasoningSpan rspan = e.req->sp.reasoning;
+                if (cast_cfg_.explicit_reasoning.has_close_seq()) {
+                    rspan.copy_close_from(cast_cfg_.explicit_reasoning, /*update_single=*/true);
+                } else if (!rspan.has_close_seq() && cast_cfg_.default_reasoning.has_close_seq()) {
+                    rspan.copy_close_from(cast_cfg_.default_reasoning, /*update_single=*/true);
+                }
+                if (cast_cfg_.explicit_reasoning.effective_open_len() > 0) {
+                    rspan.copy_open_from(cast_cfg_.explicit_reasoning, /*update_single=*/true);
+                } else if (rspan.effective_open_len() <= 0 &&
+                           cast_cfg_.default_reasoning.effective_open_len() > 0) {
+                    rspan.copy_open_from(cast_cfg_.default_reasoning, /*update_single=*/true);
+                }
+                sn.has_reasoning =
+                    rspan.has_close_seq() && !reasoning_prompt_closed_think(e.req->prompt, rspan);
+                if (sn.has_reasoning) {
+                    if (!rspan.starts_open && reasoning_prompt_starts_open(e.req->prompt, rspan))
+                        rspan.starts_open = true;
+                    sn.span = rspan;
+                    sn.base_rc.start(rspan);
+                    for (int32_t tok : e.req->output) {
+                        sn.base_rc.push(rspan, tok);
+                        if (sn.base_rc.st == ReasoningCount::Done) break;
+                    }
+                    sn.empty_output_before = e.req->output.empty();
+                }
+                if (!e.dev && e.n_spec > 0) {
+                    const int32_t* dtok = e.draft ? e.draft : e.req->draft;
+                    const int32_t  dlen = e.draft ? e.n_draft : e.req->n_draft;
+                    if (dtok && dlen > 0) {
+                        const int nd = std::min<int>({ dlen, e.n_spec, RAD_SCHED_MAX_SPEC });
+                        sn.n_draft = nd;
+                        std::memcpy(sn.draft, dtok, (size_t) nd * sizeof(int32_t));
+                    }
+                }
+                softshield_step_snap_.push_back(sn);
             }
-            softshield_step_snap_.push_back(sn);
         }
         row_base += n_tok;
     }
@@ -2311,21 +2334,28 @@ void Engine::stage_softshield_step(const StepPlan& plan) {
  * so collect_step's existing step_end_ sync covers it with zero extra stream drains. */
 int Engine::softshield_probe_issue(const RadBatch* b) {
     softshield_copied_rows_ = 0;
-    if (!softshield_.loaded() || !softshield_tap_rt_.bound || !softshield_tap_dev_ ||
-        !softshield_tap_h_ || !b || !(b->control_vector & 8) ||
+    if (!softshield_.loaded() || softshield_tap_rt_[kSoftShieldTapRtBound] == 0 ||
+        !softshield_tap_dev_ || !softshield_tap_h_ || !b || !(b->control_vector & 8) ||
         b->draft_pass != 0 || b->enc != 0 || b->phase == RAD_PHASE_PREFILL ||
         ranks_.empty() || !ranks_[0])
         return RAD_OK;
-    if (softshield_tap_rt_.copy_err != 0) {
+    if (softshield_tap_rt_[kSoftShieldTapRtCopyErr] != 0) {
         RAD_WARN("cognitive softshield: rank 0 target-layer tap D2D copy failed on step %d; "
                  "skipping EMA update for this step", b->step);
-        softshield_tap_rt_.copy_err = 0;
+        softshield_tap_rt_[kSoftShieldTapRtCopyErr] = 0;
         return RAD_OK;
     }
     const int64_t dec_rows = (b->phase == RAD_PHASE_MIXED) ? b->n_tok_decode : b->n_tok;
+    if (dec_rows > softshield_tap_max_rows_ && !softshield_cap_warned_) {
+        RAD_WARN("cognitive softshield: step %d has %lld decode rows > tap capacity %lld; "
+                 "trailing rows will skip probe updates on saturated steps",
+                 b->step, (long long) dec_rows, (long long) softshield_tap_max_rows_);
+        softshield_cap_warned_ = true;
+    }
     const int64_t rows = std::clamp<int64_t>(dec_rows, 0, softshield_tap_max_rows_);
-    if (rows <= 0 || softshield_tap_rt_.row_bytes <= 0) return RAD_OK;
-    const int64_t bytes = rows * softshield_tap_rt_.row_bytes;
+    const int64_t rbytes = softshield_tap_rt_[kSoftShieldTapRtRowBytes];
+    if (rows <= 0 || rbytes <= 0) return RAD_OK;
+    const int64_t bytes = rows * rbytes;
     if (rad_dev_set(ranks_[0]->device) < 0 ||
         rad_memcpy_async(softshield_tap_h_, softshield_tap_dev_, bytes,
                          ranks_[0]->ctx.stream()) < 0) {
@@ -2339,23 +2369,31 @@ int Engine::softshield_probe_issue(const RadBatch* b) {
 
 /* Commit-only EMA + Schmitt-trigger hysteresis update on accepted OUTPUT rows ONLY.
  * Rejected speculative drafts never mutate per-sequence state; transitions out of <think>
- * start a clean EMA window on the first OUTPUT token. */
+ * start a clean EMA window on the first OUTPUT token; probe evaluations follow `eval_stride`
+ * (token 0 + every Nth committed OUTPUT token, matching the live-validated chunk cadence). */
 void Engine::softshield_commit_step(const StepPlan& plan, const StepOut& so,
                                     const Scheduler::StepResult& res) {
-    if (!softshield_.loaded() || !softshield_tap_rt_.bound) return;
+    if (!softshield_.loaded() || softshield_tap_rt_[kSoftShieldTapRtBound] == 0) return;
     static const bool trace = []() {
         const char* e = std::getenv("RADIANCE_CAST_TRACE");
         return e && *e && std::strcmp(e, "0") != 0;
     }();
     const uint8_t* const base_h = static_cast<const uint8_t*>(softshield_tap_h_);
-    const int32_t tap_dtype     = softshield_tap_rt_.dtype;
-    const int64_t tap_n_embd    = softshield_tap_rt_.n_embd;
-    const int64_t tap_hc        = softshield_tap_rt_.hc;
-    const int64_t tap_rbytes    = softshield_tap_rt_.row_bytes;
+    const int32_t tap_dtype     = (int32_t) softshield_tap_rt_[kSoftShieldTapRtDtype];
+    const int64_t tap_n_embd    = softshield_tap_rt_[kSoftShieldTapRtNEmbd];
+    const int64_t tap_hc        = softshield_tap_rt_[kSoftShieldTapRtHc];
+    const int64_t tap_rbytes    = softshield_tap_rt_[kSoftShieldTapRtRowBytes];
 
     for (const SoftShieldStepEntry& sn : softshield_step_snap_) {
         const int card = sn.card;
         if (card < 0 || card >= kCastMaxSeqSlots) continue;
+        if (sn.is_prefill_reset) {
+            softshield_states_[(size_t) card].reset();
+            softshield_card_factor_[(size_t) card]  = 0.0f;
+            softshield_was_in_think_[(size_t) card] = false;
+            softshield_card_seq_[(size_t) card]     = sn.seq;
+            continue;
+        }
         if (softshield_card_seq_[(size_t) card] != sn.seq) {
             softshield_states_[(size_t) card].reset();
             softshield_card_factor_[(size_t) card]  = 0.0f;
@@ -2399,12 +2437,14 @@ void Engine::softshield_commit_step(const StepPlan& plan, const StepOut& so,
                 softshield_states_[(size_t) card].reset();
                 softshield_was_in_think_[(size_t) card] = false;
             }
+            auto& st = softshield_states_[(size_t) card];
+            const uint64_t out_idx = st.output_tokens++;
+            if (!softshield_.should_eval_token(out_idx)) return;
             const int64_t abs_row = sn.row_base + local_ridx;
             if (local_ridx < 0 || local_ridx >= sn.n_tok || abs_row >= softshield_copied_rows_)
                 return;
             const void* row_ptr = base_h + (size_t)(abs_row * tap_rbytes);
-            softshield_.step_raw(row_ptr, tap_dtype, tap_n_embd, tap_hc,
-                                 &softshield_states_[(size_t) card], &last_res);
+            softshield_.step_raw(row_ptr, tap_dtype, tap_n_embd, tap_hc, &st, &last_res);
         };
 
         /* Row 0: always committed (last committed token entering this decode step). */
@@ -2433,10 +2473,12 @@ void Engine::softshield_commit_step(const StepPlan& plan, const StepOut& so,
                 : softshield_states_[(size_t) card].shield_factor;
 
         if (trace && last_res.valid) {
-            RAD_INFO("cast trace: softshield seq=%llu card=%d raw=%.4f ema=%.4f factor=%.3f "
-                     "active=%d head=%d",
-                     (unsigned long long) sn.seq, card, (double) last_res.raw_shield,
-                     (double) last_res.ema_shield, (double) last_res.shield_factor,
+            RAD_INFO("cast trace: softshield seq=%llu card=%d out_tok=%llu raw=%.4f ema=%.4f "
+                     "factor=%.3f active=%d head=%d",
+                     (unsigned long long) sn.seq, card,
+                     (unsigned long long) softshield_states_[(size_t) card].output_tokens,
+                     (double) last_res.raw_shield, (double) last_res.ema_shield,
+                     (double) last_res.shield_factor,
                      last_res.shield_active ? 1 : 0, last_res.active_head);
         }
     }
@@ -4439,13 +4481,14 @@ std::string Engine::cvec_json() const {
             o["cast_router_layer"] = cvec_.cast_router_layer;
             o["cast_routes"] = cvec_.cast_route_names;
             o["cast_experts"] = cvec_.cast_expert_names;
-            if (softshield_.loaded() && softshield_tap_rt_.bound) {
+            if (softshield_.loaded() && softshield_tap_rt_[kSoftShieldTapRtBound] != 0) {
                 Json ss;
                 ss["path"]             = softshield_.path();
                 ss["layer"]            = softshield_.layer_idx();
                 ss["d_model"]          = softshield_.d_model();
                 ss["n_heads"]          = softshield_.n_heads();
                 ss["shield_head_mask"] = softshield_.shield_head_mask();
+                ss["eval_stride"]      = softshield_.eval_stride();
                 ss["ema_alpha"]        = softshield_.ema_alpha();
                 ss["hyst_margin"]      = softshield_.hyst_margin();
                 ss["tau_shield"]       = softshield_.tau_shield();

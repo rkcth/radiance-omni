@@ -37,11 +37,13 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -586,32 +588,45 @@ enum {
 };
 
 /* Zero-ABI-change host tap descriptor for opt-in --cognitive-softshield (mirrors
- * SoftShieldTapRuntime / SoftShieldTapDesc in core/cvec_softshield.h). Active ONLY when bit 63
- * of `cv->cast_max_slots` is set and magic matches `HC_SOFTSHIELD_TAP_MAGIC`. */
+ * SoftShieldTapDesc / kSoftShieldTapRt* in core/cvec_softshield.h). Active ONLY when bit 63
+ * of `cv->cast_max_slots` is set and magic matches `HC_SOFTSHIELD_TAP_MAGIC`.
+ * Runtime handshake uses a plain `int64_t[HC_SOFTSHIELD_TAP_RT_ELEMS]` array accessed uniformly
+ * as `int64_t` across core and arch plugins (zero strict-aliasing UB even under LTO). */
 inline constexpr uint32_t HC_SOFTSHIELD_TAP_MAGIC = 0x53534854u; /* "THSS" */
 
-struct HcSoftShieldTapRuntime {
-    int32_t bound;
-    int32_t dtype;
-    int64_t hc;
-    int64_t n_embd;
-    int64_t row_bytes;
-    int32_t copy_err;
-    int32_t reserved;
+enum {
+    HC_SOFTSHIELD_TAP_RT_BOUND     = 0,
+    HC_SOFTSHIELD_TAP_RT_DTYPE     = 1,
+    HC_SOFTSHIELD_TAP_RT_HC        = 2,
+    HC_SOFTSHIELD_TAP_RT_N_EMBD    = 3,
+    HC_SOFTSHIELD_TAP_RT_ROW_BYTES = 4,
+    HC_SOFTSHIELD_TAP_RT_COPY_ERR  = 5,
+    HC_SOFTSHIELD_TAP_RT_ELEMS     = 6,
 };
-static_assert(sizeof(HcSoftShieldTapRuntime) == 40, "HcSoftShieldTapRuntime layout mismatch");
 
 struct HcSoftShieldTapDesc {
-    uint32_t                magic;
-    int32_t                 layer_idx;
-    int32_t                 max_rows;
-    int32_t                 d_model;
-    int64_t                 n_embd;
-    int64_t                 max_row_bytes;
-    void*                   tap_dev;
-    HcSoftShieldTapRuntime* rt;
+    uint32_t magic;
+    int32_t  layer_idx;
+    int32_t  max_rows;
+    int32_t  d_model;
+    int64_t  n_embd;
+    int64_t  max_row_bytes;
+    void*    tap_dev;
+    int64_t* rt;
 };
-static_assert(sizeof(HcSoftShieldTapDesc) == 48, "HcSoftShieldTapDesc layout mismatch");
+static_assert(std::is_trivial<HcSoftShieldTapDesc>::value &&
+              std::is_standard_layout<HcSoftShieldTapDesc>::value,
+              "HcSoftShieldTapDesc must be trivial standard-layout POD");
+static_assert(sizeof(void*) != 8 || sizeof(HcSoftShieldTapDesc) == 48,
+              "HcSoftShieldTapDesc layout mismatch on 64-bit");
+static_assert(offsetof(HcSoftShieldTapDesc, magic)         == 0);
+static_assert(offsetof(HcSoftShieldTapDesc, layer_idx)     == 4);
+static_assert(offsetof(HcSoftShieldTapDesc, max_rows)      == 8);
+static_assert(offsetof(HcSoftShieldTapDesc, d_model)       == 12);
+static_assert(offsetof(HcSoftShieldTapDesc, n_embd)        == 16);
+static_assert(offsetof(HcSoftShieldTapDesc, max_row_bytes) == 24);
+static_assert(offsetof(HcSoftShieldTapDesc, tap_dev)       == 32);
+static_assert(sizeof(void*) != 8 || offsetof(HcSoftShieldTapDesc, rt) == 40);
 
 inline bool hc_cast_read_softshield_tap(const RadControlVector* cv, HcSoftShieldTapDesc* out) {
     if (!cv || !out || !cv->scales || cv->n_layers <= 0) return false;
@@ -648,10 +663,10 @@ struct HcCastRoute {
     int64_t      n = 0, hc = 0, n_routes = 0, max_slots = 0, rtbl_elems = 0;
     int64_t      ood_rank = 0, gate_tbl_elems = 0;
     /* Opt-in --cognitive-softshield target-layer residual tap (rank 0 only; null when OFF). */
-    void*                   tap_dev       = nullptr;
-    HcSoftShieldTapRuntime* tap_rt        = nullptr;
-    int64_t                 tap_max_rows  = 0;
-    int64_t                 tap_row_bytes = 0;
+    void*    tap_dev       = nullptr;
+    int64_t* tap_rt        = nullptr;
+    int64_t  tap_max_rows  = 0;
+    int64_t  tap_row_bytes = 0;
 
     static rad_buf declare_mask(RadBuilder* b, const char* name, const Geom& g,
                                 const RadControlVector* cv) {
@@ -719,12 +734,12 @@ struct HcCastRoute {
                 tap_rt        = tap_desc.rt;
                 tap_max_rows  = tap_desc.max_rows;
                 tap_row_bytes = rbytes;
-                tap_rt->bound     = 1;
-                tap_rt->dtype     = dt;
-                tap_rt->hc        = hc;
-                tap_rt->n_embd    = n;
-                tap_rt->row_bytes = rbytes;
-                tap_rt->copy_err  = 0;
+                tap_rt[HC_SOFTSHIELD_TAP_RT_BOUND]     = 1;
+                tap_rt[HC_SOFTSHIELD_TAP_RT_DTYPE]     = (int64_t) dt;
+                tap_rt[HC_SOFTSHIELD_TAP_RT_HC]        = hc;
+                tap_rt[HC_SOFTSHIELD_TAP_RT_N_EMBD]    = n;
+                tap_rt[HC_SOFTSHIELD_TAP_RT_ROW_BYTES] = rbytes;
+                tap_rt[HC_SOFTSHIELD_TAP_RT_COPY_ERR]  = 0;
             }
         }
 
@@ -787,13 +802,13 @@ struct HcCastRoute {
                 if (copy_rows > 0) {
                     const void* h_ptr = rad_buf_ptr(c_, h);
                     if (!h_ptr) {
-                        if (tap_rt) tap_rt->copy_err = 1;
+                        if (tap_rt) tap_rt[HC_SOFTSHIELD_TAP_RT_COPY_ERR] = 1;
                     } else {
                         const char* src = (const char*) h_ptr + r0 * tap_row_bytes;
                         char*       dst = (char*) tap_dev + r0 * tap_row_bytes;
                         if (rad_memcpy_async(dst, src, copy_rows * tap_row_bytes,
                                              rad_stream(c_)) < 0) {
-                            if (tap_rt) tap_rt->copy_err = 1;
+                            if (tap_rt) tap_rt[HC_SOFTSHIELD_TAP_RT_COPY_ERR] = 1;
                         }
                     }
                 }

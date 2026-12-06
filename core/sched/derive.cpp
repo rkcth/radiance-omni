@@ -364,10 +364,11 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
             }
         }
         const bool prefill_fence_suspended = use_fence_guard && initial_fence.suspended();
-        /* Opt-in Cognitive Soft-Shield factor s in [0, 1] for this sequence (0 when OFF or
-         * unobserved). Composes strictly conservatively with Guard 1 & Guard 2 on OUTPUT rows. */
+        /* Opt-in Cognitive Soft-Shield factor s in [0, 1] for this sequence (0 when OFF,
+         * prefilling/recomputing after KV preemption, or unobserved). Composes strictly
+         * conservatively with Guard 1 & Guard 2 on decode OUTPUT rows. */
         float softshield_s = 0.0f;
-        if (!in_think && cfg.softshield_by_card && cfg.softshield_card_seq &&
+        if (!e.is_prefill && !in_think && cfg.softshield_by_card && cfg.softshield_card_seq &&
             e.card >= 0 && e.card < 256 &&
             cfg.softshield_card_seq[e.card] == e.seq) {
             const float raw_s = cfg.softshield_by_card[e.card];

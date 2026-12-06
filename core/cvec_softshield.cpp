@@ -5,10 +5,12 @@
 #include "rad_plugin.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace rad {
 
@@ -55,9 +57,9 @@ inline float load_elem(const void* row, int32_t dtype, int64_t idx) {
 }
 
 /* Specialized branchless fast path for 4-head single-pass dot + norm.
- * Zero heap allocations; 64-element float blocks auto-vectorize cleanly and fold into double
- * accumulators. Any NaN/Inf in `h` propagates straight into `ss` and is caught once after the
- * loop (exact IEEE-754 propagation with zero per-element branching). */
+ * Zero heap allocations; 64-element blocks accumulate norm squared in double (avoiding float
+ * overflow above ~1.8e19) and 4-head dots in float folded per block into double. Any NaN/Inf in
+ * `h` propagates straight into `ss` and is caught once after the loop. */
 template <typename Loader>
 bool eval_4head_fused(int32_t d, const float* mu, const float* W, Loader&& load_h,
                       double* out_ss, double out_dot[4]) {
@@ -81,16 +83,17 @@ bool eval_4head_fused(int32_t d, const float* mu, const float* W, Loader&& load_
         const float* a1 = w1 + (size_t)base;
         const float* a2 = w2 + (size_t)base;
         const float* a3 = w3 + (size_t)base;
-        float b_ss = 0.0f, b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        double b_ss = 0.0;
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
         for (int32_t i = 0; i < n; ++i) {
             const float x = xb[i];
-            b_ss += x * x;
+            b_ss += (double)x * (double)x;
             b0   += x * a0[i];
             b1   += x * a1[i];
             b2   += x * a2[i];
             b3   += x * a3[i];
         }
-        ss += (double)b_ss;
+        ss += b_ss;
         d0 += (double)b0;
         d1 += (double)b1;
         d2 += (double)b2;
@@ -141,6 +144,7 @@ void CognitiveSoftShield::clear() {
     layer_idx_        = 0;
     shield_head_mask_ = 0;
     comm_head_idx_    = -1;
+    eval_stride_      = 1;
     ema_alpha_        = 0.65f;
     hyst_margin_      = 0.12f;
     tau_shield_       = 0.60f;
@@ -159,37 +163,53 @@ int CognitiveSoftShield::load(const std::string& path, std::string* why) {
         set_why(why, "cognitive softshield: empty file path");
         return RAD_E_INVAL;
     }
-    FILE* fp = std::fopen(path.c_str(), "rb");
-    if (!fp) {
+    /* Open with O_NONBLOCK | O_CLOEXEC BEFORE fstat so a FIFO / named pipe or blocking device
+     * node never stalls startup before S_ISREG rejects it. */
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        const int err = errno;
         set_why(why, "cognitive softshield: cannot open '" + path + "'");
-        return RAD_E_NOTFOUND;
+        return (err == ENOENT) ? RAD_E_NOTFOUND : RAD_E_INVAL;
     }
     struct stat st{};
-    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode)) {
-        std::fclose(fp);
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
         set_why(why, "cognitive softshield: '" + path + "' is not a regular file");
         return RAD_E_INVAL;
     }
     if (st.st_size < (off_t)kSoftShieldHeaderBytes) {
-        std::fclose(fp);
+        ::close(fd);
         set_why(why, "cognitive softshield: '" + path + "' is truncated (< 64B header)");
         return RAD_E_INVAL;
     }
     if ((uint64_t)st.st_size > kSoftShieldMaxFileBytes) {
-        std::fclose(fp);
+        ::close(fd);
         set_why(why, "cognitive softshield: '" + path + "' exceeds 16 MiB safety limit");
         return RAD_E_INVAL;
     }
     const size_t fsz = (size_t)st.st_size;
     std::vector<uint8_t> buf(fsz);
-    const size_t nread = std::fread(buf.data(), 1, fsz, fp);
-    const int ferr = std::ferror(fp);
-    /* Read one extra byte to catch concurrent file growth past st_size. */
+    size_t got = 0;
+    while (got < fsz) {
+        const ssize_t nr = ::read(fd, buf.data() + got, fsz - got);
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            set_why(why, "cognitive softshield: I/O error reading '" + path + "'");
+            return RAD_E_INVAL;
+        }
+        if (nr == 0) break;
+        got += (size_t)nr;
+    }
+    /* Probe 1 extra byte to catch concurrent growth or read errors after fsz. */
     uint8_t extra = 0;
-    const size_t nextra = std::fread(&extra, 1, 1, fp);
-    const int fclose_rc = std::fclose(fp);
-    if (ferr != 0 || nread != fsz || nextra != 0 || fclose_rc != 0) {
-        set_why(why, "cognitive softshield: I/O error reading '" + path + "'");
+    ssize_t nextra = 0;
+    do {
+        nextra = ::read(fd, &extra, 1);
+    } while (nextra < 0 && errno == EINTR);
+    const int close_rc = ::close(fd);
+    if (got != fsz || nextra != 0 || close_rc != 0) {
+        set_why(why, "cognitive softshield: I/O error or size change reading '" + path + "'");
         return RAD_E_INVAL;
     }
     return load_memory(buf.data(), buf.size(), path, why);
@@ -223,7 +243,7 @@ int CognitiveSoftShield::load_memory(const void* data, size_t size, const std::s
     const float    tau_shield       = rd_f32_le(p + 40);
     const float    combo_weight     = rd_f32_le(p + 44);
     const int32_t  comm_head_idx    = rd_i32_le(p + 48);
-    const uint32_t reserved0        = rd_u32_le(p + 52);
+    const uint32_t eval_stride      = rd_u32_le(p + 52);
 
     if (version != kSoftShieldVersion) {
         set_why(why, "cognitive softshield '" + label + "': unsupported version " +
@@ -234,8 +254,8 @@ int CognitiveSoftShield::load_memory(const void* data, size_t size, const std::s
         set_why(why, "cognitive softshield '" + label + "': unknown header flag bits set");
         return RAD_E_INVAL;
     }
-    if (reserved0 != 0u) {
-        set_why(why, "cognitive softshield '" + label + "': non-zero reserved0 field");
+    if (eval_stride < 1u || eval_stride > kSoftShieldMaxStride) {
+        set_why(why, "cognitive softshield '" + label + "': eval_stride out of range [1, 64]");
         return RAD_E_INVAL;
     }
     for (size_t i = 56; i < 64; ++i) {
@@ -256,7 +276,7 @@ int CognitiveSoftShield::load_memory(const void* data, size_t size, const std::s
         set_why(why, "cognitive softshield '" + label + "': layer_idx out of range [1, 1023]");
         return RAD_E_INVAL;
     }
-    const uint32_t valid_head_mask = (n_heads == 32u) ? ~0u : ((1u << n_heads) - 1u);
+    const uint32_t valid_head_mask = (1u << n_heads) - 1u;
     if (shield_head_mask == 0u || (shield_head_mask & ~valid_head_mask) != 0u) {
         set_why(why, "cognitive softshield '" + label + "': invalid shield_head_mask");
         return RAD_E_INVAL;
@@ -357,10 +377,12 @@ int CognitiveSoftShield::load_memory(const void* data, size_t size, const std::s
     layer_idx_        = (int32_t)layer_idx;
     shield_head_mask_ = shield_head_mask;
     comm_head_idx_    = comm_head_idx;
+    eval_stride_      = eval_stride;
     ema_alpha_        = ema_alpha;
     hyst_margin_      = hyst_margin;
     tau_shield_       = tau_shield;
-    tau_low_          = std::max(0.05f, tau_shield - hyst_margin);
+    /* Clamp tau_low_ <= tau_shield so tau_shield < 0.05 never inverts the Schmitt trigger. */
+    tau_low_          = std::min(tau_shield, std::max(0.05f, tau_shield - hyst_margin));
     combo_weight_     = combo_weight;
     path_             = label;
     bias_             = std::move(bias);
@@ -377,8 +399,9 @@ bool CognitiveSoftShield::evaluate_raw(const void* row, int32_t dtype, int64_t n
     if (n_embd <= 0 || hc < 1) return false;
     if (dtype != RAD_F32 && dtype != RAD_BF16 && dtype != RAD_F16) return false;
 
-    const bool full_stream = (hc > 1 && (int64_t)d_model_ == hc * n_embd);
-    const bool mean_stream = ((int64_t)d_model_ == n_embd);
+    const int64_t dm = (int64_t)d_model_;
+    const bool full_stream = (hc > 1 && (dm % hc) == 0 && (dm / hc) == n_embd);
+    const bool mean_stream = (dm == n_embd);
     if (!full_stream && !mean_stream) return false;
 
     const float* const mu_p = mu_.empty() ? nullptr : mu_.data();

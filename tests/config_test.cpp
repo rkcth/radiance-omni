@@ -2040,6 +2040,9 @@ TEST(cognitive_softshield_flag_is_opt_in_and_rejects_empty_path) {
     CHECK_EQ(parse({ "--cognitive-softshield", "/path/to/softshield.bin" }, &c), RAD_OK);
     CHECK_EQ(c.cognitive_softshield, std::string("/path/to/softshield.bin"));
 
+    CHECK_EQ(parse({ "--cognitive-softshield", "off" }, &c), RAD_OK);
+    CHECK_EQ(c.cognitive_softshield, std::string("off"));
+
     CHECK_EQ(parse_fresh({ "--cognitive-softshield" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--cognitive-softshield", "" }), RAD_E_INVAL);
 }

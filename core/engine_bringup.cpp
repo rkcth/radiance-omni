@@ -2076,10 +2076,14 @@ int Engine::declare() {
     }
 
     /* Opt-in Phase 5 Step 2 Cognitive-State On-Policy Soft-Shield (--cognitive-softshield or
-     * optional .hats cast.cognitive_softshield). Default OFF = 0% overhead, zero allocations. */
+     * optional .hats cast.cognitive_softshield). Default OFF = 0% overhead, zero allocations.
+     * Passing `--cognitive-softshield off` or `none` explicitly disables any .hats-declared path. */
     {
-        std::string ss_path = cfg_.cognitive_softshield;
-        if (ss_path.empty() && cvec_.has_cast() && !cvec_.cast_cognitive_softshield_path.empty()) {
+        const bool explicit_off =
+            (cfg_.cognitive_softshield == "off" || cfg_.cognitive_softshield == "none");
+        std::string ss_path = explicit_off ? std::string() : cfg_.cognitive_softshield;
+        if (!explicit_off && ss_path.empty() && cvec_.has_cast() &&
+            !cvec_.cast_cognitive_softshield_path.empty()) {
             const std::string& rel = cvec_.cast_cognitive_softshield_path;
             if (!rel.empty() && rel[0] == '/') {
                 ss_path = rel;
@@ -2117,9 +2121,14 @@ int Engine::declare() {
                          "soft-shield (0%% overhead)", ss_path.c_str());
                 softshield_.clear();
             } else {
+                /* Match Scheduler's decode row ceiling (including --draft-suffix and --spec-ngram). */
+                const int64_t max_spec_per_seq = std::max<int64_t>({
+                    std::max<int64_t>(0, cfg_.n_spec),
+                    cfg_.draft_suffix ? (int64_t) cfg_.draft_suffix_max : 0ll,
+                    cfg_.spec_ngram > 0 ? (int64_t) cfg_.spec_ngram_max : 0ll,
+                });
                 const int64_t max_dec_rows =
-                    std::max<int64_t>(64, cfg_.effective_slot_seqs() *
-                                              (1 + std::max<int64_t>(0, cfg_.n_spec)) + 16);
+                    std::max<int64_t>(64, cfg_.effective_slot_seqs() * (1 + max_spec_per_seq) + 16);
                 softshield_tap_max_rows_ = std::clamp<int64_t>(
                     max_dec_rows, 1,
                     std::min<int64_t>(std::max<int64_t>(1, cfg_.max_tok), kCastPerTokCap));
@@ -2146,7 +2155,8 @@ int Engine::declare() {
                     softshield_.clear();
                     return RAD_E_NOMEM;
                 }
-                softshield_tap_rt_.reset();
+                softshield_tap_rt_.fill(0);
+                softshield_cap_warned_ = false;
                 softshield_scales_host_.assign(ranks_.size(), {});
                 softshield_card_factor_.fill(0.0f);
                 softshield_card_seq_.fill(0);
@@ -2216,7 +2226,7 @@ int Engine::declare() {
                     desc.n_embd        = meta_.n_embd;
                     desc.max_row_bytes = max_row_bytes;
                     desc.tap_dev       = (ri == 0) ? softshield_tap_dev_ : nullptr;
-                    desc.rt            = (ri == 0) ? &softshield_tap_rt_ : nullptr;
+                    desc.rt            = (ri == 0) ? softshield_tap_rt_.data() : nullptr;
                     std::memcpy(sh.data() + (size_t) cvec_.n_layers, &desc, sizeof(desc));
                     cvec_views_[(size_t)ri].scales = sh.data();
                     cvec_views_[(size_t)ri].cast_max_slots =
@@ -2253,36 +2263,6 @@ int Engine::declare() {
     }
 
     for (auto& t : th) t.join();
-
-    if (softshield_.loaded()) {
-        if (softshield_tap_rt_.bound) {
-            cast_cfg_.softshield_by_card  = softshield_card_factor_.data();
-            cast_cfg_.softshield_card_seq = softshield_card_seq_.data();
-            RAD_INFO("cognitive softshield: ACTIVE %s (L%d, d=%d, heads=%d, mask=0x%x, "
-                     "ema=%.2f, hyst=%.2f, tau=%.3f, combo=%.2f, smooth=%d, tap_rows=%lld)",
-                     softshield_.path().c_str(), softshield_.layer_idx(), softshield_.d_model(),
-                     softshield_.n_heads(), softshield_.shield_head_mask(),
-                     (double) softshield_.ema_alpha(), (double) softshield_.hyst_margin(),
-                     (double) softshield_.tau_shield(), (double) softshield_.combo_weight(),
-                     softshield_.is_smooth_ramp() ? 1 : 0, (long long) softshield_tap_max_rows_);
-        } else {
-            RAD_WARN("cognitive softshield: architecture plugin did not bind layer L%d tap; "
-                     "disabling soft-shield so issue-ahead stays active",
-                     softshield_.layer_idx());
-            if (!ranks_.empty() && ranks_[0] && softshield_tap_dev_) {
-                if (rad_dev_set(ranks_[0]->device) >= 0) {
-                    rad_dev_free(softshield_tap_dev_, RAD_MEM_DEVICE);
-                }
-                softshield_tap_dev_ = nullptr;
-            }
-            if (softshield_tap_h_) {
-                rad_dev_free(softshield_tap_h_, RAD_MEM_HOST_PINNED);
-                softshield_tap_h_ = nullptr;
-            }
-            softshield_tap_max_rows_ = 0;
-            softshield_.clear();
-        }
-    }
 
     /* Declare always completes and reports the full miss list (spec §1 step 4), after the join and
      * in rank order so lists do not interleave. Printed once when all ranks agree (the normal
@@ -2378,6 +2358,43 @@ int Engine::declare() {
         }
     }
     for (size_t i = 0; i < st.size(); ++i) if (st[i] < 0) return st[i];
+    if (softshield_.loaded()) {
+        if (softshield_tap_rt_[kSoftShieldTapRtBound] != 0) {
+            cast_cfg_.softshield_by_card  = softshield_card_factor_.data();
+            cast_cfg_.softshield_card_seq = softshield_card_seq_.data();
+            RAD_INFO("cognitive softshield: ACTIVE %s (L%d, d=%d, heads=%d, mask=0x%x, "
+                     "stride=%u, ema=%.2f, hyst=%.2f, tau=%.3f, combo=%.2f, smooth=%d, tap_rows=%lld)",
+                     softshield_.path().c_str(), softshield_.layer_idx(), softshield_.d_model(),
+                     softshield_.n_heads(), softshield_.shield_head_mask(),
+                     softshield_.eval_stride(), (double) softshield_.ema_alpha(),
+                     (double) softshield_.hyst_margin(), (double) softshield_.tau_shield(),
+                     (double) softshield_.combo_weight(), softshield_.is_smooth_ramp() ? 1 : 0,
+                     (long long) softshield_tap_max_rows_);
+        } else {
+            RAD_WARN("cognitive softshield: architecture plugin did not bind layer L%d tap; "
+                     "disabling soft-shield so issue-ahead stays active",
+                     softshield_.layer_idx());
+            for (size_t ri = 0; ri < cvec_views_.size(); ++ri) {
+                cvec_views_[ri].cast_max_slots =
+                    (int64_t)(((uint64_t) cvec_views_[ri].cast_max_slots) & ~(1ull << 63));
+                cvec_views_[ri].scales = cvec_.scales.data();
+            }
+            softshield_scales_host_.clear();
+            if (!ranks_.empty() && ranks_[0] && softshield_tap_dev_) {
+                if (rad_dev_set(ranks_[0]->device) >= 0) {
+                    rad_dev_free(softshield_tap_dev_, RAD_MEM_DEVICE);
+                    softshield_tap_dev_ = nullptr;
+                }
+            }
+            if (softshield_tap_h_) {
+                rad_dev_free(softshield_tap_h_, RAD_MEM_HOST_PINNED);
+                softshield_tap_h_ = nullptr;
+            }
+            softshield_tap_max_rows_ = 0;
+            softshield_tap_rt_.fill(0);
+            softshield_.clear();
+        }
+    }
     RAD_INFO("declare: %zu ops, %zu weights, %zu buffers, %zu KV groups",
              ranks_[0]->program.ops.size() - 1, ranks_[0]->program.weights.size() - 1,
              ranks_[0]->program.buffers.size() - 1, ranks_[0]->program.kv_groups.size());
@@ -2530,6 +2547,25 @@ void Engine::probe_arena_levels() {
                     }
                     RadBuildCtx bc = build_ctx(r.index, want[l]);
                     bc.shape_probe = 1;
+                    /* For parallel sizing probes, pass a thread-local cvec copy with tap_dev=null
+                     * and rt=null (keeping bit 63 and layer_idx intact so residual folding stays
+                     * identical while HcCastRoute::declare never writes softshield_tap_rt_). */
+                    RadControlVector   probe_cv{};
+                    std::vector<float> probe_scales;
+                    if (bc.cvec && ((((uint64_t) bc.cvec->cast_max_slots) & (1ull << 63)) != 0ull) &&
+                        bc.cvec->scales && bc.cvec->n_layers > 0) {
+                        probe_cv = *bc.cvec;
+                        probe_scales.assign(
+                            bc.cvec->scales,
+                            bc.cvec->scales + (size_t) bc.cvec->n_layers + kSoftShieldTapTrailerFloats);
+                        SoftShieldTapDesc desc{};
+                        std::memcpy(&desc, probe_scales.data() + (size_t) bc.cvec->n_layers, sizeof(desc));
+                        desc.tap_dev = nullptr;
+                        desc.rt      = nullptr;
+                        std::memcpy(probe_scales.data() + (size_t) bc.cvec->n_layers, &desc, sizeof(desc));
+                        probe_cv.scales = probe_scales.data();
+                        bc.cvec = &probe_cv;
+                    }
                     Program probe;
                     LoraDeclare ld;
                     ld.cfg = &cfg_.lora;

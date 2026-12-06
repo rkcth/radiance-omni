@@ -22,7 +22,7 @@ Binary layout (little-endian, strictly validated by core/cvec_softshield.cpp):
     [40..43] tau_shield        = float32 in (0.0, 1.0]
     [44..47] combo_weight      = float32 in [0.0, 1.0]
     [48..51] comm_head_idx     = int32 (-1 or [0, n_heads); disjoint from shield_head_mask if combo_weight > 0)
-    [52..55] reserved0         = 0 (uint32)
+    [52..55] eval_stride       = uint32 in [1, 64] (output token cadence; default 16 matches CHUNK_B=16)
     [56..63] reserved_pad[8]   = 8 zero bytes
 
   Payload (exact length, no trailing bytes):
@@ -37,7 +37,6 @@ import argparse
 import math
 import pathlib
 import struct
-import sys
 
 import numpy as np
 
@@ -65,7 +64,8 @@ def pack_softshield(
     head_mode: str = "sigmoid",
     weight_dtype: str = "fp16",
     smooth_ramp: bool = False,
-    combo_weight: float | None = None,
+    combo_weight: float = 0.0,
+    eval_stride: int = 16,
     layer_override: int | None = None,
     ema_alpha_override: float | None = None,
     hyst_margin_override: float | None = None,
@@ -73,84 +73,77 @@ def pack_softshield(
     shield_heads: str = "code_synthesis,tool_execution",
     comm_head: str = "communication",
 ) -> dict:
-    d = np.load(npz_path, allow_pickle=False)
+    if not (1 <= eval_stride <= 64):
+        raise ValueError(f"eval_stride={eval_stride} out of range [1, 64]")
 
-    layer_idx = int(layer_override if layer_override is not None else int(d["layer"]))
-    if not (1 <= layer_idx <= 1023):
-        raise ValueError(f"layer_idx={layer_idx} out of range [1, 1023]")
+    with np.load(npz_path, allow_pickle=False) as d:
+        layer_idx = int(layer_override if layer_override is not None else int(d["layer"]))
+        if not (1 <= layer_idx <= 1023):
+            raise ValueError(f"layer_idx={layer_idx} out of range [1, 1023]")
 
-    heads = [str(h) for h in d["heads"].tolist()]
-    n_heads = len(heads)
-    if not (1 <= n_heads <= 16):
-        raise ValueError(f"n_heads={n_heads} out of range [1, 16]")
+        heads = [str(h) for h in d["heads"].tolist()]
+        n_heads = len(heads)
+        if not (1 <= n_heads <= 16):
+            raise ValueError(f"n_heads={n_heads} out of range [1, 16]")
 
-    if head_mode == "sigmoid":
-        W = np.asarray(d["W_sig"], dtype=np.float32)
-        b = np.asarray(d["b_sig"], dtype=np.float32)
-    elif head_mode == "softmax":
-        W = np.asarray(d["W_sm"], dtype=np.float32)
-        b = np.asarray(d["b_sm"], dtype=np.float32)
-    else:
-        raise ValueError(f"unsupported head_mode={head_mode!r}")
-
-    if W.ndim != 2 or W.shape[0] != n_heads:
-        raise ValueError(f"W shape {W.shape} incompatible with n_heads={n_heads}")
-    d_model = int(W.shape[1])
-    if not (1 <= d_model <= 65536):
-        raise ValueError(f"d_model={d_model} out of range [1, 65536]")
-    if b.shape != (n_heads,):
-        raise ValueError(f"b shape {b.shape} != ({n_heads},)")
-
-    has_mu = "mu" in d
-    mu = np.asarray(d["mu"], dtype=np.float32) if has_mu else None
-    if mu is not None and mu.shape != (d_model,):
-        raise ValueError(f"mu shape {mu.shape} != ({d_model},)")
-
-    taus = np.asarray(d["taus"], dtype=np.float32) if "taus" in d else np.full(n_heads, 0.5, dtype=np.float32)
-    if taus.shape != (n_heads,):
-        raise ValueError(f"taus shape {taus.shape} != ({n_heads},)")
-
-    head_to_idx = {h: i for i, h in enumerate(heads)}
-    shield_mask = 0
-    for name in [s.strip() for s in shield_heads.split(",") if s.strip()]:
-        if name not in head_to_idx:
-            raise ValueError(f"shield head {name!r} not found in {heads}")
-        shield_mask |= 1 << head_to_idx[name]
-    if shield_mask == 0:
-        raise ValueError("shield_head_mask must be non-zero")
-
-    comm_idx = head_to_idx.get(comm_head, -1) if comm_head else -1
-
-    # Default combo_weight: 0.30 when tau_combo & comm head exist (matches Set S F1 +96.6% rel),
-    # else 0.0 (pure max over shield heads).
-    if combo_weight is None:
-        if "tau_combo" in d and comm_idx >= 0 and not (shield_mask & (1 << comm_idx)):
-            combo_w = 0.30
+        if head_mode == "sigmoid":
+            W = np.asarray(d["W_sig"], dtype=np.float32)
+            b = np.asarray(d["b_sig"], dtype=np.float32)
+        elif head_mode == "softmax":
+            W = np.asarray(d["W_sm"], dtype=np.float32)
+            b = np.asarray(d["b_sm"], dtype=np.float32)
         else:
-            combo_w = 0.0
-    else:
+            raise ValueError(f"unsupported head_mode={head_mode!r}")
+
+        if W.ndim != 2 or W.shape[0] != n_heads:
+            raise ValueError(f"W shape {W.shape} incompatible with n_heads={n_heads}")
+        d_model = int(W.shape[1])
+        if not (1 <= d_model <= 65536):
+            raise ValueError(f"d_model={d_model} out of range [1, 65536]")
+        if b.shape != (n_heads,):
+            raise ValueError(f"b shape {b.shape} != ({n_heads},)")
+
+        has_mu = "mu" in d
+        mu = np.asarray(d["mu"], dtype=np.float32) if has_mu else None
+        if mu is not None and mu.shape != (d_model,):
+            raise ValueError(f"mu shape {mu.shape} != ({d_model},)")
+
+        taus = np.asarray(d["taus"], dtype=np.float32) if "taus" in d else np.full(n_heads, 0.5, dtype=np.float32)
+        if taus.shape != (n_heads,):
+            raise ValueError(f"taus shape {taus.shape} != ({n_heads},)")
+
+        head_to_idx = {h: i for i, h in enumerate(heads)}
+        shield_mask = 0
+        for name in [s.strip() for s in shield_heads.split(",") if s.strip()]:
+            if name not in head_to_idx:
+                raise ValueError(f"shield head {name!r} not found in {heads}")
+            shield_mask |= 1 << head_to_idx[name]
+        if shield_mask == 0:
+            raise ValueError("shield_head_mask must be non-zero")
+
+        comm_idx = head_to_idx.get(comm_head, -1) if comm_head else -1
+
         combo_w = float(combo_weight)
+        if not (math.isfinite(combo_w) and 0.0 <= combo_w <= 1.0):
+            raise ValueError(f"combo_weight={combo_w} out of range [0, 1]")
+        if combo_w > 0.0:
+            if not (0 <= comm_idx < n_heads) or (shield_mask & (1 << comm_idx)):
+                raise ValueError(
+                    f"combo_weight={combo_w} requires valid comm_head_idx disjoint from shield_head_mask "
+                    f"(got comm_idx={comm_idx}, shield_mask=0x{shield_mask:x})"
+                )
 
-    if not (math.isfinite(combo_w) and 0.0 <= combo_w <= 1.0):
-        raise ValueError(f"combo_weight={combo_w} out of range [0, 1]")
-    if combo_w > 0.0:
-        if not (0 <= comm_idx < n_heads) or (shield_mask & (1 << comm_idx)):
-            raise ValueError(
-                f"combo_weight={combo_w} requires valid comm_head_idx disjoint from shield_head_mask "
-                f"(got comm_idx={comm_idx}, shield_mask=0x{shield_mask:x})"
-            )
+        if tau_override is not None:
+            tau_shield = float(tau_override)
+        elif combo_w > 0.0 and "tau_combo" in d:
+            tau_shield = float(d["tau_combo"])
+        elif "tau_shield" in d:
+            tau_shield = float(d["tau_shield"])
+        else:
+            tau_shield = 0.60
 
-    if tau_override is not None:
-        tau_shield = float(tau_override)
-    elif combo_w > 0.0 and "tau_combo" in d:
-        tau_shield = float(d["tau_combo"])
-    elif "tau_shield" in d:
-        tau_shield = float(d["tau_shield"])
-    else:
-        tau_shield = 0.58
-
-    ema_alpha = float(ema_alpha_override if ema_alpha_override is not None else float(d["ema_alpha"]))
-    hyst_margin = float(hyst_margin_override if hyst_margin_override is not None else float(d["hyst_margin"]))
+        ema_alpha = float(ema_alpha_override if ema_alpha_override is not None else float(d["ema_alpha"]))
+        hyst_margin = float(hyst_margin_override if hyst_margin_override is not None else float(d["hyst_margin"]))
 
     if not (math.isfinite(ema_alpha) and 0.0 < ema_alpha <= 1.0):
         raise ValueError(f"ema_alpha={ema_alpha} out of range (0, 1]")
@@ -205,7 +198,7 @@ def pack_softshield(
         tau_shield,
         combo_w,
         comm_idx,
-        0,
+        eval_stride,
         b"\x00" * 8,
     )
 
@@ -227,6 +220,7 @@ def pack_softshield(
         "flags": flags,
         "shield_head_mask": shield_mask,
         "comm_head_idx": comm_idx,
+        "eval_stride": eval_stride,
         "ema_alpha": ema_alpha,
         "hyst_margin": hyst_margin,
         "tau_shield": tau_shield,
@@ -244,8 +238,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--head-mode", choices=["sigmoid", "softmax"], default="sigmoid")
     ap.add_argument("--weight-dtype", choices=["fp16", "fp32"], default="fp16")
     ap.add_argument("--smooth-ramp", action="store_true")
-    ap.add_argument("--combo-weight", type=float, default=None,
-                    help="Weight on (1 - p_comm); default 0.30 if tau_combo present, else 0.0")
+    ap.add_argument("--combo-weight", type=float, default=0.0,
+                    help="Weight on (1 - p_comm); default 0.0 (live-validated max(p_code, p_tool) at tau=0.60)")
+    ap.add_argument("--eval-stride", type=int, default=16,
+                    help="Output-token cadence for EMA updates in [1, 64] (default 16 matches live CHUNK_B=16)")
     ap.add_argument("--layer", type=int, default=None)
     ap.add_argument("--ema-alpha", type=float, default=None)
     ap.add_argument("--hyst-margin", type=float, default=None)
@@ -261,6 +257,7 @@ def main(argv: list[str] | None = None) -> int:
         weight_dtype=args.weight_dtype,
         smooth_ramp=args.smooth_ramp,
         combo_weight=args.combo_weight,
+        eval_stride=args.eval_stride,
         layer_override=args.layer,
         ema_alpha_override=args.ema_alpha,
         hyst_margin_override=args.hyst_margin,
@@ -272,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
         f"packed {info['out_path']} ({info['bytes']} bytes, {info['bytes']/1024:.2f} KiB): "
         f"L{info['layer_idx']} d={info['d_model']} heads={info['n_heads']} "
         f"mask=0x{info['shield_head_mask']:x} comm={info['comm_head_idx']} "
-        f"tau={info['tau_shield']:.3f} combo={info['combo_weight']:.2f} "
+        f"stride={info['eval_stride']} tau={info['tau_shield']:.3f} combo={info['combo_weight']:.2f} "
         f"ema={info['ema_alpha']:.2f} hyst={info['hyst_margin']:.2f} "
         f"dtype={info['weight_dtype']} mode={info['head_mode']}"
     )

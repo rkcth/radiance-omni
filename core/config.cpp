@@ -209,8 +209,8 @@ static const Flag g_flags[] = {
     "                                    own name keeps --control-vector's default. Needs\n"
     "                                    --control-vector off or on" },
     { "--cognitive-softshield", "PATH", "opt-in HATS v2 on-policy cognitive-state 4-head soft-shield\n"
-    "                                    binary (.bin, Q4CS0001) with EMA + hysteresis. Off by\n"
-    "                                    default (0% overhead)" },
+    "                                    binary (.bin, Q4CS0001) with EMA + hysteresis, or 'off'\n"
+    "                                    to override a .hats manifest. Off by default (0% overhead)" },
     { "--deterministic",      nullptr,  "pin placement to the plan the loader made, so the resident\n"
     "                                    set cannot change under the heat engine. The sampler is\n"
     "                                    already order-independent and needs no pinning; note that\n"
