@@ -2267,8 +2267,7 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
         };
         consider_cut(hist_cut);
         consider_cut(keep_at / geo_.quantum * geo_.quantum);
-        if (cfg_.msg_boundary_ckpt && r && r->n_msg_boundary_hints > 0 && r->output.empty() &&
-            cfg_.prefix_cache && !geo_.window_ckpt && rswa_windows_.empty()) {
+        if (msg_boundary_ckpt_active() && r && r->n_msg_boundary_hints > 0 && r->output.empty()) {
             const int64_t min_s = msg_boundary_min_stride();
             const int64_t upper = chat ? (r->history_end / geo_.quantum * geo_.quantum) : n_target;
             int64_t prev_accepted = 0;
@@ -2646,8 +2645,7 @@ int64_t Scheduler::msg_boundary_min_stride() const {
 }
 
 bool Scheduler::is_msg_boundary_pos(const Request& r, int64_t pos) const {
-    if (!cfg_.msg_boundary_ckpt || !cfg_.prefix_cache || !geo_.checkpoints() ||
-        geo_.exact || geo_.window_ckpt || !rswa_windows_.empty() || !r.output.empty() ||
+    if (!msg_boundary_ckpt_active() || !r.output.empty() ||
         r.n_msg_boundary_hints <= 0 || pos <= 0 || geo_.quantum <= 0)
         return false;
     const int64_t I = geo_.checkpoint_interval;
@@ -2674,7 +2672,10 @@ bool Scheduler::lpm_sibling_eligible() const {
     if (cfg_.lpm_sibling_window <= 1 || !cfg_.prefix_cache || !pc_ ||
         throughput() || !rswa_windows_.empty() || hit_holes_trunk_)
         return false;
-    if (hit_needs_window_ && !(geo_.checkpoints() && kv_ && kv_->has_window_snapshot()))
+    if ((has_linear_state_ || hit_needs_window_) &&
+        (!geo_.checkpoints() || cfg_.checkpoint_slots == 0))
+        return false;
+    if (hit_needs_window_ && (!kv_ || !kv_->has_window_snapshot()))
         return false;
     return true;
 }
@@ -2713,6 +2714,10 @@ bool Scheduler::pos_is_guaranteed_ckpt(const Request& r, int64_t pos) const {
                       cfg_.prefill_tail_snapshot && !geo_.window_ckpt;
     if (periodic && pos % I == 0) {
         if (geo_.exact) return geo_.on_grid(pos);
+        if (geo_.window_ckpt) {
+            const int64_t wtail = tail_checkpoint((int64_t)r.prompt.size());
+            if (wtail > 0 && pos > wtail) return false;
+        }
         if ((!chat || pos <= r.history_end) && (geo_.span <= 1 || cfg_.prefill_span <= 1))
             return true;
     }
@@ -3085,14 +3090,20 @@ Scheduler::CacheWindowResult Scheduler::apply_cache_aware_window(size_t* step_ne
                     : 0;
             int64_t best_pos = fixed_ckpt;
             if (geo_.checkpoints() && fixed_ckpt == 0) {
+                int64_t best_guar = 0;
                 for (size_t j = i + 1; j < cache_win_.size(); ++j) {
                     if (cache_win_[j].group_id >= 0) continue;
                     SchedReq& sj = *reqs_[(size_t)cache_win_[j].slot];
                     const int64_t sh = sibling_shared_prefix(si, sj, align);
                     if (sh < min_shared) continue;
                     if (sh - (int64_t)cache_win_[j].hit < min_shared) continue;
-                    if (sh > best_pos) best_pos = sh;
+                    if (pos_is_guaranteed_ckpt(*si.req, sh)) {
+                        if (sh > best_guar) best_guar = sh;
+                    } else {
+                        if (sh > best_pos) best_pos = sh;
+                    }
                 }
+                if (best_pos <= 0) best_pos = best_guar;
                 if (best_pos <= 0) continue;
             }
             int64_t gain = 0;
@@ -3119,6 +3130,7 @@ Scheduler::CacheWindowResult Scheduler::apply_cache_aware_window(size_t* step_ne
             if (cache_win_[i].is_leader && gain > 0) {
                 cache_win_[i].sibling_gain = gain;
                 cache_win_[i].sibling_pos = max_sh;
+                cache_win_[i].sibling_ckpt = (geo_.checkpoints() && fixed_ckpt == 0) ? best_pos : 0;
             }
         }
     }
@@ -4374,7 +4386,7 @@ const RadBatch* Scheduler::step(int* status) {
                     rs.pending_free || rs.req->parcel_in || rs.req->parcel_out)
                     continue;
                 if (rs.req->n_computed < (int64_t)rs.req->prompt.size()) {
-                    lpm_leaders_.push_back(LpmLeaderInfo{ rslot, rs.lpm_publish_at, false });
+                    lpm_leaders_.push_back(LpmLeaderInfo{ rslot });
                 }
             }
         }
@@ -4390,10 +4402,17 @@ const RadBatch* Scheduler::step(int* status) {
         const uint64_t cur_step_tag = (uint64_t)m_.steps + 1;
         size_t lpm_defer_checks = 0;
         size_t lpm_deferred_this_step = 0;
-        auto lpm_window_leader_pos = [&](int32_t sl) -> int64_t {
+        auto lpm_window_leader_info = [&](int32_t sl, int64_t* out_ckpt) -> int64_t {
+            if (out_ckpt) *out_ckpt = 0;
             if (!lpm_sibling_on) return 0;
             for (const CacheWindowEntry& ce : cache_win_) {
-                if (ce.slot == sl) return (ce.is_leader && ce.sibling_pos > 0) ? ce.sibling_pos : 0;
+                if (ce.slot == sl) {
+                    if (ce.is_leader && ce.sibling_pos > 0) {
+                        if (out_ckpt) *out_ckpt = ce.sibling_ckpt;
+                        return ce.sibling_pos;
+                    }
+                    return 0;
+                }
             }
             return 0;
         };
@@ -4490,7 +4509,8 @@ const RadBatch* Scheduler::step(int* status) {
              * bounded by `--lpm-sibling-window` checks, shared `kMaxNewProbesPerStep` probe budget,
              * and anti-starvation caps (`cache_skips`, `sched_max_wait_ms`, `lpm_defer_steps`),
              * while remaining non-blocking so unrelated waiters behind it still admit. */
-            if (lpm_sibling_on && lpm_deferred_this_step >= (size_t)cfg_.lpm_sibling_window)
+            if (lpm_sibling_on && lpm_deferred_this_step > 0 &&
+                lpm_defer_checks >= (size_t)cfg_.lpm_sibling_window)
                 break;
             const int64_t lpm_wait_us = lpm_sibling_on ? (lpm_now_us - s.wait_since_us()) : 0;
             if (lpm_sibling_on && lpm_align > 0 && lpm_min_sh > 0 && !lpm_leaders_.empty() &&
@@ -4597,16 +4617,20 @@ const RadBatch* Scheduler::step(int* status) {
             const bool    prev_armed_ckpt = s.lpm_armed_ckpt;
             const int64_t prev_pub_at = s.lpm_publish_at;
             const int64_t prev_pub_max = s.lpm_publish_max;
+            int64_t leader_ckpt = 0;
             const int64_t leader_pos =
                 (s.req->state == ReqState::Waiting && s.req->n_computed == 0 && !s.req->embed)
-                    ? lpm_window_leader_pos(slot) : 0;
+                    ? lpm_window_leader_info(slot, &leader_ckpt) : 0;
             if (leader_pos > 0) {
-                if (s.lpm_publish_at == 0 || leader_pos < s.lpm_publish_at)
-                    s.lpm_publish_at = leader_pos;
+                const int64_t pub_first =
+                    (leader_ckpt > 0 && s.req->checkpoint_at == 0)
+                        ? std::min(leader_pos, leader_ckpt) : leader_pos;
+                if (s.lpm_publish_at == 0 || pub_first < s.lpm_publish_at)
+                    s.lpm_publish_at = pub_first;
                 if (leader_pos > s.lpm_publish_max)
                     s.lpm_publish_max = leader_pos;
                 if (geo_.checkpoints() && s.req->checkpoint_at == 0) {
-                    s.req->checkpoint_at = leader_pos;
+                    s.req->checkpoint_at = (leader_ckpt > 0) ? leader_ckpt : leader_pos;
                     s.lpm_armed_ckpt = true;
                 }
             }
@@ -4764,7 +4788,7 @@ const RadBatch* Scheduler::step(int* status) {
             s.lpm_deferred = false;
             if (lpm_sibling_on && !r.embed && !r.parcel_in && !r.parcel_out &&
                 r.n_computed < (int64_t)r.prompt.size()) {
-                lpm_leaders_.push_back(LpmLeaderInfo{ slot, s.lpm_publish_at, true });
+                lpm_leaders_.push_back(LpmLeaderInfo{ slot });
             }
             took_.push_back(at);
             ++at;
@@ -4952,6 +4976,15 @@ const RadBatch* Scheduler::step(int* status) {
             if (e.ckpt_restore < 0 || !s.req) continue;
             undo_hit(s);
             drop_card(s);
+            if (s.lpm_armed_ckpt) {
+                s.req->checkpoint_at = 0;
+                s.lpm_armed_ckpt = false;
+            }
+            s.lpm_publish_at = 0;
+            s.lpm_publish_max = 0;
+            s.lpm_published_at = 0;
+            s.lpm_cached_leader_id = 0;
+            s.lpm_cached_shared = 0;
             s.running = false;
             s.req->state = ReqState::Waiting;
             queue_erase(running_, s.slot);

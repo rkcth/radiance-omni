@@ -887,4 +887,73 @@ TEST(lpm_sibling_exact_mode_non_checkpoint_grid_alignment) {
     CHECK_EQ(f.sch.find(g1)->n_cached, 1024);
 }
 
+TEST(lpm_sibling_multi_cohort_window_break_prevents_cold_duplicates) {
+    /* Two concurrent agent cohorts (20 siblings of A + 20 siblings of B) arriving together with
+     * --lpm-sibling-window 16 and large max_tok = 4096 (enough for multiple cold prefills in
+     * Step 1). After Leader_A + Leader_B admit and 15 siblings defer (lpm_defer_checks == 16),
+     * the window break guard must stop scanning so sibling #16+ NEVER admits cold duplicates! */
+    HybridSimFixture f;
+    f.cfg.lpm_sibling_window = 16;
+    REQUIRE_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/32, /*ckpt_interval=*/4096,
+                       /*max_tok=*/4096, /*max_seqs=*/64, /*max_ctx=*/8192, /*kv_mib=*/64));
+    const std::vector<int32_t> pref_a = make_span(1024, 901);
+    const std::vector<int32_t> pref_b = make_span(1024, 902);
+    std::vector<uint64_t> ids_a, ids_b;
+    for (int i = 0; i < 20; ++i) {
+        ids_a.push_back(f.submit(concat(pref_a, make_span(64, 100 + i)), 1));
+        ids_b.push_back(f.submit(concat(pref_b, make_span(64, 200 + i)), 1));
+    }
+    /* Step 1: ONLY Leader_A (ids_a[0]) and Leader_B (ids_b[0]) should admit (2 entries, NOT 4)! */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), 2u);
+    {
+        const int n = (int)f.sch.plan().e.size();
+        std::vector<int32_t> acc((size_t)n, 0), tok((size_t)n, 42);
+        std::vector<uint8_t> eos((size_t)n, 0);
+        for (int i = 0; i < n; ++i)
+            if (f.sch.plan().e[(size_t)i].produces_token) eos[(size_t)i] = 1;
+        Scheduler::StepResult sr{ n, acc.data(), tok.data(), eos.data(), 0, 0, nullptr, nullptr, nullptr };
+        REQUIRE_OK(f.sch.commit(sr));
+    }
+    f.drain();
+    /* All 19 followers in cohort A and all 19 followers in cohort B must hit 1024 cached! */
+    for (int i = 1; i < 20; ++i) {
+        CHECK_EQ(f.sch.find(ids_a[(size_t)i])->n_cached, 1024);
+        CHECK_EQ(f.sch.find(ids_b[(size_t)i])->n_cached, 1024);
+    }
+}
+
+TEST(lpm_and_msg_boundary_disabled_when_checkpoint_slots_zero) {
+    /* Hybrid GDN model with --checkpoint-slots 0: geo_.checkpoints() is still true, yet no
+     * CheckpointStore slot exists. Both --lpm-sibling-window and --msg-boundary-ckpt must gate
+     * themselves cleanly off: zero futile deferrals, zero message-boundary chunk splits. */
+    HybridSimFixture f;
+    f.cfg.lpm_sibling_window = 16;
+    f.cfg.msg_boundary_ckpt = true;
+    REQUIRE_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/0, /*ckpt_interval=*/4096,
+                       /*max_tok=*/4096, /*max_seqs=*/8, /*max_ctx=*/8192, /*kv_mib=*/32));
+    CHECK(!f.sch.msg_boundary_ckpt_active());
+    const std::vector<int32_t> shared = make_span(1024, 950);
+    f.submit(concat(shared, make_span(256, 1)), 1, /*hints=*/{ 1024 });
+    f.submit(concat(shared, make_span(256, 2)), 1, /*hints=*/{ 1024 });
+
+    /* Both prompts (1280 tokens each) admit together in Step 1 without splitting at 1024 or
+     * deferring the sibling. */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), 2u);
+    CHECK_EQ(f.sch.plan().e[0].n_tokens, 1280);
+    CHECK_EQ(f.sch.plan().e[1].n_tokens, 1280);
+    CHECK_EQ(f.sch.plan().e[0].ckpt_slot, -1);
+    {
+        int32_t acc[2] = { 0, 0 }, tok[2] = { 42, 42 };
+        uint8_t eos[2] = { 1, 1 };
+        Scheduler::StepResult sr{ 2, acc, tok, eos, 0, 0, nullptr, nullptr, nullptr };
+        REQUIRE_OK(f.sch.commit(sr));
+    }
+    f.drain();
+    CHECK_EQ(f.sch.metrics().lpm_sibling_reorders, 0);
+    CHECK_EQ(f.sch.metrics().msg_boundary_ckpts_placed, 0);
+    CHECK_EQ(f.sch.metrics().msg_boundary_ckpt_hits, 0);
+}
+
 RAD_TEST_MAIN()

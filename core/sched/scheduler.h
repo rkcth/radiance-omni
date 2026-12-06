@@ -623,6 +623,11 @@ public:
 
     const StepPlan&      plan() const { return plan_; }
     const ChunkGeometry& geometry() const { return geo_; }
+    bool                 msg_boundary_ckpt_active() const {
+        return cfg_.msg_boundary_ckpt && cfg_.prefix_cache && geo_.checkpoints() &&
+               cfg_.checkpoint_slots != 0 && !geo_.exact && !geo_.window_ckpt &&
+               rswa_windows_.empty();
+    }
     DraftController&     draft() { return draft_; }
     /* Depth 0 and the hybrid (draft.h; hybrid_ below) are set at load from the configuration
      * (--draft-depth0, --draft-probe, --draft-probe-backoff, --draft-hybrid, --draft-hybrid-match).
@@ -1223,9 +1228,7 @@ private:
     /* --lpm-sibling-window helpers (all zero-allocation on step path). */
     static constexpr size_t kMaxNewProbesPerStep = 32;
     struct LpmLeaderInfo {
-        int32_t slot          = -1;
-        int64_t publish_at    = 0;
-        bool    just_admitted = false;
+        int32_t slot = -1;
     };
     bool     lpm_sibling_eligible() const;
     int64_t  lpm_prefix_align() const;
@@ -1255,6 +1258,7 @@ private:
         int32_t  hit          = 0;
         int64_t  sibling_gain = 0;
         int64_t  sibling_pos  = 0;
+        int64_t  sibling_ckpt = 0;
         uint32_t orig_idx     = 0;
         int32_t  group_id     = -1;
         bool     is_leader    = false;
