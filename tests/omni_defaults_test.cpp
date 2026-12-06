@@ -155,6 +155,7 @@ omni::AutoPolicyContext make_qwen4_df2_ctx() {
     omni::AutoPolicyContext ctx = make_qwen4_mtp_ctx();
     ctx.has_dflash2             = true;
     ctx.has_dflash2_act_i8      = true;
+    ctx.has_dflash_couple_ops   = true;
     ctx.dflash2_kv_heads        = 2;
     ctx.probe.draft_depth       = 7;
     ctx.probe.draft_depth_fixed = 1;
@@ -1029,6 +1030,29 @@ TEST(vram_advisory_threshold_and_readonly_non_mutation) {
         CHECK(!omni::evaluate_kv_vram_advisory(c_ink, 16384, 131072, &rd_ink));
         CHECK(rd_ink.advisories.empty());
 
+        /* Verified-i8 explicit bf16 opt-out AND deterministic/KLD/calib/capture modes -> NO advisory! */
+        Config c_q4_optout;
+        REQUIRE_EQ(parse_cli({ "--kv-cache-dtype", "bf16" }, &c_q4_optout), RAD_OK);
+        omni::ResolvedDefaults rd_q4_optout;
+        omni::resolve_auto_defaults(q4_ctx, &c_q4_optout, &rd_q4_optout, map_env({}));
+        CHECK(!omni::evaluate_kv_vram_advisory(c_q4_optout, 16384, 131072, &rd_q4_optout));
+        CHECK(rd_q4_optout.advisories.empty());
+
+        Config c_det;
+        REQUIRE_EQ(parse_cli({ "--deterministic" }, &c_det), RAD_OK);
+        omni::ResolvedDefaults rd_det;
+        omni::resolve_auto_defaults(ctx, &c_det, &rd_det, map_env({}));
+        CHECK(!omni::evaluate_kv_vram_advisory(c_det, 16384, 131072, &rd_det));
+        CHECK(rd_det.advisories.empty());
+
+        Config c_cap;
+        REQUIRE_EQ(parse_cli({}, &c_cap), RAD_OK);
+        omni::ResolvedDefaults rd_cap;
+        omni::resolve_auto_defaults(ctx, &c_cap, &rd_cap,
+                                    map_env({ { "RADIANCE_CVEC_CAPTURE_FILE", "/tmp/c.bin" } }));
+        CHECK(!omni::evaluate_kv_vram_advisory(c_cap, 16384, 131072, &rd_cap));
+        CHECK(rd_cap.advisories.empty());
+
         Config c;
         REQUIRE_EQ(parse_cli({ "--kv-cache-dtype", "i8" }, &c), RAD_OK);
         omni::ResolvedDefaults rd;
@@ -1436,10 +1460,22 @@ TEST(wave2_per_model_profiles_kv_and_dflash2_policy) {
         CHECK_EQ(rd_leg.find("num-speculative-tokens")->source, omni::DefaultSource::LegacyOptinIgnored);
         REQUIRE(rd_leg.find("draft-depth") != nullptr);
         CHECK_EQ(rd_leg.find("draft-depth")->source, omni::DefaultSource::LegacyOptinIgnored);
+        REQUIRE(rd_leg.find("draft-coupling") != nullptr);
+        CHECK_EQ(rd_leg.find("draft-coupling")->source, omni::DefaultSource::LegacyOptinIgnored);
 
-        /* Missing coupled DFlash2 ops -> safely keeps fixed instead of failing declare() */
+        /* Explicit --draft-depth adaptive on a larger block_size=16 (draft_depth=15) container
+         * MUST NOT shrink cfg.n_spec to 7! */
+        auto d15_ctx = df2_ctx;
+        d15_ctx.probe.draft_depth = 15;
+        Config c_d15;
+        REQUIRE_EQ(parse_cli({ "--draft-depth", "adaptive" }, &c_d15), RAD_OK);
+        omni::ResolvedDefaults rd_d15;
+        omni::resolve_auto_defaults(d15_ctx, &c_d15, &rd_d15, empty_env);
+        CHECK_EQ(c_d15.n_spec, -1);  /* kept at probe's 15, never shrunk to 7 */
+
+        /* Missing coupled DFlash2 ops (even when serial has_spechub_device=true) -> stays fixed! */
         auto no_ops_ctx = df2_ctx;
-        no_ops_ctx.has_spechub_device    = false;
+        no_ops_ctx.has_spechub_device    = true;
         no_ops_ctx.has_dflash_couple_ops = false;
         Config c_noops;
         REQUIRE_EQ(parse_cli({}, &c_noops), RAD_OK);
@@ -1450,6 +1486,17 @@ TEST(wave2_per_model_profiles_kv_and_dflash2_policy) {
         REQUIRE(rd_noops.find("draft-depth") != nullptr);
         CHECK_EQ(rd_noops.find("draft-depth")->value, std::string("fixed"));
         CHECK_EQ(rd_noops.find("draft-depth")->source, omni::DefaultSource::BaseDefault);
+
+        /* Broken metadata (has_dflash2=true but probe.draft_depth==0) -> stays fixed, n_spec untouched */
+        auto zero_depth_ctx = df2_ctx;
+        zero_depth_ctx.probe.draft_depth = 0;
+        Config c_zd;
+        REQUIRE_EQ(parse_cli({}, &c_zd), RAD_OK);
+        omni::ResolvedDefaults rd_zd;
+        omni::resolve_auto_defaults(zero_depth_ctx, &c_zd, &rd_zd, empty_env);
+        CHECK_EQ(c_zd.n_spec, -1);
+        CHECK(!c_zd.draft_depth_adaptive);
+        CHECK(!c_zd.draft_coupling);
     }
 
     /* 5. Deterministic / KLD / calibration / cvec-capture safety: NEVER auto-i8 OR auto-draft! */
@@ -1504,9 +1551,10 @@ TEST(wave2_per_model_profiles_kv_and_dflash2_policy) {
         CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::PinnedBf16Sensitive);
         CHECK(!omni::evaluate_kv_vram_advisory(c, 8192, 131072, &rd));
 
-        /* Non-path HuggingFace model_name fallback also recognizes Inkling */
+        /* Non-path HuggingFace model_name fallback (ONLY when arch_id is absent/unknown)
+         * recognizes safe profiles like Inkling-2 & Gemma-4 via normalized adjacent tokens! */
         auto ink_tok = ink_ctx;
-        ink_tok.model_arch = "custom_loop";
+        ink_tok.model_arch = "";
         ink_tok.model_name = "IncoAI/Inkling-2-Mini";
         Config c2;
         REQUIRE_EQ(parse_cli({}, &c2), RAD_OK);
@@ -1515,9 +1563,21 @@ TEST(wave2_per_model_profiles_kv_and_dflash2_policy) {
         CHECK_EQ(c2.kv_cache_dtype, std::string("bf16"));
         CHECK_EQ(rd2.model_profile.profile_id, std::string("inkling2"));
         CHECK_EQ(rd2.model_profile.kv_test_status, omni::KvTestStatus::PinnedBf16Sensitive);
+
+        auto g4_tok = ink_ctx;
+        g4_tok.model_arch = "unknown";
+        g4_tok.model_name = "google/gemma-4-31b-it";
+        Config c3;
+        REQUIRE_EQ(parse_cli({}, &c3), RAD_OK);
+        omni::ResolvedDefaults rd3;
+        omni::resolve_auto_defaults(g4_tok, &c3, &rd3, empty_env);
+        CHECK_EQ(c3.kv_cache_dtype, std::string("bf16"));
+        CHECK_EQ(rd3.model_profile.profile_id, std::string("gemma4"));
+        CHECK_EQ(rd3.model_profile.effective_sampling.top_k, 64);
     }
 
-    /* 7. Untested / unknown models stay lossless bf16; filesystem path strings NEVER match profiles! */
+    /* 7. Untested / unknown models stay lossless bf16; unrelated known arches, whitespace-padded
+     *    paths, and token fallback MUST NEVER promote VerifiedI8 or Qwen4Auto! */
     {
         for (const char* arch : { "gemma4", "qwen35", "qwen35moe", "ricursive",
                                   "deepseek41", "glm5next", "unknown_future_arch" }) {
@@ -1532,17 +1592,45 @@ TEST(wave2_per_model_profiles_kv_and_dflash2_policy) {
             CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::UntestedSafeBf16);
         }
 
-        /* Path-looking model_name MUST NEVER match qwen4-35b-a3b */
-        auto path_ctx = mtp_ctx;
-        path_ctx.model_arch = "unknown_arch";
-        path_ctx.model_name = "/srv/ai/models/qwen4-35b-a3b.rad";
-        Config c_path;
-        REQUIRE_EQ(parse_cli({}, &c_path), RAD_OK);
-        omni::ResolvedDefaults rd_path;
-        omni::resolve_auto_defaults(path_ctx, &c_path, &rd_path, empty_env);
-        CHECK_EQ(c_path.kv_cache_dtype, std::string("bf16"));
-        CHECK(!rd_path.model_profile.matched);
-        CHECK_EQ(rd_path.model_profile.profile_id, std::string("generic"));
+        /* Known unrelated architecture (e.g. llama) named "...-Qwen4-..." MUST NOT match qwen4! */
+        auto llama_q4 = df2_ctx;
+        llama_q4.model_arch = "llama";
+        llama_q4.model_name = "MyOrg/Llama3-8B-Qwen4-Distill";
+        Config c_lq4;
+        REQUIRE_EQ(parse_cli({}, &c_lq4), RAD_OK);
+        omni::ResolvedDefaults rd_lq4;
+        omni::resolve_auto_defaults(llama_q4, &c_lq4, &rd_lq4, empty_env);
+        CHECK_EQ(c_lq4.kv_cache_dtype, std::string("bf16"));
+        CHECK(!c_lq4.draft_depth_adaptive);
+        CHECK(!c_lq4.draft_coupling);
+        CHECK(!rd_lq4.model_profile.matched);
+
+        /* Unknown arch with Qwen4 name MUST NOT promote VerifiedI8 or Qwen4Auto via token fallback! */
+        auto unk_q4 = df2_ctx;
+        unk_q4.model_arch = "";
+        unk_q4.model_name = "Qwen/Qwen4-35B-A3B";
+        Config c_uq4;
+        REQUIRE_EQ(parse_cli({}, &c_uq4), RAD_OK);
+        omni::ResolvedDefaults rd_uq4;
+        omni::resolve_auto_defaults(unk_q4, &c_uq4, &rd_uq4, empty_env);
+        CHECK_EQ(c_uq4.kv_cache_dtype, std::string("bf16"));
+        CHECK(!c_uq4.draft_depth_adaptive);
+        CHECK(!rd_uq4.model_profile.matched);
+
+        /* Path-looking model_name (including leading whitespace) MUST NEVER match any profile */
+        for (const char* bad_name : { "/srv/ai/models/qwen4-35b-a3b.rad",
+                                      " /inkling-2", " ./gemma-4" }) {
+            auto path_ctx = mtp_ctx;
+            path_ctx.model_arch = "";
+            path_ctx.model_name = bad_name;
+            Config c_path;
+            REQUIRE_EQ(parse_cli({}, &c_path), RAD_OK);
+            omni::ResolvedDefaults rd_path;
+            omni::resolve_auto_defaults(path_ctx, &c_path, &rd_path, empty_env);
+            CHECK_EQ(c_path.kv_cache_dtype, std::string("bf16"));
+            CHECK(!rd_path.model_profile.matched);
+            CHECK_EQ(rd_path.model_profile.profile_id, std::string("generic"));
+        }
     }
 
     /* 8. Global kill-switch (--no-omni-defaults AND RADIANCE_OMNI_DEFAULTS=0) disables ALL
@@ -1675,7 +1763,8 @@ TEST(wave2_sampling_4tier_precedence_and_oai_request_overrides) {
         CHECK(req_zero.sp.greedy());
     }
 
-    /* Tier 2b (Explicit file generation_config with do_sample: false) MUST NOT blend profile top_k/top_p */
+    /* Tier 2b (Explicit file generation_config with do_sample: false) MUST NOT blend profile
+     * top_k/top_p/presence_penalty; overriding all CLI GenSampling fields sets used_gen_fields=false */
     {
         auto q4_ctx = make_qwen4_df2_ctx();
         q4_ctx.file_sampling.temp    = 0.0f; /* do_sample: false -> greedy only */
@@ -1687,6 +1776,25 @@ TEST(wave2_sampling_4tier_precedence_and_oai_request_overrides) {
         CHECK_NEAR(rd.model_profile.effective_sampling.temp, 0.0f, 1e-6);
         CHECK_NEAR(rd.model_profile.effective_sampling.top_p, 1.0f, 1e-6);
         CHECK_EQ(rd.model_profile.effective_sampling.top_k, 0);
+        CHECK(rd.find("default-presence-penalty") == nullptr);
+
+        /* CLI overriding temp/top-p/top-k/min-p: used_gen_fields_out must be false and min_p reflected */
+        Config c_all;
+        REQUIRE_EQ(parse_cli({ "--temp", "0.5", "--top-p", "0.9", "--top-k", "10", "--min-p", "0.05" },
+                             &c_all), RAD_OK);
+        const auto* prof = omni::match_model_profile("qwen4exp");
+        REQUIRE(prof != nullptr);
+        bool used_gen = true;
+        const SamplingParams sp_all =
+            omni::resolve_profile_sampling(prof, true, GenSampling{}, c_all, &used_gen);
+        CHECK(!used_gen);
+        CHECK_NEAR(sp_all.min_p, 0.05f, 1e-6);
+
+        omni::ResolvedDefaults rd_minp;
+        omni::resolve_auto_defaults(make_qwen4_df2_ctx(), &c_all, &rd_minp, empty_env);
+        REQUIRE(rd_minp.find("default-min-p") != nullptr);
+        CHECK_EQ(rd_minp.find("default-min-p")->value, std::string("0.05"));
+        CHECK(rd_minp.format_startup_block().find("min_p=0.05") != std::string::npos);
     }
 
     /* Tier 4 (--no-omni-defaults reverts sampling cleanly to Engine Base Default) */
@@ -1715,15 +1823,38 @@ TEST(wave2_blackwell_pdl_raw8_and_mlguard_gpu_reflection) {
     eg.unset();
 
     auto bw_ctx = make_qwen4_df2_ctx();
-    bw_ctx.gpu_arch             = "sm_120";
-    bw_ctx.device_backend       = "cuda";
-    bw_ctx.has_dflash2_act_i8   = false;
-    bw_ctx.has_hc_wread_kernel  = false;
-    bw_ctx.has_moe_iqr_kernel   = false;
+    bw_ctx.gpu_arch              = "sm_120";
+    bw_ctx.device_backend        = "cuda";
+    bw_ctx.has_dflash2_act_i8    = false;
+    bw_ctx.has_hc_wread_kernel   = false;
+    bw_ctx.has_moe_iqr_kernel    = false;
     bw_ctx.has_dflash_couple_ops = true;
-    bw_ctx.has_mlguard_gpu_ops  = true;
+    bw_ctx.has_mlguard_gpu_ops   = true;
+    bw_ctx.has_bw_pdl_kernel     = true;
+    bw_ctx.has_bw_kv_raw8_kernel = true;
 
-    /* 1. Default CUDA sm_120 on qwen4exp (i8 KV): bw-pdl=on [default-on], bw-kv-raw8=off [base-default] */
+    /* 0. Without PDL/raw8-capable libbw loaded, bw-pdl & bw-kv-raw8 MUST NOT falsely report "on"! */
+    {
+        auto no_bw = bw_ctx;
+        no_bw.has_bw_pdl_kernel     = false;
+        no_bw.has_bw_kv_raw8_kernel = false;
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd_unset, rd_env;
+        omni::resolve_auto_defaults(no_bw, &c, &rd_unset, map_env({}));
+        CHECK(rd_unset.find("bw-pdl") == nullptr);
+        CHECK(rd_unset.find("bw-kv-raw8") == nullptr);
+        omni::resolve_auto_defaults(no_bw, &c, &rd_env, map_env({
+            { "RADIANCE_BW_PDL", "1" },
+            { "RADIANCE_BW_KV_RAW8", "1" },
+        }));
+        REQUIRE(rd_env.find("bw-pdl") != nullptr);
+        CHECK_EQ(rd_env.find("bw-pdl")->value, std::string("off"));
+        REQUIRE(rd_env.find("bw-kv-raw8") != nullptr);
+        CHECK_EQ(rd_env.find("bw-kv-raw8")->value, std::string("off"));
+    }
+
+    /* 1. Default CUDA sm_120 with PDL/raw8 libbw on qwen4exp (i8 KV): bw-pdl=on, bw-kv-raw8=off */
     {
         Config c;
         REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
@@ -1792,7 +1923,14 @@ TEST(wave2_blackwell_pdl_raw8_and_mlguard_gpu_reflection) {
         REQUIRE(rd_on.find("mlguard-gpu") != nullptr);
         CHECK_EQ(rd_on.find("mlguard-gpu")->value, std::string("on"));
         CHECK_EQ(rd_on.find("mlguard-gpu")->source, omni::DefaultSource::DefaultOn);
+        REQUIRE(rd_on.find("multilingual-guard") != nullptr);
+        CHECK(rd_on.find("multilingual-guard")->reason.find("zero-sync GPU") != std::string::npos);
         CHECK(rd_on.to_json().find("/srv/secret") == std::string::npos);
+
+        /* Post-declare fallback sync turns mlguard-gpu off and updates multilingual-guard reason */
+        omni::refresh_post_declare_defaults(c, false, false, "off", false, &rd_on, /*mlguard_gpu_live_state=*/0);
+        CHECK_EQ(rd_on.find("mlguard-gpu")->value, std::string("off"));
+        CHECK(rd_on.find("multilingual-guard")->reason.find("CPU fallback") != std::string::npos);
 
         omni::ResolvedDefaults rd_off;
         omni::resolve_auto_defaults(bw_ctx, &c, &rd_off, map_env({ { "RADIANCE_MLGUARD_GPU", "0" } }));

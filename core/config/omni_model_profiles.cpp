@@ -44,7 +44,8 @@ bool ends_with_ci(const std::string& s, const char* suf) {
 /* Reject strings that look like host filesystem paths or model filenames so matching NEVER
  * depends on brittle local paths. HuggingFace-style "Org/Model-Name" repo IDs have at most
  * one slash, do not start with '/' or '.', and carry no model file extension. */
-bool looks_like_filesystem_path(const std::string& s) {
+bool looks_like_filesystem_path(const std::string& raw) {
+    const std::string s = to_lower_trimmed(raw);
     if (s.empty()) return true;
     if (s[0] == '/' || s[0] == '\\' || s[0] == '~') return true;
     if (s.rfind("./", 0) == 0 || s.rfind("../", 0) == 0 ||
@@ -68,13 +69,13 @@ bool looks_like_filesystem_path(const std::string& s) {
 }
 
 std::vector<std::string> tokenize_model_name(const std::string& raw) {
-    std::vector<std::string> tokens;
-    if (looks_like_filesystem_path(raw)) return tokens;
+    std::vector<std::string> base_tokens;
+    if (looks_like_filesystem_path(raw)) return base_tokens;
 
     std::string cur;
     auto flush = [&]() {
         if (!cur.empty()) {
-            tokens.push_back(cur);
+            base_tokens.push_back(cur);
             cur.clear();
         }
     };
@@ -86,7 +87,18 @@ std::vector<std::string> tokenize_model_name(const std::string& raw) {
         }
     }
     flush();
-    return tokens;
+
+    /* Include adjacent 2- and 3-part concatenations so canonical HF repo names such as
+     * "google/gemma-4-31b-it", "Qwen/Qwen3.5-27B", "IncoAI/Inkling-2-Mini", and
+     * "zai-org/GLM-5-Next" match their normalized family tokens ("gemma4", "qwen35",
+     * "inkling2", "glm5next"). */
+    std::vector<std::string> out = base_tokens;
+    for (size_t i = 0; i + 1 < base_tokens.size(); ++i) {
+        out.push_back(base_tokens[i] + base_tokens[i + 1]);
+        if (i + 2 < base_tokens.size())
+            out.push_back(base_tokens[i] + base_tokens[i + 1] + base_tokens[i + 2]);
+    }
+    return out;
 }
 
 }  /* namespace */
@@ -222,18 +234,26 @@ const ModelDefaultProfile* match_model_profile(const std::string& model_arch,
     const std::string arch_lc = to_lower_trimmed(model_arch);
 
     /* Pass 1 (authoritative): exact canonical arch_id match. */
-    if (!arch_lc.empty()) {
+    if (!arch_lc.empty() && arch_lc != "unknown") {
         for (const ModelDefaultProfile& p : profiles) {
             for (const std::string& a : p.match_arches) {
                 if (arch_lc == a) return &p;
             }
         }
+        /* Known, non-empty, unrelated architecture: NEVER fall back to model_name tokens
+         * (prevents e.g. a Llama distill named "...-Qwen4-..." from matching qwen4exp). */
+        return nullptr;
     }
 
-    /* Pass 2 (fallback): normalized non-path model_name token match. */
+    /* Pass 2 (fallback ONLY when arch_id is absent or "unknown"): normalized non-path
+     * model_name token match. Strictly refuses VerifiedI8 KV promotion and model-specific
+     * draft auto-policies via token fallback -- those ALWAYS require exact arch_id! */
     const std::vector<std::string> tokens = tokenize_model_name(model_name);
     if (!tokens.empty()) {
         for (const ModelDefaultProfile& p : profiles) {
+            if (p.kv_test_status == KvTestStatus::VerifiedI8 ||
+                p.draft_policy != ModelDraftPolicy::None)
+                continue;
             for (const std::string& want : p.match_tokens) {
                 if (std::find(tokens.begin(), tokens.end(), want) != tokens.end())
                     return &p;
@@ -247,38 +267,35 @@ SamplingParams resolve_profile_sampling(const ModelDefaultProfile* profile,
                                         bool omni_policy_active,
                                         const GenSampling& file_stated,
                                         const Config& cfg,
-                                        bool* used_profile_out) {
+                                        bool* used_gen_fields_out) {
     SamplingParams sp{};
-    bool used_profile = false;
+    bool used_gen_fields = false;
     const bool has_file_sampling = file_stated.any();
 
     /* Tier 3: Omni per-model recommended defaults (applied ONLY when omni policy is active).
      * Mirrors engine.cpp's file-source contract: when a higher-tier file/sidecar/container
      * generation_config states any sampling (`file_stated.any()`), it is used whole without
-     * blending lower-tier temperature/top_p/top_k/min_p (preserving e.g. `do_sample: false`).
-     * Non-file fields such as presence_penalty still apply when unset by CLI/YAML. */
-    if (omni_policy_active && profile && profile->sampling.any()) {
-        if (!has_file_sampling) {
-            if (profile->sampling.temperature && cfg.sample_temp < 0.0f) {
-                sp.temp = *profile->sampling.temperature;
-                used_profile = true;
-            }
-            if (profile->sampling.top_p && cfg.sample_top_p < 0.0f) {
-                sp.top_p = *profile->sampling.top_p;
-                used_profile = true;
-            }
-            if (profile->sampling.top_k && cfg.sample_top_k < 0) {
-                sp.top_k = *profile->sampling.top_k;
-                used_profile = true;
-            }
-            if (profile->sampling.min_p && cfg.sample_min_p < 0.0f) {
-                sp.min_p = *profile->sampling.min_p;
-                used_profile = true;
-            }
+     * blending any lower-tier profile sampling fields (including presence_penalty, preserving
+     * e.g. `do_sample: false` greedy generation_config.json cleanly). */
+    if (omni_policy_active && profile && profile->sampling.any() && !has_file_sampling) {
+        if (profile->sampling.temperature && cfg.sample_temp < 0.0f) {
+            sp.temp = *profile->sampling.temperature;
+            used_gen_fields = true;
+        }
+        if (profile->sampling.top_p && cfg.sample_top_p < 0.0f) {
+            sp.top_p = *profile->sampling.top_p;
+            used_gen_fields = true;
+        }
+        if (profile->sampling.top_k && cfg.sample_top_k < 0) {
+            sp.top_k = *profile->sampling.top_k;
+            used_gen_fields = true;
+        }
+        if (profile->sampling.min_p && cfg.sample_min_p < 0.0f) {
+            sp.min_p = *profile->sampling.min_p;
+            used_gen_fields = true;
         }
         if (profile->sampling.presence_penalty && !cfg.sample_pres_penalty.has_value()) {
             sp.pres_penalty = *profile->sampling.presence_penalty;
-            used_profile = true;
         }
     }
 
@@ -304,7 +321,7 @@ SamplingParams resolve_profile_sampling(const ModelDefaultProfile* profile,
     if (cfg.sample_xtc_probability)    sp.xtc_probability    = *cfg.sample_xtc_probability;
     if (cfg.sample_xtc_threshold)      sp.xtc_threshold      = *cfg.sample_xtc_threshold;
 
-    if (used_profile_out) *used_profile_out = used_profile;
+    if (used_gen_fields_out) *used_gen_fields_out = used_gen_fields;
     return sp;
 }
 

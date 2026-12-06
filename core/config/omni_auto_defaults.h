@@ -116,6 +116,8 @@ struct AutoPolicyContext {
     bool         has_spechub_device    = false; /* loaded kernel library registers device spechub rows */
     bool         has_dflash_couple_ops = false; /* loaded kernel library registers dflash_couple_propose + mtp_couple_verify */
     bool         has_mlguard_gpu_ops   = false; /* loaded kernel library registers sample_mguard_gate + sample_mguard_apply */
+    bool         has_bw_pdl_kernel     = false; /* loaded CUDA libbw plugin supports Hopper/Blackwell PDL (RADIANCE_BW_PDL) */
+    bool         has_bw_kv_raw8_kernel = false; /* loaded CUDA libbw plugin supports raw 8-bit KV SMEM staging (RADIANCE_BW_KV_RAW8) */
     bool         has_moe_iqr_kernel    = false; /* loaded kernel library registers moe_iqr */
 
     /* File/container sampling metadata snapshot (read-only; origin is a canonical safe label
@@ -133,8 +135,9 @@ struct PolicyAdvisory {
 };
 
 struct ResolvedDefaults {
-    bool                         master_disabled  = false;
-    int                          effective_n_spec = 0;
+    bool                         master_disabled         = false;
+    bool                         mode_blocks_kv_advisory = false; /* deterministic/KLD/calib/cvec-capture */
+    int                          effective_n_spec        = 0;
     AutoPolicyContext            ctx{};
     ResolvedModelProfile         model_profile{};
     std::vector<ResolvedDefault> entries;
@@ -184,7 +187,8 @@ void refresh_post_declare_defaults(const Config& cfg,
                                    bool softshield_from_hats,
                                    const std::string& loop_breaker_mode,
                                    bool grammar_jump_active,
-                                   ResolvedDefaults* rd);
+                                   ResolvedDefaults* rd,
+                                   int mlguard_gpu_live_state = -1); /* -1 = unchanged, 0 = off, 1 = on */
 
 }  /* namespace rad::omni */
 

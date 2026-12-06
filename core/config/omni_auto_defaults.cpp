@@ -612,7 +612,8 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
     if (!ctx.has_dflash2) return;
 
     const bool profile_auto_df2 =
-        profile && (profile->draft_policy == ModelDraftPolicy::Qwen4Auto);
+        profile && (profile->draft_policy == ModelDraftPolicy::Qwen4Auto) &&
+        (ctx.probe.draft_depth > 0);
     const int base_depth = ctx.probe.draft_depth > 0 ? ctx.probe.draft_depth : 7;
     const int target_depth =
         (ctx.probe.draft_depth > 0 && ctx.probe.draft_depth < 7) ? ctx.probe.draft_depth : 7;
@@ -627,7 +628,9 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
     const bool user_coupling        = has_user_flag(*cfg, "--draft-coupling");
     const bool user_depth_load      = has_user_flag(*cfg, "--draft-depth-load");
     const bool user_draft_other     = has_any_other_user_df2_drafting_flag(*cfg);
-    const bool couple_ops_ready     = ctx.has_dflash_couple_ops || ctx.has_spechub_device;
+    /* Strictly require BOTH dflash_couple_propose AND mtp_couple_verify device ops (never
+     * infer DFlash2 coupling readiness from serial mtp_couple_propose alone). */
+    const bool couple_ops_ready     = ctx.has_dflash_couple_ops;
 
     const bool mode_blocks_adaptive =
         cfg->deterministic || forced_spec_zero ||
@@ -685,13 +688,6 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                 e.value             = target_nspec;
                 e.source            = DefaultSource::AutoModel;
                 e.reason            = "Qwen4 DFlash2 Wave-2 operating point (d=" + target_nspec + " adaptive, draft-depth-load=off)";
-                e.changed_from_base = (e.value != e.base_value);
-            } else if (policy_active && user_matches_wave2_adaptive) {
-                cfg->n_spec = target_depth;
-                cfg->given["--num-speculative-tokens"] = "omni-auto (qwen4 DFlash2)";
-                e.value             = target_nspec;
-                e.source            = DefaultSource::AutoModel;
-                e.reason            = "Qwen4 DFlash2 Wave-2 operating point (d=" + target_nspec + " adaptive)";
                 e.changed_from_base = (e.value != e.base_value);
             } else {
                 e.value             = cfg->n_spec < 0 ? base_nspec : std::to_string(cfg->n_spec);
@@ -784,10 +780,16 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                 e.changed_from_base = true;
             } else if (cfg->draft_coupling) {
                 e.value             = "on";
-                e.source            = auto_apply ? DefaultSource::AutoModel : DefaultSource::UserOverride;
-                e.reason            = auto_apply
-                                          ? "required by Qwen4 DFlash2 adaptive draft depth"
-                                          : "implied by user --draft-depth adaptive / --draft-verify traversal";
+                if (auto_apply) {
+                    e.source = DefaultSource::AutoModel;
+                    e.reason = "required by Qwen4 DFlash2 adaptive draft depth";
+                } else if (policy_active && user_matches_wave2_adaptive) {
+                    e.source = DefaultSource::LegacyOptinIgnored;
+                    e.reason = "matches Qwen4 DFlash2 adaptive depth coupling";
+                } else {
+                    e.source = DefaultSource::UserOverride;
+                    e.reason = "implied by user --draft-depth adaptive / --draft-verify traversal|block / --spec-online-estimator on";
+                }
                 e.changed_from_base = true;
             } else {
                 e.value             = "off";
@@ -962,6 +964,7 @@ void resolve_model_sampling(const ModelDefaultProfile* profile,
     const bool has_ptemp = !file_any && ps.temperature.has_value();
     const bool has_ptopp = !file_any && ps.top_p.has_value();
     const bool has_ptopk = !file_any && ps.top_k.has_value();
+    const bool has_pminp = !file_any && ps.min_p.has_value();
 
     record_float("default-temperature", "--temp", "--temp 1",
                  eff.temp, base.temp,
@@ -975,8 +978,14 @@ void resolve_model_sampling(const ModelDefaultProfile* profile,
                eff.top_k, base.top_k,
                cfg.sample_top_k >= 0, ctx.file_sampling.top_k >= 0,
                has_ptopk, has_ptopk ? *ps.top_k : 0);
-    if (ps.presence_penalty.has_value() || cfg.sample_pres_penalty.has_value()) {
-        const bool has_pp = ps.presence_penalty.has_value();
+    if (has_pminp || ctx.file_sampling.min_p >= 0.0f || cfg.sample_min_p >= 0.0f) {
+        record_float("default-min-p", "--min-p", "--min-p 0",
+                     eff.min_p, base.min_p,
+                     cfg.sample_min_p >= 0.0f, ctx.file_sampling.min_p >= 0.0f,
+                     has_pminp, has_pminp ? *ps.min_p : 0.0f);
+    }
+    if ((!file_any && ps.presence_penalty.has_value()) || cfg.sample_pres_penalty.has_value()) {
+        const bool has_pp = !file_any && ps.presence_penalty.has_value();
         record_float("default-presence-penalty", "--presence-penalty", "--presence-penalty 0",
                      eff.pres_penalty, base.pres_penalty,
                      cfg.sample_pres_penalty.has_value(), false,
@@ -1400,21 +1409,25 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
         qsa_tail_eligible, env_fn, out);
 
     /* 11. Wave-2 Blackwell sm_90+ & Zero-Sync GPU Multilingual Guard Read-Only Introspection */
-    /* 11a. RADIANCE_BW_PDL (libbw/bw_pdl_logic.h: default ON on CUDA sm_90+, case-insensitive bool) */
+    /* 11a. RADIANCE_BW_PDL (libbw/bw_pdl_logic.h: default ON ONLY when CUDA sm_90+ AND a
+     * PDL-capable libbw plugin is loaded on the device; case-insensitive bool parser). */
     {
         const char* raw = get_env_raw(env_fn, "RADIANCE_BW_PDL");
         const bool env_set = (raw && raw[0] != '\0');
-        if (is_bw_sm90 || env_set) {
+        const bool pdl_eligible = is_bw_sm90 && ctx.has_bw_pdl_kernel;
+        if (pdl_eligible || env_set) {
             const bool parsed = parse_bw_env_bool(raw, true);
             ResolvedDefault e;
             e.key          = "bw-pdl";
-            e.base_value   = is_bw_sm90 ? "on" : "off";
+            e.base_value   = pdl_eligible ? "on" : "off";
             e.opt_out_hint = "RADIANCE_BW_PDL=0";
-            if (!is_bw_sm90) {
+            if (!pdl_eligible) {
                 e.value             = "off";
                 e.source            = bw_env_is_explicit_false(raw) ? DefaultSource::LegacyOptinIgnored
                                                                     : DefaultSource::BaseDefault;
-                e.reason            = "inactive (requires CUDA backend on sm_90+ Hopper/Blackwell)";
+                e.reason            = !is_bw_sm90
+                                          ? "inactive (requires CUDA backend on sm_90+ Hopper/Blackwell)"
+                                          : "inactive (PDL-capable libbw kernel plugin not loaded on this device)";
                 e.changed_from_base = false;
             } else if (!parsed) {
                 e.value             = "off";
@@ -1436,13 +1449,15 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
         }
     }
 
-    /* 11b. RADIANCE_BW_KV_RAW8 (libbw/bw_attn_logic.h: default OFF opt-in on CUDA sm_90+ with 8-bit KV) */
+    /* 11b. RADIANCE_BW_KV_RAW8 (libbw/bw_attn_logic.h: default OFF opt-in ONLY when CUDA
+     * sm_90+, raw8-capable libbw plugin is loaded, and 8-bit KV cache is active). */
     {
         const char* raw = get_env_raw(env_fn, "RADIANCE_BW_KV_RAW8");
         const bool env_set = (raw && raw[0] != '\0');
         const bool kv_is_8bit = (cfg.kv_cache_dtype == "i8" || cfg.kv_cache_dtype == "fp8");
-        const bool raw8_eligible = is_bw_sm90 && kv_is_8bit;
-        if (is_bw_sm90 || env_set) {
+        const bool raw8_hw_ready = is_bw_sm90 && ctx.has_bw_kv_raw8_kernel;
+        const bool raw8_eligible = raw8_hw_ready && kv_is_8bit;
+        if (raw8_hw_ready || env_set) {
             const bool parsed = parse_bw_env_bool(raw, false);
             ResolvedDefault e;
             e.key          = "bw-kv-raw8";
@@ -1454,7 +1469,9 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
                                                                     : DefaultSource::BaseDefault;
                 e.reason            = !is_bw_sm90
                                           ? "inactive (requires CUDA backend on sm_90+)"
-                                          : "inactive (requires 8-bit kv-cache-dtype: i8 or fp8)";
+                                          : (!ctx.has_bw_kv_raw8_kernel
+                                                 ? "inactive (raw8-capable libbw kernel plugin not loaded on this device)"
+                                                 : "inactive (requires 8-bit kv-cache-dtype: i8 or fp8)");
                 e.changed_from_base = false;
             } else if (parsed) {
                 e.value             = "on";
@@ -1658,9 +1675,11 @@ void resolve_lossy_and_optin_guardrails(const AutoPolicyContext& ctx,
         out->entries.push_back(std::move(e));
     }
 
-    /* 5. multilingual-guard: strictly opt-in (-32.5% c=1 TP=2 sync cost; T7).
+    /* 5. multilingual-guard: strictly opt-in (T7).
      * SECURITY: NEVER record the file path in value or reason -- only "on" / "off"! */
     {
+        const ResolvedDefault* mg_gpu = out->find("mlguard-gpu");
+        const bool gpu_path_on = (mg_gpu && mg_gpu->value == "on");
         ResolvedDefault e;
         e.key            = "multilingual-guard";
         e.base_value     = "off";
@@ -1669,11 +1688,13 @@ void resolve_lossy_and_optin_guardrails(const AutoPolicyContext& ctx,
         e.is_lossy_guard = true;
         if (!cfg.multilingual_guard.empty()) {
             e.source            = DefaultSource::UserOverride;
-            e.reason            = "explicit opt-in (synchronous readback cost)";
+            e.reason            = gpu_path_on
+                                      ? "explicit opt-in (zero-sync GPU guard active)"
+                                      : "explicit opt-in (CPU fallback synchronous readback path)";
             e.changed_from_base = true;
         } else {
             e.source            = DefaultSource::BaseDefault;
-            e.reason            = "strictly opt-in (-32.5% c=1 / -10.9% c=4 TP=2 sync cost)";
+            e.reason            = "strictly opt-in (behavioral script-leak guard; 0% overhead when off)";
             e.changed_from_base = false;
         }
         out->entries.push_back(std::move(e));
@@ -1850,6 +1871,8 @@ void resolve_auto_defaults(const AutoPolicyContext& ctx,
 
     const char* cap_raw = get_env_raw(env_fn, "RADIANCE_CVEC_CAPTURE_FILE");
     const bool cvec_capture = (cap_raw && cap_raw[0] != '\0');
+    out->mode_blocks_kv_advisory =
+        cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture;
 
     /* Wave-1 + Wave-2 rules (in dependency order: KV policy and drafting resolve before
      * hardware/kernel reflection so bw-kv-raw8 and spechub-chain see final effective state). */
@@ -1875,9 +1898,12 @@ bool evaluate_kv_vram_advisory(const Config& cfg,
                                ResolvedDefaults* rd) {
     if (!rd) return false;
     if (rd->master_disabled) return false;
+    if (cfg.deterministic || cfg.kld() || cfg.calib() || rd->mode_blocks_kv_advisory) return false;
     if (cfg.kv_cache_dtype != "bf16") return false;
-    /* Never suggest i8 KV on models explicitly pinned to lossless bf16 as KV-quant sensitive! */
-    if (rd->model_profile.kv_test_status == KvTestStatus::PinnedBf16Sensitive) return false;
+    /* Only advise i8 on untested models running bf16: never advise i8 on KV-sensitive models
+     * (PinnedBf16Sensitive, e.g. Inkling-2) or on verified-i8 models where the user explicitly
+     * opted out to bf16! */
+    if (rd->model_profile.kv_test_status != KvTestStatus::UntestedSafeBf16) return false;
     if (resolved_kv_tokens <= 0) return false;
     if (resolved_kv_tokens >= kKvAdvisoryTokenThreshold) return false;
     /* Never nudge toward lossy i8 when lossless bf16 already fits the full max context! */
@@ -1911,7 +1937,8 @@ void refresh_post_declare_defaults(const Config& cfg,
                                    bool softshield_from_hats,
                                    const std::string& loop_breaker_mode,
                                    bool grammar_jump_active,
-                                   ResolvedDefaults* rd) {
+                                   ResolvedDefaults* rd,
+                                   int mlguard_gpu_live_state) {
     if (!rd) return;
     auto find_mut = [&](const char* key) -> ResolvedDefault* {
         for (ResolvedDefault& e : rd->entries)
@@ -2000,6 +2027,22 @@ void refresh_post_declare_defaults(const Config& cfg,
             e->changed_from_base = false;
         }
     }
+
+    /* 4. mlguard-gpu: optional post-declare synchronization (0 = CPU fallback/disabled, 1 = active). */
+    if (mlguard_gpu_live_state >= 0) {
+        if (ResolvedDefault* e = find_mut("mlguard-gpu")) {
+            if (mlguard_gpu_live_state == 0 && e->value == "on") {
+                e->value             = "off";
+                e->source            = DefaultSource::BaseDefault;
+                e->reason            = "inactive after declare (fell back to CPU path or disabled)";
+                e->changed_from_base = false;
+                if (ResolvedDefault* mg = find_mut("multilingual-guard")) {
+                    if (mg->value == "on")
+                        mg->reason = "explicit opt-in (CPU fallback synchronous readback path)";
+                }
+            }
+        }
+    }
 }
 
 const ResolvedDefault* ResolvedDefaults::find(const std::string& key) const {
@@ -2063,6 +2106,10 @@ std::vector<std::string> ResolvedDefaults::format_startup_lines() const {
         add_s("T=" + format_float_short(sp.temp));
         add_s("top_p=" + format_float_short(sp.top_p));
         add_s("top_k=" + std::to_string(sp.top_k));
+        if (model_profile.recommended_sampling.min_p.has_value() ||
+            !near_f(sp.min_p, 0.0f)) {
+            add_s("min_p=" + format_float_short(sp.min_p));
+        }
         if (model_profile.recommended_sampling.presence_penalty.has_value() ||
             !near_f(sp.pres_penalty, 0.0f)) {
             add_s("pres_pen=" + format_float_short(sp.pres_penalty));

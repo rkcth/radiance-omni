@@ -1857,6 +1857,10 @@ int Engine::declare() {
                                      has_device_op("mtp_couple_verify");
         actx.has_mlguard_gpu_ops   = has_device_op("sample_mguard_gate") &&
                                      has_device_op("sample_mguard_apply");
+        /* Blackwell PDL / raw8 SMEM staging capability flags stay false until a libbw plugin
+         * advertising those kernel capabilities is loaded (prevents false "on" reporting). */
+        actx.has_bw_pdl_kernel     = false;
+        actx.has_bw_kv_raw8_kernel = false;
 
         /* moe-iqr-rtb2 applies ONLY when both the moe_gemm_iqr kernel is loaded AND the model
          * actually has routed MoE experts encoded as rotated fwht128 IQR trellis weights. */
@@ -1994,7 +1998,7 @@ int Engine::declare() {
             /* Sampling defaults (--temp/--top-p/--top-k/--min-p) are recorded via
              * gen_sampling_sources() in Engine::start_server(); map presence-penalty cleanly. */
             if (entry.key == "default-temperature" || entry.key == "default-top-p" ||
-                entry.key == "default-top-k")
+                entry.key == "default-top-k" || entry.key == "default-min-p")
                 continue;
             const std::string dec_key =
                 (entry.key == "default-presence-penalty") ? std::string("--presence-penalty")

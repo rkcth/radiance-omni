@@ -94,17 +94,17 @@ const ModelDefaultProfile* match_model_profile(const std::string& model_arch,
 /* Pure-CPU sampling precedence resolver shared by Engine::resolve_sampling_defaults() and
  * resolve_auto_defaults():
  *   Explicit CLI/YAML (--temp, --top-p, --top-k, --min-p, --presence-penalty, ...)
- *     > File/Container generation_config (`file_stated`)
+ *     > File/Container generation_config (`file_stated`, used whole when `file_stated.any()`)
  *     > Omni Per-Model Recommended Default (`profile->sampling`, when `omni_policy_active`)
  *     > Engine Base Default (`SamplingParams{}`)
  *
- * Sets `*used_profile_out = true` iff at least one field was supplied by `profile` (not
- * superseded by `file_stated` or explicit `cfg` flags). */
+ * Sets `*used_gen_fields_out = true` iff at least one of the four `GenSampling` fields
+ * (`temperature`, `top_p`, `top_k`, `min_p`) was supplied by `profile`. */
 SamplingParams resolve_profile_sampling(const ModelDefaultProfile* profile,
                                         bool omni_policy_active,
                                         const GenSampling& file_stated,
                                         const Config& cfg,
-                                        bool* used_profile_out = nullptr);
+                                        bool* used_gen_fields_out = nullptr);
 
 }  /* namespace rad::omni */
 
