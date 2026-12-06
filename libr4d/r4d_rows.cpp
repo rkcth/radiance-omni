@@ -1444,6 +1444,19 @@ static const RadConstraint cHcReadE4m3[] = {
 static const RadConstraint cHcPlain[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cDflashConvHadQuantI8g[] = {
+    C_DIV("hidden_size", 128), C_GE("hidden_size", 128),
+    C_GE("taps", 2), C_LE("taps", 4),
+    C_DIV("group_size", 4), C_GE("group_size", 4), C_LE("group_size", 128),
+    C_DIV("group", 128), C_GE("group", 128), C_LE("group", 256),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDflashConvAddRmsNorm[] = {
+    C_DIV("hidden_size", 32), C_GE("hidden_size", 32),
+    C_GE("taps", 2), C_LE("taps", 4),
+    C_GE("group_size", 1), C_LE("group_size", 256),
+    C_IN("dtype", "bf16"),
+};
 /* GLM's split projection only: eight 2048-column chunks of a 4 x 4096 residual. */
 /* Mamba-2 at a 128-wide state (four registers a lane) and heads in rows of 16 (four waves of four
  * rows): Nemotron-H's 64. */
@@ -4235,6 +4248,18 @@ ROW_DEV_NOTUNE("hc_write_read_e4m3", "hc_write_read", "norm",
     "as hc_read_e4m3, plus bf16 inj_prev",
     R4D_PRIO_ONLY, cHcReadE4m3, r4d_rad_hc_write_read, r4d_rad_hc_read_scratch, r4d_rad_layout_hc_e4m3, r4d_rad_relayout_hc_e4m3, r4d_shape_hc_write_read, r4d_rad_unrelayout_hc_e4m3),
 
+ROW_DEV_NOTUNE("dflash_conv_had_quant_i8g_bf16", "dflash_conv_had_quant_i8g", "dflash",
+    "Fused DFlash2 prepare dynamic conv (BF16 rounded) + 128-wide FWHT + symmetric int8 activation quantization",
+    "hidden_size multiple of 128, taps 2 or 4, pow2 group_size 4..128, quant group 128 or 256",
+    "bf16 x/delta/base in, int8 codes and f32 per-group scales out",
+    R4D_PRIO_ONLY, cDflashConvHadQuantI8g, r4d_rad_dflash_conv_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_dflash_conv_had_quant_i8g),
+
+ROW_DEV_NOTUNE("dflash_conv_add_rmsnorm_bf16", "dflash_conv_add_rmsnorm", "dflash",
+    "Fused DFlash2 finish dynamic conv (BF16 rounded) + in-place residual add + RMSNorm (vectorized uint2/float4 default)",
+    "hidden_size multiple of 32, taps 2 or 4, pow2 group_size 1..256; src, x, y disjoint",
+    "bf16 src/delta/base/x/y, f32 or bf16 w",
+    R4D_PRIO_ONLY, cDflashConvAddRmsNorm, r4d_rad_dflash_conv_add_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_dflash_conv_add_rmsnorm),
+
 
 /* ---------------------------------------------------------------------------- all-reduce ----
  * The two-shot rows outrank the one-shots (see the all-reduce constraints above). */
@@ -5591,7 +5616,7 @@ extern "C" int rad_kernel_chain(int i) {
          * them), the activation quantiser, the norms, the conv projection, the opening
          * convolution and the verify-height reductions */
                 "gemm_fp8a8_nt_m16", "gemm_i8a8_nt_m16", "quant_act_fp8", "quant_act_fp8_g32", "rmsnorm_bf16",
-                "add_rmsnorm_bf16",
+                "add_rmsnorm_bf16", "dflash_conv_had_quant_i8g_bf16", "dflash_conv_add_rmsnorm_bf16",
         /* several int8 linears in one K-parallel launch (gemm_nt_q_multi) */
         "gemm_i8a8_multi_m16",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,

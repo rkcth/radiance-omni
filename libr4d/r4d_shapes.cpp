@@ -98,4 +98,35 @@ extern "C" int r4d_shape_attn_combine(const RadParam* p, int n_p, int operand, R
                                 opd((uint32_t)RAD_BF16, M, h, d) };
     R4D_PICK(list);
 }
+extern "C" int r4d_shape_dflash_conv_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                   RadOpdDesc* out) {
+    const int64_t T = pi(p, n_p, "T"), H = pi(p, n_p, "hidden_size"),
+                  taps = pi(p, n_p, "taps"), NG = pi(p, n_p, "NG"),
+                  grp = pi(p, n_p, "group", 128);
+    if (T <= 0 || H <= 0 || taps <= 0 || NG <= 0 || grp <= 0 || (H % grp) != 0)
+        return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_BF16, T, H),
+        opd((uint32_t)RAD_BF16, T, taps * NG),
+        opd((uint32_t)RAD_BF16, taps, H),
+        opd((uint32_t)RAD_I8,   T, H),
+        opd((uint32_t)RAD_F32,  T, H / grp),
+    };
+    R4D_PICK(list);
+}
+extern "C" int r4d_shape_dflash_conv_add_rmsnorm(const RadParam* p, int n_p, int operand,
+                                                 RadOpdDesc* out) {
+    const int64_t T = pi(p, n_p, "T"), H = pi(p, n_p, "hidden_size"),
+                  taps = pi(p, n_p, "taps"), NG = pi(p, n_p, "NG");
+    if (T <= 0 || H <= 0 || taps <= 0 || NG <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_BF16, T, H),
+        opd((uint32_t)RAD_BF16, T, taps * NG),
+        opd((uint32_t)RAD_BF16, taps, H),
+        opd((uint32_t)RAD_BF16, T, H),
+        opd((uint32_t)RAD_F32,  H),
+        opd((uint32_t)RAD_BF16, T, H),
+    };
+    R4D_PICK(list);
+}
 #undef R4D_PICK

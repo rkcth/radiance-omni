@@ -306,6 +306,8 @@ static const RadParamSpec kRadSp_257[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_
 static const RadParamSpec kRadSp_258[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_I("iterations"), RAD_SP_F("eps"), RAD_SP_F("hc_eps"), RAD_SP_IO("eps_outside"), RAD_SP_FO("norm_eps"), RAD_SP_I("group"), RAD_SP_F("wadd"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_259[] = { RAD_SP_I("M"), RAD_SP_I("n_expert"), RAD_SP_IO("n_local"), RAD_SP_I("top_k"), RAD_SP_I("norm"), RAD_SP_S("dtype"), RAD_SP_IO("expert_base"), RAD_SP_SO("protect") };
 static const RadParamSpec kRadSp_260[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head"), RAD_SP_F("theta"), RAD_SP_F("eps"), RAD_SP_FO("scale"), RAD_SP_SO("mode"), RAD_SP_IO("rotary_dim"), RAD_SP_SO("ladder"), RAD_SP_FO("wadd"), RAD_SP_S("dtype") };
+static const RadParamSpec kRadSp_omni_dflash_conv_hq[] = { RAD_SP_I("T"), RAD_SP_I("hidden_size"), RAD_SP_I("taps"), RAD_SP_I("group_size"), RAD_SP_I("NG"), RAD_SP_I("block_size"), RAD_SP_I("group"), RAD_SP_S("dtype") };
+static const RadParamSpec kRadSp_omni_dflash_conv_an[] = { RAD_SP_I("T"), RAD_SP_I("hidden_size"), RAD_SP_I("taps"), RAD_SP_I("group_size"), RAD_SP_I("NG"), RAD_SP_I("block_size"), RAD_SP_F("eps"), RAD_SP_S("dtype"), RAD_SP_FO("wadd"), RAD_SP_FO("mult") };
 
 static const RadOperandSpec kRadSo_0[] = { RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_1[] = { RAD_SO_IO("x"), RAD_SO_IN("a"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
@@ -356,6 +358,8 @@ static const RadOperandSpec kRadSo_45[] = { RAD_SO_IN("x"), RAD_SO_IO("y") };
 static const RadOperandSpec kRadSo_46[] = { RAD_SO_IN("q"), RAD_SO_IN("scale"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_47[] = { RAD_SO_WGT("wq"), RAD_SO_WGT("ws"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_48[] = { RAD_SO_IN("x"), RAD_SO_IN("delta"), RAD_SO_WGT("base"), RAD_SO_OUT("out") };
+static const RadOperandSpec kRadSo_omni_dflash_conv_hq[] = { RAD_SO_IN("x"), RAD_SO_IN("delta"), RAD_SO_WGT("base"), RAD_SO_OUT("q"), RAD_SO_OUT("scale") };
+static const RadOperandSpec kRadSo_omni_dflash_conv_an[] = { RAD_SO_IN("src"), RAD_SO_IN("delta"), RAD_SO_WGT("base"), RAD_SO_IO("x"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_49[] = { RAD_SO_IN("logits"), RAD_SO_IN("anchor"), RAD_SO_WGT("pred"), RAD_SO_WGT("succ"), RAD_SO_OUT("tile_scores"), RAD_SO_OUT("tile_tokens"), RAD_SO_OUT("tokens") };
 static const RadOperandSpec kRadSo_50[] = { RAD_SO_IN("cand"), RAD_SO_IN("unary"), RAD_SO_INO("hp"), RAD_SO_IN("anchor"), RAD_SO_WGT("pred"), RAD_SO_WGT("succ"), RAD_SO_OUT("tokens") };
 static const RadOperandSpec kRadSo_51[] = { RAD_SO_IN("cand"), RAD_SO_IN("unary"), RAD_SO_INO("hp"), RAD_SO_IN("anchor"), RAD_SO_WGT("pred"), RAD_SO_WGT("succ"), RAD_SO_OUT("tokens"), RAD_SO_OUT("parents") };
@@ -679,6 +683,8 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "dequant", RAD_SCH_ARR(kRadSp_43), RAD_SCH_ARR(kRadSo_46), "y = q * scale, the inverse of quant_act_i8g. It does NOT undo a rotation." },
     { "dequant_w4", RAD_SCH_ARR(kRadSp_44), RAD_SCH_ARR(kRadSo_47), "Packed int4 weight to row-major bf16. Each 32-bit word holds 8 codes; the scale is f16 in the low 16 bits, the zero point -(1024+zero) as f16 in the high 16 bits." },
     { "dflash_conv", RAD_SCH_ARR(kRadSp_45), RAD_SCH_ARR(kRadSo_48), "DFlash2's grouped dynamic depthwise convolution: out[t][h] = sum over taps j, j == 0 or t % block_size >= j, of (base[j][h] + delta[t][j][h / group_size]) * x[t - j][h]." },
+    { "dflash_conv_add_rmsnorm", RAD_SCH_ARR(kRadSp_omni_dflash_conv_an), RAD_SCH_ARR(kRadSo_omni_dflash_conv_an), "Fused DFlash2 grouped dynamic depthwise conv (BF16 rounded) + in-place residual add x = bf16(x + h2) + RMSNorm y = bf16(x * rsqrt(mean(x^2) + eps) * (w + wadd) * mult); src, x, and y must not alias." },
+    { "dflash_conv_had_quant_i8g", RAD_SCH_ARR(kRadSp_omni_dflash_conv_hq), RAD_SCH_ARR(kRadSo_omni_dflash_conv_hq), "Fused DFlash2 grouped dynamic depthwise conv (BF16 rounded) + 128-wide FWHT + symmetric int8 per-group quantization (group 128 or 256)." },
     { "dflash_markov_greedy", RAD_SCH_ARR(kRadSp_46), RAD_SCH_ARR(kRadSo_49), "The DSpark reference walk: score all vocabulary ids at each position as draft_logit[token] + sum_r pred[previous_token][r] * succ[token][r], select the greatest score (lower id breaks ties), then use that token as the next predecessor." },
     { "dflash_markov_greedy_f32", RAD_SCH_ARR(kRadSp_46), RAD_SCH_ARR(kRadSo_49), "Full-vocabulary greedy Markov walk with F32 base logits and BF16 codebooks." },
     { "dflash_select", RAD_SCH_ARR(kRadSp_47), RAD_SCH_ARR(kRadSo_50), "A greedy walk over a candidate lattice: score[l, c] = unary[l, c] + sum_r pred[pid(l)][r] * hp[l][r] * succ[cand[l, c]][r], where pid(0) is the anchor token and pid(l) the walk's own previous pick. `hp` absent is a plane of ones, which drops the form to a plain low-rank bigram. Serial in l by construction -- the predecessor is not known until the previous step has been decided." },
