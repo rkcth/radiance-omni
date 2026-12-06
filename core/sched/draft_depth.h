@@ -41,6 +41,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 #include "rad_spechub.h"
 #include "spec_budget.h"
@@ -60,6 +61,7 @@ struct DraftDepthCfg {
     int    stat    = DRAFT_DEPTH_TOP;
     double stop    = 0.85;   /* the chain goes on while conf >= stop */
     int    lawless = 3;      /* the depth of a row with no law (a greedy request, a malformed round) */
+    bool   greedy_moe = true; /* block greedy cost profile: MoE routed-expert slope vs dense flat slope */
 
     /* ---- The load-aware rule (--draft-depth-load on), for a step that drafts for `load_from` or
      * more sequences (draft_depth_go_load, draft_depth_select below).
@@ -615,6 +617,315 @@ inline int draft_depth_of(const DraftDepthCfg& c, const double* s, int n) {
         if (!draft_depth_go(c, &r, j)) break;
     }
     return r.depth < 1 ? 1 : r.depth;
+}
+
+/* ------------------------------------------------------------------ adaptive greedy block depth
+ *
+ * A coupled block drafter (DFlash2, RAD_DRAFT_BLOCK) runs one query pass over its full block and
+ * builds a shortlist law Q only for stochastic rows (draw.mode == 1). Greedy rows (T == 0.0 or
+ * top_k == 1, draw.mode == 0) carry no Q (cs.status == 0), so pinning them unconditionally at
+ * k_max wastes trunk verify rows and crosses 16-row GEMM tile boundaries whenever empirical
+ * acceptance decays past position 3.
+ *
+ * DraftDepthGreedy tracks per-sequence right-censored per-position conditional acceptance EWMA
+ * from committed verify outcomes (zero extra GPU work, zero ABI changes, 100% deterministic):
+ *   - positions 0 .. min(accepted, verified - 1) are evaluated (1 if accepted, 0 at rejection);
+ *   - unreached positions inside the verified window fade stale weight without biasing the ratio;
+ *   - when a chain hits its ceiling (accepted == verified < k_max), position k_ver gently drifts
+ *     toward the observed edge under kGammaStale and deeper positions r > k_ver are capped by
+ *     min(edge, cond_prob(k_ver)), preventing cliff profiles from oscillating while allowing a
+ *     transition to high-acceptance text to recover cleanly to k_max;
+ *   - when a chain breaks below its ceiling, overly optimistic deeper priors relax toward the
+ *     actual evaluated frontier `last` (mutually exclusive with stale fade: zero double decay).
+ *
+ * draft_depth_block_decide() keeps stochastic rows (draw.mode == 1 with a valid coupled state) on
+ * the exact conf >= stop rule (invariant for all valid coupled states), then jointly allocates
+ * depths k_i in [k_min, k_max] across greedy/lawless rows along the exact Pareto frontier of
+ * marginal expected tokens M_i(r) via a zero-alloc binary max-heap. When --draft-depth-load is on
+ * (cfg.load && n >= cfg.load_from), it uses the calibrated load_* cost tables directly; otherwise
+ * it uses the deterministic verify-row + 16-row-tile cost model C(R) parameterized by MoE vs dense
+ * model geometry (cfg.greedy_moe). */
+struct DraftDepthGreedy {
+    static constexpr int    kMaxPos          = RAD_MTP_COUPLE_MAX_ROUNDS;
+    static constexpr double kPriorW          = 2.0;
+    static constexpr double kGamma           = 0.90;  /* evaluated position EWMA (half-life ~6.6 evals) */
+    static constexpr double kGammaStale      = 0.96;  /* unreached position weight fade (unbiased ratio) */
+    static constexpr double kEdgeUpW         = 0.25;  /* ceiling-hit (accepted == verified) gentle drift */
+    static constexpr double kEdgeDownW       = 0.25;  /* non-ceiling relaxation when deeper prior > edge */
+    static constexpr double kDenormalFloor   = 1e-30; /* flush tiny stale weights to zero */
+    static constexpr double kCostSqrtMoe     = 0.35;  /* MoE sublinear expert-union verify cost slope */
+    static constexpr double kCostSqrtDense   = 0.05;  /* dense memory-bound near-flat verify slope */
+    static constexpr double kCostTile        = 0.14;  /* 16-row GEMM verify tile boundary penalty */
+    static constexpr int64_t kTileRows       = 16;
+
+    uint64_t seq    = 0;
+    bool     active = false;
+    double   num[kMaxPos] = {};
+    double   den[kMaxPos] = {};
+
+    static double prior(int pos_0based) {
+        static constexpr double kP0[7] = { 0.75, 0.70, 0.65, 0.50, 0.45, 0.40, 0.35 };
+        if (pos_0based <= 0) return kP0[0];
+        return pos_0based < 7 ? kP0[pos_0based] : kP0[6];
+    }
+
+    void reset(uint64_t new_seq = 0, bool mark_active = false) {
+        seq    = new_seq;
+        active = mark_active;
+        for (int r = 0; r < kMaxPos; ++r) { num[r] = 0.0; den[r] = 0.0; }
+    }
+
+    double cond_prob(int pos_0based) const {
+        if (pos_0based < 0) pos_0based = 0;
+        if (pos_0based >= kMaxPos) pos_0based = kMaxPos - 1;
+        const double p0 = prior(pos_0based);
+        const double d  = den[pos_0based];
+        const double n  = num[pos_0based];
+        if (!std::isfinite(n) || !std::isfinite(d) || d < 0.0) return p0;
+        const double p  = (n + kPriorW * p0) / (d + kPriorW);
+        if (!std::isfinite(p)) return p0;
+        return p < 0.0 ? 0.0 : (p > 1.0 ? 1.0 : p);
+    }
+};
+
+/* Normalized deterministic trunk-verify step cost as a function of total query rows R. */
+inline double draft_depth_greedy_cost(int64_t total_rows, bool is_moe = true) {
+    const int64_t R = total_rows < 1 ? 1 : total_rows;
+    const double slope = is_moe ? DraftDepthGreedy::kCostSqrtMoe : DraftDepthGreedy::kCostSqrtDense;
+    return 1.0
+         + slope * (std::sqrt((double)R) - 1.0)
+         + DraftDepthGreedy::kCostTile * (double)((R - 1) / DraftDepthGreedy::kTileRows);
+}
+
+/* Record one committed greedy block-verify outcome for sequence `seq`. */
+inline void draft_depth_greedy_observe(DraftDepthGreedy* g, uint64_t seq, int verified,
+                                       int accepted, int k_max) {
+    if (!g || verified < 1) return;
+    if (!g->active || g->seq != seq) g->reset(seq, true);
+    int mx = k_max > 0 ? k_max : DraftDepthGreedy::kMaxPos;
+    if (mx > DraftDepthGreedy::kMaxPos) mx = DraftDepthGreedy::kMaxPos;
+    const int k_ver = verified < mx ? verified : mx;
+    const int acc   = accepted < 0 ? 0 : (accepted > k_ver ? k_ver : accepted);
+    const int last  = acc < k_ver ? acc : k_ver - 1;
+
+    auto fade_slot = [](DraftDepthGreedy* st, int r) {
+        st->num[r] *= DraftDepthGreedy::kGammaStale;
+        st->den[r] *= DraftDepthGreedy::kGammaStale;
+        if (st->den[r] < DraftDepthGreedy::kDenormalFloor) { st->num[r] = 0.0; st->den[r] = 0.0; }
+    };
+
+    for (int r = 0; r <= last; ++r) {
+        const double y = r < acc ? 1.0 : 0.0;
+        g->num[r] = DraftDepthGreedy::kGamma * g->num[r] + y;
+        g->den[r] = DraftDepthGreedy::kGamma * g->den[r] + 1.0;
+    }
+    for (int r = last + 1; r < k_ver; ++r) fade_slot(g, r);
+
+    if (k_ver < mx) {
+        if (acc == k_ver) {
+            /* Ceiling hit: gently drift position k_ver toward edge under kGammaStale, and cap
+             * deeper positions r > k_ver by min(edge, cond_prob(k_ver)) so real rejections at
+             * k_ver cannot be bypassed by inflated deeper mass. */
+            const double edge = g->cond_prob(k_ver - 1);
+            for (int r = k_ver; r < mx; ++r) {
+                const double p_next = g->cond_prob(k_ver);
+                const double target = (r == k_ver || edge < p_next) ? edge : p_next;
+                g->num[r] = DraftDepthGreedy::kGammaStale * g->num[r] + DraftDepthGreedy::kEdgeUpW * target;
+                g->den[r] = DraftDepthGreedy::kGammaStale * g->den[r] + DraftDepthGreedy::kEdgeUpW;
+            }
+        } else {
+            /* Non-ceiling rejection: relax overly optimistic deeper priors toward the evaluated
+             * frontier `last` (mutually exclusive with stale fade — zero double decay). */
+            const double edge = g->cond_prob(last);
+            for (int r = k_ver; r < mx; ++r) {
+                if (g->cond_prob(r) > edge) {
+                    g->num[r] = DraftDepthGreedy::kGamma * g->num[r] + DraftDepthGreedy::kEdgeDownW * edge;
+                    g->den[r] = DraftDepthGreedy::kGamma * g->den[r] + DraftDepthGreedy::kEdgeDownW;
+                } else {
+                    fade_slot(g, r);
+                }
+            }
+        }
+    }
+}
+
+/* Adaptive verify-depth decision for one coupled block-drafter step (DFlash2).
+ *
+ *   cfg          active DraftDepthCfg (uses min, max, stat, stop, greedy_moe, and load_* when load)
+ *   steps        draft positions produced by the query pass (1..RAD_MTP_COUPLE_MAX_ROUNDS)
+ *   n            number of drafting rows in this step
+ *   other_rows   non-drafting token rows in the next verify step (>= 0)
+ *   draws        staged RadMtpCoupleDraw[n] (mode == 1 stochastic, mode != 1 greedy; may be null -> all greedy)
+ *   states       readback RadMtpCoupleState[steps * state_stride] (may be null when no row has mode == 1)
+ *   state_stride row pitch between rounds in `states` (>= n when states != nullptr)
+ *   greedy       optional DraftDepthGreedy*[n] per row (null array or null element -> fresh prior)
+ *   out_depth    output int32_t[n], each entry set in [mn, mx]. */
+inline void draft_depth_block_decide(const DraftDepthCfg& cfg, int steps, int n, int other_rows,
+                                     const RadMtpCoupleDraw* draws,
+                                     const RadMtpCoupleState* states, int state_stride,
+                                     const DraftDepthGreedy* const* greedy, int32_t* out_depth) {
+    if (n <= 0 || !out_depth) return;
+    int cap_steps = steps < 1 ? 1 : steps;
+    if (cap_steps > RAD_MTP_COUPLE_MAX_ROUNDS) cap_steps = RAD_MTP_COUPLE_MAX_ROUNDS;
+    const int mx = (cfg.max > 0 && cfg.max < cap_steps) ? cfg.max : cap_steps;
+    int mn = cfg.min < 1 ? 1 : cfg.min;
+    if (mn > mx) mn = mx;
+
+    enum { kMaxJoint = 128 };
+    int     greedy_idx[kMaxJoint];
+    int     nj = 0;
+    int64_t base_rows = other_rows > 0 ? (int64_t)other_rows : 0;
+    double  base_exp  = (double)base_rows;
+    const DraftDepthGreedy kFreshPrior{};
+
+    /* Pass 1: Stochastic rows (draw.mode == 1 with valid Q law) keep the exact conf >= stop rule. */
+    for (int i = 0; i < n; ++i) {
+        const bool try_stoch = steps >= 1 && draws && draws[i].mode == 1 && states && state_stride >= n;
+        bool row_lawless = !try_stoch;
+        if (try_stoch) {
+            double conf = 1.0;
+            double top_prod = 1.0;
+            double stoch_exp = 1.0;
+            int k_eff = mn;
+            for (int r = 1; r <= mx; ++r) {
+                const RadMtpCoupleState& cs =
+                    states[(size_t)(r - 1) * (size_t)state_stride + (size_t)i];
+                const bool draw_ok = std::memcmp(&cs.draw, &draws[i], sizeof cs.draw) == 0;
+                const double q = draw_ok ? draft_depth_stat(cs, r, cfg.stat) : -1.0;
+                if (q < 0.0) {
+                    if (r == 1) row_lawless = true;
+                    break;
+                }
+                const double q_top = draft_depth_stat(cs, r, DRAFT_DEPTH_TOP);
+                const double qt = (q_top > 0.0 && q_top <= 1.0) ? q_top : q;
+                if (r <= mn) {
+                    k_eff = r;
+                    conf *= q;
+                    top_prod *= qt;
+                    stoch_exp += top_prod;
+                } else if (conf >= cfg.stop) {
+                    k_eff = r;
+                    conf *= q;
+                    top_prod *= qt;
+                    stoch_exp += top_prod;
+                } else {
+                    break;
+                }
+            }
+            if (!row_lawless) {
+                if (k_eff < mn) k_eff = mn;
+                out_depth[i] = k_eff;
+                base_rows += 1 + (int64_t)k_eff;
+                base_exp  += stoch_exp;
+                continue;
+            }
+        }
+        /* Greedy or round-1 lawless row: initialize floor to mn and register for Pass 2. */
+        out_depth[i] = mn;
+        if (nj < kMaxJoint) {
+            greedy_idx[nj++] = i;
+        } else {
+            const DraftDepthGreedy& g = (greedy && greedy[i]) ? *greedy[i] : kFreshPrior;
+            double prod = 1.0, e = 1.0;
+            for (int r = 0; r < mn; ++r) { prod *= g.cond_prob(r); e += prod; }
+            base_rows += 1 + (int64_t)mn;
+            base_exp  += e;
+        }
+    }
+
+    if (nj == 0 || mn >= mx) return;
+
+    /* Pass 2: Exact Pareto-frontier renewal-reward allocation across greedy/lawless rows using a
+     * zero-alloc binary max-heap (O(nj * (mx - mn) * log nj)). Because M[g][r] = prod_{u<=r} p_g(u)
+     * is strictly non-increasing in r, popping the maximum M[g][cur_k[g]] at each step traces the
+     * exact Pareto frontier of max E(R) across all total query-row counts R. */
+    double  M[kMaxJoint][DraftDepthGreedy::kMaxPos];
+    int     cur_k[kMaxJoint];
+    int     heap[kMaxJoint];
+    uint8_t add_seq[kMaxJoint * DraftDepthGreedy::kMaxPos];
+
+    int64_t cur_R = base_rows;
+    double  cur_E = base_exp;
+    for (int g = 0; g < nj; ++g) {
+        const int row = greedy_idx[g];
+        const DraftDepthGreedy& st = (greedy && greedy[row]) ? *greedy[row] : kFreshPrior;
+        double prod = 1.0;
+        double e = 1.0;
+        for (int r = 0; r < mx; ++r) {
+            prod *= st.cond_prob(r);
+            M[g][r] = prod;
+            if (r < mn) e += prod;
+        }
+        cur_k[g] = mn;
+        cur_R += 1 + (int64_t)mn;
+        cur_E += e;
+        heap[g] = g;
+    }
+
+    /* Strict total order over heap entries: highest marginal gain M, then smaller cur_k, then index. */
+    auto better = [&](int a, int b) -> bool {
+        const double ma = M[a][cur_k[a]];
+        const double mb = M[b][cur_k[b]];
+        if (ma != mb) return ma > mb;
+        if (cur_k[a] != cur_k[b]) return cur_k[a] < cur_k[b];
+        return a < b;
+    };
+    int hsz = nj;
+    auto sift_down = [&](int idx) {
+        for (;;) {
+            const int l = 2 * idx + 1;
+            const int r = l + 1;
+            int best = idx;
+            if (l < hsz && better(heap[l], heap[best])) best = l;
+            if (r < hsz && better(heap[r], heap[best])) best = r;
+            if (best == idx) break;
+            const int tmp = heap[idx];
+            heap[idx] = heap[best];
+            heap[best] = tmp;
+            idx = best;
+        }
+    };
+    for (int i = hsz / 2 - 1; i >= 0; --i) sift_down(i);
+
+    /* Use calibrated --draft-depth-load cost tables when active at this concurrency, else use the
+     * deterministic MoE/dense verify-row + 16-row-tile cost curve. */
+    const int nn = draft_depth_seqs(n);
+    const double load_lam = (cfg.load && n >= cfg.load_from) ? cfg.load_lam[nn] : 0.0;
+    const bool use_load_cost = cfg.load && n >= cfg.load_from && std::isfinite(load_lam) && load_lam > 0.0;
+    const auto load_cost_of = [&](int64_t r_tot) -> double {
+        const int r_clamped = r_tot > (int64_t)INT32_MAX ? INT32_MAX : (int)(r_tot < 0 ? 0 : r_tot);
+        return draft_depth_load_cost(cfg, n, r_clamped);
+    };
+    const double start_E         = cur_E;
+    const double start_load_cost = use_load_cost ? load_cost_of(cur_R) : 0.0;
+    double best_obj = use_load_cost ? 0.0 : (cur_E / draft_depth_greedy_cost(cur_R, cfg.greedy_moe));
+    int    best_step = 0;
+
+    const int max_adds = nj * (mx - mn);
+    for (int step = 0; step < max_adds && hsz > 0; ++step) {
+        const int    best_g = heap[0];
+        const double best_m = M[best_g][cur_k[best_g]];
+        ++cur_k[best_g];
+        ++cur_R;
+        cur_E += best_m;
+        add_seq[step] = (uint8_t)best_g;
+        if (cur_k[best_g] < mx) {
+            sift_down(0);
+        } else {
+            heap[0] = heap[--hsz];
+            if (hsz > 0) sift_down(0);
+        }
+        const double obj = use_load_cost
+            ? ((cur_E - start_E) - load_lam * (load_cost_of(cur_R) - start_load_cost))
+            : (cur_E / draft_depth_greedy_cost(cur_R, cfg.greedy_moe));
+        if (obj > best_obj) {
+            best_obj = obj;
+            best_step = step + 1;
+        }
+    }
+
+    for (int s = 0; s < best_step; ++s)
+        ++out_depth[greedy_idx[add_seq[s]]];
 }
 
 }  /* namespace rad */

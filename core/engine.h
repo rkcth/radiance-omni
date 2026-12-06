@@ -918,6 +918,10 @@ private:
     RadMtpCoupleState* depth_rb_ = nullptr;             /* pinned [rounds, couple_rows_] */
     std::vector<DraftDepthRow> depth_row_;
     std::vector<int32_t>       depth_of_;
+    /* Per-card empirical acceptance state for greedy/lawless rows under --draft-depth adaptive
+     * on block drafters (sched/draft_depth.h); sized to max_seqs at init (zero step-path allocs). */
+    std::vector<DraftDepthGreedy>        depth_greedy_;
+    std::vector<const DraftDepthGreedy*> depth_greedy_ptrs_;
     int           depth_seen_ = 0;                      /* rounds observed this step */
     static constexpr int64_t kDepthSpinUs = 3000;      /* poll this long for a round, then block */
     struct DepthStats {

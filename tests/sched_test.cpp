@@ -14762,3 +14762,447 @@ TEST(spec_online_estimator_supports_full_15_round_dflash2_depth) {
     CHECK(k_drop <= 8);
     CHECK(k_drop >= 6);
 }
+
+TEST(adaptive_block_greedy_single_and_concurrent_convergence) {
+    /* Deterministic PRNG (splitmix64) for reproducible Monte Carlo verification across c=1..8. */
+    auto next_u01 = [](uint64_t& st) -> double {
+        st += 0x9e3779b97f4a7c15ull;
+        uint64_t z = st;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+        z ^= (z >> 31);
+        return (double)(z >> 11) * 0x1p-53;
+    };
+
+    DraftDepthCfg cfg;
+    cfg.on   = true;
+    cfg.min  = 1;
+    cfg.max  = 7;
+    cfg.stat = DRAFT_DEPTH_TOP;
+    cfg.stop = 0.85;
+
+    auto run_sim = [&](int c, const double p_vec[7], uint64_t seed, int steps = 200,
+                       bool lagged = true, const DraftDepthCfg* custom_cfg = nullptr) -> double {
+        const DraftDepthCfg& use_cfg = custom_cfg ? *custom_cfg : cfg;
+        std::vector<DraftDepthGreedy> gs((size_t)c);
+        std::vector<const DraftDepthGreedy*> ptrs((size_t)c);
+        std::vector<RadMtpCoupleDraw> draws((size_t)c);
+        std::vector<int32_t> out((size_t)c, 0);
+        std::vector<int32_t> prev_k((size_t)c, 0), prev_acc((size_t)c, 0);
+        bool has_prev = false;
+        for (int i = 0; i < c; ++i) {
+            gs[(size_t)i].reset((uint64_t)(100 + i), true);
+            ptrs[(size_t)i] = &gs[(size_t)i];
+            draws[(size_t)i] = { 1234ull, 0ull, (uint64_t)(100 + i), i, 0u };  /* mode 0: greedy */
+        }
+        uint64_t rng = seed;
+        double sum_k = 0.0;
+        int cnt = 0;
+        for (int t = 0; t < steps; ++t) {
+            draft_depth_block_decide(use_cfg, 7, c, /*other_rows=*/0, draws.data(),
+                                     /*states=*/nullptr, 0, ptrs.data(), out.data());
+            std::vector<int32_t> cur_acc((size_t)c, 0);
+            for (int i = 0; i < c; ++i) {
+                const int k = out[(size_t)i];
+                CHECK(k >= 1 && k <= 7);
+                if (t >= 50) { sum_k += (double)k; ++cnt; }
+                int acc = 0;
+                for (int r = 0; r < k; ++r) {
+                    if (next_u01(rng) < p_vec[r]) ++acc;
+                    else break;
+                }
+                cur_acc[(size_t)i] = acc;
+            }
+            if (lagged) {
+                if (has_prev) {
+                    for (int i = 0; i < c; ++i)
+                        draft_depth_greedy_observe(&gs[(size_t)i], (uint64_t)(100 + i),
+                                                   prev_k[(size_t)i], prev_acc[(size_t)i], 7);
+                }
+                prev_k = out;
+                prev_acc = cur_acc;
+                has_prev = true;
+            } else {
+                for (int i = 0; i < c; ++i)
+                    draft_depth_greedy_observe(&gs[(size_t)i], (uint64_t)(100 + i),
+                                               out[(size_t)i], cur_acc[(size_t)i], 7);
+            }
+        }
+        return cnt > 0 ? sum_k / (double)cnt : 0.0;
+    };
+
+    const double p_low25[7] = { 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25 };
+    const double p_low30[7] = { 0.30, 0.30, 0.30, 0.30, 0.30, 0.30, 0.30 };
+    const double p_rco43[7] = { 0.78, 0.72, 0.65, 0.50, 0.45, 0.40, 0.35 };  /* acc@d7 ~ 0.296 */
+    const double p_g70[7]   = { 0.70, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70 };  /* acc@d7 ~ 0.306 */
+    const double p_hi85[7]  = { 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85 };
+    const double p_code[7]  = { 0.92, 0.90, 0.88, 0.85, 0.82, 0.80, 0.78 };
+    const double p_cliff[7] = { 0.95, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10 };
+    const double p_detcl[7] = { 1.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 };
+
+    /* 1. Single-request (c=1, realistic 1-step pipeline lag): low acc <= 2.3, high acc >= 5.5. */
+    CHECK(run_sim(1, p_low25, 11ull) <= 2.2);
+    CHECK(run_sim(1, p_low30, 22ull) <= 2.3);
+    CHECK(run_sim(1, p_hi85,  33ull) >= 5.5);
+    CHECK(run_sim(1, p_code,  44ull) >= 5.8);
+
+    /* 2. Concurrent c=4 and c=8 with acc@d7 ~ 0.30 (RCO-4.3 T=0.0 & geom p=0.70): settles at k <= 3.15. */
+    CHECK(run_sim(4, p_rco43, 55ull) <= 3.15);
+    CHECK(run_sim(8, p_rco43, 66ull) <= 3.15);
+    CHECK(run_sim(4, p_g70,   77ull) <= 3.15);
+    CHECK(run_sim(8, p_g70,   88ull) <= 3.15);
+    /* Low acceptance at c=4/c=8 shrinks further, while high acc stays deep. */
+    CHECK(run_sim(4, p_low30, 99ull)  <= 1.8);
+    CHECK(run_sim(8, p_low30, 101ull) <= 1.2);
+    CHECK(run_sim(4, p_code,  111ull) >= 4.8);
+    CHECK(run_sim(8, p_code,  122ull) >= 4.5);
+
+    /* 2b. Sharp cliff profiles ([0.95, 0.10, ...] & [1.0, 0.0, ...]): no period-2 tile-crossing
+     *     limit cycle at c=8 or c=1 (stays well below 2.0). */
+    CHECK(run_sim(1, p_cliff, 133ull, 250) <= 2.0);
+    CHECK(run_sim(8, p_cliff, 144ull, 250) <= 1.75);
+    CHECK(run_sim(8, p_detcl, 155ull, 250) <= 1.75);
+
+    /* 2c. Dense model profile (greedy_moe=false, c=1): near-flat verify cost keeps deep drafting
+     *     even at moderate p=0.65..0.70 (no dense under-drafting); --draft-depth-load on honors
+     *     calibrated load_* tables. */
+    {
+        DraftDepthCfg dense_cfg = cfg;
+        dense_cfg.greedy_moe = false;
+        const double p_g65[7] = { 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65 };
+        CHECK(run_sim(1, p_g65, 166ull, 200, true, &dense_cfg) >= 5.5);
+        CHECK(run_sim(1, p_g70, 177ull, 200, true, &dense_cfg) >= 6.0);
+
+        DraftDepthCfg load_cfg = cfg;
+        load_cfg.load = true;
+        load_cfg.load_from = 4;
+        draft_depth_load_defaults(&load_cfg);
+        const double k_load_low = run_sim(8, p_low30, 188ull, 200, true, &load_cfg);
+        const double k_load_hi  = run_sim(8, p_code,  199ull, 200, true, &load_cfg);
+        CHECK(k_load_low <= 2.0);
+        CHECK(k_load_hi > k_load_low + 1.5);
+    }
+
+    /* 3. Regime shift (c=1, c=4, c=8 with 1-step lag: low -> high -> low) proves fast recovery
+     *    with zero permanent latching. */
+    for (int c : { 1, 4, 8 }) {
+        std::vector<DraftDepthGreedy> gs((size_t)c);
+        std::vector<const DraftDepthGreedy*> ptrs((size_t)c);
+        std::vector<RadMtpCoupleDraw> draws((size_t)c);
+        std::vector<int32_t> out((size_t)c, 0), prev_k((size_t)c, 0), prev_acc((size_t)c, 0);
+        bool has_prev = false;
+        for (int i = 0; i < c; ++i) {
+            gs[(size_t)i].reset((uint64_t)(700 + c * 10 + i), true);
+            ptrs[(size_t)i] = &gs[(size_t)i];
+            draws[(size_t)i] = { 0ull, 0ull, (uint64_t)(700 + c * 10 + i), i, 0u };
+        }
+        uint64_t rng = 999ull + (uint64_t)c;
+        auto phase = [&](const double pv[7]) -> double {
+            double tail = 0.0;
+            int cnt = 0;
+            for (int t = 0; t < 120; ++t) {
+                draft_depth_block_decide(cfg, 7, c, 0, draws.data(), nullptr, 0, ptrs.data(), out.data());
+                std::vector<int32_t> cur_acc((size_t)c, 0);
+                for (int i = 0; i < c; ++i) {
+                    if (t >= 80) { tail += (double)out[(size_t)i]; ++cnt; }
+                    int acc = 0;
+                    for (int r = 0; r < out[(size_t)i]; ++r) {
+                        if (next_u01(rng) < pv[r]) ++acc;
+                        else break;
+                    }
+                    cur_acc[(size_t)i] = acc;
+                }
+                if (has_prev) {
+                    for (int i = 0; i < c; ++i)
+                        draft_depth_greedy_observe(&gs[(size_t)i], (uint64_t)(700 + c * 10 + i),
+                                                   prev_k[(size_t)i], prev_acc[(size_t)i], 7);
+                }
+                prev_k = out;
+                prev_acc = cur_acc;
+                has_prev = true;
+            }
+            return tail / (double)cnt;
+        };
+        const double low1 = phase(p_low30);
+        const double hi   = phase(p_code);
+        const double low2 = phase(p_low30);
+        CHECK(low1 <= 2.5);
+        CHECK(hi   >= (c == 1 ? 5.5 : 3.5));
+        CHECK(low2 <= 2.5);
+    }
+
+    /* 4. Heterogeneous greedy batch (c=4: 1 code seq + 3 low-acc prose seqs). */
+    {
+        DraftDepthGreedy gs[4];
+        const DraftDepthGreedy* ptrs[4];
+        RadMtpCoupleDraw draws[4];
+        int32_t out[4] = {};
+        for (int i = 0; i < 4; ++i) {
+            gs[i].reset((uint64_t)(200 + i), true);
+            ptrs[i] = &gs[i];
+            draws[i] = { 0ull, 0ull, (uint64_t)(200 + i), i, 0u };
+        }
+        uint64_t rng = 314159ull;
+        double avg[4] = {};
+        for (int t = 0; t < 200; ++t) {
+            draft_depth_block_decide(cfg, 7, 4, 0, draws, nullptr, 0, ptrs, out);
+            for (int i = 0; i < 4; ++i) {
+                if (t >= 50) avg[i] += (double)out[i] / 150.0;
+                const double* pv = (i == 0) ? p_code : p_low30;
+                int acc = 0;
+                for (int r = 0; r < out[i]; ++r) {
+                    if (next_u01(rng) < pv[r]) ++acc;
+                    else break;
+                }
+                draft_depth_greedy_observe(&gs[i], (uint64_t)(200 + i), out[i], acc, 7);
+            }
+        }
+        CHECK(avg[0] >= 5.0);
+        CHECK(avg[1] <= 1.8 && avg[2] <= 1.8 && avg[3] <= 1.8);
+    }
+
+    /* 5. Pure-greedy readback-skip parity, slot-reuse seq reset (including seq=0), zero allocs,
+     *    and large-batch (n=160 > kMaxJoint=128) OOB safety. */
+    {
+        DraftDepthGreedy g;
+        /* seq=0 must stay active without falsely resetting on subsequent observations */
+        for (int t = 0; t < 20; ++t) draft_depth_greedy_observe(&g, 0ull, 3, 3, 7);
+        const double hi_p0 = g.cond_prob(0);
+        CHECK(hi_p0 > 0.90);
+        /* Reusing the card slot for a new seq=42 immediately clears prior history */
+        draft_depth_greedy_observe(&g, 42ull, 3, 0, 7);
+        CHECK(g.seq == 42ull);
+        CHECK(g.cond_prob(0) < 0.60);
+
+        /* Passing states=nullptr vs cs.status=0 states produces bit-identical output */
+        const DraftDepthGreedy* ptr = &g;
+        const RadMtpCoupleDraw d = { 0ull, 0ull, 42ull, 0, 0u };
+        RadMtpCoupleState st[7] = {};
+        for (int r = 0; r < 7; ++r) { st[r].draw = d; st[r].round = r + 1; st[r].status = 0; }
+        int32_t k_null = -1, k_zero = -2;
+        g_allocs = 0;
+        g_counting = true;
+        draft_depth_block_decide(cfg, 7, 1, 0, &d, nullptr, 0, &ptr, &k_null);
+        draft_depth_block_decide(cfg, 7, 1, 0, &d, st, 1, &ptr, &k_zero);
+        draft_depth_greedy_observe(&g, 42ull, 2, 1, 7);
+        g_counting = false;
+        CHECK_EQ(g_allocs, 0L);
+        CHECK_EQ(k_null, k_zero);
+
+        /* Large batch n=160 > kMaxJoint=128: every row clamped in [min, max], zero allocs */
+        std::vector<RadMtpCoupleDraw> big_d(160);
+        std::vector<int32_t> big_out(160, -1);
+        for (int i = 0; i < 160; ++i) big_d[(size_t)i] = { 0ull, 0ull, (uint64_t)(i + 1), i, 0u };
+        g_allocs = 0;
+        g_counting = true;
+        draft_depth_block_decide(cfg, 7, 160, 0, big_d.data(), nullptr, 0, nullptr, big_out.data());
+        g_counting = false;
+        CHECK_EQ(g_allocs, 0L);
+        for (int i = 0; i < 160; ++i) CHECK(big_out[(size_t)i] >= 1 && big_out[(size_t)i] <= 7);
+
+        /* 6. Adversarial & boundary inputs (zero OOB, zero NaN/Inf, zero signed overflow):
+         *    - steps <= 0 with non-null states and mode == 1 (must NOT dereference states[])
+         *    - cfg.min > cfg.max, cfg.max <= 0 / > 15, other_rows < 0 and INT32_MAX
+         *    - state_stride < n, cfg.stop = NaN, corrupted NaN/negative-den DraftDepthGreedy */
+        RadMtpCoupleDraw stoch_d = { 1ull, 1ull, 55ull, 0, 1u };
+        RadMtpCoupleState* zero_len_ptr = reinterpret_cast<RadMtpCoupleState*>(0x1000);
+        int32_t edge_out = -1;
+        draft_depth_block_decide(cfg, /*steps=*/0, 1, 0, &stoch_d, zero_len_ptr, 1, nullptr, &edge_out);
+        CHECK_EQ(edge_out, 1);
+        draft_depth_block_decide(cfg, /*steps=*/-3, 1, -5, &stoch_d, zero_len_ptr, 1, nullptr, &edge_out);
+        CHECK_EQ(edge_out, 1);
+
+        DraftDepthCfg bad_cfg = cfg;
+        bad_cfg.min = 6;
+        bad_cfg.max = 3;
+        bad_cfg.stop = std::numeric_limits<double>::quiet_NaN();
+        DraftDepthGreedy nan_g;
+        nan_g.reset(55ull, true);
+        nan_g.num[0] = std::numeric_limits<double>::quiet_NaN();
+        nan_g.den[0] = -DraftDepthGreedy::kPriorW;
+        nan_g.den[1] = -5.0;
+        CHECK(std::isfinite(nan_g.cond_prob(0)) && nan_g.cond_prob(0) >= 0.0 && nan_g.cond_prob(0) <= 1.0);
+        CHECK(std::isfinite(nan_g.cond_prob(1)) && nan_g.cond_prob(1) >= 0.0 && nan_g.cond_prob(1) <= 1.0);
+        const DraftDepthGreedy* nan_ptr = &nan_g;
+        draft_depth_block_decide(bad_cfg, 7, 1, INT32_MAX, &stoch_d, zero_len_ptr, /*stride=*/0, &nan_ptr, &edge_out);
+        CHECK_EQ(edge_out, 3);  /* mn clamped to mx=3 */
+
+        /* cfg.max <= 0 and > 15 both clamp safely into [1, steps] */
+        DraftDepthCfg wild_cfg = cfg;
+        wild_cfg.max = 0;
+        draft_depth_block_decide(wild_cfg, 7, 1, 0, &d, nullptr, 0, &ptr, &edge_out);
+        CHECK(edge_out >= 1 && edge_out <= 7);
+        wild_cfg.max = 99;
+        draft_depth_block_decide(wild_cfg, 7, 1, 0, &d, nullptr, 0, &ptr, &edge_out);
+        CHECK(edge_out >= 1 && edge_out <= 7);
+    }
+}
+
+TEST(adaptive_block_stochastic_invariance_mixed_batch_and_fixed_mode) {
+    auto make_state = [](const RadMtpCoupleDraw& d, int round, double q_top, double q_own,
+                         int status = 1) -> RadMtpCoupleState {
+        RadMtpCoupleState s{};
+        s.draw   = d;
+        s.round  = round;
+        s.status = status;
+        if (status == 1) {
+            s.count  = 2;
+            s.ids[0] = 10;
+            s.ids[1] = 11;
+            s.q[0]   = q_top;
+            s.q[1]   = (q_own > 0.0 && q_own < q_top) ? q_own : (1.0 - q_top);
+            s.x      = (q_own > 0.0 && q_own < q_top) ? 11 : 10;
+        }
+        return s;
+    };
+
+    DraftDepthCfg cfg;
+    cfg.on   = true;
+    cfg.min  = 1;
+    cfg.max  = 7;
+    cfg.stat = DRAFT_DEPTH_TOP;
+    cfg.stop = 0.85;
+
+    /* 1. T=0.6 stochastic invariance: exact match to conf >= stop under TOP and PATH. */
+    {
+        const RadMtpCoupleDraw d0 = { 77ull, 10ull, 1ull, 0, 1u };
+        const RadMtpCoupleDraw d1 = { 88ull, 10ull, 2ull, 1, 1u };
+        const RadMtpCoupleDraw draws[2] = { d0, d1 };
+        /* Row 0: q = [0.96, 0.95, 0.94, 0.95, 0.50, 0.99, 0.99]
+         *   r=1: k=1, conf=0.96 (>=0.85)
+         *   r=2: k=2, conf=0.912 (>=0.85)
+         *   r=3: k=3, conf=0.85728 (>=0.85)
+         *   r=4: k=4, conf=0.8144 (<0.85)
+         *   r=5: stops -> k_eff = 4!
+         * Row 1: q = [0.70, 0.99, ...] -> r=1: k=1, conf=0.70 < 0.85 -> r=2 stops -> k_eff = 1! */
+        const double q0[7] = { 0.96, 0.95, 0.94, 0.95, 0.50, 0.99, 0.99 };
+        const double q1[7] = { 0.70, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99 };
+        RadMtpCoupleState st[7 * 2] = {};
+        for (int r = 0; r < 7; ++r) {
+            st[r * 2 + 0] = make_state(d0, r + 1, q0[r], 0.0);
+            st[r * 2 + 1] = make_state(d1, r + 1, q1[r], 0.0);
+        }
+        int32_t out[2] = {};
+        draft_depth_block_decide(cfg, 7, 2, 0, draws, st, 2, nullptr, out);
+        CHECK_EQ(out[0], 4);
+        CHECK_EQ(out[1], 1);
+
+        /* PATH statistic reads drawn token's own mass (q_own = 0.20 stops at k=1). */
+        DraftDepthCfg pcfg = cfg;
+        pcfg.stat = DRAFT_DEPTH_PATH;
+        RadMtpCoupleState pst[7] = {};
+        for (int r = 0; r < 7; ++r) pst[r] = make_state(d0, r + 1, 0.80, 0.20);
+        int32_t pout = 0;
+        draft_depth_block_decide(pcfg, 7, 1, 0, &d0, pst, 1, nullptr, &pout);
+        CHECK_EQ(pout, 1);
+
+        /* Mid-chain malformed round (r=3 status=-1) preserves already-chosen k_eff = 2. */
+        RadMtpCoupleState mst[7] = {};
+        for (int r = 0; r < 7; ++r)
+            mst[r] = make_state(d0, r + 1, 0.98, 0.0, (r == 2) ? -1 : 1);
+        int32_t mout = 0;
+        draft_depth_block_decide(cfg, 7, 1, 0, &d0, mst, 1, nullptr, &mout);
+        CHECK_EQ(mout, 2);
+
+        /* Mid-chain malformed round when min=3 clamps safely up to mn=3. */
+        DraftDepthCfg min3_cfg = cfg;
+        min3_cfg.min = 3;
+        int32_t m3out = 0;
+        draft_depth_block_decide(min3_cfg, 7, 1, 0, &d0, mst, 1, nullptr, &m3out);
+        CHECK_EQ(m3out, 3);
+
+        /* Round-1 malformed stochastic row (status=-1) falls back via greedy/lawless optimizer
+         * instead of pinning unconditionally to mx=7 under c=4 batch load. */
+        RadMtpCoupleDraw bad_d[4];
+        RadMtpCoupleState bad_st[7 * 4] = {};
+        for (int i = 0; i < 4; ++i) {
+            bad_d[i] = { 1ull, 1ull, (uint64_t)(10 + i), i, 1u };
+            for (int r = 0; r < 7; ++r) bad_st[r * 4 + i] = make_state(bad_d[i], r + 1, 0.0, 0.0, -1);
+        }
+        int32_t bad_out[4] = {};
+        draft_depth_block_decide(cfg, 7, 4, 0, bad_d, bad_st, 4, nullptr, bad_out);
+        for (int i = 0; i < 4; ++i) CHECK(bad_out[i] <= 3);
+    }
+
+    /* 2. Mixed batch (2 stochastic T=0.6 + 4 greedy T=0.0):
+     *    - Stochastic rows produce the exact same k_eff as when run alone (zero interference).
+     *    - Greedy rows with low/RCO43 acceptance account for the mixed batch load and stay <= 3. */
+    {
+        const int n = 6;
+        RadMtpCoupleDraw draws[6] = {
+            { 10ull, 5ull, 1ull, 0, 1u },  /* stoch high -> k=5 */
+            { 20ull, 5ull, 2ull, 1, 1u },  /* stoch low  -> k=1 */
+            { 30ull, 5ull, 3ull, 2, 0u },  /* greedy */
+            { 40ull, 5ull, 4ull, 3, 0u },  /* greedy */
+            { 50ull, 5ull, 5ull, 4, 0u },  /* greedy */
+            { 60ull, 5ull, 6ull, 5, 0u },  /* greedy */
+        };
+        const double q_hi[7] = { 0.97, 0.97, 0.97, 0.97, 0.50, 0.99, 0.99 };
+        const double q_lo[7] = { 0.60, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99 };
+        RadMtpCoupleState st[7 * 6] = {};
+        for (int r = 0; r < 7; ++r) {
+            st[r * n + 0] = make_state(draws[0], r + 1, q_hi[r], 0.0);
+            st[r * n + 1] = make_state(draws[1], r + 1, q_lo[r], 0.0);
+            for (int i = 2; i < n; ++i) {
+                st[r * n + i].draw   = draws[i];
+                st[r * n + i].round  = r + 1;
+                st[r * n + i].status = 0;
+            }
+        }
+        /* Train greedy rows on moderate/low acceptance (1 accepted out of 3). */
+        DraftDepthGreedy gs[6];
+        const DraftDepthGreedy* ptrs[6] = {};
+        for (int i = 0; i < n; ++i) {
+            gs[i].reset(draws[i].seq, true);
+            if (i >= 2) {
+                for (int t = 0; t < 20; ++t) draft_depth_greedy_observe(&gs[i], draws[i].seq, 3, 1, 7);
+            }
+            ptrs[i] = &gs[i];
+        }
+        int32_t out_mix[6] = {};
+        draft_depth_block_decide(cfg, 7, n, 0, draws, st, n, ptrs, out_mix);
+
+        /* Compare stochastic rows against standalone run. */
+        RadMtpCoupleState st_alone[7 * 2] = {};
+        for (int r = 0; r < 7; ++r) {
+            st_alone[r * 2 + 0] = st[r * n + 0];
+            st_alone[r * 2 + 1] = st[r * n + 1];
+        }
+        int32_t out_alone[2] = {};
+        draft_depth_block_decide(cfg, 7, 2, 0, draws, st_alone, 2, nullptr, out_alone);
+        CHECK_EQ(out_mix[0], out_alone[0]);
+        CHECK_EQ(out_mix[1], out_alone[1]);
+        CHECK_EQ(out_mix[0], 5);
+        CHECK_EQ(out_mix[1], 1);
+        for (int i = 2; i < n; ++i) CHECK(out_mix[i] >= 1 && out_mix[i] <= 3);
+    }
+
+    /* 3. --draft-depth fixed invariance on Scheduler block drafter (full d=7 preserved). */
+    {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/256);
+        f.cfg.n_spec = 7;
+        f.cfg.draft_depth_adaptive = false;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.depth = 7;
+        f.prog.drafter.block = 8;
+        CHECK_OK(f.start());
+
+        const uint64_t id = f.submit(4, 64);
+        f.sch.find(id)->speculation_fixed = true;
+        REQUIRE(f.sch.step() != nullptr);
+        Scheduler::BlockRow brows[2];
+        CHECK_EQ(f.sch.block_begin(8, 7, 0, 0, brows, 2, /*on_card=*/true), 1);
+        f.sch.expect_draft(id, 7);
+        const RadBatch* nb = f.sch.step_next();
+        REQUIRE(nb != nullptr);
+        CHECK_EQ(nb->n_tok, (int64_t)8);  /* 1 base + full 7 drafts under --draft-depth fixed */
+        f.commit_plain(5);
+        f.sch.block_end();
+        const int32_t d7[7] = { 1, 2, 3, 4, 5, 6, 7 };
+        CHECK_EQ(f.sch.set_draft(id, d7, 7), RAD_OK);
+        f.sch.promote_next();
+        CHECK_EQ(f.sch.plan().e[0].n_spec, 7);
+        f.commit_plain(6);
+    }
+}

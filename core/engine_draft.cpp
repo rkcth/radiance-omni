@@ -159,6 +159,7 @@ int Engine::step_state_init() {
         depth_cfg_.stat = cfg_.draft_depth_stat;
         depth_cfg_.stop = cfg_.draft_depth_stop;
         depth_cfg_.lawless = std::min(3, depth_cfg_.max);
+        depth_cfg_.greedy_moe = meta_.n_expert > 1;
         /* --draft-depth-load: the rule's tables (built in, or the configured lists) and the online
          * calibration that keeps them. */
         if (cfg_.draft_depth_load) {
@@ -202,11 +203,23 @@ int Engine::step_state_init() {
             RAD_TRY(rad_event_create_as(&e, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
         depth_row_.assign((size_t)n_slot, DraftDepthRow{});
         depth_of_.assign((size_t)n_slot, 0);
-        RAD_INFO("draft depth adaptive: 1..%d draft(s) a step, the chain goes on while the product of "
-                 "the head's %s probabilities is >= %.3f (decided %d round(s) behind, %d round(s) "
-                 "always run); a row with no law drafts %d",
-                 depth_cfg_.max, depth_cfg_.stat == DRAFT_DEPTH_PATH ? "drawn-token" : "top",
-                 depth_cfg_.stop, depth_cfg_.lag, depth_cfg_.min, depth_cfg_.lawless);
+        depth_greedy_.assign((size_t)n_slot, DraftDepthGreedy{});
+        depth_greedy_ptrs_.assign((size_t)n_slot, nullptr);
+        if (drafter_.kind == RAD_DRAFT_BLOCK) {
+            RAD_INFO("draft depth adaptive: 1..%d draft(s) a step, stochastic rows go on while the "
+                     "product of the head's %s probabilities is >= %.3f (%d round(s) always run); "
+                     "greedy/lawless rows adapt from per-sequence empirical acceptance and batch load "
+                     "(%s verify cost%s)",
+                     depth_cfg_.max, depth_cfg_.stat == DRAFT_DEPTH_PATH ? "drawn-token" : "top",
+                     depth_cfg_.stop, depth_cfg_.min, depth_cfg_.greedy_moe ? "MoE" : "dense",
+                     depth_cfg_.load ? " + load tables" : "");
+        } else {
+            RAD_INFO("draft depth adaptive: 1..%d draft(s) a step, the chain goes on while the product of "
+                     "the head's %s probabilities is >= %.3f (decided %d round(s) behind, %d round(s) "
+                     "always run); a row with no law drafts %d",
+                     depth_cfg_.max, depth_cfg_.stat == DRAFT_DEPTH_PATH ? "drawn-token" : "top",
+                     depth_cfg_.stop, depth_cfg_.lag, depth_cfg_.min, depth_cfg_.lawless);
+        }
         if (depth_cfg_.load)
             RAD_INFO("draft depth load-aware: a step drafting for %d sequence(s) or more runs a round "
                      "for the rows whose expected accepted drafts pay their verify rows, the tile "
@@ -339,6 +352,8 @@ void Engine::step_state_fini() {
     for (RadEvent& e : depth_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
     if (depth_log_) std::fclose(depth_log_);
     depth_log_ = nullptr;
+    depth_greedy_.clear();
+    depth_greedy_ptrs_.clear();
     spec_pend_.clear();
     if (step_end_) rad_event_destroy(step_end_);
     step_end_ = nullptr;
@@ -1293,8 +1308,23 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     const int n = sched_.block_begin(block, head, (int)drafter_.window, drafter_.mask_token,
                                      block_row_.data(), (int)block_row_.size(), /*on_card=*/true);
 
-    /* --draft-coupling: the draws before the query pass reads them (stage_couple_draws). */
-    if (mtp_couple_ && n > 0) RAD_TRY(stage_couple_draws(block_row_.data(), n));
+    /* --draft-coupling: the draws before the query pass reads them (stage_couple_draws).
+     * When n == 0 under adaptive block depth, still refresh host-only couple_by_card_ from the
+     * current plan (before commit, while e.req is alive, zero GPU work) so finish_block_drafter
+     * never relies on a prior step's entry on a gated verify step. */
+    if (mtp_couple_) {
+        if (n > 0) {
+            RAD_TRY(stage_couple_draws(block_row_.data(), n));
+        } else if (depth_cfg_.on && !tree_ && !couple_by_card_.empty()) {
+            const int n_card = (int)couple_by_card_.size();
+            for (int c = 0; c < n_card; ++c) couple_by_card_[(size_t)c] = RadMtpCoupleDraw{};
+            for (const StepEntry& e : sched_.plan().e)
+                if (e.req && e.card >= 0 && e.card < n_card)
+                    couple_by_card_[(size_t)e.card] = {
+                        e.req->sp.seed, (uint64_t)e.req->output.size(), e.seq,
+                        e.card, e.req->sp.greedy() ? 0u : 1u };
+        }
+    }
 
     /* The context pass runs even when nothing drafts: a mid-prompt sequence has hidden states the
      * drafter will need, and skipping would leave a permanent hole in its cache. A tree verify's
@@ -1349,60 +1379,50 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                              (int64_t)cfg_.max_seqs * (int64_t)sizeof(StepSlot), r0.ctx.stream()));
     block_rows_ = n;
 
-    /* --draft-depth adaptive on a block drafter (DFlash2): truncate each row's verified draft
-     * count from the running draft-head confidence product before issue_ahead launches verify. */
+    /* --draft-depth adaptive on a block drafter (DFlash2): stochastic rows (draw.mode == 1)
+     * truncate from the running draft-head confidence product; greedy/lawless rows (draw.mode != 1)
+     * adapt per-sequence verify depth from right-censored empirical acceptance and batch load
+     * (sched/draft_depth.h) before issue_ahead launches verify. Pure-greedy batches skip the
+     * readback sync completely (zero host-GPU pipeline bubble). */
     if (depth_cfg_.on && mtp_couple_ && !tree_) {
-        RAD_TRY(rad_event_record(depth_ev_[0], r0.ctx.stream()));
-        while (rad_event_query(depth_ev_[0]) == 0 && !stopping_.load(std::memory_order_relaxed)) {
-#if defined(__x86_64__) || defined(__i386__)
-            __builtin_ia32_pause();
-#else
-            std::this_thread::yield();
-#endif
-        }
-        RAD_TRY(rad_event_sync(depth_ev_[0]));
-        const int mn = std::min(std::max(depth_cfg_.min, 1), steps);
-        const int mx = std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps);
+        bool any_stochastic = false;
         for (int i = 0; i < n; ++i) {
-            double conf = 1.0;
-            int k_eff = mn;
-            for (int r = 1; r <= mx; ++r) {
-                const RadMtpCoupleState& cs =
-                    couple_readback_[(size_t)(r - 1) * (size_t)couple_rows_ + (size_t)i];
-                if (cs.status != 1 || cs.count <= 0) {
-                    /* Block drafter already computed all mx drafts in one pass; for greedy/lawless
-                     * rows (round 1 missing a law) use full mx instead of the serial MTP lawless
-                     * cap; if a later round lacks a law, preserve the already-chosen k_eff. */
-                    if (r == 1) k_eff = mx;
-                    break;
-                }
-                const int kMaxTop = (int)std::size(cs.ids);
-                const int cnt = std::min((int)cs.count, kMaxTop);
-                double q = 0.0;
-                if (depth_cfg_.stat == DRAFT_DEPTH_TOP) {
-                    for (int j = 0; j < cnt; ++j)
-                        if (std::isfinite((double)cs.q[j]) && (double)cs.q[j] > q) q = (double)cs.q[j];
-                } else {
-                    for (int j = 0; j < cnt; ++j)
-                        if (cs.ids[j] == cs.x) {
-                            q = std::isfinite((double)cs.q[j]) ? (double)cs.q[j] : 0.0;
-                            break;
-                        }
-                }
-                if (!std::isfinite(q) || q < 0.0) q = 0.0;
-                if (q > 1.0) q = 1.0;
-                if (r <= mn) {
-                    k_eff = r;
-                    conf *= q;
-                } else if (conf >= depth_cfg_.stop) {
-                    k_eff = r;
-                    conf *= q;
-                } else {
-                    break;
-                }
+            if (couple_draw_stage_[(size_t)i].mode == 1) {
+                any_stochastic = true;
+                break;
             }
-            depth_of_[(size_t)i] = k_eff;
         }
+        if (any_stochastic) {
+            RAD_TRY(rad_event_record(depth_ev_[0], r0.ctx.stream()));
+            while (rad_event_query(depth_ev_[0]) == 0 && !stopping_.load(std::memory_order_relaxed)) {
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#else
+                std::this_thread::yield();
+#endif
+            }
+            RAD_TRY(rad_event_sync(depth_ev_[0]));
+        }
+        /* Next-step non-drafting decode rows (issue_ahead only launches pure-decode steps,
+         * matching issue_serial_drafter's depth_other_rows_). */
+        int other_rows = 0;
+        for (const StepEntry& pe : sched_.plan().e) other_rows += pe.produces_token;
+        other_rows = std::max(0, other_rows - n);
+        const int n_eff = std::min(n, (int)std::min(depth_of_.size(), depth_greedy_ptrs_.size()));
+        for (int i = 0; i < n_eff; ++i) {
+            const int32_t card = block_row_[(size_t)i].card;
+            const uint64_t seq = block_row_[(size_t)i].seq;
+            if (card >= 0 && (size_t)card < depth_greedy_.size()) {
+                DraftDepthGreedy& g = depth_greedy_[(size_t)card];
+                if (!g.active || g.seq != seq) g.reset(seq, true);
+                depth_greedy_ptrs_[(size_t)i] = &g;
+            } else {
+                depth_greedy_ptrs_[(size_t)i] = nullptr;
+            }
+        }
+        draft_depth_block_decide(depth_cfg_, steps, n_eff, other_rows, couple_draw_stage_,
+                                 any_stochastic ? couple_readback_ : nullptr, (int)couple_rows_,
+                                 depth_greedy_ptrs_.data(), depth_of_.data());
     }
     return RAD_OK;
 }
@@ -1427,6 +1447,27 @@ int Engine::finish_block_drafter(const StepOut& so) {
                 sched_.block_end();
                 return RAD_E_STATE;
             }
+        }
+    }
+    /* --draft-depth adaptive (block drafter): update per-sequence empirical acceptance for
+     * verified greedy/lawless rows strictly from committed outcomes before sched_.block_end(). */
+    if (depth_cfg_.on && mtp_couple_ && !tree_ && !depth_greedy_.empty()) {
+        const StepPlan& plan = sched_.plan();
+        for (size_t i = 0; i < plan.e.size(); ++i) {
+            const StepEntry& e = plan.e[i];
+            if (i >= so.first_row.size() || so.first_row[i] < 0 ||
+                i >= so.accepted.size() ||
+                (i < so.stop_cut.size() && so.stop_cut[i] != 0) ||
+                e.n_spec <= 0 || e.n_spec > (int)RAD_MTP_COUPLE_MAX_ROUNDS ||
+                e.ngram || e.suffix || e.card < 0 ||
+                (size_t)e.card >= depth_greedy_.size() ||
+                (size_t)e.card >= couple_by_card_.size())
+                continue;
+            const RadMtpCoupleDraw& d = couple_by_card_[(size_t)e.card];
+            if (e.seq == 0 || d.seq != e.seq || d.card != e.card || d.mode == 1) continue;
+            const int obs_max = depth_cfg_.max > 0 ? depth_cfg_.max : (int)drafter_.depth;
+            draft_depth_greedy_observe(&depth_greedy_[(size_t)e.card], e.seq, e.n_spec,
+                                       std::max(0, (int)so.accepted[i]), obs_max);
         }
     }
     settle_spec_pend(so);
