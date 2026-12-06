@@ -937,6 +937,9 @@ TEST(front_sessions_cache_never_bypasses_readonly_remote_guard) {
     to.host = "0.0.0.0";
     to.dashboard_readonly_remote = true;
     Front front(to, 0);
+    front.set_operator_rule([&to](const HttpRequest& q) {
+        return server::local_operator(q, to.host, to.local_hosts);
+    });
     Fixture m(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
         o.model_id = "m";
         o.dashboard_readonly_remote = true;
