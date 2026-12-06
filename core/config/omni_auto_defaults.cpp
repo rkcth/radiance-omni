@@ -714,7 +714,129 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
         out->entries.push_back(std::move(e));
     }
 
-    /* 10. .omni embedded default HATS profile (Bucket B8)
+    /* 10. Phase 4e Lossless BF16-HC WMMA & Graph Fusions (RDNA4 + AQL / qwen4exp)
+     * All 6 verified 0.000000 True-BF16 KL drift, 0 VGPR spills, +14.6..+21.4% c=1 on 2x R9700. */
+    /* 10a. RADIANCE_BF16_HC_MODE (libr4d/r4d_hc_bf16.hip:7385: unset->wmma, 0|off->off, 1|scalar|asis->scalar) */
+    const char* bf16_mode_raw = get_env_raw(env_fn, "RADIANCE_BF16_HC_MODE");
+    const bool bf16_mode_env_set = (bf16_mode_raw && bf16_mode_raw[0] != '\0');
+    const bool bf16_mode_is_off =
+        bf16_mode_env_set && (!std::strcmp(bf16_mode_raw, "0") || !std::strcmp(bf16_mode_raw, "off"));
+    const bool bf16_mode_is_scalar =
+        bf16_mode_env_set && (!std::strcmp(bf16_mode_raw, "1") ||
+                              !std::strcmp(bf16_mode_raw, "scalar") ||
+                              !std::strcmp(bf16_mode_raw, "asis"));
+    const bool bf16_hc_eligible = ctx.has_hc && eff_bf16_hc && is_rdna4 && backend_is_aql;
+    if (bf16_hc_eligible || bf16_mode_env_set) {
+        ResolvedDefault e;
+        e.key          = "bf16-hc-mode";
+        e.base_value   = bf16_hc_eligible ? "wmma" : "off";
+        e.opt_out_hint = "RADIANCE_BF16_HC_MODE=off";
+        if (!bf16_hc_eligible) {
+            e.value             = "off";
+            e.source            = bf16_mode_is_off ? DefaultSource::LegacyOptinIgnored
+                                                   : DefaultSource::BaseDefault;
+            e.reason            = "inactive (requires RDNA4+AQL and lossless BF16 HyperConn weights)";
+            e.changed_from_base = false;
+        } else if (bf16_mode_is_off) {
+            e.value             = "off";
+            e.source            = DefaultSource::OptOut;
+            e.reason            = "disabled via RADIANCE_BF16_HC_MODE=off";
+            e.changed_from_base = true;
+        } else if (bf16_mode_is_scalar) {
+            e.value             = "scalar";
+            e.source            = DefaultSource::UserOverride;
+            e.reason            = "forced scalar BF16-HC path via RADIANCE_BF16_HC_MODE=scalar";
+            e.changed_from_base = true;
+        } else if (bf16_mode_env_set) {
+            e.value             = "wmma";
+            e.source            = DefaultSource::LegacyOptinIgnored;
+            e.reason            = "chained lossless BF16-HC WMMA Form G/S + Kernel B3 (+14.6..+21.4% c=1, 0.000000 KL)";
+            e.changed_from_base = false;
+        } else {
+            e.value             = "wmma";
+            e.source            = DefaultSource::DefaultOn;
+            e.reason            = "chained lossless BF16-HC WMMA Form G/S + Kernel B3 (+14.6..+21.4% c=1, 0.000000 KL)";
+            e.changed_from_base = false;
+        }
+        out->entries.push_back(std::move(e));
+    }
+
+    /* 10b. RADIANCE_BF16_HC_WREAD (arch/common/rad_block_hc.h:442 + libr4d/r4d_hc_bf16.hip:7429):
+     * Fuses BF16 hc_write+hc_read via Form S-WR (rows > 8) on non-AR paths (e.g. TP=1), while
+     * rows <= 8 uses hot-L2 chained hc_write_kernel + Form G WMMA. Disabled if RADIANCE_HC_WREAD=0,
+     * RADIANCE_HC_WRITE_READ=0, RADIANCE_BF16_HC_WREAD=0, or RADIANCE_BF16_HC_MODE=0|off. */
+    const char* bf16_wr_raw = get_env_raw(env_fn, "RADIANCE_BF16_HC_WREAD");
+    const bool bf16_wr_env_set = (bf16_wr_raw && bf16_wr_raw[0] != '\0');
+    const bool bf16_wr_eligible = bf16_hc_eligible && ctx.has_hc_wread_kernel &&
+                                  !ar_preempts_wread && !cfg.calib();
+    if (bf16_wr_eligible || bf16_wr_env_set) {
+        const bool bf16_wr_off = env_is_exact_zero(wr1) || env_is_exact_zero(wr2) ||
+                                 env_is_exact_zero(bf16_wr_raw) || bf16_mode_is_off;
+        const bool bf16_wr_one = env_is_exact_one(bf16_wr_raw);
+        ResolvedDefault e;
+        e.key          = "bf16-hc-wread";
+        e.base_value   = bf16_wr_eligible ? "rows>8" : "off";
+        e.opt_out_hint = "RADIANCE_BF16_HC_WREAD=0";
+        if (!bf16_wr_eligible) {
+            e.value             = "off";
+            e.source            = env_is_exact_zero(bf16_wr_raw) ? DefaultSource::LegacyOptinIgnored
+                                                                 : DefaultSource::BaseDefault;
+            e.reason            = ar_preempts_wread
+                                      ? "inactive (preempted by fused ar_hc_write on TP=2 / exact TP=4)"
+                                      : "inactive (requires RDNA4+AQL, BF16 HC weights, hc_write_read kernel, and non-calib mode)";
+            e.changed_from_base = false;
+        } else if (bf16_wr_off) {
+            e.value             = "off";
+            e.source            = DefaultSource::OptOut;
+            e.reason            = "disabled via RADIANCE_BF16_HC_WREAD=0 / RADIANCE_HC_WREAD=0 / RADIANCE_BF16_HC_MODE=off";
+            e.changed_from_base = true;
+        } else if (bf16_wr_one) {
+            e.value             = "rows>8";
+            e.source            = DefaultSource::LegacyOptinIgnored;
+            e.reason            = "BF16 Form S-WR for rows>8 (+4.7..+14% TP=1 c=4; rows<=8 uses hot-L2 hc_write + Form G WMMA)";
+            e.changed_from_base = false;
+        } else {
+            e.value             = "rows>8";
+            e.source            = DefaultSource::DefaultOn;
+            e.reason            = "BF16 Form S-WR for rows>8 (+4.7..+14% TP=1 c=4; rows<=8 uses hot-L2 hc_write + Form G WMMA)";
+            e.changed_from_base = false;
+        }
+        out->entries.push_back(std::move(e));
+    }
+
+    /* 10c. RADIANCE_GEMM_MULTI (rad_block_attn_gated_q.h:461 & rad_block_dflash2.h:962) */
+    const bool gemm_multi_eligible = ctx.has_gemm_multi_kernel && backend_is_aql;
+    record_gated_exact_zero_default_on(
+        "gemm-multi", "RADIANCE_GEMM_MULTI", "RADIANCE_GEMM_MULTI=0",
+        "chained gemm_nt_q_multi (M<=16) in QSA & DFlash2 (saves 35 launches/step, bit-exact)",
+        "inactive (requires AQL backend and gemm_nt_q_multi kernel)",
+        gemm_multi_eligible, env_fn, out);
+
+    /* 10d. RADIANCE_DFLASH_CONV_FUSED (rad_block_dflash2.h:1358) */
+    const bool dflash_conv_eligible = df2_active && ctx.has_dflash_conv_fused && backend_is_aql;
+    record_gated_exact_zero_default_on(
+        "dflash-conv-fused", "RADIANCE_DFLASH_CONV_FUSED", "RADIANCE_DFLASH_CONV_FUSED=0",
+        "fused dflash_conv_had_quant_i8g + vectorized dflash_conv_add_rmsnorm (bit-exact)",
+        "inactive (requires active DFlash2 drafter, AQL backend, and fused dflash_conv kernels)",
+        dflash_conv_eligible, env_fn, out);
+
+    /* 10e. RADIANCE_TAIL_IDENTITY (arch/qwen4exp_fp8/qwen4exp_fp8.cpp:334) */
+    const bool tail_ident_eligible = (ctx.model_arch == "qwen4exp");
+    record_gated_exact_zero_default_on(
+        "tail-identity", "RADIANCE_TAIL_IDENTITY", "RADIANCE_TAIL_IDENTITY=0",
+        "out_ids_identity gather_rows bypass + sparse output_hc (-4.0% 8K prefill TTFT, bit-exact)",
+        "inactive (only applies to qwen4exp architecture)",
+        tail_ident_eligible, env_fn, out);
+
+    /* 10f. RADIANCE_QSA_FUSED_TAIL (arch/common/rad_qsa.h:122) */
+    const bool qsa_tail_eligible = ctx.has_qsa_fused_tail && (ctx.model_arch == "qwen4exp") && backend_is_aql;
+    record_gated_exact_zero_default_on(
+        "qsa-fused-tail", "RADIANCE_QSA_FUSED_TAIL", "RADIANCE_QSA_FUSED_TAIL=0",
+        "guarded chained qsa_work_bkey_tail with ckpt_cut fallback (+2.3% c=1 / +13.7% c=4 4K QSA, bit-exact)",
+        "inactive (requires qwen4exp, AQL backend, and qsa_work_bkey_tail kernel)",
+        qsa_tail_eligible, env_fn, out);
+
+    /* 11. .omni embedded default HATS profile (Bucket B8)
      * Mirrors engine_bringup.cpp:2083: only activates when cfg.control_vector == "disabled" and
      * !cfg.control_vector_given (note: --control-vector-slots N sets control_vector = "off"). */
     if (ctx.is_omni_container && ctx.omni_has_default_hats && ctx.probe.control_vector_ok) {
@@ -938,6 +1060,85 @@ void resolve_lossy_and_optin_guardrails(const AutoPolicyContext& ctx,
         } else {
             e.source            = DefaultSource::BaseDefault;
             e.reason            = "strictly opt-in (regressed DFlash2 c=2..8)";
+            e.changed_from_base = false;
+        }
+        out->entries.push_back(std::move(e));
+    }
+
+    /* 7. cognitive-softshield: strictly opt-in (--cognitive-softshield PATH).
+     * SECURITY: NEVER record the file path in value or reason -- only "on" / "off"! */
+    {
+        const bool explicit_off =
+            (cfg.cognitive_softshield == "off" || cfg.cognitive_softshield == "none");
+        const bool active = !cfg.cognitive_softshield.empty() && !explicit_off;
+        ResolvedDefault e;
+        e.key            = "cognitive-softshield";
+        e.base_value     = "off";
+        e.value          = active ? "on" : "off";
+        e.opt_out_hint   = "--cognitive-softshield off";
+        e.is_lossy_guard = true;
+        if (active) {
+            e.source            = DefaultSource::UserOverride;
+            e.reason            = "explicit opt-in (on-policy HATS soft-shield probe)";
+            e.changed_from_base = true;
+        } else if (explicit_off) {
+            e.source            = DefaultSource::OptOut;
+            e.reason            = "explicitly disabled via --cognitive-softshield off";
+            e.changed_from_base = false;
+        } else {
+            e.source            = DefaultSource::BaseDefault;
+            e.reason            = "strictly opt-in (behavioral steering shield; 0% overhead when off)";
+            e.changed_from_base = false;
+        }
+        out->entries.push_back(std::move(e));
+    }
+
+    /* 8. loop-breaker: strictly opt-in (--loop-breaker off|on|c1). */
+    {
+        const std::string val = cfg.loop_breaker.empty() ? "off" : cfg.loop_breaker;
+        const bool given = has_user_flag(cfg, "--loop-breaker");
+        ResolvedDefault e;
+        e.key            = "loop-breaker";
+        e.base_value     = "off";
+        e.value          = val;
+        e.opt_out_hint   = "--loop-breaker off";
+        e.is_lossy_guard = true;
+        if (val != "off") {
+            e.source            = DefaultSource::UserOverride;
+            e.reason            = "explicit opt-in (pure-CPU <think>-scoped C1+C2 loop-breaker)";
+            e.changed_from_base = true;
+        } else if (given) {
+            e.source            = DefaultSource::LegacyOptinIgnored;
+            e.reason            = "matches safe off default";
+            e.changed_from_base = false;
+        } else {
+            e.source            = DefaultSource::BaseDefault;
+            e.reason            = "strictly opt-in (modifies logits during detected <think> loops; 0% overhead when off)";
+            e.changed_from_base = false;
+        }
+        out->entries.push_back(std::move(e));
+    }
+
+    /* 9. grammar-jump-forward: strictly opt-in (--grammar-jump-forward on|off). */
+    {
+        const bool given = has_user_flag(cfg, "--grammar-jump-forward");
+        ResolvedDefault e;
+        e.key            = "grammar-jump-forward";
+        e.base_value     = "off";
+        e.value          = cfg.grammar_jump_forward ? "on" : "off";
+        e.opt_out_hint   = "--grammar-jump-forward off";
+        e.is_lossy_guard = true;
+        if (cfg.grammar_jump_forward) {
+            e.source            = DefaultSource::UserOverride;
+            e.reason            = "explicit opt-in (lossless token-level grammar-as-drafter jump-forward)";
+            e.changed_from_base = true;
+        } else if (given) {
+            e.source            = DefaultSource::LegacyOptinIgnored;
+            e.reason            = "matches safe off default";
+            e.changed_from_base = false;
+        } else {
+            e.source            = DefaultSource::BaseDefault;
+            e.reason            = "strictly opt-in (grammar-as-drafter jump-forward; 0% overhead when off)";
             e.changed_from_base = false;
         }
         out->entries.push_back(std::move(e));

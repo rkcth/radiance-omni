@@ -1082,6 +1082,100 @@ TEST(server_info_resolved_defaults_json_and_zero_path_leak) {
     CHECK_EQ(rj["advisories"][0].value("key", ""), std::string("kv-cache-dtype"));
 }
 
+TEST(phase4e_lossless_and_bucket_d_optin_reflection) {
+    /* 1. RDNA4 + AQL + qwen4exp + BF16-HC + DFlash2 at TP=1: all 6 Phase 4e defaults ON,
+     *    bf16-hc-wread = "rows>8", and all 3 Bucket D opt-ins strictly OFF by default. */
+    {
+        Config cfg;
+        CHECK_EQ(parse_cli({}, &cfg), RAD_OK);
+        omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
+        ctx.tp                    = 1;
+        ctx.n_cards               = 1;
+        ctx.p2p_ok                = false;
+        ctx.hc_dtype              = omni::HcDtype::Bf16;
+        ctx.has_hc_wread_kernel   = true;
+        ctx.has_gemm_multi_kernel = true;
+        ctx.has_dflash_conv_fused = true;
+        ctx.has_qsa_fused_tail    = true;
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &cfg, &rd, map_env({}));
+
+        REQUIRE(rd.find("bf16-hc-mode") != nullptr);
+        CHECK_EQ(rd.find("bf16-hc-mode")->value, std::string("wmma"));
+        CHECK_EQ(rd.find("bf16-hc-mode")->source, omni::DefaultSource::DefaultOn);
+
+        REQUIRE(rd.find("bf16-hc-wread") != nullptr);
+        CHECK_EQ(rd.find("bf16-hc-wread")->value, std::string("rows>8"));
+        CHECK_EQ(rd.find("bf16-hc-wread")->source, omni::DefaultSource::DefaultOn);
+
+        REQUIRE(rd.find("gemm-multi") != nullptr);
+        CHECK_EQ(rd.find("gemm-multi")->value, std::string("on"));
+        REQUIRE(rd.find("dflash-conv-fused") != nullptr);
+        CHECK_EQ(rd.find("dflash-conv-fused")->value, std::string("on"));
+        REQUIRE(rd.find("tail-identity") != nullptr);
+        CHECK_EQ(rd.find("tail-identity")->value, std::string("on"));
+        REQUIRE(rd.find("qsa-fused-tail") != nullptr);
+        CHECK_EQ(rd.find("qsa-fused-tail")->value, std::string("on"));
+
+        /* Bucket D opt-ins stay strictly OFF by default */
+        REQUIRE(rd.find("cognitive-softshield") != nullptr);
+        CHECK_EQ(rd.find("cognitive-softshield")->value, std::string("off"));
+        CHECK_EQ(rd.find("cognitive-softshield")->source, omni::DefaultSource::BaseDefault);
+        REQUIRE(rd.find("loop-breaker") != nullptr);
+        CHECK_EQ(rd.find("loop-breaker")->value, std::string("off"));
+        CHECK_EQ(rd.find("loop-breaker")->source, omni::DefaultSource::BaseDefault);
+        REQUIRE(rd.find("grammar-jump-forward") != nullptr);
+        CHECK_EQ(rd.find("grammar-jump-forward")->value, std::string("off"));
+        CHECK_EQ(rd.find("grammar-jump-forward")->source, omni::DefaultSource::BaseDefault);
+    }
+
+    /* 2. TP=2 preempts bf16-hc-wread via ar_hc_write; opt-outs and Bucket D opt-ins reflect cleanly
+     *    with ZERO filesystem path leakage for --cognitive-softshield! */
+    {
+        Config cfg;
+        CHECK_EQ(parse_cli({
+            "--cognitive-softshield", "/srv/secret/probes/qwen4_softshield.bin",
+            "--loop-breaker", "c1",
+            "--grammar-jump-forward", "on",
+        }, &cfg), RAD_OK);
+        omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
+        ctx.tp                    = 2;
+        ctx.hc_dtype              = omni::HcDtype::Bf16;
+        ctx.has_hc_wread_kernel   = true;
+        ctx.has_gemm_multi_kernel = true;
+        ctx.has_dflash_conv_fused = true;
+        ctx.has_qsa_fused_tail    = true;
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &cfg, &rd, map_env({
+            { "RADIANCE_BF16_HC_MODE", "scalar" },
+            { "RADIANCE_GEMM_MULTI", "0" },
+            { "RADIANCE_DFLASH_CONV_FUSED", "0" },
+            { "RADIANCE_TAIL_IDENTITY", "0" },
+            { "RADIANCE_QSA_FUSED_TAIL", "0" },
+        }));
+
+        CHECK_EQ(rd.find("bf16-hc-mode")->value, std::string("scalar"));
+        CHECK_EQ(rd.find("bf16-hc-mode")->source, omni::DefaultSource::UserOverride);
+        CHECK(rd.find("bf16-hc-wread") == nullptr);
+        CHECK_EQ(rd.find("gemm-multi")->value, std::string("off"));
+        CHECK_EQ(rd.find("gemm-multi")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd.find("dflash-conv-fused")->value, std::string("off"));
+        CHECK_EQ(rd.find("tail-identity")->value, std::string("off"));
+        CHECK_EQ(rd.find("qsa-fused-tail")->value, std::string("off"));
+
+        CHECK_EQ(rd.find("cognitive-softshield")->value, std::string("on"));
+        CHECK_EQ(rd.find("cognitive-softshield")->source, omni::DefaultSource::UserOverride);
+        CHECK_EQ(rd.find("loop-breaker")->value, std::string("c1"));
+        CHECK_EQ(rd.find("loop-breaker")->source, omni::DefaultSource::UserOverride);
+        CHECK_EQ(rd.find("grammar-jump-forward")->value, std::string("on"));
+        CHECK_EQ(rd.find("grammar-jump-forward")->source, omni::DefaultSource::UserOverride);
+
+        const std::string j = rd.to_json();
+        CHECK(j.find("/srv/secret") == std::string::npos);
+        CHECK(j.find("qwen4_softshield.bin") == std::string::npos);
+    }
+}
+
 #else  /* !RAD_OMNI_ONLY: verify 100% stock upstream build cleanliness */
 
 TEST(stock_build_without_rad_omni_only_keeps_upstream_defaults) {

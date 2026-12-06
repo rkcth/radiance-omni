@@ -88,6 +88,9 @@ struct AutoPolicyContext {
     bool         has_hc                = false; /* model uses multi-stream HyperConn (n_hc > 1) */
     HcDtype      hc_dtype              = HcDtype::Unknown;
     bool         has_hc_wread_kernel   = false; /* loaded kernel library registers hc_write_read */
+    bool         has_gemm_multi_kernel = false; /* loaded kernel library registers gemm_nt_q_multi */
+    bool         has_dflash_conv_fused = false; /* loaded kernel library registers dflash_conv_had_quant_i8g/add_rmsnorm */
+    bool         has_qsa_fused_tail    = false; /* loaded kernel library registers qsa_work_bkey_tail */
     bool         has_spechub_device    = false; /* loaded kernel library registers device spechub rows */
     bool         has_moe_iqr_kernel    = false; /* loaded kernel library registers moe_iqr */
     RadArchProbe probe{};

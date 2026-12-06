@@ -1847,8 +1847,12 @@ int Engine::declare() {
             }
             return false;
         };
-        actx.has_hc_wread_kernel = has_device_op("hc_write_read");
-        actx.has_spechub_device  = has_device_op("mtp_couple_propose");
+        actx.has_hc_wread_kernel   = has_device_op("hc_write_read");
+        actx.has_gemm_multi_kernel = has_device_op("gemm_nt_q_multi");
+        actx.has_dflash_conv_fused = has_device_op("dflash_conv_had_quant_i8g") ||
+                                     has_device_op("dflash_conv_add_rmsnorm");
+        actx.has_qsa_fused_tail    = has_device_op("qsa_work_bkey_tail");
+        actx.has_spechub_device    = has_device_op("mtp_couple_propose");
 
         /* moe-iqr-rtb2 applies ONLY when both the moe_gemm_iqr kernel is loaded AND the model
          * actually has routed MoE experts encoded as rotated fwht128 IQR trellis weights. */
