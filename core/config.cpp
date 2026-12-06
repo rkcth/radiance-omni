@@ -250,6 +250,11 @@ static const Flag g_flags[] = {
     { "--cognitive-softshield", "PATH", "opt-in HATS v2 on-policy cognitive-state 4-head soft-shield\n"
     "                                    binary (.bin, Q4CS0001) with EMA + hysteresis, or 'off'\n"
     "                                    to override a .hats manifest. Off by default (0% overhead)" },
+    { "--loop-breaker",       "MODE",   "off (default) | on | c1: opt-in Zero-VRAM pure-CPU\n"
+    "                                    <think>-scoped loop-breaker (C1 cycle + C2 hesitation\n"
+    "                                    spiral; c1 runs C1 only). Off by default (0% overhead)" },
+    { "--loop-breaker-c2-exit", nullptr, "opt-in Stage-2 soft </think> exit ramp for sustained\n"
+    "                                    Arm C2 hesitation spirals (default off: gentle nudge only)" },
     { "--deterministic",      nullptr,  "pin placement to the plan the loader made, so the resident\n"
     "                                    set cannot change under the heat engine. The sampler is\n"
     "                                    already order-independent and needs no pinning; note that\n"
@@ -1221,6 +1226,15 @@ int config_parse(int argc, char** argv, Config* c) {
             }
             c->cognitive_softshield = v;
         }
+        else if (S("--loop-breaker")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (std::strcmp(v, "off") && std::strcmp(v, "on") && std::strcmp(v, "c1")) {
+                RAD_ERR("--loop-breaker takes off, on or c1 -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->loop_breaker = v;
+        }
+        else if (S("--loop-breaker-c2-exit"))  c->loop_breaker_c2_exit = true;
         else if (S("--deterministic"))         c->deterministic = true;
         else if (S("--copyless-residents"))    c->copyless_residents = true;
         else if (S("--checkpoint-interval"))   { if (!num(0, INT64_MAX, &c->checkpoint_interval)) return RAD_E_INVAL; }
@@ -2340,6 +2354,8 @@ const ShowRow kShow[] = {
           return or_none(c.multilingual_guard, "off"); } },
     { "--cognitive-softshield", [](const Config& c) {
           return or_none(c.cognitive_softshield, "off"); } },
+    { "--loop-breaker",       [](const Config& c) { return c.loop_breaker; } },
+    { "--loop-breaker-c2-exit", [](const Config& c) { return onoff(c.loop_breaker_c2_exit); } },
     { "--deterministic",      [](const Config& c) { return onoff(c.deterministic); } },
     { "--copyless-residents", [](const Config& c) { return onoff(c.copyless_residents); } },
     { "--checkpoint-interval", [](const Config& c) { return num(c.checkpoint_interval); } },

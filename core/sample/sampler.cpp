@@ -220,12 +220,16 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
      * exempts that column. The ban op indexes it by the sampled row, not by mask_row. */
     buf_ngram_wl_ = decl("sampler.ngram_wl", RAD_U32, rows, mask_words_, RAD_BUF_PERSIST);
     buf_mask_   = decl("sampler.mask", RAD_U32, rows, mask_words_, RAD_BUF_PERSIST);
-    buf_bias_idx_ = decl("sampler.bias_idx", RAD_I32, rows, 2, RAD_BUF_PERSIST);
+    const int64_t bias_per_row = std::clamp<int64_t>(cfg_.logit_bias_per_row, 1, 64);
+    const int64_t bias_entries = (bias_per_row > 1)
+        ? std::max<int64_t>(rows, std::min<int64_t>(rows * bias_per_row, 16384))
+        : rows;
+    buf_bias_idx_ = decl("sampler.bias_idx", RAD_I32, bias_entries, 2, RAD_BUF_PERSIST);
     {
         RadBufDecl d{};
         d.dtype    = RAD_F32;
         d.rank     = 1;
-        d.shape[0] = rows;
+        d.shape[0] = bias_entries;
         d.kind     = RAD_BUF_PERSIST;
         d.domain   = RAD_DOMAIN_DEVICE;
         buf_bias_val_ = rad_decl_buffer(b, "sampler.bias_val", &d);
@@ -443,10 +447,14 @@ int Sampler::stage_alloc() {
     ngram_stage_  = (int32_t*)rad_dev_alloc(rows * 2 * 4, RAD_MEM_HOST_PINNED);
     ngram_wl_stage_ = (uint32_t*)rad_dev_alloc(rows * mask_words_ * 4, RAD_MEM_HOST_PINNED);
     mask_stage_   = (uint32_t*)rad_dev_alloc(rows * mask_words_ * 4, RAD_MEM_HOST_PINNED);
-    bias_idx_stage_ = (int32_t*)rad_dev_alloc(rows * 2 * (int64_t)sizeof(int32_t),
+    const int64_t bias_per_row = std::clamp<int64_t>(cfg_.logit_bias_per_row, 1, 64);
+    const int64_t bias_entries = (bias_per_row > 1)
+        ? std::max<int64_t>(rows, std::min<int64_t>(rows * bias_per_row, 16384))
+        : rows;
+    bias_idx_stage_ = (int32_t*)rad_dev_alloc(bias_entries * 2 * (int64_t)sizeof(int32_t),
                                               RAD_MEM_HOST_PINNED);
-    bias_val_stage_ = (float*)rad_dev_alloc(rows * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED);
-    bias_cap_       = (bias_idx_stage_ && bias_val_stage_) ? rows : 0;
+    bias_val_stage_ = (float*)rad_dev_alloc(bias_entries * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED);
+    bias_cap_       = (bias_idx_stage_ && bias_val_stage_) ? bias_entries : 0;
     if (mguard_) {
         const int64_t mg_cap = rows * mguard_k_;
         mguard_params_stage_ = (DeviceSampleParams*)rad_dev_alloc(
@@ -501,7 +509,7 @@ int Sampler::stage_alloc() {
             ? rows * ((int64_t)sizeof(int32_t) + (int64_t)sizeof(float) +
                       cfg_.max_candidates * ((int64_t)sizeof(int32_t) + (int64_t)sizeof(float)))
             : 0;
-        const int64_t bias_bytes = rows * (2 * (int64_t)sizeof(int32_t) + (int64_t)sizeof(float));
+        const int64_t bias_bytes = bias_entries * (2 * (int64_t)sizeof(int32_t) + (int64_t)sizeof(float));
         const int64_t mg_bytes = mguard_
             ? (rows * (int64_t)sizeof(DeviceSampleParams) +
                rows * mguard_k_ * (3 * (int64_t)sizeof(int32_t) + 2 * (int64_t)sizeof(float)))

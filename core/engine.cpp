@@ -1285,6 +1285,9 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
         sc.multilingual_guard_top_k = mguard_cfg_.top_k;
         static_cast<Builder*>(b)->set_keep_logits_hidden(true);
     }
+    if (loop_breaker_mode_ != LoopBreakerMode::Off) {
+        sc.logit_bias_per_row = (int64_t)LoopBreakerSeqState::kMaxBiasesPerRow;
+    }
     RAD_TRY(smp.declare(b, sc));
 
     /* Where the chain writes the sampled ids. The engine declares it because rad-kbench drives the
@@ -1593,8 +1596,10 @@ void Engine::rank_loop(int index) {
                     else if (s < 0 && b->draft_pass == 0 && mguard_.loaded() &&
                              !mguard_step_seqs_.empty())
                         abort_multilingual_guard_tp(s);
-                    /* Stage-2 zero-KV </think> sampler logit bias (empty when disabled -> 0 overhead). */
-                    if (s >= 0 && b->draft_pass == 0 && !think_exit_rows_.empty())
+                    /* Stage-2 zero-KV </think> sampler logit bias + opt-in CPU loop-breaker
+                     * sparse logit bias (empty when disabled -> 0 overhead, 0 B extra VRAM). */
+                    if (s >= 0 && b->draft_pass == 0 &&
+                        (!think_exit_rows_.empty() || !loop_breaker_rows_.empty()))
                         s = issue_think_exit_rows(r);
                     if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
                     if (s < 0) {
@@ -1645,7 +1650,8 @@ int Engine::issue_ahead(const RadBatch** out) {
      * sched_.commit(res). Opt-in Guard-2 fence tracking only skips issue-ahead on non-tree steps
      * that actually carry an active, unsuppressed CAST sequence (leaving non-CAST, Guard-1 tool
      * traffic, and legacy bundles at full pipelining). */
-    if (cvec_.has_cast_gates() || cvec_.has_think_exit() || mguard_.loaded()) return RAD_OK;
+    if (cvec_.has_cast_gates() || cvec_.has_think_exit() || mguard_.loaded() ||
+        loop_breaker_any_active_) return RAD_OK;
     if (softshield_.loaded() && softshield_tap_rt_[kSoftShieldTapRtBound] != 0) {
         if (softshield_copied_rows_ > 0) return RAD_OK;
         for (const StepEntry& e : sched_.plan().e) {
@@ -1864,6 +1870,7 @@ int Engine::step_loop() {
         stage_think_exit_rows(plan, so);
         stage_multilingual_guard_rows(plan, so);
         stage_softshield_step(plan);
+        stage_loop_breaker_rows(plan, so);
 
         /* The sampler's host work, run while the ranks enqueue (see build_mu_ in engine.h). It
          * touches only request state and host grammar automata; Sampler::run issues the uploads
@@ -2233,6 +2240,7 @@ int Engine::step_loop() {
         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return fail_loop(st); }
         think_exit_commit_step(plan, so, res);
         multilingual_guard_commit_step(plan, so, res);
+        loop_breaker_commit_step(plan, so, res);
 
         /* With the ids read ahead of the drafter's passes, the commit streamed the tokens while
          * the card ran them. Wait for the passes now, BEFORE reading any step_end_-fenced D2H
@@ -3060,7 +3068,10 @@ void Engine::finish_cast_route_readback() {
                               has_ood, cast_trace_on);
 }
 
-/* Apply staged `</think>` logit nudges on the owning vocabulary shard right before Sampler::run.
+/* Apply staged sparse logit biases (Stage-2 `</think>` boosts and opt-in CPU loop-breaker
+ * penalties/ramps) on the owning vocabulary shard right before Sampler::run.
+ * Merging both sources into one deduplicated call avoids overwriting `Sampler`'s single-buffered
+ * pinned staging while an async H2D copy is in flight and uses ZERO extra GPU VRAM.
  * Fast path: uploads staged (row, local_tok, boost) entries async H2D and issues `sample_logit_bias`
  * directly on device with ZERO `rad_stream_sync`.
  * Fallback path (when `sample_logit_bias` did not resolve or entries exceed staging cap): uses
@@ -3069,7 +3080,7 @@ void Engine::finish_cast_route_readback() {
  * Finite-only (`std::isfinite`) guard ensures `-inf` / `NaN` logits are never altered, and
  * `sample_mask` inside Sampler::run still overrides forbidden grammar tokens to `-inf`. */
 int Engine::issue_think_exit_rows(Rank& r) {
-    if (think_exit_rows_.empty()) return RAD_OK;
+    if (think_exit_rows_.empty() && loop_breaker_rows_.empty()) return RAD_OK;
     const SamplerConfig& scfg = r.sampler.config();
     const int64_t width = scfg.n_vocab_local;
     const int64_t voff  = scfg.vocab_off;
@@ -3078,38 +3089,97 @@ int Engine::issue_think_exit_rows(Rank& r) {
     char* const logits  = static_cast<char*>(r.ctx.buf_ptr(r.program.logits_buf));
     if (!logits || width <= 0) return RAD_E_STATE;
 
-    std::vector<size_t> active;
-    active.reserve(think_exit_rows_.size());
-    for (size_t i = 0; i < think_exit_rows_.size(); ++i) {
-        const ThinkExitRow& tr = think_exit_rows_[i];
+    auto& active = r.logit_bias_scratch;
+    active.clear();
+    for (const ThinkExitRow& tr : think_exit_rows_) {
         if (tr.row >= 0 && tr.row < n_rows && tr.tok >= voff && tr.tok < voff + width &&
-            tr.boost > 0.0f && std::isfinite(tr.boost))
-            active.push_back(i);
+            tr.boost > 0.0f && std::isfinite(tr.boost)) {
+            active.push_back(Rank::ShardBias{ tr.row, (int32_t)(tr.tok - voff), tr.tok, tr.boost });
+        }
+    }
+    for (const ThinkExitRow& tr : loop_breaker_rows_) {
+        if (tr.row >= 0 && tr.row < n_rows && tr.tok >= voff && tr.tok < voff + width &&
+            tr.boost != 0.0f && std::isfinite(tr.boost)) {
+            active.push_back(Rank::ShardBias{ tr.row, (int32_t)(tr.tok - voff), tr.tok, tr.boost });
+        }
     }
     if (active.empty()) return RAD_OK;
+
+    /* Deduplicate identical (row, col) entries by summing finite deltas so neither device nor
+     * host-RMW fallback touches the same logit cell twice in one step. */
+    if (active.size() > 1) {
+        std::sort(active.begin(), active.end(),
+                  [](const Rank::ShardBias& a, const Rank::ShardBias& b) {
+                      if (a.row != b.row) return a.row < b.row;
+                      return a.col < b.col;
+                  });
+        size_t w = 0;
+        for (size_t i = 0; i < active.size(); ++i) {
+            if (w > 0 && active[w - 1].row == active[i].row &&
+                active[w - 1].col == active[i].col) {
+                active[w - 1].delta += active[i].delta;
+            } else {
+                active[w++] = active[i];
+            }
+        }
+        size_t keep = 0;
+        for (size_t i = 0; i < w; ++i) {
+            if (std::isfinite(active[i].delta) && active[i].delta != 0.0f) {
+                active[keep++] = active[i];
+            }
+        }
+        active.resize(keep);
+        if (active.empty()) return RAD_OK;
+    }
 
     static const bool trace = []() {
         const char* e = std::getenv("RADIANCE_CAST_TRACE");
         return e && *e && std::strcmp(e, "0") != 0;
     }();
 
-    const int64_t need = (int64_t) active.size();
-    if (r.sampler.has_logit_bias() && need <= r.sampler.bias_cap()) {
-        std::vector<int32_t> pairs((size_t) need * 2);
-        std::vector<float>   vals((size_t) need);
+    if (r.sampler.has_logit_bias()) {
+        const int64_t cap = r.sampler.bias_cap();
+        if ((int64_t)active.size() > cap) {
+            /* Prioritize positive </think> exit boosts first, then largest magnitude penalties,
+             * so the zero-sync GPU path is NEVER bypassed into a blocking rad_stream_sync. */
+            std::partial_sort(active.begin(), active.begin() + (ptrdiff_t)cap, active.end(),
+                              [](const Rank::ShardBias& a, const Rank::ShardBias& b) {
+                                  const bool ap = a.delta > 0.0f;
+                                  const bool bp = b.delta > 0.0f;
+                                  if (ap != bp) return ap;
+                                  const float am = std::fabs(a.delta);
+                                  const float bm = std::fabs(b.delta);
+                                  if (am != bm) return am > bm;
+                                  if (a.row != b.row) return a.row < b.row;
+                                  return a.col < b.col;
+                              });
+            active.resize((size_t)cap);
+        }
+        const int64_t need = (int64_t)active.size();
+        auto& pairs = r.logit_bias_pairs;
+        auto& vals  = r.logit_bias_vals;
+        pairs.resize((size_t)need * 2);
+        vals.resize((size_t)need);
         for (size_t j = 0; j < active.size(); ++j) {
-            const ThinkExitRow& tr = think_exit_rows_[active[j]];
-            pairs[2 * j]     = tr.row;
-            pairs[2 * j + 1] = (int32_t)(tr.tok - voff);
-            vals[j]          = tr.boost;
+            const Rank::ShardBias& sb = active[j];
+            pairs[2 * j]     = sb.row;
+            pairs[2 * j + 1] = sb.col;
+            vals[j]          = sb.delta;
             if (trace)
-                RAD_INFO("cast trace: think_exit row=%d tok=%d boost=%.3f (gpu)",
-                         tr.row, tr.tok, (double) tr.boost);
+                RAD_INFO("cast trace: logit_bias row=%d tok=%d delta=%.3f (gpu)",
+                         sb.row, sb.tok, (double) sb.delta);
         }
         return r.sampler.apply_logit_bias(&r.ctx, r.program.logits_buf, n_rows,
                                           pairs.data(), vals.data(), need);
     }
 
+    /* Fallback when sample_logit_bias op did not resolve (single-rank or non-GPU backends):
+     * guard against peer-rank failure under TP before touching rad_stream_sync. */
+    if (ranks_.size() > 1) {
+        const int peer_st = step_status_.load(std::memory_order_acquire);
+        if (peer_st < 0) return peer_st;
+    }
+    const int64_t need = (int64_t)active.size();
     if (need > r.think_exit_cap) {
         const int64_t ncap = std::max<int64_t>(need, std::max<int64_t>(64, r.think_exit_cap * 2));
         float* buf = static_cast<float*>(
@@ -3125,24 +3195,26 @@ int Engine::issue_think_exit_rows(Rank& r) {
 
     const RadStream st = r.ctx.stream();
     for (size_t j = 0; j < active.size(); ++j) {
-        const ThinkExitRow& tr = think_exit_rows_[active[j]];
-        const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
+        const Rank::ShardBias& sb = active[j];
+        const int64_t elem = (int64_t) sb.row * width + (int64_t) sb.col;
         RAD_TRY(rad_memcpy_async(&r.think_exit_h[j], logits + elem * (int64_t) sizeof(float),
                                  sizeof(float), st));
     }
     RAD_TRY(rad_stream_sync(st));
 
     for (size_t j = 0; j < active.size(); ++j) {
-        const ThinkExitRow& tr = think_exit_rows_[active[j]];
-        float v = r.think_exit_h[j];
-        if (!cast_think_exit_apply_logit(&v, 1, 0, 0, tr.boost)) continue;
+        const Rank::ShardBias& sb = active[j];
+        const float cur = r.think_exit_h[j];
+        if (!std::isfinite(cur) || !std::isfinite(sb.delta) || sb.delta == 0.0f) continue;
+        const float v = cur + sb.delta;
+        if (!std::isfinite(v)) continue;
         r.think_exit_h[j] = v;
-        const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
+        const int64_t elem = (int64_t) sb.row * width + (int64_t) sb.col;
         RAD_TRY(rad_memcpy_async(logits + elem * (int64_t) sizeof(float), &r.think_exit_h[j],
                                  sizeof(float), st));
         if (trace)
-            RAD_INFO("cast trace: think_exit row=%d tok=%d boost=%.3f logit=%.3f",
-                     tr.row, tr.tok, (double) tr.boost, (double) v);
+            RAD_INFO("cast trace: logit_bias row=%d tok=%d delta=%.3f logit=%.3f",
+                     sb.row, sb.tok, (double) sb.delta, (double) v);
     }
     return RAD_OK;
 }
@@ -3596,6 +3668,174 @@ void Engine::multilingual_guard_commit_step(const StepPlan& plan, const StepOut&
         }
     }
     mguard_step_seqs_.clear();
+}
+
+/* ------------------------------------------------------------------ pure-CPU loop-breaker */
+
+void Engine::stage_loop_breaker_rows(const StepPlan& plan, const StepOut& so) {
+    loop_breaker_rows_.clear();
+    loop_breaker_any_active_ = false;
+    if (loop_breaker_mode_ == LoopBreakerMode::Off || !loop_breaker_vocab_ ||
+        so.n_rows <= 0 || score_only_ || embedding_) {
+        return;
+    }
+
+    LoopBreakerBias row_buf[LoopBreakerSeqState::kMaxBiasesPerRow];
+
+    for (size_t i = 0; i < plan.e.size(); ++i) {
+        const StepEntry& e = plan.e[i];
+        if (!e.produces_token || i >= so.first_row.size() || so.first_row[i] < 0) continue;
+        const Request* r = e.req;
+        if (!r || r->state != ReqState::Running) continue;
+
+        auto [it, inserted] = loop_breaker_states_.try_emplace(e.seq);
+        LoopBreakerSeqEntry& entry = it->second;
+        if (!entry.initialized) {
+            const bool effort_off = (r->reasoning_effort == "none" || r->reasoning_effort == "off");
+            const bool req_had_span = r->sp.reasoning.has_close_seq();
+            ReasoningSpan rspan = r->sp.reasoning;
+            if (!req_had_span && loop_breaker_default_span_.has_close_seq()) {
+                rspan = loop_breaker_default_span_;
+            } else if (req_had_span && rspan.effective_open_len() <= 0 &&
+                       loop_breaker_default_span_.effective_open_len() > 0) {
+                rspan.copy_open_from(loop_breaker_default_span_, /*update_single=*/true);
+            }
+            if (meta_.n_vocab > 0 && rspan.has_close_seq()) {
+                const int clen = rspan.effective_close_len();
+                for (int ci = 0; ci < clen; ++ci) {
+                    const int32_t t = rspan.effective_close_tok(ci);
+                    if (t < 0 || (int64_t)t >= meta_.n_vocab) {
+                        rspan = ReasoningSpan{};
+                        break;
+                    }
+                }
+            }
+            if (!effort_off && rspan.has_close_seq() &&
+                !reasoning_prompt_closed_think(r->prompt, rspan)) {
+                /* Trust chat-template `starts_open` when the request already carried a span
+                 * (so literal `<think>` in a user message under `enable_thinking=false` never
+                 * flips `starts_open` on); inspect the raw prompt tail only for raw completions. */
+                if (!req_had_span && !rspan.starts_open &&
+                    reasoning_prompt_starts_open(r->prompt, rspan)) {
+                    rspan.starts_open = true;
+                }
+                entry.span = rspan;
+                entry.think.start(entry.span);
+                entry.has_think    = true;
+                entry.was_in_think = entry.think.inside();
+                entry.ctrl.reset(entry.was_in_think);
+            } else {
+                entry.span         = ReasoningSpan{};
+                entry.think        = ReasoningCount{};
+                entry.has_think    = false;
+                entry.was_in_think = false;
+                entry.ctrl.reset(false);
+            }
+            entry.output_seen = 0;
+            entry.initialized = true;
+        }
+
+        if (!entry.has_think) continue;
+
+        /* Defensive reset if output ever shrank (e.g. sequence recycle / rollback). */
+        if (entry.output_seen > r->output.size()) {
+            entry.think.start(entry.span);
+            entry.was_in_think = entry.think.inside();
+            entry.ctrl.reset(entry.was_in_think);
+            entry.output_seen = 0;
+        }
+
+        /* Commit-only incremental ingestion over strictly committed generated tokens
+         * `r->output[output_seen .. end)`: never feeds prompt tokens, never double-feeds
+         * on preemption re-prefill, and never ingests rejected speculative draft tokens. */
+        for (; entry.output_seen < r->output.size(); ++entry.output_seen) {
+            const int32_t tok = r->output[entry.output_seen];
+            const bool prev_in = entry.was_in_think;
+            entry.think.push(entry.span, tok);
+            const bool now_in = entry.think.inside();
+            entry.was_in_think = now_in;
+            if (prev_in && !now_in) {
+                entry.ctrl.on_leave_think();
+                continue;
+            }
+            if (!prev_in || !now_in || tok < 0) continue;
+            const LoopBreakerStepEvents ev = entry.ctrl.commit_token(
+                static_cast<uint32_t>(tok), /*in_think_now=*/true,
+                *loop_breaker_vocab_, loop_breaker_cfg_);
+            if (ev.c1_stage1_entered) lb_c1_stage1_.fetch_add(1, std::memory_order_relaxed);
+            if (ev.c1_stage2_entered) lb_c1_stage2_.fetch_add(1, std::memory_order_relaxed);
+            if (ev.c2_nudge_entered)  lb_c2_nudge_.fetch_add(1, std::memory_order_relaxed);
+            if (ev.c2_stage2_entered) lb_c2_stage2_.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        if (entry.ctrl.active()) loop_breaker_any_active_ = true;
+
+        /* Strict `!e.is_prefill` + `<think>`-only gate: never emit biases during prefill or
+         * preemption re-prefill, and never emit biases outside `<think>`. */
+        if (e.is_prefill || !entry.was_in_think || !entry.ctrl.active()) continue;
+
+        const int32_t n_pos = std::min<int32_t>(1 + std::max<int32_t>(0, e.n_spec),
+                                                RAD_SCHED_MAX_SPEC + 1);
+        const bool use_host_draft = !e.dev;
+        const int32_t* draft_toks = use_host_draft ? (e.draft ? e.draft : r->draft) : nullptr;
+        const int32_t  raw_dlen   = use_host_draft ? (e.draft ? e.n_draft : r->n_draft) : 0;
+        const int32_t  draft_len  = std::min<int32_t>(raw_dlen, std::max<int32_t>(0, n_pos - 1));
+        const int32_t* draft_par  = (use_host_draft && plan.spec_is_tree)
+                                        ? (e.draft ? e.draft_parent : r->draft_parent)
+                                        : nullptr;
+
+        ReasoningCount think_row[RAD_SCHED_MAX_SPEC + 1];
+        uint32_t       depth_row[RAD_SCHED_MAX_SPEC + 1];
+        think_row[0] = entry.think;
+        depth_row[0] = 0;
+
+        /* When speculative drafts live on device (`e.dev`) or host draft tokens are unavailable,
+         * only bias row 0 (committed state) so unobserved draft rows never leak past `</think>`. */
+        const int32_t j_lim = (use_host_draft && draft_toks) ? (1 + draft_len) : 1;
+        for (int32_t j = 1; j < j_lim; ++j) {
+            const int32_t d  = j - 1;
+            const int32_t p  = (plan.spec_is_tree && draft_par && draft_par[d] >= 0 &&
+                                draft_par[d] <= d)
+                                   ? draft_par[d]
+                                   : d;
+            const int32_t pi = (p >= 0 && p < j) ? p : 0;
+            think_row[j] = think_row[pi];
+            depth_row[j] = depth_row[pi] + 1u;
+            think_row[j].push(entry.span, draft_toks[d]);
+        }
+
+        for (int32_t j = 0; j < j_lim; ++j) {
+            if (!think_row[j].inside()) continue;
+            const uint32_t nb = entry.ctrl.plan_row_biases(
+                /*in_think_now=*/true, entry.span, think_row[j].close_matched, depth_row[j],
+                *loop_breaker_vocab_, loop_breaker_cfg_,
+                row_buf, LoopBreakerSeqState::kMaxBiasesPerRow);
+            const int32_t row = so.first_row[i] + j;
+            for (uint32_t k = 0; k < nb; ++k) {
+                loop_breaker_rows_.push_back(ThinkExitRow{ row, row_buf[k].tok, row_buf[k].bias });
+            }
+        }
+    }
+}
+
+void Engine::loop_breaker_commit_step(const StepPlan& /*plan*/, const StepOut& /*so*/,
+                                      const Scheduler::StepResult& res) {
+    if (loop_breaker_mode_ == LoopBreakerMode::Off || loop_breaker_states_.empty()) return;
+    /* Sequence erasure is owned solely by `drain_completed()` so an issued-ahead step carrying
+     * a finishing sequence never recreates/replays its state. Only refresh `any_active_` here. */
+    if (res.n_finished > 0) {
+        bool any_active = false;
+        for (const auto& kv : loop_breaker_states_) {
+            uint64_t comm_out = 0;
+            bool comm_live = true;
+            if (sched_.committed_seq(kv.first, &comm_out, &comm_live) && comm_live &&
+                kv.second.ctrl.active()) {
+                any_active = true;
+                break;
+            }
+        }
+        loop_breaker_any_active_ = any_active;
+    }
 }
 
 /* Read what stream_probe_issue() enqueued, charge the metrics and, at a prompt's or request's
@@ -5340,6 +5580,7 @@ void Engine::drain_completed() {
     for (uint64_t id : done_) {
         think_exit_force_pos_.erase(id);
         if (!mguard_states_.empty()) mguard_states_.erase(id);
+        if (!loop_breaker_states_.empty()) loop_breaker_states_.erase(id);
         for (auto& rk : ranks_) rk->sampler.end_request(id);
     }
 }
@@ -5969,6 +6210,18 @@ Engine::HandoffStats Engine::handoff_stats() const {
         s.p2p_ring_free_slots = p2p_parcel_arena_->free_slots_count();
     }
     if (parcel_pool_) s.pool = parcel_pool_->stats();
+    return s;
+}
+
+Engine::LoopBreakerStats Engine::loop_breaker_stats() const {
+    LoopBreakerStats s;
+    s.enabled   = (loop_breaker_mode_ != LoopBreakerMode::Off);
+    s.mode      = loop_breaker_mode_name(loop_breaker_mode_);
+    s.c2_exit   = loop_breaker_cfg_.c2_exit_enabled;
+    s.c1_stage1 = lb_c1_stage1_.load(std::memory_order_relaxed);
+    s.c1_stage2 = lb_c1_stage2_.load(std::memory_order_relaxed);
+    s.c2_nudge  = lb_c2_nudge_.load(std::memory_order_relaxed);
+    s.c2_stage2 = lb_c2_stage2_.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -7132,6 +7385,13 @@ std::string Engine::engine_info() const {
         mg["bytes"]     = (int64_t)mguard_.file_bytes();
         e["multilingual_guard"] = std::move(mg);
     }
+    {
+        Json lb;
+        lb["enabled"] = (loop_breaker_mode_ != LoopBreakerMode::Off);
+        lb["mode"]    = loop_breaker_mode_name(loop_breaker_mode_);
+        lb["c2_exit"] = loop_breaker_cfg_.c2_exit_enabled;
+        e["loop_breaker"] = std::move(lb);
+    }
     e["checkpoint_slots"]       = cfg_.checkpoint_slots;
     if (!cfg_.checkpoint_dir.empty()) {
         e["checkpoint_dir"]     = cfg_.checkpoint_dir;
@@ -7628,6 +7888,18 @@ int Engine::run_server() {
     d.grammar = &grammar_bridge;
     d.live  = snap;
     d.stuck_ms = [] { return dev_stuck_ms(); };
+    d.loop_breaker_stats = [this] {
+        const LoopBreakerStats s = loop_breaker_stats();
+        server::LoopBreakerCounters c;
+        c.on        = s.enabled;
+        c.mode      = s.mode;
+        c.c2_exit   = s.c2_exit;
+        c.c1_stage1 = s.c1_stage1;
+        c.c1_stage2 = s.c1_stage2;
+        c.c2_nudge  = s.c2_nudge;
+        c.c2_stage2 = s.c2_stage2;
+        return c;
+    };
     d.save_prefix_cache = [this](const std::string& path,
                                  server::Deps::PrefixCacheSaveResult* out,
                                  std::string* why) -> int {

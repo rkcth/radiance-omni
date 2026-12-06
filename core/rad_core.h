@@ -1500,6 +1500,15 @@ struct Config {
      * probe completely with 0% overhead and 100% bit-identical stock/v1.hats execution. */
     std::string cognitive_softshield;
 
+    /* --loop-breaker MODE: opt-in Zero-VRAM Pure-CPU Loop-Breaker (`off` | `on` | `c1`).
+     * Default `off` disables it completely (0% overhead, bit-identical stock). `on` enables
+     * both Arm C1 (multi-period verbatim/near-verbatim cycle) and Arm C2 (hesitation-density
+     * Olympiad spiral) strictly inside `<think>`. `c1` enables Arm C1 only for clean A/B. */
+    std::string loop_breaker = "off";
+    /* --loop-breaker-c2-exit: opt-in Stage-2 soft `</think>` ramp for sustained Arm C2 spirals.
+     * Default false (Arm C2 applies gentle Stage-1 hesitation nudge only, never forcing exit). */
+    bool loop_breaker_c2_exit = false;
+
     /* --max-ttc-seqs N: lightweight decode slot pool ceiling decoupled from --max-num-seqs so
      * parallel KV-shared TTC branches do not multiply prompt KV cache reservations. 0 = auto
      * (2 * max_seqs when TTC is enabled, else max_seqs). */

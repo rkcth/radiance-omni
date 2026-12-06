@@ -20,6 +20,7 @@
 #pragma once
 #include "rad_core.h"
 #include "rad_spechub.h"   /* RadMtpCoupleDraw/State: the coupled MTP wire rows */
+#include "cpu_loop_breaker.h"
 #include "cvec.h"
 #include "cvec_softshield.h"
 #include <map>
@@ -281,6 +282,18 @@ public:
         ParcelPool::Stats pool;
     };
     HandoffStats handoff_stats() const;
+
+    /* Opt-in Zero-VRAM Pure-CPU Loop-Breaker live telemetry (`--loop-breaker off|on|c1`). */
+    struct LoopBreakerStats {
+        bool        enabled   = false;
+        std::string mode      = "off";
+        bool        c2_exit   = false;
+        int64_t     c1_stage1 = 0;
+        int64_t     c1_stage2 = 0;
+        int64_t     c2_nudge  = 0;
+        int64_t     c2_stage2 = 0;
+    };
+    LoopBreakerStats loop_breaker_stats() const;
 
 private:
     friend struct EngineBaseWeightsTestAccess;
@@ -1330,6 +1343,35 @@ private:
     int  softshield_probe_issue(const RadBatch* b);
     void softshield_commit_step(const StepPlan& plan, const StepOut& so,
                                 const Scheduler::StepResult& res);
+
+    /* Opt-in Zero-VRAM Pure-CPU Loop-Breaker (`--loop-breaker off|on|c1`, default OFF = 0% overhead).
+     * Syncs strictly on committed generated tokens (`r->output`), scopes strictly to `<think>`,
+     * enforces `!e.is_prefill` so prompt/preemption re-prefill tokens never enter the ring, and
+     * merges sparse additive biases into the rank-local `sample_logit_bias` pass (0 B VRAM,
+     * zero cross-rank collectives). */
+    struct LoopBreakerSeqEntry {
+        LoopBreakerSeqState ctrl{};
+        ReasoningSpan       span{};
+        ReasoningCount      think{};
+        size_t              output_seen  = 0;
+        bool                initialized  = false;
+        bool                has_think    = false;
+        bool                was_in_think = false;
+    };
+    LoopBreakerMode                                   loop_breaker_mode_ = LoopBreakerMode::Off;
+    CpuLoopConfig                                     loop_breaker_cfg_{};
+    ReasoningSpan                                     loop_breaker_default_span_{};
+    std::shared_ptr<const LoopBreakerVocab>           loop_breaker_vocab_;
+    std::unordered_map<uint64_t, LoopBreakerSeqEntry> loop_breaker_states_;
+    std::vector<ThinkExitRow>                         loop_breaker_rows_;
+    bool                                              loop_breaker_any_active_ = false;
+    std::atomic<int64_t>                              lb_c1_stage1_{0};
+    std::atomic<int64_t>                              lb_c1_stage2_{0};
+    std::atomic<int64_t>                              lb_c2_nudge_{0};
+    std::atomic<int64_t>                              lb_c2_stage2_{0};
+    void stage_loop_breaker_rows(const StepPlan& plan, const StepOut& so);
+    void loop_breaker_commit_step(const StepPlan& plan, const StepOut& so,
+                                  const Scheduler::StepResult& res);
     /* Async D2H stream and pinned staging for CAST seq_route/ood_dist readback (avoids mid-step
      * rad_stream_sync on compute stream; synced right before sched_.commit). Borrows rank 0's
      * mover transfer stream when present to avoid opening a 4th hardware queue on RDNA4, and is
