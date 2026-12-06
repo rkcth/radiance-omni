@@ -84,6 +84,8 @@ server::TransportOptions transport_options(const FleetConfig& fc) {
     t.n_threads = server::idle_workers(c.http_threads);
     t.api_key = c.api_key;
     t.cors = c.cors;
+    t.local_hosts = c.allow_hosts;
+    t.dashboard_readonly_remote = c.dashboard_readonly_remote;
     t.read_timeout_s = c.http_read_timeout_s;
     t.write_timeout_s = c.http_write_timeout_s;
     t.keep_alive_timeout_s = c.http_keep_alive_timeout_s;
@@ -621,6 +623,10 @@ private:
      * -- keyless -- the local operator on the three-leg rule (loopback, no foreign Origin, pinned
      * Host). One predicate, read by add_routes' guard and the front's operator rule alike. */
     bool   operator_ok(const server::HttpRequest& q) const;
+    /* Read-only observability predicate: operator_ok(q), or -- when --dashboard-readonly-remote
+     * is enabled -- a direct private/local LAN GET/HEAD with no cross-origin/cross-site headers.
+     * NEVER used for mutating fleet admin routes. */
+    bool   readonly_operator_ok(const server::HttpRequest& q) const;
     json   status();
     void   history_loop();
     json   placement(const std::string& name);
@@ -642,6 +648,7 @@ private:
     struct OperatorView {
         std::string              host, api_key;
         std::vector<std::string> allow_hosts;
+        bool                     dashboard_readonly_remote = false;
     };
     struct View {
         std::vector<Group> groups;
@@ -691,7 +698,8 @@ private:
 Fleet::Fleet(FleetConfig fc)
     : fc_(std::move(fc)),
       op_{ fc_.models.front().cfg.host, fc_.models.front().cfg.api_key,
-           fc_.models.front().cfg.allow_hosts },
+           fc_.models.front().cfg.allow_hosts,
+           fc_.models.front().cfg.dashboard_readonly_remote },
       front_(transport_options(fc_), fc_.keepalive_ms) {
     publish_view();
     dev_stuck_exit_ms.store(fc_.stuck_exit_ms, std::memory_order_relaxed);
@@ -2759,6 +2767,7 @@ std::string Fleet::reload() {
     const Config& b = nf.models.front().cfg;
     if (a.host != b.host || a.port != b.port || a.api_key != b.api_key ||
         a.http_threads != b.http_threads || a.cors != b.cors || a.allow_hosts != b.allow_hosts ||
+        a.dashboard_readonly_remote != b.dashboard_readonly_remote ||
         nf.cards != fc_.cards)
         return "server: and cards: changes need a restart";
     /* A loaded single-model engine has already split its pools against these reserves. */
@@ -3194,41 +3203,106 @@ bool Fleet::operator_ok(const server::HttpRequest& q) const {
         : (q.authenticated || q.raw_peer.empty());
 }
 
+bool Fleet::readonly_operator_ok(const server::HttpRequest& q) const {
+    if (operator_ok(q)) return true;
+    if (!op_.api_key.empty() && !op_.dashboard_readonly_remote) return false;
+    return server::local_operator_readonly(q, op_.host, op_.allow_hosts,
+                                           op_.dashboard_readonly_remote);
+}
+
+namespace {
+void sanitize_fleet_status_readonly(json& st) {
+    if (!st.is_object()) return;
+    if (st.contains("host") && st["host"].is_object()) st["host"].erase("disk_tier");
+    if (st.contains("models") && st["models"].is_array()) {
+        for (json& m : st["models"])
+            if (m.is_object()) m.erase("error");
+    }
+}
+
+std::string sanitize_history_body_readonly(const std::string& body, bool is_fleet) {
+    json j = json::parse(body, nullptr, false);
+    if (!j.is_object()) return body;
+    bool changed = false;
+    if (j.contains("live") && j["live"].is_object()) {
+        if (is_fleet) {
+            sanitize_fleet_status_readonly(j["live"]);
+            changed = true;
+        } else if (j["live"].contains("control_vector") && j["live"]["control_vector"].is_object()) {
+            j["live"]["control_vector"].erase("file");
+            changed = true;
+        }
+    }
+    if (!is_fleet && j.contains("requests") && j["requests"].is_array()) {
+        for (json& r : j["requests"]) {
+            if (r.is_object() && r.contains("session_id")) {
+                r.erase("session_id");
+                changed = true;
+            }
+        }
+    }
+    return changed ? j.dump() : body;
+}
+}  // namespace
+
 void Fleet::add_routes() {
-    /* The fleet's own routes. Without a bearer key they answer the local operator only, on the
-     * very rule the engine's other admin routes apply: loopback socket, no foreign Origin, and a
-     * Host that names this box. The socket alone forges -- a rebinding page or a localhost proxy
-     * is loopback for any caller -- so all three legs are read here too (docs/GUIDE.md). */
+    /* The fleet's own routes. Mutating routes stay strictly behind operator_ok (loopback + no
+     * foreign Origin + pinned Host, or valid --api-key). Read-only observability routes
+     * (GET /admin/fleet, GET /history) use readonly_operator_ok and strip host paths/errors when
+     * served to a read-only remote LAN client. */
     auto guard = [this](const server::HttpRequest& q) -> std::optional<server::HttpResponse> {
         if (operator_ok(q))
             return std::nullopt;
         return server::HttpResponse::json_body(
-            403, server::error_body(q.path, 403, "permission_error",
-                                    "the fleet's admin routes answer the local operator only "
-                                    "unless an api key is configured"));
+            403, server::error_body(
+                     q.path, 403, "permission_error",
+                     op_.dashboard_readonly_remote
+                         ? "read-only remote dashboard: mutating admin endpoints require loopback "
+                           "or --api-key"
+                         : "the fleet's admin routes answer the local operator only unless an api "
+                           "key is configured"));
+    };
+    auto ro_guard = [this](const server::HttpRequest& q) -> std::optional<server::HttpResponse> {
+        if (readonly_operator_ok(q))
+            return std::nullopt;
+        return server::HttpResponse::json_body(
+            403, server::error_body(
+                     q.path, 403, "permission_error",
+                     op_.dashboard_readonly_remote
+                         ? "read-only remote dashboard requires a direct private/local LAN peer "
+                           "with GET/HEAD and no cross-origin or cross-site headers, or loopback "
+                           "/ --api-key"
+                         : "the fleet's dashboard and history routes answer the local operator "
+                           "only unless an api key or --dashboard-readonly-remote is configured"));
     };
     auto ok = [](json j) { return server::HttpResponse::json_body(200, j.dump()); };
     auto bad = [](const server::HttpRequest& q, int st, const std::string& m) {
         return server::HttpResponse::json_body(st, server::error_body(q.path, st, "invalid_request_error", m));
     };
-    front_.route("GET", "/admin/fleet", [this, guard, ok](const server::HttpRequest& q) {
-        if (auto g = guard(q)) return *g;
-        return ok(status());
+    front_.route("GET", "/admin/fleet", [this, ro_guard, ok](const server::HttpRequest& q) {
+        if (auto g = ro_guard(q)) return *g;
+        json st = status();
+        if (!operator_ok(q)) sanitize_fleet_status_readonly(st);
+        return ok(std::move(st));
     });
     /* The dashboard's history (server/history.h): with `model` the hour of that model's figures,
      * its finished requests and, as `live`, its latest /stats object; without it the fleet's, with
      * /admin/fleet's object as `live`. `since` (unix seconds) asks for what came after. Every byte
      * comes from the sampler's last read, so a page that polls this reads nothing of the engine:
-     * it neither brings a model back nor costs a running one anything. A model's history is as
-     * open as its /stats, whose figures it repeats, and the fleet's as guarded as /admin/fleet:
-     * a browser the fleet view is refused to still draws the server's own model from it. */
-    front_.route("GET", "/history", [this, guard, ok](const server::HttpRequest& q) {
+     * it neither brings a model back nor costs a running one anything. */
+    front_.route("GET", "/history", [this, ro_guard](const server::HttpRequest& q) {
+        if (auto g = ro_guard(q)) return *g;
         double since = 0;
         if (auto it = q.query.find("since"); it != q.query.end()) since = std::strtod(it->second.c_str(), nullptr);
-        if (auto it = q.query.find("model"); it != q.query.end() && !it->second.empty())
-            return server::HttpResponse::json_body(200, history_.model_body(it->second, since));
-        if (auto g = guard(q)) return *g;
-        return server::HttpResponse::json_body(200, history_.fleet_body(since));
+        const bool full = operator_ok(q);
+        if (auto it = q.query.find("model"); it != q.query.end() && !it->second.empty()) {
+            std::string body = history_.model_body(it->second, since);
+            if (!full) body = sanitize_history_body_readonly(body, /*is_fleet=*/false);
+            return server::HttpResponse::json_body(200, std::move(body));
+        }
+        std::string body = history_.fleet_body(since);
+        if (!full) body = sanitize_history_body_readonly(body, /*is_fleet=*/true);
+        return server::HttpResponse::json_body(200, std::move(body));
     });
     /* A command run by the scheduler thread, its answer awaited. */
     auto run_cmd = [this](std::function<std::string()> f, int64_t wait_ms) -> std::pair<bool, std::string> {
@@ -3553,6 +3627,7 @@ int Fleet::run() {
     /* The guarded routes wake models only for callers their own handlers would admit: the same
      * operator_ok predicate add_routes' guard reads, keyed deployments always. */
     front_.set_operator_rule([this](const server::HttpRequest& q) { return operator_ok(q); });
+    front_.set_readonly_operator_rule([this](const server::HttpRequest& q) { return readonly_operator_ok(q); });
     front_.set_describe([this](const std::string& n) { return describe(n); });
     front_.set_metrics([this] { return metrics(); });
     add_routes();

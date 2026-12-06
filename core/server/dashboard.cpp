@@ -70,7 +70,12 @@ HttpResponse Server::handle_control_vector(const HttpRequest& req) {
     /* Keyless, the vector and its switch belong to the machine: a rebinding page, a page on
      * any origin a localhost proxy fronts, or a plain remote client reads neither the state
      * nor the 404-that-means-no-vector. With --api-key both verbs are behind the key anyway. */
-    if (opt_.api_key.empty() && !local_operator(req)) {
+    if (!has_admin_access(req)) {
+        if (req.method != "GET" && req.method != "HEAD")
+            return forbidden_admin(req,
+                                   "without --api-key, the control vector is read and its default "
+                                   "changed only from a loopback client naming this machine; start "
+                                   "the server with --api-key to reach it from elsewhere");
         ApiError e;
         e.status  = 403;
         e.type    = "permission_error";
@@ -275,11 +280,17 @@ HttpResponse Server::handle_control_vectors(const HttpRequest& req) {
     const auto bad = [&](const std::string& why) {
         return fail(400, "invalid_request_error", why);
     };
-    if (opt_.api_key.empty() && !local_operator(req))
+    if (!has_admin_access(req)) {
+        if (req.method != "GET" && req.method != "HEAD")
+            return forbidden_admin(req,
+                                   "without --api-key, control vectors are read and changed only "
+                                   "from a loopback client naming this machine; start the server "
+                                   "with --api-key to reach them from elsewhere");
         return fail(403, "permission_error",
                     "without --api-key, control vectors are read and changed only from a "
                     "loopback client naming this machine; start the server with --api-key to "
                     "reach them from elsewhere");
+    }
     const Deps::ControlVectorSwitch& cv = deps_.control_vector;
     if (!cv.list)
         return fail(404, "not_found_error",
@@ -370,7 +381,8 @@ HttpResponse Server::handle_control_vectors(const HttpRequest& req) {
  * A separate route, not a /stats field: /stats is polled every second, while a stored session
  * changes on the scale of its idle thresholds (tens of seconds at the fastest), and the view that
  * reads this is usually off screen. */
-HttpResponse Server::handle_sessions(const HttpRequest&) {
+HttpResponse Server::handle_sessions(const HttpRequest& req) {
+    if (!has_readonly_access(req)) return forbidden_readonly(req);
     json o;
     std::vector<SessionStat> v;
     SessionOccupancy occ;
@@ -378,12 +390,13 @@ HttpResponse Server::handle_sessions(const HttpRequest&) {
 
     int64_t dev = 0, host = 0, bytes = 0;
     int64_t snaps = 0;
+    const bool show_labels = has_admin_access(req);
     json a = json::array();
     for (const SessionStat& s : v) {
         json e;
         e["id"]        = s.id;
         e["model"]     = s.model;
-        if (!s.label.empty()) e["label"] = s.label;
+        if (show_labels && !s.label.empty()) e["label"] = s.label;
         if (!s.lora.empty()) e["lora"] = s.lora;
         e["tokens"]    = s.n_tokens;
         e["bytes"]     = s.bytes;
@@ -473,12 +486,11 @@ HttpResponse Server::handle_session_release(const HttpRequest& req) {
 
     /* Releasing a session destroys another client's cached conversation: keyless, that is an
      * operator act, not something any page or client that reaches the port may do. */
-    if (opt_.api_key.empty() && !local_operator(req))
-        return error_response(
-            err_forbidden("without --api-key, sessions are released only from a loopback client "
-                          "naming this machine; start the server with --api-key to do it from "
-                          "elsewhere"),
-            req.peer);
+    if (!has_admin_access(req))
+        return forbidden_admin(req,
+                               "without --api-key, sessions are released only from a loopback "
+                               "client naming this machine; start the server with --api-key to do "
+                               "it from elsewhere");
 
     const std::string label = req.param("label");
     uint64_t id = 0;
@@ -546,7 +558,8 @@ HttpResponse Server::handle_session_release(const HttpRequest& req) {
     return HttpResponse::json_body(200, json_dump(o));
 }
 
-HttpResponse Server::handle_stats(const HttpRequest&) {
+HttpResponse Server::handle_stats(const HttpRequest& req) {
+    if (!has_readonly_access(req)) return forbidden_readonly(req);
     json o;
     o["model"]     = opt_.model_id;
     o["version"]   = opt_.version;
@@ -555,7 +568,10 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
      * dashboard's own control asks /admin/control-vector, which also reports this. */
     if (deps_.control_vector.json) {
         try {
-            o["control_vector"] = json::parse(deps_.control_vector.json());
+            json cv = json::parse(deps_.control_vector.json());
+            /* Strip filesystem path for non-admin read-only remote callers. */
+            if (!has_admin_access(req) && cv.is_object()) cv.erase("file");
+            o["control_vector"] = std::move(cv);
         } catch (const std::exception&) {
             /* A malformed snapshot is not worth failing /stats over; the field is omitted. */
         }
@@ -871,6 +887,7 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
  * `--debug-graph` (dump_graph_json shares its helpers), served from the running process. Static
  * after declare, so it is rendered once. */
 HttpResponse Server::handle_graph(const HttpRequest& req) {
+    if (!has_readonly_access(req)) return forbidden_readonly(req);
     if (!opt_.graph_json)
         return error_response(err_not_implemented(
             "the server was not given a declared graph; this build has no engine attached"),
@@ -882,7 +899,13 @@ HttpResponse Server::handle_graph(const HttpRequest& req) {
 }
 
 /* ================================================================== the page */
-HttpResponse Server::handle_dashboard(const HttpRequest&) { return dashboard_page(); }
+HttpResponse Server::handle_dashboard(const HttpRequest& req) {
+    /* On a keyed server the static HTML shell holds no data and prompts for the API key;
+     * keyless, the dashboard page follows the read-only observability guard. */
+    if (opt_.api_key.empty() && !local_operator_readonly(req))
+        return forbidden_readonly(req);
+    return dashboard_page();
+}
 
 HttpResponse dashboard_page() {
     HttpResponse r;

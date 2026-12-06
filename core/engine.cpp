@@ -6537,6 +6537,7 @@ int Engine::run_server() {
     o.port     = cfg_.port;
     o.api_key  = cfg_.api_key;
     o.local_hosts = cfg_.allow_hosts;
+    o.dashboard_readonly_remote = cfg_.dashboard_readonly_remote;
     o.trusted_proxies = cfg_.trusted_proxies;
     o.max_seqs = cfg_.effective_slot_seqs();
     o.max_ttc_seqs = cfg_.effective_max_ttc_seqs();

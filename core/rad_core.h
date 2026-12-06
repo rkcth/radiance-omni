@@ -1809,6 +1809,10 @@ struct Config {
      * through X-Forwarded-For. The vouched address names who the log and audit talk about --
      * it grants nothing: loopback, the Host name and the key stay the guards' whole world. */
     std::vector<std::string> trusted_proxies;
+    /* --dashboard-readonly-remote: opt-in read-only keyless dashboard and metrics access for
+     * private/local LAN peers (default false). Mutating /admin endpoints and host diagnostics
+     * remain strictly locked to loopback (local_operator) or --api-key. */
+    bool        dashboard_readonly_remote = false;
     /* --served-model-name: the id /v1/models lists, a response names when its request named none,
      * and the metrics carry. Empty takes the container's own name. A request may still name any
      * model: one model is loaded and every request is served by it. */

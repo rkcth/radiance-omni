@@ -412,11 +412,12 @@ TEST(the_boolean_flags_are_off_until_they_are_given) {
     CHECK(!d.profile_ops);
     CHECK(!d.live_view);
     CHECK(!d.checkpoint_draft_window);
+    CHECK(!d.dashboard_readonly_remote);
 
     Config c;
     CHECK_EQ(parse({ "--deterministic", "--no-prefix-cache", "--debug-placement",
                      "--checkpoint-draft-window", "--debug-accept-reference-kernels", "--profile-ops", "--live",
-                     "--proceed-with-incompatible-configuration" }, &c), RAD_OK);
+                     "--proceed-with-incompatible-configuration", "--dashboard-readonly-remote" }, &c), RAD_OK);
     CHECK(c.deterministic);
     CHECK(c.checkpoint_draft_window);
     CHECK(!c.prefix_cache);
@@ -425,6 +426,7 @@ TEST(the_boolean_flags_are_off_until_they_are_given) {
     CHECK(c.proceed_incompatible);
     CHECK(c.profile_ops);
     CHECK(c.live_view);
+    CHECK(c.dashboard_readonly_remote);
 }
 
 /* The graph dump implies the selection table: without the kernel chosen for each node, the graph

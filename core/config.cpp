@@ -442,6 +442,9 @@ static const Flag g_flags[] = {
     { "--trusted-proxy",      "CIDR",   "a network whose sockets may name the client behind them via\n"
     "                                    X-Forwarded-For, for the log; vouching changes attribution,\n"
     "                                    never access; repeatable" },
+    { "--dashboard-readonly-remote", nullptr, "allow read-only keyless access to dashboard and metrics routes\n"
+    "                                    from private/local LAN peers (GET/HEAD only, same-origin); all\n"
+    "                                    mutating /admin/* endpoints remain locked to loopback or --api-key" },
     { "--served-model-name",  "NAME",   "the model id /v1/models lists and responses carry; default the container's name" },
     { "--mm-max-patches",     "N",      "patches one encoder pass carries, and so the largest image (a patch is 16x16\n"
                                         "pixels). Default `auto`: 16384 when the container carries a vision tower (0 in a build\n"
@@ -1492,6 +1495,7 @@ int config_parse(int argc, char** argv, Config* c) {
             }
             c->trusted_proxies.emplace_back(v);
         }
+        else if (S("--dashboard-readonly-remote")) c->dashboard_readonly_remote = true;
         else if (S("--served-model-name")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             if (!*v) { RAD_ERR("--served-model-name takes a non-empty name"); return RAD_E_INVAL; }
@@ -2288,6 +2292,7 @@ const ShowRow kShow[] = {
           std::string o;
           for (const std::string& p : c.trusted_proxies) o += (o.empty() ? "" : ",") + p;
           return o.empty() ? std::string("no socket vouches for a caller") : o; } },
+    { "--dashboard-readonly-remote", [](const Config& c) { return onoff(c.dashboard_readonly_remote); } },
     { "--served-model-name",  [](const Config& c) { return or_none(c.served_model_name, "the container's name"); } },
     { "--mm-max-patches",     [](const Config& c) { return c.mm_max_patches < 0 ? std::string("auto") : num(c.mm_max_patches); } },
     { "--mm-encoder-cache-mib", [](const Config& c) { return c.mm_encoder_cache_mib == 0 ? std::string("off") : num(c.mm_encoder_cache_mib) + " MiB"; } },

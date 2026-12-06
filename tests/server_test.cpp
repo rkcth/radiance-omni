@@ -3150,13 +3150,16 @@ TEST(the_models_root_path_follows_the_key) {
     CHECK_EQ(json::parse(f.srv->router().dispatch(local).body)["data"][0]
                  .value("root", std::string()),
              std::string("/models/m.rad"));
-    /* Keyed. The gate ran before the router, so the caller is admitted whoever dialled them;
-     * in-process dispatch stands in for the gate here, and `remote` now reads its path. */
+    /* Keyed. The gate ran before the router and marked `authenticated = true` for a valid key;
+     * an unauthenticated remote request still sees `root` stripped even if it reached the router. */
     Fixture k(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
         o.model_path = "/models/m.rad";
         o.api_key = "k";
     } });
-    CHECK_EQ(json::parse(k.srv->router().dispatch(remote).body)["data"][0]
+    CHECK(!json::parse(k.srv->router().dispatch(remote).body)["data"][0].contains("root"));
+    HttpRequest authed = remote;
+    authed.authenticated = true;
+    CHECK_EQ(json::parse(k.srv->router().dispatch(authed).body)["data"][0]
                  .value("root", std::string()),
              std::string("/models/m.rad"));
 }
@@ -3500,11 +3503,12 @@ TEST(diagnostics_without_a_key_answers_loopback_only) {
     o.diagnostics_json = [] { return std::string(R"({"findings":[]})"); };
     Server srv(d, o);
     auto from = [](Server& s, const char* peer, const char* host = nullptr,
-                   const char* origin = nullptr) {
+                   const char* origin = nullptr, bool authenticated = false) {
         HttpRequest q;
         q.path = "/diagnostics";
         q.peer = peer;
         q.raw_peer = peer;
+        q.authenticated = authenticated;
         if (host) q.headers["Host"] = host;
         if (origin) q.headers["Origin"] = origin;
         return s.router().dispatch(q).status;
@@ -3535,7 +3539,8 @@ TEST(diagnostics_without_a_key_answers_loopback_only) {
     ServerOptions ok = o;
     ok.api_key = "k";
     Server keyed(d, ok);
-    CHECK_EQ(from(keyed, "192.168.1.20:50122", "api.example.com"), 200);
+    CHECK_EQ(from(keyed, "192.168.1.20:50122", "api.example.com", nullptr, false), 403);
+    CHECK_EQ(from(keyed, "192.168.1.20:50122", "api.example.com", nullptr, true), 200);
 }
 
 /* Destroying cache is an operator act: without a key, session release and prefix-cache reset
@@ -3550,22 +3555,24 @@ TEST(state_changing_routes_without_a_key_answer_the_machine_only) {
     ServerOptions o;
     o.model_id = "test-model";
     Server srv(d, o);
-    auto del = [](Server& s, const char* peer, const char* host) {
+    auto del = [](Server& s, const char* peer, const char* host, bool authenticated = false) {
         HttpRequest q;
         q.method = "DELETE";
         q.path = "/sessions";
         q.query["label"] = "conv-1";
         q.peer = peer;
         q.raw_peer = peer;
+        q.authenticated = authenticated;
         if (host) q.headers["Host"] = host;
         return s.router().dispatch(q).status;
     };
-    auto reset = [](Server& s, const char* peer, const char* host) {
+    auto reset = [](Server& s, const char* peer, const char* host, bool authenticated = false) {
         HttpRequest q;
         q.method = "POST";
         q.path = "/reset_prefix_cache";
         q.peer = peer;
         q.raw_peer = peer;
+        q.authenticated = authenticated;
         if (host) q.headers["Host"] = host;
         return s.router().dispatch(q).status;
     };
@@ -3582,8 +3589,10 @@ TEST(state_changing_routes_without_a_key_answer_the_machine_only) {
     ServerOptions ok = o;
     ok.api_key = "k";
     Server keyed(d, ok);
-    CHECK_EQ(del(keyed, "192.168.1.20:50122", "api.example.com"), 501);
-    CHECK_EQ(reset(keyed, "192.168.1.20:50122", "api.example.com"), 501);
+    CHECK_EQ(del(keyed, "192.168.1.20:50122", "api.example.com", false), 403);
+    CHECK_EQ(reset(keyed, "192.168.1.20:50122", "api.example.com", false), 403);
+    CHECK_EQ(del(keyed, "192.168.1.20:50122", "api.example.com", true), 501);
+    CHECK_EQ(reset(keyed, "192.168.1.20:50122", "api.example.com", true), 501);
 }
 
 TEST(tokenize_takes_a_prompt_or_messages_and_never_both) {
@@ -9554,6 +9563,261 @@ TEST(cast_guard1_oai_request_tool_and_schema_suppression) {
         REQUIRE_EQ(f2.sched.seen.size(), 2u);
         CHECK(!f2.sched.seen[1].cast_suppress_steer);
         CHECK_EQ(f2.sched.seen[1].cast_continued_text, std::string("```python\n"));
+    }
+}
+
+TEST(local_operator_readonly_enforces_lan_method_and_csrf_guards) {
+    auto ask = [](const char* method, const char* raw_peer, bool ro_enabled,
+                  const char* host = "192.168.1.10:8000", const char* origin = nullptr,
+                  const char* sec_fetch_site = nullptr, const char* xff = nullptr) {
+        HttpRequest q;
+        q.method = method;
+        q.raw_peer = raw_peer;
+        q.peer = raw_peer;
+        if (host) q.headers["Host"] = host;
+        if (origin) q.headers["Origin"] = origin;
+        if (sec_fetch_site) q.headers["Sec-Fetch-Site"] = sec_fetch_site;
+        if (xff) q.headers["X-Forwarded-For"] = xff;
+        return local_operator_readonly(q, "0.0.0.0", {}, ro_enabled);
+    };
+
+    /* Default OFF: private LAN is denied while loopback stays admitted. */
+    CHECK(!ask("GET", "192.168.1.50:50122", false));
+    CHECK(!ask("GET", "10.0.0.5:50122", false));
+    CHECK(ask("GET", "127.0.0.1:50122", false, "localhost:8000"));
+    CHECK(ask("GET", "", false, nullptr));
+
+    /* Enabled: all private/local IPv4, IPv4-mapped IPv6, and IPv6 ranges pass GET & HEAD. */
+    for (const char* peer : { "192.168.1.50:50122", "10.0.0.5:50122", "172.16.0.1:50122",
+                              "172.31.255.254:50122", "100.64.1.2:50122", "100.127.255.254:50122",
+                              "169.254.1.10:50122", "::ffff:192.168.1.50:50122",
+                              "::ffff:10.0.0.5:50122", "::ffff:100.64.1.2:50122",
+                              "fc00::1:50122", "fd00::1:50122", "fe80::1:50122",
+                              "fe80::1%eth0:50122", "[fd00::1]:50122", "fd00::1",
+                              "::ffff:192.168.1.50" }) {
+        CHECK(ask("GET", peer, true));
+        CHECK(ask("HEAD", peer, true));
+        /* Strict method separation: mutating methods never pass readonly. */
+        CHECK(!ask("POST", peer, true));
+        CHECK(!ask("PUT", peer, true));
+        CHECK(!ask("DELETE", peer, true));
+        CHECK(!ask("PATCH", peer, true));
+    }
+
+    /* Public, boundary-adjacent, multicast, unspecified, ambiguous IPv6, and malformed IPs are ALWAYS rejected. */
+    for (const char* peer : { "8.8.8.8:50122", "1.1.1.1:50122", "172.15.255.255:50122",
+                              "172.32.0.1:50122", "100.63.255.255:50122", "100.128.0.1:50122",
+                              "::ffff:8.8.8.8:50122", "2001:db8::1:50122", "2001:db8::1",
+                              "2606:4700::1:50122", "ff02::1:50122", ":::50122", "0.0.0.0:50122",
+                              "::1:1234", "192.168.1.50:99999", "not-an-ip:50122", "[fd00::1]bad" }) {
+        CHECK(!ask("GET", peer, true));
+    }
+    /* Bracketed IPv6 with short port is unambiguous and accepted. */
+    CHECK(ask("GET", "[::1]:1234", true));
+    CHECK(ask("GET", "[fd00::1]:1234", true));
+
+    /* DNS rebinding & localhost reverse-proxy Host validation on the LAN branch. */
+    CHECK(!ask("GET", "192.168.1.50:50122", true, "evil.test:8000", "http://evil.test:8000", "same-origin"));
+    CHECK(!ask("GET", "127.0.0.1:50122", true, "evil.test:8000", "http://evil.test:8000", "same-origin"));
+    CHECK(!ask("GET", "127.0.0.1:50122", true, "api.example.com"));
+    CHECK(!ask("GET", "192.168.1.50:50122", true, "8.8.8.8:8000"));
+    CHECK(!ask("GET", "192.168.1.50:50122", true, ".local:8000"));
+    CHECK(!ask("GET", "192.168.1.50:50122", true, nullptr));
+    CHECK(ask("GET", "192.168.1.50:50122", true, "gpu-box.local:8000"));
+    CHECK(ask("GET", "192.168.1.50:50122", true, "gpu.home.arpa:8000"));
+    CHECK(ask("GET", "192.168.1.50:50122", true, "[fd00::1]:8000"));
+    {
+        HttpRequest q;
+        q.method = "GET";
+        q.raw_peer = "192.168.1.50:50122";
+        q.headers["Host"] = "mybox.internal:8000";
+        CHECK(!local_operator_readonly(q, "0.0.0.0", {}, true));
+        CHECK(local_operator_readonly(q, "0.0.0.0", { "mybox.internal" }, true));
+    }
+
+    /* Never trust X-Forwarded-For (spoofed private XFF, proxied LAN peer, empty, or lowercase). */
+    CHECK(!ask("GET", "8.8.8.8:50122", true, "192.168.1.10:8000", nullptr, nullptr, "192.168.1.50"));
+    CHECK(!ask("GET", "192.168.1.50:50122", true, "192.168.1.10:8000", nullptr, nullptr, "8.8.8.8"));
+    CHECK(!ask("GET", "192.168.1.50:50122", true, "192.168.1.10:8000", nullptr, nullptr, ""));
+    CHECK(!ask("GET", "127.0.0.1:50122", true, "public.example:8000", nullptr, nullptr, "8.8.8.8"));
+    {
+        HttpRequest q;
+        q.method = "GET";
+        q.raw_peer = "192.168.1.50:50122";
+        q.headers["Host"] = "192.168.1.10:8000";
+        q.headers["x-forwarded-for"] = "203.0.113.7";
+        CHECK(!local_operator_readonly(q, "0.0.0.0", {}, true));
+        q.headers.clear();
+        q.headers["Host"] = "192.168.1.10:8000";
+        q.headers["forwarded"] = "for=203.0.113.7";
+        CHECK(!local_operator_readonly(q, "0.0.0.0", {}, true));
+    }
+
+    /* Cross-origin and cross-site Fetch Metadata protection. */
+    CHECK(ask("GET", "192.168.1.50:50122", true, "192.168.1.10:8000",
+              "http://192.168.1.10:8000", "same-origin"));
+    CHECK(ask("GET", "192.168.1.50:50122", true, "192.168.1.10:8000", nullptr, "none"));
+    CHECK(!ask("GET", "192.168.1.50:50122", true, "192.168.1.10:8000", "https://evil.example"));
+    CHECK(!ask("GET", "192.168.1.50:50122", true, "192.168.1.10:8000", "null"));
+    CHECK(!ask("GET", "192.168.1.50:50122", true, "192.168.1.10:8000", nullptr, "cross-site"));
+    CHECK(!ask("GET", "192.168.1.50:50122", true, "192.168.1.10:8000", nullptr, "Cross-Site"));
+    CHECK(!ask("GET", "192.168.1.50:50122", true, "192.168.1.10:8000", nullptr, "bogus"));
+}
+
+TEST(dashboard_readonly_remote_enforces_route_isolation_and_blocks_all_mutations) {
+    auto make_fixture = [](bool ro_remote, const std::string& api_key = "") {
+        return std::make_unique<Fixture>(Fixture::Tweak{ [ro_remote, api_key](ServerOptions& o, Deps& d) {
+            o.model_id = "test-model";
+            o.model_path = "/srv/secret/models/test.rad";
+            o.api_key = api_key;
+            o.dashboard_readonly_remote = ro_remote;
+            o.engine_info = R"({"container":"/srv/secret/models/test.rad","checkpoint_dir":"/srv/secret/ckpt","expert_stats":{"interval":10,"file":"/srv/secret/xstats.bin"},"control_vector":{"available":true,"file":"/srv/secret/cv.gguf"}})";
+            o.graph_json = [] { return std::string(R"({"order":[]})"); };
+            o.diagnostics_json = [] { return std::string(R"({"findings":[]})"); };
+            o.lora_load = [](const std::string&, const std::string&, std::string*) { return RAD_OK; };
+            o.lora_unload = [](const std::string&, std::string*, int*) { return RAD_OK; };
+            o.gen_lora_validate = [](const std::vector<std::pair<std::string, double>>&, std::string*) { return RAD_OK; };
+            d.save_prefix_cache = [](const std::string&, Deps::PrefixCacheSaveResult* out, std::string*) {
+                out->path = "/tmp/cache.radpc";
+                return RAD_OK;
+            };
+            d.control_vector.available = [] { return true; };
+            d.control_vector.get_default = [] { return false; };
+            d.control_vector.set_default = [](bool) {};
+            d.control_vector.json = [] {
+                return std::string(R"({"available":true,"default":false,"file":"/srv/secret/cv.gguf"})");
+            };
+            d.control_vector.list = [] { return std::string(R"({"slots":[]})"); };
+            d.control_vector.upload_path = [](const std::string&, const std::string&, const CvecTune&, std::string*) { return RAD_OK; };
+            d.control_vector.retune = [](const std::string&, const CvecTune&, std::string*) { return RAD_OK; };
+            d.control_vector.remove = [](const std::string&, std::string*) { return RAD_OK; };
+        } });
+    };
+
+    auto send = [](Fixture& f, const char* method, const char* path, const char* peer,
+                   const char* host = "192.168.1.10:8000", const char* body = "",
+                   const char* origin = nullptr, const char* sec_fetch_site = nullptr,
+                   bool authenticated = false) {
+        HttpRequest q;
+        q.method = method;
+        q.path = path;
+        q.body = body;
+        q.raw_peer = peer;
+        q.peer = peer;
+        q.authenticated = authenticated;
+        if (host) q.headers["Host"] = host;
+        if (origin) q.headers["Origin"] = origin;
+        if (sec_fetch_site) q.headers["Sec-Fetch-Site"] = sec_fetch_site;
+        if (body && *body) q.headers["Content-Type"] = "application/json";
+        return f.srv->router().dispatch(q);
+    };
+
+    /* 1. Default OFF: remote private-LAN GET to dashboard/metrics is rejected (403). */
+    {
+        auto f = make_fixture(false);
+        for (const char* path : { "/", "/dashboard", "/metrics", "/stats", "/sessions",
+                                  "/graph", "/server_info" }) {
+            CHECK_EQ(send(*f, "GET", path, "192.168.1.50:50122").status, 403);
+            CHECK_EQ(send(*f, "GET", path, "127.0.0.1:50122", "localhost:8000").status, 200);
+        }
+    }
+
+    /* 2. --dashboard-readonly-remote ON (keyless): */
+    {
+        auto f = make_fixture(true);
+        /* Private-LAN peers get 200 on dashboard UI & telemetry routes. */
+        for (const char* peer : { "192.168.1.50:50122", "10.0.0.5:50122", "100.64.1.2:50122",
+                                  "::ffff:192.168.1.50:50122", "fd00::1:50122", "fe80::1:50122" }) {
+            for (const char* path : { "/", "/dashboard", "/metrics", "/stats", "/sessions",
+                                      "/graph", "/server_info", "/health", "/v1/models" }) {
+                const HttpResponse r = send(*f, "GET", path, peer);
+                CHECK_EQ(r.status, 200);
+            }
+        }
+        /* Filesystem paths are stripped from telemetry responses for read-only remote callers. */
+        {
+            const json st = json::parse(send(*f, "GET", "/stats", "192.168.1.50:50122").body);
+            CHECK(st.contains("control_vector"));
+            CHECK(!st["control_vector"].contains("file"));
+
+            const json info = json::parse(send(*f, "GET", "/server_info", "192.168.1.50:50122").body);
+            CHECK_EQ(info["engine"].value("container", ""), std::string("test.rad"));
+            CHECK(!info["engine"].contains("checkpoint_dir"));
+            CHECK(!info["engine"]["expert_stats"].contains("file"));
+            CHECK(!info["engine"]["control_vector"].contains("file"));
+
+            const json models = json::parse(send(*f, "GET", "/v1/models", "192.168.1.50:50122").body);
+            CHECK(!models["data"][0].contains("root") || models["data"][0]["root"].get<std::string>().empty());
+        }
+
+        /* Public IPs get 403 on dashboard UI & telemetry routes. */
+        for (const char* peer : { "8.8.8.8:50122", "2001:db8::1:50122", "::ffff:8.8.8.8:50122" }) {
+            for (const char* path : { "/", "/dashboard", "/metrics", "/stats", "/sessions",
+                                      "/graph", "/server_info" }) {
+                CHECK_EQ(send(*f, "GET", path, peer).status, 403);
+            }
+        }
+
+        /* Private-LAN GET with foreign Origin or Sec-Fetch-Site: cross-site returns 403. */
+        for (const char* path : { "/", "/dashboard", "/metrics", "/stats", "/sessions",
+                                  "/graph", "/server_info" }) {
+            CHECK_EQ(send(*f, "GET", path, "192.168.1.50:50122", "192.168.1.10:8000", "",
+                          "https://evil.example").status, 403);
+            CHECK_EQ(send(*f, "GET", path, "192.168.1.50:50122", "192.168.1.10:8000", "",
+                          nullptr, "cross-site").status, 403);
+        }
+
+        /* Sensitive GET routes (/diagnostics, /admin/control-vector, /admin/control-vectors)
+         * remain strictly gated on full local_operator() (403 for private LAN). */
+        for (const char* path : { "/diagnostics", "/admin/control-vector", "/admin/control-vectors" }) {
+            CHECK_EQ(send(*f, "GET", path, "192.168.1.50:50122").status, 403);
+            CHECK_EQ(send(*f, "GET", path, "127.0.0.1:50122", "localhost:8000").status, 200);
+        }
+
+        /* Private-LAN POST/DELETE to EVERY mutating admin endpoint returns 403 with clear message. */
+        struct MutCase { const char* method; const char* path; const char* body; };
+        const MutCase muts[] = {
+            { "POST",   "/admin/prefix-cache/save",   "{}" },
+            { "POST",   "/admin/max-in-flight",       R"({"max_in_flight":2})" },
+            { "POST",   "/v1/load_lora_adapter",      R"({"lora_name":"a","lora_path":"/x"})" },
+            { "POST",   "/v1/unload_lora_adapter",    R"({"lora_name":"a"})" },
+            { "POST",   "/v1/loras/validate",         R"({"model":"test-model","loras":[{"name":"a","scale":1.0}]})" },
+            { "POST",   "/admin/control-vector",      R"({"enabled":true})" },
+            { "POST",   "/admin/control-vectors",     R"({"name":"s1","path":"/x"})" },
+            { "POST",   "/admin/control-vectors/s1",  R"({"strength":1.0})" },
+            { "DELETE", "/admin/control-vectors/s1",  "" },
+            { "DELETE", "/sessions",                  "" },
+            { "DELETE", "/sessions/conv-1",           "" },
+            { "POST",   "/reset_prefix_cache",        "" },
+        };
+        const std::string want_msg =
+            "read-only remote dashboard: mutating admin endpoints require loopback or --api-key";
+        for (const MutCase& mc : muts) {
+            const HttpResponse r = send(*f, mc.method, mc.path, "192.168.1.50:50122",
+                                        "192.168.1.10:8000", mc.body);
+            CHECK_EQ(r.status, 403);
+            CHECK(has(r.body, want_msg));
+            /* Loopback retains full admin access (not 403). */
+            const HttpResponse lo = send(*f, mc.method, mc.path, "127.0.0.1:50122",
+                                         "localhost:8000", mc.body);
+            CHECK(lo.status != 403);
+        }
+    }
+
+    /* 3. Keyed server with --dashboard-readonly-remote ON: valid --api-key retains full admin
+     * access, while unauthenticated private LAN gets read-only telemetry only. */
+    {
+        auto f = make_fixture(true, "secret-key");
+        CHECK_EQ(send(*f, "GET", "/stats", "192.168.1.50:50122", "192.168.1.10:8000", "",
+                      nullptr, nullptr, /*authenticated=*/false).status, 200);
+        CHECK_EQ(send(*f, "POST", "/admin/prefix-cache/save", "192.168.1.50:50122",
+                      "192.168.1.10:8000", "{}", nullptr, nullptr, /*authenticated=*/false).status, 403);
+        CHECK_EQ(send(*f, "POST", "/admin/prefix-cache/save", "192.168.1.50:50122",
+                      "192.168.1.10:8000", "{}", nullptr, nullptr, /*authenticated=*/true).status, 200);
+        CHECK_EQ(send(*f, "GET", "/diagnostics", "192.168.1.50:50122", "192.168.1.10:8000", "",
+                      nullptr, nullptr, /*authenticated=*/false).status, 403);
+        CHECK_EQ(send(*f, "GET", "/diagnostics", "192.168.1.50:50122", "192.168.1.10:8000", "",
+                      nullptr, nullptr, /*authenticated=*/true).status, 200);
     }
 }
 

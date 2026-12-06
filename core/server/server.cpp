@@ -71,6 +71,48 @@ bool Server::local_operator(const HttpRequest& req) const {
     return server::local_operator(req, opt_.host, opt_.local_hosts);
 }
 
+bool Server::local_operator_readonly(const HttpRequest& req) const {
+    return server::local_operator_readonly(req, opt_.host, opt_.local_hosts,
+                                           opt_.dashboard_readonly_remote);
+}
+
+bool Server::has_admin_access(const HttpRequest& req) const {
+    if (!opt_.api_key.empty())
+        return req.authenticated || req.raw_peer.empty();
+    return local_operator(req);
+}
+
+bool Server::has_readonly_access(const HttpRequest& req) const {
+    if (has_admin_access(req)) return true;
+    if (!opt_.api_key.empty() && !opt_.dashboard_readonly_remote) return false;
+    return local_operator_readonly(req);
+}
+
+HttpResponse Server::forbidden_admin(const HttpRequest& req, const char* default_msg) {
+    if (opt_.dashboard_readonly_remote) {
+        return error_response(
+            err_forbidden("read-only remote dashboard: mutating admin endpoints require "
+                          "loopback or --api-key"),
+            req.peer);
+    }
+    return error_response(err_forbidden(default_msg), req.peer);
+}
+
+HttpResponse Server::forbidden_readonly(const HttpRequest& req) {
+    if (opt_.dashboard_readonly_remote) {
+        return error_response(
+            err_forbidden("read-only remote dashboard requires a direct private/local LAN peer "
+                          "with GET/HEAD and no cross-origin or cross-site headers, or loopback / "
+                          "--api-key"),
+            req.peer);
+    }
+    return error_response(
+        err_forbidden("without --api-key, dashboard and metrics routes answer only a loopback "
+                      "client naming this machine; start with --api-key or "
+                      "--dashboard-readonly-remote for private LAN read-only access"),
+        req.peer);
+}
+
 Server::~Server() { stop(); }
 
 /* A sink may be freed only after the scheduler reports its request terminal, since
@@ -288,6 +330,8 @@ int Server::run() {
     t.max_queued = kSpareWorkers;
     t.api_key = opt_.api_key;
     t.cors = opt_.cors;
+    t.local_hosts = opt_.local_hosts;
+    t.dashboard_readonly_remote = opt_.dashboard_readonly_remote;
     t.read_timeout_s = opt_.read_timeout_s;
     t.write_timeout_s = opt_.write_timeout_s;
     t.keep_alive_timeout_s = opt_.keep_alive_timeout_s;
@@ -4383,7 +4427,7 @@ HttpResponse Server::handle_models(const HttpRequest& req) {
      * filesystem, and /v1/models is the first route a keyless scanner reaches. Keyless, it
      * belongs to the operator alone, the rule /diagnostics and the LoRA admin follow; with a
      * key, everyone who can pay the key already owns this model's card. */
-    if (!opt_.api_key.empty() || local_operator(req)) c.root = opt_.model_path;
+    if (has_admin_access(req)) c.root = opt_.model_path;
     /* No capabilities member to strip here: capabilities() carries no expert_stats. The engine
      * reports that path in its own info blob, and the splice at /server_info screens it for
      * keyless strangers (admin.cpp, handle_server_info) -- the live guard, this is the map. */
@@ -4416,8 +4460,11 @@ HttpResponse Server::handle_validate_loras(const HttpRequest& req) {
         error.type = type;
         return error_response(error, req.peer);
     };
-    if (opt_.api_key.empty() && !local_operator(req))
+    if (!has_admin_access(req)) {
+        if (opt_.dashboard_readonly_remote)
+            return forbidden_admin(req, "adapter validation requires operator access");
         return fail("loras", "adapter validation requires operator access", 403, "permission_error");
+    }
 
     bool over = false, deep = false;
     const json body = parse_json_bounded(req.body, 0, &over, &deep);
@@ -4482,15 +4529,15 @@ HttpResponse Server::handle_lora_admin(const HttpRequest& req, bool load) {
     if (!opt_.lora_load || !opt_.lora_unload)
         return fail(404, "not_found_error", "this server was started without runtime LoRA (--lora or "
                                             "--max-loras)");
-    if (opt_.api_key.empty() && !local_operator(req))
+    if (!has_admin_access(req))
         /* A cross-origin browser counts as neither loopback nor local: the victim's own browser
          * is loopback to this port, and that is exactly how a hostile page would reach here —
          * under DNS rebinding it even arrives with a matching Host unless the Host names the
          * loopback, and through a localhost proxy every remote client does. Reading a path on
          * this machine is a local operator's act. */
-        return fail(403, "permission_error", "loading an adapter reads a path on this machine, and a "
-                                             "server started without --api-key takes it only from a "
-                                             "loopback client naming this machine");
+        return forbidden_admin(req, "loading an adapter reads a path on this machine, and a "
+                                    "server started without --api-key takes it only from a "
+                                    "loopback client naming this machine");
     /* Bounded like a generation body: this parses client text the same way, and a deep bracket
      * nest would overflow this worker's stack when the tree is torn down. */
     bool over = false, deep = false;
@@ -4534,7 +4581,8 @@ HttpResponse Server::handle_lora_admin(const HttpRequest& req, bool load) {
                                               { "action", load ? "loaded" : "unloaded" } }.dump());
 }
 
-HttpResponse Server::handle_metrics(const HttpRequest&) {
+HttpResponse Server::handle_metrics(const HttpRequest& req) {
+    if (!has_readonly_access(req)) return forbidden_readonly(req);
     if (deps_.sched) metrics_.sample(deps_.sched->metrics());
     if (deps_.handoff.stats) metrics_.sample_handoff(deps_.handoff.stats());
     metrics_.set_queue_depth(in_flight_.load(std::memory_order_relaxed));

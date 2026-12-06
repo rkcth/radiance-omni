@@ -1024,4 +1024,35 @@ TEST(api_key_gate_sets_authenticated_on_exempt_routes_only_with_valid_key) {
     th.join();
 }
 
+TEST(dashboard_readonly_remote_over_keyed_transport_allows_reads_and_blocks_admin_and_csrf) {
+    LiveServer s(4, 4, [](ServerOptions& o) {
+        o.api_key = "k";
+        o.dashboard_readonly_remote = true;
+        o.diagnostics_json = [] { return std::string(R"({"findings":[]})"); };
+    });
+    REQUIRE(s.srv->port() > 0);
+    auto ask = [&](const std::string& req) { return ::ask(s, req); };
+
+    /* Keyless loopback/private-LAN GET to read-only telemetry passes the transport gate. */
+    CHECK_EQ(ask("GET /stats HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").status, 200);
+    CHECK_EQ(ask("GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").status, 200);
+    CHECK_EQ(ask("GET /server_info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").status, 200);
+    /* Cross-origin / cross-site / duplicate Sec-Fetch-Site / DNS rebinding / proxy headers are refused. */
+    CHECK_EQ(ask("GET /stats HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n").status, 401);
+    CHECK_EQ(ask("GET /stats HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: cross-site\r\n\r\n").status, 401);
+    CHECK_EQ(ask("GET /stats HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\n\r\n").status, 400);
+    CHECK_EQ(ask("GET /stats HTTP/1.1\r\nHost: evil.test:8000\r\nSec-Fetch-Site: same-origin\r\n\r\n").status, 401);
+    CHECK_EQ(ask("GET /stats HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: \r\nX-Forwarded-For: 203.0.113.7\r\n\r\n").status, 401);
+    /* Model-waking /load and /version stay behind --api-key even with --dashboard-readonly-remote. */
+    CHECK_EQ(ask("GET /load HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").status, 401);
+    CHECK_EQ(ask("GET /version HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").status, 401);
+    /* Sensitive GET /diagnostics and mutating /admin routes STILL require the API key (401 without key). */
+    CHECK_EQ(ask("GET /diagnostics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").status, 401);
+    CHECK_EQ(ask("POST /admin/max-in-flight HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 19\r\n\r\n{\"max_in_flight\":2}").status, 401);
+    CHECK_EQ(ask("POST /reset_prefix_cache HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n").status, 401);
+    /* With valid API key, full admin & diagnostics remain accessible. */
+    CHECK_EQ(ask("GET /diagnostics HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer k\r\n\r\n").status, 200);
+    CHECK_EQ(ask("POST /admin/max-in-flight HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer k\r\nContent-Type: application/json\r\nContent-Length: 19\r\n\r\n{\"max_in_flight\":2}").status, 200);
+}
+
 RAD_TEST_MAIN()

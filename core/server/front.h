@@ -230,6 +230,12 @@ public:
     /* The caller-side view of the rule: a wired rule decides; no rule at all (the front used
      * without fleet wiring, as in its own tests) trusts the caller. */
     bool caller_is_operator(const HttpRequest& q) const { return !operator_rule_ || operator_rule_(q); }
+    /* Read-only observability rule for dashboard/metrics/history routes. Wired by Fleet to
+     * Fleet::readonly_operator_ok; when unwired, falls back to server::local_operator_readonly. */
+    void set_readonly_operator_rule(std::function<bool(const HttpRequest&)> f) {
+        readonly_operator_rule_ = std::move(f);
+    }
+    bool caller_is_readonly_operator(const HttpRequest& q) const;
 
 private:
     struct Entry {
@@ -317,6 +323,7 @@ private:
     std::atomic<bool>     stopping_{false};
     std::function<void(const std::string&)>        demand_;
     std::function<bool(const HttpRequest&)>        operator_rule_;
+    std::function<bool(const HttpRequest&)>        readonly_operator_rule_;
     std::function<std::string(const std::string&)> describe_;
     std::function<std::string()>                   fleet_metrics_;
 
