@@ -417,6 +417,9 @@ public:
      * Zero when the plugin declared none. */
     rad_buf    score_hidden = 0;
     rad_weight score_table  = 0;
+    /* Opt-in --multilingual-guard: the trunk's final pre-lm_head hidden buffer (kept live through
+     * the end of the step only when --multilingual-guard is configured; 0 otherwise). */
+    rad_buf    logits_hidden_buf = 0;
     /* The step's pooled vectors (rad_declare_pooled): set only by an embedding program, which has
      * no logits buffer. */
     rad_buf pooled_buf = 0;
@@ -1487,6 +1490,11 @@ struct Config {
      * the vector by name sees no extra entry. A client that can only choose a model sends nothing
      * else, and a gateway can allow or refuse the name. Needs --control-vector off or on. */
     std::string control_vector_variant;
+
+    /* --multilingual-guard PATH: opt-in HATS v3 Zero-KL Gated Rank-2 Margin multilingual vocab
+     * guard binary (e.g. qwen4_multilingual_guard_v1.bin). Empty (default) disables the guard
+     * completely with 0% overhead and 100% bit-identical stock execution. */
+    std::string multilingual_guard;
 
     /* --max-ttc-seqs N: lightweight decode slot pool ceiling decoupled from --max-num-seqs so
      * parallel KV-shared TTC branches do not multiply prompt KV cache reservations. 0 = auto

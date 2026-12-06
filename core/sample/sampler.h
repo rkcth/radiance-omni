@@ -85,6 +85,7 @@
 #include "../rad_core.h"
 #include "grammar.h"
 #include "host_ref.h"
+#include "multilingual_guard.h"
 #include "vocab_view.h"
 
 #include <memory>
@@ -136,6 +137,10 @@ struct SamplerConfig {
     /* --draft-verify traversal: `mtp_trav_verify` replaces the row-wise verify behind the pick
      * (needs draft_coupling) and a per-row topology plane rides with the state plane. */
     bool    draft_verify_traversal = false;
+    /* --multilingual-guard: allocate dedicated top-K probe and sparse logit-bias staging for
+     * the opt-in Zero-KL Gated Rank-2 Margin multilingual guard. Off by default (zero allocs). */
+    bool    multilingual_guard       = false;
+    int32_t multilingual_guard_top_k = 64;
 };
 
 /* ================================================================== the driver */
@@ -276,6 +281,31 @@ public:
      * RAD_E_FULL if `n_entries > bias_cap()`. */
     int apply_logit_bias(RadCtx* c, rad_buf logits, int64_t n_rows,
                          const int32_t* row_col_pairs, const float* vals, int64_t n_entries);
+    /* Opt-in --multilingual-guard helpers (allocated only when SamplerConfig::multilingual_guard
+     * is true; zero overhead when false). */
+    bool has_mguard_probe() const {
+        return mguard_ && op_topk_ != RAD_NULL_HANDLE &&
+               (!vocab_parallel() || (op_allgather_ != RAD_NULL_HANDLE && op_merge_ != RAD_NULL_HANDLE)) &&
+               mguard_params_stage_ != nullptr && mguard_ci_stage_ != nullptr &&
+               mguard_cv_stage_ != nullptr;
+    }
+    bool has_mguard_logit_bias() const {
+        return mguard_ && op_logit_bias_ != RAD_NULL_HANDLE &&
+               buf_mguard_bias_idx_ != RAD_NULL_HANDLE && buf_mguard_bias_val_ != RAD_NULL_HANDLE &&
+               mguard_bias_idx_stage_ != nullptr && mguard_bias_val_stage_ != nullptr;
+    }
+    int64_t mguard_k() const { return mguard_k_; }
+    int64_t mguard_bias_cap() const { return mguard_bias_cap_; }
+    /* Probe global raw top-`k` `(token_id, raw_logit)` pairs for rows with `row_active[m] != 0`
+     * ahead of `Sampler::run`, reusing the already-declared `sample_topk` (+ allgather/merge
+     * under vocab parallelism). Writes `[n_rows, k]` into `out_ids`/`out_vals` for active rows. */
+    int probe_raw_topk(RadCtx* c, rad_buf logits, int64_t n_rows,
+                       const uint8_t* row_active, int32_t k,
+                       int32_t* out_ids, float* out_vals);
+    /* Upload sparse multilingual-guard biases using dedicated staging so it never races with
+     * `apply_logit_bias` (think_exit) on the same step. */
+    int apply_mguard_logit_bias(RadCtx* c, rad_buf logits, int64_t n_rows,
+                                const int32_t* row_col_pairs, const float* vals, int64_t n_entries);
     const SamplerConfig& config() const { return cfg_; }
 
     /* The rows the last build_step or build_greedy staged, as `run` uploads them; lets the
@@ -449,6 +479,18 @@ private:
     int32_t*            bias_idx_stage_ = nullptr; /* [rows, 2] pinned staging for sample_logit_bias */
     float*              bias_val_stage_ = nullptr; /* [rows] pinned staging for sample_logit_bias */
     int64_t             bias_cap_       = 0;
+
+    /* Opt-in --multilingual-guard staging (only allocated when cfg_.multilingual_guard is true). */
+    bool                mguard_                = false;
+    int64_t             mguard_k_              = 0;
+    int64_t             mguard_bias_cap_       = 0;
+    rad_buf             buf_mguard_bias_idx_   = RAD_NULL_HANDLE;
+    rad_buf             buf_mguard_bias_val_   = RAD_NULL_HANDLE;
+    DeviceSampleParams* mguard_params_stage_   = nullptr;
+    int32_t*            mguard_ci_stage_       = nullptr;
+    float*              mguard_cv_stage_       = nullptr;
+    int32_t*            mguard_bias_idx_stage_ = nullptr;
+    float*              mguard_bias_val_stage_ = nullptr;
 
     int64_t mask_words_ = 0;      /* words for this rank's shard; what the mask op indexes */
     int64_t n_seq_      = 0;
