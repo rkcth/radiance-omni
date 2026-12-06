@@ -266,6 +266,15 @@ TEST(cli_yaml_rad_yaml_and_env_kill_switches) {
         REQUIRE_EQ(fc4.models.size(), (size_t)1);
         CHECK(!fc4.models[0].cfg.omni_defaults);
         CHECK(!fc4.models[0].cfg.defer_think_grammar);
+
+        /* Symmetric contradictory flags in yaml_from_args() BOTH fail fleet::parse() */
+        Argv a5({ "rad-yaml", "--model", "/m/q4.rad", "--omni-defaults", "true", "--no-omni-defaults" });
+        fleet::FleetConfig fc5;
+        CHECK_EQ(fleet::parse(fleet::yaml_from_args(a5.argc(), a5.argv.data()), "y5.yaml", &fc5), RAD_E_INVAL);
+
+        Argv a6({ "rad-yaml", "--model", "/m/q4.rad", "--no-omni-defaults", "--omni-defaults", "true" });
+        fleet::FleetConfig fc6;
+        CHECK_EQ(fleet::parse(fleet::yaml_from_args(a6.argc(), a6.argv.data()), "y6.yaml", &fc6), RAD_E_INVAL);
     }
     /* YAML defaults: vs models.<id>: override precedence + refusal of no-* aliases in YAML */
     {
@@ -454,6 +463,12 @@ TEST(qwen4_serial_mtp_auto_policy_and_overrides) {
         CHECK_EQ(c.n_spec, -1);
         CHECK(!c.draft_suffix);
         CHECK_EQ(c.draft_suffix_max, 7);
+        REQUIRE(rd.find("num-speculative-tokens") != nullptr);
+        REQUIRE(rd.find("draft-suffix") != nullptr);
+        REQUIRE(rd.find("draft-suffix-max") != nullptr);
+        CHECK_EQ(rd.find("num-speculative-tokens")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd.find("draft-suffix")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd.find("draft-suffix-max")->source, omni::DefaultSource::OptOut);
     }
     /* Strict user-override protection: ANY explicit drafting knob prevents mutating other fields */
     {
@@ -594,6 +609,7 @@ TEST(qwen4_serial_mtp_auto_policy_and_overrides) {
         omni::ResolvedDefaults rd_kld;
         omni::resolve_auto_defaults(mtp_ctx, &c_kld, &rd_kld, empty_env);
         CHECK(!c_kld.draft_suffix);
+        CHECK_EQ(rd_kld.effective_n_spec, 0);
         REQUIRE(rd_kld.find("num-speculative-tokens") != nullptr);
         CHECK_EQ(rd_kld.find("num-speculative-tokens")->value, std::string("0"));
         CHECK_EQ(rd_kld.find("num-speculative-tokens")->source, omni::DefaultSource::BaseDefault);
@@ -718,6 +734,16 @@ TEST(lossless_env_reflection_hw_gates_and_no_lossy_defaults) {
         omni::resolve_auto_defaults(df2_ctx, &c_ngram, &rd_ngram, map_env({}));
         CHECK(rd_ngram.find("df2-act-q") == nullptr);
         CHECK(rd_ngram.find("df2-repl") == nullptr);
+
+        /* Inactive on a drafterless model even if --draft-coupling on --num-speculative-tokens 2 */
+        auto nodraft_ctx = df2_ctx;
+        nodraft_ctx.has_dflash2       = false;
+        nodraft_ctx.probe.draft_depth = 0;
+        Config c_nodraft;
+        REQUIRE_EQ(parse_cli({ "--draft-coupling", "on", "--num-speculative-tokens", "2" }, &c_nodraft), RAD_OK);
+        omni::ResolvedDefaults rd_nodraft;
+        omni::resolve_auto_defaults(nodraft_ctx, &c_nodraft, &rd_nodraft, map_env({}));
+        CHECK(rd_nodraft.find("spechub-chain") == nullptr);
     }
 
     /* Exact kernel env parsing parity for non-"0"/"1" values & logical-AND WREAD+WRITE_READ */
@@ -756,17 +782,56 @@ TEST(lossless_env_reflection_hw_gates_and_no_lossy_defaults) {
         REQUIRE(rd_empty.find("tier-throttle") != nullptr);
         CHECK_EQ(rd_empty.find("tier-throttle")->value, std::string("off"));
 
-        /* E4M3 HC: hc-wread IS active, and RADIANCE_HC_WREAD=1 + RADIANCE_HC_WRITE_READ=0 disables it */
-        auto e4m3_ctx = df2_ctx;
-        e4m3_ctx.hc_dtype = omni::HcDtype::E4m3;
-        omni::ResolvedDefaults rd_e4m3;
-        omni::resolve_auto_defaults(e4m3_ctx, &c, &rd_e4m3, map_env({
+        /* E4M3 HC: hc-wread IS active on TP=1 (non-AR path), and RADIANCE_HC_WREAD=1 +
+         * RADIANCE_HC_WRITE_READ=0 disables it; PREEMPTED by ar_hc_write at TP=2 and exact TP=4! */
+        auto e4m3_tp1 = df2_ctx;
+        e4m3_tp1.tp       = 1;
+        e4m3_tp1.hc_dtype = omni::HcDtype::E4m3;
+        omni::ResolvedDefaults rd_e4m3_on;
+        omni::resolve_auto_defaults(e4m3_tp1, &c, &rd_e4m3_on, map_env({}));
+        REQUIRE(rd_e4m3_on.find("hc-wread") != nullptr);
+        CHECK_EQ(rd_e4m3_on.find("hc-wread")->value, std::string("on"));
+        CHECK_EQ(rd_e4m3_on.find("hc-wread")->source, omni::DefaultSource::DefaultOn);
+
+        omni::ResolvedDefaults rd_e4m3_off;
+        omni::resolve_auto_defaults(e4m3_tp1, &c, &rd_e4m3_off, map_env({
             { "RADIANCE_HC_WREAD", "1" },
             { "RADIANCE_HC_WRITE_READ", "0" },
         }));
-        REQUIRE(rd_e4m3.find("hc-wread") != nullptr);
-        CHECK_EQ(rd_e4m3.find("hc-wread")->value, std::string("off"));
-        CHECK_EQ(rd_e4m3.find("hc-wread")->source, omni::DefaultSource::OptOut);
+        REQUIRE(rd_e4m3_off.find("hc-wread") != nullptr);
+        CHECK_EQ(rd_e4m3_off.find("hc-wread")->value, std::string("off"));
+        CHECK_EQ(rd_e4m3_off.find("hc-wread")->source, omni::DefaultSource::OptOut);
+
+        /* TP=2: ar_hc_write unconditionally preempts hc_write_read (absent unset, off if env set) */
+        auto e4m3_tp2 = e4m3_tp1;
+        e4m3_tp2.tp = 2;
+        omni::ResolvedDefaults rd_tp2_unset, rd_tp2_env;
+        omni::resolve_auto_defaults(e4m3_tp2, &c, &rd_tp2_unset, map_env({}));
+        CHECK(rd_tp2_unset.find("hc-wread") == nullptr);
+        omni::resolve_auto_defaults(e4m3_tp2, &c, &rd_tp2_env, map_env({ { "RADIANCE_HC_WREAD", "1" } }));
+        REQUIRE(rd_tp2_env.find("hc-wread") != nullptr);
+        CHECK_EQ(rd_tp2_env.find("hc-wread")->value, std::string("off"));
+        CHECK_EQ(rd_tp2_env.find("hc-wread")->base_value, std::string("off"));
+
+        /* TP=4 exact: ar_hc_write_4rank preempts hc_write_read; TP=4 wht6 does NOT preempt */
+        auto e4m3_tp4 = e4m3_tp1;
+        e4m3_tp4.tp = 4;
+        omni::ResolvedDefaults rd_tp4_exact;
+        omni::resolve_auto_defaults(e4m3_tp4, &c, &rd_tp4_exact, map_env({}));
+        CHECK(rd_tp4_exact.find("hc-wread") == nullptr);
+        Config c_wht6;
+        REQUIRE_EQ(parse_cli({ "--tp-wire", "wht6" }, &c_wht6), RAD_OK);
+        omni::ResolvedDefaults rd_tp4_wht6;
+        omni::resolve_auto_defaults(e4m3_tp4, &c_wht6, &rd_tp4_wht6, map_env({}));
+        REQUIRE(rd_tp4_wht6.find("hc-wread") != nullptr);
+        CHECK_EQ(rd_tp4_wht6.find("hc-wread")->value, std::string("on"));
+
+        /* Calibration mode disables wfuse even on TP=1 E4M3 HC */
+        Config c_cal;
+        REQUIRE_EQ(parse_cli({ "--calib-corpus", "/tmp/c.jsonl", "--calib-dir", "/tmp/d" }, &c_cal), RAD_OK);
+        omni::ResolvedDefaults rd_tp1_cal;
+        omni::resolve_auto_defaults(e4m3_tp1, &c_cal, &rd_tp1_cal, map_env({}));
+        CHECK(rd_tp1_cal.find("hc-wread") == nullptr);
 
         /* HcDtype::Unknown -> never falsely classified as E4M3 or BF16 */
         auto unk_ctx = df2_ctx;

@@ -1815,7 +1815,6 @@ int Engine::declare() {
                             break;
                         }
                     }
-                    break;
                 }
             }
         }
@@ -1841,7 +1840,8 @@ int Engine::declare() {
                     const bool scheme_ok = rad_enc_is(&enc, "affine") || rad_enc_is(&enc, "trellis");
                     const bool rot_ok    = std::strncmp(enc.transform, "fwht", 4) == 0;
                     return scheme_ok && rot_ok && enc.n_planes >= 2 &&
-                           rad_enc_plane(&enc, "scale") != nullptr;
+                           rad_enc_plane(&enc, "scale") != nullptr &&
+                           rad_enc_plane(&enc, "zero") == nullptr;
                 };
                 for (const char* fc_name : { "dflash.fc.weight", "draft.fc.weight" }) {
                     if (side_) {

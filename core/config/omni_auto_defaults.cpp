@@ -380,6 +380,11 @@ void resolve_qwen4_serial_mtp(const AutoPolicyContext& ctx,
             e.source            = DefaultSource::AutoModel;
             e.reason            = "avoids M=8 tile tie-break on Qwen4 serial MTP (8/8 bit-exact)";
             e.changed_from_base = true;
+        } else if (master_disabled && !mode_blocks_suffix && !user_configured_drafting) {
+            e.value             = std::to_string(cfg->draft_suffix_max);
+            e.source            = DefaultSource::OptOut;
+            e.reason            = "disabled via --no-omni-defaults";
+            e.changed_from_base = false;
         } else {
             e.value             = std::to_string(cfg->draft_suffix_max);
             e.source            = DefaultSource::BaseDefault;
@@ -456,10 +461,13 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
                                     const Config& cfg,
                                     const EnvLookup& env_fn,
                                     ResolvedDefaults* out) {
-    const int eff_spec = cfg.n_spec >= 0 ? cfg.n_spec
-                                         : (ctx.probe.draft_depth > 0 ? ctx.probe.draft_depth : 0);
+    const int eff_spec = (cfg.kld() || cfg.calib())
+                             ? 0
+                             : (cfg.n_spec >= 0 ? cfg.n_spec
+                                                : (ctx.probe.draft_depth > 0 ? ctx.probe.draft_depth : 0));
     const bool backend_is_aql = (ctx.device_backend == "aql");
     const bool is_rdna4       = is_rdna4_arch(ctx.gpu_arch);
+    const bool has_drafter    = ctx.has_dflash2 || (ctx.probe.draft_depth > 0);
     const bool df2_active     = ctx.has_dflash2 && eff_spec > 0 && cfg.spec_ngram == 0 &&
                                 !cfg.kld() && !cfg.calib();
 
@@ -540,9 +548,10 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
     }
 
     /* 5. Chained spechub kernels (plugin/spechub/exports.cpp:12,56: declared ONLY under
-     * --draft-coupling on with active speculation and AQL chaining) */
+     * --draft-coupling on with an active drafter, active speculation, and AQL chaining) */
     const bool spechub_eligible = backend_is_aql && aql_chain_active && ctx.has_spechub_device &&
-                                  cfg.draft_coupling && eff_spec > 0 && cfg.spec_ngram == 0;
+                                  cfg.draft_coupling && has_drafter && eff_spec > 0 &&
+                                  cfg.spec_ngram == 0;
     record_gated_exact_zero_default_on(
         "spechub-chain", "RADIANCE_SPECHUB_CHAIN", "RADIANCE_SPECHUB_CHAIN=0",
         "chained spechub coupling/verify ops on AQL (bit-exact)",
@@ -659,14 +668,18 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
         out->entries.push_back(std::move(e));
     }
 
-    /* RADIANCE_HC_WREAD / RADIANCE_HC_WRITE_READ (arch/common/rad_block_hc.h:434-438):
-     * Runs ONLY when mix_e4m3 is active AND hc_write_read kernel is available; disabled if
-     * EITHER RADIANCE_HC_WREAD=="0" OR RADIANCE_HC_WRITE_READ=="0" (logical AND). */
+    /* RADIANCE_HC_WREAD / RADIANCE_HC_WRITE_READ (arch/common/rad_block_hc.h:434-438,
+     * arch/qwen4exp_fp8/qwen4exp_fp8.cpp:2273-2285):
+     * Runs ONLY when mix_e4m3 is active, hc_write_read kernel is available, not in calibration,
+     * and AR-write (ar_hc_write at TP=2 or ar_hc_write_4rank at exact TP=4) does NOT preempt the
+     * non-AR defer path. Disabled if EITHER RADIANCE_HC_WREAD=="0" OR
+     * RADIANCE_HC_WRITE_READ=="0" (logical AND). */
     const char* wr1 = get_env_raw(env_fn, "RADIANCE_HC_WREAD");
     const char* wr2 = get_env_raw(env_fn, "RADIANCE_HC_WRITE_READ");
     const bool wr_env_set = (wr1 && wr1[0] != '\0') || (wr2 && wr2[0] != '\0');
+    const bool ar_preempts_wread = (ctx.tp == 2) || (ctx.tp == 4 && cfg.tp_wire_exact);
     const bool wr_eligible = ctx.has_hc && eff_e4m3_hc && ctx.has_hc_wread_kernel &&
-                             is_rdna4 && backend_is_aql;
+                             is_rdna4 && backend_is_aql && !ar_preempts_wread && !cfg.calib();
     if (wr_eligible || wr_env_set) {
         const bool wr_env_off = env_is_exact_zero(wr1) || env_is_exact_zero(wr2);
         const bool wr_env_one = env_is_exact_one(wr1) || env_is_exact_one(wr2);
@@ -678,7 +691,9 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
             e.value             = "off";
             e.source            = wr_env_off ? DefaultSource::LegacyOptinIgnored
                                              : DefaultSource::BaseDefault;
-            e.reason            = "inactive (requires E4M3 HC mixing weights and RDNA4 hc_write_read kernel)";
+            e.reason            = ar_preempts_wread
+                                      ? "inactive (preempted by fused ar_hc_write on TP=2 / exact TP=4)"
+                                      : "inactive (requires E4M3 HC mixing weights, RDNA4 hc_write_read kernel, and non-calib mode)";
             e.changed_from_base = false;
         } else if (wr_env_off) {
             e.value             = "off";
@@ -954,9 +969,11 @@ void resolve_auto_defaults(const AutoPolicyContext& ctx,
     resolve_kernel_and_hw_defaults(out->ctx, *cfg, env_fn, out);
     resolve_lossy_and_optin_guardrails(out->ctx, *cfg, env_fn, out);
 
-    out->effective_n_spec = cfg->n_spec >= 0
-                                ? cfg->n_spec
-                                : (out->ctx.probe.draft_depth > 0 ? out->ctx.probe.draft_depth : 0);
+    out->effective_n_spec = (cfg->kld() || cfg->calib())
+                                ? 0
+                                : (cfg->n_spec >= 0
+                                       ? cfg->n_spec
+                                       : (out->ctx.probe.draft_depth > 0 ? out->ctx.probe.draft_depth : 0));
 }
 
 bool evaluate_kv_vram_advisory(const Config& cfg,
