@@ -1044,6 +1044,15 @@ struct SamplingParams {
      * vocabulary ids. */
     struct GrammarTrigger { int type = 0; std::string value; };
     bool                        grammar_lazy = false;
+    /* <think>-deferred reasoner grammar (SGLang ReasonerGrammarBackend design):
+     * When true and `reasoning.has_close_seq()` (with the prompt leaving the reply inside
+     * `<think>`), the grammar stays dormant (`constrains() == false`, zero GBNF mask walks or
+     * uploads) until the closing reasoning marker completes (single-token `</think>` or
+     * multi-token BPE sequence with boundary-glued variants), then activates immediately on the
+     * next token with zero recompilation. When the prompt already closed `</think>` or thinking is
+     * disabled (`!reasoning.starts_open` and prompt tail did not open `<think>`), activates
+     * immediately at token 0 with zero deferral. */
+    bool                        grammar_defer_think = false;
     std::vector<GrammarTrigger> grammar_triggers;
 
     /* Text the grammar has already seen: a chat template's grammar describes the whole assistant

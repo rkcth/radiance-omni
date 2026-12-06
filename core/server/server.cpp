@@ -2128,6 +2128,7 @@ int Server::ttc_start_judge(const OaiRequest& r, TtcMode mode,
     judge_req->sp.grammar = critic_gbnf;
     judge_req->sp.grammar_program.reset();
     judge_req->sp.grammar_lazy = false;
+    judge_req->sp.grammar_defer_think = false;
     judge_req->sp.grammar_triggers.clear();
     judge_req->sp.grammar_prefix.clear();
     judge_req->cast_suppress_steer = !judge_req->sp.grammar.empty();
@@ -2139,6 +2140,7 @@ int Server::ttc_start_judge(const OaiRequest& r, TtcMode mode,
         opt.add_generation_prompt = true;
         opt.enable_thinking = false;
         opt.reasoning_format = "none";
+        opt.allow_defer_think = false;
         opt.grammar = critic_gbnf;
         opt.quiet = true;
         ChatRender render;
@@ -2156,6 +2158,7 @@ int Server::ttc_start_judge(const OaiRequest& r, TtcMode mode,
             if (!render.grammar.empty()) {
                 judge_req->sp.grammar = render.grammar;
                 judge_req->sp.grammar_lazy = render.grammar_lazy;
+                judge_req->sp.grammar_defer_think = false;
                 judge_req->sp.grammar_triggers = render.grammar_triggers;
                 judge_req->sp.grammar_prefix =
                     render.grammar_raw ? std::string() : render.generation_prompt;
@@ -2241,6 +2244,7 @@ int Server::ttc_start_patch(const OaiRequest& r, std::string_view route_name,
     patch_req->sp.grammar.clear();
     patch_req->sp.grammar_program.reset();
     patch_req->sp.grammar_lazy = false;
+    patch_req->sp.grammar_defer_think = false;
     patch_req->sp.grammar_triggers.clear();
     patch_req->sp.grammar_prefix.clear();
     patch_req->cast_suppress_steer = true;
@@ -2333,18 +2337,22 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
     refine_req->sp.temp = std::min(r.sp.temp, 0.3f);
     refine_req->sp.min_tokens = 0;
     refine_req->sp.stop_token_ids.clear();
-    if (refine_req->sp.grammar_lazy) {
+
+    const bool has_orig_constraint =
+        !r.sp.grammar_lazy &&
+        (!r.ttc_raw_grammar.empty() || !r.ttc_json_schema.empty());
+    if (!has_orig_constraint) {
+        /* Drop inherited lazy or tool-call grammars (including non-lazy `tool_choice=required`
+         * deferred grammars) since refine synthesizes prose with empty `tools`. */
         refine_req->sp.grammar.clear();
         refine_req->sp.grammar_program.reset();
         refine_req->sp.grammar_lazy = false;
+        refine_req->sp.grammar_defer_think = false;
         refine_req->sp.grammar_triggers.clear();
         refine_req->sp.grammar_prefix.clear();
     }
 
-    const bool has_orig_constraint =
-        !refine_req->sp.grammar_lazy &&
-        (!r.ttc_raw_grammar.empty() || !r.ttc_json_schema.empty());
-
+    bool refine_grammar_ready = !has_orig_constraint;
     std::string rendered;
     if (deps_.chat) {
         json msgs = json::array({ json{ { "role", "user" }, { "content", prompt_text } } });
@@ -2352,6 +2360,7 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
         opt.add_generation_prompt = true;
         opt.enable_thinking       = r.ttc_enable_thinking;
         opt.reasoning_format      = r.ttc_reasoning_format;
+        opt.allow_defer_think     = refine_req->sp.reasoning.has_close_seq();
         if (has_orig_constraint) {
             opt.grammar     = r.ttc_raw_grammar;
             opt.json_schema = r.ttc_json_schema;
@@ -2361,6 +2370,22 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
         std::string why;
         if (deps_.chat->apply(msgs, json::array(), opt, &render, &why) == RAD_OK &&
             !render.prompt.empty()) {
+            const bool want_defer_ok = render.grammar_defer_think &&
+                                       refine_req->sp.reasoning.has_close_seq() &&
+                                       render.think_starts_open;
+            if (has_orig_constraint && render.grammar_defer_think && !want_defer_ok) {
+                /* Safety fallback: never install a post-`</think>` suffix grammar as eager. */
+                ChatRenderOptions opt_eager = opt;
+                opt_eager.allow_defer_think = false;
+                ChatRender eager;
+                std::string ewhy;
+                if (deps_.chat->apply(msgs, json::array(), opt_eager, &eager, &ewhy) != RAD_OK ||
+                    eager.prompt.empty() || eager.grammar_defer_think) {
+                    *err = err_internal("TTC refine could not fall back to eager grammar");
+                    return RAD_E_STATE;
+                }
+                render = std::move(eager);
+            }
             rendered = render.prompt;
             refine_req->reply_parser = render.parser;
             refine_req->preserved_tokens = render.preserved_tokens;
@@ -2372,14 +2397,25 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
             if (render.think_starts_open && !render.think_close.empty())
                 refine_req->stops_after = render.think_close;
             if (has_orig_constraint && !render.grammar.empty()) {
+                const bool defer_ok = render.grammar_defer_think &&
+                                      refine_req->sp.reasoning.has_close_seq() &&
+                                      render.think_starts_open;
+                if (render.grammar_defer_think && !defer_ok) {
+                    *err = err_internal("TTC refine grammar deferral invariant violated");
+                    return RAD_E_STATE;
+                }
                 const std::string next_prefix =
-                    render.grammar_raw ? std::string() : render.generation_prompt;
+                    (render.grammar_raw || defer_ok) ? std::string() : render.generation_prompt;
                 if (render.grammar == r.sp.grammar) {
-                    refine_req->sp.grammar          = render.grammar;
-                    refine_req->sp.grammar_lazy     = render.grammar_lazy;
-                    refine_req->sp.grammar_triggers = render.grammar_triggers;
-                    refine_req->sp.grammar_prefix   = next_prefix;
-                    refine_req->sp.grammar_program  = r.sp.grammar_program;
+                    refine_req->sp.grammar             = render.grammar;
+                    refine_req->sp.grammar_lazy        = render.grammar_lazy;
+                    refine_req->sp.grammar_defer_think = defer_ok;
+                    refine_req->sp.grammar_triggers    = render.grammar_triggers;
+                    refine_req->sp.grammar_prefix      = next_prefix;
+                    refine_req->sp.grammar_program     = r.sp.grammar_program;
+                    if (refine_req->sp.reasoning.has_close_seq())
+                        refine_req->sp.reasoning.starts_open = render.think_starts_open;
+                    refine_grammar_ready = true;
                 } else {
                     std::shared_ptr<const GbnfProgram> compiled;
                     bool ok = true;
@@ -2388,15 +2424,28 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
                         ok = deps_.grammar->compile(render.grammar, &compiled, gwhy) >= 0;
                     }
                     if (ok) {
-                        refine_req->sp.grammar          = render.grammar;
-                        refine_req->sp.grammar_lazy     = render.grammar_lazy;
-                        refine_req->sp.grammar_triggers = render.grammar_triggers;
-                        refine_req->sp.grammar_prefix   = next_prefix;
-                        refine_req->sp.grammar_program  = std::move(compiled);
+                        refine_req->sp.grammar             = render.grammar;
+                        refine_req->sp.grammar_lazy        = render.grammar_lazy;
+                        refine_req->sp.grammar_defer_think = defer_ok;
+                        refine_req->sp.grammar_triggers    = render.grammar_triggers;
+                        refine_req->sp.grammar_prefix      = next_prefix;
+                        refine_req->sp.grammar_program     = std::move(compiled);
+                        if (refine_req->sp.reasoning.has_close_seq())
+                            refine_req->sp.reasoning.starts_open = render.think_starts_open;
+                        refine_grammar_ready = true;
                     }
                 }
+            } else if (!has_orig_constraint && refine_req->sp.reasoning.has_close_seq()) {
+                refine_req->sp.reasoning.starts_open = render.think_starts_open;
             }
         }
+    }
+    if (has_orig_constraint && !refine_grammar_ready && refine_req->sp.grammar_defer_think) {
+        /* Never run refine with an inherited post-`</think>` deferred grammar whose prompt render
+         * or recompile did not succeed (would either stay dormant forever on raw prompt_text or
+         * misalign with a non-think-open refine prompt). Abort refine so TTC keeps base answers. */
+        *err = err_internal("TTC refine could not align deferred grammar with refine prompt");
+        return RAD_E_STATE;
     }
     if (rendered.empty()) rendered = prompt_text;
 

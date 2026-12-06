@@ -1086,6 +1086,9 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
     const std::string opener = f.call_open.empty() ? f.name_prefix : f.call_open;
     std::vector<std::string> breaks;
     if (has_tools && req.extract_reasoning && f.has_reasoning()) breaks = f.reasoning_breaks;
+    const bool defer = req.defer_think && f.has_reasoning() && req.extract_reasoning &&
+                       !trim_ws(f.reasoning_open).empty() && !trim_ws(f.reasoning_close).empty() &&
+                       breaks.empty() && (has_rf || has_raw || req.require_call);
 
     try {
         out->text = build_grammar([&](const common_grammar_builder& b) {
@@ -1101,8 +1104,22 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
             }
 
             /* A grammar that is the whole reply starts where the generation prompt does, so the
-             * prompt's assistant prefix and the reasoning block come first. */
+             * prompt's assistant prefix and the reasoning block come first. In `<think>`-deferred
+             * mode (`defer == true`), `DeferredThinkGrammar` leaves the reasoning block completely
+             * unconstrained until the closing marker completes, so the inner grammar begins
+             * immediately after the core closing tag (preserving its optional trailing whitespace
+             * and `space` for exact post-`</think>` language parity). */
             auto whole_reply = [&]() {
+                if (defer) {
+                    std::vector<G> root;
+                    size_t end_core = f.reasoning_close.size();
+                    while (end_core > 0 && is_ws((unsigned char)f.reasoning_close[end_core - 1]))
+                        --end_core;
+                    for (size_t i = end_core; i < f.reasoning_close.size(); ++i)
+                        root.push_back(opt(lit(std::string(1, f.reasoning_close[i]))));
+                    root.push_back(space());
+                    return root;
+                }
                 std::string gp = req.generation_prompt;
                 if (f.has_reasoning() && !f.reasoning_open.empty()) {
                     const size_t at = gp.find(f.reasoning_open);
@@ -1297,7 +1314,8 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
         out->text += prefix_gbnf_rules(*req.raw_grammar, "user-grammar-");
         if (!out->text.empty() && out->text.back() != '\n') out->text.push_back('\n');
     }
-    out->lazy = !has_rf && !has_raw && !req.require_call;
+    out->lazy        = !has_rf && !has_raw && !req.require_call;
+    out->defer_think = defer;
     if (out->lazy) out->trigger_words = f.triggers;
     return RAD_OK;
 }

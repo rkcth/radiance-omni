@@ -2611,4 +2611,393 @@ TEST(gbnf_rejects_overlong_surrogate_and_out_of_range_utf8) {
     }
 }
 
+TEST(deferred_think_grammar_single_and_multitoken_zero_mask_and_speculative_rollback) {
+    /* Build a vocabulary containing JSON characters, prose tokens, single-token </think>, and
+     * multi-token BPE </think> pieces (including boundary-glued variants like "\n</" and ">\n\n"). */
+    SimpleVocab v;
+    const int32_t t_eos      = v.add("<eos>", /*eog=*/true);
+    const int32_t t_open     = v.add("<think>");
+    const int32_t t_close    = v.add("</think>");
+    const int32_t t_mt0      = v.add("</");
+    const int32_t t_mt0_alt  = v.add("\n</");
+    const int32_t t_mt1      = v.add("think");
+    const int32_t t_mt2      = v.add(">");
+    const int32_t t_mt2_nl   = v.add(">\n");
+    const int32_t t_mt2_nl2  = v.add(">\n\n");
+    const int32_t t_prose1   = v.add("Wait, let me think... ");
+    const int32_t t_prose2   = v.add("maybe \"quoted\" {not json}!");
+    const int32_t t_ing      = v.add("ing");
+    const int32_t t_foo      = v.add("foo");
+    const int32_t t_bad      = v.add("INVALID");
+    int32_t ch_tok[128] = {};
+    for (int c = 1; c < 128; ++c) ch_tok[c] = v.add(std::string(1, (char)c));
+    (void)t_eos; (void)t_open;
+
+    const std::string schema =
+        R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})";
+    std::string gbnf, err;
+    REQUIRE_EQ(grammar_from_json_schema(schema, "root", &gbnf, &err), RAD_OK);
+
+    /* Compile once into the P1.3 GBNF LRU cache and reuse across all deferred/eager walkers. */
+    gbnf_cache_clear(&v);
+    std::shared_ptr<const GbnfProgram> prog;
+    REQUIRE_EQ(gbnf_compile(gbnf, "root", &v, &prog, &err), RAD_OK);
+    REQUIRE(prog != nullptr);
+    const uint64_t misses_after_compile = gbnf_cache_stats(&v).misses;
+
+    const int64_t n_words = bitmask_words(v.n_tokens());
+    std::vector<uint32_t> mask_def((size_t)n_words, 0u);
+    std::vector<uint32_t> mask_eag((size_t)n_words, 0u);
+
+    auto make_eager = [&]() -> std::unique_ptr<GrammarBackend> {
+        GrammarSpec s;
+        s.kind    = GrammarKind::Gbnf;
+        s.text    = gbnf;
+        s.program = prog;
+        std::unique_ptr<GrammarBackend> g;
+        CHECK_EQ(grammar_create(s, v, &g, &err), RAD_OK);
+        return g;
+    };
+
+    /* 1. Single-token </think> (Qwen 4 / Qwen 3.8 / Gemma 4): zero GBNF work during <think>,
+     *    immediate activation on the exact token after </think>, exact mask parity vs eager. */
+    {
+        ReasoningSpan span;
+        span.open        = t_open;
+        span.close       = t_close;
+        span.starts_open = true;
+        span.set_close_seq(&t_close, 1);
+
+        GrammarSpec s;
+        s.kind        = GrammarKind::Gbnf;
+        s.text        = gbnf;
+        s.program     = prog;
+        s.defer_think = true;
+        s.think_span  = span;
+        std::unique_ptr<GrammarBackend> g;
+        REQUIRE_EQ(grammar_create(s, v, &g, &err), RAD_OK);
+        CHECK_EQ(gbnf_cache_stats(&v).misses, misses_after_compile); /* 0 recompilation */
+
+        CHECK(!g->constrains());
+        CHECK(!g->complete());
+        CHECK(g->can_speculate());
+        const uint64_t walked0 = g->masks_walked();
+
+        /* Arbitrary thought tokens keep grammar dormant and masks_walked() strictly unchanged,
+         * even if fill_mask() is called directly on the dormant backend (and padding bits past
+         * n_vocab must stay 0). */
+        CHECK_EQ(g->accept_token(-1), RAD_E_INVAL);
+        CHECK_EQ(g->accept_token(v.n_tokens()), RAD_E_INVAL);
+        const int64_t used_w = bitmask_words(v.n_tokens());
+        const uint32_t tail_mask = (v.n_tokens() & 31) ? ((1u << (uint32_t)(v.n_tokens() & 31)) - 1u)
+                                                       : 0xFFFFFFFFu;
+        for (int i = 0; i < 16; ++i) {
+            CHECK(!g->constrains());
+            CHECK(g->deferring_think());
+            REQUIRE_EQ(g->fill_mask(mask_def.data(), n_words), RAD_OK);
+            for (int64_t w = 0; w + 1 < used_w; ++w) CHECK_EQ(mask_def[(size_t)w], 0xFFFFFFFFu);
+            CHECK_EQ(mask_def[(size_t)(used_w - 1)], tail_mask);
+            CHECK_EQ(g->masks_walked(), walked0);
+            REQUIRE_EQ(g->accept_token((i & 1) ? t_prose1 : t_prose2), RAD_OK);
+        }
+        CHECK(!g->constrains());
+        CHECK_EQ(g->masks_walked(), walked0);
+
+        /* Literal BPE "</" "think" ">" prose inside <think> MUST NOT prematurely trigger a
+         * single-token special `</think>` wrapper (which closes strictly on `span.close`)! */
+        REQUIRE_EQ(g->accept_token(t_mt0), RAD_OK);
+        REQUIRE_EQ(g->accept_token(t_mt1), RAD_OK);
+        REQUIRE_EQ(g->accept_token(t_mt2), RAD_OK);
+        REQUIRE_EQ(g->accept_token(t_mt0), RAD_OK);
+        REQUIRE_EQ(g->accept_token(t_mt1), RAD_OK);
+        REQUIRE_EQ(g->accept_token(t_mt2_nl), RAD_OK);
+        CHECK(!g->constrains());
+        CHECK(g->deferring_think());
+        CHECK_EQ(g->masks_walked(), walked0);
+
+        /* Speculative walk crossing </think> + valid JSON + bad JSON, then rolled back:
+         * must leave the committed state dormant and inner grammar untouched at root! */
+        REQUIRE_EQ(g->push_state(), RAD_OK);
+        REQUIRE_EQ(g->accept_token(t_prose1), RAD_OK);
+        CHECK(!g->constrains());
+        REQUIRE_EQ(g->accept_token(t_close), RAD_OK);
+        CHECK(g->constrains());
+        REQUIRE_EQ(g->accept_token(ch_tok[(int)'{']), RAD_OK);
+        CHECK(g->accept_token(t_bad) < 0); /* kills inner stacks on speculative branch */
+        REQUIRE_EQ(g->rollback(), RAD_OK);
+
+        /* Back to dormant inside <think>. */
+        CHECK(!g->constrains());
+        CHECK(!g->complete());
+
+        /* Nested push_state() across </think> boundary: inner rollback + outer rollback. */
+        REQUIRE_EQ(g->push_state(), RAD_OK);           /* level 1: dormant */
+        REQUIRE_EQ(g->accept_token(t_close), RAD_OK);  /* now active */
+        CHECK(g->constrains());
+        REQUIRE_EQ(g->push_state(), RAD_OK);           /* level 2: active */
+        REQUIRE_EQ(g->accept_token(ch_tok[(int)'{']), RAD_OK);
+        REQUIRE_EQ(g->rollback(), RAD_OK);             /* unwinds '{', still active at root */
+        CHECK(g->constrains());
+        REQUIRE_EQ(g->accept_token(ch_tok[(int)'{']), RAD_OK);
+        REQUIRE_EQ(g->rollback(), RAD_OK);             /* unwinds level 1 back to dormant */
+        CHECK(!g->constrains());
+
+        /* Commit </think> for real -> activates immediately on the next token. */
+        REQUIRE_EQ(g->accept_token(t_close), RAD_OK);
+        CHECK(g->constrains());
+        CHECK(!g->complete());
+
+        /* Exact mask parity token-by-token against a fresh eager grammar. */
+        auto eager = make_eager();
+        const std::string json_out = R"({"ok":true})";
+        for (unsigned char c : json_out) {
+            REQUIRE_EQ(g->fill_mask(mask_def.data(), n_words), RAD_OK);
+            REQUIRE_EQ(eager->fill_mask(mask_eag.data(), n_words), RAD_OK);
+            CHECK(mask_def == mask_eag);
+            CHECK_EQ(g->complete(), eager->complete());
+            REQUIRE_EQ(g->accept_token(ch_tok[c]), RAD_OK);
+            REQUIRE_EQ(eager->accept_token(ch_tok[c]), RAD_OK);
+        }
+        REQUIRE_EQ(g->fill_mask(mask_def.data(), n_words), RAD_OK);
+        REQUIRE_EQ(eager->fill_mask(mask_eag.data(), n_words), RAD_OK);
+        CHECK(mask_def == mask_eag);
+        CHECK(g->complete());
+        CHECK(eager->complete());
+    }
+
+    /* 2. Multi-token BPE </think> (Ripple-65B): KMP false/overlapping prefixes + boundary-glued
+     *    first/last alts + partial-prefix speculative rollback. */
+    {
+        ReasoningSpan span;
+        span.starts_open = true;
+        const int32_t cseq[3] = { t_mt0, t_mt1, t_mt2 };
+        span.set_close_seq(cseq, 3, /*update_single=*/false);
+        span.add_close_first_alt(t_mt0_alt);
+        span.add_close_last_alt(t_mt2_nl);
+        span.add_close_last_alt(t_mt2_nl2);
+        CHECK(!span.known());
+        CHECK(span.has_close_seq());
+
+        GrammarSpec s;
+        s.kind        = GrammarKind::Gbnf;
+        s.text        = gbnf;
+        s.program     = prog;
+        s.defer_think = true;
+        s.think_span  = span;
+        std::unique_ptr<GrammarBackend> g;
+        REQUIRE_EQ(grammar_create(s, v, &g, &err), RAD_OK);
+        CHECK(!g->constrains());
+        const uint64_t walked0 = g->masks_walked();
+
+        /* False partial prefixes (</foo, </thinking) must NOT activate. */
+        REQUIRE_EQ(g->accept_token(t_mt0), RAD_OK);
+        CHECK(!g->constrains());
+        REQUIRE_EQ(g->accept_token(t_foo), RAD_OK);
+        CHECK(!g->constrains());
+        REQUIRE_EQ(g->accept_token(t_mt0), RAD_OK);
+        REQUIRE_EQ(g->accept_token(t_mt1), RAD_OK);
+        REQUIRE_EQ(g->accept_token(t_ing), RAD_OK);
+        CHECK(!g->constrains());
+
+        /* Advance partial prefix to close_matched == 1 ("</"), then speculatively complete
+         * ["think", ">", "{"] and roll back: must restore close_matched == 1 cleanly!
+         * Note: at close_matched == 2 on strict `gbnf`, O(1) glued-tail ban fires while
+         * deferring_think() stays true and masks_walked() stays 0. */
+        REQUIRE_EQ(g->accept_token(t_mt0), RAD_OK);
+        REQUIRE_EQ(g->push_state(), RAD_OK);
+        REQUIRE_EQ(g->accept_token(t_mt1), RAD_OK);
+        CHECK(g->deferring_think());
+        CHECK(g->constrains()); /* O(1) glued-tail ban on close_len - 1 */
+        REQUIRE_EQ(g->accept_token(t_mt2), RAD_OK);
+        CHECK(g->constrains());
+        CHECK(!g->deferring_think());
+        REQUIRE_EQ(g->accept_token(ch_tok[(int)'{']), RAD_OK);
+        REQUIRE_EQ(g->rollback(), RAD_OK);
+        CHECK(!g->constrains());
+        CHECK(g->deferring_think());
+        CHECK_EQ(g->masks_walked(), walked0); /* still 0 GBNF walks during thinking! */
+
+        /* Overlapping prefix: already at "</", receiving "\n</" (first alt) keeps close_matched == 1,
+         * then "think" -> 2. Because `gbnf` is strict (no leading whitespace), construction probed
+         * ">\n" and ">\n\n" and bans ONLY those glued tails on this single close_len - 1 step with
+         * ZERO GBNF masks_walked(), forcing unglued ">"! */
+        REQUIRE_EQ(g->accept_token(t_mt0_alt), RAD_OK);
+        CHECK(!g->constrains());
+        REQUIRE_EQ(g->accept_token(t_mt1), RAD_OK);
+        CHECK(g->constrains());     /* O(1) glued-tail ban active on close_len - 1 step */
+        CHECK(g->deferring_think());
+        REQUIRE_EQ(g->fill_mask(mask_def.data(), n_words), RAD_OK);
+        CHECK_EQ(g->masks_walked(), walked0); /* still 0 GBNF mask walks! */
+        CHECK(!has(mask_def, t_mt2_nl));      /* ">\n" banned */
+        CHECK(!has(mask_def, t_mt2_nl2));     /* ">\n\n" banned */
+        CHECK(has(mask_def, t_mt2));          /* unglued ">" admitted */
+        REQUIRE_EQ(g->accept_token(t_mt2), RAD_OK);
+        CHECK(g->constrains());
+        CHECK(!g->deferring_think());
+
+        auto eager = make_eager();
+        REQUIRE_EQ(g->fill_mask(mask_def.data(), n_words), RAD_OK);
+        REQUIRE_EQ(eager->fill_mask(mask_eag.data(), n_words), RAD_OK);
+        CHECK(mask_def == mask_eag);
+    }
+
+    /* 2b. Multi-token BPE boundary-glued ">\n\n" with whitespace-allowing grammar:
+     *     trailing "\n\n" MUST be replayed into inner_ (exact parity, NOT dropped!) and
+     *     speculative rollback across ">\n\n" rewinds the replayed suffix cleanly. */
+    {
+        const std::string ws_gbnf = "root ::= \"\\n\"? \"\\n\"? \"{\" \"\\\"ok\\\":\" \"true\" \"}\"\n";
+        ReasoningSpan span;
+        span.starts_open = true;
+        const int32_t cseq[3] = { t_mt0, t_mt1, t_mt2 };
+        span.set_close_seq(cseq, 3, /*update_single=*/false);
+        span.add_close_first_alt(t_mt0_alt);
+        span.add_close_last_alt(t_mt2_nl);
+        span.add_close_last_alt(t_mt2_nl2);
+
+        GrammarSpec s;
+        s.kind        = GrammarKind::Gbnf;
+        s.text        = ws_gbnf;
+        s.defer_think = true;
+        s.think_span  = span;
+        std::unique_ptr<GrammarBackend> g;
+        REQUIRE_EQ(grammar_create(s, v, &g, &err), RAD_OK);
+        const uint64_t w0 = g->masks_walked();
+
+        /* Because ws_gbnf admits "\n" and "\n\n", NO glued-tail ban fires at close_len - 1. */
+        REQUIRE_EQ(g->accept_token(t_mt0_alt), RAD_OK);
+        REQUIRE_EQ(g->accept_token(t_mt1), RAD_OK);
+        CHECK(!g->constrains());
+
+        /* Speculative walk across ">\n\n" then rollback: rewinds replayed "\n\n" too! */
+        REQUIRE_EQ(g->push_state(), RAD_OK);
+        REQUIRE_EQ(g->accept_token(t_mt2_nl2), RAD_OK);
+        CHECK(g->constrains());
+        /* Two newlines already consumed by ">\n\n", so a third '\n' MUST be rejected! */
+        CHECK(g->accept_token(ch_tok[(int)'\n']) < 0);
+        REQUIRE_EQ(g->rollback(), RAD_OK);
+        CHECK(!g->constrains());
+        CHECK_EQ(g->masks_walked(), w0);
+
+        /* Commit ">\n\n" -> replays "\n\n" into inner_; now mask must match eager after "\n\n"
+         * (allowing '{' and rejecting a third '\n')! */
+        REQUIRE_EQ(g->accept_token(t_mt2_nl2), RAD_OK);
+        CHECK(g->constrains());
+        REQUIRE_EQ(g->fill_mask(mask_def.data(), n_words), RAD_OK);
+
+        GrammarSpec se;
+        se.kind = GrammarKind::Gbnf;
+        se.text = ws_gbnf;
+        std::unique_ptr<GrammarBackend> ge;
+        REQUIRE_EQ(grammar_create(se, v, &ge, &err), RAD_OK);
+        REQUIRE_EQ(ge->accept_str("\n\n"), RAD_OK);
+        REQUIRE_EQ(ge->fill_mask(mask_eag.data(), n_words), RAD_OK);
+        CHECK(mask_def == mask_eag);
+        CHECK(!has(mask_def, ch_tok[(int)'\n']));
+        CHECK(has(mask_def, ch_tok[(int)'{']));
+
+        /* 2c. Exact per-DFA-state glued-tail banning across arbitrary BPE merges and non-canonical
+         *     prefixes:
+         *     - `t_merged_bad` (".</think>.") is banned even at s=0 (0 GBNF walks), while
+         *       `t_merged` (".</think>{") stays allowed and replays "{" on activation.
+         *     - After non-canonical prefix ".</" + "think", un-listed ">." AND ">\n\n" are BOTH
+         *       banned in O(1) (0 GBNF walks) while bare ">" stays allowed. */
+        SimpleVocab v_merge = v;
+        const int32_t t_merged       = v_merge.add(".</think>{");
+        const int32_t t_merged_bad   = v_merge.add(".</think>.");
+        const int32_t t_noncanon_pre = v_merge.add(".</");
+        const int32_t t_gt_dot       = v_merge.add(">.");
+        const int32_t t_gt_utf8_part = v_merge.add(">\xE4\xB8"); /* incomplete CJK UTF-8 tail */
+        GrammarSpec sm;
+        sm.kind        = GrammarKind::Gbnf;
+        sm.text        = gbnf;
+        sm.defer_think = true;
+        sm.think_span  = span;
+        std::unique_ptr<GrammarBackend> gm;
+        REQUIRE_EQ(grammar_create(sm, v_merge, &gm, &err), RAD_OK);
+        const int64_t m_words = grammar_mask_words(v_merge.n_tokens());
+        std::vector<uint32_t> mmask((size_t)m_words, 0u);
+        const uint64_t wm0 = gm->masks_walked();
+
+        /* State s=0: t_merged_bad is banned in O(1) while t_merged is admitted (0 GBNF walks). */
+        CHECK(gm->deferring_think());
+        CHECK(gm->constrains());
+        REQUIRE_EQ(gm->fill_mask(mmask.data(), m_words), RAD_OK);
+        CHECK_EQ(gm->masks_walked(), wm0);
+        CHECK(!has(mmask, t_merged_bad));
+        CHECK(has(mmask, t_merged));
+
+        /* Non-canonical prefix ".</" + "think": bans ">.", ">\xE4\xB8" (inadmissible incomplete
+         * UTF-8 tail!), ">\n", ">\n\n" while leaving bare ">" admitted (still 0 GBNF walks). */
+        REQUIRE_EQ(gm->push_state(), RAD_OK);
+        REQUIRE_EQ(gm->accept_token(t_noncanon_pre), RAD_OK);
+        REQUIRE_EQ(gm->accept_token(t_mt1), RAD_OK);
+        CHECK(gm->deferring_think());
+        CHECK(gm->constrains());
+        REQUIRE_EQ(gm->fill_mask(mmask.data(), m_words), RAD_OK);
+        CHECK_EQ(gm->masks_walked(), wm0);
+        CHECK(!has(mmask, t_gt_dot));
+        CHECK(!has(mmask, t_gt_utf8_part));
+        CHECK(!has(mmask, t_mt2_nl2));
+        CHECK(has(mmask, t_mt2));
+        REQUIRE_EQ(gm->rollback(), RAD_OK);
+
+        /* Speculative walk across t_merged (".</think>{") + rollback, then commit & finish JSON. */
+        REQUIRE_EQ(gm->push_state(), RAD_OK);
+        REQUIRE_EQ(gm->accept_token(t_merged), RAD_OK);
+        CHECK(gm->constrains());
+        CHECK(!gm->deferring_think());
+        REQUIRE_EQ(gm->rollback(), RAD_OK);
+        CHECK(gm->deferring_think());
+        REQUIRE_EQ(gm->accept_token(t_merged), RAD_OK);
+        CHECK(gm->constrains());
+        CHECK(!gm->deferring_think());
+        /* "{" was already replayed, so the rest of the JSON completes directly! */
+        for (unsigned char c : std::string(R"("ok":true})"))
+            REQUIRE_EQ(gm->accept_token(ch_tok[c]), RAD_OK);
+        CHECK(gm->complete());
+
+        /* 2d. Lazy inner grammar (tool_choice=auto) + defer_think=true must NOT defer or ban
+         *     glued tails, and accept_str() on an untriggered lazy grammar returns UNSUPPORTED. */
+        GrammarSpec sl;
+        sl.kind          = GrammarKind::Gbnf;
+        sl.text          = gbnf;
+        sl.lazy          = true;
+        sl.trigger_words = { "{" };
+        sl.defer_think   = true;
+        sl.think_span    = span;
+        std::unique_ptr<GrammarBackend> gl;
+        REQUIRE_EQ(grammar_create(sl, v_merge, &gl, &err), RAD_OK);
+        CHECK(!gl->deferring_think());
+        CHECK(!gl->constrains());
+        CHECK_EQ(gl->accept_str("\n\n", /*quiet=*/true), RAD_E_UNSUPPORTED);
+    }
+
+    /* 3. Immediate activation (zero deferral) when start_active=true, !starts_open, or !has_close_seq. */
+    {
+        ReasoningSpan closed_span;
+        closed_span.close       = t_close;
+        closed_span.starts_open = false;
+        closed_span.set_close_seq(&t_close, 1);
+
+        auto g1 = make_deferred_think_grammar(make_eager(), closed_span, v.n_tokens(), false);
+        CHECK(g1->constrains());
+
+        ReasoningSpan open_span = closed_span;
+        open_span.starts_open = true;
+        auto g2 = make_deferred_think_grammar(make_eager(), open_span, v.n_tokens(), /*start_active=*/true);
+        CHECK(g2->constrains());
+
+        ReasoningSpan empty_span;
+        auto g3 = make_deferred_think_grammar(make_eager(), empty_span, v.n_tokens(), false);
+        CHECK(g3->constrains());
+
+        auto eager = make_eager();
+        REQUIRE_EQ(eager->fill_mask(mask_eag.data(), n_words), RAD_OK);
+        for (GrammarBackend* gx : { g1.get(), g2.get(), g3.get() }) {
+            REQUIRE_EQ(gx->fill_mask(mask_def.data(), n_words), RAD_OK);
+            CHECK(mask_def == mask_eag);
+        }
+    }
+}
+
 RAD_TEST_MAIN()

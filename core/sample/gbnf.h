@@ -208,8 +208,9 @@ public:
      * and the request cannot continue. */
     int accept_token(int32_t token);
 
-    /* Advance over a raw string, for replaying a prompt prefix into the grammar. */
-    int accept_str(const std::string& piece);
+    /* Advance over a raw string, for replaying a prompt prefix or boundary-glued suffix into the
+     * grammar. When `quiet` is true (e.g. speculative/probe checks), rejections log at Debug. */
+    int accept_str(const std::string& piece, bool quiet = false);
 
     /* Fill a token bitmask, bit set = admissible; `n_words` >= ceil(n_tokens/32). RAD_E_STATE if
      * no token is admissible (a dead grammar), RAD_E_FULL / RAD_E_NOMEM if the mask outgrew its
