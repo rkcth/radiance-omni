@@ -39,7 +39,10 @@ Written by Deadcode, with contributions from:
   (gemma4_exl3, with a quantised token table and per-layer table), and NVIDIA's 2-bit
   Nemotron-3.5-Bolt-74B-A9B on one card, and EXL3-V3 routed experts for Qwen3.5 MoE and Gemma 4 MoE
   (qwen35moe_exl3 with mad codebook, MTP head and vision tower; gemma4_exl3) and libr4d's 16-row
-  paged MLA prefill attention row and bench mode
+  paged MLA prefill attention row and bench mode, and from keptn42/radiance-ktq (ktq-2.6.0-r0.6.0,
+  Apache-2.0): chained 100% BF16 HyperConn read/write/write_read, QSA/DFlash2 multi-GEMM wiring,
+  fused DFlash2 dynamic conv ops, tail gather_rows / sparse output_hc bypass, and fused
+  qsa_work_bkey_tail
 - mechkbfan: the token embedding in the pinned host pool
 - Code000: the n-gram gather on the card and the MTP head's history-pass skip, and the MTP draft
   coupling with its cooperative verify (--draft-coupling), the W4A8 prefill's tail scale read, the

@@ -5527,6 +5527,15 @@ extern "C" int rad_kernel_chain(int i) {
         for (const char* p = skip; (p = std::strstr(p, k->name)) != nullptr; p += n)
             if ((p == skip || p[-1] == ',') && (p[n] == ',' || p[n] == '\0')) return 0;
     }
+    /* Opt-out toggles for BF16 HyperConn chaining: RADIANCE_BF16_HC_CHAIN=0 or
+     * RADIANCE_BF16_HC_MODE=0|off reproduces stock unchained behavior for 3-way A/B. */
+    if (!std::strcmp(k->name, "hc_read_bf16") || !std::strcmp(k->name, "hc_write_bf16")) {
+        const char* c = std::getenv("RADIANCE_BF16_HC_CHAIN");
+        if (c && c[0] == '0' && !c[1]) return 0;
+        const char* m = std::getenv("RADIANCE_BF16_HC_MODE");
+        if (m && (!std::strcmp(m, "0") || !std::strcmp(m, "off"))) return 0;
+        return 2;
+    }
     /* Opt-out toggle for hc_write_read_e4m3 chaining (RADIANCE_HC_WREAD_CHAIN=0 reproduces
      * upstream v2.6.0 unchained behavior for 3-way A/B). */
     if (!std::strcmp(k->name, "hc_write_read_e4m3")) {
