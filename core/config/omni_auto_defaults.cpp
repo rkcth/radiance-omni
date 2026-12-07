@@ -3,10 +3,15 @@
  * OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
  * Never include this file or its hooks in upstream StillDeadcode/radiance PRs.
  *
- * Wave-1 strictly proven lossless wins & hardware/model-aware policy table.
- * All T1..T8 trade-offs stay strictly safe/opt-in (AGENTS.md §1a & §2).
- * Structured cleanly so Wave-2 rules (e.g., C1-gated DFlash2 adaptive depth + verify budget,
- * Phase 4e lossless BF16-HC WMMA fusions) drop in as self-contained entries.
+ * Wave-1 + Wave-2 policy table:
+ *   - Wave-1: strictly proven lossless kernel/runtime wins & hardware/model-aware gates.
+ *   - Wave-2: empirically verified per-model profile registry (True-BF16 KLD verified i8 KV
+ *     for qwen4exp, explicit bf16 pin for KV-sensitive Inkling-2, safe bf16 for untested
+ *     models; official per-model sampling defaults with 4-tier per-request precedence;
+ *     qwen4exp DFlash2 d=7 adaptive depth with draft-depth-load=off; Blackwell bw-pdl /
+ *     bw-kv-raw8 & mlguard-gpu read-only introspection).
+ *   - All unverified lossy tweaks (hc-quant-e4m3, tp-wire=wht6, state-cache-dtype=f16sr)
+ *     remain strictly opt-in OFF (AGENTS.md §1a & §2).
  */
 #include "config/omni_auto_defaults.h"
 
@@ -16,6 +21,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -93,6 +99,28 @@ bool has_any_other_user_drafting_flag(const Config& cfg) {
     return false;
 }
 
+/* True if the operator supplied ANY drafting/speculation flag other than the DFlash2 Wave-2
+ * knobs handled directly (--num-speculative-tokens, --draft-depth, --draft-depth-load,
+ * --draft-coupling) and placement-only --draft-expert-placement. Also checks
+ * cfg.spec_online_estimator directly because RADIANCE_SPEC_ONLINE_EST enables it implicitly. */
+bool has_any_other_user_df2_drafting_flag(const Config& cfg) {
+    if (cfg.spec_online_estimator) return true;
+    for (const auto& [flag, src] : cfg.given) {
+        if (src.rfind("omni-auto", 0) == 0) continue;
+        if (flag == "--num-speculative-tokens" ||
+            flag == "--draft-depth" ||
+            flag == "--draft-depth-load" ||
+            flag == "--draft-coupling" ||
+            flag == "--draft-expert-placement")
+            continue;
+        if (flag.rfind("--draft-", 0) == 0 ||
+            flag.rfind("--spec-", 0) == 0 ||
+            flag == "--dspark-walk")
+            return true;
+    }
+    return false;
+}
+
 /* Sanitize short identifier strings in context so no path separator or control byte ever enters
  * /server_info or logs. */
 std::string safe_label(const std::string& raw, const char* fallback) {
@@ -110,8 +138,76 @@ std::string safe_container_kind(const AutoPolicyContext& ctx) {
     return "unknown";
 }
 
+std::string safe_sampling_origin(const std::string& raw) {
+    if (raw == "generation-config" || raw == "sidecar" ||
+        raw == "container" || raw == "checkpoint")
+        return raw;
+    return "";
+}
+
 bool is_rdna4_arch(const std::string& gpu_arch) {
     return gpu_arch.rfind("gfx12", 0) == 0;
+}
+
+/* Parse CUDA compute capability from canonical "sm_90", "sm_90a", "sm_120", etc. (0 if invalid). */
+int parse_sm_version(const std::string& gpu_arch) {
+    if (gpu_arch.rfind("sm_", 0) != 0 || gpu_arch.size() <= 3) return 0;
+    const char* p = gpu_arch.c_str() + 3;
+    if (!std::isdigit(static_cast<unsigned char>(*p))) return 0;
+    int ver = 0;
+    while (std::isdigit(static_cast<unsigned char>(*p))) {
+        ver = ver * 10 + (*p - '0');
+        if (ver > 9999) return 0;
+        ++p;
+    }
+    /* Optional single architecture suffix letter ('a'/'f' for sm_90a/sm_100a/sm_120a). */
+    if (*p != '\0' && !(std::isalpha(static_cast<unsigned char>(*p)) && p[1] == '\0'))
+        return 0;
+    return ver;
+}
+
+bool is_sm90_plus(const std::string& gpu_arch) {
+    return parse_sm_version(gpu_arch) >= 90;
+}
+
+/* Case-insensitive boolean parser matching libbw/bw_pdl_logic.h::parse_env_bool() 1:1. */
+bool eq_ci(const char* a, const char* b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (std::tolower(static_cast<unsigned char>(*a)) !=
+            std::tolower(static_cast<unsigned char>(*b)))
+            return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+bool bw_env_is_explicit_false(const char* val) {
+    return val && (eq_ci(val, "0") || eq_ci(val, "false") ||
+                   eq_ci(val, "off") || eq_ci(val, "no"));
+}
+
+bool bw_env_is_explicit_true(const char* val) {
+    return val && (eq_ci(val, "1") || eq_ci(val, "true") ||
+                   eq_ci(val, "on") || eq_ci(val, "yes"));
+}
+
+bool parse_bw_env_bool(const char* val, bool default_val) {
+    if (!val || val[0] == '\0') return default_val;
+    if (bw_env_is_explicit_false(val)) return false;
+    if (bw_env_is_explicit_true(val))  return true;
+    return default_val;
+}
+
+std::string format_float_short(float v) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%g", static_cast<double>(v));
+    return std::string(buf);
+}
+
+bool near_f(float a, float b) {
+    return std::fabs(a - b) <= 1e-6f;
 }
 
 std::string drafter_label(const AutoPolicyContext& ctx, int effective_n_spec) {
@@ -218,6 +314,105 @@ void resolve_defer_think_grammar(bool master_disabled, Config* cfg, ResolvedDefa
     out->entries.push_back(std::move(e));
 }
 
+/* ---- Wave-2 Rule: Empirically Verified Per-Model KV Cache Policy ----
+ * Promotes kv-cache-dtype to "i8" ONLY when a matched ModelDefaultProfile carries
+ * KvTestStatus::VerifiedI8 (backed by True-BF16 KLD + long-context NIAH verification),
+ * AND master policy is active, AND execution mode is not deterministic/KLD/calib/capture.
+ * KV-sensitive models (e.g. Inkling-2) are explicitly pinned to lossless "bf16"; untested
+ * and unknown models safely remain on lossless "bf16". */
+void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
+                             bool master_disabled,
+                             bool cvec_capture,
+                             Config* cfg,
+                             ResolvedDefaults* out) {
+    const bool profile_wants_i8 =
+        profile &&
+        profile->kv_test_status == KvTestStatus::VerifiedI8 &&
+        profile->kv_cache_dtype.has_value() &&
+        (*profile->kv_cache_dtype == "i8");
+    const bool profile_pins_bf16 =
+        profile && (profile->kv_test_status == KvTestStatus::PinnedBf16Sensitive);
+    const bool mode_blocks_i8 =
+        cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture;
+    const bool policy_promotes_i8 = profile_wants_i8 && !master_disabled && !mode_blocks_i8;
+    const bool given = has_user_flag(*cfg, "--kv-cache-dtype");
+    const std::string cur_val = cfg->kv_cache_dtype.empty() ? "bf16" : cfg->kv_cache_dtype;
+
+    ResolvedDefault e;
+    e.key        = "kv-cache-dtype";
+    e.base_value = "bf16";
+
+    if (given) {
+        e.value = cur_val;
+        if (cur_val == "bf16") {
+            e.opt_out_hint   = "--kv-cache-dtype i8";
+            e.is_lossy_guard = true;
+            if (policy_promotes_i8) {
+                e.source = DefaultSource::OptOut;
+                e.reason = "explicitly opted out of verified model-profile i8 KV cache (--kv-cache-dtype bf16)";
+            } else {
+                e.source = DefaultSource::LegacyOptinIgnored;
+                e.reason = profile_pins_bf16
+                               ? profile->kv_evidence
+                               : "matches lossless bf16 default";
+            }
+            e.changed_from_base = false;
+        } else if (policy_promotes_i8 && cur_val == "i8") {
+            e.opt_out_hint      = "--kv-cache-dtype bf16";
+            e.is_lossy_guard    = false;
+            e.source            = DefaultSource::LegacyOptinIgnored;
+            e.reason            = "matches verified model-profile i8 KV default (" + profile->kv_evidence + ")";
+            e.changed_from_base = true;
+        } else {
+            e.opt_out_hint      = "--kv-cache-dtype bf16";
+            e.is_lossy_guard    = true;
+            e.source            = DefaultSource::UserOverride;
+            e.reason            = "explicit user KV cache dtype override";
+            e.changed_from_base = (cur_val != "bf16");
+        }
+    } else if (policy_promotes_i8) {
+        cfg->kv_cache_dtype = "i8";
+        cfg->given["--kv-cache-dtype"] = "omni-auto (model-profile: " + profile->profile_id + ")";
+        e.value             = "i8";
+        e.opt_out_hint      = "--kv-cache-dtype bf16";
+        e.is_lossy_guard    = false;
+        e.source            = DefaultSource::AutoModel;
+        e.reason            = "verified model profile '" + profile->profile_id + "' (" + profile->kv_evidence + ")";
+        e.changed_from_base = true;
+    } else if (profile_wants_i8 && master_disabled) {
+        e.value             = "bf16";
+        e.opt_out_hint      = "--kv-cache-dtype i8";
+        e.is_lossy_guard    = true;
+        e.source            = DefaultSource::OptOut;
+        e.reason            = "reverted to lossless bf16 via --no-omni-defaults";
+        e.changed_from_base = false;
+    } else if (profile_wants_i8 && mode_blocks_i8) {
+        e.value             = "bf16";
+        e.opt_out_hint      = "--kv-cache-dtype i8";
+        e.is_lossy_guard    = true;
+        e.source            = DefaultSource::BaseDefault;
+        e.reason            = "pinned lossless bf16 for deterministic/KLD/calib/capture mode";
+        e.changed_from_base = false;
+    } else if (profile_pins_bf16) {
+        e.value             = "bf16";
+        e.opt_out_hint      = "--kv-cache-dtype i8";
+        e.is_lossy_guard    = true;
+        e.source            = master_disabled ? DefaultSource::BaseDefault : DefaultSource::AutoModel;
+        e.reason            = profile->kv_evidence;
+        e.changed_from_base = false;
+    } else {
+        e.value             = cur_val;
+        e.opt_out_hint      = "--kv-cache-dtype i8";
+        e.is_lossy_guard    = true;
+        e.source            = DefaultSource::BaseDefault;
+        e.reason            = profile && !profile->kv_evidence.empty()
+                                  ? profile->kv_evidence
+                                  : "untested model -- stays safe lossless bf16";
+        e.changed_from_base = (cur_val != "bf16");
+    }
+    out->entries.push_back(std::move(e));
+}
+
 /* ---- Wave-1 Rule: Qwen4 Serial MTP optimal operating point (Bucket B3) ----
  * Empirical basis (DRAFTING_FLAGS_ISOLATED_AB_R9700.md, isolated 0/A/B/A+B on Qwen4-35B-A3B
  * serial MTP): d=2 + draft-suffix on + draft-suffix-max=6 unanimously beats standalone d=3
@@ -227,19 +422,21 @@ void resolve_defer_think_grammar(bool master_disabled, Config* cfg, ResolvedDefa
  * Strict user-override rule: fires ONLY when user did NOT pass any explicit drafting
  * configuration (--num-speculative-tokens auto is treated as unset, NOT an override).
  * If user explicitly configured ANY drafting knob, ZERO drafting fields are mutated! */
-void resolve_qwen4_serial_mtp(const AutoPolicyContext& ctx,
+void resolve_qwen4_serial_mtp(const ModelDefaultProfile* profile,
+                              const AutoPolicyContext& ctx,
                               bool master_disabled,
+                              bool cvec_capture,
                               Config* cfg,
                               ResolvedDefaults* out) {
     const bool is_qwen4_serial_mtp =
-        (ctx.model_arch == "qwen4exp") &&
+        profile && (profile->draft_policy == ModelDraftPolicy::Qwen4Auto) &&
         !ctx.has_dflash2 &&
         (ctx.probe.draft_depth > 0) &&
         !ctx.probe.draft_depth_fixed;
     if (!is_qwen4_serial_mtp) return;
 
     const std::string base_nspec = std::to_string(ctx.probe.draft_depth);
-    const bool mode_forces_spec_off = cfg->kld() || cfg->calib();
+    const bool mode_forces_spec_off = cfg->kld() || cfg->calib() || cvec_capture;
     const bool user_nspec_flag      = has_user_flag(*cfg, "--num-speculative-tokens");
     /* --num-speculative-tokens auto sets n_spec = -1 and must NOT block auto-policy.
      * In KLD/calib mode, engine_bringup forces n_spec = 0 even if user passed auto. */
@@ -395,60 +592,404 @@ void resolve_qwen4_serial_mtp(const AutoPolicyContext& ctx,
     }
 }
 
-/* ---- Wave-2 Slot (Held for Gate C1): DFlash2 Adaptive Depth + Spec Verify Budget ----
- * Keeping this clean hook makes Wave-2 promotion (d=7 adaptive + spec-verify-budget=32 once C1
- * passes T=0.0 + T=0.6 composition) a 5-line edit while keeping Wave-1 strictly safe. */
-void resolve_dflash2_wave2_placeholder(const AutoPolicyContext& ctx,
-                                       const Config& cfg,
-                                       ResolvedDefaults* out) {
+/* ---- Wave-2 Rule: Qwen4 DFlash2 Adaptive Depth (d=7 adaptive, draft-depth-load=off) ----
+ * On qwen4exp + DFlash2 (block drafter):
+ *   - Promotes num-speculative-tokens=7, draft-depth=adaptive, draft-coupling=on (required
+ *     by Dflash2::declare_coupling / Engine::init_draft), while keeping draft-depth-load=off.
+ *   - NEVER enables draft-suffix on block drafters!
+ *   - Strictly blocked under deterministic, KLD, calibration, cvec capture, ngram,
+ *     tree_pays, draft-verify=block, draft-window=adaptive, missing coupled DFlash2 ops,
+ *     or --no-omni-defaults.
+ *   - Strict user-override protection: explicit --draft-depth fixed, --num-speculative-tokens N,
+ *     --draft-coupling off, or any other drafting flag prevents auto-mutation.
+ * For non-Qwen4 DFlash2 models, keeps stock base defaults (draft-depth=fixed). */
+void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
+                           const AutoPolicyContext& ctx,
+                           bool master_disabled,
+                           bool cvec_capture,
+                           Config* cfg,
+                           ResolvedDefaults* out) {
     if (!ctx.has_dflash2) return;
 
-    /* draft-depth (held at fixed in Wave-1) */
-    {
+    const bool profile_auto_df2 =
+        profile && (profile->draft_policy == ModelDraftPolicy::Qwen4Auto) &&
+        (ctx.probe.draft_depth > 0);
+    const int base_depth = ctx.probe.draft_depth > 0 ? ctx.probe.draft_depth : 7;
+    const int target_depth =
+        (ctx.probe.draft_depth > 0 && ctx.probe.draft_depth < 7) ? ctx.probe.draft_depth : 7;
+    const std::string base_nspec = std::to_string(base_depth);
+    const std::string target_nspec = std::to_string(target_depth);
+
+    const bool mode_forces_spec_off = cfg->kld() || cfg->calib() || cvec_capture;
+    const bool user_nspec_flag      = has_user_flag(*cfg, "--num-speculative-tokens");
+    const bool user_nspec_explicit  = user_nspec_flag && cfg->n_spec >= 0 && !mode_forces_spec_off;
+    const bool forced_spec_zero     = mode_forces_spec_off || (!user_nspec_flag && cfg->n_spec == 0);
+    const bool user_depth           = has_user_flag(*cfg, "--draft-depth");
+    const bool user_coupling        = has_user_flag(*cfg, "--draft-coupling");
+    const bool user_depth_load      = has_user_flag(*cfg, "--draft-depth-load");
+    const bool user_draft_other     = has_any_other_user_df2_drafting_flag(*cfg);
+    /* Strictly require BOTH dflash_couple_propose AND mtp_couple_verify device ops (never
+     * infer DFlash2 coupling readiness from serial mtp_couple_propose alone). */
+    const bool couple_ops_ready     = ctx.has_dflash_couple_ops;
+
+    const bool mode_blocks_adaptive =
+        cfg->deterministic || forced_spec_zero ||
+        cfg->spec_ngram > 0 || cfg->draft_verify_block ||
+        cfg->draft_window != DraftWindow::Fixed ||
+        ctx.probe.tree_pays != 0 ||
+        !couple_ops_ready;
+
+    const bool policy_active = profile_auto_df2 && !master_disabled && !mode_blocks_adaptive;
+
+    const bool user_blocks_auto =
+        user_draft_other ||
+        user_nspec_explicit ||
+        user_depth ||
+        user_coupling ||
+        (user_depth_load && cfg->draft_depth_load);
+
+    const bool user_matches_wave2_adaptive =
+        !user_draft_other &&
+        !(user_depth_load && cfg->draft_depth_load) &&
+        !(user_coupling && !cfg->draft_coupling) &&
+        (!user_nspec_explicit || cfg->n_spec == target_depth) &&
+        user_depth && cfg->draft_depth_adaptive;
+
+    const bool auto_apply = policy_active && !user_blocks_auto;
+
+    if (profile_auto_df2) {
+        /* 1. num-speculative-tokens */
+        {
+            ResolvedDefault e;
+            e.key          = "num-speculative-tokens";
+            e.base_value   = base_nspec;
+            e.opt_out_hint = "--num-speculative-tokens 0";
+            if (forced_spec_zero) {
+                e.value             = "0";
+                e.source            = DefaultSource::BaseDefault;
+                e.reason            = "speculation disabled by execution mode (KLD/calib/capture/generator)";
+                e.changed_from_base = (e.value != e.base_value);
+            } else if (user_nspec_explicit) {
+                e.value = std::to_string(cfg->n_spec);
+                if (cfg->n_spec == 0) {
+                    e.source = DefaultSource::OptOut;
+                    e.reason = "speculation explicitly disabled by user";
+                } else if (policy_active && user_matches_wave2_adaptive && cfg->n_spec == target_depth) {
+                    e.source = DefaultSource::LegacyOptinIgnored;
+                    e.reason = "matches Qwen4 DFlash2 Wave-2 default (d=" + target_nspec + " adaptive)";
+                } else {
+                    e.source = DefaultSource::UserOverride;
+                    e.reason = "explicit user drafting depth";
+                }
+                e.changed_from_base = (e.value != e.base_value);
+            } else if (auto_apply) {
+                cfg->n_spec = target_depth;
+                cfg->given["--num-speculative-tokens"] = "omni-auto (qwen4 DFlash2)";
+                e.value             = target_nspec;
+                e.source            = DefaultSource::AutoModel;
+                e.reason            = "Qwen4 DFlash2 Wave-2 operating point (d=" + target_nspec + " adaptive, draft-depth-load=off)";
+                e.changed_from_base = (e.value != e.base_value);
+            } else {
+                e.value             = cfg->n_spec < 0 ? base_nspec : std::to_string(cfg->n_spec);
+                e.source            = (master_disabled && !mode_blocks_adaptive && !user_blocks_auto)
+                                          ? DefaultSource::OptOut
+                                          : DefaultSource::BaseDefault;
+                e.reason            = (e.source == DefaultSource::OptOut)
+                                          ? "reverted to drafter operating point via --no-omni-defaults"
+                                          : "drafter operating point";
+                e.changed_from_base = false;
+            }
+            out->entries.push_back(std::move(e));
+        }
+
+        /* 2. draft-depth */
+        {
+            ResolvedDefault e;
+            e.key          = "draft-depth";
+            e.base_value   = "fixed";
+            e.opt_out_hint = "--draft-depth fixed";
+            if (user_depth && !cfg->draft_depth_adaptive) {
+                e.value             = "fixed";
+                e.source            = policy_active ? DefaultSource::OptOut
+                                                    : DefaultSource::LegacyOptinIgnored;
+                e.reason            = policy_active
+                                          ? "explicitly opted out of Qwen4 DFlash2 adaptive depth (--draft-depth fixed)"
+                                          : "matches fixed draft depth";
+                e.changed_from_base = false;
+            } else if (user_depth && cfg->draft_depth_adaptive) {
+                e.value             = "adaptive";
+                e.source            = (policy_active && user_matches_wave2_adaptive)
+                                          ? DefaultSource::LegacyOptinIgnored
+                                          : DefaultSource::UserOverride;
+                e.reason            = (policy_active && user_matches_wave2_adaptive)
+                                          ? "matches Qwen4 DFlash2 Wave-2 default (d=" + target_nspec + " adaptive, draft-depth-load=off)"
+                                          : "explicitly enabled by user";
+                e.changed_from_base = true;
+            } else if (auto_apply) {
+                cfg->draft_depth_adaptive = true;
+                cfg->given["--draft-depth"] = "omni-auto (qwen4 DFlash2)";
+                cfg->draft_coupling = true;
+                cfg->given["--draft-coupling"] = "omni-auto (qwen4 DFlash2)";
+                e.value             = "adaptive";
+                e.source            = DefaultSource::AutoModel;
+                e.reason            = "Qwen4 DFlash2 Wave-2 adaptive depth (d=" + target_nspec + ", draft-depth-load=off)";
+                e.changed_from_base = true;
+            } else if (mode_blocks_adaptive) {
+                e.value             = "fixed";
+                e.source            = DefaultSource::BaseDefault;
+                e.reason            = !couple_ops_ready
+                                          ? "kept fixed (coupled DFlash2 ops unavailable on backend)"
+                                          : "kept fixed for current execution mode";
+                e.changed_from_base = false;
+            } else if (master_disabled) {
+                e.value             = "fixed";
+                e.source            = DefaultSource::OptOut;
+                e.reason            = "reverted to fixed via --no-omni-defaults";
+                e.changed_from_base = false;
+            } else {
+                e.value             = "fixed";
+                e.source            = DefaultSource::BaseDefault;
+                e.reason            = "kept fixed because user configured drafting explicitly";
+                e.changed_from_base = false;
+            }
+            out->entries.push_back(std::move(e));
+        }
+
+        /* 3. draft-coupling (reflect auto-enabled coupling required by draft-depth=adaptive) */
+        {
+            ResolvedDefault e;
+            e.key          = "draft-coupling";
+            e.base_value   = "off";
+            e.opt_out_hint = "--draft-depth fixed";
+            if (user_coupling && !cfg->draft_coupling) {
+                e.value             = "off";
+                e.source            = policy_active ? DefaultSource::OptOut
+                                                    : DefaultSource::LegacyOptinIgnored;
+                e.reason            = policy_active
+                                          ? "explicitly disabled by user (--draft-coupling off)"
+                                          : "matches base off default";
+                e.changed_from_base = false;
+            } else if (user_coupling && cfg->draft_coupling) {
+                e.value             = "on";
+                e.source            = (policy_active && user_matches_wave2_adaptive)
+                                          ? DefaultSource::LegacyOptinIgnored
+                                          : DefaultSource::UserOverride;
+                e.reason            = (policy_active && user_matches_wave2_adaptive)
+                                          ? "matches Qwen4 DFlash2 adaptive depth coupling"
+                                          : "explicitly enabled by user";
+                e.changed_from_base = true;
+            } else if (cfg->draft_coupling) {
+                e.value             = "on";
+                if (auto_apply) {
+                    e.source = DefaultSource::AutoModel;
+                    e.reason = "required by Qwen4 DFlash2 adaptive draft depth";
+                } else if (policy_active && user_matches_wave2_adaptive) {
+                    e.source = DefaultSource::LegacyOptinIgnored;
+                    e.reason = "matches Qwen4 DFlash2 adaptive depth coupling";
+                } else {
+                    e.source = DefaultSource::UserOverride;
+                    e.reason = "implied by user --draft-depth adaptive / --draft-verify traversal|block / --spec-online-estimator on";
+                }
+                e.changed_from_base = true;
+            } else {
+                e.value             = "off";
+                e.source            = DefaultSource::BaseDefault;
+                e.reason            = "coupled drafting inactive";
+                e.changed_from_base = false;
+            }
+            out->entries.push_back(std::move(e));
+        }
+    } else {
+        /* Non-Qwen4 DFlash2 model: keep stock fixed draft-depth until empirically verified. */
         ResolvedDefault e;
         e.key          = "draft-depth";
         e.base_value   = "fixed";
-        e.value        = cfg.draft_depth_adaptive ? "adaptive" : "fixed";
+        e.value        = cfg->draft_depth_adaptive ? "adaptive" : "fixed";
         e.opt_out_hint = "--draft-depth fixed";
-        const bool given = has_user_flag(cfg, "--draft-depth");
-        if (given && cfg.draft_depth_adaptive) {
+        if (user_depth && cfg->draft_depth_adaptive) {
             e.source            = DefaultSource::UserOverride;
-            e.reason            = "explicitly enabled by user (staged for Wave-2 auto-promotion after C1 gate)";
+            e.reason            = "explicitly enabled by user";
             e.changed_from_base = true;
-        } else if (given) {
+        } else if (user_depth) {
             e.source            = DefaultSource::LegacyOptinIgnored;
-            e.reason            = "matches Wave-1 default (fixed)";
+            e.reason            = "matches base fixed default";
             e.changed_from_base = false;
         } else {
             e.source            = DefaultSource::BaseDefault;
-            e.reason            = "held at fixed in Wave-1 pending C1 T=0.0+T=0.6 composition gate";
+            e.reason            = "kept fixed (adaptive depth auto-policy verified for qwen4exp DFlash2 only)";
             e.changed_from_base = false;
         }
         out->entries.push_back(std::move(e));
     }
 
-    /* spec-verify-budget (held at 0 in Wave-1) */
+    /* spec-verify-budget (remains strictly opt-in 0 unless explicitly set by user) */
     {
         ResolvedDefault e;
         e.key          = "spec-verify-budget";
         e.base_value   = "0";
-        e.value        = std::to_string(cfg.spec_verify_budget);
+        e.value        = std::to_string(cfg->spec_verify_budget);
         e.opt_out_hint = "--spec-verify-budget 0";
-        const bool given = has_user_flag(cfg, "--spec-verify-budget");
-        if (given && cfg.spec_verify_budget > 0) {
+        const bool given = has_user_flag(*cfg, "--spec-verify-budget");
+        if (given && cfg->spec_verify_budget > 0) {
             e.source            = DefaultSource::UserOverride;
-            e.reason            = "explicitly enabled by user (staged for Wave-2 auto-promotion after C1 gate)";
+            e.reason            = "explicitly enabled by user";
             e.changed_from_base = true;
         } else if (given) {
             e.source            = DefaultSource::LegacyOptinIgnored;
-            e.reason            = "matches Wave-1 default (0 / off)";
+            e.reason            = "matches default (0 / off)";
             e.changed_from_base = false;
         } else {
             e.source            = DefaultSource::BaseDefault;
-            e.reason            = "held at 0 in Wave-1 pending C1 T=0.0+T=0.6 composition gate";
+            e.reason            = "opt-in verify budget (default 0 / off)";
             e.changed_from_base = false;
         }
         out->entries.push_back(std::move(e));
+    }
+}
+
+/* ---- Wave-2 Rule: Per-Model Official Sampling Defaults (Tier 3) ----
+ * Effective 4-tier per-request sampling precedence:
+ *   1. API Request Parameter (JSON "temperature": 0.0, etc. -- applied in server/oai.cpp)
+ *   2. Explicit Server Config (--temp/--top-p/--top-k/--presence-penalty, --generation-config,
+ *      sidecar, or container generation.* metadata)
+ *   3. Omni Per-Model Recommended Default (profile->sampling when !master_disabled)
+ *   4. Engine Base Default (SamplingParams{}: T=1, top_p=1, top_k=0, presence_penalty=0) */
+void resolve_model_sampling(const ModelDefaultProfile* profile,
+                            const AutoPolicyContext& ctx,
+                            bool master_disabled,
+                            const Config& cfg,
+                            ResolvedDefaults* out) {
+    const SamplingParams eff =
+        resolve_profile_sampling(profile, !master_disabled, ctx.file_sampling, cfg);
+    out->model_profile.effective_sampling = eff;
+
+    const SamplingParams base{};
+    const bool origin_is_user_file =
+        (ctx.file_sampling_origin == "generation-config" || ctx.file_sampling_origin == "sidecar");
+    const std::string origin_label = ctx.file_sampling_origin.empty()
+                                         ? std::string("container metadata")
+                                         : ctx.file_sampling_origin;
+    const std::string prof_reason =
+        (profile && !profile->sampling_evidence.empty())
+            ? profile->sampling_evidence
+            : (profile ? ("model profile '" + profile->profile_id + "'") : std::string("model profile"));
+
+    auto record_float = [&](const char* key, const char* flag, const char* opt_out_base,
+                            float served, float base_val,
+                            bool cli_set, bool file_set,
+                            bool has_prof, float prof_v) {
+        ResolvedDefault e;
+        e.key          = key;
+        e.base_value   = format_float_short(base_val);
+        e.value        = format_float_short(served);
+        e.opt_out_hint = opt_out_base;
+        e.changed_from_base = !near_f(served, base_val);
+
+        if (cli_set) {
+            if (!master_disabled && has_prof && !file_set && near_f(served, prof_v)) {
+                e.source = DefaultSource::LegacyOptinIgnored;
+                e.reason = "matches model-profile recommended default (" + prof_reason + ")";
+            } else if (!master_disabled && has_prof && !file_set &&
+                       near_f(served, base_val) && !near_f(prof_v, base_val)) {
+                e.source = DefaultSource::OptOut;
+                e.reason = std::string("explicitly reset to base default via ") + flag;
+            } else if ((!has_prof || master_disabled) && !file_set && near_f(served, base_val)) {
+                e.source = DefaultSource::LegacyOptinIgnored;
+                e.reason = "matches engine base default";
+            } else {
+                e.source = DefaultSource::UserOverride;
+                e.reason = std::string("explicit server config (") + flag + ")";
+            }
+        } else if (file_set) {
+            e.source = origin_is_user_file ? DefaultSource::UserOverride : DefaultSource::AutoModel;
+            e.reason = "from " + origin_label;
+        } else if (!master_disabled && has_prof) {
+            e.source = DefaultSource::AutoModel;
+            e.reason = prof_reason;
+        } else if (master_disabled && has_prof && !near_f(prof_v, base_val)) {
+            e.source = DefaultSource::OptOut;
+            e.reason = "reverted to engine base default via --no-omni-defaults";
+        } else {
+            e.source = DefaultSource::BaseDefault;
+            e.reason = "engine base sampling default";
+        }
+        out->entries.push_back(std::move(e));
+    };
+
+    auto record_int = [&](const char* key, const char* flag, const char* opt_out_base,
+                          int served, int base_val,
+                          bool cli_set, bool file_set,
+                          bool has_prof, int prof_v) {
+        ResolvedDefault e;
+        e.key          = key;
+        e.base_value   = std::to_string(base_val);
+        e.value        = std::to_string(served);
+        e.opt_out_hint = opt_out_base;
+        e.changed_from_base = (served != base_val);
+
+        if (cli_set) {
+            if (!master_disabled && has_prof && !file_set && served == prof_v) {
+                e.source = DefaultSource::LegacyOptinIgnored;
+                e.reason = "matches model-profile recommended default (" + prof_reason + ")";
+            } else if (!master_disabled && has_prof && !file_set &&
+                       served == base_val && prof_v != base_val) {
+                e.source = DefaultSource::OptOut;
+                e.reason = std::string("explicitly reset to base default via ") + flag;
+            } else if ((!has_prof || master_disabled) && !file_set && served == base_val) {
+                e.source = DefaultSource::LegacyOptinIgnored;
+                e.reason = "matches engine base default";
+            } else {
+                e.source = DefaultSource::UserOverride;
+                e.reason = std::string("explicit server config (") + flag + ")";
+            }
+        } else if (file_set) {
+            e.source = origin_is_user_file ? DefaultSource::UserOverride : DefaultSource::AutoModel;
+            e.reason = "from " + origin_label;
+        } else if (!master_disabled && has_prof) {
+            e.source = DefaultSource::AutoModel;
+            e.reason = prof_reason;
+        } else if (master_disabled && has_prof && prof_v != base_val) {
+            e.source = DefaultSource::OptOut;
+            e.reason = "reverted to engine base default via --no-omni-defaults";
+        } else {
+            e.source = DefaultSource::BaseDefault;
+            e.reason = "engine base sampling default";
+        }
+        out->entries.push_back(std::move(e));
+    };
+
+    const ModelSamplingDefaults empty_s{};
+    const ModelSamplingDefaults& ps = profile ? profile->sampling : empty_s;
+    const bool file_any = ctx.file_sampling.any();
+    const bool has_ptemp = !file_any && ps.temperature.has_value();
+    const bool has_ptopp = !file_any && ps.top_p.has_value();
+    const bool has_ptopk = !file_any && ps.top_k.has_value();
+    const bool has_pminp = !file_any && ps.min_p.has_value();
+
+    record_float("default-temperature", "--temp", "--temp 1",
+                 eff.temp, base.temp,
+                 cfg.sample_temp >= 0.0f, ctx.file_sampling.temp >= 0.0f,
+                 has_ptemp, has_ptemp ? *ps.temperature : 0.0f);
+    record_float("default-top-p", "--top-p", "--top-p 1",
+                 eff.top_p, base.top_p,
+                 cfg.sample_top_p >= 0.0f, ctx.file_sampling.top_p >= 0.0f,
+                 has_ptopp, has_ptopp ? *ps.top_p : 0.0f);
+    record_int("default-top-k", "--top-k", "--top-k 0",
+               eff.top_k, base.top_k,
+               cfg.sample_top_k >= 0, ctx.file_sampling.top_k >= 0,
+               has_ptopk, has_ptopk ? *ps.top_k : 0);
+    if (has_pminp || ctx.file_sampling.min_p >= 0.0f || cfg.sample_min_p >= 0.0f) {
+        record_float("default-min-p", "--min-p", "--min-p 0",
+                     eff.min_p, base.min_p,
+                     cfg.sample_min_p >= 0.0f, ctx.file_sampling.min_p >= 0.0f,
+                     has_pminp, has_pminp ? *ps.min_p : 0.0f);
+    }
+    if ((!file_any && ps.presence_penalty.has_value()) || cfg.sample_pres_penalty.has_value()) {
+        const bool has_pp = !file_any && ps.presence_penalty.has_value();
+        record_float("default-presence-penalty", "--presence-penalty", "--presence-penalty 0",
+                     eff.pres_penalty, base.pres_penalty,
+                     cfg.sample_pres_penalty.has_value(), false,
+                     has_pp, has_pp ? *ps.presence_penalty : 0.0f);
     }
 }
 
@@ -459,17 +1000,20 @@ void resolve_dflash2_wave2_placeholder(const AutoPolicyContext& ctx,
  * env var is exported for another model in a multi-model fleet). */
 void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
                                     const Config& cfg,
+                                    bool cvec_capture,
                                     const EnvLookup& env_fn,
                                     ResolvedDefaults* out) {
-    const int eff_spec = (cfg.kld() || cfg.calib())
+    const int eff_spec = (cfg.kld() || cfg.calib() || cvec_capture)
                              ? 0
                              : (cfg.n_spec >= 0 ? cfg.n_spec
                                                 : (ctx.probe.draft_depth > 0 ? ctx.probe.draft_depth : 0));
-    const bool backend_is_aql = (ctx.device_backend == "aql");
-    const bool is_rdna4       = is_rdna4_arch(ctx.gpu_arch);
-    const bool has_drafter    = ctx.has_dflash2 || (ctx.probe.draft_depth > 0);
-    const bool df2_active     = ctx.has_dflash2 && eff_spec > 0 && cfg.spec_ngram == 0 &&
-                                !cfg.kld() && !cfg.calib();
+    const bool backend_is_aql  = (ctx.device_backend == "aql");
+    const bool backend_is_cuda = (ctx.device_backend == "cuda");
+    const bool is_rdna4        = is_rdna4_arch(ctx.gpu_arch);
+    const bool is_bw_sm90      = backend_is_cuda && is_sm90_plus(ctx.gpu_arch);
+    const bool has_drafter     = ctx.has_dflash2 || (ctx.probe.draft_depth > 0);
+    const bool df2_active      = ctx.has_dflash2 && eff_spec > 0 && cfg.spec_ngram == 0 &&
+                                 !cfg.kld() && !cfg.calib() && !cvec_capture;
 
     /* 1. AQL Chained Launches (core/device/dispatch.cpp:1006: exact "0" disables) */
     bool aql_chain_active = false;
@@ -864,7 +1408,137 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
         "inactive (requires qwen4exp, AQL backend, and qsa_work_bkey_tail kernel)",
         qsa_tail_eligible, env_fn, out);
 
-    /* 11. .omni embedded default HATS profile (Bucket B8)
+    /* 11. Wave-2 Blackwell sm_90+ & Zero-Sync GPU Multilingual Guard Read-Only Introspection */
+    /* 11a. RADIANCE_BW_PDL (libbw/bw_pdl_logic.h: default ON ONLY when CUDA sm_90+ AND a
+     * PDL-capable libbw plugin is loaded on the device; case-insensitive bool parser). */
+    {
+        const char* raw = get_env_raw(env_fn, "RADIANCE_BW_PDL");
+        const bool env_set = (raw && raw[0] != '\0');
+        const bool pdl_eligible = is_bw_sm90 && ctx.has_bw_pdl_kernel;
+        if (pdl_eligible || env_set) {
+            const bool parsed = parse_bw_env_bool(raw, true);
+            ResolvedDefault e;
+            e.key          = "bw-pdl";
+            e.base_value   = pdl_eligible ? "on" : "off";
+            e.opt_out_hint = "RADIANCE_BW_PDL=0";
+            if (!pdl_eligible) {
+                e.value             = "off";
+                e.source            = bw_env_is_explicit_false(raw) ? DefaultSource::LegacyOptinIgnored
+                                                                    : DefaultSource::BaseDefault;
+                e.reason            = !is_bw_sm90
+                                          ? "inactive (requires CUDA backend on sm_90+ Hopper/Blackwell)"
+                                          : "inactive (PDL-capable libbw kernel plugin not loaded on this device)";
+                e.changed_from_base = false;
+            } else if (!parsed) {
+                e.value             = "off";
+                e.source            = DefaultSource::OptOut;
+                e.reason            = "disabled via RADIANCE_BW_PDL=0";
+                e.changed_from_base = true;
+            } else if (bw_env_is_explicit_true(raw)) {
+                e.value             = "on";
+                e.source            = DefaultSource::LegacyOptinIgnored;
+                e.reason            = "Programmatic Dependent Launch (PDL) on CUDA sm_90+ (bit-exact)";
+                e.changed_from_base = false;
+            } else {
+                e.value             = "on";
+                e.source            = DefaultSource::DefaultOn;
+                e.reason            = "Programmatic Dependent Launch (PDL) on CUDA sm_90+ (bit-exact)";
+                e.changed_from_base = false;
+            }
+            out->entries.push_back(std::move(e));
+        }
+    }
+
+    /* 11b. RADIANCE_BW_KV_RAW8 (libbw/bw_attn_logic.h: default OFF opt-in ONLY when CUDA
+     * sm_90+, raw8-capable libbw plugin is loaded, and 8-bit KV cache is active). */
+    {
+        const char* raw = get_env_raw(env_fn, "RADIANCE_BW_KV_RAW8");
+        const bool env_set = (raw && raw[0] != '\0');
+        const bool kv_is_8bit = (cfg.kv_cache_dtype == "i8" || cfg.kv_cache_dtype == "fp8");
+        const bool raw8_hw_ready = is_bw_sm90 && ctx.has_bw_kv_raw8_kernel;
+        const bool raw8_eligible = raw8_hw_ready && kv_is_8bit;
+        if (raw8_hw_ready || env_set) {
+            const bool parsed = parse_bw_env_bool(raw, false);
+            ResolvedDefault e;
+            e.key          = "bw-kv-raw8";
+            e.base_value   = "off";
+            e.opt_out_hint = "RADIANCE_BW_KV_RAW8=1";
+            if (!raw8_eligible) {
+                e.value             = "off";
+                e.source            = bw_env_is_explicit_false(raw) ? DefaultSource::LegacyOptinIgnored
+                                                                    : DefaultSource::BaseDefault;
+                e.reason            = !is_bw_sm90
+                                          ? "inactive (requires CUDA backend on sm_90+)"
+                                          : (!ctx.has_bw_kv_raw8_kernel
+                                                 ? "inactive (raw8-capable libbw kernel plugin not loaded on this device)"
+                                                 : "inactive (requires 8-bit kv-cache-dtype: i8 or fp8)");
+                e.changed_from_base = false;
+            } else if (parsed) {
+                e.value             = "on";
+                e.source            = DefaultSource::UserOverride;
+                e.reason            = "explicit opt-in raw 8-bit KV SMEM staging on sm_90+ (2x lower sK+sV_T SMEM, bit-exact)";
+                e.changed_from_base = true;
+            } else if (bw_env_is_explicit_false(raw)) {
+                e.value             = "off";
+                e.source            = DefaultSource::LegacyOptinIgnored;
+                e.reason            = "matches opt-in off default (RADIANCE_BW_KV_RAW8=1 enables)";
+                e.changed_from_base = false;
+            } else {
+                e.value             = "off";
+                e.source            = DefaultSource::BaseDefault;
+                e.reason            = "opt-in raw 8-bit KV SMEM staging on sm_90+ (RADIANCE_BW_KV_RAW8=1)";
+                e.changed_from_base = false;
+            }
+            out->entries.push_back(std::move(e));
+        }
+    }
+
+    /* 11c. RADIANCE_MLGUARD_GPU (core/engine_draft.cpp: exact "0" disables; active when
+     * --multilingual-guard is enabled and device guard ops sample_mguard_gate/apply are loaded).
+     * SECURITY: NEVER record the guard file path! */
+    {
+        const char* raw = get_env_raw(env_fn, "RADIANCE_MLGUARD_GPU");
+        const bool mguard_active = !cfg.multilingual_guard.empty();
+        const bool mlguard_gpu_eligible =
+            mguard_active && ctx.has_mlguard_gpu_ops && (ctx.device_backend != "host");
+        if (mguard_active || raw != nullptr) {
+            ResolvedDefault e;
+            e.key          = "mlguard-gpu";
+            e.base_value   = mlguard_gpu_eligible ? "on" : "off";
+            e.opt_out_hint = "RADIANCE_MLGUARD_GPU=0";
+            if (!mguard_active) {
+                e.value             = "off";
+                e.source            = env_is_exact_zero(raw) ? DefaultSource::LegacyOptinIgnored
+                                                             : DefaultSource::BaseDefault;
+                e.reason            = "inactive (--multilingual-guard is off)";
+                e.changed_from_base = false;
+            } else if (!mlguard_gpu_eligible) {
+                e.value             = "off";
+                e.source            = env_is_exact_zero(raw) ? DefaultSource::LegacyOptinIgnored
+                                                             : DefaultSource::BaseDefault;
+                e.reason            = "inactive (GPU guard ops sample_mguard_gate/apply unavailable on backend; CPU fallback)";
+                e.changed_from_base = false;
+            } else if (env_is_exact_zero(raw)) {
+                e.value             = "off";
+                e.source            = DefaultSource::OptOut;
+                e.reason            = "disabled via RADIANCE_MLGUARD_GPU=0 (using CPU fallback path)";
+                e.changed_from_base = true;
+            } else if (env_is_exact_one(raw)) {
+                e.value             = "on";
+                e.source            = DefaultSource::LegacyOptinIgnored;
+                e.reason            = "zero-sync GPU multilingual guard active (issue-ahead pipelining preserved)";
+                e.changed_from_base = false;
+            } else {
+                e.value             = "on";
+                e.source            = DefaultSource::DefaultOn;
+                e.reason            = "zero-sync GPU multilingual guard active (issue-ahead pipelining preserved)";
+                e.changed_from_base = false;
+            }
+            out->entries.push_back(std::move(e));
+        }
+    }
+
+    /* 12. .omni embedded default HATS profile (Bucket B8)
      * Mirrors engine_bringup.cpp:2083: only activates when cfg.control_vector == "disabled" and
      * !cfg.control_vector_given (note: --control-vector-slots N sets control_vector = "off"). */
     if (ctx.is_omni_container && ctx.omni_has_default_hats && ctx.probe.control_vector_ok) {
@@ -907,37 +1581,15 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
     }
 }
 
-/* ---- Strict No-Lossy-Defaults & Trade-Off Guardrails (Bucket D — NEVER Auto-Enabled!) ---- */
+/* ---- Strict No-Lossy-Defaults & Trade-Off Guardrails (Bucket D — NEVER Auto-Enabled!) ----
+ * Note: kv-cache-dtype is resolved earlier in resolve_kv_cache_policy() so verified profiles
+ * (e.g. qwen4exp verified-i8) and pinned-bf16-sensitive models (Inkling-2) take effect before
+ * hardware/kernel introspection runs. */
 void resolve_lossy_and_optin_guardrails(const AutoPolicyContext& ctx,
                                         const Config& cfg,
                                         const EnvLookup& env_fn,
                                         ResolvedDefaults* out) {
-    /* 1. kv-cache-dtype: strictly lossless bf16 default (T1) */
-    {
-        ResolvedDefault e;
-        e.key            = "kv-cache-dtype";
-        e.base_value     = "bf16";
-        e.value          = cfg.kv_cache_dtype.empty() ? "bf16" : cfg.kv_cache_dtype;
-        e.opt_out_hint   = "--kv-cache-dtype i8";
-        e.is_lossy_guard = true;
-        const bool given = has_user_flag(cfg, "--kv-cache-dtype");
-        if (given && e.value != "bf16") {
-            e.source            = DefaultSource::UserOverride;
-            e.reason            = "explicit user KV cache dtype override";
-            e.changed_from_base = true;
-        } else if (given) {
-            e.source            = DefaultSource::LegacyOptinIgnored;
-            e.reason            = "matches strictly lossless bf16 default";
-            e.changed_from_base = false;
-        } else {
-            e.source            = DefaultSource::BaseDefault;
-            e.reason            = "strictly lossless default (No Lossy Defaults)";
-            e.changed_from_base = false;
-        }
-        out->entries.push_back(std::move(e));
-    }
-
-    /* 2. state-cache-dtype: strictly lossless f32 default (T2) */
+    /* 1. state-cache-dtype: strictly lossless f32 default (T2) */
     {
         ResolvedDefault e;
         e.key            = "state-cache-dtype";
@@ -1023,9 +1675,11 @@ void resolve_lossy_and_optin_guardrails(const AutoPolicyContext& ctx,
         out->entries.push_back(std::move(e));
     }
 
-    /* 5. multilingual-guard: strictly opt-in (-32.5% c=1 TP=2 sync cost; T7).
+    /* 5. multilingual-guard: strictly opt-in (T7).
      * SECURITY: NEVER record the file path in value or reason -- only "on" / "off"! */
     {
+        const ResolvedDefault* mg_gpu = out->find("mlguard-gpu");
+        const bool gpu_path_on = (mg_gpu && mg_gpu->value == "on");
         ResolvedDefault e;
         e.key            = "multilingual-guard";
         e.base_value     = "off";
@@ -1034,11 +1688,13 @@ void resolve_lossy_and_optin_guardrails(const AutoPolicyContext& ctx,
         e.is_lossy_guard = true;
         if (!cfg.multilingual_guard.empty()) {
             e.source            = DefaultSource::UserOverride;
-            e.reason            = "explicit opt-in (synchronous readback cost)";
+            e.reason            = gpu_path_on
+                                      ? "explicit opt-in (zero-sync GPU guard active)"
+                                      : "explicit opt-in (CPU fallback synchronous readback path)";
             e.changed_from_base = true;
         } else {
             e.source            = DefaultSource::BaseDefault;
-            e.reason            = "strictly opt-in (-32.5% c=1 / -10.9% c=4 TP=2 sync cost)";
+            e.reason            = "strictly opt-in (behavioral script-leak guard; 0% overhead when off)";
             e.changed_from_base = false;
         }
         out->entries.push_back(std::move(e));
@@ -1182,24 +1838,54 @@ void resolve_auto_defaults(const AutoPolicyContext& ctx,
                            const EnvLookup& env_fn) {
     if (!cfg || !out) return;
     *out = ResolvedDefaults{};
-    out->master_disabled    = !cfg->omni_defaults;
-    out->ctx                = ctx;
-    out->ctx.gpu_arch       = safe_label(ctx.gpu_arch, "unknown");
-    out->ctx.device_backend = safe_label(ctx.device_backend, "unknown");
-    out->ctx.model_arch     = safe_label(ctx.model_arch, "unknown");
-    out->ctx.container_kind = safe_container_kind(ctx);
+    out->master_disabled          = !cfg->omni_defaults;
+    out->ctx                      = ctx;
+    out->ctx.gpu_arch             = safe_label(ctx.gpu_arch, "unknown");
+    out->ctx.device_backend       = safe_label(ctx.device_backend, "unknown");
+    out->ctx.model_arch           = safe_label(ctx.model_arch, "unknown");
+    out->ctx.container_kind       = safe_container_kind(ctx);
+    out->ctx.file_sampling_origin = safe_sampling_origin(ctx.file_sampling_origin);
+    /* Never retain raw model_name in resolved context after profile matching (zero path risk). */
+    const ModelDefaultProfile* profile = match_model_profile(out->ctx.model_arch, ctx.model_name);
+    out->ctx.model_name.clear();
     if (out->ctx.tp < 1) out->ctx.tp = 1;
     if (out->ctx.n_cards <= 0) out->ctx.n_cards = out->ctx.tp;
     if (out->ctx.tp <= 1) out->ctx.p2p_ok = false;
 
-    /* Wave-1 rules (strictly proven lossless wins & deterministic hardware/model gates). */
+    /* Populate static verified profile metadata (zero host paths or secrets). */
+    if (profile) {
+        out->model_profile.matched              = true;
+        out->model_profile.profile_id           = profile->profile_id;
+        out->model_profile.display_name         = profile->display_name;
+        out->model_profile.kv_test_status       = profile->kv_test_status;
+        out->model_profile.kv_evidence          = profile->kv_evidence;
+        out->model_profile.recommended_sampling = profile->sampling;
+        out->model_profile.sampling_evidence    = profile->sampling_evidence;
+    } else {
+        out->model_profile.matched        = false;
+        out->model_profile.profile_id     = "generic";
+        out->model_profile.display_name   = "Generic (untested)";
+        out->model_profile.kv_test_status = KvTestStatus::UntestedSafeBf16;
+        out->model_profile.kv_evidence    = "Untested model -- stays safe lossless bf16";
+    }
+
+    const char* cap_raw = get_env_raw(env_fn, "RADIANCE_CVEC_CAPTURE_FILE");
+    const bool cvec_capture = (cap_raw && cap_raw[0] != '\0');
+    out->mode_blocks_kv_advisory =
+        cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture;
+
+    /* Wave-1 + Wave-2 rules (in dependency order: KV policy and drafting resolve before
+     * hardware/kernel reflection so bw-kv-raw8 and spechub-chain see final effective state). */
     resolve_defer_think_grammar(out->master_disabled, cfg, out);
-    resolve_qwen4_serial_mtp(out->ctx, out->master_disabled, cfg, out);
-    resolve_dflash2_wave2_placeholder(out->ctx, *cfg, out);
-    resolve_kernel_and_hw_defaults(out->ctx, *cfg, env_fn, out);
+    resolve_kv_cache_policy(profile, out->master_disabled, cvec_capture, cfg, out);
+    resolve_qwen4_serial_mtp(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
+    resolve_qwen4_dflash2(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
+    resolve_model_sampling(profile, out->ctx, out->master_disabled, *cfg, out);
+    resolve_kernel_and_hw_defaults(out->ctx, *cfg, cvec_capture, env_fn, out);
     resolve_lossy_and_optin_guardrails(out->ctx, *cfg, env_fn, out);
 
-    out->effective_n_spec = (cfg->kld() || cfg->calib())
+    out->model_profile.kv_cache_dtype = cfg->kv_cache_dtype.empty() ? "bf16" : cfg->kv_cache_dtype;
+    out->effective_n_spec = (cfg->kld() || cfg->calib() || cvec_capture)
                                 ? 0
                                 : (cfg->n_spec >= 0
                                        ? cfg->n_spec
@@ -1212,7 +1898,12 @@ bool evaluate_kv_vram_advisory(const Config& cfg,
                                ResolvedDefaults* rd) {
     if (!rd) return false;
     if (rd->master_disabled) return false;
+    if (cfg.deterministic || cfg.kld() || cfg.calib() || rd->mode_blocks_kv_advisory) return false;
     if (cfg.kv_cache_dtype != "bf16") return false;
+    /* Only advise i8 on untested models running bf16: never advise i8 on KV-sensitive models
+     * (PinnedBf16Sensitive, e.g. Inkling-2) or on verified-i8 models where the user explicitly
+     * opted out to bf16! */
+    if (rd->model_profile.kv_test_status != KvTestStatus::UntestedSafeBf16) return false;
     if (resolved_kv_tokens <= 0) return false;
     if (resolved_kv_tokens >= kKvAdvisoryTokenThreshold) return false;
     /* Never nudge toward lossy i8 when lossless bf16 already fits the full max context! */
@@ -1226,14 +1917,14 @@ bool evaluate_kv_vram_advisory(const Config& cfg,
     if (effective_max_ctx > 0) {
         std::snprintf(buf, sizeof buf,
                       "lossless bf16 KV fits %lld tokens (< %lld threshold and < %lld max-model-len); "
-                      "pass --kv-cache-dtype i8 for ~2x capacity (slightly lossy; never auto-enabled)",
+                      "pass --kv-cache-dtype i8 for ~2x capacity (unverified on this model; never auto-enabled)",
                       (long long)resolved_kv_tokens,
                       (long long)kKvAdvisoryTokenThreshold,
                       (long long)effective_max_ctx);
     } else {
         std::snprintf(buf, sizeof buf,
                       "lossless bf16 KV fits %lld tokens (< %lld); "
-                      "pass --kv-cache-dtype i8 for ~2x capacity (slightly lossy; never auto-enabled)",
+                      "pass --kv-cache-dtype i8 for ~2x capacity (unverified on this model; never auto-enabled)",
                       (long long)resolved_kv_tokens,
                       (long long)kKvAdvisoryTokenThreshold);
     }
@@ -1246,7 +1937,8 @@ void refresh_post_declare_defaults(const Config& cfg,
                                    bool softshield_from_hats,
                                    const std::string& loop_breaker_mode,
                                    bool grammar_jump_active,
-                                   ResolvedDefaults* rd) {
+                                   ResolvedDefaults* rd,
+                                   int mlguard_gpu_live_state) {
     if (!rd) return;
     auto find_mut = [&](const char* key) -> ResolvedDefault* {
         for (ResolvedDefault& e : rd->entries)
@@ -1335,6 +2027,22 @@ void refresh_post_declare_defaults(const Config& cfg,
             e->changed_from_base = false;
         }
     }
+
+    /* 4. mlguard-gpu: optional post-declare synchronization (0 = CPU fallback/disabled, 1 = active). */
+    if (mlguard_gpu_live_state >= 0) {
+        if (ResolvedDefault* e = find_mut("mlguard-gpu")) {
+            if (mlguard_gpu_live_state == 0 && e->value == "on") {
+                e->value             = "off";
+                e->source            = DefaultSource::BaseDefault;
+                e->reason            = "inactive after declare (fell back to CPU path or disabled)";
+                e->changed_from_base = false;
+                if (ResolvedDefault* mg = find_mut("multilingual-guard")) {
+                    if (mg->value == "on")
+                        mg->reason = "explicit opt-in (CPU fallback synchronous readback path)";
+                }
+            }
+        }
+    }
 }
 
 const ResolvedDefault* ResolvedDefaults::find(const std::string& key) const {
@@ -1385,6 +2093,31 @@ std::vector<std::string> ResolvedDefaults::format_startup_lines() const {
         lines.push_back("[omni-defaults]   model    : " + ctx.model_arch +
                         " (." + ctx.container_kind + hc_tag + hats_tag +
                         ", drafter=" + drf + ")");
+    }
+
+    /* Per-model verified profile line (Wave-2; zero paths or secrets) */
+    {
+        std::string samp;
+        auto add_s = [&](const std::string& kv) {
+            if (!samp.empty()) samp += ", ";
+            samp += kv;
+        };
+        const SamplingParams& sp = model_profile.effective_sampling;
+        add_s("T=" + format_float_short(sp.temp));
+        add_s("top_p=" + format_float_short(sp.top_p));
+        add_s("top_k=" + std::to_string(sp.top_k));
+        if (model_profile.recommended_sampling.min_p.has_value() ||
+            !near_f(sp.min_p, 0.0f)) {
+            add_s("min_p=" + format_float_short(sp.min_p));
+        }
+        if (model_profile.recommended_sampling.presence_penalty.has_value() ||
+            !near_f(sp.pres_penalty, 0.0f)) {
+            add_s("pres_pen=" + format_float_short(sp.pres_penalty));
+        }
+        lines.push_back("[omni-defaults]   profile  : " + model_profile.profile_id +
+                        " (kv=" + model_profile.kv_cache_dtype +
+                        " [" + kv_test_status_name(model_profile.kv_test_status) + "]" +
+                        ", sampling: " + samp + ")");
     }
 
     /* Active auto/default-on rules */
@@ -1464,6 +2197,28 @@ std::string ResolvedDefaults::to_json() const {
     c["drafter"]           = drafter_kind_only(ctx);
     c["container_kind"]    = ctx.container_kind;
     root["context"]        = std::move(c);
+
+    Json mp = Json::object();
+    mp["matched"]        = model_profile.matched;
+    mp["id"]             = model_profile.profile_id;
+    mp["display_name"]   = model_profile.display_name;
+    mp["kv_test_status"] = kv_test_status_name(model_profile.kv_test_status);
+    mp["kv_cache_dtype"] = model_profile.kv_cache_dtype;
+    mp["kv_evidence"]    = model_profile.kv_evidence;
+    Json sd = Json::object();
+    if (model_profile.recommended_sampling.temperature)
+        sd["temperature"] = static_cast<double>(*model_profile.recommended_sampling.temperature);
+    if (model_profile.recommended_sampling.top_p)
+        sd["top_p"] = static_cast<double>(*model_profile.recommended_sampling.top_p);
+    if (model_profile.recommended_sampling.top_k)
+        sd["top_k"] = *model_profile.recommended_sampling.top_k;
+    if (model_profile.recommended_sampling.min_p)
+        sd["min_p"] = static_cast<double>(*model_profile.recommended_sampling.min_p);
+    if (model_profile.recommended_sampling.presence_penalty)
+        sd["presence_penalty"] = static_cast<double>(*model_profile.recommended_sampling.presence_penalty);
+    mp["sampling_defaults"] = std::move(sd);
+    mp["sampling_evidence"] = model_profile.sampling_evidence;
+    root["model_profile"]   = std::move(mp);
 
     Json settings = Json::object();
     for (const ResolvedDefault& e : entries) {

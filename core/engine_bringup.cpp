@@ -1853,6 +1853,14 @@ int Engine::declare() {
                                      has_device_op("dflash_conv_add_rmsnorm");
         actx.has_qsa_fused_tail    = has_device_op("qsa_work_bkey_tail");
         actx.has_spechub_device    = has_device_op("mtp_couple_propose");
+        actx.has_dflash_couple_ops = has_device_op("dflash_couple_propose") &&
+                                     has_device_op("mtp_couple_verify");
+        actx.has_mlguard_gpu_ops   = has_device_op("sample_mguard_gate") &&
+                                     has_device_op("sample_mguard_apply");
+        /* Blackwell PDL / raw8 SMEM staging capability flags stay false until a libbw plugin
+         * advertising those kernel capabilities is loaded (prevents false "on" reporting). */
+        actx.has_bw_pdl_kernel     = false;
+        actx.has_bw_kv_raw8_kernel = false;
 
         /* moe-iqr-rtb2 applies ONLY when both the moe_gemm_iqr kernel is loaded AND the model
          * actually has routed MoE experts encoded as rotated fwht128 IQR trellis weights. */
@@ -1885,9 +1893,34 @@ int Engine::declare() {
         }
 
         actx.model_arch = meta_.arch_id ? meta_.arch_id : "";
+        actx.model_name = meta_.name ? meta_.name : "";
         actx.is_omni_container = (omni_ != nullptr);
         actx.omni_has_default_hats = (omni_ && omni_->default_hats_section() != nullptr);
         actx.container_kind = omni_ ? "omni" : (file_ ? "rad" : (ckpt_ ? "checkpoint" : "unknown"));
+
+        /* Snapshot file/container sampling metadata using canonical safe origin labels ONLY
+         * (never host filesystem paths) so startup logs and /server_info agree with
+         * Engine::resolve_sampling_defaults(). */
+        {
+            GenSampling g;
+            if (!cfg_.generation_config.empty() &&
+                gen_sampling_from_file(cfg_.generation_config, /*required=*/false, &g)) {
+                actx.file_sampling_origin = "generation-config";
+            }
+            if (!g.any() && !cfg_.model.empty()) {
+                const std::string side = gen_sidecar_path(cfg_.model);
+                if (gen_sampling_from_file(side, /*required=*/false, &g))
+                    actx.file_sampling_origin = "sidecar";
+            }
+            if (!g.any()) {
+                auto get = [this](const char* field) {
+                    return rad_meta_gets(&meta_, (std::string("generation.") + field).c_str(), nullptr);
+                };
+                if (gen_sampling_from_kv(get, &g))
+                    actx.file_sampling_origin = file_ ? "container" : "checkpoint";
+            }
+            actx.file_sampling = std::move(g);
+        }
 
         const char* da = rad_meta_gets(&meta_, "draft.architectures", "");
         actx.has_dflash2 = (da && std::strstr(da, "DFlash2") != nullptr);
@@ -1962,10 +1995,18 @@ int Engine::declare() {
 
         for (const rad::omni::ResolvedDefault& entry : resolved_defaults_.entries) {
             if (!entry.changed_from_base) continue;
+            /* Sampling defaults (--temp/--top-p/--top-k/--min-p) are recorded via
+             * gen_sampling_sources() in Engine::start_server(); map presence-penalty cleanly. */
+            if (entry.key == "default-temperature" || entry.key == "default-top-p" ||
+                entry.key == "default-top-k" || entry.key == "default-min-p")
+                continue;
+            const std::string dec_key =
+                (entry.key == "default-presence-penalty") ? std::string("--presence-penalty")
+                                                          : ("--" + entry.key);
             if (entry.source == rad::omni::DefaultSource::AutoModel ||
                 entry.source == rad::omni::DefaultSource::AutoHw ||
                 entry.source == rad::omni::DefaultSource::DefaultOn) {
-                decide("--" + entry.key, entry.value,
+                decide(dec_key, entry.value,
                        std::string("omni-auto [") + rad::omni::default_source_name(entry.source) +
                        "]: " + entry.reason);
             }

@@ -664,8 +664,8 @@ static const Flag g_flags[] = {
     "                                    Redirected it prints one greppable key=value line instead" },
 #ifdef RAD_OMNI_ONLY
     /* OMNI-ONLY — DO NOT UPSTREAM: Radiance Omni Smart Auto-Defaults & Opt-Out Switches */
-    { "--omni-defaults",      "BOOL",   "true (default) | false -- enable Radiance Omni lossless Smart Auto-Defaults\n"
-    "                                    (OMNI-ONLY; --no-omni-defaults or RADIANCE_OMNI_DEFAULTS=0 disables)" },
+    { "--omni-defaults",      "BOOL",   "true (default) | false -- enable Radiance Omni Smart Auto-Defaults &\n"
+    "                                    per-model verified profiles (OMNI-ONLY; --no-omni-defaults / RADIANCE_OMNI_DEFAULTS=0)" },
     { "--no-omni-defaults",   nullptr,  "disable all Radiance Omni Smart Auto-Defaults and restore stock upstream\n"
     "                                    defaults (equivalent to --omni-defaults false / RADIANCE_OMNI_DEFAULTS=0)" },
     { "--defer-think-grammar", "BOOL",  "true (default) | false -- defer GBNF grammar mask walks until after </think>\n"
