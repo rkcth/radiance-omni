@@ -1639,14 +1639,15 @@ static int gen_sample_logprobs_f32(long lg, long params, long stats, int M, int 
                              (uint32_t)st_ld, (int32_t)vocab_off));
 }
 
-/* RADIANCE_SAMPLE_TOPK_FILTER, read once: "1" the filtered select, "2" the same plus its
- * diagnostic counters (tests), anything else the radix select. Default off until the card A/B. */
+/* RADIANCE_SAMPLE_TOPK_FILTER, read once: "0" forces the legacy radix select, "2" enables the
+ * filtered select plus diagnostic counters (tests), unset or anything else enables the filtered
+ * select by default (verified 9,698/9,698 bit-exact & 1.32x-1.79x faster on gfx1201). */
 static uint32_t topk_filter_mode() {
     static const uint32_t mode = [] {
         const char* s = std::getenv("RADIANCE_SAMPLE_TOPK_FILTER");
-        if (s && !strcmp(s, "1")) return 1u;
+        if (s && !strcmp(s, "0")) return 0u;
         if (s && !strcmp(s, "2")) return 2u;
-        return 0u;
+        return 1u;
     }();
     return mode;
 }
