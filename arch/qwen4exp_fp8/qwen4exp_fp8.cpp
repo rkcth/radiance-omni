@@ -602,6 +602,39 @@ static bool dfly2_trunk_writes_qsa(const Model& m, const RadBatch* batch) {
     return true;
 }
 
+/* Exact encoding predicate matching libgeneric/gen_layout.cpp's four logit_rerank rows:
+ *   1) plain RAD_BF16
+ *   2) unrotated affine RAD_I8 with RAD_BF16 1x128 tiled scale
+ *   3) unrotated affine RAD_F8E4M3 with RAD_BF16 128x128 tiled scale
+ *   4) unrotated IQR (trellis or affine with RAD_BF16 1x128 scale and sub-byte / aux plane) */
+static bool dfly2_lm_rerank_enc_ok(const RadEncoding& e) {
+    if (e.n_planes <= 0) return false;
+    const uint32_t dt = e.plane[0].dtype;
+    if (rad_enc_is(&e, "plain") && e.n_planes == 1 && dt == RAD_BF16) return true;
+    if (e.transform[0] != '\0') return false;
+    if (std::strncmp(e.plane[0].role, "codes", RAD_ENC_STR) != 0) return false;
+    const RadEncPlane* sc = rad_enc_plane(&e, "scale");
+    if (!sc || sc->kind != RAD_PLANE_TILED || sc->dtype != RAD_BF16) return false;
+    if (rad_enc_is(&e, "affine") && e.n_planes == 2 && e.plane[0].block[0] == 1 &&
+        e.plane[0].block[1] == 1) {
+        if (dt == RAD_I8 && sc->block[0] == 1 && sc->block[1] == 128) return true;
+        if (dt == RAD_F8E4M3 && sc->block[0] == 128 && sc->block[1] == 128) return true;
+        /* Unrotated signed sub-byte IQR (i2..i7) with 1x128 BF16 scale. */
+        if (sc->block[0] == 1 && sc->block[1] == 128 &&
+            (dt == RAD_I2 || dt == RAD_I3 || dt == RAD_I4 || dt == RAD_I5 ||
+             dt == RAD_I6 || dt == RAD_I7))
+            return true;
+    }
+    if (sc->block[0] != 1 || sc->block[1] != 128) return false;
+    if (rad_enc_is(&e, "trellis") && e.plane[0].block[0] == 1 && e.plane[0].block[1] == 1 &&
+        rad_enc_plane(&e, "trellis") != nullptr)
+        return true;
+    if (rad_enc_is(&e, "affine") && e.n_planes == 3 && e.plane[0].block[0] == 1 &&
+        (rad_enc_plane(&e, "zero") || rad_enc_plane(&e, "table") || rad_enc_plane(&e, "grid")))
+        return true;
+    return false;
+}
+
 /* The DFly2-KV drafter: 4-layer zero-KV QSA-aligned block drafter (rad_block_dfly2.h). */
 static int declare_dfly2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
                          Model& m, int base_layer) {
@@ -710,9 +743,7 @@ static int declare_dfly2(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         RadEncoding lme{};
         const bool lm_known = weight_enc(b, nm.f("output.weight"), &lme);
         const uint32_t lm_dt = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
-        const bool lm_ok = (lm_dt == RAD_F8E4M3 || lm_dt == RAD_I8 || lm_dt == RAD_BF16) ||
-                           (lm_known && rad_enc_is(&lme, "iqr"));
-        dc.use_rerank = lm_ok;
+        dc.use_rerank = lm_known ? dfly2_lm_rerank_enc_ok(lme) : (lm_dt == RAD_BF16);
     }
 
     DFly2::Wire dw{};
@@ -722,7 +753,7 @@ static int declare_dfly2(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         dw.qsa_sel[i]  = m.b_dfly_sel[i];
         dw.qsa_sequ[i] = m.b_dfly_sequ[i];
     }
-    RAD_ARCH_TRY(DFly2::declare_buffers(b, nm, dg, dc, use_thead, dc.use_rerank,
+    RAD_ARCH_TRY(DFly2::declare_buffers(b, nm, dg, dc, use_thead,
                                         draft_i8, draft_g8, draft_fp8, &dw));
     RAD_ARCH_TRY(m.dfly2.declare(b, nm, dg, dc, base_layer, m.kv_full, m.w_tok, m.w_lm_head,
                                  "draft", dh_name, ck_lm, dw));
@@ -1994,9 +2025,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- Sparse prefill gather of wide stream before output_hc.
      * DFlash2 taps are validated strictly < g.n_layer - 1 above, so no tap reads output_hc.
+     * DFly2-KV's mtp_fusion gathers post-mixer hidden states from m.a_x.x at batch->anchor_rows
+     * (trunk token indices in [0, T)), so sparse_tail is disabled when DFly2 is active.
      * Capped at kSparseTailMaxRows so KLD mode's max_tok + max_seqs max_logit_rows does not
      * inflate VRAM; uses RAD_OP_OPT so any backend with an n-bound falls back cleanly. */
-    if (g.max_logit_rows > 0 && rad_op_declared(b, "gather_rows")) {
+    if (g.max_logit_rows > 0 && m.dfly_n_tgt == 0 && rad_op_declared(b, "gather_rows")) {
         const int64_t cap = std::min<int64_t>(g.max_logit_rows, kSparseTailMaxRows);
         const rad_op cand = RAD_OP_OPT(b, "gather_rows",
                                        RAD_PARAMS(RAD_RANGE("M", 1, cap),

@@ -281,7 +281,7 @@ struct DFly2 {
 
     /* Declare buffers (sized for max_seqs and cfg.block) and populate `w` before `declare()`. */
     static int declare_buffers(RadBuilder* b, Names& nm, const Geom& dg, const Config& c,
-                               bool use_thead, bool use_rerank, bool draft_i8, int64_t draft_g8,
+                               bool use_thead, bool draft_i8, int64_t draft_g8,
                                bool draft_fp8, Wire* out);
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int base_layer,
@@ -299,14 +299,18 @@ struct DFly2 {
 };
 
 inline int DFly2::declare_buffers(RadBuilder* b, Names& nm, const Geom& dg, const Config& c,
-                                  bool use_thead, bool use_rerank, bool draft_i8, int64_t draft_g8,
+                                  bool use_thead, bool draft_i8, int64_t draft_g8,
                                   bool draft_fp8, Wire* w) {
     const int64_t S    = dg.max_seqs;
     const int64_t qr   = S * c.block;
     const int64_t qd   = dg.n_head * dg.head_dim;
     const int64_t kvd  = dg.n_head_kv * dg.head_dim;
     const int64_t spad = ((S + 15) / 16) * 16;
-    const int64_t R    = c.use_rerank ? (int64_t)kRerankR : (head_sharded(dg) ? 2 : 1);
+    /* Target output.weight (`use_thead`) is always row-sharded across all ranks (including uneven
+     * vocab splits such as TP3); dedicated draft heads shard iff vocab_head_sharded(dg). */
+    const bool    sharded = use_thead ? (dg.world > 1) : head_sharded(dg);
+    const int64_t hrows   = sharded ? dg.n_vocab : dg.n_vocab_all;
+    const int64_t R       = c.use_rerank ? (int64_t)kRerankR : (sharded ? 2 : 1);
     if (c.hidden_correction && dg.world > 1 && (c.hc_inter % dg.world) != 0) return RAD_E_SHAPE;
     const int64_t hc_ff_local = dg.world > 1 ? c.hc_inter / dg.world : c.hc_inter;
     const bool want_rope_cs = qk_fused_ok(b, dg);
@@ -379,11 +383,11 @@ inline int DFly2::declare_buffers(RadBuilder* b, Names& nm, const Geom& dg, cons
         w->ds   = decl_b(b, nm.f("dfly_ds"),   RAD_F32, {S, 1});
         w->dsum = decl_b(b, nm.f("dfly_dsum"), RAD_F32, {ng, spad});
     }
-    w->dlog   = decl_b(b, nm.f("dfly_dlog"),  use_thead ? (uint32_t)RAD_F32 : dg.act_dtype, {S, head_rows(dg)});
+    w->dlog   = decl_b(b, nm.f("dfly_dlog"),  use_thead ? (uint32_t)RAD_F32 : dg.act_dtype, {S, hrows});
     w->didx   = decl_b(b, nm.f("dfly_didx"),  RAD_I32, {S, R});
     w->dval   = decl_b(b, nm.f("dfly_dval"),  RAD_F32, {S, R});
     w->dpair  = decl_b(b, nm.f("dfly_dpair"), RAD_F32, {S, R, 2});
-    if (head_sharded(dg))
+    if (sharded)
         w->dgath = decl_b(b, nm.f("dfly_dgath"), RAD_F32, {S, (int64_t)dg.world * R, 2});
     w->tokens = decl_b(b, nm.f("dfly_tokens"), RAD_I32, {S, c.steps()}, RAD_BUF_PERSIST);
 
@@ -392,9 +396,8 @@ inline int DFly2::declare_buffers(RadBuilder* b, Names& nm, const Geom& dg, cons
         (want_rope_cs && !w->rope_cs) ||
         !w->tok_s || !w->pos_s || !w->idx_s || !w->prev_h || !w->anchor_e || !w->prev_e ||
         !w->a_cat.x || !w->mtp_delta || !w->h_slots || !w->dlog || !w->didx || !w->dval ||
-        !w->dpair || !w->tokens)
+        !w->dpair || (sharded && !w->dgath) || !w->tokens)
         return RAD_E_INVAL;
-    (void)use_rerank;
     return RAD_OK;
 }
 
@@ -956,9 +959,9 @@ inline int DFly2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Conf
 
     /* ---- Draft Head (DraftHeadQ2 U2+rerank / Q4 / I8 / BF16, or fallback to target w_lm) ---- */
     const rad_buf head_in = cfg.hidden_correction ? w.hc_out : w.h_slots;
-    const bool sharded = head_sharded(g);
-    const int64_t hrows = head_rows(g);
     const bool have_draft_head = draft_head_name && draft_head_name[0] != '\0';
+    const bool sharded = have_draft_head ? head_sharded(g) : (g.world > 1);
+    const int64_t hrows = sharded ? g.n_vocab : g.n_vocab_all;
     w_thead = have_draft_head ? (rad_weight)0 : w_lm;
     if (!have_draft_head && !w_thead) return RAD_E_INVAL;
 

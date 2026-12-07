@@ -1458,8 +1458,8 @@ SHAPE_FN(attn_paged_lse) {
     if (operand != 8 || !out) return RAD_E_SHAPE;
     const int64_t M = G("q_len"), gqa = GD("gqa", 1);
     const int64_t nh = GD("n_head", gqa);
-    const int64_t S = n_seq_of(p, n_p);
-    if (M <= 0 || nh <= 0 || S <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t S = 1; /* matches ref_attn_paged_shape_impl's fixed S = 1 */
+    if (M <= 0 || nh <= 0) return RAD_E_UNSUPPORTED;
     return Opd().skip(8).f32({ S * M, nh }).finish("attn_paged_lse", operand, out);
 }
 

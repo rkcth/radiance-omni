@@ -1236,7 +1236,7 @@ static void run_e2e_dfly2_case(const char* kernel_so, uint32_t act_dt, int64_t S
 
     const bool use_thead = !use_dedicated_bf16_head;
     g.w_bf16 = true;
-    REQUIRE_EQ(DFly2::declare_buffers(&builder, nm, g, dc, use_thead, /*use_rerank=*/false,
+    REQUIRE_EQ(DFly2::declare_buffers(&builder, nm, g, dc, use_thead,
                                       /*draft_i8=*/false, 128, /*draft_fp8=*/false, &dw), RAD_OK);
 
     DFly2 dfly{};
@@ -1943,6 +1943,29 @@ TEST(dfly2_qwen4exp_probe_and_declare) {
         REQUIRE_EQ(arch_p->arch_declare(&b_stream, &meta, &bctx), RAD_OK);
         REQUIRE_EQ(b_stream.finish(), RAD_OK);
         CHECK(b_stream.program().drafter_name.empty());
+
+        /* 3c: sparse_tail (hc_out_gather) MUST NOT be declared when DFly2 is active, even when
+         * libavx.so is loaded (rad_op_declared("gather_rows") != 0), so output_hc always writes
+         * m.a_x.x for DFly2's mtp_fusion anchor_rows gather (Round-2 P0-1)! */
+        const std::string avx_path = find_plugin("kernels/libavx.so");
+        if (!avx_path.empty()) {
+            rad::Registry reg_avx;
+            reg_avx.set_no_device_code(true);
+            REQUIRE_EQ(reg_avx.load_plugin(find_plugin("kernels/libref.so"), 0), RAD_OK);
+            REQUIRE_EQ(reg_avx.load_plugin(avx_path, 0), RAD_OK);
+            bctx.max_spec = 7;
+            bctx.kv_resident_blocks = 0;
+            rad::Builder b_avx(reg_avx, meta, bctx);
+            b_avx.set_instances(false);
+            REQUIRE_EQ(arch_p->arch_declare(&b_avx, &meta, &bctx), RAD_OK);
+            REQUIRE_EQ(b_avx.finish(), RAD_OK);
+            CHECK_EQ(b_avx.program().drafter_name, std::string("dfly2"));
+            bool has_sparse_tail = false;
+            for (size_t i = 1; i < b_avx.program().buffers.size(); ++i)
+                if (b_avx.program().buffers[i].name == "hc_out_gather") has_sparse_tail = true;
+            CHECK(!has_sparse_tail);
+            reg_avx.close();
+        }
     }
 
     reg.close();
@@ -2177,7 +2200,7 @@ TEST(dfly2_tp2_buffer_sharding_and_step_guards) {
         DFly2::Wire dw{};
         dw.trunk_h = decl_b(&builder, "trunk_h", RAD_F32, {bctx.max_tok, W.H}, RAD_BUF_PERSIST);
         REQUIRE_EQ(DFly2::declare_buffers(&builder, nm, g, dc, /*use_thead=*/true,
-                                          /*use_rerank=*/false, false, 128, false, &dw), RAD_OK);
+                                          false, 128, false, &dw), RAD_OK);
         DFly2 dfly{};
         REQUIRE_EQ(dfly.declare(&builder, nm, g, dc, 8, kv_full, w_tok, w_lm, "draft",
                                 nullptr, nullptr, dw), RAD_OK);
@@ -2190,6 +2213,76 @@ TEST(dfly2_tp2_buffer_sharding_and_step_guards) {
         for (size_t i = 1; i < prog.ops.size(); ++i)
             for (const auto& band : prog.ops[i].bands)
                 CHECK(band.dom[RAD_DOMAIN_HOST].row != nullptr);
+    }
+
+    /* Part 1b: Uneven TP3 target lm_head fallback (use_thead=true, !vocab_head_sharded) (Round-2 P1-1):
+     * Must still shard dlog to g.n_vocab (not g.n_vocab_all) and allocate dgath for all_gather! */
+    {
+        RadModelMeta meta{};
+        meta.arch_id = "qwen4exp"; meta.n_layers = 8; meta.n_embd = W.H;
+        meta.n_head = 6; meta.n_head_kv = 2; meta.head_dim = W.hd;
+        meta.n_ff = 192; meta.n_vocab = 200;
+        meta.rms_eps = W.eps; meta.rope_theta = W.theta;
+
+        RadBuildCtx bctx{};
+        bctx.rank = 2; bctx.world_size = 3;
+        bctx.max_tok = 32; bctx.max_seqs = 2; bctx.max_ctx = (int)max_ctx;
+        bctx.max_spec = (int)(block - 1); bctx.kv_dtype = RAD_F32;
+
+        rad::Builder builder(reg, meta, bctx);
+        builder.set_instances(false);
+        using namespace rad::arch;
+        Names nm;
+        Geom g{};
+        g.world = 3; g.rank = 2; g.attn_world = 3; g.attn_rank = 2;
+        g.n_layer = W.n_layer; g.n_embd = W.H;
+        g.n_head = 2; g.n_head_all = 6;
+        g.n_head_kv = 1; g.n_head_kv_all = 2;
+        g.head_dim = W.hd;
+        g.n_ff = 64; g.n_ff_all = 192;
+        g.n_vocab = 56; g.n_vocab_all = 200; g.vocab_off = 144;
+        g.eps = W.eps; g.theta = W.theta; g.rope_scale = 1.0f;
+        g.max_tok = bctx.max_tok; g.max_seqs = 2; g.max_ctx = max_ctx; g.max_spec = block - 1;
+        g.act_dtype = RAD_F32; g.dtype = "f32"; g.kv_dtype = "f32"; g.w_bf16 = true;
+        CHECK(!DFly2::head_sharded(g));
+
+        RadKVGroupDecl kvd{};
+        kvd.kind = RAD_KV_FULL; kvd.dtype = RAD_F32;
+        kvd.n_head_kv = g.n_head_kv; kvd.head_dim = g.head_dim;
+        const rad_kvgroup kv_full = builder.decl_kv_group("kv_full", &kvd);
+        for (int i = 0; i < 4; ++i) REQUIRE_EQ(builder.bind_layer_kv(tgt_layers[i], kv_full), RAD_OK);
+
+        const rad_weight w_tok = decl_w(&builder, "token_embd.weight", RAD_F32,
+                                        {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW,
+                                        grp_layer(0));
+        const rad_weight w_lm = decl_w(&builder, "output.weight", RAD_F32,
+                                       {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW,
+                                       grp_layer(0));
+        REQUIRE(w_tok && w_lm);
+        REQUIRE_EQ(rad_weight_shard_span(&builder, w_tok, g.vocab_off, g.vocab_off + g.n_vocab), RAD_OK);
+        REQUIRE_EQ(rad_weight_shard_span(&builder, w_lm, g.vocab_off, g.vocab_off + g.n_vocab), RAD_OK);
+
+        DFly2::Config dc{};
+        dc.block = block; dc.n_rot = W.rot; dc.max_block_slots = W.max_slots;
+        dc.hc_inter = 192;
+        dc.kv_block = bs; dc.qsa_topk = 0;
+        dc.wadd = W.wadd; dc.mtp_fusion = true; dc.hidden_correction = true;
+        dc.attentive_corr = true; dc.block_gated = true; dc.n_target_layers = 4;
+        for (int i = 0; i < 4; ++i) dc.target_kv_layers[i] = tgt_layers[i];
+
+        DFly2::Wire dw{};
+        dw.trunk_h = decl_b(&builder, "trunk_h", RAD_F32, {bctx.max_tok, W.H}, RAD_BUF_PERSIST);
+        REQUIRE_EQ(DFly2::declare_buffers(&builder, nm, g, dc, /*use_thead=*/true,
+                                          false, 128, false, &dw), RAD_OK);
+        DFly2 dfly{};
+        REQUIRE_EQ(dfly.declare(&builder, nm, g, dc, 8, kv_full, w_tok, w_lm, "draft",
+                                nullptr, nullptr, dw), RAD_OK);
+        REQUIRE_EQ(builder.finish(), RAD_OK);
+
+        const rad::Program& prog = builder.program();
+        CHECK_EQ(prog.buffers[dw.dlog].decl.shape[1], g.n_vocab);
+        CHECK(dw.dgath != (rad_buf)0);
+        CHECK(dfly.dhead.topk.sharded);
     }
 
     reg.close();
