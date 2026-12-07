@@ -27,6 +27,7 @@
  *   4. A greedy request's row keeps the selector's tokens (status 0).
  */
 #include "rad_test.h"
+#include "sched/draft_depth.h"
 #include "spechub_couple_util.h"
 
 #include "rad_sample.h"
@@ -492,6 +493,70 @@ TEST(dflash_couple_walk_zeroes_blk_and_pad_in_all_modes) {
                 CHECK_EQ(st[k].pad_, 0);
             }
         }
+    }
+}
+
+TEST(dflash_couple_greedy_and_stochastic_rows_drive_adaptive_block_depth) {
+    /* Verify end-to-end coupling between rad_dflash_couple_walk outputs and
+     * draft_depth_block_decide: greedy rows (mode=0 -> status=0) adapt via empirical acceptance
+     * and batch load (never pinned unconditionally to d=7), while stochastic rows (mode=1 ->
+     * status=1) keep their exact shortlist-confidence truncation. */
+    static const Codebooks cb;
+    constexpr int kDepth = 7;
+    int32_t  cand[kDepth * kK] = {};
+    float    unary[kDepth * kK] = {};
+    uint16_t hp[kDepth * kR] = {};
+    /* Make candidate 0 strongly dominant so stochastic walk produces high q_max (~0.99). */
+    for (int l = 0; l < kDepth; ++l) {
+        for (int c = 0; c < kK; ++c) {
+            cand[l * kK + c]  = c % kV;
+            unary[l * kK + c] = (c == 0) ? 10.0f : -6.0f;
+        }
+        for (int r = 0; r < kR; ++r) hp[l * kR + r] = f2bf(0.25f);
+    }
+
+    const int n = 4;  /* 1 stochastic + 3 greedy in one mixed DFlash2 batch */
+    RadMtpCoupleDraw draws[4] = {
+        { 111ull, 10ull, 1ull, 0, 1u },  /* stochastic */
+        { 222ull, 10ull, 2ull, 1, 0u },  /* greedy */
+        { 333ull, 10ull, 3ull, 2, 0u },  /* greedy */
+        { 444ull, 10ull, 4ull, 3, 0u },  /* greedy */
+    };
+    RadMtpCoupleState plane[kDepth * 4] = {};
+    for (int i = 0; i < n; ++i) {
+        int32_t tok[kDepth] = { 1, 2, 3, 4, 5, 6, 7 };
+        rad_dflash_couple_walk(cand, unary, kK, kK, hp, kR, 4, cb.pred, cb.succ,
+                               kK, kR, kV, kDepth, 1.0f, draws[i], /*card_ok=*/true, tok,
+                               reinterpret_cast<uint32_t*>(&plane[i]),
+                               (int64_t)n * (int64_t)RAD_MTP_COUPLE_STATE_WORDS);
+    }
+    CHECK_EQ(plane[0].status, 1);  /* row 0 stochastic has valid Q */
+    CHECK_EQ(plane[1].status, 0);  /* row 1 greedy has no Q */
+
+    rad::DraftDepthCfg cfg;
+    cfg.on   = true;
+    cfg.min  = 1;
+    cfg.max  = kDepth;
+    cfg.stat = rad::DRAFT_DEPTH_TOP;
+    cfg.stop = 0.85;
+
+    rad::DraftDepthGreedy gs[4];
+    const rad::DraftDepthGreedy* ptrs[4] = {};
+    for (int i = 0; i < n; ++i) {
+        gs[i].reset(draws[i].seq, true);
+        if (i >= 1) {
+            /* Moderate/low greedy acceptance (e.g. 1 accepted of 3 verified) */
+            for (int t = 0; t < 24; ++t)
+                rad::draft_depth_greedy_observe(&gs[i], draws[i].seq, 3, 1, kDepth);
+        }
+        ptrs[i] = &gs[i];
+    }
+
+    int32_t out[4] = {};
+    rad::draft_depth_block_decide(cfg, kDepth, n, 0, draws, plane, n, ptrs, out);
+    CHECK_EQ(out[0], kDepth);  /* high-confidence stochastic row keeps full depth 7 */
+    for (int i = 1; i < n; ++i) {
+        CHECK(out[i] >= 1 && out[i] <= 3);  /* greedy rows scale down instead of pinning at 7 */
     }
 }
 
