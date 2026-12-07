@@ -43,6 +43,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
 #ifdef RAD_OMNI_ONLY
     lim_.defer_think_grammar = opt_.defer_think_grammar;
 #endif
+    lim_.msg_boundary_ckpt = opt_.msg_boundary_ckpt;
     lim_.control_vector_names = (bool)deps_.control_vector.acquire;
     lim_.allow_image = opt_.allow_image;
     lim_.allow_video = opt_.allow_video;
@@ -766,6 +767,11 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.stream = r.stream;
             rq.media = r.prompts[p].media;
             rq.history_end = r.prompts[p].history_end;
+            rq.n_msg_boundary_hints = r.prompts[p].n_msg_boundary_hints;
+            for (int32_t hi = 0; hi < rq.n_msg_boundary_hints && hi < Request::kMaxMsgBoundaryHints;
+                 ++hi) {
+                rq.msg_boundary_hints[hi] = r.prompts[p].msg_boundary_hints[hi];
+            }
             rq.session_label = r.session_label;
             rq.reasoning_effort = r.reasoning_effort;
             rq.lora_slot = lora_slot;

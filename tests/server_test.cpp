@@ -6282,6 +6282,178 @@ TEST(a_history_end_needs_the_historys_own_tokens_in_front) {
     CHECK_EQ(end_of("<g>", "<g>"), (int64_t)0);        /* no history before it */
 }
 
+TEST(chat_msg_boundary_hints_extracts_system_and_penultimate_turn_and_exports_counters) {
+    Fixture f;
+    f.tmpl.reports_generation_prompt = true;
+    const std::string body =
+        R"({"messages":[{"role":"system","content":"sys-rules"},)"
+        R"({"role":"user","content":"turn1"},)"
+        R"({"role":"assistant","content":"reply1"},)"
+        R"({"role":"user","content":"turn2"}]})";
+
+    /* Default OFF: zero hints emitted. */
+    {
+        OaiRequest r;
+        ApiError e;
+        OaiLimits lim = f.limits();
+        CHECK(!lim.msg_boundary_ckpt);
+        REQUIRE_EQ(parse_chat_request(body, f.odeps(), lim, &r, &e), RAD_OK);
+        CHECK_EQ(r.prompts[0].n_msg_boundary_hints, 0);
+    }
+
+    /* Enabled: emits exact verified token offsets for system block end and penultimate turn end. */
+    {
+        OaiRequest r;
+        ApiError e;
+        OaiLimits lim = f.limits();
+        lim.msg_boundary_ckpt = true;
+        REQUIRE_EQ(parse_chat_request(body, f.odeps(), lim, &r, &e), RAD_OK);
+        const int64_t exp_sys = (int64_t)byte_ids("<system>sys-rules").size();
+        const int64_t exp_prev =
+            (int64_t)byte_ids("<system>sys-rules<user>turn1<assistant>reply1").size();
+        REQUIRE_EQ(r.prompts[0].n_msg_boundary_hints, 2);
+        CHECK_EQ(r.prompts[0].msg_boundary_hints[0], exp_sys);
+        CHECK_EQ(r.prompts[0].msg_boundary_hints[1], exp_prev);
+        CHECK(r.prompts[0].msg_boundary_hints[1] < r.prompts[0].history_end);
+    }
+
+    /* End-to-end through Server: hints reach Request and Prometheus + /server_info expose
+     * all three Track A4/A5 counters. */
+    {
+        Fixture fs(Fixture::Tweak{ [](ServerOptions& o, Deps&) { o.msg_boundary_ckpt = true; } });
+        fs.tmpl.reports_generation_prompt = true;
+        HttpResponse res = fs.post("/v1/chat/completions", body);
+        CHECK_EQ(res.status, 200);
+        REQUIRE(!fs.sched.seen.empty());
+        CHECK_EQ(fs.sched.seen.back().n_msg_boundary_hints, 2);
+
+        fs.sched.m.lpm_sibling_reorders = 7;
+        fs.sched.m.msg_boundary_ckpts_placed = 5;
+        fs.sched.m.msg_boundary_ckpt_hits = 3;
+
+        const std::string prom = fs.srv->router().call("GET", "/metrics").body;
+        CHECK(has(prom, "radiance:lpm_sibling_reorders_total"));
+        CHECK(has(prom, "radiance:msg_boundary_ckpts_placed_total"));
+        CHECK(has(prom, "radiance:msg_boundary_ckpt_hits_total"));
+
+        const json info = json::parse(fs.srv->router().call("GET", "/server_info").body);
+        REQUIRE(info["server"].contains("prefix_cache_counters"));
+        const json& pcc = info["server"]["prefix_cache_counters"];
+        CHECK_EQ(pcc["lpm_sibling_reorders_total"].get<int64_t>(), 7);
+        CHECK_EQ(pcc["msg_boundary_ckpts_placed_total"].get<int64_t>(), 5);
+        CHECK_EQ(pcc["msg_boundary_ckpt_hits_total"].get<int64_t>(), 3);
+    }
+}
+
+TEST(chat_msg_boundary_hints_sentinel_fallbacks_with_tools_and_think_stripping) {
+    /* Subclass FakeChatTemplate to emulate both real-world fallback triggers simultaneously:
+     * 1) Rejects system-only message arrays (like Gemma/Mistral) AND emits tool + per-field
+     *    input_spans (so input_spans.size() >> messages.size()).
+     * 2) Strips <think>...</think> from historical assistant messages only when a later user/tool
+     *    message follows (like Qwen3/Qwen4), breaking direct prefix matching on prev_msgs. */
+    struct FallbackTemplate : FakeChatTemplate {
+        int apply(const json& messages, const json& tools, const ChatRenderOptions& opt,
+                  ChatRender* out, std::string* why) const override {
+            if (messages.size() == 1 && messages[0].is_object() &&
+                messages[0].value("role", std::string()) == "system") {
+                if (why) *why = "system-only conversation not supported";
+                return RAD_E_INVAL;
+            }
+            /* Find last user/tool message index for Qwen-style <think>-stripping. */
+            int last_user_idx = -1;
+            for (int i = 0; i < (int)messages.size(); ++i) {
+                if (!messages[(size_t)i].is_object()) continue;
+                const std::string role = messages[(size_t)i].value("role", std::string());
+                if (role == "user" || role == "tool") last_user_idx = i;
+            }
+            std::string s;
+            out->input_spans.clear();
+            auto append_span = [&](const std::string& piece) {
+                if (piece.empty()) return;
+                const size_t lo = s.size();
+                s += piece;
+                out->input_spans.push_back({ lo, s.size() });
+            };
+            if (tools.is_array() && !tools.empty()) {
+                s += "<tools>";
+                for (const auto& t : tools) {
+                    if (t.contains("function") && t["function"].is_object()) {
+                        const auto& fn = t["function"];
+                        s += "{\"name\":\"";
+                        append_span(fn.value("name", std::string()));
+                        s += "\",\"description\":\"";
+                        append_span(fn.value("description", std::string()));
+                        s += "\"}";
+                    }
+                }
+                s += "</tools>";
+            }
+            for (int i = 0; i < (int)messages.size(); ++i) {
+                const auto& m = messages[(size_t)i];
+                const std::string role = m.value("role", std::string("?"));
+                s += "<|im_start|>";
+                append_span(role);
+                s += "\n";
+                std::string content = m.value("content", std::string());
+                if (role == "assistant" && i < last_user_idx) {
+                    const size_t p0 = content.find("<think>");
+                    const size_t p1 = content.find("</think>");
+                    if (p0 != std::string::npos && p1 != std::string::npos && p1 > p0)
+                        content.erase(p0, (p1 + 8) - p0);
+                }
+                append_span(content);
+                s += "<|im_end|>\n";
+            }
+            out->generation_prompt = "<|im_start|>assistant\n";
+            if (opt.add_generation_prompt) s += out->generation_prompt;
+            out->prompt = std::move(s);
+            return RAD_OK;
+        }
+    };
+
+    Fixture f;
+    FallbackTemplate ftmpl;
+    OaiDeps deps = f.odeps();
+    deps.chat = &ftmpl;
+    OaiLimits lim = f.limits();
+    lim.msg_boundary_ckpt = true;
+
+    /* Final user content starts with "A" (matching sentinel A) and tools emit multiple spans
+     * before messages so input_spans[sys_n] points inside tools/system content. */
+    const json req_j = {
+        {"tools", {
+            {{"type", "function"}, {"function", {{"name", "read_file"}, {"description", "Read a file"}}}},
+            {{"type", "function"}, {"function", {{"name", "grep_code"}, {"description", "Search symbols"}}}},
+        }},
+        {"messages", {
+            {{"role", "system"}, {"content", "You are a strict assistant."}},
+            {{"role", "user"}, {"content", "First question"}},
+            {{"role", "assistant"}, {"content", "<think>secret scratchpad</think>First answer"}},
+            {{"role", "user"}, {"content", "Another turn starting with A"}},
+        }}
+    };
+
+    OaiRequest r;
+    ApiError e;
+    REQUIRE_EQ(parse_chat_request(req_j.dump(), deps, lim, &r, &e), RAD_OK);
+    REQUIRE_EQ(r.prompts[0].n_msg_boundary_hints, 2);
+
+    const std::string tools_hdr =
+        "<tools>{\"name\":\"read_file\",\"description\":\"Read a file\"}"
+        "{\"name\":\"grep_code\",\"description\":\"Search symbols\"}</tools>";
+    const std::string sys_prefix =
+        tools_hdr + "<|im_start|>system\nYou are a strict assistant.<|im_end|>\n<|im_start|>user\n";
+    const std::string prev_prefix =
+        sys_prefix + "First question<|im_end|>\n<|im_start|>assistant\nFirst answer<|im_end|>\n"
+        "<|im_start|>user\n";
+
+    /* Sentinel-diff fallback must pinpoint the exact byte right before user content (never
+     * snapped backward into tool definitions or leaking into "A..."). */
+    CHECK_EQ(r.prompts[0].msg_boundary_hints[0], (int64_t)byte_ids(sys_prefix).size());
+    CHECK_EQ(r.prompts[0].msg_boundary_hints[1], (int64_t)byte_ids(prev_prefix).size());
+    CHECK(r.prompts[0].msg_boundary_hints[1] < r.prompts[0].history_end);
+}
+
 /* ================================================================== infill's layout */
 
 /* /infill's prompt is llama-server's repository-level layout, token for token:

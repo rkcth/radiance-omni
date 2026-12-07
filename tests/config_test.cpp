@@ -811,6 +811,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--omni-defaults", { "false" } },
         { "--defer-think-grammar", { "false" } },
 #endif
+        { "--lpm-sibling-window", { "16" } },
+        { "--msg-boundary-ckpt", { "on" } },
     };
     return v;
 }
@@ -2273,6 +2275,29 @@ TEST(grammar_jump_forward_flags_and_env) {
         CHECK_EQ(parse({}, &bad), RAD_E_INVAL);
     }
     unsetenv("RADIANCE_GRAMMAR_JUMP_FORWARD");
+}
+
+TEST(lpm_sibling_window_and_msg_boundary_ckpt_flags_parse_and_default_off) {
+    Config def;
+    CHECK_EQ(parse({}, &def), RAD_OK);
+    CHECK_EQ(def.lpm_sibling_window, 0);
+    CHECK(!def.msg_boundary_ckpt);
+
+    Config on;
+    CHECK_EQ(parse({ "--lpm-sibling-window", "16", "--msg-boundary-ckpt", "on" }, &on), RAD_OK);
+    CHECK_EQ(on.lpm_sibling_window, 16);
+    CHECK(on.msg_boundary_ckpt);
+
+    Config off;
+    CHECK_EQ(parse({ "--lpm-sibling-window", "0", "--msg-boundary-ckpt", "off" }, &off), RAD_OK);
+    CHECK_EQ(off.lpm_sibling_window, 0);
+    CHECK(!off.msg_boundary_ckpt);
+
+    Config bad;
+    CHECK_EQ(parse({ "--lpm-sibling-window", "-1" }, &bad), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--lpm-sibling-window", "1" }, &bad), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--lpm-sibling-window", "257" }, &bad), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--msg-boundary-ckpt", "maybe" }, &bad), RAD_E_INVAL);
 }
 
 RAD_TEST_MAIN()

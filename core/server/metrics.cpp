@@ -214,6 +214,9 @@ void Metrics::sample(const SchedMetrics& m) {
     c_spec_budget_trimmed_steps_.advance_to(m.spec_budget_trimmed_steps);
     c_spec_budget_trimmed_drafts_.advance_to(m.spec_budget_trimmed_drafts);
     c_spec_budget_zero_steps_.advance_to(m.spec_budget_zero_steps);
+    c_lpm_sibling_reorders_.advance_to(m.lpm_sibling_reorders);
+    c_msg_boundary_ckpts_placed_.advance_to(m.msg_boundary_ckpts_placed);
+    c_msg_boundary_ckpt_hits_.advance_to(m.msg_boundary_ckpt_hits);
     c_draft_acc_gated_steps_.advance_to(m.draft_acc_gated_steps);
     c_draft_reach_declined_steps_.advance_to(m.draft_reach_declined_steps);
     g_draft_spec_off_seqs_.set((double)m.draft_spec_off_seqs);
@@ -523,6 +526,15 @@ std::string Metrics::render() const {
     w.counter("radiance:spec_budget_zero_steps_total",
               "Decode steps stepped down to pure decode (k = 0) by --spec-verify-budget.",
               L, c_spec_budget_zero_steps_.get());
+    w.counter("radiance:lpm_sibling_reorders_total",
+              "Sibling-aware bounded-window LPM admission reorders and sibling deferrals (--lpm-sibling-window).",
+              L, c_lpm_sibling_reorders_.get());
+    w.counter("radiance:msg_boundary_ckpts_placed_total",
+              "Linear-state checkpoints committed at chat message boundaries (--msg-boundary-ckpt).",
+              L, c_msg_boundary_ckpts_placed_.get());
+    w.counter("radiance:msg_boundary_ckpt_hits_total",
+              "Admissions resuming from a chat message-boundary checkpoint (--msg-boundary-ckpt).",
+              L, c_msg_boundary_ckpt_hits_.get());
     w.counter("radiance:draft_acc_gated_steps_total",
               "Sequence-steps the block drafter did not propose for a sequence whose acceptance fell below --draft-min-accept.",
               L, c_draft_acc_gated_steps_.get());

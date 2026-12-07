@@ -107,6 +107,11 @@ static const Flag g_flags[] = {
                                         "engages to protect cached prefixes (default 0.7)" },
     { "--cache-aware-max-skips", "N",   "maximum cache-aware bypasses a waiting request may incur\n"
                                         "before returning to strict FIFO front (default 4)" },
+    { "--lpm-sibling-window", "N",      "sibling-aware bounded-window LPM admission over the first N\n"
+                                        "eligible same-priority waiting requests: promotes warm prefix\n"
+                                        "hits and admits one leader per shared-prefix group while\n"
+                                        "deferring siblings until the leader publishes the shared\n"
+                                        "prefix (honors --cache-aware-max-skips); 0 (default) is off" },
     { "--max-num-seqs",       "N",      "the largest number of sequences one step may carry" },
     { "--max-ttc-seqs",       "N",      "lightweight decode slot ceiling for parallel KV-shared TTC\n"
                                         "branches (decoupled from --max-num-seqs KV reservation;\n"
@@ -287,6 +292,10 @@ static const Flag g_flags[] = {
     "                                    takes it inside the chunk, no step more); off: the last chunk\n"
     "                                    runs to the prompt's end, one step fewer, and a next turn\n"
     "                                    resumes up to an interval earlier" },
+    { "--msg-boundary-ckpt", "MODE",    "off (default) | on -- place bounded linear-state checkpoints\n"
+    "                                    at chat message boundaries (system+tools end and penultimate\n"
+    "                                    turn boundary) on hybrid models so multi-turn branching and\n"
+    "                                    last-turn edits hit the exact boundary" },
     { "--prefill-span-first", "MODE",   "off (default) | on -- whether a lone prefill may span from\n"
     "                                    its first token; on: the first interval rides the span (its\n"
     "                                    rows read QSA's selection, the same keys as the dense pass\n"
@@ -950,6 +959,15 @@ int config_parse(int argc, char** argv, Config* c) {
             c->cache_aware_threshold = d;
         }
         else if (S("--cache-aware-max-skips")) { if (!num(1, 1024, &c->cache_aware_max_skips)) return RAD_E_INVAL; }
+        else if (S("--lpm-sibling-window"))    {
+            int64_t w = 0;
+            if (!num(0, 256, &w)) return RAD_E_INVAL;
+            if (w == 1) {
+                RAD_ERR("--lpm-sibling-window must be 0 (off) or in [2, 256], not 1");
+                return RAD_E_INVAL;
+            }
+            c->lpm_sibling_window = w;
+        }
         else if (S("--max-num-seqs"))          { if (!num(1, INT64_MAX, &c->max_seqs)) return RAD_E_INVAL; }
         else if (S("--max-ttc-seqs"))          { if (!num(0, 256, &c->max_ttc_seqs)) return RAD_E_INVAL; }
         else if (S("--ttc-default-mode"))      {
@@ -1271,6 +1289,15 @@ int config_parse(int argc, char** argv, Config* c) {
             else if (!std::strcmp(v, "off")) c->prefill_tail_snapshot = false;
             else {
                 RAD_ERR("--prefill-tail-snapshot takes on or off, not '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--msg-boundary-ckpt")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if      (!std::strcmp(v, "on"))  c->msg_boundary_ckpt = true;
+            else if (!std::strcmp(v, "off")) c->msg_boundary_ckpt = false;
+            else {
+                RAD_ERR("--msg-boundary-ckpt takes on or off, not '%s'", v);
                 return RAD_E_INVAL;
             }
         }
@@ -2351,6 +2378,8 @@ const ShowRow kShow[] = {
           return c.cache_aware_window > 0 ? num(c.cache_aware_window) : std::string("0 (off)"); } },
     { "--cache-aware-threshold", [](const Config& c) { return fnum(c.cache_aware_threshold); } },
     { "--cache-aware-max-skips", [](const Config& c) { return num(c.cache_aware_max_skips); } },
+    { "--lpm-sibling-window", [](const Config& c) {
+          return c.lpm_sibling_window > 1 ? num(c.lpm_sibling_window) : std::string("0 (off)"); } },
     { "--long-prefill-token-threshold", [](const Config& c) {
           return c.long_prefill_token_threshold > 0 ? num(c.long_prefill_token_threshold)
                                                     : std::string("0 (off)"); } },
@@ -2461,6 +2490,7 @@ const ShowRow kShow[] = {
     { "--prefill-span",       [](const Config& c) { return num(c.prefill_span); } },
     { "--prefill-span-pass",  [](const Config& c) { return std::string(c.prefill_span_step ? "step" : "piece"); } },
     { "--prefill-tail-snapshot", [](const Config& c) { return onoff(c.prefill_tail_snapshot); } },
+    { "--msg-boundary-ckpt",  [](const Config& c) { return onoff(c.msg_boundary_ckpt); } },
     { "--prefill-span-first", [](const Config& c) { return onoff(c.prefill_span_first); } },
     { "--prefill-span-min",   [](const Config& c) {
           return c.prefill_span_min < 0 ? std::string("auto") : num(c.prefill_span_min); } },

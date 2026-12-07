@@ -101,6 +101,8 @@ struct CacheHit {
      * enough: the next could be the same conversation going on. A snapshot there serves every
      * request that starts with that head (Scheduler::admit_one). Uncapped by a HitCap. */
     int32_t branch_at       = 0;
+    /* True when checkpoint_slot was placed at a chat message boundary (--msg-boundary-ckpt). */
+    bool    ckpt_is_msg_boundary = false;
 };
 
 /* Ends a hit early on purpose: at or below `tokens`, on a block and (with recurrent state) on the
@@ -537,8 +539,9 @@ public:
      * below its tip). RAD_E_FULL when nothing can be given up. */
     int  reserve_checkpoint(uint64_t session, int64_t pos, const BlockHash& prefix,
                             int32_t* slot_out);
-    /* The state for `prefix` is now in its slot; lookup() offers it only after this (Ckpt::valid). */
-    void commit_checkpoint(const BlockHash& prefix);
+    /* The state for `prefix` is now in its slot; lookup() offers it only after this (Ckpt::valid).
+     * `msg_boundary` tags a checkpoint placed at a chat message boundary (--msg-boundary-ckpt). */
+    void commit_checkpoint(const BlockHash& prefix, bool msg_boundary = false);
     /* Every checkpoint of a session, ascending. */
     std::vector<int64_t> checkpoints(uint64_t session) const;
     /* Apply the retention policy to one session now, keeping also what a lookup resumed from
@@ -605,6 +608,9 @@ private:
          * planned and the copy after the step that computes it; in between the slot still holds
          * the previous tenant's state and must not be handed out. */
         bool      valid = false;
+        /* Placed at a chat message boundary (--msg-boundary-ckpt). In-memory metadata only;
+         * does not alter the RADPCS02 on-disk persistence format. */
+        bool      is_msg_boundary = false;
     };
 
     std::vector<BlockHash> chain_all(const std::vector<int32_t>& tokens,

@@ -1240,6 +1240,27 @@ struct Request {
      * point (Scheduler::plan_chunk). Set by the server for a chat request
      * (oai.cpp chat_history_end). */
     int64_t              history_end = 0;
+    /* Optional message-boundary checkpoint hints for --msg-boundary-ckpt (e.g., end of the
+     * leading system+tools block and end of the penultimate turn before the final user/tool
+     * message). Strictly bounded to kMaxMsgBoundaryHints entries so CheckpointStore memory can
+     * never explode. Stored ascending, > 0; 0 slots unused. */
+    static constexpr int kMaxMsgBoundaryHints = 4;
+    int64_t              msg_boundary_hints[kMaxMsgBoundaryHints] = {};
+    int32_t              n_msg_boundary_hints = 0;
+
+    void add_msg_boundary_hint(int64_t pos) {
+        if (pos <= 0) return;
+        for (int32_t i = 0; i < n_msg_boundary_hints; ++i)
+            if (msg_boundary_hints[i] == pos) return;
+        if (n_msg_boundary_hints >= kMaxMsgBoundaryHints) return;
+        int32_t ins = n_msg_boundary_hints;
+        while (ins > 0 && msg_boundary_hints[ins - 1] > pos) {
+            msg_boundary_hints[ins] = msg_boundary_hints[ins - 1];
+            --ins;
+        }
+        msg_boundary_hints[ins] = pos;
+        ++n_msg_boundary_hints;
+    }
 
     /* Non-null: read the raw logits at these ids at the prompt's last position (TokenScores).
      * The request still samples the one token max_tokens allows; the caller discards it. */
@@ -1379,6 +1400,12 @@ struct Config {
     int64_t cache_aware_window = 0;         /* 0 = off; >1 enables cache-aware admission window */
     double  cache_aware_threshold = 0.70;   /* KV pool utilisation in [0, 1] to engage window */
     int64_t cache_aware_max_skips = 4;      /* max bypasses per waiter before forced FIFO front */
+    /* --lpm-sibling-window N: Sibling-Aware Bounded-Window LPM admission. Within the first N
+     * eligible same-priority, non-preempted waiting requests, prioritizes warm prefix hits and
+     * admits one leader per uncached shared-prefix sibling group while deferring siblings until
+     * the leader publishes the shared prefix (and its checkpoint on hybrid models). Honors
+     * cache_aware_max_skips and sched_max_wait_ms so no waiter can ever starve. 0 = off. */
+    int64_t lpm_sibling_window = 0;
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
     /* --rope-scaling: "yarn:FACTOR[:ORIG]" writes YaRN over the checkpoint's own rotary keys (the
@@ -1566,6 +1593,11 @@ struct Config {
      * the tail snapshot at its own boundary. Output of a cold prompt differs only as another
      * chunking does. */
     bool    prefill_tail_snapshot = true;
+    /* --msg-boundary-ckpt on|off: on hybrid linear-state models, place strictly bounded
+     * linear-state checkpoints at chat message boundaries (system+tools block end and penultimate
+     * turn boundary) so multi-turn branching and edit-last-message retries hit the exact boundary
+     * instead of replaying from the previous fixed checkpoint interval. Default off. */
+    bool    msg_boundary_ckpt = false;
     /* --prefill-span-first on|off: whether a span may start at a prompt's first token (off, the
      * default: from its second interval on, Scheduler::plan_chunk). On, the first interval is no
      * step of its own: its rows read the indexer's selection where the dense pass served them,

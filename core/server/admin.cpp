@@ -466,6 +466,14 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
         srv["grammar_jump_steps_total"]  = sm.grammar_jump_steps;
         srv["grammar_jump_tokens_total"] = sm.grammar_jump_tokens;
     }
+    {
+        const SchedMetrics sm = deps_.sched ? deps_.sched->metrics() : SchedMetrics{};
+        json pcc;
+        pcc["lpm_sibling_reorders_total"]      = sm.lpm_sibling_reorders;
+        pcc["msg_boundary_ckpts_placed_total"] = sm.msg_boundary_ckpts_placed;
+        pcc["msg_boundary_ckpt_hits_total"]    = sm.msg_boundary_ckpt_hits;
+        srv["prefix_cache_counters"]           = std::move(pcc);
+    }
 
     json caps = capabilities();
 
