@@ -4796,9 +4796,12 @@ int Checkpoint::raon_mhc_fuse() {
                 return RAD_E_SHAPE;
             /* Materialize all three derived tensors BEFORE calling add(), which pushes to
              * tensors_ and may reallocate/invalidate raw SrcTensor* pointers (ap..bz). */
+            const auto holds_one = [](const SrcTensor* t) {
+                return t->shape.empty() ? t->bytes > 0 : t->numel() >= 1;
+            };
             const SrcTensor* scs[4] = { ap, aq, az, et };
             for (int i = 0; i < 4; ++i)
-                if (scs[i]->numel() < 1) return RAD_E_SHAPE;
+                if (!holds_one(scs[i])) return RAD_E_SHAPE;
             std::vector<float> fnv, sc(4, 0.f), base;
             fnv.reserve((size_t)(sel * sn));
             RAD_TRY(cat_f32({ pp, qp, pz }, fnv));
