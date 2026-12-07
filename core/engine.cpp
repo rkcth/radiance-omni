@@ -2120,7 +2120,7 @@ int Engine::step_loop() {
                 const int n_slots = cvec_.cond_n_slots;
                 const int64_t state_off =
                     cond_proj_dir_elems(n_slots, cvec_.n_layers, cvec_.dir_width()) +
-                    cond_proj_tbl_elems(n_slots, cvec_.n_embd, cvec_.cond_ext);
+                    cond_proj_tbl_elems(n_slots, cvec_.n_embd);
                 const int64_t state_elems = cond_proj_state_elems(n_slots);
                 std::vector<float> state_h((size_t) state_elems, 0.0f);
                 const float* dev_state = cvec_views_[0].dir + state_off;
@@ -2137,12 +2137,23 @@ int Engine::step_loop() {
                         int clayer = cvec_.condition_layer;
                         float tau = cvec_.condition_threshold;
                         bool inv = cvec_.condition_invert;
+                        bool has_p2 = cvec_.has_condition_probe2();
+                        float tau2 = cvec_.condition_threshold2;
+                        bool inv2 = cvec_.condition_invert2;
                         if (cvec_slots_)
-                            (void) cvec_slots_->slot_cond_meta(slot, &sname, &clayer, &tau, &inv);
+                            (void) cvec_slots_->slot_cond_meta(slot, &sname, &clayer, &tau, &inv,
+                                                               &has_p2, &tau2, &inv2);
                         const size_t idx = (size_t) card * (size_t) n_slots + (size_t) slot;
-                        RAD_INFO("cond_proj slot=%s card=%d layer=%d score=%.4f tau=%.4f invert=%d active=%d",
-                                 sname.c_str(), card, clayer, (double) sc_h[idx], (double) tau,
-                                 inv ? 1 : 0, (int) act_h[idx]);
+                        if (has_p2) {
+                            RAD_INFO("cond_proj slot=%s card=%d layer=%d score=%.4f tau=%.4f invert=%d "
+                                     "tau2=%.4f invert2=%d active=%d",
+                                     sname.c_str(), card, clayer, (double) sc_h[idx], (double) tau,
+                                     inv ? 1 : 0, (double) tau2, inv2 ? 1 : 0, (int) act_h[idx]);
+                        } else {
+                            RAD_INFO("cond_proj slot=%s card=%d layer=%d score=%.4f tau=%.4f invert=%d active=%d",
+                                     sname.c_str(), card, clayer, (double) sc_h[idx], (double) tau,
+                                     inv ? 1 : 0, (int) act_h[idx]);
+                        }
                     }
                 }
             }
@@ -7304,7 +7315,8 @@ int Engine::cvec_acquire(const std::string& name, CvecSlots::Lease* out, std::st
  * write. Only RAD_OK or RAD_E_DEVICE: a failure may leave the block part written. */
 int Engine::cvec_copy(int slot, const std::vector<float>& rows,
                       const std::vector<float>& rows2,
-                      const std::vector<float>& cond_rec, std::string* err) {
+                      const std::vector<float>& cond_rec,
+                      const std::vector<float>& probe2_rec, std::string* err) {
     const int64_t bytes = (int64_t)rows.size() * (int64_t)sizeof(float);
     const bool has_cond_arena = cvec_.cond_n_slots > 0 && !cond_rec.empty();
     const int64_t cond_off = has_cond_arena
@@ -7312,6 +7324,13 @@ int Engine::cvec_copy(int slot, const std::vector<float>& rows,
            (int64_t) slot * (int64_t) cond_rec.size())
         : 0;
     const int64_t cond_bytes = (int64_t) cond_rec.size() * (int64_t) sizeof(float);
+    const bool has_probe2_arena = cvec_.cond_ext && cvec_.cond_n_slots > 0 &&
+                                  (int64_t) probe2_rec.size() == cond_proj_probe2_stride(cvec_.n_embd);
+    const int64_t probe2_slot_off = has_probe2_arena
+        ? (cond_proj_probe2_base_off(cvec_.cond_n_slots, cvec_.n_layers, cvec_.dir_width(), cvec_.n_embd) +
+           (int64_t) slot * (int64_t) probe2_rec.size())
+        : 0;
+    const int64_t probe2_bytes = (int64_t) probe2_rec.size() * (int64_t) sizeof(float);
     const bool has_dir2_arena = cvec_.cond_ext && cvec_.cond_n_slots > 0 &&
                                 rows2.size() == rows.size() && !rows2.empty();
     const int64_t dir2_slot_off = has_dir2_arena
@@ -7325,9 +7344,10 @@ int Engine::cvec_copy(int slot, const std::vector<float>& rows,
             *err = fmt("rank %zu: no control-vector table to write", ri);
             return RAD_E_DEVICE;
         }
-        float* dst = const_cast<float*>(dir) + (size_t)slot * rows.size();
-        float* cdst = has_cond_arena ? (const_cast<float*>(dir) + cond_off) : nullptr;
-        float* d2dst = has_dir2_arena ? (const_cast<float*>(dir) + dir2_slot_off) : nullptr;
+        float* dst   = const_cast<float*>(dir) + (size_t)slot * rows.size();
+        float* cdst  = has_cond_arena   ? (const_cast<float*>(dir) + cond_off) : nullptr;
+        float* p2dst = has_probe2_arena ? (const_cast<float*>(dir) + probe2_slot_off) : nullptr;
+        float* d2dst = has_dir2_arena   ? (const_cast<float*>(dir) + dir2_slot_off) : nullptr;
         RadStream st{};
         if (rad_stream_create(&st, 0) < 0) {
             *err = fmt("rank %zu: no copy stream", ri);
@@ -7335,14 +7355,17 @@ int Engine::cvec_copy(int slot, const std::vector<float>& rows,
         }
         dev_page_invalidate(dst, bytes);
         if (cdst) dev_page_invalidate(cdst, cond_bytes);
+        if (p2dst) dev_page_invalidate(p2dst, probe2_bytes);
         if (d2dst) dev_page_invalidate(d2dst, bytes);
         int rc = rad_memcpy_async(dst, rows.data(), bytes, st);
         if (rc >= 0 && cdst) rc = rad_memcpy_async(cdst, cond_rec.data(), cond_bytes, st);
+        if (rc >= 0 && p2dst) rc = rad_memcpy_async(p2dst, probe2_rec.data(), probe2_bytes, st);
         if (rc >= 0 && d2dst) rc = rad_memcpy_async(d2dst, rows2.data(), bytes, st);
         const int sy = rad_stream_sync(st);
         rad_stream_destroy(st);
         dev_page_invalidate(dst, bytes);
         if (cdst) dev_page_invalidate(cdst, cond_bytes);
+        if (p2dst) dev_page_invalidate(p2dst, probe2_bytes);
         if (d2dst) dev_page_invalidate(d2dst, bytes);
         if (rc < 0 || sy < 0) {
             *err = fmt("rank %zu: the copy into control-vector slot %d failed: %s", ri, slot,
@@ -7353,6 +7376,8 @@ int Engine::cvec_copy(int slot, const std::vector<float>& rows,
     std::copy(rows.begin(), rows.end(), cvec_.dir.begin() + (size_t)slot * rows.size());
     if (has_cond_arena && (size_t)(cond_off + (int64_t) cond_rec.size()) <= cvec_.dir.size())
         std::copy(cond_rec.begin(), cond_rec.end(), cvec_.dir.begin() + (size_t) cond_off);
+    if (has_probe2_arena && (size_t)(probe2_slot_off + (int64_t) probe2_rec.size()) <= cvec_.dir.size())
+        std::copy(probe2_rec.begin(), probe2_rec.end(), cvec_.dir.begin() + (size_t) probe2_slot_off);
     if (has_dir2_arena && (size_t)(dir2_slot_off + (int64_t) rows2.size()) <= cvec_.dir.size())
         std::copy(rows2.begin(), rows2.end(), cvec_.dir.begin() + (size_t) dir2_slot_off);
     return RAD_OK;
@@ -7360,7 +7385,8 @@ int Engine::cvec_copy(int slot, const std::vector<float>& rows,
 
 int Engine::cvec_write(int slot, const std::vector<float>& rows,
                        const std::vector<float>& rows2,
-                       const std::vector<float>& cond_rec, std::string* err) {
+                       const std::vector<float>& cond_rec,
+                       const std::vector<float>& probe2_rec, std::string* err) {
     /* A step loop that is parked, or resting for a park, sleeps and would never run the copy; a
      * parked model's memory is off the card too. One that is stopping may not pass another step. */
     if (parked() || hold_req_.load(std::memory_order_acquire)) {
@@ -7374,7 +7400,7 @@ int Engine::cvec_write(int slot, const std::vector<float>& rows,
     bool touched = false;
     const int rc = run_quiet([&]() -> int {
         touched = true;
-        return cvec_copy(slot, rows, rows2, cond_rec, err);
+        return cvec_copy(slot, rows, rows2, cond_rec, probe2_rec, err);
     });
     if (rc < 0 && !touched) {
         *err = "the engine is stopping or its device fence failed; nothing was written";

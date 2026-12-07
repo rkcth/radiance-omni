@@ -405,9 +405,10 @@ public:
     RadBuildCtx  ctx{};
     RadModelMeta meta{};
 
-    /* --control-vector-slots: hc_project's switch carries direction offsets, which the op oracle
-     * cannot follow (Ctx::oracle_before). Set by the engine after declare. */
+    /* --control-vector-slots / extended rank-2 & dual-probe tail arena: hc_project reads past the
+     * declared `v`/`cond_tbl` extents, which the op oracle cannot follow (Ctx::oracle_before). */
     bool cvec_slots = false;
+    bool cvec_ext   = false;
 
     /* The step's logits buffer (rad_declare_logits). Zero when the plugin declared none, as an
      * encoder-only or embedding-only plugin does; the engine refuses to serve such a program at

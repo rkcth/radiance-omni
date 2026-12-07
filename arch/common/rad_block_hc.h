@@ -534,16 +534,11 @@ enum {
 };
 static inline int64_t hc_cond_align16(int64_t x) { return (x + 15ll) & ~15ll; }
 static inline int64_t hc_cond_slot_stride(int64_t n) { return hc_cond_align16(HC_COND_HDR_ELEMS + 2 * n); }
-static inline int64_t hc_cond_slot_stride_ext(int64_t n) {
-    const int64_t s1 = hc_cond_slot_stride(n);
-    const int64_t s2 = hc_cond_align16(HC_COND_HDR_ELEMS + 4 * n);
-    return s2 > s1 ? s2 : (s1 + 16ll);
-}
 static inline int64_t hc_cond_dir_elems(int64_t n_slots, int64_t n_layers, int64_t dir_w) {
     return hc_cond_align16(n_slots * n_layers * dir_w);
 }
-static inline int64_t hc_cond_tbl_elems(int64_t n_slots, int64_t n, bool ext = false) {
-    return n_slots * (ext ? hc_cond_slot_stride_ext(n) : hc_cond_slot_stride(n));
+static inline int64_t hc_cond_tbl_elems(int64_t n_slots, int64_t n) {
+    return n_slots * hc_cond_slot_stride(n);
 }
 static inline int64_t hc_cond_state_elems(int64_t n_slots) {
     return 2ll * HC_COND_MAX_SEQ_SLOTS * n_slots;
@@ -575,7 +570,7 @@ struct HcProject {
                     name, (long long) cv->n_embd, (long long) g.n_embd);
             return 0;
         }
-        const int64_t cond_n = (int64_t)(((uint64_t) cv->cast_max_slots >> 32) & 0x7FFFull);
+        const int64_t cond_n = (int64_t)(((uint64_t) cv->cast_max_slots >> 32) & 0xFFFFull);
         RadBufDecl d{};
         d.dtype    = RAD_I32;
         d.rank     = 2;
@@ -607,11 +602,10 @@ struct HcProject {
         const bool per_stream = (hc_streams > 1) && ((cv->cast_flags & (1u << 14)) != 0);
         dir_w      = per_stream ? (hc * n) : n;
         dir        = cv->dir + (size_t) layer * (size_t) dir_w;
-        cond_slots = (int64_t)(((uint64_t) cv->cast_max_slots >> 32) & 0x7FFFull);
-        const bool cond_ext = (((uint64_t) cv->cast_max_slots) & (1ull << 47)) != 0ull;
+        cond_slots = (int64_t)(((uint64_t) cv->cast_max_slots >> 32) & 0xFFFFull);
         if (cond_slots > 0) {
             const int64_t dir_off = hc_cond_dir_elems(cond_slots, cv->n_layers, dir_w);
-            cond_tbl_elems   = hc_cond_tbl_elems(cond_slots, n, cond_ext);
+            cond_tbl_elems   = hc_cond_tbl_elems(cond_slots, n);
             cond_state_elems = hc_cond_state_elems(cond_slots);
             cond_tbl         = cv->dir + dir_off;
             cond_state       = const_cast<float*>(cv->dir) + dir_off + cond_tbl_elems;

@@ -348,8 +348,7 @@ void hc_cond_probe_kernel(const unsigned short* __restrict__ h,
                           const float* __restrict__ cond_tbl,
                           float* __restrict__ cond_state,
                           long rows, long n, int hc, long hrow,
-                          int layer_idx, int cond_slots, long cond_stride,
-                          int cond_ext) {
+                          int layer_idx, int cond_slots, long cond_stride) {
     const long r = blockIdx.x;
     if (r >= rows) return;
     const int32_t cflag = cond_on[r];
@@ -364,9 +363,15 @@ void hc_cond_probe_kernel(const unsigned short* __restrict__ h,
     const float tau    = rec[1];
     const bool  invert = __float_as_int(rec[2]) != 0;
     const bool  has_mu = __float_as_int(rec[3]) != 0;
-    const uint32_t ew  = cond_ext ? (uint32_t)__float_as_int(rec[4]) : 0u;
-    const bool  ext_ok = (cond_ext != 0) && ((ew & 0xFFFFFF00u) == 0x524B3200u);
-    const bool  has_probe2 = ext_ok && ((ew & 0x2u) != 0u);
+    const uint32_t ew  = (uint32_t)__float_as_int(rec[4]);
+    const bool  ext_ok = ((ew & 0xFFFFFF00u) == 0x524B3200u);
+    long long probe2_off = 0;
+    if (ext_ok && ((ew & 0x2u) != 0u)) {
+        const uint64_t p2lo = (uint32_t)__float_as_int(rec[10]);
+        const uint64_t p2hi = (uint32_t)__float_as_int(rec[11]);
+        probe2_off = (long long)((p2hi << 32) | p2lo);
+    }
+    const bool  has_probe2 = (probe2_off >= (long long)cond_slots * (long long)cond_stride);
     const float* chat  = rec + 16;
     const float* mu    = rec + 16 + n;
 
@@ -404,8 +409,9 @@ void hc_cond_probe_kernel(const unsigned short* __restrict__ h,
     const float tau2    = rec[5];
     const bool  invert2 = (ew & 0x4u) != 0u;
     const bool  has_mu2 = (ew & 0x8u) != 0u;
-    const float* chat2  = rec + 16 + 2 * n;
-    const float* mu2    = has_mu2 ? (rec + 16 + 3 * n) : (has_mu ? mu : nullptr);
+    const float* chat2  = cond_tbl + probe2_off;
+    const float* mu2    = chat2 + n;
+    const bool share_ss = (!has_mu && !has_mu2);
     float dot1 = 0.0f, ss1 = 0.0f, dot2 = 0.0f, ss2 = 0.0f;
     for (long j = threadIdx.x; j < n; j += kThreads) {
         float hv = 0.0f;
@@ -414,14 +420,14 @@ void hc_cond_probe_kernel(const unsigned short* __restrict__ h,
         const float d1 = hbar - (has_mu ? mu[j] : 0.0f);
         dot1 += d1 * chat[j];
         ss1  += d1 * d1;
-        const float d2 = has_mu2 ? (hbar - mu2[j]) : d1;
+        const float d2 = has_mu2 ? (hbar - mu2[j]) : hbar;
         dot2 += d2 * chat2[j];
-        if (has_mu2) ss2 += d2 * d2;
+        if (!share_ss) ss2 += d2 * d2;
     }
     const float wd1 = halo_wave_sum(dot1);
     const float ws1 = halo_wave_sum(ss1);
     const float wd2 = halo_wave_sum(dot2);
-    const float ws2 = has_mu2 ? halo_wave_sum(ss2) : ws1;
+    const float ws2 = share_ss ? ws1 : halo_wave_sum(ss2);
     if ((threadIdx.x % kWave) == 0) {
         const int wi = threadIdx.x / kWave;
         s_dot[wi]  = wd1;
@@ -457,8 +463,7 @@ void hc_project_cond_kernel(unsigned short* __restrict__ h, const float* __restr
                             const float* __restrict__ cond_tbl,
                             const float* __restrict__ cond_state,
                             long rows, long n, long hrow, long vstride, float scale,
-                            int layer_idx, int cond_slots, long cond_stride,
-                            int cond_ext) {
+                            int layer_idx, int cond_slots, long cond_stride) {
     const long r = blockIdx.y;
     if (r >= rows) return;
     const int32_t sw = on[r];
@@ -477,15 +482,18 @@ void hc_project_cond_kernel(unsigned short* __restrict__ h, const float* __restr
         const int32_t act = reinterpret_cast<const int32_t*>(cond_state)[(long)card * cond_slots + slot];
         if (act == 0) return;
         rslot = slot;
-    } else if (cond_ext && sw > 0) {
-        if (cond_slots == 1) {
-            rslot = 0;
-        } else {
-            const uint64_t blo = (uint32_t)__float_as_int(cond_tbl[8]);
-            const uint64_t bhi = (uint32_t)__float_as_int(cond_tbl[9]);
-            const long long belems = (long long)((bhi << 32) | blo);
-            if (belems > 0 && (((long long)sw - 1LL) % belems) == 0)
-                rslot = (int)(((long long)sw - 1LL) / belems);
+    } else if (sw > 0) {
+        const uint32_t ew0 = (uint32_t)__float_as_int(cond_tbl[4]);
+        if ((ew0 & 0xFFFFFF00u) == 0x524B3200u) {
+            if (cond_slots == 1) {
+                rslot = 0;
+            } else {
+                const uint64_t blo = (uint32_t)__float_as_int(cond_tbl[8]);
+                const uint64_t bhi = (uint32_t)__float_as_int(cond_tbl[9]);
+                const long long belems = (long long)((bhi << 32) | blo);
+                if (belems > 0 && (((long long)sw - 1LL) % belems) == 0)
+                    rslot = (int)(((long long)sw - 1LL) / belems);
+            }
         }
     }
     const long s = (long)blockIdx.x;
@@ -497,7 +505,7 @@ void hc_project_cond_kernel(unsigned short* __restrict__ h, const float* __restr
         return;
     }
     long long dir2_off = 0;
-    if (cond_ext && rslot >= 0 && rslot < cond_slots) {
+    if (rslot >= 0 && rslot < cond_slots) {
         const float* rec = cond_tbl + (long)rslot * cond_stride;
         const uint32_t ew = (uint32_t)__float_as_int(rec[4]);
         if ((ew & 0xFFFFFF00u) == 0x524B3200u && (ew & 0x1u) != 0u) {
@@ -1530,29 +1538,28 @@ extern "C" int halo_rad_hc_project(const RadArgs* a, RadStream stream) {
     if (cond_on && cond_on->data && cond_tbl && cond_tbl->data &&
         cond_state && cond_state->data && cond_slots > 0) {
         HALO_DT(cond_on, RAD_I32); HALO_DT(cond_tbl, RAD_F32); HALO_DT(cond_state, RAD_F32);
-        const long long cond_stride_v1 = ((16 + 2 * n + 15) & ~15ll);
-        const long long cond_stride_v2_raw = ((16 + 4 * n + 15) & ~15ll);
-        const long long cond_stride_v2 = cond_stride_v2_raw > cond_stride_v1
-                                             ? cond_stride_v2_raw
-                                             : (cond_stride_v1 + 16ll);
-        const int cond_ext = (rad_tensor_numel(cond_tbl) >= (long long)cond_slots * cond_stride_v2) ? 1 : 0;
-        const long cond_stride = (long)(cond_ext ? cond_stride_v2 : cond_stride_v1);
+        if (n > (INT64_MAX / 8) || cond_slots > 65535) return HALO_NO(RAD_E_SHAPE);
+        const long long cond_stride_ll = ((16 + 2 * n + 15) & ~15ll);
+        long long tbl_need = 0;
+        if (__builtin_mul_overflow((long long)cond_slots, cond_stride_ll, &tbl_need))
+            return HALO_NO(RAD_E_SHAPE);
+        const long cond_stride = (long)cond_stride_ll;
         if (rad_tensor_numel(cond_on) < rows ||
-            rad_tensor_numel(cond_tbl) < (long long)cond_slots * cond_stride ||
+            rad_tensor_numel(cond_tbl) < tbl_need ||
             rad_tensor_numel(cond_state) < 2LL * 256 * cond_slots)
             return HALO_NO(RAD_E_SHAPE);
         const int prc = HALO_EMIT(stream, hc_cond_probe_kernel, dim3((unsigned)rows), dim3(kThreads), 0,
                                   (const unsigned short*)h->data, (const int32_t*)cond_on->data,
                                   (const float*)cond_tbl->data, (float*)cond_state->data,
                                   (long)rows, (long)n, (int)hc, (long)hrow,
-                                  layer_idx, cond_slots, cond_stride, cond_ext);
+                                  layer_idx, cond_slots, cond_stride);
         if (prc != RAD_OK) return prc;
         return HALO_EMIT(stream, hc_project_cond_kernel, dim3((unsigned)hc, (unsigned)rows),
                          dim3(kThreads), 0, (unsigned short*)h->data, (const float*)v->data,
                          (const int32_t*)on->data, (const int32_t*)cond_on->data,
                          (const float*)cond_tbl->data, (const float*)cond_state->data,
                          (long)rows, (long)n, (long)hrow, vstride, sc,
-                         layer_idx, cond_slots, cond_stride, cond_ext);
+                         layer_idx, cond_slots, cond_stride);
     }
 
     return HALO_EMIT(stream, hc_project_kernel, dim3((unsigned)hc, (unsigned)rows), dim3(kThreads),

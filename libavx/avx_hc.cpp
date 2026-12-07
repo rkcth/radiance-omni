@@ -370,19 +370,16 @@ AVX_KERNEL(hc_project) {
     const int64_t layer_idx  = p_int(a, "layer_idx", 0);
     const int64_t cond_slots = p_int(a, "cond_slots", 0);
     const bool has_cond = (cond_on && cond_tbl && cond_state && cond_slots > 0);
-    const int64_t cond_stride_v1 = ((16 + 2 * n + 15) & ~15ll);
-    const int64_t cond_stride_v2_raw = ((16 + 4 * n + 15) & ~15ll);
-    const int64_t cond_stride_v2 = cond_stride_v2_raw > cond_stride_v1
-                                       ? cond_stride_v2_raw
-                                       : (cond_stride_v1 + 16ll);
-    const bool cond_ext = has_cond && (numel(cond_tbl) >= cond_slots * cond_stride_v2);
-    const int64_t cond_stride = cond_ext ? cond_stride_v2 : cond_stride_v1;
+    if (has_cond && (n > (INT64_MAX / 8) || cond_slots > 65535)) return RAD_E_SHAPE;
+    const int64_t cond_stride = ((16 + 2 * n + 15) & ~15ll);
     const float*  ctbl_p = nullptr;
     int32_t*      cact_p = nullptr;
     float*        csc_p  = nullptr;
     auto f32_i32 = [](float f) { int32_t x = 0; std::memcpy(&x, &f, 4); return x; };
     if (has_cond) {
-        if (numel(cond_on) < rows || numel(cond_tbl) < cond_slots * cond_stride ||
+        int64_t tbl_need = 0;
+        if (__builtin_mul_overflow(cond_slots, cond_stride, &tbl_need)) return RAD_E_SHAPE;
+        if (numel(cond_on) < rows || numel(cond_tbl) < tbl_need ||
             numel(cond_state) < 2ll * 256 * cond_slots)
             return RAD_E_SHAPE;
         ctbl_p = (const float*) cond_tbl->data;
@@ -401,9 +398,15 @@ AVX_KERNEL(hc_project) {
             const float tau    = rec[1];
             const bool  invert = f32_i32(rec[2]) != 0;
             const bool  has_mu = f32_i32(rec[3]) != 0;
-            const uint32_t ext_word = cond_ext ? (uint32_t) f32_i32(rec[4]) : 0u;
-            const bool  ext_ok     = cond_ext && ((ext_word & 0xFFFFFF00u) == 0x524B3200u);
-            const bool  has_probe2 = ext_ok && ((ext_word & 0x2u) != 0u);
+            const uint32_t ext_word = (uint32_t) f32_i32(rec[4]);
+            const bool  ext_ok     = ((ext_word & 0xFFFFFF00u) == 0x524B3200u);
+            int64_t probe2_off = 0;
+            if (ext_ok && ((ext_word & 0x2u) != 0u)) {
+                const uint64_t p2lo = (uint32_t) f32_i32(rec[10]);
+                const uint64_t p2hi = (uint32_t) f32_i32(rec[11]);
+                probe2_off = (int64_t)((p2hi << 32) | p2lo);
+            }
+            const bool  has_probe2 = (probe2_off >= tbl_need);
             const float* chat  = rec + 16;
             const float* mu    = rec + 16 + n;
             const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
@@ -425,8 +428,9 @@ AVX_KERNEL(hc_project) {
                 const float tau2    = rec[5];
                 const bool  invert2 = (ext_word & 0x4u) != 0u;
                 const bool  has_mu2 = (ext_word & 0x8u) != 0u;
-                const float* chat2  = rec + 16 + 2 * n;
-                const float* mu2    = has_mu2 ? (rec + 16 + 3 * n) : (has_mu ? mu : nullptr);
+                const float* chat2  = ctbl_p + probe2_off;
+                const float* mu2    = chat2 + n;
+                const bool share_ss = (!has_mu && !has_mu2);
                 double dot1 = 0.0, ss1 = 0.0, dot2 = 0.0, ss2 = 0.0;
                 for (int64_t j = 0; j < n; ++j) {
                     float hv = 0.0f;
@@ -435,11 +439,11 @@ AVX_KERNEL(hc_project) {
                     const float d1 = hbar - (has_mu ? mu[j] : 0.0f);
                     dot1 += (double) d1 * (double) chat[j];
                     ss1  += (double) d1 * (double) d1;
-                    const float d2 = has_mu2 ? (hbar - mu2[j]) : d1;
+                    const float d2 = has_mu2 ? (hbar - mu2[j]) : hbar;
                     dot2 += (double) d2 * (double) chat2[j];
-                    if (has_mu2) ss2 += (double) d2 * (double) d2;
+                    if (!share_ss) ss2 += (double) d2 * (double) d2;
                 }
-                if (!has_mu2) ss2 = ss1;
+                if (share_ss) ss2 = ss1;
                 const float score1 = (float) (dot1 / std::sqrt(ss1 + 1e-12));
                 const float score2 = (float) (dot2 / std::sqrt(ss2 + 1e-12));
                 const bool  act1   = invert  ? (score1 <= tau)  : (score1 >= tau);
@@ -459,9 +463,9 @@ AVX_KERNEL(hc_project) {
     if (v_direct) {
         table = (const float*) v->data + vb;
     } else {
-        if (cond_ext) {
+        if (has_cond) {
             for (int64_t s = 0; s < cond_slots; ++s) {
-                const uint32_t ew = (uint32_t) f32_i32(ctbl_p[s * cond_stride + 4]);
+                const uint32_t ew = (uint32_t) f32_i32(ctbl_p[(size_t)(s * cond_stride + 4)]);
                 if ((ew & 0xFFFFFF00u) == 0x524B3200u && (ew & 0x1u) != 0u)
                     return RAD_E_UNSUPPORTED;
             }
@@ -493,19 +497,22 @@ AVX_KERNEL(hc_project) {
                 }
                 if (cact_p[(size_t)(card * cond_slots + slot)] == 0) continue;
                 rslot = slot;
-            } else if (cond_ext && sw > 0) {
-                if (cond_slots == 1) {
-                    rslot = 0;
-                } else {
-                    const uint64_t blo = (uint32_t) f32_i32(ctbl_p[8]);
-                    const uint64_t bhi = (uint32_t) f32_i32(ctbl_p[9]);
-                    const int64_t belems = (int64_t)((bhi << 32) | blo);
-                    if (belems > 0 && ((sw - 1) % belems) == 0) rslot = (sw - 1) / belems;
+            } else if (sw > 0) {
+                const uint32_t ew0 = (uint32_t) f32_i32(ctbl_p[4]);
+                if ((ew0 & 0xFFFFFF00u) == 0x524B3200u) {
+                    if (cond_slots == 1) {
+                        rslot = 0;
+                    } else {
+                        const uint64_t blo = (uint32_t) f32_i32(ctbl_p[8]);
+                        const uint64_t bhi = (uint32_t) f32_i32(ctbl_p[9]);
+                        const int64_t belems = (int64_t)((bhi << 32) | blo);
+                        if (belems > 0 && ((sw - 1) % belems) == 0) rslot = (sw - 1) / belems;
+                    }
                 }
             }
         }
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
-        const int64_t base = hb + c * n;
+        const int64_t base = hb + c * n * hs;
         float* hv = scratch_f32((size_t) n);
         const float* row = in_row(h, base, n, hv);
         if (sw < 0) {
@@ -525,7 +532,7 @@ AVX_KERNEL(hc_project) {
             continue;
         }
         int64_t dir2_off = 0;
-        if (cond_ext && v_direct && rslot >= 0 && rslot < cond_slots) {
+        if (has_cond && v_direct && rslot >= 0 && rslot < cond_slots) {
             const float* rec = ctbl_p + (size_t)(rslot * cond_stride);
             const uint32_t ew = (uint32_t) f32_i32(rec[4]);
             if ((ew & 0xFFFFFF00u) == 0x524B3200u && (ew & 0x1u) != 0u) {

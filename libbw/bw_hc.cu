@@ -34,7 +34,7 @@ __global__ void bw_hc_project_cond_probe_kernel(const void* h, bw::TensorView hv
                                                 const float* ctbl, void* cond_state,
                                                 int64_t rows, int64_t n, int64_t hc,
                                                 int64_t layer_idx, int64_t cond_slots,
-                                                int64_t cond_stride, int cond_ext) {
+                                                int64_t cond_stride) {
     const int64_t r = static_cast<int64_t>(blockIdx.x);
     if (r >= rows) return;
     const int32_t cflag = static_cast<int32_t>(bw::ld_int(conv.dtype, cond_on, bw::offlin(conv, r)));
@@ -50,9 +50,15 @@ __global__ void bw_hc_project_cond_probe_kernel(const void* h, bw::TensorView hv
     const float tau    = rec[1];
     const bool  invert = bw_f32_as_i32(rec[2]) != 0;
     const bool  has_mu = bw_f32_as_i32(rec[3]) != 0;
-    const uint32_t ew  = cond_ext ? static_cast<uint32_t>(bw_f32_as_i32(rec[4])) : 0u;
-    const bool  ext_ok = (cond_ext != 0) && ((ew & 0xFFFFFF00u) == 0x524B3200u);
-    const bool  has_probe2 = ext_ok && ((ew & 0x2u) != 0u);
+    const uint32_t ew  = static_cast<uint32_t>(bw_f32_as_i32(rec[4]));
+    const bool  ext_ok = ((ew & 0xFFFFFF00u) == 0x524B3200u);
+    int64_t probe2_off = 0;
+    if (ext_ok && ((ew & 0x2u) != 0u)) {
+        const uint64_t p2lo = static_cast<uint32_t>(bw_f32_as_i32(rec[10]));
+        const uint64_t p2hi = static_cast<uint32_t>(bw_f32_as_i32(rec[11]));
+        probe2_off = static_cast<int64_t>((p2hi << 32) | p2lo);
+    }
+    const bool  has_probe2 = (probe2_off >= cond_slots * cond_stride);
     const float* chat  = rec + 16;
     const float* mu    = rec + 16 + n;
     const float inv_hc = 1.0f / static_cast<float>(hc);
@@ -87,8 +93,9 @@ __global__ void bw_hc_project_cond_probe_kernel(const void* h, bw::TensorView hv
     const float tau2    = rec[5];
     const bool  invert2 = (ew & 0x4u) != 0u;
     const bool  has_mu2 = (ew & 0x8u) != 0u;
-    const float* chat2  = rec + 16 + 2 * n;
-    const float* mu2    = has_mu2 ? (rec + 16 + 3 * n) : (has_mu ? mu : nullptr);
+    const float* chat2  = ctbl + probe2_off;
+    const float* mu2    = chat2 + n;
+    const bool share_ss = (!has_mu && !has_mu2);
     double dot1 = 0.0, ss1 = 0.0, dot2 = 0.0, ss2 = 0.0;
     for (int64_t j = threadIdx.x; j < n; j += kThreads) {
         float hsum = 0.0f;
@@ -97,14 +104,14 @@ __global__ void bw_hc_project_cond_probe_kernel(const void* h, bw::TensorView hv
         const float d1 = hbar - (has_mu ? mu[j] : 0.0f);
         dot1 += static_cast<double>(d1) * static_cast<double>(chat[j]);
         ss1  += static_cast<double>(d1) * static_cast<double>(d1);
-        const float d2 = has_mu2 ? (hbar - mu2[j]) : d1;
+        const float d2 = has_mu2 ? (hbar - mu2[j]) : hbar;
         dot2 += static_cast<double>(d2) * static_cast<double>(chat2[j]);
-        if (has_mu2) ss2 += static_cast<double>(d2) * static_cast<double>(d2);
+        if (!share_ss) ss2 += static_cast<double>(d2) * static_cast<double>(d2);
     }
     dot1 = bw::block_sum_f64<kThreads>(dot1);
     ss1  = bw::block_sum_f64<kThreads>(ss1);
     dot2 = bw::block_sum_f64<kThreads>(dot2);
-    ss2  = has_mu2 ? bw::block_sum_f64<kThreads>(ss2) : ss1;
+    ss2  = share_ss ? ss1 : bw::block_sum_f64<kThreads>(ss2);
 
     if (threadIdx.x == 0) {
         const float score1 = static_cast<float>(dot1 / sqrt(ss1 + 1e-12));
@@ -129,8 +136,7 @@ __global__ void bw_hc_project_apply_kernel(void* h, bw::TensorView hv_t,
                                            int64_t rows, int64_t n, int64_t hc,
                                            int64_t vstride, float scale,
                                            int has_cond, int64_t layer_idx,
-                                           int64_t cond_slots, int64_t cond_stride,
-                                           int cond_ext) {
+                                           int64_t cond_slots, int64_t cond_stride) {
     const int64_t k = static_cast<int64_t>(blockIdx.x);
     if (k >= rows * hc) return;
     const int64_t r = k / hc;
@@ -152,14 +158,17 @@ __global__ void bw_hc_project_apply_kernel(void* h, bw::TensorView hv_t,
             }
             if (cact_p[card * cond_slots + slot] == 0) return;
             rslot = slot;
-        } else if (cond_ext && sw > 0) {
-            if (cond_slots == 1) {
-                rslot = 0;
-            } else {
-                const uint64_t blo = static_cast<uint32_t>(bw_f32_as_i32(ctbl[8]));
-                const uint64_t bhi = static_cast<uint32_t>(bw_f32_as_i32(ctbl[9]));
-                const int64_t belems = static_cast<int64_t>((bhi << 32) | blo);
-                if (belems > 0 && ((sw - 1) % belems) == 0) rslot = (sw - 1) / belems;
+        } else if (sw > 0) {
+            const uint32_t ew0 = static_cast<uint32_t>(bw_f32_as_i32(ctbl[4]));
+            if ((ew0 & 0xFFFFFF00u) == 0x524B3200u) {
+                if (cond_slots == 1) {
+                    rslot = 0;
+                } else {
+                    const uint64_t blo = static_cast<uint32_t>(bw_f32_as_i32(ctbl[8]));
+                    const uint64_t bhi = static_cast<uint32_t>(bw_f32_as_i32(ctbl[9]));
+                    const int64_t belems = static_cast<int64_t>((bhi << 32) | blo);
+                    if (belems > 0 && ((sw - 1) % belems) == 0) rslot = (sw - 1) / belems;
+                }
             }
         }
     }
@@ -175,7 +184,7 @@ __global__ void bw_hc_project_apply_kernel(void* h, bw::TensorView hv_t,
         return;
     }
     int64_t dir2_off = 0;
-    if (cond_ext && rslot >= 0 && rslot < cond_slots) {
+    if (has_cond && rslot >= 0 && rslot < cond_slots) {
         const float* rec = ctbl + rslot * cond_stride;
         const uint32_t ew = static_cast<uint32_t>(bw_f32_as_i32(rec[4]));
         if ((ew & 0xFFFFFF00u) == 0x524B3200u && (ew & 0x1u) != 0u) {
@@ -941,18 +950,18 @@ extern "C" int bw_rad_hc_project(const RadArgs* a, RadStream s) {
     const RadTensor* cond_state = rad_arg_in(a, 5);
     const int64_t layer_idx  = rad_args_geti_or(a, "layer_idx", 0);
     const int64_t cond_slots = rad_args_geti_or(a, "cond_slots", 0);
+    if (v->dtype != RAD_F32 || bw::laststride(bw::make_view(v)) != 1) return RAD_E_UNSUPPORTED;
     const int has_cond = (cond_on && cond_tbl && cond_state && cond_slots > 0) ? 1 : 0;
-    const int64_t cond_stride_v1 = ((16 + 2 * n + 15) & ~15ll);
-    const int64_t cond_stride_v2_raw = ((16 + 4 * n + 15) & ~15ll);
-    const int64_t cond_stride_v2 = cond_stride_v2_raw > cond_stride_v1
-                                       ? cond_stride_v2_raw
-                                       : (cond_stride_v1 + 16ll);
-    const int cond_ext = (has_cond && rad_tensor_numel(cond_tbl) >= cond_slots * cond_stride_v2) ? 1 : 0;
-    const int64_t cond_stride = cond_ext ? cond_stride_v2 : cond_stride_v1;
-    if (has_cond && (rad_tensor_numel(cond_on) < rows ||
-                     rad_tensor_numel(cond_tbl) < cond_slots * cond_stride ||
-                     rad_tensor_numel(cond_state) < 2ll * 256 * cond_slots))
-        return RAD_E_SHAPE;
+    if (has_cond && (n > (INT64_MAX / 8) || cond_slots > 65535)) return RAD_E_SHAPE;
+    const int64_t cond_stride = ((16 + 2 * n + 15) & ~15ll);
+    if (has_cond) {
+        int64_t tbl_need = 0;
+        if (__builtin_mul_overflow(cond_slots, cond_stride, &tbl_need)) return RAD_E_SHAPE;
+        if (rad_tensor_numel(cond_on) < rows ||
+            rad_tensor_numel(cond_tbl) < tbl_need ||
+            rad_tensor_numel(cond_state) < 2ll * 256 * cond_slots)
+            return RAD_E_SHAPE;
+    }
 
     bw::drain_stale_error("bw_hc_project");
     cudaStream_t stream = bw::to_cuda_stream(s);
@@ -962,7 +971,7 @@ extern "C" int bw_rad_hc_project(const RadArgs* a, RadStream s) {
         bw_hc_project_cond_probe_kernel<kT><<<static_cast<unsigned>(rows), kT, 0, stream>>>(
             h->data, bw::make_view(h), cond_on->data, bw::make_view(cond_on),
             static_cast<const float*>(cond_tbl->data), cond_state->data,
-            rows, n, hc, layer_idx, cond_slots, cond_stride, cond_ext);
+            rows, n, hc, layer_idx, cond_slots, cond_stride);
         const int rc = bw::check_cuda(cudaGetLastError());
         if (rc != RAD_OK) return rc;
     }
@@ -974,7 +983,7 @@ extern "C" int bw_rad_hc_project(const RadArgs* a, RadStream s) {
         has_cond ? static_cast<const float*>(cond_tbl->data) : nullptr,
         has_cond ? static_cast<const int32_t*>(cond_state->data) : nullptr,
         rows, n, hc, per_stream ? n : 0, sc,
-        has_cond, layer_idx, cond_slots, cond_stride, cond_ext);
+        has_cond, layer_idx, cond_slots, cond_stride);
     return bw::check_cuda(cudaGetLastError());
 }
 

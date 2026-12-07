@@ -80,6 +80,141 @@ bool file_present(const std::string& p) {
     return f.tellg() > 0;
 }
 
+bool parse_plain_layer_index(const std::string& num, int64_t* out_layer) {
+    if (num.empty() || num.size() > 9 || (num.size() > 1 && num[0] == '0')) return false;
+    if (num.find_first_not_of("0123456789") != std::string::npos) return false;
+    try {
+        *out_layer = std::stoll(num);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+/* Gram-Schmidt orthogonalize `d2` against `d1` per stream in double precision.
+ * Normalizes `orth_s` by `||orth_s||` (unit orthogonal to `d1_s`), while storing the
+ * pre-orthogonalization norm `||d2_s||` into `*out_norm2` so unit-norm non-orthogonal bases
+ * project with full strength `s` rather than `s * sin(theta)`. Collinear/degenerate streams
+ * (`||orth_s|| <= 1e-6 * ||d2_s||` or `<= 1e-12`) zero cleanly to avoid amplifying rounding noise. */
+bool gram_schmidt_rank2_layer(const float* d1, const float* d2, int64_t streams, int64_t n_embd,
+                              float scale, float* dst2, float* out_norm2, std::string* why) {
+    const int64_t dir_w = streams * n_embd;
+    std::vector<double> orth((size_t) dir_w, 0.0);
+    std::vector<double> orth_norm((size_t) streams, 0.0);
+    std::vector<double> eff_norm((size_t) streams, 0.0);
+    double max_eff = 0.0;
+    for (int64_t s = 0; s < streams; ++s) {
+        double n1_sq = 0.0, raw_n2_sq = 0.0, dot12 = 0.0;
+        for (int64_t i = 0; i < n_embd; ++i) {
+            const double v1 = (double) d1[(size_t)(s * n_embd + i)];
+            const double v2 = (double) d2[(size_t)(s * n_embd + i)];
+            if (!std::isfinite(v1) || !std::isfinite(v2)) {
+                if (why) *why = "contains non-finite values";
+                return false;
+            }
+            n1_sq     += v1 * v1;
+            raw_n2_sq += v2 * v2;
+            dot12     += v1 * v2;
+        }
+        const double raw_norm = std::sqrt(raw_n2_sq);
+        if (!std::isfinite(n1_sq) || !std::isfinite(raw_norm) || !std::isfinite(dot12)) {
+            if (why) *why = "has non-finite norm";
+            return false;
+        }
+        const double proj_scale = (n1_sq > 0.0) ? (dot12 / n1_sq) : 0.0;
+        double orth_sq = 0.0;
+        for (int64_t i = 0; i < n_embd; ++i) {
+            const double p = (double) d2[(size_t)(s * n_embd + i)] -
+                             proj_scale * (double) d1[(size_t)(s * n_embd + i)];
+            orth[(size_t)(s * n_embd + i)] = p;
+            orth_sq += p * p;
+        }
+        const double onorm = std::sqrt(orth_sq);
+        if (!std::isfinite(onorm)) {
+            if (why) *why = "has non-finite orthogonalized norm";
+            return false;
+        }
+        /* Relative + absolute degeneracy guard against collinear u2 || u1 rounding noise. */
+        if (raw_norm > 0.0 && onorm > 1e-6 * raw_norm && onorm > 1e-12) {
+            orth_norm[(size_t) s] = onorm;
+            eff_norm[(size_t) s]  = raw_norm;
+            if (raw_norm > max_eff) max_eff = raw_norm;
+        }
+    }
+    std::memset(dst2, 0, (size_t) dir_w * sizeof(float));
+    *out_norm2 = 0.0f;
+    if (!(max_eff > 0.0)) return true;
+    const float f_max_eff = (float) max_eff;
+    if (!std::isfinite(f_max_eff) || !std::isfinite(f_max_eff * scale) || !(f_max_eff > 0.0f)) {
+        if (why) *why = "cannot be normalised in f32";
+        return false;
+    }
+    for (int64_t s = 0; s < streams; ++s) {
+        const double en = eff_norm[(size_t) s];
+        const double on = orth_norm[(size_t) s];
+        if (!(en > 0.0) || !(on > 0.0)) continue;
+        /* Perform division in double so subnormal tensors normalize cleanly without 0 * Inf = NaN. */
+        const double inv_d = (streams == 1)
+            ? (1.0 / on)
+            : (std::sqrt(en / max_eff) / on);
+        if (!std::isfinite(inv_d)) {
+            if (why) *why = "cannot be normalised in f32";
+            return false;
+        }
+        for (int64_t i = 0; i < n_embd; ++i) {
+            const float val = (float)(orth[(size_t)(s * n_embd + i)] * inv_d);
+            if (!std::isfinite(val)) {
+                if (why) *why = "cannot be normalised in f32";
+                return false;
+            }
+            dst2[(size_t)(s * n_embd + i)] = val;
+        }
+    }
+    *out_norm2 = f_max_eff;
+    return true;
+}
+
+bool extract_unit_probe_vec(const float* src, int64_t ps_cnt, int64_t n_embd,
+                            std::vector<float>* out, std::string* why) {
+    std::vector<double> acc_d((size_t) n_embd, 0.0);
+    const double inv_s = 1.0 / (double) ps_cnt;
+    double nn = 0.0;
+    for (int64_t j = 0; j < n_embd; ++j) {
+        double acc = 0.0;
+        for (int64_t s = 0; s < ps_cnt; ++s) {
+            const double x = (double) src[(size_t)(s * n_embd + j)];
+            if (!std::isfinite(x)) {
+                if (why) *why = "contains non-finite values";
+                return false;
+            }
+            acc += x;
+        }
+        const double v = acc * inv_s;
+        acc_d[(size_t) j] = v;
+        nn += v * v;
+    }
+    const double norm = std::sqrt(nn);
+    if (!(norm > 0.0) || !std::isfinite(norm)) {
+        if (why) *why = "has zero or non-finite norm";
+        return false;
+    }
+    const double inv_n = 1.0 / norm;
+    if (!std::isfinite(inv_n)) {
+        if (why) *why = "cannot be normalised in f32";
+        return false;
+    }
+    out->assign((size_t) n_embd, 0.0f);
+    for (int64_t j = 0; j < n_embd; ++j) {
+        const float val = (float)(acc_d[(size_t) j] * inv_n);
+        if (!std::isfinite(val)) {
+            if (why) *why = "cannot be normalised in f32";
+            return false;
+        }
+        (*out)[(size_t) j] = val;
+    }
+    return true;
+}
+
 }  /* namespace */
 
 int control_vector_discover(const std::string& model_path, const std::string& arch,
@@ -405,15 +540,15 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
         }
         if (const auto rk = j.find("rank"); rk != j.end() && !rk->is_null()) {
             if (!rk->is_number_integer()) {
-                *why = "control vector " + path + ": rank must be an integer (1 or 2)";
+                *why = "control vector " + path + ": rank must be a positive integer";
                 return RAD_E_INVAL;
             }
-            const int rkv = rk->get<int>();
-            if (rkv != 1 && rkv != 2) {
-                *why = "control vector " + path + ": rank must be 1 or 2";
+            const int64_t rkv = rk->get<int64_t>();
+            if (rkv < 1 || rkv > 1024) {
+                *why = "control vector " + path + ": rank must be a positive integer";
                 return RAD_E_INVAL;
             }
-            out->proj_rank = rkv;
+            out->proj_rank = (int) rkv;
         }
         if (const auto ct2 = j.find("condition_threshold2"); ct2 != j.end() && !ct2->is_null()) {
             if (!ct2->is_number()) {
@@ -1719,17 +1854,22 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                 continue;
             }
             if (t.name == "refusal.condition.w2") {
-                const bool w_ok = (t.ne[0] == n_embd) || (hc_max > 1 && t.ne[0] == hc_max * n_embd);
-                if (t.n_dims != 1 || !w_ok || t.rad_dtype != RAD_F32)
+                const bool w_1d_ok = (t.n_dims == 1) &&
+                                     ((t.ne[0] == n_embd) || (hc_max > 1 && t.ne[0] == hc_max * n_embd));
+                const bool w_2d_ok = (hc_max > 1 && t.n_dims == 2 &&
+                                      t.ne[0] == n_embd && t.ne[1] == hc_max);
+                if ((!w_1d_ok && !w_2d_ok) || t.rad_dtype != RAD_F32)
                     return fail("control vector " + path +
                                 ": refusal.condition.w2 must be F32 [n_embd]" +
-                                (hc_max > 1 ? " or [hc * n_embd]" : ""));
+                                (hc_max > 1 ? " or [hc * n_embd] / [hc, n_embd]" : ""));
                 continue;
             }
             if (t.name.rfind("refusal.dir2.", 0) == 0) {
                 const std::string num = t.name.substr(13);
                 int64_t layer = -1;
-                try { layer = std::stoll(num); } catch (...) { layer = -1; }
+                if (!parse_plain_layer_index(num, &layer))
+                    return fail("control vector " + path + ": tensor name '" + t.name +
+                                "' does not end in a valid layer number");
                 if (layer < 1 || layer >= n_model_layers)
                     return fail("control vector " + path + ": " + t.name + " outside model layers");
                 const bool r_1d_bcast = (t.n_dims == 1 && t.ne[0] == n_embd) ||
@@ -1751,7 +1891,9 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             if (t.name.rfind("refusal.dir.", 0) == 0) {
                 const std::string num = t.name.substr(12);
                 int64_t layer = -1;
-                try { layer = std::stoll(num); } catch (...) { layer = -1; }
+                if (!parse_plain_layer_index(num, &layer))
+                    return fail("control vector " + path + ": tensor name '" + t.name +
+                                "' does not end in a valid layer number");
                 if (layer < 1 || layer >= n_model_layers)
                     return fail("control vector " + path + ": " + t.name + " outside model layers");
                 const bool r_1d_bcast = (t.n_dims == 1 && t.ne[0] == n_embd) ||
@@ -2868,6 +3010,9 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             const int ar_rank = (pj.auto_refusal_rank > 0)
                                     ? pj.auto_refusal_rank
                                     : (ref_n_dir2 > 0 ? 2 : 1);
+            if (ar_rank == 1 && ref_n_dir2 > 0)
+                return fail("control vector " + path +
+                            ": auto_refusal.rank=1 conflicts with present refusal.dir2.<l> tensors");
             if (ar_rank == 2 && ref_n_dir2 == 0)
                 return fail("control vector " + path +
                             ": auto_refusal.rank=2 requires refusal.dir2.<l> tensors");
@@ -2876,6 +3021,15 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                             ": refusal.dir2.<l> width must match refusal.dir.<l>");
             out->auto_refusal_rank = ar_rank;
             if (ar_rank == 2) {
+                for (const CvecTensor& t : f.tensors()) {
+                    if (t.name.rfind("refusal.dir2.", 0) != 0) continue;
+                    int64_t rl_chk = -1;
+                    (void) parse_plain_layer_index(t.name.substr(13), &rl_chk);
+                    if (rl_chk < ar_first || rl_chk > ar_last)
+                        return fail("control vector " + path + ": " + t.name +
+                                    " lies outside auto_refusal layer range [" +
+                                    std::to_string(ar_first) + ", " + std::to_string(ar_last) + "]");
+                }
                 out->dir2.assign((size_t)(n_model_layers * ref_dir_w), 0.0f);
                 out->norms2.assign((size_t)n_model_layers, 0.0f);
                 for (int64_t l = ar_first; l <= ar_last; ++l) {
@@ -2888,57 +3042,21 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                     const float* d2 = (const float*) f.tensor_data(*rt2);
                     if (!d1 || !d2)
                         return fail("control vector " + path + ": " + rt2->name + " lies outside the file");
-                    std::vector<double> orth((size_t) ref_dir_w, 0.0);
-                    std::vector<double> snorm2((size_t) ref_streams, 0.0);
-                    double max_norm2 = 0.0;
-                    for (int64_t s = 0; s < ref_streams; ++s) {
-                        double n1_sq = 0.0, dot12 = 0.0;
-                        for (int64_t i = 0; i < n_embd; ++i) {
-                            const double v1 = (double) d1[(size_t)(s * n_embd + i)];
-                            const double v2 = (double) d2[(size_t)(s * n_embd + i)];
-                            n1_sq += v1 * v1;
-                            dot12 += v1 * v2;
-                        }
-                        const double proj_scale = (n1_sq > 0.0) ? (dot12 / n1_sq) : 0.0;
-                        double n2_sq = 0.0;
-                        for (int64_t i = 0; i < n_embd; ++i) {
-                            const double p = (double) d2[(size_t)(s * n_embd + i)] -
-                                             proj_scale * (double) d1[(size_t)(s * n_embd + i)];
-                            orth[(size_t)(s * n_embd + i)] = p;
-                            n2_sq += p * p;
-                        }
-                        snorm2[(size_t) s] = std::sqrt(n2_sq);
-                        if (!std::isfinite(snorm2[(size_t) s]))
-                            return fail("control vector " + path + ": " + rt2->name + " has non-finite norm");
-                        if (snorm2[(size_t) s] > max_norm2) max_norm2 = snorm2[(size_t) s];
-                    }
                     float* dst2 = &out->dir2[(size_t)(l * ref_dir_w)];
-                    if (max_norm2 > 0.0 && std::isfinite(max_norm2)) {
-                        for (int64_t s = 0; s < ref_streams; ++s) {
-                            const double ns = snorm2[(size_t) s];
-                            if (ns == 0.0) {
-                                std::memset(dst2 + s * n_embd, 0, (size_t) n_embd * sizeof(float));
-                                continue;
-                            }
-                            const float inv = (ref_streams == 1)
-                                ? (float)(1.0 / max_norm2)
-                                : (float)(std::sqrt(ns / max_norm2) / ns);
-                            for (int64_t i = 0; i < n_embd; ++i)
-                                dst2[s * n_embd + i] = (float) orth[(size_t)(s * n_embd + i)] * inv;
-                        }
-                        out->norms2[(size_t) l] = (float) max_norm2;
-                    }
+                    std::string gs_why;
+                    if (!gram_schmidt_rank2_layer(d1, d2, ref_streams, n_embd, ar_scale,
+                                                  dst2, &out->norms2[(size_t) l], &gs_why))
+                        return fail("control vector " + path + ": " + rt2->name + " " + gs_why);
                 }
             }
             out->condition_has_probe2 = false;
-            out->condition_threshold2 = pj.auto_refusal_threshold2_set
-                                            ? pj.auto_refusal_threshold2
-                                            : pj.auto_refusal_threshold;
-            out->condition_invert2    = pj.auto_refusal_invert2_set
-                                            ? pj.auto_refusal_invert2
-                                            : pj.auto_refusal_invert;
+            out->condition_threshold2 = 0.0f;
+            out->condition_invert2    = false;
             out->condition_has_mu2    = false;
             if (t_ref_w2) {
+                if (!pj.auto_refusal_threshold2_set)
+                    return fail("control vector " + path +
+                                ": refusal.condition.w2 requires explicit auto_refusal.threshold2");
                 const float* psrc2 = (const float*) f.tensor_data(*t_ref_w2);
                 if (!psrc2)
                     return fail("control vector " + path + ": refusal.condition.w2 outside file");
@@ -2948,23 +3066,17 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                                      t_ref_w2->ne[1] == hc_max)))
                         ? hc_max
                         : 1;
-                std::vector<float> cw2((size_t) n_embd, 0.0f);
-                double nn2 = 0.0;
-                const double inv_s2 = 1.0 / (double) ps_cnt2;
-                for (int64_t j = 0; j < n_embd; ++j) {
-                    double acc = 0.0;
-                    for (int64_t s = 0; s < ps_cnt2; ++s) acc += (double) psrc2[s * n_embd + j];
-                    const double v = acc * inv_s2;
-                    cw2[(size_t) j] = (float) v;
-                    nn2 += v * v;
-                }
-                const double pnorm2 = std::sqrt(nn2);
-                if (!(pnorm2 > 0.0) || !std::isfinite(pnorm2))
-                    return fail("control vector " + path + ": refusal.condition.w2 has zero/non-finite norm");
-                const float inv_pn2 = (float)(1.0 / pnorm2);
-                for (int64_t j = 0; j < n_embd; ++j) cw2[(size_t) j] *= inv_pn2;
+                std::vector<float> cw2;
+                std::string p2_why;
+                if (!extract_unit_probe_vec(psrc2, ps_cnt2, n_embd, &cw2, &p2_why))
+                    return fail("control vector " + path + ": refusal.condition.w2 " + p2_why);
                 out->condition_w2 = std::move(cw2);
-                out->condition_has_probe2 = true;
+                out->condition_threshold2 = pj.auto_refusal_threshold2;
+                out->condition_invert2    = pj.auto_refusal_invert2_set
+                                                ? pj.auto_refusal_invert2
+                                                : pj.auto_refusal_invert;
+                out->condition_has_probe2   = true;
+                out->condition_probe2_layer = ar_cond;
                 if (t_ref_mu2) {
                     const float* mu2_src = (const float*) f.tensor_data(*t_ref_mu2);
                     if (!mu2_src)
@@ -2980,9 +3092,10 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                     return fail("control vector " + path +
                                 ": auto_refusal.has_mu2=true requires tensor refusal.condition.mu2");
                 }
-            } else if (t_ref_mu2 || pj.auto_refusal_has_mu2) {
+            } else if (t_ref_mu2 || pj.auto_refusal_has_mu2 ||
+                       pj.auto_refusal_threshold2_set || pj.auto_refusal_invert2_set) {
                 return fail("control vector " + path +
-                            ": refusal.condition.mu2 / has_mu2 requires tensor refusal.condition.w2");
+                            ": refusal.condition.mu2 / threshold2 / invert2 / has_mu2 require tensor refusal.condition.w2");
             }
             out->condition_layer      = ar_cond;
             out->condition_threshold  = pj.auto_refusal_threshold;
@@ -3020,6 +3133,9 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                 if (out->condition_has_mu2)
                     ch = fnv(out->condition_mu2.data(), out->condition_mu2.size() * sizeof(float), ch);
             }
+        } else if (ref_n_dir2 > 0 || t_ref_w2 || t_ref_mu2) {
+            return fail("control vector " + path +
+                        ": refusal.dir2 / refusal.condition.w2 / mu2 require auto_refusal.enabled=true");
         }
 
         out->artifact_version = f.artifact_version;
@@ -3049,11 +3165,14 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
     const CvecTensor* t_cond_mu2 = nullptr;
     for (const CvecTensor& t : f.tensors()) {
         if (t.name == "condition.w" || t.name == "condition.w2") {
-            const bool w_ok = (t.ne[0] == n_embd) || (hc_max > 1 && t.ne[0] == hc_max * n_embd);
-            if (t.n_dims != 1 || !w_ok || t.rad_dtype != RAD_F32)
+            const bool w_1d_ok = (t.n_dims == 1) &&
+                                 ((t.ne[0] == n_embd) || (hc_max > 1 && t.ne[0] == hc_max * n_embd));
+            const bool w_2d_ok = (hc_max > 1 && t.n_dims == 2 &&
+                                  t.ne[0] == n_embd && t.ne[1] == hc_max);
+            if ((!w_1d_ok && !w_2d_ok) || t.rad_dtype != RAD_F32)
                 return fail("control vector " + path +
-                            ": " + t.name + " must be a 1D F32 tensor of width n_embd" +
-                            (hc_max > 1 ? " or hc * n_embd" : ""));
+                            ": " + t.name + " must be an F32 tensor of width n_embd" +
+                            (hc_max > 1 ? " or [hc * n_embd] / [hc, n_embd]" : ""));
             if (t.name == "condition.w") t_cond_w = &t;
             else                         t_cond_w2 = &t;
             continue;
@@ -3068,16 +3187,10 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         }
         if (t.name.rfind("direction2.", 0) == 0) {
             const std::string num = t.name.substr(11);
-            const bool plain = !num.empty() && num.size() <= 9 && !(num.size() > 1 && num[0] == '0') &&
-                               num.find_first_not_of("0123456789") == std::string::npos;
             int64_t layer = 0;
-            bool numbered = !upload || plain;
-            if (numbered) {
-                try { layer = std::stoll(num); } catch (...) { numbered = false; }
-            }
-            if (!numbered)
+            if (!parse_plain_layer_index(num, &layer))
                 return fail("control vector " + path + ": tensor name '" + t.name +
-                            "' does not end in a layer number");
+                            "' does not end in a valid layer number");
             if (layer < 1 || layer >= n_model_layers)
                 return fail("control vector " + path + ": " + t.name +
                             " is outside this model's " + std::to_string(n_model_layers) + " layers");
@@ -3282,8 +3395,18 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                         std::to_string(last) + " includes layer " + std::to_string(l) +
                         ", which has no direction in the file");
 
-    /* Optional Rank-2 orthogonal projection directions (`direction2.<l>`, mode == Project only). */
-    const int eff_rank = (pj.proj_rank > 0) ? pj.proj_rank : (n_dir2 > 0 ? 2 : 1);
+    /* Optional Rank-2 orthogonal projection directions (`direction2.<l>`, mode == Project only).
+     * Note: legacy sidecars (e.g. hyv4flash-control-vector.json) may carry metadata `"rank": 8`
+     * without `direction2.<l>` tensors; treat `proj_rank > 2` with `n_dir2 == 0` as rank-1 metadata. */
+    if (n_dir2 > 0) {
+        if (mode != CvecMode::Project)
+            return fail("control vector " + path + ": direction2.<l> tensors require mode 'project'");
+        if (pj.proj_rank == 1)
+            return fail("control vector " + path + ": rank=1 conflicts with present direction2.<l> tensors");
+        if (pj.proj_rank > 2)
+            return fail("control vector " + path + ": rank > 2 is not supported with direction2.<l> tensors");
+    }
+    const int eff_rank = (n_dir2 > 0 || pj.proj_rank == 2) ? 2 : 1;
     if (eff_rank == 2) {
         if (mode != CvecMode::Project)
             return fail("control vector " + path + ": rank=2 projection is only supported for mode 'project'");
@@ -3302,58 +3425,18 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                                 std::to_string(l));
                 continue;
             }
-            if (!t1) continue;
+            if (!t1)
+                return fail("control vector " + path + ": orphaned " + t2->name +
+                            " has no matching direction." + std::to_string(l));
             const float* d1 = (const float*) f.tensor_data(*t1);
             const float* d2 = (const float*) f.tensor_data(*t2);
             if (!d1 || !d2)
                 return fail("control vector " + path + ": " + t2->name + " lies outside the file");
-            std::vector<double> orth((size_t) dir_w, 0.0);
-            std::vector<double> snorm2((size_t) streams, 0.0);
-            double max_norm2 = 0.0;
-            for (int64_t s = 0; s < streams; ++s) {
-                double n1_sq = 0.0, dot12 = 0.0;
-                for (int64_t i = 0; i < n_embd; ++i) {
-                    const double v1 = (double) d1[(size_t)(s * n_embd + i)];
-                    const double v2 = (double) d2[(size_t)(s * n_embd + i)];
-                    n1_sq += v1 * v1;
-                    dot12 += v1 * v2;
-                }
-                const double proj_scale = (n1_sq > 0.0) ? (dot12 / n1_sq) : 0.0;
-                double n2_sq = 0.0;
-                for (int64_t i = 0; i < n_embd; ++i) {
-                    const double p = (double) d2[(size_t)(s * n_embd + i)] -
-                                     proj_scale * (double) d1[(size_t)(s * n_embd + i)];
-                    orth[(size_t)(s * n_embd + i)] = p;
-                    n2_sq += p * p;
-                }
-                snorm2[(size_t) s] = std::sqrt(n2_sq);
-                if (!std::isfinite(snorm2[(size_t) s]))
-                    return fail("control vector " + path + ": " + t2->name + " has non-finite norm");
-                if (snorm2[(size_t) s] > max_norm2) max_norm2 = snorm2[(size_t) s];
-            }
             float* dst2 = &out->dir2[(size_t)(l * dir_w)];
-            if (max_norm2 > 0.0 && std::isfinite(max_norm2)) {
-                bool finite2 = std::isfinite((float) max_norm2) &&
-                               std::isfinite((float) max_norm2 * scale);
-                for (int64_t s = 0; s < streams; ++s) {
-                    const double ns = snorm2[(size_t) s];
-                    if (ns == 0.0) {
-                        std::memset(dst2 + s * n_embd, 0, (size_t) n_embd * sizeof(float));
-                        continue;
-                    }
-                    const float inv = (streams == 1)
-                        ? (float)(1.0 / max_norm2)
-                        : (float)(std::sqrt(ns / max_norm2) / ns);
-                    for (int64_t i = 0; i < n_embd; ++i) {
-                        dst2[s * n_embd + i] = (float) orth[(size_t)(s * n_embd + i)] * inv;
-                        finite2 = finite2 && std::isfinite(dst2[s * n_embd + i]);
-                    }
-                }
-                if (upload && !finite2)
-                    return fail("control vector " + path + ": " + t2->name +
-                                " cannot be normalised in f32");
-                out->norms2[(size_t) l] = (float) max_norm2;
-            }
+            std::string gs_why;
+            if (!gram_schmidt_rank2_layer(d1, d2, streams, n_embd, scale,
+                                          dst2, &out->norms2[(size_t) l], &gs_why))
+                return fail("control vector " + path + ": " + t2->name + " " + gs_why);
         }
     }
 
@@ -3419,11 +3502,19 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         out->condition_invert    = cond_inv;
         out->condition_w         = std::move(cw);
         out->condition_has_probe2 = false;
-        out->condition_threshold2 = pj.condition_threshold2_set ? pj.condition_threshold2 : cond_tau;
-        out->condition_invert2    = pj.condition_invert2_set ? pj.condition_invert2 : cond_inv;
+        out->condition_threshold2 = 0.0f;
+        out->condition_invert2    = false;
         out->condition_has_mu2    = false;
         if (t_cond_w2) {
-            std::vector<float> cw2((size_t) n_embd, 0.0f);
+            const bool have_tau2 = tune.condition_threshold2.has_value() || pj.condition_threshold2_set;
+            if (!have_tau2)
+                return fail("control vector " + path +
+                            ": condition.w2 requires explicit condition_threshold2");
+            const float tau2_val = tune.condition_threshold2 ? *tune.condition_threshold2
+                                                             : pj.condition_threshold2;
+            if (!std::isfinite(tau2_val) || tau2_val < -1.0f || tau2_val > 1.0f)
+                return fail("control vector " + path +
+                            ": condition_threshold2 must be finite and in [-1.0, 1.0]");
             const float* src2 = (const float*) f.tensor_data(*t_cond_w2);
             if (!src2) return fail("control vector " + path + ": condition.w2 lies outside the file");
             const int64_t s_cnt2 =
@@ -3432,26 +3523,17 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                                  t_cond_w2->ne[1] == hc_max)))
                     ? hc_max
                     : 1;
-            const double inv_s2 = 1.0 / (double) s_cnt2;
-            double nn2 = 0.0;
-            for (int64_t j = 0; j < n_embd; ++j) {
-                double acc = 0.0;
-                for (int64_t s = 0; s < s_cnt2; ++s) acc += (double) src2[s * n_embd + j];
-                const double v = acc * inv_s2;
-                cw2[(size_t) j] = (float) v;
-                nn2 += v * v;
-            }
-            const double norm2 = std::sqrt(nn2);
-            if (!(norm2 > 0.0) || !std::isfinite(norm2))
-                return fail("control vector " + path + ": condition.w2 has zero or non-finite norm");
-            const float inv_n2 = (float)(1.0 / norm2);
-            for (int64_t j = 0; j < n_embd; ++j) {
-                cw2[(size_t) j] *= inv_n2;
-                if (!std::isfinite(cw2[(size_t) j]))
-                    return fail("control vector " + path + ": condition.w2 cannot be normalised");
-            }
-            out->condition_w2 = std::move(cw2);
-            out->condition_has_probe2 = true;
+            std::vector<float> cw2;
+            std::string p2_why;
+            if (!extract_unit_probe_vec(src2, s_cnt2, n_embd, &cw2, &p2_why))
+                return fail("control vector " + path + ": condition.w2 " + p2_why);
+            out->condition_w2         = std::move(cw2);
+            out->condition_threshold2 = tau2_val;
+            out->condition_invert2    = tune.condition_invert2
+                                            ? *tune.condition_invert2
+                                            : (pj.condition_invert2_set ? pj.condition_invert2 : cond_inv);
+            out->condition_has_probe2   = true;
+            out->condition_probe2_layer = cond_layer;
             if (t_cond_mu2) {
                 const float* mu2_src = (const float*) f.tensor_data(*t_cond_mu2);
                 if (!mu2_src) return fail("control vector " + path + ": condition.mu2 lies outside the file");
@@ -3466,10 +3548,17 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                 return fail("control vector " + path +
                             ": condition_has_mu2=true requires tensor condition.mu2");
             }
-        } else if (t_cond_mu2 || pj.condition_has_mu2) {
+        } else if (t_cond_mu2 || pj.condition_has_mu2 ||
+                   pj.condition_threshold2_set || pj.condition_invert2_set ||
+                   tune.condition_threshold2 || tune.condition_invert2) {
             return fail("control vector " + path +
-                        ": condition.mu2 / condition_has_mu2 requires tensor condition.w2");
+                        ": condition.mu2 / condition_threshold2 / condition_invert2 / condition_has_mu2 require tensor condition.w2");
         }
+    } else if (t_cond_w2 || t_cond_mu2 || pj.condition_has_mu2 ||
+               pj.condition_threshold2_set || pj.condition_invert2_set ||
+               tune.condition_threshold2 || tune.condition_invert2) {
+        return fail("control vector " + path +
+                    ": dual-probe tensors/fields require conditional projection (mode 'project' and condition_layer >= 1)");
     }
 
     out->artifact_version = f.artifact_version;
@@ -3653,8 +3742,9 @@ bool control_vector_extract_auto_refusal(const ControlVector& cast_cv, ControlVe
     out->dir2                 = cast_cv.dir2;
     out->norms2               = cast_cv.norms2;
     out->auto_refusal_rank    = cast_cv.auto_refusal_rank;
-    out->condition_has_probe2 = cast_cv.condition_has_probe2;
-    out->condition_threshold2 = cast_cv.condition_threshold2;
+    out->condition_has_probe2   = cast_cv.condition_has_probe2;
+    out->condition_probe2_layer = cast_cv.condition_probe2_layer;
+    out->condition_threshold2   = cast_cv.condition_threshold2;
     out->condition_invert2    = cast_cv.condition_invert2;
     out->condition_has_mu2    = cast_cv.condition_has_mu2;
     out->condition_w2         = cast_cv.condition_w2;
@@ -3744,42 +3834,45 @@ void cond_proj_pack_slot(const ControlVector& cv, int64_t n_embd, std::vector<fl
 }
 
 void cond_proj_pack_slot_ext(const ControlVector& cv, int64_t n_embd, int64_t dir2_off,
-                             int64_t block_elems, std::vector<float>* out) {
-    if (!out || n_embd <= 0) return;
-    const int64_t stride = cond_proj_slot_stride_ext(n_embd);
-    out->assign((size_t) stride, 0.0f);
+                             int64_t block_elems, int64_t probe2_rel_off,
+                             std::vector<float>* out_cond, std::vector<float>* out_probe2) {
+    if (!out_cond || n_embd <= 0) return;
+    const int64_t stride = cond_proj_slot_stride(n_embd);
+    out_cond->assign((size_t) stride, 0.0f);
+    if (out_probe2) out_probe2->assign((size_t) cond_proj_probe2_stride(n_embd), 0.0f);
     uint32_t ext_flags = 0u;
     if (cv.has_rank2() && dir2_off > 0) ext_flags |= kCondProjFlagRank2;
-    if (cv.has_condition_probe2()) {
+    if (cv.has_condition_probe2() && probe2_rel_off > 0) {
         ext_flags |= kCondProjFlagProbe2;
         if (cv.condition_invert2) ext_flags |= kCondProjFlagInvert2;
         if (cv.condition_has_mu2 && (int64_t) cv.condition_mu2.size() == n_embd)
             ext_flags |= kCondProjFlagMu2;
     }
-    (*out)[4] = i32_bits_to_f32((int32_t)(kCondProjExtMagic | ext_flags));
-    (*out)[5] = cv.condition_threshold2;
-    (*out)[6] = i32_bits_to_f32((int32_t)((uint64_t) dir2_off & 0xFFFFFFFFull));
-    (*out)[7] = i32_bits_to_f32((int32_t)((uint64_t) dir2_off >> 32));
-    (*out)[8] = i32_bits_to_f32((int32_t)((uint64_t) block_elems & 0xFFFFFFFFull));
-    (*out)[9] = i32_bits_to_f32((int32_t)((uint64_t) block_elems >> 32));
+    (*out_cond)[4]  = i32_bits_to_f32((int32_t)(kCondProjExtMagic | ext_flags));
+    (*out_cond)[5]  = cv.condition_threshold2;
+    (*out_cond)[6]  = i32_bits_to_f32((int32_t)((uint64_t) dir2_off & 0xFFFFFFFFull));
+    (*out_cond)[7]  = i32_bits_to_f32((int32_t)((uint64_t) dir2_off >> 32));
+    (*out_cond)[8]  = i32_bits_to_f32((int32_t)((uint64_t) block_elems & 0xFFFFFFFFull));
+    (*out_cond)[9]  = i32_bits_to_f32((int32_t)((uint64_t) block_elems >> 32));
+    (*out_cond)[10] = i32_bits_to_f32((int32_t)((uint64_t) probe2_rel_off & 0xFFFFFFFFull));
+    (*out_cond)[11] = i32_bits_to_f32((int32_t)((uint64_t) probe2_rel_off >> 32));
     if (!cv.has_condition()) {
-        (*out)[0] = i32_bits_to_f32(-1);
+        (*out_cond)[0] = i32_bits_to_f32(-1);
         return;
     }
-    (*out)[0] = i32_bits_to_f32((int32_t) cv.condition_layer);
-    (*out)[1] = cv.condition_threshold;
-    (*out)[2] = i32_bits_to_f32(cv.condition_invert ? 1 : 0);
-    (*out)[3] = i32_bits_to_f32(cv.condition_has_mu ? 1 : 0);
-    std::memcpy(out->data() + kCondProjHeaderElems, cv.condition_w.data(), (size_t) n_embd * sizeof(float));
+    (*out_cond)[0] = i32_bits_to_f32((int32_t) cv.condition_layer);
+    (*out_cond)[1] = cv.condition_threshold;
+    (*out_cond)[2] = i32_bits_to_f32(cv.condition_invert ? 1 : 0);
+    (*out_cond)[3] = i32_bits_to_f32(cv.condition_has_mu ? 1 : 0);
+    std::memcpy(out_cond->data() + kCondProjHeaderElems, cv.condition_w.data(), (size_t) n_embd * sizeof(float));
     if (cv.condition_has_mu && (int64_t) cv.condition_mu.size() == n_embd) {
-        std::memcpy(out->data() + kCondProjHeaderElems + n_embd, cv.condition_mu.data(),
+        std::memcpy(out_cond->data() + kCondProjHeaderElems + n_embd, cv.condition_mu.data(),
                     (size_t) n_embd * sizeof(float));
     }
-    if (cv.has_condition_probe2()) {
-        std::memcpy(out->data() + kCondProjHeaderElems + 2 * n_embd, cv.condition_w2.data(),
-                    (size_t) n_embd * sizeof(float));
+    if (out_probe2 && cv.has_condition_probe2()) {
+        std::memcpy(out_probe2->data(), cv.condition_w2.data(), (size_t) n_embd * sizeof(float));
         if (cv.condition_has_mu2 && (int64_t) cv.condition_mu2.size() == n_embd) {
-            std::memcpy(out->data() + kCondProjHeaderElems + 3 * n_embd, cv.condition_mu2.data(),
+            std::memcpy(out_probe2->data() + n_embd, cv.condition_mu2.data(),
                         (size_t) n_embd * sizeof(float));
         }
     }
@@ -3819,11 +3912,10 @@ RadControlVector control_vector_view(const ControlVector& cv, const float* dir_d
     }
     const bool pack_gate_layer =
         cv.has_cast_gates() && cv.cast_gate_layer >= 1 && cv.cast_gate_layer != cv.cast_router_layer;
-    if (cv.cond_n_slots > 0 || cv.cond_ext || cv.cast_router_full_stream || cv.cast_ood_whiten_mode > 0 ||
+    if (cv.cond_n_slots > 0 || cv.cast_router_full_stream || cv.cast_ood_whiten_mode > 0 ||
         cv.cast_gate_full_stream || cv.cast_gate_per_gate_mu || pack_gate_layer) {
         const uint64_t lo = (uint64_t) v.cast_max_slots & 0xFFFFFFFFull;
-        uint64_t hi = (uint64_t) (uint32_t) (cv.cond_n_slots & 0x7FFF);
-        if (cv.cond_ext)                hi |= (1ull << 15);                                     /* bit 47 */
+        uint64_t hi = (uint64_t) (uint32_t) (cv.cond_n_slots & 0xFFFF);
         if (cv.cast_router_full_stream) hi |= (1ull << 16);                                     /* bit 48 */
         hi |= ((uint64_t)(cv.cast_ood_whiten_mode & 3) << 17);                                  /* bits 49..50 */
         if (cv.cast_gate_full_stream)   hi |= (1ull << 19);                                     /* bit 51 */
@@ -4268,6 +4360,7 @@ struct CvecSlots::State {
     int write_slot(std::unique_lock<std::mutex>& lk, int slot, const std::string& name,
                    const ControlVector& next, const std::vector<float>& rows,
                    const std::vector<float>& rows2, const std::vector<float>& cond_rec,
+                   const std::vector<float>& probe2_rec,
                    const CondExtWriter& write, std::string* err) {
         Slot& x = slots[(size_t) slot];
         const bool fresh = x.name.empty();
@@ -4276,7 +4369,7 @@ struct CvecSlots::State {
         lk.unlock();
         int rc = RAD_E_DEVICE;
         try {
-            rc = write(slot, rows, rows2, cond_rec, err);
+            rc = write(slot, rows, rows2, cond_rec, probe2_rec, err);
         } catch (const std::exception& e) {
             if (err) *err = std::string("control vector: writing the slot failed: ") + e.what();
         }
@@ -4290,6 +4383,10 @@ struct CvecSlots::State {
             if (next.has_condition()) {
                 salt = fnv("cond", 4, salt);
                 salt = fnv(cond_rec.data(), cond_rec.size() * sizeof(float), salt);
+                if (next.has_condition_probe2() && !probe2_rec.empty()) {
+                    salt = fnv("probe2", 6, salt);
+                    salt = fnv(probe2_rec.data(), probe2_rec.size() * sizeof(float), salt);
+                }
             }
             if (next.has_rank2() && !rows2.empty()) {
                 salt = fnv("rank2", 5, salt);
@@ -4383,8 +4480,12 @@ bool CvecSlots::cond_ext() const {
 }
 
 int CvecSlots::seed(const std::string& name, const ControlVector& cv, std::string* err) {
-    return install(name, cv, [](int, const std::vector<float>&, std::string*) { return RAD_OK; },
-                   err);
+    return install_cond_ext(name, cv,
+                            [](int, const std::vector<float>&, const std::vector<float>&,
+                               const std::vector<float>&, const std::vector<float>&, std::string*) {
+                                return RAD_OK;
+                            },
+                            err);
 }
 
 int CvecSlots::acquire(const std::string& name, Lease* out, std::string* err,
@@ -4448,6 +4549,10 @@ int CvecSlots::acquire(const std::string& name, Lease* out, std::string* err,
 
 int CvecSlots::install(const std::string& name, const ControlVector& cv, const Writer& write,
                        std::string* err) {
+    if (s_->cond_ext) {
+        if (err) *err = "extended control-vector slots require install_cond_ext";
+        return RAD_E_UNSUPPORTED;
+    }
     return install_cond(name, cv,
                         [&write](int slot, const std::vector<float>& rows,
                                  const std::vector<float>&, std::string* e) {
@@ -4458,10 +4563,15 @@ int CvecSlots::install(const std::string& name, const ControlVector& cv, const W
 
 int CvecSlots::install_cond(const std::string& name, const ControlVector& cv,
                             const CondWriter& write, std::string* err) {
+    if (s_->cond_ext) {
+        if (err) *err = "extended control-vector slots require install_cond_ext";
+        return RAD_E_UNSUPPORTED;
+    }
     return install_cond_ext(name, cv,
                             [&write](int slot, const std::vector<float>& rows,
                                      const std::vector<float>&,
-                                     const std::vector<float>& cond_rec, std::string* e) {
+                                     const std::vector<float>& cond_rec,
+                                     const std::vector<float>&, std::string* e) {
                                 return write(slot, rows, cond_rec, e);
                             },
                             err);
@@ -4484,7 +4594,7 @@ int CvecSlots::install_cond_ext(const std::string& name, const ControlVector& cv
     }
     if (cv.needs_cond_ext() && !s_->cond_ext) {
         if (err) *err = "rank-2 / dual-probe conditional projection requires extended control-vector "
-                        "slots (load a rank-2 or dual-probe bundle at startup)";
+                        "slots (load a rank-2 or dual-probe bundle at startup, or start slots without a legacy primary)";
         return RAD_E_UNSUPPORTED;
     }
     std::vector<float> rows;
@@ -4494,9 +4604,6 @@ int CvecSlots::install_cond_ext(const std::string& name, const ControlVector& cv
         if (const int rc = control_vector_fold_rank2(cv, &rows2, err, &s_->base, s_->n_hc); rc != RAD_OK)
             return rc;
     }
-    std::vector<float> cond_rec;
-    if (s_->cond_ext) cond_proj_pack_slot_ext(cv, s_->n_embd, s_->dir2_off, block_elems(), &cond_rec);
-    else              cond_proj_pack_slot(cv, s_->n_embd, &cond_rec);
     std::lock_guard<std::mutex> one(s_->change);
     std::unique_lock<std::mutex> lk(s_->mu);
     int slot = s_->find(name);
@@ -4510,11 +4617,23 @@ int CvecSlots::install_cond_ext(const std::string& name, const ControlVector& cv
         }
     }
     if (const int rc = s_->changeable(slot, err); rc != RAD_OK) return rc;
-    return s_->write_slot(lk, slot, name, cv, rows, rows2, cond_rec, write, err);
+    std::vector<float> cond_rec, probe2_rec;
+    if (s_->cond_ext) {
+        const int64_t p2_rel = cond_proj_probe2_rel_off((int) s_->slots.size(), s_->n_embd, slot);
+        cond_proj_pack_slot_ext(cv, s_->n_embd, s_->dir2_off, block_elems(), p2_rel,
+                                &cond_rec, &probe2_rec);
+    } else {
+        cond_proj_pack_slot(cv, s_->n_embd, &cond_rec);
+    }
+    return s_->write_slot(lk, slot, name, cv, rows, rows2, cond_rec, probe2_rec, write, err);
 }
 
 int CvecSlots::retune(const std::string& name, const CvecTune& tune, const Writer& write,
                       std::string* err) {
+    if (s_->cond_ext) {
+        if (err) *err = "extended control-vector slots require retune_cond_ext";
+        return RAD_E_UNSUPPORTED;
+    }
     return retune_cond(name, tune,
                        [&write](int slot, const std::vector<float>& rows,
                                 const std::vector<float>&, std::string* e) {
@@ -4525,10 +4644,15 @@ int CvecSlots::retune(const std::string& name, const CvecTune& tune, const Write
 
 int CvecSlots::retune_cond(const std::string& name, const CvecTune& tune, const CondWriter& write,
                            std::string* err) {
+    if (s_->cond_ext) {
+        if (err) *err = "extended control-vector slots require retune_cond_ext";
+        return RAD_E_UNSUPPORTED;
+    }
     return retune_cond_ext(name, tune,
                            [&write](int slot, const std::vector<float>& rows,
                                     const std::vector<float>&,
-                                    const std::vector<float>& cond_rec, std::string* e) {
+                                    const std::vector<float>& cond_rec,
+                                    const std::vector<float>&, std::string* e) {
                                return write(slot, rows, cond_rec, e);
                            },
                            err);
@@ -4550,6 +4674,7 @@ int CvecSlots::retune_cond_ext(const std::string& name, const CvecTune& tune,
         return RAD_E_STATE;
     }
     ControlVector next = s_->slots[(size_t) slot].cv;
+    const int orig_cond_layer = next.condition_layer;
     if (tune.first) next.first = *tune.first;
     if (tune.last) next.last = *tune.last;
     if (tune.mode) next.mode = *tune.mode;
@@ -4557,6 +4682,32 @@ int CvecSlots::retune_cond_ext(const std::string& name, const CvecTune& tune,
     if (tune.condition_layer) next.condition_layer = *tune.condition_layer;
     if (tune.condition_threshold) next.condition_threshold = *tune.condition_threshold;
     if (tune.condition_invert) next.condition_invert = *tune.condition_invert;
+    if (tune.condition_layer && next.condition_has_probe2 && *tune.condition_layer >= 1) {
+        const int p2_layer = next.condition_probe2_layer >= 1 ? next.condition_probe2_layer : orig_cond_layer;
+        if (p2_layer >= 1 && *tune.condition_layer != p2_layer) {
+            if (err) *err = "control vector '" + name +
+                            "': cannot change condition_layer on a dual-probe vector (w2 was calibrated for layer " +
+                            std::to_string(p2_layer) + "; set condition_layer=-1 to disable gating or re-upload)";
+            return RAD_E_INVAL;
+        }
+    }
+    if (tune.condition_threshold2 || tune.condition_invert2) {
+        if (!next.has_condition_probe2()) {
+            if (err) *err = "control vector '" + name +
+                            "': condition_threshold2 / condition_invert2 require an active dual-probe vector";
+            return RAD_E_INVAL;
+        }
+        if (tune.condition_threshold2) {
+            const float t2 = *tune.condition_threshold2;
+            if (!std::isfinite(t2) || t2 < -1.0f || t2 > 1.0f) {
+                if (err) *err = "control vector '" + name +
+                                "': condition_threshold2 must be in [-1.0, 1.0]";
+                return RAD_E_INVAL;
+            }
+            next.condition_threshold2 = t2;
+        }
+        if (tune.condition_invert2) next.condition_invert2 = *tune.condition_invert2;
+    }
     if (next.mode == CvecMode::Add && !s_->allow_add) {
         if (err) *err = "additive control-vector steering is not supported by the loaded kernel "
                         "libraries; rebuild the kernel plugins with this engine";
@@ -4629,14 +4780,20 @@ int CvecSlots::retune_cond_ext(const std::string& name, const CvecTune& tune,
     for (int64_t l = 0; l < next.n_layers; ++l)
         next.scales[(size_t) l] = (l >= next.first && l <= next.last)
                                       ? next.norms[(size_t) l] * next.user_scale : 0.0f;
-    std::vector<float> cond_rec;
-    if (s_->cond_ext) cond_proj_pack_slot_ext(next, s_->n_embd, s_->dir2_off, block_elems(), &cond_rec);
-    else              cond_proj_pack_slot(next, s_->n_embd, &cond_rec);
-    return s_->write_slot(lk, slot, name, next, rows, rows2, cond_rec, write, err);
+    std::vector<float> cond_rec, probe2_rec;
+    if (s_->cond_ext) {
+        const int64_t p2_rel = cond_proj_probe2_rel_off((int) s_->slots.size(), s_->n_embd, slot);
+        cond_proj_pack_slot_ext(next, s_->n_embd, s_->dir2_off, block_elems(), p2_rel,
+                                &cond_rec, &probe2_rec);
+    } else {
+        cond_proj_pack_slot(next, s_->n_embd, &cond_rec);
+    }
+    return s_->write_slot(lk, slot, name, next, rows, rows2, cond_rec, probe2_rec, write, err);
 }
 
 bool CvecSlots::slot_cond_meta(int slot, std::string* name, int* layer, float* tau,
-                               bool* invert) const {
+                               bool* invert, bool* has_probe2, float* tau2,
+                               bool* invert2) const {
     std::lock_guard<std::mutex> lk(s_->mu);
     if (slot < 0 || (size_t) slot >= s_->slots.size()) return false;
     const State::Slot& x = s_->slots[(size_t) slot];
@@ -4645,6 +4802,9 @@ bool CvecSlots::slot_cond_meta(int slot, std::string* name, int* layer, float* t
     if (layer) *layer = x.cv.condition_layer;
     if (tau) *tau = x.cv.condition_threshold;
     if (invert) *invert = x.cv.condition_invert;
+    if (has_probe2) *has_probe2 = x.cv.has_condition_probe2();
+    if (tau2) *tau2 = x.cv.condition_threshold2;
+    if (invert2) *invert2 = x.cv.condition_invert2;
     return true;
 }
 

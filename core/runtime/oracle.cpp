@@ -861,11 +861,12 @@ const IssuePlan* Ctx::oracle_before(rad_op h, int band, int n_opd) {
      * (RAD_KERNEL_CAP_CVEC_ROW_OFFSET), which a copy of the declared extents does not hold: the
      * host kernel would read outside it. Repeat mode runs the device kernel on the device
      * operands and is unaffected. */
-    if (!oracle_->repeat && program_ && program_->cvec_slots && plans_[h].info->op == "hc_project") {
+    if (!oracle_->repeat && program_ && (program_->cvec_slots || program_->cvec_ext) &&
+        plans_[h].info->op == "hc_project") {
         if (!oracle_->said_cvec) {
             oracle_->said_cvec = true;
-            RAD_WARN("oracle: op 'hc_project' is NOT CHECKED with --control-vector-slots: a row "
-                     "reads its direction past the operand the oracle copies.");
+            RAD_WARN("oracle: op 'hc_project' is NOT CHECKED with control-vector slots or rank-2/dual-probe "
+                     "extended tail arena: a row reads its direction/probe past the operand the oracle copies.");
         }
         return nullptr;
     }

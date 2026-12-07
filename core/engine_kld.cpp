@@ -217,6 +217,14 @@ int Engine::run_kld() {
         r->cvec_salt   = cvec.salt;
         r->cvec_add    = cvec_default_on() &&
                          (cvec_slotted() ? cvec.mode == CvecMode::Add : cvec_.mode == CvecMode::Add);
+        r->cvec_cond_slot = cvec_default_on()
+                                ? (cvec_slotted()
+                                       ? (cvec.condition_layer >= 1 ? cvec.slot : -1)
+                                       : (cvec_.has_condition() ? 0 : -1))
+                                : -1;
+        r->cvec_rank2     = cvec_default_on()
+                                ? (cvec_slotted() ? cvec.rank2 : cvec_.has_rank2())
+                                : false;
         r->cvec_hold   = cvec.hold;
         /* --kld-lora-sources: the other documents run as the base, in the same steps. */
         const bool via = cfg_.kld_lora_sources.empty() ||

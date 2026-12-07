@@ -76,35 +76,31 @@ inline constexpr size_t  kCastOutRouteCacheCap   = 4096;
 
 /* Conditional projection (Lee et al. 2024 CAST-style gating on any mode="project" slot).
  * Tail arena appended inside `cv->dir` past `cond_n_slots * n_layers * dir_w` floats (zero ABI
- * change to RadControlVector; `cond_n_slots` is encoded in bits 32..46 of `cast_max_slots`,
- * `cond_ext` (rank-2 / dual-probe extension) in bit 47, and `router_full_stream` in bit 48).
- * Legacy per-slot descriptor layout (`cond_proj_slot_stride(n_embd)` floats, 64B aligned):
+ * change to RadControlVector; `cond_n_slots` remains in bits 32..47 of `cast_max_slots`, and
+ * `router_full_stream` in bit 48 — bit 47 is NOT repurposed so pre-compiled ABI-48 arch plugins
+ * remain 100% compatible).
+ * Per-slot descriptor layout (`cond_proj_slot_stride(n_embd)` floats, 64B aligned, ALWAYS fixed):
  *   [0] = condition_layer (i32 bits; -1 = unconditional)
  *   [1] = condition_threshold (f32 tau in [-1, 1])
  *   [2] = condition_invert (i32 bits; 0 = cos >= tau, 1 = cos <= tau)
  *   [3] = condition_has_mu (i32 bits; 0 or 1)
- *   [4..15] = reserved (0)
+ *   [4..15] = reserved (0 on legacy v1/v2 bundles; extended metadata when cond_ext == true):
+ *     [4]     = kCondProjExtMagic | ext_flags (i32 bits: bit0=rank2, bit1=probe2, bit2=invert2, bit3=has_mu2)
+ *     [5]     = condition_threshold2 (f32 tau2 in [-1, 1])
+ *     [6..7]  = int64_t dir2_off (element offset from u1 to u2 inside cv->dir)
+ *     [8..9]  = int64_t block_elems (n_layers * dir_w; used for unconditional slot lookup)
+ *     [10..11]= int64_t probe2_rel_off (element offset from cond_tbl base to this slot's [w2, mu2])
+ *     [12..15]= reserved (0)
  *   [16 .. 16 + n_embd - 1] = c_hat[n_embd] (unit-normalized f32)
  *   [16 + n_embd .. 16 + 2*n_embd - 1] = mu[n_embd] (f32; zeros when has_mu == 0)
- * Extended per-slot descriptor layout (`cond_proj_slot_stride_ext(n_embd)` floats, used ONLY when
- * `cond_ext == true` for rank-2 orthogonal projection and/or dual-mode conditional probing):
- *   [0..3] = identical to legacy
- *   [4] = kCondProjExtMagic | ext_flags (i32 bits: bit0=rank2, bit1=probe2, bit2=invert2, bit3=has_mu2)
- *   [5] = condition_threshold2 (f32 tau2 in [-1, 1])
- *   [6] = low 32 bits of int64_t dir2_off (element offset from u1 to u2 inside cv->dir)
- *   [7] = high 32 bits of int64_t dir2_off
- *   [8] = low 32 bits of int64_t block_elems (n_layers * dir_w; used for unconditional slot lookup)
- *   [9] = high 32 bits of int64_t block_elems
- *   [10..15] = reserved (0)
- *   [16 .. 16 + n_embd - 1] = w1[n_embd]
- *   [16 + n_embd .. 16 + 2*n_embd - 1] = mu1[n_embd]
- *   [16 + 2*n_embd .. 16 + 3*n_embd - 1] = w2[n_embd] (unit-normalized probe 2; zeros when !probe2)
- *   [16 + 3*n_embd .. 16 + 4*n_embd - 1] = mu2[n_embd] (optional mean 2; zeros when !has_mu2)
  * Followed immediately by `cond_state` (`2 * 256 * cond_n_slots` floats):
  *   [0 .. 256 * cond_n_slots - 1]                  = int32_t active[card * cond_n_slots + slot]
  *   [256 * cond_n_slots .. 2 * 256 * cond_n_slots] = float   score [card * cond_n_slots + slot]
- * When `cond_ext == true`, followed immediately by `dir2` (`cond_proj_dir_elems` floats) holding the
- * second orthogonal projection basis u2 for every slot/layer/stream. */
+ * When `cond_ext == true`, followed past `align16(cond_state)` by:
+ *   1. `probe2_tbl` (`cond_n_slots * align16(2 * n_embd)` floats): per-slot `[w2[n_embd], mu2[n_embd]]`
+ *      (zeros when !probe2 / !has_mu2).
+ *   2. `dir2` (`cond_proj_dir_elems` floats): second orthogonal projection basis u2 for every
+ *      slot/layer/stream. */
 inline constexpr int      kCondProjMaxSeqSlots = 256;
 inline constexpr int64_t  kCondProjHeaderElems = 16;
 inline constexpr uint32_t kCondProjExtMagic    = 0x524B3200u; /* "RK2\0" in rec[4] bits 8..31 */
@@ -112,38 +108,43 @@ inline constexpr uint32_t kCondProjFlagRank2   = 1u << 0;
 inline constexpr uint32_t kCondProjFlagProbe2  = 1u << 1;
 inline constexpr uint32_t kCondProjFlagInvert2 = 1u << 2;
 inline constexpr uint32_t kCondProjFlagMu2     = 1u << 3;
-inline constexpr uint64_t kCondProjExtSlotBit  = 1ull << 47;
 
 inline int64_t cond_proj_align16(int64_t x) { return (x + 15ll) & ~15ll; }
 inline int64_t cond_proj_slot_stride(int64_t n_embd) {
     return cond_proj_align16(kCondProjHeaderElems + 2 * n_embd);
 }
-inline int64_t cond_proj_slot_stride_ext(int64_t n_embd) {
-    const int64_t s1 = cond_proj_slot_stride(n_embd);
-    const int64_t s2 = cond_proj_align16(kCondProjHeaderElems + 4 * n_embd);
-    return s2 > s1 ? s2 : (s1 + 16ll);
+inline int64_t cond_proj_probe2_stride(int64_t n_embd) {
+    return cond_proj_align16(2 * n_embd);
 }
 inline int64_t cond_proj_dir_elems(int n_slots, int64_t n_layers, int64_t dir_w) {
     return cond_proj_align16((int64_t) n_slots * n_layers * dir_w);
 }
-inline int64_t cond_proj_tbl_elems(int n_slots, int64_t n_embd, bool ext = false) {
-    return (int64_t) n_slots *
-           (ext ? cond_proj_slot_stride_ext(n_embd) : cond_proj_slot_stride(n_embd));
+inline int64_t cond_proj_tbl_elems(int n_slots, int64_t n_embd) {
+    return (int64_t) n_slots * cond_proj_slot_stride(n_embd);
 }
 inline int64_t cond_proj_state_elems(int n_slots) {
     return 2ll * kCondProjMaxSeqSlots * (int64_t) n_slots;
 }
-inline int64_t cond_proj_dir2_off(int n_slots, int64_t n_layers, int64_t dir_w, int64_t n_embd) {
+inline int64_t cond_proj_probe2_base_off(int n_slots, int64_t n_layers, int64_t dir_w, int64_t n_embd) {
     return cond_proj_dir_elems(n_slots, n_layers, dir_w) +
-           cond_proj_tbl_elems(n_slots, n_embd, /*ext=*/true) +
+           cond_proj_tbl_elems(n_slots, n_embd) +
            cond_proj_align16(cond_proj_state_elems(n_slots));
+}
+inline int64_t cond_proj_probe2_rel_off(int n_slots, int64_t n_embd, int slot) {
+    return cond_proj_tbl_elems(n_slots, n_embd) +
+           cond_proj_align16(cond_proj_state_elems(n_slots)) +
+           (int64_t) slot * cond_proj_probe2_stride(n_embd);
+}
+inline int64_t cond_proj_dir2_off(int n_slots, int64_t n_layers, int64_t dir_w, int64_t n_embd) {
+    return cond_proj_probe2_base_off(n_slots, n_layers, dir_w, n_embd) +
+           (int64_t) n_slots * cond_proj_probe2_stride(n_embd);
 }
 inline int64_t cond_proj_total_elems(int n_slots, int64_t n_layers, int64_t dir_w, int64_t n_embd,
                                      bool ext = false) {
-    const int64_t base = cond_proj_dir_elems(n_slots, n_layers, dir_w) +
-                         cond_proj_tbl_elems(n_slots, n_embd, ext) +
-                         cond_proj_align16(cond_proj_state_elems(n_slots));
-    return ext ? (base + cond_proj_dir_elems(n_slots, n_layers, dir_w)) : base;
+    const int64_t base = cond_proj_probe2_base_off(n_slots, n_layers, dir_w, n_embd);
+    if (!ext) return base;
+    return base + (int64_t) n_slots * cond_proj_probe2_stride(n_embd) +
+           cond_proj_dir_elems(n_slots, n_layers, dir_w);
 }
 
 /* CAST v3+ inject_mode values (0 = default legacy additive, 0% overhead). */
@@ -233,9 +234,12 @@ struct CvecTune {
     std::optional<int>      condition_layer;      /* -1 = unconditional; 1..n_layers-1 = conditional */
     std::optional<float>    condition_threshold;  /* cosine threshold tau in [-1.0, 1.0] */
     std::optional<bool>     condition_invert;     /* false => cos >= tau; true => cos <= tau */
+    std::optional<float>    condition_threshold2; /* optional probe-2 cosine threshold tau2 in [-1.0, 1.0] */
+    std::optional<bool>     condition_invert2;    /* optional probe-2 invert flag */
     bool empty() const {
         return !first && !last && !strength && !mode &&
-               !condition_layer && !condition_threshold && !condition_invert;
+               !condition_layer && !condition_threshold && !condition_invert &&
+               !condition_threshold2 && !condition_invert2;
     }
 };
 
@@ -376,8 +380,9 @@ struct ControlVector {
     /* Optional Rank-2 orthogonal projection basis & dual-mode probe (100% opt-in; empty/false on v1/v2). */
     std::vector<float> dir2;                        /* [n_layers * dir_width()] f32 orthonormal 2nd basis (empty when rank==1) */
     std::vector<float> norms2;                      /* [n_layers] f32 norms of 2nd basis (empty when rank==1) */
-    bool               condition_has_probe2 = false;
-    float              condition_threshold2 = 0.0f;
+    bool               condition_has_probe2   = false;
+    int                condition_probe2_layer = -1; /* layer at which condition_w2 was calibrated */
+    float              condition_threshold2   = 0.0f;
     bool               condition_invert2    = false;
     bool               condition_has_mu2    = false;
     std::vector<float> condition_w2;                /* [n_embd] f32 unit-normalized 2nd probe direction */
@@ -981,10 +986,12 @@ void cast_pack_gate_table(const std::vector<CastTokenGateConfig>& gates,
  * When !cv.has_condition(), writes condition_layer = -1 and zeros the rest. */
 void cond_proj_pack_slot(const ControlVector& cv, int64_t n_embd, std::vector<float>* out);
 
-/* Pack one slot's extended conditional projection descriptor ([cond_proj_slot_stride_ext(n_embd)] f32)
- * carrying optional rank-2 dir2 offset and optional dual-mode probe (w2, mu2, tau2, invert2). */
+/* Pack one slot's extended conditional projection descriptor (legacy-stride `out_cond` of
+ * `cond_proj_slot_stride(n_embd)` floats with rec[4..11] metadata, plus `out_probe2` of
+ * `cond_proj_probe2_stride(n_embd)` floats holding `[w2, mu2]` appended past cond_state). */
 void cond_proj_pack_slot_ext(const ControlVector& cv, int64_t n_embd, int64_t dir2_off,
-                             int64_t block_elems, std::vector<float>* out);
+                             int64_t block_elems, int64_t probe2_rel_off,
+                             std::vector<float>* out_cond, std::vector<float>* out_probe2);
 
 /* Number of hyper-connection residual streams declared in `m`'s KV metadata (1 for standard
  * single-stream models, e.g. 4 for Qwen4-Exp). Single source of truth shared by
@@ -1133,7 +1140,9 @@ public:
                                             const std::vector<float>& cond_rec, std::string* err)>;
     using CondExtWriter = std::function<int(int slot, const std::vector<float>& rows,
                                             const std::vector<float>& rows2,
-                                            const std::vector<float>& cond_rec, std::string* err)>;
+                                            const std::vector<float>& cond_rec,
+                                            const std::vector<float>& probe2_rec,
+                                            std::string* err)>;
 
     /* A request's claim on a slot. `offset` is the block's first element in the table. */
     struct Lease {
@@ -1193,7 +1202,9 @@ public:
     int retune_cond_ext(const std::string& name, const CvecTune& tune,
                         const CondExtWriter& write, std::string* err);
     /* Lookup conditional metadata by numeric slot index (for RADIANCE_CAST_TRACE=1). */
-    bool slot_cond_meta(int slot, std::string* name, int* layer, float* tau, bool* invert) const;
+    bool slot_cond_meta(int slot, std::string* name, int* layer, float* tau, bool* invert,
+                        bool* has_probe2 = nullptr, float* tau2 = nullptr,
+                        bool* invert2 = nullptr) const;
     /* Free the slot. The card is not written: no request can name the block, and the next upload
      * overwrites it. RAD_E_NOTFOUND or RAD_E_STATE, the latter also for the default slot while
      * *default_on, the runtime default, is set. */
