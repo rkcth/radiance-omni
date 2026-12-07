@@ -1183,7 +1183,7 @@ int m64_part(const Operands& g, void* scratch, long long scratch_bytes, int spli
 }  // namespace
 
 extern "C" int R4D_IQR_CAT(r4d_iqr_m64_p, R4D_IQR_PART)(const RadArgs* a, RadStream s) {
-    Operands g;
+    Operands g{};
     const int rc = operands(a, &g);
     if (rc != RAD_OK) return rc;
     if (g.M > 64) return R4D_NO(RAD_E_SHAPE);
@@ -1238,6 +1238,7 @@ int gated_operands(const RadArgs* a, Operands* g, GatedOut* go) {
         return R4D_NO(RAD_E_ALIGN);
     const Form f = form(g->word);
     if (is_trellis(f.kind) && g->N % ((long long)1 << f.lrun)) return R4D_NO(RAD_E_SHAPE);
+    g->chain = r4d_geti_or(a, "chain", 0) != 0;
     const double lim = r4d_getf(a, "limit", 0.0);
     const float lim_f = (float)lim;
     if (!std::isfinite(lim) || !std::isfinite(lim_f) || lim < 0.0) return R4D_NO(RAD_E_INVAL);
@@ -1280,7 +1281,7 @@ extern "C" int64_t r4d_rad_gemm_iqr_gated_scratch(const RadArgs* a) {
 #endif
 
 extern "C" int R4D_IQR_CAT(r4d_iqr_gated_p, R4D_IQR_PART)(const RadArgs* a, RadStream s) {
-    Operands g;
+    Operands g{};
     GatedOut go{};
     const int rc = gated_operands(a, &g, &go);
     if (rc != RAD_OK) return rc;
@@ -1310,7 +1311,7 @@ extern "C" int64_t r4d_rad_gemm_iqr_tiled_scratch(const RadArgs* a) {
 #endif
 
 extern "C" int R4D_IQR_CAT(r4d_iqr_tiled_p, R4D_IQR_PART)(const RadArgs* a, RadStream s) {
-    Operands g;
+    Operands g{};
     const int rc = operands(a, &g);
     if (rc != RAD_OK) return rc;
     if (g.N % kBlock) return R4D_NO(RAD_E_SHAPE);
