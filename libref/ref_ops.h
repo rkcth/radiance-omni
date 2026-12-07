@@ -193,10 +193,14 @@ REF_OP_DECL(ref_logits_gemm);
 
 /* ---- attention */
 REF_OP_DECL(ref_attn_paged);
+REF_OP_DECL(ref_attn_paged_lse);
 REF_OP_DECL(ref_attn_paged_anchor_window);
 REF_OP_DECL(ref_attn_paged_tree);
 REF_OP_DECL(ref_attn_paged_sink);
 REF_OP_DECL(ref_attn_paged_rel);
+REF_OP_DECL(ref_dfly2_init_block);
+REF_OP_DECL(ref_dfly2_intra_merge);
+REF_OP_DECL(ref_dfly2_block_gated_attn);
 REF_OP_DECL(ref_attn_dense);
 REF_OP_DECL(ref_attn_cross);
 REF_OP_DECL(ref_table_add);

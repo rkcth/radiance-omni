@@ -1,0 +1,24 @@
+# Companion to the Qwen4-35B-A3B target recipes:
+# shisuiki/Qwen4-35B-A3B-DFly2 (Apache-2.0, keptn42/radiance-ktq#144) under `draft.`, given first
+# so its rules decide the drafter's weights and the target recipe decides everything else.
+#
+#   rad-convert <Qwen4-35B-A3B bf16 checkpoint> --draft-model <shisuiki/Qwen4-35B-A3B-DFly2> \
+#       --recipe data/recipes/qwen4-35b-a3b-dfly2.recipe --recipe <target recipe> -o <out.rad>
+#
+# The drafter's linears are rotated int8 (~309 MiB resident, 0 B draft KV), its sequential draft
+# lm_head is a 2-bit copy of lm_head.weight paired with exact logit_rerank against output.weight,
+# and its norms, mask_embedding, biases and tiny block_gate stay bf16.
+dfly2.draft_head.weight              rtn  codes=u2 zero=u8 group=128 scale=f16 rule=search
+dfly2.mtp_fusion.eh_proj.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dfly2.blk.*.attn_qg.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dfly2.blk.*.attn_k.weight            rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dfly2.blk.*.attn_v.weight            rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dfly2.blk.*.attn_output.weight       rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dfly2.blk.*.ffn_gate_up.weight       rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dfly2.blk.*.ffn_down.weight          rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dfly2.hc.gate_up.weight              rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dfly2.hc.down.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dfly2.hc.attn_q_in.weight            rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dfly2.hc.attn_k_blk.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dfly2.hc.attn_v_blk.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dfly2.hc.attn_output.weight          rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search

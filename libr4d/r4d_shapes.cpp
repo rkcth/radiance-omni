@@ -162,4 +162,13 @@ extern "C" int r4d_shape_qsa_work_bkey_tail(const RadParam* p, int n_p, int oper
     };
     R4D_PICK(list);
 }
+extern "C" int r4d_shape_attn_paged_lse(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (operand < 8) return r4d_shape_attn_paged(p, n_p, operand, out);
+    if (operand != 8) return RAD_E_INVAL;
+    const int64_t q_len = pi(p, n_p, "q_len");
+    const int64_t nh    = pi(p, n_p, "n_head");
+    if (q_len <= 0 || nh <= 0) return RAD_E_UNSUPPORTED;
+    *out = opd((uint32_t)RAD_F32, q_len, nh);
+    return RAD_OK;
+}
 #undef R4D_PICK

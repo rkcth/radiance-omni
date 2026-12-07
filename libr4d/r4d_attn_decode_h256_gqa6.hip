@@ -820,7 +820,8 @@ void r4dchain_attn_decode(const R4DArgs a, int splits)
 // in f32, before it is rounded (r4d_kv_i4r.h); a lane's DPL dims are r4d_fwht_wave's map.
 template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN, int GQ, int SPAN = 0, int ROT = 0>
 __device__ __forceinline__
-void splitkv_combine_vec_body(const R4DArgs& a, int splits, int tile, const R4DGateQuant& gq)
+void splitkv_combine_vec_body(const R4DArgs& a, int splits, int tile, const R4DGateQuant& gq,
+                              float* lse_out = nullptr)
 {
     constexpr int DPL = HEAD_DIM / 32;                 // dims a lane owns
     const int lane = threadIdx.x & 31;
@@ -881,6 +882,7 @@ void splitkv_combine_vec_body(const R4DArgs& a, int splits, int tile, const R4DG
         #pragma unroll
         for (int i = 0; i < DPL; ++i) ob[i] = 0;
         finish(ob);
+        if (lse_out && lane == 0) lse_out[job] = -INFINITY;
         return;
     }
     const int nef = r4d_attn_tiles(ctx, tile)
@@ -908,6 +910,9 @@ void splitkv_combine_vec_body(const R4DArgs& a, int splits, int tile, const R4DG
         tot += w * sl[base + s];
     }
     tot = r4d_wave_sum(tot);
+    if (lse_out && lane == 0)
+        lse_out[job] = (tot > 0.0f && gmax > -3.0e38f)
+                           ? (gmax * 0.6931471805599453094f + logf(tot)) : -INFINITY;
 
     float ch[CHAINS][DPL];
     #pragma unroll
@@ -992,6 +997,13 @@ void r4d_attn_splitkv_combine_vec_kernel(const R4DArgs a, int splits, int tile)
 }
 template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN = 0, int ROT = 0>
 __global__ __launch_bounds__(32 * JPB)
+void r4d_attn_splitkv_combine_vec_lse_kernel(const R4DArgs a, int splits, int tile, float* lse_out)
+{
+    splitkv_combine_vec_body<HEAD_DIM, CHAINS, PF16, JPB, WIN, 0, 0, ROT>(a, splits, tile,
+                                                                          R4DGateQuant{}, lse_out);
+}
+template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN = 0, int ROT = 0>
+__global__ __launch_bounds__(32 * JPB)
 void r4dchain_attn_splitkv_combine_vec(const R4DArgs a, int splits, int tile)
 {
     r4d_chain_wait_vec();
@@ -1025,7 +1037,8 @@ void r4dchain_attn_splitkv_combine_vec_gq(const R4DArgs a, int splits, int tile,
 // block-uniform, ahead of every barrier).
 template<int HEAD_DIM, int CHAINS, int PF16, int WIN, int GQ, int SPAN = 0, int ROT = 0>
 __device__ __forceinline__
-void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQuant& gq)
+void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQuant& gq,
+                          float* lse_out = nullptr)
 {
 #ifdef R4D_EMU_HOST /* tests/r4d_emu: the launch's dynamic LDS (no extern __shared__ on the host) */
     float* const sw = (float*)emu_dyn_lds();
@@ -1087,7 +1100,11 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
 
     // A padded slot (ctx 0) would divide by zero below; write zeros and stop. ctx is
     // block-uniform, so the barriers below stay matched.
-    if (ctx <= 0) { finish(0); return; }
+    if (ctx <= 0) {
+        finish(0);
+        if (lse_out && d == 0) lse_out[job] = -INFINITY;
+        return;
+    }
     // Segment count, derived exactly as in the decode kernel, including the window's tile floor;
     // otherwise the merge would read partials no segment wrote.
     const int nef = r4d_attn_tiles(ctx, tile)
@@ -1125,6 +1142,9 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
         __syncthreads();
     }
     tot = red[0]; __syncthreads();
+    if (lse_out && d == 0)
+        lse_out[job] = (tot > 0.0f && gmax > -3.0e38f)
+                           ? (gmax * 0.6931471805599453094f + logf(tot)) : -INFINITY;
 
     float ch[CHAINS];
     #pragma unroll
@@ -1187,6 +1207,13 @@ void r4d_attn_splitkv_combine_kernel(const R4DArgs a, int splits, int tile)
 {
     splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, 0, SPAN, ROT>(a, splits, tile,
                                                                      R4DGateQuant{});
+}
+template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0, int ROT = 0>
+__global__ __launch_bounds__(HEAD_DIM)
+void r4d_attn_splitkv_combine_lse_kernel(const R4DArgs a, int splits, int tile, float* lse_out)
+{
+    splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, 0, 0, ROT>(a, splits, tile,
+                                                                 R4DGateQuant{}, lse_out);
 }
 template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0, int ROT = 0>
 __global__ __launch_bounds__(HEAD_DIM)
