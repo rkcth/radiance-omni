@@ -1208,13 +1208,16 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
      * two rmsnorms, the two ropes and kv_store (docs/OPS.md), which stay declared beside it for
      * a library that does not. No YaRN (the fold takes none). */
     {
-        /* Ask within the served span (head_dim 128 for bf16/i8 KV, or 256/512 for any KV),
+        /* Ask within the served span (head_dim 128 for bf16/i8 KV, or 256/512 for bf16/i8/fp8 KV),
          * using RAD_OP_OPT so libraries lacking a head_dim/kv_dtype combination record zero
          * Program::device_holes() misses and fall back cleanly. */
-        const bool hd128_kv = !std::strcmp(g.kv_dtype, "bf16") || !std::strcmp(g.kv_dtype, "i8");
-        const bool fold_shape = ((g.head_dim == 128 && hd128_kv) || g.head_dim == 256 ||
-                                 g.head_dim == 512) &&
-                                !std::strcmp(g.dtype, "bf16");
+        const bool kv_bf16_i8 =
+            !std::strcmp(g.kv_dtype, "bf16") || !std::strcmp(g.kv_dtype, "i8");
+        const bool kv_256_ok = kv_bf16_i8 || !std::strcmp(g.kv_dtype, "fp8_e4m3");
+        const bool h128_ok = g.head_dim == 128 && kv_bf16_i8;
+        const bool h256_ok =
+            g.head_dim >= 256 && g.head_dim <= 512 && g.head_dim % 256 == 0 && kv_256_ok;
+        const bool fold_shape = (h128_ok || h256_ok) && !std::strcmp(g.dtype, "bf16");
         if (fold_shape && g.yarn.factor == 0.0f &&
             rad_op_declared(b, "qkv_norm_rope_kv_store")) {
             const int64_t bsz = rad_kv_block_size(b, kv);
