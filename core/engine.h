@@ -1413,19 +1413,25 @@ private:
     std::unique_ptr<CvecSlots>     cvec_slots_;
     int  cvec_slots_bringup(const std::string& file, const std::string& tried,
                             const ControlVector* preloaded = nullptr);
-    int  cvec_write(int slot, const std::vector<float>& rows, const std::vector<float>& cond_rec,
-                    std::string* err);
-    int  cvec_copy(int slot, const std::vector<float>& rows, const std::vector<float>& cond_rec,
-                   std::string* err);
+    int  cvec_write(int slot, const std::vector<float>& rows, const std::vector<float>& rows2,
+                    const std::vector<float>& cond_rec, std::string* err);
+    int  cvec_copy(int slot, const std::vector<float>& rows, const std::vector<float>& rows2,
+                   const std::vector<float>& cond_rec, std::string* err);
     CvecSlots::Writer cvec_writer() {
         return [this](int slot, const std::vector<float>& rows, std::string* err) {
-            return cvec_write(slot, rows, {}, err);
+            return cvec_write(slot, rows, {}, {}, err);
         };
     }
     CvecSlots::CondWriter cvec_cond_writer() {
         return [this](int slot, const std::vector<float>& rows, const std::vector<float>& cond_rec,
                       std::string* err) {
-            return cvec_write(slot, rows, cond_rec, err);
+            return cvec_write(slot, rows, {}, cond_rec, err);
+        };
+    }
+    CvecSlots::CondExtWriter cvec_cond_ext_writer() {
+        return [this](int slot, const std::vector<float>& rows, const std::vector<float>& rows2,
+                      const std::vector<float>& cond_rec, std::string* err) {
+            return cvec_write(slot, rows, rows2, cond_rec, err);
         };
     }
     uint64_t                       cvec_salt_ = 0;

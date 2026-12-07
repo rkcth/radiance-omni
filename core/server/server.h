@@ -91,6 +91,7 @@ struct Deps {
         std::function<void(bool)>    set_default;
         std::function<bool()>        is_add;
         std::function<bool()>        has_cond_proj;
+        std::function<bool()>        has_rank2;
         std::function<bool()>        has_cast;
         std::function<bool()>        has_auto_refusal;
         std::function<bool()>        cast_suppress_steer_on_tools;

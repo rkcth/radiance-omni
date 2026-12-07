@@ -749,16 +749,24 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
                                                deps_.control_vector.has_cond_proj())
                                                   ? 0 : -1))
                                     : -1;
+            rq.cvec_rank2 = manual_on
+                                ? (deps_.control_vector.acquire
+                                       ? cvec.rank2
+                                       : (deps_.control_vector.has_rank2 &&
+                                          deps_.control_vector.has_rank2()))
+                                : false;
             rq.cvec_hold = cvec.hold;
             rq.cvec_on2 = (bool)cvec2.hold;
             rq.cvec_offset2 = cvec2.offset;
             rq.cvec_add2 = cvec2.hold && cvec2.mode == CvecMode::Add;
             rq.cvec_cond_slot2 = (cvec2.hold && cvec2.condition_layer >= 1) ? cvec2.slot : -1;
+            rq.cvec_rank2_2 = cvec2.hold && cvec2.rank2;
             rq.cvec_hold2 = cvec2.hold;
             rq.cvec_on3 = (bool)cvec3.hold;
             rq.cvec_offset3 = cvec3.offset;
             rq.cvec_add3 = cvec3.hold && cvec3.mode == CvecMode::Add;
             rq.cvec_cond_slot3 = (cvec3.hold && cvec3.condition_layer >= 1) ? cvec3.slot : -1;
+            rq.cvec_rank2_3 = cvec3.hold && cvec3.rank2;
             rq.cvec_hold3 = cvec3.hold;
             /* Distinct seeds per choice, or `n` identical completions. An offset suffices: the
              * sampler's stream is seeded, not chained. */

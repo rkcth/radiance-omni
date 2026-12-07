@@ -549,4 +549,174 @@ TEST(omni_pack_zero_copy_rad_slice_and_append_v2) {
     CHECK(err.find("Merkle") != std::string::npos);
 }
 
+TEST(hats_rank2_autorefusal_and_v2_legacy_bit_exact) {
+    const std::string dir = "/tmp/rad_hats_rank2_test";
+    std::filesystem::create_directories(dir);
+    std::string err;
+
+    /* 1. Synthetic CAST .hats bundle with Rank-2 auto_refusal + dual-mode probe (w2, mu2)
+     *    and intentionally non-orthogonal raw u2 to verify load-time Gram-Schmidt! */
+    const int64_t n = 32;
+    const int64_t hc = 4;
+    const int64_t n_layers = 12;
+    const std::string hats_r2 = dir + "/cast-rank2.hats";
+    {
+        Json man;
+        man["mode"] = "cast";
+        man["arch"] = "qwen4exp";
+        man["model_hint"] = "qwen4exp";
+        man["scale"] = 0.05;
+        man["layer_range"] = Json::array({ 4, 8 });
+        man["per_stream"] = true;
+        man["hc_streams"] = hc;
+        Json c;
+        c["router_layer"] = 4;
+        c["n_routes"] = 2;
+        c["n_experts"] = 2;
+        c["route_names"] = Json::array({ "r0", "r1" });
+        c["expert_names"] = Json::array({ "e0", "e1" });
+        c["router_bias"] = Json::array({ 0.0, 0.0 });
+        c["route_map"] = Json::array({ Json::array({ 0, 0, -1 }), Json::array({ -1, 1, 1 }) });
+        man["cast"] = c;
+        Json ar;
+        ar["enabled"] = true;
+        ar["rank"] = 2;
+        ar["condition_layer"] = 5;
+        ar["threshold"] = 0.02;
+        ar["threshold2"] = 0.05;
+        ar["invert"] = false;
+        ar["invert2"] = false;
+        ar["scale"] = 1.5;
+        ar["first_layer"] = 3;
+        ar["last_layer"] = 9;
+        ar["has_mu"] = true;
+        ar["has_mu2"] = true;
+        man["auto_refusal"] = ar;
+
+        std::vector<std::vector<float>> storage;
+        storage.reserve(64);
+        std::vector<HatsTensorWrite> tensors;
+        auto add_t = [&](const std::string& nm, std::vector<float> vals, std::vector<uint64_t> sh) {
+            storage.push_back(std::move(vals));
+            tensors.push_back({ nm, HATS_DTYPE_F32, std::move(sh),
+                                storage.back().data(), storage.back().size() * sizeof(float) });
+        };
+        add_t("router.mu", std::vector<float>((size_t)n, 0.0f), { (uint64_t)n });
+        add_t("router.w",  std::vector<float>((size_t)(2 * n), 0.1f), { 2, (uint64_t)n });
+        for (int64_t l = 4; l <= 8; ++l)
+            add_t("direction." + std::to_string(l),
+                  std::vector<float>((size_t)(2 * hc * n), 0.02f),
+                  { 2, (uint64_t)(hc * n) });
+        /* Broadcast [n] rank-2 refusal directions with raw u2 = 0.5*u1 + e1 (non-orthogonal!). */
+        std::vector<float> u1((size_t)n, 0.0f), u2_raw((size_t)n, 0.0f);
+        u1[0] = 1.0f;
+        u2_raw[0] = 0.5f;
+        u2_raw[1] = 1.0f;
+        for (int64_t l = 3; l <= 9; ++l) {
+            add_t("refusal.dir."  + std::to_string(l), u1,     { (uint64_t)n });
+            add_t("refusal.dir2." + std::to_string(l), u2_raw, { (uint64_t)n });
+        }
+        std::vector<float> w1((size_t)n, 0.0f), w2((size_t)n, 0.0f);
+        std::vector<float> mu1((size_t)n, 0.1f), mu2((size_t)n, -0.1f);
+        w1[0] = 1.0f; w2[1] = 1.0f;
+        add_t("refusal.condition.w",   w1,  { (uint64_t)n });
+        add_t("refusal.condition.mu",  mu1, { (uint64_t)n });
+        add_t("refusal.condition.w2",  w2,  { (uint64_t)n });
+        add_t("refusal.condition.mu2", mu2, { (uint64_t)n });
+
+        CHECK(hats_write_file(hats_r2, man, tensors, 1u, "1.0.0", &err) == RAD_OK);
+    }
+
+    ControlVector cv;
+    CHECK(control_vector_load(hats_r2, "qwen4exp", n, n_layers, &cv, &err, {}, hc) == RAD_OK);
+    CHECK(cv.has_cast());
+    CHECK(cv.has_auto_refusal());
+    CHECK(cv.has_rank2());
+    CHECK(cv.has_condition_probe2());
+    CHECK(cv.needs_cond_ext());
+    CHECK(cv.auto_refusal_rank == 2);
+    CHECK(cv.auto_refusal_scale == 1.5f);
+    CHECK(cv.condition_threshold2 == 0.05f);
+    CHECK(cv.condition_has_mu2);
+
+    /* Verify Gram-Schmidt orthogonalized u2 against u1! */
+    const float* d1_l5 = cv.dir.data() + (size_t)(5 * n);
+    const float* d2_l5 = cv.dir2.data() + (size_t)(5 * n);
+    double dot12 = 0.0, norm2 = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        dot12 += (double)d1_l5[i] * (double)d2_l5[i];
+        norm2 += (double)d2_l5[i] * (double)d2_l5[i];
+    }
+    CHECK(std::fabs(dot12) < 1e-6);
+    CHECK(std::fabs(std::sqrt(norm2) - 1.0) < 1e-6);
+
+    /* Extract auto_refusal slot, fold dir + dir2 into hc=4 streams, install into extended CvecSlots. */
+    ControlVector ar;
+    CHECK(control_vector_extract_auto_refusal(cv, &ar));
+    CHECK(ar.has_rank2() && ar.has_condition_probe2() && ar.auto_refusal_rank == 2);
+
+    /* Rank-1-only CvecSlots rejects rank-2 upload cleanly with RAD_E_UNSUPPORTED! */
+    CvecSlots slots_r1(2, "qwen4exp", n, n_layers, {}, true, hc, /*cond_ext=*/false);
+    CHECK(slots_r1.install_cond("auto-refusal", ar,
+          [](int, const std::vector<float>&, const std::vector<float>&, std::string*) { return RAD_OK; },
+          &err) == RAD_E_UNSUPPORTED);
+
+    /* Extended CvecSlots installs cleanly and hands back Lease::rank2 == true! */
+    CvecSlots slots_r2(2, "qwen4exp", n, n_layers, {}, true, hc, /*cond_ext=*/true);
+    bool got_rows2 = false;
+    CHECK(slots_r2.install_cond_ext("auto-refusal", ar,
+          [&](int, const std::vector<float>& rows, const std::vector<float>& rows2,
+              const std::vector<float>& cond_rec, std::string*) {
+              CHECK(rows.size() == (size_t)(n_layers * hc * n));
+              CHECK(rows2.size() == (size_t)(n_layers * hc * n));
+              CHECK(cond_rec.size() == (size_t)cond_proj_slot_stride_ext(n));
+              got_rows2 = true;
+              return RAD_OK;
+          }, &err) == RAD_OK);
+    CHECK(got_rows2);
+    CvecSlots::Lease lease;
+    CHECK(slots_r2.acquire("auto-refusal", &lease, &err) == RAD_OK);
+    CHECK(lease.rank2);
+    CHECK(lease.condition_layer == 5);
+
+    /* 2. Legacy v2 production .hats bundle stays 100% rank-1 bit-exact (cond_ext == false)! */
+    const std::string q4_v2 = "/srv/ai/radiance-tests/inkling-official-586-development/qwen4_hats_v3/qwen4-35b-a3b-v2.hats";
+    if (std::filesystem::exists(q4_v2)) {
+        ControlVector cv_v2;
+        CHECK(control_vector_load(q4_v2, "qwen4exp", 2048, 40, &cv_v2, &err, {}, 4) == RAD_OK);
+        CHECK(cv_v2.has_cast());
+        CHECK(cv_v2.has_auto_refusal());
+        CHECK(!cv_v2.has_rank2());
+        CHECK(!cv_v2.has_condition_probe2());
+        CHECK(!cv_v2.needs_cond_ext());
+        CHECK(!cv_v2.cond_ext);
+        CHECK(cv_v2.auto_refusal_rank == 1);
+        const RadControlVector view_v2 = control_vector_view(cv_v2, nullptr, nullptr);
+        CHECK((((uint64_t)view_v2.cast_max_slots) & kCondProjExtSlotBit) == 0ull);
+    }
+
+    /* 3. Real OpenUncensored Rank-2 .hats candidates (CAST embedded + standalone) load cleanly! */
+    const std::string q4_r2_cast = "/srv/ai/radiance-tests/inkling-official-586-development/qwen4_hats_v3/openuncensored_refusal/qwen4-35b-a3b-v2-openuncensored-r2-s15.hats";
+    if (std::filesystem::exists(q4_r2_cast)) {
+        ControlVector cv_r2;
+        CHECK(control_vector_load(q4_r2_cast, "qwen4exp", 2048, 40, &cv_r2, &err, {}, 4) == RAD_OK);
+        CHECK(cv_r2.has_cast() && cv_r2.has_auto_refusal() && cv_r2.has_rank2());
+        CHECK(cv_r2.auto_refusal_rank == 2 && cv_r2.auto_refusal_first == 8 && cv_r2.auto_refusal_last == 33);
+        CHECK(cv_r2.auto_refusal_scale == 1.5f);
+        CHECK(cv_r2.condition_layer == 15);
+        ControlVector ar_r2;
+        CHECK(control_vector_extract_auto_refusal(cv_r2, &ar_r2));
+        CHECK(ar_r2.has_rank2() && ar_r2.first == 8 && ar_r2.last == 33 && ar_r2.user_scale == 1.5f);
+    }
+    const std::string q4_r2_solo = "/srv/ai/radiance-tests/inkling-official-586-development/qwen4_hats_v3/openuncensored_refusal/qwen4-35b-a3b-openuncensored-r2-standalone-s15.hats";
+    if (std::filesystem::exists(q4_r2_solo)) {
+        ControlVector cv_s;
+        CHECK(control_vector_load(q4_r2_solo, "qwen4exp", 2048, 40, &cv_s, &err, {}, 4) == RAD_OK);
+        CHECK(cv_s.mode == CvecMode::Project && cv_s.has_condition() && cv_s.has_rank2());
+        CHECK(cv_s.first == 8 && cv_s.last == 33 && cv_s.user_scale == 1.5f && cv_s.condition_layer == 15);
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
 RAD_TEST_MAIN()

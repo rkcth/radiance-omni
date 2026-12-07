@@ -175,9 +175,9 @@ static int d_projection_on_rows_cond(const DeriveInput& in, int32_t* out, int64_
         if (e.req && e.req->sp.use_control_vector) {
             if (e.req->cvec_on3) max_pass = 3;
             else if (e.req->cvec_on2 && max_pass < 2) max_pass = 2;
-            if (e.req->cvec_cond_slot >= 0 ||
-                (e.req->cvec_on2 && e.req->cvec_cond_slot2 >= 0) ||
-                (e.req->cvec_on3 && e.req->cvec_cond_slot3 >= 0))
+            if (e.req->cvec_cond_slot >= 0 || e.req->cvec_rank2 ||
+                (e.req->cvec_on2 && (e.req->cvec_cond_slot2 >= 0 || e.req->cvec_rank2_2)) ||
+                (e.req->cvec_on3 && (e.req->cvec_cond_slot3 >= 0 || e.req->cvec_rank2_3)))
                 any_cond = true;
         }
     }

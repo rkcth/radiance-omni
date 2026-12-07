@@ -96,7 +96,9 @@ uint32_t derive_hats_flags(const Json& m, const std::vector<HatsTensorWrite>& te
         if (t.name.rfind("tgate.", 0) == 0 || t.name.rfind("gate.", 0) == 0)
             flags |= HATS_FLAG_HAS_TOKEN_GATES;
         if (t.name == "condition.w" || t.name == "condition.mu" ||
-            t.name == "refusal.condition.w" || t.name == "refusal.condition.mu")
+            t.name == "condition.w2" || t.name == "condition.mu2" ||
+            t.name == "refusal.condition.w" || t.name == "refusal.condition.mu" ||
+            t.name == "refusal.condition.w2" || t.name == "refusal.condition.mu2")
             flags |= HATS_FLAG_HAS_CONDITIONAL;
     }
     if (m.contains("cast") && m["cast"].is_object()) {

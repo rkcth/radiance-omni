@@ -1246,7 +1246,9 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
         base.assign((size_t)meta_.n_layers, 1.0f);
         base[0] = 0.0f;
     }
-    auto slots = std::make_unique<CvecSlots>(n, arch, meta_.n_embd, meta_.n_layers, base, true, n_hc);
+    const bool need_cond_ext = have_primary && cv.needs_cond_ext();
+    auto slots = std::make_unique<CvecSlots>(n, arch, meta_.n_embd, meta_.n_layers, base, true, n_hc,
+                                             need_cond_ext);
     ControlVector table;
     table.n_embd = meta_.n_embd;
     table.n_layers = meta_.n_layers;
@@ -1255,14 +1257,23 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
     table.last = (int)meta_.n_layers - 1;
     table.scales = base;
     table.cond_n_slots = n;
+    table.cond_ext = need_cond_ext;
     const int64_t cond_dir_off   = cond_proj_dir_elems(n, meta_.n_layers, table.dir_width());
-    const int64_t cond_slot_str  = cond_proj_slot_stride(meta_.n_embd);
-    const int64_t cond_state_off = cond_dir_off + cond_proj_tbl_elems(n, meta_.n_embd);
+    const int64_t cond_slot_str  = need_cond_ext ? cond_proj_slot_stride_ext(meta_.n_embd)
+                                                 : cond_proj_slot_stride(meta_.n_embd);
+    const int64_t cond_state_off = cond_dir_off + cond_proj_tbl_elems(n, meta_.n_embd, need_cond_ext);
+    const int64_t cond_dir2_off  = need_cond_ext
+                                       ? cond_proj_dir2_off(n, meta_.n_layers, table.dir_width(), meta_.n_embd)
+                                       : 0;
     const int64_t block_elems    = meta_.n_layers * table.dir_width();
-    table.dir.assign((size_t) cond_proj_total_elems(n, meta_.n_layers, table.dir_width(), meta_.n_embd), 0.0f);
+    table.dir.assign((size_t) cond_proj_total_elems(n, meta_.n_layers, table.dir_width(),
+                                                    meta_.n_embd, need_cond_ext), 0.0f);
     {
         std::vector<float> empty_rec;
-        cond_proj_pack_slot(ControlVector{}, meta_.n_embd, &empty_rec);
+        if (need_cond_ext)
+            cond_proj_pack_slot_ext(ControlVector{}, meta_.n_embd, cond_dir2_off, block_elems, &empty_rec);
+        else
+            cond_proj_pack_slot(ControlVector{}, meta_.n_embd, &empty_rec);
         for (int s = 0; s < n; ++s) {
             std::copy(empty_rec.begin(), empty_rec.end(),
                       table.dir.begin() + (size_t)(cond_dir_off + (int64_t) s * cond_slot_str));
@@ -1272,11 +1283,16 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.dir[(size_t)(score_off + k)] = std::nanf("");
     }
     auto stage_slot = [&](int slot, const std::vector<float>& rows,
+                          const std::vector<float>& rows2,
                           const std::vector<float>& cond_rec, std::string* /*serr*/) -> int {
         if (slot < 0 || slot >= n) return RAD_E_INVAL;
         if ((int64_t)rows.size() == block_elems) {
             std::copy(rows.begin(), rows.end(),
                       table.dir.begin() + (size_t)((int64_t)slot * block_elems));
+        }
+        if (need_cond_ext && (int64_t)rows2.size() == block_elems) {
+            std::copy(rows2.begin(), rows2.end(),
+                      table.dir.begin() + (size_t)(cond_dir2_off + (int64_t)slot * block_elems));
         }
         if ((int64_t)cond_rec.size() == cond_slot_str) {
             std::copy(cond_rec.begin(), cond_rec.end(),
@@ -1350,12 +1366,13 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             if (cv.has_auto_refusal()) {
                 ControlVector ar_cv;
                 if (control_vector_extract_auto_refusal(cv, &ar_cv)) {
-                    if (slots->install_cond(kCvecAutoRefusalSlot, ar_cv, stage_slot, &why) != RAD_OK) {
+                    if (slots->install_cond_ext(kCvecAutoRefusalSlot, ar_cv, stage_slot, &why) != RAD_OK) {
                         RAD_ERR("--control-vector-slots: %s (embedded auto_refusal): %s",
                                 primary_label.c_str(), why.c_str());
                         return RAD_E_INVAL;
                     }
                     table.auto_refusal_enabled = true;
+                    table.auto_refusal_rank    = cv.auto_refusal_rank;
                     table.auto_refusal_first   = cv.auto_refusal_first;
                     table.auto_refusal_last    = cv.auto_refusal_last;
                     table.auto_refusal_scale   = cv.auto_refusal_scale;
@@ -1366,10 +1383,16 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
                     table.condition_custom_w   = cv.condition_custom_w;
                     table.condition_w          = cv.condition_w;
                     table.condition_mu         = cv.condition_mu;
+                    table.condition_has_probe2 = cv.condition_has_probe2;
+                    table.condition_threshold2 = cv.condition_threshold2;
+                    table.condition_invert2    = cv.condition_invert2;
+                    table.condition_has_mu2    = cv.condition_has_mu2;
+                    table.condition_w2         = cv.condition_w2;
+                    table.condition_mu2        = cv.condition_mu2;
                 }
             }
         } else {
-            if (slots->install_cond(kCvecDefaultSlot, cv, stage_slot, &why) != RAD_OK) {
+            if (slots->install_cond_ext(kCvecDefaultSlot, cv, stage_slot, &why) != RAD_OK) {
                 RAD_ERR("--control-vector-slots: %s: %s", primary_label.c_str(), why.c_str());
                 return RAD_E_INVAL;
             }
@@ -1404,7 +1427,7 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
                          sec->name.c_str());
                 continue;
             }
-            if (slots->install_cond(sec->name, extra_cv, stage_slot, &serr) != RAD_OK) {
+            if (slots->install_cond_ext(sec->name, extra_cv, stage_slot, &serr) != RAD_OK) {
                 RAD_WARN("omni: could not register embedded HATS slot '%s': %s",
                          sec->name.c_str(), serr.c_str());
             } else {
@@ -2491,24 +2514,41 @@ int Engine::declare() {
         /* With slots each request carries its slot's salt (Request::cvec_salt). Compute the
          * single-vector salt before appending any conditional projection tail arena. */
         cvec_salt_ = cvec_slots_ ? 0 : control_vector_salt(cvec_);
-        if (!cvec_slots_ && cvec_.has_condition()) {
-            /* Single-vector conditional projection: ensure condition_layer is declared even when
-             * outside [first, last], and append the 1-slot conditional tail arena to cvec_.dir. */
-            if (cvec_.scales[(size_t) cvec_.condition_layer] == 0.0f) {
-                const int64_t dw = cvec_.dir_width();
+        if (!cvec_slots_ && (cvec_.has_condition() || cvec_.has_rank2())) {
+            /* Single-vector conditional or rank-2 projection: ensure condition_layer is declared
+             * even when outside [first, last], and append the 1-slot tail arena to cvec_.dir. */
+            const int64_t dw = cvec_.dir_width();
+            if (cvec_.has_condition() && cvec_.scales[(size_t) cvec_.condition_layer] == 0.0f) {
                 std::fill_n(cvec_.dir.data() + (size_t)(cvec_.condition_layer * dw), (size_t) dw, 0.0f);
                 cvec_.scales[(size_t) cvec_.condition_layer] = 1.0f;
             }
+            const bool ext = cvec_.needs_cond_ext();
             cvec_.cond_n_slots = 1;
-            const int64_t cond_dir_off   = cond_proj_dir_elems(1, cvec_.n_layers, cvec_.dir_width());
-            const int64_t cond_state_off = cond_dir_off + cond_proj_tbl_elems(1, cvec_.n_embd);
-            cvec_.dir.resize((size_t) cond_proj_total_elems(1, cvec_.n_layers, cvec_.dir_width(), cvec_.n_embd), 0.0f);
+            cvec_.cond_ext     = ext;
+            const int64_t cond_dir_off   = cond_proj_dir_elems(1, cvec_.n_layers, dw);
+            const int64_t cond_state_off = cond_dir_off + cond_proj_tbl_elems(1, cvec_.n_embd, ext);
+            const int64_t dir2_off       = ext ? cond_proj_dir2_off(1, cvec_.n_layers, dw, cvec_.n_embd) : 0;
+            cvec_.dir.resize((size_t) cond_proj_total_elems(1, cvec_.n_layers, dw, cvec_.n_embd, ext), 0.0f);
             std::vector<float> cond_rec;
-            cond_proj_pack_slot(cvec_, cvec_.n_embd, &cond_rec);
+            if (ext)
+                cond_proj_pack_slot_ext(cvec_, cvec_.n_embd, dir2_off, cvec_.n_layers * dw, &cond_rec);
+            else
+                cond_proj_pack_slot(cvec_, cvec_.n_embd, &cond_rec);
             std::copy(cond_rec.begin(), cond_rec.end(), cvec_.dir.begin() + (size_t) cond_dir_off);
             const int64_t score_off = cond_state_off + kCondProjMaxSeqSlots;
             for (int64_t k = 0; k < kCondProjMaxSeqSlots; ++k)
                 cvec_.dir[(size_t)(score_off + k)] = std::nanf("");
+            if (ext && cvec_.has_rank2()) {
+                for (int64_t l = cvec_.first; l <= cvec_.last; ++l) {
+                    const float n1 = cvec_.norms[(size_t) l];
+                    const float n2 = cvec_.norms2[(size_t) l];
+                    if (n1 <= 0.0f || n2 <= 0.0f) continue;
+                    const float rel = std::sqrt(n2 / n1);
+                    float* dst2 = cvec_.dir.data() + (size_t)(dir2_off + l * dw);
+                    const float* src2 = cvec_.dir2.data() + (size_t)(l * dw);
+                    for (int64_t i = 0; i < dw; ++i) dst2[i] = src2[i] * rel;
+                }
+            }
         }
         /* The request default; --kld-record / --kld-ref score documents with it, as they serve no
          * request that could carry the field. */

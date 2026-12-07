@@ -363,17 +363,24 @@ AVX_KERNEL(hc_project) {
     const int64_t rows = numel(h) / hn;
     if (rows <= 0 || numel(on) < rows) return RAD_E_SHAPE;
 
-    /* Optional conditional projection (Lee et al. 2024 CAST-style gating). */
+    /* Optional conditional projection (Lee et al. 2024 CAST-style gating) + optional rank-2 / dual-probe. */
     const RadTensor* cond_on    = (a->n_t >= 4 && a->t[3].data) ? &a->t[3] : nullptr;
     const RadTensor* cond_tbl   = (a->n_t >= 5 && a->t[4].data) ? &a->t[4] : nullptr;
     const RadTensor* cond_state = (a->n_t >= 6 && a->t[5].data) ? &a->t[5] : nullptr;
     const int64_t layer_idx  = p_int(a, "layer_idx", 0);
     const int64_t cond_slots = p_int(a, "cond_slots", 0);
     const bool has_cond = (cond_on && cond_tbl && cond_state && cond_slots > 0);
-    const int64_t cond_stride = ((16 + 2 * n + 15) & ~15ll);
+    const int64_t cond_stride_v1 = ((16 + 2 * n + 15) & ~15ll);
+    const int64_t cond_stride_v2_raw = ((16 + 4 * n + 15) & ~15ll);
+    const int64_t cond_stride_v2 = cond_stride_v2_raw > cond_stride_v1
+                                       ? cond_stride_v2_raw
+                                       : (cond_stride_v1 + 16ll);
+    const bool cond_ext = has_cond && (numel(cond_tbl) >= cond_slots * cond_stride_v2);
+    const int64_t cond_stride = cond_ext ? cond_stride_v2 : cond_stride_v1;
     const float*  ctbl_p = nullptr;
     int32_t*      cact_p = nullptr;
     float*        csc_p  = nullptr;
+    auto f32_i32 = [](float f) { int32_t x = 0; std::memcpy(&x, &f, 4); return x; };
     if (has_cond) {
         if (numel(cond_on) < rows || numel(cond_tbl) < cond_slots * cond_stride ||
             numel(cond_state) < 2ll * 256 * cond_slots)
@@ -381,7 +388,6 @@ AVX_KERNEL(hc_project) {
         ctbl_p = (const float*) cond_tbl->data;
         cact_p = (int32_t*) cond_state->data;
         csc_p  = (float*) cond_state->data + (size_t)(256 * cond_slots);
-        auto f32_i32 = [](float f) { int32_t x = 0; std::memcpy(&x, &f, 4); return x; };
         const float inv_hc = 1.0f / (float) hc;
         for (int64_t r = 0; r < rows; ++r) {
             const int32_t cflag = (int32_t) ldi(cond_on, offlin(cond_on, r));
@@ -395,30 +401,71 @@ AVX_KERNEL(hc_project) {
             const float tau    = rec[1];
             const bool  invert = f32_i32(rec[2]) != 0;
             const bool  has_mu = f32_i32(rec[3]) != 0;
+            const uint32_t ext_word = cond_ext ? (uint32_t) f32_i32(rec[4]) : 0u;
+            const bool  ext_ok     = cond_ext && ((ext_word & 0xFFFFFF00u) == 0x524B3200u);
+            const bool  has_probe2 = ext_ok && ((ext_word & 0x2u) != 0u);
             const float* chat  = rec + 16;
             const float* mu    = rec + 16 + n;
             const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
-            double dot = 0.0, ss = 0.0;
-            for (int64_t j = 0; j < n; ++j) {
-                float hv = 0.0f;
-                for (int64_t s = 0; s < hc; ++s) hv += ldt(h, hb + (s * n + j) * hs);
-                const float d = hv * inv_hc - (has_mu ? mu[j] : 0.0f);
-                dot += (double) d * (double) chat[j];
-                ss  += (double) d * (double) d;
+            if (!has_probe2) {
+                double dot = 0.0, ss = 0.0;
+                for (int64_t j = 0; j < n; ++j) {
+                    float hv = 0.0f;
+                    for (int64_t s = 0; s < hc; ++s) hv += ldt(h, hb + (s * n + j) * hs);
+                    const float d = hv * inv_hc - (has_mu ? mu[j] : 0.0f);
+                    dot += (double) d * (double) chat[j];
+                    ss  += (double) d * (double) d;
+                }
+                const float score = (float) (dot / std::sqrt(ss + 1e-12));
+                const int32_t act = (invert ? (score <= tau) : (score >= tau)) ? 1 : 0;
+                const size_t idx = (size_t)(card * cond_slots + slot);
+                cact_p[idx] = act;
+                csc_p[idx]  = score;
+            } else {
+                const float tau2    = rec[5];
+                const bool  invert2 = (ext_word & 0x4u) != 0u;
+                const bool  has_mu2 = (ext_word & 0x8u) != 0u;
+                const float* chat2  = rec + 16 + 2 * n;
+                const float* mu2    = has_mu2 ? (rec + 16 + 3 * n) : (has_mu ? mu : nullptr);
+                double dot1 = 0.0, ss1 = 0.0, dot2 = 0.0, ss2 = 0.0;
+                for (int64_t j = 0; j < n; ++j) {
+                    float hv = 0.0f;
+                    for (int64_t s = 0; s < hc; ++s) hv += ldt(h, hb + (s * n + j) * hs);
+                    const float hbar = hv * inv_hc;
+                    const float d1 = hbar - (has_mu ? mu[j] : 0.0f);
+                    dot1 += (double) d1 * (double) chat[j];
+                    ss1  += (double) d1 * (double) d1;
+                    const float d2 = has_mu2 ? (hbar - mu2[j]) : d1;
+                    dot2 += (double) d2 * (double) chat2[j];
+                    if (has_mu2) ss2 += (double) d2 * (double) d2;
+                }
+                if (!has_mu2) ss2 = ss1;
+                const float score1 = (float) (dot1 / std::sqrt(ss1 + 1e-12));
+                const float score2 = (float) (dot2 / std::sqrt(ss2 + 1e-12));
+                const bool  act1   = invert  ? (score1 <= tau)  : (score1 >= tau);
+                const bool  act2   = invert2 ? (score2 <= tau2) : (score2 >= tau2);
+                const float m1     = invert  ? (tau - score1)   : (score1 - tau);
+                const float m2     = invert2 ? (tau2 - score2)  : (score2 - tau2);
+                const size_t idx   = (size_t)(card * cond_slots + slot);
+                cact_p[idx] = (act1 || act2) ? 1 : 0;
+                csc_p[idx]  = (m2 > m1) ? score2 : score1;
             }
-            const float score = (float) (dot / std::sqrt(ss + 1e-12));
-            const int32_t act = (invert ? (score <= tau) : (score >= tau)) ? 1 : 0;
-            const size_t idx = (size_t)(card * cond_slots + slot);
-            cact_p[idx] = act;
-            csc_p[idx]  = score;
         }
     }
 
     const int64_t vb = rowoff(v, 0, v_row_n);
     const float* table = nullptr;
-    if (v->dtype == RAD_F32 && laststride(v) == 1) {
+    const bool v_direct = (v->dtype == RAD_F32 && laststride(v) == 1);
+    if (v_direct) {
         table = (const float*) v->data + vb;
     } else {
+        if (cond_ext) {
+            for (int64_t s = 0; s < cond_slots; ++s) {
+                const uint32_t ew = (uint32_t) f32_i32(ctbl_p[s * cond_stride + 4]);
+                if ((ew & 0xFFFFFF00u) == 0x524B3200u && (ew & 0x1u) != 0u)
+                    return RAD_E_UNSUPPORTED;
+            }
+        }
         for (int64_t r = 0; r < rows; ++r) {
             const int64_t sw = ldi(on, offlin(on, r));
             if (sw != 0 && sw != 1 && sw != -1) return RAD_E_UNSUPPORTED;
@@ -431,6 +478,7 @@ AVX_KERNEL(hc_project) {
         const int64_t r = k / hc, c = k % hc;
         const int64_t sw = ldi(on, offlin(on, r));
         if (sw == 0) continue;
+        int64_t rslot = -1;
         if (has_cond) {
             const int32_t cflag = (int32_t) ldi(cond_on, offlin(cond_on, r));
             if (cflag != 0) {
@@ -444,6 +492,16 @@ AVX_KERNEL(hc_project) {
                     if (clayer < 1 || layer_idx < (int64_t) clayer) continue;
                 }
                 if (cact_p[(size_t)(card * cond_slots + slot)] == 0) continue;
+                rslot = slot;
+            } else if (cond_ext && sw > 0) {
+                if (cond_slots == 1) {
+                    rslot = 0;
+                } else {
+                    const uint64_t blo = (uint32_t) f32_i32(ctbl_p[8]);
+                    const uint64_t bhi = (uint32_t) f32_i32(ctbl_p[9]);
+                    const int64_t belems = (int64_t)((bhi << 32) | blo);
+                    if (belems > 0 && ((sw - 1) % belems) == 0) rslot = (sw - 1) / belems;
+                }
             }
         }
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
@@ -466,7 +524,56 @@ AVX_KERNEL(hc_project) {
             out_row(h, base, n, hv);
             continue;
         }
+        int64_t dir2_off = 0;
+        if (cond_ext && v_direct && rslot >= 0 && rslot < cond_slots) {
+            const float* rec = ctbl_p + (size_t)(rslot * cond_stride);
+            const uint32_t ew = (uint32_t) f32_i32(rec[4]);
+            if ((ew & 0xFFFFFF00u) == 0x524B3200u && (ew & 0x1u) != 0u) {
+                const uint64_t lo = (uint32_t) f32_i32(rec[6]);
+                const uint64_t hi = (uint32_t) f32_i32(rec[7]);
+                dir2_off = (int64_t)((hi << 32) | lo);
+            }
+        }
         const float* vec = table + (sw - 1) + c * vstride;   /* this row's direction */
+        if (dir2_off > 0) {
+            const float* vec2 = vec + dir2_off;
+            if (hs != 1) {
+                float dot1 = 0.0f, dot2 = 0.0f;
+                for (int64_t i = 0; i < n; ++i) {
+                    dot1 += row[i] * vec[i];
+                    dot2 += row[i] * vec2[i];
+                }
+                const float g1 = dot1 * sc;
+                const float g2 = dot2 * sc;
+                for (int64_t i = 0; i < n; ++i)
+                    stt(h, base + i * hs, row[i] - g1 * vec[i] - g2 * vec2[i]);
+                continue;
+            }
+            if (row != hv) std::memcpy(hv, row, (size_t) n * sizeof(float));
+            vf acc1 = vf_zero(), acc2 = vf_zero();
+            int64_t i = 0;
+            for (; i + VF_N <= n; i += VF_N) {
+                const vf vh = vf_loadu(hv + i);
+                acc1 = vf_fma(vh, vf_loadu(vec  + i), acc1);
+                acc2 = vf_fma(vh, vf_loadu(vec2 + i), acc2);
+            }
+            float dot1 = vf_hsum(acc1), dot2 = vf_hsum(acc2);
+            for (; i < n; ++i) {
+                dot1 += hv[i] * vec[i];
+                dot2 += hv[i] * vec2[i];
+            }
+            const float g1 = dot1 * sc, g2 = dot2 * sc;
+            const vf vg1 = vf_set1(g1), vg2 = vf_set1(g2);
+            i = 0;
+            for (; i + VF_N <= n; i += VF_N) {
+                vf vh = vf_sub(vf_loadu(hv + i), vf_mul(vg1, vf_loadu(vec + i)));
+                vh    = vf_sub(vh,               vf_mul(vg2, vf_loadu(vec2 + i)));
+                vf_storeu(hv + i, vh);
+            }
+            for (; i < n; ++i) hv[i] = hv[i] - g1 * vec[i] - g2 * vec2[i];
+            out_row(h, base, n, hv);
+            continue;
+        }
         if (hs != 1) {
             float dot = 0.0f;
             for (int64_t i = 0; i < n; ++i) dot += row[i] * vec[i];
