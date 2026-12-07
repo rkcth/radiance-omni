@@ -44,6 +44,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
     lim_.defer_think_grammar = opt_.defer_think_grammar;
 #endif
     lim_.msg_boundary_ckpt = opt_.msg_boundary_ckpt;
+    lim_.cast_factorized_output_route = opt_.cast_factorized_output_route;
     lim_.control_vector_names = (bool)deps_.control_vector.acquire;
     lim_.allow_image = opt_.allow_image;
     lim_.allow_video = opt_.allow_video;
@@ -723,6 +724,10 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.sp.use_control_vector = manual_on;
             rq.use_cast = use_cast;
             rq.cast_suppress_steer = r.cast_suppress_steer || !r.sp.grammar.empty();
+            rq.cast_turn_ctx = r.cast_turn_ctx;
+            rq.cast_last_user_hash = r.cast_last_user_hash;
+            rq.cast_last_user_end_tok = r.cast_last_user_end_tok;
+            rq.cast_last_role_is_user = r.cast_last_role_is_user;
             if (!r.continued.empty()) rq.cast_continued_text = r.continued;
             rq.cvec_offset = cvec.offset;
             uint64_t combined_salt = cvec.salt;

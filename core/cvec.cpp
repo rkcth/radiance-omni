@@ -189,6 +189,15 @@ struct PackageJson {
     std::map<std::string, bool>                cast_think_exit_effort_pid_full_set;
     std::vector<int>                           cast_ttc_route_n;
     std::vector<TtcMode>                       cast_ttc_route_mode;
+    /* HATS Phase 2: per-route 4-bit turn-context eligibility masks & factorized OUTPUT_ROUTE. */
+    std::vector<uint8_t>                       cast_route_ctx_required;
+    std::vector<uint8_t>                       cast_route_ctx_forbidden;
+    bool                                       cast_factorized_output_route = false;
+    bool                                       cast_output_routes_set = false;
+    std::vector<CompatEnd>                     cast_output_routes;
+    bool                                       cast_think_routes_set = false;
+    std::vector<CompatEnd>                     cast_think_routes;
+    float                                      cast_output_min_margin = -1.0f;
     struct GateSpec {
         CastTokenGateConfig cfg;
         std::string         expert_name;
@@ -430,6 +439,106 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                     return RAD_E_INVAL;
                 }
                 out->cast_suspend_in_code_fences = v->get<bool>();
+            }
+            /* HATS Phase 2: opt-in 4-bit turn-context route eligibility masks. */
+            auto parse_ctx_bits_arr = [&](const char* k1, const char* k2,
+                                          std::vector<uint8_t>* dst) -> int {
+                const auto f1 = cj->find(k1);
+                const auto f2 = k2 ? cj->find(k2) : cj->end();
+                const bool has1 = (f1 != cj->end() && !f1->is_null());
+                const bool has2 = (f2 != cj->end() && !f2->is_null());
+                if (has1 && has2) {
+                    *why = "control vector " + path + ": specify only one of cast." +
+                           std::string(k1) + " and cast." + std::string(k2);
+                    return RAD_E_INVAL;
+                }
+                const auto f = has1 ? f1 : f2;
+                if (!has1 && !has2) return RAD_OK;
+                const char* label = has1 ? k1 : k2;
+                if (!f->is_array() || f->empty()) {
+                    *why = "control vector " + path + ": cast." + std::string(label) +
+                           " must be a non-empty array of integers in [0, 15]";
+                    return RAD_E_INVAL;
+                }
+                for (const auto& item : *f) {
+                    if (!item.is_number_integer()) {
+                        *why = "control vector " + path + ": cast." + std::string(label) +
+                               " entries must be integers in [0, 15]";
+                        return RAD_E_INVAL;
+                    }
+                    const int64_t val = item.get<int64_t>();
+                    if (val < 0 || val > (int64_t) kCastTurnCtxMask) {
+                        *why = "control vector " + path + ": cast." + std::string(label) +
+                               " entry out of range [0, 15]";
+                        return RAD_E_INVAL;
+                    }
+                    dst->push_back((uint8_t) val);
+                }
+                return RAD_OK;
+            };
+            RAD_TRY(parse_ctx_bits_arr("required_ctx_bits", "route_ctx_required",
+                                       &out->cast_route_ctx_required));
+            RAD_TRY(parse_ctx_bits_arr("forbidden_ctx_bits", "route_ctx_forbidden",
+                                       &out->cast_route_ctx_forbidden));
+            /* HATS Phase 2: opt-in factorized dual-slot OUTPUT_ROUTE persistence (default OFF). */
+            if (const auto v = cj->find("factorized_output_route"); v != cj->end() && !v->is_null()) {
+                if (!v->is_boolean()) {
+                    *why = "control vector " + path + ": cast.factorized_output_route must be a boolean";
+                    return RAD_E_INVAL;
+                }
+                out->cast_factorized_output_route = v->get<bool>();
+            }
+            auto parse_route_list = [&](const char* key, bool* was_set,
+                                        std::vector<PackageJson::CompatEnd>* dst) -> int {
+                const auto f = cj->find(key);
+                if (f == cj->end() || f->is_null()) return RAD_OK;
+                if (!f->is_array() || f->empty()) {
+                    *why = "control vector " + path + ": cast." + std::string(key) +
+                           " must be a non-empty array of route indices or names";
+                    return RAD_E_INVAL;
+                }
+                *was_set = true;
+                for (const auto& x : *f) {
+                    PackageJson::CompatEnd e{};
+                    if (x.is_number_integer()) {
+                        const int64_t idx64 = x.get<int64_t>();
+                        if (idx64 < 0 || idx64 >= kCastMaxRoutes) {
+                            *why = "control vector " + path + ": cast." + std::string(key) +
+                                   " route index out of range [0, " + std::to_string(kCastMaxRoutes - 1) + "]";
+                            return RAD_E_INVAL;
+                        }
+                        e.idx = (int) idx64;
+                    } else if (x.is_string()) {
+                        e.name = x.get<std::string>();
+                        if (e.name.empty()) {
+                            *why = "control vector " + path + ": cast." + std::string(key) +
+                                   " route name must be non-empty";
+                            return RAD_E_INVAL;
+                        }
+                    } else {
+                        *why = "control vector " + path + ": cast." + std::string(key) +
+                               " entries must be route indices or names";
+                        return RAD_E_INVAL;
+                    }
+                    dst->push_back(std::move(e));
+                }
+                return RAD_OK;
+            };
+            RAD_TRY(parse_route_list("output_routes", &out->cast_output_routes_set,
+                                     &out->cast_output_routes));
+            RAD_TRY(parse_route_list("think_routes", &out->cast_think_routes_set,
+                                     &out->cast_think_routes));
+            if (const auto v = cj->find("output_min_margin"); v != cj->end() && !v->is_null()) {
+                if (!v->is_number()) {
+                    *why = "control vector " + path + ": cast.output_min_margin must be a number";
+                    return RAD_E_INVAL;
+                }
+                const double mv = v->get<double>();
+                if (!std::isfinite(mv) || mv < 0.0 || mv > 100.0) {
+                    *why = "control vector " + path + ": cast.output_min_margin must be finite in [0, 100]";
+                    return RAD_E_INVAL;
+                }
+                out->cast_output_min_margin = (mv == 0.0) ? 0.0f : (float) mv;
             }
             if (const auto v = cj->find("cognitive_softshield"); v != cj->end() && !v->is_null()) {
                 if (!v->is_string() || v->get<std::string>().empty()) {
@@ -803,6 +912,18 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                                  1048576));
                 RAD_TRY(read_int("reserve_output_tokens", nullptr, &cfg->reserve_output_tokens, 0,
                                  1048576));
+                RAD_TRY(read_int("diag_max_think_tokens", "r_diag", &cfg->diag_max_think_tokens,
+                                 0, 1048576));
+                RAD_TRY(read_int("routine_max_think_tokens", "r_routine",
+                                 &cfg->routine_max_think_tokens, 0, 1048576));
+                RAD_TRY(read_int("diag_reserve_output_tokens", nullptr,
+                                 &cfg->diag_reserve_output_tokens, 0, 1048576));
+                RAD_TRY(read_int("routine_reserve_output_tokens", nullptr,
+                                 &cfg->routine_reserve_output_tokens, 0, 1048576));
+                RAD_TRY(read_int("diag_min_think_tokens", nullptr, &cfg->diag_min_think_tokens,
+                                 0, 1048576));
+                RAD_TRY(read_int("routine_min_think_tokens", nullptr,
+                                 &cfg->routine_min_think_tokens, 0, 1048576));
                 RAD_TRY(read_int("ramp_tokens", nullptr, &cfg->ramp_tokens, 1, 1048576));
                 RAD_TRY(read_flt("bias_start", "base_boost", &cfg->bias_start, 0.0f, 100.0f));
                 RAD_TRY(read_flt("bias_max", "max_boost", &cfg->bias_max, 0.0f, 100.0f));
@@ -1379,6 +1500,19 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             return fail("control vector " + path + ": cast.ttc_route_n length != n_routes");
         if (!pj.cast_ttc_route_mode.empty() && (int) pj.cast_ttc_route_mode.size() != R)
             return fail("control vector " + path + ": cast.ttc_route_mode length != n_routes");
+        if (!pj.cast_route_ctx_required.empty() && (int) pj.cast_route_ctx_required.size() != R)
+            return fail("control vector " + path + ": cast.required_ctx_bits length != n_routes");
+        if (!pj.cast_route_ctx_forbidden.empty() && (int) pj.cast_route_ctx_forbidden.size() != R)
+            return fail("control vector " + path + ": cast.forbidden_ctx_bits length != n_routes");
+        for (int r = 0; r < R; ++r) {
+            const uint8_t req  = r < (int) pj.cast_route_ctx_required.size()
+                                     ? pj.cast_route_ctx_required[(size_t) r] : 0u;
+            const uint8_t forb = r < (int) pj.cast_route_ctx_forbidden.size()
+                                     ? pj.cast_route_ctx_forbidden[(size_t) r] : 0u;
+            if ((req & forb) != 0u)
+                return fail("control vector " + path + ": route " + std::to_string(r) +
+                            " has overlapping required_ctx_bits and forbidden_ctx_bits");
+        }
         for (int32_t e : pj.cast_rmap)
             if (e < -1 || e >= E)
                 return fail("control vector " + path + ": cast.route_map expert index out of range");
@@ -2298,8 +2432,96 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                 }
             }
         }
+        /* Pack optional 4-bit per-route turn-context eligibility masks into bits 16..23 of
+         * compat_dst[r] (exact 24-bit integer in f32: [forb(4) | req(4) | compat_mask(16)]).
+         * When all masks are 0, compat_dst[r] is 100% bit-exact identical to legacy bundles. */
+        bool any_ctx_mask = false;
+        std::vector<uint8_t> req_ctx((size_t) R, 0u);
+        std::vector<uint8_t> forb_ctx((size_t) R, 0u);
+        for (int r = 0; r < R; ++r) {
+            if (r < (int) pj.cast_route_ctx_required.size())
+                req_ctx[(size_t) r] = pj.cast_route_ctx_required[(size_t) r] & kCastTurnCtxMask;
+            if (r < (int) pj.cast_route_ctx_forbidden.size())
+                forb_ctx[(size_t) r] = pj.cast_route_ctx_forbidden[(size_t) r] & kCastTurnCtxMask;
+            if (req_ctx[(size_t) r] != 0u || forb_ctx[(size_t) r] != 0u) any_ctx_mask = true;
+        }
+        out->cast_has_route_ctx_masks = any_ctx_mask;
+        if (any_ctx_mask) {
+            out->cast_route_ctx_required  = req_ctx;
+            out->cast_route_ctx_forbidden = forb_ctx;
+        }
+        /* Factorized dual-slot routing (THINK_ROUTE + OUTPUT_ROUTE), strictly opt-in. */
+        if (pj.cast_factorized_output_route && pj.cast_per_token_route) {
+            return fail("control vector " + path +
+                        ": cast.factorized_output_route cannot be combined with cast.per_token_route");
+        }
+        out->cast_factorized_output_route = pj.cast_factorized_output_route;
+        out->cast_output_min_margin       = pj.cast_output_min_margin;
+        out->cast_think_route_mask        = 0u;
+        out->cast_output_route_mask       = 0u;
+        if (out->cast_factorized_output_route || pj.cast_think_routes_set || pj.cast_output_routes_set) {
+            auto resolve_route_end = [&](const PackageJson::CompatEnd& e) -> int {
+                if (e.idx >= 0) return e.idx < R ? e.idx : -1;
+                if (e.name.empty()) return -1;
+                for (int r = 0; r < R && r < (int) out->cast_route_names.size(); ++r)
+                    if (out->cast_route_names[(size_t) r] == e.name) return r;
+                return -1;
+            };
+            if (pj.cast_think_routes_set) {
+                for (const auto& e : pj.cast_think_routes) {
+                    const int ri = resolve_route_end(e);
+                    if (ri < 0)
+                        return fail("control vector " + path + ": cast.think_routes references unknown route");
+                    out->cast_think_route_mask |= (uint16_t)(1u << (unsigned) ri);
+                }
+            }
+            if (pj.cast_output_routes_set) {
+                for (const auto& e : pj.cast_output_routes) {
+                    const int ri = resolve_route_end(e);
+                    if (ri < 0)
+                        return fail("control vector " + path + ": cast.output_routes references unknown route");
+                    if (req_ctx[(size_t) ri] != 0u)
+                        return fail("control vector " + path +
+                                    ": cast.output_routes entry requires non-zero turn-context bits "
+                                    "(OUTPUT head runs with ctx_bits=0)");
+                    out->cast_output_route_mask |= (uint16_t)(1u << (unsigned) ri);
+                }
+            }
+            if (out->cast_factorized_output_route) {
+                const uint16_t all_mask = (R >= 16) ? 0xFFFFu : (uint16_t)((1u << (unsigned) R) - 1u);
+                if (!pj.cast_think_routes_set) {
+                    uint16_t tm = 0u;
+                    for (int r = 0; r < R; ++r) {
+                        const int e0 = out->cast_rmap[(size_t)(r * 3 + 0)];
+                        const int e1 = out->cast_rmap[(size_t)(r * 3 + 1)];
+                        const int e2 = out->cast_rmap[(size_t)(r * 3 + 2)];
+                        /* Exclude OUTPUT-only routes (e0<0 && e1<0 && e2>=0) so prose_en/prose_de
+                         * never displace <think> cognitive routes in the THINK head! */
+                        if (e0 >= 0 || e1 >= 0 || e2 < 0)
+                            tm |= (uint16_t)(1u << (unsigned) r);
+                    }
+                    out->cast_think_route_mask = (tm != 0u) ? tm : all_mask;
+                }
+                if (!pj.cast_output_routes_set) {
+                    uint16_t om = 0u;
+                    for (int r = 0; r < R; ++r) {
+                        /* Default OUTPUT head competes all base routes (required_ctx_bits == 0)
+                         * so prose_en/prose_de must still beat reason/neutral/agentic by margin,
+                         * while multi-turn-only tool routes never hijack OUTPUT. */
+                        if (req_ctx[(size_t) r] == 0u)
+                            om |= (uint16_t)(1u << (unsigned) r);
+                    }
+                    out->cast_output_route_mask = (om != 0u) ? om : all_mask;
+                }
+            }
+        }
         float* compat_dst = out->cast_router_data.data() + (size_t)((1 + R) * router_w + R);
-        for (int r = 0; r < R; ++r) compat_dst[r] = (float)compat_mask[(size_t)r];
+        for (int r = 0; r < R; ++r) {
+            const uint32_t packed = (compat_mask[(size_t) r] & 0xFFFFu) |
+                                    ((uint32_t) req_ctx[(size_t) r] << 16) |
+                                    ((uint32_t) forb_ctx[(size_t) r] << 20);
+            compat_dst[r] = (float) packed;
+        }
         uint64_t ch = fnv("cast", 4);
         ch = fnv(out->cast_router_data.data(), out->cast_router_data.size() * sizeof(float), ch);
         ch = fnv(out->cast_dir_data.data(), out->cast_dir_data.size() * sizeof(float), ch);
@@ -2353,6 +2575,17 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             const uint8_t gf = (out->cast_suppress_steer_on_tools ? 1 : 0) |
                                (out->cast_suspend_in_code_fences ? 2 : 0);
             ch = fnv(&gf, sizeof(gf), ch);
+        }
+        if (out->cast_has_route_ctx_masks || out->cast_factorized_output_route) {
+            const uint8_t p2 = (out->cast_has_route_ctx_masks ? 1 : 0) |
+                               (out->cast_factorized_output_route ? 2 : 0);
+            ch = fnv(&p2, sizeof(p2), ch);
+            if (out->cast_factorized_output_route) {
+                ch = fnv(&out->cast_think_route_mask, sizeof(out->cast_think_route_mask), ch);
+                ch = fnv(&out->cast_output_route_mask, sizeof(out->cast_output_route_mask), ch);
+                if (out->cast_output_min_margin >= 0.0f)
+                    ch = fnv(&out->cast_output_min_margin, sizeof(out->cast_output_min_margin), ch);
+            }
         }
         /* Server-side router-coupled TTC branch counts: touches zero KV/hidden state, so it
          * deliberately leaves cast_salt (prefix-cache identity) unchanged. */
@@ -3077,7 +3310,9 @@ RadControlVector control_vector_view(const ControlVector& cv, const float* dir_d
         v.cast_router_layer = cv.cast_router_layer;
         v.cast_n_routes     = cv.cast_n_routes;
         v.cast_n_experts    = cv.cast_n_experts;
-        v.cast_max_slots    = kCastMaxSeqSlots + kCastPerTokCap;
+        v.cast_max_slots    = (cast_dev->seq_total_elems > 0)
+                                  ? cast_dev->seq_total_elems
+                                  : (int64_t)(kCastMaxSeqSlots + kCastPerTokCap);
         v.cast_first        = cv.cast_first;
         v.cast_last         = cv.cast_last;
         v.cast_min_margin   = cv.cast_min_margin;
@@ -3133,6 +3368,15 @@ bool control_vector_upload_cast(const ControlVector& cv, int rank, CastDevice* o
     } else if (need_ood) {
         tail = off_ood + kCastOodDistBytes;
     }
+    const bool need_fact = cv.cast_factorized_output_route;
+    int64_t off_out_route = 0;
+    int64_t seq_total_elems = kCastMaxSeqSlots + kCastPerTokCap;
+    if (need_fact) {
+        off_out_route = align64(tail);
+        const int64_t b_out_block = (int64_t)(kCastMaxSeqSlots + kCastFactMetaElems) * 4;
+        tail = off_out_route + b_out_block;
+        seq_total_elems = (off_out_route - off_seq) / 4 + kCastMaxSeqSlots + kCastFactMetaElems;
+    }
     const int64_t total = align64(tail);
 
     std::vector<uint8_t> staging((size_t) total, 0);
@@ -3146,6 +3390,18 @@ bool control_vector_upload_cast(const ControlVector& cv, int rank, CastDevice* o
         const int64_t n_sc = (int64_t) kCastPerTokCap * kCastMaxTokenGates;
         for (int64_t i = 0; i < n_sc; ++i) sc_init[i] = std::nanf("");
         std::memcpy(staging.data() + off_gate_tbl, cv.cast_gate_tbl.data(), (size_t) b_gate_tbl);
+    }
+    if (need_fact) {
+        int32_t* out_init = (int32_t*)(staging.data() + off_out_route);
+        for (int i = 0; i < kCastMaxSeqSlots; ++i) out_init[i] = -1;
+        int32_t* fmeta = out_init + kCastMaxSeqSlots;
+        fmeta[0] = kCastFactMetaMagic;
+        fmeta[1] = (int32_t) cv.cast_think_route_mask;
+        fmeta[2] = (int32_t) cv.cast_output_route_mask;
+        fmeta[3] = (cv.cast_output_min_margin >= 0.0f && std::isfinite(cv.cast_output_min_margin))
+                       ? f32_to_i32_bits(cv.cast_output_min_margin)
+                       : -1;
+        fmeta[4] = kCastMaxSeqSlots;
     }
 
     void* d = rad_dev_alloc(total, RAD_MEM_DEVICE);
@@ -3172,8 +3428,10 @@ bool control_vector_upload_cast(const ControlVector& cv, int rank, CastDevice* o
     out->dir         = (const float*)(p + off_dir);
     out->router      = (const float*)(p + off_router);
     out->rmap        = (const int32_t*)(p + off_rmap);
-    out->seq_route   = (int32_t*)(p + off_seq);
-    out->ood_dist    = (need_ood || need_gates) ? (float*)(p + off_ood) : nullptr;
+    out->seq_route       = (int32_t*)(p + off_seq);
+    out->seq_out_route   = need_fact ? (int32_t*)(p + off_out_route) : nullptr;
+    out->seq_total_elems = seq_total_elems;
+    out->ood_dist        = (need_ood || need_gates) ? (float*)(p + off_ood) : nullptr;
     out->gate_state  = need_gates ? (float*)(p + off_gate_state) : nullptr;
     out->gate_scores = need_gates ? (float*)(p + off_gate_scores) : nullptr;
     out->gate_u      = need_gates ? (float*)(p + off_gate_u) : nullptr;
@@ -4103,6 +4361,220 @@ std::shared_ptr<CastFenceVocab> cast_build_fence_vocab(const std::shared_ptr<con
         },
         std::move(open_seq),
         std::move(close_seq));
+}
+
+bool cast_tool_output_has_error(std::string_view text) {
+    if (text.empty()) return false;
+
+    auto lower_c = [](char c) -> unsigned char {
+        const unsigned char u = static_cast<unsigned char>(c);
+        return (u >= 'A' && u <= 'Z') ? static_cast<unsigned char>(u + ('a' - 'A')) : u;
+    };
+    auto is_ident = [](char c) -> bool {
+        const unsigned char u = static_cast<unsigned char>(c);
+        return (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') ||
+               (u >= '0' && u <= '9') || u == '_' || u == '.';
+    };
+    auto is_alnum_c = [](char c) -> bool {
+        const unsigned char u = static_cast<unsigned char>(c);
+        return (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') || u == '_';
+    };
+    auto istarts_with = [&](std::string_view s, std::string_view pfx) -> bool {
+        if (s.size() < pfx.size()) return false;
+        for (size_t i = 0; i < pfx.size(); ++i)
+            if (lower_c(s[i]) != lower_c(pfx[i])) return false;
+        return true;
+    };
+    auto ifind = [&](std::string_view hay, std::string_view needle, size_t from = 0) -> size_t {
+        if (needle.empty() || hay.size() < needle.size() || from > hay.size() - needle.size())
+            return std::string_view::npos;
+        const size_t lim = hay.size() - needle.size();
+        for (size_t i = from; i <= lim; ++i) {
+            bool ok = true;
+            for (size_t j = 0; j < needle.size(); ++j) {
+                if (lower_c(hay[i + j]) != lower_c(needle[j])) { ok = false; break; }
+            }
+            if (ok) return i;
+        }
+        return std::string_view::npos;
+    };
+    /* Parse an optional signed integer right after `pos` (skipping whitespace / `:` / `=` / `(`).
+     * Returns true iff a finite integer was parsed and its value is non-zero. */
+    auto has_nonzero_int_after = [&](std::string_view s, size_t pos) -> bool {
+        while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == ':' ||
+                                  s[pos] == '=' || s[pos] == '(' || s[pos] == '"'))
+            ++pos;
+        if (pos >= s.size()) return false;
+        bool neg = false;
+        if (s[pos] == '-') { neg = true; ++pos; }
+        else if (s[pos] == '+') { ++pos; }
+        if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') return false;
+        bool any_nonzero = false;
+        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+            if (s[pos] != '0') any_nonzero = true;
+            ++pos;
+        }
+        (void) neg;
+        return any_nonzero;
+    };
+
+    auto scan_line = [&](std::string_view line) -> bool {
+        /* Trim leading ASCII whitespace. */
+        size_t b = 0;
+        while (b < line.size() && (line[b] == ' ' || line[b] == '\t')) ++b;
+        std::string_view s = line.substr(b);
+        if (s.empty()) return false;
+
+        /* Structured JSON flags: `"is_error": true`, `"exit_code": <nonzero>` (scan all occurrences). */
+        {
+            size_t pos = 0;
+            while ((pos = ifind(s, "\"is_error\"", pos)) != std::string_view::npos) {
+                size_t q = pos + 10;
+                while (q < s.size() && (s[q] == ' ' || s[q] == '\t' || s[q] == ':')) ++q;
+                if (istarts_with(s.substr(q), "true") &&
+                    (q + 4 == s.size() || !is_alnum_c(s[q + 4])))
+                    return true;
+                pos += 10;
+            }
+        }
+        for (std::string_view key : { "\"exit_code\"", "\"exitcode\"" }) {
+            size_t pos = 0;
+            while ((pos = ifind(s, key, pos)) != std::string_view::npos) {
+                if (has_nonzero_int_after(s, pos + key.size())) return true;
+                pos += key.size();
+            }
+        }
+
+        /* Non-zero exit codes (explicitly ignores exit code 0). */
+        static constexpr std::string_view kExitKeys[] = {
+            "exit code", "exit_code", "exit status", "exit_status",
+            "exited with code", "exited with status", "exited with",
+            "returned non-zero exit status", "process exited with"
+        };
+        for (std::string_view ek : kExitKeys) {
+            size_t pos = 0;
+            while ((pos = ifind(s, ek, pos)) != std::string_view::npos) {
+                const bool bound_ok = (pos == 0) || !is_alnum_c(s[pos - 1]);
+                if (bound_ok && has_nonzero_int_after(s, pos + ek.size())) return true;
+                pos += ek.size();
+            }
+        }
+
+        /* Tracebacks, sanitizers, crashes, and panics. */
+        static constexpr std::string_view kFatalSubstr[] = {
+            "traceback (most recent call last):",
+            "addresssanitizer:",
+            "undefinedbehaviorsanitizer:",
+            "leaksanitizer:",
+            "segmentation fault",
+            "panicked at",
+            "--- fail:",
+            "test result: failed",
+            "edit mismatch",
+            "search block not found",
+            "old_string not found",
+            "old_text not found",
+            "oldstring not found",
+            "target not found in",
+            "not found in file",
+            "failed to apply",
+            "patch failed",
+            "no such file or directory",
+            "command not found",
+            "permission denied",
+            "tool execution failed",
+            "command failed",
+            "exception in thread ",
+            "npm err!",
+            "terminate called after throwing",
+            "make: *** ",
+            ": error:",
+            ": fatal error:"
+        };
+        for (std::string_view pat : kFatalSubstr) {
+            if (ifind(s, pat) != std::string_view::npos) return true;
+        }
+        if (ifind(s, "hunk #") != std::string_view::npos &&
+            ifind(s, "failed") != std::string_view::npos)
+            return true;
+
+        /* Test runner `FAILED` at line start (pytest `FAILED path::test`, etc.). */
+        if (s.size() >= 6 && s.substr(0, 6) == "FAILED" &&
+            (s.size() == 6 || s[6] == ' ' || s[6] == '\t' || s[6] == ':'))
+            return true;
+
+        /* Positive failure counts: `<N> failed` with N >= 1 (explicitly ignores `0 failed`). */
+        {
+            size_t pos = 0;
+            while ((pos = ifind(s, " failed", pos)) != std::string_view::npos) {
+                const size_t after = pos + 7;
+                const bool end_ok = (after == s.size()) || !is_alnum_c(s[after]);
+                if (end_ok && pos > 0 && s[pos - 1] >= '0' && s[pos - 1] <= '9') {
+                    size_t d0 = pos;
+                    bool nonzero = false;
+                    while (d0 > 0 && s[d0 - 1] >= '0' && s[d0 - 1] <= '9') {
+                        --d0;
+                        if (s[d0] != '0') nonzero = true;
+                    }
+                    const bool start_ok = (d0 == 0) || !is_alnum_c(s[d0 - 1]);
+                    if (start_ok && nonzero) return true;
+                }
+                pos += 7;
+            }
+        }
+
+        /* Strip optional pytest `E   ` prefix before line-start Error:/Exception: checks.
+         * Require low indentation (`b <= 2`) unless pytest `E   ` prefix was present, avoiding
+         * false positives on indented docstrings (e.g. `    ValueError: If x...`) in file reads. */
+        std::string_view es = s;
+        bool had_pytest_e = false;
+        if (es.size() >= 3 && es[0] == 'E' && es[1] == ' ' && es[2] == ' ') {
+            size_t k = 1;
+            while (k < es.size() && (es[k] == ' ' || es[k] == '\t')) ++k;
+            es = es.substr(k);
+            had_pytest_e = true;
+        }
+        if (had_pytest_e || b <= 2) {
+            if (istarts_with(es, "error:") || istarts_with(es, "fatal:") ||
+                istarts_with(es, "panic:") || istarts_with(es, "error["))
+                return true;
+            if (istarts_with(es, "assertionerror") &&
+                (es.size() == 14 || es[14] == ':' || es[14] == ' ' || es[14] == '\t'))
+                return true;
+
+            /* `<Ident>Error:` or `<Ident>Exception:` at line start (avoids matching source code like
+             * `42: class ValueError:` or `raise ValueError(...)`). */
+            if (!es.empty() && ((es[0] >= 'A' && es[0] <= 'Z') || (es[0] >= 'a' && es[0] <= 'z') || es[0] == '_')) {
+                size_t c = 0;
+                while (c < es.size() && is_ident(es[c])) ++c;
+                if (c < es.size() && es[c] == ':' &&
+                    (c + 1 == es.size() || es[c + 1] == ' ' || es[c + 1] == '\t')) {
+                    const std::string_view ident = es.substr(0, c);
+                    if ((ident.size() >= 5 && ident.substr(ident.size() - 5) == "Error") ||
+                        (ident.size() >= 9 && ident.substr(ident.size() - 9) == "Exception"))
+                        return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    auto scan_window = [&](std::string_view win) -> bool {
+        size_t pos = 0;
+        while (pos < win.size()) {
+            size_t nl = win.find_first_of("\r\n", pos);
+            if (nl == std::string_view::npos) nl = win.size();
+            if (nl > pos && scan_line(win.substr(pos, nl - pos))) return true;
+            pos = nl + 1;
+        }
+        return false;
+    };
+
+    static constexpr size_t kMaxScanBytes = 65536;
+    static constexpr size_t kHalfScan     = 32768;
+    if (text.size() <= kMaxScanBytes) return scan_window(text);
+    return scan_window(text.substr(0, kHalfScan)) ||
+           scan_window(text.substr(text.size() - kHalfScan));
 }
 
 }  /* namespace rad */

@@ -2,6 +2,7 @@
  */
 #include "derive.h"
 
+#include "cvec.h"
 #include "rad_core.h"
 
 #include <algorithm>
@@ -239,25 +240,36 @@ static ReasoningSpan effective_cast_reasoning(const Request* r, const CastRuntim
 }
 
 /* [n_tok] -- per-token CAST routing/phase code: 0 for non-CAST or unsteered early prefill tokens;
- * `(scale_q8 << 20) | (card << 8) | post_tool_bit | pt_bit | phase` where scale_q8 (0 = 1.0f, else scale_q8/128.0f),
- * bit 4 (`0x10`) = per_token_route, bit 5 (`0x20`) = post_tool turn, and phase is:
+ * `(scale_q8 << 20) | (turn_ctx << 16) | (card << 8) | also_out_bit | fact_bit | post_tool_bit | pt_bit | phase`
+ * where scale_q8 (0 = 1.0f, else scale_q8/128.0f), turn_ctx (bits 16..19 = 4-bit CastTurnContext when
+ * has_route_ctx_masks), card (bits 8..15 = 0..255), bit 4 (`0x10`) = per_token_route, bit 5 (`0x20`) =
+ * post_tool turn, bit 6 (`0x40`) = factorized_output_route, bit 7 (`0x80`) = route_also_output, and phase is:
  *   1 = ROUTE_PREFILL_LAST     (Thinking ON prefill-last -> latch route on GPU at router_layer)
  *   2 = THINK_EARLY            (inside <think>, body <= think_ramp_start or < think_after)
  *   3 = THINK_LATE             (inside <think>, ramping or >= think_ramp_end / think_after)
  *   4 = OUTPUT                 (after </think>, or thinking disabled)
  *   5 = ROUTE_PREFILL_LAST_OUT (Thinking OFF prefill-last -> latch route AND steer OUTPUT post-router)
  *   6 = REROUTE_THINK_CLOSE    (</think> token when reroute_on_think_close -> re-latch route AND steer OUTPUT post-router)
+ *   7 = ROUTE_OUTPUT_ONLY      (Cold multi-turn prefill at last_user_end_tok -> latch OUTPUT_ROUTE only, zero steering)
  *   8 = PREFILL_SUFFIX_OUT     (Thinking OFF prefill suffix `pos >= prompt_len - prefill_suffix_k` -> steer OUTPUT post-router without routing race)
  *   9 = PREFILL_SUFFIX_THINK   (Thinking ON  prefill suffix `pos >= prompt_len - prefill_suffix_k` -> steer THINK_EARLY post-router without routing race) */
 static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
     if (in.n_tok > cap) return RAD_E_FULL;
     std::memset(out, 0, (size_t) in.n_tok * sizeof(int32_t));
+    /* Speculative drafter passes (serial MTP / block DFlash2) share the trunk's BatchBuilder but
+     * do not run trunk CAST routing; skip early so they never clear seeds, touch out_route_valid_seq,
+     * or leak phantom CastRouteEvents onto the next trunk step. */
+    if (in.plan && in.plan->draft_pass != 0) {
+        *n_out = in.n_tok;
+        return RAD_OK;
+    }
     static const bool trace = []() {
         const char* e = std::getenv("RADIANCE_CAST_TRACE");
         return e && *e && std::strcmp(e, "0") != 0;
     }();
     CastRuntimeConfig cfg = in.cast_cfg ? *in.cast_cfg : CastRuntimeConfig{};
     cfg.sanitize();
+    if (cfg.out_route_seeds) cfg.out_route_seeds->clear();
     for (int64_t i = 0; i < in.n_seq; ++i) {
         const StepEntry& e = in.plan->e[(size_t) i];
         const Request* r = e.req;
@@ -266,6 +278,35 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
             continue;
         const int64_t prompt_len = (int64_t) r->prompt.size();
         if (prompt_len <= 0) continue;
+
+        /* HATS Phase 2: factorized OUTPUT_ROUTE persistence across role:tool turns (and
+         * assistant-continued prefills, which must never overwrite the user-turn cache). */
+        const bool fact_on = cfg.factorized_output_route;
+        const bool last_is_tool = (r->cast_turn_ctx & kCastTurnCtxLastRoleTool) != 0u;
+        const bool last_is_user = r->cast_last_role_is_user;
+        bool out_valid_for_seq = false;
+        if (fact_on) {
+            if (cfg.out_route_valid_seq) {
+                if (e.is_prefill && e.ctx_len == 0) cfg.out_route_valid_seq[e.card] = 0;
+                out_valid_for_seq = (cfg.out_route_valid_seq[e.card] == e.seq && e.seq != 0);
+            }
+            if (e.is_prefill && !last_is_user && !out_valid_for_seq &&
+                cfg.out_route_cache && r->cast_last_user_hash != 0) {
+                int32_t persisted = -1;
+                if (cfg.out_route_cache->get(r->cast_last_user_hash, &persisted)) {
+                    if (cfg.out_route_seeds)
+                        cfg.out_route_seeds->push_back(CastOutRouteSeed{ e.card, e.seq, persisted });
+                    if (cfg.out_route_valid_seq) cfg.out_route_valid_seq[e.card] = e.seq;
+                    out_valid_for_seq = true;
+                }
+            }
+        }
+        const int64_t cold_user_pos =
+            (fact_on && e.is_prefill && last_is_tool && !out_valid_for_seq &&
+             r->cast_last_user_end_tok >= 0 &&
+             (int64_t) r->cast_last_user_end_tok < prompt_len - 1)
+                ? (int64_t) r->cast_last_user_end_tok
+                : -1;
 
         bool is_post_tool = false;
         if (cfg.post_tool_token >= 0) {
@@ -358,11 +399,12 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
             ? std::max<int64_t>(0, prompt_len - (int64_t) cfg.prefill_suffix_k)
             : prompt_len;
         bool step_has_prefill_last = false;
-        if (cfg.prefill_suffix_k > 0) {
+        if (cfg.prefill_suffix_k > 0 || cold_user_pos >= 0) {
             for (int64_t k = b; k < end && k < in.n_tok; ++k) {
                 if (in.positions[k] == prompt_len - 1) { step_has_prefill_last = true; break; }
             }
         }
+        bool cold_user_routed_here = false;
         const bool prefill_fence_suspended = use_fence_guard && initial_fence.suspended();
         /* Opt-in Cognitive Soft-Shield factor s in [0, 1] for this sequence (0 when OFF,
          * prefilling/recomputing after KV preemption, or unobserved). Composes strictly
@@ -398,19 +440,34 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
             const int64_t pos = in.positions[k];
             int32_t phase = 0;
             int32_t scale_q8 = 0;  /* 0 => 1.0f (v1 compatible) */
+            int32_t also_out_bit = 0;
             if (pos < prompt_len - 1) {
-                if (cfg.prefill_suffix_k <= 0 || !step_has_prefill_last || pos < suffix_start)
-                    continue;
-                if (!in_think && prefill_fence_suspended) continue;
-                /* Uncached prefill suffix token in the chunk that routes at `prompt_len - 1`:
-                 * steered ONLY post-router (layers >= router_layer) via phase 8 (OUTPUT) or
-                 * phase 9 (THINK_EARLY), skipping shared prefix tokens `< prompt_len - K`. */
-                phase = in_think ? 9 : 8;
-                if (!in_think && std::fabs(cfg.prefill_out_boost - 1.0f) > 1e-4f) {
-                    scale_q8 = (int32_t) std::clamp<long long>(
-                        std::llround((double) cfg.prefill_out_boost * 128.0), 1, 1023);
+                if (cold_user_pos >= 0 && pos == cold_user_pos) {
+                    /* Cold multi-turn tool request: latch OUTPUT_ROUTE at the end of the last
+                     * role:user turn without steering prompt tokens or touching THINK_ROUTE. */
+                    phase = 7;
+                    out_valid_for_seq = true;
+                    cold_user_routed_here = true;
+                    if (cfg.out_route_valid_seq) cfg.out_route_valid_seq[e.card] = e.seq;
+                    if (!step_has_prefill_last && r->cast_last_user_hash != 0 && in.cast_route_events) {
+                        in.cast_route_events->push_back(CastRouteEvent{
+                            e.card, r->id, /*notify_sink=*/false, /*cache_output_route=*/true,
+                            /*log_route=*/false, r->cast_last_user_hash, r->cast_turn_ctx });
+                    }
+                } else {
+                    if (cfg.prefill_suffix_k <= 0 || !step_has_prefill_last || pos < suffix_start)
+                        continue;
+                    if (!in_think && prefill_fence_suspended) continue;
+                    /* Uncached prefill suffix token in the chunk that routes at `prompt_len - 1`:
+                     * steered ONLY post-router (layers >= router_layer) via phase 8 (OUTPUT) or
+                     * phase 9 (THINK_EARLY), skipping shared prefix tokens `< prompt_len - K`. */
+                    phase = in_think ? 9 : 8;
+                    if (!in_think && std::fabs(cfg.prefill_out_boost - 1.0f) > 1e-4f) {
+                        scale_q8 = (int32_t) std::clamp<long long>(
+                            std::llround((double) cfg.prefill_out_boost * 128.0), 1, 1023);
+                    }
+                    if (!in_think) apply_softshield_scale(&phase, &scale_q8);
                 }
-                if (!in_think) apply_softshield_scale(&phase, &scale_q8);
             } else if (pos == prompt_len - 1) {
                 /* When thinking is OFF (!in_think) and assistant prefill did not end inside an open
                  * code/tool fence, prefill-last predicts decode token 0 (OUTPUT), so use phase 5 to
@@ -423,9 +480,25 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                         std::llround((double) cfg.prefill_out_boost * 128.0), 1, 1023);
                 }
                 if (steer_prefill_last) apply_softshield_scale(&phase, &scale_q8);
-                if ((trace || cfg.report_route_to_sink) && in.cast_route_events) {
-                    in.cast_route_events->push_back(
-                        CastRouteEvent{ e.card, r->id, r->sink != nullptr });
+                bool cache_out = false;
+                if (fact_on) {
+                    /* Write OUTPUT_ROUTE here when ending on role:user OR as safe fallback when
+                     * no valid persisted/cold OUTPUT_ROUTE exists for this seq (prevents stale
+                     * route leakage across card reuse). Preserve OUTPUT_ROUTE when last_is_tool
+                     * and out_valid_for_seq is already true! */
+                    if (last_is_user || !out_valid_for_seq) {
+                        also_out_bit = 0x80;
+                        if (cfg.out_route_valid_seq) cfg.out_route_valid_seq[e.card] = e.seq;
+                        out_valid_for_seq = true;
+                        cache_out = (last_is_user && r->cast_last_user_hash != 0);
+                    } else if (cold_user_routed_here && r->cast_last_user_hash != 0) {
+                        cache_out = true;
+                    }
+                }
+                if ((trace || cfg.report_route_to_sink || cache_out) && in.cast_route_events) {
+                    in.cast_route_events->push_back(CastRouteEvent{
+                        e.card, r->id, r->sink != nullptr, cache_out,
+                        /*log_route=*/true, r->cast_last_user_hash, r->cast_turn_ctx });
                 }
             } else if (!in_think) {
                 bool fence_suspended = false;
@@ -483,8 +556,11 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                 }
                 if (cfg.reroute_on_think_close && just_closed_think && pos == committed_last) {
                     phase = 6;
+                    if (fact_on && last_is_user) also_out_bit = 0x80;
                     if (trace && in.cast_route_events) {
-                        in.cast_route_events->push_back(CastRouteEvent{ e.card, r->id, false });
+                        in.cast_route_events->push_back(CastRouteEvent{
+                            e.card, r->id, false, false, true,
+                            r->cast_last_user_hash, r->cast_turn_ctx });
                     }
                 } else {
                     phase = fence_suspended ? 0 : dec_base_phase;  /* 0 = suspended inside code/tool block; 4 = OUTPUT */
@@ -509,9 +585,14 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                 }
             }
             if (phase == 0) continue; /* Leave exact 0 in out[k] for suspended / inactive rows */
-            const int32_t pt_bit = cfg.per_token_route ? 0x10 : 0;
-            const int32_t tl_bit = post_tool_bit;
-            out[k] = ((scale_q8 & 0x3FF) << 20) | ((e.card & 0xFFF) << 8) | tl_bit | pt_bit | (phase & 0xF);
+            const int32_t pt_bit   = cfg.per_token_route ? 0x10 : 0;
+            const int32_t tl_bit   = post_tool_bit;
+            const int32_t fact_bit = fact_on ? 0x40 : 0;
+            const int32_t ctx_bits = cfg.has_route_ctx_masks
+                                         ? ((int32_t)(r->cast_turn_ctx & kCastTurnCtxMask) << 16)
+                                         : 0;
+            out[k] = ((scale_q8 & 0x3FF) << 20) | ctx_bits | ((e.card & 0xFF) << 8) |
+                     also_out_bit | fact_bit | tl_bit | pt_bit | (phase & 0xF);
         }
     }
     *n_out = in.n_tok;

@@ -39,11 +39,14 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace rad {
@@ -64,6 +67,12 @@ inline constexpr int     kCastMaxRoutes      = 16;
 inline constexpr int     kCastMaxExperts     = 16;
 inline constexpr int     kCastMaxTokenGates  = 4;
 inline constexpr int     kCastMaxOodRank     = 128;
+/* Factorized dual-slot (THINK_ROUTE + OUTPUT_ROUTE) trailing metadata block appended past the end
+ * of CastDevice ONLY when `cast.factorized_output_route == true` (zero ABI break, zero shift of
+ * any existing OOD / token-gate offsets). */
+inline constexpr int32_t kCastFactMetaMagic      = 0x48415432; /* "HAT2" */
+inline constexpr int     kCastFactMetaElems      = 16;         /* 64B aligned */
+inline constexpr size_t  kCastOutRouteCacheCap   = 4096;
 
 /* Conditional projection (Lee et al. 2024 CAST-style gating on any mode="project" slot).
  * Tail arena appended inside `cv->dir` past `cond_n_slots * n_layers * dir_w` floats (zero ABI
@@ -222,6 +231,45 @@ struct CastThinkExitConfig {
     int32_t ramp_tokens           = 256;    /* linear ramp width for smooth paragraph-boundary exit (>= 1) */
     float   bias_start            = 2.0f;   /* starting additive logit boost when triggered */
     float   bias_max              = 15.0f;  /* maximum soft logit boost before full-progress force_close */
+    /* Optional HATS Phase 2 turn-adaptive force_close budget overrides (-1 = unset / inherit base,
+     * preserving 100% bit-exact legacy flat budgets on existing v1/v2 bundles). */
+    int32_t diag_max_think_tokens         = -1; /* when tool_had_error == 1 (e.g. r_diag = 3584) */
+    int32_t routine_max_think_tokens      = -1; /* when last_role_is_tool && !tool_had_error (e.g. r_routine = 1536) */
+    int32_t diag_reserve_output_tokens    = -1; /* optional reserve_output_tokens override when tool_had_error == 1 */
+    int32_t routine_reserve_output_tokens = -1; /* optional reserve_output_tokens override on routine tool turns */
+    int32_t diag_min_think_tokens         = -1; /* optional min_think_tokens floor override when tool_had_error == 1 */
+    int32_t routine_min_think_tokens      = -1; /* optional min_think_tokens floor override on routine tool turns */
+
+    bool has_turn_adaptive() const {
+        return diag_max_think_tokens >= 0 || routine_max_think_tokens >= 0 ||
+               diag_reserve_output_tokens >= 0 || routine_reserve_output_tokens >= 0 ||
+               diag_min_think_tokens >= 0 || routine_min_think_tokens >= 0;
+    }
+
+    CastThinkExitConfig resolved_for_turn_ctx(uint8_t turn_ctx,
+                                              const char** out_bucket = nullptr) const {
+        CastThinkExitConfig eff = *this;
+        const bool tool_err  = (turn_ctx & kCastTurnCtxToolHadError) != 0u;
+        const bool last_tool = (turn_ctx & kCastTurnCtxLastRoleTool) != 0u;
+        if (tool_err) {
+            if (out_bucket) *out_bucket = "diag";
+            if (diag_max_think_tokens >= 0)         eff.max_think_tokens      = diag_max_think_tokens;
+            if (diag_reserve_output_tokens >= 0)    eff.reserve_output_tokens = diag_reserve_output_tokens;
+            if (diag_min_think_tokens >= 0)         eff.min_think_tokens      = diag_min_think_tokens;
+            else if (diag_max_think_tokens > 0 && eff.min_think_tokens > eff.max_think_tokens)
+                eff.min_think_tokens = eff.max_think_tokens;
+        } else if (last_tool) {
+            if (out_bucket) *out_bucket = "routine";
+            if (routine_max_think_tokens >= 0)      eff.max_think_tokens      = routine_max_think_tokens;
+            if (routine_reserve_output_tokens >= 0) eff.reserve_output_tokens = routine_reserve_output_tokens;
+            if (routine_min_think_tokens >= 0)      eff.min_think_tokens      = routine_min_think_tokens;
+            else if (routine_max_think_tokens > 0 && eff.min_think_tokens > eff.max_think_tokens)
+                eff.min_think_tokens = eff.max_think_tokens;
+        } else {
+            if (out_bucket) *out_bucket = "default";
+        }
+        return eff;
+    }
 
     void sanitize() {
         auto norm_seq = [](int32_t* tok, int32_t* seq, int32_t* len) {
@@ -252,6 +300,12 @@ struct CastThinkExitConfig {
         if (ramp_tokens < 1) ramp_tokens = 1;
         if (!std::isfinite(bias_start) || bias_start < 0.0f) bias_start = 0.0f;
         if (!std::isfinite(bias_max) || bias_max < bias_start) bias_max = bias_start;
+        if (diag_max_think_tokens < -1)         diag_max_think_tokens = -1;
+        if (routine_max_think_tokens < -1)      routine_max_think_tokens = -1;
+        if (diag_reserve_output_tokens < -1)    diag_reserve_output_tokens = -1;
+        if (routine_reserve_output_tokens < -1) routine_reserve_output_tokens = -1;
+        if (diag_min_think_tokens < -1)         diag_min_think_tokens = -1;
+        if (routine_min_think_tokens < -1)      routine_min_think_tokens = -1;
     }
 };
 
@@ -337,6 +391,14 @@ struct ControlVector {
     std::map<std::string, CastThinkExitConfig> cast_think_exit_by_effort; /* optional low/medium/high/xhigh overrides */
     std::vector<int>                 cast_ttc_route_n;            /* optional per-route TTC branch counts [n_routes], each 1..16 */
     std::vector<TtcMode>             cast_ttc_route_mode;         /* optional per-route TTC mode overrides [n_routes] */
+    /* HATS Phase 2 extensions (all default false/0/empty -> 100% bit-exact on existing v1/v2 bundles). */
+    bool                             cast_has_route_ctx_masks = false;
+    std::vector<uint8_t>             cast_route_ctx_required;     /* [n_routes], 4-bit required CastTurnContext mask */
+    std::vector<uint8_t>             cast_route_ctx_forbidden;    /* [n_routes], 4-bit forbidden CastTurnContext mask */
+    bool                             cast_factorized_output_route = false; /* decouple THINK_ROUTE & OUTPUT_ROUTE */
+    uint16_t                         cast_think_route_mask  = 0;  /* bitmask of routes competing in THINK head */
+    uint16_t                         cast_output_route_mask = 0;  /* bitmask of routes competing in OUTPUT head */
+    float                            cast_output_min_margin = -1.0f; /* < 0 => inherit cast_min_margin */
 
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
     bool has_condition() const {
@@ -766,6 +828,12 @@ struct CastDevice {
     const float*   router = nullptr;
     const int32_t* rmap = nullptr;
     int32_t*       seq_route = nullptr;
+    int32_t*       seq_out_route = nullptr; /* non-null only when cast_factorized_output_route == true */
+    /* Total int32 elements addressable from `seq_route` (exported in low 32 bits of
+     * `RadControlVector::cast_max_slots`). Legacy non-factorized bundles stay `256 + 4096`;
+     * factorized bundles extend past `seq_out_route + fact_meta[16]` while `rad_block_hc.h` and
+     * all kernels clamp per-token routing `tok_cap` to `HC_CAST_PER_TOK_CAP = 4096`. */
+    int64_t        seq_total_elems = kCastMaxSeqSlots + kCastPerTokCap;
     float*         ood_dist = nullptr;
     float*         gate_state = nullptr;
     float*         gate_scores = nullptr;
@@ -773,6 +841,65 @@ struct CastDevice {
     const float*   gate_tbl = nullptr;
     int64_t        bytes = 0;
 };
+
+/* Pending per-card persisted OUTPUT_ROUTE upload staged by d_cast_on_rows on warm tool turns. */
+struct CastOutRouteSeed {
+    int32_t  card      = -1;
+    uint64_t seq       = 0;
+    int32_t  out_route = -1;
+};
+
+/* Bounded O(1) LRU cache mapping `cast_last_user_hash -> packed OUTPUT_ROUTE` so multi-turn
+ * tool-calling sessions preserve the user turn's OUTPUT register route (e.g., prose_de) across
+ * subsequent role:tool turns with 0 extra prefill compute and 100% KV prefix-cache preservation. */
+class CastOutRouteCache {
+public:
+    explicit CastOutRouteCache(size_t cap = kCastOutRouteCacheCap) : cap_(cap > 0 ? cap : 1) {}
+
+    bool get(uint64_t key, int32_t* out_val) {
+        if (key == 0) return false;
+        auto it = map_.find(key);
+        if (it == map_.end()) return false;
+        lru_.splice(lru_.begin(), lru_, it->second);
+        if (out_val) *out_val = it->second->second;
+        return true;
+    }
+
+    void put(uint64_t key, int32_t val) {
+        if (key == 0) return;
+        auto it = map_.find(key);
+        if (it != map_.end()) {
+            it->second->second = val;
+            lru_.splice(lru_.begin(), lru_, it->second);
+            return;
+        }
+        if (lru_.size() >= cap_) {
+            const uint64_t old_k = lru_.back().first;
+            lru_.pop_back();
+            map_.erase(old_k);
+        }
+        lru_.emplace_front(key, val);
+        map_[key] = lru_.begin();
+    }
+
+    void clear() {
+        map_.clear();
+        lru_.clear();
+    }
+
+    size_t size() const { return map_.size(); }
+    size_t capacity() const { return cap_; }
+
+private:
+    size_t cap_;
+    std::list<std::pair<uint64_t, int32_t>> lru_;
+    std::unordered_map<uint64_t, std::list<std::pair<uint64_t, int32_t>>::iterator> map_;
+};
+
+/* Bounded O(min(len, 64 KiB)) deterministic detector for error indicators inside a tool-result
+ * text payload (non-zero exit codes, stack traces/tracebacks, compiler/runtime Error: headers,
+ * test runner FAILED summaries, edit/patch mismatches). Zero regex / zero heap allocation. */
+bool cast_tool_output_has_error(std::string_view text);
 
 /* Commit-only Leaky-PID host update: advances committed (I, e_prev) state for sequence slot `card`
  * ONLY across the `n_committed_rows` rows that were actually accepted (`0..so.accepted[i]` on verify).

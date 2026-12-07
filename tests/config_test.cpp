@@ -810,6 +810,10 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
 #ifdef RAD_OMNI_ONLY
         { "--omni-defaults", { "false" } },
         { "--defer-think-grammar", { "false" } },
+        { "--hats-think-exit-diag-max", { "3584" } },
+        { "--hats-think-exit-routine-max", { "1536" } },
+        { "--hats-think-exit-diag-reserve", { "1024" } },
+        { "--hats-think-exit-routine-reserve", { "2048" } },
 #endif
         { "--lpm-sibling-window", { "16" } },
         { "--msg-boundary-ckpt", { "on" } },

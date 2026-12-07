@@ -136,16 +136,99 @@ __global__ void bw_hc_project_apply_kernel(void* h, bw::TensorView hv_t,
 
 /* ================================================================== hc_cast_route */
 
-__device__ __forceinline__ bool bw_row_writes_slot(int32_t flag, int max_slots, int* out_slot) {
+__device__ __forceinline__ bool bw_row_writes_think(int32_t flag, int seq_slots, int* out_slot) {
     const bool per_tok = (flag & 0x10) != 0;
     const int ph = flag & 0xF;
     if (!per_tok && ph != 1 && ph != 5 && ph != 6) return false;
     if (per_tok && ph == 0) return false;
-    const int slot = (flag >> 8) & 0xFFF;
+    const int slot = (flag >> 8) & 0xFF;
     const bool ws = (!per_tok || ph == 1 || ph == 5) &&
-                    slot >= 0 && slot < max_slots && (!per_tok || slot < 256);
+                    slot >= 0 && slot < seq_slots && (!per_tok || slot < 256);
     if (out_slot) *out_slot = slot;
     return ws;
+}
+
+__device__ __forceinline__ bool bw_row_writes_out(int32_t flag, int out_slots, int* out_slot) {
+    if ((flag & 0x40) == 0 || out_slots <= 0) return false;
+    const bool per_tok = (flag & 0x10) != 0;
+    const bool also_out = (flag & 0x80) != 0;
+    const int ph = flag & 0xF;
+    const bool is_out_only = (ph == 7) && !per_tok;
+    if (!is_out_only && !(also_out && (ph == 1 || ph == 5 || ph == 6))) return false;
+    const int slot = (flag >> 8) & 0xFF;
+    if (out_slot) *out_slot = slot;
+    return slot >= 0 && slot < out_slots;
+}
+
+__device__ __forceinline__ int32_t bw_cast_select_route(const double* s_scores, int n_routes,
+                                                        const float* bias, int has_meta,
+                                                        uint32_t head_mask, uint32_t ctx_bits,
+                                                        float min_margin, float soft_margin,
+                                                        float top2_min_score) {
+    int best1_r = -1, best2_r = -1, n_elig = 0;
+    double best1_s = -1e30, best2_s = -1e30, best3_s = -1e30;
+    for (int c = 0; c < n_routes && c < 16; ++c) {
+        if (((head_mask >> c) & 1u) == 0u) continue;
+        if (has_meta) {
+            const uint32_t meta = static_cast<uint32_t>(static_cast<int>(bias[n_routes + c]));
+            const uint32_t req  = (meta >> 16) & 0xFu;
+            const uint32_t forb = (meta >> 20) & 0xFu;
+            if (((ctx_bits & req) != req) || ((ctx_bits & forb) != 0u)) continue;
+        }
+        ++n_elig;
+        const double sc = s_scores[c];
+        if (sc > best1_s) {
+            best3_s = best2_s;
+            best2_s = best1_s; best2_r = best1_r;
+            best1_s = sc;      best1_r = c;
+        } else if (sc > best2_s) {
+            best3_s = best2_s;
+            best2_s = sc;      best2_r = c;
+        } else if (sc > best3_s) {
+            best3_s = sc;
+        }
+    }
+    if (n_elig <= 0 || best1_r < 0) return -1;
+    bool top2_active = false;
+    if (has_meta && top2_min_score > 0.0f && n_elig >= 2 && best2_r >= 0 &&
+        best2_s >= static_cast<double>(top2_min_score)) {
+        const uint32_t cmask = static_cast<uint32_t>(static_cast<int>(bias[n_routes + best1_r])) & 0xFFFFu;
+        top2_active = ((cmask >> best2_r) & 1u) != 0;
+    }
+    const double margin = (n_elig == 1)
+        ? 1e9
+        : (top2_active
+            ? ((n_elig >= 3) ? (best1_s - best3_s) : best1_s)
+            : (best1_s - best2_s));
+    int best = best1_r;
+    if (n_elig > 1 && margin < static_cast<double>(min_margin)) best = -1;
+    if (best < 0) return -1;
+    double w1 = 1.0;
+    int cq = 0;
+    if (soft_margin > 0.0f && n_routes > 1) {
+        double conf = (n_elig == 1) ? 1.0 : (margin / static_cast<double>(soft_margin));
+        if (conf < 0.25) conf = 0.25;
+        if (conf > 1.0)  conf = 1.0;
+        cq = static_cast<int>(llround(conf * 128.0));
+        if (cq < 32)  cq = 32;
+        if (cq > 128) cq = 128;
+        w1 = static_cast<double>(cq) * (1.0 / 128.0);
+    }
+    int w2_q6 = 0;
+    int r2_pack = 0;
+    if (top2_active) {
+        double denom = best1_s - static_cast<double>(top2_min_score);
+        if (denom < 0.25) denom = 0.25;
+        double ratio = (best2_s - static_cast<double>(top2_min_score)) / denom;
+        if (ratio < 0.0) ratio = 0.0;
+        if (ratio > 1.0) ratio = 1.0;
+        const double w2 = w1 * ratio;
+        w2_q6 = static_cast<int>(llround(w2 * 64.0));
+        if (w2_q6 < 0)  w2_q6 = 0;
+        if (w2_q6 > 64) w2_q6 = 64;
+        if (w2_q6 > 0) r2_pack = best2_r & 0xF;
+    }
+    return (w2_q6 << 17) | (cq << 8) | (r2_pack << 4) | (best & 0xF);
 }
 
 template <int kThreads>
@@ -155,7 +238,8 @@ __global__ void bw_hc_cast_route_kernel(const void* h, bw::TensorView hv_t,
                                         int32_t* sr, int32_t* tr, int64_t tok_cap,
                                         float* ood_out, int64_t ood_cap,
                                         int64_t rows, int64_t n, int64_t hc,
-                                        int n_routes, int max_slots,
+                                        int n_routes, int seq_slots, int total_seq_elems,
+                                        int has_meta,
                                         float min_margin, float soft_margin, float top2_min_score,
                                         int ood_rank, int ood_whiten, int full_stream) {
     const int64_t r = static_cast<int64_t>(blockIdx.x);
@@ -163,25 +247,50 @@ __global__ void bw_hc_cast_route_kernel(const void* h, bw::TensorView hv_t,
 
     const int32_t flag = static_cast<int32_t>(bw::ld_int(onv.dtype, on, bw::offlin(onv, r)));
     const bool per_tok = (flag & 0x10) != 0;
+    const uint32_t turn_ctx = (static_cast<uint32_t>(flag) >> 16) & 0xFu;
     const int ph = flag & 0xF;
-    if (!per_tok && ph != 1 && ph != 5 && ph != 6) return;
+
+    const int32_t* fmeta = ((flag & 0x40) != 0 && total_seq_elems >= 16)
+                               ? (sr + (total_seq_elems - 16)) : nullptr;
+    const bool fact_hdr_ok = (fmeta != nullptr && fmeta[0] == 0x48415432);
+    const int out_slots = fact_hdr_ok ? fmeta[4] : 0;
+    int32_t* sr_out = (fact_hdr_ok && out_slots > 0 && out_slots <= total_seq_elems - 16)
+                          ? (sr + (total_seq_elems - 16 - out_slots)) : nullptr;
+    const bool fact_mode = (sr_out != nullptr);
+    const int eff_seq_slots = sr_out
+                                  ? ((seq_slots < total_seq_elems - 16 - out_slots)
+                                         ? seq_slots : (total_seq_elems - 16 - out_slots))
+                                  : seq_slots;
+    const bool is_out_only = (ph == 7) && !per_tok && fact_mode;
+    if (!per_tok && ph != 1 && ph != 5 && ph != 6 && !is_out_only) return;
     if (per_tok && ph == 0) return;
 
-    int slot = 0;
+    int slot = (flag >> 8) & 0xFF;
     const bool write_tok  = per_tok && (tr != nullptr) && (r < tok_cap);
-    bool       write_slot = bw_row_writes_slot(flag, max_slots, &slot);
-    /* Enforce libref's deterministic "last row wins" rule when multiple rows target one slot. */
+    bool       write_slot = !is_out_only && bw_row_writes_think(flag, eff_seq_slots, &slot);
+    bool       write_out  = fact_mode && bw_row_writes_out(flag, out_slots, &slot);
+    /* Enforce libref's deterministic "last row wins" rule independently for THINK and OUTPUT slots. */
     if (write_slot) {
         for (int64_t r2 = r + 1; r2 < rows; ++r2) {
             const int32_t f2 = static_cast<int32_t>(bw::ld_int(onv.dtype, on, bw::offlin(onv, r2)));
             int s2 = -1;
-            if (bw_row_writes_slot(f2, max_slots, &s2) && s2 == slot) {
+            if (bw_row_writes_think(f2, eff_seq_slots, &s2) && s2 == slot) {
                 write_slot = false;
                 break;
             }
         }
     }
-    if (!write_tok && !write_slot) return;
+    if (write_out) {
+        for (int64_t r2 = r + 1; r2 < rows; ++r2) {
+            const int32_t f2 = static_cast<int32_t>(bw::ld_int(onv.dtype, on, bw::offlin(onv, r2)));
+            int s2 = -1;
+            if (bw_row_writes_out(f2, out_slots, &s2) && s2 == slot) {
+                write_out = false;
+                break;
+            }
+        }
+    }
+    if (!write_tok && !write_slot && !write_out) return;
 
     const int64_t hn = hc * n;
     const int64_t rw = full_stream ? hn : n;
@@ -246,8 +355,9 @@ __global__ void bw_hc_cast_route_kernel(const void* h, bw::TensorView hv_t,
         }
         if (tau_ood > 0.0 && d_ood > tau_ood) {
             if (threadIdx.x == 0) {
-                if (write_tok)  tr[r]    = -1;
-                if (write_slot) sr[slot] = -1;
+                if (write_tok)  tr[r]        = -1;
+                if (write_slot) sr[slot]     = -1;
+                if (write_out)  sr_out[slot] = -1;
             }
             return;
         }
@@ -267,64 +377,21 @@ __global__ void bw_hc_cast_route_kernel(const void* h, bw::TensorView hv_t,
     __syncthreads();
 
     if (threadIdx.x == 0) {
-        int best1_r = -1, best2_r = -1;
-        double best1_s = -1e30, best2_s = -1e30, best3_s = -1e30;
-        for (int c = 0; c < n_routes; ++c) {
-            const double sc = s_scores[c];
-            if (sc > best1_s) {
-                best3_s = best2_s;
-                best2_s = best1_s; best2_r = best1_r;
-                best1_s = sc;      best1_r = c;
-            } else if (sc > best2_s) {
-                best3_s = best2_s;
-                best2_s = sc;      best2_r = c;
-            } else if (sc > best3_s) {
-                best3_s = sc;
-            }
+        if (write_tok || write_slot) {
+            const uint32_t tmask = fact_mode ? (static_cast<uint32_t>(fmeta[1]) & 0xFFFFu) : 0xFFFFu;
+            const int32_t out_val = bw_cast_select_route(
+                s_scores, n_routes, bias, has_meta, tmask, turn_ctx,
+                min_margin, soft_margin, top2_min_score);
+            if (write_tok)  tr[r]    = out_val;
+            if (write_slot) sr[slot] = out_val;
         }
-        bool top2_active = false;
-        if (top2_min_score > 0.0f && n_routes >= 2 && best1_r >= 0 && best2_r >= 0 &&
-            best2_s >= static_cast<double>(top2_min_score)) {
-            const uint32_t cmask = static_cast<uint32_t>(static_cast<int>(bias[n_routes + best1_r]));
-            top2_active = ((cmask >> best2_r) & 1u) != 0;
+        if (write_out) {
+            const uint32_t omask = static_cast<uint32_t>(fmeta[2]) & 0xFFFFu;
+            const float out_mm   = (fmeta[3] >= 0) ? __int_as_float(fmeta[3]) : min_margin;
+            sr_out[slot] = bw_cast_select_route(
+                s_scores, n_routes, bias, has_meta, omask, 0u,
+                out_mm, soft_margin, top2_min_score);
         }
-        const double margin = top2_active
-            ? ((n_routes >= 3) ? (best1_s - best3_s) : best1_s)
-            : (best1_s - best2_s);
-        int best = best1_r;
-        if (n_routes > 1 && margin < static_cast<double>(min_margin)) best = -1;
-        int32_t out_val = best;
-        if (best >= 0) {
-            double w1 = 1.0;
-            int cq = 0;
-            if (soft_margin > 0.0f && n_routes > 1) {
-                double conf = margin / static_cast<double>(soft_margin);
-                if (conf < 0.25) conf = 0.25;
-                if (conf > 1.0)  conf = 1.0;
-                /* Use llround (round half away from zero) matching libref/ref_hc.cpp:544. */
-                cq = static_cast<int>(llround(conf * 128.0));
-                if (cq < 32)  cq = 32;
-                if (cq > 128) cq = 128;
-                w1 = static_cast<double>(cq) * (1.0 / 128.0);
-            }
-            int w2_q6 = 0;
-            int r2_pack = 0;
-            if (top2_active) {
-                double denom = best1_s - static_cast<double>(top2_min_score);
-                if (denom < 0.25) denom = 0.25;
-                double ratio = (best2_s - static_cast<double>(top2_min_score)) / denom;
-                if (ratio < 0.0) ratio = 0.0;
-                if (ratio > 1.0) ratio = 1.0;
-                const double w2 = w1 * ratio;
-                w2_q6 = static_cast<int>(llround(w2 * 64.0));
-                if (w2_q6 < 0)  w2_q6 = 0;
-                if (w2_q6 > 64) w2_q6 = 64;
-                if (w2_q6 > 0) r2_pack = best2_r & 0xF;
-            }
-            out_val = (w2_q6 << 17) | (cq << 8) | (r2_pack << 4) | (best & 0xF);
-        }
-        if (write_tok)  tr[r]    = out_val;
-        if (write_slot) sr[slot] = out_val;
     }
 }
 
@@ -468,7 +535,7 @@ __global__ void bw_hc_cast_add_kernel(void* h, bw::TensorView hv_t,
                                       const int32_t* tr, int64_t tok_cap,
                                       const float* gate_u, const float* gate_tbl, int has_gates,
                                       int64_t rows, int64_t n, int64_t hc,
-                                      int n_routes, int n_experts, int max_slots,
+                                      int n_routes, int n_experts, int seq_slots, int total_seq_elems,
                                       int post_router, int inject_mode, float target_proj,
                                       int layer_idx, int n_gates, int per_stream) {
     const int64_t k = static_cast<int64_t>(blockIdx.x);
@@ -496,8 +563,22 @@ __global__ void bw_hc_cast_add_kernel(void* h, bw::TensorView hv_t,
         if (per_tok) {
             if (tr && r < tok_cap) sr_val = tr[r];
         } else {
-            const int slot = (flag >> 8) & 0xFFF;
-            if (slot >= 0 && slot < max_slots) sr_val = sr[slot];
+            const int slot = (flag >> 8) & 0xFF;
+            const int32_t* fmeta = ((flag & 0x40) != 0 && total_seq_elems >= 16)
+                                       ? (sr + (total_seq_elems - 16)) : nullptr;
+            const bool fact_hdr_ok = (fmeta != nullptr && fmeta[0] == 0x48415432);
+            const int out_slots = fact_hdr_ok ? fmeta[4] : 0;
+            const int32_t* sr_out = (fact_hdr_ok && out_slots > 0 && out_slots <= total_seq_elems - 16)
+                                        ? (sr + (total_seq_elems - 16 - out_slots)) : nullptr;
+            if (eff_phase == 4 && sr_out != nullptr) {
+                if (slot >= 0 && slot < out_slots) sr_val = sr_out[slot];
+            } else {
+                const int eff_seq_slots = sr_out
+                                              ? ((seq_slots < total_seq_elems - 16 - out_slots)
+                                                     ? seq_slots : (total_seq_elems - 16 - out_slots))
+                                              : seq_slots;
+                if (slot >= 0 && slot < eff_seq_slots) sr_val = sr[slot];
+            }
         }
         if (sr_val >= 0) {
             const int r1 = sr_val & 0xF;
@@ -702,7 +783,7 @@ __global__ void bw_hc_tgate_pid_kernel(const float* tbl,
 
     for (int64_t r = 0; r < rows; ++r) {
         const int32_t flag = static_cast<int32_t>(bw::ld_int(onv.dtype, on, bw::offlin(onv, r)));
-        const int row_slot = (flag >> 8) & 0xFFF;
+        const int row_slot = (flag >> 8) & 0xFF;
         if (row_slot != slot) continue;
         const float sc = sc_out[r * n_gates + k];
         if (!isfinite(sc) || k >= active_k) {
@@ -842,13 +923,17 @@ extern "C" int bw_rad_hc_cast_route(const RadArgs* a, RadStream s) {
     int32_t* sr = static_cast<int32_t*>(seq->data);
     int32_t* tr = nullptr;
     int64_t tok_cap = 0;
+    int seq_slots = max_slots;
     if (tok) {
         tr = static_cast<int32_t*>(tok->data);
         tok_cap = (tok->rank >= 1 && tok->shape[0] > 0) ? tok->shape[0] : 0;
+        if (seq_slots > 256) seq_slots = 256;
     } else if (max_slots > 256) {
         tr = sr + 256;
-        tok_cap = max_slots - 256;
+        tok_cap = (max_slots - 256 < 4096) ? (max_slots - 256) : 4096;
+        seq_slots = 256;
     }
+    const int has_meta = (rad_tensor_numel(rtbl) >= (1 + n_routes) * rw + 2 * n_routes) ? 1 : 0;
 
     bw::drain_stale_error("bw_hc_cast_route");
     constexpr int kT = 256;
@@ -856,7 +941,7 @@ extern "C" int bw_rad_hc_cast_route(const RadArgs* a, RadStream s) {
         h->data, bw::make_view(h), static_cast<const float*>(rtbl->data),
         on->data, bw::make_view(on), sr, tr, tok_cap,
         ood ? static_cast<float*>(ood->data) : nullptr, ood ? rad_tensor_numel(ood) : 0,
-        rows, n, hc, n_routes, max_slots, min_margin, soft_margin, top2_min_score,
+        rows, n, hc, n_routes, seq_slots, max_slots, has_meta, min_margin, soft_margin, top2_min_score,
         ood_rank, ood_whiten, full_stream);
     return bw::check_cuda(cudaGetLastError());
 }
@@ -897,12 +982,15 @@ extern "C" int bw_rad_hc_cast_add(const RadArgs* a, RadStream s) {
     const int32_t* sr = static_cast<const int32_t*>(seq->data);
     const int32_t* tr = nullptr;
     int64_t tok_cap = 0;
+    int seq_slots = max_slots;
     if (tok) {
         tr = static_cast<const int32_t*>(tok->data);
         tok_cap = (tok->rank >= 1 && tok->shape[0] > 0) ? tok->shape[0] : 0;
+        if (seq_slots > 256) seq_slots = 256;
     } else if (max_slots > 256) {
         tr = sr + 256;
-        tok_cap = max_slots - 256;
+        tok_cap = (max_slots - 256 < 4096) ? (max_slots - 256) : 4096;
+        seq_slots = 256;
     }
     const int has_gates = (n_gates > 0 && gu && gt) ? 1 : 0;
     if (has_gates && rad_tensor_numel(gu) < rows * n_gates) return RAD_E_SHAPE;
@@ -915,7 +1003,7 @@ extern "C" int bw_rad_hc_cast_add(const RadArgs* a, RadStream s) {
         sr, on->data, bw::make_view(on), tr, tok_cap,
         has_gates ? static_cast<const float*>(gu->data) : nullptr,
         has_gates ? static_cast<const float*>(gt->data) : nullptr,
-        has_gates, rows, n, hc, n_routes, n_experts, max_slots,
+        has_gates, rows, n, hc, n_routes, n_experts, seq_slots, max_slots,
         post_router, inject_mode, target_proj, layer_idx, n_gates, per_stream ? 1 : 0);
     return bw::check_cuda(cudaGetLastError());
 }

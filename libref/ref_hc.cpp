@@ -397,6 +397,83 @@ int ref_hc_project(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+static inline float ref_i32_bits_to_f32(int32_t bits) {
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static inline int32_t ref_cast_select_route(const double* scores, int n_routes,
+                                            const float* bias, bool has_meta,
+                                            uint32_t head_mask, uint32_t ctx_bits,
+                                            float min_margin, float soft_margin,
+                                            float top2_min_score) {
+    int best1_r = -1, best2_r = -1, n_elig = 0;
+    double best1_s = -1e30, best2_s = -1e30, best3_s = -1e30;
+    for (int c = 0; c < n_routes; ++c) {
+        if (((head_mask >> c) & 1u) == 0u) continue;
+        if (has_meta) {
+            const uint32_t meta = (uint32_t)(int)bias[n_routes + c];
+            const uint32_t req  = (meta >> 16) & 0xFu;
+            const uint32_t forb = (meta >> 20) & 0xFu;
+            if (((ctx_bits & req) != req) || ((ctx_bits & forb) != 0u)) continue;
+        }
+        ++n_elig;
+        const double sc = scores[c];
+        if (sc > best1_s) {
+            best3_s = best2_s;
+            best2_s = best1_s; best2_r = best1_r;
+            best1_s = sc;      best1_r = c;
+        } else if (sc > best2_s) {
+            best3_s = best2_s;
+            best2_s = sc;      best2_r = c;
+        } else if (sc > best3_s) {
+            best3_s = sc;
+        }
+    }
+    if (n_elig <= 0 || best1_r < 0) return -1;
+    bool top2_active = false;
+    if (has_meta && top2_min_score > 0.0f && n_elig >= 2 && best2_r >= 0 &&
+        best2_s >= (double)top2_min_score) {
+        const uint32_t cmask = ((uint32_t)(int)bias[n_routes + best1_r]) & 0xFFFFu;
+        top2_active = ((cmask >> best2_r) & 1u) != 0;
+    }
+    const double margin = (n_elig == 1)
+        ? 1e9
+        : (top2_active
+            ? ((n_elig >= 3) ? (best1_s - best3_s) : (best1_s - 0.0))
+            : (best1_s - best2_s));
+    int best = best1_r;
+    if (n_elig > 1 && margin < (double)min_margin) best = -1;
+    if (best < 0) return -1;
+    double w1 = 1.0;
+    int cq = 0;
+    if (soft_margin > 0.0f && n_routes > 1) {
+        double conf = (n_elig == 1) ? 1.0 : (margin / (double)soft_margin);
+        if (conf < 0.25) conf = 0.25;
+        if (conf > 1.0)  conf = 1.0;
+        cq = (int)std::llround(conf * 128.0);
+        if (cq < 32)  cq = 32;
+        if (cq > 128) cq = 128;
+        w1 = (double)cq * (1.0 / 128.0);
+    }
+    int w2_q6 = 0;
+    int r2_pack = 0;
+    if (top2_active) {
+        double denom = best1_s - (double)top2_min_score;
+        if (denom < 0.25) denom = 0.25;
+        double ratio = (best2_s - (double)top2_min_score) / denom;
+        if (ratio < 0.0) ratio = 0.0;
+        if (ratio > 1.0) ratio = 1.0;
+        const double w2 = w1 * ratio;
+        w2_q6 = (int)std::llround(w2 * 64.0);
+        if (w2_q6 < 0)  w2_q6 = 0;
+        if (w2_q6 > 64) w2_q6 = 64;
+        if (w2_q6 > 0) r2_pack = best2_r & 0xF;
+    }
+    return (w2_q6 << 17) | (cq << 8) | (r2_pack << 4) | (best & 0xF);
+}
+
 int ref_hc_cast_route(const RadArgs* a, RadStream) {
     if (!have(a, 4)) return RAD_E_INVAL;
     const RadTensor* h    = &a->t[0];
@@ -432,6 +509,7 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
     if (rows <= 0 || numel(on) < rows || numel(seq) < max_slots || numel(rtbl) < rtbl_need)
         return RAD_E_SHAPE;
     const float* rt = (const float*)rtbl->data;
+    const bool has_meta = (numel(rtbl) >= (1 + n_routes) * rw + 2 * n_routes);
     int32_t* sr = (int32_t*)seq->data;
     const RadTensor* tok = (a->n_t > 4 && a->t[4].data) ? &a->t[4] : nullptr;
     if (tok && tok->dtype != RAD_I32) return RAD_E_DTYPE;
@@ -444,9 +522,22 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
         if (seq_slots > 256) seq_slots = 256;
     } else if (max_slots > 256) {
         tr = sr + 256;
-        tok_cap = max_slots - 256;
+        tok_cap = std::min<int64_t>(4096, max_slots - 256);
         seq_slots = 256;
     }
+    const int32_t* fmeta = (max_slots >= 16) ? (sr + (max_slots - 16)) : nullptr;
+    const bool fact_hdr_ok = (fmeta != nullptr && fmeta[0] == 0x48415432);
+    const int out_slots = fact_hdr_ok ? fmeta[4] : 0;
+    int32_t* sr_out = (fact_hdr_ok && out_slots > 0 && out_slots <= max_slots - 16)
+                          ? (sr + (max_slots - 16 - out_slots))
+                          : nullptr;
+    if (sr_out) {
+        const int64_t non_out = max_slots - 16 - out_slots;
+        if (seq_slots > non_out) seq_slots = non_out;
+    }
+    const uint32_t think_head_mask  = fact_hdr_ok ? ((uint32_t)fmeta[1] & 0xFFFFu) : 0xFFFFu;
+    const uint32_t output_head_mask = fact_hdr_ok ? ((uint32_t)fmeta[2] & 0xFFFFu) : 0xFFFFu;
+    const float    out_min_margin   = (fact_hdr_ok && fmeta[3] >= 0) ? ref_i32_bits_to_f32(fmeta[3]) : min_margin;
     const RadTensor* ood_t = (a->n_t > 5 && a->t[5].data) ? &a->t[5] : nullptr;
     if (ood_t && ood_t->dtype != RAD_F32) return RAD_E_DTYPE;
     float* ood_out = ood_t ? (float*)ood_t->data : nullptr;
@@ -454,14 +545,20 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
     for (int64_t r = 0; r < rows; ++r) {
         const int32_t flag = (int32_t)ld_int(on->dtype, on->data, offlin(on, r));
         const bool per_tok = (flag & 0x10) != 0;
+        const bool fact_mode = (flag & 0x40) != 0 && sr_out != nullptr;
+        const bool route_also_out = (flag & 0x80) != 0;
+        const uint32_t turn_ctx = ((uint32_t)flag >> 16) & 0xFu;
         const int ph = flag & 0xF;
-        if (!per_tok && ph != 1 && ph != 5 && ph != 6) continue;
+        const bool is_out_only = (ph == 7) && !per_tok && fact_mode;
+        if (!per_tok && ph != 1 && ph != 5 && ph != 6 && !is_out_only) continue;
         if (per_tok && ph == 0) continue;
-        const int slot = (flag >> 8) & 0xFFF;
+        const int slot = (flag >> 8) & 0xFF;
         const bool write_tok  = per_tok && tr != nullptr && r < tok_cap;
-        const bool write_slot = (!per_tok || ph == 1 || ph == 5) &&
+        const bool write_slot = !is_out_only && (!per_tok || ph == 1 || ph == 5) &&
                                 slot >= 0 && slot < seq_slots && (!per_tok || slot < 256);
-        if (!write_tok && !write_slot) continue;
+        const bool write_out  = fact_mode && slot >= 0 && slot < out_slots &&
+                                (is_out_only || (route_also_out && (ph == 1 || ph == 5 || ph == 6)));
+        if (!write_tok && !write_slot && !write_out) continue;
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
         std::vector<double> mean_h((size_t)rw, 0.0);
         double ss = 0.0;
@@ -517,80 +614,36 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
             const double d_ood = std::sqrt(rem > 0.0 ? rem : 0.0);
             if (write_slot && ood_out && slot < ood_cap) ood_out[slot] = (float)d_ood;
             if (tau_ood > 0.0 && d_ood > tau_ood) {
-                if (write_tok)  tr[r]    = -1;
-                if (write_slot) sr[slot] = -1;
+                if (write_tok)  tr[r]        = -1;
+                if (write_slot) sr[slot]     = -1;
+                if (write_out)  sr_out[slot] = -1;
                 continue;
             }
         }
         const float* bias = rt + (1 + n_routes) * rw;
-        int best1_r = -1, best2_r = -1;
-        double best1_s = -1e30, best2_s = -1e30, best3_s = -1e30;
+        double scores[16];
         for (int c = 0; c < n_routes; ++c) {
             const float* wc = rt + (1 + c) * rw;
             double acc = 0.0;
             for (int64_t j = 0; j < rw; ++j) acc += mean_h[(size_t)j] * (double)wc[j];
-            const double sc = (double)bias[c] + acc * inv_norm;
-            if (sc > best1_s) {
-                best3_s = best2_s;
-                best2_s = best1_s; best2_r = best1_r;
-                best1_s = sc;      best1_r = c;
-            } else if (sc > best2_s) {
-                best3_s = best2_s;
-                best2_s = sc;      best2_r = c;
-            } else if (sc > best3_s) {
-                best3_s = sc;
-            }
+            scores[c] = (double)bias[c] + acc * inv_norm;
         }
-        bool top2_active = false;
-        if (top2_min_score > 0.0f && n_routes >= 2 && best1_r >= 0 && best2_r >= 0 &&
-            best2_s >= (double)top2_min_score) {
-            const uint32_t cmask = (uint32_t)(int)bias[n_routes + best1_r];
-            top2_active = ((cmask >> best2_r) & 1u) != 0;
+        if (write_tok || write_slot) {
+            const int32_t out_val = ref_cast_select_route(
+                scores, (int)n_routes, bias, has_meta,
+                fact_mode ? think_head_mask : 0xFFFFu, turn_ctx,
+                min_margin, soft_margin, top2_min_score);
+            if (write_tok)  tr[r]    = out_val;
+            if (write_slot) sr[slot] = out_val;
         }
-        const double margin = top2_active
-            ? ((n_routes >= 3) ? (best1_s - best3_s) : (best1_s - 0.0))
-            : (best1_s - best2_s);
-        int best = best1_r;
-        if (n_routes > 1 && margin < (double)min_margin) best = -1;
-        int32_t out_val = best;
-        if (best >= 0) {
-            double w1 = 1.0;
-            int cq = 0;
-            if (soft_margin > 0.0f && n_routes > 1) {
-                double conf = margin / (double)soft_margin;
-                if (conf < 0.25) conf = 0.25;
-                if (conf > 1.0)  conf = 1.0;
-                cq = (int)std::llround(conf * 128.0);
-                if (cq < 32)  cq = 32;
-                if (cq > 128) cq = 128;
-                w1 = (double)cq * (1.0 / 128.0);
-            }
-            int w2_q6 = 0;
-            int r2_pack = 0;
-            if (top2_active) {
-                double denom = best1_s - (double)top2_min_score;
-                if (denom < 0.25) denom = 0.25;
-                double ratio = (best2_s - (double)top2_min_score) / denom;
-                if (ratio < 0.0) ratio = 0.0;
-                if (ratio > 1.0) ratio = 1.0;
-                const double w2 = w1 * ratio;
-                w2_q6 = (int)std::llround(w2 * 64.0);
-                if (w2_q6 < 0)  w2_q6 = 0;
-                if (w2_q6 > 64) w2_q6 = 64;
-                if (w2_q6 > 0) r2_pack = best2_r & 0xF;
-            }
-            out_val = (w2_q6 << 17) | (cq << 8) | (r2_pack << 4) | (best & 0xF);
+        if (write_out) {
+            sr_out[slot] = ref_cast_select_route(
+                scores, (int)n_routes, bias, has_meta,
+                output_head_mask, /*ctx_bits=*/0u,
+                out_min_margin, soft_margin, top2_min_score);
         }
-        if (write_tok)  tr[r]    = out_val;
-        if (write_slot) sr[slot] = out_val;
     }
     return RAD_OK;
-}
-
-static inline float ref_i32_bits_to_f32(int32_t bits) {
-    float f = 0.0f;
-    std::memcpy(&f, &bits, sizeof(f));
-    return f;
 }
 
 static void ref_apply_stream_steer(const RadTensor* h, int64_t hb, int64_t hs,
@@ -743,8 +796,18 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
         if (seq_slots > 256) seq_slots = 256;
     } else if (max_slots > 256) {
         tr = sr + 256;
-        tok_cap = max_slots - 256;
+        tok_cap = std::min<int64_t>(4096, max_slots - 256);
         seq_slots = 256;
+    }
+    const int32_t* fmeta = (max_slots >= 16) ? (sr + (max_slots - 16)) : nullptr;
+    const bool fact_hdr_ok = (fmeta != nullptr && fmeta[0] == 0x48415432);
+    const int out_slots = fact_hdr_ok ? fmeta[4] : 0;
+    const int32_t* sr_out = (fact_hdr_ok && out_slots > 0 && out_slots <= max_slots - 16)
+                                ? (sr + (max_slots - 16 - out_slots))
+                                : nullptr;
+    if (sr_out) {
+        const int64_t non_out = max_slots - 16 - out_slots;
+        if (seq_slots > non_out) seq_slots = non_out;
     }
     const RadTensor* gu_t = (a->n_t > 6 && a->t[6].data) ? &a->t[6] : nullptr;
     const RadTensor* gt_t = (a->n_t > 7 && a->t[7].data) ? &a->t[7] : nullptr;
@@ -770,12 +833,17 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
 
         if (base_phase_ok) {
             const int eff_phase = (phase == 5 || phase == 6 || phase == 8) ? 4 : (phase == 9 ? 2 : phase);
+            const bool use_fact_out = (eff_phase == 4) && !per_tok && ((flag & 0x40) != 0) && sr_out != nullptr;
             int32_t sr_val = -1;
             if (per_tok) {
                 if (tr && r < tok_cap) sr_val = tr[r];
             } else {
-                const int slot = (flag >> 8) & 0xFFF;
-                if (slot >= 0 && slot < seq_slots) sr_val = sr[slot];
+                const int slot = (flag >> 8) & 0xFF;
+                if (use_fact_out) {
+                    if (slot >= 0 && slot < out_slots) sr_val = sr_out[slot];
+                } else {
+                    if (slot >= 0 && slot < seq_slots) sr_val = sr[slot];
+                }
             }
             if (sr_val >= 0) {
                 const int r1 = sr_val & 0xF;
@@ -978,7 +1046,7 @@ int ref_hc_token_gate_eval(const RadArgs* a, RadStream) {
     std::memcpy(local_st.data(), st_in, local_st.size() * sizeof(float));
     for (int64_t r = 0; r < rows; ++r) {
         const int32_t flag = (int32_t)ld_int(on->dtype, on->data, offlin(on, r));
-        const int slot = (flag >> 8) & 0xFFF;
+        const int slot = (flag >> 8) & 0xFF;
         for (int k = 0; k < n_gates; ++k) {
             const float sc = sc_out[r * n_gates + k];
             if (!std::isfinite(sc) || slot < 0 || slot >= max_slots || k >= active_k) {

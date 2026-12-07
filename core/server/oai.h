@@ -174,6 +174,12 @@ struct OaiRequest {
     /* Deterministic Guard 1: tools, tool-role history, or caller grammar/JSON-schema active ->
      * suppress CAST style routing/steering while keeping force_close & auto_refusal active. */
     bool cast_suppress_steer = false;
+    /* HATS Phase 2: 4-bit deterministic CastTurnContext + last role:user turn hash & token offset
+     * (computed once per chat request; 0 / 0 / -1 on completions). */
+    uint8_t  cast_turn_ctx = 0;
+    uint64_t cast_last_user_hash = 0;
+    int32_t  cast_last_user_end_tok = -1;
+    bool     cast_last_role_is_user = false;
     /* The reply parser this request's render produced. Per request, not per server: it binds the
      * model's format to the tools this call sent, so concurrent requests may need different
      * parsers. */
@@ -318,6 +324,7 @@ struct OaiLimits {
     /* --msg-boundary-ckpt: extract bounded chat message-boundary token offsets on /v1/chat/completions
      * for hybrid linear-state checkpoint placement. Default false. */
     bool        msg_boundary_ckpt = false;
+    bool        cast_factorized_output_route = false;
 };
 
 /* Format unrecognized request field names into a sanitized, bounded comma-separated value
@@ -420,6 +427,13 @@ void chat_msg_boundary_hints(const OaiDeps& d, const json& messages, const json&
                              const std::vector<std::pair<size_t, size_t>>* input_spans,
                              int64_t out_hints[Request::kMaxMsgBoundaryHints],
                              int32_t* out_n);
+/* Compute 4-bit deterministic CastTurnContext from chat `messages` (0 per-token overhead), plus
+ * optional canonical FNV-1a hash of `messages[0..last_user_idx]` and `last_user_idx` (-1 if none)
+ * for opt-in factorized OUTPUT_ROUTE persistence across subsequent role:tool turns. */
+uint8_t cast_compute_turn_context(const json& messages, bool continue_final = false,
+                                  uint64_t* out_last_user_hash = nullptr,
+                                  int* out_last_user_idx = nullptr,
+                                  bool* out_last_role_is_user = nullptr);
 /* `native` is llama-server's /completion: `return_tokens`, and a prompt array of strings and
  * token ids mixed as one prompt, as llama-server reads it. */
 int parse_completion_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,

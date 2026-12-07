@@ -682,6 +682,14 @@ static const Flag g_flags[] = {
     "                                    legacy opt-in; --no-defer-think-grammar disables)" },
     { "--no-defer-think-grammar", nullptr, "disable <think>-deferred reasoner grammar and run eager whole-reply GBNF\n"
     "                                    masking from token 0 (equivalent to --defer-think-grammar false)" },
+    { "--hats-think-exit-diag-max", "N", "opt-in HATS Phase 2 turn-adaptive force_close max_think_tokens when\n"
+    "                                    tool_had_error == 1 (e.g. 3584; 0 disables; unset inherits .hats manifest)" },
+    { "--hats-think-exit-routine-max", "N", "opt-in HATS Phase 2 turn-adaptive force_close max_think_tokens on\n"
+    "                                    routine tool-result turns (e.g. 1536; 0 disables; unset inherits .hats)" },
+    { "--hats-think-exit-diag-reserve", "N", "opt-in HATS Phase 2 turn-adaptive force_close reserve_output_tokens\n"
+    "                                    when tool_had_error == 1 (0 disables; unset inherits .hats manifest)" },
+    { "--hats-think-exit-routine-reserve", "N", "opt-in HATS Phase 2 turn-adaptive force_close reserve_output_tokens\n"
+    "                                    on routine tool-result turns (0 disables; unset inherits .hats manifest)" },
 #endif
     { "-v",                   nullptr,  "verbose" },
     { "-vv",                  nullptr,  "very verbose" },
@@ -1917,6 +1925,18 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--no-defer-think-grammar")) {
             c->defer_think_grammar = false;
         }
+        else if (S("--hats-think-exit-diag-max")) {
+            if (!num(0, 1048576, &c->hats_think_exit_diag_max)) return RAD_E_INVAL;
+        }
+        else if (S("--hats-think-exit-routine-max")) {
+            if (!num(0, 1048576, &c->hats_think_exit_routine_max)) return RAD_E_INVAL;
+        }
+        else if (S("--hats-think-exit-diag-reserve")) {
+            if (!num(0, 1048576, &c->hats_think_exit_diag_reserve)) return RAD_E_INVAL;
+        }
+        else if (S("--hats-think-exit-routine-reserve")) {
+            if (!num(0, 1048576, &c->hats_think_exit_routine_reserve)) return RAD_E_INVAL;
+        }
 #endif
         else {
             RAD_ERR("unknown option '%s'", a.c_str());
@@ -2683,6 +2703,18 @@ const ShowRow kShow[] = {
     { "--no-omni-defaults",   [](const Config& c) { return onoff(!c.omni_defaults); } },
     { "--defer-think-grammar", [](const Config& c) { return onoff(c.defer_think_grammar); } },
     { "--no-defer-think-grammar", [](const Config& c) { return onoff(!c.defer_think_grammar); } },
+    { "--hats-think-exit-diag-max", [](const Config& c) {
+        return c.hats_think_exit_diag_max >= 0 ? std::to_string(c.hats_think_exit_diag_max) : "inherit";
+    } },
+    { "--hats-think-exit-routine-max", [](const Config& c) {
+        return c.hats_think_exit_routine_max >= 0 ? std::to_string(c.hats_think_exit_routine_max) : "inherit";
+    } },
+    { "--hats-think-exit-diag-reserve", [](const Config& c) {
+        return c.hats_think_exit_diag_reserve >= 0 ? std::to_string(c.hats_think_exit_diag_reserve) : "inherit";
+    } },
+    { "--hats-think-exit-routine-reserve", [](const Config& c) {
+        return c.hats_think_exit_routine_reserve >= 0 ? std::to_string(c.hats_think_exit_routine_reserve) : "inherit";
+    } },
 #endif
     { "-v",                   [](const Config& c) { return onoff(c.given.count("-v") > 0); } },
     { "-vv",                  [](const Config& c) { return onoff(c.given.count("-vv") > 0); } },

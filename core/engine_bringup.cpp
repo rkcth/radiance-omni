@@ -1336,6 +1336,13 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.cast_think_exit_by_effort = cv.cast_think_exit_by_effort;
             table.cast_ttc_route_n        = std::move(cv.cast_ttc_route_n);
             table.cast_ttc_route_mode     = std::move(cv.cast_ttc_route_mode);
+            table.cast_has_route_ctx_masks     = cv.cast_has_route_ctx_masks;
+            table.cast_route_ctx_required      = std::move(cv.cast_route_ctx_required);
+            table.cast_route_ctx_forbidden     = std::move(cv.cast_route_ctx_forbidden);
+            table.cast_factorized_output_route = cv.cast_factorized_output_route;
+            table.cast_think_route_mask        = cv.cast_think_route_mask;
+            table.cast_output_route_mask       = cv.cast_output_route_mask;
+            table.cast_output_min_margin       = cv.cast_output_min_margin;
             table.n_dirs            = cv.n_dirs;
             table.path              = primary_label;
             /* Built-in auto_refusal inside a single .hats CAST bundle: seed into slot "auto-refusal"
@@ -2358,6 +2365,33 @@ int Engine::declare() {
                 cfg.fence_vocab = cast_build_fence_vocab(vocab_);
             }
             cfg.post_tool_token = cvec_.cast_post_tool_token;
+            cfg.has_route_ctx_masks     = cvec_.cast_has_route_ctx_masks;
+            cfg.factorized_output_route = cvec_.cast_factorized_output_route;
+            cast_out_valid_seq_.fill(0);
+            cast_out_route_cache_.clear();
+            cast_out_seeds_.clear();
+            if (cfg.factorized_output_route) {
+                cfg.out_route_cache     = &cast_out_route_cache_;
+                cfg.out_route_valid_seq = cast_out_valid_seq_.data();
+                cfg.out_route_seeds     = &cast_out_seeds_;
+            }
+#ifdef RAD_OMNI_ONLY
+            /* Apply optional CLI overrides for HATS Phase 2 turn-adaptive force_close budgets. */
+            auto apply_te_cli = [&](CastThinkExitConfig* te) {
+                if (!te) return;
+                if (cfg_.hats_think_exit_diag_max >= 0)
+                    te->diag_max_think_tokens = cfg_.hats_think_exit_diag_max;
+                if (cfg_.hats_think_exit_routine_max >= 0)
+                    te->routine_max_think_tokens = cfg_.hats_think_exit_routine_max;
+                if (cfg_.hats_think_exit_diag_reserve >= 0)
+                    te->diag_reserve_output_tokens = cfg_.hats_think_exit_diag_reserve;
+                if (cfg_.hats_think_exit_routine_reserve >= 0)
+                    te->routine_reserve_output_tokens = cfg_.hats_think_exit_routine_reserve;
+                te->sanitize();
+            };
+            apply_te_cli(&cvec_.cast_think_exit);
+            for (auto& kv : cvec_.cast_think_exit_by_effort) apply_te_cli(&kv.second);
+#endif
             cfg.report_route_to_sink =
                 !cfg_.ttc.route_n.empty() || cvec_.has_cast_ttc_route_n();
             /* Promote CAST route-coupled TTC defaults BEFORE build_ctx() / declare_sampler() /
@@ -2486,7 +2520,7 @@ int Engine::declare() {
                 RAD_INFO("control vectors: CAST auto-router (%d routes, %d experts, router L%d, "
                          "steered L%d..%d, think_ramp=%lld..%lld, prefill_boost=%.2f, reroute=%d, "
                          "min_margin=%.3f, soft_margin=%.3f, top2_min_score=%.3f, geom=%d, "
-                         "ood_r=%d/tau=%.3f, pid_gates=%zu, think_exit=%d) + %d manual slots -- default %s",
+                         "ood_r=%d/tau=%.3f, pid_gates=%zu, think_exit=%d, ctx_masks=%d, fact_out=%d) + %d manual slots -- default %s",
                          cvec_.cast_n_routes, cvec_.cast_n_experts, cvec_.cast_router_layer,
                          cvec_.cast_first, cvec_.cast_last,
                          (long long) cvec_.cast_think_ramp_start, (long long) cvec_.cast_think_ramp_end,
@@ -2495,6 +2529,8 @@ int Engine::declare() {
                          (double) cvec_.cast_top2_min_score, cvec_.cast_has_steer_geom ? 1 : 0,
                          cvec_.cast_ood_raw_rank, (double) cvec_.cast_ood_max_dist,
                          cvec_.cast_gates.size(), cvec_.has_think_exit() ? 1 : 0,
+                         cvec_.cast_has_route_ctx_masks ? 1 : 0,
+                         cvec_.cast_factorized_output_route ? 1 : 0,
                          cvec_slots_->size(), default_on ? "ON (auto)" : "off");
             } else {
                 RAD_INFO("control vectors: %d slots of %lld x %lld; slot '%s' %s%s -- default %s",

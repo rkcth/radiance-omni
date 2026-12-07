@@ -1,4 +1,5 @@
 #include "oai.h"
+#include "cvec.h"
 #include "http.h"
 #include "ttc.h"
 #include "json_partial.h"
@@ -2678,6 +2679,142 @@ void chat_msg_boundary_hints(const OaiDeps& d, const json& messages, const json&
     }
 }
 
+uint8_t cast_compute_turn_context(const json& messages, bool continue_final,
+                                  uint64_t* out_last_user_hash, int* out_last_user_idx,
+                                  bool* out_last_role_is_user) {
+    if (out_last_user_hash)    *out_last_user_hash    = 0;
+    if (out_last_user_idx)     *out_last_user_idx     = -1;
+    if (out_last_role_is_user) *out_last_role_is_user = false;
+    if (!messages.is_array() || messages.empty()) return 0u;
+
+    auto is_sys = [](const std::string& r) -> bool {
+        return r == "system" || r == "developer";
+    };
+    auto is_tool = [](const std::string& r) -> bool {
+        return r == "tool" || r == "function";
+    };
+    auto tool_msg_has_error = [](const json& m) -> bool {
+        if (!m.is_object()) return false;
+        if (const auto ie = m.find("is_error"); ie != m.end() && ie->is_boolean() && ie->get<bool>())
+            return true;
+        if (const auto ec = m.find("exit_code"); ec != m.end() && ec->is_number_integer() &&
+                                                 ec->get<int64_t>() != 0)
+            return true;
+        if (const auto st = m.find("status"); st != m.end() && st->is_string()) {
+            std::string lo = st->get<std::string>();
+            for (char& c : lo) c = (char) std::tolower((unsigned char) c);
+            if (lo == "error" || lo == "failed" || lo == "failure") return true;
+        }
+        const auto cit = m.find("content");
+        if (cit == m.end() || cit->is_null()) return false;
+        if (cit->is_string()) {
+            return cast_tool_output_has_error(cit->get_ref<const std::string&>());
+        }
+        if (cit->is_array()) {
+            for (const auto& p : *cit) {
+                if (!p.is_object()) continue;
+                const auto tit = p.find("text");
+                if (tit != p.end() && tit->is_string() &&
+                    cast_tool_output_has_error(tit->get_ref<const std::string&>()))
+                    return true;
+            }
+        }
+        return false;
+    };
+
+    const size_t n = messages.size();
+    const bool trailing_cont_asst =
+        continue_final && messages.back().is_object() && str_or(messages.back(), "role") == "assistant";
+    const size_t prior_end = trailing_cont_asst ? (n - 1) : n;
+
+    uint8_t ctx = 0u;
+    int last_user_idx = -1;
+    for (size_t i = 0; i < n; ++i) {
+        if (!messages[i].is_object()) continue;
+        const std::string role = str_or(messages[i], "role");
+        if (i < prior_end && (role == "assistant" || is_tool(role)))
+            ctx |= kCastTurnCtxMultiTurn;
+        if (role == "user") last_user_idx = (int) i;
+    }
+    if (out_last_user_idx) *out_last_user_idx = last_user_idx;
+
+    if (out_last_user_hash && last_user_idx >= 0) {
+        uint64_t h = 14695981039346656037ull;
+        auto mix = [&](const void* p, size_t len) {
+            const uint8_t* b = static_cast<const uint8_t*>(p);
+            for (size_t i = 0; i < len; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+        };
+        auto mix_str = [&](const std::string& s) {
+            const uint64_t sz = (uint64_t) s.size();
+            mix(&sz, sizeof(sz));
+            if (!s.empty()) mix(s.data(), s.size());
+        };
+        for (int i = 0; i <= last_user_idx; ++i) {
+            if (!messages[(size_t) i].is_object()) continue;
+            const auto& m = messages[(size_t) i];
+            mix_str(str_or(m, "role"));
+            const auto cit = m.find("content");
+            if (cit != m.end() && cit->is_string()) {
+                mix_str(cit->get_ref<const std::string&>());
+            } else if (cit != m.end() && cit->is_array()) {
+                const uint64_t np = (uint64_t) cit->size();
+                mix(&np, sizeof(np));
+                for (const auto& p : *cit) {
+                    if (!p.is_object()) continue;
+                    mix_str(str_or(p, "type"));
+                    mix_str(str_or(p, "text"));
+                }
+            } else {
+                const uint64_t zero = 0;
+                mix(&zero, sizeof(zero));
+            }
+        }
+        *out_last_user_hash = (h == 0) ? 1ull : h;
+    }
+
+    /* Trailing turn analysis: exclude a trailing continued assistant prefill (`prior_end`) and
+     * skip trailing system/developer messages so `continue_final_message` preserves tool context. */
+    int idx = (int) prior_end - 1;
+    while (idx >= 0 && (!messages[(size_t) idx].is_object() ||
+                        is_sys(str_or(messages[(size_t) idx], "role"))))
+        --idx;
+    if (!trailing_cont_asst && idx >= 0 && str_or(messages[(size_t) idx], "role") == "user") {
+        if (out_last_role_is_user) *out_last_role_is_user = true;
+    }
+    if (idx >= 0 && is_tool(str_or(messages[(size_t) idx], "role"))) {
+        ctx |= kCastTurnCtxLastRoleTool | kCastTurnCtxMultiTurn;
+        bool cur_err = false;
+        while (idx >= 0 && messages[(size_t) idx].is_object() &&
+               is_tool(str_or(messages[(size_t) idx], "role"))) {
+            if (!cur_err && tool_msg_has_error(messages[(size_t) idx])) cur_err = true;
+            --idx;
+        }
+        if (cur_err) {
+            ctx |= kCastTurnCtxToolHadError;
+            /* Step back over the assistant turn (1+ assistant messages, plus any interleaved
+             * system/developer messages) that invoked the trailing tool call(s). */
+            bool saw_asst = false;
+            while (idx >= 0) {
+                if (!messages[(size_t) idx].is_object()) { --idx; continue; }
+                const std::string r = str_or(messages[(size_t) idx], "role");
+                if (is_sys(r)) { --idx; continue; }
+                if (r == "assistant") { saw_asst = true; --idx; continue; }
+                break;
+            }
+            if (saw_asst && idx >= 0 && is_tool(str_or(messages[(size_t) idx], "role"))) {
+                bool prev_err = false;
+                while (idx >= 0 && messages[(size_t) idx].is_object() &&
+                       is_tool(str_or(messages[(size_t) idx], "role"))) {
+                    if (!prev_err && tool_msg_has_error(messages[(size_t) idx])) prev_err = true;
+                    --idx;
+                }
+                if (prev_err) ctx |= kCastTurnCtxConsecToolErrsGe2;
+            }
+        }
+    }
+    return ctx;
+}
+
 int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
                        OaiRequest* out, ApiError* err) {
     json b;
@@ -3091,6 +3228,10 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         out->preserved_tokens       = render.preserved_tokens;
         out->parse_tools            = out->tools_present && render.parser != nullptr;
     }
+    int cast_last_user_idx = -1;
+    out->cast_turn_ctx = cast_compute_turn_context(
+        messages, !opt.continue_final.empty(), &out->cast_last_user_hash, &cast_last_user_idx,
+        &out->cast_last_role_is_user);
     {
         bool has_tool_history = false;
         for (const auto& m : messages) {
@@ -3180,6 +3321,38 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     if (lim.msg_boundary_ckpt && media.empty() && messages.is_array() && messages.size() >= 2) {
         chat_msg_boundary_hints(d, messages, tools, opt, rendered, p.tokens, lead, p.history_end,
                                 &render.input_spans, p.msg_boundary_hints, &p.n_msg_boundary_hints);
+    }
+    /* For multi-turn tool-result requests, pinpoint the token index at the end of the last
+     * role:user turn (using prompt_only=true so no grammar/parser is built, 0 cost on single-turn).
+     * Used ONLY on cold-cache misses when cast.factorized_output_route is enabled. */
+    if (lim.cast_factorized_output_route &&
+        (out->cast_turn_ctx & kCastTurnCtxLastRoleTool) != 0u && cast_last_user_idx >= 0 &&
+        media.empty() && d.chat && d.tok && messages.is_array() &&
+        (size_t) cast_last_user_idx + 1 < messages.size()) {
+        ChatRenderOptions sub_opt = opt;
+        sub_opt.add_generation_prompt = false;
+        sub_opt.grammar.clear();
+        sub_opt.json_schema.clear();
+        sub_opt.continue_final.clear();
+        sub_opt.quiet = true;
+        sub_opt.allow_defer_think = false;
+        sub_opt.prompt_only = true;
+        json u_msgs = json::array();
+        for (int ui = 0; ui <= cast_last_user_idx; ++ui) u_msgs.push_back(messages[(size_t) ui]);
+        ChatRender sub;
+        std::string uwhy;
+        if (d.chat->apply(u_msgs, tools, sub_opt, &sub, &uwhy) == RAD_OK &&
+            !sub.prompt.empty() && sub.prompt.size() < rendered.size()) {
+            size_t lcp = 0;
+            const size_t lim_b = std::min(rendered.size(), sub.prompt.size());
+            while (lcp < lim_b && rendered[lcp] == sub.prompt[lcp]) ++lcp;
+            if (lcp == sub.prompt.size()) {
+                const int64_t tok_end = chat_prefix_tokens(
+                    *d.tok, rendered, lcp, p.tokens, lead, &render.input_spans);
+                if (tok_end > 0 && tok_end < (int64_t) p.tokens.size())
+                    out->cast_last_user_end_tok = (int32_t)(tok_end - 1);
+            }
+        }
     }
     RAD_TRY(clamp_max_tokens(p.tokens.size(), lim, "messages", out, err));
     out->prompts.push_back(std::move(p));
@@ -5067,9 +5240,13 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
                 } else {
                     tc = "";
                 }
-                results.push_back(json{ { "role", "tool" },
-                                        { "tool_call_id", use_id },
-                                        { "content", tc } });
+                json tr_msg = json{ { "role", "tool" },
+                                    { "tool_call_id", use_id },
+                                    { "content", tc } };
+                if (const auto ie = blk.find("is_error"); ie != blk.end() && ie->is_boolean() &&
+                                                          ie->get<bool>())
+                    tr_msg["is_error"] = true;
+                results.push_back(std::move(tr_msg));
             } else {
                 /* Unservable blocks that would change the answer (documents, server tool
                  * results) are refused by name, not dropped. */

@@ -1117,6 +1117,30 @@ struct TokenScores {
     std::vector<float>   logits;
 };
 
+/* 4-bit deterministic turn-context header for HATS Phase 2 routing & turn-adaptive force_close.
+ * Computed once per request during chat setup (0 per-token overhead; 0 on single-turn / non-chat). */
+inline constexpr uint8_t kCastTurnCtxMultiTurn          = 0x1u; /* bit 0: >=1 prior assistant or tool msg */
+inline constexpr uint8_t kCastTurnCtxLastRoleTool       = 0x2u; /* bit 1: last non-system msg is tool/function */
+inline constexpr uint8_t kCastTurnCtxToolHadError       = 0x4u; /* bit 2: last_role_is_tool && error in trailing tool(s) */
+inline constexpr uint8_t kCastTurnCtxConsecToolErrsGe2  = 0x8u; /* bit 3: >=2 consecutive trailing tool turns had errors */
+inline constexpr uint8_t kCastTurnCtxMask               = 0xFu;
+
+struct CastTurnContext {
+    uint8_t bits = 0;
+
+    bool is_multi_turn() const               { return (bits & kCastTurnCtxMultiTurn) != 0u; }
+    bool last_role_is_tool() const           { return (bits & kCastTurnCtxLastRoleTool) != 0u; }
+    bool tool_had_error() const              { return (bits & kCastTurnCtxToolHadError) != 0u; }
+    bool consecutive_tool_errors_ge2() const { return (bits & kCastTurnCtxConsecToolErrsGe2) != 0u; }
+
+    static bool route_eligible(uint8_t ctx_bits, uint8_t required_bits, uint8_t forbidden_bits) {
+        const uint8_t c = ctx_bits & kCastTurnCtxMask;
+        const uint8_t r = required_bits & kCastTurnCtxMask;
+        const uint8_t f = forbidden_bits & kCastTurnCtxMask;
+        return ((c & r) == r) && ((c & f) == 0u);
+    }
+};
+
 struct Request {
     uint64_t             id = 0;
     /* The runtime LoRA adapter this request runs with (core/lora/): its slot in the adapter pools,
@@ -1155,6 +1179,19 @@ struct Request {
      * `use_cast = true` so Stage-2 force_close (`stage_think_exit_rows`) and global `auto_refusal`
      * remain 100% active. */
     bool                 cast_suppress_steer = false;
+    /* 4-bit deterministic turn-context header (computed once per request in chat setup; 0 on
+     * single-turn / completions):
+     *   bit 0 (0x1): is_multi_turn (>= 1 prior assistant turn or >= 1 tool/function message)
+     *   bit 1 (0x2): last_role_is_tool (last non-system/developer message has role tool/function)
+     *   bit 2 (0x4): tool_had_error (last_role_is_tool && trailing tool result(s) indicate error)
+     *   bit 3 (0x8): consecutive_tool_errors_ge2 (>= 2 consecutive trailing tool turns had error) */
+    uint8_t              cast_turn_ctx = 0;
+    /* Deterministic 64-bit hash of messages[0..last_user_idx] (0 if none) and token index of the
+     * end of the last role:user turn (-1 if unset / not applicable) for opt-in factorized
+     * OUTPUT_ROUTE persistence across subsequent role:tool turns. */
+    uint64_t             cast_last_user_hash = 0;
+    int32_t              cast_last_user_end_tok = -1;
+    bool                 cast_last_role_is_user = false;
     /* Optional assistant-prefill text (`continue_final_message`) so Guard 2 initializes its
      * markdown code-fence / <tool_call> state to match any open fence in the prefilled prefix. */
     std::string          cast_continued_text;
@@ -2078,6 +2115,12 @@ struct Config {
      *                         defer-think-grammar: false; bare --defer-think-grammar accepted). */
     bool omni_defaults       = true;
     bool defer_think_grammar = true;
+    /* Opt-in CLI overrides for HATS Phase 2 turn-adaptive Stage-2 force_close budgets
+     * (-1 = unset / inherit .hats manifest, 0 = disable that ceiling, >0 = token budget). */
+    int32_t hats_think_exit_diag_max        = -1;
+    int32_t hats_think_exit_routine_max     = -1;
+    int32_t hats_think_exit_diag_reserve    = -1;
+    int32_t hats_think_exit_routine_reserve = -1;
 #endif
 };
 

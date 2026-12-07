@@ -242,7 +242,8 @@ int Engine::step_state_init() {
         return e && *e && std::strcmp(e, "0") != 0;
     }();
     const bool need_cast_d2h = cvec_.has_cast() &&
-        (cast_trace_on || !cfg_.ttc.route_n.empty() || cvec_.has_cast_ttc_route_n());
+        (cast_trace_on || !cfg_.ttc.route_n.empty() || cvec_.has_cast_ttc_route_n() ||
+         cvec_.cast_factorized_output_route);
     if (need_cast_d2h && !ranks_.empty() && ranks_[0] &&
         rad_dev_set(ranks_[0]->device) >= 0) {
         /* Borrow rank 0's mover transfer stream when present (same policy as TierExec): on RDNA4
@@ -255,24 +256,74 @@ int Engine::step_state_init() {
             rad_dev_alloc(kCastMaxSeqSlots * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
         float* oh = static_cast<float*>(
             rad_dev_alloc(kCastMaxSeqSlots * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED));
-        if (!ds && rh && oh) {
+        int32_t* orh = nullptr;
+        if (cvec_.cast_factorized_output_route) {
+            orh = static_cast<int32_t*>(
+                rad_dev_alloc(kCastMaxSeqSlots * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
+        }
+        const bool orh_ok = !cvec_.cast_factorized_output_route || orh != nullptr;
+        if (!ds && rh && oh && orh_ok) {
             if (rad_stream_create(&ds, 0) >= 0) owned = true;
             else ds = nullptr;
         }
-        if (rh && oh && ds &&
+        if (rh && oh && orh_ok && ds &&
             rad_event_create_local(&er) >= 0 && rad_event_create(&ed) >= 0) {
-            d2h_stream_       = ds;
-            d2h_stream_owned_ = owned;
-            cast_d2h_ready_   = er;
-            cast_d2h_done_    = ed;
-            cast_routes_h_    = rh;
-            cast_ood_h_       = oh;
+            d2h_stream_        = ds;
+            d2h_stream_owned_  = owned;
+            cast_d2h_ready_    = er;
+            cast_d2h_done_     = ed;
+            cast_routes_h_     = rh;
+            cast_out_routes_h_ = orh;
+            cast_ood_h_        = oh;
         } else {
             if (owned && ds) rad_stream_destroy(ds);
             if (er) rad_event_destroy(er);
             if (ed) rad_event_destroy(ed);
             if (rh) rad_dev_free(rh, RAD_MEM_HOST_PINNED);
+            if (orh) rad_dev_free(orh, RAD_MEM_HOST_PINNED);
             if (oh) rad_dev_free(oh, RAD_MEM_HOST_PINNED);
+        }
+        if (cvec_.cast_factorized_output_route) {
+            bool seed_ok = true;
+            for (int sb = 0; sb < 2; ++sb) {
+                cast_out_seed_h_[sb] = static_cast<int32_t*>(
+                    rad_dev_alloc(kCastMaxSeqSlots * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
+                if (!cast_out_seed_h_[sb]) seed_ok = false;
+                cast_out_seed_done_[sb].assign(ranks_.size(), nullptr);
+                cast_out_seed_busy_[sb] = false;
+            }
+            if (seed_ok) {
+                for (size_t ri = 0; ri < ranks_.size() && seed_ok; ++ri) {
+                    if (!ranks_[ri]) continue;
+                    if (rad_dev_set(ranks_[ri]->device) < 0) { seed_ok = false; break; }
+                    for (int sb = 0; sb < 2; ++sb) {
+                        RadEvent ev = nullptr;
+                        if (rad_event_create(&ev) < 0 || !ev) { seed_ok = false; break; }
+                        cast_out_seed_done_[sb][ri] = ev;
+                    }
+                }
+                if (ranks_[0]) (void)rad_dev_set(ranks_[0]->device);
+            }
+            if (!seed_ok) {
+                for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+                    if (ranks_[ri]) (void)rad_dev_set(ranks_[ri]->device);
+                    for (int sb = 0; sb < 2; ++sb) {
+                        if (ri < cast_out_seed_done_[sb].size() && cast_out_seed_done_[sb][ri]) {
+                            rad_event_destroy(cast_out_seed_done_[sb][ri]);
+                            cast_out_seed_done_[sb][ri] = nullptr;
+                        }
+                    }
+                }
+                if (ranks_[0]) (void)rad_dev_set(ranks_[0]->device);
+                for (int sb = 0; sb < 2; ++sb) {
+                    cast_out_seed_done_[sb].clear();
+                    cast_out_seed_busy_[sb] = false;
+                    if (cast_out_seed_h_[sb]) {
+                        rad_dev_free(cast_out_seed_h_[sb], RAD_MEM_HOST_PINNED);
+                        cast_out_seed_h_[sb] = nullptr;
+                    }
+                }
+            }
         }
     }
     if (mguard_.loaded() && !ranks_.empty()) {
@@ -394,11 +445,33 @@ void Engine::step_state_fini() {
     }
     if (cast_d2h_ready_) { rad_event_destroy(cast_d2h_ready_); cast_d2h_ready_ = nullptr; }
     if (cast_d2h_done_)  { rad_event_destroy(cast_d2h_done_);  cast_d2h_done_  = nullptr; }
-    if (cast_routes_h_)  { rad_dev_free(cast_routes_h_, RAD_MEM_HOST_PINNED); cast_routes_h_ = nullptr; }
-    if (cast_ood_h_)     { rad_dev_free(cast_ood_h_,    RAD_MEM_HOST_PINNED); cast_ood_h_    = nullptr; }
+    if (cast_routes_h_)     { rad_dev_free(cast_routes_h_,     RAD_MEM_HOST_PINNED); cast_routes_h_     = nullptr; }
+    if (cast_out_routes_h_) { rad_dev_free(cast_out_routes_h_, RAD_MEM_HOST_PINNED); cast_out_routes_h_ = nullptr; }
+    for (int sb = 0; sb < 2; ++sb) {
+        for (size_t ri = 0; ri < cast_out_seed_done_[sb].size(); ++ri) {
+            if (!cast_out_seed_done_[sb][ri]) continue;
+            if (ri < ranks_.size() && ranks_[ri]) (void)rad_dev_set(ranks_[ri]->device);
+            if (cast_out_seed_busy_[sb]) (void)rad_event_sync(cast_out_seed_done_[sb][ri]);
+            rad_event_destroy(cast_out_seed_done_[sb][ri]);
+            cast_out_seed_done_[sb][ri] = nullptr;
+        }
+        cast_out_seed_done_[sb].clear();
+        cast_out_seed_busy_[sb] = false;
+    }
+    if (!ranks_.empty() && ranks_[0]) (void)rad_dev_set(ranks_[0]->device);
+    for (int sb = 0; sb < 2; ++sb) {
+        if (cast_out_seed_h_[sb]) {
+            rad_dev_free(cast_out_seed_h_[sb], RAD_MEM_HOST_PINNED);
+            cast_out_seed_h_[sb] = nullptr;
+        }
+    }
+    if (cast_ood_h_)        { rad_dev_free(cast_ood_h_,        RAD_MEM_HOST_PINNED); cast_ood_h_        = nullptr; }
     cast_route_pending_.clear();
     cast_route_has_ood_ = false;
+    cast_route_has_out_ = false;
     cast_route_on_d2h_  = false;
+    cast_out_seeds_.clear();
+    cast_out_valid_seq_.fill(0);
 }
 
 /* ------------------------------------------------------------------ the serial driver

@@ -1392,10 +1392,20 @@ private:
     RadEvent  cast_d2h_ready_   = nullptr;
     RadEvent  cast_d2h_done_  = nullptr;
     int32_t*  cast_routes_h_  = nullptr;
+    int32_t*  cast_out_routes_h_ = nullptr;
+    int32_t*  cast_out_seed_h_[2] = { nullptr, nullptr };
+    std::vector<RadEvent> cast_out_seed_done_[2];
+    bool      cast_out_seed_busy_[2] = { false, false };
+    int       cast_out_seed_buf_ = 0;
     float*    cast_ood_h_     = nullptr;
     std::vector<CastRouteEvent> cast_route_pending_;
     bool      cast_route_has_ood_ = false;
+    bool      cast_route_has_out_ = false;
     bool      cast_route_on_d2h_  = false;
+    CastOutRouteCache                       cast_out_route_cache_{};
+    std::array<uint64_t, kCastMaxSeqSlots>  cast_out_valid_seq_{};
+    std::vector<CastOutRouteSeed>           cast_out_seeds_;
+    int  issue_cast_out_route_seeds();
     void issue_cast_route_readback();
     void finish_cast_route_readback();
     /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
