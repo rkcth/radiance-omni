@@ -1303,7 +1303,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                             f.arg_value_suffix.compare(0, 2, "\r\n") != 0;
                         const std::string cdata_arm =
                             "(" + std::string(lead_nl ? "(\"\\r\\n\" | \"\\n\")? " : "") +
-                            "\"<![CDATA[\" " + until_pattern({ "]]>" }) + " \"]]>\"" +
+                            "\"<![CDATA[\" ([^\\]] | \"]\" [^\\]] | \"]]\" \"]\"* [^\\]>])* \"]\"* \"]]>\"" +
                             (trail_nl ? " (\"\\r\\n\" | \"\\n\")?" : "") + ")";
                         vt = cdata_arm + " | (" + vt + ")";
                     }

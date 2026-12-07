@@ -1202,8 +1202,7 @@ static int ru_update_launch(
     const void* ssm_state_indices, long indices_stride, const void* num_accepted,
     const void* z_gate, long z_pitch, const void* norm_weight, float norm_eps, int norm_act,
     int N, int H, int Hg, int K, int V, float scale, float softplus_thr, int state_fp16,
-    void* stream, int oq_i8, bool anc, int sr = 0, uint64_t sr_seed = 0, uint32_t sr_hoff = 0,
-    bool stg_ok = true)
+    void* stream, int oq_i8, bool anc, int sr = 0, uint64_t sr_seed = 0, uint32_t sr_hoff = 0)
 {
   if (K != RU_K || V != RU_V) return -1;
   if (H % Hg) return -2;
@@ -1262,7 +1261,7 @@ static int ru_update_launch(
   // the staged path, which returns early and is the shipped anchor path.
   if (anc && indices_stride < 6) return -4;
   if (anc && (long)RU_MARK_OFF + (RU_ANC_MARK ? 1 : 0) > state_head_stride) return -3;
-  if (ab_is_bf16 && !nm0 && vs == 1 && stg_ok && indices_stride <= RU_TMAX) {
+  if (ab_is_bf16 && !nm0 && vs == 1 && indices_stride <= RU_TMAX) {
 #define RU_PICKSTG2(ANCC, SDTC)                                                               \
   do { if (nt) RU_LAUNCH(1, 0, 1, 1, ANCC, 1, SDTC);                                          \
        else    RU_LAUNCH(1, 0, 1, 0, ANCC, 1, SDTC); } while (0)
@@ -1470,12 +1469,6 @@ extern "C" int r4d_rad_gdn_recurrent_update(const RadArgs* a, RadStream s) {
 
     const int anc = ru_state_form(a);
     if (anc < 0) return R4D_NO(RAD_E_UNSUPPORTED);
-    const long long q_len = r4d_geti_or(a, "q_len", 0);
-    if (anc && (q_len > RU_TMAX || (q_len <= 0 && N == 1 && q->shape[0] > RU_TMAX)))
-        return R4D_NO(RAD_E_UNSUPPORTED);
-    const bool stg_ok = q_len > 0 ? (q_len <= RU_TMAX)
-                                  : (anc ? (N == 1 && q->shape[0] <= RU_TMAX)
-                                         : ((long)sidx->stride[0] <= RU_TMAX));
 
     const float scale = (float)r4d_getf(a, "scale", 1.0);
     const float thr   = (float)r4d_getf(a, "softplus_thr", 20.0);
@@ -1530,8 +1523,7 @@ extern "C" int r4d_rad_gdn_recurrent_update(const RadArgs* a, RadStream s) {
         oq && oq->dtype == RAD_I8 ? 1 : 0, anc != 0,
         r4d_geti_or(a, "stochastic_round", 0) != 0 ? 1 : 0,
         (uint64_t)r4d_geti_or(a, "sr_seed", 0),
-        (uint32_t)r4d_geti_or(a, "sr_head_offset", 0),
-        stg_ok));
+        (uint32_t)r4d_geti_or(a, "sr_head_offset", 0)));
 }
 
 
