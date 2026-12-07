@@ -735,6 +735,7 @@ public:
         out->preserved_tokens    = declared_ ? chat_format_markers(f) : p.preserved_tokens;
         out->grammar_raw         = false;
         out->grammar_defer_think = false;
+        out->grammar_defer_think_breaks.clear();
         out->grammar_triggers.clear();
 
         /* The grammar and the parser below are pure functions of the tools, the schema, the
@@ -767,10 +768,11 @@ public:
             if (it != built_.end()) {
                 built_lru_.splice(built_lru_.begin(), built_lru_, it->second.lru_it);
                 const BuiltCall& b = it->second;
-                out->grammar             = b.grammar;
-                out->grammar_lazy        = b.grammar_lazy;
-                out->grammar_defer_think = b.grammar_defer_think;
-                out->grammar_raw         = b.grammar_raw;
+                out->grammar                    = b.grammar;
+                out->grammar_lazy               = b.grammar_lazy;
+                out->grammar_defer_think        = b.grammar_defer_think;
+                out->grammar_defer_think_breaks = b.grammar_defer_think_breaks;
+                out->grammar_raw                = b.grammar_raw;
                 out->grammar_triggers    = b.triggers;
                 out->parser              = b.parser;
                 out->think_open          = b.think_open;
@@ -825,9 +827,10 @@ public:
                 if (why) *why = "the grammar for this request could not be built: " + gerr;
                 return RAD_E_INVAL;
             }
-            out->grammar             = std::move(g.text);
-            out->grammar_lazy        = g.lazy;
-            out->grammar_defer_think = g.defer_think;
+            out->grammar                    = std::move(g.text);
+            out->grammar_lazy               = g.lazy;
+            out->grammar_defer_think        = g.defer_think;
+            out->grammar_defer_think_breaks = std::move(g.defer_think_breaks);
             for (const std::string& w : g.trigger_words)
                 out->grammar_triggers.push_back({ kTriggerWord, w });
         } else if (p.grammar.empty() && !opt.grammar.empty()) {
@@ -879,19 +882,21 @@ public:
         out->parser = std::make_shared<ReplyParserBridge>(std::move(rp));
         if (!built_key.empty()) {
             BuiltCall b;
-            b.grammar             = out->grammar;
-            b.grammar_lazy        = out->grammar_lazy;
-            b.grammar_defer_think = out->grammar_defer_think;
-            b.grammar_raw         = out->grammar_raw;
-            b.triggers            = out->grammar_triggers;
-            b.parser              = out->parser;
-            b.think_open          = out->think_open;
-            b.think_close         = out->think_close;
-            b.think_frame         = out->think_frame;
-            b.think_starts_open   = out->think_starts_open;
+            b.grammar                    = out->grammar;
+            b.grammar_lazy               = out->grammar_lazy;
+            b.grammar_defer_think        = out->grammar_defer_think;
+            b.grammar_defer_think_breaks = out->grammar_defer_think_breaks;
+            b.grammar_raw                = out->grammar_raw;
+            b.triggers                   = out->grammar_triggers;
+            b.parser                     = out->parser;
+            b.think_open                 = out->think_open;
+            b.think_close                = out->think_close;
+            b.think_frame                = out->think_frame;
+            b.think_starts_open          = out->think_starts_open;
             size_t entry_bytes = built_key.size() + b.grammar.size() +
                                  b.think_open.size() + b.think_close.size() + b.think_frame.size();
             for (const auto& tr : b.triggers) entry_bytes += tr.value.size();
+            for (const auto& br : b.grammar_defer_think_breaks) entry_bytes += br.size();
             b.bytes = entry_bytes;
             if (entry_bytes <= kMaxBuiltBytes) {
                 std::lock_guard<std::mutex> lk(built_mu_);
@@ -940,6 +945,7 @@ private:
         std::string grammar;
         bool grammar_lazy = false;
         bool grammar_defer_think = false;
+        std::vector<std::string> grammar_defer_think_breaks;
         bool grammar_raw = false;
         std::vector<SamplingParams::GrammarTrigger> triggers;
         std::shared_ptr<IReplyParser> parser;

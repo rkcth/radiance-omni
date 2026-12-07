@@ -248,6 +248,10 @@ public:
                            const int32_t* stop_ids = nullptr, int n_stop = 0,
                            const int32_t* suppress_ids = nullptr, int n_suppress = 0);
 
+    /* Shallow-share the immutable compiled program and copy only the mutable parser state (no
+     * recompilation). Undo history (`saved_`) starts empty on the clone. */
+    std::unique_ptr<GbnfGrammar> clone() const;
+
 private:
     /* A token that may still hold the start of a trigger word: its id and the stream offset of its
      * first byte. It ends where the next one starts, or at the scan's current offset. */

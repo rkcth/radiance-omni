@@ -19,6 +19,8 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <random>
 #include <thread>
@@ -10377,6 +10379,290 @@ TEST(loop_breaker_telemetry_exposes_server_info_and_prometheus_counters) {
     CHECK(has(met_r.body, "loop_breaker_c2_nudge_total{model_name=\"test-model\",engine=\"0\"} 5"));
     CHECK(has(met_r.body, "loop_breaker_c2_stage2_total{model_name=\"test-model\",engine=\"0\"} 1"));
     sched.join_all();
+}
+
+TEST(oai_defer_think_tool_required_qwen_xml) {
+    /* End-to-end OAI `parse_chat_request()` verification on Qwen4's real XML tool template
+     * (`tests/data/chat/qwen3.8/chat_template.jinja`, which populates `f.reasoning_breaks =
+     * {"<tool_call>\n"}` via `chat_format_from_template`):
+     *   1. `tool_choice: "required"` activates `<think>` deferral (`grammar_defer_think == true`,
+     *      `grammar_defer_think_breaks == {"<tool_call>\n"}`, P1.3 GBNF program cache reuse, and
+     *      0 GBNF mask walks across `<think>` with 100% bit-identical parity vs eager!).
+     *   2. Named `tool_choice: {"type":"function","function":{"name":"get_weather"}}` defers
+     *      identically and enforces the named function only.
+     *   3. `tool_choice: "auto"` stays lazy (`!grammar_defer_think`).
+     *   4. `enable_thinking: false` and `reasoning_effort: "none"` stay eager (`!grammar_defer_think`).
+     *   5. Eager fallback when `think_close` > 16 tokens clears `grammar_defer_think_breaks`. */
+    const std::string tmpl_path = std::string(RAD_CHAT_FIXTURES) + "/qwen3.8/chat_template.jinja";
+    std::ifstream ifs(tmpl_path);
+    REQUIRE(ifs.good());
+    const std::string qwen_jinja((std::istreambuf_iterator<char>(ifs)),
+                                 std::istreambuf_iterator<char>());
+    REQUIRE(!qwen_jinja.empty());
+
+    VocabBuild vb;
+    vb.tokens = { "<unk>", "<|im_end|>", "<|im_start|>", "<think>", "</think>",
+                  "<tool_call>", "</tool_call>" };
+    vb.types  = { RAD_TT_UNKNOWN, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL,
+                  RAD_TT_CONTROL, RAD_TT_CONTROL };
+    for (int c = 1; c < 128; ++c) {
+        vb.tokens.push_back(std::string(1, (char)c));
+        vb.types.push_back(RAD_TT_NORMAL);
+    }
+    vb.bos = -1;
+    vb.eos = 1;
+    vb.chat_template = qwen_jinja;
+    Vocab vocab;
+    REQUIRE_EQ(vocab.load(std::move(vb)), RAD_OK);
+
+    SimpleVocab vv;
+    vv.add("<unk>");
+    vv.add("<|im_end|>", /*eog=*/true);
+    vv.add("<|im_start|>");
+    vv.add("<think>");
+    vv.add("</think>");
+    vv.add("<tool_call>");
+    vv.add("</tool_call>");
+    for (int c = 1; c < 128; ++c) vv.add(std::string(1, (char)c));
+
+    struct QwenTok : ITokenizer {
+        int32_t eos() const override { return 1; }
+        int32_t bos() const override { return -1; }
+        std::vector<int32_t> encode(const std::string& text, bool, bool) const override {
+            std::vector<int32_t> out;
+            for (size_t i = 0; i < text.size();) {
+                if (text.compare(i, 7, "<think>") == 0)       { out.push_back(3); i += 7;  continue; }
+                if (text.compare(i, 8, "</think>") == 0)      { out.push_back(4); i += 8;  continue; }
+                if (text.compare(i, 11, "<tool_call>") == 0)  { out.push_back(5); i += 11; continue; }
+                if (text.compare(i, 12, "</tool_call>") == 0) { out.push_back(6); i += 12; continue; }
+                out.push_back(6 + (int32_t)(unsigned char)text[i]);
+                ++i;
+            }
+            return out;
+        }
+        std::string decode(const std::vector<int32_t>& ids) const override {
+            std::string s;
+            for (int32_t id : ids) {
+                if (id == 3) s += "<think>";
+                else if (id == 4) s += "</think>";
+                else if (id == 5) s += "<tool_call>";
+                else if (id == 6) s += "</tool_call>";
+                else if (id > 6 && id < 6 + 128) s.push_back((char)(id - 6));
+            }
+            return s;
+        }
+        std::string token_bytes(int32_t id) const override { return decode({ id }); }
+        std::string reply_bytes(int32_t id) const override { return id <= 6 ? "" : decode({ id }); }
+        VocabInfo vocab_info() const override {
+            VocabInfo i;
+            i.n_tokens = 6 + 127;
+            i.bos = -1;
+            i.eos = 1;
+            i.add_bos = false;
+            return i;
+        }
+        std::unique_ptr<IDetokenizer> detokenizer(const std::vector<std::string>&,
+                                                  const std::vector<std::string>&) const override {
+            return std::unique_ptr<IDetokenizer>(new FakeDetok());
+        }
+    };
+
+    Fixture f;
+    server::ChatTemplateBridge chat;
+    REQUIRE_EQ(chat.init(vocab), RAD_OK);
+    REQUIRE(chat.supports_tools());
+    server::GrammarBridge gram(&vv);
+    QwenTok qtok;
+
+    OaiDeps deps = f.odeps();
+    deps.chat    = &chat;
+    deps.grammar = &gram;
+    deps.tok     = &qtok;
+
+    const std::string tools_json = R"([
+        {"type":"function","function":{"name":"get_weather","description":"Weather",
+         "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
+        {"type":"function","function":{"name":"get_time","description":"Time",
+         "parameters":{"type":"object","properties":{}}}}
+    ])";
+
+    /* 1. tool_choice: "required" -> deferred with breaks + P1.3 cache hit + 0 walks in <think> */
+    gbnf_cache_clear(&vv);
+    const std::string req_body =
+        R"({"model":"test-model","messages":[{"role":"user","content":"Weather in Paris?"}],)"
+        R"("tools":)" + tools_json + R"(,"tool_choice":"required"})";
+    OaiRequest r1, r2;
+    ApiError err;
+    REQUIRE_EQ(parse_chat_request(req_body, deps, f.limits(), &r1, &err), RAD_OK);
+    CHECK(r1.sp.grammar_defer_think);
+    CHECK(!r1.sp.grammar_lazy);
+    CHECK(r1.sp.grammar_prefix.empty());
+    CHECK(r1.sp.grammar_defer_think_breaks == (std::vector<std::string>{ "<tool_call>\n" }));
+    CHECK_EQ(r1.sp.reasoning.close, 4);
+    CHECK(r1.sp.reasoning.starts_open);
+    REQUIRE(r1.sp.grammar_program != nullptr);
+    const uint64_t misses1 = gbnf_cache_stats(&vv).misses;
+
+    REQUIRE_EQ(parse_chat_request(req_body, deps, f.limits(), &r2, &err), RAD_OK);
+    CHECK(r2.sp.grammar_defer_think);
+    CHECK(r2.sp.grammar_defer_think_breaks == r1.sp.grammar_defer_think_breaks);
+    CHECK(r2.sp.grammar_program.get() == r1.sp.grammar_program.get());
+    CHECK_EQ(gbnf_cache_stats(&vv).misses, misses1);
+
+    /* Differential bit-identical mask parity + mask-walk reduction vs eager render */
+    {
+        ChatRenderOptions opt_eag;
+        opt_eag.allow_defer_think = false;
+        opt_eag.tool_choice       = "required";
+        ChatRender eager_render;
+        std::string rwhy;
+        const json msgs = json::array({ json{ { "role", "user" }, { "content", "Weather in Paris?" } } });
+        const json tools = json::parse(tools_json);
+        REQUIRE_EQ(chat.apply(msgs, tools, opt_eag, &eager_render, &rwhy), RAD_OK);
+        CHECK(!eager_render.grammar_defer_think);
+        CHECK(eager_render.grammar_defer_think_breaks.empty());
+
+        const int64_t n_words = grammar_mask_words(vv.n_tokens());
+        auto diff_check = [&](const std::string& reply, bool expect_eog, bool check_zero_all) {
+            GrammarSpec sd, se;
+            sd.kind         = GrammarKind::Gbnf;
+            sd.text         = r1.sp.grammar;
+            sd.program      = r1.sp.grammar_program;
+            sd.defer_think  = true;
+            sd.think_span   = r1.sp.reasoning;
+            sd.think_breaks = r1.sp.grammar_defer_think_breaks;
+            se.kind         = GrammarKind::Gbnf;
+            se.text         = eager_render.grammar;
+            se.prefix       = eager_render.generation_prompt;
+            std::unique_ptr<GrammarBackend> gd, ge;
+            std::string gerr;
+            REQUIRE_EQ(grammar_create(sd, vv, &gd, &gerr), RAD_OK);
+            REQUIRE_EQ(grammar_create(se, vv, &ge, &gerr), RAD_OK);
+
+            const uint64_t w0 = gd->masks_walked();
+            uint64_t think_steps_skipped = 0;
+            std::vector<int32_t> toks = qtok.encode(reply, false, true);
+            std::vector<uint32_t> md((size_t)n_words, 0u), me((size_t)n_words, 0u);
+            for (size_t i = 0; i <= toks.size(); ++i) {
+                CHECK_EQ(gd->complete(), ge->complete());
+                if (gd->deferring_think()) {
+                    CHECK(!gd->constrains());
+                    ++think_steps_skipped;
+                }
+                REQUIRE_EQ(gd->fill_mask(md.data(), n_words), RAD_OK);
+                REQUIRE_EQ(ge->fill_mask(me.data(), n_words), RAD_OK);
+                if (gd->deferring_think() || check_zero_all) CHECK_EQ(gd->masks_walked(), w0);
+                if (gd->deferring_think() && !gd->complete()) {
+                    md[(size_t)(1 >> 5)] &= ~(1u << (uint32_t)(1 & 31));
+                }
+                CHECK(md == me);
+                if (i < toks.size()) {
+                    REQUIRE_EQ(gd->accept_token(toks[i]), RAD_OK);
+                    REQUIRE_EQ(ge->accept_token(toks[i]), RAD_OK);
+                }
+            }
+            CHECK(think_steps_skipped > 10);
+            CHECK_EQ(gd->accept_token(1) == RAD_OK, expect_eog);
+            CHECK_EQ(ge->accept_token(1) == RAD_OK, expect_eog);
+        };
+
+        diff_check("Long chain of thought before calling weather tool.\n</think>\n\n"
+                   "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+                   "</function>\n</tool_call>", true, false);
+        diff_check("Direct break without closing think.<tool_call>\n<function=get_weather>\n"
+                   "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>", true, true);
+        diff_check("Prose <tool_call>\n mention inside thought.\n</think>\n\n"
+                   "<tool_call>\n<function=get_time>\n</function>\n</tool_call>", true, false);
+    }
+
+    /* 2. Named tool_choice: {"type":"function","function":{"name":"get_weather"}} */
+    {
+        const std::string named_body =
+            R"({"model":"test-model","messages":[{"role":"user","content":"Weather?"}],)"
+            R"("tools":)" + tools_json +
+            R"(,"tool_choice":{"type":"function","function":{"name":"get_weather"}}})";
+        OaiRequest rn;
+        REQUIRE_EQ(parse_chat_request(named_body, deps, f.limits(), &rn, &err), RAD_OK);
+        CHECK(rn.sp.grammar_defer_think);
+        CHECK(rn.sp.grammar_defer_think_breaks == (std::vector<std::string>{ "<tool_call>\n" }));
+
+        GrammarSpec sd;
+        sd.kind         = GrammarKind::Gbnf;
+        sd.text         = rn.sp.grammar;
+        sd.program      = rn.sp.grammar_program;
+        sd.defer_think  = true;
+        sd.think_span   = rn.sp.reasoning;
+        sd.think_breaks = rn.sp.grammar_defer_think_breaks;
+        std::unique_ptr<GrammarBackend> gd;
+        std::string gerr;
+        REQUIRE_EQ(grammar_create(sd, vv, &gd, &gerr), RAD_OK);
+        /* Direct break with WRONG tool (`get_time`) leaves EOG forbidden! */
+        for (int32_t t : qtok.encode("Skip:<tool_call>\n<function=get_time>\n</function>\n</tool_call>",
+                                     false, true))
+            REQUIRE_EQ(gd->accept_token(t), RAD_OK);
+        CHECK(!gd->complete());
+        CHECK_EQ(gd->accept_token(1), RAD_E_STATE);
+        /* Closing `</think>` then enforces `get_weather`! */
+        for (int32_t t : qtok.encode("\n</think>\n\n<tool_call>\n<function=get_weather>\n"
+                                     "<parameter=city>\nNYC\n</parameter>\n</function>\n</tool_call>",
+                                     false, true))
+            REQUIRE_EQ(gd->accept_token(t), RAD_OK);
+        CHECK(gd->complete());
+        CHECK_EQ(gd->accept_token(1), RAD_OK);
+    }
+
+    /* 3. tool_choice: "auto" stays lazy (not deferred) */
+    {
+        const std::string auto_body =
+            R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],)"
+            R"("tools":)" + tools_json + R"(,"tool_choice":"auto"})";
+        OaiRequest ra;
+        REQUIRE_EQ(parse_chat_request(auto_body, deps, f.limits(), &ra, &err), RAD_OK);
+        CHECK(ra.sp.grammar_lazy);
+        CHECK(!ra.sp.grammar_defer_think);
+        CHECK(ra.sp.grammar_defer_think_breaks.empty());
+    }
+
+    /* 4. enable_thinking: false AND reasoning_effort: "none" with tool_choice: "required" stay eager */
+    for (const std::string& extra : { std::string(R"(,"enable_thinking":false)"),
+                                      std::string(R"(,"reasoning_effort":"none")") }) {
+        const std::string body =
+            R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],)"
+            R"("tools":)" + tools_json + R"(,"tool_choice":"required")" + extra + "}";
+        OaiRequest rnt;
+        REQUIRE_EQ(parse_chat_request(body, deps, f.limits(), &rnt, &err), RAD_OK);
+        CHECK(!rnt.sp.grammar_defer_think);
+        CHECK(rnt.sp.grammar_defer_think_breaks.empty());
+        CHECK(!rnt.sp.reasoning.starts_open);
+    }
+
+    /* 5. Eager fallback when think_close exceeds 16 tokens clears grammar_defer_think_breaks */
+    {
+        Fixture f_fb;
+        struct DeferBreakFakeChat : FakeChatTemplate {
+            int apply(const json& messages, const json& tools, const ChatRenderOptions& opt,
+                      ChatRender* out, std::string* why) const override {
+                const int st = FakeChatTemplate::apply(messages, tools, opt, out, why);
+                if (st < 0) return st;
+                out->grammar_defer_think = opt.allow_defer_think && !out->grammar.empty();
+                if (out->grammar_defer_think) out->grammar_defer_think_breaks = { "<tool_call>\n" };
+                return RAD_OK;
+            }
+        } dfc;
+        dfc.think_open                = "<think>";
+        dfc.think_close               = "01234567890123456789"; /* 20 byte tokens > 16 */
+        dfc.think_starts_open         = true;
+        dfc.reports_generation_prompt = true;
+
+        OaiDeps fb_deps = f_fb.odeps();
+        fb_deps.chat    = &dfc;
+        OaiRequest rfb;
+        REQUIRE_EQ(parse_chat_request(
+            R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}})",
+            fb_deps, f_fb.limits(), &rfb, &err), RAD_OK);
+        CHECK(!rfb.sp.grammar_defer_think);
+        CHECK(rfb.sp.grammar_defer_think_breaks.empty());
+    }
 }
 
 RAD_TEST_MAIN()

@@ -2138,6 +2138,7 @@ int Server::ttc_start_judge(const OaiRequest& r, TtcMode mode,
     judge_req->sp.grammar_program.reset();
     judge_req->sp.grammar_lazy = false;
     judge_req->sp.grammar_defer_think = false;
+    judge_req->sp.grammar_defer_think_breaks.clear();
     judge_req->sp.grammar_triggers.clear();
     judge_req->sp.grammar_prefix.clear();
     judge_req->cast_suppress_steer = !judge_req->sp.grammar.empty();
@@ -2168,6 +2169,7 @@ int Server::ttc_start_judge(const OaiRequest& r, TtcMode mode,
                 judge_req->sp.grammar = render.grammar;
                 judge_req->sp.grammar_lazy = render.grammar_lazy;
                 judge_req->sp.grammar_defer_think = false;
+                judge_req->sp.grammar_defer_think_breaks.clear();
                 judge_req->sp.grammar_triggers = render.grammar_triggers;
                 judge_req->sp.grammar_prefix =
                     render.grammar_raw ? std::string() : render.generation_prompt;
@@ -2254,6 +2256,7 @@ int Server::ttc_start_patch(const OaiRequest& r, std::string_view route_name,
     patch_req->sp.grammar_program.reset();
     patch_req->sp.grammar_lazy = false;
     patch_req->sp.grammar_defer_think = false;
+    patch_req->sp.grammar_defer_think_breaks.clear();
     patch_req->sp.grammar_triggers.clear();
     patch_req->sp.grammar_prefix.clear();
     patch_req->cast_suppress_steer = true;
@@ -2357,6 +2360,7 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
         refine_req->sp.grammar_program.reset();
         refine_req->sp.grammar_lazy = false;
         refine_req->sp.grammar_defer_think = false;
+        refine_req->sp.grammar_defer_think_breaks.clear();
         refine_req->sp.grammar_triggers.clear();
         refine_req->sp.grammar_prefix.clear();
     }
@@ -2420,10 +2424,12 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
                 const std::string next_prefix =
                     (render.grammar_raw || defer_ok) ? std::string() : render.generation_prompt;
                 if (render.grammar == r.sp.grammar) {
-                    refine_req->sp.grammar             = render.grammar;
-                    refine_req->sp.grammar_lazy        = render.grammar_lazy;
-                    refine_req->sp.grammar_defer_think = defer_ok;
-                    refine_req->sp.grammar_triggers    = render.grammar_triggers;
+                    refine_req->sp.grammar                    = render.grammar;
+                    refine_req->sp.grammar_lazy               = render.grammar_lazy;
+                    refine_req->sp.grammar_defer_think        = defer_ok;
+                    refine_req->sp.grammar_defer_think_breaks =
+                        defer_ok ? render.grammar_defer_think_breaks : std::vector<std::string>{};
+                    refine_req->sp.grammar_triggers           = render.grammar_triggers;
                     refine_req->sp.grammar_prefix      = next_prefix;
                     refine_req->sp.grammar_program     = r.sp.grammar_program;
                     if (refine_req->sp.reasoning.has_close_seq())
@@ -2437,10 +2443,12 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
                         ok = deps_.grammar->compile(render.grammar, &compiled, gwhy) >= 0;
                     }
                     if (ok) {
-                        refine_req->sp.grammar             = render.grammar;
-                        refine_req->sp.grammar_lazy        = render.grammar_lazy;
-                        refine_req->sp.grammar_defer_think = defer_ok;
-                        refine_req->sp.grammar_triggers    = render.grammar_triggers;
+                        refine_req->sp.grammar                    = render.grammar;
+                        refine_req->sp.grammar_lazy               = render.grammar_lazy;
+                        refine_req->sp.grammar_defer_think        = defer_ok;
+                        refine_req->sp.grammar_defer_think_breaks =
+                            defer_ok ? render.grammar_defer_think_breaks : std::vector<std::string>{};
+                        refine_req->sp.grammar_triggers           = render.grammar_triggers;
                         refine_req->sp.grammar_prefix      = next_prefix;
                         refine_req->sp.grammar_program     = std::move(compiled);
                         if (refine_req->sp.reasoning.has_close_seq())

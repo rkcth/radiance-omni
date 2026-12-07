@@ -796,6 +796,7 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
             spec.defer_think        = !start_active;
             spec.think_start_active = start_active;
             spec.think_span         = eff_span;
+            spec.think_breaks       = sp.grammar_defer_think_breaks;
         }
         spec.prefix = (sp.grammar_lazy || spec.defer_think) ? std::string() : sp.grammar_prefix;
         RAD_TRY(resolve_triggers(*vocab_, sp.grammar_triggers, &spec.trigger_words,
@@ -1367,15 +1368,19 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             }
             /* Capture row-level deferred state BEFORE rolling back tree-speculative push_state(),
              * so rows past `</think>` in a speculative window do NOT inherit the committed dormant
-             * state (which would wrongly suppress EOG or allow late force_close). */
-            const bool defer_think_row = gr && !dead && !row_dead && gr->deferring_think();
+             * state (which would wrongly suppress EOG or allow late force_close). Also lift O(1)
+             * EOG suppression once a direct reasoning-break branch has completed its required call
+             * (`gr->complete()`), preserving exact bit-identical EOG parity with eager grammar. */
+            const bool defer_think_row    = gr && !dead && !row_dead && gr->deferring_think();
+            const bool defer_suppress_eog = defer_think_row && !gr->complete();
             if (pushed) RAD_TRY(gr->rollback());   /* back to the committed state for the next row */
 
-            /* While a `<think>`-deferred grammar waits inside `<think>`, suppress EOG tokens in
-             * O(1) (without calling `fill_mask()`), matching eager grammar's guarantee that
-             * constrained requests (`json_schema`, `tool_choice=required`) cannot terminate
-             * prematurely with empty content inside `<think>`. */
-            if (defer_think_row && !eog_ids_.empty())
+            /* While a `<think>`-deferred grammar waits inside `<think>` with no completed direct
+             * break call, suppress EOG tokens in O(1) (without calling `fill_mask()`), matching
+             * eager grammar's guarantee that constrained requests (`json_schema`,
+             * `tool_choice=required`) cannot terminate prematurely with empty content inside
+             * `<think>`. */
+            if (defer_suppress_eog && !eog_ids_.empty())
                 suppress_unless_empty(p, row, eog_ids_);
 
             /* Apply request-level suppressions BEFORE force_close so force_close checks the

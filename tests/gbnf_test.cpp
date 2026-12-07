@@ -3000,4 +3000,596 @@ TEST(deferred_think_grammar_single_and_multitoken_zero_mask_and_speculative_roll
     }
 }
 
+TEST(deferred_think_grammar_reasoning_breaks_tool_required_parity) {
+    /* Exhaustive differential parity for `DeferredThinkGrammar` with `think_breaks` (e.g.
+     * Qwen4 XML `tool_choice: "required"` and named `tool_choice`), covering:
+     *   1. Single-token `</think>`: normal think->call, direct `<tool_call>\n` break (split
+     *      across tokens + false-alarm `<tool_call> `), prose `<tool_call>\n` mention inside
+     *      `<think>`, invalid direct break under named tool, and EOG admissibility parity.
+     *   2. Multi-token BPE `</think>`: glued `</think><tool_call>\n` (`close_start < break_start`),
+     *      glued-tail ban `">."` un-banned when admitted inside Branch U parameter string, and
+     *      ultra-rare `</think>` inside an unclosed tool parameter string (dual-alive union!).
+     *   3. Deeply nested speculative `push_state()` / `rollback()` across every transition
+     *      (`Watching -> Alive -> complete`, `Alive -> Dead -> Active`, dual-alive rollback). */
+    SimpleVocab v;
+    const int32_t t_eos      = v.add("<|im_end|>", /*eog=*/true);
+    const int32_t t_open     = v.add("<think>");
+    const int32_t t_close    = v.add("</think>");
+    const int32_t t_tc_open  = v.add("<tool_call>");
+    const int32_t t_tc_close = v.add("</tool_call>");
+    const int32_t t_fn_get   = v.add("<function=get_weather>\n");
+    const int32_t t_fn_bad   = v.add("<function=other_tool>\n");
+    const int32_t t_fn_end   = v.add("</function>\n");
+    const int32_t t_p_open   = v.add("<parameter=city>\n");
+    const int32_t t_p_end    = v.add("</parameter>\n");
+    const int32_t t_prose1   = v.add("Thinking about weather. ");
+    const int32_t t_prose2   = v.add("Actually wait, not yet. ");
+    const int32_t t_mt0      = v.add("</");
+    const int32_t t_mt1      = v.add("think");
+    const int32_t t_mt2      = v.add(">");
+    const int32_t t_gt_dot   = v.add(">.");
+    const int32_t t_glued_ct = v.add("</think><tool_call>\n");
+    int32_t ch_tok[128] = {};
+    for (int c = 1; c < 128; ++c) ch_tok[c] = v.add(std::string(1, (char)c));
+
+    const int64_t n_words = grammar_mask_words(v.n_tokens());
+    auto has = [](const std::vector<uint32_t>& m, int32_t id) -> bool {
+        return (m[(size_t)(id >> 5)] & (1u << (uint32_t)(id & 31))) != 0;
+    };
+
+    /* Eager vs deferred Qwen4-style required tool grammar (for `get_weather`):
+     *   tool-call ::= "<tool_call>\n" space "<function=get_weather>\n" space
+     *                 "<parameter=city>\n" ([^<] | "<" [^/] | ...)* "</parameter>\n"
+     *                 space "</function>\n" space "</tool_call>" space
+     * Note: parameter body uses `until-param` allowing arbitrary text (even `</think>`!) up to
+     * `</parameter>\n`, matching real `chat_format_grammar()`. */
+    const std::string space_rule = "space ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n";
+    const std::string until_param =
+        "until-param ::= ([^<] | \"<\" [^/] | \"</\" [^p] | \"</p\" [^a] | \"</pa\" [^r] | "
+        "\"</par\" [^a] | \"</para\" [^m] | \"</param\" [^e] | \"</parame\" [^t] | "
+        "\"</paramet\" [^e] | \"</paramete\" [^r] | \"</parameter\" [^>] | "
+        "\"</parameter>\" [^\\n])*\n";
+    const std::string tool_rules =
+        "tool-call ::= \"<tool_call>\\n\" space \"<function=get_weather>\\n\" space "
+        "\"<parameter=city>\\n\" until-param \"</parameter>\\n\" space \"</function>\\n\" "
+        "space \"</tool_call>\" space\n" + until_param + space_rule;
+    const std::string defer_gbnf = "root ::= \"\\n\"? \"\\n\"? space tool-call\n" + tool_rules;
+    const std::string eager_gbnf =
+        "root ::= \"<think>\" \"\\n\"? ("
+        "([^<] | \"<\" [^/t] | \"</\" [^t] | \"</t\" [^h] | \"</th\" [^i] | \"</thi\" [^n] | "
+        "\"</thin\" [^k] | \"</think\" [^>] | \"<t\" [^o] | \"<to\" [^o] | \"<too\" [^l] | "
+        "\"<tool\" [^_] | \"<tool_\" [^c] | \"<tool_c\" [^a] | \"<tool_ca\" [^l] | "
+        "\"<tool_cal\" [^l] | \"<tool_call\" [^>] | \"<tool_call>\" [^\\n])* | "
+        "([^<] | \"<\" [^/] | \"</\" [^t] | \"</t\" [^h] | \"</th\" [^i] | \"</thi\" [^n] | "
+        "\"</thin\" [^k] | \"</think\" [^>])* \"\\n\"? \"</think>\" \"\\n\"? \"\\n\"?"
+        ")? space tool-call\n" + tool_rules;
+
+    std::string err;
+    std::shared_ptr<const GbnfProgram> defer_prog;
+    REQUIRE_EQ(gbnf_compile(defer_gbnf, "root", &v, &defer_prog, &err), RAD_OK);
+
+    auto make_eager = [&]() -> std::unique_ptr<GrammarBackend> {
+        GrammarSpec se;
+        se.kind   = GrammarKind::Gbnf;
+        se.text   = eager_gbnf;
+        se.prefix = "<think>\n";
+        std::unique_ptr<GrammarBackend> ge;
+        CHECK_EQ(grammar_create(se, v, &ge, &err), RAD_OK);
+        return ge;
+    };
+
+    /* Helper: verify exact effective-mask parity (accounting for Sampler's O(1) EOG suppression
+     * when `deferring_think() && !complete()`) across every token of `seq`. */
+    auto check_trajectory = [&](const ReasoningSpan& span, const std::vector<int32_t>& seq,
+                                bool expect_zero_walks_before_close,
+                                int32_t close_stop_step = -1) {
+        GrammarSpec sd;
+        sd.kind         = GrammarKind::Gbnf;
+        sd.text         = defer_gbnf;
+        sd.program      = defer_prog;
+        sd.defer_think  = true;
+        sd.think_span   = span;
+        sd.think_breaks = { "<tool_call>\n" };
+        std::unique_ptr<GrammarBackend> gd;
+        REQUIRE_EQ(grammar_create(sd, v, &gd, &err), RAD_OK);
+        auto ge = make_eager();
+
+        const uint64_t w0 = gd->masks_walked();
+        std::vector<uint32_t> md((size_t)n_words, 0u), me((size_t)n_words, 0u);
+        for (size_t i = 0; i <= seq.size(); ++i) {
+            CHECK_EQ(gd->complete(), ge->complete());
+            REQUIRE_EQ(gd->fill_mask(md.data(), n_words), RAD_OK);
+            REQUIRE_EQ(ge->fill_mask(me.data(), n_words), RAD_OK);
+            if (expect_zero_walks_before_close &&
+                (close_stop_step < 0 || (int32_t)i <= close_stop_step)) {
+                CHECK_EQ(gd->masks_walked(), w0);
+            }
+            /* While `deferring_think() && !complete()`, Sampler suppresses EOG in O(1); apply the
+             * identical EOG bit clear before comparing every single bit of the vocab bitmask! */
+            if (gd->deferring_think() && !gd->complete()) {
+                md[(size_t)(t_eos >> 5)] &= ~(1u << (uint32_t)(t_eos & 31));
+            }
+            /* Compare every token bit (for single-token special `</think>`, skip literal BPE
+             * `</think>` tokens `t_glued_ct` while still inside `<think>` since single-token mode
+             * intentionally matches strictly on `span.close`). */
+            for (int32_t tid = 0; tid < v.n_tokens(); ++tid) {
+                if (span.effective_close_len() == 1 && gd->deferring_think() &&
+                    (tid == t_glued_ct))
+                    continue;
+                CHECK_EQ(has(md, tid), has(me, tid));
+            }
+            if (i < seq.size()) {
+                const int st_d = gd->accept_token(seq[i]);
+                const int st_e = ge->accept_token(seq[i]);
+                CHECK_EQ(st_d == RAD_OK, st_e == RAD_OK);
+                REQUIRE_EQ(st_d, RAD_OK);
+            }
+        }
+    };
+
+    /* 1. Single-token special `</think>` (Qwen4) */
+    {
+        ReasoningSpan span;
+        span.open        = t_open;
+        span.close       = t_close;
+        span.starts_open = true;
+        span.set_close_seq(&t_close, 1);
+
+        /* 1a. Normal <think>...</think>\n<tool_call>\n...<tool_call> + EOG (0 walks in <think>) */
+        check_trajectory(span,
+                         { t_prose1, t_prose2, t_close, ch_tok['\n'], t_tc_open, ch_tok['\n'],
+                           t_fn_get, t_p_open, ch_tok['P'], ch_tok['a'], ch_tok['r'], ch_tok['i'],
+                           ch_tok['s'], t_p_end, t_fn_end, t_tc_close, t_eos },
+                         /*expect_zero_walks_before_close=*/true, /*close_stop_step=*/2);
+
+        /* 1b. Direct break skipping </think> (with false-alarm "<tool_call> " first, then split
+         *     "<tool_call>" + "\n") -> 0 GBNF walks across ENTIRE reply, EOG lifted at </tool_call>! */
+        check_trajectory(span,
+                         { t_prose1, t_tc_open, ch_tok[' '], t_prose2, t_tc_open, ch_tok['\n'],
+                           t_fn_get, t_p_open, ch_tok['N'], ch_tok['Y'], ch_tok['C'], t_p_end,
+                           t_fn_end, t_tc_close, t_eos },
+                         /*expect_zero_walks_before_close=*/true);
+
+        /* 1c. Prose mention of "<tool_call>\n" inside <think> -> Branch U dies, EOG stays
+         *     forbidden, Branch C survives to </think> and enforces real tool call! */
+        check_trajectory(span,
+                         { t_prose1, t_tc_open, ch_tok['\n'], t_prose2, t_close, ch_tok['\n'],
+                           t_tc_open, ch_tok['\n'], t_fn_get, t_p_open, ch_tok['L'], ch_tok['A'],
+                           t_p_end, t_fn_end, t_tc_close, t_eos },
+                         /*expect_zero_walks_before_close=*/true, /*close_stop_step=*/4);
+
+        /* 1d. Invalid direct break (wrong tool name under named tool_choice) -> Branch U dies,
+         *     EOG stays forbidden after </tool_call>, then </think> enforces get_weather! */
+        check_trajectory(span,
+                         { t_prose1, t_tc_open, ch_tok['\n'], t_fn_bad, t_fn_end, t_tc_close,
+                           t_close, ch_tok['\n'], t_tc_open, ch_tok['\n'], t_fn_get, t_p_open,
+                           ch_tok['S'], ch_tok['F'], t_p_end, t_fn_end, t_tc_close, t_eos },
+                         /*expect_zero_walks_before_close=*/true, /*close_stop_step=*/6);
+
+        /* 1e. Ultra-rare: `</think>` appears INSIDE an unclosed `<tool_call>` parameter string!
+         *     Both Branch U (parameter value) and Branch C (post-`</think>`) stay alive in exact
+         *     union until Branch C dies on parameter continuation, and Branch U completes! */
+        check_trajectory(span,
+                         { t_prose1, t_tc_open, ch_tok['\n'], t_fn_get, t_p_open, ch_tok['x'],
+                           t_close, ch_tok['y'], t_p_end, t_fn_end, t_tc_close, t_eos },
+                         /*expect_zero_walks_before_close=*/true, /*close_stop_step=*/6);
+
+        /* 1f. EOG rejected while inside <think> and mid-direct-break, accepted at completion. */
+        GrammarSpec sd;
+        sd.kind         = GrammarKind::Gbnf;
+        sd.text         = defer_gbnf;
+        sd.program      = defer_prog;
+        sd.defer_think  = true;
+        sd.think_span   = span;
+        sd.think_breaks = { "<tool_call>\n" };
+        std::unique_ptr<GrammarBackend> gd;
+        REQUIRE_EQ(grammar_create(sd, v, &gd, &err), RAD_OK);
+        CHECK_EQ(gd->accept_token(t_eos), RAD_E_STATE);
+        REQUIRE_EQ(gd->accept_token(t_tc_open), RAD_OK);
+        REQUIRE_EQ(gd->accept_token(ch_tok['\n']), RAD_OK);
+        CHECK_EQ(gd->accept_token(t_eos), RAD_E_STATE);
+        for (int32_t t : { t_fn_get, t_p_open, ch_tok['A'], t_p_end, t_fn_end, t_tc_close })
+            REQUIRE_EQ(gd->accept_token(t), RAD_OK);
+        CHECK(gd->complete());
+        CHECK_EQ(gd->accept_token(t_eos), RAD_OK);
+    }
+
+    /* 2. Multi-token BPE `</think>` (`</` + `think` + `>`) with `think_breaks` */
+    {
+        ReasoningSpan span;
+        span.starts_open = true;
+        const int32_t cseq[3] = { t_mt0, t_mt1, t_mt2 };
+        span.set_close_seq(cseq, 3, /*update_single=*/false);
+
+        /* 2a. Glued `</think><tool_call>\n`: close_start < break_start closes Branch C first
+         *     without spawning Branch U, replays `<tool_call>\n` into `inner_` directly! */
+        check_trajectory(span,
+                         { t_prose1, t_glued_ct, t_fn_get, t_p_open, ch_tok['O'], ch_tok['K'],
+                           t_p_end, t_fn_end, t_tc_close, t_eos },
+                         /*expect_zero_walks_before_close=*/true, /*close_stop_step=*/1);
+
+        /* 2b. Glued-tail `">."` during `BreakAlive`: inside parameter body, `">."` is valid for
+         *     Branch U even though Branch C bans `">."` after `</think>` -> MUST stay un-banned
+         *     with 0 GBNF mask walks and 100% exact parity vs eager! */
+        check_trajectory(span,
+                         { t_tc_open, ch_tok['\n'], t_fn_get, t_p_open, t_mt0, t_mt1, t_gt_dot,
+                           t_p_end, t_fn_end, t_tc_close, t_eos },
+                         /*expect_zero_walks_before_close=*/true, /*close_stop_step=*/6);
+    }
+
+    /* 3. Deeply nested speculative `push_state()` / `rollback()` across every break transition */
+    {
+        ReasoningSpan span;
+        span.open        = t_open;
+        span.close       = t_close;
+        span.starts_open = true;
+        span.set_close_seq(&t_close, 1);
+
+        GrammarSpec sd;
+        sd.kind         = GrammarKind::Gbnf;
+        sd.text         = defer_gbnf;
+        sd.program      = defer_prog;
+        sd.defer_think  = true;
+        sd.think_span   = span;
+        sd.think_breaks = { "<tool_call>\n" };
+        std::unique_ptr<GrammarBackend> gd;
+        REQUIRE_EQ(grammar_create(sd, v, &gd, &err), RAD_OK);
+        const uint64_t w0 = gd->masks_walked();
+
+        /* 3a. Watching -> push -> Alive -> complete -> rollback back to Watching */
+        REQUIRE_EQ(gd->push_state(), RAD_OK);
+        for (int32_t t : { t_tc_open, ch_tok['\n'], t_fn_get, t_p_open, ch_tok['Z'], t_p_end,
+                           t_fn_end, t_tc_close })
+            REQUIRE_EQ(gd->accept_token(t), RAD_OK);
+        CHECK(gd->complete());
+        CHECK(gd->deferring_think());
+        REQUIRE_EQ(gd->rollback(), RAD_OK);
+        CHECK(!gd->complete());
+        CHECK(gd->deferring_think());
+        CHECK_EQ(gd->masks_walked(), w0);
+
+        /* 3b. Watching -> push1 -> Alive -> push2 -> Dead -> </think> (Active) -> rollback2 (back
+         *     to Alive!) -> finish call (complete!) -> rollback1 (back to Watching!) */
+        REQUIRE_EQ(gd->push_state(), RAD_OK);
+        REQUIRE_EQ(gd->accept_token(t_tc_open), RAD_OK);
+        REQUIRE_EQ(gd->accept_token(ch_tok['\n']), RAD_OK);
+        REQUIRE_EQ(gd->push_state(), RAD_OK);
+        REQUIRE_EQ(gd->accept_token(t_prose2), RAD_OK); /* kills Branch U speculatively */
+        REQUIRE_EQ(gd->accept_token(t_close), RAD_OK);  /* activates Branch C speculatively */
+        CHECK(!gd->deferring_think());
+        CHECK(gd->constrains());
+        REQUIRE_EQ(gd->rollback(), RAD_OK);             /* unwinds to Alive (break_inner_ intact!) */
+        CHECK(gd->deferring_think());
+        CHECK(!gd->complete());
+        for (int32_t t : { t_fn_get, t_p_open, ch_tok['Q'], t_p_end, t_fn_end, t_tc_close })
+            REQUIRE_EQ(gd->accept_token(t), RAD_OK);
+        CHECK(gd->complete());                          /* proves break_inner_ survived rollback! */
+        REQUIRE_EQ(gd->rollback(), RAD_OK);             /* unwinds all the way back to Watching */
+        CHECK(!gd->complete());
+        CHECK(gd->deferring_think());
+
+        /* 3c. Commit Alive, then push -> dual-alive </think> -> inner dies -> rollback to Alive */
+        for (int32_t t : { t_tc_open, ch_tok['\n'], t_fn_get, t_p_open })
+            REQUIRE_EQ(gd->accept_token(t), RAD_OK);
+        REQUIRE_EQ(gd->push_state(), RAD_OK);
+        REQUIRE_EQ(gd->accept_token(t_close), RAD_OK);  /* dual-alive */
+        CHECK(!gd->deferring_think());
+        REQUIRE_EQ(gd->accept_token(ch_tok['a']), RAD_OK); /* kills Branch C, Branch U survives */
+        REQUIRE_EQ(gd->rollback(), RAD_OK);
+        CHECK(gd->deferring_think());
+        for (int32_t t : { ch_tok['b'], t_p_end, t_fn_end, t_tc_close })
+            REQUIRE_EQ(gd->accept_token(t), RAD_OK);
+        CHECK(gd->complete());
+        CHECK_EQ(gd->accept_token(t_eos), RAD_OK);
+        CHECK_EQ(gd->masks_walked(), w0);
+    }
+
+    /* 4. Reset-on-mismatch `until_pattern` parity (P0-1): `<<tool_call>\n`, `</<tool_call>\n`,
+     *    `</t<tool_call>\n`, `<tool_call><tool_call>\n`, AND false-negative recovery where a
+     *    swallowed `<<tool_call>\nprose ` is followed by a real second `<tool_call>\n`! */
+    {
+        ReasoningSpan span;
+        span.open        = t_open;
+        span.close       = t_close;
+        span.starts_open = true;
+        span.set_close_seq(&t_close, 1);
+
+        /* 4a. False-positive EOG guards: `<` / `</` / `</t` / `<tool_call>` immediately before
+         *     `<tool_call>\n` swallows `<` in `until_pattern`, so `complete()` MUST stay false! */
+        for (const std::vector<int32_t>& prefix : std::vector<std::vector<int32_t>>{
+                 { ch_tok['<'] },
+                 { ch_tok['<'], ch_tok['/'] },
+                 { ch_tok['<'], ch_tok['/'], ch_tok['t'] },
+                 { t_tc_open } }) {
+            std::vector<int32_t> seq = prefix;
+            const std::vector<int32_t> call = {
+                t_tc_open, ch_tok['\n'], t_fn_get, t_p_open, ch_tok['P'], t_p_end, t_fn_end,
+                t_tc_close
+            };
+            seq.insert(seq.end(), call.begin(), call.end());
+            /* Must stay incomplete (EOG rejected!) identically to eager! */
+            check_trajectory(span, seq, /*expect_zero_walks_before_close=*/true);
+            /* Follow with real `</think>` + call + EOG -> completes identically! */
+            seq.push_back(t_close);
+            seq.push_back(ch_tok['\n']);
+            seq.insert(seq.end(), call.begin(), call.end());
+            seq.push_back(t_eos);
+            check_trajectory(span, seq, /*expect_zero_walks_before_close=*/true,
+                             /*close_stop_step=*/(int32_t)(prefix.size() + call.size()));
+        }
+
+        /* 4b. False-negative EOG recovery: `<<tool_call>\nprose ` is swallowed, so the SECOND
+         *     `<tool_call>\n...` DOES trigger Branch U and completes with EOG admitted! */
+        check_trajectory(span,
+                         { ch_tok['<'], t_tc_open, ch_tok['\n'], t_prose2,
+                           t_tc_open, ch_tok['\n'], t_fn_get, t_p_open, ch_tok['X'],
+                           t_p_end, t_fn_end, t_tc_close, t_eos },
+                         /*expect_zero_walks_before_close=*/true);
+
+        /* 4c. Single-token mode: glued `</think><tool_call>\n` hits `Close` in `UntilTrieScanner`
+         *     and NEVER falsely spawns `Branch U`! */
+        GrammarSpec sd;
+        sd.kind         = GrammarKind::Gbnf;
+        sd.text         = defer_gbnf;
+        sd.program      = defer_prog;
+        sd.defer_think  = true;
+        sd.think_span   = span;
+        sd.think_breaks = { "<tool_call>\n" };
+        std::unique_ptr<GrammarBackend> gd;
+        REQUIRE_EQ(grammar_create(sd, v, &gd, &err), RAD_OK);
+        for (int32_t t : { t_glued_ct, t_fn_get, t_p_open, ch_tok['Z'], t_p_end, t_fn_end,
+                           t_tc_close })
+            REQUIRE_EQ(gd->accept_token(t), RAD_OK);
+        CHECK(!gd->complete());
+        CHECK_EQ(gd->accept_token(t_eos), RAD_E_STATE);
+    }
+
+    /* 5. Dead dual-alive `constrains()` MUST remain `true` (P0-2) and dual-alive
+     *    `accept_token(t_eos)` MUST be strictly read-only without killing sibling (P1-3). */
+    {
+        ReasoningSpan span;
+        span.open        = t_open;
+        span.close       = t_close;
+        span.starts_open = true;
+        span.set_close_seq(&t_close, 1);
+
+        GrammarSpec sd;
+        sd.kind         = GrammarKind::Gbnf;
+        sd.text         = defer_gbnf;
+        sd.program      = defer_prog;
+        sd.defer_think  = true;
+        sd.think_span   = span;
+        sd.think_breaks = { "<tool_call>\n" };
+        std::unique_ptr<GrammarBackend> gd;
+        REQUIRE_EQ(grammar_create(sd, v, &gd, &err), RAD_OK);
+        std::vector<uint32_t> mask((size_t)n_words, 0u);
+
+        /* Enter dual-alive via `</think>` inside `<parameter=city>` */
+        for (int32_t t : { t_tc_open, ch_tok['\n'], t_fn_get, t_p_open, t_close })
+            REQUIRE_EQ(gd->accept_token(t), RAD_OK);
+        CHECK(!gd->deferring_think());
+        /* Probe EOG while neither is complete: returns RAD_E_STATE, MUST NOT kill either branch! */
+        CHECK_EQ(gd->accept_token(t_eos), RAD_E_STATE);
+        REQUIRE_EQ(gd->fill_mask(mask.data(), n_words), RAD_OK);
+        CHECK(has(mask, t_tc_open));  /* Branch C still alive! */
+        CHECK(has(mask, t_p_end));    /* Branch U still alive! */
+
+        /* Now kill Branch C (`ch_tok['x']`), then kill Branch U (`t_fn_bad` after `t_p_end`):
+         * dead dual-alive MUST keep `constrains() == true` and return `RAD_E_STATE` on fill_mask! */
+        REQUIRE_EQ(gd->accept_token(ch_tok['x']), RAD_OK);
+        REQUIRE_EQ(gd->accept_token(t_p_end), RAD_OK);
+        CHECK_EQ(gd->accept_token(t_fn_bad), RAD_E_STATE);
+        CHECK(gd->constrains());
+        CHECK(!gd->complete());
+        CHECK_EQ(gd->fill_mask(mask.data(), n_words), RAD_E_STATE);
+    }
+
+    /* 6. `RAD_E_FULL` propagation (P1-1) and read-only dual-alive EOG (P1-3): fatal statuses from
+     *    either branch MUST propagate instead of being downgraded or returning half-union masks. */
+    {
+        struct FatalMockBackend : GrammarBackend {
+            int  accept_tok_rc = RAD_OK;
+            int  accept_str_rc = RAD_OK;
+            int  fill_mask_rc  = RAD_OK;
+            bool is_complete   = false;
+            int  accept_token(int32_t) override { return accept_tok_rc; }
+            int  accept_str(const std::string&, bool = false) override { return accept_str_rc; }
+            int  fill_mask(uint32_t* m, int64_t n) const override {
+                if (fill_mask_rc < 0) return fill_mask_rc;
+                std::fill(m, m + n, 0xFFFFFFFFu);
+                return RAD_OK;
+            }
+            bool complete() const override { return is_complete; }
+            bool constrains() const override { return true; }
+            bool can_speculate() const override { return true; }
+            int  push_state() override { return RAD_OK; }
+            int  rollback() override { return RAD_OK; }
+            bool can_clone() const override { return true; }
+            std::unique_ptr<GrammarBackend> clone() const override {
+                auto c = std::make_unique<FatalMockBackend>();
+                c->accept_tok_rc = accept_tok_rc;
+                c->accept_str_rc = accept_str_rc;
+                c->fill_mask_rc  = fill_mask_rc;
+                c->is_complete   = is_complete;
+                return c;
+            }
+        };
+
+        ReasoningSpan span;
+        span.open        = t_open;
+        span.close       = t_close;
+        span.starts_open = true;
+        span.set_close_seq(&t_close, 1);
+
+        /* 6a. RAD_E_FULL on break spawn `accept_str` poisons wrapper (P1-1): next `constrains()`
+         *     is true, `deferring_think()`/`complete()` are false, `fill_mask()` returns
+         *     `RAD_E_FULL`, AND speculative `rollback()` cleanly un-poisons! */
+        {
+            auto inner = std::make_unique<FatalMockBackend>();
+            inner->accept_str_rc = RAD_E_FULL;
+            auto gd = make_deferred_think_grammar(std::move(inner), span, v.n_tokens(), false, &v,
+                                                  { "<tool_call>\n" });
+            std::vector<uint32_t> mask((size_t)n_words, 0u);
+            REQUIRE_EQ(gd->accept_token(t_tc_open), RAD_OK);
+            /* Speculative fatal hit rewinds cleanly on rollback */
+            REQUIRE_EQ(gd->push_state(), RAD_OK);
+            CHECK_EQ(gd->accept_token(ch_tok['\n']), RAD_E_FULL);
+            CHECK(gd->constrains());
+            CHECK(!gd->deferring_think());
+            CHECK(!gd->complete());
+            CHECK_EQ(gd->fill_mask(mask.data(), n_words), RAD_E_FULL);
+            REQUIRE_EQ(gd->rollback(), RAD_OK);
+            CHECK(gd->deferring_think());
+            CHECK(!gd->constrains());
+            /* Committed fatal hit stays poisoned for next build_step() -> fill_mask() */
+            CHECK_EQ(gd->accept_token(ch_tok['\n']), RAD_E_FULL);
+            CHECK(gd->constrains());
+            CHECK(!gd->deferring_think());
+            CHECK_EQ(gd->fill_mask(mask.data(), n_words), RAD_E_FULL);
+            CHECK_EQ(gd->accept_token(t_prose1), RAD_E_FULL);
+        }
+        /* 6b. Dual-alive `accept_token() -> RAD_E_FULL` (simulating `GbnfGrammar` clearing its
+         *     stacks so a raw `inner_->fill_mask()` would return `RAD_E_STATE` while sibling stays
+         *     1-token behind!): sticky poison guarantees `fill_mask()` returns `RAD_E_FULL` rather
+         *     than a 1-token-stale half-union mask (R2 P1-1)! */
+        {
+            struct DualFatalAcceptMock : GrammarBackend {
+                bool is_clone = false;
+                bool poisoned = false;
+                int  accept_tok_calls = 0;
+                int  accept_token(int32_t) override {
+                    ++accept_tok_calls;
+                    if (!is_clone && accept_tok_calls == 1) {
+                        poisoned = true;
+                        return RAD_E_FULL;
+                    }
+                    return RAD_OK;
+                }
+                int accept_str(const std::string&, bool = false) override { return RAD_OK; }
+                int fill_mask(uint32_t* m, int64_t n) const override {
+                    if (poisoned) return RAD_E_STATE; /* simulates GbnfGrammar empty stacks_ */
+                    std::fill(m, m + n, 0xFFFFFFFFu);
+                    return RAD_OK;
+                }
+                bool complete() const override { return false; }
+                bool constrains() const override { return true; }
+                bool can_speculate() const override { return true; }
+                int  push_state() override { return RAD_OK; }
+                int  rollback() override { poisoned = false; return RAD_OK; }
+                bool can_clone() const override { return true; }
+                std::unique_ptr<GrammarBackend> clone() const override {
+                    auto c = std::make_unique<DualFatalAcceptMock>();
+                    c->is_clone = true;
+                    return c;
+                }
+            };
+            auto inner = std::make_unique<DualFatalAcceptMock>();
+            auto gd = make_deferred_think_grammar(std::move(inner), span, v.n_tokens(), false, &v,
+                                                  { "<tool_call>\n" });
+            REQUIRE_EQ(gd->accept_token(t_tc_open), RAD_OK);
+            REQUIRE_EQ(gd->accept_token(ch_tok['\n']), RAD_OK);
+            REQUIRE_EQ(gd->accept_token(t_close), RAD_OK); /* enters dual-alive */
+            std::vector<uint32_t> mask((size_t)n_words, 0u);
+            /* Next token hits RAD_E_FULL on inner_: wrapper MUST poison and return RAD_E_FULL on
+             * fill_mask() instead of falling back to sibling's stale mask! */
+            CHECK_EQ(gd->accept_token(t_prose1), RAD_E_FULL);
+            CHECK(gd->constrains());
+            CHECK(!gd->complete());
+            CHECK_EQ(gd->fill_mask(mask.data(), n_words), RAD_E_FULL);
+        }
+        /* 6c. RAD_E_FULL on dual-alive `fill_mask` propagates directly */
+        {
+            auto inner = std::make_unique<FatalMockBackend>();
+            inner->fill_mask_rc = RAD_E_FULL;
+            auto gd = make_deferred_think_grammar(std::move(inner), span, v.n_tokens(), false, &v,
+                                                  { "<tool_call>\n" });
+            REQUIRE_EQ(gd->accept_token(t_tc_open), RAD_OK);
+            REQUIRE_EQ(gd->accept_token(ch_tok['\n']), RAD_OK);
+            REQUIRE_EQ(gd->accept_token(t_close), RAD_OK); /* dual-alive */
+            std::vector<uint32_t> mask((size_t)n_words, 0u);
+            CHECK_EQ(gd->fill_mask(mask.data(), n_words), RAD_E_FULL);
+        }
+        /* 6d. Dual-alive `accept_token(t_eos)` when Branch U is complete and Branch C is
+         *     incomplete MUST return RAD_OK without destroying Branch C (P1-3), and direct
+         *     `make_deferred_think_grammar()` wrapping an untriggered lazy `GbnfGrammar` MUST
+         *     delegate EOG to `inner_` (`RAD_OK`, R2 P2-2). */
+        {
+            struct DualEogMock : GrammarBackend {
+                bool    is_clone    = false;
+                bool    is_complete = false;
+                int32_t eog_id      = 0;
+                int accept_token(int32_t tok) override {
+                    if (tok == eog_id) return is_complete ? RAD_OK : RAD_E_STATE;
+                    return RAD_OK;
+                }
+                int accept_str(const std::string&, bool = false) override { return RAD_OK; }
+                int fill_mask(uint32_t* m, int64_t n) const override {
+                    std::fill(m, m + n, 0u);
+                    m[0] = is_clone ? 2u : 4u;
+                    return RAD_OK;
+                }
+                bool complete() const override { return is_complete; }
+                bool constrains() const override { return true; }
+                bool can_speculate() const override { return true; }
+                int  push_state() override { return RAD_OK; }
+                int  rollback() override { return RAD_OK; }
+                bool can_clone() const override { return true; }
+                std::unique_ptr<GrammarBackend> clone() const override {
+                    auto c = std::make_unique<DualEogMock>();
+                    c->is_clone    = true;
+                    c->is_complete = true; /* Branch U complete, Branch C incomplete */
+                    c->eog_id      = eog_id;
+                    return c;
+                }
+            };
+            auto in = std::make_unique<DualEogMock>();
+            in->eog_id = t_eos;
+            auto gd = make_deferred_think_grammar(std::move(in), span, v.n_tokens(), false, &v,
+                                                  { "<tool_call>\n" });
+            REQUIRE_EQ(gd->accept_token(t_tc_open), RAD_OK);
+            REQUIRE_EQ(gd->accept_token(ch_tok['\n']), RAD_OK);
+            REQUIRE_EQ(gd->accept_token(t_close), RAD_OK); /* dual-alive */
+            CHECK(gd->complete());
+            REQUIRE_EQ(gd->accept_token(t_eos), RAD_OK);   /* MUST NOT kill incomplete inner! */
+            std::vector<uint32_t> mask((size_t)n_words, 0u);
+            REQUIRE_EQ(gd->fill_mask(mask.data(), n_words), RAD_OK);
+            CHECK_EQ(mask[0], 6u); /* BOTH bit 1 (clone) AND bit 2 (inner) still alive! */
+
+            /* Direct `make_deferred_think_grammar()` wrapping an untriggered lazy grammar */
+            GrammarSpec sl;
+            sl.kind          = GrammarKind::Gbnf;
+            sl.text          = defer_gbnf;
+            sl.lazy          = true;
+            sl.trigger_words = { "<tool_call>\n" };
+            std::unique_ptr<GrammarBackend> lazy_inner;
+            REQUIRE_EQ(grammar_create(sl, v, &lazy_inner, &err), RAD_OK);
+            auto wrapped_lazy = make_deferred_think_grammar(std::move(lazy_inner), span,
+                                                            v.n_tokens(), false, &v);
+            CHECK(!wrapped_lazy->deferring_think());
+            CHECK(!wrapped_lazy->constrains());
+            CHECK_EQ(wrapped_lazy->accept_token(t_eos), RAD_OK);
+        }
+        /* 6e. Overlong UTF-8 `0xC0 0xBC` (invalid encoding of '<') before `tool_call>\n` MUST NOT
+         *     trigger `UntilTrieScanner` (R2 P2-1). */
+        {
+            SimpleVocab v_utf = v;
+            const int32_t t_overlong_lt = v_utf.add(std::string("\xC0\xBC", 2));
+            const int32_t t_rest        = v_utf.add("tool_call>\n");
+            GrammarSpec sd;
+            sd.kind         = GrammarKind::Gbnf;
+            sd.text         = defer_gbnf;
+            sd.defer_think  = true;
+            sd.think_span   = span;
+            sd.think_breaks = { "<tool_call>\n" };
+            std::unique_ptr<GrammarBackend> gd;
+            REQUIRE_EQ(grammar_create(sd, v_utf, &gd, &err), RAD_OK);
+            for (int32_t t : { t_overlong_lt, t_rest, t_fn_get, t_p_open, ch_tok['A'], t_p_end,
+                               t_fn_end, t_tc_close })
+                REQUIRE_EQ(gd->accept_token(t), RAD_OK);
+            CHECK(!gd->complete());
+            CHECK_EQ(gd->accept_token(t_eos), RAD_E_STATE);
+        }
+    }
+}
+
 RAD_TEST_MAIN()

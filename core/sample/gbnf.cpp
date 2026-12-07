@@ -1773,6 +1773,21 @@ int GbnfGrammar::rollback() {
     return RAD_OK;
 }
 
+std::unique_ptr<GbnfGrammar> GbnfGrammar::clone() const {
+    auto copy = std::make_unique<GbnfGrammar>();
+    copy->vocab_            = vocab_;
+    copy->prog_             = prog_;
+    copy->stacks_           = stacks_;
+    copy->partial_utf8_     = partial_utf8_;
+    copy->at_               = at_;
+    copy->awaiting_trigger_ = awaiting_trigger_;
+    copy->trigger_tokens_   = trigger_tokens_;
+    copy->scanner_          = scanner_;
+    copy->scan_             = scan_;
+    copy->recent_           = recent_;
+    return copy;
+}
+
 /* The mask for the current state, with no memo. */
 int GbnfGrammar::mask_compute(uint32_t* bitmask, int64_t n_words) const {
     std::fill(bitmask, bitmask + n_words, 0u);

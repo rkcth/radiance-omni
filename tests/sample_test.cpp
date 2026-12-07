@@ -4728,4 +4728,227 @@ TEST(deferred_think_grammar_sampler_speculation_prompt_states_and_force_close) {
     }
 }
 
+TEST(deferred_think_tool_required_breaks_sampler_speculation_and_budget) {
+    /* End-to-end Sampler integration for `<think>`-deferred `tool_choice: "required"` with
+     * `grammar_defer_think_breaks`:
+     *   1. Direct `<tool_call>\n` break (skipping `</think>`) under both normal decode AND
+     *      DFlash2 chain / tree speculation: 0 `grammar_mask_fills()`, EOG suppressed inside
+     *      `<think>` and mid-call, EOG suppression LIFTED on the exact row where `</tool_call>`
+     *      completes (without leaking to sibling `<think>` rows!).
+     *   2. Prose `<tool_call>\n` mention + `thinking_budget` `force_close` forces `</think>` and
+     *      immediately enforces the required tool grammar on the very next token! */
+    SimpleVocab v;
+    const int32_t t_eos      = v.add("<|im_end|>", /*eog=*/true);
+    const int32_t t_open     = v.add("<think>");
+    const int32_t t_close    = v.add("</think>");
+    const int32_t t_prose    = v.add("thinking");
+    const int32_t t_tc_open  = v.add("<tool_call>");
+    const int32_t t_nl       = v.add("\n");
+    const int32_t t_fn       = v.add("<function=ping>\n</function>\n");
+    const int32_t t_tc_close = v.add("</tool_call>");
+    const int64_t n_vocab    = v.n_tokens();
+
+    const std::string gbnf =
+        "root ::= \"\\n\"? \"<tool_call>\\n\" \"<function=ping>\\n</function>\\n\" \"</tool_call>\"\n";
+    std::shared_ptr<const GbnfProgram> prog;
+    std::string err;
+    REQUIRE_EQ(gbnf_compile(gbnf, "root", &v, &prog, &err), RAD_OK);
+
+    HostChain ch(n_vocab, /*max_seqs=*/4, /*max_spec=*/6);
+    NEED_CHAIN(ch)
+    ch.s.attach_vocab(&v);
+
+    auto bit_set = [&](int64_t row, int32_t tok) -> bool {
+        int64_t n = 0;
+        const DeviceSampleParams* ps = ch.s.staged_params(&n);
+        if (row >= n || (ps[row].flags & RAD_SP_MASK) == 0) return true;
+        const uint32_t* m = ch.s.staged_mask(row);
+        return (m[tok >> 5] & (1u << (uint32_t)(tok & 31))) != 0u;
+    };
+
+    /* 1. Tree-speculative verify covering direct `<tool_call>\n` break completion vs sibling
+     *    `<think>` branch + zero `grammar_mask_fills()`. */
+    {
+        SamplingParams sp = greedy_params();
+        sp.grammar                    = gbnf;
+        sp.grammar_program            = prog;
+        sp.grammar_defer_think        = true;
+        sp.grammar_defer_think_breaks = { "<tool_call>\n" };
+        sp.reasoning.open             = t_open;
+        sp.reasoning.close            = t_close;
+        sp.reasoning.starts_open      = true;
+        sp.reasoning.set_close_seq(&t_close, 1);
+
+        Request r = make_req(201, { t_open }, sp);
+        REQUIRE_EQ(ch.s.begin_request(r.id, sp, &err, &r.prompt), RAD_OK);
+        const uint64_t fills0 = ch.s.grammar_mask_fills();
+
+        /* Tree from committed `<think>`:
+         *   row 0 (committed `<think>`):                EOG suppressed
+         *   row 1 (after `<tool_call>`):                EOG suppressed (break not yet complete)
+         *   row 2 (after `<tool_call>`, `\n`):          EOG suppressed (BreakAlive mid-call)
+         *   row 3 (after `<tool_call>`, `\n`, fn):      EOG suppressed (BreakAlive mid-call)
+         *   row 4 (after ..., `</tool_call>`):          COMPLETE! EOG MUST be admitted!
+         *   row 5 (sibling off row 0: `thinking`):      still `<think>` -> EOG suppressed! */
+        const int32_t tdraft[5] = { t_tc_open, t_nl, t_fn, t_tc_close, t_prose };
+        const int32_t tpar[5]   = { 0, 1, 2, 3, 0 };
+        r.draft        = tdraft;
+        r.draft_parent = tpar;
+        r.n_draft      = 5;
+
+        REQUIRE_EQ(ch.s.build_step({ &r }), RAD_OK);
+        CHECK_EQ(ch.s.grammar_mask_fills(), fills0); /* ZERO GBNF mask fills! */
+        CHECK(!bit_set(0, t_eos));                   /* row 0: EOG suppressed */
+        CHECK(!bit_set(1, t_eos));                   /* row 1: EOG suppressed */
+        CHECK(!bit_set(2, t_eos));                   /* row 2: EOG suppressed */
+        CHECK(!bit_set(3, t_eos));                   /* row 3: EOG suppressed */
+        CHECK(bit_set(4, t_eos));                    /* row 4: direct break complete -> EOG open! */
+        CHECK(!bit_set(5, t_eos));                   /* row 5: sibling `<think>` -> EOG suppressed */
+
+        /* Now commit the direct break step-by-step and verify sampler picks EOG ONLY at end! */
+        r.draft = nullptr;
+        r.draft_parent = nullptr;
+        r.n_draft = 0;
+        std::vector<float> lg_eog((size_t)n_vocab, -5.0f);
+        lg_eog[(size_t)t_eos]   = 20.0f; /* strongly prefer EOG */
+        lg_eog[(size_t)t_prose] = 10.0f;
+        std::vector<int32_t> tok;
+        /* Inside <think>: EOG suppressed -> picks t_prose (0 GBNF mask fills) */
+        CHECK_OK(ch.step({ &r }, lg_eog, &tok));
+        CHECK_EQ(tok[0], t_prose);
+        CHECK_EQ(ch.s.grammar_mask_fills(), fills0);
+        for (int32_t t : { t_prose, t_tc_open, t_nl, t_fn }) {
+            REQUIRE_EQ(ch.s.accept_token(r.id, t), RAD_OK);
+            r.output.push_back(t);
+            /* Still incomplete -> EOG MUST stay suppressed! */
+            CHECK_OK(ch.step({ &r }, lg_eog, &tok));
+            CHECK_EQ(tok[0], t_prose);
+        }
+        /* Accept `</tool_call>` -> now complete -> sampler immediately picks EOG! */
+        REQUIRE_EQ(ch.s.accept_token(r.id, t_tc_close), RAD_OK);
+        r.output.push_back(t_tc_close);
+        CHECK_OK(ch.step({ &r }, lg_eog, &tok));
+        CHECK_EQ(tok[0], t_eos);
+        CHECK_EQ(ch.s.grammar_mask_fills(), fills0);
+        ch.s.end_request(r.id);
+    }
+
+    /* 2. Prose `<tool_call>\n` inside `<think>` + `thinking_budget` `force_close` forces `</think>`
+     *    and immediately enforces required tool call grammar! */
+    {
+        SamplingParams sp = greedy_params();
+        sp.grammar                    = gbnf;
+        sp.grammar_program            = prog;
+        sp.grammar_defer_think        = true;
+        sp.grammar_defer_think_breaks = { "<tool_call>\n" };
+        sp.reasoning.open             = t_open;
+        sp.reasoning.close            = t_close;
+        sp.reasoning.starts_open      = true;
+        sp.reasoning.set_close_seq(&t_close, 1);
+        sp.thinking_budget            = 3;
+
+        Request r = make_req(202, { t_open }, sp);
+        REQUIRE_EQ(ch.s.begin_request(r.id, sp, &err, &r.prompt), RAD_OK);
+        const uint64_t fills0 = ch.s.grammar_mask_fills();
+
+        /* Emit 3 thinking tokens including a prose `<tool_call>\n` mention:
+         * `t_tc_open`, `t_nl`, `t_prose` (kills Branch U; body == 3 reaches budget). */
+        for (int32_t t : { t_tc_open, t_nl, t_prose }) {
+            REQUIRE_EQ(ch.s.accept_token(r.id, t), RAD_OK);
+            r.output.push_back(t);
+        }
+
+        std::vector<float> lg((size_t)n_vocab, -5.0f);
+        lg[(size_t)t_prose] = 20.0f; /* model wants more prose, NOT </think> or <tool_call> */
+        std::vector<int32_t> tok;
+        /* Budget == 3 reached: force_close forces `</think>` with 0 GBNF mask fills! */
+        CHECK_OK(ch.step({ &r }, lg, &tok));
+        CHECK_EQ(tok[0], t_close);
+        CHECK_EQ(ch.s.grammar_mask_fills(), fills0);
+        REQUIRE_EQ(ch.s.accept_token(r.id, t_close), RAD_OK);
+        r.output.push_back(t_close);
+
+        /* Post-`</think>`: grammar activates immediately and forces `<tool_call>` (or `\n`)! */
+        lg[(size_t)t_nl] = -10.0f;
+        lg[(size_t)t_tc_open] = 1.0f;
+        CHECK_OK(ch.step({ &r }, lg, &tok));
+        CHECK_EQ(tok[0], t_tc_open);
+        CHECK_EQ(ch.s.grammar_mask_fills(), fills0 + 1);
+        ch.s.end_request(r.id);
+    }
+
+    /* 3. Dead dual-alive grammar in `Sampler::build_step()` MUST keep `constrains() == true`,
+     *    call `fill_mask()`, and fail the request rather than decode unconstrained (P0-2). */
+    {
+        const std::string param_gbnf =
+            "root ::= \"\\n\"? \"<tool_call>\\n\" \"<function=ping>\\n</function>\\n\" "
+            "([^\\n])* \"</tool_call>\"\n";
+        SamplingParams sp = greedy_params();
+        sp.grammar                    = param_gbnf;
+        sp.grammar_defer_think        = true;
+        sp.grammar_defer_think_breaks = { "<tool_call>\n" };
+        sp.reasoning.open             = t_open;
+        sp.reasoning.close            = t_close;
+        sp.reasoning.starts_open      = true;
+        sp.reasoning.set_close_seq(&t_close, 1);
+
+        Request r = make_req(203, { t_open }, sp);
+        REQUIRE_EQ(ch.s.begin_request(r.id, sp, &err, &r.prompt), RAD_OK);
+        /* Enter BreakAlive -> accept `<function=ping>\n</function>\n` -> enter dual-alive on
+         * `</think>` -> kill Branch C with `t_prose` (valid inside `[^\n]*`), then kill Branch U
+         * with `t_nl` (forbidden inside `[^\n]*`) -> both branches dead! */
+        for (int32_t t : { t_tc_open, t_nl, t_fn, t_close, t_prose }) {
+            REQUIRE_EQ(ch.s.accept_token(r.id, t), RAD_OK);
+            r.output.push_back(t);
+        }
+        /* Reject `t_nl` kills the last live branch -> next build_step MUST fail `r.id`! */
+        CHECK_EQ(ch.s.accept_token(r.id, t_nl), RAD_E_STATE);
+        REQUIRE_EQ(ch.s.build_step({ &r }), RAD_OK);
+        const std::vector<uint64_t> failed = ch.s.take_failed();
+        REQUIRE_EQ(failed.size(), (size_t)1);
+        CHECK_EQ(failed[0], r.id);
+        ch.s.end_request(r.id);
+    }
+
+    /* 4. Fatal `RAD_E_FULL` (stack-count bound exceeded) on `BreakState::Alive` during `<think>`
+     *    poisons `DeferredThinkGrammar` so the next `Sampler::build_step()` fails the request
+     *    cleanly instead of continuing unconstrained (R2 P1-1). */
+    {
+        /* Every `t_fn` branches between two distinct continuations (`"x"` vs `"y"`), doubling live
+         * stacks per token (2^15 = 32768 > 16384 limit -> RAD_E_FULL!). */
+        const std::string blowup_gbnf =
+            "root ::= \"\\n\"? \"<tool_call>\\n\" rep\n"
+            "rep ::= \"<function=ping>\\n</function>\\n\" rep \"x\" | "
+            "\"<function=ping>\\n</function>\\n\" rep \"y\" | \"</tool_call>\"\n";
+        SamplingParams sp = greedy_params();
+        sp.grammar                    = blowup_gbnf;
+        sp.grammar_defer_think        = true;
+        sp.grammar_defer_think_breaks = { "<tool_call>\n" };
+        sp.reasoning.open             = t_open;
+        sp.reasoning.close            = t_close;
+        sp.reasoning.starts_open      = true;
+        sp.reasoning.set_close_seq(&t_close, 1);
+
+        Request r = make_req(204, { t_open }, sp);
+        REQUIRE_EQ(ch.s.begin_request(r.id, sp, &err, &r.prompt), RAD_OK);
+        REQUIRE_EQ(ch.s.accept_token(r.id, t_tc_open), RAD_OK);
+        REQUIRE_EQ(ch.s.accept_token(r.id, t_nl), RAD_OK);
+        r.output.push_back(t_tc_open);
+        r.output.push_back(t_nl);
+
+        int last_st = RAD_OK;
+        for (int i = 0; i < 20 && last_st == RAD_OK; ++i) {
+            last_st = ch.s.accept_token(r.id, t_fn);
+            r.output.push_back(t_fn);
+        }
+        REQUIRE_EQ(last_st, RAD_E_FULL);
+        /* Even though `</think>` was never emitted, sticky poison makes `build_step()` fail `r`! */
+        REQUIRE_EQ(ch.s.build_step({ &r }), RAD_OK);
+        const std::vector<uint64_t> failed = ch.s.take_failed();
+        REQUIRE_EQ(failed.size(), (size_t)1);
+        CHECK_EQ(failed[0], r.id);
+        ch.s.end_request(r.id);
+    }
+}
+
 RAD_TEST_MAIN()

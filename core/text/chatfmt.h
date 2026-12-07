@@ -247,6 +247,10 @@ struct ChatGrammar {
     bool        lazy = false;
     bool        defer_think = false;      /* true when `text` starts immediately after `</think>` */
     std::vector<std::string> trigger_words;
+    /* Reasoning-break openers (e.g. `<tool_call>\n`) active when `defer_think` is true on a
+     * required tool call, so `DeferredThinkGrammar` mirrors eager `reasoning_expr`'s unclosed
+     * break branch with zero GBNF mask walks during `<think>`. */
+    std::vector<std::string> defer_think_breaks;
 };
 
 /* A tool the grammar and the reply parser both read, {"type":"function","function":{...}}; both
