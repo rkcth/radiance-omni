@@ -403,6 +403,10 @@ public:
     bool stopped() const override { return d_.stopped(); }
     std::string stop_hit() const override { return d_.stop_hit(); }
     void defer_stops_until(const std::string& m) override { d_.defer_stops_until(m); }
+    void defer_stops_until_token(int32_t id) override { d_.defer_stops_until_token(id); }
+    void track_think_close_token(int32_t id) override { d_.track_think_close_token(id); }
+    void take_think_close_ends(std::vector<size_t>* out) override { d_.take_think_close_ends(out); }
+    bool tracks_think_close_token() const override { return true; }
 private:
     Detokenizer d_;
 };
@@ -483,6 +487,12 @@ public:
         return std::unique_ptr<IDetokenizer>(new DetokenizerBridge(vocab_, stops, preserved));
     }
 
+    bool is_special_or_added_token(int32_t id) const override {
+        if (id < 0 || id >= vocab_->n_tokens()) return false;
+        const auto t = vocab_->type(id);
+        return t == RAD_TT_CONTROL || t == RAD_TT_USER_DEFINED;
+    }
+
 private:
     std::shared_ptr<const Vocab> vocab_;
     Tokenizer                    tok_;
@@ -514,6 +524,18 @@ public:
         if (keep_) raw_.append(text);
         s_->feed(text, out ? &ev_ : nullptr);
         move_out(out);
+    }
+
+    void set_think_close_token_gate(bool enabled) override {
+        s_->set_think_close_token_gate(enabled);
+    }
+
+    void mark_think_close_end(size_t raw_reply_end_offset) override {
+        s_->mark_think_close_end(raw_reply_end_offset);
+    }
+
+    bool in_reasoning() const override {
+        return s_->in_reasoning();
     }
 
     void finish(std::vector<ReplyDelta>* out) override {

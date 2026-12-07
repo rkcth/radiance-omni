@@ -111,6 +111,10 @@ struct Verdict {
      * text (chatparse.cpp, St::ValClose), where the legacy grammar ended the value there and
      * then failed, lifted or split the call. */
     bool held_suffix = false;
+    /* The streaming parser kept a literal `reasoning_close` inside an inline code span, quoted
+     * string/regex literal, or fenced code block as reasoning text (chatparse.cpp,
+     * St::ThinkCloseLook), where the legacy PEG parser prematurely closed reasoning there. */
+    bool held_think_close = false;
     std::string detail;         /* both answers, when they differ */
 };
 Verdict compare(const Bench& b, const std::string& text);

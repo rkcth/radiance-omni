@@ -226,8 +226,17 @@ struct OaiRequest {
      * back to the caller in the X-Radiance-Ignored-Fields HTTP response header. */
     std::vector<std::string> ignored_fields;
 
+    /* When `reasoning_close` encodes to a single dedicated control/added token ID whose decoded
+     * text exactly equals the trimmed closer (e.g. Qwen4 `248069`, Qwen3 `151668`, DeepSeek,
+     * Gemma4 `<channel|>`), that token ID; -1 otherwise. Appended at the end of OaiRequest. */
+    int32_t     think_close_token = -1;
+
     int  n_choices() const { return (int)prompts.size() * n; }
 };
+
+/* Resolve a single dedicated control/added token ID for `think_close`, or -1 if `think_close`
+ * is empty, multi-token, an ordinary non-special BPE token, or decodes with extra whitespace. */
+int32_t resolve_think_close_token(const ITokenizer* tok, std::string_view think_close);
 
 /* The most questions one System One or Mica request may carry. Each question is a prompt of its
  * own (the whole shared state again), so the count bounds what one request can allocate before
@@ -631,6 +640,14 @@ public:
     /* Feed the text generated since the last push; returns the bytes for what it completed.
      * `is_final` says the generation is over, which resolves whatever the reader was holding. */
     std::string push(std::string_view appended, bool is_final);
+
+    /* Forward single-token `reasoning_close` token-ID gating to the underlying IReplyReader. */
+    void set_think_close_token_gate(bool enabled) {
+        if (reader_) reader_->set_think_close_token_gate(enabled);
+    }
+    void mark_think_close_end(size_t raw_reply_end_offset) {
+        if (reader_) reader_->mark_think_close_end(raw_reply_end_offset);
+    }
 
     /* What closes the choice: the finish reason, and this choice's `timings` when valid
      * (llama.cpp sends them on the final chunk). `u` is the request's usage, for the shapes that

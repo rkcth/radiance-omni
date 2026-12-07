@@ -186,7 +186,16 @@ public:
     /* The reply is complete. Whatever was held is resolved and emitted. Idempotent. */
     void finish(std::vector<ReplyEvent>* out);
 
+    /* Optional token-ID gating for single-token `reasoning_close` markers (e.g. Qwen4 `</think>`
+     * token 248069). When enabled, a `reasoning_close` match in the generated reply closes the
+     * reasoning block only if its raw-reply byte-end offset was registered via
+     * `mark_think_close_end()`; ordinary BPE sub-tokens spelling `</think>` stay reasoning text. */
+    void set_think_close_token_gate(bool enabled);
+    void mark_think_close_end(size_t raw_reply_end_offset);
+
     const ReplyMessage& message() const;
+    /* True while the stream is still inside an unclosed reasoning block. */
+    bool in_reasoning() const;
     /* After finish(): the content with the last call read as text. If the reply ended inside an
      * unclosed call, that is the content before the call followed by the call as `reply` (every
      * byte fed) spells it, end-trimmed like content, since an unclosed call cannot be reported as

@@ -287,8 +287,34 @@ public:
      * no answer. "" matches from the first token. */
     void defer_stops_until(std::string marker) {
         arm_after_ = std::move(marker);
-        armed_ = arm_after_.empty();
+        arm_after_token_ = -1;
+        arm_floor_ = arm_after_.empty() ? 0 : std::string::npos;
         arm_scanned_ = 0;
+    }
+
+    /* Single-token variant of defer_stops_until(): arms stop strings ONLY when the exact
+     * special `token_id` is emitted, never on ordinary BPE sub-tokens spelling `</think>`.
+     * Note: arms stops on the first special `token_id` emitted (even if Layer 2 keeps a
+     * quoted/backticked special token as literal reasoning). */
+    void defer_stops_until_token(int32_t token_id) {
+        arm_after_.clear();
+        arm_after_token_ = token_id;
+        arm_floor_ = token_id < 0 ? 0 : std::string::npos;
+        arm_scanned_ = 0;
+    }
+
+    /* Track exact emitted-stream byte-end offsets for a single-token `reasoning_close` ID so
+     * callers (ReplyStream / Server::pump) can distinguish the genuine control token from
+     * ordinary BPE sub-tokens spelling the same text even across stop/UTF-8 holdbacks. */
+    void track_think_close_token(int32_t token_id) {
+        think_close_token_ = token_id;
+    }
+
+    /* Drain any newly emitted byte-end offsets of the tracked `think_close_token_` into *out. */
+    void take_think_close_ends(std::vector<size_t>* out) {
+        if (!out || ready_close_ends_.empty()) return;
+        out->insert(out->end(), ready_close_ends_.begin(), ready_close_ends_.end());
+        ready_close_ends_.clear();
     }
 
     /* Everything pushed so far, stop string included; the scheduler uses it to tell a stop from
@@ -314,8 +340,16 @@ private:
      * know, so a trailing space is held until the next token and dropped by flush(). */
     bool        hold_space_ = false;
     std::string arm_after_;        /* see defer_stops_until */
-    bool        armed_ = true;
+    int32_t     arm_after_token_ = -1;
+    /* Byte offset inside `pending_` at which stop-string matching becomes legal (`npos` until
+     * armed; shifted down on every `pending_.erase(0, cut)` so pre-arm bytes retained for
+     * stop-prefix holdback are never matched on subsequent pushes). */
+    size_t      arm_floor_ = 0;
     size_t      arm_scanned_ = 0;  /* how far into all_ the search for arm_after_ has reached */
+    int32_t     think_close_token_ = -1;
+    size_t      emitted_bytes_ = 0;
+    std::vector<size_t> pending_close_ends_;
+    std::vector<size_t> ready_close_ends_;
     Tokenizer   tok_;              /* over v_, set up by the first push */
     bool        tok_ready_ = false;
 

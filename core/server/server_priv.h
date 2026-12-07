@@ -45,6 +45,12 @@ struct Server::Generation {
     size_t      stop_cut = std::string::npos;
     std::string stop_word;           /* the stop string at stop_cut, "" when the decoder cut it */
     size_t      emitted = 0;         /* streaming: text already handed to the delta stream */
+    /* Exact raw-reply byte-end offsets in `text` produced by `OaiRequest::think_close_token`
+     * (single special token ID, e.g. Qwen4 248069). Only enabled when `detok` tracks token
+     * offsets (`tracks_think_close_token() == true`). */
+    bool        think_close_gated = false;
+    std::vector<size_t> think_close_ends;
+    size_t      think_close_sent = 0;/* streaming: how many of `think_close_ends` were forwarded */
     std::vector<int32_t> tokens;     /* llama-server's native shape: the ids generated */
     size_t      tokens_sent = 0;     /* ...and how many of them a stream chunk carried */
     int64_t     n_tokens_seen = 0;   /* generated tokens observed from the sink before current */

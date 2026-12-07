@@ -1,5 +1,6 @@
 /* ttc.cpp -- Native C++ KV-shared parallel Test-Time Compute (TTC) implementation. */
 #include "ttc.h"
+#include "text/think_code_ctx.h"
 
 #include <algorithm>
 #include <cctype>
@@ -464,16 +465,59 @@ TtcResolved ttc_resolve(const TtcConfig& server_cfg, int64_t max_ttc_seqs,
     return out;
 }
 
+/* Locate the first genuine `<think>` opener at or after `start`, ignoring literal `<think>`
+ * mentions inside inline backticks, quotes/regexes, or fenced code blocks. */
+static size_t ttc_find_think_open(std::string_view text, size_t start) {
+    ThinkCodeCtx ctx;
+    for (size_t i = start; i < text.size(); ++i) {
+        if (i + 7 <= text.size() && text.compare(i, 7, "<think>") == 0) {
+            ThinkCloseLook look;
+            ThinkCloseLook::Decision dec = look.init(ctx);
+            if (dec == ThinkCloseLook::Decision::Pending) {
+                for (size_t j = i + 7; j < text.size() && dec == ThinkCloseLook::Decision::Pending; ++j)
+                    dec = look.step((unsigned char)text[j]);
+                if (dec == ThinkCloseLook::Decision::Pending) dec = look.finish_eof();
+            }
+            if (dec == ThinkCloseLook::Decision::Close) return i;
+        }
+        ctx.feed(&text[i], 1, {});
+    }
+    return std::string_view::npos;
+}
+
+/* Locate the first genuine `</think>` at or after `start`, sharing `ThinkCodeCtx` +
+ * `ThinkCloseLook` with `core/text/chatparse.cpp` so inline backticks, quotes/regexes, and
+ * fenced code blocks are handled identically while unclosed delimiters never trap a real close.
+ * Always resets `ThinkCodeCtx` (`at_line_start = true`) at `start` to match `chatparse.cpp`. */
+static size_t ttc_find_think_close(std::string_view text, size_t start) {
+    ThinkCodeCtx ctx;
+    static constexpr std::string_view kOpen = "<think>";
+    for (size_t i = start; i < text.size(); ++i) {
+        if (i + 8 <= text.size() && text.compare(i, 8, "</think>") == 0) {
+            ThinkCloseLook look;
+            ThinkCloseLook::Decision dec = look.init(ctx);
+            if (dec == ThinkCloseLook::Decision::Pending) {
+                for (size_t j = i + 8; j < text.size() && dec == ThinkCloseLook::Decision::Pending; ++j)
+                    dec = look.step((unsigned char)text[j]);
+                if (dec == ThinkCloseLook::Decision::Pending) dec = look.finish_eof();
+            }
+            if (dec == ThinkCloseLook::Decision::Close) return i;
+        }
+        ctx.feed(&text[i], 1, kOpen);
+    }
+    return std::string_view::npos;
+}
+
 std::string ttc_strip_think(std::string_view text) {
     std::string out;
     out.reserve(text.size());
     size_t pos = 0;
     while (pos < text.size()) {
-        const size_t open = text.find("<think>", pos);
+        const size_t open = ttc_find_think_open(text, pos);
         if (open == std::string_view::npos) {
             /* Handle implicit open think block where only `</think>` appears. */
             if (pos == 0) {
-                const size_t close = text.find("</think>");
+                const size_t close = ttc_find_think_close(text, 0);
                 if (close != std::string_view::npos) {
                     out.append(text.substr(close + 8));
                     return out;
@@ -483,7 +527,7 @@ std::string ttc_strip_think(std::string_view text) {
             break;
         }
         out.append(text.substr(pos, open - pos));
-        const size_t close = text.find("</think>", open + 7);
+        const size_t close = ttc_find_think_close(text, open + 7);
         if (close == std::string_view::npos) break; /* unclosed think block -> discard tail */
         pos = close + 8;
     }
@@ -493,9 +537,9 @@ std::string ttc_strip_think(std::string_view text) {
 bool ttc_has_closed_think(std::string_view raw_text) {
     size_t pos = 0;
     while (pos < raw_text.size()) {
-        const size_t open = raw_text.find("<think>", pos);
+        const size_t open = ttc_find_think_open(raw_text, pos);
         if (open == std::string_view::npos) return true;
-        const size_t close = raw_text.find("</think>", open + 7);
+        const size_t close = ttc_find_think_close(raw_text, open + 7);
         if (close == std::string_view::npos) return false;
         pos = close + 8;
     }

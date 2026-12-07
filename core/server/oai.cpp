@@ -2460,6 +2460,25 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
     return RAD_OK;
 }
 
+int32_t resolve_think_close_token(const ITokenizer* tok, std::string_view think_close) {
+    if (!tok || think_close.empty()) return -1;
+    size_t a = 0, b = think_close.size();
+    while (a < b && (unsigned char)think_close[a] <= ' ') ++a;
+    while (b > a && (unsigned char)think_close[b - 1] <= ' ') --b;
+    if (a == b) return -1;
+    const std::string core(think_close.substr(a, b - a));
+    const std::vector<int32_t> c = tok->encode(core, /*add_special=*/false, /*parse_special=*/true);
+    if (c.size() != 1) return -1;
+    const int32_t id = c[0];
+    /* Require a dedicated control or user-defined added token (never an ordinary BPE token that
+     * could merge with neighboring bytes or split across sub-tokens) whose decoded text matches
+     * `core` verbatim (no trailing whitespace/suffix mismatch against `F.close_core`). */
+    const bool is_special = tok->is_special_or_added_token(id) || tok->reply_bytes(id).empty();
+    if (!is_special) return -1;
+    if (tok->token_bytes(id) != core) return -1;
+    return id;
+}
+
 /* Logprobs, in each endpoint's spelling, into one count.
  *
  *   chat         `logprobs` true, with `top_logprobs` alternatives (0 when absent, OpenAI's default)
@@ -3262,9 +3281,10 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
             out->stop.push_back(s);
 
     /* A reply starting inside the reasoning block applies its stop strings only after the
-     * block's closer (Detokenizer::defer_stops_until). */
+     * block's closer (Detokenizer::defer_stops_until / _token). */
     if (render.think_starts_open && !render.think_close.empty())
         out->stops_after = render.think_close;
+    out->think_close_token = resolve_think_close_token(d.tok, render.think_close);
 
     /* The grammar may be the caller's or the template's own. */
     const char* gparam = !grammar_source.empty() ? grammar_source.c_str()
