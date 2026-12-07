@@ -965,6 +965,7 @@ int r4d_shape_logits_gemm    (const RadParam*, int, int operand, RadOpdDesc*);
 
 
 int r4d_shape_attn_paged        (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_attn_paged_lse    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_attn_paged_sink   (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_attn_paged_gate_quant(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_qk_norm_rope_gate (const RadParam*, int, int operand, RadOpdDesc*);

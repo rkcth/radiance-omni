@@ -3792,7 +3792,8 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "bf16 query, bf16 kv cache, bf16 out, f32 lse",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
   ROW(cAttnDecodeH256G8Bs4Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_lse_h256_gqa8_bs4_bf16, r4d_rad_attn_decode_h256_gqa8_bs4_scratch },
+  nullptr, nullptr, r4d_rad_attn_decode_lse_h256_gqa8_bs4_bf16, r4d_rad_attn_decode_h256_gqa8_bs4_scratch,
+  nullptr, nullptr, r4d_shape_attn_paged_lse },
 
 { "attn_decode_lse_h256_gqa8_bs4_i8", "attn_paged_lse", "attn",
   "paged attention emitting f32 natural-log lse (DFly2-KV draft block)",
@@ -3800,7 +3801,8 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "bf16 query, i8 kv cache, bf16 out, f32 lse",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
   ROW(cAttnDecodeH256G8Bs4I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_lse_h256_gqa8_bs4_i8, r4d_rad_attn_decode_h256_gqa8_bs4_i8_scratch },
+  nullptr, nullptr, r4d_rad_attn_decode_lse_h256_gqa8_bs4_i8, r4d_rad_attn_decode_h256_gqa8_bs4_i8_scratch,
+  nullptr, nullptr, r4d_shape_attn_paged_lse },
 
 { "attn_decode_lse_h256_gqa8_bs4_i4r", "attn_paged_lse", "attn",
   "paged attention emitting f32 natural-log lse (DFly2-KV draft block)",
@@ -3808,7 +3810,8 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "bf16 query, i4r kv cache, bf16 out, f32 lse",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
   ROW(cAttnDecodeH256G8Bs4I4r), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_lse_h256_gqa8_bs4_i4r, r4d_rad_attn_decode_h256_gqa8_bs4_i4r_scratch },
+  nullptr, nullptr, r4d_rad_attn_decode_lse_h256_gqa8_bs4_i4r, r4d_rad_attn_decode_h256_gqa8_bs4_i4r_scratch,
+  nullptr, nullptr, r4d_shape_attn_paged_lse },
 
 { "attn_decode_lse_h256_gqa8_bs4_i6r", "attn_paged_lse", "attn",
   "paged attention emitting f32 natural-log lse (DFly2-KV draft block)",
@@ -3816,7 +3819,8 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "bf16 query, i6r kv cache, bf16 out, f32 lse",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
   ROW(cAttnDecodeH256G8Bs4I6r), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_lse_h256_gqa8_bs4_i6r, r4d_rad_attn_decode_h256_gqa8_bs4_i6r_scratch },
+  nullptr, nullptr, r4d_rad_attn_decode_lse_h256_gqa8_bs4_i6r, r4d_rad_attn_decode_h256_gqa8_bs4_i6r_scratch,
+  nullptr, nullptr, r4d_shape_attn_paged_lse },
 
 { "attn_decode_lse_h256_gqa4_bs4_bf16kv", "attn_paged_lse", "attn",
   "paged attention emitting f32 natural-log lse (DFly2-KV draft block, TP4)",
@@ -3824,7 +3828,8 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "bf16 query, bf16 kv cache, bf16 out, f32 lse",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
   ROW(cAttnDecodeH256G4Bs4Bf16), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_lse_h256_gqa4_bs4_bf16, r4d_rad_attn_decode_h256_gqa4_bs4_scratch },
+  nullptr, nullptr, r4d_rad_attn_decode_lse_h256_gqa4_bs4_bf16, r4d_rad_attn_decode_h256_gqa4_bs4_scratch,
+  nullptr, nullptr, r4d_shape_attn_paged_lse },
 
 { "attn_decode_lse_h256_gqa4_bs4_i8", "attn_paged_lse", "attn",
   "paged attention emitting f32 natural-log lse (DFly2-KV draft block, TP4)",
@@ -3832,7 +3837,8 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "bf16 query, i8 kv cache, bf16 out, f32 lse",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
   ROW(cAttnDecodeH256G4Bs4I8), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_lse_h256_gqa4_bs4_i8, r4d_rad_attn_decode_h256_gqa4_bs4_i8_scratch },
+  nullptr, nullptr, r4d_rad_attn_decode_lse_h256_gqa4_bs4_i8, r4d_rad_attn_decode_h256_gqa4_bs4_i8_scratch,
+  nullptr, nullptr, r4d_shape_attn_paged_lse },
 
 { "attn_decode_lse_h256_gqa4_bs4_i4r", "attn_paged_lse", "attn",
   "paged attention emitting f32 natural-log lse (DFly2-KV draft block, TP4)",
@@ -3840,7 +3846,8 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "bf16 query, i4r kv cache, bf16 out, f32 lse",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
   ROW(cAttnDecodeH256G4Bs4I4r), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_lse_h256_gqa4_bs4_i4r, r4d_rad_attn_decode_h256_gqa4_bs4_i4r_scratch },
+  nullptr, nullptr, r4d_rad_attn_decode_lse_h256_gqa4_bs4_i4r, r4d_rad_attn_decode_h256_gqa4_bs4_i4r_scratch,
+  nullptr, nullptr, r4d_shape_attn_paged_lse },
 
 { "attn_decode_lse_h256_gqa4_bs4_i6r", "attn_paged_lse", "attn",
   "paged attention emitting f32 natural-log lse (DFly2-KV draft block, TP4)",
@@ -3848,7 +3855,8 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "bf16 query, i6r kv cache, bf16 out, f32 lse",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
   ROW(cAttnDecodeH256G4Bs4I6r), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_lse_h256_gqa4_bs4_i6r, r4d_rad_attn_decode_h256_gqa4_bs4_i6r_scratch },
+  nullptr, nullptr, r4d_rad_attn_decode_lse_h256_gqa4_bs4_i6r, r4d_rad_attn_decode_h256_gqa4_bs4_i6r_scratch,
+  nullptr, nullptr, r4d_shape_attn_paged_lse },
 
 { "attn_decode_gq_h256_gqa8_bs4_bf16kv", "attn_paged_gate_quant", "attn",
   "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",

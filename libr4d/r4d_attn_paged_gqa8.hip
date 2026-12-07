@@ -759,9 +759,12 @@ static int g8_lse_ptr(const RadArgs* a, const R4DArgs& r, float** out) {
     if (lse->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
     const long long rows = (long long)r4d_q_total(r) * r.q_heads;
     if (r4d_numel(lse) < rows) return R4D_NO(RAD_E_SHAPE);
-    if ((lse->rank >= 1 && lse->stride[lse->rank - 1] != 1) ||
-        (lse->rank >= 2 && lse->stride[lse->rank - 2] != r.q_heads))
-        return R4D_NO(RAD_E_STRIDE);
+    int64_t expected = 1;
+    for (int d = lse->rank - 1; d >= 0; --d) {
+        if (lse->shape[d] > 1 && lse->stride[d] != expected) return R4D_NO(RAD_E_STRIDE);
+        expected *= lse->shape[d];
+    }
+    if (lse->rank >= 2 && lse->shape[lse->rank - 1] != r.q_heads) return R4D_NO(RAD_E_SHAPE);
     *out = (float*)r4d_addr(lse);
     return RAD_OK;
 }

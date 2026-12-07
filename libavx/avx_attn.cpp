@@ -2432,17 +2432,25 @@ AVX_KERNEL(dfly2_intra_merge) {
         }
 
         const float lse_c = ldt(ctx_lse, r * lse_rs + h * lse_cs);
-        const bool has_ctx = std::isfinite(lse_c);
-        const float mx = has_ctx ? std::fmax(lse_c, md) : md;
         const int64_t ob = r * os.rs + h * os.hs;
+        if (std::isnan(lse_c) || lse_c == INFINITY) {
+            for (int64_t d = 0; d < head_dim; ++d) stt(out, ob + d * os.ds, NAN);
+            continue;
+        }
+        const bool has_ctx = (lse_c != -INFINITY);
+        const float mx = has_ctx ? std::fmax(lse_c, md) : md;
         if (!std::isfinite(mx)) {
             for (int64_t d = 0; d < head_dim; ++d) stt(out, ob + d * os.ds, 0.0f);
             continue;
         }
 
         const float w_ctx = has_ctx ? sc_exp(lse_c - mx) : 0.0f;
-        const float* cov = head_f32(ctx_out, r * cos.rs + h * cos.hs, cos.ds, head_dim, w_ctx, acc);
-        if (cov != acc) std::memcpy(acc, cov, (size_t)head_dim * sizeof(float));
+        if (has_ctx) {
+            const float* cov = head_f32(ctx_out, r * cos.rs + h * cos.hs, cos.ds, head_dim, w_ctx, acc);
+            if (cov != acc) std::memcpy(acc, cov, (size_t)head_dim * sizeof(float));
+        } else {
+            std::memset(acc, 0, (size_t)head_dim * sizeof(float));
+        }
 
         float denom = w_ctx;
         for (int64_t j = 0; j < jlim; ++j) {

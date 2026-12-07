@@ -583,10 +583,29 @@ static int dfly2_layer_slot(const Model& m, int layer_idx) {
     return -1;
 }
 
+/* Pure predicate: does a trunk pass on `batch` write per-layer QSA selections for every DFly2
+ * paired target layer? Shared by pass_key() (which runs before PassTape replay and live steps)
+ * and step_pipelined()/step_serial() (covering tape-off and unkeyed passes) so `dfly_qsa_valid`
+ * never goes stale across PassTape replays. */
+static bool dfly2_trunk_writes_qsa(const Model& m, const RadBatch* batch) {
+    if (!m.have_dfly2 || !batch || batch->enc || !m.qsaw.qk || m.dfly_n_tgt <= 0)
+        return false;
+    for (int ds = 0; ds < m.dfly_n_tgt; ++ds) {
+        const int li = m.dfly_tgt[ds];
+        if (li < 0 || li >= (int)m.layers.size()) return false;
+        const Layer& l = m.layers[(size_t)li];
+        if (!m.b_dfly_sel[ds] || !m.b_dfly_sequ[ds] || !l.full || !l.qsa.on())
+            return false;
+        if (l.attn.qsa_use(batch) == kQsaUnread)
+            return false;
+    }
+    return true;
+}
+
 /* The DFly2-KV drafter: 4-layer zero-KV QSA-aligned block drafter (rad_block_dfly2.h). */
 static int declare_dfly2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
                          Model& m, int base_layer) {
-    Names nm;
+    Names& nm = m.nm;
     Geom dg{};
     RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "qwen4exp DFly2", /*kv_repl_ok=*/true));
     if (dg.n_embd != m.g.n_embd || dg.head_dim != m.g.head_dim) {
@@ -609,13 +628,22 @@ static int declare_dfly2(RadBuilder* b, const RadModelMeta* meta, const RadBuild
 
     DFly2::Config dc{};
     const int64_t trained_bs = rad_meta_geti(meta, "draft.block_size", 8);
-    dc.block = (ctx->max_spec > 0 && ctx->max_spec + 1 <= DFly2::MAX_BLOCK_SLOTS)
-                   ? (int64_t)ctx->max_spec + 1
-                   : trained_bs;
-    if (dc.block < 2 || dc.block > DFly2::MAX_BLOCK_SLOTS) {
-        fprintf(stderr, "radiance: qwen4exp: DFly2 block_size %lld out of [2, %d]\n",
-                (long long)dc.block, (int)DFly2::MAX_BLOCK_SLOTS);
+    const int64_t gqa = dg.gqa();
+    int64_t max_bs = std::min<int64_t>(trained_bs, (int64_t)DFly2::MAX_BLOCK_SLOTS);
+    if (gqa > 0 && (64 / gqa) >= 2 && (64 / gqa) < max_bs) max_bs = 64 / gqa;
+    dc.block = ctx->max_spec > 0 ? (int64_t)ctx->max_spec + 1 : trained_bs;
+    if (dc.block < 2 || dc.block > max_bs) {
+        fprintf(stderr, "radiance: qwen4exp: DFly2 draft block %lld (--num-speculative-tokens %d) "
+                        "exceeds supported range [2, %lld] (trained block_size=%lld, gqa=%lld); "
+                        "use --num-speculative-tokens <= %lld\n",
+                (long long)dc.block, ctx->max_spec, (long long)max_bs, (long long)trained_bs,
+                (long long)gqa, (long long)(max_bs - 1));
         return RAD_E_UNSUPPORTED;
+    }
+    if (trained_bs > 0 && dc.block < trained_bs) {
+        rad_note(b, "DFly2-KV was trained at block_size %lld (%lld draft tokens) and runs at "
+                    "%lld; acceptance may be lower away from its trained block length",
+                 (long long)trained_bs, (long long)(trained_bs - 1), (long long)dc.block);
     }
     const double prf = rad_meta_getf(meta, "draft.partial_rotary_factor", 0.25);
     dc.n_rot = (int64_t)std::llround((double)dg.head_dim * prf);
@@ -624,7 +652,7 @@ static int declare_dfly2(RadBuilder* b, const RadModelMeta* meta, const RadBuild
     dc.hc_inter          = rad_meta_geti(meta, "draft.hidden_correction_intermediate_size", dg.n_embd);
     dc.kv_block          = 4;
     dc.qsa_topk          = m.qsacfg.topk;
-    dc.wadd              = m.gguf ? 0.0 : 1.0;
+    dc.wadd              = rad_meta_geti(meta, "draft.gguf_source", 0) ? 0.0 : 1.0;
     dc.mtp_fusion        = rad_meta_geti(meta, "draft.mtp_fusion", 1) != 0;
     dc.hidden_correction = rad_meta_geti(meta, "draft.enable_hidden_correction", 1) != 0;
     dc.attentive_corr    = rad_meta_geti(meta, "draft.attentive_correction", 1) != 0;
@@ -662,33 +690,39 @@ static int declare_dfly2(RadBuilder* b, const RadModelMeta* meta, const RadBuild
     }
 
     /* Draft head: prefer dedicated dfly2.draft_head.weight, then dflash.draft_head.weight,
-     * falling back cleanly to target output.weight when absent. */
-    const char* ck_lm = m.gguf ? nm.ckpt("output.weight") : nm.ckpt("lm_head.weight");
+     * falling back cleanly to target output.weight when absent or unsupported. */
+    const std::string ck_lm_s = m.gguf ? nm.ckpt("output.weight") : nm.ckpt("lm_head.weight");
+    const std::string dh_c1   = nm.f("dfly2.draft_head.weight");
+    const std::string dh_c2   = nm.f("dflash.draft_head.weight");
+    const char* ck_lm = ck_lm_s.c_str();
     const char* dh_name = nullptr;
-    if (dfly2_probe_draft_head(b, "dfly2.draft_head.weight", ck_lm)) {
-        dh_name = "dfly2.draft_head.weight";
+    bool needs_rerank = false;
+    if (dfly2_probe_draft_head(b, dh_c1.c_str(), ck_lm, &needs_rerank)) {
+        dh_name = dh_c1.c_str();
         dc.dh_mapped = true;
-    } else if (dfly2_probe_draft_head(b, "dflash.draft_head.weight", ck_lm)) {
-        dh_name = "dflash.draft_head.weight";
+    } else if (dfly2_probe_draft_head(b, dh_c2.c_str(), ck_lm, &needs_rerank)) {
+        dh_name = dh_c2.c_str();
         dc.dh_mapped = true;
     }
     const bool use_thead = (dh_name == nullptr);
-    bool use_rerank = false;
-    if (!use_thead) {
-        RadEncoding dhe{};
-        const bool known = weight_enc(b, dh_name, &dhe);
-        const uint32_t dt = (known && dhe.n_planes > 0) ? dhe.plane[0].dtype : (uint32_t)RAD_U2;
-        use_rerank = (m.w_lm_head != 0) && (dt == RAD_U2 || dt == RAD_I4) &&
-                     (DFly2::head_sharded(dg) || dg.world <= 1);
+    if (!use_thead && needs_rerank && m.w_lm_head != 0 &&
+        (DFly2::head_sharded(dg) || dg.world <= 1)) {
+        RadEncoding lme{};
+        const bool lm_known = weight_enc(b, nm.f("output.weight"), &lme);
+        const uint32_t lm_dt = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
+        const bool lm_ok = (lm_dt == RAD_F8E4M3 || lm_dt == RAD_I8 || lm_dt == RAD_BF16) ||
+                           (lm_known && rad_enc_is(&lme, "iqr"));
+        dc.use_rerank = lm_ok;
     }
 
     DFly2::Wire dw{};
     dw.trunk_h = m.a_x.x;
+    if (dc.n_rot == m.n_rot && m.op_rope_cs) dw.rope_cs = m.b_rope_cs;
     for (int i = 0; i < m.dfly_n_tgt; ++i) {
         dw.qsa_sel[i]  = m.b_dfly_sel[i];
         dw.qsa_sequ[i] = m.b_dfly_sequ[i];
     }
-    RAD_ARCH_TRY(DFly2::declare_buffers(b, nm, dg, dc, use_thead, use_rerank,
+    RAD_ARCH_TRY(DFly2::declare_buffers(b, nm, dg, dc, use_thead, dc.use_rerank,
                                         draft_i8, draft_g8, draft_fp8, &dw));
     RAD_ARCH_TRY(m.dfly2.declare(b, nm, dg, dc, base_layer, m.kv_full, m.w_tok, m.w_lm_head,
                                  "draft", dh_name, ck_lm, dw));
@@ -1459,37 +1493,53 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * layer's ops, so liveness spans the trunk step up to the drafter pass. */
     if (ctx->max_spec > 0 && !ctx->draft_head_off) {
         if (dfly2_detected(meta)) {
-            m.dfly_n_tgt = parse_layer_ids(
-                rad_meta_gets(meta, "draft.target_kv_layers", nullptr),
-                g.n_layer, m.dfly_tgt, DFly2::MAX_LAYERS);
-            if (m.dfly_n_tgt <= 0) {
-                fprintf(stderr, "radiance: qwen4exp: DFly2 drafter declares no valid "
-                                "target_kv_layers\n");
-                return RAD_E_INVAL;
-            }
-            for (int i = 0; i < m.dfly_n_tgt; ++i) {
-                if (m.dfly_tgt[i] < 0 || m.dfly_tgt[i] >= g.n_layer ||
-                    !is_full_attention(m.dfly_tgt[i], interval)) {
-                    fprintf(stderr, "radiance: qwen4exp: DFly2 target_kv_layers[%d] = %d is not "
-                                    "a target full-attention layer\n", i, m.dfly_tgt[i]);
+            /* On real device/AVX backends (`rad_op_declared(b, "attn_paged") != 0`), verify the
+             * active backend supplies DFly2's custom ops; on reference-only builders (`libref`,
+             * e.g. rad-convert and host ref tests), `rad_op_declared` returns 0 for every op. */
+            const bool dfly_ops_ok = !rad_op_declared(b, "attn_paged") ||
+                                     (rad_op_declared(b, "attn_paged_lse") &&
+                                      rad_op_declared(b, "dfly2_init_block") &&
+                                      rad_op_declared(b, "dfly2_intra_merge") &&
+                                      rad_op_declared(b, "dfly2_block_gated_attn"));
+            if (!dfly_ops_ok) {
+                rad_note(b, "the checkpoint's `dfly2.` drafter is not loaded: active backend does "
+                            "not declare attn_paged_lse / dfly2_* ops");
+            } else if (g.kv_resident > 0) {
+                rad_note(b, "the checkpoint's `dfly2.` drafter is not loaded: streamed KV "
+                            "(--kv-resident) is not supported with zero-KV target attention");
+            } else {
+                m.dfly_n_tgt = parse_layer_ids(
+                    rad_meta_gets(meta, "draft.target_kv_layers", nullptr),
+                    g.n_layer, m.dfly_tgt, DFly2::MAX_LAYERS);
+                if (m.dfly_n_tgt <= 0) {
+                    fprintf(stderr, "radiance: qwen4exp: DFly2 drafter declares no valid "
+                                    "target_kv_layers\n");
                     return RAD_E_INVAL;
                 }
-                for (int j = 0; j < i; ++j) {
-                    if (m.dfly_tgt[j] == m.dfly_tgt[i]) {
-                        fprintf(stderr, "radiance: qwen4exp: DFly2 target_kv_layers has duplicate "
-                                        "layer %d\n", m.dfly_tgt[i]);
+                for (int i = 0; i < m.dfly_n_tgt; ++i) {
+                    if (m.dfly_tgt[i] < 0 || m.dfly_tgt[i] >= g.n_layer ||
+                        !is_full_attention(m.dfly_tgt[i], interval)) {
+                        fprintf(stderr, "radiance: qwen4exp: DFly2 target_kv_layers[%d] = %d is "
+                                        "not a target full-attention layer\n", i, m.dfly_tgt[i]);
                         return RAD_E_INVAL;
                     }
-                }
-                if (m.qsaw.qk) {
-                    m.b_dfly_sel[i]  = decl_b(b, nm.f("dfly_qsa_sel.%d", i), RAD_I32,
-                                              { g.max_tok, m.qsacfg.topk + 1 });
-                    m.b_dfly_nsel[i] = decl_b(b, nm.f("dfly_qsa_nsel.%d", i), RAD_I32,
-                                              { g.max_tok });
-                    m.b_dfly_sequ[i] = decl_b(b, nm.f("dfly_qsa_sequ.%d", i), RAD_I32,
-                                              { g.max_tok });
-                    if (!m.b_dfly_sel[i] || !m.b_dfly_nsel[i] || !m.b_dfly_sequ[i])
-                        return RAD_E_INVAL;
+                    for (int j = 0; j < i; ++j) {
+                        if (m.dfly_tgt[j] == m.dfly_tgt[i]) {
+                            fprintf(stderr, "radiance: qwen4exp: DFly2 target_kv_layers has "
+                                            "duplicate layer %d\n", m.dfly_tgt[i]);
+                            return RAD_E_INVAL;
+                        }
+                    }
+                    if (m.qsaw.qk) {
+                        m.b_dfly_sel[i]  = decl_b(b, nm.f("dfly_qsa_sel.%d", i), RAD_I32,
+                                                  { g.max_tok, m.qsacfg.topk + 1 });
+                        m.b_dfly_nsel[i] = decl_b(b, nm.f("dfly_qsa_nsel.%d", i), RAD_I32,
+                                                  { g.max_tok });
+                        m.b_dfly_sequ[i] = decl_b(b, nm.f("dfly_qsa_sequ.%d", i), RAD_I32,
+                                                  { g.max_tok });
+                        if (!m.b_dfly_sel[i] || !m.b_dfly_nsel[i] || !m.b_dfly_sequ[i])
+                            return RAD_E_INVAL;
+                    }
                 }
             }
         } else {
@@ -1583,13 +1633,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * below must match step()'s issue order (read, block, write, ...). Declaring a connection out
      * of order would alias buffers live in the same step, silently corrupting the output.
      */
+    const int64_t rope_rows = rope_table_rows(g) +
+                              (m.dfly_n_tgt > 0 ? (int64_t)DFly2::MAX_BLOCK_SLOTS : 0);
     m.op_rope_cs = rw(b, decl_rotary(b, g, "rope_table",
                          RAD_PARAMS(RAD_RANGE("M", 1, qk_fuse_rows(g)),
                                     RAD_INT("rot", m.n_rot), RAD_F64("theta", g.theta),
                                     RAD_F64("scale", g.rope_scale), RAD_STR("dtype", "f32")),
                          RAD_NOWEIGHTS),
                      {}, {m.b_rope_cs = decl_b(b, nm.f("rope_cs"), RAD_F32,
-                                               {rope_table_rows(g), m.n_rot})});
+                                               {rope_rows, m.n_rot})});
 
     AttnGatedQ::Wire aw{};
     aw.x = m.b_h; aw.h = m.a_x; aw.qg = m.b_qg; aw.k = m.b_k; aw.v = m.b_v;
@@ -2421,7 +2473,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             if (ds >= 0 && l.qsa.on() && use == kQsaSelect)
                 dfly_qsa_mask |= (1u << ds);
             l.qsa.step(c, l.attn.w.h, batch, pcu, use, qsa_first);
-            if (l.qsa.on()) qsa_first = false;
+            if (l.qsa.on() && ds < 0) qsa_first = false;
             l.attn.step(c, batch, false, &pc);
         }
         else        l.gdn.step(c, batch, false, &pc);
@@ -2560,7 +2612,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
                 l.qsa.step(c, l.attn.w.h, batch, pcu, use, qsa_first);
                 l.attn.step(c, batch);
             }
-            if (l.qsa.on()) qsa_first = false;
+            if (l.qsa.on() && ds < 0) qsa_first = false;
         }
         else        l.gdn.step(c, batch);
         if (l.cs_o >= 0) m.calib.tap(c, (size_t)l.cs_o, T);
@@ -2596,6 +2648,10 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
 
 static void step(RadCtx* c, const RadBatch* batch) {
     Model& m = g_model[rad_slot(c)];
+    /* Refresh DFly2's QSA-selection availability on every trunk pass before PassTape replay or
+     * live execution so a replayed trunk tape never leaves `dfly_qsa_valid` stale. */
+    if (m.have_dfly2 && batch->draft_pass == 0)
+        m.dfly_qsa_valid = dfly2_trunk_writes_qsa(m, batch);
     const Geom& g = m.g;
     const int64_t T = batch->n_tok;
 
@@ -2705,6 +2761,10 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
     if (!c || !batch || cvec_capture_on()) return 0;
     if (batch->enc) return 1;
     Model& m = g_model[rad_slot(c)];
+    /* Refresh DFly2's QSA-selection availability on every trunk pass before PassTape replay or
+     * live execution so a replayed trunk tape never leaves `dfly_qsa_valid` stale. */
+    if (m.have_dfly2 && batch->draft_pass == 0)
+        m.dfly_qsa_valid = dfly2_trunk_writes_qsa(m, batch);
     /* Which side of the indexer's exactness bound the step is on by the attention group's exact
      * host bound, by which the full-attention layers and the indexer decide whether the step
      * needs scores (AttnGatedQ::qsa_within, qsa_exact_host). The core's key holds only the

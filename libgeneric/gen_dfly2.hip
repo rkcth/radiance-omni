@@ -5,7 +5,6 @@
  * keptn42/radiance-ktq#144. Works across gfx9/gfx11/gfx12 with wave32 sub-warp reductions.
  */
 #include "gen_common.h"
-#include "gen_chain.h"
 
 #include <cmath>
 #include <cstdint>
@@ -118,7 +117,7 @@ __global__ __launch_bounds__(32) void dfly2_intra_merge_kernel(MergeArgs A) {
         qr[k] = d < A.head_dim ? ld_el<BF16>(A.q, qb + d) : 0.0f;
     }
 
-    float sd[kMaxBlock];
+    __shared__ float sd[kMaxBlock];
     float md = -__builtin_inff();
     for (int j = 0; j < jlim; ++j) {
         const int64_t kb = (int64_t)(r0 + j) * A.k_rs + (int64_t)kh * A.k_hs;
@@ -129,15 +128,24 @@ __global__ __launch_bounds__(32) void dfly2_intra_merge_kernel(MergeArgs A) {
             if (d < A.head_dim) dot = fmaf(qr[k], ld_el<BF16>(A.k_d, kb + d), dot);
         }
         dot = gen_wave_sum32(dot) * A.scale;
-        sd[j] = dot;
+        if (lane == 0) sd[j] = dot;
         md = fmaxf(md, dot);
     }
+    __syncthreads();
 
     const float lse_c = A.ctx_lse[(int64_t)r * A.lse_rs + (int64_t)h * A.lse_cs];
-    const bool has_ctx = isfinite(lse_c);
+    const int64_t ob = (int64_t)r * A.o_rs + (int64_t)h * A.o_hs;
+    if (isnan(lse_c) || lse_c == __builtin_inff()) {
+#pragma unroll
+        for (int k = 0; k < kRegD; ++k) {
+            const int d = lane + k * kWave;
+            if (d < A.head_dim) st_el<BF16>(A.out, ob + d, __builtin_nanf(""));
+        }
+        return;
+    }
+    const bool has_ctx = (lse_c != -__builtin_inff());
     const float mx = has_ctx ? fmaxf(lse_c, md) : md;
 
-    const int64_t ob = (int64_t)r * A.o_rs + (int64_t)h * A.o_hs;
     if (!isfinite(mx)) {
 #pragma unroll
         for (int k = 0; k < kRegD; ++k) {
@@ -229,7 +237,7 @@ __global__ __launch_bounds__(32) void dfly2_bga_kernel(BgaArgs A) {
     }
 
     const float sk = ld_wgt(A.sink, A.sk_dt, h);
-    float logits[kMaxBlock];
+    __shared__ float logits[kMaxBlock];
     float mx = sk;
     for (int j = 0; j <= A.slot; ++j) {
         const int64_t kb = (int64_t)(j * A.S + s) * A.k_rs + (int64_t)kh * A.k_hs;
@@ -241,9 +249,11 @@ __global__ __launch_bounds__(32) void dfly2_bga_kernel(BgaArgs A) {
         }
         dot = gen_wave_sum32(dot) * A.scale;
         const float rb = ld_wgt(A.rel_bias, A.rb_dt, (int64_t)h * A.rb_rs + (int64_t)(A.slot - j) * A.rb_cs);
-        logits[j] = dot + rb;
-        mx = fmaxf(mx, logits[j]);
+        const float lv = dot + rb;
+        if (lane == 0) logits[j] = lv;
+        mx = fmaxf(mx, lv);
     }
+    __syncthreads();
 
     float sum_exp = expf(sk - mx);
     for (int j = 0; j <= A.slot; ++j) {
@@ -277,7 +287,8 @@ __global__ __launch_bounds__(32) void dfly2_bga_kernel(BgaArgs A) {
 static inline void head_rs_hs(const RadTensor* t, int64_t heads, int64_t hd,
                               int64_t* rs, int64_t* hs) {
     *hs = t->rank >= 3 ? t->stride[t->rank - 2] : hd;
-    *rs = t->rank >= 2 ? t->stride[0] : (heads * hd);
+    *rs = t->rank >= 3 ? t->stride[t->rank - 3]
+                       : (t->rank == 2 ? t->stride[0] : (heads * hd));
 }
 
 static inline bool last_dense(const RadTensor* t) {
@@ -435,7 +446,7 @@ extern "C" int gen_rad_dfly2_block_gated_attn(const RadArgs* a, RadStream stream
         return RAD_E_DTYPE;
     if (!gen_dfly2::last_dense(q) || !gen_dfly2::last_dense(k_blk) ||
         !gen_dfly2::last_dense(v_blk) || !gen_dfly2::last_dense(ctx_out) ||
-        !gen_dfly2::last_dense(out))
+        !gen_dfly2::last_dense(sink) || !gen_dfly2::last_dense(out))
         return RAD_E_SHAPE;
 
     const int64_t slot      = rad_args_geti_or(a, "slot", -1);

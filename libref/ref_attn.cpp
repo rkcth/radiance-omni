@@ -1951,10 +1951,14 @@ int ref_dfly2_intra_merge(const RadArgs* a, RadStream) {
         }
 
         const float lse_c = ldt(ctx_lse, r * lse_rs + h * lse_cs);
-        const bool has_ctx = std::isfinite(lse_c);
+        const int64_t ob = r * os.rs + h * os.hs;
+        if (std::isnan(lse_c) || lse_c == INFINITY) {
+            for (int64_t d = 0; d < head_dim; ++d) stt(out, ob + d * os.ds, NAN);
+            continue;
+        }
+        const bool has_ctx = (lse_c != -INFINITY);
         const float mx = has_ctx ? std::fmax(lse_c, md) : md;
 
-        const int64_t ob = r * os.rs + h * os.hs;
         if (!std::isfinite(mx)) {
             attn_store_zero(out, ob, os.ds, head_dim);
             continue;
@@ -1971,7 +1975,7 @@ int ref_dfly2_intra_merge(const RadArgs* a, RadStream) {
         const int64_t gb  = gate ? (r * gs.rs + h * gs.hs) : 0;
 
         for (int64_t d = 0; d < head_dim; ++d) {
-            float acc = w_ctx * ldt(ctx_out, cob + d * cos.ds);
+            float acc = has_ctx ? (w_ctx * ldt(ctx_out, cob + d * cos.ds)) : 0.0f;
             for (int64_t j = 0; j < jlim; ++j) {
                 const int64_t vb = (r0 + j) * vs.rs + kh * vs.hs;
                 acc += wd[j] * ldt(v_d, vb + d * vs.ds);

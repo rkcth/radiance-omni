@@ -1132,7 +1132,9 @@ static void dfly2_step_trampoline(RadCtx* c, const RadBatch* b) {
 /* Runs full 4-layer DFly2::declare + DFly2::step via real rad::Builder + rad::Ctx! */
 static void run_e2e_dfly2_case(const char* kernel_so, uint32_t act_dt, int64_t S,
                                bool use_qsa, bool use_dedicated_bf16_head,
-                               const char* dump_json_path = nullptr) {
+                               const char* dump_json_path = nullptr,
+                               int32_t rope_pos_offset = 0,
+                               bool check_step_guards = false) {
     setenv("ROCR_VISIBLE_DEVICES", "99", 1);
     const std::string kpath = find_plugin(kernel_so);
     REQUIRE(!kpath.empty());
@@ -1500,6 +1502,10 @@ static void run_e2e_dfly2_case(const char* kernel_so, uint32_t act_dt, int64_t S
     kvg.block_table_pitch = (int)max_blk_dense;
     kvg.seqused = poisoned_seqused.data(); /* Intentionally poisoned (base + block) for Trap #1! */
 
+    std::vector<int32_t> rope_pos((size_t)(S * block));
+    for (int64_t i = 0; i < S * block; ++i)
+        rope_pos[(size_t)i] = positions[(size_t)i] + rope_pos_offset;
+
     RadBatch batch{};
     batch.phase = RAD_PHASE_DECODE;
     batch.step = 1;
@@ -1509,6 +1515,8 @@ static void run_e2e_dfly2_case(const char* kernel_so, uint32_t act_dt, int64_t S
     batch.max_q_len = (int)block;
     batch.token_ids = token_ids.data();
     batch.positions = positions.data();
+    batch.rope_pos  = rope_pos_offset != 0 ? rope_pos.data() : nullptr;
+    batch.rope_mixed = 0;
     batch.ctx_lens = ctx_lens.data();
     batch.anchor_rows = anchor_rows.data();
     batch.kv = &kvg;
@@ -1519,16 +1527,41 @@ static void run_e2e_dfly2_case(const char* kernel_so, uint32_t act_dt, int64_t S
         dfly.step(c, b, use_qsa);
     };
     REQUIRE_EQ(ctx.run_step(&batch), RAD_OK);
-    g_dfly2_step_fn = nullptr;
 
     const auto* got_tokens = static_cast<const int32_t*>(ctx.buf_ptr(dw.tokens));
     const auto  got_last_logits = read_buf(use_thead ? (uint32_t)RAD_F32 : act_dt,
                                            ctx.buf_ptr(dw.dlog), (size_t)(S * W.vocab));
 
     const RefOut gold = run_reference_model_py_oracle(
-        W_eff, S, block, bs, anchor_tok, positions, prev_h,
+        W_eff, S, block, bs, anchor_tok, rope_pos_offset != 0 ? rope_pos : positions, prev_h,
         kv_pool, bt_oracle, bt_pitch_oracle, su_oracle,
         /*bf16_mode=*/(act_dt == RAD_BF16), /*bf16_logits=*/use_dedicated_bf16_head);
+
+    if (check_step_guards) {
+        /* Guard P1-7: missing anchor_rows with mtp_fusion fails cleanly. */
+        {
+            RadBatch bad = batch;
+            bad.anchor_rows = nullptr;
+            CHECK(ctx.run_step(&bad) != RAD_OK);
+        }
+        /* Guard P1-4: rope_mixed != 0 fails cleanly. */
+        {
+            RadBatch bad = batch;
+            bad.rope_pos = rope_pos.data();
+            bad.rope_mixed = 1;
+            CHECK(ctx.run_step(&bad) != RAD_OK);
+        }
+        /* Guard P0-3: streamed target KV group fails cleanly. */
+        {
+            RadKVStream dummy_stream{};
+            RadKVGroupBatch kv_st = kvg;
+            kv_st.stream = &dummy_stream;
+            RadBatch bad = batch;
+            bad.kv = &kv_st;
+            CHECK(ctx.run_step(&bad) != RAD_OK);
+        }
+    }
+    g_dfly2_step_fn = nullptr;
 
     double max_abs_diff = 0.0, max_mag = 1.0;
     for (int64_t s = 0; s < S; ++s) {
@@ -1793,9 +1826,378 @@ TEST(dfly2_qwen4exp_probe_and_declare) {
             for (const auto& band : prog.ops[i].bands)
                 CHECK(band.dom[RAD_DOMAIN_HOST].row != nullptr);
         }
+
+        /* Verify PassTape replay safety (P0-2): calling arch_pass_key() on trunk passes
+         * crossing the QSA exactness bound (64 + 4 - 1 = 67) WITHOUT calling arch_step()
+         * MUST keep dfly_qsa_valid synchronized for the subsequent DFly2 draft pass! */
+        if (!with_draft_head && arch_p->arch_pass_key) {
+            rad_kvgroup kv_full = 0;
+            for (size_t i = 1; i < prog.kv_groups.size(); ++i) {
+                if (prog.kv_groups[i].decl.kind == RAD_KV_FULL) {
+                    kv_full = (rad_kvgroup)i;
+                    break;
+                }
+            }
+            REQUIRE(kv_full != 0);
+
+            rad::Ctx ctx;
+            rad::CtxDesc cdesc{};
+            cdesc.program = const_cast<rad::Program*>(&prog);
+            cdesc.rank = 0;
+            cdesc.world_size = 1;
+            cdesc.registry = &reg;
+            cdesc.record_passes = false;
+            REQUIRE_EQ(ctx.init(cdesc), RAD_OK);
+            std::vector<int32_t> bt(64, 0), su_short(1, 32), su_long(1, 128);
+            int32_t used_short = 32, used_long = 128;
+
+            RadKVGroupBatch kv_s{};
+            kv_s.group = kv_full;
+            kv_s.block_table = bt.data();
+            kv_s.block_table_pitch = 64;
+            kv_s.seqused = su_short.data();
+
+            RadKVGroupBatch kv_l = kv_s;
+            kv_l.seqused = su_long.data();
+
+            RadBatch b_trunk_short{};
+            b_trunk_short.phase = RAD_PHASE_DECODE;
+            b_trunk_short.n_seq = 1; b_trunk_short.n_tok = 1;
+            b_trunk_short.max_q_len = 1; b_trunk_short.max_ctx_len = 64;
+            b_trunk_short.n_kv_groups = 1; b_trunk_short.kv = &kv_s;
+            b_trunk_short.kv_used_max_h = &used_short;
+            b_trunk_short.draft_pass = 0;
+
+            RadBatch b_trunk_long = b_trunk_short;
+            b_trunk_long.max_ctx_len = 256;
+            b_trunk_long.kv = &kv_l;
+            b_trunk_long.kv_used_max_h = &used_long;
+
+            RadBatch b_draft{};
+            b_draft.phase = RAD_PHASE_DECODE;
+            b_draft.n_seq = 1; b_draft.n_tok = 8;
+            b_draft.max_q_len = 8; b_draft.max_ctx_len = 256;
+            b_draft.n_kv_groups = 1; b_draft.kv = &kv_l;
+            b_draft.draft_pass = 1;
+
+            /* Sequence: long trunk (QSA) -> draft (sel=2 -> key=3)
+             *        -> replayed short trunk (dense, NO arch_step!) -> draft (sel=0 -> key=1)
+             *        -> replayed long trunk (QSA, NO arch_step!) -> draft (sel=2 -> key=3) */
+            const uint64_t kl1 = arch_p->arch_pass_key(&ctx, &b_trunk_long, &used_long);
+            CHECK_EQ(kl1, (uint64_t)1);
+            CHECK_EQ(arch_p->arch_pass_key(&ctx, &b_draft, &used_long), (uint64_t)3);
+
+            const uint64_t ks1 = arch_p->arch_pass_key(&ctx, &b_trunk_short, &used_short);
+            CHECK_EQ(ks1, (uint64_t)3);
+            CHECK_EQ(arch_p->arch_pass_key(&ctx, &b_draft, &used_short), (uint64_t)1);
+
+            const uint64_t kl2 = arch_p->arch_pass_key(&ctx, &b_trunk_long, &used_long);
+            CHECK_EQ(kl2, (uint64_t)1);
+            CHECK_EQ(arch_p->arch_pass_key(&ctx, &b_draft, &used_long), (uint64_t)3);
+        }
+    }
+
+    /* 3. Block clamping (P1-3) and streamed-KV decline (P0-3) in qwen4exp_fp8 declare() */
+    {
+        const char* keys[] = {
+            "full_attention_interval", "partial_rotary_factor", "hc_count", "hc_lowrank",
+            "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim",
+            "linear_value_head_dim", "linear_conv_kernel_dim", "num_experts",
+            "num_experts_per_tok", "moe_intermediate_size", "shared_expert_intermediate_size",
+            "indexer_budget", "indexer_compress_ratio", "indexer_n_heads", "indexer_head_dim",
+            "draft.model_type", "draft.architectures", "draft.num_hidden_layers",
+            "draft.hidden_size", "draft.intermediate_size", "draft.num_attention_heads",
+            "draft.num_key_value_heads", "draft.head_dim", "draft.partial_rotary_factor",
+            "draft.rms_norm_eps", "draft.rope_theta", "draft.block_size",
+            "draft.target_kv_layers", "draft.mtp_fusion", "draft.enable_hidden_correction",
+            "draft.hidden_correction_intermediate_size", "draft.attentive_correction",
+            "draft.attentive_correction_block_gated", "draft.mask_token_id",
+        };
+        const char* vals[] = {
+            "4", "0.25", "4", "64", "2", "4", "64", "64", "4", "8", "2", "256", "256",
+            "64", "4", "3", "64", "q4_dfly2_kv", "Q4DFly2DraftModel",
+            "2", "256", "512", "4", "2", "128", "0.25", "1e-6", "10000000",
+            "8", "3,7", "1", "1", "256", "1", "1", "1023",
+        };
+        RadModelMeta meta{};
+        meta.arch_id = "qwen4exp"; meta.n_layers = 8; meta.n_embd = 256;
+        meta.n_head = 4; meta.n_head_kv = 2; meta.head_dim = 128;
+        meta.n_ff = 256; meta.n_vocab = 1024; meta.rms_eps = 1e-6f; meta.rope_theta = 10000000.0f;
+        meta.kv_key = keys; meta.kv_val = vals; meta.n_kv = (int)(sizeof(keys) / sizeof(keys[0]));
+
+        /* 3a: max_spec = 12 (> trained_bs - 1 = 7) returns RAD_E_UNSUPPORTED cleanly (matching
+         * DFlash2 & rad_declare_drafter's depth == max_spec contract). */
+        RadBuildCtx bctx{};
+        bctx.rank = 0; bctx.world_size = 1;
+        bctx.max_tok = 64; bctx.max_seqs = 2; bctx.max_ctx = 256; bctx.max_spec = 12;
+        bctx.kv_dtype = RAD_BF16;
+        rad::Builder b_over(reg, meta, bctx);
+        b_over.set_instances(false);
+        CHECK_EQ(arch_p->arch_declare(&b_over, &meta, &bctx), RAD_E_UNSUPPORTED);
+
+        /* 3b: streamed KV (kv_resident_blocks > 0) cleanly declines DFly2 instead of corrupting. */
+        bctx.max_spec = 7;
+        bctx.kv_resident_blocks = 128;
+        rad::Builder b_stream(reg, meta, bctx);
+        b_stream.set_instances(false);
+        REQUIRE_EQ(arch_p->arch_declare(&b_stream, &meta, &bctx), RAD_OK);
+        REQUIRE_EQ(b_stream.finish(), RAD_OK);
+        CHECK(b_stream.program().drafter_name.empty());
     }
 
     reg.close();
+}
+
+TEST(dfly2_intra_merge_ctx0_and_nan_propagation) {
+    /* Verify P1-1 + Fable P2-6 across both libref and libavx:
+     *  1) ctx_lse == -INF with NaN/+Inf poisoned ctx_out MUST NOT produce NaN (no 0*NaN!).
+     *  2) ctx_lse == NaN or +INF MUST propagate NaN (never silently mask upstream corruption!). */
+    KPlugin ref, avx;
+    REQUIRE(ref.load("kernels/libref.so"));
+    const bool have_avx = avx.load("kernels/libavx.so");
+
+    std::vector<const KPlugin*> plugins = { &ref };
+    if (have_avx) plugins.push_back(&avx);
+
+    const int64_t S = 1, block = 4, nh = 4, nkv = 2, hd = 32;
+    const int64_t rows = S * block;
+    Rng rng(501);
+    std::vector<float> q((size_t)(rows * nh * hd)), k((size_t)(rows * nkv * hd)),
+        v((size_t)(rows * nkv * hd));
+    for (float& x : q) x = rng.uniform(-0.8f, 0.8f);
+    for (float& x : k) x = rng.uniform(-0.8f, 0.8f);
+    for (float& x : v) x = rng.uniform(-0.8f, 0.8f);
+
+    for (const KPlugin* pl : plugins) {
+        const RadKernelInfo* fn = pl->find_op("dfly2_intra_merge");
+        REQUIRE(fn != nullptr);
+
+        /* Case A: ctx_lse = -INF, ctx_out = NaN/+Inf -> exact finite intra-only output */
+        std::vector<float> ctx_out_nan((size_t)(rows * nh * hd), std::numeric_limits<float>::quiet_NaN());
+        ctx_out_nan[0] = std::numeric_limits<float>::infinity();
+        std::vector<float> ctx_out_zero((size_t)(rows * nh * hd), 0.0f);
+        std::vector<float> ctx_lse_minf((size_t)(rows * nh), -std::numeric_limits<float>::infinity());
+        std::vector<float> out_nan((size_t)(rows * nh * hd), -99.0f);
+        std::vector<float> out_zero((size_t)(rows * nh * hd), -99.0f);
+
+        auto run_merge = [&](std::vector<float>& co, std::vector<float>& lse,
+                             std::vector<float>& out) {
+            RadTensor ts[7] = {
+                make_t(q.data(), RAD_F32, {rows, nh, hd}),
+                make_t(k.data(), RAD_F32, {rows, nkv, hd}),
+                make_t(v.data(), RAD_F32, {rows, nkv, hd}),
+                make_t(co.data(), RAD_F32, {rows, nh, hd}),
+                make_t(lse.data(), RAD_F32, {rows, nh}),
+                RadTensor{},
+                make_t(out.data(), RAD_F32, {rows, nh, hd}),
+            };
+            RadParam ps[6] = {
+                RAD_INT("block", block), RAD_INT("n_head", nh), RAD_INT("n_head_kv", nkv),
+                RAD_INT("head_dim", hd), RAD_INT("causal", 0),
+                RAD_F64("scale", 1.0 / std::sqrt((double)hd)),
+            };
+            RadArgs args{};
+            args.t = ts; args.n_t = 7; args.p = ps; args.n_p = 6;
+            REQUIRE_EQ(fn->launch(&args, nullptr), RAD_OK);
+        };
+
+        run_merge(ctx_out_nan, ctx_lse_minf, out_nan);
+        run_merge(ctx_out_zero, ctx_lse_minf, out_zero);
+        for (size_t i = 0; i < out_nan.size(); ++i) {
+            CHECK(std::isfinite(out_nan[i]));
+            CHECK_NEAR(out_nan[i], out_zero[i], 1e-6);
+        }
+
+        /* Case B: ctx_lse = NaN on (r=0, h=1) and +INF on (r=1, h=2) MUST propagate NaN */
+        std::vector<float> lse_bad = ctx_lse_minf;
+        lse_bad[0 * nh + 1] = std::numeric_limits<float>::quiet_NaN();
+        lse_bad[1 * nh + 2] = std::numeric_limits<float>::infinity();
+        std::vector<float> out_bad((size_t)(rows * nh * hd), 0.0f);
+        run_merge(ctx_out_zero, lse_bad, out_bad);
+        for (int64_t d = 0; d < hd; ++d) {
+            CHECK(std::isnan(out_bad[(0 * nh + 1) * hd + d]));
+            CHECK(std::isnan(out_bad[(1 * nh + 2) * hd + d]));
+            CHECK(std::isfinite(out_bad[(0 * nh + 0) * hd + d]));
+        }
+    }
+}
+
+TEST(dfly2_draft_head_probe_rules) {
+    /* Verify P1-2: dfly2_probe_draft_head strictly matches DraftHeadQ2::declare_weights. */
+    const std::string ref_path = find_plugin("kernels/libref.so");
+    REQUIRE(!ref_path.empty());
+    rad::Registry reg;
+    reg.set_no_device_code(true);
+    REQUIRE_EQ(reg.load_plugin(ref_path, 0), RAD_OK);
+
+    RadModelMeta meta{};
+    meta.arch_id = "qwen4exp"; meta.n_layers = 4; meta.n_embd = 256;
+    meta.n_head = 4; meta.n_head_kv = 2; meta.head_dim = 64;
+    meta.n_ff = 256; meta.n_vocab = 512;
+    RadBuildCtx bctx{};
+    bctx.rank = 0; bctx.world_size = 1; bctx.max_tok = 16; bctx.max_seqs = 1; bctx.max_ctx = 64;
+
+    auto probe_case = [&](std::function<int(const std::string&, rad::WeightSource*)> src,
+                          bool expect_ok, bool expect_rerank) {
+        rad::Builder b(reg, meta, bctx);
+        b.set_sources([&](const std::string& name, const rad::Program&, rad::WeightSource* out) {
+            return src(name, out);
+        });
+        bool nr = false;
+        const bool ok = rad::arch::dfly2_probe_draft_head(&b, "dfly2.draft_head.weight",
+                                                          "lm_head.weight", &nr);
+        CHECK_EQ(ok, expect_ok);
+        if (expect_ok) CHECK_EQ(nr, expect_rerank);
+    };
+
+    /* 1. Native valid I8 affine (group 128, F16 scale, unrotated) -> OK, no rerank */
+    probe_case([](const std::string& n, rad::WeightSource* o) {
+        if (n != "dfly2.draft_head.weight") return RAD_E_NOTFOUND;
+        o->enc = rad_enc_affine(RAD_I8, RAD_F16, 1, 128);
+        o->rank = 2; o->shape[0] = 512; o->shape[1] = 256;
+        return RAD_OK;
+    }, true, false);
+
+    /* 2. Native valid I4 affine (group 128, F16 scale) -> OK, rerank */
+    probe_case([](const std::string& n, rad::WeightSource* o) {
+        if (n != "dfly2.draft_head.weight") return RAD_E_NOTFOUND;
+        o->enc = rad_enc_affine(RAD_I4, RAD_F16, 1, 128);
+        o->rank = 2; o->shape[0] = 512; o->shape[1] = 256;
+        return RAD_OK;
+    }, true, true);
+
+    /* 3. Native valid U2 affine (F16 scale + U8 zero) -> OK, rerank */
+    probe_case([](const std::string& n, rad::WeightSource* o) {
+        if (n != "dfly2.draft_head.weight") return RAD_E_NOTFOUND;
+        o->enc = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+        rad_enc_add_plane(&o->enc, "zero", RAD_U8, 1, 128);
+        o->rank = 2; o->shape[0] = 512; o->shape[1] = 256;
+        return RAD_OK;
+    }, true, true);
+
+    /* 4. Native plain BF16 draft_head -> OK, no rerank */
+    probe_case([](const std::string& n, rad::WeightSource* o) {
+        if (n != "dfly2.draft_head.weight") return RAD_E_NOTFOUND;
+        o->enc = rad_enc_plain(RAD_BF16);
+        o->rank = 2; o->shape[0] = 512; o->shape[1] = 256;
+        return RAD_OK;
+    }, true, false);
+
+    /* 5. Fallback lm_head.weight plain BF16 (no native draft_head) -> REJECT (avoid 1GB copy) */
+    probe_case([](const std::string& n, rad::WeightSource* o) {
+        if (n != "lm_head.weight") return RAD_E_NOTFOUND;
+        o->enc = rad_enc_plain(RAD_BF16);
+        o->rank = 2; o->shape[0] = 512; o->shape[1] = 256;
+        return RAD_OK;
+    }, false, false);
+
+    /* 6. Unsupported I8 (BF16 scale) -> REJECT (must not fall through to U2!) */
+    probe_case([](const std::string& n, rad::WeightSource* o) {
+        if (n != "dfly2.draft_head.weight") return RAD_E_NOTFOUND;
+        o->enc = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+        o->rank = 2; o->shape[0] = 512; o->shape[1] = 256;
+        return RAD_OK;
+    }, false, false);
+
+    /* 7. Unsupported rotated I8 (transform = fwht128) -> REJECT */
+    probe_case([](const std::string& n, rad::WeightSource* o) {
+        if (n != "dfly2.draft_head.weight") return RAD_E_NOTFOUND;
+        o->enc = rad_enc_affine(RAD_I8, RAD_F16, 1, 128);
+        std::snprintf(o->enc.transform, sizeof o->enc.transform, "fwht128");
+        o->rank = 2; o->shape[0] = 512; o->shape[1] = 256;
+        return RAD_OK;
+    }, false, false);
+
+    reg.close();
+}
+
+TEST(dfly2_tp2_buffer_sharding_and_step_guards) {
+    /* Part 1: Verify P0-1 + P1-5: TP2 (world = 2) DFly2::declare_buffers sizes hc_gu and
+     * a_hc_ffn.x to sharded hc_inter / world, skips unused rope_cs on F32 CPU, and resolves
+     * all ops cleanly on libref. */
+    const std::string ref_path = find_plugin("kernels/libref.so");
+    REQUIRE(!ref_path.empty());
+    rad::Registry reg;
+    reg.set_no_device_code(true);
+    REQUIRE_EQ(reg.load_plugin(ref_path, 0), RAD_OK);
+    REQUIRE_EQ(reg.check_complete(), RAD_OK);
+
+    SynthDFly2Weights W;
+    W.init(9090);
+    const int64_t block = 4, bs = 4, max_ctx = 64;
+    const int tgt_layers[4] = {1, 3, 5, 7};
+
+    {
+        RadModelMeta meta{};
+        meta.arch_id = "qwen4exp"; meta.n_layers = 8; meta.n_embd = W.H;
+        meta.n_head = W.n_head; meta.n_head_kv = W.n_kv; meta.head_dim = W.hd;
+        meta.n_ff = W.n_ff; meta.n_vocab = W.vocab; meta.rms_eps = W.eps; meta.rope_theta = W.theta;
+
+        RadBuildCtx bctx{};
+        bctx.rank = 0; bctx.world_size = 2;
+        bctx.max_tok = 32; bctx.max_seqs = 2; bctx.max_ctx = (int)max_ctx;
+        bctx.max_spec = (int)(block - 1); bctx.kv_dtype = RAD_F32;
+
+        rad::Builder builder(reg, meta, bctx);
+        using namespace rad::arch;
+        Names nm;
+        Geom g{};
+        g.world = 2; g.rank = 0; g.attn_world = 2; g.attn_rank = 0;
+        g.n_layer = W.n_layer; g.n_embd = W.H;
+        g.n_head = W.n_head / 2; g.n_head_all = W.n_head;
+        g.n_head_kv = W.n_kv / 2; g.n_head_kv_all = W.n_kv;
+        g.head_dim = W.hd;
+        g.n_ff = W.n_ff / 2; g.n_ff_all = W.n_ff;
+        g.n_vocab = W.vocab / 2; g.n_vocab_all = W.vocab; g.vocab_off = 0;
+        g.eps = W.eps; g.theta = W.theta; g.rope_scale = 1.0f;
+        g.max_tok = bctx.max_tok; g.max_seqs = 2; g.max_ctx = max_ctx; g.max_spec = block - 1;
+        g.act_dtype = RAD_F32; g.dtype = "f32"; g.kv_dtype = "f32"; g.w_bf16 = true;
+
+        RadKVGroupDecl kvd{};
+        kvd.kind = RAD_KV_FULL; kvd.dtype = RAD_F32;
+        kvd.n_head_kv = g.n_head_kv; kvd.head_dim = g.head_dim;
+        const rad_kvgroup kv_full = builder.decl_kv_group("kv_full", &kvd);
+        for (int i = 0; i < 4; ++i) REQUIRE_EQ(builder.bind_layer_kv(tgt_layers[i], kv_full), RAD_OK);
+
+        const rad_weight w_tok = decl_w(&builder, "token_embd.weight", RAD_F32,
+                                        {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW,
+                                        grp_layer(0));
+        const rad_weight w_lm = decl_w(&builder, "output.weight", RAD_F32,
+                                       {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW,
+                                       grp_layer(0));
+        REQUIRE(w_tok && w_lm);
+
+        DFly2::Config dc{};
+        dc.block = block; dc.n_rot = W.rot; dc.max_block_slots = W.max_slots;
+        dc.hc_inter = W.hc_inter; dc.kv_block = bs; dc.qsa_topk = 0;
+        dc.wadd = W.wadd; dc.mtp_fusion = true; dc.hidden_correction = true;
+        dc.attentive_corr = true; dc.block_gated = true; dc.n_target_layers = 4;
+        for (int i = 0; i < 4; ++i) dc.target_kv_layers[i] = tgt_layers[i];
+
+        DFly2::Wire dw{};
+        dw.trunk_h = decl_b(&builder, "trunk_h", RAD_F32, {bctx.max_tok, W.H}, RAD_BUF_PERSIST);
+        REQUIRE_EQ(DFly2::declare_buffers(&builder, nm, g, dc, /*use_thead=*/true,
+                                          /*use_rerank=*/false, false, 128, false, &dw), RAD_OK);
+        DFly2 dfly{};
+        REQUIRE_EQ(dfly.declare(&builder, nm, g, dc, 8, kv_full, w_tok, w_lm, "draft",
+                                nullptr, nullptr, dw), RAD_OK);
+        REQUIRE_EQ(builder.finish(), RAD_OK);
+
+        const rad::Program& prog = builder.program();
+        CHECK_EQ(prog.buffers[dw.hc_gu].decl.shape[1], W.hc_inter);
+        CHECK_EQ(prog.buffers[dw.a_hc_ffn.x].decl.shape[1], W.hc_inter / 2);
+        CHECK_EQ(dw.rope_cs, (rad_buf)0);
+        for (size_t i = 1; i < prog.ops.size(); ++i)
+            for (const auto& band : prog.ops[i].bands)
+                CHECK(band.dom[RAD_DOMAIN_HOST].row != nullptr);
+    }
+
+    reg.close();
+
+    /* Part 2: Shifted M-RoPE rope_pos (+17 != positions) exact oracle match + step guards! */
+    run_e2e_dfly2_case("kernels/libref.so", RAD_F32, /*S=*/2, /*use_qsa=*/false,
+                       /*use_dedicated_bf16_head=*/false, nullptr, /*rope_pos_offset=*/17,
+                       /*check_step_guards=*/true);
 }
 
 }  /* namespace */

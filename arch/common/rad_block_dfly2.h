@@ -48,16 +48,46 @@ inline bool dfly2_detected(const RadModelMeta* meta) {
     return da && std::strstr(da, "Q4DFly2DraftModel") != nullptr;
 }
 
-/* Probe whether a container carries a dedicated quantized/plain draft head under `head_name`
- * mapped from `ck_lm` (during rad-convert, triggers any matching recipe rule). */
-inline bool dfly2_probe_draft_head(RadBuilder* b, const char* head_name, const char* ck_lm) {
-    if (!b || !head_name || !ck_lm) return false;
-    if (map_copy(b, head_name, ck_lm) < 0) return false;
-    RadEncoding e{};
-    if (!weight_enc(b, head_name, &e) || e.n_planes <= 0) return false;
+/* Check whether `e` is a draft-head encoding supported by DraftHeadQ2::declare_weights
+ * (allow_i8_bf16=true). Sets `*needs_rerank` true for U2/I4 heads that benefit from target
+ * lm_head rescoring. Plain BF16 is only accepted when `allow_bf16` is true (i.e. when the
+ * tensor already exists natively under `head_name`, not via fallback `map_copy` from `ck_lm`). */
+inline bool dfly2_draft_head_enc_ok(const RadEncoding& e, bool allow_bf16, bool* needs_rerank) {
+    if (e.n_planes <= 0) return false;
     const uint32_t dt = e.plane[0].dtype;
-    if (dt == RAD_U2 || dt == RAD_I4 || dt == RAD_I8) return true;
+    const RadEncPlane* sc = rad_enc_plane(&e, "scale");
+    const bool affine_sym = rad_enc_is(&e, "affine") && e.n_planes == 2 && !e.transform[0] &&
+                            e.plane[0].block[1] == 1 && sc && sc->dtype == RAD_F16 &&
+                            sc->block[0] == 1 && sc->block[1] == DraftHeadQ2::W2_GROUP;
+    if (affine_sym && (dt == RAD_I8 || dt == RAD_I4)) {
+        if (needs_rerank) *needs_rerank = (dt == RAD_I4);
+        return true;
+    }
+    if (rad_enc_is(&e, "affine") && !e.transform[0] && dt == RAD_U2 && sc &&
+        sc->dtype == RAD_F16 && sc->block[0] == 1 && sc->block[1] == DraftHeadQ2::W2_GROUP &&
+        rad_enc_plane(&e, "zero") != nullptr) {
+        if (needs_rerank) *needs_rerank = true;
+        return true;
+    }
+    if (allow_bf16 && rad_enc_is(&e, "plain") && e.n_planes == 1 && dt == RAD_BF16) {
+        if (needs_rerank) *needs_rerank = false;
+        return true;
+    }
     return false;
+}
+
+/* Probe whether a container carries a dedicated draft head under `head_name` (either natively
+ * present, or synthesized via a recipe rule from `ck_lm` during rad-convert). */
+inline bool dfly2_probe_draft_head(RadBuilder* b, const char* head_name, const char* ck_lm,
+                                   bool* needs_rerank = nullptr) {
+    if (!b || !head_name) return false;
+    RadEncoding e{};
+    if (weight_enc(b, head_name, &e)) {
+        return dfly2_draft_head_enc_ok(e, /*allow_bf16=*/true, needs_rerank);
+    }
+    if (!ck_lm || map_copy(b, head_name, ck_lm) < 0) return false;
+    if (!weight_enc(b, head_name, &e)) return false;
+    return dfly2_draft_head_enc_ok(e, /*allow_bf16=*/false, needs_rerank);
 }
 
 struct DFly2 {
@@ -80,6 +110,7 @@ struct DFly2 {
         bool    attentive_corr    = true;
         bool    block_gated       = true;
         bool    causal_draft_attn = false;
+        bool    use_rerank        = false; /* rescore U2/I4 draft head candidates with target lm_head */
         bool    q0_mapped         = false; /* caller already called map_copy for blk.0.attn_qg */
         bool    dh_mapped         = false; /* caller already called map_copy for draft_head */
         int     target_kv_layers[MAX_LAYERS] = {};
@@ -241,6 +272,12 @@ struct DFly2 {
 
     static bool head_sharded(const Geom& g) { return vocab_head_sharded(g); }
     static int64_t head_rows(const Geom& g) { return vocab_head_rows(g); }
+    static bool qk_fused_ok(RadBuilder* b, const Geom& g) {
+        return g.act_dtype == RAD_BF16 &&
+               (g.head_dim == 64 || g.head_dim == 128 || g.head_dim == 256) &&
+               rad_op_declared(b, "qk_norm_rope_gate") &&
+               rad_op_declared(b, "rope_table");
+    }
 
     /* Declare buffers (sized for max_seqs and cfg.block) and populate `w` before `declare()`. */
     static int declare_buffers(RadBuilder* b, Names& nm, const Geom& dg, const Config& c,
@@ -269,7 +306,10 @@ inline int DFly2::declare_buffers(RadBuilder* b, Names& nm, const Geom& dg, cons
     const int64_t qd   = dg.n_head * dg.head_dim;
     const int64_t kvd  = dg.n_head_kv * dg.head_dim;
     const int64_t spad = ((S + 15) / 16) * 16;
-    const int64_t R    = use_rerank ? (int64_t)kRerankR : (head_sharded(dg) ? 2 : 1);
+    const int64_t R    = c.use_rerank ? (int64_t)kRerankR : (head_sharded(dg) ? 2 : 1);
+    if (c.hidden_correction && dg.world > 1 && (c.hc_inter % dg.world) != 0) return RAD_E_SHAPE;
+    const int64_t hc_ff_local = dg.world > 1 ? c.hc_inter / dg.world : c.hc_inter;
+    const bool want_rope_cs = qk_fused_ok(b, dg);
 
     w->x       = decl_b(b, nm.f("dfly_x"),       dg.act_dtype, {qr, dg.n_embd});
     w->a_h.x   = decl_b(b, nm.f("dfly_h"),       dg.act_dtype, {qr, dg.n_embd});
@@ -284,7 +324,10 @@ inline int DFly2::declare_buffers(RadBuilder* b, Names& nm, const Geom& dg, cons
     w->out_h   = decl_b(b, nm.f("dfly_outh"),    dg.act_dtype, {qr, dg.n_embd});
     w->gate_up = decl_b(b, nm.f("dfly_gu"),      dg.act_dtype, {qr, 2 * dg.n_ff});
     w->a_ffn.x = decl_b(b, nm.f("dfly_ffn"),     dg.act_dtype, {qr, dg.n_ff});
-    w->rope_cs = decl_b(b, nm.f("dfly_ropecs"),  RAD_F32,      {rope_table_rows(dg) + c.block, c.n_rot});
+    if (want_rope_cs && !w->rope_cs)
+        w->rope_cs = decl_b(b, nm.f("dfly_ropecs"), RAD_F32, {rope_table_rows(dg) + c.block, c.n_rot});
+    else if (!want_rope_cs)
+        w->rope_cs = 0;
 
     w->tok_s   = decl_b(b, nm.f("dfly_tok_s"),   RAD_I32,      {S});
     w->pos_s   = decl_b(b, nm.f("dfly_pos_s"),   RAD_I32,      {S});
@@ -301,8 +344,8 @@ inline int DFly2::declare_buffers(RadBuilder* b, Names& nm, const Geom& dg, cons
     w->h_slots  = decl_b(b, nm.f("dfly_hslots"),   dg.act_dtype, {c.block * S, dg.n_embd});
 
     if (c.hidden_correction) {
-        w->hc_gu      = decl_b(b, nm.f("dfly_hc_gu"),   dg.act_dtype, {S, 2 * c.hc_inter});
-        w->a_hc_ffn.x = decl_b(b, nm.f("dfly_hc_ffn"),  dg.act_dtype, {S, c.hc_inter});
+        w->hc_gu      = decl_b(b, nm.f("dfly_hc_gu"),   dg.act_dtype, {S, 2 * hc_ff_local});
+        w->a_hc_ffn.x = decl_b(b, nm.f("dfly_hc_ffn"),  dg.act_dtype, {S, hc_ff_local});
         w->hc_delta   = decl_b(b, nm.f("dfly_hc_d"),    dg.act_dtype, {S, dg.n_embd});
         if (c.attentive_corr) {
             w->hc_q      = decl_b(b, nm.f("dfly_hc_q"),   dg.act_dtype, {S, qd});
@@ -324,7 +367,7 @@ inline int DFly2::declare_buffers(RadBuilder* b, Names& nm, const Geom& dg, cons
         RAD_ARCH_TRY(w->a_ffn.declare_qs(b, nm, dg, "dfly_ffn", dg.n_ff, qr, draft_i8, draft_fp8, draft_g8));
         RAD_ARCH_TRY(w->a_cat.declare_qs(b, nm, dg, "dfly_cat", 2 * dg.n_embd, S, draft_i8, draft_fp8, draft_g8));
         if (c.hidden_correction) {
-            RAD_ARCH_TRY(w->a_hc_ffn.declare_qs(b, nm, dg, "dfly_hc_ffn", c.hc_inter, S, draft_i8, draft_fp8, draft_g8));
+            RAD_ARCH_TRY(w->a_hc_ffn.declare_qs(b, nm, dg, "dfly_hc_ffn", hc_ff_local, S, draft_i8, draft_fp8, draft_g8));
             if (c.attentive_corr)
                 RAD_ARCH_TRY(w->a_hc_ao.declare_qs(b, nm, dg, "dfly_hc_ao", qd, S, draft_i8, draft_fp8, draft_g8));
         }
@@ -345,11 +388,13 @@ inline int DFly2::declare_buffers(RadBuilder* b, Names& nm, const Geom& dg, cons
     w->tokens = decl_b(b, nm.f("dfly_tokens"), RAD_I32, {S, c.steps()}, RAD_BUF_PERSIST);
 
     if (!w->x || !w->a_h.x || !w->qg || !w->q || !w->k || !w->v || !w->gate || !w->ctx_out ||
-        !w->ctx_lse || !w->a_attn.x || !w->out_h || !w->gate_up || !w->a_ffn.x || !w->rope_cs ||
+        !w->ctx_lse || !w->a_attn.x || !w->out_h || !w->gate_up || !w->a_ffn.x ||
+        (want_rope_cs && !w->rope_cs) ||
         !w->tok_s || !w->pos_s || !w->idx_s || !w->prev_h || !w->anchor_e || !w->prev_e ||
         !w->a_cat.x || !w->mtp_delta || !w->h_slots || !w->dlog || !w->didx || !w->dval ||
         !w->dpair || !w->tokens)
         return RAD_E_INVAL;
+    (void)use_rerank;
     return RAD_OK;
 }
 
@@ -497,9 +542,7 @@ inline int DFly2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Conf
         if (!op_init_block) return RAD_E_INVAL;
     }
 
-    const bool use_qk_fused = rad_op_declared(b, "qk_norm_rope_gate") &&
-                              rad_op_declared(b, "rope_table") &&
-                              (g.head_dim % 32) == 0;
+    const bool use_qk_fused = qk_fused_ok(b, g) && w.rope_cs != 0;
     if (use_qk_fused) {
         op_rope_cs = rw(b, decl_rotary(b, g, "rope_table",
                                RAD_PARAMS(RAD_RANGE("M", 1, qr), RAD_INT("rot", cfg.n_rot),
@@ -934,8 +977,10 @@ inline int DFly2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Conf
 
     RAD_ARCH_TRY(dhead.declare_gemm(b, g, S, hrows, head_in, w.dq, w.ds, w.dsum, w.dlog, w_thead));
     const char* const dlt = w_thead ? "f32" : g.dtype;
-    const bool use_rerank = have_draft_head && w_lm && !dhead.head_bf16 && !dhead.head_i8 &&
+    const bool can_rerank = have_draft_head && w_lm && !dhead.head_bf16 && !dhead.head_i8 &&
                             (sharded || g.world <= 1);
+    if (cfg.use_rerank && !can_rerank) return RAD_E_INVAL;
+    const bool use_rerank = cfg.use_rerank;
     top_r = use_rerank ? (int64_t)kRerankR : (sharded ? 2 : 1);
 
     /* Always emit `dpair` so `pair_argmax` writes directly to the strided `w.tokens[:, slot-1]`
@@ -964,7 +1009,7 @@ inline int DFly2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Conf
     if (sharded) {
         dhead.topk.op_gather = rw(b, RAD_OP(b, "all_gather",
                                       RAD_PARAMS(RAD_INT("world_size", g.world),
-                                                 RAD_INT("numel", S * top_r * 2),
+                                                 RAD_RANGE("numel", top_r * 2, S * top_r * 2),
                                                  RAD_STR("dtype", "f32"),
                                                  RAD_INT("row", top_r * 2)),
                                       RAD_NOWEIGHTS),
@@ -1004,6 +1049,14 @@ inline void DFly2::step(RadCtx* c, const RadBatch* batch, bool use_qsa) const {
         rad_step_fail(c, "dfly2: missing target full-attention KV group in query batch");
         return;
     }
+    if (atb->stream) {
+        rad_step_fail(c, "dfly2: streamed target KV group is not supported");
+        return;
+    }
+    if (rope_mixed(batch)) {
+        rad_step_fail(c, "dfly2: mixed M-RoPE components in draft pass are not supported");
+        return;
+    }
     if (!use_qsa && !batch->ctx_lens) {
         rad_step_fail(c, "dfly2: dense path (ctx <= exact_to) requires batch->ctx_lens");
         return;
@@ -1015,13 +1068,14 @@ inline void DFly2::step(RadCtx* c, const RadBatch* batch, bool use_qsa) const {
 
     const int64_t kvd  = g.n_head_kv * g.head_dim;
     const int64_t steps = cfg.steps();
+    const int32_t* rpos = batch->rope_pos ? batch->rope_pos : batch->positions;
 
-    /* Helper: get [S] i32 positions for a given block slot. */
+    /* Helper: get [S] i32 rotary positions for a given block slot. */
     auto get_slot_pos = [&](int64_t slot) -> RadOperand {
-        if (S == 1) return praw(batch->positions + slot, RAD_I32, 1);
+        if (S == 1) return praw(rpos + slot, RAD_I32, 1);
         RAD_ISSUE_N(c, op_iota[slot], S, brows(w.idx_s, S));
         RAD_ISSUE_N(c, op_gather_i32_1, S,
-                    praw2(batch->positions, RAD_I32, T, 1), brows(w.idx_s, S), brows(w.pos_s, S));
+                    praw2(rpos, RAD_I32, T, 1), brows(w.idx_s, S), brows(w.pos_s, S));
         return brows(w.pos_s, S);
     };
 
@@ -1044,7 +1098,11 @@ inline void DFly2::step(RadCtx* c, const RadBatch* batch, bool use_qsa) const {
 
     /* 2. Q4MTPFusion + draft block initialization (`mask_embedding` on slots 1..block-1). */
     if (cfg.mtp_fusion) {
-        if (op_gather_prev && batch->anchor_rows) {
+        if (op_gather_prev) {
+            if (!batch->anchor_rows) {
+                rad_step_fail(c, "dfly2: mtp_fusion requires batch->anchor_rows");
+                return;
+            }
             RAD_ISSUE_N(c, op_gather_prev, S, RAD_B(w.trunk_h),
                         praw(batch->anchor_rows, RAD_I32, S), brows(w.prev_h, S));
         }
@@ -1063,7 +1121,7 @@ inline void DFly2::step(RadCtx* c, const RadBatch* batch, bool use_qsa) const {
 
     /* Precompute partial RoPE cos/sin table for fused qk_norm_rope_gate when available. */
     if (op_rope_cs)
-        RAD_ISSUE_N(c, op_rope_cs, T, praw(batch->positions, RAD_I32, T), RAD_B(w.rope_cs));
+        RAD_ISSUE_N(c, op_rope_cs, T, rope_pos1(batch, T), RAD_B(w.rope_cs));
 
     /* Helper: resolve (block_table, seqused) for target layer index `i`.
      * CRITICAL TRAP #1: for `!use_qsa` (ctx <= 2051), pass `batch->ctx_lens` (= base),
@@ -1093,15 +1151,15 @@ inline void DFly2::step(RadCtx* c, const RadBatch* batch, bool use_qsa) const {
         if (op_qk_prep[i]) {
             RAD_ISSUE_N(c, op_qk_prep[i], T,
                         brows(w.qg, T), brows(w.k, T), RAD_B(w.rope_cs),
-                        praw(batch->positions, RAD_I32, T), RAD_W(w_qn[i]), RAD_W(w_kn[i]),
+                        rope_pos1(batch, T), RAD_W(w_qn[i]), RAD_W(w_kn[i]),
                         brows(w.q, T), brows(w.k, T), brows(w.gate, T));
         } else {
             RAD_ISSUE_N(c, op_qn[i], T * g.n_head,
                         bcol(w.qg, 0, g.head_dim, T), RAD_W(w_qn[i]), brows(w.q, T));
             RAD_ISSUE_N(c, op_kn[i], T * g.n_head_kv,
                         brows(w.k, T), RAD_W(w_kn[i]), brows(w.k, T));
-            RAD_ISSUE_N(c, op_rope_q[i], T, brows(w.q, T), praw(batch->positions, RAD_I32, T));
-            RAD_ISSUE_N(c, op_rope_k[i], T, brows(w.k, T), praw(batch->positions, RAD_I32, T));
+            RAD_ISSUE_N(c, op_rope_q[i], T, brows(w.q, T), rope_pos1(batch, T));
+            RAD_ISSUE_N(c, op_rope_k[i], T, brows(w.k, T), rope_pos1(batch, T));
         }
 
         RadOperand bt_i{}, su_i{};
@@ -1271,7 +1329,8 @@ inline void DFly2::step(RadCtx* c, const RadBatch* batch, bool use_qsa) const {
         }
         const rad_buf pair_in = dhead.topk.sharded ? w.dgath : w.dpair;
         if (dhead.topk.sharded)
-            RAD_ISSUE(c, dhead.topk.op_gather, brows(w.dpair, S), brows(w.dgath, S));
+            RAD_ISSUE_N(c, dhead.topk.op_gather, S * top_r * 2, brows(w.dpair, S),
+                        brows(w.dgath, S));
 
         RAD_ISSUE_N(c, op_pair_argmax_tok, S, brows(pair_in, S),
                     bcol_at(w.tokens, 0, steps, slot - 1, 1, S), RAD_NONE);
