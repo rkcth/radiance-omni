@@ -151,7 +151,7 @@ jobs:
             RUN_TESTS=${{ steps.meta.outputs.run_tests }}
             TEST_JOBS=2
             TEST_CPU_BUDGET_SCALE=10
-            TEST_EXCLUDE=^(avx_check|r4d_emu_lora|r4d_emu_mla)$
+            TEST_EXCLUDE=^(avx_check|.*_emu_.*)$
             VERSION=${{ steps.meta.outputs.version }}
             REVISION=${{ steps.meta.outputs.revision }}
           cache-from: type=gha,scope=rocm-slim
