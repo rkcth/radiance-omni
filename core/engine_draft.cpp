@@ -1484,7 +1484,7 @@ int Engine::finish_block_drafter(const StepOut& so) {
                 i >= so.accepted.size() ||
                 (i < so.stop_cut.size() && so.stop_cut[i] != 0) ||
                 e.n_spec <= 0 || e.n_spec > (int)RAD_MTP_COUPLE_MAX_ROUNDS ||
-                e.ngram || e.suffix || e.card < 0 ||
+                e.ngram || e.suffix || e.grammar_jump || e.card < 0 ||
                 (size_t)e.card >= depth_greedy_.size() ||
                 (size_t)e.card >= couple_by_card_.size())
                 continue;

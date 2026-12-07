@@ -471,6 +471,9 @@ struct ChatRenderOptions {
      * reasoning block. Default false so only callers that validate `ReasoningSpan` and clear
      * `grammar_prefix` (e.g. `parse_chat_request`, TTC refine) opt in. */
     bool        allow_defer_think = false;
+    /* Render prompt/input_spans only, skipping ReplyParser and grammar construction/caching
+     * (used by prefix-probe helpers such as `chat_msg_boundary_hints`). */
+    bool        prompt_only = false;
 };
 
 /* A render's result. A tool-calling template produces more than a prompt: the grammar that keeps

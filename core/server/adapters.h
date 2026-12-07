@@ -737,6 +737,12 @@ public:
         out->grammar_defer_think = false;
         out->grammar_defer_think_breaks.clear();
         out->grammar_triggers.clear();
+        if (opt.prompt_only) {
+            out->grammar.clear();
+            out->grammar_lazy = false;
+            out->parser.reset();
+            return RAD_OK;
+        }
 
         /* The grammar and the parser below are pure functions of the tools, the schema, the
          * generation prompt and the call options -- all fixed for this deployment's format --

@@ -2597,6 +2597,7 @@ void chat_msg_boundary_hints(const OaiDeps& d, const json& messages, const json&
     sub_opt.continue_final.clear();
     sub_opt.quiet = true;
     sub_opt.allow_defer_think = false;
+    sub_opt.prompt_only = true;
 
     auto clamp_outside_input_span = [&](size_t lcp) -> size_t {
         if (!input_spans) return lcp;

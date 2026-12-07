@@ -1107,4 +1107,147 @@ TEST(bringup_guards_embedding_generator_block_verify_and_spec_window) {
     }
 }
 
+/* 8. Cross-feature integration: DeferredThinkGrammar::peek_forced_tokens() with reasoning_breaks
+ *    (grammar-jump-forward x defer-think-tool-required):
+ *    - Deferred inside <think> (both watching and direct-break alive) -> 0
+ *    - Dual-alive union (inner_alive_ && break_active_alive_) -> 0 (never falsely jumps inner_)
+ *    - break_inner_-only alive (!inner_alive_ && break_active_alive_) -> jumps break_inner_ forced run
+ *    - inner_-only alive (inner_alive_ && !break_active_alive_) -> jumps inner_ forced run
+ *    - Poisoned fatal_status_ < 0 -> 0, and recovers cleanly on speculative rollback(). */
+TEST(deferred_think_breaks_peek_forced_tokens_branches_and_rollback) {
+    AsciiVocabFixture f;
+    const int32_t t_close = f.t_think_cl;
+    ReasoningSpan span;
+    span.open        = f.t_think_op;
+    span.close       = t_close;
+    span.starts_open = true;
+    span.set_close_seq(&t_close, 1);
+    const std::string gbnf =
+        "root ::= \"<tool_call>\\n<fn=go><arg=\" body \"</arg></tool_call>\"\n"
+        "body ::= [a-z]+ | \"<![CDATA[\" [a-z</>!\\[-]+ \"]]>\"\n";
+
+    auto make_grammar = [&]() -> std::unique_ptr<GrammarBackend> {
+        GrammarSpec spec;
+        spec.kind         = GrammarKind::Gbnf;
+        spec.text         = gbnf;
+        spec.defer_think  = true;
+        spec.think_span   = span;
+        spec.think_breaks = { "<tool_call>\n" };
+        std::unique_ptr<GrammarBackend> g;
+        std::string err;
+        CHECK_EQ(grammar_create(spec, f.vocab, &g, &err), RAD_OK);
+        return g;
+    };
+
+    const int64_t n_words = grammar_mask_words(f.vocab.n_tokens());
+    std::vector<uint32_t> scratch((size_t)n_words, 0u), m_before((size_t)n_words, 0u),
+                          m_after((size_t)n_words, 0u);
+    int32_t out[32];
+
+    /* 8a. Dual-alive union -> 0; killing inner_ leaves break_inner_-only alive -> jumps forced tail! */
+    {
+        auto g = make_grammar();
+        /* Still watching inside <think>: peek MUST return 0. */
+        CHECK(g->deferring_think());
+        CHECK_EQ(g->peek_forced_tokens(16, out, scratch.data(), n_words), 0);
+
+        /* Direct break `<tool_call>\n<fn=go><arg=<![CDATA[ab` activates break_inner_ while still
+         * deferred inside <think> (`!active_`): peek MUST still return 0. */
+        for (char c : std::string("plan:<tool_call>\n<fn=go><arg=<![CDATA[ab"))
+            REQUIRE_EQ(g->accept_token(f.ch_tok[(unsigned char)c]), RAD_OK);
+        CHECK(g->deferring_think());
+        CHECK_EQ(g->peek_forced_tokens(16, out, scratch.data(), n_words), 0);
+
+        /* Feed `</think>`: inside CDATA `</think>` is valid for `break_inner_` AND opens `inner_`.
+         * Now BOTH `inner_` (which alone has 23 forced chars `<tool_call>\n<fn=go><arg=`) AND
+         * `break_inner_` (still inside CDATA) are alive! Union has >1 tokens -> peek MUST return 0! */
+        REQUIRE_EQ(g->accept_token(t_close), RAD_OK);
+        CHECK(!g->deferring_think());
+        CHECK_EQ(g->peek_forced_tokens(16, out, scratch.data(), n_words), 0);
+
+        /* Speculative push -> kill `inner_` with `]]>` so ONLY `break_inner_` survives -> peek
+         * MUST delegate to `break_inner_` and jump the entire forced tail `</arg></tool_call>`! */
+        REQUIRE_EQ(g->push_state(), RAD_OK);
+        for (char c : std::string("]]>"))
+            REQUIRE_EQ(g->accept_token(f.ch_tok[(unsigned char)c]), RAD_OK);
+        REQUIRE_EQ(g->fill_mask(m_before.data(), n_words), RAD_OK);
+        const int k = g->peek_forced_tokens(16, out, scratch.data(), n_words);
+        CHECK_EQ(k, 16);
+        std::string jumped;
+        for (int i = 0; i < k; ++i) jumped += f.vocab.token_piece(out[i]);
+        CHECK_EQ(jumped, std::string("</arg></tool_cal"));
+        /* Live state must be unmutated after peek. */
+        REQUIRE_EQ(g->fill_mask(m_after.data(), n_words), RAD_OK);
+        CHECK(m_before == m_after);
+
+        /* Rollback returns cleanly to dual-alive union where peek is 0 again. */
+        REQUIRE_EQ(g->rollback(), RAD_OK);
+        CHECK_EQ(g->peek_forced_tokens(16, out, scratch.data(), n_words), 0);
+    }
+
+    /* 8b. Normal `</think>` with no break -> inner_-only alive -> jumps `<tool_call>\n<fn=` */
+    {
+        auto g = make_grammar();
+        for (char c : std::string("thought"))
+            REQUIRE_EQ(g->accept_token(f.ch_tok[(unsigned char)c]), RAD_OK);
+        REQUIRE_EQ(g->accept_token(t_close), RAD_OK);
+        CHECK(!g->deferring_think());
+        const int k = g->peek_forced_tokens(16, out, scratch.data(), n_words);
+        CHECK_EQ(k, 16);
+        std::string jumped;
+        for (int i = 0; i < k; ++i) jumped += f.vocab.token_piece(out[i]);
+        CHECK_EQ(jumped, std::string("<tool_call>\n<fn="));
+    }
+
+    /* 8c. Poisoned fatal_status_ < 0 returns 0 from peek_forced_tokens() and unwinds on rollback(). */
+    {
+        struct FatalOnTriggerBackend final : GrammarBackend {
+            bool fail_next = false;
+            std::vector<bool> saved;
+            int  accept_token(int32_t) override { return fail_next ? RAD_E_FULL : RAD_OK; }
+            int  accept_str(const std::string&, bool) override { return RAD_OK; }
+            int  fill_mask(uint32_t* m, int64_t nw) const override {
+                std::memset(m, 0xff, (size_t)nw * sizeof(uint32_t));
+                return RAD_OK;
+            }
+            bool complete() const override { return false; }
+            bool constrains() const override { return true; }
+            bool can_speculate() const override { return true; }
+            int  push_state() override { saved.push_back(fail_next); return RAD_OK; }
+            int  rollback() override {
+                if (saved.empty()) return RAD_E_STATE;
+                fail_next = saved.back();
+                saved.pop_back();
+                return RAD_OK;
+            }
+            bool can_clone() const override { return true; }
+            std::unique_ptr<GrammarBackend> clone() const override {
+                return std::make_unique<FatalOnTriggerBackend>(*this);
+            }
+            int peek_forced_tokens(int max_steps, int32_t* out_ids, uint32_t*, int64_t,
+                                   const int32_t*, int, const int32_t*, int) override {
+                if (max_steps <= 0 || !out_ids) return 0;
+                out_ids[0] = 1;
+                return 1;
+            }
+        };
+        auto raw = std::make_unique<FatalOnTriggerBackend>();
+        FatalOnTriggerBackend* raw_ptr = raw.get();
+        auto g = make_deferred_think_grammar(
+            std::move(raw), span,
+            f.vocab.n_tokens(), /*start_active=*/false, &f.vocab, { "<tool_call>\n" });
+        REQUIRE_EQ(g->accept_token(t_close), RAD_OK);
+        CHECK_EQ(g->peek_forced_tokens(4, out), 1);
+
+        REQUIRE_EQ(g->push_state(), RAD_OK);
+        raw_ptr->fail_next = true;
+        CHECK_EQ(g->accept_token(f.ch_tok['a']), RAD_E_FULL);
+        /* Poisoned wrapper MUST return 0 from peek_forced_tokens()! */
+        CHECK_EQ(g->peek_forced_tokens(4, out), 0);
+        REQUIRE_EQ(g->rollback(), RAD_OK);
+        /* Unwound cleanly -> peek delegates again. */
+        CHECK_EQ(g->peek_forced_tokens(4, out), 1);
+    }
+}
+
 RAD_TEST_MAIN()
