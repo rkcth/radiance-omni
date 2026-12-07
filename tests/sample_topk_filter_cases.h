@@ -64,20 +64,42 @@ enum Pattern {
     P_NAN_MIXED,     /* positive and negative NaNs, quiet and signalling payloads, +-infinity */
     P_NAN_FIRST,     /* a NaN in column 0 */
     P_POSINF_AT_K,   /* +infinity in more than k columns */
+    P_CAP_EQ,        /* the k-th coarse bin holds exactly the id buffer's capacity, 8192 - 2k */
+    P_CAP_PLUS1,     /* ...and one more: the first row that must refine on the next 11 bits */
     P_COUNT
 };
 
 inline const char* pattern_name(int p) {
     static const char* n[] = { "logits", "random", "uniform-bits", "ties", "ties-at-k", "one-value",
                                "zeros", "narrow", "ulp", "mask-few", "mask-many", "all-neginf",
-                               "nan-scatter", "nan-mixed", "nan-first", "posinf-at-k" };
+                               "nan-scatter", "nan-mixed", "nan-first", "posinf-at-k", "cap-eq",
+                               "cap+1" };
     return p >= 0 && p < P_COUNT ? n[p] : "?";
 }
+
+constexpr uint32_t kIdSlots = 8192;   /* kFiltIdSlots: 32 KiB of u32 */
 
 inline void fill(std::vector<float>& row, int p, uint64_t seed, uint32_t k) {
     Rng rng(seed);
     const size_t n = row.size();
     switch (p) {
+        case P_CAP_EQ:
+        case P_CAP_PLUS1: {
+            /* `above` distinct values in [64, 128) (higher coarse bins), then a group of distinct
+             * values in [8, 10) -- one 11-bit bin -- of the buffer's capacity (+1), the rest -50.
+             * Positions are j * 7919 mod n (7919 is prime and does not divide the vocabularies). */
+            for (size_t i = 0; i < n; ++i) row[i] = -50.0f;
+            const size_t cap = kIdSlots > 2 * (size_t)k ? kIdSlots - 2 * (size_t)k : 0;
+            const size_t above = std::min<size_t>(k / 2, n / 4);
+            size_t group = std::max<size_t>(cap, 1) + (p == P_CAP_PLUS1 ? 1 : 0);
+            group = std::min(group, n - above);
+            for (size_t j = 0; j < above + group; ++j) {
+                const size_t at = (j * 7919u) % n;
+                row[at] = j < above ? 64.0f + 63.0f * (float)j / (float)(above + 1)
+                                    : 8.0f + 1.99f * (float)(j - above) / (float)(group + 1);
+            }
+            break;
+        }
         case P_LOGITS:
             for (size_t i = 0; i < n; ++i) row[i] = -2.0f + 2.5f * rng.normal();
             break;
@@ -175,7 +197,46 @@ inline const char* exit_name(int x) {
     return x >= 0 && x < X_N ? n[x] : "?";
 }
 
-constexpr uint32_t kIdSlots = 8192;   /* kFiltIdSlots: 32 KiB of u32 */
+/* The kernel's two scans, thread by thread: they must leave exactly one writer of the result slot.
+ *
+ * Coarse (2048 bins, 1024 threads): thread t owns bins 2t, 2t+1 (c0, c1); x is the wave's inclusive
+ * suffix of c0 + c1 over lanes >= lane; fwt[wave] the lane-0 total; s0 = x + the later waves' fwt;
+ * s1 = s0 - c0; s2 = s1 - c1; thread t writes bin 2t+1 if s1 >= rem > s2, else bin 2t if
+ * s0 >= rem > s1. Refine (256 bins, threads 0..255, one bin each): scan[t] = the inclusive suffix;
+ * thread t writes if scan[t] >= rem > scan[t+1]. Returns the writers; *b and *cum the last one's. */
+inline int scan_writers(const std::vector<uint32_t>& h, uint32_t rem, uint32_t* b, uint32_t* cum) {
+    const bool coarse = h.size() == 2048;
+    const uint32_t T = coarse ? 1024u : 256u, W = T / 32u;
+    std::vector<uint32_t> v(T), x(T), fwt(W);
+    for (uint32_t t = 0; t < T; ++t) v[t] = coarse ? h[2 * t] + h[2 * t + 1] : h[t];
+    for (uint32_t t = 0; t < T; ++t) {
+        uint32_t acc = 0;
+        for (uint32_t l = t; l < (t / 32u + 1) * 32u; ++l) acc += v[l];
+        x[t] = acc;
+    }
+    for (uint32_t w = 0; w < W; ++w) fwt[w] = x[w * 32u];
+    std::vector<uint32_t> sc(T);
+    for (uint32_t t = 0; t < T; ++t) {
+        uint32_t add = 0;
+        for (uint32_t w = t / 32u + 1; w < W; ++w) add += fwt[w];
+        sc[t] = x[t] + add;
+    }
+    int writers = 0;
+    for (uint32_t t = 0; t < T; ++t) {
+        if (coarse) {
+            const uint32_t s0 = sc[t], s1 = s0 - h[2 * t], s2 = s1 - h[2 * t + 1];
+            if (s1 >= rem && s2 < rem)      { ++writers; *b = 2 * t + 1; *cum = s2; }
+            else if (s0 >= rem && s1 < rem) { ++writers; *b = 2 * t;     *cum = s1; }
+        } else {
+            const uint32_t before = t < 255 ? sc[t + 1] : 0u;
+            if (sc[t] >= rem && before < rem) { ++writers; *b = t; *cum = before; }
+        }
+    }
+    return writers;
+}
+
+/* Scans whose writer count was not exactly one, over every model_words call. */
+inline long& scan_faults() { static long n = 0; return n; }
 
 /* The filtered select's set, sorted descending, as the kernel takes it (k >= 2, k <= 4096,
  * k <= n). *exit_out is the exit the row took; *rounds_out the refine rounds it ran. */
@@ -193,13 +254,9 @@ inline std::vector<uint64_t> model_words(const float* row, uint32_t n, uint32_t 
             const uint32_t key = fkey(row[i]);
             if ((key & M) == P) ++h[(key >> shift) & dmask];
         }
-        /* the one bin with count(>= b) >= rem > count(>= b + 1) */
+        /* the one bin with count(>= b) >= rem > count(>= b + 1), as the threads find it */
         uint32_t above = 0, b = 2048;
-        for (int bb = 2047; bb >= 0; --bb) {
-            if (above + h[bb] >= rem) { b = (uint32_t)bb; break; }
-            above += h[bb];
-        }
-        if (b == 2048) return {};                        /* the counting rules this out */
+        if (scan_writers(h, rem, &b, &above) != 1) { ++scan_faults(); return {}; }
         rem -= above;
         nb = h[b];
         P |= b << shift;
@@ -243,11 +300,7 @@ inline std::vector<uint64_t> model_words(const float* row, uint32_t n, uint32_t 
             for (uint64_t w : mid)
                 if ((w & Mw) == Pw) ++g[(uint32_t)(w >> sh) & 0xffu];
             uint32_t above = 0, b = 256;
-            for (int bb = 255; bb >= 0; --bb) {
-                if (above + g[bb] >= rr) { b = (uint32_t)bb; break; }
-                above += g[bb];
-            }
-            if (b == 256) return {};
+            if (scan_writers(g, rr, &b, &above) != 1) { ++scan_faults(); return {}; }
             const uint32_t nbin = g[b];
             rr -= above;
             Pw |= (uint64_t)b << sh;

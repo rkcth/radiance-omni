@@ -20,11 +20,11 @@ namespace {
 
 /* The vocabulary shapes the RDNA4 engine samples: Inkling's 248320 whole, and a TP=2 shard. */
 const uint32_t kVocab[] = { 248320, 124160 };
-const uint32_t kKs[]    = { 2, 5, 20, 64, 1024, 4096 };
+const uint32_t kKs[]    = { 2, 5, 20, 64, 1024, 2048, 3000, 4096 };
 
 int g_exits[X_N];
 
-void one(uint32_t n, int pat, uint32_t k, uint64_t seed) {
+int one(uint32_t n, int pat, uint32_t k, uint64_t seed) {
     std::vector<float> row(n);
     fill(row, pat, seed, k);
     const std::vector<uint64_t> want = oracle_words(row.data(), n, k);
@@ -36,6 +36,7 @@ void one(uint32_t n, int pat, uint32_t k, uint64_t seed) {
     }
     CHECK(got == want);
     if (ex >= 0 && ex < X_N) ++g_exits[ex];
+    return ex;
 }
 
 }  // namespace
@@ -44,17 +45,39 @@ TEST(filtered_model_matches_oracle) {
     for (uint32_t n : kVocab)
         for (int p = 0; p < P_COUNT; ++p)
             for (uint32_t k : kKs) {
-                if (n != kVocab[0] && k == 4096) continue;
+                if (n != kVocab[0] && k >= 2048) continue;
                 one(n, p, k, 0x51ed270b9e3779b9ull ^ (uint64_t)(p * 131 + k));
             }
     /* Every exit the kernel has is reached by these rows, so the card A/B runs each one. */
     for (int x = 0; x < X_N; ++x) {
         std::printf("  exit %-10s %d rows\n", exit_name(x), g_exits[x]);
     }
-    CHECK(g_exits[X_BUFFER0] > 0);
-    CHECK(g_exits[X_BUFFER1] > 0);
-    CHECK(g_exits[X_WHOLE0] + g_exits[X_WHOLE1] + g_exits[X_WHOLE2] > 0);
-    CHECK(g_exits[X_IDSELECT] > 0);
+    for (int x = 0; x < X_N; ++x) CHECK(g_exits[x] > 0);
+    CHECK_EQ(scan_faults(), 0L);
+}
+
+/* The id buffer's capacity edge: a k-th coarse bin of exactly 8192 - 2k ids is buffered at the
+ * 11-bit pass; one more id sends the row to the 22-bit pass. 6144 / 6145 at k = 1024. */
+TEST(filtered_model_capacity_edge) {
+    for (uint32_t k : { 20u, 1024u, 2048u, 3000u }) {
+        CHECK_EQ(one(248320, P_CAP_EQ, k, 11), (int)X_BUFFER0);
+        const int ex = one(248320, P_CAP_PLUS1, k, 12);
+        CHECK(ex == X_BUFFER1 || ex == X_WHOLE1);
+    }
+    CHECK_EQ(scan_faults(), 0L);
+}
+
+/* A vocabulary narrower than the candidate width (k clamps to n_vocab, the kernel's rule) and odd
+ * sizes. */
+TEST(filtered_model_small_vocab) {
+    for (uint32_t n : { 3u, 64u, 1000u, 1023u, 4095u })
+        for (int p = 0; p < P_COUNT; ++p)
+            for (uint32_t k : { 2u, 5u, 1000u, 4096u }) {
+                const uint32_t kk = std::min(k, n);
+                if (kk < 2) continue;
+                one(n, p, kk, 0x77ull + n + (uint64_t)p * 7 + k);
+            }
+    CHECK_EQ(scan_faults(), 0L);
 }
 
 /* The last-bits refine and the overlapping final digit: rows of a few hundred values that differ

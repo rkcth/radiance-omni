@@ -6,7 +6,11 @@
  * The select is chosen by RADIANCE_SAMPLE_TOPK_FILTER, which the library reads once (the first
  * gen_sample_topk call). So the test copies the library to a temporary file and opens both: the
  * copy is called first with the variable set to 0 (the radix path, "old"), the original with it set
- * to 1 (the filtered path, "new"). Each case fills every output plane with a poison pattern, runs
+ * to 2 (the filtered path with its diagnostic counters, "new"). gen_sample_topk_filter_state then
+ * proves which select each copy runs (old: mode 0 and no filtered rows; new: mode 2 and exactly
+ * one filtered row per row with k >= 2 that is not greedy) and that the filtered path's guards
+ * never sent a row back to the radix path -- the rerun would keep the bytes right and hide the bug,
+ * so a nonzero fallback count fails the case. Each case fills every output plane with a poison pattern, runs
  * both, and requires cand_idx, cand_val and the pairs plane identical byte for byte -- the holes
  * past k included -- and identical to the oracle: the k largest words fkey(logit) << 32 | ~id,
  * descending, i.e. value descending by the float's bits (positive NaN above +infinity, +0.0 above
@@ -51,13 +55,18 @@ using TopkFn = int (*)(long lg, long params, long ci, long cv, long pairs, int M
                        int n_cand, long long lg_ld, long long ci_ld, long long cv_ld,
                        long long pairs_ld, int vocab_off, long stream);
 
+using StateFn = int (*)(int* mode, unsigned* rows, unsigned* fallbacks, int reset);
+
 struct Lib {
     KernelPlugin plug;
     TopkFn topk = nullptr;
+    StateFn state = nullptr;
     bool load(const char* path) {
         if (!plug.open_raw(path)) { std::fprintf(stderr, "dlopen %s: %s\n", path, dlerror()); return false; }
         topk = plug.sym<TopkFn>("gen_sample_topk");
         if (!topk) { std::fprintf(stderr, "%s does not export gen_sample_topk\n", path); return false; }
+        state = plug.sym<StateFn>("gen_sample_topk_filter_state");
+        if (!state) { std::fprintf(stderr, "%s does not export gen_sample_topk_filter_state\n", path); return false; }
         return true;
     }
 };
@@ -75,6 +84,23 @@ struct Case {
 };
 
 long g_pass = 0, g_fail = 0;
+
+/* A library's latched mode and counters (reset after reading) against what the case expects. */
+bool check_state(const Lib& l, const std::string& tag, int want_mode, long want_rows) {
+    int mode = -1;
+    unsigned rows = 0, fb = 0;
+    if (l.state(&mode, &rows, &fb, 1) != 0) {
+        ++g_fail;
+        std::fprintf(stderr, "FAIL %s: gen_sample_topk_filter_state failed\n", tag.c_str());
+        return false;
+    }
+    bool ok = mode == want_mode && fb == 0 && (want_rows < 0 || (long)rows == want_rows);
+    if (ok) { ++g_pass; return true; }
+    ++g_fail;
+    std::fprintf(stderr, "FAIL %s: mode %d (want %d), filtered rows %u (want %ld), guard fallbacks %u (want 0)\n",
+                 tag.c_str(), mode, want_mode, rows, want_rows, fb);
+    return false;
+}
 int g_reps = 50;
 
 bool same(const char* what, const std::string& cs, const void* a, const void* b, size_t n) {
@@ -101,6 +127,7 @@ void run_case(const Case& cs, const Lib& oldl, const Lib& newl) {
         const int32_t tk = cs.top_k[(size_t)r % cs.top_k.size()];
         uint32_t k = tk > 0 ? (uint32_t)tk : NC;
         if (k > NC) k = NC;
+        if (k > NV) k = NV;                       /* the kernel's clamp */
         keff[r] = k;
         sp[r].top_k = tk;
         sp[r].temp = 1.0f;
@@ -133,8 +160,13 @@ void run_case(const Case& cs, const Lib& oldl, const Lib& newl) {
                       (long)(uintptr_t)d_pp[w], M, (int)NV, (int)NC, lg_ld, ci_ld, cv_ld, pr_ld,
                       cs.vocab_off, 0);
     };
+    long filtered_rows = 0;   /* rows the new library must send down the filtered path */
+    for (int r = 0; r < M; ++r)
+        if (keff[r] >= 2 && !(sp[r].flags & RAD_SP_GREEDY)) ++filtered_rows;
     int rc0 = call(oldl, 0), rc1 = call(newl, 1);
     hip_check(hipDeviceSynchronize(), "sync");
+    bool ok = check_state(oldl, cs.name + " [old state]", 0, 0);
+    ok &= check_state(newl, cs.name + " [new state]", 2, filtered_rows);
     if (rc0 || rc1) {
         ++g_fail;
         std::fprintf(stderr, "FAIL %s: rc old %d new %d\n", cs.name.c_str(), rc0, rc1);
@@ -148,7 +180,7 @@ void run_case(const Case& cs, const Lib& oldl, const Lib& newl) {
         hip_check(hipMemcpy(pp[w].data(), d_pp[w], pr_n * 4, hipMemcpyDeviceToHost), "d2h pairs");
     }
     /* old == new over the whole planes, pitch padding included (neither may write it) */
-    bool ok = same("cand_idx old/new", cs.name, ci[0].data(), ci[1].data(), ci_n * 4);
+    ok &= same("cand_idx old/new", cs.name, ci[0].data(), ci[1].data(), ci_n * 4);
     ok &= same("cand_val old/new", cs.name, cv[0].data(), cv[1].data(), ci_n * 4);
     ok &= same("pairs old/new", cs.name, pp[0].data(), pp[1].data(), pr_n * 4);
 
@@ -193,6 +225,8 @@ void run_case(const Case& cs, const Lib& oldl, const Lib& newl) {
         return 1000.0 * ms / g_reps;
     };
     const double us_old = time_it(oldl, 0), us_new = time_it(newl, 1);
+    /* the timed calls too: no guard may have fired in any of them */
+    ok &= check_state(newl, cs.name + " [new state, timed]", 2, -1);
     std::printf("%-44s M=%-2d V=%-6u cand=%-4u | old %8.2f us | new %8.2f us | %5.2fx %s\n",
                 cs.name.c_str(), M, NV, NC, us_old, us_new, us_new > 0 ? us_old / us_new : 0.0,
                 ok ? "ok" : "MISMATCH");
@@ -255,8 +289,14 @@ int main(int argc, char** argv) {
     Lib oldl, newl;
     if (!oldl.load(old_path.c_str()) || !newl.load(argv[1])) { std::remove(old_path.c_str()); return 2; }
     latch(oldl, "0");
-    latch(newl, "1");
+    latch(newl, "2");
     unsetenv("RADIANCE_SAMPLE_TOPK_FILTER");
+    /* the latch calls ran 1 row at k = 16 on each library */
+    if (!check_state(oldl, "latch [old]", 0, 0) || !check_state(newl, "latch [new]", 2, 1)) {
+        std::fprintf(stderr, "the two copies did not latch the two selects; nothing compared\n");
+        std::remove(old_path.c_str());
+        return 1;
+    }
 
     const std::vector<int32_t> kAll = { 1, 2, 5, 20, 64, 1024, 0 };
     std::vector<Case> cases;
@@ -277,6 +317,27 @@ int main(int argc, char** argv) {
             for (int32_t k : { 20, 1024 })
                 cases.push_back({ v + " M" + std::to_string(M) + " logits k=" + std::to_string(k), M, nv,
                                   1024, { k }, P_LOGITS, false });
+    }
+    /* wide sets in the 4096-wide buffer: k = 2048 and 3000 (a 2048- and 2192-id buffer) */
+    for (int32_t k : { 2048, 3000 })
+        for (int p = 0; p < P_COUNT; ++p)
+            cases.push_back({ "V248k cand4096 k=" + std::to_string(k) + " " + pattern_name(p), 1, 248320,
+                              4096, { k }, p, false });
+    /* the id buffer's capacity edge, all patterns rotated so rows 0/1 are cap-eq / cap+1 */
+    for (int32_t k : { 1024, 20 })
+        cases.push_back({ "V248k cap-edge k=" + std::to_string(k), 2, 248320, 1024, { k }, P_CAP_EQ, false });
+    for (int32_t k : { 2048, 3000 })
+        cases.push_back({ "V248k cand4096 cap-edge k=" + std::to_string(k), 2, 248320, 4096, { k }, P_CAP_EQ,
+                          false });
+    /* a vocabulary narrower than the width (k clamps to n_vocab, holes after it), and widths that
+     * are not powers of two (the sort pads past them) */
+    for (int p0 : { 0, 4, 9 }) {
+        cases.push_back({ "V1000 cand1024 mixed p0=" + std::to_string(p0), 4, 1000, 1024, kAll, p0, true });
+        cases.push_back({ "V3 cand16 mixed p0=" + std::to_string(p0), 4, 3, 16, kAll, p0, true });
+        cases.push_back({ "V248k cand1000 mixed p0=" + std::to_string(p0), 8, 248320, 1000,
+                          { 1, 2, 5, 20, 64, 999, 0 }, p0, true });
+        cases.push_back({ "V124k cand3000 mixed p0=" + std::to_string(p0), 8, 124160, 3000,
+                          { 2, 1024, 2048, 2999, 0 }, p0, true });
     }
     /* the 4096-wide buffer: k = 4096 leaves the id buffer no room */
     for (int p : { (int)P_LOGITS, (int)P_ONE_VALUE, (int)P_MASK_MANY, (int)P_TIES_AT_K })

@@ -600,6 +600,18 @@ __device__ __forceinline__ uint32_t radix_topk_sort(
 // 2048-bin histogram copies during a coarse pass (a wave's atomics go to the copy of its wave & 3),
 // then the candidate words in [0, k) and the id buffer in u32 [2k, 2 kFiltWords) during the collect,
 // then the sort's power-of-two padding. Static additions: 32 + 4 words.
+//
+// Type punning: the buffer is declared u64 (`extern __shared__ unsigned long long`, the sort's
+// element) and read as u32 for the histograms and the id buffer. Each phase touches a given byte
+// through one type only (histograms; then words in [0, k) and ids in u32 [2k, ...) -- disjoint;
+// then the sort's words), and phases are separated by __syncthreads(), a barrier and a workgroup
+// memory fence, so no u32 access is reordered across a u64 one to the same bytes.
+//
+// Diagnostics (RADIANCE_SAMPLE_TOPK_FILTER=2, tests only): the filtered path also counts the rows
+// it took and the rows its guards sent to radix_topk_sort, read by gen_sample_topk_filter_state.
+// A guard firing is a bug in this select (the rerun keeps the bytes right, which is why a test must
+// look at the count, not at the bytes): a collected count other than k, or a scan that left the
+// sentinel thread 0 seeds into its result slot (no bin met the rule).
 constexpr uint32_t kFiltBins      = 2048;
 constexpr uint32_t kFiltCopies    = 4;
 constexpr uint32_t kFiltWords     = kMaxCand;                          // u64 words: 32 KiB
@@ -607,6 +619,10 @@ constexpr uint32_t kFiltIdSlots   = 2 * kFiltWords;                    // the sa
 constexpr uint32_t kFiltPerThread = kFiltIdSlots / kTopkThreads;       // buffered ids a thread
 static_assert(kFiltCopies * kFiltBins == kFiltIdSlots, "the histogram copies fill the buffer");
 static_assert(2 * kTopkThreads == kFiltBins, "a thread owns two coarse bins");
+constexpr uint32_t kFiltSentinel = 0xffffffffu;    // no bin index: a scan result never written
+
+__device__ unsigned int g_filt_rows;               // rows the filtered path took (filt == 2)
+__device__ unsigned int g_filt_fallbacks;          // ...and of those, the guard reruns
 
 template <class F>
 __device__ __forceinline__ void scan_row_any(const float* __restrict__ row, uint32_t n, F&& f) {
@@ -652,7 +668,7 @@ __device__ __forceinline__ uint32_t filt_pick256(uint32_t* hist, uint32_t* scan,
 
 __device__ __forceinline__ uint32_t filtered_topk_sort(
     const float* __restrict__ row, uint32_t n_vocab, uint32_t k, unsigned long long* cand,
-    uint32_t* hist, uint32_t* scan, uint32_t* wt, uint32_t* fill) {
+    uint32_t* hist, uint32_t* scan, uint32_t* wt, uint32_t* fill, uint32_t filt) {
     __shared__ uint32_t fwt[kTopkWaves];
     __shared__ uint32_t fres[3];
     __shared__ uint32_t fmid;
@@ -660,17 +676,19 @@ __device__ __forceinline__ uint32_t filtered_topk_sort(
     const uint32_t t = threadIdx.x;
     const uint32_t lane = t & (kWave - 1), wave = t / kWave;
     uint32_t* const h4 = (uint32_t*)cand;
+    if (filt == 2 && t == 0) atomicAdd(&g_filt_rows, 1u);
 
     // ---- coarse passes: pin the group holding the k-th word, 11 + 11 + 10 key bits at most.
     // `P`/`M` are the pinned key prefix and its mask; `rem` how many of the pinned group are owed
     // (>= 1), `nb` the group's size (>= rem). Every element whose masked key exceeds P is in.
     const uint32_t cap = kFiltIdSlots - 2 * k;          // id slots past the k candidate words
     uint32_t P = 0, M = 0, rem = k, nb = 0, last_shift = 0;
-    int mode = 2;                                       // 0 buffer + refine, 1 whole group, 2 id select
+    int mode = 2;    // 0 buffer + refine, 1 whole group, 2 id select, 3 a guard fired: radix
     for (int r = 0; r < 3; ++r) {
         const uint32_t shift = r == 0 ? 21u : (r == 1 ? 10u : 0u);
         const uint32_t dmask = r == 2 ? 0x3ffu : 0x7ffu;
         for (uint32_t b = t; b < kFiltIdSlots; b += kTopkThreads) h4[b] = 0;
+        if (t == 0) fres[0] = kFiltSentinel;
         __syncthreads();
         uint32_t* const myh = h4 + (wave & (kFiltCopies - 1)) * kFiltBins;
         scan_row_any(row, n_vocab, [&](float f, uint32_t) {
@@ -700,8 +718,11 @@ __device__ __forceinline__ uint32_t filtered_topk_sort(
         else if (s0 >= rem && s1 < rem) { fres[0] = 2 * t;     fres[1] = s1; fres[2] = c0; }
         __syncthreads();
         const uint32_t b = fres[0];
-        rem -= fres[1];
+        const uint32_t cum = fres[1];
         nb = fres[2];
+        __syncthreads();                                // fres read before next round's sentinel
+        if (b == kFiltSentinel) { mode = 3; break; }
+        rem -= cum;
         P |= b << shift;
         M |= dmask << shift;
         last_shift = shift;
@@ -709,6 +730,10 @@ __device__ __forceinline__ uint32_t filtered_topk_sort(
         if (nb <= cap) { mode = 0; break; }
     }
     __syncthreads();                                    // fres/fwt/h4 reads done before reuse
+    if (mode == 3) {
+        if (filt == 2 && t == 0) atomicAdd(&g_filt_fallbacks, 1u);
+        return radix_topk_sort(row, n_vocab, k, kMaxCand, cand, hist, scan, wt, fill);
+    }
 
     if (t == 0) { *fill = 0; fmid = 0; }
     uint32_t idx_cut = 0xffffffffu;
@@ -761,9 +786,11 @@ __device__ __forceinline__ uint32_t filtered_topk_sort(
         }
         unsigned long long Pw = (unsigned long long)P << 32, Mw = (unsigned long long)M << 32;
         uint32_t rr = rem;
+        bool refined = true;
         for (int s = 32 + (int)last_shift - 8;; s -= 8) {
             const uint32_t sh = s < 0 ? 0u : (uint32_t)s;
             if (t < 256) hist[t] = 0;
+            if (t == 0) hist[256] = kFiltSentinel;
             __syncthreads();
 #pragma unroll
             for (uint32_t r = 0; r < kFiltPerThread; ++r) {
@@ -773,6 +800,7 @@ __device__ __forceinline__ uint32_t filtered_topk_sort(
             __syncthreads();
             uint32_t cum = 0;
             const uint32_t b = filt_pick256(hist, scan, wt, rr, &cum);
+            if (b == kFiltSentinel) { refined = false; __syncthreads(); break; }
             const uint32_t nbin = hist[b];
             rr -= cum;
             Pw |= (unsigned long long)b << sh;
@@ -780,17 +808,21 @@ __device__ __forceinline__ uint32_t filtered_topk_sort(
             __syncthreads();                            // hist[] reads done before the next zero
             if (nbin == rr || sh == 0) break;
         }
+        if (refined) {   // else the count stays short of k and the guard below reruns radix
 #pragma unroll
-        for (uint32_t r = 0; r < kFiltPerThread; ++r) {
-            if (t + r * kTopkThreads < nmid && (w[r] & Mw) >= Pw) put(w[r]);
+            for (uint32_t r = 0; r < kFiltPerThread; ++r) {
+                if (t + r * kTopkThreads < nmid && (w[r] & Mw) >= Pw) put(w[r]);
+            }
         }
         __syncthreads();
     }
 
     const uint32_t got = *fill;
     __syncthreads();
-    if (got != k)   // not reachable by the counting above; the radix path is the answer if it is
+    if (got != k) {  // not reachable by the counting above; the radix path is the answer if it is
+        if (filt == 2 && t == 0) atomicAdd(&g_filt_fallbacks, 1u);
         return radix_topk_sort(row, n_vocab, k, kMaxCand, cand, hist, scan, wt, fill);
+    }
     uint32_t sn = 1;
     while (sn < k) sn <<= 1;
     for (uint32_t i = k + t; i < sn; i += kTopkThreads) cand[i] = 0;
@@ -868,7 +900,7 @@ __global__ __launch_bounds__(kTopkThreads) void topk_kernel(
         __syncthreads();
         got = 1;
     } else if (filt) {
-        got = filtered_topk_sort(row, n_vocab, k, shared_cand, hist, scan, wt, &fill);
+        got = filtered_topk_sort(row, n_vocab, k, shared_cand, hist, scan, wt, &fill, filt);
     } else {
         got = radix_topk_sort(row, n_vocab, k, kMaxCand, shared_cand, hist, scan, wt, &fill);
     }
@@ -1607,6 +1639,18 @@ static int gen_sample_logprobs_f32(long lg, long params, long stats, int M, int 
                              (uint32_t)st_ld, (int32_t)vocab_off));
 }
 
+/* RADIANCE_SAMPLE_TOPK_FILTER, read once: "1" the filtered select, "2" the same plus its
+ * diagnostic counters (tests), anything else the radix select. Default off until the card A/B. */
+static uint32_t topk_filter_mode() {
+    static const uint32_t mode = [] {
+        const char* s = std::getenv("RADIANCE_SAMPLE_TOPK_FILTER");
+        if (s && !strcmp(s, "1")) return 1u;
+        if (s && !strcmp(s, "2")) return 2u;
+        return 0u;
+    }();
+    return mode;
+}
+
 static int gen_sample_topk_f32(long lg, long params, long cand_idx, long cand_val, long pairs,
                                int M, int n_vocab, int n_cand, int lg_ld, int ci_ld, int cv_ld,
                                int pr_ld, int vocab_off, long stream, bool chain = false) {
@@ -1619,12 +1663,8 @@ static int gen_sample_topk_f32(long lg, long params, long cand_idx, long cand_va
     if (!pr_ld) pr_ld = 2 * n_cand;
     const uint32_t pad = host_pow2((uint32_t)n_cand);
     /* The filtered select (filtered_topk_sort) wants the whole kMaxCand buffer, 32 KiB, for its
-     * histogram copies and id buffer; the radix path the power-of-two of the width. Read once:
-     * RADIANCE_SAMPLE_TOPK_FILTER=1 turns it on (default off until the card A/B, PR notes). */
-    static const bool filt = [] {
-        const char* s = std::getenv("RADIANCE_SAMPLE_TOPK_FILTER");
-        return s && !strcmp(s, "1");
-    }();
+     * histogram copies and id buffer; the radix path the power-of-two of the width. */
+    const uint32_t filt = topk_filter_mode();
     const uint32_t dyn = filt ? kFiltWords * (uint32_t)sizeof(unsigned long long)
                               : pad * (uint32_t)sizeof(unsigned long long);
     return stage_rc(gen_emit((RadStream)(uintptr_t)stream,
@@ -1634,6 +1674,28 @@ static int gen_sample_topk_f32(long lg, long params, long cand_idx, long cand_va
                              (uint32_t*)pairs, (uint32_t)n_vocab, (uint32_t)n_cand,
                              (uint32_t)lg_ld, (uint32_t)ci_ld, (uint32_t)cv_ld, (uint32_t)pr_ld,
                              (int32_t)vocab_off, pad, (uint32_t)filt));
+}
+
+/* Test hook: the select this library latched (0 radix, 1 filtered, 2 filtered + counters) and, in
+ * mode 2, the rows the filtered path took and the rows its guards reran on the radix path (a bug if
+ * nonzero). Synchronises the device. reset != 0 zeroes the counters after reading them. */
+extern "C" int gen_sample_topk_filter_state(int* mode, unsigned* rows, unsigned* fallbacks,
+                                            int reset) {
+    if (mode) *mode = (int)topk_filter_mode();
+    unsigned r = 0, f = 0;
+    if (hipDeviceSynchronize() != hipSuccess ||
+        hipMemcpyFromSymbol(&r, HIP_SYMBOL(g_filt_rows), sizeof(r)) != hipSuccess ||
+        hipMemcpyFromSymbol(&f, HIP_SYMBOL(g_filt_fallbacks), sizeof(f)) != hipSuccess)
+        return GEN_NO(RAD_E_DEVICE);
+    if (rows) *rows = r;
+    if (fallbacks) *fallbacks = f;
+    if (reset) {
+        const unsigned z = 0;
+        if (hipMemcpyToSymbol(HIP_SYMBOL(g_filt_rows), &z, sizeof(z)) != hipSuccess ||
+            hipMemcpyToSymbol(HIP_SYMBOL(g_filt_fallbacks), &z, sizeof(z)) != hipSuccess)
+            return GEN_NO(RAD_E_DEVICE);
+    }
+    return RAD_OK;
 }
 
 extern "C" int gen_sample_topk(long lg, long params, long cand_idx, long cand_val, long pairs,
