@@ -6,6 +6,7 @@
 #include "rad_internal.h"
 #include "mm/processor.h"
 #include "sample/grammar.h"
+#include "sample/multilingual_guard.h"
 #include "server/nemotron35.h"
 
 #include "util/json.h"
@@ -3252,21 +3253,47 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         messages, !opt.continue_final.empty(), &out->cast_last_user_hash, &cast_last_user_idx,
         &out->cast_last_role_is_user);
     {
+        MguardPromptScan mg_scan{};
+        bool any_user_msg = false;
         bool has_tool_history = false;
         for (const auto& m : messages) {
             if (!m.is_object()) continue;
             const std::string role = str_or(m, "role");
-            if (role == "tool" || role == "function") { has_tool_history = true; break; }
-            const auto tcit = m.find("tool_calls");
-            if (tcit != m.end() && tcit->is_array() && !tcit->empty()) {
-                has_tool_history = true;
-                break;
+            if (role == "user") {
+                any_user_msg = true;
+                const auto cit = m.find("content");
+                if (cit != m.end() && !cit->is_null()) {
+                    if (cit->is_string()) {
+                        mguard_scan_prompt_text(cit->get_ref<const std::string&>(), &mg_scan);
+                    } else if (cit->is_array()) {
+                        for (const auto& part : *cit) {
+                            if (!part.is_object()) continue;
+                            const auto tit = part.find("text");
+                            if (tit != part.end() && tit->is_string()) {
+                                mguard_scan_prompt_text(tit->get_ref<const std::string&>(), &mg_scan);
+                            }
+                        }
+                    }
+                }
             }
-            const auto fcit = m.find("function_call");
-            if (fcit != m.end() && fcit->is_object() && !fcit->empty()) {
-                has_tool_history = true;
-                break;
+            if (!has_tool_history) {
+                if (role == "tool" || role == "function") {
+                    has_tool_history = true;
+                } else {
+                    const auto tcit = m.find("tool_calls");
+                    if (tcit != m.end() && tcit->is_array() && !tcit->empty()) {
+                        has_tool_history = true;
+                    } else {
+                        const auto fcit = m.find("function_call");
+                        if (fcit != m.end() && fcit->is_object() && !fcit->empty()) {
+                            has_tool_history = true;
+                        }
+                    }
+                }
             }
+        }
+        if (any_user_msg) {
+            out->mguard_prompt_flags = mg_scan.pack(/*from_user_turns=*/true);
         }
         out->cast_suppress_steer =
             out->tools_present || has_tool_history || !out->sp.grammar.empty() ||

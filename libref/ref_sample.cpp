@@ -31,6 +31,7 @@
 #include "ref_ops.h"
 
 #include "rad_sample.h"
+#include "mguard_wire.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -985,3 +986,490 @@ int ref_sample_merge_topk(const RadArgs* a, RadStream) {
     }
     return RAD_OK;
 }
+
+/* ------------------------------------------------------------------ sample_mguard_gate */
+static bool mguard_cfg_valid_gate(const RadMguardCfg& c, int64_t n_groups) {
+    if (!std::isfinite(c.tau_on) || !std::isfinite(c.tau_off) ||
+        !std::isfinite(c.scale_width) || !std::isfinite(c.ema_alpha) ||
+        !std::isfinite(c.switch_hysteresis) ||
+        !std::isfinite(c.tau_on_anchored) || !std::isfinite(c.tau_off_anchored))
+        return false;
+    if (c.tau_off < 0.0f || c.tau_on < c.tau_off) return false;
+    if (c.tau_off_anchored < 0.0f || c.tau_on_anchored < c.tau_off_anchored) return false;
+    if (!(c.scale_width > 0.0f)) return false;
+    if (!(c.ema_alpha > 0.0f) || c.ema_alpha > 1.0f) return false;
+    if (c.switch_hysteresis < 0.0f) return false;
+    if ((int64_t)c.n_groups != n_groups || n_groups < 1 || n_groups > kRadMguardMaxGroups)
+        return false;
+    return true;
+}
+
+static bool mguard_cfg_valid_apply(const RadMguardCfg& c) {
+    if (!std::isfinite(c.margin_lo) || !std::isfinite(c.margin_hi) ||
+        !std::isfinite(c.native_prob_min) || !std::isfinite(c.logit_scale) ||
+        !std::isfinite(c.margin_lo_anchored) || !std::isfinite(c.margin_hi_anchored))
+        return false;
+    if (c.margin_lo < 0.0f || c.margin_hi < c.margin_lo) return false;
+    if (c.margin_lo_anchored < 0.0f || c.margin_hi_anchored < c.margin_lo_anchored) return false;
+    if (c.native_prob_min < 0.0f || c.native_prob_min > 1.0f) return false;
+    if (!(c.logit_scale > 0.0f)) return false;
+    if (c.n_groups == 0u || c.n_groups > (uint32_t)kRadMguardMaxGroups) return false;
+    if (c.n_classes == 0u || c.n_classes > (uint32_t)kRadMguardMaxClasses) return false;
+    if (c.n_vocab == 0u) return false;
+    return true;
+}
+
+static inline bool ref_mguard_is_contig(const RadTensor* t) {
+    if (!t || t->rank <= 0) return false;
+    int64_t expect = 1;
+    for (int d = t->rank - 1; d >= 0; --d) {
+        if (t->shape[d] > 1 && t->stride[d] != expect) return false;
+        expect *= t->shape[d];
+    }
+    return true;
+}
+
+int ref_sample_mguard_gate(const RadArgs* a, RadStream) {
+    if (!have(a, 8)) return RAD_E_INVAL;
+    const RadTensor* hid   = &a->t[0];
+    const RadTensor* aproj = &a->t[1];
+    const RadTensor* tcfg  = &a->t[2];
+    const RadTensor* rdesc = &a->t[3];
+    const RadTensor* sstat = &a->t[4];
+    const RadTensor* rstat = &a->t[5];
+    const RadTensor* rgate = &a->t[6];
+    const RadTensor* sprm  = &a->t[7];
+    const RadTensor* comm  = (a->n_t > 8 && a->t[8].data) ? &a->t[8] : nullptr;
+
+    if (hid->dtype != RAD_BF16 && hid->dtype != RAD_F16 && hid->dtype != RAD_F32)
+        return RAD_E_DTYPE;
+    if (aproj->dtype != RAD_BF16 && aproj->dtype != RAD_F32)
+        return RAD_E_DTYPE;
+    if ((tcfg->dtype != RAD_U32 && tcfg->dtype != RAD_I32) ||
+        (rdesc->dtype != RAD_U32 && rdesc->dtype != RAD_I32) ||
+        (sstat->dtype != RAD_U32 && sstat->dtype != RAD_I32) ||
+        (rstat->dtype != RAD_U32 && rstat->dtype != RAD_I32) ||
+        (rgate->dtype != RAD_U32 && rgate->dtype != RAD_I32) ||
+        (sprm->dtype != RAD_U32 && sprm->dtype != RAD_I32))
+        return RAD_E_DTYPE;
+    if (comm && comm->dtype != RAD_I32) return RAD_E_DTYPE;
+    if (!ref_mguard_is_contig(tcfg) || !ref_mguard_is_contig(rdesc) ||
+        !ref_mguard_is_contig(sstat) || !ref_mguard_is_contig(rstat) ||
+        !ref_mguard_is_contig(rgate) || !ref_mguard_is_contig(sprm))
+        return RAD_E_STRIDE;
+
+    const int64_t D = p_int(a, "d_model", hid->rank >= 2 ? hid->shape[hid->rank - 1] : 0);
+    const int64_t K = p_int(a, "n_groups", aproj->rank >= 2 ? aproj->shape[0] : 0);
+    if (D <= 0 || K <= 0 || K > kRadMguardMaxGroups) return RAD_E_SHAPE;
+    if (hid->rank < 2 || hid->shape[hid->rank - 1] != D) return RAD_E_SHAPE;
+    if (aproj->rank < 2 || aproj->shape[aproj->rank - 1] != D) return RAD_E_SHAPE;
+    if ((numel(hid) % D) != 0) return RAD_E_SHAPE;
+    const int64_t M = numel(hid) / D;
+    if (M <= 0 || numel(aproj) < K * D) return RAD_E_SHAPE;
+    if (numel(tcfg) < kRadMguardCfgWords) return RAD_E_SHAPE;
+    if (numel(rdesc) < M * kRadMguardRowDescWords) return RAD_E_SHAPE;
+    if (numel(rgate) < M * kRadMguardGateWords) return RAD_E_SHAPE;
+    const int64_t sp_words = (int64_t)(sizeof(RadSampleParams) / 4);
+    if (numel(sprm) < M * sp_words) return RAD_E_SHAPE;
+    const int64_t max_seqs = numel(sstat) / kRadMguardStateWords;
+    const int64_t max_rows = numel(rstat) / kRadMguardStateWords;
+    if (max_seqs <= 0 || max_rows < M) return RAD_E_SHAPE;
+
+    auto* seq_u32 = static_cast<uint32_t*>(sstat->data);
+    auto* row_u32 = static_cast<uint32_t*>(rstat->data);
+
+    /* Stage 0: commit deferred speculative states from previous step before overwriting row_state. */
+    if (comm) {
+        if (comm->rank != 2 || comm->shape[1] != 2) return RAD_E_SHAPE;
+        const int64_t C = comm->shape[0];
+        const int64_t cs = laststride(comm);
+        for (int64_t i = 0; i < C; ++i) {
+            const int64_t cb  = rowoff(comm, i, 2);
+            const int64_t dst = ld_int(comm->dtype, comm->data, cb);
+            const int64_t src = ld_int(comm->dtype, comm->data, cb + cs);
+            if (dst < 0 || dst >= max_seqs || src < 0 || src >= max_rows) continue;
+            std::memmove(seq_u32 + (size_t)dst * kRadMguardStateWords,
+                         row_u32 + (size_t)src * kRadMguardStateWords,
+                         (size_t)kRadMguardStateWords * sizeof(uint32_t));
+        }
+    }
+
+    RadMguardCfg cfg{};
+    std::memcpy(&cfg, tcfg->data, sizeof(cfg));
+    const bool cfg_ok = mguard_cfg_valid_gate(cfg, K);
+
+    /* Read/write via byte offsets + memcpy so 4-byte-aligned RAD_U32/RAD_I32 buffers never cause
+     * misaligned struct pointer UB (RadSampleParams requires 8-byte alignment). */
+    const auto* desc_bytes = static_cast<const uint8_t*>(rdesc->data);
+    auto*       gate_bytes = static_cast<uint8_t*>(rgate->data);
+    auto*       sp_bytes   = static_cast<uint8_t*>(sprm->data);
+    auto load_desc = [&](int64_t r) {
+        RadMguardRowDesc d{};
+        std::memcpy(&d, desc_bytes + (size_t)r * sizeof(RadMguardRowDesc), sizeof(d));
+        return d;
+    };
+    auto store_gate = [&](int64_t r, const RadMguardGate& g) {
+        std::memcpy(gate_bytes + (size_t)r * sizeof(RadMguardGate), &g, sizeof(g));
+    };
+    auto store_sp = [&](int64_t r, const RadSampleParams& sp) {
+        std::memcpy(sp_bytes + (size_t)r * sizeof(RadSampleParams), &sp, sizeof(sp));
+    };
+
+    /* Pre-initialize every row to inactive/greedy so orphan child rows (parent_row >= 0 with no
+     * covering root) never leak stale RAD_BUF_PERSIST values. */
+    {
+        const RadMguardGate idle_gate{ -1, 0.0f };
+        RadSampleParams idle_sp{};
+        idle_sp.flags = RAD_SP_GREEDY;
+        idle_sp.top_k = 0;
+        for (int64_t r = 0; r < M; ++r) {
+            store_gate(r, idle_gate);
+            store_sp(r, idle_sp);
+        }
+    }
+
+    const int64_t hs = laststride(hid);
+    const int64_t as = laststride(aproj);
+
+    for (int64_t m = 0; m < M; ++m) {
+        const RadMguardRowDesc d0 = load_desc(m);
+        if (d0.parent_row >= 0) continue; /* speculative child handled by its root (or left idle if orphan) */
+        if (d0.seq_slot < 0 || d0.seq_slot >= max_seqs) continue;
+
+        int32_t n_pos = d0.n_pos;
+        if (n_pos < 1) n_pos = 1;
+        if (m + (int64_t)n_pos > M) n_pos = (int32_t)(M - m);
+
+        for (int32_t j = 0; j < n_pos; ++j) {
+            const int64_t r = m + (int64_t)j;
+            const RadMguardRowDesc dr = load_desc(r);
+            if (j > 0 && dr.parent_row < 0) break; /* never invade a subsequent root's span */
+
+            float scores[kRadMguardMaxGroups];
+            bool  all_finite = true;
+            const int64_t hb = rowoff(hid, r, D);
+            for (int64_t k = 0; k < K; ++k) {
+                const int64_t ab = rowoff(aproj, k, D);
+                float sum = 0.0f;
+                for (int64_t i = 0; i < D; ++i) {
+                    sum += ldt(aproj, ab + i * as) * ldt(hid, hb + i * hs);
+                }
+                scores[k] = sum;
+                if (!std::isfinite(sum)) all_finite = false;
+            }
+
+            float    ema[kRadMguardMaxGroups]{};
+            uint32_t ema_init = 0u;
+            int32_t  act_grp  = -1;
+
+            if ((dr.flags & kRadMguardFlagResetState) != 0u) {
+                /* Fresh cold-start EMA (new sequence or post-</think> boundary). */
+            } else if (j == 0) {
+                const uint32_t* st = seq_u32 + (size_t)d0.seq_slot * kRadMguardStateWords;
+                for (int64_t k = 0; k < K; ++k) ema[k] = rad_mg_u32_to_f32(st[k]);
+                ema_init = st[kRadMguardStateInitOff];
+                act_grp  = (int32_t)st[kRadMguardStateGroupOff];
+            } else {
+                const int64_t p = (dr.parent_row >= m && dr.parent_row < r) ? dr.parent_row : m;
+                const uint32_t* st = row_u32 + (size_t)p * kRadMguardStateWords;
+                for (int64_t k = 0; k < K; ++k) ema[k] = rad_mg_u32_to_f32(st[k]);
+                ema_init = st[kRadMguardStateInitOff];
+                act_grp  = (int32_t)st[kRadMguardStateGroupOff];
+            }
+
+            int32_t k_act = -1;
+            float   g_out = 0.0f;
+            if (cfg_ok && all_finite) {
+                const float alpha = std::clamp(cfg.ema_alpha, 1e-6f, 1.0f);
+                if (!ema_init) {
+                    for (int64_t k = 0; k < K; ++k) ema[k] = scores[k];
+                    ema_init = 1u;
+                    act_grp  = -1;
+                } else {
+                    const float keep = 1.0f - alpha;
+                    for (int64_t k = 0; k < K; ++k)
+                        ema[k] = keep * ema[k] + alpha * scores[k];
+                }
+
+                if ((dr.flags & kRadMguardFlagSuspended) == 0u) {
+                    const int32_t anchor_grp = dr.anchor_group;
+                    const bool anchored = ((dr.flags & kRadMguardFlagPromptAnchored) != 0u) &&
+                                          (anchor_grp >= 0 && anchor_grp < (int32_t)K);
+                    const uint64_t disallow_mask =
+                        anchored ? (((uint64_t)dr.disallow_group_hi << 32) |
+                                    (uint64_t)dr.disallow_group_lo)
+                                 : 0ULL;
+                    auto is_disallowed = [&](int32_t k) -> bool {
+                        return anchored && k >= 0 && k < 64 &&
+                               (((disallow_mask >> (unsigned)k) & 1ULL) != 0ULL);
+                    };
+                    auto eff_tau_on = [&](int32_t k) -> float {
+                        if (anchored && k == anchor_grp && cfg.tau_on_anchored > 0.0f &&
+                            cfg.tau_on_anchored < cfg.tau_on)
+                            return cfg.tau_on_anchored;
+                        return cfg.tau_on;
+                    };
+                    auto eff_tau_off = [&](int32_t k) -> float {
+                        if (anchored && k == anchor_grp && cfg.tau_off_anchored > 0.0f &&
+                            cfg.tau_off_anchored < cfg.tau_off)
+                            return cfg.tau_off_anchored;
+                        return cfg.tau_off;
+                    };
+
+                    int32_t k_best = -1;
+                    float   v_best = -INFINITY;
+                    for (int64_t k = 0; k < K; ++k) {
+                        if (is_disallowed((int32_t)k)) continue;
+                        if (k_best < 0 || ema[k] > v_best) {
+                            v_best = ema[k];
+                            k_best = (int32_t)k;
+                        }
+                    }
+                    if (act_grp >= (int32_t)K || is_disallowed(act_grp)) act_grp = -1;
+                    if (act_grp >= 0) {
+                        const float v_cur     = ema[act_grp];
+                        const float t_on_cur  = eff_tau_on(act_grp);
+                        const float t_off_cur = eff_tau_off(act_grp);
+                        const bool dead = (t_on_cur == t_off_cur)
+                                              ? (v_cur <= t_off_cur) : (v_cur < t_off_cur);
+                        if (dead) {
+                            act_grp = -1;
+                        } else if (k_best >= 0 && k_best != act_grp &&
+                                   v_best >= eff_tau_on(k_best) &&
+                                   v_best > v_cur + cfg.switch_hysteresis) {
+                            act_grp = k_best;
+                        }
+                    }
+                    if (act_grp < 0) {
+                        if (k_best >= 0 && v_best >= eff_tau_on(k_best) &&
+                            v_best > eff_tau_off(k_best)) {
+                            act_grp = k_best;
+                        } else if (anchored && !is_disallowed(anchor_grp)) {
+                            const float v_anc = ema[anchor_grp];
+                            if (v_anc >= eff_tau_on(anchor_grp) &&
+                                v_anc > eff_tau_off(anchor_grp))
+                                act_grp = anchor_grp;
+                        }
+                    }
+                    if (act_grp >= 0) {
+                        const float sw = std::max(cfg.scale_width, 1e-6f);
+                        const float g  = std::clamp((ema[act_grp] - eff_tau_off(act_grp)) / sw,
+                                                    0.0f, 1.0f);
+                        if (g > 0.0f) {
+                            k_act = act_grp;
+                            g_out = g;
+                        }
+                    }
+                }
+            }
+
+            uint32_t* dst_r = row_u32 + (size_t)r * kRadMguardStateWords;
+            for (int64_t k = 0; k < K; ++k) dst_r[k] = rad_mg_f32_to_u32(ema[k]);
+            for (int64_t k = K; k < kRadMguardMaxGroups; ++k) dst_r[k] = 0u;
+            dst_r[kRadMguardStateInitOff]  = ema_init;
+            dst_r[kRadMguardStateGroupOff] = (uint32_t)act_grp;
+            dst_r[66] = 0u;
+            dst_r[67] = 0u;
+
+            if (j == 0 && n_pos == 1 && (dr.flags & kRadMguardFlagCommitInplace) != 0u) {
+                std::memmove(seq_u32 + (size_t)d0.seq_slot * kRadMguardStateWords,
+                             dst_r, (size_t)kRadMguardStateWords * sizeof(uint32_t));
+            }
+
+            store_gate(r, RadMguardGate{ k_act, g_out });
+            RadSampleParams sp{};
+            if (k_act >= 0 && g_out > 0.0f) {
+                sp.flags = 0u;
+                sp.top_k = std::clamp(dr.top_k, 1, kRadMguardMaxTopK);
+            } else {
+                sp.flags = RAD_SP_GREEDY;
+                sp.top_k = 0;
+            }
+            store_sp(r, sp);
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ sample_mguard_apply */
+int ref_sample_mguard_apply(const RadArgs* a, RadStream) {
+    if (!have(a, 9)) return RAD_E_INVAL;
+    const RadTensor* lg    = &a->t[0];
+    const RadTensor* ci    = &a->t[1];
+    const RadTensor* cv    = &a->t[2];
+    const RadTensor* rgate = &a->t[3];
+    const RadTensor* rdesc = &a->t[4];
+    const RadTensor* tcfg  = &a->t[5];
+    const RadTensor* tcls  = &a->t[6];
+    const RadTensor* clut  = &a->t[7];
+    const RadTensor* cscr  = &a->t[8];
+
+    if (lg->dtype != RAD_F32 || cv->dtype != RAD_F32 || clut->dtype != RAD_F32)
+        return RAD_E_DTYPE;
+    if (ci->dtype != RAD_I32) return RAD_E_DTYPE;
+    if ((rgate->dtype != RAD_U32 && rgate->dtype != RAD_I32) ||
+        (rdesc->dtype != RAD_U32 && rdesc->dtype != RAD_I32) ||
+        (tcfg->dtype != RAD_U32 && tcfg->dtype != RAD_I32))
+        return RAD_E_DTYPE;
+    if (tcls->dtype != RAD_U8 || cscr->dtype != RAD_U8) return RAD_E_DTYPE;
+    if (!ref_mguard_is_contig(rgate) || !ref_mguard_is_contig(rdesc) ||
+        !ref_mguard_is_contig(tcfg) || !ref_mguard_is_contig(tcls) ||
+        !ref_mguard_is_contig(cscr))
+        return RAD_E_STRIDE;
+
+    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
+    const int64_t n_cand  = p_int(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
+    const int64_t voff    = p_int(a, "vocab_off", 0);
+    if (n_vocab <= 0 || n_cand <= 0 || voff < 0) return RAD_E_SHAPE;
+    if (lg->rank < 2 || lg->shape[lg->rank - 1] != n_vocab) return RAD_E_SHAPE;
+    if (ci->rank < 2 || ci->shape[ci->rank - 1] != n_cand) return RAD_E_SHAPE;
+    if (cv->rank < 2 || cv->shape[cv->rank - 1] != n_cand) return RAD_E_SHAPE;
+    if ((numel(lg) % n_vocab) != 0) return RAD_E_SHAPE;
+    const int64_t M = numel(lg) / n_vocab;
+    if (M <= 0 || numel(ci) < M * n_cand || numel(cv) < M * n_cand) return RAD_E_SHAPE;
+    if (numel(rgate) < M * kRadMguardGateWords || numel(rdesc) < M * kRadMguardRowDescWords)
+        return RAD_E_SHAPE;
+    if (numel(tcfg) < kRadMguardCfgWords || numel(cscr) < kRadMguardMaxClasses)
+        return RAD_E_SHAPE;
+
+    RadMguardCfg cfg{};
+    std::memcpy(&cfg, tcfg->data, sizeof(cfg));
+    if (cfg.n_vocab > (uint32_t)INT32_MAX) return RAD_E_SHAPE;
+    if (!mguard_cfg_valid_apply(cfg)) return RAD_OK;
+
+    const int32_t K = (int32_t)cfg.n_groups;
+    const int32_t U = (int32_t)cfg.n_classes;
+    const int32_t V = (int32_t)cfg.n_vocab;
+    const int64_t lut_cols = (clut->rank >= 2) ? clut->shape[clut->rank - 1] : 0;
+    const int64_t lut_rows = (lut_cols > 0) ? (numel(clut) / lut_cols) : 0;
+    if (numel(tcls) < (int64_t)cfg.n_vocab || lut_cols < (int64_t)K || lut_rows < (int64_t)U)
+        return RAD_E_SHAPE;
+
+    const auto* gate_bytes = static_cast<const uint8_t*>(rgate->data);
+    const auto* desc_bytes = static_cast<const uint8_t*>(rdesc->data);
+    const auto* tc_ptr     = static_cast<const uint8_t*>(tcls->data);
+    const auto* cs_ptr     = static_cast<const uint8_t*>(cscr->data);
+
+    const int64_t ls  = laststride(lg);
+    const int64_t is  = laststride(ci);
+    const int64_t vs  = laststride(cv);
+    const int64_t lus = laststride(clut);
+
+    for (int64_t m = 0; m < M; ++m) {
+        RadMguardGate gt{};
+        std::memcpy(&gt, gate_bytes + (size_t)m * sizeof(RadMguardGate), sizeof(gt));
+        if (gt.k_act < 0 || gt.k_act >= K || !(gt.g > 0.0f) || !std::isfinite(gt.g))
+            continue;
+
+        RadMguardRowDesc dr{};
+        std::memcpy(&dr, desc_bytes + (size_t)m * sizeof(RadMguardRowDesc), sizeof(dr));
+        const bool prelax = (dr.flags & kRadMguardFlagPromptRelax) != 0u;
+        const int32_t k_lim = std::clamp(dr.top_k, 1, kRadMguardMaxTopK);
+        const int32_t scan_n = (int32_t)std::min<int64_t>(n_cand, k_lim);
+
+        const int64_t ib = rowoff(ci, m, n_cand);
+        const int64_t vb = rowoff(cv, m, n_cand);
+
+        int32_t ids[kRadMguardMaxTopK];
+        float   rzs[kRadMguardMaxTopK];
+        float   pens[kRadMguardMaxTopK];
+        uint8_t isnat[kRadMguardMaxTopK];
+        int32_t cnt = 0;
+        int32_t top1_j = -1;
+        float   z_top  = -INFINITY;
+        bool    bad_rz = false;
+
+        for (int32_t j = 0; j < scan_n; ++j) {
+            const int32_t id = (int32_t)ld_int(ci->dtype, ci->data, ib + j * is);
+            const float   v  = ldt(cv, vb + j * vs);
+            if (id < 0 || id >= V || !std::isfinite(v)) continue;
+            bool dup = false;
+            for (int32_t p = 0; p < cnt; ++p) {
+                if (ids[p] == id) { dup = true; break; }
+            }
+            if (dup) continue;
+            const float rz = v * cfg.logit_scale;
+            if (!std::isfinite(rz)) { bad_rz = true; break; }
+            const uint8_t cls = tc_ptr[id];
+            const bool relaxed = prelax && rad_mg_is_prompt_relaxed(dr.prompt_relaxed_mask, cls);
+            float pen = 0.0f;
+            if (!relaxed && (int32_t)cls < U) {
+                const float raw_p = ldt(clut, rowoff(clut, cls, lut_cols) + gt.k_act * lus);
+                if (raw_p < 0.0f && std::isfinite(raw_p)) pen = raw_p;
+            }
+            const bool nat = (pen == 0.0f) && ((int32_t)cls < U) &&
+                             ((cs_ptr[cls] & kRadMguardClsTrueNative) != 0u) && !relaxed;
+            const bool widen = ((int32_t)cls < U) &&
+                               ((cs_ptr[cls] & kRadMguardClsForeignWiden) != 0u) && !relaxed;
+            if (top1_j < 0 || rz > z_top || (rz == z_top && id < ids[top1_j])) {
+                z_top  = rz;
+                top1_j = cnt;
+            }
+            ids[cnt]   = id;
+            rzs[cnt]   = rz;
+            pens[cnt]  = pen;
+            isnat[cnt] = (uint8_t)((nat ? 1u : 0u) | (widen ? 2u : 0u));
+            ++cnt;
+        }
+        if (bad_rz || cnt <= 0 || top1_j < 0) continue;
+
+        float w_margin = 1.0f;
+        if (pens[top1_j] < 0.0f) {
+            bool  has_nat  = false;
+            float z_native = -INFINITY;
+            for (int32_t j = 0; j < cnt; ++j) {
+                if ((isnat[j] & 1u) != 0u && (!has_nat || rzs[j] > z_native)) {
+                    has_nat  = true;
+                    z_native = rzs[j];
+                }
+            }
+            if (!has_nat) continue;
+
+            const float gap = std::max(0.0f, z_top - z_native);
+            float p_native = 0.0f;
+            if (cfg.native_prob_min > 0.0f) {
+                double z_sum = 0.0, nat_sum = 0.0;
+                for (int32_t j = 0; j < cnt; ++j) {
+                    const double w = std::exp((double)rzs[j] - (double)z_top);
+                    z_sum += w;
+                    if ((isnat[j] & 1u) != 0u) nat_sum += w;
+                }
+                p_native = (z_sum > 0.0) ? (float)(nat_sum / z_sum) : 0.0f;
+            }
+            float m_lo = cfg.margin_lo;
+            float m_hi = cfg.margin_hi;
+            if (((dr.flags & kRadMguardFlagPromptAnchored) != 0u) &&
+                ((isnat[top1_j] & 2u) != 0u) &&
+                cfg.margin_hi_anchored > m_hi) {
+                m_lo = std::max(m_lo, cfg.margin_lo_anchored);
+                m_hi = std::max(m_lo, cfg.margin_hi_anchored);
+            }
+            if (gap <= m_lo ||
+                (cfg.native_prob_min > 0.0f && p_native >= cfg.native_prob_min)) {
+                w_margin = 1.0f;
+            } else if (gap < m_hi) {
+                const float span = std::max(m_hi - m_lo, 1e-6f);
+                w_margin = std::clamp((m_hi - gap) / span, 0.0f, 1.0f);
+            } else {
+                continue;
+            }
+        }
+        if (!(w_margin > 0.0f)) continue;
+
+        const float   eff_scale = (gt.g * w_margin) / cfg.logit_scale;
+        const int64_t lb        = rowoff(lg, m, n_vocab);
+        for (int32_t j = 0; j < cnt; ++j) {
+            if (!(pens[j] < 0.0f)) continue;
+            const float delta = eff_scale * pens[j];
+            if (!(delta < 0.0f) || !std::isfinite(delta)) continue;
+            const int64_t lcol = (int64_t)ids[j] - voff;
+            if (lcol < 0 || lcol >= n_vocab) continue;
+            const int64_t off = lb + lcol * ls;
+            const float   cur = ldt(lg, off);
+            if (!std::isfinite(cur)) continue;
+            stt(lg, off, cur + delta);
+        }
+    }
+    return RAD_OK;
+}
+

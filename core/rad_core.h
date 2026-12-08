@@ -1196,6 +1196,9 @@ struct Request {
     uint64_t             cast_last_user_hash = 0;
     int32_t              cast_last_user_end_tok = -1;
     bool                 cast_last_role_is_user = false;
+    /* Packed 1-byte user-turn natural-language script scan for opt-in --multilingual-guard
+     * Prompt-Anchored Monolingual Script Prior (Fix 3 / Arm B; 0 if unset). */
+    uint8_t              mguard_prompt_flags = 0;
     /* Optional assistant-prefill text (`continue_final_message`) so Guard 2 initializes its
      * markdown code-fence / <tool_call> state to match any open fence in the prefilled prefix. */
     std::string          cast_continued_text;

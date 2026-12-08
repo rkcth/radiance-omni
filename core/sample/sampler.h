@@ -86,6 +86,7 @@
 #include "grammar.h"
 #include "host_ref.h"
 #include "multilingual_guard.h"
+#include "mguard_wire.h"
 #include "vocab_view.h"
 
 #include <memory>
@@ -137,10 +138,13 @@ struct SamplerConfig {
     /* --draft-verify traversal: `mtp_trav_verify` replaces the row-wise verify behind the pick
      * (needs draft_coupling) and a per-row topology plane rides with the state plane. */
     bool    draft_verify_traversal = false;
-    /* --multilingual-guard: allocate dedicated top-K probe and sparse logit-bias staging for
-     * the opt-in Zero-KL Gated Rank-2 Margin multilingual guard. Off by default (zero allocs). */
-    bool    multilingual_guard       = false;
-    int32_t multilingual_guard_top_k = 64;
+    /* --multilingual-guard: allocate dedicated top-K probe and optional zero-sync GPU guard ops
+     * for the opt-in Zero-KL Gated Rank-2 Margin multilingual guard. Off by default (zero allocs). */
+    bool    multilingual_guard           = false;
+    int32_t multilingual_guard_top_k     = 64;
+    int32_t multilingual_guard_d_model   = 0;
+    int32_t multilingual_guard_n_groups  = 0;
+    int32_t multilingual_guard_n_classes = 0;
     /* Opt-in --loop-breaker: sparse logit-bias capacity multiplier per row (default 1 = stock
      * unchanged; >1 expands `buf_bias_*` up to 16384 entries so loop-breaker runs zero-sync). */
     int64_t logit_bias_per_row       = 1;
@@ -296,9 +300,16 @@ public:
      * is true; zero overhead when false). */
     bool has_mguard_probe() const {
         return mguard_ && op_topk_ != RAD_NULL_HANDLE &&
-               (!vocab_parallel() || (op_allgather_ != RAD_NULL_HANDLE && op_merge_ != RAD_NULL_HANDLE)) &&
-               mguard_params_stage_ != nullptr && mguard_ci_stage_ != nullptr &&
-               mguard_cv_stage_ != nullptr;
+               (!vocab_parallel() || (op_allgather_ != RAD_NULL_HANDLE && op_merge_ != RAD_NULL_HANDLE));
+    }
+    int ensure_mguard_probe_stage();
+    bool has_mguard_gpu() const {
+        return mguard_gpu_ready_ && op_mguard_gate_ != RAD_NULL_HANDLE &&
+               op_mguard_apply_ != RAD_NULL_HANDLE && op_topk_ != RAD_NULL_HANDLE &&
+               (cfg_.world_size <= 1 ||
+                (vocab_parallel() && op_allgather_ != RAD_NULL_HANDLE &&
+                 op_merge_ != RAD_NULL_HANDLE)) &&
+               mguard_row_desc_stage_ != nullptr && mguard_commit_stage_ != nullptr;
     }
     bool has_mguard_logit_bias() const {
         return mguard_ && op_logit_bias_ != RAD_NULL_HANDLE &&
@@ -306,7 +317,23 @@ public:
                mguard_bias_idx_stage_ != nullptr && mguard_bias_val_stage_ != nullptr;
     }
     int64_t mguard_k() const { return mguard_k_; }
+    int64_t mguard_gpu_seq_cap() const { return mguard_seq_cap_; }
     int64_t mguard_bias_cap() const { return mguard_bias_cap_; }
+    bool row_grammar_constrained(int32_t row) const {
+        return row >= 0 && (size_t)row < row_grammar_active_.size() &&
+               row_grammar_active_[(size_t)row] != 0u;
+    }
+    int upload_mguard_tables(RadCtx* c, const MultilingualGuard& guard,
+                             const MultilingualGuardConfig& cfg);
+    int run_mguard_gpu(RadCtx* c, rad_buf hidden, rad_buf logits, int64_t n_rows,
+                       const RadMguardRowDesc* row_desc,
+                       const int32_t* commit_pairs, int64_t n_commit);
+    int probe_raw_topk_stage(RadCtx* c, rad_buf logits, int64_t n_rows,
+                             const uint8_t* row_active, int32_t k,
+                             bool* out_any_active = nullptr);
+    int probe_raw_topk_finish(RadCtx* c, int64_t n_rows,
+                              const uint8_t* row_active, int32_t k,
+                              int32_t* out_ids, float* out_vals);
     /* Probe global raw top-`k` `(token_id, raw_logit)` pairs for rows with `row_active[m] != 0`
      * ahead of `Sampler::run`, reusing the already-declared `sample_topk` (+ allgather/merge
      * under vocab parallelism). Writes `[n_rows, k]` into `out_ids`/`out_vals` for active rows. */
@@ -493,15 +520,33 @@ private:
 
     /* Opt-in --multilingual-guard staging (only allocated when cfg_.multilingual_guard is true). */
     bool                mguard_                = false;
+    bool                mguard_gpu_ready_      = false;
     int64_t             mguard_k_              = 0;
+    int64_t             mguard_seq_cap_        = 0;
     int64_t             mguard_bias_cap_       = 0;
+    rad_op              op_mguard_gate_        = RAD_NULL_HANDLE;
+    rad_op              op_mguard_apply_       = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_a_              = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_tc_             = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_lut_            = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_cls_script_     = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_cfg_            = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_row_desc_       = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_seq_state_      = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_row_state_      = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_gate_           = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_params_         = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_commit_         = RAD_NULL_HANDLE;
     rad_buf             buf_mguard_bias_idx_   = RAD_NULL_HANDLE;
     rad_buf             buf_mguard_bias_val_   = RAD_NULL_HANDLE;
     DeviceSampleParams* mguard_params_stage_   = nullptr;
     int32_t*            mguard_ci_stage_       = nullptr;
     float*              mguard_cv_stage_       = nullptr;
+    RadMguardRowDesc*   mguard_row_desc_stage_ = nullptr;
+    int32_t*            mguard_commit_stage_   = nullptr;
     int32_t*            mguard_bias_idx_stage_ = nullptr;
     float*              mguard_bias_val_stage_ = nullptr;
+    std::vector<uint8_t> row_grammar_active_;
 
     int64_t mask_words_ = 0;      /* words for this rank's shard; what the mask op indexes */
     int64_t n_seq_      = 0;

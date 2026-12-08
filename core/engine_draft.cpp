@@ -27,6 +27,51 @@ namespace rad {
 /* ------------------------------------------------------------------ the card's step state */
 /* Every rank's zeroed StepSlots and sorted end-of-generation ids, and the pinned host copy of rank
  * 0's slots the step reads back. Allocated once at start, so the step path never allocates. */
+bool mguard_tp_gpu_exact_ok(int tp_wire_exact, const Program& prog) {
+    if (!tp_wire_exact) return false;
+    auto ascii_lower = [](std::string_view s) {
+        std::string out(s.size(), '\0');
+        for (size_t i = 0; i < s.size(); ++i) {
+            const unsigned char c = (unsigned char)s[i];
+            out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : (char)c;
+        }
+        return out;
+    };
+    for (size_t o = 1; o < prog.ops.size(); ++o) {
+        const OpInfo& oi = prog.ops[o];
+        const bool is_ar = (oi.op == "all_reduce" || oi.op.starts_with("ar_"));
+        if (!is_ar) continue;
+        long long exact_v = 1;
+        if (oi.base.get_i("exact", &exact_v) && exact_v == 0) return false;
+        long long wire_v = 0;
+        if (oi.base.get_i("wire", &wire_v) && wire_v != 0) return false;
+        for (const Band& b : oi.bands) {
+            for (int d = 0; d < RAD_N_DOMAINS; ++d) {
+                const Resolved& r = b.dom[d];
+                if (!r || !r.row || !r.row->info || !r.row->info->name) continue;
+                const std::string nm = ascii_lower(r.row->info->name);
+                if (nm.find("wht") != std::string::npos ||
+                    nm.find("ti8") != std::string::npos ||
+                    nm.find("rccl") != std::string::npos ||
+                    nm.find("nccl") != std::string::npos ||
+                    nm.find("ring") != std::string::npos ||
+                    nm.find("tree") != std::string::npos)
+                    return false;
+                if (oi.op == "all_reduce") {
+                    const bool known_det_exact =
+                        (nm.find("exact") != std::string::npos) ||
+                        (nm == "ref_all_reduce") ||
+                        (nm == "avx_all_reduce") ||
+                        (nm == "v20_all_reduce_bf16") ||
+                        (nm == "v20_all_reduce_bf16_host");
+                    if (!known_det_exact) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 int Engine::step_state_init() {
     std::vector<int32_t> eog;
     if (vocab_) eog = vocab_->eog();
@@ -326,19 +371,87 @@ int Engine::step_state_init() {
             }
         }
     }
+    mguard_gpu_active_          = false;
+    mguard_gpu_step_issued_     = false;
+    mguard_slot_exhaust_warned_ = false;
+    mguard_gpu_seq_cap_         = 0;
+    mguard_states_.clear();
+    mguard_step_seqs_.clear();
+    mguard_free_slots_.clear();
+    mguard_pending_commits_.clear();
+    mguard_row_desc_host_.clear();
+    mguard_commit_host_.clear();
     if (mguard_.loaded() && !ranks_.empty()) {
-        bool probe_ok = true;
+        auto hidden_buf_valid = [&](const Rank& rk) -> bool {
+            const rad_buf hb = rk.program.logits_hidden_buf;
+            if (hb == RAD_NULL_HANDLE || (size_t)hb >= rk.program.buffers.size()) return false;
+            const BufferInfo& bi = rk.program.buffers[hb];
+            return bi.decl.rank == 2 && bi.decl.shape[0] > 0 &&
+                   bi.decl.shape[1] == (int64_t)mguard_.d_model() &&
+                   (bi.decl.dtype == RAD_BF16 || bi.decl.dtype == RAD_F16 ||
+                    bi.decl.dtype == RAD_F32);
+        };
+
+        bool r0_hidden_ok = hidden_buf_valid(*ranks_[0]);
+        bool probe_ok     = true;
+        bool gpu_ok       = true;
+        bool tp_exact_ok  = true;
         for (const auto& rk : ranks_) {
             if (!rk->sampler.has_mguard_probe() || rk->sampler.mguard_k() <= 0) {
                 probe_ok = false;
-                break;
+            }
+            if (!rk->sampler.has_mguard_gpu() || rk->sampler.mguard_k() <= 0 ||
+                !hidden_buf_valid(*rk)) {
+                gpu_ok = false;
+            }
+            if (ranks_.size() > 1 && !mguard_tp_gpu_exact_ok(cfg_.tp_wire_exact, rk->program)) {
+                tp_exact_ok = false;
+                gpu_ok = false;
             }
         }
-        if (ranks_[0]->program.logits_hidden_buf == RAD_NULL_HANDLE) {
-            RAD_WARN("multilingual guard: architecture plugin declared no pre-lm_head hidden "
-                     "buffer; disabling guard so issue-ahead pipelining stays active");
+        const char* env_gpu = std::getenv("RADIANCE_MLGUARD_GPU");
+        const bool want_gpu = !(env_gpu && env_gpu[0] == '0' && env_gpu[1] == '\0');
+
+        if (!r0_hidden_ok) {
+            RAD_WARN("multilingual guard: pre-lm_head hidden buffer missing, out-of-range, or "
+                     "incompatible with guard d_model=%d; disabling guard so issue-ahead "
+                     "pipelining stays active", mguard_.d_model());
             mguard_.clear();
             mguard_fence_vocab_.reset();
+        } else if (want_gpu && gpu_ok) {
+            for (auto& rk : ranks_) {
+                if (rad_dev_set(rk->device) < 0) {
+                    RAD_ERR("multilingual guard: rank %d could not bind device %d",
+                            rk->index, rk->device);
+                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                    return RAD_E_DEVICE;
+                }
+                const int up_st = rk->sampler.upload_mguard_tables(&rk->ctx, mguard_, mguard_cfg_);
+                if (up_st < 0) {
+                    RAD_ERR("multilingual guard: rank %d failed to upload GPU guard tables: %s",
+                            rk->index, rad_strerror(up_st));
+                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                    return up_st;
+                }
+            }
+            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+
+            mguard_gpu_active_  = true;
+            mguard_gpu_seq_cap_ = ranks_[0]->sampler.mguard_gpu_seq_cap();
+            mguard_free_slots_.reserve((size_t)mguard_gpu_seq_cap_);
+            for (int64_t s = mguard_gpu_seq_cap_ - 1; s >= 0; --s)
+                mguard_free_slots_.push_back((int32_t)s);
+            const BufferInfo& bi = ranks_[0]->program.buffers[ranks_[0]->program.logits_hidden_buf];
+            const size_t n_rows_cap = (size_t)std::max<int64_t>(bi.decl.shape[0], 1);
+            mguard_row_desc_host_.reserve(n_rows_cap);
+            mguard_pending_commits_.reserve((size_t)mguard_gpu_seq_cap_);
+            mguard_commit_host_.reserve((size_t)mguard_gpu_seq_cap_ * 2u);
+            RAD_INFO("multilingual guard: zero-sync GPU path active on %zu rank(s) "
+                     "(%s tables, %lld seq slots, top_k=%lld, prompt_prior=%d, issue-ahead pipelining enabled)",
+                     ranks_.size(), humanb((int64_t)mguard_.file_bytes()).c_str(),
+                     (long long)mguard_gpu_seq_cap_,
+                     (long long)ranks_[0]->sampler.mguard_k(),
+                     mguard_cfg_.enable_prompt_prior ? 1 : 0);
         } else if (!probe_ok) {
             RAD_WARN("multilingual guard: sampler top-K probe op unavailable on one or more ranks; "
                      "disabling guard so issue-ahead pipelining stays active");
@@ -373,7 +486,36 @@ int Engine::step_state_init() {
                 rk->mguard_cand_vals.reserve(n_rows_cap * k_cap);
                 rk->mguard_bias_pairs.reserve(n_rows_cap * k_cap * 2);
                 rk->mguard_bias_vals.reserve(n_rows_cap * k_cap);
+                if (rad_dev_set(rk->device) < 0) {
+                    RAD_ERR("multilingual guard: rank %d could not bind device %d",
+                            rk->index, rk->device);
+                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                    return RAD_E_DEVICE;
+                }
+                const int ps = rk->sampler.ensure_mguard_probe_stage();
+                if (ps < 0) {
+                    RAD_ERR("multilingual guard: rank %d could not pin CPU probe staging: %s",
+                            rk->index, rad_strerror(ps));
+                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                    return ps;
+                }
+                const int64_t rmw_cap = std::max<int64_t>((int64_t)(n_rows_cap * k_cap), 64);
+                rk->mguard_rmw_h = static_cast<float*>(
+                    rad_dev_alloc(rmw_cap * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED));
+                if (!rk->mguard_rmw_h) {
+                    RAD_ERR("multilingual guard: rank %d could not pin %s for logits RMW",
+                            rk->index, humanb(rmw_cap * (int64_t)sizeof(float)).c_str());
+                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                    return RAD_E_NOMEM;
+                }
+                rk->mguard_rmw_cap = rmw_cap;
             }
+            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+            RAD_INFO("multilingual guard: using CPU fallback path (%s, prompt_prior=%d)",
+                     !want_gpu      ? "RADIANCE_MLGUARD_GPU=0"
+                     : !tp_exact_ok ? "TP>1 requires --tp-wire exact with deterministic exact all-reduce"
+                                    : "GPU guard op unavailable on backend",
+                     mguard_cfg_.enable_prompt_prior ? 1 : 0);
         }
     }
     if (loop_breaker_mode_ != LoopBreakerMode::Off && !ranks_.empty()) {
@@ -415,7 +557,16 @@ void Engine::step_state_fini() {
             rk->mguard_h_stage = nullptr;
             rk->mguard_h_cap_bytes = 0;
         }
+        if (rk->mguard_rmw_h) {
+            rad_dev_free(rk->mguard_rmw_h, RAD_MEM_HOST_PINNED);
+            rk->mguard_rmw_h = nullptr;
+            rk->mguard_rmw_cap = 0;
+        }
     }
+    mguard_states_.clear();
+    mguard_step_seqs_.clear();
+    mguard_free_slots_.clear();
+    mguard_pending_commits_.clear();
     if (slots_host_) rad_dev_free(slots_host_, RAD_MEM_HOST_PINNED);
     slots_host_ = nullptr;
     if (couple_draw_stage_) rad_dev_free(couple_draw_stage_, RAD_MEM_HOST_PINNED);

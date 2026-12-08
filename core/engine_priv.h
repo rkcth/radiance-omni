@@ -109,6 +109,8 @@ struct Engine::Rank {
      * single TP authority for hidden-state readback and EMA/hysteresis gating). */
     void*     mguard_h_stage     = nullptr;
     int64_t   mguard_h_cap_bytes = 0;
+    float*    mguard_rmw_h       = nullptr;
+    int64_t   mguard_rmw_cap     = 0;
     std::vector<int32_t> mguard_cand_ids;
     std::vector<float>   mguard_cand_vals;
     std::vector<int32_t> mguard_bias_pairs;
