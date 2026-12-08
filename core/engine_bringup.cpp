@@ -2421,6 +2421,21 @@ int Engine::declare() {
             }
             cfg.post_tool_token = cvec_.cast_post_tool_token;
             cfg.has_route_ctx_masks     = cvec_.cast_has_route_ctx_masks;
+            if (cfg.suppress_steer_on_tools && cfg.has_route_ctx_masks &&
+                cvec_.cast_route_ctx_required.size() == (size_t)cvec_.cast_n_routes &&
+                cvec_.cast_route_ctx_forbidden.size() == (size_t)cvec_.cast_n_routes) {
+                uint16_t mask = 0u;
+                for (int r = 0; r < cvec_.cast_n_routes; ++r) {
+                    const uint8_t req = cvec_.cast_route_ctx_required[(size_t)r];
+                    const uint8_t forb = cvec_.cast_route_ctx_forbidden[(size_t)r];
+                    if ((req & kCastTurnCtxLastRoleTool) == 0u) continue;
+                    for (uint8_t ctx = 0; ctx < 16u; ++ctx) {
+                        if (CastTurnContext::route_eligible(ctx, req, forb))
+                            mask |= (uint16_t)(1u << ctx);
+                    }
+                }
+                cfg.tool_ctx_override_mask = mask;
+            }
             cfg.factorized_output_route = cvec_.cast_factorized_output_route;
             cast_out_valid_seq_.fill(0);
             cast_out_route_cache_.clear();

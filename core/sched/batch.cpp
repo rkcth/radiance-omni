@@ -1162,7 +1162,9 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
                 }
             }
             if (e.req->use_cast &&
-                !(e.req->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools)) {
+                !CastTurnContext::tool_suppressed(e.req->cast_suppress_steer, e.req->cast_turn_ctx,
+                                                  cast_cfg_.suppress_steer_on_tools,
+                                                  cast_cfg_.tool_ctx_override_mask)) {
                 cvec_rows |= 8;
             }
         }

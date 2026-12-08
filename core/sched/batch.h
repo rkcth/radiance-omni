@@ -517,6 +517,9 @@ struct CastRuntimeConfig {
     bool    report_route_to_sink   = false;  /* publish prefill route to Request::sink for route-coupled TTC */
     bool    suppress_steer_on_tools = false; /* opt-in Guard 1: bypass CAST steer when Request::cast_suppress_steer */
     bool    suspend_in_code_fences  = false; /* opt-in Guard 2: suspend OUTPUT steering inside code fences / <tool_call> */
+    /* Bit `1 << ctx` (for 4-bit CastTurnContext ctx in 0..15) is 1 iff at least one route has
+     * `(required_ctx_bits[r] & kCastTurnCtxLastRoleTool) != 0` and is eligible for `ctx`. */
+    uint16_t tool_ctx_override_mask = 0u;
     std::shared_ptr<const CastFenceVocab> fence_vocab;
     /* Opt-in --cognitive-softshield committed per-card shield factors [0, 1] & owning seq ids
      * (non-owning pointers into Engine's fixed arrays; null when OFF => 0% overhead). */

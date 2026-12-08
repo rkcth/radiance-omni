@@ -541,7 +541,8 @@ inline constexpr uint64_t kCastSuppressSalt = 0x544f4f4c53555050ull;
  * and segment: the same picture at the same place hits, two pictures never alias. */
 inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
                        uint64_t control_vector_salt = 0,
-                       bool cast_suppress_steer_on_tools = false) {
+                       bool cast_suppress_steer_on_tools = false,
+                       uint16_t cast_tool_ctx_override_mask = 0u) {
     out->clear();
     /* The runtime LoRA adapter is part of every block's key: KV written under an adapter is not
      * the base's. It enters the chain as one span over the whole sequence, keyed by the adapter's
@@ -567,7 +568,10 @@ inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
         /* Separate KV prefix-cache identity for Guard-1 tool/schema-suppressed turns so unsteered
          * prefill KV blocks never alias steered CAST prefill KV blocks (applies uniformly to both
          * Server and direct Engine/Scheduler callers, and only when Guard 1 is enabled). */
-        if (r.use_cast && r.cast_suppress_steer && cast_suppress_steer_on_tools) {
+        if (r.use_cast &&
+            CastTurnContext::tool_suppressed(r.cast_suppress_steer, r.cast_turn_ctx,
+                                             cast_suppress_steer_on_tools,
+                                             cast_tool_ctx_override_mask)) {
             eff_salt = ((eff_salt ^ kCastSuppressSalt) * 0x9e3779b97f4a7c15ull) | 1ull;
         }
         MMContentKey k;
@@ -599,18 +603,19 @@ struct PCBinding final : IPrefixCache {
      * step may differ. */
     uint64_t salt_id = 0;
     bool     cast_suppress_steer_on_tools = false;
+    uint16_t cast_tool_ctx_override_mask = 0u;
     /* Scratch for a request's media keys, reused so a text request's lookup allocates nothing. */
     mutable std::vector<MMContentKey> mm_;
     explicit PCBinding(PC* p) : m(p) {}
 
     CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* out,
                     const HitCap* cap) const override {
-        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools);
+        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools, cast_tool_ctx_override_mask);
         /* r.id: the admission takes its conversation's snapshots over. */
         return m->lookup(r.prompt, mm_, out, cap, r.id);
     }
     CacheHit probe(const Request& r, int64_t* off_device) const override {
-        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools);
+        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools, cast_tool_ctx_override_mask);
         /* Session 0: a probe takes no conversation's snapshots over. */
         const CacheHit h = m->lookup(r.prompt, mm_, nullptr, nullptr, 0);
         *off_device = restore_fn
@@ -618,7 +623,7 @@ struct PCBinding final : IPrefixCache {
         return h;
     }
     int32_t probe_hit(const Request& r) const override {
-        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools);
+        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools, cast_tool_ctx_override_mask);
         return m->probe_hit_tokens(r.prompt, mm_);
     }
     uint64_t cache_generation() const override { return m->cache_generation(); }
@@ -638,7 +643,7 @@ struct PCBinding final : IPrefixCache {
     }
     void set_preserve_tail_attn(bool on) override { m->set_preserve_tail_attn(on); }
     bool has_restorable(const Request& r, uint64_t salt) const {
-        media_keys(r, &mm_, salt, cast_suppress_steer_on_tools);
+        media_keys(r, &mm_, salt, cast_suppress_steer_on_tools, cast_tool_ctx_override_mask);
         return m->has_off_device_prefix(r.prompt, mm_);
     }
     /* The entries restore_fn brings back, in chain order: the whole chain if the pool can be made
@@ -651,7 +656,7 @@ struct PCBinding final : IPrefixCache {
     std::vector<BlockHash> restore_plan(const Request& r, uint64_t salt, bool whole_only = false,
                                         RestoreResult* res = nullptr) {
         if (res) *res = RestoreResult::Whole;
-        media_keys(r, &mm_, salt, cast_suppress_steer_on_tools);
+        media_keys(r, &mm_, salt, cast_suppress_steer_on_tools, cast_tool_ctx_override_mask);
         std::vector<BlockHash> want = m->restorable_from(r.prompt, mm_);
         const int64_t need = (int64_t)want.size() - m->restore_room();
         if (need <= 0) return want;
@@ -672,7 +677,7 @@ struct PCBinding final : IPrefixCache {
     void begin_step() override { m->begin_step(); }
     void retire_ckpt_slot(int32_t slot) override { m->retire_ckpt_slot(slot); }
     void hold(const Request& r) override {
-        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools);
+        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools, cast_tool_ctx_override_mask);
         m->hold(r.id, r.prompt, mm_);
     }
     void release(const Request& r) override { m->release(r.id); }
@@ -690,7 +695,7 @@ struct PCBinding final : IPrefixCache {
         if (n_tokens > (int64_t)toks.size()) n_tokens = (int64_t)toks.size();
         /* r.id is the session, the same id reserve_checkpoint keys its snapshots by.
          * The slot rides along so the session row knows which adapter answered last. */
-        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools);
+        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools, cast_tool_ctx_override_mask);
         return m->insert(r.id, toks, mm_, blocks, n_tokens, r.session_label, r.lora_slot);
     }
     /* Installed by the engine when the idle tiers are on: lands every pending host copy now and
@@ -771,7 +776,7 @@ private:
     /* The chain reserve_checkpoint and commit_checkpoint both key on; shared so they cannot
      * drift apart. */
     BlockHash prefix_hash(const Request& r, int64_t pos) const {
-        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools);
+        media_keys(r, &mm_, salt_id, cast_suppress_steer_on_tools, cast_tool_ctx_override_mask);
         const int64_t bs = m->block_size();
         BlockHash h{};
         if (bs <= 0) return h;

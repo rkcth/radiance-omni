@@ -1140,6 +1140,14 @@ struct CastTurnContext {
         const uint8_t f = forbidden_bits & kCastTurnCtxMask;
         return ((c & r) == r) && ((c & f) == 0u);
     }
+
+    static bool tool_suppressed(bool cast_suppress_steer, uint8_t ctx_bits,
+                                bool suppress_steer_on_tools,
+                                uint16_t tool_ctx_override_mask = 0u) {
+        if (!cast_suppress_steer || !suppress_steer_on_tools) return false;
+        const uint16_t bit = (uint16_t)(1u << (ctx_bits & kCastTurnCtxMask));
+        return (tool_ctx_override_mask & bit) == 0u;
+    }
 };
 
 struct Request {

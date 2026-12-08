@@ -14,6 +14,8 @@
 
 #include "cvec.h"
 #include "rad_core.h"
+#include "sched/derive.h"
+#include "sched/mem_iface.h"
 #include "text/tokenizer.h"
 
 #include <atomic>
@@ -3353,6 +3355,161 @@ TEST(hats_v3_p0_guards_and_qwen4_think_exit) {
         CHECK(!rad::cast_think_exit_plan_rows(cfg, q4, p_off, out_full, 0, 0.0f, 1.0f, 16384,
                                               0, 1, nullptr, 0, nullptr, false, &acts));
         CHECK(acts.empty());
+    }
+}
+
+TEST(cast_turn_ctx_tool_override_guard1) {
+    using namespace rad;
+
+    auto compute_override_mask = [](const std::vector<uint8_t>& req_bits,
+                                    const std::vector<uint8_t>& forb_bits) -> uint16_t {
+        uint16_t mask = 0u;
+        for (size_t r = 0; r < req_bits.size(); ++r) {
+            const uint8_t req = req_bits[r];
+            const uint8_t forb = forb_bits[r];
+            if ((req & kCastTurnCtxLastRoleTool) == 0u) continue;
+            for (uint8_t ctx = 0; ctx < 16u; ++ctx) {
+                if (CastTurnContext::route_eligible(ctx, req, forb))
+                    mask |= (uint16_t)(1u << ctx);
+            }
+        }
+        return mask;
+    };
+
+    /* 1. Legacy bundle (e.g. v3-cand.hats without any kCastTurnCtxLastRoleTool route):
+     *    tool_ctx_override_mask MUST be 0x0000 -> Guard-1 tool_suppressed() is 100% unchanged! */
+    const uint16_t legacy_mask = compute_override_mask(
+        { 0x00u, kCastTurnCtxMultiTurn, kCastTurnCtxToolHadError },
+        { 0x00u, 0x00u, 0x00u });
+    CHECK_EQ(legacy_mask, (uint16_t)0x0000u);
+    for (uint8_t ctx = 0; ctx < 16u; ++ctx) {
+        CHECK(CastTurnContext::tool_suppressed(true, ctx, true, legacy_mask));
+        CHECK(CastTurnContext::tool_suppressed(true, ctx, true)); /* default mask == 0 */
+        CHECK(!CastTurnContext::tool_suppressed(false, ctx, true, legacy_mask));
+        CHECK(!CastTurnContext::tool_suppressed(true, ctx, false, legacy_mask));
+    }
+
+    /* 2. Route 7 (req = 0x6 = kCastTurnCtxLastRoleTool | kCastTurnCtxToolHadError, forb = 0x0)
+     *    with suppress_steer_on_tools = true: verifies all 4 Guard-1 CastTurnContext cases. */
+    const uint8_t route7_req = (uint8_t)(kCastTurnCtxLastRoleTool | kCastTurnCtxToolHadError);
+    CHECK_EQ(route7_req, (uint8_t)0x06u);
+    const uint16_t route7_mask = compute_override_mask(
+        { 0x00u, 0x00u, route7_req },
+        { 0x00u, 0x00u, 0x00u });
+    CHECK_EQ(route7_mask, (uint16_t)0xc0c0u); /* bits 0x6, 0x7, 0xe, 0xf */
+
+    /* Case A: ctx = 0x0 (Turn-1 tools / BFCL / json_schema) -> suppressed (0.000000 KL) */
+    CHECK(CastTurnContext::tool_suppressed(true, 0x00u, true, route7_mask));
+    /* Case B: ctx = 0x1 (multi-turn role:user with tools) -> suppressed (0.000000 KL) */
+    CHECK(CastTurnContext::tool_suppressed(true, 0x01u, true, route7_mask));
+    /* Case C: ctx = 0x3 (healthy non-error tool turn) -> suppressed (0.000000 KL) */
+    CHECK(CastTurnContext::tool_suppressed(true, 0x03u, true, route7_mask));
+    /* Case D: ctx = 0x7 / 0xf (post-error tool turn) -> NOT suppressed (Route 7 fires!) */
+    CHECK(!CastTurnContext::tool_suppressed(true, 0x07u, true, route7_mask));
+    CHECK(!CastTurnContext::tool_suppressed(true, 0x0fu, true, route7_mask));
+
+    /* Exhaustive check across all 16 4-bit states + upper-nibble clamping (no UB shift). */
+    for (uint8_t ctx = 0; ctx < 16u; ++ctx) {
+        const bool expected_suppressed = !CastTurnContext::route_eligible(ctx, route7_req, 0x00u);
+        CHECK_EQ(CastTurnContext::tool_suppressed(true, ctx, true, route7_mask), expected_suppressed);
+        CHECK_EQ(CastTurnContext::tool_suppressed(true, (uint8_t)(0xf0u | ctx), true, route7_mask),
+                 expected_suppressed);
+        CHECK(!CastTurnContext::tool_suppressed(false, ctx, true, route7_mask));
+        CHECK(!CastTurnContext::tool_suppressed(true, ctx, false, route7_mask));
+    }
+
+    /* Forbidden-bit selectivity: req = 0x6, forb = 0x8 allows ctx = 0x7, suppresses ctx = 0xf. */
+    const uint16_t single_err_mask = compute_override_mask(
+        { route7_req }, { kCastTurnCtxConsecToolErrsGe2 });
+    CHECK_EQ(single_err_mask, (uint16_t)0x00c0u);
+    CHECK(!CastTurnContext::tool_suppressed(true, 0x07u, true, single_err_mask));
+    CHECK(CastTurnContext::tool_suppressed(true, 0x0fu, true, single_err_mask));
+
+    /* 3. End-to-end cast_on_rows derivation + media_keys KV prefix-cache salt isolation. */
+    const int d_cast_i = derive_index("cast_on_rows");
+    REQUIRE(d_cast_i >= 0);
+    const DeriveRow* d_cast = derive_row(d_cast_i);
+    REQUIRE(d_cast != nullptr);
+
+    auto eval_cast = [&](const Request& req, const CastRuntimeConfig& cfg,
+                         const std::vector<int32_t>& positions) -> std::vector<int32_t> {
+        StepPlan plan{};
+        StepEntry e{};
+        e.req = &req;
+        e.card = 2;
+        e.n_tokens = (int32_t)positions.size();
+        plan.e.push_back(e);
+        std::vector<int32_t> cu = { 0, (int32_t)positions.size() };
+        DeriveInput in{};
+        in.plan = &plan;
+        in.n_seq = 1;
+        in.n_tok = (int64_t)positions.size();
+        in.positions = positions.data();
+        in.cu_seqlens = cu.data();
+        in.cast_cfg = &cfg;
+        std::vector<int32_t> out(positions.size(), -1);
+        int64_t n_out = 0;
+        CHECK_OK(d_cast->fn(in, out.data(), (int64_t)out.size(), &n_out));
+        CHECK_EQ(n_out, (int64_t)positions.size());
+        return out;
+    };
+
+    CastRuntimeConfig cfg_route7{};
+    cfg_route7.suppress_steer_on_tools = true;
+    cfg_route7.tool_ctx_override_mask  = route7_mask;
+
+    CastRuntimeConfig cfg_legacy{};
+    cfg_legacy.suppress_steer_on_tools = true;
+    cfg_legacy.tool_ctx_override_mask  = legacy_mask;
+
+    const uint64_t deploy_salt = 0x123456789abcdef1ull;
+    Request base_steered{};
+    base_steered.use_cast = true;
+    base_steered.cast_suppress_steer = false;
+    base_steered.prompt = { 10, 11, 12, 13 };
+    base_steered.output = { 14, 15, 16 };
+    std::vector<MMContentKey> k_steered, k_suppressed_ref;
+    media_keys(base_steered, &k_steered, deploy_salt, /*cast_suppress_steer_on_tools=*/true, route7_mask);
+    Request base_suppressed = base_steered;
+    base_suppressed.cast_suppress_steer = true;
+    base_suppressed.cast_turn_ctx = 0x00u;
+    media_keys(base_suppressed, &k_suppressed_ref, deploy_salt, /*cast_suppress_steer_on_tools=*/true, legacy_mask);
+    REQUIRE_EQ(k_steered.size(), 1u);
+    REQUIRE_EQ(k_suppressed_ref.size(), 1u);
+    CHECK(k_steered[0].hash != k_suppressed_ref[0].hash);
+
+    /* Suppressed contexts (0x0, 0x1, 0x3): cast_on_rows == 0 & suppressed KV salt. */
+    for (uint8_t ctx : { (uint8_t)0x00u, (uint8_t)0x01u, (uint8_t)0x03u }) {
+        Request req = base_suppressed;
+        req.cast_turn_ctx = ctx;
+        auto out = eval_cast(req, cfg_route7, { 3, 6 });
+        CHECK_EQ(out[0], 0);
+        CHECK_EQ(out[1], 0);
+        std::vector<MMContentKey> k_cur;
+        media_keys(req, &k_cur, deploy_salt, /*cast_suppress_steer_on_tools=*/true, route7_mask);
+        REQUIRE_EQ(k_cur.size(), 1u);
+        CHECK_EQ(k_cur[0].hash, k_suppressed_ref[0].hash);
+    }
+
+    /* Post-error tool contexts (0x7, 0xf): Route 7 overrides Guard 1 -> active CAST & steered KV salt,
+     * while legacy_mask == 0x0000 keeps them suppressed! */
+    for (uint8_t ctx : { (uint8_t)0x07u, (uint8_t)0x0fu }) {
+        Request req = base_suppressed;
+        req.cast_turn_ctx = ctx;
+        auto out_r7 = eval_cast(req, cfg_route7, { 3, 6 });
+        CHECK(out_r7[0] != 0);
+        CHECK(out_r7[1] != 0);
+        auto out_leg = eval_cast(req, cfg_legacy, { 3, 6 });
+        CHECK_EQ(out_leg[0], 0);
+        CHECK_EQ(out_leg[1], 0);
+
+        std::vector<MMContentKey> k_r7, k_leg;
+        media_keys(req, &k_r7, deploy_salt, /*cast_suppress_steer_on_tools=*/true, route7_mask);
+        media_keys(req, &k_leg, deploy_salt, /*cast_suppress_steer_on_tools=*/true, legacy_mask);
+        REQUIRE_EQ(k_r7.size(), 1u);
+        REQUIRE_EQ(k_leg.size(), 1u);
+        CHECK_EQ(k_r7[0].hash, k_steered[0].hash);
+        CHECK_EQ(k_leg[0].hash, k_suppressed_ref[0].hash);
     }
 }
 

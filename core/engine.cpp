@@ -1659,7 +1659,9 @@ int Engine::issue_ahead(const RadBatch** out) {
         if (softshield_copied_rows_ > 0) return RAD_OK;
         for (const StepEntry& e : sched_.plan().e) {
             if (e.req && e.req->use_cast &&
-                !(e.req->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools)) {
+                !CastTurnContext::tool_suppressed(e.req->cast_suppress_steer, e.req->cast_turn_ctx,
+                                                  cast_cfg_.suppress_steer_on_tools,
+                                                  cast_cfg_.tool_ctx_override_mask)) {
                 return RAD_OK;
             }
         }
@@ -1667,7 +1669,9 @@ int Engine::issue_ahead(const RadBatch** out) {
     if (!tree_ && cvec_.has_cast() && cast_cfg_.suspend_in_code_fences) {
         for (const StepEntry& e : sched_.plan().e) {
             if (e.req && e.req->use_cast &&
-                !(e.req->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools)) {
+                !CastTurnContext::tool_suppressed(e.req->cast_suppress_steer, e.req->cast_turn_ctx,
+                                                  cast_cfg_.suppress_steer_on_tools,
+                                                  cast_cfg_.tool_ctx_override_mask)) {
                 return RAD_OK;
             }
         }
@@ -2564,7 +2568,9 @@ void Engine::stage_softshield_step(const StepPlan& plan) {
                     sn.is_prefill_reset = true;
                     softshield_step_snap_.push_back(sn);
                 }
-            } else if (!(e.req->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools)) {
+            } else if (!CastTurnContext::tool_suppressed(e.req->cast_suppress_steer, e.req->cast_turn_ctx,
+                                                         cast_cfg_.suppress_steer_on_tools,
+                                                         cast_cfg_.tool_ctx_override_mask)) {
                 SoftShieldStepEntry sn{};
                 sn.plan_idx   = i;
                 sn.seq        = e.seq;
@@ -2826,7 +2832,9 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
                 : 1.0f;
         float pid_u = 0.0f;
         const bool guard1_suppressed =
-            r->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools;
+            CastTurnContext::tool_suppressed(r->cast_suppress_steer, r->cast_turn_ctx,
+                                             cast_cfg_.suppress_steer_on_tools,
+                                             cast_cfg_.tool_ctx_override_mask);
         if (!guard1_suppressed && cfg.pid_gate_index >= 0 && e.card >= 0 &&
             e.card < kCastMaxSeqSlots && !cast_pid_last_u_.empty() &&
             cast_pid_card_seq_[(size_t) e.card] == e.seq) {
@@ -5899,6 +5907,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     auto* pc_bind = static_cast<PCBinding<PrefixCache>*>(pc_iface_.get());
     pc_bind->salt_id = cvec_salt_;
     pc_bind->cast_suppress_steer_on_tools = cast_cfg_.suppress_steer_on_tools;
+    pc_bind->cast_tool_ctx_override_mask = cast_cfg_.tool_ctx_override_mask;
     /* The restore path, installed only when the tiers are on. The scheduler calls it before the
      * admission lookup without knowing about tiers, so it is a callable rather than an include in
      * core/sched.
@@ -5919,7 +5928,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             if (req.parcel_in) handoff_import(req);
             if (!pump_) return RestoreResult::Whole;
             const bool cast_eff = req.use_cast &&
-                                  !(req.cast_suppress_steer && b->cast_suppress_steer_on_tools);
+                                  !CastTurnContext::tool_suppressed(req.cast_suppress_steer, req.cast_turn_ctx,
+                                                                    b->cast_suppress_steer_on_tools,
+                                                                    b->cast_tool_ctx_override_mask);
             const uint64_t salt = (req.sp.use_control_vector || cast_eff)
                                       ? (req.cvec_salt ? req.cvec_salt : b->salt_id)
                                       : 0;

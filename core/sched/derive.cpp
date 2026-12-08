@@ -273,7 +273,10 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
     for (int64_t i = 0; i < in.n_seq; ++i) {
         const StepEntry& e = in.plan->e[(size_t) i];
         const Request* r = e.req;
-        if (!r || !r->use_cast || (r->cast_suppress_steer && cfg.suppress_steer_on_tools) ||
+        if (!r || !r->use_cast ||
+            CastTurnContext::tool_suppressed(r->cast_suppress_steer, r->cast_turn_ctx,
+                                             cfg.suppress_steer_on_tools,
+                                             cfg.tool_ctx_override_mask) ||
             e.card < 0 || e.card >= 256)
             continue;
         const int64_t prompt_len = (int64_t) r->prompt.size();
