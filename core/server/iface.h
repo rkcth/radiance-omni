@@ -598,7 +598,8 @@ public:
     virtual std::string content_with_open_call(std::string_view reply) const = 0;
     /* Optional single-token `reasoning_close` token-ID gate (see ReplyStream::set_think_close_token_gate). */
     virtual void set_think_close_token_gate(bool /*enabled*/) {}
-    virtual void mark_think_close_end(size_t /*raw_reply_end_offset*/) {}
+    virtual void set_think_close_code_guard(bool /*enabled*/) {}
+    virtual void mark_think_close_end(size_t /*raw_reply_end_offset*/, bool /*forced*/ = false) {}
     /* True while the reader is still inside an unclosed reasoning block. */
     virtual bool in_reasoning() const { return false; }
 };

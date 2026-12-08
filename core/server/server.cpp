@@ -716,7 +716,13 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
                 *err = err_not_implemented("the tokenizer did not supply an incremental decoder");
                 return RAD_E_UNSUPPORTED;
             }
-            g.think_close_gated = (r.think_close_token >= 0 && g.detok->tracks_think_close_token());
+            /* Eager non-lazy GBNF grammars (`until_pattern({ close_core })`) exit reasoning at the
+             * first byte-level `close_core` and forbid another; disable Layer 1/2 guards so parser
+             * and sampler stay in lockstep. */
+            const bool eager_grammar =
+                !r.sp.grammar.empty() && !r.sp.grammar_lazy && !r.sp.grammar_defer_think;
+            g.think_close_gated =
+                (!eager_grammar && r.think_close_token >= 0 && g.detok->tracks_think_close_token());
             if (g.think_close_gated) g.detok->track_think_close_token(r.think_close_token);
             if (!r.stops_after.empty()) {
                 if (g.think_close_gated)
@@ -1129,11 +1135,31 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
                     break;
                 }
                 ++g.n_tokens_seen;
+                const bool was_thinking = g.think.inside();
+                const bool budget_forced =
+                    was_thinking && r.sp.thinking_budget >= 0 &&
+                    g.think.body >= r.sp.thinking_budget &&
+                    r.sp.reasoning.close >= 0 && buf[i].token == r.sp.reasoning.close;
+                const bool defer_grammar_closed =
+                    was_thinking && r.sp.grammar_defer_think &&
+                    r.sp.reasoning.close >= 0 && buf[i].token == r.sp.reasoning.close;
                 g.think.push(r.sp.reasoning, buf[i].token);
                 if (r.shape == ApiShape::LlamaNative || r.return_tokens)
                     g.tokens.push_back(buf[i].token);
+                const bool detok_was_stopped = g.detok->stopped();
                 std::string piece = g.detok->push(buf[i].token);
+                if (g.think_close_gated && !detok_was_stopped &&
+                    buf[i].token == r.think_close_token) {
+                    const size_t close_idx = g.think_close_pushed++;
+                    if (budget_forced || defer_grammar_closed)
+                        g.think_close_forced_indices.push_back(close_idx);
+                }
                 if (!piece.empty()) g.text += piece;
+                if (!g.think_close_gated && !detok_was_stopped && budget_forced) {
+                    size_t end_off = g.text.size();
+                    while (end_off > 0 && (unsigned char)g.text[end_off - 1] <= ' ') --end_off;
+                    if (end_off > 0) g.think_close_forced_ungated.push_back(end_off);
+                }
                 if (g.think_close_gated) g.detok->take_think_close_ends(&g.think_close_ends);
                 if (!r.want_logprobs) continue;
                 LogprobEntry e;
@@ -1206,6 +1232,12 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
                     g.text.resize(g.stop_cut);
                     while (!g.think_close_ends.empty() && g.think_close_ends.back() > g.stop_cut)
                         g.think_close_ends.pop_back();
+                    while (!g.think_close_forced_indices.empty() &&
+                           g.think_close_forced_indices.back() >= g.think_close_ends.size())
+                        g.think_close_forced_indices.pop_back();
+                    while (!g.think_close_forced_ungated.empty() &&
+                           g.think_close_forced_ungated.back() > g.stop_cut)
+                        g.think_close_forced_ungated.pop_back();
                     g.finish = Finish::StopString;
                     g.closed = true;
                     progress = true;
@@ -1386,15 +1418,34 @@ void Server::record(const OaiRequest& r, const std::vector<Generation>& gens, Fi
 
 /* ------------------------------------------------------------------ non-streaming */
 
+static bool is_forced_close_idx(const std::vector<size_t>& forced_indices, size_t idx) {
+    return !forced_indices.empty() &&
+           std::binary_search(forced_indices.begin(), forced_indices.end(), idx);
+}
+
+static bool eager_constrained_grammar(const OaiRequest& r) {
+    return !r.sp.grammar.empty() && !r.sp.grammar_lazy && !r.sp.grammar_defer_think;
+}
+
 /* Parse a completed chat reply into `c->msg` and `c->finish`, matching the streaming path's rules. */
 static void parse_reply_into_choice(const OaiRequest& r, const std::string& text, ChoiceOut* c,
                                     bool think_close_gated,
-                                    const std::vector<size_t>& think_close_ends) {
+                                    const std::vector<size_t>& think_close_ends,
+                                    const std::vector<size_t>& think_close_forced_indices,
+                                    const std::vector<size_t>& think_close_forced_ungated) {
     if (r.reply_parser) {
         std::unique_ptr<IReplyReader> rd = r.reply_parser->open();
-        if (think_close_gated) {
+        if (eager_constrained_grammar(r)) {
+            rd->set_think_close_code_guard(false);
+        } else if (think_close_gated) {
             rd->set_think_close_token_gate(true);
-            for (size_t off : think_close_ends) rd->mark_think_close_end(off);
+            for (size_t i = 0; i < think_close_ends.size(); ++i)
+                rd->mark_think_close_end(think_close_ends[i],
+                                         is_forced_close_idx(think_close_forced_indices, i));
+        } else {
+            if (r.sp.grammar_defer_think) rd->set_think_close_code_guard(false);
+            for (size_t off : think_close_forced_ungated)
+                rd->mark_think_close_end(off, /*forced=*/true);
         }
         rd->feed(text, nullptr);
         rd->finish(nullptr);
@@ -1465,7 +1516,8 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r,
              * `reasoning_content` from the answer. It is the reader the streaming path feeds
              * piecewise, fed the whole reply, so both paths agree. Without tools it reads no
              * calls. */
-            parse_reply_into_choice(r, g.text, &c, g.think_close_gated, g.think_close_ends);
+            parse_reply_into_choice(r, g.text, &c, g.think_close_gated, g.think_close_ends,
+                                    g.think_close_forced_indices, g.think_close_forced_ungated);
         } else {
             c.text = r.echo ? r.prompts[g.prompt_index].text + g.text : g.text;
         }
@@ -1687,7 +1739,9 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r,
                 : st->r.shape == ApiShape::Responses
                     ? (ReplyStream*)new ResponsesStream(st->r, g.index, st->r.reply_parser.get())
                     : (ReplyStream*)new ChatDeltaStream(st->r, g.index, st->r.reply_parser.get()));
-            if (g.think_close_gated) g.delta->set_think_close_token_gate(true);
+            if (eager_constrained_grammar(st->r)) g.delta->set_think_close_code_guard(false);
+            else if (g.think_close_gated) g.delta->set_think_close_token_gate(true);
+            else if (st->r.sp.grammar_defer_think) g.delta->set_think_close_code_guard(false);
         }
 
     HttpResponse res;
@@ -1815,7 +1869,17 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r,
                 if (g.think_close_gated) {
                     while (g.think_close_sent < g.think_close_ends.size() &&
                            (g.closed || g.think_close_ends[g.think_close_sent] <= safe)) {
-                        g.delta->mark_think_close_end(g.think_close_ends[g.think_close_sent++]);
+                        const size_t ci = g.think_close_sent++;
+                        g.delta->mark_think_close_end(
+                            g.think_close_ends[ci],
+                            is_forced_close_idx(g.think_close_forced_indices, ci));
+                    }
+                } else {
+                    while (g.think_close_ungated_sent < g.think_close_forced_ungated.size() &&
+                           (g.closed || g.think_close_forced_ungated[g.think_close_ungated_sent] <= safe)) {
+                        g.delta->mark_think_close_end(
+                            g.think_close_forced_ungated[g.think_close_ungated_sent++],
+                            /*forced=*/true);
                     }
                 }
                 out += g.delta->push(std::string_view(g.text).substr(g.emitted, safe - g.emitted),
@@ -1979,18 +2043,29 @@ struct Server::TtcRunState {
     UsageOut                         usage;
 };
 
-static std::string ttc_extract_branch_content(const OaiRequest& r, const std::string& raw_text,
-                                              bool think_close_gated,
-                                              const std::vector<size_t>& think_close_ends,
-                                              bool* out_think_closed = nullptr) {
+static std::string ttc_extract_branch_content(
+        const OaiRequest& r, const std::string& raw_text,
+        bool think_close_gated,
+        const std::vector<size_t>& think_close_ends,
+        const std::vector<size_t>& think_close_forced_indices,
+        const std::vector<size_t>& think_close_forced_ungated,
+        bool* out_think_closed = nullptr) {
     if (!r.reply_parser) {
         if (out_think_closed) *out_think_closed = ttc_has_closed_think(raw_text);
         return raw_text;
     }
     std::unique_ptr<IReplyReader> rd = r.reply_parser->open();
-    if (think_close_gated) {
+    if (eager_constrained_grammar(r)) {
+        rd->set_think_close_code_guard(false);
+    } else if (think_close_gated) {
         rd->set_think_close_token_gate(true);
-        for (size_t off : think_close_ends) rd->mark_think_close_end(off);
+        for (size_t i = 0; i < think_close_ends.size(); ++i)
+            rd->mark_think_close_end(think_close_ends[i],
+                                     is_forced_close_idx(think_close_forced_indices, i));
+    } else {
+        if (r.sp.grammar_defer_think) rd->set_think_close_code_guard(false);
+        for (size_t off : think_close_forced_ungated)
+            rd->mark_think_close_end(off, /*forced=*/true);
     }
     rd->feed(raw_text, nullptr);
     rd->finish(nullptr);
@@ -2030,7 +2105,8 @@ ChoiceOut Server::ttc_build_choice(const OaiRequest& r, const Generation& g) {
     if (r.want_logprobs) c.logprobs = kept_logprobs(g.logprobs, g.stop_cut);
     if (r.return_tokens) c.tokens = g.tokens;
 
-    parse_reply_into_choice(r, g.text, &c, g.think_close_gated, g.think_close_ends);
+    parse_reply_into_choice(r, g.text, &c, g.think_close_gated, g.think_close_ends,
+                            g.think_close_forced_indices, g.think_close_forced_ungated);
     return c;
 }
 
@@ -2736,6 +2812,8 @@ HttpResponse Server::ttc_blocking_completion(const HttpRequest& req, OaiRequest&
                 s.content = ttc_extract_branch_content(r, gens[(size_t) i].text,
                                                        gens[(size_t) i].think_close_gated,
                                                        gens[(size_t) i].think_close_ends,
+                                                       gens[(size_t) i].think_close_forced_indices,
+                                                       gens[(size_t) i].think_close_forced_ungated,
                                                        &s.think_closed);
                 if (tr.mode == TtcMode::Math)
                     s.extracted = ttc_normalize_math_answer(ttc_extract_math_answer(s.content));
@@ -2852,6 +2930,8 @@ HttpResponse Server::ttc_blocking_completion(const HttpRequest& req, OaiRequest&
                         tbs.content = ttc_extract_branch_content(r, tbgens[0].text,
                                                                  tbgens[0].think_close_gated,
                                                                  tbgens[0].think_close_ends,
+                                                                 tbgens[0].think_close_forced_indices,
+                                                                 tbgens[0].think_close_forced_ungated,
                                                                  &tbs.think_closed);
                         tbs.extracted = ttc_normalize_math_answer(ttc_extract_math_answer(tbs.content));
                     }
@@ -2893,7 +2973,9 @@ HttpResponse Server::ttc_blocking_completion(const HttpRequest& req, OaiRequest&
                         jgens[0].finish != Finish::Cancelled) {
                         const std::string jcontent = ttc_extract_branch_content(jr, jgens[0].text,
                                                                                 jgens[0].think_close_gated,
-                                                                                jgens[0].think_close_ends);
+                                                                                jgens[0].think_close_ends,
+                                                                                jgens[0].think_close_forced_indices,
+                                                                                jgens[0].think_close_forced_ungated);
                         picked = ttc_parse_judge_winner(jcontent, (int) candidates.size());
                     }
                     retire(jgens);
@@ -2943,7 +3025,9 @@ HttpResponse Server::ttc_blocking_completion(const HttpRequest& req, OaiRequest&
                         (rgens[0].finish == Finish::Stop || rgens[0].finish == Finish::StopString)) {
                         const std::string rraw = ttc_extract_branch_content(rr, rgens[0].text,
                                                                             rgens[0].think_close_gated,
-                                                                            rgens[0].think_close_ends);
+                                                                            rgens[0].think_close_ends,
+                                                                            rgens[0].think_close_forced_indices,
+                                                                            rgens[0].think_close_forced_ungated);
                         const std::string rclean = ttc_trim_str(ttc_strip_think(rraw));
                         if (!rclean.empty() && !ttc_has_meta_leak(rclean)) {
                             override_content = rclean;
@@ -2972,7 +3056,9 @@ HttpResponse Server::ttc_blocking_completion(const HttpRequest& req, OaiRequest&
                         jgens[0].finish != Finish::Cancelled) {
                         const std::string jcontent = ttc_extract_branch_content(jr, jgens[0].text,
                                                                                 jgens[0].think_close_gated,
-                                                                                jgens[0].think_close_ends);
+                                                                                jgens[0].think_close_ends,
+                                                                                jgens[0].think_close_forced_indices,
+                                                                                jgens[0].think_close_forced_ungated);
                         picked = ttc_parse_judge_winner(jcontent, (int) candidates.size());
                     }
                     retire(jgens);
@@ -3011,7 +3097,9 @@ HttpResponse Server::ttc_blocking_completion(const HttpRequest& req, OaiRequest&
                             (pgens[0].finish == Finish::Stop || pgens[0].finish == Finish::StopString)) {
                             const std::string praw = ttc_extract_branch_content(pr, pgens[0].text,
                                                                                 pgens[0].think_close_gated,
-                                                                                pgens[0].think_close_ends);
+                                                                                pgens[0].think_close_ends,
+                                                                                pgens[0].think_close_forced_indices,
+                                                                                pgens[0].think_close_forced_ungated);
                             TtcPatchOptions popt;
                             popt.max_hunks = tr.patch_max_hunks;
                             popt.max_delta_ratio = tr.patch_max_delta;
@@ -3141,9 +3229,19 @@ HttpResponse Server::ttc_streaming_completion(const HttpRequest& req, OaiRequest
             const std::vector<LogprobEntry> kept = kept_logprobs(wg.logprobs, wg.stop_cut);
             if (!kept.empty()) rs->add_logprobs(logprobs_content(kept.data(), kept.size()));
         }
-        if (!use_override && wg.think_close_gated) {
-            rs->set_think_close_token_gate(true);
-            for (size_t off : wg.think_close_ends) rs->mark_think_close_end(off);
+        if (!use_override) {
+            if (eager_constrained_grammar(st->r)) {
+                rs->set_think_close_code_guard(false);
+            } else if (wg.think_close_gated) {
+                rs->set_think_close_token_gate(true);
+                for (size_t i = 0; i < wg.think_close_ends.size(); ++i)
+                    rs->mark_think_close_end(wg.think_close_ends[i],
+                                             is_forced_close_idx(wg.think_close_forced_indices, i));
+            } else {
+                if (st->r.sp.grammar_defer_think) rs->set_think_close_code_guard(false);
+                for (size_t off : wg.think_close_forced_ungated)
+                    rs->mark_think_close_end(off, /*forced=*/true);
+            }
         }
         out += rs->push(use_override ? st->override_content : wg.text, /*is_final=*/true);
 
@@ -3259,6 +3357,8 @@ HttpResponse Server::ttc_streaming_completion(const HttpRequest& req, OaiRequest
                     s.content = ttc_extract_branch_content(st->r, st->gens[(size_t) i].text,
                                                            st->gens[(size_t) i].think_close_gated,
                                                            st->gens[(size_t) i].think_close_ends,
+                                                           st->gens[(size_t) i].think_close_forced_indices,
+                                                           st->gens[(size_t) i].think_close_forced_ungated,
                                                            &s.think_closed);
                     if (st->tr.mode == TtcMode::Math)
                         s.extracted =
@@ -3386,6 +3486,8 @@ HttpResponse Server::ttc_streaming_completion(const HttpRequest& req, OaiRequest
                     tbs.content = ttc_extract_branch_content(st->r, st->tbgens[0].text,
                                                              st->tbgens[0].think_close_gated,
                                                              st->tbgens[0].think_close_ends,
+                                                             st->tbgens[0].think_close_forced_indices,
+                                                             st->tbgens[0].think_close_forced_ungated,
                                                              &tbs.think_closed);
                     tbs.extracted = ttc_normalize_math_answer(ttc_extract_math_answer(tbs.content));
                 }
@@ -3422,7 +3524,9 @@ HttpResponse Server::ttc_streaming_completion(const HttpRequest& req, OaiRequest
                 st->jgens[0].finish != Finish::Cancelled) {
                 const std::string jcontent = ttc_extract_branch_content(st->jr, st->jgens[0].text,
                                                                         st->jgens[0].think_close_gated,
-                                                                        st->jgens[0].think_close_ends);
+                                                                        st->jgens[0].think_close_ends,
+                                                                        st->jgens[0].think_close_forced_indices,
+                                                                        st->jgens[0].think_close_forced_ungated);
                 picked = ttc_parse_judge_winner(jcontent, (int) st->candidates.size());
             }
             const int win_pos = (picked >= 0 && picked < (int) st->candidates.size()) ? picked : 0;
@@ -3473,7 +3577,9 @@ HttpResponse Server::ttc_streaming_completion(const HttpRequest& req, OaiRequest
                 (st->pgens[0].finish == Finish::Stop || st->pgens[0].finish == Finish::StopString)) {
                 const std::string praw = ttc_extract_branch_content(st->pr, st->pgens[0].text,
                                                                     st->pgens[0].think_close_gated,
-                                                                    st->pgens[0].think_close_ends);
+                                                                    st->pgens[0].think_close_ends,
+                                                                    st->pgens[0].think_close_forced_indices,
+                                                                    st->pgens[0].think_close_forced_ungated);
                 const std::string& wtext = st->snaps[(size_t) st->winner_idx].content;
                 TtcPatchOptions popt;
                 popt.max_hunks = st->tr.patch_max_hunks;
@@ -3510,7 +3616,9 @@ HttpResponse Server::ttc_streaming_completion(const HttpRequest& req, OaiRequest
                 (st->rgens[0].finish == Finish::Stop || st->rgens[0].finish == Finish::StopString)) {
                 const std::string rraw = ttc_extract_branch_content(st->rr, st->rgens[0].text,
                                                                     st->rgens[0].think_close_gated,
-                                                                    st->rgens[0].think_close_ends);
+                                                                    st->rgens[0].think_close_ends,
+                                                                    st->rgens[0].think_close_forced_indices,
+                                                                    st->rgens[0].think_close_forced_ungated);
                 const std::string rclean = ttc_trim_str(ttc_strip_think(rraw));
                 if (!rclean.empty() && !ttc_has_meta_leak(rclean)) {
                     st->override_content = rclean;

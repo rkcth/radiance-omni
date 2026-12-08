@@ -465,12 +465,56 @@ TtcResolved ttc_resolve(const TtcConfig& server_cfg, int64_t max_ttc_seqs,
     return out;
 }
 
+/* Return the byte offset right after the matching CommonMark closing fence line for a fenced
+ * code block (`fence_ch`, `fence_len`) opened before `from`, or `npos` if the fence is unclosed.
+ * When `abort_on_info_fence` is true, encountering a new same-char opening fence line with a
+ * non-whitespace info string (e.g. an answer's ```` ```python ```` after an unclosed thinking
+ * fence) aborts and returns `npos` so the answer's closing fence cannot be misattributed. */
+static size_t ttc_fence_close_end(std::string_view text, size_t from,
+                                  char fence_ch, uint8_t fence_len,
+                                  bool abort_on_info_fence) {
+    size_t i = from;
+    while (i < text.size()) {
+        while (i < text.size() && text[i] != '\n' && text[i] != '\r') ++i;
+        if (i >= text.size()) return std::string_view::npos;
+        if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n') i += 2;
+        else ++i;
+        size_t indent = 0;
+        while (i < text.size() && text[i] == ' ' && indent < 4) { ++indent; ++i; }
+        if (indent <= 3 && i < text.size() && text[i] == fence_ch) {
+            uint8_t run = 0;
+            while (i < text.size() && text[i] == fence_ch) {
+                if (run < 16) ++run;
+                ++i;
+            }
+            if (run >= fence_len) {
+                while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) ++i;
+                if (i >= text.size() || text[i] == '\n' || text[i] == '\r') return i;
+                if (abort_on_info_fence) return std::string_view::npos;
+            }
+        }
+    }
+    return std::string_view::npos;
+}
+
 /* Locate the first genuine `<think>` opener at or after `start`, ignoring literal `<think>`
- * mentions inside inline backticks, quotes/regexes, or fenced code blocks. */
+ * mentions inside inline backticks, quotes/regexes, or closed fenced code blocks. */
 static size_t ttc_find_think_open(std::string_view text, size_t start) {
     ThinkCodeCtx ctx;
+    bool prev_in_fence = false;
+    size_t cur_fence_end = std::string_view::npos;
     for (size_t i = start; i < text.size(); ++i) {
+        if (ctx.in_fence && !prev_in_fence)
+            cur_fence_end = ttc_fence_close_end(text, i, ctx.fence_ch, ctx.fence_len,
+                                                /*abort_on_info_fence=*/false);
+        if (!ctx.in_fence) cur_fence_end = std::string_view::npos;
+        prev_in_fence = ctx.in_fence;
         if (i + 7 <= text.size() && text.compare(i, 7, "<think>") == 0) {
+            if (ctx.effective_in_fence() && cur_fence_end != std::string_view::npos) {
+                ctx.feed(text.data() + i, 7, {});
+                i += 6;
+                continue;
+            }
             ThinkCloseLook look;
             ThinkCloseLook::Decision dec = look.init(ctx);
             if (dec == ThinkCloseLook::Decision::Pending) {
@@ -479,6 +523,9 @@ static size_t ttc_find_think_open(std::string_view text, size_t start) {
                 if (dec == ThinkCloseLook::Decision::Pending) dec = look.finish_eof();
             }
             if (dec == ThinkCloseLook::Decision::Close) return i;
+            ctx.feed(text.data() + i, 7, {});
+            i += 6;
+            continue;
         }
         ctx.feed(&text[i], 1, {});
     }
@@ -486,14 +533,42 @@ static size_t ttc_find_think_open(std::string_view text, size_t start) {
 }
 
 /* Locate the first genuine `</think>` at or after `start`, sharing `ThinkCodeCtx` +
- * `ThinkCloseLook` with `core/text/chatparse.cpp` so inline backticks, quotes/regexes, and
- * fenced code blocks are handled identically while unclosed delimiters never trap a real close.
- * Always resets `ThinkCodeCtx` (`at_line_start = true`) at `start` to match `chatparse.cpp`. */
+ * `ThinkCloseLook` with `core/text/chatparse.cpp`. For multi-line fenced code blocks, skip a
+ * fenced `</think>` only when the fence closes cleanly AND either `<think>` appeared inside that
+ * same fence or another `</think>` appears after the closing fence — preventing an unclosed
+ * thinking fence from being falsely matched against a code block in the final answer. */
 static size_t ttc_find_think_close(std::string_view text, size_t start) {
     ThinkCodeCtx ctx;
     static constexpr std::string_view kOpen = "<think>";
+    const size_t last_close = text.rfind("</think>");
+    bool prev_in_fence = false;
+    bool saw_open_in_fence = false;
+    size_t cur_fence_end = std::string_view::npos;
+    bool cur_fence_has_later_close = false;
     for (size_t i = start; i < text.size(); ++i) {
+        if (ctx.in_fence && !prev_in_fence) {
+            saw_open_in_fence = false;
+            cur_fence_end = ttc_fence_close_end(text, i, ctx.fence_ch, ctx.fence_len,
+                                                /*abort_on_info_fence=*/true);
+            cur_fence_has_later_close =
+                cur_fence_end != std::string_view::npos &&
+                last_close != std::string_view::npos && last_close >= cur_fence_end;
+        }
+        if (!ctx.in_fence) {
+            saw_open_in_fence = false;
+            cur_fence_end = std::string_view::npos;
+            cur_fence_has_later_close = false;
+        }
+        prev_in_fence = ctx.in_fence;
+        if (ctx.effective_in_fence() && i + 7 <= text.size() && text.compare(i, 7, "<think>") == 0)
+            saw_open_in_fence = true;
         if (i + 8 <= text.size() && text.compare(i, 8, "</think>") == 0) {
+            if (ctx.effective_in_fence() && cur_fence_end != std::string_view::npos &&
+                (saw_open_in_fence || cur_fence_has_later_close)) {
+                ctx.feed(text.data() + i, 8, kOpen);
+                i += 7;
+                continue;
+            }
             ThinkCloseLook look;
             ThinkCloseLook::Decision dec = look.init(ctx);
             if (dec == ThinkCloseLook::Decision::Pending) {
@@ -502,6 +577,9 @@ static size_t ttc_find_think_close(std::string_view text, size_t start) {
                 if (dec == ThinkCloseLook::Decision::Pending) dec = look.finish_eof();
             }
             if (dec == ThinkCloseLook::Decision::Close) return i;
+            ctx.feed(text.data() + i, 8, kOpen);
+            i += 7;
+            continue;
         }
         ctx.feed(&text[i], 1, kOpen);
     }

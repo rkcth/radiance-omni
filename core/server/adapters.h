@@ -530,8 +530,12 @@ public:
         s_->set_think_close_token_gate(enabled);
     }
 
-    void mark_think_close_end(size_t raw_reply_end_offset) override {
-        s_->mark_think_close_end(raw_reply_end_offset);
+    void set_think_close_code_guard(bool enabled) override {
+        s_->set_think_close_code_guard(enabled);
+    }
+
+    void mark_think_close_end(size_t raw_reply_end_offset, bool forced = false) override {
+        s_->mark_think_close_end(raw_reply_end_offset, forced);
     }
 
     bool in_reasoning() const override {

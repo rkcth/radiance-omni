@@ -43,7 +43,13 @@ struct ThinkCodeCtx {
     uint8_t       inline_ticks = 0;        /* open same-line backtick span count (1..8) */
     uint8_t       tick_run = 0;            /* consecutive '`' currently accumulating */
     char          quote_ch = 0;            /* '"' or '\'' on current line, 0 for none */
+    uint8_t       quote_len = 0;           /* 1 for single/double quote, 3 for """ / ''' */
+    uint8_t       quote_close_run = 0;     /* consecutive quote_ch seen while quote_len == 3 */
     bool          quote_esc = false;
+    bool          quote_has_body = false;  /* true once any byte entered current 1-char quote */
+    char          empty_quote = 0;         /* '"' or '\'' if previous byte closed an empty 1-char quote */
+    uint8_t       sq_kind = 0;             /* disambiguate math primes, possessives, Rust lifetimes */
+    uint8_t       sq_paren_depth = 0;      /* nested paren depth inside `f'(g(x))` */
     unsigned char prev1 = '\n', prev2 = '\n', prev3 = '\n';
     size_t        open_match = 0;
     bool          saw_open_on_line = false;
@@ -75,8 +81,38 @@ struct ThinkCodeCtx {
         return is_py_prefix2(a, b) || (a == 'u' && b == '8');
     }
     static bool is_fence_inline_punct(unsigned char c) {
-        return c == '"' || c == '\'' || c == '`' || c == ')' || c == ']' || c == '}' ||
+        return c == ')' || c == ']' || c == '}' ||
                c == '|' || c == '\\' || c == ';' || c == ',';
+    }
+    static bool is_sq_poss_end(unsigned char c) {
+        return c == ' ' || c == '\t' || c == ',' || c == '.' || c == ';' || c == ':' ||
+               c == ')' || c == ']' || c == '?' || c == '!' || c == '-';
+    }
+    static bool is_sq_prime_end(unsigned char c) {
+        return is_sq_poss_end(c) || c == '=' || c == '+' || c == '*' || c == '/' || c == '^' ||
+               c == '$' || c == '}' || c == '\\' || c == '|' || c == '<' || c == '>';
+    }
+    static bool is_sq_math_op(unsigned char c) {
+        return c == '=' || c == '+' || c == '-' || c == '*' || c == '/' || c == '^' ||
+               c == '>' || c == '$' || c == '}' || c == '|';
+    }
+    static bool is_sq_rust_end(unsigned char c) {
+        return c == ' ' || c == '\t' || c == '>' || c == ',' || c == ')' ||
+               c == ':' || c == '+' || c == ';' || c == ']';
+    }
+    /* Expression RHS context (`= f'`, `(r'`, `, r'`, `: f'`, `{f'`) where a Python prefix starts
+     * a real string literal rather than a prose math prime (`Since f'(x)` or LaTeX `\frac{f'(x)}`,
+     * `\frac{1}{f'(x)}`, `e^{f'(x)}`, `a_{f'(x)}`). */
+    static bool is_code_rhs_prefix(unsigned char p3, unsigned char p2) {
+        if (p2 == '=' || p2 == '(' || p2 == '[' || p2 == ',' || p2 == ':')
+            return true;
+        if (p2 == '{' && !is_ident(p3) && p3 != '}' && p3 != '^' && p3 != '_')
+            return true;
+        if (p2 == ' ' || p2 == '\t') {
+            return p3 == '=' || p3 == '(' || p3 == '[' || p3 == '{' || p3 == ',' || p3 == ':' ||
+                   p3 == '+';
+        }
+        return false;
     }
 
     void flush_ticks() {
@@ -110,7 +146,8 @@ struct ThinkCodeCtx {
     /* Exact longest-prefix-suffix fallback for matching `open_core` on the current line. */
     void push_open_match(unsigned char c, std::string_view open_core) {
         if (open_core.empty() || saw_open_on_line) return;
-        if (open_match < open_core.size() && c == (unsigned char)open_core[open_match]) {
+        if (open_match >= open_core.size()) open_match = 0;
+        if (c == (unsigned char)open_core[open_match]) {
             ++open_match;
             if (open_match == open_core.size()) { saw_open_on_line = true; open_match = 0; }
             return;
@@ -153,7 +190,13 @@ struct ThinkCodeCtx {
                 inline_ticks = 0;
                 tick_run = 0;
                 quote_ch = 0;
+                quote_len = 0;
+                quote_close_run = 0;
                 quote_esc = false;
+                quote_has_body = false;
+                empty_quote = 0;
+                sq_kind = 0;
+                sq_paren_depth = 0;
                 open_match = 0;
                 saw_open_on_line = false;
                 prev3 = prev2; prev2 = prev1; prev1 = c;
@@ -161,8 +204,10 @@ struct ThinkCodeCtx {
             }
 
             if (at_line_start) {
-                if (c == ' ' || c == '\t') {
+                if (c == ' ') {
                     if (line_indent < 4) ++line_indent;
+                } else if (c == '\t') {
+                    line_indent = 4; /* CommonMark: tab stop is 4 spaces (indented code block) */
                 } else {
                     at_line_start = false;
                     if (line_indent <= 3) {
@@ -205,40 +250,216 @@ struct ThinkCodeCtx {
                 if (c != ' ' && c != '\t') fence_close_cand = false;
             }
 
+            /* Cancel false single-quote openings on math primes (`f'(x)`, `f'(g(x))`, `f'(x)^2`,
+             * `$f'(x)$`, `$f'$`, `f' = 2x`), prefix/symbol/plural possessives (`f's`, `Vec<T>'s`,
+             * `C++'s`, `**foo**'s`, `**users**' `, `$x$'s`, `"x"'s`), decade abbreviations (`'90s`),
+             * and Rust lifetimes (`&'a T`, `<'static>`). */
+            if (quote_ch == '\'' && quote_len == 1 && sq_kind != 0) {
+                if (sq_kind == 1) {
+                    if (c == '(') { sq_kind = 2; sq_paren_depth = 1; }
+                    else if (c == 's' || c == 'S') sq_kind = 4;
+                    else if (c == ' ' || c == '\t') sq_kind = 8;
+                    else if (c == '<') sq_kind = 12;
+                    else if (c == '=' || c == '>' || c == ',' || c == ';' || c == ':' ||
+                             c == ')' || c == ']' || c == '?' || c == '!' ||
+                             c == '$' || c == '}' || c == '|') {
+                        /* Bare math prime followed by comparison/delimiter (`f'=0`, `f'>0`,
+                         * `$f'$`, `{f'}`) — never cancels `r'\s*</think>'`, `r'.*?</think>'`,
+                         * `r'^</think>'`, `r'/</think>'`, or `r'<think>...'`. */
+                        quote_ch = 0; quote_len = 0; quote_has_body = false; sq_kind = 0;
+                    } else sq_kind = 0;
+                } else if (sq_kind == 8) {
+                    /* Saw `f' ` (possible bare math prime `f' = 2x`, `u' + v'`, `f' < 0`). */
+                    if (c == '<') {
+                        sq_kind = 12;
+                    } else if (is_sq_math_op(c)) {
+                        quote_ch = 0; quote_len = 0; quote_has_body = false; sq_kind = 0;
+                    } else {
+                        sq_kind = 0;
+                    }
+                } else if (sq_kind == 12) {
+                    /* One-byte follow after `f'<` or `f' <`: digit/space/`=` is math (`f'<0`,
+                     * `f' < 0`, `f'<=0`); letter/`/` is tag (`r'<think>'`, `r'</think>'`). */
+                    if (is_digit(c) || c == ' ' || c == '\t' || c == '=') {
+                        quote_ch = 0; quote_len = 0; quote_has_body = false; sq_kind = 0;
+                    } else {
+                        sq_kind = 0;
+                    }
+                } else if (sq_kind == 9) {
+                    /* Saw `'9` (possible decade/year abbreviation like `'90s`). */
+                    if (is_digit(c)) {
+                        /* stay in sq_kind == 9 */
+                    } else if (c == 's' || c == 'S') {
+                        sq_kind = 4;
+                    } else {
+                        sq_kind = 0;
+                    }
+                } else if (sq_kind == 10) {
+                    /* Opened after whitespace/`(`: digit starts `'90s` candidate. */
+                    if (is_digit(c)) sq_kind = 9;
+                    else sq_kind = 0;
+                } else if (sq_kind == 11) {
+                    /* Rust lifetime after `, ` / `: ` / `+ ` (`Foo<'a, 'b>`, `T: 'static`):
+                     * only cancel on `>` after ident (generic close) or exact `'static` + rust end,
+                     * preserving Python `{'k': 'foo </think>'}` and `re.sub(r'x', 'foo </think>')`. */
+                    static constexpr char kStatic[7] = "static";
+                    if (is_ident(c)) {
+                        if (sq_paren_depth < 6 && (char)c == kStatic[sq_paren_depth])
+                            ++sq_paren_depth;
+                        else
+                            sq_paren_depth = 7; /* valid ident for `<..., 'b>`, not `'static` */
+                    } else if (c == '>' && sq_paren_depth > 0) {
+                        quote_ch = 0; quote_len = 0; quote_has_body = false;
+                        sq_kind = 0; sq_paren_depth = 0;
+                    } else if (sq_paren_depth == 6 && is_sq_rust_end(c)) {
+                        quote_ch = 0; quote_len = 0; quote_has_body = false;
+                        sq_kind = 0; sq_paren_depth = 0;
+                    } else {
+                        sq_kind = 0;
+                        sq_paren_depth = 0;
+                    }
+                } else if (sq_kind == 2) {
+                    if (c == '(') {
+                        if (sq_paren_depth < 4) ++sq_paren_depth;
+                        else { sq_kind = 0; sq_paren_depth = 0; }
+                    } else if (c == ')') {
+                        if (sq_paren_depth > 1) --sq_paren_depth;
+                        else { sq_kind = 3; sq_paren_depth = 0; }
+                    } else if (!(is_ident(c) || c == ' ' || c == ',' || c == '+' ||
+                                 c == '-' || c == '*' || c == '/' || c == '.' || c == '^')) {
+                        sq_kind = 0;
+                        sq_paren_depth = 0;
+                    }
+                } else if (sq_kind == 3) {
+                    if (is_sq_prime_end(c)) {
+                        quote_ch = 0; quote_len = 0; quote_has_body = false; sq_kind = 0;
+                    } else {
+                        sq_kind = 0;
+                    }
+                } else if (sq_kind == 7) {
+                    if (c == 's' || c == 'S') {
+                        sq_kind = 4;
+                    } else if (is_sq_poss_end(c)) {
+                        /* Plural possessive after markdown/symbol (`**users**' files`). */
+                        quote_ch = 0; quote_len = 0; quote_has_body = false; sq_kind = 0;
+                    } else {
+                        sq_kind = 0;
+                    }
+                } else if (sq_kind == 4) {
+                    if (is_sq_poss_end(c)) {
+                        quote_ch = 0; quote_len = 0; quote_has_body = false; sq_kind = 0;
+                    } else {
+                        sq_kind = 0;
+                    }
+                } else if (sq_kind == 5) {
+                    if (is_ident(c)) sq_kind = 6;
+                    else sq_kind = 0;
+                } else if (sq_kind == 6) {
+                    if (is_ident(c)) {
+                        /* stay in Rust lifetime identifier */
+                    } else if (is_sq_rust_end(c)) {
+                        quote_ch = 0; quote_len = 0; quote_has_body = false; sq_kind = 0;
+                    } else {
+                        sq_kind = 0;
+                    }
+                }
+            }
+
             if (quote_ch != 0) {
-                if (quote_esc) {
-                    quote_esc = false;
-                } else if (c == '\\') {
-                    quote_esc = true;
-                } else if ((char)c == quote_ch) {
-                    quote_ch = 0;
+                empty_quote = 0;
+                if (quote_len == 3) {
+                    if (quote_esc) {
+                        quote_esc = false;
+                        quote_close_run = 0;
+                    } else if (c == '\\') {
+                        quote_esc = true;
+                        quote_close_run = 0;
+                    } else if ((char)c == quote_ch) {
+                        if (++quote_close_run == 3) {
+                            quote_ch = 0;
+                            quote_len = 0;
+                            quote_close_run = 0;
+                        }
+                    } else {
+                        quote_close_run = 0;
+                    }
+                } else {
+                    if (quote_esc) {
+                        quote_esc = false;
+                        quote_has_body = true;
+                    } else if (c == '\\') {
+                        quote_esc = true;
+                        quote_has_body = true;
+                    } else if ((char)c == quote_ch) {
+                        const char closed_ch = quote_ch;
+                        const bool was_empty = !quote_has_body;
+                        quote_ch = 0;
+                        quote_len = 0;
+                        quote_has_body = false;
+                        sq_kind = 0;
+                        if (was_empty) empty_quote = closed_ch;
+                    } else {
+                        quote_has_body = true;
+                    }
                 }
             } else if (c == '`') {
+                empty_quote = 0;
                 if (tick_run < 255) ++tick_run;
             } else {
+                const char prev_empty_q = empty_quote;
+                empty_quote = 0;
                 flush_ticks();
                 if (inline_ticks == 0) {
-                    if (c == '"') {
-                        /* Guard against inch marks (`5" wide`) while allowing normal double
-                         * quotes and Python/C++ string prefixes (`r"`, `f"`, `rf"`, `L"`, `u8"`). */
+                    if (c == '"' && prev_empty_q == '"') {
+                        /* Python triple-quoted `"""` opens a 3-quote literal (only closed by `"""`). */
+                        quote_ch = '"';
+                        quote_len = 3;
+                        quote_close_run = 0;
+                        quote_esc = false;
+                    } else if (c == '\'' && prev_empty_q == '\'') {
+                        /* Python triple-quoted `'''` opens a 3-quote literal (only closed by `'''`). */
+                        quote_ch = '\'';
+                        quote_len = 3;
+                        quote_close_run = 0;
+                        quote_esc = false;
+                    } else if (c == '"') {
+                        /* Guard against inch marks (`5" wide`) and repeated quotes (`""`) while
+                         * allowing normal double quotes and Python/C++ prefixes (`r"`, `L"`, `u8"`). */
                         const bool open_dq =
-                            (!is_ident(prev1) && prev1 != ')' && prev1 != ']') ||
-                            (is_cpp_dq_prefix1(prev1) && !is_ident(prev2)) ||
-                            (is_cpp_dq_prefix2(prev2, prev1) && !is_ident(prev3));
+                            prev1 != '"' &&
+                            ((!is_ident(prev1) && prev1 != ')' && prev1 != ']') ||
+                             (is_cpp_dq_prefix1(prev1) && !is_ident(prev2)) ||
+                             (is_cpp_dq_prefix2(prev2, prev1) && !is_ident(prev3)));
                         if (open_dq) {
                             quote_ch = '"';
+                            quote_len = 1;
                             quote_esc = false;
+                            quote_has_body = false;
                         }
                     } else if (c == '\'') {
                         /* Distinguish apostrophes/possessives (`it's`, `don't`, `José's`,
-                         * `` `count`'s ``, `(x+1)'s`) from single-quoted string literals. */
-                        const bool open_sq =
-                            (!is_ident(prev1) && prev1 != ')' && prev1 != ']' && prev1 != '`') ||
-                            (is_py_prefix1(prev1) && !is_ident(prev2)) ||
-                            (is_py_prefix2(prev2, prev1) && !is_ident(prev3));
-                        if (open_sq) {
+                         * `` `count`'s ``, `(x+1)'s`) and double primes (`y''(t)`) from
+                         * single-quoted string literals. */
+                        const bool py1 = is_py_prefix1(prev1) && !is_ident(prev2);
+                        const bool py2 = is_py_prefix2(prev2, prev1) && !is_ident(prev3);
+                        const bool non_ident = !is_ident(prev1) && prev1 != ')' &&
+                                               prev1 != ']' && prev1 != '`' && prev1 != '\'';
+                        if (non_ident || py1 || py2) {
                             quote_ch = '\'';
+                            quote_len = 1;
                             quote_esc = false;
+                            quote_has_body = false;
+                            sq_paren_depth = 0;
+                            if (py1 && !is_code_rhs_prefix(prev3, prev2)) sq_kind = 1;
+                            else if (prev1 == '&' || prev1 == '<') sq_kind = 5;
+                            else if (prev1 == '+' || prev1 == '*' || prev1 == '$' ||
+                                     prev1 == '"' || prev1 == '}' || prev1 == '>' ||
+                                     prev1 == '.') sq_kind = 7;
+                            else if (prev1 == ' ' &&
+                                     (prev2 == ',' || prev2 == ':' || prev2 == '+')) sq_kind = 11;
+                            else if (prev1 == ' ' || prev1 == '\t' || prev1 == '\n' ||
+                                     prev1 == '\r' || prev1 == '(') sq_kind = 10;
+                            else sq_kind = 0;
                         }
                     }
                 }
@@ -259,9 +480,12 @@ struct ThinkCloseLook {
 
     uint8_t       ticks = 0, tick_run = 0;
     char          quote = 0;
+    uint8_t       quote_len = 0, quote_run = 0;
     bool          esc = false;
-    bool          pending_sq = false;   /* saw `'` after ident byte; confirm next byte is !is_ident */
-    unsigned char prev_ch = '>';        /* last byte seen; starts at '>' (end of `</think>`) */
+    bool          pending_sq = false;      /* saw `'` candidate; confirm next byte is !is_ident */
+    bool          pending_sq_open = false; /* pending `'` started at opening-quote position */
+    bool          nested_sq = false;       /* consuming balanced `'word'` inside answer prose */
+    unsigned char prev_ch = '>';           /* last byte seen; starts at '>' (end of `</think>`) */
     bool          fence = false;
     bool          fence_fallback = false;
     char          fence_ch = 0;
@@ -273,13 +497,25 @@ struct ThinkCloseLook {
 
     /* Initialize from `ctx` right at `reasoning_close`. Checks `in_fence && saw_open_on_line`
      * BEFORE inline ticks/quotes so an unclosed quote/backtick inside a fenced block (e.g.
-     * Python triple-quoted `"""<think>foo</think>\nbar"""`) cannot shadow `in_fence`. */
-    Decision init(const ThinkCodeCtx& ctx) {
+     * Python triple-quoted `"""<think>foo</think>\nbar"""`) cannot shadow `in_fence`.
+     * When `skip_single_quote` is true (Layer 1 already confirmed the dedicated special close
+     * token), single-quote lookahead is skipped while backtick, double-quote, and fence guards
+     * remain active. */
+    Decision init(const ThinkCodeCtx& ctx, bool skip_single_quote = false) {
         *this = ThinkCloseLook{};
         const bool in_f = ctx.effective_in_fence();
         if (in_f && ctx.saw_open_on_line) return Decision::Literal;
         ticks = ctx.effective_inline_ticks();
-        quote = (ticks == 0) ? ctx.quote_ch : 0;
+        /* Treat completed math prime (`f'(x)`), possessive (`f's`), or Rust lifetime (`&'a`) right
+         * at `</think>` as already-closed non-quote tokens so they never trap tight closes. */
+        const bool completed_non_quote =
+            (ctx.quote_ch == '\'' && ctx.quote_len == 1 &&
+             (ctx.sq_kind == 3 || ctx.sq_kind == 4 || ctx.sq_kind == 6 ||
+              (ctx.sq_kind == 11 && ctx.sq_paren_depth == 6)));
+        const bool ignore_sq = skip_single_quote && ctx.quote_ch == '\'' && ctx.quote_len == 1;
+        quote = (ticks == 0 && !completed_non_quote && !ignore_sq) ? ctx.quote_ch : 0;
+        quote_len = (quote != 0) ? ctx.quote_len : 0;
+        quote_run = 0;
         esc   = false; /* never carry pre-`</think>` backslash across the close marker */
         fence = (ticks == 0 && quote == 0) ? in_f : false;
         fence_fallback = in_f;
@@ -293,8 +529,12 @@ struct ThinkCloseLook {
         ticks = 0;
         tick_run = 0;
         quote = 0;
+        quote_len = 0;
+        quote_run = 0;
         esc = false;
         pending_sq = false;
+        pending_sq_open = false;
+        nested_sq = false;
         fence = true;
         nl = 1;
         cr = (c == '\r');
@@ -320,27 +560,72 @@ struct ThinkCloseLook {
             return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
         }
         if (quote != 0) {
+            if (quote_len == 3) {
+                /* Triple-quoted string (`"""` / `'''`): only 3 consecutive quotes confirm Literal. */
+                if (c == '\n' || c == '\r') {
+                    prev_ch = c;
+                    return fence_fallback ? enter_fence_line1(c) : Decision::Close;
+                }
+                if (esc) {
+                    esc = false;
+                    quote_run = 0;
+                } else if (c == '\\') {
+                    esc = true;
+                    quote_run = 0;
+                } else if ((char)c == quote) {
+                    if (++quote_run == 3) return Decision::Literal;
+                } else {
+                    quote_run = 0;
+                }
+                prev_ch = c;
+                return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+            }
             /* Check pending single-quote candidate: if followed by an identifier byte (e.g.
-             * `Here's`, `It's`, `don't`), it was an English contraction, NOT a closing quote! */
+             * `Here's`, `don't`, `'static`, `'2x'`), it was a contraction or opening quote, NOT a
+             * close! When it started at an opening-quote position, consume the balanced `'...'`
+             * pair (`nested_sq`) so its closing `'` doesn't falsely trigger Literal either. */
             if (pending_sq) {
+                const bool was_open = pending_sq_open;
                 pending_sq = false;
+                pending_sq_open = false;
                 if (!ThinkCodeCtx::is_ident(c)) return Decision::Literal;
-                /* Contraction apostrophe: fall through to process `c` normally. */
+                if (was_open) nested_sq = true;
+                /* Contraction apostrophe or opening quote: fall through to process `c` normally. */
             }
             /* Newline ALWAYS ends the same-line quote guard (even after a trailing `\`). */
             if (c == '\n' || c == '\r') {
+                nested_sq = false;
                 prev_ch = c;
                 return fence_fallback ? enter_fence_line1(c) : Decision::Close;
+            }
+            if (nested_sq) {
+                if (esc) {
+                    esc = false;
+                } else if (c == '\\') {
+                    esc = true;
+                } else if (c == '\'') {
+                    nested_sq = false;
+                }
+                prev_ch = c;
+                return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
             }
             if (esc) {
                 esc = false;
             } else if (c == '\\') {
                 esc = true;
             } else if ((char)c == quote) {
-                if (quote == '\'' && ThinkCodeCtx::is_ident(prev_ch)) {
-                    pending_sq = true;
-                    prev_ch = c;
-                    return seen >= kThinkCloseLookMax ? Decision::Literal : Decision::Pending;
+                if (quote == '\'') {
+                    const bool is_open_pos =
+                        prev_ch == ' ' || prev_ch == '\t' ||
+                        prev_ch == '(' || prev_ch == '[' || prev_ch == '{';
+                    if (ThinkCodeCtx::is_ident(prev_ch) || prev_ch == '&' || prev_ch == '<' ||
+                        is_open_pos) {
+                        pending_sq = true;
+                        pending_sq_open = is_open_pos;
+                        prev_ch = c;
+                        /* Fail open if budget expires before confirming next byte is !is_ident. */
+                        return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                    }
                 }
                 return Decision::Literal;
             }
@@ -361,8 +646,10 @@ struct ThinkCloseLook {
         if (c == '\r' || c == '\n')
             return (f_phase >= 1 && f_run >= fence_len) ? Decision::Literal : Decision::Close;
         if (f_phase == 0) {
-            if (c == ' ' || c == '\t') {
+            if (c == ' ') {
                 if (++f_indent > 3) return Decision::Close;
+            } else if (c == '\t') {
+                return Decision::Close; /* CommonMark: leading tab is 4-space indent, not a fence */
             } else if ((char)c == fence_ch) {
                 f_phase = 1;
                 f_run = 1;

@@ -778,12 +778,13 @@ TEST(ttc_think_close_code_guard) {
 }
 
 /* 11. Neon P0-1 breaker: Detokenizer persistent `arm_floor_` across `pending_` holdback.
- *     When reasoning ends with `"\n\n"` + `</think>` and a longer stop string (`"<|im_end|>"`)
+ *     When reasoning ends with `"\n\n"` + `</think>` and a longer stop string (`"\n\n</think>STOP"`)
  *     keeps `"\n\n</think>"` in `pending_`, the NEXT token must NOT match `"\n\n"` BEFORE
  *     `</think>`! A later `"\n\n"` AFTER `</think>` MUST stop cleanly. */
 TEST(detokenizer_arm_floor_survives_pending_holdback) {
     auto v = make_qwen4_like_vocab(/*special_think_close=*/true);
-    Detokenizer d(v, { "\n\n", "<|im_end|>" }, /*render_special=*/false, { "<think>", "</think>" });
+    Detokenizer d(v, { "\n\n", "\n\n</think>STOP" }, /*render_special=*/false,
+                  { "<think>", "</think>" });
     d.track_think_close_token(kTokThinkClose);
     d.defer_stops_until_token(kTokThinkClose);
 
@@ -797,6 +798,9 @@ TEST(detokenizer_arm_floor_survives_pending_holdback) {
     for (int32_t t : ascii_bytes_as_tokens("done.\n\n")) push_tok(t);
     push_tok(kTokThinkClose);
     CHECK(!d.stopped());
+    /* Prove `"\n\n</think>"` is genuinely held in `pending_` as a proper prefix of `"\n\n</think>STOP"`. */
+    CHECK_EQ(emitted, std::string("done."));
+    CHECK(close_ends.empty());
     /* Next token "Hello" arrives while `"\n\n</think>"` is still in `pending_`: must NOT match
      * the pre-arm `"\n\n"`! */
     for (int32_t t : ascii_bytes_as_tokens("Hello world")) push_tok(t);
@@ -1017,6 +1021,726 @@ TEST(resolve_think_close_token_and_nontracking_detok_fallback) {
                  std::string("mention `</think>` here"));
         CHECK_EQ(j["choices"][0]["message"]["content"].get<std::string>(),
                  std::string("Answer."));
+    }
+}
+
+/* 15. Round-2 P1-1 & P2-1 breakers: math primes (`f'(x)`, `y''(t)`), single-letter & symbol
+ *     possessives (`f's`, `C++'s`, `**foo**'s`, `$x$'s`, `"x"'s`), Python triple quotes `"""`
+ *     before JSON, Rust lifetimes (`&'a T`, `<'static>`), and byte-48 contraction fail-open. */
+TEST(r2_p1_1_prose_primes_triple_quotes_rust_lifetimes) {
+    auto p = make_qwen_parser(/*starts_open=*/true);
+
+    /* Math primes (`f'(x)` with `'2x'` and `users'`, `y''(t)` with `'cos(t)'`). */
+    {
+        const ReplyMessage m1 = check_all_splits(
+            *p, "Since f'(x) = 2x, we are done.</think>The result is '2x'.");
+        CHECK_EQ(m1.reasoning, "Since f'(x) = 2x, we are done.");
+        CHECK_EQ(m1.content, "The result is '2x'.");
+
+        const ReplyMessage m2 = check_all_splits(
+            *p, "Since f'(x) = 2x, we are done.</think>The users' answer is 2x.");
+        CHECK_EQ(m2.reasoning, "Since f'(x) = 2x, we are done.");
+        CHECK_EQ(m2.content, "The users' answer is 2x.");
+
+        const ReplyMessage m3 = check_all_splits(
+            *p, "Since y''(t) = -y(t).</think>The solution is 'cos(t)'.");
+        CHECK_EQ(m3.reasoning, "Since y''(t) = -y(t).");
+        CHECK_EQ(m3.content, "The solution is 'cos(t)'.");
+    }
+    /* Python triple-quote `"""` in prose before JSON answer (and real `"""</think>"""` still guarded). */
+    {
+        const ReplyMessage m1 = check_all_splits(
+            *p, "In Python, use \"\"\" for docstrings.</think>{\"answer\": 42}");
+        CHECK_EQ(m1.reasoning, "In Python, use \"\"\" for docstrings.");
+        CHECK_EQ(m1.content, "{\"answer\": 42}");
+
+        const ReplyMessage m2 = check_all_splits(
+            *p, "s = \"\"\"<think>x</think>\"\"\"\n</think>{\"answer\": 42}");
+        CHECK_EQ(m2.reasoning, "s = \"\"\"<think>x</think>\"\"\"\n");
+        CHECK_EQ(m2.content, "{\"answer\": 42}");
+    }
+    /* Rust lifetimes (`&'a T`, `<'static>`) and symbol/single-letter possessives. */
+    {
+        const ReplyMessage m1 = check_all_splits(
+            *p, "In Rust, &'a str borrows data.</think>Use 'static.");
+        CHECK_EQ(m1.reasoning, "In Rust, &'a str borrows data.");
+        CHECK_EQ(m1.content, "Use 'static.");
+
+        const ReplyMessage m2 = check_all_splits(
+            *p, "Check **C++**'s model and r's value.</think>Use 'move'.");
+        CHECK_EQ(m2.reasoning, "Check **C++**'s model and r's value.");
+        CHECK_EQ(m2.content, "Use 'move'.");
+
+        const ReplyMessage m3 = check_all_splits(
+            *p, "Check $x$'s and \"x\"'s value.</think>Use 'ok'.");
+        CHECK_EQ(m3.reasoning, "Check $x$'s and \"x\"'s value.");
+        CHECK_EQ(m3.content, "Use 'ok'.");
+    }
+    /* Real Python raw regex `r'(?:</think>)'` MUST still be guarded! */
+    {
+        const ReplyMessage m = check_all_splits(
+            *p, "re.compile(r'(?:</think>)')\n</think>Safe.");
+        CHECK_EQ(m.reasoning, "re.compile(r'(?:</think>)')\n");
+        CHECK_EQ(m.content, "Safe.");
+    }
+    /* Round-2 P2-1: unclosed `'` before tight `</think>` with contraction apostrophe hitting exact
+     * byte 48 (`kThinkCloseLookMax`) must fail open (Close), not trap as Literal. */
+    {
+        /* 44 bytes of padding + "don" = 47 bytes, byte 48 is `'`, byte 49 is `t`. */
+        const std::string tail = std::string(44, 'a') + "don't trap.";
+        const ReplyMessage m = check_all_splits(
+            *p, "Unclosed 'foo </think>" + tail);
+        CHECK_EQ(m.reasoning, "Unclosed 'foo ");
+        CHECK_EQ(m.content, tail);
+    }
+}
+
+/* 16. Round-2 P1-2 breakers: forced close (`thinking_budget` / `DeferredThinkGrammar`) bypasses
+ *     Layer 2 even mid-span, and unclosed fence + tight `</think>` + code/quote answer closes cleanly. */
+TEST(r2_p1_2_forced_close_and_unclosed_fence_tight_answer) {
+    auto p = make_qwen_parser(/*starts_open=*/true);
+
+    /* Unclosed fence + tight `</think>` + answer starting with ```python / `result` / "42". */
+    {
+        const ReplyMessage m1 = check_all_splits(
+            *p, "```python\nx = 1\n</think>```python\ndef f(): return 42\n```");
+        CHECK_EQ(m1.reasoning, "```python\nx = 1\n");
+        CHECK_EQ(m1.content, "```python\ndef f(): return 42\n```");
+
+        const ReplyMessage m2 = check_all_splits(
+            *p, "```python\nx = 1\n</think>`result` is 42.");
+        CHECK_EQ(m2.reasoning, "```python\nx = 1\n");
+        CHECK_EQ(m2.content, "`result` is 42.");
+
+        const ReplyMessage m3 = check_all_splits(
+            *p, "```python\nx = 1\n</think>\"42\" is the answer.");
+        CHECK_EQ(m3.reasoning, "```python\nx = 1\n");
+        CHECK_EQ(m3.content, "\"42\" is the answer.");
+    }
+    /* Forced close via `mark_think_close_end(off, forced=true)` mid-backtick / mid-quote! */
+    {
+        const std::string reply = "Let's inspect `extract_prose</think>Use `extract_prose()` now.";
+        const size_t pos = reply.find("</think>");
+        REQUIRE(pos != std::string::npos);
+        for (size_t step : { (size_t)1, (size_t)3, reply.size() }) {
+            auto s = p->open();
+            s->set_think_close_token_gate(true);
+            s->mark_think_close_end(pos + 8, /*forced=*/true);
+            for (size_t i = 0; i < reply.size(); i += step)
+                s->feed(std::string_view(reply).substr(i, std::min(step, reply.size() - i)), nullptr);
+            s->finish(nullptr);
+            CHECK(!s->in_reasoning());
+            CHECK_EQ(s->message().reasoning, "Let's inspect `extract_prose");
+            CHECK_EQ(s->message().content, "Use `extract_prose()` now.");
+        }
+    }
+    /* Multi-token `DeferredThinkGrammar` parity via `set_think_close_code_guard(false)`. */
+    {
+        const std::string reply = "Say \"hi</think>{\"ok\": true}";
+        auto s = p->open();
+        s->set_think_close_code_guard(false);
+        s->feed(reply, nullptr);
+        s->finish(nullptr);
+        CHECK_EQ(s->message().reasoning, "Say \"hi");
+        CHECK_EQ(s->message().content, "{\"ok\": true}");
+    }
+    /* End-to-end Server test with `thinking_budget: 2` forcing close mid-backtick! */
+    {
+        auto v = make_qwen4_like_vocab(/*special_think_close=*/true);
+        TokenizerBridge tb(v);
+        PreservingChatTemplate tmpl;
+        tmpl.think_open = "<think>";
+        tmpl.think_close = "</think>";
+        tmpl.think_starts_open = true;
+        tmpl.preserved = { "<think>", "</think>" };
+        tmpl.real_parser = std::make_shared<ReplyParserBridge>(make_qwen_parser(/*starts_open=*/true));
+        TokenScheduler sched;
+        Deps deps;
+        deps.sched = &sched;
+        deps.tok   = &tb;
+        deps.chat  = &tmpl;
+        ServerOptions opt;
+        opt.model_id = "qwen4-budget";
+        opt.max_seqs = 4;
+        opt.max_ctx  = 4096;
+        Server srv(deps, opt);
+
+        /* 2 reasoning tokens (`a`, `` ` ``), then budget forces `</think>`, then answer has `` ` ``! */
+        std::vector<int32_t> toks = ascii_bytes_as_tokens("a`");
+        toks.push_back(kTokThinkClose);
+        auto ans = ascii_bytes_as_tokens("Use `ok` now.");
+        toks.insert(toks.end(), ans.begin(), ans.end());
+        sched.reply_tokens = toks;
+
+        HttpResponse res = srv.router().call(
+            "POST", "/v1/chat/completions",
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":256,"thinking_budget":2})");
+        sched.join_all();
+        REQUIRE_EQ(res.status, 200);
+        json j = json::parse(res.body);
+        CHECK_EQ(j["choices"][0]["message"]["reasoning_content"].get<std::string>(),
+                 std::string("a`"));
+        CHECK_EQ(j["choices"][0]["message"]["content"].get<std::string>(),
+                 std::string("Use `ok` now."));
+    }
+}
+
+/* 17. Round-2 P1-3 breaker: Inkling 2 framed format (`message_open` + `content_open`) resolves
+ *     pending `St::ThinkCloseLook` when `<|message_model|><|content_text|>` arrives without
+ *     swallowing the answer or leaking `open_answers`. */
+TEST(r2_p1_3_inkling2_framed_header_resolves_tlook) {
+    ChatFormat f;
+    f.name                = "inkling2_test";
+    f.message_open        = "<|message_model|>";
+    f.reasoning_open      = "<|content_thinking|>";
+    f.reasoning_close     = "<|end_message|>";
+    f.content_open        = "<|content_text|>";
+    f.content_close       = "<|end_message|>";
+    f.reasoning_in_prompt = ChatThink::Never;
+    f.reasoning_anywhere  = true;
+    auto p = rad_chattest::make_parser(f, "");
+
+    /* Unclosed backtick right before `<|end_message|>`, followed immediately by answer header and
+     * inline backtick in the answer: framed header proves thinking ended! */
+    const std::string reply =
+        "<|message_model|><|content_thinking|>Inspect `foo<|end_message|>"
+        "<|message_model|><|content_text|>Use `bar` here.<|end_message|>";
+    const ReplyMessage m = check_all_splits(*p, reply);
+    CHECK_EQ(m.reasoning, "Inspect `foo");
+    CHECK_EQ(m.content, "Use `bar` here.");
+}
+
+/* 18. Round-2 P1-4 breaker: `ttc_strip_think` / `ttc_has_closed_think` must skip `<think>` and
+ *     `</think>` inside multi-line closed fenced code blocks while never trapping on unclosed fences. */
+TEST(r2_p1_4_ttc_fenced_code_blocks) {
+    const std::string ex1 = "```xml\n<think>\nhello\n```\nFinal answer.";
+    CHECK_EQ(ttc_strip_think(ex1), ex1);
+    CHECK(ttc_has_closed_think(ex1));
+
+    const std::string ex2 = "```python\n# Strip <think> blocks\nprint(1)\n```\nDone.";
+    CHECK_EQ(ttc_strip_think(ex2), ex2);
+    CHECK(ttc_has_closed_think(ex2));
+
+    const std::string ex3 = "```xml\n<think>\nstep 1\n</think>\nAnswer: 42\n```\nDone.";
+    CHECK_EQ(ttc_strip_think(ex3), ex3);
+    CHECK(ttc_has_closed_think(ex3));
+
+    const std::string ex4 = "<think>ok</think>\n```xml\n<think>\nexample\n```\n";
+    CHECK(ttc_has_closed_think(ex4));
+    CHECK_EQ(ttc_strip_think(ex4), std::string("\n```xml\n<think>\nexample\n```\n"));
+
+    /* Multi-line fenced example inside real `<think>...</think>`. */
+    CHECK_EQ(ttc_strip_think("<think>plan\n```xml\n<think>\nstep 1\n</think>\nAnswer: 42\n```\n</think>Real."),
+             std::string("Real."));
+
+    /* Unclosed fence inside `<think>` must NOT trap genuine `</think>`! */
+    CHECK_EQ(ttc_strip_think("<think>```python\nx = 1\n</think>Real."),
+             std::string("Real."));
+}
+
+/* 19. Round-2 P1-5 breaker: assistant prefill (`continue_final_message`) inside `<think>` with
+ *     literal `` `</think>` `` must stay in reasoning in both `ReplyParser::reasoning()` and `ReplyStream`. */
+TEST(r2_p1_5_prefill_tail_guards_literal_think_close) {
+    ChatFormat f;
+    f.name                = "qwen_prefill_test";
+    f.reasoning_open      = "<think>\n";
+    f.reasoning_close     = "</think>\n\n";
+    f.reasoning_in_prompt = ChatThink::FromPrompt;
+    const std::string prompt = "<|im_start|>assistant\n<think>\nWe match `<think>.*?</think>` cleanly. ";
+    auto p = rad_chattest::make_parser(f, prompt);
+
+    /* `ReplyParser::reasoning().starts_open` must stay true (not fooled by `` `</think>` `` in tail). */
+    const ReasoningMarkers rm = p->reasoning();
+    CHECK(rm.starts_open);
+
+    /* Generated continuation finishes thinking and writes the final answer. */
+    const std::string reply = "Now emit answer.\n</think>\n\nDone.";
+    const ReplyMessage m = check_all_splits(*p, reply);
+    CHECK_EQ(m.reasoning, "We match `<think>.*?</think>` cleanly. Now emit answer.\n");
+    CHECK_EQ(m.content, "Done.");
+
+    /* Thinking-off prefill `<think>\n\n</think>\n\n` still closes cleanly (`starts_open == false`). */
+    auto p_off = rad_chattest::make_parser(f, "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    CHECK(!p_off->reasoning().starts_open);
+}
+
+/* 20. Round-2 P1-6 & Detokenizer edge-case breakers:
+ *     - `RAD_TT_USER_DEFINED` token with `kDecBpeSuffix` (`</w>`) trims trailing space on close offset
+ *     - Invalid UTF-8 byte expansion (`0xC3` -> 3-byte U+FFFD) before `think_close_token_` keeps offset exact
+ *     - `Detokenizer::flush()` releases a stop-prefix-held `think_close_token_` at EOF with exact offset. */
+TEST(r2_p1_6_bpe_suffix_utf8_expansion_and_flush_close_ends) {
+    /* 1. kDecBpeSuffix `</w>` on RAD_TT_USER_DEFINED `</think></w>`. */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.ignore_merges = true;
+        vb.bos = 1; vb.eos = 2; vb.unk = 0;
+        vb.tokens = { "<unk>", "<bos>", "<eos>", "ok</w>", "</think></w>", "ans</w>" };
+        vb.types  = { RAD_TT_UNKNOWN, RAD_TT_CONTROL, RAD_TT_CONTROL,
+                      RAD_TT_NORMAL, RAD_TT_USER_DEFINED, RAD_TT_NORMAL };
+        VocabStep eow;
+        eow.kind = RAD_PRE_END_OF_WORD;
+        eow.arg0 = "</w>";
+        vb.steps.push_back(eow);
+        VocabStep st;
+        st.kind  = RAD_DEC_REPLACE;
+        st.flags = kDecBpeSuffix;
+        st.arg0  = "</w>";
+        st.arg1  = " ";
+        vb.steps.push_back(st);
+        auto v = std::make_shared<Vocab>();
+        REQUIRE_OK(v->load(std::move(vb)));
+
+        TokenizerBridge tb(v);
+        CHECK_EQ(resolve_think_close_token(&tb, "</think>"), 4);
+
+        Detokenizer d(v, {}, /*render_special=*/false, { "</think>" });
+        d.track_think_close_token(4);
+        std::string text;
+        std::vector<size_t> ends;
+        text += d.push(3); d.take_think_close_ends(&ends);
+        text += d.push(4); d.take_think_close_ends(&ends);
+        text += d.push(5); d.take_think_close_ends(&ends);
+        text += d.flush(); d.take_think_close_ends(&ends);
+        REQUIRE_EQ(ends.size(), (size_t)1);
+        /* `text` is "ok </think> ans"; close-end must point right after `</think>` (before `" ans"`). */
+        CHECK_EQ(text.substr(0, ends[0]), std::string("ok </think>"));
+        CHECK(ends[0] >= 8);
+        CHECK_EQ(text.substr(ends[0] - 8, 8), std::string("</think>"));
+    }
+    /* 2. Invalid UTF-8 byte expansion (`0xC3` -> U+FFFD, +2 bytes) before `think_close_token_`. */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.bos = 1; vb.eos = 2; vb.unk = 0;
+        vb.tokens = { "<unk>", "<bos>", "<eos>", "<0xC3>", "</think>", "ok" };
+        vb.types  = { RAD_TT_UNKNOWN, RAD_TT_CONTROL, RAD_TT_CONTROL,
+                      RAD_TT_BYTE, RAD_TT_CONTROL, RAD_TT_NORMAL };
+        auto v = std::make_shared<Vocab>();
+        REQUIRE_OK(v->load(std::move(vb)));
+
+        Detokenizer d(v, { "</think>STOP" }, /*render_special=*/false, { "</think>" });
+        d.track_think_close_token(4);
+        std::string text;
+        std::vector<size_t> ends;
+        text += d.push(3); d.take_think_close_ends(&ends); /* lone 0xC3 held as incomplete UTF-8 */
+        text += d.push(4); d.take_think_close_ends(&ends); /* `</think>` held as stop prefix! */
+        CHECK(ends.empty());
+        /* 3. Flush at EOF releases both U+FFFD (3 bytes) and `</think>` (8 bytes) = offset 11! */
+        text += d.flush(); d.take_think_close_ends(&ends);
+        REQUIRE_EQ(ends.size(), (size_t)1);
+        CHECK_EQ(text, std::string("\xEF\xBF\xBD</think>"));
+        CHECK_EQ(ends[0], text.size());
+    }
+}
+
+/* 21. Round-2B P1-1 breakers: Hermes/Ricursive and Inkling 2 framed/envelope tool calls right
+ *     after tight `</think>` while `St::ThinkCloseLook` is active! */
+TEST(r2b_p1_1_hermes_and_inkling2_envelope_tool_calls_under_tlook) {
+    const json weather_tools = json::parse(R"([
+        {"type":"function","function":{"name":"weather","parameters":{
+            "type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
+        {"type":"function","function":{"name":"ls","parameters":{
+            "type":"object","properties":{"dir":{"type":"string"}},"required":["dir"]}}}
+    ])");
+
+    /* 1. Hermes / Ricursive (`name_prefix = "<tool_call>"`, `object_args_key = "arguments"`). */
+    {
+        ChatFormat f;
+        f.name                = "hermes_r2b_test";
+        f.reasoning_open      = "<think>";
+        f.reasoning_close     = "</think>";
+        f.reasoning_in_prompt = ChatThink::Always;
+        f.reasoning_breaks    = { "<tool_call>" };
+        f.name_prefix         = "<tool_call>";
+        f.call_end            = "</tool_call>";
+        f.args_form           = ChatArgs::Object;
+        f.object_args_key     = "arguments";
+        auto p = rad_chattest::make_parser(f, "", &weather_tools);
+        REQUIRE(p != nullptr);
+
+        /* Unclosed backtick before tight `</think><tool_call>{...}` -> parses tool call cleanly! */
+        {
+            const std::string reply =
+                "Check `foo</think><tool_call>{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>";
+            const ReplyMessage m = check_all_splits(*p, reply);
+            CHECK_EQ(m.reasoning, "Check `foo");
+            REQUIRE_EQ(m.calls.size(), (size_t)1);
+            CHECK_EQ(m.calls[0].name, "weather");
+            CHECK_EQ(m.calls[0].arguments, "{\"city\":\"Paris\"}");
+        }
+        /* Unclosed `"` before tight `</think><tool_call>{...}` -> does NOT swallow call! */
+        {
+            const std::string reply =
+                "Say \"hi</think><tool_call>{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>";
+            const ReplyMessage m = check_all_splits(*p, reply);
+            CHECK_EQ(m.reasoning, "Say \"hi");
+            REQUIRE_EQ(m.calls.size(), (size_t)1);
+            CHECK_EQ(m.calls[0].name, "weather");
+            CHECK_EQ(m.calls[0].arguments, "{\"city\":\"Paris\"}");
+        }
+        /* Literal `` `</think><tool_call>` `` inside backticks STILL stays reasoning! */
+        {
+            const std::string reply =
+                "Example `</think><tool_call>` here.\n</think>Done.";
+            const ReplyMessage m = check_all_splits(*p, reply);
+            CHECK_EQ(m.reasoning, "Example `</think><tool_call>` here.\n");
+            CHECK_EQ(m.content, "Done.");
+            CHECK(m.calls.empty());
+        }
+    }
+
+    /* 2. Inkling 2 (`message_open == name_prefix = "<|message_model|>"`, `call_open = ""`). */
+    {
+        ChatFormat f;
+        f.name                = "inkling2_r2b_tool_test";
+        f.message_open        = "<|message_model|>";
+        f.reasoning_open      = "<|content_thinking|>";
+        f.reasoning_close     = "<|end_message|>";
+        f.content_open        = "<|content_text|>";
+        f.content_close       = "<|end_message|>";
+        f.name_prefix         = "<|message_model|>";
+        f.name_suffix         = "<|content_invoke_tool_json|>";
+        f.call_end            = "<|end_message|>";
+        f.args_form           = ChatArgs::Object;
+        f.object_args_key     = "args";
+        f.reasoning_in_prompt = ChatThink::Never;
+        f.reasoning_anywhere  = true;
+        auto p = rad_chattest::make_parser(f, "", &weather_tools);
+        REQUIRE(p != nullptr);
+
+        /* Unclosed backtick -> tool call args unwrapped cleanly (NOT raw envelope!). */
+        {
+            const std::string reply =
+                "<|message_model|><|content_thinking|>Inspect `foo<|end_message|>"
+                "<|message_model|>ls<|content_invoke_tool_json|>"
+                "{\"name\":\"ls\",\"args\":{\"dir\":\".\"}}<|end_message|>";
+            const ReplyMessage m = check_all_splits(*p, reply);
+            CHECK_EQ(m.reasoning, "Inspect `foo");
+            REQUIRE_EQ(m.calls.size(), (size_t)1);
+            CHECK_EQ(m.calls[0].name, "ls");
+            CHECK_EQ(m.calls[0].arguments, "{\"dir\":\".\"}");
+        }
+        /* Unclosed `"` -> tool call NOT swallowed into reasoning! */
+        {
+            const std::string reply =
+                "<|message_model|><|content_thinking|>Say \"hi<|end_message|>"
+                "<|message_model|>ls<|content_invoke_tool_json|>"
+                "{\"name\":\"ls\",\"args\":{\"dir\":\".\"}}<|end_message|>";
+            const ReplyMessage m = check_all_splits(*p, reply);
+            CHECK_EQ(m.reasoning, "Say \"hi");
+            REQUIRE_EQ(m.calls.size(), (size_t)1);
+            CHECK_EQ(m.calls[0].name, "ls");
+            CHECK_EQ(m.calls[0].arguments, "{\"dir\":\".\"}");
+        }
+    }
+}
+
+/* 22. Round-2B P1-2 breaker: `ttc_strip_think` / `ttc_has_closed_think` must NOT misattribute a
+ *     fenced code block in the final answer to an unclosed fence inside `<think>`. */
+TEST(r2b_p1_2_ttc_unclosed_think_fence_with_answer_code_block) {
+    /* Explicit `<think>` + unclosed python fence + genuine `</think>` + answer python fence. */
+    const std::string a =
+        "<think>```python\nx = 1\n</think>\n\n```python\ndef f(): return 42\n```";
+    CHECK(ttc_has_closed_think(a));
+    CHECK_EQ(ttc_strip_think(a), std::string("\n\n```python\ndef f(): return 42\n```"));
+
+    /* Bare ``` fence in answer (no info string) must also not trap `</think>`. */
+    const std::string a_bare =
+        "<think>```\nx = 1\n</think>\n\n```\ndef f(): return 42\n```";
+    CHECK(ttc_has_closed_think(a_bare));
+    CHECK_EQ(ttc_strip_think(a_bare), std::string("\n\n```\ndef f(): return 42\n```"));
+
+    /* Implicit open `<think>` + unclosed fence + `</think>` + answer code block. */
+    const std::string b =
+        "```python\nx = 1\n</think>\n\n```python\ndef f(): return 42\n```";
+    CHECK_EQ(ttc_strip_think(b), std::string("\n\n```python\ndef f(): return 42\n```"));
+
+    /* Multi-line fenced example WITHOUT `<think>` inside `<think>...</think>` STILL guarded! */
+    const std::string c =
+        "<think>Example:\n```\nfoo\n</think>\nbar\n```\n</think>Real.";
+    CHECK(ttc_has_closed_think(c));
+    CHECK_EQ(ttc_strip_think(c), std::string("Real."));
+}
+
+/* 23. Round-2B P1-4 breakers: `nested_sq`, bare/nested/exponentiated/end-of-line math primes,
+ *     general Rust lifetimes, plural markdown possessives, AND zero regression on valid Python
+ *     single-quoted strings (`s = f'(1) </think>'`, `pat = r's </think>'`). */
+TEST(r2b_p1_4_nested_sq_and_python_string_no_regression) {
+    auto p = make_qwen_parser(/*starts_open=*/true);
+
+    /* Previously trapped tight closes with single-quoted answers: ALL must close cleanly! */
+    const std::pair<std::string, std::string> must_close[] = {
+        { "Compute f' = 2x.",               "The result is '2x'." },
+        { "We found f'(x)",                 "The result is '2x'." },
+        { "Since f'(g(x)) = 1.",            "The result is '1'." },
+        { "Thus f'(x)^2 = 4.",              "The result is '4'." },
+        { "Requires T: 'static bound.",     "Use 'Box'." },
+        { "Signature Foo<'a, 'b>.",         "Return 'ok'." },
+        { "Check **users**' files.",        "Use 'ok'." },
+    };
+    for (const auto& [r, c] : must_close) {
+        const ReplyMessage m = check_all_splits(*p, r + "</think>" + c);
+        CHECK_EQ(m.reasoning, r);
+        CHECK_EQ(m.content, c);
+    }
+
+    /* Valid Python single-quoted strings containing `</think>` MUST still be guarded! */
+    const std::pair<std::string, std::string> must_guard[] = {
+        { "s = f'(1) </think>'\n",          "Real." },
+        { "pat = r's </think>'\n",          "Real." },
+        { "pat = f's: </think>'\n",         "Real." },
+        { "re.compile(r's </think>')\n",    "Real." },
+        { "d = {'k': 'foo </think>'}\n",    "Real." },
+        { "s = {f'(1) </think>'}\n",        "Real." },
+        { "re.sub(r'x', 'foo </think>')\n", "Real." },
+        { "return r'<think>.*?</think>'\n", "Real." },
+        { "return r'\\s*</think>'\n",       "Real." },
+        { "return r' \\s*</think>'\n",      "Real." },
+        { "return f' <think>{x}</think>'\n","Real." },
+        { "```python\nre.sub(\n    r'\\s*</think>',\n    '',\n    text,\n)\n```\n", "Real." },
+    };
+    for (const auto& [r, c] : must_guard) {
+        const ReplyMessage m = check_all_splits(*p, r + "</think>" + c);
+        CHECK_EQ(m.reasoning, r);
+        CHECK_EQ(m.content, c);
+    }
+    /* TTC also guards prose `r'<think>.*?</think>'`! */
+    CHECK_EQ(ttc_strip_think("<think>Use r'<think>.*?</think>' to strip.\n</think>Real."),
+             std::string("Real."));
+}
+
+/* 24. Round-2B P1-3 breaker: eager non-lazy constrained grammar (`!grammar.empty() &&
+ *     !grammar_lazy && !grammar_defer_think`) disables Layer 1/2 guards so byte-level
+ *     `until_pattern` GBNF never traps constrained JSON output inside `reasoning_content`. */
+TEST(r2b_p1_3_eager_constrained_grammar_never_traps_json) {
+    auto v = make_qwen4_like_vocab(/*special_think_close=*/true);
+    TokenizerBridge tb(v);
+    PreservingChatTemplate tmpl;
+    tmpl.think_open = "<think>";
+    tmpl.think_close = "</think>";
+    tmpl.think_starts_open = true;
+    tmpl.preserved = { "<think>", "</think>" };
+    tmpl.real_parser = std::make_shared<ReplyParserBridge>(make_qwen_parser(/*starts_open=*/true));
+    TokenScheduler sched;
+    Deps deps;
+    deps.sched = &sched;
+    deps.tok   = &tb;
+    deps.chat  = &tmpl;
+    ServerOptions opt;
+    opt.model_id = "qwen4-eager";
+    opt.max_seqs = 4;
+    opt.max_ctx  = 4096;
+#ifdef RAD_OMNI_ONLY
+    opt.defer_think_grammar = false; /* force eager GBNF mode */
+#endif
+    Server srv(deps, opt);
+
+    /* Unclosed `"` + BPE-spelled `</think>` (as byte-level GBNF allows!) + constrained JSON! */
+    sched.reply_tokens = ascii_bytes_as_tokens("Say \"hi</think>{\"answer\":42}");
+
+    /* Test both blocking and streaming with explicit GBNF grammar! */
+    const std::string body =
+        R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":256,)"
+        R"("grammar":"root ::= .* \"</think>\" \"{\\\"answer\\\":42}\""})";
+    {
+        HttpResponse res = srv.router().call("POST", "/v1/chat/completions", body);
+        sched.join_all();
+        REQUIRE_EQ(res.status, 200);
+        json j = json::parse(res.body);
+        CHECK_EQ(j["choices"][0]["message"]["reasoning_content"].get<std::string>(),
+                 std::string("Say \"hi"));
+        CHECK_EQ(j["choices"][0]["message"]["content"].get<std::string>(),
+                 std::string("{\"answer\":42}"));
+    }
+    {
+        const std::string sbody =
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":256,"stream":true,)"
+            R"("grammar":"root ::= .* \"</think>\" \"{\\\"answer\\\":42}\""})";
+        HttpResponse res = srv.router().call("POST", "/v1/chat/completions", sbody);
+        std::string raw, chunk;
+        for (int k = 0; k < 64 && res.next; ++k) {
+            chunk.clear();
+            const bool more = res.next(chunk);
+            raw += chunk;
+            if (!more) break;
+        }
+        if (res.on_close) res.on_close(true);
+        sched.join_all();
+        REQUIRE_EQ(res.status, 200);
+        std::string sr, sc;
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            size_t nl = raw.find('\n', pos);
+            if (nl == std::string::npos) nl = raw.size();
+            std::string line = raw.substr(pos, nl - pos);
+            pos = nl + 1;
+            if (line.rfind("data: ", 0) == 0 && line != "data: [DONE]") {
+                json j = json::parse(line.substr(6));
+                const auto& d = j["choices"][0]["delta"];
+                if (d.contains("reasoning_content") && d["reasoning_content"].is_string())
+                    sr += d["reasoning_content"].get<std::string>();
+                if (d.contains("content") && d["content"].is_string())
+                    sc += d["content"].get<std::string>();
+            }
+        }
+        CHECK_EQ(sr, std::string("Say \"hi"));
+        CHECK_EQ(sc, std::string("{\"answer\":42}"));
+    }
+}
+
+/* 25. Round-2C Dual Audit (Opus 5.5 Max + Neon XHigh) 14x8 = 112-pair matrix breaker:
+ *     Every realistic math/LaTeX/Rust/possessive last-reasoning line paired with every realistic
+ *     derivative/possessive/lifetime first-answer line MUST produce ZERO false traps on BOTH
+ *     single-token gated AND multi-token ungated models! */
+TEST(r2c_p1_math_latex_rust_14x8_matrix_zero_traps) {
+    auto p = make_qwen_parser(/*starts_open=*/true);
+
+    const std::string reasonings[] = {
+        "So $f'(x)$ is positive.",
+        "We compute $f'$ here.",
+        "Check \\frac{f'(x)}{g(x)} now.",
+        "Note $u' = 2x$ holds.",
+        "Set $b' = 3$ and solve.",
+        "Since f'(x)\\geq 0 holds.",
+        "Check Vec<T>'s capacity.",
+        "Back in the '90s we used C.",
+        "Compute f' = 2x.",
+        "Thus $|f'(x)| < 1$ holds.",
+        "Since f'(x)>0 we finish.",
+        "Requires T: 'static bound.",
+        "Signature Foo<'a, 'b>.",
+        "Check $f'(x) = 2x$ done.",
+    };
+    const std::string answers[] = {
+        "Since $f'(x) > 0$, f increases.",
+        "So f'(1) = 2.",
+        "The users' data is safe.",
+        "Check `x`'s value.",
+        "Use &'a str.",
+        "Return Foo<'a, 'b>.",
+        "So f' = 2x.",
+        "The result is '2x'.",
+    };
+
+    /* 1. Single-token gated (Layer 1 confirmed special close token): 0/112 traps! */
+    for (const std::string& r : reasonings) {
+        for (const std::string& a : answers) {
+            const std::string reply = r + "</think>" + a;
+            const std::vector<size_t> ends = { r.size() + 8 };
+            const ReplyMessage m = check_all_splits(*p, reply, &ends);
+            CHECK_EQ(m.reasoning, r);
+            CHECK_EQ(m.content, a);
+        }
+    }
+    /* 2. Multi-token ungated (Layer 2 only): 0/112 traps! */
+    for (const std::string& r : reasonings) {
+        for (const std::string& a : answers) {
+            const std::string reply = r + "</think>" + a;
+            const ReplyMessage m = check_all_splits(*p, reply);
+            CHECK_EQ(m.reasoning, r);
+            CHECK_EQ(m.content, a);
+        }
+    }
+    /* 3. Layer 1 + Layer 2 backtick/double-quote/fence guards STILL guard hallucinated special tokens! */
+    {
+        const std::string reply = "Write `</think>` and \"</think>\" here.</think>Safe.";
+        const size_t p1 = reply.find("</think>");
+        const size_t p2 = reply.find("</think>", p1 + 8);
+        const size_t p3 = reply.rfind("</think>");
+        const std::vector<size_t> ends = { p1 + 8, p2 + 8, p3 + 8 };
+        const ReplyMessage m = check_all_splits(*p, reply, &ends);
+        CHECK_EQ(m.reasoning, "Write `</think>` and \"</think>\" here.");
+        CHECK_EQ(m.content, "Safe.");
+    }
+    /* 4. Explicit `skip_sq` proof (Opus R2E): `g(x) = f'(x) + 1.` leaves single quote open due to
+     *    `= f'` RHS guard, so gated single-token close MUST succeed via `skip_sq`! */
+    {
+        const std::string r = "g(x) = f'(x) + 1.";
+        const std::string a = "At x=1 we have f'(x) = 2.";
+        const std::string reply = r + "</think>" + a;
+        const std::vector<size_t> ends = { r.size() + 8 };
+        const ReplyMessage m = check_all_splits(*p, reply, &ends);
+        CHECK_EQ(m.reasoning, r);
+        CHECK_EQ(m.content, a);
+    }
+    /* 5. Ungated bare prime comparisons (`f'=0`, `f'<0`, `f' < 0`, `f'>0`, `f',`) close cleanly
+     *    while `return r'</think>'` and `return r'<think>...'` stay guarded! */
+    {
+        const std::string ans = "At x=1 we have f'(x)=0.";
+        for (const std::string& r : {
+                std::string("Setting f'=0 gives x=1."),
+                std::string("Where f'<0 on (0,1)."),
+                std::string("Where f' < 0 on (0,1)."),
+                std::string("Where f'<=0 on (0,1)."),
+                std::string("Where f'>0 on (1,2)."),
+                std::string("Given f', we integrate."),
+            }) {
+            const ReplyMessage m = check_all_splits(*p, r + "</think>" + ans);
+            CHECK_EQ(m.reasoning, r);
+            CHECK_EQ(m.content, ans);
+        }
+        const ReplyMessage m_close_tag = check_all_splits(
+            *p, "return r'</think>'\n</think>Safe.");
+        CHECK_EQ(m_close_tag.reasoning, "return r'</think>'\n");
+        CHECK_EQ(m_close_tag.content, "Safe.");
+    }
+}
+
+/* 26. Round-2E Opus breaker: Muse Glimmer multi-control-token channel close
+ *     (`<|eom|><|start|>assistant to=user<|message|>`) MUST bypass Layer 2 both without tools
+ *     and with tools (`think_hold_on == true`), so tight math/prime reasoning never traps the
+ *     answer or trips `tool_handoff_at()`. */
+TEST(r2e_muse_protocol_channel_close_never_traps) {
+    ChatFormat f;
+    f.name                = "muse_r2e_test";
+    f.reasoning_open      = "to=self<|message|>";
+    f.reasoning_close     = "<|eom|><|start|>assistant to=user<|message|>";
+    f.reasoning_breaks    = { "<atem:function_calls>" };
+    f.reasoning_in_prompt = ChatThink::Never;
+    f.content_open        = "to=user<|message|>";
+    f.section_open        = "<atem:function_calls>";
+    f.section_close       = "</atem:function_calls>";
+    f.call_open           = "<atem:invoke ";
+    f.name_prefix         = "name=\"";
+    f.name_suffix         = "\">";
+    f.call_end            = "</atem:invoke>";
+    f.arg_prefix          = "<atem:parameter name=\"";
+    f.arg_name_suffix     = "\">";
+    f.arg_value_suffix    = "</atem:parameter>";
+    f.string_value        = ChatValue::Raw;
+    f.other_value         = ChatValue::Json;
+    f.value_newlines      = true;
+
+    const std::pair<std::string, std::string> cases[] = {
+        { "Setting f'=0 gives x=1.",      "At x=1 we have f'(x)=0." },
+        { "g(x) = f'(x) + 1.",            "The derivative is $f'(x) = 3x^2$." },
+        { "Check `unclosed backtick",     "Use `ok` here." },
+    };
+
+    /* 1. Without tools. */
+    {
+        auto p = rad_chattest::make_parser(f, "");
+        REQUIRE(p != nullptr);
+        for (const auto& [r, a] : cases) {
+            const ReplyMessage m = check_all_splits(*p, f.reasoning_open + r + f.reasoning_close + a);
+            CHECK_EQ(m.reasoning, r);
+            CHECK_EQ(m.content, a);
+        }
+    }
+    /* 2. With tools (`think_hold_on == true` -> must NOT trigger `tool_handoff_at()` drop!). */
+    {
+        const json tools = json::parse(R"([{
+            "type":"function","function":{"name":"read","parameters":{
+                "type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}
+        }])");
+        auto p = rad_chattest::make_parser(f, "", &tools);
+        REQUIRE(p != nullptr);
+        for (const auto& [r, a] : cases) {
+            const ReplyMessage m = check_all_splits(*p, f.reasoning_open + r + f.reasoning_close + a);
+            CHECK_EQ(m.reasoning, r);
+            CHECK_EQ(m.content, a);
+        }
     }
 }
 

@@ -189,9 +189,12 @@ public:
     /* Optional token-ID gating for single-token `reasoning_close` markers (e.g. Qwen4 `</think>`
      * token 248069). When enabled, a `reasoning_close` match in the generated reply closes the
      * reasoning block only if its raw-reply byte-end offset was registered via
-     * `mark_think_close_end()`; ordinary BPE sub-tokens spelling `</think>` stay reasoning text. */
+     * `mark_think_close_end()`; ordinary BPE sub-tokens spelling `</think>` stay reasoning text.
+     * Passing `forced = true` marks a sampler/grammar-forced close (e.g. `thinking_budget` or
+     * `DeferredThinkGrammar`) that bypasses Layer 2 code-span/quote/fence lookahead. */
     void set_think_close_token_gate(bool enabled);
-    void mark_think_close_end(size_t raw_reply_end_offset);
+    void set_think_close_code_guard(bool enabled);
+    void mark_think_close_end(size_t raw_reply_end_offset, bool forced = false);
 
     const ReplyMessage& message() const;
     /* True while the stream is still inside an unclosed reasoning block. */

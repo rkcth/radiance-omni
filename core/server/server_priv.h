@@ -50,7 +50,11 @@ struct Server::Generation {
      * offsets (`tracks_think_close_token() == true`). */
     bool        think_close_gated = false;
     std::vector<size_t> think_close_ends;
-    size_t      think_close_sent = 0;/* streaming: how many of `think_close_ends` were forwarded */
+    std::vector<size_t> think_close_forced_indices; /* 0-based indices into think_close_ends forced by budget/grammar */
+    std::vector<size_t> think_close_forced_ungated; /* raw-reply end offsets forced by budget when !think_close_gated */
+    size_t      think_close_pushed = 0; /* non-stopped pushes of think_close_token to detok */
+    size_t      think_close_sent = 0;   /* streaming: how many of `think_close_ends` were forwarded */
+    size_t      think_close_ungated_sent = 0; /* streaming: how many ungated forced ends were forwarded */
     std::vector<int32_t> tokens;     /* llama-server's native shape: the ids generated */
     size_t      tokens_sent = 0;     /* ...and how many of them a stream chunk carried */
     int64_t     n_tokens_seen = 0;   /* generated tokens observed from the sink before current */

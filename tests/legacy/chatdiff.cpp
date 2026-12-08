@@ -268,6 +268,9 @@ Verdict compare(const Bench& b, const std::string& text) {
                     }
                     if (dec == ThinkCloseLook::Decision::Literal) saw_literal = true;
                     else saw_false_trap = true;
+                    ctx.feed(rv.data() + i, close_core.size(), open_core);
+                    i += close_core.size() - 1;
+                    continue;
                 }
                 ctx.feed(&rv[i], 1, open_core);
             }

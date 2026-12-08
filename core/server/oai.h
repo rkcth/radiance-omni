@@ -645,8 +645,11 @@ public:
     void set_think_close_token_gate(bool enabled) {
         if (reader_) reader_->set_think_close_token_gate(enabled);
     }
-    void mark_think_close_end(size_t raw_reply_end_offset) {
-        if (reader_) reader_->mark_think_close_end(raw_reply_end_offset);
+    void set_think_close_code_guard(bool enabled) {
+        if (reader_) reader_->set_think_close_code_guard(enabled);
+    }
+    void mark_think_close_end(size_t raw_reply_end_offset, bool forced = false) {
+        if (reader_) reader_->mark_think_close_end(raw_reply_end_offset, forced);
     }
 
     /* What closes the choice: the finish reason, and this choice's `timings` when valid

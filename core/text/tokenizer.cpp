@@ -2049,8 +2049,14 @@ std::string Detokenizer::push(int32_t token) {
 
     all_ += p;
     pending_ += p;
-    if (think_close_token_ >= 0 && token == think_close_token_ && !p.empty())
-        pending_close_ends_.push_back(pending_.size());
+    if (think_close_token_ >= 0 && token == think_close_token_ && !p.empty()) {
+        /* Trim trailing ASCII whitespace (e.g. kDecBpeSuffix `</w>` -> `" "` on a
+         * RAD_TT_USER_DEFINED token) so the recorded end offset matches `F.close_core`. */
+        size_t trim = p.size();
+        while (trim > 0 && (unsigned char)p[trim - 1] <= ' ') --trim;
+        if (trim > 0)
+            pending_close_ends_.push_back(pending_.size() - (p.size() - trim));
+    }
 
     /* Inside the reasoning block no stop string applies (defer_stops_until / _token). When a
      * single special close token ID is configured, only that exact token arms stops; otherwise
