@@ -90,7 +90,9 @@ inline constexpr size_t  kCastOutRouteCacheCap   = 4096;
  *     [6..7]  = int64_t dir2_off (element offset from u1 to u2 inside cv->dir)
  *     [8..9]  = int64_t block_elems (n_layers * dir_w; used for unconditional slot lookup)
  *     [10..11]= int64_t probe2_rel_off (element offset from cond_tbl base to this slot's [w2, mu2])
- *     [12..15]= reserved (0)
+ *     [12]    = condition_layer2 (i32 bits; 0 or condition_layer => same layer as rec[0];
+ *               >= 1 => independent probe-2 layer with min(L1,L2) overwrite & max(L1,L2) OR-latch)
+ *     [13..15]= reserved (0)
  *   [16 .. 16 + n_embd - 1] = c_hat[n_embd] (unit-normalized f32)
  *   [16 + n_embd .. 16 + 2*n_embd - 1] = mu[n_embd] (f32; zeros when has_mu == 0)
  * Followed immediately by `cond_state` (`2 * 256 * cond_n_slots` floats):
@@ -232,13 +234,14 @@ struct CvecTune {
     std::optional<float>    strength;
     std::optional<CvecMode> mode;
     std::optional<int>      condition_layer;      /* -1 = unconditional; 1..n_layers-1 = conditional */
+    std::optional<int>      condition_layer2;     /* optional independent probe-2 layer (1..n_layers-1) */
     std::optional<float>    condition_threshold;  /* cosine threshold tau in [-1.0, 1.0] */
     std::optional<bool>     condition_invert;     /* false => cos >= tau; true => cos <= tau */
     std::optional<float>    condition_threshold2; /* optional probe-2 cosine threshold tau2 in [-1.0, 1.0] */
     std::optional<bool>     condition_invert2;    /* optional probe-2 invert flag */
     bool empty() const {
         return !first && !last && !strength && !mode &&
-               !condition_layer && !condition_threshold && !condition_invert &&
+               !condition_layer && !condition_layer2 && !condition_threshold && !condition_invert &&
                !condition_threshold2 && !condition_invert2;
     }
 };
@@ -381,7 +384,8 @@ struct ControlVector {
     std::vector<float> dir2;                        /* [n_layers * dir_width()] f32 orthonormal 2nd basis (empty when rank==1) */
     std::vector<float> norms2;                      /* [n_layers] f32 norms of 2nd basis (empty when rank==1) */
     bool               condition_has_probe2   = false;
-    int                condition_probe2_layer = -1; /* layer at which condition_w2 was calibrated */
+    int                condition_probe1_layer = -1; /* calibrated layer for probe 1 (preserved across toggle-off) */
+    int                condition_probe2_layer = -1; /* layer at which condition_w2 evaluates/was calibrated */
     float              condition_threshold2   = 0.0f;
     bool               condition_invert2    = false;
     bool               condition_has_mu2    = false;
@@ -1204,7 +1208,7 @@ public:
     /* Lookup conditional metadata by numeric slot index (for RADIANCE_CAST_TRACE=1). */
     bool slot_cond_meta(int slot, std::string* name, int* layer, float* tau, bool* invert,
                         bool* has_probe2 = nullptr, float* tau2 = nullptr,
-                        bool* invert2 = nullptr) const;
+                        bool* invert2 = nullptr, int* layer2 = nullptr) const;
     /* Free the slot. The card is not written: no request can name the block, and the next upload
      * overwrites it. RAD_E_NOTFOUND or RAD_E_STATE, the latter also for the default slot while
      * *default_on, the runtime default, is set. */

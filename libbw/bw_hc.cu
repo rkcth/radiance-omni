@@ -45,11 +45,8 @@ __global__ void bw_hc_project_cond_probe_kernel(const void* h, bw::TensorView hv
 
     const float* rec = ctbl + slot * cond_stride;
     const int32_t clayer = bw_f32_as_i32(rec[0]);
-    if (clayer < 1 || clayer != static_cast<int32_t>(layer_idx)) return;
+    if (clayer < 1) return;
 
-    const float tau    = rec[1];
-    const bool  invert = bw_f32_as_i32(rec[2]) != 0;
-    const bool  has_mu = bw_f32_as_i32(rec[3]) != 0;
     const uint32_t ew  = static_cast<uint32_t>(bw_f32_as_i32(rec[4]));
     const bool  ext_ok = ((ew & 0xFFFFFF00u) == 0x524B3200u);
     int64_t probe2_off = 0;
@@ -58,7 +55,21 @@ __global__ void bw_hc_project_cond_probe_kernel(const void* h, bw::TensorView hv
         const uint64_t p2hi = static_cast<uint32_t>(bw_f32_as_i32(rec[11]));
         probe2_off = static_cast<int64_t>((p2hi << 32) | p2lo);
     }
-    const bool  has_probe2 = (probe2_off >= cond_slots * cond_stride);
+    const int64_t p2_min = cond_slots * cond_stride + 512ll * cond_slots;
+    const bool  has_probe2 = (probe2_off >= p2_min && (probe2_off & 15ll) == 0 &&
+                              probe2_off <= INT64_MAX - 2 * n);
+    int32_t clayer2 = clayer;
+    if (has_probe2) {
+        const int32_t raw_l2 = bw_f32_as_i32(rec[12]);
+        if (raw_l2 >= 1) clayer2 = raw_l2;
+    }
+    const bool hit1 = (static_cast<int64_t>(clayer) == layer_idx);
+    const bool hit2 = has_probe2 && (static_cast<int64_t>(clayer2) == layer_idx);
+    if (!hit1 && !hit2) return;
+
+    const float tau    = rec[1];
+    const bool  invert = bw_f32_as_i32(rec[2]) != 0;
+    const bool  has_mu = bw_f32_as_i32(rec[3]) != 0;
     const float* chat  = rec + 16;
     const float* mu    = rec + 16 + n;
     const float inv_hc = 1.0f / static_cast<float>(hc);
@@ -66,13 +77,19 @@ __global__ void bw_hc_project_cond_probe_kernel(const void* h, bw::TensorView hv
     const int64_t hb   = bw::rowoff(hv_t, r, hn);
     const int64_t hs   = bw::laststride(hv_t);
 
-    if (!has_probe2) {
+    if (!(hit1 && hit2)) {
+        const float* p_chat   = hit1 ? chat : (ctbl + probe2_off);
+        const float* p_mu     = p_chat + n;
+        const bool   p_has_mu = hit1 ? has_mu : ((ew & 0x8u) != 0u);
+        const float  p_tau    = hit1 ? tau : rec[5];
+        const bool   p_inv    = hit1 ? invert : ((ew & 0x4u) != 0u);
+        const bool   is_late  = has_probe2 && (hit1 ? (clayer > clayer2) : (clayer2 > clayer));
         double dot = 0.0, ss = 0.0;
         for (int64_t j = threadIdx.x; j < n; j += kThreads) {
             float hsum = 0.0f;
             for (int64_t c = 0; c < hc; ++c) hsum += bw::ld_dt(hv_t.dtype, h, hb + (c * n + j) * hs);
-            const float d = hsum * inv_hc - (has_mu ? mu[j] : 0.0f);
-            dot += static_cast<double>(d) * static_cast<double>(chat[j]);
+            const float d = hsum * inv_hc - (p_has_mu ? p_mu[j] : 0.0f);
+            dot += static_cast<double>(d) * static_cast<double>(p_chat[j]);
             ss  += static_cast<double>(d) * static_cast<double>(d);
         }
         dot = bw::block_sum_f64<kThreads>(dot);
@@ -80,12 +97,23 @@ __global__ void bw_hc_project_cond_probe_kernel(const void* h, bw::TensorView hv
 
         if (threadIdx.x == 0) {
             const float score = static_cast<float>(dot / sqrt(ss + 1e-12));
-            const int32_t act = (invert ? (score <= tau) : (score >= tau)) ? 1 : 0;
-            const size_t idx = static_cast<size_t>(card * cond_slots + slot);
+            const bool  act   = p_inv ? (score <= p_tau) : (score >= p_tau);
+            const size_t idx  = static_cast<size_t>(card * cond_slots + slot);
             int32_t* cact_p = static_cast<int32_t*>(cond_state);
             float*   csc_p  = static_cast<float*>(cond_state) + static_cast<size_t>(256 * cond_slots);
-            cact_p[idx] = act;
-            csc_p[idx]  = score;
+            if (!is_late) {
+                cact_p[idx] = act ? 1 : 0;
+                csc_p[idx]  = score;
+            } else {
+                const float   early_tau = hit1 ? rec[5] : tau;
+                const bool    early_inv = hit1 ? ((ew & 0x4u) != 0u) : invert;
+                const int32_t prev_act  = cact_p[idx];
+                const float   prev_sc   = csc_p[idx];
+                const float   m_early   = early_inv ? (early_tau - prev_sc) : (prev_sc - early_tau);
+                const float   m_late    = p_inv     ? (p_tau     - score)   : (score   - p_tau);
+                cact_p[idx] = (prev_act != 0 || act) ? 1 : 0;
+                csc_p[idx]  = (m_late > m_early || (m_early != m_early)) ? score : prev_sc;
+            }
         }
         return;
     }
@@ -153,8 +181,22 @@ __global__ void bw_hc_project_apply_kernel(void* h, bw::TensorView hv_t,
             const int64_t card = (cflag >> 8) & 0xFF;
             if (slot < 0 || slot >= cond_slots || card < 0 || card >= 256 || ph == 1) return;
             if (ph == 2) {
-                const int32_t clayer = bw_f32_as_i32(ctbl[slot * cond_stride]);
-                if (clayer < 1 || layer_idx < static_cast<int64_t>(clayer)) return;
+                const float* rec = ctbl + slot * cond_stride;
+                const int32_t clayer = bw_f32_as_i32(rec[0]);
+                if (clayer < 1) return;
+                int32_t early_layer = clayer;
+                const uint32_t ew = static_cast<uint32_t>(bw_f32_as_i32(rec[4]));
+                if ((ew & 0xFFFFFF00u) == 0x524B3200u && (ew & 0x2u) != 0u) {
+                    const uint64_t p2lo = static_cast<uint32_t>(bw_f32_as_i32(rec[10]));
+                    const uint64_t p2hi = static_cast<uint32_t>(bw_f32_as_i32(rec[11]));
+                    const int64_t p2off = static_cast<int64_t>((p2hi << 32) | p2lo);
+                    const int64_t p2_min = cond_slots * cond_stride + 512ll * cond_slots;
+                    if (p2off >= p2_min && (p2off & 15ll) == 0 && p2off <= INT64_MAX - 2 * n) {
+                        const int32_t clayer2 = bw_f32_as_i32(rec[12]);
+                        if (clayer2 >= 1 && clayer2 < early_layer) early_layer = clayer2;
+                    }
+                }
+                if (layer_idx < static_cast<int64_t>(early_layer)) return;
             }
             if (cact_p[card * cond_slots + slot] == 0) return;
             rslot = slot;
@@ -955,8 +997,11 @@ extern "C" int bw_rad_hc_project(const RadArgs* a, RadStream s) {
     if (has_cond && (n > (INT64_MAX / 8) || cond_slots > 65535)) return RAD_E_SHAPE;
     const int64_t cond_stride = ((16 + 2 * n + 15) & ~15ll);
     if (has_cond) {
-        int64_t tbl_need = 0;
-        if (__builtin_mul_overflow(cond_slots, cond_stride, &tbl_need)) return RAD_E_SHAPE;
+        int64_t tbl_need = 0, p2_min = 0;
+        if (__builtin_mul_overflow(cond_slots, cond_stride, &tbl_need) ||
+            __builtin_add_overflow(tbl_need, 512ll * cond_slots, &p2_min))
+            return RAD_E_SHAPE;
+        (void)p2_min;
         if (rad_tensor_numel(cond_on) < rows ||
             rad_tensor_numel(cond_tbl) < tbl_need ||
             rad_tensor_numel(cond_state) < 2ll * 256 * cond_slots)

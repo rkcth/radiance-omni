@@ -359,10 +359,7 @@ void hc_cond_probe_kernel(const unsigned short* __restrict__ h,
 
     const float* rec = cond_tbl + (long)slot * cond_stride;
     const int clayer = __float_as_int(rec[0]);
-    if (clayer < 1 || clayer != layer_idx) return;
-    const float tau    = rec[1];
-    const bool  invert = __float_as_int(rec[2]) != 0;
-    const bool  has_mu = __float_as_int(rec[3]) != 0;
+    if (clayer < 1) return;
     const uint32_t ew  = (uint32_t)__float_as_int(rec[4]);
     const bool  ext_ok = ((ew & 0xFFFFFF00u) == 0x524B3200u);
     long long probe2_off = 0;
@@ -371,20 +368,39 @@ void hc_cond_probe_kernel(const unsigned short* __restrict__ h,
         const uint64_t p2hi = (uint32_t)__float_as_int(rec[11]);
         probe2_off = (long long)((p2hi << 32) | p2lo);
     }
-    const bool  has_probe2 = (probe2_off >= (long long)cond_slots * (long long)cond_stride);
+    const long long p2_min = (long long)cond_slots * (long long)cond_stride + 512LL * (long long)cond_slots;
+    const bool  has_probe2 = (probe2_off >= p2_min && (probe2_off & 15LL) == 0 &&
+                              probe2_off <= INT64_MAX - 2LL * (long long)n);
+    int clayer2 = clayer;
+    if (has_probe2) {
+        const int raw_l2 = __float_as_int(rec[12]);
+        if (raw_l2 >= 1) clayer2 = raw_l2;
+    }
+    const bool hit1 = (clayer == layer_idx);
+    const bool hit2 = has_probe2 && (clayer2 == layer_idx);
+    if (!hit1 && !hit2) return;
+    const float tau    = rec[1];
+    const bool  invert = __float_as_int(rec[2]) != 0;
+    const bool  has_mu = __float_as_int(rec[3]) != 0;
     const float* chat  = rec + 16;
     const float* mu    = rec + 16 + n;
 
     const unsigned short* hp = h + r * hrow;
     const float inv_hc = 1.0f / (float)hc;
     __shared__ float s_dot[kWaves], s_ss[kWaves], s_dot2[kWaves], s_ss2[kWaves];
-    if (!has_probe2) {
+    if (!(hit1 && hit2)) {
+        const float* p_chat   = hit1 ? chat : (cond_tbl + probe2_off);
+        const float* p_mu     = p_chat + n;
+        const bool   p_has_mu = hit1 ? has_mu : ((ew & 0x8u) != 0u);
+        const float  p_tau    = hit1 ? tau : rec[5];
+        const bool   p_inv    = hit1 ? invert : ((ew & 0x4u) != 0u);
+        const bool   is_late  = has_probe2 && (hit1 ? (clayer > clayer2) : (clayer2 > clayer));
         float dot = 0.0f, ss = 0.0f;
         for (long j = threadIdx.x; j < n; j += kThreads) {
             float hv = 0.0f;
             for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
-            const float d = hv * inv_hc - (has_mu ? mu[j] : 0.0f);
-            dot += d * chat[j];
+            const float d = hv * inv_hc - (p_has_mu ? p_mu[j] : 0.0f);
+            dot += d * p_chat[j];
             ss  += d * d;
         }
         const float wd = halo_wave_sum(dot);
@@ -398,10 +414,23 @@ void hc_cond_probe_kernel(const unsigned short* __restrict__ h,
             float td = 0.0f, ts = 0.0f;
             for (int k = 0; k < kWaves; ++k) { td += s_dot[k]; ts += s_ss[k]; }
             const float score = td * rsqrtf(ts + 1e-12f);
-            const int32_t act = (invert ? (score <= tau) : (score >= tau)) ? 1 : 0;
+            const bool  act   = p_inv ? (score <= p_tau) : (score >= p_tau);
             const long idx = (long)card * cond_slots + slot;
-            reinterpret_cast<int32_t*>(cond_state)[idx] = act;
-            cond_state[(long)256 * cond_slots + idx] = score;
+            int32_t* cact_p = reinterpret_cast<int32_t*>(cond_state);
+            float*   csc_p  = cond_state + (long)256 * cond_slots;
+            if (!is_late) {
+                cact_p[idx] = act ? 1 : 0;
+                csc_p[idx]  = score;
+            } else {
+                const float   early_tau = hit1 ? rec[5] : tau;
+                const bool    early_inv = hit1 ? ((ew & 0x4u) != 0u) : invert;
+                const int32_t prev_act  = cact_p[idx];
+                const float   prev_sc   = csc_p[idx];
+                const float   m_early   = early_inv ? (early_tau - prev_sc) : (prev_sc - early_tau);
+                const float   m_late    = p_inv     ? (p_tau     - score)   : (score   - p_tau);
+                cact_p[idx] = (prev_act != 0 || act) ? 1 : 0;
+                csc_p[idx]  = (m_late > m_early || (m_early != m_early)) ? score : prev_sc;
+            }
         }
         return;
     }
@@ -476,8 +505,23 @@ void hc_project_cond_kernel(unsigned short* __restrict__ h, const float* __restr
         const int card = (cflag >> 8) & 0xFF;
         if (slot < 0 || slot >= cond_slots || card < 0 || card >= 256 || ph == 1) return;
         if (ph == 2) {
-            const int clayer = __float_as_int(cond_tbl[(long)slot * cond_stride]);
-            if (clayer < 1 || layer_idx < clayer) return;
+            const float* rec = cond_tbl + (long)slot * cond_stride;
+            const int clayer = __float_as_int(rec[0]);
+            if (clayer < 1) return;
+            int early_layer = clayer;
+            const uint32_t ew = (uint32_t)__float_as_int(rec[4]);
+            if ((ew & 0xFFFFFF00u) == 0x524B3200u && (ew & 0x2u) != 0u) {
+                const uint64_t p2lo = (uint32_t)__float_as_int(rec[10]);
+                const uint64_t p2hi = (uint32_t)__float_as_int(rec[11]);
+                const long long p2off = (long long)((p2hi << 32) | p2lo);
+                const long long p2_min = (long long)cond_slots * (long long)cond_stride + 512LL * (long long)cond_slots;
+                if (p2off >= p2_min && (p2off & 15LL) == 0 &&
+                    p2off <= INT64_MAX - 2LL * (long long)n) {
+                    const int clayer2 = __float_as_int(rec[12]);
+                    if (clayer2 >= 1 && clayer2 < early_layer) early_layer = clayer2;
+                }
+            }
+            if (layer_idx < early_layer) return;
         }
         const int32_t act = reinterpret_cast<const int32_t*>(cond_state)[(long)card * cond_slots + slot];
         if (act == 0) return;
@@ -1533,16 +1577,22 @@ extern "C" int halo_rad_hc_project(const RadArgs* a, RadStream stream) {
     const RadTensor* cond_on    = halo_opt(a, HCP_COND_ON);
     const RadTensor* cond_tbl   = halo_opt(a, HCP_COND_TBL);
     const RadTensor* cond_state = halo_opt(a, HCP_COND_STATE);
-    const int layer_idx  = (int)halo_geti_or(a, "layer_idx", 0);
-    const int cond_slots = (int)halo_geti_or(a, "cond_slots", 0);
+    const long long layer_idx_ll  = halo_geti_or(a, "layer_idx", 0);
+    const long long cond_slots_ll = halo_geti_or(a, "cond_slots", 0);
     if (cond_on && cond_on->data && cond_tbl && cond_tbl->data &&
-        cond_state && cond_state->data && cond_slots > 0) {
+        cond_state && cond_state->data && cond_slots_ll > 0) {
         HALO_DT(cond_on, RAD_I32); HALO_DT(cond_tbl, RAD_F32); HALO_DT(cond_state, RAD_F32);
-        if (n > (INT64_MAX / 8) || cond_slots > 65535) return HALO_NO(RAD_E_SHAPE);
-        const long long cond_stride_ll = ((16 + 2 * n + 15) & ~15ll);
-        long long tbl_need = 0;
-        if (__builtin_mul_overflow((long long)cond_slots, cond_stride_ll, &tbl_need))
+        if (n > (INT64_MAX / 8) || cond_slots_ll > 65535 ||
+            layer_idx_ll < 0 || layer_idx_ll > INT32_MAX)
             return HALO_NO(RAD_E_SHAPE);
+        const int layer_idx  = (int)layer_idx_ll;
+        const int cond_slots = (int)cond_slots_ll;
+        const long long cond_stride_ll = ((16 + 2 * n + 15) & ~15ll);
+        long long tbl_need = 0, p2_min = 0;
+        if (__builtin_mul_overflow((long long)cond_slots, cond_stride_ll, &tbl_need) ||
+            __builtin_add_overflow(tbl_need, 512LL * (long long)cond_slots, &p2_min))
+            return HALO_NO(RAD_E_SHAPE);
+        (void)p2_min;
         const long cond_stride = (long)cond_stride_ll;
         if (rad_tensor_numel(cond_on) < rows ||
             rad_tensor_numel(cond_tbl) < tbl_need ||

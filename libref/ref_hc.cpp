@@ -304,6 +304,7 @@ int ref_hc_project(const RadArgs* a, RadStream) {
     const bool has_cond = (cond_on && cond_tbl && cond_state && cond_slots > 0);
     if (has_cond && (n > (INT64_MAX / 8) || cond_slots > 65535)) return RAD_E_SHAPE;
     const int64_t cond_stride = ((16 + 2 * n + 15) & ~15ll);
+    int64_t       tbl_need = 0, p2_min = 0;
     const float*  ctbl_p = nullptr;
     int32_t*      cact_p = nullptr;
     float*        csc_p  = nullptr;
@@ -312,8 +313,9 @@ int ref_hc_project(const RadArgs* a, RadStream) {
         if (cond_tbl->dtype != RAD_F32 ||
             (cond_state->dtype != RAD_F32 && cond_state->dtype != RAD_I32 && cond_state->dtype != RAD_U32))
             return RAD_E_DTYPE;
-        int64_t tbl_need = 0;
-        if (__builtin_mul_overflow(cond_slots, cond_stride, &tbl_need)) return RAD_E_SHAPE;
+        if (__builtin_mul_overflow(cond_slots, cond_stride, &tbl_need) ||
+            __builtin_add_overflow(tbl_need, 512ll * cond_slots, &p2_min))
+            return RAD_E_SHAPE;
         if (numel(cond_on) < rows || numel(cond_tbl) < tbl_need ||
             numel(cond_state) < 2ll * 256 * cond_slots)
             return RAD_E_SHAPE;
@@ -337,10 +339,7 @@ int ref_hc_project(const RadArgs* a, RadStream) {
             if (slot < 0 || slot >= cond_slots || card < 0 || card >= 256) continue;
             const float* rec = ctbl_p + (size_t)(slot * cond_stride);
             const int32_t clayer = f32_i32(rec[0]);
-            if (clayer < 1 || clayer != (int32_t) layer_idx) continue;
-            const float tau    = rec[1];
-            const bool  invert = f32_i32(rec[2]) != 0;
-            const bool  has_mu = f32_i32(rec[3]) != 0;
+            if (clayer < 1) continue;
             const uint32_t ext_word = (uint32_t) f32_i32(rec[4]);
             const bool  ext_ok     = ((ext_word & 0xFFFFFF00u) == 0x524B3200u);
             int64_t probe2_off = 0;
@@ -349,24 +348,53 @@ int ref_hc_project(const RadArgs* a, RadStream) {
                 const uint64_t p2hi = (uint32_t) f32_i32(rec[11]);
                 probe2_off = (int64_t)((p2hi << 32) | p2lo);
             }
-            const bool  has_probe2 = (probe2_off >= tbl_need);
+            const bool  has_probe2 = (probe2_off >= p2_min && (probe2_off & 15ll) == 0 &&
+                                      probe2_off <= INT64_MAX - 2 * n);
+            int32_t clayer2 = clayer;
+            if (has_probe2) {
+                const int32_t raw_l2 = f32_i32(rec[12]);
+                if (raw_l2 >= 1) clayer2 = raw_l2;
+            }
+            const bool hit1 = ((int64_t) clayer == layer_idx);
+            const bool hit2 = has_probe2 && ((int64_t) clayer2 == layer_idx);
+            if (!hit1 && !hit2) continue;
+            const float tau    = rec[1];
+            const bool  invert = f32_i32(rec[2]) != 0;
+            const bool  has_mu = f32_i32(rec[3]) != 0;
             const float* chat  = rec + 16;
             const float* mu    = rec + 16 + n;
             const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
-            if (!has_probe2) {
+            if (!(hit1 && hit2)) {
+                const float* p_chat   = hit1 ? chat : (ctbl_p + probe2_off);
+                const float* p_mu     = p_chat + n;
+                const bool   p_has_mu = hit1 ? has_mu : ((ext_word & 0x8u) != 0u);
+                const float  p_tau    = hit1 ? tau : rec[5];
+                const bool   p_inv    = hit1 ? invert : ((ext_word & 0x4u) != 0u);
+                const bool   is_late  = has_probe2 && (hit1 ? (clayer > clayer2) : (clayer2 > clayer));
                 double dot = 0.0, ss = 0.0;
                 for (int64_t j = 0; j < n; ++j) {
                     float hv = 0.0f;
                     for (int64_t s = 0; s < hc; ++s) hv += ldt(h, hb + (s * n + j) * hs);
-                    const float d = hv * inv_hc - (has_mu ? mu[j] : 0.0f);
-                    dot += (double) d * (double) chat[j];
+                    const float d = hv * inv_hc - (p_has_mu ? p_mu[j] : 0.0f);
+                    dot += (double) d * (double) p_chat[j];
                     ss  += (double) d * (double) d;
                 }
                 const float score = (float) (dot / std::sqrt(ss + 1e-12));
-                const int32_t act = (invert ? (score <= tau) : (score >= tau)) ? 1 : 0;
-                const size_t idx = (size_t)(card * cond_slots + slot);
-                cact_p[idx] = act;
-                csc_p[idx]  = score;
+                const bool  act   = p_inv ? (score <= p_tau) : (score >= p_tau);
+                const size_t idx  = (size_t)(card * cond_slots + slot);
+                if (!is_late) {
+                    cact_p[idx] = act ? 1 : 0;
+                    csc_p[idx]  = score;
+                } else {
+                    const float   early_tau = hit1 ? rec[5] : tau;
+                    const bool    early_inv = hit1 ? ((ext_word & 0x4u) != 0u) : invert;
+                    const int32_t prev_act  = cact_p[idx];
+                    const float   prev_sc   = csc_p[idx];
+                    const float   m_early   = early_inv ? (early_tau - prev_sc) : (prev_sc - early_tau);
+                    const float   m_late    = p_inv     ? (p_tau     - score)   : (score   - p_tau);
+                    cact_p[idx] = (prev_act != 0 || act) ? 1 : 0;
+                    csc_p[idx]  = (m_late > m_early || std::isnan(m_early)) ? score : prev_sc;
+                }
             } else {
                 const float tau2    = rec[5];
                 const bool  invert2 = (ext_word & 0x4u) != 0u;
@@ -418,9 +446,21 @@ int ref_hc_project(const RadArgs* a, RadStream) {
                 const int64_t card = (cflag >> 8) & 0xFF;
                 if (slot < 0 || slot >= cond_slots || card < 0 || card >= 256 || ph == 1) continue;
                 if (ph == 2) {
-                    int32_t clayer = -1;
-                    std::memcpy(&clayer, ctbl_p + (size_t)(slot * cond_stride), 4);
-                    if (clayer < 1 || layer_idx < (int64_t) clayer) continue;
+                    const float* rec = ctbl_p + (size_t)(slot * cond_stride);
+                    const int32_t clayer = f32_i32(rec[0]);
+                    if (clayer < 1) continue;
+                    int32_t early_layer = clayer;
+                    const uint32_t ew = (uint32_t) f32_i32(rec[4]);
+                    if ((ew & 0xFFFFFF00u) == 0x524B3200u && (ew & 0x2u) != 0u) {
+                        const uint64_t p2lo = (uint32_t) f32_i32(rec[10]);
+                        const uint64_t p2hi = (uint32_t) f32_i32(rec[11]);
+                        const int64_t p2off = (int64_t)((p2hi << 32) | p2lo);
+                        if (p2off >= p2_min && (p2off & 15ll) == 0 && p2off <= INT64_MAX - 2 * n) {
+                            const int32_t clayer2 = f32_i32(rec[12]);
+                            if (clayer2 >= 1 && clayer2 < early_layer) early_layer = clayer2;
+                        }
+                    }
+                    if (layer_idx < (int64_t) early_layer) continue;
                 }
                 if (cact_p[(size_t)(card * cond_slots + slot)] == 0) continue;
                 rslot = slot;

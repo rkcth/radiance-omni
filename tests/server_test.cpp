@@ -7559,12 +7559,32 @@ TEST(the_slot_routes_pass_what_they_read_and_report_what_the_table_says) {
     CHECK_EQ(cv.called, std::string("retune"));
     CHECK_EQ(cv.name, std::string("b"));
     CHECK(cv.tune.first && *cv.tune.first == 2 && !cv.tune.strength);
+    /* Split-layer condition_layer2 accepted in JSON body and query string; < 1 or non-int rejected! */
+    CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors/b",
+                             R"({"condition_layer":15,"condition_layer2":12,"condition_threshold2":0.25})")).status, 200);
+    CHECK(cv.tune.condition_layer && *cv.tune.condition_layer == 15);
+    CHECK(cv.tune.condition_layer2 && *cv.tune.condition_layer2 == 12);
+    CHECK(cv.tune.condition_threshold2 && *cv.tune.condition_threshold2 == 0.25f);
+    {
+        HttpRequest q = raw;
+        q.query["condition_layer"] = "15";
+        q.query["condition_layer2"] = "12";
+        CHECK_EQ(send(q).status, 200);
+        CHECK(cv.tune.condition_layer2 && *cv.tune.condition_layer2 == 12);
+        for (const char* bad_l2 : { "0", "-1", "abc" }) {
+            HttpRequest qb = raw;
+            qb.query["condition_layer2"] = bad_l2;
+            CHECK_EQ(send(qb).status, 400);
+        }
+    }
     CHECK_EQ(send(cvec_admin("DELETE", "/admin/control-vectors/b", "", nullptr)).status, 200);
     CHECK_EQ(cv.called, std::string("remove"));
 
     cv.called.clear();
     for (const char* body : { "{}", "[]", "nope", R"({"strength":"1"})", R"({"strength":0})",
                               R"({"first":1.5})", R"({"first":-1})", R"({"scale":1})",
+                              R"({"condition_layer2":0})", R"({"condition_layer2":-1})",
+                              R"({"condition_layer2":"12"})", R"({"condition_layer2":true})",
                               R"({"name":"b","strength":1})" })
         CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors/b", body)).status, 400);
     for (const char* body : { "{}", R"({"name":"p"})", R"({"path":"/p"})",

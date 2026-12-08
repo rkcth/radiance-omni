@@ -1436,6 +1436,7 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
                     table.condition_w          = cv.condition_w;
                     table.condition_mu         = cv.condition_mu;
                     table.condition_has_probe2   = cv.condition_has_probe2;
+                    table.condition_probe1_layer = cv.condition_probe1_layer;
                     table.condition_probe2_layer = cv.condition_probe2_layer;
                     table.condition_threshold2   = cv.condition_threshold2;
                     table.condition_invert2    = cv.condition_invert2;
@@ -2552,6 +2553,12 @@ int Engine::declare() {
             if (cvec_.has_condition() && cvec_.scales[(size_t) cvec_.condition_layer] == 0.0f) {
                 std::fill_n(cvec_.dir.data() + (size_t)(cvec_.condition_layer * dw), (size_t) dw, 0.0f);
                 cvec_.scales[(size_t) cvec_.condition_layer] = 1.0f;
+            }
+            if (cvec_.has_condition_probe2() && cvec_.condition_probe2_layer >= 1 &&
+                cvec_.condition_probe2_layer < cvec_.n_layers &&
+                cvec_.scales[(size_t) cvec_.condition_probe2_layer] == 0.0f) {
+                std::fill_n(cvec_.dir.data() + (size_t)(cvec_.condition_probe2_layer * dw), (size_t) dw, 0.0f);
+                cvec_.scales[(size_t) cvec_.condition_probe2_layer] = 1.0f;
             }
             const bool ext = cvec_.needs_cond_ext();
             cvec_.cond_n_slots = 1;

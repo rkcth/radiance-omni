@@ -46,6 +46,10 @@ uint64_t hash_table(const ControlVector& cv) {
             h = fnv(cv.condition_mu.data(), cv.condition_mu.size() * sizeof(float), h);
         if (cv.has_condition_probe2()) {
             h = fnv("probe2", 6, h);
+            if (cv.condition_probe2_layer >= 1 && cv.condition_probe2_layer != cv.condition_layer) {
+                h = fnv("layer2", 6, h);
+                h = fnv(&cv.condition_probe2_layer, sizeof(cv.condition_probe2_layer), h);
+            }
             h = fnv(&cv.condition_threshold2, sizeof(cv.condition_threshold2), h);
             const uint8_t f2 = (cv.condition_invert2 ? 1u : 0u) | (cv.condition_has_mu2 ? 2u : 0u);
             h = fnv(&f2, sizeof(f2), h);
@@ -292,6 +296,8 @@ struct PackageJson {
     bool                     condition_threshold_set = false;
     bool                     condition_invert    = false;
     int                      proj_rank           = 0; /* 0=auto, 1=rank1, 2=rank2 */
+    int                      condition_layer2    = -1;
+    bool                     condition_layer2_set = false;
     float                    condition_threshold2 = 0.0f;
     bool                     condition_threshold2_set = false;
     bool                     condition_invert2   = false;
@@ -395,6 +401,8 @@ struct PackageJson {
     /* Embedded auto_refusal inside a single .hats CAST bundle (OMNI_HATS_FORMAT_SPEC §3.4). */
     bool                     auto_refusal_enabled    = false;
     int                      auto_refusal_cond_layer = -1;
+    int                      auto_refusal_cond_layer2 = -1;
+    bool                     auto_refusal_cond_layer2_set = false;
     float                    auto_refusal_threshold  = 0.0f;
     bool                     auto_refusal_invert     = false;
     float                    auto_refusal_scale      = 1.0f;
@@ -517,6 +525,19 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                 return RAD_E_INVAL;
             }
             out->condition_layer = cl->get<int>();
+        }
+        if (const auto cl2 = j.find("condition_layer2"); cl2 != j.end() && !cl2->is_null()) {
+            if (!cl2->is_number_integer()) {
+                *why = "control vector " + path + ": condition_layer2 must be an integer";
+                return RAD_E_INVAL;
+            }
+            const int64_t v = cl2->get<int64_t>();
+            if (v < -1000000 || v > 1000000) {
+                *why = "control vector " + path + ": condition_layer2 out of range";
+                return RAD_E_INVAL;
+            }
+            out->condition_layer2 = (int) v;
+            out->condition_layer2_set = true;
         }
         if (const auto ct = j.find("condition_threshold"); ct != j.end() && !ct->is_null()) {
             if (!ct->is_number()) {
@@ -1441,6 +1462,19 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                         }
                         out->auto_refusal_cond_layer = cl->get<int>();
                     }
+                    if (const auto cl2 = arj->find("condition_layer2"); cl2 != arj->end() && !cl2->is_null()) {
+                        if (!cl2->is_number_integer()) {
+                            *why = "control vector " + path + ": auto_refusal.condition_layer2 must be an integer";
+                            return RAD_E_INVAL;
+                        }
+                        const int64_t v = cl2->get<int64_t>();
+                        if (v < -1000000 || v > 1000000) {
+                            *why = "control vector " + path + ": auto_refusal.condition_layer2 out of range";
+                            return RAD_E_INVAL;
+                        }
+                        out->auto_refusal_cond_layer2 = (int) v;
+                        out->auto_refusal_cond_layer2_set = true;
+                    }
                     auto thr = arj->find("threshold");
                     if (thr == arj->end()) thr = arj->find("condition_threshold");
                     if (thr != arj->end() && !thr->is_null()) {
@@ -1726,6 +1760,14 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
 
     /* ---- CAST auto-routing package (mode == "cast") ---- */
     if (pj.mode == CvecMode::Cast) {
+        if (pj.condition_layer >= 0 || pj.condition_layer2_set || pj.condition_threshold_set ||
+            pj.condition_invert || pj.condition_threshold2_set || pj.condition_invert2_set ||
+            pj.condition_has_mu2 ||
+            tune.condition_layer || tune.condition_layer2 || tune.condition_threshold ||
+            tune.condition_invert || tune.condition_threshold2 || tune.condition_invert2)
+            return fail("control vector " + path +
+                        ": top-level condition_* fields/overrides are not valid for mode 'cast' "
+                        "(configure conditional gating inside auto_refusal)");
         const int R = pj.cast_n_routes;
         const int E = pj.cast_n_experts;
         const int rl = pj.cast_router_layer;
@@ -3049,14 +3091,21 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                         return fail("control vector " + path + ": " + rt2->name + " " + gs_why);
                 }
             }
-            out->condition_has_probe2 = false;
-            out->condition_threshold2 = 0.0f;
-            out->condition_invert2    = false;
-            out->condition_has_mu2    = false;
+            out->condition_has_probe2   = false;
+            out->condition_probe1_layer = ar_cond;
+            out->condition_probe2_layer = -1;
+            out->condition_threshold2   = 0.0f;
+            out->condition_invert2      = false;
+            out->condition_has_mu2      = false;
             if (t_ref_w2) {
                 if (!pj.auto_refusal_threshold2_set)
                     return fail("control vector " + path +
                                 ": refusal.condition.w2 requires explicit auto_refusal.threshold2");
+                const int ar_cond2 = pj.auto_refusal_cond_layer2_set ? pj.auto_refusal_cond_layer2 : ar_cond;
+                if (ar_cond2 < 1 || ar_cond2 >= n_model_layers)
+                    return fail("control vector " + path + ": auto_refusal.condition_layer2 " +
+                                std::to_string(ar_cond2) + " must be in [1, " +
+                                std::to_string(n_model_layers - 1) + "]");
                 const float* psrc2 = (const float*) f.tensor_data(*t_ref_w2);
                 if (!psrc2)
                     return fail("control vector " + path + ": refusal.condition.w2 outside file");
@@ -3076,7 +3125,7 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                                                 ? pj.auto_refusal_invert2
                                                 : pj.auto_refusal_invert;
                 out->condition_has_probe2   = true;
-                out->condition_probe2_layer = ar_cond;
+                out->condition_probe2_layer = ar_cond2;
                 if (t_ref_mu2) {
                     const float* mu2_src = (const float*) f.tensor_data(*t_ref_mu2);
                     if (!mu2_src)
@@ -3093,9 +3142,10 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                                 ": auto_refusal.has_mu2=true requires tensor refusal.condition.mu2");
                 }
             } else if (t_ref_mu2 || pj.auto_refusal_has_mu2 ||
-                       pj.auto_refusal_threshold2_set || pj.auto_refusal_invert2_set) {
+                       pj.auto_refusal_threshold2_set || pj.auto_refusal_invert2_set ||
+                       pj.auto_refusal_cond_layer2_set) {
                 return fail("control vector " + path +
-                            ": refusal.condition.mu2 / threshold2 / invert2 / has_mu2 require tensor refusal.condition.w2");
+                            ": refusal.condition.mu2 / condition_layer2 / threshold2 / invert2 / has_mu2 require tensor refusal.condition.w2");
             }
             out->condition_layer      = ar_cond;
             out->condition_threshold  = pj.auto_refusal_threshold;
@@ -3126,6 +3176,10 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             }
             if (out->has_condition_probe2()) {
                 ch = fnv("ar_probe2", 9, ch);
+                if (out->condition_probe2_layer >= 1 && out->condition_probe2_layer != out->condition_layer) {
+                    ch = fnv("ar_layer2", 9, ch);
+                    ch = fnv(&out->condition_probe2_layer, sizeof(out->condition_probe2_layer), ch);
+                }
                 ch = fnv(&out->condition_threshold2, sizeof(out->condition_threshold2), ch);
                 const uint8_t arf2 = (out->condition_invert2 ? 1u : 0u) | (out->condition_has_mu2 ? 2u : 0u);
                 ch = fnv(&arf2, sizeof(arf2), ch);
@@ -3497,14 +3551,16 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             }
             out->condition_has_mu = true;
         }
-        out->condition_layer     = cond_layer;
-        out->condition_threshold = cond_tau;
-        out->condition_invert    = cond_inv;
-        out->condition_w         = std::move(cw);
-        out->condition_has_probe2 = false;
-        out->condition_threshold2 = 0.0f;
-        out->condition_invert2    = false;
-        out->condition_has_mu2    = false;
+        out->condition_layer        = cond_layer;
+        out->condition_probe1_layer = cond_layer;
+        out->condition_probe2_layer = -1;
+        out->condition_threshold    = cond_tau;
+        out->condition_invert       = cond_inv;
+        out->condition_w            = std::move(cw);
+        out->condition_has_probe2   = false;
+        out->condition_threshold2   = 0.0f;
+        out->condition_invert2      = false;
+        out->condition_has_mu2      = false;
         if (t_cond_w2) {
             const bool have_tau2 = tune.condition_threshold2.has_value() || pj.condition_threshold2_set;
             if (!have_tau2)
@@ -3515,6 +3571,13 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             if (!std::isfinite(tau2_val) || tau2_val < -1.0f || tau2_val > 1.0f)
                 return fail("control vector " + path +
                             ": condition_threshold2 must be finite and in [-1.0, 1.0]");
+            int cond_layer2 = cond_layer;
+            if (pj.condition_layer2_set) cond_layer2 = pj.condition_layer2;
+            if (tune.condition_layer2)   cond_layer2 = *tune.condition_layer2;
+            if (cond_layer2 < 1 || cond_layer2 >= n_model_layers)
+                return fail("control vector " + path + ": condition_layer2 " +
+                            std::to_string(cond_layer2) + " must be in [1, " +
+                            std::to_string(n_model_layers - 1) + "]");
             const float* src2 = (const float*) f.tensor_data(*t_cond_w2);
             if (!src2) return fail("control vector " + path + ": condition.w2 lies outside the file");
             const int64_t s_cnt2 =
@@ -3533,7 +3596,7 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                                             ? *tune.condition_invert2
                                             : (pj.condition_invert2_set ? pj.condition_invert2 : cond_inv);
             out->condition_has_probe2   = true;
-            out->condition_probe2_layer = cond_layer;
+            out->condition_probe2_layer = cond_layer2;
             if (t_cond_mu2) {
                 const float* mu2_src = (const float*) f.tensor_data(*t_cond_mu2);
                 if (!mu2_src) return fail("control vector " + path + ": condition.mu2 lies outside the file");
@@ -3550,13 +3613,17 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             }
         } else if (t_cond_mu2 || pj.condition_has_mu2 ||
                    pj.condition_threshold2_set || pj.condition_invert2_set ||
-                   tune.condition_threshold2 || tune.condition_invert2) {
+                   pj.condition_layer2_set ||
+                   tune.condition_threshold2 || tune.condition_invert2 ||
+                   tune.condition_layer2) {
             return fail("control vector " + path +
-                        ": condition.mu2 / condition_threshold2 / condition_invert2 / condition_has_mu2 require tensor condition.w2");
+                        ": condition.mu2 / condition_layer2 / condition_threshold2 / condition_invert2 / condition_has_mu2 require tensor condition.w2");
         }
     } else if (t_cond_w2 || t_cond_mu2 || pj.condition_has_mu2 ||
                pj.condition_threshold2_set || pj.condition_invert2_set ||
-               tune.condition_threshold2 || tune.condition_invert2) {
+               pj.condition_layer2_set ||
+               tune.condition_threshold2 || tune.condition_invert2 ||
+               tune.condition_layer2) {
         return fail("control vector " + path +
                     ": dual-probe tensors/fields require conditional projection (mode 'project' and condition_layer >= 1)");
     }
@@ -3743,6 +3810,7 @@ bool control_vector_extract_auto_refusal(const ControlVector& cast_cv, ControlVe
     out->norms2               = cast_cv.norms2;
     out->auto_refusal_rank    = cast_cv.auto_refusal_rank;
     out->condition_has_probe2   = cast_cv.condition_has_probe2;
+    out->condition_probe1_layer = cast_cv.condition_probe1_layer;
     out->condition_probe2_layer = cast_cv.condition_probe2_layer;
     out->condition_threshold2   = cast_cv.condition_threshold2;
     out->condition_invert2    = cast_cv.condition_invert2;
@@ -3856,6 +3924,11 @@ void cond_proj_pack_slot_ext(const ControlVector& cv, int64_t n_embd, int64_t di
     (*out_cond)[9]  = i32_bits_to_f32((int32_t)((uint64_t) block_elems >> 32));
     (*out_cond)[10] = i32_bits_to_f32((int32_t)((uint64_t) probe2_rel_off & 0xFFFFFFFFull));
     (*out_cond)[11] = i32_bits_to_f32((int32_t)((uint64_t) probe2_rel_off >> 32));
+    /* rec[12]: optional independent probe-2 layer (0 when omitted or == condition_layer for bit-exact legacy). */
+    if (cv.has_condition_probe2() && probe2_rel_off > 0 &&
+        cv.condition_probe2_layer >= 1 && cv.condition_probe2_layer != cv.condition_layer) {
+        (*out_cond)[12] = i32_bits_to_f32((int32_t) cv.condition_probe2_layer);
+    }
     if (!cv.has_condition()) {
         (*out_cond)[0] = i32_bits_to_f32(-1);
         return;
@@ -4617,15 +4690,20 @@ int CvecSlots::install_cond_ext(const std::string& name, const ControlVector& cv
         }
     }
     if (const int rc = s_->changeable(slot, err); rc != RAD_OK) return rc;
+    ControlVector cv_norm = cv;
+    if (cv_norm.has_condition() && cv_norm.condition_probe1_layer < 1)
+        cv_norm.condition_probe1_layer = cv_norm.condition_layer;
+    if (cv_norm.has_condition_probe2() && cv_norm.condition_probe2_layer < 1)
+        cv_norm.condition_probe2_layer = cv_norm.condition_layer;
     std::vector<float> cond_rec, probe2_rec;
     if (s_->cond_ext) {
         const int64_t p2_rel = cond_proj_probe2_rel_off((int) s_->slots.size(), s_->n_embd, slot);
-        cond_proj_pack_slot_ext(cv, s_->n_embd, s_->dir2_off, block_elems(), p2_rel,
+        cond_proj_pack_slot_ext(cv_norm, s_->n_embd, s_->dir2_off, block_elems(), p2_rel,
                                 &cond_rec, &probe2_rec);
     } else {
-        cond_proj_pack_slot(cv, s_->n_embd, &cond_rec);
+        cond_proj_pack_slot(cv_norm, s_->n_embd, &cond_rec);
     }
-    return s_->write_slot(lk, slot, name, cv, rows, rows2, cond_rec, probe2_rec, write, err);
+    return s_->write_slot(lk, slot, name, cv_norm, rows, rows2, cond_rec, probe2_rec, write, err);
 }
 
 int CvecSlots::retune(const std::string& name, const CvecTune& tune, const Writer& write,
@@ -4675,6 +4753,10 @@ int CvecSlots::retune_cond_ext(const std::string& name, const CvecTune& tune,
     }
     ControlVector next = s_->slots[(size_t) slot].cv;
     const int orig_cond_layer = next.condition_layer;
+    if (orig_cond_layer >= 1 && next.condition_probe1_layer < 1)
+        next.condition_probe1_layer = orig_cond_layer;
+    if (orig_cond_layer >= 1 && next.condition_has_probe2 && next.condition_probe2_layer < 1)
+        next.condition_probe2_layer = orig_cond_layer;
     if (tune.first) next.first = *tune.first;
     if (tune.last) next.last = *tune.last;
     if (tune.mode) next.mode = *tune.mode;
@@ -4683,11 +4765,32 @@ int CvecSlots::retune_cond_ext(const std::string& name, const CvecTune& tune,
     if (tune.condition_threshold) next.condition_threshold = *tune.condition_threshold;
     if (tune.condition_invert) next.condition_invert = *tune.condition_invert;
     if (tune.condition_layer && next.condition_has_probe2 && *tune.condition_layer >= 1) {
-        const int p2_layer = next.condition_probe2_layer >= 1 ? next.condition_probe2_layer : orig_cond_layer;
-        if (p2_layer >= 1 && *tune.condition_layer != p2_layer) {
+        const int p1_layer = next.condition_probe1_layer >= 1 ? next.condition_probe1_layer : orig_cond_layer;
+        if (p1_layer >= 1 && *tune.condition_layer != p1_layer) {
             if (err) *err = "control vector '" + name +
-                            "': cannot change condition_layer on a dual-probe vector (w2 was calibrated for layer " +
-                            std::to_string(p2_layer) + "; set condition_layer=-1 to disable gating or re-upload)";
+                            "': cannot change condition_layer on a dual-probe vector (probe 1 was calibrated for layer " +
+                            std::to_string(p1_layer) + "; set condition_layer=-1 to disable gating or re-upload)";
+            return RAD_E_INVAL;
+        }
+    }
+    if (tune.condition_layer2) {
+        if (!next.has_condition_probe2()) {
+            if (err) *err = "control vector '" + name +
+                            "': condition_layer2 requires an active dual-probe vector";
+            return RAD_E_INVAL;
+        }
+        const int req_l2 = *tune.condition_layer2;
+        if (req_l2 < 1 || req_l2 >= next.n_layers) {
+            if (err) *err = "control vector '" + name + "': condition_layer2 out of range";
+            return RAD_E_INVAL;
+        }
+        const int p2_layer = next.condition_probe2_layer >= 1
+                                 ? next.condition_probe2_layer
+                                 : (orig_cond_layer >= 1 ? orig_cond_layer : next.condition_layer);
+        if (p2_layer >= 1 && req_l2 != p2_layer) {
+            if (err) *err = "control vector '" + name +
+                            "': cannot change condition_layer2 on a dual-probe vector (w2 was calibrated for layer " +
+                            std::to_string(p2_layer) + "; re-upload to move probe 2)";
             return RAD_E_INVAL;
         }
     }
@@ -4793,7 +4896,7 @@ int CvecSlots::retune_cond_ext(const std::string& name, const CvecTune& tune,
 
 bool CvecSlots::slot_cond_meta(int slot, std::string* name, int* layer, float* tau,
                                bool* invert, bool* has_probe2, float* tau2,
-                               bool* invert2) const {
+                               bool* invert2, int* layer2) const {
     std::lock_guard<std::mutex> lk(s_->mu);
     if (slot < 0 || (size_t) slot >= s_->slots.size()) return false;
     const State::Slot& x = s_->slots[(size_t) slot];
@@ -4805,6 +4908,12 @@ bool CvecSlots::slot_cond_meta(int slot, std::string* name, int* layer, float* t
     if (has_probe2) *has_probe2 = x.cv.has_condition_probe2();
     if (tau2) *tau2 = x.cv.condition_threshold2;
     if (invert2) *invert2 = x.cv.condition_invert2;
+    if (layer2) {
+        *layer2 = x.cv.has_condition_probe2()
+                      ? (x.cv.condition_probe2_layer >= 1 ? x.cv.condition_probe2_layer
+                                                          : x.cv.condition_layer)
+                      : -1;
+    }
     return true;
 }
 
@@ -4901,6 +5010,10 @@ std::string CvecSlots::json() const {
                 e["condition_threshold"] = x.cv.condition_threshold;
                 e["condition_invert"] = x.cv.condition_invert;
                 if (x.cv.has_condition_probe2()) {
+                    const int l2 = x.cv.condition_probe2_layer >= 1
+                                       ? x.cv.condition_probe2_layer
+                                       : x.cv.condition_layer;
+                    e["condition_layer2"] = l2;
                     e["condition_threshold2"] = x.cv.condition_threshold2;
                     e["condition_invert2"] = x.cv.condition_invert2;
                     e["has_probe2"] = true;

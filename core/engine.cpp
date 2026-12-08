@@ -2135,6 +2135,11 @@ int Engine::step_loop() {
                         if (slot < 0 || slot >= n_slots || card < 0 || card >= kCondProjMaxSeqSlots) continue;
                         std::string sname = std::to_string(slot);
                         int clayer = cvec_.condition_layer;
+                        int clayer2 = cvec_.has_condition_probe2()
+                                          ? (cvec_.condition_probe2_layer >= 1
+                                                 ? cvec_.condition_probe2_layer
+                                                 : cvec_.condition_layer)
+                                          : -1;
                         float tau = cvec_.condition_threshold;
                         bool inv = cvec_.condition_invert;
                         bool has_p2 = cvec_.has_condition_probe2();
@@ -2142,9 +2147,14 @@ int Engine::step_loop() {
                         bool inv2 = cvec_.condition_invert2;
                         if (cvec_slots_)
                             (void) cvec_slots_->slot_cond_meta(slot, &sname, &clayer, &tau, &inv,
-                                                               &has_p2, &tau2, &inv2);
+                                                               &has_p2, &tau2, &inv2, &clayer2);
                         const size_t idx = (size_t) card * (size_t) n_slots + (size_t) slot;
-                        if (has_p2) {
+                        if (has_p2 && clayer2 >= 1 && clayer2 != clayer) {
+                            RAD_INFO("cond_proj slot=%s card=%d layer=%d layer2=%d score=%.4f tau=%.4f invert=%d "
+                                     "tau2=%.4f invert2=%d active=%d",
+                                     sname.c_str(), card, clayer, clayer2, (double) sc_h[idx], (double) tau,
+                                     inv ? 1 : 0, (double) tau2, inv2 ? 1 : 0, (int) act_h[idx]);
+                        } else if (has_p2) {
                             RAD_INFO("cond_proj slot=%s card=%d layer=%d score=%.4f tau=%.4f invert=%d "
                                      "tau2=%.4f invert2=%d active=%d",
                                      sname.c_str(), card, clayer, (double) sc_h[idx], (double) tau,
@@ -7418,8 +7428,14 @@ std::string Engine::cvec_list_json() const {
 
 static std::string cvec_cond_summary(const ControlVector& cv) {
     if (!cv.has_condition()) return {};
-    return fmt(", cond L%d tau=%.3f%s", cv.condition_layer,
-               (double)cv.condition_threshold, cv.condition_invert ? " inv" : "");
+    std::string s = fmt(", cond L%d tau=%.3f%s", cv.condition_layer,
+                        (double)cv.condition_threshold, cv.condition_invert ? " inv" : "");
+    if (cv.has_condition_probe2()) {
+        const int l2 = cv.condition_probe2_layer >= 1 ? cv.condition_probe2_layer : cv.condition_layer;
+        s += fmt(" | probe2 L%d tau2=%.3f%s", l2, (double)cv.condition_threshold2,
+                 cv.condition_invert2 ? " inv" : "");
+    }
+    return s;
 }
 
 int Engine::cvec_upload_bytes(const std::string& name, std::vector<uint8_t> bytes,

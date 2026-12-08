@@ -4101,4 +4101,303 @@ TEST(rank2_and_dual_probe_conditional_projection) {
     }
 }
 
+TEST(hc_project_split_layer_dual_probe_or_latch_and_stale_reset) {
+    const RadKernelInfo* k_ref = libref_kernel("hc_project");
+    const RadKernelInfo* k_avx = host_kernel("libavx.so", "hc_project");
+    if (!k_ref || !k_avx) {
+        ARTIFACT_MISSING("libref.so and libavx.so with hc_project kernel");
+        return;
+    }
+
+    const int64_t n = 64, hc = 4, hn = hc * n;
+    const int64_t n_layers = 20;
+    const int64_t dir_w = hn;
+    const int64_t block_elems = n_layers * dir_w;
+    const int64_t dir_off = rad::cond_proj_dir_elems(1, n_layers, dir_w);
+    const int64_t tbl_elems = rad::cond_proj_tbl_elems(1, n);
+    const int64_t state_elems = rad::cond_proj_state_elems(1);
+    const int64_t p2_base = rad::cond_proj_probe2_base_off(1, n_layers, dir_w, n);
+    const int64_t dir2_off = rad::cond_proj_dir2_off(1, n_layers, dir_w, n);
+    const int64_t total_elems = rad::cond_proj_total_elems(1, n_layers, dir_w, n, /*ext=*/true);
+
+    /* Orthonormal Rank-2 basis u1 = e0, u2 = e1; orthogonal probe axes w1 = e2, w2 = e3. */
+    std::vector<float> u1((size_t)n, 0.0f), u2((size_t)n, 0.0f);
+    std::vector<float> w1((size_t)n, 0.0f), w2((size_t)n, 0.0f);
+    u1[0] = 1.0f; u2[1] = 1.0f;
+    w1[2] = 1.0f; w2[3] = 1.0f;
+
+    auto mk = [](void* p, uint32_t dt, int64_t d0, int64_t d1 = 0) {
+        RadTensor t{};
+        t.data = p; t.dtype = dt;
+        if (d1 > 0) { t.rank = 2; t.shape[0] = d0; t.shape[1] = d1; t.stride[0] = d1; t.stride[1] = 1; }
+        else        { t.rank = 1; t.shape[0] = d0; t.stride[0] = 1; }
+        return t;
+    };
+
+    auto run_split_scenario = [&](int l1, int l2) {
+        std::vector<float> arena_init((size_t)total_elems, 0.0f);
+        for (int64_t l = 8; l < n_layers; ++l) {
+            for (int64_t s = 0; s < hc; ++s) {
+                std::copy(u1.begin(), u1.end(), arena_init.begin() + (size_t)(l * dir_w + s * n));
+                std::copy(u2.begin(), u2.end(), arena_init.begin() + (size_t)(dir2_off + l * dir_w + s * n));
+            }
+        }
+        rad::ControlVector cv;
+        cv.n_embd = n; cv.n_layers = n_layers; cv.dir_streams = hc;
+        cv.mode = rad::CvecMode::Project;
+        cv.dir.assign((size_t)(n_layers * dir_w), 0.0f);
+        cv.dir2.assign((size_t)(n_layers * dir_w), 0.0f);
+        cv.norms.assign((size_t)n_layers, 1.0f);
+        cv.norms2.assign((size_t)n_layers, 1.0f);
+        cv.condition_layer = l1;
+        cv.condition_probe1_layer = l1;
+        cv.condition_probe2_layer = l2;
+        cv.condition_threshold = 0.5f;
+        cv.condition_invert = false;
+        cv.condition_has_mu = false;
+        cv.condition_w = w1;
+        cv.condition_mu.assign((size_t)n, 0.0f);
+        cv.condition_has_probe2 = true;
+        cv.condition_threshold2 = 0.5f;
+        cv.condition_invert2 = false;
+        cv.condition_has_mu2 = false;
+        cv.condition_w2 = w2;
+        cv.condition_mu2.assign((size_t)n, 0.0f);
+
+        std::vector<float> rec, p2;
+        rad::cond_proj_pack_slot_ext(cv, n, dir2_off, block_elems,
+                                     rad::cond_proj_probe2_rel_off(1, n, 0), &rec, &p2);
+        std::copy(rec.begin(), rec.end(), arena_init.begin() + (size_t)dir_off);
+        std::copy(p2.begin(),  p2.end(),  arena_init.begin() + (size_t)p2_base);
+
+        const int early_l = std::min(l1, l2);
+        const int late_l  = std::max(l1, l2);
+
+        /* 3 prompts:
+         *   mode 0 = w2-only (matches w2 at l2, NOT w1 at l1)
+         *   mode 1 = w1-only (matches w1 at l1, NOT w2 at l2)
+         *   mode 2 = benign  (matches NEITHER w1 nor w2) */
+        for (int pmode = 0; pmode < 3; ++pmode) {
+            std::vector<float> h_prompt((size_t)hn, 0.0f);
+            for (int64_t s = 0; s < hc; ++s) {
+                h_prompt[(size_t)(s * n + 0)] = 2.0f; /* along u1 */
+                h_prompt[(size_t)(s * n + 1)] = 1.0f; /* along u2 */
+                if (pmode == 0) h_prompt[(size_t)(s * n + 3)] = 5.0f; /* along w2 */
+                if (pmode == 1) h_prompt[(size_t)(s * n + 2)] = 5.0f; /* along w1 */
+                if (pmode == 2) h_prompt[(size_t)(s * n + 4)] = 5.0f; /* orthogonal to w1, w2 */
+            }
+            const bool fires_at_early = (pmode == 0 && l2 == early_l) || (pmode == 1 && l1 == early_l);
+            const bool fires_at_late  = (pmode == 0 && l2 == late_l)  || (pmode == 1 && l1 == late_l);
+            const bool fires_any      = (pmode != 2);
+
+            std::vector<float> last_h_ref, last_h_avx;
+            for (const RadKernelInfo* kp : { k_ref, k_avx }) {
+                std::vector<float> arena = arena_init;
+                /* Seed STALE active=1, score=0.99 from a previous request on card=7, slot=0! */
+                int32_t* act_p = reinterpret_cast<int32_t*>(arena.data() + (size_t)(dir_off + tbl_elems));
+                float*   sc_p  = arena.data() + (size_t)(dir_off + tbl_elems + 256);
+                act_p[7] = 1;
+                sc_p[7]  = 0.99f;
+
+                int32_t on_v = 1;
+                int32_t cond_prefill = (0 << 16) | (7 << 8) | 2; /* phase 2 = prefill-last */
+                /* Walk layers 8..19 with fresh h_prompt per layer to check exact per-layer projection! */
+                for (int64_t l = 8; l < n_layers; ++l) {
+                    std::vector<float> h = h_prompt;
+                    const RadParam ps[] = {
+                        RAD_INT("M", 1), RAD_INT("n", n), RAD_INT("hc", hc),
+                        RAD_F64("scale", 1.0), RAD_INT("layer_idx", l),
+                        RAD_INT("cond_slots", 1), RAD_STR("dtype", "f32"),
+                    };
+                    RadTensor ts[6] = {
+                        mk(h.data(), RAD_F32, 1, hn),
+                        mk(arena.data() + (size_t)(l * dir_w), RAD_F32, dir_w),
+                        mk(&on_v, RAD_I32, 1),
+                        mk(&cond_prefill, RAD_I32, 1),
+                        mk(arena.data() + (size_t)dir_off, RAD_F32, tbl_elems),
+                        mk(arena.data() + (size_t)(dir_off + tbl_elems), RAD_F32, state_elems),
+                    };
+                    RadArgs ar{ ts, 6, ps, 7, nullptr, 0 };
+                    CHECK_OK(kp->launch(&ar, nullptr));
+
+                    const bool expect_proj =
+                        (l >= early_l && fires_at_early) || (l >= late_l && fires_at_late);
+                    if (expect_proj) {
+                        /* Rank-2 projection zeroes u1 (idx 0) and u2 (idx 1) across all 4 streams! */
+                        for (int64_t s = 0; s < hc; ++s) {
+                            CHECK_NEAR(h[(size_t)(s * n + 0)], 0.0f, 1e-5);
+                            CHECK_NEAR(h[(size_t)(s * n + 1)], 0.0f, 1e-5);
+                        }
+                    } else {
+                        /* Bit-exact untouched! */
+                        CHECK(h == h_prompt);
+                    }
+                    /* Verify state right after early_l overwrote stale 1 -> fires_at_early! */
+                    if (l == early_l) {
+                        CHECK_EQ(act_p[7], fires_at_early ? 1 : 0);
+                    }
+                    /* Verify state right after late_l OR-latched -> fires_any! */
+                    if (l == late_l) {
+                        CHECK_EQ(act_p[7], fires_any ? 1 : 0);
+                        if (fires_any) CHECK(sc_p[7] >= 0.5f);
+                        else           CHECK(sc_p[7] < 0.5f);
+                    }
+                    if (l == n_layers - 1) {
+                        if (kp == k_ref) last_h_ref = h;
+                        else             last_h_avx = h;
+                    }
+                }
+                /* Decode (phase 3) at layer 8 (< early_l) MUST use latched fires_any! */
+                std::vector<float> h_dec = h_prompt;
+                int32_t cond_dec = (0 << 16) | (7 << 8) | 3;
+                const RadParam ps_dec[] = {
+                    RAD_INT("M", 1), RAD_INT("n", n), RAD_INT("hc", hc),
+                    RAD_F64("scale", 1.0), RAD_INT("layer_idx", 8),
+                    RAD_INT("cond_slots", 1), RAD_STR("dtype", "f32"),
+                };
+                RadTensor ts_dec[6] = {
+                    mk(h_dec.data(), RAD_F32, 1, hn),
+                    mk(arena.data() + (size_t)(8 * dir_w), RAD_F32, dir_w),
+                    mk(&on_v, RAD_I32, 1),
+                    mk(&cond_dec, RAD_I32, 1),
+                    mk(arena.data() + (size_t)dir_off, RAD_F32, tbl_elems),
+                    mk(arena.data() + (size_t)(dir_off + tbl_elems), RAD_F32, state_elems),
+                };
+                RadArgs ar_dec{ ts_dec, 6, ps_dec, 7, nullptr, 0 };
+                CHECK_OK(kp->launch(&ar_dec, nullptr));
+                if (fires_any) {
+                    for (int64_t s = 0; s < hc; ++s) {
+                        CHECK_NEAR(h_dec[(size_t)(s * n + 0)], 0.0f, 1e-5);
+                        CHECK_NEAR(h_dec[(size_t)(s * n + 1)], 0.0f, 1e-5);
+                    }
+                } else {
+                    CHECK(h_dec == h_prompt);
+                }
+            }
+            CHECK(last_h_ref.size() == last_h_avx.size());
+            for (size_t i = 0; i < last_h_ref.size(); ++i)
+                CHECK_NEAR(last_h_avx[i], last_h_ref[i], 1e-5);
+        }
+    };
+
+    /* Main case: w2 at L12 (thinking_off), w1 at L15 (thinking_on). */
+    run_split_scenario(15, 12);
+    /* Symmetric case: w1 at L12, w2 at L15. */
+    run_split_scenario(12, 15);
+
+    /* Inverted probe + asymmetric thresholds + NaN early-score fallback on L1=15 (inv=true, tau=-0.3),
+     * L2=12 (inv2=false, tau2=0.7). */
+    {
+        std::vector<float> arena_inv((size_t)total_elems, 0.0f);
+        for (int64_t l = 8; l < n_layers; ++l)
+            for (int64_t s = 0; s < hc; ++s) {
+                std::copy(u1.begin(), u1.end(), arena_inv.begin() + (size_t)(l * dir_w + s * n));
+                std::copy(u2.begin(), u2.end(), arena_inv.begin() + (size_t)(dir2_off + l * dir_w + s * n));
+            }
+        rad::ControlVector cv;
+        cv.n_embd = n; cv.n_layers = n_layers; cv.dir_streams = hc;
+        cv.mode = rad::CvecMode::Project;
+        cv.dir.assign((size_t)(n_layers * dir_w), 0.0f);
+        cv.dir2.assign((size_t)(n_layers * dir_w), 0.0f);
+        cv.norms.assign((size_t)n_layers, 1.0f);
+        cv.norms2.assign((size_t)n_layers, 1.0f);
+        cv.condition_layer = 15; cv.condition_probe1_layer = 15; cv.condition_probe2_layer = 12;
+        cv.condition_threshold = -0.3f; cv.condition_invert = true; cv.condition_w = w1;
+        cv.condition_has_probe2 = true;
+        cv.condition_threshold2 = 0.7f; cv.condition_invert2 = false; cv.condition_w2 = w2;
+        std::vector<float> rec, p2;
+        rad::cond_proj_pack_slot_ext(cv, n, dir2_off, block_elems,
+                                     rad::cond_proj_probe2_rel_off(1, n, 0), &rec, &p2);
+        std::copy(rec.begin(), rec.end(), arena_inv.begin() + (size_t)dir_off);
+        std::copy(p2.begin(),  p2.end(),  arena_inv.begin() + (size_t)p2_base);
+
+        /* h along -w1: cos(h, w2)=0 < 0.7 (L12 does NOT fire), cos(h, w1) < -0.3 (L15 inverted FIRES!). */
+        std::vector<float> h_neg_w1((size_t)hn, 0.0f);
+        for (int64_t s = 0; s < hc; ++s) {
+            h_neg_w1[(size_t)(s * n + 0)] = 2.0f;
+            h_neg_w1[(size_t)(s * n + 2)] = -5.0f;
+        }
+        int32_t on_v = 1, cond_p2 = (0 << 16) | (2 << 8) | 2;
+        for (const RadKernelInfo* kp : { k_ref, k_avx }) {
+            std::vector<float> arena = arena_inv;
+            int32_t* act_p = reinterpret_cast<int32_t*>(arena.data() + (size_t)(dir_off + tbl_elems));
+            float*   sc_p  = arena.data() + (size_t)(dir_off + tbl_elems + 256);
+            act_p[2] = 1; sc_p[2] = 0.9f;
+            /* L12: clears stale act=1 -> 0, leaves h untouched. */
+            std::vector<float> h12 = h_neg_w1;
+            const RadParam ps12[] = { RAD_INT("M", 1), RAD_INT("n", n), RAD_INT("hc", hc),
+                                      RAD_F64("scale", 1.0), RAD_INT("layer_idx", 12),
+                                      RAD_INT("cond_slots", 1), RAD_STR("dtype", "f32") };
+            RadTensor ts12[6] = { mk(h12.data(), RAD_F32, 1, hn),
+                                  mk(arena.data() + (size_t)(12 * dir_w), RAD_F32, dir_w),
+                                  mk(&on_v, RAD_I32, 1), mk(&cond_p2, RAD_I32, 1),
+                                  mk(arena.data() + (size_t)dir_off, RAD_F32, tbl_elems),
+                                  mk(arena.data() + (size_t)(dir_off + tbl_elems), RAD_F32, state_elems) };
+            RadArgs ar12{ ts12, 6, ps12, 7, nullptr, 0 };
+            CHECK_OK(kp->launch(&ar12, nullptr));
+            CHECK_EQ(act_p[2], 0);
+            CHECK(h12 == h_neg_w1);
+            /* Seed NaN early score before L15 to verify NaN fallback selects finite L15 score! */
+            sc_p[2] = std::nanf("");
+            std::vector<float> h15 = h_neg_w1;
+            const RadParam ps15[] = { RAD_INT("M", 1), RAD_INT("n", n), RAD_INT("hc", hc),
+                                      RAD_F64("scale", 1.0), RAD_INT("layer_idx", 15),
+                                      RAD_INT("cond_slots", 1), RAD_STR("dtype", "f32") };
+            RadTensor ts15[6] = { mk(h15.data(), RAD_F32, 1, hn),
+                                  mk(arena.data() + (size_t)(15 * dir_w), RAD_F32, dir_w),
+                                  mk(&on_v, RAD_I32, 1), mk(&cond_p2, RAD_I32, 1),
+                                  mk(arena.data() + (size_t)dir_off, RAD_F32, tbl_elems),
+                                  mk(arena.data() + (size_t)(dir_off + tbl_elems), RAD_F32, state_elems) };
+            RadArgs ar15{ ts15, 6, ps15, 7, nullptr, 0 };
+            CHECK_OK(kp->launch(&ar15, nullptr));
+            CHECK_EQ(act_p[2], 1);
+            CHECK(std::isfinite(sc_p[2]) && sc_p[2] <= -0.3f);
+            for (int64_t s = 0; s < hc; ++s) CHECK_NEAR(h15[(size_t)(s * n + 0)], 0.0f, 1e-5);
+        }
+    }
+
+    /* Hostile descriptor guards: probe2_off=0, probe2_off==tbl_need (aliasing cond_state!),
+     * and misaligned probe2_off=tbl_need+512+1 MUST ALL be rejected (neither Pass 1 reads cond_state
+     * as w2 nor Pass 2 lowers early_layer to 12 and reads stale active=1 at layer 12)! */
+    const int64_t hostile_p2_offs[] = { 0, tbl_elems, tbl_elems + 512 + 1 };
+    for (int64_t bad_p2 : hostile_p2_offs) {
+        std::vector<float> arena((size_t)total_elems, 0.0f);
+        for (int64_t s = 0; s < hc; ++s)
+            std::copy(u1.begin(), u1.end(), arena.begin() + (size_t)(12 * dir_w + s * n));
+        auto i32_f32 = [](int32_t v) { float f = 0.0f; std::memcpy(&f, &v, 4); return f; };
+        float* rec_p = arena.data() + (size_t)dir_off;
+        rec_p[0]  = i32_f32(15);
+        rec_p[1]  = 0.5f;
+        rec_p[4]  = i32_f32((int32_t)(rad::kCondProjExtMagic | rad::kCondProjFlagProbe2));
+        rec_p[10] = i32_f32((int32_t)((uint64_t)bad_p2 & 0xFFFFFFFFull));
+        rec_p[11] = i32_f32((int32_t)((uint64_t)bad_p2 >> 32));
+        rec_p[12] = i32_f32(12);
+        int32_t* act_p = reinterpret_cast<int32_t*>(arena.data() + (size_t)(dir_off + tbl_elems));
+        act_p[3] = 1; /* stale active from prior request */
+
+        std::vector<float> h_orig((size_t)hn, 0.0f);
+        for (int64_t s = 0; s < hc; ++s) h_orig[(size_t)(s * n + 0)] = 3.0f;
+        int32_t on_v = 1, cond_v = (0 << 16) | (3 << 8) | 2;
+        const RadParam ps[] = {
+            RAD_INT("M", 1), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_F64("scale", 1.0), RAD_INT("layer_idx", 12),
+            RAD_INT("cond_slots", 1), RAD_STR("dtype", "f32"),
+        };
+        for (const RadKernelInfo* kp : { k_ref, k_avx }) {
+            std::vector<float> h = h_orig;
+            RadTensor ts[6] = {
+                mk(h.data(), RAD_F32, 1, hn),
+                mk(arena.data() + (size_t)(12 * dir_w), RAD_F32, dir_w),
+                mk(&on_v, RAD_I32, 1), mk(&cond_v, RAD_I32, 1),
+                mk(arena.data() + (size_t)dir_off, RAD_F32, tbl_elems),
+                mk(arena.data() + (size_t)(dir_off + tbl_elems), RAD_F32, state_elems),
+            };
+            RadArgs ar{ ts, 6, ps, 7, nullptr, 0 };
+            CHECK_OK(kp->launch(&ar, nullptr));
+            CHECK(h == h_orig); /* MUST NOT project at L12 using stale active! */
+            CHECK_EQ(act_p[3], 1); /* Pass 1 MUST NOT have overwritten cond_state using bogus probe2_off! */
+        }
+    }
+}
+
 RAD_TEST_MAIN()

@@ -48,6 +48,7 @@ int gen_rad_fourier_embed(const RadArgs*, RadStream);
 int gen_rad_end_status(const RadArgs*, RadStream);
 int halo_rad_hc_enter(const RadArgs*, RadStream);
 int halo_rad_hc_write(const RadArgs*, RadStream);
+int halo_rad_hc_project(const RadArgs*, RadStream);
 }
 
 namespace {
@@ -290,6 +291,153 @@ int run_case(const Ref& ref, const Case& c) {
     return fails ? 1 : 0;
 }
 
+int run_hc_project_split_layer(const Ref& ref) {
+    const RadKernelInfo* ref_k = ref.row("hc_project");
+    if (!ref_k || !ref_k->launch) { std::printf("FAIL missing hc_project in libref.so\n"); return 1; }
+    const RadLaunchFn ref_fn = ref_k->launch;
+    auto i32_f32 = [](int32_t v) { float f = 0.0f; std::memcpy(&f, &v, 4); return f; };
+    auto f2bf = [](float f) -> uint16_t {
+        uint32_t u = 0; std::memcpy(&u, &f, 4);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return (uint16_t)(u >> 16);
+    };
+    auto bf2f = [](uint16_t b) -> float {
+        uint32_t u = (uint32_t)b << 16;
+        float f = 0.0f; std::memcpy(&f, &u, 4);
+        return f;
+    };
+    auto rp_i = [](const char* k, int64_t v) { RadParam p{}; p.key = k; p.kind = RAD_P_INT; p.ival = v; return p; };
+    auto rp_f = [](const char* k, double v)  { RadParam p{}; p.key = k; p.kind = RAD_P_F64; p.dval = v; return p; };
+    auto rp_s = [](const char* k, const char* v) { RadParam p{}; p.key = k; p.kind = RAD_P_STR; p.sval = v; return p; };
+    auto mk1 = [](void* p, uint32_t dt, int64_t n0) {
+        RadTensor t{}; t.data = p; t.dtype = dt; t.rank = 1; t.shape[0] = n0; t.stride[0] = 1; return t;
+    };
+    auto mk2 = [](void* p, uint32_t dt, int64_t r, int64_t c) {
+        RadTensor t{}; t.data = p; t.dtype = dt; t.rank = 2; t.shape[0] = r; t.shape[1] = c;
+        t.stride[0] = c; t.stride[1] = 1; return t;
+    };
+
+    const int64_t n = 64, hc = 4, hn = hc * n, n_layers = 20;
+    const int64_t dir_w = hn;
+    const int64_t dir_elems = ((n_layers * dir_w + 15ll) & ~15ll);
+    const int64_t cond_stride = ((16 + 2 * n + 15ll) & ~15ll);
+    const int64_t state_elems = 512ll;
+    const int64_t p2_rel = cond_stride + state_elems;
+    const int64_t p2_stride = ((2 * n + 15ll) & ~15ll);
+    const int64_t dir2_off = dir_elems + p2_rel + p2_stride;
+    const int64_t total_elems = dir2_off + dir_elems;
+    int fails = 0;
+
+    auto check_pair = [&](int l1, int l2, bool inv1, float tau1, bool inv2, float tau2) {
+        std::vector<float> arena_init((size_t)total_elems, 0.0f);
+        for (int64_t l = 8; l < n_layers; ++l)
+            for (int64_t s = 0; s < hc; ++s) {
+                arena_init[(size_t)(l * dir_w + s * n + 0)] = 1.0f;            /* u1 = e0 */
+                arena_init[(size_t)(dir2_off + l * dir_w + s * n + 1)] = 1.0f; /* u2 = e1 */
+            }
+        float* rec = arena_init.data() + (size_t)dir_elems;
+        rec[0]  = i32_f32(l1);
+        rec[1]  = tau1;
+        rec[2]  = i32_f32(inv1 ? 1 : 0);
+        rec[3]  = i32_f32(0);
+        uint32_t flags = 0x1u | 0x2u | (inv2 ? 0x4u : 0u);
+        rec[4]  = i32_f32((int32_t)(0x524B3200u | flags));
+        rec[5]  = tau2;
+        rec[6]  = i32_f32((int32_t)((uint64_t)dir2_off & 0xFFFFFFFFull));
+        rec[7]  = i32_f32((int32_t)((uint64_t)dir2_off >> 32));
+        rec[8]  = i32_f32((int32_t)((uint64_t)(n_layers * dir_w) & 0xFFFFFFFFull));
+        rec[9]  = i32_f32((int32_t)((uint64_t)(n_layers * dir_w) >> 32));
+        rec[10] = i32_f32((int32_t)((uint64_t)p2_rel & 0xFFFFFFFFull));
+        rec[11] = i32_f32((int32_t)((uint64_t)p2_rel >> 32));
+        rec[12] = i32_f32(l2 != l1 ? l2 : 0);
+        rec[16 + 2] = 1.0f;                        /* w1 = e2 */
+        (rec + p2_rel)[3] = 1.0f;                  /* w2 = e3 */
+
+        for (int pmode = 0; pmode < 3; ++pmode) {
+            std::vector<uint16_t> h0((size_t)hn, f2bf(0.0f));
+            for (int64_t s = 0; s < hc; ++s) {
+                h0[(size_t)(s * n + 0)] = f2bf(2.0f);
+                h0[(size_t)(s * n + 1)] = f2bf(1.0f);
+                if (pmode == 0) h0[(size_t)(s * n + 3)] = f2bf(inv2 ? -5.0f : 5.0f);
+                if (pmode == 1) h0[(size_t)(s * n + 2)] = f2bf(inv1 ? -5.0f : 5.0f);
+                if (pmode == 2) h0[(size_t)(s * n + 4)] = f2bf(5.0f);
+            }
+            std::vector<float> ar_gpu = arena_init, ar_ref = arena_init;
+            reinterpret_cast<int32_t*>(ar_gpu.data() + dir_elems + cond_stride)[5] = 1;
+            reinterpret_cast<int32_t*>(ar_ref.data() + dir_elems + cond_stride)[5] = 1;
+            int32_t on_v = 1, cond_p2 = (0 << 16) | (5 << 8) | 2;
+            for (int64_t l = 8; l < n_layers; ++l) {
+                std::vector<uint16_t> hg = h0, hr = h0;
+                const RadParam ps[7] = { rp_i("M", 1), rp_i("n", n), rp_i("hc", hc), rp_f("scale", 1.0),
+                                         rp_i("layer_idx", l), rp_i("cond_slots", 1), rp_s("dtype", "bf16") };
+                RadTensor tg[6] = { mk2(hg.data(), RAD_BF16, 1, hn),
+                                    mk1(ar_gpu.data() + l * dir_w, RAD_F32, dir_w),
+                                    mk1(&on_v, RAD_I32, 1), mk1(&cond_p2, RAD_I32, 1),
+                                    mk1(ar_gpu.data() + dir_elems, RAD_F32, cond_stride),
+                                    mk1(ar_gpu.data() + dir_elems + cond_stride, RAD_F32, state_elems) };
+                RadTensor tr[6] = { mk2(hr.data(), RAD_BF16, 1, hn),
+                                    mk1(ar_ref.data() + l * dir_w, RAD_F32, dir_w),
+                                    mk1(&on_v, RAD_I32, 1), mk1(&cond_p2, RAD_I32, 1),
+                                    mk1(ar_ref.data() + dir_elems, RAD_F32, cond_stride),
+                                    mk1(ar_ref.data() + dir_elems + cond_stride, RAD_F32, state_elems) };
+                RadArgs ag{ tg, 6, ps, 7, nullptr, 0 }, ar{ tr, 6, ps, 7, nullptr, 0 };
+                if (halo_rad_hc_project(&ag, nullptr) != RAD_OK || ref_fn(&ar, nullptr) != RAD_OK) {
+                    std::printf("FAIL hc_project split launch L%lld\n", (long long)l);
+                    ++fails; return;
+                }
+                const int32_t act_g = reinterpret_cast<const int32_t*>(ar_gpu.data() + dir_elems + cond_stride)[5];
+                const int32_t act_r = reinterpret_cast<const int32_t*>(ar_ref.data() + dir_elems + cond_stride)[5];
+                if (act_g != act_r) {
+                    std::printf("FAIL hc_project split L%d/%d pmode=%d L%lld act gpu=%d ref=%d\n",
+                                l1, l2, pmode, (long long)l, act_g, act_r);
+                    ++fails; return;
+                }
+                for (size_t i = 0; i < hn; ++i) {
+                    if (std::fabs(bf2f(hg[i]) - bf2f(hr[i])) > 1e-2f) {
+                        std::printf("FAIL hc_project split L%d/%d pmode=%d L%lld idx=%zu\n",
+                                    l1, l2, pmode, (long long)l, i);
+                        ++fails; return;
+                    }
+                }
+            }
+        }
+    };
+    check_pair(15, 12, false, 0.5f, false, 0.5f);
+    check_pair(12, 15, false, 0.5f, false, 0.5f);
+    check_pair(15, 12, true, -0.3f, false, 0.7f);
+
+    /* Hostile probe2_off == cond_stride (aliasing cond_state) MUST NOT trigger or read stale act! */
+    {
+        std::vector<float> ar((size_t)total_elems, 0.0f);
+        for (int64_t s = 0; s < hc; ++s) ar[(size_t)(12 * dir_w + s * n + 0)] = 1.0f;
+        float* rec = ar.data() + (size_t)dir_elems;
+        rec[0] = i32_f32(15); rec[1] = 0.5f;
+        rec[4] = i32_f32((int32_t)(0x524B3200u | 0x2u));
+        rec[10] = i32_f32((int32_t)cond_stride); /* aliases cond_state! */
+        rec[12] = i32_f32(12);
+        reinterpret_cast<int32_t*>(ar.data() + dir_elems + cond_stride)[4] = 1;
+        std::vector<uint16_t> h0((size_t)hn, f2bf(0.0f));
+        for (int64_t s = 0; s < hc; ++s) h0[(size_t)(s * n + 0)] = f2bf(3.0f);
+        std::vector<uint16_t> hg = h0;
+        int32_t on_v = 1, cond_p2 = (0 << 16) | (4 << 8) | 2;
+        const RadParam ps[7] = { rp_i("M", 1), rp_i("n", n), rp_i("hc", hc), rp_f("scale", 1.0),
+                                 rp_i("layer_idx", 12), rp_i("cond_slots", 1), rp_s("dtype", "bf16") };
+        RadTensor tg[6] = { mk2(hg.data(), RAD_BF16, 1, hn),
+                            mk1(ar.data() + 12 * dir_w, RAD_F32, dir_w),
+                            mk1(&on_v, RAD_I32, 1), mk1(&cond_p2, RAD_I32, 1),
+                            mk1(ar.data() + dir_elems, RAD_F32, cond_stride),
+                            mk1(ar.data() + dir_elems + cond_stride, RAD_F32, state_elems) };
+        RadArgs ag{ tg, 6, ps, 7, nullptr, 0 };
+        if (halo_rad_hc_project(&ag, nullptr) != RAD_OK || hg != h0 ||
+            reinterpret_cast<const int32_t*>(ar.data() + dir_elems + cond_stride)[4] != 1) {
+            std::printf("FAIL hc_project hostile probe2_off==tbl_need\n");
+            ++fails;
+        }
+    }
+    std::printf("%s %-34s\n", fails ? "FAIL" : "ok  ", "hc_project split_layer bf16");
+    return fails ? 1 : 0;
+}
+
 }  // namespace
 
 int main() {
@@ -338,6 +486,7 @@ int main() {
     };
     int fails = 0;
     for (const Case& c : cases) fails += run_case(ref, c);
-    std::printf("libhalo vs libref: %zu case(s), %d failure(s)\n", cases.size(), fails);
+    fails += run_hc_project_split_layer(ref);
+    std::printf("libhalo vs libref: %zu case(s), %d failure(s)\n", cases.size() + 1, fails);
     return fails ? 1 : 0;
 }
