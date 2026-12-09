@@ -2369,7 +2369,7 @@ inline void MoeQEXL3::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool
                                         gram_dn_stem, gram_domain);
             const bool ce = !op_gram_dne ||
                             (!calib_dne_failed &&
-                             calib_dne.write(gram_dn_stem, c.expert_base, gram_domain,
+                             calib_dne.write(calib_dir(), gram_dn_stem, c.expert_base, gram_domain,
                                              rad_rank(c_)));
             /* Written: the host sums are done with (a layer's can be gigabytes). */
             calib_dne.acc = {};
