@@ -280,7 +280,7 @@ void Server::video_caps(json& caps, const IVideoGen* gen) {
     caps["video_fps_num"]        = info.fps_num;
     caps["video_fps_den"]        = info.fps_den;
     caps["video_max_text"]       = info.max_text;
-    caps["video_image_cond"]     = info.image_cond;
+    caps["video_image_cond"]     = info.image_cond && mm::decoder_available() && (info.image_crf <= 0 || mm::h264_roundtrip_available());
     caps["video_keyframes"]      = info.max_enc_side > 0;
     caps["video_max_ref_images"] = std::min(kMaxRefImages, (int32_t)info.max_ref_images);
     caps["video_max_ref_videos"] = std::min(kMaxRefVideos, (int32_t)info.max_ref_videos);
