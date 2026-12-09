@@ -626,7 +626,7 @@ TEST(nemotronh_probe_guards_enc_merge_overflow) {
     REQUIRE_EQ(nemotronh::probe(ok.meta(), &p), RAD_OK);
     CHECK_EQ(p.enc_merge, 4);
 
-    for (const char* bad : { "0", "-0.5", "1e-12", "1e-300" }) {
+    for (const char* bad : { "0", "-0.5", "3.2e-10", "1e-12", "1e-300" }) {
         MetaKV ov(empty);
         ov.set("vision_config.model_type", "radio")
           .set("vision_config.num_hidden_layers", "2")
