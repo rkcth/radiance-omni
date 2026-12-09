@@ -1,3 +1,4 @@
+#include <climits>
 // r4d_gdn_gated_norm_had_quant_i8.hip -- the GDN block's gated RMS norm, block Hadamard and
 // per-row int8 quantiser in one pass: out_proj's input on the 48 linear-attention layers (the
 // fourth rotated site in a W4A8 layer).
@@ -114,7 +115,7 @@ extern "C" int gen_rad_gdn_gated_norm_hq_i8(const RadArgs* args, RadStream strea
   // Interleaved-gate layout (see the kernel); zgrp 0 means contiguous.
   const long long zgrp = gen_geti_or(args, "zgrp", 0);
   const long long zblk = gen_geti_or(args, "zblk", 0);
-  if (zgrp < 0 || (zgrp > 0 && (zblk < had || zblk % had || K % zblk || zgrp < zblk)))
+  if (zgrp < 0 || (zgrp > 0 && (zblk < had || zblk % had || zgrp < zblk)))
     return GEN_NO(RAD_E_INVAL);
 
   long long Mx = 0, Mz = 0;
@@ -123,7 +124,10 @@ extern "C" int gen_rad_gdn_gated_norm_hq_i8(const RadArgs* args, RadStream strea
   if (zgrp == 0) {
     zrow = gen_rows_pitch(z, K, &Mz);
   } else {
-    const long long z_need = (K / zblk - 1) * zgrp + zblk;
+    const long long last_blk = (K - 1) / zblk;
+    const long long rem = K - last_blk * zblk;
+    if (last_blk > 0 && zgrp > (LLONG_MAX - rem) / last_blk) return GEN_NO(RAD_E_SHAPE);
+    const long long z_need = last_blk * zgrp + rem;
     if (z->rank < 2 || z->shape[z->rank - 1] < z_need) return GEN_NO(RAD_E_SHAPE);
     zrow = gen_rows_pitch(z, z->shape[z->rank - 1], &Mz);
     if (zrow >= 0 && zrow < z_need) return GEN_NO(RAD_E_STRIDE);

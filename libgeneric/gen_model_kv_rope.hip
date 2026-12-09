@@ -678,8 +678,8 @@ extern "C" int gen_rad_kv_store(const RadArgs* a, RadStream s) {
         const double vs = gen_getf(a, "v_scale", 1.0);
         if (!(ks > 0.0) || !(vs > 0.0) || !std::isfinite(ks) || !std::isfinite(vs))
             return GEN_NO(RAD_E_INVAL);
-        const float inv_ks = (float)(1.0 / ks);
-        const float inv_vs = (float)(1.0 / vs);
+        const float inv_ks = 1.0f / (float)ks;
+        const float inv_vs = 1.0f / (float)vs;
         if (!std::isfinite(inv_ks) || !std::isfinite(inv_vs))
             return GEN_NO(RAD_E_INVAL);
         const long long k_ld = g.k_ld ? g.k_ld : g.kv_heads * g.head_dim;
