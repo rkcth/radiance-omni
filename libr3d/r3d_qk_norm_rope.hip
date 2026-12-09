@@ -103,7 +103,7 @@ extern "C" int r3d_rad_qk_norm_rope(const RadArgs* args, RadStream stream) {
   if (hd <= 0 || nh <= 0 || nkv <= 0 || rot <= 0 || rot > hd || (rot & 1))
     return R3D_NO(RAD_E_SHAPE);
   if (hd > 1024 || hd % 32 || (rot / 2) % 32) return R3D_NO(RAD_E_SHAPE);
-  if (qkv->dtype != RAD_BF16 || !r3d_contig(qkv)) return R3D_NO(RAD_E_DTYPE);
+  if (qkv->dtype != RAD_BF16) return R3D_NO(RAD_E_DTYPE);
   if (!r3d_contig(pos) || (pos->dtype != RAD_I32 && pos->dtype != RAD_F32))
     return R3D_NO(RAD_E_DTYPE);
   if (pos->rank != 1 &&

@@ -4394,13 +4394,22 @@ static void check_qk_norm_rope_head_numerics() {
             return row->launch(&a, nullptr);
         };
         const int rc0 = call(k, qa);
-        const int rc1 = call(rk, qb);
         hipDeviceSynchronize();
+        std::vector<uint16_t> hb = x;
+        const int rc1 = [&]() {
+            RadTensor t[4];
+            t[0] = mat(hb.data(), RAD_BF16, M, qkv_d);
+            t[1] = vec(posv.data(), RAD_I32, M);
+            void* hg = c.bf16w ? (void*)wb.data() : (void*)wf.data();
+            t[2] = vec(hg, gdt, c.hd);
+            t[3] = vec(hg, gdt, c.hd);
+            RadArgs a{ t, 4, pp.data(), (int)pp.size(), nullptr, 0, nullptr, 0, 1 };
+            return rk->launch(&a, nullptr);
+        }();
         if (rc0 || rc1) { fail("%s: launches returned %d, %d", what, rc0, rc1); ++nfail; continue; }
 
-        std::vector<uint16_t> ha(x.size()), hb(x.size());
+        std::vector<uint16_t> ha(x.size());
         hipMemcpy(ha.data(), qa, x.size() * 2, hipMemcpyDeviceToHost);
-        hipMemcpy(hb.data(), qb, x.size() * 2, hipMemcpyDeviceToHost);
         std::vector<double> ref;
         std::vector<uint16_t> y;
         ref.reserve(x.size());
