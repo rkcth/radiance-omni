@@ -39,6 +39,8 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 extern __shared__ __align__(16) unsigned char r4d_ds41_sparse_dyn[];
 
@@ -2021,6 +2023,7 @@ int attn_dec_go(RadStream stream, const DsAttnArgs& s) {
     return R4D_EMIT(stream, (ds41_attn_dec_kernel<HG, NT, DPT, P, PVD, LF8, CH>), grid, dim3(NT), (uint32_t)lds, s);
 }
 
+
 /* The decode band's kernel. The form by how many (row, head) pairs the pass has, any choice giving
  * the same bits: a smaller head group for fewer pairs, a larger one as the pairs grow, each faster
  * at its band than the scalar kernel (by several times at one row). On an LDS refusal (long rows),
@@ -2031,10 +2034,10 @@ int attn_dec_emit(RadStream stream, const DsAttnArgs& s) {
     const long hr = (long)s.M * s.H;
     int c = hr <= 32 ? 0 : (hr <= 64 ? 1 : (hr <= 128 ? 2 : (hr <= 256 ? 3 : 4)));
     static const int next[8] = { -1, 0, 1, 2, 5, 6, 1, -1 };
-    /* An E4M3 latent takes the tiled PV forms only (its loads stay branch-free there), one head
-     * group size a band. */
-    static const int tiled[5] = { 7, 6, 5, 4, 4 };
-    static const int next8[8] = { -1, -1, -1, -1, 5, 6, 7, -1 };
+    /* An E4M3 latent takes the 1024-thread tiled PV forms (cases 8-11), each falling back to its
+     * 512-thread twin (cases 4-7) on an LDS refusal. Outputs are bit-identical (v2.7.0). */
+    static const int tiled[5] = { 11, 10, 9, 8, 8 };
+    static const int next8[12] = { -1, -1, -1, -1, 5, 6, 7, -1, 4, 5, 6, 7 };
     if (LF8) c = tiled[c];
     while (c >= 0) {
         int rc = RAD_E_UNSUPPORTED;
@@ -2044,6 +2047,10 @@ int attn_dec_emit(RadStream stream, const DsAttnArgs& s) {
                 case 5: rc = attn_dec_go<4, 512, 2, false, true, CH>(stream, s); break;
                 case 6: rc = attn_dec_go<2, 512, 2, false, true, CH>(stream, s); break;
                 case 7: rc = attn_dec_go<1, 512, 2, false, true, CH>(stream, s); break;
+                case 8: rc = attn_dec_go<8, 1024, 2, false, true, CH>(stream, s); break;
+                case 9: rc = attn_dec_go<4, 1024, 2, false, true, CH>(stream, s); break;
+                case 10: rc = attn_dec_go<2, 1024, 2, false, true, CH>(stream, s); break;
+                case 11: rc = attn_dec_go<1, 1024, 2, false, true, CH>(stream, s); break;
                 default: break;
             }
         } else {
