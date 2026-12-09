@@ -326,10 +326,7 @@ curl -s -X POST localhost:8000/admin/models/qwen3.8-27b/max-in-flight -H 'Conten
   - `RADIANCE_KERNELS`: comma/colon-separated kernel library precedence (overridden by `server.kernels`).
   - `RADIANCE_API_KEY` (or whatever `server.api-key-env` names): server auth token.
   - `RADIANCE_REL_COMPACT_MIN`: minimum sequence length for Inkling 2 relative-attention compaction.
-  - `RADIANCE_DS41_CHAIN`: `1` enables chained launches for DeepSeek V4.1's decode rows (the GGML-coded linears, lm_head and embedding, a layer's elementwise and mHC rows, the scored router, the sparse attention and its indexer, the three-rank one-shot all-reduce; not the routed experts); byte-identical to plain launches (read once per process; unset uses plain launches).
-  - `RADIANCE_DS41_CHAIN_MOE`: `n` (>= 1), with `RADIANCE_DS41_CHAIN`, chains the routed experts too (`moe_gemm_ggml_qk256_gemv`, `_qk32_gemv`) on decode steps of up to `n` tokens; larger steps keep them plain. Byte-identical to plain launches (read once per process; unset or `0` keeps them plain).
-  - `RADIANCE_DS41_ATTN_WIDE`: `1` runs DeepSeek V4.1's decode attention over an E4M3 latent in 1024-thread tiled forms instead of the 512-thread ones, each falling back to its 512-thread twin on an LDS refusal. Byte-identical (read once per process; unset keeps the 512-thread forms).
-  - `RADIANCE_MOE_SCATTER_CHAIN`: `1` chains `moe_scatter`'s small form (`moe_scatter_i32`, `moe_scatter_inv_i32`: one workgroup that sorts a MoE layer's routed slots) at decode heights where chained launches are on; the general form stays plain. Byte-identical to plain launches (read once per process; unset keeps it plain).
+  - `RADIANCE_DS41_CHAIN`: `1` enables chained launches for DeepSeek V4.1's decode rows (the GGML-coded linears, lm_head and embedding, a layer's elementwise and mHC rows, the scored router, the sparse attention and its indexer, the three-rank one-shot all-reduce; including moe_scatter and routed experts up to 4 tokens); byte-identical to plain launches (read once per process; unset uses plain launches).
   - `HF_TOKEN`: Hugging Face token used by `scripts/hfget.sh` for gated repos.
 - **Troubleshooting:**
   - *Unresolved ops at startup:* Check `RADIANCE_HOME`, run `rad-info --plugins`, and verify your GPU target matches a built kernel library (`libr4d` for `gfx12`, `libhalo`/`libr3d` for `gfx11`).

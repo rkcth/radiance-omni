@@ -44,7 +44,6 @@
 #include "r4d_ds41_ggml_mr.h"
 
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -3829,15 +3828,9 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     const long long tokens = a_sorted ? (T + top_k - 1) / top_k : AR;
     const long long L = ne < T ? ne : T;       /* experts that can have rows */
     /* The row's `chain` parameter (RadKernelChainFn): the decode band's kernels in their chained forms.
-     * RADIANCE_DS41_CHAIN_MOE=N, which lists these rows (r4d_rows.cpp), keeps them plain above N
-     * tokens: on 3x R9700 at 8 chats their chained blocks, launched ahead, slowed the wider kernels
-     * in front of them. */
-    static const long long moe_tokens = [] {
-        const char* s = std::getenv("RADIANCE_DS41_CHAIN_MOE");
-        return s ? std::atoll(s) : 0LL;
-    }();
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(tokens) &&
-                       (moe_tokens <= 0 || tokens <= moe_tokens);
+     * Keep routed MoE GEMVs plain above 4 tokens: on 3x R9700 at higher concurrency their ahead-of-time
+     * chained blocks slow the wider kernels in front of them (v2.7.0). */
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(tokens) && tokens <= 4;
     /* The decode kernel (gg_md_kernel) when the routing fits its lists and a row fits LDS (64 KiB). */
     /* The I-quants' dot path: bf16 rows, each with its unit sums for IQ1_S. */
     /* Every pass whose sorted rows fit the decode kernels' lists takes them, whichever row (gemv or
