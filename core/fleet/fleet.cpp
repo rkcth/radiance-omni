@@ -696,6 +696,8 @@ private:
         std::vector<Group> groups;
         std::string        disk_tier, path;
         int64_t            load_timeout_ms = 0;
+        int64_t            drain_timeout_ms = 0;
+        int64_t            max_in_flight = 0;
     };
     const OperatorView op_;
     /* Startup-immutable (reload refuses card-headroom-mib changes), read locklessly from engines
@@ -783,7 +785,8 @@ Fleet::Fleet(FleetConfig fc)
 }
 
 void Fleet::publish_view() {
-    View v{ fc_.groups, fc_.disk_tier, fc_.path, fc_.load_timeout_ms };
+    View v{ fc_.groups, fc_.disk_tier, fc_.path, fc_.load_timeout_ms, fc_.drain_timeout_ms,
+            fc_.max_in_flight };
     std::lock_guard<std::mutex> lk(view_mu_);
     view_ = std::move(v);
 }
@@ -3037,7 +3040,8 @@ json Fleet::placement(const std::string& name) {
         }
         if (m->parked) j["drive_bytes"] = dev_page_fillable(m->engine->owner());
     } else if (e.cfg.max_seqs > 0) {
-        const int64_t cap = m->max_in_flight_override > 0 ? m->max_in_flight_override : fc_.max_in_flight;
+        const int64_t cap = m->max_in_flight_override > 0 ? m->max_in_flight_override
+                                                          : view().max_in_flight;
         j["max_in_flight"] = cap > 0 ? std::min<int64_t>(cap, e.cfg.max_seqs) : e.cfg.max_seqs;
         j["max_num_seqs"]  = e.cfg.max_seqs;
     }
@@ -3386,7 +3390,7 @@ void Fleet::add_routes() {
                 else if (!m->parked && park(*m, {}, "asked by the admin route") < 0) res = "could not park (see the log)";
                 m->op.store(kIdle);
                 return res;
-            }, fc_.drain_timeout_ms + 120000);
+            }, view().drain_timeout_ms + 120000);
             if (!r.first)
                 return server::HttpResponse::json_body(202, json({ { "id", name }, { "state", unl ? "unloading" : "parking" } }).dump());
             if (r.second == "pinned") return bad(q, 409, "model '" + name + "' is pinned; unpin it first");

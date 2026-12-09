@@ -3215,7 +3215,7 @@ struct DmaQueue {
     std::once_flag      gate_once;
     hsa_signal_t        gate{};                  /* the link gate: odd while a stream holds the link */
     bool                held = false;            /* the last hold issued, for the alternation check */
-    bool                ever_held = false;       /* a stream has held this card's link at least once */
+    std::atomic<bool>   ever_held{false};        /* a stream has held this card's link at least once */
     std::atomic<bool>   tried{false};            /* dma_open has run, for the startup report */
     std::string         why;                     /* why it failed */
     /* For a queue whose lists each end by writing their number to `fin` (the lane's and the
@@ -3673,11 +3673,16 @@ int64_t a_gate_room(RadStream rs) {
  * `done`, then the list's number. RAD_XP_NO_YIELD skips the gate (rad_xp_list). */
 int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* dst, const uint64_t* bytes,
               uint32_t* done, uint32_t done_val, unsigned flags) {
+    if (n < 0 || (n > 0 && (!src || !dst || !bytes))) {
+        device_set_error("rad_xp_list: invalid argument");
+        return RAD_E_INVAL;
+    }
     DmaQueue* dq = xp_queue(ord);
     if (!dq) return RAD_E_UNSUPPORTED;
     Sig* in = (Sig*)mark;
     DmaQueue* lane = dma_queue_open(ord);
     std::lock_guard<std::mutex> lk(dq->mu);
+    const uint64_t saved_w = dq->w;
     int rc = RAD_OK;
     if (in) {
         const uint64_t ia = sig_value_addr(in);
@@ -3685,18 +3690,9 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
                                    (uint32_t)ia, (uint32_t)(ia >> 32), 0u, 0xffffffffu,
                                    10u /* interval */ | (0xfffu << 16) /* retry forever */ };
         rc = dma_put(dq, poll, 6);
-        /* The mark stays out of the pool until the engine is past this poll: the finish word
-         * reaches lists + 1 only behind it, whether this list's own fence writes it or, if the
-         * list below fails, the next list's. Returned earlier, a mark at 0 can be handed out and
-         * set to 1 before the engine reads it, and the list then waits for whatever completes
-         * the next use, which can sit behind the stream's wait for this list. */
-        if (rc == RAD_OK) {
-            in->xp_list.store(dq->lists + 1, std::memory_order_relaxed);
-            in->xp_dev.store(ord, std::memory_order_release);
-        }
     }
-    if (rc == RAD_OK && n > 0 && lane && lane->ever_held && lane->gate.handle &&
-        !(flags & RAD_XP_NO_YIELD)) {
+    if (rc == RAD_OK && n > 0 && lane && lane->ever_held.load(std::memory_order_acquire) &&
+        lane->gate.handle && !(flags & RAD_XP_NO_YIELD)) {
         const uint64_t ga = (uint64_t)lane->gate.handle + offsetof(amd_signal_t, value);
         const uint32_t gate[6] = { kSdmaPoll | (3u << 28) /* equal */ | (1u << 31) /* memory */,
                                    (uint32_t)ga, (uint32_t)(ga >> 32), 0u, 1u /* the low bit */,
@@ -3725,9 +3721,17 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
         if (rc == RAD_OK) {
             dq->ends[k % kDmaEnds] = dq->w;
             dq->lists = k;
+            /* The mark stays out of the pool until the engine is past this poll: the finish word
+             * reaches lists only behind it. Deferring this publish until all packets succeed
+             * ensures a failed list never orphans `in` or submits partial packets. */
+            if (in) {
+                in->xp_list.store(k, std::memory_order_relaxed);
+                in->xp_dev.store(ord, std::memory_order_release);
+            }
+            dma_kick(dq);
         }
     }
-    dma_kick(dq);
+    if (rc != RAD_OK) dq->w = saved_w;
     return rc;
 }
 
@@ -3841,7 +3845,8 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
              * are cut to piece size), so a hold starting mid-list shares the link for one piece at
              * most. Skipped on a card whose link was never held (no collective, e.g. one card
              * alone), where the checks would cost 5% of a link-bound prefill. */
-            const bool yield = (flags & RAD_COPY_YIELD) != 0 && dq->ever_held;
+            const bool yield = (flags & RAD_COPY_YIELD) != 0 &&
+                               dq->ever_held.load(std::memory_order_acquire);
             const uint64_t piece = yield ? std::min(kYieldBytes, kSdmaMaxCopy) : kSdmaMaxCopy;
             const uint64_t ga = (uint64_t)dq->gate.handle + offsetof(amd_signal_t, value);
             const uint32_t gate[6] = { kSdmaPoll | (3u << 28) /* equal */ | (1u << 31) /* memory */,
@@ -3934,21 +3939,23 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
 int a_link_hold(RadStream rs, int on) {
     Stream* s = ours(rs);
     if (!s) { device_set_error("rad_link_hold: not a stream of this backend"); return RAD_E_INVAL; }
+    if (on < 0 || on > 2) { device_set_error("rad_link_hold: invalid mode %d", on); return RAD_E_INVAL; }
     if (capturing()) return RAD_OK;
-    /* Only the DMA engine polls the gate. */
-    DmaQueue* dq = dma_queue_open(s->ord);
-    if (!dq) return RAD_OK;
-    std::lock_guard<std::mutex> lk(dq->mu);
-    if (dq->held == (on == 1)) {
+    DmaQueue& q = g_dma[s->ord];
+    std::lock_guard<std::mutex> lk(q.mu);
+    if (q.tried.load(std::memory_order_acquire) && !q.ok && !q.held) return RAD_OK;
+    hsa_signal_t* g = gate_signal(s->ord);
+    if (!g) return RAD_OK;
+    if (q.held == (on == 1)) {
         device_set_error("rad_link_hold: card %d's link is %s held", s->ord,
                          on == 1 ? "already" : "not");
         return RAD_E_STATE;
     }
     /* Update the state only after the barrier is accepted. */
     if (on != 2)
-        RAD_TRY(barrier(s, hsa_signal_t{0}, dq->gate, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_NONE));
-    dq->held = on == 1;
-    dq->ever_held = dq->ever_held || on == 1;
+        RAD_TRY(barrier(s, hsa_signal_t{0}, *g, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_NONE));
+    q.held = on == 1;
+    if (on == 1) q.ever_held.store(true, std::memory_order_release);
     return RAD_OK;
 }
 
@@ -4016,7 +4023,10 @@ int a_dma_lane(int device, char* out, int cap) {
 
 void* a_link_gate(RadStream rs) {
     Stream* s = ours(rs);
-    hsa_signal_t* g = s ? gate_signal(s->ord) : nullptr;
+    if (!s) return nullptr;
+    DmaQueue& q = g_dma[s->ord];
+    if (q.tried.load(std::memory_order_acquire) && !q.ok) return nullptr;
+    hsa_signal_t* g = gate_signal(s->ord);
     return g ? (void*)(uintptr_t)(g->handle + offsetof(amd_signal_t, value)) : nullptr;
 }
 
