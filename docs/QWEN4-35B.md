@@ -106,4 +106,4 @@ On one R9700 at tp 1, the IQ4R-V4 build decoded fastest with MTP depth 2. Mean d
 |---|---|---|---|---|---|
 | Decode (tok/s) | 138 | 215 | 204 | 192 | 173 |
 
-Set `num-speculative-tokens: 2` for this model rather than leaving it at `auto`.
+On stock Radiance, set `num-speculative-tokens: 2` for this model; on `radiance-omni`, leave `num-speculative-tokens` at `auto` (or explicitly pair `num-speculative-tokens: 2` with `draft-suffix: on` and `draft-suffix-max: 6` so Omni's serial-MTP suffix defaults stay active).
