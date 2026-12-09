@@ -84,8 +84,10 @@ int emu_readlane(int v, int lane);
 #define __builtin_amdgcn_readlane(v, l) emu_readlane((v), (l))
 unsigned emu_ballot(bool p);
 #define __builtin_amdgcn_ballot_w32(p) emu_ballot((p))
+constexpr int warpSize = 32;
 /* HIP's __ballot: the wave32 mask, zero-extended */
 inline unsigned long long __ballot(int p) { return emu_ballot(p != 0); }
+inline int __popc(unsigned int v) { return __builtin_popcount(v); }
 inline int __popcll(unsigned long long v) { return __builtin_popcountll(v); }
 /* v_readfirstlane_b32: a cross-lane op is a wave barrier here, so every lane is active, lane 0 first */
 #define __builtin_amdgcn_readfirstlane(v) emu_readlane((v), 0)

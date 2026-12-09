@@ -739,6 +739,7 @@ extern "C" int rad_plugin_open(void)
                 gfx908 = true;
         }
         std::fclose(f);
+        if (gfx908) break;
     }
     closedir(d);
     return gfx908 ? RAD_OK : RAD_E_UNSUPPORTED;
