@@ -7000,6 +7000,7 @@ int Engine::configure_kv() {
                         for (const KVGroupPlan& p : ranks_[i]->kv.plans()) {
                             if (!p.stateful() && !p.win_snap) continue;
                             mix_i((int64_t)p.kind);
+                            mix_i((int64_t)p.ck_dtype);
                             mix_i(p.n_layers);
                             mix_i(p.conv_slots);
                             mix_i(p.bytes_per_state);
@@ -7124,6 +7125,7 @@ int Engine::configure_kv() {
                             if (!p0.stateful()) continue;
                             ParcelLayout::SnapGroup sg;
                             sg.kind = p0.kind;
+                            sg.ck_dtype = p0.ck_dtype;
                             sg.n_layers = p0.n_layers;
                             sg.conv_slots = p0.conv_slots;
                             sg.drafter = p0.drafter;
@@ -7132,7 +7134,7 @@ int Engine::configure_kv() {
                             int64_t sum_lb = 0;
                             for (size_t r = 0; r < ranks_.size(); ++r) {
                                 const KVGroupPlan& pr = ranks_[r]->kv.plans()[g];
-                                const int64_t lb = pr.layer_bytes_per_state();
+                                const int64_t lb = pr.ck_layer_bytes_per_state();
                                 sg.rank_off[r] = rk_off[r];
                                 sg.rank_layer_bytes[r] = lb;
                                 rk_off[r] += pr.n_layers * lb;
@@ -7142,7 +7144,8 @@ int Engine::configure_kv() {
                                 g < ranks_[0]->program.kv_groups.size()) {
                                 const KVGroupInfo& ki0 = ranks_[0]->program.kv_groups[g];
                                 sg.conv_width = ki0.decl.conv_width;
-                                sg.elem_bytes = rad_dtype_bytes(ki0.decl.dtype, 1);
+                                sg.elem_bytes = rad_dtype_bytes(
+                                    p0.ck_dtype ? p0.ck_dtype : ki0.decl.dtype, 1);
                                 const int layer0 = ki0.layers.empty() ? -1 : ki0.layers[0];
                                 std::vector<std::vector<int64_t>> rk_parts(ranks_.size());
                                 bool all_parts_ok = (layer0 >= 0 && sg.conv_width > 0);
@@ -7199,6 +7202,7 @@ int Engine::configure_kv() {
                                     sg.total_layer_bytes = sum_lb;
                             }
                             mix_bi((int64_t)sg.kind);
+                            mix_bi((int64_t)sg.ck_dtype);
                             mix_bi(sg.n_layers);
                             mix_bi(sg.conv_width);
                             mix_bi(sg.elem_bytes);
@@ -7218,6 +7222,7 @@ int Engine::configure_kv() {
                             ParcelLayout::SnapGroup sg;
                             sg.kind = RAD_KV_WINDOW;
                             sg.group_idx = (int32_t)g;
+                            sg.ck_dtype = p0.ck_dtype;
                             sg.n_layers = p0.n_layers;
                             sg.window_blocks = p0.window_blocks;
                             sg.drafter = p0.drafter;
@@ -7238,6 +7243,7 @@ int Engine::configure_kv() {
                                                    &sg.total_layer_bytes))
                                 sg.total_layer_bytes = sg.replicated ? sg.rank_layer_bytes[0] : sum_lb;
                             mix_bi((int64_t)sg.kind);
+                            mix_bi((int64_t)sg.ck_dtype);
                             mix_bi(sg.n_layers);
                             mix_bi(sg.window_blocks);
                             mix_bi(sg.total_layer_bytes);
