@@ -227,20 +227,9 @@ int ref_hc_read(const RadArgs* a, RadStream) {
 /* ------------------------------------------------------------------ hc_write */
 /* h[s] += inj[s] * y for each of the hc streams, in place on the stream the paired read was given
  * (which the read left unchanged). */
-int ref_hc_write(const RadArgs* a, RadStream) {
-    if (!have(a, 3)) return RAD_E_INVAL;
-    const RadTensor* y   = &a->t[0];
-    const RadTensor* inj = &a->t[1];
-    const RadTensor* h   = &a->t[2];
-
-    const int64_t n  = p_int(a, "n", 0);
-    const int64_t hc = p_int(a, "hc", 0);
-    if (n <= 0 || hc <= 1) return RAD_E_SHAPE;
+static void hc_write_apply(const RadTensor* y, const RadTensor* inj, const RadTensor* h,
+                           int64_t rows, int64_t n, int64_t hc) {
     const int64_t hn = hc * n;
-
-    const int64_t rows = numel(y) / n;
-    if (rows <= 0 || numel(h) < rows * hn || numel(inj) < rows * hc) return RAD_E_SHAPE;
-
     REF_PAR_FOR(rows * hn)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t yb = rowoff(y, r, n), hb = rowoff(h, r, hn), ib = rowoff(inj, r, hc);
@@ -253,7 +242,43 @@ int ref_hc_write(const RadArgs* a, RadStream) {
             }
         }
     }
+}
+
+int ref_hc_write(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor* y   = &a->t[0];
+    const RadTensor* inj = &a->t[1];
+    const RadTensor* h   = &a->t[2];
+
+    const int64_t n  = p_int(a, "n", 0);
+    const int64_t hc = p_int(a, "hc", 0);
+    if (n <= 0 || hc <= 1) return RAD_E_SHAPE;
+    const int64_t rows = numel(y) / n;
+    if (rows <= 0 || numel(h) < rows * hc * n || numel(inj) < rows * hc) return RAD_E_SHAPE;
+
+    hc_write_apply(y, inj, h, rows, n, hc);
     return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ hc_write_read */
+/* The previous connection's write fused in front of this read: h[s] += inj_prev[s] * x (x holding the
+ * previous block's output on entry), then hc_read of the updated h. Operand 11 is inj_prev; the rest
+ * are hc_read's. The oracle is the unfused pair, in order. */
+int ref_hc_write_read(const RadArgs* a, RadStream s) {
+    if (a->n_t < 12 || !rad_arg_in(a, 0) || !rad_arg_in(a, 5) || !rad_arg_in(a, 11)) return RAD_E_INVAL;
+    const RadTensor* h   = &a->t[0];
+    const RadTensor* y   = &a->t[5];
+    const RadTensor* inj = &a->t[11];
+    if (a->n_t > 6 && a->t[6].data && a->t[6].data == inj->data) return RAD_E_INVAL;
+
+    const int64_t n  = p_int(a, "n", 0);
+    const int64_t hc = p_int(a, "hc", 0);
+    if (n <= 0 || hc <= 1) return RAD_E_SHAPE;
+    const int64_t rows = numel(h) / (hc * n);
+    if (rows <= 0 || numel(y) < rows * n || numel(inj) < rows * hc) return RAD_E_SHAPE;
+
+    hc_write_apply(y, inj, h, rows, n, hc);
+    return ref_hc_read(a, s);
 }
 
 /* ------------------------------------------------------------------ hc_project */

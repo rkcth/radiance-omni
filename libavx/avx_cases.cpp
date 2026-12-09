@@ -244,6 +244,12 @@ std::vector<Case> build_cases() {
         add("hc_read",   { HI("M", 5), HI("n", 128), HI("hc", 4), HI("lowrank", 8),
                            HF("eps", 1e-6), HS("dtype", dt), HF("wadd", 1), HI("inject", 1),
                            HI("group", 32), HI("rotate", 1) });
+        add("hc_write_read", { HI("M", 5), HI("n", 128), HI("hc", 4), HI("lowrank", 8),
+                               HF("eps", 1e-6), HS("dtype", dt), HF("wadd", 1), HI("inject", 1),
+                               HI("group", 0) });
+        add("hc_write_read", { HI("M", 5), HI("n", 128), HI("hc", 4), HI("lowrank", 8),
+                               HF("eps", 1e-6), HS("dtype", dt), HF("wadd", 1), HI("inject", 1),
+                               HI("group", 32), HI("rotate", 1) });
         add("mtp_enter", { HI("M", 5), HI("n", 128), HI("hc", 4), HF("eps", 1e-6), HS("dtype", dt),
                            HF("wadd", 1), HI("ngroup", 4) });
         /* Raon-1's mHC (ref_raon_mhc.cpp) at a checker geometry, in every dtype. */
