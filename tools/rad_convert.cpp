@@ -275,7 +275,7 @@ int readout_metadata(const std::string& in, const std::string& config_dir, Check
     const std::string rdt = c.contains("readout_dtype") && c["readout_dtype"].is_string()
         ? c["readout_dtype"].get<std::string>() : (c.contains("readout_dtype") ? std::string("<bad>") : std::string("bfloat16"));
     if (rdt != "bfloat16" && rdt != "float32")
-        return bad("`readout_dtype` must be "bfloat16" or "float32"");
+        return bad("`readout_dtype` must be \"bfloat16\" or \"float32\"");
     meta.set("decision.readout.dtype", rdt == "float32" ? "f32" : "bf16");
     if (c.contains("midloop") && !c["midloop"].is_null()) {
         const Json& ml = c["midloop"];
