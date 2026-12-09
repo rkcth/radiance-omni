@@ -40,6 +40,7 @@ namespace rad {
 
 class Registry;
 struct XpState;
+struct CtState;
 struct XpLayer;
 
 typedef void (*ArchStepFn)(RadCtx*, const RadBatch*);
