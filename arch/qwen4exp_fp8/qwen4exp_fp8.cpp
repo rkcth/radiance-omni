@@ -188,6 +188,8 @@ struct Model {
     /* --calib-dir over the int8 trunk: the Hessian of each mixer linear's input, from the codes its
      * GEMM reads (rad_calib_full.h). */
     CalibFull      calib;
+    /* The lm_head input's site in `calib` (output.input), -1 when this run records none. */
+    int            cs_head = -1;
     HyperConn::Config hccfg{};
     QsaIndexer::Config qsacfg{};
     QsaIndexer::Wire   qsaw{};
@@ -782,6 +784,11 @@ static int declare_dfly2(RadBuilder* b, const RadModelMeta* meta, const RadBuild
     return RAD_OK;
 }
 
+/* Whether --calib-layers LO:HI (HI exclusive; 0:0 every layer) records layer `l`. */
+static bool calib_ctx_layer(const RadBuildCtx* ctx, int64_t l) {
+    return !ctx->calib_layer_hi || (l >= ctx->calib_layer_lo && l < ctx->calib_layer_hi);
+}
+
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
     if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
@@ -970,7 +977,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* GPTQ calibration run, enabled by the same setting that names the output directory (a
          * calibration with nowhere to write would be a 1.34 GB allocation and two launches per
          * layer for nothing). A separate run from serving; see MoeQ::Config::calib. */
-        mc.calib       = calib_dir() != nullptr ? 1 : 0;
+        /* Set when only --calib-dir asked for the tap (not RADIANCE_CALIB_DIR): the experts'
+         * probe below then keeps it to bf16 experts. */
+        bool calib_ctx_only = false;
+        {
+            const char* cdir = ctx->calib_dir && *ctx->calib_dir ? ctx->calib_dir : calib_dir();
+            mc.calib = cdir ? 1 : 0;
+            calib_ctx_only = cdir && !calib_dir();
+            if (cdir && ctx->calib_dir && *ctx->calib_dir) {
+                mc.calib_out         = cdir;
+                mc.calib_rows_target = ctx->calib_tokens > 0 ? (long long)ctx->calib_tokens : 0;
+            }
+        }
         /* Tokens per pass. 2048 is the linear-state checkpoint interval the scheduler clamps the
          * prefill chunk to, so the shipped configuration is one pass. It also sizes four buffers at
          * `rows * top_k`, so a smaller max_tok lowers it. */
@@ -1014,6 +1032,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * a quantised container may keep a linear plain (the QSA indexer's projection), which
          * LinearQ reads as bf16. */
         g.w_bf16 = mc.expert_bf16 != 0;
+        /* --calib-dir records the routed experts' Grams over a bf16 container, the one a recipe
+         * quantises. Over quantised experts the tap cannot run (MoeQ refuses it beside their
+         * rotated codes), and that run calibrates the trunk alone (rad_calib_full.h). */
+        if (calib_ctx_only && !mc.expert_bf16) {
+            mc.calib = 0;
+            mc.calib_out.clear();
+            mc.calib_rows_target = 0;
+        }
         /* The connections in front of the blocks then emit no codes, since nothing reads them. */
         m.hccfg.quant = g.w_bf16 ? 0 : 1;
         /* ============================== EVERY RANK HOLDS A SLICE OF EVERY EXPERT ==============================
@@ -1716,7 +1742,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "experts at --tp 1 only\n");
         return RAD_E_UNSUPPORTED;
     }
-    RAD_ARCH_TRY(m.calib.begin(b, nm, g, ctx, g.n_layer, std::max(q_dim, v_dim) * g.world,
+    /* Allow virtual layer g.n_layer so --calib-layers g.n_layer:g.n_layer+1 calibrates MTP alone. */
+    RAD_ARCH_TRY(m.calib.begin(b, nm, g, ctx, g.n_layer + 1, std::max(q_dim, v_dim) * g.world,
                                std::max<int64_t>(g.n_embd, std::max(q_dim, v_dim) * g.world)));
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
@@ -1945,9 +1972,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         MoeQ::Src ms{};
         ms.cfg              = m.moecfg;
-        /* The expert tap can be limited to selected layers (RADIANCE_CALIB_LAYERS), the MTP
-         * layer below among them. The whole-expert placement m.moecfg.calib selects stays. */
-        ms.cfg.calib        = m.moecfg.calib && calib_layer_on((int)l);
+        /* The expert tap can be limited to selected layers (--calib-layers, or
+         * RADIANCE_CALIB_LAYERS), the MTP layer below among them. The whole-expert placement
+         * m.moecfg.calib selects stays. */
+        ms.cfg.calib        = m.moecfg.calib && calib_layer_on((int)l) && calib_ctx_layer(ctx, l);
         ms.router = src_l(nm, m.gguf, pre, (long long)l, "mlp.gate.weight", "ffn_gate_inp.weight");
         if (m.gguf) {
             ms.experts_gate = nm.ckpt("blk.%lld.ffn_gate_exps.weight", (long long)l);
@@ -2067,6 +2095,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(rad_op_reads (b, m.mixer.op_read, &m.b_h_out, 1));
             RAD_ARCH_TRY(rad_op_writes(b, m.mixer.op_read, &m.b_hout, 1));
         }
+    }
+    /* The lm_head's input for GPTQ: that connection's bf16 output, every row of the step (the head
+     * reads the gathered ones), recorded by rank 0 when the run covers the last layer. */
+    if (m.calib.on && m.calib.lo < g.n_layer && m.calib.hi >= g.n_layer) {
+        m.cs_head = (int)m.calib.sites.size();
+        RAD_ARCH_TRY(m.calib.site(b, g, -1, "output.input", "output", m.a_x.x, g.n_embd, g.n_embd));
     }
 
     /* ---- the issue order of a decode step's small launches (AttnGatedQ::kv_first_rows,
@@ -2253,7 +2287,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ts.attn.o      = nm.ckpt("%s.layers.0.self_attn.o_proj.weight", mpre);
 
         ts.mlp.cfg             = m.moecfg;
-        ts.mlp.cfg.calib       = m.moecfg.calib && calib_layer_on((int)g.n_layer);
+        ts.mlp.cfg.calib       = m.moecfg.calib && calib_layer_on((int)g.n_layer) &&
+                                 calib_ctx_layer(ctx, g.n_layer);
         ts.mlp.router          = nm.ckpt("%s.layers.0.mlp.gate.weight", mpre);
         RAD_ARCH_TRY(moe_expert_sources(b, nm, "mtp", nm.ckpt("%s.layers.0.mlp.experts", mpre),
                                         &ts.mlp));
@@ -2676,7 +2711,6 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         const uint32_t all_mask = (m.dfly_n_tgt > 0) ? ((1u << m.dfly_n_tgt) - 1u) : 0u;
         m.dfly_qsa_valid = (all_mask != 0u) && (dfly_qsa_mask == all_mask);
     }
-    m.calib.after_step(c, T);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
@@ -2738,7 +2772,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (pipelined(m, T)) step_pipelined(c, batch, m, pcu);
     else                 step_serial(c, batch, m, pcu);
 
-    const bool tail_opt    = tail_identity_on();
+    /* A calibration run taps the head's input for every row, so it keeps the full mixer read. */
+    const bool tail_opt    = tail_identity_on() && m.cs_head < 0;
     const bool skip_mixer  = tail_opt && batch->n_out == 0;
     const bool sparse_tail = tail_opt && m.op_gather_h &&
                              batch->n_out > 0 && batch->n_out < T &&
@@ -2775,6 +2810,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
             }
         }
     }
+    /* A calibration run's step ends here, after the head's input is written (a calibration run is
+     * never pipelined: see pipelined()). */
+    if (m.cs_head >= 0) m.calib.tap(c, (size_t)m.cs_head, T);
+    m.calib.after_step(c, T);
 
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.op_logits, batch->n_out,
