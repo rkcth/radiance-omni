@@ -1039,7 +1039,7 @@ static int prefill_rot(const RadArgs* a, RadStream s) {
     int rc = fill_paged_row(a, &r, 256, BITS == 6 ? 388 : 260);
     if (rc != RAD_OK) return rc;
     if (r.head_dim != A_HEAD_DIM || r.block_size != 4) return R3DH_NO(RAD_E_SHAPE);
-    if (r.q_heads / r.kv_heads != GQA) return R3DH_NO(RAD_E_SHAPE);
+    if (r.q_heads != GQA * r.kv_heads) return R3DH_NO(RAD_E_SHAPE);
     r3dh_prefill_split_setup<P_NWARPS, P_TILE, A_HEAD_DIM, GQA>(a, &r);
     return r3dh_prefill_launch<P_NWARPS, P_TILE, A_HEAD_DIM, GQA, 4, 0,
                                P_OPT | (BITS == 6 ? O_KVI6R : O_KVI4R)>(&r, (hipStream_t)s);

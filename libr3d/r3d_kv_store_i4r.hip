@@ -88,7 +88,7 @@ static int kv_store_i4r_launch(const RadArgs* a, RadStream stream, bool streamed
     const RadTensor* kv = r3dh_opt(a, KS_CACHE);
     if (!k || !v || !sm || !kv) return R3DH_NO(RAD_E_INVAL);
     const int bits = rad_kvr_bits(kv->dtype);
-    if (!bits) return R3DH_NO(RAD_E_DTYPE);
+    if (bits != 4 && bits != 6) return R3DH_NO(RAD_E_DTYPE);
     if (k->dtype != RAD_BF16 || v->dtype != RAD_BF16) return R3DH_NO(RAD_E_DTYPE);
     if (sm->dtype != RAD_I32) return R3DH_NO(RAD_E_DTYPE);
     if (!r3dh_contig(sm) || !r3dh_contig(kv)) return R3DH_NO(RAD_E_STRIDE);
