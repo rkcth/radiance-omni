@@ -73,7 +73,14 @@ groups:
 
 ### Key Fleet Features
 
-- **Virtual Pool IDs (`pool:`):** Tag multiple models with the same `pool: <name>`. A client requesting `"model": "pool:<name>"` is routed to whichever pool member is currently resident (avoiding unnecessary swaps), or loads the highest-priority member if none is loaded.
+- **Virtual Pool IDs (`pool:`):** A `models:` entry that lists `pool: [id, id]` and names no `model:` file is a virtual id: a request naming it rides whichever member is resident — joining a load in flight, or loading the list's first member when none is — so a consumer that does not care which member answers never starts a swap. Members keep their own names; the scheduler never loads or parks the virtual id.
+- **Balanced Pools (`balance: true`):** Beside `pool:`, `balance: true` lets the resident members share a virtual id's requests: each goes to the member with the fewest requests in flight (dashboard reads and probes are not load), the earlier listed on a tie, so an idle pool still answers from its first member. It suits copies of one model on different cards; a member that is not resident is not loaded to share the load. Without it (the default), the earliest resident member in the list answers every request. `/admin/reload` applies a change.
+  ```yaml
+  models:
+    embed-gpu0: {model: /models/embed-1b, cards: [0]}
+    embed-gpu1: {model: /models/embed-1b, cards: [1]}
+    embed:      {pool: [embed-gpu0, embed-gpu1], balance: true}
+  ```
 - **Swap Hold (`scheduler.swap-hold`):** Prevents thrashing under mixed traffic by holding a model resident for at least `swap-hold` after serving a request before evicting it for another model.
 - **Live Concurrency Caps (`max-in-flight`):** Set globally under `scheduler.max-in-flight`, per model under `models.<id>.max-in-flight`, or updated live at runtime via `POST /admin/max-in-flight` and `POST /admin/models/:name/max-in-flight`.
 - **Two Models on One Card:** Possible whenever the sum of fixed footprints fits in VRAM (`gpu-headroom-mib` respected) and `flex: true` is enabled so KV pools share the remaining card memory.
