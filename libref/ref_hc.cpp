@@ -227,20 +227,9 @@ int ref_hc_read(const RadArgs* a, RadStream) {
 /* ------------------------------------------------------------------ hc_write */
 /* h[s] += inj[s] * y for each of the hc streams, in place on the stream the paired read was given
  * (which the read left unchanged). */
-int ref_hc_write(const RadArgs* a, RadStream) {
-    if (!have(a, 3)) return RAD_E_INVAL;
-    const RadTensor* y   = &a->t[0];
-    const RadTensor* inj = &a->t[1];
-    const RadTensor* h   = &a->t[2];
-
-    const int64_t n  = p_int(a, "n", 0);
-    const int64_t hc = p_int(a, "hc", 0);
-    if (n <= 0 || hc <= 1) return RAD_E_SHAPE;
+static void hc_write_apply(const RadTensor* y, const RadTensor* inj, const RadTensor* h,
+                           int64_t rows, int64_t n, int64_t hc) {
     const int64_t hn = hc * n;
-
-    const int64_t rows = numel(y) / n;
-    if (rows <= 0 || numel(h) < rows * hn || numel(inj) < rows * hc) return RAD_E_SHAPE;
-
     REF_PAR_FOR(rows * hn)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t yb = rowoff(y, r, n), hb = rowoff(h, r, hn), ib = rowoff(inj, r, hc);
@@ -253,6 +242,21 @@ int ref_hc_write(const RadArgs* a, RadStream) {
             }
         }
     }
+}
+
+int ref_hc_write(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor* y   = &a->t[0];
+    const RadTensor* inj = &a->t[1];
+    const RadTensor* h   = &a->t[2];
+
+    const int64_t n  = p_int(a, "n", 0);
+    const int64_t hc = p_int(a, "hc", 0);
+    if (n <= 0 || hc <= 1) return RAD_E_SHAPE;
+    const int64_t rows = numel(y) / n;
+    if (rows <= 0 || numel(h) < rows * hc * n || numel(inj) < rows * hc) return RAD_E_SHAPE;
+
+    hc_write_apply(y, inj, h, rows, n, hc);
     return RAD_OK;
 }
 
@@ -270,22 +274,10 @@ int ref_hc_write_read(const RadArgs* a, RadStream s) {
     const int64_t n  = p_int(a, "n", 0);
     const int64_t hc = p_int(a, "hc", 0);
     if (n <= 0 || hc <= 1) return RAD_E_SHAPE;
-    const int64_t hn = hc * n;
-    const int64_t rows = numel(h) / hn;
+    const int64_t rows = numel(h) / (hc * n);
     if (rows <= 0 || numel(y) < rows * n || numel(inj) < rows * hc) return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * hn)
-    for (int64_t r = 0; r < rows; ++r) {
-        const int64_t yb = rowoff(y, r, n), hb = rowoff(h, r, hn), ib = rowoff(inj, r, hc);
-        const int64_t ys = laststride(y), hs = laststride(h), is = laststride(inj);
-        for (int64_t c = 0; c < hc; ++c) {
-            const float gain = ldt(inj, ib + c * is);
-            for (int64_t i = 0; i < n; ++i) {
-                const int64_t j = hb + (c * n + i) * hs;
-                stt(h, j, ldt(h, j) + gain * ldt(y, yb + i * ys));
-            }
-        }
-    }
+    hc_write_apply(y, inj, h, rows, n, hc);
     return ref_hc_read(a, s);
 }
 
