@@ -902,7 +902,7 @@ int Sampler::peek_forced_tokens(const Request& r, int max_steps, int32_t* out_id
 
         /* If an eager grammar runs alongside an active thinking budget while inside `<think>`, skip
          * jumping so we never collide with `force_close()`. */
-        if (sp.thinking_budget >= 0 && sp.reasoning.known()) {
+        if ((sp.thinking_budget >= 0 || sp.thinking_min_tokens > 0) && sp.reasoning.known()) {
             ReasoningCount think = st.think;
             size_t seen = st.think_seen;
             if (seen > (size_t)n_out) {
