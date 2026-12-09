@@ -5531,14 +5531,21 @@ int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std
     /* sched_.hold() and T.mu_ are now released: the payload write, fflush + fsync + rename +
      * fclose + dir fsync execute completely outside the scheduler lock. */
     PrefixCache::FileStats st;
-    if (rc == RAD_OK) {
-        rc = PrefixCache::write_staged(target, snap, &staged);
-        if (rc == RAD_OK) rc = PrefixCache::commit_staged(&staged, &st);
-    }
-    if (snap.host_pinned || snap.ck_pinned) {
-        const auto lk = sched_.hold();
-        ranks_[0]->prefix.finish_save(&snap, ck_arena);
-    }
+    auto unpin_now = [&]() {
+        if (snap.host_pinned || snap.ck_pinned) {
+            const auto lk = sched_.hold();
+            ranks_[0]->prefix.finish_save(&snap, ck_arena);
+        }
+    };
+    struct UnpinGuard {
+        decltype(unpin_now)& fn;
+        ~UnpinGuard() { fn(); }
+    } unpin_guard{ unpin_now };
+    if (rc == RAD_OK) rc = PrefixCache::write_staged(target, snap, &staged);
+    /* Every host/checkpoint slot has been read into the temp file: release pins BEFORE fflush/fsync/
+     * rename so deferred frees and eviction resume immediately without waiting on disk barriers. */
+    unpin_now();
+    if (rc == RAD_OK) rc = PrefixCache::commit_staged(&staged, &st);
     if (rc == RAD_E_UNSUPPORTED) {
         if (why) *why = "prefix cache save requires a host tier (--prefix-cache-mib)";
         return rc;
