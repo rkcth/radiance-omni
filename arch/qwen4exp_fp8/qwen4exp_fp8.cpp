@@ -1742,7 +1742,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "experts at --tp 1 only\n");
         return RAD_E_UNSUPPORTED;
     }
-    RAD_ARCH_TRY(m.calib.begin(b, nm, g, ctx, g.n_layer, std::max(q_dim, v_dim) * g.world,
+    /* Allow virtual layer g.n_layer so --calib-layers g.n_layer:g.n_layer+1 calibrates MTP alone. */
+    RAD_ARCH_TRY(m.calib.begin(b, nm, g, ctx, g.n_layer + 1, std::max(q_dim, v_dim) * g.world,
                                std::max<int64_t>(g.n_embd, std::max(q_dim, v_dim) * g.world)));
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
@@ -2097,7 +2098,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     /* The lm_head's input for GPTQ: that connection's bf16 output, every row of the step (the head
      * reads the gathered ones), recorded by rank 0 when the run covers the last layer. */
-    if (m.calib.on && m.calib.hi == g.n_layer) {
+    if (m.calib.on && m.calib.lo < g.n_layer && m.calib.hi >= g.n_layer) {
         m.cs_head = (int)m.calib.sites.size();
         RAD_ARCH_TRY(m.calib.site(b, g, -1, "output.input", "output", m.a_x.x, g.n_embd, g.n_embd));
     }
