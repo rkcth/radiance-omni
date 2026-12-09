@@ -19,6 +19,7 @@
 #include "build/rad_build.h"
 #include "sched/derive.h"
 #include "device/device.h"
+#include "device/aql.h"
 #include "device/directio.h"
 #include "format/radfile.h"
 #include "format/rope_override.h"
@@ -1473,9 +1474,10 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
     return RAD_OK;
 }
 
-/* Timed 256 MiB D2D copy for load-time sharding decisions (driver clock reads idle).
- * Uses host steady_clock around a warmed, synced copy so it works even with CP event profiling
- * disabled (ROCm AQL) and on CUDA without rad_event_elapsed_ms support. */
+/* Timed 256 MiB D2D copy for load-time sharding decisions (driver clock reads idle). The best of
+ * kTimed copies: an idle card's memory clock ramps over the first few, and one copy finishes
+ * before it does. A headless 7900 XTX idling at 96 MHz times 315, then 382, then 703 GB/s on
+ * three back-to-back copies; the display card, already at its top state, times ~717 on each. */
 static int64_t measure_mem_bw(int device) {
     const int64_t bytes = 256LL << 20;
     if (rad_dev_set(device) < 0) return 0;
@@ -1485,11 +1487,16 @@ static int64_t measure_mem_bw(int device) {
     int64_t bw = 0;
     if (src && dst && rad_stream_create(&s, 0) >= 0) {
         if (rad_memcpy_async(dst, src, bytes, s) >= 0 && rad_stream_sync(s) >= 0) {
-            const auto t0 = std::chrono::steady_clock::now();
-            if (rad_memcpy_async(dst, src, bytes, s) >= 0 && rad_stream_sync(s) >= 0) {
+            constexpr int kTimed = 5;           /* an idle card's memory clock ramps over the first few */
+            for (int i = 0; i < kTimed; ++i) {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (rad_memcpy_async(dst, src, bytes, s) < 0 || rad_stream_sync(s) < 0) break;
                 const auto t1 = std::chrono::steady_clock::now();
                 const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
-                if (ns > 0.0) bw = (int64_t)(2.0 * (double)bytes * 1e9 / ns);
+                if (ns > 0.0) {
+                    const int64_t cand = (int64_t)(2.0 * (double)bytes * 1e9 / ns);
+                    if (cand > bw) bw = cand;
+                }
             }
         }
     }
