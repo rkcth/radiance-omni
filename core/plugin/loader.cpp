@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <set>
 #include <climits>
 #include <cerrno>
 #include <cstdarg>
@@ -186,7 +187,13 @@ int Registry::stage_(const std::string& path, Staged* out) {
         unstage_(*out);
         return RAD_E_INVAL;
     }
-    for (int i = 0, n = opt_n ? opt_n() : 0; i < n; ++i) {
+    const int n_opt = opt_n ? opt_n() : 0;
+    if (n_opt < 0) {
+        err_("plugin '%s' returned negative option count %d -- refused", out->name.c_str(), n_opt);
+        unstage_(*out);
+        return RAD_E_INVAL;
+    }
+    for (int i = 0; i < n_opt; ++i) {
         const RadOptionSpec* o = opt_at(i);
         if (!o || !o->key || !o->deflt || o->n_values < 0 || (o->n_values && !o->values)) {
             err_("plugin '%s' declares option %d with no key or default, or a missing value table "
@@ -958,8 +965,18 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
     int order = 0;
     for (const Plugin& p : set_->plugins) order = std::max(order, p.order + 1);
 
+    std::set<std::string> scan_seen;
+    if (scan_) {
+        for (const PluginOptionSchema& existing : *scan_) scan_seen.insert(existing.plugin);
+    }
     for (size_t i : idx) {
         if (scan_) {
+            if (!scan_seen.insert(staged[i].name).second) {
+                err_("duplicate plugin '%s' while scanning options -- refused", staged[i].name.c_str());
+                if (first_error == RAD_OK) first_error = RAD_E_INVAL;
+                unstage_(staged[i]);
+                continue;
+            }
             scan_->push_back({ staged[i].name, staged[i].options });
             unstage_(staged[i]);
             continue;

@@ -501,6 +501,8 @@ int Reader::read_plugin_options(const Item& sec, bool per_model, PluginOptionSet
         if (!p.node.is_map())
             return fail(p.node, p.path + " takes a mapping of option keys, as {int8-verify: auto}");
         if (int s = children(p.node, p.path, &keys); s < 0) return s;
+        if (keys.empty())
+            return fail(p.node, p.path + " is empty; list at least one option key or remove the entry");
         for (const Item& k : keys) {
             PluginOptionSetting set;
             if (int s = scalar_text(k, &set.value); s < 0) return s;

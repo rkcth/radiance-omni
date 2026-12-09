@@ -127,13 +127,22 @@ std::string check_option_specs(const std::vector<OptionSpec>& specs) {
     return "";
 }
 
+static std::string canonical_option_spelling(const std::string& v) {
+    if (v == "true" || v == "True" || v == "TRUE") return "true";
+    if (v == "false" || v == "False" || v == "FALSE") return "false";
+    return v;
+}
+
 bool same_option_values(const PluginOptionSettings& a, const PluginOptionSettings& b) {
     if (a.size() != b.size()) return false;
     for (auto ia = a.begin(), ib = b.begin(); ia != a.end(); ++ia, ++ib) {
         if (ia->first != ib->first || ia->second.size() != ib->second.size()) return false;
         for (auto ja = ia->second.begin(), jb = ib->second.begin(); ja != ia->second.end();
              ++ja, ++jb)
-            if (ja->first != jb->first || ja->second.value != jb->second.value) return false;
+            if (ja->first != jb->first ||
+                canonical_option_spelling(ja->second.value) !=
+                    canonical_option_spelling(jb->second.value))
+                return false;
     }
     return true;
 }
@@ -192,10 +201,14 @@ int resolve_plugin_options(const std::vector<PluginOptionSchema>& declared,
     for (const auto& [plugin, keys] : settings) {
         const auto d = by_name.find(plugin);
         if (d == by_name.end()) {
-            const auto& first = keys.begin()->second;
+            const std::string where = keys.empty() ? std::string("plugin-options")
+                                                   : keys.begin()->second.where;
+            const std::string ppath = keys.empty()
+                ? ("plugin-options." + plugin)
+                : plugin_path(keys.begin()->second, keys.begin()->first);
             const std::string near = suggest(plugin, names);
-            RAD_ERR("%s: %s: '%s' is not a plugin that declares options%s%s", first.where.c_str(),
-                    plugin_path(first, keys.begin()->first).c_str(), plugin.c_str(),
+            RAD_ERR("%s: %s: '%s' is not a plugin that declares options%s%s", where.c_str(),
+                    ppath.c_str(), plugin.c_str(),
                     near.empty() ? "" : (" (did you mean " + near + "?)").c_str(),
                     names.empty() ? "; none of the loaded plugins declares any"
                                   : ("; those that do: " + join(names)).c_str());

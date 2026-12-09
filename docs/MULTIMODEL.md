@@ -56,8 +56,8 @@ models:
     max-in-flight: 8      # per-model concurrency override
     max-num-seqs: 16
     max-model-len: 131072
-    plugin-options:       # settings plugins declare (docs/GUIDE.md); over a top-level plugin-options
-      exl3i: { int8-verify: "on" }
+    # plugin-options:     # per-model plugin options (run `rad-info --plugins` for declared keys)
+    #   my_plugin: { example-key: "value" }
 
   minicpm:
     model: /models/minicpm5-2b-iq8r.rad

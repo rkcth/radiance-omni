@@ -2817,7 +2817,8 @@ std::string Fleet::reload() {
     if (fleet::load(fc_.path, &nf) != RAD_OK) return "the file does not load (see the log)";
     if (const std::string u = unsupported(nf); !u.empty())
         return "this build does not act on " + u + " yet";
-    if (check_plugin_options(nf, false) != RAD_OK)
+    /* Live reload reuses startup-cached plugin option schemas (never dlopen/dlclose live GPU plugins). */
+    if (check_plugin_options(nf, false, /*use_cache=*/true) != RAD_OK)
         return "plugin-options do not match what the plugins declare (see the log)";
     const Config& a = fc_.models.front().cfg;
     const Config& b = nf.models.front().cfg;

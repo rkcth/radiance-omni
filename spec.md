@@ -397,8 +397,7 @@ int                  rad_plugin_option_count(void);
 
 `RadOptionSpec` is `{ key, type, deflt, values, n_values, help }`: `type` is `RAD_OPT_BOOL`, `_INT`,
 `_FLOAT`, `_ENUM` (with `values`) or `_STRING`, and `deflt` is the value as the file would write it.
-The loader copies the table and refuses the plugin by name if it is unusable (a key that is not
-lower-case letters, digits and `-`, a repeated key, an enum with no values, a default that is not a
+The loader copies the table and refuses the plugin by name if it is unusable (a key that does not start with a lower-case letter or digit, or holds characters outside lower-case letters, digits and `-`, a repeated key, an enum with no values, a default that is not a
 value of its own option). A plugin without the exports declares none, and a file that configures it
 is refused. The exports are optional and so no change of shape in themselves; the ABI version moved
 (49) with the structs they use (`RadOptionSpec`, `RadModelMeta::options`).
@@ -416,7 +415,7 @@ may serve models configured differently:
 - a tool that serves no model delivers every plugin its defaults.
 - a quantiser plugin may declare options (listed and validated), but none is delivered to it yet.
 
-Every declared option is delivered, so a plugin does not repeat its defaults in code. A plugin that
+Every declared architecture and kernel option is delivered, so those plugins do not repeat their defaults in code. A plugin that
 wants an automatic default declares an enum with `auto` and decides what it means at declare or
 init. The options of any one plugin are not visible to another.
 

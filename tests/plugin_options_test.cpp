@@ -568,4 +568,19 @@ TEST(a_reload_sees_changed_values_but_not_moved_lines) {
     CHECK(same_option_values(PluginOptionSettings{}, PluginOptionSettings{}));
 }
 
+
+TEST(resolve_rejects_empty_unknown_plugin_map_without_crashing_and_normalizes_bool_spellings) {
+    PluginOptionSettings empty_unknown;
+    empty_unknown["nosuch"] = {};
+    ResolvedPluginOptions out;
+    CHECK_EQ(resolve_plugin_options({}, empty_unknown, &out), RAD_E_INVAL);
+
+    PluginOptionSettings a, b;
+    a["p"]["flag"].value = "true";
+    b["p"]["flag"].value = "TRUE";
+    CHECK(same_option_values(a, b));
+    b["p"]["flag"].value = "false";
+    CHECK(!same_option_values(a, b));
+}
+
 RAD_TEST_MAIN()
