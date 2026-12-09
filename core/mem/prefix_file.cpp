@@ -203,12 +203,13 @@ PrefixCache::StagedSave& PrefixCache::StagedSave::operator=(StagedSave&& o) noex
     return *this;
 }
 
-int PrefixCache::save_stage(const std::string& path, const std::string& identity,
-                            const HostArena* ck_store, StagedSave* staged,
-                            bool skip_if_empty, int64_t identity_ck_bytes) const {
-    if (!staged) return RAD_E_INVAL;
-    *staged = StagedSave{};
-    if (persist::is_directory_like_path(path) || identity.empty()) return RAD_E_INVAL;
+int PrefixCache::collect_save(const std::string& identity, const HostArena* ck_store,
+                              SaveSnapshot* out, bool skip_if_empty, int64_t identity_ck_bytes,
+                              const std::unordered_set<int32_t>* skip_ck_slots,
+                              bool pin_host) const {
+    if (!out) return RAD_E_INVAL;
+    *out = SaveSnapshot{};
+    if (identity.empty()) return RAD_E_INVAL;
     if (!enabled_ || !tiers_ || !tiers_->host_on() || !demotable_) return RAD_E_UNSUPPORTED;
 
     IdleTiers& T = *tiers_;
@@ -220,7 +221,7 @@ int PrefixCache::save_stage(const std::string& path, const std::string& identity
 
     /* Rows, minus adapter ones (an adapter's load uid is in every block's key and changes on next
      * start) and minus any row exceeding format limits. */
-    struct Row { uint64_t orig_id; uint64_t remapped_id; const IdleTiers::Session* s; };
+    struct Row { uint64_t orig_id; const IdleTiers::Session* s; };
     std::vector<Row> cand_rows;
     std::unordered_set<BlockHash, BlockHashHash> want;
     int64_t skipped_lora_rows = 0;
@@ -228,7 +229,7 @@ int PrefixCache::save_stage(const std::string& path, const std::string& identity
         if (s.chain.empty()) continue;
         if (s.last_lora_slot >= 0) { ++skipped_lora_rows; continue; }
         if (s.label.size() > kMaxLabelLen || s.chain.size() > kMaxChainLen) continue;
-        cand_rows.push_back({ id, 0, &s });
+        cand_rows.push_back({ id, &s });
         want.insert(s.chain.begin(), s.chain.end());
     }
 
@@ -244,6 +245,7 @@ int PrefixCache::save_stage(const std::string& path, const std::string& identity
         const IdleTiers::Rec& rec = r->second;
         if (rec.host_slot < 0 || rec.pending || rec.doomed) continue;
         if ((int64_t)e->second.tokens.size() != block_size_) continue;
+        if (!T.arena_.at(rec.host_slot)) continue;
         ents.push_back({ &e->first, &e->second, &rec });
         saved_blocks.insert(h);
     }
@@ -262,13 +264,6 @@ int PrefixCache::save_stage(const std::string& path, const std::string& identity
         sid_remap.emplace(orig, fresh);
         return fresh;
     };
-    std::vector<Row> rows;
-    rows.reserve(cand_rows.size());
-    for (Row& cr : cand_rows) {
-        if (!saved_blocks.count(cr.s->chain[0])) continue;
-        cr.remapped_id = remap_sid(cr.orig_id);
-        rows.push_back(cr);
-    }
 
     int64_t orphan_host = 0;
     for (const auto& [h, rec] : T.recs_)
@@ -278,19 +273,150 @@ int PrefixCache::save_stage(const std::string& path, const std::string& identity
         RAD_DEBUG("prefix cache save: skipping %lld orphaned host entries and %lld LoRA session(s)",
                   (long long)orphan_host, (long long)skipped_lora_rows);
 
-    /* Only emit checkpoints whose block is actually emitted in `ents`. */
-    std::vector<const Ckpt*> cks;
-    const int64_t ck_bytes = slot_bytes_of(ck_store);
-    if (ck_bytes > 0) {
-        for (const auto& [h, c] : ck_by_prefix_)
-            if (c.valid && c.slot >= 0 && saved_blocks.count(h)) cks.push_back(&c);
+    if (skip_if_empty && ents.empty()) {
+        out->skipped_empty = true;
+        return RAD_OK;
     }
 
-    if (skip_if_empty && ents.empty()) {
+    const int64_t ck_bytes = slot_bytes_of(ck_store);
+    const int64_t id_ck_bytes = identity_ck_bytes >= 0 ? identity_ck_bytes : ck_bytes;
+    out->id = file_id(identity, slot_bytes, id_ck_bytes, block_size_);
+    if (out->id.size() > kMaxIdLen) {
+        RAD_WARN("prefix cache: identity string too large (%zu B > %u B); not saving",
+                 out->id.size(), (unsigned)kMaxIdLen);
+        *out = SaveSnapshot{};
+        return RAD_E_INVAL;
+    }
+    out->block_size = block_size_;
+    out->slot_bytes = slot_bytes;
+    out->ck_bytes   = ck_bytes;
+
+    /* Metadata copies first (any allocation failure throws before a single pin is taken). */
+    out->ents.reserve(ents.size());
+    for (const Ent& x : ents) {
+        SaveSnapshot::Ent e;
+        e.key        = *x.key;
+        e.age_ns     = age_of(now, x.e->used_ns);
+        e.depth      = x.r->depth;
+        e.n_children = x.e->n_children;
+        e.tokens     = x.e->tokens;
+        e.host_slot  = x.r->host_slot;
+        e.data       = T.arena_.at(x.r->host_slot);
+        out->ents.push_back(std::move(e));
+    }
+    out->rows.reserve(cand_rows.size());
+    for (const Row& cr : cand_rows) {
+        if (!saved_blocks.count(cr.s->chain[0])) continue;
+        const IdleTiers::Session& s = *cr.s;
+        SaveSnapshot::Row row;
+        row.id           = remap_sid(cr.orig_id);
+        row.n_tokens     = s.n_tokens;
+        row.first_age_ns = age_of(now, s.first_seen_ns);
+        row.last_age_ns  = age_of(now, s.last_used_ns);
+        row.label        = s.label;
+        row.chain        = s.chain;
+        out->rows.push_back(std::move(row));
+    }
+    /* Only checkpoints whose block is actually emitted in `ents`. */
+    if (ck_bytes > 0) {
+        for (const auto& [h, c] : ck_by_prefix_) {
+            if (!c.valid || c.slot < 0 || !saved_blocks.count(h)) continue;
+            if (skip_ck_slots && skip_ck_slots->count(c.slot)) continue;
+            const void* ptr = ck_store->at(c.slot);
+            if (!ptr) continue;
+            SaveSnapshot::Ck ck;
+            ck.prefix  = c.prefix;
+            ck.session = remap_sid(c.session);
+            ck.pos     = c.pos;
+            ck.age_ns  = age_of(now, c.used_ns);
+            ck.ck_slot = c.slot;
+            ck.data    = ptr;
+            out->cks.push_back(std::move(ck));
+        }
+    }
+
+    if (pin_host) {
+        /* Every selected slot is live and not yet deferred (checked above under this same
+         * T.mu_ hold), so a pin can only fail on counter overflow: undo and refuse. */
+        for (size_t i = 0; i < out->ents.size(); ++i) {
+            if (T.arena_.pin(out->ents[i].host_slot)) continue;
+            for (size_t j = 0; j < i; ++j) (void)T.arena_.unpin(out->ents[j].host_slot);
+            *out = SaveSnapshot{};
+            return RAD_E_STATE;
+        }
+        out->host_pinned = true;
+    }
+    return RAD_OK;
+}
+
+int PrefixCache::prepare_save(const std::string& identity, HostArena* ck_store,
+                              SaveSnapshot* out, bool skip_if_empty, int64_t identity_ck_bytes,
+                              const std::unordered_set<int32_t>* skip_ck_slots) const {
+    const int rc = collect_save(identity, ck_store, out, skip_if_empty, identity_ck_bytes,
+                                skip_ck_slots, /*pin_host=*/true);
+    if (rc < 0 || out->skipped_empty) return rc;
+    /* The checkpoint arena is governed by the caller's scheduler lock (not T.mu_), as in
+     * finish_save(). */
+    for (size_t i = 0; i < out->cks.size(); ++i) {
+        if (ck_store && ck_store->pin(out->cks[i].ck_slot)) continue;
+        for (size_t j = 0; j < i; ++j) (void)ck_store->unpin(out->cks[j].ck_slot);
+        out->cks.clear();
+        finish_save(out, ck_store);
+        return RAD_E_STATE;
+    }
+    out->ck_pinned = true;
+    return RAD_OK;
+}
+
+void PrefixCache::finish_save(SaveSnapshot* snap, HostArena* ck_store) const {
+    if (!snap) return;
+    if (snap->host_pinned && tiers_) {
+        IdleTiers& T = *tiers_;
+        std::lock_guard lk(T.mu_);
+        bool freed_any = false;
+        for (const SaveSnapshot::Ent& e : snap->ents)
+            if (e.host_slot >= 0 && T.arena_.unpin(e.host_slot)) freed_any = true;
+        /* A deferred free just completed: writeback that found the arena full may retry. */
+        if (freed_any) T.wb_stuck_ = false;
+    }
+    if (snap->ck_pinned && ck_store) {
+        for (const SaveSnapshot::Ck& c : snap->cks)
+            if (c.ck_slot >= 0) (void)ck_store->unpin(c.ck_slot);
+    }
+    *snap = SaveSnapshot{};
+}
+
+int PrefixCache::save_stage(const std::string& path, const std::string& identity,
+                            const HostArena* ck_store, StagedSave* staged,
+                            bool skip_if_empty, int64_t identity_ck_bytes) const {
+    if (!staged) return RAD_E_INVAL;
+    *staged = StagedSave{};
+    if (persist::is_directory_like_path(path) || identity.empty()) return RAD_E_INVAL;
+    /* Callers hold the scheduler lock for the whole stage, so nothing is pinned. */
+    SaveSnapshot snap;
+    const int rc = collect_save(identity, ck_store, &snap, skip_if_empty, identity_ck_bytes,
+                                nullptr, /*pin_host=*/false);
+    if (rc < 0) return rc;
+    return write_staged(path, snap, staged);
+}
+
+int PrefixCache::write_staged(const std::string& path, const SaveSnapshot& snap,
+                              StagedSave* staged) {
+    if (!staged) return RAD_E_INVAL;
+    *staged = StagedSave{};
+    if (persist::is_directory_like_path(path)) return RAD_E_INVAL;
+    if (snap.skipped_empty) {
         staged->skipped_empty = true;
         staged->stats.skipped_empty = true;
         return RAD_OK;
     }
+    if (snap.id.empty() || snap.id.size() > kMaxIdLen || snap.block_size <= 0 ||
+        snap.slot_bytes <= 0 || snap.ck_bytes < 0)
+        return RAD_E_INVAL;
+    for (const SaveSnapshot::Ent& x : snap.ents)
+        if (!x.data || x.tokens.size() != (size_t)snap.block_size) return RAD_E_INVAL;
+    for (const SaveSnapshot::Ck& c : snap.cks)
+        if (!c.data || snap.ck_bytes <= 0) return RAD_E_INVAL;
 
     /* Fail fast BEFORE creating any temp file or doing I/O: never overwrite a symlink, directory,
      * foreign-owned file, or non-RADPCS02 user file (e.g. a model file passed by CLI typo). */
@@ -300,13 +426,7 @@ int PrefixCache::save_stage(const std::string& path, const std::string& identity
         return RAD_E_FORMAT;
     }
 
-    const int64_t id_ck_bytes = identity_ck_bytes >= 0 ? identity_ck_bytes : ck_bytes;
-    const std::string id = file_id(identity, slot_bytes, id_ck_bytes, block_size_);
-    if (id.size() > kMaxIdLen) {
-        RAD_WARN("prefix cache: identity string too large (%zu B > %u B); not saving",
-                 id.size(), (unsigned)kMaxIdLen);
-        return RAD_E_INVAL;
-    }
+    const std::string& id = snap.id;
     const std::array<uint8_t, 32> id_hash = sha256_bytes(id.data(), id.size());
 
     std::string tmp;
@@ -335,39 +455,38 @@ int PrefixCache::save_stage(const std::string& path, const std::string& identity
     o.val(id_len);
     o.put(id_hash.data(), id_hash.size());
     o.put(id.data(), id.size());
-    o.val((uint64_t)ents.size());
-    o.val((uint64_t)cks.size());
-    o.val((uint64_t)rows.size());
+    o.val((uint64_t)snap.ents.size());
+    o.val((uint64_t)snap.cks.size());
+    o.val((uint64_t)snap.rows.size());
     const uint32_t header_crc = o.crc;
     o.raw_val(header_crc);
 
     /* ---- payload (covered by payload_crc32c & payload_bytes) ---- */
     o.reset_crc();
-    for (const Ent& x : ents) {
-        o.val(*x.key);
-        o.val(age_of(now, x.e->used_ns));
-        o.val(x.r->depth);
-        o.val(x.e->n_children);
-        o.put(x.e->tokens.data(), (size_t)block_size_ * sizeof(int32_t));
-        o.put(T.arena_.at(x.r->host_slot), (size_t)slot_bytes);
+    for (const SaveSnapshot::Ent& x : snap.ents) {
+        o.val(x.key);
+        o.val(x.age_ns);
+        o.val(x.depth);
+        o.val(x.n_children);
+        o.put(x.tokens.data(), (size_t)snap.block_size * sizeof(int32_t));
+        o.put(x.data, (size_t)snap.slot_bytes);
     }
-    for (const Ckpt* c : cks) {
-        o.val(c->prefix);
-        o.val(remap_sid(c->session));
-        o.val(c->pos);
-        o.val(age_of(now, c->used_ns));
-        o.put(ck_store->at(c->slot), (size_t)ck_bytes);
+    for (const SaveSnapshot::Ck& c : snap.cks) {
+        o.val(c.prefix);
+        o.val(c.session);
+        o.val(c.pos);
+        o.val(c.age_ns);
+        o.put(c.data, (size_t)snap.ck_bytes);
     }
-    for (const Row& r : rows) {
-        const IdleTiers::Session& s = *r.s;
-        o.val(r.remapped_id);
-        o.val(s.n_tokens);
-        o.val(age_of(now, s.first_seen_ns));
-        o.val(age_of(now, s.last_used_ns));
-        o.val((uint32_t)s.label.size());
-        o.put(s.label.data(), s.label.size());
-        o.val((uint64_t)s.chain.size());
-        o.put(s.chain.data(), s.chain.size() * sizeof(BlockHash));
+    for (const SaveSnapshot::Row& r : snap.rows) {
+        o.val(r.id);
+        o.val(r.n_tokens);
+        o.val(r.first_age_ns);
+        o.val(r.last_age_ns);
+        o.val((uint32_t)r.label.size());
+        o.put(r.label.data(), r.label.size());
+        o.val((uint64_t)r.chain.size());
+        o.put(r.chain.data(), r.chain.size() * sizeof(BlockHash));
     }
 
     /* ---- trailer ---- */
@@ -388,9 +507,9 @@ int PrefixCache::save_stage(const std::string& path, const std::string& identity
     staged->path            = path;
     staged->tmp_path        = std::move(tmp);
     staged->file            = o.f;
-    staged->stats.entries   = (int64_t)ents.size();
-    staged->stats.snapshots = (int64_t)cks.size();
-    staged->stats.sessions  = (int64_t)rows.size();
+    staged->stats.entries   = (int64_t)snap.ents.size();
+    staged->stats.snapshots = (int64_t)snap.cks.size();
+    staged->stats.sessions  = (int64_t)snap.rows.size();
     staged->stats.bytes     = 0;
     staged->stats.skipped_empty = false;
     staged->skipped_empty   = false;

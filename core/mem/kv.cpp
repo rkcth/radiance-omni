@@ -1782,6 +1782,10 @@ void KVManager::free_checkpoint(int32_t slot) {
     if (ck_store_) ck_store_->free(slot);
 }
 
+bool KVManager::checkpoint_pinned(int32_t slot) const {
+    return ck_store_ && ck_store_->is_pinned(slot);
+}
+
 bool KVManager::checkpoint_held(int32_t slot) const {
     return ck_store_ && ck_store_->in_use(slot) && !ck_store_->write_failed(slot);
 }
