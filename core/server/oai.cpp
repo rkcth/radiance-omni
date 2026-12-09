@@ -2259,7 +2259,9 @@ static int clamp_max_tokens(size_t n_prompt, const OaiLimits& lim, const char* f
  * default applies only where the span is known. */
 static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimits& lim,
                                  const ChatRender& render, const std::string& effective_effort,
-                                 SamplingParams* sp, ApiError* err) {
+                                 bool thinking_disabled, SamplingParams* sp, bool* min_explicit,
+                                 ApiError* err) {
+    if (min_explicit) *min_explicit = false;
     ReasoningSpan span;
     size_t n_close = 0, n_open = 0;
     if (!render.think_close.empty() && d.tok) {
@@ -2404,7 +2406,8 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
     ThinkingTokenRange range;
     bool has_range = false;
     if (auto it = lim.reasoning_effort_budgets.find(effective_effort);
-        !effective_effort.empty() && it != lim.reasoning_effort_budgets.end()) {
+        !thinking_disabled && !effective_effort.empty() &&
+        it != lim.reasoning_effort_budgets.end()) {
         range = it->second;
         has_range = true;
     }
@@ -2471,10 +2474,16 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
                        "must be at most 2147483647");
         return RAD_E_INVAL;
     }
+    if (min_explicit) *min_explicit = (min_named != nullptr);
     if (budget >= 0 && minimum > budget) {
-        *err = err_bad(min_named ? min_named : named ? named : "reasoning",
-                       "minimum thinking tokens cannot exceed the maximum");
-        return RAD_E_INVAL;
+        if (!min_named) {
+            /* Operator default min_tokens should never reject a client that requested a lower max
+             * thinking budget without specifying reasoning.min_tokens; clamp the default cleanly. */
+            minimum = budget;
+        } else {
+            *err = err_bad(min_named, "minimum thinking tokens cannot exceed the maximum");
+            return RAD_E_INVAL;
+        }
     }
     if (minimum == 0 && budget < 0) return RAD_OK;
     std::string configured = "reasoning-effort-budgets." + effective_effort;
@@ -3263,7 +3272,10 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     out->reply_parser        = render.parser;
     out->preserved_tokens    = render.preserved_tokens;
     out->parse_tools         = out->tools_present && render.parser != nullptr;
-    RAD_TRY(parse_thinking_budget(b, d, lim, render, effective_effort, &out->sp, err));
+    bool min_explicit = false;
+    const bool thinking_disabled = opt.enable_thinking == 0;
+    RAD_TRY(parse_thinking_budget(b, d, lim, render, effective_effort, thinking_disabled,
+                                  &out->sp, &min_explicit, err));
     /* Safety fallback: if the template emitted a `<think>`-deferred post-`</think>` grammar but
      * the closing marker could not be tokenized into a valid open `ReasoningSpan` (e.g., >16
      * tokens or null tokenizer), re-render without deferral so we get the eager whole-reply
@@ -3420,15 +3432,22 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     if (out->sp.thinking_min_tokens > 0) {
         /* The body minimum still needs its closer and at least one answer token. A reply that has
          * to open its own block also spends the opener (and, on Inkling, its frame) here. */
-        int64_t need = (int64_t)out->sp.thinking_min_tokens + 2;
-        if (!out->sp.reasoning.starts_open && out->sp.reasoning.open >= 0) ++need;
-        if (!out->sp.reasoning.starts_open && out->sp.reasoning.frame >= 0) ++need;
+        int64_t overhead = 2;
+        if (!out->sp.reasoning.starts_open && out->sp.reasoning.open >= 0) ++overhead;
+        if (!out->sp.reasoning.starts_open && out->sp.reasoning.frame >= 0) ++overhead;
+        const int64_t need = (int64_t)out->sp.thinking_min_tokens + overhead;
         if (out->max_tokens < need) {
-            *err = err_bad("reasoning.min_tokens",
-                           "the request permits " + std::to_string(out->max_tokens) +
-                           " output tokens, but this minimum needs at least " +
-                           std::to_string(need) + " including a close and answer token");
-            return RAD_E_INVAL;
+            if (min_explicit) {
+                *err = err_bad("reasoning.min_tokens",
+                               "the request permits " + std::to_string(out->max_tokens) +
+                               " output tokens, but this minimum needs at least " +
+                               std::to_string(need) + " including a close and answer token");
+                return RAD_E_INVAL;
+            }
+            /* Operator default min_tokens: clamp cleanly to fit max_tokens instead of rejecting a
+             * client that never passed reasoning.min_tokens. */
+            out->sp.thinking_min_tokens =
+                (int32_t)std::max<int64_t>(0, out->max_tokens - overhead);
         }
     }
     out->prompts.push_back(std::move(p));

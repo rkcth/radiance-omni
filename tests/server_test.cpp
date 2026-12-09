@@ -2209,10 +2209,20 @@ TEST(effort_ranges_follow_the_mapped_effort_and_requests_override_each_bound) {
     CHECK_EQ(parse_chat_request(bad, f.odeps(), lim, &r, &e), RAD_E_INVAL);
     CHECK_EQ(e.param, std::string("reasoning.min_tokens"));
 
-    const std::string short_output =
-        R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium","max_tokens":65})";
-    CHECK_EQ(parse_chat_request(short_output, f.odeps(), lim, &r, &e), RAD_E_INVAL);
+    /* Explicit reasoning.min_tokens that cannot fit in max_tokens is refused by name. */
+    const std::string explicit_short =
+        R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium","reasoning":{"min_tokens":64},"max_tokens":65})";
+    CHECK_EQ(parse_chat_request(explicit_short, f.odeps(), lim, &r, &e), RAD_E_INVAL);
     CHECK_EQ(e.param, std::string("reasoning.min_tokens"));
+
+    /* Operator-default min_tokens clamps cleanly to fit a client's max_tokens or lower budget. */
+    OaiRequest clamped_out = chat_with(f, lim, R"("reasoning_effort":"medium","max_tokens":65)");
+    CHECK_EQ(clamped_out.sp.thinking_min_tokens, 63);
+    OaiRequest clamped_tiny = chat_with(f, lim, R"("reasoning_effort":"medium","max_tokens":1)");
+    CHECK_EQ(clamped_tiny.sp.thinking_min_tokens, 0);
+    OaiRequest clamped_bud = chat_with(f, lim, R"("reasoning_effort":"medium","thinking_token_budget":32)");
+    CHECK_EQ(clamped_bud.sp.thinking_min_tokens, 32);
+    CHECK_EQ(clamped_bud.sp.thinking_budget, 32);
 }
 
 TEST(the_deployment_s_thinking_budget_is_a_default_a_request_can_override) {

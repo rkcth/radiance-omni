@@ -2300,6 +2300,38 @@ TEST(thinking_bounds_hold_the_block_open_then_close_it_at_the_maximum) {
     CHECK_EQ(tok[0], 5);
 }
 
+/* While below thinking_min_tokens, EOG and stop tokens are also suppressed so the model cannot
+ * terminate inside <think> with zero answer tokens. */
+TEST(thinking_minimum_also_suppresses_eog_and_stop_tokens) {
+    SimpleVocab v;
+    for (int i = 0; i < 8; ++i) v.add(i == 6 ? "<eos>" : std::string(1, (char)('a' + i)), i == 6);
+    HostChain ch(8, 1, 0);
+    NEED_CHAIN(ch)
+    ch.s.attach_vocab(&v);
+    SamplingParams sp = greedy_params();
+    sp.reasoning.close = 5;
+    sp.reasoning.starts_open = true;
+    sp.thinking_min_tokens = 2;
+    sp.stop_token_ids = { 7 };
+    std::vector<float> lg(8, 0.0f);
+    lg[5] = 9.0f;   /* close */
+    lg[6] = 10.0f;  /* eog */
+    lg[7] = 11.0f;  /* stop */
+    lg[2] = 4.0f;   /* normal reasoning token */
+    std::vector<int32_t> tok;
+    Request r = make_req(1, { 3 }, sp);
+
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 2);
+    r.output.push_back(2);
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 2);
+    r.output.push_back(2);
+    /* Once the minimum is reached, close/eog/stop are unmasked again. */
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 7);
+}
+
 TEST(a_thinking_minimum_follows_each_speculative_tree_path) {
     HostChain ch(8, 1, 3);
     NEED_CHAIN(ch)

@@ -1414,15 +1414,22 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 }
             }
 
-            /* The minimum reasoning body: the close token is out of the row until the block has
-             * run `thinking_min_tokens` tokens. unless_empty keeps a row a grammar leaves only the
-             * close token on, so it never goes all -inf. */
-            if (bounded && think.inside() && think.body < sp.thinking_min_tokens) {
-                min_tok_scratch_.assign(1, sp.reasoning.close);
+            const bool defer_still_thinking = !(st && st->grammar_deferred) || defer_think_row;
+            /* The minimum reasoning body: suppress the close token AND any EOG/stop token until the
+             * block has run `thinking_min_tokens` tokens (gated on defer_still_thinking so a
+             * deferred post-think grammar row is never touched). unless_empty keeps a row a grammar
+             * leaves only the suppressed tokens on, so it never goes all -inf. */
+            if (bounded && think.inside() && think.body < sp.thinking_min_tokens &&
+                defer_still_thinking) {
+                min_tok_scratch_.clear();
+                min_tok_scratch_.reserve(1 + eog_ids_.size() + sp.stop_token_ids.size());
+                min_tok_scratch_.push_back(sp.reasoning.close);
+                min_tok_scratch_.insert(min_tok_scratch_.end(), eog_ids_.begin(), eog_ids_.end());
+                min_tok_scratch_.insert(min_tok_scratch_.end(), sp.stop_token_ids.begin(),
+                                        sp.stop_token_ids.end());
                 suppress_unless_empty(p, row, min_tok_scratch_);
             }
 
-            const bool defer_still_thinking = !(st && st->grammar_deferred) || defer_think_row;
             bool row_forced = false;
             if (budget && think.inside() && think.body >= sp.thinking_budget &&
                 defer_still_thinking)
@@ -1430,35 +1437,34 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             if (!forced_rows.empty() && defer_still_thinking) {
                 for (const ForcedRow& fr : forced_rows) {
                     if (fr.row == (int32_t)row && fr.tok >= 0 && fr.tok < cfg_.n_vocab) {
-                        if (force_close(p, row, fr.tok)) {
+                        if (force_close(p, row, fr.tok))
                             row_forced = true;
-                            /* Bypass draft coupling on a forced close row so speculative
-                             * block-verify never overrides or drops the deterministic close token. */
-                            if (couple_) {
-                                if (couple_stage_[row].draw.mode != 0) {
-                                    if (couple_build_.rows > 0) --couple_build_.rows;
-                                    auto& q = couple_build_.seqs;
-                                    for (size_t j = 0; j < q.size(); ++j) {
-                                        if (q[j].first == r->id) {
-                                            if (q[j].second > 1) --q[j].second;
-                                            else q.erase(q.begin() + (ptrdiff_t)j);
-                                            break;
-                                        }
-                                    }
-                                    any_couple_ = (couple_build_.rows > 0);
-                                }
-                                couple_stage_[row] = RadMtpCoupleState{};
-                                if (blk_row0 >= 0 && row >= blk_row0 && row < blk_row0 + blk_len) {
-                                    const int new_len = (int)(row - blk_row0);
-                                    for (int64_t j = blk_row0; j < row; ++j)
-                                        couple_stage_[j].blk = new_len;
-                                    blk_row0 = -1;
-                                    blk_len = 0;
-                                }
-                            }
-                        }
                         break;
                     }
+                }
+            }
+            /* Bypass draft coupling on ANY forced-close row (both thinking_budget and forced_rows)
+             * so speculative block-verify never overrides or drops the deterministic close token. */
+            if (row_forced && couple_) {
+                if (couple_stage_[row].draw.mode != 0) {
+                    if (couple_build_.rows > 0) --couple_build_.rows;
+                    auto& q = couple_build_.seqs;
+                    for (size_t j = 0; j < q.size(); ++j) {
+                        if (q[j].first == r->id) {
+                            if (q[j].second > 1) --q[j].second;
+                            else q.erase(q.begin() + (ptrdiff_t)j);
+                            break;
+                        }
+                    }
+                    any_couple_ = (couple_build_.rows > 0);
+                }
+                couple_stage_[row] = RadMtpCoupleState{};
+                if (blk_row0 >= 0 && row >= blk_row0 && row < blk_row0 + blk_len) {
+                    const int new_len = (int)(row - blk_row0);
+                    for (int64_t j = blk_row0; j < row; ++j)
+                        couple_stage_[j].blk = new_len;
+                    blk_row0 = -1;
+                    blk_len = 0;
                 }
             }
             /* Disable n-gram ban on a forced-close row so op_ngram_ban_ can never set the lone
