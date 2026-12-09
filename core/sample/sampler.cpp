@@ -692,6 +692,12 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
     if (sp.ngram_ban_n < 0)  return refuse("ngram_ban_n is negative", RAD_E_INVAL);
     if (sp.ngram_window < 0)
         return refuse("ngram_window is negative (0 searches the whole history)", RAD_E_INVAL);
+    if (sp.thinking_min_tokens < 0)
+        return refuse("thinking_min_tokens is negative", RAD_E_INVAL);
+    if (sp.thinking_budget < -1)
+        return refuse("thinking_budget is below -1", RAD_E_INVAL);
+    if (sp.thinking_budget >= 0 && sp.thinking_min_tokens > sp.thinking_budget)
+        return refuse("thinking_min_tokens is above thinking_budget", RAD_E_INVAL);
     if (sp.n_probs > RAD_MAX_LOGPROBS) {
         if (why) *why = "at most " + std::to_string(RAD_MAX_LOGPROBS) +
                         " logprobs alternatives may be asked for";
@@ -732,8 +738,9 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
                                  "sample_temp (over the candidates, for temperature last)");
     if (!missing) missing = need(dry_on(sp), op_dry_, "sample_dry");
     if (!missing) missing = need(ngram_ban_on(sp), op_ngram_ban_, "sample_ngram_ban");
-    if (!missing) missing = need(!sp.grammar.empty() || sp.thinking_budget >= 0 ||
-                                 sp.min_tokens > 0 || !sp.suppress_tokens.empty(),
+    if (!missing) missing = need(!sp.grammar.empty() || sp.thinking_min_tokens > 0 ||
+                                 sp.thinking_budget >= 0 || sp.min_tokens > 0 ||
+                                 !sp.suppress_tokens.empty(),
                                  op_mask_, "sample_mask");
     if (!missing) missing = need(penalties_on(sp), op_penalties_, "sample_penalties");
     if (missing) {
@@ -1090,9 +1097,11 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
 
         /* The reasoning budget is walked over the window like the grammar: position k is
          * judged by the committed reply plus drafts 0..k-1. */
-        const bool budget = st && sp.thinking_budget >= 0 && sp.reasoning.known();
+        const bool bounded = st && (sp.thinking_min_tokens > 0 || sp.thinking_budget >= 0) &&
+                             sp.reasoning.known();
+        const bool budget = bounded && sp.thinking_budget >= 0;
         ReasoningCount think;
-        if (budget) {
+        if (bounded) {
             if (st->think_seen > (size_t)n_out) {
                 st->think.start(sp.reasoning);
                 st->think_seen = 0;
@@ -1132,10 +1141,10 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 for (int32_t t = 0; t < dk && !row_dead; ++t)
                     row_dead = gr->accept_token(anc[t]) < 0;
             }
-            if (budget && tpar) {
+            if (bounded && tpar) {
                 think = think0;
                 for (int32_t t = 0; t < dk; ++t) think.push(sp.reasoning, anc[t]);
-            } else if (budget && k > 0) {
+            } else if (bounded && k > 0) {
                 think.push(sp.reasoning, r->draft[k - 1]);
             }
             const int64_t row = n_seq_++;
@@ -1403,6 +1412,14 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                                             sp.stop_token_ids.end());
                     suppress_unless_empty(p, row, min_tok_scratch_);
                 }
+            }
+
+            /* The minimum reasoning body: the close token is out of the row until the block has
+             * run `thinking_min_tokens` tokens. unless_empty keeps a row a grammar leaves only the
+             * close token on, so it never goes all -inf. */
+            if (bounded && think.inside() && think.body < sp.thinking_min_tokens) {
+                min_tok_scratch_.assign(1, sp.reasoning.close);
+                suppress_unless_empty(p, row, min_tok_scratch_);
             }
 
             const bool defer_still_thinking = !(st && st->grammar_deferred) || defer_think_row;
