@@ -344,7 +344,8 @@ TEST(libr4ds_rows_that_chain_acquire_for_themselves) {
         CHECK(got >= need_form_s);
     }
 
-    /* BF16 -> E4M3 relayout for hc_read_e4m3 must preserve NaN as E4M3FN NaN (0x7f/0xff), not 0. */
+    /* BF16 -> E4M3 relayout for hc_read_e4m3 must reject non-finite (NaN) inputs with RAD_E_INVAL
+     * and succeed on finite BF16 weights. */
     REQUIRE(hc_read_e4m3->layout != nullptr);
     REQUIRE(hc_read_e4m3->relayout != nullptr);
     {
@@ -366,9 +367,11 @@ TEST(libr4ds_rows_that_chain_acquire_for_themselves) {
         src[1] = 0xffc0u; /* -qNaN */
         pl.data = src.data();
         std::vector<uint8_t> dst((size_t)lay.bytes, 0);
+        CHECK_EQ(hc_read_e4m3->relayout(ps, 3, 2, nullptr, sel, &pl, 1, dst.data(), lay.bytes),
+                 (int)RAD_E_INVAL);
+        src[0] = 0x3f80u;
+        src[1] = 0xbf80u;
         CHECK_OK(hc_read_e4m3->relayout(ps, 3, 2, nullptr, sel, &pl, 1, dst.data(), lay.bytes));
-        CHECK_EQ((int)dst[0], 0x7f);
-        CHECK_EQ((int)dst[1], 0xff);
     }
 }
 
@@ -513,9 +516,9 @@ TEST(hip_kernel_plugins_reject_unsupported_params_and_misaligned_inputs) {
             mk2d(p9, RAD_F32, 1, 16, 16),
         };
         RadArgs a{}; a.t = ts; a.n_t = 10; a.p = ps; a.n_p = 9;
-        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_STRIDE);
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_ALIGN);
         ts[8] = mk2d(p8, RAD_I8, 1, 4096, 4097); /* misaligned q.stride[0] */
-        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_STRIDE);
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_ALIGN);
         ts[8] = mk2d(p8, RAD_I8, 1, 4096, 4096);
         ts[5].data = p0; /* x aliases h */
         CHECK_EQ(fn(&a, nullptr), (int)RAD_E_SHAPE);

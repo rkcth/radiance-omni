@@ -972,7 +972,6 @@ int pre_nq_body(const RadArgs* a, RadStream stream) {
         return RAD_E_SHAPE;
     if (y && !matrix(*y, RAD_BF16, rows, n)) return RAD_E_SHAPE;
     if (x.data == h.data) return RAD_E_SHAPE;
-    if (((uintptr_t)q.data & 3u) != 0u || (q.stride[0] & 3) != 0) return RAD_E_STRIDE;
     const bool chain = gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(rows);
     const int chunks = hc * n / kChunkCols;
     const InX in{ (uint16_t*)x.data, (long)x.stride[0], chunks };
