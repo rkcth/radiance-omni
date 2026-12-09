@@ -860,6 +860,13 @@ int Engine::open_weight_sidecar() {
     int64_t of_bytes = -1, adds = 0;
     const bool bound = side->get_i("sidecar.container_bytes", &of_bytes) && of_bytes == file_->size();
     side->get_i("sidecar.added_entries", &adds);
+    const bool adds_only = adds > 0 && adds == side->entry_count();
+    if (!bound && !adds_only) {
+        RAD_ERR("--weight-sidecar %s: it was written from a container of %lld bytes, and %s holds %lld; "
+                "a sidecar serves only the container rad-sidecar read", path,
+                (long long)of_bytes, cfg_.model.c_str(), (long long)file_->size());
+        return RAD_E_FORMAT;
+    }
     const std::string a_side = side->str(side->header().arch_id), a_main = file_->str(file_->header().arch_id);
     if (a_side != a_main) {
         RAD_ERR("--weight-sidecar %s: its architecture is '%s', the container's '%s'", path,

@@ -37,7 +37,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cerrno>
+#include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstdlib>
 #include <deque>
 #include <map>
@@ -317,8 +320,14 @@ int main(int argc, char** argv) {
         ww.enc = rad_enc_plain(t->dtype);
         ww.rank = (uint32_t)t->shape.size();
         for (size_t k = 0; k < t->shape.size(); ++k) ww.shape[k] = t->shape[k];
-        int l = -1, at = 0;
-        if (std::sscanf(t->name.c_str(), "blk.%d.%n", &l, &at) == 1 && at > 0) ww.layer = l;
+        if (t->name.rfind("blk.", 0) == 0 && t->name.size() > 5 &&
+            t->name[4] >= '0' && t->name[4] <= '9') {
+            errno = 0;
+            char* end = nullptr;
+            const long long l = std::strtoll(t->name.c_str() + 4, &end, 10);
+            if (errno == 0 && end && *end == '.' && l >= 0 && l <= INT_MAX)
+                ww.layer = (int)l;
+        }
         add_idx.push_back(w.add_weight(ww));
         if (add_idx.back() < 0) { w.abort(); return 1; }
     }

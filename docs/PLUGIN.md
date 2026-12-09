@@ -447,8 +447,9 @@ says so with `RAD_ARCH_SERVES_IMPORTS(0)` (`qwen35_w8a8` does), and imports keep
   looked up in the sidecar first, then the container, and the declared shape must match. Probe
   with `rad_weight_encoding`, which answers `RAD_E_NOTFOUND` when neither file holds the name, to
   serve without them or to say what is missing. An addition is never an expert's entry. A sidecar
-  of additions alone is not bound to the container it was written from, so it can serve every
-  container of the model with the same architecture id; one that also replaces entries is bound.
+  of additions alone is not bound to the container it was written from, so it can serve any
+  container of the same architecture id that lacks all added names; one that also replaces
+  entries (or targets a container that already holds an added name) is bound.
 
 ---
 
