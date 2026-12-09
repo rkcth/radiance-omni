@@ -7,6 +7,7 @@
 #pragma once
 #include "rad_internal.h"
 #include "lora/config.h"
+#include "plugin/options.h"
 
 #include <map>
 #include <memory>
@@ -2135,6 +2136,10 @@ struct Config {
     int32_t hats_think_exit_diag_reserve    = -1;
     int32_t hats_think_exit_routine_reserve = -1;
 #endif
+    /* plugin-options: from the YAML file (docs/GUIDE.md): the server-wide level with this model's
+     * laid over it, unchecked until the plugins are known (plugin/options.h). Empty from the
+     * command-line tools, whose plugins then run on their declared defaults. */
+    PluginOptionSettings plugin_options;
 };
 
 }  /* namespace rad */
