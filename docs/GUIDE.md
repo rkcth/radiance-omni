@@ -329,6 +329,7 @@ curl -s -X POST localhost:8000/admin/models/qwen3.8-27b/max-in-flight -H 'Conten
   - `RADIANCE_API_KEY` (or whatever `server.api-key-env` names): server auth token.
   - `RADIANCE_REL_COMPACT_MIN`: minimum sequence length for Inkling 2 relative-attention compaction.
   - `RADIANCE_DS41_CHAIN`: `1` enables chained launches for DeepSeek V4.1's decode rows (the GGML-coded linears, lm_head and embedding, a layer's elementwise and mHC rows, the scored router, the sparse attention and its indexer, the three-rank one-shot all-reduce; including moe_scatter and routed experts up to 4 tokens); byte-identical to plain launches (read once per process; unset uses plain launches).
+  - `RADIANCE_CPU_TAIL=1`: under `expert_tiered`, decode computes the int8 rotated experts that sit in the host pool on the CPU (AVX-512 VNNI) instead of reading them over the link. Off by default; see `docs/CPU-TAIL.md`.
   - `HF_TOKEN`: Hugging Face token used by `scripts/hfget.sh` for gated repos.
 - **Troubleshooting:**
   - *Unresolved ops at startup:* Check `RADIANCE_HOME`, run `rad-info --plugins`, and verify your GPU target matches a built kernel library (`libr4d` for `gfx12`, `libhalo`/`libr3d` for `gfx11`).
