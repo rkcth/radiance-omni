@@ -19,6 +19,7 @@
 #include "build/rad_build.h"
 #include "sched/derive.h"
 #include "device/device.h"
+#include "device/aql.h"
 #include "device/directio.h"
 #include "format/radfile.h"
 #include "format/rope_override.h"
