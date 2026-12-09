@@ -639,6 +639,8 @@ public:
     void* checkpoint_ptr(int32_t slot) const;
     /* The store holds `slot`: it was allocated and not given back since. */
     bool  checkpoint_held(int32_t slot) const;
+    /* Pinned by an in-progress off-lock prefix-cache save: never rewrite or evict it. */
+    bool  checkpoint_pinned(int32_t slot) const;
 
     /* Snapshot and resume a sequence's whole linear state. On a hybrid model a prefix hit carries
      * the attention half in adopted blocks and the recurrent half only through these calls;

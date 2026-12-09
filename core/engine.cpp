@@ -1114,6 +1114,9 @@ void Engine::drain_p2p_snaps() {
 }
 
 Engine::~Engine() {
+    /* An on-demand prefix-cache save writes pinned host-tier and checkpoint slots outside the
+     * scheduler lock (save_prefix_cache): wait for it before any arena is closed. */
+    { std::lock_guard<std::mutex> save_lk(prefix_save_mu_); }
     export_pump_stop();
     if (p2p_stream_sink_) p2p_stream_sink_->close();
     {
@@ -5447,9 +5450,11 @@ void Engine::prefix_file_save() {
 /* On-demand save from an HTTP thread (POST /admin/prefix-cache/save).
  * Security (P0): clients may NOT choose an arbitrary filesystem path; always writes strictly to
  * the operator-configured --prefix-cache-save target, fences async P2P snapshots and per-rank
- * compute streams (checkpoint D2H copies) under sched_.hold() before staging, and releases
- * sched_.hold() and T.mu_ BEFORE fflush/fsync/rename/fclose/parent-dir-fsync/stale-tmp sweep so
- * synchronous disk barriers never run under the scheduler lock. */
+ * compute streams (checkpoint D2H copies) under sched_.hold(), then snapshots the metadata and
+ * PINS every host-tier and checkpoint slot it will write (prepare_save, idea from upstream #876).
+ * The whole multi-GB payload write, fflush/fsync/rename and dir fsync then run with neither
+ * sched_.hold() nor T.mu_ held, so a live save no longer stalls decoding; pinned slots are never
+ * recycled, rewritten in place or evicted until finish_save() unpins them under the lock. */
 int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std::string* why) {
     if (!path.empty()) {
         if (why) *why = "client-supplied path is not permitted; configure --prefix-cache-save at startup";
@@ -5485,6 +5490,8 @@ int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std
     std::lock_guard<std::mutex> save_lk(prefix_save_mu_);
     const uint64_t t0 = rad_mono_ns();
     PrefixCache::StagedSave staged;
+    PrefixCache::SaveSnapshot snap;
+    HostArena* ck_arena = ck_store_.mem_arena();
     int rc = RAD_OK;
     int64_t block = 0;
     {
@@ -5498,7 +5505,6 @@ int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std
         /* Fence every rank's compute stream before reading ck_store_.mem_arena() so async D2H
          * checkpoint copies from save_checkpoints() (non-final prefill chunks, TP > 1 follower
          * shards, and early block-drafter commits) have landed before CRC32C staging. */
-        const HostArena* ck_arena = ck_store_.mem_arena();
         if (ck_arena && ck_arena->enabled()) {
             const int prev_dev = dev_current();
             bool switched = false;
@@ -5518,13 +5524,27 @@ int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std
 
         block = ranks_[0]->prefix.block_size();
         if (rc == RAD_OK) {
-            rc = ranks_[0]->prefix.save_stage(target, id, ck_arena, &staged,
-                                              /*skip_if_empty=*/false, cached_prefix_ck_bytes_);
+            rc = ranks_[0]->prefix.prepare_save(id, ck_arena, &snap, /*skip_if_empty=*/false,
+                                                cached_prefix_ck_bytes_);
         }
     }
-    /* sched_.hold() and T.mu_ are now released: fflush + fsync + rename + fclose + dir fsync
-     * execute completely outside the scheduler lock. */
+    /* sched_.hold() and T.mu_ are now released: the payload write, fflush + fsync + rename +
+     * fclose + dir fsync execute completely outside the scheduler lock. */
     PrefixCache::FileStats st;
+    auto unpin_now = [&]() {
+        if (snap.host_pinned || snap.ck_pinned) {
+            const auto lk = sched_.hold();
+            ranks_[0]->prefix.finish_save(&snap, ck_arena);
+        }
+    };
+    struct UnpinGuard {
+        decltype(unpin_now)& fn;
+        ~UnpinGuard() { fn(); }
+    } unpin_guard{ unpin_now };
+    if (rc == RAD_OK) rc = PrefixCache::write_staged(target, snap, &staged);
+    /* Every host/checkpoint slot has been read into the temp file: release pins BEFORE fflush/fsync/
+     * rename so deferred frees and eviction resume immediately without waiting on disk barriers. */
+    unpin_now();
     if (rc == RAD_OK) rc = PrefixCache::commit_staged(&staged, &st);
     if (rc == RAD_E_UNSUPPORTED) {
         if (why) *why = "prefix cache save requires a host tier (--prefix-cache-mib)";

@@ -524,6 +524,53 @@ public:
                    StagedSave* staged, bool skip_if_empty = false,
                    int64_t identity_ck_bytes = -1) const;
     static int commit_staged(StagedSave* staged, FileStats* out);
+
+    /* Off-lock live save (idea from upstream #876): a self-contained view of what save_stage
+     * would write. prepare_save() copies the metadata and PINS every referenced host-tier and
+     * checkpoint slot under the caller's scheduler lock (pinned slots are never recycled,
+     * rewritten in place, evicted or dropped; a free is deferred until unpin). write_staged()
+     * then streams the same RADPCS02 file as save_stage() without holding any cache or
+     * scheduler lock, and finish_save() unpins under the scheduler lock again. Every prepared
+     * snapshot MUST reach finish_save(). */
+    struct SaveSnapshot {
+        struct Ent {
+            BlockHash            key;
+            uint64_t             age_ns = 0;
+            int64_t              depth = 0;
+            uint8_t              n_children = 0;
+            std::vector<int32_t> tokens;
+            int32_t              host_slot = -1;
+            const void*          data = nullptr;
+        };
+        struct Ck {
+            BlockHash   prefix;
+            uint64_t    session = 0;
+            int64_t     pos = 0;
+            uint64_t    age_ns = 0;
+            int32_t     ck_slot = -1;
+            const void* data = nullptr;
+        };
+        struct Row {
+            uint64_t               id = 0;
+            int64_t                n_tokens = 0;
+            uint64_t               first_age_ns = 0;
+            uint64_t               last_age_ns = 0;
+            std::string            label;
+            std::vector<BlockHash> chain;
+        };
+        std::string      id;   /* file_id(): identity plus slot/snapshot/block sizes */
+        int64_t          block_size = 0, slot_bytes = 0, ck_bytes = 0;
+        std::vector<Ent> ents;
+        std::vector<Ck>  cks;
+        std::vector<Row> rows;
+        bool             skipped_empty = false;
+        bool             host_pinned = false, ck_pinned = false;
+    };
+    int prepare_save(const std::string& identity, HostArena* ck_store, SaveSnapshot* out,
+                     bool skip_if_empty = false, int64_t identity_ck_bytes = -1,
+                     const std::unordered_set<int32_t>* skip_ck_slots = nullptr) const;
+    static int write_staged(const std::string& path, const SaveSnapshot& snap, StagedSave* staged);
+    void finish_save(SaveSnapshot* snap, HostArena* ck_store) const;
     int save(const std::string& path, const std::string& identity, const HostArena* ck_store,
              FileStats* out, bool skip_if_empty = false, int64_t identity_ck_bytes = -1) const;
     int load(const std::string& path, const std::string& identity, HostArena* ck_store,
@@ -585,6 +632,11 @@ public:
     const Stats& stats() const { return stats_; }
 
 private:
+    /* Shared by save_stage() and prepare_save(): selects what the file holds under T.mu_ and,
+     * with pin_host, pins every selected host-tier slot inside the same lock hold. */
+    int collect_save(const std::string& identity, const HostArena* ck_store, SaveSnapshot* out,
+                     bool skip_if_empty, int64_t identity_ck_bytes,
+                     const std::unordered_set<int32_t>* skip_ck_slots, bool pin_host) const;
     struct Entry {
         /* blocks_per_entry(i) per cached group, in groups_ order: entry_groups_[k] owns blocks[k] */
         std::vector<int32_t> blocks;

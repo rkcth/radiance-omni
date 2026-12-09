@@ -9822,6 +9822,95 @@ static bool pcs_all_bytes(const void* p, int64_t n, unsigned char v) {
     return true;
 }
 
+TEST(host_arena_pin_defers_a_free_until_unpin) {
+    HostArena a;
+    CHECK_OK(a.open(1024, 4 * 1024));
+    int32_t got = 0;
+    CHECK_EQ(a.alloc_run(2, &got), 0);
+    REQUIRE_EQ(got, 2);
+    CHECK(!a.pin(3));                         /* a free slot cannot be pinned */
+    CHECK(a.pin(0));
+    CHECK(a.pin(0));                          /* pins count */
+    CHECK(a.is_pinned(0));
+    a.free(0);
+    CHECK_EQ(a.used_slots(), 2);              /* deferred: the bytes stay readable */
+    CHECK(!a.in_use(0));                      /* but the slot is no longer live */
+    CHECK(!a.pin(0));                         /* nor pinnable again */
+    CHECK_EQ(a.alloc_run(4, &got), 2);        /* never handed out while pinned */
+    CHECK_EQ(got, 2);
+    CHECK(!a.unpin(0));                       /* one pin left */
+    CHECK_EQ(a.used_slots(), 4);
+    CHECK(a.unpin(0));                        /* last unpin completes the deferred free */
+    CHECK(!a.is_pinned(0));
+    CHECK_EQ(a.used_slots(), 3);
+    CHECK(!a.unpin(0));                       /* an unbalanced unpin is ignored */
+    CHECK(a.pin(1));
+    CHECK(!a.unpin(1));                       /* not freed meanwhile: nothing to complete */
+    CHECK_EQ(a.used_slots(), 3);
+}
+
+/* The live save (POST /admin/prefix-cache/save) writes outside the scheduler lock: prepare_save
+ * pins what the file will hold, the cache may free those slots meanwhile, and the file still
+ * loads with the pinned bytes; finish_save then completes the deferred frees. */
+TEST(prefix_cache_off_lock_save_pins_then_writes_the_same_file) {
+    const std::string path = "/tmp/rad_pcs_offlock_test_" + std::to_string(::getpid());
+    ::unlink(path.c_str());
+
+    TierFixture x;
+    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    const auto a = tok_run(32000, 320);                /* 20 blocks */
+    publish_hybrid(x, 1, a, { 320 });
+    auto next = a;
+    next.push_back(7);
+    x.f.kv.free_sequence(1);
+    CHECK_EQ(copy_now(x.t).size(), 20u);
+    for (int32_t s = 0; s < x.t.arena().capacity(); ++s)
+        std::memset(x.t.arena().at(s), 0xab, (size_t)x.t.arena().slot_bytes());
+    for (int32_t s = 0; s < x.f.ck.capacity(); ++s)
+        std::memset(x.f.ck.at(s), 0xcd, (size_t)x.f.ck.slot_bytes());
+    const std::string id = "radiance test; off-lock save";
+
+    PrefixCache::SaveSnapshot snap;
+    CHECK_OK(x.f.pc.prepare_save(id, x.f.ck.mem_arena(), &snap));
+    REQUIRE_EQ(snap.ents.size(), 20u);
+    REQUIRE_EQ(snap.cks.size(), 1u);
+    CHECK(snap.host_pinned && snap.ck_pinned);
+    for (const auto& e : snap.ents) CHECK(x.t.arena().is_pinned(e.host_slot));
+    CHECK(x.f.ck.is_pinned(snap.cks[0].ck_slot));
+    CHECK(x.f.kv.checkpoint_pinned(snap.cks[0].ck_slot));
+
+    /* The cache lets go of a pinned host slot while the write runs: the free is deferred. */
+    const int32_t victim = snap.ents[0].host_slot;
+    const int64_t used = x.t.arena().used_slots();
+    x.t.arena().free(victim);
+    CHECK_EQ(x.t.arena().used_slots(), used);
+
+    PrefixCache::StagedSave staged;
+    PrefixCache::FileStats st;
+    CHECK_OK(PrefixCache::write_staged(path, snap, &staged));
+    CHECK_OK(PrefixCache::commit_staged(&staged, &st));
+    CHECK_EQ(st.entries, 20ll);
+    CHECK_EQ(st.snapshots, 1ll);
+    CHECK_EQ(st.sessions, 1ll);
+
+    x.f.pc.finish_save(&snap, x.f.ck.mem_arena());
+    CHECK(snap.ents.empty());
+    CHECK(!x.t.arena().is_pinned(victim));
+    CHECK_EQ(x.t.arena().used_slots(), used - 1);      /* the deferred free completed */
+
+    TierFixture y;
+    CHECK_OK(y.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    CHECK_OK(y.f.pc.load(path, id, y.f.ck.mem_arena(), &st, /*keep_file=*/false));
+    CHECK_EQ(st.entries, 20ll);
+    CHECK_EQ(st.snapshots, 1ll);
+    CHECK_EQ(st.sessions, 1ll);
+    CHECK_EQ(y.f.pc.restorable_from(next, {}).size(), 20u);
+    for (int32_t s = 0; s < 20; ++s)
+        CHECK(pcs_all_bytes(y.t.arena().at(s), y.t.arena().slot_bytes(), 0xab));
+    CHECK(pcs_all_bytes(y.f.ck.at(0), y.f.ck.slot_bytes(), 0xcd));
+    ::unlink(path.c_str());
+}
+
 TEST(prefix_cache_save_load_roundtrip_keep_and_identity_guards) {
     const std::string path = "/tmp/rad_pcs_v2_test_" + std::to_string(::getpid());
     ::unlink(path.c_str());
