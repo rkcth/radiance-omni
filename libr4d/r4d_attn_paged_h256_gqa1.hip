@@ -60,6 +60,7 @@ extern "C" int r4d_attn_prefill_h256_gqa1_combine(const R4DArgs* a, hipStream_t 
     if (a->kv_heads <= 0 || a->q_heads != a->kv_heads) return -2;
     if (!a->scratch) return -3;
     R4DArgs r = *a;
+    if (r.num_seqs <= 0) return -2;
     if (!r.seqused_k) {
         if (r.num_seqs != 1) return -2;
 #ifdef R4D_EMU_HOST
@@ -163,9 +164,10 @@ extern "C" int r4d_rad_attn_combine(const RadArgs* a, RadStream stream) {
     const auto& run = a->t[0], &out = a->t[1];
     const long band = r4d_geti_or(a, "M", 0), h = r4d_geti_or(a, "heads", 0),
                d = r4d_geti_or(a, "head_dim", 0);
-    const long M = out.shape[0];
     if (run.dtype != RAD_F32 || out.dtype != RAD_BF16) return RAD_E_DTYPE;
     if (!run.data || !out.data) return RAD_E_INVAL;
+    if (run.rank < 1 || out.rank < 1) return RAD_E_SHAPE;
+    const long M = out.shape[0];
     if (M < 1 || M > 65535 || (band > 0 && M > band) || h < 1 || h > 64 || d != 256 ||
         !r4d_contig(&run) || !r4d_contig(&out) ||
         r4d_numel(&run) < M * h * (d + 2) || r4d_numel(&out) != M * h * d)

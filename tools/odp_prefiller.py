@@ -103,6 +103,15 @@ def dequantize_nvfp4(raw: np.ndarray, shape_nk, global_scale: float) -> np.ndarr
 
 # ------------------------------------------------------------------ GGUF v3 reader (minimal)
 
+MAX_GGUF_STR_LEN = 1 << 20
+MAX_GGUF_ARRAY_LEN = 1 << 20
+MAX_GGUF_KV = 1 << 16
+MAX_GGUF_TENSORS = 1 << 16
+MAX_GGUF_DIMS = 4
+MAX_GGUF_ALIGN = 1 << 20
+MAX_GGUF_DEPTH = 8
+
+
 def _read_exact(f, n: int) -> bytes:
     buf = f.read(n)
     if len(buf) != n:
@@ -551,6 +560,49 @@ def self_test():
         assert out_idx["weight_map"][f"{prefix}.0.linear_attn.in_proj_a.weight"] == "model-00001-of-00001.safetensors"
         assert out_idx["weight_map"][f"{prefix}.0.linear_attn.in_proj_qkv.weight"] == "odp-prefill-00001-of-00001.safetensors"
         assert out_idx["weight_map"][f"{prefix}.1.self_attn.q_proj.weight"] == "odp-prefill-00001-of-00001.safetensors"
+
+    # 4. Malformed GGUF header bounds rejection
+    with tempfile.TemporaryDirectory() as td:
+        def _expect_bad(name, payload):
+            p = os.path.join(td, name)
+            with open(p, "wb") as f:
+                f.write(payload)
+            try:
+                read_odp_gguf_header(p)
+            except ValueError:
+                return
+            raise AssertionError(f"{name}: expected ValueError")
+
+        # Oversized KV / tensor counts
+        _expect_bad("huge_kv.gguf", struct.pack("<4sIQQ", b"GGUF", 3, 0, MAX_GGUF_KV + 1))
+        _expect_bad("huge_tensors.gguf", struct.pack("<4sIQQ", b"GGUF", 3, MAX_GGUF_TENSORS + 1, 0))
+        # Oversized string length
+        _expect_bad("huge_str.gguf", struct.pack("<4sIQQQ", b"GGUF", 3, 0, 1, MAX_GGUF_STR_LEN + 1))
+        # Oversized array length
+        k_arr = b"a"
+        _expect_bad(
+            "huge_arr.gguf",
+            struct.pack("<4sIQQ", b"GGUF", 3, 0, 1)
+            + struct.pack("<Q", len(k_arr)) + k_arr
+            + struct.pack("<IIQ", 9, 4, MAX_GGUF_ARRAY_LEN + 1),
+        )
+        # Invalid rank (nd > MAX_GGUF_DIMS)
+        tname = b"x"
+        _expect_bad(
+            "bad_nd.gguf",
+            struct.pack("<4sIQQ", b"GGUF", 3, 1, 0)
+            + struct.pack("<Q", len(tname)) + tname
+            + struct.pack("<I", MAX_GGUF_DIMS + 1),
+        )
+        # Zero / non-power-of-two general.alignment
+        k_al = b"general.alignment"
+        for tag, aval in (("zero_align.gguf", 0), ("nonpow2_align.gguf", 48)):
+            _expect_bad(
+                tag,
+                struct.pack("<4sIQQ", b"GGUF", 3, 0, 1)
+                + struct.pack("<Q", len(k_al)) + k_al
+                + struct.pack("<II", 4, aval),
+            )
 
     print("odp_prefiller: self-test passed")
 
