@@ -3931,4 +3931,20 @@ TEST(chat_format_grammar_defer_think_tool_required_and_breaks) {
     }
 }
 
+
+TEST(chat_format_check_rejects_whitespace_only_arg_value_suffix) {
+    ChatFormat f;
+    f.call_open = "<tool_call>";
+    f.call_close = "</tool_call>";
+    f.call_end = "</function>";
+    f.name_prefix = "<function=";
+    f.name_suffix = ">";
+    f.arg_prefix = "<parameter=";
+    f.arg_name_suffix = ">";
+    f.arg_value_suffix = "   \n\t ";
+    std::string why;
+    CHECK_EQ(chat_format_check(f, &why), RAD_E_UNSUPPORTED);
+    CHECK(why.find("only whitespace") != std::string::npos);
+}
+
 RAD_TEST_MAIN()
