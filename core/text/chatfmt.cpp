@@ -271,7 +271,9 @@ int chat_format_check(const ChatFormat& f, std::string* why) {
     if (!object) {
         if (f.call_end.empty()) return no("call_end is empty: a call must close with its own tag");
         if (f.arg_prefix.empty()) return no("arg_prefix is empty");
-        if (f.arg_value_suffix.empty()) return no("arg_value_suffix is empty");
+        if (trim_ws(f.arg_value_suffix).empty())
+            return no(f.arg_value_suffix.empty() ? "arg_value_suffix is empty"
+                                                 : "arg_value_suffix is only whitespace");
         if (f.arg_name_suffix.empty() && f.arg_value_prefix.empty())
             return no("nothing ends an argument name: arg_name_suffix and arg_value_prefix are "
                       "empty");
@@ -1071,6 +1073,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 b.add_rule("root", render(seq({ prefix, alt(std::move(choices)) })));
             });
         } catch (const std::exception& e) {
+            out->text.clear();
             if (why) *why = std::string("the request's schema cannot be constrained: ") + e.what();
             return RAD_E_INVAL;
         }

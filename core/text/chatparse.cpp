@@ -4583,7 +4583,9 @@ ReplyHeld ReplyStream::held() const {
     const size_t lhold = m.st == St::OpenPeekArg ? 0 : m.lhold.size();
     h.delimiter = m.hold.size() + lhold + m.val.held() + m.content.held_other() +
                   (m.msg.reasoning.size() - m.sent_r) + (m.msg.content.size() - m.sent_c) +
-                  (m.msg.calls.empty() ? 0 : m.msg.calls.back().arguments.size() - m.sent_a) +
+                  (m.msg.calls.empty() || m.msg.calls.back().arguments.size() <= m.sent_a
+                       ? 0
+                       : m.msg.calls.back().arguments.size() - m.sent_a) +
                   m.srun.size() + m.qtail.size() + m.hhold.size() +
                   (m.st == St::ValClose ? m.value_suffix().size() + m.vtail.size() : 0) +
                   (m.st == St::ThinkCloseLook ? m.F.close_core.size() + m.tlook.size() : 0) +
