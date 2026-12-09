@@ -1379,7 +1379,7 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
             if (rc != RAD_OK) return rc;
         }
         c->kbs = 64u;
-        if (kt) { w_ld = 64; c->kbs = (uint32_t)(n * 64); }
+        if (kt) { if (n > (long long)(0xFFFFFFFFull / 64)) return R3DH_NO(RAD_E_STRIDE); w_ld = 64; c->kbs = (uint32_t)(n * 64); }
         /* A stacked entry is one expert's plane, far below 4 GiB; a pointer table is 0. */
         if (w_s0 > 0xFFFFFFFFull || s_s0 > 0xFFFFFFFFull) return R3DH_NO(RAD_E_STRIDE);
         c->w_s0 = (uint32_t)w_s0;
