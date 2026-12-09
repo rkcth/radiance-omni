@@ -1403,8 +1403,6 @@ AVX_KERNEL(rmsnorm_kv_store) {
     const int rc = avx_table_live()->rmsnorm(&na, nullptr);
     if (rc < 0) return rc;
 
-    const RadTensor& y = a->t[2];
-    if (y.rank != 2 || y.stride[1] != 1) return RAD_E_STRIDE;
     RadTensor k = y, v = y;
     k.rank = v.rank = 2;
     k.shape[0] = v.shape[0] = M;
