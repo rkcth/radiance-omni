@@ -79,6 +79,19 @@ if(TARGET libr3d)
   add_test(NAME r3d_sample_topk_ab COMMAND r3d_sample_topk_ab $<TARGET_FILE:libgeneric>)
   set_tests_properties(r3d_sample_topk_ab PROPERTIES LABELS gpu RESOURCE_LOCK card SKIP_RETURN_CODE 77)
 endif()
+# libgeneric's sample_topk, the radix select against the opt-in filtered select
+# (RADIANCE_SAMPLE_TOPK_FILTER), byte for byte on every plane and both against the word oracle, over
+# the adversarial rows of sample_topk_filter_cases.h at M 1-64 and the Inkling vocabulary and its
+# TP=2 shard (tests/gen_sample_topk_filter_ab.cpp). sample_topk_filter_test replays the filtered
+# select's decisions on the host in every tier.
+if(RAD_HIP_FOUND AND TARGET libgeneric)
+  add_executable(gen_sample_topk_filter_ab gen_sample_topk_filter_ab.cpp)
+  target_link_libraries(gen_sample_topk_filter_ab PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  target_compile_options(gen_sample_topk_filter_ab PRIVATE -ffp-contract=off)
+  add_dependencies(gen_sample_topk_filter_ab libgeneric)
+  add_test(NAME gen_sample_topk_filter_ab COMMAND gen_sample_topk_filter_ab $<TARGET_FILE:libgeneric> --reps 20)
+  set_tests_properties(gen_sample_topk_filter_ab PROPERTIES LABELS gpu RESOURCE_LOCK card SKIP_RETURN_CODE 77)
+endif()
 # Their relayouts' vector loops, at every CPU level (libr4d/r4d_hsimd.h), built for these tests
 # whether or not libr4d itself is.
 include(${CMAKE_SOURCE_DIR}/cmake/RadSimdLevels.cmake)
@@ -720,6 +733,10 @@ if(TARGET kbench_mutant_test AND TARGET rad-kbench AND TARGET libref)
   if(TARGET libavx)
     add_dependencies(kbench_mutant_test libavx)
   endif()
+endif()
+
+if(TARGET dfly2_test)
+  set_target_properties(dfly2_test PROPERTIES ENABLE_EXPORTS ON)
 endif()
 
 # ================================================================== the device selftest

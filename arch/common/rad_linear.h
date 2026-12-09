@@ -530,7 +530,7 @@ inline int NormQuant::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad
                                        RAD_F64("eps", g.eps), RAD_INT("world_size", g.world),
                                        RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
                             RAD_WEIGHTS(w)),
-                        {src, res}, {src, res});
+                        {src, res}, {src, res, a.x});
             if (!op_arn) return RAD_E_INVAL;
         }
         return RAD_OK;
@@ -631,7 +631,7 @@ inline void NormQuant::step_plain(RadCtx* c, int64_t T, int64_t r0, int64_t rows
 inline void NormQuant::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
     if (rows <= 0) rows = T - r0;
     if (plain) {
-        if (op_arn && ar_wire_is_exact(gm, rows)) {
+        if (op_arn && ar_wire_is_exact(gm, T)) {
             RAD_ISSUE_N(c, op_arn, rows, brow_slice(src, r0, rows, n),
                         brow_slice(res, r0, rows, n), RAD_W(w), brow_slice(a.x, r0, rows, n));
             return;
@@ -644,7 +644,8 @@ inline void NormQuant::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) cons
         return;
     }
 
-    RAD_ISSUE_N(c, pick(rows), rows, brow_slice(src, r0, rows, n),
+    RAD_ISSUE_N(c, takes_ar(T) ? ((op_arn6 && !ar_wire_is_exact(gm, rows)) ? op_arn6 : op_arn) : op,
+                rows, brow_slice(src, r0, rows, n),
                 res ? brow_slice(res, r0, rows, n) : RAD_NONE, RAD_W(w),
                 brow_slice(hi8 ? a.q8 : a.q, r0, rows, n),
                 brow_slice(hi8 ? a.s8 : a.s, r0, rows, n / (hi8 ? a.g8 : (int64_t)RAD_SCALE_GROUP)),

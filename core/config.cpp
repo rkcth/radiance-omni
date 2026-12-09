@@ -107,6 +107,11 @@ static const Flag g_flags[] = {
                                         "engages to protect cached prefixes (default 0.7)" },
     { "--cache-aware-max-skips", "N",   "maximum cache-aware bypasses a waiting request may incur\n"
                                         "before returning to strict FIFO front (default 4)" },
+    { "--lpm-sibling-window", "N",      "sibling-aware bounded-window LPM admission over the first N\n"
+                                        "eligible same-priority waiting requests: promotes warm prefix\n"
+                                        "hits and admits one leader per shared-prefix group while\n"
+                                        "deferring siblings until the leader publishes the shared\n"
+                                        "prefix (honors --cache-aware-max-skips); 0 (default) is off" },
     { "--max-num-seqs",       "N",      "the largest number of sequences one step may carry" },
     { "--max-ttc-seqs",       "N",      "lightweight decode slot ceiling for parallel KV-shared TTC\n"
                                         "branches (decoupled from --max-num-seqs KV reservation;\n"
@@ -287,6 +292,10 @@ static const Flag g_flags[] = {
     "                                    takes it inside the chunk, no step more); off: the last chunk\n"
     "                                    runs to the prompt's end, one step fewer, and a next turn\n"
     "                                    resumes up to an interval earlier" },
+    { "--msg-boundary-ckpt", "MODE",    "off (default) | on -- place bounded linear-state checkpoints\n"
+    "                                    at chat message boundaries (system+tools end and penultimate\n"
+    "                                    turn boundary) on hybrid models so multi-turn branching and\n"
+    "                                    last-turn edits hit the exact boundary" },
     { "--prefill-span-first", "MODE",   "off (default) | on -- whether a lone prefill may span from\n"
     "                                    its first token; on: the first interval rides the span (its\n"
     "                                    rows read QSA's selection, the same keys as the dense pass\n"
@@ -664,8 +673,8 @@ static const Flag g_flags[] = {
     "                                    Redirected it prints one greppable key=value line instead" },
 #ifdef RAD_OMNI_ONLY
     /* OMNI-ONLY — DO NOT UPSTREAM: Radiance Omni Smart Auto-Defaults & Opt-Out Switches */
-    { "--omni-defaults",      "BOOL",   "true (default) | false -- enable Radiance Omni lossless Smart Auto-Defaults\n"
-    "                                    (OMNI-ONLY; --no-omni-defaults or RADIANCE_OMNI_DEFAULTS=0 disables)" },
+    { "--omni-defaults",      "BOOL",   "true (default) | false -- enable Radiance Omni Smart Auto-Defaults &\n"
+    "                                    per-model verified profiles (OMNI-ONLY; --no-omni-defaults / RADIANCE_OMNI_DEFAULTS=0)" },
     { "--no-omni-defaults",   nullptr,  "disable all Radiance Omni Smart Auto-Defaults and restore stock upstream\n"
     "                                    defaults (equivalent to --omni-defaults false / RADIANCE_OMNI_DEFAULTS=0)" },
     { "--defer-think-grammar", "BOOL",  "true (default) | false -- defer GBNF grammar mask walks until after </think>\n"
@@ -673,6 +682,14 @@ static const Flag g_flags[] = {
     "                                    legacy opt-in; --no-defer-think-grammar disables)" },
     { "--no-defer-think-grammar", nullptr, "disable <think>-deferred reasoner grammar and run eager whole-reply GBNF\n"
     "                                    masking from token 0 (equivalent to --defer-think-grammar false)" },
+    { "--hats-think-exit-diag-max", "N", "opt-in HATS Phase 2 turn-adaptive force_close max_think_tokens when\n"
+    "                                    tool_had_error == 1 (e.g. 3584; 0 disables; unset inherits .hats manifest)" },
+    { "--hats-think-exit-routine-max", "N", "opt-in HATS Phase 2 turn-adaptive force_close max_think_tokens on\n"
+    "                                    routine tool-result turns (e.g. 1536; 0 disables; unset inherits .hats)" },
+    { "--hats-think-exit-diag-reserve", "N", "opt-in HATS Phase 2 turn-adaptive force_close reserve_output_tokens\n"
+    "                                    when tool_had_error == 1 (0 disables; unset inherits .hats manifest)" },
+    { "--hats-think-exit-routine-reserve", "N", "opt-in HATS Phase 2 turn-adaptive force_close reserve_output_tokens\n"
+    "                                    on routine tool-result turns (0 disables; unset inherits .hats manifest)" },
 #endif
     { "-v",                   nullptr,  "verbose" },
     { "-vv",                  nullptr,  "very verbose" },
@@ -950,6 +967,15 @@ int config_parse(int argc, char** argv, Config* c) {
             c->cache_aware_threshold = d;
         }
         else if (S("--cache-aware-max-skips")) { if (!num(1, 1024, &c->cache_aware_max_skips)) return RAD_E_INVAL; }
+        else if (S("--lpm-sibling-window"))    {
+            int64_t w = 0;
+            if (!num(0, 256, &w)) return RAD_E_INVAL;
+            if (w == 1) {
+                RAD_ERR("--lpm-sibling-window must be 0 (off) or in [2, 256], not 1");
+                return RAD_E_INVAL;
+            }
+            c->lpm_sibling_window = w;
+        }
         else if (S("--max-num-seqs"))          { if (!num(1, INT64_MAX, &c->max_seqs)) return RAD_E_INVAL; }
         else if (S("--max-ttc-seqs"))          { if (!num(0, 256, &c->max_ttc_seqs)) return RAD_E_INVAL; }
         else if (S("--ttc-default-mode"))      {
@@ -1271,6 +1297,15 @@ int config_parse(int argc, char** argv, Config* c) {
             else if (!std::strcmp(v, "off")) c->prefill_tail_snapshot = false;
             else {
                 RAD_ERR("--prefill-tail-snapshot takes on or off, not '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--msg-boundary-ckpt")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if      (!std::strcmp(v, "on"))  c->msg_boundary_ckpt = true;
+            else if (!std::strcmp(v, "off")) c->msg_boundary_ckpt = false;
+            else {
+                RAD_ERR("--msg-boundary-ckpt takes on or off, not '%s'", v);
                 return RAD_E_INVAL;
             }
         }
@@ -1890,6 +1925,18 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--no-defer-think-grammar")) {
             c->defer_think_grammar = false;
         }
+        else if (S("--hats-think-exit-diag-max")) {
+            if (!num(0, 1048576, &c->hats_think_exit_diag_max)) return RAD_E_INVAL;
+        }
+        else if (S("--hats-think-exit-routine-max")) {
+            if (!num(0, 1048576, &c->hats_think_exit_routine_max)) return RAD_E_INVAL;
+        }
+        else if (S("--hats-think-exit-diag-reserve")) {
+            if (!num(0, 1048576, &c->hats_think_exit_diag_reserve)) return RAD_E_INVAL;
+        }
+        else if (S("--hats-think-exit-routine-reserve")) {
+            if (!num(0, 1048576, &c->hats_think_exit_routine_reserve)) return RAD_E_INVAL;
+        }
 #endif
         else {
             RAD_ERR("unknown option '%s'", a.c_str());
@@ -2351,6 +2398,8 @@ const ShowRow kShow[] = {
           return c.cache_aware_window > 0 ? num(c.cache_aware_window) : std::string("0 (off)"); } },
     { "--cache-aware-threshold", [](const Config& c) { return fnum(c.cache_aware_threshold); } },
     { "--cache-aware-max-skips", [](const Config& c) { return num(c.cache_aware_max_skips); } },
+    { "--lpm-sibling-window", [](const Config& c) {
+          return c.lpm_sibling_window > 1 ? num(c.lpm_sibling_window) : std::string("0 (off)"); } },
     { "--long-prefill-token-threshold", [](const Config& c) {
           return c.long_prefill_token_threshold > 0 ? num(c.long_prefill_token_threshold)
                                                     : std::string("0 (off)"); } },
@@ -2461,6 +2510,7 @@ const ShowRow kShow[] = {
     { "--prefill-span",       [](const Config& c) { return num(c.prefill_span); } },
     { "--prefill-span-pass",  [](const Config& c) { return std::string(c.prefill_span_step ? "step" : "piece"); } },
     { "--prefill-tail-snapshot", [](const Config& c) { return onoff(c.prefill_tail_snapshot); } },
+    { "--msg-boundary-ckpt",  [](const Config& c) { return onoff(c.msg_boundary_ckpt); } },
     { "--prefill-span-first", [](const Config& c) { return onoff(c.prefill_span_first); } },
     { "--prefill-span-min",   [](const Config& c) {
           return c.prefill_span_min < 0 ? std::string("auto") : num(c.prefill_span_min); } },
@@ -2653,6 +2703,18 @@ const ShowRow kShow[] = {
     { "--no-omni-defaults",   [](const Config& c) { return onoff(!c.omni_defaults); } },
     { "--defer-think-grammar", [](const Config& c) { return onoff(c.defer_think_grammar); } },
     { "--no-defer-think-grammar", [](const Config& c) { return onoff(!c.defer_think_grammar); } },
+    { "--hats-think-exit-diag-max", [](const Config& c) {
+        return c.hats_think_exit_diag_max >= 0 ? std::to_string(c.hats_think_exit_diag_max) : "inherit";
+    } },
+    { "--hats-think-exit-routine-max", [](const Config& c) {
+        return c.hats_think_exit_routine_max >= 0 ? std::to_string(c.hats_think_exit_routine_max) : "inherit";
+    } },
+    { "--hats-think-exit-diag-reserve", [](const Config& c) {
+        return c.hats_think_exit_diag_reserve >= 0 ? std::to_string(c.hats_think_exit_diag_reserve) : "inherit";
+    } },
+    { "--hats-think-exit-routine-reserve", [](const Config& c) {
+        return c.hats_think_exit_routine_reserve >= 0 ? std::to_string(c.hats_think_exit_routine_reserve) : "inherit";
+    } },
 #endif
     { "-v",                   [](const Config& c) { return onoff(c.given.count("-v") > 0); } },
     { "-vv",                  [](const Config& c) { return onoff(c.given.count("-vv") > 0); } },

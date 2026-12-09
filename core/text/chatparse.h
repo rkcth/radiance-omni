@@ -186,7 +186,19 @@ public:
     /* The reply is complete. Whatever was held is resolved and emitted. Idempotent. */
     void finish(std::vector<ReplyEvent>* out);
 
+    /* Optional token-ID gating for single-token `reasoning_close` markers (e.g. Qwen4 `</think>`
+     * token 248069). When enabled, a `reasoning_close` match in the generated reply closes the
+     * reasoning block only if its raw-reply byte-end offset was registered via
+     * `mark_think_close_end()`; ordinary BPE sub-tokens spelling `</think>` stay reasoning text.
+     * Passing `forced = true` marks a sampler/grammar-forced close (e.g. `thinking_budget` or
+     * `DeferredThinkGrammar`) that bypasses Layer 2 code-span/quote/fence lookahead. */
+    void set_think_close_token_gate(bool enabled);
+    void set_think_close_code_guard(bool enabled);
+    void mark_think_close_end(size_t raw_reply_end_offset, bool forced = false);
+
     const ReplyMessage& message() const;
+    /* True while the stream is still inside an unclosed reasoning block. */
+    bool in_reasoning() const;
     /* After finish(): the content with the last call read as text. If the reply ended inside an
      * unclosed call, that is the content before the call followed by the call as `reply` (every
      * byte fed) spells it, end-trimmed like content, since an unclosed call cannot be reported as
@@ -196,7 +208,9 @@ public:
     bool strict() const;
     ReplyHeld held() const;
     /* Bytes queued so far to be read a second time. Each step of the parser consumes a byte or
-     * queues bytes again, so it takes at most as many steps as the bytes fed plus these. */
+     * queues bytes again, so it takes at most as many steps as the bytes fed plus these, plus,
+     * for each text value whose suffix turned out to close it, the tags after that suffix that
+     * were read ahead to decide so (at most hold_bound() bytes a value). */
     size_t reread() const;
 
     struct Impl;

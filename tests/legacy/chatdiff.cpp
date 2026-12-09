@@ -1,4 +1,5 @@
 #include "chatdiff.h"
+#include "text/think_code_ctx.h"
 #include "text/tokenizer.h"
 
 #include <cstdio>
@@ -231,15 +232,60 @@ Verdict compare(const Bench& b, const std::string& text) {
     for (const legacy::ToolCall& c : o.calls)
         for (char ch : c.arguments)
             if ((unsigned char)ch < 0x20) v.old_raw_control = true;
+    if (f.value_newlines && !f.arg_value_suffix.empty()) {
+        size_t a = 0, e = f.arg_value_suffix.size();
+        while (a < e && (unsigned char)f.arg_value_suffix[a] <= ' ') ++a;
+        while (e > a && (unsigned char)f.arg_value_suffix[e - 1] <= ' ') --e;
+        const std::string core = f.arg_value_suffix.substr(a, e - a);
+        for (const ReplyCall& c : m.calls)
+            if (c.arguments.find(core) != std::string::npos) v.held_suffix = true;
+    }
+    if (f.has_reasoning() && !f.reasoning_close.empty()) {
+        auto trim_marker = [](const std::string& s) {
+            size_t a = 0, e = s.size();
+            while (a < e && (unsigned char)s[a] <= ' ') ++a;
+            while (e > a && (unsigned char)s[e - 1] <= ' ') --e;
+            return s.substr(a, e - a);
+        };
+        const std::string close_core = trim_marker(f.reasoning_close);
+        const std::string open_core  = trim_marker(f.reasoning_open);
+        if (close_core.size() >= 2 && m.reasoning.find(close_core) != std::string::npos) {
+            /* Verify EVERY `close_core` kept inside `m.reasoning` was genuinely inside an inline
+             * code span, quoted literal, or fenced block — never a falsely trapped genuine close! */
+            ThinkCodeCtx ctx;
+            bool saw_literal = false, saw_false_trap = false;
+            const std::string_view rv = m.reasoning;
+            for (size_t i = 0; i < rv.size(); ++i) {
+                if (i + close_core.size() <= rv.size() &&
+                    rv.compare(i, close_core.size(), close_core) == 0) {
+                    ThinkCloseLook look;
+                    ThinkCloseLook::Decision dec = look.init(ctx);
+                    if (dec == ThinkCloseLook::Decision::Pending) {
+                        for (size_t j = i + close_core.size();
+                             j < rv.size() && dec == ThinkCloseLook::Decision::Pending; ++j)
+                            dec = look.step((unsigned char)rv[j]);
+                        if (dec == ThinkCloseLook::Decision::Pending) dec = look.finish_eof();
+                    }
+                    if (dec == ThinkCloseLook::Decision::Literal) saw_literal = true;
+                    else saw_false_trap = true;
+                    ctx.feed(rv.data() + i, close_core.size(), open_core);
+                    i += close_core.size() - 1;
+                    continue;
+                }
+                ctx.feed(&rv[i], 1, open_core);
+            }
+            if (saw_literal && !saw_false_trap) v.held_think_close = true;
+        }
+    }
     if (!v.same) v.detail = "    old: " + show(o) + "\n    new: " + show(m);
     return v;
 }
 
 std::string judge(const Verdict& v) {
     if (v.strict) {
-        if (v.old_clean && !v.same && !v.old_raw_control)
+        if (v.old_clean && !v.same && !v.old_raw_control && !v.held_suffix && !v.held_think_close)
             return "both read the reply within the grammar and disagree";
-        if (!v.old_clean && !v.bare_lift)
+        if (!v.old_clean && !v.bare_lift && !v.held_suffix && !v.held_think_close)
             return "the new parser read within the grammar a reply the old grammar rejected";
         return std::string();
     }

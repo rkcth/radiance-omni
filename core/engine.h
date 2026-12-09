@@ -939,6 +939,10 @@ private:
     RadMtpCoupleState* depth_rb_ = nullptr;             /* pinned [rounds, couple_rows_] */
     std::vector<DraftDepthRow> depth_row_;
     std::vector<int32_t>       depth_of_;
+    /* Per-card empirical acceptance state for greedy/lawless rows under --draft-depth adaptive
+     * on block drafters (sched/draft_depth.h); sized to max_seqs at init (zero step-path allocs). */
+    std::vector<DraftDepthGreedy>        depth_greedy_;
+    std::vector<const DraftDepthGreedy*> depth_greedy_ptrs_;
     int           depth_seen_ = 0;                      /* rounds observed this step */
     static constexpr int64_t kDepthSpinUs = 3000;      /* poll this long for a round, then block */
     struct DepthStats {
@@ -1388,10 +1392,20 @@ private:
     RadEvent  cast_d2h_ready_   = nullptr;
     RadEvent  cast_d2h_done_  = nullptr;
     int32_t*  cast_routes_h_  = nullptr;
+    int32_t*  cast_out_routes_h_ = nullptr;
+    int32_t*  cast_out_seed_h_[2] = { nullptr, nullptr };
+    std::vector<RadEvent> cast_out_seed_done_[2];
+    bool      cast_out_seed_busy_[2] = { false, false };
+    int       cast_out_seed_buf_ = 0;
     float*    cast_ood_h_     = nullptr;
     std::vector<CastRouteEvent> cast_route_pending_;
     bool      cast_route_has_ood_ = false;
+    bool      cast_route_has_out_ = false;
     bool      cast_route_on_d2h_  = false;
+    CastOutRouteCache                       cast_out_route_cache_{};
+    std::array<uint64_t, kCastMaxSeqSlots>  cast_out_valid_seq_{};
+    std::vector<CastOutRouteSeed>           cast_out_seeds_;
+    int  issue_cast_out_route_seeds();
     void issue_cast_route_readback();
     void finish_cast_route_readback();
     /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
@@ -1399,19 +1413,28 @@ private:
     std::unique_ptr<CvecSlots>     cvec_slots_;
     int  cvec_slots_bringup(const std::string& file, const std::string& tried,
                             const ControlVector* preloaded = nullptr);
-    int  cvec_write(int slot, const std::vector<float>& rows, const std::vector<float>& cond_rec,
+    int  cvec_write(int slot, const std::vector<float>& rows, const std::vector<float>& rows2,
+                    const std::vector<float>& cond_rec, const std::vector<float>& probe2_rec,
                     std::string* err);
-    int  cvec_copy(int slot, const std::vector<float>& rows, const std::vector<float>& cond_rec,
+    int  cvec_copy(int slot, const std::vector<float>& rows, const std::vector<float>& rows2,
+                   const std::vector<float>& cond_rec, const std::vector<float>& probe2_rec,
                    std::string* err);
     CvecSlots::Writer cvec_writer() {
         return [this](int slot, const std::vector<float>& rows, std::string* err) {
-            return cvec_write(slot, rows, {}, err);
+            return cvec_write(slot, rows, {}, {}, {}, err);
         };
     }
     CvecSlots::CondWriter cvec_cond_writer() {
         return [this](int slot, const std::vector<float>& rows, const std::vector<float>& cond_rec,
                       std::string* err) {
-            return cvec_write(slot, rows, cond_rec, err);
+            return cvec_write(slot, rows, {}, cond_rec, {}, err);
+        };
+    }
+    CvecSlots::CondExtWriter cvec_cond_ext_writer() {
+        return [this](int slot, const std::vector<float>& rows, const std::vector<float>& rows2,
+                      const std::vector<float>& cond_rec, const std::vector<float>& probe2_rec,
+                      std::string* err) {
+            return cvec_write(slot, rows, rows2, cond_rec, probe2_rec, err);
         };
     }
     uint64_t                       cvec_salt_ = 0;

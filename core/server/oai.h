@@ -78,6 +78,9 @@ struct PromptInput {
     /* Where the rendered chat history ends in `tokens`, before the template's generation prompt
      * (Request::history_end); 0 when unknown or not a chat prompt. */
     int64_t              history_end = 0;
+    /* Optional chat message-boundary token offsets (--msg-boundary-ckpt), strictly bounded. */
+    int64_t              msg_boundary_hints[Request::kMaxMsgBoundaryHints] = {};
+    int32_t              n_msg_boundary_hints = 0;
 };
 
 /* Per-request native C++ TTC overrides (JSON `"ttc"` and/or `X-TTC-*` HTTP headers). */
@@ -171,6 +174,12 @@ struct OaiRequest {
     /* Deterministic Guard 1: tools, tool-role history, or caller grammar/JSON-schema active ->
      * suppress CAST style routing/steering while keeping force_close & auto_refusal active. */
     bool cast_suppress_steer = false;
+    /* HATS Phase 2: 4-bit deterministic CastTurnContext + last role:user turn hash & token offset
+     * (computed once per chat request; 0 / 0 / -1 on completions). */
+    uint8_t  cast_turn_ctx = 0;
+    uint64_t cast_last_user_hash = 0;
+    int32_t  cast_last_user_end_tok = -1;
+    bool     cast_last_role_is_user = false;
     /* The reply parser this request's render produced. Per request, not per server: it binds the
      * model's format to the tools this call sent, so concurrent requests may need different
      * parsers. */
@@ -217,8 +226,17 @@ struct OaiRequest {
      * back to the caller in the X-Radiance-Ignored-Fields HTTP response header. */
     std::vector<std::string> ignored_fields;
 
+    /* When `reasoning_close` encodes to a single dedicated control/added token ID whose decoded
+     * text exactly equals the trimmed closer (e.g. Qwen4 `248069`, Qwen3 `151668`, DeepSeek,
+     * Gemma4 `<channel|>`), that token ID; -1 otherwise. Appended at the end of OaiRequest. */
+    int32_t     think_close_token = -1;
+
     int  n_choices() const { return (int)prompts.size() * n; }
 };
+
+/* Resolve a single dedicated control/added token ID for `think_close`, or -1 if `think_close`
+ * is empty, multi-token, an ordinary non-special BPE token, or decodes with extra whitespace. */
+int32_t resolve_think_close_token(const ITokenizer* tok, std::string_view think_close);
 
 /* The most questions one System One or Mica request may carry. Each question is a prompt of its
  * own (the whole shared state again), so the count bounds what one request can allocate before
@@ -312,6 +330,10 @@ struct OaiLimits {
      * (--no-defer-think-grammar / defer-think-grammar: false opts out). */
     bool        defer_think_grammar = true;
 #endif
+    /* --msg-boundary-ckpt: extract bounded chat message-boundary token offsets on /v1/chat/completions
+     * for hybrid linear-state checkpoint placement. Default false. */
+    bool        msg_boundary_ckpt = false;
+    bool        cast_factorized_output_route = false;
 };
 
 /* Format unrecognized request field names into a sanitized, bounded comma-separated value
@@ -405,6 +427,22 @@ int64_t chat_history_end(const ITokenizer& tok, const std::string& rendered,
                          const std::string& generation_prompt, const std::vector<int32_t>& tokens,
                          int64_t lead,
                          const std::vector<std::pair<size_t, size_t>>* input_spans = nullptr);
+/* Extract up to 2 verified message-boundary token offsets (end of leading system/developer block
+ * and penultimate turn boundary before the final message) for --msg-boundary-ckpt. */
+void chat_msg_boundary_hints(const OaiDeps& d, const json& messages, const json& tools,
+                             const ChatRenderOptions& opt, const std::string& rendered,
+                             const std::vector<int32_t>& tokens, int64_t lead,
+                             int64_t history_end,
+                             const std::vector<std::pair<size_t, size_t>>* input_spans,
+                             int64_t out_hints[Request::kMaxMsgBoundaryHints],
+                             int32_t* out_n);
+/* Compute 4-bit deterministic CastTurnContext from chat `messages` (0 per-token overhead), plus
+ * optional canonical FNV-1a hash of `messages[0..last_user_idx]` and `last_user_idx` (-1 if none)
+ * for opt-in factorized OUTPUT_ROUTE persistence across subsequent role:tool turns. */
+uint8_t cast_compute_turn_context(const json& messages, bool continue_final = false,
+                                  uint64_t* out_last_user_hash = nullptr,
+                                  int* out_last_user_idx = nullptr,
+                                  bool* out_last_role_is_user = nullptr);
 /* `native` is llama-server's /completion: `return_tokens`, and a prompt array of strings and
  * token ids mixed as one prompt, as llama-server reads it. */
 int parse_completion_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
@@ -602,6 +640,17 @@ public:
     /* Feed the text generated since the last push; returns the bytes for what it completed.
      * `is_final` says the generation is over, which resolves whatever the reader was holding. */
     std::string push(std::string_view appended, bool is_final);
+
+    /* Forward single-token `reasoning_close` token-ID gating to the underlying IReplyReader. */
+    void set_think_close_token_gate(bool enabled) {
+        if (reader_) reader_->set_think_close_token_gate(enabled);
+    }
+    void set_think_close_code_guard(bool enabled) {
+        if (reader_) reader_->set_think_close_code_guard(enabled);
+    }
+    void mark_think_close_end(size_t raw_reply_end_offset, bool forced = false) {
+        if (reader_) reader_->mark_think_close_end(raw_reply_end_offset, forced);
+    }
 
     /* What closes the choice: the finish reason, and this choice's `timings` when valid
      * (llama.cpp sends them on the final chunk). `u` is the request's usage, for the shapes that

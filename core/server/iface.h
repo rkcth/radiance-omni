@@ -122,6 +122,9 @@ struct SchedMetrics {
     int64_t spec_budget_trimmed_steps = 0;
     int64_t spec_budget_trimmed_drafts = 0;
     int64_t spec_budget_zero_steps = 0;
+    int64_t lpm_sibling_reorders = 0;
+    int64_t msg_boundary_ckpts_placed = 0;
+    int64_t msg_boundary_ckpt_hits = 0;
     int64_t draft_acc_gated_steps = 0;   /* sequence-steps skipped under --draft-min-accept */
     int64_t draft_reach_declined_steps = 0;   /* sequence-steps declined for a prefix-hit hole */
     int64_t draft_spec_off_seqs = 0;          /* gauge: running sequences stopped by --draft-min-accept */
@@ -384,6 +387,12 @@ public:
     /* Match the stop strings only after `marker` has been generated (core/text Detokenizer::
      * defer_stops_until): the reply starts inside its reasoning block. */
     virtual void defer_stops_until(const std::string& /*marker*/) {}
+    /* Single-token variant: arm deferred stop strings only when `token_id` is emitted. */
+    virtual void defer_stops_until_token(int32_t /*token_id*/) {}
+    /* Track exact emitted-stream byte-end offsets for a single-token `reasoning_close` ID. */
+    virtual void track_think_close_token(int32_t /*token_id*/) {}
+    virtual void take_think_close_ends(std::vector<size_t>* /*out*/) {}
+    virtual bool tracks_think_close_token() const { return false; }
 };
 
 class ITokenizer {
@@ -440,6 +449,11 @@ public:
     virtual std::unique_ptr<IDetokenizer> detokenizer(
         const std::vector<std::string>& stops,
         const std::vector<std::string>& preserved = {}) const = 0;
+
+    /* True when `id` is a dedicated control or user-defined added token (RAD_TT_CONTROL or
+     * RAD_TT_USER_DEFINED), not an ordinary merged BPE/SPM token. Used to gate single-token
+     * `reasoning_close` markers safely without trapping ordinary BPE tokens. */
+    virtual bool is_special_or_added_token(int32_t /*id*/) const { return false; }
 };
 
 class IReplyParser;
@@ -468,6 +482,9 @@ struct ChatRenderOptions {
      * reasoning block. Default false so only callers that validate `ReasoningSpan` and clear
      * `grammar_prefix` (e.g. `parse_chat_request`, TTC refine) opt in. */
     bool        allow_defer_think = false;
+    /* Render prompt/input_spans only, skipping ReplyParser and grammar construction/caching
+     * (used by prefix-probe helpers such as `chat_msg_boundary_hints`). */
+    bool        prompt_only = false;
 };
 
 /* A render's result. A tool-calling template produces more than a prompt: the grammar that keeps
@@ -480,6 +497,7 @@ struct ChatRender {
     std::string grammar;                     /* the template's, merged with the caller's */
     bool        grammar_lazy = false;
     bool        grammar_defer_think = false; /* true when `grammar` activates after `</think>` */
+    std::vector<std::string> grammar_defer_think_breaks; /* reasoning breaks active in `<think>` */
     bool        grammar_raw  = false;        /* true when caller-supplied GBNF bypassed template wrapping */
     std::vector<SamplingParams::GrammarTrigger> grammar_triggers;
     std::vector<std::string> additional_stops;
@@ -578,6 +596,12 @@ public:
      * text, i.e. the content before the call plus the call's own bytes from `reply` (the whole
      * text fed). The content alone when no call is open. */
     virtual std::string content_with_open_call(std::string_view reply) const = 0;
+    /* Optional single-token `reasoning_close` token-ID gate (see ReplyStream::set_think_close_token_gate). */
+    virtual void set_think_close_token_gate(bool /*enabled*/) {}
+    virtual void set_think_close_code_guard(bool /*enabled*/) {}
+    virtual void mark_think_close_end(size_t /*raw_reply_end_offset*/, bool /*forced*/ = false) {}
+    /* True while the reader is still inside an unclosed reasoning block. */
+    virtual bool in_reasoning() const { return false; }
 };
 
 /* A request's reply format. Each choice opens its own reader. A request that sent no tools gets

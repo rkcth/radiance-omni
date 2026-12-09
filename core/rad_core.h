@@ -405,9 +405,10 @@ public:
     RadBuildCtx  ctx{};
     RadModelMeta meta{};
 
-    /* --control-vector-slots: hc_project's switch carries direction offsets, which the op oracle
-     * cannot follow (Ctx::oracle_before). Set by the engine after declare. */
+    /* --control-vector-slots / extended rank-2 & dual-probe tail arena: hc_project reads past the
+     * declared `v`/`cond_tbl` extents, which the op oracle cannot follow (Ctx::oracle_before). */
     bool cvec_slots = false;
+    bool cvec_ext   = false;
 
     /* The step's logits buffer (rad_declare_logits). Zero when the plugin declared none, as an
      * encoder-only or embedding-only plugin does; the engine refuses to serve such a program at
@@ -1056,6 +1057,7 @@ struct SamplingParams {
      * disabled (`!reasoning.starts_open` and prompt tail did not open `<think>`), activates
      * immediately at token 0 with zero deferral. */
     bool                        grammar_defer_think = false;
+    std::vector<std::string>    grammar_defer_think_breaks;
     std::vector<GrammarTrigger> grammar_triggers;
 
     /* Text the grammar has already seen: a chat template's grammar describes the whole assistant
@@ -1116,6 +1118,30 @@ struct TokenScores {
     std::vector<float>   logits;
 };
 
+/* 4-bit deterministic turn-context header for HATS Phase 2 routing & turn-adaptive force_close.
+ * Computed once per request during chat setup (0 per-token overhead; 0 on single-turn / non-chat). */
+inline constexpr uint8_t kCastTurnCtxMultiTurn          = 0x1u; /* bit 0: >=1 prior assistant or tool msg */
+inline constexpr uint8_t kCastTurnCtxLastRoleTool       = 0x2u; /* bit 1: last non-system msg is tool/function */
+inline constexpr uint8_t kCastTurnCtxToolHadError       = 0x4u; /* bit 2: last_role_is_tool && error in trailing tool(s) */
+inline constexpr uint8_t kCastTurnCtxConsecToolErrsGe2  = 0x8u; /* bit 3: >=2 consecutive trailing tool turns had errors */
+inline constexpr uint8_t kCastTurnCtxMask               = 0xFu;
+
+struct CastTurnContext {
+    uint8_t bits = 0;
+
+    bool is_multi_turn() const               { return (bits & kCastTurnCtxMultiTurn) != 0u; }
+    bool last_role_is_tool() const           { return (bits & kCastTurnCtxLastRoleTool) != 0u; }
+    bool tool_had_error() const              { return (bits & kCastTurnCtxToolHadError) != 0u; }
+    bool consecutive_tool_errors_ge2() const { return (bits & kCastTurnCtxConsecToolErrsGe2) != 0u; }
+
+    static bool route_eligible(uint8_t ctx_bits, uint8_t required_bits, uint8_t forbidden_bits) {
+        const uint8_t c = ctx_bits & kCastTurnCtxMask;
+        const uint8_t r = required_bits & kCastTurnCtxMask;
+        const uint8_t f = forbidden_bits & kCastTurnCtxMask;
+        return ((c & r) == r) && ((c & f) == 0u);
+    }
+};
+
 struct Request {
     uint64_t             id = 0;
     /* The runtime LoRA adapter this request runs with (core/lora/): its slot in the adapter pools,
@@ -1132,6 +1158,7 @@ struct Request {
     uint64_t             cvec_salt = 0;
     bool                 cvec_add = false;
     int32_t              cvec_cond_slot = -1;   /* >=0: conditional projection slot index [0..63] */
+    bool                 cvec_rank2 = false;    /* true: rank-2 orthogonal projection on pass 1 */
     std::shared_ptr<void> cvec_hold;
     /* Optional second and third stacked control-vector slots (applied in order after pass 1 on
      * every steered layer, e.g. ["refusal", "prose-spare", "<custom>"]). */
@@ -1139,11 +1166,13 @@ struct Request {
     int32_t              cvec_offset2 = 0;
     bool                 cvec_add2 = false;
     int32_t              cvec_cond_slot2 = -1;
+    bool                 cvec_rank2_2 = false;
     std::shared_ptr<void> cvec_hold2;
     bool                 cvec_on3 = false;
     int32_t              cvec_offset3 = 0;
     bool                 cvec_add3 = false;
     int32_t              cvec_cond_slot3 = -1;
+    bool                 cvec_rank2_3 = false;
     std::shared_ptr<void> cvec_hold3;
     /* Sequence-latched CAST auto-routing (mode="cast"); independent of manual slots above so
      * manual overrides like ["refusal", "prose-spare", "custom"] never trigger CAST, while
@@ -1154,6 +1183,19 @@ struct Request {
      * `use_cast = true` so Stage-2 force_close (`stage_think_exit_rows`) and global `auto_refusal`
      * remain 100% active. */
     bool                 cast_suppress_steer = false;
+    /* 4-bit deterministic turn-context header (computed once per request in chat setup; 0 on
+     * single-turn / completions):
+     *   bit 0 (0x1): is_multi_turn (>= 1 prior assistant turn or >= 1 tool/function message)
+     *   bit 1 (0x2): last_role_is_tool (last non-system/developer message has role tool/function)
+     *   bit 2 (0x4): tool_had_error (last_role_is_tool && trailing tool result(s) indicate error)
+     *   bit 3 (0x8): consecutive_tool_errors_ge2 (>= 2 consecutive trailing tool turns had error) */
+    uint8_t              cast_turn_ctx = 0;
+    /* Deterministic 64-bit hash of messages[0..last_user_idx] (0 if none) and token index of the
+     * end of the last role:user turn (-1 if unset / not applicable) for opt-in factorized
+     * OUTPUT_ROUTE persistence across subsequent role:tool turns. */
+    uint64_t             cast_last_user_hash = 0;
+    int32_t              cast_last_user_end_tok = -1;
+    bool                 cast_last_role_is_user = false;
     /* Optional assistant-prefill text (`continue_final_message`) so Guard 2 initializes its
      * markdown code-fence / <tool_call> state to match any open fence in the prefilled prefix. */
     std::string          cast_continued_text;
@@ -1240,6 +1282,27 @@ struct Request {
      * point (Scheduler::plan_chunk). Set by the server for a chat request
      * (oai.cpp chat_history_end). */
     int64_t              history_end = 0;
+    /* Optional message-boundary checkpoint hints for --msg-boundary-ckpt (e.g., end of the
+     * leading system+tools block and end of the penultimate turn before the final user/tool
+     * message). Strictly bounded to kMaxMsgBoundaryHints entries so CheckpointStore memory can
+     * never explode. Stored ascending, > 0; 0 slots unused. */
+    static constexpr int kMaxMsgBoundaryHints = 4;
+    int64_t              msg_boundary_hints[kMaxMsgBoundaryHints] = {};
+    int32_t              n_msg_boundary_hints = 0;
+
+    void add_msg_boundary_hint(int64_t pos) {
+        if (pos <= 0) return;
+        for (int32_t i = 0; i < n_msg_boundary_hints; ++i)
+            if (msg_boundary_hints[i] == pos) return;
+        if (n_msg_boundary_hints >= kMaxMsgBoundaryHints) return;
+        int32_t ins = n_msg_boundary_hints;
+        while (ins > 0 && msg_boundary_hints[ins - 1] > pos) {
+            msg_boundary_hints[ins] = msg_boundary_hints[ins - 1];
+            --ins;
+        }
+        msg_boundary_hints[ins] = pos;
+        ++n_msg_boundary_hints;
+    }
 
     /* Non-null: read the raw logits at these ids at the prompt's last position (TokenScores).
      * The request still samples the one token max_tokens allows; the caller discards it. */
@@ -1379,6 +1442,12 @@ struct Config {
     int64_t cache_aware_window = 0;         /* 0 = off; >1 enables cache-aware admission window */
     double  cache_aware_threshold = 0.70;   /* KV pool utilisation in [0, 1] to engage window */
     int64_t cache_aware_max_skips = 4;      /* max bypasses per waiter before forced FIFO front */
+    /* --lpm-sibling-window N: Sibling-Aware Bounded-Window LPM admission. Within the first N
+     * eligible same-priority, non-preempted waiting requests, prioritizes warm prefix hits and
+     * admits one leader per uncached shared-prefix sibling group while deferring siblings until
+     * the leader publishes the shared prefix (and its checkpoint on hybrid models). Honors
+     * cache_aware_max_skips and sched_max_wait_ms so no waiter can ever starve. 0 = off. */
+    int64_t lpm_sibling_window = 0;
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
     /* --rope-scaling: "yarn:FACTOR[:ORIG]" writes YaRN over the checkpoint's own rotary keys (the
@@ -1566,6 +1635,11 @@ struct Config {
      * the tail snapshot at its own boundary. Output of a cold prompt differs only as another
      * chunking does. */
     bool    prefill_tail_snapshot = true;
+    /* --msg-boundary-ckpt on|off: on hybrid linear-state models, place strictly bounded
+     * linear-state checkpoints at chat message boundaries (system+tools block end and penultimate
+     * turn boundary) so multi-turn branching and edit-last-message retries hit the exact boundary
+     * instead of replaying from the previous fixed checkpoint interval. Default off. */
+    bool    msg_boundary_ckpt = false;
     /* --prefill-span-first on|off: whether a span may start at a prompt's first token (off, the
      * default: from its second interval on, Scheduler::plan_chunk). On, the first interval is no
      * step of its own: its rows read the indexer's selection where the dense pass served them,
@@ -2045,6 +2119,12 @@ struct Config {
      *                         defer-think-grammar: false; bare --defer-think-grammar accepted). */
     bool omni_defaults       = true;
     bool defer_think_grammar = true;
+    /* Opt-in CLI overrides for HATS Phase 2 turn-adaptive Stage-2 force_close budgets
+     * (-1 = unset / inherit .hats manifest, 0 = disable that ceiling, >0 = token budget). */
+    int32_t hats_think_exit_diag_max        = -1;
+    int32_t hats_think_exit_routine_max     = -1;
+    int32_t hats_think_exit_diag_reserve    = -1;
+    int32_t hats_think_exit_routine_reserve = -1;
 #endif
 };
 

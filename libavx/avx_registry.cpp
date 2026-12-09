@@ -28,6 +28,7 @@
 #include <cstring>
 
 static const RadConstraint cPagedBlock[] = { RAD_CGE("block_size", 1) };
+static const RadConstraint cWorld1[]     = { RAD_CLE("world_size", 1) };
 
 /* ================================================================== the kernel table
  *
@@ -367,6 +368,10 @@ ROW("avx_attn_paged", "attn_paged", "attn",
     "paged causal / sliding-window attention, any query length",
     "any q and out dtype; bf16 or fp8 kv cache with optional per-(seq,head) descales",
     cPagedBlock, (int)(sizeof(cPagedBlock) / sizeof(cPagedBlock[0])), L(attn_paged)),
+ROW("avx_attn_paged_lse", "attn_paged_lse", "attn",
+    "tiled online-softmax paged attention emitting natural-log lse [rows, q_heads] f32",
+    "any q and out dtype; f32 lse; bf16, fp8, i8, i4r or i6r kv cache",
+    cPagedBlock, (int)(sizeof(cPagedBlock) / sizeof(cPagedBlock[0])), L(attn_paged_lse)),
 ROW("avx_attn_paged_anchor_window", "attn_paged_anchor_window", "attn",
     "paged attention with one shared anchor-aligned sliding window a sequence",
     "any q and out dtype; bf16 or fp8 kv cache with optional per-(seq,head) descales",
@@ -540,11 +545,12 @@ SIMPLE("avx_rda_v_scale", "rda_v_scale", "rda",
        L(rda_v_scale)),
 
 /* No init/fini on the collectives: unlike libref's (ref_collective_init sets up a cross-rank
- * rendezvous), these serve world_size 1 only, where both are copies (see avx_misc.cpp). */
-SIMPLE("avx_all_reduce", "all_reduce", "ar", "sum across ranks; world_size 1 only", DT_FLOAT,
-       L(all_reduce)),
-SIMPLE("avx_all_gather", "all_gather", "ar", "gather every rank's shard; world_size 1 only",
-       DT_FLOAT, L(all_gather)),
+ * rendezvous), these serve world_size 1 only, where both are copies (see avx_misc.cpp). Constrain
+ * world_size <= 1 so world_size > 1 host graphs select libref's cross-rank collectives instead. */
+ROW("avx_all_reduce", "all_reduce", "ar", "sum across ranks; world_size 1 only", DT_FLOAT,
+    cWorld1, 1, L(all_reduce)),
+ROW("avx_all_gather", "all_gather", "ar", "gather every rank's shard; world_size 1 only",
+    DT_FLOAT, cWorld1, 1, L(all_gather)),
 
 SIMPLE("avx_ln_mod", "ln_mod", "norm", "gainless layer norm times (1 + an entry's scale row)",
        DT_FLOAT, L(ln_mod)),
@@ -805,6 +811,15 @@ SIMPLE("avx_dflash_markov_greedy_f32", "dflash_markov_greedy_f32", "draft",
 SIMPLE("avx_dflash_tree", "dflash_tree", "draft",
        "DFlash2's candidate lattice grown best-first into a tree",
        "i32 candidates, tokens and parents, float unary and codebooks", L(dflash_tree)),
+SIMPLE("avx_dfly2_init_block", "dfly2_init_block", "draft",
+       "DFly2-KV draft block init (anchor + gated MTP fusion, mask_emb broadcast)",
+       DT_FLOAT, L(dfly2_init_block)),
+SIMPLE("avx_dfly2_intra_merge", "dfly2_intra_merge", "draft",
+       "DFly2-KV online-softmax merge of paged context (out, lse) with ephemeral intra-block KV",
+       DT_FLOAT, L(dfly2_intra_merge)),
+SIMPLE("avx_dfly2_block_gated_attn", "dfly2_block_gated_attn", "draft",
+       "DFly2-KV causal block-gated intra-block attentive correction added to context output",
+       DT_FLOAT, L(dfly2_block_gated_attn)),
 /* The row-form names (see the schema table): each the base op's row. */
 SIMPLE("avx_rmsnorm_rows", "rmsnorm_rows", "norm", "rmsnorm under its row-form name", DT_FLOAT,
        L(rmsnorm)),

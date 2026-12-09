@@ -1,5 +1,6 @@
 #include "text/chatparse.h"
 #include "text/chatfmt.h"
+#include "text/think_code_ctx.h"
 
 /* Bind time only: the schema resolution that decides which arguments are strings. The grammar
  * generator uses the same function, so parser and grammar agree on every type. Nothing from
@@ -479,10 +480,10 @@ public:
         std::string_view v(buf_);
         if (!head_) {
             if (lead_) v = strip_leading_newline(v);
-            if (trail_) v = strip_trailing_newline(v);
+            if (trail_ && !partial) v = strip_trailing_newline(v);
             if (cdata_) unwrap_cdata(v, partial);
         } else {
-            if (trail_) v = strip_trailing_newline(v);
+            if (trail_ && !partial) v = strip_trailing_newline(v);
             if (opened_) strip_cdata_close(v, partial);
         }
         emit(v.data(), v.size(), out);
@@ -736,7 +737,11 @@ struct ReplyFormat::Impl {
     /* call_close's core, when distinct from what else may follow inside a call, so a wrapped
      * call missing its own close is ended by its wrapper's. */
     std::string cc_core;
-    Dfa think, think_breaks, text, arg_name, value, junk, arg_name_loose, value_loose;
+    /* Tagged family that writes a value on lines of its own (Qwen's), with an argument tag and a
+     * call end: a text value's suffix closes the value only where what follows fits the call
+     * (St::ValClose), so a value may hold its own suffix. */
+    bool look_close = false;
+    Dfa think, think_breaks, text, arg_name, value, junk, arg_name_loose, value_loose, cdata_end;
     size_t longest = 0;       /* the longest delimiter */
 
     /* Object family. `object`: a call's arguments are one object. `ns_object`: the object's own
@@ -889,11 +894,13 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
         }
         m.value.build({ f.arg_value_suffix });
         m.value_loose.build({ m.value_core });
+        m.cdata_end.build({ std::string(kCdClose) });
         split_ws(f.call_close, &m.cc_core, &trail);
         auto apart = [](const std::string& a, const std::string& b) {
             return a.find(b) == std::string::npos && b.find(a) == std::string::npos;
         };
         if (!apart(m.cc_core, f.arg_prefix) || !apart(m.cc_core, m.end_core)) m.cc_core.clear();
+        m.look_close = f.value_newlines && !f.arg_prefix.empty() && !m.end_core.empty();
         std::vector<std::string> junk{ f.arg_prefix, m.end_core };
         if (!m.cc_core.empty()) junk.push_back(m.cc_core);
         if (!m.section_close_core.empty()) {
@@ -930,6 +937,13 @@ struct Tool {
     bool has_props = false;
     bool has_required = false;
 };
+
+/* Deciding whether a value's suffix closed the value (St::ValClose) reads ahead over the
+ * whitespace the grammar's `space` admits (a blank, or up to two newlines and twenty blanks),
+ * then the next argument's tag or the call's close. A name is read up to the longest declared
+ * one or this long, whichever is longer. */
+constexpr size_t kCloseWs   = 24;
+constexpr size_t kLookName  = 64;
 
 /* DeepSeek-V4.1's unconstrained output has been seen to write DSML tags with the typed argument
  * tags but without the `invoke` prefix on the first call (`<skill_view">`), or with a bare
@@ -1096,6 +1110,8 @@ struct ReplyParser::Impl {
     bool         anywhere = false;
     std::vector<Tool> tools;
     std::unordered_map<std::string, size_t> by_name;
+    size_t       longest_param = 0; /* the longest declared argument name, of any tool */
+    size_t       longest_tool = 0;  /* and the longest tool name */
     std::vector<std::string> terminators;
     Dfa          terms;
 };
@@ -1114,8 +1130,63 @@ size_t ReplyParser::hold_bound() const {
         frame = F.f.message_open.size() + std::max(F.open_core.size(), F.f.content_open.size());
     if (F.f.name_in_envelope())
         frame = std::max(frame, F.f.name_prefix.size());
+    /* A value's suffix held while what follows decides it (St::ValClose): whitespace, then the
+     * next argument's tag and name, or the call's close, whitespace, and the wrapper's close or
+     * the next call's opener, whitespace and name. */
+    size_t look = 0;
+    if (F.look_close) {
+        const size_t next_call = F.co_core.size() + kCloseWs + F.f.name_prefix.size() +
+                                 impl_->longest_tool + F.ns_core.size();
+        look = F.f.arg_value_suffix.size() + kCloseWs +
+               std::max(F.f.arg_prefix.size() + std::max(impl_->longest_param, kLookName) +
+                            std::max(F.name_end_core.size(), F.name_end_json_core.size()),
+                        F.end_core.size() + kCloseWs +
+                            std::max({ F.cc_core.size(), F.section_close_core.size(), next_call }));
+    }
+    /* Bounded lookahead for `</think>` appearing inside an inline code span, quoted string/regex
+     * literal, or fenced code block (St::ThinkCloseLook). */
+    if (F.f.has_reasoning() && F.close_core.size() >= 2)
+        look = std::max(look, F.close_core.size() + kThinkCloseLookMax);
     return F.longest + frame + std::max(term, kFenceOpen.size()) + ValueOut::kHead + 1 +
-           3 * 3 + ValueOut::kScalar;
+           3 * 3 + ValueOut::kScalar + look;
+}
+
+/* Multi-control-token channel-transition closers (e.g. Muse Glimmer's
+ * `<|eom|><|start|>assistant to=user<|message|>`) cannot appear as ordinary code/quote literals
+ * and must never be deferred through Layer 2 (which could also trip `tool_handoff_at()`). */
+static bool is_protocol_channel_close(std::string_view close_core) {
+    const size_t a = close_core.find("<|");
+    if (a == std::string_view::npos) return false;
+    const size_t b = close_core.find("|>", a + 2);
+    if (b == std::string_view::npos) return false;
+    return close_core.find("<|", b + 2) != std::string_view::npos;
+}
+
+static size_t find_guarded_think_close(std::string_view text, size_t start,
+                                       std::string_view open_core,
+                                       std::string_view close_core) {
+    if (close_core.empty() || start >= text.size()) return std::string_view::npos;
+    if (close_core.size() < 2 || is_protocol_channel_close(close_core))
+        return text.find(close_core, start);
+    ThinkCodeCtx ctx;
+    for (size_t i = start; i + close_core.size() <= text.size(); ++i) {
+        if (text.compare(i, close_core.size(), close_core) == 0) {
+            ThinkCloseLook look;
+            ThinkCloseLook::Decision dec = look.init(ctx);
+            if (dec == ThinkCloseLook::Decision::Pending) {
+                for (size_t j = i + close_core.size();
+                     j < text.size() && dec == ThinkCloseLook::Decision::Pending; ++j)
+                    dec = look.step((unsigned char)text[j]);
+                if (dec == ThinkCloseLook::Decision::Pending) dec = look.finish_eof();
+            }
+            if (dec == ThinkCloseLook::Decision::Close) return i;
+            ctx.feed(text.data() + i, close_core.size(), open_core);
+            i += close_core.size() - 1;
+            continue;
+        }
+        ctx.feed(&text[i], 1, open_core);
+    }
+    return std::string_view::npos;
 }
 
 ReasoningMarkers ReplyParser::reasoning() const {
@@ -1127,10 +1198,13 @@ ReasoningMarkers ReplyParser::reasoning() const {
     m.frame = F.f.message_open;
     /* `tail` starts at the opener when the prompt holds one; a prompt that also closed the block
      * (thinking off) leaves the reply after it. With no opener the stream starts in the block
-     * (after_lead). */
+     * (after_lead). Guard against literal code/quoted mentions in prefilled reasoning. */
     const std::string& t = impl_->tail;
+    const size_t scan_from = std::min(t.size(), F.f.reasoning_open.size());
     m.starts_open = F.open_core.empty() ||
-                    (!t.empty() && t.find(F.close_core, F.open_core.size()) == std::string::npos);
+                    (!t.empty() &&
+                     find_guarded_think_close(t, scan_from, F.open_core, F.close_core) ==
+                         std::string_view::npos);
     return m;
 }
 
@@ -1144,6 +1218,7 @@ static int bind_tools(const ReplyFormat::Impl& F, const ojson& tools, ReplyParse
             const auto& func = tool.at("function");
             Tool t;
             t.name = func.at("name").get<std::string>();
+            P->longest_tool = std::max(P->longest_tool, t.name.size());
             auto params = func.contains("parameters") ? func.at("parameters") : ojson::object();
             const auto properties = params.contains("properties") ? params.at("properties")
                                                                  : ojson::object();
@@ -1179,6 +1254,7 @@ static int bind_tools(const ReplyFormat::Impl& F, const ojson& tools, ReplyParse
                     }
                 }
                 t.params.emplace(pname, p);
+                P->longest_param = std::max(P->longest_param, pname.size());
             }
             t.arms.insert(t.arms.end(), optional.begin(), optional.end());
             if (F.name_open) {
@@ -1286,6 +1362,7 @@ enum class St : uint8_t {
     ThinkOpenWs,  /* the optional whitespace that ends reasoning_open */
     ContentOpen,  /* content_open, the header of a reply that does not reason */
     Think,        /* reasoning text */
+    ThinkCloseLook,/* bounded lookahead when reasoning_close appears inside code/quotes/fence */
     ThinkCloseWs, /* the optional whitespace that ends reasoning_close */
     Text,         /* content, watching for the call opener when calls are on */
     OpenCoTail,   /* the whitespace that ends call_open, after its core */
@@ -1299,7 +1376,10 @@ enum class St : uint8_t {
     Body,         /* inside a call: whitespace, then an argument or the call's end */
     BodyLit,      /* arg_prefix or call_end */
     ArgName,      /* an argument name, to its end */
+    ValStart,     /* start of a text value: check for optional `<![CDATA[` */
+    ValCdata,     /* inside an explicit `<![CDATA[...]]>` section, to `]]>` */
     ValText,      /* a string (or raw) value, to arg_value_suffix */
+    ValClose,     /* after that suffix: does the call go on, or was it the value's text? */
     ValJson,      /* a JSON-typed value */
     ValJsonEnd,   /* arg_value_suffix, exactly, after a complete JSON value */
     EndTail,      /* the whitespace that ends call_end */
@@ -1409,6 +1489,10 @@ struct ReplyStream::Impl {
     JsonScan    js;
     std::string vheld;
     size_t      vs_pos = 0;
+    /* The bytes after a value's suffix while they decide what it was (St::ValClose), and the
+     * argument names the open call has given, which a later tag cannot start again. */
+    std::string vtail;
+    std::vector<std::string> given;
     bool        fenced = false;
     /* Channel-scoped protocols (Muse): with tools on, a trailing `to=NAME<|message|>` while
      * reasoning streams is the handoff to a tool call, not reasoning text. The reasoning's
@@ -1420,6 +1504,53 @@ struct ReplyStream::Impl {
     bool        think_hold_on = false;
     std::string think_hold;
     bool        think_handoff = false;
+
+    /* Layer 1 token-ID gate + Layer 2 code-span/quoted-literal guard for `reasoning_close`. */
+    bool                token_gate_on = false;
+    bool                code_guard_on = true;
+    std::vector<size_t> think_close_ends;        /* sorted raw-reply byte-end offsets of genuine close tokens */
+    std::vector<size_t> think_close_forced_ends; /* sorted raw-reply byte-end offsets bypassing Layer 2 */
+    ThinkCodeCtx        tctx;
+    ThinkCloseLook      tlook_st;
+    std::string         tlook;
+
+    bool think_close_token_allowed(size_t end_in_stream) const {
+        if (!token_gate_on) return true;
+        /* Bytes inside `P.tail` came from the generation prompt (e.g. thinking-off
+         * `<think>\n\n</think>\n\n`), not generated tokens: always allow. */
+        if (end_in_stream <= P.tail.size()) return true;
+        const size_t passed_end = end_in_stream - P.tail.size();
+        const size_t raw_end = fr_raw(passed_end - 1) + 1;
+        return std::binary_search(think_close_ends.begin(), think_close_ends.end(), raw_end);
+    }
+
+    bool think_close_forced(size_t end_in_stream) const {
+        if (think_close_forced_ends.empty() || end_in_stream <= P.tail.size()) return false;
+        const size_t passed_end = end_in_stream - P.tail.size();
+        const size_t raw_end = fr_raw(passed_end - 1) + 1;
+        return std::binary_search(think_close_forced_ends.begin(),
+                                  think_close_forced_ends.end(), raw_end);
+    }
+
+    void tlook_done(bool closed) {
+        std::string again;
+        again.swap(tlook);
+        if (closed) {
+            flush_think_hold(true);
+            tctx.reset();
+            trail = 0;
+            st = St::ThinkCloseWs;
+            refeed.append(again);
+            return;
+        }
+        /* Literal mention inside backticks/quotes/fence: emit close_core as reasoning text and
+         * replay the lookahead bytes through St::Think. */
+        think_out(F.close_core.data(), F.close_core.size());
+        st = St::Think;
+        ds = 0;
+        hold.clear();
+        read_again(again);
+    }
 
     /* The argument object being read: its open brackets; whether a key (not a value) is being
      * read; a separator read but not yet written (written only once the next member shows the
@@ -1459,7 +1590,9 @@ struct ReplyStream::Impl {
     size_t here(const char* p) const { return seg_at + (size_t)(p - seg_p); }
     std::deque<std::string> owned;
     std::string             refeed;
-    size_t                  reread = 0;        /* every byte ever queued in refeed */
+    /* every byte ever queued in refeed, but for the tags read ahead past a value's suffix that
+     * closed it (vc_done) */
+    size_t                  reread = 0;
 
     void lenient() { strict = false; }
 
@@ -1503,6 +1636,7 @@ struct ReplyStream::Impl {
     void think_out(const char* p, size_t n) {
         if (n == 0) return;
         if (think_handoff) return;   /* past the tool-channel header: call framing, dropped */
+        tctx.feed(p, n, F.open_core);
         touch(0);
         if (!think_hold_on) {
             if (think_text) { msg.reasoning.append(p, n); return; }
@@ -1879,6 +2013,7 @@ struct ReplyStream::Impl {
         event(ReplyEvent::CallBegin, (uint32_t)msg.calls.size() - 1, msg.calls.back().name);
         depth = 0; in_str = false; esc = false;
         argc = 0;
+        given.clear();
         ++calls;
         att.clear();
         post_call = false;
@@ -2281,6 +2416,7 @@ struct ReplyStream::Impl {
                 }
             }
         }
+        given.emplace_back(nm);
         std::string key = argc > 0 ? "," : "";
         key += json_quote(nm);
         key += ':';
@@ -2323,7 +2459,10 @@ struct ReplyStream::Impl {
     }
 
     void begin_value_out(ValueOut::Mode m, bool json = false) {
-        val.begin(m, cdata(), lead_newline(), F.f.value_newlines, scratch, json);
+        const std::string& suffix = value_suffix();
+        const bool trailing = F.f.value_newlines &&
+            (suffix.empty() || (suffix.front() != '\n' && suffix.compare(0, 2, "\r\n") != 0));
+        val.begin(m, cdata(), lead_newline(), trailing, scratch, json);
     }
 
     void start_text_value(ValueOut::Mode m) {
@@ -2332,7 +2471,126 @@ struct ReplyStream::Impl {
         flush_scratch();
         ds = 0;
         hold.clear();
+        lhold.clear();
+        st = cdata() && F.f.value_newlines ? St::ValStart : St::ValText;
+    }
+
+    /* A text value is complete: its ends are trimmed and the string closed. */
+    void text_value_done() {
+        val.finish(false, scratch);
+        if (vmode == ValueOut::String) scratch += '"';
+        flush_scratch();
+        st = St::Body;
+    }
+
+    /* `s` against the literal `t`: 1 it starts with it, 0 it is a proper prefix of it, 2 neither
+     * (or `t` is empty). */
+    static int lit_at(std::string_view s, const std::string& t) {
+        if (t.empty()) return 2;
+        if (s.size() < t.size()) return t.compare(0, s.size(), s) == 0 ? 0 : 2;
+        return s.compare(0, t.size(), t) == 0 ? 1 : 2;
+    }
+
+    /* `r`, the text after a value's suffix and its whitespace, against the next argument's tag:
+     * 1 it is one, 0 not yet known, 2 it is not. Any arg_prefix is, as before, except one whose
+     * name this call has already given: that is a file quoting the format, writing a call to the
+     * same tool. A name that does not close within a name's length, or holds a tag, is left to
+     * the argument-name states, which read it as they always did. */
+    int vc_next_arg(std::string_view r) const {
+        const int a = lit_at(r, F.f.arg_prefix);
+        if (a != 1) return a;
+        r.remove_prefix(F.f.arg_prefix.size());
+        size_t at = std::string_view::npos;
+        for (const std::string* ne : { &F.name_end_core, &F.name_end_json_core })
+            if (!ne->empty()) at = std::min(at, r.find(*ne));
+        const std::string_view nm = at == std::string_view::npos ? r : r.substr(0, at);
+        if (nm.size() > std::max(P.longest_param, kLookName) ||
+            nm.find_first_of("<\n") != std::string_view::npos)
+            return 1;
+        if (at == std::string_view::npos) return 0;
+        const std::string_view key = trim_arg_name(nm);
+        for (const std::string& g : given)
+            if (g == key) return 2;
+        return 1;
+    }
+
+    /* `t`, the text after a wrapped call's close and its whitespace, against another call: the
+     * opener (or name_prefix alone, as models write it) and the name of a tool the request has.
+     * 1 it is one, 0 not yet known, 2 it is not. */
+    int vc_next_call(std::string_view t) const {
+        if (const int o = lit_at(t, F.co_core); o == 0) {
+            return 0;
+        } else if (o == 1) {
+            size_t k = F.co_core.size();
+            const size_t from = k;
+            while (k < t.size() && is_ws((unsigned char)t[k])) ++k;
+            if (k - from > kCloseWs) return 2;
+            if (k == t.size()) return 0;
+            t.remove_prefix(k);
+        }
+        const int np = lit_at(t, F.f.name_prefix);
+        if (np != 1) return np;
+        t.remove_prefix(F.f.name_prefix.size());
+        if (F.ns_core.empty()) return 1;
+        const size_t at = t.find(F.ns_core);
+        const std::string_view nm = at == std::string_view::npos ? t : t.substr(0, at);
+        if (nm.size() > P.longest_tool || nm.find_first_of("<\n") != std::string_view::npos)
+            return 2;
+        if (at == std::string_view::npos) return 0;
+        return P.by_name.count(std::string(trim_trailing_ws(nm))) ? 1 : 2;
+    }
+
+    /* After a value's suffix: 0 not yet known; 1 the suffix closed the value, since what follows
+     * is the next argument or the call's close (or the wrapper's, or the section's); 2 it was
+     * the value's own text, and the value goes on. A wrapped call's close counts only where the
+     * wrapper's close or another call follows it, so a value may quote a call, as a file about
+     * the format does. */
+    int vc_verdict() const {
+        const std::string& q = vtail;
+        const size_t n = q.size();
+        size_t i = 0;
+        while (i < n && is_ws((unsigned char)q[i])) ++i;
+        if (i > kCloseWs) return 2;
+        if (i == n) return 0;
+        const std::string_view r(q.data() + i, n - i);
+        if (const int a = vc_next_arg(r); a != 2) return a;
+        const std::string& fc = F.end_core;
+        if (const int f = lit_at(r, fc); f != 2) {
+            if (f == 0) return 0;
+            if (!wrapped || F.cc_core.empty()) return 1;
+            size_t j = i + fc.size();
+            const size_t from = j;
+            while (j < n && is_ws((unsigned char)q[j])) ++j;
+            if (j - from > kCloseWs) return 2;
+            if (j == n) return 0;
+            const std::string_view t(q.data() + j, n - j);
+            const int c = lit_at(t, F.cc_core);
+            return c == 2 ? vc_next_call(t) : c;
+        }
+        int best = 2;
+        if (wrapped) best = std::min(best, lit_at(r, F.cc_core));
+        best = std::min(best, lit_at(r, F.section_close_core));
+        return best;
+    }
+
+    /* The bytes after a value's suffix decided it, and are read again either way. Where the
+     * suffix was text, that is a near miss of the call syntax, counted in `reread` like any
+     * other. Where it closed the value, the bytes are the call's next tags, held only to decide:
+     * a well-formed call still counts as read once, and what is held is bounded per value
+     * (hold_bound). */
+    void vc_done(bool closed) {
+        std::string again;
+        again.swap(vtail);
+        if (closed) {
+            text_value_done();
+            refeed.append(again);
+            return;
+        }
+        const std::string& vs = value_suffix();
+        val.add(vs.data(), vs.size(), scratch);
+        flush_scratch();
         st = St::ValText;
+        read_again(again);
     }
 
     /* A JSON-typed value that parsed and then met its suffix: the JSON text and the whitespace
@@ -2391,7 +2649,13 @@ struct ReplyStream::Impl {
         }
 
         case St::ThinkOpenWs:
-            if (trail >= F.open_trail.size()) { st = St::Think; ds = 0; hold.clear(); return p; }
+            if (trail >= F.open_trail.size()) {
+                tctx.reset();
+                st = St::Think;
+                ds = 0;
+                hold.clear();
+                return p;
+            }
             if (*p == F.open_trail[trail]) { ++trail; return p + 1; }
             ++trail;
             return p;
@@ -2399,11 +2663,40 @@ struct ReplyStream::Impl {
         case St::Think: {
             const Dfa& d = P.breaks ? F.think_breaks : F.think;
             p = scan(d, p, e, &hit, [this](const char* q, size_t n) { think_out(q, n); });
-            if (hit == 0) { flush_think_hold(true); trail = 0; st = St::ThinkCloseWs; }
-            else if (hit > 0) {
+            if (hit == 0) {
+                const size_t end_pos = here(p);
+                if (!think_close_token_allowed(end_pos)) {
+                    /* Layer 1 token-ID gate: ordinary BPE sub-tokens spelling `</think>` on a
+                     * single-special-token model never close reasoning. */
+                    think_out(F.close_core.data(), F.close_core.size());
+                } else if (code_guard_on && !think_close_forced(end_pos) &&
+                           F.close_core.size() >= 2 && !is_protocol_channel_close(F.close_core)) {
+                    /* When Layer 1 already confirmed the dedicated special close token, skip
+                     * single-quote lookahead (keeping backtick, double-quote, and fence guards). */
+                    const bool skip_sq = token_gate_on && end_pos > P.tail.size();
+                    const ThinkCloseLook::Decision d0 = tlook_st.init(tctx, skip_sq);
+                    if (d0 == ThinkCloseLook::Decision::Literal) {
+                        think_out(F.close_core.data(), F.close_core.size());
+                    } else if (d0 == ThinkCloseLook::Decision::Pending) {
+                        tlook.clear();
+                        st = St::ThinkCloseLook;
+                    } else {
+                        flush_think_hold(true);
+                        tctx.reset();
+                        trail = 0;
+                        st = St::ThinkCloseWs;
+                    }
+                } else {
+                    flush_think_hold(true);
+                    tctx.reset();
+                    trail = 0;
+                    st = St::ThinkCloseWs;
+                }
+            } else if (hit > 0) {
                 const std::string& marker = d.pattern(hit);
                 if (!F.section_open_core.empty() && marker == F.section_open_core) {
                     flush_think_hold(true);
+                    tctx.reset();
                     open_section();
                     st = St::Text;
                 } else if (!F.section_open_core.empty() && !section_active) {
@@ -2417,6 +2710,15 @@ struct ReplyStream::Impl {
                 }
             }
             return p;
+        }
+
+        case St::ThinkCloseLook: {
+            const unsigned char c = (unsigned char)*p;
+            tlook.push_back((char)c);
+            const ThinkCloseLook::Decision dec = tlook_st.step(c);
+            if (dec != ThinkCloseLook::Decision::Pending)
+                tlook_done(dec == ThinkCloseLook::Decision::Close);
+            return p + 1;
         }
 
         case St::ThinkCloseWs:
@@ -2434,6 +2736,8 @@ struct ReplyStream::Impl {
             if (hit < 0) return p;
             if (P.anywhere && !P.calls) {
                 if (hit == 0) { trail = 0; st = St::ThinkOpenWs; }
+                else if (!think_close_token_allowed(here(p)))
+                    text_out(F.close_core.data(), F.close_core.size());
                 else close_with_no_block();
                 return p;
             }
@@ -2461,8 +2765,12 @@ struct ReplyStream::Impl {
                 trail = 0;
                 st = St::ThinkOpenWs;
             } else if ((size_t)hit == F.think_close_hit) {
-                /* Its close with no block open: not part of the answer. */
-                close_with_no_block();
+                /* Its close with no block open: not part of the answer, unless token-gated
+                 * and emitted as ordinary BPE text rather than the control token. */
+                if (!think_close_token_allowed(here(p)))
+                    text_out(F.close_core.data(), F.close_core.size());
+                else
+                    close_with_no_block();
             }
             return p;
 
@@ -2641,18 +2949,57 @@ struct ReplyStream::Impl {
             if (hit >= 0) { name += name_end(); begin_value(); }
             return p;
 
+        case St::ValStart: {
+            lhold.push_back(*p);
+            std::string_view candidate(lhold);
+            if (lead_newline()) {
+                if (candidate == "\r") return p + 1;
+                candidate = strip_leading_newline(candidate);
+            }
+            if (candidate.size() <= kCdOpen.size() &&
+                kCdOpen.compare(0, candidate.size(), candidate) == 0) {
+                if (candidate.size() == kCdOpen.size()) {
+                    val.add(lhold.data(), lhold.size(), scratch);
+                    lhold.clear();
+                    st = St::ValCdata;
+                }
+            } else {
+                st = St::ValText;
+                refeed.append(lhold);
+                lhold.clear();
+            }
+            return p + 1;
+        }
+
+        case St::ValCdata:
+            p = scan(F.cdata_end, p, e, &hit, [this](const char* bytes, size_t count) {
+                val.add(bytes, count, scratch);
+                flush_scratch();
+            });
+            if (hit >= 0) {
+                val.add(kCdClose.data(), kCdClose.size(), scratch);
+                flush_scratch();
+                st = St::ValText;
+            }
+            return p;
+
         case St::ValText:
             p = scan(loose ? F.value_loose : F.value, p, e, &hit, [this](const char* q, size_t n) {
                 val.add(q, n, scratch);
                 flush_scratch();
             });
             if (hit >= 0) {
-                val.finish(false, scratch);
-                if (vmode == ValueOut::String) scratch += '"';
-                flush_scratch();
-                st = St::Body;
+                if (F.look_close) { vtail.clear(); st = St::ValClose; }
+                else text_value_done();
             }
             return p;
+
+        case St::ValClose: {
+            vtail.push_back(*p);
+            const int v = vc_verdict();
+            if (v) vc_done(v == 1);
+            return p + 1;
+        }
 
         case St::ValJson: {
             for (; p < e; ++p) {
@@ -3089,8 +3436,10 @@ struct ReplyStream::Impl {
     }
 
     St after_lead() {
-        if (F.f.has_reasoning() && P.opt.extract_reasoning)
-            return F.open_core.empty() ? St::Think : St::ThinkOpen;
+        if (F.f.has_reasoning() && P.opt.extract_reasoning) {
+            if (F.open_core.empty()) { tctx.reset(); return St::Think; }
+            return St::ThinkOpen;
+        }
         return after_no_block();
     }
     /* The reply did not open a reasoning block: its content_open header, when the format has one,
@@ -3319,6 +3668,17 @@ struct ReplyStream::Impl {
         fr = Fr::EnvValue;
     }
 
+    void close_pending_tlook() {
+        while (st == St::ThinkCloseLook) {
+            tlook_done(/*closed=*/true);
+            if (!refeed.empty()) {
+                std::string again = std::move(refeed);
+                refeed.clear();
+                run(again, fed >= again.size() ? fed - again.size() : 0);
+            }
+        }
+    }
+
     void fr_byte(char ch) {
         const unsigned char c = (unsigned char)ch;
         const std::string& h = F.f.message_open;
@@ -3331,8 +3691,13 @@ struct ReplyStream::Impl {
                 fr_pass(fh);
                 fh.clear();
                 fr_flush();
-                /* a call's opener (Hermes) or name suffix (Inkling) ended: its envelope follows */
-                if (fr_hermes ? (st == St::OpenName) : (st == St::ObjStart)) fr = Fr::EnvHead;
+                /* a call's opener (Hermes) or name suffix (Inkling) ended: its envelope follows.
+                 * When Hermes sees `trig` while `st == St::ThinkCloseLook`, enter `Fr::EnvHead`
+                 * speculatively so a real JSON tool-call envelope closes thinking cleanly while
+                 * literal code/quotes fall back to `Eh::Plain` without calling `lenient()`. */
+                if (fr_hermes ? (st == St::OpenName || st == St::ThinkCloseLook)
+                              : (st == St::ObjStart))
+                    fr = Fr::EnvHead;
                 return;
             }
             if (starts(h, fh) || (fr_env && starts(trig, fh))) return;
@@ -3349,6 +3714,7 @@ struct ReplyStream::Impl {
             const std::string& co = F.f.content_open;
             if (!ro.empty() && rest == ro) {
                 fr_drop(h.size());
+                close_pending_tlook();
                 fr_pass(ro);
                 fh.clear();
                 fr = Fr::Scan;
@@ -3356,13 +3722,19 @@ struct ReplyStream::Impl {
             }
             if (!co.empty() && rest == co) {
                 fr_drop(fh.size());
+                close_pending_tlook();
                 answer_opened();
                 fh.clear();
                 fr = Fr::Scan;
                 return;
             }
             if (starts(ro, rest) || starts(co, rest)) return;
-            /* A header before anything else is read as written: a call's opener. */
+            /* A header before anything else is read as written: a call's opener. Framed formats
+             * (`chat_format_check`) set `name_prefix == message_open` (`call_open` empty). */
+            if (P.calls && !F.f.name_prefix.empty() && F.f.name_prefix == h) {
+                fr_flush();
+                close_pending_tlook();
+            }
             const std::string again(rest);
             fr_pass(h);
             fh.clear();
@@ -3381,7 +3753,7 @@ struct ReplyStream::Impl {
             switch (env_head(&nm, &other)) {
             case Eh::Need:
                 if (fh.size() > kMaxEnvHead) {
-                    lenient();
+                    if (st != St::ThinkCloseLook) lenient();
                     fr_pass(fh);
                     fh.clear();
                     fr = Fr::Scan;
@@ -3391,12 +3763,13 @@ struct ReplyStream::Impl {
                 if (fr_hermes) {
                     const std::string unq = fr_unquote(nm);
                     if (!fr_hermes_name_ok(unq)) {
-                        lenient();
+                        if (st != St::ThinkCloseLook) lenient();
                         fr_pass(fh);
                         fh.clear();
                         fr = Fr::Scan;
                         return;
                     }
+                    if (st == St::ThinkCloseLook) { fr_flush(); close_pending_tlook(); }
                     fr_drop(fh.size() - unq.size());
                     fr_pass(unq);
                     env_start(false);
@@ -3407,6 +3780,7 @@ struct ReplyStream::Impl {
                 env_start(false);
                 return;
             case Eh::KeyFirst:
+                if (fr_hermes && st == St::ThinkCloseLook) { fr_flush(); close_pending_tlook(); }
                 lenient();
                 if (fr_hermes) {
                     ev_depth = 1;
@@ -3420,30 +3794,42 @@ struct ReplyStream::Impl {
                 return;
             case Eh::NameOnly:
                 /* named, with no arguments */
-                lenient();
                 if (fr_hermes) {
                     const std::string unq = fr_unquote(nm);
-                    if (!fr_hermes_name_ok(unq)) { fr_pass(fh); break; }
+                    if (!fr_hermes_name_ok(unq)) {
+                        if (st != St::ThinkCloseLook) lenient();
+                        fr_pass(fh);
+                        break;
+                    }
+                    if (st == St::ThinkCloseLook) { fr_flush(); close_pending_tlook(); }
+                    lenient();
                     const std::string keep = unq + "{}";
                     fr_drop(fh.size() - keep.size());
                     fr_pass(keep);
                     break;
                 }
+                lenient();
                 fr_name_check(nm);
                 fr_drop(fh.size() - 2);
                 fr_pass("{}");
                 break;
             case Eh::NameThenOther: {
                 /* named, then the arguments' own members: the object without its name */
-                lenient();
                 if (fr_hermes) {
                     const std::string unq = fr_unquote(nm);
-                    if (!fr_hermes_name_ok(unq)) { fr_pass(fh); break; }
+                    if (!fr_hermes_name_ok(unq)) {
+                        if (st != St::ThinkCloseLook) lenient();
+                        fr_pass(fh);
+                        break;
+                    }
+                    if (st == St::ThinkCloseLook) { fr_flush(); close_pending_tlook(); }
+                    lenient();
                     const std::string keep = unq + "{" + fh.substr(other);
                     fr_drop(fh.size() - keep.size());
                     fr_pass(keep);
                     break;
                 }
+                lenient();
                 fr_name_check(nm);
                 const std::string keep = "{" + fh.substr(other);
                 fr_drop(fh.size() - keep.size());
@@ -3451,8 +3837,8 @@ struct ReplyStream::Impl {
                 break;
             }
             case Eh::Plain:
-                /* no envelope: the object is the arguments (or prose for Hermes) */
-                lenient();
+                /* no envelope: the object is the arguments (or prose/code for Hermes) */
+                if (st != St::ThinkCloseLook) lenient();
                 fr_pass(fh);
                 break;
             }
@@ -3686,9 +4072,18 @@ struct ReplyStream::Impl {
             refeed.clear();
             run(again, fed >= again.size() ? fed - again.size() : 0);
         };
+        /* Resolve any pending reasoning-close lookahead at EOF (may resolve Literal or Close). */
+        while (st == St::ThinkCloseLook) {
+            tlook_done(tlook_st.finish_eof() == ThinkCloseLook::Decision::Close);
+            rerun();
+        }
         /* The reply ended while a close was being decided: it was one. */
         while (st == St::ObjQLook) {
             q_done(true);
+            rerun();
+        }
+        while (st == St::ValClose) {
+            vc_done(true);
             rerun();
         }
         if (st == St::ObjStr || st == St::ObjQStr) str_flush();
@@ -3719,6 +4114,18 @@ struct ReplyStream::Impl {
         }
         case St::ArgName:
             finish_arg_name();
+            break;
+        case St::ValStart:
+            val.add(lhold.data(), lhold.size(), scratch);
+            lhold.clear();
+            val.finish(true, scratch);
+            flush_scratch();
+            break;
+        case St::ValCdata:
+            val.add(hold.data(), hold.size(), scratch);
+            hold.clear();
+            val.finish(true, scratch);
+            flush_scratch();
             break;
         case St::ValText:
             /* A partly-matched suffix at the end means the value itself was complete. */
@@ -4124,7 +4531,34 @@ void ReplyStream::finish(std::vector<ReplyEvent>* out) {
     m.out = nullptr;
 }
 
+void ReplyStream::set_think_close_token_gate(bool enabled) {
+    impl_->token_gate_on = enabled;
+}
+
+void ReplyStream::set_think_close_code_guard(bool enabled) {
+    impl_->code_guard_on = enabled;
+}
+
+void ReplyStream::mark_think_close_end(size_t raw_reply_end_offset, bool forced) {
+    auto insert_sorted = [](std::vector<size_t>& v, size_t off) {
+        if (v.empty() || off > v.back()) {
+            v.push_back(off);
+        } else {
+            auto it = std::lower_bound(v.begin(), v.end(), off);
+            if (it == v.end() || *it != off) v.insert(it, off);
+        }
+    };
+    insert_sorted(impl_->think_close_ends, raw_reply_end_offset);
+    if (forced) insert_sorted(impl_->think_close_forced_ends, raw_reply_end_offset);
+}
+
 const ReplyMessage& ReplyStream::message() const { return impl_->msg; }
+
+bool ReplyStream::in_reasoning() const {
+    const Impl& m = *impl_;
+    if (m.harmony_on) return m.hst == Impl::HSt::Body && m.hch == Impl::HCh::Analysis;
+    return m.st == St::ThinkOpenWs || m.st == St::Think || m.st == St::ThinkCloseLook;
+}
 
 std::string ReplyStream::content_with_open_call(std::string_view reply) const {
     const Impl& m = *impl_;
@@ -4151,6 +4585,8 @@ ReplyHeld ReplyStream::held() const {
                   (m.msg.reasoning.size() - m.sent_r) + (m.msg.content.size() - m.sent_c) +
                   (m.msg.calls.empty() ? 0 : m.msg.calls.back().arguments.size() - m.sent_a) +
                   m.srun.size() + m.qtail.size() + m.hhold.size() +
+                  (m.st == St::ValClose ? m.value_suffix().size() + m.vtail.size() : 0) +
+                  (m.st == St::ThinkCloseLook ? m.F.close_core.size() + m.tlook.size() : 0) +
                   (m.fr == ReplyStream::Impl::Fr::Scan || m.fr == ReplyStream::Impl::Fr::Head
                        ? m.fh.size() : 0);
     h.space = m.content.held_space() + m.think_pend.size() + m.hcall_ws.size();

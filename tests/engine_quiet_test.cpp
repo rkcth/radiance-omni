@@ -25,7 +25,7 @@ struct EngineQuietTestAccess {
         e.cvec_views_[0].dir = control_vector_upload(e.cvec_, 0);
         return e.cvec_views_[0].dir;
     }
-    static CvecSlots::Writer writer(Engine& e) { return e.cvec_writer(); }
+    static CvecSlots::CondExtWriter writer(Engine& e) { return e.cvec_cond_ext_writer(); }
     static void serving(Engine& e, bool on) { e.serving_.store(on); }
     static void parked(Engine& e, bool on) { e.parked_.store(on); }
     static void parking(Engine& e, bool on) { e.hold_req_.store(on); }
@@ -129,16 +129,16 @@ TEST(a_slot_write_reaches_the_card_only_from_a_serving_engine) {
     std::string why;
     /* Not serving yet, parked, resting for a park, stopping: refused, nothing written, no slot
      * taken. None of these waits for a step boundary. */
-    CHECK_EQ(slots.install("a", basis(0), Access::writer(e), &why), (int) RAD_E_STATE);
+    CHECK_EQ(slots.install_cond_ext("a", basis(0), Access::writer(e), &why), (int) RAD_E_STATE);
     CHECK(untouched());
     Access::serving(e, true);
     Access::parked(e, true);
-    CHECK_EQ(slots.install("a", basis(0), Access::writer(e), &why), (int) RAD_E_STATE);
+    CHECK_EQ(slots.install_cond_ext("a", basis(0), Access::writer(e), &why), (int) RAD_E_STATE);
     CHECK(why.find("parked") != std::string::npos);
     CHECK(untouched());
     Access::parked(e, false);
     Access::parking(e, true);
-    CHECK_EQ(slots.install("a", basis(0), Access::writer(e), &why), (int) RAD_E_STATE);
+    CHECK_EQ(slots.install_cond_ext("a", basis(0), Access::writer(e), &why), (int) RAD_E_STATE);
     CHECK(untouched());
     Access::parking(e, false);
 
@@ -146,7 +146,7 @@ TEST(a_slot_write_reaches_the_card_only_from_a_serving_engine) {
     const auto install = [&](const char* name, int axis) {
         return std::async(std::launch::async, [&, name, axis] {
             std::string err;
-            return slots.install(name, basis(axis), Access::writer(e), &err);
+            return slots.install_cond_ext(name, basis(axis), Access::writer(e), &err);
         });
     };
     const auto pending = [&] {
@@ -183,7 +183,7 @@ TEST(a_slot_write_reaches_the_card_only_from_a_serving_engine) {
     CHECK(dir_eq(want));
     CHECK_EQ(slots.json(), before);
     /* And one already stopping is refused at once. */
-    CHECK_EQ(slots.install("b", basis(1), Access::writer(e), &why), (int) RAD_E_STATE);
+    CHECK_EQ(slots.install_cond_ext("b", basis(1), Access::writer(e), &why), (int) RAD_E_STATE);
     CHECK_EQ(slots.json(), before);
 }
 

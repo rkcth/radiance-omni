@@ -1642,6 +1642,7 @@ int Engine::prepare_release(const RadBatch* b) {
     kvstream_step_runs(ranks_[0]->kv, b, sched_.step_seqs(b), &stage_runs_);
     for (auto& rk : ranks_) kvstream_bound_live(&rk->ctx, stage_runs_);
     /* A checkpoint inside the step: every rank's Ctx copies into its stage (Ctx::set_ckpt_snap). */
+    RAD_TRY(issue_cast_out_route_seeds());
     return ckpt_stage_arm(b);
 }
 
@@ -2134,14 +2135,35 @@ int Engine::step_loop() {
                         if (slot < 0 || slot >= n_slots || card < 0 || card >= kCondProjMaxSeqSlots) continue;
                         std::string sname = std::to_string(slot);
                         int clayer = cvec_.condition_layer;
+                        int clayer2 = cvec_.has_condition_probe2()
+                                          ? (cvec_.condition_probe2_layer >= 1
+                                                 ? cvec_.condition_probe2_layer
+                                                 : cvec_.condition_layer)
+                                          : -1;
                         float tau = cvec_.condition_threshold;
                         bool inv = cvec_.condition_invert;
+                        bool has_p2 = cvec_.has_condition_probe2();
+                        float tau2 = cvec_.condition_threshold2;
+                        bool inv2 = cvec_.condition_invert2;
                         if (cvec_slots_)
-                            (void) cvec_slots_->slot_cond_meta(slot, &sname, &clayer, &tau, &inv);
+                            (void) cvec_slots_->slot_cond_meta(slot, &sname, &clayer, &tau, &inv,
+                                                               &has_p2, &tau2, &inv2, &clayer2);
                         const size_t idx = (size_t) card * (size_t) n_slots + (size_t) slot;
-                        RAD_INFO("cond_proj slot=%s card=%d layer=%d score=%.4f tau=%.4f invert=%d active=%d",
-                                 sname.c_str(), card, clayer, (double) sc_h[idx], (double) tau,
-                                 inv ? 1 : 0, (int) act_h[idx]);
+                        if (has_p2 && clayer2 >= 1 && clayer2 != clayer) {
+                            RAD_INFO("cond_proj slot=%s card=%d layer=%d layer2=%d score=%.4f tau=%.4f invert=%d "
+                                     "tau2=%.4f invert2=%d active=%d",
+                                     sname.c_str(), card, clayer, clayer2, (double) sc_h[idx], (double) tau,
+                                     inv ? 1 : 0, (double) tau2, inv2 ? 1 : 0, (int) act_h[idx]);
+                        } else if (has_p2) {
+                            RAD_INFO("cond_proj slot=%s card=%d layer=%d score=%.4f tau=%.4f invert=%d "
+                                     "tau2=%.4f invert2=%d active=%d",
+                                     sname.c_str(), card, clayer, (double) sc_h[idx], (double) tau,
+                                     inv ? 1 : 0, (double) tau2, inv2 ? 1 : 0, (int) act_h[idx]);
+                        } else {
+                            RAD_INFO("cond_proj slot=%s card=%d layer=%d score=%.4f tau=%.4f invert=%d active=%d",
+                                     sname.c_str(), card, clayer, (double) sc_h[idx], (double) tau,
+                                     inv ? 1 : 0, (int) act_h[idx]);
+                        }
                     }
                 }
             }
@@ -2781,10 +2803,13 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
         const Request* r = e.req;
         if (!r || !r->use_cast) continue;
 
-        /* Per-request reasoning_effort resolution: uses think_exit_by_effort[effort] when
-         * configured, falling back cleanly to base cast.think_exit. */
-        const CastThinkExitConfig& cfg = cvec_.think_exit_for_effort(r->reasoning_effort);
-        if (!cfg.enabled) continue;
+        /* Per-request reasoning_effort & HATS Phase 2 turn-context resolution: resolves
+         * think_exit_by_effort[effort] -> base cast.think_exit, then applies optional turn-adaptive
+         * diag / routine overrides (0 overhead & 100% bit-exact when unset). */
+        const CastThinkExitConfig& base_cfg = cvec_.think_exit_for_effort(r->reasoning_effort);
+        if (!base_cfg.enabled) continue;
+        const char* te_bucket = "default";
+        const CastThinkExitConfig cfg = base_cfg.resolved_for_turn_ctx(r->cast_turn_ctx, &te_bucket);
 
         ReasoningSpan def_span = think_exit_default_span_;
         if (!def_span.has_close_seq() && think_exit_default_tok_ >= 0) {
@@ -2824,6 +2849,19 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
             cfg, span, r->prompt, r->output, prev_fp, pid_u, gate_u_max, (int64_t) r->max_tokens,
             so.first_row[i], n_pos, e.draft, (int) e.n_draft, e.draft_parent, plan.spec_is_tree,
             &actions, &base_matched, &full_force_mask, &base_rc);
+        if (active && base_cfg.has_turn_adaptive()) {
+            static const bool te_trace = []() {
+                const char* ev = std::getenv("RADIANCE_CAST_TRACE");
+                return ev && *ev && std::strcmp(ev, "0") != 0;
+            }();
+            if (te_trace) {
+                RAD_INFO("cast trace: think_exit adaptive seq=%llu ctx=0x%x bucket=%s "
+                         "max_think=%d reserve=%d min_think=%d",
+                         (unsigned long long) e.seq, (unsigned) r->cast_turn_ctx, te_bucket,
+                         (int) cfg.max_think_tokens, (int) cfg.reserve_output_tokens,
+                         (int) cfg.min_think_tokens);
+            }
+        }
 
         for (const CastThinkExitRowAction& act : actions) {
             if (act.force)
@@ -2929,21 +2967,41 @@ void Engine::think_exit_commit_step(const StepPlan& plan, const StepOut& so,
 static void publish_cast_route_events(const ControlVector& cvec,
                                       Scheduler& sched,
                                       const std::vector<CastRouteEvent>& route_events,
-                                      const int32_t* routes_h, const float* ood_h,
-                                      bool has_ood, bool cast_trace_on) {
+                                      const int32_t* routes_h, const int32_t* out_routes_h,
+                                      const float* ood_h, bool has_ood, bool has_out,
+                                      bool cast_trace_on, CastOutRouteCache* out_cache) {
     for (const CastRouteEvent& ev : route_events) {
         const int32_t card = ev.card;
         if (card < 0 || card >= kCastMaxSeqSlots) continue;
+        if (has_out && out_routes_h && ev.cache_output_route &&
+            ev.last_user_hash != 0 && out_cache) {
+            out_cache->put(ev.last_user_hash, out_routes_h[card]);
+        }
         const int32_t raw = routes_h[card];
         const int32_t rt1 = raw < 0 ? -1 : (raw & 0xF);
         if (ev.notify_sink) sched.publish_cast_route(ev.req_id, rt1);
-        if (!cast_trace_on) continue;
+        if (!cast_trace_on || !ev.log_route) continue;
         const int32_t rt2 = raw < 0 ? -1 : ((raw >> 4) & 0xF);
         const int32_t cq  = raw < 0 ? 0  : ((raw >> 8) & 0x1FF);
         const int32_t w2q = raw < 0 ? 0  : ((raw >> 17) & 0x7F);
         const char* rn1 = (rt1 >= 0 && (size_t)rt1 < cvec.cast_route_names.size())
                               ? cvec.cast_route_names[(size_t)rt1].c_str()
                               : "none";
+        if (has_out && out_routes_h) {
+            const int32_t oraw = out_routes_h[card];
+            const int32_t ort  = oraw < 0 ? -1 : (oraw & 0xF);
+            const char* orn = (ort >= 0 && (size_t)ort < cvec.cast_route_names.size())
+                                  ? cvec.cast_route_names[(size_t)ort].c_str()
+                                  : "none";
+            if (has_ood && ood_h) {
+                RAD_INFO("cast: card=%d ctx=0x%x -> think_route=%d (%s) out_route=%d (%s) ood_dist=%.4f",
+                         card, (unsigned) ev.turn_ctx, rt1, rn1, ort, orn, (double) ood_h[card]);
+            } else {
+                RAD_INFO("cast: card=%d ctx=0x%x -> think_route=%d (%s) out_route=%d (%s)",
+                         card, (unsigned) ev.turn_ctx, rt1, rn1, ort, orn);
+            }
+            continue;
+        }
         if (has_ood && ood_h) {
             const float d_ood = ood_h[card];
             const int abstained = (rt1 < 0 && d_ood > cvec.cast_ood_max_dist) ? 1 : 0;
@@ -2977,12 +3035,88 @@ static void publish_cast_route_events(const ControlVector& cvec,
     }
 }
 
+/* Pre-seed persisted OUTPUT_ROUTE entries for warm multi-turn tool requests onto every rank's
+ * CastDevice::seq_out_route before step launch (4 bytes async H2D per dirty card using event-
+ * fenced double-buffered pinned staging; immediate O(1) return with 0 overhead when empty). */
+int Engine::issue_cast_out_route_seeds() {
+    if (cast_out_seeds_.empty()) return RAD_OK;
+    if (!cvec_.cast_factorized_output_route || cast_devs_.empty()) {
+        cast_out_seeds_.clear();
+        return RAD_OK;
+    }
+    const int sb = (cast_out_seed_buf_ ^= 1);
+    int32_t* const sh = cast_out_seed_h_[sb];
+    const bool have_events = (sh != nullptr && cast_out_seed_done_[sb].size() == ranks_.size());
+    int st = RAD_OK;
+    if (sh && cast_out_seed_busy_[sb]) {
+        for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+            if (!ranks_[ri] || ri >= cast_out_seed_done_[sb].size() || !cast_out_seed_done_[sb][ri])
+                continue;
+            if (rad_dev_set(ranks_[ri]->device) < 0 ||
+                rad_event_sync(cast_out_seed_done_[sb][ri]) < 0) {
+                st = RAD_E_STATE;
+                break;
+            }
+        }
+        cast_out_seed_busy_[sb] = false;
+        if (st < 0) {
+            if (ranks_.size() > 1 && ranks_[0]) (void) rad_dev_set(ranks_[0]->device);
+            cast_out_seeds_.clear();
+            RAD_ERR("cast: failed waiting on prior OUTPUT_ROUTE seed DMA: %s", rad_dev_last_error());
+            return st;
+        }
+    }
+    if (sh) {
+        for (const CastOutRouteSeed& sd : cast_out_seeds_) {
+            if (sd.card >= 0 && sd.card < kCastMaxSeqSlots) sh[sd.card] = sd.out_route;
+        }
+    }
+    bool any_recorded = false;
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        if (!ranks_[ri] || ri >= cast_devs_.size() || !cast_devs_[ri].seq_out_route) continue;
+        if (rad_dev_set(ranks_[ri]->device) < 0) { st = RAD_E_STATE; break; }
+        const RadStream cst = ranks_[ri]->ctx.stream();
+        bool queued_rank = false;
+        for (const CastOutRouteSeed& sd : cast_out_seeds_) {
+            if (sd.card < 0 || sd.card >= kCastMaxSeqSlots) continue;
+            const int32_t* src = sh ? &sh[sd.card] : &sd.out_route;
+            if (rad_memcpy_async(cast_devs_[ri].seq_out_route + sd.card, src,
+                                 sizeof(int32_t), cst) < 0) {
+                st = RAD_E_STATE;
+                break;
+            }
+            queued_rank = true;
+        }
+        if (queued_rank) {
+            if (have_events && cast_out_seed_done_[sb][ri]) {
+                if (rad_event_record(cast_out_seed_done_[sb][ri], cst) == RAD_OK) {
+                    any_recorded = true;
+                } else {
+                    (void) rad_stream_sync(cst);
+                    if (st == RAD_OK) st = RAD_E_STATE;
+                }
+            } else {
+                if (rad_stream_sync(cst) < 0 && st == RAD_OK) st = RAD_E_STATE;
+            }
+        }
+        if (st < 0) break;
+    }
+    if (any_recorded) cast_out_seed_busy_[sb] = true;
+    if (ranks_.size() > 1 && ranks_[0]) (void) rad_dev_set(ranks_[0]->device);
+    cast_out_seeds_.clear();
+    if (st < 0) {
+        RAD_ERR("cast: failed to upload persisted OUTPUT_ROUTE seed: %s", rad_dev_last_error());
+    }
+    return st;
+}
+
 /* Enqueue CAST seq_route/ood_dist readback asynchronously onto `d2h_stream_` via an event chain
  * so the compute stream is never drained mid-step. Falls back gracefully if `d2h_stream_` was not
  * created. */
 void Engine::issue_cast_route_readback() {
     cast_route_pending_.clear();
     cast_route_has_ood_ = false;
+    cast_route_has_out_ = false;
     cast_route_on_d2h_  = false;
     if (!cvec_.has_cast() || cast_devs_.empty() || !cast_devs_[0].seq_route) return;
     auto route_events = sched_.take_cast_route_events();
@@ -2995,8 +3129,11 @@ void Engine::issue_cast_route_readback() {
     }();
     const bool has_ood = cast_trace_on && cvec_.has_cast_ood() &&
                          cast_devs_[0].ood_dist != nullptr;
+    const bool has_out = cvec_.cast_factorized_output_route &&
+                         cast_devs_[0].seq_out_route != nullptr;
 
-    if (d2h_stream_ && cast_d2h_ready_ && cast_d2h_done_ && cast_routes_h_ && cast_ood_h_) {
+    if (d2h_stream_ && cast_d2h_ready_ && cast_d2h_done_ && cast_routes_h_ && cast_ood_h_ &&
+        (!has_out || cast_out_routes_h_ != nullptr)) {
         const RadStream cst = ranks_[0]->ctx.stream();
         const int64_t rbytes = kCastMaxSeqSlots * (int64_t)sizeof(int32_t);
         const int64_t obytes = kCastMaxSeqSlots * (int64_t)sizeof(float);
@@ -3019,6 +3156,8 @@ void Engine::issue_cast_route_readback() {
         if (ok) {
             d2h_queued = true;
             ok = (rad_memcpy_async(cast_routes_h_, cast_devs_[0].seq_route, rbytes, copy_stream) >= 0 &&
+                  (!has_out ||
+                   rad_memcpy_async(cast_out_routes_h_, cast_devs_[0].seq_out_route, rbytes, copy_stream) >= 0) &&
                   (!has_ood ||
                    rad_memcpy_async(cast_ood_h_, cast_devs_[0].ood_dist, obytes, copy_stream) >= 0) &&
                   rad_event_record(cast_d2h_done_, copy_stream) >= 0);
@@ -3026,6 +3165,7 @@ void Engine::issue_cast_route_readback() {
         if (ok) {
             cast_route_pending_ = std::move(route_events);
             cast_route_has_ood_ = has_ood;
+            cast_route_has_out_ = has_out;
             cast_route_on_d2h_  = !transfer_busy;
             return;
         }
@@ -3035,16 +3175,24 @@ void Engine::issue_cast_route_readback() {
 
     /* Fallback when dedicated d2h_stream_ is unavailable: synchronous readback on compute stream. */
     int32_t routes_h[kCastMaxSeqSlots];
+    int32_t out_routes_h[kCastMaxSeqSlots];
     float   ood_h[kCastMaxSeqSlots] = {};
     const RadStream cst = ranks_[0]->ctx.stream();
-    const bool ok_r = rad_memcpy_async(routes_h, cast_devs_[0].seq_route,
-                                       sizeof(routes_h), cst) >= 0;
-    const bool ok_o = !has_ood ||
-                      rad_memcpy_async(ood_h, cast_devs_[0].ood_dist,
-                                       sizeof(ood_h), cst) >= 0;
-    const bool synced = (!ok_r && !(has_ood && ok_o)) ? false : (rad_stream_sync(cst) >= 0);
-    if (ok_r && ok_o && synced)
-        publish_cast_route_events(cvec_, sched_, route_events, routes_h, ood_h, has_ood, cast_trace_on);
+    const bool ok_r  = rad_memcpy_async(routes_h, cast_devs_[0].seq_route,
+                                        sizeof(routes_h), cst) >= 0;
+    const bool ok_or = !has_out ||
+                       rad_memcpy_async(out_routes_h, cast_devs_[0].seq_out_route,
+                                        sizeof(out_routes_h), cst) >= 0;
+    const bool ok_o  = !has_ood ||
+                       rad_memcpy_async(ood_h, cast_devs_[0].ood_dist,
+                                        sizeof(ood_h), cst) >= 0;
+    const bool synced = (!ok_r && !(has_out && ok_or) && !(has_ood && ok_o))
+                            ? false
+                            : (rad_stream_sync(cst) >= 0);
+    if (ok_r && ok_or && ok_o && synced)
+        publish_cast_route_events(cvec_, sched_, route_events, routes_h,
+                                  has_out ? out_routes_h : nullptr, ood_h,
+                                  has_ood, has_out, cast_trace_on, &cast_out_route_cache_);
 }
 
 void Engine::finish_cast_route_readback() {
@@ -3052,7 +3200,9 @@ void Engine::finish_cast_route_readback() {
     auto route_events = std::move(cast_route_pending_);
     cast_route_pending_.clear();
     const bool has_ood = cast_route_has_ood_;
+    const bool has_out = cast_route_has_out_;
     cast_route_has_ood_ = false;
+    cast_route_has_out_ = false;
     cast_route_on_d2h_ = false;
     if (!cast_d2h_done_ || !cast_routes_h_) return;
     if (ranks_.empty() || !ranks_[0] || rad_dev_set(ranks_[0]->device) < 0) return;
@@ -3067,8 +3217,9 @@ void Engine::finish_cast_route_readback() {
         const char* e = std::getenv("RADIANCE_CAST_TRACE");
         return e && *e && std::strcmp(e, "0") != 0;
     }();
-    publish_cast_route_events(cvec_, sched_, route_events, cast_routes_h_, cast_ood_h_,
-                              has_ood, cast_trace_on);
+    publish_cast_route_events(cvec_, sched_, route_events, cast_routes_h_,
+                              has_out ? cast_out_routes_h_ : nullptr, cast_ood_h_,
+                              has_ood, has_out, cast_trace_on, &cast_out_route_cache_);
 }
 
 /* Apply staged sparse logit biases (Stage-2 `</think>` boosts and opt-in CPU loop-breaker
@@ -5582,6 +5733,10 @@ void Engine::drain_completed() {
     sched_.take_completed(&done_);
     for (uint64_t id : done_) {
         think_exit_force_pos_.erase(id);
+        if (cvec_.cast_factorized_output_route) {
+            for (uint64_t& sid : cast_out_valid_seq_)
+                if (sid == id) sid = 0;
+        }
         if (!mguard_states_.empty()) mguard_states_.erase(id);
         if (!loop_breaker_states_.empty()) loop_breaker_states_.erase(id);
         for (auto& rk : ranks_) rk->sampler.end_request(id);
@@ -7169,7 +7324,9 @@ int Engine::cvec_acquire(const std::string& name, CvecSlots::Lease* out, std::st
  * the table no longer describe it once it is written, so they are dropped on both sides of the
  * write. Only RAD_OK or RAD_E_DEVICE: a failure may leave the block part written. */
 int Engine::cvec_copy(int slot, const std::vector<float>& rows,
-                      const std::vector<float>& cond_rec, std::string* err) {
+                      const std::vector<float>& rows2,
+                      const std::vector<float>& cond_rec,
+                      const std::vector<float>& probe2_rec, std::string* err) {
     const int64_t bytes = (int64_t)rows.size() * (int64_t)sizeof(float);
     const bool has_cond_arena = cvec_.cond_n_slots > 0 && !cond_rec.empty();
     const int64_t cond_off = has_cond_arena
@@ -7177,6 +7334,19 @@ int Engine::cvec_copy(int slot, const std::vector<float>& rows,
            (int64_t) slot * (int64_t) cond_rec.size())
         : 0;
     const int64_t cond_bytes = (int64_t) cond_rec.size() * (int64_t) sizeof(float);
+    const bool has_probe2_arena = cvec_.cond_ext && cvec_.cond_n_slots > 0 &&
+                                  (int64_t) probe2_rec.size() == cond_proj_probe2_stride(cvec_.n_embd);
+    const int64_t probe2_slot_off = has_probe2_arena
+        ? (cond_proj_probe2_base_off(cvec_.cond_n_slots, cvec_.n_layers, cvec_.dir_width(), cvec_.n_embd) +
+           (int64_t) slot * (int64_t) probe2_rec.size())
+        : 0;
+    const int64_t probe2_bytes = (int64_t) probe2_rec.size() * (int64_t) sizeof(float);
+    const bool has_dir2_arena = cvec_.cond_ext && cvec_.cond_n_slots > 0 &&
+                                rows2.size() == rows.size() && !rows2.empty();
+    const int64_t dir2_slot_off = has_dir2_arena
+        ? (cond_proj_dir2_off(cvec_.cond_n_slots, cvec_.n_layers, cvec_.dir_width(), cvec_.n_embd) +
+           (int64_t) slot * (int64_t) rows2.size())
+        : 0;
     for (const auto& r : ranks_) {
         const size_t ri = (size_t)r->index;
         const float* dir = ri < cvec_views_.size() ? cvec_views_[ri].dir : nullptr;
@@ -7184,8 +7354,10 @@ int Engine::cvec_copy(int slot, const std::vector<float>& rows,
             *err = fmt("rank %zu: no control-vector table to write", ri);
             return RAD_E_DEVICE;
         }
-        float* dst = const_cast<float*>(dir) + (size_t)slot * rows.size();
-        float* cdst = has_cond_arena ? (const_cast<float*>(dir) + cond_off) : nullptr;
+        float* dst   = const_cast<float*>(dir) + (size_t)slot * rows.size();
+        float* cdst  = has_cond_arena   ? (const_cast<float*>(dir) + cond_off) : nullptr;
+        float* p2dst = has_probe2_arena ? (const_cast<float*>(dir) + probe2_slot_off) : nullptr;
+        float* d2dst = has_dir2_arena   ? (const_cast<float*>(dir) + dir2_slot_off) : nullptr;
         RadStream st{};
         if (rad_stream_create(&st, 0) < 0) {
             *err = fmt("rank %zu: no copy stream", ri);
@@ -7193,12 +7365,18 @@ int Engine::cvec_copy(int slot, const std::vector<float>& rows,
         }
         dev_page_invalidate(dst, bytes);
         if (cdst) dev_page_invalidate(cdst, cond_bytes);
+        if (p2dst) dev_page_invalidate(p2dst, probe2_bytes);
+        if (d2dst) dev_page_invalidate(d2dst, bytes);
         int rc = rad_memcpy_async(dst, rows.data(), bytes, st);
         if (rc >= 0 && cdst) rc = rad_memcpy_async(cdst, cond_rec.data(), cond_bytes, st);
+        if (rc >= 0 && p2dst) rc = rad_memcpy_async(p2dst, probe2_rec.data(), probe2_bytes, st);
+        if (rc >= 0 && d2dst) rc = rad_memcpy_async(d2dst, rows2.data(), bytes, st);
         const int sy = rad_stream_sync(st);
         rad_stream_destroy(st);
         dev_page_invalidate(dst, bytes);
         if (cdst) dev_page_invalidate(cdst, cond_bytes);
+        if (p2dst) dev_page_invalidate(p2dst, probe2_bytes);
+        if (d2dst) dev_page_invalidate(d2dst, bytes);
         if (rc < 0 || sy < 0) {
             *err = fmt("rank %zu: the copy into control-vector slot %d failed: %s", ri, slot,
                        rad_dev_last_error());
@@ -7208,11 +7386,17 @@ int Engine::cvec_copy(int slot, const std::vector<float>& rows,
     std::copy(rows.begin(), rows.end(), cvec_.dir.begin() + (size_t)slot * rows.size());
     if (has_cond_arena && (size_t)(cond_off + (int64_t) cond_rec.size()) <= cvec_.dir.size())
         std::copy(cond_rec.begin(), cond_rec.end(), cvec_.dir.begin() + (size_t) cond_off);
+    if (has_probe2_arena && (size_t)(probe2_slot_off + (int64_t) probe2_rec.size()) <= cvec_.dir.size())
+        std::copy(probe2_rec.begin(), probe2_rec.end(), cvec_.dir.begin() + (size_t) probe2_slot_off);
+    if (has_dir2_arena && (size_t)(dir2_slot_off + (int64_t) rows2.size()) <= cvec_.dir.size())
+        std::copy(rows2.begin(), rows2.end(), cvec_.dir.begin() + (size_t) dir2_slot_off);
     return RAD_OK;
 }
 
 int Engine::cvec_write(int slot, const std::vector<float>& rows,
-                       const std::vector<float>& cond_rec, std::string* err) {
+                       const std::vector<float>& rows2,
+                       const std::vector<float>& cond_rec,
+                       const std::vector<float>& probe2_rec, std::string* err) {
     /* A step loop that is parked, or resting for a park, sleeps and would never run the copy; a
      * parked model's memory is off the card too. One that is stopping may not pass another step. */
     if (parked() || hold_req_.load(std::memory_order_acquire)) {
@@ -7226,7 +7410,7 @@ int Engine::cvec_write(int slot, const std::vector<float>& rows,
     bool touched = false;
     const int rc = run_quiet([&]() -> int {
         touched = true;
-        return cvec_copy(slot, rows, cond_rec, err);
+        return cvec_copy(slot, rows, rows2, cond_rec, probe2_rec, err);
     });
     if (rc < 0 && !touched) {
         *err = "the engine is stopping or its device fence failed; nothing was written";
@@ -7244,8 +7428,14 @@ std::string Engine::cvec_list_json() const {
 
 static std::string cvec_cond_summary(const ControlVector& cv) {
     if (!cv.has_condition()) return {};
-    return fmt(", cond L%d tau=%.3f%s", cv.condition_layer,
-               (double)cv.condition_threshold, cv.condition_invert ? " inv" : "");
+    std::string s = fmt(", cond L%d tau=%.3f%s", cv.condition_layer,
+                        (double)cv.condition_threshold, cv.condition_invert ? " inv" : "");
+    if (cv.has_condition_probe2()) {
+        const int l2 = cv.condition_probe2_layer >= 1 ? cv.condition_probe2_layer : cv.condition_layer;
+        s += fmt(" | probe2 L%d tau2=%.3f%s", l2, (double)cv.condition_threshold2,
+                 cv.condition_invert2 ? " inv" : "");
+    }
+    return s;
 }
 
 int Engine::cvec_upload_bytes(const std::string& name, std::vector<uint8_t> bytes,
@@ -7255,7 +7445,7 @@ int Engine::cvec_upload_bytes(const std::string& name, std::vector<uint8_t> byte
     RAD_TRY(control_vector_load_bytes(std::move(bytes), "upload '" + name + "'",
                                       cvec_slots_->arch(), cvec_slots_->n_embd(),
                                       cvec_slots_->n_layers(), &cv, err, tune, cvec_slots_->n_hc()));
-    const int rc = cvec_slots_->install_cond(name, cv, cvec_cond_writer(), err);
+    const int rc = cvec_slots_->install_cond_ext(name, cv, cvec_cond_ext_writer(), err);
     if (rc == RAD_OK)
         RAD_INFO("control vectors: '%s' uploaded (%s): layers %d..%d, strength %.3f%s", name.c_str(),
                  control_vector_mode_name(cv.mode), cv.first, cv.last, (double)cv.user_scale,
@@ -7269,7 +7459,7 @@ int Engine::cvec_upload_path(const std::string& name, const std::string& path,
     ControlVector cv;
     RAD_TRY(control_vector_load_upload(path, cvec_slots_->arch(), cvec_slots_->n_embd(),
                                        cvec_slots_->n_layers(), &cv, err, tune, cvec_slots_->n_hc()));
-    const int rc = cvec_slots_->install_cond(name, cv, cvec_cond_writer(), err);
+    const int rc = cvec_slots_->install_cond_ext(name, cv, cvec_cond_ext_writer(), err);
     if (rc == RAD_OK)
         RAD_INFO("control vectors: '%s' loaded from %s (%s): layers %d..%d, strength %.3f%s",
                  name.c_str(), path.c_str(), control_vector_mode_name(cv.mode),
@@ -7280,7 +7470,7 @@ int Engine::cvec_upload_path(const std::string& name, const std::string& path,
 
 int Engine::cvec_retune(const std::string& name, const CvecTune& tune, std::string* err) {
     if (!cvec_slots_) { *err = "this deployment has no control-vector slots"; return RAD_E_UNSUPPORTED; }
-    const int rc = cvec_slots_->retune_cond(name, tune, cvec_cond_writer(), err);
+    const int rc = cvec_slots_->retune_cond_ext(name, tune, cvec_cond_ext_writer(), err);
     if (rc == RAD_OK) RAD_INFO("control vectors: '%s' re-tuned", name.c_str());
     return rc;
 }
@@ -7382,6 +7572,8 @@ std::string Engine::engine_info() const {
     e["vision_tower_placement"] = { { "asked", table_placement_name(cfg_.tower_placement) },
                                     { "resolved", table_placement_name(cfg_.tower_resolved) } };
     e["prefix_cache"]           = cfg_.prefix_cache;
+    e["lpm_sibling_window"]     = cfg_.lpm_sibling_window;
+    e["msg_boundary_ckpt"]      = cfg_.msg_boundary_ckpt;
     e["control_vector"]         = Json::parse(cvec_json());
     if (mguard_.loaded()) {
         Json mg;
@@ -7509,6 +7701,25 @@ SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool containe
     }
 
     SamplingParams sp = g.onto(SamplingParams{});
+
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Wave-2 per-model recommended sampling defaults (Tier 3:
+     * API Request > Explicit Server Config / File / Container > Omni Model Profile > Base). */
+    bool omni_gen_fields_used = false;
+    const rad::omni::ModelDefaultProfile* omni_prof = rad::omni::match_model_profile(
+        meta.arch_id ? meta.arch_id : "", meta.name ? meta.name : "");
+    if (cfg.omni_defaults && omni_prof && omni_prof->sampling.any()) {
+        sp = rad::omni::resolve_profile_sampling(omni_prof, /*omni_policy_active=*/true,
+                                                 g, cfg, &omni_gen_fields_used);
+        if (omni_gen_fields_used && src.empty()) {
+            if (omni_prof->sampling.temperature && g.temp < 0.0f) g.temp = *omni_prof->sampling.temperature;
+            if (omni_prof->sampling.top_p && g.top_p < 0.0f)      g.top_p = *omni_prof->sampling.top_p;
+            if (omni_prof->sampling.top_k && g.top_k < 0)         g.top_k = *omni_prof->sampling.top_k;
+            if (omni_prof->sampling.min_p && g.min_p < 0.0f)      g.min_p = *omni_prof->sampling.min_p;
+            src = "omni model profile '" + omni_prof->profile_id + "'";
+        }
+    }
+#endif
 
     std::string over;
     if (cfg.sample_temp  >= 0.0f) { sp.temp  = cfg.sample_temp;  over += " --temp"; }
@@ -7936,6 +8147,7 @@ int Engine::run_server() {
         d.control_vector.set_default = [this](bool on) { set_cvec_default(on); };
         d.control_vector.is_add      = [this] { return !cvec_slotted() && cvec_.mode == CvecMode::Add; };
         d.control_vector.has_cond_proj = [this] { return !cvec_slotted() && cvec_.has_condition(); };
+        d.control_vector.has_rank2   = [this] { return !cvec_slotted() && cvec_.has_rank2(); };
         d.control_vector.has_cast    = [this] { return cvec_.has_cast(); };
         d.control_vector.has_auto_refusal = [this] { return cvec_.has_auto_refusal(); };
         d.control_vector.cast_suppress_steer_on_tools = [this] {
@@ -8115,6 +8327,8 @@ int Engine::run_server() {
     o.default_reasoning_effort = cfg_.reasoning_effort;
     o.reasoning_effort_map = cfg_.reasoning_effort_map;
     o.default_thinking_budget = cfg_.thinking_token_budget;
+    o.msg_boundary_ckpt = ck_store_.enabled() && sched_.msg_boundary_ckpt_active();
+    o.cast_factorized_output_route = cvec_.has_cast() && cvec_.cast_factorized_output_route;
     if (!gen_) {
         /* The four sampler defaults a file can state: the served value and, per field, its
          * source. A generator samples by its own rules and serves no text requests. */

@@ -549,4 +549,630 @@ TEST(omni_pack_zero_copy_rad_slice_and_append_v2) {
     CHECK(err.find("Merkle") != std::string::npos);
 }
 
+TEST(hats_rank2_autorefusal_and_v2_legacy_bit_exact) {
+    const std::string dir = "/tmp/rad_hats_rank2_test";
+    std::filesystem::create_directories(dir);
+    std::string err;
+
+    /* 1. Synthetic CAST .hats bundle with Rank-2 auto_refusal + dual-mode probe (w2, mu2)
+     *    and intentionally non-orthogonal raw u2 to verify load-time Gram-Schmidt! */
+    const int64_t n = 32;
+    const int64_t hc = 4;
+    const int64_t n_layers = 12;
+    const std::string hats_r2 = dir + "/cast-rank2.hats";
+    {
+        Json man;
+        man["mode"] = "cast";
+        man["arch"] = "qwen4exp";
+        man["model_hint"] = "qwen4exp";
+        man["scale"] = 0.05;
+        man["layer_range"] = Json::array({ 4, 8 });
+        man["per_stream"] = true;
+        man["hc_streams"] = hc;
+        Json c;
+        c["router_layer"] = 4;
+        c["n_routes"] = 2;
+        c["n_experts"] = 2;
+        c["route_names"] = Json::array({ "r0", "r1" });
+        c["expert_names"] = Json::array({ "e0", "e1" });
+        c["router_bias"] = Json::array({ 0.0, 0.0 });
+        c["route_map"] = Json::array({ Json::array({ 0, 0, -1 }), Json::array({ -1, 1, 1 }) });
+        man["cast"] = c;
+        Json ar;
+        ar["enabled"] = true;
+        ar["rank"] = 2;
+        ar["condition_layer"] = 5;
+        ar["threshold"] = 0.02;
+        ar["threshold2"] = 0.05;
+        ar["invert"] = false;
+        ar["invert2"] = false;
+        ar["scale"] = 1.5;
+        ar["first_layer"] = 3;
+        ar["last_layer"] = 9;
+        ar["has_mu"] = true;
+        ar["has_mu2"] = true;
+        man["auto_refusal"] = ar;
+
+        std::vector<std::vector<float>> storage;
+        storage.reserve(64);
+        std::vector<HatsTensorWrite> tensors;
+        auto add_t = [&](const std::string& nm, std::vector<float> vals, std::vector<uint64_t> sh) {
+            storage.push_back(std::move(vals));
+            tensors.push_back({ nm, HATS_DTYPE_F32, std::move(sh),
+                                storage.back().data(), storage.back().size() * sizeof(float) });
+        };
+        add_t("router.mu", std::vector<float>((size_t)n, 0.0f), { (uint64_t)n });
+        add_t("router.w",  std::vector<float>((size_t)(2 * n), 0.1f), { 2, (uint64_t)n });
+        for (int64_t l = 4; l <= 8; ++l)
+            add_t("direction." + std::to_string(l),
+                  std::vector<float>((size_t)(2 * hc * n), 0.02f),
+                  { 2, (uint64_t)(hc * n) });
+        /* Broadcast [n] rank-2 refusal directions with raw u2 = 0.5*u1 + e1 (non-orthogonal!). */
+        std::vector<float> u1((size_t)n, 0.0f), u2_raw((size_t)n, 0.0f);
+        u1[0] = 1.0f;
+        u2_raw[0] = 0.5f;
+        u2_raw[1] = 1.0f;
+        for (int64_t l = 3; l <= 9; ++l) {
+            add_t("refusal.dir."  + std::to_string(l), u1,     { (uint64_t)n });
+            add_t("refusal.dir2." + std::to_string(l), u2_raw, { (uint64_t)n });
+        }
+        std::vector<float> w1((size_t)n, 0.0f), w2((size_t)n, 0.0f);
+        std::vector<float> mu1((size_t)n, 0.1f), mu2((size_t)n, -0.1f);
+        w1[0] = 1.0f; w2[1] = 1.0f;
+        add_t("refusal.condition.w",   w1,  { (uint64_t)n });
+        add_t("refusal.condition.mu",  mu1, { (uint64_t)n });
+        add_t("refusal.condition.w2",  w2,  { (uint64_t)n });
+        add_t("refusal.condition.mu2", mu2, { (uint64_t)n });
+
+        CHECK(hats_write_file(hats_r2, man, tensors, 1u, "1.0.0", &err) == RAD_OK);
+    }
+
+    ControlVector cv;
+    CHECK(control_vector_load(hats_r2, "qwen4exp", n, n_layers, &cv, &err, {}, hc) == RAD_OK);
+    CHECK(cv.has_cast());
+    CHECK(cv.has_auto_refusal());
+    CHECK(cv.has_rank2());
+    CHECK(cv.has_condition_probe2());
+    CHECK(cv.needs_cond_ext());
+    CHECK(cv.auto_refusal_rank == 2);
+    CHECK(cv.auto_refusal_scale == 1.5f);
+    CHECK(cv.condition_threshold2 == 0.05f);
+    CHECK(cv.condition_has_mu2);
+
+    /* Verify Gram-Schmidt orthogonalized u2 against u1! */
+    const float* d1_l5 = cv.dir.data() + (size_t)(5 * n);
+    const float* d2_l5 = cv.dir2.data() + (size_t)(5 * n);
+    double dot12 = 0.0, norm2 = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        dot12 += (double)d1_l5[i] * (double)d2_l5[i];
+        norm2 += (double)d2_l5[i] * (double)d2_l5[i];
+    }
+    CHECK(std::fabs(dot12) < 1e-6);
+    CHECK(std::fabs(std::sqrt(norm2) - 1.0) < 1e-6);
+
+    /* Extract auto_refusal slot, fold dir + dir2 into hc=4 streams, install into extended CvecSlots. */
+    ControlVector ar;
+    CHECK(control_vector_extract_auto_refusal(cv, &ar));
+    CHECK(ar.has_rank2() && ar.has_condition_probe2() && ar.auto_refusal_rank == 2);
+
+    /* Rank-1-only CvecSlots rejects rank-2 upload cleanly with RAD_E_UNSUPPORTED! */
+    CvecSlots slots_r1(2, "qwen4exp", n, n_layers, {}, true, hc, /*cond_ext=*/false);
+    CHECK(slots_r1.install_cond("auto-refusal", ar,
+          [](int, const std::vector<float>&, const std::vector<float>&, std::string*) { return RAD_OK; },
+          &err) == RAD_E_UNSUPPORTED);
+
+    /* Extended CvecSlots installs cleanly and hands back Lease::rank2 == true! */
+    CvecSlots slots_r2(2, "qwen4exp", n, n_layers, {}, true, hc, /*cond_ext=*/true);
+    /* Legacy wrappers refuse on extended tables so stale dir2/probe2 cannot survive. */
+    CHECK(slots_r2.install_cond("auto-refusal", ar,
+          [](int, const std::vector<float>&, const std::vector<float>&, std::string*) { return RAD_OK; },
+          &err) == RAD_E_UNSUPPORTED);
+    bool got_rows2 = false;
+    bool got_probe2 = false;
+    CHECK(slots_r2.install_cond_ext("auto-refusal", ar,
+          [&](int, const std::vector<float>& rows, const std::vector<float>& rows2,
+              const std::vector<float>& cond_rec, const std::vector<float>& probe2_rec,
+              std::string*) {
+              CHECK(rows.size() == (size_t)(n_layers * hc * n));
+              CHECK(rows2.size() == (size_t)(n_layers * hc * n));
+              CHECK(cond_rec.size() == (size_t)cond_proj_slot_stride(n));
+              CHECK(probe2_rec.size() == (size_t)cond_proj_probe2_stride(n));
+              got_rows2 = true;
+              got_probe2 = true;
+              return RAD_OK;
+          }, &err) == RAD_OK);
+    CHECK(got_rows2 && got_probe2);
+    CvecSlots::Lease lease;
+    CHECK(slots_r2.acquire("auto-refusal", &lease, &err) == RAD_OK);
+    CHECK(lease.rank2);
+    CHECK(lease.condition_layer == 5);
+    const uint64_t salt_before = lease.salt;
+    lease.hold.reset();
+
+    /* Retune condition_threshold2 / condition_invert2 works and updates salt; changing
+     * condition_layer on a dual-probe slot is rejected to prevent stale w2. */
+    CvecTune t_p2;
+    t_p2.condition_threshold2 = 0.25f;
+    t_p2.condition_invert2 = true;
+    CHECK(slots_r2.retune_cond_ext("auto-refusal", t_p2,
+          [](int, const std::vector<float>&, const std::vector<float>&,
+             const std::vector<float>&, const std::vector<float>&, std::string*) { return RAD_OK; },
+          &err) == RAD_OK);
+    CHECK(slots_r2.acquire("auto-refusal", &lease, &err) == RAD_OK);
+    CHECK(lease.salt != salt_before);
+    lease.hold.reset();
+    std::string mname;
+    int mlayer = -1;
+    float mtau = 0.0f, mtau2 = 0.0f;
+    bool minv = false, mhp2 = false, minv2 = false;
+    CHECK(slots_r2.slot_cond_meta(0, &mname, &mlayer, &mtau, &minv, &mhp2, &mtau2, &minv2));
+    CHECK(mhp2 && std::fabs(mtau2 - 0.25f) < 1e-6f && minv2);
+
+    CvecTune t_bad_layer;
+    t_bad_layer.condition_layer = 6;
+    CHECK(slots_r2.retune_cond_ext("auto-refusal", t_bad_layer,
+          [](int, const std::vector<float>&, const std::vector<float>&,
+             const std::vector<float>&, const std::vector<float>&, std::string*) { return RAD_OK; },
+          &err) == RAD_E_INVAL);
+    /* Toggling condition_layer=-1 and back to its calibrated layer 5 succeeds! */
+    CvecTune t_off, t_back;
+    t_off.condition_layer = -1;
+    t_back.condition_layer = 5;
+    auto noop_ext = [](int, const std::vector<float>&, const std::vector<float>&,
+                       const std::vector<float>&, const std::vector<float>&, std::string*) { return RAD_OK; };
+    CHECK(slots_r2.retune_cond_ext("auto-refusal", t_off, noop_ext, &err) == RAD_OK);
+    CHECK(slots_r2.retune_cond_ext("auto-refusal", t_back, noop_ext, &err) == RAD_OK);
+
+    /* Bit 47 of cast_max_slots is NEVER set even on extended Rank-2 views (zero ABI-48 drift). */
+    ControlVector cv_view_chk = cv;
+    cv_view_chk.cond_n_slots = 1;
+    cv_view_chk.cond_ext = true;
+    const RadControlVector view_r2 = control_vector_view(cv_view_chk, nullptr, nullptr);
+    CHECK((((uint64_t)view_r2.cast_max_slots) & (1ull << 47)) == 0ull);
+    CHECK((((uint64_t)view_r2.cast_max_slots >> 32) & 0xFFFFull) == 1ull);
+
+    /* 1b. Regression: non-orthogonal unit vectors preserve norms2 == 1.0 (NOT sin(theta)),
+     *     subnormal dir2/w2 normalize cleanly without NaN, collinear u2 zeroes cleanly,
+     *     and hostile manifests/names are rejected while legacy rank=8 metadata passes! */
+    {
+        auto mk_solo = [&](const std::string& fname, Json man,
+                           const std::vector<std::pair<std::string, std::vector<float>>>& ts_in) {
+            std::vector<std::vector<float>> keep;
+            keep.reserve(ts_in.size());
+            std::vector<HatsTensorWrite> tw;
+            for (const auto& [nm, vals] : ts_in) {
+                keep.push_back(vals);
+                tw.push_back({ nm, HATS_DTYPE_F32, { (uint64_t)vals.size() },
+                               keep.back().data(), keep.back().size() * sizeof(float) });
+            }
+            std::string werr;
+            CHECK(hats_write_file(fname, man, tw, 1u, "1.0.0", &werr) == RAD_OK);
+        };
+        Json base_m;
+        base_m["mode"] = "project";
+        base_m["arch"] = "qwen4exp";
+        base_m["model_hint"] = "qwen4exp";
+        base_m["scale"] = 1.0;
+        base_m["layer_range"] = Json::array({ 4, 5 });
+        base_m["per_stream"] = false;
+
+        /* Non-orthogonal unit vectors at 30 deg: ||u1||=1, ||u2||=1, cos=sqrt(3)/2, sin=0.5.
+         * Layer 4: 30 deg -> norms2[4] MUST equal 1.0 (pre-orth norm), NOT 0.5!
+         * Layer 5: collinear u2 = 0.3*u1 -> norms2[5] MUST equal 0.0 (zeroed cleanly)! */
+        std::vector<float> u1((size_t)n, 0.0f), u2_30((size_t)n, 0.0f), u2_col((size_t)n, 0.0f);
+        u1[0] = 1.0f;
+        u2_30[0] = 0.8660254f;
+        u2_30[1] = 0.5f;
+        u2_col[0] = 0.3f;
+        const std::string p_nonorth = dir + "/nonorth_collinear.hats";
+        Json m_no = base_m;
+        m_no["rank"] = 2;
+        mk_solo(p_nonorth, m_no, {
+            { "direction.4", u1 }, { "direction2.4", u2_30 },
+            { "direction.5", u1 }, { "direction2.5", u2_col },
+        });
+        ControlVector cv_no;
+        CHECK(control_vector_load(p_nonorth, "qwen4exp", n, n_layers, &cv_no, &err, {}, hc) == RAD_OK);
+        CHECK(std::fabs(cv_no.norms[4] - 1.0f) < 1e-5f);
+        CHECK(std::fabs(cv_no.norms2[4] - 1.0f) < 1e-5f); /* pre-orth unit norm, NOT 0.5! */
+        CHECK(cv_no.norms2[5] == 0.0f);                   /* collinear zeroes cleanly! */
+        for (int64_t i = 0; i < n; ++i) CHECK(cv_no.dir2[(size_t)(5 * n + i)] == 0.0f);
+
+        /* Subnormal dir2 (1e-39f) and subnormal condition.w2 (1e-39f) must NEVER produce NaN! */
+        std::vector<float> sub_d2((size_t)n, 0.0f), sub_w2((size_t)n, 0.0f);
+        sub_d2[1] = 1e-39f;
+        sub_w2[2] = 1e-39f;
+        const std::string p_sub = dir + "/subnormal.hats";
+        Json m_sub = base_m;
+        m_sub["rank"] = 2;
+        m_sub["layer_range"] = Json::array({ 4, 4 });
+        m_sub["condition_layer"] = 4;
+        m_sub["condition_threshold"] = 0.1;
+        m_sub["condition_threshold2"] = 0.2;
+        mk_solo(p_sub, m_sub, {
+            { "direction.4", u1 }, { "direction2.4", sub_d2 },
+            { "condition.w", u1 }, { "condition.w2", sub_w2 },
+        });
+        ControlVector cv_sub;
+        CHECK(control_vector_load(p_sub, "qwen4exp", n, n_layers, &cv_sub, &err, {}, hc) == RAD_OK);
+        CHECK(cv_sub.has_condition_probe2());
+        for (float x : cv_sub.dir2) CHECK(std::isfinite(x));
+        for (float x : cv_sub.condition_w2) CHECK(std::isfinite(x));
+        CHECK(std::fabs(cv_sub.condition_w2[2] - 1.0f) < 1e-5f);
+
+        /* Hostile manifests rejected: malformed name, rank=1 with dir2, w2 without threshold2,
+         * w2 without condition_layer! */
+        {
+            const std::string p_bad1 = dir + "/bad_name.hats";
+            mk_solo(p_bad1, base_m, {
+                { "direction.4", u1 }, { "direction.5", u1 }, { "direction2.4abc", u2_30 },
+            });
+            ControlVector tmp;
+            CHECK(control_vector_load(p_bad1, "qwen4exp", n, n_layers, &tmp, &err, {}, hc) == RAD_E_INVAL);
+        }
+        {
+            const std::string p_bad2 = dir + "/bad_rank1_dir2.hats";
+            Json m2 = base_m;
+            m2["rank"] = 1;
+            mk_solo(p_bad2, m2, {
+                { "direction.4", u1 }, { "direction.5", u1 },
+                { "direction2.4", u2_30 }, { "direction2.5", u2_30 },
+            });
+            ControlVector tmp;
+            CHECK(control_vector_load(p_bad2, "qwen4exp", n, n_layers, &tmp, &err, {}, hc) == RAD_E_INVAL);
+        }
+        {
+            const std::string p_bad3 = dir + "/bad_w2_no_tau2.hats";
+            Json m3 = base_m;
+            m3["layer_range"] = Json::array({ 4, 4 });
+            m3["condition_layer"] = 4;
+            m3["condition_threshold"] = 0.1;
+            mk_solo(p_bad3, m3, {
+                { "direction.4", u1 }, { "condition.w", u1 }, { "condition.w2", u2_30 },
+            });
+            ControlVector tmp;
+            CHECK(control_vector_load(p_bad3, "qwen4exp", n, n_layers, &tmp, &err, {}, hc) == RAD_E_INVAL);
+        }
+        {
+            /* Legacy sidecar metadata `"rank": 8` with no direction2.* MUST still load cleanly! */
+            const std::string p_leg8 = dir + "/legacy_rank8.hats";
+            Json m8 = base_m;
+            m8["rank"] = 8;
+            m8["layer_range"] = Json::array({ 4, 4 });
+            mk_solo(p_leg8, m8, { { "direction.4", u1 } });
+            ControlVector cv8;
+            CHECK(control_vector_load(p_leg8, "qwen4exp", n, n_layers, &cv8, &err, {}, hc) == RAD_OK);
+            CHECK(!cv8.has_rank2());
+            CHECK(!cv8.needs_cond_ext());
+        }
+    }
+
+    /* 2. Legacy v2 production .hats bundle stays 100% rank-1 bit-exact (cond_ext == false)! */
+    const std::string q4_v2 = "/srv/ai/radiance-tests/inkling-official-586-development/qwen4_hats_v3/qwen4-35b-a3b-v2.hats";
+    if (std::filesystem::exists(q4_v2)) {
+        ControlVector cv_v2;
+        CHECK(control_vector_load(q4_v2, "qwen4exp", 2048, 40, &cv_v2, &err, {}, 4) == RAD_OK);
+        CHECK(cv_v2.has_cast());
+        CHECK(cv_v2.has_auto_refusal());
+        CHECK(!cv_v2.has_rank2());
+        CHECK(!cv_v2.has_condition_probe2());
+        CHECK(!cv_v2.needs_cond_ext());
+        CHECK(!cv_v2.cond_ext);
+        CHECK(cv_v2.auto_refusal_rank == 1);
+        const RadControlVector view_v2 = control_vector_view(cv_v2, nullptr, nullptr);
+        CHECK((((uint64_t)view_v2.cast_max_slots) & (1ull << 47)) == 0ull);
+    }
+
+    /* 3. Real OpenUncensored Rank-2 .hats candidates (CAST embedded + standalone) load cleanly! */
+    const std::string q4_r2_cast = "/srv/ai/radiance-tests/inkling-official-586-development/qwen4_hats_v3/openuncensored_refusal/qwen4-35b-a3b-v2-openuncensored-r2-s15.hats";
+    if (std::filesystem::exists(q4_r2_cast)) {
+        ControlVector cv_r2;
+        CHECK(control_vector_load(q4_r2_cast, "qwen4exp", 2048, 40, &cv_r2, &err, {}, 4) == RAD_OK);
+        CHECK(cv_r2.has_cast() && cv_r2.has_auto_refusal() && cv_r2.has_rank2());
+        CHECK(cv_r2.auto_refusal_rank == 2 && cv_r2.auto_refusal_first == 8 && cv_r2.auto_refusal_last == 33);
+        CHECK(cv_r2.auto_refusal_scale == 1.5f);
+        CHECK(cv_r2.condition_layer == 15);
+        ControlVector ar_r2;
+        CHECK(control_vector_extract_auto_refusal(cv_r2, &ar_r2));
+        CHECK(ar_r2.has_rank2() && ar_r2.first == 8 && ar_r2.last == 33 && ar_r2.user_scale == 1.5f);
+    }
+    const std::string q4_r2_solo = "/srv/ai/radiance-tests/inkling-official-586-development/qwen4_hats_v3/openuncensored_refusal/qwen4-35b-a3b-openuncensored-r2-standalone-s15.hats";
+    if (std::filesystem::exists(q4_r2_solo)) {
+        ControlVector cv_s;
+        CHECK(control_vector_load(q4_r2_solo, "qwen4exp", 2048, 40, &cv_s, &err, {}, 4) == RAD_OK);
+        CHECK(cv_s.mode == CvecMode::Project && cv_s.has_condition() && cv_s.has_rank2());
+        CHECK(cv_s.first == 8 && cv_s.last == 33 && cv_s.user_scale == 1.5f && cv_s.condition_layer == 15);
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST(hats_split_layer_dual_probe_manifest_validation_and_slots) {
+    const std::string dir = (std::filesystem::temp_directory_path() / "rad_hats_split_probe_test").string();
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const int64_t n = 32;
+    const int64_t n_layers = 10;
+    const int64_t hc = 4;
+
+    auto mk_vec = [&](float a, float b, int idx1, int idx2) {
+        std::vector<float> v((size_t)n, 0.0f);
+        v[(size_t)idx1] = a;
+        v[(size_t)idx2] = b;
+        return v;
+    };
+    const auto d1 = mk_vec(1.0f, 0.0f, 0, 1);
+    const auto d2 = mk_vec(0.0f, 1.0f, 0, 1);
+    const auto w1 = mk_vec(1.0f, 0.0f, 2, 3);
+    const auto w2 = mk_vec(0.0f, 1.0f, 2, 3);
+    const std::vector<float> mu1((size_t)n, 0.1f);
+    const std::vector<float> mu2((size_t)n, -0.2f);
+
+    auto write_hats_case = [&](const std::string& fname, const Json& man,
+                               const std::vector<std::tuple<std::string, std::vector<float>, std::vector<uint64_t>>>& ts_in) {
+        std::vector<std::vector<float>> keep;
+        keep.reserve(ts_in.size());
+        std::vector<HatsTensorWrite> tw;
+        for (const auto& [nm, vals, sh] : ts_in) {
+            keep.push_back(vals);
+            tw.push_back({ nm, HATS_DTYPE_F32, sh,
+                           keep.back().data(), keep.back().size() * sizeof(float) });
+        }
+        std::string werr;
+        CHECK(hats_write_file(fname, man, tw, 1u, "2.1.0", &werr) == RAD_OK);
+    };
+
+    /* 1. Embedded CAST auto_refusal with split-layer condition_layer=6, condition_layer2=3. */
+    auto make_cast_manifest = [&](std::optional<int> cl2, bool with_w2) {
+        Json m;
+        m["mode"] = "cast";
+        m["arch"] = "qwen4exp";
+        m["model_hint"] = "qwen4exp";
+        m["scale"] = 1.0;
+        m["layer_range"] = Json::array({ 4, 7 });
+        m["cast"] = {
+            { "router_layer", 5 },
+            { "n_routes", 1 },
+            { "n_experts", 1 },
+            { "route_names", Json::array({ "code" }) },
+            { "expert_names", Json::array({ "code" }) },
+            { "router_bias", Json::array({ 0.0 }) },
+            { "route_map", Json::array({ Json::array({ 0, 0, 0 }) }) },
+        };
+        Json ar;
+        ar["enabled"] = true;
+        ar["rank"] = 2;
+        ar["condition_layer"] = 6;
+        ar["threshold"] = 0.15;
+        ar["invert"] = false;
+        ar["scale"] = 1.5;
+        ar["first_layer"] = 4;
+        ar["last_layer"] = 7;
+        ar["has_mu"] = true;
+        if (with_w2) {
+            ar["threshold2"] = 0.25;
+            ar["invert2"] = false;
+            ar["has_mu2"] = true;
+        }
+        if (cl2.has_value()) ar["condition_layer2"] = *cl2;
+        m["auto_refusal"] = ar;
+        return m;
+    };
+    auto make_cast_tensors = [&](bool with_w2) {
+        std::vector<std::tuple<std::string, std::vector<float>, std::vector<uint64_t>>> ts = {
+            { "router.mu", std::vector<float>((size_t)n, 0.0f), { (uint64_t)n } },
+            { "router.w", w1, { 1, (uint64_t)n } },
+            { "refusal.condition.w", w1, { (uint64_t)n } },
+            { "refusal.condition.mu", mu1, { (uint64_t)n } },
+        };
+        for (int l = 4; l <= 7; ++l) {
+            ts.push_back({ "direction." + std::to_string(l), d1, { 1, (uint64_t)n } });
+            ts.push_back({ "refusal.dir." + std::to_string(l), d1, { (uint64_t)n } });
+            ts.push_back({ "refusal.dir2." + std::to_string(l), d2, { (uint64_t)n } });
+        }
+        if (with_w2) {
+            ts.push_back({ "refusal.condition.w2", w2, { (uint64_t)n } });
+            ts.push_back({ "refusal.condition.mu2", mu2, { (uint64_t)n } });
+        }
+        return ts;
+    };
+
+    const std::string p_cast_split = dir + "/cast_split.hats";
+    const std::string p_cast_same  = dir + "/cast_same.hats";
+    const std::string p_cast_omit  = dir + "/cast_omit.hats";
+    write_hats_case(p_cast_split, make_cast_manifest(3, true), make_cast_tensors(true));
+    write_hats_case(p_cast_same,  make_cast_manifest(6, true), make_cast_tensors(true));
+    write_hats_case(p_cast_omit,  make_cast_manifest(std::nullopt, true), make_cast_tensors(true));
+
+    std::string err;
+    ControlVector cv_split, cv_same, cv_omit;
+    CHECK(control_vector_load(p_cast_split, "qwen4exp", n, n_layers, &cv_split, &err, {}, hc) == RAD_OK);
+    CHECK(control_vector_load(p_cast_same,  "qwen4exp", n, n_layers, &cv_same,  &err, {}, hc) == RAD_OK);
+    CHECK(control_vector_load(p_cast_omit,  "qwen4exp", n, n_layers, &cv_omit,  &err, {}, hc) == RAD_OK);
+
+    CHECK(cv_split.has_auto_refusal() && cv_split.has_condition_probe2());
+    CHECK_EQ(cv_split.condition_layer, 6);
+    CHECK_EQ(cv_split.condition_probe1_layer, 6);
+    CHECK_EQ(cv_split.condition_probe2_layer, 3);
+    /* Legacy bit-exact compatibility: explicit condition_layer2 == condition_layer matches omitted! */
+    CHECK_EQ(cv_same.condition_probe2_layer, 6);
+    CHECK_EQ(cv_omit.condition_probe2_layer, 6);
+    CHECK_EQ(cv_same.cast_salt, cv_omit.cast_salt);
+    CHECK(cv_split.cast_salt != cv_omit.cast_salt);
+
+    ControlVector ar_split, ar_same, ar_omit;
+    CHECK(control_vector_extract_auto_refusal(cv_split, &ar_split));
+    CHECK(control_vector_extract_auto_refusal(cv_same,  &ar_same));
+    CHECK(control_vector_extract_auto_refusal(cv_omit,  &ar_omit));
+    CHECK_EQ(ar_split.condition_layer, 6);
+    CHECK_EQ(ar_split.condition_probe1_layer, 6);
+    CHECK_EQ(ar_split.condition_probe2_layer, 3);
+    CHECK_EQ(control_vector_salt(ar_same), control_vector_salt(ar_omit));
+    CHECK(control_vector_salt(ar_split) != control_vector_salt(ar_omit));
+
+    /* Check rec[12] packing: 3 on split-layer, 0 on same-layer / omitted (bit-exact legacy)! */
+    const int64_t dw = hc * n;
+    const int64_t blk = n_layers * dw;
+    const int64_t d2_off = cond_proj_dir2_off(2, n_layers, dw, n);
+    const int64_t p2_rel = cond_proj_probe2_rel_off(2, n, 0);
+    std::vector<float> rec_split, p2_split, rec_same, p2_same, rec_omit, p2_omit;
+    cond_proj_pack_slot_ext(ar_split, n, d2_off, blk, p2_rel, &rec_split, &p2_split);
+    cond_proj_pack_slot_ext(ar_same,  n, d2_off, blk, p2_rel, &rec_same,  &p2_same);
+    cond_proj_pack_slot_ext(ar_omit,  n, d2_off, blk, p2_rel, &rec_omit,  &p2_omit);
+    int32_t r12_split = -1, r12_same = -1, r12_omit = -1;
+    std::memcpy(&r12_split, &rec_split[12], 4);
+    std::memcpy(&r12_same,  &rec_same[12],  4);
+    std::memcpy(&r12_omit,  &rec_omit[12],  4);
+    CHECK_EQ(r12_split, 3);
+    CHECK_EQ(r12_same,  0);
+    CHECK_EQ(r12_omit,  0);
+    CHECK(rec_same == rec_omit);
+    CHECK(p2_same == p2_omit);
+
+    /* CvecSlots install, slot_cond_meta, json(), and retune lock / toggle-off-and-back! */
+    CvecSlots slots(2, "qwen4exp", n, n_layers, {}, true, hc, /*cond_ext=*/true);
+    std::vector<float> last_cond_rec;
+    auto cap_ext = [&](int, const std::vector<float>&, const std::vector<float>&,
+                       const std::vector<float>& crec, const std::vector<float>&, std::string*) {
+        last_cond_rec = crec;
+        return RAD_OK;
+    };
+    CHECK_EQ(slots.install_cond_ext("auto-refusal", ar_split, cap_ext, &err), RAD_OK);
+    std::string mname;
+    int ml1 = -1, ml2 = -1;
+    float mt1 = 0.0f, mt2 = 0.0f;
+    bool mi1 = false, mhp2 = false, mi2 = false;
+    CHECK(slots.slot_cond_meta(0, &mname, &ml1, &mt1, &mi1, &mhp2, &mt2, &mi2, &ml2));
+    CHECK_EQ(ml1, 6);
+    CHECK_EQ(ml2, 3);
+    CHECK(mhp2);
+    const Json js = Json::parse(slots.json());
+    CHECK_EQ(js["vectors"][0]["condition_layer"].get<int>(), 6);
+    CHECK_EQ(js["vectors"][0]["condition_layer2"].get<int>(), 3);
+
+    /* Retune rejects moving condition_layer or condition_layer2 off calibrated layers,
+     * allows matching condition_layer2=3, and supports toggling condition_layer=-1 -> 6! */
+    CvecTune t_bad1, t_bad1_as_l2, t_bad2, t_ok2, t_off, t_back;
+    t_bad1.condition_layer = 7;
+    t_bad1_as_l2.condition_layer = 3;
+    t_bad2.condition_layer2 = 4;
+    t_ok2.condition_layer2 = 3;
+    t_off.condition_layer = -1;
+    t_back.condition_layer = 6;
+    CHECK_EQ(slots.retune_cond_ext("auto-refusal", t_bad1, cap_ext, &err), RAD_E_INVAL);
+    CHECK_EQ(slots.retune_cond_ext("auto-refusal", t_bad1_as_l2, cap_ext, &err), RAD_E_INVAL);
+    CHECK_EQ(slots.retune_cond_ext("auto-refusal", t_bad2, cap_ext, &err), RAD_E_INVAL);
+    CHECK_EQ(slots.retune_cond_ext("auto-refusal", t_ok2, cap_ext, &err), RAD_OK);
+    CHECK_EQ(slots.retune_cond_ext("auto-refusal", t_off, cap_ext, &err), RAD_OK);
+    int32_t r0_off = 0, r12_off = -1;
+    std::memcpy(&r0_off,  &last_cond_rec[0],  4);
+    std::memcpy(&r12_off, &last_cond_rec[12], 4);
+    CHECK_EQ(r0_off, -1);
+    CHECK_EQ(r12_off, 0);
+    CHECK_EQ(slots.retune_cond_ext("auto-refusal", t_back, cap_ext, &err), RAD_OK);
+    int32_t r0_back = 0, r12_back = -1;
+    std::memcpy(&r0_back,  &last_cond_rec[0],  4);
+    std::memcpy(&r12_back, &last_cond_rec[12], 4);
+    CHECK_EQ(r0_back, 6);
+    CHECK_EQ(r12_back, 3);
+
+    /* 2. Standalone mode="project" with condition_layer2 + CvecTune override on load. */
+    Json m_solo;
+    m_solo["mode"] = "project";
+    m_solo["arch"] = "qwen4exp";
+    m_solo["model_hint"] = "qwen4exp";
+    m_solo["scale"] = 1.0;
+    m_solo["rank"] = 2;
+    m_solo["layer_range"] = Json::array({ 4, 7 });
+    m_solo["condition_layer"] = 6;
+    m_solo["condition_layer2"] = 3;
+    m_solo["condition_threshold"] = 0.1;
+    m_solo["condition_threshold2"] = 0.2;
+    std::vector<std::tuple<std::string, std::vector<float>, std::vector<uint64_t>>> ts_solo = {
+        { "condition.w", w1, { (uint64_t)n } }, { "condition.w2", w2, { (uint64_t)n } },
+    };
+    for (int l = 4; l <= 7; ++l) {
+        ts_solo.push_back({ "direction." + std::to_string(l), d1, { (uint64_t)n } });
+        ts_solo.push_back({ "direction2." + std::to_string(l), d2, { (uint64_t)n } });
+    }
+    const std::string p_solo = dir + "/solo_split.hats";
+    write_hats_case(p_solo, m_solo, ts_solo);
+    ControlVector cv_solo, cv_solo_ov;
+    CHECK_EQ(control_vector_load(p_solo, "qwen4exp", n, n_layers, &cv_solo, &err, {}, hc), RAD_OK);
+    CHECK_EQ(cv_solo.condition_layer, 6);
+    CHECK_EQ(cv_solo.condition_probe2_layer, 3);
+    CvecTune tune_l2;
+    tune_l2.condition_layer2 = 4;
+    CHECK_EQ(control_vector_load(p_solo, "qwen4exp", n, n_layers, &cv_solo_ov, &err, tune_l2, hc), RAD_OK);
+    CHECK_EQ(cv_solo_ov.condition_probe2_layer, 4);
+    CHECK(control_vector_salt(cv_solo) != control_vector_salt(cv_solo_ov));
+
+    /* 3. Hostile manifests MUST be rejected: condition_layer2 without w2, out of range (0, -1, n_layers),
+     *    or set on unconditional vector! */
+    auto check_reject = [&](const std::string& tag, const Json& man,
+                            const std::vector<std::tuple<std::string, std::vector<float>, std::vector<uint64_t>>>& ts) {
+        const std::string p = dir + "/" + tag + ".hats";
+        write_hats_case(p, man, ts);
+        ControlVector tmp;
+        CHECK_EQ(control_vector_load(p, "qwen4exp", n, n_layers, &tmp, &err, {}, hc), RAD_E_INVAL);
+    };
+    check_reject("ar_cl2_no_w2",   make_cast_manifest(3, false), make_cast_tensors(false));
+    check_reject("ar_cl2_zero",    make_cast_manifest(0, true),  make_cast_tensors(true));
+    check_reject("ar_cl2_neg",     make_cast_manifest(-1, true), make_cast_tensors(true));
+    check_reject("ar_cl2_oob",     make_cast_manifest((int)n_layers, true), make_cast_tensors(true));
+    {
+        Json m_bad = m_solo;
+        std::vector<std::tuple<std::string, std::vector<float>, std::vector<uint64_t>>> ts_no_w2 = {
+            { "condition.w", w1, { (uint64_t)n } }
+        };
+        for (int l = 4; l <= 7; ++l) {
+            ts_no_w2.push_back({ "direction." + std::to_string(l), d1, { (uint64_t)n } });
+            ts_no_w2.push_back({ "direction2." + std::to_string(l), d2, { (uint64_t)n } });
+        }
+        m_bad.erase("condition_threshold2");
+        check_reject("solo_cl2_no_w2", m_bad, ts_no_w2);
+    }
+    {
+        Json m_zero = m_solo; m_zero["condition_layer2"] = 0;
+        check_reject("solo_cl2_zero", m_zero, ts_solo);
+        Json m_neg = m_solo; m_neg["condition_layer2"] = -1;
+        check_reject("solo_cl2_neg", m_neg, ts_solo);
+        Json m_oob = m_solo; m_oob["condition_layer2"] = (int)n_layers;
+        check_reject("solo_cl2_oob", m_oob, ts_solo);
+        Json m_uncond = m_solo; m_uncond.erase("condition_layer");
+        check_reject("solo_cl2_uncond", m_uncond, ts_solo);
+    }
+    /* Top-level condition_* fields or CvecTune overrides MUST be rejected on mode="cast"! */
+    {
+        Json m_cast_top = make_cast_manifest(std::nullopt, true);
+        m_cast_top["condition_layer2"] = 3;
+        check_reject("cast_top_cl2", m_cast_top, make_cast_tensors(true));
+        Json m_cast_top1 = make_cast_manifest(std::nullopt, true);
+        m_cast_top1["condition_layer"] = 5;
+        check_reject("cast_top_cl1", m_cast_top1, make_cast_tensors(true));
+        ControlVector tmp;
+        CvecTune bad_cast_tune;
+        bad_cast_tune.condition_layer2 = 3;
+        CHECK_EQ(control_vector_load(p_cast_omit, "qwen4exp", n, n_layers, &tmp, &err, bad_cast_tune, hc), RAD_E_INVAL);
+    }
+    /* Programmatic ControlVector installed in CvecSlots with default probe1/probe2_layer=-1
+     * still normalizes and enforces calibrated layer locks across toggle-off and toggle-back! */
+    {
+        ControlVector prog = ar_same;
+        prog.condition_probe1_layer = -1;
+        prog.condition_probe2_layer = -1;
+        CvecSlots slots_prog(2, "qwen4exp", n, n_layers, {}, true, hc, /*cond_ext=*/true);
+        CHECK_EQ(slots_prog.install_cond_ext("prog", prog, cap_ext, &err), RAD_OK);
+        CvecTune off_t, bad_on_t, ok_on_t;
+        off_t.condition_layer = -1;
+        bad_on_t.condition_layer = 7;
+        ok_on_t.condition_layer = 6;
+        CHECK_EQ(slots_prog.retune_cond_ext("prog", off_t, cap_ext, &err), RAD_OK);
+        CHECK_EQ(slots_prog.retune_cond_ext("prog", bad_on_t, cap_ext, &err), RAD_E_INVAL);
+        CHECK_EQ(slots_prog.retune_cond_ext("prog", ok_on_t, cap_ext, &err), RAD_OK);
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
 RAD_TEST_MAIN()

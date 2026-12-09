@@ -1151,14 +1151,14 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         if (e.req && e.n_tokens > 0) {
             if (e.req->sp.use_control_vector) {
                 cvec_rows |= 1;
-                if (e.req->cvec_cond_slot >= 0) cvec_rows |= 16;
+                if (e.req->cvec_cond_slot >= 0 || e.req->cvec_rank2) cvec_rows |= 16;
                 if (e.req->cvec_on2) {
                     cvec_rows |= 2;
-                    if (e.req->cvec_cond_slot2 >= 0) cvec_rows |= 16;
+                    if (e.req->cvec_cond_slot2 >= 0 || e.req->cvec_rank2_2) cvec_rows |= 16;
                 }
                 if (e.req->cvec_on3) {
                     cvec_rows |= 4;
-                    if (e.req->cvec_cond_slot3 >= 0) cvec_rows |= 16;
+                    if (e.req->cvec_cond_slot3 >= 0 || e.req->cvec_rank2_3) cvec_rows |= 16;
                 }
             }
             if (e.req->use_cast &&

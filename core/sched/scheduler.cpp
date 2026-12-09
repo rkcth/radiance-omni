@@ -562,9 +562,13 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     part_.reserve((size_t)cfg.max_seqs);
     took_.reserve((size_t)cfg.max_seqs);
     admitted_slots_.reserve((size_t)cfg.max_seqs);
-    if (cfg.cache_aware_window > 0) {
-        cache_win_.reserve((size_t)cfg.cache_aware_window);
-        cache_win_pos_.reserve((size_t)cfg.cache_aware_window);
+    const int64_t win_reserve = std::max(cfg.cache_aware_window, cfg.lpm_sibling_window);
+    if (win_reserve > 0) {
+        cache_win_.reserve((size_t)win_reserve);
+        cache_win_pos_.reserve((size_t)win_reserve);
+    }
+    if (cfg.lpm_sibling_window > 1) {
+        lpm_leaders_.reserve((size_t)std::max<int64_t>(cfg.max_seqs * 2, 64));
     }
     cache_live_used_.assign(kvgeom_.g.size(), 0);
     running_.reserve((size_t)cfg.max_seqs);
@@ -600,6 +604,12 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         if (cfg.spec_online_estimator)
             RAD_INFO("--spec-online-estimator on: penalized-MLE online q_max acceptance estimator "
                      "with conservative LCB (lossless)");
+    }
+    if (cfg_.lpm_sibling_window > 1 && !lpm_sibling_eligible()) {
+        RAD_WARN("--lpm-sibling-window %lld requested, but sibling LPM admission is inactive "
+                 "(requires prefix cache enabled, non-throughput policy, no runtime sliding "
+                 "window, and prefix-cached or window-snapshotted trunk groups)",
+                 (long long)cfg_.lpm_sibling_window);
     }
     return RAD_OK;
 }
@@ -824,6 +834,18 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.cache_skips = 0;
     s.probe_gen = 0;
     s.probe_hit_cached = 0;
+    s.lpm_head_hash = 0;
+    s.lpm_head_align = 0;
+    s.lpm_publish_at = 0;
+    s.lpm_publish_max = 0;
+    s.lpm_published_at = 0;
+    s.lpm_defer_steps = 0;
+    s.lpm_defer_step = 0;
+    s.lpm_cached_leader_id = 0;
+    s.lpm_cached_shared = 0;
+    s.lpm_deferred = false;
+    s.lpm_armed_ckpt = false;
+    s.hit_msg_boundary = false;
     s.req->state = ReqState::Waiting;
 
     /* The step path appends to `output`, so its capacity is settled here, on the arrival thread.
@@ -1517,7 +1539,7 @@ void Scheduler::trim_prefix_cache() {
 /* What a request computed, into the prefix cache, while it still owns the blocks: at its close,
  * and at a preemption, whose recompute then adopts its prompt instead of computing it again.
  * True when published. */
-bool Scheduler::publish_prefix(SchedReq& s) {
+bool Scheduler::publish_prefix(SchedReq& s, int64_t max_tokens) {
     if (cfg_.prefix_cache && pc_ && kv_->has_sequence(s.req->id) &&
         s.req->n_computed > 0 && !kv_->has_runtime_window(s.req->id)) {
         /* R-SWA: a sequence with a runtime window is not published (KVManager::set_window). Its
@@ -1536,9 +1558,10 @@ bool Scheduler::publish_prefix(SchedReq& s) {
         }
         if (ok) {
             int64_t n_pub = s.req->n_computed;
+            if (max_tokens >= 0 && max_tokens < n_pub) n_pub = max_tokens;
             if (geo_.exact) {
                 const int64_t prompt_done =
-                    std::min<int64_t>(s.req->n_computed, (int64_t)s.req->prompt.size());
+                    std::min<int64_t>(n_pub, (int64_t)s.req->prompt.size());
                 n_pub = geo_.grid_floor(prompt_done);
                 if (s.req->checkpoint_at > 0 && geo_.quantum > 0) {
                     const int64_t keep = s.req->checkpoint_at / geo_.quantum * geo_.quantum;
@@ -1593,6 +1616,16 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
     if (cfg_.prefix_cache && pc_) pc_->cancel_restore(s.req->id);
     s.attn_cached = 0;
     s.attn_cached_mask = 0;
+    s.lpm_publish_at = 0;
+    s.lpm_publish_max = 0;
+    s.lpm_published_at = 0;
+    s.lpm_defer_steps = 0;
+    s.lpm_defer_step = 0;
+    s.lpm_cached_leader_id = 0;
+    s.lpm_cached_shared = 0;
+    s.lpm_deferred = false;
+    s.lpm_armed_ckpt = false;
+    s.hit_msg_boundary = false;
     if (cfg_.prefix_cache && pc_) pc_->release(*s.req);
     if (s.req->media) purge_encodes_for_locked(s.req->id);
     /* The control-vector slot may be written again once no request can reach a step: this one is
@@ -1864,6 +1897,18 @@ void Scheduler::take_completed(std::vector<uint64_t>* out) {
 void Scheduler::release_locked(SchedReq& s) {
     if (s.pending_free) { free_kv(s); s.pending_free = false; --n_deferred_; }
     if (s.reap_pending) { s.reap_pending = false; --n_deferred_; }
+    s.lpm_head_hash = 0;
+    s.lpm_head_align = 0;
+    s.lpm_publish_at = 0;
+    s.lpm_publish_max = 0;
+    s.lpm_published_at = 0;
+    s.lpm_defer_steps = 0;
+    s.lpm_defer_step = 0;
+    s.lpm_cached_leader_id = 0;
+    s.lpm_cached_shared = 0;
+    s.lpm_deferred = false;
+    s.lpm_armed_ckpt = false;
+    s.hit_msg_boundary = false;
     by_id_.erase(s.req->id);
     s.req.reset();
     free_slots_.push_back(s.slot);
@@ -2279,13 +2324,37 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * prefix other requests are about to start from. The history's end is kept beside it,
          * not in its place: the shared-head rule (admit_one) and the server's fan-out trunk set
          * checkpoint_at, and a chat request's head and history end are different points that
-         * serve different requests. Whichever of the two this chunk crosses first cuts it; the
-         * other is the next chunk's. */
-        for (const int64_t at : { hist_cut, keep_at / geo_.quantum * geo_.quantum }) {
+         * serve different requests. When --msg-boundary-ckpt is enabled, eligible message-boundary
+         * hints join the same earliest-cut selection (strictly bounded and spaced by
+         * msg_boundary_min_stride()). Whichever target this chunk crosses first cuts it; the next
+         * chunk takes the following one. */
+        int64_t best_cut = -1;
+        auto consider_cut = [&](int64_t at) {
             if (at > n_computed && at <= n_computed + want && at <= n_target) {
-                want = at - n_computed;
-                if (checkpoint_pos) *checkpoint_pos = at;
+                if (best_cut < 0 || at < best_cut) best_cut = at;
             }
+        };
+        consider_cut(hist_cut);
+        consider_cut(keep_at / geo_.quantum * geo_.quantum);
+        if (msg_boundary_ckpt_active() && r && r->n_msg_boundary_hints > 0 && r->output.empty()) {
+            const int64_t min_s = msg_boundary_min_stride();
+            const int64_t upper = chat ? (r->history_end / geo_.quantum * geo_.quantum) : n_target;
+            int64_t prev_accepted = 0;
+            for (int32_t hi = 0; hi < r->n_msg_boundary_hints && hi < Request::kMaxMsgBoundaryHints;
+                 ++hi) {
+                const int64_t aligned = r->msg_boundary_hints[hi] / geo_.quantum * geo_.quantum;
+                if (aligned < min_s || aligned >= upper || aligned >= n_target) continue;
+                if (upper - aligned < min_s) continue;
+                if (aligned % I == 0 || aligned - (aligned / I * I) < min_s) continue;
+                if (((aligned / I + 1) * I) - aligned < min_s) continue;
+                if (prev_accepted > 0 && aligned - prev_accepted < min_s) continue;
+                prev_accepted = aligned;
+                consider_cut(aligned);
+            }
+        }
+        if (best_cut > 0) {
+            want = best_cut - n_computed;
+            if (checkpoint_pos) *checkpoint_pos = best_cut;
         }
     }
 
@@ -2561,6 +2630,19 @@ Scheduler::PreemptResult Scheduler::preempt_back() {
     r.n_cached = 0;
     s.attn_cached = 0;
     s.attn_cached_mask = 0;
+    if (s.lpm_armed_ckpt) {
+        r.checkpoint_at = 0;
+        s.lpm_armed_ckpt = false;
+    }
+    s.lpm_publish_at = 0;
+    s.lpm_publish_max = 0;
+    s.lpm_published_at = 0;
+    s.lpm_defer_steps = 0;
+    s.lpm_defer_step = 0;
+    s.lpm_cached_leader_id = 0;
+    s.lpm_cached_shared = 0;
+    s.lpm_deferred = false;
+    s.hit_msg_boundary = false;
     r.n_accepted = 0;
     r.state = ReqState::Preempted;
     s.preempted_us = mono_us();
@@ -2624,16 +2706,251 @@ bool Scheduler::media_ready_for_hit(const Request& r, int32_t hit) const {
     return true;
 }
 
-Scheduler::CacheWindowResult Scheduler::apply_cache_aware_window() {
+int64_t Scheduler::msg_boundary_min_stride() const {
+    const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
+    const int64_t I = geo_.checkpoint_interval;
+    if (I <= 0) return Q;
+    const int64_t quarter = std::max<int64_t>(Q, (I / 4) / Q * Q);
+    const int64_t floor_gap = std::min<int64_t>(kSharedHeadMin, quarter);
+    return std::max<int64_t>(Q, (floor_gap / Q) * Q);
+}
+
+bool Scheduler::is_msg_boundary_pos(const Request& r, int64_t pos) const {
+    if (!msg_boundary_ckpt_active() || !r.output.empty() ||
+        r.n_msg_boundary_hints <= 0 || pos <= 0 || geo_.quantum <= 0)
+        return false;
+    const int64_t I = geo_.checkpoint_interval;
+    const int64_t Q = geo_.quantum;
+    const int64_t min_s = msg_boundary_min_stride();
+    const int64_t n_target = (int64_t)r.prompt.size();
+    const bool chat = r.history_end > 0 && cfg_.prefill_tail_snapshot;
+    const int64_t upper = chat ? (r.history_end / Q * Q) : n_target;
+    int64_t prev_accepted = 0;
+    for (int32_t hi = 0; hi < r.n_msg_boundary_hints && hi < Request::kMaxMsgBoundaryHints; ++hi) {
+        const int64_t aligned = r.msg_boundary_hints[hi] / Q * Q;
+        if (aligned < min_s || aligned >= upper || aligned >= n_target) continue;
+        if (upper - aligned < min_s) continue;
+        if (aligned % I == 0 || aligned - (aligned / I * I) < min_s) continue;
+        if (((aligned / I + 1) * I) - aligned < min_s) continue;
+        if (prev_accepted > 0 && aligned - prev_accepted < min_s) continue;
+        prev_accepted = aligned;
+        if (aligned == pos) return true;
+    }
+    return false;
+}
+
+bool Scheduler::lpm_sibling_eligible() const {
+    if (cfg_.lpm_sibling_window <= 1 || !cfg_.prefix_cache || !pc_ ||
+        throughput() || !rswa_windows_.empty() || hit_holes_trunk_)
+        return false;
+    if ((has_linear_state_ || hit_needs_window_) &&
+        (!geo_.checkpoints() || cfg_.checkpoint_slots == 0))
+        return false;
+    if (hit_needs_window_ && (!kv_ || !kv_->has_window_snapshot()))
+        return false;
+    return true;
+}
+
+int64_t Scheduler::lpm_prefix_align() const {
+    if (!pc_) return 0;
+    const std::vector<int32_t>& cg = pc_->cached_groups();
+    if (cg.empty()) return 0;
+    int64_t entry_bs = 1;
+    for (int32_t g : cg) {
+        if (g < 0 || (size_t)g >= kvgeom_.g.size()) return 0;
+        const int64_t bs = kvgeom_.g[(size_t)g].block_size;
+        if (bs <= 0) return 0;
+        entry_bs = std::lcm(entry_bs, bs);
+    }
+    if (geo_.checkpoints() && geo_.quantum > 0)
+        return std::lcm(entry_bs, geo_.quantum);
+    if (geo_.exact && geo_.grid > 0)
+        return std::lcm(entry_bs, geo_.grid);
+    return entry_bs;
+}
+
+int32_t Scheduler::lpm_effective_hit(const Request& r, int32_t raw_hit) const {
+    int32_t h = (r.media && raw_hit > 0) ? media_prefix_safe_reuse(*r.media, raw_hit) : raw_hit;
+    if (geo_.exact && !geo_.checkpoints() && geo_.grid > 0 && h > 0)
+        h = (int32_t)geo_.grid_floor(h);
+    return h;
+}
+
+bool Scheduler::pos_is_guaranteed_ckpt(const Request& r, int64_t pos) const {
+    if (!geo_.checkpoints() || pos <= 0 || pos >= (int64_t)r.prompt.size()) return false;
+    if (is_msg_boundary_pos(r, pos)) return true;
+    const int64_t I = geo_.checkpoint_interval;
+    const bool periodic = (!geo_.window_ckpt || geo_.window_periodic) && I > 0;
+    const bool chat = r.history_end > 0 && r.output.empty() && cfg_.prefix_cache &&
+                      cfg_.prefill_tail_snapshot && !geo_.window_ckpt;
+    if (periodic && pos % I == 0) {
+        if (geo_.exact) return geo_.on_grid(pos);
+        if (geo_.window_ckpt) {
+            const int64_t wtail = tail_checkpoint((int64_t)r.prompt.size());
+            if (wtail > 0 && pos > wtail) return false;
+        }
+        if ((!chat || pos <= r.history_end) && (geo_.span <= 1 || cfg_.prefill_span <= 1))
+            return true;
+    }
+    if (!geo_.exact && chat) {
+        const int64_t hist = std::max<int64_t>(tail_checkpoint(r.history_end), 0);
+        if (hist > 0 && hist == pos) return true;
+    }
+    return false;
+}
+
+bool Scheduler::leader_can_deliver_locked(const LpmLeaderInfo& li, int64_t shared) const {
+    if (li.slot < 0 || (size_t)li.slot >= reqs_.size()) return false;
+    const SchedReq& ls = *reqs_[(size_t)li.slot];
+    if (!ls.req || ls.req->n_computed >= shared || shared <= 0) return false;
+    if (!geo_.checkpoints()) return true;
+    const Request& lr = *ls.req;
+    /* If the leader already has a planned chunk in this step reaching or crossing `shared`,
+     * it can deliver `shared` iff that chunk actually takes a checkpoint at `shared`. */
+    if (ls.entry >= 0 && (size_t)ls.entry < plan_.e.size()) {
+        const StepEntry& le = plan_.e[(size_t)ls.entry];
+        const int64_t end_after = (int64_t)le.ctx_len + le.n_tokens;
+        if (end_after >= shared) {
+            return le.ckpt_slot >= 0 && le.ckpt_tok >= 0 &&
+                   (int64_t)le.ctx_len + le.ckpt_tok + 1 == shared;
+        }
+    }
+    /* Leader will reach `shared` on a future step: allow deferral only if the leader can be
+     * armed at `shared`, already targets `shared`, or is guaranteed to checkpoint at `shared`. */
+    const int64_t active_ckpt =
+        (lr.checkpoint_at > 0 && geo_.quantum > 0)
+            ? (lr.checkpoint_at / geo_.quantum * geo_.quantum)
+            : 0;
+    if (lr.checkpoint_at == 0 || (ls.lpm_armed_ckpt && active_ckpt <= lr.n_computed))
+        return true;
+    if (active_ckpt == shared) return true;
+    return pos_is_guaranteed_ckpt(lr, shared);
+}
+
+int64_t Scheduler::lpm_min_shared(int64_t align) const {
+    if (align <= 0) return 0;
+    if (geo_.checkpoints() && geo_.checkpoint_interval > 0) {
+        const int64_t quarter = std::max<int64_t>(align, (geo_.checkpoint_interval / 4) / align * align);
+        const int64_t gap = std::min<int64_t>(kSharedHeadMin, quarter);
+        return std::max<int64_t>(align, (gap / align) * align);
+    }
+    return std::max<int64_t>(align, ((int64_t)64 + align - 1) / align * align);
+}
+
+uint64_t Scheduler::lpm_head_hash_of(SchedReq& s, int64_t align) const {
+    if (s.lpm_head_align == (int32_t)align && s.lpm_head_hash != 0) return s.lpm_head_hash;
+    if (!s.req || align <= 0 || (int64_t)s.req->prompt.size() < align) return 0;
+    uint64_t h = 0x243f6a8885a308d3ull ^ ((uint64_t)align * 0x9e3779b97f4a7c15ull);
+    const int32_t* p = s.req->prompt.data();
+    for (int64_t i = 0; i < align; ++i) {
+        h ^= (uint64_t)(uint32_t)p[i] + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h *= 0xbf58476d1ce4e5b9ull;
+    }
+    h ^= h >> 31;
+    if (h == 0) h = 1;
+    s.lpm_head_hash = h;
+    s.lpm_head_align = (int32_t)align;
+    return h;
+}
+
+int64_t Scheduler::sibling_shared_prefix(SchedReq& a, SchedReq& b, int64_t align) const {
+    if (!a.req || !b.req || align <= 0) return 0;
+    const Request& ra = *a.req;
+    const Request& rb = *b.req;
+    /* Lossless prefix-cache namespace isolation: LoRA, control vectors, CAST suppression,
+     * embeddings, and disaggregated parcels must never be paired as cache siblings. */
+    if (ra.embed || rb.embed || ra.parcel_in || rb.parcel_in || ra.parcel_out || rb.parcel_out)
+        return 0;
+    if (ra.lora_uid != rb.lora_uid || ra.cvec_salt != rb.cvec_salt ||
+        ra.sp.use_control_vector != rb.sp.use_control_vector ||
+        ra.use_cast != rb.use_cast || ra.cast_suppress_steer != rb.cast_suppress_steer)
+        return 0;
+    const int64_t lim = std::min((int64_t)ra.prompt.size(), (int64_t)rb.prompt.size()) - 1;
+    const int64_t max_pos = (lim / align) * align;
+    if (max_pos < align) return 0;
+    if (lpm_head_hash_of(a, align) != lpm_head_hash_of(b, align)) return 0;
+
+    int64_t matched = 0;
+    while (matched + align <= max_pos) {
+        if (std::memcmp(ra.prompt.data() + matched, rb.prompt.data() + matched,
+                        (size_t)align * sizeof(int32_t)) != 0)
+            break;
+        matched += align;
+    }
+    if (matched <= 0) return 0;
+
+    /* Exact multimodal content-key verification: placeholder token IDs are identical across
+     * distinct images, so clamp at the earliest differing media span and rewind bidirectional
+     * vision runs identically to admit_one(). */
+    if (ra.media || rb.media) {
+        if (!ra.media || !rb.media) {
+            const mm::PromptMedia& pm = ra.media ? *ra.media : *rb.media;
+            for (const mm::RopeLayout::Run& run : pm.rope.runs) {
+                if ((int64_t)run.tok < matched) matched = (int64_t)run.tok;
+            }
+        } else {
+            const mm::PromptMedia& pa = *ra.media;
+            const mm::PromptMedia& pb = *rb.media;
+            const size_t na = pa.rope.runs.size();
+            const size_t nb = pb.rope.runs.size();
+            size_t ia = 0, ib = 0;
+            while (ia < na || ib < nb) {
+                const bool ha = ia < na && (int64_t)pa.rope.runs[ia].tok < matched;
+                const bool hb = ib < nb && (int64_t)pb.rope.runs[ib].tok < matched;
+                if (!ha && !hb) break;
+                if (!ha || !hb) {
+                    const int64_t t = ha ? (int64_t)pa.rope.runs[ia].tok
+                                         : (int64_t)pb.rope.runs[ib].tok;
+                    if (t < matched) matched = t;
+                    break;
+                }
+                const mm::RopeLayout::Run& rna = pa.rope.runs[ia];
+                const mm::RopeLayout::Run& rnb = pb.rope.runs[ib];
+                if (rna.item < 0 || (size_t)rna.item >= pa.items.size() ||
+                    !pa.items[(size_t)rna.item].item ||
+                    rnb.item < 0 || (size_t)rnb.item >= pb.items.size() ||
+                    !pb.items[(size_t)rnb.item].item) {
+                    const int64_t t = std::min<int64_t>(rna.tok, rnb.tok);
+                    if (t < matched) matched = t;
+                    break;
+                }
+                const mm::Item& ita = *pa.items[(size_t)rna.item].item;
+                const mm::Item& itb = *pb.items[(size_t)rnb.item].item;
+                if (rna.tok != rnb.tok || rna.n != rnb.n || rna.row0 != rnb.row0 ||
+                    ita.key_hi != itb.key_hi || ita.key_lo != itb.key_lo) {
+                    const int64_t t = std::min<int64_t>(rna.tok, rnb.tok);
+                    if (t < matched) matched = t;
+                    break;
+                }
+                ++ia;
+                ++ib;
+            }
+            if (matched > 0) {
+                matched = media_prefix_safe_reuse(pa, (int32_t)matched);
+                matched = media_prefix_safe_reuse(pb, (int32_t)matched);
+            }
+        }
+        matched = (matched / align) * align;
+    }
+    return matched;
+}
+
+Scheduler::CacheWindowResult Scheduler::apply_cache_aware_window(size_t* step_new_probes) {
     CacheWindowResult res;
-    if (throughput() || cfg_.cache_aware_window <= 1 || !cfg_.prefix_cache || !pc_ || waiting_.size() <= 1)
+    cache_win_.clear();
+    cache_win_pos_.clear();
+    const bool lpm_mode = lpm_sibling_eligible();
+    const bool legacy_mode = cfg_.cache_aware_window > 1;
+    if (throughput() || (!lpm_mode && !legacy_mode) || !cfg_.prefix_cache || !pc_ ||
+        waiting_.size() <= 1)
         return res;
-    if (cached_kv_utilisation() < (float)cfg_.cache_aware_threshold)
+    if (!lpm_mode && cached_kv_utilisation() < (float)cfg_.cache_aware_threshold)
         return res;
+    res.lpm_mode = lpm_mode;
 
     const uint64_t gen = pc_->cache_generation();
-    constexpr size_t kMaxNewProbesPerStep = 32;
-    size_t new_probes = 0;
+    size_t local_probes = 0;
+    size_t& new_probes = step_new_probes ? *step_new_probes : local_probes;
     auto probe_of = [&](SchedReq& sk, int32_t* out_hit) -> bool {
         if (gen != 0 && sk.probe_gen == gen) {
             *out_hit = sk.probe_hit_cached;
@@ -2668,9 +2985,10 @@ Scheduler::CacheWindowResult Scheduler::apply_cache_aware_window() {
 
     /* Skip leading media-unready or restoring fresh waiters without side effects so they keep
      * their place waiting on the encoder/host-tier restore without disabling the window or
-     * accumulating skips. Cap total scanned slots to keep step-path work O(cache_aware_window).
+     * accumulating skips. Cap total scanned slots to keep step-path work O(window).
      * Never skip a preempted request: preempted recomputes keep strict priority. */
-    const size_t win_cap = (size_t)cfg_.cache_aware_window;
+    const size_t win_cap = (size_t)std::max(lpm_mode ? cfg_.lpm_sibling_window : (int64_t)0,
+                                            legacy_mode ? cfg_.cache_aware_window : (int64_t)0);
     const size_t lead_limit = std::min<size_t>(waiting_.size(), win_cap * 2);
     size_t win_start = 0;
     int32_t s0_hit = 0;
@@ -2696,6 +3014,10 @@ Scheduler::CacheWindowResult Scheduler::apply_cache_aware_window() {
     const int64_t max_skips = std::max<int64_t>(1, cfg_.cache_aware_max_skips);
     const SchedReq& s0 = *reqs_[(size_t)waiting_[win_start]];
     if (s0.cache_skips >= max_skips) return res;
+    if (lpm_mode && cfg_.sched_max_wait_ms > 0) {
+        const int64_t wait_us = mono_us() - s0.wait_since_us();
+        if (wait_us > 0 && wait_us / 1000 >= cfg_.sched_max_wait_ms) return res;
+    }
 
     const int prio0 = s0.req->priority;
 
@@ -2734,8 +3056,6 @@ Scheduler::CacheWindowResult Scheduler::apply_cache_aware_window() {
         return true;
     };
 
-    cache_win_.clear();
-    cache_win_pos_.clear();
     bool needs_reorder = false;
     int32_t min_seen = INT32_MAX;
     const size_t scan_limit = std::min<size_t>(waiting_.size(), win_start + win_cap * 2);
@@ -2757,28 +3077,154 @@ Scheduler::CacheWindowResult Scheduler::apply_cache_aware_window() {
             if (mc == MediaCheck::Blocked) continue;
         }
         if (!probed && !probe_of(sk, &hit)) break;
-        /* Apply bidirectional media boundary rewind so VLM ranking and fit checks match the
-         * prefix hit admit_one() can actually reuse. */
-        const int32_t safe_hit =
-            (sk.req->media && hit > 0) ? media_prefix_safe_reuse(*sk.req->media, hit) : hit;
+        /* Apply bidirectional media boundary rewind (and --prefix-resume exact grid floor in LPM
+         * mode) so ranking and fit checks match the prefix hit admit_one() can actually reuse. */
+        const int32_t safe_hit = lpm_mode
+            ? lpm_effective_hit(*sk.req, hit)
+            : ((sk.req->media && hit > 0) ? media_prefix_safe_reuse(*sk.req->media, hit) : hit);
         /* Do not promote a younger candidate that cannot possibly fit alongside running_. */
         const int32_t eff_hit =
             (!cache_win_.empty() && safe_hit > 0 && !can_plausibly_fit(sk, safe_hit)) ? 0
                                                                                       : safe_hit;
         if (eff_hit > min_seen) needs_reorder = true;
         if (eff_hit < min_seen) min_seen = eff_hit;
-        cache_win_.push_back(CacheWindowEntry{ slot, eff_hit, (uint32_t)cache_win_.size() });
+        CacheWindowEntry entry;
+        entry.slot = slot;
+        entry.hit = eff_hit;
+        entry.orig_idx = (uint32_t)cache_win_.size();
+        cache_win_.push_back(entry);
         cache_win_pos_.push_back(i);
     }
-    if (!needs_reorder || cache_win_.size() <= 1) return res;
+    if (cache_win_.size() <= 1) return res;
 
-    /* Use std::sort with original window index tie-breaker (zero heap allocation, unlike
-     * std::stable_sort which invokes get_temporary_buffer / operator new). */
-    std::sort(cache_win_.begin(), cache_win_.end(),
-              [](const CacheWindowEntry& a, const CacheWindowEntry& b) {
-                  if (a.hit != b.hit) return a.hit > b.hit;
-                  return a.orig_idx < b.orig_idx;
-              });
+    if (!lpm_mode) {
+        if (!needs_reorder) return res;
+        /* Use std::sort with original window index tie-breaker (zero heap allocation, unlike
+         * std::stable_sort which invokes get_temporary_buffer / operator new). */
+        std::sort(cache_win_.begin(), cache_win_.end(),
+                  [](const CacheWindowEntry& a, const CacheWindowEntry& b) {
+                      if (a.hit != b.hit) return a.hit > b.hit;
+                      return a.orig_idx < b.orig_idx;
+                  });
+        res.start = cache_win_pos_.front();
+        res.end   = cache_win_pos_.back() + 1;
+        res.orig_front_slot = waiting_[cache_win_pos_.front()];
+        for (size_t i = 0; i < cache_win_.size(); ++i)
+            waiting_[cache_win_pos_[i]] = cache_win_[i].slot;
+        return res;
+    }
+
+    /* Sibling-Aware Bounded-Window LPM grouping: identify groups of waiting requests sharing an
+     * uncached prefix (exact token-ID + media match) that is not already being prefilled by an
+     * active running leader. The earliest-arrival member of each group becomes its leader and is
+     * armed with `sibling_pos` so it publishes the shared prefix (and its checkpoint on hybrid
+     * models) as soon as it finishes that prefix. */
+    const int64_t align = lpm_prefix_align();
+    const int64_t min_shared = lpm_min_shared(align);
+    if (align > 0 && min_shared > 0) {
+        auto covered_by_running_leader = [&](SchedReq& sk, int32_t cur_hit) -> bool {
+            if (sk.lpm_cached_leader_id != 0) {
+                for (const LpmLeaderInfo& li : lpm_leaders_) {
+                    const SchedReq& ls = *reqs_[(size_t)li.slot];
+                    if (!ls.req || ls.req->id != sk.lpm_cached_leader_id) continue;
+                    const int64_t sh = sk.lpm_cached_shared;
+                    if (sh >= min_shared && sh - cur_hit >= min_shared &&
+                        leader_can_deliver_locked(li, sh))
+                        return true;
+                    break;
+                }
+            }
+            for (const LpmLeaderInfo& li : lpm_leaders_) {
+                SchedReq& ls = *reqs_[(size_t)li.slot];
+                if (!ls.req) continue;
+                const int64_t sh = sibling_shared_prefix(ls, sk, align);
+                if (sh >= min_shared && sh - cur_hit >= min_shared &&
+                    leader_can_deliver_locked(li, sh)) {
+                    sk.lpm_cached_leader_id = ls.req->id;
+                    sk.lpm_cached_shared = sh;
+                    return true;
+                }
+            }
+            return false;
+        };
+        int32_t next_gid = 0;
+        for (size_t i = 0; i < cache_win_.size(); ++i) {
+            if (cache_win_[i].group_id >= 0) continue;
+            SchedReq& si = *reqs_[(size_t)cache_win_[i].slot];
+            if (!si.req || si.req->embed) continue;
+            /* Do not let an un-fittable younger waiter swallow smaller siblings into its group. */
+            if (i > 0 && !can_plausibly_fit(si, cache_win_[i].hit)) continue;
+            if (covered_by_running_leader(si, cache_win_[i].hit)) continue;
+            const int64_t fixed_ckpt =
+                (geo_.checkpoints() && si.req->checkpoint_at > 0 && geo_.quantum > 0)
+                    ? (si.req->checkpoint_at / geo_.quantum * geo_.quantum)
+                    : 0;
+            int64_t best_pos = fixed_ckpt;
+            if (geo_.checkpoints() && fixed_ckpt == 0) {
+                int64_t best_guar = 0;
+                for (size_t j = i + 1; j < cache_win_.size(); ++j) {
+                    if (cache_win_[j].group_id >= 0) continue;
+                    SchedReq& sj = *reqs_[(size_t)cache_win_[j].slot];
+                    const int64_t sh = sibling_shared_prefix(si, sj, align);
+                    if (sh < min_shared) continue;
+                    if (sh - (int64_t)cache_win_[j].hit < min_shared) continue;
+                    if (pos_is_guaranteed_ckpt(*si.req, sh)) {
+                        if (sh > best_guar) best_guar = sh;
+                    } else {
+                        if (sh > best_pos) best_pos = sh;
+                    }
+                }
+                if (best_pos <= 0) best_pos = best_guar;
+                if (best_pos <= 0) continue;
+            }
+            int64_t gain = 0;
+            int64_t max_sh = 0;
+            for (size_t j = i + 1; j < cache_win_.size(); ++j) {
+                if (cache_win_[j].group_id >= 0) continue;
+                SchedReq& sj = *reqs_[(size_t)cache_win_[j].slot];
+                const int64_t sh = sibling_shared_prefix(si, sj, align);
+                if (sh < min_shared) continue;
+                const int64_t saved = sh - (int64_t)cache_win_[j].hit;
+                if (saved < min_shared) continue;
+                if (geo_.checkpoints()) {
+                    const bool deliverable = (sh == best_pos) || pos_is_guaranteed_ckpt(*si.req, sh);
+                    if (!deliverable) continue;
+                }
+                if (cache_win_[i].group_id < 0) {
+                    cache_win_[i].group_id = next_gid++;
+                    cache_win_[i].is_leader = true;
+                }
+                cache_win_[j].group_id = cache_win_[i].group_id;
+                gain += saved;
+                if (sh > max_sh) max_sh = sh;
+            }
+            if (cache_win_[i].is_leader && gain > 0) {
+                cache_win_[i].sibling_gain = gain;
+                cache_win_[i].sibling_pos = max_sh;
+                cache_win_[i].sibling_ckpt = (geo_.checkpoints() && fixed_ckpt == 0) ? best_pos : 0;
+            }
+        }
+    }
+
+    auto tier_of = [](const CacheWindowEntry& e) -> int {
+        if (e.hit > 0) return 2;
+        if (e.is_leader && e.sibling_gain > 0) return 1;
+        return 0;
+    };
+    auto cmp_lpm = [&](const CacheWindowEntry& a, const CacheWindowEntry& b) {
+        const int ta = tier_of(a), tb = tier_of(b);
+        if (ta != tb) return ta > tb;
+        if (ta == 2 && a.hit != b.hit) return a.hit > b.hit;
+        if (ta == 1 && a.sibling_gain != b.sibling_gain) return a.sibling_gain > b.sibling_gain;
+        return a.orig_idx < b.orig_idx;
+    };
+    bool lpm_reorder = false;
+    for (size_t i = 1; i < cache_win_.size(); ++i) {
+        if (cmp_lpm(cache_win_[i], cache_win_[i - 1])) { lpm_reorder = true; break; }
+    }
+    if (!lpm_reorder) return res;
+
+    std::sort(cache_win_.begin(), cache_win_.end(), cmp_lpm);
     res.start = cache_win_pos_.front();
     res.end   = cache_win_pos_.back() + 1;
     res.orig_front_slot = waiting_[cache_win_pos_.front()];
@@ -2856,6 +3302,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         s.draft_refill_given_back = 0;
         s.hit_owed = true;
         s.hit_cut = SchedReq::HitCut::None;
+        s.hit_msg_boundary = false;
     }
 
     /* Check what no hit can change first (a free card index, a budget that fits a chunk): a
@@ -3142,6 +3589,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         s.attn_cached_mask = (attn_adopt > reuse) ? attn_mask : 0;
         s.ckpt_src = (reuse > 0 && reuse == h.n_linear_tokens &&
                       (has_linear_state_ || win_hit)) ? h.checkpoint_slot : -1;
+        s.hit_msg_boundary = (s.ckpt_src >= 0 && h.ckpt_is_msg_boundary);
         s.hit_attn = orig_attn_tokens;
     }
 
@@ -3286,6 +3734,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                 ++m_.draft_refills;
             }
             if (s.restore_cut) ++m_.prefix_restore_cuts;
+            if (s.hit_msg_boundary) ++m_.msg_boundary_ckpt_hits;
             switch (s.hit_cut) {
                 case SchedReq::HitCut::NoSnapshot: ++m_.hit_cut_no_snapshot; break;
                 case SchedReq::HitCut::Window:     ++m_.hit_cut_window;      break;
@@ -3331,6 +3780,7 @@ void Scheduler::undo_hit(SchedReq& s) {
     s.hit_attn = 0;
     s.attn_cached = 0;
     s.attn_cached_mask = 0;
+    s.hit_msg_boundary = false;
 }
 
 /* The cap a drafter refill puts on a prefix hit (draft_refill_): the hit ends one window before the
@@ -4021,8 +4471,47 @@ const RadBatch* Scheduler::step(int* status) {
                                (int64_t)plan_.e.size() < admit_cap &&
                                budget > 0 &&
                                !(cfg_.prefill_span > 1 && span_now_ && !plan_.e.empty());
-        CacheWindowResult cache_win = can_admit ? apply_cache_aware_window() : CacheWindowResult{};
+        const bool lpm_sibling_on = lpm_sibling_eligible();
+        cache_win_.clear();
+        cache_win_pos_.clear();
+        lpm_leaders_.clear();
+        if (lpm_sibling_on && can_admit) {
+            for (int32_t rslot : running_) {
+                const SchedReq& rs = *reqs_[(size_t)rslot];
+                if (!rs.req || rs.req->state != ReqState::Running || rs.req->embed ||
+                    rs.pending_free || rs.req->parcel_in || rs.req->parcel_out)
+                    continue;
+                if (rs.req->n_computed < (int64_t)rs.req->prompt.size()) {
+                    lpm_leaders_.push_back(LpmLeaderInfo{ rslot });
+                }
+            }
+        }
+        size_t step_new_probes = 0;
+        CacheWindowResult cache_win =
+            can_admit ? apply_cache_aware_window(&step_new_probes) : CacheWindowResult{};
         bool cache_win_active = cache_win.active();
+        const int64_t lpm_align = lpm_sibling_on ? lpm_prefix_align() : 0;
+        const int64_t lpm_min_sh = lpm_sibling_on ? lpm_min_shared(lpm_align) : 0;
+        const int64_t lpm_max_skips = std::max<int64_t>(1, cfg_.cache_aware_max_skips);
+        const uint64_t lpm_gen = (lpm_sibling_on && pc_) ? pc_->cache_generation() : 0;
+        const int64_t lpm_now_us = lpm_sibling_on ? mono_us() : 0;
+        const uint64_t cur_step_tag = (uint64_t)m_.steps + 1;
+        size_t lpm_defer_checks = 0;
+        size_t lpm_deferred_this_step = 0;
+        auto lpm_window_leader_info = [&](int32_t sl, int64_t* out_ckpt) -> int64_t {
+            if (out_ckpt) *out_ckpt = 0;
+            if (!lpm_sibling_on) return 0;
+            for (const CacheWindowEntry& ce : cache_win_) {
+                if (ce.slot == sl) {
+                    if (ce.is_leader && ce.sibling_pos > 0) {
+                        if (out_ckpt) *out_ckpt = ce.sibling_ckpt;
+                        return ce.sibling_pos;
+                    }
+                    return 0;
+                }
+            }
+            return 0;
+        };
         took_.clear();
         admitted_slots_.clear();
         size_t at = 0;
@@ -4056,6 +4545,8 @@ const RadBatch* Scheduler::step(int* status) {
                       [&](int32_t a, int32_t b) { return ahead_of(a, b); });
             cache_win_active = false;
             at = 0;
+            lpm_defer_checks = 0;
+            lpm_deferred_this_step = 0;
             return true;
         };
         while (at < waiting_.size() &&
@@ -4108,9 +4599,146 @@ const RadBatch* Scheduler::step(int* status) {
                         admit_cap - (int64_t)plan_.e.size() - 1,
                         (int64_t)free_cards_.size() - 1))
                 : 0;
+            /* Sibling-Aware LPM deferral: if an active in-flight leader (in running_ or admitted
+             * earlier this step) is prefilling an uncached shared prefix with this fresh waiter,
+             * defer this waiter until the leader publishes the shared prefix + checkpoint. Strictly
+             * bounded by `--lpm-sibling-window` checks, shared `kMaxNewProbesPerStep` probe budget,
+             * and anti-starvation caps (`cache_skips`, `sched_max_wait_ms`, `lpm_defer_steps`),
+             * while remaining non-blocking so unrelated waiters behind it still admit. */
+            if (lpm_sibling_on && lpm_deferred_this_step > 0 &&
+                lpm_defer_checks >= (size_t)cfg_.lpm_sibling_window)
+                break;
+            const int64_t lpm_wait_us = lpm_sibling_on ? (lpm_now_us - s.wait_since_us()) : 0;
+            if (lpm_sibling_on && lpm_align > 0 && lpm_min_sh > 0 && !lpm_leaders_.empty() &&
+                lpm_defer_checks < (size_t)cfg_.lpm_sibling_window &&
+                s.req->state == ReqState::Waiting && s.req->n_computed == 0 &&
+                !s.restoring && !s.req->embed && !s.req->parcel_in && !s.req->parcel_out &&
+                s.cache_skips < lpm_max_skips &&
+                !(cfg_.sched_max_wait_ms > 0 && lpm_wait_us > 0 &&
+                  lpm_wait_us / 1000 >= cfg_.sched_max_wait_ms)) {
+                ++lpm_defer_checks;
+                int32_t match_leader = -1;
+                int64_t match_shared = 0;
+                if (s.lpm_cached_leader_id != 0) {
+                    for (const LpmLeaderInfo& li : lpm_leaders_) {
+                        const SchedReq& ls = *reqs_[(size_t)li.slot];
+                        if (!ls.req || ls.req->id != s.lpm_cached_leader_id) continue;
+                        if (s.lpm_cached_shared >= lpm_min_sh &&
+                            leader_can_deliver_locked(li, s.lpm_cached_shared)) {
+                            match_leader = li.slot;
+                            match_shared = s.lpm_cached_shared;
+                        }
+                        break;
+                    }
+                    if (match_leader < 0) {
+                        s.lpm_cached_leader_id = 0;
+                        s.lpm_cached_shared = 0;
+                    }
+                }
+                if (match_leader < 0) {
+                    for (const LpmLeaderInfo& li : lpm_leaders_) {
+                        SchedReq& ls = *reqs_[(size_t)li.slot];
+                        const int64_t sh = sibling_shared_prefix(ls, s, lpm_align);
+                        if (sh < lpm_min_sh || sh <= match_shared) continue;
+                        if (!leader_can_deliver_locked(li, sh)) continue;
+                        match_leader = li.slot;
+                        match_shared = sh;
+                    }
+                    if (match_leader >= 0) {
+                        s.lpm_cached_leader_id = reqs_[(size_t)match_leader]->req->id;
+                        s.lpm_cached_shared = match_shared;
+                    }
+                }
+                if (match_leader >= 0 && match_shared >= lpm_min_sh) {
+                    const int64_t step_tok = std::max<int64_t>(cfg_.max_tok, 1);
+                    const int64_t est_steps = (match_shared + step_tok - 1) / step_tok + 2;
+                    const int64_t max_defer = std::clamp<int64_t>(est_steps, 4, 64);
+                    if (s.lpm_defer_steps < max_defer) {
+                        int32_t cur_hit = 0;
+                        bool have_probe = false;
+                        if (lpm_gen != 0 && s.probe_gen == lpm_gen) {
+                            cur_hit = s.probe_hit_cached;
+                            have_probe = true;
+                        } else if (step_new_probes < kMaxNewProbesPerStep) {
+                            cur_hit = pc_->probe_hit(*s.req);
+                            ++m_.cache_aware_probes;
+                            ++step_new_probes;
+                            if (lpm_gen != 0) {
+                                s.probe_gen = lpm_gen;
+                                s.probe_hit_cached = cur_hit;
+                            }
+                            have_probe = true;
+                        }
+                        if (!have_probe) {
+                            if (lpm_deferred_this_step > 0) break;
+                        } else {
+                            cur_hit = lpm_effective_hit(*s.req, cur_hit);
+                            if (match_shared - cur_hit >= lpm_min_sh) {
+                                SchedReq& ls = *reqs_[(size_t)match_leader];
+                                if (ls.lpm_publish_at == 0 || match_shared < ls.lpm_publish_at)
+                                    ls.lpm_publish_at = match_shared;
+                                if (match_shared > ls.lpm_publish_max)
+                                    ls.lpm_publish_max = match_shared;
+                                if (geo_.checkpoints() && ls.req->n_computed < match_shared) {
+                                    const int64_t cur_ckpt =
+                                        (ls.req->checkpoint_at > 0 && geo_.quantum > 0)
+                                            ? (ls.req->checkpoint_at / geo_.quantum * geo_.quantum)
+                                            : 0;
+                                    if (ls.req->checkpoint_at == 0 ||
+                                        (ls.lpm_armed_ckpt && cur_ckpt <= ls.req->n_computed)) {
+                                        ls.req->checkpoint_at = match_shared;
+                                        ls.lpm_armed_ckpt = true;
+                                    }
+                                }
+                                if (s.lpm_defer_step != cur_step_tag) {
+                                    ++s.lpm_defer_steps;
+                                    s.lpm_defer_step = cur_step_tag;
+                                }
+                                ++lpm_deferred_this_step;
+                                if (!s.lpm_deferred) {
+                                    s.lpm_deferred = true;
+                                    ++m_.lpm_sibling_reorders;
+                                }
+                                ++at;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            /* Arm a sibling-group leader with its shared prefix target before admit_one() so its
+             * very first chunk splits & checkpoints at the shared boundary; rolled back if
+             * admission fails. */
+            const int64_t prev_ckpt_at = s.req->checkpoint_at;
+            const bool    prev_armed_ckpt = s.lpm_armed_ckpt;
+            const int64_t prev_pub_at = s.lpm_publish_at;
+            const int64_t prev_pub_max = s.lpm_publish_max;
+            int64_t leader_ckpt = 0;
+            const int64_t leader_pos =
+                (s.req->state == ReqState::Waiting && s.req->n_computed == 0 && !s.req->embed)
+                    ? lpm_window_leader_info(slot, &leader_ckpt) : 0;
+            if (leader_pos > 0) {
+                const int64_t pub_first =
+                    (leader_ckpt > 0 && s.req->checkpoint_at == 0)
+                        ? std::min(leader_pos, leader_ckpt) : leader_pos;
+                if (s.lpm_publish_at == 0 || pub_first < s.lpm_publish_at)
+                    s.lpm_publish_at = pub_first;
+                if (leader_pos > s.lpm_publish_max)
+                    s.lpm_publish_max = leader_pos;
+                if (geo_.checkpoints() && s.req->checkpoint_at == 0) {
+                    s.req->checkpoint_at = (leader_ckpt > 0) ? leader_ckpt : leader_pos;
+                    s.lpm_armed_ckpt = true;
+                }
+            }
             const bool prev_restore_waited = s.restore_waited;
             const int as = admit_one(s, budget, areserve,
                                      std::max<int64_t>(0, mixed_target_shares));
+            if (as != RAD_OK && leader_pos > 0) {
+                s.req->checkpoint_at = prev_ckpt_at;
+                s.lpm_armed_ckpt = prev_armed_ckpt;
+                s.lpm_publish_at = prev_pub_at;
+                s.lpm_publish_max = prev_pub_max;
+            }
             /* An idle engine that cannot start this request will not be able to on the next
              * step either: nothing is running to free a block or a slot. Fail it and ask the
              * next, instead of returning an empty plan forever (every waiter stays Waiting,
@@ -4249,6 +4877,15 @@ const RadBatch* Scheduler::step(int* status) {
                 mixed_target_prefill_planned_ += s.sched_tokens;
             }
             budget -= s.sched_tokens;
+            s.lpm_defer_steps = 0;
+            s.lpm_defer_step = 0;
+            s.lpm_cached_leader_id = 0;
+            s.lpm_cached_shared = 0;
+            s.lpm_deferred = false;
+            if (lpm_sibling_on && !r.embed && !r.parcel_in && !r.parcel_out &&
+                r.n_computed < (int64_t)r.prompt.size()) {
+                lpm_leaders_.push_back(LpmLeaderInfo{ slot });
+            }
             took_.push_back(at);
             ++at;
         }
@@ -4281,12 +4918,20 @@ const RadBatch* Scheduler::step(int* status) {
                     if (!ws.req || ws.req->state != ReqState::Waiting || ws.req->n_computed != 0 ||
                         ws.restoring || media_waiting_queued(ws))
                         continue;
+                    if (cache_win.lpm_mode && ws.lpm_defer_step == cur_step_tag)
+                        continue;
                     if (ws.req->priority == adm.req->priority && ws.arrival < adm.arrival) {
                         ++ws.cache_skips;
                         jumped = true;
                     }
                 }
-                if (jumped) ++m_.cache_aware_reorders;
+                if (jumped) {
+                    if (cache_win.lpm_mode) ++m_.lpm_sibling_reorders;
+                    if (!cache_win.lpm_mode ||
+                        (cfg_.cache_aware_window > 1 && adm.req->n_cached > 0 &&
+                         cached_kv_utilisation() >= (float)cfg_.cache_aware_threshold))
+                        ++m_.cache_aware_reorders;
+                }
             }
             std::sort(waiting_.begin(), waiting_.end(),
                       [&](int32_t a, int32_t b) { return ahead_of(a, b); });
@@ -4427,6 +5072,15 @@ const RadBatch* Scheduler::step(int* status) {
             if (e.ckpt_restore < 0 || !s.req) continue;
             undo_hit(s);
             drop_card(s);
+            if (s.lpm_armed_ckpt) {
+                s.req->checkpoint_at = 0;
+                s.lpm_armed_ckpt = false;
+            }
+            s.lpm_publish_at = 0;
+            s.lpm_publish_max = 0;
+            s.lpm_published_at = 0;
+            s.lpm_cached_leader_id = 0;
+            s.lpm_cached_shared = 0;
             s.running = false;
             s.req->state = ReqState::Waiting;
             queue_erase(running_, s.slot);
@@ -5042,15 +5696,47 @@ int Scheduler::commit(StepResult& res) {
          * (which happens at planning), so a lookup in between cannot adopt a slot still holding
          * the previous tenant's state. A later restore is enqueued on the same stream behind this
          * save, so issuing the copy is enough. */
+        int64_t committed_ckpt_pos = -1;
         if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0 && pc_) {
             const int64_t cpos = (int64_t)e.ctx_len + e.ckpt_tok + 1;
             /* Counted here, when a commit is actually suppressed. */
             if (take_ckpt_skip(r.id, cpos)) ++m_.draft_window_stale_ckpts;
-            else pc_->commit_checkpoint(r, cpos);
+            else {
+                const bool is_mb = cfg_.msg_boundary_ckpt && is_msg_boundary_pos(r, cpos);
+                if (is_mb) {
+                    pc_->commit_checkpoint_boundary(r, cpos);
+                    ++m_.msg_boundary_ckpts_placed;
+                } else {
+                    pc_->commit_checkpoint(r, cpos);
+                }
+                committed_ckpt_pos = cpos;
+            }
         }
 
         if (e.is_prefill) {
             r.n_computed += e.n_tokens;
+            /* Sibling-Aware LPM mid-prefill publish: as soon as an active sibling leader finishes
+             * its shared prefix (or commits an intermediate checkpoint below its deepest sibling
+             * target), publish its computed prompt blocks so waiting siblings admit as immediate
+             * prefix hits on the very next step, preserving any deeper `lpm_publish_max`. */
+            const bool hit_pub_target = (s.lpm_publish_at > 0 && r.n_computed >= s.lpm_publish_at);
+            const bool hit_mid_ckpt = (committed_ckpt_pos > 0 &&
+                                       s.lpm_publish_max >= committed_ckpt_pos &&
+                                       committed_ckpt_pos > s.lpm_published_at);
+            if (hit_pub_target || hit_mid_ckpt) {
+                const int64_t pub_upto = std::min<int64_t>(r.n_computed, (int64_t)r.prompt.size());
+                if (pub_upto > s.lpm_published_at) {
+                    if (publish_prefix(s, pub_upto)) s.lpm_published_at = pub_upto;
+                }
+                if (hit_pub_target) {
+                    if (s.lpm_publish_max > r.n_computed) {
+                        s.lpm_publish_at = s.lpm_publish_max;
+                    } else {
+                        s.lpm_publish_at = 0;
+                        s.lpm_publish_max = 0;
+                    }
+                }
+            }
             /* The chunk is committed: a window group returns its blocks below the window now,
              * not at this sequence's next ensure(), which may be steps away. */
             kv_->trim_window(r.id, r.n_computed);

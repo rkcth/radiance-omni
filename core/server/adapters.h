@@ -139,6 +139,9 @@ inline SchedMetrics bridge_metrics(const rad::SchedMetrics& m) {
     o.spec_budget_trimmed_steps = m.spec_budget_trimmed_steps;
     o.spec_budget_trimmed_drafts = m.spec_budget_trimmed_drafts;
     o.spec_budget_zero_steps = m.spec_budget_zero_steps;
+    o.lpm_sibling_reorders = m.lpm_sibling_reorders;
+    o.msg_boundary_ckpts_placed = m.msg_boundary_ckpts_placed;
+    o.msg_boundary_ckpt_hits = m.msg_boundary_ckpt_hits;
     o.draft_acc_gated_steps = m.draft_acc_gated_steps;
     o.draft_reach_declined_steps = m.draft_reach_declined_steps;
     o.draft_spec_off_seqs = m.draft_spec_off_seqs;
@@ -400,6 +403,10 @@ public:
     bool stopped() const override { return d_.stopped(); }
     std::string stop_hit() const override { return d_.stop_hit(); }
     void defer_stops_until(const std::string& m) override { d_.defer_stops_until(m); }
+    void defer_stops_until_token(int32_t id) override { d_.defer_stops_until_token(id); }
+    void track_think_close_token(int32_t id) override { d_.track_think_close_token(id); }
+    void take_think_close_ends(std::vector<size_t>* out) override { d_.take_think_close_ends(out); }
+    bool tracks_think_close_token() const override { return true; }
 private:
     Detokenizer d_;
 };
@@ -480,6 +487,12 @@ public:
         return std::unique_ptr<IDetokenizer>(new DetokenizerBridge(vocab_, stops, preserved));
     }
 
+    bool is_special_or_added_token(int32_t id) const override {
+        if (id < 0 || id >= vocab_->n_tokens()) return false;
+        const auto t = vocab_->type(id);
+        return t == RAD_TT_CONTROL || t == RAD_TT_USER_DEFINED;
+    }
+
 private:
     std::shared_ptr<const Vocab> vocab_;
     Tokenizer                    tok_;
@@ -511,6 +524,22 @@ public:
         if (keep_) raw_.append(text);
         s_->feed(text, out ? &ev_ : nullptr);
         move_out(out);
+    }
+
+    void set_think_close_token_gate(bool enabled) override {
+        s_->set_think_close_token_gate(enabled);
+    }
+
+    void set_think_close_code_guard(bool enabled) override {
+        s_->set_think_close_code_guard(enabled);
+    }
+
+    void mark_think_close_end(size_t raw_reply_end_offset, bool forced = false) override {
+        s_->mark_think_close_end(raw_reply_end_offset, forced);
+    }
+
+    bool in_reasoning() const override {
+        return s_->in_reasoning();
     }
 
     void finish(std::vector<ReplyDelta>* out) override {
@@ -732,7 +761,14 @@ public:
         out->preserved_tokens    = declared_ ? chat_format_markers(f) : p.preserved_tokens;
         out->grammar_raw         = false;
         out->grammar_defer_think = false;
+        out->grammar_defer_think_breaks.clear();
         out->grammar_triggers.clear();
+        if (opt.prompt_only) {
+            out->grammar.clear();
+            out->grammar_lazy = false;
+            out->parser.reset();
+            return RAD_OK;
+        }
 
         /* The grammar and the parser below are pure functions of the tools, the schema, the
          * generation prompt and the call options -- all fixed for this deployment's format --
@@ -764,10 +800,11 @@ public:
             if (it != built_.end()) {
                 built_lru_.splice(built_lru_.begin(), built_lru_, it->second.lru_it);
                 const BuiltCall& b = it->second;
-                out->grammar             = b.grammar;
-                out->grammar_lazy        = b.grammar_lazy;
-                out->grammar_defer_think = b.grammar_defer_think;
-                out->grammar_raw         = b.grammar_raw;
+                out->grammar                    = b.grammar;
+                out->grammar_lazy               = b.grammar_lazy;
+                out->grammar_defer_think        = b.grammar_defer_think;
+                out->grammar_defer_think_breaks = b.grammar_defer_think_breaks;
+                out->grammar_raw                = b.grammar_raw;
                 out->grammar_triggers    = b.triggers;
                 out->parser              = b.parser;
                 out->think_open          = b.think_open;
@@ -822,9 +859,10 @@ public:
                 if (why) *why = "the grammar for this request could not be built: " + gerr;
                 return RAD_E_INVAL;
             }
-            out->grammar             = std::move(g.text);
-            out->grammar_lazy        = g.lazy;
-            out->grammar_defer_think = g.defer_think;
+            out->grammar                    = std::move(g.text);
+            out->grammar_lazy               = g.lazy;
+            out->grammar_defer_think        = g.defer_think;
+            out->grammar_defer_think_breaks = std::move(g.defer_think_breaks);
             for (const std::string& w : g.trigger_words)
                 out->grammar_triggers.push_back({ kTriggerWord, w });
         } else if (p.grammar.empty() && !opt.grammar.empty()) {
@@ -876,19 +914,21 @@ public:
         out->parser = std::make_shared<ReplyParserBridge>(std::move(rp));
         if (!built_key.empty()) {
             BuiltCall b;
-            b.grammar             = out->grammar;
-            b.grammar_lazy        = out->grammar_lazy;
-            b.grammar_defer_think = out->grammar_defer_think;
-            b.grammar_raw         = out->grammar_raw;
-            b.triggers            = out->grammar_triggers;
-            b.parser              = out->parser;
-            b.think_open          = out->think_open;
-            b.think_close         = out->think_close;
-            b.think_frame         = out->think_frame;
-            b.think_starts_open   = out->think_starts_open;
+            b.grammar                    = out->grammar;
+            b.grammar_lazy               = out->grammar_lazy;
+            b.grammar_defer_think        = out->grammar_defer_think;
+            b.grammar_defer_think_breaks = out->grammar_defer_think_breaks;
+            b.grammar_raw                = out->grammar_raw;
+            b.triggers                   = out->grammar_triggers;
+            b.parser                     = out->parser;
+            b.think_open                 = out->think_open;
+            b.think_close                = out->think_close;
+            b.think_frame                = out->think_frame;
+            b.think_starts_open          = out->think_starts_open;
             size_t entry_bytes = built_key.size() + b.grammar.size() +
                                  b.think_open.size() + b.think_close.size() + b.think_frame.size();
             for (const auto& tr : b.triggers) entry_bytes += tr.value.size();
+            for (const auto& br : b.grammar_defer_think_breaks) entry_bytes += br.size();
             b.bytes = entry_bytes;
             if (entry_bytes <= kMaxBuiltBytes) {
                 std::lock_guard<std::mutex> lk(built_mu_);
@@ -937,6 +977,7 @@ private:
         std::string grammar;
         bool grammar_lazy = false;
         bool grammar_defer_think = false;
+        std::vector<std::string> grammar_defer_think_breaks;
         bool grammar_raw = false;
         std::vector<SamplingParams::GrammarTrigger> triggers;
         std::shared_ptr<IReplyParser> parser;

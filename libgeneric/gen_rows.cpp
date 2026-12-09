@@ -116,6 +116,21 @@ static const RadConstraint cDflashTree[] = {
     C_DIV("rank", 32), C_LE("rank", 512), C_GE("nodes", 1), C_LE("nodes", 63),
     C_IN("dtype", "bf16"),
 };
+static const RadConstraint cDfly2Init[] = {
+    C_GE("block", 1), C_LE("block", 64), C_GE("n", 1), C_IN("dtype", "bf16 f32"),
+};
+static const RadConstraint cDfly2Merge[] = {
+    C_GE("block", 1), C_LE("block", 64), C_GE("head_dim", 1), C_LE("head_dim", 256),
+    C_GE("n_head", 1), C_GE("n_head_kv", 1), C_IN("dtype", "bf16 f32"),
+};
+static const RadConstraint cDfly2Bga[] = {
+    C_GE("slot", 0), C_LE("slot", 63), C_GE("max_slots", 1), C_LE("max_slots", 64),
+    C_GE("head_dim", 1), C_LE("head_dim", 256), C_GE("n_head", 1), C_GE("n_head_kv", 1),
+    C_IN("dtype", "bf16 f32"),
+};
+static const RadConstraint cGatherI32[] = {
+    C_GE("n", 1), C_IN("dtype", "i32"),
+};
 
 static const RadConstraint cAttnLocalRel[] = {
     C_IN("dtype", "bf16"), C_LE("left", 63), C_EQ("right", 0),
@@ -1578,6 +1593,30 @@ ROW_DEV_NOTUNE("gather_rows_u8", "gather_rows", "elem",
     "n a multiple of 4; source and destination row pitches are read off the operands",
     "i32 indices, u8 rows",
     GEN_PRIO_ONLY, cU8Row4, gen_rad_gather_rows_u8, nullptr, nullptr, nullptr, gen_shape_gather_rows_u8),
+
+ROW_DEV_NOTUNE("gather_rows_i32", "gather_rows", "elem",
+    "y[i, :] = x[idx[i], :] over i32 rows, one workgroup a row, 4 bytes a thread",
+    "any n >= 1; source and destination row pitches are read off the operands",
+    "i32 indices, i32 rows",
+    GEN_PRIO_ONLY, cGatherI32, gen_rad_gather_rows_i32),
+
+ROW_DEV_NOTUNE("dfly2_init_block_gen", "dfly2_init_block", "draft",
+    "DFly2-KV draft block init (anchor + gated MTP fusion at slot 0, mask_emb broadcast)",
+    "block 1..64, bf16/f32",
+    "bf16/f32 activations and weights",
+    GEN_PRIO_ONLY, cDfly2Init, gen_rad_dfly2_init_block),
+
+ROW_DEV_NOTUNE("dfly2_intra_merge_gen", "dfly2_intra_merge", "draft",
+    "DFly2-KV online-softmax merge of paged context (out, lse) with ephemeral intra-block KV",
+    "block 1..64, head_dim <= 256, bf16/f32",
+    "bf16/f32 q/k/v/ctx_out/gate/out, f32 ctx_lse",
+    GEN_PRIO_ONLY, cDfly2Merge, gen_rad_dfly2_intra_merge),
+
+ROW_DEV_NOTUNE("dfly2_block_gated_attn_gen", "dfly2_block_gated_attn", "draft",
+    "DFly2-KV causal block-gated intra-block attentive correction added to context output",
+    "max_slots <= 64, head_dim <= 256, bf16/f32",
+    "bf16/f32 q/k/v/ctx_out/gate_in/out and bias/sink weights",
+    GEN_PRIO_ONLY, cDfly2Bga, gen_rad_dfly2_block_gated_attn),
 
 ROW_DEV_NOTUNE("scatter_rows_u8", "scatter_rows", "elem",
     "x[idx[i], :] = v[i, :] over opaque bytes, one workgroup a row, 4 bytes a thread",

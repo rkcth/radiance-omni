@@ -1,0 +1,330 @@
+/* omni_model_profiles.cpp -- Radiance Omni Wave-2 Per-Model Verified Default Profiles.
+ *
+ * OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
+ * Never include this file or its hooks in upstream StillDeadcode/radiance PRs.
+ */
+#include "config/omni_model_profiles.h"
+
+#ifdef RAD_OMNI_ONLY
+
+#include <algorithm>
+#include <cctype>
+
+namespace rad::omni {
+
+const char* kv_test_status_name(KvTestStatus s) {
+    switch (s) {
+        case KvTestStatus::UntestedSafeBf16:    return "untested-safe-bf16";
+        case KvTestStatus::PinnedBf16Sensitive: return "pinned-bf16-sensitive";
+        case KvTestStatus::VerifiedI8:          return "verified-i8";
+    }
+    return "untested-safe-bf16";
+}
+
+namespace {
+
+std::string to_lower_trimmed(const std::string& raw) {
+    size_t lo = 0, hi = raw.size();
+    while (lo < hi && std::isspace(static_cast<unsigned char>(raw[lo]))) ++lo;
+    while (hi > lo && std::isspace(static_cast<unsigned char>(raw[hi - 1]))) --hi;
+    std::string out;
+    out.reserve(hi - lo);
+    for (size_t i = lo; i < hi; ++i)
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(raw[i]))));
+    return out;
+}
+
+bool ends_with_ci(const std::string& s, const char* suf) {
+    const std::string sl = to_lower_trimmed(s);
+    const std::string fl = to_lower_trimmed(suf);
+    if (sl.size() < fl.size()) return false;
+    return sl.compare(sl.size() - fl.size(), fl.size(), fl) == 0;
+}
+
+/* Reject strings that look like host filesystem paths or model filenames so matching NEVER
+ * depends on brittle local paths. HuggingFace-style "Org/Model-Name" repo IDs have at most
+ * one slash, do not start with '/' or '.', and carry no model file extension. */
+bool looks_like_filesystem_path(const std::string& raw) {
+    const std::string s = to_lower_trimmed(raw);
+    if (s.empty()) return true;
+    if (s[0] == '/' || s[0] == '\\' || s[0] == '~') return true;
+    if (s.rfind("./", 0) == 0 || s.rfind("../", 0) == 0 ||
+        s.rfind(".\\", 0) == 0 || s.rfind("..\\", 0) == 0)
+        return true;
+    if (s.find('\\') != std::string::npos) return true;
+    if (s.size() >= 2 && std::isalpha(static_cast<unsigned char>(s[0])) && s[1] == ':')
+        return true;
+    int slashes = 0;
+    for (char ch : s) {
+        if (ch == '/') ++slashes;
+        if (static_cast<unsigned char>(ch) < 0x20 || static_cast<unsigned char>(ch) >= 0x7f)
+            return true;
+    }
+    if (slashes > 1) return true;
+    if (ends_with_ci(s, ".rad") || ends_with_ci(s, ".omni") ||
+        ends_with_ci(s, ".gguf") || ends_with_ci(s, ".safetensors") ||
+        ends_with_ci(s, ".bin") || ends_with_ci(s, ".json"))
+        return true;
+    return false;
+}
+
+std::vector<std::string> tokenize_model_name(const std::string& raw) {
+    std::vector<std::string> base_tokens;
+    if (looks_like_filesystem_path(raw)) return base_tokens;
+
+    std::string cur;
+    auto flush = [&]() {
+        if (!cur.empty()) {
+            base_tokens.push_back(cur);
+            cur.clear();
+        }
+    };
+    for (unsigned char ch : raw) {
+        if (std::isalnum(ch)) {
+            cur.push_back(static_cast<char>(std::tolower(ch)));
+        } else {
+            flush();
+        }
+    }
+    flush();
+
+    /* Include adjacent 2- and 3-part concatenations so canonical HF repo names such as
+     * "google/gemma-4-31b-it", "Qwen/Qwen3.5-27B", "IncoAI/Inkling-2-Mini", and
+     * "zai-org/GLM-5-Next" match their normalized family tokens ("gemma4", "qwen35",
+     * "inkling2", "glm5next"). */
+    std::vector<std::string> out = base_tokens;
+    for (size_t i = 0; i + 1 < base_tokens.size(); ++i) {
+        out.push_back(base_tokens[i] + base_tokens[i + 1]);
+        if (i + 2 < base_tokens.size())
+            out.push_back(base_tokens[i] + base_tokens[i + 1] + base_tokens[i + 2]);
+    }
+    return out;
+}
+
+}  /* namespace */
+
+const std::vector<ModelDefaultProfile>& model_default_profiles() {
+    static const std::vector<ModelDefaultProfile> kProfiles = {
+        /* 1. Qwen4-35B-A3B (`qwen4exp`):
+         *    - Empirically verified i8 KV cache (+0.000056 nats / +0.27% True-BF16 KL on
+         *      Superquant RCO-4.3, 36/36 100% 256K NIAH, 2.09M KV on 2x R9700).
+         *    - Official Qwen4-35B-A3B generation_config.json & README (Thinking Mode):
+         *      temperature=1.0, top_p=0.95, top_k=20, presence_penalty=0.0.
+         *    - DFlash2 -> d=7 adaptive (draft-depth-load=off); Serial MTP -> d=2 + suffix:6. */
+        ModelDefaultProfile{
+            "qwen4-35b-a3b",
+            "Qwen4-35B-A3B",
+            { "qwen4exp" },
+            { "qwen4", "qwen4exp" },
+            std::string("i8"),
+            KvTestStatus::VerifiedI8,
+            "+0.000056 nats (+0.27% True-BF16 KL on Superquant RCO-4.3), 36/36 (100%) 256K NIAH, 2.09M KV on 2x R9700",
+            ModelSamplingDefaults{ 1.0f, 0.95f, 20, std::nullopt, 0.0f },
+            "Qwen4-35B-A3B official generation_config.json & README (Thinking Mode: T=1.0, top_p=0.95, top_k=20, presence_penalty=0.0)",
+            ModelDraftPolicy::Qwen4Auto,
+            "DFlash2 -> d=7 adaptive (draft-depth-load=off); Serial MTP -> d=2 + suffix:6",
+        },
+
+        /* 2. Inkling 2 (`inkling2`):
+         *    - Empirically KV-quant sensitive: explicitly pinned lossless bf16 (never auto-i8).
+         *    - Official Inkling-2-Mini generation_config.json: do_sample=true, temperature=1.0. */
+        ModelDefaultProfile{
+            "inkling2",
+            "Inkling-2",
+            { "inkling2", "inkling" },
+            { "inkling", "inkling2" },
+            std::string("bf16"),
+            KvTestStatus::PinnedBf16Sensitive,
+            "Empirically KV-quant sensitive -- pinned lossless bf16 (never auto-switched to i8)",
+            ModelSamplingDefaults{ 1.0f, std::nullopt, std::nullopt, std::nullopt, std::nullopt },
+            "Inkling-2-Mini official generation_config.json (T=1.0, do_sample=true)",
+            ModelDraftPolicy::None,
+            "",
+        },
+
+        /* 3. Gemma 4 (`gemma4`):
+         *    - Untested on True-BF16 KLD matrix -> safe lossless bf16.
+         *    - Official Gemma 4 generation_config.json: temperature=1.0, top_p=0.95, top_k=64. */
+        ModelDefaultProfile{
+            "gemma4",
+            "Gemma 4",
+            { "gemma4" },
+            { "gemma4" },
+            std::nullopt,
+            KvTestStatus::UntestedSafeBf16,
+            "Untested on True-BF16 KLD matrix -- stays safe lossless bf16",
+            ModelSamplingDefaults{ 1.0f, 0.95f, 64, std::nullopt, std::nullopt },
+            "Gemma 4 official generation_config.json (T=1.0, top_p=0.95, top_k=64)",
+            ModelDraftPolicy::None,
+            "",
+        },
+
+        /* 4. Qwen3.5 / Qwen3.8 (`qwen35`, `qwen35moe`):
+         *    - Untested on True-BF16 KLD matrix -> safe lossless bf16.
+         *    - Official Qwen3.5/3.8 generation_config.json: temperature=1.0, top_p=0.95, top_k=20. */
+        ModelDefaultProfile{
+            "qwen35",
+            "Qwen3.5/3.8",
+            { "qwen35", "qwen35moe" },
+            { "qwen35", "qwen38" },
+            std::nullopt,
+            KvTestStatus::UntestedSafeBf16,
+            "Untested on True-BF16 KLD matrix -- stays safe lossless bf16",
+            ModelSamplingDefaults{ 1.0f, 0.95f, 20, std::nullopt, std::nullopt },
+            "Qwen3.5/3.8 official generation_config.json (T=1.0, top_p=0.95, top_k=20)",
+            ModelDraftPolicy::None,
+            "",
+        },
+
+        /* 5. Ripple (`ricursive`):
+         *    - Untested on True-BF16 KLD matrix -> safe lossless bf16.
+         *    - Official Ripple-65B-Preview generation_config.json: temperature=1.0, top_p=0.95. */
+        ModelDefaultProfile{
+            "ripple",
+            "Ripple (Ricursive)",
+            { "ricursive" },
+            { "ripple", "ricursive" },
+            std::nullopt,
+            KvTestStatus::UntestedSafeBf16,
+            "Untested on True-BF16 KLD matrix -- stays safe lossless bf16",
+            ModelSamplingDefaults{ 1.0f, 0.95f, std::nullopt, std::nullopt, std::nullopt },
+            "Ripple-65B-Preview official generation_config.json (T=1.0, top_p=0.95)",
+            ModelDraftPolicy::None,
+            "",
+        },
+
+        /* 6. DeepSeek 4.1 (`deepseek41`):
+         *    - Untested on True-BF16 KLD matrix -> safe lossless bf16. */
+        ModelDefaultProfile{
+            "deepseek41",
+            "DeepSeek 4.1",
+            { "deepseek41" },
+            { "deepseek41" },
+            std::nullopt,
+            KvTestStatus::UntestedSafeBf16,
+            "Untested on True-BF16 KLD matrix -- stays safe lossless bf16",
+            ModelSamplingDefaults{},
+            "",
+            ModelDraftPolicy::None,
+            "",
+        },
+
+        /* 7. GLM-5-Next (`glm5next`):
+         *    - Untested on True-BF16 KLD matrix -> safe lossless bf16. */
+        ModelDefaultProfile{
+            "glm5next",
+            "GLM-5-Next",
+            { "glm5next" },
+            { "glm5next" },
+            std::nullopt,
+            KvTestStatus::UntestedSafeBf16,
+            "Untested on True-BF16 KLD matrix -- stays safe lossless bf16",
+            ModelSamplingDefaults{},
+            "",
+            ModelDraftPolicy::None,
+            "",
+        },
+    };
+    return kProfiles;
+}
+
+const ModelDefaultProfile* match_model_profile(const std::string& model_arch,
+                                               const std::string& model_name) {
+    const auto& profiles = model_default_profiles();
+    const std::string arch_lc = to_lower_trimmed(model_arch);
+
+    /* Pass 1 (authoritative): exact canonical arch_id match. */
+    if (!arch_lc.empty() && arch_lc != "unknown") {
+        for (const ModelDefaultProfile& p : profiles) {
+            for (const std::string& a : p.match_arches) {
+                if (arch_lc == a) return &p;
+            }
+        }
+        /* Known, non-empty, unrelated architecture: NEVER fall back to model_name tokens
+         * (prevents e.g. a Llama distill named "...-Qwen4-..." from matching qwen4exp). */
+        return nullptr;
+    }
+
+    /* Pass 2 (fallback ONLY when arch_id is absent or "unknown"): normalized non-path
+     * model_name token match. Strictly refuses VerifiedI8 KV promotion and model-specific
+     * draft auto-policies via token fallback -- those ALWAYS require exact arch_id! */
+    const std::vector<std::string> tokens = tokenize_model_name(model_name);
+    if (!tokens.empty()) {
+        for (const ModelDefaultProfile& p : profiles) {
+            if (p.kv_test_status == KvTestStatus::VerifiedI8 ||
+                p.draft_policy != ModelDraftPolicy::None)
+                continue;
+            for (const std::string& want : p.match_tokens) {
+                if (std::find(tokens.begin(), tokens.end(), want) != tokens.end())
+                    return &p;
+            }
+        }
+    }
+    return nullptr;
+}
+
+SamplingParams resolve_profile_sampling(const ModelDefaultProfile* profile,
+                                        bool omni_policy_active,
+                                        const GenSampling& file_stated,
+                                        const Config& cfg,
+                                        bool* used_gen_fields_out) {
+    SamplingParams sp{};
+    bool used_gen_fields = false;
+    const bool has_file_sampling = file_stated.any();
+
+    /* Tier 3: Omni per-model recommended defaults (applied ONLY when omni policy is active).
+     * Mirrors engine.cpp's file-source contract: when a higher-tier file/sidecar/container
+     * generation_config states any sampling (`file_stated.any()`), it is used whole without
+     * blending any lower-tier profile sampling fields (including presence_penalty, preserving
+     * e.g. `do_sample: false` greedy generation_config.json cleanly). */
+    if (omni_policy_active && profile && profile->sampling.any() && !has_file_sampling) {
+        if (profile->sampling.temperature && cfg.sample_temp < 0.0f) {
+            sp.temp = *profile->sampling.temperature;
+            used_gen_fields = true;
+        }
+        if (profile->sampling.top_p && cfg.sample_top_p < 0.0f) {
+            sp.top_p = *profile->sampling.top_p;
+            used_gen_fields = true;
+        }
+        if (profile->sampling.top_k && cfg.sample_top_k < 0) {
+            sp.top_k = *profile->sampling.top_k;
+            used_gen_fields = true;
+        }
+        if (profile->sampling.min_p && cfg.sample_min_p < 0.0f) {
+            sp.min_p = *profile->sampling.min_p;
+            used_gen_fields = true;
+        }
+        if (profile->sampling.presence_penalty && !cfg.sample_pres_penalty.has_value()) {
+            sp.pres_penalty = *profile->sampling.presence_penalty;
+        }
+    }
+
+    /* Tier 2b: File / sidecar / container generation.* metadata overrides profile & base. */
+    sp = file_stated.onto(sp);
+
+    /* Tier 2a: Explicit server CLI / YAML overrides take highest server-level priority. */
+    if (cfg.sample_temp  >= 0.0f) sp.temp  = cfg.sample_temp;
+    if (cfg.sample_top_p >= 0.0f) sp.top_p = cfg.sample_top_p;
+    if (cfg.sample_min_p >= 0.0f) sp.min_p = cfg.sample_min_p;
+    if (cfg.sample_top_k >= 0)    sp.top_k = cfg.sample_top_k;
+
+    if (cfg.sample_typical_p)          sp.typical_p          = *cfg.sample_typical_p;
+    if (cfg.sample_rep_penalty)        sp.rep_penalty        = *cfg.sample_rep_penalty;
+    if (cfg.sample_pres_penalty)       sp.pres_penalty       = *cfg.sample_pres_penalty;
+    if (cfg.sample_freq_penalty)       sp.freq_penalty       = *cfg.sample_freq_penalty;
+    if (cfg.sample_penalty_last_n)     sp.penalty_last_n     = *cfg.sample_penalty_last_n;
+    if (cfg.sample_dry_multiplier)     sp.dry_multiplier     = *cfg.sample_dry_multiplier;
+    if (cfg.sample_dry_base)           sp.dry_base           = *cfg.sample_dry_base;
+    if (cfg.sample_dry_allowed_length) sp.dry_allowed_length = *cfg.sample_dry_allowed_length;
+    if (cfg.sample_dry_penalty_last_n) sp.dry_penalty_last_n = *cfg.sample_dry_penalty_last_n;
+    if (cfg.sample_dry_seq_breakers)   sp.dry_seq_breakers   = *cfg.sample_dry_seq_breakers;
+    if (cfg.sample_xtc_probability)    sp.xtc_probability    = *cfg.sample_xtc_probability;
+    if (cfg.sample_xtc_threshold)      sp.xtc_threshold      = *cfg.sample_xtc_threshold;
+
+    if (used_gen_fields_out) *used_gen_fields_out = used_gen_fields;
+    return sp;
+}
+
+}  /* namespace rad::omni */
+
+#endif  /* RAD_OMNI_ONLY */

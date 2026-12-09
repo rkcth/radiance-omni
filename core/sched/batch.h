@@ -23,6 +23,9 @@
 
 namespace rad {
 
+class CastOutRouteCache;
+struct CastOutRouteSeed;
+
 /* Pre-scanned vocabulary table for Guard 2 (token-level markdown code-fence & <tool_call>
  * OUTPUT steering suspension). Built once at model load from the decoded vocabulary; shared
  * read-only via std::shared_ptr across BatchBuilder/Engine steps with zero per-step allocation. */
@@ -519,6 +522,13 @@ struct CastRuntimeConfig {
      * (non-owning pointers into Engine's fixed arrays; null when OFF => 0% overhead). */
     const float*    softshield_by_card  = nullptr;
     const uint64_t* softshield_card_seq = nullptr;
+    /* HATS Phase 2: opt-in 4-bit turn-context route masks & factorized dual-slot OUTPUT_ROUTE
+     * persistence (all false/null by default -> 100% bit-exact legacy d_cast_on_rows!). */
+    bool                             has_route_ctx_masks     = false;
+    bool                             factorized_output_route = false;
+    CastOutRouteCache*               out_route_cache         = nullptr; /* step-thread owned LRU */
+    uint64_t*                        out_route_valid_seq     = nullptr; /* [256] owning seq per card */
+    std::vector<CastOutRouteSeed>*   out_route_seeds         = nullptr; /* per-step pending seeds */
     ReasoningSpan explicit_reasoning{};     /* explicit bundle-level <think>/<\/think> override (beats req span) */
     ReasoningSpan default_reasoning{};      /* auto-resolved <think>/<\/think> fallback for multi-token BPE models */
 
@@ -605,9 +615,13 @@ struct StepEntry {
 /* Deferred CAST route publication event: stores sequence id rather than raw Request::sink*
  * so publication under Scheduler::mu_ cannot race request cancellation/retirement. */
 struct CastRouteEvent {
-    int32_t  card        = -1;
-    uint64_t req_id      = 0;
-    bool     notify_sink = false;
+    int32_t  card               = -1;
+    uint64_t req_id             = 0;
+    bool     notify_sink        = false;
+    bool     cache_output_route = false;
+    bool     log_route          = true;
+    uint64_t last_user_hash     = 0;
+    uint8_t  turn_ctx           = 0;
 };
 
 struct StepPlan {

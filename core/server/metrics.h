@@ -204,6 +204,7 @@ private:
     Counter c_draft_refills_, c_draft_refill_tokens_, c_window_seed_failures_;
     Counter c_draft_window_stale_ckpts_, c_draft_gated_steps_, c_draft_acc_gated_steps_;
     Counter c_spec_budget_trimmed_steps_, c_spec_budget_trimmed_drafts_, c_spec_budget_zero_steps_;
+    Counter c_lpm_sibling_reorders_, c_msg_boundary_ckpts_placed_, c_msg_boundary_ckpt_hits_;
     Counter c_draft_reach_declined_steps_;
     Gauge   g_draft_spec_off_seqs_;
     Counter c_lookup_proposals_, c_lookup_held_, c_lookup_held_drafts_, c_lookup_held_hits_;

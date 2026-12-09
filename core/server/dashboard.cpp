@@ -184,6 +184,19 @@ bool tune_from_query(const HttpRequest& req, CvecTune* out, std::string* why) {
             out->condition_layer = std::stoi(v);
         }
     }
+    if (const auto it = req.query.find("condition_layer2"); it != req.query.end()) {
+        const std::string& v = it->second;
+        if (v.empty() || v.size() > 6 || v.find_first_not_of("0123456789") != std::string::npos) {
+            *why = "condition_layer2 must be a positive layer number";
+            return false;
+        }
+        const int lv = std::stoi(v);
+        if (lv < 1) {
+            *why = "condition_layer2 must be a positive layer number";
+            return false;
+        }
+        out->condition_layer2 = lv;
+    }
     if (const auto it = req.query.find("condition_threshold"); it != req.query.end()) {
         const std::string& v = it->second;
         char* end = nullptr;
@@ -200,6 +213,25 @@ bool tune_from_query(const HttpRequest& req, CvecTune* out, std::string* why) {
         else if (v == "0" || v == "false") out->condition_invert = false;
         else {
             *why = "condition_invert must be true or false";
+            return false;
+        }
+    }
+    if (const auto it = req.query.find("condition_threshold2"); it != req.query.end()) {
+        const std::string& v = it->second;
+        char* end = nullptr;
+        const float t = std::strtof(v.c_str(), &end);
+        if (v.empty() || end != v.c_str() + v.size() || !std::isfinite(t) || t < -1.0f || t > 1.0f) {
+            *why = "condition_threshold2 must be a finite number in [-1.0, 1.0]";
+            return false;
+        }
+        out->condition_threshold2 = t;
+    }
+    if (const auto it = req.query.find("condition_invert2"); it != req.query.end()) {
+        const std::string& v = it->second;
+        if (v == "1" || v == "true") out->condition_invert2 = true;
+        else if (v == "0" || v == "false") out->condition_invert2 = false;
+        else {
+            *why = "condition_invert2 must be true or false";
             return false;
         }
     }
@@ -249,6 +281,13 @@ bool tune_from_json(const json& body, CvecTune* out, std::string* why) {
         }
         out->condition_layer = it->get<int>();
     }
+    if (const auto it = body.find("condition_layer2"); it != body.end() && !it->is_null()) {
+        if (!it->is_number_integer() || it->get<double>() < 1 || it->get<double>() > 999999) {
+            *why = "condition_layer2 must be a positive layer number";
+            return false;
+        }
+        out->condition_layer2 = it->get<int>();
+    }
     if (const auto it = body.find("condition_threshold"); it != body.end() && !it->is_null()) {
         const double t = it->is_number() ? it->get<double>() : 0.0;
         if (!it->is_number() || !std::isfinite(t) || t < -1.0 || t > 1.0) {
@@ -263,6 +302,21 @@ bool tune_from_json(const json& body, CvecTune* out, std::string* why) {
             return false;
         }
         out->condition_invert = it->get<bool>();
+    }
+    if (const auto it = body.find("condition_threshold2"); it != body.end() && !it->is_null()) {
+        const double t = it->is_number() ? it->get<double>() : 0.0;
+        if (!it->is_number() || !std::isfinite(t) || t < -1.0 || t > 1.0) {
+            *why = "condition_threshold2 must be a finite number in [-1.0, 1.0]";
+            return false;
+        }
+        out->condition_threshold2 = (float)t;
+    }
+    if (const auto it = body.find("condition_invert2"); it != body.end() && !it->is_null()) {
+        if (!it->is_boolean()) {
+            *why = "condition_invert2 must be a boolean";
+            return false;
+        }
+        out->condition_invert2 = it->get<bool>();
     }
     return true;
 }
@@ -341,8 +395,10 @@ HttpResponse Server::handle_control_vectors(const HttpRequest& req) {
             for (const auto& [key, value] : body.items()) {
                 (void)value;
                 if (key != "model" && key != "strength" && key != "first" && key != "last" &&
-                    key != "mode" && key != "condition_layer" && key != "condition_threshold" &&
-                    key != "condition_invert" && !(upload && (key == "name" || key == "path")))
+                    key != "mode" && key != "condition_layer" && key != "condition_layer2" &&
+                    key != "condition_threshold" && key != "condition_invert" &&
+                    key != "condition_threshold2" && key != "condition_invert2" &&
+                    !(upload && (key == "name" || key == "path")))
                     return bad("unknown field '" + key + "'");
             }
             if (!tune_from_json(body, &tune, &why)) return bad(why);
@@ -355,7 +411,7 @@ HttpResponse Server::handle_control_vectors(const HttpRequest& req) {
                 rc = cv.upload_path(n->get<std::string>(), p->get<std::string>(), tune, &why);
             } else {
                 if (tune.empty())
-                    return bad("give strength, first, last, mode, condition_layer, condition_threshold or condition_invert");
+                    return bad("give strength, first, last, mode, condition_layer, condition_layer2, condition_threshold, condition_invert, condition_threshold2 or condition_invert2");
                 rc = cv.retune(param->second, tune, &why);
             }
         }

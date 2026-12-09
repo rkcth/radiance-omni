@@ -82,7 +82,9 @@ uint32_t derive_hats_flags(const Json& m, const std::vector<HatsTensorWrite>& te
     if (m.contains("hc_streams") && m["hc_streams"].is_number_integer() &&
         m["hc_streams"].get<int64_t>() > 1)
         flags |= HATS_FLAG_PER_STREAM;
-    if (m.contains("condition_layer") && !m["condition_layer"].is_null())
+    const bool is_cast = m.contains("mode") && m["mode"].is_string() && m["mode"].get<std::string>() == "cast";
+    if (!is_cast && ((m.contains("condition_layer") && !m["condition_layer"].is_null()) ||
+                     (m.contains("condition_layer2") && !m["condition_layer2"].is_null())))
         flags |= HATS_FLAG_HAS_CONDITIONAL;
     if (m.contains("auto_refusal") && m["auto_refusal"].is_object()) {
         const auto& ar = m["auto_refusal"];
@@ -96,7 +98,9 @@ uint32_t derive_hats_flags(const Json& m, const std::vector<HatsTensorWrite>& te
         if (t.name.rfind("tgate.", 0) == 0 || t.name.rfind("gate.", 0) == 0)
             flags |= HATS_FLAG_HAS_TOKEN_GATES;
         if (t.name == "condition.w" || t.name == "condition.mu" ||
-            t.name == "refusal.condition.w" || t.name == "refusal.condition.mu")
+            t.name == "condition.w2" || t.name == "condition.mu2" ||
+            t.name == "refusal.condition.w" || t.name == "refusal.condition.mu" ||
+            t.name == "refusal.condition.w2" || t.name == "refusal.condition.mu2")
             flags |= HATS_FLAG_HAS_CONDITIONAL;
     }
     if (m.contains("cast") && m["cast"].is_object()) {

@@ -503,6 +503,7 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
     }
     hit.n_linear_tokens = (int32_t)best->second.pos;
     hit.checkpoint_slot = best->second.slot;
+    hit.ckpt_is_msg_boundary = best->second.is_msg_boundary;
     best->second.used = best->second.resumed = ++clock_;
     best->second.used_ns = now;
     handed_.push_back(best->first);
@@ -1424,6 +1425,18 @@ int64_t PrefixCache::retain(uint64_t session) {
     /* A policy may return its keep set in any order; the lookup below needs it sorted. */
     std::sort(keep.begin(), keep.end());
     const uint64_t tip_made = all.empty() ? 0 : ck_by_prefix_.find(all.back().second)->second.made;
+    /* Retain at most the single deepest message-boundary checkpoint below the tip during policy
+     * retention so edit-last-message retries survive intra-turn retention; global LRU eviction
+     * still bounds total CheckpointStore slots under pressure. */
+    int64_t latest_mb_pos = -1;
+    for (size_t i = all.size(); i-- > 0;) {
+        auto e = ck_by_prefix_.find(all[i].second);
+        if (e != ck_by_prefix_.end() && e->second.is_msg_boundary &&
+            !std::binary_search(keep.begin(), keep.end(), all[i].first)) {
+            latest_mb_pos = all[i].first;
+            break;
+        }
+    }
 
     int64_t freed = 0;
     for (const auto& a : all) {
@@ -1438,6 +1451,10 @@ int64_t PrefixCache::retain(uint64_t session) {
          * chain there (a rewritten last message), and its next turn most likely resumes there
          * again. */
         if (e->second.resumed > tip_made) { kept.push_back(a.second); continue; }
+        if (latest_mb_pos > 0 && a.first == latest_mb_pos && e->second.is_msg_boundary) {
+            kept.push_back(a.second);
+            continue;
+        }
         RAD_DEBUG("prefix cache: snapshot at %lld of session %llu released by retention '%s' "
                   "(unused for %.1f s)", (long long)e->second.pos,
                   (unsigned long long)e->second.session, policy_->name(),
@@ -1535,7 +1552,7 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
     return RAD_OK;
 }
 
-void PrefixCache::commit_checkpoint(const BlockHash& prefix) {
+void PrefixCache::commit_checkpoint(const BlockHash& prefix, bool msg_boundary) {
     /* The save has landed: the slot is a snapshot like any other from here. */
     reserved_.erase(std::remove(reserved_.begin(), reserved_.end(), prefix), reserved_.end());
     auto it = ck_by_prefix_.find(prefix);
@@ -1543,6 +1560,7 @@ void PrefixCache::commit_checkpoint(const BlockHash& prefix) {
     /* One that lost its slot since the reservation holds nothing to serve. */
     if (it->second.slot < 0) return;
     it->second.valid = true;
+    if (msg_boundary) it->second.is_msg_boundary = true;
     ++gen_;
     /* Tell the tiers (for the session view) only now that the slot holds this state. */
     if (tiers_) tiers_->note_snapshot(prefix, it->second.slot, it->second.pos);

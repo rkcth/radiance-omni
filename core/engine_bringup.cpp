@@ -1246,7 +1246,50 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
         base.assign((size_t)meta_.n_layers, 1.0f);
         base[0] = 0.0f;
     }
-    auto slots = std::make_unique<CvecSlots>(n, arch, meta_.n_embd, meta_.n_layers, base, true, n_hc);
+    /* Pre-load any additional named embedded HATS sections from an .omni container BEFORE sizing
+     * the device arena so secondary rank-2 / dual-probe sections enable the extended tail cleanly. */
+    std::vector<std::pair<std::string, ControlVector>> extra_hats;
+    if (omni_) {
+        const OmniSectionInfo* def_sec = omni_->default_hats_section();
+        for (const OmniSectionInfo* sec : omni_->hats_sections()) {
+            if (sec == def_sec) continue;
+            if (!control_vector_name_ok(sec->name)) continue;
+            if (have_primary && cv.mode != CvecMode::Cast && sec->name == kCvecDefaultSlot) continue;
+            if (have_primary && cv.mode == CvecMode::Cast && cv.has_auto_refusal() &&
+                sec->name == kCvecAutoRefusalSlot) continue;
+            std::vector<uint8_t> hbytes;
+            std::string serr;
+            if (omni_->read_section_bytes(*sec, &hbytes, /*verify_sha256=*/true, &serr) != RAD_OK) {
+                RAD_WARN("omni: skipping embedded HATS '%s': %s", sec->name.c_str(), serr.c_str());
+                continue;
+            }
+            ControlVector extra_cv;
+            const std::string lbl = cfg_.model + "#hats:" + sec->name;
+            if (control_vector_load_memory(hbytes.data(), hbytes.size(), lbl, arch,
+                                           meta_.n_embd, meta_.n_layers, &extra_cv, &serr,
+                                           {}, n_hc) != RAD_OK) {
+                RAD_WARN("omni: skipping embedded HATS '%s': %s", sec->name.c_str(), serr.c_str());
+                continue;
+            }
+            if (extra_cv.mode == CvecMode::Cast) {
+                RAD_WARN("omni: embedded HATS '%s' is mode=cast (only the default CAST router is active)",
+                         sec->name.c_str());
+                continue;
+            }
+            extra_hats.emplace_back(sec->name, std::move(extra_cv));
+        }
+    }
+    bool any_ext = have_primary && cv.needs_cond_ext();
+    for (const auto& [nm, ecv] : extra_hats) {
+        (void)nm;
+        if (ecv.needs_cond_ext()) any_ext = true;
+    }
+    /* Allocate the extended tail when any loaded bundle needs it OR when slots start empty (no
+     * primary) for dynamic /admin/control-vectors A/B uploads. Legacy v1/v2 primary bundles with
+     * no rank-2/dual-probe sections keep cond_ext=false (100% legacy layout). */
+    const bool need_cond_ext = any_ext || (!have_primary && extra_hats.empty());
+    auto slots = std::make_unique<CvecSlots>(n, arch, meta_.n_embd, meta_.n_layers, base, true, n_hc,
+                                             need_cond_ext);
     ControlVector table;
     table.n_embd = meta_.n_embd;
     table.n_layers = meta_.n_layers;
@@ -1255,15 +1298,30 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
     table.last = (int)meta_.n_layers - 1;
     table.scales = base;
     table.cond_n_slots = n;
-    const int64_t cond_dir_off   = cond_proj_dir_elems(n, meta_.n_layers, table.dir_width());
-    const int64_t cond_slot_str  = cond_proj_slot_stride(meta_.n_embd);
-    const int64_t cond_state_off = cond_dir_off + cond_proj_tbl_elems(n, meta_.n_embd);
-    const int64_t block_elems    = meta_.n_layers * table.dir_width();
-    table.dir.assign((size_t) cond_proj_total_elems(n, meta_.n_layers, table.dir_width(), meta_.n_embd), 0.0f);
+    table.cond_ext = need_cond_ext;
+    const int64_t cond_dir_off    = cond_proj_dir_elems(n, meta_.n_layers, table.dir_width());
+    const int64_t cond_slot_str   = cond_proj_slot_stride(meta_.n_embd);
+    const int64_t cond_state_off  = cond_dir_off + cond_proj_tbl_elems(n, meta_.n_embd);
+    const int64_t probe2_base_off = need_cond_ext
+                                        ? cond_proj_probe2_base_off(n, meta_.n_layers, table.dir_width(), meta_.n_embd)
+                                        : 0;
+    const int64_t probe2_stride   = cond_proj_probe2_stride(meta_.n_embd);
+    const int64_t cond_dir2_off   = need_cond_ext
+                                        ? cond_proj_dir2_off(n, meta_.n_layers, table.dir_width(), meta_.n_embd)
+                                        : 0;
+    const int64_t block_elems     = meta_.n_layers * table.dir_width();
+    table.dir.assign((size_t) cond_proj_total_elems(n, meta_.n_layers, table.dir_width(),
+                                                    meta_.n_embd, need_cond_ext), 0.0f);
     {
-        std::vector<float> empty_rec;
-        cond_proj_pack_slot(ControlVector{}, meta_.n_embd, &empty_rec);
+        std::vector<float> empty_rec, empty_p2;
         for (int s = 0; s < n; ++s) {
+            if (need_cond_ext) {
+                const int64_t p2_rel = cond_proj_probe2_rel_off(n, meta_.n_embd, s);
+                cond_proj_pack_slot_ext(ControlVector{}, meta_.n_embd, cond_dir2_off, block_elems,
+                                        p2_rel, &empty_rec, &empty_p2);
+            } else {
+                cond_proj_pack_slot(ControlVector{}, meta_.n_embd, &empty_rec);
+            }
             std::copy(empty_rec.begin(), empty_rec.end(),
                       table.dir.begin() + (size_t)(cond_dir_off + (int64_t) s * cond_slot_str));
         }
@@ -1272,15 +1330,25 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.dir[(size_t)(score_off + k)] = std::nanf("");
     }
     auto stage_slot = [&](int slot, const std::vector<float>& rows,
-                          const std::vector<float>& cond_rec, std::string* /*serr*/) -> int {
+                          const std::vector<float>& rows2,
+                          const std::vector<float>& cond_rec,
+                          const std::vector<float>& probe2_rec, std::string* /*serr*/) -> int {
         if (slot < 0 || slot >= n) return RAD_E_INVAL;
         if ((int64_t)rows.size() == block_elems) {
             std::copy(rows.begin(), rows.end(),
                       table.dir.begin() + (size_t)((int64_t)slot * block_elems));
         }
+        if (need_cond_ext && (int64_t)rows2.size() == block_elems) {
+            std::copy(rows2.begin(), rows2.end(),
+                      table.dir.begin() + (size_t)(cond_dir2_off + (int64_t)slot * block_elems));
+        }
         if ((int64_t)cond_rec.size() == cond_slot_str) {
             std::copy(cond_rec.begin(), cond_rec.end(),
                       table.dir.begin() + (size_t)(cond_dir_off + (int64_t)slot * cond_slot_str));
+        }
+        if (need_cond_ext && (int64_t)probe2_rec.size() == probe2_stride) {
+            std::copy(probe2_rec.begin(), probe2_rec.end(),
+                      table.dir.begin() + (size_t)(probe2_base_off + (int64_t)slot * probe2_stride));
         }
         return RAD_OK;
     };
@@ -1336,6 +1404,13 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.cast_think_exit_by_effort = cv.cast_think_exit_by_effort;
             table.cast_ttc_route_n        = std::move(cv.cast_ttc_route_n);
             table.cast_ttc_route_mode     = std::move(cv.cast_ttc_route_mode);
+            table.cast_has_route_ctx_masks     = cv.cast_has_route_ctx_masks;
+            table.cast_route_ctx_required      = std::move(cv.cast_route_ctx_required);
+            table.cast_route_ctx_forbidden     = std::move(cv.cast_route_ctx_forbidden);
+            table.cast_factorized_output_route = cv.cast_factorized_output_route;
+            table.cast_think_route_mask        = cv.cast_think_route_mask;
+            table.cast_output_route_mask       = cv.cast_output_route_mask;
+            table.cast_output_min_margin       = cv.cast_output_min_margin;
             table.n_dirs            = cv.n_dirs;
             table.path              = primary_label;
             /* Built-in auto_refusal inside a single .hats CAST bundle: seed into slot "auto-refusal"
@@ -1343,12 +1418,13 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             if (cv.has_auto_refusal()) {
                 ControlVector ar_cv;
                 if (control_vector_extract_auto_refusal(cv, &ar_cv)) {
-                    if (slots->install_cond(kCvecAutoRefusalSlot, ar_cv, stage_slot, &why) != RAD_OK) {
+                    if (slots->install_cond_ext(kCvecAutoRefusalSlot, ar_cv, stage_slot, &why) != RAD_OK) {
                         RAD_ERR("--control-vector-slots: %s (embedded auto_refusal): %s",
                                 primary_label.c_str(), why.c_str());
                         return RAD_E_INVAL;
                     }
                     table.auto_refusal_enabled = true;
+                    table.auto_refusal_rank    = cv.auto_refusal_rank;
                     table.auto_refusal_first   = cv.auto_refusal_first;
                     table.auto_refusal_last    = cv.auto_refusal_last;
                     table.auto_refusal_scale   = cv.auto_refusal_scale;
@@ -1359,10 +1435,18 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
                     table.condition_custom_w   = cv.condition_custom_w;
                     table.condition_w          = cv.condition_w;
                     table.condition_mu         = cv.condition_mu;
+                    table.condition_has_probe2   = cv.condition_has_probe2;
+                    table.condition_probe1_layer = cv.condition_probe1_layer;
+                    table.condition_probe2_layer = cv.condition_probe2_layer;
+                    table.condition_threshold2   = cv.condition_threshold2;
+                    table.condition_invert2    = cv.condition_invert2;
+                    table.condition_has_mu2    = cv.condition_has_mu2;
+                    table.condition_w2         = cv.condition_w2;
+                    table.condition_mu2        = cv.condition_mu2;
                 }
             }
         } else {
-            if (slots->install_cond(kCvecDefaultSlot, cv, stage_slot, &why) != RAD_OK) {
+            if (slots->install_cond_ext(kCvecDefaultSlot, cv, stage_slot, &why) != RAD_OK) {
                 RAD_ERR("--control-vector-slots: %s: %s", primary_label.c_str(), why.c_str());
                 return RAD_E_INVAL;
             }
@@ -1372,38 +1456,16 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.path = primary_label;
         }
     }
-    /* Register any additional named embedded HATS sections from an .omni container as slots. */
-    if (omni_) {
-        const OmniSectionInfo* def_sec = omni_->default_hats_section();
-        for (const OmniSectionInfo* sec : omni_->hats_sections()) {
-            if (sec == def_sec) continue;
-            if (!control_vector_name_ok(sec->name) || slots->has(sec->name)) continue;
-            std::vector<uint8_t> hbytes;
-            std::string serr;
-            if (omni_->read_section_bytes(*sec, &hbytes, /*verify_sha256=*/true, &serr) != RAD_OK) {
-                RAD_WARN("omni: skipping embedded HATS '%s': %s", sec->name.c_str(), serr.c_str());
-                continue;
-            }
-            ControlVector extra_cv;
-            const std::string lbl = cfg_.model + "#hats:" + sec->name;
-            if (control_vector_load_memory(hbytes.data(), hbytes.size(), lbl, arch,
-                                           meta_.n_embd, meta_.n_layers, &extra_cv, &serr,
-                                           {}, n_hc) != RAD_OK) {
-                RAD_WARN("omni: skipping embedded HATS '%s': %s", sec->name.c_str(), serr.c_str());
-                continue;
-            }
-            if (extra_cv.mode == CvecMode::Cast) {
-                RAD_WARN("omni: embedded HATS '%s' is mode=cast (only the default CAST router is active)",
-                         sec->name.c_str());
-                continue;
-            }
-            if (slots->install_cond(sec->name, extra_cv, stage_slot, &serr) != RAD_OK) {
-                RAD_WARN("omni: could not register embedded HATS slot '%s': %s",
-                         sec->name.c_str(), serr.c_str());
-            } else {
-                RAD_INFO("omni: registered embedded HATS profile '%s' (v%u) as control-vector slot",
-                         sec->name.c_str(), extra_cv.artifact_version);
-            }
+    /* Register any additional named embedded HATS sections pre-loaded from the .omni container. */
+    for (const auto& [sec_name, extra_cv] : extra_hats) {
+        if (slots->has(sec_name)) continue;
+        std::string serr;
+        if (slots->install_cond_ext(sec_name, extra_cv, stage_slot, &serr) != RAD_OK) {
+            RAD_WARN("omni: could not register embedded HATS slot '%s': %s",
+                     sec_name.c_str(), serr.c_str());
+        } else {
+            RAD_INFO("omni: registered embedded HATS profile '%s' (v%u) as control-vector slot",
+                     sec_name.c_str(), extra_cv.artifact_version);
         }
     }
     cvec_ = std::move(table);
@@ -1853,6 +1915,14 @@ int Engine::declare() {
                                      has_device_op("dflash_conv_add_rmsnorm");
         actx.has_qsa_fused_tail    = has_device_op("qsa_work_bkey_tail");
         actx.has_spechub_device    = has_device_op("mtp_couple_propose");
+        actx.has_dflash_couple_ops = has_device_op("dflash_couple_propose") &&
+                                     has_device_op("mtp_couple_verify");
+        actx.has_mlguard_gpu_ops   = has_device_op("sample_mguard_gate") &&
+                                     has_device_op("sample_mguard_apply");
+        /* Blackwell PDL / raw8 SMEM staging capability flags stay false until a libbw plugin
+         * advertising those kernel capabilities is loaded (prevents false "on" reporting). */
+        actx.has_bw_pdl_kernel     = false;
+        actx.has_bw_kv_raw8_kernel = false;
 
         /* moe-iqr-rtb2 applies ONLY when both the moe_gemm_iqr kernel is loaded AND the model
          * actually has routed MoE experts encoded as rotated fwht128 IQR trellis weights. */
@@ -1885,9 +1955,34 @@ int Engine::declare() {
         }
 
         actx.model_arch = meta_.arch_id ? meta_.arch_id : "";
+        actx.model_name = meta_.name ? meta_.name : "";
         actx.is_omni_container = (omni_ != nullptr);
         actx.omni_has_default_hats = (omni_ && omni_->default_hats_section() != nullptr);
         actx.container_kind = omni_ ? "omni" : (file_ ? "rad" : (ckpt_ ? "checkpoint" : "unknown"));
+
+        /* Snapshot file/container sampling metadata using canonical safe origin labels ONLY
+         * (never host filesystem paths) so startup logs and /server_info agree with
+         * Engine::resolve_sampling_defaults(). */
+        {
+            GenSampling g;
+            if (!cfg_.generation_config.empty() &&
+                gen_sampling_from_file(cfg_.generation_config, /*required=*/false, &g)) {
+                actx.file_sampling_origin = "generation-config";
+            }
+            if (!g.any() && !cfg_.model.empty()) {
+                const std::string side = gen_sidecar_path(cfg_.model);
+                if (gen_sampling_from_file(side, /*required=*/false, &g))
+                    actx.file_sampling_origin = "sidecar";
+            }
+            if (!g.any()) {
+                auto get = [this](const char* field) {
+                    return rad_meta_gets(&meta_, (std::string("generation.") + field).c_str(), nullptr);
+                };
+                if (gen_sampling_from_kv(get, &g))
+                    actx.file_sampling_origin = file_ ? "container" : "checkpoint";
+            }
+            actx.file_sampling = std::move(g);
+        }
 
         const char* da = rad_meta_gets(&meta_, "draft.architectures", "");
         actx.has_dflash2 = (da && std::strstr(da, "DFlash2") != nullptr);
@@ -1962,10 +2057,18 @@ int Engine::declare() {
 
         for (const rad::omni::ResolvedDefault& entry : resolved_defaults_.entries) {
             if (!entry.changed_from_base) continue;
+            /* Sampling defaults (--temp/--top-p/--top-k/--min-p) are recorded via
+             * gen_sampling_sources() in Engine::start_server(); map presence-penalty cleanly. */
+            if (entry.key == "default-temperature" || entry.key == "default-top-p" ||
+                entry.key == "default-top-k" || entry.key == "default-min-p")
+                continue;
+            const std::string dec_key =
+                (entry.key == "default-presence-penalty") ? std::string("--presence-penalty")
+                                                          : ("--" + entry.key);
             if (entry.source == rad::omni::DefaultSource::AutoModel ||
                 entry.source == rad::omni::DefaultSource::AutoHw ||
                 entry.source == rad::omni::DefaultSource::DefaultOn) {
-                decide("--" + entry.key, entry.value,
+                decide(dec_key, entry.value,
                        std::string("omni-auto [") + rad::omni::default_source_name(entry.source) +
                        "]: " + entry.reason);
             }
@@ -2317,6 +2420,33 @@ int Engine::declare() {
                 cfg.fence_vocab = cast_build_fence_vocab(vocab_);
             }
             cfg.post_tool_token = cvec_.cast_post_tool_token;
+            cfg.has_route_ctx_masks     = cvec_.cast_has_route_ctx_masks;
+            cfg.factorized_output_route = cvec_.cast_factorized_output_route;
+            cast_out_valid_seq_.fill(0);
+            cast_out_route_cache_.clear();
+            cast_out_seeds_.clear();
+            if (cfg.factorized_output_route) {
+                cfg.out_route_cache     = &cast_out_route_cache_;
+                cfg.out_route_valid_seq = cast_out_valid_seq_.data();
+                cfg.out_route_seeds     = &cast_out_seeds_;
+            }
+#ifdef RAD_OMNI_ONLY
+            /* Apply optional CLI overrides for HATS Phase 2 turn-adaptive force_close budgets. */
+            auto apply_te_cli = [&](CastThinkExitConfig* te) {
+                if (!te) return;
+                if (cfg_.hats_think_exit_diag_max >= 0)
+                    te->diag_max_think_tokens = cfg_.hats_think_exit_diag_max;
+                if (cfg_.hats_think_exit_routine_max >= 0)
+                    te->routine_max_think_tokens = cfg_.hats_think_exit_routine_max;
+                if (cfg_.hats_think_exit_diag_reserve >= 0)
+                    te->diag_reserve_output_tokens = cfg_.hats_think_exit_diag_reserve;
+                if (cfg_.hats_think_exit_routine_reserve >= 0)
+                    te->routine_reserve_output_tokens = cfg_.hats_think_exit_routine_reserve;
+                te->sanitize();
+            };
+            apply_te_cli(&cvec_.cast_think_exit);
+            for (auto& kv : cvec_.cast_think_exit_by_effort) apply_te_cli(&kv.second);
+#endif
             cfg.report_route_to_sink =
                 !cfg_.ttc.route_n.empty() || cvec_.has_cast_ttc_route_n();
             /* Promote CAST route-coupled TTC defaults BEFORE build_ctx() / declare_sampler() /
@@ -2416,24 +2546,69 @@ int Engine::declare() {
         /* With slots each request carries its slot's salt (Request::cvec_salt). Compute the
          * single-vector salt before appending any conditional projection tail arena. */
         cvec_salt_ = cvec_slots_ ? 0 : control_vector_salt(cvec_);
-        if (!cvec_slots_ && cvec_.has_condition()) {
-            /* Single-vector conditional projection: ensure condition_layer is declared even when
-             * outside [first, last], and append the 1-slot conditional tail arena to cvec_.dir. */
-            if (cvec_.scales[(size_t) cvec_.condition_layer] == 0.0f) {
-                const int64_t dw = cvec_.dir_width();
+        if (!cvec_slots_ && (cvec_.has_condition() || cvec_.has_rank2())) {
+            /* Single-vector conditional or rank-2 projection: ensure condition_layer is declared
+             * even when outside [first, last], and append the 1-slot tail arena to cvec_.dir. */
+            const int64_t dw = cvec_.dir_width();
+            if (cvec_.has_condition() && cvec_.scales[(size_t) cvec_.condition_layer] == 0.0f) {
                 std::fill_n(cvec_.dir.data() + (size_t)(cvec_.condition_layer * dw), (size_t) dw, 0.0f);
                 cvec_.scales[(size_t) cvec_.condition_layer] = 1.0f;
             }
+            if (cvec_.has_condition_probe2() && cvec_.condition_probe2_layer >= 1 &&
+                cvec_.condition_probe2_layer < cvec_.n_layers &&
+                cvec_.scales[(size_t) cvec_.condition_probe2_layer] == 0.0f) {
+                std::fill_n(cvec_.dir.data() + (size_t)(cvec_.condition_probe2_layer * dw), (size_t) dw, 0.0f);
+                cvec_.scales[(size_t) cvec_.condition_probe2_layer] = 1.0f;
+            }
+            const bool ext = cvec_.needs_cond_ext();
             cvec_.cond_n_slots = 1;
-            const int64_t cond_dir_off   = cond_proj_dir_elems(1, cvec_.n_layers, cvec_.dir_width());
-            const int64_t cond_state_off = cond_dir_off + cond_proj_tbl_elems(1, cvec_.n_embd);
-            cvec_.dir.resize((size_t) cond_proj_total_elems(1, cvec_.n_layers, cvec_.dir_width(), cvec_.n_embd), 0.0f);
-            std::vector<float> cond_rec;
-            cond_proj_pack_slot(cvec_, cvec_.n_embd, &cond_rec);
+            cvec_.cond_ext     = ext;
+            const int64_t cond_dir_off    = cond_proj_dir_elems(1, cvec_.n_layers, dw);
+            const int64_t cond_state_off  = cond_dir_off + cond_proj_tbl_elems(1, cvec_.n_embd);
+            const int64_t probe2_base_off = ext ? cond_proj_probe2_base_off(1, cvec_.n_layers, dw, cvec_.n_embd) : 0;
+            const int64_t probe2_rel_off  = ext ? cond_proj_probe2_rel_off(1, cvec_.n_embd, 0) : 0;
+            const int64_t dir2_off        = ext ? cond_proj_dir2_off(1, cvec_.n_layers, dw, cvec_.n_embd) : 0;
+            cvec_.dir.resize((size_t) cond_proj_total_elems(1, cvec_.n_layers, dw, cvec_.n_embd, ext), 0.0f);
+            std::vector<float> cond_rec, probe2_rec;
+            if (ext)
+                cond_proj_pack_slot_ext(cvec_, cvec_.n_embd, dir2_off, cvec_.n_layers * dw,
+                                        probe2_rel_off, &cond_rec, &probe2_rec);
+            else
+                cond_proj_pack_slot(cvec_, cvec_.n_embd, &cond_rec);
             std::copy(cond_rec.begin(), cond_rec.end(), cvec_.dir.begin() + (size_t) cond_dir_off);
+            if (ext && !probe2_rec.empty()) {
+                std::copy(probe2_rec.begin(), probe2_rec.end(),
+                          cvec_.dir.begin() + (size_t) probe2_base_off);
+            }
             const int64_t score_off = cond_state_off + kCondProjMaxSeqSlots;
             for (int64_t k = 0; k < kCondProjMaxSeqSlots; ++k)
                 cvec_.dir[(size_t)(score_off + k)] = std::nanf("");
+            if (ext && cvec_.has_rank2()) {
+                const int64_t r2_first = cvec_.has_auto_refusal() ? cvec_.auto_refusal_first : cvec_.first;
+                const int64_t r2_last  = cvec_.has_auto_refusal() ? cvec_.auto_refusal_last  : cvec_.last;
+                for (int64_t l = r2_first; l <= r2_last; ++l) {
+                    if (l < 1 || l >= cvec_.n_layers) continue;
+                    const float n1 = cvec_.norms[(size_t) l];
+                    const float n2 = cvec_.norms2[(size_t) l];
+                    if (n1 <= 0.0f || n2 <= 0.0f) continue;
+                    const double rel = std::sqrt((double) n2 / (double) n1);
+                    if (!std::isfinite(rel) || !(rel > 0.0)) {
+                        RAD_ERR("control vector: layer %lld rank-2 norm ratio out of range", (long long) l);
+                        return RAD_E_INVAL;
+                    }
+                    float* dst2 = cvec_.dir.data() + (size_t)(dir2_off + l * dw);
+                    const float* src2 = cvec_.dir2.data() + (size_t)(l * dw);
+                    for (int64_t i = 0; i < dw; ++i) {
+                        const float v2 = (float)((double) src2[i] * rel);
+                        if (!std::isfinite(v2)) {
+                            RAD_ERR("control vector: layer %lld rank-2 direction overflowed f32",
+                                    (long long) l);
+                            return RAD_E_INVAL;
+                        }
+                        dst2[i] = v2;
+                    }
+                }
+            }
         }
         /* The request default; --kld-record / --kld-ref score documents with it, as they serve no
          * request that could carry the field. */
@@ -2445,7 +2620,7 @@ int Engine::declare() {
                 RAD_INFO("control vectors: CAST auto-router (%d routes, %d experts, router L%d, "
                          "steered L%d..%d, think_ramp=%lld..%lld, prefill_boost=%.2f, reroute=%d, "
                          "min_margin=%.3f, soft_margin=%.3f, top2_min_score=%.3f, geom=%d, "
-                         "ood_r=%d/tau=%.3f, pid_gates=%zu, think_exit=%d) + %d manual slots -- default %s",
+                         "ood_r=%d/tau=%.3f, pid_gates=%zu, think_exit=%d, ctx_masks=%d, fact_out=%d) + %d manual slots -- default %s",
                          cvec_.cast_n_routes, cvec_.cast_n_experts, cvec_.cast_router_layer,
                          cvec_.cast_first, cvec_.cast_last,
                          (long long) cvec_.cast_think_ramp_start, (long long) cvec_.cast_think_ramp_end,
@@ -2454,6 +2629,8 @@ int Engine::declare() {
                          (double) cvec_.cast_top2_min_score, cvec_.cast_has_steer_geom ? 1 : 0,
                          cvec_.cast_ood_raw_rank, (double) cvec_.cast_ood_max_dist,
                          cvec_.cast_gates.size(), cvec_.has_think_exit() ? 1 : 0,
+                         cvec_.cast_has_route_ctx_masks ? 1 : 0,
+                         cvec_.cast_factorized_output_route ? 1 : 0,
                          cvec_slots_->size(), default_on ? "ON (auto)" : "off");
             } else {
                 RAD_INFO("control vectors: %d slots of %lld x %lld; slot '%s' %s%s -- default %s",
@@ -2885,6 +3062,9 @@ int Engine::declare() {
     /* With control-vector slots one launch serves rows with different directions, which a kernel
      * must advertise. Additive steering (single-vector or slots) requires RAD_KERNEL_CAP_CVEC_ADD;
      * project-only setups without additive vectors remain compatible with older kernels. */
+    if (cvec_.cond_ext) {
+        for (auto& r : ranks_) r->program.cvec_ext = true;
+    }
     if (cvec_slots_) {
         bool add_ok = true;
         std::string add_why;

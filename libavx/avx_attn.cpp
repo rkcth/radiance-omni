@@ -260,7 +260,17 @@ static int attn_paged_prefill(const PagedCtx& p) {
     for (int64_t u = 0; u < n_seq * kv_heads * nqb; ++u) {
         const int64_t qb = u % nqb, kh = (u / nqb) % kv_heads, s = u / (nqb * kv_heads);
         const int64_t ctx = ldi(su, offlin(su, s));
-        if (ctx <= 0) continue;
+        const int64_t i0 = qb * QB, i1 = (i0 + QB < q_len) ? i0 + QB : q_len;
+        if (ctx <= 0) {
+            for (int64_t g = 0; g < gqa; ++g) {
+                const int64_t h = kh * gqa + g;
+                for (int64_t i = i0; i < i1; ++i) {
+                    const int64_t ob = (s * q_len + i) * os.rs + h * os.hs;
+                    for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * os.ds, 0.0f);
+                }
+            }
+            continue;
+        }
         const float kds = kdes ? ldt(kdes, s * kv_heads + kh) : 1.0f;
         const float vds = vdes ? ldt(vdes, s * kv_heads + kh) : 1.0f;
         /* K/V panels plus one row frame, from a single scratch call. */
@@ -294,7 +304,6 @@ static int attn_paged_prefill(const PagedCtx& p) {
             for (int64_t d = 0; d < head_dim; ++d) Vp[(size_t)j * head_dim + d] = vr[d];
             nkeys = j + 1;
         }
-        const int64_t i0 = qb * QB, i1 = (i0 + QB < q_len) ? i0 + QB : q_len;
         /* One gqa row at a time. Loading each key row once for all gqa dots measured no faster
          * on long queries: the nest is compute-bound, not bound by panel traffic. */
         for (int64_t g = 0; g < gqa; ++g) {
@@ -350,16 +359,19 @@ static int attn_paged_prefill(const PagedCtx& p) {
  * and a causal row its last visible key, from the sequence's first query position instead of its
  * own, as libref does (ref_attn.cpp, ref_attn_paged_impl). */
 static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* sinks, int oi,
-                           bool shared_anchor_window = false) {
+                           bool shared_anchor_window = false,
+                           const RadTensor* lse_out = nullptr) {
     if (a->n_t < oi + 1) return RAD_E_INVAL;
     const RadTensor *q = &a->t[0], *kv = &a->t[1], *bt = &a->t[2], *su = &a->t[3], *o = &a->t[oi];
     const RadTensor* kdes = rad_arg_in(a, 4);
     const RadTensor* vdes = rad_arg_in(a, 5);
     const RadTensor* cus  = rad_arg_in(a, 6);
-    /* The tree operand sits where attn_paged_sink keeps its output; a sinked call has none. */
-    const RadTensor* tpar = !sinks && a->n_t > 8 ? rad_arg_in(a, 8) : nullptr;
+    /* The tree operand sits where attn_paged_sink keeps its output; a sinked or LSE call has none. */
+    const RadTensor* tpar = !sinks && !lse_out && a->n_t > 8 ? rad_arg_in(a, 8) : nullptr;
     if (!q->data || !kv->data || !bt->data || !su->data || !o->data) return RAD_E_INVAL;
     if (sinks && !sinks->data) return RAD_E_INVAL;
+    if (lse_out && !lse_out->data) return RAD_E_INVAL;
+    if (lse_out && lse_out->dtype != RAD_F32) return RAD_E_DTYPE;
 
     const int64_t head_dim = p_int(a, "head_dim", q->rank >= 3 ? q->shape[q->rank - 1] : 0);
     const int64_t gqa = p_int(a, "gqa", 1);
@@ -384,6 +396,9 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
     if (cus && numel(cus) != n_seq + 1) return RAD_E_SHAPE;
     const int64_t q_len = cus ? 0 : rows / n_seq;
     if (numel(o) < rows * q_heads * head_dim) return RAD_E_SHAPE;
+    if (lse_out && numel(lse_out) < rows * q_heads) return RAD_E_SHAPE;
+    const int64_t lse_rs = lse_out ? (lse_out->rank >= 2 ? lse_out->stride[lse_out->rank - 2] : q_heads) : 0;
+    const int64_t lse_cs = lse_out ? (lse_out->rank >= 2 ? lse_out->stride[lse_out->rank - 1] : 1) : 1;
     if (kv->rank == 4 && kv->shape[2] != block_size) return RAD_E_SHAPE;
     const int rbits = rad_kvr_bits(kv->dtype);   /* the rotated int4 / int6 caches */
     const bool i4r = rbits != 0;
@@ -403,8 +418,8 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
     const HeadStrides os = head_strides(o, q_heads, head_dim);
 
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)head_dim));
-    /* Uniform long queries take the panel form; ragged (cus) inputs stay here. */
-    if (!cus && q_len >= 32 && !tpar && !shared_anchor_window && !i4r)
+    /* Uniform long queries take the panel form; ragged (cus) or LSE inputs stay here. */
+    if (!cus && q_len >= 32 && !tpar && !shared_anchor_window && !i4r && !lse_out)
         return attn_paged_prefill({ q, kv, bt, su, o, kdes, vdes, sinks, head_dim, gqa, block_size,
                                     window, kv_heads, n_seq, q_len, causal, bts, kvv, qs, os, scale,
                                     i8 });
@@ -530,6 +545,11 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
             const int64_t ob = tok * os.rs + h * os.hs;
             float* ac = accs + g * head_dim;
             if (sinks) sink_fold(ldt(sinks, h), ac, head_dim, &mm[g], &ll[g]);
+            if (lse_out) {
+                const float lse_v = (mm[g] != -INFINITY && ll[g] > 0.0f)
+                                        ? (mm[g] + std::log(ll[g])) : -INFINITY;
+                stt(lse_out, tok * lse_rs + h * lse_cs, lse_v);
+            }
             if (i4r && mm[g] != -INFINITY) {
                 /* The rotated basis's row, normalised as libref normalises it, then un-rotated. */
                 const float inv = ll[g] > 0.0f ? 1.0f / ll[g] : 0.0f;
@@ -970,6 +990,11 @@ AVX_BF16_TARGET static bool attn_dense_bf16(const RadTensor* q, const RadTensor*
 
 AVX_KERNEL(attn_paged) { return attn_paged_rows(a, stream, nullptr, 7, false); }
 
+AVX_KERNEL(attn_paged_lse) {
+    if (!a || a->n_t < 9 || !a->t[8].data) return RAD_E_INVAL;
+    return attn_paged_rows(a, stream, nullptr, 7, false, &a->t[8]);
+}
+
 /* attn_paged with one window anchor a sequence (DSpark's drafter); no tree operand. */
 AVX_KERNEL(attn_paged_anchor_window) {
     if (!a || a->n_t < 8) return RAD_E_INVAL;
@@ -1305,7 +1330,8 @@ AVX_KERNEL(kv_store) {
         return RAD_E_SHAPE;
 
     const int64_t M = numel(sm);
-    if (M <= 0 || numel(k) < M * kv_heads * head_dim) return RAD_E_SHAPE;
+    if (M <= 0 || numel(k) < M * kv_heads * head_dim || numel(v) < M * kv_heads * head_dim)
+        return RAD_E_SHAPE;
     const int64_t n_blocks = kv->rank == 4 ? kv->shape[0] : 0;
     const int rbits = rad_kvr_bits(kv->dtype);
     const bool i4r = rbits != 0;
@@ -2287,6 +2313,272 @@ AVX_KERNEL(attn_na3d) {
                 }
         flush();
         attn_store_row(o, ob, os.ds, acc, head_dim, m, l);
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ DFly2-KV drafter ops */
+static inline float avx_dfly2_round_dt(uint32_t dt, float v) {
+    if (dt == RAD_BF16) return rad_bf16_to_f32(rad_f32_to_bf16(v));
+    if (dt == RAD_F16)  return rad_f16_to_f32(rad_f32_to_f16(v));
+    return v;
+}
+
+AVX_KERNEL(dfly2_init_block) {
+    (void)stream;
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor* anchor_emb = &a->t[0];
+    const RadTensor* mtp_delta  = rad_arg_in(a, 1);
+    const RadTensor* mtp_gate   = rad_arg_in(a, 2);
+    const RadTensor* mask_emb   = &a->t[3];
+    const RadTensor* out        = &a->t[4];
+    if (!anchor_emb->data || !mask_emb->data || !out->data) return RAD_E_INVAL;
+    if ((mtp_delta != nullptr) != (mtp_gate != nullptr)) return RAD_E_INVAL;
+
+    const int64_t block = p_int(a, "block", 0);
+    const int64_t n     = p_int(a, "n", 0);
+    if (block < 1 || block > 64 || n <= 0) return RAD_E_SHAPE;
+    const int64_t S = numel(anchor_emb) / n;
+    if (S <= 0 || numel(anchor_emb) != S * n || numel(mask_emb) != n ||
+        numel(out) < S * block * n)
+        return RAD_E_SHAPE;
+    if (mtp_delta && (numel(mtp_delta) < S * n || numel(mtp_gate) != n)) return RAD_E_SHAPE;
+
+    const int64_t a_ds = laststride(anchor_emb);
+    const int64_t d_ds = mtp_delta ? laststride(mtp_delta) : 1;
+    const int64_t o_ds = laststride(out);
+    const uint32_t odt = out->dtype;
+
+    AVX_PARALLEL_FOR_IF(S * block * n >= 16384)
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t ab  = rowoff(anchor_emb, s, n);
+        const int64_t db  = mtp_delta ? rowoff(mtp_delta, s, n) : 0;
+        const int64_t ob0 = rowoff(out, s * block, n);
+        for (int64_t d = 0; d < n; ++d) {
+            float v = ldt(anchor_emb, ab + d * a_ds);
+            if (mtp_delta) {
+                const float g  = ldt(mtp_gate, offlin(mtp_gate, d));
+                const float md = ldt(mtp_delta, db + d * d_ds);
+                v += avx_dfly2_round_dt(odt, md * g);
+            }
+            stt(out, ob0 + d * o_ds, v);
+        }
+        for (int64_t slot = 1; slot < block; ++slot) {
+            const int64_t ob = rowoff(out, s * block + slot, n);
+            for (int64_t d = 0; d < n; ++d)
+                stt(out, ob + d * o_ds, ldt(mask_emb, offlin(mask_emb, d)));
+        }
+    }
+    return RAD_OK;
+}
+
+AVX_KERNEL(dfly2_intra_merge) {
+    (void)stream;
+    if (!a || a->n_t < 7) return RAD_E_INVAL;
+    const RadTensor* q       = &a->t[0];
+    const RadTensor* k_d     = &a->t[1];
+    const RadTensor* v_d     = &a->t[2];
+    const RadTensor* ctx_out = &a->t[3];
+    const RadTensor* ctx_lse = &a->t[4];
+    const RadTensor* gate    = rad_arg_in(a, 5);
+    const RadTensor* out     = &a->t[6];
+    if (!q->data || !k_d->data || !v_d->data || !ctx_out->data || !ctx_lse->data || !out->data)
+        return RAD_E_INVAL;
+    if (ctx_lse->dtype != RAD_F32) return RAD_E_DTYPE;
+
+    const int64_t block     = p_int(a, "block", 0);
+    const int64_t n_head    = p_int(a, "n_head", 0);
+    const int64_t n_head_kv = p_int(a, "n_head_kv", 0);
+    const int64_t head_dim  = p_int(a, "head_dim", 0);
+    const int     causal    = (int)p_int(a, "causal", 0);
+    if (block < 1 || block > 64 || n_head <= 0 || n_head_kv <= 0 || (n_head % n_head_kv) != 0 ||
+        head_dim <= 0 || head_dim > AVX_HD_MAX)
+        return RAD_E_SHAPE;
+    const int64_t gqa  = n_head / n_head_kv;
+    const int64_t rows = numel(q) / (n_head * head_dim);
+    if (rows <= 0 || (rows % block) != 0) return RAD_E_SHAPE;
+    if (numel(k_d) < rows * n_head_kv * head_dim || numel(v_d) < rows * n_head_kv * head_dim ||
+        numel(ctx_out) < rows * n_head * head_dim || numel(ctx_lse) < rows * n_head ||
+        numel(out) < rows * n_head * head_dim)
+        return RAD_E_SHAPE;
+    if (gate && numel(gate) < rows * n_head * head_dim) return RAD_E_SHAPE;
+
+    const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)head_dim));
+    const HeadStrides qs  = head_strides(q, n_head, head_dim);
+    const HeadStrides ks  = head_strides(k_d, n_head_kv, head_dim);
+    const HeadStrides vs  = head_strides(v_d, n_head_kv, head_dim);
+    const HeadStrides cos = head_strides(ctx_out, n_head, head_dim);
+    const HeadStrides os  = head_strides(out, n_head, head_dim);
+    const HeadStrides gs  = gate ? head_strides(gate, n_head, head_dim) : HeadStrides{};
+    const int64_t lse_rs  = ctx_lse->rank >= 2 ? ctx_lse->stride[ctx_lse->rank - 2] : n_head;
+    const int64_t lse_cs  = ctx_lse->rank >= 2 ? ctx_lse->stride[ctx_lse->rank - 1] : 1;
+    const uint32_t odt    = out->dtype;
+
+    const int64_t total = rows * n_head;
+    AVX_PARALLEL_FOR_IF(total >= 4)
+    for (int64_t idx = 0; idx < total; ++idx) {
+        const int64_t h    = idx % n_head;
+        const int64_t r    = idx / n_head;
+        const int64_t s    = r / block;
+        const int64_t slot = r % block;
+        const int64_t kh   = h / gqa;
+        const int64_t jlim = causal ? (slot + 1) : block;
+        const int64_t r0   = s * block;
+
+        float* frame = (float*)scratch_f32((size_t)(4 * head_dim));
+        float* qbuf = frame;
+        float* kbuf = qbuf + head_dim;
+        float* vbuf = kbuf + head_dim;
+        float* acc  = vbuf + head_dim;
+
+        const float* qv = head_f32(q, r * qs.rs + h * qs.hs, qs.ds, head_dim, 1.0f, qbuf);
+
+        float sd[64];
+        float md = -INFINITY;
+        for (int64_t j = 0; j < jlim; ++j) {
+            const float* kv_ = head_f32(k_d, (r0 + j) * ks.rs + kh * ks.hs, ks.ds, head_dim, 1.0f, kbuf);
+            sd[j] = dotf(qv, kv_, head_dim) * scale;
+            if (sd[j] > md) md = sd[j];
+        }
+
+        const float lse_c = ldt(ctx_lse, r * lse_rs + h * lse_cs);
+        const int64_t ob = r * os.rs + h * os.hs;
+        if (std::isnan(lse_c) || lse_c == INFINITY) {
+            for (int64_t d = 0; d < head_dim; ++d) stt(out, ob + d * os.ds, NAN);
+            continue;
+        }
+        const bool has_ctx = (lse_c != -INFINITY);
+        const float mx = has_ctx ? std::fmax(lse_c, md) : md;
+        if (!std::isfinite(mx)) {
+            for (int64_t d = 0; d < head_dim; ++d) stt(out, ob + d * os.ds, 0.0f);
+            continue;
+        }
+
+        const float w_ctx = has_ctx ? sc_exp(lse_c - mx) : 0.0f;
+        if (has_ctx) {
+            const float* cov = head_f32(ctx_out, r * cos.rs + h * cos.hs, cos.ds, head_dim, w_ctx, acc);
+            if (cov != acc) std::memcpy(acc, cov, (size_t)head_dim * sizeof(float));
+        } else {
+            std::memset(acc, 0, (size_t)head_dim * sizeof(float));
+        }
+
+        float denom = w_ctx;
+        for (int64_t j = 0; j < jlim; ++j) {
+            const float wj = sc_exp(sd[j] - mx);
+            denom += wj;
+            const float* vv = head_f32(v_d, (r0 + j) * vs.rs + kh * vs.hs, vs.ds, head_dim, 1.0f, vbuf);
+            axpy(acc, vv, wj, head_dim);
+        }
+        const float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
+        const int64_t gb = gate ? (r * gs.rs + h * gs.hs) : 0;
+        for (int64_t d = 0; d < head_dim; ++d) {
+            float val = acc[d] * inv;
+            if (gate) {
+                const float gv  = ldt(gate, gb + d * gs.ds);
+                const float sig = avx_dfly2_round_dt(odt, 1.0f / (1.0f + sc_exp(-gv)));
+                val = avx_dfly2_round_dt(odt, val) * sig;
+            }
+            stt(out, ob + d * os.ds, val);
+        }
+    }
+    return RAD_OK;
+}
+
+AVX_KERNEL(dfly2_block_gated_attn) {
+    (void)stream;
+    if (!a || a->n_t < 9) return RAD_E_INVAL;
+    const RadTensor* q         = &a->t[0];
+    const RadTensor* k_blk     = &a->t[1];
+    const RadTensor* v_blk     = &a->t[2];
+    const RadTensor* ctx_out   = &a->t[3];
+    const RadTensor* gate_in   = &a->t[4];
+    const RadTensor* rel_bias  = &a->t[5];
+    const RadTensor* sink      = &a->t[6];
+    const RadTensor* gate_bias = &a->t[7];
+    const RadTensor* out       = &a->t[8];
+    if (!q->data || !k_blk->data || !v_blk->data || !ctx_out->data || !gate_in->data ||
+        !rel_bias->data || !sink->data || !gate_bias->data || !out->data)
+        return RAD_E_INVAL;
+
+    const int64_t slot      = p_int(a, "slot", -1);
+    const int64_t max_slots = p_int(a, "max_slots", 0);
+    const int64_t n_head    = p_int(a, "n_head", 0);
+    const int64_t n_head_kv = p_int(a, "n_head_kv", 0);
+    const int64_t head_dim  = p_int(a, "head_dim", 0);
+    if (max_slots < 1 || max_slots > 64 || slot < 0 || slot >= max_slots ||
+        n_head <= 0 || n_head_kv <= 0 || (n_head % n_head_kv) != 0 ||
+        head_dim <= 0 || head_dim > AVX_HD_MAX)
+        return RAD_E_SHAPE;
+    const int64_t gqa = n_head / n_head_kv;
+    const int64_t S   = numel(q) / (n_head * head_dim);
+    if (S <= 0 || numel(q) != S * n_head * head_dim) return RAD_E_SHAPE;
+    const int64_t kv_rows = (slot + 1) * S;
+    if (numel(k_blk) < kv_rows * n_head_kv * head_dim ||
+        numel(v_blk) < kv_rows * n_head_kv * head_dim ||
+        numel(ctx_out) < S * n_head * head_dim ||
+        numel(gate_in) < S * n_head ||
+        numel(rel_bias) < n_head * max_slots ||
+        numel(sink) < n_head ||
+        numel(gate_bias) < n_head * max_slots ||
+        numel(out) < S * n_head * head_dim)
+        return RAD_E_SHAPE;
+
+    const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)head_dim));
+    const HeadStrides qs  = head_strides(q, n_head, head_dim);
+    const HeadStrides ks  = head_strides(k_blk, n_head_kv, head_dim);
+    const HeadStrides vs  = head_strides(v_blk, n_head_kv, head_dim);
+    const HeadStrides cos = head_strides(ctx_out, n_head, head_dim);
+    const HeadStrides os  = head_strides(out, n_head, head_dim);
+    const int64_t gi_rs = gate_in->rank >= 2 ? gate_in->stride[gate_in->rank - 2] : n_head;
+    const int64_t gi_cs = gate_in->rank >= 2 ? gate_in->stride[gate_in->rank - 1] : 1;
+    const int64_t rb_rs = rel_bias->rank >= 2 ? rel_bias->stride[rel_bias->rank - 2] : max_slots;
+    const int64_t rb_cs = rel_bias->rank >= 2 ? rel_bias->stride[rel_bias->rank - 1] : 1;
+    const int64_t gb_rs = gate_bias->rank >= 2 ? gate_bias->stride[gate_bias->rank - 2] : max_slots;
+    const int64_t gb_cs = gate_bias->rank >= 2 ? gate_bias->stride[gate_bias->rank - 1] : 1;
+    const uint32_t odt  = out->dtype;
+
+    const int64_t total = S * n_head;
+    AVX_PARALLEL_FOR_IF(total >= 4)
+    for (int64_t idx = 0; idx < total; ++idx) {
+        const int64_t h  = idx % n_head;
+        const int64_t s  = idx / n_head;
+        const int64_t kh = h / gqa;
+
+        float* frame = (float*)scratch_f32((size_t)(4 * head_dim));
+        float* qbuf = frame;
+        float* kbuf = qbuf + head_dim;
+        float* vbuf = kbuf + head_dim;
+        float* acc  = vbuf + head_dim;
+        for (int64_t d = 0; d < head_dim; ++d) acc[d] = 0.0f;
+
+        const float* qv = head_f32(q, s * qs.rs + h * qs.hs, qs.ds, head_dim, 1.0f, qbuf);
+        const float sk = ldt(sink, offlin(sink, h));
+        float logits[64];
+        float mx = sk;
+        for (int64_t j = 0; j <= slot; ++j) {
+            const float* kv_ = head_f32(k_blk, (j * S + s) * ks.rs + kh * ks.hs, ks.ds, head_dim, 1.0f, kbuf);
+            const float rb = ldt(rel_bias, h * rb_rs + (slot - j) * rb_cs);
+            logits[j] = dotf(qv, kv_, head_dim) * scale + rb;
+            if (logits[j] > mx) mx = logits[j];
+        }
+
+        float sum_exp = sc_exp(sk - mx);
+        for (int64_t j = 0; j <= slot; ++j) {
+            const float wj = sc_exp(logits[j] - mx);
+            sum_exp += wj;
+            const float* vv = head_f32(v_blk, (j * S + s) * vs.rs + kh * vs.hs, vs.ds, head_dim, 1.0f, vbuf);
+            axpy(acc, vv, wj, head_dim);
+        }
+        const float inv = sum_exp > 0.0f ? 1.0f / sum_exp : 0.0f;
+        const float gate_v = std::tanh(ldt(gate_in, s * gi_rs + h * gi_cs) +
+                                       ldt(gate_bias, h * gb_rs + slot * gb_cs));
+
+        const int64_t cob = s * cos.rs + h * cos.hs;
+        const int64_t ob  = s * os.rs + h * os.hs;
+        for (int64_t d = 0; d < head_dim; ++d) {
+            const float term = avx_dfly2_round_dt(odt, (acc[d] * inv) * gate_v);
+            stt(out, ob + d * os.ds, ldt(ctx_out, cob + d * cos.ds) + term);
+        }
     }
     return RAD_OK;
 }

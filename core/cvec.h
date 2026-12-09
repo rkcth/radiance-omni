@@ -39,11 +39,14 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace rad {
@@ -64,28 +67,56 @@ inline constexpr int     kCastMaxRoutes      = 16;
 inline constexpr int     kCastMaxExperts     = 16;
 inline constexpr int     kCastMaxTokenGates  = 4;
 inline constexpr int     kCastMaxOodRank     = 128;
+/* Factorized dual-slot (THINK_ROUTE + OUTPUT_ROUTE) trailing metadata block appended past the end
+ * of CastDevice ONLY when `cast.factorized_output_route == true` (zero ABI break, zero shift of
+ * any existing OOD / token-gate offsets). */
+inline constexpr int32_t kCastFactMetaMagic      = 0x48415432; /* "HAT2" */
+inline constexpr int     kCastFactMetaElems      = 16;         /* 64B aligned */
+inline constexpr size_t  kCastOutRouteCacheCap   = 4096;
 
 /* Conditional projection (Lee et al. 2024 CAST-style gating on any mode="project" slot).
  * Tail arena appended inside `cv->dir` past `cond_n_slots * n_layers * dir_w` floats (zero ABI
- * change to RadControlVector; `cond_n_slots` is encoded in bits 32..47 of `cast_max_slots`, and
- * `router_full_stream` in bit 48).
- * Per-slot descriptor layout (`cond_proj_slot_stride(n_embd)` floats, 64B aligned):
+ * change to RadControlVector; `cond_n_slots` remains in bits 32..47 of `cast_max_slots`, and
+ * `router_full_stream` in bit 48 — bit 47 is NOT repurposed so pre-compiled ABI-48 arch plugins
+ * remain 100% compatible).
+ * Per-slot descriptor layout (`cond_proj_slot_stride(n_embd)` floats, 64B aligned, ALWAYS fixed):
  *   [0] = condition_layer (i32 bits; -1 = unconditional)
  *   [1] = condition_threshold (f32 tau in [-1, 1])
  *   [2] = condition_invert (i32 bits; 0 = cos >= tau, 1 = cos <= tau)
  *   [3] = condition_has_mu (i32 bits; 0 or 1)
- *   [4..15] = reserved (0)
+ *   [4..15] = reserved (0 on legacy v1/v2 bundles; extended metadata when cond_ext == true):
+ *     [4]     = kCondProjExtMagic | ext_flags (i32 bits: bit0=rank2, bit1=probe2, bit2=invert2, bit3=has_mu2)
+ *     [5]     = condition_threshold2 (f32 tau2 in [-1, 1])
+ *     [6..7]  = int64_t dir2_off (element offset from u1 to u2 inside cv->dir)
+ *     [8..9]  = int64_t block_elems (n_layers * dir_w; used for unconditional slot lookup)
+ *     [10..11]= int64_t probe2_rel_off (element offset from cond_tbl base to this slot's [w2, mu2])
+ *     [12]    = condition_layer2 (i32 bits; 0 or condition_layer => same layer as rec[0];
+ *               >= 1 => independent probe-2 layer with min(L1,L2) overwrite & max(L1,L2) OR-latch)
+ *     [13..15]= reserved (0)
  *   [16 .. 16 + n_embd - 1] = c_hat[n_embd] (unit-normalized f32)
  *   [16 + n_embd .. 16 + 2*n_embd - 1] = mu[n_embd] (f32; zeros when has_mu == 0)
  * Followed immediately by `cond_state` (`2 * 256 * cond_n_slots` floats):
  *   [0 .. 256 * cond_n_slots - 1]                  = int32_t active[card * cond_n_slots + slot]
- *   [256 * cond_n_slots .. 2 * 256 * cond_n_slots] = float   score [card * cond_n_slots + slot] */
-inline constexpr int     kCondProjMaxSeqSlots = 256;
-inline constexpr int64_t kCondProjHeaderElems = 16;
+ *   [256 * cond_n_slots .. 2 * 256 * cond_n_slots] = float   score [card * cond_n_slots + slot]
+ * When `cond_ext == true`, followed past `align16(cond_state)` by:
+ *   1. `probe2_tbl` (`cond_n_slots * align16(2 * n_embd)` floats): per-slot `[w2[n_embd], mu2[n_embd]]`
+ *      (zeros when !probe2 / !has_mu2).
+ *   2. `dir2` (`cond_proj_dir_elems` floats): second orthogonal projection basis u2 for every
+ *      slot/layer/stream. */
+inline constexpr int      kCondProjMaxSeqSlots = 256;
+inline constexpr int64_t  kCondProjHeaderElems = 16;
+inline constexpr uint32_t kCondProjExtMagic    = 0x524B3200u; /* "RK2\0" in rec[4] bits 8..31 */
+inline constexpr uint32_t kCondProjFlagRank2   = 1u << 0;
+inline constexpr uint32_t kCondProjFlagProbe2  = 1u << 1;
+inline constexpr uint32_t kCondProjFlagInvert2 = 1u << 2;
+inline constexpr uint32_t kCondProjFlagMu2     = 1u << 3;
 
 inline int64_t cond_proj_align16(int64_t x) { return (x + 15ll) & ~15ll; }
 inline int64_t cond_proj_slot_stride(int64_t n_embd) {
     return cond_proj_align16(kCondProjHeaderElems + 2 * n_embd);
+}
+inline int64_t cond_proj_probe2_stride(int64_t n_embd) {
+    return cond_proj_align16(2 * n_embd);
 }
 inline int64_t cond_proj_dir_elems(int n_slots, int64_t n_layers, int64_t dir_w) {
     return cond_proj_align16((int64_t) n_slots * n_layers * dir_w);
@@ -96,10 +127,26 @@ inline int64_t cond_proj_tbl_elems(int n_slots, int64_t n_embd) {
 inline int64_t cond_proj_state_elems(int n_slots) {
     return 2ll * kCondProjMaxSeqSlots * (int64_t) n_slots;
 }
-inline int64_t cond_proj_total_elems(int n_slots, int64_t n_layers, int64_t dir_w, int64_t n_embd) {
+inline int64_t cond_proj_probe2_base_off(int n_slots, int64_t n_layers, int64_t dir_w, int64_t n_embd) {
     return cond_proj_dir_elems(n_slots, n_layers, dir_w) +
            cond_proj_tbl_elems(n_slots, n_embd) +
            cond_proj_align16(cond_proj_state_elems(n_slots));
+}
+inline int64_t cond_proj_probe2_rel_off(int n_slots, int64_t n_embd, int slot) {
+    return cond_proj_tbl_elems(n_slots, n_embd) +
+           cond_proj_align16(cond_proj_state_elems(n_slots)) +
+           (int64_t) slot * cond_proj_probe2_stride(n_embd);
+}
+inline int64_t cond_proj_dir2_off(int n_slots, int64_t n_layers, int64_t dir_w, int64_t n_embd) {
+    return cond_proj_probe2_base_off(n_slots, n_layers, dir_w, n_embd) +
+           (int64_t) n_slots * cond_proj_probe2_stride(n_embd);
+}
+inline int64_t cond_proj_total_elems(int n_slots, int64_t n_layers, int64_t dir_w, int64_t n_embd,
+                                     bool ext = false) {
+    const int64_t base = cond_proj_probe2_base_off(n_slots, n_layers, dir_w, n_embd);
+    if (!ext) return base;
+    return base + (int64_t) n_slots * cond_proj_probe2_stride(n_embd) +
+           cond_proj_dir_elems(n_slots, n_layers, dir_w);
 }
 
 /* CAST v3+ inject_mode values (0 = default legacy additive, 0% overhead). */
@@ -187,11 +234,15 @@ struct CvecTune {
     std::optional<float>    strength;
     std::optional<CvecMode> mode;
     std::optional<int>      condition_layer;      /* -1 = unconditional; 1..n_layers-1 = conditional */
+    std::optional<int>      condition_layer2;     /* optional independent probe-2 layer (1..n_layers-1) */
     std::optional<float>    condition_threshold;  /* cosine threshold tau in [-1.0, 1.0] */
     std::optional<bool>     condition_invert;     /* false => cos >= tau; true => cos <= tau */
+    std::optional<float>    condition_threshold2; /* optional probe-2 cosine threshold tau2 in [-1.0, 1.0] */
+    std::optional<bool>     condition_invert2;    /* optional probe-2 invert flag */
     bool empty() const {
         return !first && !last && !strength && !mode &&
-               !condition_layer && !condition_threshold && !condition_invert;
+               !condition_layer && !condition_layer2 && !condition_threshold && !condition_invert &&
+               !condition_threshold2 && !condition_invert2;
     }
 };
 
@@ -222,6 +273,45 @@ struct CastThinkExitConfig {
     int32_t ramp_tokens           = 256;    /* linear ramp width for smooth paragraph-boundary exit (>= 1) */
     float   bias_start            = 2.0f;   /* starting additive logit boost when triggered */
     float   bias_max              = 15.0f;  /* maximum soft logit boost before full-progress force_close */
+    /* Optional HATS Phase 2 turn-adaptive force_close budget overrides (-1 = unset / inherit base,
+     * preserving 100% bit-exact legacy flat budgets on existing v1/v2 bundles). */
+    int32_t diag_max_think_tokens         = -1; /* when tool_had_error == 1 (e.g. r_diag = 3584) */
+    int32_t routine_max_think_tokens      = -1; /* when last_role_is_tool && !tool_had_error (e.g. r_routine = 1536) */
+    int32_t diag_reserve_output_tokens    = -1; /* optional reserve_output_tokens override when tool_had_error == 1 */
+    int32_t routine_reserve_output_tokens = -1; /* optional reserve_output_tokens override on routine tool turns */
+    int32_t diag_min_think_tokens         = -1; /* optional min_think_tokens floor override when tool_had_error == 1 */
+    int32_t routine_min_think_tokens      = -1; /* optional min_think_tokens floor override on routine tool turns */
+
+    bool has_turn_adaptive() const {
+        return diag_max_think_tokens >= 0 || routine_max_think_tokens >= 0 ||
+               diag_reserve_output_tokens >= 0 || routine_reserve_output_tokens >= 0 ||
+               diag_min_think_tokens >= 0 || routine_min_think_tokens >= 0;
+    }
+
+    CastThinkExitConfig resolved_for_turn_ctx(uint8_t turn_ctx,
+                                              const char** out_bucket = nullptr) const {
+        CastThinkExitConfig eff = *this;
+        const bool tool_err  = (turn_ctx & kCastTurnCtxToolHadError) != 0u;
+        const bool last_tool = (turn_ctx & kCastTurnCtxLastRoleTool) != 0u;
+        if (tool_err) {
+            if (out_bucket) *out_bucket = "diag";
+            if (diag_max_think_tokens >= 0)         eff.max_think_tokens      = diag_max_think_tokens;
+            if (diag_reserve_output_tokens >= 0)    eff.reserve_output_tokens = diag_reserve_output_tokens;
+            if (diag_min_think_tokens >= 0)         eff.min_think_tokens      = diag_min_think_tokens;
+            else if (diag_max_think_tokens > 0 && eff.min_think_tokens > eff.max_think_tokens)
+                eff.min_think_tokens = eff.max_think_tokens;
+        } else if (last_tool) {
+            if (out_bucket) *out_bucket = "routine";
+            if (routine_max_think_tokens >= 0)      eff.max_think_tokens      = routine_max_think_tokens;
+            if (routine_reserve_output_tokens >= 0) eff.reserve_output_tokens = routine_reserve_output_tokens;
+            if (routine_min_think_tokens >= 0)      eff.min_think_tokens      = routine_min_think_tokens;
+            else if (routine_max_think_tokens > 0 && eff.min_think_tokens > eff.max_think_tokens)
+                eff.min_think_tokens = eff.max_think_tokens;
+        } else {
+            if (out_bucket) *out_bucket = "default";
+        }
+        return eff;
+    }
 
     void sanitize() {
         auto norm_seq = [](int32_t* tok, int32_t* seq, int32_t* len) {
@@ -252,6 +342,12 @@ struct CastThinkExitConfig {
         if (ramp_tokens < 1) ramp_tokens = 1;
         if (!std::isfinite(bias_start) || bias_start < 0.0f) bias_start = 0.0f;
         if (!std::isfinite(bias_max) || bias_max < bias_start) bias_max = bias_start;
+        if (diag_max_think_tokens < -1)         diag_max_think_tokens = -1;
+        if (routine_max_think_tokens < -1)      routine_max_think_tokens = -1;
+        if (diag_reserve_output_tokens < -1)    diag_reserve_output_tokens = -1;
+        if (routine_reserve_output_tokens < -1) routine_reserve_output_tokens = -1;
+        if (diag_min_think_tokens < -1)         diag_min_think_tokens = -1;
+        if (routine_min_think_tokens < -1)      routine_min_think_tokens = -1;
     }
 };
 
@@ -284,8 +380,21 @@ struct ControlVector {
     bool               condition_custom_w  = false; /* true if explicit condition.w tensor was in file */
     std::vector<float> condition_w;                 /* [n_embd] f32 unit-normalized probe direction */
     std::vector<float> condition_mu;                /* [n_embd] f32 optional mean (zeros if !has_mu) */
+    /* Optional Rank-2 orthogonal projection basis & dual-mode probe (100% opt-in; empty/false on v1/v2). */
+    std::vector<float> dir2;                        /* [n_layers * dir_width()] f32 orthonormal 2nd basis (empty when rank==1) */
+    std::vector<float> norms2;                      /* [n_layers] f32 norms of 2nd basis (empty when rank==1) */
+    bool               condition_has_probe2   = false;
+    int                condition_probe1_layer = -1; /* calibrated layer for probe 1 (preserved across toggle-off) */
+    int                condition_probe2_layer = -1; /* layer at which condition_w2 evaluates/was calibrated */
+    float              condition_threshold2   = 0.0f;
+    bool               condition_invert2    = false;
+    bool               condition_has_mu2    = false;
+    std::vector<float> condition_w2;                /* [n_embd] f32 unit-normalized 2nd probe direction */
+    std::vector<float> condition_mu2;               /* [n_embd] f32 optional 2nd probe mean */
     int                cond_n_slots        = 0;     /* >0 when dir carries the conditional tail arena */
+    bool               cond_ext            = false; /* true when dir carries extended cond_tbl + dir2 arena */
     bool               auto_refusal_enabled = false;
+    int                auto_refusal_rank    = 1;    /* 1 (legacy) or 2 (rank-2 orthogonal projection) */
     int                auto_refusal_first   = -1;
     int                auto_refusal_last    = -1;
     float              auto_refusal_scale   = 1.0f;
@@ -337,12 +446,30 @@ struct ControlVector {
     std::map<std::string, CastThinkExitConfig> cast_think_exit_by_effort; /* optional low/medium/high/xhigh overrides */
     std::vector<int>                 cast_ttc_route_n;            /* optional per-route TTC branch counts [n_routes], each 1..16 */
     std::vector<TtcMode>             cast_ttc_route_mode;         /* optional per-route TTC mode overrides [n_routes] */
+    /* HATS Phase 2 extensions (all default false/0/empty -> 100% bit-exact on existing v1/v2 bundles). */
+    bool                             cast_has_route_ctx_masks = false;
+    std::vector<uint8_t>             cast_route_ctx_required;     /* [n_routes], 4-bit required CastTurnContext mask */
+    std::vector<uint8_t>             cast_route_ctx_forbidden;    /* [n_routes], 4-bit forbidden CastTurnContext mask */
+    bool                             cast_factorized_output_route = false; /* decouple THINK_ROUTE & OUTPUT_ROUTE */
+    uint16_t                         cast_think_route_mask  = 0;  /* bitmask of routes competing in THINK head */
+    uint16_t                         cast_output_route_mask = 0;  /* bitmask of routes competing in OUTPUT head */
+    float                            cast_output_min_margin = -1.0f; /* < 0 => inherit cast_min_margin */
 
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
     bool has_condition() const {
         return (mode == CvecMode::Project || auto_refusal_enabled) && condition_layer >= 1 &&
                (int64_t) condition_w.size() == n_embd;
     }
+    bool has_rank2() const {
+        return (mode == CvecMode::Project || auto_refusal_enabled) &&
+               !dir2.empty() && (int64_t) dir2.size() == n_layers * dir_width() &&
+               (int64_t) norms2.size() == n_layers;
+    }
+    bool has_condition_probe2() const {
+        return has_condition() && condition_has_probe2 &&
+               (int64_t) condition_w2.size() == n_embd;
+    }
+    bool needs_cond_ext() const { return has_rank2() || has_condition_probe2(); }
     bool has_cast() const { return cast_loaded && cast_n_routes > 0 && cast_n_experts > 0; }
     bool has_auto_refusal() const {
         return has_cast() && auto_refusal_enabled && condition_layer >= 1 &&
@@ -766,6 +893,12 @@ struct CastDevice {
     const float*   router = nullptr;
     const int32_t* rmap = nullptr;
     int32_t*       seq_route = nullptr;
+    int32_t*       seq_out_route = nullptr; /* non-null only when cast_factorized_output_route == true */
+    /* Total int32 elements addressable from `seq_route` (exported in low 32 bits of
+     * `RadControlVector::cast_max_slots`). Legacy non-factorized bundles stay `256 + 4096`;
+     * factorized bundles extend past `seq_out_route + fact_meta[16]` while `rad_block_hc.h` and
+     * all kernels clamp per-token routing `tok_cap` to `HC_CAST_PER_TOK_CAP = 4096`. */
+    int64_t        seq_total_elems = kCastMaxSeqSlots + kCastPerTokCap;
     float*         ood_dist = nullptr;
     float*         gate_state = nullptr;
     float*         gate_scores = nullptr;
@@ -773,6 +906,65 @@ struct CastDevice {
     const float*   gate_tbl = nullptr;
     int64_t        bytes = 0;
 };
+
+/* Pending per-card persisted OUTPUT_ROUTE upload staged by d_cast_on_rows on warm tool turns. */
+struct CastOutRouteSeed {
+    int32_t  card      = -1;
+    uint64_t seq       = 0;
+    int32_t  out_route = -1;
+};
+
+/* Bounded O(1) LRU cache mapping `cast_last_user_hash -> packed OUTPUT_ROUTE` so multi-turn
+ * tool-calling sessions preserve the user turn's OUTPUT register route (e.g., prose_de) across
+ * subsequent role:tool turns with 0 extra prefill compute and 100% KV prefix-cache preservation. */
+class CastOutRouteCache {
+public:
+    explicit CastOutRouteCache(size_t cap = kCastOutRouteCacheCap) : cap_(cap > 0 ? cap : 1) {}
+
+    bool get(uint64_t key, int32_t* out_val) {
+        if (key == 0) return false;
+        auto it = map_.find(key);
+        if (it == map_.end()) return false;
+        lru_.splice(lru_.begin(), lru_, it->second);
+        if (out_val) *out_val = it->second->second;
+        return true;
+    }
+
+    void put(uint64_t key, int32_t val) {
+        if (key == 0) return;
+        auto it = map_.find(key);
+        if (it != map_.end()) {
+            it->second->second = val;
+            lru_.splice(lru_.begin(), lru_, it->second);
+            return;
+        }
+        if (lru_.size() >= cap_) {
+            const uint64_t old_k = lru_.back().first;
+            lru_.pop_back();
+            map_.erase(old_k);
+        }
+        lru_.emplace_front(key, val);
+        map_[key] = lru_.begin();
+    }
+
+    void clear() {
+        map_.clear();
+        lru_.clear();
+    }
+
+    size_t size() const { return map_.size(); }
+    size_t capacity() const { return cap_; }
+
+private:
+    size_t cap_;
+    std::list<std::pair<uint64_t, int32_t>> lru_;
+    std::unordered_map<uint64_t, std::list<std::pair<uint64_t, int32_t>>::iterator> map_;
+};
+
+/* Bounded O(min(len, 64 KiB)) deterministic detector for error indicators inside a tool-result
+ * text payload (non-zero exit codes, stack traces/tracebacks, compiler/runtime Error: headers,
+ * test runner FAILED summaries, edit/patch mismatches). Zero regex / zero heap allocation. */
+bool cast_tool_output_has_error(std::string_view text);
 
 /* Commit-only Leaky-PID host update: advances committed (I, e_prev) state for sequence slot `card`
  * ONLY across the `n_committed_rows` rows that were actually accepted (`0..so.accepted[i]` on verify).
@@ -797,6 +989,13 @@ void cast_pack_gate_table(const std::vector<CastTokenGateConfig>& gates,
 /* Pack one slot's conditional projection descriptor ([cond_proj_slot_stride(n_embd)] f32).
  * When !cv.has_condition(), writes condition_layer = -1 and zeros the rest. */
 void cond_proj_pack_slot(const ControlVector& cv, int64_t n_embd, std::vector<float>* out);
+
+/* Pack one slot's extended conditional projection descriptor (legacy-stride `out_cond` of
+ * `cond_proj_slot_stride(n_embd)` floats with rec[4..11] metadata, plus `out_probe2` of
+ * `cond_proj_probe2_stride(n_embd)` floats holding `[w2, mu2]` appended past cond_state). */
+void cond_proj_pack_slot_ext(const ControlVector& cv, int64_t n_embd, int64_t dir2_off,
+                             int64_t block_elems, int64_t probe2_rel_off,
+                             std::vector<float>* out_cond, std::vector<float>* out_probe2);
 
 /* Number of hyper-connection residual streams declared in `m`'s KV metadata (1 for standard
  * single-stream models, e.g. 4 for Qwen4-Exp). Single source of truth shared by
@@ -912,6 +1111,10 @@ std::vector<float> control_vector_base_scales(const ControlVector& cv);
  * positive number, an empty range or a layer in it with no direction. */
 int control_vector_fold(const ControlVector& cv, std::vector<float>* rows, std::string* err,
                         const std::vector<float>* base = nullptr, int64_t target_streams = 0);
+/* Fold `cv.dir2` for a rank-2 projection slot (identical base-scale folding as control_vector_fold;
+ * produces an all-zero [n_layers, dst_streams * n_embd] block when !cv.has_rank2()). */
+int control_vector_fold_rank2(const ControlVector& cv, std::vector<float>* rows2, std::string* err,
+                              const std::vector<float>* base = nullptr, int64_t target_streams = 0);
 
 /* A slot name: 1..64 of [A-Za-z0-9._-], and none of true, false, on, off (what a client that
  * meant the boolean would send as a string). */
@@ -936,9 +1139,14 @@ public:
     /* Copies `rows` (n_layers * n_embd * n_hc f32) into slot `slot` on every rank, at a point where
      * no step is on the card. RAD_OK; RAD_E_STATE when it declined and wrote nothing; any other
      * error means the slot's bytes are unknown. */
-    using Writer     = std::function<int(int slot, const std::vector<float>& rows, std::string* err)>;
-    using CondWriter = std::function<int(int slot, const std::vector<float>& rows,
-                                         const std::vector<float>& cond_rec, std::string* err)>;
+    using Writer        = std::function<int(int slot, const std::vector<float>& rows, std::string* err)>;
+    using CondWriter    = std::function<int(int slot, const std::vector<float>& rows,
+                                            const std::vector<float>& cond_rec, std::string* err)>;
+    using CondExtWriter = std::function<int(int slot, const std::vector<float>& rows,
+                                            const std::vector<float>& rows2,
+                                            const std::vector<float>& cond_rec,
+                                            const std::vector<float>& probe2_rec,
+                                            std::string* err)>;
 
     /* A request's claim on a slot. `offset` is the block's first element in the table. */
     struct Lease {
@@ -947,6 +1155,7 @@ public:
         uint64_t              salt = 0;
         CvecMode              mode = CvecMode::Project;
         int                   condition_layer = -1; /* -1 = unconditional; >=1 = conditional project */
+        bool                  rank2 = false;        /* true when slot carries a rank-2 dir2 basis */
         std::shared_ptr<void> hold;
     };
 
@@ -956,9 +1165,11 @@ public:
     /* `base_scales`: the scale per layer the table is declared with; empty means 1.
      * `allow_add`: whether the resolved `hc_project` kernels advertise RAD_KERNEL_CAP_CVEC_ADD.
      * `n_hc`: residual stream count (>1 allocates [n_layers, n_hc * n_embd] per slot so both
-     * legacy [n_embd] broadcast and native [n_hc * n_embd] per-stream GGUFs coexist). */
+     * legacy [n_embd] broadcast and native [n_hc * n_embd] per-stream GGUFs coexist).
+     * `cond_ext`: true when the device table allocates extended cond_tbl + rank-2 dir2 arena. */
     CvecSlots(int n, const std::string& arch, int64_t n_embd, int64_t n_layers,
-              std::vector<float> base_scales = {}, bool allow_add = true, int64_t n_hc = 1);
+              std::vector<float> base_scales = {}, bool allow_add = true, int64_t n_hc = 1,
+              bool cond_ext = false);
 
     int     size() const;
     int64_t block_elems() const;
@@ -968,6 +1179,7 @@ public:
     const std::string& arch() const;
     void    set_allow_add(bool ok);
     bool    allow_add() const;
+    bool    cond_ext() const;
 
     /* Fill slot 0 before anything is served, the card already holding `rows`. */
     int seed(const std::string& name, const ControlVector& cv, std::string* err);
@@ -983,14 +1195,20 @@ public:
                 std::string* err);
     int install_cond(const std::string& name, const ControlVector& cv, const CondWriter& write,
                      std::string* err);
+    int install_cond_ext(const std::string& name, const ControlVector& cv,
+                         const CondExtWriter& write, std::string* err);
     /* Change a loaded vector's range, strength, or condition settings from its kept directions.
      * RAD_E_NOTFOUND, and otherwise as install. */
     int retune(const std::string& name, const CvecTune& tune, const Writer& write,
                std::string* err);
     int retune_cond(const std::string& name, const CvecTune& tune, const CondWriter& write,
                     std::string* err);
+    int retune_cond_ext(const std::string& name, const CvecTune& tune,
+                        const CondExtWriter& write, std::string* err);
     /* Lookup conditional metadata by numeric slot index (for RADIANCE_CAST_TRACE=1). */
-    bool slot_cond_meta(int slot, std::string* name, int* layer, float* tau, bool* invert) const;
+    bool slot_cond_meta(int slot, std::string* name, int* layer, float* tau, bool* invert,
+                        bool* has_probe2 = nullptr, float* tau2 = nullptr,
+                        bool* invert2 = nullptr, int* layer2 = nullptr) const;
     /* Free the slot. The card is not written: no request can name the block, and the next upload
      * overwrites it. RAD_E_NOTFOUND or RAD_E_STATE, the latter also for the default slot while
      * *default_on, the runtime default, is set. */

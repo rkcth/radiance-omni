@@ -33,6 +33,12 @@
  * any other type is JSON, and text that does not parse as JSON is taken raw, since models often
  * write Python literals into a tag.
  *
+ * A value written on lines of its own (Qwen's) may hold its own suffix, as a file written through
+ * a tool does when it quotes the format: the suffix ends the value only where the next argument,
+ * the call's close or another call follows. The grammar admits both readings of each suffix
+ * when the request takes several calls, and admits an explicit CDATA section in either mode;
+ * the vendored grammar ends every value at its first suffix.
+ *
  * Object family (ChatArgs::Object): a call is its name and one object holding the arguments.
  *
  *   Gemma 4              <|tool_call>call:NAME{key:<|"|>text<|"|>,n:3}<tool_call|>
@@ -241,6 +247,10 @@ struct ChatGrammar {
     bool        lazy = false;
     bool        defer_think = false;      /* true when `text` starts immediately after `</think>` */
     std::vector<std::string> trigger_words;
+    /* Reasoning-break openers (e.g. `<tool_call>\n`) active when `defer_think` is true on a
+     * required tool call, so `DeferredThinkGrammar` mirrors eager `reasoning_expr`'s unclosed
+     * break branch with zero GBNF mask walks during `<think>`. */
+    std::vector<std::string> defer_think_breaks;
 };
 
 /* A tool the grammar and the reply parser both read, {"type":"function","function":{...}}; both

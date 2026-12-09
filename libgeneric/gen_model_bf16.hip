@@ -1091,6 +1091,18 @@ extern "C" int gen_rad_gather_rows_u8(const RadArgs* a, RadStream stream) {
                                (int)x_ld, (int)y_ld, stream) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
+extern "C" int gen_rad_gather_rows_i32(const RadArgs* a, RadStream stream) {
+    const RadTensor* x = gen_opt(a, GR_X), *idx = gen_opt(a, GR_IDX), *y = gen_opt(a, GR_Y);
+    if (!x || !idx || !y) return GEN_NO(RAD_E_INVAL);
+    GEN_NEED(dt_i32(x)); GEN_NEED(dt_i32(idx)); GEN_NEED(dt_i32(y));
+    long long M, src, n, y_ld, x_ld;
+    GEN_NEED(rad_idx_rows(a, idx, y, x, &M, &src, &n, &y_ld, &x_ld));
+    if (n > INT32_MAX / 4 || x_ld > INT32_MAX / 4 || y_ld > INT32_MAX / 4) return GEN_NO(RAD_E_SHAPE);
+    return rows_u8_emit<false>(gen_addr(x), gen_addr(idx), gen_addr(y), (int)M, (int)(n * 4),
+                               (int)src, (int)(x_ld * 4), (int)(y_ld * 4), stream) == 0
+               ? RAD_OK : RAD_E_DEVICE;
+}
+
 extern "C" int gen_rad_scatter_rows_u8(const RadArgs* a, RadStream stream) {
     const RadTensor* v = gen_opt(a, SR_V), *idx = gen_opt(a, SR_IDX), *x = gen_opt(a, SR_X);
     if (!v || !idx || !x) return GEN_NO(RAD_E_INVAL);

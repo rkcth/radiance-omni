@@ -305,11 +305,18 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
   constexpr int CVT = TREE ? RU_TMAX : RU_CVT;
   static_assert(!TREE || (ANC && NORM && VS == 1 && STG == 0),
                 "a tree rebuilds from the anchor's records, one workgroup a head");
-  const int bos = cu[n], T = TREE ? min(cu[n + 1] - bos, RU_TMAX) : cu[n + 1] - bos;
+  const int bos = cu[n];
+  int T = TREE ? min(cu[n + 1] - bos, RU_TMAX) : cu[n + 1] - bos;
   // With ANC, T == 0 is valid: it folds the previous step's accepted prefix into the anchor before
   // something else reads the state cache. Without ANC there is nothing to do.
   const bool empty = (T <= 0);
   if (empty && !ANC) return;
+  // Bound T before touching conv LDS (CVT), STG LDS (RU_TMAX), or anchor factor slots (RU_TMAX).
+  // Hide the <= RU_TMAX range from LLVM's loop unroller via an empty SGPR asm barrier so bounds
+  // checks never push the 256-VGPR GDN kernels into VGPR spills.
+  if constexpr (CV) { if (!empty && T > CVT) return; }
+  if constexpr (ANC || STG) { if (!empty && T > RU_TMAX) return; }
+  asm("" : "+s"(T));
 
   const int tid = threadIdx.x;
   const int row = (tid >> 1) + (VS > 1 ? blockIdx.z * NR : 0), half = tid & 1, k0 = half * RU_HK;
@@ -371,10 +378,11 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
   if constexpr (CV) {
     if (!empty) {
       const int cslot = cv.cidx[(size_t)n * cv.ci_stride];
-      // A negative slot is padding: every workgroup of the sequence leaves here, so none arrives
-      // on the counter.
+      // A negative slot is padding; out-of-range anchor nacc is also rejected before counter arrival.
       if (cslot < 0) return;
-      const int off = naccept ? naccept[n] - 1 : 0;
+      const int nacc_cv = naccept ? naccept[n] : 1;
+      if constexpr (ANC) { if ((unsigned)nacc_cv > (unsigned)RU_TMAX) return; }
+      const int off = (naccept && nacc_cv > 0) ? (nacc_cv - 1) : 0;
       const int ca = tid < RU_K ? hk * RU_K + tid : (Hg + hk) * RU_K + (tid - RU_K);
       const int cb = (2 * Hg + hv) * RU_V + tid;
       using CWT = std::conditional_t<CV == 2, float, unsigned short>;
@@ -416,7 +424,11 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
 
   // Without ANC the initial state is the one the last accepted token wrote; with ANC there is one
   // state per sequence and the accepted prefix is replayed onto it below.
-  const int nacc = naccept ? naccept[n] : 1;
+  int nacc = naccept ? naccept[n] : 1;
+  if constexpr (ANC) {
+    if ((unsigned)nacc > (unsigned)RU_TMAX) return;
+    asm("" : "+s"(nacc));
+  }
   // Paged anchor. vLLM addresses mamba state by page, re-derived each step as
   // (seq_lens - 1) / block_size, so the column holding a sequence's state can move. seq_lens
   // includes this step's query (the draft depth, which varies), so
@@ -475,7 +487,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       ? (const ST*)(state + (size_t)(mrk == 0 ? sf2 : (mrk == 1 ? sf : sf0)) * st_slot
                     + (size_t)hv * st_head)
       : (const ST*)fb;
-  const int si = sidx[(size_t)n * sidx_stride + (ANC ? acol : (nacc - 1))];
+  const int si = sidx[(size_t)n * sidx_stride + (ANC ? acol : (nacc > 0 ? nacc - 1 : 0))];
   // A negative slot is padding; 0 is a real slot.
   if (si < 0) return;
   /* Fixed 32-row group (see RU_FSTR), uniform per wave for any VS (a wave is 16 consecutive rows
@@ -1248,7 +1260,7 @@ static int ru_update_launch(
   // (indices_stride tokens of RU_FSTR) must fit in one head's slice of a slot. Keep these before
   // the staged path, which returns early and is the shipped anchor path.
   if (anc && indices_stride < 6) return -4;
-  if (anc && (long)indices_stride * RU_FSTR > state_head_stride) return -3;
+  if (anc && (long)RU_MARK_OFF + (RU_ANC_MARK ? 1 : 0) > state_head_stride) return -3;
   if (ab_is_bf16 && !nm0 && vs == 1 && indices_stride <= RU_TMAX) {
 #define RU_PICKSTG2(ANCC, SDTC)                                                               \
   do { if (nt) RU_LAUNCH(1, 0, 1, 1, ANCC, 1, SDTC);                                          \
@@ -1315,7 +1327,7 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
                                     RadStream stream, int oq_i8, bool anc, bool w_f32,
                                     bool chain, int sr = 0, uint64_t sr_seed = 0, uint32_t sr_hoff = 0) {
   if (anc && sidx_stride < 6) return RAD_E_SHAPE;
-  if (anc && sidx_stride * RU_FSTR > st_head) return RAD_E_SHAPE;
+  if (anc && (long)RU_MARK_OFF + (RU_ANC_MARK ? 1 : 0) > st_head) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
   const long slots_written = anc ? 1 : sidx_stride;
   const long flood = (long)N * slots_written * st_slot * (sdt ? 2 : 4);
@@ -1367,7 +1379,7 @@ static int ru_conv_recurrent_tree_launch(const RuConv& cv, const void* a, const 
                                          RadStream stream, int oq_i8, bool chain,
                                          int sr = 0, uint64_t sr_seed = 0, uint32_t sr_hoff = 0) {
   if (sidx_stride < 6) return RAD_E_SHAPE;
-  if ((long)RU_TMAX * RU_FSTR > st_head) return RAD_E_SHAPE;
+  if ((long)RU_MARK_OFF + (RU_ANC_MARK ? 1 : 0) > st_head) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
   const long flood = (long)N * st_slot * (sdt ? 2 : 4);
   const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;

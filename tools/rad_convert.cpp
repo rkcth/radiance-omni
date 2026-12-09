@@ -442,8 +442,8 @@ void usage() {
         "                       largest pass)\n"
         "      --max-ctx N      the context bound declare is run at, as --max-model-len is on\n"
         "                       the engine. Default: the checkpoint's training context\n"
-        "      --draft-model DIR  a drafter that ships as its own repository (DFlash2), merged\n"
-        "                       under `draft.`\n"
+        "      --draft-model DIR  a drafter that ships as its own repository (DFlash2, DFly2),\n"
+        "                       merged under `draft.`\n"
         "      --kv-cache-dtype T  bf16 | i8, the cache width declare is run at. Default: the\n"
         "                       first of bf16, i8 at which every op resolves -- the container\n"
         "                       is the same at either, so this only picks the kernels it checks\n"
@@ -862,7 +862,8 @@ int main(int argc, char** argv) {
     if (!draft_dir.empty()) {
         if (ck.add_draft(draft_dir, "draft.") < 0) return 1;
         RAD_INFO("drafter  %s (%s)", draft_dir.c_str(),
-                 rad_meta_gets(&meta.m, "draft.architectures", "?"));
+                 rad_meta_gets(&meta.m, "draft.architectures",
+                               rad_meta_gets(&meta.m, "draft.model_type", "?")));
     }
     if (!arch_override.empty()) meta.arch = arch_override;
     /* --set is applied last, so it overrides the checkpoint's and drafter's config. Declare here

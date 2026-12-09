@@ -2049,47 +2049,85 @@ std::string Detokenizer::push(int32_t token) {
 
     all_ += p;
     pending_ += p;
+    if (think_close_token_ >= 0 && token == think_close_token_ && !p.empty()) {
+        /* Trim trailing ASCII whitespace (e.g. kDecBpeSuffix `</w>` -> `" "` on a
+         * RAD_TT_USER_DEFINED token) so the recorded end offset matches `F.close_core`. */
+        size_t trim = p.size();
+        while (trim > 0 && (unsigned char)p[trim - 1] <= ' ') --trim;
+        if (trim > 0)
+            pending_close_ends_.push_back(pending_.size() - (p.size() - trim));
+    }
 
-    /* Inside the reasoning block no stop string applies (defer_stops_until). The closer is
-     * searched for incrementally in all_, from (closer length - 1) bytes before the previous end.
-     * Once found, matching starts after it; the closer may still be in pending_. */
-    size_t from = 0;
-    if (!armed_) {
-        const size_t n = arm_after_.size();
-        const size_t start = arm_scanned_ >= n ? arm_scanned_ - n + 1 : 0;
-        const size_t m = all_.find(arm_after_, start);
-        arm_scanned_ = all_.size();
-        if (m == std::string::npos) {
-            from = std::string::npos;
+    /* Inside the reasoning block no stop string applies (defer_stops_until / _token). When a
+     * single special close token ID is configured, only that exact token arms stops; otherwise
+     * the closer is searched incrementally in all_. `arm_floor_` persists the post-closer byte
+     * offset inside `pending_` across stop-prefix holdbacks so pre-arm reasoning bytes retained
+     * in `pending_` can never match a stop string on a subsequent push. */
+    if (arm_floor_ == std::string::npos) {
+        if (arm_after_token_ >= 0) {
+            if (token == arm_after_token_) arm_floor_ = pending_.size();
         } else {
-            armed_ = true;
-            const size_t pending_at = all_.size() - pending_.size();
-            from = m + n > pending_at ? m + n - pending_at : 0;
+            const size_t n = arm_after_.size();
+            const size_t start = arm_scanned_ >= n ? arm_scanned_ - n + 1 : 0;
+            const size_t m = all_.find(arm_after_, start);
+            arm_scanned_ = all_.size();
+            if (m != std::string::npos) {
+                const size_t pending_at = all_.size() - pending_.size();
+                arm_floor_ = m + n > pending_at ? m + n - pending_at : 0;
+            }
         }
     }
 
-    /* A complete stop string in pending_ ends the stream; only the text before it is emitted. */
-    if (!stops_.empty() && from != std::string::npos) {
+    auto record_emitted_close_ends = [&](std::string_view raw, const std::string& sanitized,
+                                         size_t cut_bytes, bool clear_rest) {
+        if (pending_close_ends_.empty()) return;
+        const bool verbatim = (sanitized == raw);
+        size_t keep = 0;
+        for (size_t m : pending_close_ends_) {
+            if (m <= cut_bytes) {
+                const size_t off = verbatim
+                    ? m
+                    : utf8_sanitize(raw.substr(0, std::min(m, raw.size()))).size();
+                ready_close_ends_.push_back(emitted_bytes_ + off);
+            } else if (!clear_rest) {
+                pending_close_ends_[keep++] = m - cut_bytes;
+            }
+        }
+        pending_close_ends_.resize(clear_rest ? 0 : keep);
+    };
+
+    /* A complete stop string in pending_ at or after arm_floor_ ends the stream; only the text
+     * before it is emitted. */
+    if (!stops_.empty() && arm_floor_ != std::string::npos && arm_floor_ < pending_.size()) {
         size_t best = std::string::npos;
         const std::string* which = nullptr;
         for (const std::string& s : stops_) {
-            const size_t m = pending_.find(s, from);
+            const size_t m = pending_.find(s, arm_floor_);
             if (m != std::string::npos && m < best) { best = m; which = &s; }
         }
         if (which) {
-            std::string out = pending_.substr(0, best);
+            const std::string_view raw_before(pending_.data(), best);
+            std::string out = utf8_sanitize(raw_before);
+            record_emitted_close_ends(raw_before, out, best, /*clear_rest=*/true);
+            emitted_bytes_ += out.size();
             pending_.clear();
+            arm_floor_ = 0;
             stopped_ = true;
             stop_hit_ = *which;
-            return utf8_sanitize(out);
+            return out;
         }
     }
 
     const size_t cut = safe_prefix();
     if (cut == 0) return {};
     /* Sanitised straight out of pending_, which keeps its storage for the next token. */
-    std::string out = utf8_sanitize(std::string_view(pending_).substr(0, cut));
+    const std::string_view raw_cut(pending_.data(), cut);
+    std::string out = utf8_sanitize(raw_cut);
+    record_emitted_close_ends(raw_cut, out, cut, /*clear_rest=*/false);
+    emitted_bytes_ += out.size();
     pending_.erase(0, cut);
+    if (arm_floor_ != std::string::npos)
+        arm_floor_ = arm_floor_ > cut ? arm_floor_ - cut : 0;
     return out;
 }
 
@@ -2097,11 +2135,25 @@ std::string Detokenizer::flush() {
     /* End of stream: release everything held back. An incomplete UTF-8 tail (a length limit can
      * stop mid-codepoint) leaves as U+FFFD, since raw invalid bytes cannot go into a JSON
      * string. */
-    std::string out;
-    out.swap(pending_);
+    std::string raw;
+    raw.swap(pending_);
+    if (arm_floor_ != std::string::npos) arm_floor_ = 0;
     /* The held space was a suffix on the last token, which HuggingFace's BPEDecoder drops. */
-    if (hold_space_ && !out.empty() && out.back() == ' ') out.pop_back();
-    return utf8_sanitize(out);
+    if (hold_space_ && !raw.empty() && raw.back() == ' ') raw.pop_back();
+    std::string out = utf8_sanitize(raw);
+    if (!pending_close_ends_.empty()) {
+        const bool verbatim = (out == raw);
+        for (size_t m : pending_close_ends_) {
+            const size_t clamped = std::min(m, raw.size());
+            const size_t off = verbatim
+                ? clamped
+                : utf8_sanitize(std::string_view(raw).substr(0, clamped)).size();
+            ready_close_ends_.push_back(emitted_bytes_ + off);
+        }
+        pending_close_ends_.clear();
+    }
+    emitted_bytes_ += out.size();
+    return out;
 }
 
 /* ================================================================== UTF-8 unicode helpers

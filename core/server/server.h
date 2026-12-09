@@ -91,6 +91,7 @@ struct Deps {
         std::function<void(bool)>    set_default;
         std::function<bool()>        is_add;
         std::function<bool()>        has_cond_proj;
+        std::function<bool()>        has_rank2;
         std::function<bool()>        has_cast;
         std::function<bool()>        has_auto_refusal;
         std::function<bool()>        cast_suppress_steer_on_tools;
@@ -217,6 +218,9 @@ struct ServerOptions {
     bool        allow_image = false;
     bool        allow_video = false;
     bool        allow_audio = false;
+    /* --msg-boundary-ckpt: extract bounded chat message-boundary hints for hybrid checkpointing. */
+    bool        msg_boundary_ckpt = false;
+    bool        cast_factorized_output_route = false;
 
     /* What /server_info and /version report about the engine. `engine_info` is a JSON object as
      * text, spliced in verbatim under "engine": the server knows nothing of the device layer,

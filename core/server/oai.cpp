@@ -1,4 +1,5 @@
 #include "oai.h"
+#include "cvec.h"
 #include "http.h"
 #include "ttc.h"
 #include "json_partial.h"
@@ -2459,6 +2460,25 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
     return RAD_OK;
 }
 
+int32_t resolve_think_close_token(const ITokenizer* tok, std::string_view think_close) {
+    if (!tok || think_close.empty()) return -1;
+    size_t a = 0, b = think_close.size();
+    while (a < b && (unsigned char)think_close[a] <= ' ') ++a;
+    while (b > a && (unsigned char)think_close[b - 1] <= ' ') --b;
+    if (a == b) return -1;
+    const std::string core(think_close.substr(a, b - a));
+    const std::vector<int32_t> c = tok->encode(core, /*add_special=*/false, /*parse_special=*/true);
+    if (c.size() != 1) return -1;
+    const int32_t id = c[0];
+    /* Require a dedicated control or user-defined added token (never an ordinary BPE token that
+     * could merge with neighboring bytes or split across sub-tokens) whose decoded text matches
+     * `core` verbatim (no trailing whitespace/suffix mismatch against `F.close_core`). */
+    const bool is_special = tok->is_special_or_added_token(id) || tok->reply_bytes(id).empty();
+    if (!is_special) return -1;
+    if (tok->token_bytes(id) != core) return -1;
+    return id;
+}
+
 /* Logprobs, in each endpoint's spelling, into one count.
  *
  *   chat         `logprobs` true, with `top_logprobs` alternatives (0 when absent, OpenAI's default)
@@ -2518,6 +2538,26 @@ static int parse_logprobs(const json& b, const OaiLimits& lim, Endpoint ep, OaiR
     return RAD_OK;
 }
 
+/* Verify that the first `prefix_bytes` bytes of `rendered` tokenise to an exact prefix of
+ * `tokens` starting at `lead` (rejecting any boundary where a BPE merge crosses the cut). */
+static int64_t chat_prefix_tokens(const ITokenizer& tok, const std::string& rendered,
+                                  size_t prefix_bytes, const std::vector<int32_t>& tokens,
+                                  int64_t lead,
+                                  const std::vector<std::pair<size_t, size_t>>* input_spans) {
+    if (prefix_bytes == 0 || prefix_bytes >= rendered.size() || lead < 0 ||
+        lead > (int64_t)tokens.size())
+        return 0;
+    const std::string prefix = rendered.substr(0, prefix_bytes);
+    const std::vector<int32_t> h = input_spans && !input_spans->empty()
+        ? tok.encode_no_special_spans(prefix, false, slice_spans(*input_spans, 0, prefix_bytes))
+        : tok.encode(prefix, false, /*parse_special=*/true);
+    const int64_t end = lead + (int64_t)h.size();
+    if (h.empty() || end >= (int64_t)tokens.size() ||
+        !std::equal(h.begin(), h.end(), tokens.begin() + lead))
+        return 0;
+    return end;
+}
+
 /* The history is tokenised again rather than the generation prompt alone: what has to hold is
  * that the history's own tokens are the prompt's first ones, which a match at the end does not
  * show where a merge reaches across the boundary. The tokenizer's segment cache has just seen the
@@ -2527,18 +2567,271 @@ int64_t chat_history_end(const ITokenizer& tok, const std::string& rendered,
                          int64_t lead,
                          const std::vector<std::pair<size_t, size_t>>* input_spans) {
     if (generation_prompt.empty() || generation_prompt.size() >= rendered.size() ||
-        !rendered.ends_with(generation_prompt) || lead < 0 || lead > (int64_t)tokens.size())
+        !rendered.ends_with(generation_prompt))
         return 0;
-    const size_t n = rendered.size() - generation_prompt.size();
-    const std::string prefix = rendered.substr(0, n);
-    const std::vector<int32_t> h = input_spans && !input_spans->empty()
-        ? tok.encode_no_special_spans(prefix, false, slice_spans(*input_spans, 0, n))
-        : tok.encode(prefix, false, /*parse_special=*/true);
-    const int64_t end = lead + (int64_t)h.size();
-    if (h.empty() || end >= (int64_t)tokens.size() ||
-        !std::equal(h.begin(), h.end(), tokens.begin() + lead))
-        return 0;
-    return end;
+    return chat_prefix_tokens(tok, rendered, rendered.size() - generation_prompt.size(),
+                              tokens, lead, input_spans);
+}
+
+void chat_msg_boundary_hints(const OaiDeps& d, const json& messages, const json& tools,
+                             const ChatRenderOptions& opt, const std::string& rendered,
+                             const std::vector<int32_t>& tokens, int64_t lead,
+                             int64_t history_end,
+                             const std::vector<std::pair<size_t, size_t>>* input_spans,
+                             int64_t out_hints[Request::kMaxMsgBoundaryHints],
+                             int32_t* out_n) {
+    *out_n = 0;
+    if (!d.chat || !d.tok || !messages.is_array() || messages.size() < 2 || rendered.empty())
+        return;
+
+    auto insert_hint = [&](int64_t pos) {
+        if (pos <= 0 || pos >= (int64_t)tokens.size()) return;
+        if (history_end > 0 && pos >= history_end) return;
+        for (int32_t i = 0; i < *out_n; ++i)
+            if (out_hints[i] == pos) return;
+        if (*out_n >= Request::kMaxMsgBoundaryHints) return;
+        int32_t ins = *out_n;
+        while (ins > 0 && out_hints[ins - 1] > pos) {
+            out_hints[ins] = out_hints[ins - 1];
+            --ins;
+        }
+        out_hints[ins] = pos;
+        ++(*out_n);
+    };
+    auto add_verified_bytes = [&](size_t n_bytes) {
+        const int64_t tok_pos =
+            chat_prefix_tokens(*d.tok, rendered, n_bytes, tokens, lead, input_spans);
+        if (tok_pos > 0) insert_hint(tok_pos);
+    };
+    auto common_prefix_bytes = [](const std::string& a, const std::string& b) -> size_t {
+        const size_t lim = std::min(a.size(), b.size());
+        size_t i = 0;
+        while (i < lim && a[i] == b[i]) ++i;
+        return i;
+    };
+
+    ChatRenderOptions sub_opt = opt;
+    sub_opt.add_generation_prompt = false;
+    sub_opt.grammar.clear();
+    sub_opt.json_schema.clear();
+    sub_opt.continue_final.clear();
+    sub_opt.quiet = true;
+    sub_opt.allow_defer_think = false;
+    sub_opt.prompt_only = true;
+
+    auto clamp_outside_input_span = [&](size_t lcp) -> size_t {
+        if (!input_spans) return lcp;
+        for (const auto& sp : *input_spans) {
+            if (sp.first < lcp && lcp < sp.second) return sp.first;
+        }
+        return lcp;
+    };
+    /* Sentinel-diff fallback: append a sentinel message with two distinct 1-byte contents
+     * ("A" vs "B") so common_prefix_bytes(sub_a, sub_b) pinpoints the exact byte offset where the
+     * template inserts the sentinel message's content, independent of tool schemas, multi-span
+     * messages, or <think>-stripping templates. */
+    auto add_sentinel_boundary = [&](const json& base_msgs, const json& sentinel_template) {
+        json msgs_a = base_msgs;
+        json msgs_b = base_msgs;
+        json sa = sentinel_template;
+        json sb = sentinel_template;
+        sa["content"] = "A";
+        sb["content"] = "B";
+        msgs_a.push_back(std::move(sa));
+        msgs_b.push_back(std::move(sb));
+        ChatRender ra, rb;
+        std::string wa, wb;
+        if (d.chat->apply(msgs_a, tools, sub_opt, &ra, &wa) != RAD_OK || ra.prompt.empty()) return;
+        if (d.chat->apply(msgs_b, tools, sub_opt, &rb, &wb) != RAD_OK || rb.prompt.empty()) return;
+        const size_t split = common_prefix_bytes(ra.prompt, rb.prompt);
+        const size_t match = common_prefix_bytes(rendered, ra.prompt);
+        const size_t lcp = clamp_outside_input_span(std::min(split, match));
+        if (lcp > 0 && lcp < rendered.size()) add_verified_bytes(lcp);
+    };
+
+    /* Hint 1: end of leading system/developer message block (+ tool definitions). */
+    size_t sys_n = 0;
+    while (sys_n < messages.size() && messages[sys_n].is_object()) {
+        const std::string role = str_or(messages[sys_n], "role");
+        if (role != "system" && role != "developer") break;
+        ++sys_n;
+    }
+    if (sys_n > 0 && sys_n < messages.size()) {
+        json sys_msgs = json::array();
+        for (size_t i = 0; i < sys_n; ++i) sys_msgs.push_back(messages[i]);
+        ChatRender sub;
+        std::string why;
+        if (d.chat->apply(sys_msgs, tools, sub_opt, &sub, &why) == RAD_OK &&
+            !sub.prompt.empty() && sub.prompt.size() < rendered.size() &&
+            rendered.starts_with(sub.prompt)) {
+            add_verified_bytes(sub.prompt.size());
+        } else {
+            /* Fallback for templates that require a user message after system. */
+            add_sentinel_boundary(sys_msgs, json{{"role", "user"}});
+        }
+    }
+
+    /* Hint 2: penultimate turn boundary right before the final message (for edit-last-message
+     * retries and branching tool/user turns). */
+    const size_t prev_n = messages.size() - 1;
+    if (prev_n > sys_n) {
+        json prev_msgs = json::array();
+        for (size_t i = 0; i < prev_n; ++i) prev_msgs.push_back(messages[i]);
+        ChatRender sub;
+        std::string why;
+        if (d.chat->apply(prev_msgs, tools, sub_opt, &sub, &why) == RAD_OK &&
+            !sub.prompt.empty() && sub.prompt.size() < rendered.size() &&
+            rendered.starts_with(sub.prompt)) {
+            add_verified_bytes(sub.prompt.size());
+        } else if (messages.back().is_object()) {
+            /* Fallback for templates (e.g., Qwen3/Qwen4) that strip historical <think> blocks
+             * only when another user/tool message follows an assistant turn. */
+            json sentinel = json::object();
+            const std::string last_role = str_or(messages.back(), "role");
+            sentinel["role"] = last_role.empty() ? "user" : last_role;
+            if (messages.back().contains("tool_call_id") && messages.back()["tool_call_id"].is_string())
+                sentinel["tool_call_id"] = messages.back()["tool_call_id"];
+            if (messages.back().contains("name") && messages.back()["name"].is_string())
+                sentinel["name"] = messages.back()["name"];
+            add_sentinel_boundary(prev_msgs, sentinel);
+        }
+    }
+}
+
+uint8_t cast_compute_turn_context(const json& messages, bool continue_final,
+                                  uint64_t* out_last_user_hash, int* out_last_user_idx,
+                                  bool* out_last_role_is_user) {
+    if (out_last_user_hash)    *out_last_user_hash    = 0;
+    if (out_last_user_idx)     *out_last_user_idx     = -1;
+    if (out_last_role_is_user) *out_last_role_is_user = false;
+    if (!messages.is_array() || messages.empty()) return 0u;
+
+    auto is_sys = [](const std::string& r) -> bool {
+        return r == "system" || r == "developer";
+    };
+    auto is_tool = [](const std::string& r) -> bool {
+        return r == "tool" || r == "function";
+    };
+    auto tool_msg_has_error = [](const json& m) -> bool {
+        if (!m.is_object()) return false;
+        if (const auto ie = m.find("is_error"); ie != m.end() && ie->is_boolean() && ie->get<bool>())
+            return true;
+        if (const auto ec = m.find("exit_code"); ec != m.end() && ec->is_number_integer() &&
+                                                 ec->get<int64_t>() != 0)
+            return true;
+        if (const auto st = m.find("status"); st != m.end() && st->is_string()) {
+            std::string lo = st->get<std::string>();
+            for (char& c : lo) c = (char) std::tolower((unsigned char) c);
+            if (lo == "error" || lo == "failed" || lo == "failure") return true;
+        }
+        const auto cit = m.find("content");
+        if (cit == m.end() || cit->is_null()) return false;
+        if (cit->is_string()) {
+            return cast_tool_output_has_error(cit->get_ref<const std::string&>());
+        }
+        if (cit->is_array()) {
+            for (const auto& p : *cit) {
+                if (!p.is_object()) continue;
+                const auto tit = p.find("text");
+                if (tit != p.end() && tit->is_string() &&
+                    cast_tool_output_has_error(tit->get_ref<const std::string&>()))
+                    return true;
+            }
+        }
+        return false;
+    };
+
+    const size_t n = messages.size();
+    const bool trailing_cont_asst =
+        continue_final && messages.back().is_object() && str_or(messages.back(), "role") == "assistant";
+    const size_t prior_end = trailing_cont_asst ? (n - 1) : n;
+
+    uint8_t ctx = 0u;
+    int last_user_idx = -1;
+    for (size_t i = 0; i < n; ++i) {
+        if (!messages[i].is_object()) continue;
+        const std::string role = str_or(messages[i], "role");
+        if (i < prior_end && (role == "assistant" || is_tool(role)))
+            ctx |= kCastTurnCtxMultiTurn;
+        if (role == "user") last_user_idx = (int) i;
+    }
+    if (out_last_user_idx) *out_last_user_idx = last_user_idx;
+
+    if (out_last_user_hash && last_user_idx >= 0) {
+        uint64_t h = 14695981039346656037ull;
+        auto mix = [&](const void* p, size_t len) {
+            const uint8_t* b = static_cast<const uint8_t*>(p);
+            for (size_t i = 0; i < len; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+        };
+        auto mix_str = [&](const std::string& s) {
+            const uint64_t sz = (uint64_t) s.size();
+            mix(&sz, sizeof(sz));
+            if (!s.empty()) mix(s.data(), s.size());
+        };
+        for (int i = 0; i <= last_user_idx; ++i) {
+            if (!messages[(size_t) i].is_object()) continue;
+            const auto& m = messages[(size_t) i];
+            mix_str(str_or(m, "role"));
+            const auto cit = m.find("content");
+            if (cit != m.end() && cit->is_string()) {
+                mix_str(cit->get_ref<const std::string&>());
+            } else if (cit != m.end() && cit->is_array()) {
+                const uint64_t np = (uint64_t) cit->size();
+                mix(&np, sizeof(np));
+                for (const auto& p : *cit) {
+                    if (!p.is_object()) continue;
+                    mix_str(str_or(p, "type"));
+                    mix_str(str_or(p, "text"));
+                }
+            } else {
+                const uint64_t zero = 0;
+                mix(&zero, sizeof(zero));
+            }
+        }
+        *out_last_user_hash = (h == 0) ? 1ull : h;
+    }
+
+    /* Trailing turn analysis: exclude a trailing continued assistant prefill (`prior_end`) and
+     * skip trailing system/developer messages so `continue_final_message` preserves tool context. */
+    int idx = (int) prior_end - 1;
+    while (idx >= 0 && (!messages[(size_t) idx].is_object() ||
+                        is_sys(str_or(messages[(size_t) idx], "role"))))
+        --idx;
+    if (!trailing_cont_asst && idx >= 0 && str_or(messages[(size_t) idx], "role") == "user") {
+        if (out_last_role_is_user) *out_last_role_is_user = true;
+    }
+    if (idx >= 0 && is_tool(str_or(messages[(size_t) idx], "role"))) {
+        ctx |= kCastTurnCtxLastRoleTool | kCastTurnCtxMultiTurn;
+        bool cur_err = false;
+        while (idx >= 0 && messages[(size_t) idx].is_object() &&
+               is_tool(str_or(messages[(size_t) idx], "role"))) {
+            if (!cur_err && tool_msg_has_error(messages[(size_t) idx])) cur_err = true;
+            --idx;
+        }
+        if (cur_err) {
+            ctx |= kCastTurnCtxToolHadError;
+            /* Step back over the assistant turn (1+ assistant messages, plus any interleaved
+             * system/developer messages) that invoked the trailing tool call(s). */
+            bool saw_asst = false;
+            while (idx >= 0) {
+                if (!messages[(size_t) idx].is_object()) { --idx; continue; }
+                const std::string r = str_or(messages[(size_t) idx], "role");
+                if (is_sys(r)) { --idx; continue; }
+                if (r == "assistant") { saw_asst = true; --idx; continue; }
+                break;
+            }
+            if (saw_asst && idx >= 0 && is_tool(str_or(messages[(size_t) idx], "role"))) {
+                bool prev_err = false;
+                while (idx >= 0 && messages[(size_t) idx].is_object() &&
+                       is_tool(str_or(messages[(size_t) idx], "role"))) {
+                    if (!prev_err && tool_msg_has_error(messages[(size_t) idx])) prev_err = true;
+                    --idx;
+                }
+                if (prev_err) ctx |= kCastTurnCtxConsecToolErrsGe2;
+            }
+        }
+    }
+    return ctx;
 }
 
 int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
@@ -2913,10 +3206,11 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
      * `guided_choice`, `guided_regex`, `guided_grammar`, or `structured_outputs`) constrains only
      * the assistant reply, so `grammar_prefix` must remain empty for it. A `<think>`-deferred
      * grammar begins immediately after `</think>`, so `grammar_prefix` is empty for it as well. */
-    out->sp.grammar             = render.grammar;
-    out->sp.grammar_lazy        = render.grammar_lazy;
-    out->sp.grammar_defer_think = render.grammar_defer_think;
-    out->sp.grammar_triggers    = render.grammar_triggers;
+    out->sp.grammar                    = render.grammar;
+    out->sp.grammar_lazy               = render.grammar_lazy;
+    out->sp.grammar_defer_think        = render.grammar_defer_think;
+    out->sp.grammar_defer_think_breaks = render.grammar_defer_think_breaks;
+    out->sp.grammar_triggers           = render.grammar_triggers;
     out->sp.grammar_prefix      = (render.grammar_raw || render.grammar_defer_think)
                                       ? std::string()
                                       : render.generation_prompt;
@@ -2946,12 +3240,17 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         out->sp.grammar             = render.grammar;
         out->sp.grammar_lazy        = render.grammar_lazy;
         out->sp.grammar_defer_think = false;
+        out->sp.grammar_defer_think_breaks.clear();
         out->sp.grammar_triggers    = render.grammar_triggers;
         out->sp.grammar_prefix      = render.grammar_raw ? std::string() : render.generation_prompt;
         out->reply_parser           = render.parser;
         out->preserved_tokens       = render.preserved_tokens;
         out->parse_tools            = out->tools_present && render.parser != nullptr;
     }
+    int cast_last_user_idx = -1;
+    out->cast_turn_ctx = cast_compute_turn_context(
+        messages, !opt.continue_final.empty(), &out->cast_last_user_hash, &cast_last_user_idx,
+        &out->cast_last_role_is_user);
     {
         bool has_tool_history = false;
         for (const auto& m : messages) {
@@ -2982,9 +3281,10 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
             out->stop.push_back(s);
 
     /* A reply starting inside the reasoning block applies its stop strings only after the
-     * block's closer (Detokenizer::defer_stops_until). */
+     * block's closer (Detokenizer::defer_stops_until / _token). */
     if (render.think_starts_open && !render.think_close.empty())
         out->stops_after = render.think_close;
+    out->think_close_token = resolve_think_close_token(d.tok, render.think_close);
 
     /* The grammar may be the caller's or the template's own. */
     const char* gparam = !grammar_source.empty() ? grammar_source.c_str()
@@ -3037,6 +3337,42 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
                                          &render.input_spans);
         RAD_DEBUG("chat: generation prompt of %zu bytes; the history ends at token %lld of %zu",
                   render.generation_prompt.size(), (long long)p.history_end, p.tokens.size());
+    }
+    if (lim.msg_boundary_ckpt && media.empty() && messages.is_array() && messages.size() >= 2) {
+        chat_msg_boundary_hints(d, messages, tools, opt, rendered, p.tokens, lead, p.history_end,
+                                &render.input_spans, p.msg_boundary_hints, &p.n_msg_boundary_hints);
+    }
+    /* For multi-turn tool-result requests, pinpoint the token index at the end of the last
+     * role:user turn (using prompt_only=true so no grammar/parser is built, 0 cost on single-turn).
+     * Used ONLY on cold-cache misses when cast.factorized_output_route is enabled. */
+    if (lim.cast_factorized_output_route &&
+        (out->cast_turn_ctx & kCastTurnCtxLastRoleTool) != 0u && cast_last_user_idx >= 0 &&
+        media.empty() && d.chat && d.tok && messages.is_array() &&
+        (size_t) cast_last_user_idx + 1 < messages.size()) {
+        ChatRenderOptions sub_opt = opt;
+        sub_opt.add_generation_prompt = false;
+        sub_opt.grammar.clear();
+        sub_opt.json_schema.clear();
+        sub_opt.continue_final.clear();
+        sub_opt.quiet = true;
+        sub_opt.allow_defer_think = false;
+        sub_opt.prompt_only = true;
+        json u_msgs = json::array();
+        for (int ui = 0; ui <= cast_last_user_idx; ++ui) u_msgs.push_back(messages[(size_t) ui]);
+        ChatRender sub;
+        std::string uwhy;
+        if (d.chat->apply(u_msgs, tools, sub_opt, &sub, &uwhy) == RAD_OK &&
+            !sub.prompt.empty() && sub.prompt.size() < rendered.size()) {
+            size_t lcp = 0;
+            const size_t lim_b = std::min(rendered.size(), sub.prompt.size());
+            while (lcp < lim_b && rendered[lcp] == sub.prompt[lcp]) ++lcp;
+            if (lcp == sub.prompt.size()) {
+                const int64_t tok_end = chat_prefix_tokens(
+                    *d.tok, rendered, lcp, p.tokens, lead, &render.input_spans);
+                if (tok_end > 0 && tok_end < (int64_t) p.tokens.size())
+                    out->cast_last_user_end_tok = (int32_t)(tok_end - 1);
+            }
+        }
     }
     RAD_TRY(clamp_max_tokens(p.tokens.size(), lim, "messages", out, err));
     out->prompts.push_back(std::move(p));
@@ -4924,9 +5260,13 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
                 } else {
                     tc = "";
                 }
-                results.push_back(json{ { "role", "tool" },
-                                        { "tool_call_id", use_id },
-                                        { "content", tc } });
+                json tr_msg = json{ { "role", "tool" },
+                                    { "tool_call_id", use_id },
+                                    { "content", tc } };
+                if (const auto ie = blk.find("is_error"); ie != blk.end() && ie->is_boolean() &&
+                                                          ie->get<bool>())
+                    tr_msg["is_error"] = true;
+                results.push_back(std::move(tr_msg));
             } else {
                 /* Unservable blocks that would change the answer (documents, server tool
                  * results) are refused by name, not dropped. */
