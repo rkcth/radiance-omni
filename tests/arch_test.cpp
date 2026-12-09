@@ -15199,6 +15199,15 @@ TEST(the_rotated_expert_gate_runs_its_chain_where_gated_had_quant_fp8_is_not_ser
  * CPU-only), HyperConn::declare_wread must not ask the builder for it (which would fail declare
  * with RAD_E_NOSCHEMA); instead op_wread stays 0 and decode runs unfused hc_write + hc_read. */
 TEST(qwen4exp_skips_hc_write_read_when_no_plugin_declares_it) {
+    struct EnvGuard {
+        const char* k; std::string v; bool had = false;
+        explicit EnvGuard(const char* key) : k(key) {
+            if (const char* cur = std::getenv(k)) { had = true; v = cur; }
+            unsetenv(k);
+        }
+        ~EnvGuard() { if (had) setenv(k, v.c_str(), 1); else unsetenv(k); }
+    } g_mode("RADIANCE_BF16_HC_MODE"), g_wread("RADIANCE_HC_WREAD_CHAIN"), g_wr("RADIANCE_HC_WRITE_READ");
+
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();
     const RadEncoding fp8_mix = rad_enc_affine(RAD_F8E4M3, RAD_F32, 1, 128);
