@@ -692,6 +692,12 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
     if (sp.ngram_ban_n < 0)  return refuse("ngram_ban_n is negative", RAD_E_INVAL);
     if (sp.ngram_window < 0)
         return refuse("ngram_window is negative (0 searches the whole history)", RAD_E_INVAL);
+    if (sp.thinking_min_tokens < 0)
+        return refuse("thinking_min_tokens is negative", RAD_E_INVAL);
+    if (sp.thinking_budget < -1)
+        return refuse("thinking_budget is below -1", RAD_E_INVAL);
+    if (sp.thinking_budget >= 0 && sp.thinking_min_tokens > sp.thinking_budget)
+        return refuse("thinking_min_tokens is above thinking_budget", RAD_E_INVAL);
     if (sp.n_probs > RAD_MAX_LOGPROBS) {
         if (why) *why = "at most " + std::to_string(RAD_MAX_LOGPROBS) +
                         " logprobs alternatives may be asked for";
@@ -732,8 +738,9 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
                                  "sample_temp (over the candidates, for temperature last)");
     if (!missing) missing = need(dry_on(sp), op_dry_, "sample_dry");
     if (!missing) missing = need(ngram_ban_on(sp), op_ngram_ban_, "sample_ngram_ban");
-    if (!missing) missing = need(!sp.grammar.empty() || sp.thinking_budget >= 0 ||
-                                 sp.min_tokens > 0 || !sp.suppress_tokens.empty(),
+    if (!missing) missing = need(!sp.grammar.empty() || sp.thinking_min_tokens > 0 ||
+                                 sp.thinking_budget >= 0 || sp.min_tokens > 0 ||
+                                 !sp.suppress_tokens.empty(),
                                  op_mask_, "sample_mask");
     if (!missing) missing = need(penalties_on(sp), op_penalties_, "sample_penalties");
     if (missing) {
@@ -895,7 +902,7 @@ int Sampler::peek_forced_tokens(const Request& r, int max_steps, int32_t* out_id
 
         /* If an eager grammar runs alongside an active thinking budget while inside `<think>`, skip
          * jumping so we never collide with `force_close()`. */
-        if (sp.thinking_budget >= 0 && sp.reasoning.known()) {
+        if ((sp.thinking_budget >= 0 || sp.thinking_min_tokens > 0) && sp.reasoning.known()) {
             ReasoningCount think = st.think;
             size_t seen = st.think_seen;
             if (seen > (size_t)n_out) {
@@ -1090,9 +1097,11 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
 
         /* The reasoning budget is walked over the window like the grammar: position k is
          * judged by the committed reply plus drafts 0..k-1. */
-        const bool budget = st && sp.thinking_budget >= 0 && sp.reasoning.known();
+        const bool bounded = st && (sp.thinking_min_tokens > 0 || sp.thinking_budget >= 0) &&
+                             sp.reasoning.known();
+        const bool budget = bounded && sp.thinking_budget >= 0;
         ReasoningCount think;
-        if (budget) {
+        if (bounded) {
             if (st->think_seen > (size_t)n_out) {
                 st->think.start(sp.reasoning);
                 st->think_seen = 0;
@@ -1132,10 +1141,10 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 for (int32_t t = 0; t < dk && !row_dead; ++t)
                     row_dead = gr->accept_token(anc[t]) < 0;
             }
-            if (budget && tpar) {
+            if (bounded && tpar) {
                 think = think0;
                 for (int32_t t = 0; t < dk; ++t) think.push(sp.reasoning, anc[t]);
-            } else if (budget && k > 0) {
+            } else if (bounded && k > 0) {
                 think.push(sp.reasoning, r->draft[k - 1]);
             }
             const int64_t row = n_seq_++;
@@ -1406,6 +1415,21 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             }
 
             const bool defer_still_thinking = !(st && st->grammar_deferred) || defer_think_row;
+            /* The minimum reasoning body: suppress the close token AND any EOG/stop token until the
+             * block has run `thinking_min_tokens` tokens (gated on defer_still_thinking so a
+             * deferred post-think grammar row is never touched). unless_empty keeps a row a grammar
+             * leaves only the suppressed tokens on, so it never goes all -inf. */
+            if (bounded && think.inside() && think.body < sp.thinking_min_tokens &&
+                defer_still_thinking) {
+                min_tok_scratch_.clear();
+                min_tok_scratch_.reserve(1 + eog_ids_.size() + sp.stop_token_ids.size());
+                min_tok_scratch_.push_back(sp.reasoning.close);
+                min_tok_scratch_.insert(min_tok_scratch_.end(), eog_ids_.begin(), eog_ids_.end());
+                min_tok_scratch_.insert(min_tok_scratch_.end(), sp.stop_token_ids.begin(),
+                                        sp.stop_token_ids.end());
+                suppress_unless_empty(p, row, min_tok_scratch_);
+            }
+
             bool row_forced = false;
             if (budget && think.inside() && think.body >= sp.thinking_budget &&
                 defer_still_thinking)
@@ -1413,35 +1437,34 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             if (!forced_rows.empty() && defer_still_thinking) {
                 for (const ForcedRow& fr : forced_rows) {
                     if (fr.row == (int32_t)row && fr.tok >= 0 && fr.tok < cfg_.n_vocab) {
-                        if (force_close(p, row, fr.tok)) {
+                        if (force_close(p, row, fr.tok))
                             row_forced = true;
-                            /* Bypass draft coupling on a forced close row so speculative
-                             * block-verify never overrides or drops the deterministic close token. */
-                            if (couple_) {
-                                if (couple_stage_[row].draw.mode != 0) {
-                                    if (couple_build_.rows > 0) --couple_build_.rows;
-                                    auto& q = couple_build_.seqs;
-                                    for (size_t j = 0; j < q.size(); ++j) {
-                                        if (q[j].first == r->id) {
-                                            if (q[j].second > 1) --q[j].second;
-                                            else q.erase(q.begin() + (ptrdiff_t)j);
-                                            break;
-                                        }
-                                    }
-                                    any_couple_ = (couple_build_.rows > 0);
-                                }
-                                couple_stage_[row] = RadMtpCoupleState{};
-                                if (blk_row0 >= 0 && row >= blk_row0 && row < blk_row0 + blk_len) {
-                                    const int new_len = (int)(row - blk_row0);
-                                    for (int64_t j = blk_row0; j < row; ++j)
-                                        couple_stage_[j].blk = new_len;
-                                    blk_row0 = -1;
-                                    blk_len = 0;
-                                }
-                            }
-                        }
                         break;
                     }
+                }
+            }
+            /* Bypass draft coupling on ANY forced-close row (both thinking_budget and forced_rows)
+             * so speculative block-verify never overrides or drops the deterministic close token. */
+            if (row_forced && couple_) {
+                if (couple_stage_[row].draw.mode != 0) {
+                    if (couple_build_.rows > 0) --couple_build_.rows;
+                    auto& q = couple_build_.seqs;
+                    for (size_t j = 0; j < q.size(); ++j) {
+                        if (q[j].first == r->id) {
+                            if (q[j].second > 1) --q[j].second;
+                            else q.erase(q.begin() + (ptrdiff_t)j);
+                            break;
+                        }
+                    }
+                    any_couple_ = (couple_build_.rows > 0);
+                }
+                couple_stage_[row] = RadMtpCoupleState{};
+                if (blk_row0 >= 0 && row >= blk_row0 && row < blk_row0 + blk_len) {
+                    const int new_len = (int)(row - blk_row0);
+                    for (int64_t j = blk_row0; j < row; ++j)
+                        couple_stage_[j].blk = new_len;
+                    blk_row0 = -1;
+                    blk_len = 0;
                 }
             }
             /* Disable n-gram ban on a forced-close row so op_ngram_ban_ can never set the lone

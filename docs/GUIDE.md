@@ -149,6 +149,8 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `expert-residency-save` | off | Write-on-close hot-expert VRAM residency snapshot for `expert_tiered` (<100% resident; auto-skipped at 100% resident, zero serving-time disk writes) |
 | `expert-split` | even | Uneven per-rank expert counts for asymmetric PCIe links |
 | `temp`, `top-p`, `top-k`, `min-p` | model | Default sampler parameters |
+| `reasoning-effort-map` | `{}` | Rewrite requested reasoning-effort names before applying defaults |
+| `reasoning-effort-budgets` | `{}` | Per-effective-effort thinking ranges, e.g. `{low: {min-tokens: 64, max-tokens: 1024}}` |
 | `debug-graph`, `debug-selection`, `debug-placement` | `false` | Print resolved graph/kernels/placement and exit |
 
 ---
@@ -215,6 +217,23 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
   "max_tokens": 128
 }'
 ```
+
+**Reasoning effort bounds:**
+```yaml
+models:
+  qwen:
+    model: /models/qwen.rad
+    reasoning-effort-map: {minimal: low}
+    reasoning-effort-budgets:
+      low: {min-tokens: 64, max-tokens: 1024}
+      high: {min-tokens: 512, max-tokens: 8192}
+```
+
+The effort map is applied first, then the matching range becomes the request default. A request may
+override either bound with `"reasoning":{"min_tokens":128,"max_tokens":2048}`. The existing
+`thinking_token_budget`, `thinking_budget` and `reasoning_budget` request fields remain maximum-only
+aliases. `max_tokens: -1` means no thinking maximum. Radiance refuses a positive minimum when the
+request's total output allowance cannot also hold the reasoning close and an answer token.
 
 **Multimodal input** (images/video/audio must be `data:` URLs — remote URLs are refused to prevent SSRF):
 ```json
