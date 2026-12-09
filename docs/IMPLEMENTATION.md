@@ -36,7 +36,7 @@ core/fleet/       the YAML file `radiance --config` reads: levels, defaults, the
 core/kld.*        the KL mode: the kld-record / kld-ref keys
 core/engine*      the engine that ties them together; core/main.cpp is the `radiance` binary
 libref/           every op, naively and correctly, host domain: the oracle and last resort
-libgeneric/       hardware-neutral HIP kernels (^gfx) loaded behind every GPU kernel library
+libgeneric/       hardware-neutral AMD HIP kernels (^gfx) loaded behind AMD GPU kernel libraries (not used by NVIDIA CUDA `libbw`)
 libr4d/           the RDNA4 (gfx12xx) kernel library: kernels, rows, layouts, fusion claims
 libr3d/           the RDNA3/3.5 (gfx11xx) kernel library
 libhalo/          the RDNA3.5 / Strix Halo (^gfx115) WMMA kernel library
@@ -69,7 +69,7 @@ deploy/           compose files, chat templates, Grafana dashboards
 integrations/     clients of the HTTP API (ComfyUI nodes)
 data/             kernels.rkb and kernels_moe.rkb: recorded references rad-kbench replays with
                   no model. Two, because no one container declares the whole vocabulary.
-                  fixtures/: per-model .rkb fixtures; recipes/: quantisation recipes;
+                  recipes/: quantisation recipes;
                   vectors/: shipped control vectors (qwen4exp, inkling2)
 docs/KERNELS.md   shipped kernel libraries and how to run rad-kbench verification/benchmarks
 vendor/           llama.cpp and cpp-httplib lifts tracked in vendor/UPSTREAM (chat/jinja

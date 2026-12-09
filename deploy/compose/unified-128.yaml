@@ -53,12 +53,12 @@ services:
       # hyper-connection runs as the separate write and read ops libhalo serves -- the same math,
       # minus one decode-step fusion (arch/qwen4exp_fp8: hc_wread_on).
       RADIANCE_HC_WRITE_READ: "0"
-    # Docker's default seccomp profile refuses io_uring (used for the n-gram table's reads from the
-    # model file). seccomp-radiance.json beside this file is Docker's default plus exactly those
-    # calls; point RADIANCE_SECCOMP at it (absolute host path) to run confined, and audit your
-    # own card stack before you do -- unset, the service runs unconfined.
+    # Docker's default seccomp profile refuses io_uring (for n-gram table reads) and NUMA
+    # memory-policy calls (mbind, set_mempolicy, get_mempolicy). seccomp-radiance.json beside
+    # this file is Docker's default plus those calls; set RADIANCE_SECCOMP=unconfined only if
+    # debugging a driver-specific syscall issue.
     security_opt:
-      - seccomp=${RADIANCE_SECCOMP:-unconfined}
+      - seccomp=${RADIANCE_SECCOMP:-./seccomp-radiance.json}
     ulimits:
       memlock: -1
     volumes:

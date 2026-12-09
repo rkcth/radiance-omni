@@ -13,8 +13,8 @@
 # The containers are the README's (its Models table); delete the entries of those you do not
 # have.
 #
-# The primary model (qwen4-35b-a3b) has priority 10; the other unpinned models share the default
-# priority so the one used least recently gives way to the one a request asks for. The primary
+# Unpinned models share the default priority so the one used least recently gives way when
+# another model is requested. The primary
 # model, Qwen4-35B-A3B IQ8R with its bundled DFlash2 drafter, fills the memory beside its caches;
 # when a request asks for another model the fleet unloads it and the next request for it reloads
 # it from its container. The speech models (breeze-tts2, qwen3-asr) are pinned: small, and
@@ -23,7 +23,7 @@
 # uncomment it and comment the primary out to serve it instead (its 47.7 GiB n-gram table must
 # stay on disk -- see the note on that entry).
 server:
-  host: "::"
+  host: "127.0.0.1"              # loopback by default; put behind TLS or bind "::" only on trusted LAN
   port: 8000
   api-key-env: RADIANCE_API_KEY
 memory:
@@ -32,6 +32,7 @@ memory:
   gpu-headroom-mib: 1024
 scheduler:
   load-timeout: 600s
+  warm-up: false                 # avoid loading unpinned models on startup
 models:
   # Qwen4-35B-A3B IQ8R with the bundled DFlash2 drafter (StillDeadcode/qwen4-35b-a3b-iqr-v4,
   # docs/QWEN4-35B.md): the primary. The same qwen4exp plugin as Flash-Next -- 40 layers, hidden
@@ -42,7 +43,6 @@ models:
     model: /models/qwen4-35b-a3b-iq8r-df2.rad
     tp: 1
     aliases: [qwen4, qwen4-35b, a3b]
-    priority: 10                   # keeps the VRAM and the flex over every model below
     placement: all_vram            # the whole model fits; tiering buys nothing on unified memory
     max-model-len: 200000          # 200K context
     kv-cache-dtype: i8             # int8 KV cache: half the memory per token

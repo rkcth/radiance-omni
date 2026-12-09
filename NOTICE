@@ -65,8 +65,7 @@ Written by Deadcode, with contributions from:
   last chunk, block and traversal verification of the coupled MTP chain (--draft-verify), adaptive
   and load-aware draft depth (--draft-depth, --draft-depth-load), SuffixDecoding as a step selector
   (--draft-suffix), and the tiled QSA prefill form, and the qwen35_exl3 QAD plugin skeleton, and
-  Hy4-Flash (hyv4flash architecture plugin, ops, and RDNA4 kernels), CAST v3 geometry-preserving
-  steering (token gates, PID, and zero-KV </think> exit), and 30 runtime/kernel/tool audit fixes
+  CAST v3 geometry-preserving steering (token gates, PID, and zero-KV </think> exit)
 - baKon: three-rank tensor parallelism, serving any world size from the shipped container, the
   request log, an uneven world's per-rank KV and weights split, --rope-scaling, the model entry's
   context length, root and capabilities, /props, the three-rank two-shot all-reduce and tiered-int8
