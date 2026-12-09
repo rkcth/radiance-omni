@@ -336,6 +336,19 @@ AVX_KERNEL(hc_write) {
     return RAD_OK;
 }
 
+AVX_KERNEL(hc_write_read) {
+    if (!a || a->n_t < 12 || !rad_arg_in(a, 0) || !rad_arg_in(a, 5) || !rad_arg_in(a, 11))
+        return RAD_E_INVAL;
+    if (a->t[6].data && a->t[6].data == a->t[11].data) return RAD_E_INVAL;
+    RadTensor wt[3] = { a->t[5], a->t[11], a->t[0] };
+    RadArgs wa = *a;
+    wa.t = wt;
+    wa.n_t = 3;
+    const int rc = AVX_FN(avx_hc_write)(&wa, stream);
+    if (rc != RAD_OK) return rc;
+    return AVX_FN(avx_hc_read)(a, stream);
+}
+
 /* ------------------------------------------------------------------ hc_project */
 /* The control vector's projection (core/cvec.h): h[s] -= scale * (h[s] . v) * v for each of the
  * hc streams of a row whose switch is on. v is f32, the stream may be bf16/f16/f32; a row with a
