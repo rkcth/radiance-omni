@@ -144,12 +144,26 @@ int r3d_rad_moe_gather(const RadArgs* a, RadStream s)
 
     // The optional shared arm (operands 3 and 4, present together).
     const RadTensor* sh = r3d_opt(a, 3), *sg = r3d_opt(a, 4);
-    const uint16_t* shp = sh ? (const uint16_t*)r3d_p(sh) : nullptr;
-    const uint16_t* sgp = sg ? (const uint16_t*)r3d_p(sg) : nullptr;
-    if (sh && !sg) return R3D_NO(RAD_E_INVAL);
-    // The gate is one value a token ([M] or [M, 1]): its pitch is stride[0], not a shape.
-    const uint32_t sh_ld = sh ? (uint32_t)sh->stride[0] : 0;
-    const uint32_t sg_ld = sg ? (uint32_t)sg->stride[0] : 1;
+    if ((sh != nullptr) != (sg != nullptr)) return R3D_NO(RAD_E_INVAL);
+    const uint16_t* shp = nullptr;
+    const uint16_t* sgp = nullptr;
+    uint32_t sh_ld = 0;
+    uint32_t sg_ld = 1;
+    if (sh) {
+        shp = (const uint16_t*)r3d_p(sh);
+        sgp = (const uint16_t*)r3d_p(sg);
+        if (!shp || !sgp) return R3D_NO(RAD_E_INVAL);
+        if (sh->dtype != RAD_BF16 || sg->dtype != RAD_BF16) return R3D_NO(RAD_E_DTYPE);
+        long long Msh = 0;
+        const long long sh_ld_ll = r3d_rows_pitch(sh, n, &Msh);
+        if (sh_ld_ll < n || Msh < M) return R3D_NO(RAD_E_STRIDE);
+        if (sg->rank < 1 || sg->rank > 2) return R3D_NO(RAD_E_SHAPE);
+        if (sg->rank == 2 && sg->shape[1] != 1) return R3D_NO(RAD_E_SHAPE);
+        if (sg->shape[0] < M) return R3D_NO(RAD_E_SHAPE);
+        if (sg->stride[0] < 1) return R3D_NO(RAD_E_STRIDE);
+        sh_ld = (uint32_t)sh_ld_ll;
+        sg_ld = (uint32_t)sg->stride[0];
+    }
     int sig = 0;
     if (const char* act = r3d_gets(a, "act")) {
         if (std::string(act) == "sigmoid") sig = 1;

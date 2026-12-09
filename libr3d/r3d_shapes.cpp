@@ -1121,3 +1121,24 @@ int r3d_shape_sample_typical(const RadParam* p, int n_p, int o, RadOpdDesc* out)
 int r3d_shape_sample_xtc(const RadParam* p, int n_p, int o, RadOpdDesc* out) {
     return r3d_shape_narrow(p, n_p, o, out);
 }
+
+/* QSA indexer block scores (r3dh_qsa_score_bf16.hip): `blocks` is the widest a table entry can
+ * address; table entries are page ids indexing `bk`. */
+int r3d_shape_qsa_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0);
+    const int64_t n  = gi(p, n_p, "n", 0);
+    const int64_t h  = gi(p, n_p, "heads", 0);
+    const int64_t nb = gi(p, n_p, "blocks", 0);
+    const int64_t s  = gi(p, n_p, "seqs", 1);
+    if (n <= 0 || h <= 0 || nb <= 0 || s <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = {
+        opd(D, M, h * n),
+        opd(D, nb, n),
+        opd_idx(s, nb, 0),
+        opd_idx(s + 1, 1, M + 1, -1, RAD_OPD_F_IDX_CU),
+        opd_idx(s, 1, nb + 1),
+        opd((uint32_t)RAD_F32, M, nb),
+    };
+    R3D_PICK(list);
+}

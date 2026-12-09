@@ -66,7 +66,7 @@ __global__ __launch_bounds__(kThreads) void qsa_score_kernel(
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,
-    int n, int heads, int nb, int nseq, int q_ld, int bk_ld, int bt_ld, int out_ld) {
+    int n, int heads, int nb, int nseq, int n_pages, int q_ld, int bk_ld, int bt_ld, int out_ld) {
 
     __shared__ int sh_seq;
     const int lane = threadIdx.x & (kWave - 1), wave = threadIdx.x >> 5;
@@ -132,7 +132,8 @@ __global__ __launch_bounds__(kThreads) void qsa_score_kernel(
 #pragma unroll
         for (int i = 0; i < kBPW; ++i) {
             const int b = b0 + wave + i * kWaves;
-            pg[i] = b < b1 ? bt[(size_t)seq * bt_ld + b] : -1;
+            const int raw_pg = b < b1 ? bt[(size_t)seq * bt_ld + b] : -1;
+            pg[i] = (raw_pg >= 0 && raw_pg < n_pages) ? raw_pg : -1;
         }
 #pragma unroll
         for (int i = 0; i < kBPW; ++i) {
@@ -249,7 +250,7 @@ __device__ __forceinline__ void qsa_score_mx_kernel_body(
     const unsigned short* __restrict__ q, const unsigned short* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,
-    int M, int nb, int nseq, int tpw, int q_ld, int bk_ld, int bt_ld, int out_ld, int vec) {
+    int M, int nb, int nseq, int n_pages, int tpw, int q_ld, int bk_ld, int bt_ld, int out_ld, int vec) {
 
     const int lane = threadIdx.x & (kWave - 1), wave = threadIdx.x >> 5;
     const int half = lane >> 4, col = lane & 15;
@@ -291,7 +292,8 @@ __device__ __forceinline__ void qsa_score_mx_kernel_body(
 
         /* Read the next tile's page id while this tile's key loads, hiding one dependent latency
          * per tile. */
-        int pg_next = wb0 + col < bend ? tab[wb0 + col] : -1;
+        const int raw_pg0 = wb0 + col < bend ? tab[wb0 + col] : -1;
+        int pg_next = (raw_pg0 >= 0 && raw_pg0 < n_pages) ? raw_pg0 : -1;
         for (int b0 = wb0; b0 < bend; b0 += 16) {
             /* A operand: block b0 + col's key. A block past the end or without a page reads page
              * 0's key (always present) and is masked or skipped at the store. */
@@ -301,7 +303,8 @@ __device__ __forceinline__ void qsa_score_mx_kernel_body(
             v16bf kf[kMxKS];
 #pragma unroll
             for (int ks = 0; ks < kMxKS; ++ks) kf[ks] = fragP(kp + ks * 16);
-            pg_next = b + 16 < bend ? tab[b + 16] : -1;
+            const int raw_pgn = b + 16 < bend ? tab[b + 16] : -1;
+            pg_next = (raw_pgn >= 0 && raw_pgn < n_pages) ? raw_pgn : -1;
             /* Which of the tile's sixteen blocks have no page: lanes 0-15 each read one. */
             const unsigned absent = (unsigned)__ballot(pg < 0) & 0xFFFFu;
 
@@ -344,9 +347,9 @@ void qsa_score_mx_kernel(
     const unsigned short* __restrict__ q, const unsigned short* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,
-    int M, int nb, int nseq, int tpw, int q_ld, int bk_ld, int bt_ld, int out_ld, int vec) {
+    int M, int nb, int nseq, int n_pages, int tpw, int q_ld, int bk_ld, int bt_ld, int out_ld, int vec) {
     if (CH::on) r3dh_chain_wait();
-    qsa_score_mx_kernel_body<HEADS>(q, bk, bt, cu, nc, out, M, nb, nseq, tpw, q_ld, bk_ld, bt_ld, out_ld, vec);
+    qsa_score_mx_kernel_body<HEADS>(q, bk, bt, cu, nc, out, M, nb, nseq, n_pages, tpw, q_ld, bk_ld, bt_ld, out_ld, vec);
     if (CH::on) r3dh_chain_done();
 }
 
@@ -365,7 +368,7 @@ extern "C" void r3dh_qsa_score_pin_form(int form) { g_qsa_form = form; }
 //   nc   [nseq]          i32, complete blocks a sequence; the block loop's bound
 //   out  [M][nb]         f32, `out_ld` elements a row (0 = nb)
 static int r3dh_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, long out,
-                                  int M, int n, int heads, int nb, int nseq,
+                                  int M, int n, int heads, int nb, int nseq, int n_pages,
                                   int q_ld, int bk_ld, int bt_ld, int out_ld, RadStream stream) {
     int emit_rc = RAD_OK;
     if (!q || !bk || !bt || !cu || !nc || !out) return R3DH_NO(RAD_E_INVAL);
@@ -394,7 +397,7 @@ static int r3dh_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, 
                            dim3(kMxWaves * kWave), 0, (const unsigned short*)q,                   \
                            (const unsigned short*)bk,                                             \
                            (const int32_t*)bt, (const int32_t*)cu, (const int32_t*)nc,            \
-                           (float*)out, M, nb, nseq, (int)tpw, q_ld, bk_ld, bt_ld, out_ld, vec)
+                           (float*)out, M, nb, nseq, n_pages, (int)tpw, q_ld, bk_ld, bt_ld, out_ld, vec)
         switch (heads) {
             case 1: RAD_QSA_MX(1); break;
             case 2: RAD_QSA_MX(2); break;
@@ -414,7 +417,7 @@ static int r3dh_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, 
     emit_rc = R3DH_EMIT(stream, (qsa_score_kernel<V, H>), dim3(nbg, nmg), dim3(kThreads), 0,      \
                        (const __hip_bfloat16*)q, (const __hip_bfloat16*)bk, (const int32_t*)bt, \
                        (const int32_t*)cu, (const int32_t*)nc,                                  \
-                       (float*)out, n, heads, nb, nseq, q_ld, bk_ld, bt_ld, out_ld)
+                       (float*)out, n, heads, nb, nseq, n_pages, q_ld, bk_ld, bt_ld, out_ld)
 #define RAD_QSA_HEADS(V)                                        \
     switch (heads) {                                            \
         case 1: RAD_QSA_GO(V, 1); break;                        \
@@ -480,6 +483,6 @@ extern "C" int r3d_rad_qsa_score(const RadArgs* a, RadStream stream) {
     if (qp < 0 || kp < 0 || tp < 0 || op < 0) return R3DH_NO(RAD_E_STRIDE);
     return r3dh_qsa_score_bf16_emit(r3dh_addr(q), r3dh_addr(bk), r3dh_addr(bt), r3dh_addr(cu),
                                    r3dh_addr(nc), r3dh_addr(o),
-                                   (int)M, (int)n, (int)heads, (int)nb, (int)nseq,
+                                   (int)M, (int)n, (int)heads, (int)nb, (int)nseq, (int)bk->shape[0],
                                    (int)qp, (int)kp, (int)tp, (int)op, stream);
 }

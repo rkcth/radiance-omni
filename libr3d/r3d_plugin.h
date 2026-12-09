@@ -518,6 +518,10 @@ int r3d_shape_logits_gemm_bf16  (const RadParam*, int, int, RadOpdDesc*);
 int r3d_rad_rmsnorm_quant_fp8    (const RadArgs* a, RadStream s);
 int r3d_shape_rmsnorm_quant_fp8  (const RadParam*, int, int, RadOpdDesc*);
 
+/* --- r3dh_qsa_score_bf16.hip (libhalo's kernel, r3dh_ renamed): the QSA indexer's block score. */
+int r3d_rad_qsa_score            (const RadArgs* a, RadStream s);
+int r3d_shape_qsa_score          (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
 }  /* extern "C" */
 
 #endif  /* RAD_R3D_PLUGIN_H */
