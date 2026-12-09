@@ -1547,6 +1547,13 @@ TEST(a_full_gated_queue_refuses_the_next_submission_instead_of_waiting) {
  * with one it is not. Timing is the behaviour here, and the margins are an order of magnitude. */
 TEST(events_behind_a_gate_leave_the_hosts_submission_time_out) {
     if (!need_stream_gates()) return;
+    /* Event timestamps on the AQL backend require CP profiling (off by default since 2.6.0). */
+    const bool prev_prof = rad::aql::profiling_enabled();
+    rad::aql::set_profiling_enabled(true);
+    struct ProfGuard {
+        bool prev;
+        ~ProfGuard() { rad::aql::set_profiling_enabled(prev); }
+    } prof_guard{prev_prof};
     Stream st;
     DevBuf<uint8_t> a(4096, RAD_MEM_DEVICE);
     REQUIRE(a);
