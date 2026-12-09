@@ -3331,7 +3331,7 @@ extern "C" int rad_kernel_chain(int i) {
         "gdn_conv_recurrent_update_k128_v128", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* the gated residual's read and the MTP head's entry (r3dh_hc_read.hip, r3dh_mtp_enter.hip),
          * as libhalo lists them */
-        "hc_read_e4m3", "hc_read_bf16", "mtp_enter_bf16", "mtp_enter_e4m3", "hc_write_read_e4m3",
+        "hc_read_e4m3", "hc_read_bf16", "mtp_enter_e4m3", "hc_write_read_e4m3",
         /* the attention prologue (r3d_rope_table.hip) */
         "rope_table_f32",
         /* the norm and gate quantisers (r3d_rmsnorm_had_quant_i8g.hip, r3d_gate_had_quant_i8g.hip) */ "rmsnorm_had_quant_i8g_bf16", "rmsnorm_had_quant_iq8r", "gate_had_quant_i8g_bf16", "gate_had_quant_iq8r",
