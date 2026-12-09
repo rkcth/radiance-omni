@@ -295,6 +295,12 @@ public:
     /* Monotonic generation counter bumped on every cache mutation (insert, evict, trim, expire,
      * release, rebind, checkpoint commit/retire) so callers can memoize probe_hit_tokens(). */
     uint64_t cache_generation() const { return gen_; }
+    /* Read-only equivalent of lookup(): returns the on-device CacheHit (attention prefix, deepest
+     * checkpoint, and branch point) without pinning checkpoints in handed_, mutating LRU/tiers or
+     * lookup stats, or taking over session snapshots. */
+    CacheHit probe_hit(const std::vector<int32_t>& tokens,
+                       const std::vector<MMContentKey>& mm,
+                       const HitCap* cap = nullptr) const;
 
     /* Publish the whole entries a sequence just filled. `blocks[i]` is the block table of
      * cached_groups()[i]. Takes a KV reference on every newly indexed block. */
