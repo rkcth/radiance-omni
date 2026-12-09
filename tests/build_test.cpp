@@ -2790,7 +2790,8 @@ TEST(weight_alias_shares_whole_bf16_and_validates_constraints) {
         REQUIRE(ro.weight_alias(rw, "rw.alias", &asmall, 0) != 0);
         CHECK_EQ(ro.finish(), (int)RAD_E_SHAPE);
         CHECK(!ro.errors().empty());
-        CHECK(has(ro.errors().back(), "non-contiguous base"));
+        /* main refuses it at the alias, naming the reordered base. */
+        CHECK(has(ro.errors().back(), "row-reordered base"));
     }
 }
 
