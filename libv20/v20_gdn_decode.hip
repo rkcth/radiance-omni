@@ -1823,6 +1823,9 @@ static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream stream, bool had
     const int sidx_cols = (sidx->rank >= 2) ? (int)sidx->shape[1] : 1;
     if (anc && sidx_cols < 6) return V20_NO(RAD_E_SHAPE);
     if (anc && (long long)kRuMarkOff + 1 > st_head) return V20_NO(RAD_E_SHAPE);
+    const long long mql_param = v20_geti_or(a, "max_q_len", 0);
+    if (anc && ((mql_param > kRuTmax) || (T > (long long)N * kRuTmax)))
+        return V20_NO(RAD_E_UNSUPPORTED);
 
     long long oq_pitch = 0, os_ld = 0;
     if (oq) {
