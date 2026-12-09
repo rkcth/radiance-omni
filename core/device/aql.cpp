@@ -1749,9 +1749,8 @@ int host_wait(hsa_signal_t sig) {
                 const timespec ts{0, 20000};
                 nanosleep(&ts, nullptr);
             }
-            return RAD_OK;
-        }
-        Stall st("a synchronisation");
+        } else {
+            Stall st("a synchronisation");
         kfd_event_data ev[2] = {};
         ev[0].event_id = reinterpret_cast<const amd_signal_t*>(sig.handle)->event_id;
         ev[1].event_id = reinterpret_cast<const amd_signal_t*>(G().fault.handle)->event_id;
@@ -1770,7 +1769,8 @@ int host_wait(hsa_signal_t sig) {
             }
             for (const kfd_event_data& e : ev) seen_age(e.event_id) = e.signal_event_data.last_event_age;
             if (w.wait_result == KFD_IOC_WAIT_RESULT_TIMEOUT) st.check();
-        } while (hsa_signal_load_scacquire(sig) != 0);
+            } while (hsa_signal_load_scacquire(sig) != 0);
+        }
     }
     static const bool legacy_host_epoch = [] {
         const char* e = std::getenv("RADIANCE_AQL_HOST_EPOCH");
