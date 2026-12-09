@@ -86,7 +86,7 @@ int adjudex_options(const std::string& path, const std::string& type, const json
 }
 
 /* decision_messages in the processor's chat template (enable_thinking off). */
-std::vector<std::string> adjudex_chunks(const json& state, const json& q, const ReadoutOptions& o,
+std::vector<ReadoutChunk> adjudex_chunks(const json& state, const json& q, const ReadoutOptions& o,
                                         const std::vector<std::string>& codes, size_t n_images) {
     const json ins = q.contains("instructions") ? q["instructions"] : json();
     std::string u = "State:\n" + adjudex_describe(state) + "\n\nQuestion:\n" +
@@ -98,8 +98,11 @@ std::vector<std::string> adjudex_chunks(const json& state, const json& q, const 
     /* The user turn's content: an image part a picture, then the text. */
     std::string marks;
     for (size_t i = 0; i < n_images; ++i) marks += RAD_MEDIA_MARKER;
-    return { std::string("<|im_start|>system\n") + kAdjudexSystem + "<|im_end|>\n<|im_start|>user\n" +
-             marks + u + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" };
+    return {
+        { std::string("<|im_start|>system\n") + kAdjudexSystem + "<|im_end|>\n<|im_start|>user\n" + marks, true },
+        { std::move(u), false },
+        { "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", true },
+    };
 }
 
 /* answer: P(true); a choice's confidence the top probability above uniform, rescaled; a score's

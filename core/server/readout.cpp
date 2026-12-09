@@ -36,9 +36,9 @@ const ReadoutTemplate* find_template(const std::string& name) {
 std::vector<double> softmax_first(const std::vector<float>& row, size_t n, double temperature) {
     std::vector<double> p(n);
     double peak = -std::numeric_limits<double>::infinity();
-    for (size_t i = 0; i < n; ++i) peak = std::max(peak, p[i] = (double)row[i] / temperature);
+    for (size_t i = 0; i < n; ++i) peak = std::max(peak, (double)row[i]);
     double z = 0.0;
-    for (double& v : p) z += (v = std::exp(v - peak));
+    for (size_t i = 0; i < n; ++i) z += (p[i] = std::exp(((double)row[i] - peak) / temperature));
     for (double& v : p) v /= z;
     return p;
 }
@@ -181,8 +181,10 @@ int parse_readout_request(const std::string& body, const OaiDeps& d, const OaiLi
         }
         /* Each chunk tokenized on its own; the one holding the pictures' markers with them (a
          * copy each question: every question's request encodes its own). */
-        for (const std::string& chunk : t->prompt(state, q, o, s.codes, media.size())) {
-            if (!media.empty() && chunk.find(RAD_MEDIA_MARKER) != std::string::npos) {
+        for (const ReadoutChunk& ch : t->prompt(state, q, o, s.codes, media.size())) {
+            const std::string& chunk = ch.text;
+            if (chunk.empty()) continue;
+            if (ch.parse_special && !media.empty() && chunk.find(RAD_MEDIA_MARKER) != std::string::npos) {
                 size_t marks = 0;
                 for (size_t at = chunk.find(RAD_MEDIA_MARKER); at != std::string::npos;
                      at = chunk.find(RAD_MEDIA_MARKER, at + 1))
@@ -198,7 +200,7 @@ int parse_readout_request(const std::string& body, const OaiDeps& d, const OaiLi
                 rq.tokens.insert(rq.tokens.end(), in.tokens.begin(), in.tokens.end());
                 rq.media = std::move(in.media);
             } else {
-                const std::vector<int32_t> ids = d.tok->encode(chunk, false, true);
+                const std::vector<int32_t> ids = d.tok->encode(chunk, false, ch.parse_special);
                 rq.tokens.insert(rq.tokens.end(), ids.begin(), ids.end());
             }
         }

@@ -272,22 +272,36 @@ int readout_metadata(const std::string& in, const std::string& config_dir, Check
     std::snprintf(num, sizeof num, "%.17g", t);
     meta.set("decision.readout.temperature", num);
     /* Meteor multiplies in f32 (`readout_dtype`); the others run the Linear in the model's bf16. */
-    meta.set("decision.readout.dtype",
-             c.value("readout_dtype", std::string("bfloat16")) == "float32" ? "f32" : "bf16");
+    const std::string rdt = c.contains("readout_dtype") && c["readout_dtype"].is_string()
+        ? c["readout_dtype"].get<std::string>() : (c.contains("readout_dtype") ? std::string("<bad>") : std::string("bfloat16"));
+    if (rdt != "bfloat16" && rdt != "float32")
+        return bad("`readout_dtype` must be "bfloat16" or "float32"");
+    meta.set("decision.readout.dtype", rdt == "float32" ? "f32" : "bf16");
     if (c.contains("midloop") && !c["midloop"].is_null()) {
         const Json& ml = c["midloop"];
         if (!ml.is_object() || ml.value("strategy", std::string("euler")) != "euler" ||
             ml.value("conv", std::string("A")) != "A" || ml.value("n_gate", 0) != 0 ||
             ml.value("n_lora", 0) != 0)
             return bad("`midloop` is not the parameter-free damped-Euler recurrence served");
+        if (ml.contains("gamma")) {
+            if (!ml["gamma"].is_number() || ml["gamma"].get<double>() != 1.0)
+                return bad("`midloop.gamma` must be 1.0 (only the unit damped-Euler step is served)");
+        }
         std::vector<std::pair<int, int>> blocks;
         if (ml.contains("blocks")) {
+            if (!ml["blocks"].is_array() || ml["blocks"].empty())
+                return bad("`midloop.blocks` must be a non-empty array of [a, b] pairs");
             for (const Json& bl : ml["blocks"]) {
-                if (!bl.is_array() || bl.size() != 2) return bad("a midloop block is not [a, b]");
+                if (!bl.is_array() || bl.size() != 2 ||
+                    !bl[0].is_number_integer() || !bl[1].is_number_integer())
+                    return bad("a midloop block is not an integer pair [a, b]");
                 blocks.push_back({ bl[0].get<int>(), bl[1].get<int>() });
             }
         } else {
-            blocks.push_back({ ml.value("a", -1), ml.value("b", -1) });
+            if (!ml.contains("a") || !ml.contains("b") ||
+                !ml["a"].is_number_integer() || !ml["b"].is_number_integer())
+                return bad("`midloop` requires integer `a`/`b` or `blocks`");
+            blocks.push_back({ ml["a"].get<int>(), ml["b"].get<int>() });
         }
         std::sort(blocks.begin(), blocks.end(),
                   [](const auto& x, const auto& y) { return x.second < y.second; });

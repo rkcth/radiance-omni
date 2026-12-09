@@ -91,19 +91,23 @@ int pplx_options(const std::string& path, const std::string& type, const json& q
 
 /* The separate layout: the context (the chat template up to the state's end, the user turn left
  * open) and the separator, then the question and its marker, each chunk tokenized on its own. */
-std::vector<std::string> pplx_chunks(const json& state, const json& q, const ReadoutOptions& o,
-                                     const std::vector<std::string>& codes, size_t n_images) {
+std::vector<ReadoutChunk> pplx_chunks(const json& state, const json& q, const ReadoutOptions& o,
+                                      const std::vector<std::string>& codes, size_t n_images) {
     const json ins = q.contains("instructions") ? q["instructions"] : json();
-    /* The user turn's content: an image part a picture, then the state. */
+    /* The user turn's content: an image part a picture, then the state (parse_special=false). */
     std::string marks;
     for (size_t i = 0; i < n_images; ++i) marks += RAD_MEDIA_MARKER;
     std::string qt = "Question:\n" +
                      (pplx_truthy(ins) ? pplx_text(ins) : std::string("Choose the best matching option.")) +
                      "\nOptions:";
     for (size_t i = 0; i < o.keys.size(); ++i) qt += "\n" + codes[i] + ": " + o.descs[i];
-    return { std::string("<|im_start|>system\n") + kPplxSystem + "<|im_end|>\n<|im_start|>user\n" +
-                 marks + "State:\n" + pplx_text(state),
-             kPplxSeparator, qt, kPplxMarker };
+    return {
+        { std::string("<|im_start|>system\n") + kPplxSystem + "<|im_end|>\n<|im_start|>user\n" + marks, true },
+        { "State:\n" + pplx_text(state), false },
+        { kPplxSeparator, true },
+        { std::move(qt), false },
+        { kPplxMarker, true },
+    };
 }
 
 /* answer (protocol.py), the same arithmetic as Adjudex's. */

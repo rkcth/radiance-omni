@@ -59,6 +59,10 @@ int glide_options(const std::string& path, const std::string& type, const json& 
         return true;
     };
     if (type == "noul") {
+        if (!crit.is_null() && !crit.is_object()) {
+            *err = err_bad(path + ".criteria", "noul criteria must be an object or null");
+            return RAD_E_INVAL;
+        }
         const json c = crit.is_object() ? crit : json::object();
         std::string t, f;
         if (!text_or_default(c.contains("true") ? c["true"] : json(), "Yes", &t) ||
@@ -79,7 +83,7 @@ int glide_options(const std::string& path, const std::string& type, const json& 
             for (const auto& kv : crit.items()) {
                 char* end = nullptr;
                 const double k = std::strtod(kv.key().c_str(), &end);
-                if (kv.key().empty() || !end || *end) {
+                if (kv.key().empty() || !end || *end || !std::isfinite(k)) {
                     *err = err_bad(path + ".criteria", "score criteria keys must be numeric levels");
                     return RAD_E_INVAL;
                 }
@@ -124,25 +128,26 @@ int glide_options(const std::string& path, const std::string& type, const json& 
 
 /* Prompter.body and text: each picture as <|vision_start|><|image_pad|> x n<|vision_end|> (the
  * marker the media processor expands so), all before the state text. */
-std::string glide_prompt(const json& state, const json& instructions, const ReadoutOptions& o,
-                         const std::vector<std::string>& codes, size_t n_images) {
-    std::string st = state.is_string() ? state.get<std::string>() : py_json_dumps(state);
+std::vector<ReadoutChunk> glide_prompt_chunks(const json& state, const json& instructions,
+                                              const ReadoutOptions& o,
+                                              const std::vector<std::string>& codes,
+                                              size_t n_images) {
+    std::string pre = std::string(kGlidePre) + "Context:\n";
     if (n_images) {
-        std::string marks;
-        for (size_t i = 0; i < n_images; ++i) marks += RAD_MEDIA_MARKER;
-        st = marks + "\n" + st;
+        for (size_t i = 0; i < n_images; ++i) pre += RAD_MEDIA_MARKER;
+        pre += "\n";
     }
-    std::string body = "Context:\n" + st + "\n\nQuestion: " + glide_as_text(instructions) +
+    const std::string st = state.is_string() ? state.get<std::string>() : py_json_dumps(state);
+    std::string body = st + "\n\nQuestion: " + glide_as_text(instructions) +
                        "\n\nOptions:\n";
     for (size_t i = 0; i < o.keys.size(); ++i) {
         if (i) body += "\n";
         body += "(" + codes[i] + ") " + o.keys[i];
         if (o.descs[i] != o.keys[i]) body += ": " + o.descs[i];
     }
-    /* text.rstrip(): Python strips every whitespace code point; the ASCII ones are what a body
-     * can end with short of exotic descriptions. */
     while (!body.empty() && std::isspace((unsigned char)body.back())) body.pop_back();
-    return std::string(kGlidePre) + body + kGlideTail + kGlidePost;
+    return { { std::move(pre), true }, { std::move(body), false },
+             { std::string(kGlideTail) + kGlidePost, true } };
 }
 
 /* _answer. */
@@ -185,10 +190,10 @@ int glide_question_options(const std::string& path, const std::string& type, con
     return glide_options(path, type, q.contains("criteria") ? q["criteria"] : json(), o, err);
 }
 
-std::vector<std::string> glide_chunks(const json& state, const json& q, const ReadoutOptions& o,
-                                      const std::vector<std::string>& codes, size_t n_images) {
+std::vector<ReadoutChunk> glide_chunks(const json& state, const json& q, const ReadoutOptions& o,
+                                       const std::vector<std::string>& codes, size_t n_images) {
     const json ins = q.contains("instructions") ? q["instructions"] : json("");
-    return { glide_prompt(state, ins, o, codes, n_images) };
+    return glide_prompt_chunks(state, ins, o, codes, n_images);
 }
 
 }  /* namespace */

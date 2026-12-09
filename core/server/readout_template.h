@@ -24,6 +24,11 @@ struct ReadoutOptions {
     json legend = json::array();
 };
 
+struct ReadoutChunk {
+    std::string text;
+    bool        parse_special = true;   /* false for untrusted user state/instructions/criteria */
+};
+
 struct ReadoutTemplate {
     const char* name;
     /* The release's checks of one question and its options; 400 for what it refuses. */
@@ -31,7 +36,7 @@ struct ReadoutTemplate {
                    ReadoutOptions* o, ApiError* err);
     /* The question's whole prompt as text, in the chunks the release tokenizes one by one (most
      * have one); RAD_MEDIA_MARKER, once a picture, where the release places `n_images` pictures. */
-    std::vector<std::string> (*prompt)(const json& state, const json& question,
+    std::vector<ReadoutChunk> (*prompt)(const json& state, const json& question,
                                        const ReadoutOptions& o, const std::vector<std::string>& codes,
                                        size_t n_images);
     /* Where a request's pictures are: none (a release that reads text only), the state's image
