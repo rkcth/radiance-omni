@@ -280,8 +280,14 @@ private:
                   const std::unordered_map<std::string, std::string>* owner = nullptr);
     int open_safetensors(const std::string& path);
     int open_diffusers();
+    int finish_kandinsky_sr();
     int open_sgm();
     int open_hy3d(const std::string& weights);
+    /* An ESRGAN upscaler (RRDBNet) in one safetensors or torch.save file. */
+    int open_esrgan(bool torch);
+    /* A RealPLKSR upscaler in one safetensors or torch.save file. */
+    int open_realplksr(bool torch);
+    int open_dat(bool torch);
     int add_companions();
     int add_torch_files();
     int open_gguf(const std::string& path);
