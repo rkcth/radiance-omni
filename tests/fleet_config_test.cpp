@@ -649,6 +649,64 @@ TEST(virtual_ids_that_could_never_route_are_refused) {
     CHECK(refused("models:\n  x: {pool: [a]}\n  a: {model: /m/a.rad, aliases: [x]}\n"));
 }
 
+TEST(a_virtual_id_may_balance_its_pool) {
+    /* Off unless asked: a pool is a preference order. */
+    fleet::FleetConfig plain;
+    CHECK_EQ(yload(kPair, &plain), RAD_OK);
+    if (plain.virtuals.size() == 1) CHECK(!plain.virtuals[0].balance);
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad, cards: [0]}\n  b: {model: /m/a.rad, cards: [1]}\n"
+                   "  v: {pool: [a, b], balance: true, aliases: [w]}\n", &fc),
+             RAD_OK);
+    CHECK_EQ(fc.virtuals.size(), 1u);
+    if (fc.virtuals.size() == 1) {
+        CHECK(fc.virtuals[0].balance);
+        CHECK(fc.virtuals[0].members == std::vector<std::string>({"a", "b"}));
+    }
+    /* A boolean, beside a pool only: not on a model, not a default. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a], balance: maybe}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad, balance: true}\n"));
+    CHECK(refused("defaults: {balance: true}\nmodels:\n  a: {model: /m/a.rad}\n  v: {pool: [a]}\n"));
+}
+
+TEST(preload_controls_startup_loading_per_model_and_via_defaults) {
+    using P = fleet::ModelEntry::Preload;
+    {
+        fleet::FleetConfig fc;
+        CHECK_EQ(yload("models:\n  solo: {model: /m/a.rad}\n", &fc), RAD_OK);
+        REQUIRE_EQ(fc.models.size(), 1u);
+        CHECK(fc.models[0].preload == P::Auto);
+        CHECK(fc.models[0].preloads(1));
+        CHECK(!fc.models[0].preloads(2));
+    }
+    {
+        fleet::FleetConfig fc;
+        CHECK_EQ(yload("models:\n  solo: {model: /m/a.rad, preload: false}\n", &fc), RAD_OK);
+        REQUIRE_EQ(fc.models.size(), 1u);
+        CHECK(fc.models[0].preload == P::No);
+        CHECK(!fc.models[0].preloads(1));
+    }
+    {
+        fleet::FleetConfig fc;
+        CHECK_EQ(yload("defaults: {preload: false}\nmodels:\n"
+                       "  a: {model: /m/a.rad}\n"
+                       "  b: {model: /m/b.rad, preload: true}\n"
+                       "  c: {model: /m/c.rad, preload: auto}\n"
+                       "  d: {model: /m/d.rad, pin: true}\n", &fc), RAD_OK);
+        REQUIRE_EQ(fc.models.size(), 4u);
+        CHECK(fc.models[0].preload == P::No);
+        CHECK(!fc.models[0].preloads(4));
+        CHECK(fc.models[1].preload == P::Yes);
+        CHECK(fc.models[1].preloads(4));
+        CHECK(fc.models[2].preload == P::Auto);
+        CHECK(!fc.models[2].preloads(4));
+        CHECK(fc.models[3].preload == P::No);
+        CHECK(fc.models[3].preloads(4));  /* pin always preloads */
+    }
+    CHECK(refused("models:\n  a: {model: /m/a.rad, preload: maybe}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a], preload: true}\n"));
+}
+
 TEST(plan_room_keep_fixed_tiebreak_and_flex_claim_boundaries) {
     /* Resident::keep blocks eviction even at lower priority and is named in *why. */
     {

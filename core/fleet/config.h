@@ -69,16 +69,26 @@ struct ParkSpec {
 };
 
 struct ModelEntry {
+    /* Whether the model loads before the listener opens and is required for /health.
+     * Auto (the default) preloads pinned models and the lone model of a one-model file. */
+    enum class Preload { Auto, Yes, No };
+
     std::string              name;       /* the model id requests name; never contains ':' */
     std::vector<std::string> aliases;
     int                      priority = 0;
     bool                     pin      = false;
+    Preload                  preload  = Preload::Auto;
     /* The cards this model may be placed on, in the file's order; empty means any of the
      * fleet's. Not part of `args`: it decides where the engine runs, not how it is configured. */
     std::vector<int>         cards;
     int64_t                  ttl_ms   = 0;     /* idle time before parking; 0 = never */
     FlexSpec                 flex;
     ParkSpec                 park;
+
+    bool preloads(size_t n_models) const {
+        return pin || preload == Preload::Yes ||
+               (preload == Preload::Auto && n_models == 1);
+    }
 
     /* The flag list `cfg` was parsed from, without the program name, in a fixed order: server
      * keys, then the model's own and inherited keys sorted by name. Two entries with equal args
@@ -96,13 +106,16 @@ struct Group {
 
 /* A virtual model id (docs/MULTIMODEL.md 8.5): a `models:` entry with `pool:` and no `model:`
  * file. It configures no engine -- requests that name it route to whichever pooled model is
- * resident, in pool order, and ask the first one failure is not holding to load when none is. The
+ * resident, in pool order (the least busy with `balance: true`), and ask the first one failure is not holding to load when none is. The
  * Front routes it (server/front.h add with members); the scheduler never loads, parks or evicts
  * it. */
 struct VirtualEntry {
     std::string              name;
     std::vector<std::string> aliases;
     std::vector<std::string> members;  /* the pool, in preference order: the front is preferred */
+    /* balance: true -- resident members share requests, the least busy answering (the front on a
+     * tie); false keeps the preference order for resident members too. */
+    bool                     balance = false;
 };
 
 struct FleetConfig {
