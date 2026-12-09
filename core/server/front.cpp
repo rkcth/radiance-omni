@@ -1203,13 +1203,19 @@ HttpResponse Front::models(const HttpRequest& q) {
             Row r{p.get(), nullptr, p->name, p->aliases, p->state};
             r.ctx = p->max_model_len;
             if (!p->members.empty()) {
-                /* A virtual name's card describes the member it currently routes to. */
+                /* A virtual name's card describes the member it currently routes to. When the
+                 * routed member is open, query its card too so an engine with cfg.max_ctx == 0
+                 * still reports its resolved training context on the virtual card. */
                 r.virt = true;
                 r.ctx = 0;
                 if (Entry* t = routed_locked(p.get())) {
                     r.st = t->state;
                     r.routes = t->name;
                     r.ctx = t->max_model_len;
+                    if (t->state == State::Open) {
+                        r.e = t;
+                        r.hold = lease_quiet(t);
+                    }
                 } else
                     r.st = State::Cold;
             } else if (p->state == State::Open)
@@ -1235,6 +1241,12 @@ HttpResponse Front::models(const HttpRequest& q) {
             const json j = r.status == 200 ? json::parse(r.body, nullptr, false) : json();
             if (!j.is_discarded() && j.is_object() && j.contains("data"))
                 for (json card : j["data"]) {
+                    if (row.virt) {
+                        if (card.value("id", "") != row.routes) continue;
+                        card["id"] = row.name;
+                        cards.push_back(card);
+                        break;
+                    }
                     /* An adapter's card is addressed base:adapter in a process of several models. */
                     if (card.contains("parent") && card.value("id", "") != row.name) {
                         card["id"] = row.name + ":" + card.value("id", "");
