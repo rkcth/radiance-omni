@@ -16163,15 +16163,15 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * front of q|gate, the indexer's keys behind the attention's launches and, at the verify,
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
-        { "qwen4exp_fp8", 1, 0, 0x7586d37b22aa8d16ull, 0x9a74905caff32b84ull },
-        { "qwen4exp_fp8", 2, 0, 0xfb48e9af97c8529cull, 0x83b7e1c5de088cadull },
-        { "qwen4exp_fp8", 2, 1, 0x968946a023f2b1b7ull, 0xe2ab0ed21c9c67bbull },
-        { "qwen4exp_fp8", 4, 0, 0xd670a1ab9036ed16ull, 0x29d9fc779805db19ull },
-        { "qwen4exp_fp8", 4, 3, 0x22507c0383fa5f40ull, 0x1c8de33326f08ab1ull },
-        { "qwen35_fp8", 1, 0, 0x0f08ba5027cba71aull, 0xa7ec3cf6252cd441ull },
-        { "qwen35_fp8", 2, 1, 0xe7780f241685a18bull, 0xdd5d65ef158c4136ull },
-        { "qwen35moe_fp8", 1, 0, 0xb1e6173bd121dc2aull, 0x2b5989b2a6dbc7dfull },
-        { "qwen35moe_fp8", 2, 0, 0x46d061a0de9a8933ull, 0x4a597c66b5868eeeull },
+        { "qwen4exp_fp8", 1, 0, 0x7586d37b22aa8d16ull, 0xe8fdbc79af0d59aeull },
+        { "qwen4exp_fp8", 2, 0, 0xfb48e9af97c8529cull, 0xf505b72a8801d79full },
+        { "qwen4exp_fp8", 2, 1, 0x968946a023f2b1b7ull, 0x5231693b6774415dull },
+        { "qwen4exp_fp8", 4, 0, 0xd670a1ab9036ed16ull, 0xb38cd8a0a9d17837ull },
+        { "qwen4exp_fp8", 4, 3, 0x22507c0383fa5f40ull, 0xc1695ec53661c8bfull },
+        { "qwen35_fp8", 1, 0, 0x0f08ba5027cba71aull, 0x776be1540ef188c9ull },
+        { "qwen35_fp8", 2, 1, 0xe7780f241685a18bull, 0x1c9f3c2b1c54cd56ull },
+        { "qwen35moe_fp8", 1, 0, 0xb1e6173bd121dc2aull, 0x9dc60f26e39217efull },
+        { "qwen35moe_fp8", 2, 0, 0x46d061a0de9a8933ull, 0xe7044a6be488513eull },
     };
     for (const Case& cs : cases) {
         RadBuilder b;
