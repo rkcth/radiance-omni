@@ -305,6 +305,10 @@ extern "C" int rad_op_declared(RadBuilder* b, const char* op) {
     return op && b->declared(op);
 }
 
+extern "C" int rad_op_dropped(RadBuilder* b) {
+    return b ? RAD_OK : RAD_E_INVAL;
+}
+
 extern "C" rad_op rad_decl_op_opt(RadBuilder* b, const char* op, const RadParam* params,
                                   int n_params, const rad_weight* weights, int n_weights) {
     if (!op || !b->declared(op)) return RAD_NULL_HANDLE;

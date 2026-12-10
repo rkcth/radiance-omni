@@ -36230,6 +36230,8 @@ static void dense_prefill_bench(const Plugin& pl, int iters) {
     }
 }
 
+#include "r4d_selftest_hy4.h"
+
 static void device_phase(const Plugin& pl) {
     int n = 0;
     if (hipGetDeviceCount(&n) != hipSuccess || n < 1) {
@@ -36253,6 +36255,21 @@ static void device_phase(const Plugin& pl) {
         { "wan_rotary", wan_rotary_cases }, { "wan_modulation", wan_modulation_cases },
         { "wan_unpatch", wan_unpatch_cases }, { "wan_vae_time", wan_vae_time_cases },
         { "umt5_attention", umt5_attention_cases }, { "gelu_umt5", gelu_umt5_cases },
+        { "gate_mul_bf16", hy4st::gate_mul_case }, { "iota", hy4st::iota_case },
+        { "sub_i32", hy4st::sub_i32_case }, { "ihc_pre_bf16", hy4st::ihc_pre_case },
+        { "ihc_post_bf16", hy4st::ihc_post_case },
+        { "rmsnorm_ihc_junction_bf16", hy4st::rmsnorm_ihc_junction_case },
+        { "engram_norm_bf16", hy4st::engram_norm_case },
+        { "engram_gate_bf16", hy4st::engram_gate_case },
+        { "dfly_sel_i32", hy4st::dfly_sel_case },
+        { "mla_kv_split_bf16", hy4st::mla_kv_split_case },
+        { "mla_project_kv_bf16", hy4st::mla_project_kv_case },
+        { "mla_expand_gate_bf16", hy4st::mla_expand_gate_case },
+        { "idx_score_bf16", hy4st::idx_score_case },
+        { "idx_pool_gated_f32", hy4st::idx_pool_gated_case },
+        { "mla_attn_paged_sink_bf16", hy4st::mla_attn_paged_sink_case },
+        { "mla_attn_sel_sink_bf16", hy4st::mla_attn_sel_sink_case },
+        { "attn_kv_sink_h256", hy4st::attn_kv_sink_h256_case },
     });
     if (sel("attn_dense_h640_bf16") || sel("attn_dense_h1024_bf16")) g3::attn_wide_cases(pl, {640, 1024});
     if (sel("conv3d_ndhwc_rgb")) {
