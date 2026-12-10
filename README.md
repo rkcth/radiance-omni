@@ -1,8 +1,37 @@
 # Radiance Omni
 
-**Radiance Omni** ([`rkcth/radiance-omni`](https://codeberg.org/rkcth/radiance-omni)) is a multi-vendor community fork of [`StillDeadcode/radiance`](https://codeberg.org/StillDeadcode/radiance) written in C++20, HIP, and CUDA. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video, and 3D generation behind one process and one port — across **AMD RDNA4 / RDNA3 / Strix Halo**, **NVIDIA Blackwell (`sm_120`)**, and **x86-64 CPU**.
+**Radiance Omni** ([`github.com/rkcth/radiance-omni`](https://github.com/rkcth/radiance-omni) · [`codeberg.org/rkcth/radiance-omni`](https://codeberg.org/rkcth/radiance-omni)) is a multi-vendor community fork of [`StillDeadcode/radiance`](https://codeberg.org/StillDeadcode/radiance) written in C++20, HIP, and CUDA. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video, and 3D generation behind one process and one port — across **AMD RDNA4 / RDNA3 / Strix Halo / RDNA2**, **NVIDIA Blackwell (`sm_120`)**, and **x86-64 CPU**.
+
+> **Release `v2.9.0`:** Starting with **`v2.9.0`**, Radiance Omni uses its own decoupled release version numbers (reserving `v3.0.0` for our major HATS / Omni / Sidecar Memory milestone) while continuing to track and credit upstream releases. **`v2.9.0`** incorporates upstream **`StillDeadcode/radiance v2.7.0` and `v2.8.0`** with full attribution to Deadcode and the Radiance community — see [`docs/RELEASE_NOTES_v2.9.0.md`](docs/RELEASE_NOTES_v2.9.0.md) and [`NOTICE`](NOTICE).
 
 Its HTTP and WebSocket API serves OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic-compatible (`/v1/messages`), reranking/metrics (`/v1/rerank`, `/metrics`, `/tokenize`), and legacy completion (`/completion`, `/infill`, `/props`) endpoints. Architectures, kernel libraries, and quantisers are `.so` plugins using a stable C ABI (ABI 49, [`docs/PLUGIN.md`](docs/PLUGIN.md)).
+
+---
+
+## Clean Multilingual Output for Qwen4-35B-A3B (`multilingual_guard v2`)
+
+**The problem:** Qwen4-35B-A3B is a remarkably strong small MoE model, but it has a well-known quirk: when replying in German, French, Spanish, Italian, Portuguese, Dutch, Polish, Korean, Russian, and other non-English languages, it occasionally slips random Chinese characters (or stray foreign-script tokens) right into the middle of a sentence.
+
+**Our fix:** Radiance Omni includes a built-in, opt-in **Multilingual Guard (`multilingual_guard v2`)** designed specifically for Qwen4-35B-A3B:
+
+- **Stops random Chinese character leaks in non-English replies:** Catches and blocks stray Chinese/foreign-script slips across European and non-Latin languages (`0/272` leaks on unseen European-language tests, and `-93.8%` fewer leaks overall compared to running unguarded).
+- **Leaves English, code, JSON, and Chinese 100% untouched:** When you prompt in English, write code, call tools/JSON, or intentionally ask for Chinese or a translation, the guard steps completely out of the way — producing **100% bit-for-bit identical outputs** (`25/25` English/code/JSON/Chinese checks with zero logprob difference, and `20/20` cross-lingual translation prompts preserved).
+- **Virtually zero speed cost:** Runs directly on the GPU without stalling the decoding pipeline, adding essentially zero overhead on English (`<0.4%`) and only ~1–3% when actively protecting non-English replies.
+- **Tiny & opt-in:** Enabled with a single `multilingual-guard:` line in `radiance.yaml` using a compact `361 KiB` guard file — off by default when not configured.
+
+For the full technical breakdown — algorithm architecture, zero-sync GPU kernels, Fix-4 real-hidden-state calibration, live `R9700` A/B benchmarks, and configuration knobs — see the deep dive in **[`docs/MULTILINGUAL_GUARD_QWEN4.md`](docs/MULTILINGUAL_GUARD_QWEN4.md)**.
+
+---
+
+## Highlights in `v2.9.0`
+
+- **Full Upstream `StillDeadcode/radiance v2.7.0` + `v2.8.0` Parity:** Audited and merged PR-by-PR across 70+ PRs with inline Omni hardening, bugfixes, and live GPU verification — including `CardGate`/`SrvPin` concurrency hardening, incremental prefix-cache sweeping, bounded multimodal encoder interleaving, `libr2d` RDNA2 support, `libhalo`/`kernelcommon/` deduplication, image upscalers (`ESRGAN`/`RealPLKSR`/`DAT`/`Kandinsky ImageSR 2.0`), Qwen3.5 decision readout models, and `hyv4flash` (`Hy4-Flash`) backed by added live GPU parity & unit tests.
+- **Qwen4-35B-A3B `multilingual_guard v2` *(OMNI-ONLY)*:** Zero-sync GPU multilingual vocab guard (`libr4d`, `libgeneric`, `libavx`, `libref`) with post-`</think>` EMA reset (`docs/MULTILINGUAL_GUARD_QWEN4.md`).
+- **Hardened `--documents` Chat File & PDF Ingestion (`#971`):** Opt-in text and PDF document attachments in chat requests, hardened in Omni with a bounded subprocess concurrency semaphore and independent `max_pages` enforcement.
+- **Live-Verified `RADIANCE_MOVER_SHARE=dma` Default (`#833`):** Routes weight staging and swap copies to the dedicated DMA engine by default (`=0` escape hatch preserved) after live `GPU 1` A/B/C verification (`+3.4%` median active-mover throughput, `-10.8%` TTFT).
+- **HATS v3 / CAST v3 Control Vectors & Smart Auto-Defaults *(OMNI-ONLY)*:** GPU-native routed steering with Rank-2 `auto_refusal`, cognitive soft-shield, and empirically verified per-model auto-defaults (`docs/OMNI_DEFAULTS.md`).
+
+Full per-PR attribution, inline Omni fixes, and skipped upstream changes are documented in **[`docs/RELEASE_NOTES_v2.9.0.md`](docs/RELEASE_NOTES_v2.9.0.md)**.
 
 ---
 
@@ -207,6 +236,8 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 | [`control-vectors/README.md`](control-vectors/README.md) | Bundled CAST v3+ control vectors, quickstart, and `fleet.yaml` examples |
 | [`docs/GUIDE.md`](docs/GUIDE.md) | Configuration keys, memory/TP/context/speculation/TTC tuning, HTTP & WS API reference |
 | [`docs/OMNI_DEFAULTS.md`](docs/OMNI_DEFAULTS.md) | Radiance Omni lossless Smart Auto-Defaults, opt-out switches, and `/server_info` schema *(OMNI-ONLY)* |
+| [`docs/MULTILINGUAL_GUARD_QWEN4.md`](docs/MULTILINGUAL_GUARD_QWEN4.md) | Qwen4-35B-A3B Multilingual Vocab Guard `v2` architecture, zero-sync GPU kernels, and live A/B benchmarks *(OMNI-ONLY)* |
+| [`docs/RELEASE_NOTES_v2.9.0.md`](docs/RELEASE_NOTES_v2.9.0.md) | `v2.9.0` release notes with upstream `v2.7.0`/`v2.8.0` attribution, inline Omni fixes, and skipped changes |
 | [`docs/MULTIMODEL.md`](docs/MULTIMODEL.md) | Multi-model fleet serving, parking/eviction, pools, hot reload |
 | [`docs/DOCKER.md`](docs/DOCKER.md) | Docker image, compose files, `docker run` flags, custom builds |
 | [`docs/PREPARING_YOUR_RIG.md`](docs/PREPARING_YOUR_RIG.md) | Bare-metal setup guide for a multi-GPU AMD Linux host |
