@@ -190,7 +190,8 @@ int         avx_par_force(int threads);
     X(dflash_select)        X(dflash_conv)          X(dflash_tree)          X(attn_paged_tree)    \
     X(attn_paged_anchor_window)                     X(dflash_markov_greedy)                       \
     X(dflash_markov_greedy_f32)                     X(attn_paged_lse)                             \
-    X(dfly2_init_block)     X(dfly2_intra_merge)    X(dfly2_block_gated_attn)
+    X(dfly2_init_block)     X(dfly2_intra_merge)    X(dfly2_block_gated_attn) \
+    X(attn_kv_sink)     X(dfly_sel)     X(dsa_query_i8)     X(engram_gate)     X(engram_gate_ihc_attn)     X(engram_ids)     X(engram_ids_multi)     X(engram_norm)     X(gate_mul)     X(grid_embed_sf)     X(had_quant_act_fp8)     X(idx_pool_gated)     X(idx_pool_gated_fp8)     X(idx_pool_gated_i8)     X(idx_score)     X(ihc_post)     X(ihc_pre)     X(mla_attn_paged_sink)     X(mla_attn_sel_sink)     X(mla_expand_gate)     X(mla_expand_gate_had_quant_i8g)     X(mla_kv_split)     X(mla_project_kv)     X(rmsnorm_ihc_junction)     X(swiglu_clamped_had_quant_i8g)
 
 /* One ISA level's table: one member per op, in AVX_OP_LIST order. A missing definition is a link
  * error from that level's avx_table.cpp object. */
