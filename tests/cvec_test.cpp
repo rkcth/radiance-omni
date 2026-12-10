@@ -3356,4 +3356,51 @@ TEST(hats_v3_p0_guards_and_qwen4_think_exit) {
     }
 }
 
+TEST(u10_companion_json_size_type_bounds_and_subnormal_inv_rejected) {
+    /* 1. Subnormal direction vector (1/norm overflows f32 to +Inf) is refused even on non-upload load. */
+    {
+        GgufWriter w;
+        w.strs = { { "general.architecture", "controlvector" }, { "controlvector.model_hint", "qwen35" } };
+        std::vector<float> sub(16, 0.0f);
+        sub[0] = 1e-40f;
+        w.tensors.push_back({ "direction.1", sub, 1 });
+        const Loaded bad = load(w, 16, 4, "u10-subnormal.gguf",
+                                R"({"mode":"project","scale":1.0,"layer_range":[1,1]})");
+        CHECK(bad.rc < 0);
+    }
+
+    /* 2. Companion JSON > 256 KiB is refused cleanly. */
+    {
+        GgufWriter w;
+        w.strs = { { "general.architecture", "controlvector" }, { "controlvector.model_hint", "qwen35" } };
+        w.tensors.push_back({ "direction.1", std::vector<float>(16, 0.25f), 1 });
+        std::string huge = R"({"mode":"project","scale":1.0,"layer_range":[1,1],"pad":")";
+        huge.append(260 * 1024, 'a');
+        huge += "\"}";
+        const Loaded bad = load(w, 16, 4, "u10-huge-json.gguf", huge);
+        CHECK(bad.rc < 0);
+    }
+
+    /* 3. Out-of-int-range layer_range and malformed layer_range / scale are refused cleanly. */
+    {
+        GgufWriter w;
+        w.strs = { { "general.architecture", "controlvector" }, { "controlvector.model_hint", "qwen35" } };
+        w.tensors.push_back({ "direction.1", std::vector<float>(16, 0.25f), 1 });
+        CHECK(load(w, 16, 4, "u10-lr-ovf.gguf",
+                   R"({"mode":"project","scale":1.0,"layer_range":[1,99999999999]})").rc < 0);
+        CHECK(load(w, 16, 4, "u10-lr-str.gguf",
+                   R"({"mode":"project","scale":1.0,"layer_range":"bad"})").rc < 0);
+        CHECK(load(w, 16, 4, "u10-scale-str.gguf",
+                   R"({"mode":"project","scale":"bad","layer_range":[1,1]})").rc < 0);
+    }
+
+    /* 4. Omni HATS/CAST protection: CvecMode::Cast & kCvecMaxStack remain fully supported. */
+    {
+        CHECK_EQ(rad::kCvecMaxStack, 3);
+        rad::CvecMode m = rad::CvecMode::Project;
+        CHECK(rad::control_vector_mode_parse("cast", &m));
+        CHECK(m == rad::CvecMode::Cast);
+    }
+}
+
 RAD_TEST_MAIN()
