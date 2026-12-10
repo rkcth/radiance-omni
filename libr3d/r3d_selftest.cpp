@@ -4374,7 +4374,6 @@ static void check_qk_norm_rope_head_numerics() {
                       c.hd, c.rot, c.vn, c.bf16w ? "bf16" : "f32");
         Dev dv;
         void* qa = dv.put(x.data(), x.size() * 2);
-        void* qb = dv.put(x.data(), x.size() * 2);
         void* pd = dv.put(posv.data(), posv.size() * 4);
         void* gd = c.bf16w ? dv.put(wb.data(), wb.size() * 2)
                            : dv.put(wf.data(), wf.size() * 4);
@@ -4397,8 +4396,8 @@ static void check_qk_norm_rope_head_numerics() {
         hipDeviceSynchronize();
         std::vector<uint16_t> hb = x;
         const int rc1 = [&]() {
-            RadTensor t[4];
-            t[0] = mat(hb.data(), RAD_BF16, M, qkv_d);
+            RadTensor t[4] = {};
+            t[0] = dense(hb.data(), RAD_BF16, M, width);
             t[1] = vec(posv.data(), RAD_I32, M);
             void* hg = c.bf16w ? (void*)wb.data() : (void*)wf.data();
             t[2] = vec(hg, gdt, c.hd);
