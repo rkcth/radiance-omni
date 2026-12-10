@@ -1203,7 +1203,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     if (hold) {
         const int hs = rad_link_hold(cur_stream(), 1);
         if (hs < 0) return abort_step(h, b, dom, ip, n, hs);
-        if (ip.gate_p) {
+        if (hs == RAD_OK && ip.gate_p) {
             gate_args = ip.args;
             gate_args.p = ip.gate_p;
             gate_args.n_p = ip.gate_n_p;
