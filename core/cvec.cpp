@@ -511,14 +511,33 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                 return RAD_E_UNSUPPORTED;
             }
         }
-        if (const auto r = j.find("layer_range"); r != j.end() && r->is_array() && r->size() == 2 &&
-                                                  (*r)[0].is_number_integer() &&
-                                                  (*r)[1].is_number_integer()) {
-            out->first = (*r)[0].get<int>();
-            out->last  = (*r)[1].get<int>();
+        if (const auto r = j.find("layer_range"); r != j.end()) {
+            if (!r->is_array() || r->size() != 2 ||
+                !(*r)[0].is_number_integer() || !(*r)[1].is_number_integer()) {
+                *why = "control vector " + path + ": 'layer_range' must be a 2-element integer array";
+                return RAD_E_FORMAT;
+            }
+            const int64_t r0 = (*r)[0].get<int64_t>();
+            const int64_t r1 = (*r)[1].get<int64_t>();
+            if (r0 < INT_MIN || r0 > INT_MAX || r1 < INT_MIN || r1 > INT_MAX) {
+                *why = "control vector " + path + ": 'layer_range' values out of range";
+                return RAD_E_FORMAT;
+            }
+            out->first = (int) r0;
+            out->last  = (int) r1;
         }
-        if (const auto s = j.find("scale"); s != j.end() && s->is_number())
-            out->scale = (float) s->get<double>();
+        if (const auto s = j.find("scale"); s != j.end()) {
+            if (!s->is_number()) {
+                *why = "control vector " + path + ": 'scale' must be a finite number";
+                return RAD_E_FORMAT;
+            }
+            const double sv = s->get<double>();
+            if (!std::isfinite(sv)) {
+                *why = "control vector " + path + ": 'scale' must be a finite number";
+                return RAD_E_FORMAT;
+            }
+            out->scale = (float) sv;
+        }
         if (const auto cl = j.find("condition_layer"); cl != j.end() && !cl->is_null()) {
             if (!cl->is_number_integer()) {
                 *why = "control vector " + path + ": condition_layer must be an integer";
@@ -1602,10 +1621,37 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
     if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
         stem = stem.substr(0, dot);
     const std::string path = stem + ".json";
-    std::ifstream f(path);
-    if (!f) return RAD_OK;
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT ? RAD_OK : RAD_E_IO;
+    struct stat st{};
+    constexpr int64_t kMaxPackageJsonBytes = 256 * 1024;
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        st.st_size > kMaxPackageJsonBytes) {
+        ::close(fd);
+        *why = "control vector " + path + ": companion JSON must be a regular file <= 256 KiB";
+        return RAD_E_INVAL;
+    }
+    std::string raw((size_t) st.st_size, '\0');
+    size_t at = 0;
+    while (at < raw.size()) {
+        const ssize_t n = ::read(fd, raw.data() + at, raw.size() - at);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            *why = "control vector " + path + ": read failed";
+            return RAD_E_IO;
+        }
+        if (n == 0) break;
+        at += (size_t) n;
+    }
+    ::close(fd);
+    raw.resize(at);
     try {
-        const Json j = Json::parse(f);
+        const Json j = Json::parse_container(raw);
+        if (j.is_discarded() || !j.is_object()) {
+            *why = "control vector " + path + ": invalid JSON";
+            return RAD_E_FORMAT;
+        }
         return parse_package_json(j, path, out, why);
     } catch (const std::exception& e) {
         *why = "control vector " + path + ": not readable JSON (" + e.what() + ")";
@@ -2262,8 +2308,15 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                     return fail("control vector " + path + ": tgate.c gate " + std::to_string(g) + " has zero norm");
                 if (std::fabs(norm - 1.0) > 1e-3) {
                     const double inv_n = 1.0 / norm;
-                    for (int64_t j = 0; j < tg_probe_w; ++j)
-                        tg_c_f32[(size_t)(g * tg_probe_w + j)] = (float)((double) tg_c_f32[(size_t)(g * tg_probe_w + j)] * inv_n);
+                    bool finite = std::isfinite(inv_n);
+                    for (int64_t j = 0; j < tg_probe_w; ++j) {
+                        const float v = (float)((double) tg_c_f32[(size_t)(g * tg_probe_w + j)] * inv_n);
+                        tg_c_f32[(size_t)(g * tg_probe_w + j)] = v;
+                        finite = finite && std::isfinite(v);
+                    }
+                    if (!finite)
+                        return fail("control vector " + path + ": tgate.c gate " + std::to_string(g) +
+                                    " has a length f32 cannot normalise");
                 }
             }
             E_total = E + K_top;
@@ -2996,8 +3049,15 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                     const float inv = (ref_streams == 1)
                         ? (float)(1.0 / max_norm)
                         : (float)(std::sqrt(ns / max_norm) / ns);
-                    for (int64_t i = 0; i < n_embd; ++i)
+                    bool finite = std::isfinite(inv) && std::isfinite((float) max_norm) &&
+                                  std::isfinite((float) max_norm * ar_scale);
+                    for (int64_t i = 0; i < n_embd; ++i) {
                         dst[s * n_embd + i] = d[(size_t)(s * n_embd + i)] * inv;
+                        finite = finite && std::isfinite(dst[s * n_embd + i]);
+                    }
+                    if (!finite)
+                        return fail("control vector " + path + ": " + rt->name +
+                                    " has a length this format's f32 cannot normalise");
                 }
                 out->norms[(size_t) l]  = (float) max_norm;
                 out->scales[(size_t) l] = (float) max_norm * ar_scale;
@@ -3031,7 +3091,13 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             if (!(pnorm > 0.0) || !std::isfinite(pnorm))
                 return fail("control vector " + path + ": refusal.condition.w has zero/non-finite norm");
             const float inv_pn = (float)(1.0 / pnorm);
-            for (int64_t j = 0; j < n_embd; ++j) cw[(size_t) j] *= inv_pn;
+            if (!std::isfinite(inv_pn))
+                return fail("control vector " + path + ": refusal.condition.w cannot be normalised in f32");
+            for (int64_t j = 0; j < n_embd; ++j) {
+                cw[(size_t) j] *= inv_pn;
+                if (!std::isfinite(cw[(size_t) j]))
+                    return fail("control vector " + path + ": refusal.condition.w cannot be normalised in f32");
+            }
 
             out->condition_mu.assign((size_t) n_embd, 0.0f);
             out->condition_has_mu = false;
@@ -3426,12 +3492,13 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             const float inv = (mode == CvecMode::Add || streams == 1)
                 ? (float) (1.0 / max_norm)
                 : (float) (std::sqrt(ns / max_norm) / ns);
+            finite = finite && std::isfinite(inv);
             for (int64_t i = 0; i < n_embd; ++i) {
                 dst[s * n_embd + i] = row[(size_t) (s * n_embd + i)] * inv;
                 finite = finite && std::isfinite(dst[s * n_embd + i]);
             }
         }
-        if (upload && !finite)
+        if (!finite)
             return fail("control vector " + path + ": " + t->name +
                         " has a length this format's f32 cannot normalise");
         out->norms[(size_t) l] = (float) max_norm;
@@ -3520,6 +3587,8 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             if (!(norm > 0.0) || !std::isfinite(norm))
                 return fail("control vector " + path + ": " + what + " has zero or non-finite norm");
             const float inv_n = (float) (1.0 / norm);
+            if (!std::isfinite(inv_n))
+                return fail("control vector " + path + ": " + what + " cannot be normalised");
             for (int64_t j = 0; j < n_embd; ++j) {
                 cw[(size_t) j] *= inv_n;
                 if (!std::isfinite(cw[(size_t) j]))
@@ -3857,19 +3926,12 @@ int control_vector_load_upload(const std::string& path, const std::string& arch,
         return load_buffer(std::move(bytes), path, PackageJson{}, arch, n_embd, n_model_layers,
                            tune, out, err, n_hc);
     }
-    /* A JSON beside a legacy GGUF that is no regular file would block the read as well. */
-    std::string stem = path;
-    const size_t dot = stem.find_last_of('.'), slash = stem.find_last_of("/\\");
-    if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
-        stem = stem.substr(0, dot);
-    struct stat js{};
-    if (::stat((stem + ".json").c_str(), &js) == 0 &&
-        (!S_ISREG(js.st_mode) || js.st_size > kCvecUploadMaxBytes))
-        return fail("the JSON beside it is not a small regular file");
+    /* Companion .json is opened non-blocking with regular-file & <= 256 KiB checks inside
+     * read_package_json() (no TOCTOU pre-stat). */
     PackageJson pj;
     std::string why;
     if (read_package_json(path, &pj, &why) != RAD_OK) {
-        if (err) *err = why;
+        if (err) *err = why.empty() ? "the JSON beside it could not be read" : why;
         return RAD_E_INVAL;
     }
     return load_buffer(std::move(bytes), path, pj, arch, n_embd, n_model_layers, tune, out, err,
@@ -4865,7 +4927,17 @@ int CvecSlots::retune_cond_ext(const std::string& name, const CvecTune& tune,
                 return RAD_E_INVAL;
             }
             const float inv_n = (float) (1.0 / norm);
-            for (int64_t j = 0; j < next.n_embd; ++j) cw[(size_t) j] *= inv_n;
+            if (!std::isfinite(inv_n)) {
+                if (err) *err = "control vector '" + name + "': condition direction cannot be normalised";
+                return RAD_E_INVAL;
+            }
+            for (int64_t j = 0; j < next.n_embd; ++j) {
+                cw[(size_t) j] *= inv_n;
+                if (!std::isfinite(cw[(size_t) j])) {
+                    if (err) *err = "control vector '" + name + "': condition direction cannot be normalised";
+                    return RAD_E_INVAL;
+                }
+            }
             next.condition_w = std::move(cw);
             if (!next.condition_has_mu) next.condition_mu.assign((size_t) next.n_embd, 0.0f);
         }
