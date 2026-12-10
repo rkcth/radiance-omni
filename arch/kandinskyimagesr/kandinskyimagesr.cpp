@@ -149,7 +149,7 @@ static rad_op gated_add(RadBuilder* b, const Model& m, rad_buf y, rad_buf x) {
               { y, x, m.b_cu_tok }, { x });
 }
 
-static int declare_vae(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+static int declare_vae(RadBuilder* b, const RadModelMeta* meta, Model& m, bool is_dec) {
     Names& nm = m.nm;
     std::vector<double> ch = meta_list(meta, "vae.block_out_channels");
     if (ch.empty()) ch = { 128, 256, 512, 512 };
@@ -164,7 +164,7 @@ static int declare_vae(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         return RAD_E_UNSUPPORTED;
     }
     /* ---- the encoder: 1024^2 pixels in, its 32 channels (mean, log-variance) at 128^2 */
-    {
+    if (!is_dec) {
         Vae& v = m.enc;
         v.nm = &nm;
         v.b = b;
@@ -194,7 +194,7 @@ static int declare_vae(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         for (const VOp& o : v.ops) if (!o.op) return RAD_E_INVAL;
     }
     /* ---- the decoder: 128^2 latents in, 1024^2 RGB in [-1, 1] out */
-    {
+    if (is_dec) {
         Vae& v = m.dec;
         v.nm = &nm;
         v.b = b;
@@ -326,8 +326,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.scaling = rad_meta_getf(meta, "vae.scaling_factor", 0.3611);
     const std::vector<double> ax = meta_list(meta, "transformer.axes_dims");
     const std::vector<double> bk = meta_list(meta, "transformer.baked_timesteps");
-    if (m.D % kHd || ax.size() != 3 || ax[0] != 32 || ax[1] != 48 || ax[2] != 48 ||
-        rad_meta_geti(meta, "transformer.baked_latent_size", 0) != kLat ||
+    if (m.D <= 0 || m.D % kHd || m.ff <= 0 || m.scaling <= 0.0 || ax.size() != 3 || ax[0] != 32 ||
+        ax[1] != 48 || ax[2] != 48 || rad_meta_geti(meta, "transformer.baked_latent_size", 0) != kLat ||
         rad_meta_geti(meta, "transformer.in_visual_dim", 0) != kC || bk.empty() ||
         bk.size() > (size_t)kMaxBaked || m.n_blk < 1) {
         fprintf(stderr, "radiance: kandinskyimagesr: the container is not the Kandinsky ImageSR "
@@ -412,7 +412,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                        RAD_STR("dtype", "f32"), RAD_INT("round", 0)),
                             RAD_NOWEIGHTS), {}, { m.b_vin });
     if (!m.op_cu_lat || !m.op_cu_tok || !m.op_vin) return RAD_E_INVAL;
-    RAD_ARCH_TRY(declare_vae(b, meta, m));
+    RAD_ARCH_TRY(declare_vae(b, meta, m, /*is_dec=*/false));
     /* The mode: the encoder's first 16 channels, dense. */
     m.op_mean = rw(b, RAD_OP(b, "cast",
                              RAD_PARAMS(RAD_RANGE("M", 1, kLatPx), RAD_INT("n", kC),
@@ -461,6 +461,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                        RAD_NOWEIGHTS), { m.b_mean, m.b_predl }, { m.b_dec_in });
         if (!m.op_correct[i]) return RAD_E_INVAL;
     }
+    RAD_ARCH_TRY(declare_vae(b, meta, m, /*is_dec=*/true));
     /* [-1, 1] to [0, 1]; the core clamps each tile before it blends. */
     m.op_rgb = rw(b, RAD_OP(b, "chan_affine",
                             RAD_PARAMS(RAD_RANGE("M", 1, kPx), RAD_INT("n", 3),
@@ -533,13 +534,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
     for (const Block& B : m.blk) {
         RAD_ISSUE_N(c, B.op_n1, T, RAD_NONE, RAD_NONE, wrow(B.w_mod, 6 * D, row, 0, 2 * D),
                     RAD_NONE, cu_tok, brows(m.b_h, T), brows(m.b_z, T));
-        B.q_z1.step(c, T);
+        B.q_z1.step_n(c, T);
         B.qkv.step(c, m.a_z, m.b_qkv, T);
         RAD_ISSUE_N(c, B.op_qkvb, T, brows(m.b_qkv, T), RAD_W(B.w_qkvb), brows(m.b_qkv, T));
         RAD_ISSUE_N(c, B.op_qkr, T, brows(m.b_qkv, T), pos, RAD_W(B.w_qn), RAD_W(B.w_kn));
         RAD_ISSUE_N(c, B.op_attn, T, bcol(m.b_qkv, 0, D, T), bcol(m.b_qkv, D, D, T),
                     bcol(m.b_qkv, 2 * D, D, T), cu_tok, brows(m.b_att, T));
-        B.q_att.step(c, T);
+        B.q_att.step_n(c, T);
         B.o.step(c, m.a_att, m.b_ao, T);
         RAD_ISSUE_N(c, B.op_ob, T, brows(m.b_ao, T), RAD_W(B.w_ob), brows(m.b_ao, T));
         RAD_ISSUE_N(c, B.op_g1, T, brows(m.b_ao, T), wrow(B.w_mod, 6 * D, row, 2 * D, D), cu_tok,
@@ -547,10 +548,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE_N(c, B.op_xb, T, brows(m.b_h, T), wrow(B.w_xb, D, row, 0, D), brows(m.b_h, T));
         RAD_ISSUE_N(c, B.op_n2, T, RAD_NONE, RAD_NONE, wrow(B.w_mod, 6 * D, row, 3 * D, 2 * D),
                     RAD_NONE, cu_tok, brows(m.b_h, T), brows(m.b_z, T));
-        B.q_z2.step(c, T);
+        B.q_z2.step_n(c, T);
         B.up.step(c, m.a_z, m.b_ff, T);
         RAD_ISSUE_N(c, B.op_gelu, T, brows(m.b_ff, T), brows(m.b_ff, T));
-        B.q_ff.step(c, T);
+        B.q_ff.step_n(c, T);
         B.down.step(c, m.a_ff, m.b_ao, T);
         RAD_ISSUE_N(c, B.op_g2, T, brows(m.b_ao, T), wrow(B.w_mod, 6 * D, row, 5 * D, D), cu_tok,
                     brows(m.b_h, T));

@@ -26,7 +26,7 @@
  * A weight stored in a retired format (block fp8, MXFP4) is refused by name, the drafter's
  * included; `num-speculative-tokens: 0` serves the model without the drafter. */
 #include <arch/rad_block_moe_q.h>
-#include <arch/rad_deepseek41_chat.h>
+#include "rad_deepseek41_chat.h"
 #include <arch/rad_expert_split.h>
 #include <rad_kv_fp8.h>
 

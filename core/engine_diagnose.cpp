@@ -35,7 +35,7 @@
 #include "build/startup.h"
 #include "device/device.h"
 #include "place/xstats.h"
-#include "server/adapters.h"
+#include "server/bridges.h"
 #include "server/oai.h"
 #include "server/sink.h"
 

@@ -66,10 +66,10 @@
 #ifndef RAD_BLOCK_ERNIE_DSPARK_H
 #define RAD_BLOCK_ERNIE_DSPARK_H
 
-#include "rad_arch.h"
-#include "rad_draft_head.h"
-#include "rad_linear.h"
-#include "rad_block_glm_mhc.h"
+#include <arch/rad_arch.h>
+#include <arch/rad_draft_head.h>
+#include <arch/rad_linear.h>
+#include <arch/rad_block_glm_mhc.h>
 #include "rad_block_ernie_hca.h"
 #include "rad_block_ernie_moe.h"
 

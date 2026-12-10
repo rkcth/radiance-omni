@@ -15,8 +15,8 @@
 #ifndef RAD_QSA_H
 #define RAD_QSA_H
 
-#include "rad_arch.h"
-#include "rad_linear.h"
+#include <arch/rad_arch.h>
+#include <arch/rad_linear.h>
 
 #include <atomic>
 

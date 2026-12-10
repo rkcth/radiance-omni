@@ -94,10 +94,10 @@
 #include <arch/rad_block_gdn_q.h>
 #include <arch/rad_block_hc.h>
 #include <arch/rad_block_moe_q.h>
-#include <arch/rad_block_mtp_hc.h>
-#include <arch/rad_block_ple.h>
+#include "rad_block_mtp_hc.h"
+#include "rad_block_ple.h"
 #include <arch/rad_calib_full.h>
-#include <arch/rad_qsa.h>
+#include "rad_qsa.h"
 #include <arch/rad_block_vit.h>
 
 namespace qwen4exp_fp8 {

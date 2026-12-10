@@ -33,7 +33,7 @@ int copy_async(void* dst, const void* src, int64_t bytes, RadStream stream) {
 #define rad_stream_sync stream_sync
 #define rad_memcpy_async copy_async
 #define RAD_LOADER_INTERNALS_TEST 1
-#include "../core/engine_bringup.cpp"
+#include "../core/engine_load.cpp"
 #undef RAD_LOADER_INTERNALS_TEST
 #undef rad_event_create
 #undef rad_event_record

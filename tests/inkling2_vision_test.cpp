@@ -10,7 +10,7 @@
 #include "rad_test.h"
 #include "rad_abi.h"
 #include "rad_types.h"
-#include "../arch/common/rad_block_inkling2_vision.h"
+#include "../arch/inkling2/rad_block_inkling2_vision.h"
 #include "../core/format/safetensors.h"
 #include "inkling2_vision_golden.h"
 #include "plugin_loader.h"

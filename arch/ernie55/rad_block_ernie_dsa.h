@@ -13,8 +13,8 @@
 #ifndef RAD_BLOCK_ERNIE_DSA_H
 #define RAD_BLOCK_ERNIE_DSA_H
 
-#include "rad_arch.h"
-#include "rad_linear.h"
+#include <arch/rad_arch.h>
+#include <arch/rad_linear.h>
 
 #include <algorithm>
 #include <cmath>

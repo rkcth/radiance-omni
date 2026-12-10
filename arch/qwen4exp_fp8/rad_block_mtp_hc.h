@@ -69,14 +69,14 @@
 #ifndef RAD_BLOCK_MTP_HC_H
 #define RAD_BLOCK_MTP_HC_H
 
-#include "rad_block_attn_gated_q.h"
-#include "rad_block_hc.h"
-#include "rad_block_moe_q.h"
-#include "rad_block_mtp_q.h"     /* mtp_draft_head_q2(): one reading of the 2-bit head */
+#include <arch/rad_block_attn_gated_q.h>
+#include <arch/rad_block_hc.h>
+#include <arch/rad_block_moe_q.h>
+#include <arch/rad_block_mtp_q.h>     /* mtp_draft_head_q2(): one reading of the 2-bit head */
 #include "rad_spechub.h"           /* RAD_MTP_COUPLE_*: the coupling wire */
 #include "rad_qsa.h"
-#include "rad_block_vit.h"
-#include "rad_draft_head.h"
+#include <arch/rad_block_vit.h>
+#include <arch/rad_draft_head.h>
 
 namespace rad {
 namespace arch {

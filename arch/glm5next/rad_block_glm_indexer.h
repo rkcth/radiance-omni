@@ -14,8 +14,8 @@
  * on this rank's run of rows only, since no other rank reads them. */
 #ifndef RAD_BLOCK_GLM_INDEXER_H
 #define RAD_BLOCK_GLM_INDEXER_H
-#include "rad_linear.h"
-#include "rad_glm_tp.h"
+#include <arch/rad_linear.h>
+#include <arch/rad_glm_tp.h>
 
 namespace rad {
 namespace arch {

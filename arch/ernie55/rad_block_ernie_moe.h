@@ -46,9 +46,9 @@
 #ifndef RAD_BLOCK_ERNIE_MOE_H
 #define RAD_BLOCK_ERNIE_MOE_H
 
-#include "rad_linear.h"
-#include "rad_block_moe_q.h"
-#include "rad_glm_tp.h"
+#include <arch/rad_linear.h>
+#include <arch/rad_block_moe_q.h>
+#include <arch/rad_glm_tp.h>
 
 #include <cstdio>
 #include <vector>

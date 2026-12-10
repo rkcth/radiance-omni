@@ -15,8 +15,8 @@
  */
 #pragma once
 
-#include "rad_arch.h"
-#include "rad_dit_common.h"
+#include <arch/rad_arch.h>
+#include <arch/rad_dit_common.h>
 
 #include <algorithm>
 #include <cctype>

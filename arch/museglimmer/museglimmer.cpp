@@ -28,7 +28,7 @@
 #include <arch/rad_block_dflash2.h>
 #include <arch/rad_block_dflash1.h>
 #include <arch/rad_calib_full.h>
-#include <arch/rad_museglimmer_chat.h>
+#include "rad_museglimmer_chat.h"
 
 #include <cstdlib>
 #include <cstring>

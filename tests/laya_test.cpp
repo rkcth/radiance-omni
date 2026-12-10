@@ -8,11 +8,11 @@
  * the package's Agent.predict.
  */
 #include "rad_test.h"
-#include "server/laya.h"
+#include "server/adapters/laya.h"
 #include "text/tokenizer.h"
 
 #include "rad_laya.h"
-#include "server/systemone.h"
+#include "server/adapters/systemone.h"
 
 #include "util/json.h"
 

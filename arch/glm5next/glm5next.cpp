@@ -22,8 +22,8 @@
  * public ABI and the installed common headers. */
 #include <arch/rad_block_glm_mhc.h>
 #include <arch/rad_block_glm_kda.h>
-#include <arch/rad_block_glm_mla.h>
-#include <arch/rad_block_glm_indexer.h>
+#include "rad_block_glm_mla.h"
+#include "rad_block_glm_indexer.h"
 #include <arch/rad_block_glm_mtp.h>
 #include "rad_block_glm_vision.h"
 #include <arch/rad_block_mlp_q.h>

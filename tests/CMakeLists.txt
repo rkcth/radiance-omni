@@ -409,7 +409,7 @@ foreach(t ${RAD_TESTS})
                                  ${CMAKE_SOURCE_DIR}/core/util/rowpool.cpp
                                  ${CMAKE_SOURCE_DIR}/core/mm/item.cpp
                                  ${CMAKE_SOURCE_DIR}/core/mm/media.cpp
-                                 ${CMAKE_SOURCE_DIR}/core/server/nemotron35.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/server/adapters/nemotron35.cpp
                                  ${CMAKE_SOURCE_DIR}/core/server/oai.cpp
                                  ${CMAKE_SOURCE_DIR}/core/server/documents.cpp)
       # Exercise the actual request parser without pulling the unrelated core runtime into the

@@ -18,8 +18,8 @@
  * `rmsnorm_kv_store` launch (a streamed group keeps the two ops). */
 #ifndef RAD_BLOCK_GLM_MLA_H
 #define RAD_BLOCK_GLM_MLA_H
-#include "rad_linear.h"
-#include "rad_glm_tp.h"
+#include <arch/rad_linear.h>
+#include <arch/rad_glm_tp.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>

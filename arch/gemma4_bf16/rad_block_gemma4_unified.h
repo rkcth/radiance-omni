@@ -17,7 +17,7 @@
 #ifndef RAD_BLOCK_GEMMA4_UNIFIED_H
 #define RAD_BLOCK_GEMMA4_UNIFIED_H
 
-#include "rad_arch.h"
+#include <arch/rad_arch.h>
 
 #include <cstdio>
 #include <cstring>

@@ -27,14 +27,14 @@
 #include "sample/gbnf.h"
 #include "sample/grammar.h"
 #include "sample/vocab_view.h"
-#include "server/adapters.h"
+#include "server/bridges.h"
 #include "server/json_partial.h"
 #include "server/oai.h"
 #include "text/chatfmt.h"
 #include "text/chatparse.h"
 
-#include <arch/rad_museglimmer_chat.h>
-#include <arch/rad_deepseek41_chat.h>
+#include "../arch/museglimmer/rad_museglimmer_chat.h"
+#include "../arch/deepseek41/rad_deepseek41_chat.h"
 #include <arch/rad_gemma4_chat.h>
 
 #include "util/json.h"

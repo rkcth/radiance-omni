@@ -15,8 +15,8 @@
 #ifndef RAD_NORM_BF16_H
 #define RAD_NORM_BF16_H
 
-#include "rad_arch.h"
-#include "rad_linear.h"   /* ar_wire_is_exact */
+#include <arch/rad_arch.h>
+#include <arch/rad_linear.h>   /* ar_wire_is_exact */
 
 namespace rad {
 namespace arch {
