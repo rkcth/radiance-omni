@@ -206,4 +206,15 @@ struct TpCardPause {
     ~TpCardPause();
 };
 
+
+struct GenSampling;
+/* Shared bring-up and runtime helpers used across engine*.cpp. */
+int sync_dev_events(const std::vector<RadEvent>& ev, const std::vector<int>& dev);
+int64_t lockable_bytes(int64_t still, int64_t margin, std::string* limit);
+int     declare_ring_windows(KVManager& kv, const Program& prog);
+std::string request_overrides(const Config& c);
+SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool container,
+                                         const Config& cfg, GenSampling* stated = nullptr,
+                                         std::string* source = nullptr);
+
 }  /* namespace rad */

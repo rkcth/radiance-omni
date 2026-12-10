@@ -37,7 +37,7 @@
 #include "rad_plugin.h"
 #include "uocr_golden.h"
 #include "uocr_resample_golden.h"
-#include "../arch/common/rad_resample.h"
+#include "../arch/unlimitedocr_bf16/rad_resample.h"
 
 #include <algorithm>
 #include <cmath>

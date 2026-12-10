@@ -43,7 +43,7 @@
 #include <arch/rad_arch.h>
 #include <arch/rad_block_hc.h>
 #include "rad_block_inkling2_tower.h"
-#include <arch/rad_inkling2_chat.h>
+#include "rad_inkling2_chat.h"
 #include <rad_prefill_split.h>
 
 #include "inkling2_dflash2.h"

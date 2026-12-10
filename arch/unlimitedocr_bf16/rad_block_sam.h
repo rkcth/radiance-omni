@@ -75,7 +75,7 @@
 #define RAD_BLOCK_SAM_H
 
 #include <arch/rad_arch.h>
-#include <arch/rad_resample.h>
+#include "rad_resample.h"
 
 #include <atomic>
 #include <cstdio>

@@ -50,8 +50,8 @@
 #ifndef RAD_BLOCK_PLE_H
 #define RAD_BLOCK_PLE_H
 
-#include "rad_arch.h"
-#include "rad_linear.h"
+#include <arch/rad_arch.h>
+#include <arch/rad_linear.h>
 
 namespace rad {
 namespace arch {

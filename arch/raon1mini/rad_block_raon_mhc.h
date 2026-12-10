@@ -6,7 +6,7 @@
  * stream buffer: each output stream reads every original input stream. */
 #ifndef RAD_BLOCK_RAON_MHC_H
 #define RAD_BLOCK_RAON_MHC_H
-#include "rad_arch.h"
+#include <arch/rad_arch.h>
 #include <cmath>
 
 namespace rad {

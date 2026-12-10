@@ -7,8 +7,8 @@
  */
 #include "rad_test.h"
 
-#include "server/adapters.h"
-#include "server/clef.h"
+#include "server/bridges.h"
+#include "server/adapters/clef.h"
 #include "text/tokenizer.h"
 #include "rad_clef.h"
 

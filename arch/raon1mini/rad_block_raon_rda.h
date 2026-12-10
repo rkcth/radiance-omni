@@ -62,7 +62,7 @@
  */
 #ifndef RAD_BLOCK_RAON_RDA_H
 #define RAD_BLOCK_RAON_RDA_H
-#include "rad_linear.h"
+#include <arch/rad_linear.h>
 #include <cmath>
 
 namespace rad {

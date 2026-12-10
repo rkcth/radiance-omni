@@ -11,7 +11,7 @@
 #include "lora/slots.h"
 #include "sample/grammar.h"
 #include "sample/vocab_view.h"
-#include "server/adapters.h"
+#include "server/bridges.h"
 #include "server/liveview.h"
 #include "server/metrics.h"
 #include "text/chat.h"

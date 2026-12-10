@@ -7,7 +7,7 @@
  * no weights.
  */
 #include "rad_test.h"
-#include "server/mica.h"
+#include "server/adapters/mica.h"
 
 #include "util/json.h"
 

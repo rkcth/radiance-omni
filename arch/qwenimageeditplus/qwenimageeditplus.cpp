@@ -14,7 +14,7 @@
 #include <arch/rad_arch.h>
 #include <arch/rad_dit_common.h>
 #include <arch/rad_linear.h>
-#include <arch/rad_block_vit_qwen25.h>
+#include "rad_block_vit_qwen25.h"
 #include <arch/rad_vae2d.h>
 #include <arch/rad_calib_full.h>
 

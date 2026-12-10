@@ -9,7 +9,7 @@
 
 #include "server/server.h"
 #include "server/sink.h"
-#include "server/systemone.h"
+#include "server/adapters/systemone.h"
 
 #include "util/json.h"
 

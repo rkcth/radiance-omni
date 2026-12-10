@@ -19,7 +19,7 @@
  */
 #pragma once
 
-#include "oai.h"
+#include "server/oai.h"
 
 #include <string>
 #include <vector>

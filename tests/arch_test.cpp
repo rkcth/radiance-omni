@@ -40,7 +40,7 @@
 #include "../arch/unlimitedocr_bf16/unlimitedocr_bf16.cpp"
 /* The PLE block alone: no architecture here declares it, and what its step() hands the two
  * windowed ops is its own contract (rad_block_ple.h). */
-#include <arch/rad_block_ple.h>
+#include "../arch/qwen4exp_fp8/rad_block_ple.h"
 /* Qwen3.5 / 3.6 / 3.8 with block-fp8 weights, dense and routed: one source built twice under
  * three macros, as arch/qwen35moe_fp8 builds it. */
 #include "../arch/qwen35_fp8/qwen35_fp8.cpp"

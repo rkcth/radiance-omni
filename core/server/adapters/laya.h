@@ -16,7 +16,7 @@
  */
 #pragma once
 
-#include "oai.h"
+#include "server/oai.h"
 
 #include <map>
 #include <string>

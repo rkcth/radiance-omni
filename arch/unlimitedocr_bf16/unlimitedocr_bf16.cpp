@@ -42,7 +42,7 @@
 #include <arch/rad_arch.h>
 #include <arch/rad_block_mlp_q.h>
 #include <arch/rad_block_moe_q.h>
-#include <arch/rad_block_sam.h>
+#include "rad_block_sam.h"
 
 #include <arch/rad_block_attn_q.h>
 

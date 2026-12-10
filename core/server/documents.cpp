@@ -1,4 +1,5 @@
 #include "documents.h"
+#include "oai_priv.h"
 #include "rad_internal.h"
 #include "mm/media.h"
 

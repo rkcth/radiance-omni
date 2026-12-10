@@ -17,7 +17,7 @@
  */
 #include <arch/rad_arch.h>
 #include <arch/rad_block_gemma4_audio.h>
-#include <arch/rad_block_gemma4_unified.h>
+#include "../../arch/gemma4_bf16/rad_block_gemma4_unified.h"
 #include <arch/rad_block_gemma4_vision.h>
 #include <arch/rad_gemma4_chat.h>
 #include <arch/rad_gemma4_common.h>

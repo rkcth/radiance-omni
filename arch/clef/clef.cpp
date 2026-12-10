@@ -16,7 +16,7 @@
 #include "../qwen35_fp8/qwen35_fp8.cpp"
 #undef RAD_ARCH_NO_EXPORTS
 
-#include <arch/rad_block_clef.h>
+#include "rad_block_clef.h"
 
 #include <cstdio>
 #include <cstring>

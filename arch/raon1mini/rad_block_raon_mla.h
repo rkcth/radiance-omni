@@ -45,7 +45,7 @@
 
 #include <cmath>
 
-#include "rad_arch.h"
+#include <arch/rad_arch.h>
 #include "rad_norm_bf16.h"
 
 namespace rad {

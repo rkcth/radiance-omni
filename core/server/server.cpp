@@ -3,14 +3,14 @@
 #include "server_priv.h"
 
 #include <cstdio>
-#include "clef.h"
+#include "adapters/clef.h"
 #include "front.h"
-#include "laya.h"
+#include "adapters/laya.h"
 #include "lora/library.h"
-#include "mica.h"
+#include "adapters/mica.h"
 #include "rad_laya.h"
 #include "json_partial.h"
-#include "systemone.h"
+#include "adapters/systemone.h"
 #include "rad_internal.h"
 #include "text/tokenizer.h"
 

@@ -8,8 +8,8 @@
 #ifndef RAD_CALIB_ERNIE_EXP_H
 #define RAD_CALIB_ERNIE_EXP_H
 
-#include "rad_arch.h"
-#include "rad_block_moe_q.h"
+#include <arch/rad_arch.h>
+#include <arch/rad_block_moe_q.h>
 
 #include <algorithm>
 #include <cstdint>

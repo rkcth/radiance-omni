@@ -1,7 +1,7 @@
 /* tests/think_close_parser_test.cpp -- adversarial tests for `</think>` token-ID gating and
  * code-span / quoted-literal guarding across streaming, non-streaming, Detokenizer, and TTC. */
 #include "chatparse_test_util.h"
-#include "server/adapters.h"
+#include "server/bridges.h"
 #include "server/ttc.h"
 #include "server_fakes.h"
 #include "text/tokenizer.h"

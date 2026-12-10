@@ -1,4 +1,4 @@
-#include "server/nemotron35.h"
+#include "nemotron35.h"
 #include "rad_plugin.h"
 #include "llama/src/unicode.h"
 #include <cstring>
