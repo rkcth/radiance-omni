@@ -138,10 +138,10 @@ struct FleetSwapHoldTestAccess {
         const uint64_t now = rad_mono_ns();
         const auto act = f.fleet->front_.activity("primary");
 
-        f.primary->entry.pin = true;
+        f.primary->pinned.store(true, std::memory_order_release);
         CHECK(!f.fleet->swap_held(*f.primary, act, f.secondary, now));
         CHECK_EQ(f.fleet->passing_on(*f.secondary, { { 0, 1 } }), 0);
-        f.primary->entry.pin = false;
+        f.primary->pinned.store(false, std::memory_order_release);
 
         f.primary->parked = true;
         CHECK(!f.fleet->swap_held(*f.primary, act, f.secondary, now));

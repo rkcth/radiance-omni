@@ -13,11 +13,14 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace rad::fleet {
 
@@ -67,10 +70,11 @@ const Replaced kReplaced[] = {
 /* Flags given more than once on a command line; a YAML sequence repeats them. */
 const char* const kRepeatable[] = { "lora", "allow-host", "trusted-proxy" };
 
-/* The fleet's own keys on a model. `defaults:` may carry every one but aliases, pool, balance,
- * cards and plugin-options (read_model_keys). */
-const char* const kModelFleetKeys[] = { "aliases", "pool", "balance", "priority", "pin", "preload",
-                                        "ttl", "flex", "park", "cards", "plugin-options" };
+/* The fleet's own keys on a model. `defaults:` may carry every one but aliases, capabilities,
+ * pool, balance, cards, metadata and plugin-options (read_model_keys). */
+const char* const kModelFleetKeys[] = { "aliases", "capabilities", "pool", "balance", "priority",
+                                        "pin", "preload", "ttl", "flex", "park", "cards",
+                                        "metadata", "plugin-options" };
 
 const char* const kTopKeys[] = { "server", "cards", "memory", "scheduler", "defaults", "models",
                                  "groups", "plugin-options" };
@@ -232,7 +236,8 @@ private:
         char* end = nullptr;
         errno = 0;
         const double d = std::strtod(v.c_str(), &end);
-        if (v.empty() || *end || errno == ERANGE) return fail(it.node, it.path + " takes a number, not '" + v + "'");
+        if (v.empty() || *end || errno == ERANGE || !std::isfinite(d))
+            return fail(it.node, it.path + " takes a finite number, not '" + v + "'");
         *out = d;
         return RAD_OK;
     }
@@ -247,15 +252,17 @@ private:
 
     /* A YAML value as JSON: mappings and sequences recursively, plain scalars typed the way YAML's
      * core schema types them (true/false/null/numbers), everything quoted as a string. */
-    rad::Json to_json(Node n) const {
+    rad::Json to_json(Node n, int depth = 0) const {
+        if (depth > 64)
+            throw YamlError{ "YAML value nesting exceeds maximum depth (64)", ryml::npos };
         if (n.is_map()) {
             rad::Json j = rad::Json::object();
-            for (Node c : n.children()) j[str(c.key())] = to_json(c);
+            for (Node c : n.children()) j[str(c.key())] = to_json(c, depth + 1);
             return j;
         }
         if (n.is_seq()) {
             rad::Json j = rad::Json::array();
-            for (Node c : n.children()) j.push_back(to_json(c));
+            for (Node c : n.children()) j.push_back(to_json(c, depth + 1));
             return j;
         }
         const std::string v = str(n.val());
@@ -267,8 +274,9 @@ private:
         errno = 0;
         const long long i = std::strtoll(v.c_str(), &end, 10);
         if (!*end && errno != ERANGE) return i;
+        errno = 0;
         const double d = std::strtod(v.c_str(), &end);
-        if (!*end && errno != ERANGE) return d;
+        if (!*end && errno != ERANGE && std::isfinite(d)) return d;
         return v;
     }
 
@@ -324,7 +332,8 @@ private:
     std::string misplaced(const std::string& key, const std::string& level) const {
         for (const Replaced& r : kReplaced)
             if (key == r.flag) return key + " is not a key: " + r.instead;
-        if (level != "server" && (in(kServerKeys, key) || key == "log")) return key + " belongs under server:";
+        if (level != "server" && (in(kServerKeys, key) || key == "log" || key == "capabilities-cache"))
+            return key + " belongs under server:";
         if (level != "memory" && level != "model" && in(kMemoryFlagKeys, key))
             return key + " belongs under memory: or a model";
         if (level != "memory" && (key == "host-mib" || key == "disk-tier" || key == "card-headroom-mib" ||
@@ -383,9 +392,14 @@ int Reader::read_server(const Item& sec, FleetConfig* out) {
             out->log_set = true;
             continue;
         }
+        if (k == "capabilities-cache") {
+            if (int s = scalar_text(it, &out->capabilities_cache); s < 0) return s;
+            continue;
+        }
         if (!in(kServerKeys, k)) {
             std::vector<std::string> valid = as_vector(kServerKeys);
             valid.push_back("log");
+            valid.push_back("capabilities-cache");
             return refuse_key(it, "server", "server", valid);
         }
         if (int s = flag_args(it, &shared_args_); s < 0) return s;
@@ -553,6 +567,8 @@ int Reader::read_model_keys(const Item& sec, bool is_defaults, std::vector<Item>
         const std::string& k = it.key;
         if (in(kModelFleetKeys, k)) {
             if (is_defaults && k == "aliases") return fail(it.node, "aliases name one model; they cannot be a default");
+            if (is_defaults && k == "capabilities")
+                return fail(it.node, "capabilities describe one model; they cannot be a default");
             if (is_defaults && k == "pool")
                 return fail(it.node, "pool: names the models one virtual id routes among; it "
                                      "cannot be a default");
@@ -562,6 +578,8 @@ int Reader::read_model_keys(const Item& sec, bool is_defaults, std::vector<Item>
             if (is_defaults && k == "cards")
                 return fail(it.node, "cards under defaults would pin every model; the top-level "
                                      "cards: names the cards the fleet uses");
+            if (is_defaults && k == "metadata")
+                return fail(it.node, "metadata describes one model; it cannot be a default");
             if (is_defaults && k == "plugin-options")
                 return fail(it.node, "plugin-options under defaults has no meaning; the top-level "
                                      "plugin-options: is the server-wide level every model starts "
@@ -589,6 +607,12 @@ int Reader::read_virtual(const Item& ent, const std::vector<Item>& own, FleetCon
             v.aliases = std::move(tmp.aliases);
             continue;
         }
+        if (o.key == "metadata") {
+            ModelEntry tmp;
+            if (int s = read_fleet_key(o, &tmp); s < 0) return s;
+            v.metadata = std::move(tmp.metadata);
+            continue;
+        }
         if (o.key == "pool") {
             if (!o.node.is_seq()) return fail(o.node, o.path + " takes a list of model ids");
             for (Node m : o.node.children()) {
@@ -608,7 +632,7 @@ int Reader::read_virtual(const Item& ent, const std::vector<Item>& own, FleetCon
             continue;
         }
         return fail(o.node, o.path + " belongs to a model; '" + ent.key + "' names a pool, so it "
-                                     "is a virtual id and takes only aliases:, pool: and balance:");
+                                     "is a virtual id and takes only aliases:, metadata:, pool: and balance:");
     }
     if (v.members.empty())
         return fail(ent.node, ent.path + ": a pooled entry names no pool to route among");
@@ -633,6 +657,12 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
             if (!scalar(n) || null_val(n)) return fail(n, it.path + " entries are names");
             e->aliases.push_back(str(n.val()));
         }
+        return RAD_OK;
+    }
+    if (k == "capabilities") {
+        if (!it.node.is_map()) return fail(it.node, it.path + " takes a mapping of capability names");
+        const Json caps = to_json(it.node);
+        e->capabilities = caps.empty() ? std::string() : caps.dump();
         return RAD_OK;
     }
     if (k == "priority") {
@@ -682,6 +712,13 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
         return RAD_OK;
     }
     if (k == "ttl") return duration(it, &e->ttl_ms);
+    if (k == "metadata") {
+        /* Passed through to the card as JSON, never read: only its shape is checked. */
+        std::vector<Item> keys;
+        if (int s = children(it.node, it.path, &keys); s < 0) return s;
+        e->metadata = keys.empty() ? "" : to_json(it.node).dump();
+        return RAD_OK;
+    }
     if (k == "flex") {
         if (scalar(it.node)) {
             bool on = false;
@@ -723,7 +760,7 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
         }
         if (e->flex.kv_min_tokens > 0 && e->flex.kv_max_tokens > 0 && e->flex.kv_min_tokens > e->flex.kv_max_tokens)
             return fail(it.node, it.path + ".kv: min-tokens is above max-tokens");
-        if (e->flex.experts_min_mib >= 0 && e->flex.experts_max_mib > 0 && e->flex.experts_min_mib > e->flex.experts_max_mib)
+        if (e->flex.experts_min_mib >= 0 && e->flex.experts_max_mib >= 0 && e->flex.experts_min_mib > e->flex.experts_max_mib)
             return fail(it.node, it.path + ".experts: min-mib is above max-mib");
         return RAD_OK;
     }
@@ -1078,6 +1115,9 @@ int parse(const std::string& text, const std::string& origin, FleetConfig* out) 
         if (e.line != ryml::npos) RAD_ERR("%s:%zu: %s", origin.c_str(), e.line + 1, e.what());
         else                      RAD_ERR("%s: %s", origin.c_str(), e.what());
         return RAD_E_INVAL;
+    } catch (const Json::exception& e) {
+        RAD_ERR("%s: %s", origin.c_str(), e.what());
+        return RAD_E_INVAL;
     }
     *out = std::move(fc);
     return RAD_OK;
@@ -1137,7 +1177,9 @@ void print_reference(FILE* to) {
         "\n"
         "The file's levels, and the keys each takes:\n\n"
         "server:\n"
-        "  log: info|debug|trace                the log level\n");
+        "  log: info|debug|trace                the log level\n"
+        "  capabilities-cache: FILE             what each model did when it last opened, so a\n"
+        "                                       restart can describe it before it loads again\n");
     print_keys(to, server, "  ");
     fprintf(to,
         "\ncards: all | [N, ...]                  the cards models may use\n"
@@ -1167,11 +1209,15 @@ void print_reference(FILE* to) {
         "\nmodels:\n"
         "  NAME:                                the model id requests name\n"
         "    aliases: [NAME, ...]               more ids for this model\n"
+        "    capabilities: {KEY: VALUE, ...}    what its card reports before it first opens\n"
+        "    metadata: {KEY: VALUE}             your own notes on the model, any YAML values;\n"
+        "                                       its /v1/models card carries them as JSON, and\n"
+        "                                       radiance never reads them\n"
         "    pool: [ID, ...]                    no model file: a virtual id. A request naming it\n"
         "                                       goes to whichever listed model is resident;\n"
         "                                       when none is, the list is a preference order\n"
-        "                                       for what to load. Takes only aliases: and\n"
-        "                                       balance: beside it\n"
+        "                                       for what to load. Takes only aliases:, metadata:\n"
+        "                                       and balance: beside it\n"
         "    balance: true|false                with pool: the resident member with the fewest\n"
         "                                       requests in flight answers, the earlier listed on\n"
         "                                       a tie (false: the earliest resident one answers)\n"

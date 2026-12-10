@@ -277,10 +277,10 @@ struct ServerOptions {
     std::string control_vector_variant;
     /* A generator's adapters (Engine::gen_lora_acquire): the images and videos endpoints' `loras`
      * and <lora:...> tags get a slot holding that combination, a hold on it and a note on what was
-     * left out; `gen_lora_names` is GET /v1/loras. Unset without adapters. */
+     * left out; `gen_loras` (name to file) is GET /v1/loras. Unset without adapters. */
     std::function<int(const std::vector<std::pair<std::string, double>>&, int32_t*,
                       std::shared_ptr<void>*, std::string*, std::string*)> gen_lora_acquire;
-    std::function<std::vector<std::string>()> gen_lora_names;
+    std::function<std::map<std::string, std::string>()> gen_loras;
     std::function<int(const std::vector<std::pair<std::string, double>>&, std::string*)> gen_lora_validate;
 
     std::string api_key;
@@ -370,6 +370,10 @@ public:
     int  port() const { return transport_.port(); }   /* 0 until run() is accepting */
 
     int64_t  in_flight() const { return in_flight_.load(std::memory_order_relaxed); }
+    /* Whether this server holds the video or shape job `id`, for the front asking without a
+     * model: a server that does not would refuse the request and log it. */
+    bool holds_video(const std::string& id);
+    bool holds_shape(const std::string& uid);
     /* What this model does, as /server_info reports it, in JSON. */
     std::string capabilities_json() const;
     /* The admission ceiling as resolved: ServerOptions::queue_depth, or 8 x max_seqs for 0. */

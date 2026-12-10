@@ -435,6 +435,8 @@ json Server::capabilities() const {
     caps["video"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Video);
     caps["audio"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Audio);
     caps["logprobs"]  = opt_.supports_logprobs;
+    /* An image or video request may name adapters in `loras`, and GET /v1/loras lists them. */
+    caps["loras"]     = opt_.gen_lora_acquire != nullptr;
     caps["image_generation"] = deps_.images != nullptr;
     caps["image_edit"]       = deps_.images != nullptr && deps_.images->info().max_refs > 0;
     caps["image_edit_mask"]  = deps_.images != nullptr && deps_.images->info().max_refs > 0 &&
@@ -444,6 +446,18 @@ json Server::capabilities() const {
         caps["image_max_ref_images"] = info.max_refs;
         caps["image_max_output_pixels"] = info.max_output_pixels();
         caps["image_size_multiple"] = info.size_multiple;
+        caps["image_transparent"] = info.pixel_channels >= 4;
+        /* A negative prompt counts only under guidance: true when the model runs guided by
+         * default (its card's scale past the off value). A request may still raise the scale. */
+        const bool guided = info.default_cfg > info.cfg_off();
+        caps["image_negative_prompt"] = guided;
+        if (guided) caps["image_default_guidance"] = info.default_cfg;
+        if (info.fixed_schedule) {
+            caps["image_fixed_steps"] = info.fixed_steps;
+        } else {
+            caps["image_default_steps"] = info.default_steps;
+            caps["image_max_steps"] = ImageGenInfo::max_steps;
+        }
     }
     caps["audio_generation"] = deps_.audio != nullptr;
     caps["video_generation"] = deps_.videos != nullptr;

@@ -839,6 +839,10 @@ struct ImageGenInfo {
 
     /* The largest picture a request may ask for, in pixels: max_tokens latent tokens. */
     int64_t max_output_pixels() const { return max_tokens * latent_scale * latent_scale; }
+    /* The guidance scale that turns guidance off, in the card's terms. */
+    double cfg_off() const { return cfg_original ? 0.0 : 1.0; }
+    /* The most steps a request may name. */
+    static constexpr int64_t max_steps = 200;
 };
 
 class IImageGen {

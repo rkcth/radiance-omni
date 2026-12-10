@@ -47,8 +47,7 @@ namespace server {
 
 namespace {
 
-/* The largest picture a request may upload, before any resize. */
-constexpr int64_t kMaxSourcePixels = (int64_t)1 << 26;
+/* Reference image pixel cap is shared in media_req.h (kMaxSourcePixels). */
 
 /* Below this alpha a pixel counts as transparent, both in a mask and when deciding whether a
  * picture has transparency. A threshold, not 255, because a decoder's alpha on an opaque picture is
@@ -64,6 +63,7 @@ struct ImgReq {
     int32_t     sampler = 0, scheduler = 0;
     bool        seed_given = false;
     uint64_t    seed = 0;
+    int32_t     priority = 0;
     std::string background = "auto", format = "png", quality = "auto";
     int32_t     compression = -1;
     bool        stream = false;
@@ -76,7 +76,7 @@ struct ImgReq {
 /* A multipart field's text as the JSON value the same field takes in a JSON body. */
 json form_value(const std::string& key, const std::string& v) {
     static const char* ints[] = { "n", "seed", "num_inference_steps", "partial_images",
-                                  "output_compression", "width", "height" };
+                                  "output_compression", "width", "height", "priority" };
     for (const char* k : ints) if (key == k) return form_to_int(v);
     if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost")
         return form_to_double(v);
@@ -235,7 +235,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             "output_compression", "response_format", "stream", "partial_images", "moderation",
             "style", "user", "input_fidelity", "seed", "negative_prompt", "true_cfg_scale",
             "guidance_scale", "num_inference_steps", "width", "height", "loras", "lora",
-            "sampler", "scheduler", "rebalance", "ref_boost", "outfill" }, ep, &verr))
+            "sampler", "scheduler", "rebalance", "ref_boost", "outfill", "priority" }, ep, &verr))
         return error_response(verr, req.peer);
     auto str = [&](const char* k, std::string* out) -> int { return opt_media_str(body, k, out); };
     auto num = [&](const char* k, int64_t lo, int64_t hi, int64_t* out) -> int {
@@ -296,18 +296,18 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                                                     "webp"), req.peer);
     if (r.background == "transparent" && info.pixel_channels < 4)
         return error_response(err_bad("background", "this model makes opaque images"), req.peer);
-    if (num("output_compression", 0, 100, &v) < 0)
+    if (const int c = num("output_compression", 0, 100, &v); c < 0)
         return error_response(err_bad("output_compression", "expected an integer in 0..100"),
                               req.peer);
-    if (body.contains("output_compression")) r.compression = (int32_t)v;
+    else if (c > 0) r.compression = (int32_t)v;
     if (body.contains("stream") && !body["stream"].is_null()) {
         if (!body["stream"].is_boolean())
             return error_response(err_bad("stream", "expected a boolean"), req.peer);
         r.stream = body["stream"].get<bool>();
     }
-    if (num("partial_images", 0, 3, &v) < 0)
+    if (const int c = num("partial_images", 0, 3, &v); c < 0)
         return error_response(err_bad("partial_images", "expected an integer in 0..3"), req.peer);
-    if (body.contains("partial_images")) r.previews = (int32_t)v;
+    else if (c > 0) r.previews = (int32_t)v;
     if (r.previews > 0 && !r.stream)
         return error_response(err_bad("partial_images", "partial images are sent on a stream; "
                                                         "set stream"), req.peer);
@@ -320,8 +320,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     }
     /* The step count: the request's, or what its quality asks for, or the model's. */
     int64_t steps = 0;
-    if (num("num_inference_steps", 1, 200, &steps) < 0)
-        return error_response(err_bad("num_inference_steps", "expected an integer in 1..200"),
+    if (num("num_inference_steps", 1, ImageGenInfo::max_steps, &steps) < 0)
+        return error_response(err_bad("num_inference_steps",
+                                      "expected an integer in 1.." +
+                                          std::to_string(ImageGenInfo::max_steps)),
                               req.peer);
     if (info.fixed_schedule) {
         if (steps != 0 && steps != info.fixed_steps)
@@ -376,6 +378,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         r.seed = (uint64_t)body["seed"].get<int64_t>();
         r.seed_given = body["seed"].is_number_unsigned() || body["seed"].get<int64_t>() != -1;
     }
+    v = 0;
+    if (num("priority", INT32_MIN, INT32_MAX, &v) < 0)
+        return error_response(err_bad("priority", "expected a 32-bit signed integer"), req.peer);
+    r.priority = (int32_t)v;
     /* The conditioning at the plugin's fixed rebalance gains (Krea 2: its text taps). true or
      * "legacy" ConditioningKrea2Rebalance's defaults; "balanced", "detail", "subtle" the
      * comfyui-krea2-conditioning presets at the taps' RMS, on a model that declares presets
@@ -406,9 +412,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     }
     if (str("negative_prompt", &r.negative) < 0)
         return error_response(err_bad("negative_prompt", "expected a string"), req.peer);
-    /* The scale in the model card's terms: off at 0 for a card that states it as
-     * cond + s (cond - uncond), at 1 for uncond + s (cond - uncond). */
-    const double cfg_off = info.cfg_original ? 0.0 : 1.0;
+    const double cfg_off = info.cfg_off();
     const char* cfg_key = body.contains("guidance_scale") && !body["guidance_scale"].is_null()
                               ? "guidance_scale" : "true_cfg_scale";
     const bool cfg_given = body.contains(cfg_key) && !body[cfg_key].is_null();
@@ -555,6 +559,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     g->sampler = r.sampler;
     g->scheduler = r.scheduler;
     g->seed = r.seed;
+    g->priority = r.priority;
     g->previews = r.previews;
     g->cond_opts = r.rebalance | (r.has_mask ? RAD_GEN_COND_INPAINT : 0);
     if (body.contains("ref_boost")) {
@@ -860,7 +865,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     if (!loras.empty()) {
         std::string why;
         std::unique_lock lock(image_adapter_mutex_);
-        const auto turn = image_adapter_waiters_.insert(image_adapter_waiters_.end(), 0);
+        auto pos = image_adapter_waiters_.begin();
+        while (pos != image_adapter_waiters_.end() && *pos >= r.priority) ++pos;
+        const auto turn = image_adapter_waiters_.insert(pos, r.priority);
         auto finish_turn = [&](Server*) {
             if (!lock.owns_lock()) lock.lock();
             image_adapter_waiters_.erase(turn);
@@ -1017,6 +1024,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                   [](const gen::Image& a, const gen::Image& b) { return a.index < b.index; });
         json out;
         out["created"] = created;
+        /* The model that made them, spelled as chat's `model` is: the name the request reached
+         * this server by (a pool's member, §8.5), else the server's own. */
+        const auto named = body.find("model");
+        out["model"] = named != body.end() && named->is_string() && *named != ""
+                           ? named->get<std::string>() : opt_.model_id;
         json data = json::array();
         for (gen::Image& im : done) {
             std::string b64, why;

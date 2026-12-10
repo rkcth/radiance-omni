@@ -44,6 +44,13 @@ inline bool log_once(std::atomic<bool>& flag) {
     return flag.compare_exchange_strong(expected, true);
 }
 
+/* Atomically write `n` bytes to `path` via a sibling temporary file, fsync, and rename.
+ * Returns RAD_OK or RAD_E_IO. */
+int write_file_atomic(const std::string& path, const void* data, size_t n, int mode = 0644);
+inline int write_file_atomic(const std::string& path, std::string_view s, int mode = 0644) {
+    return write_file_atomic(path, s.data(), s.size(), mode);
+}
+
 /* The bytes of a file into `*out`; false when it cannot be opened. No size limit: for files a
  * container supplies use read_text_file. */
 bool read_file_bytes(const std::string& path, std::string* out);
@@ -92,6 +99,20 @@ public:
 private:
     int         prev_owner_;
     const char* prev_model_;
+};
+
+/* The Error lines this thread logs while one lives, joined by "; ", for a caller that answers
+ * with the reason as well as logging it (a fleet reload refused over HTTP). */
+class LogErrors {
+public:
+    LogErrors();
+    ~LogErrors();
+    LogErrors(const LogErrors&) = delete;
+    LogErrors& operator=(const LogErrors&) = delete;
+    const std::string& text() const { return text_; }
+private:
+    std::string  text_;
+    std::string* prev_;
 };
 
 #define RAD_LOG(lvl, ...)                                                        \
