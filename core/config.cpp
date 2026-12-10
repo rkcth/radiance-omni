@@ -585,6 +585,21 @@ static const Flag g_flags[] = {
     "                                    (default 67108864). The media flags above default to what the container\n"
     "                                    states, and do nothing for a model that takes no media" },
 
+    { "--documents",          nullptr,  "read PDF and text files sent as file parts (OpenAI's \"file\" and\n"
+    "                                    \"input_file\", Anthropic's \"document\"): each page becomes its text\n"
+    "                                    and, for a model that takes images, a picture of it. Needs rad-pdf" },
+    { "--document-layers",    "MODE",   "both (default): each page's picture and text. image: the picture alone.\n"
+    "                                    text: the text alone (a model without vision always gets this)" },
+    { "--document-text-order","ORDER",  "layout (default): a page's text line by line down the page, columns of\n"
+    "                                    prose one at a time; a table keeps its rows. stream: draw order" },
+    { "--document-max-pages", "N",      "the most pages a request's files may have together (default 100)" },
+    { "--document-max-mib",   "N",      "the largest file, decoded (default 50)" },
+    { "--document-page-tokens","N",     "the image tokens a page's picture may cost at `detail: auto`\n"
+    "                                    (default 1568; low is 512, high twice N)" },
+    { "--document-timeout",   "S",      "seconds to read one PDF before giving up on it (default 60)" },
+    { "--document-cache-mib", "N",      "read files kept for the next turn, which sends them again\n"
+    "                                    (default 512; 0 off)" },
+
     { "--kld-record",         "DIR",    "instead of serving, run --kld-corpus through prefill and write this\n"
     "                                    model's log-probabilities at every scored position to DIR: the\n"
     "                                    reference a quantised model is measured against" },
@@ -1872,6 +1887,36 @@ int config_parse(int argc, char** argv, Config* c) {
             if (!parse_int(a.c_str(), v, 1, INT32_MAX, &n)) return RAD_E_INVAL;
             c->image_tokens = (int32_t)n;
         }
+        else if (S("--documents"))             c->documents = true;
+        else if (S("--document-layers")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (std::strcmp(v, "both") && std::strcmp(v, "image") && std::strcmp(v, "text")) {
+                RAD_ERR("--document-layers takes both, image or text, not '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->document_layers = v;
+        }
+        else if (S("--document-text-order")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (std::strcmp(v, "layout") && std::strcmp(v, "stream")) {
+                RAD_ERR("--document-text-order takes layout or stream, not '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->document_text_order = v;
+        }
+        else if (S("--document-max-pages"))    { if (!num(1, 100000, &c->document_max_pages)) return RAD_E_INVAL; }
+        else if (S("--document-max-mib"))      { if (!num(1, (int64_t)1 << 20, &c->document_max_mib)) return RAD_E_INVAL; }
+        else if (S("--document-page-tokens")) {
+            int64_t n = 0;
+            if (!num(64, 65536, &n)) return RAD_E_INVAL;
+            c->document_page_tokens = (int32_t)n;
+        }
+        else if (S("--document-timeout")) {
+            int64_t n = 0;
+            if (!num(1, 3600, &n)) return RAD_E_INVAL;
+            c->document_timeout_s = (int32_t)n;
+        }
+        else if (S("--document-cache-mib"))    { if (!num(0, (int64_t)1 << 20, &c->document_cache_mib)) return RAD_E_INVAL; }
         else if (S("--video-min-frames") || S("--video-max-frames") || S("--video-max-frame-tokens")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             int64_t n = 0;
@@ -2724,6 +2769,14 @@ const ShowRow kShow[] = {
     { "--video-max-frame-tokens", [](const Config& c) { return opt(c.video_max_frame_tokens, "the container's"); } },
     { "--image-tokens",       [](const Config& c) { return opt(c.image_tokens, "the container's"); } },
     { "--max-source-pixels",  [](const Config& c) { return opt(c.max_source_pixels, "67108864"); } },
+    { "--documents",          [](const Config& c) { return c.documents ? std::string("on") : std::string("off"); } },
+    { "--document-layers",    [](const Config& c) { return c.document_layers; } },
+    { "--document-text-order",[](const Config& c) { return c.document_text_order; } },
+    { "--document-max-pages", [](const Config& c) { return num(c.document_max_pages); } },
+    { "--document-max-mib",   [](const Config& c) { return num(c.document_max_mib); } },
+    { "--document-page-tokens",[](const Config& c) { return num(c.document_page_tokens); } },
+    { "--document-timeout",   [](const Config& c) { return num(c.document_timeout_s) + " s"; } },
+    { "--document-cache-mib", [](const Config& c) { return num(c.document_cache_mib); } },
     { "--kld-record",         [](const Config& c) { return or_none(c.kld_record, "none"); } },
     { "--kld-ref",            [](const Config& c) { return or_none(c.kld_ref, "none"); } },
     { "--kld-corpus",         [](const Config& c) { return or_none(c.kld_corpus, "none"); } },

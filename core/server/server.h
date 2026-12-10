@@ -21,6 +21,7 @@
 #include "iface.h"
 #include "laya.h"
 #include "readout.h"
+#include "documents.h"
 #include "mica.h"
 #include "liveview.h"
 #include "metrics.h"
@@ -227,6 +228,7 @@ struct ServerOptions {
     bool        allow_image = false;
     bool        allow_video = false;
     bool        allow_audio = false;
+    DocOptions  docs;
     /* --msg-boundary-ckpt: extract bounded chat message-boundary hints for hybrid checkpointing. */
     bool        msg_boundary_ckpt = false;
     bool        cast_factorized_output_route = false;
@@ -640,6 +642,7 @@ private:
     ServerOptions  opt_;
     OaiLimits      lim_;
     OaiDeps        odeps_;
+    std::unique_ptr<DocReader> docs_;
     Router         router_;
     Metrics        metrics_;
     HttpTransport  transport_;
