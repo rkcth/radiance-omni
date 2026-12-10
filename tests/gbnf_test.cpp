@@ -20,7 +20,7 @@
  * tokens. rad-gbnf-check runs the same comparison against a real tokenizer.json.
  *
  * Grammars: hand-written edge cases, JSON-schema conversions, the tool-call grammars of the three
- * chat templates under data/gbnf and of Gemma 4's declared format, and random grammars. Other
+ * chat templates under data/chat and of Gemma 4's declared format, and random grammars. Other
  * cases pin the plan's size guarantees and refusals, and the masks' work per call against a
  * per-mask vocabulary walk.
  *
@@ -569,9 +569,9 @@ const char* kTools = R"([
 
 struct TemplateCase { const char* file; const char* bos; const char* eos; };
 const TemplateCase kTemplates[] = {
-    { "qwen3.8.jinja", "", "<|im_end|>" },
-    { "qwen3.6.jinja", "", "<|im_end|>" },
-    { "minicpm5.jinja", "<s>", "</s>" },
+    { "qwen3.8/chat_template.jinja", "", "<|im_end|>" },
+    { "qwen3.6/chat_template.jinja", "", "<|im_end|>" },
+    { "minicpm5/chat_template.jinja", "<s>", "</s>" },
 };
 
 /* The tool-call grammar a template generates for kTools, parallel calls off and on, with
@@ -1020,7 +1020,7 @@ TEST(gbnf_a_not_of_every_json_type_is_never_too) {
  * grammar it writes must compile, as admission requires. */
 TEST(gbnf_oh_my_pi_tools_build_and_compile_under_every_template) {
     auto bv = bpe_like(31, 3000);
-    const ojson tools = ojson::parse(read_file(fixture("../chat/oh-my-pi-18.6.0-tools.json")));
+    const ojson tools = ojson::parse(read_file(fixture("oh-my-pi-18.6.0-tools.json")));
     REQUIRE(tools.is_array() && tools.size() == 11);
     const ojson messages = ojson::array({ ojson{ { "role", "user" }, { "content", "hi" } } });
     int built = 0;
@@ -1474,7 +1474,7 @@ TEST(gbnf_bounds_over_one_operand_share_their_links) {
 TEST(gbnf_rule_copies_share_one_plan) {
     auto bv = bpe_like(41, 1500);
     ChatTemplate ct;
-    REQUIRE(ct.load(read_file(fixture("qwen3.8.jinja")), "", "<|im_end|>") >= 0);
+    REQUIRE(ct.load(read_file(fixture("qwen3.8/chat_template.jinja")), "", "<|im_end|>") >= 0);
     std::vector<size_t> dense;
     for (int n_tools : { 3, 30 }) {
         ojson tools = ojson::array();
@@ -1572,7 +1572,7 @@ TEST(gbnf_a_held_program_is_found_whatever_was_compiled_since) {
 TEST(gbnf_a_mask_does_a_fraction_of_a_vocabulary_pass) {
     auto bv = bpe_like(53, 48000);
     ChatTemplate ct;
-    REQUIRE(ct.load(read_file(fixture("qwen3.8.jinja")), "", "<|im_end|>") >= 0);
+    REQUIRE(ct.load(read_file(fixture("qwen3.8/chat_template.jinja")), "", "<|im_end|>") >= 0);
     ChatPrompt cp;
     REQUIRE(ct.apply(ojson::array({ ojson{ { "role", "user" }, { "content", "hi" } } }),
                      ojson::parse(kTools), ChatOptions(), &cp) >= 0);
@@ -1633,7 +1633,7 @@ TEST(gbnf_a_mask_does_a_fraction_of_a_vocabulary_pass) {
 TEST(perf_gbnf_mask_latency_stays_within_budget) {
     auto bv = bpe_like(53, 48000);
     ChatTemplate ct;
-    REQUIRE(ct.load(read_file(fixture("qwen3.8.jinja")), "", "<|im_end|>") >= 0);
+    REQUIRE(ct.load(read_file(fixture("qwen3.8/chat_template.jinja")), "", "<|im_end|>") >= 0);
     ChatPrompt cp;
     REQUIRE(ct.apply(ojson::array({ ojson{ { "role", "user" }, { "content", "hi" } } }),
                      ojson::parse(kTools), ChatOptions(), &cp) >= 0);
