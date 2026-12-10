@@ -213,20 +213,10 @@ __device__ __forceinline__ void sconv_res_w4_vec8_body(
     const uint16_t* __restrict__ dc = HAS_DYN ? dyn + (size_t)bos * dld + (c8 / hch) * 4u : nullptr;
 
     auto ld_u4 = [](const void* p) -> uint4 {
-#ifdef __HIP__
         return *(const uint4*)p;
-#else
-        uint4 v;
-        __builtin_memcpy(&v, p, sizeof v);
-        return v;
-#endif
     };
     auto st_u4 = [](void* p, uint4 v) {
-#ifdef __HIP__
         *(uint4*)p = v;
-#else
-        __builtin_memcpy(p, &v, sizeof v);
-#endif
     };
     auto ld_hist = [&](int32_t src) -> uint4 {
         if (src >= 0) return ld_u4(xc + (size_t)src * xld);

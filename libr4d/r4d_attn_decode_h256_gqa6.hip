@@ -1040,11 +1040,7 @@ __device__ __forceinline__
 void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQuant& gq,
                           float* lse_out = nullptr)
 {
-#ifdef R4D_EMU_HOST /* tests/r4d_emu: the launch's dynamic LDS (no extern __shared__ on the host) */
-    float* const sw = (float*)emu_dyn_lds();
-#else
     extern __shared__ float sw[];
-#endif
     __shared__ float red[HEAD_DIM];
     const int job = blockIdx.x, d = threadIdx.x;
     const int tok = job / a.q_heads;
