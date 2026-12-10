@@ -326,6 +326,7 @@ struct IPrefixCache {
     virtual void commit_checkpoint_boundary(const Request& r, int64_t pos) {
         commit_checkpoint(r, pos);
     }
+    virtual void abort_checkpoint(const Request&, int64_t) {}
 };
 
 /* ------------------------------------------------------------------ block geometry */
@@ -767,6 +768,13 @@ struct PCBinding final : IPrefixCache {
     }
     void commit_checkpoint_boundary(const Request& r, int64_t pos) override {
         m->commit_checkpoint(prefix_hash(r, pos), true);
+    }
+    void abort_checkpoint(const Request& r, int64_t pos) override {
+        /* Guarded via C++20 requires so U05 builds independently of U04 and activates
+         * automatically once PrefixCache::abort_checkpoint lands in U04. */
+        if constexpr (requires { m->abort_checkpoint(prefix_hash(r, pos)); }) {
+            m->abort_checkpoint(prefix_hash(r, pos));
+        }
     }
 
 private:
