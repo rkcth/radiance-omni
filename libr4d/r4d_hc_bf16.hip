@@ -2617,11 +2617,7 @@ __device__ __forceinline__ void hc_role_wait(unsigned int* __restrict__ sync, un
     /* Every wave, not only thread 0's: a workgroup's waves can sit on both CUs of a WGP, each
      * with its own vector AND scalar data cache, and Role-B reads uniform scalein[] right after
      * hc_role_wait() (scalar load candidate at RG=1). Invalidate both vector and scalar caches. */
-#if defined(__HIP__)
     r4d_chain_acquire(true);
-#else
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-#endif
 }
 
 /* ============================================================== hc_read, kernels B and B2 as one

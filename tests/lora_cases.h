@@ -1,8 +1,7 @@
 /* lora_cases.h -- the runtime-LoRA case matrix and what every implementation is held to, shared by
  * tests/lora_ops_test.cpp (libref and libavx, at every ISA level the machine runs) and
- * tests/r4d_emu/test_lora.cpp (libr4d's source on the SIMT emulator, beside libref and the host
- * restatement in ref_host.cpp). One matrix and one checker, so every implementation runs the same
- * cases.
+ * tests/cdna_lora_device_test.cpp (libcdna on a GPU). One matrix and one checker, so every
+ * implementation runs the same cases.
  *
  * The matrix: M in {1, 3, 17, 64, 130}, R in {16, 32, 48}, S = 4, K (and N) in {64, 256, 1000};
  * `a` bf16, or E4M3 with an f32 scale every 128 columns (1000 leaves a partial group, 64 a row
@@ -32,7 +31,6 @@
 
 #include "rad_abi.h"
 #include "rad_plugin.h"
-#include "emu_test_util.h"
 
 #include <cmath>
 #include <cstdio>
@@ -114,7 +112,15 @@ static inline bool coded(uint32_t dt) {
 
 static inline RadTensor mk(void* data, uint32_t dt, std::vector<int64_t> shape,
                            std::vector<int64_t> stride) {
-    return emu_test::view(data, dt, std::move(shape), std::move(stride));
+    RadTensor t{};
+    t.data = data;
+    t.dtype = dt;
+    t.rank = (uint32_t)shape.size();
+    for (size_t i = 0; i < shape.size(); ++i) {
+        t.shape[i] = shape[i];
+        t.stride[i] = stride[i];
+    }
+    return t;
 }
 
 struct Params {
