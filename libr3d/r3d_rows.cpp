@@ -898,12 +898,15 @@ static const RadConstraint cMoeGemmIqr[] = {
 #endif
 static const RadConstraint cMoeGemmQW4A8[] = { C_IN("dtype", "w4a8"), C_GE("n_expert", 1),
                                                C_GE("top_k", 1) };
-/* moe_gemm_q dtype i8a8 / i8a8h. libhalo's cMoeGemmI8 takes a_group "128 256"; this kernel folds one
- * scale per 128 of K, so only 128. `a_group` is optional on the op, so a band that leaves it out
- * does not resolve to this row (as libhalo's). */
+/* moe_gemm_q dtype i8a8 / i8a8h, at an activation scale per 128 or per 256 of K (IQ8R's activation),
+ * as libhalo's cMoeGemmI8 "128 256": the kernel folds 128-block b with activation scale b / 2 at 256
+ * (and refuses a K that is not whole 256s there). C_IN is for string parameters, so the integer
+ * a_group is bounded and stepped instead. `a_group` is optional on the op, so a band that leaves it
+ * out does not resolve to this row (as libhalo's). */
 static const RadConstraint cMoeGemmI8A8[] = {
     C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
-    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8 i8a8h"), C_EQ("a_group", 128),
+    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8 i8a8h"),
+    C_GE("a_group", 128), C_LE("a_group", 256), C_DIV("a_group", 128),
 };
 /* moe_gemm_q dtype w4nl64a8i8h / w4nl32a8i8h (libhalo's cMoeGemmW4I8 narrowed to the codebook names;
  * a_group is bounded, not listed: C_IN is for string parameters; the shim serves 128 and 256). */
@@ -2017,7 +2020,7 @@ ROW_DEV("gemm_nt_q_w4a16asym_m64", "gemm_nt_q", "gemm",
     "a[M,K] @ dequant(wq)[N,K]^T: unsigned 4-bit codes with an f16 scale and an integer zero per 128 of K, against an f16 activation, f32 accumulate, one narrowing at the store",
     "1 <= M <= 64, N a multiple of 16, K a multiple of the group and of the split's slab; the weight read in the container's stored order, no permutation; split-K slabs reduced by a second kernel over a grow-only pool",
     "f16 a, U4 wq with the f16 scale and the integer zero per (row, 128 of K), bf16 y, fp32 accumulation; the dequant is the integer code minus the zero, exact, and the store is the only narrowing",
-    R3D_PRIO_GEMM_FP8, cGemmM64W4A16A, tGemmM64, NELEM(tGemmM64), gemm_tune_valid_m64, nullptr, nullptr, r3d_rad_gemm_nt_q_w4a16_m64, nullptr, r3d_layout_gemm_nt_q_w4a16, r3d_relayout_gemm_nt_q_w4a16, nullptr, nullptr),
+    R3D_PRIO_GEMM_FP8, cGemmM64W4A16A, tGemmM64, NELEM(tGemmM64), gemm_tune_valid_m64, nullptr, nullptr, r3d_rad_gemm_nt_q_w4a16_m64, r3d_scratch_gemm_nt_q_wa16_m64, r3d_layout_gemm_nt_q_w4a16, r3d_relayout_gemm_nt_q_w4a16, nullptr, nullptr),
 
 /* ------------------------------------------------------------------ r3d_gemm_w5a16_nt_m64.hip
  *
@@ -2029,7 +2032,7 @@ ROW_DEV("gemm_nt_q_w5a16_m64", "gemm_nt_q", "gemm",
     "a[M,K] @ dequant(wq, hi)[N,K]^T: 5-bit codes with an f16 scale and an integer zero per 128 of K, against an f16 activation, f32 accumulate, one narrowing at the store",
     "1 <= M <= 64, N a multiple of 16, K a multiple of the group and of the split's slab; the weight read in the container's stored order, the fifth bits a plane of their own, no permutation; split-K slabs reduced by a second kernel over a grow-only pool",
     "f16 a, U4 wq with the f16 scale, the integer zero per (row, 128 of K) and the fifth-bit plane per (tile, 64 of K, lane), bf16 y, fp32 accumulation; the dequant is the integer code minus the zero, exact, and the store is the only narrowing",
-    R3D_PRIO_GEMM_FP8, cGemmM64W5A16, tGemmM64, NELEM(tGemmM64), gemm_tune_valid_m64, nullptr, nullptr, r3d_rad_gemm_nt_q_w5a16_m64, nullptr, r3d_layout_gemm_nt_q_w5a16, r3d_relayout_gemm_nt_q_w5a16, nullptr, nullptr),
+    R3D_PRIO_GEMM_FP8, cGemmM64W5A16, tGemmM64, NELEM(tGemmM64), gemm_tune_valid_m64, nullptr, nullptr, r3d_rad_gemm_nt_q_w5a16_m64, r3d_scratch_gemm_nt_q_wa16_m64, r3d_layout_gemm_nt_q_w5a16, r3d_relayout_gemm_nt_q_w5a16, nullptr, nullptr),
 
 /* ------------------------------------------------------------------ r3d_gdn_kkt_solve_c64.hip
  *
