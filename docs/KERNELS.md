@@ -7,11 +7,12 @@ Radiance loads kernel libraries from `$RADIANCE_HOME/kernels/*.so` in alphabetic
 | Library | Target | Role |
 |---|---|---|
 | `libr4d` | AMD RDNA4 (`^gfx12`: `gfx1200`, `gfx1201`, `gfx12-generic`) | Production HIP kernels for RDNA4 |
-| `libhalo` | AMD RDNA 3.5 (`^gfx115`: `gfx1150`, `gfx1151`, `gfx1152`) | Production WMMA HIP kernels (preferred over `libr3d` on `gfx115x`) |
-| `libr3d` | AMD RDNA3 (`^gfx11`: `gfx1100..1103`, `gfx1150..1151`, `gfx11-generic`) | RDNA3 HIP kernels (libhalo's, ported); the only chip-specific device library on `gfx110x` (backed by `libgeneric`) |
+| `libhalo` | AMD RDNA 3.5 (`^gfx115`: `gfx1151`, `gfx1152`) | Production WMMA HIP kernels (preferred over `libr3d` on `gfx115x`) |
+| `libr3d` | AMD RDNA3 (`^gfx11`: `gfx1100..1103`, `gfx1150..1151`, `gfx11-generic`) | RDNA3 HIP kernels (libhalo's, ported); the only device library on `gfx110x` |
+| `libr2d` | AMD RDNA2 (`^gfx103`: `gfx1030`..`gfx1036`, `gfx10-3-generic`) | RDNA2 HIP kernels; wave32 VALU, since the family has no matrix cores |
 | `libv20` | AMD Vega 20 (`^gfx906`: Instinct MI50/MI60, Radeon VII) | Production HIP kernels for Vega 20 (opt-in via `-DRAD_GPU_TARGETS=gfx906`) |
 | `libcdna` | AMD CDNA1 (`^gfx908`: Instinct MI100) | Production MFMA HIP kernels for CDNA1 (opt-in via `-DRAD_GPU_TARGETS=gfx908`) |
-| `libgeneric` | All AMD GPU targets (`^gfx`) | Shared hardware-neutral HIP kernels loaded behind `libr4d`, `libhalo`, `libr3d`, `libv20` and `libcdna` |
+| `libgeneric` | All AMD GPU targets (`^gfx`) | Shared hardware-neutral HIP kernels loaded behind `libr4d`, `libhalo`, `libr3d`, `libr2d`, `libv20` and `libcdna` |
 | `libavx` | x86-64 CPU (AVX-512 / AVX2+FMA / AVX / scalar) | Production host kernels, runtime-dispatched by CPU feature |
 | `libref` | Host C++ | Reference oracle for `rad-kbench` and unit tests |
 | `plugin/exl3i` | AMD RDNA4 (`^gfx12`) | EXL3-V3 trellis linear and token-table kernels |
