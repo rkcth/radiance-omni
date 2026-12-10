@@ -5091,6 +5091,7 @@ TEST(the_file_stager_relayouts_multi_plane_weights_across_windows) {
     CHECK_EQ(m.stats().ssd_reads, (uint64_t)10);
 
     rad_stream_sync(m.transfer_stream());
+    (void)m.detach_compute();
     rad_stream_destroy(s);
     std::remove(path.c_str());
 }
@@ -5146,6 +5147,7 @@ TEST(file_relayout_start_stage_prefetch) {
 
     rad_stream_sync(m.transfer_stream());
     rad_stream_sync(s);
+    (void)m.detach_compute();
     rad_stream_destroy(s);
     std::remove(path.c_str());
 }
@@ -5253,6 +5255,7 @@ TEST(file_relayout_deposit_eviction_and_prefetch_stage) {
 
     rad_stream_sync(m.transfer_stream());
     rad_stream_sync(s);
+    (void)m.detach_compute();
     rad_stream_destroy(s);
     std::remove(path.c_str());
 }
@@ -5284,10 +5287,8 @@ TEST(layer_stager_streams_ssd_and_pinned_layers_through_two_slot_ring) {
     }
     {
         DirectFile probe;
-        if (probe.open(path.c_str(), RAD_DIO_READ) < 0) {
-            std::printf("  SKIP the working directory has no O_DIRECT\n");
-            return;
-        }
+        if (probe.open(path.c_str(), RAD_DIO_READ) < 0)
+            SKIP("the working directory has no O_DIRECT");
     }
 
     Config c = base_config();
@@ -5393,6 +5394,7 @@ TEST(layer_stager_streams_ssd_and_pinned_layers_through_two_slot_ring) {
 
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
     CHECK_OK(rad_stream_sync(compute));
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -5600,6 +5602,7 @@ TEST(layer_stager_does_not_alias_dynamic_slab_slots) {
         CHECK_EQ(readback.back(), want);
     }
 
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -5680,6 +5683,7 @@ TEST(layer_stager_rolls_back_earlier_units_on_partial_start_failure) {
 
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
     CHECK_OK(rad_stream_sync(compute));
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -5768,6 +5772,7 @@ TEST(mover_uses_spare_host_pool_room_for_free_donor_slots) {
         CHECK_OK(m.begin_dispatch(d, &h));
     }
     CHECK_EQ(m.stats().demotions, (uint64_t)1);
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -5790,6 +5795,29 @@ TEST(heat_layer_floor_protects_thin_layer_from_demotion) {
     REQUIRE(!sw.empty());
     CHECK_EQ(sw[0].promote, s.promote);
     CHECK_EQ(sw[0].demote, s.demote);
+}
+
+TEST(heat_layer_floor_tracks_intra_step_and_inflight_demotions) {
+    /* Both layers start at 4 residents (mean 4.0, floor_frac 0.50 -> floor 2).
+     * Even with moves_per_step=8 and all 4 residents of layer 0 at heat 0.0 against 4 hot off-device
+     * units in layer 1, step() must demote at most 2 from layer 0 (leaving 2 >= floor), and a
+     * second step() while those 2 are still busy/in-flight must demote 0 more from layer 0. */
+    TwoLayers t;
+    HeatParams hp;
+    hp.layer_floor_frac = 0.50f;
+    hp.moves_per_step = 8;
+    REQUIRE_EQ(t.build(4, 4, hp), RAD_OK);
+    for (int e = 0; e < 4; ++e) {
+        t.heat(0, e, 0.0f);
+        t.heat(1, e, 10.0f);
+        t.heat(1, 4 + e, 10.0f);
+    }
+    std::vector<Swap> sw1;
+    CHECK_OK(t.h.step(&sw1));
+    CHECK_EQ(sw1.size(), (size_t)2);
+    std::vector<Swap> sw2;
+    CHECK_OK(t.h.step(&sw2));
+    CHECK_EQ(sw2.size(), (size_t)0);
 }
 
 /* ================================================================== --expert-residency-save */
