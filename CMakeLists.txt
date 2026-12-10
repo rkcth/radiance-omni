@@ -143,9 +143,13 @@ if(RAD_ASAN AND RAD_TSAN)
   message(FATAL_ERROR "RAD_ASAN and RAD_TSAN cannot be combined; use a build directory for each.")
 endif()
 if(RAD_ASAN)
+  # -fdata-sections gives each global its own aligned section, avoiding a Clang 22 ASan+UBSan
+  # codegen bug that emits a global's label before .p2align in shared .rodata and aborts in
+  # __asan_register_globals.
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined>
                       $<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>
-                      $<$<COMPILE_LANGUAGE:CXX>:-fno-sanitize-recover=all>)
+                      $<$<COMPILE_LANGUAGE:CXX>:-fno-sanitize-recover=all>
+                      $<$<COMPILE_LANGUAGE:CXX>:-fdata-sections>)
   add_link_options(-fsanitize=address,undefined)
 endif()
 if(RAD_TSAN)
