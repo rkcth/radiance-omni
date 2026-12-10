@@ -91,9 +91,13 @@ rad_add_tool(rad-tune     rad_tune.cpp)
 # real tokenizer.json and chat template. It loads no plugin, and is not installed because it
 # compiles in test code (tests/gbnf_oracle.cpp, upstream's candidate walk) as its oracle.
 if(RAD_BUILD_TESTS)
-  add_executable(rad-gbnf-check rad_gbnf_check.cpp ${CMAKE_SOURCE_DIR}/tests/gbnf_oracle.cpp)
-  target_link_libraries(rad-gbnf-check PRIVATE rad_tool_shared rad_core)
-  target_include_directories(rad-gbnf-check PRIVATE ${CMAKE_SOURCE_DIR}/tests)
+  # Shared GBNF oracle (upstream candidate walk) compiled once for rad-gbnf-check, sample_test, gbnf_test.
+  add_library(rad_test_gbnf_oracle STATIC ${CMAKE_SOURCE_DIR}/tests/gbnf_oracle.cpp)
+  target_link_libraries(rad_test_gbnf_oracle PUBLIC rad_core)
+  target_include_directories(rad_test_gbnf_oracle PUBLIC ${CMAKE_SOURCE_DIR}/tests)
+
+  add_executable(rad-gbnf-check rad_gbnf_check.cpp)
+  target_link_libraries(rad-gbnf-check PRIVATE rad_test_gbnf_oracle rad_tool_shared rad_core)
   set_target_properties(rad-gbnf-check PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
 
@@ -125,13 +129,20 @@ install(TARGETS rad-info rad-convert rad-sidecar rad-kbench rad-tune rad-schemas
 # template, compared with the legacy parser in tests/legacy/. It shares that parser and the
 # differential harness with tests/chatparse_test, so it is built only with the tests.
 if(RAD_BUILD_TESTS)
-  # Its --request mode loads the architecture plugin for the model's declared reply format, so it
-  # is a plugin host like rad_add_tool's tools: the whole of rad_core, with its symbols exported.
-  # The legacy parser's sources are compiled in rather than linked as rad_legacy_toolparse, which
-  # links rad_core without that feature.
+  # Compile the legacy reply parser once and share the objects between rad-chatparse and rad_legacy_toolparse.
+  add_library(rad_legacy_toolparse_objs OBJECT
+              ${CMAKE_SOURCE_DIR}/tests/legacy/toolparse_legacy.cpp
+              ${CMAKE_SOURCE_DIR}/tests/legacy/chatdiff.cpp)
+  target_link_libraries(rad_legacy_toolparse_objs PRIVATE rad_vendor_llama rad_json rad_abi)
+  target_include_directories(rad_legacy_toolparse_objs PRIVATE
+                             ${CMAKE_SOURCE_DIR}/tests/legacy
+                             ${CMAKE_SOURCE_DIR}/core
+                             ${CMAKE_SOURCE_DIR}/abi
+                             ${CMAKE_SOURCE_DIR}/vendor
+                             ${CMAKE_BINARY_DIR}/rad_include)
+
   add_executable(rad-chatparse rad_chatparse.cpp chatparse_serve.cpp
-                               ${CMAKE_SOURCE_DIR}/tests/legacy/toolparse_legacy.cpp
-                               ${CMAKE_SOURCE_DIR}/tests/legacy/chatdiff.cpp)
+                               $<TARGET_OBJECTS:rad_legacy_toolparse_objs>)
   target_link_libraries(rad-chatparse PRIVATE rad_tool_shared "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>")
   target_include_directories(rad-chatparse PRIVATE ${CMAKE_SOURCE_DIR}/tests/legacy)
   set_target_properties(rad-chatparse PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
