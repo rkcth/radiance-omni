@@ -776,9 +776,7 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
         }
         const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
         const bool hi8 = !bf16 && a.q8_fed && a.q8_rot;
-        const char* gq_chk = a.cg() == RAD_I8_GROUP_WIDE ? "gated_had_quant_iq8r"
-                                                         : "gated_had_quant_i8g";
-        if (hi8 && rad_op_declared(b, gq_chk)) {
+        if (hi8 && rad_op_declared(b, "gated_had_quant_i8g")) {
             const rad_op cand = RAD_OP_OPT(b, "gated_had_quant_i8g",
                                            RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
                                                       RAD_INT("group", a.cg()), RAD_STR("dtype", g.dtype),
