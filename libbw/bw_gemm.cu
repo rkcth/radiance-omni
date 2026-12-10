@@ -383,6 +383,10 @@ extern "C" int bw_rad_gemm_init(const RadParam*, int, int, int, void** state) {
     return RAD_OK;
 }
 
+extern "C" void bw_rad_gemm_fini(void*) {
+    /* Process-global cuBLASLt handles live until process teardown; per-op state is nullptr. */
+}
+
 extern "C" int64_t bw_rad_gemm_scratch(const RadArgs*) {
     return static_cast<int64_t>(kLtWorkspaceBytes);
 }

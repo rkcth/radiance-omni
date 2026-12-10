@@ -3408,7 +3408,8 @@ void Engine::probe_arena_levels() {
         return;
     }
     int64_t lo = 1;
-    const int64_t rows_min = cfg_.effective_slot_seqs() * (1 + std::max(cfg_.n_spec, 0));
+    const int64_t per_seq = std::max<int64_t>(1 + std::max(cfg_.n_spec, 0), drafter_.block);
+    const int64_t rows_min = cfg_.effective_slot_seqs() * per_seq;
     while (lo < rows_min) lo <<= 1;
     lo = std::max<int64_t>(lo, 256);
     std::vector<int64_t> want;
@@ -4138,8 +4139,14 @@ int Engine::plan() {
         rad_dev_props(r->device, &props);
 
         /* Every pool is budgeted explicitly, with no profiling pass or utilisation fraction
-         * (spec §6). Pools refuses by name and amount rather than shrinking anything. */
-        int s = r->pools.configure(rc, props.vram_bytes);
+         * (spec §6). Pools refuses by name and amount rather than shrinking anything. Pause active
+         * GPU steps on this card around VMem allocation / dev_settle_maps so KFD never sends
+         * REMOVE_QUEUE mid-kernel on a co-resident model. */
+        int s = RAD_OK;
+        {
+            TpCardPause pause({ r->device });
+            s = r->pools.configure(rc, props.vram_bytes);
+        }
         RAD_INFO("pools:\n%s", r->pools.fit_report().c_str());
         if (s < 0) {
             report_pool_refusal(r->index, r->device, r->pools, rc);
@@ -7008,6 +7015,13 @@ int Engine::configure_kv() {
                 }
                 RAD_TRY(rad_dev_set(ranks_[0]->device));
                 if (!all) {
+                    /* Close any ranks that succeeded before the failed rank so rank 0's
+                     * `tierx.enabled()` does not remain true with unconfigured follower ranks. */
+                    for (auto& r : ranks_) {
+                        (void)rad_dev_set(r->device);
+                        r->tierx.close();
+                    }
+                    (void)rad_dev_set(ranks_[0]->device);
                     /* The mover is off but the bookkeeping stays: close() forgets the entry and
                      * snapshot sizes that session sizes are computed from, so re-configure with
                      * zero caps. */
@@ -7031,10 +7045,9 @@ int Engine::configure_kv() {
 
                     /* ---- disaggregated prefill (docs/DISAGG.md) ---- */
                     auto mix_into = [](uint64_t& h, const void* p, size_t n) {
-                        const uint8_t* b = static_cast<const uint8_t*>(p);
-                        for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+                        h = fnv1a64(p, n, h);
                     };
-                    uint64_t sig = 1469598103934665603ull;
+                    uint64_t sig = kFnv1a64Basis;
                     auto mix_i = [&](int64_t v) { mix_into(sig, &v, sizeof v); };
                     auto mix_d = [&](double v) { mix_into(sig, &v, sizeof v); };
                     auto mix_s = [&](const std::string& v) {
@@ -7348,7 +7361,7 @@ int Engine::configure_kv() {
                         }
                     }
 
-                    uint64_t c_sig = 1469598103934665603ull;
+                    uint64_t c_sig = kFnv1a64Basis;
                     auto mix_cs = [&](const std::string& v) {
                         mix_into(c_sig, v.data(), v.size());
                         const int64_t sep = -1;
@@ -7812,7 +7825,10 @@ int Engine::start() {
         d.profile_ops = cfg_.profile_ops;
         bind_kv_pools(r->program, [&](int32_t g) { return r->kv.plan(g); }, &d.kv);
         d.registry    = reg_.get();
-        RAD_TRY(r->ctx.init(d));
+        {
+            TpCardPause pause({ r->device });
+            RAD_TRY(r->ctx.init(d));
+        }
 
         /* The mover orders every transfer against the kernels reading its slot via an event on the
          * compute stream (Mover::record_gate), which exists only after Ctx::init. Bound even for a
@@ -8132,6 +8148,7 @@ int Engine::start() {
             const int64_t tb = std::max<int64_t>(k0.flex_token_bytes(), 1);
             int64_t to = std::max<int64_t>(0, std::min(tokens, cur - ((int64_t)256 << 20) / tb));
             const std::vector<int> cards = rank_devices();
+            if (tp_step_lock_held()) return RAD_E_FULL;
             if (!broker_->flex_grow(cards, (cur - to) * tb)) {
                 to = tokens;
                 if (!broker_->flex_grow(cards, (cur - to) * tb)) {
@@ -8140,6 +8157,7 @@ int Engine::start() {
                 }
             }
             struct Landed { VramBroker* b; ~Landed() { b->flex_done(); } } landed{ broker_ };
+            TpCardPause pause(cards);
             for (auto& r : ranks_) {
                 int status = rad_dev_set(r->device);
                 if (status >= 0) status = r->kv.flex_back(cur, to);
@@ -8151,7 +8169,7 @@ int Engine::start() {
                     return status;
                 }
             }
-            for (size_t i = 1; i < ranks_.size(); ++i) (void)ranks_[i]->kv.set_loan(tokens);
+            for (auto& r : ranks_) (void)r->kv.set_loan(to);
             (void)rad_dev_set(ranks_[0]->device);
             return RAD_OK;
         });
@@ -8163,7 +8181,7 @@ int Engine::start() {
         rad_dev_alloc_totals(RAD_MEM_DEVICE, &dev_bytes, &dev_count);
         int64_t pooled = 0;
         for (auto& r : ranks_)
-            pooled += r->pools.weights().bytes() + r->pools.kv().bytes();
+            pooled += r->pools.weights().committed() + r->pools.kv().committed();
         RAD_INFO("device allocations: %lld totalling %s, of which %s is the two pools -- the rest "
                  "is the activation arena and the step staging. Anything on the card past this is "
                  "the driver or a kernel plugin's own hipMalloc, which this cannot see.",

@@ -1185,7 +1185,7 @@ BW_AR_RMSNORM_CONSTRAINTS(cArRms8Host, 8, 0);
     name_, op_, fam_, doc_, "any", "bf16,f16,f32",                                                                \
     RAD_DOMAIN_DEVICE, prio_,                                                                                     \
     ARR(c_), nullptr, 0, nullptr,                                                                                 \
-    init_, nullptr, fn_, scratch_, lay_, relay_,                                                                  \
+    init_, (init_) ? bw_rad_gemm_fini : nullptr, fn_, scratch_, lay_, relay_,                                     \
     sh_, unlay_, nullptr, caps_                                                                                   \
 }
 

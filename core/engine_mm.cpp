@@ -215,6 +215,10 @@ int Engine::run_encodes() {
     if (!parts.empty()) {
         const RadBatch* b = sched_.build_encoder(parts, enc_step_++, enc);
         if (!b) return RAD_E_STATE;
+        /* Hold the per-card step gate across encoder passes (exclusive for TP>=2, shared for
+         * TP=1) so TpCardPause waits for encoder GPU work to drain before remapping VMem. */
+        const std::vector<int> tp_cards = rank_devices();
+        TpStepLock tp_lock(tp_cards, !tp_cards.empty());
         RAD_TRY(prepare_release(b));
         /* Diagnostic: RADIANCE_DEBUG_MM_DUMP also writes the card's pixel staging exactly
          * as the pass reads it, so a bad upload is visible without a host probe. */
@@ -250,7 +254,7 @@ int Engine::run_encodes() {
         barrier_->arrive_and_wait();
         barrier_->arrive_and_wait();
         auto finish_copies = [&](int first_error) {
-            /* Never release a request's destinations while GPU work from this pass can
+            /* Never release a request's destinations or tp_lock while GPU work from this pass can
              * still be running, even after an error. */
             int fence_error = RAD_OK;
             for (auto& rk : ranks_) {

@@ -81,6 +81,7 @@ int bw_rad_attn_paged (const RadArgs*, RadStream);
 
 /* Dense GEMM & logits (bw_gemm.cu) */
 int      bw_rad_gemm_init      (const RadParam*, int, int, int, void**);
+void     bw_rad_gemm_fini      (void*);
 int64_t  bw_rad_gemm_scratch   (const RadArgs*);
 int      bw_rad_gemm_nt        (const RadArgs*, RadStream);
 int      bw_rad_logits_gemm    (const RadArgs*, RadStream);

@@ -142,7 +142,7 @@ std::shared_ptr<const Vocab> make_qwen4_like_vocab(bool special_think_close) {
     vb.unk = 0;
     vb.tokens = { "<unk>", "<|im_start|>", "<|im_end|>", "<think>", "</think>" };
     vb.types  = { RAD_TT_UNKNOWN, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL,
-                  special_think_close ? RAD_TT_CONTROL : RAD_TT_NORMAL };
+                  static_cast<uint8_t>(special_think_close ? RAD_TT_CONTROL : RAD_TT_NORMAL) };
     if (!special_think_close) {
         vb.tokens[4] = "<|unused|>";
         vb.types[4]  = RAD_TT_CONTROL;

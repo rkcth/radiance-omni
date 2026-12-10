@@ -175,4 +175,35 @@ ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, in
                                   int64_t bytes, int64_t ar_bytes, int32_t ar_hops,
                                   int64_t mem_bw, const char* bw_src, bool peer, int n_spec);
 
+/* Multi-engine per-card step gate (engine.cpp): concurrent TP=1 engines take a shared lock while
+ * TP>=2 engines lock exclusively (preventing AB-BA CU-occupancy all-reduce deadlocks). VMem/pool
+ * remaps take TpCardPause (writer-preferring exclusive lock) so KFD never sends REMOVE_QUEUE
+ * mid-kernel on a co-resident model. */
+struct CardGate;
+void tp_gate_add(const std::vector<int>& cards);
+void tp_gate_remove(const std::vector<int>& cards);
+bool tp_gate_contended(const std::vector<int>& cards);
+bool tp_step_lock_held();
+struct TpGateActive {
+    std::vector<int> cards;
+    explicit TpGateActive(std::vector<int> c) : cards(std::move(c)) { tp_gate_add(cards); }
+    ~TpGateActive() { tp_gate_remove(cards); }
+};
+struct TpStepLock {
+    std::vector<CardGate*> gates;
+    bool exclusive = false;
+    TpStepLock(const std::vector<int>& cards, bool acquire);
+    TpStepLock(const TpStepLock&) = delete;
+    TpStepLock& operator=(const TpStepLock&) = delete;
+    ~TpStepLock();
+};
+struct TpCardPause {
+    std::vector<int> cards;
+    std::vector<CardGate*> gates;
+    explicit TpCardPause(const std::vector<int>& c);
+    TpCardPause(const TpCardPause&) = delete;
+    TpCardPause& operator=(const TpCardPause&) = delete;
+    ~TpCardPause();
+};
+
 }  /* namespace rad */
