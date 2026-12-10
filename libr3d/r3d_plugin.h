@@ -158,6 +158,7 @@ int r3d_rad_gemm_nt_f16_m16  (const RadArgs* a, RadStream s);
  * codes are read in the container's order; the layout and relayout hooks present the
  * (scale, zero) pair as the rad.planes joined operand, the rule's own form. --- */
 int r3d_rad_gemm_nt_q_w4a16_m64 (const RadArgs* a, RadStream s);
+int64_t r3d_scratch_gemm_nt_q_wa16_m64(const RadArgs* a);
 int r3d_layout_gemm_nt_q_w4a16 (const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                                 const int* sel, const RadTensor* pl, int n, RadLayout* out);
 int r3d_relayout_gemm_nt_q_w4a16(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
