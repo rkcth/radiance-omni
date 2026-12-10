@@ -411,12 +411,15 @@ int check_template_json(const Json& msg, const std::string& role, ApiError* err)
  * takes any value. */
 bool sampler_value_ok(const char* field, double v, std::string* why);
 
+class DocReader;   /* documents.h */
+
 struct OaiDeps {
     ITokenizer*       tok = nullptr;
     IChatTemplate*    chat = nullptr;
     IGrammarCompiler* grammar = nullptr;
     IMultimodal*      mm = nullptr;
     IEmbedder*        embed = nullptr;
+    DocReader*        docs = nullptr;   /* file parts; null refuses them */
 };
 
 /* The request-key policy (oai.cpp, key vetting) as lists, so a test can cover every key. */
@@ -428,6 +431,12 @@ struct KeyPolicy {
 KeyPolicy request_key_policy();
 
 /* Parse. `body` is the raw request body; a malformed body is a 400 that says where. */
+/* Decode a base64 string or base64 data: URL; when require_data_url is true, only data: URLs. */
+int decode_base64_or_data_url(const std::string& s, const std::string& field,
+                              std::vector<uint8_t>* out, ApiError* err,
+                              bool require_data_url = false);
+bool member_str(const json& o, const char* k, const char* param, std::string* out, ApiError* err);
+
 int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
                        OaiRequest* out, ApiError* err);
 /* Where a chat prompt's history ends in its tokens: the length of the rendered prompt less its

@@ -1,5 +1,6 @@
 #include "oai.h"
 #include "cvec.h"
+#include "documents.h"
 #include "http.h"
 #include "ttc.h"
 #include "json_partial.h"
@@ -545,6 +546,7 @@ bool get_str(const json& b, const char* k, std::string* out, ApiError* err) {
 /* A string member of a nested object (a message, a content block, a tool): absent or null leaves
  * `*out` unchanged, any other type is refused under `param`. Used instead of json::value(),
  * which throws on a type mismatch and would surface as a 500. */
+}  /* namespace */
 bool member_str(const json& o, const char* k, const char* param, std::string* out, ApiError* err) {
     auto it = o.find(k);
     if (it == o.end() || it->is_null()) return true;
@@ -552,6 +554,7 @@ bool member_str(const json& o, const char* k, const char* param, std::string* ou
     *out = it->get<std::string>();
     return true;
 }
+namespace {
 /* A conversation's label for /sessions: at most 128 bytes, cut at a UTF-8 character boundary
  * because the label is serialised into JSON. Control bytes are dropped at the door: the label
  * is logged on release and shown on the dashboard, and an embedded ESC sequence would drive
@@ -1833,28 +1836,41 @@ static int compile_grammar(const OaiDeps& d, OaiRequest* r, const char* param, A
 
 /* Only `data:` URLs are accepted: fetching arbitrary http(s) URLs would make the server an SSRF
  * proxy into everything the deployment can reach. */
-int decode_media_url(const std::string& url, const std::string& field,
-                     std::vector<uint8_t>* out, ApiError* err) {
-    if (!url.starts_with("data:")) {
+int decode_base64_or_data_url(const std::string& s, const std::string& field,
+                              std::vector<uint8_t>* out, ApiError* err,
+                              bool require_data_url) {
+    if (s.starts_with("data:")) {
+        const size_t comma = s.find(',');
+        if (comma == std::string::npos) {
+            *err = err_bad(field, "malformed data: URL");
+            return RAD_E_INVAL;
+        }
+        const std::string meta = s.substr(5, comma - 5);
+        if (meta.find("base64") == std::string::npos) {
+            *err = err_bad(field, "data: URL must be base64 encoded");
+            return RAD_E_INVAL;
+        }
+        if (!base64_decode(s.substr(comma + 1), out)) {
+            *err = err_bad(field, "invalid base64");
+            return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    }
+    if (require_data_url) {
         *err = err_bad(field, "only data: URLs are accepted; the server does not fetch remote URLs "
                               "on a request's behalf");
         return RAD_E_INVAL;
     }
-    size_t comma = url.find(',');
-    if (comma == std::string::npos) {
-        *err = err_bad(field, "malformed data: URL");
-        return RAD_E_INVAL;
-    }
-    const std::string meta = url.substr(5, comma - 5);
-    if (meta.find("base64") == std::string::npos) {
-        *err = err_bad(field, "data: URL must be base64 encoded");
-        return RAD_E_INVAL;
-    }
-    if (!base64_decode(url.substr(comma + 1), out)) {
+    if (!base64_decode(s, out)) {
         *err = err_bad(field, "invalid base64");
         return RAD_E_INVAL;
     }
     return RAD_OK;
+}
+
+int decode_media_url(const std::string& url, const std::string& field,
+                     std::vector<uint8_t>* out, ApiError* err) {
+    return decode_base64_or_data_url(url, field, out, err, true);
 }
 
 /* The deepest bracket nesting in a JSON text, counted without parsing (brackets outside string
@@ -2064,6 +2080,11 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
     if (!messages.is_array()) { *err = err_bad("messages", "expected an array"); return RAD_E_INVAL; }
     if (messages.empty()) { *err = err_bad("messages", "must not be empty"); return RAD_E_INVAL; }
 
+    /* Files (documents.h): a page's picture goes in only where a picture part would. */
+    const bool doc_pictures = lim.allow_image && d.mm && d.mm->accepts(MediaKind::Image);
+    int64_t doc_pages_left = d.docs ? d.docs->options().max_pages : 0;
+    int n_docs = 0;
+
     for (auto& msg : messages) {
         if (!msg.is_object()) { *err = err_bad("messages[]", "expected an object"); return RAD_E_INVAL; }
         std::string role;
@@ -2094,7 +2115,11 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
             return RAD_E_INVAL;
         }
 
-        for (auto& part : *cit) {
+        /* A file part becomes several parts (documents.h); they are spliced in after the walk, so
+         * its indices stay put, and its pictures' bytes join `media` in order as it goes. */
+        std::vector<std::pair<size_t, json>> docs;
+        for (size_t pi = 0; pi < cit->size(); ++pi) {
+            json& part = cit->at(pi);
             std::string type;
             auto tit = part.find("type");
             if (tit == part.end() || !tit->is_string()) {
@@ -2102,6 +2127,14 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
                 return RAD_E_INVAL;
             }
             type = tit->get<std::string>();
+
+            if (is_document_part(type)) {
+                json rep = json::array();
+                RAD_TRY(expand_document(part, type, "messages[].content[]", d.docs, doc_pictures,
+                                        &doc_pages_left, &n_docs, &rep, media, err));
+                docs.emplace_back(pi, std::move(rep));
+                continue;
+            }
 
             if (type == "text" || type == "input_text" || type == "output_text") {
                 if (!part.contains("text") || !part.at("text").is_string()) {
@@ -2137,6 +2170,19 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
             *err = err_bad("messages[].content[].type",
                            "unsupported content part type \"" + type + "\"");
             return RAD_E_INVAL;
+        }
+        if (!docs.empty()) {
+            json spliced = json::array();
+            size_t next = 0;
+            for (size_t pi = 0; pi < cit->size(); ++pi) {
+                if (next < docs.size() && docs[next].first == pi) {
+                    for (json& p : docs[next].second) spliced.push_back(std::move(p));
+                    ++next;
+                } else {
+                    spliced.push_back(std::move(cit->at(pi)));
+                }
+            }
+            *cit = std::move(spliced);
         }
     }
     /* Beside media, text that spells the marker would be taken for a media part's place in the
@@ -4960,6 +5006,85 @@ int anthropic_image(const json& block, const std::string& at, json* out, ApiErro
     return RAD_OK;
 }
 
+/* A document block as chat parts appended to `parts`: a base64 or text source becomes the chat
+ * path's file part (documents.h), titled by `title`, after its `context` as text; a content
+ * source's own text and image blocks go in as they are. URL and Files-API sources would need a
+ * fetch, and citations a reply format this server does not write, so both are refused. */
+int anthropic_document(const json& block, const std::string& at, json* parts, ApiError* err) {
+    auto cit = block.find("citations");
+    if (cit != block.end() && !cit->is_null()) {
+        if (!cit->is_object()) {
+            *err = err_bad(at + ".citations", "expected an object");
+            return RAD_E_INVAL;
+        }
+        bool cit_on = false;
+        if (!get_bool(*cit, "enabled", &cit_on, err)) return RAD_E_INVAL;
+        if (cit_on) {
+            *err = err_unsupported(at + ".citations", "citations are not served");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+    auto sit = block.find("source");
+    if (sit == block.end() || !sit->is_object()) {
+        *err = err_bad(at + ".source", "expected an object");
+        return RAD_E_INVAL;
+    }
+    const json& src = *sit;
+    std::string type;
+    if (!member_str(src, "type", (at + ".source.type").c_str(), &type, err)) return RAD_E_INVAL;
+    if (block.contains("context") && block.at("context").is_string())
+        parts->push_back(json{ { "type", "text" }, { "text", block.at("context") } });
+    json file = json::object();
+    if (block.contains("title") && block.at("title").is_string()) file["filename"] = block.at("title");
+    if (type == "base64") {
+        std::string media = "application/pdf", data;
+        if (!member_str(src, "media_type", (at + ".source.media_type").c_str(), &media, err) ||
+            !member_str(src, "data", (at + ".source.data").c_str(), &data, err))
+            return RAD_E_INVAL;
+        file["file_data"] = "data:" + media + ";base64," + data;
+    } else if (type == "text") {
+        std::string data;
+        if (!member_str(src, "data", (at + ".source.data").c_str(), &data, err)) return RAD_E_INVAL;
+        file["text"] = data;
+    } else if (type == "content") {
+        const json c = src.contains("content") ? src.at("content") : json();
+        if (c.is_string()) {
+            parts->push_back(json{ { "type", "text" }, { "text", c } });
+            return RAD_OK;
+        }
+        if (!c.is_array()) {
+            *err = err_bad(at + ".source.content", "expected a string or content blocks");
+            return RAD_E_INVAL;
+        }
+        for (const json& b : c) {
+            std::string bt;
+            if (!b.is_object() || !member_str(b, "type", (at + ".source.content[].type").c_str(), &bt, err))
+                return RAD_E_INVAL;
+            if (bt == "text") {
+                std::string t;
+                if (!member_str(b, "text", (at + ".source.content[].text").c_str(), &t, err))
+                    return RAD_E_INVAL;
+                parts->push_back(json{ { "type", "text" }, { "text", t } });
+            } else if (bt == "image") {
+                json part;
+                RAD_TRY(anthropic_image(b, at + ".source.content[]", &part, err));
+                parts->push_back(std::move(part));
+            } else {
+                *err = err_unsupported(at + ".source.content[].type",
+                                       "a block of type \"" + bt + "\" is not served");
+                return RAD_E_UNSUPPORTED;
+            }
+        }
+        return RAD_OK;
+    } else {
+        *err = err_unsupported(at + ".source.type", "a document source of type \"" + type +
+                                                        "\" is not served; send the file as base64");
+        return RAD_E_UNSUPPORTED;
+    }
+    parts->push_back(json{ { "type", "file" }, { "file", std::move(file) } });
+    return RAD_OK;
+}
+
 /* The top-level fields of a Messages request. Anthropic's API refuses a field it does not
  * define, and its clients send beta fields that change what the request means (a `thread`
  * continuation sends only the tail of the conversation), so a field outside these lists is
@@ -5360,6 +5485,8 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
                 json part;
                 RAD_TRY(anthropic_image(blk, "messages[].content[]", &part, err));
                 parts.push_back(std::move(part));
+            } else if (type == "document") {
+                RAD_TRY(anthropic_document(blk, "messages[].content[]", &parts, err));
             } else if (type == "thinking") {
                 std::string t;
                 if (!member_str(blk, "thinking", "messages[].content[].thinking", &t, err))
@@ -5810,6 +5937,11 @@ int responses_part(const json& p, json* out, ApiError* err) {
         else if (u.is_object() && !member_str(u, "url", "input[].content[].image_url.url", &url, err))
             return RAD_E_INVAL;
         *out = json{ { "type", "image_url" }, { "image_url", { { "url", url } } } };
+        return RAD_OK;
+    }
+    /* A file goes on as it is; the chat path reads it (documents.h). */
+    if (type == "input_file") {
+        *out = p;
         return RAD_OK;
     }
     *err = err_unsupported("input[].content[].type",

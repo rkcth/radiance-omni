@@ -819,6 +819,13 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
 #endif
         { "--lpm-sibling-window", { "16" } },
         { "--msg-boundary-ckpt", { "on" } },
+        { "--document-layers", { "text" } },
+        { "--document-text-order", { "stream" } },
+        { "--document-max-pages", { "50" } },
+        { "--document-max-mib", { "25" } },
+        { "--document-page-tokens", { "1024" } },
+        { "--document-timeout", { "30" } },
+        { "--document-cache-mib", { "256" } },
     };
     return v;
 }
