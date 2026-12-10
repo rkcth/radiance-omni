@@ -56,8 +56,11 @@ models:
     max-in-flight: 8      # per-model concurrency override
     max-num-seqs: 16
     max-model-len: 131072
-    # plugin-options:     # per-model plugin options (run `rad-info --plugins` for declared keys)
-    #   my_plugin: { example-key: "value" }
+    metadata:             # your own notes, on the model's card as-is
+      display_name: Qwen 3.8 27B
+      tags: [chat, coding]
+    plugin-options:       # settings plugins declare (docs/GUIDE.md); over a top-level plugin-options
+      exl3i: { int8-verify: "on" }
 
   minicpm:
     model: /models/minicpm5-2b-iq8r.rad
@@ -73,12 +76,21 @@ groups:
     exclusive: [qwen-27b, video-gen]  # never resident at the same time
 ```
 
+An optional `capabilities:` mapping on a model supplies static fields to `/v1/models` and `/v1/models/{id}` before the model has opened. Use the same capability names as a loaded card, for example `capabilities: {video_generation: true, video_fps_num: 24, video_fps_den: 1}`. Omit limits you cannot verify. Once the model opens, the server's capabilities take precedence and stay available after parking or unloading. Reading a card never loads the model.
+
+With `server.capabilities-cache: FILE`, each model's capabilities from its last open are written to that file and describe its cold card after a restart, below a declared `capabilities:` mapping. An entry is used only while the model's configuration, cards and file size and modification time are unchanged, so a model needs one load after it is added or changed. Put the file on storage that outlives the process.
+
+A generator that is not open answers `GET /v1/loras` from its configuration without loading: the `.safetensors` files under its `lora-dir` and the adapters `lora:` names. It counts as a generator once its capabilities are known, declared or from an earlier open; adapters loaded or unloaded at runtime show once it opens.
+
+A `<stem>.metadata.json` beside an adapter's `<stem>.safetensors`, the file ComfyUI-Lora-Manager keeps, appears untouched as that adapter's `metadata` in `GET /v1/loras`, open or not, for example `{"id": "style/ink", "object": "lora", "metadata": {...}}`. Radiance does not read its keys. The file is read on each listing; one that is missing, over 1 MiB or not a JSON object leaves `metadata` out, and the last two are logged.
+
 ### Key Fleet Features
 
 - **Virtual Pool IDs (`pool:`):** Tag multiple models with the same `pool: <name>`. A client requesting `"model": "pool:<name>"` is routed to whichever pool member is currently resident (avoiding unnecessary swaps), or loads the highest-priority member if none is loaded.
 - **Swap Hold (`scheduler.swap-hold`):** Prevents thrashing under mixed traffic by holding a model resident for at least `swap-hold` after serving a request before evicting it for another model.
 - **Live Concurrency Caps (`max-in-flight`):** Set globally under `scheduler.max-in-flight`, per model under `models.<id>.max-in-flight`, or updated live at runtime via `POST /admin/max-in-flight` and `POST /admin/models/:name/max-in-flight`.
 - **Two Models on One Card:** Possible whenever the sum of fixed footprints fits in VRAM (`gpu-headroom-mib` respected) and `flex: true` is enabled so KV pools share the remaining card memory.
+- **Model Metadata (`metadata:`):** A mapping of your own keys on a model or virtual id, with any YAML values (scalars, lists, mappings). Its `/v1/models` cards, and its aliases' cards, carry it as a top-level `metadata` object, cold, parked or resident alike, so a client can keep display names and hints in the fleet file. Radiance never reads it, a change applies on reload without touching the engine, and it cannot be a default.
 
 ---
 
@@ -90,6 +102,9 @@ All fleet admin endpoints require loopback access or a valid API key:
 |---|---|
 | `GET /admin/fleet` | Inspect fleet state, resident/parked models, card ledger and queue depths |
 | `POST /admin/reload` | Hot-reload `radiance.yaml` (same as `SIGHUP`) |
+| `POST /admin/reload/check` | Validate a candidate `radiance.yaml`, sent as the request body, with reload's checks against the running fleet; writes nothing and changes nothing. `200 {"models": [ids], "virtual": [names]}`, or `400` with the reason reload would refuse it. Like `--check`, it does not open model files |
+| `POST /admin/max-in-flight` | Set live global concurrency cap (`{"max_in_flight": N}`, `0` clears) |
+| `POST /admin/prefix-cache/save` | Dump resident prefix cache and checkpoints to disk on demand |
 | `POST /admin/models/:name/load` | Explicitly load a model |
 | `POST /admin/models/:name/park` | Park a resident model |
 | `POST /admin/models/:name/unload` | Unload a model and free its resources |

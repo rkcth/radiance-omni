@@ -11,6 +11,7 @@ Its HTTP and WebSocket API serves OpenAI-compatible (`/v1/chat/completions`, `/v
 1. **Multi-Vendor GPU Support (AMD + Native NVIDIA Blackwell `sm_120` + CPU)**
    - **AMD RDNA4** (`gfx1200`, `gfx1201`, `gfx12-generic`): `libr4d`, plus `plugin/exl3i` (EXL3-V3 trellis linears) and `plugin/glm`.
    - **AMD RDNA3 / 3.5** (`gfx11xx`, `gfx11-generic`, Strix Halo `gfx1151`): `libhalo` (WMMA) and `libr3d`.
+   - **AMD RDNA2 / Vega 20 / CDNA1** (`gfx103x`, `gfx906`, `gfx908`): `libr2d`, `libv20`, and `libcdna` (opt-in via `RAD_GPU_TARGETS`), backed by `libgeneric` shared GPU fallback kernels.
    - **NVIDIA Blackwell (`sm_120` / `sm_120-virtual`)**: Native CUDA device backend (`core/device/cuda_device.cpp`) and Phase-1 `libbw` kernel plugin (`cuBLASLt`, paged FlashAttention-style kernels, full HATS/CAST v3+ steering ops, Ripple `lerp_sigmoid`) compiled with `CMAKE_CUDA_ARCHITECTURES="120;120-virtual"` and dynamic `cudaMemGetInfo` budgeting — verified **40/40 PASS** on live **NVIDIA RTX PRO 6000 (96 GB, GB202)** and engineered with zero >16 GB assumptions for consumer **NVIDIA RTX 5070 Ti (16 GB GDDR7, GB203)**.
    - **CPU (x86-64)**: `libavx` (AVX-512 / AVX2+FMA / AVX / scalar) and `libref` serve models without a GPU.
 
