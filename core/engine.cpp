@@ -478,7 +478,7 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
         srv_->end_streams(false);
         if (!gone) {
             *why = "responses still held a minute after they were ended";
-            front_->attach(name, front_aliases_, srv_);
+            front_->attach(name, front_aliases_copy(), srv_);
             return RAD_E_STATE;
         }
     }
@@ -492,7 +492,7 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
     }
     if (!hold_ack_.load(std::memory_order_acquire)) {
         hold_release();
-        front_->attach(name, front_aliases_, srv_);
+        front_->attach(name, front_aliases_copy(), srv_);
         const int status = hold_status_.load(std::memory_order_acquire);
         *why = status < 0 ? "the device streams did not drain; memory remains resident"
                           : "the step loop did not come to rest";
@@ -512,7 +512,7 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
         (void)xflex_settle();
         *why = std::string(operation) + "; memory remains owned";
         hold_release();
-        front_->attach(name, front_aliases_, srv_);
+        front_->attach(name, front_aliases_copy(), srv_);
         return status;
     };
     std::vector<std::pair<const void*, int64_t>> spare;
@@ -564,7 +564,7 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
             fatal("model %s: paging rollback failed; refusing to resume with missing weights or backing",
                   name.c_str());
         hold_release();
-        front_->attach(name, front_aliases_, srv_);
+        front_->attach(name, front_aliases_copy(), srv_);
         return rc;
     }
     parked_.store(true, std::memory_order_release);
@@ -1003,7 +1003,7 @@ int Engine::unpark_with(std::string* why, int64_t* left) {
     hold_release();
     while (hold_ack_.load(std::memory_order_acquire) && !stopping_.load())
         std::this_thread::sleep_for(std::chrono::microseconds(100));
-    front_->attach(cfg_.served_model_name, front_aliases_, srv_);
+    front_->attach(cfg_.served_model_name, front_aliases_copy(), srv_);
     return RAD_OK;
 }
 
@@ -8475,7 +8475,7 @@ int Engine::run_server() {
             for (const auto& [name, weight] : choices) uses.push_back({name, weight});
             return gen_lora_validate(uses, err);
         };
-        o.gen_lora_names = [this] { return gen_lora_names(); };
+        o.gen_loras = [this] { return gen_loras(); };
         o.lora_load = [this](const std::string& n, const std::string& d, std::string* e) {
             return lora_load(n, d, e);
         };
@@ -9263,7 +9263,7 @@ int Engine::run_server() {
     /* With slots the upload that woke this model runs as soon as the front opens, and writes only
      * while the engine is serving. */
     if (cvec_slots_) serving_.store(true, std::memory_order_release);
-    front_->attach(cfg_.served_model_name, front_aliases_, &srv);
+    front_->attach(cfg_.served_model_name, front_aliases_copy(), &srv);
     serving_.store(true, std::memory_order_release);
     RAD_INFO("model %s: ready", cfg_.served_model_name.c_str());
     while (!front_->stopping() && !stop_requested_.load(std::memory_order_acquire)) {

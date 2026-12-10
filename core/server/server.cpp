@@ -6,6 +6,7 @@
 #include "clef.h"
 #include "front.h"
 #include "laya.h"
+#include "lora/library.h"
 #include "mica.h"
 #include "rad_laya.h"
 #include "json_partial.h"
@@ -891,7 +892,10 @@ std::shared_ptr<KVParcel> Server::handoff_prefill(const OaiRequest& r, size_t p,
         return nullptr;
 
     std::vector<Front::PartnerCandidate> cands;
-    deps_.front->partner_candidates(h.prefill_model, &cands);
+    auto cancel_wait = [this, gone]() -> bool {
+        return stopping_.load(std::memory_order_acquire) || (gone && *gone && (*gone)());
+    };
+    deps_.front->partner_candidates(h.prefill_model, &cands, cancel_wait);
     cands.erase(std::remove_if(cands.begin(), cands.end(), [&](const Front::PartnerCandidate& c) {
         return !c.server || c.server == this || !c.server->deps_.handoff.take ||
                !c.server->deps_.sched;
@@ -1006,12 +1010,14 @@ std::shared_ptr<KVParcel> Server::handoff_prefill(const OaiRequest& r, size_t p,
     sink.id = id;
     bool cancelled = false;
     while (!sink.done()) {
-        if (!cancelled && (stopping_.load() || (gone && *gone && (*gone)()))) {
+        if (!cancelled && (stopping_.load() || pre->stopping_.load() ||
+                           (gone && *gone && (*gone)()))) {
             cancelled = true;
             sink.request_cancel();
             pre->deps_.sched->cancel(id);
         }
-        (void)sink.wait();
+        if (cancelled) (void)sink.wait_done();
+        else           (void)sink.wait();
     }
     pre->deps_.sched->reap(id);
     if (parcel->state.load(std::memory_order_acquire) != KVParcel::Ready) {
@@ -4925,17 +4931,16 @@ HttpResponse Server::handle_validate_loras(const HttpRequest& req) {
 
 /* A generator's adapter files: what `loras` and <lora:...> tags may name. */
 HttpResponse Server::handle_loras(const HttpRequest& req) {
-    if (!opt_.gen_lora_names) {
+    if (!opt_.gen_loras) {
         ApiError e;
         e.status = 404;
         e.type = "not_found_error";
         e.message = "this server takes no adapters in image or video requests (--lora, --lora-dir)";
         return error_response(e, req.peer);
     }
-    json data = json::array();
-    for (const std::string& n : opt_.gen_lora_names()) data.push_back({ { "id", n }, { "object", "lora" } });
     metrics_.observe_http(200);
-    return HttpResponse::json_body(200, json_dump(json{ { "object", "list" }, { "data", std::move(data) } }));
+    return HttpResponse::json_body(
+        200, json_dump(json{ { "object", "list" }, { "data", lora::listing(opt_.gen_loras()) } }));
 }
 
 /* Runtime LoRA admin, vLLM's routes and bodies: {"lora_name", "lora_path"} to load, {"lora_name"}

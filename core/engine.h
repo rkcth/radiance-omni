@@ -110,7 +110,15 @@ public:
      * serve(). */
     void set_front(server::Front* front, std::vector<std::string> aliases) {
         front_ = front;
+        set_front_aliases(std::move(aliases));
+    }
+    void set_front_aliases(std::vector<std::string> aliases) {
+        std::lock_guard<std::mutex> lk(front_aliases_mu_);
         front_aliases_ = std::move(aliases);
+    }
+    std::vector<std::string> front_aliases_copy() const {
+        std::lock_guard<std::mutex> lk(front_aliases_mu_);
+        return front_aliases_;
     }
     /* Ends serve() behind a front: the model stops taking requests, its in-flight responses are
      * waited for, and serve() returns. Safe from any thread. */
@@ -498,7 +506,7 @@ public:
      * a structural rank bound above capacity fail; an uncached acquire may wait for its CPU work. */
     int gen_lora_validate(const std::vector<LoraUse>& uses, std::string* err);
     /* The adapter files a generator request may name: --lora's and those under --lora-dir. */
-    std::vector<std::string> gen_lora_names() const;
+    std::map<std::string, std::string> gen_loras() const; // Adapter name to file.
     /* Test hook: advance the step-loop epoch when serve() is not running so slot cooling completes. */
     void test_advance_lora_epoch(uint64_t n = lora::kSlotCoolRounds) {
         lora_epoch_.fetch_add(n, std::memory_order_acq_rel);
@@ -692,6 +700,7 @@ private:
      * by fail_loop(); read by the server watcher to stop HTTP and by serve() to return it. */
     std::atomic<int>              loop_status_{RAD_OK};
     server::Front*                front_ = nullptr;
+    mutable std::mutex            front_aliases_mu_;
     std::vector<std::string>      front_aliases_;
     std::atomic<bool>             stop_requested_{false};
     /* How long a stop lets responses already handed out finish before the server ends them. */
