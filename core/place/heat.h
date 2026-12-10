@@ -341,8 +341,10 @@ private:
      * would strip low-numbered layers first. Ties take the victim from the layer holding the most
      * and promote into the layer holding the fewest. */
     std::vector<int32_t> res_count_;
-    /* Per (class, layer) movable residents and class totals for `layer_floor_frac`. */
+    /* Per (class, layer) movable residents, busy residents (in-flight demotions), and class totals
+     * for `layer_floor_frac`. */
     std::vector<int32_t> cls_layer_res_;
+    std::vector<int32_t> cls_layer_busy_res_;
     std::vector<int32_t> cls_total_res_;
     std::vector<int32_t> cls_active_layers_;
     bool layer_can_demote(int32_t c, int32_t l) const {
@@ -351,7 +353,8 @@ private:
         if (active < 2) return true;
         const int32_t floor = (int32_t)((float)cls_total_res_[(size_t)c] *
                                         params_.layer_floor_frac / (float)active);
-        return cls_layer_res_[(size_t)c * (size_t)n_layer_ + (size_t)l] > floor;
+        const size_t idx = (size_t)c * (size_t)n_layer_ + (size_t)l;
+        return (cls_layer_res_[idx] - cls_layer_busy_res_[idx]) > floor;
     }
     /* A swap stays inside one slab class: each half uses a slot of its own class, so a pair across
      * classes would drain one class's spare slots into the other's until promotions starve. A rank
