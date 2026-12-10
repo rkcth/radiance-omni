@@ -353,7 +353,7 @@ rad_add_test_suite(rad_suite_legacy TESTS ${RAD_SUITE_LEGACY_TESTS} EXTRA_LIBS r
 rad_add_test_suite(rad_suite_tools  TESTS ${RAD_SUITE_TOOLS_TESTS}  EXTRA_LIBS rad_tool_shared)
 rad_add_test_suite(rad_suite_tokref TESTS ${RAD_SUITE_TOKREF_TESTS} EXTRA_LIBS rad_tokref)
 rad_add_test_suite(rad_suite_gbnf   TESTS ${RAD_SUITE_GBNF_TESTS}   EXTRA_LIBS rad_test_gbnf_oracle)
-target_compile_definitions(rad_suite_gbnf PRIVATE RAD_GBNF_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data/gbnf")
+target_compile_definitions(rad_suite_gbnf PRIVATE RAD_GBNF_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data/chat")
 rad_add_test_suite(rad_suite_r4d_host
   TESTS ${RAD_SUITE_R4D_HOST_TESTS}
   EXTRA_SRCS ${CMAKE_SOURCE_DIR}/libr4d/r4d_iqr_layout.cpp
@@ -507,7 +507,7 @@ foreach(t ${RAD_TESTS})
     # Chat templates whose tool-call grammars are checked against the oracle (checked in; the
     # tokenizers are too large).
     target_compile_definitions(${n} PRIVATE
-      RAD_GBNF_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data/gbnf")
+      RAD_GBNF_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data/chat")
   else()
     add_executable(${n} ${t})
     target_link_libraries(${n} PRIVATE ${RAD_TEST_CORE})

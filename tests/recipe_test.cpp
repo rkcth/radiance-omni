@@ -983,4 +983,60 @@ TEST(the_qwen4_35b_a3b_recipes_decide_the_model_they_were_written_for) {
     }
 }
 
+TEST(spark_iq8r_recipes_allocate_the_quality_and_full_variants_explicitly) {
+    const std::string dir = std::string(__FILE__).substr(
+                                0, std::string(__FILE__).find_last_of('/')) + "/../data/recipes";
+    const char* prev_calib = std::getenv("CALIB");
+    const std::string saved_calib = prev_calib ? prev_calib : "";
+    const bool had_calib = prev_calib != nullptr;
+    ::setenv("CALIB", "/test/spark-grams", 1);
+    struct RestoreEnv {
+        bool had;
+        std::string saved;
+        ~RestoreEnv() {
+            if (had) ::setenv("CALIB", saved.c_str(), 1);
+            else ::unsetenv("CALIB");
+        }
+    } guard{had_calib, saved_calib};
+
+    auto load = [&](const char* file, Recipe* r) {
+        std::ifstream in(dir + "/" + file);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::string why;
+        return in.good() && r->add_text(text, file, &why) == RAD_OK;
+    };
+
+    const char* projections[] = { "attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate_up", "ffn_down" };
+    Recipe keep12, full;
+    REQUIRE(load("spark-x26-4b-iq8r-keep12.recipe", &keep12));
+    REQUIRE(load("spark-x26-4b-iq8r.recipe", &full));
+    const std::string cal =
+        "gptq:calib=/test/spark-grams,clamp=sym,codes=i8,group=128,rule=search,scale=bf16,transform=fwht128";
+    const std::string uncal =
+        "rtn:clamp=sym,codes=i8,group=128,rule=search,scale=bf16";
+    auto expect = [](const Recipe& r, const std::string& name, const std::string& wanted) {
+        const RecipeRule* m = r.match(name);
+        const std::string actual = m ? m->quantizer + ":" + m->options_text() : "<no rule>";
+        CHECK_EQ(name + ": " + actual, name + ": " + wanted);
+    };
+
+    for (int layer = 0; layer < 36; ++layer) {
+        for (const char* projection : projections) {
+            const std::string name = "blk." + std::to_string(layer) + "." + projection + ".weight";
+            if (layer < 12) CHECK(keep12.match(name) == nullptr);
+            else expect(keep12, name, cal);
+            expect(full, name, cal);
+        }
+    }
+    expect(keep12, "output.weight", uncal);
+    CHECK(!has_key(keep12.match("output.weight"), "transform"));
+    CHECK(!has_key(keep12.match("output.weight"), "calib"));
+    expect(full, "output.weight", uncal);
+    CHECK(!has_key(full.match("output.weight"), "transform"));
+    CHECK(!has_key(full.match("output.weight"), "calib"));
+    CHECK(keep12.match("blk.0.attn_gate.weight") == nullptr);
+    CHECK(keep12.match("token_embd.weight") == nullptr);
+    CHECK(full.match("blk.35.input_norm.weight") == nullptr);
+}
+
 RAD_TEST_MAIN()
