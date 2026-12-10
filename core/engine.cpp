@@ -1788,9 +1788,9 @@ int Engine::step_loop() {
         step_watch.progress();
         lora_epoch_.fetch_add(1, std::memory_order_acq_rel);
         phase_t_ = std::chrono::steady_clock::now();
-        /* Encode media for waiting requests while nothing is in flight. The scheduler issues no
-         * step ahead while a request waits, and a request with unencoded media waits. */
-        if (!ahead && sched_.encodes_pending()) {
+        /* Encode at most one pass of media for waiting requests while nothing is in flight and
+         * decode interleave is not holding prefill/encode work back. */
+        if (!ahead && sched_.encode_due()) {
             if (const int es = run_encodes(); es < 0) return fail_loop(es);
         }
         if (!ahead) {

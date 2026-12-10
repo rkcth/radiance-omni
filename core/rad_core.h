@@ -1251,6 +1251,7 @@ struct Request {
      * sequence's own history, not drawn from the head's law. The coupled sampler binds no state to
      * its rows, whatever stale states the head's own draft for the same positions left. */
     bool                 draft_suffix = false;
+    bool                 draft_ngram = false;
     /* The draft is a lossless GBNF forced-token jump-forward chain (--grammar-jump-forward):
      * every token is the unique admissible token under the active grammar mask (post-mask
      * probability 1.0), not drawn from any head drafter's law, so coupled verify skips its rows. */
