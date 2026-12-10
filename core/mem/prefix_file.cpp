@@ -373,11 +373,15 @@ void PrefixCache::finish_save(SaveSnapshot* snap, HostArena* ck_store) const {
     if (snap->host_pinned && tiers_) {
         IdleTiers& T = *tiers_;
         std::lock_guard lk(T.mu_);
-        bool freed_any = false;
+        bool unpinned_any = false;
         for (const SaveSnapshot::Ent& e : snap->ents)
-            if (e.host_slot >= 0 && T.arena_.unpin(e.host_slot)) freed_any = true;
-        /* A deferred free just completed: writeback that found the arena full may retry. */
-        if (freed_any) T.wb_stuck_ = false;
+            if (e.host_slot >= 0) {
+                (void)T.arena_.unpin(e.host_slot);
+                unpinned_any = true;
+            }
+        /* Unpinning restores host_lru_ eviction eligibility even when no slot had a deferred free,
+         * so always clear wb_stuck_ to let deferred writebacks resume. */
+        if (unpinned_any) T.wb_stuck_ = false;
     }
     if (snap->ck_pinned && ck_store) {
         for (const SaveSnapshot::Ck& c : snap->cks)
