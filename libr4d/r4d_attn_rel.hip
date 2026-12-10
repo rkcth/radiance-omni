@@ -159,7 +159,7 @@ __global__ __launch_bounds__(kThr) void rel_kernel(RelArgs A) {
         s = tok / A.q_len;
         i = tok - s * A.q_len;
     }
-    if (qlen <= 0) return;
+    if (qlen <= 0 || i < 0 || i >= qlen) return;
 
     const long long kh  = h / A.gqa;
     const long long ctx = A.seqused[s];
@@ -436,7 +436,7 @@ __device__ __forceinline__ void rel_dec_body(RelArgs A) {
         s = tok / A.q_len;
         i = tok - s * A.q_len;
     }
-    if (qlen <= 0) return;
+    if (qlen <= 0 || i < 0 || i >= qlen) return;
 
     const long long ctx = A.seqused[s];
     const long long pos = ctx - qlen + i;
@@ -695,6 +695,11 @@ __device__ __forceinline__ void rel_merge_body(RelArgs A) {
     const int tok = (int)blockIdx.x, kh = (int)blockIdx.y;
     const int t = (int)threadIdx.x, lane = t & 31, wave = t >> 5;
     const int gqa = (int)A.gqa, ns = A.n_split;
+    if (A.cu) {
+        long long s = 0;
+        while (s + 1 < A.n_seq && A.cu[s + 1] <= tok) ++s;
+        if (tok < A.cu[s] || tok >= A.cu[s + 1]) return;
+    }
     uint16_t* o_tok = (uint16_t*)A.out + (long long)tok * A.o_rs + (long long)kh * gqa * A.o_hs;
 
     for (int g = 0; g < gqa; ++g) {
