@@ -67,6 +67,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
 
     const int64_t slot_seqs = std::max(opt_.max_seqs, opt_.max_ttc_seqs);
     queue_depth_ = opt_.queue_depth > 0 ? opt_.queue_depth : slot_seqs * 8;
+    lim_.max_batch = queue_depth_;
     started_at_ = unix_now();
     register_routes();
 }
@@ -480,6 +481,9 @@ void Server::retire() {
 std::optional<HttpResponse> Server::admit(int64_t n, const std::string& peer, ApiShape shape,
                                           const char* field) {
     sweep_abandoned();
+    if (n <= 0)
+        return error_response(err_bad(field, "request must ask for at least one generation"),
+                              peer, shape);
     if (n > queue_depth_)
         return error_response(err_bad(field, "this request needs " + std::to_string(n) +
                                                  " admission places, and this server admits at "
@@ -572,7 +576,11 @@ void Server::log_admitted(const OaiRequest& r) const {
 
 int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
                        const std::function<bool()>* gone) {
-    const int n_choices = r.n_choices();
+    const int64_t n_choices = r.n_choices();
+    if (n_choices <= 0 || n_choices > queue_depth_) {
+        *err = err_bad("prompt", "invalid choice count");
+        return RAD_E_INVAL;
+    }
     gens->reserve((size_t)n_choices);
 
     /* The sampler vets the parameters before anything is queued (IScheduler::admit), so an
@@ -1987,7 +1995,7 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r,
             /* The usage chunk (`stream_options.include_usage`, honoured on both endpoints).
              * After the final chunks and before [DONE], where OpenAI puts it, and once per
              * request: the `n` choices share one prompt and one total. */
-            if (st->r.include_usage) {
+            if (st->r.include_usage && st->r.shape == ApiShape::OpenAI) {
                 const TimingsOut t = timings_of(st->gens, st->r.t_received_ns);
                 out += st->r.endpoint == Endpoint::Chat ? chat_usage_chunk(st->r, u, t)
                                                         : text_usage_chunk(st->r, u, t);

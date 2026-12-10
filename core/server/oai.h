@@ -231,7 +231,11 @@ struct OaiRequest {
      * Gemma4 `<channel|>`), that token ID; -1 otherwise. Appended at the end of OaiRequest. */
     int32_t     think_close_token = -1;
 
-    int  n_choices() const { return (int)prompts.size() * n; }
+    int64_t n_choices() const {
+        if (n <= 0 || prompts.empty()) return 0;
+        if ((uint64_t)prompts.size() > (uint64_t)INT64_MAX / (uint64_t)n) return INT64_MAX;
+        return (int64_t)prompts.size() * (int64_t)n;
+    }
 };
 
 /* Resolve a single dedicated control/added token ID for `think_close`, or -1 if `think_close`
@@ -256,6 +260,8 @@ struct OaiLimits {
     /* The most any request may generate; a larger max_tokens is clamped, not refused. 0 = none. */
     int64_t     max_tokens_cap = 0;
     int         max_n = 8;
+    /* Maximum batch size accepted before per-item tokenization/decoding (0 = uncapped). */
+    int64_t     max_batch = 0;
     /* How many stop strings a request may send, and how long each may be. */
     int64_t     max_stops = 64;
     int64_t     max_stop_bytes = 4096;
@@ -394,6 +400,10 @@ std::string off_efforts_note(const std::vector<std::string>& template_off);
  * unsupported value; anything else against `messages` with the template's own sentence. */
 ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, int rs,
                           const std::string& why);
+
+/* Reject tool_calls[].{function.,}arguments and tool-role content strings that nest past
+ * kJsonMaxDepth before handing messages to the chat template layer. */
+int check_template_json(const Json& msg, const std::string& role, ApiError* err);
 
 /* True when `v` is legal for the sampler field a request spells `field`; otherwise `why` states
  * the legal set as a 400 would. The same table checks requests and the command-line flag that

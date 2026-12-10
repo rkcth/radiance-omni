@@ -125,6 +125,34 @@ std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
 
 inline int64_t align_up(int64_t v, int64_t a) { return (v + a - 1) / a * a; }
 
+/* Standard 64-bit FNV-1a and SplitMix64 mixing helpers. */
+inline constexpr uint64_t kFnv1a64Basis = 0xcbf29ce484222325ull;
+inline constexpr uint64_t kFnv1a64Prime = 0x100000001b3ull;
+inline uint64_t fnv1a64(const void* p, size_t n, uint64_t h = kFnv1a64Basis) {
+    const auto* b = (const uint8_t*)p;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= kFnv1a64Prime;
+    }
+    return h;
+}
+inline uint64_t fnv1a64(std::string_view s, uint64_t h = kFnv1a64Basis) {
+    return fnv1a64(s.data(), s.size(), h);
+}
+inline uint64_t splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+inline constexpr char kHexDigits[17] = "0123456789abcdef";
+
+inline std::string_view trim_ws(std::string_view s) {
+    while (!s.empty() && (unsigned char)s.front() <= ' ') s.remove_prefix(1);
+    while (!s.empty() && (unsigned char)s.back()  <= ' ') s.remove_suffix(1);
+    return s;
+}
+
 /* Human-readable byte counts, for every report that prints a size. */
 std::string humanb(int64_t bytes);
 

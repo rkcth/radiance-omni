@@ -170,14 +170,33 @@ HttpResponse Server::handle_tokenize(const HttpRequest& req) {
                 "one. Send `prompt` with the text you want tokenised"), req.peer);
         if (!msgs->is_array() || msgs->empty())
             return error_response(err_bad("messages", "must be a non-empty array"), req.peer);
+        for (const auto& m : *msgs) {
+            if (!m.is_object()) continue;
+            std::string role;
+            auto rit = m.find("role");
+            if (rit != m.end() && rit->is_string()) role = rit->get<std::string>();
+            ApiError terr;
+            if (check_template_json(m, role, &terr) < 0)
+                return error_response(terr, req.peer);
+        }
 
         ChatRenderOptions opt;
         opt.add_generation_prompt = get_bool_or(b, "add_generation_prompt", true);
+        opt.split_media = false;
         apply_template_defaults(b, lim_, &opt);
         auto kw = b.find("chat_template_kwargs");
-        if (kw != b.end() && kw->is_object())
-            for (auto it = kw->begin(); it != kw->end(); ++it)
-                opt.template_kwargs[it.key()] = json_dump(it.value());
+        if (kw != b.end() && kw->is_object()) {
+            for (auto it = kw->begin(); it != kw->end(); ++it) {
+                const std::string& k = it.key();
+                if (k == "messages" || k == "tools" || k == "bos_token" || k == "eos_token" ||
+                    k == "strftime_now" || k == "raise_exception")
+                    return error_response(
+                        err_bad("chat_template_kwargs." + k,
+                                "reserved template variable cannot be overridden"),
+                        req.peer);
+                opt.template_kwargs[k] = json_dump(it.value());
+            }
+        }
         map_reasoning_effort(lim_, &opt);
 
         json tools = json::array();
