@@ -533,7 +533,7 @@ install(FILES vendor/yyjson/LICENSE
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME yyjson.LICENSE)
 install(FILES vendor/cpp-httplib/LICENSE
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME cpp-httplib.LICENSE)
-install(FILES core/server/LICENSE.lfm
+install(FILES core/server/adapters/LICENSE.lfm
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME liquidai-d1.LICENSE)
 install(FILES dashboard/THIRD-PARTY-LICENSES.txt
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME dashboard.LICENSES)
