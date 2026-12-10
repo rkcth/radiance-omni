@@ -113,19 +113,21 @@ void Residency::settle(rad_weight w) {
 /* ------------------------------------------------------------------ the mover */
 namespace {
 
-/* RADIANCE_MOVER_SHARE: unset, empty or 0 keeps the mover's own stream; 1 shares the compute
- * stream for every copy; dma shares it and sends copies out of pinned host memory and swap copies
- * to the DMA engine. Any other value is a typo: it is reported and keeps the mover's own stream. */
+/* RADIANCE_MOVER_SHARE: unset, empty or dma shares the compute stream and sends copies out of
+ * pinned host memory and swap copies to the DMA engine (default, falling back to the compute
+ * stream on cards without a prefetch DMA queue); 1 shares the compute stream for every copy;
+ * 0 keeps the mover's own stream (diagnostic escape hatch). Any other value is a typo: it is
+ * reported and uses the default (dma). */
 enum class MoverMode { Own, Share, Dma };
 
 MoverMode mover_mode() {
     static const MoverMode m = [] {
         const char* v = std::getenv("RADIANCE_MOVER_SHARE");
-        if (!v || !*v || std::strcmp(v, "0") == 0) return MoverMode::Own;
+        if (!v || !*v || std::strcmp(v, "dma") == 0) return MoverMode::Dma;
+        if (std::strcmp(v, "0") == 0) return MoverMode::Own;
         if (std::strcmp(v, "1") == 0) return MoverMode::Share;
-        if (std::strcmp(v, "dma") == 0) return MoverMode::Dma;
-        RAD_WARN("mover: RADIANCE_MOVER_SHARE=%s is not 0, 1 or dma; the mover keeps its own stream", v);
-        return MoverMode::Own;
+        RAD_WARN("mover: RADIANCE_MOVER_SHARE=%s is not 0, 1 or dma; using default dma", v);
+        return MoverMode::Dma;
     }();
     return m;
 }

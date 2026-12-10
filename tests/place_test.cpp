@@ -1929,9 +1929,9 @@ TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
      * the promoted slot through the card, where a copy that bypasses the L2 (RADIANCE_MOVER_SHARE
      * =dma) would leave the slot's previous bytes visible without its acquire. */
     REQUIRE(h.tier(hot) == Tier::HostPinned);
-    /* place_test_card_share_dma must exercise the DMA path, not its fallback. */
+    /* Default (unset/empty) and RADIANCE_MOVER_SHARE=dma must exercise the DMA path, not its fallback. */
     if (const char* v = std::getenv("RADIANCE_MOVER_SHARE");
-        v && std::strcmp(v, "dma") == 0 && !rad::device_is_host() && rad_xp_supported(0))
+        (!v || !*v || std::strcmp(v, "dma") == 0) && !rad::device_is_host() && rad_xp_supported(0))
         CHECK(m.dma_active());
     constexpr int64_t kCheck = 64 << 10;
     std::vector<uint8_t> want((size_t)kCheck);

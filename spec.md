@@ -951,9 +951,11 @@ synchronisation, so placement changes without serialising the step.
 
 #### Mover on the compute stream
 
-`RADIANCE_MOVER_SHARE=1` runs the mover's copies on the compute stream instead of its own.
-`RADIANCE_MOVER_SHARE=dma` also shares the compute stream, but sends the copies to the card's DMA
-engine. Unset or `0` keeps the separate stream; any other value is reported and also keeps it.
+`RADIANCE_MOVER_SHARE=dma` (the default when unset or empty) shares the compute stream, and sends
+pinned stage and swap copies to the card's DMA engine (falling back to the compute stream when no
+prefetch DMA queue is present). `RADIANCE_MOVER_SHARE=1` runs all mover copies on the compute
+stream instead of its own. `RADIANCE_MOVER_SHARE=0` is a diagnostic escape hatch that keeps the
+separate stream; any other value is reported and uses the default (`dma`).
 
 *Why.* Before each copy the mover waits for the compute stream's gate (`rad_event_wait(mover_,
 gate_)`), so a copy never lands in a slot a running kernel still reads. Compute runs ahead, so the
