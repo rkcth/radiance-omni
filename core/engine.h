@@ -124,7 +124,11 @@ public:
      * waited for, and serve() returns. Safe from any thread. */
     void request_stop(int64_t drain_ms = 600000) {
         stop_drain_ms_.store(drain_ms, std::memory_order_relaxed);
-        stop_requested_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(stop_mu_);
+            stop_requested_.store(true, std::memory_order_release);
+        }
+        stop_cv_.notify_all();
     }
     /* The fleet that grants this engine its part of the cards (fleet/broker.h); null splits the
      * cards as a process of one model does. Set before start(). */
@@ -336,6 +340,7 @@ private:
     struct ExportEvents {
         std::vector<RadEvent> ev;
         std::vector<int>      dev;
+        bool                  incomplete = false;
         ~ExportEvents();
     };
     struct Export {
@@ -387,7 +392,7 @@ private:
     };
     std::unordered_map<int32_t, P2PSnapPending> p2p_snap_pending_;
     void poll_p2p_snaps_locked();
-    void fence_p2p_snap_locked(int32_t ck_slot);
+    int  fence_p2p_snap_locked(int32_t ck_slot);
     void drain_p2p_snaps();
     bool import_warned_ = false;
     bool import_room_warned_ = false;
@@ -696,6 +701,9 @@ private:
     std::atomic<int>              issue_what_{kIssueAll};
     std::atomic<int>              step_status_{RAD_OK};
     std::atomic<bool>             stopping_{false};
+    /* Set only by the stepper thread (after step/gen_loop finishes or in fail_loop) right before
+     * barrier_->abort(), so rank threads never exit between the release and join barriers. */
+    std::atomic<bool>             ranks_stopping_{false};
     /* The error the step loop ended on; RAD_OK while running or after a clean stop. Written once
      * by fail_loop(); read by the server watcher to stop HTTP and by serve() to return it. */
     std::atomic<int>              loop_status_{RAD_OK};
@@ -703,6 +711,8 @@ private:
     mutable std::mutex            front_aliases_mu_;
     std::vector<std::string>      front_aliases_;
     std::atomic<bool>             stop_requested_{false};
+    std::mutex                    stop_mu_;
+    std::condition_variable       stop_cv_;
     /* How long a stop lets responses already handed out finish before the server ends them. */
     std::atomic<int64_t>          stop_drain_ms_{600000};
     VramBroker*                   broker_ = nullptr;
@@ -733,7 +743,43 @@ private:
     void                          issue_planned_copy(TierPump& P);
     int                           release_deferred_quietly();
     std::vector<int>              rank_devices() const;   /* each rank's card, in rank order */
-    server::Server*               srv_ = nullptr;   /* run_server's, while it runs */
+    server::Server*               srv_ = nullptr;   /* run_server's, guarded by srv_mu_ */
+    mutable std::mutex            srv_mu_;
+    std::condition_variable       srv_cv_;
+    int                           srv_users_ = 0;   /* active park/unpark pins on srv_ */
+    bool                          srv_closing_ = false;
+    struct SrvPin {
+        Engine* e = nullptr;
+        server::Server* srv = nullptr;
+        SrvPin() = default;
+        SrvPin(Engine* eng, server::Server* s) : e(eng), srv(s) {}
+        SrvPin(SrvPin&& o) noexcept : e(o.e), srv(o.srv) { o.e = nullptr; o.srv = nullptr; }
+        SrvPin& operator=(SrvPin&& o) noexcept {
+            if (this != &o) { release(); e = o.e; srv = o.srv; o.e = nullptr; o.srv = nullptr; }
+            return *this;
+        }
+        SrvPin(const SrvPin&) = delete;
+        SrvPin& operator=(const SrvPin&) = delete;
+        void release() {
+            if (!e) return;
+            std::lock_guard<std::mutex> lk(e->srv_mu_);
+            if (--e->srv_users_ == 0 && e->srv_closing_) e->srv_cv_.notify_all();
+            e = nullptr;
+            srv = nullptr;
+        }
+        ~SrvPin() { release(); }
+        explicit operator bool() const { return srv != nullptr; }
+    };
+    SrvPin pin_srv() {
+        std::lock_guard<std::mutex> lk(srv_mu_);
+        if (!srv_ || srv_closing_) return {};
+        ++srv_users_;
+        return SrvPin(this, srv_);
+    }
+    bool srv_is_closing() const {
+        std::lock_guard<std::mutex> lk(srv_mu_);
+        return srv_closing_;
+    }
     std::atomic<int64_t>          background_jobs_{0};  /* server::Deps::background */
     /* flex_release's handoff to the step loop (flex_service). */
     int64_t                       flex_floor_bytes_ = 0;   /* rank 0's KV backing after the carve */
@@ -935,6 +981,8 @@ private:
     int64_t  couple_rows_ = 0;                       /* the state plane's rows per round */
     RadMtpCoupleDraw*  couple_draw_stage_ = nullptr;   /* pinned [max_seqs] */
     RadMtpCoupleState* couple_readback_  = nullptr;    /* pinned [rounds, couple_rows_] */
+    std::vector<RadEvent> couple_copy_ev_;             /* per-rank H2D copy fence for couple_draw_stage_ */
+    std::vector<uint8_t>  couple_copy_armed_;          /* whether couple_copy_ev_[r] has an in-flight copy */
     std::vector<RadMtpCoupleDraw> couple_by_card_;      /* the plan's draw per card slot */
     RadMtpCoupleState  couple_bound_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     bool couple_evidence_ = false;   /* the completed-verify line was written (once a process) */
@@ -1090,7 +1138,7 @@ private:
      * group. */
     bool ckpt_snap_ok_ = false;
     bool ckpt_inside_ = false;
-    std::vector<int64_t>   ck_stage_off_, ck_stage_lb_;
+    std::vector<std::vector<int64_t>> ck_stage_off_, ck_stage_lb_;
     int  ckpt_stage_open();
     /* Before a step: a step with a checkpoint inside it arms every rank's Ctx
      * (Ctx::set_ckpt_snap); every other step disarms them. */
@@ -1208,7 +1256,7 @@ private:
     int  score_rows(const RadBatch* b, const StepOut& so);
     std::unique_ptr<Kld> kld_;
     std::vector<float*>  kld_host_;
-    std::vector<int64_t> kld_vocab0_, kld_width_;   /* per rank read: its logits columns */
+    std::vector<int64_t> kld_vocab0_, kld_width_, kld_pitch_; /* per rank read: logits columns & row stride */
     /* --calib-corpus, replacing run_server: the corpus, loaded before declare so the plugin is told
      * its token count (RadBuildCtx::calib_tokens), submitted as plain prefill requests. */
     int  run_calib();

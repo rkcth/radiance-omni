@@ -1,12 +1,10 @@
 /* async_dma_guard_test.cpp -- Exercises real asynchronous host stream gates (rad_stream_gate /
  * rad_gate_open), cross-stream event fences (rad_event_wait), delayed DMA copy/memset completion,
  * and concurrent stream lifecycle stress. Designed to run cleanly under both default and
- * ASan/TSan builds so unfenced DMA UAFs and stream races surface deterministically on CPU.
- *
- * Note: Test #4 (TpStepLock + TpCardPause concurrency contract) is deferred to U03 where
- * CardGate / TpCardPause lands. */
+ * ASan/TSan builds so unfenced DMA UAFs and stream races surface deterministically on CPU. */
 #include "rad_test.h"
 #include "device/device.h"
+#include "engine_priv.h"
 
 #include <atomic>
 #include <chrono>
@@ -161,6 +159,57 @@ TEST(concurrent_streams_async_copies_and_event_waits_are_race_free) {
     }
     for (auto& w : workers) w.join();
     CHECK_EQ(failures.load(), 0);
+}
+
+/* 4. Audit 51 / a93c1ef3: TpStepLock + TpCardPause concurrency contract under TSan.
+ *    - Multiple TP=1 workers on card 0 may overlap inside shared TpStepLock({0}, true).
+ *    - While a remapper holds TpCardPause({0}), ZERO workers may be active inside TpStepLock!
+ *    - Overlapping multi-card TpStepLock({0, 1}) and TpCardPause({1, 0}) must never deadlock. */
+TEST(tp_step_lock_and_card_pause_exclude_vmem_remaps_under_concurrency) {
+    TpGateActive g0({ 0 });
+    TpGateActive g1({ 0, 1 });
+
+    std::atomic<int> active_on_0{ 0 };
+    std::atomic<int> violations{ 0 };
+    std::atomic<bool> stop{ false };
+
+    /* 3 TP=1 worker threads stepping on card 0. */
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 3; ++t) {
+        workers.emplace_back([&] {
+            for (int it = 0; it < 200 && !stop.load(std::memory_order_relaxed); ++it) {
+                TpStepLock lk({ 0 }, /*acquire=*/true);
+                active_on_0.fetch_add(1, std::memory_order_acq_rel);
+                std::this_thread::yield();
+                active_on_0.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        });
+    }
+    /* 1 TP=2 worker stepping on {0, 1}. */
+    workers.emplace_back([&] {
+        for (int it = 0; it < 150 && !stop.load(std::memory_order_relaxed); ++it) {
+            TpStepLock lk({ 0, 1 }, /*acquire=*/true);
+            active_on_0.fetch_add(1, std::memory_order_acq_rel);
+            std::this_thread::yield();
+            active_on_0.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    });
+    /* Remapper thread repeatedly pausing card 0 (and {1, 0} in reverse order) for VMem unmaps. */
+    std::thread remapper([&] {
+        for (int it = 0; it < 100; ++it) {
+            TpCardPause pause(it % 2 == 0 ? std::vector<int>{ 0 } : std::vector<int>{ 1, 0 });
+            if (active_on_0.load(std::memory_order_acquire) != 0)
+                violations.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::yield();
+            if (active_on_0.load(std::memory_order_acquire) != 0)
+                violations.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    remapper.join();
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& w : workers) w.join();
+    CHECK_EQ(violations.load(), 0);
 }
 
 RAD_TEST_MAIN()
