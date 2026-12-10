@@ -1025,8 +1025,49 @@ int parse(const std::string& text, const std::string& origin, FleetConfig* out) 
         ryml::Parser parser(&handler, ryml::ParserOptions().locations(true));
         ryml::Tree tree(cb);
         ryml::parse_in_arena(&parser, ryml::to_csubstr(origin), ryml::to_csubstr(text), &tree);
+        /* Guard against YAML billion-laughs alias expansion bombs and excessive nesting before
+         * tree.resolve(): walk live nodes from root_id(), capping node count, nesting depth, and
+         * alias/merge refs, and rejecting nested aliases inside anchored subtrees. */
+        if (!tree.empty()) {
+            constexpr size_t kMaxNodes = 65536;
+            constexpr size_t kMaxRefs = 256;
+            constexpr size_t kMaxDepth = 128;
+            if (tree.size() > kMaxNodes)
+                throw YamlError{ "YAML document exceeds 65536 nodes", ryml::npos };
+            size_t n_refs = 0;
+            size_t visited = 0;
+            std::vector<std::pair<size_t, size_t>> stack;
+            stack.push_back({ tree.root_id(), 0 });
+            while (!stack.empty()) {
+                const auto [id, depth] = stack.back();
+                stack.pop_back();
+                if (++visited > kMaxNodes)
+                    throw YamlError{ "YAML document exceeds 65536 nodes", ryml::npos };
+                if (depth > kMaxDepth)
+                    throw YamlError{ "YAML document exceeds maximum nesting depth (128)",
+                                     ryml::npos };
+                const bool is_ref = tree.is_val_ref(id) || tree.is_key_ref(id) ||
+                                    (tree.has_key(id) && tree.key(id) == "<<");
+                if (is_ref) {
+                    ++n_refs;
+                    if (n_refs > kMaxRefs)
+                        throw YamlError{ "YAML document exceeds 256 alias/merge references",
+                                         ryml::npos };
+                    /* Disallow an alias inside an anchored ancestor (exponential fanout). */
+                    for (size_t p = tree.parent(id); p != ryml::NONE; p = tree.parent(p)) {
+                        if (tree.has_key_anchor(p) || tree.has_val_anchor(p))
+                            throw YamlError{ "nested YAML alias inside an anchored block is not "
+                                             "allowed", ryml::npos };
+                    }
+                }
+                for (size_t ch = tree.first_child(id); ch != ryml::NONE; ch = tree.next_sibling(ch))
+                    stack.push_back({ ch, depth + 1 });
+            }
+        }
         /* Anchors, aliases and `<<` merge keys, so a file can share a block between models. */
         tree.resolve();
+        if (tree.size() > 65536)
+            throw YamlError{ "expanded YAML document exceeds 65536 nodes", ryml::npos };
         if (tree.empty() || !tree.crootref().has_children()) {
             RAD_ERR("%s: the file is empty; it must name at least one model under models:", origin.c_str());
             return RAD_E_INVAL;

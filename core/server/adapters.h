@@ -726,6 +726,7 @@ public:
         o.json_schema           = opt.json_schema;
         o.template_kwargs       = opt.template_kwargs;
         o.quiet                 = opt.quiet;
+        o.split_media           = opt.split_media;
 
         ChatPrompt p;
         const int st = t_.apply(messages, tools, o, &p);

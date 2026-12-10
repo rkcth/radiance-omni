@@ -963,7 +963,7 @@ int config_parse(int argc, char** argv, Config* c) {
             else if (!std::strcmp(v, "off"))  c->p2p = RAD_P2P_OFF;
             else { RAD_ERR("--p2p takes auto, on or off, not '%s'", v); return RAD_E_INVAL; }
         }
-        else if (S("--tp-wire-min-kb"))        { if (!num(0, INT64_MAX, &c->tp_wire_min_kb)) return RAD_E_INVAL; }
+        else if (S("--tp-wire-min-kb"))        { if (!num(0, INT64_MAX / 1024, &c->tp_wire_min_kb)) return RAD_E_INVAL; }
         else if (S("--shard-trunk")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             if      (!std::strcmp(v, "auto")) c->shard_trunk = 0;
@@ -1144,9 +1144,9 @@ int config_parse(int argc, char** argv, Config* c) {
         }
         /* --gpu-headroom is accepted as an alias of --gpu-headroom-mib. */
         else if (S("--gpu-headroom-mib") || S("--gpu-headroom"))
-                                               { if (!num(0, INT64_MAX, &c->gpu_headroom_mib)) return RAD_E_INVAL; }
-        else if (S("--gpu-memory-mib"))         { if (!num(1, INT64_MAX, &c->gpu_memory_mib)) return RAD_E_INVAL; }
-        else if (S("--host-headroom-mib"))      { if (!num(0, INT64_MAX, &c->host_headroom_mib)) return RAD_E_INVAL; }
+                                               { if (!num(0, INT64_MAX / ((int64_t)1 << 20), &c->gpu_headroom_mib)) return RAD_E_INVAL; }
+        else if (S("--gpu-memory-mib"))         { if (!num(1, INT64_MAX / ((int64_t)1 << 20), &c->gpu_memory_mib)) return RAD_E_INVAL; }
+        else if (S("--host-headroom-mib"))      { if (!num(0, INT64_MAX / ((int64_t)1 << 20), &c->host_headroom_mib)) return RAD_E_INVAL; }
         else if (S("--kv-cache-dtype")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             if (!std::strcmp(v, "fp8_v4") || !std::strcmp(v, "k6_v4")) {
@@ -1171,7 +1171,7 @@ int config_parse(int argc, char** argv, Config* c) {
         }
         else if (S("--kv-resident"))           { if (!num(0, INT64_MAX, &c->kv_resident)) return RAD_E_INVAL; }
         else if (S("--kv-host-tokens"))        { if (!num(0, INT64_MAX, &c->kv_host_tokens)) return RAD_E_INVAL; }
-        else if (S("--host-pool-mib"))         { if (!num(0, INT64_MAX, &c->host_pool_mib)) return RAD_E_INVAL; pool_all = true; }
+        else if (S("--host-pool-mib"))         { if (!num(0, INT64_MAX / ((int64_t)1 << 20), &c->host_pool_mib)) return RAD_E_INVAL; pool_all = true; }
         else if (S("--embedding-placement") || S("--ngram-placement")) {
             const bool emb = S("--embedding-placement");
             if (!(v = need(i))) return RAD_E_INVAL;

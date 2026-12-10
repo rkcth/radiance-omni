@@ -669,7 +669,10 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
         return refuse("min_p is outside [0,1]", RAD_E_INVAL);
     if (!(sp.typical_p > 0.0f && sp.typical_p <= 1.0f))
         return refuse("typical_p is outside (0,1]", RAD_E_INVAL);
-    if (!(sp.temp >= 0.0f))                 return refuse("temperature must be >= 0", RAD_E_INVAL);
+    if (!(sp.temp >= 0.0f) || !std::isfinite(sp.temp) || (sp.temp > 0.0f && sp.temp < 1e-6f))
+        return refuse("temperature must be 0 or finite and >= 1e-6", RAD_E_INVAL);
+    if (!std::isfinite(sp.freq_penalty) || !std::isfinite(sp.pres_penalty))
+        return refuse("frequency_penalty and presence_penalty must be finite", RAD_E_INVAL);
     if (!(sp.xtc_probability >= 0.0f && sp.xtc_probability <= 1.0f))
         return refuse("xtc_probability is outside [0,1]", RAD_E_INVAL);
     if (!(sp.xtc_threshold >= 0.0f && sp.xtc_threshold <= 1.0f))
@@ -680,12 +683,19 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
                    "width of " + std::to_string(cfg_.max_candidates) + " tokens";
         return RAD_E_INVAL;
     }
-    /* The penalty divides a positive logit by rep_penalty, so 0 would make it infinite. */
-    if (penalties_on(sp) && !(sp.rep_penalty > 0.0f))
-        return refuse("rep_penalty must be > 0", RAD_E_INVAL);
+    /* The penalty divides a positive logit by rep_penalty, so 0 or subnormal would make it infinite. */
+    if (penalties_on(sp) && (!(sp.rep_penalty >= 1e-6f && sp.rep_penalty <= 1e6f) ||
+                             !std::isfinite(sp.rep_penalty)))
+        return refuse("rep_penalty must be finite and in [1e-6, 1e6]", RAD_E_INVAL);
     /* The DRY kernels read an allowed length below 1 as 2; refused rather than rewritten. */
-    if (dry_on(sp) && sp.dry_allowed_length < 1)
-        return refuse("dry_allowed_length must be >= 1", RAD_E_INVAL);
+    if (dry_on(sp)) {
+        if (!std::isfinite(sp.dry_multiplier) || !std::isfinite(sp.dry_base) ||
+            !(sp.dry_base >= 1.0f && sp.dry_base <= 1e6f))
+            return refuse("dry_multiplier and dry_base must be finite (dry_base in [1, 1e6])",
+                          RAD_E_INVAL);
+        if (sp.dry_allowed_length < 1)
+            return refuse("dry_allowed_length must be >= 1", RAD_E_INVAL);
+    }
     /* The n-gram ban: an n-gram shorter than 2 is a single-token ban, which the reference defines
      * (an empty prefix) and this chain implements, so 1 is accepted. A negative n or window has no
      * meaning; window 0 is the whole staged history. */

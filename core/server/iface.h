@@ -479,6 +479,8 @@ struct ChatRenderOptions {
     std::map<std::string, std::string> template_kwargs;
     /* Startup probes, where a refusal is an answer, not an error: do not log it. */
     bool        quiet = false;
+    /* Split Inkling 2 <__media__> blocks only when the request carries media. */
+    bool        split_media = true;
     /* Allow `<think>`-deferred reasoner grammar generation when the prompt starts inside a
      * reasoning block. Default false so only callers that validate `ReasoningSpan` and clear
      * `grammar_prefix` (e.g. `parse_chat_request`, TTC refine) opt in. */
