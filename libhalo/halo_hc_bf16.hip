@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_hc_bf16.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_hc_bf16.hip -- the gated residual (hyper-connections): hc_enter, hc_read,
 // hc_write and hc_project.
 //
@@ -244,11 +242,11 @@ __device__ __forceinline__ float wave_sum(float v) { return halo_wave_sum(v); }
 __global__ __launch_bounds__(kThreads)
 void hc_enter_kernel(const unsigned short* __restrict__ x, unsigned short* __restrict__ h,
                      long rows, long n, int hc, long xrow, long hrow) {
-    const long r = blockIdx.y;
+    const long r = blockIdx.x;
     if (r >= rows) return;
     const unsigned short* xp = x + r * xrow;
     unsigned short*       hp = h + r * hrow;
-    for (long i = (long)blockIdx.x * kThreads + threadIdx.x; i < n; i += (long)gridDim.x * kThreads) {
+    for (long i = (long)blockIdx.y * kThreads + threadIdx.x; i < n; i += (long)gridDim.y * kThreads) {
         const unsigned short v = xp[i];
         for (int c = 0; c < hc; ++c) hp[(long)c * n + i] = v;
     }
@@ -261,7 +259,7 @@ void hc_enter_kernel(const unsigned short* __restrict__ x, unsigned short* __res
 __device__ __forceinline__ void hc_write_kernel_body(const unsigned short* __restrict__ y, const unsigned short* __restrict__ inj,
                      unsigned short* __restrict__ h,
                      long rows, long n, int hc, long yrow, long irow, long hrow) {
-    const long r = blockIdx.y;
+    const long r = blockIdx.x;
     if (r >= rows) return;
     /* Gains go through LDS, not a register array: with a runtime `hc`, `g[c]` would be a dynamic
      * private index, which the compiler spills to scratch. */
@@ -270,7 +268,7 @@ __device__ __forceinline__ void hc_write_kernel_body(const unsigned short* __res
     __syncthreads();
     const unsigned short* yp = y + r * yrow;
     unsigned short*       hp = h + r * hrow;
-    for (long i = (long)blockIdx.x * kThreads + threadIdx.x; i < n; i += (long)gridDim.x * kThreads) {
+    for (long i = (long)blockIdx.y * kThreads + threadIdx.x; i < n; i += (long)gridDim.y * kThreads) {
         const float v = bf2f(yp[i]);
         for (int c = 0; c < hc; ++c) {
             unsigned short* p = hp + (long)c * n + i;
@@ -306,11 +304,11 @@ __global__ __launch_bounds__(kThreads)
 void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
                        const int32_t* __restrict__ on, long rows, long n, long hrow,
                        long vstride, float scale) {
-    const long r = blockIdx.y;
+    const long r = blockIdx.x;
     if (r >= rows) return;
     const int32_t sw = on[r];
     if (sw == 0) return;                   /* a row's switch: the whole workgroup takes it */
-    const long s = (long)blockIdx.x;
+    const long s = (long)blockIdx.y;
     unsigned short* hp = h + r * hrow + s * n;
     if (sw < 0) {
         const float* __restrict__ d = v + (-(long)sw - 1) + s * vstride;
@@ -493,7 +491,7 @@ void hc_project_cond_kernel(unsigned short* __restrict__ h, const float* __restr
                             const float* __restrict__ cond_state,
                             long rows, long n, long hrow, long vstride, float scale,
                             int layer_idx, int cond_slots, long cond_stride) {
-    const long r = blockIdx.y;
+    const long r = blockIdx.x;
     if (r >= rows) return;
     const int32_t sw = on[r];
     if (sw == 0) return;
@@ -540,7 +538,7 @@ void hc_project_cond_kernel(unsigned short* __restrict__ h, const float* __restr
             }
         }
     }
-    const long s = (long)blockIdx.x;
+    const long s = (long)blockIdx.y;
     unsigned short* hp = h + r * hrow + s * n;
     if (sw < 0) {
         const float* __restrict__ d = v + (-(long)sw - 1) + s * vstride;
@@ -1159,7 +1157,7 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
                         int n_routes, int n_experts, int max_slots, int total_seq_elems, int tok_cap,
                         int post_router, int inject_mode, float target_proj,
                         int layer_idx, int n_gates) {
-    const long r = blockIdx.y;
+    const long r = blockIdx.x;
     if (r >= rows) return;
     const int32_t flag = on[r];
     const bool per_tok = (flag & 0x10) != 0;
@@ -1168,7 +1166,7 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
         (!per_tok || post_router) &&
         ((phase >= 2 && phase <= 4) ||
          ((phase == 5 || phase == 6 || phase == 8 || phase == 9) && post_router));
-    const long s = (long)blockIdx.x;
+    const long s = (long)blockIdx.y;
     unsigned short* __restrict__ hp = h + r * hrow + s * n;
     __shared__ double s_red[3 * kWaves];
 
@@ -1520,10 +1518,10 @@ extern "C" int halo_rad_hc_enter(const RadArgs* a, RadStream s) {
     if (xrow < 0 || xrows < rows) return HALO_NO(RAD_E_STRIDE);
 
     const unsigned blocks = (unsigned)((n + kThreads - 1) / kThreads);
-    hipLaunchKernelGGL(hc_enter_kernel, dim3(blocks, (unsigned)rows), dim3(kThreads), 0,
+    hipLaunchKernelGGL(hc_enter_kernel, dim3((unsigned)rows, blocks), dim3(kThreads), 0,
                        (hipStream_t)s, (const unsigned short*)x->data, (unsigned short*)h->data,
                        (long)rows, (long)n, (int)hc, (long)xrow, (long)hrow);
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
 }
 
 extern "C" int halo_rad_hc_write(const RadArgs* a, RadStream stream) {
@@ -1543,7 +1541,7 @@ extern "C" int halo_rad_hc_write(const RadArgs* a, RadStream stream) {
     const unsigned blocks = (unsigned)((n + kThreads - 1) / kThreads);
     /* The chained form (halo_chain.h) where the row resolved with `chain`. */
 #define HALO_HCW(CH)                                                                              \
-    HALO_EMIT(stream, hc_write_kernel<CH>, dim3(blocks, (unsigned)rows), dim3(kThreads), 0,       \
+    HALO_EMIT(stream, hc_write_kernel<CH>, dim3((unsigned)rows, blocks), dim3(kThreads), 0,       \
               (const unsigned short*)y->data, (const unsigned short*)inj->data,                   \
               (unsigned short*)h->data, (long)rows, (long)n, (int)hc, (long)yrow, (long)irow,      \
               (long)hrow)
@@ -1604,7 +1602,7 @@ extern "C" int halo_rad_hc_project(const RadArgs* a, RadStream stream) {
                                   (long)rows, (long)n, (int)hc, (long)hrow,
                                   layer_idx, cond_slots, cond_stride);
         if (prc != RAD_OK) return prc;
-        return HALO_EMIT(stream, hc_project_cond_kernel, dim3((unsigned)hc, (unsigned)rows),
+        return HALO_EMIT(stream, hc_project_cond_kernel, dim3((unsigned)rows, (unsigned)hc),
                          dim3(kThreads), 0, (unsigned short*)h->data, (const float*)v->data,
                          (const int32_t*)on->data, (const int32_t*)cond_on->data,
                          (const float*)cond_tbl->data, (const float*)cond_state->data,
@@ -1612,7 +1610,7 @@ extern "C" int halo_rad_hc_project(const RadArgs* a, RadStream stream) {
                          layer_idx, cond_slots, cond_stride);
     }
 
-    return HALO_EMIT(stream, hc_project_kernel, dim3((unsigned)hc, (unsigned)rows), dim3(kThreads),
+    return HALO_EMIT(stream, hc_project_kernel, dim3((unsigned)rows, (unsigned)hc), dim3(kThreads),
                      0, (unsigned short*)h->data, (const float*)v->data,
                      (const int32_t*)on->data, (long)rows, (long)n, (long)hrow, vstride, sc);
 }
@@ -1739,7 +1737,7 @@ extern "C" int halo_rad_hc_cast_add(const RadArgs* a, RadStream stream) {
     const long dir_e_stride = per_stream ? (long)(hc * n) : (long)n;
     const long dir_s_stride = per_stream ? (long)n : 0L;
     const long rmap_nel = (long)rad_tensor_numel(rmap);
-    return HALO_EMIT(stream, hc_cast_add_kernel, dim3((unsigned)hc, (unsigned)rows), dim3(kThreads),
+    return HALO_EMIT(stream, hc_cast_add_kernel, dim3((unsigned)rows, (unsigned)hc), dim3(kThreads),
                      0, (unsigned short*)h->data, (const float*)dir->data,
                      (const int32_t*)rmap->data, (const int32_t*)seq->data, tok_ptr,
                      (const int32_t*)on->data, gu_ptr, gt_ptr,

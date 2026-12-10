@@ -894,6 +894,7 @@ void splitkv_combine_vec_body(const HaloArgs& a, int splits, int tile, const Hal
     const int job  = blockIdx.x * JPB + (int)(threadIdx.x >> 5);
     if (job >= r3dh_q_total(a) * a.q_heads) return;
     const int tok = job / a.q_heads;
+    if (a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
     const int seq = r3dh_q_seq(a.cu_q, a.num_seqs, a.q_len, tok);
     const int ctx = a.seqused_k[seq];
     uint16_t* outp = (uint16_t*)a.out + (size_t)job * HEAD_DIM + lane * DPL;
@@ -1090,6 +1091,7 @@ void splitkv_combine_body(const HaloArgs& a, int splits, int tile, const HaloGat
     __shared__ float red[HEAD_DIM];
     const int job = blockIdx.x, d = threadIdx.x;
     const int tok = job / a.q_heads;
+    if (a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
     const int seq = r3dh_q_seq(a.cu_q, a.num_seqs, a.q_len, tok);
     const int ctx = a.seqused_k[seq];
 
@@ -1683,6 +1685,36 @@ extern "C" int r3d_rad_attn_decode_h256_gqa8_bf16(const RadArgs* a, RadStream s)
     return decode_launch<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT, 1>(&r, (hipStream_t)s);
 }
 
+/* ---- 12 queries per KV head over a 4-token page (Qwen3.8 Flash Next: 48 heads over 4). The body
+ * is the gqa 8 one (libhalo/halo_attn_paged_gqa8.hip at GQA 12 and block 4): a decode workgroup
+ * holds 64 rows of q_len * gqa, so the verify width is q_len <= 5. The int8 cache's token row is
+ * still 2 * 256 + 4 bytes. */
+#define A_GQA12 12
+
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa12_i8_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT>(a, A_I8_ROW);
+}
+
+extern "C" int r3d_rad_attn_decode_h256_gqa12_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT>(a, &r, A_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s);
+}
+
+/* The bf16 cache at 12 queries per KV head: a token's row is 2 * 256 elements (decode_common's
+ * default, row 0), KVP 1. */
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa12_bf16_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT>(a);
+}
+
+extern "C" int r3d_rad_attn_decode_h256_gqa12_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT>(a, &r);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT, 1>(&r, (hipStream_t)s);
+}
+
 /* head_dim 128, 4 queries per KV head, bf16 cache, windowed: libhalo's halo_rad_attn_decode_h128_bf16
  * (halo_attn_paged_h128_gqa4.hip), the decode_launch instance with the window bit (WIN 1) and the
  * default row (2 * 128 elements). `window` 0 is full attention at run time. */
@@ -1792,6 +1824,91 @@ extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_i8(const RadArgs* a, RadStream 
     const int gqrc = gate_had_quant_args(a, r, &gq);
     if (gqrc != RAD_OK) return gqrc;
     return decode_launch<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s, &gq);
+}
+
+/* The gated form at 12 queries per KV head: the ghq i8 pair above at GQA 12 and page 4. */
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa12_i8_scratch(const RadArgs* a) {
+    return r3d_rad_attn_decode_h256_gqa12_i8_scratch(a);
+}
+
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa12_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT>(a, &r, A_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    HaloGateQuant gq{};
+    const int gqrc = gate_had_quant_args(a, r, &gq);
+    if (gqrc != RAD_OK) return gqrc;
+    return decode_launch<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s, &gq);
+}
+
+/* ghq has no libr3d gqa 8 bf16 twin: the ghq i8 body over the bf16 cache (common without a row,
+ * launch KVP 1). */
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa12_bf16_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT>(a);
+}
+
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa12_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT>(a, &r);
+    if (rc != RAD_OK) return rc;
+    HaloGateQuant gq{};
+    const int gqrc = gate_had_quant_args(a, r, &gq);
+    if (gqrc != RAD_OK) return gqrc;
+    return decode_launch<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT, 1>(&r, (hipStream_t)s, &gq);
+}
+
+/* ---- 8 queries per KV head over a 4-token page (Qwen4-35B-A3B: 16 heads over 2), the gqa 8
+ * entries above at a 4-token page: q_len * gqa <= 64, so the verify width is q_len <= 8. */
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa8_bs4_i8_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a, A_I8_ROW);
+}
+
+extern "C" int r3d_rad_attn_decode_h256_gqa8_bs4_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a, &r, A_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s);
+}
+
+/* The bf16 cache at 8 queries per KV head over a 4-token page: a token's row is 2 * 256 elements
+ * (decode_common's default, row 0), KVP 1. */
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa8_bs4_bf16_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a);
+}
+
+extern "C" int r3d_rad_attn_decode_h256_gqa8_bs4_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a, &r);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT, 1>(&r, (hipStream_t)s);
+}
+
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa8_bs4_i8_scratch(const RadArgs* a) {
+    return r3d_rad_attn_decode_h256_gqa8_bs4_i8_scratch(a);
+}
+
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_bs4_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a, &r, A_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    HaloGateQuant gq{};
+    const int gqrc = gate_had_quant_args(a, r, &gq);
+    if (gqrc != RAD_OK) return gqrc;
+    return decode_launch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s, &gq);
+}
+
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a);
+}
+
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a, &r);
+    if (rc != RAD_OK) return rc;
+    HaloGateQuant gq{};
+    const int gqrc = gate_had_quant_args(a, r, &gq);
+    if (gqrc != RAD_OK) return gqrc;
+    return decode_launch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT, 1>(&r, (hipStream_t)s, &gq);
 }
 
 /* attn_paged_gate_had_quant over the rotated caches at h256 / gqa 6 / 4-token pages: the rotated

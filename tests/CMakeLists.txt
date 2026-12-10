@@ -1170,10 +1170,9 @@ add_test(NAME plugin_symbols
 set_tests_properties(plugin_symbols PROPERTIES LABELS "fast;unit" SKIP_RETURN_CODE 77 TIMEOUT ${RAD_TEST_TIMEOUT})
 
 if(RAD_PYTHON3)
-  # Promoted to "fast;unit" once v2.8.0 GPU-tier U07/U08 fixes land (12 known libr3d/libhalo findings).
   add_test(NAME gpu_kernel_audit
            COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/gpu_kernel_audit.py ${CMAKE_SOURCE_DIR})
-  set_tests_properties(gpu_kernel_audit PROPERTIES LABELS "gpu" TIMEOUT ${RAD_TEST_TIMEOUT})
+  set_tests_properties(gpu_kernel_audit PROPERTIES LABELS "fast;unit" TIMEOUT ${RAD_TEST_TIMEOUT})
   add_test(NAME vhead_test COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/vhead_test.py)
   set_tests_properties(vhead_test PROPERTIES LABELS "unit;fast" SKIP_RETURN_CODE 77 TIMEOUT ${RAD_TEST_TIMEOUT})
   add_test(NAME rad_export_test COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/rad_export_test.py)

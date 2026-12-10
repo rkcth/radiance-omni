@@ -174,9 +174,8 @@ extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) 
     const char* act = r3dh_gets(a, "act");
     bool sigmoid = false;
     if (act && *act) {
-        if      (0 == std::strcmp(act, "silu"))    sigmoid = false;
-        else if (0 == std::strcmp(act, "sigmoid")) sigmoid = true;
-        else return R3DH_NO(RAD_E_UNSUPPORTED);
+        if (0 == std::strcmp(act, "sigmoid")) sigmoid = true;
+        else if (0 != std::strcmp(act, "silu")) return R3DH_NO(RAD_E_UNSUPPORTED);
     }
     const unsigned waves = (unsigned)std::min<long long>(nkb, 8);
     const dim3 grid((unsigned)M, (unsigned)((nkb + waves - 1) / waves)), block(waves * kWave);

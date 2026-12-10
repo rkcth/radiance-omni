@@ -1,15 +1,20 @@
-/* Ported from libhalo/halo_ar_wide.h, verbatim but for the halo_ -> r3dh_ rename. */
-/* Derived from libr4d/r4d_ar_wide.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
+// rad_gpu_ar_wide.h -- shared transport of the wide (ws>2) all-reduce family.
+// Included by libr4d/r4d_ar_wide.h and libhalo/halo_ar_wide.h with RAD_ARW_PFX / RAD_ARW_UPFX /
+// RAD_ARW_PEERS_T defined.
+#ifndef RAD_ARW_CAT2
+#define RAD_ARW_CAT2(a, b) a##b
+#define RAD_ARW_CAT(a, b) RAD_ARW_CAT2(a, b)
+#endif
+#define RAD_ARW_F(x) RAD_ARW_CAT(RAD_ARW_PFX, _ar_##x)
+#define RAD_ARW_P(x) RAD_ARW_CAT(RAD_ARW_PFX, _##x)
+#define RAD_ARW_U(x) RAD_ARW_CAT(RAD_ARW_UPFX, _AR_##x)
 #pragma once
-// r3dh_ar_wide.h: shared transport of the wide (ws>2) all-reduce family. Every wide kernel
+// rad_gpu_ar_wide.h: shared transport of the wide (ws>2) all-reduce family. Every wide kernel
 // (one-shot exact, two-shot exact, two-shot ti8) publishes in the 2*seq flag space (the two-shots
 // add the 2s-1 half-step), advances seq_ctrs[b] once per AR (a two-shot in pieces by its piece
 // count, reserving the extra flag values it publishes), and lays scratch out as 2*ws slots of
 // one stride (parity x source rank). The parity is the launch's, from the parity counters in
-// r3dh_ar_seq.h, so seq_ctrs is 2 * R3DH_AR_WIDE_MAX_BLOCKS words. The constants sizing the shared
+// RAD_ARW_F(seq).h, so seq_ctrs is 2 * RAD_ARW_U(WIDE_MAX_BLOCKS) words. The constants sizing the shared
 // flag/seq/scratch set are defined only here so they cannot drift apart.
 //
 // The 2-rank pair is not here: it has its own flag layout (one word per block, no ws stride), an
@@ -20,48 +25,47 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
-#include "r3dh_ar_seq.h"
-#include "r3dh_ar_shards.h"
 
-#define R3DH_AR_SPIN_MAX 4000000000ULL
-#define R3DH_AR_WIDE_MAX_BLOCKS 64
-#define R3DH_AR_NB_DESIGN 16
-#define R3DH_AR_WIDE_MAX_PEERS 7
+// Constants R4D_AR_* / HALO_AR_* are defined in the backend wrapper header before this include.
 
 // Ascending peer rank throughout; rank[] maps a spin lane to its global source rank. The
 // scratch word type is the one per-family difference (int4 exact wire, char ti8 wire).
 template <typename S, int NPEERS>
-struct HaloArWidePeers {
+struct RAD_ARW_PEERS_T {
   S* scratch[NPEERS];
   unsigned int* flags[NPEERS];
   int rank[NPEERS];
 };
 
-__device__ __forceinline__ void r3dh_ar_store_sys_rel(unsigned int* p, unsigned int v) {
+__device__ __forceinline__ void RAD_ARW_F(store_sys_rel)(unsigned int* p, unsigned int v) {
   __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
-__device__ __forceinline__ void r3dh_ar_store_sys_rlx(unsigned int* p, unsigned int v) {
+__device__ __forceinline__ void RAD_ARW_F(store_sys_rlx)(unsigned int* p, unsigned int v) {
   __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
-__device__ __forceinline__ unsigned int r3dh_ar_load_sys_rlx(const unsigned int* p) {
+__device__ __forceinline__ unsigned int RAD_ARW_F(load_sys_rlx)(const unsigned int* p) {
   return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
-__device__ __forceinline__ float r3dh_ar_to_f(const float& x) { return x; }
-__device__ __forceinline__ float r3dh_ar_to_f(const __half& x) { return __half2float(x); }
-__device__ __forceinline__ float r3dh_ar_to_f(const __hip_bfloat16& x) { return (float)x; }
-__device__ __forceinline__ void r3dh_ar_from_f(float v, float& o) { o = v; }
-__device__ __forceinline__ void r3dh_ar_from_f(float v, __half& o) { o = __float2half(v); }
-__device__ __forceinline__ void r3dh_ar_from_f(float v, __hip_bfloat16& o) { o = (__hip_bfloat16)v; }
+__device__ __forceinline__ float RAD_ARW_F(to_f)(const float& x) { return x; }
+__device__ __forceinline__ float RAD_ARW_F(to_f)(const __half& x) { return __half2float(x); }
+__device__ __forceinline__ float RAD_ARW_F(to_f)(const __hip_bfloat16& x) { return (float)x; }
+__device__ __forceinline__ void RAD_ARW_F(from_f)(float v, float& o) { o = v; }
+__device__ __forceinline__ void RAD_ARW_F(from_f)(float v, __half& o) { o = __float2half(v); }
+__device__ __forceinline__ void RAD_ARW_F(from_f)(float v, __hip_bfloat16& o) { o = (__hip_bfloat16)v; }
 
 // drain: 0 none, 1 all-thread threadfence_system, 2 single-thread (applied by the publisher
 // inside the handshake), 3 s_wait_storecnt 0.
-__device__ __forceinline__ void r3dh_ar_drain(int drain) {
+__device__ __forceinline__ void RAD_ARW_F(drain)(int drain) {
   if (drain == 1) __threadfence_system();
-  else if (drain == 3) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");  // pre-gfx12 store wait
+  #if defined(__GFX12__)
+  else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#else
+  else if (drain == 3) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#endif
 }
 // acq: 0 acquire-only fence (global_inv, no writeback half), 1 full threadfence_system,
 // 2 none -- fine-grained scratch only.
-__device__ __forceinline__ void r3dh_ar_acquire(int acq) {
+__device__ __forceinline__ void RAD_ARW_F(acquire)(int acq) {
   if (acq == 1) __threadfence_system();
   else if (acq != 2) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
 }
@@ -73,13 +77,13 @@ __device__ __forceinline__ void r3dh_ar_acquire(int acq) {
 //
 // `tl`, when not null, takes two wall-clock stamps: when the whole block has issued and drained
 // its stores, and when every peer's flag has been seen. A diagnostic: the eight-rank two-shot
-// passes it only for a launch asking for its timeline (r3dh_ar_tl_stamp).
+// passes it only for a launch asking for its timeline (RAD_ARW_F(tl_stamp)).
 template <int WS, typename S, int NPEERS>
-__device__ __forceinline__ void r3dh_ar_handshake(const HaloArWidePeers<S, NPEERS>& peers,
+__device__ __forceinline__ void RAD_ARW_F(handshake)(const RAD_ARW_PEERS_T<S, NPEERS>& peers,
                                                  unsigned int* __restrict__ my_flags, int b,
                                                  int rank, unsigned int val, int drain, int acq,
                                                  int pub, long long* tl = nullptr) {
-  r3dh_ar_drain(drain);
+  RAD_ARW_F(drain)(drain);
   __syncthreads();
   const int tid = threadIdx.x;
   if (tl && tid == 0) tl[0] = (long long)wall_clock64();
@@ -91,33 +95,33 @@ __device__ __forceinline__ void r3dh_ar_handshake(const HaloArWidePeers<S, NPEER
       __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p)
-        r3dh_ar_store_sys_rlx(&peers.flags[p][(size_t)b * WS + rank], val);
+        RAD_ARW_F(store_sys_rlx)(&peers.flags[p][(size_t)b * WS + rank], val);
     } else {
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p)
-        r3dh_ar_store_sys_rel(&peers.flags[p][(size_t)b * WS + rank], val);
+        RAD_ARW_F(store_sys_rel)(&peers.flags[p][(size_t)b * WS + rank], val);
     }
   }
   if (tid < NPEERS) {
     const unsigned int* f = &my_flags[(size_t)b * WS + peers.rank[tid]];
     unsigned long long z = 0;
-    while ((int)(r3dh_ar_load_sys_rlx(f) - val) < 0) {
+    while ((int)(RAD_ARW_F(load_sys_rlx)(f) - val) < 0) {
       __builtin_amdgcn_s_sleep(2);
-      if (++z > R3DH_AR_SPIN_MAX) __builtin_trap();  // lockstep violation
+      if (++z > RAD_ARW_U(SPIN_MAX)) __builtin_trap();  // lockstep violation
     }
   }
   __syncthreads();
   if (tl && tid == 0) tl[1] = (long long)wall_clock64();
-  r3dh_ar_acquire(acq);
+  RAD_ARW_F(acquire)(acq);
 }
 
-// The two halves of r3dh_ar_handshake, for a kernel that tells its peers how far it has come before
+// The two halves of RAD_ARW_F(handshake), for a kernel that tells its peers how far it has come before
 // it needs to know how far they have (the eight-rank two-shot's split form). Publish: once this
 // block's stores have drained, every peer's word [b][rank] takes `val`.
 template <int WS, typename S, int NPEERS>
-__device__ __forceinline__ void r3dh_ar_publish(const HaloArWidePeers<S, NPEERS>& peers, int b,
+__device__ __forceinline__ void RAD_ARW_F(publish)(const RAD_ARW_PEERS_T<S, NPEERS>& peers, int b,
                                                int rank, unsigned int val, int drain, int pub) {
-  r3dh_ar_drain(drain);
+  RAD_ARW_F(drain)(drain);
   __syncthreads();
   if (threadIdx.x == 0) {
     if (drain == 2) __threadfence_system();
@@ -125,19 +129,19 @@ __device__ __forceinline__ void r3dh_ar_publish(const HaloArWidePeers<S, NPEERS>
       __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p)
-        r3dh_ar_store_sys_rlx(&peers.flags[p][(size_t)b * WS + rank], val);
+        RAD_ARW_F(store_sys_rlx)(&peers.flags[p][(size_t)b * WS + rank], val);
     } else {
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p)
-        r3dh_ar_store_sys_rel(&peers.flags[p][(size_t)b * WS + rank], val);
+        RAD_ARW_F(store_sys_rel)(&peers.flags[p][(size_t)b * WS + rank], val);
     }
   }
 }
 
 // Await: wait until each of this block's words from every peer has reached `val`, then acquire
-// what they published before it. `tl` as r3dh_ar_handshake's, stamped on entry and on release.
+// what they published before it. `tl` as RAD_ARW_F(handshake)'s, stamped on entry and on release.
 template <int WS, typename S, int NPEERS>
-__device__ __forceinline__ void r3dh_ar_await(const HaloArWidePeers<S, NPEERS>& peers,
+__device__ __forceinline__ void RAD_ARW_F(await)(const RAD_ARW_PEERS_T<S, NPEERS>& peers,
                                              unsigned int* __restrict__ my_flags, int b,
                                              unsigned int val, int acq, long long* tl = nullptr) {
   const int tid = threadIdx.x;
@@ -145,26 +149,26 @@ __device__ __forceinline__ void r3dh_ar_await(const HaloArWidePeers<S, NPEERS>& 
   if (tid < NPEERS) {
     const unsigned int* f = &my_flags[(size_t)b * WS + peers.rank[tid]];
     unsigned long long z = 0;
-    while ((int)(r3dh_ar_load_sys_rlx(f) - val) < 0) {
+    while ((int)(RAD_ARW_F(load_sys_rlx)(f) - val) < 0) {
       __builtin_amdgcn_s_sleep(2);
-      if (++z > R3DH_AR_SPIN_MAX) __builtin_trap();  // lockstep violation
+      if (++z > RAD_ARW_U(SPIN_MAX)) __builtin_trap();  // lockstep violation
     }
   }
   __syncthreads();
   if (tl && tid == 0) tl[1] = (long long)wall_clock64();
-  r3dh_ar_acquire(acq);
+  RAD_ARW_F(acquire)(acq);
 }
 
-// The two-shot timeline (layout in r3dh_ar_shards.h), one stamp of the device wall clock.
-static_assert(R3DH_AR_TL_BLOCKS == R3DH_AR_WIDE_MAX_BLOCKS, "r3dh_ar_shards.h restates the ceiling");
-__device__ __forceinline__ void r3dh_ar_tl_stamp(long long* tl, int i) {
+// The two-shot timeline (layout in RAD_ARW_F(shards).h), one stamp of the device wall clock.
+static_assert(RAD_ARW_U(TL_BLOCKS) == RAD_ARW_U(WIDE_MAX_BLOCKS), "RAD_ARW_F(shards).h restates the ceiling");
+__device__ __forceinline__ void RAD_ARW_F(tl_stamp)(long long* tl, int i) {
   if (tl && threadIdx.x == 0) tl[i] = (long long)wall_clock64();
 }
 
 // Host side: checks stride and grid against the real allocations. Every scratch, flag and seq
 // pointer comes from hipMalloc / hipIpcOpenMemHandle, so the runtime can report its extent; a
 // pointer it cannot size is refused.
-inline void r3dh_ar_check_extent(long p, long need, const char* prefix, const char* what) {
+inline void RAD_ARW_F(check_extent)(long p, long need, const char* prefix, const char* what) {
   hipDeviceptr_t base = nullptr;
   size_t sz = 0;
   hipError_t e = hipMemGetAddressRange(&base, &sz, (hipDeviceptr_t)(uintptr_t)p);
@@ -178,3 +182,7 @@ inline void r3dh_ar_check_extent(long p, long need, const char* prefix, const ch
                              std::to_string(avail) + " bytes from the given pointer, needs " +
                              std::to_string(need));
 }
+
+#undef RAD_ARW_F
+#undef RAD_ARW_P
+#undef RAD_ARW_U

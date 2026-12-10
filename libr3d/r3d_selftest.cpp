@@ -1236,8 +1236,8 @@ static int w2a8_halo_build(W2a8Halo& w, long long M, long long N, long long K, u
                              const RadTensor*, int, RadLayout*);
     using RelayoutFn = int (*)(const RadParam*, int, int, const RadEncoding*, const int*,
                                const RadTensor*, int, void*, int64_t);
-    auto lay = (LayoutFn)dlsym(g_h, "r3dh_rad_layout_w2a8");
-    auto rel = (RelayoutFn)dlsym(g_h, "r3dh_rad_relayout_w2a8");
+    auto lay = (LayoutFn)dlsym(g_h, "halo_rad_layout_w2a8");
+    auto rel = (RelayoutFn)dlsym(g_h, "halo_rad_relayout_w2a8");
     if (!lay || !rel) return RAD_E_UNSUPPORTED;
     RadLayout lb{}, ls{};
     int rc = lay(pp, 5, 2, &e, sel_b, pb, 1, &lb);
@@ -2273,8 +2273,8 @@ static int build_w4nl_case(Case& c, const RadOpSchema* s, const W4nlSpec& sp, W4
                              const RadTensor*, int, RadLayout*);
     using RelayoutFn = int (*)(const RadParam*, int, int, const RadEncoding*, const int*,
                                const RadTensor*, int, void*, int64_t);
-    const LayoutFn lay = (LayoutFn)dlsym(g_h, "r3dh_rad_layout_moe_w4");
-    const RelayoutFn rel = (RelayoutFn)dlsym(g_h, "r3dh_rad_relayout_moe_w4");
+    const LayoutFn lay = (LayoutFn)dlsym(g_h, "halo_rad_layout_moe_w4");
+    const RelayoutFn rel = (RelayoutFn)dlsym(g_h, "halo_rad_relayout_moe_w4");
     if (!lay || !rel) { fail("moe_gemm_w4nl: the layout hooks are not exported"); return 1; }
     auto plane = [](RadTensor& t, void* d, uint32_t dt, long long r, long long cc) {
         t = RadTensor{};
@@ -3612,6 +3612,192 @@ static void check_router_gemm_m16_numerics()
     check_router_gemm_m16_body();
 }
 
+static void check_moe_band_overrun() {
+    std::printf("== moe router/gather: runtime row count vs band upper bound\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: moe band-bound check is not run");
+#else
+    using namespace moenum;
+    auto topk_fn    = (Launch)dlsym(g_h, "r3d_rad_moe_router_topk_bf16");
+    auto scatter_fn = (Launch)dlsym(g_h, "r3d_rad_router_topk_scatter");
+    auto gather_fn  = (Launch)dlsym(g_h, "r3d_rad_moe_gather");
+    if (!topk_fn || !scatter_fn || !gather_fn) {
+        fail("moe band-bound check: router/gather entry point missing");
+        return;
+    }
+
+    const long long M = 12, M_band = 64, NE = 48, TK = 8;
+    const long long T = M * TK, T_band = M_band * TK;
+    const int32_t kCanaryI32 = 0x5A5A5A5A;
+    const uint16_t kCanaryU16 = 0xA5A5u;
+    Dev dv;
+
+    StLcg32 rng(0x9050u);
+    std::vector<uint16_t> hlg((size_t)(M_band * NE));
+    for (auto& x : hlg) x = rng.next_bf16(4.0f);
+    void* dL = dv.put_vec(hlg);
+
+    /* 1. router_topk: M_band > M must launch M rows and leave tail canaries untouched. */
+    {
+        void* dI_ref = dv.alloc((size_t)T * sizeof(int32_t));
+        void* dW_ref = dv.alloc((size_t)T * sizeof(uint16_t));
+        std::vector<int32_t> hI_init((size_t)T_band, kCanaryI32);
+        std::vector<uint16_t> hW_init((size_t)T_band, kCanaryU16);
+        void* dI = dv.put_vec(hI_init);
+        void* dW = dv.put_vec(hW_init);
+
+        const RadTensor t_ref[3] = { dense(dL, RAD_BF16, M, NE),
+                                     dense(dI_ref, RAD_I32, M, TK),
+                                     dense(dW_ref, RAD_BF16, M, TK) };
+        const RadTensor t_bnd[3] = { dense(dL, RAD_BF16, M, NE),
+                                     dense(dI, RAD_I32, M, TK),
+                                     dense(dW, RAD_BF16, M, TK) };
+        const std::vector<RadParam> p_ref = { pi("M", M), pi("n_expert", NE),
+                                              pi("top_k", TK), pi("norm", 1) };
+        const std::vector<RadParam> p_bnd = { pi("M", M_band), pi("n_expert", NE),
+                                              pi("top_k", TK), pi("norm", 1) };
+        const std::vector<RadParam> p_bad = { pi("M", M - 1), pi("n_expert", NE),
+                                              pi("top_k", TK), pi("norm", 1) };
+
+        const int rc_ref = launch_sync(topk_fn, t_ref, 3, p_ref);
+        const int rc_bnd = launch_sync(topk_fn, t_bnd, 3, p_bnd);
+        const int rc_bad = launch_sync(topk_fn, t_bnd, 3, p_bad);
+        const long long d_i = dev_byte_diffs(dI, dI_ref, (size_t)T * sizeof(int32_t));
+        const long long d_w = dev_byte_diffs(dW, dW_ref, (size_t)T * sizeof(uint16_t));
+        auto gI = Dev::get_vec<int32_t>(dI, (size_t)T_band);
+        auto gW = Dev::get_vec<uint16_t>(dW, (size_t)T_band);
+        long long clobber = 0;
+        for (long long i = T; i < T_band; ++i) {
+            if (gI[(size_t)i] != kCanaryI32) ++clobber;
+            if (gW[(size_t)i] != kCanaryU16) ++clobber;
+        }
+        if (rc_ref == RAD_OK && rc_bnd == RAD_OK && rc_bad == RAD_E_SHAPE &&
+            d_i == 0 && d_w == 0 && clobber == 0)
+            ok("moe_router_topk_bf16: M=%lld under band M=%lld wrote exact rows, 0 tail clobbers",
+               M, M_band);
+        else
+            fail("moe_router_topk_bf16: rc=(%d,%d,%d) diff=(%lld,%lld) tail_clobber=%lld",
+                 rc_ref, rc_bnd, rc_bad, d_i, d_w, clobber);
+    }
+
+    /* 2. router_topk_scatter: same band-vs-runtime check across ids, weights, and sorted_tok. */
+    {
+        void* dI_ref   = dv.alloc((size_t)T * sizeof(int32_t));
+        void* dW_ref   = dv.alloc((size_t)T * sizeof(uint16_t));
+        void* dST_ref  = dv.alloc((size_t)T * sizeof(int32_t));
+        void* dOFF_ref = dv.alloc((size_t)(NE + 1) * sizeof(int32_t));
+        void* dCNT_ref = dv.alloc((size_t)NE * sizeof(int32_t));
+
+        std::vector<int32_t> hI_init((size_t)T_band, kCanaryI32);
+        std::vector<uint16_t> hW_init((size_t)T_band, kCanaryU16);
+        std::vector<int32_t> hST_init((size_t)T_band, kCanaryI32);
+        void* dI   = dv.put_vec(hI_init);
+        void* dW   = dv.put_vec(hW_init);
+        void* dST  = dv.put_vec(hST_init);
+        void* dOFF = dv.alloc((size_t)(NE + 1) * sizeof(int32_t));
+        void* dCNT = dv.alloc((size_t)NE * sizeof(int32_t));
+
+        const RadTensor t_ref[6] = { dense(dL, RAD_BF16, M, NE),
+                                     dense(dI_ref, RAD_I32, M, TK),
+                                     dense(dW_ref, RAD_BF16, M, TK),
+                                     vec(dST_ref, RAD_I32, T),
+                                     vec(dOFF_ref, RAD_I32, NE + 1),
+                                     vec(dCNT_ref, RAD_I32, NE) };
+        const RadTensor t_bnd[6] = { dense(dL, RAD_BF16, M, NE),
+                                     dense(dI, RAD_I32, M, TK),
+                                     dense(dW, RAD_BF16, M, TK),
+                                     vec(dST, RAD_I32, T),
+                                     vec(dOFF, RAD_I32, NE + 1),
+                                     vec(dCNT, RAD_I32, NE) };
+        const std::vector<RadParam> p_ref = { pi("M", M), pi("n_expert", NE), pi("n_local", NE),
+                                              pi("top_k", TK), pi("norm", 1),
+                                              pi("expert_base", 0) };
+        const std::vector<RadParam> p_bnd = { pi("M", M_band), pi("n_expert", NE),
+                                              pi("n_local", NE), pi("top_k", TK), pi("norm", 1),
+                                              pi("expert_base", 0) };
+        const std::vector<RadParam> p_bad = { pi("M", M - 1), pi("n_expert", NE),
+                                              pi("n_local", NE), pi("top_k", TK), pi("norm", 1),
+                                              pi("expert_base", 0) };
+
+        const int rc_ref = launch_sync(scatter_fn, t_ref, 6, p_ref);
+        const int rc_bnd = launch_sync(scatter_fn, t_bnd, 6, p_bnd);
+        const int rc_bad = launch_sync(scatter_fn, t_bnd, 6, p_bad);
+        const long long diffs =
+            dev_byte_diffs(dI, dI_ref, (size_t)T * sizeof(int32_t)) +
+            dev_byte_diffs(dW, dW_ref, (size_t)T * sizeof(uint16_t)) +
+            dev_byte_diffs(dST, dST_ref, (size_t)T * sizeof(int32_t)) +
+            dev_byte_diffs(dOFF, dOFF_ref, (size_t)(NE + 1) * sizeof(int32_t)) +
+            dev_byte_diffs(dCNT, dCNT_ref, (size_t)NE * sizeof(int32_t));
+        auto gI  = Dev::get_vec<int32_t>(dI, (size_t)T_band);
+        auto gW  = Dev::get_vec<uint16_t>(dW, (size_t)T_band);
+        auto gST = Dev::get_vec<int32_t>(dST, (size_t)T_band);
+        long long clobber = 0;
+        for (long long i = T; i < T_band; ++i) {
+            if (gI[(size_t)i] != kCanaryI32) ++clobber;
+            if (gW[(size_t)i] != kCanaryU16) ++clobber;
+            if (gST[(size_t)i] != kCanaryI32) ++clobber;
+        }
+        if (rc_ref == RAD_OK && rc_bnd == RAD_OK && rc_bad == RAD_E_SHAPE &&
+            diffs == 0 && clobber == 0)
+            ok("moe_router_topk_scatter: M=%lld under band M=%lld wrote exact rows, 0 tail clobbers",
+               M, M_band);
+        else
+            fail("moe_router_topk_scatter: rc=(%d,%d,%d) diffs=%lld tail_clobber=%lld",
+                 rc_ref, rc_bnd, rc_bad, diffs, clobber);
+    }
+
+    /* 3. moe_gather: M_band > M must write only M rows of y and leave tail canaries untouched. */
+    {
+        const long long gN = 128, gTK = 2, gT = M * gTK;
+        std::vector<uint16_t> hye((size_t)(gT * gN)), hew((size_t)gT);
+        std::vector<int32_t> hsorted((size_t)gT);
+        for (auto& x : hye) x = rng.next_bf16(2.0f);
+        for (auto& x : hew) x = rng.next_bf16(1.0f);
+        for (long long i = 0; i < gT; ++i) hsorted[(size_t)i] = (int32_t)i;
+        void* dYE = dv.put_vec(hye);
+        void* dEW = dv.put_vec(hew);
+        void* dSO = dv.put_vec(hsorted);
+        void* dY_ref = dv.alloc((size_t)(M * gN) * sizeof(uint16_t));
+        std::vector<uint16_t> hY_init((size_t)(M_band * gN), kCanaryU16);
+        void* dY = dv.put_vec(hY_init);
+
+        RadTensor absent{};
+        const RadTensor t_ref[6] = { dense(dYE, RAD_BF16, gT, gN),
+                                     dense(dEW, RAD_BF16, M, gTK),
+                                     vec(dSO, RAD_I32, gT),
+                                     absent, absent,
+                                     dense(dY_ref, RAD_BF16, M, gN) };
+        const RadTensor t_bnd[6] = { dense(dYE, RAD_BF16, gT, gN),
+                                     dense(dEW, RAD_BF16, M, gTK),
+                                     vec(dSO, RAD_I32, gT),
+                                     absent, absent,
+                                     dense(dY, RAD_BF16, M, gN) };
+        const std::vector<RadParam> p_ref = { pi("M", M), pi("n", gN), pi("top_k", gTK),
+                                              ps("dtype", "bf16"), ps("act", "none") };
+        const std::vector<RadParam> p_bnd = { pi("M", M_band), pi("n", gN), pi("top_k", gTK),
+                                              ps("dtype", "bf16"), ps("act", "none") };
+        const std::vector<RadParam> p_bad = { pi("M", M - 1), pi("n", gN), pi("top_k", gTK),
+                                              ps("dtype", "bf16"), ps("act", "none") };
+
+        const int rc_ref = launch_sync(gather_fn, t_ref, 6, p_ref);
+        const int rc_bnd = launch_sync(gather_fn, t_bnd, 6, p_bnd);
+        const int rc_bad = launch_sync(gather_fn, t_bnd, 6, p_bad);
+        const long long d_y = dev_byte_diffs(dY, dY_ref, (size_t)(M * gN) * sizeof(uint16_t));
+        auto gY = Dev::get_vec<uint16_t>(dY, (size_t)(M_band * gN));
+        long long clobber = 0;
+        for (long long i = M * gN; i < M_band * gN; ++i)
+            if (gY[(size_t)i] != kCanaryU16) ++clobber;
+        if (rc_ref == RAD_OK && rc_bnd == RAD_OK && rc_bad == RAD_E_SHAPE &&
+            d_y == 0 && clobber == 0)
+            ok("moe_gather: M=%lld under band M=%lld wrote exact rows, 0 tail clobbers",
+               M, M_band);
+        else
+            fail("moe_gather: rc=(%d,%d,%d) diff=%lld tail_clobber=%lld",
+                 rc_ref, rc_bnd, rc_bad, d_y, clobber);
+    }
+#endif
+}
+
 static void check_moe_numerics() {
     std::printf("== the grouped GEMMs, by value\n");
 #ifndef RAD_HAVE_HIP
@@ -4386,6 +4572,7 @@ static void check_qk_norm_rope_head_numerics() {
                       c.hd, c.rot, c.vn, c.bf16w ? "bf16" : "f32");
         Dev dv;
         void* qa = dv.put(x.data(), x.size() * 2);
+        void* qb = dv.put(x.data(), x.size() * 2);
         void* pd = dv.put(posv.data(), posv.size() * 4);
         void* gd = c.bf16w ? dv.put(wb.data(), wb.size() * 2)
                            : dv.put(wf.data(), wf.size() * 4);
@@ -4405,22 +4592,13 @@ static void check_qk_norm_rope_head_numerics() {
             return row->launch(&a, nullptr);
         };
         const int rc0 = call(k, qa);
+        const int rc1 = call(rk, qb);
         hipDeviceSynchronize();
-        std::vector<uint16_t> hb = x;
-        const int rc1 = [&]() {
-            RadTensor t[4] = {};
-            t[0] = dense(hb.data(), RAD_BF16, M, width);
-            t[1] = vec(posv.data(), RAD_I32, M);
-            void* hg = c.bf16w ? (void*)wb.data() : (void*)wf.data();
-            t[2] = vec(hg, gdt, c.hd);
-            t[3] = vec(hg, gdt, c.hd);
-            RadArgs a{ t, 4, pp.data(), (int)pp.size(), nullptr, 0, nullptr, 0, 1 };
-            return rk->launch(&a, nullptr);
-        }();
         if (rc0 || rc1) { fail("%s: launches returned %d, %d", what, rc0, rc1); ++nfail; continue; }
 
-        std::vector<uint16_t> ha(x.size());
+        std::vector<uint16_t> ha(x.size()), hb(x.size());
         hipMemcpy(ha.data(), qa, x.size() * 2, hipMemcpyDeviceToHost);
+        hipMemcpy(hb.data(), qb, x.size() * 2, hipMemcpyDeviceToHost);
         std::vector<double> ref;
         std::vector<uint16_t> y;
         ref.reserve(x.size());
@@ -4435,6 +4613,7 @@ static void check_qk_norm_rope_head_numerics() {
     }
     if (nfail) fail("qk_norm_rope: %d of %d cases failed", nfail, ncase);
     else ok("qk_norm_rope: %d geometries, %d byte-exact", ncase, ncmp);
+    dlclose(h);
 #endif
 }
 
@@ -6885,7 +7064,7 @@ static void check_attn_decode_h256_i8() {
     using namespace moenum;
     auto gqfn = (Launch)dlsym(g_h, "r3d_rad_gate_had_quant_i8g");
     if (!gqfn) { fail("r3d_rad_gate_had_quant_i8g is missing"); return; }
-    struct Case8 { const char* row; long long gqa, q_len, causal; const char* ghq; bool bf; long long window = 0; long long hd = 256; };
+    struct Case8 { const char* row; long long gqa, q_len, causal; const char* ghq; bool bf; long long window = 0; long long hd = 256; long long bs = 16; };
     static const Case8 cases[] = {
         { "attn_decode_h256_gqa6_i8", 6, 1, 1, "attn_decode_ghq_h256_gqa6_i8" },
         { "attn_decode_h256_gqa6_i8", 6, 4, 1, "attn_decode_ghq_h256_gqa6_i8" },
@@ -6911,6 +7090,28 @@ static void check_attn_decode_h256_i8() {
         { "attn_decode_h256_gqa8_bf16kv", 8, 8, 0, nullptr, true },
         { "attn_prefill_h256_gqa8_bf16kv", 8, 20, 1, nullptr, true },
         { "attn_prefill_h256_gqa8_bf16kv", 8, 60, 1, nullptr, true },
+        /* Qwen3.8 Flash Next's gqa 12 over a 4-token page, int8 and bf16 caches, plain and gated. */
+        { "attn_decode_h256_gqa12_i8", 12, 1, 1, "attn_decode_ghq_h256_gqa12_i8", false, 0, 256, 4 },
+        { "attn_decode_h256_gqa12_i8", 12, 5, 1, "attn_decode_ghq_h256_gqa12_i8", false, 0, 256, 4 },
+        { "attn_decode_h256_gqa12_i8", 12, 5, 0, nullptr, false, 0, 256, 4 },
+        { "attn_prefill_h256_gqa12_i8", 12, 20, 1, nullptr, false, 0, 256, 4 },
+        { "attn_prefill_h256_gqa12_i8", 12, 60, 1, nullptr, false, 0, 256, 4 },
+        { "attn_decode_h256_gqa12_bf16kv", 12, 1, 1, "attn_decode_ghq_h256_gqa12_bf16kv", true, 0, 256, 4 },
+        { "attn_decode_h256_gqa12_bf16kv", 12, 5, 1, "attn_decode_ghq_h256_gqa12_bf16kv", true, 0, 256, 4 },
+        { "attn_decode_h256_gqa12_bf16kv", 12, 5, 0, nullptr, true, 0, 256, 4 },
+        { "attn_prefill_h256_gqa12_bf16kv", 12, 20, 1, nullptr, true, 0, 256, 4 },
+        { "attn_prefill_h256_gqa12_bf16kv", 12, 60, 1, nullptr, true, 0, 256, 4 },
+        /* Qwen4-35B-A3B's gqa 8 over a 4-token page, the same set at q_len <= 8. */
+        { "attn_decode_h256_gqa8_bs4_i8", 8, 1, 1, "attn_decode_ghq_h256_gqa8_bs4_i8", false, 0, 256, 4 },
+        { "attn_decode_h256_gqa8_bs4_i8", 8, 8, 1, "attn_decode_ghq_h256_gqa8_bs4_i8", false, 0, 256, 4 },
+        { "attn_decode_h256_gqa8_bs4_i8", 8, 8, 0, nullptr, false, 0, 256, 4 },
+        { "attn_prefill_h256_gqa8_bs4_i8", 8, 20, 1, nullptr, false, 0, 256, 4 },
+        { "attn_prefill_h256_gqa8_bs4_i8", 8, 60, 1, nullptr, false, 0, 256, 4 },
+        { "attn_decode_h256_gqa8_bs4_bf16kv", 8, 1, 1, "attn_decode_ghq_h256_gqa8_bs4_bf16kv", true, 0, 256, 4 },
+        { "attn_decode_h256_gqa8_bs4_bf16kv", 8, 8, 1, "attn_decode_ghq_h256_gqa8_bs4_bf16kv", true, 0, 256, 4 },
+        { "attn_decode_h256_gqa8_bs4_bf16kv", 8, 8, 0, nullptr, true, 0, 256, 4 },
+        { "attn_prefill_h256_gqa8_bs4_bf16kv", 8, 20, 1, nullptr, true, 0, 256, 4 },
+        { "attn_prefill_h256_gqa8_bs4_bf16kv", 8, 60, 1, nullptr, true, 0, 256, 4 },
         /* Gemma 4's sliding layers: head_dim 256, gqa 2, window 1024 (context 2500 reaches past it, 100 does not), the bf16 and int8 caches, plain and q-pitched rows. */
         { "attn_decode_h256_gqa2_bf16kv", 2, 1, 1, nullptr, true, 1024 },
         { "attn_decode_h256_gqa2_bf16kv", 2, 16, 1, nullptr, true, 1024 },
@@ -6967,7 +7168,7 @@ static void check_attn_decode_h256_i8() {
         }
         bool gq_ok = true;
         char gq_msg[256] = {};
-        const long long hd = cs.hd, nkv = 2, nh = nkv * cs.gqa, bs = 16, ql = cs.q_len,
+        const long long hd = cs.hd, nkv = 2, nh = nkv * cs.gqa, bs = cs.bs, ql = cs.q_len,
                          row = cs.bf ? 2 * hd : 2 * hd + 4;
         const float scale = 1.0f / std::sqrt((float)hd);
         for (const long long ctx : { 100LL, 2500LL }) {
@@ -7864,8 +8065,8 @@ static void check_gemm_nt_bias_numerics() {
     skip("built without HIP: gemm_nt_bias is not run");
 #else
     using namespace moenum;
-    auto fn = (Launch)dlsym(g_h, "r3dh_rad_gemm_nt_bias");
-    if (!fn) { fail("r3dh_rad_gemm_nt_bias is missing"); return; }
+    auto fn = (Launch)dlsym(g_h, "halo_rad_gemm_nt_bias");
+    if (!fn) { fail("halo_rad_gemm_nt_bias is missing"); return; }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
     StLcg32 rng(0x67ABu); auto rnd = [&](float sc) { return rng.next_bf16(sc); };
@@ -9425,6 +9626,7 @@ int main(int argc, char** argv) {
         check_band_reach();
         check_logits_head_layout();
         check_shapes();
+        check_moe_band_overrun();
         check_moe_numerics();
         check_moe_i8a8_numerics();
         check_router_gemm_numerics();
@@ -9549,6 +9751,12 @@ int main(int argc, char** argv) {
         return (failed || g_fail) ? 1 : 0;
     }
 
+    /* --case attn_h256: the by-value h256 attention set alone. */
+    if (!std::strcmp(g_case, "attn_h256")) {
+        check_attn_decode_h256_i8();
+        dlclose(h);
+        return g_fail ? 1 : 0;
+    }
     /* The two-rank all-reduce is a check, not a row: --case ar_two_rank runs it alone (the
      * one-card protocol test needs ten runs, not ten full selftests). */
     if (!std::strcmp(g_case, "ar_two_rank")) {
