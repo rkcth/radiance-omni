@@ -295,6 +295,9 @@ int Engine::drain_streams() {
                     stream, rad_strerror(rc), rad_dev_last_error());
             if (status >= 0) status = rc;
         };
+        /* First: under RADIANCE_MOVER_SHARE=dma the compute stream then waits for the mover's DMA
+         * copies, which no stream carries, so its sync covers them. */
+        check(rank->mover.drain_dma(), "mover DMA copies");
         if (RadStream stream = rank->ctx.stream()) check(rank->ctx.quiesce(), "compute streams");
         if (RadStream stream = rank->mover.transfer_stream()) check(rad_stream_sync(stream), "expert transfer stream");
         check(rank->tierx.quiesce(), "KV transfer stream");
@@ -1192,6 +1195,7 @@ Engine::~Engine() {
         (void)rad_stream_sync(d2h_stream_);
     }
     for (auto& r : ranks_) {
+        (void)r->mover.drain_dma();
         if (RadStream s = r->mover.transfer_stream()) (void)rad_stream_sync(s);
         r->tierx.quiesce();
     }
@@ -1202,7 +1206,14 @@ Engine::~Engine() {
     /* Drain and close the checkpoint store before destroying rank streams/contexts so any
      * in-flight disk writes and RadEvents complete cleanly while the device layer is alive. */
     ck_store_.close();
-    for (auto& r : ranks_) r->ctx.shutdown();
+    for (auto& r : ranks_) {
+        /* Shared (RADIANCE_MOVER_SHARE), the mover's stream is the one ctx.shutdown destroys, and
+         * its DMA copies may still reach the arena it frees. */
+        if (r->mover.detach_compute() < 0)
+            fatal("rank %d: refusing to free memory after the mover's copies did not drain: %s",
+                  r->index, rad_dev_last_error());
+        r->ctx.shutdown();
+    }
     if (cards_claimed_) {
         const std::vector<int> cards = rank_devices();
         (void)rad_dev_cards_claim(cards.data(), (int)cards.size(), 0);

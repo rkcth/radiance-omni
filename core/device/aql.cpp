@@ -2346,6 +2346,8 @@ struct Event {
     Sig*       cur = nullptr;           /* the latest record; null before the first */
     bool       local = false;           /* RAD_EVENT_LOCAL: the record releases card-wide */
     bool       host = false;            /* RAD_EVENT_HOST_WAIT: the host may synchronise on it */
+    bool       sys = false;             /* RAD_EVENT_ACQUIRE_SYSTEM: waits acquire at system scope */
+    bool       dma = false;             /* `cur` is a rad_event_dma word nothing has completed yet */
     std::mutex mu;
 };
 
@@ -2360,6 +2362,7 @@ int a_event_create(RadEvent* out, unsigned flags) {
     if (!e) return RAD_E_NOMEM;
     e->local = (flags & RAD_EVENT_LOCAL) != 0;
     e->host = (flags & RAD_EVENT_HOST_WAIT) != 0;
+    e->sys = (flags & RAD_EVENT_ACQUIRE_SYSTEM) != 0;
     *out = (RadEvent)e;
     return RAD_OK;
 }
@@ -2394,12 +2397,13 @@ Sig* record_arm(Event* e, Stream* s, int* rel) {
 
 /* The record carrying `g` is enqueued: it becomes the event's latest, and the previous signal
  * retires to the pool. */
-void record_adopt(Event* e, Sig* g) {
+void record_adopt(Event* e, Sig* g, bool dma = false) {
     Sig* old = nullptr;
     {
         std::lock_guard<std::mutex> lk(e->mu);
         old = e->cur;
         e->cur = g;
+        e->dma = dma;
     }
     if (old) sig_retire(old);
 }
@@ -2446,8 +2450,9 @@ int a_event_wait(RadStream rs, RadEvent re) {
     if (!e->cur) return RAD_OK;               /* never recorded: nothing to wait for */
     uint64_t idx = 0;
     /* A producer on this card wrote through the shared L2, so agent scope suffices; an SDMA
-     * producer (bypasses L2), another card, or the host needs system scope. */
-    const int acq = (!e->cur->dma && e->cur->agent.handle == s->agent.handle)
+     * producer (bypasses L2), another card, the host or an event created with
+     * RAD_EVENT_ACQUIRE_SYSTEM needs system scope. */
+    const int acq = (!e->sys && !e->cur->dma && e->cur->agent.handle == s->agent.handle)
                         ? HSA_FENCE_SCOPE_AGENT
                         : HSA_FENCE_SCOPE_SYSTEM;
     RAD_TRY(barrier(s, e->cur->h, hsa_signal_t{0}, acq, HSA_FENCE_SCOPE_NONE, &idx));
@@ -3701,6 +3706,20 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
     Sig* in = (Sig*)mark;
     DmaQueue* lane = dma_queue_open(ord);
     std::lock_guard<std::mutex> lk(dq->mu);
+    const bool yields = n > 0 && lane && lane->ever_held && lane->gate.handle && !(flags & RAD_XP_NO_YIELD);
+    if (flags & RAD_XP_NO_WAIT) {
+        /* The whole list, its wrap padding included (at most one packet's worth, since a list is
+         * far smaller than the ring), must fit now: refused before a dword is written. */
+        uint64_t need = (in ? 6 : 0) + (yields ? 6 : 0) + (done ? 4 : 0) + 4 + 6;
+        const uint64_t cap = kDmaRingBytes / 4;
+        for (int i = 0; i < n && need <= cap; ++i)
+            need += 7 * (bytes[i] / kSdmaMaxCopy + (bytes[i] % kSdmaMaxCopy != 0));
+        dq->seen = dma_read(dq);
+        if (need > cap || need * 4 > kDmaRingBytes - (dq->w - dq->seen)) {
+            device_set_error("rad_xp_list: the DMA ring has no room for the list");
+            return RAD_E_FULL;
+        }
+    }
     int rc = RAD_OK;
     if (in) {
         const uint64_t ia = sig_value_addr(in);
@@ -3718,8 +3737,7 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
             in->xp_dev.store(ord, std::memory_order_release);
         }
     }
-    if (rc == RAD_OK && n > 0 && lane && lane->ever_held && lane->gate.handle &&
-        !(flags & RAD_XP_NO_YIELD)) {
+    if (rc == RAD_OK && yields) {
         const uint64_t ga = (uint64_t)lane->gate.handle + offsetof(amd_signal_t, value);
         const uint32_t gate[6] = { kSdmaPoll | (3u << 28) /* equal */ | (1u << 31) /* memory */,
                                    (uint32_t)ga, (uint32_t)(ga >> 32), 0u, 1u /* the low bit */,
@@ -3754,10 +3772,11 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
     return rc;
 }
 
-/* rad_event_dma: a fresh signal for the event, at 0. The caller arms it with a 1 written in stream
- * order: a host store could land ahead of a wait still queued for the previous copy, and an event
- * record completes by reaching 0, the value the wait looks for. A fresh signal each time keeps two
- * uses from sharing one word. */
+/* rad_event_dma: a fresh signal for the event, at 1, so the event reads pending from the moment it
+ * is adopted: a query between this call and the caller's arm must not report a copy that has not
+ * run. The caller still arms it with a 1 written in stream order, and the list writes the 0 that
+ * completes it. A fresh signal each time keeps two uses from sharing one word, so this store
+ * cannot overtake a wait still queued for an earlier copy. */
 int a_event_dma(RadEvent re, RadStream rs, uint32_t** word) {
     if (!word) { device_set_error("rad_event_dma: null word"); return RAD_E_INVAL; }
     if (capturing()) {
@@ -3770,12 +3789,38 @@ int a_event_dma(RadEvent re, RadStream rs, uint32_t** word) {
     if (!e || !s) { device_set_error("rad_event_dma: null or foreign argument"); return RAD_E_INVAL; }
     Sig* g = sig_get(e->host);
     if (!g) { device_set_error("rad_event_dma: no signal could be made"); return RAD_E_DEVICE; }
-    hsa_signal_silent_store_relaxed(g->h, 0);
+    hsa_signal_silent_store_relaxed(g->h, 1);
     g->agent = s->agent;
     g->dma = true;
-    record_adopt(e, g);
+    record_adopt(e, g, /*dma=*/true);
     *word = (uint32_t*)(uintptr_t)sig_value_addr(g);
     return RAD_OK;
+}
+
+/* rad_event_dma_complete: the copy went elsewhere, so no list will write the word's 0. A barrier
+ * packet carrying the word's own signal as its completion signal takes it from 1 to 0 when the
+ * packet completes, in stream order behind the copy and behind an arm already queued, without
+ * adopting a new signal: the word goes back to the pool like any other once a later record
+ * retires it. Refused for an event whose word was already completed, which would go below 0. */
+int a_event_dma_complete(RadEvent re, RadStream rs) {
+    Event* e = ev_of(re);
+    Stream* s = ours(rs);
+    if (!e || !s) { device_set_error("rad_event_dma_complete: null or foreign argument"); return RAD_E_INVAL; }
+    if (capturing()) {
+        device_set_error("rad_event_dma_complete: a tape cannot record it; pause the tape");
+        return RAD_E_STATE;
+    }
+    std::lock_guard<std::mutex> lk(e->mu);
+    /* At 1 the word is still the caller's: a list it was handed may already have written 0. */
+    if (!e->cur || !e->dma || hsa_signal_load_scacquire(e->cur->h) != 1) {
+        device_set_error("rad_event_dma_complete: the event has no DMA word outstanding");
+        return RAD_E_STATE;
+    }
+    const int rel = e->local ? HSA_FENCE_SCOPE_AGENT : HSA_FENCE_SCOPE_SYSTEM;
+    uint64_t idx = 0;
+    const int rc = barrier(s, hsa_signal_t{0}, e->cur->h, HSA_FENCE_SCOPE_NONE, rel, &idx);
+    if (rc == RAD_OK) e->dma = false;
+    return rc;
 }
 
 int64_t a_xp_behind(int ord) {
@@ -5117,6 +5162,11 @@ bool ride_reusable(void* token) {
     return reusable(g);
 }
 
+int64_t signals_made() {
+    std::lock_guard<std::mutex> lk(pool().mu);
+    return (int64_t)pool().by_handle.size();
+}
+
 int chain_probe(void* stream, unsigned* x, unsigned* seen, unsigned pairs, unsigned blocks) {
     if (!ours(stream) || !x || !seen) return RAD_E_INVAL;
     for (unsigned i = 0; i < pairs; ++i)
@@ -5246,6 +5296,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.gate_open = a_gate_open;
         g_aql.gate_room = a_gate_room;
         g_aql.event_dma = a_event_dma;
+        g_aql.event_dma_complete = a_event_dma_complete;
         return &g_aql;
     }();
     return b;
@@ -5501,6 +5552,7 @@ namespace aql {
 void set_profiling_enabled(bool) {}
 bool profiling_enabled() { return false; }
 bool ride_reusable(void*) { return false; }
+int64_t signals_made() { return 0; }
 int chain_probe(void*, unsigned*, unsigned*, unsigned, unsigned) { return RAD_E_UNSUPPORTED; }
 int chain_marks(void*, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
 int chain_asks(void*, const void*, void*, uint64_t, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }

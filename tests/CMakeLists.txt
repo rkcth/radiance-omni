@@ -564,6 +564,16 @@ if(RAD_HIP_FOUND)
       TIMEOUT ${RAD_TEST_TIMEOUT}
       ENVIRONMENT "${RAD_TEST_CARD_ENV}")
   endforeach()
+  # Default place_test_card exercises RADIANCE_MOVER_SHARE=dma; also run the mover's card tests
+  # with the mover on its own stream (0) and on the compute stream (1): the mode is read once a process.
+  foreach(mode 0 1)
+    add_test(NAME place_test_card_share_${mode} COMMAND place_test -perf_)
+    set_tests_properties(place_test_card_share_${mode} PROPERTIES
+      LABELS gpu
+      SKIP_RETURN_CODE 77
+      TIMEOUT ${RAD_TEST_TIMEOUT}
+      ENVIRONMENT "${RAD_TEST_CARD_ENV};RADIANCE_MOVER_SHARE=${mode}")
+  endforeach()
 elseif(RAD_CUDA_FOUND)
   foreach(n quant_tcq_gpu_test quant_ggml_gpu_test)
     add_test(NAME ${n}_card COMMAND ${n} -perf_)
