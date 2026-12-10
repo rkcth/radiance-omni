@@ -412,6 +412,12 @@ endif()
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libhalo/CMakeLists.txt)
   add_subdirectory(libhalo)
 endif()
+# libr2d: the RDNA2 (gfx103x, `gfx10-3-generic`) kernel library, built only when RAD_GPU_TARGETS
+# names an RDNA2 target. RDNA2 has no matrix cores, so its rows are wave32 VALU kernels; every
+# hardware-neutral op is libgeneric's, which the loader ranks right behind this library.
+if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libr2d/CMakeLists.txt)
+  add_subdirectory(libr2d)
+endif()
 # libv20: Vega 20 / MI60 (gfx906, wave64) kernel library, built only when RAD_GPU_TARGETS names gfx906.
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libv20/CMakeLists.txt)
   add_subdirectory(libv20)
@@ -464,6 +470,9 @@ endif()
 # as /usr; the include spelling is unchanged because the target's include path is radiance/ itself.
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/abi/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance
+        FILES_MATCHING PATTERN "*.h")
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/kernelcommon/
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance/kernelcommon
         FILES_MATCHING PATTERN "*.h")
 
 # (b) The ABI target as radiance::abi. It carries the include path, RAD_DEFAULT_HOME and RAD_HAVE_HIP,
