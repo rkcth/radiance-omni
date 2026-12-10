@@ -755,6 +755,11 @@ static const RadConstraint cKvF16[]  = { C_IN("kv_dtype", "f16"), C_DIV("head_di
                                          C_DIV("block_size", 16) };
 /* head_dim is 128 or 256 (the launcher refuses anything else); the constraint system has no
  * int-set form, so the row states the range and the kernel enforces the set. */
+static const RadConstraint cQsaScore[] = {
+    C_DIV("n", 32), C_GE("n", 32), C_LE("n", 256), C_GE("heads", 1), C_LE("heads", 8),
+    C_GE("blocks", 1), C_IN("dtype", "bf16"),
+};
+
 static const RadConstraint cMlaProject[] = { C_GE("M", 1),
                                              C_LE("M", 65535),
                                              C_GE("heads", 1),
@@ -1305,12 +1310,16 @@ static const RadConstraint cLoraShrinkWmmaQ[] = {
 };
 
 #ifdef R3D_EXPERT_IQR
+/* One below moe_gemm_iqr, which serves the same geometries: these rows decode each weight where
+ * it is read (a wave a 16x16 tile, state() + mad() a byte in the K loop), and with the experts in
+ * an expert_tiered host pool every one of those reads crosses the link. At a tie they won as the
+ * rows declared first, making n_expert = 512 gate_up ~20-25x slower than moe_gemm_iqr. */
 template<size_t Count>
 static constexpr RadKernelInfo iqr_gate(const char* name, const RadConstraint (&constraints)[Count]) {
        return {name, "moe_gemm_q", "moe", "Routed IQR gate and up projections in sorted slot order",
               "even/odd expert tables; each half padded to the wider class; dropped rows zeroed",
               "token i8 and f32 group scales; trellis u4, MAD16 and row/column f32 scales; bf16 result",
-              RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, constraints, Count, nullptr, 0, nullptr, nullptr, nullptr,
+              RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY - 1, constraints, Count, nullptr, 0, nullptr, nullptr, nullptr,
               r3dh_moe_iqr_launch, nullptr, r3dh_moe_iqr_layout, r3dh_moe_iqr_relayout,
               r3dh_moe_iqr_shape, r3dh_moe_iqr_unrelayout};
 }
@@ -2360,6 +2369,15 @@ ROW_DEV_NOTUNE("attn_decode_ghq_h256_gqa8_i8", "attn_paged_gate_had_quant", "att
     "attn_decode_h256_gqa8_i8's geometry; gate_had_quant_i8g over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
     "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
     R3D_PRIO_ATTN_DECODE, cAttnDecodeGhqH256G8I8, r3d_rad_attn_decode_ghq_h256_gqa8_i8, r3d_rad_attn_decode_ghq_h256_gqa8_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_ghq_i8),
+
+/* The QSA indexer's score. One workgroup per query, one wave per block: a lane owns n/32 consecutive
+ * dims of the query heads and the block key, so a head's dot product is one wave reduction and the
+ * block key is read once for all heads (the head loop is inside the block loop). */
+ROW_DEV_NOTUNE("qsa_score_bf16", "qsa_score", "attn",
+    "the QSA indexer's block score: relu per (block, head), summed over heads, over 1/sqrt(n)",
+    "n a multiple of 32 up to 256, at most 8 heads, any block count and any M",
+    "bf16 queries and block keys, an i32 page-id table, f32 scores; a negative table entry scores -inf and not zero",
+    R3D_PRIO_ONLY, cQsaScore, r3d_rad_qsa_score, nullptr, nullptr, nullptr, r3d_shape_qsa_score),
 
 ROW_DEV_NOTUNE("mla_project_bf16", "mla_project", "attn",
     "per-head absorbed MLA projections",
