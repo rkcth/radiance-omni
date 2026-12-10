@@ -14764,10 +14764,10 @@ struct ArchCases {
             nullptr, 0, {}, 0xffe0279edb231d37ull);
         add("gemma4", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return gemma4::declare(b, &g4m, &c); },
-            gemma4::step, 0, {}, 0x1e53fe333365afa7ull);
+            gemma4::step, 0, {}, 0x27673eff244740fcull);
         add("gemma4 + DFlash", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 15); return gemma4::declare(b, &g4df, &c); },
-            gemma4::step, 15, {}, 0x4a78342d0e461253ull);
+            gemma4::step, 15, {}, 0xfef485d33cd45ca6ull);
         add("embgemma2", [this](RadBuilder* b) {
                 auto c = eg2_ctx(); return embgemma2::declare(b, eg2.meta(), &c); },
             embgemma2::step, 0, {}, 0xac72c705bc97d2b3ull);

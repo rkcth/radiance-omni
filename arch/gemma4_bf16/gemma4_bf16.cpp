@@ -426,11 +426,13 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
     }
     if (want_bidi) {
         if (op_attn_row) {
-            op_bidi_row  = attn("attn_paged_qrow", {w.qkv}, 0, 0);
-            op_ahead_row = attn("attn_paged_qrow_ahead", {w.qkv}, 0, 0);
+            op_bidi_row = attn("attn_paged_qrow", {w.qkv}, 0, 0);
+            if (rad_op_declared(b, "attn_paged_qrow_ahead"))
+                op_ahead_row = attn("attn_paged_qrow_ahead", {w.qkv}, 0, 0);
         } else {
-            op_bidi  = attn("attn_paged", {w.q}, 0, 0);
-            op_ahead = attn("attn_paged_ahead", {w.q}, 0, 0);
+            op_bidi = attn("attn_paged", {w.q}, 0, 0);
+            if (rad_op_declared(b, "attn_paged_ahead"))
+                op_ahead = attn("attn_paged_ahead", {w.q}, 0, 0);
         }
     }
 
@@ -581,8 +583,9 @@ int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre) {
                           RAD_NOWEIGHTS),
                        {w.q}, {w.attn});
         };
-        op_bidi  = bidi("attn_paged");
-        op_ahead = bidi("attn_paged_ahead");
+        op_bidi = bidi("attn_paged");
+        if (rad_op_declared(b, "attn_paged_ahead"))
+            op_ahead = bidi("attn_paged_ahead");
     }
     if (g.world > 1)
         op_ar = decl_all_reduce(b, g, w.h);
@@ -809,8 +812,13 @@ void Gemma4Attn::attend_bidi(RadCtx* c, const RadBatch* batch, bool q_dense) con
         /* A run longer than the window has rows that miss its far end under a two-sided window;
          * transformers' mask bounds only the keys behind. */
         const bool ahead = n > cls.window;
-        const rad_op bidi_row = ahead && op_ahead_row ? op_ahead_row : op_bidi_row;
-        const rad_op bidi     = ahead && op_ahead ? op_ahead : op_bidi;
+        if (ahead && !(op_bidi_row ? op_ahead_row : op_ahead)) {
+            rad_step_fail(c, "gemma4_bf16: bidirectional vision run exceeds sliding window and no "
+                             "attn_paged_*_ahead kernel is available");
+            return;
+        }
+        const rad_op bidi_row = ahead ? op_ahead_row : op_bidi_row;
+        const rad_op bidi     = ahead ? op_ahead : op_bidi;
         if (op_bidi_row) {
             RAD_ISSUE_N(c, bidi_row, n, bcol_at(w.qkv, r0, qkvd, 0, qd, n),
                         kv_cache(kv, kv_layer), tb, used, RAD_NONE, RAD_NONE, RAD_NONE, out);
