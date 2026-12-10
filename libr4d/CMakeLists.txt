@@ -217,6 +217,8 @@ set(R4D_UNITS
   "r4d_ihc_bf16|"
   "r4d_dfly|"
   "r4d_idx_util|"
+  # Zero-Sync GPU Multilingual Vocab Guard (sample_mguard_gate, sample_mguard_apply; chained-safe).
+  "r4d_mguard|"
 )
 
 set(R4D_SRC "")

@@ -35,6 +35,7 @@
 #include "sched/scheduler.h"
 #include "sched/draft_depth.h"       /* --draft-depth adaptive: the stop rule */
 #include "sample/multilingual_guard.h"
+#include "mguard_wire.h"
 #include "sample/vocab_view.h"
 #include "runtime/rank_barrier.h"
 #include "format/omni.h"
@@ -1342,12 +1343,15 @@ private:
      * committed tokens in `multilingual_guard_commit_step`. */
     struct MguardSeqEntry {
         MultilingualGuardState state{};
-        CastFenceState         fence{};
+        MguardFenceState       fence{};
         ReasoningCount         think{};
-        size_t                 fence_seen  = 0;
-        bool                   fence_init  = false;
-        bool                   has_think   = false;
-        bool                   was_in_think = false;
+        ReasoningSpan          rspan{};
+        size_t                 fence_seen      = 0;
+        bool                   fence_init      = false;
+        bool                   has_think       = false;
+        bool                   was_in_think    = false;
+        int32_t                gpu_slot        = -1;
+        bool                   gpu_needs_reset = true;
     };
     struct MguardStepSeq {
         uint64_t               seq              = 0;
@@ -1355,21 +1359,31 @@ private:
         int32_t                first_row        = -1;
         int32_t                n_pos            = 0;
         bool                   is_tree          = false;
-        bool                   guard1_suspended = false;
+        uint8_t                row_guard1[RAD_SCHED_MAX_SPEC + 1]{};
         uint8_t                row_guard2[RAD_SCHED_MAX_SPEC + 1]{};
+        uint8_t                row_reset_ema[RAD_SCHED_MAX_SPEC + 1]{};
         int32_t                draft_parent[RAD_SCHED_MAX_SPEC]{};
         MultilingualGuardState committed_state{};
     };
     MultilingualGuard                                      mguard_;
     MultilingualGuardConfig                                mguard_cfg_{};
-    std::shared_ptr<const CastFenceVocab>                  mguard_fence_vocab_;
+    std::shared_ptr<const MguardFenceVocab>                mguard_fence_vocab_;
     std::unordered_map<uint64_t, MguardSeqEntry>           mguard_states_;
     std::vector<MguardStepSeq>                             mguard_step_seqs_;
-    /* Rank-0 -> all-ranks TP gate decision rendezvous (used only when mguard_.loaded() && tp > 1). */
+    /* Rank-0 -> all-ranks TP gate decision rendezvous (used only on CPU fallback when tp > 1). */
     MguardTpRendezvous                                     mguard_tp_;
     std::vector<uint8_t>                                   mguard_shared_row_active_;
     std::vector<int32_t>                                   mguard_shared_row_group_;
     std::vector<float>                                     mguard_shared_row_gate_;
+    /* Zero-sync GPU multilingual guard state (RADIANCE_MLGUARD_GPU=1 when backend ops resolve). */
+    bool                                                   mguard_gpu_active_          = false;
+    bool                                                   mguard_gpu_step_issued_     = false;
+    bool                                                   mguard_slot_exhaust_warned_ = false;
+    int64_t                                                mguard_gpu_seq_cap_         = 0;
+    std::vector<int32_t>                                   mguard_free_slots_;
+    std::vector<std::pair<int32_t, int32_t>>               mguard_pending_commits_;
+    std::vector<RadMguardRowDesc>                          mguard_row_desc_host_;
+    std::vector<int32_t>                                   mguard_commit_host_;
     void stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& so);
     void abort_multilingual_guard_tp(int err);
     int  issue_multilingual_guard(Rank& r, const RadBatch* b);
@@ -1549,5 +1563,12 @@ private:
     void xstats_close();
     void rank_loop(int rank);
 };
+
+/* Returns true iff a multi-rank TP Program guarantees bitwise-identical pre-lm_head `hidden`
+ * across ranks (required by the zero-sync GPU multilingual guard path under tp > 1): requires
+ * `--tp-wire exact` (`tp_wire_exact != 0`) and only known deterministic ascending-rank-order
+ * exact all-reduce kernels (refusing lossy `wht6`/`ti8` and non-deterministic ring/tree/RCCL
+ * collectives). */
+bool mguard_tp_gpu_exact_ok(int tp_wire_exact, const Program& prog);
 
 }  /* namespace rad */

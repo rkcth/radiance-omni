@@ -789,6 +789,7 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.cast_last_user_hash = r.cast_last_user_hash;
             rq.cast_last_user_end_tok = r.cast_last_user_end_tok;
             rq.cast_last_role_is_user = r.cast_last_role_is_user;
+            rq.mguard_prompt_flags = r.mguard_prompt_flags;
             if (!r.continued.empty()) rq.cast_continued_text = r.continued;
             rq.cvec_offset = cvec.offset;
             uint64_t combined_salt = cvec.salt;

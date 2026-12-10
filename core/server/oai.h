@@ -180,6 +180,8 @@ struct OaiRequest {
     uint64_t cast_last_user_hash = 0;
     int32_t  cast_last_user_end_tok = -1;
     bool     cast_last_role_is_user = false;
+    /* Packed 1-byte user-turn script scan for opt-in multilingual guard prompt prior. */
+    uint8_t  mguard_prompt_flags = 0;
     /* The reply parser this request's render produced. Per request, not per server: it binds the
      * model's format to the tools this call sent, so concurrent requests may need different
      * parsers. */
