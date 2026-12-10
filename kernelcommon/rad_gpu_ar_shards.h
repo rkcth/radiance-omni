@@ -1,10 +1,5 @@
-/* Ported from libhalo/halo_ar_shards.h, verbatim but for the halo_ -> r3dh_ rename. */
-/* Derived from libr4d/r4d_ar_shards.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 #pragma once
-// r3dh_ar_shards.h: the exact two-shot's shard table. Shard s is the 16-byte words
+// rad_gpu_ar_shards.h: the exact two-shot's shard table. Shard s is the 16-byte words
 // [off[s], off[s+1]) and is reduced by rank s. Host only and HIP-free: the launcher, the plugin
 // shim (which sizes scratch and picks the block count from it) and the selftest (which prints it)
 // must derive the same table from the same inputs.
@@ -16,48 +11,48 @@
 // crosses, not its fold (fp32, ascending rank), so every table gives the same bits.
 #include <cstdlib>
 
-// Below R3DH_AR8_MIN_ELEMS_DEFAULT elements the weights and the pieces do not apply: a
+// Below RAD_GPU_AR8_MIN_ELEMS_DEFAULT elements the weights and the pieces do not apply: a
 // decode-sized message pays more for the extra handshakes and the uneven split than its link time
 // saves (measured on the eight R9700: 196608 elements run fastest even and in one piece, 524288
 // already gain from weights and two pieces).
-// The eight-rank two-shot's form, its launch parameter `form` (r3dh_ar_twoshot_Nrank_exact.hip):
+// The eight-rank two-shot's form, its launch parameter `form` (r4d_ar_twoshot_Nrank_exact.hip):
 // lockstep (one handshake a step), ring (the first hop sent to the ranks in ring order from the
 // next one) or split (ring, and a flag after each half of a step, each awaited only where its data
 // is read). Every form folds the same words in the same order, so all give the same bits. The
-// engine runs lockstep; the other two exist to time a board (r3dh_selftest --perfar8).
-enum { R3DH_AR8_FORM_LOCKSTEP = 0, R3DH_AR8_FORM_RING = 1, R3DH_AR8_FORM_SPLIT = 2 };
+// engine runs lockstep; the other two exist to time a board (r4d_selftest --perfar8).
+enum { RAD_GPU_AR8_FORM_LOCKSTEP = 0, RAD_GPU_AR8_FORM_RING = 1, RAD_GPU_AR8_FORM_SPLIT = 2 };
 enum {
-  R3DH_AR_SHARD_WEIGHT_MAX = 65535,
-  R3DH_AR8_MIN_ELEMS_DEFAULT = 262144,
+  RAD_GPU_AR_SHARD_WEIGHT_MAX = 65535,
+  RAD_GPU_AR8_MIN_ELEMS_DEFAULT = 262144,
 };
 
 // The eight-rank two-shot's settings. The engine runs the defaults: weights from each card's
-// slowest PCIe hop (r3dh_ar_weights_from_rates, r3dh_ar_links.h), the piece count from the message
-// size (r3dh_ar8_auto_pieces), both from R3DH_AR8_MIN_ELEMS_DEFAULT elements. r3dh_selftest sets
-// others through r3dh_ar8_test_settings (halo.h) to check unequal and empty shards, fixed piece
+// slowest PCIe hop (r4d_ar_weights_from_rates, r4d_ar_links.h), the piece count from the message
+// size (rad_gpu_ar8_auto_pieces), both from RAD_GPU_AR8_MIN_ELEMS_DEFAULT elements. r4d_selftest sets
+// others through rad_gpu_ar8_test_settings (r4d.h) to check unequal and empty shards, fixed piece
 // counts and the floors, and to time another board's weights.
-enum { R3DH_AR8_WEIGHTS_AUTO = 0, R3DH_AR8_WEIGHTS_EVEN = 1, R3DH_AR8_WEIGHTS_SET = 2 };
-struct HaloAr8Settings {
-  int weights = R3DH_AR8_WEIGHTS_AUTO;
-  int w[8] = { 0 };       // R3DH_AR8_WEIGHTS_SET: the eight weights
-  int pieces = 0;         // 0: r3dh_ar8_auto_pieces
-  long long weights_min = R3DH_AR8_MIN_ELEMS_DEFAULT;
-  long long pieces_min = R3DH_AR8_MIN_ELEMS_DEFAULT;
+enum { RAD_GPU_AR8_WEIGHTS_AUTO = 0, RAD_GPU_AR8_WEIGHTS_EVEN = 1, RAD_GPU_AR8_WEIGHTS_SET = 2 };
+struct RadGpuAr8Settings {
+  int weights = RAD_GPU_AR8_WEIGHTS_AUTO;
+  int w[8] = { 0 };       // RAD_GPU_AR8_WEIGHTS_SET: the eight weights
+  int pieces = 0;         // 0: rad_gpu_ar8_auto_pieces
+  long long weights_min = RAD_GPU_AR8_MIN_ELEMS_DEFAULT;
+  long long pieces_min = RAD_GPU_AR8_MIN_ELEMS_DEFAULT;
 };
 
 // The piece count when none is set, by message size in elements: more pieces
 // shorten the one-way first and last steps ((K+1)/K of the link time) but add a handshake each,
 // which only a large message amortises (measured at 4,1,0,4,0,1,4,4: K2 best at 524288, K4 at
 // 2097152, K8 at 8388608).
-inline int r3dh_ar8_auto_pieces(long long numel) {
+inline int rad_gpu_ar8_auto_pieces(long long numel) {
   if (numel < 262144) return 1;
   if (numel < 1048576) return 2;
   if (numel < 4194304) return 4;
   return 8;
 }
 
-// "lockstep", "ring" or "split" as R3DH_AR8_FORM_*; -1 for anything else.
-inline int r3dh_ar8_form_parse(const char* s) {
+// "lockstep", "ring" or "split" as RAD_GPU_AR8_FORM_*; -1 for anything else.
+inline int rad_gpu_ar8_form_parse(const char* s) {
   if (!s) return -1;
   const char* names[3] = { "lockstep", "ring", "split" };
   for (int f = 0; f < 3; ++f) {
@@ -69,9 +64,9 @@ inline int r3dh_ar8_form_parse(const char* s) {
   return -1;
 }
 
-// `ws` non-negative integers separated by commas, each at most R3DH_AR_SHARD_WEIGHT_MAX, summing
+// `ws` non-negative integers separated by commas, each at most RAD_GPU_AR_SHARD_WEIGHT_MAX, summing
 // to more than zero; nothing else (no blanks, signs or trailing text).
-inline bool r3dh_ar_shard_weights_parse(const char* s, int ws, int* w) {
+inline bool rad_gpu_ar_shard_weights_parse(const char* s, int ws, int* w) {
   if (!s) return false;
   long sum = 0;
   for (int i = 0; i < ws; ++i) {
@@ -79,7 +74,7 @@ inline bool r3dh_ar_shard_weights_parse(const char* s, int ws, int* w) {
     long v = 0;
     while (*s >= '0' && *s <= '9') {
       v = v * 10 + (*s++ - '0');
-      if (v > R3DH_AR_SHARD_WEIGHT_MAX) return false;
+      if (v > RAD_GPU_AR_SHARD_WEIGHT_MAX) return false;
     }
     w[i] = (int)v;
     sum += v;
@@ -92,7 +87,7 @@ inline bool r3dh_ar_shard_weights_parse(const char* s, int ws, int* w) {
 }
 
 // Fills off[0..ws] and returns the longest shard. `w` null: the even split.
-inline long r3dh_ar_shard_table(long n16, int ws, const int* w, long* off) {
+inline long rad_gpu_ar_shard_table(long n16, int ws, const int* w, long* off) {
   long len[16];
   if (!w) {
     const long base = n16 / ws, rem = n16 % ws;
@@ -119,7 +114,7 @@ inline long r3dh_ar_shard_table(long n16, int ws, const int* w, long* off) {
 
 // The longest shard any message of at most n16 words can get under `w` (null: even): what the
 // scratch slot must hold twice.
-inline long r3dh_ar_shard_max_bound(long n16, int ws, const int* w) {
+inline long rad_gpu_ar_shard_max_bound(long n16, int ws, const int* w) {
   if (!w) return (n16 + ws - 1) / ws;
   long sum = 0, wmax = 0;
   for (int s = 0; s < ws; ++s) {
@@ -130,8 +125,8 @@ inline long r3dh_ar_shard_max_bound(long n16, int ws, const int* w) {
   return b < n16 ? b : n16;
 }
 
-// The two-shot timeline, a diagnostic (halo.h, `timeline`): per block R3DH_AR_TL_WORDS stamps of the
+// The two-shot timeline, a diagnostic (r4d.h, `timeline`): per block RAD_GPU_AR_TL_WORDS stamps of the
 // device wall clock (hipDeviceAttributeWallClockRate), [0] after the sequence step, an (arrive,
 // release) pair per handshake, then the end of the block's last local work, so a launch in K
-// pieces fills 2 + 2 * (K + 1). R3DH_AR_TL_BLOCKS is the wide family's block ceiling.
-enum { R3DH_AR_TL_WORDS = 2 + 2 * (16 + 1), R3DH_AR_TL_BLOCKS = 64 };
+// pieces fills 2 + 2 * (K + 1). RAD_GPU_AR_TL_BLOCKS is the wide family's block ceiling.
+enum { RAD_GPU_AR_TL_WORDS = 2 + 2 * (16 + 1), RAD_GPU_AR_TL_BLOCKS = 64 };

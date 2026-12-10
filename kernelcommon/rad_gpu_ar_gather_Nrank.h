@@ -1,11 +1,14 @@
-/* Ported from libhalo/halo_ar_gather_Nrank.hip, verbatim but for the halo_ -> r3dh_ rename. */
-/* Derived from libr4d/r4d_ar_gather_Nrank.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
-// r3dh_ar_gather_Nrank.hip: r3dh_ar_gather_3rank, r3dh_ar_gather_4rank, r3dh_ar_gather_8rank -- one-shot P2P all-GATHER,
+// Shared N-rank two-shot TI8 all-reduce kernel (libr4d & libhalo/libr3d).
+#define RAD_AR_CAT2(a, b) a##b
+#define RAD_AR_CAT(a, b) RAD_AR_CAT2(a, b)
+#define RAD_AR_F(x) RAD_AR_CAT(RAD_AR_PFX, _ar_##x)
+#define RAD_AR_P(x) RAD_AR_CAT(RAD_AR_PFX, _##x)
+#define RAD_AR_U(x) RAD_AR_CAT(RAD_AR_UPFX, _AR_##x)
+// r4d_ar_gather_Nrank.hip: RAD_AR_F(gather_3rank), RAD_AR_F(gather_4rank), RAD_AR_F(gather_8rank) -- one-shot P2P all-GATHER,
 // 3, 4 or 8 ranks, gfx1201. WS is compile-time; the 2-rank gather has its own file, as does the
 // 2-rank one-shot all-reduce.
 //
-// r3dh_ar_gather_2rank.hip handshakes with one peer flag per block, so it serves two ranks only. The
+// RAD_AR_F(gather_2rank).hip handshakes with one peer flag per block, so it serves two ranks only. The
 // vocab-parallel sampler declares an all_gather whenever the vocabulary is sharded; without this
 // kernel only libref's host ref_all_gather resolves at wider worlds and the serve is refused. It is
 // the wide one-shot all-reduce with the reduction removed: same push, per-block handshake and
@@ -14,38 +17,35 @@
 // The payload is (u32 token id, f32 logit) pairs, so it is moved and never summed. `dtype` only
 // converts n_elem to bytes.
 //
-// Placement: row16 is one row of this rank's contribution in 16-byte words. r3dh_g_dst_ws
+// Placement: row16 is one row of this rank's contribution in 16-byte words. RAD_AR_P(g_dst_ws)
 // concatenates when there is one row, and otherwise interleaves rows (input [rows][row16], output
 // [rows][WS][row16]) so the merge reads each position's candidates at a single row stride (see
-// r3dh_ar_gather_2rank.hip).
+// RAD_AR_F(gather_2rank).hip).
 //
-// The IPC helpers and the handshake live in r3dh_ar_wide.h; r3dh_ar_entry.hip owns the instance and
+// The IPC helpers and the handshake live in RAD_AR_F(wide).h; RAD_AR_F(entry).hip owns the instance and
 // the peer arrays.
-#include "r3dh.h"
-#include "r3dh_ar_wide.h"
-#include "r3dh_chain.h"
 #include <cstdint>
 #include <stdexcept>
 #include <string>
 
 // Peer arguments are in ascending global rank with the current rank removed; `out` is
 // world_size * n_elem elements. Declared extern "C" here so the definitions below get C linkage;
-// r3dh_ar_entry.hip repeats the prototypes at its call site, since halo.h does not declare them.
-extern "C" void r3dh_ar_gather_3rank(long peer_scratch0, long peer_scratch1,
+// RAD_AR_F(entry).hip repeats the prototypes at its call site, since r4d.h does not declare them.
+extern "C" void RAD_AR_F(gather_3rank)(long peer_scratch0, long peer_scratch1,
                                     long peer_flags0, long peer_flags1,
                                     long my_scratch, long my_flags, long seq_ctrs,
                                     long slot_stride16, long inp, long out, long n_elem,
                                     long dtype, long rank, long row_elems, long stream,
                                     long nblocks, long nthreads, long drain, long acq, long pub,
                                     long dpitch, long spitch);
-extern "C" void r3dh_ar_gather_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+extern "C" void RAD_AR_F(gather_4rank)(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                     long peer_flags0, long peer_flags1, long peer_flags2,
                                     long my_scratch, long my_flags, long seq_ctrs,
                                     long slot_stride16, long inp, long out, long n_elem,
                                     long dtype, long rank, long row_elems, long stream,
                                     long nblocks, long nthreads, long drain, long acq, long pub,
                                     long gate, long gate_ctr, long dpitch, long spitch, long chain);
-extern "C" void r3dh_ar_gather_8rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+extern "C" void RAD_AR_F(gather_8rank)(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                     long peer_scratch3, long peer_scratch4, long peer_scratch5,
                                     long peer_scratch6, long peer_flags0, long peer_flags1,
                                     long peer_flags2, long peer_flags3, long peer_flags4,
@@ -55,10 +55,10 @@ extern "C" void r3dh_ar_gather_8rank(long peer_scratch0, long peer_scratch1, lon
                                     long stream, long nblocks, long nthreads, long drain, long acq,
                                     long pub, long dpitch, long spitch);
 
-// Where a rank's words land: the 2-rank r3dh_g_dst generalised to WS. Named differently because two
+// Where a rank's words land: the 2-rank RAD_AR_P(g_dst) generalised to WS. Named differently because two
 // __device__ definitions of one name in the two units would violate the ODR.
 // `dp16` is the output's row pitch in words, WS * row16 when the gathered rows are tight.
-__device__ __forceinline__ int r3dh_g_dst_ws(int k, int row16, int n16, int who, int dp16) {
+__device__ __forceinline__ int RAD_AR_P(g_dst_ws)(int k, int row16, int n16, int who, int dp16) {
   if (row16 <= 0 || row16 >= n16) return who * n16 + k;
   const int m = k / row16, c = k - m * row16;
   return m * dp16 + who * row16 + c;
@@ -66,7 +66,7 @@ __device__ __forceinline__ int r3dh_g_dst_ws(int k, int row16, int n16, int who,
 
 // Where word k of this rank's contribution is read: `sp16` is the input's row pitch in words,
 // row16 when its rows are tight, more when they are a window of a wider row.
-__device__ __forceinline__ int r3dh_g_src_ws(int k, int row16, int n16, int sp16) {
+__device__ __forceinline__ int RAD_AR_P(g_src_ws)(int k, int row16, int n16, int sp16) {
   if (row16 <= 0 || row16 >= n16 || sp16 == row16) return k;
   const int m = k / row16, c = k - m * row16;
   return m * sp16 + c;
@@ -74,12 +74,12 @@ __device__ __forceinline__ int r3dh_g_src_ws(int k, int row16, int n16, int sp16
 
 // Block b owns words [start,end) of the 16B-word space and drives its own handshake; no cross-block
 // sync, as in the all-reduce.
-// The body; the plain kernel and its chained form (r3dh_chain.h) wrap it below. The chained form
+// The body; the plain kernel and its chained form (RAD_AR_P(chain).h) wrap it below. The chained form
 // waits before the sequence take, so a block of the next launch on the instance never starts
 // ahead of this one's; no block returns early.
 template <int WS>
-__device__ __forceinline__ void r3dh_ar_gather_wide_body(
-    const int4* __restrict__ in4, HaloArWidePeers<int4, WS - 1> peers,
+__device__ __forceinline__ void RAD_AR_F(gather_wide_body)(
+    const int4* __restrict__ in4, RAD_AR_PEERS_T<int4, WS - 1> peers,
     const int4* __restrict__ my_base, int4* __restrict__ out4,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     int n16, int slot_stride16, int rank, int row16, int dp16, int sp16, int drain, int acq,
@@ -91,8 +91,8 @@ __device__ __forceinline__ void r3dh_ar_gather_wide_body(
 
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
-  const long long gate_word = r3dh_ar_link_word(gate, (unsigned int)tid);
-  r3dh_ar_seq_take(seq_ctrs, R3DH_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);  // device-resident, replay-safe
+  const long long gate_word = RAD_AR_F(link_word)(gate, (unsigned int)tid);
+  RAD_AR_F(seq_take)(seq_ctrs, RAD_AR_U(WIDE_MAX_BLOCKS), s_seq, s_slot);  // device-resident, replay-safe
   const unsigned int s = s_seq;
   const int parity = (int)s_slot;
 
@@ -112,29 +112,29 @@ __device__ __forceinline__ void r3dh_ar_gather_wide_body(
   {
     int k = start + tid;
     for (; k + 3 * nt < end; k += 4 * nt) {
-      const int4 v0 = in4[r3dh_g_src_ws(k, row16, n16, sp16)];
-      const int4 v1 = in4[r3dh_g_src_ws(k + nt, row16, n16, sp16)];
-      const int4 v2 = in4[r3dh_g_src_ws(k + 2 * nt, row16, n16, sp16)];
-      const int4 v3 = in4[r3dh_g_src_ws(k + 3 * nt, row16, n16, sp16)];
+      const int4 v0 = in4[RAD_AR_P(g_src_ws)(k, row16, n16, sp16)];
+      const int4 v1 = in4[RAD_AR_P(g_src_ws)(k + nt, row16, n16, sp16)];
+      const int4 v2 = in4[RAD_AR_P(g_src_ws)(k + 2 * nt, row16, n16, sp16)];
+      const int4 v3 = in4[RAD_AR_P(g_src_ws)(k + 3 * nt, row16, n16, sp16)];
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p) {
         ps[p][k] = v0; ps[p][k + nt] = v1; ps[p][k + 2 * nt] = v2; ps[p][k + 3 * nt] = v3;
       }
     }
     for (; k < end; k += nt) {
-      const int4 v = in4[r3dh_g_src_ws(k, row16, n16, sp16)];
+      const int4 v = in4[RAD_AR_P(g_src_ws)(k, row16, n16, sp16)];
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
     }
   }
 
   // Publish 2*seq to every peer's flag word [b][our rank], then wait on our own [b][source] for
-  // every source. The protocol is r3dh_ar_wide.h's, shared with the all-reduces on these buffers; a
+  // every source. The protocol is RAD_AR_F(wide).h's, shared with the all-reduces on these buffers; a
   // handshake that cannot complete traps rather than pass on stale bytes.
-  r3dh_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  RAD_AR_F(handshake)<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
   // One handshake, and the placement after it reads this card's scratch and input only: the last
   // block here ends the engine's hold, as in the one-shot all-reduce this rides beside.
-  r3dh_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+  RAD_AR_F(link_landed)(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
   // Place every rank's slice. Slot [parity][our rank] of our own scratch is never written, so, as
   // in the all-reduce, our rank's source is the input itself, read at its own pitch.
@@ -147,43 +147,43 @@ __device__ __forceinline__ void r3dh_ar_gather_wide_body(
     int k = start + tid;
     if (RU == 2) {
       for (; k + nt < end; k += 2 * nt) {
-        const int k0 = r3dh_g_src_ws(k, row16, n16, sp16), k1 = r3dh_g_src_ws(k + nt, row16, n16, sp16);
+        const int k0 = RAD_AR_P(g_src_ws)(k, row16, n16, sp16), k1 = RAD_AR_P(g_src_ws)(k + nt, row16, n16, sp16);
 #pragma unroll
         for (int r = 0; r < WS; ++r) {
-          out4[r3dh_g_dst_ws(k,      row16, n16, r, dp16)] = src[r][r == rank ? k0 : k];
-          out4[r3dh_g_dst_ws(k + nt, row16, n16, r, dp16)] = src[r][r == rank ? k1 : k + nt];
+          out4[RAD_AR_P(g_dst_ws)(k,      row16, n16, r, dp16)] = src[r][r == rank ? k0 : k];
+          out4[RAD_AR_P(g_dst_ws)(k + nt, row16, n16, r, dp16)] = src[r][r == rank ? k1 : k + nt];
         }
       }
     }
     for (; k < end; k += nt) {
-      const int k0 = r3dh_g_src_ws(k, row16, n16, sp16);
+      const int k0 = RAD_AR_P(g_src_ws)(k, row16, n16, sp16);
 #pragma unroll
       for (int r = 0; r < WS; ++r)
-        out4[r3dh_g_dst_ws(k, row16, n16, r, dp16)] = src[r][r == rank ? k0 : k];
+        out4[RAD_AR_P(g_dst_ws)(k, row16, n16, r, dp16)] = src[r][r == rank ? k0 : k];
     }
   }
 }
 template <int WS>
-__global__ void r3dh_ar_gather_wide_kernel(
-    const int4* __restrict__ in4, HaloArWidePeers<int4, WS - 1> peers,
+__global__ void RAD_AR_F(gather_wide_kernel)(
+    const int4* __restrict__ in4, RAD_AR_PEERS_T<int4, WS - 1> peers,
     const int4* __restrict__ my_base, int4* __restrict__ out4,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     int n16, int slot_stride16, int rank, int row16, int dp16, int sp16, int drain, int acq,
     int pub, long long* gate, unsigned int* gate_ctr) {
-    r3dh_ar_gather_wide_body<WS>(in4, peers, my_base, out4, my_flags, seq_ctrs, n16, slot_stride16,
+    RAD_AR_F(gather_wide_body)<WS>(in4, peers, my_base, out4, my_flags, seq_ctrs, n16, slot_stride16,
                                 rank, row16, dp16, sp16, drain, acq, pub, gate, gate_ctr);
 }
 template <int WS>
-__global__ void r3dh_r4dchain_ar_gather_wide(
-    const int4* __restrict__ in4, HaloArWidePeers<int4, WS - 1> peers,
+__global__ void RAD_AR_P(r4dchain_ar_gather_wide)(
+    const int4* __restrict__ in4, RAD_AR_PEERS_T<int4, WS - 1> peers,
     const int4* __restrict__ my_base, int4* __restrict__ out4,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     int n16, int slot_stride16, int rank, int row16, int dp16, int sp16, int drain, int acq,
     int pub, long long* gate, unsigned int* gate_ctr) {
-    r3dh_chain_wait();
-    r3dh_ar_gather_wide_body<WS>(in4, peers, my_base, out4, my_flags, seq_ctrs, n16, slot_stride16,
+    RAD_AR_P(chain_wait)();
+    RAD_AR_F(gather_wide_body)<WS>(in4, peers, my_base, out4, my_flags, seq_ctrs, n16, slot_stride16,
                                 rank, row16, dp16, sp16, drain, acq, pub, gate, gate_ctr);
-    r3dh_chain_done();
+    RAD_AR_P(chain_done)();
 }
 
 // --- host side ---
@@ -197,7 +197,7 @@ static void ar_gather_wide_launch(const long* peer_scratch, const long* peer_fla
                                   long pub, long gate, long gate_ctr, long dpitch, long spitch,
                                   bool chain = false) {
   constexpr int NPEERS = WS - 1;
-  static_assert(NPEERS <= R3DH_AR_WIDE_MAX_PEERS, "npeers exceeds the peer bundle bound");
+  static_assert(NPEERS <= RAD_AR_U(WIDE_MAX_PEERS), "npeers exceeds the peer bundle bound");
 
   if (rank < 0 || rank >= WS)
     throw std::runtime_error("all_gather: rank " + std::to_string(rank) +
@@ -234,14 +234,14 @@ static void ar_gather_wide_launch(const long* peer_scratch, const long* peer_fla
   const int sp16 = spitch > 0 ? (int)(spb / 16) : row16;
 
   int nb = (int)nblocks;
-  if (nb < 1) nb = R3DH_AR_NB_DESIGN;
+  if (nb < 1) nb = RAD_AR_U(NB_DESIGN);
   if (nb > n16) nb = n16;
-  if (nb > R3DH_AR_WIDE_MAX_BLOCKS) nb = R3DH_AR_WIDE_MAX_BLOCKS;
+  if (nb > RAD_AR_U(WIDE_MAX_BLOCKS)) nb = RAD_AR_U(WIDE_MAX_BLOCKS);
   int nt = (int)nthreads;
   if (nt < 64) nt = 64;
   if (nt > 1024) nt = 1024;
 
-  HaloArWidePeers<int4, NPEERS> peers{};
+  RAD_AR_PEERS_T<int4, NPEERS> peers{};
   for (int i = 0; i < NPEERS; ++i) {
     if (!peer_scratch[i] || !peer_flags[i])
       throw std::runtime_error("all_gather: null peer scratch/flag pointer at index " +
@@ -256,24 +256,24 @@ static void ar_gather_wide_launch(const long* peer_scratch, const long* peer_fla
   // word per block of capacity.
   const long slot_bytes = 2L * WS * (long)slot_stride16 * 16;
   const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
-  r3dh_ar_check_extent(my_scratch, slot_bytes, "all_gather", "my_scratch");
-  r3dh_ar_check_extent(my_flags, flag_bytes, "all_gather", "my_flags");
-  r3dh_ar_check_extent(seq_ctrs, 2L * R3DH_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
+  RAD_AR_F(check_extent)(my_scratch, slot_bytes, "all_gather", "my_scratch");
+  RAD_AR_F(check_extent)(my_flags, flag_bytes, "all_gather", "my_flags");
+  RAD_AR_F(check_extent)(seq_ctrs, 2L * RAD_AR_U(WIDE_MAX_BLOCKS) * (long)sizeof(unsigned int),
                       "all_gather", "seq_ctrs");
   for (int i = 0; i < NPEERS; ++i) {
-    r3dh_ar_check_extent(peer_scratch[i], slot_bytes, "all_gather", "peer scratch");
-    r3dh_ar_check_extent(peer_flags[i], flag_bytes, "all_gather", "peer flags");
+    RAD_AR_F(check_extent)(peer_scratch[i], slot_bytes, "all_gather", "peer scratch");
+    RAD_AR_F(check_extent)(peer_flags[i], flag_bytes, "all_gather", "peer flags");
   }
 
   hipStream_t st = (hipStream_t)stream_i;
-  (chain ? r3dh_r4dchain_ar_gather_wide<WS> : r3dh_ar_gather_wide_kernel<WS>)<<<nb, nt, 0, st>>>(
+  (chain ? RAD_AR_P(r4dchain_ar_gather_wide)<WS> : RAD_AR_F(gather_wide_kernel)<WS>)<<<nb, nt, 0, st>>>(
       (const int4*)inp, peers, (const int4*)my_scratch, (int4*)out, (unsigned int*)my_flags,
       (unsigned int*)seq_ctrs, n16, (int)slot_stride16, (int)rank, row16, dp16, sp16, (int)drain,
       (int)acq, (int)pub, (long long*)gate, (unsigned int*)gate_ctr);
 }
 
 /* Three ranks, e.g. Qwen3.8-Flash-Next padded to 36 heads / 3 KV heads (docs/TP3.md). */
-void r3dh_ar_gather_3rank(long peer_scratch0, long peer_scratch1,
+void RAD_AR_F(gather_3rank)(long peer_scratch0, long peer_scratch1,
                          long peer_flags0, long peer_flags1, long my_scratch,
                          long my_flags, long seq_ctrs, long slot_stride16, long inp, long out,
                          long n_elem, long dtype, long rank, long row_elems, long stream,
@@ -287,7 +287,7 @@ void r3dh_ar_gather_3rank(long peer_scratch0, long peer_scratch1,
                            0L, 0L, dpitch, spitch);
 }
 
-void r3dh_ar_gather_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+void RAD_AR_F(gather_4rank)(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                          long peer_flags0, long peer_flags1, long peer_flags2, long my_scratch,
                          long my_flags, long seq_ctrs, long slot_stride16, long inp, long out,
                          long n_elem, long dtype, long rank, long row_elems, long stream,
@@ -300,7 +300,7 @@ void r3dh_ar_gather_4rank(long peer_scratch0, long peer_scratch1, long peer_scra
                            gate, gate_ctr, dpitch, spitch, chain != 0);
 }
 
-void r3dh_ar_gather_8rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+void RAD_AR_F(gather_8rank)(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                          long peer_scratch3, long peer_scratch4, long peer_scratch5,
                          long peer_scratch6, long peer_flags0, long peer_flags1, long peer_flags2,
                          long peer_flags3, long peer_flags4, long peer_flags5, long peer_flags6,
@@ -317,3 +317,9 @@ void r3dh_ar_gather_8rank(long peer_scratch0, long peer_scratch1, long peer_scra
                            dtype, rank, row_elems, stream, nblocks, nthreads, drain, acq, pub,
                            0L, 0L, dpitch, spitch);
 }
+
+#undef RAD_AR_F
+#undef RAD_AR_P
+#undef RAD_AR_U
+#undef RAD_AR_CAT
+#undef RAD_AR_CAT2

@@ -1,6 +1,3 @@
-/* Ported from libhalo/r3dh_gemm_fp8a8.hip (the int8 twins: gemm_i8a8_nt_m16, gemm_i8a8_tiled at group
- * 128 or IQ8R's 256), verbatim but for the halo -> r3dh rename, so libr3d builds and loads on its own.
- * Only the pieces the int8 path calls are taken from that file; the fp8 kernels are not. */
 int r3dh_gemm_fp8a8_block(void);   /* defined below (the scale block r3dh_fp8_args.h checks) */
 #include "r3dh_chain.h"
 #include "r3dh.h"

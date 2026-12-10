@@ -104,6 +104,61 @@ int r3d_shape_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     R3D_PICK(list);
 }
 
+/* The gated residual's enter (hc identical copies of x) and its write (h[s] += inj[s] * y). */
+int r3d_shape_hc_enter(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = { opd(D, M, n), opd(D, M, hc * n) };
+    R3D_PICK(list);
+}
+
+int r3d_shape_hc_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    const uint32_t D = act_dt(p, n_p);
+    /* `inj` is a gain in (0, 2), twice a sigmoid, so it is drawn in (0, 1) rather than as a
+     * normal: the op's gains are small and data-dependent. */
+    const RadOpdDesc list[] = { opd(D, M, n), in_unit(opd(D, M, hc)), opd(D, M, hc * n) };
+    R3D_PICK(list);
+}
+
+/* hc_project's three: the bf16 stream (in place), the layer's unit f32 direction, and the int32
+ * per-row switch. The switch is an index domain: 0 or 1. */
+int r3d_shape_hc_project(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    const int64_t vsep = gi(p, n_p, "vsep", 0);
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = {
+        opd(D, M, hc * n),                                  /* h, in place */
+        vsep != 0 ? opd((uint32_t) RAD_F32, hc, n)
+                  : opd((uint32_t) RAD_F32, n),             /* v */
+        opd_idx(M, 1, 1, 0),                                /* on: 0 or 1 */
+    };
+    R3D_PICK(list);
+}
+
+/* The QSA block score. The block-key store's height is the KV pool's page count, which the
+ * runtime decides, so `blocks` gives the widest a table entry can address: a bound, not the plan.
+ * Table entries are page ids. */
+int r3d_shape_qsa_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0);
+    const int64_t n  = gi(p, n_p, "n", 0);
+    const int64_t h  = gi(p, n_p, "heads", 0);
+    const int64_t nb = gi(p, n_p, "blocks", 0);
+    const int64_t s  = gi(p, n_p, "seqs", 1);
+    if (n <= 0 || h <= 0 || nb <= 0 || s <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = {
+        opd(D, M, h * n),
+        opd(D, nb, n),                 /* the store, bounded by the blocks one query can address */
+        /* Page ids, which must index the store: the ABI default (the previous operand) fits. */
+        opd_idx(s, nb, 0),
+        opd_idx(s + 1, 1, M + 1, -1, RAD_OPD_F_IDX_CU),
+        opd_idx(s, 1, nb + 1),         /* complete blocks per sequence, at most nb */
+        opd((uint32_t)RAD_F32, M, nb),
+    };
+    R3D_PICK(list);
+}
+
 /* hc_read's eleven operands (kernelcommon/rad_gpu_shapes.h's shape_hc_read): `inject` defaults on
  * and `group` off; with `group` the fp8 twin of the block input and its scales, and with `rotate`
  * as well the rotated twin. */
@@ -153,7 +208,6 @@ int r3d_shape_mtp_enter(const RadParam* p, int n_p, int operand, RadOpdDesc* out
                                 opd(D, n, n), opd(D, n, n), opd(D, M, hc * n) };
     R3D_PICK(list);
 }
-
 /* The two-pass form. `b` is optional and passed: the biased form covers strictly more code. */
 int r3d_shape_layernorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
@@ -967,6 +1021,38 @@ int r3d_shape_attn_paged_ghq_i8(const RadParam* p, int n_p, int operand, RadOpdD
     };
     R3D_PICK(list);
 }
+/* The same over a bf16 cache (the gqa 12 bf16kv ghq entry): a token's row is 2 * head_dim elements
+ * in the activation dtype, as r3d_shape_attn_paged_tree's. */
+int r3d_shape_attn_paged_ghq_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = gi(p, n_p, "q_len", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t bs  = gi(p, n_p, "block_size", 16);
+    const int64_t gqa = gi(p, n_p, "gqa", 1);
+    const int64_t nh  = gi(p, n_p, "n_head", gqa);
+    if (M <= 0 || hd <= 0 || bs <= 0 || gqa <= 0 || nh <= 0 || nh % gqa) return RAD_E_UNSUPPORTED;
+    const int64_t kvh = nh / gqa;
+    const int64_t S   = 1;
+    int64_t ctx = gi(p, n_p, "ctx", 0);
+    if (ctx < M) ctx = M;
+    const int64_t max_blocks = (ctx + bs - 1) / bs;
+    const int64_t ng = scale_groups(hd, gi(p, n_p, "group", 128));
+    const uint32_t Q = act_dt(p, n_p);
+
+    const RadOpdDesc list[] = {
+        opd(Q,  S * M, nh, hd),                                 /* q */
+        opd(Q,  max_blocks, kvh, bs, 2 * hd),                   /* kv_cache */
+        opd_idx(S, max_blocks, -1, 0, max_blocks),              /* block_table */
+        opd_idx(S, 0, ctx),                                     /* seqused */
+        opd_none(),                                             /* k_descale */
+        opd_none(),                                             /* v_descale */
+        opd_none(),                                             /* cu_seqlens */
+        opd(Q,  S * M, nh, hd),                                 /* out */
+        opd(Q,  S * M, nh, hd),                                 /* gate */
+        opd((uint32_t)RAD_I8, S * M, nh, hd),                   /* q8 */
+        opd((uint32_t)RAD_F32, S * M, nh, ng)                   /* q8_scale */
+    };
+    R3D_PICK(list);
+}
 /* The absorbed MLA projection (r3d_mla_project.hip): a[M, heads, head_dim|latent] against the
  * shared [heads, 2*head_dim, latent] weight, absorb or expand. */
 int r3d_shape_mla_project(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
@@ -1170,25 +1256,4 @@ int r3d_shape_sample_typical(const RadParam* p, int n_p, int o, RadOpdDesc* out)
 }
 int r3d_shape_sample_xtc(const RadParam* p, int n_p, int o, RadOpdDesc* out) {
     return r3d_shape_narrow(p, n_p, o, out);
-}
-
-/* QSA indexer block scores (r3dh_qsa_score_bf16.hip): `blocks` is the widest a table entry can
- * address; table entries are page ids indexing `bk`. */
-int r3d_shape_qsa_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M  = gi(p, n_p, "M", 0);
-    const int64_t n  = gi(p, n_p, "n", 0);
-    const int64_t h  = gi(p, n_p, "heads", 0);
-    const int64_t nb = gi(p, n_p, "blocks", 0);
-    const int64_t s  = gi(p, n_p, "seqs", 1);
-    if (n <= 0 || h <= 0 || nb <= 0 || s <= 0) return RAD_E_UNSUPPORTED;
-    const uint32_t D = act_dt(p, n_p);
-    const RadOpdDesc list[] = {
-        opd(D, M, h * n),
-        opd(D, nb, n),
-        opd_idx(s, nb, 0),
-        opd_idx(s + 1, 1, M + 1, -1, RAD_OPD_F_IDX_CU),
-        opd_idx(s, 1, nb + 1),
-        opd((uint32_t)RAD_F32, M, nb),
-    };
-    R3D_PICK(list);
 }

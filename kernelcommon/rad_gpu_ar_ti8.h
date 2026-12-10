@@ -1,10 +1,5 @@
-/* Ported from libhalo/halo_ar_ti8.h, verbatim but for the halo_ -> r3dh_ rename. */
-/* Derived from libr4d/r4d_ar_ti8.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 #pragma once
-// r3dh_ar_ti8.h: the three-tier INT8 all-reduce wire codec shared by the wide quantized kernels.
+// rad_gpu_ar_ti8.h: the three-tier INT8 all-reduce wire codec shared by the wide quantized kernels.
 // A group's record tags its tier: Tier 1 is plain amax-scaled int8, Tier 2 lifts one dominant
 // element out of the scale and ships it exactly in the record, Tier 3 applies an orthonormal
 // WHT-32 first. A massive outlier stays exact while ordinary groups take the cheapest path.
@@ -165,14 +160,15 @@ __device__ __forceinline__ void ti8_encode_group_v(float* v, int lig, uint2* cod
 
   // tier choice; degenerate groups (all zero / nothing significant) hit Tier 1
   float amax;
-  if (m1 <= TI8_RLIM * mn) {
+  const float tlim = mn < (FLT_MAX / TI8_RLIM) ? (TI8_RLIM * mn) : FLT_MAX;
+  if (isfinite(m1) && m1 <= tlim) {
     amax = m1;
     *rec = 0u;
-  } else if (m2 <= TI8_RLIM * mn) {
+  } else if (isfinite(m2) && (m2 <= tlim || !isfinite(m1))) {
     amax = m2;
     *rec = 1u | ((unsigned int)gidx << 4) |
            ((unsigned int)ti8_bits16<T>(mval) << 16);
-  } else {
+  } else if (isfinite(m1)) {
     ti8_wht32(v, lig);
     float a = 0.f;
 #pragma unroll
@@ -181,15 +177,21 @@ __device__ __forceinline__ void ti8_encode_group_v(float* v, int lig, uint2* cod
     for (int m = 1; m < TI8_LPG; m <<= 1) a = fmaxf(a, __shfl_xor(a, m));
     amax = a;
     *rec = 2u;
+  } else {
+    amax = 65504.0f * 127.0f;
+    *rec = 0u;
   }
   *scale = __float2half(amax * (1.0f / 127.0f));
   float s = __half2float(*scale);
   if (!(s > 0.f)) { s = 1.0f; *scale = __float2half(1.0f); }
+  else if (!isfinite(s)) { s = 65504.0f; *scale = __float2half(65504.0f); }
   const float inv = 1.0f / s;
   unsigned int w[2] = {0u, 0u};
 #pragma unroll
   for (int i = 0; i < TI8_EPL; ++i) {
-    int qi = (int)rintf(v[i] * inv);
+    const float sv = isfinite(v[i]) ? (v[i] * inv)
+                                    : (v[i] > 0.f ? 127.0f : (v[i] < 0.f ? -127.0f : 0.f));
+    int qi = (int)rintf(sv);
     qi = (qi < -127) ? -127 : ((qi > 127) ? 127 : qi);
     w[i >> 2] |= ((unsigned int)(unsigned char)(signed char)qi) << ((i & 3) << 3);
   }

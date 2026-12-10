@@ -1,10 +1,5 @@
-/* Ported from libhalo/halo_ar_links.h, verbatim but for the halo_ -> r3dh_ rename. */
-/* Derived from libr4d/r4d_ar_links.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 #pragma once
-// r3dh_ar_links.h: the eight-rank two-shot's shard weights from the PCIe links (host only).
+// rad_gpu_ar_links.h: the eight-rank two-shot's shard weights from the PCIe links (host only).
 //
 // A card's link to the CPU is as fast as its slowest hop. The R9700 sits behind an on-card switch
 // whose endpoint reports full speed in any slot, so a degraded slot shows only at the root port:
@@ -23,27 +18,27 @@
 #include <fstream>
 #include <string>
 
-struct HaloArLink {
+struct RadGpuArLink {
   std::string bdf;     // the slowest hop, "" when none was readable
   double gts = 0.0;    // its current speed in GT/s
   int width = 0;       // its current width in lanes
 };
 
 // Payload GB/s of one direction: 8b/10b below 8 GT/s, 128b/130b from Gen3 on.
-inline double r3dh_ar_link_gbs(const HaloArLink& l) {
+inline double rad_gpu_ar_link_gbs(const RadGpuArLink& l) {
   if (l.gts <= 0.0 || l.width <= 0) return 0.0;
   const double enc = l.gts < 8.0 ? 8.0 / 10.0 : 128.0 / 130.0;
   return l.gts * l.width * enc / 8.0;
 }
 
-inline std::string r3dh_ar_sysfs_line(const std::string& path) {
+inline std::string rad_gpu_ar_sysfs_line(const std::string& path) {
   std::ifstream f(path);
   std::string s;
   if (!f || !std::getline(f, s)) return std::string();
   return s;
 }
 
-inline bool r3dh_ar_is_bdf(const std::string& s) {
+inline bool rad_gpu_ar_is_bdf(const std::string& s) {
   unsigned d, b, dv, f;
   char tail;
   return s.size() == 12 && std::sscanf(s.c_str(), "%4x:%2x:%2x.%1x%c", &d, &b, &dv, &f, &tail) == 4;
@@ -51,24 +46,24 @@ inline bool r3dh_ar_is_bdf(const std::string& s) {
 
 // The slowest hop between the root port and the card `bdf` ("0000:03:00.0", lower case). False
 // when no hop on the path says its current speed and width.
-inline bool r3dh_ar_link_bottleneck(const std::string& root, const std::string& bdf,
-                                   HaloArLink* out) {
+inline bool rad_gpu_ar_link_bottleneck(const std::string& root, const std::string& bdf,
+                                   RadGpuArLink* out) {
   namespace fs = std::filesystem;
   const std::string devs = root + "/sys/bus/pci/devices/";
   std::error_code ec;
   const fs::path real = fs::canonical(devs + bdf, ec);
   if (ec) return false;
-  HaloArLink best;
+  RadGpuArLink best;
   for (const fs::path& part : real) {
     const std::string p = part.string();
-    if (!r3dh_ar_is_bdf(p)) continue;
-    HaloArLink h;
+    if (!rad_gpu_ar_is_bdf(p)) continue;
+    RadGpuArLink h;
     h.bdf = p;
-    h.gts = std::strtod(r3dh_ar_sysfs_line(devs + p + "/current_link_speed").c_str(), nullptr);
-    h.width = std::atoi(r3dh_ar_sysfs_line(devs + p + "/current_link_width").c_str());
-    const double r = r3dh_ar_link_gbs(h);
+    h.gts = std::strtod(rad_gpu_ar_sysfs_line(devs + p + "/current_link_speed").c_str(), nullptr);
+    h.width = std::atoi(rad_gpu_ar_sysfs_line(devs + p + "/current_link_width").c_str());
+    const double r = rad_gpu_ar_link_gbs(h);
     if (r <= 0.0) continue;
-    if (best.bdf.empty() || r < r3dh_ar_link_gbs(best)) best = h;
+    if (best.bdf.empty() || r < rad_gpu_ar_link_gbs(best)) best = h;
   }
   if (best.bdf.empty()) return false;
   *out = best;
@@ -76,7 +71,7 @@ inline bool r3dh_ar_link_bottleneck(const std::string& root, const std::string& 
 }
 
 // Weights from every rank's rate (GB/s). False when a rank's rate is unknown.
-inline bool r3dh_ar_weights_from_rates(const double* gbs, int ws, int* w) {
+inline bool rad_gpu_ar_weights_from_rates(const double* gbs, int ws, int* w) {
   double top = 0.0;
   for (int r = 0; r < ws; ++r) {
     if (!(gbs[r] > 0.0)) return false;
@@ -99,10 +94,10 @@ inline bool r3dh_ar_weights_from_rates(const double* gbs, int ws, int* w) {
 // above gives 4 to 1, and a time 10% lower (7/6 N / B / 2 against 1.3 N / B / 2). Scaled so the
 // largest weight is 64. False when a rank's rate is unknown.
 //
-// The engine keeps r3dh_ar_weights_from_rates: on eight R9700 these weights lost their lead within
-// a timing run and served no faster at TP8. r3dh_selftest --perfar8 prints this table beside the
+// The engine keeps rad_gpu_ar_weights_from_rates: on eight R9700 these weights lost their lead within
+// a timing run and served no faster at TP8. r4d_selftest --perfar8 prints this table beside the
 // engine's, to be set with --ar8-weights when timing another board.
-inline bool r3dh_ar_weights_duplex(const double* gbs, int ws, int* w) {
+inline bool rad_gpu_ar_weights_duplex(const double* gbs, int ws, int* w) {
   if (ws < 3 || ws > 16) return false;
   int order[16];
   for (int r = 0; r < ws; ++r) {
