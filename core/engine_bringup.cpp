@@ -2775,19 +2775,19 @@ int Engine::declare() {
         }
         /* Single source of truth: honor the validated hyperparameters stored in the .bin header. */
         mguard_cfg_ = mguard_.header_config();
-        if (cast_cfg_.fence_vocab) {
-            mguard_fence_vocab_ = cast_cfg_.fence_vocab;
-        } else if (vocab_) {
-            mguard_fence_vocab_ = cast_build_fence_vocab(vocab_);
-        }
+        const char* env_pp = std::getenv("RADIANCE_MGUARD_PROMPT_PRIOR");
+        mguard_cfg_.enable_prompt_prior = (env_pp && env_pp[0] == '1' && env_pp[1] == '\0');
+        if (vocab_) mguard_fence_vocab_ = mguard_build_fence_vocab(vocab_);
         RAD_INFO("multilingual guard: %s (%s, K=%d groups, D=%d, V=%d, U=%d classes; "
-                 "header tau_on=%.2f tau_off=%.2f width=%.2f ema=%.2f margin=[%.1f,%.1f] p_nat=%.2f top_k=%d)",
+                 "header tau_on=%.2f tau_off=%.2f width=%.2f ema=%.2f margin=[%.1f,%.1f] "
+                 "p_nat=%.2f top_k=%d prompt_prior=%d)",
                  cfg_.multilingual_guard.c_str(), humanb((int64_t)mguard_.file_bytes()).c_str(),
                  mguard_.n_groups(), mguard_.d_model(), mguard_.n_vocab(), mguard_.n_classes(),
                  (double)mguard_cfg_.tau_on, (double)mguard_cfg_.tau_off,
                  (double)mguard_cfg_.scale_width, (double)mguard_cfg_.ema_alpha,
                  (double)mguard_cfg_.margin_lo, (double)mguard_cfg_.margin_hi,
-                 (double)mguard_cfg_.native_prob_min, mguard_cfg_.top_k);
+                 (double)mguard_cfg_.native_prob_min, mguard_cfg_.top_k,
+                 mguard_cfg_.enable_prompt_prior ? 1 : 0);
         decide("multilingual guard", cfg_.multilingual_guard,
                "opt-in --multilingual-guard (Zero-KL Gated Rank-2 Margin Vocab Guard)");
     }

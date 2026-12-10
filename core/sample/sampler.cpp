@@ -394,6 +394,77 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
         op_merge_     = op_cand("sample_merge_topk");
     }
 
+    /* Optional zero-sync GPU multilingual guard ops via RAD_OP_OPT (zero device_holes on backends
+     * that do not register them). */
+    mguard_gpu_ready_ = false;
+    mguard_seq_cap_   = 0;
+    op_mguard_gate_   = RAD_NULL_HANDLE;
+    op_mguard_apply_  = RAD_NULL_HANDLE;
+    if (mguard_ && cfg_.multilingual_guard_d_model > 0 &&
+        cfg_.multilingual_guard_n_groups > 0 &&
+        cfg_.multilingual_guard_n_groups <= kRadMguardMaxGroups &&
+        cfg_.multilingual_guard_n_classes > 0 &&
+        cfg_.multilingual_guard_n_classes <= kRadMguardMaxClasses) {
+        RadParam pg[3] = {
+            RadParam{ "M",        RAD_P_RANGE, 1, rows, nullptr },
+            RadParam{ "d_model",  RAD_P_INT, (long long)cfg_.multilingual_guard_d_model, 0, nullptr },
+            RadParam{ "n_groups", RAD_P_INT, (long long)cfg_.multilingual_guard_n_groups, 0, nullptr },
+        };
+        op_mguard_gate_ = rad_decl_op_optional(b, "sample_mguard_gate", pg, 3, nullptr, 0);
+
+        RadParam pa[4] = {
+            RadParam{ "M",         RAD_P_RANGE, 1, rows, nullptr },
+            RadParam{ "n_vocab",   RAD_P_INT, (long long)nv, 0, nullptr },
+            RadParam{ "n_cand",    RAD_P_INT, (long long)ncand, 0, nullptr },
+            RadParam{ "vocab_off", RAD_P_INT, (long long)cfg_.vocab_off, 0, nullptr },
+        };
+        op_mguard_apply_ = rad_decl_op_optional(b, "sample_mguard_apply", pa,
+                                                vocab_parallel() ? 4 : 3, nullptr, 0);
+
+        if (op_mguard_gate_ != RAD_NULL_HANDLE && op_mguard_apply_ != RAD_NULL_HANDLE) {
+            auto decl1d = [&](const char* name, uint32_t dt, int64_t d0) -> rad_buf {
+                RadBufDecl bd{};
+                bd.dtype    = dt;
+                bd.rank     = 1;
+                bd.shape[0] = d0;
+                bd.kind     = RAD_BUF_PERSIST;
+                bd.domain   = RAD_DOMAIN_DEVICE;
+                return rad_decl_buffer(b, name, &bd);
+            };
+            mguard_seq_cap_ = std::max<int64_t>(cfg_.max_seqs * 2, 64);
+            buf_mg_a_          = decl("sampler.mg_a_proj", RAD_BF16,
+                                      cfg_.multilingual_guard_n_groups,
+                                      cfg_.multilingual_guard_d_model, RAD_BUF_PERSIST);
+            buf_mg_tc_         = decl1d("sampler.mg_token_class", RAD_U8, cfg_.n_vocab);
+            buf_mg_lut_        = decl("sampler.mg_class_lut", RAD_F32,
+                                      cfg_.multilingual_guard_n_classes,
+                                      cfg_.multilingual_guard_n_groups, RAD_BUF_PERSIST);
+            buf_mg_cls_script_ = decl1d("sampler.mg_cls_script", RAD_U8, kRadMguardMaxClasses);
+            buf_mg_cfg_        = decl1d("sampler.mg_cfg", RAD_U32, kRadMguardCfgWords);
+            buf_mg_row_desc_   = decl("sampler.mg_row_desc", RAD_U32, rows,
+                                      kRadMguardRowDescWords, RAD_BUF_PERSIST);
+            buf_mg_seq_state_  = decl("sampler.mg_seq_state", RAD_U32, mguard_seq_cap_,
+                                      kRadMguardStateWords, RAD_BUF_PERSIST);
+            buf_mg_row_state_  = decl("sampler.mg_row_state", RAD_U32, rows,
+                                      kRadMguardStateWords, RAD_BUF_PERSIST);
+            buf_mg_gate_       = decl("sampler.mg_row_gate", RAD_U32, rows,
+                                      kRadMguardGateWords, RAD_BUF_PERSIST);
+            buf_mg_params_     = decl("sampler.mg_params", RAD_U32, rows,
+                                      (int64_t)(sizeof(DeviceSampleParams) / 4), RAD_BUF_PERSIST);
+            buf_mg_commit_     = decl("sampler.mg_commit", RAD_I32, mguard_seq_cap_, 2,
+                                      RAD_BUF_PERSIST);
+            if (!buf_mg_a_ || !buf_mg_tc_ || !buf_mg_lut_ || !buf_mg_cls_script_ ||
+                !buf_mg_cfg_ || !buf_mg_row_desc_ || !buf_mg_seq_state_ || !buf_mg_row_state_ ||
+                !buf_mg_gate_ || !buf_mg_params_ || !buf_mg_commit_) {
+                RAD_WARN("sampler: GPU multilingual guard device buffer declaration failed; "
+                         "falling back to CPU guard path");
+                mguard_gpu_ready_ = false;
+            } else {
+                mguard_gpu_ready_ = true;
+            }
+        }
+    }
+
     /* The raw-distribution summary, at a width that fits every request's top_logprobs. If it
      * does not resolve, check_request refuses only requests that ask for logprobs. */
     {
@@ -456,19 +527,27 @@ int Sampler::stage_alloc() {
     bias_val_stage_ = (float*)rad_dev_alloc(bias_entries * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED);
     bias_cap_       = (bias_idx_stage_ && bias_val_stage_) ? bias_entries : 0;
     if (mguard_) {
-        const int64_t mg_cap = rows * mguard_k_;
-        mguard_params_stage_ = (DeviceSampleParams*)rad_dev_alloc(
-            rows * (int64_t)sizeof(DeviceSampleParams), RAD_MEM_HOST_PINNED);
-        mguard_ci_stage_ = (int32_t*)rad_dev_alloc(
-            mg_cap * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
-        mguard_cv_stage_ = (float*)rad_dev_alloc(
-            mg_cap * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED);
-        mguard_bias_idx_stage_ = (int32_t*)rad_dev_alloc(
-            mg_cap * 2 * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
-        mguard_bias_val_stage_ = (float*)rad_dev_alloc(
-            mg_cap * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED);
-        mguard_bias_cap_ = (mguard_bias_idx_stage_ && mguard_bias_val_stage_) ? mg_cap : 0;
+        if (mguard_gpu_ready_) {
+            mguard_row_desc_stage_ = (RadMguardRowDesc*)rad_dev_alloc(
+                rows * (int64_t)sizeof(RadMguardRowDesc), RAD_MEM_HOST_PINNED);
+            mguard_commit_stage_ = (int32_t*)rad_dev_alloc(
+                mguard_seq_cap_ * 2 * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        } else {
+            const int64_t mg_cap = rows * mguard_k_;
+            mguard_params_stage_ = (DeviceSampleParams*)rad_dev_alloc(
+                rows * (int64_t)sizeof(DeviceSampleParams), RAD_MEM_HOST_PINNED);
+            mguard_ci_stage_ = (int32_t*)rad_dev_alloc(
+                mg_cap * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
+            mguard_cv_stage_ = (float*)rad_dev_alloc(
+                mg_cap * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED);
+            mguard_bias_idx_stage_ = (int32_t*)rad_dev_alloc(
+                mg_cap * 2 * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
+            mguard_bias_val_stage_ = (float*)rad_dev_alloc(
+                mg_cap * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED);
+            mguard_bias_cap_ = (mguard_bias_idx_stage_ && mguard_bias_val_stage_) ? mg_cap : 0;
+        }
     }
+    row_grammar_active_.assign((size_t)rows, 0u);
     if (reject_) {
         rej_tok_stage_   = (int32_t*)rad_dev_alloc(rows * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
         rej_q_stage_     = (float*)rad_dev_alloc(rows * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED);
@@ -501,8 +580,10 @@ int Sampler::stage_alloc() {
 
     if (!params_stage_ || !greedy_stage_ || !late_stage_ || !hist_stage_ || !brk_stage_ ||
         !ngram_stage_ || !ngram_wl_stage_ || !mask_stage_ || !bias_idx_stage_ || !bias_val_stage_ ||
-        (mguard_ && (!mguard_params_stage_ || !mguard_ci_stage_ || !mguard_cv_stage_ ||
-                     !mguard_bias_idx_stage_ || !mguard_bias_val_stage_)) ||
+        (mguard_ && (mguard_gpu_ready_
+                         ? (!mguard_row_desc_stage_ || !mguard_commit_stage_)
+                         : (!mguard_params_stage_ || !mguard_ci_stage_ || !mguard_cv_stage_ ||
+                            !mguard_bias_idx_stage_ || !mguard_bias_val_stage_))) ||
         (reject_ && (!rej_tok_stage_ || !rej_q_stage_ || !rej_idx_stage_ || !rej_probs_stage_)) ||
         (couple_ && !couple_stage_) || (trav_ && !trav_stage_)) {
         const int64_t rej_bytes = reject_
@@ -540,11 +621,15 @@ void Sampler::stage_free() {
     if (mguard_params_stage_)   rad_dev_free(mguard_params_stage_,   RAD_MEM_HOST_PINNED);
     if (mguard_ci_stage_)       rad_dev_free(mguard_ci_stage_,       RAD_MEM_HOST_PINNED);
     if (mguard_cv_stage_)       rad_dev_free(mguard_cv_stage_,       RAD_MEM_HOST_PINNED);
+    if (mguard_row_desc_stage_) rad_dev_free(mguard_row_desc_stage_, RAD_MEM_HOST_PINNED);
+    if (mguard_commit_stage_)   rad_dev_free(mguard_commit_stage_,   RAD_MEM_HOST_PINNED);
     if (mguard_bias_idx_stage_) rad_dev_free(mguard_bias_idx_stage_, RAD_MEM_HOST_PINNED);
     if (mguard_bias_val_stage_) rad_dev_free(mguard_bias_val_stage_, RAD_MEM_HOST_PINNED);
     mguard_params_stage_   = nullptr;
     mguard_ci_stage_       = nullptr;
     mguard_cv_stage_       = nullptr;
+    mguard_row_desc_stage_ = nullptr;
+    mguard_commit_stage_   = nullptr;
     mguard_bias_idx_stage_ = nullptr;
     mguard_bias_val_stage_ = nullptr;
     mguard_bias_cap_       = 0;
@@ -585,7 +670,10 @@ void Sampler::reset_declared() {
     couple_ = false;
     trav_ = false;
     mguard_ = false;
+    mguard_gpu_ready_ = false;
     mguard_k_ = 0;
+    mguard_seq_cap_ = 0;
+    row_grammar_active_.clear();
     mask_words_ = 0;
     mask_full_.clear();
     n_seq_ = 0;
@@ -607,9 +695,13 @@ void Sampler::reset_declared() {
     op_mask_ = op_logit_bias_ = op_topk_ = op_topp_ = op_minp_ = RAD_NULL_HANDLE;
     op_typical_ = op_xtc_ = op_pick_ = op_reject_ = op_argmax_ = RAD_NULL_HANDLE;
     op_allgather_ = op_merge_ = op_couple_ = op_trav_ = RAD_NULL_HANDLE;
+    op_mguard_gate_ = op_mguard_apply_ = RAD_NULL_HANDLE;
     op_logprobs_ = op_lp_gather_ = RAD_NULL_HANDLE;
     buf_params_ = buf_params_late_ = buf_hist_ = buf_brk_ = RAD_NULL_HANDLE;
     buf_ngram_ = buf_ngram_wl_ = buf_mask_ = buf_bias_idx_ = buf_bias_val_ = RAD_NULL_HANDLE;
+    buf_mg_a_ = buf_mg_tc_ = buf_mg_lut_ = buf_mg_cls_script_ = buf_mg_cfg_ = RAD_NULL_HANDLE;
+    buf_mg_row_desc_ = buf_mg_seq_state_ = buf_mg_row_state_ = RAD_NULL_HANDLE;
+    buf_mg_gate_ = buf_mg_params_ = buf_mg_commit_ = RAD_NULL_HANDLE;
     buf_mguard_bias_idx_ = buf_mguard_bias_val_ = RAD_NULL_HANDLE;
     buf_rej_q_ = buf_rej_tok_ = buf_rej_idx_ = buf_rej_probs_ = RAD_NULL_HANDLE;
     buf_couple_ = buf_trav_ = buf_cand_i_ = buf_cand_v_ = RAD_NULL_HANDLE;
@@ -1015,6 +1107,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
     any_reject_probs_ = false;
     any_reject_idx_ = false;
     cur_stage_ = params_stage_;
+    if (row_grammar_active_.size() < (size_t)cap) row_grammar_active_.resize((size_t)cap, 0u);
+    std::fill(row_grammar_active_.begin(), row_grammar_active_.end(), 0u);
     lp_rows_.clear();
     /* The evidence snapshot this build owns; build_greedy never touches it. */
     couple_build_.step = step;
@@ -1321,7 +1415,10 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             }
 
             if (gr && !dead && !row_dead && gr->constrains()) {
-                if (!gr->deferring_think()) ++grammar_mask_fills_;
+                if (!gr->deferring_think()) {
+                    row_grammar_active_[(size_t)row] = 1u;
+                    ++grammar_mask_fills_;
+                }
                 uint32_t* dst = mask_stage_ + row * mask_words_;
                 int s;
                 /* Mask cost, reported at Debug per 256 masks (mean and worst). It runs on the
@@ -1764,15 +1861,37 @@ int Sampler::apply_logit_bias(RadCtx* c, rad_buf logits, int64_t n_rows,
     return rad_issue(c, op_logit_bias_, v, 3, n_rows);
 }
 
-int Sampler::probe_raw_topk(RadCtx* c, rad_buf logits, int64_t n_rows,
-                            const uint8_t* row_active, int32_t k,
-                            int32_t* out_ids, float* out_vals) {
+int Sampler::ensure_mguard_probe_stage() {
+    if (!declared_ || !mguard_) return RAD_E_STATE;
+    if (mguard_params_stage_ && mguard_ci_stage_ && mguard_cv_stage_) return RAD_OK;
+    const int64_t rows = rows_for(cfg_);
+    if (!mguard_params_stage_) {
+        mguard_params_stage_ = (DeviceSampleParams*)rad_dev_alloc(
+            rows * (int64_t)sizeof(DeviceSampleParams), RAD_MEM_HOST_PINNED);
+    }
+    if (!mguard_ci_stage_) {
+        mguard_ci_stage_ = (int32_t*)rad_dev_alloc(
+            rows * mguard_k_ * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
+    }
+    if (!mguard_cv_stage_) {
+        mguard_cv_stage_ = (float*)rad_dev_alloc(
+            rows * mguard_k_ * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED);
+    }
+    if (!mguard_params_stage_ || !mguard_ci_stage_ || !mguard_cv_stage_) return RAD_E_NOMEM;
+    return RAD_OK;
+}
+
+int Sampler::probe_raw_topk_stage(RadCtx* c, rad_buf logits, int64_t n_rows,
+                                  const uint8_t* row_active, int32_t k,
+                                  bool* out_any_active) {
+    if (out_any_active) *out_any_active = false;
     if (!declared_) return RAD_E_STATE;
-    if (!c || !logits || n_rows <= 0 || !row_active || !out_ids || !out_vals || k <= 0)
+    if (!c || !logits || n_rows <= 0 || !row_active || k <= 0)
         return RAD_E_INVAL;
     if (!has_mguard_probe()) return RAD_E_NOKERNEL;
     const int64_t max_rows = rows_for(cfg_);
     if (n_rows > max_rows || (int64_t)k > mguard_k_) return RAD_E_INVAL;
+    RAD_TRY(ensure_mguard_probe_stage());
 
     bool any_active = false;
     const bool vp = vocab_parallel();
@@ -1783,18 +1902,18 @@ int Sampler::probe_raw_topk(RadCtx* c, rad_buf logits, int64_t n_rows,
             p.flags = 0;
             p.top_k = k;
             any_active = true;
-        } else if (vp) {
-            p.flags = 0;
-            p.top_k = 1;
         } else {
             p.flags = RAD_SP_GREEDY;
             p.top_k = 0;
         }
     }
+    if (out_any_active) *out_any_active = any_active;
     if (!any_active) return RAD_OK;
 
     const RadStream s = rad_stream(c);
-    RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_params_), mguard_params_stage_,
+    void* p_prm = rad_buf_ptr(c, buf_params_);
+    if (!p_prm) return RAD_E_STATE;
+    RAD_TRY(rad_memcpy_async(p_prm, mguard_params_stage_,
                              n_rows * (int64_t)sizeof(DeviceSampleParams), s));
 
     const RadOperand o_logits = opd_rows(logits, n_rows);
@@ -1804,16 +1923,34 @@ int Sampler::probe_raw_topk(RadCtx* c, rad_buf logits, int64_t n_rows,
 
     if (vp) {
         const RadOperand o_p = opd_rows(buf_pairs_, n_rows);
-        const RadOperand o_g = opd_rows(buf_gather_, n_rows);
         RadOperand v_topk[5] = { o_logits, o_params, o_ci, o_cv, o_p };
         RAD_TRY(rad_issue(c, op_topk_, v_topk, 5, n_rows));
+    } else {
+        RadOperand v_topk[5] = { o_logits, o_params, o_ci, o_cv, opd_none() };
+        RAD_TRY(rad_issue(c, op_topk_, v_topk, 5, n_rows));
+    }
+    return RAD_OK;
+}
+
+int Sampler::probe_raw_topk_finish(RadCtx* c, int64_t n_rows,
+                                   const uint8_t* row_active, int32_t k,
+                                   int32_t* out_ids, float* out_vals) {
+    if (!declared_) return RAD_E_STATE;
+    if (!c || n_rows <= 0 || !row_active || !out_ids || !out_vals || k <= 0)
+        return RAD_E_INVAL;
+    if (!has_mguard_probe() || !mguard_ci_stage_ || !mguard_cv_stage_) return RAD_E_STATE;
+
+    const RadStream s = rad_stream(c);
+    if (vocab_parallel()) {
+        const RadOperand o_params = opd_rows(buf_params_, n_rows);
+        const RadOperand o_ci     = opd_rows(buf_cand_i_, n_rows);
+        const RadOperand o_cv     = opd_rows(buf_cand_v_, n_rows);
+        const RadOperand o_p      = opd_rows(buf_pairs_, n_rows);
+        const RadOperand o_g      = opd_rows(buf_gather_, n_rows);
         RadOperand v_ag[2] = { o_p, o_g };
         RAD_TRY(rad_issue(c, op_allgather_, v_ag, 2, n_rows));
         RadOperand v_mg[4] = { o_g, o_params, o_ci, o_cv };
         RAD_TRY(rad_issue(c, op_merge_, v_mg, 4, n_rows));
-    } else {
-        RadOperand v_topk[5] = { o_logits, o_params, o_ci, o_cv, opd_none() };
-        RAD_TRY(rad_issue(c, op_topk_, v_topk, 5, n_rows));
     }
 
     const char* ci_ptr = static_cast<const char*>(rad_buf_ptr(c, buf_cand_i_));
@@ -1840,6 +1977,151 @@ int Sampler::probe_raw_topk(RadCtx* c, rad_buf logits, int64_t n_rows,
                     (size_t)k * sizeof(float));
     }
     return RAD_OK;
+}
+
+int Sampler::probe_raw_topk(RadCtx* c, rad_buf logits, int64_t n_rows,
+                            const uint8_t* row_active, int32_t k,
+                            int32_t* out_ids, float* out_vals) {
+    if (!out_ids || !out_vals) return RAD_E_INVAL;
+    bool any_active = false;
+    RAD_TRY(probe_raw_topk_stage(c, logits, n_rows, row_active, k, &any_active));
+    if (!any_active) return RAD_OK;
+    return probe_raw_topk_finish(c, n_rows, row_active, k, out_ids, out_vals);
+}
+
+int Sampler::upload_mguard_tables(RadCtx* c, const MultilingualGuard& guard,
+                                  const MultilingualGuardConfig& cfg) {
+    if (!declared_) return RAD_E_STATE;
+    if (!c || !guard.loaded() || !cfg.valid()) return RAD_E_INVAL;
+    if (!has_mguard_gpu()) return RAD_E_NOKERNEL;
+    if ((int64_t)guard.d_model() != cfg_.multilingual_guard_d_model ||
+        (int64_t)guard.n_groups() != cfg_.multilingual_guard_n_groups ||
+        (int64_t)guard.n_classes() != cfg_.multilingual_guard_n_classes ||
+        (int64_t)guard.n_vocab() != cfg_.n_vocab)
+        return RAD_E_SHAPE;
+
+    const RadStream s = rad_stream(c);
+    void* p_a   = rad_buf_ptr(c, buf_mg_a_);
+    void* p_tc  = rad_buf_ptr(c, buf_mg_tc_);
+    void* p_lut = rad_buf_ptr(c, buf_mg_lut_);
+    void* p_cs  = rad_buf_ptr(c, buf_mg_cls_script_);
+    void* p_cfg = rad_buf_ptr(c, buf_mg_cfg_);
+    void* p_ss  = rad_buf_ptr(c, buf_mg_seq_state_);
+    void* p_rs  = rad_buf_ptr(c, buf_mg_row_state_);
+    if (!p_a || !p_tc || !p_lut || !p_cs || !p_cfg || !p_ss || !p_rs)
+        return RAD_E_STATE;
+
+    const int64_t K = guard.n_groups();
+    const int64_t D = guard.d_model();
+    const int64_t V = guard.n_vocab();
+    const int64_t U = guard.n_classes();
+    const int64_t rows = rows_for(cfg_);
+
+    RadMguardCfg hcfg{};
+    hcfg.tau_on             = cfg.tau_on;
+    hcfg.tau_off            = cfg.tau_off;
+    hcfg.scale_width        = cfg.scale_width;
+    hcfg.ema_alpha          = cfg.ema_alpha;
+    hcfg.margin_lo          = cfg.margin_lo;
+    hcfg.margin_hi          = cfg.margin_hi;
+    hcfg.native_prob_min    = cfg.native_prob_min;
+    hcfg.switch_hysteresis  = cfg.switch_hysteresis;
+    hcfg.n_groups           = (uint32_t)K;
+    hcfg.n_classes          = (uint32_t)U;
+    hcfg.n_vocab            = (uint32_t)V;
+    hcfg.logit_scale        = 1.0f;
+    hcfg.tau_on_anchored    = cfg.tau_on_anchored;
+    hcfg.tau_off_anchored   = cfg.tau_off_anchored;
+    hcfg.margin_lo_anchored = cfg.margin_lo_anchored;
+    hcfg.margin_hi_anchored = cfg.margin_hi_anchored;
+
+    int rc = rad_memcpy_async(p_a,   guard.a_proj_bf16(),     K * D * 2, s);
+    if (rc >= 0) rc = rad_memcpy_async(p_tc,  guard.token_class(),     V, s);
+    if (rc >= 0) rc = rad_memcpy_async(p_lut, guard.class_lut(),       U * K * (int64_t)sizeof(float), s);
+    if (rc >= 0) rc = rad_memcpy_async(p_cs,  guard.class_is_script(), kRadMguardMaxClasses, s);
+    if (rc >= 0) rc = rad_memcpy_async(p_cfg, &hcfg,                   (int64_t)sizeof(hcfg), s);
+    if (rc >= 0) rc = rad_memset_async(p_ss,  0, mguard_seq_cap_ * kRadMguardStateWords * 4, s);
+    if (rc >= 0) rc = rad_memset_async(p_rs,  0, rows * kRadMguardStateWords * 4, s);
+    const int sync_rc = rad_stream_sync(s);
+    return (rc < 0) ? rc : sync_rc;
+}
+
+int Sampler::run_mguard_gpu(RadCtx* c, rad_buf hidden, rad_buf logits, int64_t n_rows,
+                            const RadMguardRowDesc* row_desc,
+                            const int32_t* commit_pairs, int64_t n_commit) {
+    if (!declared_) return RAD_E_STATE;
+    if (!c || !hidden || !logits || !row_desc || n_rows <= 0 || n_commit < 0) return RAD_E_INVAL;
+    if (!has_mguard_gpu()) return RAD_E_NOKERNEL;
+    const int64_t max_rows = rows_for(cfg_);
+    if (n_rows > max_rows || n_commit > mguard_seq_cap_) return RAD_E_INVAL;
+    if (n_commit > 0 && !commit_pairs) return RAD_E_INVAL;
+
+    void* const p_desc = rad_buf_ptr(c, buf_mg_row_desc_);
+    void* const p_comm = (n_commit > 0) ? rad_buf_ptr(c, buf_mg_commit_) : nullptr;
+    if (!p_desc || (n_commit > 0 && !p_comm)) return RAD_E_STATE;
+
+    const RadStream s = rad_stream(c);
+    std::memcpy(mguard_row_desc_stage_, row_desc, (size_t)n_rows * sizeof(RadMguardRowDesc));
+    RAD_TRY(rad_memcpy_async(p_desc, mguard_row_desc_stage_,
+                             n_rows * (int64_t)sizeof(RadMguardRowDesc), s));
+    if (n_commit > 0) {
+        std::memcpy(mguard_commit_stage_, commit_pairs, (size_t)n_commit * 2u * sizeof(int32_t));
+        RAD_TRY(rad_memcpy_async(p_comm, mguard_commit_stage_,
+                                 n_commit * 2 * (int64_t)sizeof(int32_t), s));
+    }
+
+    const RadOperand o_hid    = opd_rows(hidden, n_rows);
+    const RadOperand o_a      = opd_rows(buf_mg_a_, cfg_.multilingual_guard_n_groups);
+    const RadOperand o_cfg    = opd_rows(buf_mg_cfg_, kRadMguardCfgWords);
+    const RadOperand o_desc   = opd_rows(buf_mg_row_desc_, n_rows);
+    const RadOperand o_sstat  = opd_rows(buf_mg_seq_state_, mguard_seq_cap_);
+    const RadOperand o_rstat  = opd_rows(buf_mg_row_state_, max_rows);
+    const RadOperand o_gate   = opd_rows(buf_mg_gate_, n_rows);
+    const RadOperand o_mgprm  = opd_rows(buf_mg_params_, n_rows);
+    const RadOperand o_comm   = (n_commit > 0) ? opd_rows(buf_mg_commit_, n_commit) : opd_none();
+
+    RadOperand vg[9] = { o_hid, o_a, o_cfg, o_desc, o_sstat, o_rstat, o_gate, o_mgprm, o_comm };
+    RAD_TRY(rad_issue(c, op_mguard_gate_, vg, 9, n_rows));
+
+    bool any_unsuspended = false;
+    for (int64_t m = 0; m < n_rows; ++m) {
+        if (row_desc[m].seq_slot >= 0 &&
+            (row_desc[m].flags & kRadMguardFlagSuspended) == 0u) {
+            any_unsuspended = true;
+            break;
+        }
+    }
+    if (!any_unsuspended) return RAD_OK;
+
+    const RadOperand o_logits = opd_rows(logits, n_rows);
+    const RadOperand o_ci     = opd_rows(buf_cand_i_, n_rows);
+    const RadOperand o_cv     = opd_rows(buf_cand_v_, n_rows);
+    if (vocab_parallel()) {
+        const RadOperand o_p = opd_rows(buf_pairs_, n_rows);
+        const RadOperand o_g = opd_rows(buf_gather_, n_rows);
+        RadOperand v_topk[5] = { o_logits, o_mgprm, o_ci, o_cv, o_p };
+        RAD_TRY(rad_issue(c, op_topk_, v_topk, 5, n_rows));
+        RadOperand v_ag[2] = { o_p, o_g };
+        RAD_TRY(rad_issue(c, op_allgather_, v_ag, 2, n_rows));
+        RadOperand v_mg[4] = { o_g, o_mgprm, o_ci, o_cv };
+        RAD_TRY(rad_issue(c, op_merge_, v_mg, 4, n_rows));
+    } else {
+        RadOperand v_topk[5] = { o_logits, o_mgprm, o_ci, o_cv, opd_none() };
+        RAD_TRY(rad_issue(c, op_topk_, v_topk, 5, n_rows));
+    }
+
+    RadOperand va[9] = {
+        o_logits,
+        o_ci,
+        o_cv,
+        o_gate,
+        o_desc,
+        o_cfg,
+        opd_rows(buf_mg_tc_, cfg_.n_vocab),
+        opd_rows(buf_mg_lut_, cfg_.multilingual_guard_n_classes),
+        opd_rows(buf_mg_cls_script_, kRadMguardMaxClasses),
+    };
+    return rad_issue(c, op_mguard_apply_, va, 9, n_rows);
 }
 
 int Sampler::apply_mguard_logit_bias(RadCtx* c, rad_buf logits, int64_t n_rows,

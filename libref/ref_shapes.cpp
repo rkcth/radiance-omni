@@ -2740,6 +2740,10 @@ SHAPE_FN(sample_reject) {
 /* sample_merge_topk is declined: `gathered` packs (u32 id, f32 logit) by bit pattern and
  * `world_size` is not a parameter. */
 DEF_UNSUP(sample_merge_topk)
+/* sample_mguard_gate / sample_mguard_apply carry structured POD wire buffers (RadMguardCfg,
+ * RadMguardRowDesc, RadMguardGate) that random tensor generators cannot synthesize. */
+DEF_UNSUP(sample_mguard_gate)
+DEF_UNSUP(sample_mguard_apply)
 
 /* ================================================================== image generation (ref_gen.cpp)
  *

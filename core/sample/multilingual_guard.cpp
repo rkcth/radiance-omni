@@ -1,9 +1,11 @@
-/* multilingual_guard.cpp -- Zero-KL Gated Rank-2 Margin Multilingual Vocab Guard (HATS v3).
+/* OMNI-ONLY — DO NOT UPSTREAM: Radiance Omni Multilingual Vocab Guard v2. */
+/* multilingual_guard.cpp -- Zero-KL Gated Rank-2 Margin Multilingual Vocab Guard.
  *
  * Credit: Derived from and validated against `LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA`
- * (Apache 2.0). See `qwen4_hats_v3/multilingual_guard/MULTILINGUAL_GUARD_AB_REPORT.md`.
+ * (Apache 2.0).
  */
 #include "multilingual_guard.h"
+#include "../text/tokenizer.h"
 
 #include "../rad_core.h"
 #include "../util/simd.h"
@@ -246,8 +248,9 @@ inline void heap_sift_up(CandItem* h, int32_t i) {
     }
 }
 
-/* Select up to `k` best finite candidates from `(cand_ids, cand_logits, n_cand)` into `out[0..k)`
- * with zero heap allocations. */
+/* Select up to `k` best unique finite candidates from `(cand_ids, cand_logits, n_cand)` into
+ * `out[0..k)` with zero heap allocations. Duplicate token ids keep their first occurrence,
+ * matching `sample_mguard_apply` and `sample_penalties`. */
 int32_t select_top_candidates(const int32_t* cand_ids, const float* cand_logits,
                               int32_t n_cand, int32_t n_vocab, int32_t k,
                               CandItem* out) {
@@ -256,6 +259,11 @@ int32_t select_top_candidates(const int32_t* cand_ids, const float* cand_logits,
         const int32_t id = cand_ids[i];
         const float   v  = cand_logits[i];
         if (id < 0 || id >= n_vocab || !std::isfinite(v)) continue;
+        bool dup = false;
+        for (int32_t j = 0; j < m; ++j) {
+            if (out[j].id == id) { dup = true; break; }
+        }
+        if (dup) continue;
         const CandItem item{ i, id, v };
         if (m < k) {
             out[m] = item;
@@ -365,11 +373,25 @@ bool eval_margin_tie_breaker(const MultilingualGuard& guard,
             p_native = (z_sum > 0.0) ? (float)(nat_sum / z_sum) : 0.0f;
         }
 
-        if (gap <= cfg.margin_lo || (cfg.native_prob_min > 0.0f && p_native >= cfg.native_prob_min)) {
+        float m_lo = cfg.margin_lo;
+        float m_hi = cfg.margin_hi;
+        const bool anchored = cfg.enable_prompt_prior &&
+                              state.prompt_anchor_group >= 0 &&
+                              state.prompt_anchor_group < guard.n_groups();
+        const uint8_t top_c = cls_buf[top1_j];
+        if (anchored &&
+            guard.is_foreign_widen_class(top_c) &&
+            !(cfg.enable_prompt_relax && state.is_prompt_relaxed(top_c)) &&
+            cfg.margin_hi_anchored > m_hi) {
+            m_lo = std::max(m_lo, cfg.margin_lo_anchored);
+            m_hi = std::max(m_lo, cfg.margin_hi_anchored);
+        }
+
+        if (gap <= m_lo || (cfg.native_prob_min > 0.0f && p_native >= cfg.native_prob_min)) {
             w_margin = 1.0f;
-        } else if (gap < cfg.margin_hi) {
-            const float span = std::max(cfg.margin_hi - cfg.margin_lo, 1e-6f);
-            w_margin = std::clamp((cfg.margin_hi - gap) / span, 0.0f, 1.0f);
+        } else if (gap < m_hi) {
+            const float span = std::max(m_hi - m_lo, 1e-6f);
+            w_margin = std::clamp((m_hi - gap) / span, 0.0f, 1.0f);
         } else {
             ++state.steps_margin_abstained;
             return false;
@@ -396,16 +418,22 @@ bool MultilingualGuardConfig::valid(std::string* why) const {
     if (!std::isfinite(tau_on) || !std::isfinite(tau_off) ||
         !std::isfinite(scale_width) || !std::isfinite(ema_alpha) ||
         !std::isfinite(margin_lo) || !std::isfinite(margin_hi) ||
-        !std::isfinite(native_prob_min) || !std::isfinite(switch_hysteresis))
+        !std::isfinite(native_prob_min) || !std::isfinite(switch_hysteresis) ||
+        !std::isfinite(tau_on_anchored) || !std::isfinite(tau_off_anchored) ||
+        !std::isfinite(margin_lo_anchored) || !std::isfinite(margin_hi_anchored))
         return fail("non-finite multilingual guard hyperparameter");
     if (tau_off < 0.0f || tau_on < tau_off)
         return fail("multilingual guard requires 0 <= tau_off <= tau_on");
+    if (tau_off_anchored < 0.0f || tau_on_anchored < tau_off_anchored)
+        return fail("multilingual guard requires 0 <= tau_off_anchored <= tau_on_anchored");
     if (!(scale_width > 0.0f))
         return fail("multilingual guard requires scale_width > 0");
     if (!(ema_alpha > 0.0f) || ema_alpha > 1.0f)
         return fail("multilingual guard requires ema_alpha in (0, 1]");
     if (margin_lo < 0.0f || margin_hi < margin_lo)
         return fail("multilingual guard requires 0 <= margin_lo <= margin_hi");
+    if (margin_lo_anchored < 0.0f || margin_hi_anchored < margin_lo_anchored)
+        return fail("multilingual guard requires 0 <= margin_lo_anchored <= margin_hi_anchored");
     if (native_prob_min < 0.0f || native_prob_min > 1.0f)
         return fail("multilingual guard requires native_prob_min in [0, 1]");
     if (switch_hysteresis < 0.0f)
@@ -425,12 +453,10 @@ void MultilingualGuardState::reset() {
     in_code_fence          = false;
     in_tool_call           = false;
     external_suspended     = false;
-    bt_run                 = 0;
-    tilde_run              = 0;
-    fence_char             = 0;
-    tool_open_pos          = 0;
-    tool_close_pos         = 0;
+    fence_state            = MguardFenceState{};
     std::memset(prompt_relaxed_mask, 0, sizeof(prompt_relaxed_mask));
+    prompt_anchor_group        = -1;
+    prompt_disallow_group_mask = 0ULL;
     steps_total            = 0;
     steps_active           = 0;
     steps_suspended        = 0;
@@ -440,69 +466,9 @@ void MultilingualGuardState::reset() {
 }
 
 void MultilingualGuardState::observe_generated_text(std::string_view chunk) {
-    static constexpr std::string_view kOpenTag  = "<tool_call>";
-    static constexpr std::string_view kCloseTag = "</tool_call>";
-
-    for (unsigned char ch : chunk) {
-        if (in_tool_call) {
-            if (ch == (unsigned char)kCloseTag[tool_close_pos]) {
-                ++tool_close_pos;
-                if (tool_close_pos == kCloseTag.size()) {
-                    in_tool_call   = false;
-                    tool_close_pos = 0;
-                    tool_open_pos  = 0;
-                }
-            } else {
-                tool_close_pos = (ch == '<') ? 1 : 0;
-            }
-            continue;
-        }
-
-        /* Track `<tool_call>` open tag outside fenced code blocks. */
-        if (!in_code_fence) {
-            if (ch == (unsigned char)kOpenTag[tool_open_pos]) {
-                ++tool_open_pos;
-                if (tool_open_pos == kOpenTag.size()) {
-                    in_tool_call   = true;
-                    tool_open_pos  = 0;
-                    tool_close_pos = 0;
-                    bt_run         = 0;
-                    tilde_run      = 0;
-                    continue;
-                }
-            } else {
-                tool_open_pos = (ch == '<') ? 1 : 0;
-            }
-        }
-
-        /* Track ``` and ~~~ code-fence toggles across arbitrary chunk boundaries. */
-        if (ch == '`') {
-            tilde_run = 0;
-            if (!in_code_fence || fence_char == '`') {
-                ++bt_run;
-                if (bt_run == 3) {
-                    in_code_fence = !in_code_fence;
-                    fence_char    = in_code_fence ? '`' : 0;
-                    bt_run        = 0;
-                    tool_open_pos = 0;
-                }
-            }
-        } else if (ch == '~') {
-            bt_run = 0;
-            if (!in_code_fence || fence_char == '~') {
-                ++tilde_run;
-                if (tilde_run == 3) {
-                    in_code_fence = !in_code_fence;
-                    fence_char    = in_code_fence ? '~' : 0;
-                    tilde_run     = 0;
-                    tool_open_pos = 0;
-                }
-            }
-        } else {
-            bt_run    = 0;
-            tilde_run = 0;
-        }
-    }
+    fence_state.feed_text(chunk, /*match_open_text=*/true, /*match_close_text=*/true);
+    in_code_fence = fence_state.in_code_fence;
+    in_tool_call  = fence_state.in_tool_xml;
 }
 
 void MultilingualGuardState::init_prompt_relax(const MultilingualGuard& guard,
@@ -539,6 +505,279 @@ void MultilingualGuardState::init_prompt_relax(const MultilingualGuard& guard,
     }
 }
 
+namespace {
+
+inline bool decode_utf8_cp(std::string_view s, size_t* pos, uint32_t* out_cp) {
+    const size_t i = *pos;
+    if (i >= s.size()) return false;
+    const unsigned char b0 = (unsigned char)s[i];
+    if (b0 < 0x80u) {
+        *pos = i + 1;
+        *out_cp = b0;
+        return true;
+    }
+    if ((b0 & 0xE0u) == 0xC0u) {
+        if (i + 1 >= s.size()) { *pos = i + 1; return false; }
+        const unsigned char b1 = (unsigned char)s[i + 1];
+        if ((b1 & 0xC0u) != 0x80u) { *pos = i + 1; return false; }
+        const uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+        if (cp < 0x80u) { *pos = i + 1; return false; } /* overlong */
+        *pos = i + 2;
+        *out_cp = cp;
+        return true;
+    }
+    if ((b0 & 0xF0u) == 0xE0u) {
+        if (i + 2 >= s.size()) { *pos = i + 1; return false; }
+        const unsigned char b1 = (unsigned char)s[i + 1];
+        const unsigned char b2 = (unsigned char)s[i + 2];
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) { *pos = i + 1; return false; }
+        const uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
+                            ((uint32_t)(b1 & 0x3Fu) << 6)  |
+                            (uint32_t)(b2 & 0x3Fu);
+        if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) { *pos = i + 1; return false; }
+        *pos = i + 3;
+        *out_cp = cp;
+        return true;
+    }
+    if ((b0 & 0xF8u) == 0xF0u) {
+        if (i + 3 >= s.size()) { *pos = i + 1; return false; }
+        const unsigned char b1 = (unsigned char)s[i + 1];
+        const unsigned char b2 = (unsigned char)s[i + 2];
+        const unsigned char b3 = (unsigned char)s[i + 3];
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+            *pos = i + 1;
+            return false;
+        }
+        const uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) |
+                            ((uint32_t)(b1 & 0x3Fu) << 12) |
+                            ((uint32_t)(b2 & 0x3Fu) << 6)  |
+                            (uint32_t)(b3 & 0x3Fu);
+        if (cp < 0x10000u || cp > 0x10FFFFu) { *pos = i + 1; return false; }
+        *pos = i + 4;
+        *out_cp = cp;
+        return true;
+    }
+    *pos = i + 1;
+    return false;
+}
+
+inline void append_utf8_cp(std::string* out, uint32_t cp) {
+    if (cp < 0x80u) {
+        out->push_back((char)cp);
+    } else if (cp < 0x800u) {
+        out->push_back((char)(0xC0u | (cp >> 6)));
+        out->push_back((char)(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+        out->push_back((char)(0xE0u | (cp >> 12)));
+        out->push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+        out->push_back((char)(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+        out->push_back((char)(0xF0u | (cp >> 18)));
+        out->push_back((char)(0x80u | ((cp >> 12) & 0x3Fu)));
+        out->push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+        out->push_back((char)(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+inline uint32_t fold_kw_cp(uint32_t cp) {
+    if (cp >= 'A' && cp <= 'Z') return cp + ('a' - 'A');
+    if (cp == 0x00DCu) return 0x00FCu; /* Ü -> ü */
+    if (cp == 0x0141u) return 0x0142u; /* Ł -> ł */
+    if (cp >= 0x0410u && cp <= 0x042Fu) return cp + 0x20u; /* А..Я -> а..я */
+    if (cp == 0x0401u) return 0x0451u; /* Ё -> ё */
+    return cp;
+}
+
+} /* anonymous namespace */
+
+void mguard_scan_prompt_text(std::string_view text, MguardPromptScan* io) {
+    if (!io || text.empty()) return;
+
+    /* Extract non-code, non-<tool_call> natural-language lines while skipping CommonMark fenced
+     * code blocks (``` / ~~~) and <tool_call>...</tool_call> blocks. */
+    std::string folded;
+    folded.reserve(std::min<size_t>(text.size(), 65536u));
+
+    bool   in_fence   = false;
+    char   fence_char = 0;
+    size_t fence_len  = 0;
+    bool   in_tool    = false;
+
+    static constexpr std::string_view kToolOpen  = "<tool_call>";
+    static constexpr std::string_view kToolClose = "</tool_call>";
+
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        const size_t line_end = (nl == std::string_view::npos) ? text.size() : nl;
+        std::string_view line = text.substr(pos, line_end - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        pos = (nl == std::string_view::npos) ? text.size() : (nl + 1);
+
+        /* Check CommonMark fenced code block opener / closer (0..3 leading spaces). */
+        if (!in_tool) {
+            size_t lead = 0;
+            while (lead < line.size() && lead < 3 && line[lead] == ' ') ++lead;
+            if (lead < line.size() && (line[lead] == '`' || line[lead] == '~')) {
+                const char fc = line[lead];
+                size_t run = 0;
+                while (lead + run < line.size() && line[lead + run] == fc) ++run;
+                if (run >= 3) {
+                    if (!in_fence) {
+                        /* Opening backtick fence cannot contain backticks in its info string. */
+                        bool info_ok = true;
+                        if (fc == '`') {
+                            for (size_t k = lead + run; k < line.size(); ++k) {
+                                if (line[k] == '`') { info_ok = false; break; }
+                            }
+                        }
+                        if (info_ok) {
+                            in_fence   = true;
+                            fence_char = fc;
+                            fence_len  = run;
+                            if (!folded.empty() && folded.back() != ' ') folded.push_back(' ');
+                            continue;
+                        }
+                    } else if (fc == fence_char && run >= fence_len) {
+                        bool only_ws = true;
+                        for (size_t k = lead + run; k < line.size(); ++k) {
+                            if (line[k] != ' ' && line[k] != '\t') { only_ws = false; break; }
+                        }
+                        if (only_ws) {
+                            in_fence   = false;
+                            fence_char = 0;
+                            fence_len  = 0;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if (in_fence) continue;
+
+        /* Scan natural-language line while skipping <tool_call>...</tool_call> spans. */
+        size_t i = 0;
+        while (i < line.size()) {
+            if (in_tool) {
+                const size_t cl = line.find(kToolClose, i);
+                if (cl == std::string_view::npos) {
+                    i = line.size();
+                    break;
+                }
+                in_tool = false;
+                i = cl + kToolClose.size();
+                if (!folded.empty() && folded.back() != ' ') folded.push_back(' ');
+                continue;
+            }
+            if (line[i] == '<' && line.substr(i).starts_with(kToolOpen)) {
+                in_tool = true;
+                i += kToolOpen.size();
+                if (!folded.empty() && folded.back() != ' ') folded.push_back(' ');
+                continue;
+            }
+
+            uint32_t cp = 0;
+            if (!decode_utf8_cp(line, &i, &cp)) continue;
+
+            /* Classify script ranges cleanly. */
+            if ((cp >= 0x01A0u && cp <= 0x01A1u) || (cp >= 0x01AFu && cp <= 0x01B0u) ||
+                (cp >= 0x1EA0u && cp <= 0x1EF9u)) {
+                io->has_vietnamese = true;
+            } else if (cp == 0x00A1u || cp == 0x00BFu ||
+                       (cp >= 0x00C0u && cp <= 0x00FFu && cp != 0x00D7u && cp != 0x00F7u) ||
+                       (cp >= 0x0100u && cp <= 0x017Fu) ||
+                       (cp >= 0x0218u && cp <= 0x021Bu) ||
+                       cp == 0x1E9Eu) {
+                io->has_eu_latin_diacritic = true;
+            } else if ((cp >= 0x0400u && cp <= 0x052Fu) ||
+                       (cp >= 0x2DE0u && cp <= 0x2DFFu) ||
+                       (cp >= 0xA640u && cp <= 0xA69Fu)) {
+                io->has_cyrillic = true;
+            } else if ((cp >= 0x3040u && cp <= 0x30FFu) ||
+                       (cp >= 0x3400u && cp <= 0x4DBFu) ||
+                       (cp >= 0x4E00u && cp <= 0x9FFFu) ||
+                       (cp >= 0xAC00u && cp <= 0xD7AFu) ||
+                       (cp >= 0xF900u && cp <= 0xFAFFu) ||
+                       (cp >= 0x20000u && cp <= 0x2EBEFu)) {
+                io->has_cjk = true;
+            }
+
+            append_utf8_cp(&folded, fold_kw_cp(cp));
+        }
+        if (!folded.empty() && folded.back() != ' ') folded.push_back(' ');
+    }
+
+    if (!io->has_translation_kw && !folded.empty()) {
+        static constexpr std::string_view kKeywords[] = {
+            "translate",
+            "\xC3\xBC""bersetz",          /* übersetz */
+            "tradu",
+            "chinese",
+            "\xE4\xB8\xAD\xE6\x96\x87",   /* 中文 */
+            "russian",
+            "\xD1\x80\xD1\x83\xD1\x81\xD1\x81\xD0\xBA", /* русск */
+            "cyrillic",
+            "utf-8",
+            "unicode",
+            "kanji",
+            "hanzi",
+            "hanja",
+            "\xD0\xBA\xD0\xB8\xD1\x80\xD0\xB8\xD0\xBB\xD0\xBB", /* кирилл */
+            "t\xC5\x82umacz",             /* tłumacz */
+            "przet\xC5\x82umacz",         /* przetłumacz */
+            "vertal",
+        };
+        for (std::string_view kw : kKeywords) {
+            if (folded.find(kw) != std::string::npos) {
+                io->has_translation_kw = true;
+                break;
+            }
+        }
+    }
+}
+
+void MultilingualGuardState::init_prompt_prior_from_scan(const MultilingualGuard& guard,
+                                                         const MguardPromptScan& scan) {
+    clear_prompt_anchor();
+    if (!guard.loaded() || guard.eu_latin_group() < 0) return;
+    if (scan.is_monolingual_eu_latin()) {
+        set_prompt_anchor(guard.eu_latin_group(), guard.eu_latin_disallow_mask());
+    }
+}
+
+void MultilingualGuardState::init_prompt_prior(const MultilingualGuard& guard,
+                                               std::string_view user_text,
+                                               const int32_t* prompt_tokens,
+                                               size_t n_prompt) {
+    clear_prompt_anchor();
+    if (!guard.loaded() || guard.eu_latin_group() < 0) return;
+
+    MguardPromptScan scan{};
+    if (!user_text.empty()) {
+        mguard_scan_prompt_text(user_text, &scan);
+    } else if (prompt_tokens && n_prompt > 0) {
+        /* Token-class fallback when raw text is unavailable (direct token-only callers/tests). */
+        const int32_t  nv  = guard.n_vocab();
+        const uint8_t* tc  = guard.token_class();
+        const int32_t  elg = guard.eu_latin_group();
+        const int32_t  ecg = guard.eu_cyrl_group();
+        for (size_t i = 0; i < n_prompt; ++i) {
+            const int32_t tok = prompt_tokens[i];
+            if (tok < 0 || tok >= nv) continue;
+            const uint8_t c = tc[tok];
+            const float pen_el = guard.lut_penalty(c, elg);
+            if (pen_el == 0.0f && guard.is_non_ascii_script_class(c)) {
+                scan.has_eu_latin_diacritic = true;
+            } else if (pen_el <= -4.8f) {
+                scan.has_cjk = true;
+            } else if (ecg >= 0 && guard.lut_penalty(c, ecg) == 0.0f && pen_el <= -3.5f) {
+                scan.has_cyrillic = true;
+            }
+        }
+    }
+    init_prompt_prior_from_scan(guard, scan);
+}
+
 /* ------------------------------------------------------------------ MultilingualGuard */
 
 void MultilingualGuard::clear() {
@@ -552,10 +791,45 @@ void MultilingualGuard::clear() {
     file_bytes_ = 0;
     header_cfg_ = MultilingualGuardConfig{};
     a_proj_.clear();
+    a_proj_bf16_.clear();
     token_class_.clear();
     class_lut_.clear();
     std::memset(class_is_script_, 0, sizeof(class_is_script_));
     std::memset(class_is_non_ascii_, 0, sizeof(class_is_non_ascii_));
+    eu_latin_group_         = -1;
+    eu_cyrl_group_          = -1;
+    eu_latin_disallow_mask_ = 0ULL;
+}
+
+void MultilingualGuard::set_prompt_prior_groups(int32_t eu_latin_grp, int32_t eu_cyrl_grp) {
+    for (int32_t c = 0; c < kMultilingualGuardMaxClasses; ++c) {
+        class_is_script_[c] &= (uint8_t)~0x02u;
+    }
+    eu_latin_group_         = -1;
+    eu_cyrl_group_          = -1;
+    eu_latin_disallow_mask_ = 0ULL;
+    if (!loaded_ || eu_latin_grp < 0 || eu_latin_grp >= n_groups_) return;
+
+    eu_latin_group_ = eu_latin_grp;
+    eu_cyrl_group_  = (eu_cyrl_grp >= 0 && eu_cyrl_grp < n_groups_ && eu_cyrl_grp != eu_latin_grp)
+                          ? eu_cyrl_grp
+                          : -1;
+    uint64_t disallow = 0ULL;
+    for (int32_t k = 0; k < n_groups_ && k < 64; ++k) {
+        if (k != eu_latin_group_) disallow |= (1ULL << (unsigned)k);
+    }
+    eu_latin_disallow_mask_ = disallow;
+
+    for (int32_t c = 0; c < n_classes_; ++c) {
+        const float pen_el = lut_penalty((uint8_t)c, eu_latin_group_);
+        const bool is_cjk_widen = (pen_el <= -4.8f);
+        const bool is_cyrl_widen =
+            (eu_cyrl_group_ >= 0 && lut_penalty((uint8_t)c, eu_cyrl_group_) == 0.0f &&
+             pen_el <= -3.5f);
+        if (is_cjk_widen || is_cyrl_widen) {
+            class_is_script_[c] |= 0x02u;
+        }
+    }
 }
 
 int MultilingualGuard::load(const std::string& path, std::string* why) {
@@ -688,13 +962,16 @@ int MultilingualGuard::load_memory(const void* data, size_t size,
 
     size_t off = kMultilingualGuardHeaderBytes;
 
-    /* Decode & validate A_proj [K, D] bf16 -> f32 (reject NaN/Inf). */
-    std::vector<float> a_f32((size_t)a_elems);
+    /* Decode & validate A_proj [K, D] bf16 -> f32 (reject NaN/Inf); keep exact raw bf16 for GPU. */
+    std::vector<float>    a_f32((size_t)a_elems);
+    std::vector<uint16_t> a_bf16((size_t)a_elems);
     for (uint64_t i = 0; i < a_elems; ++i) {
-        const float v = bf16_to_f32(read_u16_le(p + off + (size_t)(i * 2ULL)));
+        const uint16_t raw = read_u16_le(p + off + (size_t)(i * 2ULL));
+        const float    v   = bf16_to_f32(raw);
         if (!std::isfinite(v))
             return fail(RAD_E_FORMAT, "non-finite value (NaN/Inf) in A_proj");
-        a_f32[(size_t)i] = v;
+        a_bf16[(size_t)i] = raw;
+        a_f32[(size_t)i]  = v;
     }
     off += (size_t)a_bytes;
 
@@ -726,6 +1003,25 @@ int MultilingualGuard::load_memory(const void* data, size_t size,
         cis[c]  = (mn < 0.0f)   ? 1u : 0u;
         cna[c]  = (mn <= -3.5f) ? 1u : 0u;
     }
+    /* Fallback for K == 1 artifacts: if the single group penalizes at least one foreign class
+     * yet has zero unpenalized classes with cis[c] == 1 (because mn == 0.0f across K == 1),
+     * promote its unpenalized classes so the competitive-margin check has a valid native class
+     * instead of abstaining 100%. Scoped to K == 1 so multi-group artifacts never mutate neutral
+     * class 0 globally across other groups. */
+    if (K == 1u) {
+        bool has_pen = false;
+        bool has_nat = false;
+        for (uint32_t c = 0; c < U; ++c) {
+            const float v = lut_f32[c];
+            if (v < 0.0f) has_pen = true;
+            else if (cis[c] != 0u) has_nat = true;
+        }
+        if (has_pen && !has_nat) {
+            for (uint32_t c = 0; c < U; ++c) {
+                if (lut_f32[c] == 0.0f) cis[c] = 1u;
+            }
+        }
+    }
 
     loaded_      = true;
     path_        = label;
@@ -737,10 +1033,25 @@ int MultilingualGuard::load_memory(const void* data, size_t size,
     file_bytes_  = size;
     header_cfg_  = hcfg;
     a_proj_      = std::move(a_f32);
+    a_proj_bf16_ = std::move(a_bf16);
     token_class_ = std::move(tc);
     class_lut_   = std::move(lut_f32);
     std::memcpy(class_is_script_, cis, sizeof(cis));
     std::memcpy(class_is_non_ascii_, cna, sizeof(cna));
+    /* Auto-detect Qwen4 29-group layout (eu_cyrl=6, eu_latin=7) from class_lut signature. */
+    if (K == 29u) {
+        bool has_eu_latin_diac = false;
+        bool has_eu_cyrl_cls   = false;
+        for (uint32_t c = 0; c < U; ++c) {
+            const float p6 = class_lut_[(size_t)c * (size_t)K + 6u];
+            const float p7 = class_lut_[(size_t)c * (size_t)K + 7u];
+            if (p7 == 0.0f && p6 <= -3.5f) has_eu_latin_diac = true;
+            if (p6 == 0.0f && p7 <= -3.5f) has_eu_cyrl_cls   = true;
+        }
+        if (has_eu_latin_diac && has_eu_cyrl_cls) {
+            set_prompt_prior_groups(7, 6);
+        }
+    }
     return RAD_OK;
 }
 
@@ -832,33 +1143,64 @@ void MultilingualGuard::step_gate_scores(const MultilingualGuardConfig& cfg,
         return;
     }
 
-    int32_t k_best = 0;
-    float   v_best = state.ema_scores[0];
-    for (int32_t k = 1; k < K; ++k) {
-        if (state.ema_scores[k] > v_best) {
+    const int32_t anchor_grp = state.prompt_anchor_group;
+    const bool    anchored   = cfg.enable_prompt_prior && anchor_grp >= 0 && anchor_grp < K;
+    const uint64_t disallow_mask = anchored ? state.prompt_disallow_group_mask : 0ULL;
+    auto is_disallowed = [&](int32_t k) -> bool {
+        return anchored && k >= 0 && k < 64 && (((disallow_mask >> (unsigned)k) & 1ULL) != 0ULL);
+    };
+    auto eff_tau_on = [&](int32_t k) -> float {
+        if (anchored && k == anchor_grp && cfg.tau_on_anchored > 0.0f &&
+            cfg.tau_on_anchored < cfg.tau_on)
+            return cfg.tau_on_anchored;
+        return cfg.tau_on;
+    };
+    auto eff_tau_off = [&](int32_t k) -> float {
+        if (anchored && k == anchor_grp && cfg.tau_off_anchored > 0.0f &&
+            cfg.tau_off_anchored < cfg.tau_off)
+            return cfg.tau_off_anchored;
+        return cfg.tau_off;
+    };
+
+    int32_t k_best = -1;
+    float   v_best = -INFINITY;
+    for (int32_t k = 0; k < K; ++k) {
+        if (is_disallowed(k)) continue;
+        if (k_best < 0 || state.ema_scores[k] > v_best) {
             v_best = state.ema_scores[k];
             k_best = k;
         }
     }
 
-    if (state.active_group >= K) state.active_group = -1;
-    if (state.active_group < 0) {
-        if (v_best >= cfg.tau_on) state.active_group = k_best;
-    } else {
-        const float v_cur = state.ema_scores[state.active_group];
-        if (k_best != state.active_group &&
-            v_best >= cfg.tau_on &&
-            v_best > v_cur + cfg.switch_hysteresis) {
-            state.active_group = k_best;
-        } else if (v_cur < cfg.tau_off) {
+    if (state.active_group >= K || is_disallowed(state.active_group)) state.active_group = -1;
+    if (state.active_group >= 0) {
+        const float v_cur     = state.ema_scores[state.active_group];
+        const float t_on_cur  = eff_tau_on(state.active_group);
+        const float t_off_cur = eff_tau_off(state.active_group);
+        const bool dead = (t_on_cur == t_off_cur) ? (v_cur <= t_off_cur) : (v_cur < t_off_cur);
+        if (dead) {
             state.active_group = -1;
+        } else if (k_best >= 0 && k_best != state.active_group &&
+                   v_best >= eff_tau_on(k_best) &&
+                   v_best > v_cur + cfg.switch_hysteresis) {
+            state.active_group = k_best;
+        }
+    }
+    if (state.active_group < 0) {
+        if (k_best >= 0 && v_best >= eff_tau_on(k_best) && v_best > eff_tau_off(k_best)) {
+            state.active_group = k_best;
+        } else if (anchored && !is_disallowed(anchor_grp)) {
+            const float v_anc = state.ema_scores[anchor_grp];
+            if (v_anc >= eff_tau_on(anchor_grp) && v_anc > eff_tau_off(anchor_grp))
+                state.active_group = anchor_grp;
         }
     }
 
     if (state.active_group < 0) return;
 
-    const float v_act = state.ema_scores[state.active_group];
-    const float g = std::clamp((v_act - cfg.tau_off) / std::max(cfg.scale_width, 1e-6f),
+    const float v_act     = state.ema_scores[state.active_group];
+    const float t_off_act = eff_tau_off(state.active_group);
+    const float g = std::clamp((v_act - t_off_act) / std::max(cfg.scale_width, 1e-6f),
                                0.0f, 1.0f);
     if (!(g > 0.0f)) return;
 
@@ -1095,6 +1437,39 @@ int32_t MultilingualGuard::apply_to_logits_bf16(const MultilingualGuardConfig& c
         if (top1_after != top1_before) ++state.top1_flips;
     }
     return n_mod;
+}
+
+
+std::shared_ptr<MguardFenceVocab> mguard_build_fence_vocab(
+    const std::shared_ptr<const Vocab>& vocab) {
+    if (!vocab || !vocab->ready() || vocab->n_tokens() <= 0) return nullptr;
+    Tokenizer tok;
+    const bool tok_ok = (tok.init(vocab) == RAD_OK);
+
+    /* Resolve single-token special/control `<tool_call>` / `</tool_call>` IDs when present;
+     * models without single-token IDs leave the vector empty so MguardFenceVocab activates exact
+     * decoded byte-stream matching across arbitrary BPE splits and boundary merges. */
+    auto resolve_single_tag = [&](const std::string& tag) -> std::vector<int32_t> {
+        const int32_t single = vocab->find(tag);
+        if (single >= 0) {
+            if (!tok_ok || vocab->type(single) == RAD_TT_CONTROL) return { single };
+            std::vector<int32_t> chk;
+            if (tok.encode(tag, chk, false, true) == RAD_OK && chk.size() == 1 && chk[0] == single)
+                return { single };
+        }
+        return {};
+    };
+
+    std::vector<int32_t> open_seq  = resolve_single_tag("<tool_call>");
+    std::vector<int32_t> close_seq = resolve_single_tag("</tool_call>");
+    return MguardFenceVocab::build(
+        vocab->n_tokens(),
+        [&](int32_t id) -> std::string {
+            if (vocab->type(id) == RAD_TT_CONTROL) return {};
+            if (tok_ok) return tok.piece(id, false);
+            return vocab->text(id);
+        },
+        std::move(open_seq), std::move(close_seq));
 }
 
 } /* namespace rad */

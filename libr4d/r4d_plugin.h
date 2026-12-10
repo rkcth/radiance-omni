@@ -1051,6 +1051,10 @@ int r4d_fuse_attn_paged_gate_had_quant(const RadParam*, int, uint64_t, int, RadF
 int r4d_rad_attn_umt5(const RadArgs*, RadStream);
 int r4d_rad_attn_dense_ref_h128(const RadArgs*, RadStream);
 
+/* Zero-Sync GPU Multilingual Vocab Guard (r4d_mguard.hip). */
+int r4d_rad_sample_mguard_gate(const RadArgs*, RadStream);
+int r4d_rad_sample_mguard_apply(const RadArgs*, RadStream);
+
 int r4d_rad_dflash_conv_had_quant_i8g(const RadArgs*, RadStream);
 int r4d_rad_dflash_conv_add_rmsnorm  (const RadArgs*, RadStream);
 int r4d_rad_qsa_work_bkey_tail       (const RadArgs*, RadStream);
