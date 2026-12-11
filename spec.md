@@ -1678,13 +1678,16 @@ states.
 ## 14. Server
 
 OpenAI's API: `/v1/chat/completions` (streaming and not, plus `/input_tokens`), `/v1/completions`,
-`/v1/models` and `/v1/models/*id`, `/v1/embeddings`, `/v1/rerank`, `/v1/images/generations` and
-`/v1/images/edits`, `/v1/audio/speech` (plus `/v1/audio/speech/stream` WebSocket),
-`/v1/audio/transcriptions`, `/v1/realtime` (WebSocket), and `/v1/videos` (`GET`/`POST`/`DELETE`
-and `/content`), with tool calls in and out and logprobs. `/v1/systemone` (alias `/v1/decisions`)
-serves decision models when the container declares it; `/generate`, `/send` and `/status/:uid`
-serve 3D shape generation (Hunyuan3D-2). A Prometheus `/metrics` endpoint uses vLLM's metric names,
-so existing dashboards work.
+`/v1/models` and `/v1/models/*id`, `/v1/embeddings`, `/v1/rerank`, `/v1/classify` (vLLM's, for
+sequence classifiers), `/v1/images/generations` and `/v1/images/edits`, `/v1/audio/speech` (plus
+`/v1/audio/speech/stream` WebSocket and `/v1/audio/voices`, a voice library's names), `/v1/audio/transcriptions`, `/v1/realtime` (WebSocket), and
+`/v1/videos` (`GET`/`POST`/`DELETE` and `/content`), with tool calls in and out and logprobs.
+`/v1/systemone` (alias `/v1/decisions`) serves decision models when the container declares it;
+`/generate`, `/send` and `/status/:uid` serve 3D shape generation (Hunyuan3D-2). A restoration
+model (`rad_declare_restoration`) is served as an image filter (`rad_declare_image_filter`):
+`/v1/images/edits` answers with the picture upscaled, and one that declares clips answers
+`/v1/videos` with the clip in `input_reference` upscaled, as a video job. A Prometheus
+`/metrics` endpoint uses vLLM's metric names, so existing dashboards work.
 
 Other clients' APIs are translated onto the same chat request rather than served by a second path:
 Anthropic's `/v1/messages` (and `/v1/messages/count_tokens`), OpenAI's `/v1/responses`, and
