@@ -322,6 +322,9 @@ static const Flag g_flags[] = {
     "                                    host RAM" },
     { "--checkpoint-io",      "MODE",   "I/O mode for --checkpoint-dir: direct (default, O_DIRECT)\n"
     "                                    or buffered (Linux page cache)" },
+    { "--checkpoint-staging-slots", "N", "pinned staging ring depth for --checkpoint-dir (2..32,\n"
+    "                                    default 2); larger rings prevent dropped checkpoints under\n"
+    "                                    fast prefill or concurrent requests" },
     { "--no-prefix-cache",    nullptr,  "disable prefix caching" },
     { "--checkpoint-draft-window", nullptr, "keep a block drafter's own sliding-window KV in the checkpoint\n"
     "                                    slots of a model with linear state (no effect elsewhere), so\n"
@@ -1427,6 +1430,7 @@ int config_parse(int argc, char** argv, Config* c) {
             }
             c->checkpoint_io = v;
         }
+        else if (S("--checkpoint-staging-slots")) { if (!num(2, 32, &c->checkpoint_staging_slots)) return RAD_E_INVAL; }
         else if (S("--no-prefix-cache"))       c->prefix_cache = false;
         else if (S("--checkpoint-draft-window")) c->checkpoint_draft_window = true;
         else if (S("--prefix-resume")) {
@@ -1573,7 +1577,7 @@ int config_parse(int argc, char** argv, Config* c) {
             else { RAD_ERR("%s takes off or on, not '%s'", a.c_str(), v); return RAD_E_INVAL; }
             (S("--draft-depth-load") ? c->draft_depth_load : c->draft_depth_load_late) = b;
         }
-        else if (S("--draft-depth-load-from")) { if (!num(2, 64, &c->draft_depth_load_from)) return RAD_E_INVAL; }
+        else if (S("--draft-depth-load-from")) { if (!num(1, 64, &c->draft_depth_load_from)) return RAD_E_INVAL; }
         else if (S("--draft-depth-load-min"))  { if (!num(1, 16, &c->draft_depth_load_min)) return RAD_E_INVAL; }
         else if (S("--draft-depth-load-calib")) {
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -2628,6 +2632,7 @@ const ShowRow kShow[] = {
     { "--checkpoint-dtype",   [](const Config& c) { return c.checkpoint_dtype; } },
     { "--checkpoint-dir",     [](const Config& c) { return or_none(c.checkpoint_dir, "none: pinned host RAM"); } },
     { "--checkpoint-io",      [](const Config& c) { return c.checkpoint_io; } },
+    { "--checkpoint-staging-slots", [](const Config& c) { return num(c.checkpoint_staging_slots); } },
     { "--no-prefix-cache",    [](const Config& c) {
           return std::string(c.prefix_cache ? "not given: prefix caching on" : "prefix caching off"); } },
     { "--checkpoint-draft-window", [](const Config& c) { return onoff(c.checkpoint_draft_window); } },

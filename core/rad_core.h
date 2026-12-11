@@ -1679,6 +1679,10 @@ struct Config {
     std::string checkpoint_dir;
     /* --checkpoint-io direct|buffered: I/O mode for --checkpoint-dir. */
     std::string checkpoint_io = "direct";
+    /* --checkpoint-staging-slots N: pinned staging ring depth for --checkpoint-dir (default 2,
+     * range 2..32). Larger rings avoid dropped disk checkpoints under fast prefill or concurrent
+     * requests when the background writer is busy. */
+    int64_t checkpoint_staging_slots = 2;
     /* --checkpoint-dtype f32|bf16|f16: stored precision for f32 recurrent state snapshots (default f32). */
     std::string checkpoint_dtype = "f32";
     bool    prefix_cache = true;

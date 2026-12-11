@@ -258,8 +258,9 @@ Written by Deadcode, with contributions from:
 - dschmitz: the two-rank fused writes' host-mailbox twins taking their chained forms, the card
   telemetry's junction temperature, and a replayed tool call's blank arguments read as the empty
   object with arguments that are not JSON refused naming the call
-- eniga: the diagnosis of GLM-5.3-Flash's template refused for tools (jinja's unique filter), and
-  rad-convert reserving radiance.rtn-without-calib before seal()
+- eniga: the diagnosis of GLM-5.3-Flash's template refused for tools (jinja's unique filter),
+  rad-convert reserving radiance.rtn-without-calib before seal(), and cputail AVX-VNNI support for
+  non-AVX-512 Intel hosts
 - tnhnyzc: the mixed-step service-time target (mixed-step-target-ms)
 - aelfwyne: the diagnosis of draft trees refusing the int8 KV cache's rows
 - DokterSmol: LiquidAI's LFM3 (lfm3_bf16: bf16, int8 and IQ8R trunks, the windowed attention at
@@ -327,7 +328,8 @@ Written by Deadcode, with contributions from:
 - testeddoughnut: Inkling 2 Mini on Strix Halo in libhalo (attn_paged_rel with WMMA prefill and
   verify, attn_res_mix, sconv_res, l2_clip, situ_mul, grid_embed_hw, int8 embedding in place,
   pitched RoPE), Inkling 2's content_close chat format, guarding optional hc_write_read with
-  rad_op_declared and RAD_OP_OPT, and non-string JSON values for mixed-union tool parameters
+  rad_op_declared and RAD_OP_OPT, non-string JSON values for mixed-union tool parameters, and
+  declining host-only optional ops on device backends with mapped-tier misfit plan guards
 - Tangenius: Inkling 2 relative-attention performance work in libr4d (compact long verify,
   direct-fragment variants, wider splits, mixed-pass WMMA keying, moe_gather_inv sort slot table)
   and Docker ccache cache mounts
@@ -357,13 +359,13 @@ Written by Deadcode, with contributions from:
   RAD_GEN_COND_INPAINT masked edit declaration, validate-only fleet reload check, cold model card
   capabilities and cold generator adapter listings, operator metadata on model cards and adapters,
   image card transparency/guidance/steps/adapters, image/video request priority, model attribution
-  in image responses, idle-KV image refusal, job-by-id model routing, and live-before-freed GPU
-  fault attribution
+  in image responses, idle-KV image refusal, job-by-id model routing, live-before-freed GPU
+  fault attribution, and device miss hole accounting
 - naghs: plugin sidecar weight and repeated-layer stager resync hooks, DeepSeek-V4.1 wider E4M3
-  decode attention and chained MoE block, libr4d few-row lora_expand_tiled decode path, and
-  --documents PDF and text chat ingestion (rad-pdf)
-- vick2djax: libr4d four-rank chained and register fused sync for TP4, and --draft-depth-lawless
-  block-drafter verify cap
+  decode attention and chained MoE block, libr4d few-row lora_expand_tiled decode path,
+  --documents PDF and text chat ingestion (rad-pdf), and GGML token embedding placement
+- vick2djax: libr4d four-rank chained and register fused sync for TP4, --draft-depth-lawless
+  block-drafter verify cap, and --checkpoint-staging-slots disk-backed checkpoint staging ring depth
 - Aaaandy: unified-memory 128 GiB fleet compose pair for Strix Halo
 - fang64: Qwen4 tool-call argument newline preservation and CDATA handling
 - jbox5: AQL compatibility with rocprofv3 --pmc and --kernel-trace
@@ -371,6 +373,7 @@ Written by Deadcode, with contributions from:
 - omnicy: Qwen tool-call </parameter> lookahead suffix handling
 - bakon: unprefixed metadata key reading in deepseek41
 - impish0: holding quoted tool calls in reasoning until block close
+- MrPerekrestov: tensor-parallel rank sets across chips of one ISA subfamily
 
 This product includes software from the following projects, each under the MIT License. The
 license text is in the file named beside each.
