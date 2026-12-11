@@ -2495,7 +2495,8 @@ int Engine::declare() {
         }
         const std::string arch = meta_.arch_id ? meta_.arch_id : "";
         std::string proj_path, tried;
-        (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home, &proj_path, &tried);
+        (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home, &proj_path, &tried,
+                                       meta_.n_embd, meta_.n_layers);
         ControlVector omni_cv;
         bool use_omni_cv = false;
         std::string why;

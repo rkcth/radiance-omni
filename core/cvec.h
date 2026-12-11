@@ -489,13 +489,21 @@ struct ControlVector {
         return false;
     }
     /* Resolve active Stage-2 </think> exit config for a request's `reasoning_effort` (case-insensitive).
-     * Falls back cleanly to base `cast_think_exit` when effort is empty or unmapped. */
+     * Exact keys win first; when unmapped, `xhigh`/`max` fall back to `high` and `minimal` to `low`,
+     * then to base `cast_think_exit`. */
     const CastThinkExitConfig& think_exit_for_effort(const std::string& effort) const {
         if (!effort.empty() && !cast_think_exit_by_effort.empty()) {
             std::string lo = effort;
             for (char& c : lo) c = (char) std::tolower((unsigned char) c);
             const auto it = cast_think_exit_by_effort.find(lo);
             if (it != cast_think_exit_by_effort.end()) return it->second;
+            if (lo == "xhigh" || lo == "max") {
+                const auto hi = cast_think_exit_by_effort.find("high");
+                if (hi != cast_think_exit_by_effort.end()) return hi->second;
+            } else if (lo == "minimal") {
+                const auto mi = cast_think_exit_by_effort.find("low");
+                if (mi != cast_think_exit_by_effort.end()) return mi->second;
+            }
         }
         return cast_think_exit;
     }
@@ -1062,12 +1070,16 @@ int control_vector_load_upload(const std::string& path, const std::string& arch,
  * already knows the generation-config convention knows this one. */
 std::string control_vector_sidecar_path(const std::string& model_path);
 
-/* Sets *found to the first candidate that exists and is non-empty, or to "" when none does. *tried receives the candidates, for the log line that says why the feature is
- * unavailable on this deployment. Discovery is a filesystem test only; whether the file is
- * compatible is control_vector_load's answer. */
+/* Sets *found to the first candidate that exists and is non-empty, or to "" when none does.
+ * `n_embd`/`n_layers` complete the model's structural identity (`arch` alone names a family,
+ * and one family can hold models of different widths — qwen4exp ships 2560 and 2048 wide);
+ * the shipped home is searched for regular files ending
+ * `<arch>-<n_embd>-<n_layers>-control-vector.{hats,gguf}` (with `.hats` preferred over `.gguf`
+ * per home directory) — optionally with a model name prefix for human browsing. A dimension of
+ * 0 or less produces no home candidate. *tried receives the candidates for boot logs. */
 int control_vector_discover(const std::string& model_path, const std::string& arch,
                             const std::string& radiance_home, std::string* found,
-                            std::string* tried);
+                            std::string* tried, int64_t n_embd, int64_t n_layers);
 
 /* Build the ABI view for one rank. `dir_device` is that rank's [n_layers, n_embd] f32 copy;
  * `cast_dev`, when non-null and `cv.has_cast()`, attaches the CAST router & expert device pointers. */
