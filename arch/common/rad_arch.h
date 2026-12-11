@@ -2168,6 +2168,20 @@ inline int drafter_kv_group(RadBuilder* b, Names& nm, const RadBuildCtx* ctx, Ge
 #define RAD_ARCH_MULTI_INSTANCE()                                                              \
     extern "C" int rad_arch_multi_instance(void) { return 1; }
 
+/* BF16 RMSNorm op wrapper over one or more reader buffers. */
+inline rad_op rmsnorm_op(RadBuilder* b, int64_t rows, int64_t n, double eps, rad_weight w,
+                         std::initializer_list<rad_buf> x, rad_buf y, double wadd = 0.0) {
+    return rw(b, RAD_OP(b, "rmsnorm",
+                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("eps", eps),
+                                   RAD_F64("wadd", wadd), RAD_STR("dtype", "bf16")),
+                        RAD_WEIGHTS(w)),
+              x, { y });
+}
+inline rad_op rmsnorm_op(RadBuilder* b, int64_t rows, int64_t n, double eps, rad_weight w,
+                         rad_buf x, rad_buf y, double wadd = 0.0) {
+    return rmsnorm_op(b, rows, n, eps, w, { x }, y, wadd);
+}
+
 }  /* namespace arch */
 }  /* namespace rad */
 

@@ -188,6 +188,7 @@ void Server::register_routes() {
     router_.post("/v1/decisions",        [this](const HttpRequest& q) { return handle_systemone(q); });
     /* Speech to text, for a model whose plugin says how it transcribes (RadAudioFormat). */
     router_.post("/v1/audio/speech", [this](const HttpRequest& q) { return run_job(q, &Server::handle_speech); });
+    router_.get ("/v1/audio/voices", [this](const HttpRequest& q) { return handle_voices(q); });
     router_.post("/v1/videos",       [this](const HttpRequest& q) { return handle_video_create(q); });
     router_.get ("/v1/videos",       [this](const HttpRequest& q) { return handle_video_list(q); });
     router_.get ("/v1/videos/:id",   [this](const HttpRequest& q) { return handle_video_get(q); });
@@ -245,6 +246,7 @@ void Server::register_routes() {
     router_.post("/images/edits",        [this](const HttpRequest& q) { return run_job(q, &Server::handle_image_edit); });
     router_.post("/audio/transcriptions", [this](const HttpRequest& q) { return handle_transcription(q); });
     router_.post("/audio/speech",        [this](const HttpRequest& q) { return run_job(q, &Server::handle_speech); });
+    router_.get ("/audio/voices",        [this](const HttpRequest& q) { return handle_voices(q); });
     router_.get ("/models",              [this](const HttpRequest& q) { return handle_models(q); });
     /* llama-server's: the prompt a chat request renders to, and how many tokens it is. */
     router_.post("/apply-template",      [this](const HttpRequest& q) { return handle_apply_template(q); });

@@ -13,6 +13,7 @@
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
 #include "gen/video_driver.h"
+#include "gen/restoration_driver.h"
 #include "gen/shape_driver.h"
 #include "gen/filter_driver.h"
 
@@ -3695,6 +3696,7 @@ int Engine::plan() {
                       : r->program.is_audio_generator() ? gen::AudioDriver::device_bytes(r->program)
                       : r->program.is_video_generator() ? gen::VideoDriver::device_bytes(r->program)
                       : r->program.is_image_filter() ? gen::FilterDriver::device_bytes(r->program)
+                      : r->program.is_restoration()  ? gen::RestorationDriver::device_bytes(r->program, rad_tools_encode_geom(plugins_))
                       : r->program.is_shape_generator() ? gen::ShapeDriver::device_bytes(r->program)
                                                         : BatchBuilder::device_bytes(r->program, cfg_, kg);
             if (f.staging < 0) return RAD_E_INVAL;

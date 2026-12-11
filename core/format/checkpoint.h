@@ -24,6 +24,7 @@
 #include "../rad_internal.h"
 #include "../rad_core.h"
 #include "safetensors.h"
+#include "onnx_file.h"
 #include "torch_zip.h"
 #include "../text/gguf.h"
 
@@ -287,6 +288,7 @@ private:
     int open_safetensors(const std::string& path);
     int open_diffusers();
     int finish_kandinsky_sr();
+    int finish_ideogram46();
     int open_sgm();
     int open_hy3d(const std::string& weights);
     /* An ESRGAN upscaler (RRDBNet) in one safetensors or torch.save file. */
@@ -296,6 +298,7 @@ private:
     int open_dat(bool torch);
     int add_companions();
     int add_torch_files();
+    int add_onnx_files();
     int open_gguf(const std::string& path);
     void detect_import();
     /* Inkling 2 stores each expert's gate and up rows interleaved (row 2i gate, 2i+1 up); the
@@ -319,6 +322,10 @@ private:
      * b's, and spell the results under the plugin's ckpt names; a source that already spells
      * them (the GGUF export) is left alone. */
     int raon_mhc_fuse();
+    /* Ming-3.0-tts's fixed tables, which its reference computes at run time from model buffers
+     * (`ming.rope`, `ming.drope`, `ming.dt`, `ming.temb`, `ming.tok_zero`, `ming.tok_spk`, and
+     * CAM++ batch-norm/filterbank tables when campplus.onnx is present). */
+    int ming3tts_tables();
 
     enum Kind { None, Gguf, SafeT } kind_ = None;
     std::string path_, dir_, tok_dir_, meta_dir_;
@@ -331,6 +338,7 @@ private:
     std::vector<std::unique_ptr<SafeTensorsFile>> shards_;
     std::vector<std::unique_ptr<SafeTensorsFile>> lora_files_;
     std::vector<std::unique_ptr<TorchZipFile>>    torch_;
+    std::vector<std::unique_ptr<OnnxFile>>        onnx_;
     std::vector<SrcTensor> tensors_;
     std::unordered_map<std::string, size_t> index_;
     std::unordered_map<std::string, size_t> index_shard_;   /* name -> shards_ position */

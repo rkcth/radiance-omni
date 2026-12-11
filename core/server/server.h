@@ -41,6 +41,16 @@
 namespace rad {
 namespace server {
 
+/* A speech response's pieces (audio_gen.cpp): a long input cut where the model asks, each piece
+ * its own generation, one after the other. */
+struct SpeechPlan;
+/* A clip to use as a request's reference without decoding a file: samples mono at the model's
+ * reference rate, and what they say. */
+struct SpeechRef {
+    std::vector<float> samples;
+    std::string        text;
+};
+
 struct Deps {
     IScheduler*       sched   = nullptr;   /* required */
     /* Counts the jobs running with no open request (a video, an async shape), which the holder of
@@ -59,6 +69,7 @@ struct Deps {
     IVideoGen*        videos  = nullptr;   /* absent -> /v1/videos is 501 */
     IShapeGen*        shapes  = nullptr;   /* absent -> /generate is 501 */
     IImageFilter*     filter  = nullptr;   /* an upscaler: /v1/images/edits filters the picture */
+    IRestorationGen*  restoration = nullptr;   /* a restoration model's clips: /v1/videos upscales them */
     const SpeechFormat* speech = nullptr;  /* absent -> /v1/audio/transcriptions is 501 */
 
     /* Engine-side state the server cannot see (per-card VRAM, the expert plane), as a snapshot
@@ -144,6 +155,8 @@ struct ServerOptions {
     /* An audio generator (rad_declare_audio_generator) generates no text either: the text
      * endpoints answer 501 naming /v1/audio/speech. */
     bool        audio_model = false;
+    /* --voice-dir: the voice library of a model that clones a voice (audio_gen.cpp). Empty: none. */
+    std::string voice_dir;
     /* A video generator (rad_declare_video_generator) generates no text either: the text
      * endpoints answer 501 naming /v1/videos. */
     bool        video_model = false;
@@ -159,7 +172,8 @@ struct ServerOptions {
     /* The decision protocol from the container's `decision.type`: "d1" serves /v1/systemone
      * (systemone.h), "clef" serves it through the head on the card (clef.h), "laya" through the
      * Laya plugin's option logits (laya.h), "mica" through Mica's label logits (mica.h),
-     * "readout" through a readout plugin's 255 values (readout.h); empty answers it 501. Never
+     * "readout" through a readout plugin's 255 values (readout.h), "hsdecide" through
+     * hs-decide-1-flash's one prompt read at each colon (hsdecide.h); empty answers it 501. Never
      * inferred from a name. */
     std::string decision_type;
     /* clef: the head's learned scalars from the container header (decision.clef.*, written by
@@ -458,12 +472,23 @@ private:
 
     /* ------------------------------------------------------------------ audio_gen.cpp */
     HttpResponse handle_speech(const HttpRequest& req);
+    /* GET /v1/audio/voices: the voice library's names. */
+    HttpResponse handle_voices(const HttpRequest& req);
+    /* The library's clip a request's `voice` names, for a model that clones a voice and a request
+     * without references of its own; empty when it names none. */
+    std::string library_voice(const json& body) const;
     /* The audio a speech request describes, `text` its input, as the generator's request; -1 with
-     * `err` naming the field. Shared by the route and the realtime session. */
+     * `err` naming the field. Shared by the route and the realtime session. `held`, for a request
+     * without references of its own: the clip it takes as its one reference. */
     int speech_request(const json& body, const std::string& text,
-                       std::unique_ptr<gen::AudioRequest>* out, ApiError* err);
-    HttpResponse stream_speech(std::shared_ptr<gen::AudioTicket> ticket, const AudioGenInfo& info,
-                               int64_t n_tok, uint64_t seed, bool sse, bool wav);
+                       std::unique_ptr<gen::AudioRequest>* out, ApiError* err,
+                       const SpeechRef* held = nullptr);
+    /* The plan's next piece submitted, its ticket at *t: 1, 0 when none is left, or the
+     * generator's refusal (< 0, with *why). */
+    int speech_next(SpeechPlan& p, std::shared_ptr<gen::AudioTicket>* t, std::string* why);
+    HttpResponse stream_speech(std::shared_ptr<SpeechPlan> plan,
+                               std::shared_ptr<gen::AudioTicket> ticket, const AudioGenInfo& info,
+                               uint64_t seed, bool sse, bool wav);
 
     /* ------------------------------------------------------------------ videos.cpp
      * OpenAI's video jobs: created by POST, made in the background, polled and downloaded. */
@@ -474,6 +499,9 @@ private:
     HttpResponse handle_video_content(const HttpRequest& req);
     /* A job's thread: the ticket's events into progress and an MP4 file. */
     void video_work(std::shared_ptr<VideoJob> j);
+    HttpResponse handle_restoration_video(const HttpRequest& req);
+    void restoration_video_work(std::shared_ptr<VideoJob> j, int fps_num, int fps_den,
+                                std::shared_ptr<mm::AacTrack> audio);
     /* Drops expired and surplus finished jobs; under videos_m_. */
     void sweep_videos_locked(int64_t now);
     /* Cancels every job and joins its thread; at stop(). */

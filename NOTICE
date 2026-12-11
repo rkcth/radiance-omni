@@ -195,8 +195,9 @@ Written by Deadcode, with contributions from:
   where an adapter targets it, and ERNIE-5.5-Flash-Preview (arch/ernie55: trunk, MXFP4 experts,
   DSpark, TP3 EP, WMMA prefill and optional block-FP8 trunk), keeping the heat engine swapping
   behind staged prefill passes, HeatParams decay/hysteresis/min_gain tuning to reduce swap thrash,
-  qwen4exp --calib-dir expert and lm_head Gram recording, Qwen4 IQ5R/IQ6R recipes, and
-  overflow-safe rad_weight_alias row-span bounds
+  qwen4exp --calib-dir expert and lm_head Gram recording, Qwen4 IQ5R/IQ6R recipes,
+  overflow-safe rad_weight_alias row-span bounds, Ming-3.0-tts-0.5B text-to-speech (ONNX reader,
+  ABI 50 and RDNA4 kernels), chunked long speech synthesis, and --voice-dir speech voice libraries
 - launch80_assets: tuning collectives as the exchange they serve at the served configuration, the
   per-layer embeddings' read-ahead queue and gather regimes, and the step loop's stall watch, and
   Meta Muse Glimmer 30B -- the museglimmer plugins, its windowed vision tower, its DFlash drafter,
@@ -259,8 +260,8 @@ Written by Deadcode, with contributions from:
   telemetry's junction temperature, and a replayed tool call's blank arguments read as the empty
   object with arguments that are not JSON refused naming the call
 - eniga: the diagnosis of GLM-5.3-Flash's template refused for tools (jinja's unique filter),
-  rad-convert reserving radiance.rtn-without-calib before seal(), and cputail AVX-VNNI support for
-  non-AVX-512 Intel hosts
+  rad-convert reserving radiance.rtn-without-calib before seal(), cputail AVX-VNNI support for
+  non-AVX-512 Intel hosts, and Ideogram 4.6 [dev] text-to-image and reference edits (ideogram46)
 - tnhnyzc: the mixed-step service-time target (mixed-step-target-ms)
 - aelfwyne: the diagnosis of draft trees refusing the int8 KV cache's rows
 - DokterSmol: LiquidAI's LFM3 (lfm3_bf16: bf16, int8 and IQ8R trunks, the windowed attention at
@@ -360,7 +361,8 @@ Written by Deadcode, with contributions from:
   capabilities and cold generator adapter listings, operator metadata on model cards and adapters,
   image card transparency/guidance/steps/adapters, image/video request priority, model attribution
   in image responses, idle-KV image refusal, job-by-id model routing, live-before-freed GPU
-  fault attribution, and device miss hole accounting
+  fault attribution, device miss hole accounting, libgeneric image-filter ops across GPUs,
+  native restoration engines as image filters, and video clip upscaling with AAC soundtrack
 - naghs: plugin sidecar weight and repeated-layer stager resync hooks, DeepSeek-V4.1 wider E4M3
   decode attention and chained MoE block, libr4d few-row lora_expand_tiled decode path,
   --documents PDF and text chat ingestion (rad-pdf), and GGML token embedding placement

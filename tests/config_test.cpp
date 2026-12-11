@@ -752,6 +752,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--loop-breaker", { "on" } },
         { "--loop-breaker-c2-exit", {} },
         { "--generation-config", { "/g.json" } }, { "--override-chat-template", { "/t.jinja" } },
+        { "--voice-dir", { "/voices" } },
         { "--temp", { "0.7" } }, { "--top-k", { "40" } }, { "--top-p", { "0.9" } },
         { "--min-p", { "0.05" } }, { "--reasoning-effort", { "low" } },
         { "--reasoning-effort-map", { "high=xhigh" } },
