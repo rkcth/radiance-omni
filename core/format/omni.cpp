@@ -2,6 +2,7 @@
 #include "omni.h"
 #include "crypto_hash.h"
 #include "hats.h"
+#include "npack.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -110,6 +111,8 @@ uint32_t compute_header_flags(const std::vector<OmniSectionInfo>& sections) {
         else if (s.section_type == OMNI_SEC_TOKENIZER) flags |= OMNI_FLAG_HAS_TOKENIZER;
         else if (s.section_type == OMNI_SEC_DRAFTER)   flags |= OMNI_FLAG_HAS_DRAFTER;
         else if (s.section_type == OMNI_SEC_HATS)      flags |= OMNI_FLAG_HAS_HATS;
+        else if (s.section_type == OMNI_SEC_NPACK)     flags |= OMNI_FLAG_HAS_NPACK;
+        else if (s.section_type == OMNI_SEC_NSOCK)     flags |= OMNI_FLAG_HAS_NSOCK;
     }
     return flags;
 }
@@ -287,6 +290,8 @@ const char* omni_section_type_name(uint32_t section_type) {
         case OMNI_SEC_MANIFEST:  return "manifest";
         case OMNI_SEC_CONFIG:    return "config";
         case OMNI_SEC_CUSTOM:    return "custom";
+        case OMNI_SEC_NPACK:     return "npack";
+        case OMNI_SEC_NSOCK:     return "nsock";
         default:                 return "unknown";
     }
 }
@@ -412,7 +417,9 @@ int OmniFile::open(const std::string& path, bool verify_all_sections, std::strin
         if (s.is_tombstone()) continue;
         const bool is_meta = (s.section_type == OMNI_SEC_MANIFEST ||
                               s.section_type == OMNI_SEC_HATS ||
-                              s.section_type == OMNI_SEC_CONFIG);
+                              s.section_type == OMNI_SEC_CONFIG ||
+                              s.section_type == OMNI_SEC_NPACK ||
+                              s.section_type == OMNI_SEC_NSOCK);
         if (verify_all_sections || is_meta) {
             if (verify_section_sha256(s, err) != RAD_OK) {
                 close();
@@ -493,6 +500,42 @@ std::vector<const OmniSectionInfo*> OmniFile::hats_sections() const {
     std::vector<const OmniSectionInfo*> out;
     for (const auto& s : sections_) {
         if (!s.is_tombstone() && s.section_type == OMNI_SEC_HATS) out.push_back(&s);
+    }
+    return out;
+}
+
+const OmniSectionInfo* OmniFile::default_npack_section() const {
+    const OmniSectionInfo* first_npack = nullptr;
+    for (const auto& s : sections_) {
+        if (s.is_tombstone() || s.section_type != OMNI_SEC_NPACK) continue;
+        if (s.is_default()) return &s;
+        if (!first_npack) first_npack = &s;
+    }
+    return first_npack;
+}
+
+std::vector<const OmniSectionInfo*> OmniFile::npack_sections() const {
+    std::vector<const OmniSectionInfo*> out;
+    for (const auto& s : sections_) {
+        if (!s.is_tombstone() && s.section_type == OMNI_SEC_NPACK) out.push_back(&s);
+    }
+    return out;
+}
+
+const OmniSectionInfo* OmniFile::default_nsock_section() const {
+    const OmniSectionInfo* first_nsock = nullptr;
+    for (const auto& s : sections_) {
+        if (s.is_tombstone() || s.section_type != OMNI_SEC_NSOCK) continue;
+        if (s.is_default()) return &s;
+        if (!first_nsock) first_nsock = &s;
+    }
+    return first_nsock;
+}
+
+std::vector<const OmniSectionInfo*> OmniFile::nsock_sections() const {
+    std::vector<const OmniSectionInfo*> out;
+    for (const auto& s : sections_) {
+        if (!s.is_tombstone() && s.section_type == OMNI_SEC_NSOCK) out.push_back(&s);
     }
     return out;
 }
@@ -600,6 +643,84 @@ int omni_pack(const OmniPackOptions& opts, std::string* err) {
         sections.push_back(std::move(hs));
     }
 
+    Json npack_profiles = Json::object();
+    size_t default_npack_count = 0;
+    for (const auto& np : opts.npacks) if (np.is_default) ++default_npack_count;
+    if (default_npack_count > 1) {
+        ::close(fd);
+        return fail(RAD_E_INVAL, "multiple default NPACK inputs specified");
+    }
+    const bool any_default_npack = (default_npack_count > 0);
+    for (size_t i = 0; i < opts.npacks.size(); ++i) {
+        const auto& ni = opts.npacks[i];
+        const std::string nname = ni.name.empty() ? "default" : ni.name;
+        if (npack_profiles.contains(nname)) {
+            ::close(fd);
+            return fail(RAD_E_INVAL, "duplicate NPACK section name '" + nname + "'");
+        }
+        std::vector<uint8_t> nbytes;
+        if (read_whole_file(ni.path, &nbytes, err) != RAD_OK) { ::close(fd); return RAD_E_IO; }
+        NpackFile nf;
+        if (nf.open_memory(nbytes.data(), nbytes.size(), ni.path, NpackKind::Npk1,
+                           /*verify_sha256=*/true, /*check_finite=*/true, err) != RAD_OK) {
+            ::close(fd);
+            return RAD_E_FORMAT;
+        }
+        const bool is_def = ni.is_default || (!any_default_npack && i == 0);
+        OmniSectionInfo ns{};
+        const int rc = write_bytes_section(
+            fd, opts.out_path, &cur, nbytes.data(), nbytes.size(), OMNI_SEC_NPACK, nname,
+            is_def ? OMNI_SEC_FLAG_DEFAULT : 0u, nf.artifact_version(), /*generation=*/1,
+            align, &ns, err);
+        if (rc != RAD_OK) { ::close(fd); return rc; }
+        Json pm = Json::object();
+        pm["artifact_version"] = (int64_t)nf.artifact_version();
+        pm["flags"]            = (int64_t)nf.flags();
+        pm["content_sha256"]   = nf.sha256_hex();
+        pm["generation"]       = 1;
+        npack_profiles[nname]  = std::move(pm);
+        sections.push_back(std::move(ns));
+    }
+
+    Json nsock_profiles = Json::object();
+    size_t default_nsock_count = 0;
+    for (const auto& ns_in : opts.nsocks) if (ns_in.is_default) ++default_nsock_count;
+    if (default_nsock_count > 1) {
+        ::close(fd);
+        return fail(RAD_E_INVAL, "multiple default NSOCK inputs specified");
+    }
+    const bool any_default_nsock = (default_nsock_count > 0);
+    for (size_t i = 0; i < opts.nsocks.size(); ++i) {
+        const auto& ni = opts.nsocks[i];
+        const std::string nname = ni.name.empty() ? "default" : ni.name;
+        if (nsock_profiles.contains(nname)) {
+            ::close(fd);
+            return fail(RAD_E_INVAL, "duplicate NSOCK section name '" + nname + "'");
+        }
+        std::vector<uint8_t> nbytes;
+        if (read_whole_file(ni.path, &nbytes, err) != RAD_OK) { ::close(fd); return RAD_E_IO; }
+        NpackFile nf;
+        if (nf.open_memory(nbytes.data(), nbytes.size(), ni.path, NpackKind::Nsk1,
+                           /*verify_sha256=*/true, /*check_finite=*/true, err) != RAD_OK) {
+            ::close(fd);
+            return RAD_E_FORMAT;
+        }
+        const bool is_def = ni.is_default || (!any_default_nsock && i == 0);
+        OmniSectionInfo ns{};
+        const int rc = write_bytes_section(
+            fd, opts.out_path, &cur, nbytes.data(), nbytes.size(), OMNI_SEC_NSOCK, nname,
+            is_def ? OMNI_SEC_FLAG_DEFAULT : 0u, nf.artifact_version(), /*generation=*/1,
+            align, &ns, err);
+        if (rc != RAD_OK) { ::close(fd); return rc; }
+        Json pm = Json::object();
+        pm["artifact_version"] = (int64_t)nf.artifact_version();
+        pm["flags"]            = (int64_t)nf.flags();
+        pm["content_sha256"]   = nf.sha256_hex();
+        pm["generation"]       = 1;
+        nsock_profiles[nname]  = std::move(pm);
+        sections.push_back(std::move(ns));
+    }
+
     /* Build MANIFEST JSON section. */
     Json man = Json::object();
     man["format"]           = "omni";
@@ -611,6 +732,8 @@ int omni_pack(const OmniPackOptions& opts, std::string* err) {
     if (!opts.quant.empty())           man["quant"]           = opts.quant;
     if (opts.hardware.is_object() && !opts.hardware.empty()) man["hardware"] = opts.hardware;
     if (!hats_profiles.empty())        man["hats_profiles"]   = hats_profiles;
+    if (!npack_profiles.empty())       man["npack_profiles"]  = npack_profiles;
+    if (!nsock_profiles.empty())       man["nsock_profiles"]  = nsock_profiles;
 
     const std::string man_str = man.dump(2);
     OmniSectionInfo ms{};
