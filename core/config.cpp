@@ -504,6 +504,7 @@ static const Flag g_flags[] = {
     "                                    beside the container is used, then the container's own\n"
     "                                    `generation.*` metadata, then the built-in defaults" },
     { "--override-chat-template", "PATH", "a Jinja chat template file, used in place of the one the container carries" },
+    { "--voice-dir", "PATH", "a speech model's voice library: <name>.wav clips and a prompt_text file of <name>|<transcript> lines" },
     { "--temp",               "F",      "default temperature for requests that do not set one" },
     { "--top-k",              "N",      "default top_k for requests that do not set one; 0 is the 1024 most\n"
     "                                    likely tokens, the sampler's candidate width" },
@@ -1758,6 +1759,8 @@ int config_parse(int argc, char** argv, Config* c) {
                                                  c->generation_config = v; }
         else if (S("--override-chat-template")) { if (!(v = need(i))) return RAD_E_INVAL;
                                                  c->override_chat_template = v; }
+        else if (S("--voice-dir"))              { if (!(v = need(i))) return RAD_E_INVAL;
+                                                 c->voice_dir = v; }
         /* The range check refuses negatives, which these fields use for "not set". */
         else if (S("--temp") || S("--top-p") || S("--min-p")) {
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -2711,6 +2714,7 @@ const ShowRow kShow[] = {
     { "--image-gen-max-refs", [](const Config& c) { return c.image_gen_max_refs > 0 ? num(c.image_gen_max_refs) : std::string("the model's"); } },
     { "--generation-config",  [](const Config& c) { return or_none(c.generation_config, "none"); } },
     { "--override-chat-template", [](const Config& c) { return or_none(c.override_chat_template, "none (the container's)"); } },
+    { "--voice-dir", [](const Config& c) { return or_none(c.voice_dir, "none"); } },
     { "--temp",               [](const Config& c) { return c.sample_temp < 0 ? std::string("unset") : fnum(c.sample_temp); } },
     { "--top-k",              [](const Config& c) { return c.sample_top_k < 0 ? std::string("unset") : num(c.sample_top_k); } },
     { "--top-p",              [](const Config& c) { return c.sample_top_p < 0 ? std::string("unset") : fnum(c.sample_top_p); } },

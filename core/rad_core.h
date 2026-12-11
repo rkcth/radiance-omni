@@ -530,10 +530,13 @@ public:
     RadImageFilterDecl filter{};
     std::string        filt_name;
     bool is_image_filter() const { return filter.scale != 0; }
-    /* Driven by passes, not token steps: any generator, and the image filter. */
+    /* A native restoration engine (rad_declare_restoration), served as an image filter. */
+    RadRestorationDecl restoration{};
+    bool is_restoration() const { return restoration.output != RAD_NULL_HANDLE; }
+    /* Driven by passes, not token steps: any generator, the image filter and restoration. */
     bool is_pass_driven() const {
         return is_generator() || is_audio_generator() || is_video_generator() ||
-               is_shape_generator() || is_image_filter();
+               is_shape_generator() || is_image_filter() || is_restoration();
     }
 
     /* Two arenas, because a host-site activation cannot index device memory. The buffer plan
@@ -2096,6 +2099,9 @@ struct Config {
      * directory) carries, for chat rendering and for the reply format derived from it (reasoning
      * markers, tool calls). Empty serves the container's. */
     std::string override_chat_template;
+    /* --voice-dir: a speech model's voice library, audio.cpp's layout: `<name>.wav` clips and a
+     * `prompt_text` file of `<name>|<transcript>` lines. Empty: none. */
+    std::string voice_dir;
 
     bool    debug_graph = false;
     bool    debug_selection = false;

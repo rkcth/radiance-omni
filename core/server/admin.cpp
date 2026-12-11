@@ -14,6 +14,8 @@
  */
 #include "server.h"
 #include "gen/filter.h"
+#include "gen/restoration_driver.h"
+#include "mm/media.h"
 
 #include "rad_internal.h"
 #include "text/tokenizer.h"
@@ -482,6 +484,17 @@ json Server::capabilities() const {
         caps["upscale_steps"] = fi.steps;        /* > 1: the model samples and takes a seed */
         caps["upscale_max_frames"] = fi.max_frames;
     }
+    if (deps_.restoration) {
+        /* A restoration model that upscales clips on /v1/videos: up to upscale_max_frames
+         * frames, upscaled to at most upscale_max_clip_side a side and a multiple of
+         * upscale_clip_size_multiple. */
+        const RadRestorationDecl& info = deps_.restoration->info();
+        if (mm::h264_roundtrip_available()) {
+            caps["upscale_max_frames"] = gen::restoration_max_frames(info);
+            caps["upscale_max_clip_side"] = info.tile_side;
+            caps["upscale_clip_size_multiple"] = info.latent_scale;
+        }
+    }
     /* The efforts a chat request may send, probed from the template at startup; null when it
      * takes any word. "none" and "minimal" are always served: as enable_thinking = false, or as
      * the template's own levels where it has them (OaiLimits::template_off_efforts). */
@@ -811,9 +824,10 @@ HttpResponse Server::handle_prefix_cache_save(const HttpRequest& req) {
  * would dominate the 2xx/5xx ratio. */
 HttpResponse Server::handle_health(const HttpRequest& req) { return handle_ping(req); }
 
-/* How long the device may be stuck (Deps::stuck_ms) before /health answers 503. The stall watch
- * counts the drive reads of the file tier as progress, so a slow drive is not a stuck device, and
- * a minute of nothing advancing anywhere is a hang a restart clears. */
+/* How long an engine's queues may be stuck (Deps::stuck_ms) before /health answers 503. The stall
+ * watch counts the drive reads of the file tier as progress, so a slow drive is not a stuck device,
+ * and a minute of nothing advancing on a busy engine is a hang a restart clears even if other
+ * models in the process keep serving. */
 constexpr int64_t kStuckMs = 60000;
 
 HttpResponse Server::handle_ping(const HttpRequest&) {
