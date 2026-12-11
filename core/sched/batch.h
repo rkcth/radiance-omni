@@ -25,6 +25,7 @@ namespace rad {
 
 class CastOutRouteCache;
 struct CastOutRouteSeed;
+class NpackRuntime;
 
 /* Pre-scanned vocabulary table for Guard 2 (token-level markdown code-fence & <tool_call>
  * OUTPUT steering suspension). Built once at model load from the decoded vocabulary; shared
@@ -709,6 +710,8 @@ public:
         cast_cfg_.sanitize();
         cast_route_events_.clear();
     }
+    /* OMNI-ONLY: per-engine mounted npack v1 Universal Ring Bus runtime (nullable). */
+    void set_npack_runtime(const NpackRuntime* rt) { npack_rt_ = rt; }
     std::vector<int32_t> take_cast_route_slots() {
         std::vector<int32_t> out;
         out.reserve(cast_route_events_.size());
@@ -945,6 +948,7 @@ private:
     CastRuntimeConfig           cast_cfg_{};
     std::vector<CastRouteEvent> cast_route_events_;
     std::vector<int32_t>        cond_proj_trace_;
+    const NpackRuntime*         npack_rt_ = nullptr;
 
     /* Media staging, allocated only when the program declares an encoder (mm_on_).
      *

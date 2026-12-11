@@ -93,6 +93,7 @@
 #include <arch/rad_block_dfly2.h>
 #include <arch/rad_block_gdn_q.h>
 #include <arch/rad_block_hc.h>
+#include <arch/rad_block_npack.h>
 #include <arch/rad_block_moe_q.h>
 #include "rad_block_mtp_hc.h"
 #include "rad_block_ple.h"
@@ -151,6 +152,7 @@ struct Layer {
     HcProject    proj;
     HcCastRoute  cast_route;
     HcCastAdd    cast_add;
+    HcNpackLayer npack;
     /* The layer's calibration inputs (rad_calib_full.h, site_i8), -1 where this run records none:
      * the mixer's input (the delta net's in projection, or q, k and v) and its output projection's. */
     int          cs_in = -1, cs_o = -1;
@@ -287,6 +289,7 @@ struct Model {
     bool      pipe_cu_tried = false;
 
     std::vector<Layer> layers;
+    HcNpackShared      npack;
 
     rad_weight w_tok = 0, w_lm_head = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0, op_gather = 0, op_logits = 0;
@@ -1686,6 +1689,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * is the stock model, so a request that does not ask for the vector is unaffected. */
     const rad_buf proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
     const rad_buf cast_on = HcCastRoute::declare_mask(b, nm.f("cast_on"), g, ctx->cvec);
+    /* OMNI-ONLY: npack v1 Universal Ring Bus (zero buffers & zero ops when unmounted). */
+    RAD_ARCH_TRY(m.npack.declare(b, nm, g, ctx, m.hccfg.hc));
 
     /* ---- the layers.
      *
@@ -2028,6 +2033,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                             ctx->cvec, cast_on, m.b_h, m.hccfg.hc));
         RAD_ARCH_TRY(lay.cast_add.declare(b, nm.f("blk.%lld.cast_add", (long long) l), g, l,
                                           ctx->cvec, cast_on, m.b_h, m.hccfg.hc));
+        RAD_ARCH_TRY(lay.npack.declare(b, nm.f("blk.%lld.npack", (long long) l), g, l,
+                                       &m.npack, m.b_h));
 
         if (m.calib.records(l)) {
             /* Named by the container's weights, which is how a quantiser asks for a Hessian. */
@@ -2586,6 +2593,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             l.proj.step(c, batch, r0(p), rn(p));
             l.cast_route.step(c, batch, r0(p), rn(p));
             l.cast_add.step(c, batch, r0(p), rn(p));
+            l.npack.step(c, batch, r0(p), rn(p));
             if (nx && !ple_next) nx->hc_mix.read(c, T, r0(p), rn(p));
         }
         if (ple_next) {
@@ -2700,7 +2708,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         l.mlp.step(c, batch);
         wdefer(l.hc_ffn);
         /* The request's control vector / CAST / offline capture, on the stream the write just finished. */
-        if (cvec_capture_on() ||
+        if (cvec_capture_on() || l.npack.active_this_step() ||
             (batch->control_vector != 0 &&
              (l.proj.steered() || l.cast_route.steered() || l.cast_add.steered())))
             wflush();
@@ -2709,6 +2717,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
                             &m.cap_state);
         l.cast_route.step(c, batch, 0, T);
         l.cast_add.step(c, batch, 0, T);
+        l.npack.step(c, batch, 0, T);
         if (!wfuse) dbg_resid(c, (int)li, "ffn", g.n_embd, m.b_h, m.a_x.x);
     }
     wflush();
@@ -2865,7 +2874,7 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
     /* A decode pass, a speculative verify or an MTP draft included, issues every launch at the
      * step's keyed context bound (RadArgs::kv_used_max_h), never the live maximum, so the core's
      * key holds its geometry. */
-    if (batch->phase == RAD_PHASE_DECODE) return 1 | sel;
+    if (batch->phase == RAD_PHASE_DECODE) return m.npack.mix_pass_key(1 | sel);
     /* Mixed batches split the query rows into decode and prefill subsets before attention, which
      * read the live maximum. The whole-batch host summary cannot key those subset geometries
      * exactly, nor a drafter's or a verify's rows inside a prefill pass. */
@@ -2877,7 +2886,7 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
         if (layer.attn.kv_block != 4) return 0;
         has_full_attention = true;
     }
-    if (!has_full_attention) return 1 | sel;
+    if (!has_full_attention) return m.npack.mix_pass_key(1 | sel);
     /* gqa 4 and 8 are Qwen4-35B-A3B's (TP4, TP1/2): their 4-token-page prefill launches the same
      * NWARPS * 16 / gqa query block as 6 and 12 (r4d_attn_paged_gqa8.hip), so the key below holds. */
     if (m.g.head_dim != 256 ||
@@ -2909,7 +2918,7 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
     const uint64_t grid = rad_prefill_grid_key(q_len, bq, splits, kv_heads, num_seqs, nwarps * 32);
     /* 0 stays "unknown"; the side of the bound rides in a bit the grid key's mix does not leave
      * meaningful, so two sides are two keys. */
-    return grid ? ((grid << 2) | 1 | sel) : 0;
+    return grid ? m.npack.mix_pass_key((grid << 2) | 1 | sel) : 0;
 }
 
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {

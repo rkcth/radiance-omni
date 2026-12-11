@@ -95,18 +95,16 @@ int ref_hc_npack_socket_q(const RadArgs* a, RadStream) {
         (tseq->dtype != RAD_U32 && tseq->dtype != RAD_I32))
         return RAD_E_DTYPE;
 
-    const int64_t M        = ref::p_int(a, "M", th->rank >= 2 ? th->shape[0] : 0);
     const int64_t d_core   = ref::p_int(a, "d_core", 0);
     const int64_t hc       = ref::p_int(a, "hc", 0);
     const int64_t d_ring   = ref::p_int(a, "d_ring", 0);
     const int64_t max_seqs = ref::p_int(a, "max_seqs", 0);
     const int64_t norm_q   = ref::p_int(a, "normalize", 1);
 
-    if (M < 0 || d_core <= 0 || hc <= 0 || hc > (int64_t)kRadNpackMaxHc ||
-        d_ring <= 0 || max_seqs <= 0 || !npk_u32_ok(M) || !npk_u32_ok(d_core) ||
+    if (d_core <= 0 || hc <= 0 || hc > (int64_t)kRadNpackMaxHc ||
+        d_ring <= 0 || max_seqs <= 0 || !npk_u32_ok(d_core) ||
         !npk_u32_ok(d_ring) || !npk_u32_ok(max_seqs))
         return RAD_E_SHAPE;
-    if (M == 0) return RAD_OK;
 
     int64_t h_cols = 0;
     if (__builtin_mul_overflow(hc, d_core, &h_cols)) return RAD_E_SHAPE;
@@ -116,7 +114,14 @@ int ref_hc_npack_socket_q(const RadArgs* a, RadStream) {
     const int64_t w_ld = npk_rows_pitch(twq, d_core, &mw);
     const int64_t q_ld = npk_rows_pitch(tq, d_ring, &mq);
     if (h_ld < 0 || w_ld < 0 || q_ld < 0) return RAD_E_STRIDE;
-    if (mh < M || mw < d_ring || mq < M) return RAD_E_SHAPE;
+
+    const int64_t Mband = ref::p_int(a, "M", mh);
+    if (Mband < 0 || !npk_u32_ok(Mband) || !npk_u32_ok(mh)) return RAD_E_SHAPE;
+    if (Mband == 0 || mh == 0) return RAD_OK;
+    if (mh > Mband) return RAD_E_SHAPE;
+    const int64_t M = mh;
+
+    if (mw < d_ring || mq < M) return RAD_E_SHAPE;
 
     if (!npk_is_contig(thcr) || !npk_is_contig(tmu) || !npk_is_contig(ton) ||
         !npk_is_contig(tseq) || !npk_is_contig(trms))
@@ -161,25 +166,30 @@ int ref_hc_npack_bus_eval(const RadArgs* a, RadStream) {
     if (tpk && tpk->dtype != RAD_I64) return RAD_E_DTYPE;
     if (tscale && tscale->dtype != RAD_F16) return RAD_E_DTYPE;
 
-    const int64_t M          = ref::p_int(a, "M", tq->rank >= 2 ? tq->shape[0] : 0);
     const int64_t d_ring     = ref::p_int(a, "d_ring", 0);
     const int64_t n_rings    = ref::p_int(a, "n_rings", 0);
     const int64_t max_probes = ref::p_int(a, "max_probes", 0);
     const int64_t max_seqs   = ref::p_int(a, "max_seqs", 0);
     const float   bus_cap    = ref::p_f32(a, "bus_norm_cap", 0.0f);
 
-    if (M < 0 || d_ring <= 0 || n_rings <= 0 || n_rings > (int64_t)kRadNpackMaxRings ||
+    if (d_ring <= 0 || n_rings <= 0 || n_rings > (int64_t)kRadNpackMaxRings ||
         max_probes < 0 || max_probes > (int64_t)kRadNpackMaxProbes || max_seqs <= 0 ||
-        !npk_u32_ok(M) || !npk_u32_ok(d_ring) || !npk_u32_ok(max_seqs))
+        !npk_u32_ok(d_ring) || !npk_u32_ok(max_seqs))
         return RAD_E_SHAPE;
     if (!std::isfinite(bus_cap) || bus_cap < 0.0f) return RAD_E_INVAL;
-    if (M == 0) return RAD_OK;
 
     int64_t mq = 0, mv = 0;
     const int64_t q_ld = npk_rows_pitch(tq, d_ring, &mq);
     const int64_t v_ld = npk_rows_pitch(tv, d_ring, &mv);
     if (q_ld < 0 || v_ld < 0) return RAD_E_STRIDE;
-    if (mq < M || mv < M) return RAD_E_SHAPE;
+
+    const int64_t Mband = ref::p_int(a, "M", mq);
+    if (Mband < 0 || !npk_u32_ok(Mband) || !npk_u32_ok(mq)) return RAD_E_SHAPE;
+    if (Mband == 0 || mq == 0) return RAD_OK;
+    if (mq > Mband) return RAD_E_SHAPE;
+    const int64_t M = mq;
+
+    if (mv < M) return RAD_E_SHAPE;
 
     if (!npk_is_contig(tring) || !npk_is_contig(ton) || !npk_is_contig(tseq) ||
         !npk_is_contig(tvact))
@@ -246,19 +256,17 @@ int ref_hc_npack_socket_inject(const RadArgs* a, RadStream) {
         (tseq->dtype != RAD_U32 && tseq->dtype != RAD_I32))
         return RAD_E_DTYPE;
 
-    const int64_t M        = ref::p_int(a, "M", th->rank >= 2 ? th->shape[0] : 0);
     const int64_t d_core   = ref::p_int(a, "d_core", 0);
     const int64_t hc       = ref::p_int(a, "hc", 0);
     const int64_t d_ring   = ref::p_int(a, "d_ring", 0);
     const int64_t max_seqs = ref::p_int(a, "max_seqs", 0);
     const float   rho      = ref::p_f32(a, "norm_cap_rho", 0.35f);
 
-    if (M < 0 || d_core <= 0 || hc <= 0 || hc > (int64_t)kRadNpackMaxHc ||
-        d_ring <= 0 || max_seqs <= 0 || !npk_u32_ok(M) || !npk_u32_ok(d_core) ||
+    if (d_core <= 0 || hc <= 0 || hc > (int64_t)kRadNpackMaxHc ||
+        d_ring <= 0 || max_seqs <= 0 || !npk_u32_ok(d_core) ||
         !npk_u32_ok(d_ring) || !npk_u32_ok(max_seqs))
         return RAD_E_SHAPE;
     if (!std::isfinite(rho) || rho <= 0.0f) return RAD_E_INVAL;
-    if (M == 0) return RAD_OK;
 
     int64_t h_cols = 0;
     if (__builtin_mul_overflow(hc, d_core, &h_cols)) return RAD_E_SHAPE;
@@ -268,7 +276,14 @@ int ref_hc_npack_socket_inject(const RadArgs* a, RadStream) {
     const int64_t v_ld = npk_rows_pitch(tv, d_ring, &mv);
     const int64_t w_ld = npk_rows_pitch(twv, d_ring, &mw);
     if (h_ld < 0 || v_ld < 0 || w_ld < 0) return RAD_E_STRIDE;
-    if (mh < M || mv < M || mw < d_core) return RAD_E_SHAPE;
+
+    const int64_t Mband = ref::p_int(a, "M", mh);
+    if (Mband < 0 || !npk_u32_ok(Mband) || !npk_u32_ok(mh)) return RAD_E_SHAPE;
+    if (Mband == 0 || mh == 0) return RAD_OK;
+    if (mh > Mband) return RAD_E_SHAPE;
+    const int64_t M = mh;
+
+    if (mv < M || mw < d_core) return RAD_E_SHAPE;
 
     if (!npk_is_contig(trms) || !npk_is_contig(tvact) || !npk_is_contig(tss) ||
         !npk_is_contig(ton) || !npk_is_contig(tseq))
@@ -313,30 +328,35 @@ int ref_hc_npack_cast_gate(const RadArgs* a, RadStream) {
     if (thcr && thcr->dtype != RAD_F32) return RAD_E_DTYPE;
     if (tscore && tscore->dtype != RAD_F32) return RAD_E_DTYPE;
 
-    const int64_t M        = ref::p_int(a, "M", th->rank >= 2 ? th->shape[0] : 0);
     const int64_t d_core   = ref::p_int(a, "d_core", 0);
     const int64_t hc       = ref::p_int(a, "hc", 0);
     const int64_t d_gate   = ref::p_int(a, "d_gate", 0);
     const int64_t n_gates  = ref::p_int(a, "n_gates", 0);
     const int64_t max_seqs = ref::p_int(a, "max_seqs", 0);
 
-    if (M < 0 || d_core <= 0 || hc <= 0 || hc > (int64_t)kRadNpackMaxHc ||
+    if (d_core <= 0 || hc <= 0 || hc > (int64_t)kRadNpackMaxHc ||
         d_gate <= 0 || n_gates <= 0 || n_gates > (int64_t)kRadNpackMaxRings ||
-        max_seqs <= 0 || !npk_u32_ok(M) || !npk_u32_ok(d_core) || !npk_u32_ok(d_gate) ||
+        max_seqs <= 0 || !npk_u32_ok(d_core) || !npk_u32_ok(d_gate) ||
         !npk_u32_ok(max_seqs))
         return RAD_E_SHAPE;
 
     int64_t h_cols = 0;
     if (__builtin_mul_overflow(hc, d_core, &h_cols)) return RAD_E_SHAPE;
     if (d_gate != h_cols && d_gate != d_core) return RAD_E_SHAPE;
-    if (M == 0) return RAD_OK;
 
     int64_t mh = 0, mv = 0, mmu = 0;
     const int64_t h_ld  = npk_rows_pitch(th, h_cols, &mh);
     const int64_t v_ld  = npk_rows_pitch(tv, d_gate, &mv);
     const int64_t mu_ld = npk_rows_pitch(tmu, d_gate, &mmu);
     if (h_ld < 0 || v_ld < 0 || mu_ld < 0) return RAD_E_STRIDE;
-    if (mh < M || mv < n_gates || mmu < n_gates) return RAD_E_SHAPE;
+
+    const int64_t Mband = ref::p_int(a, "M", mh);
+    if (Mband < 0 || !npk_u32_ok(Mband) || !npk_u32_ok(mh)) return RAD_E_SHAPE;
+    if (Mband == 0 || mh == 0) return RAD_OK;
+    if (mh > Mband) return RAD_E_SHAPE;
+    const int64_t M = mh;
+
+    if (mv < n_gates || mmu < n_gates) return RAD_E_SHAPE;
 
     if (!npk_is_contig(tprm) || !npk_is_contig(ton) || !npk_is_contig(tseq))
         return RAD_E_STRIDE;

@@ -6,6 +6,7 @@
  */
 #pragma once
 #include "rad_internal.h"
+#include "../abi/omni_npack_format.h"
 #include "lora/config.h"
 #include "plugin/options.h"
 
@@ -1199,6 +1200,14 @@ struct Request {
      * manual overrides like ["refusal", "prose-spare", "custom"] never trigger CAST, while
      * ["refusal", "auto"] composes both. */
     bool                 use_cast = false;
+    /* OMNI-ONLY: npack v1 Universal Ring Bus per-request bitmasks & committed FlowGate cache.
+     * All zero by default (100% bit-exact stock model). */
+    uint32_t             npack_req_mask    = 0u;
+    uint32_t             npack_bypass_mask = 0u;
+    mutable int64_t      npack_flow_cached_pos  = 0;
+    mutable uint64_t     npack_flow_cached_gen  = 0;
+    mutable uint32_t     npack_flow_cached_ring = 0u;
+    mutable RadNpackPrefixStateTierA npack_flow_state{};
     /* Deterministic Guard 1: when tools, tool-role history, or a grammar/JSON schema is active,
      * suppress CAST routing & style steering (d_cast_on_rows emits 0) while keeping
      * `use_cast = true` so Stage-2 force_close (`stage_think_exit_rows`) and global `auto_refusal`

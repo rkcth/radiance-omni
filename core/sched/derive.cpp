@@ -3,6 +3,7 @@
 #include "derive.h"
 
 #include "cvec.h"
+#include "npack_runtime.h"
 #include "rad_core.h"
 
 #include <algorithm>
@@ -668,6 +669,25 @@ static int d_prefill_tail(const DeriveInput& in, int32_t* out, int64_t cap, int6
     return RAD_OK;
 }
 
+/* ------------------------------------------------------- npack v1 derivations (OMNI-ONLY) */
+static int d_npack_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
+    if (in.npack_rt) return in.npack_rt->derive_on_rows(in, out, cap, n_out);
+    const int64_t need = in.n_tok * static_cast<int64_t>(kRadNpackOnRowWords);
+    if (need > cap) return RAD_E_FULL;
+    if (need > 0) std::memset(out, 0, static_cast<size_t>(need) * sizeof(int32_t));
+    *n_out = need;
+    return RAD_OK;
+}
+
+static int d_npack_probe_keys(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
+    if (in.npack_rt) return in.npack_rt->derive_probe_keys(in, out, cap, n_out);
+    const int64_t need = in.n_tok * static_cast<int64_t>(kRadNpackMaxProbes) * 2;
+    if (need > cap) return RAD_E_FULL;
+    if (need > 0) std::memset(out, 0, static_cast<size_t>(need) * sizeof(int32_t));
+    *n_out = need;
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ the table */
 static const DeriveRow g_rows[] = {
     { "prefill_tail", d_prefill_tail<false>, "compact prefill query suffixes" },
@@ -687,6 +707,10 @@ static const DeriveRow g_rows[] = {
       "[6, max_tok] rows 0..2 = projection_on_rows; rows 3..5 = conditional projection (slot<<16)|(card<<8)|phase" },
     { "cast_on_rows", d_cast_on_rows,
       "[n_tok] 0 for non-CAST or early prefill; (card<<8)|phase for sequence-latched CAST" },
+    { "npack_on_rows", d_npack_on_rows,
+      "[n_tok, 2] OMNI-ONLY npack v1 per-row active/bypass ring bitmask & (seq_slot<<8)|phase" },
+    { "npack_probe_keys", d_npack_probe_keys,
+      "[n_tok, 64] OMNI-ONLY npack v1 per-row UTF-8 dual-hash u64 probe keys packed as i32" },
 };
 
 int derive_index(const char* name) {
