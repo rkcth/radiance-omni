@@ -205,8 +205,8 @@ Written by Deadcode, with contributions from:
   drafter -- and the ParoQuant M2XFP4 import
 - steki: Gemma 4 E2B's per-layer MLP width and the bf16 descriptor for Google's E2B/E4B directories,
   nomic-embed-text-v2-moe (the nomicbert plugin), its config key aliases and RAD_MAP_TRANSPOSE
-  honouring src_index, an f32 source narrowed to a bf16 declaration at load, and the snapshot
-  store's floor ahead of --host-headroom-mib
+  honouring src_index, an f32 source narrowed to a bf16 declaration at load, the snapshot
+  store's floor ahead of --host-headroom-mib, and vLLM-SR Decision 3.0 (d3) readout support
 - griffin-warrior: the kernel report's consistency checks and coverage header, collective selftest
   cases skipped without a peer path, the build's media capability in the diagnostics, and the
   GUIDE's ROCm SDK and ffmpeg notes
@@ -372,6 +372,8 @@ Written by Deadcode, with contributions from:
 - ominiverdi: per-effort reasoning token bounds
 - omnicy: Qwen tool-call </parameter> lookahead suffix handling
 - bakon: unprefixed metadata key reading in deepseek41
+- nuvoid: ModernBERT embeddings and sequence classification (arch/modernbert), /v1/rerank
+  cross-encoder serving, and decision.type=hsdecide on /v1/systemone
 - impish0: holding quoted tool calls in reasoning until block close
 - MrPerekrestov: tensor-parallel rank sets across chips of one ISA subfamily
 

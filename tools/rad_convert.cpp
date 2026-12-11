@@ -68,6 +68,7 @@ int readout_metadata(const std::string& in, const std::string& config_dir, Check
 extern const char* const kLayaBf16;
 int laya_metadata(const std::string& in, const std::string& config_dir, MetaOwn& meta,
                   std::string* tokjson);
+int hsdecide_metadata(const std::string& in, const std::string& config_dir, MetaOwn& meta);
 }
 
 namespace {
@@ -712,6 +713,9 @@ int main(int argc, char** argv) {
     if (const char* dt = meta.get("decision.type");
         (meta.arch == "laya" || (dt && !std::strcmp(dt, "laya"))) &&
         laya_metadata(in, config_dir, meta, &tokjson) < 0)
+        return 1;
+    if (const char* dt = meta.get("decision.type"); dt && !std::strcmp(dt, "hsdecide") &&
+                                                     hsdecide_metadata(in, config_dir, meta) < 0)
         return 1;
     /* f16 to bf16 rounds, so it is a recipe's rule (spec §4.4). Every Laya checkpoint needs the
      * same rules, so they follow any the caller gave, and the container records them with the
@@ -1564,7 +1568,8 @@ int main(int argc, char** argv) {
     sink.w = &w;
 
     VocabBuild vb;
-    const bool use_post_processor_ids = uses_qwen3_embedding_tokenizer(meta.m);
+    const bool use_post_processor_ids = uses_qwen3_embedding_tokenizer(meta.m) ||
+                                        uses_modernbert_tokenizer(meta.m);
     if (!tokjson.empty()) {
         if (parse_tokenizer_json(tokjson.c_str(), vb, use_post_processor_ids) < 0) { w.abort(); return 1; }
     } else if (ck.is_gguf()) {

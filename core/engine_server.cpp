@@ -472,6 +472,9 @@ int Engine::run_server() {
         o.mica.temperature     = rad_meta_getf(&meta_, "decision.mica.temperature", 1.0);
         o.mica.noul_logit_bias = rad_meta_getf(&meta_, "decision.mica.noul_logit_bias", 0.0);
     }
+    /* hs-decide-1-flash's request limit (server/adapters/hsdecide.h); rad-convert writes it from decision.json. */
+    if (o.decision_type == "hsdecide")
+        o.hsdecide_max_request_tokens = rad_meta_geti(&meta_, "decision.hsdecide.max_request_tokens", 131072);
     if (o.decision_type == "laya") {
         server::LayaSettings& l = o.laya;
         l.max_len      = rad_meta_geti(&meta_, "decision.laya.max_len", 0);

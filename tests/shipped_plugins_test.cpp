@@ -104,7 +104,7 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         { "gemma4", "compressed-tensors" }, { "gemma4", "exl3" }, { "glm5next", "" }, { "gptoss", "" },
         { "hunyuan3d2", "" }, { "hyv3", "" }, { "hyv4flash", "" }, { "hyv3", "fp8" }, { "hyv3", "gguf_ftype_15" },
         { "inkling2", "" }, { "kandinskyimagesr", "" }, { "laya", "" }, { "lfm2", "" }, { "lfm3", "" }, { "llama", "" }, { "mistral3", "" },
-        { "llama", "fp8_e4m3" }, { "nemotronh", "" }, { "nomicbert", "" }, { "qwen3", "" },
+        { "llama", "fp8_e4m3" }, { "modernbert", "" }, { "nemotronh", "" }, { "nomicbert", "" }, { "qwen3", "" },
         { "qwen3", "w8a8_ffn_fwht128" }, { "qwen35", "" }, { "qwen35", "exl3" },
         { "museglimmer", "" },
         { "museglimmer", "compressed-tensors" },
