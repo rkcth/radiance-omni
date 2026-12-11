@@ -496,13 +496,14 @@ public:
      *
      * Null before init() and on a rank with nothing to move; the caller then uses its own stream.
      * The run phase issues here too, so a sharer's large copy delays transfers the compute stream
-     * waits on; gate the two rather than add a queue. */
-    RadStream transfer_stream() const { return mover_; }
-    /* True unless RADIANCE_MOVER_SHARE=0 (default is dma; 1 and dma share the compute stream):
-     * bind_compute_stream then destroys the mover's own stream and transfer_stream() becomes the
-     * compute stream. A subsystem that would borrow the stream before that bind, and must not
-     * issue on the step's stream, takes its own stream instead; the queue count stays the same,
-     * since the mover's is gone. */
+     * waits on; gate the two rather than add a queue.
+     *
+     * Under the DMA mover this is `stage_stream_` (adopted from the mover's initial stream rather
+     * than creating a fourth hardware queue) so the bulk staging paths (`stage_units`,
+     * `stage_file_units`, `stage_layer_unit`) keep overlapping compute while swaps and prefetches
+     * stay on the DMA ring. */
+    RadStream transfer_stream() const { return stage_stream_ ? stage_stream_ : mover_; }
+    /* True unless RADIANCE_MOVER_SHARE=0 (default is dma; 1 and dma share the compute stream). */
     static bool shares_compute_stream();
 
     ResidencyTable* residency() { return &res_; }
@@ -858,10 +859,13 @@ private:
 
     RadStream mover_ = nullptr;
     RadStream compute_ = nullptr;
+    /* Dedicated bulk staging stream under the DMA mover so prefill/file staging overlaps compute
+     * instead of serializing on compute_. Null when DMA mode is off or RADIANCE_NO_STAGER_STREAM=1. */
+    RadStream stage_stream_ = nullptr;
     bool      mover_shared_ = false;   /* mover_ is compute_ (RADIANCE_MOVER_SHARE) */
-    /* RADIANCE_MOVER_SHARE=dma: copies out of pinned host memory go to the card's prefetch DMA
-     * queue (dma_copy), which waits for the compute stream itself, so the copies overlap compute
-     * without a second compute queue. */
+    /* RADIANCE_MOVER_SHARE=dma (default): copies out of pinned host memory and swap copies go to
+     * the card's prefetch DMA queue (dma_copy), which waits for the compute stream via a ride,
+     * overlapping compute without a second compute queue parked on an unmet barrier. */
     bool      mover_dma_ = false;
     int       device_ = -1;
     RadEvent  wb_ = nullptr;           /* recorded at system scope: writes the L2 back for the engine */

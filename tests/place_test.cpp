@@ -2043,7 +2043,8 @@ TEST(a_mover_detached_with_copies_in_flight_drains_them_first) {
         }
         CHECK(issued);
         CHECK_OK(m.detach_compute());
-        CHECK(m.transfer_stream() == nullptr || !Mover::shares_compute_stream());
+        CHECK(m.transfer_stream() != compute);
+        CHECK(!m.dma_active());
         rad_stream_destroy(compute);
     }
 }
