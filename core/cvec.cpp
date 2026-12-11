@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -223,7 +224,7 @@ bool extract_unit_probe_vec(const float* src, int64_t ps_cnt, int64_t n_embd,
 
 int control_vector_discover(const std::string& model_path, const std::string& arch,
                             const std::string& radiance_home, std::string* found,
-                            std::string* tried) {
+                            std::string* tried, int64_t n_embd, int64_t n_layers) {
     if (!found) return RAD_E_INVAL;
     found->clear();
     if (tried) tried->clear();
@@ -243,15 +244,45 @@ int control_vector_discover(const std::string& model_path, const std::string& ar
         cand.push_back(dir + "/control-vector.hats");
         cand.push_back(dir + "/control-vector.gguf");
     }
-    if (!arch.empty() && !radiance_home.empty()) {
+    /* Shipped defaults are keyed by structural identity (<arch>-<n_embd>-<n_layers>) from the
+     * container header, never by model filename. Within each home/vectors/, prefer .hats over
+     * .gguf, sorted lexicographically so an empty file falls through cleanly. */
+    if (!arch.empty() && n_embd > 0 && n_layers > 0 && !radiance_home.empty()) {
+        const std::string key = arch + "-" + std::to_string(n_embd) + "-" + std::to_string(n_layers);
+        const std::string hats_plain  = key + "-control-vector.hats";
+        const std::string hats_suffix = "-" + hats_plain;
+        const std::string gguf_plain  = key + "-control-vector.gguf";
+        const std::string gguf_suffix = "-" + gguf_plain;
+        auto matches_key = [](const std::string& name, const std::string& plain,
+                              const std::string& suffix) {
+            return name == plain ||
+                   (name.size() > suffix.size() &&
+                    name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0);
+        };
         size_t at = 0;
         while (at <= radiance_home.size()) {
             const size_t colon = radiance_home.find(':', at);
             const std::string home = radiance_home.substr(
                 at, colon == std::string::npos ? std::string::npos : colon - at);
             if (!home.empty()) {
-                cand.push_back(home + "/vectors/" + arch + "-control-vector.hats");
-                cand.push_back(home + "/vectors/" + arch + "-control-vector.gguf");
+                const std::string vdir = home + "/vectors";
+                std::vector<std::string> hats_hits, gguf_hits;
+                std::error_code ec;
+                for (std::filesystem::directory_iterator it(vdir, ec), end; !ec && it != end;
+                     it.increment(ec)) {
+                    if (!it->is_regular_file(ec)) continue;
+                    const std::string name = it->path().filename().string();
+                    if (matches_key(name, hats_plain, hats_suffix))
+                        hats_hits.push_back(it->path().string());
+                    else if (matches_key(name, gguf_plain, gguf_suffix))
+                        gguf_hits.push_back(it->path().string());
+                }
+                std::sort(hats_hits.begin(), hats_hits.end());
+                std::sort(gguf_hits.begin(), gguf_hits.end());
+                cand.insert(cand.end(), hats_hits.begin(), hats_hits.end());
+                cand.insert(cand.end(), gguf_hits.begin(), gguf_hits.end());
+                if (hats_hits.empty() && gguf_hits.empty())
+                    cand.push_back(vdir + "/<model>-" + gguf_plain);
             }
             if (colon == std::string::npos) break;
             at = colon + 1;
@@ -667,12 +698,27 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                 out->cast_reroute_on_think_close = v->get<bool>();
             if (const auto v = cj->find("per_token_route"); v != cj->end() && v->is_boolean())
                 out->cast_per_token_route = v->get<bool>();
-            if (const auto v = cj->find("suppress_steer_on_tools"); v != cj->end()) {
-                if (!v->is_boolean()) {
-                    *why = "control vector " + path + ": cast.suppress_steer_on_tools must be a boolean";
-                    return RAD_E_INVAL;
+            {
+                const auto v_sup = cj->find("suppress_steer_on_tools");
+                const auto v_skp = cj->find("skip_answer_on_tools");
+                if (v_sup != cj->end()) {
+                    if (!v_sup->is_boolean()) {
+                        *why = "control vector " + path + ": cast.suppress_steer_on_tools must be a boolean";
+                        return RAD_E_INVAL;
+                    }
+                    out->cast_suppress_steer_on_tools = v_sup->get<bool>();
                 }
-                out->cast_suppress_steer_on_tools = v->get<bool>();
+                if (v_skp != cj->end()) {
+                    if (!v_skp->is_boolean()) {
+                        *why = "control vector " + path + ": cast.skip_answer_on_tools must be a boolean";
+                        return RAD_E_INVAL;
+                    }
+                    if (v_sup != cj->end() && v_sup->get<bool>() != v_skp->get<bool>()) {
+                        *why = "control vector " + path + ": conflicting cast.suppress_steer_on_tools and cast.skip_answer_on_tools";
+                        return RAD_E_INVAL;
+                    }
+                    out->cast_suppress_steer_on_tools = v_skp->get<bool>();
+                }
             }
             if (const auto v = cj->find("suspend_in_code_fences"); v != cj->end()) {
                 if (!v->is_boolean()) {

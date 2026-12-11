@@ -277,8 +277,12 @@ endif()
 # 49/50 (stock 0/50), harmless 47/50 (stock 43/50); within-boot KL mean 0.42, median 0.007. It
 # ships loaded only when the deployment asks, and the request default is off.
 file(MAKE_DIRECTORY ${RAD_PLUGIN_OUT}/vectors)
-foreach(rrad_vector qwen4exp-control-vector.gguf qwen4exp-control-vector.json
-                    inkling2-control-vector.gguf inkling2-control-vector.json)
+foreach(rrad_vector qwen3.8-flash-next-qwen4exp-2560-48-control-vector.gguf
+                    qwen3.8-flash-next-qwen4exp-2560-48-control-vector.json
+                    qwen4-35b-a3b-qwen4exp-2048-40-control-vector.gguf
+                    qwen4-35b-a3b-qwen4exp-2048-40-control-vector.json
+                    inkling-2-mini-inkling2-2304-24-control-vector.gguf
+                    inkling-2-mini-inkling2-2304-24-control-vector.json)
   configure_file(${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/${rrad_vector}
                  ${RAD_PLUGIN_OUT}/vectors/${rrad_vector} COPYONLY)
   install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/${rrad_vector}

@@ -276,39 +276,106 @@ TEST(discovery_finds_the_sidecar_then_the_directory_then_the_home) {
     const std::string dir   = radtest::tmpdir();
     const std::string model = dir + "/model.gguf";
     const std::string home  = dir + "/home";
-    const std::string hvec  = home + "/vectors/qwen4exp-control-vector.gguf";
+    const std::string hvec  = home + "/vectors/qwen3.8-flash-next-qwen4exp-2560-48-control-vector.gguf";
+    const std::string hvec_other = home + "/vectors/qwen4-35b-a3b-qwen4exp-2048-40-control-vector.gguf";
+    const std::string hvec_400   = home + "/vectors/big-qwen4exp-2048-400-control-vector.gguf";
     std::string found, tried;
 
     /* Nothing anywhere: no answer, and the candidates are named for the log line. */
-    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried));
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 2560, 48));
     CHECK(found.empty());
     CHECK(tried.find(dir + "/model.control-vector.gguf") != std::string::npos);
 
-    /* A home's vectors/ entry is the last candidate, and an empty file there is not a vector (the
-     * loader would refuse it), so discovery keeps looking rather than reporting it. */
+    /* A home's vectors/ entry is keyed by <arch>-<n_embd>-<n_layers>; an empty file is skipped,
+     * and another width/depth of the same arch (2048-40 or 2048-400) never matches 2560-48. */
     std::filesystem::create_directories(home + "/vectors");
+    make_vector(2048, 39).write(hvec_other);
+    make_vector(2048, 39).write(hvec_400);
     std::ofstream(hvec, std::ios::binary).close();
-    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried));
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 2560, 48));
     CHECK(found.empty());
     make_vector(2560, 47).write(hvec);
-    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried));
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 2560, 48));
     CHECK_EQ(found, hvec);
+    /* 2048-40 matches 2048-40 and never 2048-400. */
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 2048, 40));
+    CHECK_EQ(found, hvec_other);
+    /* Zero dimensions produce no home candidate. */
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 0, 48));
+    CHECK(found.empty());
+    /* Omni .hats takes precedence over .gguf for the same structural key in home/vectors/. */
+    const std::string hhats = home + "/vectors/qwen3.8-flash-next-qwen4exp-2560-48-control-vector.hats";
+    make_vector(2560, 47).write(hhats);
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 2560, 48));
+    CHECK_EQ(found, hhats);
+    std::filesystem::remove(hhats);
 
     /* The container's directory beats every home; the sidecar beats the directory. */
     make_vector(2560, 47).write(dir + "/control-vector.gguf");
-    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried));
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 2560, 48));
     CHECK_EQ(found, dir + "/control-vector.gguf");
     make_vector(2560, 47).write(dir + "/model.control-vector.gguf");
-    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried));
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 2560, 48));
     CHECK_EQ(found, dir + "/model.control-vector.gguf");
 
     /* Homes separated by `:` are searched in order: one without a vector defers to the next. */
     const std::string dir2 = dir + "/two";
     std::filesystem::create_directories(dir2 + "/vectors");
-    make_vector(2560, 47).write(dir2 + "/vectors/qwen4exp-control-vector.gguf");
+    make_vector(2560, 47).write(dir2 + "/vectors/qwen4exp-2560-48-control-vector.gguf");
     CHECK_OK(rad::control_vector_discover(dir2 + "/m.gguf", "qwen4exp", dir + "/none:" + dir2,
-                                          &found, &tried));
-    CHECK_EQ(found, dir2 + "/vectors/qwen4exp-control-vector.gguf");
+                                          &found, &tried, 2560, 48));
+    CHECK_EQ(found, dir2 + "/vectors/qwen4exp-2560-48-control-vector.gguf");
+}
+
+TEST(v290_effort_aliases_and_skip_answer_on_tools_alias) {
+    /* Effort fallback aliases: xhigh/max -> high, minimal -> low when exact key is absent;
+     * explicit xhigh still wins when present. */
+    rad::ControlVector cv;
+    cv.cast_think_exit.max_think_tokens = 9999;
+    rad::CastThinkExitConfig c_lo, c_hi, c_xh;
+    c_lo.enabled = true; c_lo.max_think_tokens = 512;
+    c_hi.enabled = true; c_hi.max_think_tokens = 4096;
+    c_xh.enabled = true; c_xh.max_think_tokens = 8192;
+    cv.cast_think_exit_by_effort["low"] = c_lo;
+    cv.cast_think_exit_by_effort["high"] = c_hi;
+    CHECK_EQ(cv.think_exit_for_effort("minimal").max_think_tokens, 512);
+    CHECK_EQ(cv.think_exit_for_effort("MINIMAL").max_think_tokens, 512);
+    CHECK_EQ(cv.think_exit_for_effort("xhigh").max_think_tokens, 4096);
+    CHECK_EQ(cv.think_exit_for_effort("max").max_think_tokens, 4096);
+    cv.cast_think_exit_by_effort["xhigh"] = c_xh;
+    CHECK_EQ(cv.think_exit_for_effort("xhigh").max_think_tokens, 8192);
+    CHECK_EQ(cv.think_exit_for_effort("max").max_think_tokens, 4096);
+
+    /* JSON sidecar alias: cast.skip_answer_on_tools maps to Omni cast_suppress_steer_on_tools. */
+    const int64_t D = 8, L = 4, R = 2, E = 2;
+    GgufWriter w_cast;
+    w_cast.strs.push_back({ "general.architecture", "controlvector" });
+    w_cast.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    w_cast.tensors.push_back({ "router.mu", std::vector<float>((size_t) D, 0.0f), 0 });
+    w_cast.tensors.push_back({ "router.w",  std::vector<float>((size_t) (R * D), 0.25f), R });
+    for (int l = 1; l < L; ++l) {
+        std::vector<float> d((size_t) (E * D), 0.1f);
+        w_cast.tensors.push_back({ "direction." + std::to_string(l), std::move(d), E });
+    }
+    const std::string js =
+        R"({"mode":"cast","scale":1.0,"layer_range":[1,3],
+            "cast":{"router_layer":1,"n_routes":2,"n_experts":2,
+                    "router_bias":[0.0,0.0],"route_map":[[0,0,0],[1,1,1]],
+                    "route_names":["r0","r1"],"expert_names":["e0","e1"],
+                    "skip_answer_on_tools":true}})";
+    const Loaded ok = load(w_cast, D, L, "skip_alias.gguf", js);
+    REQUIRE_OK(ok.rc);
+    CHECK(ok.cv.cast_suppress_steer_on_tools);
+
+    const std::string js_conflict =
+        R"({"mode":"cast","scale":1.0,"layer_range":[1,3],
+            "cast":{"router_layer":1,"n_routes":2,"n_experts":2,
+                    "router_bias":[0.0,0.0],"route_map":[[0,0,0],[1,1,1]],
+                    "route_names":["r0","r1"],"expert_names":["e0","e1"],
+                    "suppress_steer_on_tools":false,"skip_answer_on_tools":true}})";
+    const Loaded bad = load(w_cast, D, L, "skip_conflict.gguf", js_conflict);
+    CHECK(bad.rc < 0);
+    CHECK(bad.err.find("conflicting") != std::string::npos);
 }
 
 /* The range is the package's, and it must lie inside the container. Twenty directions fit a
