@@ -393,6 +393,57 @@ int Engine::run_server() {
         }
     }
 
+    /* OMNI-ONLY: Universal Ring Bus (npack v1) server bridge (per-request resolution + /admin/npacks). */
+    if (npack_rt_.socket_loaded()) {
+        d.npack.available = [this] { return npack_rt_.socket_loaded(); };
+        d.npack.list      = [this](bool include_paths) { return npack_rt_.list_json(include_paths); };
+        d.npack.resolve   = [this](int mode, const std::vector<std::string>& names,
+                                   const std::string& project_hint, uint32_t* out_mask,
+                                   uint64_t* out_salt, std::string* err, uint64_t* out_gen) {
+            return npack_rt_.resolve_request(mode, names, project_hint, out_mask, out_salt, err,
+                                             out_gen);
+        };
+        d.npack.mount     = [this](const std::string& name, const std::string& path,
+                                   float weight, std::string* err) {
+            return npack_rt_.mount_ring(name, path, weight, err);
+        };
+        d.npack.unmount   = [this](const std::string& name, std::string* err) {
+            if (!npack_rt_.unmount_ring(name)) {
+                if (err) *err = "unknown npack ring '" + name + "'";
+                return RAD_E_NOTFOUND;
+            }
+            return RAD_OK;
+        };
+        d.npack.set_default = [this](const std::string& mode_spec,
+                                     const std::vector<std::string>& names,
+                                     std::string* err) {
+            std::string low = mode_spec;
+            for (char& c : low)
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (low == "off" || low == "none" || low == "false") {
+                return npack_rt_.set_default_mode(NpackDefaultMode::Off, {}, err);
+            }
+            if (low == "auto" || low == "all" || low == "on" || low == "true") {
+                return npack_rt_.set_default_mode(NpackDefaultMode::AutoAll, {}, err);
+            }
+            if (low == "named") {
+                return npack_rt_.set_default_mode(NpackDefaultMode::Named, names, err);
+            }
+            std::vector<std::string> parsed;
+            size_t pos = 0;
+            while (pos <= mode_spec.size()) {
+                const size_t comma = mode_spec.find(',', pos);
+                std::string nm = (comma == std::string::npos)
+                                     ? mode_spec.substr(pos)
+                                     : mode_spec.substr(pos, comma - pos);
+                if (!nm.empty()) parsed.push_back(std::move(nm));
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            return npack_rt_.set_default_mode(NpackDefaultMode::Named, parsed, err);
+        };
+    }
+
     /* An embedding model serves /v1/embeddings and no chat. Its named prompts are the checkpoint's
      * sentence-transformers configuration (`sentence_transformers.prompts.*`); a `messages` input
      * renders through its chat template. */

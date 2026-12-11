@@ -336,7 +336,7 @@ const char* kAcceptedCommon[] = {
     "guided_json", "guided_regex", "guided_choice", "guided_grammar",
     "priority", "logprobs", "ignore_eos",
     "timings_per_token", "return_progress", "session_id", "n_probs",
-    "control_vector",
+    "control_vector", "npack", "npacks",
     "ngram_ban_n", "ngram_window", "ngram_whitelist", "no_repeat_ngram_whitelist",
     "no_repeat_ngram_size", "no_repeat_ngram_window_size",
 };
@@ -1025,6 +1025,131 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
             if (!get_bool(b, "control_vector", &on, err)) return RAD_E_INVAL;
             r->control_vector = on ? 1 : 0;
         }
+    }
+
+    /* OMNI-ONLY: npack v1 Universal Ring Bus per-request selector (`npack` and/or `npacks`). */
+    {
+        auto push_npack_name = [&](const std::string& nm, const char* field) -> bool {
+            if (nm.empty() || nm.size() > 63u) {
+                *err = err_bad(field, "each ring name must be 1..63 characters");
+                return false;
+            }
+            for (unsigned char c : nm) {
+                if (c < 0x20 || c == 0x7f) {
+                    *err = err_bad(field, "ring name contains control characters");
+                    return false;
+                }
+            }
+            if (std::find(r->npack_names.begin(), r->npack_names.end(), nm) == r->npack_names.end()) {
+                if (r->npack_names.size() >= 16u) {
+                    *err = err_bad(field, "at most 16 npack rings may be requested per call");
+                    return false;
+                }
+                r->npack_names.push_back(nm);
+            }
+            return true;
+        };
+
+        int mode_single = -1;
+        if (const auto it = b.find("npack"); it != b.end() && !it->is_null()) {
+            if (it->is_boolean()) {
+                mode_single = it->get<bool>() ? 1 : 0;
+            } else if (it->is_string()) {
+                const std::string s = it->get<std::string>();
+                if (s.empty()) {
+                    *err = err_bad("npack", "empty string; send false, \"auto\", or a ring name");
+                    return RAD_E_INVAL;
+                }
+                std::string low = s;
+                for (char& c : low)
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                if (low == "off" || low == "none" || low == "false") {
+                    mode_single = 0;
+                } else if (low == "auto" || low == "all" || low == "on" || low == "true") {
+                    mode_single = 1;
+                } else {
+                    if (!push_npack_name(s, "npack")) return RAD_E_INVAL;
+                    mode_single = 2;
+                }
+            } else if (it->is_array()) {
+                if (it->empty()) {
+                    mode_single = 0;
+                } else if (it->size() > 16u) {
+                    *err = err_bad("npack", "at most 16 npack rings may be requested per call");
+                    return RAD_E_INVAL;
+                } else {
+                    for (const auto& el : *it) {
+                        if (!el.is_string()) {
+                            *err = err_bad("npack", "each entry must be a ring name string");
+                            return RAD_E_INVAL;
+                        }
+                        if (!push_npack_name(el.get<std::string>(), "npack")) return RAD_E_INVAL;
+                    }
+                    mode_single = 2;
+                }
+            } else {
+                *err = err_bad("npack", "expected boolean, string, or array of ring names");
+                return RAD_E_INVAL;
+            }
+        }
+
+        int mode_list = -1;
+        if (const auto it = b.find("npacks"); it != b.end() && !it->is_null()) {
+            if (it->is_array()) {
+                if (it->empty()) {
+                    mode_list = 0;
+                } else if (it->size() > 16u) {
+                    *err = err_bad("npacks", "at most 16 npack rings may be requested per call");
+                    return RAD_E_INVAL;
+                } else {
+                    bool any_auto = false;
+                    for (const auto& el : *it) {
+                        if (!el.is_string()) {
+                            *err = err_bad("npacks", "each entry must be a ring name string");
+                            return RAD_E_INVAL;
+                        }
+                        const std::string s = el.get<std::string>();
+                        std::string low = s;
+                        for (char& c : low)
+                            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                        if (low == "auto" || low == "all") {
+                            any_auto = true;
+                        } else {
+                            if (!push_npack_name(s, "npacks")) return RAD_E_INVAL;
+                        }
+                    }
+                    mode_list = (any_auto && r->npack_names.empty()) ? 1 : 2;
+                }
+            } else if (it->is_string()) {
+                const std::string s = it->get<std::string>();
+                std::string low = s;
+                for (char& c : low)
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                if (low == "off" || low == "none" || low == "false") {
+                    mode_list = 0;
+                } else if (low == "auto" || low == "all" || low == "on" || low == "true") {
+                    mode_list = 1;
+                } else {
+                    if (!push_npack_name(s, "npacks")) return RAD_E_INVAL;
+                    mode_list = 2;
+                }
+            } else {
+                *err = err_bad("npacks", "expected array of ring names or string");
+                return RAD_E_INVAL;
+            }
+        }
+
+        if (mode_single == 0 && mode_list > 0) {
+            *err = err_bad("npacks", "cannot combine npack=false/off with non-empty npacks");
+            return RAD_E_INVAL;
+        }
+        if (mode_list == 0 && mode_single > 0) {
+            *err = err_bad("npack", "cannot combine empty npacks with enabled npack");
+            return RAD_E_INVAL;
+        }
+        if (mode_list == 2 || mode_single == 2)      r->npack_mode = 2;
+        else if (mode_list == 1 || mode_single == 1) r->npack_mode = 1;
+        else if (mode_list == 0 || mode_single == 0) r->npack_mode = 0;
     }
 
     /* stop: a string or an array of strings. Bounded in count and length because every stop

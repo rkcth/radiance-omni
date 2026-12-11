@@ -13,6 +13,7 @@
 #include "server.h"
 #include "oai.h"
 #include "dashboard_page.h"
+#include "npack_runtime.h"
 #include "text/tokenizer.h"
 
 #include "rad_internal.h"
@@ -446,6 +447,138 @@ HttpResponse Server::handle_control_vectors(const HttpRequest& req) {
     }
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, cv.list());
+}
+
+/* ------------------------------------------------------------------ /admin/npacks (OMNI-ONLY)
+ *
+ * Universal Ring Bus (npack v1) hot-mount, default policy toggle, listing, and unmount.
+ * Guarded by has_admin_access() identically to /admin/control-vectors. */
+HttpResponse Server::handle_npacks(const HttpRequest& req) {
+    auto fail = [&](int status, const char* type, const std::string& msg) {
+        metrics_.observe_http(status);
+        return HttpResponse::json_body(
+            status, json{{"error", {{"message", msg}, {"type", type}}}}.dump());
+    };
+    const auto bad = [&](const std::string& why) {
+        return fail(400, "invalid_request_error", why);
+    };
+    if (!has_admin_access(req)) {
+        if (req.method != "GET" && req.method != "HEAD")
+            return forbidden_admin(req,
+                                   "without --api-key, npack rings are read and changed only from "
+                                   "a loopback client naming this machine; start the server with "
+                                   "--api-key to reach them from elsewhere");
+        return fail(403, "permission_error",
+                    "without --api-key, npack rings are read and changed only from a loopback "
+                    "client naming this machine; start the server with --api-key to reach them "
+                    "from elsewhere");
+    }
+    const Deps::NpackSwitch& np = deps_.npack;
+    if (!np.list || !(np.available && np.available()))
+        return fail(404, "not_found_error",
+                    "this deployment has no npack socket loaded (--npack-socket)");
+
+    const auto param = req.params.find("name");
+    const std::string who = req.peer.empty() ? std::string() : " from " + req.peer;
+    std::string why;
+    int rc = RAD_OK;
+
+    if (req.method == "GET" || req.method == "HEAD") {
+        /* Listing below. */
+    } else if (req.method == "DELETE") {
+        if (param == req.params.end() || param->second.empty())
+            return bad("name a ring to unmount in the path (/admin/npacks/:name)");
+        rc = np.unmount ? np.unmount(param->second, &why) : RAD_E_UNSUPPORTED;
+        if (rc == RAD_OK) RAD_INFO("npack: unmounted ring '%s' by admin request%s",
+                                   param->second.c_str(), who.c_str());
+    } else {
+        /* POST /admin/npacks or POST /admin/npacks/default */
+        if (req.body.size() > 65536u)
+            return fail(413, "invalid_request_error", "request body exceeds 64 KiB limit");
+        bool over = false, deep = false;
+        const json body = parse_json_bounded(req.body.empty() ? "{}" : req.body, 0, &over, &deep);
+        if (body.is_discarded() || over || deep || !body.is_object())
+            return bad("the body is not a small JSON object");
+
+        const bool is_default_route =
+            req.path == "/admin/npacks/default" ||
+            (req.path.size() > 21 && req.path.ends_with("/admin/npacks/default"));
+
+        if (is_default_route || (!body.contains("path") && body.contains("default"))) {
+            for (const auto& [key, _] : body.items()) {
+                if (key != "model" && key != "default")
+                    return bad("unknown field '" + key + "'");
+            }
+            const auto it = body.find("default");
+            if (it == body.end() || it->is_null())
+                return bad("expected {\"default\": \"off\" | \"auto\" | [\"ring1\", ...]}");
+            std::string mode_spec;
+            std::vector<std::string> dnames;
+            if (it->is_boolean()) {
+                mode_spec = it->get<bool>() ? "auto" : "off";
+            } else if (it->is_string()) {
+                mode_spec = it->get<std::string>();
+            } else if (it->is_array()) {
+                if (it->empty()) {
+                    mode_spec = "off";
+                } else if (it->size() > 16u) {
+                    return bad("at most 16 rings may be named in default");
+                } else {
+                    mode_spec = "named";
+                    for (const auto& el : *it) {
+                        if (!el.is_string() || el.get<std::string>().empty())
+                            return bad("each entry in default must be a non-empty ring name");
+                        dnames.push_back(el.get<std::string>());
+                    }
+                }
+            } else {
+                return bad("default must be boolean, string, or array of ring names");
+            }
+            rc = np.set_default ? np.set_default(mode_spec, dnames, &why) : RAD_E_UNSUPPORTED;
+            if (rc == RAD_OK) RAD_INFO("npack: updated default policy by admin request%s", who.c_str());
+        } else {
+            for (const auto& [key, _] : body.items()) {
+                if (key != "model" && key != "name" && key != "path" && key != "weight")
+                    return bad("unknown field '" + key + "'");
+            }
+            const auto p = body.find("path");
+            if (p == body.end() || !p->is_string() || p->get<std::string>().empty())
+                return bad("expected {\"path\": \"/path/to/ring.npack\", \"name\"?: ..., \"weight\"?: ...}");
+            std::string rpath = p->get<std::string>();
+            std::string rname;
+            if (const auto n = body.find("name"); n != body.end() && !n->is_null()) {
+                if (!n->is_string() || n->get<std::string>().empty())
+                    return bad("name must be a non-empty string");
+                rname = n->get<std::string>();
+            } else {
+                rname = npack_default_ring_name_from_path(rpath);
+            }
+            float weight = 1.0f;
+            if (const auto w = body.find("weight"); w != body.end() && !w->is_null()) {
+                if (!w->is_number()) return bad("weight must be a finite number in (0, 16]");
+                const double wd = w->get<double>();
+                if (!std::isfinite(wd) || wd <= 0.0 || wd > 16.0)
+                    return bad("weight must be a finite number in (0, 16]");
+                weight = static_cast<float>(wd);
+            }
+            rc = np.mount ? np.mount(rname, rpath, weight, &why) : RAD_E_UNSUPPORTED;
+            if (rc == RAD_OK) RAD_INFO("npack: mounted ring '%s' by admin request%s",
+                                       rname.c_str(), who.c_str());
+        }
+    }
+
+    switch (rc) {
+        case RAD_OK:            break;
+        case RAD_E_INVAL:
+        case RAD_E_FORMAT:      return bad(why);
+        case RAD_E_NOTFOUND:    return fail(404, "not_found_error", why);
+        case RAD_E_UNSUPPORTED: return fail(409, "conflict_error", why);
+        case RAD_E_STATE:
+        case RAD_E_FULL:        return fail(409, "conflict_error", why);
+        default:                return fail(500, "internal_server_error", why);
+    }
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, np.list(/*include_paths=*/true));
 }
 
 /* ------------------------------------------------------------------ /sessions

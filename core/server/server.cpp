@@ -321,6 +321,15 @@ void Server::register_routes() {
                  [this](const HttpRequest& q) { return handle_control_vectors(q); });
     router_.add ("DELETE", "/admin/control-vectors/:name",
                  [this](const HttpRequest& q) { return handle_control_vectors(q); }, true);
+    /* OMNI-ONLY: npack v1 Universal Ring Bus admin routes (guarded like /admin/control-vectors). */
+    router_.get_guarded ("/admin/npacks",
+                 [this](const HttpRequest& q) { return handle_npacks(q); });
+    router_.post_guarded("/admin/npacks",
+                 [this](const HttpRequest& q) { return handle_npacks(q); });
+    router_.post_guarded("/admin/npacks/default",
+                 [this](const HttpRequest& q) { return handle_npacks(q); });
+    router_.add ("DELETE", "/admin/npacks/:name",
+                 [this](const HttpRequest& q) { return handle_npacks(q); }, true);
     /* Forget one stored conversation: by its client label in the path (or `?label=`, for a
      * label the path cannot carry), or by engine id with `?id=`. Guarded like the other admin
      * writes -- and both shapes, so the front does not wake a model to be refused. */
@@ -740,15 +749,34 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
         }
     }
 
+    /* OMNI-ONLY: resolve per-request npack v1 ring bitmask, KV salt, and generation atomically. */
+    uint32_t npack_req_mask = 0u;
+    uint64_t npack_salt     = 0ull;
+    uint64_t npack_gen      = 0ull;
+    if (deps_.npack.resolve) {
+        std::string nwhy;
+        const int nrc = deps_.npack.resolve(r.npack_mode, r.npack_names, r.npack_project,
+                                            &npack_req_mask, &npack_salt, &nwhy, &npack_gen);
+        if (nrc != RAD_OK) {
+            *err = err_bad(r.npack_names.empty() ? "npack" : "npacks", nwhy);
+            return RAD_E_INVAL;
+        }
+    } else if (r.npack_mode > 0) {
+        *err = err_bad(r.npack_names.empty() ? "npack" : "npacks",
+                       "this deployment has no npack socket loaded (--npack-socket)");
+        return RAD_E_INVAL;
+    }
+
     int idx = 0;
     std::vector<Request> rqs;
     rqs.reserve(r.prompts.size() * (size_t)r.n);
     const size_t first = gens->size();
     for (size_t p = 0; p < r.prompts.size(); ++p) {
-        /* Disaggregated prefill: plain text only; an adapter, control vector, or CAST changes
-         * what a block holds, and the prefill end ran none of them. */
+        /* Disaggregated prefill: plain text only; an adapter, control vector, CAST, or npack ring
+         * changes what a block holds, and the prefill end ran none of them. */
         std::shared_ptr<KVParcel> parcel;
-        if (lora_slot < 0 && !manual_on && !use_cast && !cvec2.hold && !cvec3.hold)
+        if (lora_slot < 0 && !manual_on && !use_cast && !cvec2.hold && !cvec3.hold &&
+            npack_req_mask == 0u && npack_salt == 0ull)
             parcel = handoff_prefill(r, p, gone);
         if (stopping_.load() || (gone && *gone && (*gone)())) {
             gens->resize(first);
@@ -787,6 +815,10 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.sp = r.sp;
             rq.sp.use_control_vector = manual_on;
             rq.use_cast = use_cast;
+            rq.npack_req_explicit = true;
+            rq.npack_req_mask     = npack_req_mask;
+            rq.npack_salt         = npack_salt;
+            rq.npack_gen          = npack_gen;
             rq.cast_suppress_steer = r.cast_suppress_steer || !r.sp.grammar.empty();
             rq.cast_turn_ctx = r.cast_turn_ctx;
             rq.cast_last_user_hash = r.cast_last_user_hash;
@@ -1007,6 +1039,12 @@ std::shared_ptr<KVParcel> Server::handoff_prefill(const OaiRequest& r, size_t p,
     rq.priority = r.priority;
     rq.session_label = r.session_label;
     rq.parcel_out = parcel;
+    /* Disaggregated plain-text prefill must always run stock (explicitly npack-off) so a
+     * default-auto prefill partner never exports Ring-steered KV into a plain decode request. */
+    rq.npack_req_explicit = true;
+    rq.npack_req_mask     = 0u;
+    rq.npack_salt         = 0ull;
+    rq.npack_gen          = 0ull;
     rq.sink = &sink;
     const int64_t t0 = sink.t_start_ns();
     const uint64_t id = pre->deps_.sched->submit(std::move(rq));
@@ -3895,6 +3933,20 @@ HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
         ApiError err;
         if (apply_control_vector_header(req, lim_, &r, &err) < 0)
             return error_response(err, req.peer, r.shape);
+    }
+    /* OMNI-ONLY: optional X-Radiance-Project header (trimmed & stripped of control chars, <=128 B). */
+    if (r.npack_project.empty()) {
+        std::string proj = req.header("X-Radiance-Project");
+        size_t s0 = 0, s1 = proj.size();
+        while (s0 < s1 && (proj[s0] == ' ' || proj[s0] == '\t')) ++s0;
+        while (s1 > s0 && (proj[s1 - 1] == ' ' || proj[s1 - 1] == '\t')) --s1;
+        std::string clean;
+        clean.reserve(std::min<size_t>(s1 - s0, 128u));
+        for (size_t i = s0; i < s1 && clean.size() < 128u; ++i) {
+            const unsigned char c = static_cast<unsigned char>(proj[i]);
+            if (c >= 0x20u && c != 0x7fu) clean.push_back(static_cast<char>(c));
+        }
+        if (!clean.empty()) r.npack_project = std::move(clean);
     }
     if (!r.ttc.internal && r.endpoint == Endpoint::Chat) {
         ApiError err;

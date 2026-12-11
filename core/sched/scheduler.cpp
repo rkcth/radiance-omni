@@ -2,6 +2,7 @@
  */
 #include "scheduler.h"
 #include "cvec.h"
+#include "npack_runtime.h"
 #include "mem/parcel.h"
 #include "mm/encoder_cache.h"
 #include "mm/processor.h"
@@ -765,6 +766,12 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
         RAD_WARN("request %llu refused: %s", (unsigned long long)r->id, closed_reason_);
         server::sink_fail(r->sink, closed_status_, closed_reason_);
         return RAD_E_STATE;
+    }
+
+    /* OMNI-ONLY: ensure internal/non-server requests inherit consistent (npack_req_mask,
+     * npack_salt, npack_gen) before prefix-cache lookup or sibling pairing. */
+    if (npack_rt_ && !r->npack_req_explicit) {
+        npack_rt_->stamp_request_defaults(r.get());
     }
 
     int32_t slot;
@@ -2865,6 +2872,8 @@ int64_t Scheduler::sibling_shared_prefix(SchedReq& a, SchedReq& b, int64_t align
     if (ra.embed || rb.embed || ra.parcel_in || rb.parcel_in || ra.parcel_out || rb.parcel_out)
         return 0;
     if (ra.lora_uid != rb.lora_uid || ra.cvec_salt != rb.cvec_salt ||
+        ra.npack_salt != rb.npack_salt || ra.npack_req_mask != rb.npack_req_mask ||
+        ra.npack_req_explicit != rb.npack_req_explicit ||
         ra.sp.use_control_vector != rb.sp.use_control_vector ||
         ra.use_cast != rb.use_cast || ra.cast_suppress_steer != rb.cast_suppress_steer)
         return 0;

@@ -27,12 +27,25 @@ namespace rad {
 
 class Vocab;
 struct DeriveInput;
+struct Request;
 struct StepPlan;
 
 /* Global per-build-slot registry backing weak `extern "C" rad_get_npack_runtime(int build_slot)`.
  * Returns false on invalid build_slot or collision with another registered runtime view. */
 bool npack_register_runtime_view(int build_slot, const RadNpackRuntimeView* view);
 void npack_unregister_runtime_view(int build_slot);
+
+/* Valid ring name: 1..63 ASCII chars [a-zA-Z0-9._-], not reserved ("auto","all","none","off",
+ * "on","true","false"). */
+bool npack_ring_name_ok(const std::string& name);
+/* Derive a sanitized ring name stem from a filesystem path (e.g. "/a/nimblenewt_v2.npack" -> "nimblenewt_v2"). */
+std::string npack_default_ring_name_from_path(const std::string& path);
+
+enum class NpackDefaultMode : uint8_t {
+    Off     = 0,  /* default_req_mask = 0 (stock unless request opts in) */
+    AutoAll = 1,  /* default_req_mask = all currently mounted rings (gated by CAST/FlowGate) */
+    Named   = 2,  /* default_req_mask = subset matching configured default ring names */
+};
 
 struct NpackRankTarget {
     int  device_id = -1;     /* >= 0 for GPU device alloc (RAD_MEM_DEVICE); < 0 for host RAM */
@@ -105,6 +118,11 @@ public:
     bool register_slots(const std::vector<int>& build_slots, std::string* err = nullptr);
     void unregister_slots();
 
+    /* Freeze the set of declared CAST gate layers once model declare() completes: hot-mounting a
+     * ring after declare() that requires an undeclared CAST layer fails cleanly with
+     * RAD_E_UNSUPPORTED rather than silently bypassing its CAST gate. */
+    void lock_declared_cast_layers();
+
     bool     socket_loaded()  const { return socket_loaded_; }
     uint32_t n_rings_active() const { return __atomic_load_n(&n_rings_active_val_, __ATOMIC_ACQUIRE); }
     uint64_t generation()     const { return __atomic_load_n(&generation_val_, __ATOMIC_ACQUIRE); }
@@ -113,16 +131,38 @@ public:
     uint32_t n_hc()           const { return n_hc_; }
     uint32_t n_slots()        const { return n_slots_; }
     uint32_t max_seqs()       const { return max_seqs_; }
+    float    norm_cap_rho()   const { return norm_cap_rho_; }
+    float    bus_norm_cap()   const { return bus_norm_cap_; }
 
     const RadNpackRuntimeView* rank_view(size_t rank_idx) const;
     const NpackVocabRawBytes&  vocab() const { return vocab_; }
     std::vector<NpackMountedRingInfo> list_rings() const;
+    /* Admin JSON listing for GET/POST/DELETE /admin/npacks (omits host paths when include_paths=false). */
+    std::string list_json(bool include_paths = true) const;
 
     /* Resolve a list of requested ring names -> active bitmask [0..15]. Returns 0 if none match. */
     uint32_t resolve_ring_mask(const std::vector<std::string>& names,
                                std::string* unknown_name = nullptr) const;
     /* Bitmask of ALL currently mounted rings. */
     uint32_t all_mounted_mask() const;
+    /* Deterministic non-zero KV prefix-cache salt for `req_mask` (0 when req_mask == 0). */
+    uint64_t salt_for_mask(uint32_t req_mask) const;
+    /* Atomic per-request resolution (holds mu_ across mask + salt computation to eliminate TOCTOU
+     * with concurrent /admin/npacks hot-mount/unmount).
+     *   mode: -1 = deployment default (plus optional soft project_hint match),
+     *          0 = explicitly disabled (returns mask=0, salt=0),
+     *          1 = auto/all mounted rings,
+     *          2 = explicit ring names (errors RAD_E_NOTFOUND on unknown name). */
+    int resolve_request(int mode,
+                        const std::vector<std::string>& names,
+                        const std::string& project_hint,
+                        uint32_t* out_mask,
+                        uint64_t* out_salt,
+                        std::string* err = nullptr,
+                        uint64_t* out_gen = nullptr) const;
+    /* Stamp default/pre-set npack mask, salt, and generation onto a non-server internal Request
+     * before scheduler admission so internal requests never mix Ring-steered and stock KV blocks. */
+    void stamp_request_defaults(Request* r) const;
     /* Subset of `req_mask` whose rings have NO CAST gate (bypass_mask for on_rows word 0). */
     uint32_t bypass_mask_for(uint32_t req_mask) const;
     /* Subset of `req_mask` whose rings use Tier-A FlowGate structural gating. */
@@ -131,10 +171,15 @@ public:
     /* Reset seq_active[seq_slot] = 0 on every rank (host RAM or device memset). */
     void reset_seq_slot(uint32_t seq_slot) const;
 
-    /* Optional default ring bitmask for requests with npack_req_mask == 0 (0 = OFF by default). */
-    void     set_default_req_mask(uint32_t mask) { default_req_mask_.store(mask, std::memory_order_release); }
-    uint32_t default_req_mask() const { return default_req_mask_.load(std::memory_order_acquire); }
-    bool     has_active_in_plan(const StepPlan& plan) const;
+    /* Default ring policy for requests that omit `npack`/`npacks` (Off by default). */
+    void             set_default_req_mask(uint32_t mask) { default_req_mask_.store(mask, std::memory_order_release); }
+    uint32_t         default_req_mask() const { return default_req_mask_.load(std::memory_order_acquire); }
+    int              set_default_mode(NpackDefaultMode mode,
+                                      const std::vector<std::string>& names = {},
+                                      std::string* err = nullptr);
+    NpackDefaultMode default_mode() const;
+    std::string      default_mode_str() const;
+    bool             has_active_in_plan(const StepPlan& plan) const;
 
     /* Per-step CPU derivation helpers invoked by core/sched/derive.cpp (`npack_on_rows` and
      * `npack_probe_keys`). Thread-safe with respect to concurrent mount/unmount via shared lock. */
@@ -194,15 +239,20 @@ private:
     static bool upload_buf(const DevBuf& dst, const void* src, size_t bytes, size_t dst_off = 0);
     static bool zero_buf(const DevBuf& dst);
 
-    int  sync_rank_tables_locked(std::string* err);
-    void quiesce_devices_locked() const;
-    void init_views_locked();
-    void publish_cast_layers_locked();
-    void free_ring_locked(MountedRing* r);
+    int      sync_rank_tables_locked(std::string* err);
+    void     recompute_default_mask_locked();
+    uint64_t salt_for_mask_locked(uint32_t req_mask) const;
+    void     quiesce_devices_locked() const;
+    void     init_views_locked();
+    void     publish_cast_layers_locked();
+    void     free_ring_locked(MountedRing* r);
 
     mutable std::mutex        mu_;
-    bool                      socket_loaded_ = false;
+    bool                      socket_loaded_   = false;
+    bool                      cast_layers_locked_ = false;
     NpackFile                 socket_file_;
+    std::string               socket_path_;
+    std::string               socket_sha256_hex_;
     std::string               model_arch_id_;
     uint32_t                  d_core_        = 0;
     uint32_t                  d_ring_        = 0;
@@ -221,6 +271,11 @@ private:
     alignas(4) mutable uint32_t  step_has_active_val_ = 0u;
     alignas(8) uint64_t          generation_val_      = 0ull;
     std::atomic<uint32_t>        default_req_mask_{0u};
+    NpackDefaultMode             default_mode_ = NpackDefaultMode::Off;
+    std::vector<std::string>     default_names_;
+    /* Per-bit generation stamp updated on every mount/replace/unmount of slot `b`, so an
+     * in-flight Request pinned to `r->npack_gen` never silently executes a replacement ring. */
+    uint64_t                     bit_mounted_gen_[kRadNpackMaxRings] = {};
     /* Per-seq-slot last seen Request/StepEntry seq id for cross-request seq_active reset. */
     mutable std::vector<uint64_t> card_last_seq_id_;
     std::function<void()>        quiesce_fn_;

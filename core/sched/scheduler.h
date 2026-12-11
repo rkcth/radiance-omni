@@ -727,7 +727,7 @@ public:
     void    set_ckpt_inside(bool on) { ckpt_inside_ = on; builder_.set_ckpt_cut(on); }
     /* Per-engine CAST auto-routing runtime config and optional trace slot queue. */
     void    set_cast_config(const CastRuntimeConfig& cfg) { builder_.set_cast_config(cfg); }
-    void    set_npack_runtime(const NpackRuntime* rt) { builder_.set_npack_runtime(rt); }
+    void    set_npack_runtime(const NpackRuntime* rt) { npack_rt_ = rt; builder_.set_npack_runtime(rt); }
     std::vector<int32_t> take_cast_route_slots() { return builder_.take_cast_route_slots(); }
     std::vector<CastRouteEvent> take_cast_route_events() { return builder_.take_cast_route_events(); }
     /* Safely publish a deferred CAST route to a request's sink under Scheduler::mu_, skipping
@@ -999,6 +999,7 @@ private:
      * deferred free). A count, so the sweeps cost nothing on the steps where there are none. */
     int      n_deferred_ = 0;
     int32_t  n_restoring_ = 0;
+    const NpackRuntime* npack_rt_ = nullptr;
     std::vector<uint64_t> restore_done_ids_;
     /* Items a waiting request needs encoded, in FIFO order; each queued at most once
      * (Item::queued) and tagged with its owning request id so cancellation purges unstarted work
