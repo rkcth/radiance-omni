@@ -36397,6 +36397,7 @@ static void dense_prefill_bench(const Plugin& pl, int iters) {
 }
 
 #include "r4d_selftest_hy4.h"
+#include "r4d_selftest_npack.h"
 
 static void device_phase(const Plugin& pl) {
     int n = 0;
@@ -36436,6 +36437,10 @@ static void device_phase(const Plugin& pl) {
         { "mla_attn_paged_sink_bf16", hy4st::mla_attn_paged_sink_case },
         { "mla_attn_sel_sink_bf16", hy4st::mla_attn_sel_sink_case },
         { "attn_kv_sink_h256", hy4st::attn_kv_sink_h256_case },
+        { "hc_npack_socket_q_bf16", npackst::socket_q_case },
+        { "hc_npack_bus_eval_bf16", npackst::bus_eval_case },
+        { "hc_npack_socket_inject_bf16", npackst::socket_inject_case },
+        { "hc_npack_cast_gate_bf16", npackst::cast_gate_case },
     });
     if (sel("attn_dense_h640_bf16") || sel("attn_dense_h1024_bf16")) g3::attn_wide_cases(pl, {640, 1024});
     if (sel("conv3d_ndhwc_rgb")) {

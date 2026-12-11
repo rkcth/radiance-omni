@@ -190,6 +190,7 @@ target_include_directories(rad_abi INTERFACE
   # installed.
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/abi>
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/kernelcommon/mguard>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/kernelcommon/npack>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/radiance>)
 target_compile_definitions(rad_abi INTERFACE RAD_DEFAULT_HOME="${RAD_DEFAULT_HOME}")
 
@@ -482,6 +483,9 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/kernelcommon/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance/kernelcommon
         FILES_MATCHING PATTERN "*.h")
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/kernelcommon/mguard/
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance
+        FILES_MATCHING PATTERN "*.h")
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/kernelcommon/npack/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance
         FILES_MATCHING PATTERN "*.h")
 

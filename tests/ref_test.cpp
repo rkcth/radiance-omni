@@ -2719,6 +2719,7 @@ TEST(op_vocabulary) {
         "sample_penalties", "sample_dry", "sample_ngram_ban", "sample_temp", "sample_topk",
         "sample_topp", "sample_minp", "sample_typical", "sample_xtc", "sample_mask",
         "sample_mguard_gate", "sample_mguard_apply",
+        "hc_npack_socket_q", "hc_npack_bus_eval", "hc_npack_socket_inject", "hc_npack_cast_gate",
         "sample_logit_bias", "sample_pick", "sample_reject",
         "sample_argmax", "sample_merge_topk", "sample_logprobs",
         /* The image generator's (arch/qwenimage21): a DiT's modulation and gates, the per-lane
@@ -14284,6 +14285,10 @@ std::vector<Geo> geometries() {
         G("sample_mask", "M", 2, a.i("M", R).i("n_vocab", 64)),
         G("sample_mguard_gate", "M", 2, a.i("M", R).i("d_model", 16).i("n_groups", 4)),
         G("sample_mguard_apply", "M", 2, a.i("M", R).i("n_vocab", 64).i("n_cand", 16)),
+        G("hc_npack_socket_q", "M", 2, a.i("M", R).i("d_core", 16).i("hc", 2).i("d_ring", 8).i("max_seqs", 4).s("dtype", "bf16")),
+        G("hc_npack_bus_eval", "M", 2, a.i("M", R).i("d_ring", 8).i("n_rings", 1).i("max_probes", 4).i("max_seqs", 4).s("dtype", "bf16")),
+        G("hc_npack_socket_inject", "M", 2, a.i("M", R).i("d_core", 16).i("hc", 2).i("d_ring", 8).i("max_seqs", 4).d("norm_cap_rho", 0.35).s("dtype", "bf16")),
+        G("hc_npack_cast_gate", "M", 2, a.i("M", R).i("d_core", 16).i("hc", 2).i("d_gate", 32).i("n_gates", 1).i("max_seqs", 4).s("dtype", "bf16")),
         G("sample_logit_bias", "M", 2, a.i("M", R).i("n_vocab", 64)),
         G("sample_pick", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_reject", "M", 2, a.i("M", R).i("n_cand", 16)),
@@ -14561,7 +14566,10 @@ bool undrawable(const char* op) {
            !std::strcmp(op, "hc_token_gate_eval") ||
            /* Multilingual guard POD wire buffers (RadMguardCfg/RowDesc/Gate) tested in
             * multilingual_guard_test. */
-           !std::strcmp(op, "sample_mguard_gate") || !std::strcmp(op, "sample_mguard_apply");
+           !std::strcmp(op, "sample_mguard_gate") || !std::strcmp(op, "sample_mguard_apply") ||
+           /* npack v1 Ring Bus POD descriptors & hash tables tested in npack_kernel_cpu_test. */
+           !std::strcmp(op, "hc_npack_socket_q") || !std::strcmp(op, "hc_npack_bus_eval") ||
+           !std::strcmp(op, "hc_npack_socket_inject") || !std::strcmp(op, "hc_npack_cast_gate");
 }
 
 uint32_t lcg(uint32_t* s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }

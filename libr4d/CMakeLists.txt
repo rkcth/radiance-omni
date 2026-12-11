@@ -223,6 +223,8 @@ set(R4D_UNITS
   "r4d_idx_util|"
   # Zero-Sync GPU Multilingual Vocab Guard (sample_mguard_gate, sample_mguard_apply; chained-safe).
   "r4d_mguard|"
+  # npack v1 Universal Ring Bus 3-kernel multi-WG pipeline + zero-sync CAST gate (OMNI-ONLY).
+  "r4d_npack|"
 )
 
 set(R4D_SRC "")

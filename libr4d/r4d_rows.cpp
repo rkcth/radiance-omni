@@ -2510,6 +2510,25 @@ static const RadConstraint cSampleCand[] = { C_GE("n_cand", 1), C_LE("n_cand", 4
 static const RadConstraint cSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1), C_LE("k", 64) };
 static const RadConstraint cSampleMguardGate[] = { C_GE("d_model", 1), C_GE("n_groups", 1), C_LE("n_groups", 64) };
 static const RadConstraint cSampleMguardApply[] = { C_GE("n_vocab", 1), C_GE("n_cand", 1), C_LE("n_cand", 4096) };
+/* npack v1 Universal Ring Bus kernels (r4d_npack.hip; OMNI-ONLY -- DO NOT UPSTREAM). */
+static const RadConstraint cHcNpackSocketQ[] = {
+    C_GE("d_core", 1), C_GE("hc", 1), C_LE("hc", 8), C_GE("d_ring", 1), C_GE("max_seqs", 1),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cHcNpackBusEval[] = {
+    C_GE("d_ring", 1), C_LE("d_ring", 1024), C_GE("n_rings", 1), C_LE("n_rings", 16),
+    C_GE("max_probes", 0), C_LE("max_probes", 32), C_GE("max_seqs", 1),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cHcNpackSocketInject[] = {
+    C_GE("d_core", 1), C_GE("hc", 1), C_LE("hc", 8), C_GE("d_ring", 1), C_LE("d_ring", 1024),
+    C_GE("max_seqs", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cHcNpackCastGate[] = {
+    C_GE("d_core", 1), C_GE("hc", 1), C_LE("hc", 8), C_GE("d_gate", 1),
+    C_GE("n_gates", 1), C_LE("n_gates", 16), C_GE("max_seqs", 1),
+    C_IN("dtype", "bf16,f32"),
+};
 /* The activation width the column loop vectorises over; M is unbounded -- the kernel chunks rows. */
 static const RadConstraint cLogitsGemm[] = { C_DIV("n_embd", 8), C_IN("dtype", "bf16") };
 static const RadConstraint cLogitsGemmWmma[] = { C_GE("M", 17), C_LE("M", 64), C_DIV("n_embd", 16),
@@ -5731,6 +5750,30 @@ ROW_DEV_NOTUNE("sample_mguard_apply_r4d", "sample_mguard_apply", "sample",
     "any M and n_vocab, n_cand in [1, 4096]; chained at M <= 32",
     "f32 logits/cand_val/lut, i32 cand_idx, u32 gate/desc/cfg, u8 token_class/class_is_script",
     R4D_PRIO_ONLY, cSampleMguardApply, r4d_rad_sample_mguard_apply),
+
+ROW_DEV_NOTUNE("hc_npack_socket_q_bf16", "hc_npack_socket_q", "norm",
+    "npack v1 kernel 1: multi-WG hc_read pooling, RMSNorm(h_bar)-mu_s centering, W_query_out projection",
+    "any M, d_core >= 1, hc in [1, 8], d_ring >= 1; chained at M <= 32",
+    "bf16 h and w_query_out, f32 hc_read/mu_s/q_bus/rms_hbar, u32 on_rows/seq_active",
+    R4D_PRIO_ONLY, cHcNpackSocketQ, r4d_rad_hc_npack_socket_q),
+
+ROW_DEV_NOTUNE("hc_npack_bus_eval_bf16", "hc_npack_bus_eval", "norm",
+    "npack v1 kernel 2: multi-ring Engram HT + KVMem NULL softmax + fp16 scales + bus pre-clamp",
+    "any M, d_ring in [1, 1024], n_rings in [1, 16], max_probes in [0, 32]; parallel multi-ring with scratch",
+    "f32 q_bus/v_bus, i64 probe_keys, u32 ring_descs/on_rows/seq_active/v_active, optional f16 row_scales",
+    R4D_PRIO_ONLY, cHcNpackBusEval, r4d_rad_hc_npack_bus_eval, r4d_rad_hc_npack_bus_eval_scratch),
+
+ROW_DEV_NOTUNE("hc_npack_socket_inject_bf16", "hc_npack_socket_inject", "norm",
+    "npack v1 kernel 3: multi-WG W_value_in * RMS(h_bar), stream_scale, exact per-stream norm cap + bf16 add",
+    "any M, d_core >= 1, hc in [1, 8], d_ring in [1, 1024]; bit-exact no-op on silent rows",
+    "bf16 h and w_value_in, f32 v_bus/rms_hbar/stream_scale, u32 v_active/on_rows/seq_active",
+    R4D_PRIO_ONLY, cHcNpackSocketInject, r4d_rad_hc_npack_socket_inject, r4d_rad_hc_npack_socket_inject_scratch),
+
+ROW_DEV_NOTUNE("hc_npack_cast_gate_bf16", "hc_npack_cast_gate", "norm",
+    "npack v1 zero-sync prefill-last CAST router gate latching seq_active bits",
+    "any M, d_core >= 1, hc in [1, 8], d_gate in {d_core, hc*d_core}, n_gates in [1, 16]",
+    "bf16/f32 h, f32 v_gate/mu_gate/hc_read/scores_out, u32 gate_params/on_rows/seq_active",
+    R4D_PRIO_ONLY, cHcNpackCastGate, r4d_rad_hc_npack_cast_gate),
 };
 #undef ROW_DEV_NOTUNE
 #undef ROW_DEV
@@ -6098,6 +6141,8 @@ extern "C" int rad_kernel_chain(int i) {
          * selector */
         "sample_temp_f32", "sample_topk_f32", "sample_merge_topk_f32", "sample_pick_f32",
         "sample_mguard_gate_r4d", "sample_mguard_apply_r4d",
+        "hc_npack_socket_q_bf16", "hc_npack_bus_eval_bf16",
+        "hc_npack_socket_inject_bf16", "hc_npack_cast_gate_bf16",
         "ar_gather_4rank", "gemm_w8a8_nt_m64", "rowtopk_bf16", "rowtopk_merge",
         /* the weight read beside a collective (its blocks add before reading, r4d_prefetch.hip) */
         "prefetch",

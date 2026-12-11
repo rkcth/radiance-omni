@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "rad_op_schemas.h"
+#include "npack_schemas.h"
 
 static const RadParamSpec kMguardSp_mguard_gate[] = {
     { "M",        RAD_P_INT, RAD_REQUIRED, 0 },
@@ -79,12 +80,13 @@ static inline const RadOpSchema* mguard_extra_schema_find(const char* op) {
     for (int i = 0; i < MGUARD_EXTRA_SCHEMA_COUNT; ++i) {
         if (strcmp(kMguardExtraSchemas[i].op, op) == 0) return &kMguardExtraSchemas[i];
     }
-    return NULL;
+    return npack_extra_schema_find(op);
 }
 
 #ifdef __cplusplus
 struct MguardKernelSchemaSubset {
-    const RadOpSchema* items[(int)RAD_OP_SCHEMA_COUNT + (int)MGUARD_EXTRA_SCHEMA_COUNT];
+    const RadOpSchema* items[(int)RAD_OP_SCHEMA_COUNT + (int)MGUARD_EXTRA_SCHEMA_COUNT +
+                             (int)NPACK_EXTRA_SCHEMA_COUNT];
     int count;
 };
 
@@ -92,15 +94,27 @@ static inline MguardKernelSchemaSubset mguard_build_kernel_schema_subset(
     const RadKernelInfo* kernels, int n_kernels) {
     bool seen_base[RAD_OP_SCHEMA_COUNT] = {};
     bool seen_extra[MGUARD_EXTRA_SCHEMA_COUNT] = {};
+    bool seen_npack[NPACK_EXTRA_SCHEMA_COUNT] = {};
     for (int i = 0; i < n_kernels; ++i) {
         const RadOpSchema* sc = rad_op_schema_find(kernels[i].op);
         if (sc) {
             seen_base[(int)(sc - kRadOpSchemas)] = true;
             continue;
         }
-        const RadOpSchema* ex = mguard_extra_schema_find(kernels[i].op);
+        const RadOpSchema* ex = NULL;
+        for (int j = 0; j < MGUARD_EXTRA_SCHEMA_COUNT; ++j) {
+            if (kernels[i].op && strcmp(kMguardExtraSchemas[j].op, kernels[i].op) == 0) {
+                ex = &kMguardExtraSchemas[j];
+                break;
+            }
+        }
         if (ex) {
             seen_extra[(int)(ex - kMguardExtraSchemas)] = true;
+            continue;
+        }
+        const RadOpSchema* np = npack_extra_schema_find(kernels[i].op);
+        if (np) {
+            seen_npack[(int)(np - kNpackExtraSchemas)] = true;
             continue;
         }
         fprintf(stderr, "radiance: kernel '%s' names op '%s' missing from schemas\n",
@@ -114,6 +128,8 @@ static inline MguardKernelSchemaSubset mguard_build_kernel_schema_subset(
         if (seen_base[i]) sub.items[sub.count++] = &kRadOpSchemas[i];
     for (int i = 0; i < MGUARD_EXTRA_SCHEMA_COUNT; ++i)
         if (seen_extra[i]) sub.items[sub.count++] = &kMguardExtraSchemas[i];
+    for (int i = 0; i < NPACK_EXTRA_SCHEMA_COUNT; ++i)
+        if (seen_npack[i]) sub.items[sub.count++] = &kNpackExtraSchemas[i];
     return sub;
 }
 #endif
