@@ -110,6 +110,15 @@ typedef struct NpackFooter {
 #define NPK_FSM_IN_FENCE          (1u << 1)  /* inside fenced code block */
 #define NPK_FSM_IN_THINK          (1u << 2)  /* inside <think>...</think> */
 #define NPK_FSM_IN_TOOL           (1u << 3)  /* inside <tool_call>...</tool_call> */
+#define NPK_FSM_IN_HARNESS        (1u << 4)  /* inside <nn_completion> or harness tool hint */
+#define NPK_FSM_ROLLING_SATURATED (1u << 5)  /* 96 B rolling window shifted out left prefix */
+
+/* Structural tag codes stored in RadNpackPrefixStateTierA::fsm_tag_stack[8] */
+#define NPK_TAG_NONE              0u
+#define NPK_TAG_FENCE             1u
+#define NPK_TAG_THINK             2u
+#define NPK_TAG_TOOL_CALL         3u
+#define NPK_TAG_NN_COMPLETION     4u
 
 /* Fixed-size POD persisted in radpcs checkpoint metadata & RAD_KV_CONV spec_node snapshots. */
 typedef struct RadNpackPrefixStateTierA {
