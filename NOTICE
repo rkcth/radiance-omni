@@ -326,8 +326,8 @@ Written by Deadcode, with contributions from:
   odd-width group_norm, and bf16/IQ8R/LoRA recipes)
 - testeddoughnut: Inkling 2 Mini on Strix Halo in libhalo (attn_paged_rel with WMMA prefill and
   verify, attn_res_mix, sconv_res, l2_clip, situ_mul, grid_embed_hw, int8 embedding in place,
-  pitched RoPE), Inkling 2's content_close chat format, and guarding optional hc_write_read with
-  rad_op_declared and RAD_OP_OPT
+  pitched RoPE), Inkling 2's content_close chat format, guarding optional hc_write_read with
+  rad_op_declared and RAD_OP_OPT, and non-string JSON values for mixed-union tool parameters
 - Tangenius: Inkling 2 relative-attention performance work in libr4d (compact long verify,
   direct-fragment variants, wider splits, mixed-pass WMMA keying, moe_gather_inv sort slot table)
   and Docker ccache cache mounts
@@ -370,6 +370,7 @@ Written by Deadcode, with contributions from:
 - ominiverdi: per-effort reasoning token bounds
 - omnicy: Qwen tool-call </parameter> lookahead suffix handling
 - bakon: unprefixed metadata key reading in deepseek41
+- impish0: holding quoted tool calls in reasoning until block close
 
 This product includes software from the following projects, each under the MIT License. The
 license text is in the file named beside each.
