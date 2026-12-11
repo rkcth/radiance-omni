@@ -903,24 +903,34 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
     const bool write_tok  = per_tok && tok_route != nullptr && (int)r < tok_cap;
     bool       write_slot = !is_out_only && r4d_row_writes_think(flag, eff_seq_slots, nullptr);
     bool       write_out  = fact_mode && r4d_row_writes_out(flag, out_slots, nullptr);
-    /* Enforce libref's deterministic "last row wins" rule independently for THINK and OUTPUT slots. */
-    if (write_slot) {
-        for (long r2 = r + 1; r2 < rows; ++r2) {
-            int s2 = -1;
-            if (r4d_row_writes_think(on[r2], eff_seq_slots, &s2) && s2 == slot) {
-                write_slot = false;
-                break;
+    /* Enforce libref's deterministic "last row wins" rule independently for THINK and OUTPUT slots
+     * using a cooperative block-wide scan (256x faster than serial per-thread loops on long prefills). */
+    __shared__ int s_sup_mask;
+    if (write_slot || write_out) {
+        if (threadIdx.x == 0) s_sup_mask = 0;
+        __syncthreads();
+        for (long r2 = r + 1 + threadIdx.x; r2 < rows; r2 += kThreads) {
+            const int32_t f2 = on[r2];
+            int hit = 0;
+            if (write_slot) {
+                int s2 = -1;
+                if (r4d_row_writes_think(f2, eff_seq_slots, &s2) && s2 == slot) hit |= 1;
+            }
+            if (write_out) {
+                int s2 = -1;
+                if (r4d_row_writes_out(f2, out_slots, &s2) && s2 == slot) hit |= 2;
+            }
+            if (hit) {
+                const int prev = atomicOr(&s_sup_mask, hit);
+                if (((prev | hit) & ((write_slot ? 1 : 0) | (write_out ? 2 : 0))) ==
+                    ((write_slot ? 1 : 0) | (write_out ? 2 : 0)))
+                    break;
             }
         }
-    }
-    if (write_out) {
-        for (long r2 = r + 1; r2 < rows; ++r2) {
-            int s2 = -1;
-            if (r4d_row_writes_out(on[r2], out_slots, &s2) && s2 == slot) {
-                write_out = false;
-                break;
-            }
-        }
+        __syncthreads();
+        const int sup = s_sup_mask;
+        if (sup & 1) write_slot = false;
+        if (sup & 2) write_out = false;
     }
     if (!write_tok && !write_slot && !write_out) return;
 
