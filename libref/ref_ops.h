@@ -410,6 +410,11 @@ REF_OP_DECL(ref_sample_merge_topk);
 REF_OP_DECL(ref_sample_mask);
 REF_OP_DECL(ref_sample_mguard_gate);
 REF_OP_DECL(ref_sample_mguard_apply);
+/* ---- npack v1 Universal Ring Bus (OMNI-ONLY -- DO NOT UPSTREAM) */
+REF_OP_DECL(ref_hc_npack_socket_q);
+REF_OP_DECL(ref_hc_npack_bus_eval);
+REF_OP_DECL(ref_hc_npack_socket_inject);
+REF_OP_DECL(ref_hc_npack_cast_gate);
 REF_OP_DECL(ref_sample_logit_bias);
 REF_OP_DECL(ref_sample_pick);
 REF_OP_DECL(ref_sample_reject);

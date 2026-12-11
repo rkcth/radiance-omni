@@ -2785,6 +2785,12 @@ DEF_UNSUP(sample_merge_topk)
  * RadMguardRowDesc, RadMguardGate) that random tensor generators cannot synthesize. */
 DEF_UNSUP(sample_mguard_gate)
 DEF_UNSUP(sample_mguard_apply)
+/* npack v1 Ring Bus ops carry structured POD descriptors and hash-table pointers tested
+ * directly in npack_kernel_cpu_test and r4d_selftest. */
+DEF_UNSUP(hc_npack_socket_q)
+DEF_UNSUP(hc_npack_bus_eval)
+DEF_UNSUP(hc_npack_socket_inject)
+DEF_UNSUP(hc_npack_cast_gate)
 
 /* ================================================================== image generation (ref_gen.cpp)
  *

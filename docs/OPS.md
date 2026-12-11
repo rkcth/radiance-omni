@@ -43,6 +43,10 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `hc_cast_route` | `M`(range) `n` `hc` `n_routes` `max_slots` `min_margin`:f64 `soft_margin`:f64/opt `top2_min_score`:f64/opt `ood_rank`/opt `ood_whiten_mode`/opt `router_full_stream`/opt `dtype` | `h`, `rtbl`, `on`, `seq_route`:inout, `tok_route`:inout?, `ood_dist`:inout? |
 | `hc_cast_add` | `M`(range) `n` `hc` `n_routes` `n_experts` `max_slots` `post_router` `inject_mode`/opt `target_proj`:f64/opt `layer_idx`/opt `n_gates`/opt `dtype` | `h`:inout, `dir`, `rmap`, `seq_route`, `on`, `tok_route`?, `gate_u`?, `gate_tbl`? |
 | `hc_token_gate_eval` | `M`(range) `n` `hc` `n_gates` `max_slots` `dtype` | `h`, `gate_tbl`, `on`, `gate_state` → `row_scores`, `row_u` |
+| `hc_npack_socket_q` | `M`(range) `d_core` `hc` `d_ring` `max_seqs` `normalize`/opt `dtype` | `h`, `hc_read`, `mu_s`, `w_query_out`, `on_rows`, `seq_active` → `q_bus`, `rms_hbar` |
+| `hc_npack_bus_eval` | `M`(range) `d_ring` `n_rings` `max_probes` `max_seqs` `bus_norm_cap`:f64/opt `dtype` | `q_bus`, `probe_keys`?, `ring_descs`, `on_rows`, `seq_active`, `row_scales`? → `v_bus`, `v_active` |
+| `hc_npack_socket_inject` | `M`(range) `d_core` `hc` `d_ring` `max_seqs` `norm_cap_rho`:f64 `dtype` | `h`:inout, `v_bus`, `rms_hbar`, `v_active`, `w_value_in`, `stream_scale`, `on_rows`, `seq_active` |
+| `hc_npack_cast_gate` | `M`(range) `d_core` `hc` `d_gate` `n_gates` `max_seqs` `dtype` | `h`, `v_gate`, `mu_gate`, `gate_params`, `on_rows`, `seq_active`:inout, `hc_read`? → `scores_out`? |
 | `raon_mhc_route` | `M`(range) `n` `streams` `dtype` `eps`:f64 `post_factor`:f64 | `stream`, `fn`w, `scale`w, `base`w → `h_pre`, `h_post`, `h_res` (fused selector: fn rows phi_pre\|phi_post\|phi_z, scale (a_pre, a_post, a_z, eta), base b_pre\|b_post\|b_z; GEMM in model dtype rounded before its RMS scale; f32 gates and Helmert chart coefficients) |
 | `raon_mhc_agg` | `M`(range) `n` `streams` `dtype` | `stream`, `h_pre` → `y` (gate-weighted sum of the streams, one rounding) |
 | `raon_mhc_mix` | `M`(range) `n` `streams` `dtype` | `stream`, `branch`, `h_post`, `h_res` → `out` (`h_res @ stream + h_post ⊗ branch`, one rounding) |

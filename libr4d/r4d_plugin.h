@@ -1068,6 +1068,14 @@ int r4d_rad_attn_dense_ref_h128(const RadArgs*, RadStream);
 int r4d_rad_sample_mguard_gate(const RadArgs*, RadStream);
 int r4d_rad_sample_mguard_apply(const RadArgs*, RadStream);
 
+/* npack v1 Universal Ring Bus Kernels (r4d_npack.hip; OMNI-ONLY -- DO NOT UPSTREAM). */
+int     r4d_rad_hc_npack_socket_q(const RadArgs*, RadStream);
+int     r4d_rad_hc_npack_bus_eval(const RadArgs*, RadStream);
+int64_t r4d_rad_hc_npack_bus_eval_scratch(const RadArgs*);
+int     r4d_rad_hc_npack_socket_inject(const RadArgs*, RadStream);
+int64_t r4d_rad_hc_npack_socket_inject_scratch(const RadArgs*);
+int     r4d_rad_hc_npack_cast_gate(const RadArgs*, RadStream);
+
 int r4d_rad_dflash_conv_had_quant_i8g(const RadArgs*, RadStream);
 int r4d_rad_dflash_conv_add_rmsnorm  (const RadArgs*, RadStream);
 int r4d_rad_qsa_work_bkey_tail       (const RadArgs*, RadStream);
