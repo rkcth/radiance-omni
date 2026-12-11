@@ -14996,6 +14996,20 @@ TEST(qwen4exp_feeds_its_routed_arm_int8_under_an_int8_trunk) {
  * takes its own experts' encoding: here layer 1's experts are rotated int8 and layer 2's down
  * projection alone, beside four-bit everywhere else. Each grouped GEMM is declared at its own
  * dtype, and an int8 expert's codes view is int8 beside the four-bit ones'. */
+static void check_rate_tail(const RecWeight& w, std::initializer_list<int> tail) {
+    REQUIRE_EQ(w.row_order.size(), (size_t)32);
+    const auto in_tail = [&tail](int id) {
+        for (int t : tail)
+            if (t == id) return true;
+        return false;
+    };
+    int k = 0;
+    for (int32_t id = 0; id < 32; ++id)
+        if (!in_tail(id)) CHECK_EQ(w.row_order[(size_t)(k++)], id);
+    size_t t = 32 - tail.size();
+    for (int id : tail) CHECK_EQ(w.row_order[t++], id);
+}
+
 TEST(qwen4exp_takes_each_layers_expert_encoding_under_an_int8_routed_arm) {
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();
@@ -15022,13 +15036,43 @@ TEST(qwen4exp_takes_each_layers_expert_encoding_under_an_int8_routed_arm) {
     }
     CHECK_EQ(n8, 3);
     CHECK_EQ(n4, 2 * 9 - 3);
-    /* An expert whose encoding is not its layer's is still refused. */
+    /* An expert whose encoding is not its layer's is served beside the others: two grouped GEMMs a
+     * projection, each at its own dtype over its own window of the routing counts, and the router read
+     * in the order that puts the two int8 experts in one run of labels. */
     RadBuilder b2;
-    b2.encs = { { "blk.1.ffn_gate_up_exps.3.", e8 }, { "ffn_gate_up_exps", w4 },
-                { "ffn_down_exps", w4 } };
+    b2.encs = { { "blk.1.ffn_gate_up_exps.3.weight", e8 }, { "blk.1.ffn_gate_up_exps.7.weight", e8 },
+                { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
     add_q4_trunk_encs(b2, i8);
     RadBuildCtx ctx2 = q4_ctx(0, 1);
-    CHECK_EQ(qwen4exp_fp8::declare(&b2, &meta, &ctx2), RAD_E_DTYPE);
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b2, &meta, &ctx2), RAD_OK);
+    int gu2 = 0, dn2 = 0, ordered = 0;
+    for (const RecOp& o : b2.ops) {
+        if (o.op != "moe_gemm_q" && o.op != "moe_gemm_q_mod4") continue;
+        REQUIRE(!o.w.empty());
+        const RecWeight& w0 = b2.weights[(size_t)o.w[0] - 1];
+        if (w0.name.rfind("blk.1.", 0) != 0) continue;
+        const bool token = pstr(&o, "a_order") == "token";
+        (token ? gu2 : dn2) += 1;
+        if (pint(&o, "n_expert") != 2) continue;
+        CHECK_EQ(pstr(&o, "dtype"), std::string(token ? "i8a8h" : "w4a8i8h"));
+        CHECK_EQ(w0.d.dtype, (uint32_t)(token ? RAD_I8 : RAD_I4));
+    }
+    for (const RecWeight& w : b2.weights)
+        if (w.name.find("ffn_gate_inp.weight") != std::string::npos && !w.row_order.empty()) {
+            ++ordered;
+            check_rate_tail(w, { 3, 7 });
+        }
+    CHECK_EQ(gu2, 2);
+    CHECK_EQ(dn2, 2);
+    CHECK_EQ(ordered, 1);
+    /* A cohort of one is an odd count: the two tables a GEMM takes by parity are equal, so it is
+     * refused by name, with `ff_lo4` named as the way out. */
+    RadBuilder b3;
+    b3.encs = { { "blk.1.ffn_gate_up_exps.3.weight", e8 }, { "ffn_gate_up_exps", w4 },
+                { "ffn_down_exps", w4 } };
+    add_q4_trunk_encs(b3, i8);
+    RadBuildCtx ctx3 = q4_ctx(0, 1);
+    CHECK_EQ(qwen4exp_fp8::declare(&b3, &meta, &ctx3), RAD_E_INVAL);
 }
 
 /* --calib-dir over an int8 trunk records two inputs a layer from the codes its GEMMs read (the
