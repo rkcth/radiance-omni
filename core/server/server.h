@@ -129,6 +129,22 @@ struct Deps {
     };
     ControlVectorSwitch control_vector;
 
+    /* OMNI-ONLY: npack v1 Universal Ring Bus server bridge (per-request resolution + /admin/npacks). */
+    struct NpackSwitch {
+        std::function<bool()>        available;
+        std::function<std::string(bool include_paths)> list;
+        std::function<int(int mode, const std::vector<std::string>& names,
+                          const std::string& project_hint, uint32_t* out_mask,
+                          uint64_t* out_salt, std::string* err, uint64_t* out_gen)> resolve;
+        std::function<int(const std::string& name, const std::string& path,
+                          float weight, std::string* err)> mount;
+        std::function<int(const std::string& name, std::string* err)> unmount;
+        std::function<int(const std::string& mode_spec,
+                          const std::vector<std::string>& names,
+                          std::string* err)> set_default;
+    };
+    NpackSwitch npack;
+
     struct Handoff {
         std::string prefill_model;
         std::function<bool(const std::vector<int32_t>& prompt, int64_t* from, int64_t* to)> range;
@@ -567,6 +583,8 @@ private:
      * /admin/control-vectors list and upload, POST and DELETE /admin/control-vectors/:name
      * re-tune and delete. A change to a slot a request holds is a 409. */
     HttpResponse handle_control_vectors(const HttpRequest& req);
+    /* OMNI-ONLY: /admin/npacks list, hot-mount, default toggle, and unmount. */
+    HttpResponse handle_npacks(const HttpRequest& req);
     HttpResponse handle_session_release(const HttpRequest& req);
 
     HttpResponse error_response(const ApiError& e, const std::string& peer,

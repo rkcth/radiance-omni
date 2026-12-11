@@ -577,6 +577,15 @@ inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
         k.hash = eff_salt ^ 0x43455643ull;   /* "CVEC" */
         out->push_back(k);
     }
+    /* OMNI-ONLY: npack v1 Universal Ring Bus KV prefix-cache isolation. Independent of CVEC/LoRA
+     * so stock (npack_salt == 0) and Ring-injected requests never cross-contaminate KV blocks. */
+    if (r.npack_salt != 0) {
+        MMContentKey k;
+        k.tok_begin = 0;
+        k.tok_end = INT32_MAX;
+        k.hash = r.npack_salt ^ 0x4e504143ull;   /* "NPAC" */
+        out->push_back(k);
+    }
     if (!r.media) return;
     const mm::PromptMedia& pm = *r.media;
     for (const mm::RopeLayout::Run& run : pm.rope.runs) {

@@ -255,6 +255,14 @@ static const Flag g_flags[] = {
     { "--cognitive-softshield", "PATH", "opt-in HATS v2 on-policy cognitive-state 4-head soft-shield\n"
     "                                    binary (.bin, Q4CS0001) with EMA + hysteresis, or 'off'\n"
     "                                    to override a .hats manifest. Off by default (0% overhead)" },
+    { "--npack-socket",       "PATH",   "OMNI-ONLY: Universal Ring Bus socket binary (.nsock).\n"
+    "                                    Off by default (0% overhead, zero ops declared)" },
+    { "--npack-ring",         "SPEC",   "OMNI-ONLY: mount a .npack skill ring at startup as\n"
+    "                                    [NAME=]PATH (repeatable, up to 16 rings)" },
+    { "--npack-rings",        "LIST",   "OMNI-ONLY: comma-separated list of [NAME=]PATH rings to\n"
+    "                                    mount at startup" },
+    { "--npack-default",      "MODE",   "OMNI-ONLY: off (default) | auto | all | NAME[,NAME...]:\n"
+    "                                    default ring activation for requests omitting npack/npacks" },
     { "--loop-breaker",       "MODE",   "off (default) | on | c1: opt-in Zero-VRAM pure-CPU\n"
     "                                    <think>-scoped loop-breaker (C1 cycle + C2 hesitation\n"
     "                                    spiral; c1 runs C1 only). Off by default (0% overhead)" },
@@ -1348,6 +1356,45 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
             c->cognitive_softshield = v;
+        }
+        else if (S("--npack-socket")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (!*v) {
+                RAD_ERR("--npack-socket takes a non-empty file path");
+                return RAD_E_INVAL;
+            }
+            c->npack_socket = v;
+        }
+        else if (S("--npack-ring")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (!*v) {
+                RAD_ERR("--npack-ring takes a non-empty [NAME=]PATH");
+                return RAD_E_INVAL;
+            }
+            c->npack_rings.emplace_back(v);
+        }
+        else if (S("--npack-rings")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string list(v);
+            size_t pos = 0;
+            while (pos <= list.size()) {
+                const size_t comma = list.find(',', pos);
+                std::string item = (comma == std::string::npos)
+                                       ? list.substr(pos)
+                                       : list.substr(pos, comma - pos);
+                if (!item.empty()) c->npack_rings.push_back(std::move(item));
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+        }
+        else if (S("--npack-default")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (!*v) {
+                RAD_ERR("--npack-default takes off, auto, all, or ring names");
+                return RAD_E_INVAL;
+            }
+            c->npack_default = v;
+            c->npack_default_given = true;
         }
         else if (S("--loop-breaker")) {
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -2618,6 +2665,19 @@ const ShowRow kShow[] = {
           return or_none(c.multilingual_guard, "off"); } },
     { "--cognitive-softshield", [](const Config& c) {
           return or_none(c.cognitive_softshield, "off"); } },
+    { "--npack-socket",       [](const Config& c) {
+          return or_none(c.npack_socket, "off"); } },
+    { "--npack-ring",         [](const Config& c) {
+          if (c.npack_rings.empty()) return std::string("none");
+          std::string o;
+          for (const std::string& r : c.npack_rings) o += (o.empty() ? "" : ",") + r;
+          return o; } },
+    { "--npack-rings",        [](const Config& c) {
+          if (c.npack_rings.empty()) return std::string("none");
+          std::string o;
+          for (const std::string& r : c.npack_rings) o += (o.empty() ? "" : ",") + r;
+          return o; } },
+    { "--npack-default",      [](const Config& c) { return c.npack_default; } },
     { "--loop-breaker",       [](const Config& c) { return c.loop_breaker; } },
     { "--loop-breaker-c2-exit", [](const Config& c) { return onoff(c.loop_breaker_c2_exit); } },
     { "--deterministic",      [](const Config& c) { return onoff(c.deterministic); } },

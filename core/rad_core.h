@@ -1200,10 +1200,13 @@ struct Request {
      * manual overrides like ["refusal", "prose-spare", "custom"] never trigger CAST, while
      * ["refusal", "auto"] composes both. */
     bool                 use_cast = false;
-    /* OMNI-ONLY: npack v1 Universal Ring Bus per-request bitmasks & committed FlowGate cache.
-     * All zero by default (100% bit-exact stock model). */
-    uint32_t             npack_req_mask    = 0u;
-    uint32_t             npack_bypass_mask = 0u;
+    /* OMNI-ONLY: npack v1 Universal Ring Bus per-request bitmasks, KV salt, mount-generation pin
+     * & committed FlowGate cache. All zero by default (100% bit-exact stock model). */
+    bool                 npack_req_explicit = false;
+    uint32_t             npack_req_mask     = 0u;
+    uint32_t             npack_bypass_mask  = 0u;
+    uint64_t             npack_salt         = 0ull;
+    uint64_t             npack_gen          = 0ull;
     mutable int64_t      npack_flow_cached_pos  = 0;
     mutable uint64_t     npack_flow_cached_gen  = 0;
     mutable uint32_t     npack_flow_cached_ring = 0u;
@@ -1606,6 +1609,13 @@ struct Config {
      * binary (`Q4CS0001`, e.g. qwen4_cognitive_softshield_v1.bin). Empty (default) disables the
      * probe completely with 0% overhead and 100% bit-identical stock/v1.hats execution. */
     std::string cognitive_softshield;
+
+    /* OMNI-ONLY: npack v1 Universal Ring Bus startup socket, ring list, and default policy.
+     * Empty npack_socket (default) declares zero buffers/ops (100% bit-exact stock). */
+    std::string              npack_socket;
+    std::vector<std::string> npack_rings;
+    std::string              npack_default = "off";
+    bool                     npack_default_given = false;
 
     /* --loop-breaker MODE: opt-in Zero-VRAM Pure-CPU Loop-Breaker (`off` | `on` | `c1`).
      * Default `off` disables it completely (0% overhead, bit-identical stock). `on` enables

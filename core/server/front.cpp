@@ -1080,7 +1080,8 @@ bool Front::dashboard_read(const HttpRequest& q) {
     if (q.method != "GET") return false;
     const std::string p = path_canonical(q.path);
     return p == "/stats" || p == "/sessions" || p == "/graph" ||
-           p == "/server_info" || p == "/admin/control-vector" || p == "/admin/control-vectors";
+           p == "/server_info" || p == "/admin/control-vector" || p == "/admin/control-vectors" ||
+           p == "/admin/npacks";
 }
 
 std::optional<HttpResponse> Front::cold_loras(const std::string& model) {
@@ -1112,8 +1113,9 @@ std::optional<HttpResponse> Front::cold_loras(const std::string& model) {
  * open holds nothing of the caller's to change, and loading it to find that out would be paid for
  * nothing. An upload (POST on the collection) does bring it back. */
 static bool control_vector_change(const HttpRequest& q) {
+    const std::string p = path_canonical(q.path);
     return (q.method == "POST" || q.method == "DELETE") &&
-           path_canonical(q.path).starts_with("/admin/control-vectors/");
+           (p.starts_with("/admin/control-vectors/") || p.starts_with("/admin/npacks/"));
 }
 
 /* The routes Server::register_routes marks guarded are the ones whose handlers answer the local

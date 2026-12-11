@@ -120,6 +120,43 @@ void npack_unregister_runtime_view(int build_slot) {
     g_npack_reg[(size_t)build_slot] = nullptr;
 }
 
+bool npack_ring_name_ok(const std::string& name) {
+    if (name.empty() || name.size() > 63u) return false;
+    for (unsigned char c : name) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    if (name == "." || name == "..") return false;
+    std::string low = name;
+    for (char& c : low) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (low == "auto" || low == "all" || low == "none" || low == "off" ||
+        low == "on" || low == "true" || low == "false" || low == "default") {
+        return false;
+    }
+    return true;
+}
+
+std::string npack_default_ring_name_from_path(const std::string& path) {
+    size_t slash = path.find_last_of("/\\");
+    std::string stem = (slash == std::string::npos) ? path : path.substr(slash + 1u);
+    if (stem.size() > 6u && stem.compare(stem.size() - 6u, 6u, ".npack") == 0) {
+        stem.resize(stem.size() - 6u);
+    }
+    std::string out;
+    out.reserve(std::min<size_t>(stem.size(), 63u));
+    for (unsigned char c : stem) {
+        if (out.size() >= 63u) break;
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        out.push_back(ok ? static_cast<char>(c) : '_');
+    }
+    if (!npack_ring_name_ok(out)) return "ring";
+    return out;
+}
+
 /* ================================================================== Device memory helpers */
 
 bool NpackRuntime::alloc_buf(int device_id, size_t bytes, DevBuf* out, std::string* err) {
@@ -236,9 +273,16 @@ void NpackRuntime::clear() {
     ranks_.clear();
     card_last_seq_id_.clear();
     socket_file_.close();
-    socket_loaded_ = false;
+    socket_loaded_      = false;
+    cast_layers_locked_ = false;
+    socket_path_.clear();
+    socket_sha256_hex_.clear();
     model_arch_id_.clear();
     slot_layers_.clear();
+    default_mode_ = NpackDefaultMode::Off;
+    default_names_.clear();
+    default_req_mask_.store(0u, std::memory_order_release);
+    std::memset(bit_mounted_gen_, 0, sizeof(bit_mounted_gen_));
     d_core_ = d_ring_ = n_hc_ = n_slots_ = 0u;
 }
 
@@ -465,8 +509,11 @@ int NpackRuntime::load_socket(const std::string& nsock_path,
         cleanup_new();
         return RAD_E_FORMAT;
     }
-    socket_loaded_ = true;
-    model_arch_id_ = m.model_arch_id;
+    socket_loaded_      = true;
+    cast_layers_locked_ = false;
+    socket_path_        = nsock_path;
+    socket_sha256_hex_  = f.sha256_hex();
+    model_arch_id_      = m.model_arch_id;
     d_core_        = static_cast<uint32_t>(m.d_core);
     d_ring_        = static_cast<uint32_t>(m.d_ring);
     n_hc_          = static_cast<uint32_t>(m.n_hc);
@@ -478,6 +525,9 @@ int NpackRuntime::load_socket(const std::string& nsock_path,
     slot_layers_   = m.slot_layer_ids;
     ranks_         = std::move(new_ranks);
     card_last_seq_id_.assign(max_seqs_, 0ull);
+    default_mode_  = NpackDefaultMode::Off;
+    default_names_.clear();
+    std::memset(bit_mounted_gen_, 0, sizeof(bit_mounted_gen_));
     __atomic_store_n(&n_rings_active_val_, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&step_has_active_val_, 0u, __ATOMIC_RELEASE);
     default_req_mask_.store(0u, std::memory_order_release);
@@ -522,12 +572,13 @@ int NpackRuntime::mount_ring(const std::string& name,
         if (err) *err = "cannot mount ring before an .nsock socket is loaded";
         return RAD_E_STATE;
     }
-    if (name.empty()) {
-        if (err) *err = "ring name must not be empty";
+    if (!npack_ring_name_ok(name)) {
+        if (err) *err = "invalid ring name '" + name +
+                        "' (use 1..63 ASCII [a-zA-Z0-9._-], not a reserved keyword)";
         return RAD_E_INVAL;
     }
-    if (!std::isfinite(ring_weight) || ring_weight < 0.0f || ring_weight > 16.0f) {
-        if (err) *err = "ring_weight must be finite in [0, 16]";
+    if (!std::isfinite(ring_weight) || ring_weight <= 0.0f || ring_weight > 16.0f) {
+        if (err) *err = "ring_weight must be finite in (0, 16]";
         return RAD_E_INVAL;
     }
 
@@ -809,6 +860,16 @@ int NpackRuntime::mount_ring(const std::string& name,
             }
         }
         if (!found) {
+            if (cast_layers_locked_) {
+                free_ring_locked(&nr);
+                if (err) {
+                    *err = "hot-mounted ring '" + name + "' requires a CAST gate on layer " +
+                           std::to_string(nr.cast_layer) +
+                           " which was not declared at model startup; mount a ring using that "
+                           "CAST layer at startup";
+                }
+                return RAD_E_UNSUPPORTED;
+            }
             if (ranks_[0].cast_layers.size() >= RAD_NPACK_MAX_CAST_LAYERS) {
                 free_ring_locked(&nr);
                 if (err) *err = "exceeded RAD_NPACK_MAX_CAST_LAYERS distinct CAST gate layers";
@@ -875,6 +936,7 @@ int NpackRuntime::mount_ring(const std::string& name,
     }
 
     publish_cast_layers_locked();
+    bit_mounted_gen_[target_bit] = __atomic_load_n(&generation_val_, __ATOMIC_ACQUIRE);
     if (old_ring.occupied) {
         quiesce_devices_locked();
         free_ring_locked(&old_ring);
@@ -893,6 +955,7 @@ bool NpackRuntime::unmount_ring(const std::string& name) {
                 (void)sync_rank_tables_locked(nullptr);
                 return false;
             }
+            bit_mounted_gen_[i] = __atomic_load_n(&generation_val_, __ATOMIC_ACQUIRE);
             quiesce_devices_locked();
             free_ring_locked(&old_r);
             return true;
@@ -919,6 +982,10 @@ void NpackRuntime::unmount_all_rings() {
         }
         (void)sync_rank_tables_locked(nullptr);
         return;
+    }
+    const uint64_t gen_now = __atomic_load_n(&generation_val_, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < kRadNpackMaxRings; ++i) {
+        if (saved[i].occupied) bit_mounted_gen_[i] = gen_now;
     }
     quiesce_devices_locked();
     for (uint32_t i = 0; i < kRadNpackMaxRings; ++i) {
@@ -985,8 +1052,253 @@ int NpackRuntime::sync_rank_tables_locked(std::string* err) {
     }
 
     __atomic_store_n(&n_rings_active_val_, count_active, __ATOMIC_RELEASE);
+    recompute_default_mask_locked();
     __atomic_fetch_add(&generation_val_, 1ull, __ATOMIC_ACQ_REL);
     return RAD_OK;
+}
+
+void NpackRuntime::lock_declared_cast_layers() {
+    std::lock_guard<std::mutex> lk(mu_);
+    cast_layers_locked_ = true;
+}
+
+void NpackRuntime::recompute_default_mask_locked() {
+    uint32_t mask = 0u;
+    if (default_mode_ == NpackDefaultMode::AutoAll) {
+        for (uint32_t i = 0; i < kRadNpackMaxRings; ++i) {
+            if (rings_[i].occupied) mask |= (1u << i);
+        }
+    } else if (default_mode_ == NpackDefaultMode::Named) {
+        for (const std::string& nm : default_names_) {
+            for (uint32_t i = 0; i < kRadNpackMaxRings; ++i) {
+                if (rings_[i].occupied && rings_[i].name == nm) {
+                    mask |= (1u << i);
+                    break;
+                }
+            }
+        }
+    }
+    default_req_mask_.store(mask, std::memory_order_release);
+}
+
+int NpackRuntime::set_default_mode(NpackDefaultMode mode,
+                                   const std::vector<std::string>& names,
+                                   std::string* err) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!socket_loaded_) {
+        if (err) *err = "no npack socket loaded";
+        return RAD_E_STATE;
+    }
+    if (mode == NpackDefaultMode::Named) {
+        for (const std::string& nm : names) {
+            bool found = false;
+            for (uint32_t i = 0; i < kRadNpackMaxRings; ++i) {
+                if (rings_[i].occupied && rings_[i].name == nm) { found = true; break; }
+            }
+            if (!found) {
+                if (err) *err = "unknown npack ring '" + nm + "' in default list";
+                return RAD_E_NOTFOUND;
+            }
+        }
+        default_names_ = names;
+    } else {
+        default_names_.clear();
+    }
+    default_mode_ = mode;
+    recompute_default_mask_locked();
+    return RAD_OK;
+}
+
+NpackDefaultMode NpackRuntime::default_mode() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return default_mode_;
+}
+
+std::string NpackRuntime::default_mode_str() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (default_mode_ == NpackDefaultMode::AutoAll) return "auto";
+    if (default_mode_ == NpackDefaultMode::Named) {
+        std::string s;
+        for (const std::string& nm : default_names_) {
+            if (!s.empty()) s.push_back(',');
+            s += nm;
+        }
+        return s.empty() ? std::string("off") : s;
+    }
+    return "off";
+}
+
+uint64_t NpackRuntime::salt_for_mask_locked(uint32_t req_mask) const {
+    if (!socket_loaded_ || req_mask == 0u) return 0ull;
+    uint64_t h = 14695981039346656037ULL ^ 0x4E5041434B563101ULL;
+    auto mix_bytes = [&](const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= static_cast<uint64_t>(b[i]);
+            h *= 1099511628211ULL;
+        }
+    };
+    mix_bytes(socket_sha256_hex_.data(), socket_sha256_hex_.size());
+    bool any = false;
+    for (uint32_t b = 0; b < kRadNpackMaxRings; ++b) {
+        if ((req_mask & (1u << b)) == 0u || !rings_[b].occupied) continue;
+        any = true;
+        mix_bytes(&b, sizeof(b));
+        mix_bytes(rings_[b].sha256_hex.data(), rings_[b].sha256_hex.size());
+        uint32_t wbits = 0u;
+        std::memcpy(&wbits, &rings_[b].ring_weight, sizeof(wbits));
+        mix_bytes(&wbits, sizeof(wbits));
+    }
+    if (!any) return 0ull;
+    h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27; h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return h ? h : 1ull;
+}
+
+uint64_t NpackRuntime::salt_for_mask(uint32_t req_mask) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return salt_for_mask_locked(req_mask);
+}
+
+int NpackRuntime::resolve_request(int mode,
+                                  const std::vector<std::string>& names,
+                                  const std::string& project_hint,
+                                  uint32_t* out_mask,
+                                  uint64_t* out_salt,
+                                  std::string* err,
+                                  uint64_t* out_gen) const {
+    if (out_mask) *out_mask = 0u;
+    if (out_salt) *out_salt = 0ull;
+    if (out_gen)  *out_gen  = 0ull;
+    if (mode == 0) return RAD_OK;
+
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!socket_loaded_) {
+        if (mode > 0) {
+            if (err) *err = "this deployment has no npack socket loaded (--npack-socket)";
+            return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    }
+
+    uint32_t mask = 0u;
+    if (mode < 0) {
+        mask = default_req_mask_.load(std::memory_order_acquire);
+        /* Soft project hint (X-Radiance-Project): if caller did not explicitly choose npack(s),
+         * activate a mounted ring matching the project name without failing on unknown hints. */
+        if (!project_hint.empty()) {
+            for (uint32_t i = 0; i < kRadNpackMaxRings; ++i) {
+                if (rings_[i].occupied && rings_[i].name == project_hint) {
+                    mask |= (1u << i);
+                    break;
+                }
+            }
+        }
+    } else if (mode == 1) {
+        for (uint32_t i = 0; i < kRadNpackMaxRings; ++i) {
+            if (rings_[i].occupied) mask |= (1u << i);
+        }
+    } else {
+        for (const std::string& nm : names) {
+            bool matched = false;
+            for (uint32_t i = 0; i < kRadNpackMaxRings; ++i) {
+                if (rings_[i].occupied && rings_[i].name == nm) {
+                    mask |= (1u << i);
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                if (err) {
+                    *err = "unknown npack ring '" + nm + "'; GET /admin/npacks lists mounted rings";
+                }
+                return RAD_E_NOTFOUND;
+            }
+        }
+    }
+
+    if (out_mask) *out_mask = mask;
+    if (out_salt) *out_salt = salt_for_mask_locked(mask);
+    if (out_gen)  *out_gen  = mask ? __atomic_load_n(&generation_val_, __ATOMIC_ACQUIRE) : 0ull;
+    return RAD_OK;
+}
+
+void NpackRuntime::stamp_request_defaults(Request* r) const {
+    if (!r || r->npack_req_explicit) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    r->npack_req_explicit = true;
+    if (!socket_loaded_) {
+        r->npack_req_mask = 0u;
+        r->npack_salt     = 0ull;
+        r->npack_gen      = 0ull;
+        return;
+    }
+    uint32_t mounted = 0u;
+    for (uint32_t i = 0; i < kRadNpackMaxRings; ++i) {
+        if (rings_[i].occupied) mounted |= (1u << i);
+    }
+    const uint32_t eff = (r->npack_req_mask ? r->npack_req_mask
+                                            : default_req_mask_.load(std::memory_order_acquire)) &
+                         mounted;
+    r->npack_req_mask = eff;
+    r->npack_salt     = salt_for_mask_locked(eff);
+    r->npack_gen      = eff ? __atomic_load_n(&generation_val_, __ATOMIC_ACQUIRE) : 0ull;
+}
+
+std::string NpackRuntime::list_json(bool include_paths) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    Json o = Json::object();
+    o["loaded"]         = socket_loaded_;
+    o["d_core"]         = d_core_;
+    o["d_ring"]         = d_ring_;
+    o["n_hc"]           = n_hc_;
+    o["n_slots"]        = n_slots_;
+    o["max_seqs"]       = max_seqs_;
+    o["max_rings"]      = kRadNpackMaxRings;
+    o["generation"]     = __atomic_load_n(&generation_val_, __ATOMIC_ACQUIRE);
+    o["default_mask"]   = default_req_mask_.load(std::memory_order_acquire);
+    o["norm_cap_rho"]   = norm_cap_rho_;
+    o["bus_norm_cap"]   = bus_norm_cap_;
+    if (socket_loaded_) {
+        o["socket_sha256"] = socket_sha256_hex_;
+        if (include_paths && !socket_path_.empty()) o["socket_path"] = socket_path_;
+    }
+    if (default_mode_ == NpackDefaultMode::AutoAll) {
+        o["default_mode"] = "auto";
+    } else if (default_mode_ == NpackDefaultMode::Named) {
+        o["default_mode"] = "named";
+        o["default_rings"] = default_names_;
+    } else {
+        o["default_mode"] = "off";
+    }
+    Json cast_arr = Json::array();
+    if (!ranks_.empty()) {
+        for (const auto& cl : ranks_[0].cast_layers) cast_arr.push_back(cl.layer_idx);
+    }
+    o["declared_cast_layers"] = std::move(cast_arr);
+
+    Json rings = Json::array();
+    for (uint32_t i = 0; i < kRadNpackMaxRings; ++i) {
+        if (!rings_[i].occupied) continue;
+        Json r = Json::object();
+        r["name"]         = rings_[i].name;
+        r["bit"]          = i;
+        r["sha256"]       = rings_[i].sha256_hex;
+        r["weight"]       = rings_[i].ring_weight;
+        r["has_engram"]   = rings_[i].has_engram;
+        r["has_kvmem"]    = rings_[i].has_kvmem;
+        r["has_cast"]     = rings_[i].has_cast;
+        r["has_flowgate"] = rings_[i].has_flowgate;
+        if (rings_[i].has_cast) {
+            r["cast_layer"] = rings_[i].cast_layer;
+            r["cast_tau"]   = rings_[i].cast_tau;
+        }
+        if (include_paths && !rings_[i].path.empty()) r["path"] = rings_[i].path;
+        rings.push_back(std::move(r));
+    }
+    o["rings"] = std::move(rings);
+    return o.dump();
 }
 
 void NpackRuntime::init_views_locked() {
@@ -1188,7 +1500,9 @@ bool NpackRuntime::has_active_in_plan(const StepPlan& plan) const {
     const uint32_t def_mask = default_req_mask_.load(std::memory_order_acquire);
     for (const StepEntry& e : plan.e) {
         if (!e.req) continue;
-        const uint32_t eff = e.req->npack_req_mask ? e.req->npack_req_mask : def_mask;
+        const uint32_t eff = e.req->npack_req_explicit
+                                 ? e.req->npack_req_mask
+                                 : (e.req->npack_req_mask ? e.req->npack_req_mask : def_mask);
         if (eff != 0u) return true;
     }
     return false;
@@ -1226,12 +1540,26 @@ int NpackRuntime::derive_on_rows(const DeriveInput& in, int32_t* out, int64_t ca
     }
 
     const uint32_t def_mask = default_req_mask_.load(std::memory_order_acquire);
+    auto live_req_mask = [&](const Request& req) -> uint32_t {
+        const uint32_t raw = req.npack_req_explicit
+                                 ? req.npack_req_mask
+                                 : (req.npack_req_mask ? req.npack_req_mask : def_mask);
+        uint32_t m = raw & mounted_mask;
+        if (req.npack_gen != 0ull) {
+            for (uint32_t b = 0; b < kRadNpackMaxRings; ++b) {
+                if ((m & (1u << b)) != 0u && bit_mounted_gen_[b] > req.npack_gen) {
+                    m &= ~(1u << b);
+                }
+            }
+        }
+        return m;
+    };
+
     bool any_seq_active = false;
     for (int64_t si = 0; si < in.n_seq; ++si) {
         const StepEntry& e = in.plan->e[(size_t)si];
         if (!e.req || e.card < 0 || static_cast<uint32_t>(e.card) >= max_seqs_) continue;
-        const uint32_t raw_req = e.req->npack_req_mask ? e.req->npack_req_mask : def_mask;
-        if ((raw_req & mounted_mask) != 0u) { any_seq_active = true; break; }
+        if (live_req_mask(*e.req) != 0u) { any_seq_active = true; break; }
     }
     if (!any_seq_active) {
         __atomic_store_n(&step_has_active_val_, 0u, __ATOMIC_RELEASE);
@@ -1248,8 +1576,7 @@ int NpackRuntime::derive_on_rows(const DeriveInput& in, int32_t* out, int64_t ca
         const Request* r   = e.req;
         if (!r || e.card < 0 || static_cast<uint32_t>(e.card) >= max_seqs_) continue;
 
-        const uint32_t raw_req  = r->npack_req_mask ? r->npack_req_mask : def_mask;
-        const uint32_t req_mask = raw_req & mounted_mask;
+        const uint32_t req_mask = live_req_mask(*r);
         if (req_mask == 0u) continue;
         const uint32_t bypass_mask = (r->npack_bypass_mask | (req_mask & no_cast_mask)) & req_mask;
 
@@ -1386,7 +1713,17 @@ int NpackRuntime::derive_probe_keys(const DeriveInput& in, int32_t* out, int64_t
     for (int64_t si = 0; si < in.n_seq; ++si) {
         const StepEntry& e = in.plan->e[(size_t)si];
         const Request* r   = e.req;
-        const uint32_t raw_req = (r && r->npack_req_mask) ? r->npack_req_mask : def_mask;
+        uint32_t raw_req = !r ? 0u
+                              : (r->npack_req_explicit
+                                     ? r->npack_req_mask
+                                     : (r->npack_req_mask ? r->npack_req_mask : def_mask));
+        if (r && r->npack_gen != 0ull) {
+            for (uint32_t b = 0; b < kRadNpackMaxRings; ++b) {
+                if ((raw_req & (1u << b)) != 0u && bit_mounted_gen_[b] > r->npack_gen) {
+                    raw_req &= ~(1u << b);
+                }
+            }
+        }
         if (!r || (raw_req & engram_mask) == 0u) continue;
 
         const int64_t b   = in.cu_seqlens[si];

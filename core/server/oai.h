@@ -121,6 +121,14 @@ struct OaiRequest {
     std::string     control_vector_name;
     std::string     control_vector_name2;
     std::string     control_vector_name3;
+    /* OMNI-ONLY: npack v1 Universal Ring Bus per-request selector.
+     *   npack_mode: -1 = omitted (deployment default + soft X-Radiance-Project match),
+     *                0 = explicitly disabled ("npack": false/"off"/"none" or "npacks": []),
+     *                1 = auto/all mounted rings ("npack": true/"auto"/"all"),
+     *                2 = explicit ring names in `npack_names` ("npacks": [...] or "npack": "<name>"). */
+    int                      npack_mode = -1;
+    std::vector<std::string> npack_names;
+    std::string              npack_project; /* sanitized X-Radiance-Project header (optional) */
     int32_t         max_tokens = 0;
     std::vector<std::string> stop;
     /* How many of `stop` the client sent; the rest are the chat format's end-of-turn markers.

@@ -3115,7 +3115,23 @@ int Engine::declare() {
     /* OMNI-ONLY: optional opt-in npack v1 Universal Ring Socket + Rings bringup via env vars
      * (RADIANCE_NPACK_SOCKET, RADIANCE_NPACK_RINGS, RADIANCE_NPACK_DEFAULT_ON). Completely inert
      * when RADIANCE_NPACK_SOCKET is unset (0 bytes allocated, 0 ops declared, bit-exact stock). */
-    if (const char* sock_env = std::getenv("RADIANCE_NPACK_SOCKET"); sock_env && *sock_env) {
+    /* OMNI-ONLY: Universal Ring Bus (npack v1) bringup from CLI/YAML (--npack-socket,
+     * --npack-ring/--npack-rings, --npack-default) with legacy env-var fallback. */
+    std::string npack_sock_path = cfg_.npack_socket;
+    if (npack_sock_path.empty()) {
+        if (const char* sock_env = std::getenv("RADIANCE_NPACK_SOCKET"); sock_env && *sock_env) {
+            npack_sock_path = sock_env;
+        }
+    }
+    if (npack_sock_path.empty()) {
+        if (!cfg_.npack_rings.empty() ||
+            (cfg_.npack_default_given && cfg_.npack_default != "off" &&
+             cfg_.npack_default != "none" && cfg_.npack_default != "false")) {
+            RAD_ERR("npack: --npack-ring/--npack-rings/--npack-default require --npack-socket");
+            return RAD_E_INVAL;
+        }
+    }
+    if (!npack_sock_path.empty()) {
         std::vector<NpackRankTarget> targets;
         targets.reserve(ranks_.size());
         for (size_t ri = 0; ri < ranks_.size(); ++ri) {
@@ -3127,11 +3143,11 @@ int Engine::declare() {
         std::string nerr;
         const std::string arch = meta_.arch_id ? meta_.arch_id : "";
         const int64_t n_hc = model_hc_streams(meta_);
-        const int rc_sk = npack_rt_.load_socket(sock_env, arch, meta_.n_embd, n_hc,
+        const int rc_sk = npack_rt_.load_socket(npack_sock_path, arch, meta_.n_embd, n_hc,
                                                 meta_.n_layers, targets, (uint32_t)kCastMaxSeqSlots,
                                                 &nerr);
         if (rc_sk != RAD_OK) {
-            RAD_ERR("npack: failed to load RADIANCE_NPACK_SOCKET '%s': %s", sock_env, nerr.c_str());
+            RAD_ERR("npack: failed to load socket '%s': %s", npack_sock_path.c_str(), nerr.c_str());
             return rc_sk;
         }
         npack_rt_.set_quiesce_fn([this]() { (void)drain_streams(); });
@@ -3140,46 +3156,87 @@ int Engine::declare() {
         } else {
             RAD_WARN("npack: vocab not ready during declare(); Engram/FlowGate derivations will remain inert");
         }
-        if (const char* rings_env = std::getenv("RADIANCE_NPACK_RINGS"); rings_env && *rings_env) {
-            std::string list(rings_env);
-            size_t pos = 0;
-            int idx = 0;
-            while (pos <= list.size()) {
-                size_t comma = list.find(',', pos);
-                std::string item = (comma == std::string::npos)
-                                       ? list.substr(pos)
-                                       : list.substr(pos, comma - pos);
-                if (!item.empty()) {
-                    std::string rname = "ring" + std::to_string(idx);
-                    std::string rpath = item;
-                    const size_t eq = item.find('=');
-                    if (eq != std::string::npos && eq > 0 && eq + 1 < item.size()) {
-                        rname = item.substr(0, eq);
-                        rpath = item.substr(eq + 1);
-                    }
-                    const int rc_rg = npack_rt_.mount_ring(rname, rpath, 1.0f, &nerr);
-                    if (rc_rg != RAD_OK) {
-                        RAD_ERR("npack: failed to mount ring '%s' (%s): %s",
-                                rname.c_str(), rpath.c_str(), nerr.c_str());
-                        npack_rt_.clear();
-                        return rc_rg;
-                    }
-                    ++idx;
+        std::vector<std::string> ring_specs = cfg_.npack_rings;
+        if (ring_specs.empty()) {
+            if (const char* rings_env = std::getenv("RADIANCE_NPACK_RINGS"); rings_env && *rings_env) {
+                std::string list(rings_env);
+                size_t pos = 0;
+                while (pos <= list.size()) {
+                    const size_t comma = list.find(',', pos);
+                    std::string item = (comma == std::string::npos)
+                                           ? list.substr(pos)
+                                           : list.substr(pos, comma - pos);
+                    if (!item.empty()) ring_specs.push_back(std::move(item));
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1;
                 }
+            }
+        }
+        std::vector<std::string> seen_ring_names;
+        for (const std::string& item : ring_specs) {
+            std::string rname;
+            std::string rpath = item;
+            const size_t eq = item.find('=');
+            if (eq != std::string::npos && eq > 0 && eq + 1 < item.size()) {
+                rname = item.substr(0, eq);
+                rpath = item.substr(eq + 1);
+            } else {
+                rname = npack_default_ring_name_from_path(rpath);
+            }
+            if (std::find(seen_ring_names.begin(), seen_ring_names.end(), rname) !=
+                seen_ring_names.end()) {
+                RAD_ERR("npack: duplicate startup ring name '%s' (%s); disambiguate with NAME=PATH",
+                        rname.c_str(), rpath.c_str());
+                npack_rt_.clear();
+                return RAD_E_INVAL;
+            }
+            seen_ring_names.push_back(rname);
+            const int rc_rg = npack_rt_.mount_ring(rname, rpath, 1.0f, &nerr);
+            if (rc_rg != RAD_OK) {
+                RAD_ERR("npack: failed to mount ring '%s' (%s): %s",
+                        rname.c_str(), rpath.c_str(), nerr.c_str());
+                npack_rt_.clear();
+                return rc_rg;
+            }
+        }
+        std::string def_spec = cfg_.npack_default;
+        if (!cfg_.npack_default_given) {
+            if (const char* def_env = std::getenv("RADIANCE_NPACK_DEFAULT_ON");
+                def_env && *def_env && std::strcmp(def_env, "0") != 0) {
+                def_spec = "auto";
+            }
+        }
+        if (def_spec == "off" || def_spec == "none" || def_spec == "false") {
+            (void)npack_rt_.set_default_mode(NpackDefaultMode::Off, {}, &nerr);
+        } else if (def_spec == "auto" || def_spec == "all" || def_spec == "on" || def_spec == "true") {
+            (void)npack_rt_.set_default_mode(NpackDefaultMode::AutoAll, {}, &nerr);
+        } else {
+            std::vector<std::string> dnames;
+            size_t pos = 0;
+            while (pos <= def_spec.size()) {
+                const size_t comma = def_spec.find(',', pos);
+                std::string nm = (comma == std::string::npos)
+                                     ? def_spec.substr(pos)
+                                     : def_spec.substr(pos, comma - pos);
+                if (!nm.empty()) dnames.push_back(std::move(nm));
                 if (comma == std::string::npos) break;
                 pos = comma + 1;
             }
+            const int rc_def = npack_rt_.set_default_mode(NpackDefaultMode::Named, dnames, &nerr);
+            if (rc_def != RAD_OK) {
+                RAD_ERR("npack: invalid --npack-default '%s': %s", def_spec.c_str(), nerr.c_str());
+                npack_rt_.clear();
+                return RAD_E_INVAL;
+            }
         }
-        if (const char* def_env = std::getenv("RADIANCE_NPACK_DEFAULT_ON");
-            def_env && *def_env && std::strcmp(def_env, "0") != 0) {
-            npack_rt_.set_default_req_mask(npack_rt_.all_mounted_mask());
-        }
-        RAD_INFO("npack: mounted socket '%s' (d_core=%u d_ring=%u hc=%u slots=%u rings=%u default_mask=0x%x)",
-                 sock_env, npack_rt_.d_core(), npack_rt_.d_ring(), npack_rt_.n_hc(),
-                 npack_rt_.n_slots(), npack_rt_.n_rings_active(), npack_rt_.default_req_mask());
+        RAD_INFO("npack: mounted socket '%s' (d_core=%u d_ring=%u hc=%u slots=%u rings=%u default=%s mask=0x%x)",
+                 npack_sock_path.c_str(), npack_rt_.d_core(), npack_rt_.d_ring(), npack_rt_.n_hc(),
+                 npack_rt_.n_slots(), npack_rt_.n_rings_active(),
+                 npack_rt_.default_mode_str().c_str(), npack_rt_.default_req_mask());
     }
 
     run_declare_pass(true);
+    if (npack_rt_.socket_loaded()) npack_rt_.lock_declared_cast_layers();
 
     /* Post-declare safety net for standalone grammar-jump verify windows: if a third-party or
      * future embedding/pass-driven plugin declared `pooled_buf` / pass-driven mode, or an arch

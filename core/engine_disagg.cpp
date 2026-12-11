@@ -890,9 +890,10 @@ void Engine::handoff_import(const Request& req) {
                  "%s/card staging)", ranks_.size(),
                  humanb(p.p2p_arena->cap_bytes_per_card()).c_str());
     }
-    /* P1 fix: never import unsteered plain-text parcels for CAST/steered requests. */
+    /* P1 fix: never import unsteered plain-text parcels for CAST/steered/npack requests. */
     if (req.lora_uid != 0 || req.media || req.sp.use_control_vector ||
-        req.use_cast || req.cvec_salt != 0) return;
+        req.use_cast || req.cvec_salt != 0 ||
+        req.npack_req_mask != 0 || req.npack_salt != 0) return;
     const int64_t n = p.end_entry(), e0 = p.first_entry();
     const int64_t tail_e0 = p.p2p_streaming ? p.tail_first_entry : e0;
     if (n <= 0 || p.n_tokens != n * pc.block_size() || p.n_tokens >= (int64_t)req.prompt.size())

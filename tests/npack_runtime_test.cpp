@@ -11,6 +11,8 @@
 #include "npack_runtime.h"
 #include "rad_core.h"
 #include "sched/derive.h"
+#include "server/oai.h"
+#include "util/json.h"
 
 #include <cmath>
 #include <cstdint>
@@ -524,6 +526,199 @@ TEST(npack_runtime_ergo_hardening_regressions) {
     rt1.clear();
     CHECK(rad_get_npack_runtime(10) == nullptr);
     CHECK(rad_get_npack_runtime(11) == nullptr);
+}
+
+TEST(npack_pr4_api_salt_default_and_cast_lock) {
+    /* 1. Ring name validation and path stem derivation. */
+    CHECK(npack_ring_name_ok("nimblenewt"));
+    CHECK(npack_ring_name_ok("coding-core_v1.2"));
+    CHECK(!npack_ring_name_ok(""));
+    CHECK(!npack_ring_name_ok("auto"));
+    CHECK(!npack_ring_name_ok("ALL"));
+    CHECK(!npack_ring_name_ok("off"));
+    CHECK(!npack_ring_name_ok("none"));
+    CHECK(!npack_ring_name_ok("default"));
+    CHECK(!npack_ring_name_ok("../escape"));
+    CHECK(!npack_ring_name_ok("has space"));
+    CHECK(!npack_ring_name_ok(std::string(64, 'a')));
+    CHECK_EQ(npack_default_ring_name_from_path("/a/b/nimblenewt_v2.npack"), "nimblenewt_v2");
+    CHECK_EQ(npack_default_ring_name_from_path("auto.npack"), "ring");
+
+    /* 2. Mount fixture rings, test default modes, KV-salt isolation, atomic resolve_request,
+     * explicit-off override of AutoAll, and lock_declared_cast_layers(). */
+    const std::string_view parts[2] = { "PLAN", "." };
+    const uint64_t key_plan = npack_hash_lexeme_ngram(parts, 2, 0);
+    TempFixture fx;
+    CHECK(fx.build(key_plan));
+    NpackRuntime rt;
+    std::string err;
+    std::vector<NpackRankTarget> t = { NpackRankTarget{-1, 14} };
+    CHECK_EQ(rt.load_socket(fx.nsock_path, "qwen4exp", TempFixture::kDCore, TempFixture::kHc, 40,
+                            t, 16, &err), RAD_OK);
+    CHECK_EQ(rt.mount_ring("ring-a", fx.npack_path, 1.0f, &err), RAD_OK);
+    CHECK_EQ(rt.mount_ring("ring-b", fx.npack_path, 0.5f, &err), RAD_OK);
+
+    /* Reject invalid ring names and non-positive/NaN weights. */
+    CHECK_EQ(rt.mount_ring("auto", fx.npack_path, 1.0f, &err), RAD_E_INVAL);
+    CHECK_EQ(rt.mount_ring("ring-c", fx.npack_path, 0.0f, &err), RAD_E_INVAL);
+    CHECK_EQ(rt.mount_ring("ring-c", fx.npack_path, -1.0f, &err), RAD_E_INVAL);
+
+    /* KV-salt isolation: stock(0)==0, distinct non-zero salts for A, B, A+B, and weight change. */
+    const uint64_t s0  = rt.salt_for_mask(0u);
+    const uint64_t sa  = rt.salt_for_mask(1u);
+    const uint64_t sb  = rt.salt_for_mask(2u);
+    const uint64_t sab = rt.salt_for_mask(3u);
+    CHECK_EQ(s0, 0ull);
+    CHECK(sa != 0ull && sb != 0ull && sab != 0ull);
+    CHECK(sa != sb && sa != sab && sb != sab);
+
+    /* Default mode AutoAll + Named + Off, plus atomic resolve_request(). */
+    CHECK_EQ(rt.set_default_mode(NpackDefaultMode::AutoAll, {}, &err), RAD_OK);
+    CHECK_EQ(rt.default_req_mask(), 3u);
+    CHECK_EQ(rt.default_mode_str(), "auto");
+
+    uint32_t m = 0u; uint64_t s = 0ull;
+    CHECK_EQ(rt.resolve_request(-1, {}, "", &m, &s, &err), RAD_OK);
+    CHECK_EQ(m, 3u); CHECK_EQ(s, sab);
+
+    /* Explicit off ("npack": false) MUST override AutoAll default! */
+    CHECK_EQ(rt.resolve_request(0, {}, "ring-a", &m, &s, &err), RAD_OK);
+    CHECK_EQ(m, 0u); CHECK_EQ(s, 0ull);
+
+    /* Verify derive_on_rows honors npack_req_explicit=true with mask=0 under AutoAll! */
+    Request r_off{};
+    r_off.id = 9101;
+    r_off.prompt = { 0, 1 };
+    r_off.npack_req_explicit = true;
+    r_off.npack_req_mask = 0u;
+    StepPlan p_off{};
+    p_off.n_tok = 2;
+    StepEntry eo{}; eo.req = &r_off; eo.seq = 9101; eo.card = 0; eo.is_prefill = true; eo.n_tokens = 2;
+    p_off.e = { eo };
+    const int32_t cu[2] = { 0, 2 }, pos[2] = { 0, 1 }, tok[2] = { 0, 1 };
+    DeriveInput in_off{};
+    in_off.plan = &p_off; in_off.cu_seqlens = cu; in_off.positions = pos; in_off.token_ids = tok;
+    in_off.n_tok = 2; in_off.n_seq = 1; in_off.npack_rt = &rt;
+    std::vector<int32_t> on_off(4, 0);
+    int64_t n_off = 0;
+    CHECK(!rt.has_active_in_plan(p_off));
+    CHECK_EQ(rt.derive_on_rows(in_off, on_off.data(), 4, &n_off), RAD_OK);
+    CHECK_EQ(__atomic_load_n(rt.rank_view(0)->step_active_host, __ATOMIC_ACQUIRE), 0u);
+
+    /* Switch default to Off, verify soft X-Radiance-Project hint activates matching ring, ignores unknown. */
+    CHECK_EQ(rt.set_default_mode(NpackDefaultMode::Off, {}, &err), RAD_OK);
+    CHECK_EQ(rt.resolve_request(-1, {}, "ring-b", &m, &s, &err), RAD_OK);
+    CHECK_EQ(m, 2u); CHECK_EQ(s, sb);
+    CHECK_EQ(rt.resolve_request(-1, {}, "unknown-project-name", &m, &s, &err), RAD_OK);
+    CHECK_EQ(m, 0u); CHECK_EQ(s, 0ull);
+
+    /* Explicit named list errors cleanly on unknown ring. */
+    CHECK_EQ(rt.resolve_request(2, {"ring-a"}, "", &m, &s, &err), RAD_OK);
+    CHECK_EQ(m, 1u); CHECK_EQ(s, sa);
+    CHECK_EQ(rt.resolve_request(2, {"nonexistent"}, "", &m, &s, &err), RAD_E_NOTFOUND);
+
+    /* Lock declared CAST layers: remounting same CAST layer succeeds; new undeclared CAST layer rejected! */
+    rt.lock_declared_cast_layers();
+    uint32_t m_pre = 0u; uint64_t s_pre = 0ull, gen_pre = 0ull;
+    CHECK_EQ(rt.resolve_request(2, {"ring-a"}, "", &m_pre, &s_pre, &err, &gen_pre), RAD_OK);
+    CHECK(gen_pre > 0ull);
+    CHECK_EQ(rt.mount_ring("ring-a", fx.npack_path, 1.25f, &err), RAD_OK);
+    const uint64_t sa2 = rt.salt_for_mask(1u);
+    CHECK(sa2 != 0ull && sa2 != sa); /* weight change invalidates KV prefix salt! */
+
+    /* Ergo P1 regression: an in-flight Request pinned to `gen_pre` before bit 0 was replaced MUST
+     * NOT silently execute the replacement ring at bit 0! */
+    {
+        Request r_stale{};
+        r_stale.id = 9102;
+        r_stale.prompt = { 0, 1 };
+        r_stale.npack_req_explicit = true;
+        r_stale.npack_req_mask = m_pre;
+        r_stale.npack_salt = s_pre;
+        r_stale.npack_gen = gen_pre;
+        StepPlan p_st{};
+        p_st.n_tok = 2;
+        StepEntry es{}; es.req = &r_stale; es.seq = 9102; es.card = 1; es.is_prefill = true; es.n_tokens = 2;
+        p_st.e = { es };
+        DeriveInput in_st{};
+        in_st.plan = &p_st; in_st.cu_seqlens = cu; in_st.positions = pos; in_st.token_ids = tok;
+        in_st.n_tok = 2; in_st.n_seq = 1; in_st.npack_rt = &rt;
+        std::vector<int32_t> on_st(4, -1);
+        int64_t n_st = 0;
+        CHECK_EQ(rt.derive_on_rows(in_st, on_st.data(), 4, &n_st), RAD_OK);
+        CHECK_EQ(__atomic_load_n(rt.rank_view(0)->step_active_host, __ATOMIC_ACQUIRE), 0u);
+    }
+
+    /* Ergo P1 regression: stamp_request_defaults() stamps salt + gen onto internal requests. */
+    {
+        CHECK_EQ(rt.set_default_mode(NpackDefaultMode::AutoAll, {}, &err), RAD_OK);
+        Request r_int{};
+        rt.stamp_request_defaults(&r_int);
+        CHECK(r_int.npack_req_explicit);
+        CHECK_EQ(r_int.npack_req_mask, 3u);
+        CHECK(r_int.npack_salt != 0ull);
+        CHECK(r_int.npack_gen > 0ull);
+        CHECK_EQ(rt.set_default_mode(NpackDefaultMode::Off, {}, &err), RAD_OK);
+    }
+
+    /* Build a copy of fx.npack with CAST gate on undeclared layer 7 -> must fail RAD_E_UNSUPPORTED. */
+    {
+        NpackFile orig;
+        CHECK_EQ(orig.open(fx.npack_path, NpackKind::Npk1, true, true, &err), RAD_OK);
+        Json mj = orig.manifest();
+        mj["cast_gate"]["gate_layer"] = 7;
+        std::vector<NpackTensorWrite> wts;
+        for (const auto& tv : orig.tensors()) {
+            NpackTensorWrite wt{};
+            wt.name = tv.name; wt.dtype = tv.dtype; wt.flags = tv.flags;
+            for (uint32_t d = 0; d < tv.ndim; ++d) wt.shape.push_back(tv.shape[d]);
+            wt.data = tv.data; wt.byte_size = tv.byte_size;
+            wts.push_back(std::move(wt));
+        }
+        const std::string alt_path = fx.npack_path + ".alt_cast7";
+        CHECK_EQ(npack_write_file(alt_path, NpackKind::Npk1, mj, wts, orig.flags(), 1u, 1u, &err),
+                 RAD_OK);
+        CHECK_EQ(rt.mount_ring("ring-bad-cast", alt_path, 1.0f, &err), RAD_E_UNSUPPORTED);
+        std::error_code ec;
+        std::filesystem::remove(alt_path, ec);
+    }
+
+    /* Admin list_json schema & include_paths=false redaction. */
+    const Json j_adm = Json::parse(rt.list_json(true));
+    CHECK(j_adm["loaded"].get<bool>());
+    CHECK(j_adm.contains("socket_path"));
+    CHECK_EQ(j_adm["rings"].size(), 2u);
+    const Json j_pub = Json::parse(rt.list_json(false));
+    CHECK(!j_pub.contains("socket_path"));
+    CHECK(!j_pub["rings"][0].contains("path"));
+
+    rt.clear();
+}
+
+TEST(npack_pr4_oai_request_parsing) {
+    server::ApiError err;
+    /* precheck_request must accept npack & npacks in all supported NimbleNewt shapes and reject conflicts. */
+    CHECK_EQ(server::precheck_request(
+        R"({"model":"qwen4","messages":[{"role":"user","content":"hi"}],"npacks":["coding-core","nimblenewt"]})",
+        server::Endpoint::Chat, false, &err), RAD_OK);
+    CHECK_EQ(server::precheck_request(
+        R"({"model":"qwen4","messages":[{"role":"user","content":"hi"}],"npack":"auto"})",
+        server::Endpoint::Chat, false, &err), RAD_OK);
+    CHECK_EQ(server::precheck_request(
+        R"({"model":"qwen4","messages":[{"role":"user","content":"hi"}],"npack":false})",
+        server::Endpoint::Chat, false, &err), RAD_OK);
+    CHECK_EQ(server::precheck_request(
+        R"({"model":"qwen4","messages":[{"role":"user","content":"hi"}],"npacks":[]})",
+        server::Endpoint::Chat, false, &err), RAD_OK);
+    CHECK_EQ(server::precheck_request(
+        R"({"model":"qwen4","messages":[{"role":"user","content":"hi"}],"npack":false,"npacks":["nimblenewt"]})",
+        server::Endpoint::Chat, false, &err), RAD_E_INVAL);
+    CHECK_EQ(server::precheck_request(
+        R"({"model":"qwen4","messages":[{"role":"user","content":"hi"}],"npack":123})",
+        server::Endpoint::Chat, false, &err), RAD_E_INVAL);
+    CHECK_EQ(server::precheck_request(
+        R"({"model":"qwen4","messages":[{"role":"user","content":"hi"}],"npacks":[""]})",
+        server::Endpoint::Chat, false, &err), RAD_E_INVAL);
 }
 
 RAD_TEST_MAIN()
