@@ -265,6 +265,8 @@ TEST(a_chained_launch_reads_its_own_arguments_after_the_ring_has_lapped) {
  * packets unacquired and with the packet processor's acquire on them. */
 TEST(a_copy_issued_after_a_pause_finds_the_record_written_for_it) {
     if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("the AQL backend's argument ring");
+    if (rad::aql::chain_env_off()) SKIP("chaining disabled by RADIANCE_AQL_CHAIN=0");
+    if (const char* why = rad::aql::chain_blocked_why()) SKIP("%s", why);
     const unsigned lap = 4096 + 64, words = 8192;
     const int64_t bytes = 256 * 1024;
     for (int card = 0; card < rad_dev_count(); ++card) {
