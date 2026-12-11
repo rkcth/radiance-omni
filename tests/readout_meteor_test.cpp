@@ -79,4 +79,21 @@ TEST(meteor_reads_text_only) {
     CHECK(text(r.questions[0]).find("State:\n[{\"type\": \"image_url\"") != std::string::npos);
 }
 
+/* Decision 3.0 (d3) is registered and shares Meteor's exact prompt and answer format. */
+TEST(d3_shares_meteor_prompt_and_answer_format) {
+    ReadoutRequest rd3;
+    ApiError e;
+    REQUIRE_EQ(parse(kRequest, settings("d3"), &rd3, &e), RAD_OK);
+    CHECK(text(*find(rd3, "refund")).find("Does the customer ask for money back?\n\nOptions:\n"
+                                          "A: No / false\nB: Asks for a refund") != std::string::npos);
+    ReadoutRequest rd3_bad;
+    CHECK_EQ(parse(R"({"state": "x", "images": ["data:,"], "questions": {"q": {"type": "noul"}}})",
+                   settings("d3"), &rd3_bad, &e), RAD_E_UNSUPPORTED);
+    std::vector<float> row(255, 0.0f);
+    row[1] = std::log(3.0f);
+    json a;
+    REQUIRE_EQ(readout_answer(*find(rd3, "refund"), row, settings("d3"), &a, &e), RAD_OK);
+    CHECK(std::fabs(a["noul"].get<double>() - 0.75) < 1e-6);
+}
+
 RAD_TEST_MAIN()

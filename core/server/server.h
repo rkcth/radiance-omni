@@ -174,6 +174,9 @@ struct ServerOptions {
     /* readout: the template, temperature and answer codes from the container header
      * (decision.readout.*, written by rad-convert from decision_config.json). */
     ReadoutSettings readout;
+    /* hsdecide: the release's request limit, from the container header
+     * (decision.hsdecide.max_request_tokens, written by rad-convert from decision.json). */
+    int64_t     hsdecide_max_request_tokens = 131072;
     /* The most words one request may hand the plugin (Program::plugin_words). */
     int64_t     plugin_words = 0;
     /* What --model named, reported as the model entry's `root` as vLLM reports its loaded path
@@ -418,6 +421,7 @@ private:
     HttpResponse handle_laya(const HttpRequest& req);
     HttpResponse handle_readout(const HttpRequest& req);
     HttpResponse handle_mica(const HttpRequest& req);
+    HttpResponse handle_hsdecide(const HttpRequest& req);
     std::optional<HttpResponse> score_prompts(
         const HttpRequest& req, const char* label, const std::vector<std::vector<int32_t>>& prompts,
         const std::vector<std::vector<int32_t>>& candidates, const std::vector<std::string>& names,
@@ -665,6 +669,11 @@ private:
     HttpResponse handle_image_generate(const HttpRequest& q) { return handle_images(q, false); }
     HttpResponse handle_image_edit(const HttpRequest& q) { return handle_images(q, true); }
     int64_t              queue_depth_ = 0;
+    /* hs-decide-1-flash's 255 answer codes (server/hsdecide.h), tokenised once against this
+     * container's tokenizer, and what that tokenising returned. */
+    std::once_flag         hsdecide_once_;
+    std::vector<std::string> hsdecide_codes_;
+    int                    hsdecide_codes_rc_ = RAD_OK;
     std::atomic<int64_t> realtime_sessions_{0};
     std::atomic<int64_t> speech_sessions_{0};
     std::atomic<bool>    stopping_{false};
