@@ -5313,6 +5313,18 @@ TEST(a_failed_stream_ends_in_its_apis_own_failure) {
     CHECK(has(cb, "\"finish_reason\":\"error\""));
     CHECK(has(cb, "boom"));
     f.sched.join_all();
+
+    /* When failure happens before any token is emitted (e.g. prefill eviction), /v1/chat/completions
+     * sends only the SSE error event without a synthetic role or finish_reason:"error" chunk. */
+    f.sched.reply.clear();
+    HttpResponse c0 = f.post("/v1/chat/completions", R"({"stream":true,
+                                                        "messages":[{"role":"user","content":"hi"}]})");
+    const std::string c0b = drain(c0);
+    CHECK(has(c0b, "\"error\":{"));
+    CHECK(has(c0b, "boom"));
+    CHECK(!has(c0b, "\"role\":\"assistant\""));
+    CHECK(!has(c0b, "\"finish_reason\":\"error\""));
+    f.sched.join_all();
 }
 
 /* ================================================================== the functions API */
@@ -10745,6 +10757,41 @@ TEST(oai_defer_think_tool_required_qwen_xml) {
             fb_deps, f_fb.limits(), &rfb, &err), RAD_OK);
         CHECK(!rfb.sp.grammar_defer_think);
         CHECK(rfb.sp.grammar_defer_think_breaks.empty());
+    }
+}
+
+TEST(assistant_message_accepts_null_or_omitted_content) {
+    Fixture f;
+    /* Assistant turn with null content (e.g. replayed reasoning-only turn without tool_calls). */
+    {
+        json body = {
+            { "messages", json::array({
+                { { "role", "user" }, { "content", "hi" } },
+                { { "role", "assistant" }, { "content", nullptr }, { "reasoning_content", "thinking" } },
+                { { "role", "user" }, { "content", "continue" } },
+            }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 200);
+    }
+    /* Assistant turn with omitted content and no tool_calls. */
+    {
+        json body = {
+            { "messages", json::array({
+                { { "role", "user" }, { "content", "hi" } },
+                { { "role", "assistant" }, { "reasoning_content", "thinking" } },
+                { { "role", "user" }, { "content", "continue" } },
+            }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 200);
+    }
+    /* User message with null content is still rejected. */
+    {
+        json body = {
+            { "messages", json::array({
+                { { "role", "user" }, { "content", nullptr } },
+            }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 400);
     }
 }
 

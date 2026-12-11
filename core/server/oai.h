@@ -752,6 +752,7 @@ public:
     std::string first_chunk() override;
     std::string started() override;
     std::string final_chunk(Finish f, const TimingsOut& t, const UsageOut& u) override;
+    std::string error_chunk(const ApiError& e, const TimingsOut& t, const UsageOut& u) override;
 
     /* llama.cpp's `timings_per_token`: the timings the next chunks carry beside `choices`, as the
      * final chunk does. Invalid timings carry nothing. */
