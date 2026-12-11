@@ -2045,10 +2045,12 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
 
         auto cit = msg.find("content");
         if (cit == msg.end() || cit->is_null()) {
-            if (role == "assistant" && msg.contains("tool_calls")) continue;
+            if (role == "assistant") {
+                if (!msg.contains("tool_calls")) msg["content"] = "";
+                continue;
+            }
             *err = err_bad("messages[].content",
-                           "required for every message except an assistant message that carries "
-                           "tool_calls");
+                           "required for every message except an assistant message");
             return RAD_E_INVAL;
         }
         if (cit->is_string()) continue;
@@ -4933,6 +4935,15 @@ std::string ChatDeltaStream::final_chunk(Finish f, const TimingsOut& t, const Us
     out += chunk(json::object(), legacy_ && a == Finish::ToolCalls ? "function_call"
                                                                    : finish_reason_oai(a), &t);
     return out;
+}
+
+std::string ChatDeltaStream::error_chunk(const ApiError& e, const TimingsOut& t, const UsageOut& u) {
+    /* Before any token is sent (e.g. eviction or failure during prefill), emit only the SSE error
+     * frame so proxies and strict OpenAI clients see a clean zero-token failure rather than a
+     * synthetic assistant message with finish_reason:"error". Once partial content has gone out,
+     * close the open choice with finish_reason:"error" before the error event. */
+    if (!role_sent_) return sse_error(e);
+    return final_chunk(Finish::Error, t, u) + sse_error(e);
 }
 
 

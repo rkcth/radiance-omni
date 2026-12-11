@@ -1979,7 +1979,10 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r,
         if (self->all_done(st->gens)) {
             const UsageOut u = usage_of(st->r, st->gens);
             Finish overall = Finish::Stop;
+            bool any_failed = false;
+            bool any_sent = false;
             for (auto& g : st->gens) {
+                any_sent |= g.tokens_sent > 0;
                 /* Each choice's own timings on its final chunk, as llama.cpp sends them, so they
                  * arrive even without a usage chunk. */
                 const Sink* one = g.sink.get();
@@ -1987,14 +1990,18 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r,
                 /* The 200 headers are already sent, so a failed generation becomes an error event
                  * in the stream; a silent end would pass a truncated answer as complete. */
                 ApiError e;
-                if (g.finish == Finish::Error) {
-                    e = err_internal(engine_failure(*g.sink));
+                const bool leaving_cancel = g.finish == Finish::Cancelled && self->stopping_.load();
+                const bool failed = g.finish == Finish::Error || leaving_cancel;
+                if (failed) {
+                    any_failed = true;
+                    e = g.finish == Finish::Error ? err_internal(engine_failure(*g.sink))
+                                                  : err_overloaded(kLeaving);
                     overall = Finish::Error;
                 }
                 if (st->r.endpoint == Endpoint::Chat) {
                     if (auto* a = dynamic_cast<AnthropicStream*>(g.delta.get()))
                         a->set_stop_word(g.stop_word);
-                    if (g.finish == Finish::Error) {
+                    if (failed) {
                         out += g.delta->error_chunk(e, gt, u);
                     } else {
                         out += g.delta->final_chunk(g.finish, gt, u);
@@ -2002,23 +2009,26 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r,
                     }
                 } else if (st->r.shape == ApiShape::LlamaNative) {
                     out += sse_event(json_dump(self->native_result(st->r, g, "")));
-                    if (g.finish == Finish::Error) out += sse_error(e);
-                    overall = outcome(overall, g.finish);
+                    if (failed) out += sse_error(e);
+                    overall = outcome(overall, failed ? Finish::Error : g.finish);
                 } else {
                     /* The ids no earlier chunk carried (return_tokens). */
                     std::vector<int32_t> rest;
                     if (st->r.return_tokens && g.tokens.size() > g.tokens_sent)
                         rest.assign(g.tokens.begin() + (long)g.tokens_sent, g.tokens.end());
-                    out += text_chunk(st->r, g.index, "", finish_reason_oai(g.finish), &gt,
+                    out += text_chunk(st->r, g.index, "",
+                                      failed ? "error" : finish_reason_oai(g.finish), &gt,
                                       std::string(), st->r.return_tokens ? &rest : nullptr);
-                    if (g.finish == Finish::Error) out += sse_error(e);
-                    overall = outcome(overall, g.finish);
+                    if (failed) out += sse_error(e);
+                    overall = outcome(overall, failed ? Finish::Error : g.finish);
                 }
             }
             /* The usage chunk (`stream_options.include_usage`, honoured on both endpoints).
              * After the final chunks and before [DONE], where OpenAI puts it, and once per
-             * request: the `n` choices share one prompt and one total. */
-            if (st->r.include_usage && st->r.shape == ApiShape::OpenAI) {
+             * request: the `n` choices share one prompt and one total. Omit on zero-token chat
+             * errors so no synthetic chat.completion.chunk trails the error event. */
+            if (st->r.include_usage && st->r.shape == ApiShape::OpenAI &&
+                !(st->r.endpoint == Endpoint::Chat && any_failed && !any_sent)) {
                 const TimingsOut t = timings_of(st->gens, st->r.t_received_ns);
                 out += st->r.endpoint == Endpoint::Chat ? chat_usage_chunk(st->r, u, t)
                                                         : text_usage_chunk(st->r, u, t);
