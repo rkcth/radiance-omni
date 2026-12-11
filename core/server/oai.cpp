@@ -3358,6 +3358,9 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         out->preserved_tokens       = render.preserved_tokens;
         out->parse_tools            = out->tools_present && render.parser != nullptr;
     }
+    /* A call quoted while thinking arms no lazy call grammar; the parser decides it later. */
+    out->sp.grammar_after_reasoning = render.grammar_after_reasoning && out->sp.grammar_lazy &&
+                                      out->sp.reasoning.known();
     int cast_last_user_idx = -1;
     out->cast_turn_ctx = cast_compute_turn_context(
         messages, !opt.continue_final.empty(), &out->cast_last_user_hash, &cast_last_user_idx,
