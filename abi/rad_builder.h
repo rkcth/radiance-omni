@@ -9,6 +9,10 @@
 
 #include "rad_abi.h"
 
+#if defined(__cplusplus) && __cplusplus >= 202002L
+#include <array>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -631,11 +635,19 @@ rad_op rad_decl_op_opt(RadBuilder* b, const char* op,
  *                     RAD_PARAMS(RAD_RANGE("M",1,max_tok), RAD_INT("N",8192), RAD_INT("K",5120)),
  *                     RAD_WEIGHTS(w));
  */
+#if defined(__cplusplus) && __cplusplus >= 202002L
+/* GCC in C++ mode rejects taking the address of a temporary compound-literal array. */
+#define RAD_PARAMS(...)   (std::to_array<RadParam>({ __VA_ARGS__ }).data()), \
+                          (int)std::tuple_size_v<decltype(std::to_array<RadParam>({ __VA_ARGS__ }))>
+#define RAD_WEIGHTS(...)  (std::to_array<rad_weight>({ __VA_ARGS__ }).data()), \
+                          (int)std::tuple_size_v<decltype(std::to_array<rad_weight>({ __VA_ARGS__ }))>
+#else
 #define RAD_PARAMS(...)   ((const RadParam[]){ __VA_ARGS__ }), \
                           (int)(sizeof((const RadParam[]){ __VA_ARGS__ }) / sizeof(RadParam))
-#define RAD_NOPARAMS      ((const RadParam*)0), 0
 #define RAD_WEIGHTS(...)  ((const rad_weight[]){ __VA_ARGS__ }), \
                           (int)(sizeof((const rad_weight[]){ __VA_ARGS__ }) / sizeof(rad_weight))
+#endif
+#define RAD_NOPARAMS      ((const RadParam*)0), 0
 #define RAD_NOWEIGHTS     ((const rad_weight*)0), 0
 #define RAD_OP(b, op, ...)     rad_decl_op((b), (op), __VA_ARGS__)
 #define RAD_OP_OPT(b, op, ...) rad_decl_op_optional((b), (op), __VA_ARGS__)
@@ -753,8 +765,13 @@ int rad_kv_group_head_span(RadBuilder* b, rad_kvgroup g, int64_t head_off, int64
  * Additive export. */
 int rad_kv_group_dense_read(RadBuilder* b, rad_kvgroup g);
 
+#if defined(__cplusplus) && __cplusplus >= 202002L
+#define RAD_BUFS(...)  (std::to_array<rad_buf>({ __VA_ARGS__ }).data()), \
+                       (int)std::tuple_size_v<decltype(std::to_array<rad_buf>({ __VA_ARGS__ }))>
+#else
 #define RAD_BUFS(...)  ((const rad_buf[]){ __VA_ARGS__ }), \
                        (int)(sizeof((const rad_buf[]){ __VA_ARGS__ }) / sizeof(rad_buf))
+#endif
 
 /* Did the last rad_decl_op resolve? A plugin asks for the fused op first and emits the unfused
  * sequence when it does not, which makes fusion a selection rather than a compiler pass

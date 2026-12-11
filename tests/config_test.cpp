@@ -713,6 +713,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--checkpoint-slots", { "4" } }, { "--checkpoint-policy", { "tip-only" } },
         { "--checkpoint-dtype", { "bf16" } }, { "--checkpoint-dir", { "/tmp/ckpts" } },
         { "--checkpoint-io", { "buffered" } },
+        { "--checkpoint-staging-slots", { "8" } },
         { "--prefix-resume", { "nearest" } },
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
         { "--spec-ngram-min", { "1" } }, { "--spec-ngram-max", { "6" } },
@@ -1435,9 +1436,10 @@ TEST(draft_depth_load_parses_and_needs_the_adaptive_chain) {
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-depth-load", "on", "--draft-depth-stat", "path" }),
              RAD_E_INVAL);
     /* the knobs alone change nothing and are taken */
+    CHECK_EQ(parse_fresh({ "--draft-depth-load-from", "1" }), RAD_OK);
     CHECK_EQ(parse_fresh({ "--draft-depth-load-from", "8" }), RAD_OK);
     for (const char* bad : { "auto", "1", "" }) CHECK_EQ(parse_fresh({ "--draft-depth-load", bad }), RAD_E_INVAL);
-    for (const char* bad : { "1", "65", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-load-from", bad }), RAD_E_INVAL);
+    for (const char* bad : { "0", "65", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-load-from", bad }), RAD_E_INVAL);
     for (const char* bad : { "0", "17" }) CHECK_EQ(parse_fresh({ "--draft-depth-load-min", bad }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth-load-calib", "auto" }), RAD_E_INVAL);
     for (const char* bad : { "a", "1,", "1;2", "-1", "0", "1,2,3,4,5,6,7,8,9" })
@@ -1665,6 +1667,24 @@ TEST(the_checkpoint_slots_are_auto_or_a_count) {
         if (st != RAD_E_INVAL) std::fprintf(stderr, "    '%s' was not refused\n", bad);
         CHECK_EQ(st, (int)RAD_E_INVAL);
         CHECK(has(log, "--checkpoint-slots"));
+    }
+}
+
+TEST(the_checkpoint_staging_slots_flag_bounds_the_ring_depth) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.checkpoint_staging_slots, 2);
+
+    Config ok;
+    CHECK_EQ(parse({ "--checkpoint-staging-slots", "8" }, &ok), RAD_OK);
+    CHECK_EQ(ok.checkpoint_staging_slots, 8);
+
+    for (const char* bad : { "0", "1", "33" }) {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--checkpoint-staging-slots", bad }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--checkpoint-staging-slots"));
     }
 }
 

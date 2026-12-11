@@ -16,6 +16,7 @@
  */
 #include "iface.h"
 #include "convert_work_queue.h"
+#include "device/device.h"
 #include "format/checkpoint.h"
 #include "format/encoding.h"
 #include "format/imatrix.h"
@@ -830,6 +831,28 @@ int main(int argc, char** argv) {
         meta.finish();
     }
     Registry& reg = rad_tools_registry();
+    /* Filter device kernel plugins to one target GPU when cards are present (preferring --gpus,
+     * else the first discrete GPU, else the first non-host GPU), so sibling device plugins built
+     * for other architectures (e.g. libr2d alongside libr4d) cannot mix bands during declare. */
+    {
+        int code_dev = -1;
+        if (!gpus.empty()) {
+            RadDeviceProps dp{};
+            if (rad_dev_props(gpus.front(), &dp) == RAD_OK && !dp.is_host_backend)
+                code_dev = gpus.front();
+        } else {
+            const int nd = rad_dev_count();
+            int first_non_host = -1;
+            for (int i = 0; i < nd; ++i) {
+                RadDeviceProps dp{};
+                if (rad_dev_props(i, &dp) < 0 || dp.is_host_backend) continue;
+                if (first_non_host < 0) first_non_host = i;
+                if (!dev_integrated(i)) { code_dev = i; break; }
+            }
+            if (code_dev < 0) code_dev = first_non_host;
+        }
+        if (code_dev >= 0) reg.set_code_device(code_dev);
+    }
     if (!gpus.empty()) {
         /* Every quantiser plugin that runs on a card is handed the list (rad_quant.h,
          * RadQuantDevicesFn); a plugin without the hook stays on the host. */
