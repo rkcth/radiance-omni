@@ -374,7 +374,9 @@ Written by Deadcode, with contributions from:
 - bakon: unprefixed metadata key reading in deepseek41
 - nuvoid: ModernBERT embeddings and sequence classification (arch/modernbert), /v1/rerank
   cross-encoder serving, and decision.type=hsdecide on /v1/systemone
-- impish0: holding quoted tool calls in reasoning until block close
+- impish0: AQL predecessor kernel and chain reporting in dump_queues, RADIANCE_AQL_CHAIN=0 and
+  effective chain state reporting, per-engine stuck-exit and /health stall verdicts, and holding
+  quoted tool calls in reasoning until block close
 - MrPerekrestov: tensor-parallel rank sets across chips of one ISA subfamily
 
 This product includes software from the following projects, each under the MIT License. The
