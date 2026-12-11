@@ -695,16 +695,21 @@ void BatchBuilder::fini() {
 }
 
 /* ------------------------------------------------------------------ derivations */
-int BatchBuilder::run_derivations(const StepPlan& plan, Set& s) {
+int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int64_t n_out,
+                                  int32_t ckpt_cut) {
     if (derived_.empty()) return RAD_OK;
 
     DeriveInput in;
     in.plan = &plan;
     in.cu_seqlens = s.h_cu;
     in.positions = s.h_pos;
+    in.out_ids = s.h_out;
+    in.rope_pos = mm_on_ ? s.h_rope : nullptr;
     in.n_tok = plan.n_tok;
     in.n_seq = (int64_t)plan.e.size();
+    in.n_out = n_out;
     in.state_chunk = geo_.state_chunk;
+    in.ckpt_cut = ckpt_cut;
     in.cast_cfg = &cast_cfg_;
     in.cast_route_events = &cast_route_events_;
     in.cond_proj_trace = &cond_proj_trace_;
@@ -739,6 +744,10 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s) {
             last_fn = d.fn_index;
             last_grp = d.conv_grp;
             last = &d;
+        }
+
+        if (!std::strcmp(d.name, "prefill_tail") || !std::strcmp(d.name, "prefill_tail_anchors")) {
+            if (d.produced <= 1) continue;  /* empty/full decision is host-only */
         }
 
         /* Copy into every rank's arena on that rank's stream; each rank has its own slot. */
@@ -1416,7 +1425,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     }
 
     /* Derivations read the host staging: after the fills, before the event. */
-    if (const int st = run_derivations(plan, s); st < 0) {
+    if (const int st = run_derivations(plan, s, n_out, ck_cut); st < 0) {
         drain_staged_ranks(ranks_.size());
         RAD_ERR("step batch: run_derivations -> %s", rad_strerror(st));
         return fail(st, 0, "step derivations failed");
