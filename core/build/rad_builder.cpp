@@ -13,6 +13,7 @@
 #include "lora/lora.h"
 #include "../device/device.h"
 #include "mguard_schemas.h"
+#include "npack_schemas.h"
 
 #include <algorithm>
 #include <atomic>
@@ -728,7 +729,8 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
      * sample_mguard_apply) may have no schema registered when only minimal/older plugins are
      * loaded; decline only those cleanly so typos in all other rad_decl_op_optional() calls still
      * run reg_.validate() and emit near-miss diagnostics. */
-    if (optional && !reg_.schema(opname) && mguard_extra_schema_find(opname) != nullptr)
+    if (optional && !reg_.schema(opname) &&
+        (mguard_extra_schema_find(opname) != nullptr || npack_extra_schema_find(opname) != nullptr))
         return RAD_NULL_HANDLE;
 
     std::string verr;

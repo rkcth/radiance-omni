@@ -1386,6 +1386,7 @@ Engine::~Engine() {
         rad_dev_free(softshield_tap_dev_, RAD_MEM_DEVICE);
         softshield_tap_dev_ = nullptr;
     }
+    npack_rt_.clear();
     cvec_views_.clear();
     cast_devs_.clear();
     softshield_scales_host_.clear();
@@ -1949,6 +1950,7 @@ int Engine::issue_ahead(const RadBatch** out) {
             }
         }
     }
+    if (npack_rt_.has_active_in_plan(sched_.plan())) return RAD_OK;
     if (!tree_ && cvec_.has_cast() && cast_cfg_.suspend_in_code_fences) {
         for (const StepEntry& e : sched_.plan().e) {
             if (e.req && e.req->use_cast &&
@@ -6783,6 +6785,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         enc_cache_.set_max_bytes(enc_cache_bytes);
         sched_.set_encoder_cache(enc_cache_bytes > 0 ? &enc_cache_ : nullptr);
         if (cvec_.has_cast()) sched_.set_cast_config(cast_cfg_);
+        if (npack_rt_.socket_loaded()) sched_.set_npack_runtime(&npack_rt_);
         if (cfg_.grammar_jump_forward) {
             sched_.set_grammar_jump_fn([this](const Request& r, int max_steps, int32_t* out_ids) -> int {
                 if (ranks_.empty() || !ranks_[0]) return 0;

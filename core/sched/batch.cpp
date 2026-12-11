@@ -703,6 +703,8 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int64_t n_out,
     in.plan = &plan;
     in.cu_seqlens = s.h_cu;
     in.positions = s.h_pos;
+    in.token_ids = s.h_tok;
+    in.spec_parent = last_tree_ ? s.h_parent : nullptr;
     in.out_ids = s.h_out;
     in.rope_pos = mm_on_ ? s.h_rope : nullptr;
     in.n_tok = plan.n_tok;
@@ -713,6 +715,7 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int64_t n_out,
     in.cast_cfg = &cast_cfg_;
     in.cast_route_events = &cast_route_events_;
     in.cond_proj_trace = &cond_proj_trace_;
+    in.npack_rt = npack_rt_;
 
     /* derived_ is sorted by (derivation, group), so an entry matching the previous one on both
      * reuses its result. Different groups never share. */

@@ -2341,18 +2341,16 @@ extern "C" int r4d_rad_hc_npack_socket_q(const RadArgs* a, RadStream s) {
         (tseq->dtype != RAD_U32 && tseq->dtype != RAD_I32))
         return R4D_NO(RAD_E_DTYPE);
 
-    const long long M        = r4d_geti_or(a, "M", th->rank >= 2 ? th->shape[0] : 0);
     const long long d_core   = r4d_geti_or(a, "d_core", 0);
     const long long hc       = r4d_geti_or(a, "hc", 0);
     const long long d_ring   = r4d_geti_or(a, "d_ring", 0);
     const long long max_seqs = r4d_geti_or(a, "max_seqs", 0);
     const long long norm_q   = r4d_geti_or(a, "normalize", 1);
 
-    if (M < 0 || d_core <= 0 || hc <= 0 || hc > (long long)kRadNpackMaxHc ||
-        d_ring <= 0 || max_seqs <= 0 || !npk_u32_ok(M) || !npk_u32_ok(d_core) ||
+    if (d_core <= 0 || hc <= 0 || hc > (long long)kRadNpackMaxHc ||
+        d_ring <= 0 || max_seqs <= 0 || !npk_u32_ok(d_core) ||
         !npk_u32_ok(d_ring) || !npk_u32_ok(max_seqs))
         return R4D_NO(RAD_E_SHAPE);
-    if (M == 0) return RAD_OK;
 
     long long h_cols = 0;
     if (__builtin_mul_overflow(hc, d_core, &h_cols)) return R4D_NO(RAD_E_SHAPE);
@@ -2364,7 +2362,14 @@ extern "C" int r4d_rad_hc_npack_socket_q(const RadArgs* a, RadStream s) {
     if (h_ld < 0 || w_ld < 0 || q_ld < 0 ||
         (mh > 1 && h_ld < h_cols) || (mw > 1 && w_ld < d_core) || (mq > 1 && q_ld < d_ring))
         return R4D_NO(RAD_E_STRIDE);
-    if (mh < M || mw < d_ring || mq < M ||
+
+    const long long Mband = r4d_geti_or(a, "M", mh);
+    if (Mband < 0 || !npk_u32_ok(Mband) || !npk_u32_ok(mh)) return R4D_NO(RAD_E_SHAPE);
+    if (Mband == 0 || mh == 0) return RAD_OK;
+    if (mh > Mband) return R4D_NO(RAD_E_SHAPE);
+    const long long M = mh;
+
+    if (mw < d_ring || mq < M ||
         !npk_u32_ok(h_ld) || !npk_u32_ok(w_ld) || !npk_u32_ok(q_ld))
         return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(thcr) || !r4d_contig(tmu) || !r4d_contig(ton) ||
@@ -2429,11 +2434,9 @@ extern "C" int64_t r4d_rad_hc_npack_bus_eval_scratch(const RadArgs* a) {
     const long long n_rings = r4d_geti_or(a, "n_rings", 0);
     if (M <= 0 || d_ring <= 0 || n_rings <= 0 || n_rings > (long long)kRadNpackMaxRings) return 0;
 
-    int64_t need = 0;
-    if (M <= (long long)kBusSplitMaxM) {
-        need = npk_bus_split_scratch_bytes((int64_t)M, (int64_t)d_ring, (int64_t)n_rings,
-                                           nullptr, nullptr, nullptr);
-    }
+    const long long split_m = (M < (long long)kBusSplitMaxM) ? M : (long long)kBusSplitMaxM;
+    int64_t need = npk_bus_split_scratch_bytes((int64_t)split_m, (int64_t)d_ring, (int64_t)n_rings,
+                                               nullptr, nullptr, nullptr);
     if (n_rings > 1) {
         int64_t v_elems = 0, v_bytes = 0, a_elems = 0, a_bytes = 0;
         if (!__builtin_mul_overflow((int64_t)M, (int64_t)n_rings, &a_elems) &&
@@ -2467,27 +2470,32 @@ extern "C" int r4d_rad_hc_npack_bus_eval(const RadArgs* a, RadStream s) {
     if (tpk && tpk->dtype != RAD_I64) return R4D_NO(RAD_E_DTYPE);
     if (tscale && tscale->dtype != RAD_F16) return R4D_NO(RAD_E_DTYPE);
 
-    const long long M          = r4d_geti_or(a, "M", tq->rank >= 2 ? tq->shape[0] : 0);
     const long long d_ring     = r4d_geti_or(a, "d_ring", 0);
     const long long n_rings    = r4d_geti_or(a, "n_rings", 0);
     const long long max_probes = r4d_geti_or(a, "max_probes", 0);
     const long long max_seqs   = r4d_geti_or(a, "max_seqs", 0);
     const float     bus_cap    = (float)r4d_getf(a, "bus_norm_cap", 0.0);
 
-    if (M < 0 || d_ring <= 0 || d_ring > (long long)kMaxLdsRing ||
+    if (d_ring <= 0 || d_ring > (long long)kMaxLdsRing ||
         n_rings <= 0 || n_rings > (long long)kRadNpackMaxRings ||
         max_probes < 0 || max_probes > (long long)kRadNpackMaxProbes ||
-        max_seqs <= 0 || !npk_u32_ok(M) || !npk_u32_ok(max_seqs))
+        max_seqs <= 0 || !npk_u32_ok(max_seqs))
         return R4D_NO(RAD_E_SHAPE);
     if (!std::isfinite(bus_cap) || bus_cap < 0.0f) return R4D_NO(RAD_E_INVAL);
-    if (M == 0) return RAD_OK;
 
     long long mq = 0, mv = 0;
     const long long q_ld = r4d_rows_pitch(tq, d_ring, &mq);
     const long long v_ld = r4d_rows_pitch(tv, d_ring, &mv);
     if (q_ld < 0 || v_ld < 0 || (mq > 1 && q_ld < d_ring) || (mv > 1 && v_ld < d_ring))
         return R4D_NO(RAD_E_STRIDE);
-    if (mq < M || mv < M || !npk_u32_ok(q_ld) || !npk_u32_ok(v_ld))
+
+    const long long Mband = r4d_geti_or(a, "M", mq);
+    if (Mband < 0 || !npk_u32_ok(Mband) || !npk_u32_ok(mq)) return R4D_NO(RAD_E_SHAPE);
+    if (Mband == 0 || mq == 0) return RAD_OK;
+    if (mq > Mband) return R4D_NO(RAD_E_SHAPE);
+    const long long M = mq;
+
+    if (mv < M || !npk_u32_ok(q_ld) || !npk_u32_ok(v_ld))
         return R4D_NO(RAD_E_SHAPE);
 
     if (!r4d_contig(tring) || !r4d_contig(ton) || !r4d_contig(tseq) || !r4d_contig(tvact))
@@ -2558,10 +2566,19 @@ extern "C" int r4d_rad_hc_npack_bus_eval(const RadArgs* a, RadStream s) {
         }
     }
 
-    const int64_t need_scr = r4d_rad_hc_npack_bus_eval_scratch(a);
+    int64_t par_scr = 0;
+    if (n_rings > 1) {
+        int64_t a_elems = 0, v_elems = 0, v_b = 0, a_b = 0;
+        if (!__builtin_mul_overflow((int64_t)M, (int64_t)n_rings, &a_elems) &&
+            !__builtin_mul_overflow(a_elems, (int64_t)d_ring, &v_elems) &&
+            !__builtin_mul_overflow(v_elems, (int64_t)sizeof(float), &v_b) &&
+            !__builtin_mul_overflow(a_elems, (int64_t)sizeof(uint32_t), &a_b)) {
+            par_scr = npk_align64(v_b) + npk_align64(a_b);
+        }
+    }
 
-    if (n_rings > 1 && need_scr > 0 && a->scratch != nullptr &&
-        (int64_t)a->scratch_bytes >= need_scr) {
+    if (n_rings > 1 && par_scr > 0 && a->scratch != nullptr &&
+        (int64_t)a->scratch_bytes >= par_scr) {
         const int64_t v_bytes = npk_align64((int64_t)M * (int64_t)n_rings * (int64_t)d_ring * (int64_t)sizeof(float));
         auto* scratch_v   = static_cast<float*>(a->scratch);
         auto* scratch_act = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(a->scratch) + v_bytes);
@@ -2633,19 +2650,17 @@ extern "C" int r4d_rad_hc_npack_socket_inject(const RadArgs* a, RadStream s) {
         (tseq->dtype != RAD_U32 && tseq->dtype != RAD_I32))
         return R4D_NO(RAD_E_DTYPE);
 
-    const long long M        = r4d_geti_or(a, "M", th->rank >= 2 ? th->shape[0] : 0);
     const long long d_core   = r4d_geti_or(a, "d_core", 0);
     const long long hc       = r4d_geti_or(a, "hc", 0);
     const long long d_ring   = r4d_geti_or(a, "d_ring", 0);
     const long long max_seqs = r4d_geti_or(a, "max_seqs", 0);
     const float     rho      = (float)r4d_getf(a, "norm_cap_rho", 0.35);
 
-    if (M < 0 || d_core <= 0 || hc <= 0 || hc > (long long)kRadNpackMaxHc ||
+    if (d_core <= 0 || hc <= 0 || hc > (long long)kRadNpackMaxHc ||
         d_ring <= 0 || d_ring > (long long)kMaxLdsRing || max_seqs <= 0 ||
-        !npk_u32_ok(M) || !npk_u32_ok(d_core) || !npk_u32_ok(max_seqs))
+        !npk_u32_ok(d_core) || !npk_u32_ok(max_seqs))
         return R4D_NO(RAD_E_SHAPE);
     if (!std::isfinite(rho) || rho <= 0.0f) return R4D_NO(RAD_E_INVAL);
-    if (M == 0) return RAD_OK;
 
     long long h_cols = 0;
     if (__builtin_mul_overflow(hc, d_core, &h_cols)) return R4D_NO(RAD_E_SHAPE);
@@ -2657,7 +2672,14 @@ extern "C" int r4d_rad_hc_npack_socket_inject(const RadArgs* a, RadStream s) {
     if (h_ld < 0 || v_ld < 0 || w_ld < 0 ||
         (mh > 1 && h_ld < h_cols) || (mv > 1 && v_ld < d_ring) || (mw > 1 && w_ld < d_ring))
         return R4D_NO(RAD_E_STRIDE);
-    if (mh < M || mv < M || mw < d_core ||
+
+    const long long Mband = r4d_geti_or(a, "M", mh);
+    if (Mband < 0 || !npk_u32_ok(Mband) || !npk_u32_ok(mh)) return R4D_NO(RAD_E_SHAPE);
+    if (Mband == 0 || mh == 0) return RAD_OK;
+    if (mh > Mband) return R4D_NO(RAD_E_SHAPE);
+    const long long M = mh;
+
+    if (mv < M || mw < d_core ||
         !npk_u32_ok(h_ld) || !npk_u32_ok(v_ld) || !npk_u32_ok(w_ld))
         return R4D_NO(RAD_E_SHAPE);
 
@@ -2669,7 +2691,14 @@ extern "C" int r4d_rad_hc_npack_socket_inject(const RadArgs* a, RadStream s) {
         return R4D_NO(RAD_E_SHAPE);
 
     const bool ch = npk_chain(a, (long)M);
-    const int64_t need_scr = r4d_rad_hc_npack_socket_inject_scratch(a);
+    int64_t need_scr = 0;
+    {
+        int64_t elems = 0, bytes = 0;
+        if (!__builtin_mul_overflow((int64_t)M, (int64_t)d_core, &elems) &&
+            !__builtin_mul_overflow(elems, (int64_t)sizeof(float), &bytes)) {
+            need_scr = npk_align64(bytes);
+        }
+    }
     const uint32_t gy = npk_grid_y((uint32_t)M);
 
     if (need_scr > 0 && a->scratch != nullptr && (int64_t)a->scratch_bytes >= need_scr) {
@@ -2740,23 +2769,21 @@ extern "C" int r4d_rad_hc_npack_cast_gate(const RadArgs* a, RadStream s) {
     if (thcr && thcr->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
     if (tscore && tscore->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
 
-    const long long M        = r4d_geti_or(a, "M", th->rank >= 2 ? th->shape[0] : 0);
     const long long d_core   = r4d_geti_or(a, "d_core", 0);
     const long long hc       = r4d_geti_or(a, "hc", 0);
     const long long d_gate   = r4d_geti_or(a, "d_gate", 0);
     const long long n_gates  = r4d_geti_or(a, "n_gates", 0);
     const long long max_seqs = r4d_geti_or(a, "max_seqs", 0);
 
-    if (M < 0 || d_core <= 0 || hc <= 0 || hc > (long long)kRadNpackMaxHc ||
+    if (d_core <= 0 || hc <= 0 || hc > (long long)kRadNpackMaxHc ||
         d_gate <= 0 || n_gates <= 0 || n_gates > (long long)kRadNpackMaxRings ||
-        max_seqs <= 0 || !npk_u32_ok(M) || !npk_u32_ok(d_core) ||
+        max_seqs <= 0 || !npk_u32_ok(d_core) ||
         !npk_u32_ok(d_gate) || !npk_u32_ok(max_seqs))
         return R4D_NO(RAD_E_SHAPE);
 
     long long h_cols = 0;
     if (__builtin_mul_overflow(hc, d_core, &h_cols)) return R4D_NO(RAD_E_SHAPE);
     if (d_gate != h_cols && d_gate != d_core) return R4D_NO(RAD_E_SHAPE);
-    if (M == 0) return RAD_OK;
 
     long long mh = 0, mv = 0, mmu = 0;
     const long long h_ld  = r4d_rows_pitch(th, h_cols, &mh);
@@ -2765,7 +2792,14 @@ extern "C" int r4d_rad_hc_npack_cast_gate(const RadArgs* a, RadStream s) {
     if (h_ld < 0 || v_ld < 0 || mu_ld < 0 ||
         (mh > 1 && h_ld < h_cols) || (mv > 1 && v_ld < d_gate) || (mmu > 1 && mu_ld < d_gate))
         return R4D_NO(RAD_E_STRIDE);
-    if (mh < M || mv < n_gates || mmu < n_gates ||
+
+    const long long Mband = r4d_geti_or(a, "M", mh);
+    if (Mband < 0 || !npk_u32_ok(Mband) || !npk_u32_ok(mh)) return R4D_NO(RAD_E_SHAPE);
+    if (Mband == 0 || mh == 0) return RAD_OK;
+    if (mh > Mband) return R4D_NO(RAD_E_SHAPE);
+    const long long M = mh;
+
+    if (mv < n_gates || mmu < n_gates ||
         !npk_u32_ok(h_ld) || !npk_u32_ok(v_ld) || !npk_u32_ok(mu_ld))
         return R4D_NO(RAD_E_SHAPE);
 

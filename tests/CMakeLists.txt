@@ -520,6 +520,7 @@ foreach(t ${RAD_TESTS})
                                           RAD_GOLDEN_FIXTURES="${RAD_GOLDEN_FIXTURES}")
   # Normally inherited from rad_core; tests that do not link it still need the ABI headers.
   target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/core ${CMAKE_SOURCE_DIR}/abi
+                                          ${CMAKE_SOURCE_DIR}/kernelcommon/npack
                                           ${CMAKE_BINARY_DIR}/rad_include)
   set_target_properties(${n} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
   # mem_test loads a kernel plugin that calls back into the device API, so it exports it like the

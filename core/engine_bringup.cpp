@@ -3112,6 +3112,73 @@ int Engine::declare() {
         }
         for (auto& t : th) t.join();
     };
+    /* OMNI-ONLY: optional opt-in npack v1 Universal Ring Socket + Rings bringup via env vars
+     * (RADIANCE_NPACK_SOCKET, RADIANCE_NPACK_RINGS, RADIANCE_NPACK_DEFAULT_ON). Completely inert
+     * when RADIANCE_NPACK_SOCKET is unset (0 bytes allocated, 0 ops declared, bit-exact stock). */
+    if (const char* sock_env = std::getenv("RADIANCE_NPACK_SOCKET"); sock_env && *sock_env) {
+        std::vector<NpackRankTarget> targets;
+        targets.reserve(ranks_.size());
+        for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+            NpackRankTarget t{};
+            t.device_id  = ranks_[ri] ? ranks_[ri]->device : -1;
+            t.build_slot = slot_base_ + (int)ri;
+            targets.push_back(t);
+        }
+        std::string nerr;
+        const std::string arch = meta_.arch_id ? meta_.arch_id : "";
+        const int64_t n_hc = model_hc_streams(meta_);
+        const int rc_sk = npack_rt_.load_socket(sock_env, arch, meta_.n_embd, n_hc,
+                                                meta_.n_layers, targets, (uint32_t)kCastMaxSeqSlots,
+                                                &nerr);
+        if (rc_sk != RAD_OK) {
+            RAD_ERR("npack: failed to load RADIANCE_NPACK_SOCKET '%s': %s", sock_env, nerr.c_str());
+            return rc_sk;
+        }
+        npack_rt_.set_quiesce_fn([this]() { (void)drain_streams(); });
+        if (vocab_ && vocab_->ready()) {
+            npack_rt_.set_vocab(*vocab_);
+        } else {
+            RAD_WARN("npack: vocab not ready during declare(); Engram/FlowGate derivations will remain inert");
+        }
+        if (const char* rings_env = std::getenv("RADIANCE_NPACK_RINGS"); rings_env && *rings_env) {
+            std::string list(rings_env);
+            size_t pos = 0;
+            int idx = 0;
+            while (pos <= list.size()) {
+                size_t comma = list.find(',', pos);
+                std::string item = (comma == std::string::npos)
+                                       ? list.substr(pos)
+                                       : list.substr(pos, comma - pos);
+                if (!item.empty()) {
+                    std::string rname = "ring" + std::to_string(idx);
+                    std::string rpath = item;
+                    const size_t eq = item.find('=');
+                    if (eq != std::string::npos && eq > 0 && eq + 1 < item.size()) {
+                        rname = item.substr(0, eq);
+                        rpath = item.substr(eq + 1);
+                    }
+                    const int rc_rg = npack_rt_.mount_ring(rname, rpath, 1.0f, &nerr);
+                    if (rc_rg != RAD_OK) {
+                        RAD_ERR("npack: failed to mount ring '%s' (%s): %s",
+                                rname.c_str(), rpath.c_str(), nerr.c_str());
+                        npack_rt_.clear();
+                        return rc_rg;
+                    }
+                    ++idx;
+                }
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+        }
+        if (const char* def_env = std::getenv("RADIANCE_NPACK_DEFAULT_ON");
+            def_env && *def_env && std::strcmp(def_env, "0") != 0) {
+            npack_rt_.set_default_req_mask(npack_rt_.all_mounted_mask());
+        }
+        RAD_INFO("npack: mounted socket '%s' (d_core=%u d_ring=%u hc=%u slots=%u rings=%u default_mask=0x%x)",
+                 sock_env, npack_rt_.d_core(), npack_rt_.d_ring(), npack_rt_.n_hc(),
+                 npack_rt_.n_slots(), npack_rt_.n_rings_active(), npack_rt_.default_req_mask());
+    }
+
     run_declare_pass(true);
 
     /* Post-declare safety net for standalone grammar-jump verify windows: if a third-party or

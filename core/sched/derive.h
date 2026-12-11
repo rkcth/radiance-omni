@@ -12,12 +12,16 @@
 
 namespace rad {
 
+class NpackRuntime;
+
 /* Everything a derivation may read. All host memory, already staged for this step, so no
  * derivation adds a device sync to the step path. */
 struct DeriveInput {
     const StepPlan*          plan = nullptr;
     const int32_t*           cu_seqlens = nullptr;       /* [n_seq+1] */
     const int32_t*           positions = nullptr;        /* [n_tok] absolute position per token */
+    const int32_t*           token_ids = nullptr;        /* [n_tok] step token IDs on host */
+    const int32_t*           spec_parent = nullptr;      /* [n_tok] tree parent index, or nullptr */
     const int32_t*           conv_slot = nullptr;        /* [n_seq] the conv group's state slot, -1 if none */
     const int32_t*           out_ids = nullptr;          /* [n_out] token rows that produce logits */
     const int32_t*           rope_pos = nullptr;         /* [3, n_tok] M-RoPE positions, or nullptr */
@@ -30,6 +34,7 @@ struct DeriveInput {
     const CastRuntimeConfig*     cast_cfg = nullptr;          /* per-engine CAST config (nullptr => defaults) */
     std::vector<CastRouteEvent>* cast_route_events = nullptr; /* per-engine optional trace/route events */
     std::vector<int32_t>*        cond_proj_trace = nullptr;   /* packed (slot<<16)|card for conditional projection trace */
+    const NpackRuntime*          npack_rt = nullptr;          /* OMNI-ONLY: mounted npack v1 runtime */
 };
 
 /* Writes at most `cap` int32 elements to `out` and reports how many. Returns RAD_OK or negative;

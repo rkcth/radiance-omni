@@ -369,6 +369,22 @@ TEST(npack_libref_abi_dispatch_parity) {
         }
         CHECK(std::sqrt(ss) <= 0.25 + 1e-5);
     }
+
+    /* Ranged-M band test (RAD_RANGE("M", 1, 1024) with live tensor rows kM < 1024):
+     * Must accept live rows <= Mband and reject live rows > Mband with RAD_E_SHAPE! */
+    pq[0] = p_i("M", 1024);
+    pb[0] = p_i("M", 1024);
+    pb[5] = p_f("bus_norm_cap", 0.0);
+    pi[0] = p_i("M", 1024);
+    CHECK_EQ(kq->launch(&aq, nullptr), RAD_OK);
+    CHECK_EQ(kb->launch(&ab, nullptr), RAD_OK);
+    CHECK_EQ(ki->launch(&ai, nullptr), RAD_OK);
+    pq[0] = p_i("M", kM - 1);
+    pb[0] = p_i("M", kM - 1);
+    pi[0] = p_i("M", kM - 1);
+    CHECK_EQ(kq->launch(&aq, nullptr), RAD_E_SHAPE);
+    CHECK_EQ(kb->launch(&ab, nullptr), RAD_E_SHAPE);
+    CHECK_EQ(ki->launch(&ai, nullptr), RAD_E_SHAPE);
 }
 
 /* 3. Hostile boundary, strided padding, corrupted hash table, and error-path tests (ASan/UBSan). */
