@@ -91,6 +91,8 @@ typedef struct HatsFooter {
 #define OMNI_FLAG_HAS_DRAFTER     (1u << 2)
 #define OMNI_FLAG_HAS_HATS        (1u << 3)
 #define OMNI_FLAG_FOOTER_ONLY     (1u << 4)
+#define OMNI_FLAG_HAS_NPACK       (1u << 5) /* OMNI-ONLY — DO NOT UPSTREAM */
+#define OMNI_FLAG_HAS_NSOCK       (1u << 6) /* OMNI-ONLY — DO NOT UPSTREAM */
 
 /* OmniSectionEntry::section_type codes */
 enum OmniSectionType {
@@ -101,6 +103,8 @@ enum OmniSectionType {
     OMNI_SEC_MANIFEST  = 5,
     OMNI_SEC_CONFIG    = 6,
     OMNI_SEC_CUSTOM    = 7,
+    OMNI_SEC_NPACK     = 8, /* Embedded NPK1 .npack/.ring bundle (OMNI-ONLY) */
+    OMNI_SEC_NSOCK     = 9, /* Embedded NSK1 .nsock Socket Adapter (OMNI-ONLY) */
 };
 
 /* OmniSectionEntry::flags bitmask */

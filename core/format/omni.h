@@ -84,6 +84,10 @@ public:
     const OmniSectionInfo* drafter_section() const { return find_section(OMNI_SEC_DRAFTER); }
     const OmniSectionInfo* default_hats_section() const;
     std::vector<const OmniSectionInfo*> hats_sections() const;
+    const OmniSectionInfo* default_npack_section() const;
+    std::vector<const OmniSectionInfo*> npack_sections() const;
+    const OmniSectionInfo* default_nsock_section() const;
+    std::vector<const OmniSectionInfo*> nsock_sections() const;
 
     const std::vector<OmniHardwareProfile>& hardware_profiles() const { return hw_profiles_; }
 
@@ -114,18 +118,26 @@ struct OmniHatsInput {
     bool        is_default = false;
 };
 
+struct OmniNpackInput {
+    std::string name;        /* logical pack/socket name, e.g. "coding-core", "qwen4" */
+    std::string path;        /* path to standalone .npack (NPK1) or .nsock (NSK1) file */
+    bool        is_default = false;
+};
+
 struct OmniPackOptions {
-    std::string                out_path;
-    std::string                weights_path;      /* .rad container (required unless metadata-only) */
-    std::string                weights_name = "weights";
-    std::vector<OmniHatsInput> hats;
-    uint32_t                   artifact_version = 1;
-    std::string                artifact_semver  = "1.0.0";
-    std::string                model_name;
-    std::string                arch_id;
-    std::string                quant;
-    Json                       hardware;          /* optional JSON object with profiles[] */
-    uint32_t                   section_align    = OMNI_SECTION_ALIGN;
+    std::string                 out_path;
+    std::string                 weights_path;      /* .rad container (required unless metadata-only) */
+    std::string                 weights_name = "weights";
+    std::vector<OmniHatsInput>  hats;
+    std::vector<OmniNpackInput> npacks;            /* optional embedded OMNI_SEC_NPACK (8) bundles */
+    std::vector<OmniNpackInput> nsocks;            /* optional embedded OMNI_SEC_NSOCK (9) sockets */
+    uint32_t                    artifact_version = 1;
+    std::string                 artifact_semver  = "1.0.0";
+    std::string                 model_name;
+    std::string                 arch_id;
+    std::string                 quant;
+    Json                        hardware;          /* optional JSON object with profiles[] */
+    uint32_t                    section_align    = OMNI_SECTION_ALIGN;
 };
 
 /* Stream-pack a .rad container + optional .hats bundles + manifest into a verified .omni v1.0 file. */
