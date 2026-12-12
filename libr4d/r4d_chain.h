@@ -84,7 +84,15 @@ __device__ __forceinline__ const R4dChainRec* r4d_chain_rec() {
  * before later scalar loads, so drain kmcnt explicitly before any scalar load runs. */
 __device__ __forceinline__ void r4d_chain_acquire(bool scalar = true) {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    if (scalar) asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+    if (scalar) {
+#if defined(__GFX12__)
+        asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#elif defined(__GFX10__) || defined(__GFX11__)
+        asm volatile("s_gl1_inv\n\ts_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+        asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+    }
 }
 
 #ifndef R4D_CHAIN_TINY
