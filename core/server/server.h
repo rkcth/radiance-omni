@@ -145,6 +145,13 @@ struct Deps {
     };
     NpackSwitch npack;
 
+    /* OMNI-ONLY: Inline Co-Processor Bus server validation bridge (clean HTTP 400). */
+    struct CoprocSwitch {
+        std::function<bool()>                         enabled;
+        std::function<bool(std::string_view tag)>     has_tag;
+    };
+    CoprocSwitch coproc;
+
     struct Handoff {
         std::string prefill_model;
         std::function<bool(const std::vector<int32_t>& prompt, int64_t* from, int64_t* to)> range;

@@ -767,6 +767,29 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
         return RAD_E_INVAL;
     }
 
+    /* OMNI-ONLY: validate explicit coproc=true requests upfront so clients get a clean HTTP 400
+     * instead of a late scheduler submission failure. */
+    if (r.coproc_mode > 0) {
+        if (!deps_.coproc.enabled || !deps_.coproc.enabled()) {
+            *err = err_bad("coproc", "inline co-processor bus is not enabled on this model (--coproc on)");
+            return RAD_E_INVAL;
+        }
+        if (r.want_logprobs || r.sp.n_probs >= 0) {
+            *err = err_bad("coproc", "coproc=true cannot be combined with logprobs");
+            return RAD_E_INVAL;
+        }
+        if (!r.sp.grammar.empty()) {
+            *err = err_bad("coproc", "coproc=true cannot be combined with grammar/structured outputs");
+            return RAD_E_INVAL;
+        }
+        for (const auto& t : r.coproc_tags) {
+            if (!deps_.coproc.has_tag || !deps_.coproc.has_tag(t)) {
+                *err = err_bad("coproc_tags", "co-processor tag '" + t + "' is not enabled on this model");
+                return RAD_E_INVAL;
+            }
+        }
+    }
+
     int idx = 0;
     std::vector<Request> rqs;
     rqs.reserve(r.prompts.size() * (size_t)r.n);

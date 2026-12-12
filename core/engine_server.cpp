@@ -393,6 +393,13 @@ int Engine::run_server() {
         }
     }
 
+#ifdef RAD_OMNI_ONLY
+    if (coproc_rt_.enabled()) {
+        d.coproc.enabled = [this] { return coproc_rt_.enabled(); };
+        d.coproc.has_tag = [this](std::string_view tag) { return coproc_rt_.has_tag(tag); };
+    }
+#endif
+
     /* OMNI-ONLY: Universal Ring Bus (npack v1) server bridge (per-request resolution + /admin/npacks). */
     if (npack_rt_.socket_loaded()) {
         d.npack.available = [this] { return npack_rt_.socket_loaded(); };
