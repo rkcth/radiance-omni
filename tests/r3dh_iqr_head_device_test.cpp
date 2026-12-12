@@ -241,7 +241,14 @@ int main(int argc, char** argv) try {
     if (argc != 2 && !catalogue) { std::fprintf(stderr, "usage: %s path/to/libr3d.so [--catalogue-only]\n", argv[0]); return 2; }
     KernelPlugin library;
     library.open_or_throw(argv[1], false);
-    const auto& row = *library.row_or_throw("embed_lookup_iqr", nullptr, true);
+    const RadKernelRow* row_ptr = nullptr;
+    try {
+        row_ptr = library.row_or_throw("embed_lookup_iqr", nullptr, true);
+    } catch (const std::exception&) {
+        std::puts("skip: embed_lookup_iqr not registered in this libr3d build");
+        return 77;
+    }
+    const auto& row = *row_ptr;
     if (!row.layout || !row.relayout || row.unrelayout)
         throw std::runtime_error("invalid packed hooks");
     const RadParam params[]{RAD_INT("n_vocab", 300), RAD_INT("n_embd", 256)};

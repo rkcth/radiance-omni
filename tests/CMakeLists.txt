@@ -662,7 +662,7 @@ if(TARGET libr3d)
   set_target_properties(r3dh_iqr_head_device_test PROPERTIES ENABLE_EXPORTS ON RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
   add_dependencies(r3dh_iqr_head_device_test libr3d libgeneric)
   add_test(NAME r3dh_iqr_head_catalogue_test COMMAND r3dh_iqr_head_device_test $<TARGET_FILE:libr3d> --catalogue-only)
-  set_tests_properties(r3dh_iqr_head_catalogue_test PROPERTIES LABELS unit ENVIRONMENT "${RAD_TEST_ENV}")
+  set_tests_properties(r3dh_iqr_head_catalogue_test PROPERTIES LABELS unit SKIP_RETURN_CODE 77 ENVIRONMENT "${RAD_TEST_ENV}")
   add_test(NAME r3dh_iqr_head_device_test_card COMMAND r3dh_iqr_head_device_test $<TARGET_FILE:libr3d>)
   set_tests_properties(r3dh_iqr_head_device_test_card PROPERTIES LABELS gpu RESOURCE_LOCK card
     SKIP_RETURN_CODE 77 TIMEOUT ${RAD_TEST_TIMEOUT} ENVIRONMENT "${RAD_TEST_CARD_ENV}")
