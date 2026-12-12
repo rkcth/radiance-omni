@@ -474,7 +474,7 @@ int NpackRuntime::load_socket(const std::string& nsock_path,
         if (!alloc_buf(rk.device_id, static_cast<size_t>(max_seqs) * sizeof(uint32_t),
                        &rk.seq_active, err) ||
             !zero_buf(rk.seq_active)) {
-            if (err && err->empty()) *err = std::string("failed to zero seq_active: ") + rad_dev_last_error();
+            if (err && err->empty()) *err = "failed to zero seq_active device buffer";
             cleanup_new();
             return RAD_E_DEVICE;
         }
