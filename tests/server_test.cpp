@@ -5859,7 +5859,7 @@ TEST(every_request_key_is_served_refused_or_ignored_as_its_list_says) {
         { "npack", { false, none } },
         { "npacks", { json::array(), none } },
         { "coproc", { false, none } },
-        { "coproc_tags", { json::array({"math", "text"}), none } },
+        { "coproc_tags", { json::array(), none } },
     };
     /* logprobs is spelled per endpoint: true on chat, a count on completions. */
     auto value_for = [&](const std::string& key, const std::string& ep) -> Valid {

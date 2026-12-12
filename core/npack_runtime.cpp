@@ -1651,8 +1651,14 @@ int NpackRuntime::derive_on_rows(const DeriveInput& in, int32_t* out, int64_t ca
 
             uint32_t row_active = req_mask & ~fg_ring_mask;
             if (req_fg_mask != 0u) {
-                const uint32_t direct = req_fg_mask & fg_mask;
-                row_active |= (direct != 0u) ? direct : ((fg_mask & 1u) ? req_fg_mask : 0u);
+                if (fg_mask == 1u) {
+                    /* Standard single-ring binary FlowGate returns bit 0 (0x1) when open: enable
+                     * every requested FlowGate ring bit so stacking ring 0 + ring 1 never drops bit >= 1. */
+                    row_active |= req_fg_mask;
+                } else if (fg_mask != 0u) {
+                    const uint32_t direct = req_fg_mask & fg_mask;
+                    row_active |= (direct != 0u) ? direct : ((fg_mask & 1u) ? req_fg_mask : 0u);
+                }
             }
 
             uint8_t phase = kRadNpackPhaseDecode;
