@@ -1211,6 +1211,11 @@ struct Request {
     mutable uint64_t     npack_flow_cached_gen  = 0;
     mutable uint32_t     npack_flow_cached_ring = 0u;
     mutable RadNpackPrefixStateTierA npack_flow_state{};
+    /* OMNI-ONLY: Inline Co-Processor Bus per-request controls (default off / inherit). */
+    bool                     coproc_req_explicit = false;
+    bool                     coproc_enable       = false;
+    std::vector<std::string> coproc_tags;
+    std::string              coproc_tenant;
     /* Deterministic Guard 1: when tools, tool-role history, or a grammar/JSON schema is active,
      * suppress CAST routing & style steering (d_cast_on_rows emits 0) while keeping
      * `use_cast = true` so Stage-2 force_close (`stage_think_exit_rows`) and global `auto_refusal`
@@ -1616,6 +1621,12 @@ struct Config {
     std::vector<std::string> npack_rings;
     std::string              npack_default = "off";
     bool                     npack_default_given = false;
+
+    /* OMNI-ONLY: Inline Co-Processor Bus startup configuration (opt-in, default off). */
+    bool                     coproc_enable   = false;
+    std::string              coproc_tags;
+    std::string              coproc_sym_root;
+    int                      coproc_workers  = 2;
 
     /* --loop-breaker MODE: opt-in Zero-VRAM Pure-CPU Loop-Breaker (`off` | `on` | `c1`).
      * Default `off` disables it completely (0% overhead, bit-identical stock). `on` enables

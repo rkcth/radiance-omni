@@ -129,6 +129,10 @@ struct OaiRequest {
     int                      npack_mode = -1;
     std::vector<std::string> npack_names;
     std::string              npack_project; /* sanitized X-Radiance-Project header (optional) */
+    /* OMNI-ONLY: Inline Co-Processor Bus per-request selector.
+     *   coproc_mode: -1 = omitted (use server default), 0 = explicitly off, 1 = explicitly on. */
+    int                      coproc_mode = -1;
+    std::vector<std::string> coproc_tags;
     int32_t         max_tokens = 0;
     std::vector<std::string> stop;
     /* How many of `stop` the client sent; the rest are the chat format's end-of-turn markers.

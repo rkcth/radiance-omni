@@ -728,6 +728,34 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
             if (t < 0 || t >= prog_->meta.n_vocab) return RAD_E_INVAL;
         r->may_speculate = false;
     }
+#ifdef RAD_OMNI_ONLY
+    /* Fail closed when a client explicitly requests coproc=true on an unsupported server or
+     * incompatible request mode (embed, disaggregated prefill, grammar, logprobs, scored). */
+    if (r->coproc_req_explicit && r->coproc_enable) {
+        if (!coproc_rt_ || !coproc_rt_->enabled() || !coproc_decode_fn_ || !coproc_encode_fn_) {
+            RAD_WARN("request %llu refused: coproc=true requested but --coproc is not enabled",
+                     (unsigned long long)r->id);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (r->embed || r->parcel_out || !r->sp.grammar.empty() ||
+            r->token_scores || r->sp.n_probs >= 0) {
+            RAD_WARN("request %llu refused: coproc=true is incompatible with embed/parcel/grammar/logprobs/scored",
+                     (unsigned long long)r->id);
+            return RAD_E_INVAL;
+        }
+        for (const auto& t : r->coproc_tags) {
+            if (!coproc_rt_->has_tag(t)) {
+                RAD_WARN("request %llu refused: requested coproc tag '%s' is not enabled on this model",
+                         (unsigned long long)r->id, t.c_str());
+                return RAD_E_INVAL;
+            }
+        }
+    }
+#else
+    if (r->coproc_req_explicit && r->coproc_enable) {
+        return RAD_E_UNSUPPORTED;
+    }
+#endif
     /* With control-vector slots a projected request names its block of the table and holds it. One
      * without both would be hashed into the stock model's prefix cache and read whatever block
      * its offset names, so it is refused here whichever route built it. */
@@ -844,6 +872,19 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.lpm_deferred = false;
     s.lpm_armed_ckpt = false;
     s.hit_msg_boundary = false;
+#ifdef RAD_OMNI_ONLY
+    s.coproc_parser.reset();
+    s.coproc_waiting = false;
+    s.coproc_hold_pipe = false;
+    if (coproc_rt_ && coproc_rt_->enabled() && coproc_decode_fn_ && coproc_encode_fn_ &&
+        !s.req->embed && !s.req->parcel_out && s.req->sp.grammar.empty() &&
+        !s.req->token_scores && s.req->sp.n_probs < 0 &&
+        (!s.req->coproc_req_explicit || s.req->coproc_enable)) {
+        const bool start_think = prompt_starts_in_think(s.req->prompt);
+        s.coproc_parser = coproc_rt_->make_parser(s.req->id, s.req->coproc_tenant, start_think,
+                                                  s.req->coproc_tags);
+    }
+#endif
     s.req->state = ReqState::Waiting;
 
     /* The step path appends to `output`, so its capacity is settled here, on the arrival thread.
@@ -1017,7 +1058,11 @@ void Scheduler::resolve_decode_draft_locked(SchedReq& s, Request& r, int depth) 
      * behind the step before, so a miss costs nothing but that draft). A function of the
      * committed text alone, so the choice never reads a draw; the rows it verifies carry no
      * coupled state (Request::draft_suffix below), so each is the target's plain draw. */
-    const bool can_spec = r.may_speculate && !kv_->has_runtime_window(r.id);
+    const bool can_spec = r.may_speculate && !kv_->has_runtime_window(r.id)
+#ifdef RAD_OMNI_ONLY
+        && !s.coproc_hold_pipe && !s.coproc_waiting
+#endif
+        ;
     /* --grammar-jump-forward: lossless token-level GBNF forced-token jump-forward. Forced tokens
      * have post-mask target probability 1.0 (100% acceptance), so they strictly dominate guessed
      * proposals from a draft head, suffix cache, or prompt lookup. */
@@ -1107,6 +1152,11 @@ void Scheduler::resolve_decode_draft_locked(SchedReq& s, Request& r, int depth) 
      * the limit, so the one token itself always fits. */
     const int64_t spare = ctx_limit_ - 1 - (int64_t)r.n_computed;
     if (ctx_limit_ > 0 && s.n_draft > spare) s.n_draft = spare > 0 ? (int32_t)spare : 0;
+#ifdef RAD_OMNI_ONLY
+    const int clamped = clamp_coproc_draft_count_locked(s, s.draft, s.n_draft, s.draft_tree);
+    if (clamped == 0 && s.draft_tree) s.draft_tree = false;
+    s.n_draft = clamped;
+#endif
     s.draft_grammar_jump = gjump && s.n_draft > 0;
 }
 
@@ -1118,7 +1168,11 @@ int Scheduler::peek_decode_draft_want_locked(SchedReq& s, const Request& r, int 
     /* Side-effect-free mirror of resolve_decode_draft_locked for Arm A/B pre-planning: never
      * mutates s.draft, s.n_draft, lookup_ metrics, gate_rows_/gate_tokens_, or hybrid counters. */
     const int cap = draft_.adaptive() ? draft_cap(s) : depth;
-    const bool can_spec = r.may_speculate && !kv_->has_runtime_window(r.id);
+    const bool can_spec = r.may_speculate && !kv_->has_runtime_window(r.id)
+#ifdef RAD_OMNI_ONLY
+        && !s.coproc_hold_pipe && !s.coproc_waiting
+#endif
+        ;
     int n = s.n_draft;
     bool ngram = false;
     bool suffix = false;
@@ -1198,6 +1252,11 @@ int Scheduler::peek_decode_draft_want_locked(SchedReq& s, const Request& r, int 
     if (!ngram && !gjump && n > cap) n = cap;
     const int64_t spare = ctx_limit_ - 1 - (int64_t)r.n_computed;
     if (ctx_limit_ > 0 && n > spare) n = spare > 0 ? (int32_t)spare : 0;
+#ifdef RAD_OMNI_ONLY
+    const int32_t* dptr = (ngram || suffix || gjump) ? buf : s.draft;
+    const bool dtree = (!ngram && !suffix && !gjump) && s.draft_tree;
+    n = clamp_coproc_draft_count_locked(s, dptr, n, dtree);
+#endif
     if (n < 0) n = 0;
     if (n > RAD_SCHED_MAX_SPEC) n = RAD_SCHED_MAX_SPEC;
     if (out_is_head) *out_is_head = (n > 0 && !ngram && !suffix && !gjump);
@@ -1624,6 +1683,14 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
     s.lpm_deferred = false;
     s.lpm_armed_ckpt = false;
     s.hit_msg_boundary = false;
+#ifdef RAD_OMNI_ONLY
+    if (s.coproc_parser) {
+        s.coproc_parser.reset();
+        if (coproc_rt_ && s.req) coproc_rt_->close_stream(s.req->id, s.req->coproc_tenant);
+    }
+    s.coproc_waiting = false;
+    s.coproc_hold_pipe = false;
+#endif
     if (cfg_.prefix_cache && pc_) pc_->release(*s.req);
     if (s.req->media) {
         for (mm::Placed& p : s.req->media->items)
@@ -2624,7 +2691,11 @@ int64_t Scheduler::interleave_steps() const {
 Scheduler::PreemptResult Scheduler::preempt_back() {
     int32_t slot = running_.back();
     SchedReq& s = *reqs_[(size_t)slot];
-    if (s.export_busy()) return PreemptResult::Skipped;
+    if (s.export_busy()
+#ifdef RAD_OMNI_ONLY
+        || s.coproc_waiting
+#endif
+    ) return PreemptResult::Skipped;
     Request& r = *s.req;
 
     /* Preemption by recompute: the blocks go back and the request restarts from zero. Its output
@@ -4030,6 +4101,9 @@ const RadBatch* Scheduler::step(int* status) {
     serial_.clear();
     /* The last step's admissions have read their snapshots: its forward committed before this. */
     if (pc_) pc_->begin_step();
+#ifdef RAD_OMNI_ONLY
+    if (coproc_rt_ && coproc_rt_->enabled()) poll_coproc_locked();
+#endif
 
     plan_.reset();
     plan_.spec_is_tree = tree_;
@@ -4115,7 +4189,11 @@ const RadBatch* Scheduler::step(int* status) {
             for (int32_t slot : running_) {
                 const SchedReq& sr = *reqs_[(size_t)slot];
                 const Request& r = *sr.req;
-                if (sr.export_busy() || r.n_computed < (int64_t)r.prompt.size()) continue;
+                if (sr.export_busy()
+#ifdef RAD_OMNI_ONLY
+                    || sr.coproc_waiting
+#endif
+                    || r.n_computed < (int64_t)r.prompt.size()) continue;
                 if (waiter >= 0 && ahead_of(waiter, slot)) victim = slot;
             }
             if (victim < 0) break;
@@ -4283,7 +4361,11 @@ const RadBatch* Scheduler::step(int* status) {
         int32_t slot = running_[i];
         SchedReq& s = *reqs_[(size_t)slot];
         Request& r = *s.req;
-        if (s.exporting) { ++i; continue; }
+        if (s.exporting
+#ifdef RAD_OMNI_ONLY
+            || s.coproc_waiting
+#endif
+        ) { ++i; continue; }
 
         const int64_t target = s.seq_len();
         const bool prefill = (r.n_computed < (int64_t)r.prompt.size()) ||
@@ -5527,6 +5609,9 @@ const RadBatch* Scheduler::step_next_locked() {
             if (!e.produces_token || !r.speculation_fixed) return nullptr;
             if (cfg_.draft_suffix && s.suffix_hot) { ++m_.suffix_held_ahead; return nullptr; }
             if (cfg_.grammar_jump_forward && s.grammar_jump_hot) return nullptr;
+#ifdef RAD_OMNI_ONLY
+            if (s.coproc_hold_pipe || s.coproc_waiting) return nullptr;
+#endif
             if (r.token_scores && r.max_tokens > 0 &&
                 (int64_t)r.output.size() + 1 >= r.max_tokens) return nullptr;
             if (spec_slots_.size() >= cap_seqs) return nullptr;
@@ -5582,6 +5667,9 @@ const RadBatch* Scheduler::step_next_locked() {
          * (`s.grammar_jump_hot`, analogous to `s.suffix_hot`). Non-grammar, `<think>`-deferred,
          * and open-string/enum (`allowed_count > 1`) requests keep full 1-step GPU pipelining. */
         if (cfg_.grammar_jump_forward && s.grammar_jump_hot) return nullptr;
+#ifdef RAD_OMNI_ONLY
+        if (s.coproc_hold_pipe || s.coproc_waiting) return nullptr;
+#endif
         if (r.parcel_out) return nullptr;
         /* A SCORED row (Request::token_scores, a /v1/systemone question) that the step in flight
          * brings to max_tokens gets no step issued ahead: it would run a whole forward pass for a
@@ -5888,8 +5976,14 @@ int Scheduler::commit(StepResult& res) {
             if (ctx_limit_ > 0 && ctx_limit_ - s.seq_len() < room) room = ctx_limit_ - s.seq_len();
             /* `j` is the token's place in the step's emission: its logprobs row is the entry's
              * j-th, when the request asked for them. */
+#ifdef RAD_OMNI_ONLY
+            bool coproc_triggered = false;
+#endif
             auto emit = [&](int32_t t, int32_t j) {
                 if (room <= 0 || stop_tok_hit) return;
+#ifdef RAD_OMNI_ONLY
+                if (coproc_triggered) return;
+#endif
                 if (t < 0) { lp_failed = true; return; }
                 --room;
                 if (!s.first_tok_us) s.first_tok_us = mono_us();
@@ -5902,6 +5996,31 @@ int Scheduler::commit(StepResult& res) {
                         ? &res.lp[res.first_row[i] + j] : nullptr;
                 if (lp_failed || (lp && lp->token < 0)) { lp_failed = true; return; }
                 if (!server::sink_push(r.sink, t, lp, pushed_ns)) overflowed = true;
+#ifdef RAD_OMNI_ONLY
+                if (s.coproc_parser && coproc_decode_fn_ && !stop_tok_hit && !overflowed) {
+                    coproc::Token ctok;
+                    ctok.text = coproc_decode_fn_(t);
+                    ctok.origin = coproc::TokenOrigin::ModelSampled;
+                    const auto events = s.coproc_parser->push(ctok);
+                    for (const auto& ev : events) {
+                        if (ev.kind == coproc::ParserEvent::Kind::CallStarted) {
+                            if (coproc_rt_) coproc_rt_->note_call_started();
+                            s.coproc_waiting = s.coproc_parser->has_pending_call();
+                            s.coproc_hold_pipe = true;
+                            coproc_triggered = true;
+                        } else if (ev.kind == coproc::ParserEvent::Kind::CallDone) {
+                            if (inject_coproc_outcome_locked(s, ev.outcome, pushed_ns)) {
+                                overflowed = true;
+                            }
+                            s.coproc_waiting = false;
+                            coproc_triggered = true;
+                        }
+                    }
+                    if (!s.coproc_waiting && s.coproc_parser) {
+                        s.coproc_hold_pipe = s.coproc_parser->is_buffering_or_open();
+                    }
+                }
+#endif
             };
             /* On a tree step the accepted drafts are the path's nodes, in path order. */
             const int32_t* path = res.path ? res.path + (size_t)i * RAD_SCHED_MAX_SPEC : nullptr;
@@ -6714,7 +6833,11 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
          * end is draft_lo, non-zero only after a prefix-cache hit that left a hole. On the card
          * the anchor is the card's, and a request that may not speculate is left out here rather
          * than at set_draft, since the step issued ahead verifies what this pass proposes. */
-        const bool can_spec = r.may_speculate && !kv_->has_runtime_window(r.id);
+        const bool can_spec = r.may_speculate && !kv_->has_runtime_window(r.id)
+#ifdef RAD_OMNI_ONLY
+        && !s.coproc_hold_pipe && !s.coproc_waiting
+#endif
+        ;
         const bool have_tok = on_card ? e.produces_token && can_spec
                                       : e.produces_token && can_spec && !r.output.empty() && r.n_computed >= 1;
         /* Where this sequence's draft cache starts once the context pass has run: its own floor,
@@ -7149,5 +7272,120 @@ SchedMetrics Scheduler::metrics_locked() const {
     }
     return m;
 }
+
+#ifdef RAD_OMNI_ONLY
+void Scheduler::clear_coproc_runtime() {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& up : reqs_) {
+        if (!up) continue;
+        if (up->coproc_parser) {
+            up->coproc_parser.reset();
+            if (coproc_rt_ && up->req) coproc_rt_->close_stream(up->req->id, up->req->coproc_tenant);
+        }
+        up->coproc_waiting = false;
+        up->coproc_hold_pipe = false;
+    }
+    coproc_rt_        = nullptr;
+    coproc_decode_fn_ = nullptr;
+    coproc_encode_fn_ = nullptr;
+}
+
+int Scheduler::clamp_coproc_draft_count_locked(const SchedReq& s, const int32_t* drafts,
+                                               int n_draft, bool is_tree) const {
+    if (!s.coproc_parser || !s.coproc_parser->in_think() || n_draft <= 0 ||
+        !drafts || !coproc_decode_fn_) {
+        return n_draft;
+    }
+    for (int j = 0; j < n_draft; ++j) {
+        if (coproc_decode_fn_(drafts[j]).find('<') != std::string::npos) {
+            return is_tree ? 0 : j;
+        }
+    }
+    return n_draft;
+}
+
+bool Scheduler::prompt_starts_in_think(const std::vector<int32_t>& prompt) const {
+    if (!coproc_decode_fn_ || prompt.empty()) return false;
+    const size_t tail_n = std::min<size_t>(prompt.size(), 128u);
+    std::string tail;
+    tail.reserve(tail_n * 8u);
+    for (size_t i = prompt.size() - tail_n; i < prompt.size(); ++i) {
+        tail += coproc_decode_fn_(prompt[i]);
+    }
+    const size_t last_open  = tail.rfind("<think>");
+    if (last_open == std::string::npos) return false;
+    const size_t last_close = tail.rfind("</think>");
+    return last_close == std::string::npos || last_open > last_close;
+}
+
+bool Scheduler::inject_coproc_outcome_locked(SchedReq& s, const coproc::CallOutcome& outcome,
+                                             int64_t pushed_ns) {
+    if (!s.req || !coproc_encode_fn_) return false;
+    Request& r = *s.req;
+    const std::string rec = CoprocRuntime::format_injection_record(outcome);
+    std::vector<int32_t> inj_toks;
+    if (coproc_encode_fn_(rec, inj_toks) < 0 || inj_toks.empty()) {
+        if (coproc_rt_) coproc_rt_->note_call_done(false, 0);
+        return false;
+    }
+
+    int64_t room = r.max_tokens > 0
+                 ? std::max<int64_t>(0, r.max_tokens - (int64_t)r.output.size() - 1)
+                 : ((int64_t)1 << 62);
+    if (ctx_limit_ > 0 && ctx_limit_ - 1 - s.seq_len() < room) {
+        room = std::max<int64_t>(0, ctx_limit_ - 1 - s.seq_len());
+    }
+    /* All-or-nothing injection: never emit a truncated partial canonical record. */
+    if (static_cast<int64_t>(inj_toks.size()) > room) {
+        if (coproc_rt_) coproc_rt_->note_call_done(false, 0);
+        return false;
+    }
+    for (int32_t tok : inj_toks) {
+        if (tok < 0) {
+            if (coproc_rt_) coproc_rt_->note_call_done(false, 0);
+            return false;
+        }
+    }
+    bool overflowed = false;
+    for (int32_t tok : inj_toks) {
+        r.output.push_back(tok);
+        if (!server::sink_push(r.sink, tok, nullptr, pushed_ns)) {
+            overflowed = true;
+            break;
+        }
+    }
+    /* Leave r.n_computed unchanged so r.n_computed + 1 < s.seq_len() triggers Radiance's
+     * native multi-token KV prefill chunk for the injected tokens on the next step, and reset
+     * drafter state so DFlash2/MTP stays 100% synchronized with the new KV entries. */
+    s.drafter_reset();
+    if (coproc_rt_) {
+        coproc_rt_->note_call_done(outcome.error == coproc::ErrorCode::Ok && !overflowed,
+                                   static_cast<uint64_t>(inj_toks.size()));
+    }
+    return overflowed;
+}
+
+void Scheduler::poll_coproc_locked() {
+    const int64_t now_ns = mono_us() * 1000;
+    for (size_t i = 0; i < running_.size(); ++i) {
+        SchedReq& s = *reqs_[(size_t)running_[i]];
+        if (!s.coproc_waiting || !s.coproc_parser || !s.req || s.req->state != ReqState::Running) {
+            continue;
+        }
+        auto ev = s.coproc_parser->poll();
+        if (!ev.has_value()) continue;
+        s.coproc_waiting = false;
+        bool overflowed = false;
+        if (ev->kind == coproc::ParserEvent::Kind::CallDone) {
+            overflowed = inject_coproc_outcome_locked(s, ev->outcome, now_ns);
+        }
+        if (overflowed) {
+            close_request(s, ReqState::Failed, "sink_overflow", in_step(s) || s.export_busy());
+        } else {
+            s.coproc_hold_pipe = s.coproc_parser && s.coproc_parser->is_buffering_or_open();
+        }
+    }
+}
+#endif
 
 }  /* namespace rad */

@@ -15,6 +15,10 @@ WorkerPool::WorkerPool(WorkerPoolOptions opts) : opts_(opts) {
 }
 
 WorkerPool::~WorkerPool() {
+  stop();
+}
+
+void WorkerPool::stop() {
   std::vector<std::shared_ptr<Task>> tasks;
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -42,6 +46,7 @@ WorkerPool::~WorkerPool() {
   for (auto& t : workers_) {
     if (t.joinable()) t.join();
   }
+  opts_.on_complete = nullptr;
 }
 
 uint64_t WorkerPool::submit(WorkFn fn, std::chrono::milliseconds timeout) {
@@ -124,18 +129,26 @@ size_t WorkerPool::pending() const {
 }
 
 void WorkerPool::finish(const std::shared_ptr<Task>& t, CoResult r) {
-  std::lock_guard<std::mutex> lk(t->mu);
-  if (t->terminal) return; // timed out / cancelled: discard late result
-  if (Clock::now() >= t->deadline) {
-    t->terminal = true;
-    t->timed_out = true;
-    t->error = ErrorCode::Timeout;
-    t->payload.clear();
-    return;
+  bool transitioned = false;
+  {
+    std::lock_guard<std::mutex> lk(t->mu);
+    if (t->terminal) return; // timed out / cancelled: discard late result
+    if (Clock::now() >= t->deadline) {
+      t->terminal = true;
+      t->timed_out = true;
+      t->error = ErrorCode::Timeout;
+      t->payload.clear();
+      transitioned = true;
+    } else {
+      t->terminal = true;
+      t->error = r.error;
+      t->payload = (r.error == ErrorCode::Ok) ? std::move(r.payload) : std::string();
+      transitioned = true;
+    }
   }
-  t->terminal = true;
-  t->error = r.error;
-  t->payload = (r.error == ErrorCode::Ok) ? std::move(r.payload) : std::string();
+  if (transitioned && opts_.on_complete) {
+    try { opts_.on_complete(); } catch (...) {}
+  }
 }
 
 void WorkerPool::reap_locked() {
@@ -186,6 +199,7 @@ void WorkerPool::run() {
         task->fn = nullptr;
         continue;
       }
+      bool expired_in_queue = false;
       if (Clock::now() >= task->deadline) {
         task->terminal = true;
         task->timed_out = true;
@@ -193,11 +207,19 @@ void WorkerPool::run() {
         task->payload.clear();
         task->cancel.store(true, std::memory_order_release);
         task->fn = nullptr;
-        continue;
+        expired_in_queue = true;
       }
-      task->started = true;
-      fn = std::move(task->fn);
-      task->fn = nullptr;
+      if (!expired_in_queue) {
+        task->started = true;
+        fn = std::move(task->fn);
+        task->fn = nullptr;
+      }
+    }
+    if (!fn) {
+      if (opts_.on_complete) {
+        try { opts_.on_complete(); } catch (...) {}
+      }
+      continue;
     }
     CoResult r;
     try {

@@ -336,7 +336,7 @@ const char* kAcceptedCommon[] = {
     "guided_json", "guided_regex", "guided_choice", "guided_grammar",
     "priority", "logprobs", "ignore_eos",
     "timings_per_token", "return_progress", "session_id", "n_probs",
-    "control_vector", "npack", "npacks",
+    "control_vector", "npack", "npacks", "coproc", "coproc_tags",
     "ngram_ban_n", "ngram_window", "ngram_whitelist", "no_repeat_ngram_whitelist",
     "no_repeat_ngram_size", "no_repeat_ngram_window_size",
 };
@@ -1150,6 +1150,41 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
         if (mode_list == 2 || mode_single == 2)      r->npack_mode = 2;
         else if (mode_list == 1 || mode_single == 1) r->npack_mode = 1;
         else if (mode_list == 0 || mode_single == 0) r->npack_mode = 0;
+    }
+
+    /* OMNI-ONLY: Inline Co-Processor Bus per-request selector (`coproc` and/or `coproc_tags`). */
+    {
+        if (const auto it = b.find("coproc"); it != b.end() && !it->is_null()) {
+            if (it->is_boolean()) {
+                r->coproc_mode = it->get<bool>() ? 1 : 0;
+            } else {
+                *err = err_bad("coproc", "expected boolean");
+                return RAD_E_INVAL;
+            }
+        }
+        if (const auto it = b.find("coproc_tags"); it != b.end() && !it->is_null()) {
+            if (!it->is_array() || it->size() > 8u) {
+                *err = err_bad("coproc_tags", "expected array of up to 8 tag names");
+                return RAD_E_INVAL;
+            }
+            for (const auto& el : *it) {
+                if (!el.is_string()) {
+                    *err = err_bad("coproc_tags", "each tag entry must be a string");
+                    return RAD_E_INVAL;
+                }
+                std::string t = el.get<std::string>();
+                for (char& c : t)
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                if (t != "math" && t != "cas" && t != "text" && t != "sym") {
+                    *err = err_bad("coproc_tags", "unsupported coproc tag (supported: math, cas, text, sym)");
+                    return RAD_E_INVAL;
+                }
+                if (std::find(r->coproc_tags.begin(), r->coproc_tags.end(), t) == r->coproc_tags.end()) {
+                    r->coproc_tags.push_back(std::move(t));
+                }
+            }
+            if (r->coproc_mode < 0) r->coproc_mode = r->coproc_tags.empty() ? 0 : 1;
+        }
     }
 
     /* stop: a string or an array of strings. Bounded in count and length because every stop

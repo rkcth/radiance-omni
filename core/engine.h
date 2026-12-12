@@ -24,6 +24,7 @@
 #include "cvec.h"
 #include "cvec_softshield.h"
 #include "npack_runtime.h"
+#include "coproc_runtime.h"
 #include <map>
 #include <set>
 #include "build/startup.h"
@@ -1381,6 +1382,10 @@ private:
     MultilingualGuard                                      mguard_;
     /* OMNI-ONLY: npack v1 Universal Ring Bus runtime (inert unless socket loaded). */
     NpackRuntime                                           npack_rt_;
+#ifdef RAD_OMNI_ONLY
+    CoprocRuntime                                          coproc_rt_;
+    std::unique_ptr<Tokenizer>                             coproc_tok_;
+#endif
     MultilingualGuardConfig                                mguard_cfg_{};
     std::shared_ptr<const MguardFenceVocab>                mguard_fence_vocab_;
     std::unordered_map<uint64_t, MguardSeqEntry>           mguard_states_;
