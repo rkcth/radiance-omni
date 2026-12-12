@@ -241,7 +241,7 @@ int main(int argc, char** argv) try {
     if (argc != 2 && !catalogue) { std::fprintf(stderr, "usage: %s path/to/libr3d.so [--catalogue-only]\n", argv[0]); return 2; }
     KernelPlugin library;
     library.open_or_throw(argv[1], false);
-    const RadKernelRow* row_ptr = nullptr;
+    const RadKernelInfo* row_ptr = nullptr;
     try {
         row_ptr = library.row_or_throw("embed_lookup_iqr", nullptr, true);
     } catch (const std::exception&) {
