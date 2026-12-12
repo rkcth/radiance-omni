@@ -721,4 +721,109 @@ TEST(npack_pr4_oai_request_parsing) {
         server::Endpoint::Chat, false, &err), RAD_E_INVAL);
 }
 
+TEST(npack_multi_prototype_cast_gate) {
+    const std::string_view parts[2] = { "PLAN", "." };
+    const uint64_t key_plan = npack_hash_lexeme_ngram(parts, 2, 0);
+    TempFixture fx;
+    CHECK(fx.build(key_plan));
+    std::string err;
+
+    /* Rewrite fixture .npack with K=4 orthogonal CAST prototypes + per-prototype tau[4]. */
+    NpackFile orig;
+    CHECK_EQ(orig.open(fx.npack_path, NpackKind::Npk1, true, true, &err), RAD_OK);
+    const size_t dg = static_cast<size_t>(TempFixture::kHc * TempFixture::kDCore);
+    constexpr uint64_t K = 4u;
+    std::vector<float> v4(K * dg, 0.0f);
+    std::vector<float> mu4(K * dg, 0.0f);
+    std::vector<float> tau4 = { 0.8f, 0.8f, 0.5f, 0.8f };
+    for (uint64_t k = 0; k < K; ++k) {
+        v4[k * dg + k] = 1.0f; /* prototype k fires on coordinate k */
+    }
+
+    const std::string k4_path = fx.npack_path + ".k4";
+    {
+        std::vector<NpackTensorWrite> wts;
+        for (const auto& tv : orig.tensors()) {
+            if (tv.name == "cast_gate.v" || tv.name == "cast_gate.mu" || tv.name == "cast_gate.tau")
+                continue;
+            NpackTensorWrite wt{};
+            wt.name = tv.name;
+            wt.dtype = tv.dtype;
+            wt.flags = tv.flags;
+            for (uint32_t d = 0; d < tv.ndim; ++d) wt.shape.push_back(tv.shape[d]);
+            wt.data = tv.data;
+            wt.byte_size = tv.byte_size;
+            wts.push_back(std::move(wt));
+        }
+        wts.push_back({ "cast_gate.v", NPK_DTYPE_F32, 0, { K, dg }, v4.data(), v4.size() * 4 });
+        wts.push_back({ "cast_gate.mu", NPK_DTYPE_F32, 0, { K, dg }, mu4.data(), mu4.size() * 4 });
+        wts.push_back({ "cast_gate.tau", NPK_DTYPE_F32, 0, { K }, tau4.data(), tau4.size() * 4 });
+        CHECK_EQ(npack_write_file(k4_path, NpackKind::Npk1, orig.manifest(), wts, orig.flags(), 1, 1, &err), RAD_OK);
+    }
+
+    /* Hostile K=9 must fail closed in NpackFile::open. */
+    const std::string bad_k9_path = fx.npack_path + ".bad_k9";
+    {
+        std::vector<float> v9(9u * dg, 0.0f);
+        std::vector<NpackTensorWrite> wts;
+        for (const auto& tv : orig.tensors()) {
+            if (tv.name == "cast_gate.v" || tv.name == "cast_gate.mu") continue;
+            NpackTensorWrite wt{};
+            wt.name = tv.name;
+            wt.dtype = tv.dtype;
+            wt.flags = tv.flags;
+            for (uint32_t d = 0; d < tv.ndim; ++d) wt.shape.push_back(tv.shape[d]);
+            wt.data = tv.data;
+            wt.byte_size = tv.byte_size;
+            wts.push_back(std::move(wt));
+        }
+        wts.push_back({ "cast_gate.v", NPK_DTYPE_F32, 0, { 9u, dg }, v9.data(), v9.size() * 4 });
+        wts.push_back({ "cast_gate.mu", NPK_DTYPE_F32, 0, { 9u, dg }, v9.data(), v9.size() * 4 });
+        CHECK_EQ(npack_write_file(bad_k9_path, NpackKind::Npk1, orig.manifest(), wts, orig.flags(), 1, 1, &err), RAD_OK);
+        NpackFile bad_f;
+        CHECK(bad_f.open(bad_k9_path, NpackKind::Npk1, true, true, &err) != RAD_OK);
+    }
+
+    NpackRuntime rt;
+    std::vector<NpackRankTarget> targets = { NpackRankTarget{-1, 15} };
+    CHECK_EQ(rt.load_socket(fx.nsock_path, "qwen4exp", TempFixture::kDCore, TempFixture::kHc, 40,
+                            targets, 8, &err), RAD_OK);
+    CHECK_EQ(rt.mount_ring("coding", k4_path, 1.0f, &err), RAD_OK);
+
+    const Json j = Json::parse(rt.list_json(false));
+    CHECK_EQ(j["rings"][0]["cast_n_proto"].get<uint32_t>(), 4u);
+
+    const RadNpackRuntimeView* v = rt.rank_view(0);
+    CHECK(v != nullptr);
+    CHECK_EQ(v->n_cast_layers, 1u);
+    const RadNpackCastLayerView& cl = v->cast_layers[0];
+    CHECK_EQ(cl.n_gates, kRadNpackMaxCastGates);
+
+    /* 2 rows: seq_slot 1 aligns with prototype 2 (fires); seq_slot 2 aligns with orthogonal coord 5 (silent). */
+    std::vector<uint16_t> h_bf16(2u * dg, 0u);
+    h_bf16[0u * dg + 2u] = rad_npack_f32_to_bf16(1.0f); /* matches proto #2 (tau=0.5) */
+    h_bf16[1u * dg + 5u] = rad_npack_f32_to_bf16(1.0f); /* orthogonal to all 4 protos */
+    const uint32_t on_rows[4] = {
+        rad_npack_pack_on_w0(1u, 0u), rad_npack_pack_on_w1(1u, kRadNpackPhasePrefillLast),
+        rad_npack_pack_on_w0(1u, 0u), rad_npack_pack_on_w1(2u, kRadNpackPhasePrefillLast),
+    };
+    v->seq_active[1] = 0u;
+    v->seq_active[2] = 1u; /* pre-set to verify miss clears bit 0 */
+
+    npack_ref::npack_cast_gate(
+        h_bf16.data(), npack_ref::ElemDtype::BF16, dg,
+        static_cast<const float*>(cl.v_gate), cl.d_gate,
+        static_cast<const float*>(cl.mu_gate), cl.d_gate,
+        static_cast<const RadNpackCastGateParam*>(cl.gate_params), cl.n_gates,
+        on_rows, v->seq_active, v->max_seqs, nullptr, nullptr, 0,
+        2u, v->d_core, v->n_hc, cl.d_gate);
+    CHECK_EQ(v->seq_active[1], 1u); /* proto #2 fired -> bit 0 latched ON */
+    CHECK_EQ(v->seq_active[2], 0u); /* all 4 protos missed -> bit 0 latched OFF */
+
+    rt.clear();
+    std::error_code ec;
+    std::filesystem::remove(k4_path, ec);
+    std::filesystem::remove(bad_k9_path, ec);
+}
+
 RAD_TEST_MAIN()

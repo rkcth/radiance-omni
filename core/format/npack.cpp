@@ -763,17 +763,31 @@ int NpackFile::validate_tensor_semantics(std::string* err) {
             return fail("engram.inv_freq_scale length must equal 1 + num_active_slots");
     }
 
-    /* 2. CAST gate tensor invariants. */
-    const NpackTensorView* cg_v  = find("cast_gate.v");
-    const NpackTensorView* cg_mu = find("cast_gate.mu");
+    /* 2. CAST gate tensor invariants (1D [d_gate] for K=1 OR 2D [K, d_gate] for 1<=K<=8). */
+    const NpackTensorView* cg_v   = find("cast_gate.v");
+    const NpackTensorView* cg_mu  = find("cast_gate.mu");
+    const NpackTensorView* cg_tau = find("cast_gate.tau");
     if ((cg_v != nullptr) != (cg_mu != nullptr))
         return fail("cast_gate.v and cast_gate.mu must both be present");
+    if (cg_tau != nullptr && (!cg_v || !cg_mu))
+        return fail("cast_gate.tau requires cast_gate.v and cast_gate.mu");
     if (cg_v && cg_mu) {
-        if (cg_v->ndim != 1 || cg_v->dtype != NPK_DTYPE_F32 ||
-            cg_mu->ndim != 1 || cg_mu->dtype != NPK_DTYPE_F32)
-            return fail("cast_gate.v and cast_gate.mu must be 1D F32");
-        if (cg_v->shape[0] != cg_mu->shape[0])
-            return fail("cast_gate.v and cast_gate.mu length mismatch");
+        if ((cg_v->ndim != 1 && cg_v->ndim != 2) || cg_v->dtype != NPK_DTYPE_F32 ||
+            cg_mu->ndim != cg_v->ndim || cg_mu->dtype != NPK_DTYPE_F32)
+            return fail("cast_gate.v and cast_gate.mu must be matching 1D or 2D F32");
+        if (cg_v->ndim == 1) {
+            if (cg_v->shape[0] != cg_mu->shape[0] || cg_v->shape[0] == 0)
+                return fail("cast_gate.v and cast_gate.mu length mismatch");
+        } else {
+            if (cg_v->shape[0] != cg_mu->shape[0] || cg_v->shape[1] != cg_mu->shape[1] ||
+                cg_v->shape[0] == 0 || cg_v->shape[0] > 8u || cg_v->shape[1] == 0)
+                return fail("cast_gate.v and cast_gate.mu 2D shape must be [1..8, d_gate]");
+        }
+        const uint64_t k_proto = (cg_v->ndim == 2) ? cg_v->shape[0] : 1u;
+        if (cg_tau) {
+            if (cg_tau->ndim != 1 || cg_tau->dtype != NPK_DTYPE_F32 || cg_tau->shape[0] != k_proto)
+                return fail("cast_gate.tau must be 1D F32 with length K matching cast_gate.v");
+        }
     }
 
     /* 3. NSK1 Socket Adapter per-slot tensor invariants (unconditional fail-closed). */
@@ -915,7 +929,7 @@ int npack_validate_socket_compat(const NpackFile& pack, const NpackFile& sock,
         return fail("pack and socket slot_layer_ids mappings disagree");
     }
     if (const NpackTensorView* cg_v = pack.find("cast_gate.v")) {
-        const uint64_t gdim = cg_v->shape[0];
+        const uint64_t gdim = (cg_v->ndim == 2) ? cg_v->shape[1] : cg_v->shape[0];
         const bool ok_bus  = (gdim == (uint64_t)sm.d_ring);
         const bool ok_core = (sm.d_core > 0 && gdim == (uint64_t)sm.d_core);
         uint64_t full_dim = 0;

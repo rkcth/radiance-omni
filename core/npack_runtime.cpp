@@ -657,13 +657,19 @@ int NpackRuntime::mount_ring(const std::string& name,
             if (err) *err = "NPK1 CAST gate missing valid gate_layer";
             return RAD_E_FORMAT;
         }
-        const NpackTensorView* tv_v  = pk.find("cast_gate.v");
-        const NpackTensorView* tv_mu = pk.find("cast_gate.mu");
-        if (!tv_v || !tv_mu || tv_v->numel() != tv_mu->numel()) {
+        const NpackTensorView* tv_v   = pk.find("cast_gate.v");
+        const NpackTensorView* tv_mu  = pk.find("cast_gate.mu");
+        const NpackTensorView* tv_tau = pk.find("cast_gate.tau");
+        if (!tv_v || !tv_mu || tv_v->ndim != tv_mu->ndim || tv_v->numel() != tv_mu->numel()) {
             if (err) *err = "NPK1 missing or mismatched cast_gate.v / cast_gate.mu";
             return RAD_E_FORMAT;
         }
-        const uint64_t dg = tv_v->numel();
+        const uint64_t k_proto = (tv_v->ndim == 2) ? tv_v->shape[0] : 1u;
+        const uint64_t dg      = (tv_v->ndim == 2) ? tv_v->shape[1] : tv_v->shape[0];
+        if (k_proto == 0u || k_proto > kRadNpackMaxCastPrototypes) {
+            if (err) *err = "NPK1 cast_gate prototype count K must be in [1..8]";
+            return RAD_E_FORMAT;
+        }
         if (dg != d_core_ && dg != static_cast<uint64_t>(n_hc_) * d_core_) {
             if (err) *err = "NPK1 cast_gate dim must equal d_core or n_hc * d_core";
             return RAD_E_FORMAT;
@@ -672,9 +678,26 @@ int NpackRuntime::mount_ring(const std::string& name,
             !pk.read_f32(*tv_mu, &nr.cast_mu_host, err)) {
             return RAD_E_FORMAT;
         }
-        nr.cast_layer  = gl;
-        nr.cast_d_gate = static_cast<uint32_t>(dg);
-        nr.cast_tau    = static_cast<float>(pm.cast_tau_gate);
+        if (tv_tau) {
+            if (!pk.read_f32(*tv_tau, &nr.cast_taus_host, err) ||
+                nr.cast_taus_host.size() != k_proto) {
+                if (err && err->empty()) *err = "NPK1 cast_gate.tau length mismatch";
+                return RAD_E_FORMAT;
+            }
+            for (float tk : nr.cast_taus_host) {
+                if (!std::isfinite(tk)) {
+                    if (err) *err = "NPK1 cast_gate.tau contains non-finite value";
+                    return RAD_E_FORMAT;
+                }
+            }
+        } else {
+            nr.cast_taus_host.assign(static_cast<size_t>(k_proto),
+                                     static_cast<float>(pm.cast_tau_gate));
+        }
+        nr.cast_layer   = gl;
+        nr.cast_d_gate  = static_cast<uint32_t>(dg);
+        nr.cast_n_proto = static_cast<uint32_t>(k_proto);
+        nr.cast_tau     = nr.cast_taus_host.front();
     }
 
     /* Extract shared Engram host buffers once. */
@@ -859,6 +882,23 @@ int NpackRuntime::mount_ring(const std::string& name,
                 break;
             }
         }
+        /* Enforce per-layer prototype capacity (<= kRadNpackMaxCastGates) before mutating state. */
+        uint32_t layer_gates_after = nr.cast_n_proto;
+        for (uint32_t b = 0; b < kRadNpackMaxRings; ++b) {
+            if (b == target_bit || !rings_[b].occupied || !rings_[b].has_cast ||
+                rings_[b].cast_layer != nr.cast_layer) {
+                continue;
+            }
+            layer_gates_after += rings_[b].cast_n_proto;
+        }
+        if (layer_gates_after > kRadNpackMaxCastGates) {
+            free_ring_locked(&nr);
+            if (err) {
+                *err = "exceeded kRadNpackMaxCastGates (" + std::to_string(kRadNpackMaxCastGates) +
+                       ") total CAST gate prototypes on layer " + std::to_string(nr.cast_layer);
+            }
+            return RAD_E_FULL;
+        }
         if (!found) {
             if (cast_layers_locked_) {
                 free_ring_locked(&nr);
@@ -876,9 +916,9 @@ int NpackRuntime::mount_ring(const std::string& name,
                 return RAD_E_FULL;
             }
             const size_t vec_bytes =
-                static_cast<size_t>(kRadNpackMaxRings) * nr.cast_d_gate * sizeof(float);
+                static_cast<size_t>(kRadNpackMaxCastGates) * nr.cast_d_gate * sizeof(float);
             const size_t prm_bytes =
-                static_cast<size_t>(kRadNpackMaxRings) * sizeof(RadNpackCastGateParam);
+                static_cast<size_t>(kRadNpackMaxCastGates) * sizeof(RadNpackCastGateParam);
             for (size_t ri = 0; ri < ranks_.size(); ++ri) {
                 RankSocketAlloc::CastLayerAlloc cl{};
                 cl.layer_idx = nr.cast_layer;
@@ -1015,14 +1055,14 @@ int NpackRuntime::sync_rank_tables_locked(std::string* err) {
             }
         }
         for (auto& cl : rk.cast_layers) {
-            std::vector<float> v_all(static_cast<size_t>(kRadNpackMaxRings) * cl.d_gate, 0.0f);
-            std::vector<float> mu_all(static_cast<size_t>(kRadNpackMaxRings) * cl.d_gate, 0.0f);
-            std::array<RadNpackCastGateParam, kRadNpackMaxRings> prms{};
-            for (uint32_t b = 0; b < kRadNpackMaxRings; ++b) {
-                prms[b].ring_bit = 0xFFFFFFFFu;
-                prms[b].tau_gate = 0.0f;
-                prms[b].flags    = 0u;
-                prms[b].reserved = 0u;
+            std::vector<float> v_all(static_cast<size_t>(kRadNpackMaxCastGates) * cl.d_gate, 0.0f);
+            std::vector<float> mu_all(static_cast<size_t>(kRadNpackMaxCastGates) * cl.d_gate, 0.0f);
+            std::array<RadNpackCastGateParam, kRadNpackMaxCastGates> prms{};
+            for (uint32_t g = 0; g < kRadNpackMaxCastGates; ++g) {
+                prms[g].ring_bit = 0xFFFFFFFFu;
+                prms[g].tau_gate = 0.0f;
+                prms[g].flags    = 0u;
+                prms[g].reserved = 0u;
             }
             uint32_t g_idx = 0u;
             for (uint32_t b = 0; b < kRadNpackMaxRings; ++b) {
@@ -1030,16 +1070,22 @@ int NpackRuntime::sync_rank_tables_locked(std::string* err) {
                     rings_[b].cast_layer != cl.layer_idx) {
                     continue;
                 }
-                const size_t off = static_cast<size_t>(g_idx) * cl.d_gate;
-                std::memcpy(v_all.data() + off, rings_[b].cast_v_host.data(),
-                            cl.d_gate * sizeof(float));
-                std::memcpy(mu_all.data() + off, rings_[b].cast_mu_host.data(),
-                            cl.d_gate * sizeof(float));
-                prms[g_idx].tau_gate = rings_[b].cast_tau;
-                prms[g_idx].ring_bit = b;
-                prms[g_idx].flags    = 0u;
-                prms[g_idx].reserved = 0u;
-                ++g_idx;
+                const uint32_t kp = rings_[b].cast_n_proto;
+                for (uint32_t k = 0; k < kp && g_idx < kRadNpackMaxCastGates; ++k) {
+                    const size_t dst_off = static_cast<size_t>(g_idx) * cl.d_gate;
+                    const size_t src_off = static_cast<size_t>(k) * cl.d_gate;
+                    std::memcpy(v_all.data() + dst_off, rings_[b].cast_v_host.data() + src_off,
+                                cl.d_gate * sizeof(float));
+                    std::memcpy(mu_all.data() + dst_off, rings_[b].cast_mu_host.data() + src_off,
+                                cl.d_gate * sizeof(float));
+                    prms[g_idx].tau_gate = (k < rings_[b].cast_taus_host.size())
+                                               ? rings_[b].cast_taus_host[k]
+                                               : rings_[b].cast_tau;
+                    prms[g_idx].ring_bit = b;
+                    prms[g_idx].flags    = 0u;
+                    prms[g_idx].reserved = 0u;
+                    ++g_idx;
+                }
             }
             if (!upload_buf(cl.v_gate, v_all.data(), v_all.size() * sizeof(float)) ||
                 !upload_buf(cl.mu_gate, mu_all.data(), mu_all.size() * sizeof(float)) ||
@@ -1291,8 +1337,9 @@ std::string NpackRuntime::list_json(bool include_paths) const {
         r["has_cast"]     = rings_[i].has_cast;
         r["has_flowgate"] = rings_[i].has_flowgate;
         if (rings_[i].has_cast) {
-            r["cast_layer"] = rings_[i].cast_layer;
-            r["cast_tau"]   = rings_[i].cast_tau;
+            r["cast_layer"]   = rings_[i].cast_layer;
+            r["cast_tau"]     = rings_[i].cast_tau;
+            r["cast_n_proto"] = rings_[i].cast_n_proto;
         }
         if (include_paths && !rings_[i].path.empty()) r["path"] = rings_[i].path;
         rings.push_back(std::move(r));
@@ -1344,7 +1391,7 @@ void NpackRuntime::publish_cast_layers_locked() {
             const auto& cl = rk.cast_layers[ci];
             v.cast_layers[ci].layer_idx   = cl.layer_idx;
             v.cast_layers[ci].d_gate      = cl.d_gate;
-            v.cast_layers[ci].n_gates     = kRadNpackMaxRings;
+            v.cast_layers[ci].n_gates     = kRadNpackMaxCastGates;
             v.cast_layers[ci].v_gate      = cl.v_gate.ptr;
             v.cast_layers[ci].mu_gate     = cl.mu_gate.ptr;
             v.cast_layers[ci].gate_params = cl.gate_params.ptr;
