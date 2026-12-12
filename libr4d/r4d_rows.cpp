@@ -2526,7 +2526,7 @@ static const RadConstraint cHcNpackSocketInject[] = {
 };
 static const RadConstraint cHcNpackCastGate[] = {
     C_GE("d_core", 1), C_GE("hc", 1), C_LE("hc", 8), C_GE("d_gate", 1),
-    C_GE("n_gates", 1), C_LE("n_gates", 16), C_GE("max_seqs", 1),
+    C_GE("n_gates", 1), C_LE("n_gates", 64), C_GE("max_seqs", 1),
     C_IN("dtype", "bf16,f32"),
 };
 /* The activation width the column loop vectorises over; M is unbounded -- the kernel chunks rows. */
@@ -5771,7 +5771,7 @@ ROW_DEV_NOTUNE("hc_npack_socket_inject_bf16", "hc_npack_socket_inject", "norm",
 
 ROW_DEV_NOTUNE("hc_npack_cast_gate_bf16", "hc_npack_cast_gate", "norm",
     "npack v1 zero-sync prefill-last CAST router gate latching seq_active bits",
-    "any M, d_core >= 1, hc in [1, 8], d_gate in {d_core, hc*d_core}, n_gates in [1, 16]",
+    "any M, d_core >= 1, hc in [1, 8], d_gate in {d_core, hc*d_core}, n_gates in [1, 64]",
     "bf16/f32 h, f32 v_gate/mu_gate/hc_read/scores_out, u32 gate_params/on_rows/seq_active",
     R4D_PRIO_ONLY, cHcNpackCastGate, r4d_rad_hc_npack_cast_gate),
 };
