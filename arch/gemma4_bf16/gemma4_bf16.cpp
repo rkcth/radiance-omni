@@ -17,6 +17,7 @@
  * RedHatAI's gemma-4-31B-it-speculator.dflash2 (arch/common/rad_block_dflash2.h; 7 a pass).
  */
 #include <arch/rad_arch.h>
+#include <arch/rad_block_npack.h>
 #include <arch/rad_block_gemma4_audio.h>
 #include "rad_block_gemma4_unified.h"
 #include <arch/rad_block_gemma4_vision.h>
@@ -1208,6 +1209,8 @@ struct Layer {
     HcProject   proj{};
     HcCastRoute cast_route{};
     HcCastAdd   cast_add{};
+    /* OMNI-ONLY: npack v1 Universal Ring Bus layer hook. */
+    HcNpackLayer npack{};
     /* The prefill overlap's reductions (trunk_overlap): attn.op_ar and mlp.op_ar at `overlap` 1,
      * the narrow launch that leaves the CUs to the other slice's compute; 0 where not declared. */
     rad_op     op_ar_att_ov = 0, op_ar_ff_ov = 0;
@@ -1231,6 +1234,8 @@ struct Model {
     rad_kvgroup kv_s = 0, kv_g = 0;
 
     rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0, b_proj_on = 0, b_cast_on = 0;
+    /* OMNI-ONLY: npack v1 Universal Ring Bus shared state (zero buffers/ops when unmounted). */
+    HcNpackShared npack{};
     rad_buf b_qs = 0, b_ks = 0, b_vs = 0, b_attns = 0;   /* sliding rows */
     rad_buf b_qg = 0, b_kg = 0, b_vg = 0, b_atting = 0;  /* global rows  */
     rad_buf b_qkvs = 0, b_qkvg = 0;   /* the fused projections' rows, where a layer has one */
@@ -1501,6 +1506,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_x  = decl_b(b, nm.f("x"), g.act_dtype, {g.max_tok, g.n_embd});
     m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
     m.b_cast_on = HcCastRoute::declare_mask(b, nm.f("cast_on"), g, ctx->cvec);
+    /* OMNI-ONLY: npack v1 Universal Ring Bus (zero buffers & zero ops when unmounted). */
+    RAD_ARCH_TRY(m.npack.declare(b, nm, g, ctx, 1));
     m.b_h  = decl_b(b, nm.f("h"), g.act_dtype, {g.max_tok, g.n_embd});
     m.b_qs    = decl_b(b, nm.f("attn_qs"),   g.act_dtype, {g.max_tok, m.cs.q_dim()});
     m.b_ks    = decl_b(b, nm.f("attn_ks"),   g.act_dtype, {g.max_tok, m.cs.kv_dim()});
@@ -1755,6 +1762,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                             ctx->cvec, m.b_cast_on, m.b_x, 1));
         RAD_ARCH_TRY(lay.cast_add.declare(b, nm.f("blk.%lld.cast_add", (long long)l), g, l,
                                           ctx->cvec, m.b_cast_on, m.b_x, 1));
+        RAD_ARCH_TRY(lay.npack.declare(b, nm.f("blk.%lld.npack", (long long)l), g, l,
+                                       &m.npack, m.b_x));
 
         /* The tap: a row copy of the layer's output (after the scalar, HF's hidden_states[l + 1])
          * into the column slice the tap owns. It is declared here, in the layer it is issued
@@ -1772,7 +1781,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * output (an a4 linear's decode band aside), so a bf16 k or v beside an int8 q would read a
      * stale buffer. Otherwise the blocks keep their own norms, quantisers, post-norms and adds. */
     if (m.n_main > 0) {
-        bool ok = !m.b_proj_on && !m.b_cast_on;
+        bool ok = !m.b_proj_on && !m.b_cast_on && !m.npack.on();
         for (const Layer& lay : m.layers)
             ok = ok && lay.attn.reads_pair() && lay.mlp.ln_gu.pair();
         if (ok) {
@@ -2362,6 +2371,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         l.proj.step(c, batch, 0, T);
         l.cast_route.step(c, batch, 0, T);
         l.cast_add.step(c, batch, 0, T);
+        l.npack.step(c, batch, 0, T);
         /* The drafter's taps, once the layer's output is whole. Either way that is after the
          * scalar, since the junction applies it to the stream it writes. */
         for (int t = 0; t < m.n_taps && l.op_tap; ++t)

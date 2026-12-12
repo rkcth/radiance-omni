@@ -140,6 +140,7 @@
  *   name (linear_is_wnh, linear_retired).
  */
 #include <arch/rad_arch.h>
+#include <arch/rad_block_npack.h>
 #include <arch/rad_block_gemma4_vision.h>
 #include <arch/rad_block_hc.h>
 #include <arch/rad_linear.h>
@@ -271,6 +272,8 @@ struct Layer {
     HcProject proj{};
     HcCastRoute cast_route{};
     HcCastAdd cast_add{};
+    /* OMNI-ONLY: npack v1 Universal Ring Bus layer hook. */
+    HcNpackLayer npack{};
     /* Calibration: the attention's input (q, k and v share it), its output (this rank's columns,
      * o_proj's input), the dense arm's input and its gated product (this rank's columns, down's
      * input), and -- on a MoE -- the routed arm's inputs: the normed stream the experts' gate/up
@@ -344,6 +347,8 @@ struct Model {
     double  escale = 1.0, softcap = 0.0;
 
     rad_buf b_x = 0, b_h = 0, b_o = 0, b_proj_on = 0, b_cast_on = 0;
+    /* OMNI-ONLY: npack v1 Universal Ring Bus shared state (zero buffers/ops when unmounted). */
+    HcNpackShared npack{};
     rad_buf b_qkv = 0, b_qs = 0, b_atts = 0;               /* sliding; q_s where q is lifted */
     int     qrow = -1;               /* attn_paged_qrow resolved: -1 not asked yet, then 0 or 1 */
     rad_buf b_qf = 0, b_kf = 0, b_vf = 0, b_attf = 0;      /* full */
@@ -986,6 +991,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_x    = decl_b(b, nm.f("x"),     RAD_BF16, {T, E});
     m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
     m.b_cast_on = HcCastRoute::declare_mask(b, nm.f("cast_on"), g, ctx->cvec);
+    /* OMNI-ONLY: npack v1 Universal Ring Bus (zero buffers & zero ops when unmounted). */
+    RAD_ARCH_TRY(m.npack.declare(b, nm, g, ctx, 1));
     m.b_h    = decl_b(b, nm.f("h"),     RAD_BF16, {T, E});
     m.b_o    = decl_b(b, nm.f("o"),     RAD_BF16, {T, E});
     m.b_qkv  = decl_b(b, nm.f("qkv_s"), RAD_BF16, {T, qs + 2 * kvs});
@@ -1205,7 +1212,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const bool has_join_a = rad_op_declared(b, "norm_add_norm") != 0;
     const char* const join_r = m.exp_i8 ? "norm_add_norm_route_i8g" : "norm_add_norm_route";
     const bool has_join_r = rad_op_declared(b, join_r) != 0;
-    const bool has_join_f = rad_op_declared(b, "join_add_scale") != 0 && !m.b_proj_on && !m.b_cast_on;
+    const bool has_join_f = rad_op_declared(b, "join_add_scale") != 0 && !m.b_proj_on && !m.b_cast_on && !m.npack.on();
     const bool has_escale = rad_op_declared(b, "expert_scale") != 0;
     const bool has_qrow   = rad_op_declared(b, "attn_paged_qrow") != 0;
     int n_joins = 0, n_route = 0;
@@ -1769,6 +1776,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                           m.b_cast_on, m.b_x, 1));
         RAD_ARCH_TRY(y.cast_add.declare(b, nm.f("blk.%lld.cast_add", ll), g, l, ctx->cvec,
                                         m.b_cast_on, m.b_x, 1));
+        RAD_ARCH_TRY(y.npack.declare(b, nm.f("blk.%lld.npack", ll), g, l, &m.npack, m.b_x));
         n_joins += (y.op_join_a || y.op_join_r ? 1 : 0) + (y.op_join_f ? 1 : 0);
         n_route += y.op_join_r ? 1 : 0;
 
@@ -2308,6 +2316,7 @@ static void trunk(RadCtx* c, const Model& m, const RadBatch* batch) {
         y.proj.step(c, batch, 0, T);
         y.cast_route.step(c, batch, 0, T);
         y.cast_add.step(c, batch, 0, T);
+        y.npack.step(c, batch, 0, T);
 
         /* The tap comes after the layer scalar: HF's hidden_states[i + 1] is the decoder layer's
          * return value, which includes it. */
