@@ -12,10 +12,12 @@
 #include <cstring>
 
 /* Upper bounds matching abi/omni_npack_format.h (NPK_FLOW_MAX_RINGS = 16). */
-static constexpr uint32_t kRadNpackMaxRings  = 16u;
-static constexpr uint32_t kRadNpackMaxHc     = 8u;
-static constexpr uint32_t kRadNpackMaxHits   = 8u;
-static constexpr uint32_t kRadNpackMaxProbes = 32u;
+static constexpr uint32_t kRadNpackMaxRings          = 16u;
+static constexpr uint32_t kRadNpackMaxCastPrototypes = 8u;   /* max prototypes K per ring */
+static constexpr uint32_t kRadNpackMaxCastGates      = 64u;  /* max total CAST gate rows per layer */
+static constexpr uint32_t kRadNpackMaxHc             = 8u;
+static constexpr uint32_t kRadNpackMaxHits           = 8u;
+static constexpr uint32_t kRadNpackMaxProbes         = 32u;
 
 /* Word counts (32-bit u32 words) for structured POD device buffers. */
 static constexpr uint32_t kRadNpackOnRowWords     = 2u;   /* [0]=masks, [1]=(seq_slot<<8)|phase */

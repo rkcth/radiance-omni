@@ -2776,7 +2776,7 @@ extern "C" int r4d_rad_hc_npack_cast_gate(const RadArgs* a, RadStream s) {
     const long long max_seqs = r4d_geti_or(a, "max_seqs", 0);
 
     if (d_core <= 0 || hc <= 0 || hc > (long long)kRadNpackMaxHc ||
-        d_gate <= 0 || n_gates <= 0 || n_gates > (long long)kRadNpackMaxRings ||
+        d_gate <= 0 || n_gates <= 0 || n_gates > (long long)kRadNpackMaxCastGates ||
         max_seqs <= 0 || !npk_u32_ok(d_core) ||
         !npk_u32_ok(d_gate) || !npk_u32_ok(max_seqs))
         return R4D_NO(RAD_E_SHAPE);

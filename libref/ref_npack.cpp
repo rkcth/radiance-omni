@@ -335,7 +335,7 @@ int ref_hc_npack_cast_gate(const RadArgs* a, RadStream) {
     const int64_t max_seqs = ref::p_int(a, "max_seqs", 0);
 
     if (d_core <= 0 || hc <= 0 || hc > (int64_t)kRadNpackMaxHc ||
-        d_gate <= 0 || n_gates <= 0 || n_gates > (int64_t)kRadNpackMaxRings ||
+        d_gate <= 0 || n_gates <= 0 || n_gates > (int64_t)kRadNpackMaxCastGates ||
         max_seqs <= 0 || !npk_u32_ok(d_core) || !npk_u32_ok(d_gate) ||
         !npk_u32_ok(max_seqs))
         return RAD_E_SHAPE;

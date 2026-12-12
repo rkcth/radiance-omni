@@ -223,15 +223,17 @@ private:
         bool                 has_flowgate = false;
         int32_t              cast_layer   = -1;
         uint32_t             cast_d_gate  = 0;
+        uint32_t             cast_n_proto = 0;
         float                cast_tau     = 0.0f;
         NpackFlowGate        flow_gate{};
         /* Per-rank uploaded tensors for this ring ([n_ranks][...]). */
         std::vector<std::vector<DevBuf>> rank_bufs;
         /* Per-rank per-slot descriptors built for this ring ([n_ranks][n_slots]). */
         std::vector<std::vector<RadNpackRingSlotDesc>> rank_descs;
-        /* Host copy of CAST gate v & mu (f32) for fixed-address upload. */
+        /* Host copy of CAST gate v & mu ([K, d_gate] f32) and per-prototype tau ([K] f32). */
         std::vector<float>   cast_v_host;
         std::vector<float>   cast_mu_host;
+        std::vector<float>   cast_taus_host;
     };
 
     static bool alloc_buf(int device_id, size_t bytes, DevBuf* out, std::string* err);
