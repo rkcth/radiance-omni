@@ -1355,6 +1355,20 @@ add_test(NAME vendor_sums
          COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/vendor_sums.sh ${CMAKE_SOURCE_DIR})
 set_tests_properties(vendor_sums PROPERTIES LABELS "unit" TIMEOUT ${RAD_TEST_TIMEOUT})
 
+if(TARGET rad_coproc)
+  # OMNI-ONLY — DO NOT UPSTREAM: Standalone unit test suite for core/coproc (Bus, StreamParser,
+  # WorkerPool, RegisterStore, <sym>, <math>/<cas>/<units>, <text>). Links rad_coproc directly.
+  file(GLOB RAD_COPROC_TEST_SRC CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/coproc/*.cpp)
+  add_executable(coproc_test ${RAD_COPROC_TEST_SRC})
+  target_include_directories(coproc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/coproc)
+  target_link_libraries(coproc_test PRIVATE rad_coproc)
+  target_compile_options(coproc_test PRIVATE -Wall -Wextra -Wpedantic)
+  set_target_properties(coproc_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  add_test(NAME coproc_test COMMAND coproc_test)
+  set_tests_properties(coproc_test PROPERTIES LABELS "unit" TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_ENV}")
+endif()
+
 # ================================================================== tiers
 #
 # `fast` goes on every test registered above that carries none of slow, gpu, oot, perf, e2e and

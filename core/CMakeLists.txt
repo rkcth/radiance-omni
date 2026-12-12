@@ -74,6 +74,18 @@ target_include_directories(rad_json PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
 set_property(TARGET rad_json PROPERTY POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(rad_json PRIVATE rad_vendor_yyjson rad_simd)
 target_link_libraries(rad_core PUBLIC rad_json)
+if(RAD_OMNI_ONLY)
+  # OMNI-ONLY — DO NOT UPSTREAM: Inline Co-Processor Bus (<sym>, <math>/<cas>/<units>, <text>)
+  # and session working registers. Isolated static library with zero external dependencies.
+  file(GLOB RAD_COPROC_SRC CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/coproc/src/*.cpp)
+  add_library(rad_coproc STATIC ${RAD_COPROC_SRC})
+  target_include_directories(rad_coproc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/coproc/include)
+  target_include_directories(rad_coproc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/coproc/src)
+  set_property(TARGET rad_coproc PROPERTY POSITION_INDEPENDENT_CODE ON)
+  target_compile_options(rad_coproc PRIVATE -Wall -Wextra -Wpedantic)
+  target_link_libraries(rad_coproc PUBLIC Threads::Threads)
+  target_link_libraries(rad_core PUBLIC rad_coproc)
+endif()
 target_compile_definitions(rad_core PUBLIC RAD_VERSION="${PROJECT_VERSION}")
 if(RAD_ENABLE_KV_ROLLBACK_TEST_HOOK)
   # Scheduler is embedded in Engine and its test-only callback changes its class layout.
