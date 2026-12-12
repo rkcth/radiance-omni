@@ -775,12 +775,21 @@ TEST(sym_lookup_and_reindex_file_latency_under_1ms) {
   CancelFlag cancel{false};
 
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-  constexpr double kMaxQueryUs = 10000.0;
-  constexpr double kMaxReindexUs = 15000.0;
+  double max_query_us = 10000.0;
+  double max_reindex_us = 15000.0;
 #else
-  constexpr double kMaxQueryUs = 1000.0;
-  constexpr double kMaxReindexUs = 1000.0;
+  double max_query_us = 1000.0;
+  double max_reindex_us = 1000.0;
 #endif
+  if (const char* sc = std::getenv("RAD_TEST_CPU_BUDGET_SCALE"); sc && *sc) {
+    const double mult = std::atof(sc);
+    if (mult > 1.0) {
+      max_query_us *= mult;
+      max_reindex_us *= mult;
+    }
+  }
+  const double kMaxQueryUs = max_query_us;
+  const double kMaxReindexUs = max_reindex_us;
 
   auto bench = [&](const std::string& label, const std::string& query,
                    int iters) {
