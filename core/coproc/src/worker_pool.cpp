@@ -15,6 +15,10 @@ WorkerPool::WorkerPool(WorkerPoolOptions opts) : opts_(opts) {
 }
 
 WorkerPool::~WorkerPool() {
+  stop();
+}
+
+void WorkerPool::stop() {
   std::vector<std::shared_ptr<Task>> tasks;
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -42,6 +46,7 @@ WorkerPool::~WorkerPool() {
   for (auto& t : workers_) {
     if (t.joinable()) t.join();
   }
+  opts_.on_complete = nullptr;
 }
 
 uint64_t WorkerPool::submit(WorkFn fn, std::chrono::milliseconds timeout) {

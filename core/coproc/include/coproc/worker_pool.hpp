@@ -67,6 +67,10 @@ public:
   size_t pending() const;
   size_t workers() const { return workers_.size(); }
 
+  /// Synchronously cancels all pending work, joins all worker threads, and
+  /// clears the completion callback. Idempotent.
+  void stop();
+
 private:
   struct Task {
     uint64_t id = 0;

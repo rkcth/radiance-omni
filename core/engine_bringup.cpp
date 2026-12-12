@@ -3283,6 +3283,11 @@ int Engine::declare() {
         RAD_INFO("coproc: inline co-processor bus enabled (tags=[%s], workers=%d)",
                  tag_join.c_str(), cfg_.coproc_workers);
     }
+#else
+    if (cfg_.coproc_enable || !cfg_.coproc_tags.empty() || !cfg_.coproc_sym_root.empty()) {
+        RAD_ERR("coproc: inline co-processor bus requires RAD_OMNI_ONLY=ON");
+        return RAD_E_UNSUPPORTED;
+    }
 #endif
 
     /* Post-declare safety net for standalone grammar-jump verify windows: if a third-party or

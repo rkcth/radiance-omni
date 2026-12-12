@@ -76,7 +76,10 @@ void CoprocRuntime::clear() {
     enabled_tags_.clear();
     sym_snapshot_gen_ = 0;
 #ifdef RAD_OMNI_ONLY
-    /* Stop workers first so no async task touches bus_/regs_/coprocs during teardown. */
+    /* Synchronously stop and join all workers first so no background thread can touch
+     * bus_, regs_, sym_coproc_, or the Scheduler wake callback during teardown even if
+     * a parser still holds a shared_ptr to workers_. */
+    if (workers_) workers_->stop();
     workers_.reset();
     sym_coproc_.reset();
     bus_.reset();

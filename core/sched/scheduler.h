@@ -743,10 +743,12 @@ public:
     void    set_coproc_runtime(const CoprocRuntime* rt,
                                CoprocDecodeTokFn decode_fn,
                                CoprocEncodeFn encode_fn) {
+        std::lock_guard<std::mutex> lk(mu_);
         coproc_rt_        = rt;
         coproc_decode_fn_ = std::move(decode_fn);
         coproc_encode_fn_ = std::move(encode_fn);
     }
+    void    clear_coproc_runtime();
 #endif
     std::vector<int32_t> take_cast_route_slots() { return builder_.take_cast_route_slots(); }
     std::vector<CastRouteEvent> take_cast_route_events() { return builder_.take_cast_route_events(); }
@@ -1025,8 +1027,11 @@ private:
     CoprocDecodeTokFn    coproc_decode_fn_;
     CoprocEncodeFn       coproc_encode_fn_;
     void poll_coproc_locked();
-    void inject_coproc_outcome_locked(SchedReq& s, const coproc::CallOutcome& outcome,
+    /* Returns true if sink overflowed while pushing injected tokens (caller closes cleanly). */
+    bool inject_coproc_outcome_locked(SchedReq& s, const coproc::CallOutcome& outcome,
                                       int64_t pushed_ns);
+    int  clamp_coproc_draft_count_locked(const SchedReq& s, const int32_t* drafts,
+                                         int n_draft, bool is_tree) const;
     bool prompt_starts_in_think(const std::vector<int32_t>& prompt) const;
 #endif
     std::vector<uint64_t> restore_done_ids_;

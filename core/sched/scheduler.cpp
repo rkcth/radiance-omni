@@ -728,6 +728,34 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
             if (t < 0 || t >= prog_->meta.n_vocab) return RAD_E_INVAL;
         r->may_speculate = false;
     }
+#ifdef RAD_OMNI_ONLY
+    /* Fail closed when a client explicitly requests coproc=true on an unsupported server or
+     * incompatible request mode (embed, disaggregated prefill, grammar, logprobs, scored). */
+    if (r->coproc_req_explicit && r->coproc_enable) {
+        if (!coproc_rt_ || !coproc_rt_->enabled() || !coproc_decode_fn_ || !coproc_encode_fn_) {
+            RAD_WARN("request %llu refused: coproc=true requested but --coproc is not enabled",
+                     (unsigned long long)r->id);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (r->embed || r->parcel_out || !r->sp.grammar.empty() ||
+            r->token_scores || r->sp.n_probs >= 0) {
+            RAD_WARN("request %llu refused: coproc=true is incompatible with embed/parcel/grammar/logprobs/scored",
+                     (unsigned long long)r->id);
+            return RAD_E_INVAL;
+        }
+        for (const auto& t : r->coproc_tags) {
+            if (!coproc_rt_->has_tag(t)) {
+                RAD_WARN("request %llu refused: requested coproc tag '%s' is not enabled on this model",
+                         (unsigned long long)r->id, t.c_str());
+                return RAD_E_INVAL;
+            }
+        }
+    }
+#else
+    if (r->coproc_req_explicit && r->coproc_enable) {
+        return RAD_E_UNSUPPORTED;
+    }
+#endif
     /* With control-vector slots a projected request names its block of the table and holds it. One
      * without both would be hashed into the stock model's prefix cache and read whatever block
      * its offset names, so it is refused here whichever route built it. */
@@ -850,6 +878,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.coproc_hold_pipe = false;
     if (coproc_rt_ && coproc_rt_->enabled() && coproc_decode_fn_ && coproc_encode_fn_ &&
         !s.req->embed && !s.req->parcel_out && s.req->sp.grammar.empty() &&
+        !s.req->token_scores && s.req->sp.n_probs < 0 &&
         (!s.req->coproc_req_explicit || s.req->coproc_enable)) {
         const bool start_think = prompt_starts_in_think(s.req->prompt);
         s.coproc_parser = coproc_rt_->make_parser(s.req->id, s.req->coproc_tenant, start_think,
@@ -1124,27 +1153,9 @@ void Scheduler::resolve_decode_draft_locked(SchedReq& s, Request& r, int depth) 
     const int64_t spare = ctx_limit_ - 1 - (int64_t)r.n_computed;
     if (ctx_limit_ > 0 && s.n_draft > spare) s.n_draft = spare > 0 ? (int32_t)spare : 0;
 #ifdef RAD_OMNI_ONLY
-    /* Clamp speculative proposals before any '<' piece while inside <think> so a co-processor
-     * tag never opens/closes mid-spec-block (keeps KV & GDN linear state 100% exact without
-     * ever needing recurrent-state rollback). */
-    if (s.coproc_parser && s.coproc_parser->in_think() && s.n_draft > 0 && coproc_decode_fn_) {
-        if (s.draft_tree) {
-            for (int32_t j = 0; j < s.n_draft; ++j) {
-                if (coproc_decode_fn_(s.draft[j]).find('<') != std::string::npos) {
-                    s.n_draft = 0;
-                    s.draft_tree = false;
-                    break;
-                }
-            }
-        } else {
-            for (int32_t j = 0; j < s.n_draft; ++j) {
-                if (coproc_decode_fn_(s.draft[j]).find('<') != std::string::npos) {
-                    s.n_draft = j;
-                    break;
-                }
-            }
-        }
-    }
+    const int clamped = clamp_coproc_draft_count_locked(s, s.draft, s.n_draft, s.draft_tree);
+    if (clamped == 0 && s.draft_tree) s.draft_tree = false;
+    s.n_draft = clamped;
 #endif
     s.draft_grammar_jump = gjump && s.n_draft > 0;
 }
@@ -1241,6 +1252,11 @@ int Scheduler::peek_decode_draft_want_locked(SchedReq& s, const Request& r, int 
     if (!ngram && !gjump && n > cap) n = cap;
     const int64_t spare = ctx_limit_ - 1 - (int64_t)r.n_computed;
     if (ctx_limit_ > 0 && n > spare) n = spare > 0 ? (int32_t)spare : 0;
+#ifdef RAD_OMNI_ONLY
+    const int32_t* dptr = (ngram || suffix || gjump) ? buf : s.draft;
+    const bool dtree = (!ngram && !suffix && !gjump) && s.draft_tree;
+    n = clamp_coproc_draft_count_locked(s, dptr, n, dtree);
+#endif
     if (n < 0) n = 0;
     if (n > RAD_SCHED_MAX_SPEC) n = RAD_SCHED_MAX_SPEC;
     if (out_is_head) *out_is_head = (n > 0 && !ngram && !suffix && !gjump);
@@ -5993,12 +6009,14 @@ int Scheduler::commit(StepResult& res) {
                             s.coproc_hold_pipe = true;
                             coproc_triggered = true;
                         } else if (ev.kind == coproc::ParserEvent::Kind::CallDone) {
-                            inject_coproc_outcome_locked(s, ev.outcome, pushed_ns);
+                            if (inject_coproc_outcome_locked(s, ev.outcome, pushed_ns)) {
+                                overflowed = true;
+                            }
                             s.coproc_waiting = false;
                             coproc_triggered = true;
                         }
                     }
-                    if (!s.coproc_waiting) {
+                    if (!s.coproc_waiting && s.coproc_parser) {
                         s.coproc_hold_pipe = s.coproc_parser->is_buffering_or_open();
                     }
                 }
@@ -7256,9 +7274,39 @@ SchedMetrics Scheduler::metrics_locked() const {
 }
 
 #ifdef RAD_OMNI_ONLY
+void Scheduler::clear_coproc_runtime() {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& up : reqs_) {
+        if (!up) continue;
+        if (up->coproc_parser) {
+            up->coproc_parser.reset();
+            if (coproc_rt_ && up->req) coproc_rt_->close_stream(up->req->id, up->req->coproc_tenant);
+        }
+        up->coproc_waiting = false;
+        up->coproc_hold_pipe = false;
+    }
+    coproc_rt_        = nullptr;
+    coproc_decode_fn_ = nullptr;
+    coproc_encode_fn_ = nullptr;
+}
+
+int Scheduler::clamp_coproc_draft_count_locked(const SchedReq& s, const int32_t* drafts,
+                                               int n_draft, bool is_tree) const {
+    if (!s.coproc_parser || !s.coproc_parser->in_think() || n_draft <= 0 ||
+        !drafts || !coproc_decode_fn_) {
+        return n_draft;
+    }
+    for (int j = 0; j < n_draft; ++j) {
+        if (coproc_decode_fn_(drafts[j]).find('<') != std::string::npos) {
+            return is_tree ? 0 : j;
+        }
+    }
+    return n_draft;
+}
+
 bool Scheduler::prompt_starts_in_think(const std::vector<int32_t>& prompt) const {
     if (!coproc_decode_fn_ || prompt.empty()) return false;
-    const size_t tail_n = std::min<size_t>(prompt.size(), 32u);
+    const size_t tail_n = std::min<size_t>(prompt.size(), 128u);
     std::string tail;
     tail.reserve(tail_n * 8u);
     for (size_t i = prompt.size() - tail_n; i < prompt.size(); ++i) {
@@ -7270,15 +7318,15 @@ bool Scheduler::prompt_starts_in_think(const std::vector<int32_t>& prompt) const
     return last_close == std::string::npos || last_open > last_close;
 }
 
-void Scheduler::inject_coproc_outcome_locked(SchedReq& s, const coproc::CallOutcome& outcome,
+bool Scheduler::inject_coproc_outcome_locked(SchedReq& s, const coproc::CallOutcome& outcome,
                                              int64_t pushed_ns) {
-    if (!s.req || !coproc_encode_fn_) return;
+    if (!s.req || !coproc_encode_fn_) return false;
     Request& r = *s.req;
     const std::string rec = CoprocRuntime::format_injection_record(outcome);
     std::vector<int32_t> inj_toks;
     if (coproc_encode_fn_(rec, inj_toks) < 0 || inj_toks.empty()) {
-        if (coproc_rt_) coproc_rt_->note_call_done(outcome.error == coproc::ErrorCode::Ok, 0);
-        return;
+        if (coproc_rt_) coproc_rt_->note_call_done(false, 0);
+        return false;
     }
 
     int64_t room = r.max_tokens > 0
@@ -7287,15 +7335,19 @@ void Scheduler::inject_coproc_outcome_locked(SchedReq& s, const coproc::CallOutc
     if (ctx_limit_ > 0 && ctx_limit_ - 1 - s.seq_len() < room) {
         room = std::max<int64_t>(0, ctx_limit_ - 1 - s.seq_len());
     }
-    if (room <= 0) {
-        if (coproc_rt_) coproc_rt_->note_call_done(outcome.error == coproc::ErrorCode::Ok, 0);
-        return;
+    /* All-or-nothing injection: never emit a truncated partial canonical record. */
+    if (static_cast<int64_t>(inj_toks.size()) > room) {
+        if (coproc_rt_) coproc_rt_->note_call_done(false, 0);
+        return false;
     }
-    const size_t take = std::min<size_t>(inj_toks.size(), static_cast<size_t>(room));
+    for (int32_t tok : inj_toks) {
+        if (tok < 0) {
+            if (coproc_rt_) coproc_rt_->note_call_done(false, 0);
+            return false;
+        }
+    }
     bool overflowed = false;
-    for (size_t k = 0; k < take; ++k) {
-        const int32_t tok = inj_toks[k];
-        if (tok < 0) break;
+    for (int32_t tok : inj_toks) {
         r.output.push_back(tok);
         if (!server::sink_push(r.sink, tok, nullptr, pushed_ns)) {
             overflowed = true;
@@ -7307,12 +7359,10 @@ void Scheduler::inject_coproc_outcome_locked(SchedReq& s, const coproc::CallOutc
      * drafter state so DFlash2/MTP stays 100% synchronized with the new KV entries. */
     s.drafter_reset();
     if (coproc_rt_) {
-        coproc_rt_->note_call_done(outcome.error == coproc::ErrorCode::Ok,
-                                   static_cast<uint64_t>(take));
+        coproc_rt_->note_call_done(outcome.error == coproc::ErrorCode::Ok && !overflowed,
+                                   static_cast<uint64_t>(inj_toks.size()));
     }
-    if (overflowed) {
-        close_request(s, ReqState::Failed, "sink_overflow", in_step(s) || s.export_busy());
-    }
+    return overflowed;
 }
 
 void Scheduler::poll_coproc_locked() {
@@ -7325,10 +7375,15 @@ void Scheduler::poll_coproc_locked() {
         auto ev = s.coproc_parser->poll();
         if (!ev.has_value()) continue;
         s.coproc_waiting = false;
+        bool overflowed = false;
         if (ev->kind == coproc::ParserEvent::Kind::CallDone) {
-            inject_coproc_outcome_locked(s, ev->outcome, now_ns);
+            overflowed = inject_coproc_outcome_locked(s, ev->outcome, now_ns);
         }
-        s.coproc_hold_pipe = s.coproc_parser && s.coproc_parser->is_buffering_or_open();
+        if (overflowed) {
+            close_request(s, ReqState::Failed, "sink_overflow", in_step(s) || s.export_busy());
+        } else {
+            s.coproc_hold_pipe = s.coproc_parser && s.coproc_parser->is_buffering_or_open();
+        }
     }
 }
 #endif

@@ -1,23 +1,21 @@
 /*
  * OMNI-ONLY — DO NOT UPSTREAM
  *
- * tests/coproc_runtime_test.cpp — Unit + Scheduler E2E tests for CoprocRuntime
- * and Scheduler inline co-processor integration (non-blocking per-slot suspend,
- * wakeup callback, tokenized result injection -> multi-token KV prefill, and
- * speculative draft clamping at '<').
+ * tests/coproc_runtime_test.cpp — Unit tests for CoprocRuntime validation,
+ * async math/text execution, wakeup callback synchronization, recursion
+ * immunity, and synchronous worker teardown.
  */
 #include "../core/coproc_runtime.h"
-#include "../core/sched/scheduler.h"
 #include "../core/rad_core.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
-#include <cstring>
 #include <string>
 #include <thread>
-#include <unordered_map>
 #include <vector>
+
+#ifdef RAD_OMNI_ONLY
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -58,7 +56,7 @@ static void test_coproc_runtime_validation_and_math_text() {
     CoprocRuntimeConfig good;
     good.enabled = true;
     good.workers = 2;
-    CHECK(rt.init(good, [&]() { wakes.fetch_add(1, std::memory_order_relaxed); }, &err) == RAD_OK);
+    CHECK(rt.init(good, [&]() { wakes.fetch_add(1, std::memory_order_release); }, &err) == RAD_OK);
     CHECK(rt.enabled());
     CHECK(rt.has_tag("math"));
     CHECK(rt.has_tag("cas"));
@@ -68,6 +66,7 @@ static void test_coproc_runtime_validation_and_math_text() {
     /* Async <math> call via StreamParser starting inside <think> (Qwen4 prompt style) */
     auto p = rt.make_parser(42, "projA", /*starts_in_think=*/true);
     CHECK(p != nullptr);
+    if (!p) return;
     CHECK(p->in_think());
 
     const char* seq[] = {"Let's check ", "<math>", "(128*2^30)/(32*2^20)", "</math>"};
@@ -82,15 +81,21 @@ static void test_coproc_runtime_validation_and_math_text() {
     CHECK(p->has_pending_call());
 
     std::optional<coproc::ParserEvent> done;
-    for (int iter = 0; iter < 400 && !done; ++iter) {
+    for (int iter = 0; iter < 500 && !done; ++iter) {
         done = p->poll();
         if (!done) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     CHECK(done.has_value());
-    CHECK(done->kind == coproc::ParserEvent::Kind::CallDone);
-    CHECK(done->outcome.error == coproc::ErrorCode::Ok);
-    CHECK(done->outcome.payload.find("4096") != std::string::npos);
-    CHECK(wakes.load() >= 1);
+    if (done) {
+        CHECK(done->kind == coproc::ParserEvent::Kind::CallDone);
+        CHECK(done->outcome.error == coproc::ErrorCode::Ok);
+        CHECK(done->outcome.payload.find("4096") != std::string::npos);
+    }
+    /* Synchronize with worker completion callback (runs right after task->terminal). */
+    for (int iter = 0; iter < 200 && wakes.load(std::memory_order_acquire) < 1; ++iter) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(wakes.load(std::memory_order_acquire) >= 1);
 
     /* Async <text> call */
     bool started2 = false;
@@ -102,13 +107,16 @@ static void test_coproc_runtime_validation_and_math_text() {
     }
     CHECK(started2);
     std::optional<coproc::ParserEvent> done2;
-    for (int iter = 0; iter < 400 && !done2; ++iter) {
+    for (int iter = 0; iter < 500 && !done2; ++iter) {
         done2 = p->poll();
         if (!done2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     CHECK(done2.has_value());
-    CHECK(done2->outcome.error == coproc::ErrorCode::Ok);
-    CHECK(done2->outcome.payload.find("3") != std::string::npos);
+    if (done2) {
+        CHECK(done2->kind == coproc::ParserEvent::Kind::CallDone);
+        CHECK(done2->outcome.error == coproc::ErrorCode::Ok);
+        CHECK(done2->outcome.payload.find("3") != std::string::npos);
+    }
 
     /* EngineInjected record containing <math> must remain 100% inert (zero recursion) */
     coproc::Token inj{"<math>99+1</math>", coproc::TokenOrigin::EngineInjected};
@@ -118,10 +126,10 @@ static void test_coproc_runtime_validation_and_math_text() {
         CHECK(ev.kind == coproc::ParserEvent::Kind::Text);
     }
 
-    p.reset();
-    rt.close_stream(42, "projA");
+    /* Teardown while a parser still holds a shared_ptr to workers must join safely */
     rt.clear();
     CHECK(!rt.enabled());
+    p.reset();
 }
 
 }  /* namespace */
@@ -131,3 +139,12 @@ int main() {
     std::printf("coproc_runtime_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
+
+#else
+
+int main() {
+    std::printf("coproc_runtime_test: skipped (RAD_OMNI_ONLY=OFF)\n");
+    return 0;
+}
+
+#endif

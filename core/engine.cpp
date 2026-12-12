@@ -1388,6 +1388,7 @@ Engine::~Engine() {
     }
     npack_rt_.clear();
 #ifdef RAD_OMNI_ONLY
+    sched_.clear_coproc_runtime();
     coproc_rt_.clear();
     coproc_tok_.reset();
 #endif
