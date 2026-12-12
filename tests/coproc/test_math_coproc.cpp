@@ -369,6 +369,38 @@ TEST(math_cas_alias_and_tag_capabilities) {
   CHECK_EQ(strict.execute(req, cancel).error, ErrorCode::Denied);
 }
 
+TEST(math_python_double_star_exponentiation) {
+  MathCoprocessor cp;
+  CancelFlag cancel{false};
+
+  // Numeric exact BigInt exponentiation via ** (including right-associativity).
+  auto r = run_query(cp, "10**22 - 134", cancel);
+  CHECK_EQ(r.error, ErrorCode::Ok);
+  CHECK_EQ(r.payload, std::string("9999999999999999999866"));
+
+  r = run_query(cp, "2**3**2", cancel);
+  CHECK_EQ(r.error, ErrorCode::Ok);
+  CHECK_EQ(r.payload, std::string("512"));
+
+  r = run_query(cp, "2**-2", cancel);
+  CHECK_EQ(r.error, ErrorCode::Ok);
+  CHECK_EQ(r.payload, run_query(cp, "2^-2", cancel).payload);
+
+  // Symbolic CAS expressions using Python ** syntax.
+  r = run_query(cp, "integrate(55*x**4, x)", cancel);
+  CHECK_EQ(r.error, ErrorCode::Ok);
+  CHECK_EQ(r.payload, std::string("11*x^(5)"));
+
+  r = run_query(cp, "diff(x**3, x)", cancel);
+  CHECK_EQ(r.error, ErrorCode::Ok);
+  CHECK_EQ(r.payload, std::string("3*x^(2)"));
+
+  // Hostile malformed triple-star must fail closed.
+  r = run_query(cp, "2***3", cancel);
+  CHECK_EQ(r.error, ErrorCode::InvalidQuery);
+  CHECK(r.payload.empty());
+}
+
 TEST(math_latency_micros_per_query) {
   MathCoprocessor cp;
   CancelFlag cancel{false};

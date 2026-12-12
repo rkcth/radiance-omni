@@ -43,6 +43,9 @@ private:
     if (c == '(') { kind_ = K::LP; text_ = s_.substr(pos_++, 1); return; }
     if (c == ')') { kind_ = K::RP; text_ = s_.substr(pos_++, 1); return; }
     if (c == ',') { kind_ = K::Comma; text_ = s_.substr(pos_++, 1); return; }
+    if (c == '*' && pos_ + 1 < s_.size() && s_[pos_ + 1] == '*') {
+      kind_ = K::Op; op_ = '^'; text_ = s_.substr(pos_, 2); pos_ += 2; return;
+    }
     if (c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '^') {
       kind_ = K::Op; op_ = c; text_ = s_.substr(pos_++, 1); return;
     }

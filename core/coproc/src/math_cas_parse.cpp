@@ -66,6 +66,13 @@ public:
     if (c == '(') { t_.kind = Token::Kind::LParen; t_.text = s_.substr(pos_++, 1); return; }
     if (c == ')') { t_.kind = Token::Kind::RParen; t_.text = s_.substr(pos_++, 1); return; }
     if (c == ',') { t_.kind = Token::Kind::Comma; t_.text = s_.substr(pos_++, 1); return; }
+    if (c == '*' && pos_ + 1 < s_.size() && s_[pos_ + 1] == '*') {
+      t_.kind = Token::Kind::Op;
+      t_.op = '^';
+      t_.text = s_.substr(pos_, 2);
+      pos_ += 2;
+      return;
+    }
     if (c == '+' || c == '-' || c == '*' || c == '/' || c == '^') {
       t_.kind = Token::Kind::Op;
       t_.op = c;
