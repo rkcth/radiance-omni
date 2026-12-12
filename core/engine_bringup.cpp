@@ -3238,6 +3238,53 @@ int Engine::declare() {
     run_declare_pass(true);
     if (npack_rt_.socket_loaded()) npack_rt_.lock_declared_cast_layers();
 
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY: Inline Co-Processor Bus bring-up (opt-in, default off). */
+    if (!cfg_.coproc_enable && (!cfg_.coproc_tags.empty() || !cfg_.coproc_sym_root.empty())) {
+        RAD_ERR("coproc: --coproc-tags / --coproc-sym-root require --coproc on");
+        return RAD_E_INVAL;
+    }
+    if (cfg_.coproc_enable) {
+        if (!vocab_ || !vocab_->ready()) {
+            RAD_ERR("coproc: --coproc on requires a ready model tokenizer/vocab");
+            return RAD_E_INVAL;
+        }
+        CoprocRuntimeConfig ccfg;
+        ccfg.enabled = true;
+        ccfg.sym_root = cfg_.coproc_sym_root;
+        ccfg.workers = cfg_.coproc_workers;
+        std::string cerr;
+        if (!cfg_.coproc_tags.empty()) {
+            const int rc_tags = CoprocRuntime::parse_tag_list(cfg_.coproc_tags, &ccfg.tags, &cerr);
+            if (rc_tags != RAD_OK) {
+                RAD_ERR("coproc: invalid --coproc-tags '%s': %s",
+                        cfg_.coproc_tags.c_str(), cerr.c_str());
+                return rc_tags;
+            }
+        }
+        const int rc_cp = coproc_rt_.init(ccfg, [this]() { sched_.wake(); }, &cerr);
+        if (rc_cp != RAD_OK) {
+            RAD_ERR("coproc: init failed: %s", cerr.c_str());
+            return rc_cp;
+        }
+        coproc_tok_ = std::make_unique<Tokenizer>();
+        const int rc_ctok = coproc_tok_->init(vocab_);
+        if (rc_ctok != RAD_OK) {
+            coproc_tok_.reset();
+            coproc_rt_.clear();
+            RAD_ERR("coproc: tokenizer init failed (%s)", rad_strerror(rc_ctok));
+            return rc_ctok;
+        }
+        std::string tag_join;
+        for (const auto& t : coproc_rt_.enabled_tags()) {
+            if (!tag_join.empty()) tag_join += ",";
+            tag_join += t;
+        }
+        RAD_INFO("coproc: inline co-processor bus enabled (tags=[%s], workers=%d)",
+                 tag_join.c_str(), cfg_.coproc_workers);
+    }
+#endif
+
     /* Post-declare safety net for standalone grammar-jump verify windows: if a third-party or
      * future embedding/pass-driven plugin declared `pooled_buf` / pass-driven mode, or an arch
      * plugin refused `max_spec > 0` with `RAD_E_UNSUPPORTED`, fall back cleanly to `max_spec = 0`

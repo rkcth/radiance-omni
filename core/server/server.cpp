@@ -819,6 +819,10 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.npack_req_mask     = npack_req_mask;
             rq.npack_salt         = npack_salt;
             rq.npack_gen          = npack_gen;
+            rq.coproc_req_explicit = (r.coproc_mode >= 0);
+            rq.coproc_enable       = (r.coproc_mode > 0);
+            rq.coproc_tags         = r.coproc_tags;
+            rq.coproc_tenant       = r.npack_project;
             rq.cast_suppress_steer = r.cast_suppress_steer || !r.sp.grammar.empty();
             rq.cast_turn_ctx = r.cast_turn_ctx;
             rq.cast_last_user_hash = r.cast_last_user_hash;
@@ -1045,6 +1049,8 @@ std::shared_ptr<KVParcel> Server::handoff_prefill(const OaiRequest& r, size_t p,
     rq.npack_req_mask     = 0u;
     rq.npack_salt         = 0ull;
     rq.npack_gen          = 0ull;
+    rq.coproc_req_explicit = true;
+    rq.coproc_enable       = false;
     rq.sink = &sink;
     const int64_t t0 = sink.t_start_ns();
     const uint64_t id = pre->deps_.sched->submit(std::move(rq));

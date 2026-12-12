@@ -69,6 +69,12 @@ public:
 
   void set_stream(std::string stream_id, std::string tenant);
   void reset_turn();
+  /// Seeds initial <think> state when the chat prompt already opened <think>.
+  void set_initial_think(bool open) noexcept {
+    think_depth_ = open ? 1 : 0;
+    mode_ = open ? Mode::Think : Mode::Text;
+    buf_.clear();
+  }
 
   /// Feeds one token. Returns zero or more events (text may be coalesced).
   std::vector<ParserEvent> push(const Token& tok);
@@ -98,6 +104,9 @@ public:
   void restore(const Snapshot& snap);
 
   bool in_think() const { return think_depth_ > 0; }
+  bool is_buffering_or_open() const noexcept {
+    return (mode_ != Mode::Text && mode_ != Mode::Think) || !buf_.empty();
+  }
   bool has_pending_call() const { return pending_.has_value(); }
   uint64_t snapshot_gen() const { return snapshot_gen_; }
   void set_snapshot_gen(uint64_t gen) { snapshot_gen_ = gen; }

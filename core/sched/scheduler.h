@@ -20,14 +20,13 @@
 #include "spec_budget.h"
 #include "suffix.h"
 #include "diag/diagnose.h"
+#include "../coproc_runtime.h"
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
-#ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
 #include <functional>
-#endif
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -239,6 +238,16 @@ struct SchedReq {
     uint32_t export_gen = 0;
     int64_t  export_cursor = -1;
     bool     export_busy() const { return export_copy_refs > 0; }
+
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY: Inline Co-Processor Bus per-sequence parser and async wait state.
+     * `coproc_waiting` suspends ONLY this slot while WorkerPool executes; other batch slots
+     * continue decoding at full speed. `coproc_hold_pipe` holds 1-step pipelining and draft
+     * proposals while a `<tag>` construct is open or buffered. */
+    std::unique_ptr<coproc::StreamParser> coproc_parser;
+    bool     coproc_waiting = false;
+    bool     coproc_hold_pipe = false;
+#endif
 
     /* The whole sequence is prompt ++ output; n_computed indexes into it. */
     int64_t  seq_len() const {
@@ -728,6 +737,17 @@ public:
     /* Per-engine CAST auto-routing runtime config and optional trace slot queue. */
     void    set_cast_config(const CastRuntimeConfig& cfg) { builder_.set_cast_config(cfg); }
     void    set_npack_runtime(const NpackRuntime* rt) { npack_rt_ = rt; builder_.set_npack_runtime(rt); }
+#ifdef RAD_OMNI_ONLY
+    using CoprocDecodeTokFn = std::function<std::string(int32_t)>;
+    using CoprocEncodeFn    = std::function<int(std::string_view, std::vector<int32_t>&)>;
+    void    set_coproc_runtime(const CoprocRuntime* rt,
+                               CoprocDecodeTokFn decode_fn,
+                               CoprocEncodeFn encode_fn) {
+        coproc_rt_        = rt;
+        coproc_decode_fn_ = std::move(decode_fn);
+        coproc_encode_fn_ = std::move(encode_fn);
+    }
+#endif
     std::vector<int32_t> take_cast_route_slots() { return builder_.take_cast_route_slots(); }
     std::vector<CastRouteEvent> take_cast_route_events() { return builder_.take_cast_route_events(); }
     /* Safely publish a deferred CAST route to a request's sink under Scheduler::mu_, skipping
@@ -1000,6 +1020,15 @@ private:
     int      n_deferred_ = 0;
     int32_t  n_restoring_ = 0;
     const NpackRuntime* npack_rt_ = nullptr;
+#ifdef RAD_OMNI_ONLY
+    const CoprocRuntime* coproc_rt_ = nullptr;
+    CoprocDecodeTokFn    coproc_decode_fn_;
+    CoprocEncodeFn       coproc_encode_fn_;
+    void poll_coproc_locked();
+    void inject_coproc_outcome_locked(SchedReq& s, const coproc::CallOutcome& outcome,
+                                      int64_t pushed_ns);
+    bool prompt_starts_in_think(const std::vector<int32_t>& prompt) const;
+#endif
     std::vector<uint64_t> restore_done_ids_;
     /* Items a waiting request needs encoded, in FIFO order; each queued at most once
      * (Item::queued) and tagged with its owning request id so cancellation purges unstarted work

@@ -26,6 +26,7 @@ struct WorkerPoolOptions {
   size_t worker_count = 2;
   size_t max_queue = 64;        // bounded: submit() never blocks
   size_t max_tracked_tasks = 4096; // hard cap; terminal entries are reaped first
+  std::function<void()> on_complete; // optional non-blocking wakeup callback (invoked unlocked)
 };
 
 struct TaskView {

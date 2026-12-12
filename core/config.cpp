@@ -263,6 +263,13 @@ static const Flag g_flags[] = {
     "                                    mount at startup" },
     { "--npack-default",      "MODE",   "OMNI-ONLY: off (default) | auto | all | NAME[,NAME...]:\n"
     "                                    default ring activation for requests omitting npack/npacks" },
+    { "--coproc",             "MODE",   "OMNI-ONLY: off (default) | on: enable inline <think>\n"
+    "                                    co-processor bus (<math>, <cas>, <text>, optional <sym>)" },
+    { "--coproc-tags",        "LIST",   "OMNI-ONLY: comma-separated co-processor tags to enable\n"
+    "                                    (default: math,cas,text; adds sym if --coproc-sym-root set)" },
+    { "--coproc-sym-root",    "PATH",   "OMNI-ONLY: read-only local project root for <sym> index" },
+    { "--coproc-workers",     "N",      "OMNI-ONLY: CPU worker threads for co-processor bus (1..16,\n"
+    "                                    default 2)" },
     { "--loop-breaker",       "MODE",   "off (default) | on | c1: opt-in Zero-VRAM pure-CPU\n"
     "                                    <think>-scoped loop-breaker (C1 cycle + C2 hesitation\n"
     "                                    spiral; c1 runs C1 only). Off by default (0% overhead)" },
@@ -1395,6 +1402,37 @@ int config_parse(int argc, char** argv, Config* c) {
             }
             c->npack_default = v;
             c->npack_default_given = true;
+        }
+        else if (S("--coproc")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if      (!std::strcmp(v, "off")) c->coproc_enable = false;
+            else if (!std::strcmp(v, "on"))  c->coproc_enable = true;
+            else {
+                RAD_ERR("--coproc takes off or on -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--coproc-tags")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (!*v) {
+                RAD_ERR("--coproc-tags takes a comma-separated list (math,cas,text,sym)");
+                return RAD_E_INVAL;
+            }
+            c->coproc_tags = v;
+        }
+        else if (S("--coproc-sym-root")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (!*v) {
+                RAD_ERR("--coproc-sym-root takes a directory path");
+                return RAD_E_INVAL;
+            }
+            c->coproc_sym_root = v;
+        }
+        else if (S("--coproc-workers")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            int64_t n = 0;
+            if (!parse_int("--coproc-workers", v, 1, 16, &n)) return RAD_E_INVAL;
+            c->coproc_workers = (int)n;
         }
         else if (S("--loop-breaker")) {
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -2678,6 +2716,10 @@ const ShowRow kShow[] = {
           for (const std::string& r : c.npack_rings) o += (o.empty() ? "" : ",") + r;
           return o; } },
     { "--npack-default",      [](const Config& c) { return c.npack_default; } },
+    { "--coproc",             [](const Config& c) { return onoff(c.coproc_enable); } },
+    { "--coproc-tags",        [](const Config& c) { return c.coproc_tags.empty() ? std::string("default") : c.coproc_tags; } },
+    { "--coproc-sym-root",    [](const Config& c) { return c.coproc_sym_root.empty() ? std::string("none") : c.coproc_sym_root; } },
+    { "--coproc-workers",     [](const Config& c) { return num(c.coproc_workers); } },
     { "--loop-breaker",       [](const Config& c) { return c.loop_breaker; } },
     { "--loop-breaker-c2-exit", [](const Config& c) { return onoff(c.loop_breaker_c2_exit); } },
     { "--deterministic",      [](const Config& c) { return onoff(c.deterministic); } },

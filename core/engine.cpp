@@ -1387,6 +1387,10 @@ Engine::~Engine() {
         softshield_tap_dev_ = nullptr;
     }
     npack_rt_.clear();
+#ifdef RAD_OMNI_ONLY
+    coproc_rt_.clear();
+    coproc_tok_.reset();
+#endif
     cvec_views_.clear();
     cast_devs_.clear();
     softshield_scales_host_.clear();
@@ -6786,6 +6790,17 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         sched_.set_encoder_cache(enc_cache_bytes > 0 ? &enc_cache_ : nullptr);
         if (cvec_.has_cast()) sched_.set_cast_config(cast_cfg_);
         if (npack_rt_.socket_loaded()) sched_.set_npack_runtime(&npack_rt_);
+#ifdef RAD_OMNI_ONLY
+        if (coproc_rt_.enabled() && coproc_tok_) {
+            const Tokenizer* ctok = coproc_tok_.get();
+            sched_.set_coproc_runtime(
+                &coproc_rt_,
+                [ctok](int32_t id) -> std::string { return ctok->piece(id, /*render_special=*/true); },
+                [ctok](std::string_view text, std::vector<int32_t>& out) -> int {
+                    return ctok->encode(text, out, /*add_special=*/false, /*parse_special=*/false);
+                });
+        }
+#endif
         if (cfg_.grammar_jump_forward) {
             sched_.set_grammar_jump_fn([this](const Request& r, int max_steps, int32_t* out_ids) -> int {
                 if (ranks_.empty() || !ranks_[0]) return 0;
