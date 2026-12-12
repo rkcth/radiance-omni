@@ -562,10 +562,11 @@ static const RadOperandSpec oLoraExpand[] = { OPD("t"), OPD("slot"), OPD("lora_b
 
 /* Speculative maximal-coupling schemas (exact match to plugin/spechub/spechub.cpp & docs/OPS.md) */
 static const RadParamSpec   pSpecPropose[] = {
-    P_INT("M"), P_INT("n_vocab"), P_INT("round"), P_INT("max_rounds"),
+    P_INT("M"), P_INT("n_vocab"), P_INT("round"), P_INT("max_rounds"), P_F64O("q_temp"),
 };
 static const RadOperandSpec oSpecPropose[] = {
     INOUT("idx"), OPD("val"), OPD("seq_ids"), OPD("draw"), INOUT("state"),
+    OUT_O("tokens"), OUT_O("prev"),
 };
 static const RadParamSpec   pSpecVerify[] = {
     P_INT("M"), P_INT("n_cand"), P_INT("n_vocab"),
