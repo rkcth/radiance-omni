@@ -906,6 +906,8 @@ static bool ar_reg_form(int n16, int nb, int nt, long hc, long stage) {
 static_assert(sizeof(hipIpcMemHandle_t) <= R4D_AR_HANDLE_BYTES, "ipc handle larger than the ABI buffer");
 
 long r4d_ar_ipc_alloc(long size, int finegrained, char* out_handle, int* out_len) {
+  if ((out_handle == nullptr) != (out_len == nullptr))
+    throw std::invalid_argument("r4d_ar_ipc_alloc: out_handle and out_len must both be null or both non-null");
   void* p = nullptr;
   if (finegrained) HIPOK(hipExtMallocWithFlags(&p, size, hipDeviceMallocFinegrained));
   else HIPOK(hipMalloc(&p, size));
@@ -916,14 +918,17 @@ long r4d_ar_ipc_alloc(long size, int finegrained, char* out_handle, int* out_len
   // The handle is for an out-of-process peer. libr4d's ranks are threads of one process and share
   // the pointer itself (r4d_ar_entry.hip), so a refused export is not fatal: beside another engine
   // on the same cards hipIpcGetMemHandle answers invalid argument while the allocation is fine.
-  hipIpcMemHandle_t h;
-  if (hipIpcGetMemHandle(&h, p) == hipSuccess) {
-    std::memcpy(out_handle, &h, sizeof(h));
-    *out_len = (int)sizeof(h);
-  } else {
-    (void)hipGetLastError();
-    std::memset(out_handle, 0, R4D_AR_HANDLE_BYTES);
-    *out_len = 0;
+  // Skip exporting entirely when both out_handle and out_len are null (avoids leaking IPC exports).
+  if (out_handle && out_len) {
+    hipIpcMemHandle_t h;
+    if (hipIpcGetMemHandle(&h, p) == hipSuccess) {
+      std::memcpy(out_handle, &h, sizeof(h));
+      *out_len = (int)sizeof(h);
+    } else {
+      (void)hipGetLastError();
+      std::memset(out_handle, 0, R4D_AR_HANDLE_BYTES);
+      *out_len = 0;
+    }
   }
   return (long)p;
 }

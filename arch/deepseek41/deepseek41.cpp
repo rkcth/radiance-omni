@@ -2197,11 +2197,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     m.cmax = g.max_ctx / std::max<int64_t>(rmin, 1) + 1;
     index_runs(m);
-    /* The indexer's runs too: the real declare names one index_score op a run (iparts of them, at
-     * irows rows), and a sizing declare must name the same graph (the core compares the ops). The
-     * step splits a step of T rows by the real irows, so a level's plane keeps that height. */
+    /* Keep the real number of index_score ops so every level declares the same
+     * graph, while bounding the score plane height to min(g.max_tok, real->irows):
+     * independent of probe max_ctx so neither smaller-max_ctx nor larger-max_ctx
+     * probes can diverge from the run height R <= min(T, real->irows) used by step(). */
     if (real) {
-        m.irows = real->irows;
+        m.irows = std::min(g.max_tok, real->irows);
         m.iparts = real->iparts;
     }
     DS_TRY(buffers(b, m));
