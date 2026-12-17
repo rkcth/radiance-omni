@@ -31,9 +31,13 @@
 namespace {
 
 /* A minimal GGUF writer, just enough for a control vector: the header, a string/int KV table, one
- * F32 one-dimensional tensor per direction, and the data blob at the file's alignment. */
+ * tensor per direction (F32, or F16/BF16 when T::h carries the half-width storage), and the data
+ * blob at the file's alignment. */
 struct GgufWriter {
-    struct T { std::string name; std::vector<float> data; int64_t ne1 = 0; };
+    /* `ne1` > 0 (or `k` > 1) writes the tensor as [n, cols]. A non-empty `h` stores the tensor
+     * half-width instead of from `data`, as ggml type `type` (1 F16, 2 BF16). */
+    struct T { std::string name; std::vector<float> data; int64_t ne1 = 0;
+               int type = 0; std::vector<uint16_t> h; };
     std::vector<std::pair<std::string, std::string>> strs;
     std::vector<std::pair<std::string, int32_t>> ints;
     std::vector<T> tensors;
@@ -73,23 +77,28 @@ struct GgufWriter {
         std::string dir;
         for (const T& t : tensors) {
             str(dir, t.name);
-            if (t.ne1 > 0) {
+            const size_t elems = t.h.empty() ? t.data.size() : t.h.size();
+            const int64_t cols = t.ne1 > 0 ? t.ne1 : 0;
+            if (cols > 0) {
                 u32(dir, 2);                                       /* n_dims */
-                u64(dir, (uint64_t) (t.data.size() / (size_t) t.ne1)); /* ne[0] */
-                u64(dir, (uint64_t) t.ne1);                        /* ne[1] */
+                u64(dir, (uint64_t) (elems / (size_t) cols));      /* ne[0] */
+                u64(dir, (uint64_t) cols);                         /* ne[1] */
             } else {
                 u32(dir, 1);                        /* n_dims */
-                u64(dir, (uint64_t) t.data.size()); /* ne[0] */
+                u64(dir, (uint64_t) elems);         /* ne[0] */
             }
-            u32(dir, 0);                        /* ggml type 0 = F32 */
-            const uint64_t padded = t.data.size() * 4;
+            u32(dir, t.h.empty() ? 0u : (uint32_t) t.type);
+            const uint64_t padded = elems * (t.h.empty() ? 4u : 2u);
             u64(dir, off);
             off += (padded + alignment - 1) / alignment * alignment;
         }
         h += dir;
         while (h.size() % alignment) h.push_back('\0');
         for (const T& t : tensors) {
-            h.append((const char*) t.data.data(), t.data.size() * 4);
+            if (!t.h.empty())
+                h.append((const char*) t.h.data(), t.h.size() * 2);
+            else
+                h.append((const char*) t.data.data(), t.data.size() * 4);
             while (h.size() % alignment) h.push_back('\0');
         }
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
@@ -116,6 +125,53 @@ GgufWriter make_vector(int64_t n, int layers, const char* arch = "controlvector"
         w.tensors.push_back({ "direction." + std::to_string(l), std::move(d) });
     }
     return w;
+}
+
+/* IEEE half bits for v = k/1024, |k| <= 1023. Every such value is exactly representable
+ * (magnitudes in [2^-10, 1), or zero), and these bits are written from the exponent/mantissa
+ * definition -- not from rad_f32_to_f16() -- because a test must not lean on the very
+ * conversion it checks. */
+uint16_t half_of_1024ths(int64_t k) {
+    if (k == 0) return 0;
+    const uint16_t s = k < 0 ? 0x8000u : 0u;
+    const uint64_t a = k < 0 ? (uint64_t) (-k) : (uint64_t) k;
+    int p = 0;                                        /* a's msb position: a < 2^(p+1) */
+    while ((a >> (p + 1)) != 0) ++p;
+    const uint64_t mant = (a - (1ull << p)) << (10 - p);
+    return (uint16_t) (s | ((uint32_t) (p + 5) << 10) | (uint32_t) mant);
+}
+
+/* A package with `layers` rows of n*k values in [0,1), every one exactly k/1024 -- exact in f32
+ * and in f16, so an f32 file and an f16 file of the same rows hold identical values and their
+ * loads must agree bit for bit, with no tolerance anywhere. */
+GgufWriter rows_vector(int64_t n, int layers, int64_t k = 1) {
+    GgufWriter w;
+    w.strs.push_back({ "general.architecture", "controlvector" });
+    w.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    w.ints.push_back({ "controlvector.layer_count", (int32_t) layers });
+    for (int l = 1; l <= layers; ++l) {
+        std::vector<float> d((size_t) (n * k));
+        for (size_t i = 0; i < d.size(); ++i)
+            d[i] = (float) ((int64_t) ((i * 7 + (size_t) l * 13) % 1024) - 512) / 1024.0f;
+        w.tensors.push_back({ "direction." + std::to_string(l), std::move(d), k > 1 ? k : 0 });
+    }
+    return w;
+}
+
+/* The same package stored half-width. type 1 (F16) keeps every value exactly; type 2 (BF16)
+ * writes arbitrary bits -- such a file must be refused before its contents are read. */
+GgufWriter to_half_storage(const GgufWriter& w, int type) {
+    GgufWriter o = w;
+    for (auto& t : o.tensors) {
+        t.h.resize(t.data.size());
+        for (size_t i = 0; i < t.data.size(); ++i) {
+            t.h[i] = type == 1
+                ? half_of_1024ths((int64_t) std::llround(t.data[i] * 1024.0))
+                : (uint16_t) (0x3c00u | (i & 0x3ffu));
+        }
+        t.type = type;
+    }
+    return o;
 }
 
 struct Loaded {
@@ -193,6 +249,59 @@ TEST(a_vector_of_the_wrong_width_is_refused) {
     const Loaded l = load(make_vector(2048, 47), 2560, 48, "wrong-width.gguf");
     CHECK(l.rc < 0);
     CHECK(l.err.find("2560") != std::string::npos);
+}
+
+TEST(f16_direction_rows_load_exactly_as_the_f32_file_of_the_same_values) {
+    /* The published package's rows stored f16 instead of f32. Both files hold identical values
+     * (every row value is k/1024, exact in f16), so the loads must be bit-identical: the f16
+     * file is exactly as faithful as its own storage, no less. This is the whole contract of
+     * the f16 payload. */
+    const GgufWriter f32w = rows_vector(640, 6);
+    const Loaded a = load(f32w, 640, 7, "twin-f32.gguf");
+    const Loaded b = load(to_half_storage(f32w, 1), 640, 7, "twin-f16.gguf");
+    CHECK_OK(a.rc);
+    CHECK_OK(b.rc);
+    CHECK_EQ(b.cv.n_dirs, a.cv.n_dirs);
+    CHECK_EQ(b.cv.dir_streams, a.cv.dir_streams);
+    CHECK(b.cv.dir.size() == a.cv.dir.size());
+    CHECK(std::memcmp(b.cv.dir.data(), a.cv.dir.data(), b.cv.dir.size() * sizeof (float)) == 0);
+    CHECK(std::memcmp(b.cv.scales.data(), a.cv.scales.data(),
+                      b.cv.scales.size() * sizeof (float)) == 0);
+    /* And the rows are the values themselves, so the normalised rows carry unit length. */
+    for (int l = 1; l <= 6; ++l) {
+        double ss = 0.0;
+        for (int64_t i = 0; i < 640; ++i)
+            ss += (double) b.cv.dir[(size_t) (l * 640 + i)] *
+                  (double) b.cv.dir[(size_t) (l * 640 + i)];
+        CHECK_NEAR(std::sqrt(ss), 1.0, 1e-5);
+    }
+}
+
+TEST(f16_per_stream_rows_load_exactly_as_the_f32_file_of_the_same_values) {
+    /* The same through the per-stream loader: [n, 2] rows, the shape every recent package
+     * (hy4, ernie) ships. */
+    const GgufWriter f32w = rows_vector(512, 5, 2);
+    const Loaded a = load(f32w, 512, 6, "twin2d-f32.gguf", "", 2);
+    const Loaded b = load(to_half_storage(f32w, 1), 512, 6, "twin2d-f16.gguf", "", 2);
+    CHECK_OK(a.rc);
+    CHECK_OK(b.rc);
+    CHECK_EQ(b.cv.dir_streams, (int64_t) 2);
+    CHECK_EQ(b.cv.dir_streams, a.cv.dir_streams);
+    CHECK(b.cv.dir.size() == a.cv.dir.size());
+    CHECK(std::memcmp(b.cv.dir.data(), a.cv.dir.data(), b.cv.dir.size() * sizeof (float)) == 0);
+    CHECK(std::memcmp(b.cv.scales.data(), a.cv.scales.data(),
+                      b.cv.scales.size() * sizeof (float)) == 0);
+}
+
+TEST(a_direction_stored_in_another_16_bit_format_is_refused) {
+    /* bf16 (GGML_TYPE_BF16 = 30) is the other 16-bit kind a GGUF carries, and the one a caller
+     * might mistake for f16. Directions accept f32 and f16 and nothing else, in both shapes. */
+    const Loaded one_d = load(to_half_storage(rows_vector(640, 2), 30), 640, 3, "bf16-1d.gguf");
+    CHECK(one_d.rc < 0);
+    CHECK(one_d.err.find("neither F32 nor F16") != std::string::npos);
+    const Loaded two_d = load(to_half_storage(rows_vector(512, 2, 2), 30), 512, 3, "bf16-2d.gguf", "", 2);
+    CHECK(two_d.rc < 0);
+    CHECK(two_d.err.find("neither F32 nor F16") != std::string::npos);
 }
 
 TEST(a_layer_range_with_a_gap_is_refused) {
@@ -376,6 +485,95 @@ TEST(v290_effort_aliases_and_skip_answer_on_tools_alias) {
     const Loaded bad = load(w_cast, D, L, "skip_conflict.gguf", js_conflict);
     CHECK(bad.rc < 0);
     CHECK(bad.err.find("conflicting") != std::string::npos);
+}
+
+/* The shipped home is keyed by the model's structural identity — architecture, width, depth —
+ * exactly as the engine read them from the container header. The architecture ALONE could not
+ * key it: qwen4exp ships models 2560 and 2048 wide, and one arch-named file can only be one
+ * of theirs — which is how a 2560-wide Flash-Next projection came to be offered to a
+ * 2048-wide model and refuse its boot. A filename appears nowhere in this: a `puppy.rad`
+ * that is a Qwen4-35B-A3B asks for what it IS, not for what it is called. */
+TEST(the_home_key_is_the_models_fingerprint_not_its_architecture_or_name) {
+    const std::string dir = radtest::tmpdir() + "/fp";
+    const std::string home = dir + "/home";
+    std::filesystem::create_directories(home + "/vectors");
+    const std::string own = home + "/vectors/qwen4exp-2048-40-control-vector.gguf";
+    const std::string sib = home + "/vectors/qwen4exp-2560-48-control-vector.gguf";
+    std::string found, tried;
+
+    /* The sibling's file — same architecture, different model — does not answer. */
+    make_vector(2560, 48).write(sib);
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK(found.empty());
+    CHECK(tried.find(sib) == std::string::npos);
+
+    /* The file for its OWN fingerprint does, under whatever filename the download landed with. */
+    make_vector(2048, 40).write(own);
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK_EQ(found, own);
+
+    /* And the same file answers under a totally different path — the key is the model, not
+     * where it sits. A model whose header recorded no dimensions gets no home candidate. */
+    CHECK_OK(rad::control_vector_discover("/elsewhere/renamed-yet-again.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK_EQ(found, own);
+    CHECK_OK(rad::control_vector_discover("/elsewhere/renamed-yet-again.rad", "qwen4exp", home,
+                                          &found, &tried, 0, 0));
+    CHECK(found.empty());
+
+    /* The shipped files lead with the model's name — qwen4-35b-a3b-qwen4exp-2048-40-… — for
+     * the person browsing vectors/. The engine searches the fingerprint ending it knows, so a
+     * name in front is found WITH its name and never checked against anything: even a wrong
+     * name before a right fingerprint answers (the name is decoration; the header is the
+     * authority). */
+    const std::string named = home + "/vectors/qwen4-35b-a3b-qwen4exp-2048-40-control-vector.gguf";
+    std::filesystem::remove(own);
+    make_vector(2048, 40).write(named);
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK_EQ(found, named);
+
+    /* The '-' anchoring the key is what keeps 40 from matching 400. */
+    make_vector(2048, 64).write(home + "/vectors/some-model-qwen4exp-2048-400-control-vector.gguf");
+    std::filesystem::remove(named);
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK(found.empty());
+
+    /* Where two files share one fingerprint the first in name order wins among those that
+     * exist and are non-empty — deterministic, and the chosen path is the one the boot log
+     * prints. An empty a-model (a partial download) must not mask the good b-model: every
+     * match is a candidate, and discovery takes the first real one. */
+    make_vector(2048, 40).write(home + "/vectors/b-model-qwen4exp-2048-40-control-vector.gguf");
+    make_vector(2048, 40).write(home + "/vectors/a-model-qwen4exp-2048-40-control-vector.gguf");
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK_EQ(found, home + "/vectors/a-model-qwen4exp-2048-40-control-vector.gguf");
+    std::ofstream(home + "/vectors/a-model-qwen4exp-2048-40-control-vector.gguf",
+                  std::ios::binary).close();
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK_EQ(found, home + "/vectors/b-model-qwen4exp-2048-40-control-vector.gguf");
+
+    /* A DIRECTORY wearing the ending is not a vector: it is skipped, not "found". */
+    std::filesystem::remove(home + "/vectors/b-model-qwen4exp-2048-40-control-vector.gguf");
+    std::filesystem::create_directory(
+        home + "/vectors/stray-dir-qwen4exp-2048-40-control-vector.gguf");
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK(found.empty());
+
+    /* An extra cache directory (e.g. persistent HF vector cache) is searched directly without
+     * appending /vectors when local and home directories do not hold a match. */
+    const std::string cache = dir + "/hf-vectors";
+    std::filesystem::create_directories(cache);
+    const std::string cached = cache + "/qwen4-35b-a3b-qwen4exp-2048-40-control-vector.gguf";
+    make_vector(2048, 40).write(cached);
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40, cache));
+    CHECK_EQ(found, cached);
 }
 
 /* The range is the package's, and it must lie inside the container. Twenty directions fit a
