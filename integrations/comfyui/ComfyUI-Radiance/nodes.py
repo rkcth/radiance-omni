@@ -26,12 +26,13 @@ try:
 except ImportError:  # outside ComfyUI
     PromptServer = None
 
-from .radiance_client import (API_KEY_ENV, API_KEY_ORIGINS_ENV, LOG, MAX_MODELS_BYTES, MAX_SEED,
-                              Client, Pace, RadianceError, audio_from_wav, auth_headers, caps_of,
-                              chat_request, chat_text, image_request, image_tensor_from_png,
-                              leading, mask_png, png_from_image_tensor, progress_line,
-                              proxy_target, read_bounded, rgba_png, shape_request, speech_request,
-                              validate_file_ext, validate_job_id, video_request)
+from .radiance_client import (API_KEY_ENV, API_KEY_ORIGINS_ENV, LOG, MAX_DECODED_PIXELS,
+                              MAX_MODELS_BYTES, MAX_SEED, Client, Pace, RadianceError,
+                              audio_from_wav, auth_headers, caps_of, chat_request, chat_text,
+                              check_auth_transport, check_resolved_host, image_request,
+                              image_tensor_from_png, leading, mask_png, png_from_image_tensor,
+                              progress_line, proxy_target, read_bounded, rgba_png, shape_request,
+                              speech_request, validate_file_ext, validate_job_id, video_request)
 
 KEEPALIVE_SECONDS = 30.0
 POLL_SECONDS = 3.0
@@ -214,7 +215,16 @@ class RadianceImage(io.ComfyNode):
                                               output_format=output_format, background=background)
             reply = _send(client, path, body, files)
 
-            tensors = [image_tensor_from_png(raw) for raw in client.images_b64(reply)]
+            raw_images = client.images_b64(reply, max_items=max(1, int(n or 1)))
+            tensors = []
+            total_pixels = 0
+            for raw in raw_images:
+                t = image_tensor_from_png(raw)
+                total_pixels += int(t.shape[1]) * int(t.shape[2])
+                if total_pixels > MAX_DECODED_PIXELS:
+                    raise RadianceError(
+                        f"decoded image batch exceeds the {MAX_DECODED_PIXELS}-pixel safety limit")
+                tensors.append(t)
         shapes = {tuple(t.shape[1:]) for t in tensors}
         if len(shapes) > 1:
             raise RadianceError("the server returned pictures of different sizes ("
@@ -590,15 +600,18 @@ def _proxy_error(status, message):
 
 
 def _fetch_proxy_bounded(url, headers):
-    """GET `url` with redirects disabled and a strict MAX_MODELS_BYTES response cap."""
+    """GET `url` with redirects disabled, resolved-host/transport checks, and strict byte + time caps."""
+    check_auth_transport(url, bool(headers and "Authorization" in headers))
+    check_resolved_host(url)
     req_headers = {"Accept-Encoding": "identity"}
     if headers:
         req_headers.update(headers)
+    deadline = time.monotonic() + PROXY_TIMEOUT
     with requests.get(url, headers=req_headers, timeout=PROXY_TIMEOUT,
                       allow_redirects=False, stream=True) as r:
         if 300 <= r.status_code < 400:
             raise RadianceError(f"upstream redirected with HTTP {r.status_code}", r.status_code)
-        body = read_bounded(r, MAX_MODELS_BYTES, label=url)
+        body = read_bounded(r, MAX_MODELS_BYTES, label=url, deadline=deadline)
         return r.status_code, body
 
 
@@ -623,6 +636,9 @@ async def _proxy(kind, request):
     except RadianceError as e:
         logging.warning(f"[{LOG}] proxy refused response from {url}: {e}")
         return _proxy_error(502, str(e))
+    except TimeoutError as e:
+        logging.warning(f"[{LOG}] proxy timed out reading {url}: {e}")
+        return _proxy_error(504, "the radiance server timed out")
     except requests.RequestException as e:
         logging.warning(f"[{LOG}] cannot reach {url}: {e}")
         return _proxy_error(502, "cannot reach the radiance server (see ComfyUI logs)")

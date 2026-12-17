@@ -4,9 +4,13 @@ import importlib
 import json
 import os
 import py_compile
+import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -16,6 +20,7 @@ from unittest import mock
 PKG_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PKG_DIR))
 
+import radiance_client  # noqa: E402
 from radiance_client import (  # noqa: E402
     API_KEY_ENV,
     API_KEY_ORIGINS_ENV,
@@ -25,14 +30,19 @@ from radiance_client import (  # noqa: E402
     auth_headers,
     caps_of,
     chat_text,
+    check_auth_transport,
+    check_resolved_host,
     image_tensor_from_png,
+    png_from_image_tensor,
     proxy_target,
+    read_bounded,
     resolve_api_key,
     shape_request,
     snap_size,
     validate_file_ext,
     validate_job_id,
     validate_server_url,
+    video_request,
 )
 
 SEEN_HEADERS: list[dict] = []
@@ -254,7 +264,7 @@ class TestAuthAndHardening(unittest.TestCase):
                     shape_request("m", b"\x89PNG", None, 0, 0, 0.0, bad_ext, {})
         self.assertEqual(validate_file_ext("GLB"), "glb")
 
-    def test_corrupt_media_and_b64_raise_radiance_error(self):
+    def test_corrupt_media_and_b64_and_decompression_bomb(self):
         with self.assertRaises(RadianceError):
             image_tensor_from_png(b"not a png")
         with self.assertRaises(RadianceError):
@@ -263,6 +273,54 @@ class TestAuthAndHardening(unittest.TestCase):
             Client.images_b64({"data": [{"b64_json": "!!!not-base64!!!"}]})
         with self.assertRaises(RadianceError):
             Client.images_b64("not-a-dict")
+        # Oversized item count rejected by images_b64(max_items=...)
+        item = {"b64_json": base64.b64encode(b"x").decode()}
+        with self.assertRaises(RadianceError):
+            Client.images_b64({"data": [item, item, item]}, max_items=2)
+        # Decompression-bomb pixel ceiling enforced on a valid 4x4 PNG
+        import numpy as np
+        png = png_from_image_tensor(np.zeros((1, 4, 4, 3), dtype=np.float32))
+        with mock.patch.object(radiance_client, "MAX_DECODED_PIXELS", 8):
+            with self.assertRaises(RadianceError) as cm:
+                image_tensor_from_png(png)
+            self.assertIn("safety limit", str(cm.exception))
+
+    def test_dns_metadata_block_and_auth_transport_and_deadline_and_video_conflict(self):
+        # DNS hostname resolving to cloud metadata 169.254.169.254 must be blocked
+        fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))]
+        with mock.patch("socket.getaddrinfo", return_value=fake_addrinfo):
+            with self.assertRaises(RadianceError):
+                check_resolved_host("http://metadata.internal")
+        # Plaintext http:// Bearer auth to non-loopback is refused unless allowlisted
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(API_KEY_ORIGINS_ENV, None)
+            os.environ.pop("RADIANCE_ALLOW_INSECURE_HTTP_AUTH", None)
+            check_auth_transport("http://127.0.0.1:8000", True)  # loopback allowed
+            check_auth_transport("https://remote.example:8443", True)  # HTTPS allowed
+            with self.assertRaises(RadianceError):
+                check_auth_transport("http://remote.example:8000", True)
+            os.environ[API_KEY_ORIGINS_ENV] = "http://remote.example:8000"
+            check_auth_transport("http://remote.example:8000", True)  # explicitly allowlisted
+        # read_bounded enforces total deadline
+        fake_resp = types.SimpleNamespace(
+            headers={}, status_code=200, iter_content=lambda chunk_size=65536: iter([b"a", b"b"])
+        )
+        with self.assertRaises(TimeoutError):
+            read_bounded(fake_resp, 1024, deadline=time.monotonic() - 1.0)
+        # video_request rejects combining ref_image_* with first_frame/last_frame
+        png = ("a.png", b"\x89PNG", "image/png")
+        with self.assertRaises(ValueError):
+            video_request("m", "p", "auto", 0, None, 0, "", 0, 0, "", "", {},
+                          refs=[png], first_frame=png)
+
+    def test_frontend_js_behavior(self):
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+        res = subprocess.run(
+            ["node", str(PKG_DIR / "tests" / "test_frontend.mjs")],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res.returncode, 0, f"node failed:\n{res.stdout}\n{res.stderr}")
 
     def test_timeout_must_be_positive(self):
         with self.assertRaises(ValueError):
@@ -450,11 +508,16 @@ class TestNodesHelpersMocked(unittest.TestCase):
         res_bad = asyncio.run(self.nodes._proxy("models", bad_req))
         self.assertEqual(res_bad.status, 400)
 
-    def test_all_five_nodes_expose_api_key_input(self):
+    def test_all_five_nodes_expose_api_key_input_after_timeout(self):
         for name, cls in self.nodes.NODE_CLASS_MAPPINGS.items():
             schema = cls.define_schema()
             input_names = [inp.args[0] for inp in schema["inputs"]]
             self.assertIn("api_key", input_names, f"{name} missing api_key input")
+            self.assertEqual(
+                input_names.index("api_key"),
+                input_names.index("timeout") + 1,
+                f"{name} must place api_key right after timeout to preserve widget order",
+            )
 
 
 if __name__ == "__main__":

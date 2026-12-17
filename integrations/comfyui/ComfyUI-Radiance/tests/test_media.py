@@ -28,8 +28,12 @@ class T(unittest.TestCase):
 
     def test_batch_takes_the_first_frame(self):
         img = np.zeros((3, 4, 5, 3), dtype=np.float32)
-        self.assertEqual(_np(image_tensor_from_png(png_from_image_tensor(img))).shape,
-                         (1, 4, 5, 3))
+        img[0, ...] = 0.25
+        img[1, ...] = 0.5
+        img[2, ...] = 1.0
+        back = _np(image_tensor_from_png(png_from_image_tensor(img)))
+        self.assertEqual(back.shape, (1, 4, 5, 3))
+        self.assertAlmostEqual(float(back[0, 0, 0, 0]), 64 / 255, places=3)
 
     def test_single_channel_becomes_rgb(self):
         img = np.full((1, 2, 2, 1), 0.5, dtype=np.float32)
@@ -51,7 +55,11 @@ class T(unittest.TestCase):
 
     def test_mask_resized_to_the_reference(self):
         mask = np.zeros((1, 4, 4), dtype=np.float32)
-        self.assertEqual(Image.open(io.BytesIO(mask_png(mask, size=(8, 6)))).size, (8, 6))
+        mask[0, :, :2] = 1.0  # left half repainted (alpha 0), right half kept (alpha 255)
+        im = Image.open(io.BytesIO(mask_png(mask, size=(8, 6))))
+        self.assertEqual(im.size, (8, 6))
+        self.assertEqual(im.getpixel((0, 0))[3], 0)
+        self.assertEqual(im.getpixel((7, 5))[3], 255)
 
     def test_rgba_png_keeps_the_fourth_channel(self):
         img = np.zeros((1, 2, 2, 4), dtype=np.float32)
@@ -71,10 +79,13 @@ class T(unittest.TestCase):
         self.assertEqual(im.getpixel((0, 0))[:3], (64, 64, 64))
 
     def test_rgba_png_resizes_the_mask_to_the_picture(self):
-        img = np.zeros((1, 2, 3, 3), dtype=np.float32)
-        mask = np.zeros((1, 4, 6), dtype=np.float32)
+        img = np.zeros((1, 2, 4, 3), dtype=np.float32)
+        mask = np.zeros((1, 4, 8), dtype=np.float32)
+        mask[0, :, :4] = 1.0  # left half cut away (alpha 0), right half opaque (alpha 255)
         im = Image.open(io.BytesIO(rgba_png(img, mask)))
-        self.assertEqual(im.size, (3, 2))
+        self.assertEqual(im.size, (4, 2))
+        self.assertEqual(im.getpixel((0, 0))[3], 0)
+        self.assertEqual(im.getpixel((3, 1))[3], 255)
 
     def test_rgba_png_without_mask_is_opaque(self):
         img = np.full((1, 2, 2, 3), 0.5, dtype=np.float32)
@@ -101,8 +112,12 @@ class T(unittest.TestCase):
             w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000)
             w.writeframes(np.array([0, 16384, -16384], dtype="<i2").tobytes())
         back = audio_from_wav(buf.getvalue())
-        self.assertEqual(_np(back["waveform"]).shape, (1, 1, 3))
+        wf = _np(back["waveform"])
+        self.assertEqual(wf.shape, (1, 1, 3))
         self.assertEqual(back["sample_rate"], 24000)
+        self.assertAlmostEqual(float(wf[0, 0, 0]), 0.0, places=3)
+        self.assertAlmostEqual(float(wf[0, 0, 1]), 0.5, places=3)
+        self.assertAlmostEqual(float(wf[0, 0, 2]), -0.5, places=3)
 
 
 if __name__ == "__main__":

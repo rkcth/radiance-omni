@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import socket
 import time
 import wave
 from urllib.parse import quote, unquote, urlsplit
@@ -164,8 +165,54 @@ def validate_file_ext(ext) -> str:
     return s
 
 
-def read_bounded(response, max_bytes: int, label: str = "response") -> bytes:
-    """Read an HTTP response body up to `max_bytes`, aborting immediately if exceeded."""
+def check_resolved_host(url: str) -> None:
+    """Resolve `url`'s hostname and reject link-local/metadata, unspecified, or multicast IPs
+    (defense against DNS rebinding to cloud metadata such as 169.254.169.254 while preserving
+    loopback and legitimate private-LAN Radiance hosts)."""
+    parts = urlsplit(str(url or "").strip())
+    host = parts.hostname
+    if not host:
+        raise RadianceError("server_url has no hostname")
+    try:
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError as e:
+        raise RadianceError(f"invalid port in server_url: {e}") from None
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return  # let requests surface the normal ConnectionError
+    for _, _, _, _, sockaddr in infos:
+        addr = sockaddr[0].split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            raise RadianceError(f"refusing connection to disallowed resolved address {addr!r}")
+
+
+def check_auth_transport(url: str, has_auth: bool) -> None:
+    """Refuse sending a Bearer token over plaintext http:// to non-loopback hosts unless that
+    origin is explicitly allowlisted in RADIANCE_API_KEY_ORIGINS (or RADIANCE_ALLOW_INSECURE_HTTP_AUTH=1)."""
+    if not has_auth:
+        return
+    origin = _origin_of(url)
+    if origin is None or origin[0] == "https":
+        return
+    if os.environ.get("RADIANCE_ALLOW_INSECURE_HTTP_AUTH") == "1":
+        return
+    if _env_key_allowed_for(url):
+        return
+    raise RadianceError(
+        "refusing to send Authorization header over plaintext http:// to a non-loopback host; "
+        f"use https:// or explicitly allowlist the origin in {API_KEY_ORIGINS_ENV}"
+    )
+
+
+def read_bounded(response, max_bytes: int, label: str = "response",
+                 deadline: float | None = None) -> bytes:
+    """Read an HTTP response body up to `max_bytes`, aborting immediately if exceeded or if
+    `deadline` (time.monotonic()) expires."""
     cl = response.headers.get("Content-Length")
     if cl is not None:
         try:
@@ -178,6 +225,8 @@ def read_bounded(response, max_bytes: int, label: str = "response") -> bytes:
     chunks: list[bytes] = []
     total = 0
     for chunk in response.iter_content(chunk_size=65536):
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError(f"{label} exceeded its total read deadline")
         if not chunk:
             continue
         total += len(chunk)
@@ -375,6 +424,9 @@ def video_request(model, prompt, size, seconds, seed, steps, sampler, shift, aud
     """(body, files, path) for one /v1/videos job. `refs` are (name, bytes, mime) pictures."""
     caps = caps or {}
     refs = list(refs or [])
+    if refs and (first_frame is not None or last_frame is not None):
+        raise ValueError("ref_image_* cannot be combined with first_frame or last_frame: "
+                         "connect either reference images or keyframes")
     if task in ("", "auto", None):
         if refs:
             task = "ref2va"
@@ -571,6 +623,10 @@ class Client:
             headers["Accept-Encoding"] = "identity"
         if self._api_key and "authorization" not in lower_keys:
             headers["Authorization"] = f"Bearer {self._api_key}"
+        has_auth = "authorization" in {k.lower() for k in headers}
+        check_auth_transport(base, has_auth)
+        check_resolved_host(base)
+        deadline = time.monotonic() + req_timeout
         r = None
         try:
             r = self.sess.request(method, base + path, timeout=req_timeout,
@@ -582,7 +638,7 @@ class Client:
                     "point server_url directly at the server", r.status_code)
             if r.status_code >= 400:
                 self._raise_http_error(r)
-            return read_bounded(r, max_bytes, label=f"{base}{path}")
+            return read_bounded(r, max_bytes, label=f"{base}{path}", deadline=deadline)
         except requests.ConnectionError as e:
             raise RadianceError(f"cannot reach the radiance server at {base}: {e}") from e
         except requests.Timeout as e:
@@ -660,12 +716,15 @@ class Client:
         return list(data)
 
     @staticmethod
-    def images_b64(reply) -> list[bytes]:
+    def images_b64(reply, max_items: int | None = None) -> list[bytes]:
         if not isinstance(reply, dict):
             raise RadianceError("the server returned no picture")
         items = reply.get("data")
         if not isinstance(items, list):
             raise RadianceError("the server returned no picture")
+        if max_items is not None and len(items) > max_items:
+            raise RadianceError(
+                f"the server returned {len(items)} picture(s), exceeding expected limit {max_items}")
         out = []
         for item in items:
             if isinstance(item, dict) and item.get("b64_json"):
@@ -684,13 +743,17 @@ class Client:
         if not math.isfinite(limit) or limit <= 0:
             raise ValueError("timeout must be positive")
         deadline = time.monotonic() + limit
+        last_status = "unknown"
         while True:
-            rem = max(1.0, deadline - time.monotonic())
-            job = fetch() if fetch else self.get_json(path, timeout=min(60.0, rem),
+            rem = deadline - time.monotonic()
+            if rem <= 0 and last_status != "unknown":
+                raise TimeoutError(f"the job is still {last_status} after {int(limit)} s")
+            job = fetch() if fetch else self.get_json(path, timeout=min(60.0, max(1.0, rem)),
                                                       max_bytes=MAX_MODELS_BYTES)
             if not isinstance(job, dict):
                 raise RadianceError("the server returned a malformed job status")
             status = job.get("status")
+            last_status = status or "unknown"
             prog = job.get("progress")
             valid_prog = (isinstance(prog, (int, float)) and not isinstance(prog, bool)
                           and math.isfinite(float(prog)))
@@ -703,9 +766,10 @@ class Client:
                 msg = err.get("message", "") if isinstance(err, dict) else str(err or "")
                 raise RadianceError(f"the job {status}: {msg or 'no reason given'}",
                                     param=job.get("err_code"))
-            if time.monotonic() > deadline:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
                 raise TimeoutError(f"the job is still {status} after {int(limit)} s")
-            time.sleep(interval)
+            time.sleep(min(interval, rem))
 
 
 # ---------------------------------------------------------------- job progress

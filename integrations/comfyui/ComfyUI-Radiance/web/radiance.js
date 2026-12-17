@@ -240,9 +240,18 @@ function snapSize(w, h, caps) {
   return maxPx > 0 && w * h > maxPx ? null : [w, h];
 }
 
-// What the request's size will be: image sizes follow the selected card's declared law; video
-// cards declare none, so the typed size goes as it is.
+function hasLinkedInput(node, name) {
+  return Boolean(node.inputs?.some((inp) => inp?.name === name && inp.link != null));
+}
+
+// What the request's size will be: image sizes follow the selected card's declared law (except
+// masked edits, which always use image_1's dimensions); video cards declare none, so the typed
+// size goes as it is.
 function sizeTail(node) {
+  if (node._radianceKind === "RadianceImage" &&
+      hasLinkedInput(node, "mask") && hasLinkedInput(node, "image_1")) {
+    return "image_1 size";
+  }
   const text = String(widget(node, "size")?.value ?? "").trim() || "auto";
   if (text.toLowerCase() === "auto") return "auto";
   const wh = parseSize(text);
@@ -258,7 +267,7 @@ function sizeTail(node) {
 }
 
 // Only a tail this file wrote is replaced, so a renamed node keeps its name.
-const TAIL = / \u2014 (?:auto|\d+x\d+(?: \u2192 \d+x\d+)?|not a size|too large)$/;
+const TAIL = / \u2014 (?:auto|image_1 size|\d+x\d+(?: \u2192 \d+x\d+)?|not a size|too large)$/;
 
 function refreshTitle(node) {
   if (!SIZED_NODES.has(node._radianceKind)) return;
