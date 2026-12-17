@@ -66,8 +66,10 @@ int r3dh_gdn_recurrent_update_k128_v128_bf16_fp32state(
 // zeroed words, a handshake and a slot-parity counter per block of capacity (r3dh_ar_seq.h).
 enum { R3DH_AR_HANDLE_BYTES = 64 };
 // IPC scratch helpers, startup-only: alloc returns the device pointer and writes the IPC handle
-// (up to HANDLE_BYTES) into out_handle. A refused export (beside another engine on the same cards)
-// leaves it zeroed with *out_len 0: libhalo's ranks are threads of one process and share the pointer.
+// (up to HANDLE_BYTES) into out_handle when both out_handle and out_len are non-null. Passing
+// (nullptr, nullptr) skips hipIpcGetMemHandle entirely (in-process ranks share the pointer without
+// retaining IPC export entries); passing only one non-null throws std::invalid_argument. A refused
+// export (beside another engine on the same cards) leaves out_handle zeroed with *out_len 0.
 long r3dh_ar_ipc_alloc(long size, int finegrained, char* out_handle, int* out_len);
 // Strided peer (or local) device-to-device copy through the copy engines; pitches and width in
 // bytes, height in rows. Returns 0 or -100 - hipError_t.
