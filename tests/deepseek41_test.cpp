@@ -388,6 +388,55 @@ TEST(ds41_sizing_declares_name_the_real_graph_at_a_deep_context) {
     }
 }
 
+/* With 65537 compressed positions the real score plane holds 1023 rows. A
+ * smaller step fits in one run, but must still declare the full op list; a
+ * smaller-max_ctx probe must stay clamped to real->irows. */
+TEST(ds41_score_plane_follows_the_arena_level_up_to_one_run) {
+    Ds41Meta dm(2);
+    RadBuildCtx c = ds41_ctx(RAD_F8E4M3, 0, 1);
+    c.max_tok = 4096;
+    c.max_ctx = 131072;
+    RadBuilder full;
+    full.kv_block = 2;
+    ds41_encs(full);
+    REQUIRE_EQ(deepseek41::declare(&full, &dm.meta, &c), RAD_OK);
+    const auto* real = deepseek41::models[0].get();
+    REQUIRE(real && real->iparts > 1 && real->irows > 256);
+    const RecBuf* plane = find_b(full, "index_score");
+    REQUIRE(plane);
+    CHECK_EQ(plane->d.shape[0], real->irows);
+    for (int64_t rows : { 256, 1024 }) {
+        RadBuildCtx q = c;
+        q.max_tok = rows;
+        q.shape_probe = 1;
+        RadBuilder small;
+        small.kv_block = 2;
+        ds41_encs(small);
+        REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &q), RAD_OK);
+        CHECK_EQ(ops_differing(full, small, rows), 0);
+        const RecBuf* score = find_b(small, "index_score");
+        REQUIRE(score);
+        CHECK_EQ(score->d.shape[0], std::min(rows, real->irows));
+        CHECK_EQ(score->d.shape[1], plane->d.shape[1]);
+        CHECK(deepseek41::models[0].get() == real);
+    }
+    /* Smaller- and larger-max_ctx probes must both stay pinned to min(max_tok, real->irows). */
+    for (int64_t probe_ctx : { (int64_t)4096, (int64_t)524288 }) {
+        RadBuildCtx q = c;
+        q.max_tok = 4096;
+        q.max_ctx = probe_ctx;
+        q.shape_probe = 1;
+        RadBuilder probed;
+        probed.kv_block = 2;
+        ds41_encs(probed);
+        REQUIRE_EQ(deepseek41::declare(&probed, &dm.meta, &q), RAD_OK);
+        const RecBuf* score = find_b(probed, "index_score");
+        REQUIRE(score);
+        CHECK_EQ(score->d.shape[0], real->irows);
+        CHECK(deepseek41::models[0].get() == real);
+    }
+}
+
 /* With the DSpark drafter on, sizing declares are taken too. The query pass's planes (block rows a
  * drafting sequence, Q of them) keep the real height at every level the core asks for (none is
  * below max_seqs * (1 + depth) rows, so none is below Q); the context pass's planes follow the
