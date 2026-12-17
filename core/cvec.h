@@ -1079,7 +1079,8 @@ std::string control_vector_sidecar_path(const std::string& model_path);
  * 0 or less produces no home candidate. *tried receives the candidates for boot logs. */
 int control_vector_discover(const std::string& model_path, const std::string& arch,
                             const std::string& radiance_home, std::string* found,
-                            std::string* tried, int64_t n_embd, int64_t n_layers);
+                            std::string* tried, int64_t n_embd, int64_t n_layers,
+                            const std::string& extra_dir = std::string());
 
 /* Build the ABI view for one rank. `dir_device` is that rank's [n_layers, n_embd] f32 copy;
  * `cast_dev`, when non-null and `cv.has_cast()`, attaches the CAST router & expert device pointers. */

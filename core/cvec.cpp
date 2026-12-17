@@ -224,7 +224,8 @@ bool extract_unit_probe_vec(const float* src, int64_t ps_cnt, int64_t n_embd,
 
 int control_vector_discover(const std::string& model_path, const std::string& arch,
                             const std::string& radiance_home, std::string* found,
-                            std::string* tried, int64_t n_embd, int64_t n_layers) {
+                            std::string* tried, int64_t n_embd, int64_t n_layers,
+                            const std::string& extra_dir) {
     if (!found) return RAD_E_INVAL;
     found->clear();
     if (tried) tried->clear();
@@ -245,9 +246,9 @@ int control_vector_discover(const std::string& model_path, const std::string& ar
         cand.push_back(dir + "/control-vector.gguf");
     }
     /* Shipped defaults are keyed by structural identity (<arch>-<n_embd>-<n_layers>) from the
-     * container header, never by model filename. Within each home/vectors/, prefer .hats over
-     * .gguf, sorted lexicographically so an empty file falls through cleanly. */
-    if (!arch.empty() && n_embd > 0 && n_layers > 0 && !radiance_home.empty()) {
+     * container header, never by model filename. Within each scanned vector directory, prefer
+     * .hats over .gguf, sorted lexicographically so an empty file falls through cleanly. */
+    if (!arch.empty() && n_embd > 0 && n_layers > 0) {
         const std::string key = arch + "-" + std::to_string(n_embd) + "-" + std::to_string(n_layers);
         const std::string hats_plain  = key + "-control-vector.hats";
         const std::string hats_suffix = "-" + hats_plain;
@@ -259,34 +260,37 @@ int control_vector_discover(const std::string& model_path, const std::string& ar
                    (name.size() > suffix.size() &&
                     name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0);
         };
-        size_t at = 0;
-        while (at <= radiance_home.size()) {
-            const size_t colon = radiance_home.find(':', at);
-            const std::string home = radiance_home.substr(
-                at, colon == std::string::npos ? std::string::npos : colon - at);
-            if (!home.empty()) {
-                const std::string vdir = home + "/vectors";
-                std::vector<std::string> hats_hits, gguf_hits;
-                std::error_code ec;
-                for (std::filesystem::directory_iterator it(vdir, ec), end; !ec && it != end;
-                     it.increment(ec)) {
-                    if (!it->is_regular_file(ec)) continue;
-                    const std::string name = it->path().filename().string();
-                    if (matches_key(name, hats_plain, hats_suffix))
-                        hats_hits.push_back(it->path().string());
-                    else if (matches_key(name, gguf_plain, gguf_suffix))
-                        gguf_hits.push_back(it->path().string());
-                }
-                std::sort(hats_hits.begin(), hats_hits.end());
-                std::sort(gguf_hits.begin(), gguf_hits.end());
-                cand.insert(cand.end(), hats_hits.begin(), hats_hits.end());
-                cand.insert(cand.end(), gguf_hits.begin(), gguf_hits.end());
-                if (hats_hits.empty() && gguf_hits.empty())
-                    cand.push_back(vdir + "/<model>-" + gguf_plain);
+        auto scan_dir = [&](const std::string& vdir) {
+            std::vector<std::string> hats_hits, gguf_hits;
+            std::error_code ec;
+            for (std::filesystem::directory_iterator it(vdir, ec), end; !ec && it != end;
+                 it.increment(ec)) {
+                if (!it->is_regular_file(ec)) continue;
+                const std::string name = it->path().filename().string();
+                if (matches_key(name, hats_plain, hats_suffix))
+                    hats_hits.push_back(it->path().string());
+                else if (matches_key(name, gguf_plain, gguf_suffix))
+                    gguf_hits.push_back(it->path().string());
             }
-            if (colon == std::string::npos) break;
-            at = colon + 1;
+            std::sort(hats_hits.begin(), hats_hits.end());
+            std::sort(gguf_hits.begin(), gguf_hits.end());
+            cand.insert(cand.end(), hats_hits.begin(), hats_hits.end());
+            cand.insert(cand.end(), gguf_hits.begin(), gguf_hits.end());
+            if (hats_hits.empty() && gguf_hits.empty())
+                cand.push_back(vdir + "/<model>-" + gguf_plain);
+        };
+        if (!radiance_home.empty()) {
+            size_t at = 0;
+            while (at <= radiance_home.size()) {
+                const size_t colon = radiance_home.find(':', at);
+                const std::string home = radiance_home.substr(
+                    at, colon == std::string::npos ? std::string::npos : colon - at);
+                if (!home.empty()) scan_dir(home + "/vectors");
+                if (colon == std::string::npos) break;
+                at = colon + 1;
+            }
         }
+        if (!extra_dir.empty()) scan_dir(extra_dir);
     }
 
     for (const std::string& p : cand) {
@@ -1826,6 +1830,34 @@ struct CvecSource {
  * messages; `pj` is the package's JSON/manifest, or its defaults, and `pj_why` why it was refused
  * ("" when it was not). `upload` adds the checks for bytes an admin request brought: plain-decimal
  * tensor names, and lengths that stay finite in f32. */
+/* Decode an F32 or F16 direction tensor into `out` (exact via rad_f16_to_f32 for F16). */
+bool decode_dir_tensor(const CvecSource& f, const CvecTensor& t, size_t want,
+                       std::vector<float>* out) {
+    const void* raw = f.tensor_data(t);
+    if (!raw) return false;
+    if (t.rad_dtype != RAD_F32 && t.rad_dtype != RAD_F16) return false;
+    size_t n = 1;
+    for (uint32_t d = 0; d < t.n_dims; ++d) {
+        if (t.ne[d] <= 0) return false;
+        const size_t dim = (size_t) t.ne[d];
+        if (n > want / dim) return false;
+        n *= dim;
+    }
+    if (n != want) return false;
+    out->resize(n);
+    if (t.rad_dtype == RAD_F16) {
+        const uint8_t* bytes = static_cast<const uint8_t*>(raw);
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t bits = 0;
+            std::memcpy(&bits, bytes + i * sizeof(bits), sizeof(bits));
+            (*out)[i] = rad_f16_to_f32(bits);
+        }
+    } else {
+        std::memcpy(out->data(), raw, n * sizeof(float));
+    }
+    return true;
+}
+
 int read_vector(const CvecSource& f, const std::string& path, const PackageJson& pj,
                 const std::string& pj_why, bool upload, const std::string& arch, int64_t n_embd,
                 int64_t n_model_layers, const CvecTune& tune, ControlVector* out,
@@ -2121,10 +2153,11 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             const bool is_bcast  = (t.n_dims == 2 && t.ne[0] == n_embd && t.ne[1] == E);
             const bool is_ps_our = (hc_max > 1 && t.n_dims == 2 && t.ne[0] == hc_max * n_embd && t.ne[1] == E);
             const bool is_ps_c0  = (hc_max > 1 && t.n_dims == 2 && t.ne[0] == n_embd && t.ne[1] == hc_max * E);
-            if (t.rad_dtype != RAD_F32 || (!is_bcast && !is_ps_our && !is_ps_c0))
+            if ((t.rad_dtype != RAD_F32 && t.rad_dtype != RAD_F16) ||
+                (!is_bcast && !is_ps_our && !is_ps_c0))
                 return fail("control vector " + path + ": " + t.name +
-                            " must be F32 [n_embd, n_experts]" +
-                            (hc_max > 1 ? ", F32 [hc * n_embd, n_experts], or F32 [n_embd, hc * n_experts]" : ""));
+                            " must be F32 or F16 [n_embd, n_experts]" +
+                            (hc_max > 1 ? ", [hc * n_embd, n_experts], or [n_embd, hc * n_experts]" : ""));
             const int64_t eff_w = is_bcast ? n_embd : (hc_max * n_embd);
             if (cast_w == 0) cast_w = eff_w;
             else if (eff_w != cast_w)
@@ -2502,10 +2535,17 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             const CvecTensor* t = f.tensor("direction." + std::to_string(l));
             if (!t)
                 return fail("control vector " + path + ": missing direction." + std::to_string(l));
-            const float* src = (const float*) f.tensor_data(*t);
-            if (!src) return fail("control vector " + path + ": direction." + std::to_string(l) + " outside file");
+            std::vector<float> drow;
+            if (!decode_dir_tensor(f, *t, (size_t)(E * cast_w), &drow))
+                return fail("control vector " + path + ": direction." + std::to_string(l) + " outside file");
+            const float* src = drow.data();
             float* dst = out->cast_dir_data.data() + (size_t)(l * E_total * cast_w);
-            for (int64_t i = 0; i < E * cast_w; ++i) dst[i] = src[i] * scale;
+            for (int64_t i = 0; i < E * cast_w; ++i) {
+                if (!std::isfinite(src[i]))
+                    return fail("control vector " + path + ": direction." + std::to_string(l) +
+                                " has a non-finite element");
+                dst[i] = src[i] * scale;
+            }
             if (has_gate_dirs) {
                 if (const CvecTensor* tg = f.tensor("gate.dir." + std::to_string(l))) {
                     const int64_t tg_eff_w =
@@ -3371,9 +3411,9 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             else if (eff_w != dir2_w)
                 return fail("control vector " + path + ": " + t.name +
                             " width mixes broadcast [n_embd] and per-stream [hc * n_embd]");
-            if (t.rad_dtype != RAD_F32)
+            if (t.rad_dtype != RAD_F32 && t.rad_dtype != RAD_F16)
                 return fail("control vector " + path + ": " + t.name +
-                            " is not F32 -- only an f32 direction is read");
+                            " is neither F32 nor F16 -- directions are stored as f32 or f16");
             ++n_dir2;
             continue;
         }
@@ -3426,9 +3466,9 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         else if (eff_w != dir_w)
             return fail("control vector " + path + ": " + t.name +
                         " width mixes broadcast [n_embd] and per-stream [hc * n_embd]");
-        if (t.rad_dtype != RAD_F32)
+        if (t.rad_dtype != RAD_F32 && t.rad_dtype != RAD_F16)
             return fail("control vector " + path + ": " + t.name +
-                        " is not F32 -- only an f32 direction is read");
+                        " is neither F32 nor F16 -- directions are stored as f32 or f16");
         if (dir_first < 0 || layer < dir_first) dir_first = layer;
         if (layer > dir_last)                  dir_last  = layer;
         ++n_dir;
@@ -3503,11 +3543,9 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
     for (int64_t l = 1; l <= n_model_layers; ++l) {
         const CvecTensor* t = f.tensor("direction." + std::to_string(l));
         if (!t) continue;
-        const float* d = (const float*) f.tensor_data(*t);
-        if (!d) return fail("control vector " + path + ": " + t->name + " lies outside the file");
-
-        std::vector<float> row((size_t) dir_w);
-        std::memcpy(row.data(), d, (size_t) dir_w * sizeof(float));
+        std::vector<float> row;
+        if (!decode_dir_tensor(f, *t, (size_t) dir_w, &row))
+            return fail("control vector " + path + ": " + t->name + " lies outside the file");
         std::vector<double> snorm((size_t) streams, 0.0);
         double max_norm = 0.0;
         for (int64_t s = 0; s < streams; ++s) {
@@ -3595,10 +3633,12 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             if (!t1)
                 return fail("control vector " + path + ": orphaned " + t2->name +
                             " has no matching direction." + std::to_string(l));
-            const float* d1 = (const float*) f.tensor_data(*t1);
-            const float* d2 = (const float*) f.tensor_data(*t2);
-            if (!d1 || !d2)
+            std::vector<float> d1_buf, d2_buf;
+            if (!decode_dir_tensor(f, *t1, (size_t) dir_w, &d1_buf) ||
+                !decode_dir_tensor(f, *t2, (size_t) dir_w, &d2_buf))
                 return fail("control vector " + path + ": " + t2->name + " lies outside the file");
+            const float* d1 = d1_buf.data();
+            const float* d2 = d2_buf.data();
             float* dst2 = &out->dir2[(size_t)(l * dir_w)];
             std::string gs_why;
             if (!gram_schmidt_rank2_layer(d1, d2, streams, n_embd, scale,
@@ -3613,13 +3653,15 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
     if (cond_layer >= 1) {
         std::vector<float> cw((size_t) n_embd, 0.0f);
         auto extract_unit = [&](const CvecTensor& src_t, const char* what) -> int {
-            const float* src = (const float*) f.tensor_data(src_t);
-            if (!src) return fail("control vector " + path + ": " + what + " lies outside the file");
             const int64_t s_cnt =
                 (hc_max > 1 && (src_t.ne[0] == hc_max * n_embd ||
                                 (src_t.n_dims == 2 && src_t.ne[0] == n_embd && src_t.ne[1] == hc_max)))
                     ? hc_max
                     : 1;
+            std::vector<float> src_buf;
+            if (!decode_dir_tensor(f, src_t, (size_t) (s_cnt * n_embd), &src_buf))
+                return fail("control vector " + path + ": " + what + " lies outside the file");
+            const float* src = src_buf.data();
             const double inv_s = 1.0 / (double) s_cnt;
             double nn = 0.0;
             for (int64_t j = 0; j < n_embd; ++j) {

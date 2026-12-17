@@ -24,7 +24,7 @@ set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names
 # Pure header-only / standalone host tests grouped into rad_suite_standalone (zero rad_core link).
 set(RAD_SUITE_STANDALONE_TESTS
     wan_patch_test wan_unipc_test convert_work_queue_test r4d_bf16_gemm_rows_test
-    expert_restore_test r4d_ar_links_test v20_signed_iqr_test)
+    expert_restore_test r4d_ar_links_test v20_signed_iqr_test rank_cards_test)
 
 # Shared core/util/rad_util.cpp object compiled once for all no-core tests and standalone GPU helpers.
 add_library(rad_test_util OBJECT ${CMAKE_SOURCE_DIR}/core/util/rad_util.cpp)
@@ -1367,6 +1367,18 @@ if(TARGET rad_coproc)
   add_test(NAME coproc_test COMMAND coproc_test)
   set_tests_properties(coproc_test PROPERTIES LABELS "unit" TIMEOUT ${RAD_TEST_TIMEOUT}
     ENVIRONMENT "${RAD_TEST_ENV}")
+endif()
+
+# Every binary the build wrote carries its GPU code as an uncompressed offload bundle: the engine
+# refuses a compressed one at the kernel's first launch (core/device/aql_code.cpp), and some ROCm
+# toolchains compress by default. Reads only each file's .hip_fatbin section. Not a *_test.cpp:
+# the glob above would also build it as a harness test, and it takes directories, not cases.
+if(RAD_HIP_FOUND)
+  add_executable(offload_uncompressed_check offload_uncompressed_check.cpp)
+  add_test(NAME offload_uncompressed_test
+           COMMAND offload_uncompressed_check ${CMAKE_BINARY_DIR}/bin ${RAD_PLUGIN_OUT})
+  set_tests_properties(offload_uncompressed_test PROPERTIES LABELS "unit" SKIP_RETURN_CODE 77
+                       TIMEOUT ${RAD_TEST_TIMEOUT})
 endif()
 
 # ================================================================== tiers
