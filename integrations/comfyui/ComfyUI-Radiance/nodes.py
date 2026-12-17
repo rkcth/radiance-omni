@@ -219,11 +219,9 @@ class RadianceImage(io.ComfyNode):
             tensors = []
             total_pixels = 0
             for raw in raw_images:
-                t = image_tensor_from_png(raw)
+                rem_pixels = MAX_DECODED_PIXELS - total_pixels
+                t = image_tensor_from_png(raw, max_pixels=rem_pixels)
                 total_pixels += int(t.shape[1]) * int(t.shape[2])
-                if total_pixels > MAX_DECODED_PIXELS:
-                    raise RadianceError(
-                        f"decoded image batch exceeds the {MAX_DECODED_PIXELS}-pixel safety limit")
                 tensors.append(t)
         shapes = {tuple(t.shape[1:]) for t in tensors}
         if len(shapes) > 1:

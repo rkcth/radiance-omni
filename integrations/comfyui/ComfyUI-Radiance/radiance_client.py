@@ -874,15 +874,15 @@ def png_from_image_tensor(image) -> bytes:
     return buf.getvalue()
 
 
-def image_tensor_from_png(raw: bytes):
+def image_tensor_from_png(raw: bytes, max_pixels: int = MAX_DECODED_PIXELS):
     """PNG/JPEG/WEBP bytes as a ComfyUI IMAGE [1, H, W, 3] float32 in 0..1. A transparent
-    background is composited on white."""
+    background is composited on white. Rejects images exceeding `max_pixels` before decoding."""
     try:
         with Image.open(io.BytesIO(raw)) as im:
-            if im.width * im.height > MAX_DECODED_PIXELS:
+            if max_pixels <= 0 or im.width * im.height > max_pixels:
                 raise RadianceError(
                     f"image dimensions {im.width}x{im.height} exceed the "
-                    f"{MAX_DECODED_PIXELS}-pixel safety limit")
+                    f"{max_pixels}-pixel safety limit")
             if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
                 rgba = im.convert("RGBA")
                 bg = Image.new("RGB", rgba.size, (255, 255, 255))
