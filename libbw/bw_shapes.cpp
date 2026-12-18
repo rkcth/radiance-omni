@@ -2254,7 +2254,7 @@ int bw_shape_lora_expand_mm(const RadParam* p, int n_p, int operand, RadOpdDesc*
 }
 
 int bw_shape_mtp_couple_propose(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    if (!out || operand < 0 || operand >= 5) return RAD_E_INVAL;
+    if (!out || operand < 0 || operand >= 7) return RAD_E_INVAL;
     const int64_t M      = gi(p, n_p, "M", 0);
     const int64_t vocab  = rad_param_geti(p, n_p, "n_vocab", 0);
     const int64_t round  = rad_param_geti(p, n_p, "round", 0);
@@ -2278,6 +2278,18 @@ int bw_shape_mtp_couple_propose(const RadParam* p, int n_p, int operand, RadOpdD
         d.shape[0] = rounds;
         d.shape[1] = M;
         d.shape[2] = RAD_MTP_COUPLE_STATE_WORDS;
+    }
+    if (operand == 5) {
+        d.rank    = 2;
+        d.shape[1] = 1;
+        d.fill    = RAD_FILL_INDEX;
+        d.idx_max = static_cast<int32_t>(vocab);
+    }
+    if (operand == 6) {
+        d.rank    = 1;
+        d.shape[1] = 0;
+        d.fill    = RAD_FILL_INDEX;
+        d.idx_max = static_cast<int32_t>(vocab);
     }
     *out = d;
     return RAD_OK;

@@ -4154,6 +4154,98 @@ void test_hc_ops(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream_t s
         }
     }
 
+    /* 8a2. hc_project (Rank-2 orthogonal projection + split-layer dual-probe condition_layer2 OR-latching) */
+    {
+        const int64_t M = 2, N = 128, HC = 2, CS = 1;
+        const int64_t cstride = ((16 + 2 * N + 15) & ~15ll);
+        const int64_t p2_off  = CS * cstride + 512ll * CS;
+        const int64_t tbl_nel = p2_off + 2 * N;
+        std::vector<uint16_t> hh_orig(M * HC * N);
+        for (auto& v : hh_orig) v = rad_f32_to_bf16(rand_f32(1.0f));
+        std::vector<uint16_t> hh_ref = hh_orig, hh_bw = hh_orig;
+        /* Per-stream bank layout (HC=2): RadTensor v declares shape [HC * N] (per_stream=true),
+         * pointing into a contiguous 2*HC*N bank holding distinct orthogonal pairs per stream:
+         * [dir1_s0, dir1_s1, dir2_s0, dir2_s1] with dir2_off = HC * N (exact rad_block_hc.h contract). */
+        std::vector<float> hv(static_cast<size_t>(2 * HC * N), 0.0f);
+        for (int64_t c = 0; c < HC; ++c) {
+            double n1 = 0.0, n2 = 0.0;
+            for (int64_t i = 0; i < N; ++i) {
+                const float a = (i < N / 2) ? (0.1f + 0.01f * static_cast<float>((i + 3 * c) % 7)) : 0.0f;
+                const float b = (i >= N / 2) ? (0.1f + 0.01f * static_cast<float>((i + 2 * c) % 5)) : 0.0f;
+                hv[static_cast<size_t>(c * N + i)]        = a;
+                hv[static_cast<size_t>((HC + c) * N + i)] = b;
+                n1 += a * a; n2 += b * b;
+            }
+            const float inv1 = 1.0f / static_cast<float>(std::sqrt(n1));
+            const float inv2 = 1.0f / static_cast<float>(std::sqrt(n2));
+            for (int64_t i = 0; i < N; ++i) {
+                hv[static_cast<size_t>(c * N + i)]        *= inv1;
+                hv[static_cast<size_t>((HC + c) * N + i)] *= inv2;
+            }
+        }
+
+        /* Row 0 (card 0): early probe at layer 3 fails (tau=+10), late probe at layer 5 passes (tau2=0.0) -> OR-latches!
+         * Row 1 (card 1): early probe at layer 3 fails, late probe at layer 5 fails -> stays inactive! */
+        std::vector<int32_t> hon  = { 1, 1 };
+        std::vector<int32_t> hcon = { (0 << 16) | (0 << 8) | 2, (0 << 16) | (1 << 8) | 2 };
+        std::vector<float> hctbl(static_cast<size_t>(tbl_nel), 0.0f);
+        const uint64_t dir2_u = static_cast<uint64_t>(HC * N);
+        const uint64_t p2_u   = static_cast<uint64_t>(p2_off);
+        hctbl[0]  = i32_as_f32(3);                                        /* clayer = 3 */
+        hctbl[1]  = 10.0f;                                                /* tau1 = +10 (misses on layer 3) */
+        hctbl[2]  = i32_as_f32(0);                                        /* invert1 = 0 */
+        hctbl[3]  = i32_as_f32(0);                                        /* has_mu1 = 0 */
+        hctbl[4]  = i32_as_f32(static_cast<int32_t>(0x524B3200u | 0x3u)); /* Rank-2 + dual-probe */
+        hctbl[5]  = 0.0f;                                                 /* tau2 = 0.0 (row 0 > 0, row 1 < 0) */
+        hctbl[6]  = i32_as_f32(static_cast<int32_t>(dir2_u & 0xFFFFFFFFu));
+        hctbl[7]  = i32_as_f32(static_cast<int32_t>(dir2_u >> 32));
+        hctbl[10] = i32_as_f32(static_cast<int32_t>(p2_u & 0xFFFFFFFFu));
+        hctbl[11] = i32_as_f32(static_cast<int32_t>(p2_u >> 32));
+        hctbl[12] = i32_as_f32(5);                                        /* clayer2 = 5 */
+        for (int64_t i = 0; i < N; ++i) {
+            hctbl[16 + i] = hv[i];
+            hctbl[static_cast<size_t>(p2_off + i)] = (i == 0) ? 1.0f : 0.0f;
+        }
+        /* Ensure row 0 has positive hbar[0] (> tau2=0) and row 1 has negative hbar[0] (< tau2=0). */
+        for (int64_t c = 0; c < HC; ++c) {
+            hh_orig[0 * HC * N + c * N + 0] = rad_f32_to_bf16(2.0f);
+            hh_orig[1 * HC * N + c * N + 0] = rad_f32_to_bf16(-2.0f);
+        }
+        hh_ref = hh_orig; hh_bw = hh_orig;
+        std::vector<float> hcst_ref(2 * 256 * CS, 0.0f), hcst_bw(2 * 256 * CS, 0.0f);
+        RadParam p3[] = { P_I("M", M), P_I("n", N), P_I("hc", HC), P_F("scale", 0.75),
+                          P_I("layer_idx", 3), P_I("cond_slots", CS), P_S("dtype", "bf16") };
+        RadParam p5[] = { P_I("M", M), P_I("n", N), P_I("hc", HC), P_F("scale", 0.75),
+                          P_I("layer_idx", 5), P_I("cond_slots", CS), P_S("dtype", "bf16") };
+        RadTensor rt[] = { make_2d(hh_ref.data(), RAD_BF16, M, HC * N), make_1d(hv.data(), RAD_F32, HC * N),
+                           make_1d(hon.data(), RAD_I32, M), make_1d(hcon.data(), RAD_I32, M),
+                           make_1d(hctbl.data(), RAD_F32, CS * cstride), make_1d(hcst_ref.data(), RAD_F32, 2 * 256 * CS) };
+        RadArgs ra3 { rt, 6, p3, 7, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        RadArgs ra5 { rt, 6, p5, 7, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "hc_project", ra3) && launch_ref_ok(ref, "hc_project", ra5);
+        int32_t act0 = 0, act1 = 0;
+        std::memcpy(&act0, &hcst_ref[0], 4);
+        std::memcpy(&act1, &hcst_ref[1], 4);
+        ok = ok && (act0 == 1) && (act1 == 0) && (hh_ref != hh_orig);
+        if (g_dry_run) {
+            report("hc_project(rank2+dual_probe_layer2)[dry]", "hc_project", ok, 0.0, 1.0);
+        } else {
+            DevBuf dh(hh_bw.size() * 2), dv(hv.size() * 4), don(M * 4), dcon(M * 4), dctbl(hctbl.size() * 4), dcst(hcst_bw.size() * 4);
+            ok = ok && dh.upload(hh_bw.data()) && dv.upload(hv.data()) && don.upload(hon.data()) &&
+                 dcon.upload(hcon.data()) && dctbl.upload(hctbl.data()) && dcst.upload(hcst_bw.data());
+            RadTensor bt[] = { make_2d(dh.ptr, RAD_BF16, M, HC * N), make_1d(dv.ptr, RAD_F32, HC * N),
+                               make_1d(don.ptr, RAD_I32, M), make_1d(dcon.ptr, RAD_I32, M),
+                               make_1d(dctbl.ptr, RAD_F32, CS * cstride), make_1d(dcst.ptr, RAD_F32, 2 * 256 * CS) };
+            RadArgs ba3 { bt, 6, p3, 7, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            RadArgs ba5 { bt, 6, p5, 7, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_hc_project", ba3, s) && launch_bw_ok(bw, "bw_hc_project", ba5, s) &&
+                 dh.download(hh_bw.data()) && dcst.download(hcst_bw.data());
+            const double worst = std::max(bf16_ulp_check(hh_ref, hh_bw, 2.0, 1e-4),
+                                          f32_rel_check(hcst_ref, hcst_bw, 1e-3, 1e-4));
+            report("hc_project(rank2+dual_probe_layer2)", "hc_project", ok && worst <= 1.0, worst, 1.0);
+        }
+    }
+
     /* 8b. hc_cast_route (P0-4 fixed: + rw for ood_whiten_mode=2, positive whitening weights, accept + abstain!) */
     {
         const int64_t M = 5, N = 64, HC = 4, R = 3, S = 16, ood_r = 2;
@@ -10134,6 +10226,109 @@ void test_spechub_ops(const LoadedPlugin& bw, cudaStream_t s) {
                 }
             }
             report("bw_mtp_couple_propose(M6+mixed)", "mtp_couple_propose",
+                   exact && max_q_err <= 1e-13, max_q_err, 1e-13);
+        }
+    }
+
+    /* 1b. mtp_couple_propose with q_temp != 1.0 and optional tokens [M, 1] + prev [M] outputs */
+    {
+        const int64_t M = 4, vocab = 512, round = 1, rounds = 3;
+        const float q_temp = 0.7f;
+        std::vector<int32_t>  hidx_r(static_cast<size_t>(M * 8));
+        std::vector<float>    hval(static_cast<size_t>(M * 8));
+        std::vector<int32_t>  hcard = { 10, 20, 30, 40 };
+        std::vector<uint32_t> hdraw(static_cast<size_t>(M * RAD_MTP_COUPLE_DRAW_WORDS), 0u);
+        std::vector<uint32_t> hst_r(static_cast<size_t>(rounds * M * RAD_MTP_COUPLE_STATE_WORDS), 0u);
+        std::vector<int32_t>  htok_r(static_cast<size_t>(M), -1), hprev_r(static_cast<size_t>(M), -1);
+        for (int64_t r = 0; r < M; ++r) {
+            for (int i = 0; i < 8; ++i) {
+                hidx_r[static_cast<size_t>(r * 8 + i)] = static_cast<int32_t>(100 + r * 11 + i);
+                hval[static_cast<size_t>(r * 8 + i)]   = 1.8f - 0.35f * static_cast<float>(i);
+            }
+            RadMtpCoupleDraw d {};
+            d.seed = 0x51A7BEEFull + static_cast<uint64_t>(r);
+            d.base = 77ull + static_cast<uint64_t>(r);
+            d.card = hcard[static_cast<size_t>(r)];
+            d.mode = (r == 0) ? 0 : 1;
+            std::memcpy(hdraw.data() + static_cast<size_t>(r * RAD_MTP_COUPLE_DRAW_WORDS), &d, sizeof(d));
+        }
+        std::vector<int32_t>  hidx_b = hidx_r;
+        std::vector<uint32_t> hst_b  = hst_r;
+        std::vector<int32_t>  htok_b(static_cast<size_t>(M), -1), hprev_b(static_cast<size_t>(M), -1);
+        for (int64_t r = 0; r < M; ++r) {
+            RadMtpCoupleState st {};
+            std::memcpy(&st.draw, hdraw.data() + static_cast<size_t>(r * RAD_MTP_COUPLE_DRAW_WORDS), sizeof(st.draw));
+            int32_t* row_idx = hidx_r.data() + static_cast<size_t>(r * 8);
+            st.round = static_cast<int>(round);
+            st.x     = row_idx[0];
+            for (int i = 0; i < 8; ++i) st.ids[i] = -1;
+            if (st.draw.mode == 1) {
+                st.status = -1;
+                float kv[8];
+                for (int i = 0; i < 8; ++i) kv[i] = hval[static_cast<size_t>(r * 8 + i)] / q_temp;
+                if (st.draw.card == hcard[static_cast<size_t>(r)] &&
+                    rad_mtp_couple_build_q(row_idx, kv, vocab, &st)) {
+                    const double u = rad_spechub_uniform(st.draw.seed, st.draw.base,
+                                                         RAD_MTP_COUPLE_KEY_DRAFT + static_cast<uint64_t>(round));
+                    st.x      = st.ids[rad_mtp_couple_pick(st, u)];
+                    st.status = 1;
+                    row_idx[0] = st.x;
+                } else {
+                    st.count = 0;
+                    for (int i = 0; i < 8; ++i) { st.ids[i] = -1; st.q[i] = 0.0; }
+                }
+            }
+            const size_t off = static_cast<size_t>(((round - 1) * M + r) * RAD_MTP_COUPLE_STATE_WORDS);
+            std::memcpy(hst_r.data() + off, &st, sizeof(st));
+            htok_r[static_cast<size_t>(r)]  = st.x;
+            hprev_r[static_cast<size_t>(r)] = st.x;
+        }
+        RadParam p[] = { P_I("M", M), P_I("n_vocab", vocab), P_I("round", round),
+                         P_I("max_rounds", rounds), P_F("q_temp", q_temp) };
+        const RadKernelInfo* ki = bw.find_kernel("bw_mtp_couple_propose");
+        RadOpdDesc d5 {}, d6 {};
+        const bool shapes_ok = ki && ki->opd_shape &&
+                               ki->opd_shape(p, 5, 5, &d5) == RAD_OK && d5.rank == 2 && d5.shape[0] == M && d5.shape[1] == 1 &&
+                               ki->opd_shape(p, 5, 6, &d6) == RAD_OK && d6.rank == 1 && d6.shape[0] == M && d6.shape[1] == 0 &&
+                               ki->opd_shape(p, 5, 7, &d6) == RAD_E_INVAL;
+        if (g_dry_run) {
+            report("bw_mtp_couple_propose(q_temp+tokens+prev)[dry]", "mtp_couple_propose",
+                   shapes_ok, 0.0, 1e-13);
+        } else {
+            DevBuf didx(hidx_b.size() * 4), dval(hval.size() * 4), dcard(hcard.size() * 4),
+                   ddraw(hdraw.size() * 4), dst(hst_b.size() * 4),
+                   dtok(htok_b.size() * 4), dprev(hprev_b.size() * 4);
+            bool ok = shapes_ok && didx.upload(hidx_b.data()) && dval.upload(hval.data()) &&
+                      dcard.upload(hcard.data()) && ddraw.upload(hdraw.data()) && dst.upload(hst_b.data()) &&
+                      dtok.upload(htok_b.data()) && dprev.upload(hprev_b.data());
+            RadTensor bt[] = {
+                make_2d(didx.ptr, RAD_I32, M, 8),
+                make_2d(dval.ptr, RAD_F32, M, 8),
+                make_1d(dcard.ptr, RAD_I32, M),
+                make_2d(ddraw.ptr, RAD_U32, M, RAD_MTP_COUPLE_DRAW_WORDS),
+                make_3d(dst.ptr, RAD_U32, rounds, M, RAD_MTP_COUPLE_STATE_WORDS),
+                make_2d(dtok.ptr, RAD_I32, M, 1),
+                make_1d(dprev.ptr, RAD_I32, M),
+            };
+            RadArgs ba { bt, 7, p, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_mtp_couple_propose", ba, s) &&
+                 didx.download(hidx_b.data()) && dst.download(hst_b.data()) &&
+                 dtok.download(htok_b.data()) && dprev.download(hprev_b.data());
+            double max_q_err = 0.0;
+            bool exact = ok && (hidx_r == hidx_b) && (htok_r == htok_b) && (hprev_r == hprev_b);
+            for (int64_t r = 0; r < M && exact; ++r) {
+                const size_t off = static_cast<size_t>(((round - 1) * M + r) * RAD_MTP_COUPLE_STATE_WORDS);
+                RadMtpCoupleState sr {}, sb {};
+                std::memcpy(&sr, hst_r.data() + off, sizeof(sr));
+                std::memcpy(&sb, hst_b.data() + off, sizeof(sb));
+                if (sr.status != sb.status || sr.round != sb.round || sr.count != sb.count || sr.x != sb.x)
+                    exact = false;
+                for (int i = 0; i < 8; ++i) {
+                    if (sr.ids[i] != sb.ids[i]) exact = false;
+                    max_q_err = std::max(max_q_err, std::fabs(sr.q[i] - sb.q[i]));
+                }
+            }
+            report("bw_mtp_couple_propose(q_temp+tokens+prev)", "mtp_couple_propose",
                    exact && max_q_err <= 1e-13, max_q_err, 1e-13);
         }
     }

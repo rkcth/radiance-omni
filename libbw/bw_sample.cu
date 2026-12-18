@@ -447,8 +447,9 @@ __global__ void bw_sample_pick_kernel(const int32_t* ci, bw::TensorView civ,
         const int32_t id = ci[ib + i * is];
         if (id < 0) continue;
         const float v = cv[vb + i * vs];
-        if (v > -INFINITY) last = id;
-        cum += bw_safe_exp_diff_f32(v, mx) * inv;
+        const float e = bw_safe_exp_diff_f32(v, mx);
+        if (v > -INFINITY && (!isinf(mx) || e > 0.0f)) last = id;
+        cum += e * inv;
         if (u < cum) { chosen = id; break; }
     }
     tok[bw::offlin(tkv, m)] = (chosen >= 0) ? chosen : last;

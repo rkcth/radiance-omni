@@ -38,6 +38,10 @@ struct BwMtpCoupleProposeCall {
     int64_t         vocab;
     int64_t         ld_idx, ld_val, ld_draw, st_round, st_row;
     int             round;
+    float           q_temp;
+    int32_t*        tokens;
+    int32_t*        prev;
+    int64_t         ld_tok, ld_prev;
 };
 
 struct BwMtpCoupleVerifyCall {
@@ -110,15 +114,17 @@ static int bw_span4(const RadTensor& t, const RadOpdDesc& d, uint64_t* bytes) {
 }
 
 static int bw_couple_validate(const RadArgs* a, int op, int64_t* M, int64_t* vocab, int64_t* n_cand) {
-    if (!a || !a->t || a->n_t != 5) return RAD_E_INVAL;
+    if (!a || !a->t || (op ? (a->n_t != 5) : (a->n_t < 5 || a->n_t > 7))) return RAD_E_INVAL;
     int rc = bw_couple_geometry(a->p, a->n_p, op, M, vocab, n_cand);
     if (rc != RAD_OK) return rc;
     const int64_t live = a->t[0].rank ? a->t[0].shape[0] : 0;
     if (live < 1 || live > *M) return RAD_E_SHAPE;
     *M = live;
     const int64_t rounds = op ? 1 : rad_param_geti(a->p, a->n_p, "max_rounds", 1);
-    uint64_t bytes[5] = {};
-    for (int i = 0; i < 5; ++i) {
+    const int n_t = op ? 5 : a->n_t;
+    uint64_t bytes[7] = {};
+    for (int i = 0; i < n_t; ++i) {
+        if (!op && i >= 5 && !a->t[i].data) continue;
         RadOpdDesc d {};
         rc = op ? bw_shape_mtp_couple_verify(a->p, a->n_p, i, &d)
                 : bw_shape_mtp_couple_propose(a->p, a->n_p, i, &d);
@@ -126,6 +132,16 @@ static int bw_couple_validate(const RadArgs* a, int op, int64_t* M, int64_t* voc
         d.shape[0] = *M;
         if (!op && i == 2) d.shape[0] = 0;
         if (!op && i == 4) { d.shape[0] = rounds; d.shape[1] = 0; }
+        /* Optional `tokens`/`prev` accept both flat [M] and strided column [M, 1]. */
+        if (!op && i >= 5) {
+            if (a->t[i].rank == 1) {
+                d.rank = 1;
+                d.shape[1] = 0;
+            } else {
+                d.rank = 2;
+                d.shape[1] = 1;
+            }
+        }
         if (op && i == 4 && a->t[i].rank == 2) { d.rank = 2; d.shape[1] = 1; }
         if ((rc = bw_span4(a->t[i], d, &bytes[i])) != RAD_OK) return rc;
         if (!op && i == 2 && a->t[i].shape[0] < *M) return RAD_E_SHAPE;
@@ -137,8 +153,10 @@ static int bw_couple_validate(const RadArgs* a, int op, int64_t* M, int64_t* voc
             return RAD_E_INVAL;
     }
     if (!op && (a->t[0].stride[0] % 2) != 0) return RAD_E_STRIDE;
-    for (int i = 0; i < 5; ++i) {
-        for (int j = i + 1; j < 5; ++j) {
+    for (int i = 0; i < n_t; ++i) {
+        if (!a->t[i].data) continue;
+        for (int j = i + 1; j < n_t; ++j) {
+            if (!a->t[j].data) continue;
             const uintptr_t x = reinterpret_cast<uintptr_t>(a->t[i].data);
             const uintptr_t y = reinterpret_cast<uintptr_t>(a->t[j].data);
             if (x < y + bytes[j] && y < x + bytes[i]) return RAD_E_INVAL;
@@ -156,6 +174,8 @@ static int bw_propose_args(const RadArgs* a, BwMtpCoupleProposeCall* out) {
     c.M        = M;
     c.vocab    = v;
     c.round    = static_cast<int>(rad_param_geti(a->p, a->n_p, "round", 0));
+    c.q_temp   = static_cast<float>(rad_param_getf(a->p, a->n_p, "q_temp", 1.0));
+    if (!(c.q_temp > 0.0f) || c.q_temp > 1e6f) return RAD_E_INVAL;
     c.idx      = static_cast<int32_t*>(a->t[0].data);
     c.val      = static_cast<const float*>(a->t[1].data);
     c.card     = static_cast<const int32_t*>(a->t[2].data);
@@ -166,6 +186,14 @@ static int bw_propose_args(const RadArgs* a, BwMtpCoupleProposeCall* out) {
     c.ld_draw  = a->t[3].stride[0];
     c.st_round = a->t[4].stride[0];
     c.st_row   = a->t[4].stride[1];
+    if (a->n_t > 5 && a->t[5].data) {
+        c.tokens = static_cast<int32_t*>(a->t[5].data);
+        c.ld_tok = a->t[5].stride[0];
+    }
+    if (a->n_t > 6 && a->t[6].data) {
+        c.prev    = static_cast<int32_t*>(a->t[6].data);
+        c.ld_prev = a->t[6].stride[0];
+    }
     *out = c;
     return RAD_OK;
 }
@@ -371,8 +399,14 @@ __device__ __forceinline__ void bw_propose_row(const BwMtpCoupleProposeCall& c, 
     for (int i = 0; i < 8; ++i) s.ids[i] = -1;
     if (s.draw.mode == 1) {
         s.status = -1;
+        const float* val = c.val + row * c.ld_val;
+        float kv[8];
+        if (c.q_temp != 1.0f) {
+            for (int i = 0; i < 8; ++i) kv[i] = val[i] / c.q_temp;
+            val = kv;
+        }
         if (s.draw.card == c.card[row] &&
-            rad_mtp_couple_build_q(idx, c.val + row * c.ld_val, c.vocab, &s)) {
+            rad_mtp_couple_build_q(idx, val, c.vocab, &s)) {
             const double u = rad_spechub_uniform(s.draw.seed, s.draw.base,
                                                  RAD_MTP_COUPLE_KEY_DRAFT + static_cast<uint64_t>(c.round));
             s.x = s.ids[rad_mtp_couple_pick(s, u)];
@@ -384,6 +418,8 @@ __device__ __forceinline__ void bw_propose_row(const BwMtpCoupleProposeCall& c, 
         }
     }
     *reinterpret_cast<RadMtpCoupleState*>(c.state + (c.round - 1) * c.st_round + row * c.st_row) = s;
+    if (c.tokens) c.tokens[row * c.ld_tok] = s.x;
+    if (c.prev)   c.prev[row * c.ld_prev]  = s.x;
 }
 
 __device__ __forceinline__ bool bw_block_row_ok(const RadMtpCoupleState& s0,
@@ -458,11 +494,13 @@ __device__ __forceinline__ bool bw_trav_eligible(const RadMtpCoupleState& s,
 __global__ void bw_spechub_propose_kernel(
     int32_t* idx, const float* val, const int32_t* card, const uint32_t* draw, uint32_t* state,
     int64_t M, int64_t vocab, int64_t ld_idx, int64_t ld_val, int64_t ld_draw,
-    int64_t st_round, int64_t st_row, int round) {
+    int64_t st_round, int64_t st_row, int round, float q_temp,
+    int32_t* tokens, int32_t* prev, int64_t ld_tok, int64_t ld_prev) {
     const int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (row >= M) return;
     BwMtpCoupleProposeCall c { idx, val, card, draw, state, M, vocab,
-                               ld_idx, ld_val, ld_draw, st_round, st_row, round };
+                               ld_idx, ld_val, ld_draw, st_round, st_row, round,
+                               q_temp, tokens, prev, ld_tok, ld_prev };
     bw_propose_row(c, row);
 }
 
@@ -1320,7 +1358,8 @@ extern "C" int bw_rad_mtp_couple_propose(const RadArgs* a, RadStream s) {
     bw::drain_stale_error("bw_mtp_couple_propose");
     bw_spechub_propose_kernel<<<static_cast<unsigned>(grid), 64, 0, bw::to_cuda_stream(s)>>>(
         c.idx, c.val, c.card, c.draw, c.state,
-        c.M, c.vocab, c.ld_idx, c.ld_val, c.ld_draw, c.st_round, c.st_row, c.round);
+        c.M, c.vocab, c.ld_idx, c.ld_val, c.ld_draw, c.st_round, c.st_row, c.round,
+        c.q_temp, c.tokens, c.prev, c.ld_tok, c.ld_prev);
     return bw::check_cuda(cudaGetLastError());
 }
 

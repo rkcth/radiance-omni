@@ -152,7 +152,12 @@ RUN set -e; \
     done; \
     /opt/radiance/bin/radiance --help > /dev/null; \
     /opt/radiance/bin/cos_exec_cli --help > /dev/null; \
-    [ -d /opt/radiance/share/radiance/coproc_kb/en ] && [ -d /opt/radiance/share/radiance/skillpacks ]; \
+    test -x /opt/radiance/bin/radiance-coproc-mcp; \
+    test -x /opt/radiance/bin/radiance-omni-proxy; \
+    test -d /opt/radiance/share/radiance/coproc_kb/en; \
+    test -d /opt/radiance/share/radiance/skillpacks; \
+    test -f /opt/radiance/share/radiance/skillpacks/bundle_manifest.json; \
+    test -f /opt/radiance/share/radiance/vectors/qwen4_cognitive_softshield_v1.bin; \
     /opt/radiance/bin/bw_selftest --catalogue-only /opt/radiance/share/radiance/kernels/libbw.so > /dev/null; \
     /usr/bin/curl --version > /dev/null; \
     /usr/bin/jq --version > /dev/null

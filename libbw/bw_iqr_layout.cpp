@@ -402,7 +402,8 @@ int iqr_scalar_value(const Form& f, const IqrPlanes& v, int64_t entries, uint32_
 
 int iqr_weight_relayout(const Form& f, const IqrGeom& g, int64_t entries, const IqrPlanes& v,
                         uint8_t* d, int64_t bytes) {
-    if (bytes != weight_bytes(f, g.N, g.K) || !v.codes->data) return RAD_E_SHAPE;
+    if (!d) return RAD_E_INVAL;
+    if (bytes != weight_bytes(f, g.N, g.K) || !v.codes || !v.codes->data) return RAD_E_SHAPE;
     const int64_t cb = codes_bytes(f, g.N, g.K);
     std::memset(d + cb, 0, static_cast<size_t>(bytes - cb));
     std::atomic<int> bad{ RAD_OK };
@@ -502,7 +503,8 @@ int iqr_weight_relayout(const Form& f, const IqrGeom& g, int64_t entries, const 
 
 int iqr_weight_unrelayout(const Form& f, const IqrGeom& g, int64_t entries, const IqrPlanes& v,
                           const uint8_t* s, int64_t bytes) {
-    if (bytes != weight_bytes(f, g.N, g.K) || !v.codes->data) return RAD_E_SHAPE;
+    if (!s) return RAD_E_INVAL;
+    if (bytes != weight_bytes(f, g.N, g.K) || !v.codes || !v.codes->data) return RAD_E_SHAPE;
     const int B = static_cast<int>(f.bits);
     const int64_t rb = rad_dtype_bytes(v.codes->dtype, v.codes->shape[1]);
     std::memset(v.codes->data, 0, static_cast<size_t>(rb * g.N));
@@ -539,7 +541,10 @@ int iqr_weight_unrelayout(const Form& f, const IqrGeom& g, int64_t entries, cons
 }
 
 int iqr_scale_relayout(const Form& f, const IqrGeom& g, const IqrPlanes& v, uint8_t* d, int64_t bytes) {
-    if (bytes != scale_bytes(f, g.N, g.K) || !v.scale->data) return RAD_E_SHAPE;
+    if (!d) return RAD_E_INVAL;
+    if (bytes != scale_bytes(f, g.N, g.K) || !v.scale || !v.scale->data ||
+        (v.colf && !v.colf->data) || (v.scale2 && !v.scale2->data))
+        return RAD_E_SHAPE;
     std::memset(d, 0, static_cast<size_t>(bytes));
     if (f.scale == kRowF32) {
         float* rs = reinterpret_cast<float*>(d);
@@ -577,7 +582,10 @@ int iqr_scale_relayout(const Form& f, const IqrGeom& g, const IqrPlanes& v, uint
 
 int iqr_scale_unrelayout(const Form& f, const IqrGeom& g, const IqrPlanes& v, const uint8_t* s,
                          int64_t bytes) {
-    if (bytes != scale_bytes(f, g.N, g.K) || !v.scale->data) return RAD_E_SHAPE;
+    if (!s) return RAD_E_INVAL;
+    if (bytes != scale_bytes(f, g.N, g.K) || !v.scale || !v.scale->data ||
+        (v.colf && !v.colf->data) || (v.scale2 && !v.scale2->data))
+        return RAD_E_SHAPE;
     if (f.scale == kRowF32) {
         const float* rs = reinterpret_cast<const float*>(s);
         const float* cf = reinterpret_cast<const float*>(s + cf_off(f, g.N, g.K));
@@ -792,6 +800,7 @@ int bw_rad_layout_iqr(const RadParam* p, int n_p, int operand, const RadEncoding
 
 int bw_rad_relayout_iqr(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                         const int* sel, const RadTensor* pl, int n, void* dst, int64_t dst_bytes) {
+    if (!dst) return RAD_E_INVAL;
     IqrGeom g;
     Form f;
     IqrPlanes v;
@@ -814,6 +823,7 @@ int bw_rad_relayout_iqr(const RadParam* p, int n_p, int operand, const RadEncodi
 int bw_rad_unrelayout_iqr(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                           const int* sel, const void* src, int64_t src_bytes,
                           const RadTensor* pl, int n) {
+    if (!src) return RAD_E_INVAL;
     IqrGeom g;
     Form f;
     IqrPlanes v;
@@ -841,6 +851,7 @@ int bw_rad_layout_i8_block(const RadParam* p, int n_p, int operand, const RadEnc
 int bw_rad_relayout_i8_block(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                              const int* sel, const RadTensor* pl, int n, void* dst,
                              int64_t dst_bytes) {
+    if (!dst) return RAD_E_INVAL;
     RadLayout L{};
     int64_t N = 0, K = 0, G = 0;
     const int rc = i8_blk_layout(p, n_p, operand, enc, sel, pl, n, &L, &N, &K, &G);
@@ -869,6 +880,7 @@ int bw_rad_relayout_i8_block(const RadParam* p, int n_p, int operand, const RadE
 int bw_rad_unrelayout_i8_block(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                                const int* sel, const void* src, int64_t src_bytes,
                                const RadTensor* pl, int n) {
+    if (!src) return RAD_E_INVAL;
     RadLayout L{};
     int64_t N = 0, K = 0, G = 0;
     const int rc = i8_blk_layout(p, n_p, operand, enc, sel, pl, n, &L, &N, &K, &G);
@@ -890,6 +902,7 @@ int bw_rad_layout_w2a8(const RadParam* p, int n_p, int operand, const RadEncodin
 
 int bw_rad_relayout_w2a8(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                          const int* sel, const RadTensor* pl, int n, void* dst, int64_t dst_bytes) {
+    if (!dst) return RAD_E_INVAL;
     RadLayout L{};
     int64_t N = 0, K = 0, G = 0;
     const int rc = w2a8_layout_impl(p, n_p, operand, enc, sel, pl, n, &L, &N, &K, &G);
@@ -934,6 +947,7 @@ int bw_rad_relayout_w2a8(const RadParam* p, int n_p, int operand, const RadEncod
 int bw_rad_unrelayout_w2a8(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                            const int* sel, const void* src, int64_t src_bytes,
                            const RadTensor* pl, int n) {
+    if (!src) return RAD_E_INVAL;
     RadLayout L{};
     int64_t N = 0, K = 0, G = 0;
     const int rc = w2a8_layout_impl(p, n_p, operand, enc, sel, pl, n, &L, &N, &K, &G);
@@ -979,6 +993,7 @@ int bw_rad_layout_w8a8(const RadParam* p, int n_p, int operand, const RadEncodin
 
 int bw_rad_relayout_w8a8(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                          const int* sel, const RadTensor* pl, int n, void* dst, int64_t dst_bytes) {
+    if (!dst) return RAD_E_INVAL;
     RadLayout L{};
     int64_t N = 0, K = 0, G = 0;
     const int rc = w8a8_layout_impl(p, n_p, operand, enc, sel, pl, n, &L, &N, &K, &G);
@@ -1010,6 +1025,7 @@ int bw_rad_relayout_w8a8(const RadParam* p, int n_p, int operand, const RadEncod
 int bw_rad_unrelayout_w8a8(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                            const int* sel, const void* src, int64_t src_bytes,
                            const RadTensor* pl, int n) {
+    if (!src) return RAD_E_INVAL;
     RadLayout L{};
     int64_t N = 0, K = 0, G = 0;
     const int rc = w8a8_layout_impl(p, n_p, operand, enc, sel, pl, n, &L, &N, &K, &G);
@@ -1042,6 +1058,7 @@ int bw_rad_layout_i8_logits(const RadParam* p, int n_p, int operand, const RadEn
 int bw_rad_relayout_i8_logits(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                               const int* sel, const RadTensor* pl, int n, void* dst,
                               int64_t dst_bytes) {
+    if (!dst) return RAD_E_INVAL;
     RadLayout L{};
     int64_t N = 0, K = 0;
     const int rc = i8_lm_layout_impl(p, n_p, operand, enc, sel, pl, n, &L, &N, &K);
@@ -1067,6 +1084,7 @@ int bw_rad_relayout_i8_logits(const RadParam* p, int n_p, int operand, const Rad
 int bw_rad_unrelayout_i8_logits(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                                 const int* sel, const void* src, int64_t src_bytes,
                                 const RadTensor* pl, int n) {
+    if (!src) return RAD_E_INVAL;
     RadLayout L{};
     int64_t N = 0, K = 0;
     const int rc = i8_lm_layout_impl(p, n_p, operand, enc, sel, pl, n, &L, &N, &K);
@@ -1194,6 +1212,7 @@ int moe_i8_layout_impl(const RadParam* p, int n_p, int operand, const RadEncodin
     int bw_rad_relayout_##stem(const RadParam* p, int n_p, int operand, const RadEncoding* enc,   \
                                const int* sel, const RadTensor* pl, int n, void* dst,             \
                                int64_t dst_bytes) {                                               \
+        if (!dst) return RAD_E_INVAL;                                                             \
         BwMoeParams v;                                                                            \
         int rc = bw_moe_params(p, n_p, operand, mod4, &v);                                        \
         if (rc != RAD_OK) return rc;                                                              \
@@ -1227,6 +1246,7 @@ int moe_i8_layout_impl(const RadParam* p, int n_p, int operand, const RadEncodin
     int bw_rad_relayout_##stem(const RadParam* p, int n_p, int operand, const RadEncoding* enc,   \
                                const int* sel, const RadTensor* pl, int n, void* dst,             \
                                int64_t dst_bytes) {                                               \
+        if (!dst) return RAD_E_INVAL;                                                             \
         BwMoeParams v;                                                                            \
         int rc = bw_moe_params(p, n_p, operand, mod4, &v);                                        \
         if (rc != RAD_OK) return rc;                                                              \
