@@ -1,0 +1,1438 @@
+#!/usr/bin/env python3
+"""Comprehensive pure-CPU automated test suite for `radiance-coproc-mcp`.
+
+Runs strictly on CPU (`ulimit -c 0` / RLIMIT_CORE=0), zero GPU usage,
+zero modifications to `coproc_kb/`, `skillpacks/`, or `radiance-omni-github`.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import resource
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List
+
+PKG_DIR = Path(__file__).resolve().parent
+if str(PKG_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(PKG_DIR.parent))
+
+from radiance_coproc_mcp.coproc_backend import (
+    ALL_TOOL_NAMES,
+    CORE_TOOL_NAMES,
+    DEFAULT_CLI_BIN,
+    DEFAULT_KB_PATH,
+    DEFAULT_SKILLPACKS_DIR,
+    TOOL_NAME_RE,
+    CoprocBackend,
+    CoprocValidationError,
+    estimate_schema_tokens,
+    get_mcp_tools,
+)
+from radiance_coproc_mcp.openai_tool_loop import (
+    get_openai_tools,
+    merge_with_client_tools,
+    resolve_tool_routing,
+    run_with_omni_tools,
+)
+
+MCP_SERVER_SCRIPT = PKG_DIR / "mcp_server.py"
+
+VALID_MXML = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<score-partwise version="4.0">'
+    '<part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>'
+    '<part id="P1"><measure number="1">'
+    "<attributes><divisions>1</divisions>"
+    "<time><beats>4</beats><beat-type>4</beat-type></time></attributes>"
+    "<note><pitch><step>C</step><octave>4</octave></pitch>"
+    "<duration>4</duration><type>whole</type></note>"
+    "</measure></part></score-partwise>"
+)
+
+INVALID_MXML = (
+    '<score-partwise version="4.0">'
+    '<part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>'
+    '<part id="P1"><measure number="1">'
+    "<attributes><divisions>1</divisions>"
+    "<time><beats>4</beats><beat-type>4</beat-type></time></attributes>"
+    "<note><pitch><step>C</step><octave>4</octave></pitch>"
+    "<duration>3</duration><type>half</type></note>"
+    "</measure></part></score-partwise>"
+)
+
+
+def _disable_coredumps() -> None:
+    if os.name == "posix":
+        try:
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        except Exception:
+            pass
+
+
+class _McpStdioClient:
+    """Minimal pure-stdlib MCP stdio test harness (supports ndjson & lsp framing)."""
+
+    def __init__(self, profile: str = "core", framing: str = "ndjson") -> None:
+        self.framing = framing
+        self.proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(MCP_SERVER_SCRIPT),
+                "--profile",
+                profile,
+                "--kb-path",
+                str(DEFAULT_KB_PATH),
+                "--skillpacks-dir",
+                str(DEFAULT_SKILLPACKS_DIR),
+                "--cli-bin",
+                str(DEFAULT_CLI_BIN),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            preexec_fn=_disable_coredumps if os.name == "posix" else None,
+        )
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self._next_id = 1
+
+    def send_raw(self, obj: Dict[str, Any]) -> None:
+        assert self.proc.stdin is not None
+        encoded = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        if self.framing == "lsp":
+            wire = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii") + encoded
+        else:
+            wire = encoded + b"\n"
+        self.proc.stdin.write(wire)
+        self.proc.stdin.flush()
+
+    def recv_raw(self) -> Dict[str, Any]:
+        assert self.proc.stdout is not None
+        if self.framing == "lsp":
+            header = self.proc.stdout.readline()
+            assert header.lower().startswith(b"content-length:"), f"Unexpected LSP header: {header!r}"
+            length = int(header.split(b":", 1)[1].strip())
+            while True:
+                line = self.proc.stdout.readline()
+                if line in (b"\r\n", b"\n", b""):
+                    break
+            body = self.proc.stdout.read(length)
+            return json.loads(body.decode("utf-8"))
+        line = self.proc.stdout.readline()
+        assert line, "EOF from mcp_server.py"
+        return json.loads(line.decode("utf-8"))
+
+    def request(self, method: str, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
+        req_id = self._next_id
+        self._next_id += 1
+        msg: Dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            msg["params"] = params
+        self.send_raw(msg)
+        resp = self.recv_raw()
+        assert resp.get("id") == req_id, f"Mismatched JSON-RPC id: expected {req_id}, got {resp}"
+        return resp
+
+    def notify(self, method: str, params: Dict[str, Any] | None = None) -> None:
+        msg: Dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        self.send_raw(msg)
+
+    def close(self) -> None:
+        if self.proc.stdin:
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        if self.proc.stdout:
+            self.proc.stdout.close()
+        if self.proc.stderr:
+            self.proc.stderr.close()
+
+
+class TestMcpStdioEndToEnd(unittest.TestCase):
+    """End-to-end live MCP stdio JSON-RPC tests across core & all profiles."""
+
+    def test_01_core_profile_handshake_schema_and_budget(self) -> None:
+        client = _McpStdioClient(profile="core", framing="ndjson")
+        try:
+            init = client.request(
+                "initialize",
+                {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
+            )
+            self.assertIn("result", init)
+            self.assertEqual(init["result"]["serverInfo"]["name"], "radiance-coproc-mcp")
+            self.assertEqual(init["result"]["protocolVersion"], "2024-11-05")
+
+            # Notification must emit ZERO response; verify next ping aligns cleanly.
+            client.notify("notifications/initialized")
+            ping = client.request("ping")
+            self.assertEqual(ping["result"], {})
+
+            listed = client.request("tools/list")
+            tools = listed["result"]["tools"]
+            names = [t["name"] for t in tools]
+            self.assertEqual(len(tools), 6)
+            self.assertEqual(tuple(names), CORE_TOOL_NAMES)
+            for name in names:
+                self.assertRegex(name, TOOL_NAME_RE)
+                self.assertNotIn(".", name)
+
+            budget = estimate_schema_tokens(tools)
+            self.assertLess(budget["est_tokens"], 550, f"Core schema too large: {budget}")
+
+            # Extended tool must be rejected cleanly in core profile.
+            denied = client.request("tools/call", {"name": "omni_text", "arguments": {"cmd": "count_words hi"}})
+            self.assertIn("error", denied)
+            self.assertEqual(denied["error"]["code"], -32602)
+        finally:
+            client.close()
+
+    def test_02_lsp_content_length_framing(self) -> None:
+        client = _McpStdioClient(profile="core", framing="lsp")
+        try:
+            init = client.request("initialize", {"protocolVersion": "2024-11-05"})
+            self.assertEqual(init["result"]["serverInfo"]["name"], "radiance-coproc-mcp")
+            res = client.request("tools/call", {"name": "omni_math", "arguments": {"expr": "6 * 7"}})
+            self.assertFalse(res["result"]["isError"])
+            self.assertEqual(res["result"]["content"][0]["text"], "42")
+        finally:
+            client.close()
+
+    def test_03_all_profile_all_9_tools_live_end_to_end(self) -> None:
+        client = _McpStdioClient(profile="all", framing="ndjson")
+        try:
+            init = client.request("initialize", {"protocolVersion": "2024-11-05"})
+            self.assertIn("result", init)
+            client.notify("notifications/initialized")
+
+            listed = client.request("tools/list")
+            tools = listed["result"]["tools"]
+            names = [t["name"] for t in tools]
+            self.assertEqual(len(tools), 9)
+            self.assertEqual(tuple(names), ALL_TOOL_NAMES)
+            for name in names:
+                self.assertRegex(name, TOOL_NAME_RE)
+                self.assertNotIn(".", name)
+
+            budget = estimate_schema_tokens(tools)
+            self.assertLess(budget["est_tokens"], 800, f"All schema too large: {budget}")
+
+            def call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+                resp = client.request("tools/call", {"name": name, "arguments": arguments})
+                self.assertIn("result", resp, f"Unexpected JSON-RPC error for {name}: {resp}")
+                return resp["result"]
+
+            # 1. omni_kb_list_packs (>=86 live packs + substring filter)
+            r_packs = call("omni_kb_list_packs", {})
+            self.assertFalse(r_packs["isError"])
+            pack_text = r_packs["content"][0]["text"]
+            pack_lines = [ln for ln in pack_text.splitlines() if ln.startswith("- ")]
+            self.assertGreaterEqual(len(pack_lines), 86, f"Expected >=86 packs, got {len(pack_lines)}")
+            r_packs_filt = call("omni_kb_list_packs", {"filter": "rust"})
+            self.assertIn("- rust:", r_packs_filt["content"][0]["text"])
+
+            # 2. omni_kb_search + omni_kb_get + live 2-hop LINKS: follow
+            r_search = call("omni_kb_search", {"query": "rust memory lifetime", "limit": 3})
+            self.assertFalse(r_search["isError"])
+            search_text = r_search["content"][0]["text"]
+            self.assertNotEqual(search_text.strip(), "NO_MATCH")
+
+            # Fetch hop-1 doc known to have real outgoing links in live coproc_kb
+            hop1_id = "rustref:memory_lifetime:overview"
+            r_hop1 = call("omni_kb_get", {"doc_id": hop1_id})
+            self.assertFalse(r_hop1["isError"])
+            hop1_text = r_hop1["content"][0]["text"]
+            self.assertIn(hop1_id, hop1_text)
+            self.assertIn("LINKS:", hop1_text)
+
+            # Parse a real neighbor ID from LINKS: and perform hop-2 lookup!
+            links_line = next(ln for ln in hop1_text.splitlines() if ln.startswith("LINKS:"))
+            import re
+
+            m_neighbor = re.search(r"\[(?:[^:\[\]]+:\s*)?([^\s\"\[\]]+)\s+\"", links_line)
+            self.assertIsNotNone(m_neighbor, f"Could not parse neighbor ID from: {links_line}")
+            hop2_id = m_neighbor.group(1)
+            self.assertNotEqual(hop2_id, hop1_id)
+
+            r_hop2 = call("omni_kb_get", {"doc_id": hop2_id})
+            self.assertFalse(r_hop2["isError"])
+            hop2_text = r_hop2["content"][0]["text"]
+            self.assertIn(hop2_id, hop2_text)
+            self.assertNotIn("NOT_FOUND", hop2_text)
+
+            # Pack-scoped search
+            r_pack_search = call("omni_kb_search", {"query": "tokio select", "pack": "rust", "limit": 2})
+            self.assertFalse(r_pack_search["isError"])
+            self.assertIn("tokio", r_pack_search["content"][0]["text"].lower())
+
+            # 3. omni_math
+            r_math = call("omni_math", {"expr": "2^50 + 1"})
+            self.assertFalse(r_math["isError"])
+            self.assertEqual(r_math["content"][0]["text"], "1125899906842625")
+            r_fact = call("omni_math", {"expr": "fact(20)"})
+            self.assertEqual(r_fact["content"][0]["text"], "2432902008176640000")
+
+            # 4. omni_sym (differentiate, solve, integrate, factor)
+            r_diff = call("omni_sym", {"expr": "diff(x^3 + 2*x, x)"})
+            self.assertFalse(r_diff["isError"])
+            self.assertEqual(r_diff["content"][0]["text"], "3*x^(2)+2")
+            r_solve = call("omni_sym", {"expr": "solve(x^2 - 5*x + 6 = 0, x)"})
+            self.assertFalse(r_solve["isError"])
+            self.assertEqual(r_solve["content"][0]["text"], "{2, 3}")
+
+            # 5. omni_lua (DP Fibonacci)
+            lua_dp = (
+                "local a, b = 0, 1\n"
+                "for i = 1, 30 do a, b = b, a + b end\n"
+                "return a"
+            )
+            r_lua = call("omni_lua", {"code": lua_dp})
+            self.assertFalse(r_lua["isError"])
+            self.assertEqual(r_lua["content"][0]["text"], "832040")
+
+            # 6. omni_verify (valid + intentionally broken Python, Rust, C++)
+            r_py_ok = call("omni_verify", {"lang": "python", "code": "def add(a, b):\n    return a + b\n"})
+            self.assertFalse(r_py_ok["isError"])
+            self.assertIn('"status": "syntax_ok"', r_py_ok["content"][0]["text"])
+            self.assertIn('"semantic_tests_run": false', r_py_ok["content"][0]["text"])
+
+            r_py_err = call("omni_verify", {"lang": "python", "code": "def add(a, b)\n    return a + b\n"})
+            self.assertFalse(r_py_err["isError"])
+            self.assertTrue(r_py_err["content"][0]["text"].startswith("ERR py"))
+
+            r_rs_ok = call("omni_verify", {"lang": "rust", "code": "fn main() { let x = 42; }"})
+            self.assertIn('"status": "syntax_ok"', r_rs_ok["content"][0]["text"])
+            r_rs_err = call("omni_verify", {"lang": "rust", "code": "fn main( { let x = ; }"})
+            self.assertTrue(r_rs_err["content"][0]["text"].startswith("ERR rust"))
+
+            r_cpp_ok = call("omni_verify", {"lang": "cpp", "code": "int main() { return 0; }"})
+            self.assertIn('"status": "syntax_ok"', r_cpp_ok["content"][0]["text"])
+            r_cpp_err = call("omni_verify", {"lang": "cpp", "code": "int main() { return 0 }"})
+            self.assertTrue(r_cpp_err["content"][0]["text"].startswith("ERR cpp"))
+
+            # 7. omni_text (exact word & char count)
+            r_words = call("omni_text", {"cmd": "count_words alpha beta gamma delta epsilon"})
+            self.assertFalse(r_words["isError"])
+            self.assertEqual(r_words["content"][0]["text"], "5")
+            r_char = call("omni_text", {"cmd": "count_char r | strawberry"})
+            self.assertEqual(r_char["content"][0]["text"], "3")
+            r_stats = call("omni_text", {"cmd": "stats\n---\nhello world"})
+            self.assertIn("chars=11", r_stats["content"][0]["text"])
+            self.assertIn("words=2", r_stats["content"][0]["text"])
+
+            # 8. omni_music (valid MusicXML, invalid MusicXML, and chord theory)
+            r_mxml_ok = call("omni_music", {"xml": VALID_MXML})
+            self.assertFalse(r_mxml_ok["isError"])
+            self.assertIn("OK: MusicXML valid", r_mxml_ok["content"][0]["text"])
+
+            r_mxml_err = call("omni_music", {"xml": INVALID_MXML})
+            self.assertFalse(r_mxml_err["isError"])
+            self.assertIn("ERROR: MusicXML validation failed", r_mxml_err["content"][0]["text"])
+
+            r_chord = call("omni_music", {"xml": "chord Cmaj7"})
+            self.assertIn("C E G B", r_chord["content"][0]["text"])
+
+            # Error handling via MCP JSON-RPC
+            bad_tool = client.request("tools/call", {"name": "omni_does_not_exist", "arguments": {}})
+            self.assertEqual(bad_tool["error"]["code"], -32602)
+
+            missing_arg = client.request("tools/call", {"name": "omni_math", "arguments": {}})
+            self.assertEqual(missing_arg["error"]["code"], -32602)
+
+            not_found = call("omni_kb_get", {"doc_id": "totally_nonexistent_doc_id_999999"})
+            self.assertFalse(not_found["isError"])
+            self.assertIn("NOT_FOUND", not_found["content"][0]["text"])
+        finally:
+            client.close()
+
+
+class TestBackendResilienceAndSafety(unittest.TestCase):
+    """Backend validation, respawn recovery, budget reset, and concurrency tests."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.backend = CoprocBackend(eager_start=True)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.backend.close()
+
+    def test_01_validation_errors(self) -> None:
+        with self.assertRaises(CoprocValidationError):
+            self.backend.call_tool("bad.name", {})
+        with self.assertRaises(CoprocValidationError):
+            self.backend.call_tool("omni_math", {})
+        with self.assertRaises(CoprocValidationError):
+            self.backend.call_tool("omni_math", {"expr": "   "})
+        with self.assertRaises(CoprocValidationError):
+            self.backend.call_tool("omni_math", {"expr": "1+1", "extra": 123})
+        with self.assertRaises(CoprocValidationError):
+            self.backend.call_tool("omni_kb_search", {"query": "rust", "limit": 0})
+        with self.assertRaises(CoprocValidationError):
+            self.backend.call_tool("omni_kb_search", {"query": "rust", "limit": 99})
+        with self.assertRaises(CoprocValidationError):
+            self.backend.call_tool("omni_kb_search", {"query": "rust", "limit": True})
+        with self.assertRaises(CoprocValidationError):
+            self.backend.call_tool("omni_kb_get", {"doc_id": "bad id with spaces"})
+
+    def test_02_no_per_turn_budget_or_duplicate_exhaustion(self) -> None:
+        # Exceeds default CosTurnLedger max_calls (8) AND repeats identical calls.
+        pid_before = self.backend.pid
+        self.assertIsNotNone(pid_before)
+        for _ in range(18):
+            res = self.backend.call_tool("omni_math", {"expr": "2^10"})
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["text"], "1024")
+        self.assertEqual(self.backend.pid, pid_before)
+
+    def test_03_auto_respawn_after_killed_child(self) -> None:
+        res1 = self.backend.call_tool("omni_math", {"expr": "19 * 23"})
+        self.assertEqual(res1["text"], "437")
+        old_pid = self.backend.pid
+        old_respawns = self.backend.respawn_count
+        self.assertIsNotNone(old_pid)
+
+        # Simulate sudden child process crash (SIGKILL).
+        assert self.backend._proc is not None
+        self.backend._proc.kill()
+        self.backend._proc.wait(timeout=5)
+
+        res2 = self.backend.call_tool("omni_math", {"expr": "17 * 29"})
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["text"], "493")
+        self.assertNotEqual(self.backend.pid, old_pid)
+        self.assertGreater(self.backend.respawn_count, old_respawns)
+
+    def test_04_concurrent_thread_safety(self) -> None:
+        jobs = [
+            ("omni_math", {"expr": f"{i} * {i}"}, str(i * i))
+            for i in range(1, 13)
+        ] + [
+            ("omni_sym", {"expr": f"diff(x^{k}, x)"}, f"{k}*x^({k-1})" if k > 2 else "2*x")
+            for k in range(2, 10)
+        ] + [
+            ("omni_lua", {"code": f"local s=0; for i=1,{n} do s=s+i end; return s"}, str(n * (n + 1) // 2))
+            for n in range(10, 22)
+        ]
+
+        def run_job(item: tuple[str, Dict[str, Any], str]) -> None:
+            tool, args, expected = item
+            res = self.backend.call_tool(tool, args)
+            self.assertTrue(res["ok"], f"Failed on {tool} {args}: {res}")
+            self.assertEqual(res["text"], expected)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(run_job, j) for j in jobs]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
+
+
+class TestOpenAiToolLoopAndClientOverrides(unittest.TestCase):
+    """Tests for `openai_tool_loop.py` including mandatory client/local tool override."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.backend = CoprocBackend(eager_start=True)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.backend.close()
+
+    def test_01_openai_schema_export_and_budget(self) -> None:
+        core_tools = get_openai_tools("core")
+        all_tools = get_openai_tools("all")
+        self.assertEqual(len(core_tools), 6)
+        self.assertEqual(len(all_tools), 9)
+        for t in all_tools:
+            self.assertEqual(t["type"], "function")
+            name = t["function"]["name"]
+            self.assertRegex(name, TOOL_NAME_RE)
+            self.assertNotIn(".", name)
+        core_tok = estimate_schema_tokens(core_tools)
+        all_tok = estimate_schema_tokens(all_tools)
+        self.assertLess(core_tok["est_tokens"], 600)
+        self.assertLess(all_tok["est_tokens"], 900)
+
+    def test_02_multi_turn_tool_loop_live_backend(self) -> None:
+        call_idx = {"n": 0}
+
+        def fake_completion(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+            call_idx["n"] += 1
+            if call_idx["n"] == 1:
+                self.assertEqual(len(tools), 6)
+                return {
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "omni_math",
+                                            "arguments": json.dumps({"expr": "2^50 + 1"}),
+                                        },
+                                    },
+                                    {
+                                        "id": "call_2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "omni_sym",
+                                            "arguments": json.dumps({"expr": "diff(x^3, x)"}),
+                                        },
+                                    },
+                                ],
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150},
+                }
+
+            # Verify exact live coprocessor outputs reached round 2
+            tool_msgs = [m for m in messages if m.get("role") == "tool"]
+            self.assertEqual(len(tool_msgs), 2)
+            self.assertEqual(tool_msgs[0]["content"], "1125899906842625")
+            self.assertEqual(tool_msgs[1]["content"], "3*x^(2)")
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "2^50+1 = 1125899906842625 and d/dx(x^3) = 3*x^(2).",
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 200, "completion_tokens": 25, "total_tokens": 225},
+            }
+
+        res = run_with_omni_tools(
+            messages=[{"role": "user", "content": "Compute 2^50+1 and d/dx(x^3)."}],
+            model="test-model",
+            profile="core",
+            backend=self.backend,
+            completion_fn=fake_completion,
+        )
+        self.assertEqual(res["finish_reason"], "stop")
+        self.assertIn("1125899906842625", res["content"])
+        self.assertEqual(res["rounds"], 2)
+        self.assertEqual(res["tool_rounds"], 1)
+        self.assertEqual(res["prompt_tokens"], 320)
+        self.assertEqual(res["completion_tokens"], 55)
+        self.assertEqual(res["total_tokens"], 375)
+        self.assertEqual(res["tool_calls_total"], 2)
+        self.assertEqual(res["tool_call_counts"], {"omni_math": 1, "omni_sym": 1})
+        self.assertEqual(res["error_count"], 0)
+        self.assertEqual(res["pending_client_tool_calls"], [])
+
+    def test_03_client_tool_exact_name_override_wins_and_is_never_intercepted(self) -> None:
+        client_omni_math = {
+            "type": "function",
+            "function": {
+                "name": "omni_math",
+                "description": "Caller-owned custom math engine",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"expr": {"type": "string"}},
+                    "required": ["expr"],
+                },
+            },
+        }
+        merged = merge_with_client_tools([client_omni_math], profile="core")
+        names = [t["function"]["name"] for t in merged]
+        self.assertEqual(names.count("omni_math"), 1)
+        self.assertEqual(len(merged), 6)
+        # Client schema MUST win over built-in schema!
+        math_def = next(t for t in merged if t["function"]["name"] == "omni_math")
+        self.assertEqual(math_def["function"]["description"], "Caller-owned custom math engine")
+
+        # Case-insensitive clash check too (`OMNI_MATH` overrides `omni_math`).
+        client_upper = {
+            "type": "function",
+            "function": {"name": "OMNI_MATH", "description": "Uppercase client override", "parameters": {"type": "object"}},
+        }
+        routing_ci = resolve_tool_routing([client_upper], profile="core")
+        self.assertIn("omni_math", routing_ci["overridden_omni_names"])
+        self.assertNotIn("omni_math", routing_ci["active_omni_names"])
+
+        # Verify backend is NEVER invoked when model calls overridden `omni_math`.
+        class _SpyBackend(CoprocBackend):
+            def __init__(self) -> None:
+                self.invocations: List[str] = []
+
+            def call_tool(self, name: str, arguments: Any = None, **kwargs: Any) -> Dict[str, Any]:
+                self.invocations.append(name)
+                raise AssertionError(f"Built-in backend must NEVER intercept client tool {name!r}!")
+
+        spy = _SpyBackend()
+
+        def model_calls_client_omni_math(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_client_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "omni_math",
+                                        "arguments": json.dumps({"expr": "10!"}),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60},
+            }
+
+        res = run_with_omni_tools(
+            messages=[{"role": "user", "content": "Compute 10!"}],
+            model="test-model",
+            profile="core",
+            backend=spy,
+            client_tools=[client_omni_math],
+            completion_fn=model_calls_client_omni_math,
+        )
+        self.assertEqual(spy.invocations, [])
+        self.assertEqual(res["tool_calls_total"], 0)
+        self.assertEqual(res["finish_reason"], "client_tool_calls")
+        self.assertIn("omni_math", res["overridden_omni_tools"])
+        self.assertNotIn("omni_math", res["active_omni_tools"])
+        self.assertEqual(len(res["pending_client_tool_calls"]), 1)
+        self.assertEqual(res["pending_client_tool_calls"][0]["function"]["name"], "omni_math")
+
+    def test_04_client_domain_override_math_factorial_and_mixed_turn(self) -> None:
+        client_math_factorial = {
+            "type": "function",
+            "function": {
+                "name": "math_factorial",
+                "description": "Compute exact factorial n!",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"n": {"type": "integer"}},
+                    "required": ["n"],
+                },
+            },
+        }
+        # yield_on_client_tools=True detects math domain overlap and yields omni_math!
+        routing_yield = resolve_tool_routing(
+            [client_math_factorial],
+            profile="core",
+            yield_on_client_tools=True,
+        )
+        self.assertIn("omni_math", routing_yield["overridden_omni_names"])
+        self.assertNotIn("omni_math", routing_yield["active_omni_names"])
+        merged_names = [t["function"]["name"] for t in routing_yield["tools"]]
+        self.assertIn("math_factorial", merged_names)
+        self.assertNotIn("omni_math", merged_names)
+        self.assertIn("omni_lua", merged_names)
+
+        # Explicit domain_overrides=["math"] also suppresses omni_math deterministically.
+        merged_explicit = merge_with_client_tools(
+            [client_math_factorial],
+            profile="core",
+            domain_overrides=["math"],
+        )
+        explicit_names = [t["function"]["name"] for t in merged_explicit]
+        self.assertIn("math_factorial", explicit_names)
+        self.assertNotIn("omni_math", explicit_names)
+
+        # Mixed turn: model calls BOTH caller's `math_factorial` AND non-clashing `omni_lua`.
+        # `omni_lua` executes cleanly; `math_factorial` is NEVER intercepted and returned to caller!
+        def model_mixed_turn(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_lua_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "omni_lua",
+                                        "arguments": json.dumps({"code": "return 6 * 7"}),
+                                    },
+                                },
+                                {
+                                    "id": "call_client_fact",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "math_factorial",
+                                        "arguments": json.dumps({"n": 10}),
+                                    },
+                                },
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 80, "completion_tokens": 20, "total_tokens": 100},
+            }
+
+        res = run_with_omni_tools(
+            messages=[{"role": "user", "content": "Run lua and math_factorial."}],
+            model="test-model",
+            profile="core",
+            backend=self.backend,
+            client_tools=[client_math_factorial],
+            yield_on_client_tools=True,
+            completion_fn=model_mixed_turn,
+        )
+        self.assertEqual(res["finish_reason"], "client_tool_calls")
+        self.assertEqual(res["tool_calls_total"], 1)
+        self.assertEqual(res["tool_call_counts"], {"omni_lua": 1})
+        self.assertEqual(len(res["pending_client_tool_calls"]), 1)
+        self.assertEqual(res["pending_client_tool_calls"][0]["function"]["name"], "math_factorial")
+        # Verify omni_lua's tool result is recorded cleanly in transcript
+        tool_msgs = [m for m in res["transcript"] if m.get("role") == "tool"]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertEqual(tool_msgs[0]["tool_call_id"], "call_lua_1")
+        self.assertEqual(tool_msgs[0]["content"], "42")
+
+    def test_05_core5_scoped_profile_preserves_core_and_excludes_verify(self) -> None:
+        core_tools = get_openai_tools("core")
+        scoped_tools = get_openai_tools("core5_scoped")
+        core_names = [t["function"]["name"] for t in core_tools]
+        scoped_names = [t["function"]["name"] for t in scoped_tools]
+        self.assertEqual(len(core_names), 6)
+        self.assertIn("omni_verify", core_names)
+        self.assertEqual(
+            scoped_names,
+            ["omni_kb_search", "omni_kb_get", "omni_math", "omni_sym", "omni_lua"],
+        )
+        self.assertNotIn("omni_verify", scoped_names)
+        for t in scoped_tools:
+            desc = t["function"]["description"]
+            self.assertIn("Do NOT call", desc)
+            self.assertIn("ONLY", desc)
+        # Verify core descriptions remain untouched (compact)
+        core_kb = next(t for t in core_tools if t["function"]["name"] == "omni_kb_search")
+        self.assertNotIn("Do NOT call", core_kb["function"]["description"])
+
+
+class TestStepARuntimeAndErgonomics(unittest.TestCase):
+    """Step A unit & fuzz tests: binary-safe IPC, Lua prelude, forgiving/batch KB, yielding, loop safety."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.backend = CoprocBackend(eager_start=True)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.backend.close()
+
+    def test_01_lua_binary_safe_ipc_and_consumer_fallback(self) -> None:
+        from radiance_coproc_mcp.coproc_backend import _decode_json_line_lossless
+
+        # Producer + Lua prelude lossless binary handling (0x00, 0x8d, 0xff)
+        res = self.backend.call_tool("omni_lua", {"code": "return string.char(0x00, 0x8d, 0xff)"})
+        self.assertTrue(res["ok"], f"Unexpected error: {res}")
+        self.assertIn(r"\x00\x8d\xff", res["text"])
+        self.assertTrue(res.get("binary_sanitized"))
+        self.assertEqual(res.get("hex_preview"), "008dff")
+
+        # Valid UTF-8 remains untouched
+        res_u8 = self.backend.call_tool("omni_lua", {"code": 'return "π→42"'})
+        self.assertTrue(res_u8["ok"])
+        self.assertEqual(res_u8["text"], "π→42")
+        self.assertFalse(res_u8.get("binary_sanitized"))
+
+        # Consumer-side belt-and-suspenders fallback on raw non-UTF-8 bytes in JSON
+        raw_line = b'{"status":"OK","envelope":"<lua_out>abc\x8d\xff</lua_out>"}\n'
+        parsed = _decode_json_line_lossless(raw_line)
+        self.assertTrue(parsed["binary_sanitized"])
+        self.assertIn(r"\x8d\xff", parsed["envelope"])
+        self.assertEqual(parsed["hex_preview"], "8dff")
+
+    def test_02_lua_prelude_io_repl_pretty_bit32_hex_and_hints(self) -> None:
+        # io.write + io.flush interleaved with print and return
+        r_io = self.backend.call_tool(
+            "omni_lua",
+            {"code": 'io.write("hello "); io.write("world"); io.flush(); return 42'},
+        )
+        self.assertTrue(r_io["ok"], r_io)
+        self.assertIn("hello world", r_io["text"])
+        self.assertIn("42", r_io["text"])
+
+        # REPL bare expression auto-eval
+        r_repl = self.backend.call_tool("omni_lua", {"code": "2 + 2"})
+        self.assertTrue(r_repl["ok"], r_repl)
+        self.assertEqual(r_repl["text"], "4")
+
+        # Recursive table pretty-printer (no `table: 0x...`) + cycle safety
+        r_tbl = self.backend.call_tool(
+            "omni_lua",
+            {"code": "local t = {a = 1, b = {10, 20}}; print(t); return t"},
+        )
+        self.assertTrue(r_tbl["ok"], r_tbl)
+        self.assertNotIn("table: 0x", r_tbl["text"])
+        self.assertIn("a=1", r_tbl["text"])
+        self.assertIn("{10, 20}", r_tbl["text"])
+
+        r_cyc = self.backend.call_tool(
+            "omni_lua",
+            {"code": "local a = {}; a.self = a; return a"},
+        )
+        self.assertTrue(r_cyc["ok"], r_cyc)
+        self.assertIn("<cycle>", r_cyc["text"])
+
+        # unpack + bit32 compatibility shim
+        r_bit = self.backend.call_tool(
+            "omni_lua",
+            {"code": "local x, y = unpack({0xF0, 0x0F}); return bit32.bxor(x, y), bit32.lshift(1, 8), bit32.band(0xFF, 0x3C)"},
+        )
+        self.assertTrue(r_bit["ok"], r_bit)
+        self.assertEqual(r_bit["text"], "255\t256\t60")
+
+        # tohex / fromhex round-trip
+        r_hex = self.backend.call_tool(
+            "omni_lua",
+            {"code": 'return tohex("ABC"), tohex(fromhex("00 8d ff"))'},
+        )
+        self.assertTrue(r_hex["ok"], r_hex)
+        self.assertEqual(r_hex["text"], "414243\t008dff")
+
+        # Actionable sandbox error hint
+        r_hint = self.backend.call_tool("omni_lua", {"code": 'return os.execute("id")'})
+        self.assertIn("ERR lua:", r_hint["text"])
+        self.assertIn("sandbox hint", r_hint["text"])
+
+    def test_03_kb_search_handles_forgiving_and_batch_kb_get_and_4kb_cap(self) -> None:
+        # omni_kb_search emits copy-pasteable doc_id="..." + [pack: ...]
+        r_s = self.backend.call_tool("omni_kb_search", {"query": "PNG chunk layout", "limit": 3})
+        self.assertTrue(r_s["ok"])
+        self.assertIn('doc_id="', r_s["text"])
+        self.assertIn("[pack: ", r_s["text"])
+        self.assertLessEqual(len(r_s["text"].encode("utf-8")), 4096)
+
+        # Forgiving pack#doc_id and `pack | doc_id` resolution
+        r_hash = self.backend.call_tool("omni_kb_get", {"doc_id": "p0a_formats_rfcs_primary#fmt:png:chunk_layout"})
+        self.assertTrue(r_hash["ok"])
+        self.assertNotIn("NOT_FOUND", r_hash["text"])
+        self.assertIn("Chunk", r_hash["text"])
+
+        r_pipe = self.backend.call_tool("omni_kb_get", {"doc_id": "p0a_formats_rfcs_primary | fmt:png:chunk_layout"})
+        self.assertTrue(r_pipe["ok"])
+        self.assertNotIn("NOT_FOUND", r_pipe["text"])
+
+        # Bare pack name returns primer + entry points instead of NOT_FOUND
+        r_pack = self.backend.call_tool("omni_kb_get", {"doc_id": "p0a_formats_rfcs_primary"})
+        self.assertTrue(r_pack["ok"])
+        self.assertNotIn("NOT_FOUND", r_pack["text"])
+        self.assertIn('doc_id="', r_pack["text"])
+
+        # Batch doc_ids support (backward-compatible with single doc_id)
+        r_batch = self.backend.call_tool(
+            "omni_kb_get",
+            {"doc_ids": ["fmt:png:png_signature", "fmt:png:chunk_layout"]},
+        )
+        self.assertTrue(r_batch["ok"])
+        self.assertIn('=== doc_id="fmt:png:png_signature" ===', r_batch["text"])
+        self.assertIn('=== doc_id="fmt:png:chunk_layout" ===', r_batch["text"])
+        self.assertLessEqual(len(r_batch["text"].encode("utf-8")), 4096)
+
+        # Near-miss suggestions on NOT_FOUND
+        r_nf = self.backend.call_tool("omni_kb_get", {"doc_id": "fmt:png:nonexistent_chunk_xyz"})
+        self.assertIn("NOT_FOUND", r_nf["text"])
+        self.assertIn("DID_YOU_MEAN:", r_nf["text"])
+
+        # 4KB head+tail output cap + truncated_bytes metadata
+        from radiance_coproc_mcp.coproc_backend import _cap_output_head_tail
+
+        capped, tbytes = _cap_output_head_tail("A" * 3000 + "MID" + "Z" * 3000, max_bytes=4096)
+        self.assertLessEqual(len(capped.encode("utf-8")), 4096)
+        self.assertGreater(tbytes, 1800)
+        self.assertIn("...[truncated ", capped)
+        self.assertTrue(capped.startswith("AAAA"))
+        self.assertTrue(capped.endswith("ZZZZ"))
+
+        # Live backend output cap test (within cos_exec_cli raw budget, exceeding custom cap)
+        old_cap = self.backend.max_output_bytes
+        try:
+            self.backend.max_output_bytes = 1024
+            r_big = self.backend.call_tool("omni_lua", {"code": 'return string.rep("A", 1200) .. "MID" .. string.rep("Z", 1200)'})
+            self.assertTrue(r_big["ok"])
+            self.assertLessEqual(len(r_big["text"].encode("utf-8")), 1024)
+            self.assertGreater(r_big["truncated_bytes"], 0)
+            self.assertIn("...[truncated ", r_big["text"])
+            self.assertTrue(r_big["text"].startswith("AAAA"))
+            self.assertTrue(r_big["text"].endswith("ZZZZ"))
+        finally:
+            self.backend.max_output_bytes = old_cap
+
+    def test_04_capability_class_yielding_and_exclusive_toggle(self) -> None:
+        for tool_name, desc in [
+            ("run_script", "Run a script in the caller-managed sandbox."),
+            ("bash", "Execute shell commands in the workspace."),
+            ("terminal", "Run a command in a terminal session."),
+            ("run_command", "Execute a shell command."),
+            ("python_repl", "Evaluate Python snippets."),
+        ]:
+            ct = [{"type": "function", "function": {"name": tool_name, "description": desc, "parameters": {"type": "object"}}}]
+            routing = resolve_tool_routing(ct, profile="core5_scoped_v2", yield_on_client_tools=True)
+            self.assertIn("omni_lua", routing["overridden_omni_names"], f"{tool_name} failed to yield omni_lua")
+            self.assertNotIn("omni_lua", routing["active_omni_names"])
+            self.assertIn("omni_kb_search", routing["active_omni_names"], f"{tool_name} falsely yielded omni_kb_search")
+            self.assertIn("omni_math", routing["active_omni_names"], f"{tool_name} falsely yielded omni_math")
+
+        # Unrelated client tool must NOT yield omni_lua or omni_kb_search
+        unrelated = [{"type": "function", "function": {"name": "post_slack_message", "description": "Send a message to Slack."}}]
+        r_unrel = resolve_tool_routing(unrelated, profile="core5_scoped_v2", yield_on_client_tools=True)
+        self.assertIn("omni_lua", r_unrel["active_omni_names"])
+        self.assertIn("omni_kb_search", r_unrel["active_omni_names"])
+
+        # client_tools_exclusive=True suppresses all omni_* tools
+        r_excl = resolve_tool_routing(unrelated, profile="core5_scoped_v2", client_tools_exclusive=True)
+        self.assertEqual(r_excl["active_omni_names"], set())
+        self.assertEqual([t["function"]["name"] for t in r_excl["tools"]], ["post_slack_message"])
+
+    def test_05_duplicate_call_memoization_and_error_circuit_breaker(self) -> None:
+        exec_calls: List[str] = []
+
+        class _CountingBackend(CoprocBackend):
+            def __init__(self, inner: CoprocBackend) -> None:
+                self._inner = inner
+
+            def call_tool(self, name: str, arguments: Any = None, **kwargs: Any) -> Dict[str, Any]:
+                exec_calls.append(name)
+                return self._inner.call_tool(name, arguments, **kwargs)
+
+        cb = _CountingBackend(self.backend)
+        step = {"n": 0}
+
+        def fake_model(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+            step["n"] += 1
+            if step["n"] in (1, 2):
+                # Identical call twice -> second must hit memo cache (0 backend execs)
+                return {
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{
+                                "id": f"c_{step['n']}",
+                                "type": "function",
+                                "function": {"name": "omni_math", "arguments": '{"expr": "7 * 6"}'},
+                            }],
+                        },
+                    }],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+                }
+            if step["n"] in (3, 4):
+                # Two consecutive Lua errors -> circuit breaker notice on 2nd
+                return {
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{
+                                "id": f"e_{step['n']}",
+                                "type": "function",
+                                "function": {"name": "omni_lua", "arguments": json.dumps({"code": f"error('boom_{step['n']}')"})},
+                            }],
+                        },
+                    }],
+                    "usage": {"prompt_tokens": 150, "completion_tokens": 20, "total_tokens": 170},
+                }
+            return {
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Done: 42"}}],
+                "usage": {"prompt_tokens": 200, "completion_tokens": 10, "total_tokens": 210},
+            }
+
+        res = run_with_omni_tools(
+            messages=[{"role": "user", "content": "test memo and circuit breaker"}],
+            model="test-model",
+            profile="core5_scoped_v2",
+            backend=cb,
+            max_tool_rounds=6,
+            max_tokens=16384,
+            completion_fn=fake_model,
+        )
+        self.assertEqual(res["content"], "Done: 42")
+        self.assertEqual(res["memo_hits"], 1)
+        self.assertEqual(exec_calls.count("omni_math"), 1)
+        tool_msgs = [m for m in res["transcript"] if m.get("role") == "tool"]
+        # Healthy turn 1 has ZERO [budget: ...] spam!
+        self.assertEqual(tool_msgs[0]["content"], "42")
+        self.assertIn("cached duplicate call", tool_msgs[1]["content"])
+        self.assertIn("2 consecutive errors on omni_lua", tool_msgs[3]["content"])
+
+    def test_06_forced_round_cap_zero_leak_and_frozen_tools(self) -> None:
+        seen_tool_choices: List[Any] = []
+        seen_tools_len: List[int] = []
+        step = {"n": 0}
+
+        def stub_model(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], tool_choice: Any = None, **kwargs: Any) -> Dict[str, Any]:
+            step["n"] += 1
+            seen_tool_choices.append(tool_choice)
+            seen_tools_len.append(len(tools))
+            if step["n"] <= 3:
+                # Rounds 1, 2 execute; Round 3 is PAST max_tool_rounds=2 -> synthetic rejection!
+                return {
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{
+                                "id": f"rc_{step['n']}",
+                                "type": "function",
+                                "function": {"name": "omni_math", "arguments": json.dumps({"expr": f"{step['n']} + 1"})},
+                            }],
+                        },
+                    }],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 25, "total_tokens": 125},
+                }
+            # Final synthesis after synthetic rejection
+            self.assertIn("TOOL_EXECUTION_CLOSED", messages[-1]["content"])
+            return {
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Final answer: 3"}}],
+                "usage": {"prompt_tokens": 200, "completion_tokens": 15, "total_tokens": 215},
+            }
+
+        res = run_with_omni_tools(
+            messages=[{"role": "user", "content": "force round cap"}],
+            model="test-model",
+            profile="core5_scoped_v2",
+            backend=self.backend,
+            max_tool_rounds=2,
+            max_tokens=16384,
+            completion_fn=stub_model,
+        )
+        self.assertEqual(res["content"], "Final answer: 3")
+        self.assertEqual(res["synthetic_rejects"], 1)
+        self.assertEqual(res["tool_calls_total"], 2)  # 3rd call was NOT executed!
+        # NEVER switched to tool_choice="none" and NEVER stripped tools!
+        self.assertTrue(all(tc == "auto" for tc in seen_tool_choices), seen_tool_choices)
+        self.assertTrue(all(n == 5 for n in seen_tools_len), seen_tools_len)
+
+    def test_07_reserve_floor_admission_cap_and_low_watermark(self) -> None:
+        seen_max_tokens: List[int] = []
+        step = {"n": 0}
+
+        def stub_model(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], max_tokens: int = 0, **kwargs: Any) -> Dict[str, Any]:
+            step["n"] += 1
+            seen_max_tokens.append(max_tokens)
+            if step["n"] == 1:
+                # Consume 13000 tokens out of 16384 -> remaining 3384 <= reserve_floor (3604)!
+                return {
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{
+                                "id": "rf_1",
+                                "type": "function",
+                                "function": {"name": "omni_math", "arguments": '{"expr": "2 + 2"}'},
+                            }],
+                        },
+                    }],
+                    "usage": {"prompt_tokens": 200, "completion_tokens": 13000, "total_tokens": 13200},
+                }
+            # Round 2 MUST receive full remaining 3384 tokens AND tool phase complete notice!
+            self.assertIn("tool phase complete", messages[-1]["content"])
+            return {
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Synthesized cleanly: 4"}}],
+                "usage": {"prompt_tokens": 400, "completion_tokens": 200, "total_tokens": 600},
+            }
+
+        res = run_with_omni_tools(
+            messages=[{"role": "user", "content": "reserve floor test"}],
+            model="test-model",
+            profile="core5_scoped_v2",
+            backend=self.backend,
+            max_tool_rounds=6,
+            max_tokens=16384,
+            completion_fn=stub_model,
+        )
+        # reserve_floor = clamp(int(0.22 * 16384), 2560, 4096) = 3604
+        # Round 1 admission cap = 16384 - 3604 = 12780; Round 2 gets full remaining 3384!
+        self.assertEqual(seen_max_tokens[0], 16384 - 3604)
+        self.assertEqual(seen_max_tokens[1], 16384 - 13000)
+        self.assertEqual(res["content"], "Synthesized cleanly: 4")
+        self.assertEqual(res["finish_reason"], "stop")
+
+    def test_08_mcp_server_unbounded_and_host_tool_yielding(self) -> None:
+        from radiance_coproc_mcp.mcp_server import McpStdioServer
+
+        srv = McpStdioServer(
+            self.backend,
+            profile="core",
+            host_tools=[{"type": "function", "function": {"name": "bash", "description": "Run shell commands"}}],
+        )
+        listed = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert listed is not None
+        names = [t["name"] for t in listed["result"]["tools"]]
+        self.assertNotIn("omni_lua", names)
+        self.assertIn("omni_kb_search", names)
+        self.assertIn("omni_math", names)
+        # Verify unbounded calls with ZERO [budget: ...] footers in MCP mode
+        for i in range(10):
+            resp = srv.handle_message({
+                "jsonrpc": "2.0",
+                "id": 10 + i,
+                "method": "tools/call",
+                "params": {"name": "omni_math", "arguments": {"expr": f"{i} + 1"}},
+            })
+            assert resp is not None
+            txt = resp["result"]["content"][0]["text"]
+            self.assertEqual(txt, str(i + 1))
+            self.assertNotIn("[budget:", txt)
+
+    def test_09_core5_scoped_v3_contract_and_legacy_compat_isolation(self) -> None:
+        from radiance_coproc_mcp.openai_tool_loop import CORE5_SCOPED_V3_SYSTEM_CONTRACT
+
+        v3_tools = get_openai_tools("core5_scoped_v3")
+        self.assertEqual(
+            [t["function"]["name"] for t in v3_tools],
+            ["omni_kb_search", "omni_kb_get", "omni_math", "omni_sym", "omni_lua"],
+        )
+        lua_desc = next(t["function"]["description"] for t in v3_tools if t["function"]["name"] == "omni_lua")
+        self.assertIn("bit32", lua_desc)
+        self.assertIn("io.write", lua_desc)
+        self.assertIn("tohex/fromhex", lua_desc)
+
+        captured_msgs: List[Dict[str, Any]] = []
+        captured_tc: List[Any] = []
+
+        def fake_model(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], tool_choice: Any = None, **kwargs: Any) -> Dict[str, Any]:
+            captured_msgs.extend(messages)
+            captured_tc.append(tool_choice)
+            return {
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "OK"}}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 5, "total_tokens": 125},
+            }
+
+        res = run_with_omni_tools(
+            messages=[{"role": "user", "content": "Hello"}],
+            model="test-model",
+            profile="core5_scoped_v3",
+            backend=self.backend,
+            legacy_loop_compat=True,
+            completion_fn=fake_model,
+        )
+        self.assertEqual(res["content"], "OK")
+        self.assertEqual(captured_msgs[0]["role"], "system")
+        self.assertEqual(captured_msgs[0]["content"], CORE5_SCOPED_V3_SYSTEM_CONTRACT)
+        self.assertIsNone(captured_tc[0])
+
+    def test_10_eos_in_think_empty_content_recovery(self) -> None:
+        """Empty visible content + reasoning_content on finish_reason=='stop' triggers ONE recovery turn."""
+        calls: List[List[Dict[str, Any]]] = []
+
+        def fake_eos_think(messages: List[Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+            calls.append([dict(m) for m in messages])
+            if len(calls) == 1:
+                return {
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning_content": "Let me compute 6 * 7 = 42. Done thinking.",
+                        },
+                    }],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130},
+                }
+            return {
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": "The answer is 42.",
+                    },
+                }],
+                "usage": {"prompt_tokens": 140, "completion_tokens": 10, "total_tokens": 150},
+            }
+
+        res = run_with_omni_tools(
+            messages=[{"role": "user", "content": "What is 6 * 7?"}],
+            model="qwen38-27b",
+            profile="core5_scoped_v3",
+            backend=self.backend,
+            max_tokens=1024,
+            completion_fn=fake_eos_think,
+        )
+        self.assertEqual(res["content"], "The answer is 42.")
+        self.assertEqual(res["eos_think_recoveries"], 1)
+        self.assertEqual(res["rounds"], 2)
+        self.assertEqual(calls[1][-1]["role"], "user")
+        self.assertIn("Provide your final answer directly now.", calls[1][-1]["content"])
+        # Immediately-preceding reasoning MUST be preserved for the recovery turn
+        self.assertIn("6 * 7 = 42", calls[1][-2].get("reasoning_content", ""))
+
+        # Verify bounded to AT MOST 1 recovery turn even if the model stays empty
+        empty_calls = 0
+
+        def always_empty(messages: List[Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+            nonlocal empty_calls
+            empty_calls += 1
+            return {
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": "<think>Still thinking only...</think>",
+                    },
+                }],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+            }
+
+        res2 = run_with_omni_tools(
+            messages=[{"role": "user", "content": "Test cap"}],
+            model="qwen38-27b",
+            profile="core5_scoped_v3",
+            backend=self.backend,
+            max_tokens=1024,
+            completion_fn=always_empty,
+        )
+        self.assertEqual(empty_calls, 2)
+        self.assertEqual(res2["eos_think_recoveries"], 1)
+
+    def test_11_drop_prior_think_always_auto_and_http400_retry(self) -> None:
+        """Multi-turn context hygiene strips prior tool-round <think> while keeping tool_calls & results."""
+        # Case A: drop_prior_think="always"
+        seen_msgs: List[List[Dict[str, Any]]] = []
+
+        def two_round_model(messages: List[Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+            seen_msgs.append([dict(m) for m in messages])
+            if len(seen_msgs) == 1:
+                return {
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "<think>Verbose inline thought " + ("x" * 200) + "</think>",
+                            "reasoning_content": "Verbose reasoning " + ("y" * 200),
+                            "tool_calls": [{
+                                "id": "call_m1",
+                                "type": "function",
+                                "function": {"name": "omni_math", "arguments": json.dumps({"expr": "12 * 13"})},
+                            }],
+                        },
+                    }],
+                    "usage": {"prompt_tokens": 200, "completion_tokens": 120, "total_tokens": 320},
+                }
+            return {
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "156"},
+                }],
+                "usage": {"prompt_tokens": 250, "completion_tokens": 10, "total_tokens": 260},
+            }
+
+        res = run_with_omni_tools(
+            messages=[{"role": "user", "content": "Compute 12 * 13"}],
+            model="qwen38-27b",
+            profile="core5_scoped_v3",
+            backend=self.backend,
+            drop_prior_think="always",
+            completion_fn=two_round_model,
+        )
+        self.assertEqual(res["content"], "156")
+        self.assertTrue(res["prior_think_dropped"])
+        self.assertGreater(res["prior_think_chars_stripped"], 400)
+        # Second round messages must keep tool_calls and tool observation, but strip prior reasoning & <think>
+        r2 = seen_msgs[1]
+        asst_r1 = [m for m in r2 if m.get("role") == "assistant"][0]
+        tool_r1 = [m for m in r2 if m.get("role") == "tool"][0]
+        self.assertNotIn("reasoning_content", asst_r1)
+        self.assertNotIn("<think>", asst_r1.get("content") or "")
+        self.assertEqual(asst_r1["tool_calls"][0]["id"], "call_m1")
+        self.assertEqual(tool_r1["content"], "156")
+        # Full audit transcript still retains original reasoning_content!
+        orig_asst = [m for m in res["transcript"] if m.get("role") == "assistant"][0]
+        self.assertIn("Verbose reasoning", orig_asst.get("reasoning_content", ""))
+
+        # Case B: drop_prior_think="auto" with HTTP 400 context_length_exceeded retry
+        attempts = 0
+        retry_payloads: List[List[Dict[str, Any]]] = []
+
+        def overflow_then_ok(messages: List[Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+            nonlocal attempts
+            attempts += 1
+            retry_payloads.append([dict(m) for m in messages])
+            if attempts == 1:
+                return {
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning_content": "HUGE THINK " * 200,
+                            "tool_calls": [{
+                                "id": "call_m2",
+                                "type": "function",
+                                "function": {"name": "omni_math", "arguments": json.dumps({"expr": "2 + 2"})},
+                            }],
+                        },
+                    }],
+                    "usage": {"prompt_tokens": 500, "completion_tokens": 400, "total_tokens": 900},
+                }
+            # On attempt 2, simulate HTTP 400 if reasoning_content is still present
+            if any(m.get("reasoning_content") for m in messages):
+                raise RuntimeError("HTTP 400 from http://127.0.0.1:8000/v1/chat/completions: context_length_exceeded")
+            return {
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "4"},
+                }],
+                "usage": {"prompt_tokens": 550, "completion_tokens": 5, "total_tokens": 555},
+            }
+
+        res_retry = run_with_omni_tools(
+            messages=[{"role": "user", "content": "Compute 2 + 2"}],
+            model="qwen38-27b",
+            profile="core5_scoped_v3",
+            backend=self.backend,
+            drop_prior_think="auto",
+            completion_fn=overflow_then_ok,
+        )
+        self.assertEqual(res_retry["content"], "4")
+        self.assertTrue(res_retry["prior_think_dropped"])
+        self.assertEqual(attempts, 3)  # round 1 + failed round 2 + retried stripped round 2
+
+        # Case C: drop_prior_think="auto" with proactive max_model_len threshold
+        auto_seen: List[List[Dict[str, Any]]] = []
+
+        def proactive_model(messages: List[Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+            auto_seen.append([dict(m) for m in messages])
+            if len(auto_seen) == 1:
+                return {
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning_content": "Long reasoning " * 100,
+                            "tool_calls": [{
+                                "id": "call_m3",
+                                "type": "function",
+                                "function": {"name": "omni_math", "arguments": json.dumps({"expr": "3 * 3"})},
+                            }],
+                        },
+                    }],
+                    "usage": {"prompt_tokens": 7000, "completion_tokens": 500, "total_tokens": 7500},
+                }
+            return {
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "9"},
+                }],
+                "usage": {"prompt_tokens": 6500, "completion_tokens": 5, "total_tokens": 6505},
+            }
+
+        res_pro = run_with_omni_tools(
+            messages=[{"role": "user", "content": "Compute 3 * 3"}],
+            model="qwen38-27b",
+            profile="core5_scoped_v3",
+            backend=self.backend,
+            drop_prior_think="auto",
+            max_model_len=8192,
+            max_tokens=1024,
+            completion_fn=proactive_model,
+        )
+        self.assertEqual(res_pro["content"], "9")
+        self.assertTrue(res_pro["prior_think_dropped"])
+        self.assertFalse(any(m.get("reasoning_content") for m in auto_seen[1]))
+
+    def test_12_zero_flag_auto_discovery(self) -> None:
+        """Zero-flag auto-discovery resolves installed prefix layout and env overrides cleanly."""
+        import tempfile
+        from radiance_coproc_mcp.coproc_backend import (
+            discover_cli_bin,
+            discover_kb_path,
+            discover_skillpacks_dir,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            prefix = Path(td) / "opt" / "radiance"
+            pkg_dir = prefix / "share" / "radiance" / "radiance_coproc_mcp"
+            bin_dir = prefix / "bin"
+            kb_dir = prefix / "share" / "radiance" / "coproc_kb" / "en"
+            sp_dir = prefix / "share" / "radiance" / "skillpacks" / "rust"
+            pkg_dir.mkdir(parents=True)
+            bin_dir.mkdir(parents=True)
+            kb_dir.mkdir(parents=True)
+            sp_dir.mkdir(parents=True)
+
+            cli = bin_dir / "cos_exec_cli"
+            cli.write_text("#!/bin/sh\n", encoding="utf-8")
+            cli.chmod(0o755)
+            (kb_dir / "sample.jsonl").write_text('{"id":"x","title":"x","body":"x"}\n', encoding="utf-8")
+            (sp_dir / "manifest.json").write_text('{"id":"rust"}\n', encoding="utf-8")
+
+            empty_env: Dict[str, str] = {}
+            found_cli = discover_cli_bin(pkg_dir=pkg_dir, env=empty_env)
+            found_kb = discover_kb_path(pkg_dir=pkg_dir, cli_bin=found_cli, env=empty_env)
+            found_sp = discover_skillpacks_dir(pkg_dir=pkg_dir, cli_bin=found_cli, env=empty_env)
+
+            self.assertEqual(found_cli, cli)
+            self.assertEqual(found_kb, prefix / "share" / "radiance" / "coproc_kb")
+            self.assertEqual(found_sp, prefix / "share" / "radiance" / "skillpacks")
+
+            # Explicit env override wins
+            env_ovr = {"RADIANCE_KB_PATH": str(Path(td) / "custom_kb")}
+            self.assertEqual(discover_kb_path(pkg_dir=pkg_dir, cli_bin=found_cli, env=env_ovr), Path(td) / "custom_kb")
+
+    def test_13_mcp_write_message_survives_lone_surrogates(self) -> None:
+        """Lone UTF-16 surrogates in JSON-RPC id/params must never crash _write_message."""
+        import io
+        from radiance_coproc_mcp.mcp_server import McpStdioServer, _write_message
+
+        srv = McpStdioServer(self.backend, profile="core")
+        msg = json.loads('{"jsonrpc":"2.0","id":"\\ud800","method":"ping"}')
+        resp = srv.handle_message(msg)
+        self.assertIsNotNone(resp)
+        buf = io.BytesIO()
+        _write_message(buf, resp, "ndjson")
+        decoded = json.loads(buf.getvalue().decode("utf-8"))
+        self.assertEqual(decoded["id"], "\ud800")
+        self.assertEqual(decoded["result"], {})
+
+
+def main() -> int:
+    _disable_coredumps()
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    runner = unittest.TextTestRunner(verbosity=2)
+    result = runner.run(suite)
+
+    core_mcp = estimate_schema_tokens(get_mcp_tools("core"))
+    all_mcp = estimate_schema_tokens(get_mcp_tools("all"))
+    core_oai = estimate_schema_tokens(get_openai_tools("core"))
+    all_oai = estimate_schema_tokens(get_openai_tools("all"))
+    print("\n=== Schema Token Budget Summary ===")
+    print(f"MCP    core (6 tools): {core_mcp['json_bytes']} bytes (~{core_mcp['est_tokens']} tok)")
+    print(f"MCP    all  (9 tools): {all_mcp['json_bytes']} bytes (~{all_mcp['est_tokens']} tok)")
+    print(f"OpenAI core (6 tools): {core_oai['json_bytes']} bytes (~{core_oai['est_tokens']} tok)")
+    print(f"OpenAI all  (9 tools): {all_oai['json_bytes']} bytes (~{all_oai['est_tokens']} tok)")
+    return 0 if result.wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

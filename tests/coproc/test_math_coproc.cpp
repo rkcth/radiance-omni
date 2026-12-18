@@ -1,5 +1,6 @@
 #include "test_common.hpp"
 
+#include <coproc/cos_bus_abi_v1.h>
 #include <coproc/math_coproc.hpp>
 #include <coproc/register_store.hpp>
 #include <coproc/stream_parser.hpp>
@@ -429,4 +430,77 @@ TEST(math_latency_micros_per_query) {
   std::printf("  LATENCY %.3f us/query (%d queries)\n",
               per_query, kIters * static_cast<int>(queries.size()));
   CHECK(per_query >= 0.0);
+}
+
+TEST(math_g40_workbench_mvp_env_recurrence_nt_linalg_stats_and_abi) {
+  MathCoprocessor cp;
+  CancelFlag cancel{false};
+
+  auto run_sess = [&](const std::string& sid, const std::string& q) {
+    CoRequest req;
+    req.tag = "math";
+    req.session_id = sid;
+    req.query = q;
+    return cp.execute(req, cancel);
+  };
+
+  // Persistent per-turn env + isolation across sessions
+  auto r1 = run_sess("turn-A", "x := 17; y := 25; x*y + 1");
+  CHECK_EQ(r1.error, ErrorCode::Ok);
+  CHECK_EQ(r1.payload, std::string("17\n25\n426"));
+  CHECK(r1.has_cos_meta);
+  CHECK_EQ(r1.cos_code, static_cast<uint32_t>(COS_CODE_EXACT));
+
+  auto r2 = run_sess("turn-A", "x + y");
+  CHECK_EQ(r2.error, ErrorCode::Ok);
+  CHECK_EQ(r2.payload, std::string("42"));
+
+  // Different session must NOT see turn-A's x
+  auto r_iso = run_sess("turn-B", "x + 1");
+  CHECK_EQ(r_iso.error, ErrorCode::Ok);
+  CHECK(r_iso.payload.find("x") != std::string::npos);
+
+  // User functions + memoized recurrences with lazy if()
+  auto r_fib = run_sess("turn-A", "f(n) := if(n <= 1, n, f(n-1) + f(n-2)); f(50)");
+  CHECK_EQ(r_fib.error, ErrorCode::Ok);
+  CHECK(r_fib.payload.find("12586269025") != std::string::npos);
+  CHECK_EQ(r_fib.cos_code, static_cast<uint32_t>(COS_CODE_EXACT));
+
+  // evalf marks COS_CODE_APPROX
+  auto r_approx = run_query(cp, "evalf(22/7, 10)", cancel);
+  CHECK_EQ(r_approx.error, ErrorCode::Ok);
+  CHECK(r_approx.payload.rfind("3.142857142", 0) == 0);
+  CHECK(r_approx.has_cos_meta);
+  CHECK_EQ(r_approx.cos_code, static_cast<uint32_t>(COS_CODE_APPROX));
+
+  // Bounded sum / prod / count
+  CHECK_EQ(run_query(cp, "sum(k^2, k, 1, 100)", cancel).payload, std::string("338350"));
+  CHECK_EQ(run_query(cp, "prod(k, k, 1, 10)", cancel).payload, std::string("3628800"));
+  CHECK_EQ(run_query(cp, "count(k % 3 == 0, k, 1, 30)", cancel).payload, std::string("10"));
+
+  // Number theory & combinatorics
+  CHECK_EQ(run_query(cp, "extgcd(240, 46)", cancel).payload, std::string("(2, -9, 47)"));
+  CHECK_EQ(run_query(cp, "modpow(2, 100, 1000000007)", cancel).payload, std::string("976371285"));
+  CHECK_EQ(run_query(cp, "modinv(3, 11)", cancel).payload, std::string("4"));
+  CHECK_EQ(run_query(cp, "isprime(1000000007)", cancel).payload, std::string("true"));
+  CHECK_EQ(run_query(cp, "isprime(1000000008)", cancel).payload, std::string("false"));
+  CHECK_EQ(run_query(cp, "factor(360)", cancel).payload, std::string("2^3 * 3^2 * 5"));
+  CHECK_EQ(run_query(cp, "comb(20, 10)", cancel).payload, std::string("184756"));
+  CHECK_EQ(run_query(cp, "perm(10, 4)", cancel).payload, std::string("5040"));
+
+  // Exact rational linear algebra: rref & solve_lin
+  auto r_rref = run_query(cp, "rref([[1, 2, 3], [4, 5, 6]])", cancel);
+  CHECK_EQ(r_rref.error, ErrorCode::Ok);
+  CHECK_EQ(r_rref.payload, std::string("[[1, 0, -1], [0, 1, 2]]"));
+  auto r_lin = run_query(cp, "solve_lin([[2, 1], [1, -1]], [5, 1])", cancel);
+  CHECK_EQ(r_lin.error, ErrorCode::Ok);
+  CHECK_EQ(r_lin.payload, std::string("[2, 1]"));
+
+  // Basic stats
+  CHECK_EQ(run_query(cp, "mean([1, 2, 3, 4, 5])", cancel).payload, std::string("3"));
+  CHECK_EQ(run_query(cp, "median([1, 2, 3, 4])", cancel).payload, run_query(cp, "5/2", cancel).payload);
+  CHECK_EQ(run_query(cp, "var([2, 4, 4, 4, 5, 5, 7, 9])", cancel).payload, std::string("4"));
+  auto r_std = run_query(cp, "std([2, 4, 4, 4, 5, 5, 7, 9])", cancel);
+  CHECK_EQ(r_std.error, ErrorCode::Ok);
+  CHECK(r_std.payload.rfind("2", 0) == 0);
 }

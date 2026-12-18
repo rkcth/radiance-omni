@@ -297,6 +297,68 @@ endforeach()
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/LICENSE.qwen-community-1.0.txt
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME qwen-community.LICENSE)
 
+if(RAD_OMNI_ONLY)
+  # OMNI-ONLY — DO NOT UPSTREAM: Bundled Qwen4-35B-A3B Cognitive SoftShield (auto-discovered
+  # when CAST .hats + omni-defaults are active) and Multilingual Guard v2b (opt-in --multilingual-guard auto).
+  foreach(rrad_omni_vec qwen4_cognitive_softshield_v1.bin
+                        qwen4_multilingual_guard_v2b_real.bin)
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/${rrad_omni_vec})
+      configure_file(${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/${rrad_omni_vec}
+                     ${RAD_PLUGIN_OUT}/vectors/${rrad_omni_vec} COPYONLY)
+      install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/${rrad_omni_vec}
+              DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/vectors)
+    endif()
+  endforeach()
+
+  # OMNI-ONLY — DO NOT UPSTREAM: Bundled 85 cross-linked offline KB packs (38,031 docs, 58,185 edges)
+  # + 87 portable .skillpack directories stored as a compact 10.15 MiB tarball and unpacked
+  # automatically into build/radiance_home and ${CMAKE_INSTALL_DATADIR}/radiance/{coproc_kb,skillpacks}.
+  set(RAD_OMNI_KB_TAR "${CMAKE_CURRENT_SOURCE_DIR}/data/coproc_kb/omni_kb_bundle.tar.gz")
+  if(EXISTS "${RAD_OMNI_KB_TAR}")
+    set(RAD_OMNI_KB_STAMP "${RAD_PLUGIN_OUT}/.omni_kb_bundle.stamp")
+    add_custom_command(
+      OUTPUT "${RAD_OMNI_KB_STAMP}"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${RAD_PLUGIN_OUT}"
+      COMMAND ${CMAKE_COMMAND} -E tar xzf "${RAD_OMNI_KB_TAR}"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "${CMAKE_CURRENT_SOURCE_DIR}/data/coproc_kb/PROVENANCE_LICENSES.md"
+              "${RAD_PLUGIN_OUT}/coproc_kb/PROVENANCE_LICENSES.md"
+      COMMAND ${CMAKE_COMMAND} -E touch "${RAD_OMNI_KB_STAMP}"
+      WORKING_DIRECTORY "${RAD_PLUGIN_OUT}"
+      DEPENDS "${RAD_OMNI_KB_TAR}" "${CMAKE_CURRENT_SOURCE_DIR}/data/coproc_kb/PROVENANCE_LICENSES.md"
+      COMMENT "Unpacking Radiance Omni offline KB + skillpacks bundle into radiance_home"
+    )
+    add_custom_target(rad_omni_kb_unpack ALL DEPENDS "${RAD_OMNI_KB_STAMP}")
+
+    install(CODE "
+      if(IS_ABSOLUTE \"${CMAKE_INSTALL_DATADIR}\")
+        set(_rad_kb_dst \"\$ENV{DESTDIR}${CMAKE_INSTALL_DATADIR}/radiance\")
+      else()
+        set(_rad_kb_dst \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_DATADIR}/radiance\")
+      endif()
+      file(MAKE_DIRECTORY \"\${_rad_kb_dst}\")
+      message(STATUS \"Unpacking Radiance Omni offline KB + skillpacks into: \${_rad_kb_dst}\")
+      file(ARCHIVE_EXTRACT INPUT \"${RAD_OMNI_KB_TAR}\" DESTINATION \"\${_rad_kb_dst}\")
+    ")
+    install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/coproc_kb/PROVENANCE_LICENSES.md
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/coproc_kb)
+    install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/coproc_kb/PROVENANCE_LICENSES.md
+            DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party
+            RENAME coproc_kb.PROVENANCE_LICENSES.md)
+  endif()
+
+  # OMNI-ONLY — DO NOT UPSTREAM: Pure-stdlib MCP server & OpenAI tool proxy + zero-flag launchers.
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tools/radiance_coproc_mcp/mcp_server.py)
+    install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/tools/radiance_coproc_mcp
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance
+            PATTERN "__pycache__" EXCLUDE
+            PATTERN "*.pyc" EXCLUDE)
+    install(PROGRAMS ${CMAKE_CURRENT_SOURCE_DIR}/tools/radiance-coproc-mcp
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tools/radiance-omni-proxy
+            DESTINATION ${CMAKE_INSTALL_BINDIR})
+  endif()
+endif()
+
 # The downloader behind a model source naming a repo, `model: <owner/name>` (core/hf_model.cpp).
 # The engine looks in <bin>/../libexec/radiance/, so the build tree mirrors that layout.
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/scripts/hfget.sh
@@ -550,3 +612,19 @@ install(FILES core/server/adapters/LICENSE.lfm
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME liquidai-d1.LICENSE)
 install(FILES dashboard/THIRD-PARTY-LICENSES.txt
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME dashboard.LICENSES)
+if(RAD_OMNI_ONLY)
+  install(FILES vendor/lua/LICENSE
+          DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME lua-5.4.7.LICENSE)
+  install(FILES vendor/tree-sitter/LICENSE
+          DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME tree-sitter.LICENSE)
+  install(FILES vendor/tree-sitter/lib/src/unicode/LICENSE
+          DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME tree-sitter-icu.LICENSE)
+  foreach(rrad_ts_lang c c_sharp cpp go java javascript python rust typescript)
+    install(FILES vendor/tree-sitter-grammars/${rrad_ts_lang}/LICENSE
+            DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party
+            RENAME tree-sitter-${rrad_ts_lang}.LICENSE)
+  endforeach()
+  install(FILES vendor/tree-sitter-grammars/lua/LICENSE.md
+          DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party
+          RENAME tree-sitter-lua.LICENSE)
+endif()

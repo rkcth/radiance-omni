@@ -1,10 +1,12 @@
 // coproc_proto — Co-Processor #2: <math>/<cas> exact calculator + symbolic CAS.
 // SPDX-License-Identifier: Apache-2.0
 #include <coproc/math_coproc.hpp>
+#include <coproc/cos_bus_abi_v1.h>
 
 #include "math_cas.hpp"
 #include "math_numeric.hpp"
 #include "math_units.hpp"
+#include "math_workbench.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -447,7 +449,10 @@ std::string eval_statement(const std::string& statement) {
 
 } // namespace
 
-MathCoprocessor::MathCoprocessor(MathConfig cfg) : cfg_(std::move(cfg)) {}
+MathCoprocessor::MathCoprocessor(MathConfig cfg)
+    : cfg_(std::move(cfg)), env_store_(std::make_unique<math::MathEnvStore>()) {}
+
+MathCoprocessor::~MathCoprocessor() = default;
 
 bool MathCoprocessor::is_supported_tag(std::string_view tag, bool allow_cas_alias) {
   return tag == "math" || (allow_cas_alias && tag == "cas");
@@ -484,13 +489,56 @@ CoResult MathCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag)
   math::ScopedContext context(ctx);
 
   try {
+    math::TurnEnv env = (!req.session_id.empty() && env_store_)
+                            ? env_store_->load_copy(req.session_id)
+                            : math::TurnEnv{};
     const std::vector<std::string> statements = split_top_level(req.query, ';');
     std::string out;
-    for (const auto& statement : statements) {
+    CosStatus agg_status = COS_STATUS_OK;
+    CosCode agg_code = COS_CODE_EXACT;
+    CosSeverity agg_sev = COS_SEVERITY_INFO;
+    for (const auto& raw_statement : statements) {
       if (cancel_flag.load(std::memory_order_acquire)) {
         return CoResult::fail(ErrorCode::Cancelled);
       }
-      const std::string piece = eval_statement(statement);
+      const std::string trimmed_stmt = trim(raw_statement);
+      if (trimmed_stmt.empty()) {
+        if (statements.size() > 1) continue; // tolerate trailing semicolon
+        math::math_fail(ErrorCode::InvalidQuery);
+      }
+      std::string piece;
+      CosStatus st = COS_STATUS_OK;
+      CosCode cd = COS_CODE_EXACT;
+      CosSeverity sv = COS_SEVERITY_INFO;
+
+      math::WorkbenchOutcome wb = math::eval_workbench_statement(trimmed_stmt, env);
+      if (wb.handled) {
+        piece = std::move(wb.output);
+        st = wb.status;
+        cd = wb.code;
+        sv = wb.severity;
+      } else {
+        const std::string stmt =
+            env.vars.empty() ? trimmed_stmt : math::substitute_env_vars(trimmed_stmt, env);
+        piece = eval_statement(stmt);
+        // Classify approximate / unknown CAS outcomes for cos_bus_abi_v1 metadata.
+        if (piece == "no solution" || piece == "infinitely many solutions") {
+          cd = COS_CODE_UNKNOWN;
+          sv = COS_SEVERITY_WARN;
+        } else if (piece.find('.') != std::string::npos) {
+          std::string cname, cargs;
+          if (split_call(stmt, cname, cargs) && cname == "norm") {
+            cd = COS_CODE_APPROX;
+          }
+        }
+      }
+
+      if (st == COS_STATUS_PARTIAL && agg_status == COS_STATUS_OK) agg_status = st;
+      if (st == COS_STATUS_ERR) agg_status = st;
+      if (cd == COS_CODE_UNKNOWN) agg_code = COS_CODE_UNKNOWN;
+      else if (cd == COS_CODE_APPROX && agg_code == COS_CODE_EXACT) agg_code = COS_CODE_APPROX;
+      if (sv > agg_sev) agg_sev = sv;
+
       const size_t extra = out.empty() ? piece.size() : piece.size() + 1;
       if (piece.size() > cfg_.max_output_bytes ||
           out.size() > cfg_.max_output_bytes - piece.size() ||
@@ -503,7 +551,15 @@ CoResult MathCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag)
     if (cancel_flag.load(std::memory_order_acquire)) {
       return CoResult::fail(ErrorCode::Cancelled);
     }
-    return CoResult::ok(std::move(out));
+    if (!req.session_id.empty() && env_store_) {
+      env_store_->store_copy(req.session_id, std::move(env));
+    }
+    CoResult res = CoResult::ok(std::move(out));
+    res.has_cos_meta = true;
+    res.cos_status = static_cast<uint32_t>(agg_status);
+    res.cos_code = static_cast<uint32_t>(agg_code);
+    res.cos_severity = static_cast<uint32_t>(agg_sev);
+    return res;
   } catch (const math::MathAbort& e) {
     return CoResult::fail(e.code);
   } catch (const std::bad_alloc&) {

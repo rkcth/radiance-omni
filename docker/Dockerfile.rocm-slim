@@ -155,6 +155,8 @@ RUN set -e; R=/rootfs; L=$R/usr/lib/x86_64-linux-gnu; \
       if echo "$out" | grep -q 'not found'; then echo "$f: $out" >&2; exit 1; fi; \
     done; \
     chroot $R /opt/radiance/bin/radiance --help > /dev/null; \
+    chroot $R /opt/radiance/bin/cos_exec_cli --help > /dev/null; \
+    [ -d $R/opt/radiance/share/radiance/coproc_kb/en ] && [ -d $R/opt/radiance/share/radiance/skillpacks ]; \
     chroot $R /usr/bin/curl --version > /dev/null; chroot $R /usr/bin/jq --version > /dev/null; \
     du -sh $R $L $R/opt/radiance
 

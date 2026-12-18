@@ -65,7 +65,8 @@ ErrorCode split_query(std::string_view query, Query& out) {
     } else if (rest.size() >= 5 && rest.substr(0, 5) == "---\r\n") {
       payload = rest.substr(5);
     } else {
-      return ErrorCode::InvalidQuery;
+      // Allow direct multiline `op [args]\npayload` form without requiring `---`.
+      payload = rest;
     }
   }
   head = trim_ascii_view(head);
@@ -567,9 +568,12 @@ CoResult TextCoprocessor::execute(const CoRequest& req,
     std::string inline_name;
     std::string inline_first;
     std::string inline_second;
+    const size_t lparen = req.query.find('(');
+    const size_t first_ws = req.query.find_first_of(" \t");
     const bool inline_candidate =
         req.query.find('\n') == std::string::npos &&
-        req.query.find('(') != std::string::npos;
+        lparen != std::string::npos &&
+        (first_ws == std::string::npos || lparen < first_ws);
 
     Query query;
     bool inline_used = false;
@@ -601,6 +605,28 @@ CoResult TextCoprocessor::execute(const CoRequest& req,
       TextStats stats;
       result = analyze_text(effective_payload, exec, stats);
       if (result == ErrorCode::Ok) out = stats_line(stats);
+    } else if (query.op == "count_words") {
+      std::string_view text_to_count =
+          effective_payload.empty() ? std::string_view(query.args)
+                                    : std::string_view(effective_payload);
+      TextStats stats;
+      result = analyze_text(text_to_count, exec, stats);
+      if (result == ErrorCode::Ok) out = std::to_string(stats.words);
+    } else if (query.op == "count_char") {
+      std::string_view needle = query.args;
+      std::string_view haystack = effective_payload;
+      if (haystack.empty()) {
+        const size_t bar = needle.find('|');
+        if (bar == std::string_view::npos) {
+          return CoResult::fail(ErrorCode::InvalidQuery);
+        }
+        haystack = trim_ascii_view(needle.substr(bar + 1));
+        needle = trim_ascii_view(needle.substr(0, bar));
+      }
+      if (needle.empty()) return CoResult::fail(ErrorCode::InvalidQuery);
+      uint64_t n = 0;
+      result = count_exact(haystack, needle, exec, n);
+      if (result == ErrorCode::Ok) out = std::to_string(n);
     } else if (query.op == "count" || query.op == "count_ci" ||
                query.op == "count_word" || query.op == "count_word_ci") {
       if (query.args.empty() && !inline_used) {

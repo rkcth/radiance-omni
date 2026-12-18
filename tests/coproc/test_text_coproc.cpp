@@ -472,3 +472,20 @@ TEST(text_concurrent_execution_is_thread_safe) {
   CHECK_EQ(ok.load(), 400);
   CHECK_EQ(failures.load(), 0);
 }
+
+TEST(text_count_words_count_char_and_direct_multiline_check) {
+  TextCoprocessor cp;
+  CancelFlag cancel{false};
+
+  auto r = run_query(cp, "count_words one two (three) four", cancel);
+  CHECK_EQ(r.error, ErrorCode::Ok);
+  CHECK_EQ(r.payload, std::string("4"));
+
+  r = run_query(cp, "count_char r | strawberry (berry)", cancel);
+  CHECK_EQ(r.error, ErrorCode::Ok);
+  CHECK_EQ(r.payload, std::string("5"));
+
+  r = run_query(cp, "check exact_words=3,no_commas=1,all_lower=1\nalpha beta gamma", cancel);
+  CHECK_EQ(r.error, ErrorCode::Ok);
+  CHECK_EQ(r.payload, std::string("PASS"));
+}

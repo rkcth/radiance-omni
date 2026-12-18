@@ -65,6 +65,16 @@ add_executable(omni-cvec omni_cvec.cpp)
 target_link_libraries(omni-cvec PRIVATE rad_core)
 set_target_properties(omni-cvec PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
+if(TARGET rad_coproc)
+  # OMNI-ONLY — DO NOT UPSTREAM: Standalone zero-VRAM offline coprocessor CLI bridge
+  # used by radiance-coproc-mcp and radiance-omni-proxy.
+  add_executable(cos_exec_cli cos_exec_cli.cpp)
+  target_link_libraries(cos_exec_cli PRIVATE rad_coproc)
+  target_compile_options(cos_exec_cli PRIVATE -Wall -Wextra -Wpedantic)
+  set_target_properties(cos_exec_cli PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+  install(TARGETS cos_exec_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+
 # rad-schemas links no core: it dlopens plugins and reads their static schema tables, so it works on
 # a plugin the engine cannot load.
 add_executable(rad-schemas rad_schemas.cpp)

@@ -19,17 +19,19 @@
 
 namespace coproc {
 
-/// The ONLY two permission classes permitted by the hardened v2 design.
+/// The ONLY permission classes permitted by the hardened design.
 /// There is deliberately no network-capable class.
 enum class PermissionClass : uint8_t {
   PureOfflineDeterministic = 0,
   LocalReadOnlyIndex = 1,
+  LocalBoundedState = 2,
 };
 
 constexpr std::string_view to_string(PermissionClass p) noexcept {
   switch (p) {
     case PermissionClass::PureOfflineDeterministic: return "PureOfflineDeterministic";
     case PermissionClass::LocalReadOnlyIndex: return "LocalReadOnlyIndex";
+    case PermissionClass::LocalBoundedState: return "LocalBoundedState";
   }
   return "PureOfflineDeterministic";
 }
@@ -50,6 +52,9 @@ public:
   virtual std::string tag() const = 0;
   virtual PermissionClass permission() const = 0;
   virtual CoProcessorLimits limits() const = 0;
+  /// When true, StreamParser permits '<' and '>' inside the tag body (scanning
+  /// only for the exact matching close tag or </think>). Used by <verify>.
+  virtual bool allows_raw_body() const noexcept { return false; }
 
   virtual CoResult execute(const CoRequest& req, CancelFlag& cancel_flag) = 0;
 };
@@ -86,6 +91,13 @@ struct CallOutcome {
   std::string payload;     // canonical injection record, empty on failure
   std::string handle;      // scoped opaque handle, e.g. "#r1" (empty on failure)
   uint64_t call_id = 0;
+  // Optional structured cos_bus_abi_v1 metadata carried from CoResult.
+  bool has_cos_meta = false;
+  uint32_t cos_status = 0;
+  uint32_t cos_code = 0;
+  uint32_t cos_severity = 0;
+  int32_t cos_hits = -1;
+  std::string cos_pack;
 };
 
 /// Checkpoint/rollback hook sink. Radiance Omni implements this against its
@@ -243,6 +255,7 @@ private:
 /// tricks, no nested '<', no control bytes.
 bool is_valid_tag_name(std::string_view name);
 bool is_valid_query_body(std::string_view body, size_t max_bytes);
+bool is_valid_query_body_raw(std::string_view body, size_t max_bytes);
 
 /// Canonical engine result record (engine-injected text; permanently inert).
 std::string canonical_result_record(const CallInfo& info, const CallOutcome& out);

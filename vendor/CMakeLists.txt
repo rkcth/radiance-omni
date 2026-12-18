@@ -80,6 +80,73 @@ add_library(rad_vendor_yyjson STATIC yyjson/yyjson.c)
 target_compile_options(rad_vendor_yyjson PRIVATE -w)
 target_include_directories(rad_vendor_yyjson SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
+if(RAD_OMNI_ONLY)
+  # OMNI-ONLY — DO NOT UPSTREAM: Air-gapped Lua 5.4.7 pure VM for Co-Processor (<lua>).
+  # Deliberately omits liolib.c, loslib.c, loadlib.c, ldblib.c, lua.c, luac.c, and linit.c;
+  # core/coproc/src/lua_coproc.cpp additionally strips dofile/loadfile/load/collectgarbage from
+  # lbaselib and replaces print with bounded in-memory capture.
+  add_library(rad_vendor_lua STATIC
+    lua/lapi.c lua/lauxlib.c lua/lbaselib.c lua/lcode.c lua/lcorolib.c
+    lua/lctype.c lua/ldebug.c lua/ldo.c lua/ldump.c lua/lfunc.c
+    lua/lgc.c lua/llex.c lua/lmathlib.c lua/lmem.c lua/lobject.c
+    lua/lopcodes.c lua/lparser.c lua/lstate.c lua/lstring.c lua/lstrlib.c
+    lua/ltable.c lua/ltablib.c lua/ltm.c lua/lundump.c lua/lutf8lib.c
+    lua/lvm.c lua/lzio.c)
+  target_compile_options(rad_vendor_lua PRIVATE -w)
+  set_property(TARGET rad_vendor_lua PROPERTY POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(rad_vendor_lua SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/lua)
+
+  # OMNI-ONLY — DO NOT UPSTREAM: MIT tree-sitter v0.27.3 runtime + 11 official MIT grammars
+  # (Rust, C, C++23, TypeScript, TSX, JavaScript, Go, Python, Java, C#, Lua) for <verify> & <sym>.
+  add_library(rad_vendor_treesitter STATIC
+    tree-sitter/lib/src/lib.c
+    tree-sitter-grammars/rust/src/parser.c
+    tree-sitter-grammars/rust/src/scanner.c
+    tree-sitter-grammars/c/src/parser.c
+    tree-sitter-grammars/cpp/src/parser.c
+    tree-sitter-grammars/cpp/src/scanner.c
+    tree-sitter-grammars/typescript/typescript/src/parser.c
+    tree-sitter-grammars/typescript/typescript/src/scanner.c
+    tree-sitter-grammars/typescript/tsx/src/parser.c
+    tree-sitter-grammars/typescript/tsx/src/scanner.c
+    tree-sitter-grammars/javascript/src/parser.c
+    tree-sitter-grammars/javascript/src/scanner.c
+    tree-sitter-grammars/go/src/parser.c
+    tree-sitter-grammars/python/src/parser.c
+    tree-sitter-grammars/python/src/scanner.c
+    tree-sitter-grammars/java/src/parser.c
+    tree-sitter-grammars/c_sharp/src/parser.c
+    tree-sitter-grammars/c_sharp/src/scanner.c
+    tree-sitter-grammars/lua/src/parser.c
+    tree-sitter-grammars/lua/src/scanner.c)
+  target_compile_options(rad_vendor_treesitter PRIVATE -w)
+  set_property(TARGET rad_vendor_treesitter PROPERTY POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(rad_vendor_treesitter PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tree-sitter/lib/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/tree-sitter-grammars/typescript/typescript/src)
+  target_include_directories(rad_vendor_treesitter SYSTEM PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/tree-sitter/lib/include)
+
+  # OMNI-ONLY — DO NOT UPSTREAM: Public-domain SQLite 3.55.0 amalgamation strictly hardened
+  # for :memory:-only <verify> SQL validation (extensions & ATTACH compiled out).
+  add_library(rad_vendor_sqlite3 STATIC sqlite3/sqlite3.c)
+  target_compile_options(rad_vendor_sqlite3 PRIVATE -w)
+  target_compile_definitions(rad_vendor_sqlite3 PRIVATE
+    SQLITE_ENABLE_FTS5=1
+    SQLITE_OMIT_LOAD_EXTENSION=1
+    SQLITE_DQS=0
+    SQLITE_THREADSAFE=2
+    SQLITE_DEFAULT_MEMSTATUS=0
+    SQLITE_MAX_ATTACHED=0
+    SQLITE_MAX_EXPR_DEPTH=256
+    SQLITE_MAX_COMPOUND_SELECT=32)
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(rad_vendor_sqlite3 PRIVATE m)
+  endif()
+  set_property(TARGET rad_vendor_sqlite3 PROPERTY POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(rad_vendor_sqlite3 SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/sqlite3)
+endif()
+
 # ---------------------------------------------------------------- the public face
 # Header-only vendors need only a path:
 #   <cpp-httplib/httplib.h>      vendor/cpp-httplib/httplib.h   (or plain "httplib.h")

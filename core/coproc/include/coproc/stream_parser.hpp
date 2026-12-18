@@ -68,6 +68,11 @@ public:
   StreamParser& operator=(const StreamParser&) = delete;
 
   void set_stream(std::string stream_id, std::string tenant);
+  void set_skillpacks(std::vector<std::string> packs) { skillpacks_ = std::move(packs); }
+  void set_inline_files(std::vector<InlineFile> files, bool truncated = false) {
+    inline_files_ = std::move(files);
+    inline_files_truncated_ = truncated;
+  }
   void reset_turn();
   /// Seeds initial <think> state when the chat prompt already opened <think>.
   void set_initial_think(bool open) noexcept {
@@ -153,6 +158,9 @@ private:
 
   std::string stream_id_;
   std::string tenant_;
+  std::vector<std::string> skillpacks_;
+  std::vector<InlineFile> inline_files_;
+  bool inline_files_truncated_ = false;
   uint64_t snapshot_gen_ = 0;
 
   Mode mode_ = Mode::Text;

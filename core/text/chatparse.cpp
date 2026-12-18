@@ -1430,6 +1430,7 @@ enum class St : uint8_t {
     OpenCoTail,   /* the whitespace that ends call_open, after its core */
     OpenWs,       /* after call_open: whitespace */
     OpenPrefix,   /* name_prefix, after call_open */
+    OpenDupCo,    /* repeated call_open core (e.g. duplicate `<tool_call><tool_call>`) */
     OpenName,     /* the function name, to the core of name_suffix (or, without one, to the
                      first argument or the call's end) */
     OpenTail,     /* the whitespace that ends name_suffix */
@@ -1541,6 +1542,7 @@ struct ReplyStream::Impl {
      * content, as the grammar says, and the reply stays strict. `wrapped`: opened with
      * call_open, so its close is followed by call_close. */
     bool        loose = false, wrapped = false;
+    int         dup_openers = 0;        /* repeated wrapped call_open cores absorbed before call */
     size_t      tag_end = 0;            /* where a loose call's name tag ends in `att` */
     bool        name_lt = false;        /* a loose call's argument name holds a '<' */
     std::string att, name;
@@ -2030,6 +2032,7 @@ struct ReplyStream::Impl {
         tool = -1;
         lpos = 0;
         loose = false;
+        dup_openers = 0;
         wrapped = !F.f.call_open.empty();
         if (!P.calls) { fail_attempt(); return; }
         st = F.f.call_open.empty() ? St::OpenName : St::OpenWs;
@@ -2044,6 +2047,7 @@ struct ReplyStream::Impl {
         tool = -1;
         lpos = 0;
         trail = 0;
+        dup_openers = 0;
         att = F.openers[(size_t)which];
         if (F.f.call_open.empty()) {
             loose = false;
@@ -2080,8 +2084,9 @@ struct ReplyStream::Impl {
     void fail_attempt() {
         /* The grammar committed to a call at its own opener, so a call that does not follow
          * leaves it; a loose opener that turns out to be text is text, within it. */
-        if (!loose) lenient();
+        if (!loose || dup_openers > 0) lenient();
         loose = false;
+        dup_openers = 0;
         st = origin;
         ds = 0;
         hold.clear();
@@ -2094,7 +2099,8 @@ struct ReplyStream::Impl {
 
     void begin_call(bool exact) {
         complete_section_call();
-        if (!exact || tool < 0) lenient();
+        if (!exact || tool < 0 || dup_openers > 0) lenient();
+        dup_openers = 0;
         if (!P.opt.parallel_tool_calls && calls > 0) lenient();
         if (cur >= 0) publish(cur, false);
         if (cur == 2) publish(2, true);
@@ -3010,8 +3016,42 @@ struct ReplyStream::Impl {
         case St::OpenPrefix: {
             const char c = *p;
             att.push_back(c);
-            if (c != F.f.name_prefix[lpos]) { fail_attempt(); return p + 1; }
+            if (c != F.f.name_prefix[lpos]) {
+                /* Recover duplicate wrapped call openers (e.g. `<tool_call><tool_call>\n<function=...>`
+                 * or `<tool_call>\n<tool_call>\n<function=...>` observed under speculative decoding /
+                 * hesitation) without leaking the first `<tool_call>` into content; if no valid call
+                 * follows, fail_attempt() replays all absorbed bytes verbatim as prose. */
+                if (wrapped && !F.co_core.empty() && dup_openers < 4 &&
+                    lpos < F.co_core.size() &&
+                    F.co_core.compare(0, lpos, F.f.name_prefix, 0, lpos) == 0 &&
+                    F.co_core[lpos] == c) {
+                    if (++lpos == F.co_core.size()) {
+                        ++dup_openers;
+                        trail = 0;
+                        loose = false;
+                        st = St::OpenCoTail;
+                    } else {
+                        st = St::OpenDupCo;
+                    }
+                    return p + 1;
+                }
+                fail_attempt();
+                return p + 1;
+            }
             if (++lpos == F.f.name_prefix.size()) { name.clear(); st = St::OpenName; }
+            return p + 1;
+        }
+
+        case St::OpenDupCo: {
+            const char c = *p;
+            att.push_back(c);
+            if (c != F.co_core[lpos]) { fail_attempt(); return p + 1; }
+            if (++lpos == F.co_core.size()) {
+                ++dup_openers;
+                trail = 0;
+                loose = false;
+                st = St::OpenCoTail;
+            }
             return p + 1;
         }
 
@@ -4282,6 +4322,7 @@ struct ReplyStream::Impl {
     /* Would the grammar still be waiting for more, rather than have failed, on what an opener
      * has held? Asked only at the end of the reply. */
     bool open_viable() const {
+        if (dup_openers > 0) return false;
         switch (st) {
         case St::OpenWs:
         case St::OpenPrefix:
@@ -4303,9 +4344,13 @@ struct ReplyStream::Impl {
      * again from the second byte (which may hold another opener, and so on). */
     bool in_loose_attempt() const {
         switch (st) {
+        case St::OpenDupCo:
+            return true;
+        case St::OpenCoTail:
+            return dup_openers > 0;
         case St::OpenWs: case St::OpenPrefix: case St::OpenName: case St::OpenPeek:
         case St::OpenPeekArg:
-            return loose;
+            return loose || dup_openers > 0;
         default:
             return false;
         }

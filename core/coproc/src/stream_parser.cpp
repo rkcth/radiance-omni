@@ -391,6 +391,34 @@ std::vector<ParserEvent> StreamParser::push(const Token& tok) {
           i += kThinkClose.size();
           continue;
         }
+        auto cp_cur = bus_.get(tag_name_);
+        if (cp_cur && cp_cur->allows_raw_body()) {
+          const std::string close_marker = "</" + tag_name_ + ">";
+          if (starts_with(tail, close_marker)) {
+            i += close_marker.size();
+            dispatch_call(ev);
+            reset_tag();
+            continue;
+          }
+          if (is_partial_marker(tail, close_marker)) {
+            buf_.assign(tail);
+            i = work.size();
+            continue;
+          }
+          if (tag_body_.size() >= cfg_.max_tag_body_bytes) {
+            ParserEvent e;
+            e.kind = ParserEvent::Kind::CallDone;
+            e.tag = tag_name_;
+            e.error = ErrorCode::LimitExceeded;
+            e.outcome.error = ErrorCode::LimitExceeded;
+            ev.push_back(std::move(e));
+            reset_tag();
+            continue;
+          }
+          tag_body_.push_back('<');
+          i += 1;
+          continue;
+        }
         if (tail[1] != '/') {
           ParserEvent e;
           e.kind = ParserEvent::Kind::CallDone;
@@ -557,7 +585,10 @@ void StreamParser::dispatch_call(std::vector<ParserEvent>& ev) {
     ev.push_back(std::move(done));
     return;
   }
-  if (!is_valid_query_body(body, in_cap)) {
+  const bool body_ok = cp->allows_raw_body()
+                           ? is_valid_query_body_raw(body, in_cap)
+                           : is_valid_query_body(body, in_cap);
+  if (!body_ok) {
     ParserEvent done;
     done.kind = ParserEvent::Kind::CallDone;
     done.tag = name;
@@ -604,6 +635,10 @@ void StreamParser::dispatch_call(std::vector<ParserEvent>& ev) {
   req.engine_version = name + "-1";
   req.snapshot_gen = snapshot_gen_;
   req.deterministic_budget = lim.deterministic_budget;
+  req.skillpacks = skillpacks_;
+  req.session_id = stream_id_;
+  req.inline_files = inline_files_;
+  req.inline_files_truncated = inline_files_truncated_;
 
   if (workers_) {
     std::shared_ptr<AsyncExecState> state;

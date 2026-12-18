@@ -8,9 +8,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace coproc {
+
+namespace math {
+class MathEnvStore;
+}
 
 struct MathConfig {
   size_t max_ast_depth = 64;
@@ -28,7 +33,7 @@ struct MathConfig {
 class MathCoprocessor final : public ICoprocessor {
 public:
   explicit MathCoprocessor(MathConfig cfg = {});
-  ~MathCoprocessor() override = default;
+  ~MathCoprocessor() override;
 
   std::string tag() const override { return cfg_.tag; }
   PermissionClass permission() const override {
@@ -51,6 +56,7 @@ public:
 
 private:
   MathConfig cfg_;
+  std::unique_ptr<math::MathEnvStore> env_store_;
 };
 
 } // namespace coproc

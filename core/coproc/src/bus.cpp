@@ -246,6 +246,12 @@ CallOutcome CoprocBus::complete_call(const std::string& stream_id,
   CallOutcome out;
   out.call_id = info.call_id;
   out.error = result.error;
+  out.has_cos_meta = result.has_cos_meta;
+  out.cos_status = result.cos_status;
+  out.cos_code = result.cos_code;
+  out.cos_severity = result.cos_severity;
+  out.cos_hits = result.cos_hits;
+  out.cos_pack = std::move(result.cos_pack);
   if (result.error == ErrorCode::Ok) {
     out.payload = std::move(result.payload);
   }
@@ -374,6 +380,15 @@ bool is_valid_query_body(std::string_view body, size_t max_bytes) {
   if (body.empty() || body.size() > max_bytes) return false;
   for (unsigned char c : body) {
     if (c == '<' || c == '>') return false;
+    if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') return false;
+    if (c == 0x7f) return false;
+  }
+  return true;
+}
+
+bool is_valid_query_body_raw(std::string_view body, size_t max_bytes) {
+  if (body.empty() || body.size() > max_bytes) return false;
+  for (unsigned char c : body) {
     if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') return false;
     if (c == 0x7f) return false;
   }

@@ -779,3 +779,29 @@ headings name the removed patch files, whose diffs are in git history.
       (validating mapping type and string keys), and implement `update()` on `value_object_t`
       (supporting a positional mapping or pair iterable plus keyword arguments).
       tests/chat_test.cpp (dict_unpacks_kwargs_mapping_and_supports_update).
+
+## lua 5.4.7 (OMNI-ONLY — DO NOT UPSTREAM)
+- Source: https://www.lua.org/ftp/lua-5.4.7.tar.gz
+- SHA-256 (tarball): 9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30
+- License: MIT
+- Scope: Core VM + safe pure libraries only (liolib.c, loslib.c, loadlib.c, ldblib.c, lua.c, luac.c, linit.c intentionally omitted for air-gapped <lua> co-processor sandbox).
+
+## tree-sitter 0.27.3 + 11 official grammars (OMNI-ONLY — DO NOT UPSTREAM)
+- Runtime: https://github.com/tree-sitter/tree-sitter (tag v0.27.3, MIT) — `vendor/tree-sitter/lib/{include,src}`
+- Official pure-C MIT grammars under `vendor/tree-sitter-grammars/`:
+  - rust (tree-sitter-rust v0.24.2, MIT)
+  - c (tree-sitter-c v0.24.2, MIT)
+  - cpp (tree-sitter-cpp v0.23.4, MIT)
+  - typescript + tsx (tree-sitter-typescript v0.23.2, MIT)
+  - javascript (tree-sitter-javascript v0.25.0, MIT)
+  - go (tree-sitter-go v0.25.0, MIT)
+  - python (tree-sitter-python v0.25.0, MIT)
+  - java (tree-sitter-java v0.23.5, MIT)
+  - c_sharp (tree-sitter-c-sharp v0.24.0, MIT)
+  - lua (tree-sitter-lua v0.5.0, MIT)
+- Scope: Zero-network CST syntax diagnostics (`<verify>`) and multi-language symbol/caller/import indexing (`<sym>`).
+
+## sqlite3 3.55.0 amalgamation (OMNI-ONLY — DO NOT UPSTREAM)
+- Source: https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip
+- License: Public Domain
+- Scope: `:memory:`-only `<verify> sql` validator with `SQLITE_OMIT_LOAD_EXTENSION=1`, `SQLITE_MAX_ATTACHED=0`, `SQLITE_DQS=0`, `PRAGMA max_page_count = 1024`, strict `sqlite3_set_authorizer`, and `sqlite3_progress_handler` cooperative cancellation.

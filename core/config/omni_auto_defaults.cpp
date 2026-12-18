@@ -1830,6 +1830,316 @@ void resolve_lossy_and_optin_guardrails(const AutoPolicyContext& ctx,
     }
 }
 
+/* ---- Wave-3 Rule: Lossless Multi-Turn KV Prefix-Cache & Hardware-Aware Tier Defaults ----
+ * OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
+ * When omni-defaults is active (and not in deterministic / KLD / calib / capture / --no-prefix-cache mode):
+ *   - checkpoint-interval: 512 (4x finer linear-state snapshot granularity than stock 2048)
+ *   - prefix-resume: nearest (resumes from deepest snapshot instead of cold-chunk grid)
+ *   - msg-boundary-ckpt: on (pins checkpoints at chat message boundaries for multi-turn branching)
+ *   - checkpoint-draft-window: on when a block drafter (DFlash2) is active and host RAM >= 8 GiB
+ *   - prefix-cache-mib: hardware-aware host tier (>=48 GiB -> 4096, >=24 GiB -> 2048, >=16 GiB -> 1024, else 0)
+ * Every setting honors explicit user CLI/YAML overrides and --no-omni-defaults cleanly. */
+void resolve_kv_prefix_defaults(const AutoPolicyContext& ctx,
+                                bool master_disabled,
+                                bool cvec_capture,
+                                Config* cfg,
+                                ResolvedDefaults* out) {
+    const bool mode_blocks =
+        cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture || !cfg->prefix_cache;
+    const bool policy_active = !master_disabled && !mode_blocks;
+
+    /* 1. checkpoint-interval (base: 2048 -> omni: 512) */
+    {
+        constexpr int64_t kBaseInterval = 2048;
+        constexpr int64_t kOmniInterval = 512;
+        const bool user_set = has_user_flag(*cfg, "--checkpoint-interval");
+        ResolvedDefault e;
+        e.key          = "checkpoint-interval";
+        e.base_value   = std::to_string(kBaseInterval);
+        e.opt_out_hint = "--checkpoint-interval 2048";
+        if (user_set) {
+            e.value = std::to_string(cfg->checkpoint_interval);
+            if (policy_active && cfg->checkpoint_interval == kOmniInterval) {
+                e.source = DefaultSource::LegacyOptinIgnored;
+                e.reason = "matches Omni multi-turn checkpoint-interval default (512)";
+            } else if (policy_active && cfg->checkpoint_interval == kBaseInterval) {
+                e.source = DefaultSource::OptOut;
+                e.reason = "explicitly kept stock checkpoint-interval (2048)";
+            } else {
+                e.source = DefaultSource::UserOverride;
+                e.reason = "explicit user checkpoint-interval";
+            }
+            e.changed_from_base = (cfg->checkpoint_interval != kBaseInterval);
+        } else if (policy_active) {
+            cfg->checkpoint_interval = kOmniInterval;
+            cfg->given["--checkpoint-interval"] = "omni-auto (kv-prefix)";
+            e.value             = std::to_string(kOmniInterval);
+            e.source            = DefaultSource::DefaultOn;
+            e.reason            = "finer 512-token linear-state snapshot grid for fast multi-turn KV resume";
+            e.changed_from_base = true;
+        } else if (master_disabled && !mode_blocks) {
+            e.value             = std::to_string(cfg->checkpoint_interval);
+            e.source            = DefaultSource::OptOut;
+            e.reason            = "reverted to stock 2048 via --no-omni-defaults";
+            e.changed_from_base = false;
+        } else {
+            e.value             = std::to_string(cfg->checkpoint_interval);
+            e.source            = DefaultSource::BaseDefault;
+            e.reason            = "kept stock 2048 for current execution mode";
+            e.changed_from_base = false;
+        }
+        out->entries.push_back(std::move(e));
+    }
+
+    /* 2. prefix-resume (base: exact -> omni: nearest; stays exact in deterministic/KLD/calib/capture) */
+    {
+        const bool user_set = has_user_flag(*cfg, "--prefix-resume");
+        ResolvedDefault e;
+        e.key          = "prefix-resume";
+        e.base_value   = "exact";
+        e.opt_out_hint = "--prefix-resume exact";
+        if (user_set) {
+            e.value = cfg->prefix_exact ? "exact" : "nearest";
+            if (policy_active && !cfg->prefix_exact) {
+                e.source = DefaultSource::LegacyOptinIgnored;
+                e.reason = "matches Omni multi-turn prefix-resume default (nearest)";
+            } else if (policy_active && cfg->prefix_exact) {
+                e.source = DefaultSource::OptOut;
+                e.reason = "explicitly pinned exact cold-grid resume (--prefix-resume exact)";
+            } else {
+                e.source = DefaultSource::UserOverride;
+                e.reason = "explicit user prefix-resume mode";
+            }
+            e.changed_from_base = !cfg->prefix_exact;
+        } else if (policy_active) {
+            cfg->prefix_exact = false;
+            cfg->given["--prefix-resume"] = "omni-auto (kv-prefix)";
+            e.value             = "nearest";
+            e.source            = DefaultSource::DefaultOn;
+            e.reason            = "resumes from deepest cached snapshot for minimal multi-turn re-prefill";
+            e.changed_from_base = true;
+        } else if (master_disabled && !mode_blocks) {
+            e.value             = "exact";
+            e.source            = DefaultSource::OptOut;
+            e.reason            = "reverted to exact via --no-omni-defaults";
+            e.changed_from_base = false;
+        } else {
+            e.value             = cfg->prefix_exact ? "exact" : "nearest";
+            e.source            = DefaultSource::BaseDefault;
+            e.reason            = "kept exact cold-grid resume for deterministic/KLD/calib/capture/no-prefix-cache mode";
+            e.changed_from_base = !cfg->prefix_exact;
+        }
+        out->entries.push_back(std::move(e));
+    }
+
+    /* 3. msg-boundary-ckpt (base: off -> omni: on) */
+    {
+        const bool user_set = has_user_flag(*cfg, "--msg-boundary-ckpt");
+        ResolvedDefault e;
+        e.key          = "msg-boundary-ckpt";
+        e.base_value   = "off";
+        e.opt_out_hint = "--msg-boundary-ckpt off";
+        if (user_set) {
+            e.value = cfg->msg_boundary_ckpt ? "on" : "off";
+            if (policy_active && cfg->msg_boundary_ckpt) {
+                e.source = DefaultSource::LegacyOptinIgnored;
+                e.reason = "matches Omni msg-boundary-ckpt default (on)";
+            } else if (policy_active && !cfg->msg_boundary_ckpt) {
+                e.source = DefaultSource::OptOut;
+                e.reason = "explicitly disabled via --msg-boundary-ckpt off";
+            } else {
+                e.source = DefaultSource::UserOverride;
+                e.reason = "explicit user msg-boundary-ckpt setting";
+            }
+            e.changed_from_base = cfg->msg_boundary_ckpt;
+        } else if (policy_active) {
+            cfg->msg_boundary_ckpt = true;
+            cfg->given["--msg-boundary-ckpt"] = "omni-auto (kv-prefix)";
+            e.value             = "on";
+            e.source            = DefaultSource::DefaultOn;
+            e.reason            = "snapshots chat message boundaries for exact multi-turn & tool-loop cache hits";
+            e.changed_from_base = true;
+        } else if (master_disabled && !mode_blocks) {
+            e.value             = "off";
+            e.source            = DefaultSource::OptOut;
+            e.reason            = "reverted to off via --no-omni-defaults";
+            e.changed_from_base = false;
+        } else {
+            e.value             = cfg->msg_boundary_ckpt ? "on" : "off";
+            e.source            = DefaultSource::BaseDefault;
+            e.reason            = "kept off for current execution mode";
+            e.changed_from_base = cfg->msg_boundary_ckpt;
+        }
+        out->entries.push_back(std::move(e));
+    }
+
+    /* 4. checkpoint-draft-window (auto-on when block drafter active & host RAM >= 8 GiB) */
+    {
+        constexpr int64_t kMinHostRamBytes = 8ll << 30;
+        const int eff_spec = (cfg->kld() || cfg->calib() || cvec_capture)
+                                 ? 0
+                                 : (cfg->n_spec >= 0
+                                        ? cfg->n_spec
+                                        : (ctx.probe.draft_depth > 0 ? ctx.probe.draft_depth : 0));
+        const bool eligible = ctx.has_dflash2 && eff_spec > 0 && cfg->checkpoint_interval > 0 &&
+                              ctx.host_mem_avail_bytes >= kMinHostRamBytes;
+        const bool user_pos = has_user_flag(*cfg, "--checkpoint-draft-window");
+        const bool user_no  = has_user_flag(*cfg, "--no-checkpoint-draft-window");
+        const bool user_set = user_pos || user_no;
+        if (eligible || user_set) {
+            ResolvedDefault e;
+            e.key          = "checkpoint-draft-window";
+            e.base_value   = "off";
+            e.opt_out_hint = "--no-checkpoint-draft-window";
+            if (user_set) {
+                e.value = cfg->checkpoint_draft_window ? "on" : "off";
+                if (policy_active && eligible && cfg->checkpoint_draft_window) {
+                    e.source = DefaultSource::LegacyOptinIgnored;
+                    e.reason = "matches Omni block-drafter window checkpoint default (~5 MiB/slot)";
+                } else if (policy_active && eligible && !cfg->checkpoint_draft_window) {
+                    e.source = DefaultSource::OptOut;
+                    e.reason = "explicitly disabled via --no-checkpoint-draft-window / checkpoint-draft-window: false";
+                } else {
+                    e.source = DefaultSource::UserOverride;
+                    e.reason = "explicit user checkpoint-draft-window setting";
+                }
+                e.changed_from_base = cfg->checkpoint_draft_window;
+            } else if (policy_active && eligible) {
+                cfg->checkpoint_draft_window = true;
+                cfg->given["--checkpoint-draft-window"] = "omni-auto (kv-prefix)";
+                e.value             = "on";
+                e.source            = DefaultSource::AutoModel;
+                e.reason            = "preserves block-drafter sliding-window KV across multi-turn hits (~5 MiB/slot)";
+                e.changed_from_base = true;
+            } else if (master_disabled && eligible && !mode_blocks) {
+                e.value             = "off";
+                e.source            = DefaultSource::OptOut;
+                e.reason            = "reverted to off via --no-omni-defaults";
+                e.changed_from_base = false;
+            } else {
+                e.value             = cfg->checkpoint_draft_window ? "on" : "off";
+                e.source            = DefaultSource::BaseDefault;
+                e.reason            = "inactive for current execution mode";
+                e.changed_from_base = cfg->checkpoint_draft_window;
+            }
+            out->entries.push_back(std::move(e));
+        }
+    }
+
+    /* 5. prefix-cache-mib (hardware-aware host tier: >=48G -> 4096, >=24G -> 2048, >=16G -> 1024, else 0) */
+    {
+        int64_t auto_mib = 0;
+        if (cfg->kv_resident == 0) {
+            if      (ctx.host_mem_avail_bytes >= (48ll << 30)) auto_mib = 4096;
+            else if (ctx.host_mem_avail_bytes >= (24ll << 30)) auto_mib = 2048;
+            else if (ctx.host_mem_avail_bytes >= (16ll << 30)) auto_mib = 1024;
+        }
+        const bool user_set = has_user_flag(*cfg, "--prefix-cache-mib");
+        if (auto_mib > 0 || user_set) {
+            ResolvedDefault e;
+            e.key          = "prefix-cache-mib";
+            e.base_value   = "0";
+            e.opt_out_hint = "--prefix-cache-mib 0";
+            if (user_set) {
+                e.value = std::to_string(cfg->prefix_cache_mib);
+                if (policy_active && auto_mib > 0 && cfg->prefix_cache_mib == auto_mib) {
+                    e.source = DefaultSource::LegacyOptinIgnored;
+                    e.reason = "matches hardware-aware Omni host prefix-cache tier (" + std::to_string(auto_mib) + " MiB)";
+                } else if (policy_active && auto_mib > 0 && cfg->prefix_cache_mib == 0) {
+                    e.source = DefaultSource::OptOut;
+                    e.reason = "explicitly disabled host prefix-cache tier (--prefix-cache-mib 0)";
+                } else {
+                    e.source = DefaultSource::UserOverride;
+                    e.reason = "explicit user host prefix-cache size";
+                }
+                e.changed_from_base = (cfg->prefix_cache_mib != 0);
+            } else if (policy_active && auto_mib > 0) {
+                cfg->prefix_cache_mib = auto_mib;
+                cfg->given["--prefix-cache-mib"] = "omni-auto (hw-ram)";
+                e.value             = std::to_string(auto_mib);
+                e.source            = DefaultSource::AutoHw;
+                e.reason            = "hardware-aware host KV prefix-cache tier sized from available system RAM";
+                e.changed_from_base = true;
+            } else if (master_disabled && auto_mib > 0 && !mode_blocks) {
+                e.value             = "0";
+                e.source            = DefaultSource::OptOut;
+                e.reason            = "reverted to 0 (off) via --no-omni-defaults";
+                e.changed_from_base = false;
+            } else {
+                e.value             = std::to_string(cfg->prefix_cache_mib);
+                e.source            = DefaultSource::BaseDefault;
+                e.reason            = "host prefix-cache tier inactive for current mode";
+                e.changed_from_base = (cfg->prefix_cache_mib != 0);
+            }
+            out->entries.push_back(std::move(e));
+        }
+    }
+}
+
+/* ---- Wave-3 Rule: Single-GPU Hardware-Tier N-Gram Table Placement ----
+ * OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
+ * On single-GPU rigs with < 64 GiB VRAM (16 GB & 32 GB consumer/workstation GPUs), placing
+ * Qwen4-35B-A3B's large n-gram table in pinned host RAM preserves precious VRAM for MoE
+ * experts and KV cache so 16 GB and 32 GB cards run out-of-the-box with zero manual flags. */
+void resolve_ngram_placement(const AutoPolicyContext& ctx,
+                             bool master_disabled,
+                             Config* cfg,
+                             ResolvedDefaults* out) {
+    constexpr int64_t kVramCeilingBytes   = 64ll << 30;
+    constexpr int64_t kMinHostRamForNgram = 12ll << 30;
+    const bool eligible =
+        (ctx.model_arch == "qwen4exp") &&
+        (ctx.tp == 1 && ctx.n_cards <= 1) &&
+        (ctx.min_card_vram_bytes > 0) &&
+        (ctx.min_card_vram_bytes < kVramCeilingBytes) &&
+        (ctx.host_mem_avail_bytes >= kMinHostRamForNgram);
+    const bool user_set = has_user_flag(*cfg, "--ngram-placement");
+    if (!eligible && !user_set) return;
+
+    auto name_of = [](TablePlacement p) -> std::string {
+        switch (p) {
+            case TablePlacement::Auto: return "auto";
+            case TablePlacement::Vram: return "vram";
+            case TablePlacement::Ram:  return "ram";
+            case TablePlacement::Disk: return "disk";
+        }
+        return "auto";
+    };
+
+    ResolvedDefault e;
+    e.key          = "ngram-placement";
+    e.base_value   = "auto";
+    e.opt_out_hint = "--ngram-placement auto";
+    if (user_set) {
+        e.value = name_of(cfg->ngram_placement);
+        if (!master_disabled && eligible && cfg->ngram_placement == TablePlacement::Ram) {
+            e.source = DefaultSource::LegacyOptinIgnored;
+            e.reason = "matches single-GPU (<64 GiB VRAM) Qwen4 auto ram placement";
+        } else if (!master_disabled && eligible && cfg->ngram_placement == TablePlacement::Auto) {
+            e.source = DefaultSource::OptOut;
+            e.reason = "explicitly reverted to stock --ngram-placement auto";
+        } else {
+            e.source = DefaultSource::UserOverride;
+            e.reason = "explicit user --ngram-placement";
+        }
+        e.changed_from_base = (cfg->ngram_placement != TablePlacement::Auto);
+    } else if (!master_disabled && eligible) {
+        cfg->ngram_placement = TablePlacement::Ram;
+        cfg->given["--ngram-placement"] = "omni-auto (hw-tier)";
+        e.value             = "ram";
+        e.source            = DefaultSource::AutoHw;
+        e.reason            = "single-GPU VRAM < 64 GiB: keeps n-gram table in pinned host RAM to preserve VRAM for experts & KV";
+        e.changed_from_base = true;
+    } else {
+        e.value             = name_of(cfg->ngram_placement);
+        e.source            = master_disabled ? DefaultSource::OptOut : DefaultSource::BaseDefault;
+        e.reason            = master_disabled ? "reverted to auto via --no-omni-defaults"
+                                              : "stock automatic placement";
+        e.changed_from_base = false;
+    }
+    out->entries.push_back(std::move(e));
+}
+
 }  /* namespace */
 
 void resolve_auto_defaults(const AutoPolicyContext& ctx,
@@ -1874,12 +2184,15 @@ void resolve_auto_defaults(const AutoPolicyContext& ctx,
     out->mode_blocks_kv_advisory =
         cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture;
 
-    /* Wave-1 + Wave-2 rules (in dependency order: KV policy and drafting resolve before
-     * hardware/kernel reflection so bw-kv-raw8 and spechub-chain see final effective state). */
+    /* Wave-1 + Wave-2 + Wave-3 rules (in dependency order: KV policy and drafting resolve before
+     * KV prefix-cache / hardware / kernel reflection so checkpoint-draft-window, bw-kv-raw8, and
+     * spechub-chain see final effective state). */
     resolve_defer_think_grammar(out->master_disabled, cfg, out);
     resolve_kv_cache_policy(profile, out->master_disabled, cvec_capture, cfg, out);
     resolve_qwen4_serial_mtp(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
     resolve_qwen4_dflash2(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
+    resolve_kv_prefix_defaults(out->ctx, out->master_disabled, cvec_capture, cfg, out);
+    resolve_ngram_placement(out->ctx, out->master_disabled, cfg, out);
     resolve_model_sampling(profile, out->ctx, out->master_disabled, *cfg, out);
     resolve_kernel_and_hw_defaults(out->ctx, *cfg, cvec_capture, env_fn, out);
     resolve_lossy_and_optin_guardrails(out->ctx, *cfg, env_fn, out);

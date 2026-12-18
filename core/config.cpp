@@ -250,11 +250,21 @@ static const Flag g_flags[] = {
     "                                    requests run with the control vector on; the model's\n"
     "                                    own name keeps --control-vector's default. Needs\n"
     "                                    --control-vector off or on" },
+#ifdef RAD_OMNI_ONLY
+    { "--multilingual-guard", "PATH",   "opt-in HATS v3 Zero-KL Gated Rank-2 Margin multilingual\n"
+    "                                    vocab guard binary (.bin), or 'auto' for bundled Qwen4\n"
+    "                                    guard ($RADIANCE_HOME/vectors). Off by default (0% overhead)" },
+    { "--cognitive-softshield", "PATH", "HATS v2 on-policy cognitive-state 4-head soft-shield\n"
+    "                                    binary (.bin, Q4CS0001), 'auto' (auto-discovered for\n"
+    "                                    Qwen4-35B-A3B with CAST .hats when omni-defaults is on),\n"
+    "                                    or 'off' to disable" },
+#else
     { "--multilingual-guard", "PATH",   "opt-in HATS v3 Zero-KL Gated Rank-2 Margin multilingual\n"
     "                                    vocab guard binary (.bin). Off by default (0% overhead)" },
     { "--cognitive-softshield", "PATH", "opt-in HATS v2 on-policy cognitive-state 4-head soft-shield\n"
     "                                    binary (.bin, Q4CS0001) with EMA + hysteresis, or 'off'\n"
     "                                    to override a .hats manifest. Off by default (0% overhead)" },
+#endif
     { "--npack-socket",       "PATH",   "OMNI-ONLY: Universal Ring Bus socket binary (.nsock).\n"
     "                                    Off by default (0% overhead, zero ops declared)" },
     { "--npack-ring",         "SPEC",   "OMNI-ONLY: mount a .npack skill ring at startup as\n"
@@ -341,11 +351,20 @@ static const Flag g_flags[] = {
     "                                    default 2); larger rings prevent dropped checkpoints under\n"
     "                                    fast prefill or concurrent requests" },
     { "--no-prefix-cache",    nullptr,  "disable prefix caching" },
+#ifdef RAD_OMNI_ONLY
+    { "--checkpoint-draft-window", "BOOL", "keep a block drafter's own sliding-window KV in the checkpoint\n"
+    "                                    slots of a model with linear state (auto-enabled by\n"
+    "                                    omni-defaults when a block drafter is active; bare flag or\n"
+    "                                    true/false accepted; --no-checkpoint-draft-window disables)" },
+    { "--no-checkpoint-draft-window", nullptr, "disable block-drafter sliding-window checkpointing\n"
+    "                                    (equivalent to --checkpoint-draft-window false)" },
+#else
     { "--checkpoint-draft-window", nullptr, "keep a block drafter's own sliding-window KV in the checkpoint\n"
     "                                    slots of a model with linear state (no effect elsewhere), so\n"
     "                                    a prefix hit restores it rather than re-prefilling for it.\n"
     "                                    One drafter window more pinned host memory per slot (fewer\n"
     "                                    auto slots). Needs the prefix cache" },
+#endif
     { "--prefix-resume",      "MODE",   "where a prefix hit resumes: exact (default) only where\n"
     "                                    an idle server's cold prefill of the prompt starts a\n"
     "                                    chunk, so the hit answers bit-identically to a cold run;\n"
@@ -1518,7 +1537,28 @@ int config_parse(int argc, char** argv, Config* c) {
         }
         else if (S("--checkpoint-staging-slots")) { if (!num(2, 32, &c->checkpoint_staging_slots)) return RAD_E_INVAL; }
         else if (S("--no-prefix-cache"))       c->prefix_cache = false;
+#ifdef RAD_OMNI_ONLY
+        else if (S("--checkpoint-draft-window")) {
+            bool on = true;
+            if (i + 1 < argc && argv[i + 1] && argv[i + 1][0] != '-') {
+                v = argv[++i];
+                std::string lo = v;
+                for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+                if      (lo == "true" || lo == "on" || lo == "1" || lo == "yes")  on = true;
+                else if (lo == "false" || lo == "off" || lo == "0" || lo == "no") on = false;
+                else {
+                    RAD_ERR("--checkpoint-draft-window takes true/false or on/off -- got '%s'", v);
+                    return RAD_E_INVAL;
+                }
+            }
+            c->checkpoint_draft_window = on;
+        }
+        else if (S("--no-checkpoint-draft-window")) {
+            c->checkpoint_draft_window = false;
+        }
+#else
         else if (S("--checkpoint-draft-window")) c->checkpoint_draft_window = true;
+#endif
         else if (S("--prefix-resume")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             if (!std::strcmp(v, "exact"))        c->prefix_exact = true;
@@ -2210,6 +2250,10 @@ int config_parse(int argc, char** argv, Config* c) {
         RAD_ERR("give one of --defer-think-grammar and --no-defer-think-grammar, not both");
         return RAD_E_INVAL;
     }
+    if (c->given.count("--checkpoint-draft-window") && c->given.count("--no-checkpoint-draft-window")) {
+        RAD_ERR("give one of --checkpoint-draft-window and --no-checkpoint-draft-window, not both");
+        return RAD_E_INVAL;
+    }
     if (!c->given.count("--omni-defaults") && !c->given.count("--no-omni-defaults")) {
         const char* e = getenv("RADIANCE_OMNI_DEFAULTS");
         if (e && *e) {
@@ -2741,6 +2785,9 @@ const ShowRow kShow[] = {
     { "--no-prefix-cache",    [](const Config& c) {
           return std::string(c.prefix_cache ? "not given: prefix caching on" : "prefix caching off"); } },
     { "--checkpoint-draft-window", [](const Config& c) { return onoff(c.checkpoint_draft_window); } },
+#ifdef RAD_OMNI_ONLY
+    { "--no-checkpoint-draft-window", [](const Config& c) { return onoff(!c.checkpoint_draft_window); } },
+#endif
     { "--prefix-resume",      [](const Config& c) {
           return std::string(c.prefix_exact ? "exact" : "nearest"); } },
     { "--checkpoint-policy",  [](const Config& c) { return c.checkpoint_policy; } },

@@ -1,6 +1,10 @@
 // coproc_proto — Co-Processor #1: <sym> local read-only codebase index.
 // SPDX-License-Identifier: Apache-2.0
 #include <coproc/sym_coproc.hpp>
+#include <coproc/cos_bus_abi_v1.h>
+
+#include "sym_sigs.hpp"
+#include "ts_workbench.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -46,8 +50,9 @@ struct ScopedFd {
 };
 
 bool is_source_extension(std::string_view ext) {
-  static constexpr std::string_view kExts[] = {".ts", ".tsx", ".js", ".py",
-                                               ".h",  ".hpp", ".cpp", ".hip"};
+  static constexpr std::string_view kExts[] = {
+      ".ts", ".tsx", ".js", ".jsx", ".py", ".h", ".hh", ".hpp", ".hxx",
+      ".c", ".cc", ".cpp", ".cxx", ".hip", ".rs", ".go", ".java", ".cs", ".lua"};
   for (auto e : kExts) {
     if (ext == e) return true;
   }
@@ -672,9 +677,62 @@ SymImportsExports scan_imports_impl(const std::string& rel_path,
                                     std::string_view content,
                                     const std::vector<SymSymbol>& decls);
 
+bool is_legacy_regex_ext(std::string_view rel_path) {
+  return ends_with(rel_path, ".ts") || ends_with(rel_path, ".tsx") ||
+         ends_with(rel_path, ".js") || ends_with(rel_path, ".py") ||
+         ends_with(rel_path, ".h") || ends_with(rel_path, ".hpp") ||
+         ends_with(rel_path, ".cpp") || ends_with(rel_path, ".hip");
+}
+
+std::shared_ptr<SymFileData> scan_file_data_ts(const std::string& rel_path,
+                                               std::string_view content,
+                                               ts_wb::TsLang tlang,
+                                               const SymIndexOptions& opts,
+                                               Clock::time_point deadline,
+                                               bool has_deadline,
+                                               CancelFlag* cancel,
+                                               bool& timed_out_out) {
+  auto fd = std::make_shared<SymFileData>();
+  fd->path = rel_path;
+  ts_wb::FileAnalysis fa = ts_wb::analyze_source(
+      tlang, content, static_cast<uint32_t>(std::min<size_t>(opts.max_symbols, 2048u)),
+      deadline, has_deadline, cancel);
+  timed_out_out = fa.timed_out;
+  if (!fa.ok) return fd;
+
+  fd->imports = std::move(fa.imports);
+  for (auto& s : fa.symbols) {
+    SymSymbol sym;
+    sym.name = s.name;
+    sym.signature = !s.signature.empty() ? s.signature : (s.kind + " " + s.name);
+    sym.path = rel_path;
+    sym.line = s.line;
+    sym.kind = s.kind;
+    fd->symbols.push_back(std::move(sym));
+    for (const auto& callee : s.calls) {
+      if (fd->refs.size() >= opts.max_refs_per_file) break;
+      SymRef r;
+      r.name = callee;
+      r.path = rel_path;
+      r.line = s.line;
+      r.snippet = s.name + "() -> " + callee + "()";
+      fd->refs.push_back(std::move(r));
+    }
+  }
+  fd->import_keys = compute_import_keys(rel_path, fd->imports);
+  return fd;
+}
+
 std::shared_ptr<SymFileData> scan_file_data(const std::string& rel_path,
                                             std::string_view content,
                                             const SymIndexOptions& opts) {
+  if (!is_legacy_regex_ext(rel_path)) {
+    const ts_wb::TsLang tlang = ts_wb::lang_from_path(rel_path);
+    if (tlang != ts_wb::TsLang::Unknown) {
+      bool dummy_to = false;
+      return scan_file_data_ts(rel_path, content, tlang, opts, {}, false, nullptr, dummy_to);
+    }
+  }
   auto fd = std::make_shared<SymFileData>();
   fd->path = rel_path;
   fd->symbols = SymCoprocessor::scan_source(rel_path, content);
@@ -1496,16 +1554,31 @@ SymImportsExports SymCoprocessor::scan_imports(const std::string& rel_path,
 }
 
 SymCoprocessor::SymCoprocessor(std::string workspace_root, SymIndexOptions opts)
-    : root_(std::move(workspace_root)), opts_(opts) {
-  std::error_code ec;
-  fs::path r(root_);
-  const fs::path canon = fs::weakly_canonical(r, ec);
-  if (!ec) root_ = canon.string();
+    : root_(std::move(workspace_root)),
+      opts_(opts),
+      sigs_(std::make_unique<sym_detail::CuratedSigTable>()) {
+  if (!root_.empty()) {
+    std::error_code ec;
+    fs::path r(root_);
+    const fs::path canon = fs::weakly_canonical(r, ec);
+    if (!ec) root_ = canon.string();
+    const fs::path sig_path = fs::path(root_) / "symbols.sig";
+    if (fs::is_regular_file(sig_path, ec) && !ec) {
+      sigs_->load_file(sig_path.string());
+    }
+  }
   auto empty = std::make_shared<SymSnapshot>();
-  empty->generation = 0;
+  empty->generation = root_.empty() ? 1u : 0u;
   empty->root = root_;
   empty->bulk = std::make_shared<SymBulkIndex>();
   snapshot_ = std::move(empty);
+}
+
+SymCoprocessor::~SymCoprocessor() = default;
+
+size_t SymCoprocessor::load_sig_file(const std::string& path) {
+  std::lock_guard<std::mutex> wlk(writer_mu_);
+  return sigs_ ? sigs_->load_file(path) : 0;
 }
 
 bool SymCoprocessor::reindex() {
@@ -1799,17 +1872,81 @@ bool SymCoprocessor::reindex_file(std::string_view rel_path) {
 
 CoResult SymCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) {
   auto snap = snapshot();
-  if (!snap || snap->generation == 0) {
+  if (!snap || (snap->generation == 0 && req.inline_files.empty())) {
     return CoResult::fail(ErrorCode::InvalidQuery);
   }
   if (req.snapshot_gen != 0 && req.snapshot_gen != snap->generation) {
     return CoResult::fail(ErrorCode::InvalidQuery);
   }
-  const std::string& q = req.query;
+  // Normalize space-separated forms (`sig foo`, `find foo`, `callers foo`, `imports foo`, `file foo`)
+  // into canonical colon-separated commands while preserving existing `cmd:arg` queries.
+  std::string q = trim(req.query);
   if (q.empty()) return CoResult::fail(ErrorCode::InvalidQuery);
+  {
+    static constexpr std::string_view kCmds[] = {
+        "sig", "file", "tests", "find", "callers", "refs", "fields", "imports"};
+    for (std::string_view cmd : kCmds) {
+      if (q.size() > cmd.size() + 1 && starts_with(q, cmd) &&
+          std::isspace(static_cast<unsigned char>(q[cmd.size()]))) {
+        q = std::string(cmd) + ":" + trim(std::string_view(q).substr(cmd.size() + 1));
+        break;
+      }
+    }
+  }
 
   auto cancelled = [&] {
     return cancel_flag.load(std::memory_order_acquire);
+  };
+
+  // OMNI-ONLY (Gate G4.0): Request-scoped fenced code block auto-indexing with
+  // strict 5 ms parse budget (zero TTFT stall; marks status="PARTIAL" if capped).
+  bool inline_partial = req.inline_files_truncated;
+  if (!req.inline_files.empty()) {
+    auto merged = std::make_shared<SymSnapshot>(*snap);
+    const Clock::time_point inline_deadline = Clock::now() + std::chrono::milliseconds(5);
+    for (const auto& inf : req.inline_files) {
+      if (cancelled()) return CoResult::fail(ErrorCode::Cancelled);
+      if (Clock::now() >= inline_deadline) {
+        inline_partial = true;
+        break;
+      }
+      if (inf.path.empty() || inf.content.empty()) continue;
+      ts_wb::TsLang tlang = ts_wb::lang_from_name(inf.lang);
+      if (tlang == ts_wb::TsLang::Unknown) tlang = ts_wb::lang_from_path(inf.path);
+      if (tlang != ts_wb::TsLang::Unknown) {
+        bool to = false;
+        auto fdata = scan_file_data_ts(inf.path, inf.content, tlang, opts_,
+                                       inline_deadline, true, &cancel_flag, to);
+        if (to) {
+          inline_partial = true;
+          if (!fdata->symbols.empty() || !fdata->imports.empty()) {
+            merged->overrides[inf.path] = std::move(fdata);
+          }
+          break;
+        }
+        merged->overrides[inf.path] = std::move(fdata);
+      } else if (is_legacy_regex_ext(inf.path)) {
+        merged->overrides[inf.path] = scan_file_data(inf.path, inf.content, opts_);
+      }
+    }
+    rebuild_overlay_indices(*merged);
+    snap = std::move(merged);
+  }
+
+  auto finish_ok = [&](std::string payload, bool empty_hit = false,
+                       bool warn_sig = false) -> CoResult {
+    CoResult res = CoResult::ok(std::move(payload));
+    res.has_cos_meta = true;
+    if (empty_hit) {
+      res.cos_status = COS_STATUS_EMPTY;
+      res.cos_code = COS_CODE_UNKNOWN;
+      res.cos_severity = inline_partial ? COS_SEVERITY_WARN : COS_SEVERITY_INFO;
+    } else {
+      res.cos_status = inline_partial ? COS_STATUS_PARTIAL : COS_STATUS_OK;
+      res.cos_code = COS_CODE_EXACT;
+      res.cos_severity = (warn_sig || inline_partial) ? COS_SEVERITY_WARN : COS_SEVERITY_INFO;
+    }
+    return res;
   };
 
   const CoProcessorLimits lim = limits();
@@ -1875,19 +2012,33 @@ CoResult SymCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) 
         hits.push_back(&s);
       }
     }
-    if (hits.empty()) return CoResult::ok("(no match)");
+    if (hits.empty()) {
+      // Fallback to curated `symbols.sig` + built-in stdlib signature table.
+      const auto sig_hits = sigs_ ? sigs_->lookup(name) : std::vector<sym_detail::SigRecord>{};
+      if (sig_hits.empty()) return finish_ok("(no match)", /*empty_hit=*/true);
+      bool warn_sig = sig_hits.size() > 1;
+      for (const auto& rec : sig_hits) {
+        if (rec.variadic) warn_sig = true;
+        if (!append_line("sig:" + rec.name + " -> " + rec.signature + " (" + rec.source + ")")) {
+          return CoResult::fail(ErrorCode::LimitExceeded);
+        }
+      }
+      return finish_ok(std::move(out), /*empty_hit=*/false, warn_sig);
+    }
     std::sort(hits.begin(), hits.end(),
               [](const SymSymbol* a, const SymSymbol* b) {
                 return a->path != b->path ? a->path < b->path : a->line < b->line;
               });
+    bool warn_sig = hits.size() > 1;
     for (const SymSymbol* s : hits) {
       if (cancelled()) return CoResult::fail(ErrorCode::Cancelled);
       if (!step_budget()) return CoResult::fail(ErrorCode::Timeout);
+      if (sym_detail::CuratedSigTable::signature_is_variadic(s->signature)) warn_sig = true;
       if (!append_line(sym_line(*s))) {
         return CoResult::fail(ErrorCode::LimitExceeded);
       }
     }
-    return CoResult::ok(std::move(out));
+    return finish_ok(std::move(out), /*empty_hit=*/false, warn_sig);
   }
 
   // 2. file:<rel_path>
@@ -1896,7 +2047,7 @@ CoResult SymCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) 
     if (path.empty()) return CoResult::fail(ErrorCode::InvalidQuery);
     if (!step_budget()) return CoResult::fail(ErrorCode::Timeout);
     auto f = lookup_file_data(path);
-    if (!f) return CoResult::ok("(no match)");
+    if (!f) return finish_ok("(no match)", /*empty_hit=*/true);
     for (const SymSymbol& s : f->symbols) {
       if (cancelled()) return CoResult::fail(ErrorCode::Cancelled);
       if (!step_budget()) return CoResult::fail(ErrorCode::Timeout);
@@ -1905,8 +2056,8 @@ CoResult SymCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) 
         return CoResult::fail(ErrorCode::LimitExceeded);
       }
     }
-    if (out.empty()) return CoResult::ok("(no symbols)");
-    return CoResult::ok(std::move(out));
+    if (out.empty()) return finish_ok("(no symbols)", /*empty_hit=*/true);
+    return finish_ok(std::move(out));
   }
 
   // 3. tests:<rel_path_or_substr>
@@ -1935,7 +2086,7 @@ CoResult SymCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) 
         hits.push_back(&t);
       }
     }
-    if (hits.empty()) return CoResult::ok("(no match)");
+    if (hits.empty()) return finish_ok("(no match)", /*empty_hit=*/true);
     std::sort(hits.begin(), hits.end(),
               [](const SymTestTitle* a, const SymTestTitle* b) {
                 return a->path != b->path ? a->path < b->path : a->line < b->line;
@@ -1947,7 +2098,7 @@ CoResult SymCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) 
         return CoResult::fail(ErrorCode::LimitExceeded);
       }
     }
-    return CoResult::ok(std::move(out));
+    return finish_ok(std::move(out));
   }
 
   // 4. find:<substr> (bounded top-8, deterministic sorted)
@@ -2004,11 +2155,23 @@ CoResult SymCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) 
         if (!append_line(sym_line(*s))) {
           return CoResult::fail(ErrorCode::LimitExceeded);
         }
-        if (++count >= kFindTopK) return CoResult::ok(std::move(out));
+        if (++count >= kFindTopK) return finish_ok(std::move(out));
       }
     }
-    if (out.empty()) return CoResult::ok("(no match)");
-    return CoResult::ok(std::move(out));
+    if (out.empty()) {
+      // Fallback search in curated `symbols.sig` table.
+      const auto sig_hits = sigs_ ? sigs_->search(needle, kFindTopK) : std::vector<sym_detail::SigRecord>{};
+      if (sig_hits.empty()) return finish_ok("(no match)", /*empty_hit=*/true);
+      bool warn_sig = sig_hits.size() > 1;
+      for (const auto& rec : sig_hits) {
+        if (rec.variadic) warn_sig = true;
+        if (!append_line("sig:" + rec.name + " -> " + rec.signature + " (" + rec.source + ")")) {
+          return CoResult::fail(ErrorCode::LimitExceeded);
+        }
+      }
+      return finish_ok(std::move(out), /*empty_hit=*/false, warn_sig);
+    }
+    return finish_ok(std::move(out));
   }
 
   // 5. callers:<name> (alias refs:<name>) — bounded top-K call-sites/refs
@@ -2036,7 +2199,7 @@ CoResult SymCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) 
         hits.push_back(&r);
       }
     }
-    if (hits.empty()) return CoResult::ok("(no match)");
+    if (hits.empty()) return finish_ok("(no match)", /*empty_hit=*/true);
     std::sort(hits.begin(), hits.end(), [](const SymRef* a, const SymRef* b) {
       return a->path != b->path ? a->path < b->path : a->line < b->line;
     });
@@ -2049,7 +2212,7 @@ CoResult SymCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) 
       }
       if (++count >= kCallersTopK) break;
     }
-    return CoResult::ok(std::move(out));
+    return finish_ok(std::move(out));
   }
 
   // 6. fields:<TypeName> — compact {field: type} summary
@@ -2077,7 +2240,7 @@ CoResult SymCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) 
         hits.push_back(&tf);
       }
     }
-    if (hits.empty()) return CoResult::ok("(no match)");
+    if (hits.empty()) return finish_ok("(no match)", /*empty_hit=*/true);
     std::sort(hits.begin(), hits.end(),
               [](const SymTypeFields* a, const SymTypeFields* b) {
                 return a->path != b->path ? a->path < b->path : a->line < b->line;
@@ -2089,7 +2252,7 @@ CoResult SymCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) 
         return CoResult::fail(ErrorCode::LimitExceeded);
       }
     }
-    return CoResult::ok(std::move(out));
+    return finish_ok(std::move(out));
   }
 
   // 7. imports:<rel_path> — compact imports + exports + importers summary
@@ -2098,7 +2261,7 @@ CoResult SymCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) 
     if (path.empty()) return CoResult::fail(ErrorCode::InvalidQuery);
     if (!step_budget()) return CoResult::fail(ErrorCode::Timeout);
     auto f = lookup_file_data(path);
-    if (!f) return CoResult::ok("(no match)");
+    if (!f) return finish_ok("(no match)", /*empty_hit=*/true);
 
     std::vector<std::string> importers;
     const auto keys = target_import_keys(path);
@@ -2134,7 +2297,7 @@ CoResult SymCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) 
         !append_line("importers: " + format_list(importers))) {
       return CoResult::fail(ErrorCode::LimitExceeded);
     }
-    return CoResult::ok(std::move(out));
+    return finish_ok(std::move(out));
   }
 
   return CoResult::fail(ErrorCode::InvalidQuery);

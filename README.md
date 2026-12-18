@@ -69,8 +69,9 @@ Full per-PR attribution, inline Omni fixes, and skipped upstream changes are doc
 7. **RDNA4 `r4dchain` Hang Guard**
    - Fixes the HDP-vs-`write_index` race, enforces slot reuse margin, and uses relaxed polling on all-reduce barriers for rock-solid long-running RDNA4 chained execution.
 
-8. **Lossless Smart Auto-Defaults & Opt-Out Switches ([`docs/OMNI_DEFAULTS.md`](docs/OMNI_DEFAULTS.md))** *(OMNI-ONLY)*
-   - Automatically enables verified 100%-lossless wins (`<think>`-deferred grammar, Qwen4 serial MTP `d=2 + suffix max=6`, fused DFlash2/HC/AQL/spechub paths) while keeping all lossy/behavioral trade-offs strictly opt-in, logging a scannable `[omni-defaults]` block at startup, exposing path-free `/server_info["resolved_defaults"]`, and supporting per-knob or global `--no-omni-defaults` / `RADIANCE_OMNI_DEFAULTS=0` opt-out.
+8. **Plug-and-Play Smart Auto-Defaults & Bundled Offline Coprocessors ([`docs/PLUG_AND_PLAY_LAUNCH_GUIDE.md`](docs/PLUG_AND_PLAY_LAUNCH_GUIDE.md), [`docs/OMNI_DEFAULTS.md`](docs/OMNI_DEFAULTS.md))** *(OMNI-ONLY)*
+   - **Zero-Config Launch Across `16 GB`, `32 GB`, and `Dual 32 GB`:** Automatically configures multi-turn KV prefix caching (`checkpoint-interval: 512`, `prefix-resume: nearest`, `msg-boundary-ckpt: on`, `checkpoint-draft-window: true`, hardware-aware `prefix-cache-mib`), single-GPU `< 64 GiB` `ngram-placement: ram` for Qwen4, verified `i8` KV on `qwen4exp` (keeping unverified models safely on lossless `bf16`), `.omni` embedded `.hats` + bundled SoftShield auto-discovery, and opt-in `--multilingual-guard auto`. Globally reversible via `omni-defaults: false` / `--no-omni-defaults`.
+   - **Bundled 85-Pack Cross-Linked Offline KB (`38,031` docs, `58,185` edges, 0 GPL/NC/ND) & Zero-Flag MCP/OpenAI Tools:** `cmake --install` and GHCR images automatically bundle `cos_exec_cli`, `radiance-coproc-mcp`, `radiance-omni-proxy`, and all verified offline KB packs + 87 `.skillpack`s (`data/coproc_kb/PROVENANCE_LICENSES.md`). Run `radiance-coproc-mcp` with zero path flags!
 
 ---
 

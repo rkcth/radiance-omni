@@ -46,8 +46,30 @@ private:
     if (c == '*' && pos_ + 1 < s_.size() && s_[pos_ + 1] == '*') {
       kind_ = K::Op; op_ = '^'; text_ = s_.substr(pos_, 2); pos_ += 2; return;
     }
-    if (c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '^') {
+    if (c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '^' || c == '!') {
       kind_ = K::Op; op_ = c; text_ = s_.substr(pos_++, 1); return;
+    }
+    if (c == '0' && pos_ + 2 < s_.size() &&
+        (s_[pos_ + 1] == 'x' || s_[pos_ + 1] == 'X' ||
+         s_[pos_ + 1] == 'b' || s_[pos_ + 1] == 'B' ||
+         s_[pos_ + 1] == 'o' || s_[pos_ + 1] == 'O')) {
+      const size_t start = pos_;
+      const char pfx = static_cast<char>(std::tolower(static_cast<unsigned char>(s_[pos_ + 1])));
+      pos_ += 2;
+      const size_t dstart = pos_;
+      while (pos_ < s_.size()) {
+        const unsigned char d = static_cast<unsigned char>(s_[pos_]);
+        if (pfx == 'x' && std::isxdigit(d)) ++pos_;
+        else if (pfx == 'b' && (d == '0' || d == '1')) ++pos_;
+        else if (pfx == 'o' && d >= '0' && d <= '7') ++pos_;
+        else break;
+      }
+      if (pos_ > dstart) {
+        kind_ = K::Num;
+        text_ = s_.substr(start, pos_ - start);
+        return;
+      }
+      pos_ = start;
     }
     if (std::isdigit(static_cast<unsigned char>(c)) || c == '.') {
       const size_t start = pos_;
@@ -93,6 +115,23 @@ private:
 
   BigRat number() {
     const std::string_view t = text_;
+    if (t.size() > 2 && t[0] == '0' &&
+        (t[1] == 'x' || t[1] == 'X' || t[1] == 'b' || t[1] == 'B' || t[1] == 'o' || t[1] == 'O')) {
+      const char pfx = static_cast<char>(std::tolower(static_cast<unsigned char>(t[1])));
+      const int base = (pfx == 'x') ? 16 : (pfx == 'b' ? 2 : 8);
+      BigInt acc(0);
+      const BigInt b(base);
+      for (size_t k = 2; k < t.size(); ++k) {
+        const char ch = t[k];
+        int dig = -1;
+        if (ch >= '0' && ch <= '9') dig = ch - '0';
+        else if (ch >= 'a' && ch <= 'f') dig = 10 + (ch - 'a');
+        else if (ch >= 'A' && ch <= 'F') dig = 10 + (ch - 'A');
+        if (dig < 0 || dig >= base) math_fail(ErrorCode::InvalidQuery);
+        acc = acc * b + BigInt(dig);
+      }
+      return BigRat(acc);
+    }
     size_t i = 0;
     const size_t is = i;
     while (i < t.size() && std::isdigit(static_cast<unsigned char>(t[i]))) ++i;
@@ -200,6 +239,22 @@ private:
 
   BigRat power(bool& numeric) {
     BigRat base = primary(numeric);
+    while (kind_ == K::Op && op_ == '!') {
+      next();
+      if (!numeric) return BigRat(0);
+      if (!base.is_integer() || base.negative() || base.num().bit_length() > 63) {
+        math_fail(ErrorCode::InvalidQuery);
+      }
+      const uint64_t n = base.num().to_u64();
+      if (n > 100000) math_fail(ErrorCode::LimitExceeded);
+      if (n > 4096) {
+        const double bits =
+            static_cast<double>(n) * std::log2(static_cast<double>(n) / 2.718281828) +
+            0.5 * std::log2(static_cast<double>(n) + 1.0);
+        if (bits > static_cast<double>(kMaxBigIntBits)) math_fail(ErrorCode::LimitExceeded);
+      }
+      base = BigRat(BigInt::fact(n));
+    }
     if (kind_ == K::Op && op_ == '^') {
       next();
       BigRat exp = unary(numeric);
@@ -275,7 +330,7 @@ private:
         }
         return BigRat(lcm(args[0].num(), args[1].num()));
       }
-      if (name == "fact") {
+      if (name == "fact" || name == "factorial") {
         need(1);
         if (!args[0].is_integer() || args[0].negative() ||
             args[0].num().bit_length() > 63) {
@@ -305,6 +360,15 @@ private:
         }
         return BigRat(BigInt::ncr(args[0].num().to_u64(),
                                   args[1].num().to_u64()));
+      }
+      if (name == "pow") {
+        need(2);
+        if (!args[1].is_integer()) math_fail(ErrorCode::InvalidQuery);
+        if (args[1].num().bit_length() > 63) math_fail(ErrorCode::LimitExceeded);
+        const bool neg = args[1].num().negative();
+        const uint64_t mag = args[1].num().abs().to_u64();
+        if (mag > 1000000) math_fail(ErrorCode::LimitExceeded);
+        return args[0].pow(neg ? -static_cast<int64_t>(mag) : static_cast<int64_t>(mag));
       }
       if (name == "powmod") {
         need(3);

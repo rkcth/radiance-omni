@@ -198,7 +198,9 @@ int Engine::configure_kv() {
                          "no draft refill", humanb(dwin).c_str(),
                          humanb(ranks_[0]->kv.checkpoint_bytes()).c_str(),
                          flag_changed ? " (--checkpoint-draft-window)" : "");
-            else if (cfg_.checkpoint_draft_window)
+            else if (cfg_.checkpoint_draft_window &&
+                     !(cfg_.given.count("--checkpoint-draft-window") &&
+                       cfg_.given.at("--checkpoint-draft-window").rfind("omni-auto", 0) == 0))
                 RAD_WARN("--checkpoint-draft-window has no effect here: it needs a block drafter with a "
                          "window KV group of its own, speculation on, the prefix cache on and "
                          "--checkpoint-interval above 0");

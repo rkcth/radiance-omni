@@ -4624,4 +4624,48 @@ TEST(leading_newline_json_values_stream_byte_by_byte) {
     }
 }
 
+/* Regression test for bfcl::simple_71 duplicate `<tool_call>` wrapper emission:
+ * duplicate `<tool_call><tool_call>\n<function=...>` or `<tool_call>\n<tool_call>\n<function=...>`
+ * must never leak a dangling `<tool_call>` into `content`, while ordinary prose mentioning
+ * `<tool_call> <tool_call>` without a call remains 100% lossless across all streaming cuts. */
+TEST(duplicate_wrapped_tool_call_opener_does_not_leak_into_content) {
+    RadChatFormat c = qwen_abi();
+    const ChatFormat f = abi_format(&c);
+    const json tools = json::parse(R"([{"type":"function","function":{"name":"generate_sequence",
+      "parameters":{"type":"object","properties":{"n":{"type":"integer"}}}}}])");
+    ReplyOptions ro;
+    ro.tools = &tools;
+    const auto p = parser_of(f, ro);
+    REQUIRE(p != nullptr);
+
+    const std::string call_body =
+        "<function=generate_sequence>\n<parameter=n>\n10\n</parameter>\n</function>\n</tool_call>";
+    const std::vector<std::string> dup_replies = {
+        "I'll generate that sequence for you now.<tool_call><tool_call>\n" + call_body,
+        "I'll generate that sequence for you now.<tool_call>\n<tool_call>\n" + call_body,
+        "I'll generate that sequence for you now.<tool_call>  <tool_call>\n" + call_body,
+        "I'll generate that sequence for you now.<tool_call><tool_call><tool_call>\n" + call_body,
+    };
+    for (const std::string& reply : dup_replies) {
+        bool strict = true;
+        const ReplyMessage m = reply_parse(*p, reply, &strict);
+        CHECK(!strict);
+        CHECK_EQ(m.content, std::string("I'll generate that sequence for you now."));
+        CHECK(m.content.find("<tool_call>") == std::string::npos);
+        REQUIRE_EQ(m.calls.size(), size_t(1));
+        CHECK_EQ(m.calls[0].name, std::string("generate_sequence"));
+        CHECK_EQ(m.calls[0].arguments, std::string("{\"n\":10}"));
+        const std::string err = stream_all(*p, reply);
+        if (!err.empty()) ::radtest::fail(__FILE__, __LINE__, err);
+    }
+
+    /* Prose with repeated `<tool_call>` and no call must remain verbatim and lossless. */
+    const std::string prose = "Write <tool_call> <tool_call> in your prompt.";
+    const ReplyMessage mp = reply_parse(*p, prose);
+    CHECK_EQ(mp.calls.size(), size_t(0));
+    CHECK_EQ(mp.content, prose);
+    const std::string perr = stream_all(*p, prose);
+    if (!perr.empty()) ::radtest::fail(__FILE__, __LINE__, perr);
+}
+
 RAD_TEST_MAIN()

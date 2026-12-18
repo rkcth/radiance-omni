@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Zero-flag launcher for `radiance-omni-proxy`.
+
+OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
+
+OpenAI-compatible `/v1/chat/completions` proxy that automatically attaches the
+offline `omni_*` coprocessor tools (`omni_kb_search`, `omni_kb_get`, `omni_math`,
+`omni_sym`, `omni_lua`) to any local Radiance / OpenAI server with client-tool
+override safety, EOS-in-`<think>` recovery, and multi-turn context hygiene.
+
+Example:
+    radiance-omni-proxy --upstream http://127.0.0.1:8000 --port 8003
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+
+def _find_package_dir() -> Path:
+    here = Path(__file__).resolve().parent
+    # Prefer the installed prefix / sibling source layout over RADIANCE_HOME so a data-dir
+    # environment variable cannot shadow or hijack installed Python code.
+    candidates = [
+        here.parent / "share" / "radiance" / "radiance_coproc_mcp",
+        here / "radiance_coproc_mcp",
+        here.parent / "tools" / "radiance_coproc_mcp",
+    ]
+    rad_home = (os.environ.get("RADIANCE_HOME") or "").strip()
+    if rad_home:
+        candidates.append(Path(rad_home) / "radiance_coproc_mcp")
+    candidates.extend([
+        Path("/opt/radiance/share/radiance/radiance_coproc_mcp"),
+        Path("/usr/local/share/radiance/radiance_coproc_mcp"),
+        Path("/usr/share/radiance/radiance_coproc_mcp"),
+    ])
+    for cand in candidates:
+        if (cand / "omni_tool_proxy.py").is_file():
+            return cand
+    raise SystemExit(
+        "radiance-omni-proxy: could not locate radiance_coproc_mcp package "
+        "(searched relative share/radiance and tools/ directories; set RADIANCE_HOME)."
+    )
+
+
+def main() -> int:
+    pkg_dir = _find_package_dir()
+    sys.path.insert(0, str(pkg_dir))
+    import omni_tool_proxy  # type: ignore[import-not-found]
+
+    return int(omni_tool_proxy.main())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -62,8 +62,9 @@ const Replaced kReplaced[] = {
     { "vv",                "set server.log: trace" },
 #ifdef RAD_OMNI_ONLY
     /* OMNI-ONLY — DO NOT UPSTREAM: YAML uses canonical boolean keys to avoid defaults/models alias conflicts */
-    { "no-omni-defaults",       "set omni-defaults: false" },
-    { "no-defer-think-grammar", "set defer-think-grammar: false" },
+    { "no-omni-defaults",             "set omni-defaults: false" },
+    { "no-defer-think-grammar",       "set defer-think-grammar: false" },
+    { "no-checkpoint-draft-window",   "set checkpoint-draft-window: false" },
 #endif
 };
 
@@ -1317,8 +1318,11 @@ std::string yaml_from_args(int argc, char** argv) {
         }
         const std::string key = a.substr(2);
 #ifdef RAD_OMNI_ONLY
-        if (key == "no-omni-defaults" || key == "no-defer-think-grammar") {
-            const std::string canon = (key == "no-omni-defaults") ? "omni-defaults" : "defer-think-grammar";
+        if (key == "no-omni-defaults" || key == "no-defer-think-grammar" ||
+            key == "no-checkpoint-draft-window") {
+            const std::string canon = (key == "no-omni-defaults") ? "omni-defaults"
+                                    : (key == "no-defer-think-grammar") ? "defer-think-grammar"
+                                    : "checkpoint-draft-window";
             bool already_false = false;
             for (const Kv& e : model)
                 if (e.key == canon && e.vals.size() == 1 && e.vals[0] == "false") {
@@ -1335,7 +1339,7 @@ std::string yaml_from_args(int argc, char** argv) {
         std::string v;
         if (t->second->arg) {
 #ifdef RAD_OMNI_ONLY
-            if (key == "defer-think-grammar" &&
+            if ((key == "defer-think-grammar" || key == "checkpoint-draft-window") &&
                 (i + 1 >= argc || (argv[i + 1] && argv[i + 1][0] == '-'))) {
                 v = "true";
             } else

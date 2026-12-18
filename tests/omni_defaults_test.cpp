@@ -1948,6 +1948,166 @@ TEST(wave2_blackwell_pdl_raw8_and_mlguard_gpu_reflection) {
     }
 }
 
+TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
+    EnvGuard eg("RADIANCE_OMNI_DEFAULTS");
+    eg.unset();
+    const auto empty_env = map_env({});
+    /* 1. Multi-turn KV prefix-cache defaults activate cleanly on >= 48 GiB host RAM + DFlash2 */
+    {
+        omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
+        ctx.host_mem_avail_bytes = 64ll << 30;
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+
+        CHECK_EQ(c.checkpoint_interval, 512);
+        CHECK(!c.prefix_exact);
+        CHECK(c.msg_boundary_ckpt);
+        CHECK(c.checkpoint_draft_window);
+        CHECK_EQ(c.prefix_cache_mib, 4096);
+
+        REQUIRE(rd.find("checkpoint-interval") != nullptr);
+        CHECK_EQ(rd.find("checkpoint-interval")->value, std::string("512"));
+        CHECK_EQ(rd.find("checkpoint-interval")->source, omni::DefaultSource::DefaultOn);
+
+        REQUIRE(rd.find("prefix-resume") != nullptr);
+        CHECK_EQ(rd.find("prefix-resume")->value, std::string("nearest"));
+        CHECK_EQ(rd.find("prefix-resume")->source, omni::DefaultSource::DefaultOn);
+
+        REQUIRE(rd.find("msg-boundary-ckpt") != nullptr);
+        CHECK_EQ(rd.find("msg-boundary-ckpt")->value, std::string("on"));
+        CHECK_EQ(rd.find("msg-boundary-ckpt")->source, omni::DefaultSource::DefaultOn);
+
+        REQUIRE(rd.find("checkpoint-draft-window") != nullptr);
+        CHECK_EQ(rd.find("checkpoint-draft-window")->value, std::string("on"));
+        CHECK_EQ(rd.find("checkpoint-draft-window")->source, omni::DefaultSource::AutoModel);
+
+        REQUIRE(rd.find("prefix-cache-mib") != nullptr);
+        CHECK_EQ(rd.find("prefix-cache-mib")->value, std::string("4096"));
+        CHECK_EQ(rd.find("prefix-cache-mib")->source, omni::DefaultSource::AutoHw);
+    }
+
+    /* 2. Hardware-aware prefix-cache-mib tiering: 24 GiB -> 2048, 16 GiB -> 1024, 12 GiB -> 0 */
+    for (const auto& [ram_gib, want_mib] : std::vector<std::pair<int64_t, int64_t>>{
+             { 64, 4096 }, { 48, 4096 }, { 32, 2048 }, { 24, 2048 }, { 16, 1024 }, { 12, 0 } }) {
+        omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
+        ctx.host_mem_avail_bytes = ram_gib << 30;
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.prefix_cache_mib, want_mib);
+    }
+
+    /* 3. Explicit user opt-outs & overrides ALWAYS win (including YAML checkpoint-draft-window: false) */
+    {
+        omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
+        ctx.host_mem_avail_bytes = 64ll << 30;
+        Config c;
+        REQUIRE_EQ(parse_cli({
+            "--checkpoint-interval", "2048",
+            "--prefix-resume", "exact",
+            "--msg-boundary-ckpt", "off",
+            "--checkpoint-draft-window", "false",
+            "--prefix-cache-mib", "0",
+        }, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+
+        CHECK_EQ(c.checkpoint_interval, 2048);
+        CHECK(c.prefix_exact);
+        CHECK(!c.msg_boundary_ckpt);
+        CHECK(!c.checkpoint_draft_window);
+        CHECK_EQ(c.prefix_cache_mib, 0);
+        CHECK_EQ(rd.find("checkpoint-interval")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd.find("prefix-resume")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd.find("msg-boundary-ckpt")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd.find("checkpoint-draft-window")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd.find("prefix-cache-mib")->source, omni::DefaultSource::OptOut);
+    }
+
+    /* 4. --no-omni-defaults & --deterministic revert all Wave-3 KV prefix defaults cleanly */
+    for (const char* flag : { "--no-omni-defaults", "--deterministic", "--no-prefix-cache" }) {
+        omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
+        ctx.host_mem_avail_bytes = 64ll << 30;
+        Config c;
+        REQUIRE_EQ(parse_cli({ flag }, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+
+        CHECK_EQ(c.checkpoint_interval, 2048);
+        CHECK(c.prefix_exact);
+        CHECK(!c.msg_boundary_ckpt);
+        CHECK(!c.checkpoint_draft_window);
+        CHECK_EQ(c.prefix_cache_mib, 0);
+    }
+
+    /* 5. Single-GPU (< 64 GiB VRAM) Qwen4 auto ngram-placement: ram */
+    {
+        omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
+        ctx.tp = 1;
+        ctx.n_cards = 1;
+        ctx.min_card_vram_bytes = 32ll << 30;
+        ctx.host_mem_avail_bytes = 64ll << 30;
+
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK(c.ngram_placement == TablePlacement::Ram);
+        REQUIRE(rd.find("ngram-placement") != nullptr);
+        CHECK_EQ(rd.find("ngram-placement")->value, std::string("ram"));
+        CHECK_EQ(rd.find("ngram-placement")->source, omni::DefaultSource::AutoHw);
+
+        /* Explicit user override wins */
+        Config c_ovr;
+        REQUIRE_EQ(parse_cli({ "--ngram-placement", "vram" }, &c_ovr), RAD_OK);
+        omni::ResolvedDefaults rd_ovr;
+        omni::resolve_auto_defaults(ctx, &c_ovr, &rd_ovr, empty_env);
+        CHECK(c_ovr.ngram_placement == TablePlacement::Vram);
+        CHECK_EQ(rd_ovr.find("ngram-placement")->source, omni::DefaultSource::UserOverride);
+
+        /* --no-omni-defaults keeps Auto */
+        Config c_off;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &c_off), RAD_OK);
+        omni::ResolvedDefaults rd_off;
+        omni::resolve_auto_defaults(ctx, &c_off, &rd_off, empty_env);
+        CHECK(c_off.ngram_placement == TablePlacement::Auto);
+
+        /* Dual-GPU (TP=2) or >=64 GiB card keeps Auto */
+        omni::AutoPolicyContext tp2 = ctx;
+        tp2.tp = 2;
+        tp2.n_cards = 2;
+        Config c_tp2;
+        REQUIRE_EQ(parse_cli({}, &c_tp2), RAD_OK);
+        omni::ResolvedDefaults rd_tp2;
+        omni::resolve_auto_defaults(tp2, &c_tp2, &rd_tp2, empty_env);
+        CHECK(c_tp2.ngram_placement == TablePlacement::Auto);
+    }
+
+    /* 6. YAML checkpoint-draft-window: false disables auto checkpoint-draft-window */
+    {
+        const std::string yaml =
+            "models:\n"
+            "  q4:\n"
+            "    model: /m/q4.rad\n"
+            "    checkpoint-draft-window: false\n";
+        fleet::FleetConfig fc;
+        REQUIRE_EQ(fleet::parse(yaml, "test.yaml", &fc), RAD_OK);
+        REQUIRE_EQ(fc.models.size(), (size_t)1);
+        CHECK(!fc.models[0].cfg.checkpoint_draft_window);
+        CHECK_EQ(fc.models[0].cfg.given.count("--checkpoint-draft-window"), (size_t)1);
+
+        omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
+        ctx.host_mem_avail_bytes = 64ll << 30;
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &fc.models[0].cfg, &rd, empty_env);
+        CHECK(!fc.models[0].cfg.checkpoint_draft_window);
+        CHECK_EQ(rd.find("checkpoint-draft-window")->source, omni::DefaultSource::OptOut);
+    }
+}
+
 #else  /* !RAD_OMNI_ONLY: verify 100% stock upstream build cleanliness */
 
 TEST(stock_build_without_rad_omni_only_keeps_upstream_defaults) {

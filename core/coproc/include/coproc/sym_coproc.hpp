@@ -17,6 +17,10 @@
 
 namespace coproc {
 
+namespace sym_detail {
+class CuratedSigTable;
+}
+
 struct SymSymbol {
   std::string name;
   std::string signature; // exact line, trimmed
@@ -127,7 +131,10 @@ class SymCoprocessor final : public ICoprocessor {
 public:
   explicit SymCoprocessor(std::string workspace_root,
                           SymIndexOptions opts = {});
-  ~SymCoprocessor() override = default;
+  ~SymCoprocessor() override;
+
+  /// OMNI-ONLY (Gate G4.0): Load additional curated signatures from a `symbols.sig` file.
+  size_t load_sig_file(const std::string& path);
 
   std::string tag() const override { return "sym"; }
   PermissionClass permission() const override {
@@ -187,6 +194,7 @@ private:
   mutable std::mutex snap_mu_;   // brief lock for shared_ptr publication/copy
   uint64_t next_gen_ = 1;        // guarded by writer_mu_
   std::shared_ptr<const SymSnapshot> snapshot_; // guarded by snap_mu_
+  std::unique_ptr<sym_detail::CuratedSigTable> sigs_;
 };
 
 } // namespace coproc

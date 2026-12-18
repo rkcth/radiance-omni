@@ -1,5 +1,7 @@
 #include "test_common.hpp"
 
+#include <coproc/cos_bus_abi_v1.h>
+#include <coproc/inline_extract.hpp>
 #include <coproc/sym_coproc.hpp>
 
 #include <atomic>
@@ -832,4 +834,114 @@ TEST(sym_lookup_and_reindex_file_latency_under_1ms) {
   std::printf("  measured <sym> reindex_file: %.3f us/update (400 files, %zu symbols)\n",
               reindex_us, sym.snapshot()->total_symbols);
   CHECK(reindex_us < kMaxReindexUs);
+}
+
+TEST(sym_g40_treesitter_multilang_sigs_and_inline_fenced_blocks) {
+  // 1. Multi-language workspace indexing (Rust, Go, Java, Lua) via vendored tree-sitter
+  Fixture f("g40_polyglot");
+  f.write("src/lib.rs",
+          "use std::collections::HashMap;\n"
+          "pub struct Cache { size: usize }\n"
+          "pub fn compute_hash(x: u64) -> u64 { x.wrapping_mul(31) }\n"
+          "pub fn lookup(k: u64) -> u64 { compute_hash(k) }\n");
+  f.write("cmd/main.go",
+          "package main\n"
+          "import \"fmt\"\n"
+          "func Greet(name string) { fmt.Println(name) }\n");
+  f.write("symbols.sig",
+          "rust|custom_exact|pub fn custom_exact(a: u32) -> u32\n"
+          "c|custom_var|int custom_var(const char *fmt, ...)\n");
+
+  SymCoprocessor sym(f.root.string());
+  CHECK(sym.reindex());
+  CancelFlag cancel{false};
+
+  CoRequest req;
+  req.query = "sig:compute_hash";
+  auto r_rs = sym.execute(req, cancel);
+  CHECK_EQ(r_rs.error, ErrorCode::Ok);
+  CHECK(r_rs.payload.find("compute_hash") != std::string::npos);
+  CHECK(r_rs.payload.find("src/lib.rs") != std::string::npos);
+  CHECK_EQ(r_rs.cos_status, static_cast<uint32_t>(COS_STATUS_OK));
+  CHECK_EQ(r_rs.cos_severity, static_cast<uint32_t>(COS_SEVERITY_INFO));
+
+  req.query = "callers:compute_hash";
+  auto r_call = sym.execute(req, cancel);
+  CHECK_EQ(r_call.error, ErrorCode::Ok);
+  CHECK(r_call.payload.find("lookup() -> compute_hash()") != std::string::npos);
+
+  req.query = "imports:src/lib.rs";
+  auto r_imp = sym.execute(req, cancel);
+  CHECK_EQ(r_imp.error, ErrorCode::Ok);
+  CHECK(r_imp.payload.find("HashMap") != std::string::npos);
+
+  req.query = "sig:Greet";
+  auto r_go = sym.execute(req, cancel);
+  CHECK_EQ(r_go.error, ErrorCode::Ok);
+  CHECK(r_go.payload.find("cmd/main.go") != std::string::npos);
+
+  // 2. Curated symbols.sig: exact vs variadic/overloaded WARN vs UNKNOWN
+  req.query = "sig:custom_exact";
+  auto r_exact = sym.execute(req, cancel);
+  CHECK_EQ(r_exact.error, ErrorCode::Ok);
+  CHECK(r_exact.payload.find("pub fn custom_exact") != std::string::npos);
+  CHECK_EQ(r_exact.cos_severity, static_cast<uint32_t>(COS_SEVERITY_INFO));
+
+  req.query = "sig:custom_var";
+  auto r_var = sym.execute(req, cancel);
+  CHECK_EQ(r_var.error, ErrorCode::Ok);
+  CHECK_EQ(r_var.cos_severity, static_cast<uint32_t>(COS_SEVERITY_WARN));
+
+  req.query = "sig:std::stoi"; // built-in overloaded
+  auto r_ovl = sym.execute(req, cancel);
+  CHECK_EQ(r_ovl.error, ErrorCode::Ok);
+  CHECK_EQ(r_ovl.cos_severity, static_cast<uint32_t>(COS_SEVERITY_WARN));
+
+  req.query = "sig:completely_nonexistent_api_xyz";
+  auto r_unk = sym.execute(req, cancel);
+  CHECK_EQ(r_unk.error, ErrorCode::Ok);
+  CHECK_EQ(r_unk.cos_status, static_cast<uint32_t>(COS_STATUS_EMPTY));
+  CHECK_EQ(r_unk.cos_code, static_cast<uint32_t>(COS_CODE_UNKNOWN));
+
+  // 3. Zero-TTFT fenced code-block auto-indexing into workspace-less <sym> + PARTIAL cap
+  const std::string prompt =
+      "Please inspect this Rust file:\n"
+      "```rust:src/engine.rs\n"
+      "pub fn step_token(id: u32) -> u32 { helper(id) }\n"
+      "fn helper(x: u32) -> u32 { x + 1 }\n"
+      "```\n";
+  InlineExtractResult ext;
+  extract_fenced_blocks_into(prompt, ext);
+  CHECK_EQ(ext.files.size(), 1u);
+  CHECK(!ext.truncated);
+  CHECK_EQ(ext.files[0].path, std::string("src/engine.rs"));
+  CHECK_EQ(ext.files[0].lang, std::string("rust"));
+
+  SymCoprocessor inline_sym(""); // no workspace root!
+  CoRequest ireq;
+  ireq.inline_files = ext.files;
+  ireq.query = "sig step_token";
+  auto r_in = inline_sym.execute(ireq, cancel);
+  CHECK_EQ(r_in.error, ErrorCode::Ok);
+  CHECK(r_in.payload.find("src/engine.rs") != std::string::npos);
+  CHECK_EQ(r_in.cos_status, static_cast<uint32_t>(COS_STATUS_OK));
+
+  // Truncation cap -> status="PARTIAL", severity="WARN"
+  InlineExtractLimits tight;
+  tight.max_files = 1;
+  InlineExtractResult ext_cap;
+  extract_fenced_blocks_into(
+      "```py:a.py\ndef f(): return 1\n```\n```py:b.py\ndef g(): return 2\n```\n",
+      ext_cap, tight);
+  CHECK(ext_cap.truncated);
+  CHECK_EQ(ext_cap.files.size(), 1u);
+
+  CoRequest ireq_part;
+  ireq_part.inline_files = ext_cap.files;
+  ireq_part.inline_files_truncated = ext_cap.truncated;
+  ireq_part.query = "sig:f";
+  auto r_part = inline_sym.execute(ireq_part, cancel);
+  CHECK_EQ(r_part.error, ErrorCode::Ok);
+  CHECK_EQ(r_part.cos_status, static_cast<uint32_t>(COS_STATUS_PARTIAL));
+  CHECK_EQ(r_part.cos_severity, static_cast<uint32_t>(COS_SEVERITY_WARN));
 }

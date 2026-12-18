@@ -738,8 +738,11 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
                        humanb(kv_floor).c_str());
         return false;
     };
+    const bool ngram_is_omni_auto =
+        cfg_.given.count("--ngram-placement") &&
+        cfg_.given.at("--ngram-placement").rfind("omni-auto", 0) == 0;
     if (ngram_bytes == 0) {
-        if (ng != TablePlacement::Auto)
+        if (ng != TablePlacement::Auto && !ngram_is_omni_auto)
             RAD_WARN("--ngram-placement %s: this model has no n-gram table, so there is nothing to "
                      "place", table_placement_name(ng));
         ng = TablePlacement::Disk;
@@ -772,11 +775,31 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             !card && lockable_room(need, still, host_margin_bytes(), !ngram_device, &ram_why);
         if (ng == TablePlacement::Ram) {
             if (!room) {
-                RAD_ERR("--ngram-placement ram: the n-gram table (%s) cannot be held in memory as "
-                        "%s: %s", humanb(ngram_bytes).c_str(), copy, ram_why.c_str());
-                return RAD_E_NOMEM;
+                if (ngram_is_omni_auto) {
+                    if (ngram_device && card_holds(&card_why)) {
+                        ng = TablePlacement::Vram;
+                        ng_why = fmt("omni-auto ram fallback to vram (%s does not fit: %s)",
+                                     copy, ram_why.c_str());
+                    } else if (ngram_host) {
+                        ng = TablePlacement::Disk;
+                        ng_why = fmt("omni-auto ram fallback to disk (%s does not fit: %s)",
+                                     copy, ram_why.c_str());
+                    } else {
+                        RAD_ERR("--ngram-placement ram (omni-auto): the n-gram table (%s) has "
+                                "nowhere to go: %s; %s does not fit (%s)",
+                                humanb(ngram_bytes).c_str(), card_why.c_str(), copy, ram_why.c_str());
+                        return RAD_E_NOMEM;
+                    }
+                } else {
+                    RAD_ERR("--ngram-placement ram: the n-gram table (%s) cannot be held in memory as "
+                            "%s: %s", humanb(ngram_bytes).c_str(), copy, ram_why.c_str());
+                    return RAD_E_NOMEM;
+                }
+            } else {
+                ng_why = ngram_is_omni_auto
+                             ? std::string("omni-auto (single-GPU < 64 GiB VRAM)")
+                             : (share_note.empty() ? std::string("as asked") : "as asked, as " + share_note);
             }
-            ng_why = share_note.empty() ? std::string("as asked") : "as asked, as " + share_note;
         } else if (card) {
             ng = TablePlacement::Vram;
             ng_why = "the card holds it beside the other weights and a KV pool for one "
@@ -2794,8 +2817,33 @@ int Engine::declare() {
      * Loaded before rad_tools_declare so declare_sampler enables Builder::set_keep_logits_hidden
      * and allocates dedicated top-K/logit-bias staging only when enabled (0% overhead when off). */
     if (!cfg_.multilingual_guard.empty()) {
+        std::string mg_path = cfg_.multilingual_guard;
+#ifdef RAD_OMNI_ONLY
+        /* OMNI-ONLY — DO NOT UPSTREAM: opt-in `--multilingual-guard auto` resolves the bundled
+         * Qwen4-35B-A3B guard binary from $RADIANCE_HOME/vectors without needing a full path. */
+        if (mg_path == "auto") {
+            if (meta_.arch_id && std::strcmp(meta_.arch_id, "qwen4exp") == 0 &&
+                meta_.n_embd == 2048 && meta_.n_layers == 40) {
+                const std::string cand =
+                    rad_home_file(cfg_.radiance_home, "vectors/qwen4_multilingual_guard_v2b_real.bin");
+                struct stat st_mg {};
+                if (stat(cand.c_str(), &st_mg) == 0 && S_ISREG(st_mg.st_mode) && st_mg.st_size > 0) {
+                    mg_path = cand;
+                } else {
+                    RAD_ERR("--multilingual-guard auto: bundled guard not found at '%s'", cand.c_str());
+                    return RAD_E_IO;
+                }
+            } else {
+                RAD_ERR("--multilingual-guard auto: no bundled guard for model '%s' (n_embd=%lld, n_layers=%lld); "
+                        "pass an explicit .bin path",
+                        meta_.arch_id ? meta_.arch_id : "(unknown)",
+                        (long long)meta_.n_embd, (long long)meta_.n_layers);
+                return RAD_E_INVAL;
+            }
+        }
+#endif
         std::string mg_why;
-        const int mg_st = mguard_.load(cfg_.multilingual_guard, &mg_why);
+        const int mg_st = mguard_.load(mg_path, &mg_why);
         if (mg_st < 0) {
             RAD_ERR("--multilingual-guard: %s", mg_why.c_str());
             return mg_st;
@@ -2804,7 +2852,7 @@ int Engine::declare() {
             (int64_t)mguard_.n_vocab() != meta_.n_vocab) {
             RAD_ERR("--multilingual-guard '%s': dimension mismatch (artifact d_model=%d n_vocab=%d, "
                     "model n_embd=%lld n_vocab=%lld)",
-                    cfg_.multilingual_guard.c_str(), mguard_.d_model(), mguard_.n_vocab(),
+                    mg_path.c_str(), mguard_.d_model(), mguard_.n_vocab(),
                     (long long)meta_.n_embd, (long long)meta_.n_vocab);
             mguard_.clear();
             return RAD_E_INVAL;
@@ -2817,24 +2865,25 @@ int Engine::declare() {
         RAD_INFO("multilingual guard: %s (%s, K=%d groups, D=%d, V=%d, U=%d classes; "
                  "header tau_on=%.2f tau_off=%.2f width=%.2f ema=%.2f margin=[%.1f,%.1f] "
                  "p_nat=%.2f top_k=%d prompt_prior=%d)",
-                 cfg_.multilingual_guard.c_str(), humanb((int64_t)mguard_.file_bytes()).c_str(),
+                 mg_path.c_str(), humanb((int64_t)mguard_.file_bytes()).c_str(),
                  mguard_.n_groups(), mguard_.d_model(), mguard_.n_vocab(), mguard_.n_classes(),
                  (double)mguard_cfg_.tau_on, (double)mguard_cfg_.tau_off,
                  (double)mguard_cfg_.scale_width, (double)mguard_cfg_.ema_alpha,
                  (double)mguard_cfg_.margin_lo, (double)mguard_cfg_.margin_hi,
                  (double)mguard_cfg_.native_prob_min, mguard_cfg_.top_k,
                  mguard_cfg_.enable_prompt_prior ? 1 : 0);
-        decide("multilingual guard", cfg_.multilingual_guard,
+        decide("multilingual guard", mg_path,
                "opt-in --multilingual-guard (Zero-KL Gated Rank-2 Margin Vocab Guard)");
     }
 
-    /* Opt-in Phase 5 Step 2 Cognitive-State On-Policy Soft-Shield (--cognitive-softshield or
-     * optional .hats cast.cognitive_softshield). Default OFF = 0% overhead, zero allocations.
-     * Passing `--cognitive-softshield off` or `none` explicitly disables any .hats-declared path. */
+    /* Phase 5 Step 2 Cognitive-State On-Policy Soft-Shield (--cognitive-softshield, optional
+     * .hats cast.cognitive_softshield, or OMNI-ONLY bundled auto-discovery for Qwen4-35B-A3B).
+     * Passing `--cognitive-softshield off` or `none` explicitly disables all paths. */
     {
         const bool explicit_off =
             (cfg_.cognitive_softshield == "off" || cfg_.cognitive_softshield == "none");
-        std::string ss_path = explicit_off ? std::string() : cfg_.cognitive_softshield;
+        const bool explicit_auto = (cfg_.cognitive_softshield == "auto");
+        std::string ss_path = (explicit_off || explicit_auto) ? std::string() : cfg_.cognitive_softshield;
         if (!explicit_off && ss_path.empty() && cvec_.has_cast() &&
             !cvec_.cast_cognitive_softshield_path.empty()) {
             const std::string& rel = cvec_.cast_cognitive_softshield_path;
@@ -2847,6 +2896,47 @@ int Engine::declare() {
                               : rel;
             }
         }
+#ifdef RAD_OMNI_ONLY
+        /* OMNI-ONLY — DO NOT UPSTREAM: Auto-discover bundled Qwen4-35B-A3B SoftShield when
+         * CAST .hats is active and omni-defaults is enabled (never in deterministic/KLD/calib/
+         * capture mode), or when explicitly requested via `--cognitive-softshield auto`. */
+        {
+            const char* cap_env = std::getenv("RADIANCE_CVEC_CAPTURE_FILE");
+            const bool cvec_capture = (cap_env && cap_env[0] != '\0');
+            const bool mode_blocks_auto_ss =
+                cfg_.deterministic || cfg_.kld() || cfg_.calib() || cvec_capture;
+            const bool is_qwen4_35b =
+                meta_.arch_id && std::strcmp(meta_.arch_id, "qwen4exp") == 0 &&
+                meta_.n_embd == 2048 && meta_.n_layers == 40;
+            if (!explicit_off && ss_path.empty() && explicit_auto) {
+                if (!is_qwen4_35b) {
+                    RAD_ERR("--cognitive-softshield auto: no bundled soft-shield for model '%s' "
+                            "(n_embd=%lld, n_layers=%lld); pass an explicit .bin path",
+                            meta_.arch_id ? meta_.arch_id : "(unknown)",
+                            (long long)meta_.n_embd, (long long)meta_.n_layers);
+                    return RAD_E_INVAL;
+                }
+                const std::string cand =
+                    rad_home_file(cfg_.radiance_home, "vectors/qwen4_cognitive_softshield_v1.bin");
+                struct stat st_ss {};
+                if (stat(cand.c_str(), &st_ss) == 0 && S_ISREG(st_ss.st_mode) && st_ss.st_size > 0) {
+                    ss_path = cand;
+                } else {
+                    RAD_ERR("--cognitive-softshield auto: bundled soft-shield not found at '%s'",
+                            cand.c_str());
+                    return RAD_E_IO;
+                }
+            } else if (!explicit_off && ss_path.empty() && cvec_.has_cast() &&
+                       cfg_.omni_defaults && !mode_blocks_auto_ss && is_qwen4_35b) {
+                const std::string cand =
+                    rad_home_file(cfg_.radiance_home, "vectors/qwen4_cognitive_softshield_v1.bin");
+                struct stat st_ss {};
+                if (stat(cand.c_str(), &st_ss) == 0 && S_ISREG(st_ss.st_mode) && st_ss.st_size > 0) {
+                    ss_path = cand;
+                }
+            }
+        }
+#endif
         if (!ss_path.empty()) {
             std::string ss_why;
             const int ss_st = softshield_.load(ss_path, &ss_why);
@@ -3492,7 +3582,8 @@ int Engine::declare() {
     {
         const bool ss_active =
             softshield_.loaded() && softshield_tap_rt_[kSoftShieldTapRtBound] != 0;
-        const bool ss_from_hats = ss_active && cfg_.cognitive_softshield.empty();
+        const bool ss_from_hats =
+            ss_active && (cfg_.cognitive_softshield.empty() || cfg_.cognitive_softshield == "auto");
         rad::omni::refresh_post_declare_defaults(
             cfg_, ss_active, ss_from_hats,
             loop_breaker_mode_name(loop_breaker_mode_),

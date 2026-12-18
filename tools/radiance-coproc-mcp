@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Zero-flag launcher for `radiance-coproc-mcp`.
+
+OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
+
+Automatically locates the installed `radiance_coproc_mcp` package, `cos_exec_cli`,
+`coproc_kb/`, and `skillpacks/` relative to this binary (or `RADIANCE_HOME` /
+`RADIANCE_KB_PATH` / `/opt/radiance` / `/usr/local`), so users simply run:
+
+    radiance-coproc-mcp
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+
+def _find_package_dir() -> Path:
+    here = Path(__file__).resolve().parent
+    # Prefer the installed prefix / sibling source layout over RADIANCE_HOME so a data-dir
+    # environment variable cannot shadow or hijack installed Python code.
+    candidates = [
+        here.parent / "share" / "radiance" / "radiance_coproc_mcp",
+        here / "radiance_coproc_mcp",
+        here.parent / "tools" / "radiance_coproc_mcp",
+    ]
+    rad_home = (os.environ.get("RADIANCE_HOME") or "").strip()
+    if rad_home:
+        candidates.append(Path(rad_home) / "radiance_coproc_mcp")
+    candidates.extend([
+        Path("/opt/radiance/share/radiance/radiance_coproc_mcp"),
+        Path("/usr/local/share/radiance/radiance_coproc_mcp"),
+        Path("/usr/share/radiance/radiance_coproc_mcp"),
+    ])
+    for cand in candidates:
+        if (cand / "mcp_server.py").is_file():
+            return cand
+    raise SystemExit(
+        "radiance-coproc-mcp: could not locate radiance_coproc_mcp package "
+        "(searched relative share/radiance and tools/ directories; set RADIANCE_HOME)."
+    )
+
+
+def main() -> int:
+    pkg_dir = _find_package_dir()
+    sys.path.insert(0, str(pkg_dir))
+    import mcp_server  # type: ignore[import-not-found]
+
+    return int(mcp_server.main())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

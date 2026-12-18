@@ -151,6 +151,8 @@ RUN set -e; \
       if echo "$out" | grep -q 'not found'; then echo "$f: $out" >&2; exit 1; fi; \
     done; \
     /opt/radiance/bin/radiance --help > /dev/null; \
+    /opt/radiance/bin/cos_exec_cli --help > /dev/null; \
+    [ -d /opt/radiance/share/radiance/coproc_kb/en ] && [ -d /opt/radiance/share/radiance/skillpacks ]; \
     /opt/radiance/bin/bw_selftest --catalogue-only /opt/radiance/share/radiance/kernels/libbw.so > /dev/null; \
     /usr/bin/curl --version > /dev/null; \
     /usr/bin/jq --version > /dev/null

@@ -52,6 +52,14 @@ struct Token {
   TokenOrigin origin = TokenOrigin::ModelSampled;
 };
 
+/// OMNI-ONLY (Gate G4.0): Request-scoped fenced code block extracted from incoming
+/// `/v1/chat/completions` user messages for zero-TTFT `<sym>` / `<verify lang="diff">`.
+struct InlineFile {
+  std::string path;    // e.g. "src/foo.rs" or "inline_1.py"
+  std::string lang;    // normalized language tag (e.g. "rust", "cpp", "py")
+  std::string content; // raw source text (capped per-file & per-request)
+};
+
 /// Immutable input passed to a co-processor. The query is the canonical,
 /// already-trimmed body of the tag.
 struct CoRequest {
@@ -61,12 +69,24 @@ struct CoRequest {
   std::string engine_version;
   uint64_t snapshot_gen = 0; // pinned index generation for index-backed engines
   uint64_t deterministic_budget = 0; // engine-specific operation budget
+  std::vector<std::string> skillpacks; // OMNI-ONLY: optional mounted skillpack IDs (e.g. {"rust","cpp23"})
+  std::string session_id;    // OMNI-ONLY: per-turn session key (for persistent <math> env)
+  std::vector<InlineFile> inline_files; // OMNI-ONLY: request-scoped fenced code blocks
+  bool inline_files_truncated = false;  // OMNI-ONLY: true if extraction hit file/byte cap
 };
 
 struct CoResult {
   ErrorCode error = ErrorCode::Ok;
   std::string payload; // canonical visible payload; valid iff error == Ok
   bool deterministic = true;
+
+  // Optional structured cos_bus_abi_v1 metadata (defaults derive from `error`).
+  bool has_cos_meta = false;
+  uint32_t cos_status = 0;   // CosStatus
+  uint32_t cos_code = 0;     // CosCode
+  uint32_t cos_severity = 0; // CosSeverity
+  int32_t cos_hits = -1;     // >= 0 emits hits="N"
+  std::string cos_pack;      // non-empty emits pack="..."
 
   static CoResult ok(std::string p) {
     CoResult r;
