@@ -2012,7 +2012,10 @@ int Engine::declare() {
         actx.device_backend = (be_name && *be_name) ? be_name : "unknown";
         const std::vector<int> cards = rank_devices();
         actx.n_cards = (int)cards.size();
+        constexpr int64_t kMiB = 1ll << 20;
         int64_t min_vram = 0;
+        int64_t min_free_vram = -1;
+        int vram_co_resident = -1;
         for (int dev : cards) {
             RadDeviceProps dp{};
             if (rad_dev_props(dev, &dp) < 0) continue;
@@ -2021,10 +2024,53 @@ int Engine::declare() {
             }
             if (dp.vram_bytes > 0 && (min_vram == 0 || dp.vram_bytes < min_vram))
                 min_vram = dp.vram_bytes;
+            /* Live claimable VRAM on this card after co-resident models & configured headroom. */
+            if (dp.vram_bytes > 0) {
+                const int64_t live_free =
+                    (dp.vram_free >= 0 && dp.vram_free <= dp.vram_bytes)
+                        ? dp.vram_free
+                        : dp.vram_bytes;
+                /* Evaluate co-residency per card against that same card's raw live_free (BEFORE
+                 * subtracting gpu_headroom_mib so solo 16 GB desktop GPUs aren't misclassified,
+                 * and heterogeneous multi-GPU rigs don't mix min(vram) with min(free)). */
+                const int64_t three_quarters = dp.vram_bytes - dp.vram_bytes / 4;
+                const bool card_shared =
+                    (live_free < three_quarters) ||
+                    (cfg_.vram_claim > 0 && cfg_.vram_claim < three_quarters);
+                if (vram_co_resident < 0) vram_co_resident = 0;
+                if (card_shared) vram_co_resident = 1;
+                const auto hit = cfg_.card_headroom_mib.find(dev);
+                const int64_t headroom =
+                    (hit != cfg_.card_headroom_mib.end() ? hit->second : cfg_.gpu_headroom_mib) * kMiB;
+                int64_t claimable = std::max<int64_t>(0, live_free - std::max<int64_t>(0, headroom));
+                if (cfg_.vram_claim > 0 && claimable > cfg_.vram_claim)
+                    claimable = cfg_.vram_claim;
+                if (min_free_vram < 0 || claimable < min_free_vram)
+                    min_free_vram = claimable;
+            }
         }
         actx.min_card_vram_bytes = min_vram;
+        actx.min_card_free_vram_bytes = min_free_vram;
+        actx.vram_co_resident = vram_co_resident;
+        actx.fleet_managed = (broker_ != nullptr);
         const int64_t host_avail = meminfo_bytes("MemAvailable");
         actx.host_mem_avail_bytes = host_avail > 0 ? host_avail : 0;
+        /* Live usable host RAM: clamp MemAvailable to any tighter cgroup limit, then subtract
+         * OS/fleet host_margin_bytes() and already-configured host pools so co-resident models
+         * never overshoot shared host memory. */
+        bool have_host_room = (host_avail >= 0);
+        int64_t host_room = actx.host_mem_avail_bytes;
+        memory_cgroups([&](const std::string&, int64_t room) {
+            if (room >= 0) {
+                if (!have_host_room || room < host_room) host_room = room;
+                have_host_room = true;
+            }
+            return true;
+        });
+        const int64_t host_reserved =
+            host_margin_bytes() + (int64_t)std::max(1, cfg_.tp) * cfg_.host_pool_total_mib() * kMiB;
+        actx.host_mem_usable_bytes =
+            have_host_room ? ((host_room > host_reserved) ? (host_room - host_reserved) : 0) : -1;
 
         auto has_device_op = [&](const char* op_name, const char* row_substr = nullptr) -> bool {
             if (!reg_) return false;

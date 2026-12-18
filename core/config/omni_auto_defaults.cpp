@@ -1830,14 +1830,37 @@ void resolve_lossy_and_optin_guardrails(const AutoPolicyContext& ctx,
     }
 }
 
+/* ---- Dynamic Live-Headroom Hardware Helpers (Solo + Multi-Model Co-Residency) ---- */
+int64_t effective_card_vram_bytes(const AutoPolicyContext& ctx) {
+    if (ctx.min_card_free_vram_bytes >= 0) return ctx.min_card_free_vram_bytes;
+    return ctx.min_card_vram_bytes;
+}
+
+int64_t effective_host_ram_bytes(const AutoPolicyContext& ctx) {
+    if (ctx.host_mem_usable_bytes >= 0) return ctx.host_mem_usable_bytes;
+    return ctx.host_mem_avail_bytes;
+}
+
+/* True when live occupancy on any target card indicates another co-resident model or explicit
+ * sharing cap (evaluated per-card against raw dp.vram_free in Engine::declare(), or inferred
+ * from min_card_free_vram_bytes < 75% of min_card_vram_bytes when unprobed in unit tests). */
+bool is_co_resident_vram(const AutoPolicyContext& ctx) {
+    if (ctx.vram_co_resident >= 0) return ctx.vram_co_resident != 0;
+    return ctx.min_card_vram_bytes > 0 && ctx.min_card_free_vram_bytes >= 0 &&
+           ctx.min_card_free_vram_bytes < (ctx.min_card_vram_bytes - ctx.min_card_vram_bytes / 4);
+}
+
 /* ---- Wave-3 Rule: Lossless Multi-Turn KV Prefix-Cache & Hardware-Aware Tier Defaults ----
  * OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
- * When omni-defaults is active (and not in deterministic / KLD / calib / capture / --no-prefix-cache mode):
+ * Dynamically adapts from live available VRAM + usable System RAM (never hardcoded to a
+ * filename or fixed hardware tier), scaling cleanly whether running solo on 16 GB / 32 GB /
+ * 2x 32 GB OR co-resident with a secondary model under the multi-model Fleet broker:
  *   - checkpoint-interval: 512 (4x finer linear-state snapshot granularity than stock 2048)
  *   - prefix-resume: nearest (resumes from deepest snapshot instead of cold-chunk grid)
  *   - msg-boundary-ckpt: on (pins checkpoints at chat message boundaries for multi-turn branching)
- *   - checkpoint-draft-window: on when a block drafter (DFlash2) is active and host RAM >= 8 GiB
- *   - prefix-cache-mib: hardware-aware host tier (>=48 GiB -> 4096, >=24 GiB -> 2048, >=16 GiB -> 1024, else 0)
+ *   - checkpoint-draft-window: on when a block drafter (DFlash2) is active and usable RAM >= 8 GiB
+ *   - prefix-cache-mib: dynamically sized from usable System RAM (and halved/capped when
+ *     co-resident or fleet-managed so sibling models always retain host headroom)
  * Every setting honors explicit user CLI/YAML overrides and --no-omni-defaults cleanly. */
 void resolve_kv_prefix_defaults(const AutoPolicyContext& ctx,
                                 bool master_disabled,
@@ -1847,6 +1870,8 @@ void resolve_kv_prefix_defaults(const AutoPolicyContext& ctx,
     const bool mode_blocks =
         cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture || !cfg->prefix_cache;
     const bool policy_active = !master_disabled && !mode_blocks;
+    const int64_t usable_ram = effective_host_ram_bytes(ctx);
+    const bool co_resident = ctx.fleet_managed || is_co_resident_vram(ctx);
 
     /* 1. checkpoint-interval (base: 2048 -> omni: 512) */
     {
@@ -1973,7 +1998,7 @@ void resolve_kv_prefix_defaults(const AutoPolicyContext& ctx,
         out->entries.push_back(std::move(e));
     }
 
-    /* 4. checkpoint-draft-window (auto-on when block drafter active & host RAM >= 8 GiB) */
+    /* 4. checkpoint-draft-window (auto-on when block drafter active & usable host RAM >= 8 GiB) */
     {
         constexpr int64_t kMinHostRamBytes = 8ll << 30;
         const int eff_spec = (cfg->kld() || cfg->calib() || cvec_capture)
@@ -1982,7 +2007,7 @@ void resolve_kv_prefix_defaults(const AutoPolicyContext& ctx,
                                         ? cfg->n_spec
                                         : (ctx.probe.draft_depth > 0 ? ctx.probe.draft_depth : 0));
         const bool eligible = ctx.has_dflash2 && eff_spec > 0 && cfg->checkpoint_interval > 0 &&
-                              ctx.host_mem_avail_bytes >= kMinHostRamBytes;
+                              usable_ram >= kMinHostRamBytes;
         const bool user_pos = has_user_flag(*cfg, "--checkpoint-draft-window");
         const bool user_no  = has_user_flag(*cfg, "--no-checkpoint-draft-window");
         const bool user_set = user_pos || user_no;
@@ -2026,13 +2051,22 @@ void resolve_kv_prefix_defaults(const AutoPolicyContext& ctx,
         }
     }
 
-    /* 5. prefix-cache-mib (hardware-aware host tier: >=48G -> 4096, >=24G -> 2048, >=16G -> 1024, else 0) */
+    /* 5. prefix-cache-mib (dynamically sized from usable host RAM after headroom & fleet co-residency:
+     * Solo:        >=48 GiB -> 4096, >=24 GiB -> 2048, >=16 GiB -> 1024, >=10 GiB -> 512, else 0.
+     * Co-resident: >=48 GiB -> 2048, >=24 GiB -> 1024, >=16 GiB -> 512,  else 0.) */
     {
         int64_t auto_mib = 0;
         if (cfg->kv_resident == 0) {
-            if      (ctx.host_mem_avail_bytes >= (48ll << 30)) auto_mib = 4096;
-            else if (ctx.host_mem_avail_bytes >= (24ll << 30)) auto_mib = 2048;
-            else if (ctx.host_mem_avail_bytes >= (16ll << 30)) auto_mib = 1024;
+            if (co_resident) {
+                if      (usable_ram >= (48ll << 30)) auto_mib = 2048;
+                else if (usable_ram >= (24ll << 30)) auto_mib = 1024;
+                else if (usable_ram >= (16ll << 30)) auto_mib = 512;
+            } else {
+                if      (usable_ram >= (48ll << 30)) auto_mib = 4096;
+                else if (usable_ram >= (24ll << 30)) auto_mib = 2048;
+                else if (usable_ram >= (16ll << 30)) auto_mib = 1024;
+                else if (usable_ram >= (10ll << 30)) auto_mib = 512;
+            }
         }
         const bool user_set = has_user_flag(*cfg, "--prefix-cache-mib");
         if (auto_mib > 0 || user_set) {
@@ -2058,7 +2092,9 @@ void resolve_kv_prefix_defaults(const AutoPolicyContext& ctx,
                 cfg->given["--prefix-cache-mib"] = "omni-auto (hw-ram)";
                 e.value             = std::to_string(auto_mib);
                 e.source            = DefaultSource::AutoHw;
-                e.reason            = "hardware-aware host KV prefix-cache tier sized from available system RAM";
+                e.reason            = co_resident
+                                          ? "co-resident/fleet-aware host KV prefix-cache tier sized from usable system RAM"
+                                          : "hardware-aware host KV prefix-cache tier sized from usable system RAM";
                 e.changed_from_base = true;
             } else if (master_disabled && auto_mib > 0 && !mode_blocks) {
                 e.value             = "0";
@@ -2076,23 +2112,35 @@ void resolve_kv_prefix_defaults(const AutoPolicyContext& ctx,
     }
 }
 
-/* ---- Wave-3 Rule: Single-GPU Hardware-Tier N-Gram Table Placement ----
+/* ---- Wave-3 Rule: Dynamic Available-VRAM N-Gram Table Placement ----
  * OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
- * On single-GPU rigs with < 64 GiB VRAM (16 GB & 32 GB consumer/workstation GPUs), placing
- * Qwen4-35B-A3B's large n-gram table in pinned host RAM preserves precious VRAM for MoE
- * experts and KV cache so 16 GB and 32 GB cards run out-of-the-box with zero manual flags. */
+ * Driven strictly by LIVE claimable VRAM + usable System RAM (never hardcoded to
+ * filenames or fixed tiers), so the exact same .omni file adapts automatically whether running:
+ *   - Solo on 16 GB, 24 GB, or 32 GB (tp=1, claimable VRAM < 48 GiB -> ram),
+ *   - Solo on 64 GB / 80 GB / 96 GB (tp=1, claimable VRAM >= 48 GiB -> auto),
+ *   - Co-resident sharing a 32 GB or 64 GB GPU with a secondary model (claimable < 48 GiB -> ram),
+ *   - On GPU 0 of a 2x 32 GB box alongside a secondary model on GPU 1 (tp=1 -> ram), or
+ *   - Multi-GPU (tp >= 2) when per-card claimable VRAM < 20 GiB (e.g. 2x 16 GB or co-resident
+ *     2x 32 GB) -> ram, while solo 2x 24 GB / 2x 32 GB (>= 20 GiB/card claimable) keeps auto. */
 void resolve_ngram_placement(const AutoPolicyContext& ctx,
                              bool master_disabled,
                              Config* cfg,
                              ResolvedDefaults* out) {
-    constexpr int64_t kVramCeilingBytes   = 64ll << 30;
-    constexpr int64_t kMinHostRamForNgram = 12ll << 30;
+    constexpr int64_t kSingleCardVramCeiling = 48ll << 30;
+    constexpr int64_t kMultiCardVramCeiling  = 20ll << 30;
+    constexpr int64_t kMinHostRamForNgram    = 12ll << 30;
+    const int64_t eff_vram = effective_card_vram_bytes(ctx);
+    const int64_t eff_ram  = effective_host_ram_bytes(ctx);
+    const bool single_card = (ctx.tp == 1 && ctx.n_cards <= 1);
+    const bool has_vram_info = (ctx.min_card_vram_bytes > 0 || ctx.min_card_free_vram_bytes >= 0);
+    const bool vram_constrained =
+        has_vram_info &&
+        (single_card ? (eff_vram < kSingleCardVramCeiling)
+                     : (eff_vram < kMultiCardVramCeiling));
     const bool eligible =
         (ctx.model_arch == "qwen4exp") &&
-        (ctx.tp == 1 && ctx.n_cards <= 1) &&
-        (ctx.min_card_vram_bytes > 0) &&
-        (ctx.min_card_vram_bytes < kVramCeilingBytes) &&
-        (ctx.host_mem_avail_bytes >= kMinHostRamForNgram);
+        vram_constrained &&
+        (eff_ram >= kMinHostRamForNgram);
     const bool user_set = has_user_flag(*cfg, "--ngram-placement");
     if (!eligible && !user_set) return;
 
@@ -2114,7 +2162,7 @@ void resolve_ngram_placement(const AutoPolicyContext& ctx,
         e.value = name_of(cfg->ngram_placement);
         if (!master_disabled && eligible && cfg->ngram_placement == TablePlacement::Ram) {
             e.source = DefaultSource::LegacyOptinIgnored;
-            e.reason = "matches single-GPU (<64 GiB VRAM) Qwen4 auto ram placement";
+            e.reason = "matches dynamic available-VRAM Qwen4 auto ram placement";
         } else if (!master_disabled && eligible && cfg->ngram_placement == TablePlacement::Auto) {
             e.source = DefaultSource::OptOut;
             e.reason = "explicitly reverted to stock --ngram-placement auto";
@@ -2128,7 +2176,9 @@ void resolve_ngram_placement(const AutoPolicyContext& ctx,
         cfg->given["--ngram-placement"] = "omni-auto (hw-tier)";
         e.value             = "ram";
         e.source            = DefaultSource::AutoHw;
-        e.reason            = "single-GPU VRAM < 64 GiB: keeps n-gram table in pinned host RAM to preserve VRAM for experts & KV";
+        e.reason            = single_card
+                                  ? "claimable card VRAM < 48 GiB: keeps n-gram table in pinned host RAM to preserve VRAM for experts & KV"
+                                  : "per-card claimable VRAM < 20 GiB (multi-GPU/co-resident): keeps replicated n-gram table in host RAM";
         e.changed_from_base = true;
     } else {
         e.value             = name_of(cfg->ngram_placement);
@@ -2379,16 +2429,19 @@ std::vector<std::string> ResolvedDefaults::format_startup_lines() const {
         char hw[256];
         const int cards = ctx.n_cards > 0 ? ctx.n_cards : ctx.tp;
         const double vram_gib = (double)ctx.min_card_vram_bytes / (1024.0 * 1024.0 * 1024.0);
-        const double host_gib = (double)ctx.host_mem_avail_bytes / (1024.0 * 1024.0 * 1024.0);
+        const double free_gib = (double)effective_card_vram_bytes(ctx) / (1024.0 * 1024.0 * 1024.0);
+        const double host_gib = (double)effective_host_ram_bytes(ctx) / (1024.0 * 1024.0 * 1024.0);
         if (ctx.min_card_vram_bytes > 0) {
             std::snprintf(hw, sizeof hw,
-                          "[omni-defaults]   hardware : %s x%d (%.2f GiB/card, TP=%d, P2P=%s, host_avail=%.1f GiB)",
-                          ctx.gpu_arch.c_str(), cards, vram_gib, ctx.tp,
-                          ctx.p2p_ok ? "on" : "off", host_gib);
+                          "[omni-defaults]   hardware : %s x%d (%.2f GiB/card, free=%.2f GiB, TP=%d, P2P=%s, host_usable=%.1f GiB%s)",
+                          ctx.gpu_arch.c_str(), cards, vram_gib, free_gib, ctx.tp,
+                          ctx.p2p_ok ? "on" : "off", host_gib,
+                          ctx.fleet_managed ? ", fleet" : "");
         } else {
             std::snprintf(hw, sizeof hw,
-                          "[omni-defaults]   hardware : %s (%s, TP=%d, host_avail=%.1f GiB)",
-                          ctx.gpu_arch.c_str(), ctx.device_backend.c_str(), ctx.tp, host_gib);
+                          "[omni-defaults]   hardware : %s (%s, TP=%d, host_usable=%.1f GiB%s)",
+                          ctx.gpu_arch.c_str(), ctx.device_backend.c_str(), ctx.tp, host_gib,
+                          ctx.fleet_managed ? ", fleet" : "");
         }
         lines.emplace_back(hw);
     }
@@ -2503,9 +2556,17 @@ std::string ResolvedDefaults::to_json() const {
     c["device_backend"]    = ctx.device_backend;
     c["tp"]                = ctx.tp;
     c["p2p"]               = ctx.p2p_ok;
-    c["min_card_vram_mib"] = ctx.min_card_vram_bytes > 0
-                                 ? (ctx.min_card_vram_bytes >> 20)
-                                 : (int64_t)0;
+    c["min_card_vram_mib"]      = ctx.min_card_vram_bytes > 0
+                                      ? (ctx.min_card_vram_bytes >> 20)
+                                      : (int64_t)0;
+    c["min_card_free_vram_mib"] = effective_card_vram_bytes(ctx) > 0
+                                      ? (effective_card_vram_bytes(ctx) >> 20)
+                                      : (int64_t)0;
+    c["host_mem_usable_mib"]    = effective_host_ram_bytes(ctx) > 0
+                                      ? (effective_host_ram_bytes(ctx) >> 20)
+                                      : (int64_t)0;
+    c["vram_co_resident"]       = is_co_resident_vram(ctx);
+    c["fleet_managed"]          = ctx.fleet_managed;
     c["model_arch"]        = ctx.model_arch;
     c["drafter"]           = drafter_kind_only(ctx);
     c["container_kind"]    = ctx.container_kind;

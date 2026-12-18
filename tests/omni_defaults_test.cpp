@@ -1988,11 +1988,12 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         CHECK_EQ(rd.find("prefix-cache-mib")->source, omni::DefaultSource::AutoHw);
     }
 
-    /* 2. Hardware-aware prefix-cache-mib tiering: 24 GiB -> 2048, 16 GiB -> 1024, 12 GiB -> 0 */
+    /* 2. Hardware-aware solo prefix-cache-mib tiering: 48G -> 4096, 24G -> 2048, 16G -> 1024, 10G -> 512, 8G -> 0 */
     for (const auto& [ram_gib, want_mib] : std::vector<std::pair<int64_t, int64_t>>{
-             { 64, 4096 }, { 48, 4096 }, { 32, 2048 }, { 24, 2048 }, { 16, 1024 }, { 12, 0 } }) {
+             { 64, 4096 }, { 48, 4096 }, { 32, 2048 }, { 24, 2048 }, { 16, 1024 }, { 12, 512 }, { 8, 0 } }) {
         omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
         ctx.host_mem_avail_bytes = ram_gib << 30;
+        ctx.host_mem_usable_bytes = ram_gib << 30;
         Config c;
         REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
         omni::ResolvedDefaults rd;
@@ -2075,15 +2076,137 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         omni::resolve_auto_defaults(ctx, &c_off, &rd_off, empty_env);
         CHECK(c_off.ngram_placement == TablePlacement::Auto);
 
-        /* Dual-GPU (TP=2) or >=64 GiB card keeps Auto */
+        /* Solo Dual-GPU (TP=2, 21 GiB/card claimable >= 20 GiB, e.g. 2x24 GB or 2x32 GB) keeps Auto */
         omni::AutoPolicyContext tp2 = ctx;
         tp2.tp = 2;
         tp2.n_cards = 2;
+        tp2.min_card_vram_bytes = 24ll << 30;
+        tp2.min_card_free_vram_bytes = 21ll << 30;
+        tp2.vram_co_resident = 0;
         Config c_tp2;
         REQUIRE_EQ(parse_cli({}, &c_tp2), RAD_OK);
         omni::ResolvedDefaults rd_tp2;
         omni::resolve_auto_defaults(tp2, &c_tp2, &rd_tp2, empty_env);
         CHECK(c_tp2.ngram_placement == TablePlacement::Auto);
+
+        /* Solo 64 GiB single-GPU with ~60 GiB claimable (after driver/headroom) stays Auto */
+        omni::AutoPolicyContext solo64 = ctx;
+        solo64.min_card_vram_bytes = 64ll << 30;
+        solo64.min_card_free_vram_bytes = 60ll << 30;
+        solo64.vram_co_resident = 0;
+        solo64.host_mem_usable_bytes = 48ll << 30;
+        Config c_solo64;
+        REQUIRE_EQ(parse_cli({}, &c_solo64), RAD_OK);
+        omni::ResolvedDefaults rd_solo64;
+        omni::resolve_auto_defaults(solo64, &c_solo64, &rd_solo64, empty_env);
+        CHECK(c_solo64.ngram_placement == TablePlacement::Auto);
+        CHECK_EQ(c_solo64.prefix_cache_mib, 4096);
+
+        /* Solo 16 GiB desktop GPU with 11.5 GiB post-headroom claimable (raw free >= 75%,
+         * vram_co_resident=0) keeps full solo prefix_cache_mib (no false co-resident halving) */
+        omni::AutoPolicyContext solo16 = ctx;
+        solo16.min_card_vram_bytes = 16ll << 30;
+        solo16.min_card_free_vram_bytes = (11ll << 30) + (512ll << 20);
+        solo16.vram_co_resident = 0;
+        solo16.host_mem_usable_bytes = 32ll << 30;
+        Config c_solo16;
+        REQUIRE_EQ(parse_cli({}, &c_solo16), RAD_OK);
+        omni::ResolvedDefaults rd_solo16;
+        omni::resolve_auto_defaults(solo16, &c_solo16, &rd_solo16, empty_env);
+        CHECK(c_solo16.ngram_placement == TablePlacement::Ram);
+        CHECK_EQ(c_solo16.prefix_cache_mib, 2048); /* full solo tier, not halved */
+
+        /* Heterogeneous multi-GPU (32G w/ 16G free + 16G w/ 15G free -> vram_co_resident=1) */
+        omni::AutoPolicyContext hetero = tp2;
+        hetero.min_card_vram_bytes = 16ll << 30;
+        hetero.min_card_free_vram_bytes = 15ll << 30;
+        hetero.vram_co_resident = 1;
+        hetero.host_mem_usable_bytes = 32ll << 30;
+        Config c_hetero;
+        REQUIRE_EQ(parse_cli({}, &c_hetero), RAD_OK);
+        omni::ResolvedDefaults rd_hetero;
+        omni::resolve_auto_defaults(hetero, &c_hetero, &rd_hetero, empty_env);
+        CHECK(c_hetero.ngram_placement == TablePlacement::Ram);
+        CHECK_EQ(c_hetero.prefix_cache_mib, 1024); /* halved from 2048 */
+
+        /* Co-resident Dual-GPU (TP=2, only 18 GiB/card claimable < 20 GiB) promotes ram & halves prefix-cache-mib */
+        omni::AutoPolicyContext tp2_shared = tp2;
+        tp2_shared.min_card_vram_bytes = 32ll << 30;
+        tp2_shared.min_card_free_vram_bytes = 18ll << 30;
+        tp2_shared.vram_co_resident = 1;
+        tp2_shared.host_mem_usable_bytes = 48ll << 30;
+        Config c_tp2_shared;
+        REQUIRE_EQ(parse_cli({}, &c_tp2_shared), RAD_OK);
+        omni::ResolvedDefaults rd_tp2_shared;
+        omni::resolve_auto_defaults(tp2_shared, &c_tp2_shared, &rd_tp2_shared, empty_env);
+        CHECK(c_tp2_shared.ngram_placement == TablePlacement::Ram);
+        CHECK_EQ(c_tp2_shared.prefix_cache_mib, 2048);
+
+        /* Co-resident 16 GB .omni sharing a 32 GB GPU (16 GiB free VRAM, 32 GiB usable RAM) */
+        omni::AutoPolicyContext shared_32g = ctx;
+        shared_32g.min_card_vram_bytes = 32ll << 30;
+        shared_32g.min_card_free_vram_bytes = 16ll << 30;
+        shared_32g.host_mem_avail_bytes = 64ll << 30;
+        shared_32g.host_mem_usable_bytes = 32ll << 30;
+        Config c_sh;
+        REQUIRE_EQ(parse_cli({}, &c_sh), RAD_OK);
+        omni::ResolvedDefaults rd_sh;
+        omni::resolve_auto_defaults(shared_32g, &c_sh, &rd_sh, empty_env);
+        CHECK(c_sh.ngram_placement == TablePlacement::Ram);
+        CHECK_EQ(c_sh.prefix_cache_mib, 1024); /* halved from 2048 for co-residency */
+        CHECK(c_sh.checkpoint_draft_window);
+
+        /* Co-resident GPU 0 on 2x 32 GB Fleet box (fleet_managed=true, 48 GiB usable RAM) */
+        omni::AutoPolicyContext fleet_gpu0 = ctx;
+        fleet_gpu0.fleet_managed = true;
+        fleet_gpu0.min_card_vram_bytes = 32ll << 30;
+        fleet_gpu0.min_card_free_vram_bytes = 30ll << 30;
+        fleet_gpu0.host_mem_usable_bytes = 48ll << 30;
+        Config c_fl;
+        REQUIRE_EQ(parse_cli({}, &c_fl), RAD_OK);
+        omni::ResolvedDefaults rd_fl;
+        omni::resolve_auto_defaults(fleet_gpu0, &c_fl, &rd_fl, empty_env);
+        CHECK(c_fl.ngram_placement == TablePlacement::Ram);
+        CHECK_EQ(c_fl.prefix_cache_mib, 2048);
+        const json j_fl = json::parse(rd_fl.to_json());
+        CHECK_EQ(j_fl["context"].value("fleet_managed", false), true);
+        CHECK_EQ(j_fl["context"].value("min_card_free_vram_mib", 0ll), 30720ll);
+        CHECK_EQ(j_fl["context"].value("host_mem_usable_mib", 0ll), 49152ll);
+
+        /* Tight usable RAM (6 GiB usable despite 64 GiB raw MemAvailable) backs off cleanly */
+        omni::AutoPolicyContext tight = ctx;
+        tight.host_mem_avail_bytes = 64ll << 30;
+        tight.host_mem_usable_bytes = 6ll << 30;
+        Config c_tight;
+        REQUIRE_EQ(parse_cli({}, &c_tight), RAD_OK);
+        omni::ResolvedDefaults rd_tight;
+        omni::resolve_auto_defaults(tight, &c_tight, &rd_tight, empty_env);
+        CHECK_EQ(c_tight.prefix_cache_mib, 0);
+        CHECK(!c_tight.checkpoint_draft_window);
+        CHECK(c_tight.ngram_placement == TablePlacement::Auto);
+
+        /* Measured zero usable RAM / zero free VRAM is NOT treated as unset fallback */
+        omni::AutoPolicyContext zero_ram = ctx;
+        zero_ram.host_mem_avail_bytes = 64ll << 30;
+        zero_ram.host_mem_usable_bytes = 0;
+        Config c_zero_ram;
+        REQUIRE_EQ(parse_cli({}, &c_zero_ram), RAD_OK);
+        omni::ResolvedDefaults rd_zero_ram;
+        omni::resolve_auto_defaults(zero_ram, &c_zero_ram, &rd_zero_ram, empty_env);
+        CHECK_EQ(c_zero_ram.prefix_cache_mib, 0);
+        CHECK(!c_zero_ram.checkpoint_draft_window);
+        CHECK(c_zero_ram.ngram_placement == TablePlacement::Auto);
+
+        omni::AutoPolicyContext zero_vram = ctx;
+        zero_vram.min_card_vram_bytes = 64ll << 30;
+        zero_vram.min_card_free_vram_bytes = 0;
+        zero_vram.host_mem_usable_bytes = 48ll << 30;
+        Config c_zero_vram;
+        REQUIRE_EQ(parse_cli({}, &c_zero_vram), RAD_OK);
+        omni::ResolvedDefaults rd_zero_vram;
+        omni::resolve_auto_defaults(zero_vram, &c_zero_vram, &rd_zero_vram, empty_env);
+        CHECK(c_zero_vram.ngram_placement == TablePlacement::Ram);
+        CHECK_EQ(c_zero_vram.prefix_cache_mib, 2048); /* co-resident halved */
     }
 
     /* 6. YAML checkpoint-draft-window: false disables auto checkpoint-draft-window */

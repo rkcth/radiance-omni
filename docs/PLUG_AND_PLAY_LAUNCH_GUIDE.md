@@ -2,17 +2,27 @@
 
 > **OMNI-ONLY — DO NOT UPSTREAM** (`Omni-Only: true (do not upstream)`)
 
-With **Radiance Omni**'s Wave-3 Plug-and-Play auto-defaults and bundled offline coprocessors, every flagship launch model starts with **1 line and ZERO tuning flags** across **16 GB**, **32 GB**, and **Dual 32 GB** GPUs.
+With **Radiance Omni**'s Wave-3 Plug-and-Play auto-defaults and bundled offline coprocessors, every flagship launch model starts with **1 line and ZERO tuning flags** — and **dynamically adapts from actual live available VRAM and usable System RAM** rather than any hardcoded filename or fixed GPU tier.
+
+---
+
+## One `.omni` File, Any Hardware Layout (Solo OR Multi-Model Co-Resident)
+
+Every hardware auto-default is computed live at load time from **`dp.vram_free`** (actual free VRAM on each assigned card minus `gpu-headroom-mib`/`card-headroom-mib` and `vram_claim`), **usable System RAM** (`MemAvailable` clamped by cgroups minus OS/fleet `host_margin_bytes()` and configured host pools), and **multi-model Fleet broker state**:
+
+- **Solo on `16 GB`, `32 GB`, or `2× 32 GB`:** The exact same `.omni` container scales `prefix-cache-mib` (`4096`/`2048`/`1024`/`512`/`0 MiB`), `checkpoint-draft-window`, `ngram-placement`, and KV headroom automatically.
+- **Co-resident on a shared GPU (e.g., a `16 GB` `.omni` sharing a `32 GB` GPU with a secondary model):** Radiance Omni detects live free VRAM (`< 75%` of total card VRAM) and remaining usable System RAM, keeps `ngram-placement: ram` to protect shared VRAM, halves the auto `prefix-cache-mib` claim so the secondary model keeps full host headroom, and lets `vram_budget` fit KV cleanly with zero YAML tweaks.
+- **Co-resident across cards on a multi-GPU box (e.g., a `32 GB` `.omni` on GPU 0 of a `2× 32 GB` box alongside a secondary model on GPU 1):** Automatically scopes VRAM probing to GPU 0, respects the Fleet broker's `host_margin()` and `vram_budget` grants, scales `prefix-cache-mib` for fleet siblings, and keeps `ngram-placement: ram` on GPU 0 (or even under `TP=2` if per-card claimable VRAM drops below `20 GiB`) — zero manual flags required.
 
 ---
 
 ## What Turns On Automatically (Zero Manual Flags)
 
-1. **Multi-Turn KV Prefix-Cache Acceleration (All Models):**
-   - `checkpoint-interval: 512`, `prefix-resume: nearest`, `msg-boundary-ckpt: on`, `checkpoint-draft-window: true` (when a block drafter like DFlash2 is active & host RAM >= 8 GiB), and hardware-aware `prefix-cache-mib` (`4096` on `>=48 GiB` RAM, `2048` on `>=24 GiB`, `1024` on `>=16 GiB`).
+1. **Dynamic Multi-Turn KV Prefix-Cache Acceleration (All Models):**
+   - `checkpoint-interval: 512`, `prefix-resume: nearest`, `msg-boundary-ckpt: on`, `checkpoint-draft-window: true` (when a block drafter like DFlash2 is active & usable RAM `>= 8 GiB`), and live-RAM-aware `prefix-cache-mib` (solo: `4096` `>=48 GiB`, `2048` `>=24 GiB`, `1024` `>=16 GiB`, `512` `>=10 GiB`; co-resident/fleet: automatically halved & capped at `2048 MiB` to preserve headroom for sibling models).
    - Automatically suppressed in `--deterministic`, KLD, calibration, and capture runs; globally reversible via `omni-defaults: false` / `--no-omni-defaults`.
-2. **Hardware-Tier Sizing & Verified Per-Model Profiles:**
-   - **Single-GPU `< 64 GiB` (`16 GB` & `32 GB`) `Qwen4-35B-A3B`:** Automatically sets `ngram-placement: ram` (keeping VRAM free for MoE experts & KV cache) and verified `kv-cache-dtype: i8` (`+0.000056 nats` True-BF16 KL).
+2. **Dynamic Available-VRAM Sizing & Verified Per-Model Profiles:**
+   - **Live Claimable-VRAM `ngram-placement: ram` (`qwen4exp`):** Automatically engages whenever actual claimable VRAM is `< 48 GiB` on a single card (`16 GB`, `24 GB`, `32 GB`, shared `32 GB`/`64 GB`, or GPU 0 of a `2× 32 GB` box) OR `< 20 GiB/card` on `TP >= 2` (e.g., `2× 16 GB` or co-resident `2× 32 GB`) and usable System RAM is `>= 12 GiB` (while idle solo `64 GB+` and solo `2× 24 GB` / `2× 32 GB` stay `auto`) — with automatic fallback to `vram` → `disk` if host RAM tightens mid-load. Verified `kv-cache-dtype: i8` (`+0.000056 nats` True-BF16 KL) on `qwen4exp`.
    - **All other models (`Qwen3.8-27B`, `Gemma 4`, `Ripple-65B`, `Inkling-2`):** Stay safely on lossless `kv-cache-dtype: bf16` (zero unverified lossy defaults!).
    - **`.omni` Embedded `.hats` & Bundled SoftShield:** Serving a `.omni` container auto-activates its embedded `.hats` profile, and `Qwen4-35B-A3B` with CAST `.hats` automatically discovers the bundled `$RADIANCE_HOME/vectors/qwen4_cognitive_softshield_v1.bin`.
    - **Opt-In Multilingual Guard:** Add `multilingual-guard: auto` (or `--multilingual-guard auto`) on `Qwen4-35B-A3B` to load the bundled `$RADIANCE_HOME/vectors/qwen4_multilingual_guard_v2b_real.bin` (stays OFF by default).

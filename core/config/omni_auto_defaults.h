@@ -93,10 +93,14 @@ struct ResolvedModelProfile {
 struct AutoPolicyContext {
     std::string  gpu_arch;             /* e.g. "gfx1201", "sm_120", "host" */
     std::string  device_backend;       /* from rad::device_backend_name(): "aql", "cuda", "hip", "host" */
-    int          n_cards              = 0; /* actual rank device count (0 => fallback to tp) */
-    int64_t      min_card_vram_bytes  = 0;
-    int64_t      host_mem_avail_bytes = 0;
-    int          tp                   = 1;
+    int          n_cards                  = 0; /* actual rank device count (0 => fallback to tp) */
+    int64_t      min_card_vram_bytes      = 0; /* total physical VRAM of smallest rank card */
+    int64_t      min_card_free_vram_bytes = -1; /* live free/claimable VRAM per card after headroom & co-resident models (< 0 => fallback to min_card_vram_bytes) */
+    int          vram_co_resident         = -1; /* per-card occupancy probe (< 0 => infer from min_card_free/min_card_vram; 0 => solo; 1 => co-resident/capped) */
+    int64_t      host_mem_avail_bytes     = 0; /* raw OS MemAvailable */
+    int64_t      host_mem_usable_bytes    = -1; /* usable host RAM after cgroup/host_margin/fleet headroom & host pools (< 0 => fallback to host_mem_avail_bytes) */
+    bool         fleet_managed            = false; /* true when running inside multi-model Fleet broker */
+    int          tp                       = 1;
     bool         p2p_ok               = false;
 
     std::string  model_arch;           /* meta.arch_id, e.g. "qwen4exp", "inkling2", "gemma4" */
