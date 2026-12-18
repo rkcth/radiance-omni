@@ -384,7 +384,8 @@ TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         "description": (
             "BM25 search across offline primary-source KB packs. Returns ranked doc IDs, titles, and snippets. "
             "Built-in packs are indexed in English — translate non-English queries to English or Latin/scientific "
-            "terms when searching, note country/jurisdiction on law or finance topics, and answer in the user's language."
+            "terms when searching, note country/jurisdiction on law or finance topics, and answer in the user's language. "
+            "Skip for general history, politics, everyday knowledge, or self-contained formatting/text-transformation tasks."
         ),
         "inputSchema": {
             "type": "object",
@@ -456,7 +457,10 @@ TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         "name": "omni_lua",
         "profile": "core",
         "domain": "lua",
-        "description": "Sandboxed deterministic Lua 5.4 VM for enumeration, DP, combinatorics, and data checks.",
+        "description": (
+            "Sandboxed deterministic Lua 5.4 VM for enumeration, DP, combinatorics, and data checks. "
+            "Do NOT call for creative writing or pure formatting/word/letter-count style constraints."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {

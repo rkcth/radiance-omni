@@ -576,6 +576,51 @@ TEST(the_home_key_is_the_models_fingerprint_not_its_architecture_or_name) {
     CHECK_EQ(found, cached);
 }
 
+/* Serving an .omni container with an embedded default HATS section MUST beat loose
+ * $RADIANCE_HOME/vectors/ .{gguf,hats} defaults (preventing legacy shipped .gguf files
+ * from shadowing .omni#hats:auto), while an explicit model-adjacent sidecar still overrides. */
+TEST(omni_embedded_hats_beats_loose_home_gguf_while_sidecar_still_wins) {
+    const std::string dir = radtest::tmpdir() + "/omni-prec";
+    const std::string home = dir + "/home";
+    std::filesystem::create_directories(home + "/vectors");
+
+    const std::string omni_model = dir + "/qwen3.8-next-flash-iqr-v4-v2.omni";
+    const std::string loose_gguf =
+        home + "/vectors/qwen3.8-flash-next-qwen4exp-2560-48-control-vector.gguf";
+    make_vector(2560, 48).write(loose_gguf);
+
+    /* Without embedded HATS, loose $RADIANCE_HOME/vectors/ .gguf is discovered as fallback. */
+    std::string found, tried;
+    bool use_omni = true;
+    CHECK_OK(rad::control_vector_discover(omni_model, "qwen4exp", home,
+                                          &found, &tried, 2560, 48, {},
+                                          /*omni_has_default_hats=*/false, &use_omni));
+    CHECK_EQ(found, loose_gguf);
+    CHECK(!use_omni);
+
+    /* With embedded .omni#hats:auto, embedded HATS beats shadowing loose .gguf (and loose .hats)! */
+    const std::string loose_hats =
+        home + "/vectors/qwen3.8-flash-next-qwen4exp-2560-48-control-vector.hats";
+    make_vector(2560, 48).write(loose_hats);
+    use_omni = false;
+    CHECK_OK(rad::control_vector_discover(omni_model, "qwen4exp", home,
+                                          &found, &tried, 2560, 48, {},
+                                          /*omni_has_default_hats=*/true, &use_omni));
+    CHECK(found.empty());
+    CHECK(use_omni);
+    CHECK(tried.find(omni_model + "#hats") != std::string::npos);
+
+    /* Explicit model-adjacent sidecar beside the .omni file STILL wins over embedded HATS. */
+    const std::string explicit_sidecar = dir + "/qwen3.8-next-flash-iqr-v4-v2.hats";
+    make_vector(2560, 48).write(explicit_sidecar);
+    use_omni = true;
+    CHECK_OK(rad::control_vector_discover(omni_model, "qwen4exp", home,
+                                          &found, &tried, 2560, 48, {},
+                                          /*omni_has_default_hats=*/true, &use_omni));
+    CHECK_EQ(found, explicit_sidecar);
+    CHECK(!use_omni);
+}
+
 /* The range is the package's, and it must lie inside the container. Twenty directions fit a
  * 32-layer model; a JSON naming 4..40 does not. */
 TEST(a_layer_range_past_the_model_is_refused) {

@@ -2579,12 +2579,14 @@ int Engine::declare() {
         }
         const std::string arch = meta_.arch_id ? meta_.arch_id : "";
         std::string proj_path, tried;
+        bool prefer_omni_cv = false;
         (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home, &proj_path, &tried,
-                                       meta_.n_embd, meta_.n_layers);
+                                       meta_.n_embd, meta_.n_layers, {},
+                                       omni_def_hats != nullptr, &prefer_omni_cv);
         ControlVector omni_cv;
         bool use_omni_cv = false;
         std::string why;
-        if (proj_path.empty() && omni_def_hats) {
+        if (prefer_omni_cv && omni_def_hats) {
             std::vector<uint8_t> hbytes;
             if (omni_->read_section_bytes(*omni_def_hats, &hbytes, /*verify_sha256=*/true, &why) != RAD_OK) {
                 RAD_ERR("omni: embedded HATS '%s': %s", omni_def_hats->name.c_str(), why.c_str());

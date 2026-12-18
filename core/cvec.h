@@ -1076,11 +1076,20 @@ std::string control_vector_sidecar_path(const std::string& model_path);
  * the shipped home is searched for regular files ending
  * `<arch>-<n_embd>-<n_layers>-control-vector.{hats,gguf}` (with `.hats` preferred over `.gguf`
  * per home directory) — optionally with a model name prefix for human browsing. A dimension of
- * 0 or less produces no home candidate. *tried receives the candidates for boot logs. */
+ * 0 or less produces no home candidate. *tried receives the candidates for boot logs.
+ *
+ * Precedence when `omni_has_default_hats` is true (serving an `.omni` container with an
+ * embedded default HATS section):
+ *   1. Explicit model-adjacent sidecars beside `model_path` (`<stem>.hats`,
+ *      `<stem>.control-vector.gguf`, `<dir>/control-vector.{hats,gguf}`) still win.
+ *   2. Embedded `.omni#hats:<default>` (`*found = ""`, `*use_omni_embedded = true`) ALWAYS
+ *      takes precedence over loose `$RADIANCE_HOME/vectors/` `.{hats,gguf}` / `extra_dir`. */
 int control_vector_discover(const std::string& model_path, const std::string& arch,
                             const std::string& radiance_home, std::string* found,
                             std::string* tried, int64_t n_embd, int64_t n_layers,
-                            const std::string& extra_dir = std::string());
+                            const std::string& extra_dir = std::string(),
+                            bool omni_has_default_hats = false,
+                            bool* use_omni_embedded = nullptr);
 
 /* Build the ABI view for one rank. `dir_device` is that rank's [n_layers, n_embd] f32 copy;
  * `cast_dev`, when non-null and `cv.has_cast()`, attaches the CAST router & expert device pointers. */

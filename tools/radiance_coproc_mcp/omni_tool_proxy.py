@@ -208,14 +208,28 @@ def make_handler(
 
             messages = req_json.get("messages") or []
             model = req_json.get("model") or "default"
-            temperature = float(req_json.get("temperature", 0.0))
+            raw_temp = req_json.get("temperature")
+            temperature = None if raw_temp is None else float(raw_temp)
             max_tokens = req_json.get("max_tokens")
             client_tools = req_json.get("tools") or None
             tool_choice = req_json.get("tool_choice")
 
             extra_body: Dict[str, Any] = {}
-            for k in ("seed", "top_p", "skillpacks", "coproc", "presence_penalty", "frequency_penalty", "preserve_thinking"):
-                if k in req_json:
+            for k in (
+                "seed",
+                "top_p",
+                "top_k",
+                "min_p",
+                "skillpacks",
+                "coproc",
+                "presence_penalty",
+                "frequency_penalty",
+                "repetition_penalty",
+                "preserve_thinking",
+                "stop",
+                "chat_template_kwargs",
+            ):
+                if k in req_json and req_json[k] is not None:
                     extra_body[k] = req_json[k]
 
             t0 = time.perf_counter()

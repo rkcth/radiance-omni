@@ -225,12 +225,15 @@ bool extract_unit_probe_vec(const float* src, int64_t ps_cnt, int64_t n_embd,
 int control_vector_discover(const std::string& model_path, const std::string& arch,
                             const std::string& radiance_home, std::string* found,
                             std::string* tried, int64_t n_embd, int64_t n_layers,
-                            const std::string& extra_dir) {
+                            const std::string& extra_dir,
+                            bool omni_has_default_hats,
+                            bool* use_omni_embedded) {
     if (!found) return RAD_E_INVAL;
     found->clear();
     if (tried) tried->clear();
+    if (use_omni_embedded) *use_omni_embedded = false;
 
-    std::vector<std::string> cand;
+    std::vector<std::string> sidecar_cand;
     const size_t slash = model_path.find_last_of("/\\");
     const std::string dir = slash == std::string::npos ? std::string(".") : model_path.substr(0, slash);
     if (!model_path.empty()) {
@@ -238,13 +241,34 @@ int control_vector_discover(const std::string& model_path, const std::string& ar
         const size_t dot = model_path.find_last_of('.');
         const bool has_ext = dot != std::string::npos && (slash == std::string::npos || dot > slash);
         const std::string stem = has_ext ? model_path.substr(0, dot) : model_path;
-        cand.push_back(stem + ".hats");
-        cand.push_back(control_vector_sidecar_path(model_path));
+        sidecar_cand.push_back(stem + ".hats");
+        sidecar_cand.push_back(control_vector_sidecar_path(model_path));
         /* One file for a directory of containers: each quant of the family shares the directions,
          * since the file names the architecture and its width, not the quantisation. */
-        cand.push_back(dir + "/control-vector.hats");
-        cand.push_back(dir + "/control-vector.gguf");
+        sidecar_cand.push_back(dir + "/control-vector.hats");
+        sidecar_cand.push_back(dir + "/control-vector.gguf");
     }
+    for (const std::string& p : sidecar_cand) {
+        if (tried) {
+            if (!tried->empty()) *tried += ", ";
+            *tried += p;
+        }
+        if (file_present(p)) { *found = p; return RAD_OK; }
+    }
+
+    /* An embedded .omni default HATS section ALWAYS takes precedence over loose
+     * $RADIANCE_HOME/vectors/ .{hats,gguf} defaults (while an explicit model-adjacent sidecar
+     * checked above still overrides it). */
+    if (omni_has_default_hats) {
+        if (tried && !model_path.empty()) {
+            if (!tried->empty()) *tried += ", ";
+            *tried += model_path + "#hats";
+        }
+        if (use_omni_embedded) *use_omni_embedded = true;
+        return RAD_OK;
+    }
+
+    std::vector<std::string> cand;
     /* Shipped defaults are keyed by structural identity (<arch>-<n_embd>-<n_layers>) from the
      * container header, never by model filename. Within each scanned vector directory, prefer
      * .hats over .gguf, sorted lexicographically so an empty file falls through cleanly. */

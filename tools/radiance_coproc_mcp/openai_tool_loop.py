@@ -294,7 +294,8 @@ CORE5_SCOPED_V3_DESCRIPTIONS: Dict[str, str] = {
         "multi-hop docs. Built-in packs are indexed in English — translate non-English queries "
         "to English or Latin/scientific terms when searching, note country/jurisdiction on law "
         "or finance topics, and answer in the user's language. Skip for conceptual meta-questions "
-        "about chat/prompt syntax, casual chat, creative writing, opinions, or trivial self-contained tasks."
+        "about chat/prompt syntax, casual chat, creative writing, opinions, general history, "
+        "politics, everyday knowledge, or self-contained formatting/text-transformation tasks."
     ),
     "omni_kb_get": (
         "Fetch full offline reference doc(s) by exact doc_id (or batch doc_ids up to 6) with "
@@ -314,7 +315,8 @@ CORE5_SCOPED_V3_DESCRIPTIONS: Dict[str, str] = {
     "omni_lua": (
         "Lua 5.4 sandbox: math, string, table, utf8, bit32, io.write, tohex/fromhex; no "
         "files/network/os. Use for enumeration, DP, combinatorics, algorithm prototyping, or "
-        "exact programmatic verification; skip trivial arithmetic or ordinary prose."
+        "exact programmatic verification; skip trivial arithmetic or ordinary prose. "
+        "Do NOT call for creative writing or pure formatting/word/letter-count style constraints."
     ),
 }
 
@@ -525,7 +527,7 @@ def chat_completions_request(
     tools: Optional[Sequence[Dict[str, Any]]] = None,
     tool_choice: Optional[Any] = None,
     api_key: Optional[str] = None,
-    temperature: float = 0.0,
+    temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
     timeout: float = 120.0,
     extra_body: Optional[Dict[str, Any]] = None,
@@ -536,8 +538,9 @@ def chat_completions_request(
     payload: Dict[str, Any] = {
         "model": model,
         "messages": list(messages),
-        "temperature": temperature,
     }
+    if temperature is not None:
+        payload["temperature"] = temperature
     if max_tokens is not None:
         payload["max_tokens"] = int(max_tokens)
     if tools:
@@ -710,7 +713,7 @@ def run_with_omni_tools(
     client_tools_exclusive: bool = False,
     domain_overrides: Optional[Iterable[str]] = None,
     max_tool_rounds: int = 8,
-    temperature: float = 0.0,
+    temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
     api_key: Optional[str] = None,
     timeout: float = 120.0,
@@ -787,7 +790,7 @@ def run_with_omni_tools(
 
     t0 = time.perf_counter()
     transcript: List[Dict[str, Any]] = [copy.deepcopy(m) for m in messages]
-    if profile == "core5_scoped_v3" and active_omni_names:
+    if profile == "core5_scoped_v3" and active_omni_names and not client_tools:
         if transcript and transcript[0].get("role") == "system" and isinstance(transcript[0].get("content"), str):
             if CORE5_SCOPED_V3_SYSTEM_CONTRACT not in transcript[0]["content"]:
                 transcript[0]["content"] = (

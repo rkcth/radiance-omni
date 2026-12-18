@@ -190,7 +190,7 @@ class TestMcpStdioEndToEnd(unittest.TestCase):
                 self.assertNotIn(".", name)
 
             budget = estimate_schema_tokens(tools)
-            self.assertLess(budget["est_tokens"], 620, f"Core schema too large: {budget}")
+            self.assertLess(budget["est_tokens"], 680, f"Core schema too large: {budget}")
 
             # Extended tool must be rejected cleanly in core profile.
             denied = client.request("tools/call", {"name": "omni_text", "arguments": {"cmd": "count_words hi"}})
@@ -227,7 +227,7 @@ class TestMcpStdioEndToEnd(unittest.TestCase):
                 self.assertNotIn(".", name)
 
             budget = estimate_schema_tokens(tools)
-            self.assertLess(budget["est_tokens"], 860, f"All schema too large: {budget}")
+            self.assertLess(budget["est_tokens"], 920, f"All schema too large: {budget}")
 
             def call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
                 resp = client.request("tools/call", {"name": name, "arguments": arguments})
@@ -462,8 +462,8 @@ class TestOpenAiToolLoopAndClientOverrides(unittest.TestCase):
             self.assertNotIn(".", name)
         core_tok = estimate_schema_tokens(core_tools)
         all_tok = estimate_schema_tokens(all_tools)
-        self.assertLess(core_tok["est_tokens"], 680)
-        self.assertLess(all_tok["est_tokens"], 950)
+        self.assertLess(core_tok["est_tokens"], 740)
+        self.assertLess(all_tok["est_tokens"], 1000)
 
     def test_02_multi_turn_tool_loop_live_backend(self) -> None:
         call_idx = {"n": 0}
@@ -1715,6 +1715,199 @@ class TestKb5BundleUxUpgrades(unittest.TestCase):
                     self.assertIn(obj["dst"], seen_ids)
                     edge_count += 1
         self.assertEqual(edge_count, 58185)
+
+
+class TestV300ReleasePolish(unittest.TestCase):
+    """Verify v3.0.0 release polish: omitted temperature preservation, client_tools contract skip, & skip clauses."""
+
+    def test_01_chat_completions_omits_temperature_by_default_and_forwards_explicit_zero(self) -> None:
+        import http.server
+        import socketserver
+        import threading
+        from radiance_coproc_mcp.openai_tool_loop import chat_completions_request
+
+        received_payloads: List[Dict[str, Any]] = []
+
+        class MockUpstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(clen).decode("utf-8"))
+                received_payloads.append(body)
+                resp = json.dumps({
+                    "id": "mock-1",
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "OK"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        srv = _Srv(("127.0.0.1", 0), MockUpstream)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f"http://127.0.0.1:{port}/v1"
+            # 1. Default omitted temperature -> NOT present in JSON payload
+            chat_completions_request(url, "m", [{"role": "user", "content": "hi"}])
+            self.assertNotIn("temperature", received_payloads[-1])
+            # 2. Explicit temperature=0.0 -> forwarded verbatim as 0.0
+            chat_completions_request(url, "m", [{"role": "user", "content": "hi"}], temperature=0.0)
+            self.assertIn("temperature", received_payloads[-1])
+            self.assertEqual(received_payloads[-1]["temperature"], 0.0)
+            # 3. Explicit temperature=0.6 -> forwarded verbatim as 0.6
+            chat_completions_request(url, "m", [{"role": "user", "content": "hi"}], temperature=0.6)
+            self.assertEqual(received_payloads[-1]["temperature"], 0.6)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_02_proxy_preserves_omitted_temperature_and_forwards_explicit_zero(self) -> None:
+        import http.server
+        import socketserver
+        import threading
+        import urllib.request
+        from radiance_coproc_mcp.omni_tool_proxy import BackendPool, ThreadingHTTPServer, make_handler
+
+        upstream_payloads: List[Dict[str, Any]] = []
+
+        class MockUpstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(clen).decode("utf-8"))
+                upstream_payloads.append(body)
+                resp = json.dumps({
+                    "id": "mock-up",
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "DONE"}}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        up_srv = _Srv(("127.0.0.1", 0), MockUpstream)
+        up_port = up_srv.server_address[1]
+        threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+
+        pool = BackendPool(1, cli_bin=DEFAULT_CLI_BIN, kb_path=DEFAULT_KB_PATH, skillpacks_dir=DEFAULT_SKILLPACKS_DIR, kb_enabled=False)
+        handler_cls = make_handler(
+            upstream=f"http://127.0.0.1:{up_port}",
+            mode="omni_5_scoped_v3",
+            pool=pool,
+            telemetry_path=None,
+            max_tool_rounds=4,
+            timeout_s=30.0,
+            arm_label="test_temp",
+            suite_label="",
+            kb_enabled=False,
+        )
+        proxy_srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        proxy_port = proxy_srv.server_address[1]
+        threading.Thread(target=proxy_srv.serve_forever, daemon=True).start()
+
+        def _post(body: Dict[str, Any]) -> Dict[str, Any]:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{proxy_port}/v1/chat/completions",
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15.0) as r:
+                return json.loads(r.read().decode("utf-8"))
+
+        try:
+            # 1. Omitted temperature -> omitted upstream!
+            _post({"model": "test", "messages": [{"role": "user", "content": "hi"}], "seed": 42})
+            self.assertNotIn("temperature", upstream_payloads[-1])
+            self.assertEqual(upstream_payloads[-1].get("seed"), 42)
+            # 2. Explicit temperature=0.0 -> forwarded verbatim as 0.0!
+            _post({"model": "test", "messages": [{"role": "user", "content": "hi"}], "temperature": 0.0, "top_k": 20})
+            self.assertIn("temperature", upstream_payloads[-1])
+            self.assertEqual(upstream_payloads[-1]["temperature"], 0.0)
+            self.assertEqual(upstream_payloads[-1].get("top_k"), 20)
+        finally:
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            pool.close()
+            up_srv.shutdown()
+            up_srv.server_close()
+
+    def test_03_client_tools_skips_v3_system_contract_and_skip_clauses_present(self) -> None:
+        from radiance_coproc_mcp.coproc_backend import TOOL_SPECS
+        from radiance_coproc_mcp.openai_tool_loop import (
+            CORE5_SCOPED_V3_DESCRIPTIONS,
+            CORE5_SCOPED_V3_SYSTEM_CONTRACT,
+        )
+
+        kb_skip = "general history, politics, everyday knowledge, or self-contained formatting/text-transformation tasks"
+        lua_skip = "Do NOT call for creative writing or pure formatting/word/letter-count style constraints"
+        self.assertIn(kb_skip, CORE5_SCOPED_V3_DESCRIPTIONS["omni_kb_search"])
+        self.assertIn(kb_skip, TOOL_SPECS["omni_kb_search"]["description"])
+        self.assertIn(lua_skip, CORE5_SCOPED_V3_DESCRIPTIONS["omni_lua"])
+        self.assertIn(lua_skip, TOOL_SPECS["omni_lua"]["description"])
+
+        captured_with_client: List[Dict[str, Any]] = []
+        captured_without_client: List[Dict[str, Any]] = []
+
+        def fake_with(messages: List[Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+            captured_with_client.extend(messages)
+            return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]}
+
+        def fake_without(messages: List[Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+            captured_without_client.extend(messages)
+            return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]}
+
+        client_tool = [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Fetch weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+            },
+        }]
+        with CoprocBackend(cli_bin=DEFAULT_CLI_BIN, kb_enabled=False) as backend:
+            run_with_omni_tools(
+                messages=[{"role": "user", "content": "Weather in NYC?"}],
+                model="test-model",
+                profile="core5_scoped_v3",
+                backend=backend,
+                client_tools=client_tool,
+                completion_fn=fake_with,
+                kb_enabled=False,
+            )
+            self.assertEqual(len(captured_with_client), 1)
+            self.assertEqual(captured_with_client[0]["role"], "user")
+            self.assertNotIn(CORE5_SCOPED_V3_SYSTEM_CONTRACT, json.dumps(captured_with_client))
+
+            run_with_omni_tools(
+                messages=[{"role": "user", "content": "Hello"}],
+                model="test-model",
+                profile="core5_scoped_v3",
+                backend=backend,
+                client_tools=None,
+                completion_fn=fake_without,
+                kb_enabled=False,
+            )
+            self.assertEqual(captured_without_client[0]["role"], "system")
+            self.assertEqual(captured_without_client[0]["content"], CORE5_SCOPED_V3_SYSTEM_CONTRACT)
 
 
 def main() -> int:
