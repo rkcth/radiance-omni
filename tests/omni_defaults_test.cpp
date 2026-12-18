@@ -2044,7 +2044,7 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         CHECK_EQ(c.prefix_cache_mib, 0);
     }
 
-    /* 5. Single-GPU (< 64 GiB VRAM) Qwen4 auto ngram-placement: ram */
+    /* 5. Qwen4 lossless BF16 PLE auto ngram-placement: disk across all hardware tiers */
     {
         omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
         ctx.tp = 1;
@@ -2056,18 +2056,62 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
         omni::ResolvedDefaults rd;
         omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
-        CHECK(c.ngram_placement == TablePlacement::Ram);
+        CHECK(c.ngram_placement == TablePlacement::Disk);
+        REQUIRE(c.given.count("--ngram-placement") == 1u);
+        CHECK_EQ(c.given.at("--ngram-placement"), std::string("omni-auto (ple-disk)"));
         REQUIRE(rd.find("ngram-placement") != nullptr);
-        CHECK_EQ(rd.find("ngram-placement")->value, std::string("ram"));
-        CHECK_EQ(rd.find("ngram-placement")->source, omni::DefaultSource::AutoHw);
+        CHECK_EQ(rd.find("ngram-placement")->value, std::string("disk"));
+        CHECK_EQ(rd.find("ngram-placement")->source, omni::DefaultSource::AutoModel);
+        CHECK_EQ(rd.find("ngram-placement")->opt_out_hint, std::string("--ngram-placement auto"));
 
-        /* Explicit user override wins */
+        /* Explicit --ngram-placement disk -> LegacyOptinIgnored (user provenance preserved, not omni-auto) */
+        Config c_disk;
+        REQUIRE_EQ(parse_cli({ "--ngram-placement", "disk" }, &c_disk), RAD_OK);
+        omni::ResolvedDefaults rd_disk;
+        omni::resolve_auto_defaults(ctx, &c_disk, &rd_disk, empty_env);
+        CHECK(c_disk.ngram_placement == TablePlacement::Disk);
+        CHECK(c_disk.given.at("--ngram-placement").rfind("omni-auto", 0) != 0);
+        REQUIRE(rd_disk.find("ngram-placement") != nullptr);
+        CHECK_EQ(rd_disk.find("ngram-placement")->value, std::string("disk"));
+        CHECK_EQ(rd_disk.find("ngram-placement")->source, omni::DefaultSource::LegacyOptinIgnored);
+
+        /* Explicit --ngram-placement disk=DIR -> UserOverride, never leaks DIR into /server_info */
+        Config c_diskdir;
+        REQUIRE_EQ(parse_cli({ "--ngram-placement", "disk=/mnt/secret-nvme" }, &c_diskdir), RAD_OK);
+        omni::ResolvedDefaults rd_diskdir;
+        omni::resolve_auto_defaults(ctx, &c_diskdir, &rd_diskdir, empty_env);
+        CHECK(c_diskdir.ngram_placement == TablePlacement::Disk);
+        CHECK_EQ(c_diskdir.ngram_disk_dir, std::string("/mnt/secret-nvme"));
+        REQUIRE(rd_diskdir.find("ngram-placement") != nullptr);
+        CHECK_EQ(rd_diskdir.find("ngram-placement")->value, std::string("disk"));
+        CHECK_EQ(rd_diskdir.find("ngram-placement")->source, omni::DefaultSource::UserOverride);
+        CHECK(rd_diskdir.to_json().find("secret-nvme") == std::string::npos);
+
+        /* Explicit user overrides (ram / vram) win */
+        Config c_ram;
+        REQUIRE_EQ(parse_cli({ "--ngram-placement", "ram" }, &c_ram), RAD_OK);
+        omni::ResolvedDefaults rd_ram;
+        omni::resolve_auto_defaults(ctx, &c_ram, &rd_ram, empty_env);
+        CHECK(c_ram.ngram_placement == TablePlacement::Ram);
+        CHECK_EQ(rd_ram.find("ngram-placement")->value, std::string("ram"));
+        CHECK_EQ(rd_ram.find("ngram-placement")->source, omni::DefaultSource::UserOverride);
+
         Config c_ovr;
         REQUIRE_EQ(parse_cli({ "--ngram-placement", "vram" }, &c_ovr), RAD_OK);
         omni::ResolvedDefaults rd_ovr;
         omni::resolve_auto_defaults(ctx, &c_ovr, &rd_ovr, empty_env);
         CHECK(c_ovr.ngram_placement == TablePlacement::Vram);
+        CHECK_EQ(rd_ovr.find("ngram-placement")->value, std::string("vram"));
         CHECK_EQ(rd_ovr.find("ngram-placement")->source, omni::DefaultSource::UserOverride);
+
+        /* Explicit --ngram-placement auto opts out cleanly */
+        Config c_auto;
+        REQUIRE_EQ(parse_cli({ "--ngram-placement", "auto" }, &c_auto), RAD_OK);
+        omni::ResolvedDefaults rd_auto;
+        omni::resolve_auto_defaults(ctx, &c_auto, &rd_auto, empty_env);
+        CHECK(c_auto.ngram_placement == TablePlacement::Auto);
+        CHECK_EQ(rd_auto.find("ngram-placement")->value, std::string("auto"));
+        CHECK_EQ(rd_auto.find("ngram-placement")->source, omni::DefaultSource::OptOut);
 
         /* --no-omni-defaults keeps Auto */
         Config c_off;
@@ -2075,8 +2119,22 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         omni::ResolvedDefaults rd_off;
         omni::resolve_auto_defaults(ctx, &c_off, &rd_off, empty_env);
         CHECK(c_off.ngram_placement == TablePlacement::Auto);
+        CHECK_EQ(c_off.given.count("--ngram-placement"), (size_t)0);
+        REQUIRE(rd_off.find("ngram-placement") != nullptr);
+        CHECK_EQ(rd_off.find("ngram-placement")->source, omni::DefaultSource::OptOut);
 
-        /* Solo Dual-GPU (TP=2, 21 GiB/card claimable >= 20 GiB, e.g. 2x24 GB or 2x32 GB) keeps Auto */
+        /* Non-qwen4exp arch leaves ngram-placement untouched (Auto, no entry) */
+        omni::AutoPolicyContext non_q4 = ctx;
+        non_q4.model_arch = "gemma4";
+        non_q4.model_name = "Gemma-4-31B-it";
+        Config c_non_q4;
+        REQUIRE_EQ(parse_cli({}, &c_non_q4), RAD_OK);
+        omni::ResolvedDefaults rd_non_q4;
+        omni::resolve_auto_defaults(non_q4, &c_non_q4, &rd_non_q4, empty_env);
+        CHECK(c_non_q4.ngram_placement == TablePlacement::Auto);
+        CHECK(rd_non_q4.find("ngram-placement") == nullptr);
+
+        /* Solo Dual-GPU (TP=2, 2x24 GB or 2x32 GB) also defaults to Disk (0 B VRAM, 0 B pinned RAM) */
         omni::AutoPolicyContext tp2 = ctx;
         tp2.tp = 2;
         tp2.n_cards = 2;
@@ -2087,19 +2145,19 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         REQUIRE_EQ(parse_cli({}, &c_tp2), RAD_OK);
         omni::ResolvedDefaults rd_tp2;
         omni::resolve_auto_defaults(tp2, &c_tp2, &rd_tp2, empty_env);
-        CHECK(c_tp2.ngram_placement == TablePlacement::Auto);
+        CHECK(c_tp2.ngram_placement == TablePlacement::Disk);
 
-        /* Solo 64 GiB single-GPU with ~60 GiB claimable (after driver/headroom) stays Auto */
+        /* Solo 64 GiB / 96 GiB single-GPU also defaults to Disk (preserves VRAM for KV & co-residency) */
         omni::AutoPolicyContext solo64 = ctx;
-        solo64.min_card_vram_bytes = 64ll << 30;
-        solo64.min_card_free_vram_bytes = 60ll << 30;
+        solo64.min_card_vram_bytes = 96ll << 30;
+        solo64.min_card_free_vram_bytes = 92ll << 30;
         solo64.vram_co_resident = 0;
         solo64.host_mem_usable_bytes = 48ll << 30;
         Config c_solo64;
         REQUIRE_EQ(parse_cli({}, &c_solo64), RAD_OK);
         omni::ResolvedDefaults rd_solo64;
         omni::resolve_auto_defaults(solo64, &c_solo64, &rd_solo64, empty_env);
-        CHECK(c_solo64.ngram_placement == TablePlacement::Auto);
+        CHECK(c_solo64.ngram_placement == TablePlacement::Disk);
         CHECK_EQ(c_solo64.prefix_cache_mib, 4096);
 
         /* Solo 16 GiB desktop GPU with 11.5 GiB post-headroom claimable (raw free >= 75%,
@@ -2113,7 +2171,7 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         REQUIRE_EQ(parse_cli({}, &c_solo16), RAD_OK);
         omni::ResolvedDefaults rd_solo16;
         omni::resolve_auto_defaults(solo16, &c_solo16, &rd_solo16, empty_env);
-        CHECK(c_solo16.ngram_placement == TablePlacement::Ram);
+        CHECK(c_solo16.ngram_placement == TablePlacement::Disk);
         CHECK_EQ(c_solo16.prefix_cache_mib, 2048); /* full solo tier, not halved */
 
         /* Heterogeneous multi-GPU (32G w/ 16G free + 16G w/ 15G free -> vram_co_resident=1) */
@@ -2126,10 +2184,10 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         REQUIRE_EQ(parse_cli({}, &c_hetero), RAD_OK);
         omni::ResolvedDefaults rd_hetero;
         omni::resolve_auto_defaults(hetero, &c_hetero, &rd_hetero, empty_env);
-        CHECK(c_hetero.ngram_placement == TablePlacement::Ram);
+        CHECK(c_hetero.ngram_placement == TablePlacement::Disk);
         CHECK_EQ(c_hetero.prefix_cache_mib, 1024); /* halved from 2048 */
 
-        /* Co-resident Dual-GPU (TP=2, only 18 GiB/card claimable < 20 GiB) promotes ram & halves prefix-cache-mib */
+        /* Co-resident Dual-GPU (TP=2, only 18 GiB/card claimable < 20 GiB) keeps disk & halves prefix-cache-mib */
         omni::AutoPolicyContext tp2_shared = tp2;
         tp2_shared.min_card_vram_bytes = 32ll << 30;
         tp2_shared.min_card_free_vram_bytes = 18ll << 30;
@@ -2139,7 +2197,7 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         REQUIRE_EQ(parse_cli({}, &c_tp2_shared), RAD_OK);
         omni::ResolvedDefaults rd_tp2_shared;
         omni::resolve_auto_defaults(tp2_shared, &c_tp2_shared, &rd_tp2_shared, empty_env);
-        CHECK(c_tp2_shared.ngram_placement == TablePlacement::Ram);
+        CHECK(c_tp2_shared.ngram_placement == TablePlacement::Disk);
         CHECK_EQ(c_tp2_shared.prefix_cache_mib, 2048);
 
         /* Co-resident 16 GB .omni sharing a 32 GB GPU (16 GiB free VRAM, 32 GiB usable RAM) */
@@ -2152,7 +2210,7 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         REQUIRE_EQ(parse_cli({}, &c_sh), RAD_OK);
         omni::ResolvedDefaults rd_sh;
         omni::resolve_auto_defaults(shared_32g, &c_sh, &rd_sh, empty_env);
-        CHECK(c_sh.ngram_placement == TablePlacement::Ram);
+        CHECK(c_sh.ngram_placement == TablePlacement::Disk);
         CHECK_EQ(c_sh.prefix_cache_mib, 1024); /* halved from 2048 for co-residency */
         CHECK(c_sh.checkpoint_draft_window);
 
@@ -2166,14 +2224,15 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         REQUIRE_EQ(parse_cli({}, &c_fl), RAD_OK);
         omni::ResolvedDefaults rd_fl;
         omni::resolve_auto_defaults(fleet_gpu0, &c_fl, &rd_fl, empty_env);
-        CHECK(c_fl.ngram_placement == TablePlacement::Ram);
+        CHECK(c_fl.ngram_placement == TablePlacement::Disk);
         CHECK_EQ(c_fl.prefix_cache_mib, 2048);
         const json j_fl = json::parse(rd_fl.to_json());
         CHECK_EQ(j_fl["context"].value("fleet_managed", false), true);
         CHECK_EQ(j_fl["context"].value("min_card_free_vram_mib", 0ll), 30720ll);
         CHECK_EQ(j_fl["context"].value("host_mem_usable_mib", 0ll), 49152ll);
 
-        /* Tight usable RAM (6 GiB usable despite 64 GiB raw MemAvailable) backs off cleanly */
+        /* Tight usable RAM (6 GiB usable despite 64 GiB raw MemAvailable) backs off host prefix cache
+         * cleanly while keeping ngram-placement: disk (0 B pinned RAM!) */
         omni::AutoPolicyContext tight = ctx;
         tight.host_mem_avail_bytes = 64ll << 30;
         tight.host_mem_usable_bytes = 6ll << 30;
@@ -2183,9 +2242,10 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         omni::resolve_auto_defaults(tight, &c_tight, &rd_tight, empty_env);
         CHECK_EQ(c_tight.prefix_cache_mib, 0);
         CHECK(!c_tight.checkpoint_draft_window);
-        CHECK(c_tight.ngram_placement == TablePlacement::Auto);
+        CHECK(c_tight.ngram_placement == TablePlacement::Disk);
 
-        /* Measured zero usable RAM / zero free VRAM is NOT treated as unset fallback */
+        /* Measured zero usable RAM / zero free VRAM is NOT treated as unset fallback;
+         * ngram-placement stays disk because disk uses 0 B VRAM and 0 B pinned RAM */
         omni::AutoPolicyContext zero_ram = ctx;
         zero_ram.host_mem_avail_bytes = 64ll << 30;
         zero_ram.host_mem_usable_bytes = 0;
@@ -2195,7 +2255,7 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         omni::resolve_auto_defaults(zero_ram, &c_zero_ram, &rd_zero_ram, empty_env);
         CHECK_EQ(c_zero_ram.prefix_cache_mib, 0);
         CHECK(!c_zero_ram.checkpoint_draft_window);
-        CHECK(c_zero_ram.ngram_placement == TablePlacement::Auto);
+        CHECK(c_zero_ram.ngram_placement == TablePlacement::Disk);
 
         omni::AutoPolicyContext zero_vram = ctx;
         zero_vram.min_card_vram_bytes = 64ll << 30;
@@ -2205,7 +2265,7 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         REQUIRE_EQ(parse_cli({}, &c_zero_vram), RAD_OK);
         omni::ResolvedDefaults rd_zero_vram;
         omni::resolve_auto_defaults(zero_vram, &c_zero_vram, &rd_zero_vram, empty_env);
-        CHECK(c_zero_vram.ngram_placement == TablePlacement::Ram);
+        CHECK(c_zero_vram.ngram_placement == TablePlacement::Disk);
         CHECK_EQ(c_zero_vram.prefix_cache_mib, 2048); /* co-resident halved */
     }
 

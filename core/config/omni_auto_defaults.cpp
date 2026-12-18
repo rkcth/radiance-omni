@@ -2112,35 +2112,20 @@ void resolve_kv_prefix_defaults(const AutoPolicyContext& ctx,
     }
 }
 
-/* ---- Wave-3 Rule: Dynamic Available-VRAM N-Gram Table Placement ----
+/* ---- Wave-3 Rule: Lossless BF16 PLE N-Gram Table Disk Placement (qwen4exp) ----
  * OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
- * Driven strictly by LIVE claimable VRAM + usable System RAM (never hardcoded to
- * filenames or fixed tiers), so the exact same .omni file adapts automatically whether running:
- *   - Solo on 16 GB, 24 GB, or 32 GB (tp=1, claimable VRAM < 48 GiB -> ram),
- *   - Solo on 64 GB / 80 GB / 96 GB (tp=1, claimable VRAM >= 48 GiB -> auto),
- *   - Co-resident sharing a 32 GB or 64 GB GPU with a secondary model (claimable < 48 GiB -> ram),
- *   - On GPU 0 of a 2x 32 GB box alongside a secondary model on GPU 1 (tp=1 -> ram), or
- *   - Multi-GPU (tp >= 2) when per-card claimable VRAM < 20 GiB (e.g. 2x 16 GB or co-resident
- *     2x 32 GB) -> ram, while solo 2x 24 GB / 2x 32 GB (>= 20 GiB/card claimable) keeps auto. */
+ * Quantizing the Qwen4 PLE n-gram table degrades quality, so we keep lossless BF16 PLE.
+ * Pinning the 40-47.7 GiB PLE table in host RAM adds ~90s cold-start load time and burns
+ * 40-48 GiB System RAM with near-zero speed benefit on NVMe SSDs (only helpful on slow HDDs).
+ * Defaulting qwen4exp to TablePlacement::Disk uses 0 B GPU VRAM, 0 B pinned host RAM, boots
+ * in seconds, and preserves lossless BF16 PLE across all hardware tiers (16 GB, 32 GB, 2x32 GB,
+ * co-resident, and 64-96 GB+). Users on slow HDDs/SATA SSDs or wanting VRAM residency can
+ * explicitly pass --ngram-placement ram / vram / auto (or --no-omni-defaults). */
 void resolve_ngram_placement(const AutoPolicyContext& ctx,
                              bool master_disabled,
                              Config* cfg,
                              ResolvedDefaults* out) {
-    constexpr int64_t kSingleCardVramCeiling = 48ll << 30;
-    constexpr int64_t kMultiCardVramCeiling  = 20ll << 30;
-    constexpr int64_t kMinHostRamForNgram    = 12ll << 30;
-    const int64_t eff_vram = effective_card_vram_bytes(ctx);
-    const int64_t eff_ram  = effective_host_ram_bytes(ctx);
-    const bool single_card = (ctx.tp == 1 && ctx.n_cards <= 1);
-    const bool has_vram_info = (ctx.min_card_vram_bytes > 0 || ctx.min_card_free_vram_bytes >= 0);
-    const bool vram_constrained =
-        has_vram_info &&
-        (single_card ? (eff_vram < kSingleCardVramCeiling)
-                     : (eff_vram < kMultiCardVramCeiling));
-    const bool eligible =
-        (ctx.model_arch == "qwen4exp") &&
-        vram_constrained &&
-        (eff_ram >= kMinHostRamForNgram);
+    const bool eligible = (ctx.model_arch == "qwen4exp");
     const bool user_set = has_user_flag(*cfg, "--ngram-placement");
     if (!eligible && !user_set) return;
 
@@ -2160,9 +2145,10 @@ void resolve_ngram_placement(const AutoPolicyContext& ctx,
     e.opt_out_hint = "--ngram-placement auto";
     if (user_set) {
         e.value = name_of(cfg->ngram_placement);
-        if (!master_disabled && eligible && cfg->ngram_placement == TablePlacement::Ram) {
+        if (!master_disabled && eligible &&
+            cfg->ngram_placement == TablePlacement::Disk && cfg->ngram_disk_dir.empty()) {
             e.source = DefaultSource::LegacyOptinIgnored;
-            e.reason = "matches dynamic available-VRAM Qwen4 auto ram placement";
+            e.reason = "matches qwen4exp lossless BF16 PLE disk default (0 B VRAM, 0 B pinned RAM, instant boot)";
         } else if (!master_disabled && eligible && cfg->ngram_placement == TablePlacement::Auto) {
             e.source = DefaultSource::OptOut;
             e.reason = "explicitly reverted to stock --ngram-placement auto";
@@ -2172,13 +2158,11 @@ void resolve_ngram_placement(const AutoPolicyContext& ctx,
         }
         e.changed_from_base = (cfg->ngram_placement != TablePlacement::Auto);
     } else if (!master_disabled && eligible) {
-        cfg->ngram_placement = TablePlacement::Ram;
-        cfg->given["--ngram-placement"] = "omni-auto (hw-tier)";
-        e.value             = "ram";
-        e.source            = DefaultSource::AutoHw;
-        e.reason            = single_card
-                                  ? "claimable card VRAM < 48 GiB: keeps n-gram table in pinned host RAM to preserve VRAM for experts & KV"
-                                  : "per-card claimable VRAM < 20 GiB (multi-GPU/co-resident): keeps replicated n-gram table in host RAM";
+        cfg->ngram_placement = TablePlacement::Disk;
+        cfg->given["--ngram-placement"] = "omni-auto (ple-disk)";
+        e.value             = "disk";
+        e.source            = DefaultSource::AutoModel;
+        e.reason            = "keeps lossless BF16 PLE n-gram table on disk (0 B VRAM, 0 B pinned RAM, instant boot; pass --ngram-placement ram on slow HDDs)";
         e.changed_from_base = true;
     } else {
         e.value             = name_of(cfg->ngram_placement);

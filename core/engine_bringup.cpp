@@ -741,6 +741,13 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     const bool ngram_is_omni_auto =
         cfg_.given.count("--ngram-placement") &&
         cfg_.given.at("--ngram-placement").rfind("omni-auto", 0) == 0;
+    bool omni_disk_fallback = false;
+    if (ngram_bytes > 0 && ng == TablePlacement::Disk && !ngram_host && ngram_is_omni_auto) {
+        RAD_INFO("placement: n-gram table (%s): omni-auto disk fallback: no host n-gram gather "
+                 "plugin loaded; trying auto (vram -> ram)", humanb(ngram_bytes).c_str());
+        ng = TablePlacement::Auto;
+        omni_disk_fallback = true;
+    }
     if (ngram_bytes == 0) {
         if (ng != TablePlacement::Auto && !ngram_is_omni_auto)
             RAD_WARN("--ngram-placement %s: this model has no n-gram table, so there is nothing to "
@@ -767,7 +774,9 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
                     "the host, which is what reads it from the container. Use vram, ram or auto.");
             return RAD_E_INVAL;
         }
-        ng_why = "as asked";
+        ng_why = ngram_is_omni_auto
+                     ? "omni-auto (lossless BF16 PLE on disk: 0 B VRAM, 0 B pinned RAM)"
+                     : "as asked";
     } else {
         std::string card_why, ram_why;
         const bool card = ng == TablePlacement::Auto && ngram_device && card_holds(&card_why);
@@ -797,16 +806,19 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
                 }
             } else {
                 ng_why = ngram_is_omni_auto
-                             ? std::string("omni-auto (single-GPU < 64 GiB VRAM)")
+                             ? std::string("omni-auto")
                              : (share_note.empty() ? std::string("as asked") : "as asked, as " + share_note);
             }
         } else if (card) {
             ng = TablePlacement::Vram;
-            ng_why = "the card holds it beside the other weights and a KV pool for one "
-                     "--max-model-len sequence";
+            ng_why = omni_disk_fallback
+                         ? "omni-auto disk fallback to vram (no host n-gram gather plugin loaded)"
+                         : "the card holds it beside the other weights and a KV pool for one "
+                           "--max-model-len sequence";
         } else if (room) {
             ng = TablePlacement::Ram;
-            ng_why = fmt("%sthe memory%s and the cgroups allow %s",
+            ng_why = fmt("%s%sthe memory%s and the cgroups allow %s",
+                         omni_disk_fallback ? "omni-auto disk fallback to ram (no host n-gram gather plugin loaded); " : "",
                          ngram_device ? (card_why + "; ").c_str() : "",
                          ngram_device ? "" : ", the memlock limit", copy);
         } else if (ngram_host) {

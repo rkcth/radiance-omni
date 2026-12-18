@@ -10,9 +10,9 @@ With **Radiance Omni**'s Wave-3 Plug-and-Play auto-defaults and bundled offline 
 
 Every hardware auto-default is computed live at load time from **`dp.vram_free`** (actual free VRAM on each assigned card minus `gpu-headroom-mib`/`card-headroom-mib` and `vram_claim`), **usable System RAM** (`MemAvailable` clamped by cgroups minus OS/fleet `host_margin_bytes()` and configured host pools), and **multi-model Fleet broker state**:
 
-- **Solo on `16 GB`, `32 GB`, or `2× 32 GB`:** The exact same `.omni` container scales `prefix-cache-mib` (`4096`/`2048`/`1024`/`512`/`0 MiB`), `checkpoint-draft-window`, `ngram-placement`, and KV headroom automatically.
-- **Co-resident on a shared GPU (e.g., a `16 GB` `.omni` sharing a `32 GB` GPU with a secondary model):** Radiance Omni detects live free VRAM (`< 75%` of total card VRAM) and remaining usable System RAM, keeps `ngram-placement: ram` to protect shared VRAM, halves the auto `prefix-cache-mib` claim so the secondary model keeps full host headroom, and lets `vram_budget` fit KV cleanly with zero YAML tweaks.
-- **Co-resident across cards on a multi-GPU box (e.g., a `32 GB` `.omni` on GPU 0 of a `2× 32 GB` box alongside a secondary model on GPU 1):** Automatically scopes VRAM probing to GPU 0, respects the Fleet broker's `host_margin()` and `vram_budget` grants, scales `prefix-cache-mib` for fleet siblings, and keeps `ngram-placement: ram` on GPU 0 (or even under `TP=2` if per-card claimable VRAM drops below `20 GiB`) — zero manual flags required.
+- **Solo on `16 GB`, `32 GB`, or `2× 32 GB`:** The exact same `.omni` container scales `prefix-cache-mib` (`4096`/`2048`/`1024`/`512`/`0 MiB`), `checkpoint-draft-window`, `ngram-placement: disk` (lossless BF16 PLE on `qwen4exp`), and KV headroom automatically.
+- **Co-resident on a shared GPU (e.g., a `16 GB` `.omni` sharing a `32 GB` GPU with a secondary model):** Radiance Omni detects live free VRAM (`< 75%` of total card VRAM) and remaining usable System RAM, keeps `ngram-placement: disk` (`0 B` VRAM, `0 B` pinned RAM) to protect shared VRAM & System RAM, halves the auto `prefix-cache-mib` claim so the secondary model keeps full host headroom, and lets `vram_budget` fit KV cleanly with zero YAML tweaks.
+- **Co-resident across cards on a multi-GPU box (e.g., a `32 GB` `.omni` on GPU 0 of a `2× 32 GB` box alongside a secondary model on GPU 1):** Automatically scopes VRAM probing to GPU 0, respects the Fleet broker's `host_margin()` and `vram_budget` grants, scales `prefix-cache-mib` for fleet siblings, and keeps `ngram-placement: disk` (`0 B` VRAM, `0 B` pinned RAM) across single-GPU and `TP=2` alike — zero manual flags required.
 
 ---
 
@@ -22,7 +22,7 @@ Every hardware auto-default is computed live at load time from **`dp.vram_free`*
    - `checkpoint-interval: 512`, `prefix-resume: nearest`, `msg-boundary-ckpt: on`, `checkpoint-draft-window: true` (when a block drafter like DFlash2 is active & usable RAM `>= 8 GiB`), and live-RAM-aware `prefix-cache-mib` (solo: `4096` `>=48 GiB`, `2048` `>=24 GiB`, `1024` `>=16 GiB`, `512` `>=10 GiB`; co-resident/fleet: automatically halved & capped at `2048 MiB` to preserve headroom for sibling models).
    - Automatically suppressed in `--deterministic`, KLD, calibration, and capture runs; globally reversible via `omni-defaults: false` / `--no-omni-defaults`.
 2. **Dynamic Available-VRAM Sizing & Verified Per-Model Profiles:**
-   - **Live Claimable-VRAM `ngram-placement: ram` (`qwen4exp`):** Automatically engages whenever actual claimable VRAM is `< 48 GiB` on a single card (`16 GB`, `24 GB`, `32 GB`, shared `32 GB`/`64 GB`, or GPU 0 of a `2× 32 GB` box) OR `< 20 GiB/card` on `TP >= 2` (e.g., `2× 16 GB` or co-resident `2× 32 GB`) and usable System RAM is `>= 12 GiB` (while idle solo `64 GB+` and solo `2× 24 GB` / `2× 32 GB` stay `auto`) — with automatic fallback to `vram` → `disk` if host RAM tightens mid-load. Verified `kv-cache-dtype: i8` (`+0.000056 nats` True-BF16 KL) on `qwen4exp`.
+   - **Lossless BF16 PLE `ngram-placement: disk` (`qwen4exp`, all tiers):** Quantizing the `40–47.7 GiB` PLE n-gram table degrades quality, while pinning it in host RAM (`ram`) burns `40–48 GiB` System RAM and adds `~90s` of cold-start load time with near-zero speed benefit on NVMe SSDs. Defaulting `qwen4exp` to `ngram-placement: disk` uses **`0 B` VRAM**, **`0 B` pinned host RAM**, boots in seconds, preserves **lossless BF16 PLE** across all hardware tiers (`16 GB`, `32 GB`, `2× 32 GB`, co-resident, and `64–96 GB+`), and gracefully falls back to `auto` (`vram` → `ram`) if no host n-gram gather plugin is loaded. Only pass `ngram-placement: ram` explicitly on slow HDDs/SATA SSDs (or `vram` / `auto` if desired). Verified `kv-cache-dtype: i8` (`+0.000056 nats` True-BF16 KL) on `qwen4exp`.
    - **All other models (`Qwen3.8-27B`, `Gemma 4`, `Ripple-65B`, `Inkling-2`):** Stay safely on lossless `kv-cache-dtype: bf16` (zero unverified lossy defaults!).
    - **`.omni` Embedded `.hats` & Bundled SoftShield:** Serving a `.omni` container auto-activates its embedded `.hats` profile, and `Qwen4-35B-A3B` with CAST `.hats` automatically discovers the bundled `$RADIANCE_HOME/vectors/qwen4_cognitive_softshield_v1.bin`.
    - **Opt-In Multilingual Guard:** Add `multilingual-guard: auto` (or `--multilingual-guard auto`) on `Qwen4-35B-A3B` to load the bundled `$RADIANCE_HOME/vectors/qwen4_multilingual_guard_v2b_real.bin` (stays OFF by default).
@@ -40,9 +40,9 @@ Each command generates a clean `radiance.yaml` via `rad-yaml` and starts `radian
 
 | Hardware Tier | 1-Line Zero-Config Launch Command | What Auto-Configures |
 |---|---|---|
-| **16 GB GPU** *(RX 9070 / RTX 5070 Ti)* | `rad-yaml -m /models/qwen4-35b-a3b.omni > radiance.yaml && radiance --config radiance.yaml` | `ngram-placement: ram`, `kv-cache-dtype: i8`, DFlash2 `d=7 adaptive`, `prefix-cache-mib` from host RAM, `.hats` + SoftShield |
-| **32 GB GPU** *(R9700 / RTX 5090)* | `rad-yaml -m /models/qwen4-35b-a3b.omni > radiance.yaml && radiance --config radiance.yaml` | `ngram-placement: ram`, `kv-cache-dtype: i8`, DFlash2 `d=7 adaptive`, `checkpoint-draft-window: true`, `.hats` + SoftShield |
-| **Dual 32 GB** *(2× R9700 / 2× 5090)* | `rad-yaml -m /models/qwen4-35b-a3b.omni --tp 2 > radiance.yaml && radiance --config radiance.yaml` | `tp: 2`, `kv-cache-dtype: i8` (`2.09M` KV), sharded DFlash2 `d=7 adaptive`, full VRAM n-gram auto, `.hats` + SoftShield |
+| **16 GB GPU** *(RX 9070 / RTX 5070 Ti)* | `rad-yaml -m /models/qwen4-35b-a3b.omni > radiance.yaml && radiance --config radiance.yaml` | `ngram-placement: disk` (lossless BF16 PLE, `0 B` VRAM/`0 B` pinned RAM), `kv-cache-dtype: i8`, DFlash2 `d=7 adaptive`, `prefix-cache-mib` from host RAM, `.hats` + SoftShield |
+| **32 GB GPU** *(R9700 / RTX 5090)* | `rad-yaml -m /models/qwen4-35b-a3b.omni > radiance.yaml && radiance --config radiance.yaml` | `ngram-placement: disk` (lossless BF16 PLE, instant boot), `kv-cache-dtype: i8`, DFlash2 `d=7 adaptive`, `checkpoint-draft-window: true`, `.hats` + SoftShield |
+| **Dual 32 GB** *(2× R9700 / 2× 5090)* | `rad-yaml -m /models/qwen4-35b-a3b.omni --tp 2 > radiance.yaml && radiance --config radiance.yaml` | `tp: 2`, `ngram-placement: disk` (lossless BF16 PLE, `0 B` VRAM/`0 B` pinned RAM), `kv-cache-dtype: i8` (`2.09M` KV), sharded DFlash2 `d=7 adaptive`, `.hats` + SoftShield |
 
 ### 2. `Qwen3.8-27B` (Dense 27B)
 
@@ -56,9 +56,9 @@ Each command generates a clean `radiance.yaml` via `rad-yaml` and starts `radian
 
 | Hardware Tier | 1-Line Zero-Config Launch Command | What Auto-Configures |
 |---|---|---|
-| **16 GB GPU** | `rad-yaml -m /models/qwen3.8-flash-next.rad > radiance.yaml && radiance --config radiance.yaml` | `ngram-placement: ram`, `kv-cache-dtype: i8`, Wave-3 multi-turn KV prefix cache, official Qwen4 sampling |
-| **32 GB GPU** | `rad-yaml -m /models/qwen3.8-flash-next.rad > radiance.yaml && radiance --config radiance.yaml` | `ngram-placement: ram`, `kv-cache-dtype: i8`, Wave-3 multi-turn KV prefix cache, official Qwen4 sampling |
-| **Dual 32 GB** | `rad-yaml -m /models/qwen3.8-flash-next.rad --tp 2 > radiance.yaml && radiance --config radiance.yaml` | `tp: 2`, `kv-cache-dtype: i8`, sharded DFlash2/MTP, Wave-3 multi-turn KV prefix cache |
+| **16 GB GPU** | `rad-yaml -m /models/qwen3.8-flash-next.rad > radiance.yaml && radiance --config radiance.yaml` | `ngram-placement: disk` (lossless BF16 PLE, `0 B` VRAM/`0 B` pinned RAM), `kv-cache-dtype: i8`, Wave-3 multi-turn KV prefix cache, official Qwen4 sampling |
+| **32 GB GPU** | `rad-yaml -m /models/qwen3.8-flash-next.rad > radiance.yaml && radiance --config radiance.yaml` | `ngram-placement: disk` (lossless BF16 PLE, instant boot), `kv-cache-dtype: i8`, Wave-3 multi-turn KV prefix cache, official Qwen4 sampling |
+| **Dual 32 GB** | `rad-yaml -m /models/qwen3.8-flash-next.rad --tp 2 > radiance.yaml && radiance --config radiance.yaml` | `tp: 2`, `ngram-placement: disk` (lossless BF16 PLE), `kv-cache-dtype: i8`, sharded DFlash2/MTP, Wave-3 multi-turn KV prefix cache |
 
 ### 4. `Gemma-4-31B-it` (Dense) / `Gemma-4-26B-A4B` (MoE)
 
