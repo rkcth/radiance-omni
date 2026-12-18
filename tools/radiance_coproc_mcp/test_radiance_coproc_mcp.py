@@ -190,7 +190,7 @@ class TestMcpStdioEndToEnd(unittest.TestCase):
                 self.assertNotIn(".", name)
 
             budget = estimate_schema_tokens(tools)
-            self.assertLess(budget["est_tokens"], 550, f"Core schema too large: {budget}")
+            self.assertLess(budget["est_tokens"], 620, f"Core schema too large: {budget}")
 
             # Extended tool must be rejected cleanly in core profile.
             denied = client.request("tools/call", {"name": "omni_text", "arguments": {"cmd": "count_words hi"}})
@@ -227,7 +227,7 @@ class TestMcpStdioEndToEnd(unittest.TestCase):
                 self.assertNotIn(".", name)
 
             budget = estimate_schema_tokens(tools)
-            self.assertLess(budget["est_tokens"], 800, f"All schema too large: {budget}")
+            self.assertLess(budget["est_tokens"], 860, f"All schema too large: {budget}")
 
             def call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
                 resp = client.request("tools/call", {"name": name, "arguments": arguments})
@@ -462,8 +462,8 @@ class TestOpenAiToolLoopAndClientOverrides(unittest.TestCase):
             self.assertNotIn(".", name)
         core_tok = estimate_schema_tokens(core_tools)
         all_tok = estimate_schema_tokens(all_tools)
-        self.assertLess(core_tok["est_tokens"], 600)
-        self.assertLess(all_tok["est_tokens"], 900)
+        self.assertLess(core_tok["est_tokens"], 680)
+        self.assertLess(all_tok["est_tokens"], 950)
 
     def test_02_multi_turn_tool_loop_live_backend(self) -> None:
         call_idx = {"n": 0}
@@ -1414,6 +1414,307 @@ class TestStepARuntimeAndErgonomics(unittest.TestCase):
         decoded = json.loads(buf.getvalue().decode("utf-8"))
         self.assertEqual(decoded["id"], "\ud800")
         self.assertEqual(decoded["result"], {})
+
+
+class TestKb5BundleUxUpgrades(unittest.TestCase):
+    """Tests for v3.0.0 5-bundle KB layout, --no-kb, --disable-packs, --enable-packs, custom drop-in packs, & multilingual hint."""
+
+    def test_01_multilingual_hint_present_in_mcp_and_v3_schemas(self) -> None:
+        from radiance_coproc_mcp.coproc_backend import TOOL_SPECS
+        from radiance_coproc_mcp.openai_tool_loop import CORE5_SCOPED_V3_DESCRIPTIONS
+
+        hint_phrase = "Built-in packs are indexed in English"
+        jurisdiction_phrase = "note country/jurisdiction on law or finance topics"
+
+        mcp_kb = next(t for t in get_mcp_tools("core") if t["name"] == "omni_kb_search")
+        self.assertIn(hint_phrase, mcp_kb["description"])
+        self.assertIn(jurisdiction_phrase, mcp_kb["description"])
+        self.assertIn(hint_phrase, TOOL_SPECS["omni_kb_search"]["description"])
+
+        v3_tools = get_openai_tools("core5_scoped_v3")
+        v3_kb = next(t for t in v3_tools if t["function"]["name"] == "omni_kb_search")
+        self.assertIn(hint_phrase, v3_kb["function"]["description"])
+        self.assertIn(jurisdiction_phrase, v3_kb["function"]["description"])
+        self.assertIn(hint_phrase, CORE5_SCOPED_V3_DESCRIPTIONS["omni_kb_search"])
+
+    def test_02_no_kb_cli_and_env_hides_kb_tools_and_keeps_math_lua_active(self) -> None:
+        import tempfile
+        import time
+        from radiance_coproc_mcp.coproc_backend import parse_kb_enabled
+        from radiance_coproc_mcp.mcp_server import McpStdioServer
+
+        self.assertFalse(parse_kb_enabled(cli_no_kb=True, env={}))
+        self.assertFalse(parse_kb_enabled(cli_no_kb=False, env={"RADIANCE_KB_ENABLED": "0"}))
+        self.assertFalse(parse_kb_enabled(cli_no_kb=False, env={"RADIANCE_KB_ENABLED": "false"}))
+        self.assertTrue(parse_kb_enabled(cli_no_kb=False, env={"RADIANCE_KB_ENABLED": "1"}))
+
+        # OpenAI tool routing omits KB tools while preserving math/sym/lua
+        oai_no_kb = get_openai_tools("core5_scoped_v3", kb_enabled=False)
+        oai_names = [t["function"]["name"] for t in oai_no_kb]
+        self.assertEqual(oai_names, ["omni_math", "omni_sym", "omni_lua"])
+        routing = resolve_tool_routing(None, profile="core", kb_enabled=False)
+        self.assertNotIn("omni_kb_search", routing["active_omni_names"])
+        self.assertNotIn("omni_kb_get", routing["active_omni_names"])
+        self.assertIn("omni_math", routing["active_omni_names"])
+        self.assertIn("omni_lua", routing["active_omni_names"])
+
+        # Live backend with kb_enabled=False succeeds with non-existent KB path (0 ms KB load!)
+        with tempfile.TemporaryDirectory() as td:
+            missing_kb = Path(td) / "does_not_exist_kb"
+            missing_sp = Path(td) / "does_not_exist_sp"
+            t0 = time.perf_counter()
+            with CoprocBackend(
+                cli_bin=DEFAULT_CLI_BIN,
+                kb_path=missing_kb,
+                skillpacks_dir=missing_sp,
+                kb_enabled=False,
+                eager_start=True,
+            ) as b:
+                startup_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertLess(startup_ms, 2000.0)
+                srv = McpStdioServer(b, profile="all")
+                listed = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+                assert listed is not None
+                names = [t["name"] for t in listed["result"]["tools"]]
+                self.assertNotIn("omni_kb_search", names)
+                self.assertNotIn("omni_kb_get", names)
+                self.assertNotIn("omni_kb_list_packs", names)
+                self.assertIn("omni_math", names)
+                self.assertIn("omni_sym", names)
+                self.assertIn("omni_lua", names)
+
+                # Direct KB call is cleanly rejected
+                with self.assertRaises(CoprocValidationError):
+                    b.call_tool("omni_kb_search", {"query": "rust"})
+                self.assertEqual(b.list_skillpacks(), [])
+
+                # Math, sym, lua remain 100% functional
+                r_m = b.call_tool("omni_math", {"expr": "2^20 + 7"})
+                self.assertTrue(r_m["ok"])
+                self.assertIn("1048583", r_m["text"])
+                r_l = b.call_tool("omni_lua", {"code": "return 6 * 7"})
+                self.assertTrue(r_l["ok"])
+                self.assertIn("42", r_l["text"])
+
+        # End-to-end MCP subprocess with RADIANCE_KB_ENABLED=0 env
+        env = dict(os.environ)
+        env["RADIANCE_KB_ENABLED"] = "0"
+        proc = subprocess.Popen(
+            [sys.executable, str(MCP_SERVER_SCRIPT), "--profile", "core"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            preexec_fn=_disable_coredumps if os.name == "posix" else None,
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n')
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            resp = json.loads(line.decode("utf-8"))
+            names = [t["name"] for t in resp["result"]["tools"]]
+            self.assertNotIn("omni_kb_search", names)
+            self.assertNotIn("omni_kb_get", names)
+            self.assertIn("omni_math", names)
+            self.assertIn("omni_lua", names)
+        finally:
+            proc.stdin.close() if proc.stdin else None
+            proc.wait(timeout=5)
+            proc.stdout.close() if proc.stdout else None
+            proc.stderr.close() if proc.stderr else None
+
+    def test_03_disable_world_ref_disable_medicine_region_us_and_enable_custom_pack(self) -> None:
+        import shutil
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kb_dir = root / "coproc_kb"
+            kb_en = kb_dir / "en"
+            sp_dir = root / "skillpacks"
+            kb_en.mkdir(parents=True)
+            sp_dir.mkdir(parents=True)
+
+            # Build a realistic miniature 5-bundle layout + bundle_manifest.json + custom drop-in pack
+            for sp_id, bname, pfxs in [
+                ("rust", "code", ["rustref:"]),
+                ("culinary", "world_ref", ["culinary:"]),
+                ("history-world", "world_ref", ["hist:"]),
+                ("medicine-pathology-pharmacology-imaging-primary", "science_med", ["pharmtox:"]),
+                ("physics-advanced-condensed-nuclear-plasma-primary", "science_med", ["pdgpart:"]),
+                ("chemistry-inorganic-analytical-cheme-primary", "science_med", ["inorgchem:"]),
+            ]:
+                d = sp_dir / sp_id
+                d.mkdir(parents=True)
+                (d / "manifest.json").write_text(
+                    json.dumps({"id": sp_id, "semver": "1.0.0", "bundle": bname, "title": sp_id, "kb_doc_prefixes": pfxs}),
+                    encoding="utf-8",
+                )
+                (d / "primer.md").write_text(f"Primer for {sp_id}.\n", encoding="utf-8")
+
+            (sp_dir / "bundle_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "layout": "5-bundle",
+                        "bundles": [
+                            {"id": "code", "title": "Code", "doc_count": 1, "source_packs": ["p1a_languages_stdlibs_primary"], "skillpacks": ["rust"]},
+                            {"id": "science_med", "title": "Science & Med", "doc_count": 3, "source_packs": ["s2b_medicine_pathology_pharmacology_imaging", "s1a_physics_advanced_condensed_nuclear_plasma", "s2a_chemistry_inorganic_analytical_cheme"], "skillpacks": ["medicine-pathology-pharmacology-imaging-primary", "physics-advanced-condensed-nuclear-plasma-primary", "chemistry-inorganic-analytical-cheme-primary"]},
+                            {"id": "world_ref", "title": "World Ref", "doc_count": 4, "source_packs": ["culinary", "history_world", "p7b_gov_law_blockchain_education_primary", "p3b_business_finance_legal_primary"], "skillpacks": ["culinary", "history-world"]},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            (kb_en / "code.jsonl").write_text(
+                json.dumps({"id": "rustref:lifetime", "title": "Rust Lifetime", "pack": "p1a_languages_stdlibs_primary", "domain": "rust", "bundle": "code", "lang": "en", "region": "global", "body": "Rust borrow checker lifetime rules."}) + "\n",
+                encoding="utf-8",
+            )
+            (kb_en / "science_med.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"id": "pharmtox:half_life", "title": "Drug Half Life", "pack": "s2b_medicine_pathology_pharmacology_imaging", "domain": "s2b_medicine_pathology_pharmacology_imaging", "bundle": "science_med", "lang": "en", "region": "global", "body": "Pharmacokinetic elimination half-life formula."}),
+                        json.dumps({"id": "pdgpart:higgs", "title": "Higgs Boson", "pack": "s1a_physics_advanced_condensed_nuclear_plasma", "domain": "s1a_physics_advanced_condensed_nuclear_plasma", "bundle": "science_med", "lang": "en", "region": "global", "body": "Higgs scalar boson mass 125 GeV."}),
+                        json.dumps({"id": "inorgchem:vsepr", "title": "VSEPR Geometry", "pack": "s2a_chemistry_inorganic_analytical_cheme", "domain": "s2a_chemistry_inorganic_analytical_cheme", "bundle": "science_med", "lang": "en", "region": "global", "body": "Valence shell electron pair repulsion geometry."}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (kb_en / "world_ref.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"id": "culinary:pie", "title": "Pie Crust Ratio", "pack": "culinary", "domain": "culinary", "bundle": "world_ref", "lang": "en", "region": "global", "body": "Flaky butter pie crust 3:2:1 ratio."}),
+                        json.dumps({"id": "hist:code_of_hammurabi", "title": "Code of Hammurabi", "pack": "history_world", "domain": "history", "bundle": "world_ref", "lang": "en", "region": "global", "body": "Ancient Babylonian legal code."}),
+                        json.dumps({"id": "publaw:hipaa:160", "title": "HIPAA Privacy Rule", "pack": "p7b_gov_law_blockchain_education_primary", "domain": "p7b_gov_law_blockchain_education_primary", "bundle": "world_ref", "lang": "en", "region": "US", "body": "US HIPAA healthcare privacy definitions."}),
+                        json.dumps({"id": "finstd:gdpr:art6", "title": "GDPR Article 6", "pack": "p3b_business_finance_legal_primary", "domain": "p3b_business_finance_legal_primary", "bundle": "world_ref", "lang": "en", "region": "EU", "body": "EU GDPR lawful basis for data processing."}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # Cross-bundle link from code -> world_ref AND code -> science_med
+            (kb_en / "global_crosspack.links.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"src": "rustref:lifetime", "dst": "culinary:pie", "rel": "related"}),
+                        json.dumps({"src": "rustref:lifetime", "dst": "pdgpart:higgs", "rel": "related"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # Drop-in custom pack placed directly alongside the bundles (zero compile step!)
+            (kb_dir / "my_custom_pack.jsonl").write_text(
+                json.dumps({"id": "custom:widget42", "title": "Acme Widget Protocol", "body": "Custom internal widget handshake v42."}) + "\n",
+                encoding="utf-8",
+            )
+
+            # A. --disable-packs world_ref hides all world_ref packs, blocks omni_kb_get, strips LINKS:
+            with CoprocBackend(
+                cli_bin=DEFAULT_CLI_BIN,
+                kb_path=kb_dir,
+                skillpacks_dir=sp_dir,
+                disable_packs="world_ref",
+            ) as b:
+                lp = b.call_tool("omni_kb_list_packs", {})
+                self.assertNotIn("culinary", lp["text"])
+                self.assertNotIn("world_ref", lp["text"])
+                self.assertIn("rust", lp["text"])
+
+                g_dis = b.call_tool("omni_kb_get", {"doc_id": "culinary:pie"})
+                self.assertIn("NOT_FOUND", g_dis["text"])
+                # Bare pack primer fallback for disabled pack MUST also fail cleanly
+                g_bare = b.call_tool("omni_kb_get", {"doc_id": "culinary"})
+                self.assertIn("NOT_FOUND", g_bare["text"])
+
+                # Cross-bundle LINKS: to culinary:pie MUST be stripped while pdgpart:higgs survives!
+                g_rust = b.call_tool("omni_kb_get", {"doc_id": "rustref:lifetime"})
+                self.assertNotIn("culinary:pie", g_rust["text"])
+                self.assertIn("pdgpart:higgs", g_rust["text"])
+
+            # B. --disable-packs medicine hides ONLY medicine while keeping physics & chemistry
+            with CoprocBackend(
+                cli_bin=DEFAULT_CLI_BIN,
+                kb_path=kb_dir,
+                skillpacks_dir=sp_dir,
+                disable_packs="medicine",
+            ) as b:
+                self.assertIn("NOT_FOUND", b.call_tool("omni_kb_get", {"doc_id": "pharmtox:half_life"})["text"])
+                self.assertIn("Higgs Boson", b.call_tool("omni_kb_get", {"doc_id": "pdgpart:higgs"})["text"])
+                self.assertIn("VSEPR Geometry", b.call_tool("omni_kb_get", {"doc_id": "inorgchem:vsepr"})["text"])
+                lp = b.call_tool("omni_kb_list_packs", {})
+                self.assertNotIn("medicine-pathology-pharmacology-imaging-primary", lp["text"])
+                self.assertIn("physics-advanced-condensed-nuclear-plasma-primary", lp["text"])
+
+            # C. --disable-packs region:US hides US docs while keeping EU and global docs
+            with CoprocBackend(
+                cli_bin=DEFAULT_CLI_BIN,
+                kb_path=kb_dir,
+                skillpacks_dir=sp_dir,
+                disable_packs="region:US",
+            ) as b:
+                self.assertIn("NOT_FOUND", b.call_tool("omni_kb_get", {"doc_id": "publaw:hipaa:160"})["text"])
+                self.assertIn("GDPR Article 6", b.call_tool("omni_kb_get", {"doc_id": "finstd:gdpr:art6"})["text"])
+
+            # D. --enable-packs code,my_custom_pack serves ONLY code + drop-in custom pack (NO world_ref/science_med leak!)
+            with CoprocBackend(
+                cli_bin=DEFAULT_CLI_BIN,
+                kb_path=kb_dir,
+                skillpacks_dir=sp_dir,
+                enable_packs="code,my_custom_pack",
+            ) as b:
+                self.assertIn("Rust Lifetime", b.call_tool("omni_kb_get", {"doc_id": "rustref:lifetime"})["text"])
+                r_custom = b.call_tool("omni_kb_search", {"query": "Acme Widget handshake v42"})
+                self.assertIn("custom:widget42", r_custom["text"])
+                self.assertIn("NOT_FOUND", b.call_tool("omni_kb_get", {"doc_id": "hist:code_of_hammurabi"})["text"])
+                self.assertIn("NOT_FOUND", b.call_tool("omni_kb_get", {"doc_id": "pdgpart:higgs"})["text"])
+                lp = b.call_tool("omni_kb_list_packs", {})
+                self.assertIn("my_custom_pack", lp["text"])
+                self.assertIn("rust", lp["text"])
+                self.assertNotIn("culinary", lp["text"])
+
+    def test_04_five_bundle_consolidation_parity(self) -> None:
+        """Verify compiled 5-bundle KB layout (if active) or bundle_manifest.json parity."""
+        bm_path = DEFAULT_SKILLPACKS_DIR / "bundle_manifest.json"
+        if not bm_path.is_file():
+            self.skipTest("Running against modular authoring source layout (no bundle_manifest.json)")
+        bm = json.loads(bm_path.read_text(encoding="utf-8"))
+        self.assertEqual(bm["layout"], "5-bundle")
+        self.assertEqual(bm["total_docs"], 38031)
+        self.assertEqual(bm["total_edges"], 58185)
+        self.assertEqual(bm["kb_file_count"], 11)
+        bundle_ids = [b["id"] for b in bm["bundles"]]
+        self.assertEqual(bundle_ids, ["code", "cloud_infra", "db_security", "science_med", "world_ref"])
+        # Verify zero collisions & every doc has bundle/pack/lang/region across the 5 bundles
+        seen_ids: set[str] = set()
+        for bid in bundle_ids:
+            p = DEFAULT_KB_PATH / "en" / f"{bid}.jsonl"
+            self.assertTrue(p.is_file(), f"Missing compiled bundle file {p}")
+            with p.open("r", encoding="utf-8") as fh:
+                for ln in fh:
+                    obj = json.loads(ln)
+                    did = obj["id"]
+                    self.assertNotIn(did, seen_ids)
+                    seen_ids.add(did)
+                    self.assertEqual(obj.get("bundle"), bid)
+                    self.assertTrue(obj.get("pack"))
+                    self.assertTrue(obj.get("lang"))
+                    self.assertIn(obj.get("region"), ("US", "EU", "global"))
+        self.assertEqual(len(seen_ids), 38031)
+        # Verify 0 dangling edges and 0 self-links across all 6 link files
+        edge_count = 0
+        for lf in sorted((DEFAULT_KB_PATH / "en").glob("*.links.jsonl")):
+            with lf.open("r", encoding="utf-8") as fh:
+                for ln in fh:
+                    obj = json.loads(ln)
+                    self.assertNotEqual(obj["src"], obj["dst"])
+                    self.assertIn(obj["src"], seen_ids)
+                    self.assertIn(obj["dst"], seen_ids)
+                    edge_count += 1
+        self.assertEqual(edge_count, 58185)
 
 
 def main() -> int:

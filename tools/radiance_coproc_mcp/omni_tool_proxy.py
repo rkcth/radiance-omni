@@ -42,6 +42,7 @@ from coproc_backend import (  # type: ignore[import-not-found]
     DEFAULT_KB_PATH,
     DEFAULT_SKILLPACKS_DIR,
     CoprocBackend,
+    parse_kb_enabled,
 )
 from openai_tool_loop import (  # type: ignore[import-not-found]
     chat_completions_request,
@@ -80,6 +81,9 @@ class BackendPool:
         skillpacks_dir: str | Path,
         *,
         legacy_ergonomics: bool = False,
+        kb_enabled: Optional[bool] = None,
+        enable_packs: Optional[str] = None,
+        disable_packs: Optional[str] = None,
     ) -> None:
         self._q: "queue.Queue[CoprocBackend]" = queue.Queue()
         self._all: List[CoprocBackend] = []
@@ -89,6 +93,9 @@ class BackendPool:
                 kb_path=kb_path,
                 skillpacks_dir=skillpacks_dir,
                 legacy_ergonomics=legacy_ergonomics,
+                kb_enabled=kb_enabled,
+                enable_packs=enable_packs,
+                disable_packs=disable_packs,
             )
             self._all.append(b)
             self._q.put(b)
@@ -125,6 +132,7 @@ def make_handler(
     legacy_loop_compat: bool = False,
     drop_prior_think: str = "auto",
     max_model_len: Optional[int] = None,
+    kb_enabled: bool = True,
 ) -> type[http.server.BaseHTTPRequestHandler]:
     log_lock = threading.Lock()
     state = {"suite": suite_label}
@@ -313,6 +321,7 @@ def make_handler(
                     legacy_loop_compat=legacy_loop_compat,
                     drop_prior_think=drop_prior_think,
                     max_model_len=max_model_len,
+                    kb_enabled=kb_enabled,
                 )
             except Exception as exc:
                 self._send_json(502, {"error": str(exc)})
@@ -448,9 +457,26 @@ def main() -> int:
     ap.add_argument("--cli-bin", default=str(DEFAULT_CLI_BIN))
     ap.add_argument("--kb-path", default=str(DEFAULT_KB_PATH))
     ap.add_argument("--skillpacks-dir", default=str(DEFAULT_SKILLPACKS_DIR))
+    ap.add_argument(
+        "--no-kb",
+        action="store_true",
+        default=False,
+        help="Disable all KB tools and skip KB index loading (env: RADIANCE_KB_ENABLED=0).",
+    )
+    ap.add_argument(
+        "--enable-packs",
+        default=None,
+        help="Comma-separated KB allowlist of bundles, pack IDs, custom packs, or region:<CODE> (env: RADIANCE_KB_ENABLE_PACKS).",
+    )
+    ap.add_argument(
+        "--disable-packs",
+        default=None,
+        help="Comma-separated KB denylist of bundles, pack IDs, or region:<CODE> (env: RADIANCE_KB_DISABLE_PACKS).",
+    )
     ap.add_argument("--telemetry-log", type=Path, default=None)
     args = ap.parse_args()
 
+    eff_kb_enabled = parse_kb_enabled(args.no_kb)
     pool: Optional[BackendPool] = None
     if args.mode in ("omni_5", "omni_5_scoped", "omni_5_scoped_v2", "omni_5_scoped_v3", "omni_6"):
         pool = BackendPool(
@@ -459,6 +485,9 @@ def main() -> int:
             args.kb_path,
             args.skillpacks_dir,
             legacy_ergonomics=args.legacy_loop_compat,
+            kb_enabled=eff_kb_enabled,
+            enable_packs=args.enable_packs,
+            disable_packs=args.disable_packs,
         )
 
     handler = make_handler(
@@ -473,6 +502,7 @@ def main() -> int:
         legacy_loop_compat=args.legacy_loop_compat,
         drop_prior_think=args.drop_prior_think,
         max_model_len=args.max_model_len,
+        kb_enabled=eff_kb_enabled,
     )
     httpd = ThreadingHTTPServer((args.host, args.port), handler)
     print(

@@ -26,9 +26,9 @@ Every hardware auto-default is computed live at load time from **`dp.vram_free`*
    - **All other models (`Qwen3.8-27B`, `Gemma 4`, `Ripple-65B`, `Inkling-2`):** Stay safely on lossless `kv-cache-dtype: bf16` (zero unverified lossy defaults!).
    - **`.omni` Embedded `.hats` & Bundled SoftShield:** Serving a `.omni` container auto-activates its embedded `.hats` profile, and `Qwen4-35B-A3B` with CAST `.hats` automatically discovers the bundled `$RADIANCE_HOME/vectors/qwen4_cognitive_softshield_v1.bin`.
    - **Opt-In Multilingual Guard:** Add `multilingual-guard: auto` (or `--multilingual-guard auto`) on `Qwen4-35B-A3B` to load the bundled `$RADIANCE_HOME/vectors/qwen4_multilingual_guard_v2b_real.bin` (stays OFF by default).
-3. **Bundled 85-Pack Cross-Linked Offline Knowledge Base + Zero-Flag MCP & OpenAI Tool Proxy:**
-   - `cmake --install` and official GHCR containers automatically install `cos_exec_cli`, `radiance-coproc-mcp`, `radiance-omni-proxy`, **85 verified primary-source KB packs (`38,031` docs, `58,185` cross-linked edges, 0 GPL/NC/ND)**, and **87 `.skillpack`s** into `${PREFIX}/share/radiance/{coproc_kb,skillpacks}`.
-   - Zero-flag auto-discovery locates everything automatically — just run `radiance-coproc-mcp`! *(Note: slim `FROM scratch` ROCm containers bundle the native `cos_exec_cli` binary + all 85 KB packs inside `/opt/radiance`, while the pure-stdlib Python `radiance-coproc-mcp` / `radiance-omni-proxy` launchers run on the host or in Python-equipped containers, mirroring `rad-export`.)*
+3. **Bundled 5-Bundle Offline Knowledge Base (85 Source Packs, 38,031 Docs) + Zero-Flag MCP & OpenAI Tool Proxy:**
+   - `cmake --install` and official GHCR containers automatically install `cos_exec_cli`, `radiance-coproc-mcp`, `radiance-omni-proxy`, **5 clean domain bundles** (`code`, `cloud_infra`, `db_security`, `science_med`, `world_ref` — `11` compiled bundle/link files unpacking cleanly instead of ~250 loose files, compiling all **85 verified primary-source packs**, **`38,031` docs**, **`58,185` cross-linked edges**, `0` GPL/NC/ND), and `skillpacks/` (`bundle_manifest.json` + **87 lightweight `.skillpack` catalogs & primers**) into `${PREFIX}/share/radiance/{coproc_kb,skillpacks}`.
+   - Zero-flag auto-discovery locates everything automatically — just run `radiance-coproc-mcp`! *(Note: slim `FROM scratch` ROCm containers bundle the native `cos_exec_cli` binary + all 5 KB bundles inside `/opt/radiance`, while the pure-stdlib Python `radiance-coproc-mcp` / `radiance-omni-proxy` launchers run on the host or in Python-equipped containers, mirroring `rad-export`.)*
 
 ---
 
@@ -78,7 +78,17 @@ Each command generates a clean `radiance.yaml` via `rad-yaml` and starts `radian
 
 ---
 
-## Attaching the Bundled Offline Coprocessors (`omni_*` Tools + 85 KB Packs)
+## Attaching the Bundled Offline Coprocessors (`omni_*` Tools + 5 Clean KB Bundles)
+
+All 85 verified primary-source packs (`38,031` docs, `58,185` cross-linked edges) are pre-compiled into **5 clean domain bundles** inside `${PREFIX}/share/radiance/coproc_kb/en/` (`11` files total including `global_crosspack.links.jsonl`):
+
+| Bundle | Files | Scope | Docs |
+|---|---|---|---:|
+| **`code`** | `code.jsonl` + `code.links.jsonl` | Languages, frameworks, stdlibs, compilers, AI/ML/GPU, web/mobile, gamedev, embedded, shell, git, testing | `19,857` |
+| **`cloud_infra`** | `cloud_infra.jsonl` + `cloud_infra.links.jsonl` | Cloud (AWS/GCP), Kubernetes, Docker/OCI, IaC, DevOps, networking/proxies, OS/concurrency, distributed, data eng | `2,595` |
+| **`db_security`** | `db_security.jsonl` + `db_security.links.jsonl` | PostgreSQL, SQLite, DuckDB, Valkey, OpenSearch, ORMs, file formats, core RFCs, OWASP, NIST 800-63, CWE | `1,637` |
+| **`science_med`** | `science_med.jsonl` + `science_med.links.jsonl` | Physics, chemistry, biology, math, astronomy, earth, materials, medicine, pharmacology, epidemiology, aerospace/safety | `9,128` |
+| **`world_ref`** | `world_ref.jsonl` + `world_ref.links.jsonl` | World history, humanities, economics, accounting/GAAP, banking, law, supply chain, ISO codes, music theory, culinary | `4,814` |
 
 ### Option A: Zero-Flag MCP Server (Claude Desktop / Cursor / Pi / OpenCode / Any MCP Client)
 
@@ -104,10 +114,24 @@ radiance-omni-proxy --upstream http://127.0.0.1:8000 --port 8003
 ```
 
 Point any OpenAI-compatible client at `http://127.0.0.1:8003/v1` to get:
-- Built-in offline `omni_kb_search`, `omni_kb_get`, `omni_math`, `omni_sym`, `omni_lua` (`0 B` VRAM, 85 packs / 38,031 docs / 58,185 links)
+- Built-in offline `omni_kb_search`, `omni_kb_get`, `omni_math`, `omni_sym`, `omni_lua` (`0 B` VRAM, 5 bundles / 85 packs / 38,031 docs / 58,185 links)
 - **Strict client-tool safety:** caller-supplied `tools` always win on clash and are never intercepted
 - **Universal EOS-in-`<think>` recovery:** automatically rescues empty-content `stop` turns with one clean continuation turn
 - **Multi-turn context hygiene (`--drop-prior-think auto`):** automatically strips stale `<think>` blocks from completed older tool rounds if approaching context limits (or on HTTP 400 overflow), keeping all `tool_calls` and tool observations intact
+
+### Controlling KB Bundles, Packs, Regions, and Custom Drop-In Packs
+
+Both `radiance-coproc-mcp`, `radiance-omni-proxy`, and `cos_exec_cli` support first-class load-time KB filtering (CLI flags or environment variables):
+
+- **Disable KB completely (`0 ms` KB startup; keeps `omni_math`, `omni_sym`, `omni_lua`, `omni_verify` active):**
+  `radiance-coproc-mcp --no-kb` *(or `RADIANCE_KB_ENABLED=0`)*
+- **Disable specific bundles, individual subject packs, or jurisdictions (excluded at load time — hidden from search, `omni_kb_get`, `omni_kb_list_packs`, primers, and stripped from `LINKS:`):**
+  `radiance-coproc-mcp --disable-packs world_ref` *(or `RADIANCE_KB_DISABLE_PACKS=medicine,law` or `RADIANCE_KB_DISABLE_PACKS=region:US`)*
+- **Strict allowlist mode (accepts bundle names, individual packs, or your own custom drop-in packs; if combined with `--disable-packs`, allowlist is applied first then denylist subtracted):**
+  `radiance-coproc-mcp --enable-packs code,my_custom_pack` *(or `RADIANCE_KB_ENABLE_PACKS=code,cloud_infra`)*
+- **Drop-in custom private or non-English packs (zero compile step):**
+  Drop any `.jsonl` file (one `{"id","title","body",...}` JSON object per line, with optional `"lang"`, `"region"`, `"pack"`, `"tags"`) directly into `${PREFIX}/share/radiance/coproc_kb/` alongside the 5 bundles. It is indexed automatically on startup and respects `--enable-packs` / `--disable-packs` by filename stem or `"pack"` field.
+- **Language & Jurisdiction Note:** Built-in packs are indexed primarily in English (`36,788` `en`, plus `1,231` `es` and `12` `de` docs) with explicit `"region"` tags (`US`, `EU`, `global`). `omni_kb_search` instructs models to translate non-English queries into English or Latin/scientific terms when searching, note country/jurisdiction on law or finance topics, and answer in the user's language. You can drop in custom non-English or region-specific `.jsonl` packs at any time, or hide US-specific law/tax/civics docs with `--disable-packs region:US`.
 
 ---
 

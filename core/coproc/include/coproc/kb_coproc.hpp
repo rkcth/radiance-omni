@@ -43,6 +43,8 @@ struct KbConfig {
   uint64_t deterministic_budget = 2'000'000;
   std::chrono::milliseconds timeout{500};
   std::string tag = "kb";
+  std::vector<std::string> enable_packs;  // optional load-time allowlist (bundles, packs, skillpacks, region:<CODE>, lang:<CODE>)
+  std::vector<std::string> disable_packs; // optional load-time denylist (applied after enable_packs)
 };
 
 struct KbLink {
@@ -67,6 +69,8 @@ struct KbDoc {
   std::string pack;              // optional pack/source identifier (JSON "pack" or file stem)
   std::vector<std::string> tags; // optional stack/topic tags (JSON "tags" array)
   std::string version;           // optional pack version (JSON "version" or "pack@ver")
+  std::string bundle;            // optional domain bundle identifier (JSON "bundle", e.g. "code", "world_ref")
+  std::string region;            // optional region/jurisdiction code (JSON "region", e.g. "US", "EU", "global")
 };
 
 struct KbPosting {
@@ -79,6 +83,7 @@ struct KbSkillpackInfo {
   std::string semver;
   std::string content_hash;
   std::vector<std::string> kb_doc_prefixes;
+  std::string bundle;
 };
 
 struct KbSnapshot {

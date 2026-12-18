@@ -2,7 +2,7 @@
 
 > **OMNI-ONLY — DO NOT UPSTREAM** (`Omni-Only: true (do not upstream)`)
 
-Pure Python stdlib (zero pip dependencies, 100% CPU-only, `0 B` VRAM) MCP JSON-RPC 2.0 stdio server, OpenAI `/v1/chat/completions` tool loop, and local OpenAI proxy (`radiance-omni-proxy`) wrapping Radiance's `cos_exec_cli` coprocessors and bundled offline primary-source `.skillpack` knowledge base (**85 packs, 38,031 docs, 58,185 cross-linked edges, 87 `.skillpack`s**).
+Pure Python stdlib (zero pip dependencies, 100% CPU-only, `0 B` VRAM) MCP JSON-RPC 2.0 stdio server, OpenAI `/v1/chat/completions` tool loop, and local OpenAI proxy (`radiance-omni-proxy`) wrapping Radiance's `cos_exec_cli` coprocessors and bundled offline primary-source `.skillpack` knowledge base (**5 clean domain bundles** compiling **85 source packs, 38,031 docs, 58,185 cross-linked edges, and 87 `.skillpack`s**).
 
 All tool names strictly follow `omni_*` (`^[a-zA-Z0-9_-]{1,64}$`, zero dots) for 100% compatibility across OpenAI, Anthropic, Gemini, and MCP clients.
 
@@ -16,8 +16,24 @@ Token counts below use the deterministic `ceil(utf8_bytes / 4)` estimator (`cos_
 
 | Profile | Tools | MCP JSON Bytes | MCP Est. Tokens | OpenAI JSON Bytes | OpenAI Est. Tokens |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `core` (default) | 6 | `2,105` | `~527` | `2,285` | `~572` |
-| `all` (`--profile all`) | 9 | `3,032` | `~758` | `3,302` | `~826` |
+| `core` (default) | 6 | `2,391` | `~598` | `2,571` | `~643` |
+| `core` (`--no-kb`) | 4 | `1,343` | `~336` | `1,459` | `~365` |
+| `all` (`--profile all`) | 9 | `3,318` | `~830` | `3,588` | `~897` |
+
+### Built-In 5 Domain Bundles (`coproc_kb/en/`, 11 Compiled Files)
+- **`code`** (`19,857` docs) — Languages, frameworks, stdlibs, compilers, AI/ML/GPU, web/mobile, gamedev, embedded, shell, git, testing
+- **`cloud_infra`** (`2,595` docs) — Cloud (AWS/GCP), Kubernetes, Docker/OCI, IaC, DevOps, networking/proxies, OS/concurrency, distributed, data eng
+- **`db_security`** (`1,637` docs) — PostgreSQL, SQLite, DuckDB, Valkey, OpenSearch, ORMs, formats/RFCs, OWASP, NIST 800-63, CWE
+- **`science_med`** (`9,128` docs) — Physics, chemistry, biology, math, astronomy, earth, materials, medicine, pharmacology, epidemiology, aerospace/safety
+- **`world_ref`** (`4,814` docs) — History, humanities, economics, accounting/GAAP, banking, law, supply chain, ISO codes, music theory, culinary
+
+### KB Filtering, Opt-Out & Custom Drop-In Packs
+Supported across `radiance-coproc-mcp`, `radiance-omni-proxy`, and `cos_exec_cli`:
+- `--no-kb` / `RADIANCE_KB_ENABLED=0` — Hides all KB tools (`omni_kb_*`) and skips KB index loading completely (`0 ms` KB startup) while keeping `omni_math`, `omni_sym`, `omni_lua`, and `omni_verify` active.
+- `--disable-packs <csv>` / `RADIANCE_KB_DISABLE_PACKS=<csv>` — Excludes bundles (e.g. `world_ref`), individual subject packs (e.g. `medicine,law`), or jurisdictions (`region:US`, `region:EU`) at load time across search, `omni_kb_get`, `omni_kb_list_packs`, primers, and `LINKS:`.
+- `--enable-packs <csv>` / `RADIANCE_KB_ENABLE_PACKS=<csv>` — Strict allowlist accepting bundle names, individual pack IDs, or custom drop-in pack stems (when combined with `--disable-packs`, allowlist is applied first then denylist subtracted).
+- **Custom Drop-In `.jsonl` Packs:** Place any private or non-English `.jsonl` file directly in `coproc_kb/` alongside the 5 bundles — zero compile step, auto-indexed on startup, and controllable via `--enable-packs` / `--disable-packs`.
+- **Multilingual & Jurisdiction Guidance:** Built-in packs are indexed primarily in English (`en`, plus `es`/`de` reference packs) with `"region"` tags (`US`, `EU`, `global`). `omni_kb_search` prompts models to translate non-English queries to English or Latin/scientific terms, note jurisdiction on law/finance topics, and reply in the user's language.
 
 ### Default `core` Profile (6 tools)
 1. `omni_kb_search(query, pack?, limit?)` — BM25 search across offline primary-source KB packs (`limit` 1–8, default 3).
@@ -46,7 +62,7 @@ Token counts below use the deterministic `ceil(utf8_bytes / 4)` estimator (`cos_
   }
 }
 ```
-Pass `--profile all` for all 9 tools, and optionally `--kb-path`, `--skillpacks-dir`, `--cli-bin`, or `--timeout <sec>`.
+Pass `--profile all` for all 9 tools, `--no-kb` / `--disable-packs` / `--enable-packs` for KB scoping, and optionally `--kb-path`, `--skillpacks-dir`, `--cli-bin`, or `--timeout <sec>`.
 
 ### Codex (`~/.codex/config.toml`)
 ```toml
@@ -58,7 +74,7 @@ command = "radiance-coproc-mcp"
 ```bash
 radiance-omni-proxy --upstream http://127.0.0.1:8000 --port 8003
 ```
-Supports `--mode omni_5|omni_6|passthrough`, `--drop-prior-think auto|always|never`, and `--max-model-len N`.
+Supports `--mode omni_5|omni_6|passthrough`, `--no-kb`, `--enable-packs`, `--disable-packs`, `--drop-prior-think auto|always|never`, and `--max-model-len N`.
 
 ---
 

@@ -43,6 +43,7 @@ if __package__ in (None, ""):
         DEFAULT_KB_PATH,
         DEFAULT_MAX_OUTPUT_BYTES,
         DEFAULT_SKILLPACKS_DIR,
+        KB_TOOL_NAMES,
         TOOL_SPECS,
         CoprocBackend,
         CoprocBackendError,
@@ -51,6 +52,7 @@ if __package__ in (None, ""):
         _cap_output_head_tail,
         estimate_schema_tokens,
         get_tool_specs,
+        parse_kb_enabled,
     )
 else:
     from .coproc_backend import (
@@ -58,6 +60,7 @@ else:
         DEFAULT_KB_PATH,
         DEFAULT_MAX_OUTPUT_BYTES,
         DEFAULT_SKILLPACKS_DIR,
+        KB_TOOL_NAMES,
         TOOL_SPECS,
         CoprocBackend,
         CoprocBackendError,
@@ -66,6 +69,7 @@ else:
         _cap_output_head_tail,
         estimate_schema_tokens,
         get_tool_specs,
+        parse_kb_enabled,
     )
 
 __all__ = [
@@ -125,7 +129,7 @@ CORE5_SCOPED_DESCRIPTIONS: Dict[str, str] = {
 }
 
 DOMAIN_TO_OMNI_TOOLS: Dict[str, Tuple[str, ...]] = {
-    "kb": ("omni_kb_search", "omni_kb_get", "omni_kb_list_packs"),
+    "kb": ("omni_kb_search", "omni_kb_get", "omni_kb_list_packs", "omni_kb_primer"),
     "math": ("omni_math",),
     "sym": ("omni_sym",),
     "cas": ("omni_sym",),
@@ -287,8 +291,10 @@ CORE5_SCOPED_V3_DESCRIPTIONS: Dict[str, str] = {
         "BM25 search across the offline primary-source reference library (returns doc_id, pack, "
         "titles, and snippets across technical, scientific, standards, and domain manuals). "
         "Use for authoritative external specs, API signatures, RFCs, constants, standards, or "
-        "multi-hop docs. Skip for conceptual meta-questions about chat/prompt syntax, casual chat, "
-        "creative writing, opinions, or trivial self-contained tasks."
+        "multi-hop docs. Built-in packs are indexed in English — translate non-English queries "
+        "to English or Latin/scientific terms when searching, note country/jurisdiction on law "
+        "or finance topics, and answer in the user's language. Skip for conceptual meta-questions "
+        "about chat/prompt syntax, casual chat, creative writing, opinions, or trivial self-contained tasks."
     ),
     "omni_kb_get": (
         "Fetch full offline reference doc(s) by exact doc_id (or batch doc_ids up to 6) with "
@@ -327,7 +333,7 @@ CORE5_SCOPED_V3_SYSTEM_CONTRACT: str = (
 )
 
 
-def get_openai_tools(profile: str = "core") -> List[Dict[str, Any]]:
+def get_openai_tools(profile: str = "core", *, kb_enabled: bool = True) -> List[Dict[str, Any]]:
     """Export compact OpenAI Chat Completions tool definitions for `core` (6), `core5_scoped` (5), `core5_scoped_v2` (5), `core5_scoped_v3` (5), or `all` (9)."""
     tools: List[Dict[str, Any]] = []
     if profile in ("core5_scoped", "core5_scoped_v2", "core5_scoped_v3"):
@@ -338,6 +344,8 @@ def get_openai_tools(profile: str = "core") -> List[Dict[str, Any]]:
         else:
             desc_map = CORE5_SCOPED_V3_DESCRIPTIONS
         for name in CORE5_SCOPED_TOOL_NAMES:
+            if not kb_enabled and name in KB_TOOL_NAMES:
+                continue
             spec = TOOL_SPECS[name]
             tools.append(
                 {
@@ -350,7 +358,7 @@ def get_openai_tools(profile: str = "core") -> List[Dict[str, Any]]:
                 }
             )
         return tools
-    for spec in get_tool_specs(profile):
+    for spec in get_tool_specs(profile, kb_enabled=kb_enabled):
         tools.append(
             {
                 "type": "function",
@@ -425,6 +433,7 @@ def resolve_tool_routing(
     client_tools_exclusive: bool = False,
     domain_overrides: Optional[Iterable[str]] = None,
     legacy_mode: bool = False,
+    kb_enabled: bool = True,
 ) -> Dict[str, Any]:
     """Compute merged tool schemas and exact client-vs-omni execution routing.
 
@@ -448,6 +457,8 @@ def resolve_tool_routing(
         client_names_lower.add(cname.lower())
 
     suppressed = _expand_domain_overrides(domain_overrides)
+    if not kb_enabled:
+        suppressed.update(KB_TOOL_NAMES)
     if client_tools_exclusive and client_list:
         suppressed.update(TOOL_SPECS.keys())
     elif yield_on_client_tools and client_list:
@@ -484,6 +495,7 @@ def merge_with_client_tools(
     yield_on_client_tools: bool = False,
     client_tools_exclusive: bool = False,
     domain_overrides: Optional[Iterable[str]] = None,
+    kb_enabled: bool = True,
 ) -> List[Dict[str, Any]]:
     """Merge caller `client_tools` with `omni_*` tools; client tools ALWAYS win on clash."""
     return resolve_tool_routing(
@@ -492,6 +504,7 @@ def merge_with_client_tools(
         yield_on_client_tools=yield_on_client_tools,
         client_tools_exclusive=client_tools_exclusive,
         domain_overrides=domain_overrides,
+        kb_enabled=kb_enabled,
     )["tools"]
 
 
@@ -711,6 +724,9 @@ def run_with_omni_tools(
     legacy_loop_compat: bool = False,
     drop_prior_think: str | bool = "auto",
     max_model_len: Optional[int] = None,
+    kb_enabled: Optional[bool] = None,
+    enable_packs: Optional[str | Sequence[str]] = None,
+    disable_packs: Optional[str | Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Run a bounded multi-turn OpenAI tool-execution loop with `omni_*` coprocessors.
 
@@ -736,6 +752,11 @@ def run_with_omni_tools(
         raise ValueError("max_tool_rounds must be >= 0")
     drop_mode = _normalize_drop_prior_think(drop_prior_think)
 
+    if kb_enabled is None:
+        eff_kb_enabled = getattr(backend, "kb_enabled", parse_kb_enabled()) if backend is not None else parse_kb_enabled()
+    else:
+        eff_kb_enabled = bool(kb_enabled)
+
     routing = resolve_tool_routing(
         client_tools=client_tools,
         profile=profile,
@@ -743,6 +764,7 @@ def run_with_omni_tools(
         client_tools_exclusive=client_tools_exclusive,
         domain_overrides=domain_overrides,
         legacy_mode=legacy_loop_compat,
+        kb_enabled=eff_kb_enabled,
     )
     merged_tools: List[Dict[str, Any]] = routing["tools"]
     active_omni_names: Set[str] = routing["active_omni_names"]
@@ -758,6 +780,9 @@ def run_with_omni_tools(
             call_timeout_s=tool_timeout_s,
             max_output_bytes=max_tool_output_bytes,
             legacy_ergonomics=legacy_loop_compat,
+            kb_enabled=eff_kb_enabled,
+            enable_packs=enable_packs,
+            disable_packs=disable_packs,
         )
 
     t0 = time.perf_counter()

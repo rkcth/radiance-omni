@@ -529,6 +529,8 @@ bool load_jsonl_file(const std::filesystem::path& p, const KbConfig& cfg,
     if (auto* v = find_obj_member(val, "title"); v && v->kind == JsonValue::Kind::String) d.title = v->text;
     if (auto* v = find_obj_member(val, "domain"); v && v->kind == JsonValue::Kind::String) d.domain = lower_ascii(v->text);
     if (auto* v = find_obj_member(val, "pack"); v && v->kind == JsonValue::Kind::String) d.pack = lower_ascii(v->text);
+    if (auto* v = find_obj_member(val, "bundle"); v && v->kind == JsonValue::Kind::String) d.bundle = lower_ascii(trim_sv(v->text));
+    if (auto* v = find_obj_member(val, "region"); v && v->kind == JsonValue::Kind::String) d.region = lower_ascii(trim_sv(v->text));
     if (auto* v = find_obj_member(val, "version"); v && v->kind == JsonValue::Kind::String) d.version = lower_ascii(trim_sv(v->text));
     else if (auto* v2 = find_obj_member(val, "pack_version"); v2 && v2->kind == JsonValue::Kind::String) d.version = lower_ascii(trim_sv(v2->text));
     if (size_t at = d.pack.find('@'); at != std::string::npos) {
@@ -584,6 +586,7 @@ bool load_jsonl_file(const std::filesystem::path& p, const KbConfig& cfg,
     if (d.title.empty()) d.title = d.id;
     if (d.domain.empty()) d.domain = lower_ascii(p.stem().string());
     if (d.pack.empty()) d.pack = lower_ascii(p.stem().string());
+    if (d.region.empty()) d.region = "global";
     total_bytes += d.title.size() + d.body.size() + d.id.size();
     docs.push_back(std::move(d));
   }
@@ -614,6 +617,7 @@ bool load_links_overlay_file(const std::filesystem::path& p, std::vector<Pending
     if (!je.ok || val.kind != JsonValue::Kind::Object) continue;
     std::string src, dst, rel = "see_also";
     if (auto* v = find_obj_member(val, "src"); v && v->kind == JsonValue::Kind::String) src = v->text;
+    else if (auto* v2 = find_obj_member(val, "source"); v2 && v2->kind == JsonValue::Kind::String) src = v2->text;
     if (auto* v = find_obj_member(val, "dst"); v && v->kind == JsonValue::Kind::String) dst = v->text;
     else if (auto* v2 = find_obj_member(val, "target"); v2 && v2->kind == JsonValue::Kind::String) dst = v2->text;
     if (auto* v = find_obj_member(val, "rel"); v && v->kind == JsonValue::Kind::String && !v->text.empty()) {
@@ -963,6 +967,7 @@ bool matches_pack_prefix(const KbDoc& d, std::string_view pfx) {
   bool id_ok = pack_id.empty();
   if (!id_ok) {
     if (!d.pack.empty() && lower_ascii(d.pack).rfind(pack_id, 0) == 0) id_ok = true;
+    else if (!d.bundle.empty() && lower_ascii(d.bundle) == pack_id) id_ok = true;
     else if (!d.id.empty() && lower_ascii(d.id).rfind(pack_id, 0) == 0) id_ok = true;
     else if (!d.domain.empty() && lower_ascii(d.domain).rfind(pack_id, 0) == 0) id_ok = true;
     else {
@@ -1150,6 +1155,9 @@ std::unordered_map<std::string, KbSkillpackInfo> load_skillpack_manifests_from_p
     if (auto* vh = find_obj_member(val, "content_hash"); vh && vh->kind == JsonValue::Kind::String) {
       info.content_hash = lower_ascii(trim_sv(vh->text));
     }
+    if (auto* vb = find_obj_member(val, "bundle"); vb && vb->kind == JsonValue::Kind::String) {
+      info.bundle = lower_ascii(trim_sv(vb->text));
+    }
     if (auto* vp = find_obj_member(val, "kb_doc_prefixes"); vp && vp->kind == JsonValue::Kind::Array) {
       for (const auto& elem : vp->elements) {
         if (info.kb_doc_prefixes.size() >= 64u) break;
@@ -1168,7 +1176,197 @@ std::unordered_map<std::string, KbSkillpackInfo> load_skillpack_manifests_from_p
     }
     out[info.id] = std::move(info);
   }
+
+  // Optional bundle_manifest.json enriches skillpacks with their parent bundle ID if not stamped in manifest.json.
+  {
+    const fs::path bm_path = canon_root / "bundle_manifest.json";
+    if (!fs::is_symlink(bm_path, ec) && !ec && fs::is_regular_file(bm_path, ec) && !ec) {
+      const auto fsz = fs::file_size(bm_path, ec);
+      if (!ec && fsz > 0 && fsz <= 1024u * 1024u) {
+        std::ifstream ifs(bm_path, std::ios::binary);
+        if (ifs) {
+          std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+          JsonValue val;
+          if (json_parse(raw, 16, dummy_exec, val).ok && val.kind == JsonValue::Kind::Object) {
+            if (auto* bundles = find_obj_member(val, "bundles"); bundles && bundles->kind == JsonValue::Kind::Array) {
+              for (const auto& bobj : bundles->elements) {
+                if (bobj.kind != JsonValue::Kind::Object) continue;
+                auto* bid = find_obj_member(bobj, "id");
+                auto* sps = find_obj_member(bobj, "skillpacks");
+                if (!bid || bid->kind != JsonValue::Kind::String || !sps || sps->kind != JsonValue::Kind::Array) continue;
+                const std::string bname = lower_ascii(trim_sv(bid->text));
+                if (bname.empty()) continue;
+                for (const auto& sp_el : sps->elements) {
+                  if (sp_el.kind != JsonValue::Kind::String) continue;
+                  const std::string sp_id = lower_ascii(trim_sv(sp_el.text));
+                  auto it = out.find(sp_id);
+                  if (it != out.end() && it->second.bundle.empty()) {
+                    it->second.bundle = bname;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
   return out;
+}
+
+std::unordered_set<std::string> collect_known_bundles(
+    const std::vector<KbDoc>& docs,
+    const std::unordered_map<std::string, KbSkillpackInfo>& skillpacks) {
+  std::unordered_set<std::string> bundles = {
+      "code", "cloud_infra", "db_security", "science_med", "world_ref",
+  };
+  for (const auto& d : docs) {
+    if (!d.bundle.empty()) bundles.insert(lower_ascii(d.bundle));
+  }
+  for (const auto& kv : skillpacks) {
+    if (!kv.second.bundle.empty()) bundles.insert(lower_ascii(kv.second.bundle));
+  }
+  return bundles;
+}
+
+bool doc_matches_load_selector(
+    const KbDoc& d,
+    std::string_view raw_sel,
+    const std::unordered_map<std::string, KbSkillpackInfo>& skillpacks,
+    const std::unordered_set<std::string>& known_bundles) {
+  const std::string sel = lower_ascii(trim_sv(raw_sel));
+  if (sel.empty()) return false;
+  if (sel.rfind("region:", 0) == 0 && sel.size() > 7) {
+    const std::string target_reg = sel.substr(7);
+    const std::string doc_reg = d.region.empty() ? std::string("global") : lower_ascii(d.region);
+    return doc_reg == target_reg;
+  }
+  if (sel.rfind("lang:", 0) == 0 && sel.size() > 5) {
+    return !d.lang.empty() && lower_ascii(d.lang) == sel.substr(5);
+  }
+  if (sel.rfind("bundle:", 0) == 0 && sel.size() > 7) {
+    return !d.bundle.empty() && lower_ascii(d.bundle) == sel.substr(7);
+  }
+
+  const std::string lbundle = lower_ascii(d.bundle);
+  const std::string lpack = lower_ascii(d.pack);
+  const std::string ldom = lower_ascii(d.domain);
+
+  // Known bundle names match ONLY by bundle (or exact pack name), preventing accidental
+  // word collisions (e.g. `code` matching `hist:code_of_hammurabi` in `world_ref`).
+  if (known_bundles.count(sel)) {
+    return lbundle == sel || lpack == sel;
+  }
+
+  // Exact skillpack ID match expands via manifest kb_doc_prefixes.
+  if (auto it = skillpacks.find(sel); it != skillpacks.end()) {
+    if (lpack == sel || ldom == sel) return true;
+    for (const auto& pfx : it->second.kb_doc_prefixes) {
+      if (!pfx.empty() && matches_pack_prefix(d, pfx)) return true;
+    }
+    return false;
+  }
+
+  // Exact pack/domain match (covers raw source packs & custom drop-in .jsonl files).
+  if (lpack == sel || ldom == sel) return true;
+
+  // Token-boundary match on pack, domain, and tags (e.g. `medicine` -> `s2b_medicine_pathology_pharmacology_imaging`).
+  if (field_matches_stack_token(lpack, sel) || field_matches_stack_token(ldom, sel)) return true;
+  for (const auto& tag : d.tags) {
+    if (field_matches_stack_token(lower_ascii(tag), sel)) return true;
+  }
+
+  // OpenStax subject segment (`openstax:<lang>:<subject>:*`) for clean subject filtering (e.g. `law`, `physics`).
+  if (d.id.size() > 9 && lower_ascii(std::string_view(d.id).substr(0, 9)) == "openstax:") {
+    const size_t c1 = d.id.find(':', 9);
+    if (c1 != std::string::npos) {
+      const size_t c2 = d.id.find(':', c1 + 1);
+      if (c2 != std::string::npos && c2 > c1 + 1) {
+        const std::string subj = lower_ascii(std::string_view(d.id).substr(c1 + 1, c2 - (c1 + 1)));
+        if (subj == sel) return true;
+      }
+    }
+  }
+
+  // Subject shorthand matching any skillpack ID token (e.g. `medicine` -> `medicine-pathology-pharmacology-imaging-primary`).
+  for (const auto& kv : skillpacks) {
+    if (field_matches_stack_token(kv.first, sel)) {
+      for (const auto& pfx : kv.second.kb_doc_prefixes) {
+        if (!pfx.empty() && matches_pack_prefix(d, pfx)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool doc_allowed_by_config(
+    const KbDoc& d,
+    const KbConfig& cfg,
+    const std::unordered_map<std::string, KbSkillpackInfo>& skillpacks,
+    const std::unordered_set<std::string>& known_bundles) {
+  if (!cfg.enable_packs.empty()) {
+    bool allowed = false;
+    for (const auto& sel : cfg.enable_packs) {
+      if (doc_matches_load_selector(d, sel, skillpacks, known_bundles)) {
+        allowed = true;
+        break;
+      }
+    }
+    if (!allowed) return false;
+  }
+  for (const auto& sel : cfg.disable_packs) {
+    if (doc_matches_load_selector(d, sel, skillpacks, known_bundles)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool skillpack_matches_load_selector(
+    const std::string& sp_id_lower,
+    const KbSkillpackInfo* info,
+    std::string_view raw_sel,
+    const std::unordered_set<std::string>& known_bundles) {
+  const std::string sel = lower_ascii(trim_sv(raw_sel));
+  if (sel.empty()) return false;
+  if (sel.rfind("region:", 0) == 0 || sel.rfind("lang:", 0) == 0) return false;
+  if (sel.rfind("bundle:", 0) == 0 && sel.size() > 7) {
+    return info && !info->bundle.empty() && lower_ascii(info->bundle) == sel.substr(7);
+  }
+  if (known_bundles.count(sel)) {
+    return (info && !info->bundle.empty() && lower_ascii(info->bundle) == sel) || sp_id_lower == sel;
+  }
+  if (sp_id_lower == sel) return true;
+  return field_matches_stack_token(sp_id_lower, sel);
+}
+
+bool skillpack_allowed_by_config(
+    const std::string& sp_id,
+    const KbSkillpackInfo* info,
+    const KbConfig& cfg,
+    const std::unordered_set<std::string>& known_bundles) {
+  const std::string sp_low = lower_ascii(trim_sv(sp_id));
+  if (sp_low.empty()) return false;
+  if (!cfg.enable_packs.empty()) {
+    bool has_pack_allow = false;
+    bool matched = false;
+    for (const auto& raw_sel : cfg.enable_packs) {
+      const std::string sel = lower_ascii(trim_sv(raw_sel));
+      if (sel.empty() || sel.rfind("region:", 0) == 0 || sel.rfind("lang:", 0) == 0) continue;
+      has_pack_allow = true;
+      if (skillpack_matches_load_selector(sp_low, info, sel, known_bundles)) {
+        matched = true;
+        break;
+      }
+    }
+    if (has_pack_allow && !matched) return false;
+  }
+  for (const auto& sel : cfg.disable_packs) {
+    if (skillpack_matches_load_selector(sp_low, info, sel, known_bundles)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 std::string build_kb_toc_line(const KbSnapshot* snap,
@@ -1370,13 +1568,28 @@ std::string KbCoprocessor::format_mounted_primer(const std::vector<std::string>&
   auto snap = load_snapshot();
 
   // Build deterministic cache key from (snapshot_gen, budget, sorted clean pack IDs + content_hash).
+  const bool has_pack_filters = !cfg_.enable_packs.empty() || !cfg_.disable_packs.empty();
+  std::unordered_map<std::string, KbSkillpackInfo> filter_manifests;
+  std::unordered_set<std::string> known_bundles;
+  if (has_pack_filters) {
+    filter_manifests = load_skillpack_manifests_from_path(sp_root);
+    static const std::vector<KbDoc> kEmptyDocs;
+    known_bundles = collect_known_bundles(snap ? snap->docs : kEmptyDocs, filter_manifests);
+  }
   std::vector<std::string> clean_ids;
   clean_ids.reserve(packs.size());
   for (const auto& raw_sp : packs) {
     std::string_view sv = trim_sv(raw_sp);
     if (size_t at = sv.find('@'); at != std::string_view::npos) sv = sv.substr(0, at);
     std::string norm;
-    if (is_valid_skill_domain(sv, norm)) clean_ids.push_back(std::move(norm));
+    if (!is_valid_skill_domain(sv, norm)) continue;
+    if (has_pack_filters) {
+      const KbSkillpackInfo* info = nullptr;
+      auto mit = filter_manifests.find(norm);
+      if (mit != filter_manifests.end()) info = &mit->second;
+      if (!skillpack_allowed_by_config(norm, info, cfg_, known_bundles)) continue;
+    }
+    clean_ids.push_back(std::move(norm));
   }
   if (clean_ids.empty()) return {};
   std::sort(clean_ids.begin(), clean_ids.end());
@@ -1497,6 +1710,24 @@ std::shared_ptr<KbSnapshot> KbCoprocessor::build_snapshot(
 void KbCoprocessor::load_docs(std::vector<KbDoc> docs) {
   const uint64_t next_gen = gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
   auto manifests = load_skillpack_manifests_from_path(resolve_skillpacks_dir(cfg_));
+  if (!cfg_.enable_packs.empty() || !cfg_.disable_packs.empty()) {
+    const auto known_bundles = collect_known_bundles(docs, manifests);
+    std::vector<KbDoc> filtered_docs;
+    filtered_docs.reserve(docs.size());
+    for (auto& d : docs) {
+      if (doc_allowed_by_config(d, cfg_, manifests, known_bundles)) {
+        filtered_docs.push_back(std::move(d));
+      }
+    }
+    docs = std::move(filtered_docs);
+    for (auto it = manifests.begin(); it != manifests.end(); ) {
+      if (!skillpack_allowed_by_config(it->first, &it->second, cfg_, known_bundles)) {
+        it = manifests.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
   publish_snapshot(build_snapshot(std::move(docs), next_gen, cfg_.max_links_stored, std::move(manifests)));
 }
 
@@ -1564,6 +1795,29 @@ bool KbCoprocessor::reindex(std::string* err) {
     }
   }
 
+  auto manifests = load_skillpack_manifests_from_path(resolve_skillpacks_dir(cfg_));
+
+  // Enforce load-time --enable-packs / --disable-packs BEFORE applying link overlays or
+  // building the snapshot so disabled docs and links pointing to them NEVER leak.
+  if (!cfg_.enable_packs.empty() || !cfg_.disable_packs.empty()) {
+    const auto known_bundles = collect_known_bundles(docs, manifests);
+    std::vector<KbDoc> filtered_docs;
+    filtered_docs.reserve(docs.size());
+    for (auto& d : docs) {
+      if (doc_allowed_by_config(d, cfg_, manifests, known_bundles)) {
+        filtered_docs.push_back(std::move(d));
+      }
+    }
+    docs = std::move(filtered_docs);
+    for (auto it = manifests.begin(); it != manifests.end(); ) {
+      if (!skillpack_allowed_by_config(it->first, &it->second, cfg_, known_bundles)) {
+        it = manifests.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
   // Apply separate offline linker-pass overlays (*.links.jsonl) across all mounted packs
   if (!link_overlay_files.empty() && !docs.empty()) {
     std::unordered_map<std::string, uint32_t> id_map;
@@ -1590,7 +1844,6 @@ bool KbCoprocessor::reindex(std::string* err) {
   }
 
   const uint64_t next_gen = gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
-  auto manifests = load_skillpack_manifests_from_path(resolve_skillpacks_dir(cfg_));
   publish_snapshot(build_snapshot(std::move(docs), next_gen, cfg_.max_links_stored, std::move(manifests)));
   return true;
 }
@@ -1624,6 +1877,18 @@ CoResult KbCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) {
     if (sp_root.empty()) {
       return make_kb_result("NOT_FOUND skill:" + domain,
                             COS_STATUS_EMPTY, COS_CODE_UNKNOWN, COS_SEVERITY_INFO, 0, domain);
+    }
+    if (!cfg_.enable_packs.empty() || !cfg_.disable_packs.empty()) {
+      auto all_manifests = load_skillpack_manifests_from_path(sp_root);
+      static const std::vector<KbDoc> kEmptyDocs;
+      const auto known_bundles = collect_known_bundles(kEmptyDocs, all_manifests);
+      const KbSkillpackInfo* info = nullptr;
+      auto mit = all_manifests.find(domain);
+      if (mit != all_manifests.end()) info = &mit->second;
+      if (!skillpack_allowed_by_config(domain, info, cfg_, known_bundles)) {
+        return make_kb_result("NOT_FOUND skill:" + domain,
+                              COS_STATUS_EMPTY, COS_CODE_UNKNOWN, COS_SEVERITY_INFO, 0, domain);
+      }
     }
     std::error_code fs_ec;
     const fs::path canon_root = fs::canonical(sp_root, fs_ec);
@@ -1824,9 +2089,10 @@ CoResult KbCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) {
     q = rest;
   }
 
-  // Optional `domain:<name>`, `lang:<code>`, `pack:<id>[@ver]`, and `top:<N>` filters
+  // Optional `domain:<name>`, `lang:<code>`, `region:<code>`, `pack:<id>[@ver]`, and `top:<N>` filters
   std::string filter_domain;
   std::string filter_lang;
+  std::string filter_region;
   std::string filter_pack;
   size_t top_k = cfg_.default_top_k;
   std::string query_clean;
@@ -1843,6 +2109,8 @@ CoResult KbCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) {
         filter_domain = ltok.substr(7);
       } else if (ltok.rfind("lang:", 0) == 0 && ltok.size() > 5) {
         filter_lang = ltok.substr(5);
+      } else if (ltok.rfind("region:", 0) == 0 && ltok.size() > 7) {
+        filter_region = ltok.substr(7);
       } else if (ltok.rfind("pack:", 0) == 0 && ltok.size() > 5) {
         filter_pack = ltok.substr(5);
       } else if (ltok.rfind("top:", 0) == 0 && ltok.size() > 4) {
@@ -1885,6 +2153,7 @@ CoResult KbCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) {
         const KbDoc& cand = snap->docs[idx];
         if (!filter_domain.empty() && cand.domain != filter_domain) continue;
         if (!filter_lang.empty() && cand.lang != filter_lang) continue;
+        if (!filter_region.empty() && (cand.region.empty() ? std::string("global") : lower_ascii(cand.region)) != filter_region) continue;
         if (!filter_pack.empty() && !matches_pack_filter_expanded(cand, filter_pack, &snap->skillpacks)) continue;
         if (!mounted_packs.empty() && !doc_matches_any_mounted_pack(cand, mounted_packs, &snap->skillpacks)) continue;
         matched.push_back(idx);
@@ -2099,6 +2368,7 @@ CoResult KbCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) {
         const KbDoc& d = snap->docs[post.doc_idx];
         if (!filter_domain.empty() && d.domain != filter_domain) continue;
         if (!filter_lang.empty() && d.lang != filter_lang) continue;
+        if (!filter_region.empty() && (d.region.empty() ? std::string("global") : lower_ascii(d.region)) != filter_region) continue;
         if (!filter_pack.empty() && !matches_pack_filter_expanded(d, filter_pack, &snap->skillpacks)) continue;
         if (!mounted_packs.empty() && !doc_matches_any_mounted_pack(d, mounted_packs, &snap->skillpacks)) continue;
         const double tf = static_cast<double>(post.tf);

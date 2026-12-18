@@ -34,11 +34,13 @@ if __package__ in (None, ""):
         DEFAULT_CLI_BIN,
         DEFAULT_KB_PATH,
         DEFAULT_SKILLPACKS_DIR,
+        KB_TOOL_NAMES,
         CoprocBackend,
         CoprocBackendError,
         CoprocTimeoutError,
         CoprocValidationError,
         get_mcp_tools,
+        parse_kb_enabled,
     )
     from openai_tool_loop import _infer_yielded_omni_tools  # type: ignore[import-not-found]
 else:
@@ -48,11 +50,13 @@ else:
         DEFAULT_CLI_BIN,
         DEFAULT_KB_PATH,
         DEFAULT_SKILLPACKS_DIR,
+        KB_TOOL_NAMES,
         CoprocBackend,
         CoprocBackendError,
         CoprocTimeoutError,
         CoprocValidationError,
         get_mcp_tools,
+        parse_kb_enabled,
     )
     from .openai_tool_loop import _infer_yielded_omni_tools
 
@@ -83,9 +87,15 @@ class McpStdioServer:
         self.backend = backend
         self.profile = profile
         base_allowed = CORE_TOOL_NAMES if profile == "core" else ALL_TOOL_NAMES
+        if not getattr(backend, "kb_enabled", True):
+            base_allowed = tuple(t for t in base_allowed if t not in KB_TOOL_NAMES)
         yielded = _infer_yielded_omni_tools(host_tools) if host_tools else set()
         self.allowed_tools = tuple(t for t in base_allowed if t not in yielded)
-        self._mcp_tools = [t for t in get_mcp_tools(profile) if t["name"] in self.allowed_tools]
+        self._mcp_tools = [
+            t
+            for t in get_mcp_tools(profile, kb_enabled=getattr(backend, "kb_enabled", True))
+            if t["name"] in self.allowed_tools
+        ]
         self._initialized = False
 
     def handle_message(self, msg: Any) -> Optional[Dict[str, Any]]:
@@ -343,6 +353,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="",
         help="Optional comma-separated host tool names (e.g. 'bash,run_command') to auto-yield overlapping omni_* tools.",
     )
+    p.add_argument(
+        "--no-kb",
+        action="store_true",
+        default=False,
+        help="Disable all KB tools and skip KB index loading (env: RADIANCE_KB_ENABLED=0).",
+    )
+    p.add_argument(
+        "--enable-packs",
+        default=None,
+        help="Comma-separated KB allowlist of bundles, pack IDs, custom packs, or region:<CODE> (env: RADIANCE_KB_ENABLE_PACKS).",
+    )
+    p.add_argument(
+        "--disable-packs",
+        default=None,
+        help="Comma-separated KB denylist of bundles, pack IDs, or region:<CODE> (env: RADIANCE_KB_DISABLE_PACKS).",
+    )
     return p
 
 
@@ -359,6 +385,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         skillpacks_dir=args.skillpacks_dir,
         call_timeout_s=args.timeout,
         eager_start=args.eager_start,
+        kb_enabled=parse_kb_enabled(args.no_kb),
+        enable_packs=args.enable_packs,
+        disable_packs=args.disable_packs,
     )
     host_tools = [
         {"type": "function", "function": {"name": n.strip(), "description": ""}}

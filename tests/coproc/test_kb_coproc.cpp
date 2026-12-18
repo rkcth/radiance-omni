@@ -729,3 +729,156 @@ TEST(kb_g43_manifest_prefix_expansion_and_mounted_primer) {
 
   fs::remove_all(root, ec);
 }
+
+TEST(kb_bundle_enable_disable_and_region_filters) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::path root = fs::temp_directory_path() / "coproc_kb_bundle_filter_test";
+  fs::remove_all(root, ec);
+  fs::create_directories(root / "coproc_kb" / "en");
+  fs::create_directories(root / "skillpacks" / "culinary");
+  fs::create_directories(root / "skillpacks" / "medicine-pathology-pharmacology-imaging-primary");
+  fs::create_directories(root / "skillpacks" / "rust");
+
+  {
+    std::ofstream(root / "skillpacks" / "culinary" / "manifest.json")
+        << R"({"id":"culinary","semver":"1.0.0","bundle":"world_ref","kb_doc_prefixes":["culinary:"]})";
+    std::ofstream(root / "skillpacks" / "culinary" / "primer.md") << "Culinary primer.\n";
+    std::ofstream(root / "skillpacks" / "medicine-pathology-pharmacology-imaging-primary" / "manifest.json")
+        << R"({"id":"medicine-pathology-pharmacology-imaging-primary","semver":"1.0.0","bundle":"science_med","kb_doc_prefixes":["pharmtox:"]})";
+    std::ofstream(root / "skillpacks" / "medicine-pathology-pharmacology-imaging-primary" / "primer.md")
+        << "Medicine primer.\n";
+    std::ofstream(root / "skillpacks" / "rust" / "manifest.json")
+        << R"({"id":"rust","semver":"1.0.0","bundle":"code","kb_doc_prefixes":["rustref:"]})";
+    std::ofstream(root / "skillpacks" / "rust" / "primer.md") << "Rust primer.\n";
+  }
+
+  {
+    std::ofstream(root / "coproc_kb" / "en" / "code.jsonl")
+        << R"({"id":"rustref:ownership","title":"Rust Ownership","pack":"p1a_languages_stdlibs_primary","domain":"rust","bundle":"code","lang":"en","region":"global","body":"Ownership and borrowing rules in Rust."})" << "\n";
+    std::ofstream(root / "coproc_kb" / "en" / "science_med.jsonl")
+        << R"({"id":"pharmtox:half_life","title":"Drug Half Life","pack":"s2b_medicine_pathology_pharmacology_imaging","domain":"s2b_medicine_pathology_pharmacology_imaging","bundle":"science_med","lang":"en","region":"global","body":"Pharmacokinetic elimination half-life."})" << "\n"
+        << R"({"id":"pdgpart:boson","title":"Higgs Boson","pack":"s1a_physics_advanced_condensed_nuclear_plasma","domain":"s1a_physics_advanced_condensed_nuclear_plasma","bundle":"science_med","lang":"en","region":"global","body":"Scalar boson mass 125 GeV."})" << "\n";
+    std::ofstream(root / "coproc_kb" / "en" / "world_ref.jsonl")
+        << R"({"id":"culinary:pie","title":"Pie Crust","pack":"culinary","domain":"culinary","bundle":"world_ref","lang":"en","region":"global","body":"Flaky butter pie crust ratio."})" << "\n"
+        << R"({"id":"hist:code_of_hammurabi","title":"Code of Hammurabi","pack":"history_world","domain":"history","bundle":"world_ref","lang":"en","region":"global","body":"Ancient Babylonian legal code."})" << "\n"
+        << R"({"id":"publaw:hipaa:160","title":"HIPAA Definitions","pack":"p7b_gov_law_blockchain_education_primary","domain":"p7b_gov_law_blockchain_education_primary","bundle":"world_ref","lang":"en","region":"US","body":"US healthcare privacy definitions."})" << "\n"
+        << R"({"id":"finstd:gdpr:art6","title":"GDPR Article 6","pack":"p3b_business_finance_legal_primary","domain":"p3b_business_finance_legal_primary","bundle":"world_ref","lang":"en","region":"EU","body":"EU lawful basis for processing."})" << "\n";
+    // Drop-in custom pack alongside the 5 bundles
+    std::ofstream(root / "coproc_kb" / "my_custom_pack.jsonl")
+        << R"({"id":"custom:alpha","title":"Acme Widget Protocol","body":"Custom internal widget handshake v42."})" << "\n";
+    // Cross-bundle link from rustref:ownership -> culinary:pie + pdgpart:boson
+    std::ofstream(root / "coproc_kb" / "en" / "global_crosspack.links.jsonl")
+        << R"({"src":"rustref:ownership","dst":"culinary:pie","rel":"related"})" << "\n"
+        << R"({"src":"rustref:ownership","dst":"pdgpart:boson","rel":"related"})" << "\n";
+  }
+
+  CancelFlag cancel{false};
+
+  // 1. --disable-packs world_ref hides world_ref docs, blocks get, strips LINKS:, blocks skill/primer
+  {
+    KbConfig cfg;
+    cfg.root_path = (root / "coproc_kb").string();
+    cfg.skillpacks_dir = (root / "skillpacks").string();
+    cfg.disable_packs = {"world_ref"};
+    KbCoprocessor kb(cfg);
+    std::string err;
+    CHECK(kb.reindex(&err));
+
+    CoRequest req;
+    req.tag = "kb";
+    req.query = "get culinary:pie";
+    auto r_get = kb.execute(req, cancel);
+    CHECK(r_get.payload.find("NOT_FOUND") != std::string::npos);
+
+    req.query = "get rustref:ownership";
+    auto r_code = kb.execute(req, cancel);
+    CHECK_EQ(r_code.cos_status, static_cast<uint32_t>(COS_STATUS_OK));
+    CHECK(r_code.payload.find("culinary:pie") == std::string::npos);
+    CHECK(r_code.payload.find("pdgpart:boson") != std::string::npos);
+
+    req.query = "skill culinary";
+    auto r_skill = kb.execute(req, cancel);
+    CHECK(r_skill.payload.find("NOT_FOUND") != std::string::npos);
+    CHECK(kb.format_mounted_primer({"culinary"}).empty());
+    CHECK(!kb.format_mounted_primer({"rust"}).empty());
+  }
+
+  // 2. --disable-packs medicine hides ONLY medicine while keeping physics
+  {
+    KbConfig cfg;
+    cfg.root_path = (root / "coproc_kb").string();
+    cfg.skillpacks_dir = (root / "skillpacks").string();
+    cfg.disable_packs = {"medicine"};
+    KbCoprocessor kb(cfg);
+    CHECK(kb.reindex());
+
+    CoRequest req;
+    req.tag = "kb";
+    req.query = "get pharmtox:half_life";
+    CHECK(kb.execute(req, cancel).payload.find("NOT_FOUND") != std::string::npos);
+
+    req.query = "get pdgpart:boson";
+    CHECK_EQ(kb.execute(req, cancel).cos_status, static_cast<uint32_t>(COS_STATUS_OK));
+    CHECK(kb.format_mounted_primer({"medicine-pathology-pharmacology-imaging-primary"}).empty());
+  }
+
+  // 3. --disable-packs region:US hides US docs while keeping EU and global docs
+  {
+    KbConfig cfg;
+    cfg.root_path = (root / "coproc_kb").string();
+    cfg.skillpacks_dir = (root / "skillpacks").string();
+    cfg.disable_packs = {"region:US"};
+    KbCoprocessor kb(cfg);
+    CHECK(kb.reindex());
+
+    CoRequest req;
+    req.tag = "kb";
+    req.query = "get publaw:hipaa:160";
+    CHECK(kb.execute(req, cancel).payload.find("NOT_FOUND") != std::string::npos);
+
+    req.query = "get finstd:gdpr:art6";
+    CHECK_EQ(kb.execute(req, cancel).cos_status, static_cast<uint32_t>(COS_STATUS_OK));
+  }
+
+  // 4. --enable-packs code,my_custom_pack serves ONLY code + custom pack (NO hist:code_of_hammurabi leak!)
+  {
+    KbConfig cfg;
+    cfg.root_path = (root / "coproc_kb").string();
+    cfg.skillpacks_dir = (root / "skillpacks").string();
+    cfg.enable_packs = {"code", "my_custom_pack"};
+    KbCoprocessor kb(cfg);
+    CHECK(kb.reindex());
+    CHECK_EQ(kb.doc_count(), 2u);
+
+    CoRequest req;
+    req.tag = "kb";
+    req.query = "get rustref:ownership";
+    CHECK_EQ(kb.execute(req, cancel).cos_status, static_cast<uint32_t>(COS_STATUS_OK));
+    req.query = "get custom:alpha";
+    CHECK_EQ(kb.execute(req, cancel).cos_status, static_cast<uint32_t>(COS_STATUS_OK));
+    req.query = "get hist:code_of_hammurabi";
+    CHECK(kb.execute(req, cancel).payload.find("NOT_FOUND") != std::string::npos);
+  }
+
+  // 5. Allowlist + denylist composition: enable science_med minus medicine -> keeps ONLY physics
+  {
+    KbConfig cfg;
+    cfg.root_path = (root / "coproc_kb").string();
+    cfg.skillpacks_dir = (root / "skillpacks").string();
+    cfg.enable_packs = {"science_med"};
+    cfg.disable_packs = {"medicine"};
+    KbCoprocessor kb(cfg);
+    CHECK(kb.reindex());
+    CHECK_EQ(kb.doc_count(), 1u);
+
+    CoRequest req;
+    req.tag = "kb";
+    req.query = "get pdgpart:boson";
+    CHECK_EQ(kb.execute(req, cancel).cos_status, static_cast<uint32_t>(COS_STATUS_OK));
+    req.query = "get pharmtox:half_life";
+    CHECK(kb.execute(req, cancel).payload.find("NOT_FOUND") != std::string::npos);
+  }
+
+  fs::remove_all(root, ec);
+}

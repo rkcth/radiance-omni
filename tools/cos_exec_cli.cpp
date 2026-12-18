@@ -26,6 +26,7 @@
 #include <coproc/verify_coproc.hpp>
 
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -168,9 +169,28 @@ std::string json_escape(std::string_view s, bool* had_binary = nullptr) {
 }
 
 void print_usage(std::ostream& os) {
-    os << "Usage: cos_exec_cli [--kb-path DIR] [--skillpacks-dir DIR]\n"
+    os << "Usage: cos_exec_cli [--kb-path DIR] [--skillpacks-dir DIR] [--no-kb]\n"
+       << "                    [--enable-packs CSV] [--disable-packs CSV]\n"
        << "Offline deterministic coprocessor bridge (<kb>, <math>, <lua>, <verify>, <sym>, <text>, <music>).\n"
-       << "Reads line-oriented commands (RESET, SESSION, PRIMER, EXEC) on stdin and writes JSON lines on stdout.\n";
+       << "Reads line-oriented commands (RESET, SESSION, PRIMER, EXEC) on stdin and writes JSON lines on stdout.\n"
+       << "Environment fallbacks: COS_KB_ENABLED / RADIANCE_KB_ENABLED (0 disables KB),\n"
+       << "COS_KB_ENABLE_PACKS / RADIANCE_KB_ENABLE_PACKS, COS_KB_DISABLE_PACKS / RADIANCE_KB_DISABLE_PACKS.\n";
+}
+
+bool env_is_falsy(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v) return false;
+    std::string s(v);
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+    }
+    return s == "0" || s == "false" || s == "off" || s == "no";
+}
+
+std::string first_nonempty_env(const char* a, const char* b) {
+    if (const char* va = std::getenv(a); va && *va) return std::string(va);
+    if (const char* vb = std::getenv(b); vb && *vb) return std::string(vb);
+    return {};
 }
 
 }  // namespace
@@ -178,11 +198,19 @@ void print_usage(std::ostream& os) {
 int main(int argc, char** argv) {
     std::string kb_path;
     std::string skillpacks_dir;
+    bool no_kb = env_is_falsy("COS_KB_ENABLED") || env_is_falsy("RADIANCE_KB_ENABLED");
+    bool enable_packs_set = false;
+    bool disable_packs_set = false;
+    std::string enable_packs_csv = first_nonempty_env("COS_KB_ENABLE_PACKS", "RADIANCE_KB_ENABLE_PACKS");
+    std::string disable_packs_csv = first_nonempty_env("COS_KB_DISABLE_PACKS", "RADIANCE_KB_DISABLE_PACKS");
+
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "-h" || a == "--help") {
             print_usage(std::cout);
             return 0;
+        } else if (a == "--no-kb") {
+            no_kb = true;
         } else if (a == "--kb-path") {
             if (i + 1 >= argc) {
                 std::cerr << "cos_exec_cli: --kb-path requires an argument\n";
@@ -195,12 +223,28 @@ int main(int argc, char** argv) {
                 return 1;
             }
             skillpacks_dir = argv[++i];
+        } else if (a == "--enable-packs") {
+            if (i + 1 >= argc) {
+                std::cerr << "cos_exec_cli: --enable-packs requires an argument\n";
+                return 1;
+            }
+            enable_packs_csv = argv[++i];
+            enable_packs_set = true;
+        } else if (a == "--disable-packs") {
+            if (i + 1 >= argc) {
+                std::cerr << "cos_exec_cli: --disable-packs requires an argument\n";
+                return 1;
+            }
+            disable_packs_csv = argv[++i];
+            disable_packs_set = true;
         } else {
             std::cerr << "cos_exec_cli: unknown argument: " << a << "\n";
             print_usage(std::cerr);
             return 1;
         }
     }
+    (void)enable_packs_set;
+    (void)disable_packs_set;
 
     coproc::SchedulerConfig bus_cfg;
     bus_cfg.max_calls_per_turn = 16;
@@ -249,10 +293,12 @@ int main(int argc, char** argv) {
         bus.set_tag_policy("sym", pol);
     }
     std::shared_ptr<coproc::KbCoprocessor> kb;
-    if (!kb_path.empty()) {
+    if (!no_kb && !kb_path.empty()) {
         coproc::KbConfig kbc;
         kbc.root_path = kb_path;
         kbc.skillpacks_dir = skillpacks_dir;
+        kbc.enable_packs = split_csv(enable_packs_csv);
+        kbc.disable_packs = split_csv(disable_packs_csv);
         kbc.tag = "kb";
         kb = std::make_shared<coproc::KbCoprocessor>(std::move(kbc));
         std::string kberr;

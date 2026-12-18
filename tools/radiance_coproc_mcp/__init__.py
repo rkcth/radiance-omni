@@ -6,6 +6,7 @@ from .coproc_backend import (
     DEFAULT_CLI_BIN,
     DEFAULT_KB_PATH,
     DEFAULT_SKILLPACKS_DIR,
+    KB_TOOL_NAMES,
     TOOL_NAME_RE,
     TOOL_SPECS,
     CoprocBackend,
@@ -15,6 +16,8 @@ from .coproc_backend import (
     estimate_schema_tokens,
     get_mcp_tools,
     get_tool_specs,
+    parse_kb_enabled,
+    parse_pack_csv,
 )
 from .mcp_server import McpStdioServer
 from .openai_tool_loop import (
@@ -33,6 +36,7 @@ __all__ = [
     "DEFAULT_KB_PATH",
     "DEFAULT_SKILLPACKS_DIR",
     "DOMAIN_TO_OMNI_TOOLS",
+    "KB_TOOL_NAMES",
     "TOOL_NAME_RE",
     "TOOL_SPECS",
     "CoprocBackend",
@@ -46,6 +50,8 @@ __all__ = [
     "get_openai_tools",
     "get_tool_specs",
     "merge_with_client_tools",
+    "parse_kb_enabled",
+    "parse_pack_csv",
     "resolve_tool_routing",
     "run_with_omni_tools",
 ]

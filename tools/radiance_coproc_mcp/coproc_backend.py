@@ -37,6 +37,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 __all__ = [
     "CORE_TOOL_NAMES",
     "ALL_TOOL_NAMES",
+    "KB_TOOL_NAMES",
     "TOOL_SPECS",
     "TOOL_NAME_RE",
     "DEFAULT_CLI_BIN",
@@ -45,6 +46,8 @@ __all__ = [
     "discover_cli_bin",
     "discover_kb_path",
     "discover_skillpacks_dir",
+    "parse_kb_enabled",
+    "parse_pack_csv",
     "CoprocBackendError",
     "CoprocValidationError",
     "CoprocTimeoutError",
@@ -378,12 +381,16 @@ TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         "name": "omni_kb_search",
         "profile": "core",
         "domain": "kb",
-        "description": "BM25 search across offline primary-source KB packs. Returns ranked doc IDs, titles, and snippets.",
+        "description": (
+            "BM25 search across offline primary-source KB packs. Returns ranked doc IDs, titles, and snippets. "
+            "Built-in packs are indexed in English — translate non-English queries to English or Latin/scientific "
+            "terms when searching, note country/jurisdiction on law or finance topics, and answer in the user's language."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Search query"},
-                "pack": {"type": "string", "description": "Optional skillpack ID filter"},
+                "pack": {"type": "string", "description": "Optional bundle or skillpack ID filter"},
                 "limit": {
                     "type": "integer",
                     "description": "Max results (1-8, default 3)",
@@ -542,18 +549,130 @@ for _tname in ALL_TOOL_NAMES:
     assert TOOL_NAME_RE.match(_tname), f"Invalid tool name: {_tname!r}"
 
 
-def get_tool_specs(profile: str = "core") -> List[Dict[str, Any]]:
-    """Return ordered tool specs for `core` (6 tools) or `all` (9 tools)."""
+KB_TOOL_NAMES: Tuple[str, ...] = (
+    "omni_kb_search",
+    "omni_kb_get",
+    "omni_kb_list_packs",
+    "omni_kb_primer",
+)
+
+_KNOWN_BUILTIN_BUNDLES = frozenset({"code", "cloud_infra", "db_security", "science_med", "world_ref"})
+_STACK_SEP_RE = re.compile(r"[:#/\-_.\s]+")
+
+
+def parse_kb_enabled(
+    cli_no_kb: bool = False,
+    *,
+    env: Optional[Dict[str, str]] = None,
+) -> bool:
+    """Resolve whether KB tools & KB index loading are enabled (`--no-kb` / `RADIANCE_KB_ENABLED=0`)."""
+    if cli_no_kb:
+        return False
+    e = os.environ if env is None else env
+    for key in ("RADIANCE_KB_ENABLED", "COS_KB_ENABLED"):
+        raw = e.get(key)
+        if raw is not None and raw.strip() != "":
+            return raw.strip().lower() not in ("0", "false", "off", "no")
+    return True
+
+
+def parse_pack_csv(
+    cli_val: Optional[str | Sequence[str]] = None,
+    env_keys: Tuple[str, ...] = (),
+    *,
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[str, ...]:
+    """Parse a comma-separated pack/bundle/region selector list from CLI arg or env vars."""
+    items: List[str] = []
+    if cli_val is not None:
+        if isinstance(cli_val, str):
+            raw_parts = cli_val.split(",")
+        else:
+            raw_parts = []
+            for entry in cli_val:
+                raw_parts.extend(str(entry).split(","))
+    else:
+        e = os.environ if env is None else env
+        raw_env = ""
+        for k in env_keys:
+            v = (e.get(k) or "").strip()
+            if v:
+                raw_env = v
+                break
+        raw_parts = raw_env.split(",") if raw_env else []
+
+    seen: set[str] = set()
+    for part in raw_parts:
+        tok = part.strip()
+        if not tok:
+            continue
+        low = tok.lower()
+        if low not in seen:
+            seen.add(low)
+            items.append(tok)
+    return tuple(items)
+
+
+def _field_has_token(field: str, tok: str) -> bool:
+    fl = field.strip().lower()
+    tl = tok.strip().lower()
+    if not fl or not tl:
+        return False
+    if fl == tl:
+        return True
+    return tl in [p for p in _STACK_SEP_RE.split(fl) if p]
+
+
+def _selector_matches_pack_entry(
+    pack_id: str,
+    bundle: str,
+    raw_sel: str,
+    known_bundles: set[str],
+) -> bool:
+    sel = raw_sel.strip().lower()
+    if not sel or sel.startswith(("region:", "lang:")):
+        return False
+    pid = pack_id.strip().lower()
+    bl = bundle.strip().lower()
+    if sel.startswith("bundle:"):
+        target_b = sel[7:]
+        return bool(target_b) and bl == target_b
+    if sel in known_bundles:
+        return bl == sel or pid == sel
+    return pid == sel or _field_has_token(pid, sel)
+
+
+def _pack_entry_allowed(
+    pack_id: str,
+    bundle: str,
+    enable_packs: Sequence[str],
+    disable_packs: Sequence[str],
+    known_bundles: set[str],
+) -> bool:
+    if enable_packs:
+        pack_allows = [s for s in enable_packs if s.strip() and not s.strip().lower().startswith(("region:", "lang:"))]
+        if pack_allows and not any(_selector_matches_pack_entry(pack_id, bundle, s, known_bundles) for s in pack_allows):
+            return False
+    for s in disable_packs:
+        if _selector_matches_pack_entry(pack_id, bundle, s, known_bundles):
+            return False
+    return True
+
+
+def get_tool_specs(profile: str = "core", *, kb_enabled: bool = True) -> List[Dict[str, Any]]:
+    """Return ordered tool specs for `core` (6 tools) or `all` (9 tools), optionally omitting KB tools."""
     if profile == "core":
         names = CORE_TOOL_NAMES
     elif profile == "all":
         names = ALL_TOOL_NAMES
     else:
         raise ValueError(f"Unknown profile {profile!r}; expected 'core' or 'all'")
+    if not kb_enabled:
+        names = tuple(n for n in names if n not in KB_TOOL_NAMES)
     return [TOOL_SPECS[n] for n in names]
 
 
-def get_mcp_tools(profile: str = "core") -> List[Dict[str, Any]]:
+def get_mcp_tools(profile: str = "core", *, kb_enabled: bool = True) -> List[Dict[str, Any]]:
     """Return MCP `tools/list` schema entries for the requested profile."""
     return [
         {
@@ -561,7 +680,7 @@ def get_mcp_tools(profile: str = "core") -> List[Dict[str, Any]]:
             "description": spec["description"],
             "inputSchema": spec["inputSchema"],
         }
-        for spec in get_tool_specs(profile)
+        for spec in get_tool_specs(profile, kb_enabled=kb_enabled)
     ]
 
 
@@ -765,6 +884,9 @@ class CoprocBackend:
         eager_start: bool = False,
         max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
         legacy_ergonomics: bool = False,
+        kb_enabled: Optional[bool] = None,
+        enable_packs: Optional[str | Sequence[str]] = None,
+        disable_packs: Optional[str | Sequence[str]] = None,
     ) -> None:
         self.cli_bin = Path(cli_bin)
         self.kb_path = Path(kb_path)
@@ -773,6 +895,13 @@ class CoprocBackend:
         self.startup_timeout_s = float(startup_timeout_s)
         self.max_output_bytes = int(max_output_bytes)
         self.legacy_ergonomics = bool(legacy_ergonomics)
+        self.kb_enabled = parse_kb_enabled() if kb_enabled is None else bool(kb_enabled)
+        self.enable_packs: Tuple[str, ...] = parse_pack_csv(
+            enable_packs, ("RADIANCE_KB_ENABLE_PACKS", "COS_KB_ENABLE_PACKS")
+        )
+        self.disable_packs: Tuple[str, ...] = parse_pack_csv(
+            disable_packs, ("RADIANCE_KB_DISABLE_PACKS", "COS_KB_DISABLE_PACKS")
+        )
 
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen[bytes]] = None
@@ -782,6 +911,7 @@ class CoprocBackend:
         self._respawn_count = 0
         self._closed = False
         self._packs_cache: Optional[List[Dict[str, str]]] = None
+        self._bundles_cache: Optional[List[Dict[str, Any]]] = None
 
         if eager_start:
             with self._lock:
@@ -862,20 +992,28 @@ class CoprocBackend:
     def _spawn_locked(self) -> None:
         if not self.cli_bin.is_file():
             raise CoprocBackendError(f"cos_exec_cli binary not found: {self.cli_bin}")
-        if not self.kb_path.exists():
-            raise CoprocBackendError(f"KB path not found: {self.kb_path}")
-        if not self.skillpacks_dir.is_dir():
-            raise CoprocBackendError(f"Skillpacks directory not found: {self.skillpacks_dir}")
+        if self.kb_enabled:
+            if not self.kb_path.exists():
+                raise CoprocBackendError(f"KB path not found: {self.kb_path}")
+            if not self.skillpacks_dir.is_dir():
+                raise CoprocBackendError(f"Skillpacks directory not found: {self.skillpacks_dir}")
 
         self._stop_proc_locked()
         self._stderr_tail.clear()
-        cmd = [
-            str(self.cli_bin),
-            "--kb-path",
-            str(self.kb_path),
-            "--skillpacks-dir",
-            str(self.skillpacks_dir),
-        ]
+        cmd = [str(self.cli_bin)]
+        if not self.kb_enabled:
+            cmd.append("--no-kb")
+        else:
+            cmd.extend([
+                "--kb-path",
+                str(self.kb_path),
+                "--skillpacks-dir",
+                str(self.skillpacks_dir),
+            ])
+            if self.enable_packs:
+                cmd.extend(["--enable-packs", ",".join(self.enable_packs)])
+            if self.disable_packs:
+                cmd.extend(["--disable-packs", ",".join(self.disable_packs)])
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -981,32 +1119,147 @@ class CoprocBackend:
                     raise CoprocBackendError(f"cos_exec_cli failed after respawn: {exc}") from exc
             raise CoprocBackendError(f"cos_exec_cli execution failed: {last_exc}")
 
-    def list_skillpacks(self, filter_substr: Optional[str] = None) -> List[Dict[str, str]]:
-        """Read-only scan of all mounted `skillpacks/*/manifest.json` descriptors."""
+    def _load_catalog_locked(self) -> Tuple[List[Dict[str, str]], List[Dict[str, Any]]]:
+        if self._packs_cache is not None and self._bundles_cache is not None:
+            return self._packs_cache, self._bundles_cache
+
+        if not self.kb_enabled:
+            self._packs_cache = []
+            self._bundles_cache = []
+            return self._packs_cache, self._bundles_cache
+
+        raw_bundles: List[Dict[str, Any]] = []
+        sp_to_bundle: Dict[str, str] = {}
+        known_bundles: set[str] = set(_KNOWN_BUILTIN_BUNDLES)
+        known_source_packs: set[str] = set()
+
+        bm_path = self.skillpacks_dir / "bundle_manifest.json"
+        if bm_path.is_file() and not bm_path.is_symlink():
+            try:
+                bm = json.loads(bm_path.read_text(encoding="utf-8"))
+                for b in bm.get("bundles") or []:
+                    bid = str(b.get("id") or "").strip()
+                    if not bid:
+                        continue
+                    known_bundles.add(bid.lower())
+                    for sp in b.get("skillpacks") or []:
+                        sp_to_bundle[str(sp).strip().lower()] = bid.lower()
+                    for spk in b.get("source_packs") or []:
+                        known_source_packs.add(str(spk).strip().lower())
+                    raw_bundles.append(b)
+            except Exception:
+                pass
+
+        packs: List[Dict[str, str]] = []
+        seen_pack_ids: set[str] = set()
+        if self.skillpacks_dir.is_dir():
+            for manifest_path in sorted(self.skillpacks_dir.glob("*/manifest.json")):
+                if manifest_path.is_symlink() or manifest_path.parent.is_symlink():
+                    continue
+                try:
+                    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                pack_id = str(data.get("id") or manifest_path.parent.name).strip()
+                if not pack_id:
+                    continue
+                bundle = str(data.get("bundle") or sp_to_bundle.get(pack_id.lower()) or "").strip().lower()
+                if bundle:
+                    known_bundles.add(bundle)
+                if not _pack_entry_allowed(pack_id, bundle, self.enable_packs, self.disable_packs, known_bundles):
+                    continue
+                seen_pack_ids.add(pack_id.lower())
+                packs.append(
+                    {
+                        "id": pack_id,
+                        "semver": str(data.get("semver") or ""),
+                        "bundle": bundle,
+                        "title": str(data.get("title") or ""),
+                        "description": str(data.get("description") or ""),
+                    }
+                )
+
+        # Also surface any drop-in custom `.jsonl` packs placed directly in `kb_path`!
+        has_bundle_manifest = bool(raw_bundles)
+        if self.kb_path.is_dir():
+            try:
+                for jf in sorted(self.kb_path.rglob("*.jsonl")):
+                    if jf.is_symlink() or jf.name.endswith(".links.jsonl"):
+                        continue
+                    if not has_bundle_manifest and jf.parent != self.kb_path:
+                        continue
+                    stem = jf.stem.strip()
+                    stem_low = stem.lower()
+                    if (
+                        not stem
+                        or stem_low in known_bundles
+                        or stem_low in known_source_packs
+                        or stem_low in seen_pack_ids
+                    ):
+                        continue
+                    if not _pack_entry_allowed(stem, "", self.enable_packs, self.disable_packs, known_bundles):
+                        continue
+                    seen_pack_ids.add(stem_low)
+                    packs.append(
+                        {
+                            "id": stem,
+                            "semver": "custom",
+                            "bundle": "custom",
+                            "title": f"Custom drop-in pack ({jf.name})",
+                            "description": f"User custom pack loaded from {jf.name}",
+                        }
+                    )
+            except OSError:
+                pass
+
+        active_pack_bundles = {p["bundle"] for p in packs if p.get("bundle")}
+        bundles: List[Dict[str, Any]] = []
+        for b in raw_bundles:
+            bid = str(b.get("id") or "").strip()
+            bid_low = bid.lower()
+            # Show bundle if it is allowed itself OR has any allowed constituent packs
+            if not _pack_entry_allowed(bid, bid_low, self.enable_packs, self.disable_packs, known_bundles):
+                if bid_low not in active_pack_bundles:
+                    continue
+            active_sp_count = sum(1 for p in packs if p.get("bundle") == bid_low)
+            if active_sp_count == 0 and (self.enable_packs or self.disable_packs):
+                continue
+            bundles.append(
+                {
+                    "id": bid,
+                    "title": str(b.get("title") or bid),
+                    "description": str(b.get("description") or ""),
+                    "doc_count": int(b.get("doc_count") or 0),
+                    "skillpack_count": active_sp_count or len(b.get("skillpacks") or []),
+                }
+            )
+
+        self._packs_cache = packs
+        self._bundles_cache = bundles
+        return self._packs_cache, self._bundles_cache
+
+    def list_bundles(self, filter_substr: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Return active domain bundles from `skillpacks/bundle_manifest.json`."""
         with self._lock:
-            if self._packs_cache is None:
-                packs: List[Dict[str, str]] = []
-                if self.skillpacks_dir.is_dir():
-                    for manifest_path in sorted(self.skillpacks_dir.glob("*/manifest.json")):
-                        if manifest_path.is_symlink() or manifest_path.parent.is_symlink():
-                            continue
-                        try:
-                            data = json.loads(manifest_path.read_text(encoding="utf-8"))
-                        except Exception:
-                            continue
-                        pack_id = str(data.get("id") or manifest_path.parent.name).strip()
-                        if not pack_id:
-                            continue
-                        packs.append(
-                            {
-                                "id": pack_id,
-                                "semver": str(data.get("semver") or ""),
-                                "title": str(data.get("title") or ""),
-                                "description": str(data.get("description") or ""),
-                            }
-                        )
-                self._packs_cache = packs
-            items = list(self._packs_cache)
+            _, bundles = self._load_catalog_locked()
+            items = list(bundles)
+        if filter_substr is not None:
+            needle = filter_substr.strip().lower()
+            if needle:
+                items = [
+                    b
+                    for b in items
+                    if needle in b["id"].lower()
+                    or needle in b["title"].lower()
+                    or needle in b["description"].lower()
+                ]
+        return items
+
+    def list_skillpacks(self, filter_substr: Optional[str] = None) -> List[Dict[str, str]]:
+        """Read-only scan of all active mounted `skillpacks/*/manifest.json` and drop-in custom packs."""
+        with self._lock:
+            packs, _ = self._load_catalog_locked()
+            items = list(packs)
 
         if filter_substr is not None:
             needle = filter_substr.strip().lower()
@@ -1015,6 +1268,7 @@ class CoprocBackend:
                     p
                     for p in items
                     if needle in p["id"].lower()
+                    or needle in p.get("bundle", "").lower()
                     or needle in p["title"].lower()
                     or needle in p["description"].lower()
                 ]
@@ -1031,6 +1285,8 @@ class CoprocBackend:
         """Validate arguments, dispatch an `omni_*` tool call, and return structured output."""
         if not isinstance(name, str) or name not in TOOL_SPECS:
             raise CoprocValidationError(f"Unknown tool: {name!r}")
+        if not self.kb_enabled and name in KB_TOOL_NAMES:
+            raise CoprocValidationError(f"KB tool {name!r} is disabled (--no-kb / RADIANCE_KB_ENABLED=0)")
         if allowed_tools is not None and name not in allowed_tools:
             raise CoprocValidationError(f"Tool {name!r} is not enabled in the active profile")
         if arguments is None:
@@ -1054,11 +1310,18 @@ class CoprocBackend:
             filt = args.get("filter")
             if filt is not None and not isinstance(filt, str):
                 raise CoprocValidationError(f"Parameter 'filter' must be a string, got {type(filt).__name__}")
+            bundles = self.list_bundles(filt)
             packs = self.list_skillpacks(filt)
-            lines = [f"PACKS ({len(packs)}):"]
+            lines: List[str] = []
+            if bundles:
+                lines.append(f"BUNDLES ({len(bundles)}):")
+                for b in bundles:
+                    lines.append(f"  * {b['id']}: {b['title']} ({b['doc_count']} docs, {b['skillpack_count']} packs)")
+            lines.append(f"PACKS ({len(packs)}):")
             for p in packs:
                 title = p["title"] or p["description"][:100]
-                lines.append(f"- {p['id']}: {title}")
+                btag = f" [{p['bundle']}]" if p.get("bundle") else ""
+                lines.append(f"- {p['id']}:{btag} {title}" if btag else f"- {p['id']}: {title}")
             text = "\n".join(lines)
             return {
                 "tool": name,
@@ -1070,6 +1333,7 @@ class CoprocBackend:
                 "hits": len(packs),
                 "truncated": False,
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                "bundles": bundles,
                 "packs": packs,
             }
 
@@ -1234,6 +1498,8 @@ class CoprocBackend:
         raise CoprocValidationError(f"Unhandled tool: {name!r}")
 
     def _get_primer_raw(self, pack_id: str, timeout_s: Optional[float] = None) -> str:
+        if not self.kb_enabled:
+            return ""
         eff_timeout = self.call_timeout_s if timeout_s is None else float(timeout_s)
         with self._lock:
             if self._closed:
