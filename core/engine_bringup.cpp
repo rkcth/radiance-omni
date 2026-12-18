@@ -2951,9 +2951,26 @@ int Engine::declare() {
                 ss_path = rel;
             } else {
                 const size_t slash = cvec_.path.find_last_of('/');
-                ss_path = (slash != std::string::npos)
-                              ? (cvec_.path.substr(0, slash + 1) + rel)
-                              : rel;
+                const std::string beside = (slash != std::string::npos)
+                                               ? (cvec_.path.substr(0, slash + 1) + rel)
+                                               : rel;
+                struct stat st_beside {};
+                if (stat(beside.c_str(), &st_beside) == 0 && S_ISREG(st_beside.st_mode) &&
+                    st_beside.st_size > 0) {
+                    ss_path = beside;
+                } else if (rel.find("..") == std::string::npos) {
+                    const std::string home_cand =
+                        rad_home_file(cfg_.radiance_home, "vectors/" + rel);
+                    struct stat st_home {};
+                    if (!home_cand.empty() && stat(home_cand.c_str(), &st_home) == 0 &&
+                        S_ISREG(st_home.st_mode) && st_home.st_size > 0) {
+                        ss_path = home_cand;
+                    } else {
+                        ss_path = beside;
+                    }
+                } else {
+                    ss_path = beside;
+                }
             }
         }
 #ifdef RAD_OMNI_ONLY
