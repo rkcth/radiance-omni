@@ -7306,14 +7306,20 @@ SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool containe
                                          std::string* source) {
     GenSampling g;
     std::string src;
+    bool explicit_file = false;
 
     if (!cfg.generation_config.empty() &&
-        gen_sampling_from_file(cfg.generation_config, /*required=*/true, &g))
+        gen_sampling_from_file(cfg.generation_config, /*required=*/true, &g)) {
         src = cfg.generation_config;
+        explicit_file = true;
+    }
 
     if (!g.any()) {
         const std::string side = gen_sidecar_path(cfg.model);
-        if (gen_sampling_from_file(side, /*required=*/false, &g)) src = side;
+        if (gen_sampling_from_file(side, /*required=*/false, &g)) {
+            src = side;
+            explicit_file = true;
+        }
     }
     if (!g.any()) {
         auto get = [&meta](const char* field) {
@@ -7325,19 +7331,22 @@ SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool containe
     SamplingParams sp = g.onto(SamplingParams{});
 
 #ifdef RAD_OMNI_ONLY
-    /* OMNI-ONLY — DO NOT UPSTREAM: Wave-2 per-model recommended sampling defaults (Tier 3:
-     * API Request > Explicit Server Config / File / Container > Omni Model Profile > Base). */
+    /* OMNI-ONLY — DO NOT UPSTREAM: Wave-2 per-model recommended sampling defaults:
+     * API Request > Explicit Server Config / --generation-config / Sidecar
+     *   > Omni Model Profile > Passive Container/Checkpoint metadata > Base. */
     bool omni_gen_fields_used = false;
     const rad::omni::ModelDefaultProfile* omni_prof = rad::omni::match_model_profile(
         meta.arch_id ? meta.arch_id : "", meta.name ? meta.name : "");
-    if (cfg.omni_defaults && omni_prof && omni_prof->sampling.any()) {
+    if (cfg.omni_defaults && omni_prof && omni_prof->sampling.any() && !explicit_file) {
         sp = rad::omni::resolve_profile_sampling(omni_prof, /*omni_policy_active=*/true,
-                                                 g, cfg, &omni_gen_fields_used);
-        if (omni_gen_fields_used && src.empty()) {
-            if (omni_prof->sampling.temperature && g.temp < 0.0f) g.temp = *omni_prof->sampling.temperature;
-            if (omni_prof->sampling.top_p && g.top_p < 0.0f)      g.top_p = *omni_prof->sampling.top_p;
-            if (omni_prof->sampling.top_k && g.top_k < 0)         g.top_k = *omni_prof->sampling.top_k;
-            if (omni_prof->sampling.min_p && g.min_p < 0.0f)      g.min_p = *omni_prof->sampling.min_p;
+                                                 g, cfg, &omni_gen_fields_used,
+                                                 /*file_is_explicit=*/false);
+        if (omni_gen_fields_used) {
+            g = GenSampling{};
+            if (omni_prof->sampling.temperature) g.temp  = *omni_prof->sampling.temperature;
+            if (omni_prof->sampling.top_p)       g.top_p = *omni_prof->sampling.top_p;
+            if (omni_prof->sampling.top_k)       g.top_k = *omni_prof->sampling.top_k;
+            if (omni_prof->sampling.min_p)       g.min_p = *omni_prof->sampling.min_p;
             src = "omni model profile '" + omni_prof->profile_id + "'";
         }
     }

@@ -1822,6 +1822,33 @@ TEST(wave2_sampling_4tier_precedence_and_oai_request_overrides) {
         CHECK_EQ(rd.model_profile.effective_sampling.top_k, 0);
         CHECK(rd.find("default-presence-penalty") == nullptr);
 
+        /* Passive container generation.* metadata (T=1.0 baked from HF generation_config.json)
+         * yields to Omni verified profile (T=0.6 coding default) when omni-defaults=true, and
+         * reverts cleanly to container's T=1.0 under --no-omni-defaults! */
+        auto q4_cont = make_qwen4_df2_ctx();
+        q4_cont.file_sampling.temp  = 1.0f;
+        q4_cont.file_sampling.top_p = 0.95f;
+        q4_cont.file_sampling.top_k = 20;
+        q4_cont.file_sampling_origin = "container";
+        Config c_cont_on;
+        REQUIRE_EQ(parse_cli({}, &c_cont_on), RAD_OK);
+        omni::ResolvedDefaults rd_cont_on;
+        omni::resolve_auto_defaults(q4_cont, &c_cont_on, &rd_cont_on, empty_env);
+        CHECK_NEAR(rd_cont_on.model_profile.effective_sampling.temp, 0.6f, 1e-6);
+        CHECK_NEAR(rd_cont_on.model_profile.effective_sampling.top_p, 0.95f, 1e-6);
+        CHECK_EQ(rd_cont_on.model_profile.effective_sampling.top_k, 20);
+        REQUIRE(rd_cont_on.find("default-temperature") != nullptr);
+        CHECK_EQ(rd_cont_on.find("default-temperature")->value, std::string("0.6"));
+        CHECK_EQ(rd_cont_on.find("default-temperature")->source, omni::DefaultSource::AutoModel);
+
+        Config c_cont_off;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &c_cont_off), RAD_OK);
+        omni::ResolvedDefaults rd_cont_off;
+        omni::resolve_auto_defaults(q4_cont, &c_cont_off, &rd_cont_off, empty_env);
+        CHECK_NEAR(rd_cont_off.model_profile.effective_sampling.temp, 1.0f, 1e-6);
+        CHECK_NEAR(rd_cont_off.model_profile.effective_sampling.top_p, 0.95f, 1e-6);
+        CHECK_EQ(rd_cont_off.model_profile.effective_sampling.top_k, 20);
+
         /* CLI overriding temp/top-p/top-k/min-p: used_gen_fields_out must be false and min_p reflected */
         Config c_all;
         REQUIRE_EQ(parse_cli({ "--temp", "0.5", "--top-p", "0.9", "--top-k", "10", "--min-p", "0.05" },

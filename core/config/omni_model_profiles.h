@@ -16,9 +16,10 @@
  *   2. Exact 4-tier sampling precedence:
  *        API Request Parameter (e.g. JSON "temperature": 0.0)
  *          > Explicit Server Config (--temp/--top-p/--top-k/--presence-penalty,
- *            --generation-config, sidecar, or container generation.* metadata)
- *          > Omni Per-Model Recommended Default (this registry, when omni_defaults=true)
- *          > Engine Base Default (SamplingParams{})
+ *            --generation-config, or <model>.generation.json sidecar)
+ *          > Omni Per-Model Recommended Default (this registry, when omni_defaults=true;
+ *            supersedes passive container/checkpoint generation.* metadata)
+ *          > Passive Container/Checkpoint generation.* metadata -> Engine Base Default
  *   3. Zero host filesystem paths or secrets anywhere in profile metadata.
  */
 #pragma once
@@ -94,8 +95,9 @@ const ModelDefaultProfile* match_model_profile(const std::string& model_arch,
 /* Pure-CPU sampling precedence resolver shared by Engine::resolve_sampling_defaults() and
  * resolve_auto_defaults():
  *   Explicit CLI/YAML (--temp, --top-p, --top-k, --min-p, --presence-penalty, ...)
- *     > File/Container generation_config (`file_stated`, used whole when `file_stated.any()`)
+ *     > Explicit user file (--generation-config / sidecar: `file_is_explicit && file_stated.any()`)
  *     > Omni Per-Model Recommended Default (`profile->sampling`, when `omni_policy_active`)
+ *     > Passive Container/Checkpoint metadata (`!file_is_explicit && file_stated.any()`)
  *     > Engine Base Default (`SamplingParams{}`)
  *
  * Sets `*used_gen_fields_out = true` iff at least one of the four `GenSampling` fields
@@ -104,7 +106,8 @@ SamplingParams resolve_profile_sampling(const ModelDefaultProfile* profile,
                                         bool omni_policy_active,
                                         const GenSampling& file_stated,
                                         const Config& cfg,
-                                        bool* used_gen_fields_out = nullptr);
+                                        bool* used_gen_fields_out = nullptr,
+                                        bool file_is_explicit = true);
 
 }  /* namespace rad::omni */
 

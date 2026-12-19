@@ -267,17 +267,20 @@ SamplingParams resolve_profile_sampling(const ModelDefaultProfile* profile,
                                         bool omni_policy_active,
                                         const GenSampling& file_stated,
                                         const Config& cfg,
-                                        bool* used_gen_fields_out) {
+                                        bool* used_gen_fields_out,
+                                        bool file_is_explicit) {
     SamplingParams sp{};
     bool used_gen_fields = false;
-    const bool has_file_sampling = file_stated.any();
+    const bool use_explicit_file = file_is_explicit && file_stated.any();
+    const bool use_profile =
+        omni_policy_active && profile && profile->sampling.any() && !use_explicit_file;
 
-    /* Tier 3: Omni per-model recommended defaults (applied ONLY when omni policy is active).
-     * Mirrors engine.cpp's file-source contract: when a higher-tier file/sidecar/container
-     * generation_config states any sampling (`file_stated.any()`), it is used whole without
-     * blending any lower-tier profile sampling fields (including presence_penalty, preserving
-     * e.g. `do_sample: false` greedy generation_config.json cleanly). */
-    if (omni_policy_active && profile && profile->sampling.any() && !has_file_sampling) {
+    /* Tier 3: Omni per-model recommended defaults (applied when omni policy is active and no
+     * explicit operator --generation-config or sidecar file overrides sampling). Supersedes
+     * passive container/checkpoint generation.* metadata so verified model profiles (e.g.
+     * Qwen4/Qwen3.8 official coding T=0.6) take effect on converted .rad/.omni containers,
+     * while --no-omni-defaults reverts cleanly to passive container/checkpoint metadata. */
+    if (use_profile) {
         if (profile->sampling.temperature && cfg.sample_temp < 0.0f) {
             sp.temp = *profile->sampling.temperature;
             used_gen_fields = true;
@@ -297,10 +300,11 @@ SamplingParams resolve_profile_sampling(const ModelDefaultProfile* profile,
         if (profile->sampling.presence_penalty && !cfg.sample_pres_penalty.has_value()) {
             sp.pres_penalty = *profile->sampling.presence_penalty;
         }
+    } else {
+        /* Tier 2b (explicit --generation-config / sidecar) OR Tier 3b (passive container /
+         * checkpoint metadata when omni-defaults is off or no model profile states sampling). */
+        sp = file_stated.onto(sp);
     }
-
-    /* Tier 2b: File / sidecar / container generation.* metadata overrides profile & base. */
-    sp = file_stated.onto(sp);
 
     /* Tier 2a: Explicit server CLI / YAML overrides take highest server-level priority. */
     if (cfg.sample_temp  >= 0.0f) sp.temp  = cfg.sample_temp;

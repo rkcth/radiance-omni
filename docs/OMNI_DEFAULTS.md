@@ -35,9 +35,9 @@
 
 ### Per-Request Sampling Precedence (Highest → Lowest)
 1. **API Request Parameter** (JSON `"temperature": 0.0`, `"top_p"`, `"top_k"`, `"presence_penalty"`, etc. on `/v1/chat/completions` and `/v1/completions`) — **ALWAYS wins**, including greedy `"temperature": 0.0`!
-2. **Explicit Server Config** (`--temp` / `--top-p` / `--top-k` / `--min-p` / `--presence-penalty` in CLI/YAML, `--generation-config PATH`, `<model>.generation.json` sidecar, or container `generation.*` metadata)
-3. **Omni Per-Model Recommended Default** (official model profile sampling defaults, active when `omni-defaults: true` and no file/container `generation_config` states sampling)
-4. **Engine Base Default** (`temperature=1.0`, `top_p=1.0`, `top_k=0`, `min_p=0.0`, `presence_penalty=0.0`)
+2. **Explicit Server Config** (`--temp` / `--top-p` / `--top-k` / `--min-p` / `--presence-penalty` in CLI/YAML, `--generation-config PATH`, or `<model>.generation.json` sidecar)
+3. **Omni Per-Model Recommended Default** (official verified model profile sampling defaults, active when `omni-defaults: true` and no explicit CLI/YAML, `--generation-config`, or sidecar overrides sampling — supersedes passive container/checkpoint `generation.*` metadata)
+4. **Passive Container/Checkpoint `generation.*` Metadata → Engine Base Default** (`temperature=1.0`, `top_p=1.0`, `top_k=0`, `min_p=0.0`, `presence_penalty=0.0`, used when `omni-defaults: false` or no model profile defines sampling)
 
 ---
 

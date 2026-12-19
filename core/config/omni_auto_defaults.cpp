@@ -859,13 +859,14 @@ void resolve_model_sampling(const ModelDefaultProfile* profile,
                             bool master_disabled,
                             const Config& cfg,
                             ResolvedDefaults* out) {
+    const bool origin_is_user_file =
+        (ctx.file_sampling_origin == "generation-config" || ctx.file_sampling_origin == "sidecar");
     const SamplingParams eff =
-        resolve_profile_sampling(profile, !master_disabled, ctx.file_sampling, cfg);
+        resolve_profile_sampling(profile, !master_disabled, ctx.file_sampling, cfg,
+                                 nullptr, origin_is_user_file);
     out->model_profile.effective_sampling = eff;
 
     const SamplingParams base{};
-    const bool origin_is_user_file =
-        (ctx.file_sampling_origin == "generation-config" || ctx.file_sampling_origin == "sidecar");
     const std::string origin_label = ctx.file_sampling_origin.empty()
                                          ? std::string("container metadata")
                                          : ctx.file_sampling_origin;
@@ -960,32 +961,34 @@ void resolve_model_sampling(const ModelDefaultProfile* profile,
 
     const ModelSamplingDefaults empty_s{};
     const ModelSamplingDefaults& ps = profile ? profile->sampling : empty_s;
-    const bool file_any = ctx.file_sampling.any();
-    const bool has_ptemp = !file_any && ps.temperature.has_value();
-    const bool has_ptopp = !file_any && ps.top_p.has_value();
-    const bool has_ptopk = !file_any && ps.top_k.has_value();
-    const bool has_pminp = !file_any && ps.min_p.has_value();
+    const bool use_explicit_file = origin_is_user_file && ctx.file_sampling.any();
+    const bool use_profile = !master_disabled && profile && profile->sampling.any() && !use_explicit_file;
+    const bool file_effective = ctx.file_sampling.any() && !use_profile;
+    const bool has_ptemp = !use_explicit_file && ps.temperature.has_value();
+    const bool has_ptopp = !use_explicit_file && ps.top_p.has_value();
+    const bool has_ptopk = !use_explicit_file && ps.top_k.has_value();
+    const bool has_pminp = !use_explicit_file && ps.min_p.has_value();
 
     record_float("default-temperature", "--temp", "--temp 1",
                  eff.temp, base.temp,
-                 cfg.sample_temp >= 0.0f, ctx.file_sampling.temp >= 0.0f,
+                 cfg.sample_temp >= 0.0f, file_effective && ctx.file_sampling.temp >= 0.0f,
                  has_ptemp, has_ptemp ? *ps.temperature : 0.0f);
     record_float("default-top-p", "--top-p", "--top-p 1",
                  eff.top_p, base.top_p,
-                 cfg.sample_top_p >= 0.0f, ctx.file_sampling.top_p >= 0.0f,
+                 cfg.sample_top_p >= 0.0f, file_effective && ctx.file_sampling.top_p >= 0.0f,
                  has_ptopp, has_ptopp ? *ps.top_p : 0.0f);
     record_int("default-top-k", "--top-k", "--top-k 0",
                eff.top_k, base.top_k,
-               cfg.sample_top_k >= 0, ctx.file_sampling.top_k >= 0,
+               cfg.sample_top_k >= 0, file_effective && ctx.file_sampling.top_k >= 0,
                has_ptopk, has_ptopk ? *ps.top_k : 0);
-    if (has_pminp || ctx.file_sampling.min_p >= 0.0f || cfg.sample_min_p >= 0.0f) {
+    if (has_pminp || (file_effective && ctx.file_sampling.min_p >= 0.0f) || cfg.sample_min_p >= 0.0f) {
         record_float("default-min-p", "--min-p", "--min-p 0",
                      eff.min_p, base.min_p,
-                     cfg.sample_min_p >= 0.0f, ctx.file_sampling.min_p >= 0.0f,
+                     cfg.sample_min_p >= 0.0f, file_effective && ctx.file_sampling.min_p >= 0.0f,
                      has_pminp, has_pminp ? *ps.min_p : 0.0f);
     }
-    if ((!file_any && ps.presence_penalty.has_value()) || cfg.sample_pres_penalty.has_value()) {
-        const bool has_pp = !file_any && ps.presence_penalty.has_value();
+    if ((!use_explicit_file && ps.presence_penalty.has_value()) || cfg.sample_pres_penalty.has_value()) {
+        const bool has_pp = !use_explicit_file && ps.presence_penalty.has_value();
         record_float("default-presence-penalty", "--presence-penalty", "--presence-penalty 0",
                      eff.pres_penalty, base.pres_penalty,
                      cfg.sample_pres_penalty.has_value(), false,
