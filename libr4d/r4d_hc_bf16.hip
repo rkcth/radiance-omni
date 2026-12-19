@@ -385,6 +385,9 @@ __device__ __forceinline__ float wave_sum(float v) { return r4d_wave_sum(v); }
  * plain one. Where a barrier guards only LDS tiles, this one leaves global loads in flight. */
 __device__ __forceinline__ void hc_lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#if defined(__GFX12__)
+    asm volatile("s_wait_dscnt 0x0" ::: "memory");
+#endif
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
@@ -2599,28 +2602,69 @@ __device__ __forceinline__ void hc_rot_group(float* v, int lane, unsigned char* 
 
 /* The fused form's wait (hc_read_fused_kernel, below): its B blocks hold here until every A
  * block has published `d` and the scales. */
-/* Tickets, A blocks done, B blocks past the wait; then decode form G's tile counters. */
-constexpr unsigned kHcGTilesMax = 192;   /* tiles x row groups */
-constexpr unsigned kHcSyncCtr = 3 + kHcGTilesMax;
+/* Tickets, A blocks done, B blocks past the wait (each on its own 128 B cache line to avoid
+ * GL2 line contention between spinning Role-B waiters and Role-A atomic updates); then decode
+ * form G's tile counters. */
+constexpr unsigned  kHcGTilesMax  = 192;          /* tiles x row groups */
+constexpr unsigned  kHcSyncStride = 32;           /* 32 x 4 B = 128 B cache line per counter */
+constexpr unsigned  kHcSyncCtr    = 3 * kHcSyncStride + kHcGTilesMax;
+constexpr long long kHcGapTicks   = 1000000ll;    /* 10 ms at 100 MHz: single-poll CWSR gap cap */
+constexpr long long kHcIdleTicks  = 200000000ll;  /* 2.0 s of on-chip spin with no A progress */
+constexpr long long kHcHardTicks  = 3000000000ll; /* 30 s wall-clock backstop */
 
 __device__ __forceinline__ void hc_role_wait(unsigned int* __restrict__ sync, unsigned na,
                                              unsigned nb_all) {
+    unsigned int* const s_tk = sync;
+    unsigned int* const s_a  = sync + kHcSyncStride;
+    unsigned int* const s_b  = sync + 2 * kHcSyncStride;
     if (threadIdx.x == 0) {
-        const unsigned long t0 = wall_clock64();
+        const long long t0 = (long long)wall_clock64();
+        long long last = t0, idle = 0;
+        unsigned seen = 0u, polls = 0u;
         /* Relaxed while polling, acquired once after: an acquire load also invalidates the
-         * vector caches, and a poll of them would keep emptying them under the A blocks. */
-        while (__hip_atomic_load(&sync[1], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < na) {
-            __builtin_amdgcn_s_sleep(1);
-            /* 0.5 s at the 100 MHz wall clock. A blocks that never finish are a counter fault:
-             * trap rather than read a stale `d`, as the all-reduce handshakes do. */
-            if (wall_clock64() - t0 > 50000000ull) __builtin_trap();
+         * vector caches, and a poll of them would keep emptying them under the A blocks.
+         * Tiered backoff avoids saturating s_a's GL2 channel on wide Role-B grids. */
+        for (;;) {
+            const unsigned v = __hip_atomic_load(s_a, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            if (v >= na) break;
+            if (polls < 8u) {
+                __builtin_amdgcn_s_sleep(1);
+            } else if (polls < 32u) {
+                __builtin_amdgcn_s_sleep(4);
+            } else {
+                __builtin_amdgcn_s_sleep(16);
+            }
+            if (polls < 32u) ++polls;
+            /* Progress-aware signed clock delta: immune to unsigned underflow on minor backward
+             * RTC skew across SEs/CWSR, ignores KFD preemption gaps (>= kHcGapTicks), resets on
+             * any forward Role-A progress, and re-checks s_a before trapping. */
+            const long long now = (long long)wall_clock64();
+            const long long d = now - last;
+            last = now;
+            if (v != seen) {
+                seen = v;
+                idle = 0;
+            } else if (d > 0 && d < kHcGapTicks) {
+                idle += d;
+            }
+            if (idle > kHcIdleTicks || now - t0 > kHcHardTicks) {
+                if (__hip_atomic_load(s_a, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < na)
+                    __builtin_trap();
+                break;
+            }
         }
+        /* Acquire Role-A before releasing into s_b; ACQ_REL establishes a happens-before edge from
+         * every Role-B block's s_tk/s_a accesses to the last Role-B block's zeroing stores; the
+         * agent release fence drains the zeroing stores to GL2 independently of r4d_chain_done(). */
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-        if (__hip_atomic_fetch_add(&sync[2], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u
-            == nb_all) {
-            __hip_atomic_store(&sync[0], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            __hip_atomic_store(&sync[1], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            __hip_atomic_store(&sync[2], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const unsigned prev = __hip_atomic_fetch_add(s_b, 1u, __ATOMIC_ACQ_REL,
+                                                     __HIP_MEMORY_SCOPE_AGENT);
+        if (prev >= nb_all) __builtin_trap();
+        if (prev + 1u == nb_all) {
+            __hip_atomic_store(s_tk, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(s_a,  0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(s_b,  0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
         }
     }
     __syncthreads();
@@ -3708,14 +3752,17 @@ void hc_read_fused_kernel(const unsigned short* __restrict__ h, const float* __r
         s_ticket = __hip_atomic_fetch_add(&sync[0], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __syncthreads();
     const unsigned tk = s_ticket;
+    if (tk >= na + nb_all) __builtin_trap();
     if (tk < na) {
         hc_read_a_body<true, HCP, PER, WR>(h, w, downv, dld, injw, dbuf, inj, scale, rows, n, hc,
                                            lr, ta, hrow, irow, eps, wadd, tk % gxa, tk / gxa,
                                            gxa - 1u, yv, injp, hstash, yrow, iprow);
         __threadfence();
         __syncthreads();
-        if (threadIdx.x == 0)
-            __hip_atomic_fetch_add(&sync[1], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        if (threadIdx.x == 0 &&
+            __hip_atomic_fetch_add(&sync[kHcSyncStride], 1u, __ATOMIC_RELEASE,
+                                   __HIP_MEMORY_SCOPE_AGENT) >= na)
+            __builtin_trap();
     } else {
         const unsigned b = tk - na;
         /* hc_write_read: h' is in the stash (kernel A's publishing block wrote it before the
@@ -4629,16 +4676,20 @@ void hc_norm_down_tiled_kernel(const unsigned short* __restrict__ h, const float
         s_ticket = __hip_atomic_fetch_add(&sync[0], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __syncthreads();
     const unsigned tk = s_ticket;
+    const unsigned nb_all = gdx * gdy * gdz;
+    if (tk >= nn + nb_all) __builtin_trap();
     if (tk < nn) {
         hc_norm_scale_body(h, scale, rows, n, hrow, eps, (long)(tk / (unsigned)hc),
                            (long)(tk % (unsigned)hc));
         __threadfence();
         __syncthreads();
-        if (threadIdx.x == 0)
-            __hip_atomic_fetch_add(&sync[1], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        if (threadIdx.x == 0 &&
+            __hip_atomic_fetch_add(&sync[kHcSyncStride], 1u, __ATOMIC_RELEASE,
+                                   __HIP_MEMORY_SCOPE_AGENT) >= nn)
+            __builtin_trap();
     } else {
         const unsigned b = tk - nn;
-        hc_role_wait(sync, nn, gdx * gdy * gdz);
+        hc_role_wait(sync, nn, nb_all);
         hc_down_tiled_body<RT, NT, F8>(h, w, downv, dld, scale, injw, dout, inj, part, rows, n, hc,
                                        lr, ncol, hrow, irow, kc, wadd, ctr, b % gdx,
                                        (b / gdx) % gdy, b / (gdx * gdy), gdx, gdz);
@@ -5641,6 +5692,7 @@ constexpr unsigned kMaxMixCtr = 2048;
 constexpr int kMidNT = 32;
 
 unsigned int* hc_mix_ctr(RadStream s) {
+    if (s == nullptr) return nullptr;   /* null stream stays on the unfused path */
     /* A lock a device: zeroing a block waits for the card, and under tensor parallelism the card
      * can be inside an all-reduce whose other half the peer rank has yet to issue, so a peer's
      * first call must not wait behind this card's (see split_ctr). */
@@ -5649,13 +5701,15 @@ unsigned int* hc_mix_ctr(RadStream s) {
     static Slot slot[16][4];
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) return nullptr;
-    for (int i = 0; i < 4; ++i)
-        if (slot[dev][i].key.load(std::memory_order_acquire) == s)
-            return slot[dev][i].ctr.load(std::memory_order_acquire);
+    for (int i = 0; i < 4; ++i) {
+        unsigned int* p = slot[dev][i].ctr.load(std::memory_order_acquire);
+        if (p && slot[dev][i].key.load(std::memory_order_relaxed) == s) return p;
+    }
     std::lock_guard<std::mutex> lk(m[dev]);
-    for (int i = 0; i < 4; ++i)
-        if (slot[dev][i].key.load(std::memory_order_relaxed) == s)
-            return slot[dev][i].ctr.load(std::memory_order_relaxed);
+    for (int i = 0; i < 4; ++i) {
+        unsigned int* p = slot[dev][i].ctr.load(std::memory_order_relaxed);
+        if (p && slot[dev][i].key.load(std::memory_order_relaxed) == s) return p;
+    }
     int fi = -1;
     for (int i = 0; i < 4; ++i)
         if (slot[dev][i].ctr.load(std::memory_order_relaxed) == nullptr) { fi = i; break; }
@@ -5671,8 +5725,8 @@ unsigned int* hc_mix_ctr(RadStream s) {
         (void)hipFree(p);
         return nullptr;
     }
-    slot[dev][fi].ctr.store((unsigned int*)p, std::memory_order_relaxed);
-    slot[dev][fi].key.store(s, std::memory_order_release);
+    slot[dev][fi].key.store(s, std::memory_order_relaxed);
+    slot[dev][fi].ctr.store((unsigned int*)p, std::memory_order_release);
     return (unsigned int*)p;
 }
 
@@ -7729,7 +7783,7 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
         && a->scratch_bytes >= fixed + hcg_gy * (hcg_nt + 1) * hc * hcg_rg * kHcGTile * 4) {
         unsigned int* mc = hc_mix_ctr(s);
         if (mc) {
-            hcg_ctr  = mc + kMaxMixCtr + 3;
+            hcg_ctr  = mc + kMaxMixCtr + 3 * kHcSyncStride;
             hcg_part = (float*)((unsigned char*)a->scratch + fixed);
         }
     }
@@ -7835,13 +7889,23 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
                                (long)rows, (long)n, (long)hrow, eps);
         if (hipGetLastError() != hipSuccess) return R4D_NO(RAD_E_DEVICE);
 
-        if (ndfuse)
+        if (ndfuse) {
+            /* Wide fused norm+down grids (200-290 WGs at rows=9..32 with split-K) exceed 32-WGP
+             * residency; unbarred chaining beside hc_up_mix_tiled_kernel (160 WGs) risks WGP
+             * occupancy starvation in r4d_chain_wait(). Only chain when the fused grid fits
+             * comfortably below GPU residency. */
+            const unsigned nd_blks = (unsigned)hc * (unsigned)rows
+                                     + (unsigned)((ncol + tnt - 1) / tnt) * (unsigned)nrt
+                                           * (unsigned)ks;
+            const bool nd_chain = chain && nd_blks <= 64u;
             hc_norm_down_tiled_launch(rt, f8, (const unsigned short*)h->data,
                                       (const float*)w->data, down->data, (long)dld, scale,
                                       fold ? (const unsigned short*)injw->data : nullptr,
                                       dbuf, fold ? (unsigned short*)inj->data : nullptr, part,
                                       (long)rows, (long)n, (int)hc, (long)lr, ncol, (long)hrow,
-                                      (long)irow, kc, wadd, eps, s, dctr, dctr + kMaxMixCtr, chain, tnt);
+                                      (long)irow, kc, wadd, eps, s, dctr, dctr + kMaxMixCtr,
+                                      nd_chain, tnt);
+        }
         else if (wdown)
             hc_down_wide_launch(f8, (const unsigned short*)h->data, (const float*)w->data,
                                 down->data, (long)dld, scale,
