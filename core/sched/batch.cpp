@@ -1174,7 +1174,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
                 }
             }
             if (e.req->use_cast &&
-                !(e.req->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools)) {
+                !cast_steer_suppressed(*e.req, cast_cfg_.suppress_steer_on_tools)) {
                 cvec_rows |= 8;
             }
         }

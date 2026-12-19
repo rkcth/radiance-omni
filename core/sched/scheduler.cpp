@@ -1947,6 +1947,28 @@ void Scheduler::publish_cast_route(uint64_t req_id, int32_t route) {
     server::sink_cast_route(s.req->sink, route);
 }
 
+bool Scheduler::apply_cast_route_sampling(
+    uint64_t req_id, int32_t route, const ControlVector& cv,
+    const std::string& profile_id, bool route_sampling_enabled,
+    const std::function<bool(const SamplingParams&)>& admit_fn,
+    SamplingParams* applied_out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(req_id);
+    if (it == by_id_.end()) return false;
+    const int32_t slot = it->second;
+    if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) return false;
+    SchedReq& s = *reqs_[(size_t)slot];
+    if (!s.req) return false;
+    if (s.req->state == ReqState::Finished ||
+        s.req->state == ReqState::Cancelled ||
+        s.req->state == ReqState::Failed)
+        return false;
+    const bool changed = hats_apply_latched_route_to_request(
+        s.req.get(), cv, profile_id, route, route_sampling_enabled, admit_fn);
+    if (changed && applied_out) *applied_out = s.req->sp;
+    return changed;
+}
+
 void Scheduler::take_completed(std::vector<uint64_t>* out) {
     if (!out) return;
     out->clear();
@@ -2946,7 +2968,8 @@ int64_t Scheduler::sibling_shared_prefix(SchedReq& a, SchedReq& b, int64_t align
         ra.npack_salt != rb.npack_salt || ra.npack_req_mask != rb.npack_req_mask ||
         ra.npack_req_explicit != rb.npack_req_explicit ||
         ra.sp.use_control_vector != rb.sp.use_control_vector ||
-        ra.use_cast != rb.use_cast || ra.cast_suppress_steer != rb.cast_suppress_steer)
+        ra.use_cast != rb.use_cast || ra.cast_suppress_steer != rb.cast_suppress_steer ||
+        ra.cast_tools_neutral != rb.cast_tools_neutral)
         return 0;
     const int64_t lim = std::min((int64_t)ra.prompt.size(), (int64_t)rb.prompt.size()) - 1;
     const int64_t max_pos = (lim / align) * align;

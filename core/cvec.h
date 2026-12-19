@@ -446,6 +446,9 @@ struct ControlVector {
     std::map<std::string, CastThinkExitConfig> cast_think_exit_by_effort; /* optional low/medium/high/xhigh overrides */
     std::vector<int>                 cast_ttc_route_n;            /* optional per-route TTC branch counts [n_routes], each 1..16 */
     std::vector<TtcMode>             cast_ttc_route_mode;         /* optional per-route TTC mode overrides [n_routes] */
+    /* OMNI-ONLY: Optional per-route sampling overrides parsed from `.hats` manifest
+     * (`routes[i].sampling` or `cast.routes[i].sampling`). Empty on v1 `.hats` bundles. */
+    std::vector<HatsRouteSampling>   cast_route_sampling;
     /* HATS Phase 2 extensions (all default false/0/empty -> 100% bit-exact on existing v1/v2 bundles). */
     bool                             cast_has_route_ctx_masks = false;
     std::vector<uint8_t>             cast_route_ctx_required;     /* [n_routes], 4-bit required CastTurnContext mask */
@@ -481,6 +484,12 @@ struct ControlVector {
     bool has_cast_gates() const { return has_cast() && !cast_gates.empty() && !cast_gate_tbl.empty(); }
     bool has_cast_ttc_route_n() const { return has_cast() && !cast_ttc_route_n.empty(); }
     bool has_cast_ttc_route_mode() const { return has_cast() && !cast_ttc_route_mode.empty(); }
+    bool has_cast_route_sampling() const {
+        if (!has_cast()) return false;
+        for (const auto& rs : cast_route_sampling)
+            if (rs.any()) return true;
+        return false;
+    }
     bool has_think_exit() const {
         if (!has_cast()) return false;
         if (cast_think_exit.enabled) return true;
@@ -1257,5 +1266,188 @@ private:
     /* Held by the leases too, so one that outlives the engine releases into live memory. */
     std::shared_ptr<State> s_;
 };
+
+/* OMNI-ONLY: HATS Per-Route Sampling & Client-Tools Neutral Pass-Through helpers.
+ * Pure-CPU inline helpers (no device symbol references, keeping Scheduler link-independent of
+ * cvec.cpp / core/device). Strict 5-tier precedence (user API > server CLI/--generation-config >
+ * HATS route > Omni model profile > Engine base): fields whose bit is set in `explicit_mask` are
+ * NEVER overwritten. */
+
+inline std::string hats_normalize_slug(const std::string& raw) {
+    size_t lo = 0, hi = raw.size();
+    while (lo < hi && std::isspace(static_cast<unsigned char>(raw[lo]))) ++lo;
+    while (hi > lo && std::isspace(static_cast<unsigned char>(raw[hi - 1]))) --hi;
+    std::string out;
+    out.reserve(hi - lo);
+    for (size_t i = lo; i < hi; ++i) {
+        char ch = static_cast<char>(std::tolower(static_cast<unsigned char>(raw[i])));
+        if (ch == '-') ch = '_';
+        out.push_back(ch);
+    }
+    return out;
+}
+
+/* True for Qwen profiles eligible for the built-in HATS route-category sampling table
+ * (`qwen4-35b-a3b`, `qwen35`/`qwen38`, and raw arch slugs `qwen4exp`/`qwen35moe`). */
+inline bool hats_is_qwen_profile(const std::string& profile_id) {
+    const std::string slug = hats_normalize_slug(profile_id);
+    return slug == "qwen4_35b_a3b" || slug == "qwen4exp" || slug == "qwen4" ||
+           slug == "qwen35" || slug == "qwen35moe" || slug == "qwen38";
+}
+
+/* Built-in fallback route-category sampling table used when a `.hats` manifest omits per-route
+ * `sampling` (Qwen profiles only; returns false for non-Qwen profiles so maker defaults stay
+ * intact unless explicitly declared in the `.hats` manifest). */
+inline bool hats_builtin_route_sampling(const std::string& profile_id,
+                                        const std::string& route_name,
+                                        HatsRouteSampling* out) {
+    if (!out) return false;
+    *out = HatsRouteSampling{};
+    if (!hats_is_qwen_profile(profile_id)) return false;
+    const std::string rn = hats_normalize_slug(route_name);
+    if (rn.empty()) return false;
+
+    /* Coding / Math / Structured / Eval routes -> Qwen T=0.6, top_p=0.95, top_k=20. */
+    if (rn == "code_tech" || rn == "math_reason" || rn == "code_review" ||
+        rn == "eval_verify" || rn == "struct_extract" || rn == "coding" ||
+        rn == "math" || rn == "neutral_strict") {
+        out->temperature = 0.6f;
+        out->top_p       = 0.95f;
+        out->top_k       = 20;
+        return true;
+    }
+
+    /* Prose / Creative / General Chat routes -> Qwen T=1.0, top_p=0.95, top_k=20. */
+    if (rn == "prose_creative" || rn == "prose" || rn == "creative" ||
+        rn == "general_chat" || rn == "chat" || rn == "writing" ||
+        rn == "humanities") {
+        out->temperature = 1.0f;
+        out->top_p       = 0.95f;
+        out->top_k       = 20;
+        return true;
+    }
+
+    return false;
+}
+
+/* Resolve Tier-3 HATS per-route sampling for `route_id`:
+ *   1. `.hats` manifest `routes[route_id].sampling` (works for BOTH Qwen & non-Qwen profiles).
+ *   2. Built-in Qwen route-category table when manifest omits per-route sampling.
+ * Returns false when `route_id` is out of range/abstained or no per-route sampling applies. */
+inline bool hats_resolve_route_sampling(const ControlVector& cv,
+                                        const std::string& profile_id,
+                                        int32_t route_id,
+                                        HatsRouteSampling* out) {
+    if (!out) return false;
+    *out = HatsRouteSampling{};
+    if (!cv.has_cast() || route_id < 0 || route_id >= cv.cast_n_routes) return false;
+
+    /* 1. Explicit `.hats` manifest `routes[route_id].sampling` (works for Qwen & non-Qwen). */
+    if ((size_t)route_id < cv.cast_route_sampling.size() &&
+        cv.cast_route_sampling[(size_t)route_id].any()) {
+        *out = cv.cast_route_sampling[(size_t)route_id];
+        return true;
+    }
+
+    /* 2. Built-in fallback route-category table (Qwen profiles only). */
+    if ((size_t)route_id < cv.cast_route_names.size()) {
+        return hats_builtin_route_sampling(profile_id, cv.cast_route_names[(size_t)route_id], out);
+    }
+    return false;
+}
+
+/* Apply `route_sp` onto `*sp` strictly for fields NOT locked by `explicit_mask`.
+ * Returns true if any sampling field was modified. */
+inline bool hats_apply_route_sampling(SamplingParams* sp,
+                                      const HatsRouteSampling& route_sp,
+                                      uint8_t explicit_mask) {
+    if (!sp || !route_sp.any()) return false;
+    bool changed = false;
+    if (route_sp.temperature.has_value() && !(explicit_mask & kSamplingExplicitTemp)) {
+        if (sp->temp != *route_sp.temperature) {
+            sp->temp = *route_sp.temperature;
+            changed = true;
+        }
+    }
+    if (route_sp.top_p.has_value() && !(explicit_mask & kSamplingExplicitTopP)) {
+        if (sp->top_p != *route_sp.top_p) {
+            sp->top_p = *route_sp.top_p;
+            changed = true;
+        }
+    }
+    if (route_sp.top_k.has_value() && !(explicit_mask & kSamplingExplicitTopK)) {
+        if (sp->top_k != *route_sp.top_k) {
+            sp->top_k = *route_sp.top_k;
+            changed = true;
+        }
+    }
+    if (route_sp.presence_penalty.has_value() &&
+        !(explicit_mask & kSamplingExplicitPresencePenalty)) {
+        if (sp->pres_penalty != *route_sp.presence_penalty) {
+            sp->pres_penalty = *route_sp.presence_penalty;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+/* Apply coding/tool-calling default sampling for `--hats-tools-neutral` requests on Qwen profiles
+ * (`T=0.6, top_p=0.95, top_k=20`), strictly respecting `explicit_mask`. Non-Qwen profiles retain
+ * their model default untouched. Returns true if any sampling field was modified. */
+inline bool hats_apply_tools_neutral_sampling(SamplingParams* sp,
+                                              const std::string& profile_id,
+                                              uint8_t explicit_mask) {
+    if (!sp || !hats_is_qwen_profile(profile_id)) return false;
+    HatsRouteSampling coding{};
+    coding.temperature = 0.6f;
+    coding.top_p       = 0.95f;
+    coding.top_k       = 20;
+    return hats_apply_route_sampling(sp, coding, explicit_mask);
+}
+
+/* Idempotently apply a latched HATS `route_id` onto `req->sp` (saving base Tier 4/5 values on
+ * first call, respecting `req->sampling_explicit_mask`, skipping when `!route_sampling_enabled`
+ * or `req->cast_tools_neutral`, and optionally verifying against `admit_fn` before committing).
+ * Returns true if `req->sp` was updated. */
+inline bool hats_apply_latched_route_to_request(
+    Request* req,
+    const ControlVector& cv,
+    const std::string& profile_id,
+    int32_t route_id,
+    bool route_sampling_enabled,
+    const std::function<bool(const SamplingParams&)>& admit_fn = nullptr) {
+    if (!req) return false;
+    if (!req->hats_base_sampling_saved) {
+        req->hats_base_temp         = req->sp.temp;
+        req->hats_base_top_p        = req->sp.top_p;
+        req->hats_base_top_k        = req->sp.top_k;
+        req->hats_base_pres_penalty = req->sp.pres_penalty;
+        req->hats_base_sampling_saved = true;
+    }
+    req->cast_latched_route = route_id;
+    if (!route_sampling_enabled || req->cast_tools_neutral) return false;
+
+    /* Start from idempotent base values for any non-explicit field so re-routing or recompute
+     * never leaves stale values from an earlier route. */
+    SamplingParams cand = req->sp;
+    const uint8_t mask = req->sampling_explicit_mask;
+    if (!(mask & kSamplingExplicitTemp))            cand.temp         = req->hats_base_temp;
+    if (!(mask & kSamplingExplicitTopP))            cand.top_p        = req->hats_base_top_p;
+    if (!(mask & kSamplingExplicitTopK))            cand.top_k        = req->hats_base_top_k;
+    if (!(mask & kSamplingExplicitPresencePenalty)) cand.pres_penalty = req->hats_base_pres_penalty;
+
+    HatsRouteSampling route_sp{};
+    if (hats_resolve_route_sampling(cv, profile_id, route_id, &route_sp)) {
+        (void)hats_apply_route_sampling(&cand, route_sp, mask);
+    }
+
+    const bool changed = (cand.temp != req->sp.temp) || (cand.top_p != req->sp.top_p) ||
+                         (cand.top_k != req->sp.top_k) ||
+                         (cand.pres_penalty != req->sp.pres_penalty);
+    if (!changed) return false;
+    if (admit_fn && !admit_fn(cand)) return false;
+    req->sp = std::move(cand);
+    return true;
+}
 
 }  /* namespace rad */
