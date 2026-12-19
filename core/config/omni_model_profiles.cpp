@@ -108,8 +108,8 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
         /* 1. Qwen4-35B-A3B (`qwen4exp`):
          *    - Empirically verified i8 KV cache (+0.000056 nats / +0.27% True-BF16 KL on
          *      Superquant RCO-4.3, 36/36 100% 256K NIAH, 2.09M KV on 2x R9700).
-         *    - Official Qwen4-35B-A3B generation_config.json & README (Thinking Mode):
-         *      temperature=1.0, top_p=0.95, top_k=20, presence_penalty=0.0.
+         *    - Official Qwen4-35B-A3B coding default:
+         *      temperature=0.6, top_p=0.95, top_k=20, presence_penalty=0.0.
          *    - DFlash2 -> d=7 adaptive (draft-depth-load=off); Serial MTP -> d=2 + suffix:6. */
         ModelDefaultProfile{
             "qwen4-35b-a3b",
@@ -119,8 +119,8 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             std::string("i8"),
             KvTestStatus::VerifiedI8,
             "+0.000056 nats (+0.27% True-BF16 KL on Superquant RCO-4.3), 36/36 (100%) 256K NIAH, 2.09M KV on 2x R9700",
-            ModelSamplingDefaults{ 1.0f, 0.95f, 20, std::nullopt, 0.0f },
-            "Qwen4-35B-A3B official generation_config.json & README (Thinking Mode: T=1.0, top_p=0.95, top_k=20, presence_penalty=0.0)",
+            ModelSamplingDefaults{ 0.6f, 0.95f, 20, std::nullopt, 0.0f },
+            "Qwen4-35B-A3B official coding default (T=0.6, top_p=0.95, top_k=20, presence_penalty=0.0)",
             ModelDraftPolicy::Qwen4Auto,
             "DFlash2 -> d=7 adaptive (draft-depth-load=off); Serial MTP -> d=2 + suffix:6",
         },
@@ -161,7 +161,7 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
 
         /* 4. Qwen3.5 / Qwen3.8 (`qwen35`, `qwen35moe`):
          *    - Untested on True-BF16 KLD matrix -> safe lossless bf16.
-         *    - Official Qwen3.5/3.8 generation_config.json: temperature=1.0, top_p=0.95, top_k=20. */
+         *    - Official Qwen3.5/3.8 coding default: temperature=0.6, top_p=0.95, top_k=20. */
         ModelDefaultProfile{
             "qwen35",
             "Qwen3.5/3.8",
@@ -170,8 +170,8 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             std::nullopt,
             KvTestStatus::UntestedSafeBf16,
             "Untested on True-BF16 KLD matrix -- stays safe lossless bf16",
-            ModelSamplingDefaults{ 1.0f, 0.95f, 20, std::nullopt, std::nullopt },
-            "Qwen3.5/3.8 official generation_config.json (T=1.0, top_p=0.95, top_k=20)",
+            ModelSamplingDefaults{ 0.6f, 0.95f, 20, std::nullopt, std::nullopt },
+            "Qwen3.5/3.8 official coding default (T=0.6, top_p=0.95, top_k=20)",
             ModelDraftPolicy::None,
             "",
         },

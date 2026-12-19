@@ -1141,7 +1141,7 @@ TEST(server_info_resolved_defaults_json_and_zero_path_leak) {
     CHECK_EQ(mp.value("kv_test_status", ""), std::string("verified-i8"));
     CHECK_EQ(mp.value("kv_cache_dtype", ""), std::string("i8"));
     REQUIRE(mp.contains("sampling_defaults"));
-    CHECK_NEAR(mp["sampling_defaults"].value("temperature", -1.0), 1.0, 1e-6);
+    CHECK_NEAR(mp["sampling_defaults"].value("temperature", -1.0), 0.6, 1e-6);
     CHECK_NEAR(mp["sampling_defaults"].value("top_p", -1.0), 0.95, 1e-5);
     CHECK_EQ(mp["sampling_defaults"].value("top_k", -1), 20);
 
@@ -1353,7 +1353,7 @@ TEST(wave2_per_model_profiles_kv_and_dflash2_policy) {
     const auto empty_env = map_env({});
 
     /* 1. qwen4exp + DFlash2 default -> i8 KV, d=7 adaptive, draft-coupling=on, draft-depth-load=off,
-     *    no draft-suffix, official sampling defaults (T=1.0, top_p=0.95, top_k=20, pres_pen=0). */
+     *    no draft-suffix, official coding sampling defaults (T=0.6, top_p=0.95, top_k=20, pres_pen=0). */
     {
         Config c;
         REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
@@ -1368,7 +1368,7 @@ TEST(wave2_per_model_profiles_kv_and_dflash2_policy) {
         CHECK(!c.draft_suffix);
         CHECK_EQ(rd.model_profile.profile_id, std::string("qwen4-35b-a3b"));
         CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
-        CHECK_NEAR(rd.model_profile.effective_sampling.temp, 1.0f, 1e-6);
+        CHECK_NEAR(rd.model_profile.effective_sampling.temp, 0.6f, 1e-6);
         CHECK_NEAR(rd.model_profile.effective_sampling.top_p, 0.95f, 1e-6);
         CHECK_EQ(rd.model_profile.effective_sampling.top_k, 20);
         CHECK_NEAR(rd.model_profile.effective_sampling.pres_penalty, 0.0f, 1e-6);
@@ -1590,6 +1590,35 @@ TEST(wave2_per_model_profiles_kv_and_dflash2_policy) {
             omni::resolve_auto_defaults(uctx, &c, &rd, empty_env);
             CHECK_EQ(c.kv_cache_dtype, std::string("bf16"));
             CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::UntestedSafeBf16);
+            if (std::string(arch) == "qwen35" || std::string(arch) == "qwen35moe") {
+                CHECK_EQ(rd.model_profile.profile_id, std::string("qwen35"));
+                CHECK_NEAR(rd.model_profile.effective_sampling.temp, 0.6f, 1e-6);
+                CHECK_NEAR(rd.model_profile.effective_sampling.top_p, 0.95f, 1e-6);
+                CHECK_EQ(rd.model_profile.effective_sampling.top_k, 20);
+            } else if (std::string(arch) == "gemma4") {
+                CHECK_NEAR(rd.model_profile.effective_sampling.temp, 1.0f, 1e-6);
+                CHECK_NEAR(rd.model_profile.effective_sampling.top_p, 0.95f, 1e-6);
+                CHECK_EQ(rd.model_profile.effective_sampling.top_k, 64);
+            } else if (std::string(arch) == "ricursive") {
+                CHECK_NEAR(rd.model_profile.effective_sampling.temp, 1.0f, 1e-6);
+                CHECK_NEAR(rd.model_profile.effective_sampling.top_p, 0.95f, 1e-6);
+            }
+        }
+
+        /* Qwen3.8 token fallback (when arch_id is unknown) also matches qwen35 coding defaults (T=0.6) */
+        {
+            auto q38_tok = mtp_ctx;
+            q38_tok.model_arch  = "unknown";
+            q38_tok.model_name  = "Qwen/Qwen3.8-27B";
+            q38_tok.has_dflash2 = false;
+            Config c_q38;
+            REQUIRE_EQ(parse_cli({}, &c_q38), RAD_OK);
+            omni::ResolvedDefaults rd_q38;
+            omni::resolve_auto_defaults(q38_tok, &c_q38, &rd_q38, empty_env);
+            CHECK_EQ(rd_q38.model_profile.profile_id, std::string("qwen35"));
+            CHECK_NEAR(rd_q38.model_profile.effective_sampling.temp, 0.6f, 1e-6);
+            CHECK_NEAR(rd_q38.model_profile.effective_sampling.top_p, 0.95f, 1e-6);
+            CHECK_EQ(rd_q38.model_profile.effective_sampling.top_k, 20);
         }
 
         /* Known unrelated architecture (e.g. llama) named "...-Qwen4-..." MUST NOT match qwen4! */
@@ -1731,15 +1760,15 @@ TEST(wave2_sampling_4tier_precedence_and_oai_request_overrides) {
         CHECK_NEAR(comp_req.sp.pres_penalty, 1.2f, 1e-6);
     }
 
-    /* Tier 2 (Explicit server CLI/YAML config) > Tier 3 (Qwen4 profile) > Tier 4 (Base) */
+    /* Tier 2 (Explicit server CLI/YAML config) > Tier 3 (Qwen4 profile: T=0.6) > Tier 4 (Base) */
     {
         const auto q4_ctx = make_qwen4_df2_ctx();
         Config c;
-        REQUIRE_EQ(parse_cli({ "--temp", "0.6", "--top-k", "40", "--presence-penalty", "0.25" }, &c), RAD_OK);
+        REQUIRE_EQ(parse_cli({ "--temp", "0.8", "--top-k", "40", "--presence-penalty", "0.25" }, &c), RAD_OK);
         omni::ResolvedDefaults rd;
         omni::resolve_auto_defaults(q4_ctx, &c, &rd, empty_env);
 
-        CHECK_NEAR(rd.model_profile.effective_sampling.temp, 0.6f, 1e-6);
+        CHECK_NEAR(rd.model_profile.effective_sampling.temp, 0.8f, 1e-6);
         CHECK_NEAR(rd.model_profile.effective_sampling.top_p, 0.95f, 1e-6); /* from profile */
         CHECK_EQ(rd.model_profile.effective_sampling.top_k, 40);
         CHECK_NEAR(rd.model_profile.effective_sampling.pres_penalty, 0.25f, 1e-6);
@@ -1751,6 +1780,21 @@ TEST(wave2_sampling_4tier_precedence_and_oai_request_overrides) {
         CHECK_EQ(rd.find("default-top-k")->source, omni::DefaultSource::UserOverride);
         REQUIRE(rd.find("default-presence-penalty") != nullptr);
         CHECK_EQ(rd.find("default-presence-penalty")->source, omni::DefaultSource::UserOverride);
+
+        /* Matching profile default (--temp 0.6) -> LegacyOptinIgnored; resetting to base (--temp 1.0) -> OptOut */
+        Config c_leg;
+        REQUIRE_EQ(parse_cli({ "--temp", "0.6" }, &c_leg), RAD_OK);
+        omni::ResolvedDefaults rd_leg;
+        omni::resolve_auto_defaults(q4_ctx, &c_leg, &rd_leg, empty_env);
+        REQUIRE(rd_leg.find("default-temperature") != nullptr);
+        CHECK_EQ(rd_leg.find("default-temperature")->source, omni::DefaultSource::LegacyOptinIgnored);
+
+        Config c_opt;
+        REQUIRE_EQ(parse_cli({ "--temp", "1.0" }, &c_opt), RAD_OK);
+        omni::ResolvedDefaults rd_opt;
+        omni::resolve_auto_defaults(q4_ctx, &c_opt, &rd_opt, empty_env);
+        REQUIRE(rd_opt.find("default-temperature") != nullptr);
+        CHECK_EQ(rd_opt.find("default-temperature")->source, omni::DefaultSource::OptOut);
 
         /* Per-request JSON "temperature": 0.0 STILL overrides Tier-2 server config! */
         const auto lim = make_lim(rd.model_profile.effective_sampling);

@@ -70,7 +70,7 @@ Full per-PR attribution, inline Omni fixes, and skipped upstream changes are doc
    - Fixes the HDP-vs-`write_index` race, enforces slot reuse margin, and uses relaxed polling on all-reduce barriers for rock-solid long-running RDNA4 chained execution.
 
 8. **Plug-and-Play Smart Auto-Defaults & Bundled Offline Coprocessors ([`docs/PLUG_AND_PLAY_LAUNCH_GUIDE.md`](docs/PLUG_AND_PLAY_LAUNCH_GUIDE.md), [`docs/OMNI_DEFAULTS.md`](docs/OMNI_DEFAULTS.md))** *(OMNI-ONLY)*
-   - **Zero-Config Launch Across `16 GB`, `32 GB`, and `Dual 32 GB`:** Automatically configures multi-turn KV prefix caching (`checkpoint-interval: 512`, `prefix-resume: nearest`, `msg-boundary-ckpt: on`, `checkpoint-draft-window: true`, hardware-aware `prefix-cache-mib`), lossless BF16 PLE `ngram-placement: disk` for Qwen4 (`0 B` VRAM, `0 B` pinned RAM, instant boot; use `ngram-placement: ram` only on slow HDDs), verified `i8` KV on `qwen4exp` (keeping unverified models safely on lossless `bf16`), `.omni` embedded `.hats` + bundled SoftShield auto-discovery, and opt-in `--multilingual-guard auto`. Globally reversible via `omni-defaults: false` / `--no-omni-defaults`.
+   - **Zero-Config Launch Across `16 GB`, `32 GB`, and `Dual 32 GB`:** Automatically configures multi-turn KV prefix caching (`checkpoint-interval: 512`, `prefix-resume: nearest`, `msg-boundary-ckpt: on`, `checkpoint-draft-window: true`, hardware-aware `prefix-cache-mib`), official per-model sampling defaults (`T=0.6, top_p=0.95, top_k=20` coding defaults for Qwen4 / Qwen3.5 / Qwen3.8; official maker defaults for Gemma 4, Ripple, and Inkling 2), lossless BF16 PLE `ngram-placement: disk` for Qwen4 (`0 B` VRAM, `0 B` pinned RAM, instant boot; pass `--security-opt seccomp=unconfined` in Docker so `io_uring` runs at full speed instead of falling back to synchronous `pread()`; use `ngram-placement: ram` only on slow HDDs), verified `i8` KV on `qwen4exp` (keeping unverified models safely on lossless `bf16`), `.omni` embedded `.hats` + bundled SoftShield auto-discovery, and opt-in `--multilingual-guard auto`. Globally reversible via `omni-defaults: false` / `--no-omni-defaults`.
    - **Bundled 85-Pack Cross-Linked Offline KB (`38,031` docs, `58,185` edges, 0 GPL/NC/ND) & Zero-Flag MCP/OpenAI Tools:** `cmake --install` and GHCR images automatically bundle `cos_exec_cli`, `radiance-coproc-mcp`, `radiance-omni-proxy`, and all verified offline KB packs + 87 `.skillpack`s (`data/coproc_kb/PROVENANCE_LICENSES.md`). Run `radiance-coproc-mcp` with zero path flags!
 
 ---
@@ -155,7 +155,7 @@ Or build the Blackwell container directly using [`deploy/blackwell/Dockerfile.bl
 
 ```sh
 docker build -f deploy/blackwell/Dockerfile.blackwell -t radiance-omni-blackwell:sm120 .
-docker run --rm --gpus all radiance-omni-blackwell:sm120
+docker run --rm --gpus all --security-opt seccomp=unconfined radiance-omni-blackwell:sm120
 ```
 
 ---

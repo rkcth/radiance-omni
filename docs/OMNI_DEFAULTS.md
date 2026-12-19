@@ -47,10 +47,10 @@ Profiles are matched deterministically from canonical container/checkpoint metad
 
 | Model Family (`profile_id` / `arch_id`) | Default KV Cache | True-BF16 KLD Δ & Evidence | Default Sampling (`T / top_p / top_k`) | Default Drafter | Status |
 |---|---|---|---|---|---|
-| **Qwen4-35B-A3B**<br>(`qwen4-35b-a3b` / `qwen4exp`) | **`i8`** | **`+0.000056 nats` (`+0.27%`)** True-BF16 KL on Superquant RCO-4.3; **`36/36` (`100%`)** 256K NIAH; **`2.09M` KV** on `2× R9700` | `T=1.0`, `top_p=0.95`, `top_k=20`, `pres_pen=0.0` *(official Thinking Mode `generation_config.json`)* | **DFlash2:** `d=7` `adaptive`, `draft-depth-load=off` *(no `draft-suffix`)*<br>**Serial MTP:** `d=2` + `draft-suffix=on` (`max=6`) | **`verified-i8`** |
+| **Qwen4-35B-A3B**<br>(`qwen4-35b-a3b` / `qwen4exp`) | **`i8`** | **`+0.000056 nats` (`+0.27%`)** True-BF16 KL on Superquant RCO-4.3; **`36/36` (`100%`)** 256K NIAH; **`2.09M` KV** on `2× R9700` | `T=0.6`, `top_p=0.95`, `top_k=20`, `pres_pen=0.0` *(official coding default)* | **DFlash2:** `d=7` `adaptive`, `draft-depth-load=off` *(no `draft-suffix`)*<br>**Serial MTP:** `d=2` + `draft-suffix=on` (`max=6`) | **`verified-i8`** |
 | **Inkling-2**<br>(`inkling2` / `inkling2`) | **`bf16`** *(pinned)* | Empirically KV-quant sensitive — explicitly pinned lossless `bf16` (never auto-switched to `i8`; no `i8` VRAM advisory) | `T=1.0` *(official `Inkling-2-Mini` `generation_config.json`)* | Stock drafter operating point (`draft-depth=fixed`) | **`pinned-bf16-sensitive`** |
 | **Gemma 4**<br>(`gemma4` / `gemma4`) | **`bf16`** | Untested on True-BF16 KLD matrix — stays safe lossless `bf16` | `T=1.0`, `top_p=0.95`, `top_k=64` *(official `generation_config.json`)* | Stock drafter operating point | **`untested-safe-bf16`** |
-| **Qwen3.5 / Qwen3.8**<br>(`qwen35` / `qwen35`, `qwen35moe`) | **`bf16`** | Untested on True-BF16 KLD matrix — stays safe lossless `bf16` | `T=1.0`, `top_p=0.95`, `top_k=20` *(official `generation_config.json`)* | Stock drafter operating point | **`untested-safe-bf16`** |
+| **Qwen3.5 / Qwen3.8**<br>(`qwen35` / `qwen35`, `qwen35moe`) | **`bf16`** | Untested on True-BF16 KLD matrix — stays safe lossless `bf16` | `T=0.6`, `top_p=0.95`, `top_k=20` *(official coding default)* | Stock drafter operating point | **`untested-safe-bf16`** |
 | **Ripple (Ricursive)**<br>(`ripple` / `ricursive`) | **`bf16`** | Untested on True-BF16 KLD matrix — stays safe lossless `bf16` | `T=1.0`, `top_p=0.95` *(official `Ripple-65B-Preview` `generation_config.json`)* | Stock drafter operating point | **`untested-safe-bf16`** |
 | **DeepSeek 4.1**<br>(`deepseek41` / `deepseek41`) | **`bf16`** | Untested on True-BF16 KLD matrix — stays safe lossless `bf16` | Container / engine base default | Stock drafter operating point | **`untested-safe-bf16`** |
 | **GLM-5-Next**<br>(`glm5next` / `glm5next`) | **`bf16`** | Untested on True-BF16 KLD matrix — stays safe lossless `bf16` | Container / engine base default | Stock drafter operating point | **`untested-safe-bf16`** |
@@ -103,7 +103,7 @@ Every setting below appears in `/server_info["resolved_defaults"]["settings"]` w
 | **`msg-boundary-ckpt`** *(Wave-3)* | `default-on` | Snapshots linear state at chat message boundaries (`on`) for exact multi-turn & tool-loop cache hits | `omni-defaults: true` in non-deterministic, non-KLD, non-calib, non-capture, prefix-cache-enabled mode | YAML: `msg-boundary-ckpt: off` (or `omni-defaults: false`) |
 | **`checkpoint-draft-window`** *(Wave-3)* | `auto-model` | Preserves block-drafter (DFlash2) sliding-window KV in checkpoint slots (`~5 MiB/slot`) so prefix hits avoid draft refill | Active block drafter + `checkpoint-interval > 0` + `>= 8 GiB` available host RAM | YAML: `checkpoint-draft-window: false` / CLI: `--no-checkpoint-draft-window` |
 | **`prefix-cache-mib`** *(Wave-3)* | `auto-hw` | Dynamically sized from **usable System RAM** (after cgroup/OS/fleet `host_margin` & host pools): solo **`4096 MiB`** (`>= 48 GiB`), **`2048 MiB`** (`>= 24 GiB`), **`1024 MiB`** (`>= 16 GiB`), **`512 MiB`** (`>= 10 GiB`), **`0`** (`< 10 GiB`); automatically halved & capped at `2048 MiB` when **co-resident or fleet-managed** so sibling models retain host headroom | Usable host RAM `>= 10 GiB` (solo) / `>= 16 GiB` (co-resident) and `kv-resident: 0` | YAML: `prefix-cache-mib: 0` (or `omni-defaults: false`) |
-| **`ngram-placement`** *(Wave-3)* | `auto-model` | Defaults **`disk`** on all `qwen4exp` tiers (`16 GB`, `32 GB`, `2× 32 GB`, co-resident, and `64–96 GB+`): keeps the lossless BF16 PLE n-gram table (`40–47.7 GiB`) on NVMe/disk for **`0 B` VRAM**, **`0 B` pinned host RAM**, and **instant boot** (vs. `~90s` load + `40–48 GiB` System RAM burn for `ram`, which offers near-zero speed benefit on NVMe SSDs), with automatic fallback to `auto` (`vram` → `ram`) if no host n-gram gather plugin is loaded | `arch == qwen4exp` and `omni-defaults: true` | YAML: `ngram-placement: auto` (or `ram` on slow HDDs/SATA SSDs, or `vram`) |
+| **`ngram-placement`** *(Wave-3)* | `auto-model` | Defaults **`disk`** on all `qwen4exp` tiers (`16 GB`, `32 GB`, `2× 32 GB`, co-resident, and `64–96 GB+`): keeps the lossless BF16 PLE n-gram table (`40–47.7 GiB`) on NVMe/disk for **`0 B` VRAM**, **`0 B` pinned host RAM**, and **instant boot** (vs. `~90s` load + `40–48 GiB` System RAM burn for `ram`, which offers near-zero speed benefit on NVMe SSDs), with automatic fallback to `auto` (`vram` → `ram`) if no host n-gram gather plugin is loaded. **Docker note:** pass `--security-opt seccomp=unconfined` so `ngram-placement: disk` uses `io_uring` at full speed instead of falling back to synchronous `pread()` (see [`docs/DOCKER.md`](DOCKER.md)) | `arch == qwen4exp` and `omni-defaults: true` | YAML: `ngram-placement: auto` (or `ram` on slow HDDs/SATA SSDs, or `vram`) |
 | **`cognitive-softshield`** *(Wave-3)* | `auto-model` *(when CAST `.hats` active on Qwen4)* | Automatically discovers bundled `$RADIANCE_HOME/vectors/qwen4_cognitive_softshield_v1.bin` on `Qwen4-35B-A3B` when CAST `.hats` is active (or via `--cognitive-softshield auto`). `0%` overhead when CAST is inactive; never leaks path | `Qwen4-35B-A3B` (`qwen4exp`, `n_embd=2048, n_layers=40`) with active CAST `.hats` and `omni-defaults: true` | YAML: `cognitive-softshield: off` (or `omni-defaults: false`) |
 | **`advisories[]`** (`key: "kv-cache-dtype"`) | `ADVISORY` | After `configure_kv()`, if an **untested** model running lossless `bf16` KV fits `< 32,768` tokens AND `< max-model-len`, logs a read-only advisory suggesting `--kv-cache-dtype i8` *(never fires when `i8` is already active or on `pinned-bf16-sensitive` models like Inkling-2!)* | Post-KV-budget shortfall on untested `bf16` model | Pass `kv-cache-dtype: i8` explicitly or `omni-defaults: false` |
 
@@ -144,13 +144,13 @@ Every setting below appears in `/server_info["resolved_defaults"]["settings"]` w
 [omni-defaults] policy=active (opt out globally: --no-omni-defaults | docs/OMNI_DEFAULTS.md)
 [omni-defaults]   hardware : gfx1201 x2 (31.86 GiB/card, TP=2, P2P=on, host_avail=112.4 GiB)
 [omni-defaults]   model    : qwen4exp (.rad, bf16-hc, drafter=DFlash2 d=7)
-[omni-defaults]   profile  : qwen4-35b-a3b (kv=i8 [verified-i8], sampling: T=1, top_p=0.95, top_k=20, pres_pen=0)
+[omni-defaults]   profile  : qwen4-35b-a3b (kv=i8 [verified-i8], sampling: T=0.6, top_p=0.95, top_k=20, pres_pen=0)
 [omni-defaults]   active   : defer-think-grammar=on [default-on] (--no-defer-think-grammar)
 [omni-defaults]              kv-cache-dtype=i8 [auto-model] (--kv-cache-dtype bf16)
 [omni-defaults]              num-speculative-tokens=7 [auto-model] (--num-speculative-tokens 0)
 [omni-defaults]              draft-depth=adaptive [auto-model] (--draft-depth fixed)
 [omni-defaults]              draft-coupling=on [auto-model] (--draft-depth fixed)
-[omni-defaults]              default-temperature=1 [auto-model] (--temp 1)
+[omni-defaults]              default-temperature=0.6 [auto-model] (--temp 1)
 [omni-defaults]              default-top-p=0.95 [auto-model] (--top-p 1)
 [omni-defaults]              default-top-k=20 [auto-model] (--top-k 0)
 [omni-defaults]              default-presence-penalty=0 [auto-model] (--presence-penalty 0)
@@ -194,10 +194,10 @@ models:
 
 # Example 3: Override server default sampling (per-request JSON still overrides this!)
 models:
-  qwen4-low-temp:
+  qwen4-creative:
     model: /srv/ai/models/rad/keptn-qwen4-35b-a3b-ktq-v1-m464-dflash2.rad
     tp: 2
-    temp: 0.6
+    temp: 1.0
     top-p: 0.95
     top-k: 20
 
