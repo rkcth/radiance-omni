@@ -755,6 +755,16 @@ public:
     /* Safely publish a deferred CAST route to a request's sink under Scheduler::mu_, skipping
      * requests that were already cancelled, failed, or finished. */
     void    publish_cast_route(uint64_t req_id, int32_t route);
+    /* OMNI-ONLY: Safely apply HATS per-route sampling to an active request under Scheduler::mu_
+     * after prefill latches `route`, respecting explicit API/CLI overrides (`sampling_explicit_mask`)
+     * and skipping cancelled/finished/failed or `cast_tools_neutral` requests. Returns true if the
+     * request's effective SamplingParams changed (and writes the updated values to `applied_out`
+     * when non-null). */
+    bool    apply_cast_route_sampling(
+                uint64_t req_id, int32_t route, const struct ControlVector& cv,
+                const std::string& profile_id, bool route_sampling_enabled,
+                const std::function<bool(const SamplingParams&)>& admit_fn = nullptr,
+                SamplingParams* applied_out = nullptr);
     std::vector<int32_t> take_cond_proj_trace() { return builder_.take_cond_proj_trace(); }
     /* Whether the step just planned leaves a prompt with at least the stager's smallest pass still
      * to prefill, so the next step most likely carries a chunk the stager arms for. */

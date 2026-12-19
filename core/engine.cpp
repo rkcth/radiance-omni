@@ -1950,7 +1950,7 @@ int Engine::issue_ahead(const RadBatch** out) {
         if (softshield_copied_rows_ > 0) return RAD_OK;
         for (const StepEntry& e : sched_.plan().e) {
             if (e.req && e.req->use_cast &&
-                !(e.req->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools)) {
+                !cast_steer_suppressed(*e.req, cast_cfg_.suppress_steer_on_tools)) {
                 return RAD_OK;
             }
         }
@@ -1959,7 +1959,7 @@ int Engine::issue_ahead(const RadBatch** out) {
     if (!tree_ && cvec_.has_cast() && cast_cfg_.suspend_in_code_fences) {
         for (const StepEntry& e : sched_.plan().e) {
             if (e.req && e.req->use_cast &&
-                !(e.req->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools)) {
+                !cast_steer_suppressed(*e.req, cast_cfg_.suppress_steer_on_tools)) {
                 return RAD_OK;
             }
         }
@@ -2983,7 +2983,7 @@ void Engine::stage_softshield_step(const StepPlan& plan) {
                     sn.is_prefill_reset = true;
                     softshield_step_snap_.push_back(sn);
                 }
-            } else if (!(e.req->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools)) {
+            } else if (!cast_steer_suppressed(*e.req, cast_cfg_.suppress_steer_on_tools)) {
                 SoftShieldStepEntry sn{};
                 sn.plan_idx   = i;
                 sn.seq        = e.seq;
@@ -3245,7 +3245,7 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
                 : 1.0f;
         float pid_u = 0.0f;
         const bool guard1_suppressed =
-            r->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools;
+            cast_steer_suppressed(*r, cast_cfg_.suppress_steer_on_tools);
         if (!guard1_suppressed && cfg.pid_gate_index >= 0 && e.card >= 0 &&
             e.card < kCastMaxSeqSlots && !cast_pid_last_u_.empty() &&
             cast_pid_card_seq_[(size_t) e.card] == e.seq) {
@@ -3388,7 +3388,10 @@ static void publish_cast_route_events(const ControlVector& cvec,
                                       const std::vector<CastRouteEvent>& route_events,
                                       const int32_t* routes_h, const int32_t* out_routes_h,
                                       const float* ood_h, bool has_ood, bool has_out,
-                                      bool cast_trace_on, CastOutRouteCache* out_cache) {
+                                      bool cast_trace_on, CastOutRouteCache* out_cache,
+                                      const std::string& profile_id = "",
+                                      bool route_sampling_enabled = false,
+                                      const std::function<bool(const SamplingParams&)>& admit_fn = nullptr) {
     for (const CastRouteEvent& ev : route_events) {
         const int32_t card = ev.card;
         if (card < 0 || card >= kCastMaxSeqSlots) continue;
@@ -3399,6 +3402,29 @@ static void publish_cast_route_events(const ControlVector& cvec,
         const int32_t raw = routes_h[card];
         const int32_t rt1 = raw < 0 ? -1 : (raw & 0xF);
         if (ev.notify_sink) sched.publish_cast_route(ev.req_id, rt1);
+        if (ev.apply_route_sampling && route_sampling_enabled) {
+            int32_t eff_rt = rt1;
+            if (eff_rt < 0 && has_out && out_routes_h && out_routes_h[card] >= 0)
+                eff_rt = out_routes_h[card] & 0xF;
+            SamplingParams applied{};
+            if (sched.apply_cast_route_sampling(ev.req_id, eff_rt, cvec, profile_id,
+                                                route_sampling_enabled, admit_fn, &applied)) {
+                const char* rnm = (eff_rt >= 0 && (size_t)eff_rt < cvec.cast_route_names.size())
+                                      ? cvec.cast_route_names[(size_t)eff_rt].c_str()
+                                      : "none";
+                if (cast_trace_on) {
+                    RAD_INFO("hats: seq=%llu route=%d (%s) -> sampling T=%.2f top_p=%.2f top_k=%d pres_pen=%.2f",
+                             (unsigned long long)ev.req_id, eff_rt, rnm,
+                             (double)applied.temp, (double)applied.top_p,
+                             applied.top_k, (double)applied.pres_penalty);
+                } else {
+                    RAD_DEBUG("hats: seq=%llu route=%d (%s) -> sampling T=%.2f top_p=%.2f top_k=%d pres_pen=%.2f",
+                              (unsigned long long)ev.req_id, eff_rt, rnm,
+                              (double)applied.temp, (double)applied.top_p,
+                              applied.top_k, (double)applied.pres_penalty);
+                }
+            }
+        }
         if (!cast_trace_on || !ev.log_route) continue;
         const int32_t rt2 = raw < 0 ? -1 : ((raw >> 4) & 0xF);
         const int32_t cq  = raw < 0 ? 0  : ((raw >> 8) & 0x1FF);
@@ -3608,10 +3634,22 @@ void Engine::issue_cast_route_readback() {
     const bool synced = (!ok_r && !(has_out && ok_or) && !(has_ood && ok_o))
                             ? false
                             : (rad_stream_sync(cst) >= 0);
-    if (ok_r && ok_or && ok_o && synced)
+    if (ok_r && ok_or && ok_o && synced) {
+        std::string prof_id;
+#ifdef RAD_OMNI_ONLY
+        if (const rad::omni::ModelDefaultProfile* prof = rad::omni::match_model_profile(
+                meta_.arch_id ? meta_.arch_id : "", meta_.name ? meta_.name : "")) {
+            prof_id = prof->profile_id;
+        }
+#endif
+        auto admit_fn = [this](const SamplingParams& sp) -> bool {
+            return ranks_.empty() || !ranks_[0] || ranks_[0]->sampler.check_request(sp, nullptr) == RAD_OK;
+        };
         publish_cast_route_events(cvec_, sched_, route_events, routes_h,
                                   has_out ? out_routes_h : nullptr, ood_h,
-                                  has_ood, has_out, cast_trace_on, &cast_out_route_cache_);
+                                  has_ood, has_out, cast_trace_on, &cast_out_route_cache_,
+                                  prof_id, cast_cfg_.route_sampling, admit_fn);
+    }
 }
 
 void Engine::finish_cast_route_readback() {
@@ -3636,9 +3674,20 @@ void Engine::finish_cast_route_readback() {
         const char* e = std::getenv("RADIANCE_CAST_TRACE");
         return e && *e && std::strcmp(e, "0") != 0;
     }();
+    std::string prof_id;
+#ifdef RAD_OMNI_ONLY
+    if (const rad::omni::ModelDefaultProfile* prof = rad::omni::match_model_profile(
+            meta_.arch_id ? meta_.arch_id : "", meta_.name ? meta_.name : "")) {
+        prof_id = prof->profile_id;
+    }
+#endif
+    auto admit_fn = [this](const SamplingParams& sp) -> bool {
+        return ranks_.empty() || !ranks_[0] || ranks_[0]->sampler.check_request(sp, nullptr) == RAD_OK;
+    };
     publish_cast_route_events(cvec_, sched_, route_events, cast_routes_h_,
                               has_out ? cast_out_routes_h_ : nullptr, cast_ood_h_,
-                              has_ood, has_out, cast_trace_on, &cast_out_route_cache_);
+                              has_ood, has_out, cast_trace_on, &cast_out_route_cache_,
+                              prof_id, cast_cfg_.route_sampling, admit_fn);
 }
 
 /* Apply staged sparse logit biases (Stage-2 `</think>` boosts and opt-in CPU loop-breaker
@@ -6605,7 +6654,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             if (req.parcel_in) handoff_import(req);
             if (!pump_) return RestoreResult::Whole;
             const bool cast_eff = req.use_cast &&
-                                  !(req.cast_suppress_steer && b->cast_suppress_steer_on_tools);
+                                  !cast_steer_suppressed(req, b->cast_suppress_steer_on_tools);
             const uint64_t salt = (req.sp.use_control_vector || cast_eff)
                                       ? (req.cvec_salt ? req.cvec_salt : b->salt_id)
                                       : 0;
@@ -7146,6 +7195,10 @@ std::string Engine::cvec_json() const {
             o["cast_router_layer"] = cvec_.cast_router_layer;
             o["cast_routes"] = cvec_.cast_route_names;
             o["cast_experts"] = cvec_.cast_expert_names;
+            o["route_sampling"] = cast_cfg_.route_sampling;
+#ifdef RAD_OMNI_ONLY
+            o["tools_neutral"] = rad::omni::hats_tools_neutral_effective(cfg_);
+#endif
             if (softshield_.loaded() && softshield_tap_rt_[kSoftShieldTapRtBound] != 0) {
                 Json ss;
                 ss["path"]             = softshield_.path();
@@ -7303,7 +7356,8 @@ std::string Engine::engine_info() const {
  * none), which gen_sampling_sources turns into a reason per field. */
 SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool container,
                                          const Config& cfg, GenSampling* stated,
-                                         std::string* source) {
+                                         std::string* source,
+                                         uint8_t* explicit_mask_out) {
     GenSampling g;
     std::string src;
     bool explicit_file = false;
@@ -7352,17 +7406,28 @@ SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool containe
     }
 #endif
 
+    uint8_t explicit_mask = 0;
+    if (explicit_file) {
+        if (g.temp  >= 0.0f) explicit_mask |= kSamplingExplicitTemp;
+        if (g.top_p >= 0.0f) explicit_mask |= kSamplingExplicitTopP;
+        if (g.top_k >= 0)    explicit_mask |= kSamplingExplicitTopK;
+    }
+
     std::string over;
-    if (cfg.sample_temp  >= 0.0f) { sp.temp  = cfg.sample_temp;  over += " --temp"; }
-    if (cfg.sample_top_p >= 0.0f) { sp.top_p = cfg.sample_top_p; over += " --top-p"; }
+    if (cfg.sample_temp  >= 0.0f) { sp.temp  = cfg.sample_temp;  over += " --temp";  explicit_mask |= kSamplingExplicitTemp; }
+    if (cfg.sample_top_p >= 0.0f) { sp.top_p = cfg.sample_top_p; over += " --top-p"; explicit_mask |= kSamplingExplicitTopP; }
     if (cfg.sample_min_p >= 0.0f) { sp.min_p = cfg.sample_min_p; over += " --min-p"; }
-    if (cfg.sample_top_k >= 0)    { sp.top_k = cfg.sample_top_k; over += " --top-k"; }
+    if (cfg.sample_top_k >= 0)    { sp.top_k = cfg.sample_top_k; over += " --top-k"; explicit_mask |= kSamplingExplicitTopK; }
 
     /* The remaining fields have no file source (generation_config.json supplies only the four
      * above): SamplingParams' defaults unless a flag sets them; request_overrides() logs those. */
     if (cfg.sample_typical_p)          sp.typical_p          = *cfg.sample_typical_p;
     if (cfg.sample_rep_penalty)        sp.rep_penalty        = *cfg.sample_rep_penalty;
-    if (cfg.sample_pres_penalty)       sp.pres_penalty       = *cfg.sample_pres_penalty;
+    if (cfg.sample_pres_penalty) {
+        sp.pres_penalty = *cfg.sample_pres_penalty;
+        explicit_mask |= kSamplingExplicitPresencePenalty;
+    }
+    if (explicit_mask_out) *explicit_mask_out = explicit_mask;
     if (cfg.sample_freq_penalty)       sp.freq_penalty       = *cfg.sample_freq_penalty;
     if (cfg.sample_penalty_last_n)     sp.penalty_last_n     = *cfg.sample_penalty_last_n;
     if (cfg.sample_dry_multiplier)     sp.dry_multiplier     = *cfg.sample_dry_multiplier;

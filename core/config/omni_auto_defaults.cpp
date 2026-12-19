@@ -1582,6 +1582,86 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
         }
         out->entries.push_back(std::move(e));
     }
+
+    /* 13. HATS Per-Route Sampling (--hats-route-sampling auto|on|off) */
+    {
+        const bool user_given = has_user_flag(cfg, "--hats-route-sampling");
+        const bool omni_auto_hats =
+            ctx.is_omni_container && ctx.omni_has_default_hats && ctx.probe.control_vector_ok &&
+            !out->master_disabled && !cfg.control_vector_given &&
+            !has_user_flag(cfg, "--control-vector") && cfg.control_vector == "disabled";
+        const bool hats_expected =
+            omni_auto_hats || (cfg.control_vector == "on" || cfg.control_vector == "off");
+
+        ResolvedDefault e;
+        e.key          = "hats-route-sampling";
+        e.base_value   = "off";
+        e.opt_out_hint = "--hats-route-sampling off";
+
+        if (cfg.hats_route_sampling == "off") {
+            e.value             = "off";
+            e.source            = DefaultSource::OptOut;
+            e.reason            = "explicitly disabled by user (--hats-route-sampling off)";
+            e.changed_from_base = false;
+        } else if (cfg.hats_route_sampling == "on") {
+            e.value             = "on";
+            e.source            = (!out->master_disabled && hats_expected)
+                                      ? DefaultSource::LegacyOptinIgnored
+                                      : DefaultSource::UserOverride;
+            e.reason            = "HATS per-route sampling enabled (user API & CLI/--generation-config always win)";
+            e.changed_from_base = true;
+        } else if (out->master_disabled) {
+            e.value             = "off";
+            e.source            = DefaultSource::OptOut;
+            e.reason            = "HATS per-route sampling suppressed via --no-omni-defaults";
+            e.changed_from_base = false;
+        } else if (hats_expected) {
+            e.value             = "on";
+            e.source            = user_given ? DefaultSource::LegacyOptinIgnored : DefaultSource::AutoModel;
+            e.reason            = "HATS per-route sampling active on latched prefill route (user API/CLI always wins)";
+            e.changed_from_base = true;
+        } else {
+            e.value             = "off";
+            e.source            = DefaultSource::BaseDefault;
+            e.reason            = "inactive (no HATS CAST profile configured)";
+            e.changed_from_base = false;
+        }
+        out->entries.push_back(std::move(e));
+    }
+
+    /* 14. HATS Client-Tools Neutral Pass-Through (--hats-tools-neutral auto|on|off) */
+    {
+        const bool user_given = has_user_flag(cfg, "--hats-tools-neutral");
+
+        ResolvedDefault e;
+        e.key          = "hats-tools-neutral";
+        e.base_value   = "off";
+        e.opt_out_hint = "--hats-tools-neutral off";
+
+        if (cfg.hats_tools_neutral == "off") {
+            e.value             = "off";
+            e.source            = DefaultSource::OptOut;
+            e.reason            = "explicitly disabled by user (--hats-tools-neutral off)";
+            e.changed_from_base = false;
+        } else if (cfg.hats_tools_neutral == "on") {
+            e.value             = "on";
+            e.source            = out->master_disabled ? DefaultSource::UserOverride
+                                                       : DefaultSource::LegacyOptinIgnored;
+            e.reason            = "neutralize HATS task steering on client tools requests while preserving auto_refusal";
+            e.changed_from_base = true;
+        } else if (out->master_disabled) {
+            e.value             = "off";
+            e.source            = DefaultSource::OptOut;
+            e.reason            = "client-tools neutral pass-through suppressed via --no-omni-defaults";
+            e.changed_from_base = false;
+        } else {
+            e.value             = "on";
+            e.source            = user_given ? DefaultSource::LegacyOptinIgnored : DefaultSource::DefaultOn;
+            e.reason            = "neutralize HATS task steering on client tools requests while preserving auto_refusal";
+            e.changed_from_base = true;
+        }
+        out->entries.push_back(std::move(e));
+    }
 }
 
 /* ---- Strict No-Lossy-Defaults & Trade-Off Guardrails (Bucket D — NEVER Auto-Enabled!) ----
@@ -2282,13 +2362,27 @@ bool evaluate_kv_vram_advisory(const Config& cfg,
     return true;
 }
 
+bool hats_route_sampling_effective(const Config& cfg, bool has_cast) {
+    if (!has_cast) return false;
+    if (cfg.hats_route_sampling == "off") return false;
+    if (cfg.hats_route_sampling == "on")  return true;
+    return cfg.omni_defaults;
+}
+
+bool hats_tools_neutral_effective(const Config& cfg) {
+    if (cfg.hats_tools_neutral == "off") return false;
+    if (cfg.hats_tools_neutral == "on")  return true;
+    return cfg.omni_defaults;
+}
+
 void refresh_post_declare_defaults(const Config& cfg,
                                    bool softshield_active,
                                    bool softshield_from_hats,
                                    const std::string& loop_breaker_mode,
                                    bool grammar_jump_active,
                                    ResolvedDefaults* rd,
-                                   int mlguard_gpu_live_state) {
+                                   int mlguard_gpu_live_state,
+                                   int hats_cast_loaded) {
     if (!rd) return;
     auto find_mut = [&](const char* key) -> ResolvedDefault* {
         for (ResolvedDefault& e : rd->entries)
@@ -2390,6 +2484,44 @@ void refresh_post_declare_defaults(const Config& cfg,
                     if (mg->value == "on")
                         mg->reason = "explicit opt-in (CPU fallback synchronous readback path)";
                 }
+            }
+        }
+    }
+
+    /* 5. hats-route-sampling & hats-tools-neutral: synchronize with actual loaded CAST HATS state. */
+    if (hats_cast_loaded >= 0) {
+        const bool has_cast = (hats_cast_loaded != 0);
+        if (ResolvedDefault* e = find_mut("hats-route-sampling")) {
+            if (cfg.hats_route_sampling == "off") {
+                e->value             = "off";
+                e->source            = DefaultSource::OptOut;
+                e->reason            = "explicitly disabled by user (--hats-route-sampling off)";
+                e->changed_from_base = false;
+            } else if (has_cast && hats_route_sampling_effective(cfg, true)) {
+                e->value             = "on";
+                e->source            = (cfg.hats_route_sampling == "on")
+                                           ? (rd->master_disabled ? DefaultSource::UserOverride
+                                                                  : DefaultSource::LegacyOptinIgnored)
+                                           : DefaultSource::AutoModel;
+                e->reason            = "HATS per-route sampling active on latched prefill route (user API/CLI always wins)";
+                e->changed_from_base = true;
+            } else if (rd->master_disabled && cfg.hats_route_sampling == "auto") {
+                e->value             = "off";
+                e->source            = DefaultSource::OptOut;
+                e->reason            = "HATS per-route sampling suppressed via --no-omni-defaults";
+                e->changed_from_base = false;
+            } else {
+                e->value             = "off";
+                e->source            = DefaultSource::BaseDefault;
+                e->reason            = "inactive after declare (no HATS CAST profile loaded)";
+                e->changed_from_base = false;
+            }
+        }
+        if (ResolvedDefault* e = find_mut("hats-tools-neutral")) {
+            if (hats_tools_neutral_effective(cfg)) {
+                e->reason = has_cast
+                    ? "active with HATS CAST (neutralizes task steering on client tools, preserves auto_refusal)"
+                    : "active (client-tools coding sampling protection; no HATS CAST loaded)";
             }
         }
     }

@@ -827,6 +827,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--hats-think-exit-routine-max", { "1536" } },
         { "--hats-think-exit-diag-reserve", { "1024" } },
         { "--hats-think-exit-routine-reserve", { "2048" } },
+        { "--hats-route-sampling", { "off" } },
+        { "--hats-tools-neutral", { "off" } },
 #endif
         { "--lpm-sibling-window", { "16" } },
         { "--msg-boundary-ckpt", { "on" } },

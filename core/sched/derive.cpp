@@ -274,7 +274,7 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
     for (int64_t i = 0; i < in.n_seq; ++i) {
         const StepEntry& e = in.plan->e[(size_t) i];
         const Request* r = e.req;
-        if (!r || !r->use_cast || (r->cast_suppress_steer && cfg.suppress_steer_on_tools) ||
+        if (!r || !r->use_cast || cast_steer_suppressed(*r, cfg.suppress_steer_on_tools) ||
             e.card < 0 || e.card >= 256)
             continue;
         const int64_t prompt_len = (int64_t) r->prompt.size();
@@ -496,10 +496,12 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                         cache_out = true;
                     }
                 }
-                if ((trace || cfg.report_route_to_sink || cache_out) && in.cast_route_events) {
+                if ((trace || cfg.report_route_to_sink || cache_out || cfg.route_sampling) &&
+                    in.cast_route_events) {
                     in.cast_route_events->push_back(CastRouteEvent{
                         e.card, r->id, r->sink != nullptr, cache_out,
-                        /*log_route=*/true, r->cast_last_user_hash, r->cast_turn_ctx });
+                        /*log_route=*/true, r->cast_last_user_hash, r->cast_turn_ctx,
+                        /*apply_route_sampling=*/cfg.route_sampling });
                 }
             } else if (!in_think) {
                 bool fence_suspended = false;
@@ -558,10 +560,11 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                 if (cfg.reroute_on_think_close && just_closed_think && pos == committed_last) {
                     phase = 6;
                     if (fact_on && last_is_user) also_out_bit = 0x80;
-                    if (trace && in.cast_route_events) {
+                    if ((trace || cfg.route_sampling) && in.cast_route_events) {
                         in.cast_route_events->push_back(CastRouteEvent{
                             e.card, r->id, false, false, true,
-                            r->cast_last_user_hash, r->cast_turn_ctx });
+                            r->cast_last_user_hash, r->cast_turn_ctx,
+                            /*apply_route_sampling=*/cfg.route_sampling });
                     }
                 } else {
                     phase = fence_suspended ? 0 : dec_base_phase;  /* 0 = suspended inside code/tool block; 4 = OUTPUT */

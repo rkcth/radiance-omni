@@ -217,6 +217,7 @@ int     declare_ring_windows(KVManager& kv, const Program& prog);
 std::string request_overrides(const Config& c);
 SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool container,
                                          const Config& cfg, GenSampling* stated = nullptr,
-                                         std::string* source = nullptr);
+                                         std::string* source = nullptr,
+                                         uint8_t* explicit_mask_out = nullptr);
 
 }  /* namespace rad */

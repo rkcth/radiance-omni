@@ -109,6 +109,8 @@ struct Deps {
         std::function<bool()>        has_cast;
         std::function<bool()>        has_auto_refusal;
         std::function<bool()>        cast_suppress_steer_on_tools;
+        std::function<bool()>        hats_route_sampling;
+        std::function<bool()>        hats_tools_neutral;
         std::function<uint64_t()>    cast_salt;
         std::function<std::string()> json;
         /* --control-vector-slots (core/cvec.h, CvecSlots); all null without it, and the single
@@ -259,6 +261,8 @@ struct ServerOptions {
     /* Sampling for a request that sends no sampler fields; only the sampler knobs are read. See
      * OaiLimits::default_sampling. */
     SamplingParams default_sampling;
+    uint8_t     server_sampling_explicit_mask = 0;
+    std::string omni_profile_id;
     bool        default_dry_breakers_set = false;
     /* The deployment's chat template variables and reply format. See OaiLimits. */
     std::map<std::string, std::string> default_template_kwargs;

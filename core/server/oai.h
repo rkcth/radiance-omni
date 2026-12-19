@@ -113,6 +113,9 @@ struct OaiRequest {
 
     int             n = 1;
     SamplingParams  sp;
+    /* OMNI-ONLY: Explicit user-override bitmask (kSamplingExplicit*) set by API request JSON
+     * OR server CLI/--generation-config/sidecar (Tier 1 & Tier 2). */
+    uint8_t         sampling_explicit_mask = 0;
     /* `control_vector`, tri-state: -1 not sent (the deployment's runtime default applies), 0 the
      * stock model, 1 the loaded control vector. A deployment with no vector refuses 1. */
     int             control_vector = -1;
@@ -335,6 +338,8 @@ struct OaiLimits {
      * Only the sampler knobs are read; grammar fields are per request and filled in after this is
      * copied. A field the request names always wins. */
     SamplingParams default_sampling;
+    /* OMNI-ONLY: Explicit Tier-2 server override bitmask (CLI / --generation-config / sidecar). */
+    uint8_t        server_sampling_explicit_mask = 0;
     /* SamplingParams cannot tell a stated empty breaker list from an unstated one: unstated is
      * llama-server's four, stated-empty is none. */
     bool           default_dry_breakers_set = false;
