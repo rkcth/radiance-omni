@@ -794,9 +794,14 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
         }
     }
 
+    auto is_auto_cvec_alias = [](const std::string& nm) {
+        return nm.empty() || nm == kCvecAutoSlot || nm == kCvecDefaultSlot ||
+               nm == kCvecAutoUncensoredSlot;
+    };
     const bool has_explicit_named_cvec =
-        !r.control_vector_name.empty() || !r.control_vector_name2.empty() ||
-        !r.control_vector_name3.empty();
+        !is_auto_cvec_alias(r.control_vector_name) ||
+        !is_auto_cvec_alias(r.control_vector_name2) ||
+        !is_auto_cvec_alias(r.control_vector_name3);
     const bool tools_neutral =
         r.tools_present && !has_explicit_named_cvec &&
         deps_.control_vector.hats_tools_neutral &&
@@ -4024,9 +4029,14 @@ HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
                          r.ttc_user_prompt, sm, in_flight_.load(std::memory_order_relaxed));
     }
 
+    auto is_auto_cvec_alias_ttc = [](const std::string& nm) {
+        return nm.empty() || nm == kCvecAutoSlot || nm == kCvecDefaultSlot ||
+               nm == kCvecAutoUncensoredSlot;
+    };
     const bool has_explicit_named_cvec =
-        !r.control_vector_name.empty() || !r.control_vector_name2.empty() ||
-        !r.control_vector_name3.empty();
+        !is_auto_cvec_alias_ttc(r.control_vector_name) ||
+        !is_auto_cvec_alias_ttc(r.control_vector_name2) ||
+        !is_auto_cvec_alias_ttc(r.control_vector_name3);
     const bool tools_neutral_suppresses_route =
         r.tools_present && !has_explicit_named_cvec &&
         deps_.control_vector.hats_tools_neutral &&

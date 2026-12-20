@@ -213,12 +213,14 @@ struct TinyTok final : server::ITokenizer {
 
 TEST(builtin_route_table_qwen_vs_non_qwen) {
     const std::vector<std::string> code_routes = {
-        "code_tech", "math_reason", "code_review", "eval_verify",
-        "struct_extract", "coding", "math", "neutral_strict", "Code-Tech"
+        "code_tech", "math_reason", "math_general", "code_review", "critical_review",
+        "eval_verify", "struct_extract", "structured_extraction", "source_grounded",
+        "coding", "math", "reason", "agentic", "neutral_strict", "Code-Tech"
     };
     const std::vector<std::string> prose_routes = {
-        "prose_creative", "prose", "creative", "general_chat",
-        "chat", "writing", "humanities", "Prose-Creative"
+        "prose_creative", "prose", "prose_de", "prose_en", "explain", "neutral",
+        "creative", "general_chat", "chat", "writing", "professional_writing",
+        "humanities", "Prose-Creative"
     };
 
     for (const char* prof : { "qwen4-35b-a3b", "qwen35", "qwen38", "qwen4exp" }) {
@@ -602,6 +604,37 @@ TEST(client_tools_neutral_preserves_auto_refusal_and_mixed_batch_isolation) {
     CHECK(!sched.submitted[3].cast_tools_neutral);
     CHECK_NEAR(sched.submitted[3].sp.temp, 1.0f, 1e-6f);
     tools_neutral_flag = true;
+
+    /* Req 4: client tools + control_vector="auto_uncensored" -> STILL neutralized for CAST task
+     * steering while keeping BOTH auto_uncensored manual projection and Stage-2 force_close! */
+    const std::string body_tools_auto_unc = R"({
+        "model": "qwen4-35b-a3b",
+        "control_vector": "auto_uncensored",
+        "messages": [{"role": "user", "content": "check weather"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
+    })";
+    auto resp4 = srv.router().call("POST", "/v1/chat/completions", body_tools_auto_unc);
+    REQUIRE_EQ(resp4.status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)5);
+    CHECK(sched.submitted[4].cast_tools_neutral);
+    CHECK(sched.submitted[4].use_cast);
+    CHECK(sched.submitted[4].sp.use_control_vector);
+    CHECK_NEAR(sched.submitted[4].sp.temp, 0.6f, 1e-6f);
+    CHECK_NEAR(sched.submitted[4].sp.top_p, 0.95f, 1e-6f);
+    CHECK_EQ(sched.submitted[4].sp.top_k, 20);
+
+    /* Req 5: NO tools + control_vector="auto_uncensored" -> CAST + route sampling + uncensored! */
+    const std::string body_plain_auto_unc = R"({
+        "model": "qwen4-35b-a3b",
+        "control_vector": "auto_uncensored",
+        "messages": [{"role": "user", "content": "write a poem"}]
+    })";
+    auto resp5 = srv.router().call("POST", "/v1/chat/completions", body_plain_auto_unc);
+    REQUIRE_EQ(resp5.status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)6);
+    CHECK(!sched.submitted[5].cast_tools_neutral);
+    CHECK(sched.submitted[5].use_cast);
+    CHECK(sched.submitted[5].sp.use_control_vector);
 
     /* B. Mixed-batch derivation verification (d_cast_on_rows + d_projection_on_rows_cond + KV salt):
      *    Seq 0: steered coding (card 0)

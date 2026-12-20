@@ -1309,20 +1309,23 @@ inline bool hats_builtin_route_sampling(const std::string& profile_id,
     const std::string rn = hats_normalize_slug(route_name);
     if (rn.empty()) return false;
 
-    /* Coding / Math / Structured / Eval routes -> Qwen T=0.6, top_p=0.95, top_k=20. */
-    if (rn == "code_tech" || rn == "math_reason" || rn == "code_review" ||
-        rn == "eval_verify" || rn == "struct_extract" || rn == "coding" ||
-        rn == "math" || rn == "neutral_strict") {
+    /* Coding / Math / Structured / Eval / Agentic routes -> Qwen T=0.6, top_p=0.95, top_k=20. */
+    if (rn == "code_tech" || rn == "math_reason" || rn == "math_general" ||
+        rn == "code_review" || rn == "critical_review" || rn == "eval_verify" ||
+        rn == "struct_extract" || rn == "structured_extraction" ||
+        rn == "source_grounded" || rn == "coding" || rn == "math" ||
+        rn == "reason" || rn == "agentic" || rn == "neutral_strict") {
         out->temperature = 0.6f;
         out->top_p       = 0.95f;
         out->top_k       = 20;
         return true;
     }
 
-    /* Prose / Creative / General Chat routes -> Qwen T=1.0, top_p=0.95, top_k=20. */
-    if (rn == "prose_creative" || rn == "prose" || rn == "creative" ||
-        rn == "general_chat" || rn == "chat" || rn == "writing" ||
-        rn == "humanities") {
+    /* Prose / Creative / Explain / Neutral / General Chat routes -> Qwen T=1.0, top_p=0.95, top_k=20. */
+    if (rn == "prose_creative" || rn == "prose" || rn == "prose_de" ||
+        rn == "prose_en" || rn == "explain" || rn == "neutral" ||
+        rn == "creative" || rn == "general_chat" || rn == "chat" ||
+        rn == "writing" || rn == "professional_writing" || rn == "humanities") {
         out->temperature = 1.0f;
         out->top_p       = 0.95f;
         out->top_k       = 20;
