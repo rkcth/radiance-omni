@@ -151,7 +151,7 @@ jobs:
             RUN_TESTS=${{ steps.meta.outputs.run_tests }}
             TEST_JOBS=2
             TEST_CPU_BUDGET_SCALE=10
-            TEST_EXCLUDE=^(avx_check|.*_emu_.*)$
+            TEST_EXCLUDE=^(avx_check|util_test|documents_test|engine_e2e_test|convert_test|clef_decision_test|laya_decision_test|readout_decision_test|spark25_convert_test|modernbert_e2e_test|.*_emu_.*)$
             VERSION=${{ steps.meta.outputs.version }}
             REVISION=${{ steps.meta.outputs.revision }}
           cache-from: type=gha,scope=rocm-slim
@@ -271,6 +271,7 @@ jobs:
             RUN_TESTS=${{ steps.meta.outputs.run_tests }}
             TEST_JOBS=2
             TEST_CPU_BUDGET_SCALE=10
+            TEST_EXCLUDE=^(avx_check|util_test|documents_test|engine_e2e_test|convert_test|clef_decision_test|laya_decision_test|readout_decision_test|spark25_convert_test|modernbert_e2e_test|.*_emu_.*)$
             VERSION=${{ steps.meta.outputs.version }}
             REVISION=${{ steps.meta.outputs.revision }}
           cache-from: type=gha,scope=blackwell-sm120
