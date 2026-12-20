@@ -1326,6 +1326,43 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     return bc;
 }
 
+int Engine::promote_omni_cvec_slots(const OmniSectionInfo* def_sec,
+                                    const ControlVector& primary_cv) {
+    if (cfg_.control_vector_slots != 0 || !omni_ || omni_->hats_sections().size() <= 1) return 0;
+    const std::string arch = meta_.arch_id ? meta_.arch_id : "";
+    const int64_t n_hc = model_hc_streams(meta_);
+    int secondary_count = 0;
+    for (const OmniSectionInfo* sec : omni_->hats_sections()) {
+        if (sec == def_sec) continue;
+        if (!control_vector_name_ok(sec->name)) continue;
+        if (sec->name == kCvecDefaultSlot) continue;
+        if (primary_cv.mode == CvecMode::Cast && sec->name == kCvecAutoSlot) continue;
+        if (primary_cv.mode == CvecMode::Cast && primary_cv.has_auto_refusal() &&
+            sec->name == kCvecAutoRefusalSlot) continue;
+        std::vector<uint8_t> hbytes;
+        std::string serr;
+        if (omni_->read_section_bytes(*sec, &hbytes, /*verify_sha256=*/true, &serr) != RAD_OK)
+            continue;
+        ControlVector extra_cv;
+        const std::string lbl = cfg_.model + "#hats:" + sec->name;
+        if (control_vector_load_memory(hbytes.data(), hbytes.size(), lbl, arch,
+                                       meta_.n_embd, meta_.n_layers, &extra_cv, &serr,
+                                       {}, n_hc) != RAD_OK)
+            continue;
+        if (extra_cv.mode == CvecMode::Cast) continue;
+        ++secondary_count;
+    }
+    if (secondary_count > 0) {
+        const int want = std::min(kCvecMaxSlots, std::max(4, secondary_count + 2));
+        if (CvecSlots::fits(want, meta_.n_layers, meta_.n_embd, n_hc)) {
+            cfg_.control_vector_slots = want;
+            RAD_INFO("omni: auto-enabling %d control-vector slot(s) for %d embedded per-request "
+                     "HATS profile(s)", cfg_.control_vector_slots, secondary_count);
+        }
+    }
+    return secondary_count;
+}
+
 int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried,
                                const ControlVector* preloaded) {
     const std::string arch = meta_.arch_id ? meta_.arch_id : "";
@@ -1373,7 +1410,8 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
         for (const OmniSectionInfo* sec : omni_->hats_sections()) {
             if (sec == def_sec) continue;
             if (!control_vector_name_ok(sec->name)) continue;
-            if (have_primary && cv.mode != CvecMode::Cast && sec->name == kCvecDefaultSlot) continue;
+            if (have_primary && sec->name == kCvecDefaultSlot) continue;
+            if (have_primary && cv.mode == CvecMode::Cast && sec->name == kCvecAutoSlot) continue;
             if (have_primary && cv.mode == CvecMode::Cast && cv.has_auto_refusal() &&
                 sec->name == kCvecAutoRefusalSlot) continue;
             std::vector<uint8_t> hbytes;
@@ -2558,10 +2596,6 @@ int Engine::declare() {
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
         if (pb.control_vector_ok) {
             cfg_.control_vector = "on";
-            if (omni_->hats_sections().size() > 1 && cfg_.control_vector_slots == 0) {
-                cfg_.control_vector_slots =
-                    std::min(kCvecMaxSlots, (int)omni_->hats_sections().size() + 2);
-            }
             RAD_INFO("omni: auto-enabling embedded default HATS '%s' (v%u)",
                      omni_def_hats->name.c_str(), omni_def_hats->section_artifact_version);
         }
@@ -2600,6 +2634,9 @@ int Engine::declare() {
                 return RAD_E_INVAL;
             }
             use_omni_cv = true;
+            if (cfg_.control_vector_slots == 0 && omni_ && omni_->hats_sections().size() > 1) {
+                (void)promote_omni_cvec_slots(omni_def_hats, omni_cv);
+            }
         }
         if (cfg_.control_vector_slots > 0) {
             /* A table of slots, uploaded to while serving. */

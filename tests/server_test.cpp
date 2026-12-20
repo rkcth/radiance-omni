@@ -10908,4 +10908,75 @@ TEST(a_modernbert_cross_encoder_without_an_eos_token_is_refused_by_name) {
     CHECK_EQ(f.srv->in_flight(), 0);
 }
 
+TEST(cast_with_embedded_auto_uncensored_slot_handles_all_request_forms) {
+    /* Unified 2-profile .omni layout: CAST "auto" (default, no refusal) + "auto_uncensored" slot. */
+    {
+        FakeCvecSlots cv;
+        cv.def = true;
+        std::string why;
+        REQUIRE_EQ(cv.slots.remove("default", &why), RAD_OK);
+        REQUIRE_EQ(cv.slots.remove("b", &why), RAD_OK);
+        REQUIRE_EQ(cv.slots.seed("auto_uncensored", FakeCvecSlots::vector(2), &why), RAD_OK);
+        Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) {
+            cv.wire(d);
+            d.control_vector.has_cast         = [] { return true; };
+            d.control_vector.has_auto_refusal = [] { return false; };
+            d.control_vector.cast_salt        = [] { return uint64_t{ 0xCAFE1234ull }; };
+        } });
+        const auto last = [&f] { return f.sched.seen.back(); };
+
+        /* Omitted, null, true, and "auto" all run default CAST auto with 0 manual slot claims. */
+        for (const char* field : { "", R"("control_vector":null)", R"("control_vector":true)",
+                                   R"("control_vector":"auto")" }) {
+            CHECK_EQ(cvec_chat(f, field).status, 200);
+            CHECK(last().use_cast);
+            CHECK(!last().sp.use_control_vector);
+            CHECK(!last().cvec_hold);
+            CHECK_EQ(last().cvec_salt, uint64_t{ 0xCAFE1234ull });
+        }
+
+        /* false disables both CAST and manual vectors. */
+        CHECK_EQ(cvec_chat(f, R"("control_vector":false)").status, 200);
+        CHECK(!last().use_cast);
+        CHECK(!last().sp.use_control_vector);
+        CHECK(!last().cvec_hold);
+
+        /* Single-string "auto_uncensored" automatically enables CAST + acquires "auto_uncensored". */
+        CHECK_EQ(cvec_chat(f, R"("control_vector":"auto_uncensored")").status, 200);
+        const uint64_t unc_salt = last().cvec_salt;
+        CHECK(last().use_cast);
+        CHECK(last().sp.use_control_vector);
+        CHECK(last().cvec_hold != nullptr);
+        CHECK(!last().cvec_on2);
+        CHECK(unc_salt != 0 && unc_salt != uint64_t{ 0xCAFE1234ull });
+
+        /* ["auto", "auto_uncensored"] behaves identically without double-acquiring. */
+        CHECK_EQ(cvec_chat(f, R"("control_vector":["auto","auto_uncensored"])").status, 200);
+        CHECK(last().use_cast);
+        CHECK(last().sp.use_control_vector);
+        CHECK(last().cvec_hold != nullptr);
+        CHECK(!last().cvec_on2);
+        CHECK_EQ(last().cvec_salt, unc_salt);
+    }
+
+    /* Non-CAST model with "auto_uncensored" slot stays manual-only (use_cast == false). */
+    {
+        FakeCvecSlots cv;
+        cv.def = false;
+        std::string why;
+        REQUIRE_EQ(cv.slots.remove("b", &why), RAD_OK);
+        REQUIRE_EQ(cv.slots.seed("auto_uncensored", FakeCvecSlots::vector(2), &why), RAD_OK);
+        Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) {
+            cv.wire(d);
+            d.control_vector.has_cast         = [] { return false; };
+            d.control_vector.has_auto_refusal = [] { return false; };
+        } });
+        const auto last = [&f] { return f.sched.seen.back(); };
+        CHECK_EQ(cvec_chat(f, R"("control_vector":"auto_uncensored")").status, 200);
+        CHECK(!last().use_cast);
+        CHECK(last().sp.use_control_vector);
+        CHECK(last().cvec_hold != nullptr);
+    }
+}
+
 RAD_TEST_MAIN()

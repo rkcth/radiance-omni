@@ -212,9 +212,11 @@ struct CastTokenGateConfig {
 /* The slot a request that says `true`, the runtime default and --control-vector-variant use. */
 inline constexpr const char* kCvecDefaultSlot = "default";
 /* Reserved slot alias for sequence-latched CAST auto-routing. */
-inline constexpr const char* kCvecAutoSlot        = "auto";
+inline constexpr const char* kCvecAutoSlot           = "auto";
+/* Per-request opt-in slot that composes CAST auto-routing with unconditional manual uncensored projection. */
+inline constexpr const char* kCvecAutoUncensoredSlot = "auto_uncensored";
 /* Slot name used when a CAST .hats bundle embeds built-in auto_refusal alongside manual slots. */
-inline constexpr const char* kCvecAutoRefusalSlot = "auto-refusal";
+inline constexpr const char* kCvecAutoRefusalSlot    = "auto-refusal";
 /* How long a request waits for the slot it names to finish being written. */
 inline constexpr std::chrono::milliseconds kCvecBusyWait{2000};
 

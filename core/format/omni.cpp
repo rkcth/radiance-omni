@@ -953,6 +953,156 @@ int omni_cvec_add(const std::string& omni_path, const std::string& hats_path,
     return RAD_OK;
 }
 
+int omni_cvec_remove(const std::string& omni_path, const std::string& name,
+                     const std::string& out_path, uint32_t new_version, std::string* err) {
+    if (name.empty()) {
+        if (err) *err = "omni_cvec_remove: profile name is required";
+        return RAD_E_INVAL;
+    }
+    OmniFile orig;
+    RAD_TRY(orig.open(omni_path, /*verify_all_sections=*/false, err));
+
+    bool found = false;
+    for (const auto& s : orig.sections()) {
+        if (!s.is_tombstone() && s.section_type == OMNI_SEC_HATS && s.name == name) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        if (err) *err = omni_path + ": no embedded HATS section named '" + name + "'";
+        return RAD_E_NOTFOUND;
+    }
+
+    const uint32_t align = orig.header().section_align;
+    const uint32_t target_ver = (new_version >= 1) ? new_version : (orig.artifact_version() + 1u);
+    uint64_t max_gen = 1;
+    for (const auto& s : orig.sections()) max_gen = std::max(max_gen, s.generation);
+    const uint64_t next_gen = max_gen + 1ull;
+
+    std::string target_path = out_path.empty() ? omni_path : out_path;
+    const bool in_place = (target_path == omni_path);
+
+    if (!in_place) {
+        const int src_fd = ::open(omni_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (src_fd < 0) {
+            if (err) *err = omni_path + ": cannot open (" + std::strerror(errno) + ")";
+            return RAD_E_IO;
+        }
+        const int dst_fd = ::open(target_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (dst_fd < 0) {
+            ::close(src_fd);
+            if (err) *err = target_path + ": cannot create (" + std::strerror(errno) + ")";
+            return RAD_E_IO;
+        }
+        std::vector<uint8_t> buf(kStreamChunkBytes);
+        uint64_t pos = 0;
+        for (;;) {
+            const ssize_t n = ::read(src_fd, buf.data(), buf.size());
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                ::close(src_fd); ::close(dst_fd);
+                if (err) *err = omni_path + ": read failed";
+                return RAD_E_IO;
+            }
+            if (n == 0) break;
+            if (pwrite_exact(dst_fd, buf.data(), (size_t)n, pos, target_path, err) != RAD_OK) {
+                ::close(src_fd); ::close(dst_fd);
+                return RAD_E_IO;
+            }
+            pos += (uint64_t)n;
+        }
+        ::close(src_fd);
+        ::close(dst_fd);
+    }
+
+    const int fd = ::open(target_path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        if (err) *err = target_path + ": cannot open rw (" + std::strerror(errno) + ")";
+        return RAD_E_IO;
+    }
+    uint64_t cur = orig.file_size();
+    OmniHeader hdr = orig.header();
+
+    std::vector<OmniSectionInfo> next_sections;
+    bool has_default_hats = false;
+    int first_hats_idx = -1;
+    int auto_hats_idx = -1;
+    for (const auto& s : orig.sections()) {
+        if (s.section_type == OMNI_SEC_MANIFEST) continue;
+        if (s.section_type == OMNI_SEC_HATS && s.name == name) continue;
+        if (s.section_type == OMNI_SEC_HATS && !s.is_tombstone()) {
+            if (s.is_default()) has_default_hats = true;
+            if (first_hats_idx < 0) first_hats_idx = (int)next_sections.size();
+            if (s.name == "auto" && auto_hats_idx < 0) auto_hats_idx = (int)next_sections.size();
+        }
+        next_sections.push_back(s);
+    }
+    if (!has_default_hats && first_hats_idx >= 0) {
+        const int promote_idx = auto_hats_idx >= 0 ? auto_hats_idx : first_hats_idx;
+        next_sections[(size_t)promote_idx].flags |= OMNI_SEC_FLAG_DEFAULT;
+    }
+
+    Json man = orig.manifest().is_object() ? orig.manifest() : Json::object();
+    man["format"]           = "omni";
+    man["format_version"]   = "1.0";
+    man["artifact_version"] = (int64_t)target_ver;
+    if (man.contains("hats_profiles") && man["hats_profiles"].is_object()) {
+        man["hats_profiles"].erase(name);
+    }
+
+    const std::string man_str = man.dump(2);
+    OmniSectionInfo new_man{};
+    if (write_bytes_section(fd, target_path, &cur, man_str.data(), man_str.size(),
+                            OMNI_SEC_MANIFEST, "manifest", OMNI_SEC_FLAG_DEFAULT,
+                            target_ver, next_gen, align, &new_man, err) != RAD_OK) {
+        ::close(fd);
+        return RAD_E_IO;
+    }
+    next_sections.push_back(std::move(new_man));
+
+    const uint64_t dir_off = align_up_u64(cur, align);
+    if (write_zeros_at(fd, cur, dir_off, target_path, err) != RAD_OK) {
+        ::close(fd);
+        return RAD_E_IO;
+    }
+    std::vector<OmniSectionEntry> raw_dir(next_sections.size());
+    for (size_t i = 0; i < next_sections.size(); ++i)
+        pack_section_entry(next_sections[i], &raw_dir[i]);
+    const uint32_t dir_size = (uint32_t)(raw_dir.size() * sizeof(OmniSectionEntry));
+    if (pwrite_exact(fd, raw_dir.data(), dir_size, dir_off, target_path, err) != RAD_OK) {
+        ::close(fd);
+        return RAD_E_IO;
+    }
+    const uint64_t footer_off = dir_off + dir_size;
+
+    OmniFooter ftr{};
+    std::memcpy(ftr.footer_magic, OMNI_FOOTER_MAGIC_STR, 8);
+    ftr.format_major     = OMNI_FORMAT_MAJOR_V1;
+    ftr.format_minor     = OMNI_FORMAT_MINOR_V0;
+    ftr.artifact_version = target_ver;
+    ftr.directory_offset = dir_off;
+    ftr.directory_size   = dir_size;
+    ftr.section_count    = (uint32_t)raw_dir.size();
+    const auto merkle = compute_footer_merkle(ftr, raw_dir.data(), dir_size);
+    std::memcpy(ftr.directory_sha256, merkle.data(), 32);
+    if (pwrite_exact(fd, &ftr, sizeof(OmniFooter), footer_off, target_path, err) != RAD_OK) {
+        ::close(fd);
+        return RAD_E_IO;
+    }
+
+    hdr.artifact_version     = target_ver;
+    hdr.flags                = compute_header_flags(next_sections);
+    hdr.latest_footer_offset = footer_off;
+    hdr.header_crc32         = compute_header_crc32(hdr);
+    if (pwrite_exact(fd, &hdr, sizeof(OmniHeader), 0, target_path, err) != RAD_OK) {
+        ::close(fd);
+        return RAD_E_IO;
+    }
+    ::close(fd);
+    return RAD_OK;
+}
+
 int omni_cvec_extract(const std::string& omni_path, const std::string& name,
                       const std::string& out_path, std::string* err) {
     OmniFile of;

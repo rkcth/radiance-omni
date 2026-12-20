@@ -151,6 +151,12 @@ int omni_cvec_add(const std::string& omni_path, const std::string& hats_path,
                   const std::string& name, bool set_default, const std::string& out_path,
                   uint32_t new_version = 0, std::string* err = nullptr);
 
+/* Remove a named .hats section from an existing .omni container's active directory & manifest
+ * without touching the WEIGHTS section at offset 4096 (append-only directory/footer update). */
+int omni_cvec_remove(const std::string& omni_path, const std::string& name,
+                     const std::string& out_path, uint32_t new_version = 0,
+                     std::string* err = nullptr);
+
 /* Extract a named (or default if name empty) embedded .hats section verbatim to `out_path`,
  * verifying both section SHA-256 and inner .hats SHA-256. */
 int omni_cvec_extract(const std::string& omni_path, const std::string& name,

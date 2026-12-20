@@ -19,8 +19,9 @@ void usage() {
         "  omni-cvec verify  <model.omni> [--full]\n"
         "  omni-cvec extract <model.omni> -o <out.hats> [--name PROFILE]\n"
         "  omni-cvec add     <model.omni> <profile.hats> [--name PROFILE] [--default] [-o OUT.omni] [--version N]\n"
+        "  omni-cvec remove  <model.omni> --name PROFILE [-o OUT.omni] [--version N]\n"
         "\n"
-        "  `add` without -o updates in-place (append-only, ZERO weight bytes touched).\n");
+        "  `add`/`remove` without -o update in-place (append-only, ZERO weight bytes touched).\n");
 }
 
 }  /* namespace */
@@ -106,6 +107,30 @@ int main(int argc, char** argv) {
         OmniFile check;
         (void)check.open(target, false, nullptr);
         std::printf("omni-cvec add OK: %s now v%u (profile '%s')\n",
+                    target.c_str(), check.artifact_version(), name.c_str());
+        return 0;
+    }
+
+    if (cmd == "remove") {
+        std::string name, out_path;
+        uint32_t ver = 0;
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--name" && i + 1 < argc) name = argv[++i];
+            else if ((a == "-o" || a == "--output") && i + 1 < argc) out_path = argv[++i];
+            else if (a == "--version" && i + 1 < argc) ver = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
+            else { std::fprintf(stderr, "omni-cvec remove: unknown arg '%s'\n", a.c_str()); return 2; }
+        }
+        if (name.empty()) { std::fprintf(stderr, "omni-cvec remove: --name is required\n"); return 2; }
+        std::string err;
+        if (omni_cvec_remove(omni_path, name, out_path, ver, &err) != RAD_OK) {
+            std::fprintf(stderr, "omni-cvec remove: %s\n", err.c_str());
+            return 1;
+        }
+        const std::string target = out_path.empty() ? omni_path : out_path;
+        OmniFile check;
+        (void)check.open(target, false, nullptr);
+        std::printf("omni-cvec remove OK: %s now v%u (removed '%s')\n",
                     target.c_str(), check.artifact_version(), name.c_str());
         return 0;
     }

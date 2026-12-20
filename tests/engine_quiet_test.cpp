@@ -1,8 +1,11 @@
 #include "rad_test.h"
 #include "engine_priv.h"
+#include "format/hats.h"
+#include "format/omni.h"
 #include <future>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 namespace rad {
 struct EngineQuietTestAccess {
     static int init(Engine& e) { auto r=std::make_unique<Engine::Rank>(); CtxDesc d;d.program=&r->program;RAD_TRY(r->ctx.init(d));e.ranks_.push_back(std::move(r));return RAD_OK; }
@@ -11,12 +14,29 @@ struct EngineQuietTestAccess {
     static void service_quiet(Engine& e) { e.quiet_service(); }
     static void stop_quiet(Engine& e) { e.stopping_.store(true);e.quiet_cv_.notify_all(); }
     /* --control-vector-slots over a model of 4 layers, 8 wide. */
-    static int slots_bringup(Engine& e, const std::string& file) {
+    static int slots_bringup(Engine& e, const std::string& file,
+                             const ControlVector* preloaded = nullptr) {
         e.meta_.arch_id = "qwen4exp";
         e.meta_.n_layers = 4;
         e.meta_.n_embd = 8;
-        return e.cvec_slots_bringup(file, "nowhere");
+        return e.cvec_slots_bringup(file, "nowhere", preloaded);
     }
+    static int promote_omni_slots(Engine& e, const OmniSectionInfo* def_sec,
+                                  const ControlVector& primary) {
+        e.meta_.arch_id = "qwen4exp";
+        e.meta_.n_layers = 4;
+        e.meta_.n_embd = 8;
+        return e.promote_omni_cvec_slots(def_sec, primary);
+    }
+    static int open_omni(Engine& e, const std::string& path, std::string* err) {
+        auto of = std::make_unique<OmniFile>();
+        RAD_TRY(of->open(path, /*verify_all_sections=*/false, err));
+        e.omni_ = std::move(of);
+        e.cfg_.model = path;
+        return RAD_OK;
+    }
+    static const OmniFile& omni(Engine& e) { return *e.omni_; }
+    static Config& cfg(Engine& e) { return e.cfg_; }
     static CvecSlots& slots(Engine& e) { return *e.cvec_slots_; }
     static const ControlVector& table(Engine& e) { return e.cvec_; }
     /* The rank's copy of the table, as declare uploads it. */
@@ -199,6 +219,151 @@ TEST(the_default_slot_is_not_deleted_while_the_default_is_on) {
     CHECK(e.cvec_default_on());
     e.set_cvec_default(false);
     CHECK_EQ(e.cvec_remove(rad::kCvecDefaultSlot, &why), (int) RAD_OK);
+}
+
+TEST(omni_auto_slot_promotion_registers_secondary_non_cast_and_skips_default_and_cast) {
+    namespace fs = std::filesystem;
+    const std::string dir =
+        (fs::temp_directory_path() / "rad_test_omni_auto_slots").string();
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    struct CleanDir {
+        std::string d;
+        ~CleanDir() { std::error_code ec; fs::remove_all(d, ec); }
+    } clean{dir};
+
+    constexpr int64_t D = 8;
+    constexpr int n_layers = 4;
+    auto write_cast = [&](const std::string& path, uint32_t ver) {
+        rad::Json m = rad::Json::object();
+        m["mode"] = "cast";
+        m["scale"] = 1.0;
+        m["model_hint"] = "qwen4exp";
+        m["hc_streams"] = 1;
+        m["per_stream"] = false;
+        m["layer_range"] = rad::Json::array({ 1, 3 });
+        rad::Json cj = rad::Json::object();
+        cj["router_layer"] = 1;
+        cj["n_routes"] = 2;
+        cj["n_experts"] = 2;
+        cj["route_names"] = rad::Json::array({ "r0", "r1" });
+        cj["expert_names"] = rad::Json::array({ "e0", "e1" });
+        cj["router_bias"] = rad::Json::array({ 0.0, 0.0 });
+        cj["route_map"] = rad::Json::array({
+            rad::Json::array({ 0, 0, 0 }), rad::Json::array({ 1, 1, 1 }) });
+        m["cast"] = cj;
+        std::vector<float> rmu((size_t)D, 0.0f);
+        std::vector<float> rw((size_t)(2 * D), 0.0f);
+        rw[0] = 1.0f; rw[(size_t)D + 1] = 1.0f;
+        std::vector<std::vector<float>> dirs;
+        std::vector<rad::HatsTensorWrite> ts;
+        ts.push_back({ "router.mu", HATS_DTYPE_F32, { (uint64_t)D },
+                       rmu.data(), rmu.size() * sizeof(float) });
+        ts.push_back({ "router.w", HATS_DTYPE_F32, { 2u, (uint64_t)D },
+                       rw.data(), rw.size() * sizeof(float) });
+        for (int l = 1; l <= 3; ++l) {
+            std::vector<float> d((size_t)(2 * D), 0.0f);
+            d[0] = 1.0f; d[(size_t)D + 1] = 1.0f;
+            dirs.push_back(std::move(d));
+            ts.push_back({ "direction." + std::to_string(l), HATS_DTYPE_F32,
+                           { 2u, (uint64_t)D }, dirs.back().data(),
+                           dirs.back().size() * sizeof(float) });
+        }
+        std::string err;
+        REQUIRE_EQ(rad::hats_write_file(path, m, ts, ver, "1.0.0", &err), RAD_OK);
+    };
+    auto write_proj = [&](const std::string& path, int axis, uint32_t ver) {
+        rad::Json m = rad::Json::object();
+        m["mode"] = "project";
+        m["scale"] = 1.0;
+        m["model_hint"] = "qwen4exp";
+        m["hc_streams"] = 1;
+        m["per_stream"] = false;
+        m["condition_layer"] = -1;
+        m["layer_range"] = rad::Json::array({ 1, 3 });
+        std::vector<std::vector<float>> dirs;
+        std::vector<rad::HatsTensorWrite> ts;
+        for (int l = 1; l <= 3; ++l) {
+            std::vector<float> d((size_t)D, 0.0f);
+            d[(size_t)axis] = 1.0f;
+            dirs.push_back(std::move(d));
+            ts.push_back({ "direction." + std::to_string(l), HATS_DTYPE_F32,
+                           { (uint64_t)D }, dirs.back().data(),
+                           dirs.back().size() * sizeof(float) });
+        }
+        std::string err;
+        REQUIRE_EQ(rad::hats_write_file(path, m, ts, ver, "1.0.0", &err), RAD_OK);
+    };
+
+    const std::string p_cast  = dir + "/auto.hats";
+    const std::string p_cast2 = dir + "/cast2.hats";
+    const std::string p_ref   = dir + "/refusal.hats";
+    const std::string p_def   = dir + "/stale_default.hats";
+    write_cast(p_cast, 1);
+    write_cast(p_cast2, 2);
+    write_proj(p_ref, 3, 1);
+    write_proj(p_def, 4, 1);
+
+    std::string err;
+    rad::ControlVector primary_cv;
+    REQUIRE_EQ(rad::control_vector_load(p_cast, "qwen4exp", D, n_layers, &primary_cv, &err), RAD_OK);
+
+    /* 1. Leftover "default" + secondary CAST must NOT trigger auto-slot promotion. */
+    const std::string omni_no_promo = dir + "/no_promo.omni";
+    {
+        rad::OmniPackOptions po;
+        po.out_path = omni_no_promo;
+        po.artifact_version = 1;
+        po.hats.push_back({ "auto", p_cast, true });
+        po.hats.push_back({ "default", p_def, false });
+        po.hats.push_back({ "alt_cast", p_cast2, false });
+        REQUIRE_EQ(rad::omni_pack(po, &err), RAD_OK);
+
+        rad::Config cfg;
+        cfg.control_vector = "on";
+        cfg.control_vector_slots = 0;
+        Engine e(cfg);
+        REQUIRE_EQ(Access::open_omni(e, omni_no_promo, &err), RAD_OK);
+        const int n_sec = Access::promote_omni_slots(
+            e, Access::omni(e).default_hats_section(), primary_cv);
+        CHECK_EQ(n_sec, 0);
+        CHECK_EQ(Access::cfg(e).control_vector_slots, 0);
+    }
+
+    /* 2. Adding a valid non-CAST "auto_uncensored" section promotes slots to >=4, registers
+     *    "auto_uncensored", and still ignores leftover "default" and secondary CAST sections. */
+    REQUIRE_EQ(rad::omni_cvec_add(omni_no_promo, p_ref, "auto_uncensored", false, "", 0, &err), RAD_OK);
+    {
+        rad::Config cfg;
+        cfg.control_vector = "on";
+        cfg.control_vector_slots = 0;
+        Engine e(cfg);
+        REQUIRE_EQ(Access::open_omni(e, omni_no_promo, &err), RAD_OK);
+        const int n_sec = Access::promote_omni_slots(
+            e, Access::omni(e).default_hats_section(), primary_cv);
+        CHECK_EQ(n_sec, 1);
+        CHECK_EQ(Access::cfg(e).control_vector_slots, 4);
+        REQUIRE_EQ(Access::slots_bringup(e, "", &primary_cv), RAD_OK);
+        CHECK(Access::table(e).has_cast());
+        CHECK(!Access::table(e).has_auto_refusal());
+        CHECK(Access::slots(e).has("auto_uncensored"));
+        CHECK(!Access::slots(e).has("default"));
+        CHECK(!Access::slots(e).has("alt_cast"));
+    }
+
+    /* 3. omni_cvec_remove cleanly strips stale "default" & "alt_cast", preserving "auto" + "auto_uncensored". */
+    REQUIRE_EQ(rad::omni_cvec_remove(omni_no_promo, "default", "", 0, &err), RAD_OK);
+    REQUIRE_EQ(rad::omni_cvec_remove(omni_no_promo, "alt_cast", "", 0, &err), RAD_OK);
+    {
+        rad::OmniFile check;
+        REQUIRE_EQ(check.open(omni_no_promo, /*verify_all_sections=*/true, &err), RAD_OK);
+        CHECK_EQ(check.hats_sections().size(), (size_t)2);
+        REQUIRE(check.default_hats_section() != nullptr);
+        CHECK_EQ(check.default_hats_section()->name, std::string("auto"));
+        CHECK(check.find_section(OMNI_SEC_HATS, "auto_uncensored") != nullptr);
+        CHECK(check.find_section(OMNI_SEC_HATS, "default") == nullptr);
+        CHECK(check.find_section(OMNI_SEC_HATS, "alt_cast") == nullptr);
+    }
 }
 
 RAD_TEST_MAIN()

@@ -1507,6 +1507,7 @@ private:
     /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
      * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
     std::unique_ptr<CvecSlots>     cvec_slots_;
+    int  promote_omni_cvec_slots(const OmniSectionInfo* def_sec, const ControlVector& primary_cv);
     int  cvec_slots_bringup(const std::string& file, const std::string& tried,
                             const ControlVector* preloaded = nullptr);
     int  cvec_write(int slot, const std::vector<float>& rows, const std::vector<float>& rows2,

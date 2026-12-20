@@ -725,6 +725,9 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
                     if (has_cast && (nm == kCvecAutoSlot || nm == kCvecDefaultSlot)) {
                         use_cast = true;
                     } else {
+                        if (has_cast && nm == kCvecAutoUncensoredSlot) {
+                            use_cast = true;
+                        }
                         manual_names.push_back(nm);
                     }
                 }

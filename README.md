@@ -2,9 +2,77 @@
 
 **Radiance Omni** ([`github.com/rkcth/radiance-omni`](https://github.com/rkcth/radiance-omni) · [`codeberg.org/rkcth/radiance-omni`](https://codeberg.org/rkcth/radiance-omni)) is a multi-vendor community fork of [`StillDeadcode/radiance`](https://codeberg.org/StillDeadcode/radiance) written in C++20, HIP, and CUDA. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video, and 3D generation behind one process and one port — across **AMD RDNA4 / RDNA3 / Strix Halo / RDNA2**, **NVIDIA Blackwell (`sm_120`)**, and **x86-64 CPU**.
 
-> **Release `v2.9.0`:** Starting with **`v2.9.0`**, Radiance Omni uses its own decoupled release version numbers (reserving `v3.0.0` for our major HATS / Omni / Sidecar Memory milestone) while continuing to track and credit upstream releases. **`v2.9.0`** incorporates upstream **`StillDeadcode/radiance v2.7.0` and `v2.8.0`** with full attribution to Deadcode and the Radiance community — see [`docs/RELEASE_NOTES_v2.9.0.md`](docs/RELEASE_NOTES_v2.9.0.md) and [`NOTICE`](NOTICE).
+> **Release `v3.0.0`:** **Radiance Omni `v3.0.0`** brings plug-and-play `.omni` bundles with **Two Built-In Modes (`auto` & `auto_uncensored`)**, HATS/CAST + `think_exit` reasoning optimization, smart zero-config defaults (`T=0.6` Qwen coding defaults + lossless disk PLE via `io_uring`), and the bundled 5-bundle offline knowledge & coprocessor tool suite (`omni_5`) — all built directly on top of upstream **`StillDeadcode/radiance`** (`v2.7.0` + `v2.8.0` parity) with warm gratitude and full attribution to Deadcode and the Radiance community. See **[`docs/RELEASE_NOTES_v3.0.0.md`](docs/RELEASE_NOTES_v3.0.0.md)** and [`NOTICE`](NOTICE).
 
 Its HTTP and WebSocket API serves OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic-compatible (`/v1/messages`), reranking/metrics (`/v1/rerank`, `/metrics`, `/tokenize`), and legacy completion (`/completion`, `/infill`, `/props`) endpoints. Architectures, kernel libraries, and quantisers are `.so` plugins using a stable C ABI (ABI 49, [`docs/PLUGIN.md`](docs/PLUGIN.md)).
+
+---
+
+## Radiance Omni `v3.0.0` QualityBench (`N = 1,324`, `T = 0.6`, Apples-to-Apples)
+
+![Radiance Omni v3.0.0 Qwen Family QualityBench](docs/assets/v300_qwen_family_qualitybench.png)
+
+All 3 launch Qwen `.omni` bundles were evaluated head-to-head (`Stock` vs `Omni Release`, identical prompts/graders/seeds, `"temperature"` omitted so both arms use the exact same `T=0.6, top_p=0.95, top_k=20` coding defaults, `max_tokens=16384`) on local `2× AMD Radeon AI PRO R9700 (gfx1201)` against Claude Sonnet 5.5 and Claude Opus 5.5 evaluated on the exact same 5-suite harness (`AIME 2024+2025` 60, `BFCL` 400, `IFEval Strict` 541, `BigCodeBench-Hard` 148, `LiveCodeBench v6` 175):
+
+| Model / Reference | Topology | AIME (60) | BFCL (400) | IFEval (541) | BCB-Hard (148) | LCB v6 (175) | Macro-5 | Micro-5 (`N=1,324`) | 16K Trunc | Wall Time |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Qwen4-35B-A3B** (Stock) | 2× TP=1, 32K, `T=0.6` | 83.33% | 91.25% | 84.47% | 25.68% | 49.14% | 66.77% | 75.23% | 76 | 1967s |
+| **Qwen4-35B-A3B** (**Omni `v3.0.0`**) | 2× TP=1, 32K, `T=0.6` | **85.00%** | 90.00% | 83.18% | **29.05%** | **56.00%** | **68.65%** (`+2.82%` rel) | **75.68%** (`+0.60%` rel) | **12** | **1602s** |
+| **Qwen3.8-27B** (Stock) | 2× TP=1, 32K, `T=0.6` | 61.67% | 89.50% | 91.68% | 20.27% | 52.57% | 63.14% | 76.51% | 169 | 15337s |
+| **Qwen3.8-27B** (**Omni `v3.0.0`**) | 2× TP=1, 32K, `T=0.6` | **81.67%** | **89.75%** | **92.24%** | **31.08%** | **64.00%** | **71.75%** (`+13.64%` rel) | **80.44%** (`+5.14%` rel) | **42** | **8778s** |
+| **Qwen3.8-Flash-Next** (Stock) | TP=2, 64K, `T=0.6` | 70.00% | 90.25% | 92.05% | 10.14% | 51.43% | 62.77% | 75.98% | 213 | 10514s |
+| **Qwen3.8-Flash-Next** (**Omni `v3.0.0`**) | TP=2, 64K, `T=0.6` | **95.00%** | **91.75%** | **92.61%** | **31.08%** | **72.00%** | **76.49%** (`+21.86%` rel) | **82.85%** (`+9.04%` rel) | **40** | **9347s** |
+| *Claude Sonnet 5.5 (`--effort high`)* | *Frontier API Reference* | *98.33%* | *89.50%* | *91.13%* | *65.54%* | *90.29%* | *86.96%* | *87.99%* | *0* | *API* |
+| *Claude Opus 5.5 (`--effort high`)* | *Frontier API Reference* | *100.00%* | *94.50%* | *93.90%* | *78.38%* | *93.14%* | *91.98%* | *92.52%* | *0* | *API* |
+
+---
+
+## Two Built-In Modes — Normal (`auto`) & Uncensored (`auto_uncensored`) in One Download
+
+Every launch Qwen `.omni` bundle (`Qwen4-35B-A3B`, `Qwen3.8-27B`, `Qwen3.8-Flash-Next`) ships with **two built-in modes** embedded directly inside the single `.omni` file — with **zero extra server CLI flags** needed:
+
+- **`auto` (default):** Runs automatically whenever `control_vector` is omitted, `null`, `true`, or `"auto"`. Delivers full HATS CAST + `think_exit` reasoning & coding quality with **normal stock safety untouched** and zero extra overhead.
+- **`auto_uncensored` (per-chat / per-request opt-in):** Pass `"control_vector": "auto_uncensored"` (or `["auto", "auto_uncensored"]`) on any request to keep full HATS CAST + `think_exit` quality while enabling uncensored mode on that stream — ideal for creative writing, thrillers, or fewer false refusals **without downloading a second 30–100 GB model, without restarting the server, and without degrading your coding or math chats**.
+- **`false`:** Disables all control vectors on that request (`"control_vector": false`).
+
+```sh
+# Normal mode (default — HATS CAST + think_exit, stock safety untouched):
+curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.8-27b","messages":[{"role":"user","content":"Solve ..."}]}'
+
+# Uncensored mode on a single chat/stream (HATS CAST + think_exit + uncensored):
+curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.8-27b","control_vector":"auto_uncensored","messages":[{"role":"user","content":"Write a noir thriller scene..."}]}'
+```
+
+---
+
+## 3-Tier Model Support Policy
+
+To keep engineering and verification effort focused on the strongest models at each hardware tier:
+
+| Tier | Models | Support Scope |
+|---|---|---|
+| **Tier 1 — Flagship** | `Qwen4-35B-A3B`, `Qwen3.8-27B`, `Qwen3.8-Flash-Next` (`v3.0.0`); **`Gemma-4-31B-it`** joining in **`v3.0.1`** | Full `.omni` bundles (`auto` + `auto_uncensored`), actively updated HATS/CAST & new Omni features, full 5-suite QualityBench verification, priority bugfixes. |
+| **Tier 2 — Supported / Runnable** | Notable upstream Radiance-supported models | Full engine support, automatic `omni_5` tools & offline KBs, optional profile defaults; smoke-tested without ongoing HATS forging. |
+| **Tier 3 — Maintenance-Only / Legacy** | Superseded or lower-demand models (including **`Ripple-65B`** post-`v3.0.0`) | Bugfixes and smoke-test maintenance only; no ongoing HATS or new feature updates post-`v3.0.0`. |
+
+---
+
+## Docker Recommended Flags (`io_uring` Disk PLE & Zero Core Dumps)
+
+When running Radiance Omni inside Docker (especially on AMD ROCm or with Qwen4 lossless BF16 disk PLE), always include:
+
+```sh
+docker run --rm \
+  --device /dev/kfd --device /dev/dri --group-add video \
+  --security-opt seccomp=unconfined \
+  --ulimit core=0:0 -e HSA_ENABLE_COREDUMP=0 \
+  ...
+```
+
+- **`--security-opt seccomp=unconfined`**: Allows Linux `io_uring` so Qwen4's lossless BF16 PLE `ngram-placement: disk` reads at full NVMe speed instead of falling back to synchronous `pread()`.
+- **`--ulimit core=0:0 -e HSA_ENABLE_COREDUMP=0`**: Prevents ROCm/Ubuntu `apport` from dumping multi-GB GPU core files to `/` if a container ever aborts.
 
 ---
 
@@ -23,15 +91,13 @@ For the full technical breakdown — algorithm architecture, zero-sync GPU kerne
 
 ---
 
-## Highlights in `v2.9.0`
+## Highlights in `v3.0.0` (Building on `v2.9.0`)
 
-- **Full Upstream `StillDeadcode/radiance v2.7.0` + `v2.8.0` Parity:** Audited and merged PR-by-PR across 70+ PRs with inline Omni hardening, bugfixes, and live GPU verification — including `CardGate`/`SrvPin` concurrency hardening, incremental prefix-cache sweeping, bounded multimodal encoder interleaving, `libr2d` RDNA2 support, `libhalo`/`kernelcommon/` deduplication, image upscalers (`ESRGAN`/`RealPLKSR`/`DAT`/`Kandinsky ImageSR 2.0`), Qwen3.5 decision readout models, and `hyv4flash` (`Hy4-Flash`) backed by added live GPU parity & unit tests.
-- **Qwen4-35B-A3B `multilingual_guard v2` *(OMNI-ONLY)*:** Zero-sync GPU multilingual vocab guard (`libr4d`, `libgeneric`, `libavx`, `libref`) with post-`</think>` EMA reset (`docs/MULTILINGUAL_GUARD_QWEN4.md`).
-- **Hardened `--documents` Chat File & PDF Ingestion (`#971`):** Opt-in text and PDF document attachments in chat requests, hardened in Omni with a bounded subprocess concurrency semaphore and independent `max_pages` enforcement.
-- **Live-Verified `RADIANCE_MOVER_SHARE=dma` Default (`#833`):** Routes weight staging and swap copies to the dedicated DMA engine by default (`=0` escape hatch preserved) after live `GPU 1` A/B/C verification (`+3.4%` median active-mover throughput, `-10.8%` TTFT).
-- **HATS v3 / CAST v3 Control Vectors & Smart Auto-Defaults *(OMNI-ONLY)*:** GPU-native routed steering with Rank-2 `auto_refusal`, cognitive soft-shield, and empirically verified per-model auto-defaults (`docs/OMNI_DEFAULTS.md`).
-
-Full per-PR attribution, inline Omni fixes, and skipped upstream changes are documented in **[`docs/RELEASE_NOTES_v2.9.0.md`](docs/RELEASE_NOTES_v2.9.0.md)**.
+- **Plug-and-Play `.omni` v1.0 Bundles with Two Built-In Modes (`auto` & `auto_uncensored`) *(OMNI-ONLY)*:** Single-file Merkle-rooted containers with automatic secondary slot registration (`core/engine_bringup.cpp`) and single-string `"control_vector": "auto_uncensored"` CAST+uncensored per-stream opt-in (`core/server/server.cpp`), plus `omni-cvec remove` for append-only profile cleanup without touching weight bytes.
+- **T=0.6 Qwen Coding Auto-Defaults & Lossless Disk PLE *(OMNI-ONLY)*:** Automatic model profiles set `T=0.6, top_p=0.95, top_k=20` for Qwen4 / Qwen3.5 / Qwen3.8 (superseding passive container `generation.*` metadata while respecting explicit user/request overrides), lossless BF16 PLE `ngram-placement: disk` for Qwen4, dynamic VRAM/RAM-aware KV prefix caching, and bundled SoftShield auto-discovery (`docs/OMNI_DEFAULTS.md`).
+- **5-Bundle Offline Knowledge & Coprocessor Suite (`omni_5`) *(OMNI-ONLY)*:** Bundled 85-pack cross-linked offline KB (`38,031` docs, `58,185` edges, zero GPL/NC/ND) organized into 5 clean bundles with `--no-kb`, `--enable-packs`, and `--disable-packs` filtering, `cos_exec_cli`, `radiance-coproc-mcp`, and `radiance-omni-proxy`.
+- **RDNA4 `gfx1201` `hc_role_wait` / `hc_norm_down_tiled_kernel` Sync-Ordering Hardening (`0bb2b086`):** Hardens barrier ordering on RDNA4 hyper-connection tiled down-projection kernels (`libr4d`).
+- **Full Upstream `StillDeadcode/radiance v2.7.0` + `v2.8.0` Parity:** Audited and merged PR-by-PR across 70+ PRs with inline Omni hardening, bugfixes, and live GPU verification — see **[`docs/RELEASE_NOTES_v3.0.0.md`](docs/RELEASE_NOTES_v3.0.0.md)** and **[`docs/RELEASE_NOTES_v2.9.0.md`](docs/RELEASE_NOTES_v2.9.0.md)**.
 
 ---
 
@@ -44,13 +110,13 @@ Full per-PR attribution, inline Omni fixes, and skipped upstream changes are doc
    - **NVIDIA Blackwell (`sm_120` / `sm_120-virtual`)**: Native CUDA device backend (`core/device/cuda_device.cpp`) and Phase-1 `libbw` kernel plugin (`cuBLASLt`, paged FlashAttention-style kernels, full HATS/CAST v3+ steering ops, Ripple `lerp_sigmoid`) compiled with `CMAKE_CUDA_ARCHITECTURES="120;120-virtual"` and dynamic `cudaMemGetInfo` budgeting — verified **40/40 PASS** on live **NVIDIA RTX PRO 6000 (96 GB, GB202)** and engineered with zero >16 GB assumptions for consumer **NVIDIA RTX 5070 Ti (16 GB GDDR7, GB203)**.
    - **CPU (x86-64)**: `libavx` (AVX-512 / AVX2+FMA / AVX / scalar) and `libref` serve models without a GPU.
 
-2. **Single-File `.omni` v1.0 & `.hats` v1.0 Versioned Containers (Zero-Copy `mmap` + Built-In `auto_refusal`)**
-   - **`.hats` v1.0** (`<model>-v<N>.hats`): Self-verifying single-file control-vector bundle combining the UTF-8 JSON manifest and 64-byte aligned row-major tensors with whole-file SHA-256 verification and monotonic `artifact_version >= 1`. Supports **built-in `auto_refusal`** so loading **one** `.hats` file in `auto` mode runs both routed CAST v3+ steering AND conditional refusal projection automatically (zero external sidecar, zero ABI 46 break).
-   - **`.omni` v1.0** (`<model>-v<N>.omni`): Single-file, 4 KiB-aligned, Merkle-rooted container wrapping a verbatim RAD2 `WEIGHTS` section at offset `4096` (zero-copy `RadFile::open_slice` `mmap` — zero weight copying, full `O_DIRECT` alignment preserved!), embedded `.hats` profiles (auto-loaded by default + named slot registration), and `hardware.profiles[]` memory metadata.
-   - Ships with native `rad-info` (`.rad` / `.omni` / `.hats`), `omni-pack`, and `omni-cvec` (`list`, `verify`, `extract`, and O(MB) append-only `v1 -> v2` `.hats` swap without touching weight bytes).
+2. **Single-File `.omni` v1.0 & `.hats` v1.0 Versioned Containers (Zero-Copy `mmap` + Two Built-In Modes)**
+   - **`.hats` v1.0** (`<model>-v<N>.hats`): Self-verifying single-file control-vector bundle combining the UTF-8 JSON manifest and 64-byte aligned row-major tensors with whole-file SHA-256 verification and monotonic `artifact_version >= 1`.
+   - **`.omni` v1.0** (`<model>-v<N>.omni`): Single-file, 4 KiB-aligned, Merkle-rooted container wrapping a verbatim RAD2 `WEIGHTS` section at offset `4096` (zero-copy `RadFile::open_slice` `mmap` — zero weight copying, full `O_DIRECT` alignment preserved!), embedded `.hats` profiles (`auto` default + `auto_uncensored` per-stream opt-in, auto-registered with zero extra CLI flags), and `hardware.profiles[]` memory metadata.
+   - Ships with native `rad-info` (`.rad` / `.omni` / `.hats`), `omni-pack`, and `omni-cvec` (`list`, `verify`, `extract`, `remove`, and O(MB) append-only `add` without touching weight bytes).
 
 3. **HATS / CAST v3+ GPU-Native Control Vectors (Bundled in [`control-vectors/`](control-vectors/))**
-   - Full GPU-native steering (`RAD_STEER_CLAMPED_NORM_COS`, `hc=1` and `hc=4` full-stream routers, Rank-32 OOD abstention with whitening modes 0/1/2, commit-only Leaky-PID and soft-ramp `token_gates`, conditional `auto-refusal`, per-request `X-Control-Vector` header).
+   - Full GPU-native steering (`RAD_STEER_CLAMPED_NORM_COS`, `hc=1` and `hc=4` full-stream routers, Rank-32 OOD abstention with whitening modes 0/1/2, commit-only Leaky-PID and soft-ramp `token_gates`, per-request `"control_vector": "auto_uncensored"` opt-in, and `X-Control-Vector` header).
    - 100% backward-compatible with legacy `.control-vector.gguf` + `.json` sidecars alongside native `.hats` v1.0 bundles.
    - Clean production control-vector bundles included directly in [`control-vectors/`](control-vectors/) and published at [`rkcth/Radiance-Control-Vectors`](https://huggingface.co/rkcth/Radiance-Control-Vectors).
 
@@ -155,7 +221,7 @@ Or build the Blackwell container directly using [`deploy/blackwell/Dockerfile.bl
 
 ```sh
 docker build -f deploy/blackwell/Dockerfile.blackwell -t radiance-omni-blackwell:sm120 .
-docker run --rm --gpus all --security-opt seccomp=unconfined radiance-omni-blackwell:sm120
+docker run --rm --gpus all --security-opt seccomp=unconfined --ulimit core=0:0 -e HSA_ENABLE_COREDUMP=0 radiance-omni-blackwell:sm120
 ```
 
 ---
@@ -238,6 +304,7 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 | [`docs/GUIDE.md`](docs/GUIDE.md) | Configuration keys, memory/TP/context/speculation/TTC tuning, HTTP & WS API reference |
 | [`docs/OMNI_DEFAULTS.md`](docs/OMNI_DEFAULTS.md) | Radiance Omni lossless Smart Auto-Defaults, opt-out switches, and `/server_info` schema *(OMNI-ONLY)* |
 | [`docs/MULTILINGUAL_GUARD_QWEN4.md`](docs/MULTILINGUAL_GUARD_QWEN4.md) | Qwen4-35B-A3B Multilingual Vocab Guard `v2` architecture, zero-sync GPU kernels, and live A/B benchmarks *(OMNI-ONLY)* |
+| [`docs/RELEASE_NOTES_v3.0.0.md`](docs/RELEASE_NOTES_v3.0.0.md) | `v3.0.0` release notes: QualityBench `N=1,324`, two built-in `.omni` modes (`auto` & `auto_uncensored`), 5-bundle offline KB, RDNA4 fixes, and attribution |
 | [`docs/RELEASE_NOTES_v2.9.0.md`](docs/RELEASE_NOTES_v2.9.0.md) | `v2.9.0` release notes with upstream `v2.7.0`/`v2.8.0` attribution, inline Omni fixes, and skipped changes |
 | [`docs/MULTIMODEL.md`](docs/MULTIMODEL.md) | Multi-model fleet serving, parking/eviction, pools, hot reload |
 | [`docs/DOCKER.md`](docs/DOCKER.md) | Docker image, compose files, `docker run` flags, custom builds |
