@@ -1532,7 +1532,8 @@ __global__ void bw_gemm_nt_q_gated_decode_kernel(
 
 __global__ void bw_embed_lookup_q_kernel(const void* tok, bw::TensorView tv,
                                          const void* wte, bw::TensorView wv,
-                                         const void* sc_ptr, uint32_t sc_dt,
+                                         const void* sc_ptr, bw::TensorView scv,
+                                         int sc_per_row,
                                          void* x, bw::TensorView xv,
                                          int64_t M, int64_t n_embd, int64_t n_vocab,
                                          int64_t voff) {
@@ -1548,7 +1549,9 @@ __global__ void bw_embed_lookup_q_kernel(const void* tok, bw::TensorView tv,
     if (id >= 0 && id < n_vocab) {
         const int64_t ws = (wv.rank >= 2) ? wv.stride[wv.rank - 2] : n_embd;
         const int64_t wc = (wv.rank >= 2) ? wv.stride[wv.rank - 1] : 1;
-        const float factor = sc_ptr ? bw::ld_dt(sc_dt, sc_ptr, 0) : 1.0f;
+        const float factor = sc_ptr
+            ? bw::ld_dt(scv.dtype, sc_ptr, sc_per_row ? bw::offlin(scv, id) : 0)
+            : 1.0f;
         val = bw::ld_dt(wv.dtype, wte, id * ws + i * wc) * factor;
     }
     bw::st_dt(xv.dtype, x, xb + i * xs, val);
@@ -1988,8 +1991,10 @@ extern "C" int bw_rad_embed_lookup_q(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 4) return RAD_E_INVAL;
     const RadTensor* tok = rad_arg_in(a, 0);
     const RadTensor* wte = rad_arg_in(a, 1);
-    const RadTensor* sc  = rad_arg_in(a, 2);  /* optional */
+    const RadTensor* sc  = rad_arg_in(a, 2);  /* optional: scalar (1) or per-row (n_vocab) */
     const RadTensor* x   = rad_arg_in(a, 3);
+    /* Optional operand 4 (`ahead`) is a host-only io_uring prefetch hint (ignored on GPU).
+     * `wscale` is layout/quantizer metadata only (never multiplied; see libref/ref_gemm.cpp:723-739). */
     if (!tok || !wte || !x) return RAD_E_INVAL;
     if (!bw::is_int_or_mask_dt(tok->dtype) || !bw::is_float_dt(x->dtype)) return RAD_E_DTYPE;
     if (!bw::is_float_dt(wte->dtype) && wte->dtype != RAD_F8E4M3) return RAD_E_DTYPE;
@@ -2003,14 +2008,19 @@ extern "C" int bw_rad_embed_lookup_q(const RadArgs* a, RadStream s) {
     if (M <= 0 || rad_tensor_numel(tok) < M || rad_tensor_numel(wte) < n_vocab * n_embd)
         return RAD_E_SHAPE;
 
-    const void* sc_ptr = (sc && rad_tensor_numel(sc) >= 1) ? sc->data : nullptr;
-    const uint32_t sc_dt = sc ? sc->dtype : static_cast<uint32_t>(RAD_F32);
+    const int64_t sc_numel = sc ? rad_tensor_numel(sc) : 0;
+    const bool per_row = (sc != nullptr) && (n_vocab > 1) && (sc_numel == n_vocab);
+    if (sc && sc_numel > 1 && !per_row) return RAD_E_SHAPE;
+    const void* sc_ptr = (sc && sc_numel >= 1) ? sc->data : nullptr;
+
+    const int64_t g1d = (M * n_embd + 255) / 256;
+    if (!bw::grid_fits_1d(g1d)) return RAD_E_SHAPE;
 
     bw::drain_stale_error("bw_embed_lookup_q");
-    const unsigned grid = static_cast<unsigned>((M * n_embd + 255) / 256);
-    bw_embed_lookup_q_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+    bw_embed_lookup_q_kernel<<<static_cast<unsigned>(g1d), 256, 0, bw::to_cuda_stream(s)>>>(
         tok->data, bw::make_view(tok), wte->data, bw::make_view(wte),
-        sc_ptr, sc_dt, x->data, bw::make_view(x), M, n_embd, n_vocab, voff);
+        sc_ptr, bw::make_view(sc), per_row ? 1 : 0,
+        x->data, bw::make_view(x), M, n_embd, n_vocab, voff);
     return bw::check_cuda(cudaGetLastError());
 }
 

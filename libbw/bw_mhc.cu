@@ -16,7 +16,8 @@
 namespace {
 
 __device__ __forceinline__ float bw_mhc_sigmoid(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    /* FP64 exp avoids CUDA expf's 2-ULP drift on scalar gate activations (lane-0 / thread-0 only). */
+    return static_cast<float>(1.0 / (1.0 + exp(-static_cast<double>(x))));
 }
 
 __device__ __forceinline__ float bw_mhc_silu(float x) {
@@ -186,7 +187,7 @@ __global__ void bw_hc_read_kernel(const void* h, bw::TensorView hv,
         }
         ss = bw::block_sum_f64<kThreads>(ss);
         if (threadIdx.x == 0)
-            s_sc[c] = rsqrtf(static_cast<float>(ss / static_cast<double>(n)) + eps);
+            s_sc[c] = 1.0f / sqrtf(static_cast<float>(ss / static_cast<double>(n)) + eps);
         __syncthreads();
     }
 
@@ -388,7 +389,9 @@ __global__ void bw_hc_read_norm_bf16_kernel(const uint16_t* __restrict__ h,
         ss += f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3 + f4 * f4 + f5 * f5 + f6 * f6 + f7 * f7;
     }
     ss = bw::block_sum_f64<256>(ss);
-    const float sc = rsqrtf(static_cast<float>(ss / static_cast<double>(n)) + eps);
+    /* Exact IEEE 1/sqrtf (under --prec-div=true --prec-sqrt=true) matches libref/ref_hc.cpp:150
+     * to 0 ULP, avoiding 1-ULP rsqrtf tie-flips across 8*8192 N_buf elements. */
+    const float sc = 1.0f / sqrtf(static_cast<float>(ss / static_cast<double>(n)) + eps);
 
     if (w_dt == RAD_BF16) {
         const uint4* wp = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(w) + c * n);
@@ -531,7 +534,7 @@ __global__ void bw_hc_read_up_mix_bf16_kernel(const uint16_t* __restrict__ n_buf
         gv = bw::warp_sum_f32(gv);
         if (lane == 0) {
             const float g_r = bw::round_dt(RAD_BF16, bw_mhc_sigmoid(gv));
-            acc = fmaf(g_r, bw::bf16_to_f32(n_buf[r * hn + row]), acc);
+            acc = acc + g_r * bw::bf16_to_f32(n_buf[r * hn + row]);
         }
     }
     if (lane == 0) {
@@ -604,7 +607,7 @@ __global__ __launch_bounds__(128, (BM >= 8 ? 3 : 6)) void bw_hc_read_up_mix_bf16
                 gv = bw::warp_sum_f32(gv);
                 if (lane == 0) {
                     const float g_r = bw::round_dt(RAD_BF16, bw_mhc_sigmoid(gv));
-                    acc[m] = fmaf(g_r, bw::bf16_to_f32(n_buf[(r0 + m) * hn + row]), acc[m]);
+                    acc[m] = acc[m] + g_r * bw::bf16_to_f32(n_buf[(r0 + m) * hn + row]);
                 }
             }
         }

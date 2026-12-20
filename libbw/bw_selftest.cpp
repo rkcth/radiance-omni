@@ -67,6 +67,7 @@ void report(const char* name, const char* op_tag, bool ok, double err, double to
         ++g_fail;
         std::printf("  FAIL  %-38s metric=%.3e (tol=%.1e)\n", name, err, tol);
     }
+    std::fflush(stdout);
 }
 
 struct LoadedPlugin {
@@ -10059,7 +10060,7 @@ void test_collectives(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
                 for (int r = 0; r < world; ++r) {
                     ths.emplace_back([&, r]() {
                         if (cudaSetDevice(0) != cudaSuccess) { rcs[static_cast<size_t>(r)] = RAD_E_DEVICE; return; }
-                        rcs[static_cast<size_t>(r)] = k->init(pi, 6, r, world, &insts[static_cast<size_t>(r)]);
+                        rcs[static_cast<size_t>(r)] = k->init(pi, static_cast<int>(sizeof(pi) / sizeof(pi[0])), r, world, &insts[static_cast<size_t>(r)]);
                     });
                 }
                 for (auto& t : ths) t.join();
@@ -10095,7 +10096,7 @@ void test_collectives(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
                                 make_1d(dw.ptr, RAD_F32, kN),
                                 make_2d(dy[static_cast<size_t>(r)].ptr, RAD_BF16, kM, kN),
                             };
-                            RadArgs ba { bt, 4, pi, 7, nullptr, 0, insts[static_cast<size_t>(r)], 0, 1, -1, 0 };
+                            RadArgs ba { bt, 4, pi, static_cast<int>(sizeof(pi) / sizeof(pi[0])), nullptr, 0, insts[static_cast<size_t>(r)], 0, 1, -1, 0 };
                             if (k->launch(&ba, sts[static_cast<size_t>(r)]) != RAD_OK) launch_ok = false;
                         }
                         for (int r = 0; r < world; ++r) {
