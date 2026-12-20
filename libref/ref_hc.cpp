@@ -159,12 +159,12 @@ int ref_hc_read(const RadArgs* a, RadStream) {
         /* ---- read gate: hc*n -> lowrank -> hc*n, silu between and sigmoid after. */
         std::vector<float> d((size_t)lr);
         for (int64_t j = 0; j < lr; ++j) {
-            float acc = 0.0f;
+            double acc = 0.0;
             const int64_t db = jdown ? 0 : rowoff(down, j, hn);
             const int64_t ds = laststride(down);
             for (int64_t i = 0; i < hn; ++i)
-                acc += N[(size_t)i] * (jdown ? jd.at(j, i) : ldt(down, db + i * ds));
-            d[(size_t)j] = round_dt(ddt, act_silu(acc / (float)hc));
+                acc += (double)N[(size_t)i] * (double)(jdown ? jd.at(j, i) : ldt(down, db + i * ds));
+            d[(size_t)j] = round_dt(ddt, act_silu((float)acc / (float)hc));
         }
 
         /* ---- the gated mix, averaged over the streams. */
@@ -174,10 +174,10 @@ int ref_hc_read(const RadArgs* a, RadStream) {
                 const int64_t row = c * n + i;
                 const int64_t ub = jup ? 0 : rowoff(up, row, lr);
                 const int64_t us = laststride(up);
-                float gv = 0.0f;
+                double gv = 0.0;
                 for (int64_t j = 0; j < lr; ++j)
-                    gv += d[(size_t)j] * (jup ? ju.at(row, j) : ldt(up, ub + j * us));
-                acc += round_dt(udt, act_sigmoid(gv)) * N[(size_t)row];
+                    gv += (double)d[(size_t)j] * (double)(jup ? ju.at(row, j) : ldt(up, ub + j * us));
+                acc += round_dt(udt, act_sigmoid((float)gv)) * N[(size_t)row];
             }
             stt(x, xb + i * xs, acc / (float)hc);
         }
@@ -186,10 +186,10 @@ int ref_hc_read(const RadArgs* a, RadStream) {
         if (injw && inj) {
             const int64_t ib = rowoff(inj, r, hc), is = laststride(inj);
             for (int64_t c = 0; c < hc; ++c) {
-                float acc = 0.0f;
+                double acc = 0.0;
                 const int64_t jb = rowoff(injw, c, hn), js = laststride(injw);
-                for (int64_t i = 0; i < hn; ++i) acc += N[(size_t)i] * ldt(injw, jb + i * js);
-                stt(inj, ib + c * is, 2.0f * act_sigmoid(acc / (float)hc));
+                for (int64_t i = 0; i < hn; ++i) acc += (double)N[(size_t)i] * (double)ldt(injw, jb + i * js);
+                stt(inj, ib + c * is, 2.0f * act_sigmoid((float)acc / (float)hc));
             }
         }
 

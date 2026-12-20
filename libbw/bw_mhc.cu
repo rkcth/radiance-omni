@@ -213,13 +213,14 @@ __global__ void bw_hc_read_kernel(const void* h, bw::TensorView hv,
     const int64_t ds = bw::laststride(dv);
     for (int64_t j = 0; j < lr; ++j) {
         const int64_t db = bw::rowoff(dv, j, hn);
-        float acc = 0.0f;
+        double acc = 0.0;
         for (int64_t i = threadIdx.x; i < hn; i += kThreads) {
-            acc = fmaf(norm_at(i), bw::ld_dt(dv.dtype, down, db + i * ds), acc);
+            acc += static_cast<double>(norm_at(i)) *
+                   static_cast<double>(bw::ld_dt(dv.dtype, down, db + i * ds));
         }
-        acc = bw::block_sum_f32<kThreads>(acc);
+        const float tot = static_cast<float>(bw::block_sum_f64<kThreads>(acc));
         if (threadIdx.x == 0) {
-            s_d[j] = bw::round_dt(dv.dtype, bw_mhc_silu(acc * inv_hc));
+            s_d[j] = bw::round_dt(dv.dtype, bw_mhc_silu(tot * inv_hc));
         }
         __syncthreads();
     }
@@ -230,13 +231,14 @@ __global__ void bw_hc_read_kernel(const void* h, bw::TensorView hv,
         const int64_t iws = bw::laststride(iwv);
         for (int64_t c = 0; c < hc; ++c) {
             const int64_t iwb = bw::rowoff(iwv, c, hn);
-            float acc = 0.0f;
+            double acc = 0.0;
             for (int64_t i = threadIdx.x; i < hn; i += kThreads) {
-                acc = fmaf(norm_at(i), bw::ld_dt(iwv.dtype, injw, iwb + i * iws), acc);
+                acc += static_cast<double>(norm_at(i)) *
+                       static_cast<double>(bw::ld_dt(iwv.dtype, injw, iwb + i * iws));
             }
-            acc = bw::block_sum_f32<kThreads>(acc);
+            const float tot = static_cast<float>(bw::block_sum_f64<kThreads>(acc));
             if (threadIdx.x == 0) {
-                bw::st_dt(iv.dtype, inj, ib + c * is, 2.0f * bw_mhc_sigmoid(acc * inv_hc));
+                bw::st_dt(iv.dtype, inj, ib + c * is, 2.0f * bw_mhc_sigmoid(tot * inv_hc));
             }
             __syncthreads();
         }
@@ -249,12 +251,13 @@ __global__ void bw_hc_read_kernel(const void* h, bw::TensorView hv,
         for (int64_t c = 0; c < hc; ++c) {
             const int64_t row = c * n + i;
             const int64_t ub  = bw::rowoff(uv, row, lr);
-            float gv = 0.0f;
+            double gv = 0.0;
             for (int64_t j = 0; j < lr; ++j) {
-                gv = fmaf(s_d[j], bw::ld_dt(uv.dtype, up, ub + j * us), gv);
+                gv += static_cast<double>(s_d[j]) *
+                      static_cast<double>(bw::ld_dt(uv.dtype, up, ub + j * us));
             }
-            const float g_r = bw::round_dt(uv.dtype, bw_mhc_sigmoid(gv));
-            acc = fmaf(g_r, norm_at(row), acc);
+            const float g_r = bw::round_dt(uv.dtype, bw_mhc_sigmoid(static_cast<float>(gv)));
+            acc = acc + g_r * norm_at(row);
         }
         bw::st_dt(xv.dtype, x, xb + i * xs, acc * inv_hc);
     }
@@ -339,6 +342,26 @@ constexpr int64_t kHcReadMaxScratchBytes = 16LL * 1024 * 1024;  /* 16 MiB cap */
 
 static inline int64_t hc_read_align256(int64_t b) {
     return (b + 255) & ~static_cast<int64_t>(255);
+}
+
+__device__ __forceinline__ double bw_dot8_bf16_u4_f64(uint4 a, uint4 b, double acc) {
+    acc += static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(a.x & 0xFFFFu))) *
+           static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(b.x & 0xFFFFu)));
+    acc += static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(a.x >> 16))) *
+           static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(b.x >> 16)));
+    acc += static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(a.y & 0xFFFFu))) *
+           static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(b.y & 0xFFFFu)));
+    acc += static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(a.y >> 16))) *
+           static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(b.y >> 16)));
+    acc += static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(a.z & 0xFFFFu))) *
+           static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(b.z & 0xFFFFu)));
+    acc += static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(a.z >> 16))) *
+           static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(b.z >> 16)));
+    acc += static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(a.w & 0xFFFFu))) *
+           static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(b.w & 0xFFFFu)));
+    acc += static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(a.w >> 16))) *
+           static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(b.w >> 16)));
+    return acc;
 }
 
 __device__ __forceinline__ float bw_dot8_bf16_u4(uint4 a, uint4 b, float acc) {
@@ -429,7 +452,7 @@ __global__ void bw_hc_read_norm_bf16_kernel(const uint16_t* __restrict__ h,
 
 /* Multi-row weight-reusing down+inj kernel: reads down[j] ONCE across up to BM rows! */
 template <int BM>
-__global__ __launch_bounds__(128, 6) void bw_hc_read_down_inj_bf16_kernel(
+__global__ __launch_bounds__(128, (BM >= 8 ? 3 : 6)) void bw_hc_read_down_inj_bf16_kernel(
     const uint16_t* __restrict__ n_buf,
     const uint16_t* __restrict__ down,
     const uint16_t* __restrict__ injw,
@@ -447,9 +470,9 @@ __global__ __launch_bounds__(128, 6) void bw_hc_read_down_inj_bf16_kernel(
                             ? reinterpret_cast<const uint4*>(down + j * hn)
                             : reinterpret_cast<const uint4*>(injw + (j - lr) * hn);
 
-    float acc[BM];
+    double acc[BM];
 #pragma unroll
-    for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+    for (int m = 0; m < BM; ++m) acc[m] = 0.0;
 
     for (int64_t i8 = threadIdx.x; i8 < hn8; i8 += 128) {
         const uint4 wv = wp[i8];
@@ -457,7 +480,7 @@ __global__ __launch_bounds__(128, 6) void bw_hc_read_down_inj_bf16_kernel(
         for (int m = 0; m < BM; ++m) {
             if (m < m_live) {
                 const uint4 nv = reinterpret_cast<const uint4*>(n_buf + (r0 + m) * hn)[i8];
-                acc[m] = bw_dot8_bf16_u4(nv, wv, acc[m]);
+                acc[m] = bw_dot8_bf16_u4_f64(nv, wv, acc[m]);
             }
         }
     }
@@ -466,7 +489,7 @@ __global__ __launch_bounds__(128, 6) void bw_hc_read_down_inj_bf16_kernel(
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
         if (m < m_live) {
-            const float tot = bw::block_sum_f32<128>(acc[m]);
+            const float tot = static_cast<float>(bw::block_sum_f64<128>(acc[m]));
             if (threadIdx.x == 0) {
                 const int64_t r = r0 + m;
                 if (j < lr) {
@@ -510,15 +533,15 @@ __global__ void bw_hc_read_up_mix_bf16_kernel(const uint16_t* __restrict__ n_buf
         d1b = dr4[(lane + 32) * 2 + 1];
     }
 
-    auto dot8_reg = [](float4 da, float4 db, uint4 uv, float gv) -> float {
-        gv = fmaf(da.x, bw::bf16_to_f32(static_cast<uint16_t>(uv.x & 0xFFFFu)), gv);
-        gv = fmaf(da.y, bw::bf16_to_f32(static_cast<uint16_t>(uv.x >> 16)),      gv);
-        gv = fmaf(da.z, bw::bf16_to_f32(static_cast<uint16_t>(uv.y & 0xFFFFu)), gv);
-        gv = fmaf(da.w, bw::bf16_to_f32(static_cast<uint16_t>(uv.y >> 16)),      gv);
-        gv = fmaf(db.x, bw::bf16_to_f32(static_cast<uint16_t>(uv.z & 0xFFFFu)), gv);
-        gv = fmaf(db.y, bw::bf16_to_f32(static_cast<uint16_t>(uv.z >> 16)),      gv);
-        gv = fmaf(db.z, bw::bf16_to_f32(static_cast<uint16_t>(uv.w & 0xFFFFu)), gv);
-        gv = fmaf(db.w, bw::bf16_to_f32(static_cast<uint16_t>(uv.w >> 16)),      gv);
+    auto dot8_reg = [](float4 da, float4 db, uint4 uv, double gv) -> double {
+        gv += static_cast<double>(da.x) * static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(uv.x & 0xFFFFu)));
+        gv += static_cast<double>(da.y) * static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(uv.x >> 16)));
+        gv += static_cast<double>(da.z) * static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(uv.y & 0xFFFFu)));
+        gv += static_cast<double>(da.w) * static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(uv.y >> 16)));
+        gv += static_cast<double>(db.x) * static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(uv.z & 0xFFFFu)));
+        gv += static_cast<double>(db.y) * static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(uv.z >> 16)));
+        gv += static_cast<double>(db.z) * static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(uv.w & 0xFFFFu)));
+        gv += static_cast<double>(db.w) * static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(uv.w >> 16)));
         return gv;
     };
 
@@ -528,12 +551,12 @@ __global__ void bw_hc_read_up_mix_bf16_kernel(const uint16_t* __restrict__ n_buf
     for (int64_t c = 0; c < hc; ++c) {
         const int64_t row = c * n + i;
         const uint4* up_row = reinterpret_cast<const uint4*>(up + row * lr);
-        float gv = 0.0f;
+        double gv = 0.0;
         if (has0) gv = dot8_reg(d0a, d0b, up_row[lane], gv);
         if (has1) gv = dot8_reg(d1a, d1b, up_row[lane + 32], gv);
-        gv = bw::warp_sum_f32(gv);
+        gv = bw::warp_sum_f64(gv);
         if (lane == 0) {
-            const float g_r = bw::round_dt(RAD_BF16, bw_mhc_sigmoid(gv));
+            const float g_r = bw::round_dt(RAD_BF16, bw_mhc_sigmoid(static_cast<float>(gv)));
             acc = acc + g_r * bw::bf16_to_f32(n_buf[r * hn + row]);
         }
     }
@@ -581,32 +604,32 @@ __global__ __launch_bounds__(128, (BM >= 8 ? 3 : 6)) void bw_hc_read_up_mix_bf16
 
     for (int64_t c = 0; c < hc; ++c) {
         const int64_t row = c * n + i;
-        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
-        float u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
+        double u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
+        double u4 = 0.0, u5 = 0.0, u6 = 0.0, u7 = 0.0;
         if (has0) {
             const uint4 uv = reinterpret_cast<const uint4*>(up + row * lr)[lane];
-            u0 = bw::bf16_to_f32(static_cast<uint16_t>(uv.x & 0xFFFFu));
-            u1 = bw::bf16_to_f32(static_cast<uint16_t>(uv.x >> 16));
-            u2 = bw::bf16_to_f32(static_cast<uint16_t>(uv.y & 0xFFFFu));
-            u3 = bw::bf16_to_f32(static_cast<uint16_t>(uv.y >> 16));
-            u4 = bw::bf16_to_f32(static_cast<uint16_t>(uv.z & 0xFFFFu));
-            u5 = bw::bf16_to_f32(static_cast<uint16_t>(uv.z >> 16));
-            u6 = bw::bf16_to_f32(static_cast<uint16_t>(uv.w & 0xFFFFu));
-            u7 = bw::bf16_to_f32(static_cast<uint16_t>(uv.w >> 16));
+            u0 = static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(uv.x & 0xFFFFu)));
+            u1 = static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(uv.x >> 16)));
+            u2 = static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(uv.y & 0xFFFFu)));
+            u3 = static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(uv.y >> 16)));
+            u4 = static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(uv.z & 0xFFFFu)));
+            u5 = static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(uv.z >> 16)));
+            u6 = static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(uv.w & 0xFFFFu)));
+            u7 = static_cast<double>(bw::bf16_to_f32(static_cast<uint16_t>(uv.w >> 16)));
         }
 #pragma unroll
         for (int m = 0; m < BM; ++m) {
             if (m < m_live) {
-                float gv = 0.0f;
+                double gv = 0.0;
                 if (has0) {
-                    gv = fmaf(da[m].x, u0, gv); gv = fmaf(da[m].y, u1, gv);
-                    gv = fmaf(da[m].z, u2, gv); gv = fmaf(da[m].w, u3, gv);
-                    gv = fmaf(db[m].x, u4, gv); gv = fmaf(db[m].y, u5, gv);
-                    gv = fmaf(db[m].z, u6, gv); gv = fmaf(db[m].w, u7, gv);
+                    gv += static_cast<double>(da[m].x) * u0; gv += static_cast<double>(da[m].y) * u1;
+                    gv += static_cast<double>(da[m].z) * u2; gv += static_cast<double>(da[m].w) * u3;
+                    gv += static_cast<double>(db[m].x) * u4; gv += static_cast<double>(db[m].y) * u5;
+                    gv += static_cast<double>(db[m].z) * u6; gv += static_cast<double>(db[m].w) * u7;
                 }
-                gv = bw::warp_sum_f32(gv);
+                gv = bw::warp_sum_f64(gv);
                 if (lane == 0) {
-                    const float g_r = bw::round_dt(RAD_BF16, bw_mhc_sigmoid(gv));
+                    const float g_r = bw::round_dt(RAD_BF16, bw_mhc_sigmoid(static_cast<float>(gv)));
                     acc[m] = acc[m] + g_r * bw::bf16_to_f32(n_buf[(r0 + m) * hn + row]);
                 }
             }
