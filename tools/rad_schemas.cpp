@@ -31,6 +31,8 @@ const char* ptype(int t) { return t == RAD_P_INT ? "int" : t == RAD_P_STR ? "str
                                 : t == RAD_P_F64 ? "f64" : "?"; }
 const char* preq(int r)  { return r == RAD_REQUIRED ? "required"
                                 : r == RAD_DERIVED  ? "derived" : "optional"; }
+const char* prole(int r) { return r == RAD_PROLE_SEQ_CHUNK ? "seq_chunk"
+                                : r == RAD_PROLE_CAPACITY  ? "capacity" : "none"; }
 const char* orole(int r) { return r == RAD_OPD_IN ? "in" : r == RAD_OPD_OUT ? "out"
                                 : r == RAD_OPD_INOUT ? "inout"
                                 : r == RAD_OPD_WTAB ? "wtab" : "weight"; }
@@ -43,6 +45,7 @@ std::string params_of(const RadOpSchema* s) {
         o += ':';
         o += ptype(s->params[i].type);
         if (s->params[i].required != RAD_REQUIRED) { o += '/'; o += preq(s->params[i].required); }
+        if (s->params[i].role != RAD_PROLE_NONE)   { o += '@'; o += prole(s->params[i].role); }
     }
     return o;
 }

@@ -15,6 +15,7 @@
 #define P_INTD(k)  { k, RAD_P_INT, RAD_DERIVED,  RAD_PROLE_NONE }
 #define P_CHUNK(k) { k, RAD_P_INT, RAD_DERIVED,  RAD_PROLE_SEQ_CHUNK }
 #define P_CAP(k)   { k, RAD_P_INT, RAD_REQUIRED, RAD_PROLE_CAPACITY }
+#define P_CAPO(k)  { k, RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_CAPACITY }
 #define P_STR(k)   { k, RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE }
 #define P_STRO(k)  { k, RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE }
 #define P_F64(k)   { k, RAD_P_F64, RAD_REQUIRED, RAD_PROLE_NONE }
@@ -473,7 +474,7 @@ static const RadParamSpec   pSituMul[] = { P_INT("M"), P_INT("n"), P_STR("dtype"
 static const RadParamSpec   pIota[] = { P_INT("M"), P_INT("start"), P_INT("step"), P_INTO("period") };
 static const RadOperandSpec oIota[] = { OUT("y") };
 static const RadOperandSpec oAttnPagedTree[] = { OPD("q"), OPD("kv_cache"), OPD("block_table"), OPD("seqused"), OPD_O("k_descale"), OPD_O("v_descale"), OPD_O("cu_seqlens"), OUT("out"), OPD("spec_parent") };
-static const RadParamSpec   pAttnDense[] = { P_INT("M"), P_INT("head_dim"), P_INT("gqa"), P_INT("causal"), P_STR("dtype"), P_F64O("scale"), P_INTO("max_seqlen"), P_INTO("window"), P_INTO("cu_div"), P_INTO("block"), P_INTO("window_right") };
+static const RadParamSpec   pAttnDense[] = { P_INT("M"), P_INT("head_dim"), P_INT("gqa"), P_INT("causal"), P_STR("dtype"), P_F64O("scale"), P_CAPO("max_seqlen"), P_INTO("window"), P_INTO("cu_div"), P_INTO("block"), P_INTO("window_right") };
 static const RadOperandSpec oAttnDense[] = { OPD("q"), OPD("k"), OPD("v"), OPD("cu_seqlens"), OUT("out") };
 static const RadParamSpec   pMlaProject[] = { P_INT("M"), P_INT("heads"), P_INT("head_dim"), P_INT("latent_dim"), P_STR("mode"), P_STR("dtype"), P_INTO("w_stride"), P_INTO("w_offset") };
 static const RadParamSpec   pMlaAttn[] = { P_INT("M"), P_INT("latent_dim"), P_INT("heads"), P_INT("blocks"), P_INT("block_size"), P_F64("scale"), P_STR("dtype"), P_STRO("kv_dtype") };
