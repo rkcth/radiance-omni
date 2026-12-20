@@ -1029,10 +1029,21 @@ void rad_dev_host_wrote(void)                     { dev()->host_wrote(); }
  * 32), 160 MiB, over the measured. */
 extern "C" int64_t rad_dev_resident_scratch_bytes(const RadDeviceProps* p) {
     if (!p || p->is_host_backend || p->unified) return 0;
-    /* CUDA devices do not allocate RDNA4's per-CU 5 MiB queue scratch rings (which would charge
-     * 940 MiB on 188-SM RTX PRO 6000 and 350 MiB on 70-SM RTX 5070 Ti). Reserve a realistic
-     * 192 MiB budget covering cuBLASLt driver context + stream workspace headroom. */
-    if (std::strncmp(p->arch, "sm_", 3) == 0) return 192LL * 1024 * 1024;
+    /* CUDA devices lazily allocate driver/module/VMM overhead, cuBLASLt workspaces, CUDA Graph
+     * exec pools, and per-SM local-memory stacks on first kernel dispatch. Live RTX PRO 6000
+     * (188 SMs, 96 GB) profiling showed ~1.69 GiB unbudgeted overhead at boot plus ~1 GiB of
+     * runtime CUDA Graph + per-SM local memory, hitting OOM when only 192 MiB was reserved.
+     * Reserve max(512 MiB, n_cu * 16 MiB) capped at 5% of total VRAM (3008 MiB on 188-SM 96 GB
+     * RTX PRO 6000; 819 MiB on 70-SM 16 GB RTX 5070 Ti). */
+    if (std::strncmp(p->arch, "sm_", 3) == 0) {
+        const int64_t by_sm = (int64_t)p->n_cu * (16LL * 1024 * 1024);
+        int64_t want = by_sm > (512LL * 1024 * 1024) ? by_sm : (512LL * 1024 * 1024);
+        if (p->vram_bytes > 0) {
+            const int64_t cap = p->vram_bytes / 20;  /* <= 5% of VRAM */
+            if (cap > (512LL * 1024 * 1024) && want > cap) want = cap;
+        }
+        return want;
+    }
     return (int64_t)p->n_cu * (5LL * 1024 * 1024);
 }
 
