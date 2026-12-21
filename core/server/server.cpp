@@ -56,6 +56,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
     lim_.default_thinking_budget = opt_.default_thinking_budget;
     lim_.reasoning_effort_budgets = opt_.reasoning_effort_budgets;
     lim_.default_sampling = opt_.default_sampling;
+    lim_.server_sampling_explicit_mask = opt_.server_sampling_explicit_mask;
     lim_.default_dry_breakers_set = opt_.default_dry_breakers_set;
     lim_.default_template_kwargs = opt_.default_template_kwargs;
     lim_.reasoning_effort_map = opt_.reasoning_effort_map;
@@ -793,6 +794,28 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
         }
     }
 
+    auto is_auto_cvec_alias = [](const std::string& nm) {
+        return nm.empty() || nm == kCvecAutoSlot || nm == kCvecDefaultSlot ||
+               nm == kCvecAutoUncensoredSlot;
+    };
+    const bool has_explicit_named_cvec =
+        !is_auto_cvec_alias(r.control_vector_name) ||
+        !is_auto_cvec_alias(r.control_vector_name2) ||
+        !is_auto_cvec_alias(r.control_vector_name3);
+    const bool tools_neutral =
+        r.client_tools_present && !has_explicit_named_cvec &&
+        deps_.control_vector.hats_tools_neutral &&
+        deps_.control_vector.hats_tools_neutral();
+    const uint8_t req_explicit_mask =
+        r.sampling_explicit_mask | lim_.server_sampling_explicit_mask;
+    SamplingParams effective_sp = r.sp;
+    if (tools_neutral) {
+        SamplingParams cand = effective_sp;
+        if (hats_apply_tools_neutral_sampling(&cand, opt_.omni_profile_id, req_explicit_mask)) {
+            if (deps_.sched->admit(cand, nullptr) == RAD_OK) effective_sp = std::move(cand);
+        }
+    }
+
     int idx = 0;
     std::vector<Request> rqs;
     rqs.reserve(r.prompts.size() * (size_t)r.n);
@@ -838,9 +861,11 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
 
             Request rq;
             rq.prompt = r.prompts[p].tokens;
-            rq.sp = r.sp;
+            rq.sp = effective_sp;
             rq.sp.use_control_vector = manual_on;
             rq.use_cast = use_cast;
+            rq.sampling_explicit_mask = req_explicit_mask;
+            rq.cast_tools_neutral = tools_neutral;
             rq.npack_req_explicit = true;
             rq.npack_req_mask     = npack_req_mask;
             rq.npack_salt         = npack_salt;
@@ -849,7 +874,7 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.coproc_enable       = (r.coproc_mode > 0);
             rq.coproc_tags         = r.coproc_tags;
             rq.coproc_tenant       = r.npack_project;
-            rq.cast_suppress_steer = r.cast_suppress_steer || !r.sp.grammar.empty();
+            rq.cast_suppress_steer = r.cast_suppress_steer || (!r.sp.grammar.empty() && !r.tools_present);
             rq.cast_turn_ctx = r.cast_turn_ctx;
             rq.cast_last_user_hash = r.cast_last_user_hash;
             rq.cast_last_user_end_tok = r.cast_last_user_end_tok;
@@ -4012,10 +4037,23 @@ HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
                          r.ttc_user_prompt, sm, in_flight_.load(std::memory_order_relaxed));
     }
 
+    auto is_auto_cvec_alias_ttc = [](const std::string& nm) {
+        return nm.empty() || nm == kCvecAutoSlot || nm == kCvecDefaultSlot ||
+               nm == kCvecAutoUncensoredSlot;
+    };
+    const bool has_explicit_named_cvec =
+        !is_auto_cvec_alias_ttc(r.control_vector_name) ||
+        !is_auto_cvec_alias_ttc(r.control_vector_name2) ||
+        !is_auto_cvec_alias_ttc(r.control_vector_name3);
+    const bool tools_neutral_suppresses_route =
+        r.client_tools_present && !has_explicit_named_cvec &&
+        deps_.control_vector.hats_tools_neutral &&
+        deps_.control_vector.hats_tools_neutral();
     const bool guard1_suppresses_route =
-        (r.cast_suppress_steer || !r.sp.grammar.empty()) &&
-        (deps_.control_vector.cast_suppress_steer_on_tools &&
-         deps_.control_vector.cast_suppress_steer_on_tools());
+        tools_neutral_suppresses_route ||
+        ((r.cast_suppress_steer || (!r.sp.grammar.empty() && !r.tools_present)) &&
+         (deps_.control_vector.cast_suppress_steer_on_tools &&
+          deps_.control_vector.cast_suppress_steer_on_tools()));
     if (tr.active()) {
         if (tr.route_coupled && !guard1_suppresses_route) {
             if (auto no = admit(1, req.peer, r.shape, "n")) return *no;

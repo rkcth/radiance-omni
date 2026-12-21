@@ -79,6 +79,7 @@ __all__ = [
     "CORE5_SCOPED_V2_DESCRIPTIONS",
     "CORE5_SCOPED_V3_DESCRIPTIONS",
     "CORE5_SCOPED_V3_SYSTEM_CONTRACT",
+    "UpstreamHttpError",
     "get_openai_tools",
     "estimate_schema_tokens",
     "resolve_tool_routing",
@@ -86,6 +87,29 @@ __all__ = [
     "chat_completions_request",
     "run_with_omni_tools",
 ]
+
+_MAX_UPSTREAM_ERROR_BODY_BYTES: int = 1024 * 1024
+
+
+class UpstreamHttpError(RuntimeError):
+    """Structured upstream HTTP 4xx error preserving status, headers, and raw body."""
+
+    def __init__(
+        self,
+        status: int,
+        endpoint: str,
+        content_type: str,
+        body: bytes,
+        *,
+        retry_after: Optional[str] = None,
+    ) -> None:
+        preview = body.decode("utf-8", errors="replace")[:500]
+        super().__init__(f"HTTP {status} from {endpoint}: {preview}")
+        self.status = status
+        self.endpoint = endpoint
+        self.content_type = content_type
+        self.body = body
+        self.retry_after = retry_after
 
 CORE5_SCOPED_TOOL_NAMES: Tuple[str, ...] = (
     "omni_kb_search",
@@ -432,7 +456,6 @@ def resolve_tool_routing(
     profile: str = "core",
     *,
     yield_on_client_tools: bool = False,
-    client_tools_exclusive: bool = False,
     domain_overrides: Optional[Iterable[str]] = None,
     legacy_mode: bool = False,
     kb_enabled: bool = True,
@@ -441,14 +464,13 @@ def resolve_tool_routing(
 
     Rules:
       1. Client/local tools ALWAYS win on any name clash (case-insensitive).
-      2. When `client_tools_exclusive=True` and `client_tools` is non-empty,
-         ALL `omni_*` tools are omitted so only caller-supplied tools are active.
-      3. Explicit `domain_overrides` (e.g. `["math"]` or `["omni_math"]`) omit
+      2. Explicit `domain_overrides` (e.g. `["math"]` or `["omni_math"]`) omit
          matching `omni_*` tools.
-      4. When `yield_on_client_tools=True` and `client_tools` is non-empty,
+      3. When `yield_on_client_tools=True` and `client_tools` is non-empty,
          overlapping `omni_*` capability classes (e.g., client `bash`/`run_script`
          -> `omni_lua`, `math_factorial` -> `omni_math`) are automatically yielded
-         so the client tool owns that capability cleanly.
+         so the client tool owns that capability cleanly while non-overlapping
+         `omni_*` tools & offline KBs remain active alongside caller tools.
     """
     client_list = [copy.deepcopy(t) for t in (client_tools or ())]
     client_names: List[str] = []
@@ -461,9 +483,7 @@ def resolve_tool_routing(
     suppressed = _expand_domain_overrides(domain_overrides)
     if not kb_enabled:
         suppressed.update(KB_TOOL_NAMES)
-    if client_tools_exclusive and client_list:
-        suppressed.update(TOOL_SPECS.keys())
-    elif yield_on_client_tools and client_list:
+    if yield_on_client_tools and client_list:
         suppressed.update(_infer_yielded_omni_tools(client_list, legacy_mode=legacy_mode))
 
     omni_tools = get_openai_tools(profile)
@@ -495,7 +515,6 @@ def merge_with_client_tools(
     profile: str = "core",
     *,
     yield_on_client_tools: bool = False,
-    client_tools_exclusive: bool = False,
     domain_overrides: Optional[Iterable[str]] = None,
     kb_enabled: bool = True,
 ) -> List[Dict[str, Any]]:
@@ -504,7 +523,6 @@ def merge_with_client_tools(
         client_tools=client_tools,
         profile=profile,
         yield_on_client_tools=yield_on_client_tools,
-        client_tools_exclusive=client_tools_exclusive,
         domain_overrides=domain_overrides,
         kb_enabled=kb_enabled,
     )["tools"]
@@ -550,7 +568,10 @@ def chat_completions_request(
     if extra_body:
         payload.update(extra_body)
 
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    try:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        body = json.dumps(payload, ensure_ascii=True).encode("ascii")
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -567,12 +588,25 @@ def chat_completions_request(
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
-        err_body = ""
+        err_bytes = b""
+        ct = "application/json"
+        retry_after: Optional[str] = None
         try:
-            err_body = exc.read().decode("utf-8", errors="replace")[:500]
+            if exc.headers:
+                ct = exc.headers.get("Content-Type") or ct
+                retry_after = exc.headers.get("Retry-After")
+            err_bytes = exc.read(_MAX_UPSTREAM_ERROR_BODY_BYTES)
         except Exception:
             pass
-        raise RuntimeError(f"HTTP {exc.code} from {endpoint}: {err_body}") from exc
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        if 400 <= exc.code < 500:
+            raise UpstreamHttpError(exc.code, endpoint, ct, err_bytes, retry_after=retry_after) from exc
+        err_preview = err_bytes.decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"HTTP {exc.code} from {endpoint}: {err_preview}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Connection error to {endpoint}: {exc.reason}") from exc
 
@@ -710,7 +744,6 @@ def run_with_omni_tools(
     skillpacks_dir: str | Path = DEFAULT_SKILLPACKS_DIR,
     client_tools: Optional[Sequence[Dict[str, Any]]] = None,
     yield_on_client_tools: bool = False,
-    client_tools_exclusive: bool = False,
     domain_overrides: Optional[Iterable[str]] = None,
     max_tool_rounds: int = 8,
     temperature: Optional[float] = None,
@@ -764,7 +797,6 @@ def run_with_omni_tools(
         client_tools=client_tools,
         profile=profile,
         yield_on_client_tools=yield_on_client_tools,
-        client_tools_exclusive=client_tools_exclusive,
         domain_overrides=domain_overrides,
         legacy_mode=legacy_loop_compat,
         kb_enabled=eff_kb_enabled,

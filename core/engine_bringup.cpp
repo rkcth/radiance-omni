@@ -1561,6 +1561,7 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.cast_think_exit_by_effort = cv.cast_think_exit_by_effort;
             table.cast_ttc_route_n        = std::move(cv.cast_ttc_route_n);
             table.cast_ttc_route_mode     = std::move(cv.cast_ttc_route_mode);
+            table.cast_route_sampling     = std::move(cv.cast_route_sampling);
             table.cast_has_route_ctx_masks     = cv.cast_has_route_ctx_masks;
             table.cast_route_ctx_required      = std::move(cv.cast_route_ctx_required);
             table.cast_route_ctx_forbidden     = std::move(cv.cast_route_ctx_forbidden);
@@ -2706,6 +2707,9 @@ int Engine::declare() {
 #endif
             cfg.report_route_to_sink =
                 !cfg_.ttc.route_n.empty() || cvec_.has_cast_ttc_route_n();
+#ifdef RAD_OMNI_ONLY
+            cfg.route_sampling = rad::omni::hats_route_sampling_effective(cfg_, /*has_cast=*/true);
+#endif
             /* Promote CAST route-coupled TTC defaults BEFORE build_ctx() / declare_sampler() /
              * sched_.init() so effective_slot_seqs() and effective_max_ttc_seqs() agree across
              * bringup, scheduler, and server. */
@@ -3765,7 +3769,9 @@ int Engine::declare() {
         rad::omni::refresh_post_declare_defaults(
             cfg_, ss_active, ss_from_hats,
             loop_breaker_mode_name(loop_breaker_mode_),
-            cfg_.grammar_jump_forward, &resolved_defaults_);
+            cfg_.grammar_jump_forward, &resolved_defaults_,
+            /*mlguard_gpu_live_state=*/-1,
+            /*hats_cast_loaded=*/cvec_.has_cast() ? 1 : 0);
     }
 #endif
     RAD_INFO("declare: %zu ops, %zu weights, %zu buffers, %zu KV groups",

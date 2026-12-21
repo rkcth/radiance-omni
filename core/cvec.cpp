@@ -409,6 +409,11 @@ struct PackageJson {
     std::map<std::string, bool>                cast_think_exit_effort_pid_full_set;
     std::vector<int>                           cast_ttc_route_n;
     std::vector<TtcMode>                       cast_ttc_route_mode;
+    struct RouteSamplingSpec {
+        std::string       name;
+        HatsRouteSampling sampling;
+    };
+    std::vector<RouteSamplingSpec>             cast_routes_sampling;
     /* HATS Phase 2: per-route 4-bit turn-context eligibility masks & factorized OUTPUT_ROUTE. */
     std::vector<uint8_t>                       cast_route_ctx_required;
     std::vector<uint8_t>                       cast_route_ctx_forbidden;
@@ -1315,6 +1320,108 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                     else {
                         *why = "control vector " + path + ": invalid cast.ttc_route_mode entry '" + lo + "'";
                         return RAD_E_INVAL;
+                    }
+                }
+            }
+            /* Optional per-route sampling overrides (`routes[i].sampling` at manifest root OR
+             * `cast.routes[i].sampling`). 100% backward compatible with v1 `.hats` bundles that
+             * omit `routes` or `sampling`. Strict finite/range/type validation (fail-closed). */
+            {
+                const auto top_r  = j.find("routes");
+                const auto cast_r = cj->find("routes");
+                const bool has_top_r  = (top_r != j.end() && !top_r->is_null());
+                const bool has_cast_r = (cast_r != cj->end() && !cast_r->is_null());
+                if (has_top_r && has_cast_r) {
+                    *why = "control vector " + path + ": specify either top-level 'routes' or 'cast.routes', not both";
+                    return RAD_E_INVAL;
+                }
+                if (has_top_r || has_cast_r) {
+                    const Json& rarr = has_cast_r ? *cast_r : *top_r;
+                    const std::string rpfx = has_cast_r ? "cast.routes" : "routes";
+                    if (!rarr.is_array()) {
+                        *why = "control vector " + path + ": '" + rpfx + "' must be a JSON array";
+                        return RAD_E_INVAL;
+                    }
+                    if ((int)rarr.size() > kCastMaxRoutes) {
+                        *why = "control vector " + path + ": '" + rpfx + "' has more than " +
+                               std::to_string(kCastMaxRoutes) + " entries";
+                        return RAD_E_INVAL;
+                    }
+                    for (size_t ri = 0; ri < rarr.size(); ++ri) {
+                        const Json& robj = rarr[ri];
+                        const std::string epfx = rpfx + "[" + std::to_string(ri) + "]";
+                        if (!robj.is_object()) {
+                            *why = "control vector " + path + ": " + epfx + " must be a JSON object";
+                            return RAD_E_INVAL;
+                        }
+                        PackageJson::RouteSamplingSpec spec{};
+                        if (const auto nm = robj.find("name"); nm != robj.end() && !nm->is_null()) {
+                            if (!nm->is_string() || nm->get<std::string>().empty()) {
+                                *why = "control vector " + path + ": " + epfx + ".name must be a non-empty string";
+                                return RAD_E_INVAL;
+                            }
+                            spec.name = nm->get<std::string>();
+                        }
+                        if (const auto sj = robj.find("sampling"); sj != robj.end() && !sj->is_null()) {
+                            if (!sj->is_object()) {
+                                *why = "control vector " + path + ": " + epfx + ".sampling must be a JSON object";
+                                return RAD_E_INVAL;
+                            }
+                            if (const auto f = sj->find("temperature"); f != sj->end() && !f->is_null()) {
+                                if (!f->is_number()) {
+                                    *why = "control vector " + path + ": " + epfx + ".sampling.temperature must be a finite number";
+                                    return RAD_E_INVAL;
+                                }
+                                const double tv = f->get<double>();
+                                if (!std::isfinite(tv) || tv < 0.0 || tv > 2.0 ||
+                                    (tv > 0.0 && tv < 1e-6)) {
+                                    *why = "control vector " + path + ": " + epfx +
+                                           ".sampling.temperature must be finite and 0 or in [1e-6, 2.0]";
+                                    return RAD_E_INVAL;
+                                }
+                                spec.sampling.temperature = (float)tv;
+                            }
+                            if (const auto f = sj->find("top_p"); f != sj->end() && !f->is_null()) {
+                                if (!f->is_number()) {
+                                    *why = "control vector " + path + ": " + epfx + ".sampling.top_p must be a finite number";
+                                    return RAD_E_INVAL;
+                                }
+                                const double pv = f->get<double>();
+                                if (!std::isfinite(pv) || !(pv > 0.0 && pv <= 1.0)) {
+                                    *why = "control vector " + path + ": " + epfx +
+                                           ".sampling.top_p must be finite and in (0, 1]";
+                                    return RAD_E_INVAL;
+                                }
+                                spec.sampling.top_p = (float)pv;
+                            }
+                            if (const auto f = sj->find("top_k"); f != sj->end() && !f->is_null()) {
+                                if (!f->is_number_integer()) {
+                                    *why = "control vector " + path + ": " + epfx + ".sampling.top_k must be a non-negative integer";
+                                    return RAD_E_INVAL;
+                                }
+                                const int64_t kv = f->get<int64_t>();
+                                if (kv < 0 || kv > 1000000) {
+                                    *why = "control vector " + path + ": " + epfx +
+                                           ".sampling.top_k must be in [0, 1000000]";
+                                    return RAD_E_INVAL;
+                                }
+                                spec.sampling.top_k = (int)kv;
+                            }
+                            if (const auto f = sj->find("presence_penalty"); f != sj->end() && !f->is_null()) {
+                                if (!f->is_number()) {
+                                    *why = "control vector " + path + ": " + epfx + ".sampling.presence_penalty must be a finite number";
+                                    return RAD_E_INVAL;
+                                }
+                                const double pp = f->get<double>();
+                                if (!std::isfinite(pp) || pp < -2.0 || pp > 2.0) {
+                                    *why = "control vector " + path + ": " + epfx +
+                                           ".sampling.presence_penalty must be finite and in [-2.0, 2.0]";
+                                    return RAD_E_INVAL;
+                                }
+                                spec.sampling.presence_penalty = (float)pp;
+                            }
+                        }
+                        out->cast_routes_sampling.push_back(std::move(spec));
                     }
                 }
             }
@@ -2510,6 +2617,43 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         out->cast_top2_min_score = std::isfinite(pj.cast_top2_min_score) ? std::max(0.0f, pj.cast_top2_min_score) : 0.0f;
         out->cast_route_names = pj.cast_route_names;
         out->cast_expert_names = pj.cast_expert_names;
+        if (!pj.cast_routes_sampling.empty()) {
+            if ((int)pj.cast_routes_sampling.size() > R) {
+                return fail("control vector " + path + ": routes[] length exceeds cast.n_routes");
+            }
+            std::vector<HatsRouteSampling> rs((size_t)R);
+            std::vector<bool> seen((size_t)R, false);
+            bool any_rs = false;
+            for (size_t ri = 0; ri < pj.cast_routes_sampling.size(); ++ri) {
+                const auto& entry = pj.cast_routes_sampling[ri];
+                int target = (int)ri;
+                if (!entry.name.empty() && !out->cast_route_names.empty()) {
+                    target = -1;
+                    for (int r = 0; r < R && r < (int)out->cast_route_names.size(); ++r) {
+                        if (out->cast_route_names[(size_t)r] == entry.name) {
+                            target = r;
+                            break;
+                        }
+                    }
+                    if (target < 0) {
+                        return fail("control vector " + path + ": routes[" + std::to_string(ri) +
+                                    "] references unknown route name '" + entry.name + "'");
+                    }
+                }
+                if (target < 0 || target >= R) {
+                    return fail("control vector " + path + ": routes[" + std::to_string(ri) +
+                                "] index out of range");
+                }
+                if (seen[(size_t)target]) {
+                    return fail("control vector " + path + ": duplicate routes[] entry for route " +
+                                std::to_string(target));
+                }
+                seen[(size_t)target] = true;
+                rs[(size_t)target] = entry.sampling;
+                if (entry.sampling.any()) any_rs = true;
+            }
+            if (any_rs) out->cast_route_sampling = std::move(rs);
+        }
         out->cast_rmap = pj.cast_rmap;
         out->cast_has_steer_geom = has_steer_geom;
         out->cast_expert_inject_mode = expert_modes;

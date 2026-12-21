@@ -180,11 +180,18 @@ bool evaluate_kv_vram_advisory(const Config& cfg,
                                int64_t effective_max_ctx,
                                ResolvedDefaults* rd);
 
+/* Pure-CPU effective toggle resolvers for HATS Per-Route Sampling & Client-Tools Neutral
+ * Pass-Through (shared by Engine, Server, resolve_auto_defaults, and unit tests). */
+bool hats_route_sampling_effective(const Config& cfg, bool has_cast);
+bool hats_tools_neutral_effective(const Config& cfg);
+
 /* Post-declare reflection refresh: synchronizes opt-in Bucket D entries whose effective runtime
  * activation is finalized during Engine::declare() (after resolve_auto_defaults):
  *   - cognitive-softshield (loaded from CLI or .hats manifest and bound to layer tap)
  *   - loop-breaker (disabled if no tokenizer vocabulary is available)
  *   - grammar-jump-forward (disabled by bring-up or post-declare fallback)
+ *   - mlguard-gpu (0 = CPU fallback/disabled, 1 = active)
+ *   - hats-route-sampling / hats-tools-neutral (synchronized with actual loaded CAST HATS state)
  * Never records host filesystem paths. */
 void refresh_post_declare_defaults(const Config& cfg,
                                    bool softshield_active,
@@ -192,7 +199,8 @@ void refresh_post_declare_defaults(const Config& cfg,
                                    const std::string& loop_breaker_mode,
                                    bool grammar_jump_active,
                                    ResolvedDefaults* rd,
-                                   int mlguard_gpu_live_state = -1); /* -1 = unchanged, 0 = off, 1 = on */
+                                   int mlguard_gpu_live_state = -1,
+                                   int hats_cast_loaded = -1); /* -1 = unchanged, 0 = no CAST, 1 = CAST loaded */
 
 }  /* namespace rad::omni */
 

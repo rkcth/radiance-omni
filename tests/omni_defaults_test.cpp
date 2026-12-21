@@ -2362,6 +2362,78 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
     }
 }
 
+TEST(hats_route_sampling_and_tools_neutral_auto_defaults) {
+    auto empty_env = [](const char*) -> const char* { return nullptr; };
+    /* 1. Active omni-defaults on .omni container with embedded default HATS: both default ON
+     *    with exact opt-out hints in startup block and /server_info JSON. */
+    {
+        omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
+        ctx.container_kind        = "omni";
+        ctx.is_omni_container     = true;
+        ctx.omni_has_default_hats = true;
+        ctx.probe.control_vector_ok = true;
+        Config cfg;
+        REQUIRE_EQ(parse_cli({}, &cfg), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &cfg, &rd, empty_env);
+
+        const auto* hrs = rd.find("hats-route-sampling");
+        const auto* htn = rd.find("hats-tools-neutral");
+        REQUIRE(hrs != nullptr);
+        REQUIRE(htn != nullptr);
+        CHECK_EQ(hrs->value, std::string("on"));
+        CHECK_EQ(hrs->source, omni::DefaultSource::AutoModel);
+        CHECK_EQ(hrs->opt_out_hint, std::string("--hats-route-sampling off"));
+        CHECK_EQ(htn->value, std::string("on"));
+        CHECK_EQ(htn->source, omni::DefaultSource::DefaultOn);
+        CHECK_EQ(htn->opt_out_hint, std::string("--hats-tools-neutral off"));
+
+        const std::string blk = rd.format_startup_block();
+        CHECK(blk.find("hats-route-sampling=on") != std::string::npos);
+        CHECK(blk.find("--hats-route-sampling off") != std::string::npos);
+        CHECK(blk.find("hats-tools-neutral=on") != std::string::npos);
+        CHECK(blk.find("--hats-tools-neutral off") != std::string::npos);
+
+        const json j = json::parse(rd.to_json());
+        CHECK_EQ(j["settings"]["hats-route-sampling"]["value"], "on");
+        CHECK_EQ(j["settings"]["hats-route-sampling"]["opt_out"], "--hats-route-sampling off");
+        CHECK_EQ(j["settings"]["hats-tools-neutral"]["value"], "on");
+        CHECK_EQ(j["settings"]["hats-tools-neutral"]["opt_out"], "--hats-tools-neutral off");
+
+        /* Post-declare reflection when no CAST vector actually loaded flips hats-route-sampling off. */
+        omni::refresh_post_declare_defaults(cfg, false, false, "off", false, &rd, -1, /*hats_cast_loaded=*/0);
+        CHECK_EQ(rd.find("hats-route-sampling")->value, std::string("off"));
+        CHECK_EQ(rd.find("hats-route-sampling")->source, omni::DefaultSource::BaseDefault);
+    }
+
+    /* 2. Explicit opt-outs (--hats-route-sampling off / --hats-tools-neutral off) and --no-omni-defaults. */
+    {
+        omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
+        ctx.container_kind        = "omni";
+        ctx.is_omni_container     = true;
+        ctx.omni_has_default_hats = true;
+        ctx.probe.control_vector_ok = true;
+
+        Config cfg_optout;
+        REQUIRE_EQ(parse_cli({ "--hats-route-sampling", "off", "--hats-tools-neutral", "off" }, &cfg_optout), RAD_OK);
+        omni::ResolvedDefaults rd_optout;
+        omni::resolve_auto_defaults(ctx, &cfg_optout, &rd_optout, empty_env);
+        CHECK_EQ(rd_optout.find("hats-route-sampling")->value, std::string("off"));
+        CHECK_EQ(rd_optout.find("hats-route-sampling")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd_optout.find("hats-tools-neutral")->value, std::string("off"));
+        CHECK_EQ(rd_optout.find("hats-tools-neutral")->source, omni::DefaultSource::OptOut);
+
+        Config cfg_no_omni;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &cfg_no_omni), RAD_OK);
+        omni::ResolvedDefaults rd_no_omni;
+        omni::resolve_auto_defaults(ctx, &cfg_no_omni, &rd_no_omni, empty_env);
+        CHECK_EQ(rd_no_omni.find("hats-route-sampling")->value, std::string("off"));
+        CHECK_EQ(rd_no_omni.find("hats-route-sampling")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd_no_omni.find("hats-tools-neutral")->value, std::string("off"));
+        CHECK_EQ(rd_no_omni.find("hats-tools-neutral")->source, omni::DefaultSource::OptOut);
+    }
+}
+
 #else  /* !RAD_OMNI_ONLY: verify 100% stock upstream build cleanliness */
 
 TEST(stock_build_without_rad_omni_only_keeps_upstream_defaults) {

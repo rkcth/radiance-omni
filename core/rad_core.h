@@ -1121,6 +1121,30 @@ struct SamplingParams {
     std::vector<int32_t> stop_token_ids;
 };
 
+/* OMNI-ONLY: Explicit user-override bitmask for 5-tier sampling precedence (API > CLI /
+ * --generation-config / sidecar > HATS per-route > Omni model profile > Engine base).
+ * A bit set here means the user explicitly supplied that parameter via API JSON or server
+ * CLI/--generation-config/sidecar, so HATS per-route sampling and client-tools neutral
+ * sampling MUST NOT overwrite it. */
+inline constexpr uint8_t kSamplingExplicitTemp            = 1u << 0;
+inline constexpr uint8_t kSamplingExplicitTopP            = 1u << 1;
+inline constexpr uint8_t kSamplingExplicitTopK            = 1u << 2;
+inline constexpr uint8_t kSamplingExplicitPresencePenalty = 1u << 3;
+
+/* Optional per-route sampling overrides carried in a `.hats` manifest (`routes[i].sampling`)
+ * or resolved from the built-in Qwen route-category table. */
+struct HatsRouteSampling {
+    std::optional<float> temperature;
+    std::optional<float> top_p;
+    std::optional<int>   top_k;
+    std::optional<float> presence_penalty;
+
+    bool any() const {
+        return temperature.has_value() || top_p.has_value() ||
+               top_k.has_value() || presence_penalty.has_value();
+    }
+};
+
 /* One row-level forced-token override staged by Engine (e.g. Stage-2 multi-token `</think>`
  * force-close) and consumed by Sampler::build_step on every rank. */
 struct SampleForcedRow {
@@ -1221,6 +1245,22 @@ struct Request {
      * `use_cast = true` so Stage-2 force_close (`stage_think_exit_rows`) and global `auto_refusal`
      * remain 100% active. */
     bool                 cast_suppress_steer = false;
+    /* OMNI-ONLY: Client-Tools Neutral Pass-Through (--hats-tools-neutral):
+     * True when the request supplied non-empty `tools` without an explicitly named
+     * `control_vector` and `--hats-tools-neutral` is active. Forces CAST task-steering experts
+     * neutral (cast_on_rows == 0, isolated KV salt) while strictly preserving `auto_refusal`
+     * safety gating and Stage-2 force_close. */
+    bool                 cast_tools_neutral = false;
+    /* OMNI-ONLY: Explicit user-override bitmask (kSamplingExplicit*) from API JSON + server
+     * CLI/--generation-config/sidecar, plus latched HATS route ID & idempotent base snapshot for
+     * HATS per-route sampling. */
+    uint8_t              sampling_explicit_mask = 0;
+    int32_t              cast_latched_route = -1;
+    bool                 hats_base_sampling_saved = false;
+    float                hats_base_temp = 1.0f;
+    float                hats_base_top_p = 1.0f;
+    int                  hats_base_top_k = 0;
+    float                hats_base_pres_penalty = 0.0f;
     /* 4-bit deterministic turn-context header (computed once per request in chat setup; 0 on
      * single-turn / completions):
      *   bit 0 (0x1): is_multi_turn (>= 1 prior assistant turn or >= 1 tool/function message)
@@ -1382,6 +1422,13 @@ struct Request {
     std::shared_ptr<KVParcel> parcel_out;
     std::shared_ptr<KVParcel> parcel_in;
 };
+
+/* True when CAST task-steering experts must be bypassed for `r` (either via Client-Tools Neutral
+ * Pass-Through `--hats-tools-neutral` or manifest Guard 1 `cast.suppress_steer_on_tools`), while
+ * keeping `auto_refusal` safety gating and Stage-2 `force_close` active. */
+inline bool cast_steer_suppressed(const Request& r, bool suppress_steer_on_tools) {
+    return r.cast_tools_neutral || (r.cast_suppress_steer && suppress_steer_on_tools);
+}
 
 /* ================================================================== engine config */
 
@@ -2215,6 +2262,18 @@ struct Config {
     /* Default reasoning_effort-mapped thinking cap clamped to max_model_len / 2
      * (--hats-effort-think-cap on|off|1|0, default on when omni_defaults is on). */
     bool    hats_effort_think_cap           = true;
+    /* HATS Per-Route Sampling (--hats-route-sampling auto|on|off):
+     *   auto (default): ON when omni_defaults is active and a HATS CAST profile is loaded.
+     *   on / off: explicit operator override (opt-out via --hats-route-sampling off or
+     *             --no-omni-defaults). */
+    std::string hats_route_sampling = "auto";
+    /* HATS Client-Tools Neutral Pass-Through (--hats-tools-neutral auto|on|off):
+     *   auto (default): ON when omni_defaults is active; forces CAST task-steering experts
+     *                   neutral on non-empty `tools` requests without an explicit named
+     *                   `control_vector` while strictly preserving `auto_refusal` safety gating.
+     *   on / off: explicit operator override (opt-out via --hats-tools-neutral off or
+     *             --no-omni-defaults). */
+    std::string hats_tools_neutral  = "auto";
 #endif
     /* plugin-options: from the YAML file (docs/GUIDE.md): the server-wide level with this model's
      * laid over it, unchecked until the plugins are known (plugin/options.h). Empty from the

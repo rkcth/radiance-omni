@@ -590,7 +590,7 @@ inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
         /* Separate KV prefix-cache identity for Guard-1 tool/schema-suppressed turns so unsteered
          * prefill KV blocks never alias steered CAST prefill KV blocks (applies uniformly to both
          * Server and direct Engine/Scheduler callers, and only when Guard 1 is enabled). */
-        if (r.use_cast && r.cast_suppress_steer && cast_suppress_steer_on_tools) {
+        if (r.use_cast && cast_steer_suppressed(r, cast_suppress_steer_on_tools)) {
             eff_salt = ((eff_salt ^ kCastSuppressSalt) * 0x9e3779b97f4a7c15ull) | 1ull;
         }
         MMContentKey k;

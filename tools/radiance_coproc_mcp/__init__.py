@@ -22,6 +22,7 @@ from .coproc_backend import (
 from .mcp_server import McpStdioServer
 from .openai_tool_loop import (
     DOMAIN_TO_OMNI_TOOLS,
+    UpstreamHttpError,
     chat_completions_request,
     get_openai_tools,
     merge_with_client_tools,
@@ -44,6 +45,7 @@ __all__ = [
     "CoprocTimeoutError",
     "CoprocValidationError",
     "McpStdioServer",
+    "UpstreamHttpError",
     "chat_completions_request",
     "estimate_schema_tokens",
     "get_mcp_tools",

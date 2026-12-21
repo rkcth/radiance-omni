@@ -677,7 +677,8 @@ bool sampler_value_ok(const char* field, double v, std::string* why) {
  * compared, since a stage at its identity value commutes with everything; this admits
  * llama.cpp's default list (typ_p before top_p) whenever typical is off. top-n-sigma is guarded
  * at its off value (kGuarded), so it may appear anywhere. */
-static int apply_sampler_order(const json& b, SamplingParams* sp, ApiError* err) {
+static int apply_sampler_order(const json& b, SamplingParams* sp, uint8_t* explicit_mask,
+                               ApiError* err) {
     auto it = b.find("samplers");
     if (it == b.end() || it->is_null()) return RAD_OK;
 
@@ -732,14 +733,26 @@ static int apply_sampler_order(const json& b, SamplingParams* sp, ApiError* err)
     auto listed = [&](int st) { return std::find(list.begin(), list.end(), st) != list.end(); };
     /* Stages the list leaves out are off. Temperature 0 stays greedy: it is the argmax either
      * way. */
-    if (!listed(PEN))  { sp->rep_penalty = 1.0f; sp->freq_penalty = 0.0f; sp->pres_penalty = 0.0f; }
+    if (!listed(PEN))  {
+        sp->rep_penalty = 1.0f; sp->freq_penalty = 0.0f; sp->pres_penalty = 0.0f;
+        if (explicit_mask) *explicit_mask |= kSamplingExplicitPresencePenalty;
+    }
     if (!listed(DRY))  sp->dry_multiplier = 0.0f;
-    if (!listed(TOPK)) sp->top_k = 0;
-    if (!listed(TOPP)) sp->top_p = 1.0f;
+    if (!listed(TOPK)) {
+        sp->top_k = 0;
+        if (explicit_mask) *explicit_mask |= kSamplingExplicitTopK;
+    }
+    if (!listed(TOPP)) {
+        sp->top_p = 1.0f;
+        if (explicit_mask) *explicit_mask |= kSamplingExplicitTopP;
+    }
     if (!listed(MINP)) sp->min_p = 0.0f;
     if (!listed(TYP))  sp->typical_p = 1.0f;
     if (!listed(XTC))  sp->xtc_probability = 0.0f;
-    if (!listed(TEMP) && sp->temp > 0.0f) sp->temp = 1.0f;
+    if (!listed(TEMP) && sp->temp > 0.0f) {
+        sp->temp = 1.0f;
+        if (explicit_mask) *explicit_mask |= kSamplingExplicitTemp;
+    }
 
     bool on[N_STAGE] = {};
     on[PEN]  = sp->rep_penalty != 1.0f || sp->freq_penalty != 0.0f || sp->pres_penalty != 0.0f;
@@ -809,21 +822,29 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
      * names it. Done here, not per endpoint, so /v1/completions and /v1/chat/completions sample
      * identically. */
     r->sp = lim.default_sampling;
+    r->sampling_explicit_mask = lim.server_sampling_explicit_mask;
+    auto has_nonnull = [&b](const char* k) -> bool {
+        const auto it = b.find(k);
+        return it != b.end() && !it->is_null();
+    };
 
     d = r->sp.temp;
     if (!get_num(b, "temperature", &d, err)) return RAD_E_INVAL;
     if (!ok("temperature", d)) return RAD_E_INVAL;
     r->sp.temp = (float)d;
+    if (has_nonnull("temperature")) r->sampling_explicit_mask |= kSamplingExplicitTemp;
 
     d = r->sp.top_p;
     if (!get_num(b, "top_p", &d, err)) return RAD_E_INVAL;
     if (!ok("top_p", d)) return RAD_E_INVAL;
     r->sp.top_p = (float)d;
+    if (has_nonnull("top_p")) r->sampling_explicit_mask |= kSamplingExplicitTopP;
 
     i64 = r->sp.top_k;
     if (!get_int(b, "top_k", &i64, err)) return RAD_E_INVAL;
     if (!ok("top_k", (double)i64)) return RAD_E_INVAL;
     r->sp.top_k = (int)i64;
+    if (has_nonnull("top_k")) r->sampling_explicit_mask |= kSamplingExplicitTopK;
 
     d = r->sp.min_p;
     if (!get_num(b, "min_p", &d, err)) return RAD_E_INVAL;
@@ -841,6 +862,8 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
     if (!get_num(b, "presence_penalty", &d, err)) return RAD_E_INVAL;
     if (!ok("presence_penalty", d)) return RAD_E_INVAL;
     r->sp.pres_penalty = (float)d;
+    if (has_nonnull("presence_penalty"))
+        r->sampling_explicit_mask |= kSamplingExplicitPresencePenalty;
 
     d = r->sp.freq_penalty;
     if (!get_num(b, "frequency_penalty", &d, err)) return RAD_E_INVAL;
@@ -1326,7 +1349,7 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
         }
     }
 
-    RAD_TRY(apply_sampler_order(b, &r->sp, err));
+    RAD_TRY(apply_sampler_order(b, &r->sp, &r->sampling_explicit_mask, err));
 
     auto so = b.find("stream_options");
     if (so != b.end() && !so->is_null()) {
@@ -3360,6 +3383,27 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         }
     }
     out->tools_present = !tools.empty();
+    /* OMNI-ONLY: distinguish caller/client tools from built-in `omni_*` proxy tools so
+     * `--hats-tools-neutral` and `suppress_steer_on_tools` protect client function calling
+     * without inadvertently disabling HATS CAST & per-route sampling behind `radiance-omni-proxy`. */
+    out->client_tools_present = false;
+    for (const json& t : tools) {
+        std::string tname;
+        if (t.is_object()) {
+            auto fit = t.find("function");
+            if (fit != t.end() && fit->is_object()) {
+                auto nit = fit->find("name");
+                if (nit != fit->end() && nit->is_string()) tname = nit->get<std::string>();
+            } else {
+                auto nit = t.find("name");
+                if (nit != t.end() && nit->is_string()) tname = nit->get<std::string>();
+            }
+        }
+        if (tname.rfind("omni_", 0) != 0) {
+            out->client_tools_present = true;
+            break;
+        }
+    }
 
     ChatRenderOptions opt;
     opt.quiet = lim.probe;
@@ -3600,9 +3644,10 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         if (any_user_msg) {
             out->mguard_prompt_flags = mg_scan.pack(/*from_user_turns=*/true);
         }
+        const bool user_grammar_or_schema = !opt.grammar.empty() || !opt.json_schema.empty() ||
+                                            (!out->sp.grammar.empty() && !out->tools_present);
         out->cast_suppress_steer =
-            out->tools_present || has_tool_history || !out->sp.grammar.empty() ||
-            !opt.grammar.empty() || !opt.json_schema.empty();
+            out->client_tools_present || has_tool_history || user_grammar_or_schema;
     }
 
     /* The format's end-of-turn markers join the caller's stop strings; both end generation with

@@ -751,6 +751,12 @@ static const Flag g_flags[] = {
     "                                    on routine tool-result turns (0 disables; unset inherits .hats manifest)" },
     { "--hats-effort-think-cap", "BOOL", "on (default) | off -- map reasoning_effort (or omitted max_tokens) to a\n"
     "                                    smooth think_exit ceiling clamped to max_model_len / 2 (OMNI-ONLY)" },
+    { "--hats-route-sampling", "MODE", "auto (default) | on | off -- HATS per-route sampling (OMNI-ONLY;\n"
+    "                                    default on when --omni-defaults is active and HATS CAST is loaded;\n"
+    "                                    user API & CLI/--generation-config always win)" },
+    { "--hats-tools-neutral",  "MODE", "auto (default) | on | off -- neutralize HATS task steering on requests\n"
+    "                                    with non-empty client tools unless a named control_vector is given\n"
+    "                                    (OMNI-ONLY; preserves auto_refusal safety gating)" },
 #endif
     { "-v",                   nullptr,  "verbose" },
     { "-vv",                  nullptr,  "very verbose" },
@@ -2205,6 +2211,30 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
         }
+        else if (S("--hats-route-sampling")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "auto")                                           c->hats_route_sampling = "auto";
+            else if (lo == "on" || lo == "true" || lo == "1" || lo == "yes") c->hats_route_sampling = "on";
+            else if (lo == "off" || lo == "false" || lo == "0" || lo == "no") c->hats_route_sampling = "off";
+            else {
+                RAD_ERR("--hats-route-sampling takes auto, on, or off -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--hats-tools-neutral")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "auto")                                           c->hats_tools_neutral = "auto";
+            else if (lo == "on" || lo == "true" || lo == "1" || lo == "yes") c->hats_tools_neutral = "on";
+            else if (lo == "off" || lo == "false" || lo == "0" || lo == "no") c->hats_tools_neutral = "off";
+            else {
+                RAD_ERR("--hats-tools-neutral takes auto, on, or off -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
 #endif
         else {
             RAD_ERR("unknown option '%s'", a.c_str());
@@ -3020,6 +3050,8 @@ const ShowRow kShow[] = {
         return c.hats_think_exit_routine_reserve >= 0 ? std::to_string(c.hats_think_exit_routine_reserve) : "inherit";
     } },
     { "--hats-effort-think-cap", [](const Config& c) { return onoff(c.hats_effort_think_cap); } },
+    { "--hats-route-sampling", [](const Config& c) { return c.hats_route_sampling; } },
+    { "--hats-tools-neutral",  [](const Config& c) { return c.hats_tools_neutral; } },
 #endif
     { "-v",                   [](const Config& c) { return onoff(c.given.count("-v") > 0); } },
     { "-vv",                  [](const Config& c) { return onoff(c.given.count("-vv") > 0); } },
