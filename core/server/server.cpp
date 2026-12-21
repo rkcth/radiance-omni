@@ -914,6 +914,9 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             }
             rq.session_label = r.session_label;
             rq.reasoning_effort = r.reasoning_effort;
+            rq.reasoning_effort_explicit = r.reasoning_effort_explicit;
+            rq.max_tokens_explicit = r.max_tokens_explicit;
+            rq.cvec_explicit_off = (r.control_vector == 0);
             rq.lora_slot = lora_slot;
             rq.lora_uid = lora_uid;
             rq.parcel_in = parcel;
@@ -2482,6 +2485,8 @@ int Server::ttc_start_judge(const OaiRequest& r, TtcMode mode,
         budget = std::min<int64_t>(budget, room);
     }
     judge_req->max_tokens = (int32_t) budget;
+    judge_req->max_tokens_explicit = true;
+    judge_req->reasoning_effort_explicit = false;
     judge_req->prompts.push_back(std::move(pi));
 
     return submit_all(*judge_req, judge_gens, err);
@@ -2576,6 +2581,8 @@ int Server::ttc_start_patch(const OaiRequest& r, std::string_view route_name,
         budget = std::min<int64_t>(budget, room);
     }
     patch_req->max_tokens = (int32_t) budget;
+    patch_req->max_tokens_explicit = true;
+    patch_req->reasoning_effort_explicit = false;
     patch_req->prompts.push_back(std::move(pi));
 
     return submit_all(*patch_req, patch_gens, err);
@@ -2761,6 +2768,7 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
         budget = std::min<int64_t>(budget, room);
     }
     refine_req->max_tokens = (int32_t) budget;
+    refine_req->max_tokens_explicit = true;
     refine_req->cast_suppress_steer = r.cast_suppress_steer || !refine_req->sp.grammar.empty();
     refine_req->prompts.push_back(std::move(pi));
 

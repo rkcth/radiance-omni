@@ -947,6 +947,7 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
                       "max_new_tokens", "n_predict" }, &mt, &mt_named, err))
         return RAD_E_INVAL;
     if (mt_named && mt == 0) { *err = err_bad("max_tokens", "must be >= 1, or -1 for no limit"); return RAD_E_INVAL; }
+    r->max_tokens_explicit = mt_named && mt > 0;
     r->max_tokens = (int32_t)(mt > 0 ? mt : mt < 0 ? 0 : lim.default_max_tokens);
 
     /* ignore_eos: generate to max_tokens whatever the model emits. See Request::ignore_eos. */
@@ -1529,7 +1530,9 @@ ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, in
 }
 
 static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt,
-                          std::string* effective_effort, ApiError* err) {
+                          std::string* effective_effort, ApiError* err,
+                          std::string* out_resolved_effort,
+                          bool* out_effort_explicit) {
     auto kw = b.find("chat_template_kwargs");
     const bool has_kw = kw != b.end() && !kw->is_null();
     if (has_kw && !kw->is_object()) {
@@ -1557,6 +1560,22 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
                     return RAD_E_INVAL;
                 }
                 opt->enable_thinking = it.value().get<bool>();
+            }
+        }
+    }
+    /* Capture any chat_template_kwargs.reasoning_effort mapped to an off-word ("none"/"minimal")
+     * before map_reasoning_effort erases it from opt->template_kwargs. */
+    std::string mapped_kw_effort;
+    if (!lim.reasoning_effort_map.empty()) {
+        if (auto kit = opt->template_kwargs.find("reasoning_effort");
+            kit != opt->template_kwargs.end()) {
+            bool over = false, deep = false;
+            const json kv = parse_json_bounded(kit->second, 0, &over, &deep);
+            if (!over && !deep && kv.is_string()) {
+                if (auto m = lim.reasoning_effort_map.find(kv.get<std::string>());
+                    m != lim.reasoning_effort_map.end() && is_off_effort(m->second)) {
+                    mapped_kw_effort = m->second;
+                }
             }
         }
     }
@@ -1658,6 +1677,18 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
         bool over = false, deep = false;
         const json v = parse_json_bounded(it->second, 0, &over, &deep);
         if (!over && !deep && v.is_string()) *effective_effort = v.get<std::string>();
+    }
+    if (out_resolved_effort) {
+        if (!effective_effort->empty()) *out_resolved_effort = *effective_effort;
+        else if (!effort.empty())       *out_resolved_effort = effort;
+        else                            *out_resolved_effort = mapped_kw_effort;
+        std::string lo = *out_resolved_effort;
+        for (char& ch : lo) ch = (char) std::tolower((unsigned char) ch);
+        if (lo == "off") *out_resolved_effort = "none";
+    }
+    if (out_effort_explicit) {
+        const std::string& ref = out_resolved_effort ? *out_resolved_effort : *effective_effort;
+        *out_effort_explicit = says.effort && !ref.empty();
     }
     return RAD_OK;
 }
@@ -3419,16 +3450,15 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
 #endif
 
     std::string effective_effort;
-    RAD_TRY(parse_thinking(b, lim, &opt, &effective_effort, err));
-    /* Propagate effective reasoning_effort onto OaiRequest so Engine::stage_think_exit_rows
-     * (`think_exit_by_effort`) sees the exact resolved level. */
-    if (auto it = opt.template_kwargs.find("reasoning_effort"); it != opt.template_kwargs.end()) {
-        const json v = json::parse(it->second, nullptr, false);
-        if (v.is_string()) {
-            out->reasoning_effort = v.get<std::string>();
-            if (out->reasoning_effort == "off") out->reasoning_effort = "none";
-        }
-    }
+    std::string resolved_effort;
+    bool effort_explicit = false;
+    RAD_TRY(parse_thinking(b, lim, &opt, &effective_effort, err,
+                           &resolved_effort, &effort_explicit));
+    /* Propagate effective reasoning_effort (including "none"/"minimal" mapped off-words) onto
+     * OaiRequest so Engine::stage_think_exit_rows (`think_exit_by_effort` and default effort cap)
+     * sees the exact resolved level and whether the client explicitly named it. */
+    out->reasoning_effort          = resolved_effort;
+    out->reasoning_effort_explicit = effort_explicit;
     /* The request's reasoning_format overrides the deployment's (--reasoning-format), applied by
      * parse_thinking's template defaults. */
     if (!rfmt.empty()) opt.reasoning_format = rfmt;

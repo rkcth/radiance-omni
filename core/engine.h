@@ -1354,10 +1354,14 @@ private:
     };
     int32_t                        think_exit_default_tok_ = -1;
     ReasoningSpan                  think_exit_default_span_{};
+    bool                           is_muse_chat_fmt_ = false;
+    CastMuseChannelInfo            muse_think_channel_{};
+    bool                           think_exit_any_active_ = false;
     std::vector<ThinkExitRow>      think_exit_rows_;
     std::vector<SampleForcedRow>   think_exit_forced_;
     std::vector<ThinkExitPending>  think_exit_pending_;
     std::unordered_map<uint64_t, uint8_t> think_exit_force_pos_;
+    bool effective_effort_think_cap_enabled() const;
     void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
     int  issue_think_exit_rows(Rank& r);
     void think_exit_commit_step(const StepPlan& plan, const StepOut& so,

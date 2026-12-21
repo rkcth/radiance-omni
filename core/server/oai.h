@@ -223,8 +223,14 @@ struct OaiRequest {
     int32_t image_mode = 0, image_base_size = 0, image_size = 0;
 
     /* Effective reasoning effort (e.g. "low", "medium", "high", "xhigh") after mapping/defaults,
-     * used for per-effort Stage-2 Zero-KV `think_exit_by_effort`. */
+     * used for per-effort Stage-2 Zero-KV `think_exit_by_effort` and default effort thinking cap. */
     std::string       reasoning_effort;
+    /* True when the client explicitly named a positive max_tokens / max_completion_tokens /
+     * max_output_tokens / max_new_tokens / n_predict (false when omitted or -1). */
+    bool              max_tokens_explicit = false;
+    /* True when the client explicitly named a non-empty reasoning_effort (top-level, grouped
+     * reasoning.effort, or chat_template_kwargs.reasoning_effort). */
+    bool              reasoning_effort_explicit = false;
     /* Bounded verbatim text of the last user message, for native TTC classification & judging. */
     std::string       ttc_user_prompt;
     /* Original unwrapped grammar constraint and thinking options for internal TTC refine

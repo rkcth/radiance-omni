@@ -749,6 +749,8 @@ static const Flag g_flags[] = {
     "                                    when tool_had_error == 1 (0 disables; unset inherits .hats manifest)" },
     { "--hats-think-exit-routine-reserve", "N", "opt-in HATS Phase 2 turn-adaptive force_close reserve_output_tokens\n"
     "                                    on routine tool-result turns (0 disables; unset inherits .hats manifest)" },
+    { "--hats-effort-think-cap", "BOOL", "on (default) | off -- map reasoning_effort (or omitted max_tokens) to a\n"
+    "                                    smooth think_exit ceiling clamped to max_model_len / 2 (OMNI-ONLY)" },
 #endif
     { "-v",                   nullptr,  "verbose" },
     { "-vv",                  nullptr,  "very verbose" },
@@ -2192,6 +2194,17 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--hats-think-exit-routine-reserve")) {
             if (!num(0, 1048576, &c->hats_think_exit_routine_reserve)) return RAD_E_INVAL;
         }
+        else if (S("--hats-effort-think-cap")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "true" || lo == "on" || lo == "1" || lo == "yes")  c->hats_effort_think_cap = true;
+            else if (lo == "false" || lo == "off" || lo == "0" || lo == "no") c->hats_effort_think_cap = false;
+            else {
+                RAD_ERR("--hats-effort-think-cap takes on/off, true/false, or 1/0 -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
 #endif
         else {
             RAD_ERR("unknown option '%s'", a.c_str());
@@ -3006,6 +3019,7 @@ const ShowRow kShow[] = {
     { "--hats-think-exit-routine-reserve", [](const Config& c) {
         return c.hats_think_exit_routine_reserve >= 0 ? std::to_string(c.hats_think_exit_routine_reserve) : "inherit";
     } },
+    { "--hats-effort-think-cap", [](const Config& c) { return onoff(c.hats_effort_think_cap); } },
 #endif
     { "-v",                   [](const Config& c) { return onoff(c.given.count("-v") > 0); } },
     { "-vv",                  [](const Config& c) { return onoff(c.given.count("-vv") > 0); } },

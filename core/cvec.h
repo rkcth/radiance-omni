@@ -38,6 +38,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <list>
 #include <map>
@@ -522,6 +523,105 @@ struct ControlVector {
     }
 };
 
+/* Default reasoning_effort -> thinking ceiling ladder (in tokens).
+ *   "minimal"        -> 1024
+ *   "low"            -> 2048
+ *   "medium"         -> 8192
+ *   "high" / ""      -> 16384
+ *   "xhigh" / "max"  -> 32768
+ *   "none" / "off"   -> 0 (unchanged: respects template / no_think)
+ *   unknown word     -> -1 */
+inline int32_t cast_effort_think_cap_for_level(std::string_view effort) {
+    if (effort.empty()) return 16384;
+    std::string lo;
+    lo.reserve(effort.size());
+    for (char c : effort) lo.push_back((char) std::tolower((unsigned char) c));
+    if (lo == "none" || lo == "off")   return 0;
+    if (lo == "minimal")               return 1024;
+    if (lo == "low")                   return 2048;
+    if (lo == "medium")                return 8192;
+    if (lo == "high")                  return 16384;
+    if (lo == "xhigh" || lo == "max")  return 32768;
+    return -1;
+}
+
+/* Resolve the default reasoning_effort-mapped thinking ceiling, strictly clamped to
+ * `max_model_len / 2`.
+ *
+ * Activates when `cap_enabled` is true AND either:
+ *   - `reasoning_effort_explicit` is true (client sent minimal/low/medium/high/xhigh/max), OR
+ *   - `!max_tokens_explicit` (client omitted max_tokens or sent -1).
+ *
+ * Returns 0 (no cap) when disabled, when `reasoning_effort` is "none"/"off", when both
+ * `max_tokens_explicit && !reasoning_effort_explicit` (preserving 100% benchmark parity), or
+ * when `max_model_len == 1` (`half == 0`, preventing underflow on degenerate tiny contexts). */
+inline int32_t cast_resolve_effort_think_cap(std::string_view reasoning_effort,
+                                             bool reasoning_effort_explicit,
+                                             bool max_tokens_explicit,
+                                             int64_t max_model_len,
+                                             bool cap_enabled = true) {
+    if (!cap_enabled) return 0;
+    const int32_t mapped = cast_effort_think_cap_for_level(reasoning_effort);
+    if (mapped == 0) return 0; /* "none" / "off" -> unchanged */
+
+    int32_t cap = 0;
+    if (reasoning_effort_explicit) {
+        if (mapped > 0) {
+            cap = mapped;
+        } else if (!max_tokens_explicit) {
+            cap = 16384;
+        } else {
+            return 0;
+        }
+    } else if (!max_tokens_explicit) {
+        cap = (mapped > 0) ? mapped : 16384;
+    } else {
+        return 0;
+    }
+
+    if (max_model_len > 0) {
+        const int64_t half = max_model_len / 2;
+        if (half <= 0) return 0;
+        if (half < (int64_t) cap) cap = (int32_t) half;
+    }
+    return cap;
+}
+
+/* Apply a resolved effort thinking cap `eff_cap > 0` as an upper bound onto an already-enabled
+ * `CastThinkExitConfig`. Preserves tighter existing `max_think_tokens` ceilings (and leaves
+ * `reserve_output_tokens`, `min_think_tokens <= eff_cap`, and `ramp_tokens <= eff_cap / 4`
+ * bit-identical so e.g. `max_tokens=16384, max_model_len=32768, reserve=2048` with
+ * omitted/`high`/`xhigh` effort has zero drift). */
+inline CastThinkExitConfig cast_think_exit_apply_effort_cap(CastThinkExitConfig cfg,
+                                                            int32_t eff_cap) {
+    if (eff_cap <= 0) return cfg;
+    if (cfg.max_think_tokens <= 0 || eff_cap < cfg.max_think_tokens) {
+        cfg.max_think_tokens = eff_cap;
+        if (cfg.min_think_tokens > eff_cap) cfg.min_think_tokens = eff_cap;
+        const int32_t max_ramp = std::max<int32_t>(1, eff_cap / 4);
+        if (cfg.ramp_tokens > max_ramp) cfg.ramp_tokens = max_ramp;
+    }
+    cfg.sanitize();
+    return cfg;
+}
+
+/* Build a standalone smooth `CastThinkExitConfig` when no `.hats` `think_exit` is active
+ * (e.g. stock model without `.hats`, or `.hats` with `think_exit.enabled == false`). */
+inline CastThinkExitConfig cast_think_exit_make_effort_only_config(int32_t eff_cap) {
+    CastThinkExitConfig cfg{};
+    if (eff_cap <= 0) return cfg;
+    cfg.enabled               = true;
+    cfg.min_think_tokens      = 0;
+    cfg.pid_gate_index        = -1;
+    cfg.max_think_tokens      = eff_cap;
+    cfg.reserve_output_tokens = 0;
+    cfg.ramp_tokens           = std::clamp<int32_t>(eff_cap / 4, 1, 256);
+    cfg.bias_start            = 2.0f;
+    cfg.bias_max              = 15.0f;
+    cfg.sanitize();
+    return cfg;
+}
+
 /* Compute scalar `</think>` logit boost for one sampled row from committed state.
  * Returns 0.0f whenever disabled, outside `<think>`, below `min_think_tokens`, or untriggered.
  * Combines max progress of:
@@ -893,6 +993,284 @@ inline uint8_t cast_think_exit_advance_force_pos(const ReasoningSpan& span,
         }
     }
     return (uint8_t)fp;
+}
+
+/* Muse Glimmer 1.5 (`RAD_CHAT_ARGS_MUSE`) channel-aware Stage-2 `think_exit` state machine.
+ *
+ * Tracks exact control-token boundaries (`<|start|>`, `<|message|>`, `<|eom|>`, `<|eot|>`) and
+ * strict channel headers (`[ws]* (<|start|> [hws]* assistant [hws]+)* to=self`) so `think_exit`
+ * activates ONLY while inside a `to=self<|message|>` reasoning channel, smoothly biases and
+ * force-closes `<|eom|>` (Muse 1.5 token ID 200007), and flips `in_self = false` immediately on
+ * `<|eom|>` so `to=user`, `to=commentary`, and `to=<tool>` ATEM channels are NEVER truncated. */
+struct CastMuseChannelInfo {
+    int32_t eom_tok   = -1;   /* <|eom|>     (Muse 1.5: 200007) */
+    int32_t msg_tok   = -1;   /* <|message|> (Muse 1.5: 200023) */
+    int32_t start_tok = -1;   /* <|start|>   (Muse 1.5: 200022) */
+    int32_t eot_tok   = -1;   /* <|eot|>     (Muse 1.5: 200008) */
+    /* Decoded pieces of all non-control tokens that can legally appear inside a `to=self`
+     * channel header (whitespace and substrings of `"assistant to=self"`). Any other token in
+     * `Header` state immediately marks the header non-self in O(1). */
+    std::unordered_map<int32_t, std::string> header_pieces;
+
+    bool valid() const { return eom_tok >= 0 && msg_tok >= 0; }
+};
+
+/* Build `CastMuseChannelInfo` once at engine bringup from a loaded `Vocab`. Returns true iff
+ * both `<|eom|>` and `<|message|>` control tokens were resolved. */
+bool cast_build_muse_channel_info(const std::shared_ptr<const Vocab>& vocab,
+                                  CastMuseChannelInfo* out);
+
+/* Exact Muse `to=self` header predicate matching `chatparse.cpp::muse_parse_header`:
+ *   [ws]* ( "<|start|>" [hws]* "assistant" ( "<|start|>" | [hws]+ ) )* "to=self"
+ * Rejects any trailing bytes/spaces/suffixes (`to=self_tool`, `to=selfie`, `to=self `). */
+inline bool cast_muse_header_is_self(std::string_view hdr) {
+    auto is_ws = [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    size_t i = 0;
+    const size_t n = hdr.size();
+    while (i < n && is_ws((unsigned char) hdr[i])) ++i;
+    static constexpr std::string_view kStart = "<|start|>";
+    static constexpr std::string_view kAsst  = "assistant";
+    while (i < n && hdr[i] == '<') {
+        if (n - i < kStart.size() || hdr.substr(i, kStart.size()) != kStart) return false;
+        i += kStart.size();
+        while (i < n && (hdr[i] == ' ' || hdr[i] == '\t')) ++i;
+        if (n - i < kAsst.size() || hdr.substr(i, kAsst.size()) != kAsst) return false;
+        i += kAsst.size();
+        if (i < n && hdr[i] == '<') continue;
+        if (i == n || (hdr[i] != ' ' && hdr[i] != '\t')) return false;
+        while (i < n && (hdr[i] == ' ' || hdr[i] == '\t')) ++i;
+        if (i < n && hdr[i] == '<') continue;
+        break;
+    }
+    static constexpr std::string_view kToSelf = "to=self";
+    return (n - i == kToSelf.size()) && (hdr.substr(i, kToSelf.size()) == kToSelf);
+}
+
+/* True iff `hdr` is strictly `[ws]* ("<|start|>" [hws]* "assistant" [hws]*)+` (with at least
+ * one `<|start|>assistant` and nothing trailing). Used by `start_from_prompt()` so a standard
+ * generation prompt ending at `<|start|>assistant` resets `hdr_buf` cleanly (accepting both
+ * `" to=self<|message|>"` and `"to=self<|message|>"`), while partial channel headers like
+ * `...<|start|>assistant to=self`, `...<|start|>assistant to=`, or `...<|start|>user` are
+ * preserved intact across the prompt/output boundary. */
+inline bool cast_muse_is_bare_assistant_prefix(std::string_view hdr) {
+    auto is_ws = [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    size_t i = 0;
+    const size_t n = hdr.size();
+    while (i < n && is_ws((unsigned char) hdr[i])) ++i;
+    if (i == n) return false;
+    static constexpr std::string_view kStart = "<|start|>";
+    static constexpr std::string_view kAsst  = "assistant";
+    int count = 0;
+    while (i < n && hdr[i] == '<') {
+        if (n - i < kStart.size() || hdr.substr(i, kStart.size()) != kStart) return false;
+        i += kStart.size();
+        while (i < n && (hdr[i] == ' ' || hdr[i] == '\t')) ++i;
+        if (n - i < kAsst.size() || hdr.substr(i, kAsst.size()) != kAsst) return false;
+        i += kAsst.size();
+        ++count;
+        if (i < n && hdr[i] == '<') continue;
+        while (i < n && (hdr[i] == ' ' || hdr[i] == '\t')) ++i;
+    }
+    return count > 0 && i == n;
+}
+
+struct CastMuseChannelState {
+    enum State : uint8_t { Header = 0, InSelf = 1, InOther = 2 };
+    State   st        = Header;
+    int64_t self_body = 0;   /* cumulative generated tokens inside to=self for this turn */
+    bool    hdr_bad   = false;
+    uint8_t hdr_len   = 0;
+    char    hdr_buf[96] = {};
+
+    void reset() {
+        st        = Header;
+        self_body = 0;
+        hdr_bad   = false;
+        hdr_len   = 0;
+    }
+
+    void append_hdr(std::string_view piece) {
+        if (hdr_bad || piece.empty()) return;
+        if (piece.size() > sizeof(hdr_buf) - (size_t) hdr_len) {
+            hdr_bad = true;
+            return;
+        }
+        std::memcpy(hdr_buf + hdr_len, piece.data(), piece.size());
+        hdr_len = (uint8_t)((size_t) hdr_len + piece.size());
+    }
+
+    void start_from_prompt(const CastMuseChannelInfo& info, const std::vector<int32_t>& prompt) {
+        reset();
+        if (!info.valid() || prompt.empty()) return;
+
+        size_t anchor = 0;
+        for (size_t i = prompt.size(); i-- > 0;) {
+            const int32_t t = prompt[i];
+            if (t == info.eom_tok || (info.eot_tok >= 0 && t == info.eot_tok)) {
+                anchor = i + 1;
+                break;
+            }
+            if (info.start_tok >= 0 && t == info.start_tok) {
+                anchor = i;
+                break;
+            }
+        }
+
+        size_t msg_idx = prompt.size();
+        for (size_t i = anchor; i < prompt.size(); ++i) {
+            if (prompt[i] == info.msg_tok) {
+                msg_idx = i;
+                break;
+            }
+        }
+        if (msg_idx == prompt.size()) {
+            /* Replay any tokens after anchor so partial headers (`...<|start|>assistant to=self`,
+             * `...<|start|>assistant to=`, `...<|start|>user`) stay intact across the prompt
+             * boundary, resetting `hdr_buf` ONLY for a bare `<|start|>assistant` generation prompt. */
+            for (size_t i = anchor; i < prompt.size(); ++i) push(info, prompt[i]);
+            if (st == Header && !hdr_bad &&
+                cast_muse_is_bare_assistant_prefix(std::string_view(hdr_buf, hdr_len))) {
+                hdr_len = 0;
+            }
+            self_body = 0;
+            return;
+        }
+
+        for (size_t i = anchor; i <= msg_idx; ++i) push(info, prompt[i]);
+        self_body = 0;
+    }
+
+    void push(const CastMuseChannelInfo& info, int32_t tok) {
+        if (!info.valid()) return;
+        if (tok == info.eom_tok || (info.eot_tok >= 0 && tok == info.eot_tok)) {
+            st      = Header;
+            hdr_len = 0;
+            hdr_bad = false;
+            return;
+        }
+        if (info.start_tok >= 0 && tok == info.start_tok) {
+            if (st != Header || hdr_bad) {
+                st      = Header;
+                hdr_len = 0;
+                hdr_bad = false;
+            }
+            append_hdr("<|start|>");
+            return;
+        }
+        if (st == InSelf) {
+            ++self_body;
+            return;
+        }
+        if (st == InOther) return;
+
+        /* st == Header */
+        if (tok == info.msg_tok) {
+            if (!hdr_bad && cast_muse_header_is_self(std::string_view(hdr_buf, hdr_len)))
+                st = InSelf;
+            else
+                st = InOther;
+            hdr_len = 0;
+            hdr_bad = false;
+            return;
+        }
+        if (!hdr_bad) {
+            const auto it = info.header_pieces.find(tok);
+            if (it != info.header_pieces.end())
+                append_hdr(it->second);
+            else
+                hdr_bad = true;
+        }
+    }
+
+    bool in_self() const { return st == InSelf; }
+};
+
+/* Plan Stage-2 `think_exit` actions across `n_pos = 1 + n_spec` rows for Muse Glimmer 1.5.
+ * Activates strictly inside `to=self<|message|>`, ramps additive logit bias on `<|eom|>`,
+ * deterministically forces `<|eom|>` at full progress (`progress >= 1.0`), and immediately stops
+ * biasing once `<|eom|>` is emitted so `to=user` / `to=commentary` / `to=<tool>` stay untouched. */
+inline bool cast_think_exit_plan_rows_muse(const CastThinkExitConfig& cfg,
+                                           const CastMuseChannelInfo& info,
+                                           const std::vector<int32_t>& prompt,
+                                           const std::vector<int32_t>& output,
+                                           float pid_u, float gate_u_max, int64_t req_max_tokens,
+                                           int32_t first_row, int n_pos,
+                                           const int32_t* draft, int n_draft,
+                                           const int32_t* draft_parent, bool spec_is_tree,
+                                           std::vector<CastThinkExitRowAction>* out_actions,
+                                           bool* out_base_in_self = nullptr,
+                                           int64_t* out_base_self_body = nullptr,
+                                           CastMuseChannelState::State* out_base_state = nullptr) {
+    if (out_base_in_self) *out_base_in_self = false;
+    if (out_base_self_body) *out_base_self_body = 0;
+    if (out_base_state) *out_base_state = CastMuseChannelState::Header;
+    if (!cfg.enabled || !info.valid() || n_pos <= 0) return false;
+
+    CastMuseChannelState base;
+    base.start_from_prompt(info, prompt);
+    for (int32_t tok : output) base.push(info, tok);
+    if (out_base_in_self) *out_base_in_self = base.in_self();
+    if (out_base_self_body) *out_base_self_body = base.self_body;
+    if (out_base_state) *out_base_state = base.st;
+
+    bool any_active = false;
+    std::vector<int32_t> deep_chain;
+    for (int k = 0; k < n_pos; ++k) {
+        CastMuseChannelState cur = base;
+        int dk = 0;
+        if (k > 0 && draft && n_draft > 0) {
+            if (spec_is_tree && draft_parent) {
+                int32_t chain[64];
+                int cl = 0;
+                int node = k;
+                deep_chain.clear();
+                while (node > 0 && node <= n_draft) {
+                    if (cl < 64 && deep_chain.empty()) {
+                        chain[cl++] = draft[node - 1];
+                    } else {
+                        if (deep_chain.empty()) deep_chain.assign(chain, chain + cl);
+                        deep_chain.push_back(draft[node - 1]);
+                        if ((int) deep_chain.size() > n_draft) break; /* cycle guard */
+                    }
+                    const int pnode = draft_parent[node - 1];
+                    node = (pnode < 0 || pnode >= node) ? node - 1 : pnode;
+                }
+                if (deep_chain.empty()) {
+                    for (int ci = cl - 1; ci >= 0; --ci) cur.push(info, chain[ci]);
+                    dk = cl;
+                } else {
+                    for (size_t ci = deep_chain.size(); ci-- > 0;) cur.push(info, deep_chain[ci]);
+                    dk = (int) deep_chain.size();
+                }
+            } else {
+                const int lim = std::min(k, n_draft);
+                for (int di = 0; di < lim; ++di) cur.push(info, draft[di]);
+                dk = lim;
+            }
+        }
+
+        if (!cur.in_self()) continue;
+
+        const int64_t t_think = cur.self_body;
+        const int64_t t_gen   = (int64_t) output.size() + (int64_t) dk;
+        float progress = 0.0f;
+        const float boost = cast_think_exit_boost(cfg, true, t_think, pid_u, gate_u_max,
+                                                  t_gen, req_max_tokens, &progress);
+        if (boost > 0.0f) {
+            any_active = true;
+            const bool full_force = (progress >= 1.0f - 1e-6f);
+            if (out_actions) {
+                out_actions->push_back(CastThinkExitRowAction{
+                    first_row + k, info.eom_tok,
+                    full_force ? 0.0f : boost, full_force });
+            }
+        }
+    }
+    return any_active;
 }
 
 /* One rank's contiguous GPU allocation for CAST tables:

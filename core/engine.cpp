@@ -1946,11 +1946,15 @@ int Engine::prepare_release(const RadBatch* b) {
 int Engine::issue_ahead(const RadBatch** out) {
     *out = nullptr;
     if (!pipelining_) return RAD_OK;
-    /* Commit-only CAST PID token gates and Stage-2 </think> exit read committed state after
-     * sched_.commit(res). Opt-in Guard-2 fence tracking only skips issue-ahead on non-tree steps
-     * that actually carry an active, unsuppressed CAST sequence (leaving non-CAST, Guard-1 tool
-     * traffic, and legacy bundles at full pipelining). */
+    /* Commit-only CAST PID token gates and Stage-2 </think> / Muse <|eom|> exit read committed
+     * state after sched_.commit(res) + think_exit_commit_step(). Note issue_ahead() only issues
+     * kIssueModel (never stage_think_exit_rows()), and still bails whenever think_exit_any_active_,
+     * think_exit_pending_, or think_exit_force_pos_ is active so commit/force-close settle strictly
+     * before advancing speculative drafts. Opt-in Guard-2 fence tracking only skips issue-ahead on
+     * non-tree steps that actually carry an active, unsuppressed CAST sequence (leaving non-CAST,
+     * Guard-1 tool traffic, and legacy bundles at full pipelining). */
     if (cvec_.has_cast_gates() || cvec_.has_think_exit() ||
+        think_exit_any_active_ || !think_exit_pending_.empty() || !think_exit_force_pos_.empty() ||
         (mguard_.loaded() && !mguard_gpu_active_) ||
         loop_breaker_any_active_) return RAD_OK;
     if (softshield_.loaded() && softshield_tap_rt_[kSoftShieldTapRtBound] != 0) {
@@ -3212,30 +3216,160 @@ void Engine::softshield_commit_step(const StepPlan& plan, const StepOut& so,
     }
 }
 
-/* Stage-2 Zero-KV `</think>` sampler logit-bias / deterministic force-close exit: computes
- * per-row boosts and deterministic single-/multi-token close overrides from strictly committed
- * (in_think, t_think, pid_u, force_pos) while ranks are parked. Disabled by default -> immediate
- * return with zero overhead. */
+bool Engine::effective_effort_think_cap_enabled() const {
+#ifdef RAD_OMNI_ONLY
+    return cfg_.hats_effort_think_cap &&
+           (cfg_.omni_defaults || cfg_.given.count("--hats-effort-think-cap") > 0);
+#else
+    return false;
+#endif
+}
+
+/* Stage-2 Zero-KV `</think>` / Muse `<|eom|>` sampler logit-bias / deterministic force-close exit:
+ * computes per-row boosts and deterministic single-/multi-token close overrides from strictly
+ * committed (in_think, t_think, pid_u, force_pos) while ranks are parked. Disabled by default when
+ * neither `.hats` think_exit nor the reasoning_effort cap applies -> immediate return with zero
+ * overhead. */
 void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
     think_exit_rows_.clear();
     think_exit_forced_.clear();
     think_exit_pending_.clear();
-    if (!cvec_.has_think_exit() || so.n_rows <= 0) return;
+    const bool effort_cap_on = effective_effort_think_cap_enabled();
+    if ((!cvec_.has_think_exit() && !effort_cap_on) || score_only_ || embedding_) {
+        think_exit_any_active_ = false;
+        return;
+    }
+    if (so.n_rows <= 0) {
+        /* Keep pipelining paused across chunked-prefill steps when any sequence is mid-force-close
+         * so a subsequent step cannot clobber single-buffered `think_exit_pending_`. */
+        if (think_exit_force_pos_.empty()) think_exit_any_active_ = false;
+        return;
+    }
+    think_exit_any_active_ = !think_exit_force_pos_.empty();
+
+    const int64_t max_model_len = cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train;
+    /* Account for 1-deep pipelining + worst-case speculative verify window across 2 in-flight
+     * steps + current step's speculative rows (`3 * RAD_SCHED_MAX_SPEC + 16`). */
+    const int64_t pipe_lead = 3 * (int64_t) RAD_SCHED_MAX_SPEC + 16;
 
     std::vector<CastThinkExitRowAction> actions;
     for (size_t i = 0; i < plan.e.size(); ++i) {
         const StepEntry& e = plan.e[i];
         if (!e.produces_token || i >= so.first_row.size() || so.first_row[i] < 0) continue;
         const Request* r = e.req;
-        if (!r || !r->use_cast) continue;
+        if (!r) continue;
+
+        const int32_t eff_cap =
+            (effort_cap_on && !r->cvec_explicit_off)
+                ? cast_resolve_effort_think_cap(r->reasoning_effort, r->reasoning_effort_explicit,
+                                                r->max_tokens_explicit, max_model_len, true)
+                : 0;
 
         /* Per-request reasoning_effort & HATS Phase 2 turn-context resolution: resolves
-         * think_exit_by_effort[effort] -> base cast.think_exit, then applies optional turn-adaptive
-         * diag / routine overrides (0 overhead & 100% bit-exact when unset). */
-        const CastThinkExitConfig& base_cfg = cvec_.think_exit_for_effort(r->reasoning_effort);
-        if (!base_cfg.enabled) continue;
+         * think_exit_by_effort[effort] -> base cast.think_exit, applies optional turn-adaptive
+         * diag / routine overrides, then applies `eff_cap` as an upper bound (or builds a
+         * standalone effort-only config when no `.hats` think_exit is active). */
+        bool has_base = false;
+        const CastThinkExitConfig* base_ptr = nullptr;
         const char* te_bucket = "default";
-        const CastThinkExitConfig cfg = base_cfg.resolved_for_turn_ctx(r->cast_turn_ctx, &te_bucket);
+        CastThinkExitConfig cfg{};
+        if (r->use_cast && cvec_.has_think_exit()) {
+            const CastThinkExitConfig& base_cfg = cvec_.think_exit_for_effort(r->reasoning_effort);
+            if (base_cfg.enabled) {
+                base_ptr = &base_cfg;
+                cfg = base_cfg.resolved_for_turn_ctx(r->cast_turn_ctx, &te_bucket);
+                has_base = true;
+            }
+        }
+        if (has_base) {
+            if (eff_cap > 0) cfg = cast_think_exit_apply_effort_cap(cfg, eff_cap);
+        } else if (eff_cap > 0) {
+            cfg = cast_think_exit_make_effort_only_config(eff_cap);
+        } else {
+            continue;
+        }
+        if (!cfg.enabled) continue;
+
+        const float gate_u_max =
+            (has_base && cfg.pid_gate_index >= 0 &&
+             (size_t) cfg.pid_gate_index < cvec_.cast_gates.size())
+                ? cvec_.cast_gates[(size_t) cfg.pid_gate_index].u_max
+                : 1.0f;
+        float pid_u = 0.0f;
+        const bool guard1_suppressed =
+            r->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools;
+        if (has_base && !guard1_suppressed && cfg.pid_gate_index >= 0 && e.card >= 0 &&
+            e.card < kCastMaxSeqSlots && !cast_pid_last_u_.empty() &&
+            cast_pid_card_seq_[(size_t) e.card] == e.seq) {
+            const size_t u_idx = (size_t)(e.card * kCastMaxTokenGates + cfg.pid_gate_index);
+            if (u_idx < cast_pid_last_u_.size()) pid_u = cast_pid_last_u_[u_idx];
+        }
+
+        auto near_exit_ceiling = [&](bool in_think, int64_t t_think, bool may_enter_soon) -> bool {
+            if (!in_think && !may_enter_soon) return false;
+            if (cfg.max_think_tokens > 0 && t_think + pipe_lead >= (int64_t) cfg.max_think_tokens)
+                return true;
+            if (cfg.reserve_output_tokens > 0 &&
+                (int64_t) r->max_tokens > (int64_t) cfg.reserve_output_tokens) {
+                const int64_t rstart = std::max<int64_t>(
+                    0, (int64_t) r->max_tokens - (int64_t) cfg.reserve_output_tokens -
+                           (int64_t) std::max<int32_t>(1, cfg.ramp_tokens));
+                if ((int64_t) r->output.size() + pipe_lead >= rstart) return true;
+            }
+            return false;
+        };
+
+        const int n_pos = 1 + std::max<int>(0, e.n_spec);
+        actions.clear();
+
+        /* Muse Glimmer 1.5 (`RAD_CHAT_ARGS_MUSE`): strict channel-aware `to=self` -> `<|eom|>`
+         * tracking so `<|eom|>` is ONLY biased inside `to=self<|message|>` and NEVER inside
+         * `to=user`, `to=commentary`, or `to=<tool>` ATEM channels. Muse models NEVER fall back to
+         * channel-blind `cast_think_exit_plan_rows()` (if channel info is unavailable or a bundle
+         * specifies an incompatible close token, skip think_exit safely instead). */
+        if (is_muse_chat_fmt_ || muse_think_channel_.valid()) {
+            const bool muse_cfg_ok =
+                muse_think_channel_.valid() &&
+                (meta_.n_vocab <= 0 || muse_think_channel_.eom_tok < meta_.n_vocab) &&
+                (cfg.think_close_len == 0 ||
+                 (cfg.think_close_len == 1 && cfg.think_close_seq[0] == muse_think_channel_.eom_tok)) &&
+                (cfg.think_close_token < 0 || cfg.think_close_token == muse_think_channel_.eom_tok);
+            if (!muse_cfg_ok) continue;
+
+            bool base_in_self = false;
+            int64_t base_self_body = 0;
+            CastMuseChannelState::State base_state = CastMuseChannelState::Header;
+            const bool active = cast_think_exit_plan_rows_muse(
+                cfg, muse_think_channel_, r->prompt, r->output, pid_u, gate_u_max,
+                (int64_t) r->max_tokens, so.first_row[i], n_pos, e.draft, (int) e.n_draft,
+                e.draft_parent, plan.spec_is_tree, &actions, &base_in_self, &base_self_body,
+                &base_state);
+            /* Pause pipelining inside `InSelf` or `Header` (handles same-turn re-entry) when
+             * approaching the exit ceiling, while keeping `InOther` (`to=user` answer) pipelined. */
+            if (active || near_exit_ceiling(base_in_self, base_self_body,
+                                            base_state == CastMuseChannelState::Header))
+                think_exit_any_active_ = true;
+            if (active && base_ptr && base_ptr->has_turn_adaptive()) {
+                static const bool te_trace = []() {
+                    const char* ev = std::getenv("RADIANCE_CAST_TRACE");
+                    return ev && *ev && std::strcmp(ev, "0") != 0;
+                }();
+                if (te_trace) {
+                    RAD_INFO("cast trace: think_exit muse adaptive seq=%llu ctx=0x%x bucket=%s "
+                             "max_think=%d reserve=%d min_think=%d",
+                             (unsigned long long) e.seq, (unsigned) r->cast_turn_ctx, te_bucket,
+                             (int) cfg.max_think_tokens, (int) cfg.reserve_output_tokens,
+                             (int) cfg.min_think_tokens);
+                }
+            }
+            for (const CastThinkExitRowAction& act : actions) {
+                if (act.force)
+                    think_exit_forced_.push_back(Sampler::ForcedRow{ act.row, act.tok });
+                else if (act.boost > 0.0f)
+                    think_exit_rows_.push_back(ThinkExitRow{ act.row, act.tok, act.boost });
+            }
+            continue;
+        }
 
         ReasoningSpan def_span = think_exit_default_span_;
         if (!def_span.has_close_seq() && think_exit_default_tok_ >= 0) {
@@ -3246,36 +3380,27 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
             cast_think_exit_resolve_span(cfg, r->sp.reasoning, def_span, meta_.n_vocab);
         if (!span.has_close_seq()) continue;
 
-        const float gate_u_max =
-            (cfg.pid_gate_index >= 0 && (size_t) cfg.pid_gate_index < cvec_.cast_gates.size())
-                ? cvec_.cast_gates[(size_t) cfg.pid_gate_index].u_max
-                : 1.0f;
-        float pid_u = 0.0f;
-        const bool guard1_suppressed =
-            r->cast_suppress_steer && cast_cfg_.suppress_steer_on_tools;
-        if (!guard1_suppressed && cfg.pid_gate_index >= 0 && e.card >= 0 &&
-            e.card < kCastMaxSeqSlots && !cast_pid_last_u_.empty() &&
-            cast_pid_card_seq_[(size_t) e.card] == e.seq) {
-            const size_t u_idx = (size_t)(e.card * kCastMaxTokenGates + cfg.pid_gate_index);
-            if (u_idx < cast_pid_last_u_.size()) pid_u = cast_pid_last_u_[u_idx];
-        }
-
         uint8_t prev_fp = 0;
         if (span.effective_close_len() > 1) {
             const auto fit = think_exit_force_pos_.find(e.seq);
             if (fit != think_exit_force_pos_.end()) prev_fp = fit->second;
         }
 
-        actions.clear();
         uint8_t base_matched = 0;
         uint64_t full_force_mask = 0;
         ReasoningCount base_rc{};
-        const int n_pos = 1 + std::max<int>(0, e.n_spec);
         const bool active = cast_think_exit_plan_rows(
             cfg, span, r->prompt, r->output, prev_fp, pid_u, gate_u_max, (int64_t) r->max_tokens,
             so.first_row[i], n_pos, e.draft, (int) e.n_draft, e.draft_parent, plan.spec_is_tree,
             &actions, &base_matched, &full_force_mask, &base_rc);
-        if (active && base_cfg.has_turn_adaptive()) {
+        const bool base_in_think =
+            (base_rc.st == ReasoningCount::Think) ||
+            (base_rc.st == ReasoningCount::Lead && r->output.empty() && span.starts_open);
+        if (active || prev_fp > 0 ||
+            near_exit_ceiling(base_in_think, base_rc.body, base_rc.st == ReasoningCount::Lead)) {
+            think_exit_any_active_ = true;
+        }
+        if (active && base_ptr && base_ptr->has_turn_adaptive()) {
             static const bool te_trace = []() {
                 const char* ev = std::getenv("RADIANCE_CAST_TRACE");
                 return ev && *ev && std::strcmp(ev, "0") != 0;

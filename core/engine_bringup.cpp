@@ -2654,6 +2654,11 @@ int Engine::declare() {
             return RAD_E_INVAL;
         }
     }
+    think_exit_default_tok_  = -1;
+    think_exit_default_span_ = ReasoningSpan{};
+    is_muse_chat_fmt_        = false;
+    muse_think_channel_      = CastMuseChannelInfo{};
+    think_exit_any_active_   = false;
     if (cvec_.loaded()) {
         cvec_views_.assign(ranks_.size(), RadControlVector{});
         cast_devs_.assign(ranks_.size(), CastDevice{});
@@ -2778,7 +2783,9 @@ int Engine::declare() {
                     think_exit_default_tok_ = think_exit_default_span_.effective_close_tok(0);
                 if (think_exit_default_span_.has_close_seq()) {
                     cfg.default_reasoning = think_exit_default_span_;
-                    if (cvec_.has_think_exit() && think_exit_default_span_.effective_close_len() > 1) {
+                    const bool is_muse_fmt = (dfmt && dfmt->args_form == RAD_CHAT_ARGS_MUSE);
+                    if (cvec_.has_think_exit() && !is_muse_fmt &&
+                        think_exit_default_span_.effective_close_len() > 1) {
                         std::string seqs;
                         for (int i = 0; i < think_exit_default_span_.effective_close_len(); ++i) {
                             if (i > 0) seqs += ",";
@@ -3121,6 +3128,63 @@ int Engine::declare() {
                 for (auto& s : softshield_states_) s.reset();
                 softshield_step_snap_.reserve((size_t) std::max<int64_t>(1, cfg_.effective_slot_seqs()));
             }
+        }
+    }
+
+    /* Resolve Muse Glimmer 1.5 channel-aware `to=self` -> `<|eom|>` think_exit info unconditionally
+     * whenever the model uses Muse framing (plugin `RAD_CHAT_ARGS_MUSE`, `<|eom|>` closer, or
+     * template-detected Muse) so Muse NEVER falls through to channel-blind `think_exit` regardless
+     * of `.hats` or `--hats-effort-think-cap` state. For non-Muse models, resolve a standalone
+     * default reasoning span when no CAST .hats populated one and effort caps are enabled. */
+    if (vocab_) {
+        const RadChatFormat* dfmt = rad_tools_chat_format(plugins_, meta_);
+        std::string open_tag;
+        std::string close_tag;
+        bool is_muse = (dfmt && dfmt->args_form == RAD_CHAT_ARGS_MUSE);
+        if (dfmt) {
+            if (dfmt->reasoning_open && *dfmt->reasoning_open)
+                open_tag = dfmt->reasoning_open;
+            if (dfmt->reasoning_close && *dfmt->reasoning_close)
+                close_tag = dfmt->reasoning_close;
+            if (close_tag == "<|eom|>") is_muse = true;
+        }
+        if (!is_muse && (open_tag.empty() || close_tag.empty()) && !vocab_->chat_template().empty()) {
+            ChatFormat tf{};
+            std::string tr, tw;
+            const std::string bos = vocab_->bos() >= 0 ? vocab_->text(vocab_->bos()) : "";
+            const std::string eos = vocab_->eos() >= 0 ? vocab_->text(vocab_->eos()) : "";
+            if (chat_format_from_template(vocab_->chat_template(), bos, eos, &tf, &tr, &tw) == RAD_OK) {
+                if (tf.muse() || tf.reasoning_close == "<|eom|>") {
+                    is_muse = true;
+                } else {
+                    if (open_tag.empty() && !tf.reasoning_open.empty()) open_tag = tf.reasoning_open;
+                    if (close_tag.empty() && !tf.reasoning_close.empty()) close_tag = tf.reasoning_close;
+                }
+            }
+        }
+        is_muse_chat_fmt_ = is_muse;
+        if (is_muse_chat_fmt_) {
+            if (cast_build_muse_channel_info(vocab_, &muse_think_channel_)) {
+                RAD_INFO("think_exit: Muse Glimmer channel-aware to=self -> <|eom|> (%d) "
+                         "tracking ready (%zu header pieces)",
+                         (int) muse_think_channel_.eom_tok,
+                         muse_think_channel_.header_pieces.size());
+            } else {
+                RAD_WARN("think_exit: Muse Glimmer format detected but <|eom|>/<|message|> tokens "
+                         "could not be resolved; channel-blind think_exit disabled for safety");
+            }
+        } else if (!think_exit_default_span_.has_close_seq() &&
+                   effective_effort_think_cap_enabled()) {
+            if (!close_tag.empty()) {
+                if (open_tag.empty()) open_tag = "<think>";
+                cast_resolve_think_sequences(vocab_, open_tag, close_tag, &think_exit_default_span_);
+            } else if (vocab_->find("<think>") >= 0 && vocab_->find("</think>") >= 0 &&
+                       vocab_->type(vocab_->find("<think>")) == RAD_TT_CONTROL &&
+                       vocab_->type(vocab_->find("</think>")) == RAD_TT_CONTROL) {
+                cast_resolve_think_sequences(vocab_, "<think>", "</think>", &think_exit_default_span_);
+            }
+            if (think_exit_default_tok_ < 0 && think_exit_default_span_.effective_close_len() == 1)
+                think_exit_default_tok_ = think_exit_default_span_.effective_close_tok(0);
         }
     }
 

@@ -1243,6 +1243,15 @@ struct Request {
     /* Effective reasoning effort (e.g. "low", "medium", "high", "xhigh") for per-effort
      * Stage-2 zero-KV </think> exit resolution (empty => base think_exit). */
     std::string          reasoning_effort;
+    /* True when the API client explicitly supplied reasoning_effort (or reasoning.effort /
+     * chat_template_kwargs.reasoning_effort). */
+    bool                 reasoning_effort_explicit = false;
+    /* True when the caller explicitly supplied a positive max_tokens (default true for direct
+     * Engine::submit() callers; Server overrides from OaiRequest::max_tokens_explicit). */
+    bool                 max_tokens_explicit       = true;
+    /* True when the API client explicitly disabled control vectors ("control_vector": false),
+     * preserving 100% stock parity on A/B checks. */
+    bool                 cvec_explicit_off         = false;
     std::vector<int32_t> prompt;
     std::vector<int32_t> output;
     SamplingParams       sp;
@@ -2203,6 +2212,9 @@ struct Config {
     int32_t hats_think_exit_routine_max     = -1;
     int32_t hats_think_exit_diag_reserve    = -1;
     int32_t hats_think_exit_routine_reserve = -1;
+    /* Default reasoning_effort-mapped thinking cap clamped to max_model_len / 2
+     * (--hats-effort-think-cap on|off|1|0, default on when omni_defaults is on). */
+    bool    hats_effort_think_cap           = true;
 #endif
     /* plugin-options: from the YAML file (docs/GUIDE.md): the server-wide level with this model's
      * laid over it, unchecked until the plugins are known (plugin/options.h). Empty from the

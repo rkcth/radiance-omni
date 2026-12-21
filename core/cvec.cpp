@@ -5387,6 +5387,97 @@ bool cast_resolve_think_sequences(const std::shared_ptr<const Vocab>& vocab,
     return out_span->has_close_seq();
 }
 
+bool cast_build_muse_channel_info(const std::shared_ptr<const Vocab>& vocab,
+                                  CastMuseChannelInfo* out) {
+    if (!out) return false;
+    *out = CastMuseChannelInfo{};
+    if (!vocab || !vocab->ready() || vocab->n_tokens() <= 0) return false;
+
+    const int32_t eom_tok = vocab->find("<|eom|>");
+    const int32_t msg_tok = vocab->find("<|message|>");
+    if (eom_tok < 0 || msg_tok < 0) return false;
+
+    out->eom_tok   = eom_tok;
+    out->msg_tok   = msg_tok;
+    out->start_tok = vocab->find("<|start|>");
+    out->eot_tok   = vocab->find("<|eot|>");
+    if (out->eot_tok < 0 && vocab->eot() >= 0 && vocab->eot() != eom_tok &&
+        vocab->eot() != msg_tok && vocab->eot() != out->start_tok) {
+        out->eot_tok = vocab->eot();
+    }
+
+    Tokenizer tok;
+    const bool tok_ok = (tok.init(vocab) == RAD_OK);
+
+    auto is_hdr_char = [](unsigned char c) -> bool {
+        switch (c) {
+            case ' ': case '\t': case '\r': case '\n':
+            case 'a': case 's': case 'i': case 't': case 'n':
+            case 'o': case '=': case 'e': case 'l': case 'f':
+                return true;
+            default:
+                return false;
+        }
+    };
+    auto may_decode_to_hdr = [&](const std::string& raw) -> bool {
+        if (raw.empty() || raw.size() > 48) return false;
+        for (unsigned char c : raw) {
+            if (c >= 0x80u) continue; /* ByteLevel/Metaspace whitespace markers */
+            if (is_hdr_char(c)) continue;
+            /* Allow SPM <0xNN> byte-fallback tokens (upper- and lowercase hex) through to tok.decode(). */
+            if (c == '<' || c == '>' || c == 'x' || c == 'X' ||
+                (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'))
+                continue;
+            return false;
+        }
+        return true;
+    };
+
+    static constexpr std::string_view kCanon = "assistant to=self";
+    const int32_t n_tok = vocab->n_tokens();
+    std::vector<int32_t> one(1);
+    for (int32_t id = 0; id < n_tok; ++id) {
+        if (id == out->eom_tok || id == out->msg_tok ||
+            id == out->start_tok || id == out->eot_tok)
+            continue;
+        if (vocab->type(id) == RAD_TT_CONTROL) continue;
+        const std::string& raw = vocab->text(id);
+        if (!may_decode_to_hdr(raw)) continue;
+
+        one[0] = id;
+        std::string piece = tok_ok ? tok.decode(one, false) : raw;
+        if (piece.empty() || piece.size() > 24) continue;
+        bool ok_chars = true;
+        for (unsigned char c : piece) {
+            if (!is_hdr_char(c)) { ok_chars = false; break; }
+        }
+        if (!ok_chars) continue;
+
+        size_t lo = 0, hi = piece.size();
+        while (lo < hi && (piece[lo] == ' ' || piece[lo] == '\t' ||
+                           piece[lo] == '\r' || piece[lo] == '\n')) ++lo;
+        while (hi > lo && (piece[hi - 1] == ' ' || piece[hi - 1] == '\t' ||
+                           piece[hi - 1] == '\r' || piece[hi - 1] == '\n')) --hi;
+        if (lo < hi) {
+            std::string core;
+            core.reserve(hi - lo);
+            bool valid_core = true;
+            for (size_t k = lo; k < hi; ++k) {
+                const char ch = piece[k];
+                if (ch == '\r' || ch == '\n') { valid_core = false; break; }
+                if (ch == ' ' || ch == '\t') {
+                    if (core.empty() || core.back() != ' ') core.push_back(' ');
+                } else {
+                    core.push_back(ch);
+                }
+            }
+            if (!valid_core || kCanon.find(core) == std::string_view::npos) continue;
+        }
+        out->header_pieces.emplace(id, std::move(piece));
+    }
+    return out->valid();
+}
+
 std::shared_ptr<CastFenceVocab> cast_build_fence_vocab(const std::shared_ptr<const Vocab>& vocab) {
     if (!vocab || !vocab->ready() || vocab->n_tokens() <= 0) return nullptr;
     Tokenizer tok;

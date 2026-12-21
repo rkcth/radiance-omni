@@ -6,6 +6,7 @@
   - Wave 2: `feat/v301-upstream-wave2-abi52-nemochonk` (branched off Wave 1 @ `c6a58430`, **ABI `52u`**)
   - EXL3 / KTQ (AMD RDNA4 + NVIDIA Blackwell `sm_120`): `feat/v301-exl3-amd-and-blackwell` (branched off Wave 2 @ `c265c266`, **ABI `52u`**)
   - Muse Glimmer 1.5 Tier-1 Flagship (AMD RDNA4 + NVIDIA Blackwell `sm_120`): `feat/v301-muse15-tier1-amd-and-blackwell` (branched off `feat/v301-exl3-amd-and-blackwell` @ `cd34f0d1`, **ABI `52u`**)
+  - Default `reasoning_effort` Half-Context Thinking Cap & Muse Glimmer 1.5 `<|eom|>` `think_exit`: `feat/v301-think-exit-effort-cap-muse` (branched off `feat/v301-muse15-tier1-amd-and-blackwell` @ `e3f827d5`, **ABI `52u`**)
 - **Upstream Audited Source:** `StillDeadcode/radiance` `v2.9.0` (`acd90986`) → `v2.11.0` (`127f1647`) + mandatory post-`v2.11.0` `#1501` hotfix
 - **Plugin ABI:** **Bumped `50u → 52u` (`RAD_ABI_VERSION == 52u`)** in Wave 2, strictly append-only across `RadArchProbe` (`200 B`), `RadBatch` (`560 B`), and `RadGeneratorDecl` (`536 B`), preserving 100% of Omni ABI extensions (`sample_logit_bias`, `npack`, `mguard`, `softshield`, `RadControlVector`, `RadFilterBatch`, `RadCpuTail`, `RAD_STATE_DTYPE_SR_BIT`, `rad_batch_out_ids_identity`, `rad_ngram_layer_resolved`) with full Blackwell `libbw` ABI-52 schema/param parity (`rad-schemas`: **392 shared ops, 0 disagree** across `libref`, `libavx`, `spechub`, `libr4d`, `bw_schema_probe`; `bw_selftest --cpu-dry-run`: **299/299 PASS** under Release & ASan+UBSan+LSan).
 - **Preserved Omni Protections:** Omni `0bb2b086` (`hc_role_wait` / `nd_chain <= 64u` in `libr4d/r4d_hc_bf16.hip`) untouched (**0 diff lines**); `--checkpoint-dir`, shipped `data/vectors/`, sparse signed `sample_logit_bias`, `omni-defaults`, `HATS`/`CAST v3`, `npack v1`, `mguard v2`, `coproc`, Omni `depth_greedy_` speculative gating, and cross-request multimodal `EncoderCache` + bidirectional vision prefix-rewind all preserved intact.
@@ -178,7 +179,34 @@
 
 ---
 
-## 5. Upstream Items Intentionally Skipped or Rejected (`DANGER` / Regressions)
+## 5. Standalone Omni `v3.0.1` Engine Features (`OMNI-ONLY — DO NOT UPSTREAM`)
+
+### 5.1 Default `reasoning_effort`-Mapped Thinking Cap (Clamped at Half Context `max_model_len / 2`)
+
+- **Implementation (`core/rad_core.h`, `core/cvec.h`, `core/config.cpp`, `core/server/oai.{h,cpp}`, `core/server/server.cpp`, `core/engine.{h,cpp}`, `core/engine_bringup.cpp`):**
+  - Maps `reasoning_effort` (case-insensitive) to a smooth Stage-2 `think_exit` ceiling strictly clamped to `max_model_len / 2`:
+    - `"minimal"` → `1024`, `"low"` → `2048`, `"medium"` → `8192`, `"high"` (or omitted `max_tokens`) → `16384`, `"xhigh"` / `"max"` → `32768`, `"none"` / `"off"` → `0` (unchanged; respects template / `no_think`).
+    - Strictly guards tiny contexts (`max_model_len < 2` → `0`; `ramp_tokens` scaled via `std::clamp(eff_cap / 4, 1, 256)` so force-close completes cleanly inside small test contexts).
+  - Tracks explicit `max_tokens` (`max_tokens_explicit`) and explicit `reasoning_effort` (`reasoning_effort_explicit`) across `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` (including `reasoning.effort`, `chat_template_kwargs.reasoning_effort`, and `reasoning_effort_map` off-word targets).
+  - Applies `eff_cap = min(effort_think_cap, max_model_len / 2)` as an upper bound when `reasoning_effort` is explicitly sent OR when `max_tokens` is omitted (or `-1`), working cleanly both **with** `.hats` (tightening `min_think_tokens` if `eff_cap < min_think_tokens` while keeping tighter `.hats` ceilings intact) and **without** `.hats` (standalone smooth `think_exit` path with dynamic pipelining pause `pipe_lead = 3 * RAD_SCHED_MAX_SPEC + 16` only near exit, keeping normal decode and post-exit answer generation 100% pipelined).
+  - **Zero benchmark & stock parity drift:** `max_tokens=16384, max_model_len=32768, reserve_output_tokens=2048` with omitted/`high`/`xhigh` effort stays **100% bit-identical** (`existing_ceiling = 14336 < 16384`); explicit `"control_vector": false` (`Request::cvec_explicit_off`) preserves 100% stock A/B parity.
+  - **CLI/YAML Escape Hatch:** `--hats-effort-think-cap on|off|true|false|1|0` (and YAML `hats-effort-think-cap: false`; also disabled by `--no-omni-defaults` unless explicitly re-enabled).
+
+### 5.2 Muse Glimmer 1.5 `<|eom|>` Channel-Aware `think_exit` Support
+
+- **Implementation (`core/cvec.{h,cpp}`, `core/engine.{h,cpp}`, `core/engine_bringup.cpp`):**
+  - Adds `CastMuseChannelInfo` / `cast_build_muse_channel_info()` / `CastMuseChannelState` / `cast_think_exit_plan_rows_muse()` targeting Muse Glimmer 1.5's exact `<|eom|>` control token (`200007`, verified directly from `Muse-Glimmer-1.5-30B-IQ8R.rad` alongside `<|eot|>=200008`, `<|start|>=200022`, `<|message|>=200023`).
+  - Activates `think_exit` **strictly inside `to=self<|message|>`** (matching `chatparse.cpp::muse_parse_header` 1:1 across arbitrary BPE splits such as `Ġto`+`=self`, `to`+`=`+`self`, chunked chars, repeated `<|start|>assistant`, and partial prompt-boundary headers), smoothly biases and force-closes `<|eom|>`, and flips `in_self = false` immediately upon `<|eom|>` / `<|eot|>` so `to=user`, `to=commentary`, and `to=<tool>` ATEM calls are **never** prematurely truncated.
+  - Multi-turn & same-turn re-entry safe: resets cleanly to `self_body = 0` on every new turn, stays loop-proof across same-turn `to=self` re-entries, keeps `InOther` (`to=user`) pipelined, never falls back to channel-blind `cast_think_exit_plan_rows()` on Muse models, and preserves Qwen (`</think>`), Gemma 4 (`<|channel>`/`<channel|>`), and NemoChonk (`[THINK]`/`[/THINK]`) `think_exit` behavior **100% bit-exact**.
+
+### 5.3 Verification & Dual Clean-Context Sign-Off (100% CPU-Only, `$0.00` Cloud Spend, ZERO Claude Calls)
+
+- **Unit Tests (`tests/think_exit_effort_muse_test.cpp` + existing suites):** 12/12 suites **100% PASS** under **BOTH GCC 15.2 Release AND GCC 15.2 ASan+UBSan+LSan (`detect_leaks=1`, 0 leaks)**: `think_exit_effort_muse_test`, `cvec_test`, `hats_omni_test`, `hats_turn_context_test`, `think_close_parser_test`, `chatparse_muse_test`, `server_test`, `config_test`, `fleet_config_test`, `omni_defaults_test`, `sched_test`, and `abi_layout_test` (`RAD_ABI_VERSION == 52u`, `abi/` untouched).
+- **Dual Clean-Context Software Review:** **Neon XHigh** (`VERDICT: APPROVE`, 0 P0 / 0 P1 / 0 P2 after 3 rounds) + **Amazon Ergo 1.0** (`VERDICT: APPROVE`, 0 P0 / 0 P1 across all 3 production shards).
+
+---
+
+## 6. Upstream Items Intentionally Skipped or Rejected (`DANGER` / Regressions)
 
 - **Rejected / Skipped:**
   - Upstream `libr4d/r4d_hc_bf16.hip` (`hc_role_wait` / `lds_barrier` — strictly inferior to Omni `0bb2b086`, kept at **0 diff lines**), `R2` (`vram_budget.cpp` / `kv.cpp` 32-token context collapse), `A1`–`A6` (`lds_barrier()` WGP L0 cache bugs, `@Code000` `block_context`/`kv_only_last_chunk`), `#1469` (unfixed QFN mid-depth draft regression), `#1506` (idle prefix reset), and deletions of `--checkpoint-dir` / `data/vectors/`.
