@@ -4,6 +4,10 @@
 
 > **Release `v3.0.0`:** **Radiance Omni `v3.0.0`** brings plug-and-play `.omni` bundles with **Two Built-In Modes (`auto` & `auto_uncensored`)**, HATS/CAST + `think_exit` reasoning optimization, smart zero-config defaults (`T=0.6` Qwen coding defaults + lossless disk PLE via `io_uring`), and the bundled 5-bundle offline knowledge & coprocessor tool suite (`omni_5`) — all built directly on top of upstream **`StillDeadcode/radiance`** (`v2.7.0` + `v2.8.0` parity) with warm gratitude and full attribution to Deadcode and the Radiance community. See **[`docs/RELEASE_NOTES_v3.0.0.md`](docs/RELEASE_NOTES_v3.0.0.md)** and [`NOTICE`](NOTICE).
 
+> **Quick Install (Prebuilt Docker Containers — No Compiling Required):**
+> - **AMD GPUs (RX 9000 / RX 7000 / Strix Halo) & CPU:** **[`docs/INSTALL_AMD_DOCKER.md`](docs/INSTALL_AMD_DOCKER.md)**
+> - **NVIDIA Blackwell GPUs (RTX 5060 Ti / 5070 Ti / 5080 / 5090 / RTX PRO 6000):** **[`docs/INSTALL_NVIDIA_DOCKER.md`](docs/INSTALL_NVIDIA_DOCKER.md)**
+
 Its HTTP and WebSocket API serves OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic-compatible (`/v1/messages`), reranking/metrics (`/v1/rerank`, `/metrics`, `/tokenize`), and legacy completion (`/completion`, `/infill`, `/props`) endpoints. Architectures, kernel libraries, and quantisers are `.so` plugins using a stable C ABI (ABI 49, [`docs/PLUGIN.md`](docs/PLUGIN.md)).
 
 ---
@@ -307,6 +311,8 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 | [`docs/RELEASE_NOTES_v3.0.0.md`](docs/RELEASE_NOTES_v3.0.0.md) | `v3.0.0` release notes: QualityBench `N=1,324`, two built-in `.omni` modes (`auto` & `auto_uncensored`), 5-bundle offline KB, RDNA4 fixes, and attribution |
 | [`docs/RELEASE_NOTES_v2.9.0.md`](docs/RELEASE_NOTES_v2.9.0.md) | `v2.9.0` release notes with upstream `v2.7.0`/`v2.8.0` attribution, inline Omni fixes, and skipped changes |
 | [`docs/MULTIMODEL.md`](docs/MULTIMODEL.md) | Multi-model fleet serving, parking/eviction, pools, hot reload |
+| [`docs/INSTALL_AMD_DOCKER.md`](docs/INSTALL_AMD_DOCKER.md) | Step-by-step beginner Docker install guide for AMD GPUs (RX 9000 / RX 7000 / Strix Halo) & CPU on Linux |
+| [`docs/INSTALL_NVIDIA_DOCKER.md`](docs/INSTALL_NVIDIA_DOCKER.md) | Step-by-step beginner Docker install guide for NVIDIA Blackwell GPUs (RTX 50-series / RTX PRO 6000) on Linux |
 | [`docs/DOCKER.md`](docs/DOCKER.md) | Docker image, compose files, `docker run` flags, custom builds |
 | [`docs/PREPARING_YOUR_RIG.md`](docs/PREPARING_YOUR_RIG.md) | Bare-metal setup guide for a multi-GPU AMD Linux host |
 | [`docs/TOOLS.md`](docs/TOOLS.md) | CLI tools (`rad-convert`, `rad-info`, `rad-kbench`, `rad-tune`, `rad-sidecar`, `rad-yaml`, etc.) and recipe syntax |
