@@ -803,7 +803,7 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
         !is_auto_cvec_alias(r.control_vector_name2) ||
         !is_auto_cvec_alias(r.control_vector_name3);
     const bool tools_neutral =
-        r.tools_present && !has_explicit_named_cvec &&
+        r.client_tools_present && !has_explicit_named_cvec &&
         deps_.control_vector.hats_tools_neutral &&
         deps_.control_vector.hats_tools_neutral();
     const uint8_t req_explicit_mask =
@@ -4038,12 +4038,12 @@ HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
         !is_auto_cvec_alias_ttc(r.control_vector_name2) ||
         !is_auto_cvec_alias_ttc(r.control_vector_name3);
     const bool tools_neutral_suppresses_route =
-        r.tools_present && !has_explicit_named_cvec &&
+        r.client_tools_present && !has_explicit_named_cvec &&
         deps_.control_vector.hats_tools_neutral &&
         deps_.control_vector.hats_tools_neutral();
     const bool guard1_suppresses_route =
         tools_neutral_suppresses_route ||
-        ((r.cast_suppress_steer || !r.sp.grammar.empty()) &&
+        ((r.cast_suppress_steer || (!r.sp.grammar.empty() && !r.tools_present)) &&
          (deps_.control_vector.cast_suppress_steer_on_tools &&
           deps_.control_vector.cast_suppress_steer_on_tools()));
     if (tr.active()) {

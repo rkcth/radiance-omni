@@ -636,6 +636,39 @@ TEST(client_tools_neutral_preserves_auto_refusal_and_mixed_batch_isolation) {
     CHECK(sched.submitted[5].use_cast);
     CHECK(sched.submitted[5].sp.use_control_vector);
 
+    /* Req 6: ONLY built-in omni_* proxy tools -> NOT neutralized so HATS CAST & per-route sampling
+     * remain live behind radiance-omni-proxy! */
+    const std::string body_omni_only_tools = R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "write a poem"}],
+        "tools": [
+            {"type": "function", "function": {"name": "omni_math", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "omni_lua", "parameters": {"type": "object"}}}
+        ]
+    })";
+    auto resp6 = srv.router().call("POST", "/v1/chat/completions", body_omni_only_tools);
+    REQUIRE_EQ(resp6.status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)7);
+    CHECK(!sched.submitted[6].cast_tools_neutral);
+    CHECK(!sched.submitted[6].cast_suppress_steer);
+    CHECK(sched.submitted[6].use_cast);
+
+    /* Req 7: Mixed client tool + omni_* tool -> neutralized for CAST + T=0.6! */
+    const std::string body_mixed_tools = R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "check weather"}],
+        "tools": [
+            {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "omni_math", "parameters": {"type": "object"}}}
+        ]
+    })";
+    auto resp7 = srv.router().call("POST", "/v1/chat/completions", body_mixed_tools);
+    REQUIRE_EQ(resp7.status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)8);
+    CHECK(sched.submitted[7].cast_tools_neutral);
+    CHECK(sched.submitted[7].cast_suppress_steer);
+    CHECK_NEAR(sched.submitted[7].sp.temp, 0.6f, 1e-6f);
+
     /* B. Mixed-batch derivation verification (d_cast_on_rows + d_projection_on_rows_cond + KV salt):
      *    Seq 0: steered coding (card 0)
      *    Seq 1: steered prose with explicit top_k=50 (card 1)

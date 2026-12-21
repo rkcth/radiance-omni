@@ -174,6 +174,7 @@ struct OaiRequest {
     bool want_logprobs = false;
 
     bool tools_present = false;
+    bool client_tools_present = false; /* true when at least one non-`omni_*` caller tool is declared */
     /* OpenAI's deprecated functions API: the request sent `functions`, so the reply carries its
      * call as `function_call` (one at most) and ends in finish_reason "function_call". */
     bool legacy_functions = false;

@@ -3352,6 +3352,27 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         }
     }
     out->tools_present = !tools.empty();
+    /* OMNI-ONLY: distinguish caller/client tools from built-in `omni_*` proxy tools so
+     * `--hats-tools-neutral` and `suppress_steer_on_tools` protect client function calling
+     * without inadvertently disabling HATS CAST & per-route sampling behind `radiance-omni-proxy`. */
+    out->client_tools_present = false;
+    for (const json& t : tools) {
+        std::string tname;
+        if (t.is_object()) {
+            auto fit = t.find("function");
+            if (fit != t.end() && fit->is_object()) {
+                auto nit = fit->find("name");
+                if (nit != fit->end() && nit->is_string()) tname = nit->get<std::string>();
+            } else {
+                auto nit = t.find("name");
+                if (nit != t.end() && nit->is_string()) tname = nit->get<std::string>();
+            }
+        }
+        if (tname.rfind("omni_", 0) != 0) {
+            out->client_tools_present = true;
+            break;
+        }
+    }
 
     ChatRenderOptions opt;
     opt.quiet = lim.probe;
@@ -3593,9 +3614,10 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         if (any_user_msg) {
             out->mguard_prompt_flags = mg_scan.pack(/*from_user_turns=*/true);
         }
+        const bool user_grammar_or_schema = !opt.grammar.empty() || !opt.json_schema.empty() ||
+                                            (!out->sp.grammar.empty() && !out->tools_present);
         out->cast_suppress_steer =
-            out->tools_present || has_tool_history || !out->sp.grammar.empty() ||
-            !opt.grammar.empty() || !opt.json_schema.empty();
+            out->client_tools_present || has_tool_history || user_grammar_or_schema;
     }
 
     /* The format's end-of-turn markers join the caller's stop strings; both end generation with
