@@ -126,6 +126,8 @@ struct RouteSlot {
     /* Whether the drain has taken this bank. A bank recycled while this is false is an exact
      * count of one lost histogram. */
     bool       credited[kRouteBanks] = {};
+    /* Non-zero when every report into this bank came from a pure prefill pass. */
+    uint8_t    prefill[kRouteBanks]  = {};
     int        reported   = -1;      /* the last step this layer reported at all */
 };
 
@@ -400,6 +402,8 @@ public:
     int               last_histogram_step(int layer, int bank) const;
     /* Reports into that bank: 1 normally, n_spec for a draft head. See RouteSlot::reports. */
     int               last_histogram_reports(int layer, int bank) const;
+    /* True when every report into this bank came from a pure prefill pass. */
+    bool              last_histogram_prefill(int layer, int bank) const;
     /* Histograms the ring lost: banks recycled for a later step while still uncredited, i.e. the
      * ring is shallower than the host's run-ahead. Another pass of the same step reporting into
      * its bank is not a loss (it counts in `reports`). */

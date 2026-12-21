@@ -701,6 +701,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
         { "--prefix-cache-save", { "/c.pcs" } }, { "--prefix-cache-save-keep", {} },
+        { "--prefix-cache-media-skip", { "false" } },
         { "--prefill-model", { "pre" } },
         { "--handoff-pool-mib", { "512" } }, { "--handoff-p2p-mib", { "512" } },
         { "--handoff-min-tokens", { "2048" } },

@@ -494,25 +494,41 @@ TEST(qwen35_bf16_yarn_reaches_every_text_rotary_op) {
 }
 
 /* The LLaMA family reads rotary scaling through the same reader. Llama 3.1's `rope_type: llama3`
- * with factor 8, read as a bare factor, would be a linear position divide by 8, so it is refused
- * by name at declare. Linear stays linear and YaRN reaches the rope op. */
+ * (factor 8, low_freq_factor 1, high_freq_factor 4 over 8192, Meta's config) reaches every rope
+ * op as its four parameters, not as a bare factor (which would be a linear position divide by
+ * 8); longrope and dynamic are refused by name at declare. Linear stays linear and YaRN reaches
+ * the rope op. */
 TEST(llama_reads_its_rotary_scaling_by_type) {
     auto declare = [](const char* type, const char* factor, RadBuilder* b) {
         const char* keys[] = {"rope_scaling.rope_type", "rope_scaling.factor",
-                              "rope_scaling.original_max_position_embeddings"};
-        const char* vals[] = {type, factor, "8192"};
+                              "rope_scaling.original_max_position_embeddings",
+                              "rope_scaling.low_freq_factor", "rope_scaling.high_freq_factor"};
+        const char* vals[] = {type, factor, "8192", "1", "4"};
         RadModelMeta m{};
         m.arch_id = "llama"; m.name = "test-llama"; m.quant = "fp8_e4m3";
         m.n_layers = 2; m.n_embd = 1024; m.n_head = 8; m.n_head_kv = 2; m.head_dim = 128;
         m.n_ff = 2048; m.n_vocab = 32000; m.n_ctx_train = 8192;
         m.rms_eps = 1e-5f; m.rope_theta = 5e5f; m.rope_scale = 1.0f;
-        m.n_kv = type ? 3 : 0; m.kv_key = keys; m.kv_val = vals;
+        m.n_kv = type ? 5 : 0; m.kv_key = keys; m.kv_val = vals;
         RadBuildCtx c = build_ctx();
         return llama_fp8::declare(b, &m, &c);
     };
-    for (const char* refused : {"llama3", "longrope", "dynamic"}) {
+    for (const char* refused : {"longrope", "dynamic"}) {
         RadBuilder b;
         CHECK_EQ(declare(refused, "8", &b), RAD_E_UNSUPPORTED);
+    }
+    {
+        RadBuilder b;
+        CHECK_OK(declare("llama3", "8", &b));
+        CHECK(count_op(b, "rope") > 0);
+        for (const auto& op : b.ops) if (op.op == "rope") {
+            CHECK_EQ(pflt(&op, "scale"), 1.0);
+            CHECK_EQ(pflt(&op, "llama3_factor"), 8.0);
+            CHECK_EQ(pflt(&op, "llama3_low"), 1.0);
+            CHECK_EQ(pflt(&op, "llama3_high"), 4.0);
+            CHECK_EQ(pflt(&op, "llama3_orig"), 8192.0);
+            CHECK(!param(&op, "yarn_factor"));
+        }
     }
     {
         RadBuilder b;
@@ -14728,10 +14744,10 @@ struct ArchCases {
             qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);
         add("qwen4exp_fp8", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 1); return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0xd386649b73a44919ull);
+            qwen4exp_fp8::step, 3, {}, 0x69fc69bf1ca020fcull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, { "ar_hc_write" }, 0xa2ba494cde2b9ba4ull);
+            nullptr, 3, { "ar_hc_write" }, 0x459ec896f40bb9b1ull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
@@ -14743,7 +14759,7 @@ struct ArchCases {
                 auto c = q4_ctx(0, 1);
                 c.kv_dtype = RAD_BF16;
                 return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0xd386649b73a44919ull);
+            qwen4exp_fp8::step, 3, {}, 0x69fc69bf1ca020fcull);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
             lfm2_bf16::step, 0, {}, 0x5bce917918dbd478ull);
@@ -16207,11 +16223,11 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * front of q|gate, the indexer's keys behind the attention's launches and, at the verify,
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
-        { "qwen4exp_fp8", 1, 0, 0x7586d37b22aa8d16ull, 0xe8fdbc79af0d59aeull },
-        { "qwen4exp_fp8", 2, 0, 0xfb48e9af97c8529cull, 0xf505b72a8801d79full },
-        { "qwen4exp_fp8", 2, 1, 0x968946a023f2b1b7ull, 0x5231693b6774415dull },
-        { "qwen4exp_fp8", 4, 0, 0xd670a1ab9036ed16ull, 0xb38cd8a0a9d17837ull },
-        { "qwen4exp_fp8", 4, 3, 0x22507c0383fa5f40ull, 0xc1695ec53661c8bfull },
+        { "qwen4exp_fp8", 1, 0, 0x66581ca5af5121bbull, 0x8cd0950f663b280cull },
+        { "qwen4exp_fp8", 2, 0, 0x38046a9626cb6bbdull, 0xc2577371fa41bd95ull },
+        { "qwen4exp_fp8", 2, 1, 0x1c729a7f79f0219eull, 0x2b7f4091e8382557ull },
+        { "qwen4exp_fp8", 4, 0, 0xbf5ada6f94126e37ull, 0x5bdf5136a34efda9ull },
+        { "qwen4exp_fp8", 4, 3, 0x6e0f13f731261835ull, 0x7a913c36cade049dull },
         { "qwen35_fp8", 1, 0, 0x0f08ba5027cba71aull, 0x776be1540ef188c9ull },
         { "qwen35_fp8", 2, 1, 0xe7780f241685a18bull, 0x1c9f3c2b1c54cd56ull },
         { "qwen35moe_fp8", 1, 0, 0xb1e6173bd121dc2aull, 0x9dc60f26e39217efull },
@@ -18949,4 +18965,82 @@ TEST(moe_cpu_tail_rejects_mixed_i8_gate_up_and_trellis_down) {
         REQUIRE_EQ(raon1mini::declare(&b, &meta, &ctx), RAD_OK);
         CHECK(!raon1mini::models[0]->layers[1].moe.ct_ok);
     }
+}
+
+/* #1400: model_type mistral is the llama graph, with its sliding window refused by name when
+ * shorter than the declared context and accepted when it covers it or is absent. */
+TEST(llama_fp8_serves_model_type_mistral_within_its_sliding_window) {
+    RadBuildCtx ctx = build_ctx(0, 1);
+    MetaKV ll = llama_meta("");
+    MetaKV mi = llama_meta("");
+    mi.m.arch_id = "mistral";
+    RadBuilder a, b;
+    REQUIRE_EQ(llama_dense_fp8::declare(&a, ll.meta(), &ctx), RAD_OK);
+    REQUIRE_EQ(llama_dense_fp8::declare(&b, mi.meta(), &ctx), RAD_OK);
+    CHECK_EQ(join(op_names(a)), join(op_names(b)));
+    REQUIRE_EQ(a.weights.size(), b.weights.size());
+    for (size_t i = 0; i < a.weights.size(); ++i) CHECK_EQ(a.weights[i].name, b.weights[i].name);
+    mi.set("sliding_window", "4096");
+    RadBuilder c;
+    int rc = 0;
+    std::string err = stderr_of([&] { rc = llama_dense_fp8::declare(&c, mi.meta(), &ctx); });
+    CHECK_EQ(rc, RAD_E_UNSUPPORTED);
+    CHECK(err.find("sliding window of 4096 positions") != std::string::npos);
+    CHECK(err.find("--max-ctx 4096") != std::string::npos);
+    RadBuildCtx at_window = ctx;
+    at_window.max_ctx = 4096;
+    RadBuilder d;
+    CHECK_EQ(llama_dense_fp8::declare(&d, mi.meta(), &at_window), RAD_OK);
+    mi.set("sliding_window", "32768");
+    RadBuilder e;
+    CHECK_EQ(llama_dense_fp8::declare(&e, mi.meta(), &ctx), RAD_OK);
+    ll.set("sliding_window", "4096");
+    RadBuilder f;
+    CHECK_EQ(llama_dense_fp8::declare(&f, ll.meta(), &ctx), RAD_OK);
+}
+
+/* #1324 & #1388: mtp-draft-head-q2 controls whether qwen4exp_fp8 declares the 2-bit MTP draft
+ * head (`on`, `auto`, `off`), and #1388 normalises the MTP entry's wide hidden row flat
+ * (ngroup == 1, not hc). */
+TEST(qwen4exp_mtp_draft_head_q2_option) {
+    RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+    rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
+    REQUIRE(rad_enc_valid(&u2));
+
+    auto run_case = [&](int world, const char* opt_val, int draft_coupling,
+                        bool expect_q2, int expect_rc) {
+        RadModelMeta meta = qwen4exp_meta();
+        RadParam opt{};
+        opt.key  = "mtp-draft-head-q2";
+        opt.kind = RAD_P_STR;
+        opt.sval = opt_val;
+        if (opt_val) {
+            meta.options   = &opt;
+            meta.n_options = 1;
+        }
+        RadBuildCtx ctx = qwen4exp_ctx(/*rank=*/0, world, /*max_tok=*/64,
+                                       /*max_seqs=*/2, /*max_spec=*/3, /*max_ctx=*/4096);
+        ctx.draft_coupling = draft_coupling;
+        RadBuilder b;
+        b.encs = { { "draft_head", u2 } };
+        const int rc = qwen4exp_fp8::declare(&b, &meta, &ctx);
+        REQUIRE_EQ(rc, expect_rc);
+        if (rc != RAD_OK) return;
+        CHECK(find_b(b, "mtp_hout") != nullptr);
+        CHECK_EQ(find_b(b, "mtp_dlog") != nullptr, expect_q2);
+        CHECK_EQ(find_b(b, "mtp_didx") != nullptr, expect_q2);
+        /* Verify #1388: mtp_enter uses flat wide-row norm (ngroup == 1). */
+        const auto* mtp_enter = find_op(b, "mtp_enter");
+        REQUIRE(mtp_enter != nullptr);
+        CHECK_EQ(pint(mtp_enter, "ngroup"), 1);
+    };
+
+    run_case(3, nullptr, 0, true,  RAD_OK);             /* default ("on") keeps Q2 at tp=3 */
+    run_case(3, "on",    0, true,  RAD_OK);
+    run_case(3, "auto",  0, false, RAD_OK);             /* tp=3 unsharded skips Q2 under auto */
+    run_case(2, "auto",  0, true,  RAD_OK);             /* tp=2 sharded keeps Q2 under auto */
+    run_case(1, "auto",  0, true,  RAD_OK);             /* tp=1 keeps Q2 under auto */
+    run_case(1, "off",   0, false, RAD_OK);             /* off skips Q2 at tp=1 */
+    run_case(3, "auto",  1, false, RAD_E_UNSUPPORTED);  /* coupling refused cleanly */
+    run_case(1, "off",   1, false, RAD_E_UNSUPPORTED);
 }

@@ -241,6 +241,7 @@ set(RAD_TEST_CPU_BUDGET_tokenizer_test 20)  # the reference encoder over every c
 set(RAD_TEST_CPU_BUDGET_arch_test 15)  # every plugin's graph declared; ~10.8 s with the batched-tower case
 set(RAD_TEST_CPU_BUDGET_device_test 30)  # on a card, the paging and remap cases spin in stream waits: ~10 s; with no card (the image's test stage) they copy, write and compare on the host: 17-19 s
 set(RAD_TEST_CPU_BUDGET_glm5next_test 20)  # GLM-5.3-Flash's graphs and op schemas: ~4.8 s built by GCC 16, ~10.1 s by GCC 14 (the image's Ubuntu)
+set(RAD_TEST_CPU_BUDGET_declare_matrix_test 40)  # full 3-backend (libr4d/libr3d/libhalo) declare matrix (ABI-50 Wave 1 subset)
 
 # Binaries whose OpenMP team is busy for most of their run, so a parallel ctest counts them as a
 # team's worth of slots rather than one.
@@ -904,6 +905,25 @@ endif()
 
 if(TARGET dfly2_test)
   set_target_properties(dfly2_test PROPERTIES ENABLE_EXPORTS ON)
+endif()
+
+# declare_matrix_test loads real GPU kernel .so(s) (libr4d/libr3d/libhalo) + libgeneric + libref +
+# libquant + real architecture plugins into rad::Registry and verifies zero device-band misses
+# across authentic recipe encodings (IQR-V4, IQ8R, FP8, MXFP4, BF16) without needing a GPU.
+if(TARGET declare_matrix_test)
+  target_compile_definitions(declare_matrix_test PRIVATE
+    RAD_MATRIX_HOME="${RAD_PLUGIN_OUT}" RAD_MATRIX_RECIPES="${CMAKE_SOURCE_DIR}/data/recipes")
+  set_target_properties(declare_matrix_test PROPERTIES ENABLE_EXPORTS ON)
+  foreach(_dm_dep libref libquant libgeneric libr4d libr3d libhalo qwen4exp_fp8 qwen35_fp8
+                  qwen35_bf16 gemma4 gemma4_bf16 ernie55)
+    if(TARGET ${_dm_dep})
+      add_dependencies(declare_matrix_test ${_dm_dep})
+    endif()
+  endforeach()
+  set_tests_properties(declare_matrix_test PROPERTIES
+    LABELS "unit;fast"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 120)
 endif()
 
 # ================================================================== the device selftest

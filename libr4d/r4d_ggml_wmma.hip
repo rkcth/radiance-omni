@@ -104,7 +104,7 @@ constexpr uint64_t kGwIq2xxsGrid[256] = {
 };
 
 __device__ __forceinline__ unsigned swap16(unsigned v) {
-    return (unsigned)__builtin_amdgcn_permlanex16((int)v, (int)v, 0x76543210, (int)0xfedcba98, false, false);
+    return (unsigned)__builtin_amdgcn_permlanex16((int)v, (int)v, 0x76543210, (int)0xfedcba98, true, false);
 }
 /* IEEE half -> float exactly (subnormals, infinities, NaN payloads), as r4d_ds41_ggml's gg_h2f. */
 __device__ __forceinline__ float h2f(uint32_t h) {
@@ -441,7 +441,7 @@ __global__ __launch_bounds__(kGwDxMaxNb * 32) void iq2w_moe_dx_kernel(const uint
         long x_ld, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, int T, int ne,
         int top_k, int a_sorted, int AR, __hip_bfloat16* __restrict__ y, long y_ld, int N, int K) {
     if (CH::on) r4d_chain_wait();
-    __shared__ float s_dd[kGwDxMaxNb][8][16], s_db[kGwDxMaxNb][8][16], s_acc[KW][16];
+    __shared__ float s_dd[kGwDxMaxNb][8][32], s_db[kGwDxMaxNb][8][32], s_acc[KW][16];
     __shared__ unsigned s_has[kGwNe / 32];
     __shared__ int s_pass[kGwListMax];
     __shared__ int s_np;
@@ -531,7 +531,10 @@ __global__ __launch_bounds__(kGwDxMaxNb * 32) void iq2w_moe_dx_kernel(const uint
                 if (dead) a = v4f{0.f, 0.f, 0.f, 0.f};
                 dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, bf, s ? dd : zero);
             }
-            if (h == 0) { s_dd[wave][u][c] = dd[0]; s_db[wave][u][c] = db; }
+            /* Store unconditionally across all 32 lanes (reduction reads lanes 0..15) so the
+             * compiler cannot sink the WMMA above into a half-wave branch. */
+            s_dd[wave][u][lane] = dd[0];
+            s_db[wave][u][lane] = db;
         }
         __syncthreads();
         if ((int)threadIdx.x < KW * 16) {   /* partial w of column cc: blocks w, w + 8, unit by unit */

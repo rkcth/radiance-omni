@@ -167,14 +167,20 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
             if (blocks > 0 && layers > 0 && ks->slots > 0 && ks->slots < blocks) {
                 /* A list of the pass that just ended lands before the refill, not after it. */
                 stage_pipe_drain(c, st, /*sync_stream=*/false);
-                (void)rad_memset_async(ks->res, 0xff,
-                                       layers * blocks * (int64_t)sizeof(int32_t), c->stream());
-                (void)rad_memset_async(ks->slot_block, 0xff,
-                                       layers * ks->slots * (int64_t)sizeof(int32_t),
-                                       c->stream());
-                (void)rad_memset_async(ks->slot_state, 0,
-                                       layers * ks->slots * 2 * (int64_t)sizeof(int32_t),
-                                       c->stream());
+                const int r0 = rad_memset_async(ks->res, 0xff,
+                                                layers * blocks * (int64_t)sizeof(int32_t), c->stream());
+                const int r1 = rad_memset_async(ks->slot_block, 0xff,
+                                                layers * ks->slots * (int64_t)sizeof(int32_t),
+                                                c->stream());
+                const int r2 = rad_memset_async(ks->slot_state, 0,
+                                                layers * ks->slots * 2 * (int64_t)sizeof(int32_t),
+                                                c->stream());
+                if (r0 < 0 || r1 < 0 || r2 < 0) {
+                    RAD_ERR("kvstream: residency-map clear failed (res=%d slot_block=%d slot_state=%d)",
+                            r0, r1, r2);
+                    rad_step_fail(c, "kvstream: residency-map clear failed");
+                    return;
+                }
             }
         }
         /* The history one layer can read, up to the longest sequence's end, for the report. */

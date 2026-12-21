@@ -1765,6 +1765,9 @@ struct Config {
      * load instead of unlinking it (avoids losing a warm cache if the server crashes shortly after
      * restart; overwritten atomically on the next clean stop). Default off. */
     bool        prefix_cache_save_keep = false;
+    /* Skip the media encoder for rows a prefix-cache hit already covers. On by default; false
+     * always runs the encoder, for debugging a media/prefix-cache interaction. */
+    bool        prefix_cache_media_skip = true;
 
     /* Disaggregated prefill (docs/DISAGG.md): two engines of one model on disjoint cards. */
     int64_t     handoff_pool_mib = 0;

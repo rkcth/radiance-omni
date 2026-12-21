@@ -3828,10 +3828,11 @@ void Engine::probe_arena_levels() {
     const int64_t rows_min = cfg_.effective_slot_seqs() * per_seq;
     while (lo < rows_min) lo <<= 1;
     lo = std::max<int64_t>(lo, 256);
-    std::vector<int64_t> want;
-    for (int64_t R = lo; R < cfg_.max_tok; R *= 4) want.push_back(R);
     arena_span_rows_ = 0;
     const int64_t span_rows = cfg_.prefill_span > 1 ? prefill_shared_tok(cfg_) : 0;
+    const int64_t ladder_cap = span_rows > 0 ? std::min(span_rows, cfg_.max_tok) : cfg_.max_tok;
+    std::vector<int64_t> want;
+    for (int64_t R = lo; R < ladder_cap; R *= 4) want.push_back(R);
     if (span_rows >= lo && span_rows < cfg_.max_tok &&
         std::find(want.begin(), want.end(), span_rows) == want.end()) {
         want.push_back(span_rows);

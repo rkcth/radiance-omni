@@ -198,6 +198,9 @@ static const Flag g_flags[] = {
     { "--prefix-cache-save-keep", nullptr, "keep the verified --prefix-cache-save FILE on disk after\n"
     "                                    loading instead of unlinking it, so a post-restart crash does\n"
     "                                    not lose the warm cache (overwritten on next clean stop)" },
+    { "--prefix-cache-media-skip", "BOOL", "true (default): a request whose media rows a prefix-cache hit\n"
+    "                                    already covers skips the encoder; false always encodes\n"
+    "                                    the media (for debugging)" },
     { "--prefill-model",      "NAME",   "disaggregated prefill: prompts of this model are computed by\n"
     "                                    the model NAME (the same container on other cards) and\n"
     "                                    generated from here, so a long prompt never holds up\n"
@@ -1284,6 +1287,17 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--prefix-cache-ttl"))      { if (!num(0, INT32_MAX, &c->prefix_cache_ttl)) return RAD_E_INVAL; }
         else if (S("--prefix-cache-save"))     { if (!(v = need(i))) return RAD_E_INVAL; c->prefix_cache_save = v; }
         else if (S("--prefix-cache-save-keep")) c->prefix_cache_save_keep = true;
+        else if (S("--prefix-cache-media-skip")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "true" || lo == "on" || lo == "1" || lo == "yes")  c->prefix_cache_media_skip = true;
+            else if (lo == "false" || lo == "off" || lo == "0" || lo == "no") c->prefix_cache_media_skip = false;
+            else {
+                RAD_ERR("--prefix-cache-media-skip takes true/false or on/off -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
         else if (S("--prefill-model"))         { if (!(v = need(i))) return RAD_E_INVAL; c->prefill_model = v; }
         else if (S("--handoff-pool-mib"))      { if (!num(0, INT32_MAX, &c->handoff_pool_mib)) return RAD_E_INVAL; }
         else if (S("--handoff-p2p-mib"))       { if (!num(0, INT32_MAX, &c->handoff_p2p_mib)) return RAD_E_INVAL; }
@@ -2715,6 +2729,7 @@ const ShowRow kShow[] = {
           return c.prefix_cache_ttl ? num(c.prefix_cache_ttl) + " s" : std::string("0 (never)"); } },
     { "--prefix-cache-save",  [](const Config& c) { return or_none(c.prefix_cache_save, "off"); } },
     { "--prefix-cache-save-keep", [](const Config& c) { return onoff(c.prefix_cache_save_keep); } },
+    { "--prefix-cache-media-skip", [](const Config& c) { return std::string(c.prefix_cache_media_skip ? "true" : "false"); } },
     { "--prefill-model",      [](const Config& c) { return or_none(c.prefill_model, "(none)"); } },
     { "--handoff-pool-mib",   [](const Config& c) {
           return c.handoff_pool_mib ? num(c.handoff_pool_mib) : std::string("0 (off)"); } },

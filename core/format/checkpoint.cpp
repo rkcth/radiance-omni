@@ -405,7 +405,7 @@ std::string quant_descriptor(const MetaOwn& m) {
     return q;
 }
 
-int meta_from_gguf(GgufFile& g, MetaOwn* out) {
+int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>& parts) {
     if (!g.get_str("general.architecture", &out->arch)) {
         RAD_ERR("the GGUF has no general.architecture, so no architecture plugin can be chosen");
         return RAD_E_FORMAT;
@@ -424,6 +424,11 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
     auto gf = [&](const char* suffix, double dflt) -> double {
         double v = 0;
         return g.get_f64(a + "." + suffix, &v) ? v : dflt;
+    };
+    auto tensor = [&](std::string_view name) -> const GgufTensor* {
+        const GgufTensor* t = g.tensor(name);
+        for (size_t i = 0; !t && i < parts.size(); ++i) t = parts[i]->tensor(name);
+        return t;
     };
 
     RadModelMeta& m = out->m;
@@ -486,7 +491,7 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
     if (a == "hy_v3") {
         /* GGUF keeps reserved vocabulary rows beyond the tokenizer string array. The model matrices
          * are authoritative for the row count (Hy-Memory has 120832 rows and 120818 strings). */
-        const GgufTensor* emb = g.tensor("token_embd.weight");
+        const GgufTensor* emb = tensor("token_embd.weight");
         if (emb && emb->n_dims >= 2) m.n_vocab = emb->ne[1];
 
         int64_t gating = 0, norm = 0;
@@ -496,15 +501,15 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         g.get_f64("hy_v3.expert_weights_scale", &route_scale);
         const int64_t expert_width = gi("expert_feed_forward_length", 0);
         const int64_t shared_width = gi("expert_shared_feed_forward_length", 0);
-        out->kv("qk_norm", g.tensor("blk.0.attn_q_norm.weight") &&
-                             g.tensor("blk.0.attn_k_norm.weight") ? "1" : "0");
+        out->kv("qk_norm", tensor("blk.0.attn_q_norm.weight") &&
+                             tensor("blk.0.attn_k_norm.weight") ? "1" : "0");
         out->kv("moe_router_use_sigmoid", gating == 2 ? "1" : "0");
-        out->kv("moe_router_enable_expert_bias", g.tensor("blk.1.exp_probs_b") ? "1" : "0");
+        out->kv("moe_router_enable_expert_bias", tensor("blk.1.exp_probs_b") ? "1" : "0");
         out->kv("enable_moe_fp32_combine", shared_width > 0 ? "1" : "0");
         out->kv("route_norm", norm ? "1" : "0");
         out->kv("router_scaling_factor", fmt("%.17g", route_scale));
-        out->kv("first_k_dense_replace", g.tensor("blk.0.ffn_gate.weight") &&
-                                           g.tensor("blk.1.ffn_gate_inp.weight") ? "1" : "0");
+        out->kv("first_k_dense_replace", tensor("blk.0.ffn_gate.weight") &&
+                                           tensor("blk.1.ffn_gate_inp.weight") ? "1" : "0");
         out->kv("num_shared_experts", shared_width > 0 ? "1" : "0");
         out->kv("expert_hidden_dim", fmt("%lld", (long long)expert_width));
         out->kv("moe_intermediate_size", fmt("%lld", (long long)(2 * expert_width)));
@@ -606,7 +611,7 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         out->kv("qwen4exp.make_ngram_vocab_size_divisible_by", fmt("%lld", (long long)ngram_div));
         if (ngram_base > 0)
             out->kv("qwen4exp.ngram_vocab_size_base", fmt("%lld", (long long)ngram_base));
-        if (const GgufTensor* table = g.tensor("per_layer_token_embd.weight");
+        if (const GgufTensor* table = tensor("per_layer_token_embd.weight");
             table && table->n_dims >= 2 && table->ne[1] % ngram_div != 0) {
             RAD_ERR("per_layer_token_embd.weight has %lld rows, not a multiple of the PLE "
                     "divisor %lld", (long long)table->ne[1], (long long)ngram_div);
@@ -743,26 +748,148 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
 
 /* ================================================================== the checkpoint */
 
-int Checkpoint::open_gguf(const std::string& path) {
-    RAD_TRY(gguf_.open(path.c_str()));
-    kind_ = Gguf;
-    for (const GgufTensor& t : gguf_.tensors()) {
+int Checkpoint::add_gguf_tensors(const GgufFile& g) {
+    for (const GgufTensor& t : g.tensors()) {
+        /* One file lists a name once (GgufFile refuses it twice); a split's parts must too. */
+        if (index_.count(t.name)) {
+            const GgufFile* had = &gguf_;
+            for (const auto& p : gguf_parts_)
+                if (p.get() != &g && p->tensor(t.name)) had = p.get();
+            RAD_ERR("%s: '%s' is also in %s; a tensor of a GGUF split is in one part",
+                    g.path().c_str(), t.name.c_str(), had->path().c_str());
+            return RAD_E_FORMAT;
+        }
         SrcTensor s;
         s.name  = t.name;
         s.ggml  = t.ggml_type;
         s.rad_dtype = gguf_to_rad_dtype(t.ggml_type);
         /* GGUF is fastest-first; everything from here on is row-major. */
         for (int d = (int)t.n_dims - 1; d >= 0; --d) s.shape.push_back(t.ne[d]);
-        s.data  = gguf_.tensor_data(t);
+        s.data  = g.tensor_data(t);
         s.bytes = (int64_t)t.bytes;
         if (!s.data) {
-            RAD_ERR("%s: '%s' has no readable extent", path.c_str(), t.name.c_str());
+            RAD_ERR("%s: '%s' has no readable extent", g.path().c_str(), t.name.c_str());
             return RAD_E_FORMAT;
         }
         index_.emplace(s.name, tensors_.size());
         tensors_.push_back(std::move(s));
     }
-    RAD_TRY(meta_from_gguf(gguf_, &meta_));
+    return RAD_OK;
+}
+
+/* gguf-split writes a model as <prefix>-00001-of-0000M.gguf .. <prefix>-0000M-of-0000M.gguf: the
+ * first part holds every metadata key, and each part states split.no (from 0), split.count (M)
+ * and split.tensors.count (the tensors of all parts) and holds some of the tensors (the first part
+ * may hold none). Given the first part, the others are opened beside it by name and their tensors
+ * join the namespace, so open_gguf's metadata and layouts see the whole model. A part other than
+ * the first named, a missing part, a part whose split keys disagree with the first's, a tensor in
+ * two parts and a total other than split.tensors.count are refused. A file whose split.count is
+ * absent or below 2 is read alone, as before. */
+int Checkpoint::open_gguf_parts(const std::string& path) {
+    int64_t count = 0, no = -1, total = -1;
+    if (!gguf_.get_i64("split.count", &count) || count <= 1) return RAD_OK;
+    if (count > 65535) {
+        RAD_ERR("%s: split.count %lld exceeds maximum supported split count (65535)",
+                path.c_str(), (long long)count);
+        return RAD_E_FORMAT;
+    }
+    if (!gguf_.get_i64("split.no", &no) || no < 0 || no >= count ||
+        !gguf_.get_i64("split.tensors.count", &total) || total < 0) {
+        RAD_ERR("%s: split.count %lld without valid split.no (0..%lld) and split.tensors.count; "
+                "a GGUF split's parts state all three", path.c_str(), (long long)count,
+                (long long)(count - 1));
+        return RAD_E_FORMAT;
+    }
+    auto suffix = [&](int64_t part) {
+        return fmt("-%05lld-of-%05lld.gguf", (long long)part, (long long)count);
+    };
+    const std::string mine = suffix(no + 1);
+    const bool named = path.ends_with(mine);
+    const std::string prefix = named ? path.substr(0, path.size() - mine.size()) : "";
+    if (no != 0) {
+        const std::string first = named ? prefix + suffix(1) : "*" + suffix(1);
+        RAD_ERR("%s is part %lld of a %lld-part GGUF split; give its first part, %s, and the "
+                "others are read beside it", path.c_str(), (long long)(no + 1), (long long)count,
+                first.c_str());
+        return RAD_E_INVAL;
+    }
+    if (!named) {
+        RAD_ERR("%s is the first part of a %lld-part GGUF split, but its name does not end in %s, "
+                "so its other parts cannot be found", path.c_str(), (long long)count,
+                mine.c_str());
+        return RAD_E_INVAL;
+    }
+    const size_t base_tensors = tensors_.size();
+    auto rollback_parts = [&]() {
+        while (tensors_.size() > base_tensors) {
+            index_.erase(tensors_.back().name);
+            tensors_.pop_back();
+        }
+        gguf_parts_.clear();
+    };
+    size_t n = gguf_.tensors().size();
+    std::string parts = fmt("%s (%zu)", std::filesystem::path(path).filename().c_str(), n);
+    for (int64_t i = 1; i < count; ++i) {
+        const std::string p = prefix + suffix(i + 1);
+        std::error_code ec;
+        if (!std::filesystem::exists(p, ec)) {
+            RAD_ERR("%s: part %lld of this %lld-part GGUF split, %s, is missing", path.c_str(),
+                    (long long)(i + 1), (long long)count, p.c_str());
+            rollback_parts();
+            return RAD_E_NOTFOUND;
+        }
+        gguf_parts_.push_back(std::make_unique<GgufFile>());
+        GgufFile& g = *gguf_parts_.back();
+        if (const int rc = g.open(p.c_str()); rc < 0) {
+            rollback_parts();
+            return rc;
+        }
+        int64_t g_no = -1, g_count = -1, g_total = -1;
+        const bool have_all = g.get_i64("split.no", &g_no) &&
+                              g.get_i64("split.count", &g_count) &&
+                              g.get_i64("split.tensors.count", &g_total);
+        if (!have_all || g_no != i || g_count != count || g_total != total) {
+            RAD_ERR("%s: split.no %lld, split.count %lld and split.tensors.count %lld, but as part "
+                    "%lld of %s's split it should state %lld, %lld and %lld", p.c_str(),
+                    (long long)g_no, (long long)g_count, (long long)g_total, (long long)(i + 1),
+                    path.c_str(), (long long)i, (long long)count, (long long)total);
+            rollback_parts();
+            return RAD_E_FORMAT;
+        }
+        std::string other;
+        size_t n_other = 0;
+        for (const GgufKV& kv : g.kv())
+            if (!kv.key.starts_with("split.")) other += (n_other++ ? ", " : "") + kv.key;
+        if (n_other)
+            RAD_INFO("%s: %zu key(s) besides split.* are not read (the first part's are): %s",
+                     p.c_str(), n_other, other.c_str());
+        if (const int rc = add_gguf_tensors(g); rc < 0) {
+            rollback_parts();
+            return rc;
+        }
+        n += g.tensors().size();
+        parts += fmt(", %s (%zu)", std::filesystem::path(p).filename().c_str(),
+                     g.tensors().size());
+    }
+    if ((int64_t)n != total) {
+        RAD_ERR("%s: split.tensors.count is %lld, but the %lld parts of its GGUF split hold %zu "
+                "tensors", path.c_str(), (long long)total, (long long)count, n);
+        rollback_parts();
+        return RAD_E_FORMAT;
+    }
+    RAD_INFO("%s: a %lld-part GGUF split, read as one checkpoint of %zu tensors: %s",
+             path.c_str(), (long long)count, n, parts.c_str());
+    return RAD_OK;
+}
+
+int Checkpoint::open_gguf(const std::string& path) {
+    RAD_TRY(gguf_.open(path.c_str()));
+    kind_ = Gguf;
+    RAD_TRY(add_gguf_tensors(gguf_));
+    RAD_TRY(open_gguf_parts(path));
+    std::vector<const GgufFile*> parts;
+    for (const auto& p : gguf_parts_) parts.push_back(p.get());
+    RAD_TRY(meta_from_gguf(gguf_, &meta_, parts));
     if (meta_.arch == "bailinghybrid") RAD_TRY(bailingmoe3_layouts());
     if (meta_.arch == "qwen4exp") RAD_TRY(qwen4exp_layouts());
     return RAD_OK;

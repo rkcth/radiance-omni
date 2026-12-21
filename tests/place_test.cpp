@@ -6318,4 +6318,37 @@ TEST(mapped_tier_misfits_fail_plan_and_survive_expert_fill) {
     }
 }
 
+/* #1349: Pure prefill histograms update routing telemetry (routed, routed_resident, stream_bytes)
+ * without decaying or crediting decode heat, so a long cold prefill does not wash out hot decode
+ * experts. */
+TEST(heat_pure_prefill_updates_telemetry_without_decaying_decode_heat) {
+    HeatFixture hf;
+    HeatEngine h;
+    HeatParams hp;
+    hp.decay = 0.5f;
+    CHECK_OK(h.init(hf.plan, hp));
+    CHECK(h.enabled());
+
+    const int32_t hot = hf.unit_of_expert(7);
+    const int32_t cold = hf.unit_of_expert(6);
+    REQUIRE(hot >= 0 && cold >= 0);
+
+    std::vector<int32_t> dec(8, 0);
+    dec[7] = 10;
+    h.observe(0, dec.data(), (int32_t)dec.size(), 1.0f, /*prefill=*/false);
+    const float hot_before = h.heat(hot);
+    const float cold_before = h.heat(cold);
+    const uint64_t routed_before = h.stats().routed;
+    CHECK(hot_before > 0.0f);
+    CHECK_EQ(cold_before, 0.0f);
+
+    /* Pure prefill routes heavily to expert 6: telemetry advances, heat values stay untouched. */
+    std::vector<int32_t> pf(8, 0);
+    pf[6] = 100;
+    h.observe(0, pf.data(), (int32_t)pf.size(), 1.0f, /*prefill=*/true);
+    CHECK_EQ(h.heat(hot), hot_before);
+    CHECK_EQ(h.heat(cold), cold_before);
+    CHECK(h.stats().routed > routed_before);
+}
+
 RAD_TEST_MAIN()

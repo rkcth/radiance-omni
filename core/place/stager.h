@@ -332,6 +332,7 @@ private:
     std::map<int32_t, int32_t> pass_last_;   /* by draft_pass: the last op such a pass issued */
     int64_t  whole_rows_ = 0;
     bool     whole_ = false;                 /* this pass reads every layer whole (whole_rows) */
+    bool     deposit_ = true;                /* allow file-tier pool deposits (off on pure prefill) */
 
     bool will_issue(int32_t li) const;
     /* Whether layer `li` is read with counts, at its own trigger; otherwise it is read whole,

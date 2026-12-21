@@ -327,6 +327,9 @@ public:
      * group's resolve latched overflow, so their selection tables no longer address the pool
      * (docs/KV-STREAMING.md §3.4). */
     int      fail_prefilling(const char* why);
+    /* Fail every live request that owns `item` (an oversized or unencodable media item), without
+     * taking down the engine or unrelated requests. */
+    int      fail_media_item(const mm::Item* item, int status, const char* why);
     /* Whether the request is still admitted and Running, read under the lock. */
     bool     running(uint64_t id) const;
     /* What the step just committed left for `seq`, copied by commit under the lock. False when
@@ -921,6 +924,10 @@ private:
     /* --draft-suffix: the suffix proposal for `s`'s next step, over its committed history, into
      * `out` (RAD_SCHED_MAX_SPEC entries). Returns its length, 0 for none. */
     int suffix_propose(SchedReq& s, int32_t* out, int* match = nullptr);
+    /* The rows one sequence's chain verify may carry: 1 + RAD_SCHED_MAX_SPEC, or fewer when a
+     * gated-delta-net op keeps its state under the anchor form, whose replay records hold
+     * rad_gdn_anchor_tmax rows (abi/rad_gdn_anchor.h). Set by init() from the program's ops. */
+    int verify_rows_ = RAD_SCHED_MAX_SPEC + 1;
     /* The same lookup into `out` rather than s.draft, the match counted up to `match_cap`; never the
      * oracle's ids. For the hybrid, which must not touch a head's published proposal until it
      * takes the lookup's. */

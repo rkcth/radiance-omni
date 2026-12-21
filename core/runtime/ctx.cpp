@@ -470,6 +470,7 @@ int Ctx::bind_ops() {
             if (all_host) dom = RAD_DOMAIN_HOST;
         }
         op_domain_[i].store((uint8_t)dom, std::memory_order_relaxed);
+        if (oi.optional_declined || oi.lora_declined) continue;
 
         if (dom == RAD_DOMAIN_HOST) {
             int s = check_domain((rad_op)i, RAD_DOMAIN_HOST);
@@ -727,7 +728,10 @@ int Ctx::route_report_impl(int layer, const RadRouting* r, bool copy) {
                 if (layer < route_lo_) route_lo_ = layer;
                 if (layer > route_hi_) route_hi_ = layer;
             }
+            const uint8_t pf =
+                (batch_ && batch_->phase == RAD_PHASE_PREFILL && batch_->n_tok > 0) ? 1u : 0u;
             s.reports[bank] = again ? s.reports[bank] + 1 : 1;
+            s.prefill[bank] = again ? (uint8_t)(s.prefill[bank] & pf) : pf;
             s.step[bank] = step;
 
             /* RADIANCE_DEBUG_ROUTING=<layer>: prints that layer's histogram for the first steps.
@@ -817,6 +821,12 @@ int Ctx::last_histogram_reports(int layer, int bank) const {
     if (layer < 0 || (size_t)layer >= route_.size()) return 0;
     if (bank < 0 || bank >= kRouteBanks) return 0;
     return route_[(size_t)layer].reports[bank];
+}
+
+bool Ctx::last_histogram_prefill(int layer, int bank) const {
+    if (layer < 0 || (size_t)layer >= route_.size()) return false;
+    if (bank < 0 || bank >= kRouteBanks) return false;
+    return route_[(size_t)layer].prefill[bank] != 0;
 }
 
 const RadRouting* Ctx::last_routing(int layer) const {

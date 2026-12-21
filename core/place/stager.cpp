@@ -481,6 +481,7 @@ bool FileStager::begin_pass(const RadBatch* b) {
     pass_kind_ = b->draft_pass;
     last_issued_ = -1;
     whole_ = whole_rows_ > 0 && b->n_tok >= whole_rows_;
+    deposit_ = !(b->phase == RAD_PHASE_PREFILL && b->n_tok > 0);
     return true;
 }
 
@@ -532,7 +533,7 @@ int FileStager::start(int32_t li, RadStream s, bool* resync) {
     holds_[b] = li;
     *resync = true;
     RAD_TRY(mover_->stage_file_units(L.units, buf_[b], cap_, free_rec_[b] ? free_[b] : nullptr,
-                                     done_[b], &rd_[b], ecnt, n_expert, protect, 3));
+                                     done_[b], &rd_[b], ecnt, n_expert, protect, 3, deposit_));
     pending_[b] = rd_[b].copied;
     return RAD_OK;
 }
@@ -557,7 +558,7 @@ int FileStager::top_up(int32_t li, RadStream s, bool* resync) {
                                  cur_ >= 0 ? layers_[(size_t)cur_].layer : -1 };
     *resync = true;
     const int rc = mover_->stage_file_units(again_, buf_[b], cap_, nullptr, done_[b], &rd_[b],
-                                            ecnt, n_expert, protect, 3);
+                                            ecnt, n_expert, protect, 3, deposit_);
     if (rc < 0) {
         rd_[b].skipped.swap(again_);
         again_.clear();

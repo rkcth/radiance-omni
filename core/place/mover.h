@@ -727,7 +727,8 @@ public:
     int   stage_file_units(const std::vector<int32_t>& units, char* dst, int64_t cap,
                            RadEvent after, RadEvent done, FileRead* rd,
                            const int32_t* ecnt = nullptr, int32_t n_expert = 0,
-                           const int32_t* protect = nullptr, int n_protect = 0);
+                           const int32_t* protect = nullptr, int n_protect = 0,
+                           bool allow_deposit = true);
     char* file_buffer(int i) const {
         return (file_vram_ && (i == 0 || i == 1)) ? file_vram_ + i * file_buf_bytes_ : nullptr;
     }

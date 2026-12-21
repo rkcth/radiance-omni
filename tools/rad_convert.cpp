@@ -1535,6 +1535,37 @@ int main(int argc, char** argv) {
     int64_t n_moved = 0, moved_bytes = 0;
     /* Written past the end of an --in-place container from another --reuse container's planes. */
     int64_t n_from_other = 0, other_bytes = 0;
+    /* Whether `a` and `b` are written as the same bytes: the same checkpoint tensors read the same
+     * way into the same encoding, kept as they are or cast (which reads nothing but the values).
+     * A tied output head and the embedding table are: the head reads the table. A quantiser that
+     * may read the name (a Hessian, an imatrix row) is never taken as giving the same bytes. */
+    auto same_bytes = [](const Logical& a, const Logical& b) {
+        const CkptWeight &x = a.src, &y = b.src;
+        if (a.expert >= 0 || b.expert >= 0 || x.pieces.empty()) return false;
+        const auto cast = [](const CompiledRule* r) {
+            return r && r->q && std::strcmp(r->q->name, "cast") == 0;
+        };
+        const bool kept = !a.rule && !b.rule;
+        const bool cast_alike = cast(a.rule) && cast(b.rule) && a.rule->keys == b.rule->keys &&
+                                a.rule->vals == b.rule->vals;
+        if ((!kept && !cast_alike) || a.import_rule != b.import_rule ||
+            !rad_enc_equal(&a.enc, &b.enc))
+            return false;
+        if (x.pieces != y.pieces || x.scales != y.scales || x.levels != y.levels ||
+            x.concat_dim != y.concat_dim || x.rank != y.rank || x.rows != y.rows ||
+            x.cols != y.cols || x.imported != y.imported || x.ggml_blocks != y.ggml_blocks ||
+            x.padded != y.padded)
+            return false;
+        for (uint32_t i = 0; i < RAD_MAX_RANK; ++i)
+            if (x.shape[i] != y.shape[i]) return false;
+        /* Values computed at resolve, or laid out from tables of their own: not compared. */
+        return !(x.paro || y.paro || x.wnorm || y.wnorm || !x.derived.empty() || !y.derived.empty());
+    };
+    /* Weights reserved with planes of their own, which a later one may share; and the pairs that
+     * do (the sharer, the weight it shares). */
+    std::vector<std::pair<const Logical*, int64_t>> own_planes;
+    std::vector<std::pair<Logical*, const Logical*>> sharers;
+    int64_t shared_bytes = 0;
 
     for (Logical* Lp : plan) {
         Logical& L = *Lp;
@@ -1613,6 +1644,25 @@ int main(int argc, char** argv) {
                 if (in_place) { ++n_from_other; other_bytes += (int64_t)e->bytes; }
             }
         }
+        /* --- The same bytes as a weight reserved before it: one copy of the planes, named by
+         * both entries. */
+        if (!re && !in_place) {
+            const std::pair<const Logical*, int64_t>* twin = nullptr;
+            for (const auto& o : own_planes)
+                if (same_bytes(*o.first, L)) { twin = &o; break; }
+            if (twin) {
+                if (w.add_same_as(ww, twin->second) < 0) { w.abort(); return 1; }
+                sharers.emplace_back(Lp, twin->first);
+                shared_bytes += plane_total;
+                std::string from;
+                for (const SrcTensor* t : L.src.pieces) from += (from.empty() ? "" : ", ") + t->name;
+                RAD_INFO("'%s' is written as '%s' is, from the same checkpoint tensor (%s), so "
+                         "the container holds those %s once and names them twice",
+                         ww.name.c_str(), twin->first->src.name.c_str(), from.c_str(),
+                         humanb(plane_total).c_str());
+                continue;
+            }
+        }
         if (reuse_only && !re) {
             RAD_ERR("--reuse-only: no matching source for '%s'; refusing fresh conversion",
                     ww.name.c_str());
@@ -1622,6 +1672,7 @@ int main(int argc, char** argv) {
         const int64_t idx = w.add_weight(ww);
         if (idx < 0) { w.abort(); return 1; }
         jobs.push_back(Job{ Lp, idx, re, rf, plane_total });
+        if (!re && !in_place && ww.expert < 0) own_planes.emplace_back(Lp, idx);
     }
     /* A --replace glob no weight of the container matches is a typo too. */
     for (size_t d = 0; d < replace.size(); ++d)
@@ -2082,6 +2133,11 @@ int main(int argc, char** argv) {
     RAD_INFO("weights  %zu written in %.0f s: %zu a thread each, %zu across every thread",
              jobs.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
                               .count(), small.size(), large.size());
+    /* A weight that shares another's planes has the error they were written with. */
+    for (auto& [sharer, of] : sharers) {
+        sharer->err = of->err;
+        sharer->err_imp = of->err_imp;
+    }
 
     /* What the calibratable fits could not calibrate: those weights rounded to nearest, one line
      * per stem somewhere in this run's stderr (rad_quant.h, RadQuantCalibMissesFn). Total and
@@ -2123,6 +2179,9 @@ int main(int argc, char** argv) {
     RAD_INFO("wrote %s: %lld weight(s), %s of weights, %u vocab token(s)", out.c_str(),
              (long long)w.weight_count(), humanb(written.load()).c_str(),
              (unsigned)vb.tokens.size());
+    if (!sharers.empty())
+        RAD_INFO("shared   %zu weight(s) name another's planes, %s not written twice",
+                 sharers.size(), humanb(shared_bytes).c_str());
     if (in_place) {
         RAD_INFO("--in-place: %lld weight(s), %s, kept where they were in %s; %lld added past "
                  "its end", (long long)(n_reused.load() - n_moved - n_from_other),
