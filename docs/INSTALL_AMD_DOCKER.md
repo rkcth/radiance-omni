@@ -74,11 +74,29 @@ Download a plug-and-play `.omni` bundle into `~/models/` from **[https://hugging
 
 ---
 
-## Step 3 — Start Radiance Omni
+## Step 3 — Create `radiance.yaml`
 
-Replace `YOUR_MODEL.omni` with the exact filename you downloaded into `~/models/`.
+Radiance reads its settings from a small YAML file (`radiance --config FILE`). Replace `YOUR_MODEL.omni` with the exact filename you downloaded into `~/models/`:
 
-### Option A — Single AMD GPU (Quickest 1-Command Launch)
+```bash
+mkdir -p ~/radiance
+cat > ~/radiance/radiance.yaml <<'EOF'
+server:
+  port: 8000
+
+models:
+  default:
+    model: /models/YOUR_MODEL.omni
+EOF
+```
+
+*(Running **2 matching GPUs**? Add `    tp: 2` directly under `model: /models/YOUR_MODEL.omni`!)*
+
+---
+
+## Step 4 — Start Radiance Omni
+
+### Option A — AMD GPU (Single or Multi-GPU)
 ```bash
 docker run -d --name radiance \
   --network host --init --ulimit memlock=-1 --ulimit core=0:0 \
@@ -87,56 +105,24 @@ docker run -d --name radiance \
   --device /dev/kfd --device /dev/dri \
   --group-add video --group-add render \
   -v "$HOME/models:/models:ro" \
+  -v "$HOME/radiance/radiance.yaml:/etc/radiance/radiance.yaml:ro" \
   ghcr.io/rkcth/radiance-omni:latest \
-  -m /models/YOUR_MODEL.omni --port 8000
+  --config /etc/radiance/radiance.yaml
 ```
 
-### Option B — Dual / Multi-GPU (`--tp 2`)
-Add `--tp 2` (or `--tp N` for `N` matching GPUs) to the end of the command:
-```bash
-docker run -d --name radiance \
-  --network host --init --ulimit memlock=-1 --ulimit core=0:0 \
-  -e HSA_ENABLE_COREDUMP=0 \
-  --security-opt seccomp=unconfined \
-  --device /dev/kfd --device /dev/dri \
-  --group-add video --group-add render \
-  -v "$HOME/models:/models:ro" \
-  ghcr.io/rkcth/radiance-omni:latest \
-  -m /models/YOUR_MODEL.omni --tp 2 --port 8000
-```
-
-### Option C — CPU-Only (No Supported GPU)
+### Option B — CPU-Only (No Supported GPU)
 Simply omit `--device /dev/kfd --device /dev/dri`:
 ```bash
 docker run -d --name radiance \
   --network host --init --ulimit memlock=-1 --ulimit core=0:0 \
   --security-opt seccomp=unconfined \
   -v "$HOME/models:/models:ro" \
-  ghcr.io/rkcth/radiance-omni:latest \
-  -m /models/YOUR_MODEL.omni --port 8000
-```
-
-### Optional — Using a `radiance.yaml` Config File
-If you prefer keeping settings in a file (for multi-model fleets, custom context limits, or API keys):
-```bash
-cat > ~/radiance.yaml <<'EOF'
-model: /models/YOUR_MODEL.omni
-port: 8000
-EOF
-```
-Then mount it and pass `--config /etc/radiance/radiance.yaml`:
-```bash
-docker run -d --name radiance \
-  --network host --init --ulimit memlock=-1 --ulimit core=0:0 \
-  -e HSA_ENABLE_COREDUMP=0 \
-  --security-opt seccomp=unconfined \
-  --device /dev/kfd --device /dev/dri \
-  --group-add video --group-add render \
-  -v "$HOME/models:/models:ro" \
-  -v "$HOME/radiance.yaml:/etc/radiance/radiance.yaml:ro" \
+  -v "$HOME/radiance/radiance.yaml:/etc/radiance/radiance.yaml:ro" \
   ghcr.io/rkcth/radiance-omni:latest \
   --config /etc/radiance/radiance.yaml
 ```
+
+> **Tip:** To validate your `radiance.yaml` before starting, run the same command with `--rm` instead of `-d --name radiance` and add `--check` after `--config /etc/radiance/radiance.yaml`.
 
 > **Why these Docker flags matter:**
 > - `--security-opt seccomp=unconfined`: Allows Linux `io_uring` to stream SSD-backed tables (like Qwen4's lossless BF16 PLE) at full NVMe speed instead of falling back to slow synchronous reads.
@@ -145,7 +131,7 @@ docker run -d --name radiance \
 
 ---
 
-## Step 4 — Verify & Connect Your Apps
+## Step 5 — Verify & Connect Your Apps
 
 1. **Watch startup logs** (press `Ctrl+C` anytime to close the log view — the server keeps running in the background):
    ```bash
@@ -174,7 +160,7 @@ docker run -d --name radiance \
 | **Start it again later** | `docker start radiance` |
 | **Restart after editing `radiance.yaml`** | `docker restart radiance` |
 | **Remove container (to switch flags or upgrade)** | `docker rm -f radiance` |
-| **Update to the newest release** | `docker pull ghcr.io/rkcth/radiance-omni:latest && docker rm -f radiance` *(then re-run Step 3)* |
+| **Update to the newest release** | `docker pull ghcr.io/rkcth/radiance-omni:latest && docker rm -f radiance` *(then re-run Step 4)* |
 
 ---
 
