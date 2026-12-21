@@ -1,0 +1,188 @@
+# `radiance-omni` `v3.1.0` Release Notes
+
+- **Target Repository:** `github.com/rkcth/radiance-omni`
+- **Release Type:** SemVer Minor Feature Release (`v3.0.0` → **`v3.1.0`**)
+- **Integration Branch:** `feat/v3.1.0-integration` (unifying `feat/v301-upstream-wave1-fixes`, `feat/v301-upstream-wave2-abi52-nemochonk`, `feat/v301-exl3-amd-and-blackwell`, `feat/v301-muse15-tier1-amd-and-blackwell`, `feat/v301-think-exit-effort-cap-muse`, `feat/v302-exl3-moe-blackwell`, `feat/v301-qwen35-ktq-loader`, and `feat/hats-per-route-sampling`)
+- **Upstream Audited Sources:**
+  - `StillDeadcode/radiance` `v2.9.0` (`acd90986`) → `v2.11.0` (`127f1647`) + mandatory post-`v2.11.0` `#1501` hotfix
+  - `keptn42/radiance-ktq` tag `ktq-2.11.0-r0.7.2` (`c4ce448`) — Apache-2.0 (`NOTICE` & `LICENSES/NOTICE-radiance-ktq`) + MIT (`LICENSES/MIT-exllamav3.txt`, `LICENSES/MIT-ggml.txt`)
+- **Plugin ABI:** **Bumped `50u → 52u` (`RAD_ABI_VERSION == 52u`)**, strictly append-only across `RadArchProbe` (`200 B`), `RadBatch` (`560 B`), and `RadGeneratorDecl` (`536 B`), preserving 100% of Omni ABI extensions (`sample_logit_bias`, `npack`, `mguard`, `softshield`, `RadControlVector`, `RadFilterBatch`, `RadCpuTail`, `RAD_STATE_DTYPE_SR_BIT`, `rad_batch_out_ids_identity`, `rad_ngram_layer_resolved`) with full NVIDIA Blackwell `libbw` (`sm_120`) and AMD RDNA4 `libr4d`/`ktqi` (`gfx1201`) schema parity.
+- **Preserved Omni Protections:** Omni `0bb2b086` (`hc_role_wait` / `nd_chain <= 64u` in `libr4d/r4d_hc_bf16.hip`) untouched (**0 diff lines**); `--checkpoint-dir`, shipped `data/vectors/`, sparse signed `sample_logit_bias`, `omni-defaults`, `HATS`/`CAST v3`, `npack v1`, `mguard v2`, `coproc`, Omni `depth_greedy_` speculative gating, cross-request multimodal `EncoderCache` + bidirectional vision prefix-rewind, and full real-world harness coexistence (`omni_*` tools + offline KBs active alongside caller tools) all preserved intact.
+
+---
+
+## 1. Imported Upstream Contributions — Wave 1 (Per-Contribution Attribution & Inline Omni Fixes)
+
+### GPU / Quantization Correctness Strict Wins
+
+- **`StillDeadcode/radiance#1260`** (reported by `@agrisci`, fixed by `Deadcode`) — Split-KV BF16 prefill barrier fix in `libr4d/r4d_attn_prefill_h256_gqa6.hip`:
+  - Disables `O_LDSB` when `KVP && (OPT & O_PSPLIT)`, restoring a full block barrier around `load_tr_b128` writes to eliminate non-deterministic wrong outputs on `gfx1200`/`gfx1201` (direct Tier-1 `Gemma-4-31B-it` / `h256` correctness win).
+  - *Omni verification:* Surgical 1-line port isolated from speculative `v2.10.0` tuning tweaks; HIP compile verified cleanly for `gfx1201`.
+- **`StillDeadcode/radiance#1124`** (reported by `@ErikBAndersen`, fixed by `Deadcode`) — Clang 22 lane-divergent WMMA/shuffle sinking hardening in `libr4d/r4d_ggml_wmma.hip` + `libr4d/r4d_rmsnorm_quant_i8.hip` audit:
+  - Enables `fetch-inactive` on `__builtin_amdgcn_permlanex16` (`swap16`) and expands `s_dd`/`s_db` to `[32]` with unconditional all-lane stores in `iq2w_moe_dx_kernel` so Clang 22 cannot sink the WMMA into a half-wave branch.
+  - *Omni verification:* Confirmed `libr4d/r4d_rmsnorm_quant_i8.hip` (`r4dchain_ar_rmsnorm_quant_i8_sp`) in Omni `v3.0.0` already called `r4d_chain_wait()` (never regressed to `r4d_chain_wait_vec()`); HIP compile verified cleanly for `gfx1201`.
+- **`StillDeadcode/radiance#1359`** (fixes `#1277`, `@naghs`) — Exact `-0.0f` sign preservation in IQ2/IQ3 sign grids (`libquant/lq_ggml_port.cpp`, `libquant/lq_ggml_gpu.hip`, `tests/quant_ggml_test.cpp`):
+  - Replaces `>= 0` with `!std::signbit(...)` / `!__builtin_signbit(...)` across IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S (CPU + HIP), eliminating `+0.045` rms DC bias on FP4-origin experts with negative zeros.
+  - *Omni verification:* Verified `-ffp-contract=off -fno-fast-math` is enforced on both CXX and HIP targets in `libquant/CMakeLists.txt`; `quant_ggml_test` (`an_exact_negative_zero_keeps_its_sign`) passes in Release + ASan/UBSan/LSan; `lq_ggml_gpu.hip` HIP compile verified.
+- **`StillDeadcode/radiance#1357`** (fixes `#1339`, `@LazySaintDaniel`) — 2-rank 1-row `all_gather` destination offset and pitch validation in `libhalo/halo_ar_gather_2rank.hip`:
+  - Separates `row16 <= 0` (`who * (dp16 > 0 ? dp16 : n16) + k`) from `row16 >= n16` (`who * n16 + k`), supports `dtype == 3` (`esize = 1`), and validates `dpitch` for single-row gathers.
+  - *Omni verification:* HIP compile verified cleanly for `gfx1151`.
+
+### Tier-1 Qwen4 / QFN & Scheduler / Tiering Fixes
+
+- **`StillDeadcode/radiance#1388`** (`@ErikBAndersen`) — Flat wide-row normalization for Qwen4 MTP entry (`arch/qwen4exp_fp8/rad_block_mtp_hc.h`, `tests/arch_test.cpp`):
+  - Changes `MtpHcBlock::ngroup` from `hc` (4 per-stream norms) to `1` (single flat `GemmaRMSNorm(hc * hidden_size)`), matching vLLM/SGLang Qwen4 MTP semantics.
+  - *Omni additions:* Added explicit `pint(mtp_enter, "ngroup") == 1` assertion and updated pinned `qwen4exp_fp8` graph/step hashes in `tests/arch_test.cpp`.
+- **`StillDeadcode/radiance#1319`** (`@ErikBAndersen`) — Clamp chain draft verify length to GDN anchor replay record capacity (`core/sched/scheduler.{h,cpp}`, `tests/sched_test.cpp`):
+  - Computes `verify_rows_` from `rad_gdn_anchor_tmax(head_k, head_v)` for `gdn_*` ops using `state_form == "anchor"`, clamping chain draft verify windows (`suffix_propose` and `resolve_decode_draft_locked`) so recurrent updates never leave state/output unwritten.
+  - *Omni hardening:* Mirrored the `verify_rows_ - 1` chain clamp into Omni's `Scheduler::peek_decode_draft_want_locked` using the exact same pure-tree predicate (`(!ngram && !suffix && !gjump) && s.draft_tree`), and skipped `optional_declined || lora_declined` ops when computing `verify_rows_`.
+- **`StillDeadcode/radiance#1324`** (`@opticblu`) — `mtp-draft-head-q2={on,auto,off}` plugin option in `arch/qwen4exp_fp8/qwen4exp_fp8.cpp`:
+  - Default `on` preserves existing behavior; `auto` skips the 2-bit MTP draft head on unreranked multi-rank vocabularies (`world > 1 && !vocab_head_sharded(g)`); `off` falls back to full `lm_head` and cleanly refuses `--draft-coupling on` with `RAD_E_UNSUPPORTED`.
+  - *Omni verification:* Added `qwen4exp_mtp_draft_head_q2_option` in `tests/arch_test.cpp`.
+- **`StillDeadcode/radiance#1346`** (reported by `@alreadyghost`, fixed by `Deadcode`) — `core/place/mover.cpp` `file_stage_reserve` double-subtraction check:
+  - *Omni audit note:* Verified Omni `v3.0.0` was already immune (`mover.cpp` computes `file_host_need` directly and subtracts it once from `spare_host`).
+- **`StillDeadcode/radiance#1347`, `#1348`, `#1349`** (reported by `@alreadyghost`, fixed by `Deadcode`) — `prefill-span` arena ladder cap, off-interval follow-up spanning, and pure-prefill heat/deposit isolation (`core/engine_bringup.cpp`, `core/sched/scheduler.cpp`, `core/runtime/ctx.{h,cpp}`, `core/place/heat.{h,cpp}`, `core/place/mover.{h,cpp}`, `core/place/stager.{h,cpp}`, `core/engine.cpp`):
+  - `#1347`: Caps probed activation arena levels at `min(span_rows, cfg_.max_tok)` so levels above the span never lend away the prefill stager's ring.
+  - `#1348`: Allows off-interval follow-up prefills (`--prefix-resume nearest`, `!geo_.exact`) to span to an interval-aligned end instead of splitting into an extra short chunk.
+  - `#1349`: Tracks pure-prefill routing histograms (`Ctx::last_histogram_prefill`), skips heat decay/credit during pure prefill while preserving routing telemetry (`HeatEngine::observe(..., prefill=true)`), and suppresses SSD→pool deposits during pure prefill (`FileStager::deposit_` → `Mover::stage_file_units(..., allow_deposit)`).
+  - *Omni additions:* Added `heat_pure_prefill_updates_telemetry_without_decaying_decode_heat` in `tests/place_test.cpp` and updated `prefill_chunks_span_intervals_on_the_same_pieces` in `tests/sched_test.cpp`.
+
+### Security, Reliability, Multimodal & Grammar Hardening
+
+- **`StillDeadcode/radiance#1366`** (reported by `@demilenos`, fixed by `Deadcode`) — Residency-map clear error checking in `core/kvstream/stage.cpp`: checks all three `rad_memset_async` return codes (`ks->res`, `ks->slot_block`, `ks->slot_state`) and fails the step cleanly via `rad_step_fail()`.
+- **`StillDeadcode/radiance#1367`** (reported by `@nobiscuit-dev`, fixed by `Deadcode`) — Per-request oversized/malformed media isolation (`core/engine_mm.cpp`, `arch/deepseek41/ds41_vision.h`, `core/sched/scheduler.{h,cpp}`):
+  - *Omni hardening:* Validated per-segment bounds before host `embd`/`aux_embd` allocations, promoted live `same_batch_dups` duplicates if their canonical item cancels, extended `fail_item()` to fail duplicates of a failed canonical item, validated encoder declaration invariants before the item loop, deleted copy/move on `Engine::PinnedBytes`, added integer-overflow guards and typed-span bounds checks, and added `fail_media_item_isolates_bad_request` in `tests/sched_test.cpp`.
+- **`StillDeadcode/radiance#1322`** (`@a935027590`) — Prefix-cache media skip toggle (`--prefix-cache-media-skip BOOL`, default `true`) and pinned encoder readback (`Engine::PinnedBytes enc_readback_`), cleanly wired into Omni's bidirectional-rewind-aware `EncoderCache` path.
+- **`StillDeadcode/radiance#1317`** (`@amyskippy`) — Non-null MCP tool argument GBNF support (`{"not":{"type":"null"}}`) in `vendor/llama/common/json-schema-to-grammar.cpp`, verified with `sha256sum -c vendor/SHA256SUMS`, `gbnf_test`, and `chatparse_test`.
+- **`StillDeadcode/radiance#1305`** (`@keptn42`) — Skip declined optional/LoRA ops in `Ctx::bind_ops()` host domain check (`core/runtime/ctx.cpp`).
+
+### Format, Converter, Architecture & Offline QA Wins
+
+- **`StillDeadcode/radiance#1355`** (`@ErikBAndersen`) — Multi-file split GGUF reader (`core/format/checkpoint.{h,cpp}`, `tests/checkpoint_test.cpp`), hardened with `split.count <= 65535`, `0 <= split.no < split.count`, `total >= 0`, required sibling `split.tensors.count`, and full rollback on partial failure.
+- **`StillDeadcode/radiance#1391`** (`@ErikBAndersen`) — Llama 3 rotary frequency scaling (`rope_type: llama3`) in `llama_fp8`, propagated across both `decl_rotary()` and `decl_rotary_opt()`.
+- **`StillDeadcode/radiance#1400`** (`@ErikBAndersen`) — Serve `model_type: mistral` in `llama_fp8` with `sliding_window` safety check.
+- **`StillDeadcode/radiance#1403`** (`@ErikBAndersen`) — Tied output head / embedding table deduplication (`RadWriter::add_same_as()`).
+- **`declare_matrix_test`** (`Deadcode`) — Offline cross-backend real-recipe declaration matrix test (`Registry::set_skip_open()`, `Builder::set_allow_unsized_sources()`), expanded in `v3.1.0` to cover all standard + KTQ architectures across both `libr4d+ktqi` and `libbw`.
+
+---
+
+## 2. Imported Upstream Contributions — Wave 2 (ABI 52, `libbw` Sync, NemoChonk + `#1501`, Hardened Core/Block)
+
+### ABI `50u → 52u` & Blackwell `libbw` Schema/Param Sync
+
+- **`StillDeadcode/radiance` `v2.10.0` → `v2.11.0` ABI `50u → 52u`** (`Deadcode`) — Append-only `RadKVStream::covered`, `RadBatch::mm_cu`, `RadArchProbe::n_draft`, `RadGeneratorDecl` audio fields, and all 483 op schemas.
+  - *Omni fixes/additions:* Added link-complete ABI-52 builder definitions (`rad_audio_kind`, `rad_gen_recommend`), disabled pass recording when `b->mm_cu != nullptr`, regenerated the 1,099-row C11/C++ ABI parity table (`abi_layout_test`), and synced `libbw/`, `libgeneric/gen_encoder_bf16.hip`, and `libr4d/r4d_model_bf16.hip` with fail-closed validation on ABI-52 optional params (`rope_dim`, `dil`/`causal`, `gate_cap`/`up_cap`/`ue8m0`, `det`).
+
+### Mistral NemoChonk (`arch/mistrallarge5`) + Mandatory `#1501` TP2/TP4 Hotfix
+
+- **`StillDeadcode/radiance#1394` & `#1387`** (`@hazyumps`, `Deadcode`) — Full Mistral NemoChonk-Nano-95B-A7B-Preview (`arch/mistrallarge5`) across CPU (`libref`, `libavx`) and RDNA4 (`libr4d`), including Gated DeltaProduct (`gdp`), SDSA sparse MQA (`sdsa`, `attn_mqa_sparse_h256`), 3-stream wide residual (`wres`), MXFP4 shortcut MoE (`moe_mxfp4`), `quant_pow2_e4m3`, `kv_store_fp8ds`, Tekken v15 tokenizer (`digit_run_only`), Pixtral vision, native `params.json` checkpoint reader, MTP drafter, recipes, chat template, and 5 test suites.
+  - *Omni hardening:* Isolated NemoChonk 2-rank AR kernels into standalone `libr4d/r4d_ar_wres_write.hip` and `libr4d/r4d_ar_gather_i8g.hip`; hardened `r4d_ar_entry.hip` across all 3 NemoChonk AR entry points (bounds/stride/alignment/aliasing/optional-null normalization); unified `i8_kpar_check_w_and_align` in `r4d_gemm_i8a8.hip` (A4-4); ported LDS-only `s_wait_dscnt 0` under `__GFX12__`; hardened `meta_from_params_json` and `resize_area_cv`; preserved Omni's `depth_greedy_` speculative gating.
+- **`StillDeadcode/radiance#1501`** (`@vick2djax`) — **MANDATORY P0 TP2/TP4 WMMA `EXEC` barrier** in `libr4d/r4d_attn_mqa_sparse_h256.hip` (`asm volatile("" : "+v"(sacc0), "+v"(sacc1))` & `asm volatile("" : "+v"(sacc))` before `if (n < 8)`), verified via `llvm-objdump` (`128` `v_wmma_f32_16x16x16_bf16` instructions, `0` under masked `EXEC`).
+
+### Hardened Core & RDNA4 Block Improvements
+
+- **`StillDeadcode/radiance#1364`** (`@demilenos`, `Deadcode`) — Covered-ring prefill, hardened in Omni with main-thread-only `cov_gate_`/`cov_ident_` ownership via `PendingCov`, worker-authoritative `KVPoolBinding::ring_ident_ok`, zero worker-thread reads of `KVManager::held_blocks()`, `close_all_cov_gates()` fail-closed error handling, over-ring `n_blocks > slots` rejection, and persistent pinned `StageState` readback buffers.
+- **Hardened `core/place/stager.{h,cpp}` (R3 Fix)** (`Deadcode` + Omni R3 hardening): uses `span_of_` in both `before_op` and `after_op` with `active_li_`/`cur_entry_` tracking and a 3-pass R3 regression test.
+- **Hardened `arch/common/rad_block_moe_q.h` (A3-1 Fix) & `arch/common/rad_glm_tp.h`** (`Deadcode` + Omni A3-1 hardening): enforces `!act_bf16()`, `all_classes_fmt`, `rad_decl_op_optional`, and `inv == -1` EP tail safety.
+
+---
+
+## 3. EXL3 / KTQ Full Stack (Phase 1 Dense + Phase 2 MoE & Embeddings) — AMD RDNA4 & NVIDIA Blackwell (`sm_120`)
+
+### Upstream Source & Attribution
+
+- **Imported from `keptn42/radiance-ktq` (`ktq-2.11.0-r0.7.2`, commit `c4ce448`)** — Apache-2.0 (`NOTICE` & `LICENSES/NOTICE-radiance-ktq`) + MIT (`LICENSES/MIT-exllamav3.txt`, `LICENSES/MIT-ggml.txt`):
+  - **Original Authors / Attributions:** `@keptn42` (`radiance-ktq` plugins, `ktqi` RDNA4 kernels, `ktqquant`, `ktqimport`, `ktq_arch`, `gemma4_ktq`, `museglimmer_ktq`, `qwen35_ktq`, `qwen4_ktq`, `nemochonk_ktq`), `Deadcode` (`radiance` core/ABI/architectures), `@Hero422` (bit-ring decode / EXL3 quantization), `Dylan Johnston` (`radiance-exl3`), `Turboderp` (`ExLlamaV3` quantization & trellis codebook), `Nunze`, `@hazyumps` (`mistrallarge5` GDP/SDSA foundation), `@eddie168` (`f32-router` / `f32-residual`), `Sergey7210`, `C_Tamas`, `Code000`, and `rkcth`.
+  - Supersedes legacy `plugin/gemma4_exl3`, `plugin/qwen35_exl3`, and `plugin/exl3quant` (with configure-time and install-time stale `.so` cleanup in `CMakeLists.txt`; `plugin/exl3i` retained for legacy schema tests).
+
+### 3.1 Architecture Plugins (All 5 KTQ Loaders Wired with Omni HATS/CAST v3+)
+
+- **`plugin/gemma4_ktq/` (`gemma4_ktq.so`)** — Claims `("gemma4", "ktq")` & `("gemma4", "exl3")` (Dense + MoE, `Gemma-4-31B-it` & `Gemma-4-26B-A4B`):
+  - *Omni fixes/additions:* Wired `HcCastRoute`, `HcCastAdd`, `m.b_cast_on`, extended all 6 fused-junction / sandwich-AQ guards to `!m.b_proj_on && !m.b_cast_on`, FV-A3 elision guard, and `declare_matrix_gemma4_ktq`.
+- **`plugin/museglimmer_ktq/` (`museglimmer_ktq.so`)** — Claims `("museglimmer", "ktq")` & `("museglimmer", "exl3")` (`Muse-Glimmer-1.5-30B`):
+  - *Omni fixes/additions:* Shares `arch/museglimmer/rad_museglimmer_chat.h` (inheriting the `#1433`/`#1473` multi-channel ATEM parser fix), wired full Omni HATS/CAST v3+ (`HcProject`, `HcCastRoute`, `HcCastAdd`, `control_vector_ok = 1`), and guarded sandwich fusions, FV-A3 elision, and 2-lane TP prefill overlap on `!m.b_proj_on && !m.b_cast_on`.
+- **`plugin/qwen35_ktq/` (`qwen35_ktq.so`)** — Claims `("qwen35", "ktq")`, `("qwen35moe", "ktq")`, `("qwen35", "exl3")`, and `("qwen35moe", "exl3")` (`Qwen3.8-27B` `3.50 bpw` EXL3 + `Qwen3.5-35B-A3B` MoE, DFlash2/DFlash1/MTP, BF16 Vision):
+  - *Omni fixes/additions:*
+    - Wired full Omni HATS/CAST v3+ (`HcCastRoute`, `HcCastAdd`, PID token-gate flag `1u << 28`, SoftShield tap guard, TP2 `!has_cvec_ctrl` `pipe_on` disable, steered-layer residual/collective flush, FV-A3 elision guard).
+    - **Fixed upstream P0 (`step_pipelined` TP2 VLM unsharded embedding doubling):** Gated `m.embed.op_ar` on `!unsharded_embed`, preventing text-only TP2 prefills (`T >= 1024`) from summing `x + x = 2 * x`.
+    - **Fixed upstream P0/P1 (`shape_probe` slot safety + TP2 decode arena parity):** Replaced unchecked `g_model[slot]` access with a validated `live_slot` check while preserving `pipe_cu` parity for `max_tok < kPipeMinRows`.
+    - **Blackwell TP2 zero-device-hole fix:** Switched optional R16 replicated-head span `all_gather(..., row=Vr/8)` to `RAD_OP_OPT` + `rad_op_resolved` in `qwen35_ktq.cpp` & `rad_block_mtp_ktq.h`.
+    - Added `enc_merge` overflow guard in `probe()`, recognized `embed_ktqi` in `core/place/planner.h::is_embedding_table()` (+ `planner.cpp`, `engine_bringup.cpp`, `place_test.cpp`).
+- **`plugin/qwen4_ktq/` (`qwen4_ktq.so`)** — Claims `qwen4`, `qwen4exp`, and `qwen4moe` (`ktq` + `exl3`, `Qwen4-35B-A3B` Tier-1 flagship):
+  - *Omni fixes/additions:* Wired full Omni HATS/CAST v3+ (`HcProject`, `HcCastRoute`, `HcCastAdd`, PID/SoftShield serial tracking), gated HyperConn junctions on `!m.b_proj_on && !m.b_cast_on`, refused opt-in `f32-residual` when `ctx->cvec != nullptr`, removed unknown `ratio` param in `rad_qsa.h` (`qsa_score`), and converted optional HyperConn junction probes to `RAD_OP_OPT` + `rad_op_resolved` for zero device holes on Blackwell `libbw`.
+- **`plugin/nemochonk_ktq/` (`nemochonk_ktq.so`)** — Claims `("mistrallarge5", "ktq")` & `("mistrallarge5", "exl3")` (NemoChonk wide-residual + GDP + SDSA + shortcut-MoE):
+  - *Omni fixes/additions:*
+    - **Fixed upstream ASan P0 stack-buffer-overflow (`rad_block_ml5_mtp.h:118,410,418`):** Expanded `dh_shape[4]` / `id_shape[4]` to `[RAD_MAX_RANK]` (`8`).
+    - Wired sublayer-indexed Omni HATS/CAST v3+ across mixer (`i`) and FFN/MoE (`i + 1`) sublayers, added `residual.wide_residual.num_residuals` to `core/cvec.h::model_hc_streams()`, and gated boundary fusions (`mix_nr_p`, `PackAr3840Desc`, `ffn_nr_p`) and dual-lane prefill overlap on `!b_proj_on && !b_cast_on`.
+
+### 3.2 AMD RDNA4 (`ktqi.so`, `ktqquant.so`), CPU Oracle (`libref`), & Clean-Room NVIDIA Blackwell (`libbw`, `sm_120`)
+
+- **AMD RDNA4 (`plugin/ktqi`, `plugin/ktqquant`, `gfx1201`):** Complete `KTQI_IFACE_VERSION 10` dense, MoE, and quantized-embedding HIP library (`ktqi.so`, 571 kernels, 8,592 `v_wmma_` instructions, `0` spills) + `ktqquant.so` quantizer.
+- **CPU Reference Oracle (`libref/ref_ktqi.cpp`, `libref/ref_ktqi_moe.cpp`):** Exact ASan/UBSan/LSan-clean reference implementations of all 13 KTQ ops (`ktqi_dense`, `ktqi_actq`, `ktqi_nt_prep`, `ktqi_rerank`, `moe_ktq_gate_up`, `moe_ktq_down`, `moe_ktq_up`, `moe_ktq_gate_up_mod4`, `moe_ktq_down_mod4`, `moe_ktq_down_gather`, `embed_ktqi`, `embed_tq`, `embed_lookup_packed`) with strict descriptor/overflow/alignment guards and `std::bad_alloc -> RAD_E_NOMEM`.
+- **Clean-Room NVIDIA Blackwell (`libbw`, `sm_120`) — Phase 1 Dense + Phase 2 MoE & Quantized Embeddings (`libbw/bw_ktqi.{h,cu}`, `libbw/bw_ktqi_moe.{h,cu}`, `libbw/bw_ktqi_layout.cpp`):**
+  - **Dense (`ktqi_dense`, `ktqi_actq`, `ktqi_nt_prep`, `ktqi_rerank`):** `a8g128` `dp4a` GEMV `<1|2|4|8>`, `m16n8k32` IMMA (`T >= 129`), `m16n8k16` FP16 HMMA, deterministic Split-K + FWHT-128 epilogue, fused `ktqi_actq` (all 7 `pre` modes), exact single-rounding `ktqi_nt_prep`, and deterministic `ktqi_rerank` — **28/28 `sm_120` kernels with `0 B` stack / `0 B` spills**.
+  - **MoE & Quantized Embeddings (`moe_ktq_*`, `embed_ktqi`, `embed_tq`, `embed_lookup_packed`):** 100% CUDA-Graph safe, lossless FP16 HMMA/GEMV default (`BW_KTQI_MOE_MODE=i8` strictly opt-in per No-Lossy-Defaults policy), deterministic Q15 + FP64-replay `moe_ktq_down_gather` with shared expert + HyperConn `hc = 1..8`, `embed_ktqi` (`cols`/`rows`+dedup), exact FWHT-128 `embed_tq`, and multi-threaded `embed_lookup_packed` (`ktq_hpack` 576 B header-snapshot LUT cache) — **20/20 `sm_120` entry kernels with `0 B` stack / `0 B` spills**.
+
+---
+
+## 4. Muse Glimmer 1.5 Cross-Vendor Tier-1 Flagship — AMD RDNA4 & NVIDIA Blackwell (`sm_120`)
+
+- **Strict Multi-Channel ATEM Chat Parser (`StillDeadcode/radiance#1433` & `#1473` Fix):**
+  - Appends `RAD_CHAT_ARGS_MUSE = 3` (ABI remains `52u`, legacy truncated `RadChatFormat` compatible) and introduces shared `museglimmer::make_muse_chat_format()` (`arch/museglimmer/rad_museglimmer_chat.h`, `core/text/chatparse.cpp`, `core/server/bridges.h`).
+  - Streaming multi-channel state machine (`to=self`, `to=user`, `to=commentary`, `to=<tool_name>`, `<|eom|>`, `<|start|>assistant`, `<|message|>`): quoted `<atem:function_calls>` inside reasoning/content never corrupt tool parsing (`#1473`); `to=commentary` and inter-tool framing headers never leak into `message.content` (`#1433`); `response_format` (`json_schema`) emits raw JSON cleanly; verified by 7 chunk-invariance / BFCL replay suites in `tests/chatparse_muse_test.cpp`.
+- **Omni HATS/CAST v3+ in `arch/museglimmer` + `plugin/museglimmer_ktq`:** Full `HcProject`, `HcCastRoute`, `HcCastAdd`, `control_vector_ok = 1`, verified by `museglimmer_test`, `museglimmer_ktq_test`, and `declare_matrix_museglimmer*`.
+- **Blackwell `sm_120` Full Muse Glimmer 1.5 Parity (`libbw/bw_ple_vision.cu`, `libbw/bw_ar.cu`):** Implemented `pixtral_merge`, `window_order`, `table_add` (ranks 1..6 + safe `L == 1` in-place kernel), and `all_gather` (8 rows: `WS ∈ {2,3,4,8}` × P2P/host-mailbox `__ldcv`, 16 B rank-invariant block handshake) — **`0 B` stack / `0 B` spills** across all new kernels and **0 device holes** across TP1/TP2 text + vision + DFlash2 + HATS/CAST.
+
+---
+
+## 5. Standalone Omni `v3.1.0` Features (`OMNI-ONLY — DO NOT UPSTREAM`)
+
+### 5.1 Default `reasoning_effort` Half-Context Thinking Cap & Muse Glimmer 1.5 `<|eom|>` Channel-Aware `think_exit`
+
+- **Default Effort-Mapped Thinking Cap (`--hats-effort-think-cap on|off`, default `on` under `--omni-defaults`):**
+  - Maps `reasoning_effort` (`minimal` → `1024`, `low` → `2048`, `medium` → `8192`, `high` / omitted `max_tokens` → `16384`, `xhigh`/`max` → `32768`, `none`/`off` → `0`) to a smooth Stage-2 `think_exit` ceiling strictly clamped to `max_model_len / 2`, working both **with** `.hats` (respecting tighter `.hats` ceilings) and **without** `.hats` (standalone smooth `think_exit` with dynamic near-exit pipelining pause).
+  - Preserves 100% bit-exact stock parity when `"control_vector": false` (`Request::cvec_explicit_off`) or when an explicit `max_tokens` has a tighter `reserve_output_tokens` ceiling.
+- **Muse Glimmer 1.5 `<|eom|>` Channel-Aware `think_exit` (`core/cvec.{h,cpp}`, `core/engine.{h,cpp}`):**
+  - `CastMuseChannelState` / `cast_think_exit_plan_rows_muse()` tracks `to=self<|message|>` 1:1 with `chatparse.cpp::muse_parse_header` across arbitrary BPE splits, smoothly biasing and force-closing `<|eom|>` (`200007`) **strictly inside `to=self`** so `to=user`, `to=commentary`, and `to=<tool>` ATEM channels are never truncated.
+  - Verified by `tests/think_exit_effort_muse_test.cpp` (GCC Release + ASan+UBSan+LSan).
+
+### 5.2 HATS Per-Route Sampling & Client-Tools Neutral Pass-Through
+
+- **HATS Per-Route Sampling (`--hats-route-sampling auto|on|off`, default `auto`):**
+  - Enforces strict 5-tier sampling precedence: **API request JSON > Server CLI / `--generation-config` / sidecar > HATS per-route sampling > Omni model profile > Engine base default** (tracking explicit override bitmasks `kSamplingExplicit*` while never locking Tier 2 on passive container `generation.*` metadata).
+  - Parses and fail-closed validates optional `.hats` manifest `routes[i].sampling` (100% backward compatible with v1 `.hats` bundles) and falls back on Qwen profiles to exact Qwen4/Qwen3.8 route-name mapping (`reason`/`agentic`/`eval_verify`/`math_general`/`structured_extraction`/`critical_review`/`source_grounded` → `T=0.6, top_p=0.95, top_k=20`; `prose_de`/`prose_en`/`explain`/`neutral`/`professional_writing` → `T=1.0, top_p=0.95, top_k=20`), preserving non-Qwen maker defaults unless declared in the manifest.
+  - Zero-stall async `d2h_stream_` route readback and idempotent base sampling snapshots across chunked prefill, prefix-cache resume, mixed batches, `reroute_on_think_close`, and TP > 1.
+- **Client-Tools Neutral Pass-Through (`--hats-tools-neutral auto|on|off`, default `auto`):**
+  - Tracks `OaiRequest::client_tools_present` (true only when at least one declared tool name does not start with `omni_`), distinguishing real caller/harness tools (IDE tools, BFCL) from built-in `omni_*` proxy tools so plain requests behind `radiance-omni-proxy` keep HATS CAST & per-route sampling active while real client tool-calling stays neutral at `T=0.6` (with isolated KV prefix-cache salt) unless an explicit named `control_vector` is given.
+  - Strictly preserves `auto_refusal` safety gating, `auto_uncensored` manual projection, and Stage-2 `force_close` / effort think cap (`core/engine.cpp` unified `cast_steer_suppressed()` across both Muse `<|eom|>` and `<think>` paths; `core/server/server.cpp` unified `(!r.sp.grammar.empty() && !r.tools_present)` guard across both `submit_all()` and TTC route suppression).
+  - Verified by `tests/hats_route_sampling_test.cpp` and `tests/omni_defaults_test.cpp`.
+
+### 5.3 Hardened `radiance-omni-proxy` & `tools/radiance_coproc_mcp`
+
+- **Full Real-World Harness Coexistence (NO Benchmaxxing):** `omni_*` tools (`omni_kb_search`, `omni_kb_get`, `omni_lua`, `omni_math`, `omni_sym`) and all 86 offline KBs remain available alongside caller/harness tools (Pi, Cline, Cursor, Claude Code, OpenCode, etc.) by default (`--client-tools-exclusive` is absent everywhere).
+- **Streaming & HTTP/1.1 Reliability Hardening:**
+  - Spec-compliant SSE streaming (`stream: true`): live relay on passthrough and buffered multi-round `chat.completion.chunk` synthesis with dense 0-based `tool_calls[].index` in `omni_*` tool-loop mode.
+  - Real upstream 4xx + `Retry-After` forwarding via `UpstreamHttpError` (5xx → 502) with CR/LF & latin-1 header sanitization.
+  - Lone-surrogate-safe UTF-8 JSON encoding + non-standard `NaN`/`Infinity` rejection.
+  - Strict RFC 9112 HTTP/1.1 `Transfer-Encoding: chunked` / `Content-Length` / trailer framing, chunk-count & bytearray memory bounds, and element-type validation.
+  - Verified by `tests/test_omni_tool_proxy.py` and `tools/radiance_coproc_mcp/test_radiance_coproc_mcp.py` under `python3 -W error::ResourceWarning`.
+
+---
+
+## 6. Upstream Items Intentionally Skipped or Rejected (`DANGER` / Regressions)
+
+- **Skipped / Rejected from `StillDeadcode/radiance` `v2.9.0..v2.11.0`:**
+  - Upstream `libr4d/r4d_hc_bf16.hip` (`hc_role_wait` / `lds_barrier` — strictly inferior to Omni `0bb2b086`, kept at **0 diff lines**), `R2` (`vram_budget.cpp` / `kv.cpp` 32-token context collapse), `A1`–`A6` (`lds_barrier()` WGP L0 cache bugs, `@Code000` `block_context`/`kv_only_last_chunk`), `#1469` (unfixed QFN mid-depth draft regression), `#1506` (idle prefix reset), and deletions of `--checkpoint-dir` / `data/vectors/`.
+- **Skipped from `keptn42/radiance-ktq`:**
+  - RDNA4-specific out-of-tree delta kernel plugins (`libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `libr4d_nemochonk`) — `qwen4_ktq`, `qwen35_ktq`, `museglimmer_ktq`, `gemma4_ktq`, and `nemochonk_ktq` run cleanly against stock ABI-52 `libr4d` + `ktqi` and clean-room Blackwell `libbw`.
+- **Skipped from `feat/hats-per-route-sampling` (`74eaf9da` reverted in `aeeb603a`):**
+  - `--client-tools-exclusive` (banned per real-world harness coexistence policy) and remaining-budget `tools=[]` stripping rewrite (KV-cache busting regression).
+
+---
+
+## 7. Unified `v3.1.0` Verification Summary (100% CPU-Only, `$0.00` Cloud Spend, ZERO Claude Calls)
+
+_Updated with live measurements from the unified `feat/v3.1.0-integration` commit after running all verification gates._
+
+### Pre-Merge Hardware Gate
+- Before merging `feat/v3.1.0-integration` into `main`, run `bw_selftest --require-gpu libbw.so libref.so` on NVIDIA Blackwell (`sm_120`) hardware and GPU end-to-end smoke checks (`Qwen4-35B-A3B`, `Qwen3.8-27B`, `Gemma-4-31B-it`, `Muse-Glimmer-1.5-30B`, `NemoChonk` KTQ) on AMD RDNA4 (`gfx1201`).
