@@ -3351,6 +3351,11 @@ std::string Fleet::check(const std::string& text, const std::string& origin, Fle
 }
 
 std::string Fleet::reload() {
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: direct .omni CLI launches have no YAML file on disk; refuse
+     * SIGHUP / POST /admin/reload cleanly instead of trying to read the multi-GB .omni binary. */
+    if (std::string reason = rad::fleet::reload_refusal_reason(fc_); !reason.empty()) return reason;
+#endif
     std::string text;
     if (!read_file_bytes(fc_.path, &text))
         return fc_.path + ": cannot read the configuration: " + std::strerror(errno);
@@ -4401,6 +4406,28 @@ int Fleet::run() {
 }
 
 }  // namespace
+
+#ifdef RAD_OMNI_ONLY
+std::string reload_refusal_reason(const FleetConfig& fc) {
+    if (!fc.from_cli_omni) return {};
+    std::string safe;
+    safe.reserve(fc.path.size());
+    for (unsigned char ch : fc.path) {
+        if      (ch == '\n') safe += "\\n";
+        else if (ch == '\r') safe += "\\r";
+        else if (ch == '\t') safe += "\\t";
+        else if (ch < 0x20u || ch == 0x7fu) {
+            char buf[5];
+            snprintf(buf, sizeof(buf), "\\x%02x", ch);
+            safe += buf;
+        } else {
+            safe.push_back((char)ch);
+        }
+    }
+    return safe + ": launched directly from .omni CLI (no YAML file to reload); "
+                  "restart with --config FILE to use live reload";
+}
+#endif
 
 int run(FleetConfig& fc) {
     Fleet f(std::move(fc));

@@ -183,6 +183,14 @@
   - **Legacy Optional Snapshot Archived:** Pre-refresh v3.0.0 coding major versions (Node 22, Next 15, Zod 3, Vite 6, Prisma 6, Django 5, Polars 1, Python 3.14, etc.) archived as `legacy_v300_coding_snapshot.tar.gz` (`14,343` docs) for users maintaining older stacks.
   - **CPU Verification:** Verified `25/25` `EXACT` hits across updated versions via `cos_exec_cli` with `0` JSON parse errors and `0` stderr warnings; regenerated [`docs/KNOWLEDGE_BASE_CATALOG.md`](KNOWLEDGE_BASE_CATALOG.md).
 
+### 5.5 Zero-YAML `.omni` Direct CLI Launch (`OMNI-ONLY — DO NOT UPSTREAM`)
+
+- **1-Command Plug-and-Play `.omni` Launch (`core/fleet/config.{h,cpp}`, `core/fleet/fleet.cpp`, `core/main.cpp`):**
+  - Starting in `v3.1.0`, self-contained `.omni` bundles can launch directly without a `radiance.yaml` file via `radiance /models/YOUR_MODEL.omni [--port N] [--host ADDR] [--tp N] [--check]` (or `-m` / `--model`), with `radiance.yaml` (`--config FILE`) remaining optional for multi-model fleets and custom tuning.
+  - **Strict `.omni`-only gate:** Triggers solely on case-insensitive `.omni` paths (rejecting bare `.omni` dotfiles, directories, dangling symlinks, FIFOs, and other non-regular files) and verifies the 8-byte `OMNI\0\0\0\x01` container magic header when the file exists on disk (rejecting renamed `.rad` or invalid files with a clear error). Non-`.omni` paths (`.rad` files, Hugging Face directories/repo IDs) and unsupported flags strictly fall through to upstream `refuse_flags()` requiring `--config FILE`.
+  - **Injection-safe structured synthesis & safe reload guard:** Synthesizes `rad::fleet::FleetConfig` directly via `config_parse()` (zero YAML string interpolation — immune to spaces, colons, quotes, newlines, or YAML syntax in paths), derives a clean served model ID from the container basename with a `"default"` alias (so both `"model": "default"` and the container's model ID work), and refuses `SIGHUP` / `POST /admin/reload` cleanly instead of reading a multi-GB binary `.omni` container.
+  - Verified by `tests/omni_cli_launch_test.cpp` + `tests/fleet_config_test.cpp` (GCC Release + ASan+UBSan+LSan `detect_leaks=1`).
+
 ---
 
 ## 6. Upstream Items Intentionally Skipped or Rejected (`DANGER` / Regressions)

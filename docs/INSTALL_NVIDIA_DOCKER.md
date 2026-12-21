@@ -99,9 +99,28 @@ Download a plug-and-play `.omni` bundle into `~/models/` from **[https://hugging
 
 ---
 
-## Step 4 — Create `radiance.yaml`
+## Step 4 — Start Radiance Omni
 
-Radiance reads its settings from a small YAML file (`radiance --config FILE`). Replace `YOUR_MODEL.omni` with the exact filename you downloaded into `~/models/`:
+> **Starting in `v3.1.0`:** Self-contained `.omni` containers can launch directly in **one command** without creating a `radiance.yaml` file (`radiance /models/YOUR_MODEL.omni --port 8000`). Replace `YOUR_MODEL.omni` below with the exact filename you downloaded into `~/models/`.
+>
+> **Note:** Unlike the AMD container, the Blackwell container's default command runs `bw_selftest`, so always include `radiance ...` at the end when serving a model.
+
+```bash
+docker run -d --name radiance \
+  --network host --init --ulimit memlock=-1 --ulimit core=0:0 \
+  --security-opt seccomp=unconfined --gpus all \
+  -v "$HOME/models:/models:ro" \
+  ghcr.io/rkcth/radiance-omni:blackwell-latest \
+  radiance /models/YOUR_MODEL.omni --port 8000
+```
+
+*(Running **2 matching Blackwell GPUs**? Append `--tp 2` after `--port 8000`!)*
+
+> **Tip:** To validate your launch flags before starting, run the same command with `--rm` instead of `-d --name radiance` and add `--check` at the end.
+
+### Optional — Using `radiance.yaml` (Multi-Model, Custom Tuning, or `.rad` Files)
+
+For multi-model fleets, custom YAML tuning, `.rad` files (which still require `--config FILE`), or `v3.0.0` images, create `~/radiance/radiance.yaml`:
 
 ```bash
 mkdir -p ~/radiance
@@ -111,29 +130,11 @@ server:
 
 models:
   default:
-    model: /models/YOUR_MODEL.omni
+    model: /models/YOUR_MODEL.omni   # or /models/YOUR_MODEL.rad for .rad containers
 EOF
 ```
 
-*(Running **2 matching Blackwell GPUs**? Add `    tp: 2` directly under `model: /models/YOUR_MODEL.omni`!)*
-
----
-
-## Step 5 — Start Radiance Omni
-
-> **Note:** Unlike the AMD container, the Blackwell container's default command runs `bw_selftest`, so always include `radiance --config /etc/radiance/radiance.yaml` at the end when serving a model.
-
-```bash
-docker run -d --name radiance \
-  --network host --init --ulimit memlock=-1 --ulimit core=0:0 \
-  --security-opt seccomp=unconfined --gpus all \
-  -v "$HOME/models:/models:ro" \
-  -v "$HOME/radiance/radiance.yaml:/etc/radiance/radiance.yaml:ro" \
-  ghcr.io/rkcth/radiance-omni:blackwell-latest \
-  radiance --config /etc/radiance/radiance.yaml
-```
-
-> **Tip:** To validate your `radiance.yaml` before starting, run the same command with `--rm` instead of `-d --name radiance` and add `--check` at the end.
+Then mount `-v "$HOME/radiance/radiance.yaml:/etc/radiance/radiance.yaml:ro"` and replace `radiance /models/YOUR_MODEL.omni --port 8000` with `radiance --config /etc/radiance/radiance.yaml`.
 
 > **Why these Docker flags matter:**
 > - `--gpus all`: Exposes your NVIDIA GPU(s) to the container via the NVIDIA Container Toolkit. (To restrict to one card on a multi-GPU system, use `--gpus '"device=0"'`.)
@@ -143,7 +144,7 @@ docker run -d --name radiance \
 
 ---
 
-## Step 6 — Verify & Connect Your Apps
+## Step 5 — Verify & Connect Your Apps
 
 1. **Watch startup logs** (press `Ctrl+C` anytime to close the log view — the server keeps running in the background):
    ```bash
@@ -164,9 +165,9 @@ docker run -d --name radiance \
 | **View live logs** | `docker logs -f radiance` |
 | **Stop the server** | `docker stop radiance` |
 | **Start it again later** | `docker start radiance` |
-| **Restart after editing `radiance.yaml`** | `docker restart radiance` |
+| **Restart after editing `radiance.yaml`** *(when using YAML)* | `docker restart radiance` |
 | **Remove container (to switch flags or upgrade)** | `docker rm -f radiance` |
-| **Update to the newest release** | `docker pull ghcr.io/rkcth/radiance-omni:blackwell-latest && docker rm -f radiance` *(then re-run Step 5)* |
+| **Update to the newest release** | `docker pull ghcr.io/rkcth/radiance-omni:blackwell-latest && docker rm -f radiance` *(then re-run Step 4)* |
 
 ---
 

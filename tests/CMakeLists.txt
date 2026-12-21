@@ -39,7 +39,7 @@ set(RAD_SUITE_CORE_TESTS
     config_test cputail_test cvec_test diag_test diagnose_test engine_base_refill_test
     engine_memory_guard_test engine_quiet_test fleet_config_test gguf_pair_test gpu_family_test hostbench_test
     hostmem_test issue_div_test kernel_contract_test kld_test kv_i4r_test kv_prefix_state_test
-    kv_window_test mtp_block_test mtp_rrs_test p4b_kv_ring_test place_test plugin_options_test
+    kv_window_test mtp_block_test mtp_rrs_test omni_cli_launch_test p4b_kv_ring_test place_test plugin_options_test
     plugin_test shard_auto_test share_test spechub_wiring_test systemone_test xstats_test yarn_test)
 set(RAD_SUITE_TEXT_TESTS
     adversarial_input_test chat_test chatparse_harmony_test chatparse_muse_test ernie55_chat_test json_test
