@@ -865,6 +865,14 @@ std::string Metrics::render() const {
                           L, (double)lb.c2_stage2);
             }
         }
+        if (lb.think_loop_on || lb.think_loop_triggers > 0 || lb.think_loop_exits > 0) {
+            w.counter("radiance:think_loop_triggers_total",
+                      "OMNI-ONLY thinking-only soft loop breaker detections inside thinking phase.",
+                      L, (double)lb.think_loop_triggers);
+            w.counter("radiance:think_loop_exits_total",
+                      "OMNI-ONLY thinking-only soft loop breaker Stage-2 smooth think_exit activations.",
+                      L, (double)lb.think_loop_exits);
+        }
     }
 
     return w.out;

@@ -517,6 +517,7 @@ struct CastRuntimeConfig {
     int32_t post_tool_token        = -1;
     bool    report_route_to_sink   = false;  /* publish prefill route to Request::sink for route-coupled TTC */
     bool    route_sampling         = false;  /* OMNI-ONLY: readback prefill route to apply HATS per-route sampling */
+    bool    track_loop_base_route  = false;  /* OMNI-ONLY: readback prefill route so Stage-1 loop steer can restore */
     bool    suppress_steer_on_tools = false; /* opt-in Guard 1: bypass CAST steer when Request::cast_suppress_steer */
     bool    suspend_in_code_fences  = false; /* opt-in Guard 2: suspend OUTPUT steering inside code fences / <tool_call> */
     std::shared_ptr<const CastFenceVocab> fence_vocab;
@@ -524,6 +525,10 @@ struct CastRuntimeConfig {
      * (non-owning pointers into Engine's fixed arrays; null when OFF => 0% overhead). */
     const float*    softshield_by_card  = nullptr;
     const uint64_t* softshield_card_seq = nullptr;
+    /* OMNI-ONLY: Thinking-Only Soft Loop Breaker Stage-1 brevity-expert steering phase override
+     * per card (`0 = inactive`, `2 = THINK_EARLY`, `3 = THINK_LATE`; null when OFF => 0 overhead). */
+    const int32_t*  think_loop_steer_phase_by_card = nullptr;
+    const uint64_t* think_loop_steer_seq_by_card   = nullptr;
     /* HATS Phase 2: opt-in 4-bit turn-context route masks & factorized dual-slot OUTPUT_ROUTE
      * persistence (all false/null by default -> 100% bit-exact legacy d_cast_on_rows!). */
     bool                             has_route_ctx_masks     = false;

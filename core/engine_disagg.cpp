@@ -203,13 +203,16 @@ Engine::HandoffStats Engine::handoff_stats() const {
 
 Engine::LoopBreakerStats Engine::loop_breaker_stats() const {
     LoopBreakerStats s;
-    s.enabled   = (loop_breaker_mode_ != LoopBreakerMode::Off);
-    s.mode      = loop_breaker_mode_name(loop_breaker_mode_);
-    s.c2_exit   = loop_breaker_cfg_.c2_exit_enabled;
-    s.c1_stage1 = lb_c1_stage1_.load(std::memory_order_relaxed);
-    s.c1_stage2 = lb_c1_stage2_.load(std::memory_order_relaxed);
-    s.c2_nudge  = lb_c2_nudge_.load(std::memory_order_relaxed);
-    s.c2_stage2 = lb_c2_stage2_.load(std::memory_order_relaxed);
+    s.enabled             = (loop_breaker_mode_ != LoopBreakerMode::Off);
+    s.mode                = loop_breaker_mode_name(loop_breaker_mode_);
+    s.c2_exit             = loop_breaker_cfg_.c2_exit_enabled;
+    s.c1_stage1           = lb_c1_stage1_.load(std::memory_order_relaxed);
+    s.c1_stage2           = lb_c1_stage2_.load(std::memory_order_relaxed);
+    s.c2_nudge            = lb_c2_nudge_.load(std::memory_order_relaxed);
+    s.c2_stage2           = lb_c2_stage2_.load(std::memory_order_relaxed);
+    s.think_loop_enabled  = effective_think_loop_enabled();
+    s.think_loop_triggers = think_loop_triggers_.load(std::memory_order_relaxed);
+    s.think_loop_exits    = think_loop_exits_.load(std::memory_order_relaxed);
     return s;
 }
 

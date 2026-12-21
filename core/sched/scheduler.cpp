@@ -953,6 +953,32 @@ bool Scheduler::committed_seq(uint64_t seq, uint64_t* n_out, bool* live) const {
     return false;
 }
 
+bool Scheduler::copy_output_tail(uint64_t id, size_t from, std::vector<int32_t>* out,
+                                 size_t* out_total) const {
+    if (out) out->clear();
+    if (out_total) *out_total = 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(id);
+    if (it == by_id_.end()) return false;
+    const SchedReq& s = *reqs_[(size_t)it->second];
+    if (!s.req || s.req->state != ReqState::Running) return false;
+    const auto& o = s.req->output;
+    if (out_total) *out_total = o.size();
+    if (out && from < o.size()) {
+        out->assign(o.begin() + (std::ptrdiff_t)from, o.end());
+    }
+    return true;
+}
+
+bool Scheduler::seq_owns_card(uint64_t id, int32_t card) const {
+    if (card < 0) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(id);
+    if (it == by_id_.end()) return false;
+    const SchedReq& s = *reqs_[(size_t)it->second];
+    return s.req && s.req->state == ReqState::Running && s.card == card;
+}
+
 int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_t* parents) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_id_.find(id);

@@ -52,15 +52,19 @@ struct HandoffCounters {
     int64_t p2p_ring_cap_slots = 0, p2p_ring_free_slots = 0;
 };
 
-/* Opt-in Zero-VRAM Pure-CPU Loop-Breaker counters (`--loop-breaker on|c1`). */
+/* Opt-in Zero-VRAM Pure-CPU Loop-Breaker counters (`--loop-breaker on|c1`) and OMNI-ONLY
+ * Thinking-Only Soft Loop Breaker telemetry (`think_loop_triggers_total`, `think_loop_exits_total`). */
 struct LoopBreakerCounters {
-    bool        on        = false;
-    std::string mode      = "off";
-    bool        c2_exit   = false;
-    int64_t     c1_stage1 = 0;
-    int64_t     c1_stage2 = 0;
-    int64_t     c2_nudge  = 0;
-    int64_t     c2_stage2 = 0;
+    bool        on                  = false;
+    std::string mode                = "off";
+    bool        c2_exit             = false;
+    int64_t     c1_stage1           = 0;
+    int64_t     c1_stage2           = 0;
+    int64_t     c2_nudge            = 0;
+    int64_t     c2_stage2           = 0;
+    bool        think_loop_on       = false;
+    int64_t     think_loop_triggers = 0;
+    int64_t     think_loop_exits    = 0;
 };
 
 /* ------------------------------------------------------------------ primitives */

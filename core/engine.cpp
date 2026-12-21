@@ -1940,6 +1940,7 @@ int Engine::prepare_release(const RadBatch* b) {
     }
     /* A checkpoint inside the step: every rank's Ctx copies into its stage (Ctx::set_ckpt_snap). */
     RAD_TRY(issue_cast_out_route_seeds());
+    RAD_TRY(issue_think_loop_route_writes());
     return ckpt_stage_arm(b);
 }
 
@@ -1953,8 +1954,9 @@ int Engine::issue_ahead(const RadBatch** out) {
      * before advancing speculative drafts. Opt-in Guard-2 fence tracking only skips issue-ahead on
      * non-tree steps that actually carry an active, unsuppressed CAST sequence (leaving non-CAST,
      * Guard-1 tool traffic, and legacy bundles at full pipelining). */
-    if (cvec_.has_cast_gates() || cvec_.has_think_exit() ||
+    if (cvec_.has_cast_gates() || cvec_.has_think_exit() || effective_think_loop_enabled() ||
         think_exit_any_active_ || !think_exit_pending_.empty() || !think_exit_force_pos_.empty() ||
+        think_loop_any_active_ || !think_loop_pending_.empty() || !think_loop_route_writes_.empty() ||
         (mguard_.loaded() && !mguard_gpu_active_) ||
         loop_breaker_any_active_) return RAD_OK;
     if (softshield_.loaded() && softshield_tap_rt_[kSoftShieldTapRtBound] != 0) {
@@ -2661,6 +2663,7 @@ int Engine::step_loop() {
         if (t_on) phase_mark(PH_COMMIT);
         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return fail_loop(st); }
         think_exit_commit_step(plan, so, res);
+        think_loop_commit_step(plan, so, res);
         multilingual_guard_commit_step(plan, so, res);
         loop_breaker_commit_step(plan, so, res);
 
@@ -3226,32 +3229,61 @@ bool Engine::effective_effort_think_cap_enabled() const {
 #endif
 }
 
+bool Engine::effective_think_loop_enabled() const {
+#ifdef RAD_OMNI_ONLY
+    if (cfg_.given.count("--hats-think-loop-exit") > 0)
+        return cfg_.hats_think_loop_exit;
+    return cvec_.has_think_loop_detect();
+#else
+    return false;
+#endif
+}
+
 /* Stage-2 Zero-KV `</think>` / Muse `<|eom|>` sampler logit-bias / deterministic force-close exit:
  * computes per-row boosts and deterministic single-/multi-token close overrides from strictly
- * committed (in_think, t_think, pid_u, force_pos) while ranks are parked. Disabled by default when
- * neither `.hats` think_exit nor the reasoning_effort cap applies -> immediate return with zero
- * overhead. */
+ * committed (in_think, t_think, pid_u, force_pos) while ranks are parked. Also applies any
+ * Stage-2 trigger armed by the OMNI-ONLY Thinking-Only Soft Loop Breaker (strictly inside thinking
+ * phase, never touching visible answers/code/JSON/tool calls) and stages `think_loop_pending_`
+ * for post-commit advancement in `think_loop_commit_step()`. Disabled by default when neither
+ * `.hats` think_exit, effort cap, nor thinking-loop detection applies -> immediate return. */
 void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
     think_exit_rows_.clear();
     think_exit_forced_.clear();
     think_exit_pending_.clear();
+    think_loop_pending_.clear();
     const bool effort_cap_on = effective_effort_think_cap_enabled();
-    if ((!cvec_.has_think_exit() && !effort_cap_on) || score_only_ || embedding_) {
+    const bool think_loop_on = effective_think_loop_enabled();
+    if ((!cvec_.has_think_exit() && !effort_cap_on && !think_loop_on) || score_only_ || embedding_) {
         think_exit_any_active_ = false;
+        think_loop_any_active_ = false;
         return;
     }
     if (so.n_rows <= 0) {
         /* Keep pipelining paused across chunked-prefill steps when any sequence is mid-force-close
-         * so a subsequent step cannot clobber single-buffered `think_exit_pending_`. */
+         * or has an armed thinking-loop intervention so a subsequent step cannot clobber state. */
         if (think_exit_force_pos_.empty()) think_exit_any_active_ = false;
+        bool any_loop_armed = false;
+        for (const auto& kv : think_loop_states_) {
+            if (kv.second.is_armed()) { any_loop_armed = true; break; }
+        }
+        think_loop_any_active_ = any_loop_armed || !think_loop_route_writes_.empty();
         return;
     }
     think_exit_any_active_ = !think_exit_force_pos_.empty();
+    bool any_loop_active_here = false;
 
     const int64_t max_model_len = cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train;
     /* Account for 1-deep pipelining + worst-case speculative verify window across 2 in-flight
      * steps + current step's speculative rows (`3 * RAD_SCHED_MAX_SPEC + 16`). */
     const int64_t pipe_lead = 3 * (int64_t) RAD_SCHED_MAX_SPEC + 16;
+    const bool is_muse_model = (is_muse_chat_fmt_ || muse_think_channel_.valid());
+#ifdef RAD_OMNI_ONLY
+    const bool cli_loop_given = (cfg_.given.count("--hats-think-loop-exit") > 0);
+    const bool cli_loop_val   = cfg_.hats_think_loop_exit;
+#else
+    const bool cli_loop_given = false;
+    const bool cli_loop_val   = false;
+#endif
 
     std::vector<CastThinkExitRowAction> actions;
     for (size_t i = 0; i < plan.e.size(); ++i) {
@@ -3260,36 +3292,33 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
         const Request* r = e.req;
         if (!r) continue;
 
+        const bool guard1_suppressed =
+            cast_steer_suppressed(*r, cast_cfg_.suppress_steer_on_tools);
         const int32_t eff_cap =
             (effort_cap_on && !r->cvec_explicit_off)
                 ? cast_resolve_effort_think_cap(r->reasoning_effort, r->reasoning_effort_explicit,
                                                 r->max_tokens_explicit, max_model_len, true)
                 : 0;
 
-        /* Per-request reasoning_effort & HATS Phase 2 turn-context resolution: resolves
-         * think_exit_by_effort[effort] -> base cast.think_exit, applies optional turn-adaptive
-         * diag / routine overrides, then applies `eff_cap` as an upper bound (or builds a
-         * standalone effort-only config when no `.hats` think_exit is active). */
-        bool has_base = false;
-        const CastThinkExitConfig* base_ptr = nullptr;
-        const char* te_bucket = "default";
-        CastThinkExitConfig cfg{};
-        if (r->use_cast && cvec_.has_think_exit()) {
-            const CastThinkExitConfig& base_cfg = cvec_.think_exit_for_effort(r->reasoning_effort);
-            if (base_cfg.enabled) {
-                base_ptr = &base_cfg;
-                cfg = base_cfg.resolved_for_turn_ctx(r->cast_turn_ctx, &te_bucket);
-                has_base = true;
+        ThinkLoopResolvedConfig resolved = think_loop_resolve_step_config(
+            cvec_, r->use_cast, r->cvec_explicit_off, guard1_suppressed, is_muse_model,
+            r->reasoning_effort, r->cast_turn_ctx, eff_cap, think_loop_on,
+            cli_loop_given, cli_loop_val);
+        if (resolved.bypassed) {
+            /* Explicit `"control_vector": false` -> 100% bypassed for exact stock A/B parity. */
+            if (!think_loop_states_.empty()) think_loop_states_.erase(e.seq);
+            if (e.card >= 0 && e.card < kCastMaxSeqSlots &&
+                think_loop_steer_seq_[(size_t)e.card] == e.seq) {
+                think_loop_steer_phase_[(size_t)e.card] = 0;
+                think_loop_steer_seq_[(size_t)e.card]   = 0;
             }
-        }
-        if (has_base) {
-            if (eff_cap > 0) cfg = cast_think_exit_apply_effort_cap(cfg, eff_cap);
-        } else if (eff_cap > 0) {
-            cfg = cast_think_exit_make_effort_only_config(eff_cap);
-        } else {
             continue;
         }
-        if (!cfg.enabled) continue;
+        CastThinkExitConfig cfg = resolved.cfg;
+        const bool has_base = resolved.has_base;
+        const CastThinkExitConfig* base_ptr = resolved.base_ptr;
+        const char* te_bucket = resolved.bucket;
+        if (!cfg.enabled && !cfg.loop_detect) continue;
 
         const float gate_u_max =
             (has_base && cfg.pid_gate_index >= 0 &&
@@ -3297,8 +3326,6 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
                 ? cvec_.cast_gates[(size_t) cfg.pid_gate_index].u_max
                 : 1.0f;
         float pid_u = 0.0f;
-        const bool guard1_suppressed =
-            cast_steer_suppressed(*r, cast_cfg_.suppress_steer_on_tools);
         if (has_base && !guard1_suppressed && cfg.pid_gate_index >= 0 && e.card >= 0 &&
             e.card < kCastMaxSeqSlots && !cast_pid_last_u_.empty() &&
             cast_pid_card_seq_[(size_t) e.card] == e.seq) {
@@ -3307,6 +3334,7 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
         }
 
         auto near_exit_ceiling = [&](bool in_think, int64_t t_think, bool may_enter_soon) -> bool {
+            if (!cfg.enabled) return false;
             if (!in_think && !may_enter_soon) return false;
             if (cfg.max_think_tokens > 0 && t_think + pipe_lead >= (int64_t) cfg.max_think_tokens)
                 return true;
@@ -3320,6 +3348,11 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
             return false;
         };
 
+        auto near_stage1_entry = [&](bool in_think, int64_t t_think) -> bool {
+            if (!cfg.loop_detect || cfg.loop_steer_expert < 0 || !in_think) return false;
+            return t_think + pipe_lead >= (int64_t) cfg.loop_min_think_tokens;
+        };
+
         const int n_pos = 1 + std::max<int>(0, e.n_spec);
         actions.clear();
 
@@ -3328,7 +3361,7 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
          * `to=user`, `to=commentary`, or `to=<tool>` ATEM channels. Muse models NEVER fall back to
          * channel-blind `cast_think_exit_plan_rows()` (if channel info is unavailable or a bundle
          * specifies an incompatible close token, skip think_exit safely instead). */
-        if (is_muse_chat_fmt_ || muse_think_channel_.valid()) {
+        if (is_muse_model) {
             const bool muse_cfg_ok =
                 muse_think_channel_.valid() &&
                 (meta_.n_vocab <= 0 || muse_think_channel_.eom_tok < meta_.n_vocab) &&
@@ -3336,6 +3369,20 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
                  (cfg.think_close_len == 1 && cfg.think_close_seq[0] == muse_think_channel_.eom_tok)) &&
                 (cfg.think_close_token < 0 || cfg.think_close_token == muse_think_channel_.eom_tok);
             if (!muse_cfg_ok) continue;
+
+            if (cfg.loop_detect) {
+                auto& tr = think_loop_states_[e.seq];
+                if (!tr.initialized || !tr.is_muse) {
+                    tr.init_muse(muse_think_channel_, r->prompt,
+                                 static_cast<uint32_t>(std::max<int32_t>(16, cfg.loop_min_span)));
+                }
+                cfg = tr.effective_think_exit(cfg);
+                if (tr.stage() == ThinkLoopStage::Stage2Exit) think_exit_any_active_ = true;
+                if (tr.is_armed()) any_loop_active_here = true;
+                think_loop_pending_.push_back(ThinkLoopPending{
+                    e.seq, e.card, e.is_prefill, /*is_muse=*/true, cfg });
+            }
+            if (!cfg.enabled) continue;
 
             bool base_in_self = false;
             int64_t base_self_body = 0;
@@ -3380,6 +3427,29 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
         const ReasoningSpan span =
             cast_think_exit_resolve_span(cfg, r->sp.reasoning, def_span, meta_.n_vocab);
         if (!span.has_close_seq()) continue;
+
+        if (cfg.loop_detect && !think_loop_effort_is_off(r->reasoning_effort) &&
+            (span.starts_open || !reasoning_prompt_closed_think(r->prompt, span))) {
+            auto& tr = think_loop_states_[e.seq];
+            if (!tr.initialized || tr.is_muse) {
+                /* Trust chat-template `starts_open` when the request already carried a span
+                 * (so `enable_thinking: false` prompts mentioning literal `<think>`/`[THINK]`
+                 * never flip `starts_open` on); probe prompt tail only when no span was set. */
+                const bool probe_prompt_open = !r->sp.reasoning.has_close_seq();
+                tr.init_span(span, r->prompt,
+                             static_cast<uint32_t>(std::max<int32_t>(16, cfg.loop_min_span)),
+                             probe_prompt_open);
+            }
+            if (tr.has_think) {
+                cfg = tr.effective_think_exit(cfg);
+                if (tr.stage() == ThinkLoopStage::Stage2Exit) think_exit_any_active_ = true;
+                if (tr.is_armed() || near_stage1_entry(tr.was_in_think, tr.rc.body))
+                    any_loop_active_here = true;
+                think_loop_pending_.push_back(ThinkLoopPending{
+                    e.seq, e.card, e.is_prefill, /*is_muse=*/false, cfg });
+            }
+        }
+        if (!cfg.enabled) continue;
 
         uint8_t prev_fp = 0;
         if (span.effective_close_len() > 1) {
@@ -3438,6 +3508,179 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
             }
             think_exit_pending_.push_back(pend);
         }
+    }
+
+    if (!any_loop_active_here) {
+        for (const auto& kv : think_loop_states_) {
+            if (kv.second.is_armed()) { any_loop_active_here = true; break; }
+        }
+    }
+    think_loop_any_active_ = any_loop_active_here;
+}
+
+/* Post-commit advancement for OMNI-ONLY Thinking-Only Soft Loop Breaker.
+ * Runs strictly AFTER `finish_cast_route_readback()` + `sched_.commit(res)` and BEFORE the next
+ * step's `sched_.step()` (`d_cast_on_rows`) and `prepare_release()` (`issue_think_loop_route_writes`),
+ * eliminating 1-step `seq_route`/`cast_on_rows` phase desyncs, handling KV preemption/re-prefill
+ * re-binding cleanly, and reading committed tokens thread-safely under Scheduler's mutex. */
+void Engine::think_loop_commit_step(const StepPlan& /*plan*/, const StepOut& /*so*/,
+                                    const Scheduler::StepResult& /*res*/) {
+    if (think_loop_pending_.empty()) return;
+
+    auto queue_route_write = [&](uint64_t seq, int32_t card, int32_t raw_route) {
+        if (card < 0 || card >= kCastMaxSeqSlots) return;
+        for (ThinkLoopRouteWrite& w : think_loop_route_writes_) {
+            if (w.card == card) {
+                w.seq       = seq;
+                w.raw_route = raw_route;
+                return;
+            }
+        }
+        think_loop_route_writes_.push_back(ThinkLoopRouteWrite{ seq, card, raw_route });
+    };
+
+    auto erase_route_write = [&](uint64_t seq, int32_t card) {
+        if (think_loop_route_writes_.empty()) return;
+        think_loop_route_writes_.erase(
+            std::remove_if(think_loop_route_writes_.begin(), think_loop_route_writes_.end(),
+                           [seq, card](const ThinkLoopRouteWrite& w) {
+                               return w.seq == seq && w.card == card;
+                           }),
+            think_loop_route_writes_.end());
+    };
+
+    auto clear_stage1_for_seq = [&](uint64_t seq, int32_t card) {
+        if (card >= 0 && card < kCastMaxSeqSlots &&
+            think_loop_steer_seq_[(size_t)card] == seq) {
+            think_loop_steer_phase_[(size_t)card] = 0;
+            think_loop_steer_seq_[(size_t)card]   = 0;
+            /* Explicitly restore base_route (INCLUDING -1 abstained!) whenever recorded. */
+            if (think_loop_base_route_seq_[(size_t)card] == seq) {
+                queue_route_write(seq, card, think_loop_base_route_[(size_t)card]);
+            } else {
+                erase_route_write(seq, card);
+            }
+        }
+        /* Clear any stale binding left on a previous card after KV preemption. */
+        for (size_t c = 0; c < (size_t)kCastMaxSeqSlots; ++c) {
+            if (think_loop_steer_seq_[c] == seq) {
+                think_loop_steer_seq_[c]   = 0;
+                think_loop_steer_phase_[c] = 0;
+                erase_route_write(seq, (int32_t)c);
+            }
+        }
+    };
+
+    auto bind_stage1_card = [&](uint64_t seq, int32_t card, int32_t expert) -> bool {
+        if (card < 0 || card >= kCastMaxSeqSlots) return false;
+        if (think_loop_base_route_seq_[(size_t)card] != seq) return false;
+        int32_t r_match = -1, steer_phase = 0;
+        if (!think_loop_resolve_steer_route(cvec_, expert, &r_match, &steer_phase))
+            return false;
+        for (size_t c = 0; c < (size_t)kCastMaxSeqSlots; ++c) {
+            if ((int32_t)c != card && think_loop_steer_seq_[c] == seq) {
+                think_loop_steer_seq_[c]   = 0;
+                think_loop_steer_phase_[c] = 0;
+                erase_route_write(seq, (int32_t)c);
+            }
+        }
+        think_loop_steer_phase_[(size_t)card] = steer_phase;
+        think_loop_steer_seq_[(size_t)card]   = seq;
+        queue_route_write(seq, card, r_match);
+        return true;
+    };
+
+    for (const ThinkLoopPending& pend : think_loop_pending_) {
+        auto it = think_loop_states_.find(pend.seq);
+        if (it == think_loop_states_.end()) continue;
+        ThinkLoopStreamTracker& tr = it->second;
+
+        size_t total_out = 0;
+        const bool live = sched_.copy_output_tail(pend.seq, tr.output_seen,
+                                                  &think_loop_tail_buf_, &total_out);
+        if (!live) continue;
+
+        /* Defensive rollback if output somehow shrank (never expected on monotonic seq ids). */
+        if (total_out < tr.output_seen) {
+            clear_stage1_for_seq(pend.seq, pend.card);
+            tr.reset();
+            continue;
+        }
+
+        CastThinkExitConfig eff_cfg = pend.cfg;
+        /* Require a recorded base route on `pend.card` before allowing Stage-1 route overwrite;
+         * otherwise fall back directly to Stage 2 smooth think_exit so base route can never leak. */
+        if (eff_cfg.loop_steer_expert >= 0 &&
+            (pend.card < 0 || pend.card >= kCastMaxSeqSlots ||
+             think_loop_base_route_seq_[(size_t)pend.card] != pend.seq)) {
+            eff_cfg.loop_steer_expert = -1;
+        }
+
+        auto on_event = [&](const ThinkLoopStepEvent& ev) {
+            if (ev.left_think) {
+                clear_stage1_for_seq(pend.seq, pend.card);
+                return;
+            }
+            if (ev.triggered)
+                think_loop_triggers_.fetch_add(1, std::memory_order_relaxed);
+            if (ev.stage1_entered) {
+                RAD_INFO("think_loop_breaker: seq=%llu stage1_steer reason=%s think_tok=%lld "
+                         "expert=%d grace=%d",
+                         (unsigned long long) pend.seq, think_loop_reason_name(ev.reason),
+                         (long long) ev.think_tokens, (int) ev.active_steer_expert,
+                         (int) eff_cfg.loop_grace_tokens);
+                (void)bind_stage1_card(pend.seq, pend.card, ev.active_steer_expert);
+            }
+            if (ev.stage1_recovered) {
+                RAD_INFO("think_loop_breaker: seq=%llu stage1_recovered think_tok=%lld",
+                         (unsigned long long) pend.seq, (long long) ev.think_tokens);
+                clear_stage1_for_seq(pend.seq, pend.card);
+            }
+            if (ev.stage2_entered) {
+                think_loop_exits_.fetch_add(1, std::memory_order_relaxed);
+                RAD_INFO("think_loop_breaker: seq=%llu soft_exit reason=%s think_tok=%lld "
+                         "(span=%u rep=%u uniq4=%u/%u) -> arming smooth think_exit",
+                         (unsigned long long) pend.seq, think_loop_reason_name(ev.reason),
+                         (long long) ev.think_tokens, ev.matched_span, ev.matched_repeats,
+                         ev.unique_4grams, ev.novelty_window);
+                clear_stage1_for_seq(pend.seq, pend.card);
+            }
+        };
+
+        /* KV preemption / re-prefill recovery: if a sequence re-prefilled after preemption while
+         * still in Stage1Steer, `hc_cast_route` just wrote `base_route` to `seq_route[card]`;
+         * re-bind `think_loop_steer_*` and re-queue `r_match` for the next decode step! */
+        const bool was_stage1 = (tr.stage() == ThinkLoopStage::Stage1Steer);
+        if (!think_loop_tail_buf_.empty()) {
+            tr.push_committed_tokens(
+                think_loop_tail_buf_.data(), think_loop_tail_buf_.size(), eff_cfg,
+                pend.is_muse ? &muse_think_channel_ : nullptr, on_event);
+        }
+        if (tr.stage() == ThinkLoopStage::Stage1Steer &&
+            (pend.is_prefill ||
+             (was_stage1 && pend.card >= 0 && pend.card < kCastMaxSeqSlots &&
+              (think_loop_steer_seq_[(size_t)pend.card] != pend.seq ||
+               think_loop_base_route_seq_[(size_t)pend.card] != pend.seq)))) {
+            if (!bind_stage1_card(pend.seq, pend.card, tr.active_steer_expert())) {
+                /* Preemption + prefix-cache reuse skipped prefill-last routing (so `base_route`
+                 * is unavailable for this card): clear any stale `think_loop_steer_seq_` bindings
+                 * across all cards and exit Stage 1 cleanly so stale/foreign routes are never used. */
+                clear_stage1_for_seq(pend.seq, pend.card);
+                tr.state.stage               = ThinkLoopStage::Idle;
+                tr.state.active_steer_expert = -1;
+                tr.state.stage1_elapsed      = 0u;
+                if (tr.state.stage1_episodes < 255u) ++tr.state.stage1_episodes;
+            }
+        }
+    }
+    think_loop_pending_.clear();
+
+    bool any_loop_armed = false;
+    for (const auto& kv : think_loop_states_) {
+        if (kv.second.is_armed()) { any_loop_armed = true; break; }
+    }
+    if (any_loop_armed || !think_loop_route_writes_.empty()) {
+        think_loop_any_active_ = true;
     }
 }
 
@@ -3524,7 +3767,11 @@ static void publish_cast_route_events(const ControlVector& cvec,
                                       bool cast_trace_on, CastOutRouteCache* out_cache,
                                       const std::string& profile_id = "",
                                       bool route_sampling_enabled = false,
-                                      const std::function<bool(const SamplingParams&)>& admit_fn = nullptr) {
+                                      const std::function<bool(const SamplingParams&)>& admit_fn = nullptr,
+                                      int32_t* base_route_by_card = nullptr,
+                                      uint64_t* base_route_seq_by_card = nullptr,
+                                      uint64_t* steer_seq_by_card = nullptr,
+                                      int32_t* steer_phase_by_card = nullptr) {
     for (const CastRouteEvent& ev : route_events) {
         const int32_t card = ev.card;
         if (card < 0 || card >= kCastMaxSeqSlots) continue;
@@ -3533,6 +3780,16 @@ static void publish_cast_route_events(const ControlVector& cvec,
             out_cache->put(ev.last_user_hash, out_routes_h[card]);
         }
         const int32_t raw = routes_h[card];
+        if (base_route_by_card && base_route_seq_by_card) {
+            base_route_by_card[card]     = raw;
+            base_route_seq_by_card[card] = ev.req_id;
+        }
+        /* Clear any stale Stage-1 steering binding left on `card` by a previously preempted seq. */
+        if (steer_seq_by_card && steer_phase_by_card &&
+            steer_seq_by_card[card] != 0 && steer_seq_by_card[card] != ev.req_id) {
+            steer_seq_by_card[card]   = 0;
+            steer_phase_by_card[card] = 0;
+        }
         const int32_t rt1 = raw < 0 ? -1 : (raw & 0xF);
         if (ev.notify_sink) sched.publish_cast_route(ev.req_id, rt1);
         if (ev.apply_route_sampling && route_sampling_enabled) {
@@ -3688,6 +3945,60 @@ int Engine::issue_cast_out_route_seeds() {
     return st;
 }
 
+/* OMNI-ONLY: Upload Stage-1 thinking-loop brevity-expert route overrides (and restores on
+ * recovery / Stage-2 escalation / thinking exit) onto every rank's CastDevice::seq_route before
+ * step launch. Immediate O(1) return with 0 overhead on healthy steps. */
+int Engine::issue_think_loop_route_writes() {
+    if (think_loop_route_writes_.empty()) return RAD_OK;
+    if (!cvec_.has_cast() || cast_devs_.empty()) {
+        think_loop_route_writes_.clear();
+        return RAD_OK;
+    }
+    /* Filter out stale writes for sequences cancelled or preempted off `w.card` between steps so
+     * a newly admitted sequence on that card can never have its GPU `seq_route[card]` clobbered. */
+    think_loop_route_writes_.erase(
+        std::remove_if(think_loop_route_writes_.begin(), think_loop_route_writes_.end(),
+                       [&](const ThinkLoopRouteWrite& w) {
+                           if (w.card < 0 || w.card >= kCastMaxSeqSlots) return true;
+                           if (!sched_.seq_owns_card(w.seq, w.card)) {
+                               if (think_loop_steer_seq_[(size_t)w.card] == w.seq) {
+                                   think_loop_steer_seq_[(size_t)w.card]   = 0;
+                                   think_loop_steer_phase_[(size_t)w.card] = 0;
+                               }
+                               return true;
+                           }
+                           return false;
+                       }),
+        think_loop_route_writes_.end());
+    if (think_loop_route_writes_.empty()) return RAD_OK;
+
+    int st = RAD_OK;
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        if (!ranks_[ri] || ri >= cast_devs_.size() || !cast_devs_[ri].seq_route) continue;
+        if (rad_dev_set(ranks_[ri]->device) < 0) { st = RAD_E_STATE; break; }
+        const RadStream cst = ranks_[ri]->ctx.stream();
+        bool queued = false;
+        for (const ThinkLoopRouteWrite& w : think_loop_route_writes_) {
+            if (w.card < 0 || w.card >= kCastMaxSeqSlots) continue;
+            if (rad_memcpy_async(cast_devs_[ri].seq_route + w.card, &w.raw_route,
+                                 sizeof(int32_t), cst) < 0) {
+                st = RAD_E_STATE;
+                break;
+            }
+            queued = true;
+        }
+        if (queued && rad_stream_sync(cst) < 0 && st == RAD_OK) st = RAD_E_STATE;
+        if (st < 0) break;
+    }
+    if (ranks_.size() > 1 && ranks_[0]) (void) rad_dev_set(ranks_[0]->device);
+    think_loop_route_writes_.clear();
+    if (st < 0) {
+        RAD_ERR("think_loop_breaker: failed to upload Stage-1 CAST route override: %s",
+                rad_dev_last_error());
+    }
+    return st;
+}
+
 /* Enqueue CAST seq_route/ood_dist readback asynchronously onto `d2h_stream_` via an event chain
  * so the compute stream is never drained mid-step. Falls back gracefully if `d2h_stream_` was not
  * created. */
@@ -3781,7 +4092,11 @@ void Engine::issue_cast_route_readback() {
         publish_cast_route_events(cvec_, sched_, route_events, routes_h,
                                   has_out ? out_routes_h : nullptr, ood_h,
                                   has_ood, has_out, cast_trace_on, &cast_out_route_cache_,
-                                  prof_id, cast_cfg_.route_sampling, admit_fn);
+                                  prof_id, cast_cfg_.route_sampling, admit_fn,
+                                  think_loop_base_route_.data(),
+                                  think_loop_base_route_seq_.data(),
+                                  think_loop_steer_seq_.data(),
+                                  think_loop_steer_phase_.data());
     }
 }
 
@@ -3820,7 +4135,11 @@ void Engine::finish_cast_route_readback() {
     publish_cast_route_events(cvec_, sched_, route_events, cast_routes_h_,
                               has_out ? cast_out_routes_h_ : nullptr, cast_ood_h_,
                               has_ood, has_out, cast_trace_on, &cast_out_route_cache_,
-                              prof_id, cast_cfg_.route_sampling, admit_fn);
+                              prof_id, cast_cfg_.route_sampling, admit_fn,
+                              think_loop_base_route_.data(),
+                              think_loop_base_route_seq_.data(),
+                              think_loop_steer_seq_.data(),
+                              think_loop_steer_phase_.data());
 }
 
 /* Apply staged sparse logit biases (Stage-2 `</think>` boosts and opt-in CPU loop-breaker
@@ -6573,6 +6892,23 @@ void Engine::drain_completed() {
     sched_.take_completed(&done_);
     for (uint64_t id : done_) {
         think_exit_force_pos_.erase(id);
+        if (!think_loop_states_.empty()) think_loop_states_.erase(id);
+        if (!think_loop_route_writes_.empty()) {
+            think_loop_route_writes_.erase(
+                std::remove_if(think_loop_route_writes_.begin(), think_loop_route_writes_.end(),
+                               [id](const ThinkLoopRouteWrite& w) { return w.seq == id; }),
+                think_loop_route_writes_.end());
+        }
+        for (size_t c = 0; c < (size_t)kCastMaxSeqSlots; ++c) {
+            if (think_loop_steer_seq_[c] == id) {
+                think_loop_steer_seq_[c]   = 0;
+                think_loop_steer_phase_[c] = 0;
+            }
+            if (think_loop_base_route_seq_[c] == id) {
+                think_loop_base_route_seq_[c] = 0;
+                think_loop_base_route_[c]     = -1;
+            }
+        }
         if (cvec_.cast_factorized_output_route) {
             for (uint64_t& sid : cast_out_valid_seq_)
                 if (sid == id) sid = 0;
@@ -6596,6 +6932,13 @@ void Engine::drain_completed() {
         }
         if (!loop_breaker_states_.empty()) loop_breaker_states_.erase(id);
         for (auto& rk : ranks_) rk->sampler.end_request(id);
+    }
+    if (!done_.empty()) {
+        bool any_loop_armed = false;
+        for (const auto& kv : think_loop_states_) {
+            if (kv.second.is_armed()) { any_loop_armed = true; break; }
+        }
+        think_loop_any_active_ = any_loop_armed || !think_loop_route_writes_.empty();
     }
 }
 
@@ -7399,9 +7742,12 @@ std::string Engine::engine_info() const {
     }
     {
         Json lb;
-        lb["enabled"] = (loop_breaker_mode_ != LoopBreakerMode::Off);
-        lb["mode"]    = loop_breaker_mode_name(loop_breaker_mode_);
-        lb["c2_exit"] = loop_breaker_cfg_.c2_exit_enabled;
+        lb["enabled"]                   = (loop_breaker_mode_ != LoopBreakerMode::Off);
+        lb["mode"]                      = loop_breaker_mode_name(loop_breaker_mode_);
+        lb["c2_exit"]                   = loop_breaker_cfg_.c2_exit_enabled;
+        lb["think_loop_enabled"]        = effective_think_loop_enabled();
+        lb["think_loop_triggers_total"] = think_loop_triggers_.load(std::memory_order_relaxed);
+        lb["think_loop_exits_total"]    = think_loop_exits_.load(std::memory_order_relaxed);
         e["loop_breaker"] = std::move(lb);
     }
     e["checkpoint_slots"]       = cfg_.checkpoint_slots;

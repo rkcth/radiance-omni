@@ -751,6 +751,8 @@ static const Flag g_flags[] = {
     "                                    on routine tool-result turns (0 disables; unset inherits .hats manifest)" },
     { "--hats-effort-think-cap", "BOOL", "on (default) | off -- map reasoning_effort (or omitted max_tokens) to a\n"
     "                                    smooth think_exit ceiling clamped to max_model_len / 2 (OMNI-ONLY)" },
+    { "--hats-think-loop-exit", "BOOL", "off (default) | on -- thinking-only soft loop breaker escape hatch\n"
+    "                                    (OMNI-ONLY; default off globally unless enabled in .hats cast.think_exit)" },
     { "--hats-route-sampling", "MODE", "auto (default) | on | off -- HATS per-route sampling (OMNI-ONLY;\n"
     "                                    default on when --omni-defaults is active and HATS CAST is loaded;\n"
     "                                    user API & CLI/--generation-config always win)" },
@@ -2211,6 +2213,17 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
         }
+        else if (S("--hats-think-loop-exit")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "true" || lo == "on" || lo == "1" || lo == "yes")  c->hats_think_loop_exit = true;
+            else if (lo == "false" || lo == "off" || lo == "0" || lo == "no") c->hats_think_loop_exit = false;
+            else {
+                RAD_ERR("--hats-think-loop-exit takes on/off, true/false, or 1/0 -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
         else if (S("--hats-route-sampling")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             std::string lo = v;
@@ -3050,6 +3063,7 @@ const ShowRow kShow[] = {
         return c.hats_think_exit_routine_reserve >= 0 ? std::to_string(c.hats_think_exit_routine_reserve) : "inherit";
     } },
     { "--hats-effort-think-cap", [](const Config& c) { return onoff(c.hats_effort_think_cap); } },
+    { "--hats-think-loop-exit", [](const Config& c) { return onoff(c.hats_think_loop_exit); } },
     { "--hats-route-sampling", [](const Config& c) { return c.hats_route_sampling; } },
     { "--hats-tools-neutral",  [](const Config& c) { return c.hats_tools_neutral; } },
 #endif

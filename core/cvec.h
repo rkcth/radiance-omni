@@ -284,6 +284,16 @@ struct CastThinkExitConfig {
     int32_t routine_reserve_output_tokens = -1; /* optional reserve_output_tokens override on routine tool turns */
     int32_t diag_min_think_tokens         = -1; /* optional min_think_tokens floor override when tool_had_error == 1 */
     int32_t routine_min_think_tokens      = -1; /* optional min_think_tokens floor override on routine tool turns */
+    /* OMNI-ONLY — DO NOT UPSTREAM: Thinking-Only Soft Loop Breaker thresholds (default OFF so
+     * existing v3.0.0 runs remain 100% bit-identical until enabled in .hats or CLI/YAML). */
+    bool    loop_detect                   = false;  /* enable soft loop detection inside thinking phase */
+    int32_t loop_min_think_tokens         = 1024;   /* minimum thinking tokens before detectors activate */
+    int32_t loop_window                   = 512;    /* novelty window length (tokens, [64, 1024]) */
+    int32_t loop_min_span                 = 32;     /* min verbatim cycle block length L ([16, 256]) */
+    int32_t loop_min_repeats              = 3;      /* min non-overlapping repeats of L inside 1024-tok ring */
+    float   loop_novelty_threshold        = 0.28f;  /* fire Detector 2 iff unique_4grams < threshold * window */
+    int32_t loop_grace_tokens             = 512;    /* Stage-1 brevity-expert grace tokens before Stage 2 */
+    int32_t loop_steer_expert             = -1;     /* >= 0 enables Stage-1 brevity expert -> Stage-2 exit */
 
     bool has_turn_adaptive() const {
         return diag_max_think_tokens >= 0 || routine_max_think_tokens >= 0 ||
@@ -351,6 +361,21 @@ struct CastThinkExitConfig {
         if (routine_reserve_output_tokens < -1) routine_reserve_output_tokens = -1;
         if (diag_min_think_tokens < -1)         diag_min_think_tokens = -1;
         if (routine_min_think_tokens < -1)      routine_min_think_tokens = -1;
+        if (loop_min_think_tokens < 0)          loop_min_think_tokens = 0;
+        loop_window      = std::clamp<int32_t>(loop_window, 64, 1024);
+        loop_min_span    = std::clamp<int32_t>(loop_min_span, 16, 256);
+        loop_min_repeats = std::clamp<int32_t>(loop_min_repeats, 2, 8);
+        /* Enforce reachability inside the fixed 1024-token Detector-1 ring buffer. */
+        while (loop_min_span * loop_min_repeats > 1024 && loop_min_repeats > 2)
+            --loop_min_repeats;
+        if (loop_min_span * loop_min_repeats > 1024)
+            loop_min_span = 1024 / loop_min_repeats;
+        if (!std::isfinite(loop_novelty_threshold) || loop_novelty_threshold < 0.0f)
+            loop_novelty_threshold = 0.0f;
+        else if (loop_novelty_threshold > 1.0f)
+            loop_novelty_threshold = 1.0f;
+        if (loop_grace_tokens < 0)  loop_grace_tokens = 0;
+        if (loop_steer_expert < -1) loop_steer_expert = -1;
     }
 };
 
@@ -500,6 +525,15 @@ struct ControlVector {
             if (kv.second.enabled) return true;
         return false;
     }
+    /* OMNI-ONLY — DO NOT UPSTREAM: true if base or any effort-tier think_exit enables
+     * thinking-only soft loop detection. */
+    bool has_think_loop_detect() const {
+        if (!has_cast()) return false;
+        if (cast_think_exit.loop_detect) return true;
+        for (const auto& kv : cast_think_exit_by_effort)
+            if (kv.second.loop_detect) return true;
+        return false;
+    }
     /* Resolve active Stage-2 </think> exit config for a request's `reasoning_effort` (case-insensitive).
      * Exact keys win first; when unmapped, `xhigh`/`max` fall back to `high` and `minimal` to `low`,
      * then to base `cast_think_exit`. */
@@ -627,6 +661,27 @@ inline CastThinkExitConfig cast_think_exit_make_effort_only_config(int32_t eff_c
     cfg.ramp_tokens           = std::clamp<int32_t>(eff_cap / 4, 1, 256);
     cfg.bias_start            = 2.0f;
     cfg.bias_max              = 15.0f;
+    cfg.sanitize();
+    return cfg;
+}
+
+/* Enable effort-only ceiling on a `.hats` `CastThinkExitConfig` that has `enabled == false`
+ * (e.g. `enabled: false, loop_detect: true`), preserving custom `think_open_*`/`think_close_*`,
+ * `ramp_tokens`, `bias_start`, `bias_max`, and all `loop_*` settings from the bundle. */
+inline CastThinkExitConfig cast_think_exit_enable_effort_on_base(CastThinkExitConfig cfg,
+                                                                 int32_t eff_cap) {
+    if (eff_cap <= 0) return cfg;
+    cfg.enabled               = true;
+    cfg.min_think_tokens      = 0;
+    cfg.pid_gate_index        = -1;
+    cfg.max_think_tokens      = eff_cap;
+    cfg.reserve_output_tokens = 0;
+    const int32_t max_ramp    = std::clamp<int32_t>(eff_cap / 4, 1, 256);
+    if (cfg.ramp_tokens < 1 || cfg.ramp_tokens > max_ramp) cfg.ramp_tokens = max_ramp;
+    if (!(cfg.bias_max > 0.0f)) {
+        cfg.bias_start = 2.0f;
+        cfg.bias_max   = 15.0f;
+    }
     cfg.sanitize();
     return cfg;
 }

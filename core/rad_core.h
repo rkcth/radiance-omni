@@ -2262,6 +2262,10 @@ struct Config {
     /* Default reasoning_effort-mapped thinking cap clamped to max_model_len / 2
      * (--hats-effort-think-cap on|off|1|0, default on when omni_defaults is on). */
     bool    hats_effort_think_cap           = true;
+    /* OMNI-ONLY — DO NOT UPSTREAM: Thinking-Only Soft Loop Breaker escape hatch
+     * (--hats-think-loop-exit on|off; default off globally unless enabled in .hats
+     * cast.think_exit.loop_detect or explicitly enabled via CLI/YAML). */
+    bool    hats_think_loop_exit            = false;
     /* HATS Per-Route Sampling (--hats-route-sampling auto|on|off):
      *   auto (default): ON when omni_defaults is active and a HATS CAST profile is loaded.
      *   on / off: explicit operator override (opt-out via --hats-route-sampling off or

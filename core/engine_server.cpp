@@ -328,13 +328,16 @@ int Engine::run_server() {
     d.loop_breaker_stats = [this] {
         const LoopBreakerStats s = loop_breaker_stats();
         server::LoopBreakerCounters c;
-        c.on        = s.enabled;
-        c.mode      = s.mode;
-        c.c2_exit   = s.c2_exit;
-        c.c1_stage1 = s.c1_stage1;
-        c.c1_stage2 = s.c1_stage2;
-        c.c2_nudge  = s.c2_nudge;
-        c.c2_stage2 = s.c2_stage2;
+        c.on                  = s.enabled;
+        c.mode                = s.mode;
+        c.c2_exit             = s.c2_exit;
+        c.c1_stage1           = s.c1_stage1;
+        c.c1_stage2           = s.c1_stage2;
+        c.c2_nudge            = s.c2_nudge;
+        c.c2_stage2           = s.c2_stage2;
+        c.think_loop_on       = s.think_loop_enabled;
+        c.think_loop_triggers = s.think_loop_triggers;
+        c.think_loop_exits    = s.think_loop_exits;
         return c;
     };
     d.save_prefix_cache = [this](const std::string& path,

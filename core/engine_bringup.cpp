@@ -2660,6 +2660,20 @@ int Engine::declare() {
     is_muse_chat_fmt_        = false;
     muse_think_channel_      = CastMuseChannelInfo{};
     think_exit_any_active_   = false;
+    think_loop_states_.clear();
+    think_loop_pending_.clear();
+    think_loop_tail_buf_.clear();
+    think_loop_any_active_   = false;
+    think_loop_triggers_.store(0, std::memory_order_relaxed);
+    think_loop_exits_.store(0, std::memory_order_relaxed);
+    think_loop_base_route_.fill(-1);
+    think_loop_base_route_seq_.fill(0);
+    think_loop_steer_phase_.fill(0);
+    think_loop_steer_seq_.fill(0);
+    think_loop_route_writes_.clear();
+    think_loop_route_writes_.reserve((size_t)kCastMaxSeqSlots);
+    think_loop_pending_.reserve((size_t)kCastMaxSeqSlots);
+    think_loop_tail_buf_.reserve((size_t)(RAD_SCHED_MAX_SPEC + 8));
     if (cvec_.loaded()) {
         cvec_views_.assign(ranks_.size(), RadControlVector{});
         cast_devs_.assign(ranks_.size(), CastDevice{});
@@ -2689,7 +2703,8 @@ int Engine::declare() {
                 cfg.out_route_seeds     = &cast_out_seeds_;
             }
 #ifdef RAD_OMNI_ONLY
-            /* Apply optional CLI overrides for HATS Phase 2 turn-adaptive force_close budgets. */
+            /* Apply optional CLI overrides for HATS Phase 2 turn-adaptive force_close budgets
+             * and OMNI-ONLY thinking-only soft loop breaker escape hatch. */
             auto apply_te_cli = [&](CastThinkExitConfig* te) {
                 if (!te) return;
                 if (cfg_.hats_think_exit_diag_max >= 0)
@@ -2700,10 +2715,25 @@ int Engine::declare() {
                     te->diag_reserve_output_tokens = cfg_.hats_think_exit_diag_reserve;
                 if (cfg_.hats_think_exit_routine_reserve >= 0)
                     te->routine_reserve_output_tokens = cfg_.hats_think_exit_routine_reserve;
+                if (cfg_.given.count("--hats-think-loop-exit") > 0)
+                    te->loop_detect = cfg_.hats_think_loop_exit;
                 te->sanitize();
             };
             apply_te_cli(&cvec_.cast_think_exit);
             for (auto& kv : cvec_.cast_think_exit_by_effort) apply_te_cli(&kv.second);
+            if (effective_think_loop_enabled()) {
+                bool any_stage1_expert = (cvec_.cast_think_exit.loop_detect &&
+                                          cvec_.cast_think_exit.loop_steer_expert >= 0);
+                for (const auto& kv : cvec_.cast_think_exit_by_effort) {
+                    if (kv.second.loop_detect && kv.second.loop_steer_expert >= 0)
+                        any_stage1_expert = true;
+                }
+                if (any_stage1_expert) {
+                    cfg.track_loop_base_route          = true;
+                    cfg.think_loop_steer_phase_by_card = think_loop_steer_phase_.data();
+                    cfg.think_loop_steer_seq_by_card   = think_loop_steer_seq_.data();
+                }
+            }
 #endif
             cfg.report_route_to_sink =
                 !cfg_.ttc.route_n.empty() || cvec_.has_cast_ttc_route_n();
@@ -3178,7 +3208,7 @@ int Engine::declare() {
                          "could not be resolved; channel-blind think_exit disabled for safety");
             }
         } else if (!think_exit_default_span_.has_close_seq() &&
-                   effective_effort_think_cap_enabled()) {
+                   (effective_effort_think_cap_enabled() || effective_think_loop_enabled())) {
             if (!close_tag.empty()) {
                 if (open_tag.empty()) open_tag = "<think>";
                 cast_resolve_think_sequences(vocab_, open_tag, close_tag, &think_exit_default_span_);

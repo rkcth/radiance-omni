@@ -191,6 +191,19 @@
   - **Injection-safe structured synthesis & safe reload guard:** Synthesizes `rad::fleet::FleetConfig` directly via `config_parse()` (zero YAML string interpolation — immune to spaces, colons, quotes, newlines, or YAML syntax in paths), derives a clean served model ID from the container basename with a `"default"` alias (so both `"model": "default"` and the container's model ID work), and refuses `SIGHUP` / `POST /admin/reload` cleanly instead of reading a multi-GB binary `.omni` container.
   - Verified by `tests/omni_cli_launch_test.cpp` + `tests/fleet_config_test.cpp` (GCC Release + ASan+UBSan+LSan `detect_leaks=1`).
 
+### 5.6 Zero-Score-Loss Thinking-Only Soft Loop Breaker (`OMNI-ONLY — DO NOT UPSTREAM`)
+
+- **Surgical Thinking-Scoped Dual Detector (`core/think_loop_breaker.h`, `core/cvec.{h,cpp}`, `core/engine.{h,cpp}`, `core/sched/derive.cpp`, `core/server/metrics.{h,cpp}`):**
+  - Runs **strictly inside the thinking phase** (`<think>` for Qwen/Gemma, `[THINK]` for NemoChonk Tekken v15, and `to=self<|message|>` for Muse Glimmer 1.5 ATEM) — **never** inspects or intervenes on visible answer, code, JSON, or tool-call tokens and **never** hard-aborts generation.
+  - Zero decode hot-path heap allocations, 0 B GPU VRAM, O(1) per-token Rabin-Karp span ring (`1024` tokens) + stack-only open-addressed 64-bit 4-gram novelty set, gated by `loop_min_think_tokens` (default `1024`):
+    - **Detector 1 (Verbatim Long-Span Cycle):** Fires when a trailing block of length `L ∈ [loop_min_span (32), 256]` repeats `>= loop_min_repeats (3)` non-overlapping times inside the 1024-token thinking ring (with exact token-by-token verification on hash matches).
+    - **Detector 2 (Sustained Low-Novelty Window):** Fires when distinct 4-grams over the most recent `loop_window` (`512`) thinking tokens drop below `loop_novelty_threshold * loop_window` (`0.28 * 512`, i.e. `>72%` recycled 4-grams).
+  - **Soft Two-Stage Escalation & Exact Stock Parity:**
+    - When `loop_steer_expert >= 0` (two-stage mode), Stage 1 activates the configured brevity steering expert for `loop_grace_tokens` (`512`) while clearing the loop window (recovering cleanly without forcing exit if novelty returns); if the loop persists (or immediately when `loop_steer_expert < 0`), Stage 2 lowers the sequence's dynamic `think_exit` ceiling to `current_think_tokens` so existing smooth `think_exit` ramping and deterministic close (`</think>` / `[/THINK]` / `<|eom|>`) gracefully transition into a clean final answer.
+    - Configurable via `.hats` `cast.think_exit` JSON (`loop_detect`, `loop_min_think_tokens`, `loop_window`, `loop_min_span`, `loop_min_repeats`, `loop_novelty_threshold`, `loop_grace_tokens`, `loop_steer_expert`) and the CLI/YAML escape hatch `--hats-think-loop-exit on|off` (default `off` globally unless enabled in `.hats` or explicitly turned `on`, keeping existing `v3.0.0` runs 100% bit-identical); `"control_vector": false` (`cvec_explicit_off`) bypasses 100% for exact stock A/B parity.
+    - Pauses `Engine::issue_ahead()` cleanly whenever a loop intervention arms, resets state on slot free / turn boundary / thinking exit, logs concise `RAD_INFO` soft-exit events, and exports Prometheus counters `radiance:think_loop_triggers_total` and `radiance:think_loop_exits_total`.
+  - Verified by `tests/think_loop_breaker_test.cpp` + `think_exit_effort_muse_test` + `hats_omni_test` + `config_test` + `omni_defaults_test` + `cvec_test` under GCC ASan+UBSan+LSan (`detect_leaks=1`, 0 leaks, 0 warnings).
+
 ---
 
 ## 6. Upstream Items Intentionally Skipped or Rejected (`DANGER` / Regressions)

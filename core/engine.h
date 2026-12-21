@@ -22,6 +22,7 @@
 #include "rad_spechub.h"   /* RadMtpCoupleDraw/State: the coupled MTP wire rows */
 #include "cpu_loop_breaker.h"
 #include "cvec.h"
+#include "think_loop_breaker.h"
 #include "cvec_softshield.h"
 #include "npack_runtime.h"
 #include "coproc_runtime.h"
@@ -314,13 +315,17 @@ public:
 
     /* Opt-in Zero-VRAM Pure-CPU Loop-Breaker live telemetry (`--loop-breaker off|on|c1`). */
     struct LoopBreakerStats {
-        bool        enabled   = false;
-        std::string mode      = "off";
-        bool        c2_exit   = false;
-        int64_t     c1_stage1 = 0;
-        int64_t     c1_stage2 = 0;
-        int64_t     c2_nudge  = 0;
-        int64_t     c2_stage2 = 0;
+        bool        enabled             = false;
+        std::string mode                = "off";
+        bool        c2_exit             = false;
+        int64_t     c1_stage1           = 0;
+        int64_t     c1_stage2           = 0;
+        int64_t     c2_nudge            = 0;
+        int64_t     c2_stage2           = 0;
+        /* OMNI-ONLY — DO NOT UPSTREAM: Thinking-Only Soft Loop Breaker telemetry. */
+        bool        think_loop_enabled  = false;
+        int64_t     think_loop_triggers = 0;
+        int64_t     think_loop_exits    = 0;
     };
     LoopBreakerStats loop_breaker_stats() const;
 
@@ -1362,9 +1367,38 @@ private:
     std::vector<ThinkExitPending>  think_exit_pending_;
     std::unordered_map<uint64_t, uint8_t> think_exit_force_pos_;
     bool effective_effort_think_cap_enabled() const;
+    bool effective_think_loop_enabled() const;
     void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
     int  issue_think_exit_rows(Rank& r);
     void think_exit_commit_step(const StepPlan& plan, const StepOut& so,
+                                const Scheduler::StepResult& res);
+    /* OMNI-ONLY — DO NOT UPSTREAM: Thinking-Only Soft Loop Breaker per-sequence state,
+     * Stage-1 CAST brevity-expert route override state, and Prometheus counters. */
+    struct ThinkLoopRouteWrite {
+        uint64_t seq       = 0;
+        int32_t  card      = -1;
+        int32_t  raw_route = -1;
+    };
+    struct ThinkLoopPending {
+        uint64_t            seq        = 0;
+        int32_t             card       = -1;
+        bool                is_prefill = false;
+        bool                is_muse    = false;
+        CastThinkExitConfig cfg{};
+    };
+    std::unordered_map<uint64_t, ThinkLoopStreamTracker> think_loop_states_;
+    std::vector<ThinkLoopPending>                        think_loop_pending_;
+    std::vector<int32_t>                                 think_loop_tail_buf_;
+    bool                                                 think_loop_any_active_ = false;
+    std::atomic<int64_t>                                 think_loop_triggers_{0};
+    std::atomic<int64_t>                                 think_loop_exits_{0};
+    std::array<int32_t,  kCastMaxSeqSlots>               think_loop_base_route_{};
+    std::array<uint64_t, kCastMaxSeqSlots>               think_loop_base_route_seq_{};
+    std::array<int32_t,  kCastMaxSeqSlots>               think_loop_steer_phase_{};
+    std::array<uint64_t, kCastMaxSeqSlots>               think_loop_steer_seq_{};
+    std::vector<ThinkLoopRouteWrite>                     think_loop_route_writes_;
+    int  issue_think_loop_route_writes();
+    void think_loop_commit_step(const StepPlan& plan, const StepOut& so,
                                 const Scheduler::StepResult& res);
 
     /* Opt-in HATS v3 Zero-KL Gated Rank-2 Margin Multilingual Vocab Guard

@@ -336,6 +336,12 @@ public:
     /* What the step just committed left for `seq`, copied by commit under the lock. False when
      * that step carried no such sequence. */
     bool     committed_seq(uint64_t seq, uint64_t* n_out, bool* live) const;
+    /* Copy newly committed output tokens `output[from .. end)` for a live Running request under
+     * the scheduler lock (safe against concurrent reap()/cancel(); never touches retired pointers). */
+    bool     copy_output_tail(uint64_t id, size_t from, std::vector<int32_t>* out,
+                              size_t* out_total = nullptr) const;
+    /* True iff `id` is currently Running and owns card slot `card` (read under the scheduler lock). */
+    bool     seq_owns_card(uint64_t id, int32_t card) const;
 
     /* Requests that reached a terminal state since the last call, oldest first, swapped into
      * `out` under the lock (old contents discarded). Only the engine consumes it, to drop

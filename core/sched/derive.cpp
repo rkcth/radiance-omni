@@ -497,7 +497,8 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                         cache_out = true;
                     }
                 }
-                if ((trace || cfg.report_route_to_sink || cache_out || cfg.route_sampling) &&
+                if ((trace || cfg.report_route_to_sink || cache_out || cfg.route_sampling ||
+                     cfg.track_loop_base_route) &&
                     in.cast_route_events) {
                     in.cast_route_events->push_back(CastRouteEvent{
                         e.card, r->id, r->sink != nullptr, cache_out,
@@ -572,21 +573,32 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                     if (phase == 4) apply_softshield_scale(&phase, &scale_q8);
                 }
             } else {
-                const int64_t extra = std::max<int64_t>(0, pos - committed_last);
-                const int64_t tb = think_body + extra;
-                if (cfg.think_ramp_end > cfg.think_ramp_start) {
-                    if (tb <= cfg.think_ramp_start) {
-                        phase = 2;
-                    } else if (tb >= cfg.think_ramp_end) {
-                        phase = 3;
-                    } else {
-                        phase = 3;
-                        const double frac = (double)(tb - cfg.think_ramp_start) /
-                                            (double)(cfg.think_ramp_end - cfg.think_ramp_start);
-                        scale_q8 = (int32_t) std::clamp<long long>(std::llround(frac * 128.0), 1, 128);
-                    }
+                /* OMNI-ONLY: Stage-1 brevity-expert steering override while a thinking loop is
+                 * inside its grace window (forces full-strength mapped THINK phase on this card). */
+                if (!e.is_prefill && cfg.think_loop_steer_phase_by_card &&
+                    cfg.think_loop_steer_seq_by_card &&
+                    cfg.think_loop_steer_seq_by_card[e.card] == e.seq &&
+                    (cfg.think_loop_steer_phase_by_card[e.card] == 2 ||
+                     cfg.think_loop_steer_phase_by_card[e.card] == 3)) {
+                    phase = cfg.think_loop_steer_phase_by_card[e.card];
+                    scale_q8 = 0;
                 } else {
-                    phase = (tb < cfg.think_after) ? 2 : 3;
+                    const int64_t extra = std::max<int64_t>(0, pos - committed_last);
+                    const int64_t tb = think_body + extra;
+                    if (cfg.think_ramp_end > cfg.think_ramp_start) {
+                        if (tb <= cfg.think_ramp_start) {
+                            phase = 2;
+                        } else if (tb >= cfg.think_ramp_end) {
+                            phase = 3;
+                        } else {
+                            phase = 3;
+                            const double frac = (double)(tb - cfg.think_ramp_start) /
+                                                (double)(cfg.think_ramp_end - cfg.think_ramp_start);
+                            scale_q8 = (int32_t) std::clamp<long long>(std::llround(frac * 128.0), 1, 128);
+                        }
+                    } else {
+                        phase = (tb < cfg.think_after) ? 2 : 3;
+                    }
                 }
             }
             if (phase == 0) continue; /* Leave exact 0 in out[k] for suspended / inactive rows */

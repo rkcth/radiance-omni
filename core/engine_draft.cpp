@@ -303,7 +303,8 @@ int Engine::step_state_init() {
     }();
     const bool need_cast_d2h = cvec_.has_cast() &&
         (cast_trace_on || !cfg_.ttc.route_n.empty() || cvec_.has_cast_ttc_route_n() ||
-         cvec_.cast_factorized_output_route || cast_cfg_.route_sampling);
+         cvec_.cast_factorized_output_route || cast_cfg_.route_sampling ||
+         cast_cfg_.track_loop_base_route);
     if (need_cast_d2h && !ranks_.empty() && ranks_[0] &&
         rad_dev_set(ranks_[0]->device) >= 0) {
         /* Borrow rank 0's mover transfer stream when present (same policy as TierExec): on RDNA4

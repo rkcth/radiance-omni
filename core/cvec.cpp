@@ -1251,6 +1251,30 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                     *why = "control vector " + path + ": " + pfx + ".bias_max must be >= bias_start";
                     return RAD_E_INVAL;
                 }
+#ifdef RAD_OMNI_ONLY
+                /* OMNI-ONLY — DO NOT UPSTREAM: Thinking-Only Soft Loop Breaker fields. */
+                if (const auto f = te.find("loop_detect"); f != te.end() && !f->is_null()) {
+                    if (!f->is_boolean()) {
+                        *why = "control vector " + path + ": " + pfx + ".loop_detect must be boolean";
+                        return RAD_E_INVAL;
+                    }
+                    cfg->loop_detect = f->get<bool>();
+                }
+                RAD_TRY(read_int("loop_min_think_tokens", nullptr, &cfg->loop_min_think_tokens,
+                                 0, 1048576));
+                RAD_TRY(read_int("loop_window", nullptr, &cfg->loop_window, 64, 1024));
+                RAD_TRY(read_int("loop_min_span", nullptr, &cfg->loop_min_span, 16, 256));
+                RAD_TRY(read_int("loop_min_repeats", nullptr, &cfg->loop_min_repeats, 2, 8));
+                if ((int64_t) cfg->loop_min_span * (int64_t) cfg->loop_min_repeats > 1024) {
+                    *why = "control vector " + path + ": " + pfx +
+                           ".loop_min_span * loop_min_repeats must be <= 1024";
+                    return RAD_E_INVAL;
+                }
+                RAD_TRY(read_flt("loop_novelty_threshold", nullptr, &cfg->loop_novelty_threshold,
+                                 0.0f, 1.0f));
+                RAD_TRY(read_int("loop_grace_tokens", nullptr, &cfg->loop_grace_tokens, 0, 1048576));
+                RAD_TRY(read_int("loop_steer_expert", nullptr, &cfg->loop_steer_expert, -1, 255));
+#endif
                 return RAD_OK;
             };
             if (const auto te = cj->find("think_exit"); te != cj->end()) {
@@ -3227,7 +3251,8 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         out->cast_ttc_route_mode = pj.cast_ttc_route_mode;
         /* Stage-2 zero-KV </think> sampler exit: pure sampler logit bias, touches zero KV state,
          * so it deliberately leaves cast_salt (prefix-cache identity) unchanged. */
-        auto finalize_think_exit = [&](CastThinkExitConfig* te, bool pid_full_set) {
+        auto finalize_think_exit = [&](CastThinkExitConfig* te, bool pid_full_set,
+                                       const std::string& pfx) -> int {
             if (!pid_full_set &&
                 te->pid_gate_index >= 0 &&
                 (size_t) te->pid_gate_index < out->cast_gates.size()) {
@@ -3235,16 +3260,25 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                 if (std::isfinite(umax) && umax > te->pid_threshold)
                     te->pid_full = umax;
             }
+#ifdef RAD_OMNI_ONLY
+            if (te->loop_steer_expert >= E_total) {
+                return fail("control vector " + path + ": " + pfx + ".loop_steer_expert (" +
+                            std::to_string(te->loop_steer_expert) + ") out of range [0, " +
+                            std::to_string(E_total) + ")");
+            }
+#endif
             te->sanitize();
+            return RAD_OK;
         };
         out->cast_think_exit = pj.cast_think_exit;
-        finalize_think_exit(&out->cast_think_exit, pj.cast_think_exit_pid_full_set);
+        RAD_TRY(finalize_think_exit(&out->cast_think_exit, pj.cast_think_exit_pid_full_set,
+                                    "cast.think_exit"));
         out->cast_think_exit_by_effort.clear();
         for (const auto& kv : pj.cast_think_exit_by_effort) {
             CastThinkExitConfig ec = kv.second;
             const auto fit = pj.cast_think_exit_effort_pid_full_set.find(kv.first);
             const bool pset = (fit != pj.cast_think_exit_effort_pid_full_set.end()) && fit->second;
-            finalize_think_exit(&ec, pset);
+            RAD_TRY(finalize_think_exit(&ec, pset, "cast.think_exit_by_effort." + kv.first));
             out->cast_think_exit_by_effort[kv.first] = ec;
         }
         /* Built-in auto_refusal inside a single .hats CAST bundle (OMNI_HATS_FORMAT_SPEC §3.4):

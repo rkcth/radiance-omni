@@ -106,8 +106,13 @@ uint32_t derive_hats_flags(const Json& m, const std::vector<HatsTensorWrite>& te
     if (m.contains("cast") && m["cast"].is_object()) {
         const auto& c = m["cast"];
         if (c.contains("think_exit") && c["think_exit"].is_object() &&
-            c["think_exit"].contains("enabled") && c["think_exit"]["enabled"].is_boolean() &&
-            c["think_exit"]["enabled"].get<bool>())
+            ((c["think_exit"].contains("enabled") && c["think_exit"]["enabled"].is_boolean() &&
+              c["think_exit"]["enabled"].get<bool>())
+#ifdef RAD_OMNI_ONLY
+             || (c["think_exit"].contains("loop_detect") && c["think_exit"]["loop_detect"].is_boolean() &&
+                 c["think_exit"]["loop_detect"].get<bool>())
+#endif
+             ))
             flags |= HATS_FLAG_HAS_THINK_EXIT;
         if (c.contains("think_exit_by_effort") && c["think_exit_by_effort"].is_object() &&
             !c["think_exit_by_effort"].empty())
