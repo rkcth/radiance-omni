@@ -15,7 +15,7 @@ The prebuilt Blackwell image **`ghcr.io/rkcth/radiance-omni:blackwell-latest`** 
 
 > **Important:**
 > - **NVIDIA Driver:** Requires **NVIDIA open-kernel driver `570` or newer** on the host. On **Linux Mint**, open **Driver Manager** and select the latest `nvidia-driver-570-open` (or newer). Verify in a terminal with `nvidia-smi` — it should list your RTX 50-series GPU.
-> - **Older NVIDIA GPUs (RTX 20 / 30 / 40 series):** Not yet supported by the `sm_120` Blackwell kernel library. (You can still run CPU-only using the standard image — see [`docs/INSTALL_AMD_DOCKER.md`](INSTALL_AMD_DOCKER.md#option-c--cpu-only-no-supported-gpu).)
+> - **Older NVIDIA GPUs (RTX 20 / 30 / 40 series):** Not yet supported by the `sm_120` Blackwell kernel library. (You can still run CPU-only using the standard image — see [`docs/INSTALL_AMD_DOCKER.md`](INSTALL_AMD_DOCKER.md#option-b--cpu-only-no-supported-gpu).)
 
 ---
 
@@ -99,49 +99,41 @@ Download a plug-and-play `.omni` bundle into `~/models/` from **[https://hugging
 
 ---
 
-## Step 4 — Start Radiance Omni
+## Step 4 — Create `radiance.yaml`
 
-Replace `YOUR_MODEL.omni` with the exact filename you downloaded into `~/models/`.
+Radiance reads its settings from a small YAML file (`radiance --config FILE`). Replace `YOUR_MODEL.omni` with the exact filename you downloaded into `~/models/`:
 
-> **Note:** Unlike the AMD container, the Blackwell container's default command runs `bw_selftest`, so always include `radiance` before `-m /models/...` when serving a model.
-
-### Option A — Single NVIDIA Blackwell GPU (Quickest 1-Command Launch)
 ```bash
-docker run -d --name radiance \
-  --network host --init --ulimit memlock=-1 --ulimit core=0:0 \
-  --security-opt seccomp=unconfined --gpus all \
-  -v "$HOME/models:/models:ro" \
-  ghcr.io/rkcth/radiance-omni:blackwell-latest \
-  radiance -m /models/YOUR_MODEL.omni --port 8000
-```
+mkdir -p ~/radiance
+cat > ~/radiance/radiance.yaml <<'EOF'
+server:
+  port: 8000
 
-### Option B — Multi-GPU Blackwell (`--tp 2`)
-Add `--tp 2` (or `--tp N` for `N` matching GPUs):
-```bash
-docker run -d --name radiance \
-  --network host --init --ulimit memlock=-1 --ulimit core=0:0 \
-  --security-opt seccomp=unconfined --gpus all \
-  -v "$HOME/models:/models:ro" \
-  ghcr.io/rkcth/radiance-omni:blackwell-latest \
-  radiance -m /models/YOUR_MODEL.omni --tp 2 --port 8000
-```
-
-### Optional — Using a `radiance.yaml` Config File
-```bash
-cat > ~/radiance.yaml <<'EOF'
-model: /models/YOUR_MODEL.omni
-port: 8000
+models:
+  default:
+    model: /models/YOUR_MODEL.omni
 EOF
 ```
+
+*(Running **2 matching Blackwell GPUs**? Add `    tp: 2` directly under `model: /models/YOUR_MODEL.omni`!)*
+
+---
+
+## Step 5 — Start Radiance Omni
+
+> **Note:** Unlike the AMD container, the Blackwell container's default command runs `bw_selftest`, so always include `radiance --config /etc/radiance/radiance.yaml` at the end when serving a model.
+
 ```bash
 docker run -d --name radiance \
   --network host --init --ulimit memlock=-1 --ulimit core=0:0 \
   --security-opt seccomp=unconfined --gpus all \
   -v "$HOME/models:/models:ro" \
-  -v "$HOME/radiance.yaml:/etc/radiance/radiance.yaml:ro" \
+  -v "$HOME/radiance/radiance.yaml:/etc/radiance/radiance.yaml:ro" \
   ghcr.io/rkcth/radiance-omni:blackwell-latest \
   radiance --config /etc/radiance/radiance.yaml
 ```
+
+> **Tip:** To validate your `radiance.yaml` before starting, run the same command with `--rm` instead of `-d --name radiance` and add `--check` at the end.
 
 > **Why these Docker flags matter:**
 > - `--gpus all`: Exposes your NVIDIA GPU(s) to the container via the NVIDIA Container Toolkit. (To restrict to one card on a multi-GPU system, use `--gpus '"device=0"'`.)
@@ -151,7 +143,7 @@ docker run -d --name radiance \
 
 ---
 
-## Step 5 — Verify & Connect Your Apps
+## Step 6 — Verify & Connect Your Apps
 
 1. **Watch startup logs** (press `Ctrl+C` anytime to close the log view — the server keeps running in the background):
    ```bash
@@ -174,7 +166,7 @@ docker run -d --name radiance \
 | **Start it again later** | `docker start radiance` |
 | **Restart after editing `radiance.yaml`** | `docker restart radiance` |
 | **Remove container (to switch flags or upgrade)** | `docker rm -f radiance` |
-| **Update to the newest release** | `docker pull ghcr.io/rkcth/radiance-omni:blackwell-latest && docker rm -f radiance` *(then re-run Step 4)* |
+| **Update to the newest release** | `docker pull ghcr.io/rkcth/radiance-omni:blackwell-latest && docker rm -f radiance` *(then re-run Step 5)* |
 
 ---
 
