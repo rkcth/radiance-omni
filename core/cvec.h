@@ -841,8 +841,9 @@ inline bool cast_think_exit_plan_rows(const CastThinkExitConfig& cfg,
 
     ReasoningSpan span = span_in;
     if (!span.starts_open) {
-        if (reasoning_prompt_closed_think(prompt, span)) return false;
-        if (reasoning_prompt_starts_open(prompt, span)) span.starts_open = true;
+        if (!reasoning_prompt_closed_think(prompt, span) &&
+            reasoning_prompt_starts_open(prompt, span))
+            span.starts_open = true;
     }
 
     ReasoningCount base_rc;
@@ -851,9 +852,9 @@ inline bool cast_think_exit_plan_rows(const CastThinkExitConfig& cfg,
         base_rc.push(span, output[oi]);
         if (base_rc.st == ReasoningCount::Done) break;
     }
-    if (base_rc.st == ReasoningCount::Done) return false;
     if (out_base_matched) *out_base_matched = base_rc.close_matched;
     if (out_base_rc) *out_base_rc = base_rc;
+    if (base_rc.st == ReasoningCount::Done) return false;
 
     const uint8_t cur_fp = (clen > 1 && force_pos > 0 && (int)force_pos < clen) ? force_pos : 0;
     bool any_active = (cur_fp > 0);

@@ -1029,3 +1029,146 @@ TEST(non_regression_qwen_gemma4_nemochonk_think_exit) {
         CHECK(acts.empty());
     }
 }
+
+TEST(nemochonk_tekken_v15_vocab_resolve_and_multiturn_think_exit) {
+    /* Build a Tekken v15 Vocab matching Mistral Large 5 (NemoChonk-Nano):
+     *   1 = <s>, 2 = </s>, 3 = [INST], 4 = [/INST], 9 = [TOOL_CALLS], 32 = [ARGS],
+     *   34 = [THINK], 35 = [/THINK] (all RAD_TT_CONTROL), followed by ordinary BPE tokens. */
+    VocabBuild b;
+    b.kind = RAD_TOK_BPE;
+    b.tokens.resize(45);
+    b.types.assign(45, RAD_TT_CONTROL);
+    for (int i = 0; i < 38; ++i) b.tokens[(size_t)i] = "<SPECIAL_" + std::to_string(i) + ">";
+    b.tokens[0]  = "<unk>"; b.types[0] = RAD_TT_UNKNOWN;
+    b.tokens[1]  = "<s>";
+    b.tokens[2]  = "</s>";
+    b.tokens[3]  = "[INST]";
+    b.tokens[4]  = "[/INST]";
+    b.tokens[9]  = "[TOOL_CALLS]";
+    b.tokens[32] = "[ARGS]";
+    b.tokens[34] = "[THINK]";
+    b.tokens[35] = "[/THINK]";
+    b.tokens[38] = "Hello"; b.types[38] = RAD_TT_NORMAL;
+    b.tokens[39] = "world"; b.types[39] = RAD_TT_NORMAL;
+    b.tokens[40] = "OK";    b.types[40] = RAD_TT_NORMAL;
+    b.tokens[41] = "Why";   b.types[41] = RAD_TT_NORMAL;
+    b.tokens[42] = "step";  b.types[42] = RAD_TT_NORMAL;
+    b.tokens[43] = "ans";   b.types[43] = RAD_TT_NORMAL;
+    b.tokens[44] = ".";     b.types[44] = RAD_TT_NORMAL;
+    b.unk = 0;
+    b.bos = 1;
+    b.eos = 2;
+    b.eot = 2;
+
+    auto vocab = std::make_shared<Vocab>();
+    REQUIRE_EQ(vocab->load(std::move(b)), RAD_OK);
+
+    /* 1. cast_resolve_think_sequences resolves exact Tekken v15 IDs [THINK]=34, [/THINK]=35. */
+    ReasoningSpan span{};
+    REQUIRE(cast_resolve_think_sequences(vocab, "[THINK]", "[/THINK]", &span));
+    CHECK_EQ(span.open, 34);
+    CHECK_EQ(span.close, 35);
+    CHECK_EQ(span.effective_open_len(), 1);
+    CHECK_EQ(span.effective_close_len(), 1);
+    CHECK_EQ(span.effective_open_tok(0), 34);
+    CHECK_EQ(span.effective_close_tok(0), 35);
+    CHECK(!span.starts_open);
+
+    /* 2. Effort half-context cap (low = 2048 on 32768 context -> ramp 256, force at 2304). */
+    const int32_t eff_cap = cast_resolve_effort_think_cap("low", true, false, 32768);
+    CHECK_EQ(eff_cap, 2048);
+    const CastThinkExitConfig cfg = cast_think_exit_make_effort_only_config(eff_cap);
+    CHECK_EQ(cfg.max_think_tokens, 2048);
+    CHECK_EQ(cfg.ramp_tokens, 256);
+
+    /* Single-turn prompt ending in [/INST] (starts outside [THINK]). */
+    const std::vector<int32_t> prompt = { 1, 3, 38, 39, 4 };
+    std::vector<CastThinkExitRowAction> acts;
+
+    /* Without opening [THINK] (34), think_exit NEVER activates even after 3000 tokens. */
+    std::vector<int32_t> direct(3000, 43);
+    CHECK(!cast_think_exit_plan_rows(cfg, span, prompt, direct, 0, 0.0f, 1.0f, 8192,
+                                     0, 1, nullptr, 0, nullptr, false, &acts));
+    CHECK(acts.empty());
+
+    /* Inside [THINK] (34): quiet before cap (2047), soft ramp at 2048, deterministic force(35)
+     * at 2304, then silent after 35 so post-[/THINK] answer tokens are never truncated. */
+    std::vector<int32_t> think_out = { 34 };
+    think_out.insert(think_out.end(), 2047, 42);
+    CHECK(!cast_think_exit_plan_rows(cfg, span, prompt, think_out, 0, 0.0f, 1.0f, 8192,
+                                     0, 1, nullptr, 0, nullptr, false, &acts));
+    CHECK(acts.empty());
+
+    think_out.push_back(42); /* t_think == 2048: ramp start */
+    CHECK(cast_think_exit_plan_rows(cfg, span, prompt, think_out, 0, 0.0f, 1.0f, 8192,
+                                    0, 1, nullptr, 0, nullptr, false, &acts));
+    REQUIRE_EQ(acts.size(), 1u);
+    CHECK_EQ(acts[0].tok, 35);
+    CHECK(!acts[0].force);
+    CHECK(acts[0].boost > 0.0f);
+
+    think_out.insert(think_out.end(), 256, 42); /* t_think == 2304: full progress */
+    acts.clear();
+    uint64_t ff_mask = 0;
+    CHECK(cast_think_exit_plan_rows(cfg, span, prompt, think_out, 0, 0.0f, 1.0f, 8192,
+                                    0, 1, nullptr, 0, nullptr, false, &acts,
+                                    nullptr, &ff_mask));
+    REQUIRE_EQ(acts.size(), 1u);
+    CHECK_EQ(acts[0].tok, 35);
+    CHECK(acts[0].force);
+    CHECK_EQ(ff_mask, 1ull);
+
+    /* Post-[/THINK] answer tokens are untouched and out_base_rc accurately reports Done. */
+    think_out.push_back(35);
+    think_out.insert(think_out.end(), 500, 43);
+    acts.clear();
+    ReasoningCount done_rc{};
+    CHECK(!cast_think_exit_plan_rows(cfg, span, prompt, think_out, 0, 0.0f, 1.0f, 8192,
+                                     0, 1, nullptr, 0, nullptr, false, &acts,
+                                     nullptr, nullptr, &done_rc));
+    CHECK(acts.empty());
+    CHECK_EQ((int)done_rc.st, (int)ReasoningCount::Done);
+
+    /* 3. Multi-turn short follow-up where prior turn's [/THINK] (35) sits within the last 6
+     *    prompt tokens (`... [/THINK] OK </s> [INST] Why [/INST]`): once the model emits a new
+     *    [THINK] (34) in output, think_exit MUST STILL activate and force 35! */
+    const std::vector<int32_t> short_mt_prompt = {
+        1, 3, 38, 4, 34, 42, 35, 40, 2, 3, 41, 4
+    };
+    CHECK(reasoning_prompt_closed_think(short_mt_prompt, span));
+    std::vector<int32_t> mt_out = { 34 };
+    mt_out.insert(mt_out.end(), 2304, 42);
+    acts.clear();
+    ff_mask = 0;
+    CHECK(cast_think_exit_plan_rows(cfg, span, short_mt_prompt, mt_out, 0, 0.0f, 1.0f, 8192,
+                                    0, 1, nullptr, 0, nullptr, false, &acts,
+                                    nullptr, &ff_mask));
+    REQUIRE_EQ(acts.size(), 1u);
+    CHECK_EQ(acts[0].tok, 35);
+    CHECK(acts[0].force);
+    CHECK_EQ(ff_mask, 1ull);
+
+    /* Prompt-final-open multi-turn (`... [/THINK] OK </s> [INST] Why [/INST] [THINK]`):
+     * prior [/THINK] is superseded by the prompt-final [THINK], so starts_open becomes true
+     * and think_exit activates without requiring a second [THINK] in output. */
+    std::vector<int32_t> mt_reopen_prompt = short_mt_prompt;
+    mt_reopen_prompt.push_back(34);
+    CHECK(!reasoning_prompt_closed_think(mt_reopen_prompt, span));
+    CHECK(reasoning_prompt_starts_open(mt_reopen_prompt, span));
+    std::vector<int32_t> mt_reopen_out(2304, 42);
+    acts.clear();
+    ff_mask = 0;
+    CHECK(cast_think_exit_plan_rows(cfg, span, mt_reopen_prompt, mt_reopen_out, 0, 0.0f, 1.0f, 8192,
+                                    0, 1, nullptr, 0, nullptr, false, &acts,
+                                    nullptr, &ff_mask));
+    REQUIRE_EQ(acts.size(), 1u);
+    CHECK_EQ(acts[0].tok, 35);
+    CHECK(acts[0].force);
+    CHECK_EQ(ff_mask, 1ull);
+
+    /* Direct answer on the same short multi-turn prompt (no [THINK]): must NOT fire. */
+    acts.clear();
+    CHECK(!cast_think_exit_plan_rows(cfg, span, short_mt_prompt, direct, 0, 0.0f, 1.0f, 8192,
+                                     0, 1, nullptr, 0, nullptr, false, &acts));
+    CHECK(acts.empty());
+}

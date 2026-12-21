@@ -320,6 +320,7 @@ struct Model {
 
     /* Residual stream and trunk activations */
     rad_buf  b_x = 0, b_h = 0, b_hout = 0, b_logits = 0, b_proj_on = 0, b_cast_on = 0;
+    mutable HcCaptureState cap_state{};
     rad_buf  b_q = 0, b_gate = 0, b_k = 0, b_v = 0, b_attn = 0;
     rad_buf  b_gu = 0, b_ffn = 0;
     rad_buf  b_rope_cs = 0;
@@ -1072,9 +1073,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
 
         /* Disable inter-layer FFN->next-attention residual-norm/quant sandwich fusions when
-         * control vectors or HATS/CAST steering are active, so HcProject/HcCastRoute/HcCastAdd
-         * steer m.b_x before layer l+1's input norm consumes it. */
-        if (!m.b_proj_on && !m.b_cast_on && l + 1 < g.n_layer) {
+         * control vectors, HATS/CAST steering, or offline cvec capture are active, so
+         * HcProject/hc_capture_residual/HcCastRoute/HcCastAdd see/steer m.b_x before layer l+1's
+         * input norm consumes it. */
+        if (!m.b_proj_on && !m.b_cast_on && !cvec_capture_on() && l + 1 < g.n_layer) {
             Layer& nx = m.layers[(size_t)(l + 1)];
             nx.aq_attn.declare_sandwich(b, &m.aq, m.b_x, m.b_h, nx.w_norm, lay.w_fpost, 0,
                                         g.eps, 1.0, true, m.post_eps);
@@ -1111,7 +1113,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (int t = 0; t < m.taps.n; ++t)
         if (m.taps.layer[t] == g.n_layer - 1) last_tapped = true;
     m.fv_kv_only = muse_env_on("RADIANCE_MUSE_FVA3", true) && g.n_layer >= 1 && !last_tapped &&
-                   !m.b_proj_on && !m.b_cast_on;
+                   !m.b_proj_on && !m.b_cast_on && !cvec_capture_on();
     if (m.fv_kv_only && g.max_logit_rows > 0) {
         m.b_fv_x    = decl_b(b, nm.f("fv_x"),    g.act_dtype, {g.max_logit_rows, g.n_embd});
         m.b_fv_attn = decl_b(b, nm.f("fv_attn"), g.act_dtype, {g.max_logit_rows, q_dim});
@@ -1143,7 +1145,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     m.overlap = muse_env_on("RADIANCE_MUSE_PREFILL_PIPE", true) && g.world > 1 && g.wire_exact &&
-                g.max_tok >= 2 * kMusePipeMinSlice && !m.b_proj_on && !m.b_cast_on;
+                g.max_tok >= 2 * kMusePipeMinSlice && !m.b_proj_on && !m.b_cast_on &&
+                !cvec_capture_on();
     if (m.overlap) RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_h));
 
     /* Gather logit rows first, then run final plain RMSNorm carrying output_multiplier in-place
@@ -1902,6 +1905,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 }
             }
             l.proj.step(c, batch, 0, T);
+            hc_capture_residual(c, batch, (int)li, m.b_x, m.g.n_embd, 1, m.g.dtype, 0, T,
+                                &m.cap_state);
             l.cast_route.step(c, batch, 0, T);
             l.cast_add.step(c, batch, 0, T);
             /* Drafter taps capture the completed post-layer residual b_x (b_h/aq untouched). */
@@ -1922,6 +1927,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 }
             }
             l.proj.step(c, batch, 0, R);
+            hc_capture_residual(c, batch, (int)li, m.b_x, m.g.n_embd, 1, m.g.dtype, 0, R,
+                                &m.cap_state);
             l.cast_route.step(c, batch, 0, R);
             l.cast_add.step(c, batch, 0, R);
             if (fv_last_rows) {
@@ -1970,7 +1977,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->control_vector_ok = 1;
-    out->chain_pays = RAD_CHAIN_ALWAYS;
+    out->chain_pays = cvec_capture_on() ? RAD_CHAIN_NONE : RAD_CHAIN_ALWAYS;
     out->shape_probe_ok = 0;
     if (MuseTowerKTQ::present(meta)) {
         const int64_t vcr = MuseTowerKTQ::compression_ratio(meta);

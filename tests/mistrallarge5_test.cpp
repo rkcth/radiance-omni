@@ -518,6 +518,7 @@ TEST(mistrallarge5_probe_opts_into_shape_probes) {
     RadArchProbe pr{};
     REQUIRE_EQ(mistrallarge5::probe(f.meta(), &pr), RAD_OK);
     CHECK_EQ(pr.shape_probe_ok, 1);
+    CHECK_EQ(pr.control_vector_ok, 1);
     /* The head is in the container (mtp.n_layers 1): its depth, 3, so `auto` resolves to it. */
     CHECK_EQ(pr.draft_depth, 3);
     CHECK_EQ(pr.draft_depth_fixed, 0);
@@ -844,6 +845,159 @@ TEST(mistrallarge5_mtp_fusions_and_multiseq_pruning) {
                                  rank, world);
             CHECK_PASSES(b, v6);
         }
+}
+
+/* Omni HATS/CAST v3+ hooks on arch/mistrallarge5: verifies HcProject, HcCastRoute, HcCastAdd on
+ * the 3-stream wide residual across sublayer indices 0..n_sub-1 (including shortcut-MoE 'E' FFN
+ * sublayers at i + 1), fusion guards (disabling ar_wres_write_read_had_quant_i8g and dual-lane
+ * overlap whenever steering is active), and lint-clean execution on TP1 and TP2. */
+TEST(mistrallarge5_hats_cast_v3_and_fusion_guards) {
+    Chonk f;
+    constexpr int64_t kSub = 9;
+    constexpr int64_t kEmbd = 3072;
+    constexpr int64_t kStreams = 3;
+    RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8h.transform, "fwht128");
+    const RadEncoding exps = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    auto set_full_iq8r_128 = [&](RadBuilder& b) {
+        b.encs = {
+            { "ffn_gate_up_exps", exps }, { "ffn_down_exps", exps },
+            { "eh_proj.weight", i8h },
+            { "gdp_in.weight", i8h }, { "gdp_out.weight", i8h },
+            { "attn_qkv.weight", i8h }, { "attn_output.weight", i8h },
+            { "attn_idx_wq_b.weight", i8h },
+            { "ffn_up.weight", i8h }, { "ffn_down.weight", i8h },
+            { "ffn_latent_in.weight", i8h }, { "ffn_latent_out.weight", i8h },
+            { "ffn_up_shexp.weight", i8h }, { "ffn_down_shexp.weight", i8h },
+            { "", rad_enc_plain(RAD_BF16) },
+        };
+    };
+    auto op_param_i = [](const RecOp& o, const char* key) -> int64_t {
+        for (const RecParam& p : o.p)
+            if (p.key == key) return p.ival;
+        return -1;
+    };
+
+    /* Non-vacuous baseline: IQ8R TP2 without cvec uses fused ar_wres_write_read_had_quant_i8g
+     * and dual-lane overlap, with zero control-vector ops. */
+    {
+        RadBuilder b;
+        set_full_iq8r_128(b);
+        const RadBuildCtx ctx = build_ctx(0, 2);
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        const auto& m = *mistrallarge5::models[0];
+        CHECK_EQ(m.b_proj_on, (rad_buf)0);
+        CHECK_EQ(m.b_cast_on, (rad_buf)0);
+        CHECK(!m.immediate_writes);
+        CHECK(m.dual_lane);
+        CHECK(count_ops(b, "ar_wres_write_read_had_quant_i8g") > 0);
+        CHECK_EQ(count_ops(b, "hc_project"), 0);
+        CHECK_EQ(count_ops(b, "hc_cast_route"), 0);
+        CHECK_EQ(count_ops(b, "hc_cast_add"), 0);
+    }
+
+    /* 1. HcProject only: sublayer 0 skipped, dense FFN sublayer 1, shortcut-MoE FFN sublayer 4
+     *    (bl.mix == 3, ffn_sub == 4), and mixer sublayer 5 all declared and issued on TP2. */
+    {
+        std::vector<float> dirs((size_t)(kSub * kEmbd), 0.125f);
+        std::vector<float> scales((size_t)kSub, 0.0f);
+        scales[0] = 0.5f;   /* HcProject skips layer <= 0 */
+        scales[1] = 1.0f;   /* dense FFN '-' at sublayer 1 */
+        scales[4] = -0.25f; /* shortcut-MoE 'E' at sublayer 4 (bl.mix=3, bl.ffn_at=3) */
+        scales[5] = 0.5f;   /* GDP mixer 'M' at sublayer 5 */
+        RadControlVector cv{};
+        cv.dir      = dirs.data();
+        cv.scales   = scales.data();
+        cv.n_layers = kSub;
+        cv.n_embd   = kEmbd;
+
+        for (int rank = 0; rank < 2; ++rank) {
+            RadBuilder b;
+            set_full_iq8r_128(b);
+            RadBuildCtx ctx = build_ctx(rank, 2);
+            ctx.cvec = &cv;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            const auto& m = *mistrallarge5::models[rank];
+            CHECK(m.b_proj_on != 0 && m.b_cast_on == 0);
+            CHECK(m.immediate_writes);
+            CHECK(!m.dual_lane);
+            CHECK_EQ(count_ops(b, "ar_wres_write_read_had_quant_i8g"), 0);
+            CHECK_EQ(count_ops(b, "hc_project"), 3);
+            for (const RecOp& o : b.ops)
+                if (o.op == "hc_project") CHECK_EQ(op_param_i(o, "hc"), kStreams);
+
+            auto pk = kit(b, { 1, 1 }, { 8 });
+            pk->b.control_vector = 1;
+            auto v1 = run_passes(b, mistrallarge5::step, { pk.get() }, rank, 2);
+            CHECK_PASSES(b, v1);
+            CHECK_EQ(count_issued(issued_ops(b, *v1[0]), "hc_project"), 3);
+
+            pk->b.control_vector = 0;
+            auto v0 = run_passes(b, mistrallarge5::step, { pk.get() }, rank, 2);
+            CHECK_PASSES(b, v0);
+            CHECK_EQ(count_issued(issued_ops(b, *v0[0]), "hc_project"), 0);
+        }
+    }
+
+    /* 2. CAST v3+ (HcCastRoute + HcCastAdd) across sublayers 3..8 (covering SDSA mixer 3,
+     *    shortcut-MoE FFN 4, GDP mixer 5, shortcut-MoE FFN 6, GDP mixer 7, dense FFN 8) on
+     *    both TP1 and TP2. */
+    {
+        const int64_t n_routes = 2, n_experts = 2, max_slots = 256;
+        std::vector<float>   cast_dir((size_t)(kSub * n_experts * kEmbd), 0.1f);
+        std::vector<float>   cast_router((size_t)((1 + n_routes) * kEmbd + 2 * n_routes), 0.1f);
+        std::vector<int32_t> cast_rmap((size_t)(n_routes * 3), 0);
+        std::vector<int32_t> cast_seq((size_t)(max_slots + 4096), 0);
+
+        RadControlVector cv{};
+        cv.n_layers          = kSub;
+        cv.n_embd            = kEmbd;
+        cv.cast_dir          = cast_dir.data();
+        cv.cast_router       = cast_router.data();
+        cv.cast_rmap         = cast_rmap.data();
+        cv.cast_seq_route    = cast_seq.data();
+        cv.cast_router_layer = 3;
+        cv.cast_n_routes     = n_routes;
+        cv.cast_n_experts    = n_experts;
+        cv.cast_max_slots    = max_slots;
+        cv.cast_first        = 3;
+        cv.cast_last         = kSub - 1;
+        cv.cast_min_margin   = 0.05f;
+        cv.cast_flags        = 1u;
+
+        for (int world : { 1, 2 }) {
+            for (int rank = 0; rank < world; ++rank) {
+                RadBuilder b;
+                set_full_iq8r_128(b);
+                RadBuildCtx ctx = build_ctx(rank, world);
+                ctx.cvec = &cv;
+                REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+                const auto& m = *mistrallarge5::models[rank];
+                CHECK(m.b_proj_on == 0 && m.b_cast_on != 0);
+                CHECK(m.immediate_writes);
+                CHECK(!m.dual_lane);
+                CHECK_EQ(count_ops(b, "ar_wres_write_read_had_quant_i8g"), 0);
+                CHECK_EQ(count_ops(b, "hc_cast_route"), 1);
+                CHECK_EQ(count_ops(b, "hc_cast_add"), (int)(kSub - 3));
+                for (const RecOp& o : b.ops)
+                    if (o.op == "hc_cast_route" || o.op == "hc_cast_add")
+                        CHECK_EQ(op_param_i(o, "hc"), kStreams);
+
+                auto pk = kit(b, { 1, 1 }, { 8 });
+                pk->b.control_vector = 8;
+                auto v8 = run_passes(b, mistrallarge5::step, { pk.get() }, rank, world);
+                CHECK_PASSES(b, v8);
+                CHECK_EQ(count_issued(issued_ops(b, *v8[0]), "hc_cast_route"), 1);
+                CHECK_EQ(count_issued(issued_ops(b, *v8[0]), "hc_cast_add"), (int)(kSub - 3));
+
+                pk->b.control_vector = 0;
+                auto v0 = run_passes(b, mistrallarge5::step, { pk.get() }, rank, world);
+                CHECK_PASSES(b, v0);
+                CHECK_EQ(count_issued(issued_ops(b, *v0[0]), "hc_cast_route"), 0);
+                CHECK_EQ(count_issued(issued_ops(b, *v0[0]), "hc_cast_add"), 0);
+            }
+        }
+    }
 }
 
 RAD_TEST_MAIN()

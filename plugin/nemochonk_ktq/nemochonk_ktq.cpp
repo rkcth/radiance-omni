@@ -364,6 +364,7 @@ struct Model {
     bool    dual_lane = false;
     rad_buf embd = 0, S = 0, rd = 0, y = 0, final_hidden = 0, logit_input = 0, logits = 0;
     rad_buf b_proj_on = 0, b_cast_on = 0;
+    mutable HcCaptureState cap_state{};
     ActQ    act{}, ffn_act{}, route{};
     rad_weight token = 0, head = 0;
     rad_op  embed = 0, embed_ar = 0, gather = 0, head_op = 0;
@@ -830,7 +831,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* Omni HATS/CAST v3+ control vector switch buffers (0 when no vector is loaded). */
     m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
     m.b_cast_on = HcCastRoute::declare_mask(b, nm.f("cast_on"), g, ctx->cvec);
-    const bool allow_boundary_fuse = (!m.b_proj_on && !m.b_cast_on);
+    const bool allow_boundary_fuse = (!m.b_proj_on && !m.b_cast_on && !cvec_capture_on());
 
     /* The blocks, each declared in the order step() issues it (the buffer plan reads liveness
      * from declaration order). */
@@ -839,7 +840,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             m.act.q8_fed && m.act.q8_rot && m.route.q8_fed && m.route.q8_rot &&
                             rad_op_declared(b, "wres_read2_norm_had_quant_i8g"));
     const bool can_ar_write = (world == 2 && rad_op_declared(b, "ar_wres_write"));
-    const bool lane1_win = g.world > 1 && s.n_moe > 0 && NemoChonkMoe::want_prefill_overlap();
+    const bool lane1_win = !cvec_capture_on() && g.world > 1 && s.n_moe > 0 &&
+                           NemoChonkMoe::want_prefill_overlap();
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_begin(b));
     auto make_next_block_read = [&](const Layer& nxt) -> WideWrite::NextRead {
         WideWrite::NextRead nr{};
@@ -1178,7 +1180,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.bl.ffn == 'E') {
             const bool mix_steered = l.mix_proj.steered() || l.mix_cast_route.steered() ||
                                      l.mix_cast_add.steered();
-            if (!mix_steered && m.dual_lane && T > 64 && l.moe.can_overlap() && !l.moe.takes_pack_ar3840(T)) {
+            if (!mix_steered && !cvec_capture_on() && m.dual_lane && T > 64 &&
+                l.moe.can_overlap() && !l.moe.takes_pack_ar3840(T)) {
                 /* Dual-lane prefill overlap (T > 64 only; decode stays 100% single-lane):
                  * Overlap #1: mixer wide-residual write (+ read) on lane 1 beside routed compute
                  * (fc1 + router + routed experts over m.route) on lane 0.
@@ -1216,6 +1219,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
             if (!l.moe.takes_pack_ar3840(T)) {
                 l.mix_write.step(c, T);
                 l.mix_proj.step(c, batch, 0, T);
+                hc_capture_residual(c, batch, l.bl.mix, m.S, m.g.n_embd, m.s.wr.streams, m.g.dtype,
+                                    0, T, &m.cap_state);
                 l.mix_cast_route.step(c, batch, 0, T);
                 l.mix_cast_add.step(c, batch, 0, T);
                 if (T > l.ffn_read_fused_rows) l.ffn_read.step(c, T);
@@ -1223,12 +1228,16 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.moe.step_post_ar(c, batch);
             l.ffn_write.step(c, T);
             l.ffn_proj.step(c, batch, 0, T);
+            hc_capture_residual(c, batch, l.bl.mix + 1, m.S, m.g.n_embd, m.s.wr.streams, m.g.dtype,
+                                0, T, &m.cap_state);
             l.ffn_cast_route.step(c, batch, 0, T);
             l.ffn_cast_add.step(c, batch, 0, T);
             continue;
         }
         l.mix_write.step(c, T);
         l.mix_proj.step(c, batch, 0, T);
+        hc_capture_residual(c, batch, l.bl.mix, m.S, m.g.n_embd, m.s.wr.streams, m.g.dtype,
+                            0, T, &m.cap_state);
         l.mix_cast_route.step(c, batch, 0, T);
         l.mix_cast_add.step(c, batch, 0, T);
         if (!l.bl.ffn) continue;
@@ -1236,6 +1245,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         l.dense.step(c, batch);
         l.ffn_write.step(c, T);
         l.ffn_proj.step(c, batch, 0, T);
+        hc_capture_residual(c, batch, l.bl.mix + 1, m.S, m.g.n_embd, m.s.wr.streams, m.g.dtype,
+                            0, T, &m.cap_state);
         l.ffn_cast_route.step(c, batch, 0, T);
         l.ffn_cast_add.step(c, batch, 0, T);
     }
@@ -1255,7 +1266,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * an encoder pass bound is whole merged rows. Chaining stays on with or without the MTP head,
      * and FP8 KV is wired into SDSA via kv_dtype. */
     out->shape_probe_ok = 1;
-    out->chain_pays = RAD_CHAIN_ALWAYS;
+    out->chain_pays = cvec_capture_on() ? RAD_CHAIN_NONE : RAD_CHAIN_ALWAYS;
     out->kv_fp8_ok = 1;
     out->control_vector_ok = 1;
     if (rad_meta_geti(meta, "mtp.n_layers", 0) == 1)

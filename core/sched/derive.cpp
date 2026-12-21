@@ -324,8 +324,9 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
         bool just_closed_think = false;
         size_t output_start = 0;
         ReasoningSpan rspan = effective_cast_reasoning(r, cfg);
-        if (rspan.has_close_seq() && !reasoning_prompt_closed_think(r->prompt, rspan)) {
-            if (!rspan.starts_open && reasoning_prompt_starts_open(r->prompt, rspan))
+        if (rspan.has_close_seq()) {
+            if (!rspan.starts_open && !reasoning_prompt_closed_think(r->prompt, rspan) &&
+                reasoning_prompt_starts_open(r->prompt, rspan))
                 rspan.starts_open = true;
             ReasoningCount rc;
             rc.start(rspan);

@@ -102,6 +102,7 @@ struct Model {
 
     /* the residual stream and the two vocabulary edges */
     rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0, b_proj_on = 0, b_cast_on = 0;
+    mutable HcCaptureState cap_state{};
     rad_buf b_q = 0, b_gate = 0, b_k = 0, b_v = 0, b_attn = 0;
     rad_buf b_gu = 0, b_ffn = 0;
 
@@ -934,6 +935,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE(c, l.op_fpost, brows(m.b_h, T), RAD_W(l.w_fpost), brows(m.b_h, T));
         RAD_ISSUE(c, l.op_fadd,  brows(m.b_x, T), brows(m.b_h, T), brows(m.b_x, T));
         l.proj.step(c, batch, 0, T);
+        hc_capture_residual(c, batch, (int)li, m.b_x, m.g.n_embd, 1, m.g.dtype, 0, T,
+                            &m.cap_state);
         l.cast_route.step(c, batch, 0, T);
         l.cast_add.step(c, batch, 0, T);
 

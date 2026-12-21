@@ -62,6 +62,7 @@
  * an HF config whose architectures name MistralLarge5ForCausalLM. Booleans flatten to 1/0 and JSON
  * nulls are absent (core/format/checkpoint.cpp). */
 #include <arch/rad_linear.h>
+#include <arch/rad_block_hc.h>
 
 #include "rad_block_wide_resid.h"
 #include "rad_block_gdp.h"
@@ -359,6 +360,9 @@ struct Layer {
     Sdsa           sdsa{};
     NemoChonkDense dense{};
     NemoChonkMoe   moe{};
+    HcProject      mix_proj{}, ffn_proj{};
+    HcCastRoute    mix_cast_route{}, ffn_cast_route{};
+    HcCastAdd      mix_cast_add{}, ffn_cast_add{};
 };
 
 struct Model {
@@ -381,8 +385,11 @@ struct Model {
      * a bf16 trunk sets Geom::w_bf16 instead. */
     bool    trunk_i8 = false;
     bool    dual_lane = false;
+    bool    immediate_writes = false;
     int64_t trunk_g8 = RAD_SCALE_GROUP;
     rad_buf embd = 0, S = 0, rd = 0, y = 0, final_hidden = 0, logit_input = 0, logits = 0;
+    rad_buf b_proj_on = 0, b_cast_on = 0;
+    mutable HcCaptureState cap_state{};
     ActQ    act{}, route{};
     rad_weight token = 0, head = 0;
     rad_op  embed = 0, embed_ar = 0, gather = 0, head_op = 0;
@@ -742,17 +749,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.embed || (g.world > 1 && !m.embed_ar)) return RAD_E_INVAL;
     RAD_ARCH_TRY(m.enter.declare(b, g, s.wr, m.embd, m.S));
 
+    /* Omni HATS/CAST v3+ control vector switch buffers (0 when no vector is loaded). */
+    m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    m.b_cast_on = HcCastRoute::declare_mask(b, nm.f("cast_on"), g, ctx->cvec);
+    const bool allow_boundary_fuse = (!m.b_proj_on && !m.b_cast_on && !cvec_capture_on());
+    m.immediate_writes = !allow_boundary_fuse;
+
     /* The blocks, each declared in the order step() issues it (the buffer plan reads liveness
      * from declaration order). At TP2 on the exact wire, ar_wres_write fuses every trunk sublayer's
      * all-reduce (and MoE's local routed + shared combine) into the wide-residual write. On shortcut
      * MoE blocks, the trunk loop runs inside a lane-1 window so collectives (ffn_junc and latent
-     * ar_gather_ln / ar_ln) overlap with independent routed and shared compute on lane 0. */
+     * ar_gather_ln / ar_ln) overlap with independent routed and shared compute on lane 0.
+     * When HATS/CAST steering or offline cvec capture is active, disable cross-sublayer
+     * write+read junction fusion and dual-lane overlap so every sublayer's wide residual S is
+     * materialized before steering/capture and before the next read consumes it. */
     const bool fuse_ar_wres = WideWrite::can_fuse_ar(b, g, s.wr);
     Sdsa::Config trunk_sdsa_cfg = m.sdsa_cfg;
     trunk_sdsa_cfg.reduce_out = !fuse_ar_wres;
     NemoChonkMoe::Config trunk_moe_cfg = m.moe_cfg;
     trunk_moe_cfg.own_reduce = !fuse_ar_wres;
-    const bool lane1_win = g.world > 1 && s.n_moe > 0;
+    const bool lane1_win = allow_boundary_fuse && g.world > 1 && s.n_moe > 0;
     trunk_moe_cfg.overlap_lane = lane1_win && fuse_ar_wres;
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_begin(b));
     WideWrite* pending = nullptr;
@@ -788,7 +804,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.mix_write.declare_weights(
             b, nm, g, s.wr, i, nm.f("blk.%d.attn_write", i),
             write_src(nm, i, "attention_connection"), m.y, 0, m.S, fuse_ar_wres));
-        pending = &lay.mix_write;
+        if (m.immediate_writes) {
+            RAD_ARCH_TRY(lay.mix_write.declare_ops(b, g));
+        } else {
+            pending = &lay.mix_write;
+        }
+        /* Sublayer i (0 .. s.n_sub-1 == meta->n_layers-1) HATS/CAST v3+ hooks on wide residual S. */
+        RAD_ARCH_TRY(lay.mix_proj.declare(b, nm.f("blk.%d.proj", i), g, (int64_t)i,
+                                          ctx->cvec, m.b_proj_on, m.S, s.wr.streams));
+        RAD_ARCH_TRY(lay.mix_cast_route.declare(b, nm.f("blk.%d.cast_route", i), g, (int64_t)i,
+                                                ctx->cvec, m.b_cast_on, m.S, s.wr.streams));
+        RAD_ARCH_TRY(lay.mix_cast_add.declare(b, nm.f("blk.%d.cast_add", i), g, (int64_t)i,
+                                              ctx->cvec, m.b_cast_on, m.S, s.wr.streams));
         if (!bl.ffn) continue;
 
         const int j = bl.ffn_at;
@@ -822,7 +849,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.ffn_write.declare_weights(
             b, nm, g, s.wr, j, nm.f("blk.%d.ffn_write", j),
             write_src(nm, j, "ffn_connection"), m.y, u2, m.S, ffn_reduce));
-        pending = &lay.ffn_write;
+        if (m.immediate_writes) {
+            RAD_ARCH_TRY(lay.ffn_write.declare_ops(b, g));
+        } else {
+            pending = &lay.ffn_write;
+        }
+        /* FFN sublayer index in hybrid_layer_pattern (0 .. meta->n_layers-1): parse_pattern()
+         * enforces bl.mix == ffn_pos - 1 for both '-' and 'E', so the sublayer index is i + 1
+         * (whereas j = bl.ffn_at == i for shortcut-MoE 'E' is solely the checkpoint weight stem). */
+        const int ffn_sub = i + 1;
+        RAD_ARCH_TRY(lay.ffn_proj.declare(b, nm.f("blk.%d.proj", ffn_sub), g, (int64_t)ffn_sub,
+                                          ctx->cvec, m.b_proj_on, m.S, s.wr.streams));
+        RAD_ARCH_TRY(lay.ffn_cast_route.declare(b, nm.f("blk.%d.cast_route", ffn_sub), g, (int64_t)ffn_sub,
+                                                ctx->cvec, m.b_cast_on, m.S, s.wr.streams));
+        RAD_ARCH_TRY(lay.ffn_cast_add.declare(b, nm.f("blk.%d.cast_add", ffn_sub), g, (int64_t)ffn_sub,
+                                              ctx->cvec, m.b_cast_on, m.S, s.wr.streams));
     }
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_end(b));
     if (m.dual_lane) {
@@ -933,6 +974,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
         l.mix_junc.step(c, T);
         if (l.bl.mixer == 'M') l.gdp.step(c, batch);
         else                   l.sdsa.step(c, batch);
+        if (m.immediate_writes) {
+            l.mix_write.step(c, T);
+            l.mix_proj.step(c, batch, 0, T);
+            hc_capture_residual(c, batch, l.bl.mix, m.S, m.g.n_embd, m.s.wr.streams, m.g.dtype,
+                                0, T, &m.cap_state);
+            l.mix_cast_route.step(c, batch, 0, T);
+            l.mix_cast_add.step(c, batch, 0, T);
+        }
         if (!l.bl.ffn) continue;
         if (l.bl.ffn == 'E' && m.dual_lane && l.ffn_junc.op_arw && l.moe.can_overlap()) {
             /* Overlap #1: mixer wide-residual all-reduce/read (lane 1) beside routed MoE
@@ -957,6 +1006,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
         l.ffn_junc.step(c, T);
         if (l.bl.ffn == '-') l.dense.step(c, batch);
         else                 l.moe.step(c, batch);
+        if (m.immediate_writes) {
+            l.ffn_write.step(c, T);
+            l.ffn_proj.step(c, batch, 0, T);
+            hc_capture_residual(c, batch, l.bl.mix + 1, m.S, m.g.n_embd, m.s.wr.streams, m.g.dtype,
+                                0, T, &m.cap_state);
+            l.ffn_cast_route.step(c, batch, 0, T);
+            l.ffn_cast_add.step(c, batch, 0, T);
+        }
     }
     if (m.tail_write) m.tail_write->step(c, T);
     m.readout.step(c, T);
@@ -977,13 +1034,14 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * it; a serial head runs at any depth, so it is not fixed. Without the head, `auto` is 0. */
     out->shape_probe_ok = 1;
     out->kv_fp8_ok = 1;
+    out->control_vector_ok = 1;
     if (rad_meta_geti(meta, "mtp.n_layers", 0) == 1)
         out->draft_depth = rad_meta_geti(meta, "mtp.depth", 3);
     /* Chained launches (RadArchProbe::chain_pays): the IQ8R decode's narrow GEMM, its activation
      * quantisers and fused norms have chained forms in libr4d. On 2 R9700 TP2 the greedy decode
      * went 74.2 -> 80.4 tok/s with no drafter and 110.4 -> 116.1 with the MTP head (greedy text
      * identical), so they are on with or without one. */
-    out->chain_pays = RAD_CHAIN_ALWAYS;
+    out->chain_pays = cvec_capture_on() ? RAD_CHAIN_NONE : RAD_CHAIN_ALWAYS;
     if (PixtralNative::present(meta)) {
         if (rad_meta_geti(meta, "vision_encoder.spatial_merge_size", 0) != 2)
             return RAD_E_UNSUPPORTED;

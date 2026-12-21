@@ -3016,10 +3016,11 @@ void Engine::stage_softshield_step(const StepPlan& plan) {
                            cast_cfg_.default_reasoning.effective_open_len() > 0) {
                     rspan.copy_open_from(cast_cfg_.default_reasoning, /*update_single=*/true);
                 }
-                sn.has_reasoning =
-                    rspan.has_close_seq() && !reasoning_prompt_closed_think(e.req->prompt, rspan);
+                sn.has_reasoning = rspan.has_close_seq();
                 if (sn.has_reasoning) {
-                    if (!rspan.starts_open && reasoning_prompt_starts_open(e.req->prompt, rspan))
+                    if (!rspan.starts_open &&
+                        !reasoning_prompt_closed_think(e.req->prompt, rspan) &&
+                        reasoning_prompt_starts_open(e.req->prompt, rspan))
                         rspan.starts_open = true;
                     sn.span = rspan;
                     sn.base_rc.start(rspan);
@@ -4069,8 +4070,7 @@ void Engine::stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& 
                                           mguard_fence_vocab_->match_tool_open_text,
                                           mguard_fence_vocab_->match_tool_close_text);
                 }
-                if (entry.rspan.has_close_seq() &&
-                    !reasoning_prompt_closed_think(r->prompt, entry.rspan)) {
+                if (entry.rspan.has_close_seq()) {
                     entry.think.start(entry.rspan);
                     entry.has_think = true;
                     entry.was_in_think = entry.think.inside();
@@ -4665,12 +4665,12 @@ void Engine::stage_loop_breaker_rows(const StepPlan& plan, const StepOut& so) {
                     }
                 }
             }
-            if (!effort_off && rspan.has_close_seq() &&
-                !reasoning_prompt_closed_think(r->prompt, rspan)) {
+            if (!effort_off && rspan.has_close_seq()) {
                 /* Trust chat-template `starts_open` when the request already carried a span
                  * (so literal `<think>` in a user message under `enable_thinking=false` never
                  * flips `starts_open` on); inspect the raw prompt tail only for raw completions. */
                 if (!req_had_span && !rspan.starts_open &&
+                    !reasoning_prompt_closed_think(r->prompt, rspan) &&
                     reasoning_prompt_starts_open(r->prompt, rspan)) {
                     rspan.starts_open = true;
                 }

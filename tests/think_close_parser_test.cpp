@@ -1,6 +1,7 @@
 /* tests/think_close_parser_test.cpp -- adversarial tests for `</think>` token-ID gating and
  * code-span / quoted-literal guarding across streaming, non-streaming, Detokenizer, and TTC. */
 #include "chatparse_test_util.h"
+#include "../arch/mistrallarge5/chat.h"
 #include "server/bridges.h"
 #include "server/ttc.h"
 #include "server_fakes.h"
@@ -1740,6 +1741,246 @@ TEST(r2e_muse_protocol_channel_close_never_traps) {
             const ReplyMessage m = check_all_splits(*p, f.reasoning_open + r + f.reasoning_close + a);
             CHECK_EQ(m.reasoning, r);
             CHECK_EQ(m.content, a);
+        }
+    }
+}
+
+/* 27. Mistral Tekken v15 (NemoChonk `[THINK]` / `[/THINK]`):
+ *     - Control token 35 (`[/THINK]`) closes reasoning cleanly.
+ *     - Literal ASCII BPE `[/THINK]` (when control token 35 was NOT emitted, reproducing Stock QB
+ *       items `ifeval/2303` and `lcb6/abc387_a`) falls back to Layer 2 and closes reasoning cleanly
+ *       across arbitrary streaming chunk boundaries (`[/TH` + `INK]`, 1-byte, etc.).
+ *     - Quoted/backticked/single-quoted/fenced `[/THINK]` inside `[THINK]` stays in reasoning.
+ *     - Post-reasoning `[/THINK]` in normal `content` or `[TOOL_CALLS]` JSON args is never corrupted.
+ *     - Full end-to-end HTTP Server parity across blocking, OpenAI SSE, Anthropic SSE, and Responses SSE. */
+TEST(nemochonk_tekken_v15_literal_think_close_fallback) {
+    const ChatFormat f = rad_chattest::format_from_abi(mistrallarge5::mistrallarge5_chat_format());
+    const json tools = json::parse(R"([{
+        "type":"function","function":{"name":"echo","parameters":{
+            "type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}
+    }])");
+    auto p_plain = rad_chattest::make_parser(f, "", nullptr, true, { "</s>" });
+    auto p_tools = rad_chattest::make_parser(f, "", &tools, true, { "</s>" });
+    REQUIRE(p_plain != nullptr && p_tools != nullptr);
+
+    /* 1. Control token 35 registered via mark_think_close_end() closes cleanly. */
+    {
+        const std::string reply = "[THINK]Let me compute 2+2.[/THINK]4";
+        const size_t close_end = reply.find("[/THINK]") + 8;
+        const std::vector<size_t> ends = { close_end };
+        const ReplyMessage m = check_all_splits(*p_plain, reply, &ends);
+        CHECK_EQ(m.reasoning, "Let me compute 2+2.");
+        CHECK_EQ(m.content, "4");
+    }
+
+    /* 2. Literal ASCII `[/THINK]` with token gate enabled and EMPTY `ends` (no control token 35):
+     *    must still close reasoning across 1-byte, 3-byte, and every 2-way split! */
+    {
+        const std::string reply = "[THINK]Checking constraints carefully.[/THINK]Final valid answer.";
+        const std::vector<size_t> no_ends;
+        const ReplyMessage m = check_all_splits(*p_plain, reply, &no_ends);
+        CHECK_EQ(m.reasoning, "Checking constraints carefully.");
+        CHECK_EQ(m.content, "Final valid answer.");
+    }
+
+    /* 3. Quoted / backticked / single-quoted / fenced `[/THINK]` inside `[THINK]` stays in
+     *    reasoning, followed by either control token 35 OR literal ASCII `[/THINK]` closing it! */
+    {
+        const std::string r =
+            "Check `[/THINK]`, \"[/THINK]\", '[/THINK]', and:\n```\n[/THINK]\n```\nDone.";
+        const std::string a = "Answer with [/THINK] and \"[/THINK]\" intact.";
+        const std::string reply = "[THINK]" + r + "[/THINK]" + a;
+
+        /* (a) Real control token 35 at final `[/THINK]`. */
+        const size_t real_pos = reply.find("Done.[/THINK]") + 5;
+        const std::vector<size_t> ends = { real_pos + 8 };
+        const ReplyMessage m_tok = check_all_splits(*p_plain, reply, &ends);
+        CHECK_EQ(m_tok.reasoning, r);
+        CHECK_EQ(m_tok.content, a);
+
+        /* (b) Literal ASCII `[/THINK]` at final `[/THINK]` (no token 35 emitted at all). */
+        const std::vector<size_t> no_ends;
+        const ReplyMessage m_lit = check_all_splits(*p_plain, reply, &no_ends);
+        CHECK_EQ(m_lit.reasoning, r);
+        CHECK_EQ(m_lit.content, a);
+    }
+
+    /* 4. Literal ASCII `[/THINK]` immediately before `[TOOL_CALLS]` whose JSON arguments quote
+     *    `[/THINK]` — reasoning closes, tool call parses cleanly, argument keeps `[/THINK]`. */
+    {
+        const std::string reply =
+            "[THINK]Call echo with marker.[/THINK]"
+            "[TOOL_CALLS]echo[ARGS]{\"text\": \"keep [/THINK] verbatim\"}";
+        const std::vector<size_t> no_ends;
+        const ReplyMessage m = check_all_splits(*p_tools, reply, &no_ends);
+        CHECK_EQ(m.reasoning, "Call echo with marker.");
+        CHECK_EQ(m.content, "");
+        REQUIRE_EQ(m.calls.size(), (size_t)1);
+        CHECK_EQ(m.calls[0].name, "echo");
+        CHECK_EQ(json::parse(m.calls[0].arguments)["text"].get<std::string>(),
+                 std::string("keep [/THINK] verbatim"));
+        CHECK(m.calls[0].closed);
+    }
+
+    /* 4b. Non-Tekken format with a different opener (`<thought>` .. `[/THINK]`) MUST keep strict
+     *     Layer 1 token-ID gating (literal fallback is scoped strictly to `[THINK]`..`[/THINK]`). */
+    {
+        ChatFormat custom = f;
+        custom.name = "custom_non_tekken_test";
+        custom.reasoning_open = "<thought>";
+        custom.reasoning_close = "[/THINK]";
+        auto p_custom = rad_chattest::make_parser(custom, "", nullptr, true, { "</s>" });
+        REQUIRE(p_custom != nullptr);
+        auto s = p_custom->open();
+        s->set_think_close_token_gate(true);
+        s->feed("<thought>Bare [/THINK] in non-Tekken prose.", nullptr);
+        s->finish(nullptr);
+        CHECK(s->in_reasoning());
+        CHECK_EQ(s->message().reasoning, "Bare [/THINK] in non-Tekken prose.");
+        CHECK_EQ(s->message().content, "");
+    }
+
+    /* 5. End-to-end HTTP Server test with a real Tekken v15 Vocab ([THINK]=34, [/THINK]=35,
+     *    [TOOL_CALLS]=9, [ARGS]=32 + single-byte ASCII BPE tokens) verifying blocking, OpenAI SSE,
+     *    Anthropic SSE, and Responses SSE for BOTH control token 35 and literal ASCII `[/THINK]`. */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.bos  = 1;
+        vb.eos  = 2;
+        vb.unk  = 0;
+        vb.tokens.resize(38);
+        vb.types.assign(38, RAD_TT_CONTROL);
+        for (int i = 0; i < 38; ++i) vb.tokens[(size_t)i] = "<SPECIAL_" + std::to_string(i) + ">";
+        vb.tokens[0]  = "<unk>"; vb.types[0] = RAD_TT_UNKNOWN;
+        vb.tokens[1]  = "<s>";
+        vb.tokens[2]  = "</s>";
+        vb.tokens[9]  = "[TOOL_CALLS]";
+        vb.tokens[32] = "[ARGS]";
+        vb.tokens[34] = "[THINK]";
+        vb.tokens[35] = "[/THINK]";
+        for (int c = 0; c < 128; ++c) {
+            vb.tokens.emplace_back(1, (char)c);
+            vb.types.push_back(RAD_TT_NORMAL);
+        }
+        auto vocab = std::make_shared<Vocab>();
+        REQUIRE_EQ(vocab->load(std::move(vb)), RAD_OK);
+        TokenizerBridge tok(vocab);
+
+        CHECK_EQ(resolve_think_close_token(&tok, "[/THINK]"), 35);
+
+        PreservingChatTemplate tmpl;
+        tmpl.think_open        = "[THINK]";
+        tmpl.think_close       = "[/THINK]";
+        tmpl.think_starts_open = false;
+        tmpl.preserved         = { "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]" };
+        tmpl.real_parser       = std::make_shared<ReplyParserBridge>(p_plain);
+
+        TokenScheduler sched;
+        Deps deps;
+        deps.sched = &sched;
+        deps.tok   = &tok;
+        deps.chat  = &tmpl;
+        ServerOptions opt;
+        opt.model_id = "nemochonk-test";
+        opt.max_seqs = 4;
+        opt.max_ctx  = 4096;
+        Server srv(deps, opt);
+
+        auto bpe = [](std::string_view s) {
+            std::vector<int32_t> out;
+            out.reserve(s.size());
+            for (unsigned char c : s) out.push_back(38 + (int32_t)c);
+            return out;
+        };
+        auto append = [](std::vector<int32_t>& dst, const std::vector<int32_t>& src) {
+            dst.insert(dst.end(), src.begin(), src.end());
+        };
+        auto post_blocking = [&](const std::vector<int32_t>& toks) {
+            sched.manual = false;
+            sched.reply_tokens = toks;
+            HttpResponse res = srv.router().call(
+                "POST", "/v1/chat/completions",
+                R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":512})");
+            sched.join_all();
+            return res;
+        };
+        auto post_stream = [&](const char* path, const std::string& body,
+                               const std::vector<int32_t>& toks, size_t step) {
+            sched.manual = true;
+            HttpResponse res = srv.router().call("POST", path, body);
+            sched.manual = false;
+            CHECK_EQ(res.status, 200);
+            Sink* s = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(sched.mu);
+                s = sched.sinks.back();
+            }
+            std::string out, c;
+            res.next(c); out += c;
+            for (size_t i = 0; i < toks.size(); i += step) {
+                const size_t end = std::min(toks.size(), i + step);
+                for (size_t k = i; k < end; ++k) sink_push(s, toks[k]);
+                c.clear(); res.next(c); out += c;
+            }
+            sink_finish(s, Finish::Stop);
+            for (int k = 0; k < 64; ++k) {
+                c.clear();
+                const bool more = res.next(c);
+                out += c;
+                if (!more) break;
+            }
+            res.on_close(true);
+            return out;
+        };
+
+        /* (a) Literal ASCII BPE `[/THINK]` with quoted `[/THINK]` earlier in reasoning and
+         *     post-reasoning `[/THINK]` in content (NO control token 35 anywhere!). */
+        std::vector<int32_t> toks_lit;
+        toks_lit.push_back(34); /* [THINK] */
+        append(toks_lit, bpe("Remember `[/THINK]` and \"[/THINK]\"."));
+        append(toks_lit, bpe("[/THINK]")); /* literal ASCII BPE sub-tokens, NOT id 35! */
+        append(toks_lit, bpe("Visible answer mentioning [/THINK] safely."));
+
+        /* (b) Control token 35 closing the exact same content. */
+        std::vector<int32_t> toks_ctrl;
+        toks_ctrl.push_back(34);
+        append(toks_ctrl, bpe("Remember `[/THINK]` and \"[/THINK]\"."));
+        toks_ctrl.push_back(35); /* control token 35 */
+        append(toks_ctrl, bpe("Visible answer mentioning [/THINK] safely."));
+
+        const std::string want_r = "Remember `[/THINK]` and \"[/THINK]\".";
+        const std::string want_c = "Visible answer mentioning [/THINK] safely.";
+
+        for (const auto& toks : { toks_lit, toks_ctrl }) {
+            HttpResponse res = post_blocking(toks);
+            REQUIRE_EQ(res.status, 200);
+            const json j = json::parse(res.body);
+            CHECK_EQ(j["choices"][0]["message"]["reasoning_content"].get<std::string>(), want_r);
+            CHECK_EQ(j["choices"][0]["message"]["content"].get<std::string>(), want_c);
+
+            for (size_t step : { (size_t)1, (size_t)3 }) {
+                const SseAssembled oai = parse_openai_sse(post_stream(
+                    "/v1/chat/completions",
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":512,"stream":true})",
+                    toks, step));
+                CHECK_EQ(oai.reasoning, want_r);
+                CHECK_EQ(oai.content, want_c);
+                CHECK_EQ(oai.finish, std::string("stop"));
+            }
+            const SseAssembled anth = parse_anthropic_sse(post_stream(
+                "/v1/messages",
+                R"({"model":"nemochonk-test","max_tokens":512,"stream":true,"messages":[{"role":"user","content":"hi"}]})",
+                toks, 1));
+            CHECK_EQ(anth.reasoning, want_r);
+            CHECK_EQ(anth.content, want_c);
+
+            const SseAssembled resp = parse_responses_sse(post_stream(
+                "/v1/responses",
+                R"({"model":"nemochonk-test","max_output_tokens":512,"stream":true,"input":"hi"})",
+                toks, 1));
+            CHECK_EQ(resp.reasoning, want_r);
+            CHECK_EQ(resp.content, want_c);
         }
     }
 }

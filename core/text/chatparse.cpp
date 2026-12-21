@@ -1613,6 +1613,15 @@ struct ReplyStream::Impl {
                                   think_close_forced_ends.end(), raw_end);
     }
 
+    /* Mistral Tekken v15 (`[/THINK]`): NemoChonk occasionally emits literal ASCII BPE sub-tokens
+     * spelling `[/THINK]` instead of control token 35 to close reasoning. Allow Tekken `[/THINK]`
+     * to fall through to Layer 2 code-span/quoted-literal guarding while keeping strict Layer 1
+     * token-ID gating for `<think>`/`</think>` models (e.g. Qwen4). */
+    static bool allows_literal_think_close_fallback(std::string_view open_core,
+                                                    std::string_view close_core) {
+        return open_core == "[THINK]" && close_core == "[/THINK]";
+    }
+
     void tlook_done(bool closed) {
         std::string again;
         again.swap(tlook);
@@ -2822,15 +2831,19 @@ struct ReplyStream::Impl {
             p = scan(d, p, e, &hit, [this](const char* q, size_t n) { think_out(q, n); });
             if (hit == 0) {
                 const size_t end_pos = here(p);
-                if (!think_close_token_allowed(end_pos)) {
+                const bool token_ok = think_close_token_allowed(end_pos);
+                const bool literal_fallback =
+                    !token_ok && allows_literal_think_close_fallback(F.open_core, F.close_core);
+                if (!token_ok && !literal_fallback) {
                     /* Layer 1 token-ID gate: ordinary BPE sub-tokens spelling `</think>` on a
                      * single-special-token model never close reasoning. */
                     think_out(F.close_core.data(), F.close_core.size());
                 } else if (code_guard_on && !think_close_forced(end_pos) &&
                            F.close_core.size() >= 2 && !is_protocol_channel_close(F.close_core)) {
-                    /* When Layer 1 already confirmed the dedicated special close token, skip
-                     * single-quote lookahead (keeping backtick, double-quote, and fence guards). */
-                    const bool skip_sq = token_gate_on && end_pos > P.tail.size();
+                    /* When Layer 1 already confirmed the dedicated special close token (not a
+                     * Tekken literal fallback), skip single-quote lookahead (keeping backtick,
+                     * double-quote, and fence guards). */
+                    const bool skip_sq = token_gate_on && token_ok && end_pos > P.tail.size();
                     const ThinkCloseLook::Decision d0 = tlook_st.init(tctx, skip_sq);
                     if (d0 == ThinkCloseLook::Decision::Literal) {
                         think_out(F.close_core.data(), F.close_core.size());
