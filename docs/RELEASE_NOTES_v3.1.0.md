@@ -174,6 +174,15 @@
   - Strict RFC 9112 HTTP/1.1 `Transfer-Encoding: chunked` / `Content-Length` / trailer framing, chunk-count & bytearray memory bounds, and element-type validation.
   - Verified by `tests/test_omni_tool_proxy.py` and `tools/radiance_coproc_mcp/test_radiance_coproc_mcp.py` under `python3 -W error::ResourceWarning`.
 
+### 5.4 Pre-Release Coding-KB Refresh (17 Coding Packs + 2 Provenance Fixes)
+
+- **100% CPU-Only Refresh (0 Static Packs Touched, Zero GPL/AGPL/BUSL/SSPL/RSAL):** Refreshed all **17** fast-moving coding/AI/GPU/web/cloud/DevOps packs while keeping all 36 static reference packs untouched (`38,031` → **`38,406`** indexed docs; `58,185` → **`84,814`** deduplicated typed edges across the 5 domain bundles; `omni_kb_bundle.tar.gz` `10.19 MiB` → `10.50 MiB`):
+  - **Automated Forge Packs (7):** `web-frameworks` (`Next 16.5`, `Zod 4.6`, `Vite 8.4`, `Vitest 5.1`, `Angular 22.3`, `Prisma 7.10`, `Hono 5.0`, `Drizzle 0.45`), `ts-react` (`TypeScript 7.1` native compiler / `TS 6`, `React 19.3`), `web-platform` (`@webref/css 8.8`, `@webref/idl 3.88`, MDN BCD `8.1.14`), `python-backend` (`Django 6.1`, `Polars 2.2`, `pytest 9.2`, `Starlette 1.11`, `redis-py 8.2`, `FastAPI 0.168`), `python-data` (`Pandas 3.1`, `NumPy 2.5`, `SciPy 1.18`, `PyArrow 27.0`, `OpenCV 5.1`, `Pillow 13.0`, `sklearn 1.10`, `cryptography 51.0`), `node-core` (live **Node `v26.15.1` LTS** incl. `node:sqlite`), and `python-stdlib` (live **Python `3.15.3`** incl. `compression.zstd`, `annotationlib`, `tomllib`, `zoneinfo`).
+  - **Curated HUB Packs (10):** `gpu-rocm-cuda` (`ROCm 7.14`, `PyTorch 2.16`, `Triton 3.9`, `CUTLASS 4.9`), `devops-infra` (`Kubernetes 1.38`, `Valkey 9.2` BSD, `DuckDB 2.0` MIT, `OpenTofu 1.13` MPL-2.0), `sql` & `sqlite` (`PostgreSQL 19`, `SQLite 3.55.0`), `rust` (`Rust 1.100.1` / Edition 2024), `go-systems` (`Go 1.27.5`), `java-dotnet` (`Java 25 LTS / 27`, `.NET 10 LTS / 11`), `mobile-ios-android` (`Swift 6.4`, `Kotlin 2.5`, `RN 0.89`, `Flutter 3.50`), `gamedev-embedded` (`Godot 4.8`, `SDL 3.5`, `Bevy 0.20`, `Zig 0.15`), and `lua` (`Lua 5.4` sandbox primary + `Lua 5.5` deltas).
+  - **Provenance-Pinning Hygiene (2 Primary Packs):** Upgraded `file-formats-rfcs-primary` TOML spec `1.0.0` → **`1.1.0`** (`bcbbd1c1f0`) with concrete `repo_commit` SHAs across all 760 docs, and fixed `web-backend-frameworks-primary` to resolve concrete 40-char commit SHAs across all 6 repos instead of literal `"HEAD"`.
+  - **Legacy Optional Snapshot Archived:** Pre-refresh v3.0.0 coding major versions (Node 22, Next 15, Zod 3, Vite 6, Prisma 6, Django 5, Polars 1, Python 3.14, etc.) archived as `legacy_v300_coding_snapshot.tar.gz` (`14,343` docs) for users maintaining older stacks.
+  - **CPU Verification:** Verified `25/25` `EXACT` hits across updated versions via `cos_exec_cli` with `0` JSON parse errors and `0` stderr warnings; regenerated [`docs/KNOWLEDGE_BASE_CATALOG.md`](KNOWLEDGE_BASE_CATALOG.md).
+
 ---
 
 ## 6. Upstream Items Intentionally Skipped or Rejected (`DANGER` / Regressions)

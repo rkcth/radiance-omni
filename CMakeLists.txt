@@ -311,7 +311,7 @@ if(RAD_OMNI_ONLY)
   endforeach()
 
   # OMNI-ONLY — DO NOT UPSTREAM: Bundled 5-domain-bundle offline KB (compiled from 85 primary-source
-  # packs into 11 clean bundle/link files: 38,031 docs, 58,185 edges) + 87 lightweight .skillpack
+  # packs into 11 clean bundle/link files: 38,406 docs, 84,814 edges) + 87 lightweight .skillpack
   # catalogs & bundle_manifest.json stored as a compact ~10.2 MiB tarball and unpacked automatically
   # into build/radiance_home and ${CMAKE_INSTALL_DATADIR}/radiance/{coproc_kb,skillpacks}.
   set(RAD_OMNI_KB_TAR "${CMAKE_CURRENT_SOURCE_DIR}/data/coproc_kb/omni_kb_bundle.tar.gz")

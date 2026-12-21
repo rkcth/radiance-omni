@@ -1695,8 +1695,8 @@ class TestKb5BundleUxUpgrades(unittest.TestCase):
             self.skipTest("Running against modular authoring source layout (no bundle_manifest.json)")
         bm = json.loads(bm_path.read_text(encoding="utf-8"))
         self.assertEqual(bm["layout"], "5-bundle")
-        self.assertEqual(bm["total_docs"], 38031)
-        self.assertEqual(bm["total_edges"], 58185)
+        self.assertEqual(bm["total_docs"], 38406)
+        self.assertEqual(bm["total_edges"], 84814)
         self.assertEqual(bm["kb_file_count"], 11)
         bundle_ids = [b["id"] for b in bm["bundles"]]
         self.assertEqual(bundle_ids, ["code", "cloud_infra", "db_security", "science_med", "world_ref"])
@@ -1715,7 +1715,7 @@ class TestKb5BundleUxUpgrades(unittest.TestCase):
                     self.assertTrue(obj.get("pack"))
                     self.assertTrue(obj.get("lang"))
                     self.assertIn(obj.get("region"), ("US", "EU", "global"))
-        self.assertEqual(len(seen_ids), 38031)
+        self.assertEqual(len(seen_ids), 38406)
         # Verify 0 dangling edges and 0 self-links across all 6 link files
         edge_count = 0
         for lf in sorted((DEFAULT_KB_PATH / "en").glob("*.links.jsonl")):
@@ -1726,7 +1726,7 @@ class TestKb5BundleUxUpgrades(unittest.TestCase):
                     self.assertIn(obj["src"], seen_ids)
                     self.assertIn(obj["dst"], seen_ids)
                     edge_count += 1
-        self.assertEqual(edge_count, 58185)
+        self.assertEqual(edge_count, 84814)
 
 
 class TestV300ReleasePolish(unittest.TestCase):

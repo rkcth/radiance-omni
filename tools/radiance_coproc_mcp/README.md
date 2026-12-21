@@ -2,7 +2,7 @@
 
 > **OMNI-ONLY — DO NOT UPSTREAM** (`Omni-Only: true (do not upstream)`)
 
-Pure Python stdlib (zero pip dependencies, 100% CPU-only, `0 B` VRAM) MCP JSON-RPC 2.0 stdio server, OpenAI `/v1/chat/completions` tool loop, and local OpenAI proxy (`radiance-omni-proxy`) wrapping Radiance's `cos_exec_cli` coprocessors and bundled offline primary-source `.skillpack` knowledge base (**5 clean domain bundles** compiling **85 source packs, 38,031 docs, 58,185 cross-linked edges, and 87 `.skillpack`s**).
+Pure Python stdlib (zero pip dependencies, 100% CPU-only, `0 B` VRAM) MCP JSON-RPC 2.0 stdio server, OpenAI `/v1/chat/completions` tool loop, and local OpenAI proxy (`radiance-omni-proxy`) wrapping Radiance's `cos_exec_cli` coprocessors and bundled offline primary-source `.skillpack` knowledge base (**5 clean domain bundles** compiling **85 source packs, 38,406 docs, 84,814 cross-linked edges, and 87 `.skillpack`s**).
 
 All tool names strictly follow `omni_*` (`^[a-zA-Z0-9_-]{1,64}$`, zero dots) for 100% compatibility across OpenAI, Anthropic, Gemini, and MCP clients.
 

@@ -34,8 +34,8 @@ Every hardware auto-default is computed live at load time from **`dp.vram_free`*
    - **All other models (`Qwen3.8-27B`, `Gemma 4`, `Ripple-65B`, `Inkling-2`):** Stay safely on lossless `kv-cache-dtype: bf16` (zero unverified lossy defaults!).
    - **`.omni` Embedded `.hats`, Per-Route Sampling & Client-Tools Neutral Pass-Through:** Serving a `.omni` container auto-activates its embedded `.hats` profile, and `Qwen4-35B-A3B` with CAST `.hats` automatically discovers the bundled `$RADIANCE_HOME/vectors/qwen4_cognitive_softshield_v1.bin`. With `omni-defaults: true`, **`hats-route-sampling`** automatically tunes unset sampling per latched prefill route (`.hats` manifest `routes[i].sampling`, or Qwen coding/math `T=0.6` vs. prose/creative `T=1.0`, while API & CLI/`--generation-config` overrides always win) and **`hats-tools-neutral`** forces task-steering experts neutral on client `tools` requests (unless a named `control_vector` is passed) while strictly preserving `auto_refusal` safety gating. Opt out individually via `--hats-route-sampling off` / `--hats-tools-neutral off` (or globally via `--no-omni-defaults`).
    - **Opt-In Multilingual Guard:** Add `multilingual-guard: auto` (or `--multilingual-guard auto`) on `Qwen4-35B-A3B` to load the bundled `$RADIANCE_HOME/vectors/qwen4_multilingual_guard_v2b_real.bin` (stays OFF by default).
-3. **Bundled 5-Bundle Offline Knowledge Base (85 Source Packs, 38,031 Docs) + Zero-Flag MCP & OpenAI Tool Proxy:**
-   - `cmake --install` and official GHCR containers automatically install `cos_exec_cli`, `radiance-coproc-mcp`, `radiance-omni-proxy`, **5 clean domain bundles** (`code`, `cloud_infra`, `db_security`, `science_med`, `world_ref` — `11` compiled bundle/link files unpacking cleanly instead of ~250 loose files, compiling all **85 verified primary-source packs**, **`38,031` docs**, **`58,185` cross-linked edges**, `0` GPL/NC/ND), and `skillpacks/` (`bundle_manifest.json` + **87 lightweight `.skillpack` catalogs & primers**) into `${PREFIX}/share/radiance/{coproc_kb,skillpacks}`.
+3. **Bundled 5-Bundle Offline Knowledge Base (85 Source Packs, 38,406 Docs) + Zero-Flag MCP & OpenAI Tool Proxy:**
+   - `cmake --install` and official GHCR containers automatically install `cos_exec_cli`, `radiance-coproc-mcp`, `radiance-omni-proxy`, **5 clean domain bundles** (`code`, `cloud_infra`, `db_security`, `science_med`, `world_ref` — `11` compiled bundle/link files unpacking cleanly instead of ~250 loose files, compiling all **85 verified primary-source packs**, **`38,406` docs**, **`84,814` cross-linked edges**, `0` GPL/NC/ND), and `skillpacks/` (`bundle_manifest.json` + **87 lightweight `.skillpack` catalogs & primers**) into `${PREFIX}/share/radiance/{coproc_kb,skillpacks}`.
    - Zero-flag auto-discovery locates everything automatically — just run `radiance-coproc-mcp`! *(Note: slim `FROM scratch` ROCm containers bundle the native `cos_exec_cli` binary + all 5 KB bundles inside `/opt/radiance`, while the pure-stdlib Python `radiance-coproc-mcp` / `radiance-omni-proxy` launchers run on the host or in Python-equipped containers, mirroring `rad-export`.)*
 
 ---
@@ -88,7 +88,7 @@ Each command generates a clean `radiance.yaml` via `rad-yaml` and starts `radian
 
 ## Attaching the Bundled Offline Coprocessors (`omni_*` Tools + 5 Clean KB Bundles)
 
-All 85 verified primary-source packs (`38,031` docs, `58,185` cross-linked edges) are pre-compiled into **5 clean domain bundles** inside `${PREFIX}/share/radiance/coproc_kb/en/` (`11` files total including `global_crosspack.links.jsonl`):
+All 85 verified primary-source packs (`38,406` docs, `84,814` cross-linked edges) are pre-compiled into **5 clean domain bundles** inside `${PREFIX}/share/radiance/coproc_kb/en/` (`11` files total including `global_crosspack.links.jsonl`):
 
 | Bundle | Files | Scope | Docs |
 |---|---|---|---:|
@@ -122,7 +122,7 @@ radiance-omni-proxy --upstream http://127.0.0.1:8000 --port 8003
 ```
 
 Point any OpenAI-compatible client at `http://127.0.0.1:8003/v1` to get:
-- Built-in offline `omni_kb_search`, `omni_kb_get`, `omni_math`, `omni_sym`, `omni_lua` (`0 B` VRAM, 5 bundles / 85 packs / 38,031 docs / 58,185 links)
+- Built-in offline `omni_kb_search`, `omni_kb_get`, `omni_math`, `omni_sym`, `omni_lua` (`0 B` VRAM, 5 bundles / 85 packs / 38,406 docs / 84,814 links)
 - **Strict client-tool safety:** caller-supplied `tools` always win on clash and are never intercepted
 - **Universal EOS-in-`<think>` recovery:** automatically rescues empty-content `stop` turns with one clean continuation turn
 - **Multi-turn context hygiene (`--drop-prior-think auto`):** automatically strips stale `<think>` blocks from completed older tool rounds if approaching context limits (or on HTTP 400 overflow), keeping all `tool_calls` and tool observations intact

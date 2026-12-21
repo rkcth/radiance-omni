@@ -501,7 +501,7 @@ SQLite 3.55.0 amalgamation (vendor/sqlite3):
 Public Domain (https://www.sqlite.org/copyright.html).
 
 Offline Knowledge Base & Skillpacks Bundle (data/coproc_kb/omni_kb_bundle.tar.gz):
-85 audited primary-source KB packs (38,031 docs, 58,185 cross-linked edges) and 87
+85 audited primary-source KB packs (38,406 docs, 84,814 cross-linked edges) and 87
 .skillpack directories. Complete per-pack SPDX provenance and attributions are
 provided in data/coproc_kb/PROVENANCE_LICENSES.md (installed to
 share/doc/radiance/third_party/coproc_kb.PROVENANCE_LICENSES.md) and per-pack
