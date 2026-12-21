@@ -38,6 +38,7 @@ struct RadCtx { };
 
 namespace rad {
 
+class IKVManager;
 class Registry;
 struct XpState;
 struct CtState;
@@ -185,9 +186,16 @@ struct KVPoolBinding {
     KVViewState ring;
     KVViewState stage;
     bool        has_stage = false;
+    bool        stage_dirty = false;
+    bool        maps_suspect = false;   /* set on any failed/skipped wipe; forces next wipe */
+    bool        ring_ident_ok = false;  /* set only after a completed covered=2 identity reset */
+    uint64_t    handoff_pass_id = 0;
     /* The ranges of a layer's mirror row a staged pass copies (kvstream/stage.h, "Volume"), set
      * each step. Empty copies the whole row. */
     std::vector<KVStageRun> stage_runs;
+    std::vector<KVStageRun> copy_runs;
+    bool                    has_copy_runs = false;
+    std::vector<KVStageRun> handoff_runs;
 };
 
 /* The KV stage's driver (kvstream/stage.cpp), declared here for Ctx::tape_kv_stage. */
@@ -321,6 +329,9 @@ public:
     KVPoolBinding* kv_binding(rad_kvgroup g) {
         return g < kv_.size() ? &kv_[(size_t)g] : nullptr;
     }
+    /* Rank 0's KV manager interface for covered-mode hand-off verdicts (kvstream/stage.cpp). */
+    void        set_kv_iface(IKVManager* kv) { kv_iface_ = kv; }
+    IKVManager* kv_iface() const             { return kv_iface_; }
 
     /* ---------------------------------------------------------- a checkpoint inside the step
      * (RadBatch::ckpt_cut, rad_ckpt_snap). The engine arms the rank before it releases such a
@@ -821,6 +832,7 @@ private:
     Program*        program_   = nullptr;
     Registry*       registry_  = nullptr;   /* CtxDesc::registry */
     std::vector<KVPoolBinding> kv_;   /* by rad_kvgroup; RAD_OPK_KV resolves through it */
+    IKVManager*                kv_iface_ = nullptr;
     /* set_ckpt_snap */
     void*                snap_stage_ = nullptr;
     std::vector<int32_t> snap_slot_;

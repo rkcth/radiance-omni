@@ -746,6 +746,7 @@ static int kv_store_geom(const RadArgs* a, KvStoreGeom* g, long long row_per_hd1
     g->head_dim   = r4d_geti_or(a, "head_dim", r4d_dim(g->k, (int)g->k->rank - 1));
     g->block_size = r4d_geti_or(a, "block_size", 0);
     g->kv_heads   = r4d_geti_or(a, "n_head_kv", g->kv->rank == 4 ? g->kv->shape[1] : 0);
+    if (r4d_geti_or(a, "rope_dim", 0) != 0) return R4D_NO(RAD_E_UNSUPPORTED);
     if (g->head_dim <= 0 || g->block_size <= 0 || g->kv_heads <= 0) return R4D_NO(RAD_E_SHAPE);
     /* The shared paged layout is [n_blocks, kv_heads, block_size, 2*head_dim]; refuse a cache that
      * disagrees. */

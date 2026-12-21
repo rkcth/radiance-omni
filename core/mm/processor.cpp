@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -79,6 +80,40 @@ int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
         const int64_t cap = (int64_t)max_image_tokens * merge * merge * patch * patch;
         image_max_pixels = video_max_pixels = cap;
         video_min_pixels = image_min_pixels;
+        return check(why);
+    }
+    if (!std::strcmp(rad_meta_gets(&m, "mistral.params_json", ""), "1") &&
+        rad_meta_geti(&m, "vision_encoder.hidden_size", 0) > 0) {
+        family = Family::Pixtral;
+        pixtral_mistral_common = true;
+        patch = (int32_t)rad_meta_geti(&m, "vision_encoder.patch_size", 0);
+        merge = (int32_t)rad_meta_geti(&m, "vision_encoder.spatial_merge_size", 0);
+        temporal = 1;
+        if (patch != 14 || merge != 2) {
+            if (why) *why = "Mistral's Pixtral processor is served for patch 14 and merge 2";
+            return RAD_E_UNSUPPORTED;
+        }
+        pixtral_longest_edge = (int32_t)rad_meta_geti(
+            &m, "vision_encoder.max_image_size",
+            rad_meta_geti(&m, "vision_encoder.image_size", 0));
+        if (pixtral_longest_edge <= 0) {
+            if (why) *why = "Mistral's Pixtral processor requires a positive max_image_size";
+            return RAD_E_INVAL;
+        }
+        tok_image = (int32_t)rad_meta_geti(&m, "vision_encoder.image_token_id", -1);
+        image_token = "[IMG]";
+        image_break_token = "[IMG_BREAK]";
+        image_end_token = "[IMG_END]";
+        static constexpr float kMistralClipMean[3] = { 0.48145466f, 0.4578275f, 0.40821073f };
+        static constexpr float kMistralClipStd[3]  = { 0.26862954f, 0.26130258f, 0.27577711f };
+        for (int i = 0; i < 3; ++i) {
+            mean[i] = kMistralClipMean[i];
+            stdv[i] = kMistralClipStd[i];
+        }
+        const int64_t f2 = (int64_t)factor() * factor();
+        const int64_t cap = (int64_t)pixtral_longest_edge * pixtral_longest_edge;
+        image_min_pixels = video_min_pixels = f2;
+        image_max_pixels = video_max_pixels = cap;
         return check(why);
     }
     if (!std::strcmp(rad_meta_gets(&m, "model_type", ""), "mistral3") &&
@@ -2308,6 +2343,7 @@ int Processor::image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::st
         if (why) *why = "invalid Pixtral RGB frame or source pixel limit exceeded";
         return RAD_E_INVAL;
     }
+    if (c.pixtral_mistral_common) return image_pixtral_mistral(f, out, why);
     const double ratio =
         std::max((double)f.h / c.pixtral_longest_edge, (double)f.w / c.pixtral_longest_edge);
     int64_t h = f.h, w = f.w;
@@ -2346,6 +2382,165 @@ int Processor::image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::st
                     for (int x = 0; x < c.patch; ++x)
                         *dst++ = lut[ch][resized.rgb[
                             ((size_t)(py * c.patch + y) * w + px * c.patch + x) * 3 + ch]];
+    it->seg_at.push_back(0);
+    for (int y = 0; y < it->rows_h; ++y) {
+        for (int x = 0; x < it->rows_w; ++x) {
+            it->row_tokens.push_back((int32_t)it->expand.size());
+            it->expand.push_back(c.tok_image);
+        }
+        it->expand.push_back(y + 1 == it->rows_h ? c.tok_end : c.tok_break);
+    }
+    content_key(*it, &it->key_hi, &it->key_lo);
+    *out = std::move(it);
+    return RAD_OK;
+}
+
+void resize_area_cv(const Frame& src, int32_t dw, int32_t dh, std::vector<float>* out) {
+    const int32_t sw = src.w, sh = src.h;
+    if (!out || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 ||
+        src.rgb.size() < (size_t)sw * (size_t)sh * 3u) {
+        if (out) out->clear();
+        return;
+    }
+    out->assign((size_t)dw * dh * 3, 0.0f);
+    float* d = out->data();
+    auto S = [&](int64_t y, int64_t x, int c) {
+        return (float)src.rgb[((size_t)y * sw + (size_t)x) * 3 + c];
+    };
+    if (sw == dw && sh == dh) {
+        for (size_t i = 0; i < out->size(); ++i) d[i] = (float)src.rgb[i];
+        return;
+    }
+    const double inv_x = (double)dw / sw, inv_y = (double)dh / sh;
+    const double scale_x = 1. / inv_x, scale_y = 1. / inv_y;
+    const int iscale_x = (int)std::lround(scale_x), iscale_y = (int)std::lround(scale_y);
+    const bool fast = std::abs(scale_x - iscale_x) < DBL_EPSILON &&
+                      std::abs(scale_y - iscale_y) < DBL_EPSILON;
+    if (scale_x >= 1 && scale_y >= 1) {
+        if (fast) {
+            const float k = 1.f / (float)(iscale_x * iscale_y);
+            for (int32_t y = 0; y < dh; ++y)
+                for (int32_t x = 0; x < dw; ++x)
+                    for (int c = 0; c < 3; ++c) {
+                        float sum = 0;
+                        for (int sy = 0; sy < iscale_y; ++sy)
+                            for (int sx = 0; sx < iscale_x; ++sx)
+                                sum += S((int64_t)y * iscale_y + sy, (int64_t)x * iscale_x + sx, c);
+                        d[((size_t)y * dw + x) * 3 + c] = sum * k;
+                    }
+            return;
+        }
+        struct Tab { int di, si; float alpha; };
+        auto tab = [](int ssize, int dsize, double scale) {
+            std::vector<Tab> t;
+            for (int dx = 0; dx < dsize; ++dx) {
+                const double fsx1 = dx * scale, fsx2 = fsx1 + scale;
+                const double cell = std::min(scale, ssize - fsx1);
+                int sx1 = (int)std::ceil(fsx1), sx2 = (int)std::floor(fsx2);
+                sx2 = std::min(sx2, ssize - 1);
+                sx1 = std::min(sx1, sx2);
+                if (sx1 - fsx1 > 1e-3) t.push_back({dx, sx1 - 1, (float)((sx1 - fsx1) / cell)});
+                for (int sx = sx1; sx < sx2; ++sx) t.push_back({dx, sx, (float)(1.0 / cell)});
+                if (fsx2 - sx2 > 1e-3)
+                    t.push_back({dx, sx2, (float)(std::min(std::min(fsx2 - sx2, 1.), cell) / cell)});
+            }
+            return t;
+        };
+        const std::vector<Tab> xt = tab(sw, dw, scale_x), yt = tab(sh, dh, scale_y);
+        std::vector<float> row((size_t)dw * 3), acc((size_t)dw * 3);
+        size_t k = 0;
+        for (int32_t dy = 0; dy < dh; ++dy) {
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            for (; k < yt.size() && yt[k].di == dy; ++k) {
+                std::fill(row.begin(), row.end(), 0.0f);
+                for (const Tab& t : xt)
+                    for (int c = 0; c < 3; ++c)
+                        row[(size_t)t.di * 3 + c] += S(yt[k].si, t.si, c) * t.alpha;
+                const float beta = yt[k].alpha;
+                for (size_t i = 0; i < acc.size(); ++i) acc[i] += beta * row[i];
+            }
+            std::copy(acc.begin(), acc.end(), d + (size_t)dy * dw * 3);
+        }
+        return;
+    }
+    auto coeffs = [](int ssize, int dsize, double scale, double inv, std::vector<int>* ofs,
+                     std::vector<float>* f) {
+        ofs->resize((size_t)dsize);
+        f->resize((size_t)dsize);
+        for (int dx = 0; dx < dsize; ++dx) {
+            int sx = (int)std::floor(dx * scale);
+            float fx = (float)((dx + 1) - (sx + 1) * inv);
+            fx = fx <= 0 ? 0.f : fx - (float)std::floor(fx);
+            if (sx >= ssize - 1) { fx = 0; sx = ssize - 1; }
+            (*ofs)[(size_t)dx] = sx;
+            (*f)[(size_t)dx] = fx;
+        }
+    };
+    std::vector<int> xo, yo;
+    std::vector<float> xf, yf;
+    coeffs(sw, dw, scale_x, inv_x, &xo, &xf);
+    coeffs(sh, dh, scale_y, inv_y, &yo, &yf);
+    std::vector<float> r0((size_t)dw * 3), r1((size_t)dw * 3);
+    auto hrow = [&](int64_t sy, std::vector<float>& r) {
+        for (int32_t x = 0; x < dw; ++x) {
+            const int sx = xo[(size_t)x];
+            const float a1 = xf[(size_t)x], a0 = 1.f - a1;
+            for (int c = 0; c < 3; ++c)
+                r[(size_t)x * 3 + c] = sx + 1 < sw ? S(sy, sx, c) * a0 + S(sy, sx + 1, c) * a1
+                                                   : S(sy, sx, c) * a0;
+        }
+    };
+    for (int32_t y = 0; y < dh; ++y) {
+        const int sy = yo[(size_t)y];
+        const float b1 = yf[(size_t)y], b0 = 1.f - b1;
+        hrow(std::min(sy, sh - 1), r0);
+        hrow(std::min(sy + 1, sh - 1), r1);
+        for (size_t i = 0; i < r0.size(); ++i)
+            d[(size_t)y * dw * 3 + i] = r0[i] * b0 + r1[i] * b1;
+    }
+}
+
+int Processor::image_pixtral_mistral(const Frame& f, std::shared_ptr<Item>* out,
+                                     std::string* why) const {
+    const VisionConfig& c = cfg_;
+    int64_t w = f.w, h = f.h;
+    const double ratio = std::max((double)h / c.pixtral_longest_edge,
+                                  (double)w / c.pixtral_longest_edge);
+    if (ratio > 1) {
+        w = std::max<int64_t>((int64_t)std::nearbyint((double)w / ratio), 1);
+        h = std::max<int64_t>((int64_t)std::nearbyint((double)h / ratio), 1);
+    }
+    const int64_t factor = c.factor();
+    w = ((w - 1) / factor + 1) * factor;
+    h = ((h - 1) / factor + 1) * factor;
+    if (h <= 0 || w <= 0 || (h / c.patch) * (w / c.patch) > c.max_patches) {
+        if (why) *why = "Pixtral image is empty after resize or exceeds one encoder pass";
+        return RAD_E_INVAL;
+    }
+    std::vector<float> px;
+    resize_area_cv(f, (int32_t)w, (int32_t)h, &px);
+    auto it = std::make_shared<Item>();
+    it->kind = Kind::Image;
+    it->grid_t = 1;
+    it->grid_h = (int32_t)(h / c.patch);
+    it->grid_w = (int32_t)(w / c.patch);
+    it->rope_1d = true;
+    it->patch_raster = true;
+    finish_item(c, it.get());
+    const int32_t P = c.patch;
+    const int64_t raw = 3LL * P * P, tail = it->patch_dim - raw;
+    it->pixels.assign((size_t)it->n_patch * (size_t)it->patch_dim, 0);
+    uint16_t* dst = it->pixels.data();
+    for (int py = 0; py < it->grid_h; ++py)
+        for (int pxi = 0; pxi < it->grid_w; ++pxi) {
+            for (int ch = 0; ch < 3; ++ch)
+                for (int y = 0; y < P; ++y)
+                    for (int x = 0; x < P; ++x) {
+                        const float v = px[((size_t)(py * P + y) * w + pxi * P + x) * 3 + ch];
+                        *dst++ = rad_f32_to_bf16((v / 255.0f - c.mean[ch]) / c.stdv[ch]);
+                    }
+            dst += tail;
+        }
     it->seg_at.push_back(0);
     for (int y = 0; y < it->rows_h; ++y) {
         for (int x = 0; x < it->rows_w; ++x) {
@@ -2958,6 +3153,12 @@ int Processor::image(const uint8_t* bytes, size_t n, int32_t image_tokens,
         FrameRGBA fa;
         RAD_TRY(decode_image_rgba(bytes, n, cfg_.max_source_pixels, &fa, why));
         composite_checkerboard(fa, &f);
+    } else if (cfg_.family == Family::Pixtral && cfg_.pixtral_mistral_common) {
+        /* mistral_common's _convert_to_rgb: alpha pasted onto white (PIL's paste with the
+         * picture's own mask); an opaque picture is its RGB. */
+        FrameRGBA fa;
+        RAD_TRY(decode_image_rgba(bytes, n, cfg_.max_source_pixels, &fa, why));
+        composite_white(fa, &f);
     } else {
         RAD_TRY(decode_image(bytes, n, cfg_.max_source_pixels, &f, why));
     }

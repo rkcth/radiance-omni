@@ -792,7 +792,7 @@ int rad_op_dropped(RadBuilder* b);
  * that knows both sides, and rad-convert reads the map from it (spec §2.4). */
 enum { RAD_MAP_COPY = 0, RAD_MAP_CONCAT = 1, RAD_MAP_WNORM = 2, RAD_MAP_ROWS = 3,
        RAD_MAP_TRANSPOSE = 4, RAD_MAP_EMA = 5, RAD_MAP_TAP = 6, RAD_MAP_COLS = 7,
-       RAD_MAP_MUL = 8, RAD_MAP_PAD = 9 };
+       RAD_MAP_MUL = 8, RAD_MAP_PAD = 9, RAD_MAP_BN = 10 };
 
 typedef struct RadNameMap {
     const char* declared;        /* the name given to rad_decl_weight */
@@ -814,6 +814,8 @@ typedef struct RadNameMap {
      * src[0] is rank 2 and src_rows[0] > 0 (a stack flattened over rows); otherwise src_index[0] is
      * the dim-0 sub-tensor of a higher-rank stack. */
     int64_t     src_rows[8];
+    /* RAD_MAP_BN only: the batch norm's eps, under its variance. Appended in ABI 51. */
+    double      bn_eps;
 } RadNameMap;
 
 /* RAD_MAP_COPY with n_src > 1: the first source present in the container wins. This expresses a
@@ -1116,6 +1118,15 @@ typedef struct RadEncoderDecl {
      * follow out exactly. The core retains them before the next encoder pass. */
     int64_t     n_aux;
     rad_buf     aux_out[RAD_ENCODER_MAX_AUX];
+
+    /* ---- appended in ABI 51 (a language model that cross-attends over the item) */
+    int32_t     cross;
+
+    /* ---- appended in ABI 51 (an encoder pass's alignment readback) */
+    int64_t     align_dim;
+    int64_t     bound_dim;
+    rad_buf     align_out;
+    rad_buf     bound_out;
 } RadEncoderDecl;
 
 int rad_declare_encoder(RadBuilder* b, const RadEncoderDecl* d);
@@ -1329,6 +1340,16 @@ typedef struct RadGeneratorDecl {
      * same. A reference's sides are then multiples of it, and its grid in the layout is its
      * size over it. */
     int64_t     ref_latent_scale;
+
+    /* ---- appended in ABI 51 */
+    double      rope_ref_t_stride;
+    int32_t     shift_empirical_mu;
+    int32_t     pad_positions;
+    int32_t     max_text_tokens;
+    int64_t     min_gen_area;
+    int64_t     ref_short_min, ref_short_max;
+    int64_t     vit_short_min, vit_short_max;
+    int32_t     ref_crop_top_left;
 } RadGeneratorDecl;
 
 /* RadGeneratorDecl::rope_scheme. */
@@ -1376,6 +1397,8 @@ typedef struct RadRestorationDecl {
     rad_buf output;
     int32_t clip_frames;
     rad_buf clip_output;
+    int32_t clip_history;
+    int32_t clip_delay;
 } RadRestorationDecl;
 
 int rad_declare_restoration(RadBuilder* b, const RadRestorationDecl* d);
@@ -1592,6 +1615,9 @@ typedef struct RadAudioGenDecl {
 } RadAudioGenDecl;
 
 int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d);
+
+enum { RAD_AUDIO_SPEECH = 1, RAD_AUDIO_MUSIC = 2 };
+int rad_audio_kind(RadBuilder* b, int32_t kind);
 
 /* ================================================================== the video generator */
 /* A program that makes a video and its soundtrack from text: a text encoder reads the prompt, one
@@ -1817,6 +1843,9 @@ typedef struct RadVideoGenDecl {
 
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d);
 
+int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps, double min_cfg,
+                      double max_cfg);
+
 /* ================================================================== the shape generator */
 /* A program that makes a 3-D shape from one picture: an image encoder reads the picture, a
  * denoiser steps a set of latent rows by flow matching, guided against an unconditioned branch,
@@ -1929,6 +1958,13 @@ enum {
      * corner alignment, the edge repeated) and the network maps tile -> tile, the result's size:
      * a restorer of an already upsampled picture (Kandinsky ImageSR). */
     RAD_FILTER_INPUT_PRESCALED = 1,
+    RAD_FILTER_INPUT_RESIZE = 2,
+};
+
+enum {
+    RAD_FILTER_OUTPUT_RGB = 0,
+    RAD_FILTER_OUTPUT_MASK = 1,
+    RAD_FILTER_OUTPUT_MASK_STRETCH = 2,
 };
 
 /* How the core joins a filter's tiles (RadImageFilterDecl::blend). */
@@ -1973,6 +2009,8 @@ typedef struct RadImageFilterDecl {
      * `image_out`). The core sizes `image_out` and the pass's rows for this many. A filter of
      * several frames serves a still as a clip of one frame. */
     int32_t     max_frames;
+    /* RAD_FILTER_OUTPUT_*; appended in ABI 51. */
+    int32_t     output;
 } RadImageFilterDecl;
 
 int rad_declare_image_filter(RadBuilder* b, const RadImageFilterDecl* d);
@@ -2168,6 +2206,9 @@ typedef struct RadArchProbe {
      * shape generator from `gen_rows` (a pass's pixels: a tile's, times max_frames). It keeps no
      * KV. */
     int32_t gen_filter;
+
+    /* ---- appended in ABI 51 */
+    int64_t step_rows;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);
@@ -2383,10 +2424,23 @@ typedef struct RadAudioFormat {
      * a request's `language` matches either spelling, and the name is what {language} takes. */
     const char* const* languages;
     uint32_t    n_languages;
+
+    /* ---- appended in ABI 51 */
+    const char* align_prompt;
+    const char* align_marker;
+    uint32_t    align_unit_ms;
+
+    /* ---- appended in ABI 52 */
+    const char* language_auto;
+    const char* const* prompt_tokens;
+    uint32_t            n_prompt_tokens;
 } RadAudioFormat;
 
 /* Return the format, or NULL when this model serves no speech route. Called once at startup. */
 const RadAudioFormat* rad_arch_audio_format(const RadModelMeta* meta);
+
+enum { RAD_ALIGN_WORDS_SPACE = 0, RAD_ALIGN_WORDS_TOKEN = 1 };
+int rad_arch_align_words(const char* lang, const char* text);
 
 /* A request's free text rewritten into the form the model was trained on, before it goes into the
  * audio generator's prompt template (RadAudioGenDecl::tmpl). Optional: absent, the text goes in

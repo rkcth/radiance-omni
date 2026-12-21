@@ -3590,6 +3590,18 @@ int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d) {
     return B(b)->declare_audio_generator(d);
 }
 
+int rad_audio_kind(RadBuilder* b, int32_t kind) {
+    if (!b || kind < 0) return RAD_E_INVAL;
+    return RAD_E_UNSUPPORTED;
+}
+
+int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps, double min_cfg,
+                      double max_cfg) {
+    (void)min_steps; (void)max_steps; (void)min_cfg; (void)max_cfg;
+    if (!b) return RAD_E_INVAL;
+    return RAD_E_UNSUPPORTED;
+}
+
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_video_generator(d);

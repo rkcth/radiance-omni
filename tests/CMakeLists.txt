@@ -19,7 +19,7 @@
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
 # would pull in rad_builder.cpp.o and collide on every rad_decl_* symbol; without it the error is a
 # single undefined reference.
-set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test ricursive_arch_test glm5next_test deepseek41_test hyv4flash_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test nemotronh_test qwen25_vit_test)
+set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test ricursive_arch_test glm5next_test deepseek41_test hyv4flash_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test nemotronh_test qwen25_vit_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test)
 
 # Pure header-only / standalone host tests grouped into rad_suite_standalone (zero rad_core link).
 set(RAD_SUITE_STANDALONE_TESTS
@@ -43,6 +43,7 @@ set(RAD_SUITE_CORE_TESTS
     plugin_test shard_auto_test share_test spechub_wiring_test systemone_test xstats_test yarn_test)
 set(RAD_SUITE_TEXT_TESTS
     adversarial_input_test chat_test chatparse_harmony_test ernie55_chat_test json_test
+    mistrallarge5_chat_test
     precompiled_test readout_test spark25_chat_test text_split_test text_test tokenizer_regex_test
     trigger_test wire_test)
 set(RAD_SUITE_FORMAT_TESTS
@@ -405,6 +406,19 @@ foreach(t ${RAD_TESTS})
     continue()
   elseif(n IN_LIST RAD_TESTS_NO_CORE)
     add_executable(${n} ${t} $<TARGET_OBJECTS:rad_test_util>)
+    if(n STREQUAL "mistrallarge5_vision_test")
+      # The tower on host kernels, mistral_common's processor, and (opt-in) the release itself.
+      target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/core/mm/processor.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/mm/imaging.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/util/rowpool.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/mm/item.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/mm/media.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/format/safetensors.cpp)
+      target_compile_options(${n} PRIVATE -ffunction-sections -fdata-sections)
+      target_link_options(${n} PRIVATE -Wl,--gc-sections)
+      target_link_libraries(${n} PRIVATE rad_json rad_simd ${CMAKE_DL_LIBS})
+      add_dependencies(${n} libref)
+    endif()
     if(n STREQUAL "nemotron35_test")
       target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/core/mm/processor.cpp
                                  ${CMAKE_SOURCE_DIR}/core/util/rowpool.cpp
@@ -863,7 +877,7 @@ endforeach()
 
 # arch_test and nemotronh_test read libref's vocabulary from $RADIANCE_HOME/kernels to check that
 # each architecture declares on it, and glm5next_test checks both libref and libavx schemas.
-foreach(t arch_test breeze_arch_test glm5next_test deepseek41_test hyv4flash_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test bw_attn_tc_test bw_lora_test bw_fp8_fp4_test grammar_jump_test)
+foreach(t arch_test breeze_arch_test glm5next_test deepseek41_test hyv4flash_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test bw_attn_tc_test bw_lora_test bw_fp8_fp4_test grammar_jump_test)
   if(TARGET libref AND TARGET ${t})
     add_dependencies(${t} libref)
   endif()
@@ -915,7 +929,7 @@ if(TARGET declare_matrix_test)
     RAD_MATRIX_HOME="${RAD_PLUGIN_OUT}" RAD_MATRIX_RECIPES="${CMAKE_SOURCE_DIR}/data/recipes")
   set_target_properties(declare_matrix_test PROPERTIES ENABLE_EXPORTS ON)
   foreach(_dm_dep libref libquant libgeneric libr4d libr3d libhalo qwen4exp_fp8 qwen35_fp8
-                  qwen35_bf16 gemma4 gemma4_bf16 ernie55)
+                  qwen35_bf16 gemma4 gemma4_bf16 ernie55 mistrallarge5)
     if(TARGET ${_dm_dep})
       add_dependencies(declare_matrix_test ${_dm_dep})
     endif()

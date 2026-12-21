@@ -294,8 +294,9 @@ public:
 
     /* The batch the last build produced for one rank; see BatchBuilder::batch_for. */
     const RadBatch* batch_for(int rank) const { return builder_.batch_for(rank); }
-    /* See BatchBuilder::step_seqs. */
+    /* See BatchBuilder::step_seqs / step_seq_ctx. */
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const { return builder_.step_seqs(b); }
+    const std::vector<int32_t>*  step_seq_ctx(const RadBatch* b) const { return builder_.step_seq_ctx(b); }
     /* See BatchBuilder::out_ids_identity. */
     bool out_ids_identity(const RadBatch* b) const { return builder_.out_ids_identity(b); }
     /* The advance's view of that build on one rank; see BatchBuilder::advance_args. Also carries

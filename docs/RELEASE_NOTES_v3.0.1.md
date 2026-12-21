@@ -1,10 +1,12 @@
-# `radiance-omni` `v3.0.1` Defensive Upstream Sync Release Notes (Wave 1 — Draft)
+# `radiance-omni` `v3.0.1` Defensive Upstream Sync Release Notes (Wave 1 + Wave 2)
 
 - **Target Repository:** `github.com/rkcth/radiance-omni`
-- **Branch:** `feat/v301-upstream-wave1-fixes` (branched off `origin/main` @ `2f5d957f`, `v3.0.0`)
-- **Upstream Audited Source:** `StillDeadcode/radiance` `v2.9.0` (`acd90986`) → `v2.11.0` (`127f1647`)
-- **Plugin ABI:** **Stays on ABI `50u` (`RAD_ABI_VERSION == 50u`)** — 100% backward-compatible with `v3.0.0` OOT plugins and Blackwell `libbw` (`bw_selftest --cpu-dry-run` 299/299, `kernel_schema_sync` 0 disagree). ABI-52 + `mistrallarge5` (NemoChonk) + `#1501` are cleanly staged for Wave 2.
-- **Preserved Omni Protections:** Omni `0bb2b086` (`hc_role_wait` / `nd_chain` in `libr4d/r4d_hc_bf16.hip`) untouched (`0` diff lines); `--checkpoint-dir`, shipped `data/vectors/`, sparse signed `sample_logit_bias`, `omni-defaults`, `HATS`/`CAST v3`, `npack v1`, `mguard v2`, `coproc`, and cross-request multimodal `EncoderCache` + bidirectional vision prefix-rewind all preserved intact.
+- **Branches:**
+  - Wave 1: `feat/v301-upstream-wave1-fixes` (branched off `origin/main` @ `2f5d957f`, `v3.0.0`, ABI `50u`)
+  - Wave 2: `feat/v301-upstream-wave2-abi52-nemochonk` (branched off Wave 1 @ `c6a58430`, **ABI `52u`**)
+- **Upstream Audited Source:** `StillDeadcode/radiance` `v2.9.0` (`acd90986`) → `v2.11.0` (`127f1647`) + mandatory post-`v2.11.0` `#1501` hotfix
+- **Plugin ABI:** **Bumped `50u → 52u` (`RAD_ABI_VERSION == 52u`)** in Wave 2, strictly append-only across `RadArchProbe` (`200 B`), `RadBatch` (`560 B`), and `RadGeneratorDecl` (`536 B`), preserving 100% of Omni ABI extensions (`sample_logit_bias`, `npack`, `mguard`, `softshield`, `RadControlVector`, `RadFilterBatch`, `RadCpuTail`, `RAD_STATE_DTYPE_SR_BIT`, `rad_batch_out_ids_identity`, `rad_ngram_layer_resolved`) with full Blackwell `libbw` ABI-52 schema/param parity (`rad-schemas`: **392 shared ops, 0 disagree** across `libref`, `libavx`, `spechub`, `libr4d`, `bw_schema_probe`; `bw_selftest --cpu-dry-run`: **299/299 PASS** under Release & ASan+UBSan+LSan).
+- **Preserved Omni Protections:** Omni `0bb2b086` (`hc_role_wait` / `nd_chain <= 64u` in `libr4d/r4d_hc_bf16.hip`) untouched (**0 diff lines**); `--checkpoint-dir`, shipped `data/vectors/`, sparse signed `sample_logit_bias`, `omni-defaults`, `HATS`/`CAST v3`, `npack v1`, `mguard v2`, `coproc`, Omni `depth_greedy_` speculative gating, and cross-request multimodal `EncoderCache` + bidirectional vision prefix-rewind all preserved intact.
 
 ---
 
@@ -74,11 +76,47 @@
 
 ---
 
-## 2. Upstream Items Intentionally Deferred to Wave 2 (ABI 52) or Skipped
+## 2. Imported Upstream Contributions — Wave 2 (ABI 52, `libbw` Sync, NemoChonk + `#1501`, Hardened RDNA4 Core/Block)
 
-- **Deferred to Wave 2 (`ABI 50 → 52` + Live GPU A/B):**
-  - `#1364` (covered-ring exact-range prefill — requires ABI-51 `RadKVStream::covered` struct field).
-  - `mistrallarge5` / NemoChonk (`#1394`, `#1387`, mandatory `#1501`) and `ernie55-iqr-v4.recipe` cases in `declare_matrix_test.cpp`.
-  - Clean-room hardened `v2.10.1`/`v2.11.0` RDNA4 kernels (`moe_gemm_q_gated`, `gemm_nt_q_gated`, `r4d_hc_bf16` `#1362`, `stager.cpp` `span_of_`).
-- **Rejected / Skipped (`DANGER` / Regressions):**
-  - Upstream `libr4d/r4d_hc_bf16.hip` (`hc_role_wait` / `lds_barrier` — strictly inferior to Omni `0bb2b086`), `R2` (`vram_budget.cpp` / `kv.cpp` 32-token context collapse), `A1`–`A6` (`lds_barrier()` WGP L0 cache bugs, `@Code000` `block_context`/`kv_only_last_chunk`), `#1469` (unfixed QFN mid-depth draft regression), `#1506` (idle prefix reset), and deletions of `--checkpoint-dir` / `data/vectors/`.
+### ABI `50u → 52u` & Blackwell `libbw` Schema/Param Sync
+
+- **`StillDeadcode/radiance` `v2.10.0` → `v2.11.0` ABI `50u → 52u`** (`Deadcode`) — `abi/{rad_abi.h,rad_abi_layout_rows.h,rad_builder.h,rad_encoding.h,rad_planes.h,rad_runtime.h,rad_op_schemas.h}`, `core/build/rad_builder.cpp`, `tests/{abi_layout_test.cpp,abi_layout_table.h}`:
+  - Appends ABI-51/52 fields (`RadKVStream::covered`, `RadBatch::mm_cu`, `RadArchProbe::n_draft`, `RadGeneratorDecl` audio fields) and merges all 483 op schemas while keeping every Omni schema and struct extension intact.
+  - *Omni fixes/additions:* Added link-complete ABI-52 builder definitions (`rad_audio_kind`, `rad_gen_recommend`) in `core/build/rad_builder.cpp`, updated `Ctx::pass_key` to disable pass recording when `b->mm_cu != nullptr`, regenerated the 1,099-row C11/C++ ABI parity table (`abi_layout_test`: **61/61 PASS**), and synced `libbw/` (`bw_rows.cpp`, `bw_shapes.cpp`, `bw_rope_kv.cu`, `bw_gdn.cu`, `bw_fp8_quant.cu`, `bw_mhc.cu`) with fail-closed validation on new ABI-52 optional parameters (`rope_dim`, `dil`/`causal` with legacy `causal=1` default, `gate_cap`/`up_cap`/`ue8m0`, `det ∈ {0, 1}`). Mirrored matching `dil`/`causal` and `rope_dim` fail-closed guards into `libgeneric/gen_encoder_bf16.hip` (`gen_rad_conv1d_dw`) and `libr4d/r4d_model_bf16.hip` (`kv_store_geom`).
+
+### Mistral NemoChonk (`arch/mistrallarge5`) + Mandatory `#1501` TP2/TP4 Hotfix
+
+- **`StillDeadcode/radiance#1394` & `#1387`** (`@hazyumps`, `Deadcode`) — Full Mistral NemoChonk-Nano-95B-A7B-Preview (`arch/mistrallarge5`) support across CPU (`libref`, `libavx`) and RDNA4 (`libr4d`), including Gated DeltaProduct (`gdp`), SDSA sparse MQA (`sdsa`, `attn_mqa_sparse_h256`), 3-stream wide residual (`wres`), MXFP4 shortcut MoE (`moe_mxfp4`), `quant_pow2_e4m3`, `kv_store_fp8ds`, Tekken v15 tokenizer (`digit_run_only`), Pixtral vision (`mm::VisionConfig::pixtral_mistral_common`), native `params.json` checkpoint reader, MTP drafter, recipes (`data/recipes/nemochonk-nano-*.recipe`), chat template (`deploy/chat-templates/mistrallarge5.jinja`), and all 5 NemoChonk test suites (`mistrallarge5_test`, `mistrallarge5_moe_test`, `mistrallarge5_sdsa_test`, `mistrallarge5_vision_test`, `mistrallarge5_chat_test`):
+  - *Omni hardening:*
+    - Extracted NemoChonk's new 2-rank all-reduce kernels into standalone `libr4d/r4d_ar_wres_write.hip` and `libr4d/r4d_ar_gather_i8g.hip` so Omni's hardened `r4d_ar_oneshot_2rank_exact.hip` and `r4d_fused_quant.hip` remain cleanly isolated (adding only a 1-line `ue8m0 != 0` guard in `r4d_fused_quant.hip`).
+    - Hardened `libr4d/r4d_ar_entry.hip` across all 3 NemoChonk AR entry points: strict `world_size`/`dtype`/`wire != 0`/`M <= INT_MAX`/aliasing/stride checks, `M * (n/8)` overflow-proof scratch check, 4-byte `q`/`sc` alignment (`RAD_E_ALIGN`), null-data optional output (`ob`/`xo`) normalization + 16-byte `ob` alignment check preventing bogus windowed pointers, and post-validation `traffic_uncounted_rank()`.
+    - Hardened `libr4d/r4d_gemm_i8a8.hip` (**A4-4**): unified `i8_kpar_check_w_and_align` validating rank-2 contiguous `[N, K]` weights and 16-byte aligned `[N, K/kBlock]` scales across `gated`, `quant_fp8`, and `relu2_had_i8g`.
+    - Ported `s_wait_dscnt 0` under `__GFX12__` in `libr4d/r4d_common.h` and `libr4d/r4d_ar_seq.h` (strictly LDS-only, zero global-memory `lds_barrier` misuse).
+    - Hardened `core/format/checkpoint.cpp` (`meta_from_params_json`) and `core/mm/processor.{h,cpp}` (`resize_area_cv` / `pixtral_mistral_common` bounds checks).
+    - Kept Omni's `depth_greedy_` adaptive speculative gating intact in `core/engine_draft.cpp` / `plugin/spechub/spechub.h` (preventing `#1469` QFN regression).
+    - Updated `tests/declare_matrix_test.cpp` (`25/25 PASS` including `mistrallarge5` TP1/TP2/TP4, `qwen4_35b_a3b`, `qwen35_dense_and_moe`, `gemma4`, `ernie55`).
+- **`StillDeadcode/radiance#1501`** (`@vick2djax`) — **MANDATORY P0 TP2/TP4 WMMA `EXEC` barrier** in `libr4d/r4d_attn_mqa_sparse_h256.hip`:
+  - Adds `asm volatile("" : "+v"(sacc0), "+v"(sacc1));` (Site 1, `L640`) and `asm volatile("" : "+v"(sacc));` (Site 2, `H8` path, `L1082`) immediately before `if (n < 8)` so ROCm 7.2 LLVM cannot sink `v_wmma_f32_16x16x16_bf16` under a masked `EXEC` branch at `TP=2` (`H=8`) or `TP=4` (`H=4`).
+  - *Omni verification:* Non-vacuous `llvm-objdump` audit of the compiled `gfx1201` fatbin (`43,667` disassembly lines, `186` `s_and_saveexec`, `52` `v_cmpx`/`s_and_b32 exec`): **`128` `v_wmma_f32_16x16x16_bf16` instructions, `0` under `s_and_saveexec` OR `v_cmpx` OR `s_and_b32 exec`**.
+
+### Hardened Core & RDNA4 Block Improvements
+
+- **`StillDeadcode/radiance#1364`** (`@demilenos`, `Deadcode`) — Covered-ring prefill (`core/kvstream/{stage.cpp,mirror.{h,cpp},bind.cpp}`, `core/sched/batch.{h,cpp}`, `core/runtime/ctx.{h,cpp}`, `core/engine.cpp`, `core/mem/kv.h`):
+  - Keeps in-ring prefills in `KVView::Ring` with exact `copy_runs` prefill ranges when the ring covers the group's held blocks.
+  - *Omni hardening (caught by dual Opus 5.5 + Neon XHigh review):*
+    - Made the main thread (`BatchBuilder::build()`) the sole writer opening `cov_gate_` / resetting `cov_ident_`, deferred via `PendingCov` until all rank uploads and derivations succeed, and strictly guarded by exact deduplicated `step_unique_blocks == kv.held_blocks(gi)` + `bt_max_id < slots` + `held_top_blocks <= slots`.
+    - Added worker-authoritative `KVPoolBinding::ring_ident_ok` (set only after a completed `cov == 2` reset; cleared on any `cov == 0` entry, `was_dirty`, or error across any group in the batch via `close_all_cov_gates()`), failing closed (`rad_step_fail`) on any `cov == 1` entry without completed identity reset or any `cov == 2` wipe/prefill/non-identity error; rejected over-ring `n_blocks > slots` in `cov == 2` override mode.
+    - Eliminated all worker-thread reads of `KVManager::held_blocks()` and all worker-thread `set_stream_gate(gi, true)` writes (preventing TP>1 rank races and look-ahead Stage-pass clobbers).
+    - Closed `cov_gate_` on the main thread on every `covered == 0` step, added `!stream_past_ring` to `in_ring_draft_hist`, monotonically latched `past_ring` for `!in_ring` draft passes, broke `cov_ident_` in `Engine::stream_probe_take` on any non-covered miss (`dm > 0`), and backed `StageState`'s `ramp_host`/`heat_host` with persistent non-copyable pinned buffers (`RAD_MEM_HOST_PINNED`) synced before reallocation.
+- **Hardened `core/place/stager.{h,cpp}` (R3 Fix)** (`Deadcode` + Omni R3 hardening):
+  - Uses `span_of_` in **both** `before_op` and `after_op` with `active_li_` / `cur_entry_` tracking (removing dead `last_of_`), plus a 3-pass R3 regression test in `tests/place_test.cpp` covering skipped-`first_op` layer entry.
+- **Hardened `arch/common/rad_block_moe_q.h` (A3-1 Fix) & `arch/common/rad_glm_tp.h`** (`Deadcode` + Omni A3-1 hardening):
+  - Enforces `!act_bf16()`, `all_classes_fmt` across all `k < ncls`, `rad_decl_op_optional`, calibration + `down_eff.cq()/cs()` + `!gq_exp.silu_only` guards on `op_gu_gated` / `active_rows_buf`, and verified `moe_gather` skips dropped (`inv == -1`) EP tail slots under `ep_no_tail`.
+
+---
+
+## 3. Upstream Items Intentionally Skipped or Rejected (`DANGER` / Regressions)
+
+- **Rejected / Skipped:**
+  - Upstream `libr4d/r4d_hc_bf16.hip` (`hc_role_wait` / `lds_barrier` — strictly inferior to Omni `0bb2b086`, kept at **0 diff lines**), `R2` (`vram_budget.cpp` / `kv.cpp` 32-token context collapse), `A1`–`A6` (`lds_barrier()` WGP L0 cache bugs, `@Code000` `block_context`/`kv_only_last_chunk`), `#1469` (unfixed QFN mid-depth draft regression), `#1506` (idle prefix reset), and deletions of `--checkpoint-dir` / `data/vectors/`.
+  - Blackwell `libbw` NemoChonk GPU kernel implementations (`gdp`, `sdsa`, `wres`, `moe_mxfp4`) are scoped for Phase 2 (Wave 2 delivers full `libbw` ABI-52 schema/param parity with `0` regressions on existing Blackwell models).

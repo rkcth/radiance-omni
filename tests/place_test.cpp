@@ -3166,6 +3166,118 @@ TEST(the_stager_ring_laps_without_overwriting_a_published_layer) {
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
 }
 
+/* R3 regression: a layer whose optional fused op (e.g. op_gu_gated) is declared after op_dn has
+ * L.last_op > op_dn. Prefill (M > 64) runs op_gu -> op_dn and skips op_gu_gated straight to the
+ * next layer, while a smaller batch runs op_gu_gated too. PrefillStager must keep layer 0 live
+ * across op_gu/op_dn/op_gu_gated AND still release layer 0 before layer 1 when op_gu_gated is
+ * skipped, with zero ring overflow. */
+TEST(prefill_stager_handles_out_of_order_optional_op_after_down) {
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    constexpr int kL = 4, kE = 4;
+    std::vector<std::vector<rad_weight>> lw(kL), pw(kL);
+    for (int l = 0; l < kL; ++l)
+        for (int e = 0; e < kE; ++e)
+            lw[(size_t)l].push_back(f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." +
+                                             std::to_string(e) + ".weight", 1 * MiB,
+                                             RAD_ACCESS_CONDITIONAL, l, e));
+    std::vector<int> op_attn(kL), op_gu(kL), op_dn(kL), op_gu_gated(kL);
+    for (int l = 0; l < kL; ++l) {
+        op_attn[l]     = (int)f.prog.ops.size(); f.op("attn" + std::to_string(l), {}, false);
+        op_gu[l]       = (int)f.prog.ops.size(); f.op("moe_gu" + std::to_string(l), lw[(size_t)l], false);
+        op_dn[l]       = (int)f.prog.ops.size(); f.op("moe_dn" + std::to_string(l), lw[(size_t)l], false);
+        op_gu_gated[l] = (int)f.prog.ops.size(); f.op("moe_gug" + std::to_string(l), lw[(size_t)l], false);
+    }
+    Config cfg = make_config("expert_tiered", 6, 64);
+    Plan plan;
+    CHECK_OK(run_plan(f.prog, cfg, &plan));
+    REQUIRE(plan.dynamic);
+    MoverRig rig;
+    CHECK_OK(rig.init(f.prog, plan));
+    Mover& m = rig.m;
+    RadStream compute = rig.s;
+
+    const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT);
+    int64_t most = 0;
+    for (int l = 0; l < kL; ++l) {
+        for (rad_weight w : lw[(size_t)l])
+            if (plan.weight[w].tier == Tier::HostPinned) pw[(size_t)l].push_back(w);
+        most = std::max(most, each * (int64_t)pw[(size_t)l].size());
+    }
+    REQUIRE(most > 0);
+    std::vector<void*> home(f.prog.weights.size(), nullptr);
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w)
+        home[w] = m.residency()->lookup(w)->ptr;
+
+    const int64_t ring = most * 2;
+    std::vector<char> region((size_t)ring);
+    PrefillStager st;
+    CHECK_OK(st.init(f.prog, plan, &m, region.data(), nullptr, ring, 64));
+    REQUIRE(st.enabled());
+    auto in_ring = [&](rad_weight w) {
+        const char* p = (const char*)m.residency()->lookup(w)->ptr;
+        return p >= region.data() && p < region.data() + ring;
+    };
+
+    RadBatch b{};
+    b.n_tok = 128;
+    st.set_ring(st.ring_full());
+
+    /* Pass 1: skip op_gu_gated (prefill M > 64 topology) — each layer must still release cleanly. */
+    CHECK(st.begin_pass(&b));
+    bool resync = false;
+    CHECK_OK(st.before_op(0, compute, &resync));
+    CHECK_OK(st.after_op(0, compute));
+    for (int l = 0; l < kL; ++l) {
+        for (int h : { op_attn[l], op_gu[l], op_dn[l] }) {
+            CHECK_OK(st.before_op(h, compute, &resync));
+            if (h == op_gu[l] || h == op_dn[l]) {
+                CHECK_OK(rad_stream_sync(m.transfer_stream()));
+                for (rad_weight w : pw[(size_t)l]) CHECK(in_ring(w));
+            }
+            CHECK_OK(st.after_op(h, compute));
+        }
+    }
+    CHECK_OK(st.end_pass(compute));
+    for (int l = 0; l < kL; ++l)
+        for (rad_weight w : pw[(size_t)l]) CHECK(m.residency()->lookup(w)->ptr == home[w]);
+
+    /* Pass 2: execute op_gu_gated too — layer must remain staged through op_gu_gated. */
+    CHECK(st.begin_pass(&b));
+    CHECK_OK(st.before_op(0, compute, &resync));
+    CHECK_OK(st.after_op(0, compute));
+    for (int l = 0; l < kL; ++l) {
+        for (int h : { op_attn[l], op_gu[l], op_dn[l], op_gu_gated[l] }) {
+            CHECK_OK(st.before_op(h, compute, &resync));
+            if (h != op_attn[l]) {
+                CHECK_OK(rad_stream_sync(m.transfer_stream()));
+                for (rad_weight w : pw[(size_t)l]) CHECK(in_ring(w));
+            }
+            CHECK_OK(st.after_op(h, compute));
+        }
+    }
+    CHECK_OK(st.end_pass(compute));
+
+    /* Pass 3: skip first_op (op_gu) and enter via op_gu_gated -> op_dn (out-of-order span entry). */
+    CHECK(st.begin_pass(&b));
+    CHECK_OK(st.before_op(0, compute, &resync));
+    CHECK_OK(st.after_op(0, compute));
+    for (int l = 0; l < kL; ++l) {
+        for (int h : { op_attn[l], op_gu_gated[l], op_dn[l] }) {
+            CHECK_OK(st.before_op(h, compute, &resync));
+            if (h != op_attn[l]) {
+                CHECK_OK(rad_stream_sync(m.transfer_stream()));
+                for (rad_weight w : pw[(size_t)l]) CHECK(in_ring(w));
+            }
+            CHECK_OK(st.after_op(h, compute));
+        }
+    }
+    CHECK_OK(st.end_pass(compute));
+    CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+}
+
 /* The next step's first layers and the draft head. Six trunk layers plus a declared draft head's
  * seventh, which is never staged. When the next step continues with a prompt, a pass's end stages
  * the next trunk pass's first PrefillStager::lead() layers; a draft pass in between neither arms

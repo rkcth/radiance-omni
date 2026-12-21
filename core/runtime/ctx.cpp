@@ -1048,7 +1048,7 @@ int Ctx::lane_join(int from, int to) {
  * passes, which are never recorded (below). `ckpt_cut` and `ckpt_cu`: a pass carrying them is never recorded.
  * `vl_mask`: an image span is never recorded.
  */
-static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 552,
+static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 560,
               "RadBatch changed: check that Ctx::pass_key reads every new field a pass depends on");
 static_assert(sizeof(void*) != 8 || sizeof(RadKVGroupBatch) == 88,
               "RadKVGroupBatch changed: check that Ctx::pass_key reads every new field");
@@ -1057,7 +1057,7 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
     /* Not recordable: encoder passes are shaped by their media, and passes carrying encoder rows
      * issue the scatter only when they have some (and the second attention over a run read both
      * ways, n_bidi, only on such a pass). */
-    if (b->enc || b->n_mm_rows > 0 || b->n_bidi > 0 || b->vl_mask) return 0;
+    if (b->enc || b->n_mm_rows > 0 || b->mm_cu || b->n_bidi > 0 || b->vl_mask) return 0;
     /* Env-gated offline residual capture runs host-side device copies inside arch_step_; disable
      * pass recording universally (covering ricursive, qwen4exp, and every arch plugin) so a
      * replayed pass never skips capture. Zero cost when unset. */

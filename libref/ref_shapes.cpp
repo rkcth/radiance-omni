@@ -401,6 +401,43 @@ SHAPE_FN(kda_update) {
     return o.t(D, {M, H, V}).finish("kda_update", operand, out);
 }
 
+static int gdp_shape(const RadParam* p, int n_p, int operand, bool update, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), H = G("heads"), K = G("head_k"), V = G("head_v"),
+                  n = G("householder");
+    if (M < 1 || H < 1 || K < 1 || K > 128 || V < 1 || V > 128 || n < 1 || n > 4)
+        return RAD_E_UNSUPPORTED;
+    const char* mode = gs(p, n_p, "mode");
+    const char* form = gs(p, n_p, "state_form");
+    const bool verify = update && mode && !std::strcmp(mode, "verify");
+    const bool anchor = verify && form && !std::strcmp(form, "anchor");
+    const int64_t history = verify ? M : 1;
+    const int64_t width = anchor ? 6 : history;
+    Opd o;
+    o.t(D, {M, H, K}); o.t(D, {M, H, n, K}); o.t(D, {M, H, n, V});
+    o.t(D, {M, H}); o.t(D, {M, H, n});
+    o.f32({H}); o.f32({H});
+    o.f32({history + 1, H, V, K}).idx_u({1, width}, history + 1)
+     .t_idx({2}, M, -1, (uint32_t)RAD_OPD_F_IDX_CU);
+    if (update) o.idx_c({1}, 1);
+    o.idx_c({1}, 1);
+    o.t(D, {M, H, V});
+    if (update) o.skip(9);
+    return o.finish(update ? "gdp_update" : "gdp_chunk", operand, out);
+}
+SHAPE_FN(gdp_update) { return gdp_shape(p, n_p, operand, true, out); }
+SHAPE_FN(gdp_chunk) { return gdp_shape(p, n_p, operand, false, out); }
+SHAPE_FN(wres_read) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), s = GD("streams", 3);
+    return Opd().t(D, { M, s * n }).f32({ s }).t(D, { M, n }).finish("wres_read", operand, out);
+}
+SHAPE_FN(wres_write) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), s = GD("streams", 3);
+    return Opd().t(D, { M, n }).t(D, { M, n }).f32({ s }).f32({ s }).t(D, { M, s * n })
+        .finish("wres_write", operand, out);
+}
 SHAPE_FN(ssd_update) {
     const char* form = gs(p, n_p, "state_form");
     if (form && !std::strcmp(form, "anchor")) return RAD_E_UNSUPPORTED;
@@ -852,6 +889,31 @@ SHAPE_FN(point_fourier) {
 }
 
 DEF_UNARY(relu)
+DEF_UNARY(relu2_clamped)
+SHAPE_FN(relu2_clamped_quant_fp8) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), ng = scale_groups(n, G("group"));
+    return Opd().t(D, { M, n }).fp8({ M, n }).f32({ M, ng }).bf16({ M, n }).skip()
+        .finish("relu2_clamped_quant_fp8", operand, out);
+}
+SHAPE_FN(relu2_clamped_had_quant_i8g) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), ng = scale_groups(n, G("group"));
+    return Opd().t(D, { M, n }).i8({ M, n }).f32({ M, ng }).bf16({ M, n })
+        .finish("relu2_clamped_had_quant_i8g", operand, out);
+}
+SHAPE_FN(wres_read_had_quant_i8g) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), ns = G("streams"), ng = scale_groups(n, G("group"));
+    return Opd().t(D, { M, ns * n }).f32({ ns }).f32({ n }).i8({ M, n }).f32({ M, ng })
+        .bf16({ M, n }).finish("wres_read_had_quant_i8g", operand, out);
+}
+SHAPE_FN(gdp_gate_norm_had_quant_i8g) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), ng = scale_groups(n, G("group"));
+    return Opd().t(D, { M, n }).t(D, { M, n }).f32({ n }).i8({ M, n }).f32({ M, ng })
+        .bf16({ M, n }).finish("gdp_gate_norm_had_quant_i8g", operand, out);
+}
 
 SHAPE_FN(clamp) {
     const uint32_t D = act_dt(p, n_p);
@@ -986,7 +1048,34 @@ SHAPE_FN(dsa_index_store) {
     if (M < 1 || n < 4 || (n % 4) != 0 || bs < 1) return RAD_E_UNSUPPORTED;
     const int64_t pages = (M + bs - 1) / bs + 2;
     return Opd().fp8({ M, n }).f32({ M }).idx_u({ M }, pages * bs)
-        .u8({ pages, 1, bs, n + 4 }).finish("dsa_index_store", operand, out);
+        .u8({ pages, 1, bs, n + 4 }).skip(4).finish("dsa_index_store", operand, out);
+}
+SHAPE_FN(dsa_quant) {
+    const int64_t M = G("M"), n = G("n");
+    if (M < 1 || n < 1 || n > 4096) return RAD_E_UNSUPPORTED;
+    return Opd().bf16({ M, n }).fp8({ M, n }).f32({ M, 1 }).finish("dsa_quant", operand, out);
+}
+SHAPE_FN(kv_store_fp8ds) {
+    const uint32_t DT = act_dt(p, n_p);
+    const int64_t M = G("M"), D = G("head_dim"), bs = G("block_size");
+    if (M < 1 || D < 128 || D % 128 || bs < 1) return RAD_E_UNSUPPORTED;
+    const int64_t pages = (M + bs - 1) / bs + 2;
+    return Opd().t(DT, { M, D }).t(DT, { M, D }).idx_u({ M }, pages * bs)
+        .u8({ pages, 1, bs, 2 * D + 8 * D / 128 }).finish("kv_store_fp8ds", operand, out);
+}
+SHAPE_FN(mqa_attn_sparse) {
+    const uint32_t DT = act_dt(p, n_p);
+    const char* kv_s  = gs(p, n_p, "kv_dtype");
+    if (kv_s && !std::strcmp(kv_s, "fp8_ds")) return RAD_E_UNSUPPORTED;
+    const uint32_t KV = (kv_s && *kv_s) ? dt_parse(kv_s) : DT;
+    const int64_t M = G("M"), h = G("heads"), D = G("head_dim"), bs = G("block_size");
+    if (KV == (uint32_t)RAD_DT_INVALID || M < 1 || h < 1 || D < 1 || bs < 1)
+        return RAD_E_UNSUPPORTED;
+    const int64_t max_sel = std::max<int64_t>(16, bs * 2);
+    const int64_t pages = std::max<int64_t>(2, (max_sel + bs - 1) / bs + 1);
+    return Opd().t(DT, { M, h, D }).t(KV, { pages, 1, bs, 2 * D })
+        .idx({ M, max_sel }, pages * bs).idx_c({ M }, max_sel).t(DT, { M, h, D })
+        .skip(2).finish("mqa_attn_sparse", operand, out);
 }
 SHAPE_FN(dsa_token_score) {
     const int64_t M = G("M"), n = G("n"), H = G("heads");
@@ -2039,6 +2128,16 @@ SHAPE_FN(router_topk_scatter) {
 /* The router GEMM's list, the pair's list, and -- with the gate present -- the gate's one-column
  * list, with `logits` named once as the GEMM's output. `gate_b`/`gate` come together or not: the
  * operand count carries it, as in libr4d's shape. */
+SHAPE_FN(router_sigmoid_gemm_topk_scatter) {
+    const int64_t M  = G("M"), K  = G("K"), ne = G("n_expert"), k  = G("top_k");
+    const int64_t nl = GD("n_local", ne);
+    if (M <= 0 || K <= 0 || ne <= 0 || k <= 0 || k > ne || nl <= 0 || nl > ne)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, K }).t(D, { ne, K }).f32({ ne }).f32({ M, ne })
+        .i32({ M, k }).f32({ M, k }).i32({ M * k }).i32({ nl + 1 }).i32({ nl }).i32({ M * k })
+        .finish("router_sigmoid_gemm_topk_scatter", operand, out);
+}
 SHAPE_FN(router_gemm_topk_scatter) {
     const int64_t M  = G("M"), K  = G("K"), ne = G("n_expert"), k  = G("top_k");
     const int64_t nl = GD("n_local", ne);
@@ -2200,6 +2299,43 @@ SHAPE_FN(moe_gemm_q) {
     return moe_gemm_q_classes(p, n_p, operand, "moe_gemm_q", 2, Nc, Kc, out);
 }
 
+SHAPE_FN(moe_gemm_q_relu2_fp8) {
+    const int64_t M = G("M"), ne = G("n_expert"), k = G("top_k");
+    const int64_t N0 = G("N"), K0 = G("K");
+    const int64_t N1 = GD("N_odd", N0), K1 = GD("K_odd", K0);
+    int64_t g = G("group");
+    if (M <= 0 || ne <= 0 || k <= 0 || N0 <= 0 || K0 <= 0 || N1 <= 0 || K1 <= 0)
+        return RAD_E_UNSUPPORTED;
+    const int64_t N = N0 > N1 ? N0 : N1;
+    const int64_t K = K0 > K1 ? K0 : K1;
+    if (g <= 0) g = K;
+    const int64_t og = GD("out_group", 32);
+    if (og <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t ng = scale_groups(N, og);
+    const MoeScaleGrid sg = moe_scale_grid(p, n_p, g);
+    if (sg.rows <= 0 || sg.k <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t AR = sorted_a_order(p, n_p) ? M * k : M;
+    const char* kind = gs(p, n_p, "dtype");
+    const bool mx = kind && !std::strcmp(kind, "mxfp4a8");
+    const uint32_t SD = (kind && !std::strcmp(kind, "fp8a8f32")) ? (uint32_t)RAD_F32 : D;
+    const MoeCodes cd = moe_codes(p, n_p);
+    const int64_t ag = GD("a_group", g) > 0 ? GD("a_group", g) : g;
+    const int64_t Nc[2] = { N0, N1 }, Kc[2] = { K0, K1 };
+    Opd o;
+    auto cls = [&](int q) {
+        const int64_t nq = (ne + 1 - q) / 2;
+        o.t(mx ? (uint32_t)RAD_FP4E2M1 : cd.w, { nq, Nc[q], Kc[q] });
+        if (mx) o.t_idx_dt(RAD_U8, { nq, Nc[q], (Kc[q] + 31) / 32 }, 0, 127, 0);
+        else    o.t(SD, { nq, (Nc[q] + sg.rows - 1) / sg.rows, (Kc[q] + sg.k - 1) / sg.k });
+    };
+    o.t(cd.a, { AR, K }).f32({ AR, (K + ag - 1) / ag });
+    cls(0);
+    o.idx_u({ M * k }, M * k).t_idx({ ne + 1 }, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX);
+    cls(1);
+    return o.fp8({ M * k, N }).f32({ M * k, ng }).skip()
+        .finish("moe_gemm_q_relu2_fp8", operand, out);
+}
 SHAPE_FN(moe_gemm_q_mod4) {
     const int64_t N0 = G("N"), K0 = G("K");
     const int64_t Nc[4] = { N0, GD("N_1", N0), GD("N_2", N0), GD("N_3", N0) };
@@ -2313,6 +2449,38 @@ SHAPE_FN(gated_quant_fp8) {
 }
 
 /* `N` is the weight's rows, twice the fused width: the quantised output is [M, N/2]. */
+SHAPE_FN(gemm_nt_q_quant_fp8) {
+    const int64_t M = G("M"), N = G("N"), K = G("K"), group = G("group"),
+                  out_group = G("out_group");
+    const char* q = gs(p, n_p, "dtype");
+    const bool i8 = q && (std::strcmp(q, "i8a8") == 0 || std::strcmp(q, "i8a8h") == 0);
+    const bool a8 = q && std::strcmp(q, "fp8a8") == 0;
+    if ((!i8 && !a8) || N <= 0 || K <= 0 || group <= 0 || out_group <= 0)
+        return RAD_E_UNSUPPORTED;
+    const int64_t kb = (K + group - 1) / group;
+    const int64_t ng = scale_groups(N, out_group);
+    Opd o;
+    if (i8) {
+        o.i8({ M, K }).sig({ M, kb }).i8({ N, K }).bf16({ N, kb });
+    } else {
+        const int64_t nb = (N + group - 1) / group;
+        o.fp8({ M, K }).sig({ M, kb }).fp8({ N, K }).bf16({ nb, kb });
+    }
+    return o.fp8({ M, N }).f32({ M, ng }).bf16({ M, N })
+        .finish("gemm_nt_q_quant_fp8", operand, out);
+}
+SHAPE_FN(gemm_nt_q_relu2_had_i8g) {
+    const int64_t M = G("M"), N = G("N"), K = G("K"), group = G("group");
+    const char* q = gs(p, n_p, "dtype");
+    const bool i8 = q && (std::strcmp(q, "i8a8") == 0 || std::strcmp(q, "i8a8h") == 0);
+    if (!i8 || N <= 0 || K <= 0 || (group != 128 && group != 256) || (N % group) != 0)
+        return RAD_E_UNSUPPORTED;
+    const int64_t kb = (K + group - 1) / group;
+    const int64_t ng = N / group;
+    return Opd().i8({ M, K }).sig({ M, kb }).i8({ N, K }).bf16({ N, kb })
+        .i8({ M, N }).f32({ M, ng }).bf16({ M, N })
+        .finish("gemm_nt_q_relu2_had_i8g", operand, out);
+}
 SHAPE_FN(gemm_nt_q_gated) {
     const int64_t M = G("M"), N = G("N"), K = G("K"), group = G("group");
     const char* q = gs(p, n_p, "dtype");

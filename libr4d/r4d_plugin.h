@@ -1142,6 +1142,46 @@ int r4d_shape_qsa_norm_work_pool_tail_fp8(const RadParam*, int, int, RadOpdDesc*
 int r4d_shape_qsa_work_pool_tail(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_rmsnorm_ihc_junction(const RadParam*, int, int, RadOpdDesc*);
 
+/* ---- NemoChonk (mistrallarge5) declarations (Wave 2 ABI 52) ---- */
+int     r4d_rad_gdp_update(const RadArgs*, RadStream);
+int     r4d_rad_gdp_chunk(const RadArgs*, RadStream);
+int64_t r4d_rad_gdp_chunk_scratch(const RadArgs*);
+int     r4d_rad_ar_gather_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+int64_t r4d_rad_ar_gather_rmsnorm_had_quant_i8g_scratch(const RadArgs*);
+int     r4d_rad_ar_wres_write(const RadArgs*, RadStream);
+int     r4d_rad_ar_wres_write_read_had_quant_i8g(const RadArgs*, RadStream);
+int     r4d_rad_gemm_i8a8_quant_fp8(const RadArgs*, RadStream);
+int     r4d_rad_gemm_i8a8_relu2_had_i8g(const RadArgs*, RadStream);
+int64_t r4d_rad_gemm_i8a8_relu2_had_i8g_scratch(const RadArgs*);
+int     r4d_rad_moe_mxfp4_relu2_fp8(const RadArgs*, RadStream);
+int     r4d_rad_mqa_attn_sparse_h256(const RadArgs*, RadStream);
+int64_t r4d_rad_mqa_attn_sparse_h256_scratch(const RadArgs*);
+int     r4d_rad_dsa_quant_pow2(const RadArgs*, RadStream);
+int     r4d_rad_kv_store_fp8ds(const RadArgs*, RadStream);
+int     r4d_rad_relu2_clamped(const RadArgs*, RadStream);
+int     r4d_rad_relu2_clamped_quant_fp8(const RadArgs*, RadStream);
+int     r4d_rad_relu2_clamped_had_quant_i8g(const RadArgs*, RadStream);
+int     r4d_rad_wres_read(const RadArgs*, RadStream);
+int     r4d_rad_wres_read_had_quant_i8g(const RadArgs*, RadStream);
+int     r4d_rad_wres_read_had_quant_i8g_dual(const RadArgs*, RadStream);
+int     r4d_rad_gdp_gate_norm_had_quant_i8g(const RadArgs*, RadStream);
+int     r4d_rad_wres_write(const RadArgs*, RadStream);
+int     r4d_rad_router_sigmoid_topk(const RadArgs*, RadStream);
+int     r4d_rad_router_sigmoid_topk_scatter(const RadArgs*, RadStream);
+int     r4d_rad_router_sigmoid_gemm_topk_scatter_init(const RadParam*, int, int, int, void**);
+void    r4d_rad_router_sigmoid_gemm_topk_scatter_fini(void*);
+int     r4d_rad_router_sigmoid_gemm_topk_scatter(const RadArgs*, RadStream);
+int     r4d_shape_ar_gather_rmsnorm_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int     r4d_shape_ar_wres_write_read_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int     r4d_shape_gdp_gate_norm_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int     r4d_shape_relu2_clamped_quant_fp8(const RadParam*, int, int, RadOpdDesc*);
+int     r4d_shape_relu2_clamped_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int     r4d_shape_router_sigmoid_gemm_topk_scatter(const RadParam*, int, int, RadOpdDesc*);
+int     r4d_shape_wres_read(const RadParam*, int, int, RadOpdDesc*);
+int     r4d_shape_wres_read_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int     r4d_shape_wres_read_had_quant_i8g_dual(const RadParam*, int, int, RadOpdDesc*);
+int     r4d_shape_wres_write(const RadParam*, int, int, RadOpdDesc*);
+
 }  /* extern "C" */
 
 #endif /* RAD_R4D_PLUGIN_H */

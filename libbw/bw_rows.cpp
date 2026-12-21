@@ -88,7 +88,7 @@ static const RadOperandSpec oRope[] = { INOUT("qkv"), OPD("positions") };
 
 static const RadParamSpec pKvStore[] = {
     P_INT("M"), P_INT("head_dim"), P_INT("n_head_kv"), P_INT("block_size"),
-    P_STR("kv_dtype"), P_F64O("k_scale"), P_F64O("v_scale")
+    P_STR("kv_dtype"), P_F64O("k_scale"), P_F64O("v_scale"), P_INTO("rope_dim")
 };
 static const RadOperandSpec oKvStore[] = {
     OPD("k"), OPD("v"), OPD("slot_mapping"), INOUT("kv_cache")
@@ -132,7 +132,9 @@ static const RadOperandSpec oRmsQuantFp8[] = { OPD("x"), INOUT_O("residual"), WG
                                                OUT("q"), OUT("scale"), OUT_O("out_bf16") };
 
 static const RadParamSpec   pGatedQuantFp8[] = { P_INT("M"), P_INT("n"), P_INT("group"),
-                                                 P_STR("dtype"), P_STRO("act") };
+                                                 P_STR("dtype"), P_STRO("act"),
+                                                 P_F64O("gate_cap"), P_F64O("up_cap"),
+                                                 P_INTO("ue8m0") };
 static const RadParamSpec   pGatedHadQuantI8g[] = { P_INT("M"), P_INT("n"), P_INT("group"),
                                                     P_STR("dtype"), P_STRO("act"),
                                                     P_F64O("gate_cap"), P_F64O("up_cap") };
@@ -301,7 +303,8 @@ static const RadOperandSpec oHcEnter[] = { OPD("x"), OUT("h") };
 static const RadOperandSpec oHcWrite[] = { OPD("y"), OPD("inj"), INOUT("h") };
 static const RadParamSpec   pHcRead[]  = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("lowrank"), P_F64("eps"), P_STR("dtype"),
-    P_F64O("wadd"), P_INTO("inject"), P_INTO("group"), P_INTO("rotate"), P_STRO("mix")
+    P_F64O("wadd"), P_INTO("inject"), P_INTO("group"), P_INTO("rotate"), P_STRO("mix"),
+    P_INTO("det")
 };
 static const RadOperandSpec oHcRead[]  = {
     OPD("h"), WGT("w"), WGT("mix_down"), WGT("mix_up"), WGT_O("inject_w"),
@@ -392,7 +395,9 @@ static const RadOperandSpec oConvRecTree[]   = { OPD("x"), WGT("conv_w"), WGT_O(
                                                  OPD("spec_parent") };
 static const RadParamSpec   pGatedNorm[]     = { P_INT("M"), P_INT("channels"), P_F64("eps"), P_STR("act") };
 static const RadOperandSpec oGatedNorm[]     = { OPD("x"), OPD("z"), WGT("w"), OUT("o") };
-static const RadParamSpec   pConv1dDw[]      = { P_INT("M"), P_INT("n"), P_INT("k"), P_INTO("cu_div"), P_STR("dtype") };
+static const RadParamSpec   pConv1dDw[]      = { P_INT("M"), P_INT("n"), P_INT("k"), P_INTO("cu_div"),
+                                                 P_INTO("dil"), P_STR("dtype"), P_INTO("causal"),
+                                                 P_INTO("pad") };
 static const RadOperandSpec oConv1dDw[]      = { OPD("x"), WGT("w"), OPD("cu_seqlens"), OUT("y"), WGT_O("b") };
 
 static const RadParamSpec   pRouter[]              = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"), P_INT("norm"), P_STR("dtype") };
@@ -429,7 +434,7 @@ static const RadOperandSpec oMoeGemm[]             = { OPD("a"), WTAB("w"), OPD(
 static const RadParamSpec   pMoeGemmQ[]            = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"),
                                                        P_INT("top_k"), P_INT("group"), P_STR("a_order"), P_STR("dtype"),
                                                        P_INTO("N_odd"), P_INTO("K_odd"), P_INTO("parts"), P_INTO("a_group"),
-                                                       P_INTO("dot_wide") };
+                                                       P_INTO("dot_wide"), P_INTO("no_zero_tail") };
 static const RadOperandSpec oMoeGemmQ[]            = { OPD("a"), OPD_O("a_scale"), WTAB("w"), WTAB("w_scale"),
                                                        OPD("sorted_tok"), OPD("expert_offset"),
                                                        WTAB("w_odd"), WTAB("w_odd_scale"), OUT("y"), OPD_O("split") };

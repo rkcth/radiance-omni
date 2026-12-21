@@ -73,12 +73,14 @@ int         avx_par_force(int threads);
     X(hc_read)              X(hc_write)             X(hc_write_read)        X(hc_project)           X(mtp_enter)          \
     X(raon_mhc_route)       X(raon_mhc_agg)         X(raon_mhc_mix)                               \
     X(hc_cast_route)        X(hc_cast_add)          X(hc_token_gate_eval)                         \
+    X(wres_read)            X(wres_write)                                                         \
     X(layernorm)            X(mhc_pre)              X(mhc_post)             X(mhc_contract)       \
     X(kda_update)           X(mhc_pre_partial)      X(mhc_pre_finish)       X(mhc_head)           \
     X(multimax)             X(router_ernie_topk)                                                  \
     X(vha_postmix)          X(vha_postmix_partial)  X(vha_postmix_finish)                        \
     X(hca_compress)         X(hca_attn)                                                           \
     X(dsa_index_store)      X(dsa_token_score)      X(dsa_token_select)     X(mla_attn_sparse)    \
+    X(dsa_quant)            X(kv_store_fp8ds)       X(mqa_attn_sparse)                            \
     X(swiglu_clamped)       X(ssd_update)                                                         \
     X(swiglu_step)          X(swiglu_oss)           X(moe_bias_add)                               \
     X(router_sigmoid_topk)                                                                        \
@@ -104,7 +106,7 @@ int         avx_par_force(int threads);
     X(sconv_res)                                                                                  \
     X(grid_embed_cpe)       X(grid_embed_pad)       X(window_order)       X(posemb_resample)      \
     X(lili_cand)            X(lili_attn)            X(lili_factor)          X(lili_walk)          \
-    X(attn_res_mix)         X(situ_mul)             X(grid_embed_hw)                              \
+    X(attn_res_mix)         X(situ_mul)             X(grid_embed_hw)        X(relu2_clamped)      \
     X(mul)                  X(silu_mul)             X(gelu_mul)             X(gelu)               \
     X(silu)                 X(sigmoid)              X(logit_softcap)        X(gather_rows)        \
     X(scatter_rows)         X(ngram_ids)            X(ple_conv_bias)                              \
@@ -123,10 +125,13 @@ int         avx_par_force(int threads);
     X(quant_act_i8)         X(quant_act_i8g)        X(had_quant_act_i8)     X(quant_act_fp8)      \
     X(gram_accum)           X(rmsnorm_had_quant_i8) X(gated_had_quant_i8)                         \
     X(dequant)              X(quant_cols_fp8)       X(had_quant_act_i8g)    X(dequant_w4)         \
-    X(rmsnorm_quant_fp8)    X(gated_quant_fp8)      \
+    X(rmsnorm_quant_fp8)    X(gated_quant_fp8)      X(relu2_clamped_quant_fp8)                    \
+    X(relu2_clamped_had_quant_i8g)                  X(wres_read_had_quant_i8g)                    \
+    X(gdp_gate_norm_had_quant_i8g)                                                                \
     /* ---- gemm and the vocabulary edges */                                                      \
     X(gemm_nt)              X(gemm_nt_multi)        X(gemm_nt_bias)         X(gemm_nt_q)          \
-    X(gemm_nt_q_bias)       X(gemm_nt_q_gated)      X(embed_lookup)         X(embed_lookup_q)     \
+    X(gemm_nt_q_bias)       X(gemm_nt_q_gated)      X(gemm_nt_q_quant_fp8)  X(gemm_nt_q_relu2_had_i8g) \
+    X(embed_lookup)         X(embed_lookup_q)                                                     \
     X(logits_gemm)          X(embed_lookup_planes)                                                \
     X(lora_shrink)          X(lora_expand)          X(lora_expand_mm)                             \
     /* ---- attention */                                                                          \
@@ -141,12 +146,13 @@ int         avx_par_force(int threads);
     /* ---- mixture of experts */                                                                 \
     X(router_topk)          X(moe_scatter)          X(moe_gemm)             X(moe_gemm_q)         \
     X(moe_gather)           X(row_topk)             X(row_topk_merge)       X(logit_rerank)     \
-    X(moe_gemm_q_mod4)      X(pair_argmax)          \
-    X(router_topk_scatter)  X(router_gemm_topk_scatter)                                          \
+    X(moe_gemm_q_mod4)      X(moe_gemm_q_relu2_fp8) X(pair_argmax)                                \
+    X(router_topk_scatter)  X(router_gemm_topk_scatter) X(router_sigmoid_gemm_topk_scatter)       \
     /* ---- gated delta net */                                                                    \
     X(gdn_conv_prep)        X(gdn_conv_update)      X(gdn_kkt_solve)        X(gdn_chunk_scan)     \
     X(gdn_recurrent_update) X(gdn_conv_recurrent_update)                X(gdn_gated_rmsnorm)  \
     X(gdn_conv_update_tree) X(gdn_recurrent_update_tree) X(gdn_conv_recurrent_update_tree)        \
+    X(gdp_update)           X(gdp_chunk)                                                          \
     /* ---- Raon Delta Attention (RDA): its recurrence is kda_update's; this is the erase/write V fold */ \
     X(rda_v_scale)                                                                                       \
     /* ---- collectives */                                                                        \

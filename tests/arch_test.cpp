@@ -15041,7 +15041,7 @@ TEST(qwen4exp_takes_each_layers_expert_encoding_under_an_int8_routed_arm) {
     CHECK(qwen4exp_fp8::g_model[0].arm8);
     int n8 = 0, n4 = 0;
     for (const RecOp& o : b.ops) {
-        if (o.op.rfind("moe_gemm_q", 0) != 0) continue;
+        if (o.op != "moe_gemm_q" && o.op != "moe_gemm_q_mod4") continue;
         REQUIRE(!o.w.empty());
         const RecWeight& w0 = b.weights[(size_t)o.w[0] - 1];
         const bool down = pstr(&o, "a_order") == "sorted";

@@ -320,7 +320,7 @@ MetaKV qwen4_35b_a3b_meta(bool with_df2) {
           .set("draft.rms_norm_eps", "1e-06")
           .set("draft.rope_theta", "10000000")
           .set("draft.vocab_size", "248320")
-          .set("draft.dflash_config.target_layer_ids", "0 1 2 3")
+          .set("draft.dflash_config.target_layer_ids", "0 1 2")
           .set("draft.dflash_config.block_size", "8")
           .set("draft.dflash_config.mask_token_id", "248070")
           .set("draft.dflash_config.selector_rank", "64")
@@ -507,6 +507,77 @@ MetaKV ernie55_meta() {
     return kv;
 }
 
+MetaKV nemochonk_meta() {
+    RadModelMeta m{};
+    m.arch_id     = "mistrallarge5";
+    m.name        = "matrix-nemochonk-nano";
+    m.quant       = "";
+    m.n_layers    = 9;
+    m.n_embd      = 3072;
+    m.n_head      = 16;
+    m.n_head_kv   = 1;
+    m.head_dim    = 256;
+    m.n_ff        = 12288;
+    m.n_vocab     = 262144;
+    m.n_ctx_train = 1048576;
+    m.rms_eps     = 1e-5f;
+    m.rope_theta  = 10000.0f;
+    m.rope_scale  = 1.0f;
+    MetaKV kv(m);
+    kv.set("hybrid_layer_pattern", "M-M*EMEM-")
+      .set("layer_naming_convention", "megatron")
+      .set("tied_embeddings", "0")
+      .set("nope", "nope")
+      .set("ffn_type", "squared_relu")
+      .set("squared_relu_tanh_clamp_scale", "16")
+      .set("unemb_logits_in_fp32", "1")
+      .set("ssmax_scaling", "0")
+      .set("lerope", "0")
+      .set("dsa.topk", "2048")
+      .set("dsa.n_heads", "4")
+      .set("dsa.head_dim", "128")
+      .set("dsa.rope_head_dim", "0")
+      .set("dsa.match_nope", "1")
+      .set("dsa.ssmax_scaling", "0")
+      .set("dsa.norm_eps", "1e-6")
+      .set("dsa.sharing", "off off off full off off off off off")
+      .set("dsa.fp8_indexer", "1")
+      .set("dsa.fp8_kv_cache", "1")
+      .set("moe.expert_parallel", "1")
+      .set("moe.route_every_n", "1")
+      .set("moe.first_k_dense_replace", "0")
+      .set("moe.num_experts", "512")
+      .set("moe.num_experts_per_tok", "10")
+      .set("moe.num_expert_groups", "1")
+      .set("moe.num_expert_groups_per_tok", "1")
+      .set("moe.routed_scale", "3.16")
+      .set("moe.expert_hidden_dim", "4096")
+      .set("moe.num_shared_experts", "1")
+      .set("moe.expert_latent_dim", "768")
+      .set("moe.expert_latent_rms_norm", "1")
+      .set("moe.shortcut_moe_pos1", "1")
+      .set("moe.experts_fake_quant", "mxfp4")
+      .set("moe.renorm_strategy", "NORMALIZED_SIGMOID")
+      .set("moe.use_load_balancing_bias", "1")
+      .set("moe.router_bias_space", "score")
+      .set("gdp.n_qk_heads", "24")
+      .set("gdp.n_v_heads", "24")
+      .set("gdp.qk_head_dim", "128")
+      .set("gdp.v_head_dim", "64")
+      .set("gdp.conv_kernel_size", "4")
+      .set("gdp.output_gate", "mamba2")
+      .set("gdp.decay.activation", "softplus")
+      .set("gdp.num_householder", "3")
+      .set("residual.wide_residual.num_residuals", "3")
+      .set("residual.wide_residual.wide_embedding", "0")
+      .set("residual.wide_residual.write_init_scale", "0.01")
+      .set("residual.wide_residual.retention.init", "0.999")
+      .set("residual.wide_residual.retention.max_forget", "0.1")
+      .set("mtp.n_layers", "1")
+      .set("mtp.depth", "3");
+    return kv;
+}
+
 const char* kQwen35Iq8rRecipe =
     "dflash.draft_head.weight      rtn codes=u2 zero=u8 group=128 scale=f16\n"
     "dflash.fc.weight              rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
@@ -545,6 +616,11 @@ const char* kQwen35IqrV4MoeRecipe =
 
 const char* kQwen4PlainAuxRecipe =
     "blk.*.qsa_qk.weight           cast dtype=bf16\n";
+
+const char* kNemochonkNativeRecipe =
+    "blk.*.ffn_down.weight           cast dtype=bf16\n"
+    "blk.*.ffn_gate_up_exps.*.weight rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+    "blk.*.ffn_down_exps.*.weight    rtn codes=fp4_e2m1 group=32 scale=e8m0\n";
 
 }  /* namespace */
 
@@ -639,9 +715,8 @@ TEST(declare_matrix_gemma4) {
     }
 }
 
-/* ABI-50 Wave 1: ernie55 IQ8R+MXFP4 only (mistrallarge5 / NemoChonk and ernie55-iqr-v4.recipe
- * require ABI 52 and are tracked for Wave 2). */
-TEST(declare_matrix_ernie55) {
+/* Wave 2 (ABI 52): ernie55 IQ8R+MXFP4 + NemoChonk (mistrallarge5) across TP=1,2,4. */
+TEST(declare_matrix_ernie55_and_nemochonk) {
     std::string kdir;
     const auto libs = discover_gpu_libs(&kdir);
     if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
@@ -654,17 +729,47 @@ TEST(declare_matrix_ernie55) {
         BackendEnv env;
         REQUIRE(env.init(kdir, lib));
         std::string why;
-        CompiledRecipe ernie_iq8r;
+        CompiledRecipe ernie_iq8r, chonk_native, chonk_iq8r, chonk_iq8r_head;
         REQUIRE(ernie_iq8r.load_file("ernie55-iq8r.recipe", env.reg, &why));
         REQUIRE(ernie_iq8r.load_text(
             "blk.*.ffn_gate_up_exps.*.weight rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
             "blk.*.ffn_down_exps.*.weight    rtn codes=fp4_e2m1 group=32 scale=e8m0\n",
             "inline:ernie55-native-mxfp4", env.reg, &why));
+        REQUIRE(chonk_native.load_text(kNemochonkNativeRecipe, "inline:chonk-native", env.reg, &why));
+        REQUIRE(chonk_iq8r.load_file("nemochonk-nano-iq8r.recipe", env.reg, &why));
+        REQUIRE(chonk_iq8r.load_text(
+            "blk.*.ffn_latent_out.weight    cast dtype=bf16\n"
+            "blk.*.ffn_down_shexp.weight    cast dtype=bf16\n"
+            "blk.*.ffn_gate_up_exps.*.weight rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+            "blk.*.ffn_down_exps.*.weight    rtn codes=fp4_e2m1 group=32 scale=e8m0\n",
+            "inline:chonk-mxfp4", env.reg, &why));
+        REQUIRE(chonk_iq8r_head.load_file("nemochonk-nano-iq8r-head.recipe", env.reg, &why));
+        REQUIRE(chonk_iq8r_head.load_text(
+            "blk.*.ffn_gate_up_exps.*.weight     rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+            "blk.*.ffn_down_exps.*.weight        rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+            "mtp.blk.*.ffn_gate_up_exps.*.weight rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+            "mtp.blk.*.ffn_down_exps.*.weight    rtn codes=fp4_e2m1 group=32 scale=e8m0\n",
+            "inline:chonk-head-mxfp4", env.reg, &why));
 
         check_declare_case(env, "ernie55-iq8r-mxfp4", "ernie55",
                            ernie55_meta(), ernie_iq8r, RAD_BF16, 1);
+        check_declare_case(env, "nemochonk-nano-native", "mistrallarge5",
+                           nemochonk_meta(), chonk_native, RAD_BF16, 1);
+        {
+            MetaKV cm = nemochonk_meta();
+            cm.set("quantization_config.quant_method", "w8a8")
+              .set("quantization_config.fmt", "fwht128");
+            check_declare_case(env, "nemochonk-nano-iq8r", "mistrallarge5",
+                               cm, chonk_iq8r, RAD_BF16, 1);
+            for (int tp : { 1, 2, 4 }) {
+                check_declare_case(env, "nemochonk-nano-iq8r-head-mtp", "mistrallarge5",
+                                   cm, chonk_iq8r_head, RAD_BF16, tp, /*max_spec=*/3);
+                check_declare_case(env, "nemochonk-nano-iq8r-head-mtp-fp8kv", "mistrallarge5",
+                                   cm, chonk_iq8r_head, RAD_F8E4M3, tp, /*max_spec=*/3);
+            }
+        }
     }
-    if (tested == 0) SKIP("ernie55 device kernels are libr4d-only (set RAD_DECLARE_MATRIX_ALL_ARCHS=1 to audit other backends)");
+    if (tested == 0) SKIP("ernie55/mistrallarge5 device kernels are libr4d-only (set RAD_DECLARE_MATRIX_ALL_ARCHS=1 to audit other backends)");
 }
 
 RAD_TEST_MAIN()

@@ -20,6 +20,16 @@ int64_t gi(const RadParam* p, int n_p, const char* k, int64_t dflt) {
     return static_cast<int64_t>(rad_param_getdim(p, n_p, k, dflt));
 }
 
+double gf(const RadParam* p, int n_p, const char* k, double dflt) {
+    for (int i = 0; i < n_p; ++i) {
+        if (p[i].key && std::strcmp(p[i].key, k) == 0) {
+            if (p[i].kind == RAD_P_F64) return p[i].dval;
+            if (p[i].kind == RAD_P_INT) return static_cast<double>(p[i].ival);
+        }
+    }
+    return dflt;
+}
+
 const char* gs(const RadParam* p, int n_p, const char* k) {
     for (int i = 0; i < n_p; ++i) {
         if (p[i].kind == RAD_P_STR && p[i].key && std::strcmp(p[i].key, k) == 0)
@@ -267,6 +277,7 @@ int bw_shape_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     const int64_t hd = gi(p, n_p, "head_dim", 0);
     const int64_t nk = gi(p, n_p, "n_head_kv", 0);
     const int64_t bs = gi(p, n_p, "block_size", 16);
+    if (gi(p, n_p, "rope_dim", 0) != 0) return RAD_E_UNSUPPORTED;
     if (M <= 0 || hd <= 0 || nk <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
     const uint32_t kdt = act_dt(p, n_p, "kv_dtype");
     const int64_t nb = (M + bs - 1) / bs + 1;
@@ -879,6 +890,10 @@ int bw_shape_hc_read(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t inject = gi(p, n_p, "inject", 1);
     const int64_t group  = gi(p, n_p, "group", 0);
     const int64_t rotate = gi(p, n_p, "rotate", 0);
+    /* libbw's hc_read uses fixed-order per-block FP64 accumulation with zero atomics, so det=1 is
+     * natively satisfied; reject non-boolean values. */
+    const int64_t det    = gi(p, n_p, "det", 0);
+    if (det != 0 && det != 1) return RAD_E_INVAL;
     if (M <= 0 || n <= 0 || hc <= 0 || lr <= 0) return RAD_E_UNSUPPORTED;
     OpdList o;
     o.t(D, { M, hn });
@@ -1281,6 +1296,8 @@ int bw_shape_conv1d_dw(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), C = gi(p, n_p, "n", 0), K = gi(p, n_p, "k", 0);
     const int64_t cdiv = gi(p, n_p, "cu_div", 1);
+    if (gi(p, n_p, "dil", 1) != 1 || gi(p, n_p, "causal", 1) != 1)
+        return RAD_E_UNSUPPORTED;
     if (M <= 0 || C <= 0 || K <= 0 || cdiv <= 0 || M % cdiv) return RAD_E_UNSUPPORTED;
     OpdList o;
     o.t(D, { M / cdiv, C });
@@ -1549,6 +1566,9 @@ int bw_shape_rmsnorm_quant_fp8(const RadParam* p, int n_p, int operand, RadOpdDe
 
 int bw_shape_gated_quant_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g0 = gi(p, n_p, "group", 0);
+    if (gf(p, n_p, "gate_cap", 0.0) != 0.0 || gf(p, n_p, "up_cap", 0.0) != 0.0 ||
+        gi(p, n_p, "ue8m0", 0) != 0)
+        return RAD_E_UNSUPPORTED;
     if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
     const int64_t g = (g0 <= 0 || g0 > n) ? n : g0;
     const uint32_t D = act_dt(p, n_p);
