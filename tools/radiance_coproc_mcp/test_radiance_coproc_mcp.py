@@ -1032,13 +1032,15 @@ class TestStepARuntimeAndErgonomics(unittest.TestCase):
 
     def test_07_reserve_floor_admission_cap_and_low_watermark(self) -> None:
         seen_max_tokens: List[int] = []
+        seen_tools_counts: List[int] = []
         step = {"n": 0}
 
         def stub_model(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], max_tokens: int = 0, **kwargs: Any) -> Dict[str, Any]:
             step["n"] += 1
             seen_max_tokens.append(max_tokens)
+            seen_tools_counts.append(len(tools))
             if step["n"] == 1:
-                # Consume 13000 tokens out of 16384 -> remaining 3384 <= reserve_floor (3604)!
+                # Consume 13000 tokens out of 16384 -> remaining 3384 < final_answer_reserve_tokens (4096)!
                 return {
                     "choices": [{
                         "finish_reason": "tool_calls",
@@ -1054,7 +1056,7 @@ class TestStepARuntimeAndErgonomics(unittest.TestCase):
                     }],
                     "usage": {"prompt_tokens": 200, "completion_tokens": 13000, "total_tokens": 13200},
                 }
-            # Round 2 MUST receive full remaining 3384 tokens AND tool phase complete notice!
+            # Round 2 MUST receive full remaining 3384 tokens, stripped omni_* tools, AND tool phase complete notice!
             self.assertIn("tool phase complete", messages[-1]["content"])
             return {
                 "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Synthesized cleanly: 4"}}],
@@ -1070,10 +1072,12 @@ class TestStepARuntimeAndErgonomics(unittest.TestCase):
             max_tokens=16384,
             completion_fn=stub_model,
         )
-        # reserve_floor = clamp(int(0.22 * 16384), 2560, 4096) = 3604
-        # Round 1 admission cap = 16384 - 3604 = 12780; Round 2 gets full remaining 3384!
-        self.assertEqual(seen_max_tokens[0], 16384 - 3604)
+        # Round 1 gets full 16384 (no premature admission cap); Round 2 strips omni_* tools and gets full remaining 3384!
+        self.assertEqual(seen_max_tokens[0], 16384)
         self.assertEqual(seen_max_tokens[1], 16384 - 13000)
+        self.assertEqual(seen_tools_counts, [5, 0])
+        self.assertTrue(res["budget_synthesis_triggered"])
+        self.assertEqual(res["final_answer_reserve_tokens"], 4096)
         self.assertEqual(res["content"], "Synthesized cleanly: 4")
         self.assertEqual(res["finish_reason"], "stop")
 
