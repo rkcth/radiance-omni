@@ -20,7 +20,11 @@ set(BW_HOST_SRCS
   bw_shapes.cpp
   bw_iqr_layout.cpp
   bw_ktqi_layout.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqimport/common/ktq_hpack.c
 )
+set_source_files_properties(
+  ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqimport/common/ktq_hpack.c
+  PROPERTIES COMPILE_OPTIONS "-std=c99;-ffp-contract=off;-fno-fast-math")
 
 set(BW_KTQ_INCLUDES
   ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqimport/include
@@ -31,6 +35,7 @@ set(BW_KTQ_INCLUDES
 set(BW_KTQ_ORACLE_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqimport/common/ktq_decode.c
   ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqimport/common/ktqi_decode.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqimport/common/ktq_hpack.c
 )
 set_source_files_properties(${BW_KTQ_ORACLE_SRCS} PROPERTIES
   COMPILE_OPTIONS "-std=c99;-ffp-contract=off;-fno-fast-math")
@@ -45,6 +50,7 @@ set(BW_CUDA_SRCS
   bw_gemm_fp4.cu
   bw_iqr.cu
   bw_ktqi.cu
+  bw_ktqi_moe.cu
   bw_quant_act.cu
   bw_fp8_quant.cu
   bw_dflash.cu
@@ -64,6 +70,7 @@ set(BW_CUDA_SRCS
 
 if(RAD_CUDA_FOUND)
   find_package(CUDAToolkit REQUIRED)
+  find_package(Threads REQUIRED)
 
   # Default to sm_120 native SASS + sm_120 virtual PTX for RTX PRO 6000 & RTX 5070 Ti.
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR NOT CMAKE_CUDA_ARCHITECTURES)
@@ -71,7 +78,7 @@ if(RAD_CUDA_FOUND)
   endif()
 
   add_library(libbw MODULE ${BW_HOST_SRCS} ${BW_CUDA_SRCS})
-  target_link_libraries(libbw PRIVATE radiance::abi CUDA::cudart CUDA::cublasLt)
+  target_link_libraries(libbw PRIVATE radiance::abi CUDA::cudart CUDA::cublasLt Threads::Threads)
   target_compile_definitions(libbw PRIVATE RAD_HAVE_CUDA=1)
   target_include_directories(libbw PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/spechub ${BW_KTQ_INCLUDES})
   set_target_properties(libbw PROPERTIES
@@ -108,8 +115,9 @@ else()
   # Host-only schema probe plugin (never installed into kernels/, lives in testkernels/ so
   # tests/kernel_schema_sync.sh and tools/ops_doc_check.sh verify 0 schema disagreements on CPU).
   if(RAD_BUILD_TESTS)
+    find_package(Threads REQUIRED)
     add_library(bw_schema_probe MODULE ${BW_HOST_SRCS} bw_stubs.cpp)
-    target_link_libraries(bw_schema_probe PRIVATE radiance::abi)
+    target_link_libraries(bw_schema_probe PRIVATE radiance::abi Threads::Threads)
     target_include_directories(bw_schema_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/spechub ${BW_KTQ_INCLUDES})
     file(MAKE_DIRECTORY ${RAD_PLUGIN_OUT}/testkernels/bwprobe)
     set_target_properties(bw_schema_probe PROPERTIES

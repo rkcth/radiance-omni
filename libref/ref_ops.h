@@ -535,6 +535,26 @@ int ref_ktqi_relayout(const RadParam* p, int n_p, int operand, const RadEncoding
 int ref_ktqi_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                         const int* sel, const void* src, int64_t src_bytes,
                         const RadTensor* planes, int n_planes);
+
+/* Phase 2 MoE & Quantized Embedding KTQ / EXL3 reference ops (ref_ktqi_moe.cpp) */
+REF_OP_DECL(ref_moe_ktq_gate_up);
+REF_OP_DECL(ref_moe_ktq_down);
+REF_OP_DECL(ref_moe_ktq_up);
+REF_OP_DECL(ref_moe_ktq_gate_up_mod4);
+REF_OP_DECL(ref_moe_ktq_down_mod4);
+REF_OP_DECL(ref_moe_ktq_down_gather);
+REF_OP_DECL(ref_embed_ktqi);
+REF_OP_DECL(ref_embed_tq);
+REF_OP_DECL(ref_embed_lookup_packed);
+int ref_embed_ktqi_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                          const int* sel, const RadTensor* planes, int n_planes, RadLayout* out);
+int ref_embed_tq_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                        const int* sel, const RadTensor* planes, int n_planes, RadLayout* out);
+int ref_embed_lookup_packed_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                   const int* sel, const RadTensor* planes, int n_planes, RadLayout* out);
+const RadOpSchema* ref_embed_tq_schema(void);
+const RadOpSchema* ref_embed_ktqi_schema(void);
+const RadOpSchema* ref_embed_packed_schema(void);
 #endif
 
 #undef REF_OP_DECL

@@ -6,6 +6,10 @@
  */
 #include "bw_plugin.h"
 #include "bw_ktqi.h"
+#include "bw_ktqi_moe.h"
+#include "embed_ktqi.h"
+#include "embed_tq.h"
+#include "embed_packed.h"
 #include "rad_spechub.h"
 #include "bw_ar_logic.h"
 
@@ -1157,6 +1161,85 @@ static const RadConstraint cKtqiRerank[] = {
     { "N",        RAD_C_GE,  128,               nullptr },
     { "N",        RAD_C_DIV, 128,               nullptr },
 };
+static const RadConstraint cKtqiMoeGu[] = {
+    { "M",        RAD_C_GE,  1,   nullptr },
+    { "codebook", RAD_C_IN,  0,   "mad" },
+    { "a_rot",    RAD_C_EQ,  0,   nullptr },
+    { "K",        RAD_C_GE,  128, nullptr },
+    { "K",        RAD_C_DIV, 128, nullptr },
+    { "N",        RAD_C_GE,  256, nullptr },
+    { "N",        RAD_C_DIV, 256, nullptr },
+    { "n_expert", RAD_C_GE,  1,   nullptr },
+    { "top_k",    RAD_C_GE,  1,   nullptr },
+};
+static const RadConstraint cKtqiMoeDn[] = {
+    { "M",        RAD_C_GE,  1,   nullptr },
+    { "codebook", RAD_C_IN,  0,   "mad" },
+    { "K",        RAD_C_GE,  128, nullptr },
+    { "K",        RAD_C_DIV, 128, nullptr },
+    { "N",        RAD_C_GE,  128, nullptr },
+    { "N",        RAD_C_DIV, 128, nullptr },
+    { "n_expert", RAD_C_GE,  1,   nullptr },
+    { "top_k",    RAD_C_GE,  1,   nullptr },
+};
+static const RadConstraint cKtqiMoeUp[] = {
+    { "M",        RAD_C_GE,  1,   nullptr },
+    { "codebook", RAD_C_IN,  0,   "mad" },
+    { "act",      RAD_C_IN,  0,   "relu2" },
+    { "K",        RAD_C_GE,  128, nullptr },
+    { "K",        RAD_C_DIV, 128, nullptr },
+    { "N",        RAD_C_GE,  128, nullptr },
+    { "N",        RAD_C_DIV, 128, nullptr },
+    { "n_expert", RAD_C_GE,  1,   nullptr },
+    { "top_k",    RAD_C_GE,  1,   nullptr },
+};
+static const RadConstraint cKtqiMoeGu4[] = {
+    { "M",        RAD_C_GE,  1,   nullptr },
+    { "codebook", RAD_C_IN,  0,   "mad" },
+    { "a_rot",    RAD_C_EQ,  0,   nullptr },
+    { "K",        RAD_C_GE,  128, nullptr },
+    { "K",        RAD_C_DIV, 128, nullptr },
+    { "N",        RAD_C_GE,  256, nullptr },
+    { "N",        RAD_C_DIV, 256, nullptr },
+    { "N_1",      RAD_C_GE,  256, nullptr },
+    { "N_1",      RAD_C_DIV, 256, nullptr },
+    { "N_2",      RAD_C_GE,  256, nullptr },
+    { "N_2",      RAD_C_DIV, 256, nullptr },
+    { "N_3",      RAD_C_GE,  256, nullptr },
+    { "N_3",      RAD_C_DIV, 256, nullptr },
+    { "n_expert", RAD_C_GE,  1,   nullptr },
+    { "top_k",    RAD_C_GE,  1,   nullptr },
+};
+static const RadConstraint cKtqiMoeDn4[] = {
+    { "M",        RAD_C_GE,  1,   nullptr },
+    { "codebook", RAD_C_IN,  0,   "mad" },
+    { "K",        RAD_C_GE,  128, nullptr },
+    { "K",        RAD_C_DIV, 128, nullptr },
+    { "K_1",      RAD_C_GE,  128, nullptr },
+    { "K_1",      RAD_C_DIV, 128, nullptr },
+    { "K_2",      RAD_C_GE,  128, nullptr },
+    { "K_2",      RAD_C_DIV, 128, nullptr },
+    { "K_3",      RAD_C_GE,  128, nullptr },
+    { "K_3",      RAD_C_DIV, 128, nullptr },
+    { "N",        RAD_C_GE,  128, nullptr },
+    { "N",        RAD_C_DIV, 128, nullptr },
+    { "n_expert", RAD_C_GE,  1,   nullptr },
+    { "top_k",    RAD_C_GE,  1,   nullptr },
+};
+static const RadConstraint cEmbedKtqi[] = {
+    { "n_embd",   RAD_C_GE,  128, nullptr },
+    { "n_embd",   RAD_C_DIV, 128, nullptr },
+    { "n_vocab",  RAD_C_GE,  128, nullptr },
+    { "n_vocab",  RAD_C_DIV, 128, nullptr },
+    { "codebook", RAD_C_IN,  0,   "mad" },
+};
+static const RadConstraint cEmbedTq[] = {
+    { "n_embd",   RAD_C_GE,  128, nullptr },
+    { "n_embd",   RAD_C_DIV, 128, nullptr },
+    { "n_vocab",  RAD_C_GE,  1,   nullptr },
+    { "bits",     RAD_C_GE,  1,   nullptr },
+    { "bits",     RAD_C_LE,  8,   nullptr },
+};
 
 static const RadConstraint cLoraShrink[] = {
     { "R",     RAD_C_GE, 1,       nullptr },
@@ -1490,6 +1573,26 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW_FULL("bw_ktqi_nt_prep",              KTQI_OP_PREP,                     "quant","sm_120 KTQ/EXL3 multi-suh f16 rotation",     BW_PRIO_ONLY,       cKtqiNtPrep,   nullptr, bw_rad_ktqi_nt_prep, nullptr,                    bw_rad_layout_ktqi_nt_prep, bw_rad_relayout_ktqi_nt_prep, bw_shape_ktqi_nt_prep, bw_rad_unrelayout_ktqi_nt_prep, 0),
     BW_ROW_FULL("bw_ktqi_rerank",               KTQI_OP_RERANK,                   "select","sm_120 KTQ/EXL3 candidate head rerank",     BW_PRIO_ONLY,       cKtqiRerank,   nullptr, bw_rad_ktqi_rerank,  bw_rad_ktqi_rerank_scratch, bw_rad_layout_ktqi_dense,   bw_rad_relayout_ktqi_dense,   bw_shape_ktqi_rerank,  bw_rad_unrelayout_ktqi_dense,   0),
 
+    /* EXL3 / KTQ Phase 2 MoE & Quantized Embeddings (bw_ktqi_moe.cu, KTQI_MOE_IFACE_VERSION 7) */
+    BW_ROW_FULL("bw_ktqi_moe_gate_up",          KTQI_OP_MOE_GU,                   "moe",  "sm_120 KTQ/EXL3 routed MoE gate_up",         BW_PRIO_GEMM_IQR,   cKtqiMoeGu,    nullptr, bw_rad_ktqi_moe_gu,  bw_rad_ktqi_moe_gu_scratch, bw_rad_layout_ktqi_moe_gu,  bw_rad_relayout_ktqi_moe_gu,  bw_shape_ktqi_moe_gu,  bw_rad_unrelayout_ktqi_moe_gu,  0),
+    BW_ROW_FULL("bw_ktqi_moe_down",             KTQI_OP_MOE_DN,                   "moe",  "sm_120 KTQ/EXL3 routed MoE down",            BW_PRIO_GEMM_IQR,   cKtqiMoeDn,    nullptr, bw_rad_ktqi_moe_dn,  bw_rad_ktqi_moe_dn_scratch, bw_rad_layout_ktqi_moe_dn,  bw_rad_relayout_ktqi_moe_dn,  bw_shape_ktqi_moe_dn,  bw_rad_unrelayout_ktqi_moe_dn,  0),
+    BW_ROW_FULL("bw_ktqi_moe_up",               KTQI_OP_MOE_UP,                   "moe",  "sm_120 KTQ/EXL3 routed MoE up (relu2)",      BW_PRIO_GEMM_IQR,   cKtqiMoeUp,    nullptr, bw_rad_ktqi_moe_up,  bw_rad_ktqi_moe_up_scratch, bw_rad_layout_ktqi_moe_up,  bw_rad_relayout_ktqi_moe_up,  bw_shape_ktqi_moe_up,  bw_rad_unrelayout_ktqi_moe_up,  0),
+    BW_ROW_FULL("bw_ktqi_moe_gate_up_mod4",     KTQI_OP_MOE_GU4,                  "moe",  "sm_120 KTQ/EXL3 4-class MoE gate_up",        BW_PRIO_GEMM_IQR,   cKtqiMoeGu4,   nullptr, bw_rad_ktqi_moe_gu4, bw_rad_ktqi_moe_gu4_scratch,bw_rad_layout_ktqi_moe_gu4, bw_rad_relayout_ktqi_moe_gu4, bw_shape_ktqi_moe_gu4, bw_rad_unrelayout_ktqi_moe_gu4, 0),
+    BW_ROW_FULL("bw_ktqi_moe_down_mod4",        KTQI_OP_MOE_DN4,                  "moe",  "sm_120 KTQ/EXL3 4-class MoE down",           BW_PRIO_GEMM_IQR,   cKtqiMoeDn4,   nullptr, bw_rad_ktqi_moe_dn4, bw_rad_ktqi_moe_dn4_scratch,bw_rad_layout_ktqi_moe_dn4, bw_rad_relayout_ktqi_moe_dn4, bw_shape_ktqi_moe_dn4, bw_rad_unrelayout_ktqi_moe_dn4, 0),
+    BW_ROW_FULL("bw_ktqi_moe_down_gather",      KTQI_OP_MOE_DNG,                  "moe",  "sm_120 KTQ/EXL3 MoE down + i32 gather + HC", BW_PRIO_GEMM_IQR,   cKtqiMoeDn,    nullptr, bw_rad_ktqi_moe_dng, bw_rad_ktqi_moe_dng_scratch,bw_rad_layout_ktqi_moe_dng, bw_rad_relayout_ktqi_moe_dng, bw_shape_ktqi_moe_dng, bw_rad_unrelayout_ktqi_moe_dng, 0),
+    BW_ROW_FULL("bw_embed_ktqi",                EMBED_KTQI_OP,                    "vocab","sm_120 KTQ/EXL3 trellis embed gather",       BW_PRIO_ONLY,       cEmbedKtqi,    nullptr, bw_rad_embed_ktqi,   nullptr,                    bw_rad_layout_embed_ktqi,   nullptr,                      bw_shape_embed_ktqi,   nullptr,                        0),
+    BW_ROW_FULL("bw_embed_tq",                  EMBED_TQ_OP,                      "vocab","sm_120 FWHT-128 codebook embed gather",      BW_PRIO_ONLY,       cEmbedTq,      nullptr, bw_rad_embed_tq,     nullptr,                    bw_rad_layout_embed_tq,     nullptr,                      bw_shape_embed_tq,     nullptr,                        0),
+    {
+        "bw_host_embed_lookup_packed", EMBED_PACKED_OP, "vocab",
+        "Host ktq_hpack lossless Huffman embedding gather (Zero-VRAM)",
+        "any n_embd, n_vocab > 0", "i32/i64 tokens, ktq_hpack stream, bf16/f32 x",
+        RAD_DOMAIN_HOST, 50,
+        nullptr, 0, nullptr, 0, nullptr,
+        nullptr, nullptr, bw_rad_host_embed_lookup_packed, nullptr,
+        bw_rad_layout_embed_packed, nullptr,
+        bw_shape_embed_packed, nullptr, nullptr, 0
+    },
+
     /* Speculative maximal-coupling kernels (bw_spechub.cu) */
     BW_ROW("bw_mtp_couple_propose",             "mtp_couple_propose",             "draft","sm_120 coupled MTP propose (FP64)",     BW_PRIO_ONLY,       cSpecPropose,  bw_rad_mtp_couple_propose,        bw_shape_mtp_couple_propose,   0),
     BW_ROW("bw_mtp_couple_verify",              "mtp_couple_verify",              "draft","sm_120 coupled/RRS/block verify",       BW_PRIO_ONLY,       cSpecVerify,   bw_rad_mtp_couple_verify,         bw_shape_mtp_couple_verify,    0),
@@ -1500,18 +1603,23 @@ static const RadKernelInfo kBwKernels[] = {
 extern "C" {
 
 int rad_kernel_schema_count(void) {
-    return (int)(sizeof(kBwSchemas) / sizeof(kBwSchemas[0])) + 4;
+    return (int)(sizeof(kBwSchemas) / sizeof(kBwSchemas[0])) + 7 + ktqi_moe_schema_count();
 }
 
 const RadOpSchema* rad_kernel_schema_at(int i) {
     const int base = (int)(sizeof(kBwSchemas) / sizeof(kBwSchemas[0]));
-    if (i < 0 || i >= base + 4) return nullptr;
+    const int n_moe = ktqi_moe_schema_count();
+    if (i < 0 || i >= base + 7 + n_moe) return nullptr;
     if (i < base) return &kBwSchemas[i];
     const int j = i - base;
     if (j == 0) return ktqi_schema_at(0);
     if (j == 1) return ktqi_schema_at(1);
     if (j == 2) return ktqi_prep_schema();
-    return ktqi_rerank_schema();
+    if (j == 3) return ktqi_rerank_schema();
+    if (j == 4) return bw_embed_tq_schema();
+    if (j == 5) return bw_embed_ktqi_schema();
+    if (j == 6) return bw_embed_packed_schema();
+    return ktqi_moe_schema_at(j - 7);
 }
 
 int rad_kernel_count(void) {
