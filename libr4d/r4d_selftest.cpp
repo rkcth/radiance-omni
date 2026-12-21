@@ -1816,7 +1816,10 @@ static void attn_verify_sweep(const Plugin& pl, const char* name, int64_t gqa, c
     for (int64_t c = 40; c <= 300; ++c) ctxs.push_back(c);
     for (int64_t c = 301; c <= 2048; ++c)
         if (c % 16 <= 2 || c % 16 >= 14 || c >= 2040) ctxs.push_back(c);
-    for (int64_t q : { 2, 3, 4, 5, 8 }) {
+    const std::vector<int64_t> qs = (gqa == 16)
+        ? std::vector<int64_t>{ 2, 3, 4, 5, 8, 9, 15, 16 }
+        : std::vector<int64_t>{ 2, 3, 4, 5, 8 };
+    for (int64_t q : qs) {
         int64_t bad = 0, n = 0;
         for (int64_t c : ctxs) {
             if (c < q) continue;
@@ -2340,7 +2343,7 @@ static void attn_decode_scratch_band_case(const Plugin& pl) {
                            : !std::strcmp(kvs, "i6r") ? 3 * hd / 2 + 4 : 2 * hd;
         const int64_t bs = std::strstr(r->name, "_bs4_") ? 4 : 16;
         const int64_t max_seqs = 32, max_ctx = 200000, mb = (max_ctx + bs - 1) / bs;
-        const int top = std::max(1, 64 / gqa);
+        const int top = (hd == 128 && gqa == 16) ? 16 : std::max(1, 64 / gqa);
         void* const fake = (void*)(uintptr_t)4096;      /* aligned, never dereferenced */
         std::string why;
         int checked = 0;
@@ -36632,6 +36635,10 @@ static void device_phase(const Plugin& pl) {
             { "attn_decode_h128_gqa16_bf16kv", 128, 16, 4, "bf16", 0, 256 },
             { "attn_decode_h128_gqa16_i8", 128, 16, 8, "i8", 0, 256 },
             { "attn_decode_h128_gqa16_bf16kv", 128, 16, 8, "bf16", 0, 256 },
+            { "attn_decode_h128_gqa16_i8", 128, 16, 9, "i8", 0, 256 },
+            { "attn_decode_h128_gqa16_bf16kv", 128, 16, 9, "bf16", 0, 256 },
+            { "attn_decode_h128_gqa16_i8", 128, 16, 15, "i8", 0, 256 },
+            { "attn_decode_h128_gqa16_bf16kv", 128, 16, 15, "bf16", 0, 256 },
             { "attn_decode_h128_gqa16_i8", 128, 16, 16, "i8", 0, 256 },
             { "attn_decode_h128_gqa16_bf16kv", 128, 16, 16, "bf16", 0, 256 },
         };
@@ -36740,6 +36747,10 @@ static void device_phase(const Plugin& pl) {
         for (int64_t keys : { 120, 700, 2048 }) {
             attn_verify_bits_case(pl, "attn_decode_h128_gqa16_bf16kv", 16, "bf16", 8, keys);
             attn_verify_bits_case(pl, "attn_decode_h128_gqa16_i8", 16, "i8", 8, keys);
+            attn_verify_bits_case(pl, "attn_decode_h128_gqa16_bf16kv", 16, "bf16", 9, keys);
+            attn_verify_bits_case(pl, "attn_decode_h128_gqa16_i8", 16, "i8", 9, keys);
+            attn_verify_bits_case(pl, "attn_decode_h128_gqa16_bf16kv", 16, "bf16", 15, keys);
+            attn_verify_bits_case(pl, "attn_decode_h128_gqa16_i8", 16, "i8", 15, keys);
             attn_verify_bits_case(pl, "attn_decode_h128_gqa16_bf16kv", 16, "bf16", 16, keys);
             attn_verify_bits_case(pl, "attn_decode_h128_gqa16_i8", 16, "i8", 16, keys);
             attn_verify_bits_case(pl, "attn_decode_h128_gqa8_bf16kv", 8, "bf16", 8, keys);
