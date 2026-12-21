@@ -1173,7 +1173,7 @@ int Planner::pin_embedding(const Program& prog, const Config& cfg, Plan* p) cons
      * finding none means the plan and the budget saw different programs. */
     if (!found) {
         RAD_ERR("placement: --embedding-placement ram found no model-level weight that only a "
-                "token gather (embed_lookup, embed_tq, embed_exl3i, embed_lookup_ggml) reads");
+                "token gather (embed_lookup, embed_tq, embed_exl3i, embed_ktqi, embed_lookup_ggml) reads");
         p->notes.push_back("--embedding-placement ram: no token embedding table to place");
         rc = RAD_E_STATE;
     }

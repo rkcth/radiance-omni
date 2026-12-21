@@ -521,14 +521,17 @@ add_subdirectory(arch)
 add_subdirectory(plugin/spechub)
 # glm: GLM-5.3-Flash's own fused kernels, ops only glm5next issues where a library declares them.
 add_subdirectory(plugin/glm)
-# EXL3-V3 & KTQ (keptn42/radiance-ktq, Phase 1 Dense MVP + Gemma 4):
-# - plugin/exl3i & plugin/qwen35_exl3: legacy EXL3-V3 Qwen 3.5 support (preserved).
+# EXL3-V3 & KTQ (keptn42/radiance-ktq, Phase 1 Dense MVP + Phase 2 MoE + Qwen 3.5/3.8):
+# - plugin/exl3i: legacy EXL3-V3 kernel library (preserved for schema tests).
 # - plugin/ktqimport & plugin/ktq_arch: shared KTQ wire format, C99 oracle (-ffp-contract=off -fno-fast-math),
 #   and architecture helpers.
 # - plugin/ktqi: gfx1201 HIP kernel library (ktqi.so) + host schema probe (ktqi_schema_probe.so) + host tests.
 # - plugin/ktqquant: KTQ/EXL3i/ktq_hpack quantizer importer (supersedes exl3quant, supports both ktqi & exl3i).
 # - plugin/gemma4_ktq: Gemma 4 dense/MoE KTQ+EXL3 architecture plugin with Omni HATS/CAST v3+ wiring
 #   (supersedes gemma4_exl3, claims both (gemma4, ktq) and (gemma4, exl3)).
+# - plugin/qwen35_ktq: Qwen 3.5/3.6/3.8 dense + MoE KTQ+EXL3 architecture plugin with Omni HATS/CAST v3+ wiring
+#   (supersedes qwen35_exl3 & qwen35moe_exl3, claims (qwen35|qwen35moe, ktq|exl3)).
+# - plugin/qwen4_ktq & plugin/nemochonk_ktq: Phase 2 MoE KTQ+EXL3 architecture plugins with Omni HATS/CAST v3+.
 set(RADIANCE_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/abi ${CMAKE_BINARY_DIR}/rad_include)
 
 if(RAD_BUILD_TESTS)
@@ -580,17 +583,19 @@ target_include_directories(ktq_test_headers INTERFACE
 target_link_libraries(ktq_test_headers INTERFACE radiance::abi)
 
 # Clean up superseded exl3 plugin binaries from existing build trees so they cannot shadow
-# gemma4_ktq.so or ktqquant.so (loader refuses duplicate (gemma4, exl3) / exl3i claims).
+# gemma4_ktq.so, qwen35_ktq.so, or ktqquant.so (loader refuses duplicate exl3/exl3i claims).
 file(REMOVE
   "${RAD_PLUGIN_OUT}/architectures/gemma4_exl3.so"
+  "${RAD_PLUGIN_OUT}/architectures/qwen35_exl3.so"
+  "${RAD_PLUGIN_OUT}/architectures/qwen35moe_exl3.so"
   "${RAD_PLUGIN_OUT}/quantizers/exl3quant.so"
 )
 
 add_subdirectory(plugin/exl3i)
-add_subdirectory(plugin/qwen35_exl3)
 add_subdirectory(plugin/ktqi)
 add_subdirectory(plugin/ktqquant)
 add_subdirectory(plugin/gemma4_ktq)
+add_subdirectory(plugin/qwen35_ktq)
 add_subdirectory(plugin/qwen4_ktq)
 add_subdirectory(plugin/nemochonk_ktq)
 add_subdirectory(tools)
@@ -671,6 +676,8 @@ install(CODE "
   set(_rad_pref \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}\")
   file(REMOVE
     \"\${_rad_pref}/${CMAKE_INSTALL_DATADIR}/radiance/architectures/gemma4_exl3.so\"
+    \"\${_rad_pref}/${CMAKE_INSTALL_DATADIR}/radiance/architectures/qwen35_exl3.so\"
+    \"\${_rad_pref}/${CMAKE_INSTALL_DATADIR}/radiance/architectures/qwen35moe_exl3.so\"
     \"\${_rad_pref}/${CMAKE_INSTALL_DATADIR}/radiance/quantizers/exl3quant.so\")
 ")
 install(FILES vendor/llama/LICENSE
