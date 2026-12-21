@@ -382,10 +382,10 @@ TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         "profile": "core",
         "domain": "kb",
         "description": (
-            "BM25 search offline KB (doc IDs, titles, snippets) ONLY for exact external specs/APIs/RFCs/domain docs. "
+            "BM25 search across offline primary-source KB packs. Returns ranked doc IDs, titles, and snippets. "
             "Built-in packs are indexed in English — translate non-English queries to English or Latin/scientific "
             "terms when searching, note country/jurisdiction on law or finance topics, and answer in the user's language. "
-            "Skip for writing, translation, personal advice, general history, politics, everyday knowledge, or self-contained formatting/text-transformation tasks."
+            "Skip for general history, politics, everyday knowledge, or self-contained formatting/text-transformation tasks."
         ),
         "inputSchema": {
             "type": "object",
@@ -426,10 +426,7 @@ TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         "name": "omni_math",
         "profile": "core",
         "domain": "math",
-        "description": (
-            "Exact arbitrary-precision numeric math, units, number theory, and matrix evaluator "
-            "(skip trivial arithmetic/word counts)."
-        ),
+        "description": "Exact arbitrary-precision numeric math, units, number theory, and matrix evaluator.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -461,7 +458,7 @@ TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         "profile": "core",
         "domain": "lua",
         "description": (
-            "Sandboxed deterministic Lua 5.4 VM ONLY for non-trivial enumeration, DP, combinatorics, or algorithm checks. "
+            "Sandboxed deterministic Lua 5.4 VM for enumeration, DP, combinatorics, and data checks. "
             "Do NOT call for creative writing or pure formatting/word/letter-count style constraints."
         ),
         "inputSchema": {

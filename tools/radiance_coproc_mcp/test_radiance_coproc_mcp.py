@@ -882,7 +882,7 @@ class TestStepARuntimeAndErgonomics(unittest.TestCase):
         finally:
             self.backend.max_output_bytes = old_cap
 
-    def test_04_capability_class_yielding_and_exclusive_toggle(self) -> None:
+    def test_04_capability_class_yielding_keeps_omni_active(self) -> None:
         for tool_name, desc in [
             ("run_script", "Run a script in the caller-managed sandbox."),
             ("bash", "Execute shell commands in the workspace."),
@@ -897,16 +897,24 @@ class TestStepARuntimeAndErgonomics(unittest.TestCase):
             self.assertIn("omni_kb_search", routing["active_omni_names"], f"{tool_name} falsely yielded omni_kb_search")
             self.assertIn("omni_math", routing["active_omni_names"], f"{tool_name} falsely yielded omni_math")
 
-        # Unrelated client tool must NOT yield omni_lua or omni_kb_search
-        unrelated = [{"type": "function", "function": {"name": "post_slack_message", "description": "Send a message to Slack."}}]
-        r_unrel = resolve_tool_routing(unrelated, profile="core5_scoped_v2", yield_on_client_tools=True)
-        self.assertIn("omni_lua", r_unrel["active_omni_names"])
-        self.assertIn("omni_kb_search", r_unrel["active_omni_names"])
+        # Unrelated harness tools (read_file, get_weather, post_slack_message) MUST keep ALL 5 omni_* tools active
+        harness_tools = [
+            {"type": "function", "function": {"name": "read_file", "description": "Read a file from disk."}},
+            {"type": "function", "function": {"name": "get_weather", "description": "Fetch weather for a city."}},
+            {"type": "function", "function": {"name": "post_slack_message", "description": "Send a message to Slack."}},
+        ]
+        r_harness = resolve_tool_routing(harness_tools, profile="core5_scoped_v3", yield_on_client_tools=True)
+        self.assertEqual(
+            r_harness["active_omni_names"],
+            {"omni_kb_search", "omni_kb_get", "omni_math", "omni_sym", "omni_lua"},
+        )
+        merged_names = [t["function"]["name"] for t in r_harness["tools"]]
+        for expected in ("read_file", "get_weather", "post_slack_message", "omni_kb_search", "omni_lua", "omni_math"):
+            self.assertIn(expected, merged_names)
 
-        # client_tools_exclusive=True suppresses all omni_* tools
-        r_excl = resolve_tool_routing(unrelated, profile="core5_scoped_v2", client_tools_exclusive=True)
-        self.assertEqual(r_excl["active_omni_names"], set())
-        self.assertEqual([t["function"]["name"] for t in r_excl["tools"]], ["post_slack_message"])
+        # client_tools_exclusive toggle must NOT exist (strictly forbidden BFCL benchmaxxing)
+        with self.assertRaises(TypeError):
+            resolve_tool_routing(harness_tools, profile="core5_scoped_v3", client_tools_exclusive=True)  # type: ignore[call-arg]
 
     def test_05_duplicate_call_memoization_and_error_circuit_breaker(self) -> None:
         exec_calls: List[str] = []
@@ -1040,7 +1048,7 @@ class TestStepARuntimeAndErgonomics(unittest.TestCase):
             seen_max_tokens.append(max_tokens)
             seen_tools_counts.append(len(tools))
             if step["n"] == 1:
-                # Consume 13000 tokens out of 16384 -> remaining 3384 < final_answer_reserve_tokens (4096)!
+                # Consume 13000 tokens out of 16384 -> remaining 3384 <= reserve_floor (3604)!
                 return {
                     "choices": [{
                         "finish_reason": "tool_calls",
@@ -1056,7 +1064,8 @@ class TestStepARuntimeAndErgonomics(unittest.TestCase):
                     }],
                     "usage": {"prompt_tokens": 200, "completion_tokens": 13000, "total_tokens": 13200},
                 }
-            # Round 2 MUST receive full remaining 3384 tokens, stripped omni_* tools, AND tool phase complete notice!
+            # Round 2 MUST receive full remaining 3384 tokens, preserved tools (no KV cache busting),
+            # AND tool phase complete notice!
             self.assertIn("tool phase complete", messages[-1]["content"])
             return {
                 "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Synthesized cleanly: 4"}}],
@@ -1072,12 +1081,11 @@ class TestStepARuntimeAndErgonomics(unittest.TestCase):
             max_tokens=16384,
             completion_fn=stub_model,
         )
-        # Round 1 gets full 16384 (no premature admission cap); Round 2 strips omni_* tools and gets full remaining 3384!
-        self.assertEqual(seen_max_tokens[0], 16384)
+        # reserve_floor = clamp(int(0.22 * 16384), 2560, 4096) = 3604
+        # Round 1 admission cap = 16384 - 3604 = 12780; Round 2 gets full remaining 3384 and keeps tools intact!
+        self.assertEqual(seen_max_tokens[0], 16384 - 3604)
         self.assertEqual(seen_max_tokens[1], 16384 - 13000)
-        self.assertEqual(seen_tools_counts, [5, 0])
-        self.assertTrue(res["budget_synthesis_triggered"])
-        self.assertEqual(res["final_answer_reserve_tokens"], 4096)
+        self.assertEqual(seen_tools_counts, [5, 5])
         self.assertEqual(res["content"], "Synthesized cleanly: 4")
         self.assertEqual(res["finish_reason"], "stop")
 

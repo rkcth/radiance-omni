@@ -13,17 +13,15 @@ Supports:
 
 Strictly enforces:
   - Cumulative completion-token budget across all tool rounds (`sum(ctok) <= max_tokens`)
-    with remaining-budget final-answer synthesis guard (`--final-answer-reserve-tokens`,
-    default `4096`; strips `omni_*` tools when remaining budget drops below reserve).
-  - Strict default-on `client_tools_exclusive` mode (`--client-tools-exclusive`, default
-    enabled; opt out via `--no-client-tools-exclusive`): whenever an incoming request
-    declares any non-`omni_*` tool in `tools` or `functions`, performs a pure transparent
-    pass-through with zero `omni_*` schemas, zero system-prompt mutation, and zero tool
-    interception.
+    using `v3.0.0`'s dynamic `reserve_floor` per-turn admission cap and `finish_reason == "length"`
+    rescue turn while keeping `tools` + `tool_choice` byte-identical for KV prefix cache stability.
+  - Client/local tool coexistence (`yield_on_client_tools=True`; client tools ALWAYS win
+    on clash and are returned directly in `choices[0].message.tool_calls`, while non-overlapping
+    `omni_*` tools and offline KBs remain active alongside caller/harness tools).
   - Both streaming (`stream: true`, SSE `text/event-stream`) and non-streaming responses:
-    passthrough and `client_tools_exclusive` modes relay SSE live line-by-line, while
-    multi-round `omni_*` mode completes internal tool rounds before emitting the final SSE
-    `chat.completion.chunk` stream so internal tool calls never leak to clients.
+    `mode=passthrough` relays SSE live line-by-line, while multi-round `omni_*` mode completes
+    internal tool rounds before emitting the final SSE `chat.completion.chunk` stream so internal
+    tool calls never leak to clients.
   - Pass-through of `X-Radiance-Skillpacks` / `Authorization` headers and sampling fields.
   - Thread-safe warm `CoprocBackend` worker pool for concurrent suites (`c=8`).
 """
@@ -52,7 +50,6 @@ from typing import Any, Dict, List, Optional
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from coproc_backend import (  # type: ignore[import-not-found]
-        ALL_TOOL_NAMES,
         DEFAULT_CLI_BIN,
         DEFAULT_KB_PATH,
         DEFAULT_SKILLPACKS_DIR,
@@ -60,14 +57,12 @@ if __package__ in (None, ""):
         parse_kb_enabled,
     )
     from openai_tool_loop import (  # type: ignore[import-not-found]
-        DEFAULT_FINAL_ANSWER_RESERVE_TOKENS,
         UpstreamHttpError,
         _normalize_chat_url,
         run_with_omni_tools,
     )
 else:
     from .coproc_backend import (
-        ALL_TOOL_NAMES,
         DEFAULT_CLI_BIN,
         DEFAULT_KB_PATH,
         DEFAULT_SKILLPACKS_DIR,
@@ -75,7 +70,6 @@ else:
         parse_kb_enabled,
     )
     from .openai_tool_loop import (
-        DEFAULT_FINAL_ANSWER_RESERVE_TOKENS,
         UpstreamHttpError,
         _normalize_chat_url,
         run_with_omni_tools,
@@ -90,37 +84,27 @@ PHANTOM_XML_LEAK_RE = re.compile(
     re.IGNORECASE,
 )
 
-_BUILTIN_OMNI_TOOL_NAMES_LOWER = frozenset(name.lower() for name in ALL_TOOL_NAMES)
 _MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
 _MAX_UPSTREAM_ERROR_BODY_BYTES = 1024 * 1024
 _MAX_CHUNK_LINE_BYTES = 65536
+_MAX_CHUNK_COUNT = 262144
 _MAX_CHUNK_TRAILER_LINES = 64
 _MAX_CHUNK_TRAILER_BYTES = 16384
+_HEX_CHUNK_SIZE_RE = re.compile(rb"^[0-9A-Fa-f]+$")
+_CTRL_HEADER_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 
-def _is_omni_tool_name(name: Any) -> bool:
-    return isinstance(name, str) and name.strip().lower() in _BUILTIN_OMNI_TOOL_NAMES_LOWER
+def _sanitize_header_value(val: Optional[str], default: str = "") -> str:
+    """Strip CR/LF/control chars and constrain to latin-1 before passing to send_header."""
+    if not val:
+        return default
+    cleaned = _CTRL_HEADER_RE.sub(" ", str(val)).strip()
+    cleaned = cleaned.encode("latin-1", errors="ignore").decode("latin-1").strip()
+    return cleaned or default
 
 
-def _has_non_omni_client_tools(req_json: Dict[str, Any]) -> bool:
-    """Return True if the request declares ANY non-built-in tool in `tools` or legacy `functions`."""
-    raw_tools = req_json.get("tools")
-    if isinstance(raw_tools, list) and raw_tools:
-        for entry in raw_tools:
-            if not isinstance(entry, dict):
-                return True
-            fn = entry.get("function")
-            name = fn.get("name") if isinstance(fn, dict) else entry.get("name")
-            if not _is_omni_tool_name(name):
-                return True
-    raw_functions = req_json.get("functions")
-    if isinstance(raw_functions, list) and raw_functions:
-        for entry in raw_functions:
-            if not isinstance(entry, dict):
-                return True
-            if not _is_omni_tool_name(entry.get("name")):
-                return True
-    return False
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed: {token}")
 
 
 def _parse_optional_positive_int(val: Any, field_name: str) -> Optional[int]:
@@ -144,7 +128,10 @@ def _parse_optional_float(val: Any, field_name: str) -> Optional[float]:
         return None
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"{field_name} must be a finite number or null")
-    out = float(val)
+    try:
+        out = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"{field_name} must be a finite number or null") from exc
     if not math.isfinite(out):
         raise ValueError(f"{field_name} must be a finite number or null")
     return out
@@ -154,9 +141,9 @@ def _dumps_json_utf8(obj: Any, *, compact: bool = False) -> bytes:
     """Encode JSON to UTF-8 bytes, falling back to ensure_ascii=True on lone surrogates."""
     seps = (",", ":") if compact else None
     try:
-        return json.dumps(obj, ensure_ascii=False, separators=seps).encode("utf-8")
+        return json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=seps).encode("utf-8")
     except UnicodeEncodeError:
-        return json.dumps(obj, ensure_ascii=True, separators=seps).encode("ascii")
+        return json.dumps(obj, ensure_ascii=True, allow_nan=False, separators=seps).encode("ascii")
 
 
 def _post_raw_json(
@@ -284,12 +271,7 @@ def make_handler(
     drop_prior_think: str = "auto",
     max_model_len: Optional[int] = None,
     kb_enabled: bool = True,
-    final_answer_reserve_tokens: int = DEFAULT_FINAL_ANSWER_RESERVE_TOKENS,
-    client_tools_exclusive: bool = True,
 ) -> type[http.server.BaseHTTPRequestHandler]:
-    if isinstance(final_answer_reserve_tokens, bool) or int(final_answer_reserve_tokens) < 0:
-        raise ValueError("final_answer_reserve_tokens must be a non-negative integer")
-    eff_reserve_cfg = int(final_answer_reserve_tokens)
     log_lock = threading.Lock()
     state = {"suite": suite_label}
 
@@ -328,12 +310,14 @@ def make_handler(
             *,
             retry_after: Optional[str] = None,
         ) -> None:
+            safe_ct = _sanitize_header_value(content_type, "application/json")
+            safe_ra = _sanitize_header_value(retry_after)
             try:
                 self.send_response(code)
-                self.send_header("Content-Type", content_type or "application/json")
+                self.send_header("Content-Type", safe_ct)
                 self.send_header("Content-Length", str(len(raw)))
-                if retry_after:
-                    self.send_header("Retry-After", retry_after)
+                if safe_ra:
+                    self.send_header("Retry-After", safe_ra)
                 if self.close_connection:
                     self.send_header("Connection", "close")
                 self.end_headers()
@@ -343,75 +327,87 @@ def make_handler(
 
         def _read_request_body(self) -> tuple[bytes, Optional[int], Optional[str]]:
             """Read request body supporting both Content-Length and HTTP/1.1 Transfer-Encoding: chunked."""
-            te_vals = [v.strip() for v in (self.headers.get_all("Transfer-Encoding") or []) if v.strip()]
-            cl_vals = [v.strip() for v in (self.headers.get_all("Content-Length") or []) if v.strip()]
+            raw_te_vals = list(self.headers.get_all("Transfer-Encoding") or [])
+            raw_cl_vals = list(self.headers.get_all("Content-Length") or [])
 
-            if te_vals and cl_vals:
+            if raw_te_vals and raw_cl_vals:
                 self.close_connection = True
                 return b"", 400, "Conflicting Transfer-Encoding and Content-Length headers"
 
-            if te_vals:
-                codings = [c.strip().lower() for val in te_vals for c in val.split(",") if c.strip()]
+            if raw_te_vals:
+                codings: List[str] = []
+                for val in raw_te_vals:
+                    parts = [c.strip().lower() for c in val.split(",")]
+                    if not parts or any(not c for c in parts):
+                        self.close_connection = True
+                        return b"", 400, "Malformed Transfer-Encoding header"
+                    codings.extend(parts)
+                if codings[-1] != "chunked" or codings.count("chunked") > 1:
+                    self.close_connection = True
+                    return b"", 400, f"Invalid Transfer-Encoding framing: {', '.join(raw_te_vals)}"
                 if codings != ["chunked"]:
                     self.close_connection = True
-                    return b"", 501, f"Unsupported Transfer-Encoding: {', '.join(te_vals)}"
-                chunks: List[bytes] = []
-                total = 0
+                    return b"", 501, f"Unsupported Transfer-Encoding: {', '.join(raw_te_vals)}"
+                body_buf = bytearray()
+                chunk_count = 0
                 try:
                     while True:
                         size_line = self.rfile.readline(_MAX_CHUNK_LINE_BYTES)
-                        if not size_line or not size_line.endswith(b"\n"):
-                            raise ValueError("Missing or oversized chunk-size line")
-                        size_str = size_line.split(b";", 1)[0].strip()
+                        if not size_line or not size_line.endswith(b"\r\n"):
+                            raise ValueError("Missing CRLF or oversized chunk-size line")
+                        size_str = size_line[:-2].split(b";", 1)[0].strip()
+                        if not _HEX_CHUNK_SIZE_RE.fullmatch(size_str):
+                            raise ValueError("Invalid hex chunk size")
                         chunk_size = int(size_str, 16)
-                        if chunk_size < 0:
-                            raise ValueError("Negative chunk size")
                         if chunk_size == 0:
                             trailer_lines = 0
                             trailer_bytes = 0
                             while True:
                                 trailer = self.rfile.readline(_MAX_CHUNK_LINE_BYTES)
-                                if not trailer or not trailer.endswith(b"\n"):
+                                if not trailer or not trailer.endswith(b"\r\n"):
                                     raise ValueError("Unterminated or oversized chunk trailer")
-                                if trailer in (b"\r\n", b"\n"):
+                                if trailer == b"\r\n":
                                     break
+                                if b":" not in trailer:
+                                    raise ValueError("Malformed chunk trailer field")
                                 trailer_lines += 1
                                 trailer_bytes += len(trailer)
                                 if trailer_lines > _MAX_CHUNK_TRAILER_LINES or trailer_bytes > _MAX_CHUNK_TRAILER_BYTES:
                                     raise ValueError("Chunk trailer limit exceeded")
                             break
-                        total += chunk_size
-                        if total > _MAX_REQUEST_BODY_BYTES:
+                        chunk_count += 1
+                        if chunk_count > _MAX_CHUNK_COUNT:
+                            self.close_connection = True
+                            return b"", 413, "Too many HTTP chunks"
+                        if len(body_buf) + chunk_size > _MAX_REQUEST_BODY_BYTES:
                             self.close_connection = True
                             return b"", 413, "Request body too large"
                         data = self.rfile.read(chunk_size)
                         if len(data) != chunk_size:
                             raise ValueError("Incomplete chunk payload")
-                        crlf = self.rfile.readline(4)
-                        if crlf not in (b"\r\n", b"\n"):
-                            raise ValueError("Missing chunk terminator")
-                        chunks.append(data)
+                        crlf = self.rfile.read(2)
+                        if crlf != b"\r\n":
+                            raise ValueError("Missing chunk CRLF terminator")
+                        body_buf.extend(data)
                 except ValueError as exc:
                     self.close_connection = True
                     return b"", 400, f"Malformed chunked request body: {exc}"
-                return b"".join(chunks), None, None
+                return (bytes(body_buf) if body_buf else b"{}"), None, None
 
-            if not cl_vals:
+            if not raw_cl_vals:
                 return b"{}", None, None
             parsed_cls: List[int] = []
-            for raw_cl in cl_vals:
-                for part in raw_cl.split(","):
-                    part = part.strip()
-                    if not part:
-                        continue
-                    try:
-                        val = int(part)
-                        if val < 0:
-                            raise ValueError("Negative Content-Length")
-                        parsed_cls.append(val)
-                    except ValueError as exc:
+            for raw_cl in raw_cl_vals:
+                parts = raw_cl.split(",")
+                if not parts:
+                    self.close_connection = True
+                    return b"", 400, "Invalid empty Content-Length header"
+                for raw_part in parts:
+                    part = raw_part.strip()
+                    if not part or not (part.isascii() and part.isdigit()):
                         self.close_connection = True
-                        return b"", 400, f"Invalid Content-Length: {exc}"
+                        return b"", 400, f"Invalid Content-Length: {raw_part!r}"
+                    parsed_cls.append(int(part))
             if not parsed_cls or len(set(parsed_cls)) > 1:
                 self.close_connection = True
                 return b"", 400, "Conflicting Content-Length headers"
@@ -435,7 +431,6 @@ def make_handler(
             suite_hdr: str,
             sp_hdr: Optional[str],
             has_client_tools: bool,
-            client_tools_passthrough: bool,
             t0: float,
         ) -> None:
             endpoint = _normalize_chat_url(upstream)
@@ -472,9 +467,6 @@ def make_handler(
                     err_preview = err_bytes.decode("utf-8", errors="replace")[:500]
                     self._send_json(502, {"error": f"HTTP {exc.code} from {endpoint}: {err_preview}"})
                 return
-            except UpstreamHttpError as exc:
-                self._send_raw(exc.status, exc.content_type, exc.body, retry_after=exc.retry_after)
-                return
             except Exception as exc:
                 self._send_json(502, {"error": str(exc)})
                 return
@@ -492,7 +484,10 @@ def make_handler(
             stream_errors = 0
 
             try:
-                ct = up_resp.headers.get("Content-Type") or "text/event-stream; charset=utf-8"
+                ct = _sanitize_header_value(
+                    up_resp.headers.get("Content-Type"),
+                    "text/event-stream; charset=utf-8",
+                )
                 self.close_connection = True
                 try:
                     self.send_response(up_resp.status)
@@ -566,8 +561,9 @@ def make_handler(
                 except Exception:
                     pass
                 lat_s = round(time.perf_counter() - t0, 4)
-                content = "".join(content_parts)
-                rc = "".join(rc_parts)
+                rc, content = _split_think(
+                    {"content": "".join(content_parts), "reasoning_content": "".join(rc_parts)}
+                )
                 rc_clean = re.sub(r"<[a-z]+_out\b[^>]*>.*?</[a-z]+_out>", "", rc, flags=re.DOTALL)
                 coproc_tags = re.findall(
                     r"<(kb|math|verify|lua|sym|text|music|cas|store|recall)>.*?</\1>",
@@ -582,7 +578,6 @@ def make_handler(
                         "suite": suite_hdr,
                         "mounted_skillpacks": sp_hdr or "",
                         "has_client_tools": has_client_tools,
-                        "client_tools_passthrough": client_tools_passthrough,
                         "stream": True,
                         "lat_s": lat_s,
                         "tool_exec_s": 0.0,
@@ -709,7 +704,7 @@ def make_handler(
                     self._send_json(err_code, {"error": err_msg or "Bad request"})
                     return
                 try:
-                    body = json.loads(raw_body.decode("utf-8"))
+                    body = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_json_constant)
                     if not isinstance(body, dict):
                         raise ValueError("Request body must be a JSON object")
                     with log_lock:
@@ -728,7 +723,7 @@ def make_handler(
                 self._send_json(err_code, {"error": err_msg or "Bad request"})
                 return
             try:
-                req_json = json.loads(raw_body.decode("utf-8"))
+                req_json = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_json_constant)
                 if not isinstance(req_json, dict):
                     raise ValueError("Request body must be a JSON object")
             except Exception as exc:
@@ -750,25 +745,32 @@ def make_handler(
                 raw_messages = req_json.get("messages")
                 if raw_messages is None:
                     messages: List[Dict[str, Any]] = []
-                elif isinstance(raw_messages, list):
+                elif isinstance(raw_messages, list) and all(isinstance(m, dict) for m in raw_messages):
                     messages = raw_messages
                 else:
-                    raise ValueError("messages must be a list")
+                    raise ValueError("messages must be a list of objects")
 
                 raw_tools = req_json.get("tools")
-                if raw_tools is not None and not isinstance(raw_tools, list):
-                    raise ValueError("tools must be a list or null")
+                if raw_tools is not None and not (
+                    isinstance(raw_tools, list) and all(isinstance(t, dict) for t in raw_tools)
+                ):
+                    raise ValueError("tools must be a list of objects or null")
 
                 raw_functions = req_json.get("functions")
-                if raw_functions is not None and not isinstance(raw_functions, list):
-                    raise ValueError("functions must be a list or null")
+                if raw_functions is not None and not (
+                    isinstance(raw_functions, list) and all(isinstance(fn, dict) for fn in raw_functions)
+                ):
+                    raise ValueError("functions must be a list of objects or null")
 
                 raw_stream = req_json.get("stream")
                 if raw_stream is not None and not isinstance(raw_stream, bool):
                     raise ValueError("stream must be a boolean or null")
                 is_stream = bool(raw_stream)
 
-                model = req_json.get("model") or "default"
+                raw_model = req_json.get("model")
+                if raw_model is not None and not isinstance(raw_model, str):
+                    raise ValueError("model must be a string or null")
+                model = raw_model or "default"
                 temperature = _parse_optional_float(req_json.get("temperature"), "temperature")
                 raw_max_tokens = req_json.get("max_tokens")
                 if raw_max_tokens is None and req_json.get("max_completion_tokens") is not None:
@@ -780,27 +782,23 @@ def make_handler(
 
             client_tools = raw_tools or None
             tool_choice = req_json.get("tool_choice")
-            has_legacy_functions = bool(raw_functions)
-            has_non_omni_tools = _has_non_omni_client_tools(req_json)
-            has_any_client_tools = bool(client_tools) or has_legacy_functions
-            # Any non-empty legacy `functions` also passes through transparently so `functions`/`function_call`
-            # are never silently dropped by the modern `tools` loop.
-            exclusive_passthrough = (mode != "passthrough") and (
-                (client_tools_exclusive and has_non_omni_tools) or has_legacy_functions
-            )
-            do_passthrough = (mode == "passthrough") or exclusive_passthrough
+            has_any_client_tools = bool(client_tools) or bool(raw_functions)
 
             t0 = time.perf_counter()
 
-            if do_passthrough:
+            if mode == "passthrough":
+                forward_json = dict(req_json)
+                if not forward_json.get("model"):
+                    forward_json["model"] = model
+                if forward_json.get("messages") is None:
+                    forward_json["messages"] = messages
                 if is_stream:
                     self._stream_passthrough(
-                        req_json=req_json,
+                        req_json=forward_json,
                         extra_headers=extra_headers,
                         suite_hdr=suite_hdr,
                         sp_hdr=sp_hdr,
                         has_client_tools=has_any_client_tools,
-                        client_tools_passthrough=exclusive_passthrough,
                         t0=t0,
                     )
                     return
@@ -808,7 +806,7 @@ def make_handler(
                 try:
                     resp = _post_raw_json(
                         upstream,
-                        req_json,
+                        forward_json,
                         timeout_s=timeout_s,
                         extra_headers=extra_headers or None,
                     )
@@ -844,7 +842,6 @@ def make_handler(
                         "suite": suite_hdr,
                         "mounted_skillpacks": sp_hdr or "",
                         "has_client_tools": has_any_client_tools,
-                        "client_tools_passthrough": exclusive_passthrough,
                         "stream": False,
                         "lat_s": lat_s,
                         "tool_exec_s": 0.0,
@@ -911,10 +908,8 @@ def make_handler(
                     backend=backend,
                     client_tools=client_tools,
                     yield_on_client_tools=True,
-                    client_tools_exclusive=False,
                     domain_overrides=domain_overrides,
                     max_tool_rounds=max_tool_rounds,
-                    final_answer_reserve_tokens=eff_reserve_cfg,
                     temperature=temperature,
                     max_tokens=max_tokens,
                     timeout=timeout_s,
@@ -957,7 +952,6 @@ def make_handler(
                     "suite": suite_hdr,
                     "mounted_skillpacks": sp_hdr or "",
                     "has_client_tools": has_any_client_tools,
-                    "client_tools_passthrough": False,
                     "stream": is_stream,
                     "lat_s": res["lat_s"],
                     "tool_exec_s": res["tool_exec_s"],
@@ -972,8 +966,6 @@ def make_handler(
                     "tool_call_counts": res["tool_call_counts"],
                     "client_tool_calls": len(pending_client),
                     "overridden_omni_tools": res["overridden_omni_tools"],
-                    "budget_synthesis_triggered": res.get("budget_synthesis_triggered", False),
-                    "final_answer_reserve_tokens": res.get("final_answer_reserve_tokens", 0),
                     "schema_est_tokens": (res.get("schema_tokens") or {}).get("est_tokens", 0),
                     "s0_leak": s0_leak,
                     "phantom_xml_leak": phantom_leak,
@@ -1000,8 +992,6 @@ def make_handler(
                 "tool_exec_s": res["tool_exec_s"],
                 "overridden_omni_tools": res["overridden_omni_tools"],
                 "eos_think_recoveries": res.get("eos_think_recoveries", 0),
-                "budget_synthesis_triggered": res.get("budget_synthesis_triggered", False),
-                "final_answer_reserve_tokens": res.get("final_answer_reserve_tokens", 0),
                 "prior_think_dropped": res.get("prior_think_dropped", False),
                 "error_count": res["error_count"],
             }
@@ -1078,32 +1068,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--arm", default="unknown")
     ap.add_argument("--suite", default="")
     ap.add_argument("--workers", type=int, default=8)
-    ap.add_argument(
-        "--max-tool-rounds",
-        type=int,
-        default=8,
-        help="Maximum built-in omni_* tool rounds per request (0 disables omni_* tools; default: 8).",
-    )
-    ap.add_argument(
-        "--final-answer-reserve-tokens",
-        type=int,
-        default=DEFAULT_FINAL_ANSWER_RESERVE_TOKENS,
-        help=(
-            "Minimum remaining completion token budget required before dispatching another "
-            "omni_* tool round; when remaining < reserve, omni_* tools are stripped for "
-            "final-answer synthesis (default: 4096; 0 disables)."
-        ),
-    )
-    ap.add_argument(
-        "--client-tools-exclusive",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help=(
-            "Perform pure transparent pass-through (no omni_* schemas, no omni_5 system "
-            "contract, no tool interception) whenever incoming requests declare any "
-            "non-omni_* tool in tools/functions (default: enabled)."
-        ),
-    )
+    ap.add_argument("--max-tool-rounds", type=int, default=8)
     ap.add_argument("--timeout", type=float, default=600.0)
     ap.add_argument("--cli-bin", default=str(DEFAULT_CLI_BIN))
     ap.add_argument("--kb-path", default=str(DEFAULT_KB_PATH))
@@ -1136,8 +1101,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     ap = build_arg_parser()
     args = ap.parse_args(argv)
-    if args.final_answer_reserve_tokens < 0:
-        ap.error("--final-answer-reserve-tokens must be >= 0")
 
     eff_kb_enabled = parse_kb_enabled(args.no_kb)
     pool: Optional[BackendPool] = None
@@ -1166,14 +1129,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         drop_prior_think=args.drop_prior_think,
         max_model_len=args.max_model_len,
         kb_enabled=eff_kb_enabled,
-        final_answer_reserve_tokens=args.final_answer_reserve_tokens,
-        client_tools_exclusive=args.client_tools_exclusive,
     )
     httpd = ThreadingHTTPServer((args.host, args.port), handler)
     print(
         f"[omni_tool_proxy] listening on http://{args.host}:{args.port} -> {args.upstream} "
-        f"(mode={args.mode}, arm={args.arm}, workers={args.workers}, "
-        f"reserve={args.final_answer_reserve_tokens}, client_tools_exclusive={args.client_tools_exclusive})",
+        f"(mode={args.mode}, arm={args.arm}, workers={args.workers})",
         flush=True,
     )
     try:

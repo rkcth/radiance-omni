@@ -74,7 +74,7 @@ command = "radiance-coproc-mcp"
 ```bash
 radiance-omni-proxy --upstream http://127.0.0.1:8000 --port 8003
 ```
-Supports `--mode omni_5|omni_5_scoped_v3|omni_6|passthrough`, `--final-answer-reserve-tokens N` (default `4096`), `--client-tools-exclusive` / `--no-client-tools-exclusive` (default: enabled — transparent pass-through whenever any non-`omni_*` client tool is declared), `--no-kb`, `--enable-packs`, `--disable-packs`, `--drop-prior-think auto|always|never`, `--max-model-len N`, and both streaming (`stream: true` — live SSE relay on passthrough/client-tools, buffered tool-loop SSE on multi-round `omni_*`) and non-streaming responses.
+Supports `--mode omni_5|omni_5_scoped_v3|omni_6|passthrough`, `--no-kb`, `--enable-packs`, `--disable-packs`, `--drop-prior-think auto|always|never`, `--max-model-len N`, and both streaming (`stream: true` — live SSE relay in `passthrough` mode, buffered tool-loop SSE on multi-round `omni_*`) and non-streaming responses.
 
 ---
 

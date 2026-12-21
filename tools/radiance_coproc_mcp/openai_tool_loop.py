@@ -73,7 +73,6 @@ else:
     )
 
 __all__ = [
-    "DEFAULT_FINAL_ANSWER_RESERVE_TOKENS",
     "DOMAIN_TO_OMNI_TOOLS",
     "CORE5_SCOPED_TOOL_NAMES",
     "CORE5_SCOPED_DESCRIPTIONS",
@@ -89,7 +88,6 @@ __all__ = [
     "run_with_omni_tools",
 ]
 
-DEFAULT_FINAL_ANSWER_RESERVE_TOKENS: int = 4096
 _MAX_UPSTREAM_ERROR_BODY_BYTES: int = 1024 * 1024
 
 
@@ -311,50 +309,43 @@ CORE5_SCOPED_V2_DESCRIPTIONS: Dict[str, str] = {
     ),
 }
 
-# Step B (`core5_scoped_v3`): strictly general, real-agentic-safe tool descriptions + ~125-token contract.
+# Step B (`core5_scoped_v3`): strictly general, real-agentic-safe tool descriptions + ~90-token contract.
 CORE5_SCOPED_V3_DESCRIPTIONS: Dict[str, str] = {
     "omni_kb_search": (
         "BM25 search across the offline primary-source reference library (returns doc_id, pack, "
-        "titles, and snippets across technical, scientific, and domain standards/reference manuals). "
-        "Use ONLY when exact external technical specs, API signatures, RFCs, constants, "
-        "standards, or authoritative reference docs are needed. Built-in packs are indexed in "
-        "English — translate non-English queries to English or Latin/scientific terms when "
-        "searching, note country/jurisdiction on law or finance topics, and answer in the "
-        "user's language. Skip for creative writing, editing, emails, resumes, itineraries, "
-        "translation, personal advice, brainstorming, conceptual meta-questions about chat/prompt "
-        "syntax, casual chat, opinions, general history, politics, everyday knowledge, or "
-        "self-contained formatting/text-transformation tasks."
+        "titles, and snippets across technical, scientific, standards, and domain manuals). "
+        "Use for authoritative external specs, API signatures, RFCs, constants, standards, or "
+        "multi-hop docs. Built-in packs are indexed in English — translate non-English queries "
+        "to English or Latin/scientific terms when searching, note country/jurisdiction on law "
+        "or finance topics, and answer in the user's language. Skip for conceptual meta-questions "
+        "about chat/prompt syntax, casual chat, creative writing, opinions, general history, "
+        "politics, everyday knowledge, or self-contained formatting/text-transformation tasks."
     ),
     "omni_kb_get": (
         "Fetch full offline reference doc(s) by exact doc_id (or batch doc_ids up to 6) with "
-        "LINKS neighbor IDs for multi-hop lookup. Use ONLY with doc IDs from omni_kb_search or "
-        "LINKS when exact external specs, APIs, constants, or standards are needed."
+        "LINKS neighbor IDs for multi-hop lookup. Use with doc IDs from omni_kb_search or LINKS "
+        "when authoritative external specs, APIs, constants, or standards are needed."
     ),
     "omni_math": (
         "Exact arbitrary-precision numeric math, units, number theory, and matrix evaluator. "
-        "Use ONLY for non-trivial numerical calculations or unit conversions; skip trivial "
-        "arithmetic, word/character counting, casual chat, or pure writing/formatting prompts."
+        "Use for non-trivial numerical calculations or unit conversions; skip trivial arithmetic "
+        "or casual chat."
     ),
     "omni_sym": (
         "Symbolic algebra/CAS (simplify, expand, diff, integrate, solve, solve_sys, factor). "
-        "Use ONLY for non-trivial symbolic algebra or equation solving; skip trivial arithmetic "
-        "or casual chat."
+        "Use for non-trivial symbolic algebra or equation solving; skip trivial arithmetic or "
+        "casual chat."
     ),
     "omni_lua": (
         "Lua 5.4 sandbox: math, string, table, utf8, bit32, io.write, tohex/fromhex; no "
-        "files/network/os. Use ONLY for non-trivial enumeration, DP, combinatorics, algorithm "
-        "prototyping, or algorithmic verification; never to draft, edit, or check prose or "
-        "formatting. Do NOT call for creative writing or pure formatting/word/letter-count "
-        "style constraints, translation, or ordinary prose."
+        "files/network/os. Use for enumeration, DP, combinatorics, algorithm prototyping, or "
+        "exact programmatic verification; skip trivial arithmetic or ordinary prose. "
+        "Do NOT call for creative writing or pure formatting/word/letter-count style constraints."
     ),
 }
 
 CORE5_SCOPED_V3_SYSTEM_CONTRACT: str = (
     "Tool & response guidelines:\n"
-    "- Skip tools when unnecessary: Answer directly with zero tool calls for pure writing, "
-    "editing, translation, brainstorming, advice, general-knowledge, or formatting/length/"
-    "word-count/letter-count/casing/punctuation requests where no external API docs, code "
-    "verification, or non-trivial computation is needed.\n"
     "- Code completeness: Keep code answers thorough and self-contained with all required "
     "headers, imports, declarations, and requested tags—never abbreviate or split off "
     "incomplete usage stubs simply because tools are available.\n"
@@ -465,7 +456,6 @@ def resolve_tool_routing(
     profile: str = "core",
     *,
     yield_on_client_tools: bool = False,
-    client_tools_exclusive: bool = False,
     domain_overrides: Optional[Iterable[str]] = None,
     legacy_mode: bool = False,
     kb_enabled: bool = True,
@@ -474,14 +464,13 @@ def resolve_tool_routing(
 
     Rules:
       1. Client/local tools ALWAYS win on any name clash (case-insensitive).
-      2. When `client_tools_exclusive=True` and `client_tools` is non-empty,
-         ALL `omni_*` tools are omitted so only caller-supplied tools are active.
-      3. Explicit `domain_overrides` (e.g. `["math"]` or `["omni_math"]`) omit
+      2. Explicit `domain_overrides` (e.g. `["math"]` or `["omni_math"]`) omit
          matching `omni_*` tools.
-      4. When `yield_on_client_tools=True` and `client_tools` is non-empty,
+      3. When `yield_on_client_tools=True` and `client_tools` is non-empty,
          overlapping `omni_*` capability classes (e.g., client `bash`/`run_script`
          -> `omni_lua`, `math_factorial` -> `omni_math`) are automatically yielded
-         so the client tool owns that capability cleanly.
+         so the client tool owns that capability cleanly while non-overlapping
+         `omni_*` tools & offline KBs remain active alongside caller tools.
     """
     client_list = [copy.deepcopy(t) for t in (client_tools or ())]
     client_names: List[str] = []
@@ -494,9 +483,7 @@ def resolve_tool_routing(
     suppressed = _expand_domain_overrides(domain_overrides)
     if not kb_enabled:
         suppressed.update(KB_TOOL_NAMES)
-    if client_tools_exclusive and client_list:
-        suppressed.update(TOOL_SPECS.keys())
-    elif yield_on_client_tools and client_list:
+    if yield_on_client_tools and client_list:
         suppressed.update(_infer_yielded_omni_tools(client_list, legacy_mode=legacy_mode))
 
     omni_tools = get_openai_tools(profile)
@@ -528,7 +515,6 @@ def merge_with_client_tools(
     profile: str = "core",
     *,
     yield_on_client_tools: bool = False,
-    client_tools_exclusive: bool = False,
     domain_overrides: Optional[Iterable[str]] = None,
     kb_enabled: bool = True,
 ) -> List[Dict[str, Any]]:
@@ -537,7 +523,6 @@ def merge_with_client_tools(
         client_tools=client_tools,
         profile=profile,
         yield_on_client_tools=yield_on_client_tools,
-        client_tools_exclusive=client_tools_exclusive,
         domain_overrides=domain_overrides,
         kb_enabled=kb_enabled,
     )["tools"]
@@ -648,98 +633,13 @@ def _parse_tool_arguments(raw_args: Any) -> Tuple[Optional[Dict[str, Any]], Opti
 
 
 def _compute_reserve_floor(max_tokens: Optional[int]) -> int:
-    """Legacy dynamic synthesis reserve floor (retained unchanged for backward compatibility)."""
+    """Dynamic synthesis reserve floor: clamp(int(0.22 * max_tokens), 2560, 4096) for >=4K budgets,
+    scaling proportionally for smaller max_tokens requests (e.g. 1536)."""
     if max_tokens is None or max_tokens <= 0:
         return 0
     if max_tokens >= 4096:
         return max(2560, min(4096, int(0.22 * max_tokens)))
     return max(256, min(int(0.22 * max_tokens), int(0.40 * max_tokens)))
-
-
-def _compute_effective_reserve(
-    max_tokens: Optional[int],
-    final_answer_reserve_tokens: int = DEFAULT_FINAL_ANSWER_RESERVE_TOKENS,
-) -> int:
-    """Compute effective remaining-token reserve below which new `omni_*` rounds stop.
-
-    - Returns 0 (disabled) when `max_tokens` is None/<=0 or `final_answer_reserve_tokens <= 0`.
-    - For large budgets (`max_tokens >= 2 * reserve`, e.g. 8192/16384 with reserve=4096),
-      enforces exact `final_answer_reserve_tokens`.
-    - For smaller budgets (`max_tokens < 2 * reserve`, including `max_tokens <= reserve` such
-      as 1024/2048/4096), smoothly clamps to `min(reserve, max_tokens // 2)` so round 1 is
-      never falsely blocked and short-budget requests still get tool rounds + synthesis headroom.
-    """
-    if max_tokens is None or max_tokens <= 0 or final_answer_reserve_tokens <= 0:
-        return 0
-    return min(int(final_answer_reserve_tokens), int(max_tokens) // 2)
-
-
-def _safe_nonneg_int(val: Any) -> Optional[int]:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        return max(0, int(val))
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-
-def _estimate_message_completion_tokens(msg: Dict[str, Any]) -> int:
-    """Conservative ceil(utf8_bytes / 4) fallback used when upstream omits
-    `usage.completion_tokens` (or emits placeholder 0 on non-empty output)."""
-    total_bytes = 0
-
-    def _add_field_val(val: Any) -> None:
-        nonlocal total_bytes
-        if isinstance(val, str) and val:
-            total_bytes += len(val.encode("utf-8", errors="replace"))
-        elif isinstance(val, list) and val:
-            try:
-                total_bytes += len(
-                    json.dumps(val, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="replace")
-                )
-            except Exception:
-                total_bytes += len(str(val).encode("utf-8", errors="replace"))
-
-    _add_field_val(msg.get("content"))
-    # Avoid double-counting aliased reasoning fields (`reasoning_content` vs `reasoning`)
-    rc_val = msg.get("reasoning_content")
-    if rc_val:
-        _add_field_val(rc_val)
-    else:
-        _add_field_val(msg.get("reasoning"))
-    tcs = msg.get("tool_calls")
-    if tcs:
-        try:
-            total_bytes += len(
-                json.dumps(tcs, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="replace")
-            )
-        except Exception:
-            total_bytes += len(str(tcs).encode("utf-8", errors="replace"))
-    if total_bytes <= 0:
-        return 0
-    return max(1, (total_bytes + 3) // 4)
-
-
-def _sanitize_synthesis_tool_choice(
-    tool_choice: Optional[Any],
-    remaining_tools: Sequence[Dict[str, Any]],
-    *,
-    disallowed_names_lower: Optional[Set[str]] = None,
-) -> Optional[Any]:
-    """Ensure `tool_choice` stays valid and non-forcing on synthesis turns."""
-    if not remaining_tools:
-        return None
-    if tool_choice is None or tool_choice == "required":
-        return "auto"
-    if isinstance(tool_choice, dict):
-        fn = tool_choice.get("function")
-        target = fn.get("name") if isinstance(fn, dict) else tool_choice.get("name")
-        if isinstance(target, str):
-            t_low = target.strip().lower()
-            remaining_names = {_extract_tool_name(t).lower() for t in remaining_tools}
-            if t_low not in remaining_names or (disallowed_names_lower and t_low in disallowed_names_lower):
-                return "auto"
-    return tool_choice
 
 
 def _canonical_call_key(fn_name: str, parsed_args: Dict[str, Any]) -> str:
@@ -844,10 +744,8 @@ def run_with_omni_tools(
     skillpacks_dir: str | Path = DEFAULT_SKILLPACKS_DIR,
     client_tools: Optional[Sequence[Dict[str, Any]]] = None,
     yield_on_client_tools: bool = False,
-    client_tools_exclusive: bool = False,
     domain_overrides: Optional[Iterable[str]] = None,
     max_tool_rounds: int = 8,
-    final_answer_reserve_tokens: int = DEFAULT_FINAL_ANSWER_RESERVE_TOKENS,
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
     api_key: Optional[str] = None,
@@ -888,15 +786,6 @@ def run_with_omni_tools(
     """
     if max_tool_rounds < 0:
         raise ValueError("max_tool_rounds must be >= 0")
-    if isinstance(final_answer_reserve_tokens, bool) or int(final_answer_reserve_tokens) < 0:
-        raise ValueError("final_answer_reserve_tokens must be a non-negative integer")
-    final_answer_reserve_tokens = int(final_answer_reserve_tokens)
-    if max_tokens is not None:
-        if isinstance(max_tokens, bool):
-            raise ValueError("max_tokens must be a positive integer or None")
-        max_tokens = int(max_tokens)
-        if max_tokens <= 0:
-            raise ValueError("max_tokens must be > 0 or None")
     drop_mode = _normalize_drop_prior_think(drop_prior_think)
 
     if kb_enabled is None:
@@ -908,7 +797,6 @@ def run_with_omni_tools(
         client_tools=client_tools,
         profile=profile,
         yield_on_client_tools=yield_on_client_tools,
-        client_tools_exclusive=client_tools_exclusive,
         domain_overrides=domain_overrides,
         legacy_mode=legacy_loop_compat,
         kb_enabled=eff_kb_enabled,
@@ -917,13 +805,6 @@ def run_with_omni_tools(
     active_omni_names: Set[str] = routing["active_omni_names"]
     client_names_lower: Set[str] = routing["client_tool_names_lower"]
     overridden_omni_names: Set[str] = routing["overridden_omni_names"]
-
-    # When max_tool_rounds == 0, disable built-in omni_* tool dispatch up front so callers
-    # do not pay schema prefill or a wasted synthetic-rejection turn.
-    if max_tool_rounds == 0 and active_omni_names:
-        merged_tools = [t for t in merged_tools if _extract_tool_name(t) not in active_omni_names]
-        overridden_omni_names = overridden_omni_names | set(active_omni_names)
-        active_omni_names = set()
 
     owns_backend = backend is None
     if owns_backend:
@@ -965,7 +846,6 @@ def run_with_omni_tools(
     prompt_tokens = 0
     cached_prompt_tokens = 0
     completion_tokens = 0
-    budget_used_tokens = 0
     total_tokens = 0
     rounds = 0
     tool_rounds = 0
@@ -974,22 +854,14 @@ def run_with_omni_tools(
     finish_reason = "stop"
     pending_client_tool_calls: List[Dict[str, Any]] = []
 
-    effective_reserve = (
-        0 if legacy_loop_compat else _compute_effective_reserve(max_tokens, final_answer_reserve_tokens)
-    )
-    low_watermark = int(1.6 * effective_reserve) if effective_reserve > 0 else 0
-    synthesis_tools: List[Dict[str, Any]] = [
-        t for t in merged_tools if _extract_tool_name(t) not in active_omni_names
-    ]
+    reserve_floor = 0 if legacy_loop_compat else _compute_reserve_floor(max_tokens)
+    low_watermark = int(1.6 * reserve_floor) if reserve_floor > 0 else 0
     synthesis_mode = False
-    budget_synthesis = False
-    budget_synthesis_triggered = False
     call_memo: Dict[str, Tuple[str, bool]] = {}
     consec_err_by_tool: Dict[str, int] = {}
 
     def _invoke_model(
         cur_messages: List[Dict[str, Any]],
-        cur_tools: List[Dict[str, Any]],
         cur_max_tokens: Optional[int],
         cur_tool_choice: Optional[Any],
         cur_extra_body: Optional[Dict[str, Any]],
@@ -998,7 +870,7 @@ def run_with_omni_tools(
             try:
                 return completion_fn(
                     messages=cur_messages,
-                    tools=cur_tools,
+                    tools=merged_tools,
                     tool_choice=cur_tool_choice,
                     model=model,
                     temperature=temperature,
@@ -1008,7 +880,7 @@ def run_with_omni_tools(
             except TypeError:
                 return completion_fn(
                     messages=cur_messages,
-                    tools=cur_tools,
+                    tools=merged_tools,
                     model=model,
                     temperature=temperature,
                     max_tokens=cur_max_tokens,
@@ -1017,7 +889,7 @@ def run_with_omni_tools(
             base_url=base_url,
             model=model,
             messages=cur_messages,
-            tools=cur_tools,
+            tools=merged_tools,
             tool_choice=cur_tool_choice,
             api_key=api_key,
             temperature=temperature,
@@ -1032,52 +904,40 @@ def run_with_omni_tools(
             cur_max_tokens = max_tokens
             rem_tokens: Optional[int] = None
             if max_tokens is not None:
-                rem_tokens = int(max_tokens) - budget_used_tokens
+                rem_tokens = int(max_tokens) - completion_tokens
                 if rem_tokens <= 0:
                     finish_reason = "length"
                     break
-                if (
-                    not legacy_loop_compat
-                    and not budget_synthesis
-                    and effective_reserve > 0
-                    and active_omni_names
-                    and rem_tokens < effective_reserve
-                ):
-                    budget_synthesis = True
-                    synthesis_mode = True
-                    budget_synthesis_triggered = True
-                cur_max_tokens = rem_tokens
+                if legacy_loop_compat:
+                    cur_max_tokens = rem_tokens
+                else:
+                    if not synthesis_mode and reserve_floor > 0 and rem_tokens <= reserve_floor:
+                        synthesis_mode = True
+                    if synthesis_mode or reserve_floor <= 0 or not active_omni_names:
+                        cur_max_tokens = rem_tokens
+                    else:
+                        # Per-turn tool-capable admission cap preserves `reserve_floor` for synthesis
+                        cur_max_tokens = max(1, rem_tokens - reserve_floor)
 
             cur_extra_body = dict(extra_body) if extra_body else None
 
-            if budget_synthesis:
-                # Strip all built-in omni_* tool schemas so upstream performs a clean final synthesis turn.
-                cur_tools = synthesis_tools
-                cur_tool_choice = _sanitize_synthesis_tool_choice(tool_choice, cur_tools)
+            if legacy_loop_compat:
+                cur_tool_choice = tool_choice
+                if (
+                    max_tool_rounds > 0
+                    and tool_rounds >= max_tool_rounds
+                    and not client_names_lower
+                    and tool_choice is None
+                ):
+                    cur_tool_choice = "none"
             else:
-                cur_tools = merged_tools
-                if legacy_loop_compat:
-                    cur_tool_choice = tool_choice
-                    if (
-                        tool_rounds >= max_tool_rounds
-                        and not client_names_lower
-                        and tool_choice is None
-                    ):
-                        cur_tool_choice = "none"
-                elif synthesis_mode:
-                    cur_tool_choice = _sanitize_synthesis_tool_choice(
-                        tool_choice,
-                        cur_tools,
-                        disallowed_names_lower={n.lower() for n in active_omni_names},
-                    )
-                else:
-                    cur_tool_choice = tool_choice if tool_choice is not None else ("auto" if cur_tools else None)
-
-            if not legacy_loop_compat and synthesis_mode and terminal_tool_logit_bias and not client_names_lower:
-                cur_extra_body = dict(cur_extra_body or {})
-                lb = dict(cur_extra_body.get("logit_bias") or {})
-                lb.update(terminal_tool_logit_bias)
-                cur_extra_body["logit_bias"] = lb
+                # Freeze `tools` + `tool_choice="auto"` byte-identically across all turns
+                cur_tool_choice = tool_choice if tool_choice is not None else ("auto" if merged_tools else None)
+                if synthesis_mode and terminal_tool_logit_bias and not client_names_lower:
+                    cur_extra_body = dict(cur_extra_body or {})
+                    lb = dict(cur_extra_body.get("logit_bias") or {})
+                    lb.update(terminal_tool_logit_bias)
+                    cur_extra_body["logit_bias"] = lb
 
             send_messages: List[Dict[str, Any]] = transcript
             sent_stripped_this_turn = False
@@ -1088,7 +948,7 @@ def run_with_omni_tools(
                     if last_prompt_tokens > 0:
                         est_ptok = last_prompt_tokens + max(0, cur_chars - last_sent_chars) // 3
                     else:
-                        schema_est = int((estimate_schema_tokens(cur_tools) or {}).get("est_tokens") or 0)
+                        schema_est = int((estimate_schema_tokens(merged_tools) or {}).get("est_tokens") or 0)
                         est_ptok = cur_chars // 3 + schema_est
                     if est_ptok + int(cur_max_tokens or 0) >= int(0.85 * max_model_len):
                         should_strip = True
@@ -1104,7 +964,7 @@ def run_with_omni_tools(
                         sent_stripped_this_turn = True
 
             try:
-                resp = _invoke_model(send_messages, cur_tools, cur_max_tokens, cur_tool_choice, cur_extra_body)
+                resp = _invoke_model(send_messages, cur_max_tokens, cur_tool_choice, cur_extra_body)
             except RuntimeError as exc:
                 if (
                     not legacy_loop_compat
@@ -1119,9 +979,7 @@ def run_with_omni_tools(
                         prior_think_strip_all = True
                         prior_think_chars_stripped = max(prior_think_chars_stripped, retry_chars)
                         send_messages = retry_msgs
-                        resp = _invoke_model(
-                            send_messages, cur_tools, cur_max_tokens, cur_tool_choice, cur_extra_body
-                        )
+                        resp = _invoke_model(send_messages, cur_max_tokens, cur_tool_choice, cur_extra_body)
                     else:
                         raise
                 else:
@@ -1129,42 +987,27 @@ def run_with_omni_tools(
             rounds += 1
             raw_responses.append(resp)
 
-            choices = resp.get("choices") or []
-            choice = choices[0] if choices else {}
-            msg = choice.get("message") or {}
-
-            usage = resp.get("usage")
-            usage_dict = usage if isinstance(usage, dict) else {}
-            ptok = _safe_nonneg_int(usage_dict.get("prompt_tokens")) or 0
-            parsed_ctok = _safe_nonneg_int(usage_dict.get("completion_tokens"))
-            est_ctok = _estimate_message_completion_tokens(msg)
-            if parsed_ctok is not None:
-                ctok = parsed_ctok
-                # Guard against placeholder completion_tokens=0 on non-empty outputs
-                turn_budget_tokens = ctok if (ctok > 0 or est_ctok == 0) else est_ctok
-            else:
-                ctok = 0
-                turn_budget_tokens = est_ctok
-            pdet = usage_dict.get("prompt_tokens_details")
-            pdet_dict = pdet if isinstance(pdet, dict) else {}
-            cached_ptok = _safe_nonneg_int(pdet_dict.get("cached_tokens"))
-            if cached_ptok is None:
-                cached_ptok = _safe_nonneg_int(usage_dict.get("cached_tokens")) or 0
+            usage = resp.get("usage") or {}
+            ptok = int(usage.get("prompt_tokens") or 0)
+            ctok = int(usage.get("completion_tokens") or 0)
+            pdet = usage.get("prompt_tokens_details") or {}
+            cached_ptok = int(pdet.get("cached_tokens") or usage.get("cached_tokens") or 0)
             if ptok > 0:
                 last_prompt_tokens = ptok
                 last_sent_chars = _messages_char_len(send_messages)
             prompt_tokens += ptok
             cached_prompt_tokens += cached_ptok
             completion_tokens += ctok
-            budget_used_tokens += turn_budget_tokens
-            parsed_total = _safe_nonneg_int(usage_dict.get("total_tokens"))
-            total_tokens += parsed_total if parsed_total is not None else (ptok + ctok)
+            total_tokens += int(usage.get("total_tokens") or (ptok + ctok))
 
+            choices = resp.get("choices") or []
             if not choices:
                 finish_reason = "empty_choices"
                 error_count += 1
                 break
 
+            choice = choices[0]
+            msg = choice.get("message") or {}
             finish_reason = str(choice.get("finish_reason") or "stop")
             final_content = msg.get("content")
             rc = msg.get("reasoning_content")
@@ -1182,6 +1025,26 @@ def run_with_omni_tools(
                 assistant_msg["tool_calls"] = copy.deepcopy(tool_calls)
             transcript.append(assistant_msg)
 
+            # If a tool-capable turn hit its admission cap (`finish_reason == "length"`) with
+            # reserve_floor still remaining, transition cleanly to synthesis_mode!
+            if (
+                not legacy_loop_compat
+                and not tool_calls
+                and not synthesis_mode
+                and finish_reason == "length"
+                and max_tokens is not None
+                and (int(max_tokens) - completion_tokens) > 0
+                and not (final_content or "").strip()
+            ):
+                synthesis_mode = True
+                transcript.append(
+                    {
+                        "role": "user",
+                        "content": "[status: reasoning cap reached; provide your complete final answer directly now without calling tools]",
+                    }
+                )
+                continue
+
             # Universal empty-content EOS-in-<think> recovery: when a reasoning model returns
             # finish_reason == "stop" with empty visible content and no tool calls after emitting
             # reasoning, perform ONE clean continuation turn so vis=0 answers are rescued cleanly.
@@ -1191,7 +1054,7 @@ def run_with_omni_tools(
                 and finish_reason == "stop"
                 and eos_think_recoveries < 1
                 and _has_empty_visible_with_reasoning(final_content, rc)
-                and (max_tokens is None or (int(max_tokens) - budget_used_tokens) > 0)
+                and (max_tokens is None or (int(max_tokens) - completion_tokens) > 0)
             ):
                 eos_think_recoveries += 1
                 synthesis_mode = True
@@ -1217,56 +1080,30 @@ def run_with_omni_tools(
                 else:
                     caller_calls.append(tc)
 
-            rem_after = (int(max_tokens) - budget_used_tokens) if max_tokens is not None else None
-
             if caller_calls:
-                # Execute any co-occurring non-clashing omni_* calls ONLY when tool execution
-                # is still permitted; otherwise attach synthetic closed tool results so
-                # transcript tool_call_ids remain matched.
-                suppress_mixed_omni = (
-                    budget_synthesis
-                    or synthesis_mode
-                    or (tool_rounds >= max_tool_rounds)
-                    or (rem_after is not None and rem_after <= 0)
-                )
-                if not suppress_mixed_omni:
-                    for tc in omni_calls:
-                        t_res, is_err, dt, hit_memo = _execute_single_omni_call(
-                            backend,
-                            tc,
-                            active_omni_names,
-                            tool_timeout_s,
-                            call_memo=None if legacy_loop_compat else call_memo,
-                            max_output_bytes=0 if legacy_loop_compat else max_tool_output_bytes,
-                        )
-                        tool_exec_s += dt
-                        fn_name = str((tc.get("function") or {}).get("name") or "")
-                        tool_call_counts[fn_name] += 1
-                        total_tool_calls += 1
-                        if hit_memo:
-                            memo_hits += 1
-                        if is_err:
-                            error_count += 1
-                        transcript.append(t_res)
-                else:
-                    for tc in omni_calls:
-                        tc_id = str(tc.get("id") or "")
-                        fn_name = str((tc.get("function") or {}).get("name") or "")
-                        transcript.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tc_id,
-                                "name": fn_name,
-                                "content": "TOOL_EXECUTION_CLOSED: omni_* tool execution closed for this turn.",
-                            }
-                        )
+                # Execute any co-occurring non-clashing omni_* calls so their tool_call_ids
+                # have matching tool messages, while returning all caller_calls untouched.
+                for tc in omni_calls:
+                    t_res, is_err, dt, hit_memo = _execute_single_omni_call(
+                        backend,
+                        tc,
+                        active_omni_names,
+                        tool_timeout_s,
+                        call_memo=None if legacy_loop_compat else call_memo,
+                        max_output_bytes=0 if legacy_loop_compat else max_tool_output_bytes,
+                    )
+                    tool_exec_s += dt
+                    fn_name = str((tc.get("function") or {}).get("name") or "")
+                    tool_call_counts[fn_name] += 1
+                    total_tool_calls += 1
+                    if hit_memo:
+                        memo_hits += 1
+                    if is_err:
+                        error_count += 1
+                    transcript.append(t_res)
 
                 pending_client_tool_calls = copy.deepcopy(caller_calls)
                 finish_reason = "client_tool_calls"
-                break
-
-            if rem_after is not None and rem_after <= 0:
-                finish_reason = "length"
                 break
 
             if legacy_loop_compat:
@@ -1274,10 +1111,10 @@ def run_with_omni_tools(
                     finish_reason = "max_tool_rounds"
                     break
             else:
-                # Zero-execution synthetic rejection fallback on terminal synthesis / budget-exhausted turn
-                if budget_synthesis or synthesis_mode or (tool_rounds >= max_tool_rounds):
+                # Zero-execution synthetic rejection fallback on terminal synthesis turn
+                if synthesis_mode or (max_tool_rounds > 0 and tool_rounds >= max_tool_rounds):
                     if synthetic_rejects >= 1:
-                        finish_reason = "length" if budget_synthesis else "max_tool_rounds"
+                        finish_reason = "max_tool_rounds"
                         break
                     synthetic_rejects += 1
                     synthesis_mode = True
@@ -1297,13 +1134,14 @@ def run_with_omni_tools(
                         )
                     continue
 
+            rem_after = (int(max_tokens) - completion_tokens) if max_tokens is not None else None
             next_tool_rounds = tool_rounds + 1
-            at_round_cap = next_tool_rounds >= max_tool_rounds
-            at_budget_reserve = (
+            at_round_cap = max_tool_rounds > 0 and next_tool_rounds >= max_tool_rounds
+            at_reserve_floor = (
                 not legacy_loop_compat
                 and rem_after is not None
-                and effective_reserve > 0
-                and rem_after < effective_reserve
+                and reserve_floor > 0
+                and rem_after <= reserve_floor
             )
             at_low_watermark = (
                 not legacy_loop_compat
@@ -1344,17 +1182,9 @@ def run_with_omni_tools(
                     else:
                         consec_err_by_tool[fn_name] = 0
 
-                    # Inject brief synthesis nudge ONLY after tool results were just appended
+                    # Low-watermark-only compact status notice on the last tool output of the turn
                     if idx_tc == len(omni_calls) - 1:
-                        if at_budget_reserve:
-                            budget_synthesis = True
-                            synthesis_mode = True
-                            budget_synthesis_triggered = True
-                            t_res["content"] = (
-                                str(t_res["content"]).rstrip()
-                                + "\n[status: tool phase complete; provide your complete final answer directly now]"
-                            )
-                        elif at_round_cap:
+                        if at_round_cap or at_reserve_floor:
                             synthesis_mode = True
                             t_res["content"] = (
                                 str(t_res["content"]).rstrip()
@@ -1385,7 +1215,6 @@ def run_with_omni_tools(
         "cached_prompt_tokens": cached_prompt_tokens,
         "fresh_prompt_tokens": max(0, prompt_tokens - cached_prompt_tokens),
         "completion_tokens": completion_tokens,
-        "budget_used_tokens": budget_used_tokens,
         "total_tokens": total_tokens,
         "tool_calls_total": total_tool_calls,
         "tool_call_counts": dict(tool_call_counts),
@@ -1393,8 +1222,6 @@ def run_with_omni_tools(
         "memo_hits": memo_hits,
         "synthetic_rejects": synthetic_rejects,
         "eos_think_recoveries": eos_think_recoveries,
-        "budget_synthesis_triggered": budget_synthesis_triggered,
-        "final_answer_reserve_tokens": effective_reserve,
         "prior_think_dropped": prior_think_dropped,
         "prior_think_chars_stripped": prior_think_chars_stripped,
         "pending_client_tool_calls": pending_client_tool_calls,
