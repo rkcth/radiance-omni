@@ -8,7 +8,7 @@
 # CUDA so schema verification (`rad-schemas`, `ops_doc_check.sh`) works on CPU-only hosts too.
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
-  project(libbw LANGUAGES CXX CUDA)
+  project(libbw LANGUAGES C CXX CUDA)
   find_package(radiance REQUIRED)
   rad_plugin_defaults()
   set(RAD_CUDA_FOUND ON)
@@ -19,7 +19,21 @@ set(BW_HOST_SRCS
   bw_rows.cpp
   bw_shapes.cpp
   bw_iqr_layout.cpp
+  bw_ktqi_layout.cpp
 )
+
+set(BW_KTQ_INCLUDES
+  ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqimport/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqimport/common
+  ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqi
+)
+
+set(BW_KTQ_ORACLE_SRCS
+  ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqimport/common/ktq_decode.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqimport/common/ktqi_decode.c
+)
+set_source_files_properties(${BW_KTQ_ORACLE_SRCS} PROPERTIES
+  COMPILE_OPTIONS "-std=c99;-ffp-contract=off;-fno-fast-math")
 
 set(BW_CUDA_SRCS
   bw_norm.cu
@@ -30,6 +44,7 @@ set(BW_CUDA_SRCS
   bw_gemm_q.cu
   bw_gemm_fp4.cu
   bw_iqr.cu
+  bw_ktqi.cu
   bw_quant_act.cu
   bw_fp8_quant.cu
   bw_dflash.cu
@@ -58,7 +73,7 @@ if(RAD_CUDA_FOUND)
   add_library(libbw MODULE ${BW_HOST_SRCS} ${BW_CUDA_SRCS})
   target_link_libraries(libbw PRIVATE radiance::abi CUDA::cudart CUDA::cublasLt)
   target_compile_definitions(libbw PRIVATE RAD_HAVE_CUDA=1)
-  target_include_directories(libbw PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/spechub)
+  target_include_directories(libbw PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/spechub ${BW_KTQ_INCLUDES})
   set_target_properties(libbw PROPERTIES
     PREFIX ""
     OUTPUT_NAME "libbw"
@@ -78,10 +93,10 @@ if(RAD_CUDA_FOUND)
   install(TARGETS libbw LIBRARY DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/kernels)
 
   # Parity selftest comparing libbw directly against libref on live Blackwell hardware.
-  add_executable(bw_selftest bw_selftest.cpp)
+  add_executable(bw_selftest bw_selftest.cpp ${BW_KTQ_ORACLE_SRCS})
   target_link_libraries(bw_selftest PRIVATE radiance::abi CUDA::cudart Threads::Threads ${CMAKE_DL_LIBS})
   target_compile_definitions(bw_selftest PRIVATE RAD_HAVE_CUDA=1)
-  target_include_directories(bw_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/spechub)
+  target_include_directories(bw_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/spechub ${BW_KTQ_INCLUDES})
   set_target_properties(bw_selftest PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
   add_dependencies(bw_selftest libbw)
@@ -95,7 +110,7 @@ else()
   if(RAD_BUILD_TESTS)
     add_library(bw_schema_probe MODULE ${BW_HOST_SRCS} bw_stubs.cpp)
     target_link_libraries(bw_schema_probe PRIVATE radiance::abi)
-    target_include_directories(bw_schema_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/spechub)
+    target_include_directories(bw_schema_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/spechub ${BW_KTQ_INCLUDES})
     file(MAKE_DIRECTORY ${RAD_PLUGIN_OUT}/testkernels/bwprobe)
     set_target_properties(bw_schema_probe PROPERTIES
       PREFIX ""
@@ -104,9 +119,9 @@ else()
 
     # Also build bw_selftest in CPU-only mode so `--cpu-dry-run` validates every libref call,
     # buffer size, and expected-value assertion locally without a GPU.
-    add_executable(bw_selftest bw_selftest.cpp)
+    add_executable(bw_selftest bw_selftest.cpp ${BW_KTQ_ORACLE_SRCS})
     target_link_libraries(bw_selftest PRIVATE radiance::abi Threads::Threads ${CMAKE_DL_LIBS})
-    target_include_directories(bw_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/spechub)
+    target_include_directories(bw_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/spechub ${BW_KTQ_INCLUDES})
     set_target_properties(bw_selftest PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
     add_dependencies(bw_selftest bw_schema_probe libref)

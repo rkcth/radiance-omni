@@ -4,6 +4,7 @@
 - **Branches:**
   - Wave 1: `feat/v301-upstream-wave1-fixes` (branched off `origin/main` @ `2f5d957f`, `v3.0.0`, ABI `50u`)
   - Wave 2: `feat/v301-upstream-wave2-abi52-nemochonk` (branched off Wave 1 @ `c6a58430`, **ABI `52u`**)
+  - EXL3 / KTQ (AMD RDNA4 + NVIDIA Blackwell `sm_120`): `feat/v301-exl3-amd-and-blackwell` (branched off Wave 2 @ `c265c266`, **ABI `52u`**)
 - **Upstream Audited Source:** `StillDeadcode/radiance` `v2.9.0` (`acd90986`) → `v2.11.0` (`127f1647`) + mandatory post-`v2.11.0` `#1501` hotfix
 - **Plugin ABI:** **Bumped `50u → 52u` (`RAD_ABI_VERSION == 52u`)** in Wave 2, strictly append-only across `RadArchProbe` (`200 B`), `RadBatch` (`560 B`), and `RadGeneratorDecl` (`536 B`), preserving 100% of Omni ABI extensions (`sample_logit_bias`, `npack`, `mguard`, `softshield`, `RadControlVector`, `RadFilterBatch`, `RadCpuTail`, `RAD_STATE_DTYPE_SR_BIT`, `rad_batch_out_ids_identity`, `rad_ngram_layer_resolved`) with full Blackwell `libbw` ABI-52 schema/param parity (`rad-schemas`: **392 shared ops, 0 disagree** across `libref`, `libavx`, `spechub`, `libr4d`, `bw_schema_probe`; `bw_selftest --cpu-dry-run`: **299/299 PASS** under Release & ASan+UBSan+LSan).
 - **Preserved Omni Protections:** Omni `0bb2b086` (`hc_role_wait` / `nd_chain <= 64u` in `libr4d/r4d_hc_bf16.hip`) untouched (**0 diff lines**); `--checkpoint-dir`, shipped `data/vectors/`, sparse signed `sample_logit_bias`, `omni-defaults`, `HATS`/`CAST v3`, `npack v1`, `mguard v2`, `coproc`, Omni `depth_greedy_` speculative gating, and cross-request multimodal `EncoderCache` + bidirectional vision prefix-rewind all preserved intact.
@@ -115,7 +116,35 @@
 
 ---
 
-## 3. Upstream Items Intentionally Skipped or Rejected (`DANGER` / Regressions)
+## 3. EXL3 / KTQ Phase 1 Dense MVP — AMD RDNA4 & NVIDIA Blackwell (`sm_120`)
+
+### Upstream Source & Attribution
+
+- **Imported from `keptn42/radiance-ktq` (`ktq-2.11.0-r0.7.2`, commit `c4ce448`)** — Apache-2.0 (`NOTICE` & `LICENSES/NOTICE-radiance-ktq`) + MIT (`LICENSES/MIT-exllamav3.txt`, `LICENSES/MIT-ggml.txt`):
+  - **Original Authors / Attributions:** `keptn42` (`radiance-ktq` plugins, `ktqi` RDNA4 kernels, `gemma4_ktq`, `ktqquant`, `ktqimport`, `ktq_arch`), `Deadcode` (`radiance` core/ABI/architecture), `Hero422` (bit-ring decode / quantization work), `Dylan Johnston` (EXL3/KTQ contributions), `Turboderp` (`ExLlamaV3` quantization & trellis codebook), and `Nunze` (quantization contributions).
+  - Full upstream Apache-2.0 §4(b)/(d) compliance preserved: verbatim `LICENSES/NOTICE-radiance-ktq`, `LICENSES/MIT-exllamav3.txt`, root `NOTICE` updates, and per-file `SPDX-FileCopyrightText` + modification notices on every modified upstream file.
+
+### Inline Omni Additions, Fixes & Blackwell (`sm_120`) Port
+
+- **Part A — AMD RDNA4 (`ktqi.so` + `gemma4_ktq.so` + `ktqquant.so`), Wave 2 ABI-52, Omni HATS/CAST v3+ & `libref` CPU Oracle:**
+  - Integrated `plugin/ktqimport/`, `plugin/ktq_arch/`, `plugin/ktq_tests/`, `plugin/ktqi/`, `plugin/gemma4_ktq/`, and `plugin/ktqquant/` cleanly on **ABI 52** (`RAD_ABI_VERSION == 52u`), removing the superseded `plugin/gemma4_exl3` and `plugin/exl3quant` plugins (preserving `plugin/exl3i` and `plugin/qwen35_exl3`, with configure-time & install-time stale `.so` cleanup).
+  - **Omni HATS/CAST v3+ wiring in `plugin/gemma4_ktq/gemma4_ktq.cpp`:** Mirrored `arch/gemma4/gemma4.cpp` with `HcCastRoute cast_route`, `HcCastAdd cast_add`, `m.b_cast_on`, all 6 fused-junction / sandwich-AQ disable guards extended to `!m.b_proj_on && !m.b_cast_on`, FV-A3 elision guard, and `step()` ordering; verified by non-vacuous tests in `gemma4_ktq_test` and `declare_matrix_gemma4_ktq`.
+  - **CPU Reference Oracle (`libref/ref_ktqi.cpp`):** Implemented `ktqi_dense`, `ktqi_actq`, `ktqi_nt_prep`, and `ktqi_rerank` (registered in `libref/ref_registry.cpp` with `ref_ktqi_rerank` family `"select"` and R16 identity layout/relayout/unrelayout hook `ref.ktqi.rows.r16`), 128-row streaming decode (`std::bad_alloc -> RAD_E_NOMEM`), direct k-major rerank indexing, alignment-safe `std::memcpy` on `RAD_U8` buffers, zero-block `scale = 0.0f`, exact AMD `nt.c` non-lossy `use_a8` dispatch parity, standalone out-of-tree CMake SDK build support, and full `docs/OPS.md` documentation.
+  - **RDNA4 `gfx1201` HIP verification (CPU-only build):** `ktqi.so` (`72M`), `gemma4_ktq.so` (`971K`), `ktqquant.so` (`309K`) built cleanly (`llvm-readelf` / `llvm-objdump`: **571 kernels, 8,592 `v_wmma_` instructions, 0 VGPR/SGPR spills**); `rad-schemas` reports **396 shared ops, 0 disagree** across `libref`, `libavx`, `spechub`, `libr4d`, `ktqi`, and `bw_schema_probe`.
+- **Part B — Clean-Room NVIDIA Blackwell (`libbw`, `sm_120`) Phase 1 Dense MVP (`libbw/bw_ktqi.{h,cu}`, `libbw/bw_ktqi_layout.cpp`):**
+  - Exact `KTQI_IFACE_VERSION 10` schema parity (**0 disagreements** with `ktqi.so` and `libref.so`):
+    - `ktqi_dense`: `bw_ktqi_mad_gemv_kernel<1|2|4|8>` (`a8g128` `dp4a.u32.s32` + deterministic Split-K + `r16` + `row0`/`rec_rows` + stacked `suh1`), `bw_ktqi_mad_imma_kernel<16|64>` (decode-once SMEM + `m16n8k32` IMMA + Split-K), `bw_ktqi_f16_hmma_kernel` (`m16n8k16` FP16 HMMA + Split-K), and `bw_ktqi_splitk_epilogue_kernel` (deterministic Split-K reduce + `FWHT-128` + `svh` + `r16`).
+    - `ktqi_actq`: `bw_ktqi_actq_elem_kernel` & `bw_ktqi_actq_rmsnorm_kernel` (1..6 planes, all 7 fused `pre` modes, sandwich `res`/`xo`/`post`/`scale`/`limit`/`post_eps`, `int8` & `xb`, zero-block `scale = 0.0f`).
+    - `ktqi_nt_prep`: `bw_ktqi_nt_prep_f16_kernel` (single-read multi-`suh` `FWHT-128 -> [planes][K] f16` with exact single-rounding `__double2half((double)v * (double)kKtqiRS)`).
+    - `ktqi_rerank`: `bw_ktqi_rerank_score_kernel` (256-thread exact `ktqi_rerank.h` `cc->tq->rt` `fmaf` order + race-free two-phase cone reduction) + `bw_ktqi_rerank_sort_kernel` (in-place safe deterministic rank sort).
+  - **No-Lossy-Defaults compliance:** Matches AMD `nt.c` dispatch (`mad_gemv_rows` + `T >= 129` IMMA gate; FP16 HMMA below `T = 129` for `a8t`/`a8g256+`).
+  - **Real `nvcc -arch=sm_120` compilation (`nvidia/cuda:12.8.1-devel-ubuntu24.04`, CPU-only):** `0` errors, `0` warnings in `bw_ktqi*`; `ptxas -v` confirms **ALL 28/28 `sm_120` kernels have `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`**.
+  - **Verification (`100%` CPU-only, dual-reviewed & approved by Opus 5.5 + Neon XHigh with `0 P0 / 0 P1`):** `bw_selftest --cpu-dry-run` **349/349 PASS** (including 50 new KTQ cases across all 8 bitrates `0.5..8.0`, Split-K, `GEMV<1/2/4/8>`, poisoned external buffers, zero-blocks, bit-exact `nt_prep`, in-place `rerank`), CTest **21/21 PASS**, ASan+UBSan+LSan **100% PASS (0 leaks)**, standalone out-of-tree `libref` SDK build PASS, `declare_matrix_gemma4_ktq` **14/14 PASS** (36/36 weights KTQ, 0 `gemm_nt`).
+  - **Pre-merge hardware gate:** Before merging to `main`, run `bw_selftest --require-gpu libbw.so libref.so` on NVIDIA Blackwell (`sm_120`) hardware and GPU smoke tests on AMD RDNA4 (`gfx1201`).
+
+---
+
+## 4. Upstream Items Intentionally Skipped or Rejected (`DANGER` / Regressions)
 
 - **Rejected / Skipped:**
   - Upstream `libr4d/r4d_hc_bf16.hip` (`hc_role_wait` / `lds_barrier` — strictly inferior to Omni `0bb2b086`, kept at **0 diff lines**), `R2` (`vram_budget.cpp` / `kv.cpp` 32-token context collapse), `A1`–`A6` (`lds_barrier()` WGP L0 cache bugs, `@Code000` `block_context`/`kv_only_last_chunk`), `#1469` (unfixed QFN mid-depth draft regression), `#1506` (idle prefix reset), and deletions of `--checkpoint-dir` / `data/vectors/`.

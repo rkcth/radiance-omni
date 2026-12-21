@@ -1,0 +1,86 @@
+# ornith-15-122b-ktq-k4-df2.recipe -- Ornith 1.5 122B with a DFlash2 drafter in place of the
+# MTP head, served by qwen35moe_ktq over exllamav3's output level <level>.
+#
+#   python3 -B -I tools/ktq_level_stamp.py <level>        # once, before converting
+#   python3 -B -I tools/ktq_recipe_check.py \
+#       --recipe plugins/ktquant/recipes/ornith-15-122b-ktq-k4-df2.recipe <level> <checkpoint>
+#   rad-convert <checkpoint> --draft-model <dflash2-checkpoint> \
+#       --recipe plugins/ktquant/recipes/ornith-15-122b-ktq-k4-df2.recipe \
+#       --set quantization_config.quant_method=ktq \
+#       -o ornith-15-122b-ktq-k4-df2.rad
+#
+# Ornith 1.5 122B (hidden_size 3072, 48 layers, 256 experts, moe_intermediate_size 1024,
+# shared_expert_intermediate_size 1024, num_attention_heads 32, num_key_value_heads 2,
+# linear_num_key_heads 16, linear_num_value_heads 64). Every quantized trunk and expert projection
+# is a multiple of 128. GDN in_proj_a/b (64 rows) and the vision tower (v.*) stay plain bf16.
+#
+# The DFlash2 drafter's linears use MXFP4 (codes=fp4_e2m1 group=32 scale=e8m0), its draft_head
+# uses 2-bit u2 codes, and ktqi_rerank rescores candidates directly against output.weight at
+# TP1/TP2/TP4 without a separate rerank_head copy.
+
+# -- trunk linears (all dimensions are multiples of 128)
+blk.*.attn_qg.weight             ktqi  src=<level> codebook=mad
+blk.*.attn_k.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_v.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_output.weight         ktqi  src=<level> codebook=mad
+blk.*.ssm_qkv.weight             ktqi  src=<level> codebook=mad
+blk.*.ssm_z.weight               ktqi  src=<level> codebook=mad
+blk.*.ssm_out.weight             ktqi  src=<level> codebook=mad
+
+# -- routed experts (256 experts, moe_intermediate_size 1024)
+blk.*.ffn_gate_up_exps.*.weight  ktqi  src=<level> codebook=mad
+blk.*.ffn_down_exps.*.weight     ktqi  src=<level> codebook=mad
+
+# -- lm_head as ktqi
+output.weight                    ktqi  src=<level> codebook=mad
+
+# -- plain trunk weights and embeddings
+blk.*.attn_norm.weight           cast   dtype=f32
+blk.*.ffn_norm.weight            cast   dtype=f32
+blk.*.ssm_norm.weight            cast   dtype=f32
+blk.*.attn_q_norm.weight         cast   dtype=f32
+blk.*.attn_k_norm.weight         cast   dtype=f32
+blk.*.ssm_conv1d.weight          cast   dtype=bf16
+blk.*.ssm_a_log                  cast   dtype=f32
+blk.*.ssm_dt.bias                cast   dtype=f32
+blk.*.ssm_a.weight               cast   dtype=bf16
+blk.*.ssm_b.weight               cast   dtype=bf16
+blk.*.ffn_gate_inp.weight        cast   dtype=bf16
+blk.*.ffn_gate_up_shexp.weight   cast   dtype=bf16
+blk.*.ffn_down_shexp.weight      cast   dtype=bf16
+blk.*.ffn_gate_shexp.weight      cast   dtype=bf16
+token_embd.weight                cast   dtype=bf16
+output_norm.weight               cast   dtype=f32
+
+# -- DFlash2 drafter linears (MXFP4) and 2-bit draft head
+dflash.fc.weight                 rtn    codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.attn_q.weight       rtn    codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.attn_k.weight       rtn    codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.attn_v.weight       rtn    codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.attn_output.weight  rtn    codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.ffn_gate_up.weight  rtn    codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.ffn_down.weight     rtn    codes=fp4_e2m1 group=32 scale=e8m0
+dflash.draft_head.weight         rtn    codes=u2 zero=u8 group=128 scale=f16 rule=search
+
+# -- the vision tower: the v.* container names of the stock block (<arch/rad_block_vit.h>)
+v.patch.weight                   cast   dtype=bf16
+v.patch.bias                     cast   dtype=bf16
+v.pos.weight                     cast   dtype=bf16
+v.blk.*.norm1.weight             cast   dtype=bf16
+v.blk.*.norm1.bias               cast   dtype=bf16
+v.blk.*.qkv.weight               cast   dtype=bf16
+v.blk.*.qkv.bias                 cast   dtype=bf16
+v.blk.*.proj.weight              cast   dtype=bf16
+v.blk.*.proj.bias                cast   dtype=bf16
+v.blk.*.norm2.weight             cast   dtype=bf16
+v.blk.*.norm2.bias               cast   dtype=bf16
+v.blk.*.fc1.weight               cast   dtype=bf16
+v.blk.*.fc1.bias                 cast   dtype=bf16
+v.blk.*.fc2.weight               cast   dtype=bf16
+v.blk.*.fc2.bias                 cast   dtype=bf16
+v.merger.norm.weight             cast   dtype=bf16
+v.merger.norm.bias               cast   dtype=bf16
+v.merger.fc1.weight              cast   dtype=bf16
+v.merger.fc1.bias                cast   dtype=bf16
+v.merger.fc2.weight              cast   dtype=bf16
+v.merger.fc2.bias                cast   dtype=bf16

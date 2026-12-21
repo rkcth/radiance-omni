@@ -29,6 +29,11 @@
 #include "ref_ops.h"
 #include "rad_host_planes.h"
 #include "rad_abi_layout.h"
+#ifdef REF_HAVE_KTQI
+#include "ktqi_abi.h"
+#include "ktqi_rerank.h"
+#include "ktqi.h"
+#endif
 
 static const RadConstraint cPagedBlock[] = { RAD_CGE("block_size", 1) };
 
@@ -1133,6 +1138,35 @@ SIMPLE("ref_rope_rows", "rope_rows", "attn", "rope under its row-form name", DT_
        "bf16 in, i8 out, f32 scale, bf16 out_bf16", ref_swiglu_clamped_had_quant_i8g),
 };
 
+#ifdef REF_HAVE_KTQI
+/* Kept in a separate table from kKernels so mguard_build_kernel_schema_subset(kKernels, ...)
+ * never breaks when standard ops are appended to kKernels. */
+static const RadKernelInfo kKtqiKernels[] = {
+    { "ref_ktqi_dense", KTQI_OP_NT, "gemm",
+      "KTQ / EXL3 dense linear CPU oracle (f16, a8t, a8g<G>, aq, stacked suh1, row spans, R16)",
+      SHAPE_ANY, "ktqi (rate=, codebook=mad); a f16|bf16; y bf16|f16|f32",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_ktqi_dense, nullptr,
+      ref_ktqi_layout, ref_ktqi_relayout, ref_ktqi_dense_shape, ref_ktqi_unrelayout },
+    { "ref_ktqi_actq", KTQI_OP_ACTQ, "quant",
+      "KTQ / EXL3 multi-plane A8 activation quantiser CPU oracle (all pre stages, sandwich norm, int8/xb)",
+      SHAPE_ANY, "x f16|bf16; s0..s5 f16; out u8",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_ktqi_actq, nullptr, nullptr, nullptr, ref_ktqi_actq_shape },
+    { "ref_ktqi_nt_prep", KTQI_OP_PREP, "quant",
+      "KTQ / EXL3 single-read multi-suh f16 rotation CPU oracle",
+      SHAPE_ANY, "x f16|bf16; s0..s5 f16; out f16",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_ktqi_nt_prep, nullptr, nullptr, nullptr, ref_ktqi_nt_prep_shape },
+    { "ref_ktqi_rerank", KTQI_OP_RERANK, "select",
+      "KTQ / EXL3 logit rerank CPU oracle (candidate-only 128-row Hadamard block decode + sort)",
+      SHAPE_ANY, "ktqi (rate=, codebook=mad); x bf16|f16; idx i32; val, pairs f32",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_ktqi_rerank, nullptr,
+      ref_ktqi_layout, ref_ktqi_relayout, ref_ktqi_rerank_shape, ref_ktqi_unrelayout },
+};
+#endif
+
 /* ================================================================== plugin exports */
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
@@ -1157,19 +1191,41 @@ static const MguardKernelSchemaSubset& plugin_schemas(void) {
     return sub;
 }
 extern "C" int rad_kernel_schema_count(void) {
+#ifdef REF_HAVE_KTQI
+    return plugin_schemas().count + 4;
+#else
     return plugin_schemas().count;
+#endif
 }
 extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
     const MguardKernelSchemaSubset& sub = plugin_schemas();
-    if (i < 0 || i >= sub.count) return nullptr;
-    return sub.items[i];
+    if (i < 0) return nullptr;
+    if (i < sub.count) return sub.items[i];
+#ifdef REF_HAVE_KTQI
+    const int j = i - sub.count;
+    if (j == 0) return ktqi_schema_at(0);
+    if (j == 1) return ktqi_schema_at(1);
+    if (j == 2) return ktqi_prep_schema();
+    if (j == 3) return ktqi_rerank_schema();
+#endif
+    return nullptr;
 }
 extern "C" int rad_kernel_count(void) {
+#ifdef REF_HAVE_KTQI
+    return (int)(sizeof(kKernels) / sizeof(kKernels[0])) + (int)(sizeof(kKtqiKernels) / sizeof(kKtqiKernels[0]));
+#else
     return (int)(sizeof(kKernels) / sizeof(kKernels[0]));
+#endif
 }
 extern "C" const RadKernelInfo* rad_kernel_at(int i) {
+    const int base = (int)(sizeof(kKernels) / sizeof(kKernels[0]));
     if (i < 0 || i >= rad_kernel_count()) return nullptr;
-    return &kKernels[i];
+    if (i < base) return &kKernels[i];
+#ifdef REF_HAVE_KTQI
+    return &kKtqiKernels[i - base];
+#else
+    return nullptr;
+#endif
 }
 /* The rows that join the other ranks (ref_collective.cpp), via RadKernelCollectiveFn; covers the
  * all-gather as well as the all-reduce. */

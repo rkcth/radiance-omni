@@ -521,6 +521,22 @@ REF_OP_DECL(ref_mla_project_kv);
 REF_OP_DECL(ref_rmsnorm_ihc_junction);
 REF_OP_DECL(ref_swiglu_clamped_had_quant_i8g);
 
+#ifdef REF_HAVE_KTQI
+/* Phase 1 Dense KTQ / EXL3 reference ops (ref_ktqi.cpp) */
+REF_OP_DECL(ref_ktqi_dense);
+REF_OP_DECL(ref_ktqi_actq);
+REF_OP_DECL(ref_ktqi_nt_prep);
+REF_OP_DECL(ref_ktqi_rerank);
+int ref_ktqi_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                    const int* sel, const RadTensor* planes, int n_planes, RadLayout* out);
+int ref_ktqi_relayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                      const int* sel, const RadTensor* planes, int n_planes,
+                      void* dst, int64_t dst_bytes);
+int ref_ktqi_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                        const int* sel, const void* src, int64_t src_bytes,
+                        const RadTensor* planes, int n_planes);
+#endif
+
 #undef REF_OP_DECL
 
 }  /* extern "C" */

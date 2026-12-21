@@ -521,20 +521,78 @@ add_subdirectory(arch)
 add_subdirectory(plugin/spechub)
 # glm: GLM-5.3-Flash's own fused kernels, ops only glm5next issues where a library declares them.
 add_subdirectory(plugin/glm)
-# EXL3-V3: exl3i, the gfx1201 kernel library for the trellis linears and token tables (left out
-# without a gfx1201 target; its host tests build either way), exl3quant, the `exl3i` quantiser that
-# imports EXL3-V3 levels, and the architectures qwen35_exl3 and gemma4_exl3. plugin/exl3import is
-# their shared decode and headers, not a plugin. Their tests compile against RADIANCE_INCLUDE_DIR,
-# the include root find_package(radiance) names; in the tree that root is abi/ and the rad_include/
-# that holds arch/common/ as arch/ (arch/CMakeLists.txt).
+# EXL3-V3 & KTQ (keptn42/radiance-ktq, Phase 1 Dense MVP + Gemma 4):
+# - plugin/exl3i & plugin/qwen35_exl3: legacy EXL3-V3 Qwen 3.5 support (preserved).
+# - plugin/ktqimport & plugin/ktq_arch: shared KTQ wire format, C99 oracle (-ffp-contract=off -fno-fast-math),
+#   and architecture helpers.
+# - plugin/ktqi: gfx1201 HIP kernel library (ktqi.so) + host schema probe (ktqi_schema_probe.so) + host tests.
+# - plugin/ktqquant: KTQ/EXL3i/ktq_hpack quantizer importer (supersedes exl3quant, supports both ktqi & exl3i).
+# - plugin/gemma4_ktq: Gemma 4 dense/MoE KTQ+EXL3 architecture plugin with Omni HATS/CAST v3+ wiring
+#   (supersedes gemma4_exl3, claims both (gemma4, ktq) and (gemma4, exl3)).
 set(RADIANCE_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/abi ${CMAKE_BINARY_DIR}/rad_include)
-add_subdirectory(plugin/exl3i)
-add_subdirectory(plugin/exl3quant)
-add_subdirectory(plugin/qwen35_exl3)
-add_subdirectory(plugin/gemma4_exl3)
-add_subdirectory(tools)
+
 if(RAD_BUILD_TESTS)
   enable_testing()
+endif()
+set(KTQ_BUILD_TESTS ${RAD_BUILD_TESTS})
+set(KTQ_OOT_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
+set(KTQ_OOT_HIP OFF)
+set(KTQ_OOT_GFX12_TARGETS "")
+if(RAD_HIP_FOUND)
+  rad_plugin_gpu_targets(KTQ_OOT_GFX12_TARGETS "^gfx12")
+  if(KTQ_OOT_GFX12_TARGETS)
+    set(KTQ_OOT_HIP ON)
+  endif()
+endif()
+
+add_library(ktq_import_headers INTERFACE)
+target_include_directories(ktq_import_headers INTERFACE
+  ${CMAKE_CURRENT_SOURCE_DIR}/plugin/ktqimport/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/plugin/ktqimport/common
+)
+target_link_libraries(ktq_import_headers INTERFACE radiance::abi)
+
+add_library(ktq_import_c OBJECT
+  ${CMAKE_CURRENT_SOURCE_DIR}/plugin/ktqimport/common/ktq_decode.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/plugin/ktqimport/common/ktqi_decode.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/plugin/ktqimport/common/ktq_hpack.c
+)
+set_target_properties(ktq_import_c PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+  C_STANDARD 99
+  C_STANDARD_REQUIRED ON
+)
+target_compile_options(ktq_import_c PRIVATE -ffp-contract=off -fno-fast-math -Wall -Wextra)
+target_link_libraries(ktq_import_c PUBLIC ktq_import_headers)
+
+add_library(ktq_arch_common INTERFACE)
+target_include_directories(ktq_arch_common INTERFACE
+  ${CMAKE_CURRENT_SOURCE_DIR}/plugin/ktq_arch
+  ${RADIANCE_INCLUDE_DIR}
+)
+target_link_libraries(ktq_arch_common INTERFACE ktq_import_headers Threads::Threads)
+
+add_library(ktq_test_headers INTERFACE)
+target_include_directories(ktq_test_headers INTERFACE
+  ${CMAKE_CURRENT_SOURCE_DIR}/plugin/ktq_tests
+  ${RADIANCE_INCLUDE_DIR}
+)
+target_link_libraries(ktq_test_headers INTERFACE radiance::abi)
+
+# Clean up superseded exl3 plugin binaries from existing build trees so they cannot shadow
+# gemma4_ktq.so or ktqquant.so (loader refuses duplicate (gemma4, exl3) / exl3i claims).
+file(REMOVE
+  "${RAD_PLUGIN_OUT}/architectures/gemma4_exl3.so"
+  "${RAD_PLUGIN_OUT}/quantizers/exl3quant.so"
+)
+
+add_subdirectory(plugin/exl3i)
+add_subdirectory(plugin/qwen35_exl3)
+add_subdirectory(plugin/ktqi)
+add_subdirectory(plugin/ktqquant)
+add_subdirectory(plugin/gemma4_ktq)
+add_subdirectory(tools)
+if(RAD_BUILD_TESTS)
   add_subdirectory(tests)
 endif()
 
@@ -603,6 +661,16 @@ install(FILES
 # (d) License and notices. Apache-2.0 and the bundled components' licenses require them to travel
 # with every copy, including images built from the install.
 install(FILES LICENSE NOTICE DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(FILES LICENSES/MIT-exllamav3.txt
+        DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME exllamav3.LICENSE)
+install(FILES LICENSES/NOTICE-radiance-ktq
+        DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME radiance-ktq.NOTICE)
+install(CODE "
+  set(_rad_pref \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}\")
+  file(REMOVE
+    \"\${_rad_pref}/${CMAKE_INSTALL_DATADIR}/radiance/architectures/gemma4_exl3.so\"
+    \"\${_rad_pref}/${CMAKE_INSTALL_DATADIR}/radiance/quantizers/exl3quant.so\")
+")
 install(FILES vendor/llama/LICENSE
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME llama.cpp.LICENSE)
 install(FILES vendor/yyjson/LICENSE

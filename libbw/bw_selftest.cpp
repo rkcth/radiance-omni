@@ -22,6 +22,9 @@
 #include "rad_mtp_block.h"
 #include "rad_mtp_traversal.h"
 #include "bw_iqr.h"
+#include "bw_ktqi.h"
+#include "ktqi_decode.h"
+#include "ktq_decode.h"
 
 #if defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA
 #include <cuda.h>
@@ -10755,6 +10758,802 @@ void test_spechub_ops(const LoadedPlugin& bw, cudaStream_t s) {
     g_rng = saved_rng;
 }
 
+/* ================================================================== EXL3 / KTQ Phase 1 Dense MVP */
+
+void test_ktqi_phase1(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream_t s) {
+    std::printf("\n--- EXL3 / KTQ Phase 1 Dense MVP (ktqi_dense, ktqi_actq, ktqi_nt_prep, ktqi_rerank) ---\n");
+
+    const RadKernelInfo* k_df16 = bw.find_kernel("bw_ktqi_dense_f16");
+    const RadKernelInfo* k_da8  = bw.find_kernel("bw_ktqi_dense_a8");
+    const RadKernelInfo* k_aq   = bw.find_kernel("bw_ktqi_actq");
+    const RadKernelInfo* k_prep = bw.find_kernel("bw_ktqi_nt_prep");
+    const RadKernelInfo* k_rr   = bw.find_kernel("bw_ktqi_rerank");
+    if (!k_df16 || !k_da8 || !k_aq || !k_prep || !k_rr) {
+        fail_msg("ktqi_phase1_registration", "missing one or more bw_ktqi_* kernel rows");
+        return;
+    }
+
+    auto make_f16_vec = [](size_t n, float scale) {
+        std::vector<uint16_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = ktq_half_from_double(static_cast<double>(rand_f32(scale)));
+        return v;
+    };
+    auto make_bf16_vec = [](size_t n, float scale) {
+        std::vector<uint16_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = rad_f32_to_bf16(rand_f32(scale));
+        return v;
+    };
+    auto make_rec_words = [](int64_t rows, int64_t cols, int m) {
+        const size_t n = static_cast<size_t>((rows / 16) * ktqi_row_words(cols, m));
+        std::vector<uint32_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = rand_u32();
+        return v;
+    };
+
+    /* 1. Layout / relayout / unrelayout bit-exact round-trip across all 8 required rates + suh1 + r16 + hostile inputs. */
+    {
+        const int kRates[] = { 8 /*0.5*/, 36 /*2.25*/, 58 /*3.625*/, 64 /*4.0*/,
+                               66 /*4.125*/, 90 /*5.625*/, 96 /*6.0*/, 128 /*8.0*/ };
+        bool all_ok = true;
+        for (int ri = 0; ri < 8; ++ri) {
+            const int m = kRates[ri];
+            char rstr[16];
+            ktqi_rate_str(m, rstr);
+            for (int mode = 0; mode < 3; ++mode) {
+                const int stacked = (mode == 1) ? 1 : 0;
+                const int r16     = (mode == 2) ? 1 : 0;
+                const int64_t N = 256, K = 256;
+                RadEncoding enc{};
+                const int erc = r16 ? ktqi_encoding_make_r16(m, KTQI_CB_MAD, 0, N, K, &enc)
+                                    : ktqi_encoding_make(m, KTQI_CB_MAD, stacked, N, K, &enc);
+                if (erc != RAD_OK) { all_ok = false; continue; }
+
+                std::vector<uint32_t> rec = make_rec_words(N, K, m);
+                RadTensor pl = make_2d(rec.data(), RAD_U32, N / 16, ktqi_row_words(K, m));
+                const int sel = KTQI_PLANE_RECORD;
+                const RadParam ps[] = {
+                    P_I("M", 4), P_I("N", N), P_I("K", K),
+                    P_S("rate", rstr), P_S("codebook", "mad"),
+                    P_S("act", r16 ? "a8g128" : "f16"),
+                };
+                RadLayout lay{};
+                if (k_df16->layout(ps, 6, KTQI_OPD_RECORD, &enc, &sel, &pl, 1, &lay) != RAD_OK) {
+                    all_ok = false; continue;
+                }
+                if (lay.dtype != static_cast<uint32_t>(r16 ? KTQI_DT_TILES_R16 : KTQI_DT_TILES) ||
+                    lay.align != 256 ||
+                    std::strcmp(lay.tag, r16 ? "ktqi.tiles.kmajor.r16" : "ktqi.tiles.kmajor") != 0) {
+                    all_ok = false; continue;
+                }
+                std::vector<uint8_t> packed(static_cast<size_t>(lay.bytes), 0);
+                std::vector<uint32_t> roundtrip(rec.size(), 0);
+                RadTensor pl_rt = make_2d(roundtrip.data(), RAD_U32, N / 16, ktqi_row_words(K, m));
+                if (k_df16->relayout(ps, 6, KTQI_OPD_RECORD, &enc, &sel, &pl, 1, packed.data(), lay.bytes) != RAD_OK ||
+                    k_df16->unrelayout(ps, 6, KTQI_OPD_RECORD, &enc, &sel, packed.data(), lay.bytes, &pl_rt, 1) != RAD_OK ||
+                    rec != roundtrip) {
+                    all_ok = false;
+                }
+            }
+        }
+        /* Hostile boundary inputs on layout/shape/scratch hooks */
+        {
+            RadEncoding bad_enc{};
+            ktqi_encoding_make(64, KTQI_CB_MAD, 0, 128, 128, &bad_enc);
+            RadTensor bad_pl = make_2d(nullptr, RAD_U32, 8, ktqi_row_words(128, 64));
+            const int sel = KTQI_PLANE_RECORD;
+            RadLayout lay{};
+            const RadParam p_odd_k[] = { P_I("M", 1), P_I("N", 128), P_I("K", 100), P_S("rate", "4"), P_S("codebook", "mad") };
+            const RadParam p_bad_r[] = { P_I("M", 1), P_I("N", 128), P_I("K", 128), P_S("rate", "0.3"), P_S("codebook", "mad") };
+            const RadParam p_bad_cb[] = { P_I("M", 1), P_I("N", 128), P_I("K", 128), P_S("rate", "4"), P_S("codebook", "iqr") };
+            const RadParam p_zero_m[] = { P_I("M", 0), P_I("N", 128), P_I("K", 128), P_S("rate", "4"), P_S("codebook", "mad") };
+            if (k_df16->layout(p_odd_k, 5, KTQI_OPD_RECORD, &bad_enc, &sel, &bad_pl, 1, &lay) == RAD_OK) all_ok = false;
+            if (k_df16->layout(p_bad_r, 5, KTQI_OPD_RECORD, &bad_enc, &sel, &bad_pl, 1, &lay) == RAD_OK) all_ok = false;
+            if (k_df16->layout(p_bad_cb, 5, KTQI_OPD_RECORD, &bad_enc, &sel, &bad_pl, 1, &lay) == RAD_OK) all_ok = false;
+            RadArgs bad_a{};
+            bad_a.p = p_zero_m; bad_a.n_p = 5;
+            if (k_df16->scratch(&bad_a) >= 0) all_ok = false;
+            /* Overflow guard on scratch (M=1<<60, K=128 overflows int64 bytes) */
+            const RadParam p_ovf[] = { P_I("M", (1LL << 60)), P_I("N", 128), P_I("K", 128), P_S("rate", "4"), P_S("codebook", "mad") };
+            bad_a.p = p_ovf; bad_a.n_p = 5;
+            if (k_df16->scratch(&bad_a) >= 0) all_ok = false;
+        }
+        report("ktqi_layout_roundtrip_and_guards", KTQI_OP_NT, all_ok, all_ok ? 0.0 : 1.0, 0.0);
+    }
+
+    /* Helper: run one ktqi_dense case against libref AND direct ktqi_decode_rows oracle. */
+    auto run_dense_case = [&](const char* label, const char* kname,
+                              int64_t M, int64_t N, int64_t K, int m, const char* act_str,
+                              bool stacked, bool r16, int64_t row0, int64_t rec_rows,
+                              int int8_verify, uint32_t y_dt, bool check_oracle_f16) {
+        char rstr[16];
+        ktqi_rate_str(m, rstr);
+        std::vector<uint16_t> h_x   = make_bf16_vec(static_cast<size_t>(M * K), 0.75f);
+        std::vector<uint32_t> h_rec = make_rec_words(rec_rows, K, m);
+        std::vector<uint16_t> h_suh = make_f16_vec(static_cast<size_t>(K), 1.0f);
+        std::vector<uint16_t> h_svh = make_f16_vec(static_cast<size_t>(rec_rows), 1.0f);
+        std::vector<uint16_t> h_su1 = stacked ? make_f16_vec(static_cast<size_t>(K), 1.0f) : std::vector<uint16_t>();
+
+        RadEncoding enc{};
+        const int erc = r16 ? ktqi_encoding_make_r16(m, KTQI_CB_MAD, 0, rec_rows, K, &enc)
+                            : ktqi_encoding_make(m, KTQI_CB_MAD, stacked ? 1 : 0, rec_rows, K, &enc);
+        if (erc != RAD_OK) { fail_msg(label, "ktqi_encoding_make failed"); return; }
+
+        std::vector<RadParam> ps = {
+            P_I("M", M), P_I("N", N), P_I("K", K),
+            P_S("rate", rstr), P_S("codebook", "mad"), P_S("act", act_str),
+        };
+        if (int8_verify) ps.push_back(P_I("int8_verify", 1));
+        if (row0 != 0 || rec_rows != N) {
+            ps.push_back(P_I("row0", row0));
+            ps.push_back(P_I("rec_rows", rec_rows));
+        }
+
+        const RadKernelInfo* kw = bw.find_kernel(kname);
+        RadTensor pl_rec = make_2d(h_rec.data(), RAD_U32, rec_rows / 16, ktqi_row_words(K, m));
+        const int sel = KTQI_PLANE_RECORD;
+        RadLayout lay{};
+        if (kw->layout(ps.data(), static_cast<int>(ps.size()), KTQI_OPD_RECORD, &enc, &sel, &pl_rec, 1, &lay) != RAD_OK) {
+            fail_msg(label, "layout failed"); return;
+        }
+        std::vector<uint8_t> h_tiles(static_cast<size_t>(lay.bytes), 0);
+        if (kw->relayout(ps.data(), static_cast<int>(ps.size()), KTQI_OPD_RECORD, &enc, &sel, &pl_rec, 1,
+                         h_tiles.data(), lay.bytes) != RAD_OK) {
+            fail_msg(label, "relayout failed"); return;
+        }
+
+        const size_t y_eb = static_cast<size_t>(rad_dtype_bytes(y_dt, 1));
+        std::vector<uint8_t> y_ref(static_cast<size_t>(M * N) * y_eb, 0);
+        std::vector<uint8_t> y_bw(static_cast<size_t>(M * N) * y_eb, 0);
+
+        RadTensor rt[KTQI_N_OPD] = {};
+        rt[KTQI_OPD_A]      = make_2d(h_x.data(), RAD_BF16, M, K);
+        rt[KTQI_OPD_RECORD] = make_2d(h_tiles.data(), lay.dtype, rec_rows / 16, ktqi_row_words(K, m));
+        rt[KTQI_OPD_SUH]    = make_1d(h_suh.data(), RAD_F16, K);
+        rt[KTQI_OPD_SVH]    = make_1d(h_svh.data(), RAD_F16, rec_rows);
+        if (stacked) rt[KTQI_OPD_SUH1] = make_1d(h_su1.data(), RAD_F16, K);
+        rt[KTQI_OPD_Y]      = make_2d(y_ref.data(), y_dt, M, N);
+
+        RadArgs ra{};
+        ra.t = rt; ra.n_t = KTQI_N_OPD; ra.p = ps.data(); ra.n_p = static_cast<int>(ps.size());
+        if (!launch_ref_ok(ref, KTQI_OP_NT, ra)) { fail_msg(label, "libref failed"); return; }
+
+        /* Cross-check libref f16 against independent C99 ktqi_decode_rows oracle! */
+        double oracle_err = 0.0;
+        if (check_oracle_f16 && !r16 && y_dt == RAD_F32) {
+            KtqiView v{};
+            v.rows = rec_rows; v.cols = K; v.m = m; v.cb = KTQI_CB_MAD;
+            v.record = h_rec.data(); v.suh = h_suh.data();
+            v.suh1 = stacked ? h_su1.data() : nullptr; v.svh = h_svh.data();
+            std::vector<float> W(static_cast<size_t>(N * K));
+            if (ktqi_decode_rows(&v, row0, N, W.data()) != 0) {
+                fail_msg(label, "ktqi_decode_rows oracle failed"); return;
+            }
+            const float* yr = reinterpret_cast<const float*>(y_ref.data());
+            for (int64_t mi = 0; mi < M; ++mi) {
+                for (int64_t ni = 0; ni < N; ++ni) {
+                    double dot = 0.0;
+                    for (int64_t k = 0; k < K; ++k) {
+                        dot += static_cast<double>(rad_bf16_to_f32(h_x[static_cast<size_t>(mi * K + k)])) *
+                               static_cast<double>(W[static_cast<size_t>(ni * K + k)]);
+                    }
+                    const double d = std::fabs(dot - static_cast<double>(yr[mi * N + ni]));
+                    if (d > oracle_err) oracle_err = d;
+                }
+            }
+        }
+
+        const int64_t scr_b = kw->scratch(&ra);
+        if (scr_b < 0) { fail_msg(label, "scratch hook returned < 0"); return; }
+
+        DevBuf d_x(h_x.size() * 2), d_t(h_tiles.size()), d_su(h_suh.size() * 2), d_sv(h_svh.size() * 2);
+        DevBuf d_su1(stacked ? h_su1.size() * 2 : 0), d_y(y_bw.size()), d_scr(static_cast<size_t>(scr_b));
+        if (!d_x.upload(h_x.data()) || !d_t.upload(h_tiles.data()) ||
+            !d_su.upload(h_suh.data()) || !d_sv.upload(h_svh.data()) ||
+            (stacked && !d_su1.upload(h_su1.data()))) {
+            fail_msg(label, "device upload failed"); return;
+        }
+        RadTensor bt[KTQI_N_OPD] = {};
+        bt[KTQI_OPD_A]      = make_2d(d_x.ptr, RAD_BF16, M, K);
+        bt[KTQI_OPD_RECORD] = make_2d(d_t.ptr, lay.dtype, rec_rows / 16, ktqi_row_words(K, m));
+        bt[KTQI_OPD_SUH]    = make_1d(d_su.ptr, RAD_F16, K);
+        bt[KTQI_OPD_SVH]    = make_1d(d_sv.ptr, RAD_F16, rec_rows);
+        if (stacked) bt[KTQI_OPD_SUH1] = make_1d(d_su1.ptr, RAD_F16, K);
+        bt[KTQI_OPD_Y]      = make_2d(d_y.ptr, y_dt, M, N);
+
+        RadArgs ba{};
+        ba.t = bt; ba.n_t = KTQI_N_OPD; ba.p = ps.data(); ba.n_p = static_cast<int>(ps.size());
+        ba.scratch = d_scr.ptr; ba.scratch_bytes = scr_b;
+        if (!launch_bw_ok(bw, kname, ba, s)) { fail_msg(label, "libbw launch failed"); return; }
+
+        if (g_dry_run) {
+            const double tol = check_oracle_f16 ? 5e-2 : 0.0;
+            report(label, KTQI_OP_NT, oracle_err <= tol, oracle_err, tol);
+            return;
+        }
+        if (!d_y.download(y_bw.data())) { fail_msg(label, "download failed"); return; }
+
+        double err = 0.0;
+        const double tol = (y_dt == RAD_F32) ? 2e-2 : 2.0;
+        if (y_dt == RAD_F32) {
+            std::vector<float> a_v(static_cast<size_t>(M * N)), b_v(static_cast<size_t>(M * N));
+            std::memcpy(a_v.data(), y_ref.data(), y_ref.size());
+            std::memcpy(b_v.data(), y_bw.data(), y_bw.size());
+            err = f32_rel_check(a_v, b_v, 2e-2, 1e-2);
+            report(label, KTQI_OP_NT, err <= 1.0, err, 1.0);
+        } else {
+            std::vector<uint16_t> a_v(static_cast<size_t>(M * N)), b_v(static_cast<size_t>(M * N));
+            std::memcpy(a_v.data(), y_ref.data(), y_ref.size());
+            std::memcpy(b_v.data(), y_bw.data(), y_bw.size());
+            if (y_dt == RAD_BF16) {
+                err = bf16_ulp_check(a_v, b_v, 3.0, 2e-2);
+                report(label, KTQI_OP_NT, err <= 1.0, err, 1.0);
+            } else {
+                for (size_t i = 0; i < a_v.size(); ++i) {
+                    const double d = std::fabs(static_cast<double>(ktq_half_to_float(a_v[i])) -
+                                               static_cast<double>(ktq_half_to_float(b_v[i])));
+                    if (d > err) err = d;
+                }
+                report(label, KTQI_OP_NT, err <= tol, err, tol);
+            }
+        }
+    };
+
+    /* 2. ktqi_dense across all 8 required rates (0.5, 2.25, 3.625, 4.0, 4.125, 5.625, 6.0, 8.0). */
+    run_dense_case("ktqi_dense_f16_k0.5",   "bw_ktqi_dense_f16", 2, 128, 256,   8, "f16",    false, false, 0, 128, 0, RAD_F32,  true);
+    run_dense_case("ktqi_dense_f16_k2.25",  "bw_ktqi_dense_f16", 2, 128, 256,  36, "f16",    false, false, 0, 128, 0, RAD_F32,  true);
+    run_dense_case("ktqi_dense_f16_k3.625", "bw_ktqi_dense_f16", 2, 128, 256,  58, "f16",    false, false, 0, 128, 0, RAD_BF16, false);
+    run_dense_case("ktqi_dense_f16_k4.0",   "bw_ktqi_dense_f16", 4, 256, 256,  64, "f16",    true,  false, 0, 256, 0, RAD_F32,  true);
+    run_dense_case("ktqi_dense_f16_k4.125", "bw_ktqi_dense_f16", 2, 128, 256,  66, "f16",    false, true,  0, 128, 0, RAD_F16,  false);
+    run_dense_case("ktqi_dense_f16_k5.625", "bw_ktqi_dense_f16", 2, 128, 256,  90, "f16",    false, false, 128, 256, 0, RAD_BF16, false);
+    run_dense_case("ktqi_dense_f16_k6.0",   "bw_ktqi_dense_f16", 2, 128, 256,  96, "f16",    false, false, 0, 128, 0, RAD_F32,  true);
+    run_dense_case("ktqi_dense_f16_k8.0",   "bw_ktqi_dense_f16", 2, 128, 256, 128, "f16",    false, false, 0, 128, 0, RAD_F32,  true);
+
+    /* 3. ktqi_dense a8g128 across M = 1, 2, 7, 8, 16, 17, 64, 128, 129, 256 + suh1 + r16 + span. */
+    run_dense_case("ktqi_dense_a8_M1_k4.125",   "bw_ktqi_dense_a8",   1, 128, 256, 66, "a8g128", false, false, 0, 128, 0, RAD_BF16, false);
+    run_dense_case("ktqi_dense_a8_M2_suh1",     "bw_ktqi_dense_a8",   2, 256, 256, 64, "a8g128", true,  false, 0, 256, 0, RAD_BF16, false);
+    run_dense_case("ktqi_dense_a8_M7_r16",      "bw_ktqi_dense_a8",   7, 128, 256, 90, "a8g128", false, true,  0, 128, 0, RAD_F32,  false);
+    run_dense_case("ktqi_dense_a8_M8_span",     "bw_ktqi_dense_a8",   8, 128, 256, 58, "a8g128", false, false, 128, 256, 0, RAD_BF16, false);
+    run_dense_case("ktqi_dense_a8_M16_f16fb",   "bw_ktqi_dense_a8",  16, 128, 256, 66, "a8g128", false, false, 0, 128, 0, RAD_BF16, false);
+    run_dense_case("ktqi_dense_a8_M17_i8v",     "bw_ktqi_dense_a8",  17, 128, 256, 66, "a8g128", false, false, 0, 128, 1, RAD_BF16, false);
+    run_dense_case("ktqi_dense_a8_M64_i8v",     "bw_ktqi_dense_a8",  64, 128, 256, 36, "a8g128", false, false, 0, 128, 1, RAD_BF16, false);
+    run_dense_case("ktqi_dense_a8_M128_i8v",    "bw_ktqi_dense_a8", 128, 256, 256, 64, "a8g128", true,  false, 0, 256, 1, RAD_BF16, false);
+    run_dense_case("ktqi_dense_a8_M129_pref",   "bw_ktqi_dense_a8", 129, 128, 256, 66, "a8g128", false, false, 0, 128, 0, RAD_BF16, false);
+    run_dense_case("ktqi_dense_a8_M256_pref",   "bw_ktqi_dense_a8", 256, 128, 256,  8, "a8g128", false, false, 0, 128, 0, RAD_BF16, false);
+
+    /* 3b. Standalone GEMV<1>/<2> (m<=32 -> SK=1 inline epilogue + suh1) & Split-K (K=2048) + a8t / a8g256. */
+    run_dense_case("ktqi_dense_gemv1_sk1_k2.0",  "bw_ktqi_dense_a8",    1, 128,  256, 32, "a8g128", false, false, 0, 128, 0, RAD_BF16, false);
+    run_dense_case("ktqi_dense_gemv2_sk1_suh1",  "bw_ktqi_dense_a8",    2, 256,  256, 32, "a8g128", true,  false, 0, 256, 0, RAD_BF16, false);
+    run_dense_case("ktqi_dense_f16_splitk_M1",   "bw_ktqi_dense_f16",   1, 128, 2048, 66, "f16",    false, false, 0, 128, 0, RAD_F32,  false);
+    run_dense_case("ktqi_dense_a8_splitk_M1",    "bw_ktqi_dense_a8",    1, 128, 2048, 32, "a8g128", false, false, 0, 128, 0, RAD_BF16, false);
+    run_dense_case("ktqi_dense_a8_splitk_M8",    "bw_ktqi_dense_a8",    8, 128, 2048, 66, "a8g128", false, false, 0, 128, 0, RAD_BF16, false);
+    run_dense_case("ktqi_dense_a8_splitk_M64",   "bw_ktqi_dense_a8",   64, 128, 2048, 66, "a8g128", false, false, 0, 128, 1, RAD_BF16, false);
+    run_dense_case("ktqi_dense_a8t_M129",        "bw_ktqi_dense_a8",  129, 128,  256, 66, "a8t",    false, false, 0, 128, 0, RAD_BF16, false);
+    run_dense_case("ktqi_dense_a8g256_M129",     "bw_ktqi_dense_a8",  129, 128,  512, 66, "a8g256", false, false, 0, 128, 0, RAD_BF16, false);
+
+    /* 3c. External AQ consumer parity on ktqi_dense (with poisoned stale `a` per ktqi_abi.h:35):
+     *     covers GEMV<2>/<4>/<8> (SK=1 inline & SK>1 Split-K, stacked suh1, r16, tail M=7, row span),
+     *     IMMA aq_i8 (M=32 i8v), and HMMA aq_f16 (M=4). */
+    {
+        auto run_ext_aq = [&](const char* label, const char* kname,
+                              int64_t M, int64_t N, int64_t K, int mode /*0=xb,1=i8,2=f16*/,
+                              bool stacked, bool r16, int64_t row0, int64_t rec_rows) {
+            const int m = 66;
+            char rstr[16];
+            ktqi_rate_str(m, rstr);
+            std::vector<uint32_t> h_rec = make_rec_words(rec_rows, K, m);
+            std::vector<uint16_t> h_suh = make_f16_vec(static_cast<size_t>(K), 1.0f);
+            std::vector<uint16_t> h_su1 = stacked ? make_f16_vec(static_cast<size_t>(K), 1.0f) : std::vector<uint16_t>();
+            std::vector<uint16_t> h_svh = make_f16_vec(static_cast<size_t>(rec_rows), 1.0f);
+            RadEncoding enc{};
+            if (r16) ktqi_encoding_make_r16(m, KTQI_CB_MAD, 0, rec_rows, K, &enc);
+            else     ktqi_encoding_make(m, KTQI_CB_MAD, stacked ? 1 : 0, rec_rows, K, &enc);
+
+            std::vector<RadParam> ps_lay = {
+                P_I("M", M), P_I("N", N), P_I("K", K),
+                P_S("rate", rstr), P_S("codebook", "mad"), P_S("act", mode == 2 ? "f16" : "a8g128")
+            };
+            if (row0 != 0 || rec_rows != N) {
+                ps_lay.push_back(P_I("row0", row0));
+                ps_lay.push_back(P_I("rec_rows", rec_rows));
+            }
+            RadTensor pl_rec = make_2d(h_rec.data(), RAD_U32, rec_rows / 16, ktqi_row_words(K, m));
+            const int sel = KTQI_PLANE_RECORD;
+            RadLayout lay{};
+            const RadKernelInfo* kw = bw.find_kernel(kname);
+            if (kw->layout(ps_lay.data(), static_cast<int>(ps_lay.size()), KTQI_OPD_RECORD, &enc, &sel, &pl_rec, 1, &lay) != RAD_OK) {
+                fail_msg(label, "layout failed"); return;
+            }
+            std::vector<uint8_t> h_tiles(static_cast<size_t>(lay.bytes), 0);
+            kw->relayout(ps_lay.data(), static_cast<int>(ps_lay.size()), KTQI_OPD_RECORD, &enc, &sel, &pl_rec, 1, h_tiles.data(), lay.bytes);
+
+            std::vector<uint16_t> h_x      = make_bf16_vec(static_cast<size_t>(M * K), 0.75f);
+            std::vector<uint16_t> h_x_zero(static_cast<size_t>(M * K), 0); /* stale `a`: proves `aq` is consumed */
+            std::vector<uint16_t> h_pad    = make_f16_vec(static_cast<size_t>(K), 1.0f);
+            const int mats = stacked ? 2 : 1;
+            const int planes = 1 + mats, plane = 1;
+            const int64_t aq_ld = (mode == 0) ? ktqi_aq_xb_row_bytes(K, planes)
+                                : (mode == 1) ? ((ktqi_aq_row_bytes(K, planes) + 15) & ~15LL)
+                                              : ktqi_prep_row_elems(K, planes);
+            const size_t aq_bytes = static_cast<size_t>(M * aq_ld * (mode == 2 ? 2 : 1));
+            std::vector<uint8_t> h_aq(aq_bytes, 0);
+
+            if (mode == 2) {
+                const RadParam pp[] = { P_I("M", M), P_I("K", K), P_I("planes", planes) };
+                RadTensor pt[KTQI_PREP_N_OPD] = {};
+                pt[KTQI_PREP_X]      = make_2d(h_x.data(), RAD_BF16, M, K);
+                pt[KTQI_PREP_S0 + 0] = make_1d(h_pad.data(), RAD_F16, K);
+                pt[KTQI_PREP_S0 + 1] = make_1d(h_suh.data(), RAD_F16, K);
+                if (stacked) pt[KTQI_PREP_S0 + 2] = make_1d(h_su1.data(), RAD_F16, K);
+                pt[KTQI_PREP_OUT]    = make_2d(h_aq.data(), RAD_F16, M, aq_ld);
+                RadArgs pa{}; pa.t = pt; pa.n_t = KTQI_PREP_N_OPD; pa.p = pp; pa.n_p = 3;
+                if (!launch_ref_ok(ref, KTQI_OP_PREP, pa)) { fail_msg(label, "prep libref failed"); return; }
+            } else {
+                const RadParam pa_p[] = { P_I("M", M), P_I("K", K), P_I("planes", planes),
+                                          P_S("pre", "none"), P_S("form", mode == 0 ? "xb" : "int8") };
+                RadTensor at[KTQI_AQ_N_OPD] = {};
+                at[KTQI_AQ_X]      = make_2d(h_x.data(), RAD_BF16, M, K);
+                at[KTQI_AQ_S0 + 0] = make_1d(h_pad.data(), RAD_F16, K);
+                at[KTQI_AQ_S0 + 1] = make_1d(h_suh.data(), RAD_F16, K);
+                if (stacked) at[KTQI_AQ_S0 + 2] = make_1d(h_su1.data(), RAD_F16, K);
+                at[KTQI_AQ_OUT]    = make_2d(h_aq.data(), RAD_U8, M, aq_ld);
+                RadArgs aa{}; aa.t = at; aa.n_t = KTQI_AQ_N_OPD; aa.p = pa_p; aa.n_p = 5;
+                if (!launch_ref_ok(ref, KTQI_OP_ACTQ, aa)) { fail_msg(label, "actq libref failed"); return; }
+            }
+
+            std::vector<RadParam> dp = ps_lay;
+            dp.push_back(P_I("aq_planes", planes));
+            dp.push_back(P_I("aq_plane", plane));
+            if (mode == 1) dp.push_back(P_I("int8_verify", 1));
+
+            std::vector<uint16_t> y_ref(static_cast<size_t>(M * N), 0), y_bw(static_cast<size_t>(M * N), 0);
+            RadTensor rt[KTQI_N_OPD] = {};
+            rt[KTQI_OPD_A]      = make_2d(h_x_zero.data(), RAD_BF16, M, K);
+            rt[KTQI_OPD_RECORD] = make_2d(h_tiles.data(), lay.dtype, rec_rows / 16, ktqi_row_words(K, m));
+            rt[KTQI_OPD_SUH]    = make_1d(h_suh.data(), RAD_F16, K);
+            rt[KTQI_OPD_SVH]    = make_1d(h_svh.data(), RAD_F16, rec_rows);
+            if (stacked) rt[KTQI_OPD_SUH1] = make_1d(h_su1.data(), RAD_F16, K);
+            rt[KTQI_OPD_Y]      = make_2d(y_ref.data(), RAD_BF16, M, N);
+            rt[KTQI_OPD_AQ]     = make_2d(h_aq.data(), mode == 2 ? RAD_F16 : RAD_U8, M, aq_ld);
+            RadArgs ra{}; ra.t = rt; ra.n_t = KTQI_N_OPD; ra.p = dp.data(); ra.n_p = static_cast<int>(dp.size());
+            if (!launch_ref_ok(ref, KTQI_OP_NT, ra)) { fail_msg(label, "dense libref failed"); return; }
+
+            const int64_t scr_b = kw->scratch(&ra);
+            DevBuf d_x(h_x_zero.size() * 2), d_t(h_tiles.size()), d_su(h_suh.size() * 2),
+                   d_su1(stacked ? h_su1.size() * 2 : 0),
+                   d_sv(h_svh.size() * 2), d_y(y_bw.size() * 2), d_aq(aq_bytes),
+                   d_scr(static_cast<size_t>(scr_b > 0 ? scr_b : 256));
+            d_x.upload(h_x_zero.data()); d_t.upload(h_tiles.data()); d_su.upload(h_suh.data());
+            if (stacked) d_su1.upload(h_su1.data());
+            d_sv.upload(h_svh.data()); d_aq.upload(h_aq.data());
+            RadTensor bt[KTQI_N_OPD] = {};
+            bt[KTQI_OPD_A]      = make_2d(d_x.ptr, RAD_BF16, M, K);
+            bt[KTQI_OPD_RECORD] = make_2d(d_t.ptr, lay.dtype, rec_rows / 16, ktqi_row_words(K, m));
+            bt[KTQI_OPD_SUH]    = make_1d(d_su.ptr, RAD_F16, K);
+            bt[KTQI_OPD_SVH]    = make_1d(d_sv.ptr, RAD_F16, rec_rows);
+            if (stacked) bt[KTQI_OPD_SUH1] = make_1d(d_su1.ptr, RAD_F16, K);
+            bt[KTQI_OPD_Y]      = make_2d(d_y.ptr, RAD_BF16, M, N);
+            bt[KTQI_OPD_AQ]     = make_2d(d_aq.ptr, mode == 2 ? RAD_F16 : RAD_U8, M, aq_ld);
+            RadArgs ba{}; ba.t = bt; ba.n_t = KTQI_N_OPD; ba.p = dp.data(); ba.n_p = static_cast<int>(dp.size());
+            ba.scratch = d_scr.ptr; ba.scratch_bytes = scr_b;
+            if (!launch_bw_ok(bw, kname, ba, s)) { fail_msg(label, "libbw failed"); return; }
+            if (g_dry_run) {
+                bool nz = false;
+                for (uint16_t v : y_ref) if (v != 0) { nz = true; break; }
+                report(label, KTQI_OP_NT, nz, nz ? 0.0 : 1.0, 0.0);
+                return;
+            }
+            d_y.download(y_bw.data());
+            const double err = bf16_ulp_check(y_ref, y_bw, 2.0, 1e-2);
+            report(label, KTQI_OP_NT, err <= 1.0, err, 1.0);
+        };
+        run_ext_aq("ktqi_dense_ext_aq_xb_M2_suh1",  "bw_ktqi_dense_a8",   2, 256,  256, 0, true,  false,   0, 256);
+        run_ext_aq("ktqi_dense_ext_aq_xb_M4_span",  "bw_ktqi_dense_a8",   4, 128,  256, 0, false, false, 128, 256);
+        run_ext_aq("ktqi_dense_ext_aq_xb_M4_sk",    "bw_ktqi_dense_a8",   4, 128, 2048, 0, false, false,   0, 128);
+        run_ext_aq("ktqi_dense_ext_aq_xb_M7_r16",   "bw_ktqi_dense_a8",   7, 128,  256, 0, false, true,    0, 128);
+        run_ext_aq("ktqi_dense_ext_aq_xb_M8_sk1",   "bw_ktqi_dense_a8",   8, 128,  256, 0, false, false,   0, 128);
+        run_ext_aq("ktqi_dense_ext_aq_xb_M8_sk",    "bw_ktqi_dense_a8",   8, 128, 2048, 0, false, false,   0, 128);
+        run_ext_aq("ktqi_dense_ext_aq_i8_M32",      "bw_ktqi_dense_a8",  32, 128, 2048, 1, false, false,   0, 128);
+        run_ext_aq("ktqi_dense_ext_aq_f16_M4",      "bw_ktqi_dense_f16",  4, 128, 2048, 2, false, false,   0, 128);
+    }
+
+    /* 4. ktqi_actq across all 7 pre stages + res/xo + sandwich post/scale + int8 & xb forms + hostile guards. */
+    {
+        const struct {
+            const char* name;
+            const char* pre;
+            const char* form;
+            int64_t M;
+            int planes;
+            int res, post, scale;
+            bool inplace_xo;
+        } kAqCases[] = {
+            { "ktqi_actq_none_i8_p3",          "none",           "int8", 4, 3, 0, 0, 0, false },
+            { "ktqi_actq_none_xb_p6",          "none",           "xb",   4, 6, 0, 0, 0, false },
+            { "ktqi_actq_rmsnorm_i8",          "rmsnorm",        "int8", 4, 3, 0, 0, 0, false },
+            { "ktqi_actq_rmsnorm_res_inplace", "rmsnorm",        "xb",   2, 2, 1, 0, 0, true  },
+            { "ktqi_actq_sandwich_post_scale", "rmsnorm",        "int8", 4, 3, 1, 1, 1, false },
+            { "ktqi_actq_sandwich_xb",         "rmsnorm",        "xb",   2, 3, 1, 1, 1, true  },
+            { "ktqi_actq_silu_mul",            "silu_mul",       "int8", 4, 1, 0, 0, 0, false },
+            { "ktqi_actq_gelu_mul",            "gelu_mul",       "xb",   2, 1, 0, 0, 0, false },
+            { "ktqi_actq_swiglu_clamped",      "swiglu_clamped", "int8", 4, 1, 0, 0, 0, false },
+            { "ktqi_actq_mul",                 "mul",            "int8", 4, 2, 0, 0, 0, false },
+            { "ktqi_actq_sigmoid_mul",         "sigmoid_mul",    "xb",   2, 2, 0, 0, 0, false },
+        };
+        const int64_t K = 256;
+        for (const auto& tc : kAqCases) {
+            const bool is_xb = (std::strcmp(tc.form, "xb") == 0);
+            const bool is_stacked = (std::strcmp(tc.pre, "silu_mul") == 0 ||
+                                     std::strcmp(tc.pre, "gelu_mul") == 0 ||
+                                     std::strcmp(tc.pre, "swiglu_clamped") == 0);
+            const bool is_x2 = (std::strcmp(tc.pre, "mul") == 0 ||
+                                std::strcmp(tc.pre, "sigmoid_mul") == 0);
+            const bool is_rms = (std::strcmp(tc.pre, "rmsnorm") == 0);
+            const int64_t xcols = is_stacked ? 2 * K : K;
+            const int64_t out_ld = is_xb ? ktqi_aq_xb_row_bytes(K, tc.planes)
+                                         : ((ktqi_aq_row_bytes(K, tc.planes) + 15) & ~15LL);
+
+            std::vector<uint16_t> h_x   = make_bf16_vec(static_cast<size_t>(tc.M * xcols), 1.0f);
+            std::vector<uint16_t> h_x_c = h_x;
+            std::vector<uint16_t> h_x2  = make_bf16_vec(static_cast<size_t>(tc.M * K), 1.0f);
+            std::vector<uint16_t> h_res = make_bf16_vec(static_cast<size_t>(tc.M * K), 0.5f);
+            std::vector<uint16_t> h_res_c = h_res;
+            std::vector<float>    h_g(static_cast<size_t>(K), 1.0f);
+            std::vector<uint16_t> h_wp  = make_bf16_vec(static_cast<size_t>(K), 1.0f);
+            std::vector<uint16_t> h_sc  = { rad_f32_to_bf16(0.75f) };
+            std::vector<uint16_t> h_s[KTQI_AQ_MAX_PLANES];
+            for (int p = 0; p < tc.planes; ++p) h_s[p] = make_f16_vec(static_cast<size_t>(K), 1.0f);
+
+            std::vector<uint8_t>  o_ref(static_cast<size_t>(tc.M * out_ld), 0);
+            std::vector<uint8_t>  o_bw(static_cast<size_t>(tc.M * out_ld), 0);
+            std::vector<uint16_t> h_ref(static_cast<size_t>(tc.M * K), 0);
+            std::vector<uint16_t> h_bw(static_cast<size_t>(tc.M * K), 0);
+            std::vector<uint16_t> xo_ref(static_cast<size_t>(tc.M * K), 0);
+            std::vector<uint16_t> xo_bw(static_cast<size_t>(tc.M * K), 0);
+
+            std::vector<RadParam> ps = {
+                P_I("M", tc.M), P_I("K", K), P_I("planes", tc.planes),
+                P_S("pre", tc.pre), P_S("form", tc.form),
+            };
+            if (is_rms) {
+                ps.push_back(P_F("eps", 1e-6));
+                ps.push_back(P_F("wadd", 0.0));
+            }
+            if (std::strcmp(tc.pre, "swiglu_clamped") == 0) ps.push_back(P_F("limit", 7.0));
+            if (tc.res)   ps.push_back(P_I("res", 1));
+            if (tc.post)  { ps.push_back(P_I("post", 1)); ps.push_back(P_F("post_eps", 1e-5)); }
+            if (tc.scale) ps.push_back(P_I("scale", 1));
+
+            RadTensor rt[KTQI_AQ_N_OPD] = {};
+            rt[KTQI_AQ_X]   = make_2d(h_x.data(), RAD_BF16, tc.M, xcols);
+            for (int p = 0; p < tc.planes; ++p) rt[KTQI_AQ_S0 + p] = make_1d(h_s[p].data(), RAD_F16, K);
+            rt[KTQI_AQ_OUT] = make_2d(o_ref.data(), RAD_U8, tc.M, out_ld);
+            if (is_x2)      rt[KTQI_AQ_X2] = make_2d(h_x2.data(), RAD_BF16, tc.M, K);
+            if (is_rms)     rt[KTQI_AQ_G]  = make_1d(h_g.data(), RAD_F32, K);
+            if (std::strcmp(tc.pre, "none") != 0)
+                rt[KTQI_AQ_H] = make_2d(tc.inplace_xo ? h_res.data() : h_ref.data(), RAD_BF16, tc.M, K);
+            if (tc.res) {
+                rt[KTQI_AQ_RES] = make_2d(h_res.data(), RAD_BF16, tc.M, K);
+                rt[KTQI_AQ_XO]  = make_2d(tc.inplace_xo ? h_x.data() : xo_ref.data(), RAD_BF16, tc.M, K);
+            }
+            if (tc.post)  rt[KTQI_AQ_WPOST]  = make_1d(h_wp.data(), RAD_BF16, K);
+            if (tc.scale) rt[KTQI_AQ_SCALAR] = make_1d(h_sc.data(), RAD_BF16, 1);
+
+            RadArgs ra{};
+            ra.t = rt; ra.n_t = KTQI_AQ_N_OPD; ra.p = ps.data(); ra.n_p = static_cast<int>(ps.size());
+            if (!launch_ref_ok(ref, KTQI_OP_ACTQ, ra)) { fail_msg(tc.name, "libref failed"); continue; }
+
+            DevBuf d_x(h_x_c.size() * 2), d_o(o_bw.size()), d_x2(is_x2 ? h_x2.size() * 2 : 0);
+            DevBuf d_g(is_rms ? h_g.size() * 4 : 0), d_h(h_bw.size() * 2);
+            DevBuf d_res(tc.res ? h_res_c.size() * 2 : 0), d_xo(tc.res ? xo_bw.size() * 2 : 0);
+            DevBuf d_wp(tc.post ? h_wp.size() * 2 : 0), d_sc(tc.scale ? 2 : 0);
+            std::deque<DevBuf> d_s;
+            bool up_ok = d_x.upload(h_x_c.data()) && (!is_x2 || d_x2.upload(h_x2.data())) &&
+                         (!is_rms || d_g.upload(h_g.data())) && (!tc.res || d_res.upload(h_res_c.data())) &&
+                         (!tc.post || d_wp.upload(h_wp.data())) && (!tc.scale || d_sc.upload(h_sc.data()));
+            for (int p = 0; p < tc.planes; ++p) {
+                d_s.emplace_back(h_s[p].size() * 2);
+                up_ok = up_ok && d_s.back().upload(h_s[p].data());
+            }
+            if (!up_ok) { fail_msg(tc.name, "upload failed"); continue; }
+
+            RadTensor bt[KTQI_AQ_N_OPD] = {};
+            bt[KTQI_AQ_X]   = make_2d(d_x.ptr, RAD_BF16, tc.M, xcols);
+            for (int p = 0; p < tc.planes; ++p) bt[KTQI_AQ_S0 + p] = make_1d(d_s[static_cast<size_t>(p)].ptr, RAD_F16, K);
+            bt[KTQI_AQ_OUT] = make_2d(d_o.ptr, RAD_U8, tc.M, out_ld);
+            if (is_x2)      bt[KTQI_AQ_X2] = make_2d(d_x2.ptr, RAD_BF16, tc.M, K);
+            if (is_rms)     bt[KTQI_AQ_G]  = make_1d(d_g.ptr, RAD_F32, K);
+            if (std::strcmp(tc.pre, "none") != 0)
+                bt[KTQI_AQ_H] = make_2d(tc.inplace_xo ? d_res.ptr : d_h.ptr, RAD_BF16, tc.M, K);
+            if (tc.res) {
+                bt[KTQI_AQ_RES] = make_2d(d_res.ptr, RAD_BF16, tc.M, K);
+                bt[KTQI_AQ_XO]  = make_2d(tc.inplace_xo ? d_x.ptr : d_xo.ptr, RAD_BF16, tc.M, K);
+            }
+            if (tc.post)  bt[KTQI_AQ_WPOST]  = make_1d(d_wp.ptr, RAD_BF16, K);
+            if (tc.scale) bt[KTQI_AQ_SCALAR] = make_1d(d_sc.ptr, RAD_BF16, 1);
+
+            RadArgs ba{};
+            ba.t = bt; ba.n_t = KTQI_AQ_N_OPD; ba.p = ps.data(); ba.n_p = static_cast<int>(ps.size());
+            if (!launch_bw_ok(bw, "bw_ktqi_actq", ba, s)) { fail_msg(tc.name, "libbw launch failed"); continue; }
+
+            if (g_dry_run) {
+                /* Verify non-trivial non-zero output and exact bias sum invariant for form="xb". */
+                bool inv_ok = false;
+                for (uint8_t b : o_ref) if (b != 0) { inv_ok = true; break; }
+                if (is_xb) {
+                    const int64_t xbp = ktqi_aq_xb_plane_bytes(K);
+                    const int64_t nkb = K / 128;
+                    for (int64_t r = 0; r < tc.M; ++r) {
+                        for (int p = 0; p < tc.planes; ++p) {
+                            const uint8_t* pb = o_ref.data() + r * out_ld + p * xbp;
+                            const uint32_t* xb = reinterpret_cast<const uint32_t*>(pb);
+                            const int32_t*  bp = reinterpret_cast<const int32_t*>(pb + 4 * K + 4 * nkb);
+                            for (int64_t kb = 0; kb < nkb; ++kb) {
+                                int32_t sh[2] = { 0, 0 };
+                                for (int j = 0; j < 128; ++j) {
+                                    const int8_t qv = static_cast<int8_t>(xb[kb * 128 + j] & 0xFFu);
+                                    sh[(j >> 2) & 1] += static_cast<int32_t>(qv);
+                                }
+                                if (bp[2 * kb] != 126 * sh[0] || bp[2 * kb + 1] != 126 * sh[1]) inv_ok = false;
+                            }
+                        }
+                    }
+                }
+                report(tc.name, KTQI_OP_ACTQ, inv_ok, inv_ok ? 0.0 : 1.0, 0.0);
+                continue;
+            }
+            if (!d_o.download(o_bw.data())) { fail_msg(tc.name, "download failed"); continue; }
+            int max_q_diff = 0;
+            double max_sa_diff = 0.0;
+            int bias_errs = 0;
+            const int64_t nkb = K / 128;
+            if (!is_xb) {
+                for (int64_t r = 0; r < tc.M; ++r) {
+                    for (int64_t i = 0; i < tc.planes * K; ++i) {
+                        const int d = std::abs(static_cast<int>(static_cast<int8_t>(o_ref[static_cast<size_t>(r * out_ld + i)])) -
+                                               static_cast<int>(static_cast<int8_t>(o_bw[static_cast<size_t>(r * out_ld + i)])));
+                        if (d > max_q_diff) max_q_diff = d;
+                    }
+                    for (int64_t i = 0; i < tc.planes * nkb; ++i) {
+                        float sr = 0.0f, sb = 0.0f;
+                        std::memcpy(&sr, o_ref.data() + r * out_ld + tc.planes * K + i * 4, 4);
+                        std::memcpy(&sb, o_bw.data()  + r * out_ld + tc.planes * K + i * 4, 4);
+                        const double sd = std::fabs(static_cast<double>(sr) - static_cast<double>(sb));
+                        if (sd > max_sa_diff) max_sa_diff = sd;
+                    }
+                }
+            } else {
+                const int64_t xbp = ktqi_aq_xb_plane_bytes(K);
+                for (int64_t r = 0; r < tc.M; ++r) {
+                    for (int p = 0; p < tc.planes; ++p) {
+                        const uint8_t* pr = o_ref.data() + r * out_ld + p * xbp;
+                        const uint8_t* pb = o_bw.data()  + r * out_ld + p * xbp;
+                        for (int64_t k = 0; k < K; ++k) {
+                            const int d = std::abs(static_cast<int>(static_cast<int8_t>(pr[4 * k])) -
+                                                   static_cast<int>(static_cast<int8_t>(pb[4 * k])));
+                            if (d > max_q_diff) max_q_diff = d;
+                        }
+                        for (int64_t kb = 0; kb < nkb; ++kb) {
+                            float sr = 0.0f, sb = 0.0f;
+                            std::memcpy(&sr, pr + 4 * K + kb * 4, 4);
+                            std::memcpy(&sb, pb + 4 * K + kb * 4, 4);
+                            const double sd = std::fabs(static_cast<double>(sr) - static_cast<double>(sb));
+                            if (sd > max_sa_diff) max_sa_diff = sd;
+                            int32_t b0 = 0, b1 = 0, sh[2] = { 0, 0 };
+                            std::memcpy(&b0, pb + 4 * K + 4 * nkb + (2 * kb + 0) * 4, 4);
+                            std::memcpy(&b1, pb + 4 * K + 4 * nkb + (2 * kb + 1) * 4, 4);
+                            for (int j = 0; j < 128; ++j) sh[(j >> 2) & 1] += static_cast<int8_t>(pb[(kb * 128 + j) * 4]);
+                            if (b0 != 126 * sh[0] || b1 != 126 * sh[1]) ++bias_errs;
+                        }
+                    }
+                }
+            }
+            const bool aq_ok = (max_q_diff <= 1 && max_sa_diff <= 1e-4 && bias_errs == 0);
+            report(tc.name, KTQI_OP_ACTQ, aq_ok, static_cast<double>(max_q_diff + bias_errs), 1.0);
+        }
+
+        /* All-zero block invariant: ktqi_a8.h specifies scale == 0.0f and q == 0. */
+        {
+            const int64_t M = 1;
+            const int64_t out_ld = (ktqi_aq_row_bytes(K, 1) + 15) & ~15LL;
+            std::vector<uint16_t> h_x(static_cast<size_t>(K), 0);
+            std::vector<uint16_t> h_s = make_f16_vec(static_cast<size_t>(K), 1.0f);
+            std::vector<uint8_t>  o_ref(static_cast<size_t>(out_ld), 0xFF);
+            std::vector<uint8_t>  o_bw(static_cast<size_t>(out_ld), 0xFF);
+            const RadParam ps[] = { P_I("M", M), P_I("K", K), P_I("planes", 1), P_S("pre", "none"), P_S("form", "int8") };
+            RadTensor rt[KTQI_AQ_N_OPD] = {};
+            rt[KTQI_AQ_X] = make_2d(h_x.data(), RAD_BF16, M, K);
+            rt[KTQI_AQ_S0] = make_1d(h_s.data(), RAD_F16, K);
+            rt[KTQI_AQ_OUT] = make_2d(o_ref.data(), RAD_U8, M, out_ld);
+            RadArgs ra{}; ra.t = rt; ra.n_t = KTQI_AQ_N_OPD; ra.p = ps; ra.n_p = 5;
+            bool ok = launch_ref_ok(ref, KTQI_OP_ACTQ, ra);
+            for (int64_t i = 0; i < K; ++i) if (o_ref[static_cast<size_t>(i)] != 0) ok = false;
+            for (int64_t kb = 0; kb < K / 128; ++kb) {
+                float sr = 1.0f;
+                std::memcpy(&sr, o_ref.data() + K + kb * 4, 4);
+                if (sr != 0.0f) ok = false;
+            }
+            if (!g_dry_run && ok) {
+                DevBuf d_x(K * 2), d_s(K * 2), d_o(static_cast<size_t>(out_ld));
+                d_x.upload(h_x.data()); d_s.upload(h_s.data()); d_o.upload(o_bw.data());
+                RadTensor bt[KTQI_AQ_N_OPD] = {};
+                bt[KTQI_AQ_X] = make_2d(d_x.ptr, RAD_BF16, M, K);
+                bt[KTQI_AQ_S0] = make_1d(d_s.ptr, RAD_F16, K);
+                bt[KTQI_AQ_OUT] = make_2d(d_o.ptr, RAD_U8, M, out_ld);
+                RadArgs ba{}; ba.t = bt; ba.n_t = KTQI_AQ_N_OPD; ba.p = ps; ba.n_p = 5;
+                ok = launch_bw_ok(bw, "bw_ktqi_actq", ba, s) && d_o.download(o_bw.data()) &&
+                     std::memcmp(o_ref.data(), o_bw.data(), static_cast<size_t>(ktqi_aq_row_bytes(K, 1))) == 0;
+            }
+            report("ktqi_actq_zero_block_scale0", KTQI_OP_ACTQ, ok, ok ? 0.0 : 1.0, 0.0);
+        }
+    }
+
+    /* 5. ktqi_nt_prep (bit-exact multi-suh f16 rotation at M=64, K=5120 -> 983k features). */
+    {
+        const int64_t M = 64, K = 5120;
+        const int planes = 3;
+        std::vector<uint16_t> h_x = make_bf16_vec(static_cast<size_t>(M * K), 0.75f);
+        std::vector<uint16_t> h_s[3] = {
+            make_f16_vec(static_cast<size_t>(K), 1.0f),
+            make_f16_vec(static_cast<size_t>(K), 1.0f),
+            make_f16_vec(static_cast<size_t>(K), 1.0f),
+        };
+        std::vector<uint16_t> o_ref(static_cast<size_t>(M * planes * K), 0);
+        std::vector<uint16_t> o_bw(static_cast<size_t>(M * planes * K), 0);
+        const RadParam ps[] = { P_I("M", M), P_I("K", K), P_I("planes", planes) };
+        RadTensor rt[KTQI_PREP_N_OPD] = {};
+        rt[KTQI_PREP_X]      = make_2d(h_x.data(), RAD_BF16, M, K);
+        rt[KTQI_PREP_S0 + 0] = make_1d(h_s[0].data(), RAD_F16, K);
+        rt[KTQI_PREP_S0 + 1] = make_1d(h_s[1].data(), RAD_F16, K);
+        rt[KTQI_PREP_S0 + 2] = make_1d(h_s[2].data(), RAD_F16, K);
+        rt[KTQI_PREP_OUT]    = make_2d(o_ref.data(), RAD_F16, M, planes * K);
+        RadArgs ra{};
+        ra.t = rt; ra.n_t = KTQI_PREP_N_OPD; ra.p = ps; ra.n_p = 3;
+        if (!launch_ref_ok(ref, KTQI_OP_PREP, ra)) {
+            fail_msg("ktqi_nt_prep_p3", "libref failed");
+        } else {
+            DevBuf d_x(h_x.size() * 2), d_s0(K * 2), d_s1(K * 2), d_s2(K * 2), d_o(o_bw.size() * 2);
+            d_x.upload(h_x.data()); d_s0.upload(h_s[0].data());
+            d_s1.upload(h_s[1].data()); d_s2.upload(h_s[2].data());
+            RadTensor bt[KTQI_PREP_N_OPD] = {};
+            bt[KTQI_PREP_X]      = make_2d(d_x.ptr, RAD_BF16, M, K);
+            bt[KTQI_PREP_S0 + 0] = make_1d(d_s0.ptr, RAD_F16, K);
+            bt[KTQI_PREP_S0 + 1] = make_1d(d_s1.ptr, RAD_F16, K);
+            bt[KTQI_PREP_S0 + 2] = make_1d(d_s2.ptr, RAD_F16, K);
+            bt[KTQI_PREP_OUT]    = make_2d(d_o.ptr, RAD_F16, M, planes * K);
+            RadArgs ba{};
+            ba.t = bt; ba.n_t = KTQI_PREP_N_OPD; ba.p = ps; ba.n_p = 3;
+            if (!launch_bw_ok(bw, "bw_ktqi_nt_prep", ba, s)) {
+                fail_msg("ktqi_nt_prep_p3", "libbw failed");
+            } else if (g_dry_run) {
+                bool nz = false;
+                for (uint16_t v : o_ref) if (v != 0) { nz = true; break; }
+                report("ktqi_nt_prep_p3", KTQI_OP_PREP, nz, nz ? 0.0 : 1.0, 0.0);
+            } else {
+                d_o.download(o_bw.data());
+                int diffs = 0;
+                for (size_t i = 0; i < o_ref.size(); ++i) {
+                    if (o_ref[i] != o_bw[i]) ++diffs;
+                }
+                report("ktqi_nt_prep_p3", KTQI_OP_PREP, diffs == 0, static_cast<double>(diffs), 0.0);
+            }
+        }
+    }
+
+    /* 6. ktqi_rerank (natural + r16 + vocab_off + out-of-range pads + pairs + in-place idx == idx_in). */
+    for (int r16 = 0; r16 <= 1; ++r16) {
+        const char* label = r16 ? "ktqi_rerank_r16_voff_inplace" : "ktqi_rerank_nat";
+        const int64_t M = 3, N = 256, K = 2048, R = 16;
+        const int64_t voff = r16 ? 128 : 0;
+        const bool inplace_idx = (r16 == 1);
+        const int m = 90; /* 5.625 */
+        char rstr[16];
+        ktqi_rate_str(m, rstr);
+
+        std::vector<uint16_t> h_x   = make_bf16_vec(static_cast<size_t>(M * K), 0.75f);
+        std::vector<uint32_t> h_rec = make_rec_words(N, K, m);
+        std::vector<uint16_t> h_suh = make_f16_vec(static_cast<size_t>(K), 1.0f);
+        std::vector<uint16_t> h_svh = make_f16_vec(static_cast<size_t>(N), 1.0f);
+        std::vector<int32_t>  h_in(static_cast<size_t>(M * R));
+        for (int64_t mi = 0; mi < M; ++mi) {
+            for (int64_t r = 0; r < R; ++r) {
+                /* Include 2 out-of-range pad candidates per row. */
+                h_in[static_cast<size_t>(mi * R + r)] =
+                    (r == R - 2) ? -1 :
+                    (r == R - 1) ? static_cast<int32_t>(voff + N + 7) :
+                                   static_cast<int32_t>(voff + ((mi * 17 + r * 13) % N));
+            }
+        }
+
+        RadEncoding enc{};
+        if (r16) ktqi_encoding_make_r16(m, KTQI_CB_MAD, 0, N, K, &enc);
+        else     ktqi_encoding_make(m, KTQI_CB_MAD, 0, N, K, &enc);
+
+        const RadParam ps_d[] = {
+            P_I("M", M), P_I("N", N), P_I("K", K), P_S("rate", rstr), P_S("codebook", "mad"), P_S("act", "f16")
+        };
+        const RadParam ps_r[] = {
+            P_I("M", M), P_I("R", R), P_I("N", N), P_I("K", K),
+            P_S("rate", rstr), P_S("codebook", "mad"), P_I("vocab_off", voff)
+        };
+        RadTensor pl_rec = make_2d(h_rec.data(), RAD_U32, N / 16, ktqi_row_words(K, m));
+        const int sel = KTQI_PLANE_RECORD;
+        RadLayout lay{};
+        k_df16->layout(ps_d, 6, KTQI_OPD_RECORD, &enc, &sel, &pl_rec, 1, &lay);
+        std::vector<uint8_t> h_tiles(static_cast<size_t>(lay.bytes), 0);
+        k_df16->relayout(ps_d, 6, KTQI_OPD_RECORD, &enc, &sel, &pl_rec, 1, h_tiles.data(), lay.bytes);
+
+        std::vector<int32_t> h_in_ref = h_in;
+        std::vector<int32_t> idx_ref(static_cast<size_t>(M * R), 0), idx_bw(static_cast<size_t>(M * R), 0);
+        std::vector<float>   val_ref(static_cast<size_t>(M * R), 0.0f), val_bw(static_cast<size_t>(M * R), 0.0f);
+        std::vector<float>   prs_ref(static_cast<size_t>(M * R * 2), 0.0f), prs_bw(static_cast<size_t>(M * R * 2), 0.0f);
+
+        RadTensor rt[KTQI_RR_N_OPD] = {};
+        rt[KTQI_RR_X]      = make_2d(h_x.data(), RAD_BF16, M, K);
+        rt[KTQI_RR_RECORD] = make_2d(h_tiles.data(), lay.dtype, N / 16, ktqi_row_words(K, m));
+        rt[KTQI_RR_SUH]    = make_1d(h_suh.data(), RAD_F16, K);
+        rt[KTQI_RR_SVH]    = make_1d(h_svh.data(), RAD_F16, N);
+        rt[KTQI_RR_IDX_IN] = make_2d(h_in_ref.data(), RAD_I32, M, R);
+        rt[KTQI_RR_IDX]    = make_2d(inplace_idx ? h_in_ref.data() : idx_ref.data(), RAD_I32, M, R);
+        rt[KTQI_RR_VAL]    = make_2d(val_ref.data(), RAD_F32, M, R);
+        rt[KTQI_RR_PAIRS]  = make_3d(prs_ref.data(), RAD_F32, M, R, 2);
+
+        RadArgs ra{};
+        ra.t = rt; ra.n_t = KTQI_RR_N_OPD; ra.p = ps_r; ra.n_p = 7;
+        if (!launch_ref_ok(ref, KTQI_OP_RERANK, ra)) { fail_msg(label, "libref failed"); continue; }
+        if (inplace_idx) idx_ref = h_in_ref;
+
+        const int64_t scr_b = k_rr->scratch(&ra);
+        DevBuf d_x(h_x.size() * 2), d_t(h_tiles.size()), d_su(h_suh.size() * 2), d_sv(h_svh.size() * 2);
+        DevBuf d_in(h_in.size() * 4), d_ix(idx_bw.size() * 4), d_va(val_bw.size() * 4), d_pr(prs_bw.size() * 4);
+        DevBuf d_scr(static_cast<size_t>(scr_b > 0 ? scr_b : 256));
+        d_x.upload(h_x.data()); d_t.upload(h_tiles.data());
+        d_su.upload(h_suh.data()); d_sv.upload(h_svh.data()); d_in.upload(h_in.data());
+
+        RadTensor bt[KTQI_RR_N_OPD] = {};
+        bt[KTQI_RR_X]      = make_2d(d_x.ptr, RAD_BF16, M, K);
+        bt[KTQI_RR_RECORD] = make_2d(d_t.ptr, lay.dtype, N / 16, ktqi_row_words(K, m));
+        bt[KTQI_RR_SUH]    = make_1d(d_su.ptr, RAD_F16, K);
+        bt[KTQI_RR_SVH]    = make_1d(d_sv.ptr, RAD_F16, N);
+        bt[KTQI_RR_IDX_IN] = make_2d(d_in.ptr, RAD_I32, M, R);
+        bt[KTQI_RR_IDX]    = make_2d(inplace_idx ? d_in.ptr : d_ix.ptr, RAD_I32, M, R);
+        bt[KTQI_RR_VAL]    = make_2d(d_va.ptr, RAD_F32, M, R);
+        bt[KTQI_RR_PAIRS]  = make_3d(d_pr.ptr, RAD_F32, M, R, 2);
+
+        RadArgs ba{};
+        ba.t = bt; ba.n_t = KTQI_RR_N_OPD; ba.p = ps_r; ba.n_p = 7;
+        ba.scratch = d_scr.ptr; ba.scratch_bytes = scr_b;
+        if (!launch_bw_ok(bw, "bw_ktqi_rerank", ba, s)) { fail_msg(label, "libbw failed"); continue; }
+
+        if (g_dry_run) {
+            /* Verify descending sort order + trailing 2 pads (-1, -inf) on every row. */
+            bool ok = true;
+            for (int64_t mi = 0; mi < M; ++mi) {
+                for (int64_t r = 0; r < R - 2; ++r) {
+                    if (idx_ref[static_cast<size_t>(mi * R + r)] < voff ||
+                        idx_ref[static_cast<size_t>(mi * R + r)] >= voff + N) ok = false;
+                    if (r + 1 < R - 2 && val_ref[static_cast<size_t>(mi * R + r)] < val_ref[static_cast<size_t>(mi * R + r + 1)])
+                        ok = false;
+                }
+                if (idx_ref[static_cast<size_t>(mi * R + R - 2)] != -1 ||
+                    idx_ref[static_cast<size_t>(mi * R + R - 1)] != -1 ||
+                    !std::isinf(val_ref[static_cast<size_t>(mi * R + R - 1)])) ok = false;
+            }
+            report(label, KTQI_OP_RERANK, ok, ok ? 0.0 : 1.0, 0.0);
+        } else {
+            if (inplace_idx) d_in.download(idx_bw.data());
+            else             d_ix.download(idx_bw.data());
+            d_va.download(val_bw.data());
+            d_pr.download(prs_bw.data());
+            /* Bit-exact contract per ktqi_rerank.h:26-33. */
+            const bool exact = (idx_ref == idx_bw) &&
+                               (std::memcmp(val_ref.data(), val_bw.data(), val_ref.size() * 4) == 0) &&
+                               (std::memcmp(prs_ref.data(), prs_bw.data(), prs_ref.size() * 4) == 0);
+            const double err = max_abs_diff_f32(val_ref, val_bw);
+            report(label, KTQI_OP_RERANK, exact, exact ? 0.0 : (err > 0.0 ? err : 1.0), 0.0);
+        }
+    }
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -10853,6 +11652,7 @@ int main(int argc, char** argv) {
     test_sampling(bw, ref, s);
     test_quant_act(bw, ref, s);
     test_quant_gemms(bw, ref, s);
+    test_ktqi_phase1(bw, ref, s);
     test_dflash(bw, ref, s);
     test_hc_ops(bw, ref, s);
     test_wave_b1_elem_norm_rope(bw, ref, s);

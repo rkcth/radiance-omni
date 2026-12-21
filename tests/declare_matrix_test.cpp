@@ -19,6 +19,7 @@
 #include "format/encoding.h"
 #include "format/recipe.h"
 #include "plugin/registry.h"
+#include "ktqi_encoding.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -107,6 +108,10 @@ struct BackendEnv {
         if (stem == "libhalo") {
             const std::string r3d_so = kdir + "/libr3d.so";
             if (fs::exists(r3d_so) && reg.load_plugin(r3d_so, ord++) != RAD_OK) return false;
+        }
+        if (stem == "libr4d") {
+            const std::string ktqi_so = kdir + "/ktqi.so";
+            if (fs::exists(ktqi_so) && reg.load_plugin(ktqi_so, ord++) != RAD_OK) return false;
         }
         if (fs::exists(gen_so) && reg.load_plugin(gen_so, ord++) != RAD_OK) return false;
         if (reg.load_plugin(ref_so, ord++) != RAD_OK) return false;
@@ -770,6 +775,167 @@ TEST(declare_matrix_ernie55_and_nemochonk) {
         }
     }
     if (tested == 0) SKIP("ernie55/mistrallarge5 device kernels are libr4d-only (set RAD_DECLARE_MATRIX_ALL_ARCHS=1 to audit other backends)");
+}
+
+/* Phase 1 EXL3 / KTQ: Gemma-4-31B-it KTQ declaration with control_vector OFF and HATS/CAST active. */
+TEST(declare_matrix_gemma4_ktq) {
+    std::string kdir;
+    auto libs = discover_gpu_libs(&kdir);
+    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
+    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
+        fs::exists(fs::path(kdir) / "libbw.so")) {
+        libs.push_back("libbw");
+    }
+    if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
+
+    int tested = 0;
+    for (const std::string& lib : libs) {
+        if (lib != "libr4d" && lib != "libbw") continue;
+        if (lib == "libr4d" && !fs::exists(fs::path(kdir) / "ktqi.so")) continue;
+        ++tested;
+        BackendEnv env;
+        REQUIRE(env.init(kdir, lib));
+        const Plugin* ap = env.arch_plugin("gemma4_ktq");
+        REQUIRE(ap != nullptr && ap->arch_declare != nullptr);
+
+        auto run_ktq_case = [&](const char* label, uint32_t kv_dtype, int tp, const RadControlVector* cv) {
+            MetaKV mk = gemma4_31b_meta("ktq", /*compressed=*/false);
+            mk.set("ktq.act.*", "a8g128");
+            const RadModelMeta* meta = mk.meta();
+            RadBuildCtx c2{};
+            c2.rank = 0;
+            c2.world_size = tp;
+            c2.max_tok = 2048;
+            c2.max_seqs = 8;
+            c2.max_ctx = 32768;
+            c2.max_spec = 0;
+            c2.kv_dtype = kv_dtype;
+            c2.cvec = cv;
+
+            Builder b2(env.reg, *meta, c2);
+            b2.set_instances(false);
+            b2.set_allow_unsized_sources(true);
+            b2.set_sources([&](const std::string& name, const Program&, WeightSource* out) -> int {
+                if (name.rfind("output.k", 0) == 0) return RAD_E_NOTFOUND;
+                const bool is_norm = name.find("norm") != std::string::npos ||
+                                     name.find("layer_scalar") != std::string::npos;
+                if (is_norm) {
+                    out->enc = rad_enc_plain(RAD_BF16);
+                    out->rank = 0;
+                    return RAD_OK;
+                }
+                if (name == "token_embd.weight") {
+                    out->enc = rad_enc_plain(RAD_BF16);
+                    out->rank = 0;
+                    return RAD_OK;
+                }
+                if (name == "output.weight") {
+                    if (ktqi_encoding_make_r16(90 /* 5.625 */, KTQI_CB_MAD, 0,
+                                               meta->n_vocab, meta->n_embd, &out->enc) != RAD_OK)
+                        return RAD_E_INVAL;
+                    out->rank = 2;
+                    out->shape[0] = meta->n_vocab;
+                    out->shape[1] = meta->n_embd;
+                    return RAD_OK;
+                }
+                const bool is_global_l = (name.find("blk.5.") == 0);
+                const int64_t hd = is_global_l ? 512 : meta->head_dim;
+                const int64_t nk = is_global_l ? 4   : meta->n_head_kv;
+                int64_t rows = meta->n_embd, cols = meta->n_embd;
+                int stacked = 0;
+                if (name.find("ffn_gate_up") != std::string::npos) {
+                    rows = 2 * meta->n_ff; cols = meta->n_embd; stacked = 1;
+                } else if (name.find("ffn_down") != std::string::npos) {
+                    rows = meta->n_embd; cols = meta->n_ff;
+                } else if (name.find("attn_q.") != std::string::npos) {
+                    rows = meta->n_head * hd; cols = meta->n_embd;
+                } else if (name.find("attn_k.") != std::string::npos || name.find("attn_v.") != std::string::npos) {
+                    rows = nk * hd; cols = meta->n_embd;
+                } else if (name.find("attn_o.") != std::string::npos) {
+                    rows = meta->n_embd; cols = meta->n_head * hd;
+                } else {
+                    return RAD_E_NOTFOUND;
+                }
+                if (ktqi_encoding_make(66 /* 4.125 */, KTQI_CB_MAD, stacked, rows, cols, &out->enc) != RAD_OK)
+                    return RAD_E_INVAL;
+                out->rank = 2;
+                out->shape[0] = rows;
+                out->shape[1] = cols;
+                return RAD_OK;
+            });
+
+            const int rc = ap->arch_declare(&b2, meta, &c2);
+            const int frc = rc == RAD_OK ? b2.finish() : rc;
+            const auto misses = b2.program().device_holes(/*host_backend=*/false);
+            if (rc != RAD_OK || frc != RAD_OK || !b2.errors().empty() || !misses.empty()) {
+                std::ostringstream os;
+                os << "[" << env.lib_stem << "] " << label << " tp=" << tp << ": rc=" << rc
+                   << " frc=" << frc << " errs=" << b2.errors().size()
+                   << " misses=" << misses.size();
+                if (!b2.errors().empty()) os << " err='" << b2.errors().front() << "'";
+                for (size_t i = 0; i < std::min<size_t>(misses.size(), 6); ++i)
+                    os << "\n    " << misses[i]->line();
+                ::radtest::fail(__FILE__, __LINE__, os.str());
+                return;
+            }
+            bool saw_ktqi_dense = false, saw_cast_route = false, saw_cast_add = false;
+            int gemm_nt_count = 0, junction_count = 0, sandwich_aq_count = 0;
+            for (const auto& op : b2.program().ops) {
+                if (op.op == "ktqi_dense") saw_ktqi_dense = true;
+                if (op.op == "gemm_nt") ++gemm_nt_count;
+                if (op.op == "hc_cast_route") saw_cast_route = true;
+                if (op.op == "hc_cast_add") saw_cast_add = true;
+                if (op.op == "rmsnorm_quant_i8" || op.op == "rmsnorm_quant_i8g" ||
+                    op.op == "rmsnorm_had_quant_i8" || op.op == "rmsnorm_had_quant_i8g") {
+                    ++junction_count;
+                }
+                if (op.op == "ktqi_actq") {
+                    long long post_v = 0, scale_v = 0;
+                    op.base.get_i("post", &post_v);
+                    op.base.get_i("scale", &scale_v);
+                    if (post_v != 0 || scale_v != 0) ++sandwich_aq_count;
+                }
+            }
+            CHECK(saw_ktqi_dense);
+            CHECK_EQ(gemm_nt_count, 0);
+            if (cv) {
+                CHECK(saw_cast_route);
+                CHECK(saw_cast_add);
+                CHECK_EQ(junction_count, 0);
+                CHECK_EQ(sandwich_aq_count, 0);
+            } else {
+                /* Non-vacuous check: baseline (no steering) MUST exercise sandwich AQ. */
+                CHECK(sandwich_aq_count > 0);
+            }
+        };
+
+        for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
+            run_ktq_case("gemma4-31b-ktq-base", kv, 1, nullptr);
+        }
+        /* HATS/CAST v3+ active (dir == nullptr -> b_proj_on == 0, b_cast_on != 0). */
+        const int64_t E = 5376, n_layers = 6, n_routes = 2, n_experts = 2, max_slots = 256;
+        std::vector<float>   cast_dir((size_t)(n_layers * n_experts * E), 0.1f);
+        std::vector<float>   cast_router((size_t)((1 + n_routes) * E + 2 * n_routes), 0.1f);
+        std::vector<int32_t> cast_rmap((size_t)(n_routes * 3), 0);
+        std::vector<int32_t> cast_seq((size_t)(max_slots + 4096), 0);
+        RadControlVector cv{};
+        cv.n_layers          = n_layers;
+        cv.n_embd            = E;
+        cv.cast_dir          = cast_dir.data();
+        cv.cast_router       = cast_router.data();
+        cv.cast_rmap         = cast_rmap.data();
+        cv.cast_seq_route    = cast_seq.data();
+        cv.cast_router_layer = 2;
+        cv.cast_n_routes     = n_routes;
+        cv.cast_n_experts    = n_experts;
+        cv.cast_max_slots    = max_slots;
+        cv.cast_first        = 2;
+        cv.cast_last         = 3;
+        cv.cast_min_margin   = 0.05f;
+        cv.cast_flags        = 1u;
+        run_ktq_case("gemma4-31b-ktq-hats-cast", RAD_I8, 1, &cv);
+    }
+    if (tested == 0) SKIP("no libr4d+ktqi or libbw kernel library found in %s", kdir.c_str());
 }
 
 RAD_TEST_MAIN()

@@ -1,0 +1,122 @@
+radiance-ktq
+Copyright 2026 keptn42 and the radiance-ktq contributors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Under Apache License 2.0 Section 4(d), any redistribution of radiance-ktq
+source files, modified derivatives, or compiled plugin binaries (.so) must
+retain this NOTICE file and the SPDX-FileCopyrightText copyright headers in
+each file.
+
+This repository packages out-of-tree KTQ (Knapsack Trellis Quant) and legacy
+EXL3-V3 compatible plugins targeting the unmodified stock Radiance Plugin
+ABI 52 SDK. Original out-of-tree components authored by keptn42 include:
+- Out-of-tree monorepo build, CMake/ABI helpers, packaging, Docker overlay,
+  manifest, ISA/spill/chaining/lint audits, and CI automation (CMakeLists.txt,
+  cmake/KtqOotHelpers.cmake, install.sh, Dockerfile.*, tools/*)
+- ktq_hpack lossless canonical Huffman host-table codec and embed_lookup_packed
+  (common/ktqimport/{include,common}/ktq_hpack.{h,c}, common/ktq_arch/ktq_host_table.h,
+  plugins/ktqi/embed_packed.{h,cpp})
+- Multi-architecture KTQ plugins and extensions across qwen4_ktq, qwen35_ktq,
+  gemma4_ktq, bailing_ktq, hyv4flash_ktq, ricursive_ktq, nemotronh_ktq,
+  nemotron35_embed_ktq, nemotron35_decision_ktq (plus tools/decision_proxy.py),
+  deepseek41_ktq, museglimmer_ktq, and nemochonk_ktq
+- ktqi MoE extensions (layer-shared suh fast path, CBG=2 up/SSUH tiling,
+  latent MoE dimensions, moe_ktq_down_gather, ungated relu2 up)
+- RDNA 4 delta kernel plugins: libr4d_qwen4_prefill, libr4d_bailing,
+  libr4d_museglimmer, libr4d_nemochonk, and OOT kernels in libr4d_qwen4moe,
+  libr4d_ricursive, and libr4d_hy4flash
+
+This project builds on and incorporates contributions from the following
+projects and authors (per-file authorship is recorded in each file's
+SPDX-FileCopyrightText headers):
+
+Radiance
+--------
+
+Copyright 2026 Deadcode and the radiance contributors
+Licensed under the Apache License, Version 2.0.
+
+The architecture plugins, shared block helpers, delta kernel headers, and host
+test harness in this repository derive from Radiance's plugin ABI and reference
+architectures (qwen35, qwen4exp_fp8, gemma4_bf16, bailing_hybrid, nemotronh,
+mistral3, mistrallarge5, ricursive, deepseek41, hyv4flash, museglimmer,
+rad_block_moe_q, rad_block_dflash2), with upstream and community contributions by:
+
+- Deadcode and the Radiance contributors: Radiance inference engine, plugin
+  ABI, out-of-tree SDK, and stock model architectures
+- Deadcode (mad codebook and iqr_gemv_kernel): Solo author of the computed
+  mad codebook and byte-sum iqr_gemv_kernel decode form designed for
+  Radiance IQR
+- Hero422: EXL3-V3 mad quantization stack (rad-exl3-mix), foundational RDNA 4
+  dense kernels and performance optimizations, initial exl3i/mad MoE port,
+  ktqquant importer base, Qwen 3.5 dense plugin, and per-tensor rotated INT8
+  (i8a8h) records
+- Code000: External Hy4-flash plugin and HIP kernel foundation
+  (RadianceHy4Flash, adapted to OOT and KTQ by keptn42), initial qwen35_exl3
+  skeleton, upstream draft-coupling and GPU kernel-chaining foundations,
+  radisa ISA checks, and libr4d_qwen4moe BF16 WMMA HyperConn / QSA h16 kernels
+- Nunze: DeepSeek-V4.1-Flash KTQ architecture plugin (plugins/deepseek41_ktq/),
+  ktqi 4-class _mod4 ETP MoE ops, zero-spill kernarg planes_of, RateFrac JOIN
+  3-load path, and gfx1201 perf improvements (PRs #217, #228, #238)
+- rkcth: ktqi RDNA 4 MoE decode/prefill optimizations (PR #167), Ripple-65B /
+  DFlash2 fixes and libr4d_ricursive fusions (PRs #3, #58), multi-architecture
+  hardening patches (PRs #121-#126), and Qwen4 DFlash2 review catches
+- eddie168: Opt-in f32 Qwen 4 MoE router kernels (r4d_router_f32.hip) and
+  f32-router option (PR #330), plus opt-in FP32 HyperConn residual stream
+  kernels (r4d_hc_f32.hip, r4d_ple_f32.hip, rad_block_hc_f32.h) and
+  f32-residual option in qwen4_ktq and libr4d_qwen4moe (PR #331)
+- Sergey7210: Rotated-only INT8 HyperConn LDS tile store fix and GPU
+  regression test in libr4d_qwen4moe r4d_hc_f32.hip (Issue #362, PR #363)
+- C_Tamas: RDNA 4 verify_had_rows, dsp8_merge, and proposal_wave decode/verify
+  kernels (upstream StillDeadcode/radiance PRs #1455, #1456) ported into
+  plugins/libr4d_nemochonk/ (PR #385)
+- hazyumps: Upstream Mistral Large 5 (mistrallarge5) architecture, GDP linear
+  attention, SDSA sparse attention, and Pixtral vision integration
+  (StillDeadcode/radiance#1394), adapted for hybrid KTQ-v1 serving in
+  plugins/nemochonk_ktq/
+- hugypufy and CyberMonkey: Upstream hugypufy/radiance (pp2xtp2) pipeline-
+  parallelism relay prototype adapted on branch exp/pp2xtp2 (PR #284)
+- 1337hero: Initial rotated int8 (IQ8R) trunk quantization recipe for
+  NemoChonk-Nano-95B-A7B-Preview
+- aex90832, corndog2000, GlowsourceAI, krisf: Bug reports and hardware
+  reproduction testing
+
+For the full contributor list, see CONTRIBUTORS.md. For individual per-release
+fixes, kernel optimizations, and bug reports, see CHANGELOG.md.
+
+radiance-exl3
+-------------
+
+Copyright 2026 Dylan Johnston
+Licensed under the Apache License, Version 2.0.
+
+The routed-expert MoE rows (moe_ktq_gate_up / moe_ktq_down / moe_ktq_up,
+formerly moe_exl3_gate_up / moe_exl3_down) derive from radiance-exl3:
+- common/ktqimport/include/ktqi_moe_abi.h (op contract)
+- plugins/ktqi/moe_ref.c (host reference)
+- plugins/ktqi/ktqi_moe.hip.h, plugins/ktqi/ktqr4d_common.hip.h, and plugins/ktqi/moe.c (device rows)
+- common/ktq_arch/rad_block_moe_q_ktq.h (declare_ktqi / issue_ktqi wiring)
+
+exllamav3
+---------
+
+Copyright (c) 2025 turboderp
+Licensed under the MIT License (see LICENSES/MIT-exllamav3.txt).
+
+The EXL3 trellis wire format and Hadamard decode algorithms in
+common/ktqimport/common/ktq_decode.c,
+common/ktqimport/common/ktqi_decode.c, and plugins/ktqi/ are a clean-room
+C/HIP transcription of exllamav3's EXL3 decoding specification.
+
+ggml (llama.cpp)
+----------------
+
+Copyright (c) 2023-2026 The ggml authors
+Licensed under the MIT License (see LICENSES/MIT-ggml.txt).
+
+The MIT-licensed GGUF block layout ports and I-quant lookup tables in
+plugins/deepseek41_ktq/ggml/ (lq_ggml_port.h, lq_ggml_tables.cpp) derive
+from llama.cpp's ggml library via Radiance's libquant; lq_ggml_planes.h
+and lq_ggml_planes.cpp (Apache-2.0) map those ggml block formats into
+Radiance affine planes.

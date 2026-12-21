@@ -927,9 +927,10 @@ endif()
 if(TARGET declare_matrix_test)
   target_compile_definitions(declare_matrix_test PRIVATE
     RAD_MATRIX_HOME="${RAD_PLUGIN_OUT}" RAD_MATRIX_RECIPES="${CMAKE_SOURCE_DIR}/data/recipes")
+  target_link_libraries(declare_matrix_test PRIVATE ktq_import_headers)
   set_target_properties(declare_matrix_test PROPERTIES ENABLE_EXPORTS ON)
-  foreach(_dm_dep libref libquant libgeneric libr4d libr3d libhalo qwen4exp_fp8 qwen35_fp8
-                  qwen35_bf16 gemma4 gemma4_bf16 ernie55 mistrallarge5)
+  foreach(_dm_dep libref libquant libgeneric libr4d libr3d libhalo libbw ktqi qwen4exp_fp8 qwen35_fp8
+                  qwen35_bf16 gemma4 gemma4_bf16 gemma4_ktq ernie55 mistrallarge5)
     if(TARGET ${_dm_dep})
       add_dependencies(declare_matrix_test ${_dm_dep})
     endif()
@@ -1139,11 +1140,14 @@ set_tests_properties(ops_doc PROPERTIES
 # libr3d and libhalo are only loaded beside the others where a build has gfx11 targets (the image
 # builds all five). tests/kernel_schema_sync.sh diffs every one this build produced at once.
 set(RAD_SCHEMA_SYNC_PLUGINS)
-foreach(p libref libavx libgeneric libr4d libr3d libhalo libr2d libcdna libv20 libbw glm spechub lora_plain exl3i)
+foreach(p libref libavx libgeneric libr4d libr3d libhalo libr2d libcdna libv20 libbw glm spechub lora_plain exl3i ktqi)
   if(TARGET ${p})
     list(APPEND RAD_SCHEMA_SYNC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/${p}.so)
   endif()
 endforeach()
+if(TARGET ktqi_schema_probe AND NOT TARGET ktqi)
+  list(APPEND RAD_SCHEMA_SYNC_PLUGINS ${RAD_PLUGIN_OUT}/testkernels/ktqiprobe/ktqi_schema_probe.so)
+endif()
 if(TARGET bw_schema_probe)
   list(APPEND RAD_SCHEMA_SYNC_PLUGINS ${RAD_PLUGIN_OUT}/testkernels/bwprobe/bw_schema_probe.so)
 endif()

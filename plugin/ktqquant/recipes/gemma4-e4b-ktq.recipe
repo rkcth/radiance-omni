@@ -1,0 +1,84 @@
+# gemma4-e4b-ktq.recipe -- Gemma 4 E4B / Nemotron 3.5 Bolt E4B (42 layers, KV-shared, PLE)
+# over a KTQ output level <level>.
+#
+#   python3 -B -I tools/ktq_level_stamp.py <level>        # once, before converting
+#   python3 -B -I tools/ktq_recipe_check.py --arch gemma4 \
+#       --recipe plugins/ktquant/recipes/gemma4-e4b-ktq.recipe <level> <checkpoint>
+#   rad-convert <checkpoint> [--draft-model <dflash-checkpoint>] \
+#       --recipe plugins/ktquant/recipes/gemma4-e4b-ktq.recipe \
+#       --set quantization_config.quant_method=ktq \
+#       --max-ctx 131072 -o gemma4-e4b-ktq.rad
+#
+# Quantized as ktqi (codebook mad, from <level>):
+# - Trunk attention (attn_q, attn_k, attn_v, attn_o) and dense MLP (ffn_gate_up, ffn_down).
+#   KV-shared upper layers have no k_proj or v_proj; attn_k and attn_v match nothing there.
+# - Per-layer embedding (PLE) projections (ple_gate, ple_proj, ple_model_proj) stay BF16 here
+#   for zero-overhead edge accuracy; switch them to `ktqi src=<level> codebook=mad` if quantized
+#   in <level>. ple_token_embd.weight uses w5nl RTN (or `ktqi` / `cast dtype=bf16`).
+# Kept as RTN / BF16 from the checkpoint:
+# - Tied output head (output.weight) in symmetric group-128 int8; token_embd.weight in BF16.
+# - Layer norms, PLE norms, and per-layer scalars in BF16.
+# - Vision tower (v.*) in BF16; unmatched audio tower weights (a.*) stay BF16 automatically.
+# - DFlash drafter linears (int8 group-128) and norms (F32) when --draft-model is passed.
+
+# -- KTQ trunk attention and dense MLP (from <level>)
+blk.*.attn_q.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_k.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_v.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_o.weight              ktqi  src=<level> codebook=mad
+blk.*.ffn_gate_up.weight         ktqi  src=<level> codebook=mad
+blk.*.ffn_down.weight            ktqi  src=<level> codebook=mad
+
+# -- Per-layer embedding (PLE) table and projections
+ple_token_embd.weight            rtn    table=w5nl group=128 scale=bf16 transform=fwht128 rule=search
+ple_model_proj.weight            cast   dtype=bf16
+ple_proj_norm.weight             cast   dtype=bf16
+blk.*.ple_gate.weight            cast   dtype=bf16
+blk.*.ple_proj.weight            cast   dtype=bf16
+blk.*.ple_post_norm.weight       cast   dtype=bf16
+
+# -- Tied head (int8) and plain BF16 trunk weights from the checkpoint
+output.weight                    rtn    codes=i8 group=128 scale=bf16 clamp=sym
+token_embd.weight                cast   dtype=bf16
+output_norm.weight               cast   dtype=bf16
+blk.*.attn_norm.weight           cast   dtype=bf16
+blk.*.attn_q_norm.weight         cast   dtype=bf16
+blk.*.attn_k_norm.weight         cast   dtype=bf16
+blk.*.attn_post_norm.weight      cast   dtype=bf16
+blk.*.ffn_norm.weight            cast   dtype=bf16
+blk.*.ffn_post_norm.weight       cast   dtype=bf16
+blk.*.layer_scalar               cast   dtype=bf16
+
+# -- Vision and video tower BF16 rows (rad_block_gemma4_vision.h)
+v.patch.weight                   cast   dtype=bf16
+v.pos_x.weight                   cast   dtype=bf16
+v.pos_y.weight                   cast   dtype=bf16
+v.embed.weight                   cast   dtype=bf16
+v.std_bias                       cast   dtype=bf16
+v.std_scale                      cast   dtype=bf16
+v.blk.*.in_norm                  cast   dtype=bf16
+v.blk.*.qkv                      cast   dtype=bf16
+v.blk.*.q_norm                   cast   dtype=bf16
+v.blk.*.k_norm                   cast   dtype=bf16
+v.blk.*.o                        cast   dtype=bf16
+v.blk.*.post_attn                cast   dtype=bf16
+v.blk.*.pre_ff                   cast   dtype=bf16
+v.blk.*.gate_up                  cast   dtype=bf16
+v.blk.*.down                     cast   dtype=bf16
+v.blk.*.post_ff                  cast   dtype=bf16
+
+# -- Optional DFlash drafter (rad_gemma4_dflash.h) when --draft-model is passed
+dflash.fc.weight                 rtn    codes=i8 group=128 scale=f16 clamp=sym
+dflash.hidden_norm.weight        cast   dtype=f32
+dflash.norm.weight               cast   dtype=f32
+dflash.blk.*.attn_norm.weight    cast   dtype=f32
+dflash.blk.*.ffn_norm.weight     cast   dtype=f32
+dflash.blk.*.attn_q_norm.weight  cast   dtype=f32
+dflash.blk.*.attn_k_norm.weight  cast   dtype=f32
+dflash.blk.*.attn_q.weight       rtn    codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.attn_k.weight       rtn    codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.attn_v.weight       rtn    codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.attn_output.weight  rtn    codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.ffn_gate_up.weight  rtn    codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.ffn_down.weight     rtn    codes=i8 group=128 scale=f16 clamp=sym
+dflash.draft_head.weight         rtn    codes=i8 group=128 scale=f16 clamp=sym

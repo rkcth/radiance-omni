@@ -5,6 +5,7 @@
  * tools/ops_doc_check.sh with 0 disagreements).
  */
 #include "bw_plugin.h"
+#include "bw_ktqi.h"
 #include "rad_spechub.h"
 #include "bw_ar_logic.h"
 
@@ -1114,6 +1115,49 @@ static const RadConstraint cQsaBlockKey[] = {
     { "n",     RAD_C_LE, 256, nullptr },
     { "dtype", RAD_C_IN, 0,   "bf16,f16,f32" },
 };
+static const RadConstraint cKtqiDenseF16[] = {
+    { "M",        RAD_C_GE,  1,   nullptr },
+    { "codebook", RAD_C_IN,  0,   "mad" },
+    { "act",      RAD_C_IN,  0,   "f16" },
+    { "K",        RAD_C_GE,  128, nullptr },
+    { "K",        RAD_C_DIV, 128, nullptr },
+    { "N",        RAD_C_GE,  128, nullptr },
+    { "N",        RAD_C_DIV, 128, nullptr },
+};
+static const RadConstraint cKtqiDenseA8[] = {
+    { "M",        RAD_C_GE,  1,   nullptr },
+    { "codebook", RAD_C_IN,  0,   "mad" },
+    { "act",      RAD_C_IN,  0,   "a8t a8g128 a8g256 a8g512 a8g1024" },
+    { "K",        RAD_C_GE,  128, nullptr },
+    { "K",        RAD_C_DIV, 128, nullptr },
+    { "N",        RAD_C_GE,  128, nullptr },
+    { "N",        RAD_C_DIV, 128, nullptr },
+};
+static const RadConstraint cKtqiActq[] = {
+    { "M",      RAD_C_GE,  1,                  nullptr },
+    { "K",      RAD_C_GE,  128,                nullptr },
+    { "K",      RAD_C_DIV, 128,                nullptr },
+    { "planes", RAD_C_GE,  1,                  nullptr },
+    { "planes", RAD_C_LE,  KTQI_AQ_MAX_PLANES, nullptr },
+};
+static const RadConstraint cKtqiNtPrep[] = {
+    { "M",      RAD_C_GE,  1,                    nullptr },
+    { "K",      RAD_C_GE,  128,                  nullptr },
+    { "K",      RAD_C_DIV, 128,                  nullptr },
+    { "planes", RAD_C_GE,  1,                    nullptr },
+    { "planes", RAD_C_LE,  KTQI_PREP_MAX_PLANES, nullptr },
+};
+static const RadConstraint cKtqiRerank[] = {
+    { "M",        RAD_C_GE,  1,                 nullptr },
+    { "R",        RAD_C_GE,  1,                 nullptr },
+    { "R",        RAD_C_LE,  KTQI_RERANK_MAX_R, nullptr },
+    { "codebook", RAD_C_IN,  0,                 "mad" },
+    { "K",        RAD_C_GE,  128,               nullptr },
+    { "K",        RAD_C_DIV, 128,               nullptr },
+    { "N",        RAD_C_GE,  128,               nullptr },
+    { "N",        RAD_C_DIV, 128,               nullptr },
+};
+
 static const RadConstraint cLoraShrink[] = {
     { "R",     RAD_C_GE, 1,       nullptr },
     { "R",     RAD_C_LE, 65536,   nullptr },
@@ -1439,6 +1483,13 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_lora_expand",                    "lora_expand",                    "gemm", "sm_120 multi-LoRA tiled FP32 expand",   BW_PRIO_ONLY,       cLoraExpand,   bw_rad_lora_expand,               bw_shape_lora_expand,          0),
     BW_ROW("bw_lora_expand_mm",                 "lora_expand_mm",                 "gemm", "sm_120 multi-LoRA MMA expand",          BW_PRIO_ONLY,       cLoraExpand,   bw_rad_lora_expand_mm,            bw_shape_lora_expand_mm,       0),
 
+    /* EXL3 / KTQ Phase 1 Dense MVP (bw_ktqi.cu, KTQI_IFACE_VERSION 10) */
+    BW_ROW_FULL("bw_ktqi_dense_f16",            KTQI_OP_NT,                       "gemm", "sm_120 KTQ/EXL3 dense linear (f16 HMMA)",    BW_PRIO_GEMM_IQR,   cKtqiDenseF16, nullptr, bw_rad_ktqi_dense,   bw_rad_ktqi_dense_scratch,  bw_rad_layout_ktqi_dense,   bw_rad_relayout_ktqi_dense,   bw_shape_ktqi_dense,   bw_rad_unrelayout_ktqi_dense,   0),
+    BW_ROW_FULL("bw_ktqi_dense_a8",             KTQI_OP_NT,                       "gemm", "sm_120 KTQ/EXL3 dense linear (dp4a + IMMA)", BW_PRIO_GEMM_IQR,   cKtqiDenseA8,  nullptr, bw_rad_ktqi_dense,   bw_rad_ktqi_dense_scratch,  bw_rad_layout_ktqi_dense,   bw_rad_relayout_ktqi_dense,   bw_shape_ktqi_dense,   bw_rad_unrelayout_ktqi_dense,   0),
+    BW_ROW_FULL("bw_ktqi_actq",                 KTQI_OP_ACTQ,                     "quant","sm_120 KTQ/EXL3 multi-plane A8 quantizer",   BW_PRIO_ONLY,       cKtqiActq,     nullptr, bw_rad_ktqi_actq,    nullptr,                    bw_rad_layout_ktqi_actq,    bw_rad_relayout_ktqi_actq,    bw_shape_ktqi_actq,    bw_rad_unrelayout_ktqi_actq,    0),
+    BW_ROW_FULL("bw_ktqi_nt_prep",              KTQI_OP_PREP,                     "quant","sm_120 KTQ/EXL3 multi-suh f16 rotation",     BW_PRIO_ONLY,       cKtqiNtPrep,   nullptr, bw_rad_ktqi_nt_prep, nullptr,                    bw_rad_layout_ktqi_nt_prep, bw_rad_relayout_ktqi_nt_prep, bw_shape_ktqi_nt_prep, bw_rad_unrelayout_ktqi_nt_prep, 0),
+    BW_ROW_FULL("bw_ktqi_rerank",               KTQI_OP_RERANK,                   "select","sm_120 KTQ/EXL3 candidate head rerank",     BW_PRIO_ONLY,       cKtqiRerank,   nullptr, bw_rad_ktqi_rerank,  bw_rad_ktqi_rerank_scratch, bw_rad_layout_ktqi_dense,   bw_rad_relayout_ktqi_dense,   bw_shape_ktqi_rerank,  bw_rad_unrelayout_ktqi_dense,   0),
+
     /* Speculative maximal-coupling kernels (bw_spechub.cu) */
     BW_ROW("bw_mtp_couple_propose",             "mtp_couple_propose",             "draft","sm_120 coupled MTP propose (FP64)",     BW_PRIO_ONLY,       cSpecPropose,  bw_rad_mtp_couple_propose,        bw_shape_mtp_couple_propose,   0),
     BW_ROW("bw_mtp_couple_verify",              "mtp_couple_verify",              "draft","sm_120 coupled/RRS/block verify",       BW_PRIO_ONLY,       cSpecVerify,   bw_rad_mtp_couple_verify,         bw_shape_mtp_couple_verify,    0),
@@ -1449,12 +1500,18 @@ static const RadKernelInfo kBwKernels[] = {
 extern "C" {
 
 int rad_kernel_schema_count(void) {
-    return (int)(sizeof(kBwSchemas) / sizeof(kBwSchemas[0]));
+    return (int)(sizeof(kBwSchemas) / sizeof(kBwSchemas[0])) + 4;
 }
 
 const RadOpSchema* rad_kernel_schema_at(int i) {
-    if (i < 0 || i >= rad_kernel_schema_count()) return nullptr;
-    return &kBwSchemas[i];
+    const int base = (int)(sizeof(kBwSchemas) / sizeof(kBwSchemas[0]));
+    if (i < 0 || i >= base + 4) return nullptr;
+    if (i < base) return &kBwSchemas[i];
+    const int j = i - base;
+    if (j == 0) return ktqi_schema_at(0);
+    if (j == 1) return ktqi_schema_at(1);
+    if (j == 2) return ktqi_prep_schema();
+    return ktqi_rerank_schema();
 }
 
 int rad_kernel_count(void) {

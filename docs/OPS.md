@@ -532,6 +532,17 @@ MTP, DFlash2, DSpark, LiliCorr and maximal-coupling (`plugin/spechub`) speculati
 | `attn_res_mix4` | `M`(range) `n` `n_state` `eps`:f64 `dtype` | `states`?, `cur`, `q0`w, `q1`w, `q2`w, `q3`w → `y0`, `y1`, `y2`, `y3` |
 | `mtp_enter` | `M`(range) `n` `hc` `eps`:f64 `dtype` `wadd`:f64/opt `ngroup`/opt `fc`/opt | `h`, `e`, `w_h`w, `w_e`w, `fc_h`w, `fc_e`w → `x` |
 
+## KTQ / EXL3 Phase 1 Dense Ops
+
+Fractional 1/8-bit trellis dense linears, multi-plane activation quantizers/preparers, and candidate rerank (`plugin/ktqimport`, `plugin/ktqi`, `libbw`, `libref`).
+
+| op | params | operands |
+|---|---|---|
+| `ktqi_dense` | `M` `N` `K` `rate` `codebook` `act`/opt `aq_plane`/opt `aq_planes`/opt `int8_verify`/opt `row0`/opt `rec_rows`/opt | `a`, `record`w, `suh`w, `svh`w, `suh1`w? → `y`, `aq`? |
+| `ktqi_actq` | `M` `K` `planes` `pre`/opt `eps`:f64/opt `wadd`:f64/opt `form`/opt `res`/opt `limit`:f64/opt `post`/opt `scale`/opt `post_eps`:f64/opt | `x`, `s0`w, `s1`w?, `s2`w?, `s3`w?, `s4`w?, `s5`w? → `out`, `x2`?, `g`w?, `h`?, `res`?, `xo`?, `w_post`w?, `scalar`w? |
+| `ktqi_nt_prep` | `M` `K` `planes` | `x`, `s0`w, `s1`w?, `s2`w?, `s3`w?, `s4`w?, `s5`w? → `out` |
+| `ktqi_rerank` | `M` `R` `N` `K` `rate` `codebook` `vocab_off`/opt | `x`, `record`w, `suh`w, `svh`w, `idx_in` → `idx`, `val`, `pairs`? |
+
 ## Adding an Op
 
 1. Declare the op schema in `libref` (or the owning kernel plugin) via `RadOpSchema`.
