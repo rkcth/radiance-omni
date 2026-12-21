@@ -8426,6 +8426,367 @@ void test_wave_b2a_ple_vision_elem(const LoadedPlugin& bw, const LoadedPlugin& r
             report("bw_scatter_add_rows", "scatter_add_rows", ok && err <= 1.0, err, 1.0);
         }
     }
+
+    /* 15i. bw_pixtral_merge: multi-image variable grids (2x4 + 4x2 = 16 patches, merge=2, BF16 + F32) */
+    {
+        const int64_t M = 16, N = 16, K = 2, out_rows = M / (K * K), out_cols = N * K * K;
+        std::vector<int32_t> hCoord(static_cast<size_t>(4 * M), 0);
+        /* Image 0: 2x4 (8 patches), Image 1: 4x2 (8 patches) */
+        const int imgs[2][2] = { { 2, 4 }, { 4, 2 } };
+        int64_t cur = 0;
+        for (int im = 0; im < 2; ++im) {
+            const int H = imgs[im][0], W = imgs[im][1];
+            for (int r = 0; r < H; ++r) {
+                for (int c = 0; c < W; ++c) {
+                    hCoord[0 * M + cur] = r;
+                    hCoord[1 * M + cur] = c;
+                    hCoord[2 * M + cur] = H;
+                    hCoord[3 * M + cur] = W;
+                    ++cur;
+                }
+            }
+        }
+        /* BF16 */
+        {
+            std::vector<uint16_t> hX(static_cast<size_t>(M * N));
+            for (auto& v : hX) v = rad_f32_to_bf16(rand_f32(2.0f));
+            std::vector<uint16_t> hY_r(static_cast<size_t>(out_rows * out_cols), 0xBEEFu);
+            std::vector<uint16_t> hY_b(static_cast<size_t>(out_rows * out_cols), 0xBEEFu);
+            RadParam p[] = { P_I("M", M), P_I("n", N), P_I("merge", K), P_S("dtype", "bf16") };
+            RadTensor rt[] = { make_2d(hX.data(), RAD_BF16, M, N),
+                               make_2d(hCoord.data(), RAD_I32, 4, M),
+                               make_2d(hY_r.data(), RAD_BF16, out_rows, out_cols) };
+            RadArgs ra { rt, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            bool ok = launch_ref_ok(ref, "pixtral_merge", ra);
+            /* Verify non-no-op output. */
+            bool wrote = false;
+            for (uint16_t v : hY_r) if (v != 0xBEEFu) { wrote = true; break; }
+            ok = ok && wrote;
+            /* Hostile boundary checks on libref + real libbw host validation (runs in --cpu-dry-run
+             * too whenever real libbw.so is loaded, returning before any CUDA API call). */
+            RadParam p_bad[] = { P_I("M", 15), P_I("n", N), P_I("merge", K), P_S("dtype", "bf16") };
+            RadTensor rt_bad[] = { make_2d(hX.data(), RAD_BF16, 15, N),
+                                   make_2d(hCoord.data(), RAD_I32, 4, 15),
+                                   make_2d(hY_b.data(), RAD_BF16, out_rows, out_cols) };
+            RadArgs ra_bad { rt_bad, 3, p_bad, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            const RadKernelInfo* rk = ref.find_kernel("pixtral_merge");
+            if (rk && rk->launch) ok = ok && (rk->launch(&ra_bad, nullptr) != RAD_OK);
+            const RadKernelInfo* bk_pm = bw.find_kernel("bw_pixtral_merge");
+            if (bk_pm && bk_pm->launch && bk_pm->launch(nullptr, nullptr) == RAD_E_INVAL) {
+                /* Real libbw.so loaded: exercise pre-launch validation directly on CPU. */
+                ok = ok && (bk_pm->launch(&ra_bad, nullptr) == RAD_E_SHAPE);
+                RadTensor bt_al[] = { make_2d(hX.data(), RAD_BF16, M, N),
+                                      make_2d(hCoord.data(), RAD_I32, 4, M),
+                                      make_2d(hX.data(), RAD_BF16, out_rows, out_cols) };
+                RadArgs ba_al { bt_al, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                ok = ok && (bk_pm->launch(&ba_al, nullptr) == RAD_E_INVAL);
+                RadTensor bt_part[] = { make_2d(hX.data(), RAD_BF16, M, N),
+                                        make_2d(hCoord.data(), RAD_I32, 4, M),
+                                        make_2d(hX.data() + 1, RAD_BF16, out_rows, out_cols) };
+                RadArgs ba_part { bt_part, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                ok = ok && (bk_pm->launch(&ba_part, nullptr) == RAD_E_INVAL);
+            }
+
+            if (g_dry_run) {
+                report("bw_pixtral_merge(bf16)[dry]", "pixtral_merge", ok, 0.0, 0.0);
+            } else {
+                DevBuf dX(hX.size() * 2), dC(hCoord.size() * 4), dY(hY_b.size() * 2);
+                ok = ok && dX.upload(hX.data()) && dC.upload(hCoord.data()) && dY.upload(hY_b.data());
+                RadTensor bt[] = { make_2d(dX.ptr, RAD_BF16, M, N),
+                                   make_2d(dC.ptr, RAD_I32, 4, M),
+                                   make_2d(dY.ptr, RAD_BF16, out_rows, out_cols) };
+                RadArgs ba { bt, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                ok = ok && launch_bw_ok(bw, "bw_pixtral_merge", ba, s) && dY.download(hY_b.data());
+                /* Hostile guard: aliasing x==y must return RAD_E_INVAL. */
+                RadTensor bt_alias[] = { make_2d(dX.ptr, RAD_BF16, M, N),
+                                         make_2d(dC.ptr, RAD_I32, 4, M),
+                                         make_2d(dX.ptr, RAD_BF16, out_rows, out_cols) };
+                RadArgs ba_alias { bt_alias, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                const RadKernelInfo* bk = bw.find_kernel("bw_pixtral_merge");
+                if (bk && bk->launch) ok = ok && (bk->launch(&ba_alias, s) == RAD_E_INVAL);
+                report("bw_pixtral_merge(bf16)", "pixtral_merge", ok && hY_r == hY_b,
+                       (hY_r == hY_b) ? 0.0 : 1.0, 0.0);
+            }
+        }
+        /* F32 */
+        {
+            std::vector<float> hX(static_cast<size_t>(M * N));
+            for (auto& v : hX) v = rand_f32(3.0f);
+            std::vector<float> hY_r(static_cast<size_t>(out_rows * out_cols), -999.0f);
+            std::vector<float> hY_b(static_cast<size_t>(out_rows * out_cols), -999.0f);
+            RadParam p[] = { P_I("M", M), P_I("n", N), P_I("merge", K), P_S("dtype", "f32") };
+            RadTensor rt[] = { make_2d(hX.data(), RAD_F32, M, N),
+                               make_2d(hCoord.data(), RAD_I32, 4, M),
+                               make_2d(hY_r.data(), RAD_F32, out_rows, out_cols) };
+            RadArgs ra { rt, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            bool ok = launch_ref_ok(ref, "pixtral_merge", ra);
+            if (g_dry_run) {
+                report("bw_pixtral_merge(f32)[dry]", "pixtral_merge", ok, 0.0, 0.0);
+            } else {
+                DevBuf dX(hX.size() * 4), dC(hCoord.size() * 4), dY(hY_b.size() * 4);
+                ok = ok && dX.upload(hX.data()) && dC.upload(hCoord.data()) && dY.upload(hY_b.data());
+                RadTensor bt[] = { make_2d(dX.ptr, RAD_F32, M, N),
+                                   make_2d(dC.ptr, RAD_I32, 4, M),
+                                   make_2d(dY.ptr, RAD_F32, out_rows, out_cols) };
+                RadArgs ba { bt, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                ok = ok && launch_bw_ok(bw, "bw_pixtral_merge", ba, s) && dY.download(hY_b.data());
+                report("bw_pixtral_merge(f32)", "pixtral_merge", ok && hY_r == hY_b,
+                       (hY_r == hY_b) ? 0.0 : 1.0, 0.0);
+            }
+        }
+    }
+
+    /* 15j. bw_window_order: multi-frame ragged windows (5x3 + 3x4 = 27 patches, window=2 and 0) */
+    for (int win : { 2, 0 }) {
+        const int64_t M = 27;
+        std::vector<int32_t> hCrd(static_cast<size_t>(4 * M), 0);
+        std::vector<int32_t> hCu = { 0, 15, 27 };
+        const int frames[2][2] = { { 5, 3 }, { 3, 4 } };
+        int64_t cur = 0;
+        for (int f = 0; f < 2; ++f) {
+            for (int r = 0; r < frames[f][0]; ++r) {
+                for (int c = 0; c < frames[f][1]; ++c) {
+                    hCrd[0 * M + cur] = r;
+                    hCrd[1 * M + cur] = c;
+                    hCrd[2 * M + cur] = frames[f][0];
+                    hCrd[3 * M + cur] = frames[f][1];
+                    ++cur;
+                }
+            }
+        }
+        std::vector<int32_t> hIdx_r(M, -1), hInv_r(M, -1), hPos_r(2 * M, -1), hCuw_r(M + 1, -1);
+        std::vector<int32_t> hIdx_b(M, -1), hInv_b(M, -1), hPos_b(2 * M, -1), hCuw_b(M + 1, -1);
+        RadParam p[] = { P_I("M", M), P_I("window", win) };
+        RadTensor rt[] = { make_2d(hCrd.data(), RAD_I32, 4, M), make_1d(hCu.data(), RAD_I32, 3),
+                           make_1d(hIdx_r.data(), RAD_I32, M), make_1d(hInv_r.data(), RAD_I32, M),
+                           make_2d(hPos_r.data(), RAD_I32, 2, M), make_1d(hCuw_r.data(), RAD_I32, M + 1) };
+        RadArgs ra { rt, 6, p, 2, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "window_order", ra);
+        /* Verify bijection idx[inv[p]] == p on reference oracle. */
+        for (int64_t q = 0; ok && q < M; ++q) {
+            const int32_t sl = hInv_r[static_cast<size_t>(q)];
+            if (sl < 0 || sl >= M || hIdx_r[static_cast<size_t>(sl)] != q) ok = false;
+        }
+        const char* tag = win > 0 ? (g_dry_run ? "bw_window_order(w=2)[dry]" : "bw_window_order(w=2)")
+                                  : (g_dry_run ? "bw_window_order(w=0)[dry]" : "bw_window_order(w=0)");
+        if (g_dry_run) {
+            report(tag, "window_order", ok, 0.0, 0.0);
+        } else {
+            DevBuf dCrd(hCrd.size() * 4), dCu(hCu.size() * 4),
+                   dIdx(M * 4), dInv(M * 4), dPos(2 * M * 4), dCuw((M + 1) * 4);
+            ok = ok && dCrd.upload(hCrd.data()) && dCu.upload(hCu.data()) &&
+                 dIdx.upload(hIdx_b.data()) && dInv.upload(hInv_b.data()) &&
+                 dPos.upload(hPos_b.data()) && dCuw.upload(hCuw_b.data());
+            RadTensor bt[] = { make_2d(dCrd.ptr, RAD_I32, 4, M), make_1d(dCu.ptr, RAD_I32, 3),
+                               make_1d(dIdx.ptr, RAD_I32, M), make_1d(dInv.ptr, RAD_I32, M),
+                               make_2d(dPos.ptr, RAD_I32, 2, M), make_1d(dCuw.ptr, RAD_I32, M + 1) };
+            RadArgs ba { bt, 6, p, 2, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_window_order", ba, s) &&
+                 dIdx.download(hIdx_b.data()) && dInv.download(hInv_b.data()) &&
+                 dPos.download(hPos_b.data()) && dCuw.download(hCuw_b.data());
+            const bool exact = (hIdx_r == hIdx_b) && (hInv_r == hInv_b) &&
+                               (hPos_r == hPos_b) && (hCuw_r == hCuw_b);
+            report(tag, "window_order", ok && exact, exact ? 0.0 : 1.0, 0.0);
+        }
+        /* Also verify cu == nullptr and P > M (identity tail) + invalid stride rejection. */
+        if (win == 2) {
+            const int64_t P2 = 30, M2 = 27;
+            std::vector<int32_t> hCrd2(static_cast<size_t>(4 * P2), 0);
+            for (int64_t r = 0; r < 9; ++r) {
+                for (int64_t c = 0; c < 3; ++c) {
+                    const int64_t idx0 = r * 3 + c;
+                    hCrd2[0 * P2 + idx0] = static_cast<int32_t>(r);
+                    hCrd2[1 * P2 + idx0] = static_cast<int32_t>(c);
+                    hCrd2[2 * P2 + idx0] = 9;
+                    hCrd2[3 * P2 + idx0] = 3;
+                }
+            }
+            std::vector<int32_t> i_r(P2, -1), v_r(P2, -1), pos_r(2 * P2, -1), cuw_r(P2 + 1, -1);
+            std::vector<int32_t> i_b(P2, -1), v_b(P2, -1), pos_b(2 * P2, -1), cuw_b(P2 + 1, -1);
+            std::vector<int32_t> hCu2 = { 0, static_cast<int32_t>(M2) };
+            RadTensor empty_cu {};
+            RadParam p2[] = { P_I("M", M2), P_I("window", 2) };
+            /* libref requires explicit cu={0, M2}; bw_window_order also supports cu==nullptr. */
+            RadTensor rt2[] = { make_2d(hCrd2.data(), RAD_I32, 4, P2), make_1d(hCu2.data(), RAD_I32, 2),
+                                make_1d(i_r.data(), RAD_I32, P2), make_1d(v_r.data(), RAD_I32, P2),
+                                make_2d(pos_r.data(), RAD_I32, 2, P2), make_1d(cuw_r.data(), RAD_I32, P2 + 1) };
+            RadArgs ra2 { rt2, 6, p2, 2, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            bool ok2 = launch_ref_ok(ref, "window_order", ra2);
+            for (int64_t q = M2; ok2 && q < P2; ++q) {
+                if (i_r[static_cast<size_t>(q)] != q || v_r[static_cast<size_t>(q)] != q) ok2 = false;
+            }
+            const RadKernelInfo* bk_wo = bw.find_kernel("bw_window_order");
+            if (bk_wo && bk_wo->launch && bk_wo->launch(nullptr, nullptr) == RAD_E_INVAL) {
+                /* Exercise real libbw.so pre-launch stride & overlap guards even in --cpu-dry-run. */
+                RadTensor bad_crd = make_2d(hCrd2.data(), RAD_I32, 4, P2);
+                bad_crd.stride[0] = P2 - 1;
+                RadTensor bt_s[] = { bad_crd, empty_cu, rt2[2], rt2[3], rt2[4], rt2[5] };
+                RadArgs ba_s { bt_s, 6, p2, 2, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                ok2 = ok2 && (bk_wo->launch(&ba_s, nullptr) == RAD_E_STRIDE);
+                RadTensor bt_o[] = { rt2[0], empty_cu, rt2[2], rt2[2], rt2[4], rt2[5] };
+                RadArgs ba_o { bt_o, 6, p2, 2, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                ok2 = ok2 && (bk_wo->launch(&ba_o, nullptr) == RAD_E_INVAL);
+            }
+            if (g_dry_run) {
+                report("bw_window_order(null_cu+tail)[dry]", "window_order", ok2, 0.0, 0.0);
+            } else {
+                DevBuf dCrd2(hCrd2.size() * 4), dI2(P2 * 4), dV2(P2 * 4), dPos2(2 * P2 * 4), dCuw2((P2 + 1) * 4);
+                ok2 = ok2 && dCrd2.upload(hCrd2.data()) && dI2.upload(i_b.data()) &&
+                      dV2.upload(v_b.data()) && dPos2.upload(pos_b.data()) && dCuw2.upload(cuw_b.data());
+                RadTensor bt2[] = { make_2d(dCrd2.ptr, RAD_I32, 4, P2), empty_cu,
+                                    make_1d(dI2.ptr, RAD_I32, P2), make_1d(dV2.ptr, RAD_I32, P2),
+                                    make_2d(dPos2.ptr, RAD_I32, 2, P2), make_1d(dCuw2.ptr, RAD_I32, P2 + 1) };
+                RadArgs ba2 { bt2, 6, p2, 2, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                ok2 = ok2 && launch_bw_ok(bw, "bw_window_order", ba2, s) &&
+                      dI2.download(i_b.data()) && dV2.download(v_b.data()) &&
+                      dPos2.download(pos_b.data()) && dCuw2.download(cuw_b.data());
+                /* Hostile stride check: crd.stride[0] < crd.shape[1] must fail with RAD_E_STRIDE. */
+                RadTensor bad_crd = make_2d(dCrd2.ptr, RAD_I32, 4, P2);
+                bad_crd.stride[0] = P2 - 1;
+                RadTensor bt_bad[] = { bad_crd, empty_cu, bt2[2], bt2[3], bt2[4], bt2[5] };
+                RadArgs ba_bad { bt_bad, 6, p2, 2, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                const RadKernelInfo* bk = bw.find_kernel("bw_window_order");
+                if (bk && bk->launch) ok2 = ok2 && (bk->launch(&ba_bad, s) == RAD_E_STRIDE);
+                const bool exact2 = (i_r == i_b) && (v_r == v_b) && (pos_r == pos_b) && (cuw_r == cuw_b);
+                report("bw_window_order(null_cu+tail)", "window_order", ok2 && exact2, exact2 ? 0.0 : 1.0, 0.0);
+            }
+        }
+    }
+
+    /* 15k. bw_table_add: BF16+BF16, BF16+F32, 3D [rows, L, n], and L=1 in-place y==x + L>1 alias refusal */
+    for (int t_f32 = 0; t_f32 <= 1; ++t_f32) {
+        const int64_t M = 5, N = 13, L = 6;
+        std::vector<uint16_t> hX(static_cast<size_t>(M * N));
+        std::vector<uint16_t> hT16(static_cast<size_t>(L * N));
+        std::vector<float>    hT32(static_cast<size_t>(L * N));
+        for (auto& v : hX) v = rad_f32_to_bf16(rand_f32(2.0f));
+        for (size_t i = 0; i < hT16.size(); ++i) {
+            const float f = rand_f32(1.5f);
+            hT16[i] = rad_f32_to_bf16(f);
+            hT32[i] = f;
+        }
+        std::vector<uint16_t> hY_r(static_cast<size_t>(M * L * N), 0), hY_b(static_cast<size_t>(M * L * N), 0);
+        RadParam p[] = { P_I("M", M), P_I("n", N), P_I("L", L), P_S("dtype", "bf16") };
+        RadTensor rt[] = { make_2d(hX.data(), RAD_BF16, M, N),
+                           t_f32 ? make_2d(hT32.data(), RAD_F32, L, N)
+                                 : make_2d(hT16.data(), RAD_BF16, L, N),
+                           make_3d(hY_r.data(), RAD_BF16, M, L, N) };
+        RadArgs ra { rt, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "table_add", ra);
+        const char* tag = t_f32 ? (g_dry_run ? "bw_table_add(bf16+f32+3d)[dry]" : "bw_table_add(bf16+f32+3d)")
+                                : (g_dry_run ? "bw_table_add(bf16+bf16+3d)[dry]" : "bw_table_add(bf16+bf16+3d)");
+        if (g_dry_run) {
+            report(tag, "table_add", ok, 0.0, 0.0);
+        } else {
+            DevBuf dX(hX.size() * 2), dT(t_f32 ? hT32.size() * 4 : hT16.size() * 2), dY(hY_b.size() * 2);
+            ok = ok && dX.upload(hX.data()) &&
+                 (t_f32 ? dT.upload(hT32.data()) : dT.upload(hT16.data())) && dY.ok;
+            RadTensor bt[] = { make_2d(dX.ptr, RAD_BF16, M, N),
+                               make_2d(dT.ptr, t_f32 ? RAD_F32 : RAD_BF16, L, N),
+                               make_3d(dY.ptr, RAD_BF16, M, L, N) };
+            RadArgs ba { bt, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_table_add", ba, s) && dY.download(hY_b.data());
+            /* L > 1 aliasing y == x must return RAD_E_INVAL. */
+            RadTensor bt_bad[] = { make_2d(dY.ptr, RAD_BF16, M, N), bt[1], bt[2] };
+            RadArgs ba_bad { bt_bad, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            const RadKernelInfo* bk = bw.find_kernel("bw_table_add");
+            if (bk && bk->launch) ok = ok && (bk->launch(&ba_bad, s) == RAD_E_INVAL);
+            report(tag, "table_add", ok && hY_r == hY_b, (hY_r == hY_b) ? 0.0 : 1.0, 0.0);
+        }
+    }
+    /* L == 1 in-place y == x (Muse i8 vision bias path). */
+    {
+        const int64_t M = 7, N = 19, L = 1;
+        std::vector<uint16_t> hX_r(static_cast<size_t>(M * N)), hT(static_cast<size_t>(N));
+        for (auto& v : hX_r) v = rad_f32_to_bf16(rand_f32(2.0f));
+        for (auto& v : hT)   v = rad_f32_to_bf16(rand_f32(1.0f));
+        std::vector<uint16_t> hX_b = hX_r;
+        RadParam p[] = { P_I("M", M), P_I("n", N), P_I("L", L), P_S("dtype", "bf16") };
+        RadTensor rt[] = { make_2d(hX_r.data(), RAD_BF16, M, N), make_1d(hT.data(), RAD_BF16, N),
+                           make_2d(hX_r.data(), RAD_BF16, M, N) };
+        RadArgs ra { rt, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "table_add", ra);
+        if (g_dry_run) {
+            report("bw_table_add(inplace_L1)[dry]", "table_add", ok, 0.0, 0.0);
+        } else {
+            DevBuf dXY(hX_b.size() * 2), dT(hT.size() * 2);
+            ok = ok && dXY.upload(hX_b.data()) && dT.upload(hT.data());
+            RadTensor bt[] = { make_2d(dXY.ptr, RAD_BF16, M, N), make_1d(dT.ptr, RAD_BF16, N),
+                               make_2d(dXY.ptr, RAD_BF16, M, N) };
+            RadArgs ba { bt, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_table_add", ba, s) && dXY.download(hX_b.data());
+            /* Overlapping output row stride must be rejected with RAD_E_STRIDE. */
+            RadTensor bad_y = make_2d(dXY.ptr, RAD_BF16, M, N);
+            bad_y.stride[0] = N - 1;
+            RadTensor bt_bad[] = { make_2d(dXY.ptr, RAD_BF16, M, N), make_1d(dT.ptr, RAD_BF16, N), bad_y };
+            RadArgs ba_bad { bt_bad, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            const RadKernelInfo* bk = bw.find_kernel("bw_table_add");
+            if (bk && bk->launch) ok = ok && (bk->launch(&ba_bad, s) == RAD_E_STRIDE);
+            report("bw_table_add(inplace_L1)", "table_add", ok && hX_r == hX_b,
+                   (hX_r == hX_b) ? 0.0 : 1.0, 0.0);
+        }
+    }
+    /* Rank-5 contiguous tensor [2, 2, 2, 2, 16] (RAD_MAX_RANK==6 folding check). */
+    {
+        const int64_t R = 16, N = 16, L = 1;
+        std::vector<uint16_t> hX(static_cast<size_t>(R * N)), hT(static_cast<size_t>(N));
+        for (auto& v : hX) v = rad_f32_to_bf16(rand_f32(2.0f));
+        for (auto& v : hT) v = rad_f32_to_bf16(rand_f32(1.0f));
+        std::vector<uint16_t> hY_r(static_cast<size_t>(R * N), 0), hY_b(static_cast<size_t>(R * N), 0);
+        auto make_5d = [](void* ptr) {
+            RadTensor t {};
+            t.data = ptr; t.dtype = RAD_BF16; t.rank = 5;
+            t.shape[0] = 2; t.shape[1] = 2; t.shape[2] = 2; t.shape[3] = 2; t.shape[4] = 16;
+            t.stride[0] = 128; t.stride[1] = 64; t.stride[2] = 32; t.stride[3] = 16; t.stride[4] = 1;
+            return t;
+        };
+        RadParam p[] = { P_I("M", R), P_I("n", N), P_I("L", L), P_S("dtype", "bf16") };
+        RadTensor rt[] = { make_5d(hX.data()), make_1d(hT.data(), RAD_BF16, N), make_5d(hY_r.data()) };
+        RadArgs ra { rt, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "table_add", ra);
+        const RadKernelInfo* bk_ta = bw.find_kernel("bw_table_add");
+        if (bk_ta && bk_ta->launch && bk_ta->launch(nullptr, nullptr) == RAD_E_INVAL) {
+            /* Exercise real libbw.so bw_build_row_map validation directly on CPU:
+             * 1. Overlapping output 2D row stride -> RAD_E_STRIDE.
+             * 2. Overlapping 3D outer stride (n_outer==2) -> RAD_E_STRIDE.
+             * 3. Non-contiguous rank-5 (n_outer==4 > 3) -> RAD_E_STRIDE.
+             * 4. L > 1 aliasing y == x -> RAD_E_INVAL. */
+            RadTensor bad2 = make_2d(hY_b.data(), RAD_BF16, R, N);
+            bad2.stride[0] = N - 1;
+            RadTensor bt1[] = { make_2d(hX.data(), RAD_BF16, R, N), make_1d(hT.data(), RAD_BF16, N), bad2 };
+            RadArgs ba1 { bt1, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && (bk_ta->launch(&ba1, nullptr) == RAD_E_STRIDE);
+
+            RadTensor bad3 = make_3d(hY_b.data(), RAD_BF16, 2, 8, N);
+            bad3.stride[0] = 4 * N; bad3.stride[1] = N; bad3.stride[2] = 1;
+            RadTensor bt2[] = { make_2d(hX.data(), RAD_BF16, R, N), make_1d(hT.data(), RAD_BF16, N), bad3 };
+            RadArgs ba2 { bt2, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && (bk_ta->launch(&ba2, nullptr) == RAD_E_STRIDE);
+
+            RadTensor nc5 = make_5d(hY_b.data());
+            nc5.stride[0] = 2000; nc5.stride[1] = 800; nc5.stride[2] = 300; nc5.stride[3] = 20; nc5.stride[4] = 1;
+            RadTensor bt3[] = { make_5d(hX.data()), make_1d(hT.data(), RAD_BF16, N), nc5 };
+            RadArgs ba3 { bt3, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && (bk_ta->launch(&ba3, nullptr) == RAD_E_STRIDE);
+
+            RadParam p_l2[] = { P_I("M", R), P_I("n", N / 2), P_I("L", 2), P_S("dtype", "bf16") };
+            RadTensor bt4[] = { make_2d(hY_b.data(), RAD_BF16, R, N / 2), make_1d(hT.data(), RAD_BF16, N),
+                                make_2d(hY_b.data(), RAD_BF16, R, N) };
+            RadArgs ba4 { bt4, 3, p_l2, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && (bk_ta->launch(&ba4, nullptr) == RAD_E_INVAL);
+        }
+        if (g_dry_run) {
+            report("bw_table_add(rank5)[dry]", "table_add", ok, 0.0, 0.0);
+        } else {
+            DevBuf dX(hX.size() * 2), dT(hT.size() * 2), dY(hY_b.size() * 2);
+            ok = ok && dX.upload(hX.data()) && dT.upload(hT.data()) && dY.ok;
+            RadTensor bt[] = { make_5d(dX.ptr), make_1d(dT.ptr, RAD_BF16, N), make_5d(dY.ptr) };
+            RadArgs ba { bt, 3, p, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_table_add", ba, s) && dY.download(hY_b.data());
+            report("bw_table_add(rank5)", "table_add", ok && hY_r == hY_b,
+                   (hY_r == hY_b) ? 0.0 : 1.0, 0.0);
+        }
+    }
 }
 
 /* ================================================================== 16. Wave B2A: Split-KV FlashDecoding, Tree & Dense Attention */
@@ -9812,8 +10173,8 @@ void test_collectives(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
         return out;
     };
 
-    int n_ar = 0, n_ar_rms = 0;
-    bool ar_ok = true, ar_rms_ok = true;
+    int n_ar = 0, n_ar_rms = 0, n_ag = 0;
+    bool ar_ok = true, ar_rms_ok = true, ag_ok = true;
     int64_t next_group = 90000;
     (void)next_group;
 
@@ -9830,6 +10191,7 @@ void test_collectives(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
         const int world = parse_world(k->name);
         if (world == 0 || !k->init || !k->fini || !k->launch || !k->opd_shape) {
             if (std::strcmp(k->op, "all_reduce") == 0) ar_ok = false;
+            else if (std::strcmp(k->op, "all_gather") == 0) ag_ok = false;
             else ar_rms_ok = false;
             continue;
         }
@@ -10131,10 +10493,266 @@ void test_collectives(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
 #endif
             }
             if (!row_ok) ar_rms_ok = false;
+        } else if (std::strcmp(k->op, "all_gather") == 0) {
+            ++n_ag;
+            bool row_ok = true;
+            for (const auto& dt_pair : std::vector<std::pair<const char*, uint32_t>>{
+                     { "bf16", RAD_BF16 }, { "f32", RAD_F32 }, { "i32", RAD_I32 }, { "i8", RAD_I8 } }) {
+                RadParam ps[] = { P_I("world_size", world), P_I("numel", 256), P_S("dtype", dt_pair.first) };
+                RadOpdDesc d0 {}, d1 {};
+                if (k->opd_shape(ps, 3, 0, &d0) != RAD_OK || d0.dtype != dt_pair.second ||
+                    d0.rank != 1 || d0.shape[0] != 256)
+                    row_ok = false;
+                if (k->opd_shape(ps, 3, 1, &d1) != RAD_OK || d1.dtype != dt_pair.second ||
+                    d1.rank != 1 || d1.shape[0] != 256 * world)
+                    row_ok = false;
+            }
+            /* Validate libref all_gather oracle (world=1 pass-through sanity in dry-run). */
+            if (n_ag == 1) {
+                std::vector<int32_t> gx(16), gy(16, 0);
+                for (int j = 0; j < 16; ++j) gx[static_cast<size_t>(j)] = 100 + j;
+                RadParam rp[] = { P_I("world_size", 1), P_I("numel", 16), P_S("dtype", "i32"), P_I("row", 4) };
+                RadTensor rt[] = { make_1d(gx.data(), RAD_I32, 16), make_1d(gy.data(), RAD_I32, 16) };
+                RadArgs ra { rt, 2, rp, 4, nullptr, 0, nullptr, 0, 1, 0, 1 };
+                row_ok = row_ok && launch_ref_ok(ref, "all_gather", ra) && (gx == gy);
+            }
+
+            /* Pre-launch init/launch validation runs even in --cpu-dry-run when real libbw.so is
+             * loaded (all rejected calls return before touching CUDA; stubs return RAD_E_UNSUPPORTED). */
+            if (k->init && k->fini && k->launch) {
+                RadParam p_null[] = { P_I("world_size", world), P_I("numel", 128), P_S("dtype", "f32") };
+                RadArgs a_null { nullptr, 0, p_null, 3, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                const int lrc = k->launch(&a_null, nullptr);
+                if (lrc != RAD_E_UNSUPPORTED) {
+                    k->fini(nullptr);
+                    if (lrc != RAD_E_STATE) row_ok = false;
+                    void* bad_inst = reinterpret_cast<void*>(0x1);
+                    RadParam p_bad_ws[] = { P_I("world_size", world + 1), P_I("numel", 128), P_S("dtype", "f32") };
+                    if (k->init(p_bad_ws, 3, 0, world, &bad_inst) != RAD_E_SHAPE || bad_inst != nullptr) row_ok = false;
+                    bad_inst = reinterpret_cast<void*>(0x1);
+                    RadParam p_bad_dt[] = { P_I("world_size", world), P_I("numel", 128), P_S("dtype", "fp8_e4m3") };
+                    if (k->init(p_bad_dt, 3, 0, world, &bad_inst) != RAD_E_DTYPE || bad_inst != nullptr) row_ok = false;
+                    bad_inst = reinterpret_cast<void*>(0x1);
+                    RadParam p_bad_u32[] = { P_I("world_size", world), P_I("numel", 0), P_S("dtype", "u32") };
+                    if (k->init(p_bad_u32, 3, 0, world, &bad_inst) != RAD_E_INVAL || bad_inst != nullptr) row_ok = false;
+                    bad_inst = reinterpret_cast<void*>(0x1);
+                    RadParam p_bad_i8[]  = { P_I("world_size", world), P_I("numel", 0), P_S("dtype", "i8") };
+                    if (k->init(p_bad_i8, 3, 0, world, &bad_inst) != RAD_E_INVAL || bad_inst != nullptr) row_ok = false;
+                }
+            }
+
+            if (!g_dry_run) {
+#if defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA
+                k->fini(nullptr);
+                void* bad_inst = reinterpret_cast<void*>(0x1);
+                RadParam p_bad_ws[] = { P_I("world_size", world + 1), P_I("numel", 128), P_S("dtype", "f32") };
+                if (k->init(p_bad_ws, 3, 0, world, &bad_inst) != RAD_E_SHAPE || bad_inst != nullptr) row_ok = false;
+                RadParam p_bad_dt[] = { P_I("world_size", world), P_I("numel", 128), P_S("dtype", "fp8_e4m3") };
+                if (k->init(p_bad_dt, 3, 0, world, &bad_inst) != RAD_E_DTYPE || bad_inst != nullptr) row_ok = false;
+                RadParam ps0[] = { P_I("world_size", world), P_I("numel", 128), P_S("dtype", "f32") };
+                RadArgs a_null { nullptr, 0, ps0, 3, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                if (k->launch(&a_null, nullptr) != RAD_E_STATE) row_ok = false;
+
+                /* Multi-rank single-GPU loopback: flat + row-interleaved (f32, numel=64, row=16)
+                 * + unaligned byte fallback (numel=13, row=0). */
+                const int64_t numel = 64, row_w = 16;
+                const int64_t group = ++next_group;
+                RadParam pi[] = { P_I("world_size", world), P_I("numel", numel), P_S("dtype", "f32"),
+                                  P_I("tp_group", group) };
+                std::vector<void*> insts(static_cast<size_t>(world), nullptr);
+                std::vector<int>   rcs(static_cast<size_t>(world), RAD_E_STATE);
+                std::vector<std::thread> ths;
+                for (int r = 0; r < world; ++r) {
+                    ths.emplace_back([&, r]() {
+                        if (cudaSetDevice(0) != cudaSuccess) { rcs[static_cast<size_t>(r)] = RAD_E_DEVICE; return; }
+                        rcs[static_cast<size_t>(r)] = k->init(pi, 4, r, world, &insts[static_cast<size_t>(r)]);
+                    });
+                }
+                for (auto& t : ths) t.join();
+                bool init_ok = true;
+                for (int r = 0; r < world; ++r)
+                    if (rcs[static_cast<size_t>(r)] != RAD_OK || !insts[static_cast<size_t>(r)]) init_ok = false;
+                row_ok = row_ok && init_ok;
+
+                if (init_ok) {
+                    std::vector<cudaStream_t> sts(static_cast<size_t>(world), nullptr);
+                    bool st_ok = true;
+                    for (int r = 0; r < world; ++r)
+                        if (cudaStreamCreateWithFlags(&sts[static_cast<size_t>(r)], cudaStreamNonBlocking) != cudaSuccess)
+                            st_ok = false;
+                    std::vector<std::vector<float>> hx(static_cast<size_t>(world), std::vector<float>(static_cast<size_t>(numel)));
+                    std::deque<DevBuf> dx, dy;
+                    for (int r = 0; r < world; ++r) {
+                        for (int64_t j = 0; j < numel; ++j)
+                            hx[static_cast<size_t>(r)][static_cast<size_t>(j)] = static_cast<float>(r * 1000 + j);
+                        dx.emplace_back(static_cast<size_t>(numel) * 4);
+                        dy.emplace_back(static_cast<size_t>(numel * world) * 4);
+                        st_ok = st_ok && dx.back().upload(hx[static_cast<size_t>(r)].data());
+                    }
+                    bool launch_ok = st_ok;
+                    /* 1. Aliasing guard: x == y must return RAD_E_INVAL. */
+                    if (launch_ok) {
+                        RadTensor ba_t[] = { make_1d(dx[0].ptr, RAD_F32, numel), make_1d(dx[0].ptr, RAD_F32, numel * world) };
+                        RadArgs ba_a { ba_t, 2, pi, 4, nullptr, 0, insts[0], 0, 1, 0, world };
+                        if (k->launch(&ba_a, sts[0]) != RAD_E_INVAL) launch_ok = false;
+                    }
+                    /* 2. Flat concatenation (row=0). */
+                    if (launch_ok) {
+                        for (int r = 0; r < world; ++r) {
+                            RadTensor bt[] = { make_1d(dx[static_cast<size_t>(r)].ptr, RAD_F32, numel),
+                                               make_1d(dy[static_cast<size_t>(r)].ptr, RAD_F32, numel * world) };
+                            RadArgs ba { bt, 2, pi, 4, nullptr, 0, insts[static_cast<size_t>(r)], 0, 1, r, world };
+                            if (k->launch(&ba, sts[static_cast<size_t>(r)]) != RAD_OK) launch_ok = false;
+                        }
+                        for (int r = 0; r < world; ++r)
+                            if (cudaStreamSynchronize(sts[static_cast<size_t>(r)]) != cudaSuccess) launch_ok = false;
+                        for (int r = 0; r < world && launch_ok; ++r) {
+                            std::vector<float> hy(static_cast<size_t>(numel * world));
+                            if (!dy[static_cast<size_t>(r)].download(hy.data())) { launch_ok = false; break; }
+                            for (int rr = 0; rr < world; ++rr)
+                                for (int64_t j = 0; j < numel; ++j)
+                                    if (hy[static_cast<size_t>(rr * numel + j)] != hx[static_cast<size_t>(rr)][static_cast<size_t>(j)])
+                                        launch_ok = false;
+                        }
+                    }
+                    /* 3. Row-interleaved (row=16 -> 4 rows of [world][16]). */
+                    if (launch_ok) {
+                        RadParam pir[] = { P_I("world_size", world), P_I("numel", numel), P_S("dtype", "f32"),
+                                           P_I("row", row_w), P_I("tp_group", group) };
+                        for (int r = 0; r < world; ++r) {
+                            RadTensor bt[] = { make_2d(dx[static_cast<size_t>(r)].ptr, RAD_F32, numel / row_w, row_w),
+                                               make_2d(dy[static_cast<size_t>(r)].ptr, RAD_F32, numel / row_w, row_w * world) };
+                            RadArgs ba { bt, 2, pir, 5, nullptr, 0, insts[static_cast<size_t>(r)], 0, 1, r, world };
+                            if (k->launch(&ba, sts[static_cast<size_t>(r)]) != RAD_OK) launch_ok = false;
+                        }
+                        for (int r = 0; r < world; ++r)
+                            if (cudaStreamSynchronize(sts[static_cast<size_t>(r)]) != cudaSuccess) launch_ok = false;
+                        for (int r = 0; r < world && launch_ok; ++r) {
+                            std::vector<float> hy(static_cast<size_t>(numel * world));
+                            if (!dy[static_cast<size_t>(r)].download(hy.data())) { launch_ok = false; break; }
+                            for (int64_t ri = 0; ri < numel / row_w; ++ri)
+                                for (int rr = 0; rr < world; ++rr)
+                                    for (int64_t ci = 0; ci < row_w; ++ci)
+                                        if (hy[static_cast<size_t>((ri * world + rr) * row_w + ci)] !=
+                                            hx[static_cast<size_t>(rr)][static_cast<size_t>(ri * row_w + ci)])
+                                            launch_ok = false;
+                        }
+                    }
+                    /* 4. Non-16B byte-fallback path (numel=13, 52 bytes) + RAD_U32 on dtype="f32"
+                     *    (multi-GPU vocab-parallel Sampler contract) + tail sentinel check. */
+                    if (launch_ok) {
+                        const int64_t n13 = 13;
+                        const std::vector<float> hsent(static_cast<size_t>(numel * world), -12345.0f);
+                        for (int r = 0; r < world; ++r)
+                            if (!dy[static_cast<size_t>(r)].upload(hsent.data())) launch_ok = false;
+                        for (int r = 0; r < world && launch_ok; ++r) {
+                            RadTensor bt[] = { make_1d(dx[static_cast<size_t>(r)].ptr, RAD_U32, n13),
+                                               make_1d(dy[static_cast<size_t>(r)].ptr, RAD_U32, n13 * world) };
+                            RadArgs ba { bt, 2, pi, 4, nullptr, 0, insts[static_cast<size_t>(r)], 0, 1, r, world };
+                            if (k->launch(&ba, sts[static_cast<size_t>(r)]) != RAD_OK) launch_ok = false;
+                        }
+                        for (int r = 0; r < world && launch_ok; ++r)
+                            if (cudaStreamSynchronize(sts[static_cast<size_t>(r)]) != cudaSuccess) launch_ok = false;
+                        for (int r = 0; r < world && launch_ok; ++r) {
+                            /* dy[r] holds numel * world floats; download full buffer to avoid overflow. */
+                            std::vector<float> hy(static_cast<size_t>(numel * world));
+                            if (!dy[static_cast<size_t>(r)].download(hy.data())) { launch_ok = false; break; }
+                            for (int rr = 0; rr < world; ++rr)
+                                for (int64_t j = 0; j < n13; ++j)
+                                    if (hy[static_cast<size_t>(rr * n13 + j)] != hx[static_cast<size_t>(rr)][static_cast<size_t>(j)])
+                                        launch_ok = false;
+                            for (int64_t j = n13 * world; j < numel * world; ++j)
+                                if (hy[static_cast<size_t>(j)] != -12345.0f) launch_ok = false;
+                        }
+                    }
+                    /* 5. Mixed alignment across ranks (rank 0 +4B unaligned -> bytes_kernel,
+                     *    peers 1..world-1 16B aligned -> vec_kernel) verifying identical 16B handshake. */
+                    if (launch_ok) {
+                        const int64_t n16 = 16; /* 64B, multiple of 16B */
+                        for (int r = 0; r < world; ++r) {
+                            void* yptr = (r == 0) ? static_cast<void*>(static_cast<float*>(dy[0].ptr) + 1)
+                                                  : dy[static_cast<size_t>(r)].ptr;
+                            RadTensor bt[] = { make_1d(dx[static_cast<size_t>(r)].ptr, RAD_F32, n16),
+                                               make_1d(yptr, RAD_F32, n16 * world) };
+                            RadArgs ba { bt, 2, pi, 4, nullptr, 0, insts[static_cast<size_t>(r)], 0, 1, r, world };
+                            if (k->launch(&ba, sts[static_cast<size_t>(r)]) != RAD_OK) launch_ok = false;
+                        }
+                        for (int r = 0; r < world && launch_ok; ++r)
+                            if (cudaStreamSynchronize(sts[static_cast<size_t>(r)]) != cudaSuccess) launch_ok = false;
+                        for (int r = 0; r < world && launch_ok; ++r) {
+                            std::vector<float> hy(static_cast<size_t>(numel * world));
+                            if (!dy[static_cast<size_t>(r)].download(hy.data())) { launch_ok = false; break; }
+                            const int64_t base = (r == 0) ? 1 : 0;
+                            for (int rr = 0; rr < world; ++rr)
+                                for (int64_t j = 0; j < n16; ++j)
+                                    if (hy[static_cast<size_t>(base + rr * n16 + j)] != hx[static_cast<size_t>(rr)][static_cast<size_t>(j)])
+                                        launch_ok = false;
+                        }
+                    }
+                    /* 6. Exercise dtype codes 3 (i32) and 4 (i8, esize==1) on world==2. */
+                    if (launch_ok && world == 2) {
+                        for (int dt_case = 0; dt_case < 2 && launch_ok; ++dt_case) {
+                            const char* dts = dt_case == 0 ? "i32" : "i8";
+                            const uint32_t rdt = dt_case == 0 ? RAD_I32 : RAD_I8;
+                            const int eb = dt_case == 0 ? 4 : 1;
+                            const int64_t nn = 37;
+                            const int64_t g_dt = ++next_group;
+                            RadParam pd[] = { P_I("world_size", 2), P_I("numel", nn), P_S("dtype", dts), P_I("tp_group", g_dt) };
+                            void* ins2[2] = { nullptr, nullptr };
+                            int rc2[2] = { RAD_E_STATE, RAD_E_STATE };
+                            std::thread t0([&]() { if (cudaSetDevice(0) == cudaSuccess) rc2[0] = k->init(pd, 4, 0, 2, &ins2[0]); });
+                            std::thread t1([&]() { if (cudaSetDevice(0) == cudaSuccess) rc2[1] = k->init(pd, 4, 1, 2, &ins2[1]); });
+                            t0.join(); t1.join();
+                            if (rc2[0] != RAD_OK || rc2[1] != RAD_OK || !ins2[0] || !ins2[1]) {
+                                launch_ok = false;
+                            } else {
+                                std::vector<uint8_t> hx0(static_cast<size_t>(nn * eb)), hx1(static_cast<size_t>(nn * eb));
+                                for (size_t i = 0; i < hx0.size(); ++i) {
+                                    hx0[i] = static_cast<uint8_t>((i * 7 + 3) & 0x7F);
+                                    hx1[i] = static_cast<uint8_t>((i * 11 + 5) & 0x7F);
+                                }
+                                DevBuf bx0(hx0.size()), bx1(hx1.size()), by0(hx0.size() * 2), by1(hx1.size() * 2);
+                                if (!bx0.upload(hx0.data()) || !bx1.upload(hx1.data()) || !by0.ok || !by1.ok) {
+                                    launch_ok = false;
+                                } else {
+                                    RadTensor t_0[] = { make_1d(bx0.ptr, rdt, nn), make_1d(by0.ptr, rdt, nn * 2) };
+                                    RadTensor t_1[] = { make_1d(bx1.ptr, rdt, nn), make_1d(by1.ptr, rdt, nn * 2) };
+                                    RadArgs a_0 { t_0, 2, pd, 4, nullptr, 0, ins2[0], 0, 1, 0, 2 };
+                                    RadArgs a_1 { t_1, 2, pd, 4, nullptr, 0, ins2[1], 0, 1, 1, 2 };
+                                    if (k->launch(&a_0, sts[0]) != RAD_OK || k->launch(&a_1, sts[1]) != RAD_OK ||
+                                        cudaStreamSynchronize(sts[0]) != cudaSuccess ||
+                                        cudaStreamSynchronize(sts[1]) != cudaSuccess) {
+                                        launch_ok = false;
+                                    } else {
+                                        std::vector<uint8_t> hy0(hx0.size() * 2), hy1(hx1.size() * 2);
+                                        if (!by0.download(hy0.data()) || !by1.download(hy1.data()) ||
+                                            std::memcmp(hy0.data(), hx0.data(), hx0.size()) != 0 ||
+                                            std::memcmp(hy0.data() + hx0.size(), hx1.data(), hx1.size()) != 0 ||
+                                            hy0 != hy1)
+                                            launch_ok = false;
+                                    }
+                                }
+                            }
+                            if (ins2[0]) k->fini(ins2[0]);
+                            if (ins2[1]) k->fini(ins2[1]);
+                        }
+                    }
+                    row_ok = row_ok && launch_ok;
+                    for (int r = 0; r < world; ++r)
+                        if (sts[static_cast<size_t>(r)]) cudaStreamDestroy(sts[static_cast<size_t>(r)]);
+                }
+                for (int r = 0; r < world; ++r)
+                    if (insts[static_cast<size_t>(r)]) k->fini(insts[static_cast<size_t>(r)]);
+                if (row_ok) g_tested_kernels.insert(k->name);
+#endif
+            }
+            if (!row_ok) ag_ok = false;
         }
     }
     report(g_dry_run ? "bw_all_reduce(12_rows)[dry]" : "bw_all_reduce(12_rows_loopback)",
            "all_reduce", ar_ok && n_ar == 12, (ar_ok && n_ar == 12) ? 0.0 : 1.0, 0.0);
+    report(g_dry_run ? "bw_all_gather(8_rows)[dry]" : "bw_all_gather(8_rows_loopback)",
+           "all_gather", ag_ok && n_ag == 8, (ag_ok && n_ag == 8) ? 0.0 : 1.0, 0.0);
     report(g_dry_run ? "bw_ar_rmsnorm(8_rows)[dry]" : "bw_ar_rmsnorm(8_rows_loopback)",
            "ar_rmsnorm", ar_rms_ok && n_ar_rms == 8, (ar_rms_ok && n_ar_rms == 8) ? 0.0 : 1.0, 0.0);
 }

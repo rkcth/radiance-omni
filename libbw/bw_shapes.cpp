@@ -2150,6 +2150,38 @@ int bw_shape_all_reduce(const RadParam* p, int n_p, int operand, RadOpdDesc* out
     return o.finish(operand, out);
 }
 
+int bw_shape_all_gather(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t numel = gi(p, n_p, "numel", 0);
+    const int64_t W     = gi(p, n_p, "world_size", 1);
+    if (numel <= 0 || W <= 0 || numel > INT64_MAX / W) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    OpdList o;
+    o.t(D, { numel });
+    o.t(D, { numel * W });
+    return o.finish(operand, out);
+}
+
+int bw_shape_pixtral_merge(const RadParam*, int, int, RadOpdDesc*) {
+    return RAD_E_UNSUPPORTED;
+}
+
+int bw_shape_window_order(const RadParam*, int, int, RadOpdDesc*) {
+    return RAD_E_UNSUPPORTED;
+}
+
+int bw_shape_table_add(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0);
+    const int64_t n = gi(p, n_p, "n", 0);
+    const int64_t L = gi(p, n_p, "L", 0);
+    if (M <= 0 || n <= 0 || L <= 0 || n > INT64_MAX / L) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    OpdList o;
+    o.t(D, { M, n });
+    o.t(D, { L, n });
+    o.t(D, { M, L * n });
+    return o.finish(operand, out);
+}
+
 int bw_shape_ar_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0);
     const int64_t n = gi(p, n_p, "n", 0);

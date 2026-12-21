@@ -197,7 +197,7 @@ int chat_format_check(const ChatFormat& f, std::string* why) {
         return no("reasoning_close is only whitespace");
     if ((uint32_t)f.reasoning_in_prompt > (uint32_t)ChatThink::Never)
         return no("reasoning_in_prompt is not a RAD_CHAT_THINK_* value");
-    if ((uint32_t)f.args_form > (uint32_t)ChatArgs::Harmony)
+    if ((uint32_t)f.args_form > (uint32_t)ChatArgs::Muse)
         return no("args_form is not a RAD_CHAT_ARGS_* value");
     if (f.harmony())
         return RAD_OK;
@@ -607,6 +607,11 @@ std::vector<std::string> chat_format_markers(const ChatFormat& f) {
         return { "<|start|>", "<|channel|>", "<|constrain|>", "<|message|>", "<|end|>" };
     }
     std::vector<std::string> out;
+    if (f.muse()) {
+        /* Preserve the Muse channel framing control tokens explicitly while keeping `<|eot|>`
+         * as an EOG stop token. */
+        out = { "<|start|>", "<|message|>", "<|eom|>" };
+    }
     for (const std::string* s : { &f.reasoning_open, &f.reasoning_close, &f.content_open,
                                   &f.section_open,
                                   &f.section_close, &f.call_open, &f.call_close, &f.name_prefix,
@@ -1208,14 +1213,22 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
             };
             if (has_rf) {
                 /* The whole reply: what follows the generation prompt, the reasoning block, and
-                 * the document, fenced or not. */
+                 * the document, fenced or not. For Muse multi-channel format, emit raw JSON after
+                 * the channel frame (`to=user<|message|>`) without markdown fences (matching
+                 * Harmony) because `muse_on` delivers `MCh::User` content verbatim. */
                 b.add_rule("response-format", b.add_schema("response-format-schema",
                                                            *req.json_schema));
                 add_json_rules(b);
                 std::vector<G> root = whole_reply();
-                root.push_back(alt({ seq({ lit("```json"), space(), rule_ref("response-format"), space(),
-                                           lit("```") }),
-                                     rule_ref("response-format") }));
+                if (f.muse()) {
+                    const std::string ans_open = f.message_open + f.content_open;
+                    if (!ans_open.empty()) root.push_back(opt(seq({ lit(ans_open), space() })));
+                    root.push_back(rule_ref("response-format"));
+                } else {
+                    root.push_back(alt({ seq({ lit("```json"), space(), rule_ref("response-format"), space(),
+                                               lit("```") }),
+                                         rule_ref("response-format") }));
+                }
                 b.add_rule("root", render(seq(std::move(root))));
                 return;
             }

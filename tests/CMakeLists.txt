@@ -42,7 +42,7 @@ set(RAD_SUITE_CORE_TESTS
     kv_window_test mtp_block_test mtp_rrs_test p4b_kv_ring_test place_test plugin_options_test
     plugin_test shard_auto_test share_test spechub_wiring_test systemone_test xstats_test yarn_test)
 set(RAD_SUITE_TEXT_TESTS
-    adversarial_input_test chat_test chatparse_harmony_test ernie55_chat_test json_test
+    adversarial_input_test chat_test chatparse_harmony_test chatparse_muse_test ernie55_chat_test json_test
     mistrallarge5_chat_test
     precompiled_test readout_test spark25_chat_test text_split_test text_test tokenizer_regex_test
     trigger_test wire_test)
@@ -930,7 +930,7 @@ if(TARGET declare_matrix_test)
   target_link_libraries(declare_matrix_test PRIVATE ktq_import_headers)
   set_target_properties(declare_matrix_test PROPERTIES ENABLE_EXPORTS ON)
   foreach(_dm_dep libref libquant libgeneric libr4d libr3d libhalo libbw ktqi qwen4exp_fp8 qwen35_fp8
-                  qwen35_bf16 gemma4 gemma4_bf16 gemma4_ktq ernie55 mistrallarge5)
+                  qwen35_bf16 gemma4 gemma4_bf16 gemma4_ktq museglimmer museglimmer_ktq ernie55 mistrallarge5)
     if(TARGET ${_dm_dep})
       add_dependencies(declare_matrix_test ${_dm_dep})
     endif()

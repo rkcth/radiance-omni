@@ -551,6 +551,18 @@ static const RadParamSpec   pAllReduce[] = {
 };
 static const RadOperandSpec oAllReduce[] = { INOUT("x"), OUT_O("y") };
 
+static const RadParamSpec   pAllGather[] = {
+    P_INT("world_size"), P_INT("numel"), P_STR("dtype"), P_INTO("row"),
+};
+static const RadOperandSpec oAllGather[] = { OPD("x"), OUT("y") };
+
+static const RadParamSpec   pPixtralMerge[] = { P_INT("M"), P_INT("n"), P_INT("merge"), P_STR("dtype") };
+static const RadOperandSpec oPixtralMerge[] = { OPD("x"), OPD("coord"), OUT("y") };
+static const RadParamSpec   pWindowOrder[]  = { P_INT("M"), P_INT("window") };
+static const RadOperandSpec oWindowOrder[]  = { OPD("crd"), OPD_O("cu"), OUT("idx"), OUT("inv"), OUT("pos"), OUT("cuw") };
+static const RadParamSpec   pTableAdd[]     = { P_INT("M"), P_INT("n"), P_INT("L"), P_STR("dtype") };
+static const RadOperandSpec oTableAdd[]     = { OPD("x"), WGT("t"), OUT("y") };
+
 static const RadParamSpec   pArRmsNorm[] = {
     P_INT("M"), P_INT("n"), P_F64("eps"), P_INT("world_size"), P_STR("dtype"),
     P_F64O("wadd"), P_INTO("wire"),
@@ -723,6 +735,9 @@ static const RadOpSchema kBwSchemas[] = {
     { "grid_embed",                     ARR(pGridEmbed),          ARR(oGridEmbed),          "Align-corners bilinear 2D position embedding on Blackwell sm_120." },
     { "grid_embed_hw",                  ARR(pGridEmbedCpe),       ARR(oGridEmbedCpe),       "Align-false HW bilinear 2D position embedding on Blackwell sm_120." },
     { "grid_embed_pad",                 ARR(pGridEmbed),          ARR(oGridEmbed),          "Zero-padded bilinear 2D position embedding on Blackwell sm_120." },
+    { "pixtral_merge",                  ARR(pPixtralMerge),       ARR(oPixtralMerge),       "Channel-major spatial patch merger packing on Blackwell sm_120." },
+    { "window_order",                   ARR(pWindowOrder),        ARR(oWindowOrder),        "Vision window-attention permutation and rotary coordinates on Blackwell sm_120." },
+    { "table_add",                      ARR(pTableAdd),           ARR(oTableAdd),           "Broadcast row plus learned table rows (f32 sum rounded once) on Blackwell sm_120." },
     { "pool_rows",                      ARR(pPoolRows),           ARR(oUnary),              "Vision k-row mean pooler on Blackwell sm_120." },
     { "pool_cols",                      ARR(pPoolRows),           ARR(oUnary),              "Vision k-column mean pooler on Blackwell sm_120." },
     { "relu",                           ARR(pMnD),                ARR(oUnary),              "Elementwise ReLU on Blackwell sm_120." },
@@ -756,6 +771,7 @@ static const RadOpSchema kBwSchemas[] = {
     { "token_map",                      ARR(pTokenMap),           ARR(oTokenMap),           "Compressed-vocabulary token id remap table on Blackwell sm_120." },
     /* Multi-GPU collectives */
     { "all_reduce",                     ARR(pAllReduce),          ARR(oAllReduce),          "Direct P2P / host-mailbox multi-GPU exact all-reduce on Blackwell sm_120." },
+    { "all_gather",                     ARR(pAllGather),          ARR(oAllGather),          "Direct P2P / host-mailbox multi-GPU all-gather (flat and row-interleaved) on Blackwell sm_120." },
     { "ar_rmsnorm",                     ARR(pArRmsNorm),          ARR(oArRmsNorm),          "Fused exact all-reduce + optional residual add + RMSNorm on Blackwell sm_120." },
     /* Runtime multi-LoRA */
     { "lora_shrink",                    ARR(pLoraShrink),         ARR(oLoraShrink),         "Per-row multi-adapter LoRA shrink (t = x @ lora_a[slot]^T) on Blackwell sm_120." },
@@ -1224,13 +1240,48 @@ BW_AR_RMSNORM_CONSTRAINTS(cArRms3Host, 3, 0);
 BW_AR_RMSNORM_CONSTRAINTS(cArRms4Host, 4, 0);
 BW_AR_RMSNORM_CONSTRAINTS(cArRms8Host, 8, 0);
 
-#define BW_ROW_AR(name_, op_, fam_, doc_, prio_, c_, init_, fini_, fn_, sh_, fuse_) {          \
-    name_, op_, fam_, doc_, "any", "bf16,f16,f32",                                             \
+#define BW_AR_GATHER_CONSTRAINTS(name_, ws_, p2p_)                                   \
+    static const RadConstraint name_[] = {                                           \
+        { "world_size", RAD_C_EQ, (ws_), nullptr },                                  \
+        { "dtype",      RAD_C_IN, 0,     "bf16,f16,fp16,f32,fp32,i32,u32,i8,u8" },   \
+        { RAD_FACT_P2P, RAD_C_EQ, (p2p_), nullptr },                                 \
+    }
+
+BW_AR_GATHER_CONSTRAINTS(cArGather2,     2, 1);
+BW_AR_GATHER_CONSTRAINTS(cArGather3,     3, 1);
+BW_AR_GATHER_CONSTRAINTS(cArGather4,     4, 1);
+BW_AR_GATHER_CONSTRAINTS(cArGather8,     8, 1);
+BW_AR_GATHER_CONSTRAINTS(cArGather2Host, 2, 0);
+BW_AR_GATHER_CONSTRAINTS(cArGather3Host, 3, 0);
+BW_AR_GATHER_CONSTRAINTS(cArGather4Host, 4, 0);
+BW_AR_GATHER_CONSTRAINTS(cArGather8Host, 8, 0);
+
+static const RadConstraint cPixtralMerge[] = {
+    { "M",     RAD_C_GE, 1, nullptr },
+    { "n",     RAD_C_GE, 1, nullptr },
+    { "merge", RAD_C_GE, 1, nullptr },
+    { "dtype", RAD_C_IN, 0, "bf16,f32" },
+};
+static const RadConstraint cWindowOrder[] = {
+    { "M", RAD_C_GE, 1, nullptr },
+};
+static const RadConstraint cTableAdd[] = {
+    { "M",     RAD_C_GE, 1, nullptr },
+    { "n",     RAD_C_GE, 1, nullptr },
+    { "L",     RAD_C_GE, 1, nullptr },
+    { "dtype", RAD_C_IN, 0, "bf16,f16,f32" },
+};
+
+#define BW_ROW_AR_DT(name_, op_, fam_, doc_, dts_, prio_, c_, init_, fini_, fn_, sh_, fuse_) { \
+    name_, op_, fam_, doc_, "any", (dts_),                                                     \
     RAD_DOMAIN_DEVICE, prio_,                                                                  \
     ARR(c_), nullptr, 0, nullptr,                                                              \
     init_, fini_, fn_, nullptr, nullptr, nullptr,                                              \
     sh_, nullptr, fuse_, 0                                                                     \
 }
+
+#define BW_ROW_AR(name_, op_, fam_, doc_, prio_, c_, init_, fini_, fn_, sh_, fuse_)            \
+    BW_ROW_AR_DT(name_, op_, fam_, doc_, "bf16,f16,f32", prio_, c_, init_, fini_, fn_, sh_, fuse_)
 
 #define BW_ROW_FULL(name_, op_, fam_, doc_, prio_, c_, init_, fn_, scratch_, lay_, relay_, sh_, unlay_, caps_) { \
     name_, op_, fam_, doc_, "any", "bf16,f16,f32",                                                                \
@@ -1422,6 +1473,9 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_grid_embed",                     "grid_embed",                     "elem", "sm_120 bilinear 2D grid pos embed",     BW_PRIO_ONLY,       cFloatDt,      bw_rad_grid_embed,                bw_shape_grid_embed,           0),
     BW_ROW("bw_grid_embed_hw",                  "grid_embed_hw",                  "elem", "sm_120 align-false HW grid pos embed",  BW_PRIO_ONLY,       cFloatDt,      bw_rad_grid_embed_hw,             bw_shape_grid_embed_hw,        0),
     BW_ROW("bw_grid_embed_pad",                 "grid_embed_pad",                 "elem", "sm_120 zero-padded 2D grid pos embed",  BW_PRIO_ONLY,       cFloatDt,      bw_rad_grid_embed_pad,            bw_shape_grid_embed,           0),
+    BW_ROW("bw_pixtral_merge",                  "pixtral_merge",                  "vision","sm_120 spatial patch merger pack",       BW_PRIO_ONLY,       cPixtralMerge, bw_rad_pixtral_merge,             bw_shape_pixtral_merge,        0),
+    BW_ROW("bw_window_order",                   "window_order",                   "elem",  "sm_120 vision window permutation",       BW_PRIO_ONLY,       cWindowOrder,  bw_rad_window_order,              bw_shape_window_order,         0),
+    BW_ROW("bw_table_add",                      "table_add",                      "elem",  "sm_120 row plus learned table rows",     BW_PRIO_ONLY,       cTableAdd,     bw_rad_table_add,                 bw_shape_table_add,            0),
     BW_ROW("bw_pool_rows",                      "pool_rows",                      "elem", "sm_120 vision k-row mean pool",         BW_PRIO_ONLY,       cFloatDt,      bw_rad_pool_rows,                 bw_shape_pool_rows,            0),
     BW_ROW("bw_pool_cols",                      "pool_cols",                      "elem", "sm_120 vision k-col mean pool",         BW_PRIO_ONLY,       cFloatDt,      bw_rad_pool_cols,                 bw_shape_pool_cols,            0),
     BW_ROW("bw_relu",                           "relu",                           "elem", "sm_120 ReLU",                           BW_PRIO_ONLY,       cFloatDt,      bw_rad_relu,                      bw_shape_unary,                0),
@@ -1469,6 +1523,14 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW_AR("bw_ar_oneshot_8rank_exact_host", "all_reduce", "ar", "sm_120 8-rank one-shot host-mailbox exact all-reduce",  BW_PRIO_AR_ONESHOT, cArExact8Host, bw_rad_ar_host_init,    bw_rad_ar_fini, bw_rad_all_reduce_oneshot, bw_shape_all_reduce, nullptr),
     BW_ROW_AR("bw_ar_twoshot_4rank_exact_host", "all_reduce", "ar", "sm_120 4-rank two-shot host-mailbox exact all-reduce",  BW_PRIO_AR_TWOSHOT, cArTsExact4Host, bw_rad_ar_host_init,  bw_rad_ar_fini, bw_rad_all_reduce_twoshot, bw_shape_all_reduce, nullptr),
     BW_ROW_AR("bw_ar_twoshot_8rank_exact_host", "all_reduce", "ar", "sm_120 8-rank two-shot host-mailbox exact all-reduce",  BW_PRIO_AR_TWOSHOT, cArTsExact8Host, bw_rad_ar_host_init,  bw_rad_ar_fini, bw_rad_all_reduce_twoshot, bw_shape_all_reduce, nullptr),
+    BW_ROW_AR_DT("bw_ar_gather_2rank",          "all_gather", "ar", "sm_120 2-rank one-shot P2P all-gather",                 "bf16,f16,f32,i32,u32,i8,u8", BW_PRIO_AR_ONESHOT, cArGather2,     bw_rad_ar_gather_init,      bw_rad_ar_fini, bw_rad_all_gather, bw_shape_all_gather, nullptr),
+    BW_ROW_AR_DT("bw_ar_gather_3rank",          "all_gather", "ar", "sm_120 3-rank one-shot P2P all-gather",                 "bf16,f16,f32,i32,u32,i8,u8", BW_PRIO_AR_ONESHOT, cArGather3,     bw_rad_ar_gather_init,      bw_rad_ar_fini, bw_rad_all_gather, bw_shape_all_gather, nullptr),
+    BW_ROW_AR_DT("bw_ar_gather_4rank",          "all_gather", "ar", "sm_120 4-rank one-shot P2P all-gather",                 "bf16,f16,f32,i32,u32,i8,u8", BW_PRIO_AR_ONESHOT, cArGather4,     bw_rad_ar_gather_init,      bw_rad_ar_fini, bw_rad_all_gather, bw_shape_all_gather, nullptr),
+    BW_ROW_AR_DT("bw_ar_gather_8rank",          "all_gather", "ar", "sm_120 8-rank one-shot P2P all-gather",                 "bf16,f16,f32,i32,u32,i8,u8", BW_PRIO_AR_ONESHOT, cArGather8,     bw_rad_ar_gather_init,      bw_rad_ar_fini, bw_rad_all_gather, bw_shape_all_gather, nullptr),
+    BW_ROW_AR_DT("bw_ar_gather_2rank_host",     "all_gather", "ar", "sm_120 2-rank one-shot host-mailbox all-gather",        "bf16,f16,f32,i32,u32,i8,u8", BW_PRIO_AR_ONESHOT, cArGather2Host, bw_rad_ar_gather_host_init, bw_rad_ar_fini, bw_rad_all_gather, bw_shape_all_gather, nullptr),
+    BW_ROW_AR_DT("bw_ar_gather_3rank_host",     "all_gather", "ar", "sm_120 3-rank one-shot host-mailbox all-gather",        "bf16,f16,f32,i32,u32,i8,u8", BW_PRIO_AR_ONESHOT, cArGather3Host, bw_rad_ar_gather_host_init, bw_rad_ar_fini, bw_rad_all_gather, bw_shape_all_gather, nullptr),
+    BW_ROW_AR_DT("bw_ar_gather_4rank_host",     "all_gather", "ar", "sm_120 4-rank one-shot host-mailbox all-gather",        "bf16,f16,f32,i32,u32,i8,u8", BW_PRIO_AR_ONESHOT, cArGather4Host, bw_rad_ar_gather_host_init, bw_rad_ar_fini, bw_rad_all_gather, bw_shape_all_gather, nullptr),
+    BW_ROW_AR_DT("bw_ar_gather_8rank_host",     "all_gather", "ar", "sm_120 8-rank one-shot host-mailbox all-gather",        "bf16,f16,f32,i32,u32,i8,u8", BW_PRIO_AR_ONESHOT, cArGather8Host, bw_rad_ar_gather_host_init, bw_rad_ar_fini, bw_rad_all_gather, bw_shape_all_gather, nullptr),
     BW_ROW_AR("bw_ar_rmsnorm_2rank_bf16",       "ar_rmsnorm", "ar", "sm_120 2-rank fused P2P all-reduce + residual + RMSNorm", BW_PRIO_ONLY, cArRms2,     bw_rad_ar_rmsnorm_init,      bw_rad_ar_fini, bw_rad_ar_rmsnorm, bw_shape_ar_rmsnorm, bw_fuse_ar_rmsnorm),
     BW_ROW_AR("bw_ar_rmsnorm_3rank_bf16",       "ar_rmsnorm", "ar", "sm_120 3-rank fused P2P all-reduce + residual + RMSNorm", BW_PRIO_ONLY, cArRms3,     bw_rad_ar_rmsnorm_init,      bw_rad_ar_fini, bw_rad_ar_rmsnorm, bw_shape_ar_rmsnorm, bw_fuse_ar_rmsnorm),
     BW_ROW_AR("bw_ar_rmsnorm_4rank_bf16",       "ar_rmsnorm", "ar", "sm_120 4-rank fused P2P all-reduce + residual + RMSNorm", BW_PRIO_ONLY, cArRms4,     bw_rad_ar_rmsnorm_init,      bw_rad_ar_fini, bw_rad_ar_rmsnorm, bw_shape_ar_rmsnorm, bw_fuse_ar_rmsnorm),

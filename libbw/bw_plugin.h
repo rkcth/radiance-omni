@@ -254,6 +254,9 @@ int     bw_rad_situ_mul                   (const RadArgs*, RadStream);
 int     bw_rad_swiglu_step                (const RadArgs*, RadStream);
 int     bw_rad_iota                       (const RadArgs*, RadStream);
 int     bw_rad_scatter_add_rows           (const RadArgs*, RadStream);
+int     bw_rad_pixtral_merge              (const RadArgs*, RadStream);
+int     bw_rad_window_order               (const RadArgs*, RadStream);
+int     bw_rad_table_add                  (const RadArgs*, RadStream);
 int     bw_rad_mla_project                (const RadArgs*, RadStream);
 int     bw_rad_mla_attn                   (const RadArgs*, RadStream);
 int     bw_rad_mla_attn_sparse            (const RadArgs*, RadStream);
@@ -281,12 +284,15 @@ int     bw_rad_token_map                  (const RadArgs*, RadStream);
 /* Multi-GPU collectives (bw_ar.cu) */
 int     bw_rad_ar_init                    (const RadParam*, int, int, int, void**);
 int     bw_rad_ar_host_init               (const RadParam*, int, int, int, void**);
+int     bw_rad_ar_gather_init             (const RadParam*, int, int, int, void**);
+int     bw_rad_ar_gather_host_init        (const RadParam*, int, int, int, void**);
 int     bw_rad_ar_rmsnorm_init            (const RadParam*, int, int, int, void**);
 int     bw_rad_ar_rmsnorm_host_init       (const RadParam*, int, int, int, void**);
 void    bw_rad_ar_fini                    (void*);
 void    bw_ar_shutdown                    (void);
 int     bw_rad_all_reduce_oneshot         (const RadArgs*, RadStream);
 int     bw_rad_all_reduce_twoshot         (const RadArgs*, RadStream);
+int     bw_rad_all_gather                 (const RadArgs*, RadStream);
 int     bw_rad_ar_rmsnorm                 (const RadArgs*, RadStream);
 int64_t bw_rad_mla_attn_scratch           (const RadArgs*);
 int64_t bw_rad_mla_attn_sparse_scratch    (const RadArgs*);
@@ -450,7 +456,11 @@ int bw_shape_lora_expand_mm        (const RadParam*, int, int, RadOpdDesc*);
 
 /* Collective shape & fusion hooks */
 int bw_shape_all_reduce            (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_all_gather            (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_ar_rmsnorm            (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_pixtral_merge         (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_window_order          (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_table_add             (const RadParam*, int, int, RadOpdDesc*);
 int bw_fuse_ar_rmsnorm             (const RadParam*, int, uint64_t, int, RadFuseStep*);
 
 /* Speculative maximal-coupling shape hooks */

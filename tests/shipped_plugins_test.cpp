@@ -108,6 +108,8 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         { "qwen3", "w8a8_ffn_fwht128" }, { "qwen35", "" }, { "qwen35", "exl3" },
         { "museglimmer", "" },
         { "museglimmer", "compressed-tensors" },
+        { "museglimmer", "exl3" },
+        { "museglimmer", "ktq" },
         { "qwen35", "fp8_e4m3" }, { "qwen35", "w8a8_fwht128" },
         { "qwen35moe", "exl3" }, { "qwen35moe", "fp8_e4m3" }, { "qwen35moe", "w8a8_fwht128" },
         { "qwen3asr", "" }, { "readout", "" }, { "readout", "w8a8_fwht128" }, { "realplksr", "" }, { "krea2", "" }, { "ltx2", "" }, { "minimaxh3", "" },

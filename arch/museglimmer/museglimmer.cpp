@@ -23,6 +23,7 @@
  * kernel. The drafter reads the same declared head.
  */
 #include <arch/rad_arch.h>
+#include <arch/rad_block_hc.h>
 #include <arch/rad_linear.h>
 #include "rad_block_museglimmer_vision.h"
 #include <arch/rad_block_dflash2.h>
@@ -78,6 +79,11 @@ struct Layer {
     rad_op op_post = 0, op_add = 0;
     rad_op op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0;
 
+    /* per-layer control vector (projection or CAST v3+ steering), declared when ctx->cvec is set */
+    HcProject   proj{};
+    HcCastRoute cast_route{};
+    HcCastAdd   cast_add{};
+
     /* The layer's calibration inputs (rad_calib_full.h): -1 where the run does not record it. */
     int cs_in = -1, cs_o = -1, cs_mlp = -1, cs_down = -1;
 };
@@ -95,7 +101,7 @@ struct Model {
     rad_kvgroup kv_win = 0, kv_full = 0;
 
     /* the residual stream and the two vocabulary edges */
-    rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0;
+    rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0, b_proj_on = 0, b_cast_on = 0;
     rad_buf b_q = 0, b_gate = 0, b_k = 0, b_v = 0, b_attn = 0;
     rad_buf b_gu = 0, b_ffn = 0;
 
@@ -331,6 +337,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_hout   = decl_b(b, nm.f("h_out"),   g.act_dtype, {g.max_logit_rows, g.n_embd});
     m.b_logits = decl_b(b, nm.f("logits"),  RAD_F32,     {g.max_logit_rows, g.n_vocab});
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
+    m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    m.b_cast_on = HcCastRoute::declare_mask(b, nm.f("cast_on"), g, ctx->cvec);
 
     /* ---- the drafter's taps, declared before the trunk's layers: the buffer planner takes
      * lifetimes in declaration order (see the bf16 plugin's note). */
@@ -648,6 +656,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                          RAD_STR("dtype", g.dtype)),
                               RAD_NOWEIGHTS),
                           {m.b_x, m.b_h}, {m.b_x});
+        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%d.proj", l), g, l, ctx->cvec, m.b_proj_on,
+                                      m.b_x, 1));
+        RAD_ARCH_TRY(lay.cast_route.declare(b, nm.f("blk.%d.cast_route", l), g, l, ctx->cvec,
+                                            m.b_cast_on, m.b_x, 1));
+        RAD_ARCH_TRY(lay.cast_add.declare(b, nm.f("blk.%d.cast_add", l), g, l, ctx->cvec,
+                                          m.b_cast_on, m.b_x, 1));
 
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, kg));
 
@@ -919,6 +933,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.op_far) RAD_ISSUE_N(c, l.op_far, T * m.g.n_embd, brows(m.b_h, T), RAD_NONE);
         RAD_ISSUE(c, l.op_fpost, brows(m.b_h, T), RAD_W(l.w_fpost), brows(m.b_h, T));
         RAD_ISSUE(c, l.op_fadd,  brows(m.b_x, T), brows(m.b_h, T), brows(m.b_x, T));
+        l.proj.step(c, batch, 0, T);
+        l.cast_route.step(c, batch, 0, T);
+        l.cast_add.step(c, batch, 0, T);
 
         /* The drafter reads this layer's completed residual, if it taps it. */
         m.taps.step(c, m.b_x, T, (int64_t)li, m.g.n_embd);
@@ -949,6 +966,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
  * row, so an automatic --mm-max-patches rounds to whole merged rows. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    out->control_vector_ok = 1;
     if (MuseTower::present(meta)) out->enc_merge = 4;
     /* The drafter denoises `block_size` positions, the anchor row proposes nothing. */
     if (muse_draft_is_dflash2(meta)) {

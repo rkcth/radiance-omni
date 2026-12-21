@@ -5,6 +5,7 @@
   - Wave 1: `feat/v301-upstream-wave1-fixes` (branched off `origin/main` @ `2f5d957f`, `v3.0.0`, ABI `50u`)
   - Wave 2: `feat/v301-upstream-wave2-abi52-nemochonk` (branched off Wave 1 @ `c6a58430`, **ABI `52u`**)
   - EXL3 / KTQ (AMD RDNA4 + NVIDIA Blackwell `sm_120`): `feat/v301-exl3-amd-and-blackwell` (branched off Wave 2 @ `c265c266`, **ABI `52u`**)
+  - Muse Glimmer 1.5 Tier-1 Flagship (AMD RDNA4 + NVIDIA Blackwell `sm_120`): `feat/v301-muse15-tier1-amd-and-blackwell` (branched off `feat/v301-exl3-amd-and-blackwell` @ `cd34f0d1`, **ABI `52u`**)
 - **Upstream Audited Source:** `StillDeadcode/radiance` `v2.9.0` (`acd90986`) → `v2.11.0` (`127f1647`) + mandatory post-`v2.11.0` `#1501` hotfix
 - **Plugin ABI:** **Bumped `50u → 52u` (`RAD_ABI_VERSION == 52u`)** in Wave 2, strictly append-only across `RadArchProbe` (`200 B`), `RadBatch` (`560 B`), and `RadGeneratorDecl` (`536 B`), preserving 100% of Omni ABI extensions (`sample_logit_bias`, `npack`, `mguard`, `softshield`, `RadControlVector`, `RadFilterBatch`, `RadCpuTail`, `RAD_STATE_DTYPE_SR_BIT`, `rad_batch_out_ids_identity`, `rad_ngram_layer_resolved`) with full Blackwell `libbw` ABI-52 schema/param parity (`rad-schemas`: **392 shared ops, 0 disagree** across `libref`, `libavx`, `spechub`, `libr4d`, `bw_schema_probe`; `bw_selftest --cpu-dry-run`: **299/299 PASS** under Release & ASan+UBSan+LSan).
 - **Preserved Omni Protections:** Omni `0bb2b086` (`hc_role_wait` / `nd_chain <= 64u` in `libr4d/r4d_hc_bf16.hip`) untouched (**0 diff lines**); `--checkpoint-dir`, shipped `data/vectors/`, sparse signed `sample_logit_bias`, `omni-defaults`, `HATS`/`CAST v3`, `npack v1`, `mguard v2`, `coproc`, Omni `depth_greedy_` speculative gating, and cross-request multimodal `EncoderCache` + bidirectional vision prefix-rewind all preserved intact.
@@ -144,7 +145,40 @@
 
 ---
 
-## 4. Upstream Items Intentionally Skipped or Rejected (`DANGER` / Regressions)
+## 4. Muse Glimmer 1.5 Cross-Vendor Tier-1 Flagship — AMD RDNA4 & NVIDIA Blackwell (`sm_120`)
+
+### 4.1 Strict Multi-Channel ATEM Chat Parser (`#1433` / `#1473` Fix)
+
+- **Root Cause & Fix (`abi/rad_builder.h`, `arch/museglimmer/rad_museglimmer_chat.h`, `core/text/chatfmt.{h,cpp}`, `core/server/bridges.h`, `core/text/chatparse.cpp`):**
+  - Appends `RAD_CHAT_ARGS_MUSE = 3` (zero struct layout / `RAD_ABI_VERSION` change; ABI remains `52u`, with legacy truncated `RadChatFormat` backward-compatibility preserved) and introduces `museglimmer::make_muse_chat_format(const char* plugin_name)` shared by both `arch/museglimmer` and `plugin/museglimmer_ktq`.
+  - Replaces brittle `reasoning_breaks = {"<atem:function_calls>"}` with a strict streaming multi-channel state machine (`to=self`, `to=user`, `to=commentary`, `to=<tool_name>`, `<|eom|>`, `<|start|>assistant`, `<|message|>`, configured terminators):
+    1. Quoted `<atem:function_calls>` / `<atem:invoke>` / `<atem:parameter>` inside `to=self` reasoning or `to=user` content **never** breaks out of reasoning or gets misparsed as a tool call (resolving `StillDeadcode/radiance#1473`, observed on BFCL `simple_4`, `simple_10`, `simple_52`, etc.).
+    2. `to=commentary` and inter-tool framing headers (`<|eom|><|start|>assistant to=...<|message|>`, repeated `<|start|>assistant`, `<|eom|><|eom|>`, `<|start|>assistant<|eot|>`) **never** leak into `message.content` (resolving `StillDeadcode/radiance#1433`, observed on 42/400 Stock BFCL transcripts including multi-tool `simple_184`/`simple_234`/`simple_244`).
+    3. `response_format` (`json_schema`) emits raw JSON after `to=user<|message|>` without markdown fences; `chat_format_markers()` preserves `<|start|>`, `<|message|>`, `<|eom|>` while keeping `<|eot|>` as EOG stop token; `bridges.h` disables `<think>`-deferral (`!f.muse()`) and enables wrapping (`f.muse()`).
+  - **Verification (`tests/chatparse_muse_test.cpp`):** 7 comprehensive test suites replaying real BFCL transcripts (`simple_10`, `simple_4`, `simple_184`, `simple_234`), `to=commentary`, leading-whitespace chunk-invariance, mid-call `<|eom|>` flush/reset, `held().delimiter <= hold_bound()`, continuation prompts, and `response_format` across one-shot, 1B/3B/7B streaming, and every 2-piece split — **100% PASS under GCC 15.2 ASan+UBSan+LSan (`detect_leaks=1`)** alongside `chatparse_test`, `chatparse_harmony_test`, `chatparse_gemma4_test`, `chatparse_inkling2_test`, `think_close_parser_test`, and `abi_layout_test`.
+
+### 4.2 Omni HATS/CAST v3+ in `arch/museglimmer` + `plugin/museglimmer_ktq` Port
+
+- **`arch/museglimmer/museglimmer.cpp`:** Wired `HcProject`, `HcCastRoute`, `HcCastAdd`, and `out->control_vector_ok = 1` (post-`op_fadd`, pre-`taps.step`, mirroring `arch/gemma4/gemma4.cpp`), verified by non-vacuous HATS/CAST tests in `tests/museglimmer_test.cpp`.
+- **`plugin/museglimmer_ktq/` (Imported from `keptn42/radiance-ktq` `ktq-2.11.0-r0.7.2` @ `c4ce448` — Apache-2.0; original authors `keptn42`, `Deadcode`, `Hero422`, `Turboderp`):**
+  - Integrated `museglimmer_ktq` (`("museglimmer", "ktq")` & `("museglimmer", "exl3")` with `RAD_ARCH_CLAIM_NO_IMPORTS`) cleanly onto the `v3.0.1` ABI-52 tree, sharing `arch/museglimmer/rad_museglimmer_chat.h` (so KTQ inherits the `#1433`/`#1473` ATEM fix).
+  - *Inline Omni additions:* Wired Omni HATS/CAST v3+ (`HcProject`, `HcCastRoute`, `HcCastAdd`, `out->control_vector_ok = 1`) and guarded inter-layer sandwich fusions (`aq_attn.declare_sandwich`, `op_sw_ffn_next`, `op_ar_sw_ffn_next`), FV-A3 last-layer prefill elision (`fv_on`/`fv_kv_only`), and 2-lane TP prefill overlap (`m.overlap`) with `!m.b_proj_on && !m.b_cast_on` to eliminate cross-slice `seq_route[slot]` / `cond_state` races.
+  - Verified with `museglimmer_ktq_test`, `museglimmer_ktq_claim_test` (GCC ASan+UBSan+LSan), `declare_matrix_museglimmer` & `declare_matrix_museglimmer_ktq` (TP1/TP2, IQ8R/IQ4R-S-V4/KTQ `a8g128`, i8 vision, DFlash2, CAST v3+ on BOTH real `libr4d+ktqi` and real `libbw.so` — **0 device misses**), and Release HIP `gfx1201` builds (`museglimmer.so` `640K`, `museglimmer_ktq.so` `674K`).
+
+### 4.3 NVIDIA Blackwell (`libbw`, `sm_120`) Muse Glimmer 1.5 Full Parity
+
+- Implemented the 4 remaining ops for full Muse Glimmer 1.5 text + vision + DFlash2 + TP2 parity on Blackwell `sm_120`:
+  1. **`pixtral_merge`** (`libbw/bw_ple_vision.cu`): General `K >= 1`, BF16/F32, overflow-safe on-device bounds & host byte-range overlap checks (`0` spills, 64 regs).
+  2. **`window_order`** (`libbw/bw_ple_vision.cu`): Optional `cu`, `P >= M` identity tail, `window <= 0` & `> 0`, 64-bit arithmetic, strict stride/overlap rejection, TDR-safe `cuw_len = min(raw_cuw_len, M + 1)` matching `libref` (`0` spills, 50 regs).
+  3. **`table_add`** (`libbw/bw_ple_vision.cu`): Register-only `BwRowMap` outer-dim folding across ranks `1..RAD_MAX_RANK` (`6`), `require_disjoint` output-stride enforcement, independent BF16/F16/F32 dtypes, and dedicated `bw_table_add_inplace_kernel` for `L == 1` (`y == x`, zero `__restrict__` UB; `0` spills, 30–36 regs).
+  4. **`all_gather`** (`libbw/bw_ar.cu`, `libbw/bw_ar_logic.h`, `libbw/bw_rows.cpp`): 8 rows (`WS ∈ {2,3,4,8}` × P2P/host-mailbox with `__ldcv`), `bf16/f16/f32/i32/u32/i8/u8` byte-size contract (supporting `Sampler`'s `RAD_U32` on `dtype="f32"`), `CacheKey::op` isolation, structural `slot_stride16 * 16` scratch spacing, rank-invariant 16B per-block handshake across mixed-alignment `vec`/`bytes` kernels, and wrap/overflow-safe overlap guards (`0` spills across all 12 kernel instantiations).
+- **Verification (100% CPU-only):** Real `nvcc -arch=sm_120 -Xptxas=-v` (`0` errors, `0` warnings in modified files, **`0 bytes stack frame / 0 bytes spill`** on every new kernel); `bw_selftest --cpu-dry-run` **359/359 PASS** (Release against real `libbw.so` executing host pre-launch validation + GCC ASan+UBSan+LSan `detect_leaks=1`); `rad-schemas` **154 shared ops (`libref`+`libbw`), 0 disagree** and **243 shared ops (`libref`+`libr4d`+`ktqi`+`bw_schema_probe`), 0 disagree**; `declare_matrix_test` **66/66 checks PASS on real `libbw.so`** and **91/91 checks PASS across all 7 cases on real `libr4d+ktqi`**.
+- **Dual Clean-Context Review Sign-Off:** **Neon XHigh** (`APPROVE`, 0 P0 / 0 P1 across full diff after 4 rounds) + **Opus 5.5** (`APPROVE`, 0 P0 / 0 P1 on `libbw` `sm_120` CUDA Shard B after 3 rounds; Claude 5-hour quota reset at 6:10am ET) + **Amazon Ergo 1.0** (0 valid P0 / 0 valid P1 on HATS/CAST Shard A2).
+- **Pre-merge hardware gate:** Before merging to `main`, run `bw_selftest --require-gpu libbw.so libref.so` on NVIDIA Blackwell (`sm_120`) hardware and live Muse Glimmer 1.5 BFCL / smoke checks on AMD RDNA4 (`gfx1201`).
+
+---
+
+## 5. Upstream Items Intentionally Skipped or Rejected (`DANGER` / Regressions)
 
 - **Rejected / Skipped:**
   - Upstream `libr4d/r4d_hc_bf16.hip` (`hc_role_wait` / `lds_barrier` — strictly inferior to Omni `0bb2b086`, kept at **0 diff lines**), `R2` (`vram_budget.cpp` / `kv.cpp` 32-token context collapse), `A1`–`A6` (`lds_barrier()` WGP L0 cache bugs, `@Code000` `block_context`/`kv_only_last_chunk`), `#1469` (unfixed QFN mid-depth draft regression), `#1506` (idle prefix reset), and deletions of `--checkpoint-dir` / `data/vectors/`.

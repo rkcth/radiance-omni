@@ -839,7 +839,7 @@ public:
         const bool can_defer_think =
             opt.allow_defer_think && opt.enable_thinking && opt.add_generation_prompt &&
             opt.reasoning_format != "none" && opt.continue_final.empty() &&
-            !f.harmony() && f.has_reasoning() && rm.starts_open && !rm.open.empty() &&
+            !f.harmony() && !f.muse() && f.has_reasoning() && rm.starts_open && !rm.open.empty() &&
             !rm.close.empty() && p.generation_prompt.find(rm.close) == std::string::npos;
 
         if (calls || doc) {
@@ -878,7 +878,7 @@ public:
              * replayed onto a reply-only grammar. */
             const bool need_wrap =
                 (f.has_reasoning() && opt.reasoning_format != "none") ||
-                f.harmony() || !f.message_open.empty() || !f.content_open.empty();
+                f.harmony() || f.muse() || !f.message_open.empty() || !f.content_open.empty();
             if (need_wrap) {
                 ChatGrammarRequest gq;
                 gq.raw_grammar       = &opt.grammar;

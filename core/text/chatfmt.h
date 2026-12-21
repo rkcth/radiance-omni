@@ -94,6 +94,7 @@ enum class ChatArgs : uint32_t {
     Tagged  = 0,  /* each argument in its own tags: arg_prefix NAME .. VALUE arg_value_suffix */
     Object  = 1,  /* one object after the name: `{` key `:` value, ... `}` */
     Harmony = 2,  /* OpenAI Harmony multi-channel protocol (GPT-OSS) */
+    Muse    = 3,  /* Muse Glimmer multi-channel ATEM protocol (to=self/user/commentary/<tool>) */
 };
 
 struct ChatFormat {
@@ -187,6 +188,7 @@ struct ChatFormat {
     bool has_tools() const { return !name_prefix.empty() || harmony(); }
     bool object_args() const { return args_form == ChatArgs::Object; }
     bool harmony() const { return args_form == ChatArgs::Harmony; }
+    bool muse() const { return args_form == ChatArgs::Muse; }
     bool args_envelope() const { return object_args() && !object_args_key.empty(); }
     bool name_in_envelope() const { return args_envelope() && name_suffix.empty(); }
 };

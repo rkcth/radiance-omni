@@ -938,4 +938,354 @@ TEST(declare_matrix_gemma4_ktq) {
     if (tested == 0) SKIP("no libr4d+ktqi or libbw kernel library found in %s", kdir.c_str());
 }
 
+/* Muse Glimmer 1.5 (30B dense, GQA=16, sliding RoPE + full NoPE, ViT-G/14 vision + DFlash2):
+ * verify zero device-band misses on BOTH libr4d(+ktqi) and libbw across TP=1/TP=2, text+vision+
+ * DFlash2, standard IQ8R/IQ4R-V4 (`museglimmer`) AND KTQ (`museglimmer_ktq`), with and without
+ * Omni HATS/CAST v3+ steering. */
+static MetaKV muse15_30b_meta(const char* quant, bool with_vision, bool with_dflash2) {
+    RadModelMeta m{};
+    m.arch_id     = "museglimmer";
+    m.name        = "matrix-muse15-30b";
+    m.quant       = quant;
+    m.n_layers    = 8;
+    m.n_embd      = 6656;
+    m.n_head      = 32;
+    m.n_head_kv   = 2;
+    m.head_dim    = 128;
+    m.n_ff        = 19968;
+    m.n_vocab     = 202048;
+    m.n_ctx_train = 1048576;
+    m.rms_eps     = 1e-5f;
+    m.rope_theta  = 500000.0f;
+    m.rope_scale  = 1.0f;
+    MetaKV k(m);
+    for (const char* pre : { "", "text_config." }) {
+        k.set((std::string(pre) + "sliding_window").c_str(), "2048")
+         .set((std::string(pre) + "qk_scale_factor").c_str(), "3.87")
+         .set((std::string(pre) + "post_norm_eps").c_str(), "1e-8")
+         .set((std::string(pre) + "output_multiplier").c_str(), "0.19611613513818404")
+         .set((std::string(pre) + "final_logit_softcapping").c_str(), "20")
+         .set((std::string(pre) + "rope_parameters.rope_theta").c_str(), "500000")
+         .set((std::string(pre) + "rope_parameters.rope_type").c_str(), "default")
+         .set((std::string(pre) + "layer_types").c_str(),
+              "sliding_attention sliding_attention sliding_attention full_attention "
+              "sliding_attention sliding_attention sliding_attention full_attention")
+         .set((std::string(pre) + "layer_rope_theta").c_str(),
+              "500000 500000 500000 0 500000 500000 500000 0");
+    }
+    if (std::strcmp(quant, "compressed-tensors") == 0) {
+        k.set("quantization_config.quant_method", "compressed-tensors");
+    }
+    if (with_vision) {
+        k.set("vision_config.model_type", "muse_glimmer_vision")
+         .set("vision_config.num_hidden_layers", "4")
+         .set("vision_config.hidden_size", "1536")
+         .set("vision_config.num_attention_heads", "16")
+         .set("vision_config.intermediate_size", "8960")
+         .set("vision_config.patch_size", "14")
+         .set("vision_config.patch_temporal", "2")
+         .set("vision_config.merge_size", "2")
+         .set("vision_config.pos_emb_height", "4")
+         .set("vision_config.pos_emb_width", "4")
+         .set("vision_config.layer_norm_eps", "1e-05")
+         .set("vision_config.hidden_act", "gelu")
+         .set("vision_config.rope_parameters.rope_type", "axial")
+         .set("vision_config.rope_parameters.rope_theta", "10000")
+         .set("vision_config.layer_types",
+              "window_attention window_attention window_attention full_attention")
+         .set("vision_config.use_ij_pos_encoding", "true")
+         .set("projector_hidden_size", "6144")
+         .set("projector_hidden_act", "gelu")
+         .set("out_hidden_size", "6144");
+    }
+    if (with_dflash2) {
+        k.set("draft.architectures", "DFlash2DraftModel")
+         .set("draft.num_hidden_layers", "5")
+         .set("draft.hidden_size", "6656")
+         .set("draft.intermediate_size", "19968")
+         .set("draft.num_attention_heads", "32")
+         .set("draft.num_key_value_heads", "8")
+         .set("draft.head_dim", "128")
+         .set("draft.rms_norm_eps", "1e-5")
+         .set("draft.rope_theta", "500000")
+         .set("draft.is_causal", "0")
+         .set("draft.use_sliding_window", "1")
+         .set("draft.sliding_window", "2048")
+         .set("draft.dflash_config.block_size", "16")
+         .set("draft.dflash_config.mask_token_id", "201818")
+         .set("draft.dflash_config.conv_kernel_size", "2")
+         .set("draft.dflash_config.conv_group_size", "16")
+         .set("draft.dflash_config.selector_rank", "256")
+         .set("draft.dflash_config.selector_top_k", "16")
+         .set("draft.target_layer_ids", "1 3 5 7");
+    }
+    return k;
+}
+
+TEST(declare_matrix_museglimmer) {
+    std::string kdir;
+    auto libs = discover_gpu_libs(&kdir);
+    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
+    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
+        fs::exists(fs::path(kdir) / "libbw.so")) {
+        libs.push_back("libbw");
+    }
+    if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
+
+    const int64_t E = 6656, n_layers = 8, n_routes = 2, n_experts = 2, max_slots = 256;
+    std::vector<float>   cast_dir((size_t)(n_layers * n_experts * E), 0.1f);
+    std::vector<float>   cast_router((size_t)((1 + n_routes) * E + 2 * n_routes), 0.1f);
+    std::vector<int32_t> cast_rmap((size_t)(n_routes * 3), 0);
+    std::vector<int32_t> cast_seq((size_t)(max_slots + 4096), 0);
+    RadControlVector cv{};
+    cv.n_layers = n_layers; cv.n_embd = E;
+    cv.cast_dir = cast_dir.data(); cv.cast_router = cast_router.data();
+    cv.cast_rmap = cast_rmap.data(); cv.cast_seq_route = cast_seq.data();
+    cv.cast_router_layer = 2; cv.cast_n_routes = n_routes; cv.cast_n_experts = n_experts;
+    cv.cast_max_slots = max_slots; cv.cast_first = 2; cv.cast_last = 5;
+    cv.cast_min_margin = 0.05f; cv.cast_flags = 1u;
+
+    int tested = 0;
+    for (const std::string& lib : libs) {
+        if (lib != "libr4d" && lib != "libbw") continue;
+        ++tested;
+        BackendEnv env;
+        REQUIRE(env.init(kdir, lib));
+        const Plugin* ap = env.arch_plugin("museglimmer");
+        REQUIRE(ap != nullptr && ap->arch_declare != nullptr);
+
+        auto run_case = [&](const char* label, const char* recipe_file, int tp,
+                            bool vision, bool df2, const RadControlVector* cvec) {
+            std::string why;
+            CompiledRecipe cr;
+            REQUIRE(cr.load_file(recipe_file, env.reg, &why));
+            MetaKV mk = muse15_30b_meta("compressed-tensors", vision, df2);
+            const RadModelMeta* meta = mk.meta();
+            RadBuildCtx c2{};
+            c2.rank = 0; c2.world_size = tp;
+            c2.max_tok = 2048; c2.max_seqs = 8; c2.max_ctx = 32768;
+            c2.max_spec = df2 ? 15 : 0;
+            c2.max_enc_patches = vision ? 4096 : 0;
+            c2.kv_dtype = RAD_I8;
+            c2.cvec = cvec;
+
+            Builder b2(env.reg, *meta, c2);
+            b2.set_instances(false);
+            b2.set_allow_unsized_sources(true);
+            b2.set_sources([&](const std::string& name, const Program&, WeightSource* out) -> int {
+                if (name.rfind("output.k", 0) == 0) return RAD_E_NOTFOUND;
+                const int64_t dummy_shape[RAD_MAX_RANK] = { 2048, 2048, 0, 0 };
+                cr.encoding_for(name, RAD_BF16, 2, dummy_shape, &out->enc);
+                out->rank = 0;
+                return RAD_OK;
+            });
+
+            const int rc = ap->arch_declare(&b2, meta, &c2);
+            const int frc = rc == RAD_OK ? b2.finish() : rc;
+            const auto misses = b2.program().device_holes(/*host_backend=*/false);
+            if (rc != RAD_OK || frc != RAD_OK || !b2.errors().empty() || !misses.empty()) {
+                std::ostringstream os;
+                os << "[" << env.lib_stem << "] " << label << " tp=" << tp << ": rc=" << rc
+                   << " frc=" << frc << " errs=" << b2.errors().size()
+                   << " misses=" << misses.size();
+                if (!b2.errors().empty()) os << " err='" << b2.errors().front() << "'";
+                for (size_t i = 0; i < std::min<size_t>(misses.size(), 8); ++i)
+                    os << "\n    " << misses[i]->line();
+                ::radtest::fail(__FILE__, __LINE__, os.str());
+                return;
+            }
+            bool saw_pm = false, saw_wo = false, saw_ta = false;
+            bool saw_cr = false, saw_ca = false;
+            for (const auto& op : b2.program().ops) {
+                if (op.op == "pixtral_merge") saw_pm = true;
+                if (op.op == "window_order")  saw_wo = true;
+                if (op.op == "table_add")     saw_ta = true;
+                if (op.op == "hc_cast_route") saw_cr = true;
+                if (op.op == "hc_cast_add")   saw_ca = true;
+            }
+            if (vision) { CHECK(saw_pm); CHECK(saw_wo); }
+            if (std::strstr(recipe_file, "i8vision")) CHECK(saw_ta);
+            if (cvec)   { CHECK(saw_cr); CHECK(saw_ca); }
+        };
+
+        run_case("muse15-iq8r-vis-tp1",           "museglimmer-30b-iq8r.recipe",               1, true, false, nullptr);
+        run_case("muse15-iq8r-vis-tp2",           "museglimmer-30b-iq8r.recipe",               2, true, false, nullptr);
+        run_case("muse15-iq4r-s-v4-i8vis-cast-1", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 1, true, true,  &cv);
+        run_case("muse15-iq4r-s-v4-i8vis-cast-2", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 2, true, true,  &cv);
+    }
+    if (tested == 0) SKIP("no libr4d or libbw kernel library found in %s", kdir.c_str());
+}
+
+TEST(declare_matrix_museglimmer_ktq) {
+    std::string kdir;
+    auto libs = discover_gpu_libs(&kdir);
+    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
+    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
+        fs::exists(fs::path(kdir) / "libbw.so")) {
+        libs.push_back("libbw");
+    }
+    if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
+
+    const int64_t E = 6656, n_layers = 8, n_routes = 2, n_experts = 2, max_slots = 256;
+    std::vector<float>   cast_dir((size_t)(n_layers * n_experts * E), 0.1f);
+    std::vector<float>   cast_router((size_t)((1 + n_routes) * E + 2 * n_routes), 0.1f);
+    std::vector<int32_t> cast_rmap((size_t)(n_routes * 3), 0);
+    std::vector<int32_t> cast_seq((size_t)(max_slots + 4096), 0);
+    RadControlVector cv{};
+    cv.n_layers = n_layers; cv.n_embd = E;
+    cv.cast_dir = cast_dir.data(); cv.cast_router = cast_router.data();
+    cv.cast_rmap = cast_rmap.data(); cv.cast_seq_route = cast_seq.data();
+    cv.cast_router_layer = 2; cv.cast_n_routes = n_routes; cv.cast_n_experts = n_experts;
+    cv.cast_max_slots = max_slots; cv.cast_first = 2; cv.cast_last = 5;
+    cv.cast_min_margin = 0.05f; cv.cast_flags = 1u;
+
+    int tested = 0;
+    for (const std::string& lib : libs) {
+        if (lib != "libr4d" && lib != "libbw") continue;
+        if (lib == "libr4d" && !fs::exists(fs::path(kdir) / "ktqi.so")) continue;
+        ++tested;
+        BackendEnv env;
+        REQUIRE(env.init(kdir, lib));
+        const Plugin* ap = env.arch_plugin("museglimmer_ktq");
+        REQUIRE(ap != nullptr && ap->arch_declare != nullptr);
+
+        auto run_ktq_case = [&](const char* label, int tp, bool vision, bool df2,
+                                const RadControlVector* cvec) {
+            std::string why;
+            CompiledRecipe aux_cr;
+            REQUIRE(aux_cr.load_text(
+                "dflash.fc.weight                 rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym\n"
+                "dflash.blk.*.attn_q.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym\n"
+                "dflash.blk.*.attn_k.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym\n"
+                "dflash.blk.*.attn_v.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym\n"
+                "dflash.blk.*.attn_output.weight  rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym\n"
+                "dflash.blk.*.ffn_gate_up.weight  rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym\n"
+                "dflash.blk.*.ffn_down.weight     rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym\n"
+                "v.blk.*.qkv.weight               rtn codes=i8 group=128 scale=bf16\n"
+                "v.blk.*.proj.weight              rtn codes=i8 group=128 scale=bf16\n"
+                "v.blk.*.fc1.weight               rtn codes=i8 group=128 scale=bf16\n"
+                "v.blk.*.fc2.weight               rtn codes=i8 group=128 scale=bf16\n"
+                "v.mlp.fc1.weight                 rtn codes=i8 group=128 scale=bf16\n"
+                "v.mlp.fc2.weight                 rtn codes=i8 group=128 scale=bf16\n"
+                "v.proj.weight                    rtn codes=i8 group=128 scale=bf16\n",
+                "inline:muse15-ktq-aux", env.reg, &why));
+            MetaKV mk = muse15_30b_meta("ktq", vision, df2);
+            mk.set("ktq.act.*", "a8g128");
+            const RadModelMeta* meta = mk.meta();
+            RadBuildCtx c2{};
+            c2.rank = 0; c2.world_size = tp;
+            c2.max_tok = 2048; c2.max_seqs = 8; c2.max_ctx = 32768;
+            c2.max_spec = df2 ? 15 : 0;
+            c2.max_enc_patches = vision ? 4096 : 0;
+            c2.kv_dtype = RAD_I8;
+            c2.cvec = cvec;
+
+            Builder b2(env.reg, *meta, c2);
+            b2.set_instances(false);
+            b2.set_allow_unsized_sources(true);
+            b2.set_sources([&](const std::string& name, const Program&, WeightSource* out) -> int {
+                if (name.rfind("output.k", 0) == 0) return RAD_E_NOTFOUND;
+                if (name.rfind("v.", 0) == 0 || name.rfind("dflash.", 0) == 0 ||
+                    name.find("vision_tower.") != std::string::npos ||
+                    name.find("vision_adapter.") != std::string::npos ||
+                    name.find("vision_projection.") != std::string::npos) {
+                    const int64_t dummy_shape[RAD_MAX_RANK] = { 2048, 2048, 0, 0 };
+                    aux_cr.encoding_for(name, RAD_BF16, 2, dummy_shape, &out->enc);
+                    out->rank = 0;
+                    return RAD_OK;
+                }
+                if (name.find("norm") != std::string::npos || name == "token_embd.weight") {
+                    out->enc = rad_enc_plain(RAD_BF16);
+                    out->rank = 0;
+                    return RAD_OK;
+                }
+                if (name == "output.weight") {
+                    if (ktqi_encoding_make_r16(90 /* 5.625 */, KTQI_CB_MAD, 0,
+                                               meta->n_vocab, meta->n_embd, &out->enc) != RAD_OK)
+                        return RAD_E_INVAL;
+                    out->rank = 2; out->shape[0] = meta->n_vocab; out->shape[1] = meta->n_embd;
+                    return RAD_OK;
+                }
+                int64_t rows = meta->n_embd, cols = meta->n_embd;
+                int stacked = 0;
+                const int64_t qd = meta->n_head * meta->head_dim;
+                const int64_t kvd = meta->n_head_kv * meta->head_dim;
+                if (name.find("ffn_gate_up") != std::string::npos) {
+                    rows = 2 * meta->n_ff; cols = meta->n_embd; stacked = 1;
+                } else if (name.find("ffn_down") != std::string::npos) {
+                    rows = meta->n_embd; cols = meta->n_ff;
+                } else if (name.find("attn_q.") != std::string::npos ||
+                           name.find("attn_gate.") != std::string::npos) {
+                    rows = qd; cols = meta->n_embd;
+                } else if (name.find("attn_k.") != std::string::npos ||
+                           name.find("attn_v.") != std::string::npos) {
+                    rows = kvd; cols = meta->n_embd;
+                } else if (name.find("attn_output.") != std::string::npos) {
+                    rows = meta->n_embd; cols = qd;
+                } else {
+                    return RAD_E_NOTFOUND;
+                }
+                if (ktqi_encoding_make(80 /* 5.0 */, KTQI_CB_MAD, stacked, rows, cols, &out->enc) != RAD_OK)
+                    return RAD_E_INVAL;
+                out->rank = 2; out->shape[0] = rows; out->shape[1] = cols;
+                return RAD_OK;
+            });
+
+            const int rc = ap->arch_declare(&b2, meta, &c2);
+            const int frc = rc == RAD_OK ? b2.finish() : rc;
+            const auto misses = b2.program().device_holes(/*host_backend=*/false);
+            if (rc != RAD_OK || frc != RAD_OK || !b2.errors().empty() || !misses.empty()) {
+                std::ostringstream os;
+                os << "[" << env.lib_stem << "] " << label << " tp=" << tp << ": rc=" << rc
+                   << " frc=" << frc << " errs=" << b2.errors().size()
+                   << " misses=" << misses.size();
+                if (!b2.errors().empty()) os << " err='" << b2.errors().front() << "'";
+                for (size_t i = 0; i < std::min<size_t>(misses.size(), 8); ++i)
+                    os << "\n    " << misses[i]->line();
+                ::radtest::fail(__FILE__, __LINE__, os.str());
+                return;
+            }
+            bool saw_ktqi = false, saw_pm = false, saw_wo = false, saw_ta = false, saw_ag = false;
+            bool saw_cr = false, saw_ca = false;
+            int inter_sandwich = 0;
+            for (const auto& op : b2.program().ops) {
+                if (op.op == "ktqi_dense")    saw_ktqi = true;
+                if (op.op == "pixtral_merge") saw_pm = true;
+                if (op.op == "window_order")  saw_wo = true;
+                if (op.op == "table_add")     saw_ta = true;
+                if (op.op == "all_gather")    saw_ag = true;
+                if (op.op == "hc_cast_route") saw_cr = true;
+                if (op.op == "hc_cast_add")   saw_ca = true;
+                if (op.op == "ktqi_actq") {
+                    long long post_v = 0, k_v = 0;
+                    op.base.get_i("post", &post_v);
+                    op.base.get_i("K", &k_v);
+                    const char* form_s = op.base.get_s("form");
+                    /* Count non-xb sandwich ktqi_actq on hidden width (n_layers intra + (n_layers-1) inter when no cvec). */
+                    if (post_v != 0 && k_v == E && (!form_s || std::strcmp(form_s, "xb") != 0))
+                        ++inter_sandwich;
+                }
+            }
+            CHECK(saw_ktqi);
+            if (vision) { CHECK(saw_pm); CHECK(saw_wo); CHECK(saw_ta); }
+            if (df2 && tp > 1) CHECK(saw_ag);
+            if (cvec) {
+                CHECK(saw_cr);
+                CHECK(saw_ca);
+                /* Only intra-layer (attn->ffn) sandwich AQ remains; inter-layer (ffn->next attn) is disabled. */
+                CHECK_EQ(inter_sandwich, (int)n_layers);
+            } else {
+                /* Baseline has BOTH intra-layer (n_layers) and inter-layer (n_layers-1) sandwich AQ. */
+                CHECK_EQ(inter_sandwich, (int)(2 * n_layers - 1));
+            }
+        };
+
+        run_ktq_case("muse15-ktq-vis-df2-tp1", 1, true, true, nullptr);
+        run_ktq_case("muse15-ktq-vis-df2-tp2", 2, true, true, nullptr);
+        run_ktq_case("muse15-ktq-cast-tp1",    1, true, true, &cv);
+        run_ktq_case("muse15-ktq-cast-tp2",    2, true, true, &cv);
+    }
+    if (tested == 0) SKIP("no libr4d+ktqi or libbw kernel library found in %s", kdir.c_str());
+}
+
 RAD_TEST_MAIN()

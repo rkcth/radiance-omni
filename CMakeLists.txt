@@ -529,6 +529,8 @@ add_subdirectory(plugin/glm)
 # - plugin/ktqquant: KTQ/EXL3i/ktq_hpack quantizer importer (supersedes exl3quant, supports both ktqi & exl3i).
 # - plugin/gemma4_ktq: Gemma 4 dense/MoE KTQ+EXL3 architecture plugin with Omni HATS/CAST v3+ wiring
 #   (supersedes gemma4_exl3, claims both (gemma4, ktq) and (gemma4, exl3)).
+# - plugin/museglimmer_ktq: Muse Glimmer 1.0/1.5 dense KTQ+EXL3 architecture plugin with Omni HATS/CAST v3+ wiring
+#   and shared multi-channel ATEM chat format (claims (museglimmer, ktq) and (museglimmer, exl3)).
 set(RADIANCE_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/abi ${CMAKE_BINARY_DIR}/rad_include)
 
 if(RAD_BUILD_TESTS)
@@ -591,6 +593,7 @@ add_subdirectory(plugin/qwen35_exl3)
 add_subdirectory(plugin/ktqi)
 add_subdirectory(plugin/ktqquant)
 add_subdirectory(plugin/gemma4_ktq)
+add_subdirectory(plugin/museglimmer_ktq)
 add_subdirectory(tools)
 if(RAD_BUILD_TESTS)
   add_subdirectory(tests)

@@ -161,6 +161,9 @@ BW_WEAK_STUB(bw_rad_situ_mul)
 BW_WEAK_STUB(bw_rad_swiglu_step)
 BW_WEAK_STUB(bw_rad_iota)
 BW_WEAK_STUB(bw_rad_scatter_add_rows)
+BW_WEAK_STUB(bw_rad_pixtral_merge)
+BW_WEAK_STUB(bw_rad_window_order)
+BW_WEAK_STUB(bw_rad_table_add)
 BW_WEAK_STUB(bw_rad_mla_project)
 BW_WEAK_STUB(bw_rad_mla_attn)
 BW_WEAK_STUB(bw_rad_mla_attn_sparse)
@@ -184,6 +187,7 @@ BW_WEAK_STUB(bw_rad_entry_store)
 BW_WEAK_STUB(bw_rad_token_map)
 BW_WEAK_STUB(bw_rad_all_reduce_oneshot)
 BW_WEAK_STUB(bw_rad_all_reduce_twoshot)
+BW_WEAK_STUB(bw_rad_all_gather)
 BW_WEAK_STUB(bw_rad_ar_rmsnorm)
 BW_WEAK_STUB(bw_rad_lora_shrink)
 BW_WEAK_STUB(bw_rad_lora_expand)
@@ -198,6 +202,14 @@ extern "C" __attribute__((weak)) int bw_rad_ar_init(const RadParam*, int, int, i
     return RAD_E_UNSUPPORTED;
 }
 extern "C" __attribute__((weak)) int bw_rad_ar_host_init(const RadParam*, int, int, int, void** state) {
+    if (state) *state = nullptr;
+    return RAD_E_UNSUPPORTED;
+}
+extern "C" __attribute__((weak)) int bw_rad_ar_gather_init(const RadParam*, int, int, int, void** state) {
+    if (state) *state = nullptr;
+    return RAD_E_UNSUPPORTED;
+}
+extern "C" __attribute__((weak)) int bw_rad_ar_gather_host_init(const RadParam*, int, int, int, void** state) {
     if (state) *state = nullptr;
     return RAD_E_UNSUPPORTED;
 }

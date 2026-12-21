@@ -2272,7 +2272,8 @@ enum {
 enum {
     RAD_CHAT_ARGS_TAGGED  = 0, /* each argument in its own tags: arg_prefix .. arg_value_suffix */
     RAD_CHAT_ARGS_OBJECT  = 1, /* one object after the name, in JSON or the object_* dialect */
-    RAD_CHAT_ARGS_HARMONY = 2  /* OpenAI Harmony channels (analysis/commentary/final + functions.*) */
+    RAD_CHAT_ARGS_HARMONY = 2, /* OpenAI Harmony channels (analysis/commentary/final + functions.*) */
+    RAD_CHAT_ARGS_MUSE    = 3  /* Muse Glimmer channels (to=self/user/commentary/<tool> + ATEM) */
 };
 
 typedef struct RadChatFormat {

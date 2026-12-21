@@ -28,10 +28,15 @@ constexpr int64_t align16(int64_t v) {
     return (v + 15LL) & ~15LL;
 }
 
-/* Element byte size for libbw collective dtype codes: 0 = bf16, 1 = f16, 2 = f32. */
+/* Element byte size for libbw collective dtype codes:
+ *   0 = bf16 (2), 1 = f16 (2), 2 = f32 (4), 3 = i32/u32 (4), 4 = i8/u8 (1). */
 constexpr int dtype_esize(int dtype_code) {
-    return dtype_code == 2 ? 4 : 2;
+    return (dtype_code == 2 || dtype_code == 3) ? 4 : (dtype_code == 4 ? 1 : 2);
 }
+
+static_assert(dtype_esize(0) == 2 && dtype_esize(1) == 2 &&
+              dtype_esize(2) == 4 && dtype_esize(3) == 4 && dtype_esize(4) == 1,
+              "bw_ar::dtype_esize mapping mismatch");
 
 /* Per-slot byte capacity (16-byte aligned, minimum 16 bytes) for `max_numel` elements.
  * Returns 0 on signed overflow so callers can reject oversized allocations cleanly. */

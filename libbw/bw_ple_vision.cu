@@ -838,3 +838,595 @@ extern "C" int bw_rad_scatter_add_rows(const RadArgs* a, RadStream s) {
         x->data, bw::make_view(x), M, dst_rows, n);
     return bw::check_cuda(cudaGetLastError());
 }
+
+/* ================================================================== 13. pixtral_merge */
+
+namespace {
+
+inline bool bw_ranges_overlap(const void* a, int64_t a_bytes, const void* b, int64_t b_bytes) {
+    if (!a || !b || a_bytes <= 0 || b_bytes <= 0) return false;
+    const auto pa = reinterpret_cast<uintptr_t>(a);
+    const auto pb = reinterpret_cast<uintptr_t>(b);
+    return (pa <= pb) ? (pb - pa < static_cast<uintptr_t>(a_bytes))
+                      : (pa - pb < static_cast<uintptr_t>(b_bytes));
+}
+
+inline int bw_float_esize(uint32_t dt) {
+    if (dt == RAD_BF16 || dt == RAD_F16) return 2;
+    if (dt == RAD_F32) return 4;
+    return 0;
+}
+
+struct BwRowMap {
+    int64_t s0 = 0;
+    int64_t d1 = 0;
+    int64_t s1 = 0;
+    int64_t d2 = 0;
+    int64_t s2 = 0;
+    int64_t cs = 1;
+
+    __host__ __device__ __forceinline__ int64_t row_off(int64_t r) const {
+        if (d1 <= 0) return r * s0;
+        if (d2 <= 0) return (r / d1) * s0 + (r % d1) * s1;
+        const int64_t d12 = d1 * d2;
+        return (r / d12) * s0 + ((r / d2) % d1) * s1 + (r % d2) * s2;
+    }
+};
+
+inline bool bw_row_map_eq(const BwRowMap& a, const BwRowMap& b) {
+    return a.s0 == b.s0 && a.d1 == b.d1 && a.s1 == b.s1 &&
+           a.d2 == b.d2 && a.s2 == b.s2 && a.cs == b.cs;
+}
+
+/* Build a register-only row offset map matching libref/ref_common.h:rowoff (ranks 1..RAD_MAX_RANK),
+ * folding contiguous outer dimensions into at most 3 strided axes, rejecting non-positive strides,
+ * non-contiguous folded inner dims, overlapping output rows (when require_disjoint), and overflow. */
+inline int bw_build_row_map(const RadTensor* ten, int64_t rows, int64_t cols, int esize,
+                            bool require_disjoint, BwRowMap* out, int64_t* span_bytes_out) {
+    if (!ten || rows <= 0 || cols <= 0 || esize <= 0 || ten->rank == 0 || ten->rank > RAD_MAX_RANK)
+        return RAD_E_SHAPE;
+    for (uint32_t i = 0; i < ten->rank; ++i) {
+        if (ten->shape[i] <= 0 || ten->stride[i] <= 0) return RAD_E_STRIDE;
+    }
+    const int64_t cs = ten->stride[ten->rank - 1];
+    BwRowMap m{};
+    m.cs = cs;
+
+    int64_t odim[RAD_MAX_RANK] = {};
+    int64_t ostr[RAD_MAX_RANK] = {};
+    int n_outer = 0;
+
+    if (ten->rank == 1) {
+        if (ten->shape[0] < rows * cols) return RAD_E_SHAPE;
+        if (cols > (INT64_MAX / esize) / cs) return RAD_E_SHAPE;
+        odim[0] = rows;
+        ostr[0] = cols * cs;
+        n_outer = 1;
+    } else if (ten->rank == 2 && ten->shape[1] > cols && (ten->shape[1] % cols) == 0) {
+        const int64_t inner = ten->shape[1] / cols;
+        if (cols > (INT64_MAX / esize) / cs) return RAD_E_SHAPE;
+        odim[0] = ten->shape[0]; ostr[0] = ten->stride[0];
+        odim[1] = inner;         ostr[1] = cols * cs;
+        n_outer = 2;
+    } else {
+        int split = -1;
+        int64_t span = 1;
+        for (int i = static_cast<int>(ten->rank) - 1; i >= 0; --i) {
+            if (span > cols / ten->shape[i]) { span = cols + 1; break; }
+            span *= ten->shape[i];
+            if (span == cols) {
+                /* Verify dims i..rank-1 are contiguous at stride cs so linear c*cs is exact. */
+                int64_t expect = cs;
+                for (int k = static_cast<int>(ten->rank) - 1; k > i; --k) {
+                    if (ten->shape[k] > 1 && ten->stride[k] != expect) return RAD_E_STRIDE;
+                    if (ten->shape[k] > (INT64_MAX / esize) / expect) return RAD_E_SHAPE;
+                    expect *= ten->shape[k];
+                }
+                if (ten->shape[i] > 1 && ten->stride[i] != expect) return RAD_E_STRIDE;
+                split = i;
+                break;
+            }
+        }
+        if (split < 0) return RAD_E_STRIDE;
+        if (split == 0) {
+            if (rows != 1) return RAD_E_SHAPE;
+            n_outer = 0;
+        } else {
+            /* Collect outer dims 0..split-1, dropping size-1 axes and folding contiguous pairs. */
+            for (int k = 0; k < split; ++k) {
+                const int64_t dk = ten->shape[k];
+                const int64_t sk = ten->stride[k];
+                if (dk == 1) continue;
+                if (n_outer > 0 && sk <= INT64_MAX / dk && ostr[n_outer - 1] == dk * sk) {
+                    if (odim[n_outer - 1] > INT64_MAX / dk) return RAD_E_SHAPE;
+                    odim[n_outer - 1] *= dk;
+                    ostr[n_outer - 1]  = sk;
+                } else {
+                    odim[n_outer] = dk;
+                    ostr[n_outer] = sk;
+                    ++n_outer;
+                }
+            }
+        }
+    }
+
+    if (n_outer > 3) return RAD_E_STRIDE;
+    if (n_outer == 0) {
+        m.s0 = 0;
+    } else if (n_outer == 1) {
+        m.s0 = ostr[0];
+    } else if (n_outer == 2) {
+        m.d1 = odim[1];
+        m.s0 = ostr[0];
+        m.s1 = ostr[1];
+    } else { /* n_outer == 3 */
+        m.d1 = odim[1];
+        m.d2 = odim[2];
+        if (m.d1 > INT64_MAX / m.d2) return RAD_E_SHAPE;
+        m.s0 = ostr[0];
+        m.s1 = ostr[1];
+        m.s2 = ostr[2];
+    }
+
+    /* Validate maximum accessed element offset fits in int64_t bytes without overflow, and
+     * enforce strictly disjoint output rows when require_disjoint is set. */
+    const int64_t max_elems = INT64_MAX / esize;
+    if ((cols - 1) > (max_elems - 1) / cs) return RAD_E_SHAPE;
+    const int64_t col_max = (cols - 1) * cs;
+    int64_t row_max = 0;
+    const int64_t rlast = rows - 1;
+    if (m.d1 <= 0) {
+        if (rlast > 0) {
+            if (require_disjoint && m.s0 <= col_max) return RAD_E_STRIDE;
+            if (m.s0 > (max_elems - 1 - col_max) / rlast) return RAD_E_SHAPE;
+        }
+        row_max = rlast * m.s0;
+    } else if (m.d2 <= 0) {
+        const int64_t q = rlast / m.d1;
+        const int64_t rem = (q > 0) ? (m.d1 - 1) : rlast;
+        if (rem > 0 && require_disjoint && m.s1 <= col_max) return RAD_E_STRIDE;
+        if (q > 0 && m.s0 > (max_elems - 1 - col_max) / q) return RAD_E_SHAPE;
+        const int64_t part0 = q * m.s0;
+        if (rem > 0 && m.s1 > (max_elems - 1 - col_max - part0) / rem) return RAD_E_SHAPE;
+        if (q > 0 && require_disjoint && m.s0 <= rem * m.s1 + col_max) return RAD_E_STRIDE;
+        row_max = part0 + rem * m.s1;
+    } else {
+        const int64_t d12 = m.d1 * m.d2;
+        const int64_t q0 = rlast / d12;
+        const int64_t q1 = (q0 > 0) ? (m.d1 - 1) : ((rlast / m.d2) % m.d1);
+        const int64_t q2 = (rlast >= m.d2) ? (m.d2 - 1) : rlast;
+        if (q2 > 0 && require_disjoint && m.s2 <= col_max) return RAD_E_STRIDE;
+        if (q0 > 0 && m.s0 > (max_elems - 1 - col_max) / q0) return RAD_E_SHAPE;
+        int64_t acc = q0 * m.s0;
+        if (q1 > 0 && m.s1 > (max_elems - 1 - col_max - acc) / q1) return RAD_E_SHAPE;
+        acc += q1 * m.s1;
+        if (q2 > 0 && m.s2 > (max_elems - 1 - col_max - acc) / q2) return RAD_E_SHAPE;
+        if (q1 > 0 && require_disjoint && m.s1 <= q2 * m.s2 + col_max) return RAD_E_STRIDE;
+        if (q0 > 0 && require_disjoint && m.s0 <= q1 * m.s1 + q2 * m.s2 + col_max)
+            return RAD_E_STRIDE;
+        row_max = acc + q2 * m.s2;
+    }
+
+    *out = m;
+    *span_bytes_out = (row_max + col_max + 1) * esize;
+    return RAD_OK;
+}
+
+}  /* namespace */
+
+template <typename T>
+__global__ __launch_bounds__(256) void bw_pixtral_merge_kernel(
+    const T* __restrict__ x, int64_t x_ld, int64_t x_cs,
+    const int32_t* __restrict__ crd, int64_t crd_rs, int64_t crd_ps,
+    T* __restrict__ y, int64_t y_ld, int64_t y_cs,
+    int64_t M, int64_t N, int64_t K) {
+    const int64_t kk = K * K;
+    const int64_t out_rows = M / kk;
+    for (int64_t p = static_cast<int64_t>(blockIdx.y); p < M; p += static_cast<int64_t>(gridDim.y)) {
+        const int64_t row = static_cast<int64_t>(crd[p * crd_ps]);
+        const int64_t col = static_cast<int64_t>(crd[crd_rs + p * crd_ps]);
+        const int64_t h   = static_cast<int64_t>(crd[2 * crd_rs + p * crd_ps]);
+        const int64_t w   = static_cast<int64_t>(crd[3 * crd_rs + p * crd_ps]);
+        if (row < 0 || col < 0 || h <= 0 || w <= 0 || row >= h || col >= w) continue;
+        if ((row % K) != 0 || (col % K) != 0 || (h % K) != 0 || (w % K) != 0) continue;
+        if (row > 0 && w > p / row) continue;
+        const int64_t base = p - row * w - col;
+        if (base < 0 || (base % kk) != 0) continue;
+        if (K > 1 && (p + (K - 1) >= M || w > (M - 1 - p - (K - 1)) / (K - 1))) continue;
+        const int64_t dst = base / kk + (row / K) * (w / K) + (col / K);
+        if (dst < 0 || dst >= out_rows) continue;
+        for (int64_t c = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+             c < N; c += static_cast<int64_t>(gridDim.x) * 256) {
+            const int64_t y_base = dst * y_ld + c * kk * y_cs;
+            for (int64_t dy = 0; dy < K; ++dy) {
+                const int64_t src_row = (p + dy * w) * x_ld + c * x_cs;
+                for (int64_t dx = 0; dx < K; ++dx) {
+                    y[y_base + (dy * K + dx) * y_cs] = x[src_row + dx * x_ld];
+                }
+            }
+        }
+    }
+}
+
+extern "C" int bw_rad_pixtral_merge(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor* x   = rad_arg_in(a, 0);
+    const RadTensor* crd = rad_arg_in(a, 1);
+    const RadTensor* y   = rad_arg_in(a, 2);
+    if (!x || !crd || !y) return RAD_E_INVAL;
+    if (crd->dtype != RAD_I32 || x->dtype != y->dtype ||
+        (x->dtype != RAD_BF16 && x->dtype != RAD_F32))
+        return RAD_E_DTYPE;
+
+    const int64_t M_cap = rad_args_geti_or(a, "M", 0);
+    const int64_t N     = rad_args_geti_or(a, "n", 0);
+    const int64_t K     = rad_args_geti_or(a, "merge", 0);
+    const int64_t M     = x->rank == 2 ? x->shape[0] : 0;
+    if (M <= 0 || M > M_cap || N <= 0 || K <= 0 || K > M || M / K < K) return RAD_E_SHAPE;
+    const int64_t kk = K * K;
+    if ((M % kk) != 0 || N > INT64_MAX / kk) return RAD_E_SHAPE;
+    const int64_t out_rows = M / kk;
+    const int64_t out_cols = N * kk;
+    const int esize = (x->dtype == RAD_BF16) ? 2 : 4;
+
+    auto ok_mat = [esize](const RadTensor* t, int64_t r, int64_t c, int64_t* span_bytes) -> bool {
+        if (t->rank != 2 || t->shape[0] != r || t->shape[1] != c) return false;
+        if (t->stride[0] <= 0 || t->stride[1] <= 0) return false;
+        const int64_t lim = INT64_MAX / esize;
+        if (c - 1 > (lim - 1) / t->stride[1]) return false;
+        const int64_t row_span = (c - 1) * t->stride[1];
+        if (t->stride[0] <= row_span) return false;
+        if (r - 1 > (lim - 1 - row_span) / t->stride[0]) return false;
+        *span_bytes = ((r - 1) * t->stride[0] + row_span + 1) * esize;
+        return true;
+    };
+    int64_t x_bytes = 0, y_bytes = 0;
+    if (!ok_mat(x, M, N, &x_bytes) || !ok_mat(y, out_rows, out_cols, &y_bytes)) return RAD_E_SHAPE;
+    if (crd->rank != 2 || crd->shape[0] != 4 || crd->shape[1] != M ||
+        crd->stride[0] <= 0 || crd->stride[1] <= 0)
+        return RAD_E_SHAPE;
+    const int64_t crd_lim = INT64_MAX / 4;
+    if (M - 1 > (crd_lim - 1) / crd->stride[1]) return RAD_E_SHAPE;
+    const int64_t crd_row_span = (M - 1) * crd->stride[1];
+    if (crd->stride[0] > (crd_lim - 1 - crd_row_span) / 3) return RAD_E_SHAPE;
+    const int64_t crd_bytes = (3 * crd->stride[0] + crd_row_span + 1) * 4;
+
+    if (bw_ranges_overlap(x->data, x_bytes, y->data, y_bytes) ||
+        bw_ranges_overlap(crd->data, crd_bytes, y->data, y_bytes))
+        return RAD_E_INVAL;
+
+    bw::drain_stale_error("bw_pixtral_merge");
+    const unsigned gx = static_cast<unsigned>(std::min<int64_t>((N + 255) / 256, 65535));
+    const unsigned gy = static_cast<unsigned>(std::min<int64_t>(M, 65535));
+    const dim3 grid(gx ? gx : 1u, gy ? gy : 1u);
+    cudaStream_t cs = bw::to_cuda_stream(s);
+    if (x->dtype == RAD_BF16) {
+        bw_pixtral_merge_kernel<uint16_t><<<grid, 256, 0, cs>>>(
+            static_cast<const uint16_t*>(x->data), x->stride[0], x->stride[1],
+            static_cast<const int32_t*>(crd->data), crd->stride[0], crd->stride[1],
+            static_cast<uint16_t*>(y->data), y->stride[0], y->stride[1], M, N, K);
+    } else {
+        bw_pixtral_merge_kernel<uint32_t><<<grid, 256, 0, cs>>>(
+            static_cast<const uint32_t*>(x->data), x->stride[0], x->stride[1],
+            static_cast<const int32_t*>(crd->data), crd->stride[0], crd->stride[1],
+            static_cast<uint32_t*>(y->data), y->stride[0], y->stride[1], M, N, K);
+    }
+    return bw::check_cuda(cudaGetLastError());
+}
+
+/* ================================================================== 14. window_order */
+
+__device__ __forceinline__ int64_t bw_imin64(int64_t a, int64_t b) { return a < b ? a : b; }
+
+__global__ __launch_bounds__(256, 1) void bw_window_order_kernel(
+    const int32_t* __restrict__ crd, const int32_t* __restrict__ cu,
+    int32_t* __restrict__ idx, int32_t* __restrict__ inv,
+    int32_t* __restrict__ pos, int32_t* __restrict__ cuw,
+    int64_t P, int64_t M, int64_t cplane, int64_t pplane,
+    int64_t cu_len, int64_t cuw_len, int64_t window) {
+    /* Phase 1: identity over [0, P) and initial (col+1, row+1) rotary positions. */
+    for (int64_t p = threadIdx.x; p < P; p += 256) {
+        idx[p] = static_cast<int32_t>(p);
+        inv[p] = static_cast<int32_t>(p);
+        if (p < M) {
+            pos[p]          = static_cast<int32_t>(static_cast<int64_t>(crd[cplane + p]) + 1);
+            pos[pplane + p] = static_cast<int32_t>(static_cast<int64_t>(crd[p]) + 1);
+        } else {
+            pos[p]          = 1;
+            pos[pplane + p] = 1;
+        }
+    }
+    if (window <= 0) {
+        if (threadIdx.x == 0) {
+            if (cu && cu_len > 0) {
+                const int64_t k = cu_len < cuw_len ? cu_len : cuw_len;
+                for (int64_t i = 0; i < k; ++i) cuw[i] = cu[i];
+                const int32_t last = k > 0 ? cuw[k - 1] : 0;
+                for (int64_t i = k; i < cuw_len; ++i) cuw[i] = last;
+            } else {
+                if (cuw_len > 0) cuw[0] = 0;
+                for (int64_t i = 1; i < cuw_len; ++i) cuw[i] = static_cast<int32_t>(M);
+            }
+        }
+        return;
+    }
+    __syncthreads();
+
+    auto cu_at = [&](int64_t i) -> int64_t {
+        if (cu) return static_cast<int64_t>(cu[i]);
+        return i == 0 ? 0 : M;
+    };
+    const int64_t eff_cu_len = cu ? cu_len : 2;
+
+    /* Phase 2: thread 0 writes cumulative window boundaries into cuw[0..cuw_len-1],
+     * terminating immediately once nwin reaches cuw_len to prevent TDR hangs on hostile inputs. */
+    if (threadIdx.x == 0) {
+        int64_t slot = 0;
+        int64_t nwin = 0;
+        for (int64_t s = 0; s + 1 < eff_cu_len && cu_at(s) < M && nwin < cuw_len; ++s) {
+            const int64_t start = cu_at(s) < 0 ? 0 : cu_at(s);
+            int64_t end = cu_at(s + 1);
+            if (end > M) end = M;
+            int64_t gh = start < end ? static_cast<int64_t>(crd[2 * cplane + start]) : 1;
+            int64_t gw = start < end ? static_cast<int64_t>(crd[3 * cplane + start]) : 1;
+            if (gh < 1) gh = 1;
+            if (gw < 1) gw = 1;
+            const int64_t nh = (gh + window - 1) / window;
+            const int64_t nw = (gw + window - 1) / window;
+            for (int64_t wr = 0; wr < nh && nwin < cuw_len; ++wr) {
+                const int64_t rows_in = bw_imin64(window, gh - wr * window);
+                for (int64_t wc = 0; wc < nw && nwin < cuw_len; ++wc) {
+                    const int64_t cols_in = bw_imin64(window, gw - wc * window);
+                    cuw[nwin] = static_cast<int32_t>(slot);
+                    ++nwin;
+                    slot += rows_in * cols_in;
+                }
+            }
+        }
+        if (nwin < cuw_len) {
+            cuw[nwin] = static_cast<int32_t>(slot);
+            for (int64_t i = nwin + 1; i < cuw_len; ++i) cuw[i] = static_cast<int32_t>(slot);
+        }
+    }
+    __syncthreads();
+
+    /* Phase 3: scatter idx, inv, and permuted rotary pos[2, pplane] with 64-bit bounds checks. */
+    for (int64_t p = threadIdx.x; p < M; p += 256) {
+        const int64_t r  = static_cast<int64_t>(crd[p]);
+        const int64_t c  = static_cast<int64_t>(crd[cplane + p]);
+        int64_t       gw = static_cast<int64_t>(crd[3 * cplane + p]);
+        if (gw < 1) gw = 1;
+        int64_t wr = r / window;
+        int64_t wc = c / window;
+        if (wr < 0) wr = 0;
+        if (wc < 0) wc = 0;
+        int64_t cols_in = bw_imin64(window, gw - wc * window);
+        if (cols_in < 1) cols_in = 1;
+
+        int64_t s = 0;
+        int64_t wbefore = 0;
+        bool overflow = false;
+        for (; s + 1 < eff_cu_len && cu_at(s + 1) <= p; ++s) {
+            const int64_t tstart = cu_at(s) < 0 ? 0 : cu_at(s);
+            int64_t tend = cu_at(s + 1);
+            if (tend > M) tend = M;
+            int64_t th  = tstart < tend ? static_cast<int64_t>(crd[2 * cplane + tstart]) : 1;
+            int64_t tw_ = tstart < tend ? static_cast<int64_t>(crd[3 * cplane + tstart]) : 1;
+            if (th < 1) th = 1;
+            if (tw_ < 1) tw_ = 1;
+            const int64_t tnh = (th + window - 1) / window;
+            const int64_t tnw = (tw_ + window - 1) / window;
+            if (tnh > cuw_len || tnw > cuw_len || tnh * tnw > cuw_len - wbefore) {
+                overflow = true;
+                break;
+            }
+            wbefore += tnh * tnw;
+        }
+        if (overflow) continue;
+        const int64_t start = (s < eff_cu_len && cu_at(s) > 0) ? cu_at(s) : 0;
+        int64_t sgw = start < M ? static_cast<int64_t>(crd[3 * cplane + start]) : 1;
+        if (sgw < 1) sgw = 1;
+        const int64_t nw = (sgw + window - 1) / window;
+        if (wr > cuw_len || wc >= cuw_len || (wr > 0 && nw > cuw_len / wr)) continue;
+        const int64_t wid = wbefore + wr * nw + wc;
+        if (wid < 0 || wid >= cuw_len) continue;
+        const int64_t at = static_cast<int64_t>(cuw[wid]) +
+                           (r - wr * window) * cols_in + (c - wc * window);
+        if (at < 0 || at >= M) continue;
+        idx[at]          = static_cast<int32_t>(p);
+        inv[p]           = static_cast<int32_t>(at);
+        pos[at]          = static_cast<int32_t>(c + 1);
+        pos[pplane + at] = static_cast<int32_t>(r + 1);
+    }
+}
+
+extern "C" int bw_rad_window_order(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 6) return RAD_E_INVAL;
+    const RadTensor* crd = rad_arg_in(a, 0);
+    const RadTensor* cu  = rad_arg_in(a, 1); /* optional */
+    const RadTensor* idx = rad_arg_in(a, 2);
+    const RadTensor* inv = rad_arg_in(a, 3);
+    const RadTensor* pos = rad_arg_in(a, 4);
+    const RadTensor* cuw = rad_arg_in(a, 5);
+    if (!crd || !idx || !inv || !pos || !cuw) return RAD_E_INVAL;
+    if (crd->dtype != RAD_I32 || (cu && cu->dtype != RAD_I32) ||
+        idx->dtype != RAD_I32 || inv->dtype != RAD_I32 ||
+        pos->dtype != RAD_I32 || cuw->dtype != RAD_I32)
+        return RAD_E_DTYPE;
+    if ((cu && !rad_tensor_is_contiguous(cu)) || !rad_tensor_is_contiguous(idx) ||
+        !rad_tensor_is_contiguous(inv) || !rad_tensor_is_contiguous(cuw))
+        return RAD_E_STRIDE;
+
+    const int64_t M_param = rad_args_geti_or(a, "M", 0);
+    const int64_t window  = rad_args_geti_or(a, "window", 0);
+    if (crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] <= 0 || crd->stride[1] != 1)
+        return RAD_E_SHAPE;
+    if (crd->stride[0] < crd->shape[1]) return RAD_E_STRIDE;
+    const int64_t P = crd->shape[1];
+    const int64_t M = (M_param > 0 && M_param < P) ? M_param : P;
+    if (M <= 0 || P > INT32_MAX || (M_param > 0 && M > M_param)) return RAD_E_SHAPE;
+    const int64_t cplane = crd->stride[0];
+    if (cplane > (INT64_MAX / 4 - P) / 3) return RAD_E_SHAPE;
+
+    int64_t pplane = 0;
+    if (pos->rank == 1) {
+        if (pos->stride[0] != 1 || rad_tensor_numel(pos) < 2 * P) return RAD_E_SHAPE;
+        pplane = P;
+    } else if (pos->rank == 2) {
+        if (pos->shape[0] < 2 || pos->shape[1] < P || pos->stride[1] != 1) return RAD_E_SHAPE;
+        if (pos->stride[0] < pos->shape[1]) return RAD_E_STRIDE;
+        pplane = pos->stride[0];
+    } else {
+        return RAD_E_SHAPE;
+    }
+    if (pplane > INT64_MAX / 4 - P) return RAD_E_SHAPE;
+    const int64_t cu_len      = cu ? rad_tensor_numel(cu) : 0;
+    const int64_t raw_cuw_len = rad_tensor_numel(cuw);
+    if ((cu && (cu_len < 2 || cu_len > INT64_MAX / 4)) ||
+        rad_tensor_numel(idx) < P || rad_tensor_numel(inv) < P ||
+        raw_cuw_len < 2 || raw_cuw_len > INT64_MAX / 4)
+        return RAD_E_SHAPE;
+    /* Match libref/ref_elementwise.cpp:ref_window_order, which writes at most M + 1 entries
+     * into cuw[0..M] and leaves any tail cuw[M+1..] untouched. */
+    const int64_t cuw_len = std::min<int64_t>(raw_cuw_len, M + 1);
+    if (window > INT_MAX || window < INT_MIN) return RAD_E_INVAL;
+
+    /* Reject aliasing between any output and any input or other output. */
+    const int64_t crd_b = (3 * cplane + P) * 4;
+    const int64_t cu_b  = cu ? cu_len * 4 : 0;
+    const int64_t idx_b = P * 4;
+    const int64_t inv_b = P * 4;
+    const int64_t pos_b = (pplane + P) * 4;
+    const int64_t cuw_b = cuw_len * 4;
+    const void* outs[4]  = { idx->data, inv->data, pos->data, cuw->data };
+    const int64_t ob[4]  = { idx_b,     inv_b,     pos_b,     cuw_b };
+    for (int i = 0; i < 4; ++i) {
+        if (bw_ranges_overlap(outs[i], ob[i], crd->data, crd_b)) return RAD_E_INVAL;
+        if (cu && bw_ranges_overlap(outs[i], ob[i], cu->data, cu_b)) return RAD_E_INVAL;
+        for (int j = i + 1; j < 4; ++j) {
+            if (bw_ranges_overlap(outs[i], ob[i], outs[j], ob[j])) return RAD_E_INVAL;
+        }
+    }
+
+    bw::drain_stale_error("bw_window_order");
+    bw_window_order_kernel<<<1, 256, 0, bw::to_cuda_stream(s)>>>(
+        static_cast<const int32_t*>(crd->data),
+        cu ? static_cast<const int32_t*>(cu->data) : nullptr,
+        static_cast<int32_t*>(idx->data), static_cast<int32_t*>(inv->data),
+        static_cast<int32_t*>(pos->data), static_cast<int32_t*>(cuw->data),
+        P, M, cplane, pplane, cu_len, cuw_len, window);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+/* ================================================================== 15. table_add */
+
+__global__ __launch_bounds__(256) void bw_table_add_kernel(
+    const void* __restrict__ x, int x_dt, BwRowMap xm,
+    const void* __restrict__ t, int t_dt, int64_t t_cs,
+    void* __restrict__ y, int y_dt, BwRowMap ym,
+    int64_t rows, int64_t L, int64_t n) {
+    const int64_t Ln    = L * n;
+    const int64_t total = rows * Ln;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * 256;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+         idx < total; idx += stride) {
+        const int64_t r  = idx / Ln;
+        const int64_t lc = idx % Ln;
+        const int64_t c  = lc % n;
+        const float xv = bw::ld_dt(x_dt, x, xm.row_off(r) + c * xm.cs);
+        const float tv = bw::ld_dt(t_dt, t, lc * t_cs);
+        bw::st_dt(y_dt, y, ym.row_off(r) + lc * ym.cs, xv + tv);
+    }
+}
+
+/* Dedicated in-place L==1 kernel with no aliased __restrict__ pointers (used by Muse i8 vision). */
+__global__ __launch_bounds__(256) void bw_table_add_inplace_kernel(
+    void* __restrict__ xy, int xy_dt, BwRowMap xym,
+    const void* __restrict__ t, int t_dt, int64_t t_cs,
+    int64_t rows, int64_t n) {
+    const int64_t total = rows * n;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * 256;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+         idx < total; idx += stride) {
+        const int64_t r   = idx / n;
+        const int64_t c   = idx % n;
+        const int64_t off = xym.row_off(r) + c * xym.cs;
+        const float xv = bw::ld_dt(xy_dt, xy, off);
+        const float tv = bw::ld_dt(t_dt, t, c * t_cs);
+        bw::st_dt(xy_dt, xy, off, xv + tv);
+    }
+}
+
+extern "C" int bw_rad_table_add(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor* x = rad_arg_in(a, 0);
+    const RadTensor* t = rad_arg_in(a, 1);
+    const RadTensor* y = rad_arg_in(a, 2);
+    if (!x || !t || !y) return RAD_E_INVAL;
+    const int x_es = bw_float_esize(x->dtype);
+    const int t_es = bw_float_esize(t->dtype);
+    const int y_es = bw_float_esize(y->dtype);
+    if (x_es <= 0 || t_es <= 0 || y_es <= 0) return RAD_E_DTYPE;
+
+    auto valid_rank_shape = [](const RadTensor* ten) -> bool {
+        if (ten->rank == 0 || ten->rank > RAD_MAX_RANK) return false;
+        for (uint32_t i = 0; i < ten->rank; ++i) {
+            if (ten->shape[i] <= 0 || ten->stride[i] <= 0) return false;
+        }
+        return true;
+    };
+    if (!valid_rank_shape(x) || !valid_rank_shape(t) || !valid_rank_shape(y))
+        return RAD_E_SHAPE;
+
+    const int64_t M_cap = rad_args_geti_or(a, "M", 0);
+    const int64_t n     = rad_args_geti_or(a, "n", 0);
+    const int64_t L     = rad_args_geti_or(a, "L", 0);
+    if (n <= 0 || L <= 0 || n > INT64_MAX / L) return RAD_E_SHAPE;
+    const int64_t Ln = L * n;
+    if (rad_tensor_numel(t) < Ln) return RAD_E_SHAPE;
+    const int64_t rows = bw::tensor_rows_for(y, Ln);
+    if (rows <= 0 || bw::tensor_rows_for(x, n) < rows) return RAD_E_SHAPE;
+    if (M_cap > 0 && rows > M_cap) return RAD_E_SHAPE;
+    if (rows > INT64_MAX / Ln) return RAD_E_SHAPE;
+
+    /* Match libref/ref_gen.cpp:ref_table_add linear table indexing (lc * laststride(T)). */
+    const int64_t t_cs = t->stride[t->rank - 1];
+    if (t->rank >= 2) {
+        int64_t expect = t_cs;
+        for (int i = static_cast<int>(t->rank) - 1; i >= 0; --i) {
+            if (t->shape[i] > 1 && t->stride[i] != expect) return RAD_E_STRIDE;
+            if (t->shape[i] > (INT64_MAX / t_es) / expect) return RAD_E_SHAPE;
+            expect *= t->shape[i];
+        }
+    }
+    if ((Ln - 1) > (INT64_MAX / t_es - 1) / t_cs) return RAD_E_SHAPE;
+    const int64_t t_bytes = ((Ln - 1) * t_cs + 1) * t_es;
+
+    BwRowMap xm{}, ym{};
+    int64_t x_bytes = 0, y_bytes = 0;
+    const int rc_x = bw_build_row_map(x, rows, n, x_es, /*require_disjoint=*/false, &xm, &x_bytes);
+    if (rc_x != RAD_OK) return rc_x;
+    const int rc_y = bw_build_row_map(y, rows, Ln, y_es, /*require_disjoint=*/true, &ym, &y_bytes);
+    if (rc_y != RAD_OK) return rc_y;
+
+    if (bw_ranges_overlap(y->data, y_bytes, t->data, t_bytes)) return RAD_E_INVAL;
+    const bool xy_overlap = bw_ranges_overlap(y->data, y_bytes, x->data, x_bytes);
+    const bool exact_inplace = (L == 1 && y->data == x->data && x->dtype == y->dtype &&
+                                bw_row_map_eq(xm, ym));
+    if (xy_overlap && !exact_inplace) return RAD_E_INVAL;
+
+    bw::drain_stale_error("bw_table_add");
+    const int64_t total = rows * Ln;
+    const unsigned grid = static_cast<unsigned>(std::min<int64_t>((total + 255) / 256, 65535));
+    if (exact_inplace) {
+        bw_table_add_inplace_kernel<<<grid ? grid : 1u, 256, 0, bw::to_cuda_stream(s)>>>(
+            y->data, static_cast<int>(y->dtype), ym,
+            t->data, static_cast<int>(t->dtype), t_cs, rows, n);
+    } else {
+        bw_table_add_kernel<<<grid ? grid : 1u, 256, 0, bw::to_cuda_stream(s)>>>(
+            x->data, static_cast<int>(x->dtype), xm,
+            t->data, static_cast<int>(t->dtype), t_cs,
+            y->data, static_cast<int>(y->dtype), ym, rows, L, n);
+    }
+    return bw::check_cuda(cudaGetLastError());
+}

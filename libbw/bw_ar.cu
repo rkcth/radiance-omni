@@ -592,7 +592,7 @@ struct BwArInst {
     int           rank              = 0;
     int           world             = 0;
     int           dev               = 0;
-    int           dtype             = 0; /* 0 bf16, 1 f16, 2 f32 */
+    int           dtype             = 0; /* 0 bf16, 1 f16, 2 f32, 3 i32/u32, 4 i8/u8 */
     int           esize             = 2;
     int           host              = 0; /* 0 = device P2P, 1 = pinned host mailbox */
     int64_t       max_numel         = 0;
@@ -632,11 +632,33 @@ int parse_dtype_code(const char* s) {
     return -1;
 }
 
+int parse_gather_dtype_code(const char* s) {
+    if (!s) return -1;
+    const int f = parse_dtype_code(s);
+    if (f >= 0) return f;
+    if (std::strcmp(s, "i32") == 0 || std::strcmp(s, "u32") == 0) return 3;
+    if (std::strcmp(s, "i8") == 0 || std::strcmp(s, "u8") == 0) return 4;
+    return -1;
+}
+
 int tensor_dtype_code(uint32_t dt) {
     if (dt == RAD_BF16) return 0;
     if (dt == RAD_F16)  return 1;
     if (dt == RAD_F32)  return 2;
     return -1;
+}
+
+int gather_tensor_elem_bytes(uint32_t dt) {
+    switch (dt) {
+        case RAD_BF16:
+        case RAD_F16: return 2;
+        case RAD_F32:
+        case RAD_I32:
+        case RAD_U32: return 4;
+        case RAD_I8:
+        case RAD_U8:  return 1;
+        default:      return 0;
+    }
 }
 
 long long pgeti_hi(const RadParam* p, int n_p, const char* k, long long dflt) {
@@ -789,9 +811,10 @@ struct CacheKey {
     int       rank, world, dtype;
     int64_t   numel;
     int       host;
+    int       op; /* 0 = all_reduce / ar_rmsnorm, 1 = all_gather */
     bool operator==(const CacheKey& o) const {
         return group == o.group && rank == o.rank && world == o.world &&
-               dtype == o.dtype && numel == o.numel && host == o.host;
+               dtype == o.dtype && numel == o.numel && host == o.host && op == o.op;
     }
 };
 
@@ -1036,10 +1059,220 @@ int ar_init_impl(const RadParam* p, int n_p, int rank, int world, int host, void
     if (numel <= 0) return RAD_E_INVAL;
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
     BwArInst* in = nullptr;
-    const int rc = acquire_inst(CacheKey{ group, rank, world, dt, static_cast<int64_t>(numel), host }, &in);
+    int rc = acquire_inst(CacheKey{ group, rank, world, dt, static_cast<int64_t>(numel), host, /*op=*/0 }, &in);
     if (rc != RAD_OK) return rc;
     *out = in;
     return RAD_OK;
+}
+
+int ar_gather_init_impl(const RadParam* p, int n_p, int rank, int world, int host, void** out) {
+    if (!out) return RAD_E_INVAL;
+    *out = nullptr;
+    const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
+    if (ws_param != world) return RAD_E_SHAPE;
+    const int dt = parse_gather_dtype_code(pgets(p, n_p, "dtype"));
+    if (dt < 0) return RAD_E_DTYPE;
+    const long long numel = pgeti_hi(p, n_p, "numel", 0);
+    if (numel <= 0) return RAD_E_INVAL;
+    const long long group = pgeti_hi(p, n_p, "tp_group", 0);
+    BwArInst* in = nullptr;
+    const int rc = acquire_inst(CacheKey{ group, rank, world, dt, static_cast<int64_t>(numel), host, /*op=*/1 }, &in);
+    if (rc != RAD_OK) return rc;
+    *out = in;
+    return RAD_OK;
+}
+
+/* ================================================================== all-gather kernels */
+
+/* 128-bit vectorized one-shot all-gather (flat concatenation when row16 == 0, or row-interleaved
+ * [rows][WS][row16] with optional input spitch16 and output dpitch16). Uses __ldcv on remote peer
+ * scratch slots so pinned host-mailbox SysMem parity reuse never reads stale L2 lines. */
+template <int WS, bool ROWED>
+__global__ __launch_bounds__(256) void bw_ar_gather_vec_kernel(
+    const int4* __restrict__ in4, int4* __restrict__ out4,
+    PeerPack<WS - 1> peers, const int4* __restrict__ my_scratch,
+    unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
+    int64_t n16, int64_t row16, int64_t spitch16, int64_t dpitch16,
+    size_t slot_stride16, int rank) {
+    constexpr int NPEERS = WS - 1;
+    const int b   = blockIdx.x;
+    const int nb  = gridDim.x;
+    const int tid = threadIdx.x;
+    const int nt  = blockDim.x;
+
+    __shared__ unsigned int s_seq, s_slot;
+    bw_ar_seq_take(seq_ctrs, static_cast<unsigned int>(bw_ar::kMaxBlocks), s_seq, s_slot);
+    const unsigned int want = 2u * s_seq;
+    const int parity = static_cast<int>(s_slot);
+
+    int64_t start = 0, end = 0;
+    bw_ar::block_bounds(n16, b, nb, start, end);
+
+    const int64_t eff_sp = (ROWED && spitch16 > 0) ? spitch16 : row16;
+    const int64_t eff_dp = (ROWED && dpitch16 > 0) ? dpitch16 : (row16 * WS);
+
+    /* Push local contribution tightly packed into every peer's scratch slot. */
+    {
+        const size_t push_off = peer_slot_offset_words<WS>(parity, rank, slot_stride16);
+        for (int64_t k = start + tid; k < end; k += nt) {
+            const int64_t src_k = (ROWED && spitch16 > 0)
+                                      ? ((k / row16) * eff_sp + (k % row16))
+                                      : k;
+            const int4 v = in4[src_k];
+#pragma unroll
+            for (int p = 0; p < NPEERS; ++p) {
+                (static_cast<int4*>(peers.scratch[p]) + push_off)[k] = v;
+            }
+        }
+    }
+
+    bw_ar_handshake<WS>(peers, my_flags, b, rank, want);
+
+    if constexpr (!ROWED) {
+        for (int64_t j = start + tid; j < end; j += nt) {
+#pragma unroll
+            for (int r = 0; r < WS; ++r) {
+                const int4* rsrc = my_scratch + peer_slot_offset_words<WS>(parity, r, slot_stride16);
+                const int4 v = (r == rank) ? in4[j] : __ldcv(&rsrc[j]);
+                out4[static_cast<int64_t>(r) * n16 + j] = v;
+            }
+        }
+    } else {
+        for (int64_t j = start + tid; j < end; j += nt) {
+            const int64_t ri = j / row16;
+            const int64_t ci = j % row16;
+            const int64_t dst_row = ri * eff_dp;
+            const int64_t self_k  = (spitch16 > 0) ? (ri * eff_sp + ci) : j;
+#pragma unroll
+            for (int r = 0; r < WS; ++r) {
+                const int4* rsrc = my_scratch + peer_slot_offset_words<WS>(parity, r, slot_stride16);
+                const int4 v = (r == rank) ? in4[self_k] : __ldcv(&rsrc[j]);
+                out4[dst_row + static_cast<int64_t>(r) * row16 + ci] = v;
+            }
+        }
+    }
+}
+
+/* Byte-exact fallback one-shot all-gather for arbitrary element counts, row widths, or alignment. */
+template <int WS>
+__global__ __launch_bounds__(256) void bw_ar_gather_bytes_kernel(
+    const uint8_t* __restrict__ in_b, uint8_t* __restrict__ out_b,
+    PeerPack<WS - 1> peers, const uint8_t* __restrict__ my_scratch,
+    unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
+    int64_t total_b, int64_t row_b, int64_t spitch_b, int64_t dpitch_b,
+    size_t slot_stride_b, int rank) {
+    constexpr int NPEERS = WS - 1;
+    const int b   = blockIdx.x;
+    const int nb  = gridDim.x;
+    const int tid = threadIdx.x;
+    const int nt  = blockDim.x;
+
+    __shared__ unsigned int s_seq, s_slot;
+    bw_ar_seq_take(seq_ctrs, static_cast<unsigned int>(bw_ar::kMaxBlocks), s_seq, s_slot);
+    const unsigned int want = 2u * s_seq;
+    const int parity = static_cast<int>(s_slot);
+
+    int64_t lo16 = 0, hi16 = 0;
+    bw_ar::block_bounds((total_b + 15) / 16, b, nb, lo16, hi16);
+    const int64_t start = lo16 * 16;
+    const int64_t end   = (hi16 * 16 < total_b) ? (hi16 * 16) : total_b;
+
+    uint8_t* ps[NPEERS];
+    const size_t push_off = peer_slot_offset_words<WS>(parity, rank, slot_stride_b);
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) {
+        ps[p] = static_cast<uint8_t*>(peers.scratch[p]) + push_off;
+    }
+
+    const int64_t eff_sp = (row_b > 0 && spitch_b > 0) ? spitch_b : row_b;
+    const int64_t eff_dp = (row_b > 0 && dpitch_b > 0) ? dpitch_b : (row_b * WS);
+
+    for (int64_t k = start + tid; k < end; k += nt) {
+        const int64_t src_k = (row_b > 0 && spitch_b > 0)
+                                  ? ((k / row_b) * eff_sp + (k % row_b))
+                                  : k;
+        const uint8_t v = in_b[src_k];
+#pragma unroll
+        for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+    }
+
+    bw_ar_handshake<WS>(peers, my_flags, b, rank, want);
+
+    const uint8_t* peer_src[WS];
+#pragma unroll
+    for (int r = 0; r < WS; ++r) {
+        peer_src[r] = (r == rank)
+                          ? in_b
+                          : (my_scratch + peer_slot_offset_words<WS>(parity, r, slot_stride_b));
+    }
+
+    if (row_b <= 0) {
+        for (int64_t j = start + tid; j < end; j += nt) {
+#pragma unroll
+            for (int r = 0; r < WS; ++r) {
+                const uint8_t v = (r == rank) ? in_b[j] : __ldcv(&peer_src[r][j]);
+                out_b[static_cast<int64_t>(r) * total_b + j] = v;
+            }
+        }
+    } else {
+        for (int64_t j = start + tid; j < end; j += nt) {
+            const int64_t ri = j / row_b;
+            const int64_t ci = j % row_b;
+            const int64_t dst_row = ri * eff_dp;
+            const int64_t self_k  = (spitch_b > 0) ? (ri * eff_sp + ci) : j;
+#pragma unroll
+            for (int r = 0; r < WS; ++r) {
+                const uint8_t v = (r == rank) ? in_b[self_k] : __ldcv(&peer_src[r][j]);
+                out_b[dst_row + static_cast<int64_t>(r) * row_b + ci] = v;
+            }
+        }
+    }
+}
+
+template <int WS>
+int launch_all_gather(const BwArInst* in, const void* x_data, void* y_data,
+                      int64_t numel, int esize, int64_t row, int64_t spitch, int64_t dpitch,
+                      cudaStream_t cs) {
+    constexpr int kThreads = 256;
+    const int64_t total_b  = numel * static_cast<int64_t>(esize);
+    const int64_t row_b    = row * static_cast<int64_t>(esize);
+    const int64_t spitch_b = spitch * static_cast<int64_t>(esize);
+    const int64_t dpitch_b = dpitch * static_cast<int64_t>(esize);
+
+    /* Compute block count purely from rank-invariant total_b so all ranks enter the exact same
+     * per-block handshake grid regardless of local pointer alignment. */
+    const int64_t work_units = (total_b + 15) / 16;
+    const int64_t work_blocks = (work_units + kThreads - 1) / kThreads;
+    const int nb = bw_ar::clamp_blocks(work_blocks, bw_ar::kOneShotDefaultBlocks, in->max_blocks);
+    const auto peers = make_peer_pack<WS - 1>(in);
+
+    const bool vec_geom = (total_b % 16) == 0 && (row_b % 16) == 0 &&
+                          (spitch_b % 16) == 0 && (dpitch_b % 16) == 0;
+    if (vec_geom && rad_ptr_aligned(x_data, 16) && rad_ptr_aligned(y_data, 16)) {
+        if (row_b <= 0) {
+            bw_ar_gather_vec_kernel<WS, false><<<nb, kThreads, 0, cs>>>(
+                static_cast<const int4*>(x_data), static_cast<int4*>(y_data),
+                peers, static_cast<const int4*>(in->my_scratch),
+                in->my_flags, in->my_seq,
+                total_b / 16, 0, 0, 0,
+                in->slot_stride16, in->rank);
+        } else {
+            bw_ar_gather_vec_kernel<WS, true><<<nb, kThreads, 0, cs>>>(
+                static_cast<const int4*>(x_data), static_cast<int4*>(y_data),
+                peers, static_cast<const int4*>(in->my_scratch),
+                in->my_flags, in->my_seq,
+                total_b / 16, row_b / 16, spitch_b / 16, dpitch_b / 16,
+                in->slot_stride16, in->rank);
+        }
+    } else {
+        bw_ar_gather_bytes_kernel<WS><<<nb, kThreads, 0, cs>>>(
+            static_cast<const uint8_t*>(x_data), static_cast<uint8_t*>(y_data),
+            peers, static_cast<const uint8_t*>(in->my_scratch),
+            in->my_flags, in->my_seq,
+            total_b, row_b, spitch_b, dpitch_b,
+            in->slot_stride16 * 16u, in->rank);
+    }
+    return bw::check_cuda(cudaGetLastError());
 }
 
 int ar_rmsnorm_init_impl(const RadParam* p, int n_p, int rank, int world, int host, void** out) {
@@ -1057,7 +1290,7 @@ int ar_rmsnorm_init_impl(const RadParam* p, int n_p, int rank, int world, int ho
     if (wire != 0) return RAD_E_UNSUPPORTED;
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
     BwArInst* in = nullptr;
-    const int rc = acquire_inst(CacheKey{ group, rank, world, 0 /* bf16 */, static_cast<int64_t>(M * K), host }, &in);
+    const int rc = acquire_inst(CacheKey{ group, rank, world, 0 /* bf16 */, static_cast<int64_t>(M * K), host, /*op=*/0 }, &in);
     if (rc != RAD_OK) return rc;
     *out = in;
     return RAD_OK;
@@ -1112,6 +1345,14 @@ int bw_rad_ar_host_init(const RadParam* p, int n_p, int rank, int world, void** 
     return ar_init_impl(p, n_p, rank, world, /*host=*/1, out);
 }
 
+int bw_rad_ar_gather_init(const RadParam* p, int n_p, int rank, int world, void** out) {
+    return ar_gather_init_impl(p, n_p, rank, world, /*host=*/0, out);
+}
+
+int bw_rad_ar_gather_host_init(const RadParam* p, int n_p, int rank, int world, void** out) {
+    return ar_gather_init_impl(p, n_p, rank, world, /*host=*/1, out);
+}
+
 int bw_rad_ar_rmsnorm_init(const RadParam* p, int n_p, int rank, int world, void** out) {
     return ar_rmsnorm_init_impl(p, n_p, rank, world, /*host=*/0, out);
 }
@@ -1145,6 +1386,77 @@ int bw_rad_all_reduce_oneshot(const RadArgs* a, RadStream s) {
 
 int bw_rad_all_reduce_twoshot(const RadArgs* a, RadStream s) {
     return ar_launch_common(a, s, /*prefer_twoshot=*/true);
+}
+
+int bw_rad_all_gather(const RadArgs* a, RadStream s) {
+    const auto* in = static_cast<const BwArInst*>(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (!a || a->n_t < 2) return RAD_E_INVAL;
+    const RadTensor* x = rad_arg_in(a, 0);
+    const RadTensor* y = rad_arg_in(a, 1);
+    if (!x || !y) return RAD_E_INVAL;
+    if (x->data == y->data) return RAD_E_INVAL;
+
+    const int x_eb = gather_tensor_elem_bytes(x->dtype);
+    if (x_eb <= 0 || x_eb != in->esize || y->dtype != x->dtype) return RAD_E_DTYPE;
+
+    const int64_t esize = static_cast<int64_t>(in->esize);
+    const int64_t numel = rad_tensor_numel(x);
+    if (numel <= 0 || numel > in->max_numel) return RAD_E_SHAPE;
+    if (numel > (INT64_MAX / esize) / in->world || rad_tensor_numel(y) != numel * in->world)
+        return RAD_E_SHAPE;
+
+    const int64_t row = rad_args_geti_or(a, "row", 0);
+    if (row < 0 || (row > 0 && (numel % row) != 0)) return RAD_E_SHAPE;
+
+    int64_t spitch = 0;
+    if (!rad_tensor_is_contiguous(x)) {
+        if (row <= 0 || x->rank != 2 || x->stride[1] != 1 || x->shape[1] != row ||
+            x->stride[0] < row || x->stride[0] > INT64_MAX / esize)
+            return RAD_E_STRIDE;
+        spitch = x->stride[0];
+    }
+    int64_t dpitch = 0;
+    if (!rad_tensor_is_contiguous(y)) {
+        if (row <= 0 || y->rank != 2 || y->stride[1] != 1 ||
+            y->shape[1] != row * in->world || y->stride[0] < row * in->world ||
+            y->stride[0] > INT64_MAX / esize)
+            return RAD_E_STRIDE;
+        dpitch = y->stride[0];
+    }
+
+    /* Wrap-safe and overflow-safe guard against partial byte-range overlap between x and y. */
+    const int64_t n_rows = (row > 0) ? (numel / row) : 1;
+    int64_t x_span = 0;
+    if (spitch > 0) {
+        if (n_rows > 1 && (n_rows - 1) > (INT64_MAX / esize - row) / spitch) return RAD_E_SHAPE;
+        x_span = ((n_rows - 1) * spitch + row) * esize;
+    } else {
+        x_span = numel * esize;
+    }
+    int64_t y_span = 0;
+    if (dpitch > 0) {
+        const int64_t out_row = row * in->world;
+        if (n_rows > 1 && (n_rows - 1) > (INT64_MAX / esize - out_row) / dpitch) return RAD_E_SHAPE;
+        y_span = ((n_rows - 1) * dpitch + out_row) * esize;
+    } else {
+        y_span = (numel * in->world) * esize;
+    }
+    const auto xb = reinterpret_cast<uintptr_t>(x->data);
+    const auto yb = reinterpret_cast<uintptr_t>(y->data);
+    const bool overlap = (xb <= yb) ? (yb - xb < static_cast<uintptr_t>(x_span))
+                                    : (xb - yb < static_cast<uintptr_t>(y_span));
+    if (overlap) return RAD_E_INVAL;
+
+    bw::drain_stale_error("bw_all_gather");
+    cudaStream_t cs = bw::to_cuda_stream(s);
+    switch (in->world) {
+        case 2: return launch_all_gather<2>(in, x->data, y->data, numel, in->esize, row, spitch, dpitch, cs);
+        case 3: return launch_all_gather<3>(in, x->data, y->data, numel, in->esize, row, spitch, dpitch, cs);
+        case 4: return launch_all_gather<4>(in, x->data, y->data, numel, in->esize, row, spitch, dpitch, cs);
+        case 8: return launch_all_gather<8>(in, x->data, y->data, numel, in->esize, row, spitch, dpitch, cs);
+        default: return RAD_E_SHAPE;
+    }
 }
 
 int bw_rad_ar_rmsnorm(const RadArgs* a, RadStream s) {
