@@ -24,13 +24,19 @@ if(EXISTS ${REF_GGML_DIR}/lq_ggml_planes.cpp)
   set(REF_HAVE_GGML ON)
 endif()
 
-# Phase 1 Dense KTQ / EXL3 CPU reference ops (ktqi_dense, ktqi_actq, ktqi_nt_prep, ktqi_rerank).
+# Phase 1 + Phase 2 KTQ / EXL3 CPU reference ops (dense, MoE, quantized embeddings, ktq_hpack).
 set(REF_KTQ_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqimport)
 if(EXISTS ${REF_KTQ_DIR}/include/ktqi_abi.h AND EXISTS ${REF_KTQ_DIR}/common/ktqi_decode.c AND
    EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqi/ktqi.h)
-  list(APPEND REF_SRC ${REF_KTQ_DIR}/common/ktq_decode.c ${REF_KTQ_DIR}/common/ktqi_decode.c)
-  set_source_files_properties(${REF_KTQ_DIR}/common/ktq_decode.c ${REF_KTQ_DIR}/common/ktqi_decode.c
-                              PROPERTIES COMPILE_OPTIONS "-std=c99;-ffp-contract=off;-fno-fast-math")
+  list(APPEND REF_SRC
+    ${REF_KTQ_DIR}/common/ktq_decode.c
+    ${REF_KTQ_DIR}/common/ktqi_decode.c
+    ${REF_KTQ_DIR}/common/ktq_hpack.c)
+  set_source_files_properties(
+    ${REF_KTQ_DIR}/common/ktq_decode.c
+    ${REF_KTQ_DIR}/common/ktqi_decode.c
+    ${REF_KTQ_DIR}/common/ktq_hpack.c
+    PROPERTIES COMPILE_OPTIONS "-std=c99;-ffp-contract=off;-fno-fast-math")
   set(REF_HAVE_KTQI ON)
 endif()
 

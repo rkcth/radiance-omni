@@ -3831,7 +3831,7 @@ std::vector<rad_weight> build_dense_quantised(Fixture& f, const char* gather) {
 }
 
 TEST(a_quantised_token_table_s_planes_are_tables_by_their_gather) {
-    for (const char* gather : { "embed_tq", "embed_exl3i" }) {
+    for (const char* gather : { "embed_tq", "embed_exl3i", "embed_ktqi" }) {
         Fixture f;
         const std::vector<rad_weight> t = build_dense_quantised(f, gather);
         for (rad_weight w : t) CHECK(is_embedding_table(f.prog, w));
@@ -3875,7 +3875,7 @@ TEST(a_quantised_table_s_plane_another_op_reads_stays_on_the_card) {
 /* Planned with the embedding in RAM, every plane of a quantised table goes to the pinned pool and
  * is read in place, as the plain table is; the layers and the head stay on the card. */
 TEST(a_quantised_token_table_goes_to_the_pinned_pool_read_in_place) {
-    for (const char* gather : { "embed_tq", "embed_exl3i" }) {
+    for (const char* gather : { "embed_tq", "embed_exl3i", "embed_ktqi" }) {
         Fixture f;
         const std::vector<rad_weight> t = build_dense_quantised(f, gather);
         Config cfg = base_config();

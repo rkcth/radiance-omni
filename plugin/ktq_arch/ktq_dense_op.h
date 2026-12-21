@@ -31,13 +31,34 @@
 
 namespace rad::ktq {
 
-/* Optional rotated-i8 gated fold (matches upstream v2.11.0 decl_gated_fold_i8; Wave 2 has no
- * plain-i8 gemm_nt_q_gated row, so return 0 directly and let callers take the unfused path). */
-inline rad_op decl_gated_fold_i8(RadBuilder*, int64_t, int64_t, int64_t, rad_weight,
-                                 rad_weight, std::initializer_list<rad_buf>,
-                                 std::initializer_list<rad_buf>, int64_t*,
-                                 double = 0.0) {
-    return 0;
+/* Optional rotated-i8 gated fold (matches upstream v2.11.0 decl_gated_fold_i8): probes
+ * gemm_nt_q_gated with RAD_OP_OPT (M=1..min(rows,64), dtype="i8a8h", act="silu") and cleanly
+ * returns 0 when no plain-i8 gemm_nt_q_gated kernel resolves, so callers take the unfused path. */
+inline rad_op decl_gated_fold_i8(RadBuilder* b, int64_t rows, int64_t N, int64_t K, rad_weight w,
+                                 rad_weight ws, std::initializer_list<rad_buf> reads,
+                                 std::initializer_list<rad_buf> writes, int64_t* gated_rows,
+                                 double limit = 0.0) {
+    if (!b || !gated_rows || rows <= 0 || N % 256 || K % 128) return 0;
+    if (!rad_op_declared(b, "gemm_nt_q_gated")) return 0;
+    const int64_t hi = rows < 64 ? rows : 64;
+    const rad_op raw = limit > 0.0
+        ? RAD_OP_OPT(b, "gemm_nt_q_gated",
+                     RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
+                                RAD_INT("group", rad::arch::RAD_SCALE_GROUP),
+                                RAD_STR("dtype", "i8a8h"),
+                                RAD_STR("act", "silu"),
+                                RAD_F64("limit", limit)),
+                     RAD_WEIGHTS(w, ws))
+        : RAD_OP_OPT(b, "gemm_nt_q_gated",
+                     RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
+                                RAD_INT("group", rad::arch::RAD_SCALE_GROUP),
+                                RAD_STR("dtype", "i8a8h"),
+                                RAD_STR("act", "silu")),
+                     RAD_WEIGHTS(w, ws));
+    if (!raw || !rad_op_resolved(b, raw)) return 0;
+    const rad_op op = rad::arch::rw(b, raw, reads, writes);
+    if (op) *gated_rows = hi;
+    return op;
 }
 
 /* The dense op for KTQ weights (include/ktqi_encoding.h: any rate in 1/8 steps, mad), served by the

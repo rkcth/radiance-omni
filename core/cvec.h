@@ -1404,9 +1404,11 @@ inline int64_t model_hc_streams(const RadModelMeta& m) {
     if (!arch.empty()) {
         if (int64_t v = lookup(arch + ".hc_count"); v > 0) return v;
         if (int64_t v = lookup(arch + ".hyper_connection.count"); v > 0) return v;
+        if (int64_t v = lookup(arch + ".residual.wide_residual.num_residuals"); v > 0) return v;
     }
     if (int64_t v = lookup("hc_count"); v > 0) return v;
     if (int64_t v = lookup("hyper_connection.count"); v > 0) return v;
+    if (int64_t v = lookup("residual.wide_residual.num_residuals"); v > 0) return v;
     return 1;
 }
 

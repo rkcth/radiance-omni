@@ -23,6 +23,11 @@
 #include "rad_mtp_traversal.h"
 #include "bw_iqr.h"
 #include "bw_ktqi.h"
+#include "bw_ktqi_moe.h"
+#include "embed_ktqi.h"
+#include "embed_tq.h"
+#include "embed_packed.h"
+#include "ktq_hpack.h"
 #include "ktqi_decode.h"
 #include "ktq_decode.h"
 
@@ -12172,6 +12177,663 @@ void test_ktqi_phase1(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
     }
 }
 
+/* ================================================================== EXL3 / KTQ Phase 2 MoE & Quantized Embeddings */
+
+void test_ktqi_phase2(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream_t s) {
+    std::printf("\n--- EXL3 / KTQ Phase 2 MoE & Quantized Embeddings (moe_ktq_*, embed_ktqi, embed_tq, embed_lookup_packed) ---\n");
+
+    const RadKernelInfo* k_gu  = bw.find_kernel("bw_ktqi_moe_gate_up");
+    const RadKernelInfo* k_dn  = bw.find_kernel("bw_ktqi_moe_down");
+    const RadKernelInfo* k_up  = bw.find_kernel("bw_ktqi_moe_up");
+    const RadKernelInfo* k_gu4 = bw.find_kernel("bw_ktqi_moe_gate_up_mod4");
+    const RadKernelInfo* k_dn4 = bw.find_kernel("bw_ktqi_moe_down_mod4");
+    const RadKernelInfo* k_dng = bw.find_kernel("bw_ktqi_moe_down_gather");
+    const RadKernelInfo* k_ek  = bw.find_kernel("bw_embed_ktqi");
+    const RadKernelInfo* k_et  = bw.find_kernel("bw_embed_tq");
+    const RadKernelInfo* k_ep  = bw.find_kernel("bw_host_embed_lookup_packed");
+    if (!k_gu || !k_dn || !k_up || !k_gu4 || !k_dn4 || !k_dng || !k_ek || !k_et || !k_ep) {
+        fail_msg("ktqi_phase2_registration", "missing one or more Phase 2 KTQ kernel rows");
+        return;
+    }
+
+    auto make_f16_vec = [](size_t n, float scale) {
+        std::vector<uint16_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = ktq_half_from_double(static_cast<double>(rand_f32(scale)));
+        return v;
+    };
+    auto make_bf16_vec = [](size_t n, float scale) {
+        std::vector<uint16_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = rad_f32_to_bf16(rand_f32(scale));
+        return v;
+    };
+    auto make_rec_words = [](int64_t rows, int64_t cols, int m) {
+        const size_t n = static_cast<size_t>((rows / 16) * ktqi_row_words(cols, m));
+        std::vector<uint32_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = rand_u32();
+        return v;
+    };
+
+    /* 1. Layout / relayout / unrelayout roundtrip & hostile boundary guards across MoE + embed ops. */
+    {
+        const int kRates[] = { 8 /*0.5*/, 36 /*2.25*/, 58 /*3.625*/, 64 /*4.0*/,
+                               74 /*4.625*/, 92 /*5.75*/, 104 /*6.50*/, 128 /*8.0*/ };
+        bool all_ok = true;
+        for (int m : kRates) {
+            char rstr[16];
+            ktqi_rate_str(m, rstr);
+            const int64_t N = 256, K = 256;
+            RadEncoding enc_gu{}, enc_dn{};
+            if (ktqi_encoding_make(m, KTQI_CB_MAD, 1, N, K, &enc_gu) != RAD_OK ||
+                ktqi_encoding_make(m, KTQI_CB_MAD, 0, K, N / 2, &enc_dn) != RAD_OK) {
+                all_ok = false; continue;
+            }
+            const RadParam ps_gu[] = {
+                P_I("M", 4), P_I("N", N), P_I("K", K), P_I("n_expert", 4), P_I("top_k", 2),
+                P_S("dtype", rstr), P_S("codebook", "mad"), P_I("h_rot", 0), P_I("a_rot", 0)
+            };
+            std::vector<uint32_t> rec = make_rec_words(N, K, m);
+            RadTensor pl = make_2d(rec.data(), RAD_U32, N / 16, ktqi_row_words(K, m));
+            const int sel_rec = KTQI_PLANE_RECORD;
+            RadLayout lay{};
+            if (k_gu->layout(ps_gu, 9, ktqi_moe_positions(KTQI_MOE_GATE_UP)->plane[0][KTQI_MP_RECORD],
+                             &enc_gu, &sel_rec, &pl, 1, &lay) != RAD_OK ||
+                lay.dtype != static_cast<uint32_t>(KTQI_DT_TILES) ||
+                lay.align != 256 ||
+                std::strcmp(lay.tag, "ktqi.tiles.kmajor") != 0) {
+                all_ok = false; continue;
+            }
+            std::vector<uint8_t> packed(static_cast<size_t>(lay.bytes), 0);
+            std::vector<uint32_t> rt(rec.size(), 0);
+            RadTensor pl_rt = make_2d(rt.data(), RAD_U32, N / 16, ktqi_row_words(K, m));
+            const int opd_rec = ktqi_moe_positions(KTQI_MOE_GATE_UP)->plane[0][KTQI_MP_RECORD];
+            if (k_gu->relayout(ps_gu, 9, opd_rec, &enc_gu, &sel_rec, &pl, 1, packed.data(), lay.bytes) != RAD_OK ||
+                k_gu->unrelayout(ps_gu, 9, opd_rec, &enc_gu, &sel_rec, packed.data(), lay.bytes, &pl_rt, 1) != RAD_OK ||
+                rec != rt) {
+                all_ok = false;
+            }
+        }
+        /* Hostile boundary guards: bad rate, bad codebook, overflow scratch, non-multiple-128 dims. */
+        {
+            const RadParam p_ovf[] = {
+                P_I("M", (1LL << 55)), P_I("N", 256), P_I("K", 128), P_I("n_expert", 4), P_I("top_k", 2),
+                P_S("dtype", "4"), P_S("codebook", "mad"), P_I("a_rot", 0)
+            };
+            RadArgs ba{}; ba.p = p_ovf; ba.n_p = 8;
+            if (k_gu->scratch(&ba) >= 0) all_ok = false;
+            if (k_dng->scratch(&ba) >= 0) all_ok = false;
+            const RadParam p_badk[] = {
+                P_I("M", 2), P_I("N", 256), P_I("K", 100), P_I("n_expert", 4), P_I("top_k", 2),
+                P_S("dtype", "4"), P_S("codebook", "mad"), P_I("a_rot", 0)
+            };
+            ba.p = p_badk; ba.n_p = 8;
+            if (k_gu->scratch(&ba) >= 0) all_ok = false;
+        }
+        report("ktqi_phase2_layout_and_guards", KTQI_OP_MOE_GU, all_ok, all_ok ? 0.0 : 1.0, 0.0);
+    }
+
+    /* Helper to build a deterministic routing assignment (with optional empty experts, single active expert,
+     * dropped slots, duplicate/unsorted expert slots, or cohort off[0] > 0). */
+    auto build_routing = [](int64_t M, int64_t n_expert, int64_t top_k, int pattern,
+                            std::vector<int32_t>& sorted_tok, std::vector<int32_t>& offsets) {
+        const int64_t T = M * top_k;
+        sorted_tok.assign(static_cast<size_t>(T), -1);
+        offsets.assign(static_cast<size_t>(n_expert + 1), 0);
+        if (pattern == 1) {
+            /* Single active expert (expert 1 gets all slots, all others empty -> 0 tokens). */
+            const int64_t active = (n_expert > 1) ? 1 : 0;
+            for (int64_t i = 0; i < T; ++i) sorted_tok[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+            for (int64_t e = 0; e <= n_expert; ++e) offsets[static_cast<size_t>(e)] = (e <= active) ? 0 : static_cast<int32_t>(T);
+            return;
+        }
+        if (pattern == 2) {
+            /* Cohort off[0] > 0 + dropped slots (-1) + empty tail experts. */
+            const int32_t start = static_cast<int32_t>(std::min<int64_t>(2, T / 4));
+            const int32_t end   = static_cast<int32_t>(std::max<int64_t>(start, T - std::min<int64_t>(2, T / 4)));
+            offsets[0] = start;
+            int32_t cur = start;
+            for (int64_t e = 0; e < n_expert; ++e) {
+                const int32_t cnt = (e == 0 && cur < end) ? (end - cur) / 2
+                                  : (e == 2 && cur < end) ? (end - cur)
+                                                          : 0;
+                for (int32_t i = 0; i < cnt; ++i) {
+                    const int32_t pos = cur + i;
+                    sorted_tok[static_cast<size_t>(pos)] = ((i == 1) && (cnt > 2)) ? -1 : pos;
+                }
+                cur += cnt;
+                offsets[static_cast<size_t>(e + 1)] = cur;
+            }
+            return;
+        }
+        /* pattern == 0: mixed active & empty experts + unsorted slot indices. */
+        std::vector<std::vector<int32_t>> buckets(static_cast<size_t>(n_expert));
+        for (int64_t i = 0; i < T; ++i) {
+            /* Skip last expert when n_expert >= 4 to guarantee at least one empty expert. */
+            const int64_t mod = (n_expert >= 4) ? (n_expert - 1) : n_expert;
+            const int64_t e = (i * 3 + (i / std::max<int64_t>(1, top_k))) % mod;
+            const int32_t slot = static_cast<int32_t>(T - 1 - i);
+            buckets[static_cast<size_t>(e)].push_back(slot);
+        }
+        int32_t pos = 0;
+        offsets[0] = 0;
+        for (int64_t e = 0; e < n_expert; ++e) {
+            for (int32_t sl : buckets[static_cast<size_t>(e)]) sorted_tok[static_cast<size_t>(pos++)] = sl;
+            offsets[static_cast<size_t>(e + 1)] = pos;
+        }
+    };
+
+    /* 2. Stacked MoE runner for moe_ktq_gate_up, moe_ktq_down, moe_ktq_up, _mod4. */
+    auto run_moe_case = [&](const char* label, int op, const char* kname,
+                            int64_t M, int64_t n_expert, int64_t top_k,
+                            const int64_t N_q[4], const int64_t K_q[4],
+                            int m, int h_rot, int glu, float limit, int pattern) {
+        const KtqiMoePos* at = ktqi_moe_positions(op);
+        const char* op_name = ktqi_moe_schema_at(op)->op;
+        const bool is_gu = (op == KTQI_MOE_GATE_UP || op == KTQI_MOE_GATE_UP4);
+        const bool is_up = (op == KTQI_MOE_UP);
+        const bool is_mod4 = (op == KTQI_MOE_GATE_UP4 || op == KTQI_MOE_DOWN4);
+        const int n_class = is_mod4 ? 4 : 1;
+        const bool tok_in = is_gu || is_up;
+        const int64_t T = M * top_k;
+        int64_t Nmax = N_q[0], Kmax = K_q[0];
+        for (int c = 1; c < n_class; ++c) {
+            if (N_q[c] > Nmax) Nmax = N_q[c];
+            if (K_q[c] > Kmax) Kmax = K_q[c];
+        }
+        const int64_t y_cols = is_gu ? Nmax / 2 : Nmax;
+
+        char rstr[16];
+        ktqi_rate_str(m, rstr);
+
+        std::vector<int32_t> h_sorted, h_off;
+        build_routing(M, n_expert, top_k, pattern, h_sorted, h_off);
+
+        std::vector<uint16_t> h_x = make_f16_vec(static_cast<size_t>((tok_in ? M : T) * Kmax), 0.75f);
+        std::vector<uint16_t> y_ref(static_cast<size_t>(T * y_cols), rad_f32_to_bf16(0.125f));
+        std::vector<uint16_t> y_bw = y_ref;
+
+        std::vector<RadParam> ps = {
+            P_I("M", M), P_I("N", N_q[0]), P_I("K", K_q[0]),
+            P_I("n_expert", n_expert), P_I("top_k", top_k),
+            P_S("dtype", rstr), P_S("codebook", "mad"), P_I("h_rot", h_rot),
+        };
+        if (is_gu) {
+            ps.push_back(P_I("a_rot", 0));
+            if (glu) ps.push_back(P_S("glu", "gelu_tanh"));
+        }
+        if (is_up) ps.push_back(P_S("act", "relu2"));
+        if (limit > 0.0f) ps.push_back(P_F("limit", static_cast<double>(limit)));
+        if (is_mod4) {
+            ps.push_back(P_I("N_1", N_q[1])); ps.push_back(P_I("K_1", K_q[1]));
+            ps.push_back(P_I("N_2", N_q[2])); ps.push_back(P_I("K_2", K_q[2]));
+            ps.push_back(P_I("N_3", N_q[3])); ps.push_back(P_I("K_3", K_q[3]));
+        }
+
+        const RadKernelInfo* kw = bw.find_kernel(kname);
+        /* Build stacked weight tables per class and relayout records to KTQI_DT_TILES. */
+        std::vector<uint32_t> h_rec_tiles[4];
+        std::vector<uint16_t> h_suh[4], h_suh1[4], h_svh[4], h_dnsuh[4];
+        for (int c = 0; c < n_class; ++c) {
+            const int64_t ent = ktqi_moe_class_entries(n_expert, n_class, c);
+            if (ent <= 0) continue;
+            const int64_t Nc = N_q[c], Kc = K_q[c], yc = is_gu ? Nc / 2 : Nc;
+            const int64_t rw = ktqi_row_words(Kc, m);
+            const int64_t rec_ent_words = (Nc / 16) * rw;
+            h_rec_tiles[c].resize(static_cast<size_t>(ent * rec_ent_words));
+            h_suh[c]  = make_f16_vec(static_cast<size_t>(ent * Kc), 1.0f);
+            h_svh[c]  = make_f16_vec(static_cast<size_t>(ent * Nc), 1.0f);
+            if (is_gu) h_suh1[c] = make_f16_vec(static_cast<size_t>(ent * Kc), 1.0f);
+            if (tok_in && h_rot) h_dnsuh[c] = make_f16_vec(static_cast<size_t>(ent * yc), 1.0f);
+
+            RadEncoding enc{};
+            ktqi_encoding_make(m, KTQI_CB_MAD, is_gu ? 1 : 0, Nc, Kc, &enc);
+            const int sel = KTQI_PLANE_RECORD;
+            const int opd_rec = at->plane[c][KTQI_MP_RECORD];
+            for (int64_t e = 0; e < ent; ++e) {
+                std::vector<uint32_t> raw = make_rec_words(Nc, Kc, m);
+                RadTensor pl = make_2d(raw.data(), RAD_U32, Nc / 16, rw);
+                if (kw->relayout(ps.data(), static_cast<int>(ps.size()), opd_rec, &enc, &sel, &pl, 1,
+                                 h_rec_tiles[c].data() + e * rec_ent_words, rec_ent_words * 4) != RAD_OK) {
+                    fail_msg(label, "moe relayout failed"); return;
+                }
+            }
+        }
+
+        std::vector<RadTensor> rt(static_cast<size_t>(at->n_opd));
+        std::memset(rt.data(), 0, rt.size() * sizeof(RadTensor));
+        rt[static_cast<size_t>(at->x)]      = make_2d(h_x.data(), RAD_F16, tok_in ? M : T, Kmax);
+        rt[static_cast<size_t>(at->y)]      = make_2d(y_ref.data(), tok_in ? RAD_F16 : RAD_BF16, T, y_cols);
+        rt[static_cast<size_t>(at->sorted)] = make_1d(h_sorted.data(), RAD_I32, T);
+        rt[static_cast<size_t>(at->offset)] = make_1d(h_off.data(), RAD_I32, n_expert + 1);
+        for (int c = 0; c < n_class; ++c) {
+            const int64_t ent = ktqi_moe_class_entries(n_expert, n_class, c);
+            if (ent <= 0) continue;
+            const int64_t Nc = N_q[c], Kc = K_q[c], yc = is_gu ? Nc / 2 : Nc;
+            const int64_t rw = ktqi_row_words(Kc, m);
+            rt[static_cast<size_t>(at->plane[c][KTQI_MP_RECORD])] = make_3d(h_rec_tiles[c].data(), KTQI_DT_TILES, ent, Nc / 16, rw);
+            rt[static_cast<size_t>(at->plane[c][KTQI_MP_SUH])]    = make_2d(h_suh[c].data(), RAD_F16, ent, Kc);
+            rt[static_cast<size_t>(at->plane[c][KTQI_MP_SVH])]    = make_2d(h_svh[c].data(), RAD_F16, ent, Nc);
+            if (is_gu && at->plane[c][KTQI_MP_SUH1] >= 0)
+                rt[static_cast<size_t>(at->plane[c][KTQI_MP_SUH1])] = make_2d(h_suh1[c].data(), RAD_F16, ent, Kc);
+            if (tok_in && h_rot && at->plane[c][KTQI_MP_DN_SUH] >= 0)
+                rt[static_cast<size_t>(at->plane[c][KTQI_MP_DN_SUH])] = make_2d(h_dnsuh[c].data(), RAD_F16, ent, yc);
+        }
+
+        RadArgs ra{};
+        ra.t = rt.data(); ra.n_t = at->n_opd; ra.p = ps.data(); ra.n_p = static_cast<int>(ps.size());
+        if (!launch_ref_ok(ref, op_name, ra)) { fail_msg(label, "libref failed"); return; }
+
+        const int64_t scr_b = kw->scratch(&ra);
+        if (scr_b <= 0) { fail_msg(label, "scratch <= 0"); return; }
+
+        DevBuf d_x(h_x.size() * 2), d_y(y_bw.size() * 2), d_s(h_sorted.size() * 4),
+               d_o(h_off.size() * 4), d_scr(static_cast<size_t>(scr_b));
+        std::deque<DevBuf> d_tabs;
+        bool up_ok = d_x.upload(h_x.data()) && d_y.upload(y_bw.data()) &&
+                     d_s.upload(h_sorted.data()) && d_o.upload(h_off.data());
+        std::vector<RadTensor> bt(static_cast<size_t>(at->n_opd));
+        std::memset(bt.data(), 0, bt.size() * sizeof(RadTensor));
+        bt[static_cast<size_t>(at->x)]      = make_2d(d_x.ptr, RAD_F16, tok_in ? M : T, Kmax);
+        bt[static_cast<size_t>(at->y)]      = make_2d(d_y.ptr, tok_in ? RAD_F16 : RAD_BF16, T, y_cols);
+        bt[static_cast<size_t>(at->sorted)] = make_1d(d_s.ptr, RAD_I32, T);
+        bt[static_cast<size_t>(at->offset)] = make_1d(d_o.ptr, RAD_I32, n_expert + 1);
+        for (int c = 0; c < n_class; ++c) {
+            const int64_t ent = ktqi_moe_class_entries(n_expert, n_class, c);
+            if (ent <= 0) continue;
+            const int64_t Nc = N_q[c], Kc = K_q[c], yc = is_gu ? Nc / 2 : Nc;
+            const int64_t rw = ktqi_row_words(Kc, m);
+            auto add_tab = [&](int opd, uint32_t dt, const void* src, size_t bytes, int rank,
+                               int64_t d0, int64_t d1, int64_t d2) {
+                d_tabs.emplace_back(bytes);
+                up_ok = up_ok && d_tabs.back().upload(src);
+                bt[static_cast<size_t>(opd)] = (rank == 3)
+                    ? make_3d(d_tabs.back().ptr, dt, d0, d1, d2)
+                    : make_2d(d_tabs.back().ptr, dt, d0, d1);
+            };
+            add_tab(at->plane[c][KTQI_MP_RECORD], KTQI_DT_TILES, h_rec_tiles[c].data(),
+                    h_rec_tiles[c].size() * 4, 3, ent, Nc / 16, rw);
+            add_tab(at->plane[c][KTQI_MP_SUH], RAD_F16, h_suh[c].data(), h_suh[c].size() * 2, 2, ent, Kc, 0);
+            add_tab(at->plane[c][KTQI_MP_SVH], RAD_F16, h_svh[c].data(), h_svh[c].size() * 2, 2, ent, Nc, 0);
+            if (is_gu && at->plane[c][KTQI_MP_SUH1] >= 0)
+                add_tab(at->plane[c][KTQI_MP_SUH1], RAD_F16, h_suh1[c].data(), h_suh1[c].size() * 2, 2, ent, Kc, 0);
+            if (tok_in && h_rot && at->plane[c][KTQI_MP_DN_SUH] >= 0)
+                add_tab(at->plane[c][KTQI_MP_DN_SUH], RAD_F16, h_dnsuh[c].data(), h_dnsuh[c].size() * 2, 2, ent, yc, 0);
+        }
+        if (!up_ok) { fail_msg(label, "upload failed"); return; }
+
+        RadArgs ba{};
+        ba.t = bt.data(); ba.n_t = at->n_opd; ba.p = ps.data(); ba.n_p = static_cast<int>(ps.size());
+        ba.scratch = d_scr.ptr; ba.scratch_bytes = scr_b;
+        if (!launch_bw_ok(bw, kname, ba, s)) { fail_msg(label, "libbw failed"); return; }
+
+        if (g_dry_run) {
+            bool ok = true;
+            /* Verify cohort prefix [0, off[0]) untouched, dropped slots & tail [off[E], T) zeroed! */
+            const uint16_t sentinel = rad_f32_to_bf16(0.125f);
+            for (int64_t r = 0; r < h_off[0]; ++r) {
+                for (int64_t c = 0; c < y_cols; ++c) {
+                    if (y_ref[static_cast<size_t>(r * y_cols + c)] != sentinel) ok = false;
+                }
+            }
+            for (int64_t r = h_off[static_cast<size_t>(n_expert)]; r < T; ++r) {
+                for (int64_t c = 0; c < y_cols; ++c) {
+                    if (y_ref[static_cast<size_t>(r * y_cols + c)] != 0) ok = false;
+                }
+            }
+            for (int64_t r = h_off[0]; r < h_off[static_cast<size_t>(n_expert)]; ++r) {
+                if (h_sorted[static_cast<size_t>(r)] < 0) {
+                    for (int64_t c = 0; c < y_cols; ++c) {
+                        if (y_ref[static_cast<size_t>(r * y_cols + c)] != 0) ok = false;
+                    }
+                }
+            }
+            report(label, op_name, ok, ok ? 0.0 : 1.0, 0.0);
+            return;
+        }
+        d_y.download(y_bw.data());
+        double err = 0.0;
+        if (tok_in) {
+            std::vector<float> fr(y_ref.size()), fb(y_bw.size());
+            for (size_t i = 0; i < y_ref.size(); ++i) {
+                fr[i] = ktq_half_to_float(y_ref[i]);
+                fb[i] = ktq_half_to_float(y_bw[i]);
+            }
+            err = f32_rel_check(fr, fb, 2e-2, 5e-3);
+        } else {
+            err = bf16_ulp_check(y_ref, y_bw, 2.0, 1e-2);
+        }
+        report(label, op_name, err <= 1.0, err, 1.0);
+    };
+
+    /* 2a. moe_ktq_gate_up across rates (0.5, 2.25, 3.625, 4.0, 4.625, 5.75, 6.50, 8.0), M=1..129, glu, limit, h_rot, patterns. */
+    const int64_t kGuN[4] = { 256, 256, 256, 256 };
+    const int64_t kGuK[4] = { 256, 256, 256, 256 };
+    run_moe_case("moe_ktq_gu_M1_k0.5_silu",     KTQI_MOE_GATE_UP, "bw_ktqi_moe_gate_up",   1, 4, 2, kGuN, kGuK,   8, 0, 0, 0.0f, 0);
+    run_moe_case("moe_ktq_gu_M2_k2.25_gelu",    KTQI_MOE_GATE_UP, "bw_ktqi_moe_gate_up",   2, 4, 2, kGuN, kGuK,  36, 1, 1, 0.0f, 0);
+    run_moe_case("moe_ktq_gu_M8_k3.625_lim",    KTQI_MOE_GATE_UP, "bw_ktqi_moe_gate_up",   8, 4, 2, kGuN, kGuK,  58, 1, 0, 7.0f, 1);
+    run_moe_case("moe_ktq_gu_M17_k4.0_cohort",  KTQI_MOE_GATE_UP, "bw_ktqi_moe_gate_up",  17, 4, 2, kGuN, kGuK,  64, 0, 0, 0.0f, 2);
+    run_moe_case("moe_ktq_gu_M64_k4.625",       KTQI_MOE_GATE_UP, "bw_ktqi_moe_gate_up",  64, 4, 2, kGuN, kGuK,  74, 1, 0, 0.0f, 0);
+    run_moe_case("moe_ktq_gu_M129_k5.75",       KTQI_MOE_GATE_UP, "bw_ktqi_moe_gate_up", 129, 4, 2, kGuN, kGuK,  92, 0, 0, 0.0f, 0);
+
+    /* 2b. moe_ktq_up (NemoChonk relu2 + optional limit + h_rot). */
+    const int64_t kUpN[4] = { 128, 128, 128, 128 };
+    const int64_t kUpK[4] = { 256, 256, 256, 256 };
+    run_moe_case("moe_ktq_up_M2_k6.50_relu2",   KTQI_MOE_UP, "bw_ktqi_moe_up", 2, 4, 2, kUpN, kUpK, 104, 0, 0, 0.0f, 0);
+    run_moe_case("moe_ktq_up_M17_k8.0_lim_hrot",KTQI_MOE_UP, "bw_ktqi_moe_up",17, 4, 2, kUpN, kUpK, 128, 1, 0, 2.5f, 2);
+
+    /* 2c. moe_ktq_down (h_rot=0 & h_rot=1, M=1, 8, 17). */
+    const int64_t kDnN[4] = { 256, 256, 256, 256 };
+    const int64_t kDnK[4] = { 128, 128, 128, 128 };
+    run_moe_case("moe_ktq_dn_M1_k4.0_rot",      KTQI_MOE_DOWN, "bw_ktqi_moe_down",  1, 4, 2, kDnN, kDnK, 64, 0, 0, 0.0f, 0);
+    run_moe_case("moe_ktq_dn_M17_k3.625_hrot",  KTQI_MOE_DOWN, "bw_ktqi_moe_down", 17, 4, 2, kDnN, kDnK, 58, 1, 0, 0.0f, 2);
+
+    /* 2d. moe_ktq_gate_up_mod4 & moe_ktq_down_mod4 (4 variable widths). */
+    const int64_t kGu4N[4] = { 512, 256, 512, 256 };
+    const int64_t kGu4K[4] = { 256, 256, 256, 256 };
+    const int64_t kDn4N[4] = { 256, 256, 256, 256 };
+    const int64_t kDn4K[4] = { 256, 128, 256, 128 };
+    run_moe_case("moe_ktq_gu4_M8_k4.0",         KTQI_MOE_GATE_UP4, "bw_ktqi_moe_gate_up_mod4", 8, 8, 2, kGu4N, kGu4K, 64, 1, 0, 0.0f, 0);
+    run_moe_case("moe_ktq_dn4_M8_k4.0",         KTQI_MOE_DOWN4,    "bw_ktqi_moe_down_mod4",    8, 8, 2, kDn4N, kDn4K, 64, 1, 0, 0.0f, 0);
+
+    /* 3. moe_ktq_down_gather: y-only (f32 ew), sh+sg(sigmoid) + bf16 ew, and hc=4 + inj + hc_h (y=null). */
+    for (int sub = 0; sub < 3; ++sub) {
+        const char* label = sub == 0 ? "moe_ktq_dng_M4_y_f32ew"
+                          : sub == 1 ? "moe_ktq_dng_M8_sh_sg_bf16ew"
+                                     : "moe_ktq_dng_M17_hc4_ynull";
+        const int64_t M = sub == 0 ? 4 : (sub == 1 ? 8 : 17);
+        const int64_t n_expert = 4, top_k = 2, T = M * top_k;
+        const int64_t N = 256, K = 128;
+        const int m = sub == 0 ? 64 : (sub == 1 ? 58 : 74);
+        const int h_rot = (sub == 2) ? 1 : 0;
+        const int hc    = (sub == 2) ? 4 : 0;
+        const int sig   = (sub == 1) ? 1 : 0;
+        const bool has_sh = (sub >= 1);
+        const bool has_y  = (sub < 2);
+        char rstr[16];
+        ktqi_rate_str(m, rstr);
+
+        std::vector<int32_t> h_sorted, h_off;
+        build_routing(M, n_expert, top_k, sub == 1 ? 1 : 0, h_sorted, h_off);
+        std::vector<uint16_t> h_x = make_f16_vec(static_cast<size_t>(T * K), 0.75f);
+        std::vector<float>    h_ew_f32(static_cast<size_t>(M * top_k));
+        std::vector<uint16_t> h_ew_bf16(static_cast<size_t>(M * top_k));
+        for (size_t i = 0; i < h_ew_f32.size(); ++i) {
+            const float w = 0.25f + 0.5f * std::fabs(rand_f32(1.0f));
+            h_ew_f32[i]  = w;
+            h_ew_bf16[i] = rad_f32_to_bf16(w);
+        }
+        std::vector<uint16_t> h_sh  = has_sh ? make_bf16_vec(static_cast<size_t>(M * N), 0.5f) : std::vector<uint16_t>();
+        std::vector<uint16_t> h_sg  = has_sh ? make_bf16_vec(static_cast<size_t>(M), 0.5f)     : std::vector<uint16_t>();
+        std::vector<uint16_t> h_inj = (hc > 0) ? make_bf16_vec(static_cast<size_t>(M * hc), 0.5f) : std::vector<uint16_t>();
+        std::vector<uint16_t> h_hch_ref = (hc > 0) ? make_bf16_vec(static_cast<size_t>(M * hc * N), 0.5f) : std::vector<uint16_t>();
+        std::vector<uint16_t> h_hch_bw  = h_hch_ref;
+        std::vector<uint16_t> y_ref(static_cast<size_t>(M * N), 0), y_bw(static_cast<size_t>(M * N), 0);
+
+        const int64_t rw = ktqi_row_words(K, m);
+        const int64_t rec_ent_words = (N / 16) * rw;
+        std::vector<uint32_t> h_rec_tiles(static_cast<size_t>(n_expert * rec_ent_words));
+        std::vector<uint16_t> h_suh = make_f16_vec(static_cast<size_t>(n_expert * K), 1.0f);
+        std::vector<uint16_t> h_svh = make_f16_vec(static_cast<size_t>(n_expert * N), 1.0f);
+
+        std::vector<RadParam> ps = {
+            P_I("M", M), P_I("N", N), P_I("K", K), P_I("n_expert", n_expert), P_I("top_k", top_k),
+            P_S("dtype", rstr), P_S("codebook", "mad"), P_I("h_rot", h_rot),
+            P_I("hc", hc), P_S("act", sig ? "sigmoid" : "none"),
+        };
+        RadEncoding enc{};
+        ktqi_encoding_make(m, KTQI_CB_MAD, 0, N, K, &enc);
+        const int sel = KTQI_PLANE_RECORD;
+        const KtqiMoePos* at = ktqi_moe_positions(KTQI_MOE_DOWN_GATHER);
+        for (int64_t e = 0; e < n_expert; ++e) {
+            std::vector<uint32_t> raw = make_rec_words(N, K, m);
+            RadTensor pl = make_2d(raw.data(), RAD_U32, N / 16, rw);
+            k_dng->relayout(ps.data(), static_cast<int>(ps.size()), at->plane[0][KTQI_MP_RECORD],
+                            &enc, &sel, &pl, 1, h_rec_tiles.data() + e * rec_ent_words, rec_ent_words * 4);
+        }
+
+        std::vector<RadTensor> rt(KTQI_DNG_N_OPD);
+        std::memset(rt.data(), 0, rt.size() * sizeof(RadTensor));
+        rt[KTQI_DNG_H]      = make_2d(h_x.data(), RAD_F16, T, K);
+        rt[KTQI_DNG_RECORD] = make_3d(h_rec_tiles.data(), KTQI_DT_TILES, n_expert, N / 16, rw);
+        rt[KTQI_DNG_SUH]    = make_2d(h_suh.data(), RAD_F16, n_expert, K);
+        rt[KTQI_DNG_SVH]    = make_2d(h_svh.data(), RAD_F16, n_expert, N);
+        rt[KTQI_DNG_SORTED] = make_1d(h_sorted.data(), RAD_I32, T);
+        rt[KTQI_DNG_OFFSET] = make_1d(h_off.data(), RAD_I32, n_expert + 1);
+        rt[KTQI_DNG_EW]     = (sub == 1) ? make_2d(h_ew_bf16.data(), RAD_BF16, M, top_k)
+                                         : make_2d(h_ew_f32.data(), RAD_F32, M, top_k);
+        if (has_y)  rt[KTQI_DNG_Y]  = make_2d(y_ref.data(), RAD_BF16, M, N);
+        if (has_sh) {
+            rt[KTQI_DNG_SH] = make_2d(h_sh.data(), RAD_BF16, M, N);
+            rt[KTQI_DNG_SG] = make_2d(h_sg.data(), RAD_BF16, M, 1);
+        }
+        if (hc > 0) {
+            rt[KTQI_DNG_INJ]  = make_2d(h_inj.data(), RAD_BF16, M, hc);
+            rt[KTQI_DNG_HC_H] = make_2d(h_hch_ref.data(), RAD_BF16, M, hc * N);
+        }
+
+        RadArgs ra{}; ra.t = rt.data(); ra.n_t = KTQI_DNG_N_OPD; ra.p = ps.data(); ra.n_p = static_cast<int>(ps.size());
+        if (!launch_ref_ok(ref, KTQI_OP_MOE_DNG, ra)) { fail_msg(label, "libref failed"); continue; }
+
+        const int64_t scr_b = k_dng->scratch(&ra);
+        DevBuf d_x(h_x.size() * 2), d_rec(h_rec_tiles.size() * 4), d_su(h_suh.size() * 2), d_sv(h_svh.size() * 2),
+               d_s(h_sorted.size() * 4), d_o(h_off.size() * 4),
+               d_ew(sub == 1 ? h_ew_bf16.size() * 2 : h_ew_f32.size() * 4),
+               d_y(has_y ? y_bw.size() * 2 : 0),
+               d_sh(has_sh ? h_sh.size() * 2 : 0), d_sg(has_sh ? h_sg.size() * 2 : 0),
+               d_inj(hc > 0 ? h_inj.size() * 2 : 0), d_hch(hc > 0 ? h_hch_bw.size() * 2 : 0),
+               d_scr(static_cast<size_t>(scr_b > 0 ? scr_b : 256));
+        d_x.upload(h_x.data()); d_rec.upload(h_rec_tiles.data()); d_su.upload(h_suh.data()); d_sv.upload(h_svh.data());
+        d_s.upload(h_sorted.data()); d_o.upload(h_off.data());
+        if (sub == 1) d_ew.upload(h_ew_bf16.data()); else d_ew.upload(h_ew_f32.data());
+        if (has_sh) { d_sh.upload(h_sh.data()); d_sg.upload(h_sg.data()); }
+        if (hc > 0) { d_inj.upload(h_inj.data()); d_hch.upload(h_hch_bw.data()); }
+
+        std::vector<RadTensor> bt(KTQI_DNG_N_OPD);
+        std::memset(bt.data(), 0, bt.size() * sizeof(RadTensor));
+        bt[KTQI_DNG_H]      = make_2d(d_x.ptr, RAD_F16, T, K);
+        bt[KTQI_DNG_RECORD] = make_3d(d_rec.ptr, KTQI_DT_TILES, n_expert, N / 16, rw);
+        bt[KTQI_DNG_SUH]    = make_2d(d_su.ptr, RAD_F16, n_expert, K);
+        bt[KTQI_DNG_SVH]    = make_2d(d_sv.ptr, RAD_F16, n_expert, N);
+        bt[KTQI_DNG_SORTED] = make_1d(d_s.ptr, RAD_I32, T);
+        bt[KTQI_DNG_OFFSET] = make_1d(d_o.ptr, RAD_I32, n_expert + 1);
+        bt[KTQI_DNG_EW]     = (sub == 1) ? make_2d(d_ew.ptr, RAD_BF16, M, top_k)
+                                         : make_2d(d_ew.ptr, RAD_F32, M, top_k);
+        if (has_y)  bt[KTQI_DNG_Y]  = make_2d(d_y.ptr, RAD_BF16, M, N);
+        if (has_sh) {
+            bt[KTQI_DNG_SH] = make_2d(d_sh.ptr, RAD_BF16, M, N);
+            bt[KTQI_DNG_SG] = make_2d(d_sg.ptr, RAD_BF16, M, 1);
+        }
+        if (hc > 0) {
+            bt[KTQI_DNG_INJ]  = make_2d(d_inj.ptr, RAD_BF16, M, hc);
+            bt[KTQI_DNG_HC_H] = make_2d(d_hch.ptr, RAD_BF16, M, hc * N);
+        }
+
+        RadArgs ba{}; ba.t = bt.data(); ba.n_t = KTQI_DNG_N_OPD; ba.p = ps.data(); ba.n_p = static_cast<int>(ps.size());
+        ba.scratch = d_scr.ptr; ba.scratch_bytes = scr_b;
+        if (!launch_bw_ok(bw, "bw_ktqi_moe_down_gather", ba, s)) { fail_msg(label, "libbw failed"); continue; }
+
+        if (g_dry_run) {
+            bool nz = false;
+            const auto& outv = has_y ? y_ref : h_hch_ref;
+            for (uint16_t v : outv) if (v != 0) { nz = true; break; }
+            report(label, KTQI_OP_MOE_DNG, nz, nz ? 0.0 : 1.0, 0.0);
+        } else {
+            double err = 0.0;
+            if (has_y) {
+                d_y.download(y_bw.data());
+                err = std::max(err, bf16_ulp_check(y_ref, y_bw, 2.0, 1e-2));
+            }
+            if (hc > 0) {
+                d_hch.download(h_hch_bw.data());
+                err = std::max(err, bf16_ulp_check(h_hch_ref, h_hch_bw, 2.0, 1e-2));
+            }
+            report(label, KTQI_OP_MOE_DNG, err <= 1.0, err, 1.0);
+        }
+    }
+
+    /* 4. embed_ktqi (natural + r16 + out-of-range id + M=70 dedup path). */
+    for (int sub = 0; sub < 3; ++sub) {
+        const char* label = sub == 0 ? "embed_ktqi_nat_M4"
+                          : sub == 1 ? "embed_ktqi_r16_M4"
+                                     : "embed_ktqi_dedup_M70";
+        const int64_t M = (sub == 2) ? 70 : 4;
+        const int64_t ne = 256, nv = 256;
+        const int m = (sub == 1) ? 58 : 64;
+        const int r16 = (sub == 1) ? 1 : 0;
+        std::vector<int32_t> h_tok(static_cast<size_t>(M));
+        for (int64_t i = 0; i < M; ++i) {
+            if (i == M - 2)      h_tok[static_cast<size_t>(i)] = -1;
+            else if (i == M - 1) h_tok[static_cast<size_t>(i)] = static_cast<int32_t>(nv + 5);
+            else                 h_tok[static_cast<size_t>(i)] = static_cast<int32_t>((i * 17) % 12); /* duplicate tokens for dedup */
+        }
+        std::vector<uint32_t> h_rec = make_rec_words(nv, ne, m);
+        std::vector<uint16_t> h_suh = make_f16_vec(static_cast<size_t>(ne), 1.0f);
+        std::vector<uint16_t> h_svh = make_f16_vec(static_cast<size_t>(nv), 1.0f);
+        std::vector<uint16_t> x_ref(static_cast<size_t>(M * ne), 0xBEEF), x_bw(static_cast<size_t>(M * ne), 0xBEEF);
+
+        const RadParam ps[] = {
+            P_I("M", M), P_I("n_embd", ne), P_I("n_vocab", nv),
+            P_I("m", m), P_S("codebook", "mad"), P_I("r16", r16)
+        };
+        const int64_t rw = ktqi_row_words(ne, m);
+        RadTensor rt[EMBED_KTQI_N_OPD] = {
+            make_1d(h_tok.data(), RAD_I32, M),
+            make_2d(h_rec.data(), RAD_U32, nv / 16, rw),
+            make_2d(h_suh.data(), RAD_F16, 1, ne),
+            make_2d(h_svh.data(), RAD_F16, nv, 1),
+            make_2d(x_ref.data(), RAD_BF16, M, ne),
+        };
+        RadArgs ra{}; ra.t = rt; ra.n_t = EMBED_KTQI_N_OPD; ra.p = ps; ra.n_p = 6;
+        if (!launch_ref_ok(ref, EMBED_KTQI_OP, ra)) { fail_msg(label, "libref failed"); continue; }
+
+        DevBuf d_tk(h_tok.size() * 4), d_rec(h_rec.size() * 4), d_su(h_suh.size() * 2),
+               d_sv(h_svh.size() * 2), d_x(x_bw.size() * 2);
+        d_tk.upload(h_tok.data()); d_rec.upload(h_rec.data());
+        d_su.upload(h_suh.data()); d_sv.upload(h_svh.data()); d_x.upload(x_bw.data());
+        RadTensor bt[EMBED_KTQI_N_OPD] = {
+            make_1d(d_tk.ptr, RAD_I32, M),
+            make_2d(d_rec.ptr, RAD_U32, nv / 16, rw),
+            make_2d(d_su.ptr, RAD_F16, 1, ne),
+            make_2d(d_sv.ptr, RAD_F16, nv, 1),
+            make_2d(d_x.ptr, RAD_BF16, M, ne),
+        };
+        RadArgs ba{}; ba.t = bt; ba.n_t = EMBED_KTQI_N_OPD; ba.p = ps; ba.n_p = 6;
+        if (!launch_bw_ok(bw, "bw_embed_ktqi", ba, s)) { fail_msg(label, "libbw failed"); continue; }
+        if (g_dry_run) {
+            bool ok = true;
+            for (int64_t c = 0; c < ne; ++c) {
+                if (x_ref[static_cast<size_t>((M - 2) * ne + c)] != 0 ||
+                    x_ref[static_cast<size_t>((M - 1) * ne + c)] != 0) ok = false;
+            }
+            report(label, EMBED_KTQI_OP, ok, ok ? 0.0 : 1.0, 0.0);
+        } else {
+            d_x.download(x_bw.data());
+            const double err = bf16_ulp_check(x_ref, x_bw, 1.0, 1e-4);
+            report(label, EMBED_KTQI_OP, err <= 1.0, err, 1.0);
+        }
+    }
+
+    /* 5. embed_tq across bits = 2, 3, 4, 8 + out-of-range id. */
+    static const uint32_t kTqDt[9] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7, RAD_U8 };
+    for (int bits : { 2, 3, 4, 8 }) {
+        const std::string label = "embed_tq_u" + std::to_string(bits);
+        const int64_t M = 4, ne = 256, nv = 32;
+        const int64_t row_bytes = (ne * bits + 7) / 8;
+        std::vector<int32_t> h_tok = { 0, 13, -1, 99 };
+        std::vector<uint8_t> h_codes(static_cast<size_t>(nv * row_bytes));
+        for (auto& b : h_codes) b = static_cast<uint8_t>(rand_u32() & 0xFFu);
+        std::vector<uint16_t> h_scale = make_bf16_vec(static_cast<size_t>(nv * (ne / 128)), 0.25f);
+        std::vector<float> h_tbl(static_cast<size_t>(1 << bits));
+        for (size_t i = 0; i < h_tbl.size(); ++i) h_tbl[i] = rand_f32(1.0f);
+        std::vector<uint16_t> x_ref(static_cast<size_t>(M * ne), 0xBEEF), x_bw(static_cast<size_t>(M * ne), 0xBEEF);
+
+        const RadParam ps[] = { P_I("M", M), P_I("n_embd", ne), P_I("n_vocab", nv), P_I("bits", bits) };
+        RadTensor rt[EMBED_TQ_N_OPD] = {
+            make_1d(h_tok.data(), RAD_I32, M),
+            make_2d(h_codes.data(), kTqDt[bits], nv, ne),
+            make_2d(h_scale.data(), RAD_BF16, nv, ne / 128),
+            make_2d(h_tbl.data(), RAD_F32, 1, static_cast<int64_t>(1) << bits),
+            make_2d(x_ref.data(), RAD_BF16, M, ne),
+        };
+        RadArgs ra{}; ra.t = rt; ra.n_t = EMBED_TQ_N_OPD; ra.p = ps; ra.n_p = 4;
+        if (!launch_ref_ok(ref, EMBED_TQ_OP, ra)) { fail_msg(label.c_str(), "libref failed"); continue; }
+
+        DevBuf d_tk(h_tok.size() * 4), d_c(h_codes.size()), d_sc(h_scale.size() * 2),
+               d_tb(h_tbl.size() * 4), d_x(x_bw.size() * 2);
+        d_tk.upload(h_tok.data()); d_c.upload(h_codes.data());
+        d_sc.upload(h_scale.data()); d_tb.upload(h_tbl.data()); d_x.upload(x_bw.data());
+        RadTensor bt[EMBED_TQ_N_OPD] = {
+            make_1d(d_tk.ptr, RAD_I32, M),
+            make_2d(d_c.ptr, kTqDt[bits], nv, ne),
+            make_2d(d_sc.ptr, RAD_BF16, nv, ne / 128),
+            make_2d(d_tb.ptr, RAD_F32, 1, static_cast<int64_t>(1) << bits),
+            make_2d(d_x.ptr, RAD_BF16, M, ne),
+        };
+        RadArgs ba{}; ba.t = bt; ba.n_t = EMBED_TQ_N_OPD; ba.p = ps; ba.n_p = 4;
+        if (!launch_bw_ok(bw, "bw_embed_tq", ba, s)) { fail_msg(label.c_str(), "libbw failed"); continue; }
+        if (g_dry_run) {
+            bool ok = true;
+            for (int64_t c = 0; c < ne; ++c) {
+                if (x_ref[static_cast<size_t>(2 * ne + c)] != 0 ||
+                    x_ref[static_cast<size_t>(3 * ne + c)] != 0) ok = false;
+            }
+            report(label.c_str(), EMBED_TQ_OP, ok, ok ? 0.0 : 1.0, 0.0);
+        } else {
+            d_x.download(x_bw.data());
+            const bool exact = (x_ref == x_bw);
+            report(label.c_str(), EMBED_TQ_OP, exact, exact ? 0.0 : 1.0, 0.0);
+        }
+    }
+
+    /* 6. embed_lookup_packed (HOST kernel in BOTH libbw and libref: runs real bit-exact comparison even on CPU!). */
+    for (int sub = 0; sub < 2; ++sub) {
+        const char* label = (sub == 0) ? "embed_lookup_packed_i8" : "embed_lookup_packed_bf16";
+        const int64_t nv = 16, ne = 128, M = 4;
+        std::vector<float> src(static_cast<size_t>(nv * ne));
+        for (auto& v : src) v = rand_f32(1.0f);
+        uint8_t hdr[KTQ_HPACK_HEADER_BYTES] = {};
+        std::vector<uint64_t> offs(static_cast<size_t>(nv), 0);
+        std::vector<uint8_t>  stm(static_cast<size_t>(nv * ne * 2 + 4096), 0);
+        std::vector<uint16_t> sc(static_cast<size_t>(nv), 0);
+        int64_t used_b = 0;
+        const uint32_t payload = (sub == 0) ? KTQ_HPACK_I8 : KTQ_HPACK_BF16;
+        if (ktq_hpack_pack_f32(src.data(), nv, ne, payload, RAD_BF16, 0, hdr, offs.data(),
+                               stm.data(), static_cast<int64_t>(stm.size()),
+                               sub == 0 ? sc.data() : nullptr, &used_b) != RAD_OK) {
+            fail_msg(label, "ktq_hpack_pack_f32 failed"); continue;
+        }
+        std::vector<int32_t> h_tok = { 0, 7, -1, 15 };
+        std::vector<uint16_t> x_ref(static_cast<size_t>(M * ne), 0xBEEF);
+        std::vector<uint16_t> x_bw(static_cast<size_t>(M * ne), 0xBEEF);
+        const RadParam ps[] = { P_I("M", M), P_I("n_embd", ne), P_I("n_vocab", nv), P_S("dtype", "bf16") };
+        RadTensor rt[EMBED_PACKED_N_OPD] = {};
+        rt[EMBED_PACKED_TOKENS]  = make_1d(h_tok.data(), RAD_I32, M);
+        rt[EMBED_PACKED_HEADER]  = make_2d(hdr, RAD_U8, 1, KTQ_HPACK_HEADER_BYTES);
+        rt[EMBED_PACKED_OFFSETS] = make_2d(offs.data(), RAD_I64, nv, 1);
+        rt[EMBED_PACKED_STREAM]  = make_2d(stm.data(), RAD_U8, 1, static_cast<int64_t>(stm.size()));
+        if (sub == 0) rt[EMBED_PACKED_SCALE] = make_2d(sc.data(), RAD_BF16, nv, 1);
+        rt[EMBED_PACKED_X]       = make_2d(x_ref.data(), RAD_BF16, M, ne);
+        RadArgs ra{}; ra.t = rt; ra.n_t = EMBED_PACKED_N_OPD; ra.p = ps; ra.n_p = 4;
+
+        RadTensor bt[EMBED_PACKED_N_OPD] = {};
+        std::memcpy(bt, rt, sizeof(rt));
+        bt[EMBED_PACKED_X] = make_2d(x_bw.data(), RAD_BF16, M, ne);
+        RadArgs ba{}; ba.t = bt; ba.n_t = EMBED_PACKED_N_OPD; ba.p = ps; ba.n_p = 4;
+
+        bool ok = launch_ref_ok(ref, EMBED_PACKED_OP, ra) &&
+                  (k_ep->launch(&ba, nullptr) == RAD_OK);
+        g_tested_kernels.insert(k_ep->name);
+        ok = ok && (x_ref == x_bw);
+        /* Negative token (row 2) must be zeroed. */
+        for (int64_t c = 0; c < ne; ++c) {
+            if (x_bw[static_cast<size_t>(2 * ne + c)] != 0) ok = false;
+        }
+        /* Out-of-range id >= n_vocab must return RAD_E_INVAL. */
+        h_tok[0] = static_cast<int32_t>(nv);
+        if (k_ep->launch(&ba, nullptr) != RAD_E_INVAL) ok = false;
+        report(label, EMBED_PACKED_OP, ok, ok ? 0.0 : 1.0, 0.0);
+    }
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -12271,6 +12933,7 @@ int main(int argc, char** argv) {
     test_quant_act(bw, ref, s);
     test_quant_gemms(bw, ref, s);
     test_ktqi_phase1(bw, ref, s);
+    test_ktqi_phase2(bw, ref, s);
     test_dflash(bw, ref, s);
     test_hc_ops(bw, ref, s);
     test_wave_b1_elem_norm_rope(bw, ref, s);

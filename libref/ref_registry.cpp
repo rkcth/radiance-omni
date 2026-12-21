@@ -31,6 +31,7 @@
 #include "rad_abi_layout.h"
 #ifdef REF_HAVE_KTQI
 #include "ktqi_abi.h"
+#include "ktqi_moe_abi.h"
 #include "ktqi_rerank.h"
 #include "ktqi.h"
 #endif
@@ -1164,6 +1165,54 @@ static const RadKernelInfo kKtqiKernels[] = {
       RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
       nullptr, nullptr, ref_ktqi_rerank, nullptr,
       ref_ktqi_layout, ref_ktqi_relayout, ref_ktqi_rerank_shape, ref_ktqi_unrelayout },
+    { "ref_moe_ktq_gate_up", KTQI_OP_MOE_GU, "moe",
+      "KTQ / EXL3 routed experts gate_up CPU oracle (stacked suh/suh1, silu/gelu_tanh, limit, h_rot)",
+      SHAPE_ANY, "ktqi (rate in dtype, codebook=mad); a f16|bf16; h f16",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_moe_ktq_gate_up, nullptr, nullptr, nullptr, ref_moe_ktq_gate_up_shape },
+    { "ref_moe_ktq_down", KTQI_OP_MOE_DN, "moe",
+      "KTQ / EXL3 routed experts down CPU oracle (h_rot=0/1, bf16 out)",
+      SHAPE_ANY, "ktqi (rate in dtype, codebook=mad); h f16; y bf16",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_moe_ktq_down, nullptr, nullptr, nullptr, ref_moe_ktq_down_shape },
+    { "ref_moe_ktq_up", KTQI_OP_MOE_UP, "moe",
+      "KTQ / EXL3 routed experts ungated up CPU oracle (relu2, optional tanh clamp, h_rot)",
+      SHAPE_ANY, "ktqi (rate in dtype, codebook=mad); a f16|bf16; h f16",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_moe_ktq_up, nullptr, nullptr, nullptr, ref_moe_ktq_up_shape },
+    { "ref_moe_ktq_gate_up_mod4", KTQI_OP_MOE_GU4, "moe",
+      "KTQ / EXL3 4-class routed experts gate_up CPU oracle (e mod 4 ETP)",
+      SHAPE_ANY, "ktqi (rate in dtype, codebook=mad); a f16|bf16; h f16",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_moe_ktq_gate_up_mod4, nullptr, nullptr, nullptr, ref_moe_ktq_gate_up_mod4_shape },
+    { "ref_moe_ktq_down_mod4", KTQI_OP_MOE_DN4, "moe",
+      "KTQ / EXL3 4-class routed experts down CPU oracle (e mod 4 ETP)",
+      SHAPE_ANY, "ktqi (rate in dtype, codebook=mad); h f16; y bf16",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_moe_ktq_down_mod4, nullptr, nullptr, nullptr, ref_moe_ktq_down_mod4_shape },
+    { "ref_moe_ktq_down_gather", KTQI_OP_MOE_DNG, "moe",
+      "KTQ / EXL3 routed experts down + gather + optional shared expert & HyperConn write CPU oracle",
+      SHAPE_ANY, "ktqi (rate in dtype, codebook=mad); h f16; ew f32|bf16; y/sh/sg/inj/hc_h bf16",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_moe_ktq_down_gather, nullptr, nullptr, nullptr, ref_moe_ktq_down_gather_shape },
+    { "ref_embed_ktqi", "embed_ktqi", "vocab",
+      "KTQ / EXL3 trellis token-embedding gather CPU oracle (natural & r16)",
+      SHAPE_ANY, "i32 tokens, u32 record, f16 suh/svh, bf16 x",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_embed_ktqi, nullptr,
+      ref_embed_ktqi_layout, nullptr, ref_embed_ktqi_shape },
+    { "ref_embed_tq", "embed_tq", "vocab",
+      "Affine fwht128 table-quantised token-embedding gather CPU oracle (1..8 bits)",
+      SHAPE_ANY, "i32 tokens, uB codes, bf16 scale, f32 table, bf16 x",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_embed_tq, nullptr,
+      ref_embed_tq_layout, nullptr, ref_embed_tq_shape },
+    { "ref_embed_lookup_packed", "embed_lookup_packed", "vocab",
+      "Per-row lossless canonical Huffman ktq_hpack host lookup CPU oracle",
+      SHAPE_ANY, "i32/i64 tokens, u8 header/stream, i64 offsets, optional bf16/f32 scale, bf16/f32 x",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_embed_lookup_packed, nullptr,
+      ref_embed_lookup_packed_layout, nullptr, ref_embed_lookup_packed_shape },
 };
 #endif
 
@@ -1192,7 +1241,7 @@ static const MguardKernelSchemaSubset& plugin_schemas(void) {
 }
 extern "C" int rad_kernel_schema_count(void) {
 #ifdef REF_HAVE_KTQI
-    return plugin_schemas().count + 4;
+    return plugin_schemas().count + 4 + 3 + ktqi_moe_schema_count();
 #else
     return plugin_schemas().count;
 #endif
@@ -1207,6 +1256,10 @@ extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
     if (j == 1) return ktqi_schema_at(1);
     if (j == 2) return ktqi_prep_schema();
     if (j == 3) return ktqi_rerank_schema();
+    if (j == 4) return ref_embed_tq_schema();
+    if (j == 5) return ref_embed_ktqi_schema();
+    if (j == 6) return ref_embed_packed_schema();
+    return ktqi_moe_schema_at(j - 7);
 #endif
     return nullptr;
 }
