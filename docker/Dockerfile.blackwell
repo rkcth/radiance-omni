@@ -134,7 +134,7 @@ LABEL org.opencontainers.image.title="radiance-omni" \
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       libstdc++6 libgomp1 libdav1d7 libwebp7 libopenh264-7 libopenblas0-pthread \
-      curl jq ca-certificates \
+      curl jq ca-certificates python3 \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /opt/ffmpeg/lib /usr/share/doc/ffmpeg /data
 
@@ -152,8 +152,8 @@ RUN set -e; \
     done; \
     /opt/radiance/bin/radiance --help > /dev/null; \
     /opt/radiance/bin/cos_exec_cli --help > /dev/null; \
+    /opt/radiance/bin/radiance-omni-proxy --help > /dev/null; \
     test -x /opt/radiance/bin/radiance-coproc-mcp; \
-    test -x /opt/radiance/bin/radiance-omni-proxy; \
     test -d /opt/radiance/share/radiance/coproc_kb/en; \
     test -d /opt/radiance/share/radiance/skillpacks; \
     test -f /opt/radiance/share/radiance/skillpacks/bundle_manifest.json; \

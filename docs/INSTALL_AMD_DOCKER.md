@@ -8,7 +8,7 @@ This beginner-friendly guide walks you through running our prebuilt **Radiance O
 
 ## Supported Hardware
 
-The prebuilt image **`ghcr.io/rkcth/radiance-omni:latest`** (and pinned tags such as `:v3.0.0`) includes GPU kernels for:
+The prebuilt image **`ghcr.io/rkcth/radiance-omni:latest`** (and pinned tags such as `:v3.1.0`) includes GPU kernels for:
 
 - **AMD RDNA4:** Radeon RX 9070 / RX 9070 XT / Radeon AI PRO R9700 (`gfx1201`, `gfx12-generic`)
 - **AMD RDNA3 & Strix Halo:** Radeon RX 7000 series (`gfx11-generic`) & Ryzen AI Max / Strix Halo (`gfx1151`)
@@ -62,26 +62,39 @@ Create a folder for your models:
 mkdir -p ~/models
 ```
 
-Download a plug-and-play `.omni` bundle into `~/models/` from **[https://huggingface.co/rkcth](https://huggingface.co/rkcth)** (via your browser or `curl -L`):
+Download a plug-and-play `.omni` bundle into `~/models/` from **[https://huggingface.co/rkcth](https://huggingface.co/rkcth)** (via your browser or `curl -L`).
 
-| Model Bundle | Hugging Face Repo | Recommended Hardware |
-|---|---|---|
-| **Qwen4-35B-A3B** *(fast MoE, great all-around)* | [`rkcth/Qwen4-35B-A3B-Radiance-Omni`](https://huggingface.co/rkcth/Qwen4-35B-A3B-Radiance-Omni) | **16 GB–32 GB+ VRAM** *(the `bf16ple` file streams its lossless n-gram table straight from NVMe SSD at `0 B` VRAM / `0 B` RAM)* |
-| **Qwen3.8-27B** *(strong dense 27B)* | [`rkcth/Qwen3.8-27B-Radiance-Omni`](https://huggingface.co/rkcth/Qwen3.8-27B-Radiance-Omni) | **32 GB VRAM** (`IQ8R + DFlash`) |
-| **Qwen3.8-Flash-Next** *(flagship large MoE)* | [`rkcth/Qwen3.8-Flash-Next-Radiance-Omni`](https://huggingface.co/rkcth/Qwen3.8-Flash-Next-Radiance-Omni) | **32 GB VRAM + 64 GB RAM** (`expert_tiered`) or **2× 32 GB VRAM** (`--tp 2`) |
+### Which `.omni` Should I Use?
 
-> Every `.omni` bundle includes **two built-in modes** (`auto` default and per-request `"control_vector": "auto_uncensored"`) plus smart hardware auto-defaults — no extra flags needed!
+All Radiance Omni `.omni` bundles are **single-file, self-verifying containers** (weights + drafter + embedded HATS profiles + hardware metadata in one download) that run on both **AMD ROCm (`ghcr.io/rkcth/radiance-omni:v3.1.0`)** and **NVIDIA Blackwell (`ghcr.io/rkcth/radiance-omni:blackwell-v3.1.0`)**.
+
+| Your Hardware & Priority | Best `.omni` Pick | Download File (Size) | QualityBench Macro-5 (`N=1,324`) | Verified Speed & Fit |
+|---|---|---|---:|---|
+| **16 GB GPU — Best Overall** *(RTX 5070 Ti / 5060 Ti 16 GB, RX 9070 / 9070 XT)* | **[Qwen3.8-27B `3.50 bpw` EXL3-v3.1 QAD](https://huggingface.co/rkcth/Qwen3.8-27B-Radiance-Omni)** | `qwen3.8-27b-exl3-3.50bpw-16gb-v1.omni` (`13.37 GiB`) | `71.75%` *(IQ8R ref; `90.0%` Dev-30 parity on EXL3)* | `12.07 GiB` VRAM w/ DFlash2 + Vision in RAM · **`102 tok/s` (`c=1`) / `259 tok/s` (`c=4`)** · `37K–63.6K` ctx (`i8`/`i6r`/`i4r`) |
+| **16 GB GPU + 64 GB RAM — Max Intelligence** *(RTX 5070 Ti / 5060 Ti / RX 9070)* | **[NemoChonk-Nano-95B-A7B `IQ8R`](https://huggingface.co/rkcth/NemoChonk-Nano-95B-A7B-Radiance-Omni)** | `nemochonk-nano-95b-a7b-iq8r-v1.omni` (`55.16 GiB`) | **`77.34%`** (`95.0%` AIME, `93.35%` IFEval, `80.0%` LCB6) | `expert_tiered` (`fp8` KV, `host_pool_mib: 57344`, `mbt: 512`) · **`47.3 tok/s`** verified engine decode! |
+| **32 GB GPU — Highest Benchmark Quality** *(AMD R9700 / RTX 5090)* | **[Muse-Glimmer-1.5-30B `KTQ m500`](https://huggingface.co/rkcth/Muse-Glimmer-1.5-30B-Radiance-Omni)** 🏆 | `muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni` (`25.19 GiB`) | **`80.16%`** 🏆 *(all-time local record: `95.93%` IFEval, `84.57%` LCB6, `93.33%` AIME, `92.50%` BFCL)* | `22.88 GiB` VRAM (`tp=1`, `i8` KV, DFlash2 `block` verify, up to `128K` ctx) · **`80–128 tok/s`** (`106 tok/s` @ 63K ctx!) |
+| **32 GB GPU — Fastest Coding + Tools + Vision** *(AMD R9700 / RTX 5090; also fits 16 GB tiered)* | **[Qwen4-35B-A3B `SuperQuant RCO4.3 BF16-PLE`](https://huggingface.co/rkcth/Qwen4-35B-A3B-Radiance-Omni)** ⚡ | `qwen4-35b-a3b-superquant-rco43-bf16ple-df2-v3.omni` (`60.72 GiB`, `0 B` VRAM/RAM disk PLE) | **`70.46%`** *(v3.1.0 record: `88.33%` AIME, `33.11%` BCB-Hard, `90.75%` BFCL)* | **`757 tok/s`** batch (`1.60×` faster than OpenCAST) · full `omni_5` co-processor tools & `38,406`-doc offline KB |
+| **32 GB GPU — Dense All-Rounder (`W8A8` Full-Precision Quant)** *(AMD R9700 / RTX 5090)* | **[Qwen3.8-27B `IQ8R + DFlash2`](https://huggingface.co/rkcth/Qwen3.8-27B-Radiance-Omni)** | `qwen3.8-27b-iq8r-dflash-v2.omni` (`28.77 GiB`) | **`71.75%`** (`81.67%` AIME, `92.24%` IFEval, `64.00%` LCB6) | `26.5 GiB` VRAM (`tp=1`) + BF16 Vision + DFlash2 (`tp=2` for `64K+` ctx) |
+| **2× 32 GB / 96 GB — Ultra-Fast Reasoning MoE** *(2× R9700 / 2× RTX 5090 / RTX PRO 6000)* | **[NemoChonk-Nano-95B-A7B `IQ8R`](https://huggingface.co/rkcth/NemoChonk-Nano-95B-A7B-Radiance-Omni)** 🚀 | `nemochonk-nano-95b-a7b-iq8r-v1.omni` (`55.16 GiB`) | **`77.34%`** (`95.00%` AIME, `93.35%` IFEval, `80.00%` LCB6) | `28.3 GiB/card` (`tp=2`) or `1× 96 GB` (`tp=1`), native `fp8` KV · **`658 tok/s`** batch (**`2.55×` faster** than Qwen3.8-Flash-Next!) |
+| **2× 32 GB / 96 GB — Massive Vision + Long-Context MoE** *(2× R9700 / RTX PRO 6000; or 32 GB + 128 GB RAM)* | **[Qwen3.8-Flash-Next `IQR-v4`](https://huggingface.co/rkcth/Qwen3.8-Flash-Next-Radiance-Omni)** | `qwen3.8-next-flash-iqr-v4-v2.omni` (`113.36 GiB`) | **`76.49%`** (`95.00%` AIME, `91.75%` BFCL, `92.61%` IFEval) | `TP=2` + `128 GB` RAM or `96 GB` workstation · Vision + native MTP + auto `i6r` KV (`171 tok/s` in `v3.1.0`) |
+
+#### Platform & Mode Notes
+
+- **AMD RDNA4 / RDNA3 / Strix Halo:** Use `ghcr.io/rkcth/radiance-omni:v3.1.0` (or `:latest`). Automatically selects verified `i6r` / `i4r` (on tight `16 GB` VRAM) / `i8` / `fp8` KV cache per model.
+- **NVIDIA Blackwell (`sm_120` — RTX 5060 Ti / 5070 Ti / 5080 / 5090 / RTX PRO 6000):** Use `ghcr.io/rkcth/radiance-omni:blackwell-v3.1.0` (or `:blackwell-latest`). Where a profile uses RDNA4 Hadamard-rotated `i6r`/`i4r` KV (such as `Qwen3.8-27B 3.50 bpw`), Blackwell automatically falls back cleanly to verified `i8` KV with zero config changes.
+- **Built-In `auto` & `auto_uncensored` Toggle (Every `.omni` Bundle):** Every `.omni` ships with **normal safety (`auto`) active by default** and an embedded **`auto_uncensored`** profile for per-request opt-in — simply add `"control_vector": "auto_uncensored"` to any `/v1/chat/completions` JSON body (or `"control_vector": false` to run completely unsteered) with zero server restart.
 
 ---
 
-## Step 3 — Start Radiance Omni
+## Step 3 — Start Radiance Omni (Zero-YAML 1-Command Launch)
 
-> **Starting in `v3.1.0`:** Self-contained `.omni` containers can launch directly in **one command** without creating a `radiance.yaml` file (`radiance /models/YOUR_MODEL.omni --port 8000`). Replace `YOUR_MODEL.omni` below with the exact filename you downloaded into `~/models/`.
+> **Zero-YAML `.omni` Launch (`v3.1.0+`):** Self-contained `.omni` containers boot directly in **one command** without creating a `radiance.yaml` file (`radiance /models/<file>.omni --port 8000`). VRAM-aware auto-defaults automatically size context length (`--max-model-len`), concurrency (`--max-num-seqs`), activation arena, host-RAM MoE tiering, and vision-tower placement for your exact GPU & system RAM — with optional CLI overrides `--tp N`, `--max-model-len N`, `--max-num-seqs N`, and `--gpu-memory-mib N`.
 >
 > *(Using a pinned `v3.0.0` image, serving a `.rad` file, or configuring multi-model / custom fleet settings? See **Optional — Using `radiance.yaml`** below — `.rad` files still require `--config FILE`.)*
 
 ### Option A — AMD GPU (Single or Multi-GPU)
 ```bash
+# Example: Muse-Glimmer-1.5-30B on 32 GB R9700 (replace filename with any .omni from the table above)
 docker run -d --name radiance \
   --network host --init --ulimit memlock=-1 --ulimit core=0:0 \
   -e HSA_ENABLE_COREDUMP=0 \
@@ -90,10 +103,10 @@ docker run -d --name radiance \
   --group-add video --group-add render \
   -v "$HOME/models:/models:ro" \
   ghcr.io/rkcth/radiance-omni:latest \
-  /models/YOUR_MODEL.omni --port 8000
+  /models/muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni --port 8000
 ```
 
-*(Running **2 matching GPUs**? Append `--tp 2` after `--port 8000`!)*
+*(Running on **16 GB RX 9070 / 9070 XT**? Swap the filename to `/models/qwen3.8-27b-exl3-3.50bpw-16gb-v1.omni`! Running **2 matching GPUs**? Append `--tp 2` after `--port 8000`!)*
 
 ### Option B — CPU-Only (No Supported GPU)
 Simply omit `--device /dev/kfd --device /dev/dri`:
@@ -144,8 +157,8 @@ Then mount `-v "$HOME/radiance/radiance.yaml:/etc/radiance/radiance.yaml:ro"` an
    - **OpenAI Base URL:** `http://localhost:8000/v1`
    - **Anthropic Base URL:** `http://localhost:8000` (`/v1/messages`)
    - **API Key:** any placeholder string (e.g. `local`), unless you configured `--api-key`.
-4. **Optional — Enable Built-In Offline Tools & Knowledge Bases (`omni_5`):**
-   Every image bundles `radiance-omni-proxy` with our 87 offline documentation & reference packs plus sandboxed `omni_lua`, `omni_math`, and `omni_sym` tools (`0 B` GPU VRAM). Run it alongside `radiance` on port `8001`:
+4. **Optional — Enable Built-In Offline Tools & Knowledge Bases (`omni_5` / `omni_4_nolua`):**
+   Every image bundles `radiance-omni-proxy` with our 87 offline documentation & reference packs (`38,406` docs) plus sandboxed `omni_lua`, `omni_math`, and `omni_sym` tools (`0 B` GPU VRAM). Run it alongside `radiance` on port `8001` (use `--mode omni_4_nolua` or `--disable-tools omni_lua` to omit Lua while keeping KB + math + symbolic tools alongside your client's own tools):
    ```bash
    docker exec -d radiance radiance-omni-proxy --upstream http://127.0.0.1:8000 --port 8001
    ```
