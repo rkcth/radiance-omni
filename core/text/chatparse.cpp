@@ -1215,17 +1215,26 @@ static bool is_protocol_channel_close(std::string_view close_core) {
     return close_core.find("<|", b + 2) != std::string_view::npos;
 }
 
+/* Mistral Tekken v15 (`[THINK]` / `[/THINK]`): NemoChonk emits tight closes without surrounding
+ * newlines (e.g. `[/THINK]"RUBRIC...`, `[/THINK]```python\n`) and occasionally emits literal ASCII
+ * BPE sub-tokens spelling `[/THINK]` instead of control token 35. Scoped strictly to Tekken so
+ * non-Tekken (`</think>`, Muse ATEM) parsers remain 100% untouched. */
+static bool is_tekken_think_format(std::string_view open_core, std::string_view close_core) {
+    return open_core == "[THINK]" && close_core == "[/THINK]";
+}
+
 static size_t find_guarded_think_close(std::string_view text, size_t start,
                                        std::string_view open_core,
                                        std::string_view close_core) {
     if (close_core.empty() || start >= text.size()) return std::string_view::npos;
     if (close_core.size() < 2 || is_protocol_channel_close(close_core))
         return text.find(close_core, start);
+    const bool tekken = is_tekken_think_format(open_core, close_core);
     ThinkCodeCtx ctx;
     for (size_t i = start; i + close_core.size() <= text.size(); ++i) {
         if (text.compare(i, close_core.size(), close_core) == 0) {
             ThinkCloseLook look;
-            ThinkCloseLook::Decision dec = look.init(ctx);
+            ThinkCloseLook::Decision dec = look.init(ctx, /*skip_single_quote=*/false, tekken);
             if (dec == ThinkCloseLook::Decision::Pending) {
                 for (size_t j = i + close_core.size();
                      j < text.size() && dec == ThinkCloseLook::Decision::Pending; ++j)
@@ -1619,7 +1628,7 @@ struct ReplyStream::Impl {
      * token-ID gating for `<think>`/`</think>` models (e.g. Qwen4). */
     static bool allows_literal_think_close_fallback(std::string_view open_core,
                                                     std::string_view close_core) {
-        return open_core == "[THINK]" && close_core == "[/THINK]";
+        return is_tekken_think_format(open_core, close_core);
     }
 
     void tlook_done(bool closed) {
@@ -2831,6 +2840,7 @@ struct ReplyStream::Impl {
             p = scan(d, p, e, &hit, [this](const char* q, size_t n) { think_out(q, n); });
             if (hit == 0) {
                 const size_t end_pos = here(p);
+                const bool tekken = is_tekken_think_format(F.open_core, F.close_core);
                 const bool token_ok = think_close_token_allowed(end_pos);
                 const bool literal_fallback =
                     !token_ok && allows_literal_think_close_fallback(F.open_core, F.close_core);
@@ -2844,7 +2854,7 @@ struct ReplyStream::Impl {
                      * Tekken literal fallback), skip single-quote lookahead (keeping backtick,
                      * double-quote, and fence guards). */
                     const bool skip_sq = token_gate_on && token_ok && end_pos > P.tail.size();
-                    const ThinkCloseLook::Decision d0 = tlook_st.init(tctx, skip_sq);
+                    const ThinkCloseLook::Decision d0 = tlook_st.init(tctx, skip_sq, tekken);
                     if (d0 == ThinkCloseLook::Decision::Literal) {
                         think_out(F.close_core.data(), F.close_core.size());
                     } else if (d0 == ThinkCloseLook::Decision::Pending) {
