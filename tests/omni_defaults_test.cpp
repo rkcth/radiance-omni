@@ -1577,9 +1577,9 @@ TEST(wave2_per_model_profiles_kv_and_dflash2_policy) {
     }
 
     /* 7. Untested / unknown models stay lossless bf16; unrelated known arches, whitespace-padded
-     *    paths, and token fallback MUST NEVER promote VerifiedI8 or Qwen4Auto! */
+     *    paths, and token fallback MUST NEVER promote VerifiedI8/VerifiedI6r or Qwen4Auto! */
     {
-        for (const char* arch : { "gemma4", "qwen35", "qwen35moe", "ricursive",
+        for (const char* arch : { "gemma4", "ricursive",
                                   "deepseek41", "glm5next", "unknown_future_arch" }) {
             auto uctx = mtp_ctx;
             uctx.model_arch  = arch;
@@ -1590,12 +1590,7 @@ TEST(wave2_per_model_profiles_kv_and_dflash2_policy) {
             omni::resolve_auto_defaults(uctx, &c, &rd, empty_env);
             CHECK_EQ(c.kv_cache_dtype, std::string("bf16"));
             CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::UntestedSafeBf16);
-            if (std::string(arch) == "qwen35" || std::string(arch) == "qwen35moe") {
-                CHECK_EQ(rd.model_profile.profile_id, std::string("qwen35"));
-                CHECK_NEAR(rd.model_profile.effective_sampling.temp, 0.6f, 1e-6);
-                CHECK_NEAR(rd.model_profile.effective_sampling.top_p, 0.95f, 1e-6);
-                CHECK_EQ(rd.model_profile.effective_sampling.top_k, 20);
-            } else if (std::string(arch) == "gemma4") {
+            if (std::string(arch) == "gemma4") {
                 CHECK_NEAR(rd.model_profile.effective_sampling.temp, 1.0f, 1e-6);
                 CHECK_NEAR(rd.model_profile.effective_sampling.top_p, 0.95f, 1e-6);
                 CHECK_EQ(rd.model_profile.effective_sampling.top_k, 64);
@@ -1605,7 +1600,7 @@ TEST(wave2_per_model_profiles_kv_and_dflash2_policy) {
             }
         }
 
-        /* Qwen3.8 token fallback (when arch_id is unknown) also matches qwen35 coding defaults (T=0.6) */
+        /* Unknown arch with Qwen3.8 name MUST NOT promote VerifiedI6r/i8 via token fallback! */
         {
             auto q38_tok = mtp_ctx;
             q38_tok.model_arch  = "unknown";
@@ -1615,10 +1610,8 @@ TEST(wave2_per_model_profiles_kv_and_dflash2_policy) {
             REQUIRE_EQ(parse_cli({}, &c_q38), RAD_OK);
             omni::ResolvedDefaults rd_q38;
             omni::resolve_auto_defaults(q38_tok, &c_q38, &rd_q38, empty_env);
-            CHECK_EQ(rd_q38.model_profile.profile_id, std::string("qwen35"));
-            CHECK_NEAR(rd_q38.model_profile.effective_sampling.temp, 0.6f, 1e-6);
-            CHECK_NEAR(rd_q38.model_profile.effective_sampling.top_p, 0.95f, 1e-6);
-            CHECK_EQ(rd_q38.model_profile.effective_sampling.top_k, 20);
+            CHECK(!rd_q38.model_profile.matched);
+            CHECK_EQ(c_q38.kv_cache_dtype, std::string("bf16"));
         }
 
         /* Known unrelated architecture (e.g. llama) named "...-Qwen4-..." MUST NOT match qwen4! */
@@ -2868,6 +2861,373 @@ TEST(v310_museglimmer_and_nemochonk_verified_profiles) {
         omni::resolve_auto_defaults(unk_nc, &c_un, &rd_un, empty_env);
         CHECK(!rd_un.model_profile.matched);
         CHECK_EQ(c_un.kv_cache_dtype, std::string("bf16"));
+    }
+}
+
+TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
+    const auto empty_env = map_env({});
+
+    auto make_qwen38_27b_ctx = [](int64_t card_vram, int64_t free_vram, int tp,
+                                  int64_t static_w, bool i6r_ok, bool i4r_ok, bool i8_ok) {
+        omni::AutoPolicyContext ctx;
+        ctx.gpu_arch                     = i6r_ok ? "gfx1201" : "sm_120";
+        ctx.device_backend               = i6r_ok ? "aql" : "cuda";
+        ctx.n_cards                      = tp;
+        ctx.tp                           = tp;
+        ctx.min_card_vram_bytes          = card_vram;
+        ctx.min_card_free_vram_bytes     = free_vram;
+        ctx.host_mem_avail_bytes         = 64LL << 30;
+        ctx.model_arch                   = "qwen35";
+        ctx.model_head_dim               = 256;
+        ctx.model_gqa                    = 6;
+        ctx.static_weight_bytes_per_card = static_w;
+        ctx.has_kv_i8_ops                = i8_ok;
+        ctx.has_kv_i6r_ops               = i6r_ok;
+        ctx.has_kv_i4r_ops               = i4r_ok;
+        ctx.container_kind               = "omni";
+        return ctx;
+    };
+
+    /* 1. Qwen3.8-27B on 32 GB RDNA4 (plenty of post-weight headroom: 30 - 13 = 17 GiB >= 6 GiB):
+     *    promotes VerifiedI6r ("i6r") and keeps max_tok = 2048. */
+    {
+        const auto ctx = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 13LL << 30, true, true, true);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.kv_cache_dtype, std::string("i6r"));
+        CHECK_EQ(c.max_tok, 2048);
+        CHECK_EQ(rd.model_profile.profile_id, std::string("qwen35"));
+        CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
+        CHECK_EQ(rd.model_profile.kv_cache_dtype, std::string("i6r"));
+        CHECK_NEAR(rd.model_profile.effective_sampling.temp, 0.6f, 1e-6);
+        CHECK_NEAR(rd.model_profile.effective_sampling.top_p, 0.95f, 1e-6);
+        CHECK_EQ(rd.model_profile.effective_sampling.top_k, 20);
+        REQUIRE(rd.find("kv-cache-dtype") != nullptr);
+        CHECK_EQ(rd.find("kv-cache-dtype")->value, std::string("i6r"));
+        CHECK_EQ(rd.find("kv-cache-dtype")->source, omni::DefaultSource::AutoModel);
+        CHECK(rd.find("max-num-batched-tokens") == nullptr);
+        const std::string blk = rd.format_startup_block();
+        CHECK(blk.find("profile  : qwen35 (kv=i6r [verified-i6r]") != std::string::npos);
+        CHECK(!omni::evaluate_kv_vram_advisory(c, 8192, 131072, &rd));
+    }
+
+    /* 2. Qwen3.8-27B on 16 GB card (e.g. --gpu-memory-mib 15360 -> 15 GiB <= 18 GiB):
+     *    promotes tight-VRAM VerifiedI4rTight ("i4r") AND Fix 4 caps max_tok = 512! */
+    {
+        const auto ctx = make_qwen38_27b_ctx(16LL << 30, 15LL << 30, 1, 12LL << 30, true, true, true);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.kv_cache_dtype, std::string("i4r"));
+        CHECK_EQ(c.max_tok, 512);
+        CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI4rTight);
+        REQUIRE(rd.find("kv-cache-dtype") != nullptr);
+        CHECK_EQ(rd.find("kv-cache-dtype")->value, std::string("i4r"));
+        CHECK_EQ(rd.find("kv-cache-dtype")->source, omni::DefaultSource::AutoHw);
+        REQUIRE(rd.find("max-num-batched-tokens") != nullptr);
+        CHECK_EQ(rd.find("max-num-batched-tokens")->value, std::string("512"));
+        CHECK_EQ(rd.find("max-num-batched-tokens")->source, omni::DefaultSource::AutoHw);
+        CHECK_EQ(rd.find("max-num-batched-tokens")->opt_out_hint, std::string("--max-num-batched-tokens 2048"));
+        const std::string blk = rd.format_startup_block();
+        CHECK(blk.find("profile  : qwen35 (kv=i4r [verified-i4r-tight]") != std::string::npos);
+        CHECK(blk.find("max-num-batched-tokens=512 [auto-hw] (--max-num-batched-tokens 2048)") != std::string::npos);
+    }
+
+    /* 3. Qwen3.8-27B on 32 GB tp=1 with heavy weights leaving < 6 GiB headroom (30 - 25 = 5 GiB):
+     *    promotes tight-VRAM "i4r", while max_tok stays 2048 (> 18 GiB card).
+     *    On tp=2 with identical per-card numbers, stays "i6r" (32 GB tight rule is tp=1 only). */
+    {
+        const auto ctx_tp1 = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 25LL << 30, true, true, true);
+        Config c1;
+        REQUIRE_EQ(parse_cli({}, &c1), RAD_OK);
+        omni::ResolvedDefaults rd1;
+        omni::resolve_auto_defaults(ctx_tp1, &c1, &rd1, empty_env);
+        CHECK_EQ(c1.kv_cache_dtype, std::string("i4r"));
+        CHECK_EQ(rd1.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI4rTight);
+        CHECK_EQ(c1.max_tok, 2048);
+
+        const auto ctx_tp2 = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 2, 25LL << 30, true, true, true);
+        Config c2;
+        REQUIRE_EQ(parse_cli({}, &c2), RAD_OK);
+        omni::ResolvedDefaults rd2;
+        omni::resolve_auto_defaults(ctx_tp2, &c2, &rd2, empty_env);
+        CHECK_EQ(c2.kv_cache_dtype, std::string("i6r"));
+        CHECK_EQ(rd2.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
+        CHECK_EQ(c2.max_tok, 2048);
+    }
+
+    /* 4. Fallback ladders:
+     *    (a) 16 GB lacking i4r but having i6r -> falls back to "i6r" (still caps max_tok = 512)
+     *    (b) Blackwell libbw (lacks i4r & i6r, has i8) -> falls back to "i8" (16 GB still caps 512)
+     *    (c) Backend lacking i4r, i6r, AND i8 -> falls back cleanly to lossless "bf16"
+     *    (d) Other qwen35 geometries (qwen35moe gqa=8, or head_dim=128) -> falls back to "i8" */
+    {
+        const auto ctx_noi4r = make_qwen38_27b_ctx(16LL << 30, 15LL << 30, 1, 12LL << 30, true, false, true);
+        Config c_noi4r;
+        REQUIRE_EQ(parse_cli({}, &c_noi4r), RAD_OK);
+        omni::ResolvedDefaults rd_noi4r;
+        omni::resolve_auto_defaults(ctx_noi4r, &c_noi4r, &rd_noi4r, empty_env);
+        CHECK_EQ(c_noi4r.kv_cache_dtype, std::string("i6r"));
+        CHECK_EQ(rd_noi4r.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
+        CHECK_EQ(c_noi4r.max_tok, 512);
+
+        const auto ctx_bw32 = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 13LL << 30, false, false, true);
+        Config c_bw32;
+        REQUIRE_EQ(parse_cli({}, &c_bw32), RAD_OK);
+        omni::ResolvedDefaults rd_bw32;
+        omni::resolve_auto_defaults(ctx_bw32, &c_bw32, &rd_bw32, empty_env);
+        CHECK_EQ(c_bw32.kv_cache_dtype, std::string("i8"));
+        CHECK_EQ(rd_bw32.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+        CHECK_EQ(c_bw32.max_tok, 2048);
+
+        const auto ctx_bw16 = make_qwen38_27b_ctx(16LL << 30, 15LL << 30, 1, 12LL << 30, false, false, true);
+        Config c_bw16;
+        REQUIRE_EQ(parse_cli({}, &c_bw16), RAD_OK);
+        omni::ResolvedDefaults rd_bw16;
+        omni::resolve_auto_defaults(ctx_bw16, &c_bw16, &rd_bw16, empty_env);
+        CHECK_EQ(c_bw16.kv_cache_dtype, std::string("i8"));
+        CHECK_EQ(c_bw16.max_tok, 512);
+
+        const auto ctx_none = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 13LL << 30, false, false, false);
+        Config c_none;
+        REQUIRE_EQ(parse_cli({}, &c_none), RAD_OK);
+        omni::ResolvedDefaults rd_none;
+        omni::resolve_auto_defaults(ctx_none, &c_none, &rd_none, empty_env);
+        CHECK_EQ(c_none.kv_cache_dtype, std::string("bf16"));
+        CHECK_EQ(rd_none.find("kv-cache-dtype")->source, omni::DefaultSource::BaseDefault);
+        CHECK(!omni::evaluate_kv_vram_advisory(c_none, 8192, 131072, &rd_none));
+
+        /* Untested qwen35moe (e.g. Qwen3.5-35B-A3B, gqa=8) stays safe lossless bf16! */
+        auto ctx_moe = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 13LL << 30, true, true, true);
+        ctx_moe.model_arch = "qwen35moe";
+        ctx_moe.model_gqa  = 8;
+        Config c_moe;
+        REQUIRE_EQ(parse_cli({}, &c_moe), RAD_OK);
+        omni::ResolvedDefaults rd_moe;
+        omni::resolve_auto_defaults(ctx_moe, &c_moe, &rd_moe, empty_env);
+        CHECK_EQ(rd_moe.model_profile.profile_id, std::string("qwen35moe"));
+        CHECK_EQ(c_moe.kv_cache_dtype, std::string("bf16"));
+        CHECK_EQ(rd_moe.model_profile.kv_test_status, omni::KvTestStatus::UntestedSafeBf16);
+        CHECK_NEAR(rd_moe.model_profile.effective_sampling.temp, 0.6f, 1e-6);
+
+        /* Non-h256/gqa{6,12} qwen35 geometry (e.g. head_dim=128 or gqa=8) falls back cleanly to i8. */
+        auto ctx_q35_other = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 13LL << 30, true, true, true);
+        ctx_q35_other.model_gqa = 8;
+        Config c_q35_o;
+        REQUIRE_EQ(parse_cli({}, &c_q35_o), RAD_OK);
+        omni::ResolvedDefaults rd_q35_o;
+        omni::resolve_auto_defaults(ctx_q35_other, &c_q35_o, &rd_q35_o, empty_env);
+        CHECK_EQ(rd_q35_o.model_profile.profile_id, std::string("qwen35"));
+        CHECK_EQ(c_q35_o.kv_cache_dtype, std::string("i8"));
+        CHECK_EQ(rd_q35_o.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+    }
+
+    /* 5. Qwen3.8-Flash-Next (`qwen4exp`, gqa in {6, 12}) vs Qwen4-35B-A3B (`qwen4exp`, gqa in {8, 4}):
+     *    - Flash-Next promotes VerifiedI6r ("i6r") on RDNA4 (never upgrades to i4r even on 16 GB),
+     *      falls back to "i8" on Blackwell libbw.
+     *    - Qwen4-35B-A3B stays on VerifiedI8 ("i8") as before. */
+    {
+        for (int64_t gqa : { (int64_t)12, (int64_t)6 }) {
+            auto qfn = make_qwen4_df2_ctx();
+            qfn.model_head_dim = 256;
+            qfn.model_gqa      = gqa;
+            qfn.has_kv_i8_ops  = true;
+            qfn.has_kv_i6r_ops = true;
+            qfn.has_kv_i4r_ops = true;
+
+            Config c;
+            REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+            omni::ResolvedDefaults rd;
+            omni::resolve_auto_defaults(qfn, &c, &rd, empty_env);
+            CHECK_EQ(rd.model_profile.profile_id, std::string("qwen3.8-flash-next"));
+            CHECK_EQ(c.kv_cache_dtype, std::string("i6r"));
+            CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
+
+            /* Even on 16 GB card, QFN has allow_tight_vram_i4r=false -> stays "i6r" (not i4r),
+             * while Fix 4 still caps max_tok = 512! */
+            auto qfn16 = qfn;
+            qfn16.min_card_vram_bytes      = 16LL << 30;
+            qfn16.min_card_free_vram_bytes = 15LL << 30;
+            Config c16;
+            REQUIRE_EQ(parse_cli({}, &c16), RAD_OK);
+            omni::ResolvedDefaults rd16;
+            omni::resolve_auto_defaults(qfn16, &c16, &rd16, empty_env);
+            CHECK_EQ(c16.kv_cache_dtype, std::string("i6r"));
+            CHECK_EQ(c16.max_tok, 512);
+
+            /* Blackwell fallback: lacks i6r -> falls back to "i8". */
+            auto qfn_bw = qfn;
+            qfn_bw.gpu_arch       = "sm_120";
+            qfn_bw.device_backend = "cuda";
+            qfn_bw.has_kv_i6r_ops = false;
+            qfn_bw.has_kv_i4r_ops = false;
+            Config c_bw;
+            REQUIRE_EQ(parse_cli({}, &c_bw), RAD_OK);
+            omni::ResolvedDefaults rd_bw;
+            omni::resolve_auto_defaults(qfn_bw, &c_bw, &rd_bw, empty_env);
+            CHECK_EQ(rd_bw.model_profile.profile_id, std::string("qwen3.8-flash-next"));
+            CHECK_EQ(c_bw.kv_cache_dtype, std::string("i8"));
+            CHECK_EQ(rd_bw.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+        }
+
+        /* Flash-Next at TP=8 (gqa=3) still identifies as qwen3.8-flash-next and falls back to i8! */
+        {
+            auto qfn_tp8 = make_qwen4_df2_ctx();
+            qfn_tp8.tp             = 8;
+            qfn_tp8.model_head_dim = 256;
+            qfn_tp8.model_gqa      = omni::effective_model_gqa(24, 2, 8);
+            CHECK_EQ(qfn_tp8.model_gqa, 3);
+            qfn_tp8.has_kv_i8_ops  = true;
+            qfn_tp8.has_kv_i6r_ops = false;
+            Config c8;
+            REQUIRE_EQ(parse_cli({}, &c8), RAD_OK);
+            omni::ResolvedDefaults rd8;
+            omni::resolve_auto_defaults(qfn_tp8, &c8, &rd8, empty_env);
+            CHECK_EQ(rd8.model_profile.profile_id, std::string("qwen3.8-flash-next"));
+            CHECK_EQ(c8.kv_cache_dtype, std::string("i8"));
+            CHECK_EQ(rd8.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+        }
+
+        /* Qwen4-35B-A3B (gqa=8 at TP=1/2, gqa=4 at TP=4) MUST stay on VerifiedI8! */
+        for (int64_t gqa : { (int64_t)8, (int64_t)4 }) {
+            auto q4 = make_qwen4_df2_ctx();
+            q4.model_head_dim = 256;
+            q4.model_gqa      = gqa;
+            q4.has_kv_i8_ops  = true;
+            q4.has_kv_i6r_ops = true;
+            q4.has_kv_i4r_ops = true;
+            Config c;
+            REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+            omni::ResolvedDefaults rd;
+            omni::resolve_auto_defaults(q4, &c, &rd, empty_env);
+            CHECK_EQ(rd.model_profile.profile_id, std::string("qwen4-35b-a3b"));
+            CHECK_EQ(c.kv_cache_dtype, std::string("i8"));
+            CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+        }
+    }
+
+    /* 6. Strict user overrides, --no-omni-defaults, --deterministic, KLD/calib/capture, and
+     *    media generator safety (probe.gen_rows > 0 never capped to 512). */
+    {
+        const auto ctx16 = make_qwen38_27b_ctx(16LL << 30, 15LL << 30, 1, 12LL << 30, true, true, true);
+
+        /* Explicit user overrides win over both Fix 3 and Fix 4. */
+        Config c_ov;
+        REQUIRE_EQ(parse_cli({ "--kv-cache-dtype", "bf16", "--max-num-batched-tokens", "2048" }, &c_ov), RAD_OK);
+        omni::ResolvedDefaults rd_ov;
+        omni::resolve_auto_defaults(ctx16, &c_ov, &rd_ov, empty_env);
+        CHECK_EQ(c_ov.kv_cache_dtype, std::string("bf16"));
+        CHECK_EQ(c_ov.max_tok, 2048);
+        CHECK_EQ(rd_ov.find("kv-cache-dtype")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd_ov.find("max-num-batched-tokens")->source, omni::DefaultSource::OptOut);
+
+        Config c_ov2;
+        REQUIRE_EQ(parse_cli({ "--kv-cache-dtype", "i6r", "--max-num-batched-tokens", "1024" }, &c_ov2), RAD_OK);
+        omni::ResolvedDefaults rd_ov2;
+        omni::resolve_auto_defaults(ctx16, &c_ov2, &rd_ov2, empty_env);
+        CHECK_EQ(c_ov2.kv_cache_dtype, std::string("i6r"));
+        CHECK_EQ(c_ov2.max_tok, 1024);
+        CHECK_EQ(rd_ov2.find("kv-cache-dtype")->source, omni::DefaultSource::UserOverride);
+        CHECK_EQ(rd_ov2.find("max-num-batched-tokens")->source, omni::DefaultSource::UserOverride);
+
+        Config c_leg;
+        REQUIRE_EQ(parse_cli({ "--kv-cache-dtype", "i4r", "--max-num-batched-tokens", "512" }, &c_leg), RAD_OK);
+        omni::ResolvedDefaults rd_leg;
+        omni::resolve_auto_defaults(ctx16, &c_leg, &rd_leg, empty_env);
+        CHECK_EQ(rd_leg.find("kv-cache-dtype")->source, omni::DefaultSource::LegacyOptinIgnored);
+        CHECK_EQ(rd_leg.find("max-num-batched-tokens")->source, omni::DefaultSource::LegacyOptinIgnored);
+
+        /* --no-omni-defaults reverts BOTH kv_cache_dtype -> bf16 and max_tok -> 2048. */
+        Config c_off;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &c_off), RAD_OK);
+        omni::ResolvedDefaults rd_off;
+        omni::resolve_auto_defaults(ctx16, &c_off, &rd_off, empty_env);
+        CHECK_EQ(c_off.kv_cache_dtype, std::string("bf16"));
+        CHECK_EQ(c_off.max_tok, 2048);
+        CHECK_EQ(rd_off.find("kv-cache-dtype")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd_off.find("max-num-batched-tokens")->source, omni::DefaultSource::OptOut);
+
+        /* --deterministic, KLD, calib, and cvec capture keep bf16 AND stock 2048. */
+        Config c_det;
+        REQUIRE_EQ(parse_cli({ "--deterministic" }, &c_det), RAD_OK);
+        omni::ResolvedDefaults rd_det;
+        omni::resolve_auto_defaults(ctx16, &c_det, &rd_det, empty_env);
+        CHECK_EQ(c_det.kv_cache_dtype, std::string("bf16"));
+        CHECK_EQ(c_det.max_tok, 2048);
+        CHECK_EQ(rd_det.find("kv-cache-dtype")->source, omni::DefaultSource::BaseDefault);
+        CHECK_EQ(rd_det.find("max-num-batched-tokens")->source, omni::DefaultSource::BaseDefault);
+
+        Config c_kld;
+        REQUIRE_EQ(parse_cli({ "--kld-record", "/tmp/ref", "--kld-corpus", "/tmp/c.jsonl" }, &c_kld), RAD_OK);
+        omni::ResolvedDefaults rd_kld;
+        omni::resolve_auto_defaults(ctx16, &c_kld, &rd_kld, empty_env);
+        CHECK_EQ(c_kld.kv_cache_dtype, std::string("bf16"));
+        CHECK_EQ(c_kld.max_tok, 2048);
+
+        Config c_cal;
+        REQUIRE_EQ(parse_cli({ "--calib-corpus", "/tmp/c.jsonl", "--calib-dir", "/tmp/d" }, &c_cal), RAD_OK);
+        omni::ResolvedDefaults rd_cal;
+        omni::resolve_auto_defaults(ctx16, &c_cal, &rd_cal, empty_env);
+        CHECK_EQ(c_cal.kv_cache_dtype, std::string("bf16"));
+        CHECK_EQ(c_cal.max_tok, 2048);
+
+        Config c_cap;
+        REQUIRE_EQ(parse_cli({}, &c_cap), RAD_OK);
+        omni::ResolvedDefaults rd_cap;
+        omni::resolve_auto_defaults(ctx16, &c_cap, &rd_cap,
+                                    map_env({ { "RADIANCE_CVEC_CAPTURE_FILE", "/tmp/cap.bin" } }));
+        CHECK_EQ(c_cap.kv_cache_dtype, std::string("bf16"));
+        CHECK_EQ(c_cap.max_tok, 2048);
+
+        /* Media generator (probe.gen_rows > 0) on 16 GB card is NEVER capped to 512. */
+        auto gen16 = ctx16;
+        gen16.probe.gen_rows = 4096;
+        Config c_gen;
+        REQUIRE_EQ(parse_cli({}, &c_gen), RAD_OK);
+        c_gen.max_tok = 4096;
+        omni::ResolvedDefaults rd_gen;
+        omni::resolve_auto_defaults(gen16, &c_gen, &rd_gen, empty_env);
+        CHECK_EQ(c_gen.max_tok, 4096);
+        CHECK(rd_gen.find("max-num-batched-tokens") == nullptr);
+
+        /* Embedding / reranker / classifier model on 16 GB card is NEVER capped to 512! */
+        auto emb16 = ctx16;
+        emb16.is_embedding_model = true;
+        Config c_emb;
+        REQUIRE_EQ(parse_cli({}, &c_emb), RAD_OK);
+        omni::ResolvedDefaults rd_emb;
+        omni::resolve_auto_defaults(emb16, &c_emb, &rd_emb, empty_env);
+        CHECK_EQ(c_emb.max_tok, 2048);
+        CHECK(rd_emb.find("max-num-batched-tokens") == nullptr);
+
+        /* Idempotent re-resolve of Fix 4 on 16 GB + clean restoration on --no-omni-defaults! */
+        Config c_idem;
+        REQUIRE_EQ(parse_cli({}, &c_idem), RAD_OK);
+        omni::ResolvedDefaults rd_idem1, rd_idem2, rd_idem3;
+        omni::resolve_auto_defaults(ctx16, &c_idem, &rd_idem1, empty_env);
+        CHECK_EQ(c_idem.max_tok, 512);
+        omni::resolve_auto_defaults(ctx16, &c_idem, &rd_idem2, empty_env);
+        CHECK_EQ(c_idem.max_tok, 512);
+        REQUIRE(rd_idem2.find("max-num-batched-tokens") != nullptr);
+        CHECK_EQ(rd_idem2.find("max-num-batched-tokens")->source, omni::DefaultSource::AutoHw);
+        c_idem.omni_defaults = false;
+        omni::resolve_auto_defaults(ctx16, &c_idem, &rd_idem3, empty_env);
+        CHECK_EQ(c_idem.max_tok, 2048);
+        CHECK_EQ(rd_idem3.find("max-num-batched-tokens")->source, omni::DefaultSource::OptOut);
+
+        /* Re-resolving onto a 32 GB context after a 16 GB auto-cap also restores 2048 cleanly! */
+        Config c_idem32;
+        REQUIRE_EQ(parse_cli({}, &c_idem32), RAD_OK);
+        omni::ResolvedDefaults rd_i16, rd_i32;
+        omni::resolve_auto_defaults(ctx16, &c_idem32, &rd_i16, empty_env);
+        CHECK_EQ(c_idem32.max_tok, 512);
+        const auto ctx32 = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 13LL << 30, true, true, true);
+        omni::resolve_auto_defaults(ctx32, &c_idem32, &rd_i32, empty_env);
+        CHECK_EQ(c_idem32.max_tok, 2048);
+        CHECK(rd_i32.find("max-num-batched-tokens") == nullptr);
     }
 }
 

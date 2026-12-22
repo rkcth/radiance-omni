@@ -686,13 +686,74 @@ inline CastThinkExitConfig cast_think_exit_enable_effort_on_base(CastThinkExitCo
     return cfg;
 }
 
+/* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
+ * Minimum request max_tokens at which short-budget `think_exit` reserve scaling activates when
+ * `0 < req_max_tokens <= cfg.reserve_output_tokens`. Below 256 tokens (tiny health-check /
+ * classification budgets), reserve scaling stays inactive unless `req_max_tokens > reserve`. */
+inline constexpr int64_t kCastThinkExitShortBudgetMinTokens = 256;
+
+/* Resolved adaptive per-request reserve budget shared by `cast_think_exit_boost()` and
+ * `Engine::stage_think_exit_rows()` / `issue_ahead()` so short-budget scaling and pipelining
+ * pause stay 100% in sync across `<think>`, `[THINK]`, and Muse `<|eom|>`. */
+struct CastThinkExitBudget {
+    bool    active        = false;
+    bool    scaled        = false; /* true iff short-budget 256 <= req_max_tokens <= reserve scaling fired */
+    int64_t eff_min_think = 0;
+    int64_t eff_reserve   = 0;
+    int64_t eff_ramp      = 1;
+    int64_t rstart        = 0;
+};
+
+inline CastThinkExitBudget cast_think_exit_resolve_budget(const CastThinkExitConfig& cfg,
+                                                          int64_t req_max_tokens) {
+    CastThinkExitBudget b{};
+    const int64_t cfg_min_think = std::max<int64_t>(0, (int64_t) cfg.min_think_tokens);
+    const int64_t cfg_ramp      = std::max<int64_t>(1, (int64_t) cfg.ramp_tokens);
+    b.eff_min_think             = cfg_min_think;
+    b.eff_ramp                  = cfg_ramp;
+
+    if (cfg.reserve_output_tokens <= 0 || req_max_tokens <= 0) return b;
+
+    if (req_max_tokens > (int64_t) cfg.reserve_output_tokens) {
+        /* Unscaled path: 100% bit-identical to stock reserve_output_tokens semantics. */
+        b.active      = true;
+        b.scaled      = false;
+        b.eff_reserve = (int64_t) cfg.reserve_output_tokens;
+        b.rstart      = std::max<int64_t>(0, req_max_tokens - b.eff_reserve - b.eff_ramp);
+        return b;
+    }
+
+    if (req_max_tokens >= kCastThinkExitShortBudgetMinTokens) {
+        /* OMNI-ONLY short-budget / multi-round scaling: when `256 <= req_max_tokens <= reserve`,
+         * reserve half the budget for visible output, cap min_think to a quarter, and clamp the
+         * ramp to half the remaining window so `think_exit` smoothly ramps and deterministically
+         * closes before `req_max_tokens` runs out. */
+        b.active        = true;
+        b.scaled        = true;
+        b.eff_reserve   = req_max_tokens / 2;
+        b.eff_min_think = std::min<int64_t>(cfg_min_think, req_max_tokens / 4);
+        const int64_t max_ramp =
+            std::max<int64_t>(1, (req_max_tokens - b.eff_reserve - b.eff_min_think) / 2);
+        b.eff_ramp = std::min<int64_t>(cfg_ramp, max_ramp);
+        b.rstart   = std::max<int64_t>(0, req_max_tokens - b.eff_reserve - b.eff_ramp);
+    }
+    return b;
+}
+
 /* Compute scalar `</think>` logit boost for one sampled row from committed state.
- * Returns 0.0f whenever disabled, outside `<think>`, below `min_think_tokens`, or untriggered.
+ * Returns 0.0f whenever disabled, outside `<think>`, or untriggered.
  * Combines max progress of:
- *   1. Leaky-PID gate output (`pid_gate_index >= 0 && pid_u >= pid_threshold`),
- *   2. Absolute ceiling (`max_think_tokens > 0 && t_think >= max_think_tokens`),
- *   3. Adaptive per-request reserve (`reserve_output_tokens > 0 && req_max_tokens > reserve_output_tokens`,
- *      starting smoothly at `req_max_tokens - reserve_output_tokens - ramp_tokens`).
+ *   1. Leaky-PID gate output (`pid_gate_index >= 0 && pid_u >= pid_threshold`), gated by
+ *      `t_think >= cfg.min_think_tokens`.
+ *   2. Absolute ceiling (`max_think_tokens > 0 && t_think >= max_think_tokens`), gated by
+ *      `t_think >= cfg.min_think_tokens`.
+ *   3. Adaptive per-request reserve (`cast_think_exit_resolve_budget()`):
+ *      - Unscaled (`req_max_tokens > reserve_output_tokens`): gated by `t_think >= cfg.min_think_tokens`
+ *        (100% bit-identical to pre-v3.1.0 behavior).
+ *      - Scaled (`256 <= req_max_tokens <= reserve_output_tokens`): evaluated directly on
+ *        `gen >= bud.rstart` (note `bud.rstart >= bud.eff_min_think` mathematically whenever
+ *        `gen == t_think`, and when preamble/header tokens make `gen > t_think`, this ensures
+ *        deterministic close before `req_max_tokens` runs out instead of dying with `vis=0`).
  * When `out_progress != nullptr`, writes the combined ramp progress in `[0, 1]` (or `0.0f` when
  * untriggered/disabled). `bias_max <= 0.0f` disables both soft boosting and full-progress forcing. */
 inline float cast_think_exit_boost(const CastThinkExitConfig& cfg, bool in_think, int64_t t_think,
@@ -700,13 +761,16 @@ inline float cast_think_exit_boost(const CastThinkExitConfig& cfg, bool in_think
                                    int64_t t_generated = -1, int64_t req_max_tokens = 0,
                                    float* out_progress = nullptr) {
     if (out_progress) *out_progress = 0.0f;
-    if (!cfg.enabled || !in_think || t_think < (int64_t) cfg.min_think_tokens ||
-        cfg.bias_max <= 0.0f)
-        return 0.0f;
+    if (!cfg.enabled || !in_think || cfg.bias_max <= 0.0f) return 0.0f;
+    const CastThinkExitBudget bud = cast_think_exit_resolve_budget(cfg, req_max_tokens);
+    const int64_t cfg_min_think   = std::max<int64_t>(0, (int64_t) cfg.min_think_tokens);
+    const bool above_cfg_min      = (t_think >= cfg_min_think);
+
     bool triggered = false;
     float progress = 0.0f;
     const float ramp_denom = (float) std::max<int32_t>(1, cfg.ramp_tokens);
-    if (cfg.pid_gate_index >= 0 && std::isfinite(pid_u) && pid_u >= cfg.pid_threshold) {
+    if (above_cfg_min && cfg.pid_gate_index >= 0 && std::isfinite(pid_u) &&
+        pid_u >= cfg.pid_threshold) {
         triggered = true;
         const float hi = (cfg.pid_full > cfg.pid_threshold)
                              ? cfg.pid_full
@@ -715,20 +779,18 @@ inline float cast_think_exit_boost(const CastThinkExitConfig& cfg, bool in_think
         const float p_pid = std::clamp((pid_u - cfg.pid_threshold) / denom, 0.0f, 1.0f);
         if (p_pid > progress) progress = p_pid;
     }
-    if (cfg.max_think_tokens > 0 && t_think >= (int64_t) cfg.max_think_tokens) {
+    if (above_cfg_min && cfg.max_think_tokens > 0 && t_think >= (int64_t) cfg.max_think_tokens) {
         triggered = true;
         const float p_tok =
             std::clamp((float) (t_think - (int64_t) cfg.max_think_tokens) / ramp_denom, 0.0f, 1.0f);
         if (p_tok > progress) progress = p_tok;
     }
-    if (cfg.reserve_output_tokens > 0 && req_max_tokens > (int64_t) cfg.reserve_output_tokens) {
+    if (bud.active && (bud.scaled || above_cfg_min)) {
         const int64_t gen = (t_generated >= 0) ? t_generated : t_think;
-        const int64_t rstart = std::max<int64_t>(
-            0, req_max_tokens - (int64_t) cfg.reserve_output_tokens -
-                   (int64_t) std::max<int32_t>(1, cfg.ramp_tokens));
-        if (gen >= rstart) {
+        if (gen >= bud.rstart) {
             triggered = true;
-            const float p_res = std::clamp((float) (gen - rstart) / ramp_denom, 0.0f, 1.0f);
+            const float res_denom = (float) std::max<int64_t>(1, bud.eff_ramp);
+            const float p_res = std::clamp((float) (gen - bud.rstart) / res_denom, 0.0f, 1.0f);
             if (p_res > progress) progress = p_res;
         }
     }
@@ -1726,10 +1788,11 @@ inline std::string hats_normalize_slug(const std::string& raw) {
 }
 
 /* True for Qwen profiles eligible for the built-in HATS route-category sampling table
- * (`qwen4-35b-a3b`, `qwen35`/`qwen38`, and raw arch slugs `qwen4exp`/`qwen35moe`). */
+ * (`qwen4-35b-a3b`, `qwen3.8-flash-next`, `qwen35`/`qwen38`, and raw arch slugs `qwen4exp`/`qwen35moe`). */
 inline bool hats_is_qwen_profile(const std::string& profile_id) {
     const std::string slug = hats_normalize_slug(profile_id);
-    return slug == "qwen4_35b_a3b" || slug == "qwen4exp" || slug == "qwen4" ||
+    return slug == "qwen4_35b_a3b" || slug == "qwen3.8_flash_next" ||
+           slug == "qwen38_flash_next" || slug == "qwen4exp" || slug == "qwen4" ||
            slug == "qwen35" || slug == "qwen35moe" || slug == "qwen38";
 }
 

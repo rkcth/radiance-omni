@@ -3338,13 +3338,10 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
             if (!in_think && !may_enter_soon) return false;
             if (cfg.max_think_tokens > 0 && t_think + pipe_lead >= (int64_t) cfg.max_think_tokens)
                 return true;
-            if (cfg.reserve_output_tokens > 0 &&
-                (int64_t) r->max_tokens > (int64_t) cfg.reserve_output_tokens) {
-                const int64_t rstart = std::max<int64_t>(
-                    0, (int64_t) r->max_tokens - (int64_t) cfg.reserve_output_tokens -
-                           (int64_t) std::max<int32_t>(1, cfg.ramp_tokens));
-                if ((int64_t) r->output.size() + pipe_lead >= rstart) return true;
-            }
+            const CastThinkExitBudget bud =
+                cast_think_exit_resolve_budget(cfg, (int64_t) r->max_tokens);
+            if (bud.active && (int64_t) r->output.size() + pipe_lead >= bud.rstart)
+                return true;
             return false;
         };
 
@@ -3403,11 +3400,14 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
                     return ev && *ev && std::strcmp(ev, "0") != 0;
                 }();
                 if (te_trace) {
+                    const CastThinkExitBudget bud =
+                        cast_think_exit_resolve_budget(cfg, (int64_t) r->max_tokens);
                     RAD_INFO("cast trace: think_exit muse adaptive seq=%llu ctx=0x%x bucket=%s "
-                             "max_think=%d reserve=%d min_think=%d",
+                             "max_think=%d reserve=%lld min_think=%lld%s",
                              (unsigned long long) e.seq, (unsigned) r->cast_turn_ctx, te_bucket,
-                             (int) cfg.max_think_tokens, (int) cfg.reserve_output_tokens,
-                             (int) cfg.min_think_tokens);
+                             (int) cfg.max_think_tokens,
+                             (long long)(bud.active ? bud.eff_reserve : cfg.reserve_output_tokens),
+                             (long long) bud.eff_min_think, bud.scaled ? " (scaled)" : "");
                 }
             }
             for (const CastThinkExitRowAction& act : actions) {
@@ -3477,11 +3477,14 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
                 return ev && *ev && std::strcmp(ev, "0") != 0;
             }();
             if (te_trace) {
+                const CastThinkExitBudget bud =
+                    cast_think_exit_resolve_budget(cfg, (int64_t) r->max_tokens);
                 RAD_INFO("cast trace: think_exit adaptive seq=%llu ctx=0x%x bucket=%s "
-                         "max_think=%d reserve=%d min_think=%d",
+                         "max_think=%d reserve=%lld min_think=%lld%s",
                          (unsigned long long) e.seq, (unsigned) r->cast_turn_ctx, te_bucket,
-                         (int) cfg.max_think_tokens, (int) cfg.reserve_output_tokens,
-                         (int) cfg.min_think_tokens);
+                         (int) cfg.max_think_tokens,
+                         (long long)(bud.active ? bud.eff_reserve : cfg.reserve_output_tokens),
+                         (long long) bud.eff_min_think, bud.scaled ? " (scaled)" : "");
             }
         }
 
@@ -4082,7 +4085,8 @@ void Engine::issue_cast_route_readback() {
         std::string prof_id;
 #ifdef RAD_OMNI_ONLY
         if (const rad::omni::ModelDefaultProfile* prof = rad::omni::match_model_profile(
-                meta_.arch_id ? meta_.arch_id : "", meta_.name ? meta_.name : "")) {
+                meta_.arch_id ? meta_.arch_id : "", meta_.name ? meta_.name : "",
+                rad::omni::effective_model_gqa(meta_.n_head, meta_.n_head_kv, cfg_.tp))) {
             prof_id = prof->profile_id;
         }
 #endif
@@ -4125,7 +4129,8 @@ void Engine::finish_cast_route_readback() {
     std::string prof_id;
 #ifdef RAD_OMNI_ONLY
     if (const rad::omni::ModelDefaultProfile* prof = rad::omni::match_model_profile(
-            meta_.arch_id ? meta_.arch_id : "", meta_.name ? meta_.name : "")) {
+            meta_.arch_id ? meta_.arch_id : "", meta_.name ? meta_.name : "",
+            rad::omni::effective_model_gqa(meta_.n_head, meta_.n_head_kv, cfg_.tp))) {
         prof_id = prof->profile_id;
     }
 #endif
@@ -7871,7 +7876,8 @@ SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool containe
      *   > Omni Model Profile > Passive Container/Checkpoint metadata > Base. */
     bool omni_gen_fields_used = false;
     const rad::omni::ModelDefaultProfile* omni_prof = rad::omni::match_model_profile(
-        meta.arch_id ? meta.arch_id : "", meta.name ? meta.name : "");
+        meta.arch_id ? meta.arch_id : "", meta.name ? meta.name : "",
+        rad::omni::effective_model_gqa(meta.n_head, meta.n_head_kv, cfg.tp));
     if (cfg.omni_defaults && omni_prof && omni_prof->sampling.any() && !explicit_file) {
         sp = rad::omni::resolve_profile_sampling(omni_prof, /*omni_policy_active=*/true,
                                                  g, cfg, &omni_gen_fields_used,

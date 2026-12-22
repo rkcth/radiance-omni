@@ -37,6 +37,12 @@ namespace rad::omni {
 /* Post-VRAM-budget read-only advisory threshold for lossless bf16 KV cache. */
 constexpr int64_t kKvAdvisoryTokenThreshold = 32768;
 
+/* OMNI-ONLY v3.1.0 VRAM-tier & 16 GB activation-arena guard constants. */
+constexpr int64_t kVram16GbTierBytes        = 18ll << 30;  /* <= 18 GiB/card => 16 GB VRAM tier */
+constexpr int64_t kVram32GbTierMaxBytes     = 36ll << 30;  /* <= 36 GiB/card => 24-32 GB VRAM tier */
+constexpr int64_t kTightKvHeadroomBytes     =  6ll << 30;  /* < 6 GiB remaining after static weights on 32 GB tp=1 */
+constexpr int64_t kMaxTok16GbCap            = 512;         /* shrinks activation arena ~7.5x (~4.35 GiB -> ~536 MiB) on 16 GB cards */
+
 enum class DefaultSource : uint8_t {
     BaseDefault        = 0,  /* "base-default"         -- stock base default */
     DefaultOn          = 1,  /* "default-on"           -- proven lossless default ON */
@@ -105,6 +111,13 @@ struct AutoPolicyContext {
 
     std::string  model_arch;           /* meta.arch_id, e.g. "qwen4exp", "inkling2", "gemma4" */
     std::string  model_name;           /* meta.name (non-path fallback only; never logged/serialized) */
+    int64_t      model_head_dim               = 0;  /* meta.head_dim (or n_embd/n_head when 0) */
+    int64_t      model_gqa                    = 0;  /* effective per-rank GQA ratio (after TP head replication) */
+    int64_t      static_weight_bytes_per_card = -1; /* estimated resident GPU weight bytes per card (< 0 => unknown) */
+    bool         has_kv_i8_ops                = true;  /* backend supports i8 kv_store + attn_paged */
+    bool         has_kv_i6r_ops               = false; /* backend supports rotated i6r kv_store + attn_paged for this geometry */
+    bool         has_kv_i4r_ops               = false; /* backend supports rotated i4r kv_store + attn_paged for this geometry */
+    bool         is_embedding_model           = false; /* true for non-causal embedding/reranker/classifier models (never cap max_tok) */
     std::string  container_kind;       /* "rad", "omni", "checkpoint", "unknown" (never a path) */
     bool         is_omni_container     = false;
     bool         omni_has_default_hats = false;
