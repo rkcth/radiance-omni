@@ -1034,8 +1034,9 @@ class TestStepARuntimeAndErgonomics(unittest.TestCase):
         self.assertEqual(res["content"], "Final answer: 3")
         self.assertEqual(res["synthetic_rejects"], 1)
         self.assertEqual(res["tool_calls_total"], 2)  # 3rd call was NOT executed!
-        # NEVER switched to tool_choice="none" and NEVER stripped tools!
-        self.assertTrue(all(tc == "auto" for tc in seen_tool_choices), seen_tool_choices)
+        # Healthy turns stay `tool_choice="auto"` for KV prefix cache; post-rejection emergency
+        # synthesis turn escalates to `tool_choice="none"` while keeping `tools` schema intact!
+        self.assertEqual(seen_tool_choices, ["auto", "auto", "auto", "none"])
         self.assertTrue(all(n == 5 for n in seen_tools_len), seen_tools_len)
 
     def test_07_reserve_floor_admission_cap_and_low_watermark(self) -> None:
