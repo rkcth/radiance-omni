@@ -512,7 +512,7 @@ MetaKV ernie55_meta() {
     return kv;
 }
 
-MetaKV nemochonk_meta() {
+MetaKV nemochonk_meta(bool with_vision = false) {
     RadModelMeta m{};
     m.arch_id     = "mistrallarge5";
     m.name        = "matrix-nemochonk-nano";
@@ -580,6 +580,28 @@ MetaKV nemochonk_meta() {
       .set("residual.wide_residual.retention.max_forget", "0.1")
       .set("mtp.n_layers", "1")
       .set("mtp.depth", "3");
+    if (with_vision) {
+        kv.set("vision_encoder.image_token_id", "10")
+          .set("vision_encoder.image_break_token_id", "12")
+          .set("vision_encoder.image_end_token_id", "13")
+          .set("vision_encoder.intermediate_size", "6144")
+          .set("vision_encoder.num_hidden_layers", "2")
+          .set("vision_encoder.num_attention_heads", "16")
+          .set("vision_encoder.mm_projector_id", "patch_merge")
+          .set("vision_encoder.spatial_merge_size", "2")
+          .set("vision_encoder.hidden_size", "2048")
+          .set("vision_encoder.num_channels", "3")
+          .set("vision_encoder.image_size", "1540")
+          .set("vision_encoder.max_image_size", "1540")
+          .set("vision_encoder.patch_size", "14")
+          .set("vision_encoder.rope_theta", "10000.0")
+          .set("vision_encoder.add_pre_mm_projector_layer_norm", "1")
+          .set("vision_encoder.adapter_bias", "0")
+          .set("vision_encoder.projector_gelu_tanh_approximate", "1")
+          .set("mistral.params_json", "1")
+          .set("vision_config.patch_size", "14")
+          .set("vision_config.image_size", "1540");
+    }
     return kv;
 }
 
@@ -1521,19 +1543,21 @@ TEST(declare_matrix_ktq_phase2_moe) {
             run_qwen4_ktq("qwen4-35b-a3b-ktq-hats-cast", &cv);
         }
 
-        /* 3. NemoChonk KTQ (libr4d+ktqi; non-KTQ ML5 ops like gdp_chunk/wres_read/mqa_attn_sparse are libr4d-only). */
-        if (lib == "libr4d") {
+        /* 3. NemoChonk KTQ on BOTH libr4d+ktqi and libbw (TP1 & TP2, bf16 & fp8 KV, vision, base + HATS/CAST). */
+        {
             const Plugin* ap = env.arch_plugin("nemochonk_ktq");
             REQUIRE(ap != nullptr && ap->arch_declare != nullptr);
 
-            auto run_chonk_ktq = [&](const char* label, const RadControlVector* cv) {
-                MetaKV mk = nemochonk_meta();
+            auto run_chonk_ktq = [&](const char* label, int tp, uint32_t kv_dtype,
+                                     bool with_vision, const RadControlVector* cv) {
+                MetaKV mk = nemochonk_meta(with_vision);
                 mk.m.quant = "ktq";
                 mk.set("ktq.act.*", "a8g128");
                 const RadModelMeta* meta = mk.meta();
                 RadBuildCtx c2{};
-                c2.rank = 0; c2.world_size = 1; c2.max_tok = 2048; c2.max_seqs = 8;
-                c2.max_ctx = 32768; c2.max_spec = 0; c2.kv_dtype = RAD_BF16;
+                c2.rank = 0; c2.world_size = tp; c2.max_tok = 2048; c2.max_seqs = 8;
+                c2.max_ctx = 32768; c2.max_spec = 0; c2.kv_dtype = kv_dtype;
+                c2.max_enc_patches = with_vision ? 4096 : 0;
                 c2.cvec = cv;
 
                 Builder b2(env.reg, *meta, c2);
@@ -1575,24 +1599,39 @@ TEST(declare_matrix_ktq_phase2_moe) {
                 const auto misses = b2.program().device_holes(/*host_backend=*/false);
                 if (rc != RAD_OK || frc != RAD_OK || !b2.errors().empty() || !misses.empty()) {
                     std::ostringstream os;
-                    os << "[" << env.lib_stem << "] " << label << ": rc=" << rc << " frc=" << frc
+                    os << "[" << env.lib_stem << "] " << label << " tp=" << tp
+                       << " kv=" << (kv_dtype == RAD_F8E4M3 ? "fp8" : "bf16")
+                       << ": rc=" << rc << " frc=" << frc
                        << " errs=" << b2.errors().size() << " misses=" << misses.size();
                     if (!b2.errors().empty()) os << " err='" << b2.errors().front() << "'";
-                    for (size_t i = 0; i < std::min<size_t>(misses.size(), 6); ++i)
+                    if (!misses.empty()) {
+                        std::map<std::string, int> unique_ops;
+                        for (const auto* m : misses) unique_ops[m->op]++;
+                        os << " [ops:";
+                        for (const auto& [op, cnt] : unique_ops) os << " " << op << "(" << cnt << ")";
+                        os << "]";
+                    }
+                    for (size_t i = 0; i < std::min<size_t>(misses.size(), 8); ++i)
                         os << "\n    " << misses[i]->line();
                     ::radtest::fail(__FILE__, __LINE__, os.str());
                     return;
                 }
-                bool saw_moe_up = false, saw_moe_dn = false;
+                bool saw_moe_up = false, saw_moe_dn = false, saw_pixtral = false, saw_embed_attn = false;
                 int n_cast_route = 0, n_cast_add = 0;
                 for (const auto& op : b2.program().ops) {
                     if (op.op == "moe_ktq_up") saw_moe_up = true;
                     if (op.op == "moe_ktq_down" || op.op == "moe_ktq_down_gather") saw_moe_dn = true;
+                    if (op.op == "pixtral_rope") saw_pixtral = true;
+                    if (op.op == "embed_attn") saw_embed_attn = true;
                     if (op.op == "hc_cast_route") ++n_cast_route;
                     if (op.op == "hc_cast_add")   ++n_cast_add;
                 }
                 CHECK(saw_moe_up);
                 CHECK(saw_moe_dn);
+                if (with_vision) {
+                    CHECK(saw_pixtral);
+                    CHECK(saw_embed_attn);
+                }
                 if (cv) {
                     /* Exact counts prove every sublayer in [cast_first, cast_last] (including
                      * shortcut-MoE 'E' sublayers) is hooked once with zero duplicate declarations. */
@@ -1601,7 +1640,11 @@ TEST(declare_matrix_ktq_phase2_moe) {
                 }
             };
 
-            run_chonk_ktq("nemochonk-ktq-base", nullptr);
+            run_chonk_ktq("nemochonk-ktq-base-tp1-bf16",      1, RAD_BF16,   false, nullptr);
+            run_chonk_ktq("nemochonk-ktq-base-tp1-fp8",       1, RAD_F8E4M3, false, nullptr);
+            run_chonk_ktq("nemochonk-ktq-base-tp2-bf16",      2, RAD_BF16,   false, nullptr);
+            run_chonk_ktq("nemochonk-ktq-base-tp2-fp8",       2, RAD_F8E4M3, false, nullptr);
+            run_chonk_ktq("nemochonk-ktq-vision-tp1-fp8",     1, RAD_F8E4M3, true,  nullptr);
             /* nemochonk_meta() has 9 sublayers ("M-M*EMEM-"):
              *   sublayers 4,6 = 'E' (shortcut MoE), 5,7 = 'M', 8 = '-' (dense FFN).
              * Case 1: cast_router_layer=4 ('E'), cast_first=4..cast_last=8 -> 1 route + 5 adds.
@@ -1618,9 +1661,10 @@ TEST(declare_matrix_ktq_phase2_moe) {
             cv.cast_router_layer = 4; cv.cast_n_routes = n_routes; cv.cast_n_experts = n_experts;
             cv.cast_max_slots = max_slots; cv.cast_first = 4; cv.cast_last = 8;
             cv.cast_min_margin = 0.05f; cv.cast_flags = 1u;
-            run_chonk_ktq("nemochonk-ktq-hats-cast", &cv);
+            run_chonk_ktq("nemochonk-ktq-hats-cast-tp1",      1, RAD_F8E4M3, true,  &cv);
+            run_chonk_ktq("nemochonk-ktq-hats-cast-tp2",      2, RAD_BF16,   false, &cv);
             cv.cast_first = 4; cv.cast_last = 4;
-            run_chonk_ktq("nemochonk-ktq-hats-cast-moe-sublayer", &cv);
+            run_chonk_ktq("nemochonk-ktq-hats-cast-moe-sublayer", 1, RAD_BF16, false, &cv);
         }
     }
     if (tested == 0) SKIP("no libr4d+ktqi or libbw kernel library found in %s", kdir.c_str());
@@ -1942,6 +1986,140 @@ TEST(declare_matrix_qwen35_ktq) {
         }
     }
     if (tested == 0) SKIP("no libr4d+ktqi or libbw kernel library found in %s", kdir.c_str());
+}
+
+/* NemoChonk / MistralLarge5 (GDP + SDSA + Wide-Residual + Latent-MoE + Pixtral Vision + MTP):
+ * verify zero device-band misses on BOTH libr4d and libbw across TP=1/TP=2, BF16+MXFP4 & IQ8R+MXFP4,
+ * bf16 & fp8 KV cache, Pixtral vision, MTP, and HATS/CAST v3+ steering. */
+TEST(declare_matrix_mistrallarge5_blackwell) {
+    std::string kdir;
+    auto libs = discover_gpu_libs(&kdir);
+    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
+    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
+        fs::exists(fs::path(kdir) / "libbw.so") &&
+        std::find(libs.begin(), libs.end(), "libbw") == libs.end()) {
+        libs.push_back("libbw");
+    }
+    if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
+
+    const int64_t E = 3072, n_layers = 9, n_routes = 2, n_experts = 2, max_slots = 256;
+    std::vector<float>   cast_dir((size_t)(n_layers * n_experts * E), 0.1f);
+    std::vector<float>   cast_router((size_t)((1 + n_routes) * E + 2 * n_routes), 0.1f);
+    std::vector<int32_t> cast_rmap((size_t)(n_routes * 3), 0);
+    std::vector<int32_t> cast_seq((size_t)(max_slots + 4096), 0);
+    RadControlVector cv{};
+    cv.n_layers = n_layers; cv.n_embd = E;
+    cv.cast_dir = cast_dir.data(); cv.cast_router = cast_router.data();
+    cv.cast_rmap = cast_rmap.data(); cv.cast_seq_route = cast_seq.data();
+    cv.cast_router_layer = 4; cv.cast_n_routes = n_routes; cv.cast_n_experts = n_experts;
+    cv.cast_max_slots = max_slots; cv.cast_first = 4; cv.cast_last = 8;
+    cv.cast_min_margin = 0.05f; cv.cast_flags = 1u;
+
+    int tested = 0;
+    for (const std::string& lib : libs) {
+        if (lib != "libr4d" && lib != "libbw") continue;
+        ++tested;
+        BackendEnv env;
+        REQUIRE(env.init(kdir, lib));
+        const Plugin* ap = env.arch_plugin("mistrallarge5");
+        REQUIRE(ap != nullptr && ap->arch_declare != nullptr);
+
+        std::string why;
+        CompiledRecipe chonk_native, chonk_iq8r_head;
+        REQUIRE(chonk_native.load_text(kNemochonkNativeRecipe, "inline:chonk-native", env.reg, &why));
+        REQUIRE(chonk_native.load_text(
+            "mtp.blk.*.ffn_gate_up_exps.*.weight rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+            "mtp.blk.*.ffn_down_exps.*.weight    rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+            "mtp.*                               cast dtype=bf16\n",
+            "inline:chonk-native-mtp", env.reg, &why));
+        REQUIRE(chonk_iq8r_head.load_file("nemochonk-nano-iq8r-head.recipe", env.reg, &why));
+        REQUIRE(chonk_iq8r_head.load_text(
+            "blk.*.ffn_gate_up_exps.*.weight     rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+            "blk.*.ffn_down_exps.*.weight        rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+            "mtp.blk.*.ffn_gate_up_exps.*.weight rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+            "mtp.blk.*.ffn_down_exps.*.weight    rtn codes=fp4_e2m1 group=32 scale=e8m0\n",
+            "inline:chonk-head-mxfp4", env.reg, &why));
+
+        auto run_ml5 = [&](const char* label, const CompiledRecipe& cr, bool iq8r_meta,
+                           int tp, uint32_t kv_dtype, bool with_vision, int max_spec,
+                           const RadControlVector* cvec) {
+            MetaKV mk = nemochonk_meta(with_vision);
+            if (iq8r_meta) {
+                mk.set("quantization_config.quant_method", "w8a8")
+                  .set("quantization_config.fmt", "fwht128");
+            }
+            const RadModelMeta* meta = mk.meta();
+            RadBuildCtx c2{};
+            c2.rank = 0; c2.world_size = tp;
+            c2.max_tok = 2048; c2.max_seqs = 8; c2.max_ctx = 32768;
+            c2.max_spec = max_spec;
+            c2.kv_dtype = kv_dtype;
+            c2.max_enc_patches = with_vision ? 4096 : 0;
+            c2.cvec = cvec;
+
+            Builder b2(env.reg, *meta, c2);
+            b2.set_instances(false);
+            b2.set_allow_unsized_sources(true);
+            b2.set_sources([&](const std::string& name, const Program&, WeightSource* out) -> int {
+                if (name.rfind("output.k", 0) == 0) return RAD_E_NOTFOUND;
+                if (!cr.recipe.match(name)) return RAD_E_NOTFOUND;
+                const int64_t dummy_shape[RAD_MAX_RANK] = { 2048, 2048, 0, 0 };
+                cr.encoding_for(name, RAD_BF16, 2, dummy_shape, &out->enc);
+                out->rank = 0;
+                return RAD_OK;
+            });
+
+            const int rc = ap->arch_declare(&b2, meta, &c2);
+            const int frc = rc == RAD_OK ? b2.finish() : rc;
+            const auto misses = b2.program().device_holes(/*host_backend=*/false);
+            if (rc != RAD_OK || frc != RAD_OK || !b2.errors().empty() || !misses.empty()) {
+                std::ostringstream os;
+                os << "[" << env.lib_stem << "] " << label << " tp=" << tp
+                   << " kv=" << (kv_dtype == RAD_F8E4M3 ? "fp8" : "bf16")
+                   << ": rc=" << rc << " frc=" << frc
+                   << " errs=" << b2.errors().size() << " misses=" << misses.size();
+                if (!b2.errors().empty()) os << " err='" << b2.errors().front() << "'";
+                if (!misses.empty()) {
+                    std::map<std::string, int> unique_ops;
+                    for (const auto* m : misses) unique_ops[m->op]++;
+                    os << " [ops:";
+                    for (const auto& [op, cnt] : unique_ops) os << " " << op << "(" << cnt << ")";
+                    os << "]";
+                }
+                for (size_t i = 0; i < std::min<size_t>(misses.size(), 8); ++i)
+                    os << "\n    " << misses[i]->line();
+                ::radtest::fail(__FILE__, __LINE__, os.str());
+                return;
+            }
+            bool saw_gdp = false, saw_sdsa = false, saw_wres = false;
+            bool saw_pixtral = false, saw_embed_attn = false, saw_cr = false, saw_ca = false;
+            for (const auto& op : b2.program().ops) {
+                if (op.op == "gdp_chunk") saw_gdp = true;
+                if (op.op == "mqa_attn_sparse") saw_sdsa = true;
+                if (op.op == "wres_read" || op.op == "wres_read_had_quant_i8g" ||
+                    op.op == "wres_read_had_quant_i8g_dual") saw_wres = true;
+                if (op.op == "pixtral_rope") saw_pixtral = true;
+                if (op.op == "embed_attn") saw_embed_attn = true;
+                if (op.op == "hc_cast_route") saw_cr = true;
+                if (op.op == "hc_cast_add") saw_ca = true;
+            }
+            CHECK(saw_gdp);
+            CHECK(saw_sdsa);
+            CHECK(saw_wres);
+            if (with_vision) { CHECK(saw_pixtral); CHECK(saw_embed_attn); }
+            if (cvec) { CHECK(saw_cr); CHECK(saw_ca); }
+        };
+
+        for (int tp : { 1, 2 }) {
+            for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_F8E4M3 }) {
+                run_ml5("ml5-bf16-vis-mtp",      chonk_native,    false, tp, kv, true,  3, nullptr);
+                run_ml5("ml5-iq8r-vis-mtp",      chonk_iq8r_head, true,  tp, kv, true,  3, nullptr);
+            }
+            run_ml5("ml5-bf16-hats-cast",        chonk_native,    false, tp, RAD_F8E4M3, true,  3, &cv);
+            run_ml5("ml5-iq8r-hats-cast",        chonk_iq8r_head, true,  tp, RAD_F8E4M3, true,  3, &cv);
+        }
+    }
+    if (tested == 0) SKIP("no libr4d or libbw kernel library found in %s", kdir.c_str());
 }
 
 RAD_TEST_MAIN()
